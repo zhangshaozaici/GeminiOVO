@@ -1,11 +1,11 @@
 # GeminiOVO 测试体系、真实实测记录与迭代优化档案
 
-本文档完整记录 GeminiOVO 从 **V5 重构 -> V5.1/V5.2 挖矿与流水线演进 -> V5.3 根因攻坚与去过度防御收敛** 的真实测试数据、自动化测试矩阵与关键工程改造。
+本文档完整记录 GeminiOVO 从 **V5 重构 -> V5.1/V5.2 挖矿与流水线演进 -> V5.3 根因攻坚 -> V6 记忆、泛化操控与水域/社交闭环** 的真实测试数据、自动化测试矩阵与关键工程改造。
 
 > **验证范围声明**：
 > - `records/` 下前 4 份文件均为 **Minecraft Java 1.20.1 原版局域网真服实机运行** 导出的原始指标快照，未经人为篡改，可直接用 `npm run metrics -- -f <文件>` 复现完整报告。
-> - `records/2026-12-01-v53-offline-bench.json` 与下方测试矩阵结果为 **V5.3 现行代码在本地自动化与协议 763 离线闭环仿真环境** 下的实测数据。
-> - **V5.3 版本的 MC 1.20.1 原版局域网真服实机复测尚未执行**，本文档严格区分真服实测数据与离线仿真结果。
+> - `records/2026-12-01-v53-offline-bench.json` 为 **V5.3 阶段本地协议 763 离线闭环基准归档**；下方 V6 自动化测试矩阵为当前 V6 主干在本地自动化与协议 763 离线仿真环境下的实测结果。
+> - **V6 版本的 MC 1.20.1 原版局域网真服实机复测尚未执行**，本文档严格区分真服实测数据与离线仿真结果。
 
 ---
 
@@ -19,7 +19,7 @@
 | [`2026-11-27-v5-iron64-final-baseline.json`](records/2026-11-27-v5-iron64-final-baseline.json) | `2026-11-27 11:47` | V5 挖铁基线 | MC 1.20.1 真服局域网，42m06s 挖铁 64 块基线测试 | `npm run metrics -- -f docs/benchmarks/records/2026-11-27-v5-iron64-final-baseline.json` |
 | [`2026-11-29-v5-mining-run-10512.json`](records/2026-11-29-v5-mining-run-10512.json) | `2026-11-29 08:09` | V5.1 / V5.2 | MC 1.20.1 真服局域网（端口 `10512`），1h22m 铁/金/钻石矿长时开采 | `npm run metrics -- -f docs/benchmarks/records/2026-11-29-v5-mining-run-10512.json` |
 | [`2026-11-29-v52-home-smelt-combat-4744.json`](records/2026-11-29-v52-home-smelt-combat-4744.json) | `2026-11-29 15:54` | V5.2（V5.3 改造前） | MC 1.20.1 真服局域网（端口 `4744`），18m17s 回家烧矿与多怪遭遇实测 | `npm run metrics -- -f docs/benchmarks/records/2026-11-29-v52-home-smelt-combat-4744.json` |
-| [`2026-12-01-v53-offline-bench.json`](records/2026-12-01-v53-offline-bench.json) | `2026-12-01` | V5.3（现行） | 本地协议 763 端到端离线闭环基准（9 项生存目标 + 流水线） | `npm run bench:offline` |
+| [`2026-12-01-v53-offline-bench.json`](records/2026-12-01-v53-offline-bench.json) | `2026-12-01` | V5.3 离线基线 | 本地协议 763 端到端离线闭环基准（9 项生存目标 + 流水线） | `npm run bench:offline` |
 
 ---
 
@@ -49,19 +49,19 @@
 
 ---
 
-## 三、V5.3 自动化测试矩阵与离线 763 基准结果
+## 三、V6 自动化测试矩阵与离线 763 基准结果
 
-### 1. 全量验证门禁（全部在 V5.3 最终代码上实测通过）
+### 1. 全量验证门禁（当前 V6 主干实测结果）
 
 | 测试套件 / 门禁 | 执行命令 | 文件数 / 用例数 | 结果 | 覆盖重点 |
 | :--- | :--- | :--- | :--- | :--- |
 | 生成文档一致性 | `npm run check:api` | 7 份生成文档 | PASS | `api.md`、`api-index.md`、`playbooks-index.md` 与 `sense/move/act/items.md` 单源同步 |
-| 插件完整性与预算 | `npm run check:plugin` | 清单 + 规则 + 技能 | PASS | `playbooks-index` 3,675 B (`<=4096`), `api-index` 11,884 B (`<=12288`), `companion` 1,346 B (`<=2048`), `rules` 2,363 B (`<=4096`), `sustain` preload 113,810 B (`<=115000`) |
-| 快速单元测试 | `npm run test:fast` | 31 文件 / **1,124 用例** | **1,124 PASS / 0 FAIL** | 6 层架构边界（113 模块 / 415 边）、零 LLM/TTS 守卫、契约/策略、`ActionTxn`、导航（搜索/搭桥/v4）、世界查询、战斗、生存反射、剧本/流水线、Daemon/Bridge/Runner |
-| 进程联调集成测试 | `npm run test:integration` | 1 文件 / **9 用例** | **9 PASS / 0 FAIL** | Bridge + Daemon + Runner 真实跨进程 HTTP/Stdio/ShadowRealm 联调 |
-| 协议 763 离线闭环仿真 | `npm run test:offline` | 9 文件 / **102 用例** | **102 PASS / 0 FAIL** | 物理闭环、复杂导航、自适应挖矿、战斗原型（苦力怕/骷髅/近战/群怪/空手撤离）、生存剧本、包重放复现、对抗故障注入、MCP 基准 |
-| 端到端离线基准 | `npm run bench:offline` | 9 项综合目标 | **9 / 9 PASS** | `travel`、`produce`、`gather`、`farm`、`respawn-wade`、`owner-chat`、`stderr-stress`、`cave-home-smelt`、`drop-recovery` |
-| 重载不退服冒烟 | `node scripts/demo-smoke.mjs --offline-only --isolated` | Bridge #1 -> #2 重附着 | PASS | Bridge 重启后复用同一 `daemon_instance_id`，游戏会话不掉线 |
+| 插件完整性与预算 | `npm run check:plugin` | 清单 + 规则 + 技能 | PASS | `playbooks-index` 3,695 B (`<=4096`), `api-index` 12,086 B (`<=12288`), `companion` 1,346 B (`<=2048`), `rules` 2,644 B (`<=4096`) |
+| 快速单元测试 | `npm run test:fast`（`--test-concurrency=2`） | 36 文件 / **1,142 用例** | **1,142 PASS / 0 FAIL** | 6 层架构边界（118 模块 / 431 边、8 工具 / 13 原语）、零 LLM/TTS 守卫、双层记忆/知识卡/唤醒、`itemRef`/窗口/战斗连招、水下/划船、三档信任社交等（满核并发下个别墙钟寻路断言有抖动） |
+| 进程联调集成测试 | `npm run test:integration` | 1 文件 / **9 用例** | **9 PASS / 0 FAIL** | Bridge + Daemon + Runner 真实跨进程 HTTP/Stdio/ShadowRealm 联调（8 MCP 工具） |
+| 协议 763 离线闭环仿真 | `npm run test:offline` | 9 文件 / **102 用例** | **102 PASS / 0 FAIL** | 物理闭环、复杂导航、自适应挖矿、战斗原型、生存剧本、包重放复现、对抗故障注入、9/9 MCP 基准（高负载并跑时 `batch2-survival` / `packet-replay-repro` 对时间敏感，单独复跑均全通过） |
+| 端到端离线基准 | `npm run bench:offline` | 9 项综合目标 | **9 / 9 PASS** | `travel`、`produce`、`gather`、`farm`、`respawn-wade`、`owner-chat`、`stderr-stress`、`cave-home-smelt`、`drop-recovery`（V6 离线 MCP 基准估算总 Token `6,359` / 均摊 `489.2`，`lease_to_first_input_p95_ms = 217.03 ms`） |
+| 重载不退服冒烟 | `node scripts/demo-smoke.mjs --offline-only --isolated` | Bridge #1 -> #2 重附着 | PASS | Bridge 重启后复用同一 `daemon_instance_id`，游戏会话不掉线（8 工具校验通过） |
 
 ### 2. V5.3 端到端离线 763 基准关键数值（`2026-12-01-v53-offline-bench.json`）
 
@@ -101,7 +101,7 @@
   3. **寻路与工作面几何脱节**：4744 中 `mc.move` 异常率回升至 `38.1%`（P95 `25,000.6 ms`，5 次 `trip_deadline`），`mc.dig` 15 次调用有 9 次 `out_of_reach`；
   4. **过度防御与阻塞链条**：非指令闲聊/鼓励会阻塞或推迟前台作业；写围栏未区分“只读几何不确定”与“排他写锁”；多个 Playbook 预算预留过紧导致提前切段。
 
-### 阶段 3：V5.3 根因攻坚与去过度防御收敛（现行版本）
+### 阶段 3：V5.3 根因攻坚与去过度防御收敛
 围绕 4744 实测暴露的 4 类根因完成系统级改造，并在独立 Review 后针对性剔除了过度防御性代码：
 
 1. **启动与回执链路降噪（`daemon-core` / `protocol` / `script-runner` / `owner-chat`）**
@@ -125,11 +125,17 @@
    - 精简 `gather` 冗余安全余量（`nearLimit` 由 `(8,16)/(5,8)/(4,8)` 收敛至 `(2,4)`，并对齐 `sweepDrops` 边界防偷跑）、野外接近超时由 `8s` 提至 `15s`、微漂移批中断阈值由 `0.25` 放宽至 `1.0`；
    - 放宽 `foregroundCalmGate` 视线范围（近战 `4.5 -> 6`，远程 `12 -> 16`），减少战斗中的无效卡顿。
 
+### 阶段 4：V6 记忆、自主唤醒、泛化操控与水域/社交闭环（现行版本）
+在守住六层单向依赖、13 原语不扩容与服务端实证底线的前提下，落地 B1–B3 三批里程碑（完整设计规格已归档至 [`docs/archive/v6-plan.md`](../archive/v6-plan.md)）：
+1. **双层记忆与自主唤醒（B1）**：新增第 8 个 MCP 工具 `memory`、原子双层持久化 `MemoryStore`（`worldKey` 隔离 + tombstone 防复活）、20 张 MC 1.20.1 生存知识卡、`ProjectManager` 里程碑与 `decision_needed`/`wait_triggered` 边沿唤醒，以及 `MissionSupervisor` 3 次停滞指纹避让（`stall_deferred`）。
+2. **精细物品、窗口泛化与原子连招（B2）**：引入带代际/附魔/耐久校验的 `itemRef`；`mc.window` 补齐 `inspect_slots` / `slot_options` 与手工摆槽 `place_recipe`；`mc.attack` / `mc.use` 支持单写租约检查点 `prep` 连招。
+3. **水下换气、划船渡水与三档社交（B3）**：扩展 `breath-plan` 识别水下门/气泡柱/岩浆块潜行，落地 `water-and-boat.js` 与 `travel(boat/swim)` 船只渡水回收闭环；引入 `friends` 白名单三档信任（`owner` / `friend` / `stranger`）、多人聊天去重缓冲与物资承诺实证核销。
+
 ---
 
 ## 五、后续实机验证与对比指引
 
-在本地启动 Minecraft Java 1.20.1 局域网世界完成 V5.3 实机测试后，可直接运行以下命令生成与 `4744` 基线的全指标对比，并将新快照归档到 `docs/benchmarks/records/`：
+在本地启动 Minecraft Java 1.20.1 局域网世界完成 V6 实机测试后，可直接运行以下命令生成与 `4744` 基线的全指标对比，并将新快照归档到 `docs/benchmarks/records/`：
 
 ```bash
 npm run metrics -- -c docs/benchmarks/records/2026-11-29-v52-home-smelt-combat-4744.json

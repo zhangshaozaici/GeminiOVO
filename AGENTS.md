@@ -10,11 +10,11 @@ GeminiOVO 是面向 **Antigravity 桌面端** 的本地 Minecraft Java 1.20.1 �
 
 | 任务类型 | 先读文档 | 覆盖内容 |
 | :--- | :--- | :--- |
-| V5 架构、目录分工与内核机制 | [docs/architecture.md](docs/architecture.md) | 拓扑、六层依赖、区域图、统一执行器、战斗与验证状态 |
-| 8 大生存 Playbook 索引 | [plugin/skills/play-minecraft/references/playbooks-index.md](plugin/skills/play-minecraft/references/playbooks-index.md) | 自动生成索引（400 写 / 1600 读配额与 `~/.gemini-ovo/playbooks/` 热修） |
-| Bridge / Daemon / Runner / 契约 | [docs/mcp-and-script-contracts.md](docs/mcp-and-script-contracts.md) | 7 MCP 工具、`gemini-ovo://playbooks`、游标队列、25s 首窗、本地流水线与 20 错误码 |
-| 13 个 `mc.*` 原语签名索引 | [plugin/skills/play-minecraft/references/api-index.md](plugin/skills/play-minecraft/references/api-index.md) | 自动生成单页精简索引（`<= 12 KB`，签名、结构与示例） |
-| 游戏内驾驶与对话规范 | [plugin/skills/play-minecraft/SKILL.md](plugin/skills/play-minecraft/SKILL.md) | 三层渐进加载、Playbook 优先、语气参考（含 [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md)） |
+| V6 架构、目录分工与内核机制 | [docs/architecture.md](docs/architecture.md) | 拓扑、六层依赖、双层记忆与唤醒、区域图、统一执行器、水域/战斗与验证状态 |
+| 8 大生存 Playbook 索引 | [plugin/skills/play-minecraft/references/playbooks-index.md](plugin/skills/play-minecraft/references/playbooks-index.md) | 自动生成索引（400 写 / 1600 读配额、`boat`/`swim` 与 `~/.gemini-ovo/playbooks/` 热修） |
+| Bridge / Daemon / Runner / 契约 | [docs/mcp-and-script-contracts.md](docs/mcp-and-script-contracts.md) | 8 MCP 工具（含 `memory`）、`gemini-ovo://playbooks`、游标唤醒、25s 首窗、流水线与 20 错误码 |
+| 13 个 `mc.*` 原语签名索引 | [plugin/skills/play-minecraft/references/api-index.md](plugin/skills/play-minecraft/references/api-index.md) | 自动生成单页精简索引（`<= 12 KB`，含 `itemRef`、通用窗口与 `prep` 连招签名） |
+| 游戏内驾驶与对话规范 | [plugin/skills/play-minecraft/SKILL.md](plugin/skills/play-minecraft/SKILL.md) | 三层渐进加载、Playbook/记忆优先、语气参考（含 [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md)） |
 
 ## 架构红线
 
@@ -26,7 +26,7 @@ GeminiOVO 是面向 **Antigravity 桌面端** 的本地 Minecraft Java 1.20.1 �
 
 ## 当前状态与常用入口
 
-V5 保持 **13 原语、7 MCP 工具、8 大通用 Playbook**。导航用区域图提示滚动搜索，由统一执行器核验移动与写入；战斗优先接战，低血脱离、进食并恢复后再接战。主人快答与主动表达只用实证。多步任务可通过内存中的 `run_script.pipeline` 传递已验点位和物品，无需逐步调用外脑。Playbook 共享按需加载的 `core`/`box`/`mining`/`container`/`craft` Helper。**MC 1.20.1 局域网真服实测待执行**。
+V6 保持 **13 原语、8 MCP 工具、8 大通用 Playbook**。新增双层持久化 `memory`（本档/跨档记忆、20 张 MC 1.20.1 知识卡、里程碑与边沿唤醒、停滞指纹避让）、`itemRef` 精准物品句柄、通用窗口槽位探测/手工摆配方、战斗单写租约 `prep` 连招、水下气穴换气与划船渡水闭环，以及主人/好友/陌生人三档信任社交与承诺实证核销。导航由区域图提示滚动搜索并由统一执行器核验移动与写入；多步任务通过 `run_script.pipeline` 传递已验锚点与物品；Playbook 按需共享 5 组 Helper。**V6 MC 1.20.1 局域网真服实测待执行**。
 
 - 插件与文档：`npm run install:plugin`（全局加 `-- --global`）、`npm run gen:api`、`npm run check:api`、`npm run check:plugin`
 - 服务与诊断：`npm run daemon`、`npm run bridge`、`npm run metrics`、`npm run metrics -- -c <baseline.json>`
