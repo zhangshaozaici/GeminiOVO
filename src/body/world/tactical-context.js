@@ -1,3 +1,4 @@
+import { SURVIVAL_RULES_1201 } from '../../contracts/index.js';
 import { pickaxeTier } from '../../contracts/item-catalog.js';
 import { freeStorageFor, STORAGE_SLOTS_END, STORAGE_SLOTS_START } from '../inventory/capacity.js';
 import { cell, distance, key, offset } from '../navigation/terrain.js';
@@ -86,10 +87,10 @@ export class TacticalContext {
     const entry={cap,reason:String(reason).slice(0,80),posKey:pos?key(cell(pos)):null,at};
     this.friction=this.friction.filter(f=>f.cap!==entry.cap || f.reason!==entry.reason || f.posKey!==entry.posKey);
     this.friction.push(entry);
-    if (this.friction.length>6) this.friction.shift();
+    if (this.friction.length>24) this.friction.shift();
     this.dirty=true;
   }
-  sample({epoch,dimension,now,entity,terrain:t,world,query,ledger,data,drops=[],threatSample,revision,lastDeathHint,home}) {
+  sample({epoch,dimension,now,entity,terrain:t,world,query,ledger,data,drops=[],threatSample,revision,lastDeathHint,home,ultrawarm=false}) {
     const {feet,eyeHeight}=WorldGeometry.pose(entity);
     const here=cell(feet), foot=t.at(here), eye=offset(feet,0,eyeHeight,0);
     const below=t.at(offset(here,0,-1,0));
@@ -144,11 +145,24 @@ export class TacticalContext {
         dist:Number(d.toFixed(2)),fusing:true,state:'visible'};
     }
     const underAttack=Boolean(threatSample?.damageWindow?.events?.some(e=>e.sourceId!=null && now-e.at<=4000));
+    const goldPrefix=SURVIVAL_RULES_1201.NETHER_PEACE_ARMOR_PREFIX;
+    let hasGoldArmor=false;
+    for (let slot=5;slot<=8;slot++) {
+      const armor=ledger?.slots?.get(slot);
+      if (armor?.name && String(armor.name).replace(/^minecraft:/,'').startsWith(goldPrefix)) {
+        hasGoldArmor=true;
+        break;
+      }
+    }
+    const shieldDisableSet=SURVIVAL_RULES_1201.SHIELD_DISABLE_MOBS;
+    const shieldBreakThreat=threats.some(e=>shieldDisableSet.includes(String(e?.name ?? '').replace(/^minecraft:/,'')));
+    const isUltrawarm=Boolean(ultrawarm || dimension==='the_nether');
     const coverage=this.targetCoverage;
     this.revision=revision;
     this.dirty=false;
     this.frame={
       epoch,dimension,rev:++this.rev,sampledAt:now,
+      ultrawarm:isUltrawarm,hasGoldArmor,shieldBreakThreat,
       pose:{...feet,yaw,pitch,onGround:entity.onGround===true,inWater,submerged:isEyeSubmerged(t,eye)},
       terrain:{mode:loadedRatio<1?'insufficient_coverage':headroom>=3 && openNeighbors>=3?'open':'enclosed',
         openNeighbors,headroom,loadedRatio:Number(loadedRatio.toFixed(3))},

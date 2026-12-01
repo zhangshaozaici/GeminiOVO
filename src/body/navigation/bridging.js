@@ -1,6 +1,7 @@
 import { distance, key, offset } from './terrain.js';
 import { elevationCorridor, groundCorridor, sweptBodyClear } from './corridor.js';
 import { STOP_XZ, WorldGeometry } from './work-geometry.js';
+export { collectBridgeClearanceCells } from './edit-macros.js';
 
 const BRIDGE_SEG_CAP=8;
 const dirs=[[1,0],[-1,0],[0,1],[0,-1]];

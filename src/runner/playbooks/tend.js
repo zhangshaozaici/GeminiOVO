@@ -89,23 +89,55 @@ async function tendArea(params, ctx, action, snap) {
   const spec = resolveCropAndSeed(params.crop ?? params.target ?? params.crops?.[0] ?? params.targets?.[0], params.replantItem);
   const { cropBlock, seed, support, matureAge, fruit, drops } = spec;
   let center = params.waterCenter;
-  if (!params.area && !params.origin && !center) {
-    const feet = floorPos(snap.pos), under = (await readBlocks([feet])).get(keyOf(feet));
-    center = ['farmland', 'dirt_path'].includes(under?.block) ? feet : atY(feet, feet.y - 1);
+  let area = params.area ?? (params.origin ? boxFrom(params.origin, params.size) : null);
+  if (!area && !center) {
+    const reqRadius = Math.max(1, Math.min(96, params.radius ?? 4));
+    const discovered = typeof mc.find === 'function'
+      ? await mc.find({ kind: 'blocks', names: [...new Set([cropBlock, support].filter(Boolean))], origin: snap.pos, radius: reqRadius, limit: 128, cluster: false }).catch(() => [])
+      : [];
+    const hits = Array.isArray(discovered) ? discovered : discovered?.matches ?? [];
+    if (hits.length > 0 && (reqRadius > 7 || action !== 'prepare')) {
+      const groundPts = hits
+        .filter((b) => b?.pos)
+        .map((b) => ({ x: b.pos.x, y: b.block === cropBlock ? b.pos.y - 1 : b.pos.y, z: b.pos.z }));
+      const byY = new Map();
+      for (const p of groundPts) byY.set(p.y, (byY.get(p.y) ?? 0) + 1);
+      const domY = [...byY.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+      const layer = groundPts.filter((p) => p.y === domY);
+      if (layer.length > 0) {
+        let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+        for (const p of layer) {
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+          if (p.z < minZ) minZ = p.z;
+          if (p.z > maxZ) maxZ = p.z;
+        }
+        if ((maxX - minX + 1) * (maxZ - minZ + 1) > 256) {
+          maxX = Math.min(maxX, minX + 15);
+          maxZ = Math.min(maxZ, minZ + 15);
+        }
+        area = { min: { x: minX, y: domY, z: minZ }, max: { x: maxX, y: domY, z: maxZ } };
+      }
+    }
+    if (!area) {
+      const feet = floorPos(snap.pos), under = (await readBlocks([feet])).get(keyOf(feet));
+      center = ['farmland', 'dirt_path'].includes(under?.block) ? feet : atY(feet, feet.y - 1);
+    }
   }
-  const r = Math.min(7, params.radius ?? 4);
-  const area = params.area ?? (params.origin ? boxFrom(params.origin, params.size)
-    : boxFrom({ x: center.x - r, y: center.y, z: center.z - r }, { x: r * 2 + 1, z: r * 2 + 1 }));
+  if (!area) {
+    const r = Math.min(7, params.radius ?? 4);
+    area = boxFrom({ x: center.x - r, y: center.y, z: center.z - r }, { x: r * 2 + 1, z: r * 2 + 1 });
+  }
   const reed = cropBlock === 'sugar_cane', farmland = support === 'farmland';
   const prepare = action === 'prepare' || action === 'maintain';
   const harvest = action === 'harvest' || action === 'maintain';
   const plant = ['plant', 'maintain', 'replant'].includes(action) || (action === 'harvest' && params.replant !== false);
-  const positions = [...columns(area)].filter((p) => !params.waterCenter || keyOf(p) !== keyOf(params.waterCenter));
+  let positions = [...columns(area)].filter((p) => !params.waterCenter || keyOf(p) !== keyOf(params.waterCenter));
   const fruitAxis = area.max.x - area.min.x >= area.max.z - area.min.z ? 'x' : 'z';
   const fruitNeighbor = (p) => ({ ...p, [fruitAxis]: p[fruitAxis] + 1 });
-  const rows = fruit ? positions.filter((p) => (p[fruitAxis] - area.min[fruitAxis]) % 2 === 0 && p[fruitAxis] < area.max[fruitAxis] &&
+  let rows = fruit ? positions.filter((p) => (p[fruitAxis] - area.min[fruitAxis]) % 2 === 0 && p[fruitAxis] < area.max[fruitAxis] &&
     (!params.waterCenter || keyOf(fruitNeighbor(p)) !== keyOf(params.waterCenter))) : positions;
-  let remaining = rows.length, prepared = 0, planted = 0, replanted = 0, harvested = 0, irrigated = 0, hydrated = 0;
+  let remaining = rows.length, prepared = 0, planted = 0, replanted = 0, harvested = 0, irrigated = 0, hydrated = 0, skipped = 0;
   let waterPos, reason, effects = 'confirmed';
   const note = (receipt) => {
     const proof = helpers.classifyReceipt(receipt);
@@ -115,7 +147,7 @@ async function tendArea(params, ctx, action, snap) {
   };
   const done = (outcome = reason) => ({
     status: outcome ? (['budget_slice', 'paused_by_reflex'].includes(outcome) ? 'checkpoint' : 'escalate') : 'ok', playbook: 'tend', action, crop: fruit ?? cropBlock,
-    area, ...(waterPos && { waterPos }), prepared, planted, replanted, harvested, irrigated, hydrated,
+    area, ...(waterPos && { waterPos }), prepared, planted, replanted, harvested, irrigated, hydrated, ...(skipped > 0 && { skipped }),
     confirmed: prepared + planted + harvested, remaining, effects,
     ...(outcome ? { reason: outcome } : (!prepared && !planted && !harvested && { reason: 'already_satisfied' })),
   });
@@ -132,10 +164,32 @@ async function tendArea(params, ctx, action, snap) {
 
   const adjacent = (p) => helpers.CARDINAL.map(([x, z]) => ({ x: p.x + x, y: p.y, z: p.z + z }));
   const above = (p, n = 1) => atY(p, p.y + n);
-  const observed = await readBlocks([
+  let observed = await readBlocks([
     ...positions.flatMap((p) => [p, above(p), ...(reed ? [above(p, 2), above(p, 3), ...adjacent(p)] : [])]),
     ...(params.waterCenter ? [params.waterCenter] : []),
   ]);
+  // Auto-normalize crop-layer origin/area down 1 block when caller passed the crop Y instead of farmland/soul_sand Y.
+  if ((farmland || support === 'soul_sand') && area.min.y === area.max.y && !params.waterCenter) {
+    const atLayerSupport = positions.filter((p) => {
+      const blk = observed.get(keyOf(p))?.block;
+      return blk === support || (prepare && TILLABLE.has(blk));
+    }).length;
+    const atLayerCropOrAir = positions.filter((p) => {
+      const blk = observed.get(keyOf(p))?.block;
+      return blk === cropBlock || isAir(blk);
+    }).length;
+    if (atLayerSupport === 0 && atLayerCropOrAir > 0) {
+      const belowPositions = positions.map((p) => atY(p, p.y - 1));
+      const belowObs = await readBlocks(belowPositions);
+      const belowSupport = belowPositions.filter((p) => belowObs.get(keyOf(p))?.block === support).length;
+      if (belowSupport > 0) {
+        area = { min: atY(area.min, area.min.y - 1), max: atY(area.max, area.max.y - 1) };
+        positions = belowPositions;
+        rows = fruit ? positions.filter((p) => (p[fruitAxis] - area.min[fruitAxis]) % 2 === 0 && p[fruitAxis] < area.max[fruitAxis]) : positions;
+        for (const [k, v] of belowObs.entries()) observed.set(k, v);
+      }
+    }
+  }
   const live = (p) => observed.get(keyOf(p));
   if (params.waterCenter) {
     if (!isSource(live(params.waterCenter))) return done('water_source_required');
@@ -198,12 +252,18 @@ async function tendArea(params, ctx, action, snap) {
     return 'missing_hoe';
   };
   let seeds = helpers.countItem(snap, seed), lastHarvest;
-  let worked = 0;
+  let worked = 0, plantableSeen = 0;
   const limit = params.limit ?? params.maxActions ?? cropRows.length;
   if (cropRows.length > 8) await helpers.narrate(ctx, 'tend', '我沿着田埂来，嫩苗先留着慢慢长。', { silent: params.silent });
   for (const ground of cropRows) {
     const soil = live(ground), cell = above(ground), block = live(cell);
     if (soil?.state !== 'known' || block?.state !== 'known') { reason ??= 'unobserved_crop_cell'; continue; }
+    if (action === 'plant' && !prepare && !(reed ? REED_SOIL.has(soil.block) : soil.block === support)) {
+      skipped++;
+      remaining = Math.max(0, remaining - 1);
+      continue;
+    }
+    plantableSeen++;
     const hasWater = reed ? validBank(ground) : (farmland && watered(ground));
     if (hasWater) irrigated++;
     if (soil.block === 'farmland' && Number(soil.properties?.moisture) > 0) hydrated++;
@@ -273,6 +333,10 @@ async function tendArea(params, ctx, action, snap) {
       if (replantsCell) replanted++;
     }
     if (!harvestFailed) remaining--;
+  }
+  if (action === 'plant' && !prepare && plantableSeen === 0 && skipped > 0 && planted === 0 && !reason) {
+    reason = 'wrong_crop_support';
+    remaining = skipped;
   }
   if (lastHarvest) {
     const sw = await helpers.sweepDrops({ origin: lastHarvest, radius: Math.min(32, Math.ceil(dist3(area.min, area.max)) + 4), match: (name) => drops.includes(name), maxMoves: 16, budget });
@@ -374,7 +438,7 @@ export async function run(params = {}, ctx = {}) {
   const { mc, helpers, budget } = ctx;
   const fail = (opts = {}) => helpers.failReceipt({ playbook: 'tend', ...opts });
   const action = params.action ?? params.mode ?? (params.entityName || params.entityId ? 'interact_entity' : 'harvest');
-  const maxActions = Math.max(1, params.limit ?? params.maxActions ?? 16);
+  const maxActions = Math.max(1, params.limit ?? params.maxActions ?? (action === 'harvest' || action === 'replant' ? 128 : 16));
   const radius = Math.max(2, Math.min(96, params.radius ?? 12));
   const replant = params.replant !== false && action !== 'interact';
 
@@ -544,7 +608,7 @@ export async function run(params = {}, ctx = {}) {
     kind: 'blocks',
     ...(normalizedCrops.length === 1 ? { name: normalizedCrops[0] } : { names: normalizedCrops }),
     radius,
-    limit: Math.min(64, maxActions * 2),
+    limit: 128,
     cluster: false,
   });
 

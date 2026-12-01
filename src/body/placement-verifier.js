@@ -513,6 +513,11 @@ export class PlacementVerifier {
     return false;
   }
 
+  activeFencedCount() {
+    this.pruneExpired();
+    return this.#writes.size;
+  }
+
   /**
    * Backwards-compatible passability query.
    */

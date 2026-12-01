@@ -8,6 +8,7 @@ import { corridorBounds, elevationCorridor, footprintCorridor, footprintSupports
 import { forecastBankApproach, forecastBankStep, forecastParkour, forecastRunUpHop, verifyParkour } from './parkour.js';
 import { planBreathEscape } from '../reflex/breath-plan.js';
 import { isEyeSubmerged, resolveRemainingAirMs } from '../world/work-quote.js';
+import { treadWaterSurface } from './water-locomotion.js';
 
 const require=createRequire(import.meta.url);
 const {PlayerState}=createRequire(require.resolve('mineflayer/package.json'))('prismarine-physics');
@@ -267,46 +268,8 @@ export class Locomotion {
     }
     return null;
   }
-  async treadSurface(endMs) {
-    const now=()=>(typeof this.ex?.now==='function'?this.ex.now():performance.now());
-    const deadline=endMs??(this.ex?.ctx?.deadlineMs??now()+4000);
-    let breathableTicks=0;
-    try {
-      this.ex.guard?.();
-      while (now()<deadline && this.waterCell() && !isStableWaterExit(this.t,this.entity,this,{dryOnly:true})) {
-        this.ex.guard?.();
-        const dry=this.drowningPaths().air.find(p=>p.motion==='escape' || p.route?.at(-1)?.motion==='escape');
-        if (dry?.route?.length) {
-          for (const edge of dry.route) {
-            const from=this.stance();
-            if (!from || !await this.travel(edge,from,{emergency:true})) break;
-            if (isStableWaterExit(this.t,this.entity,this,{dryOnly:true})) return {recovered:true,escapedDry:true};
-          }
-          if (isStableWaterExit(this.t,this.entity,this,{dryOnly:true})) return {recovered:true,escapedDry:true};
-        }
-        const wc=this.waterCell();
-        if (!wc) break;
-        const surfaceY=this.t.waterSurface(wc)??(wc.y+.88);
-        const eyeBreathable=this.t.breathable(this.eye());
-        const vy=this.entity.velocity?.y??0;
-        for (const k of ['forward','back','left','right','sprint','sneak']) this.ex.control(k,false);
-        const holdJump=!eyeBreathable || this.feet.y<surfaceY-.65 || vy<-.02;
-        this.ex.control('jump',holdJump);
-        if (!holdJump && this.bot.jumpQueued) this.bot.jumpQueued=false;
-        await this.ex.tick();
-        const eyeOk=this.t.breathable(this.eye());
-        const vyAfter=this.entity.velocity?.y??0;
-        if (eyeOk && vyAfter>=-.02) breathableTicks++;
-        else breathableTicks=0;
-        const ox=this.oxygenLevel();
-        if (eyeOk && vyAfter>=-.02 && (Number.isFinite(ox)?ox>=20:breathableTicks>=15)) {
-          return {recovered:true,escapedDry:false};
-        }
-      }
-      return {recovered:false,escapedDry:isStableWaterExit(this.t,this.entity,this,{dryOnly:true})};
-    } finally {
-      this.ex.clear?.();
-    }
+  async treadSurface(endMs, opts = {}) {
+    return treadWaterSurface(this, endMs, { ...opts, isStableWaterExit });
   }
   async escape(hazard) {
     const {ex,t}=this;
@@ -891,7 +854,7 @@ export class Locomotion {
           const nextRise=!stop && bend<.1 && next.y>floor+.6;
           const nextDrop=!stop && bend<.1 && next.y<floor-.6;
           const tightCorner=!stop && next && turnAngle>1.1 && !nextClear;
-          const radius=stop ? stopXz : nextRise ? .95 : nextDrop ? .36 : (nextClear ? (next.y>floor+.6 && bend>.45 ? .26 : bend<=1.0 ? .45 : .35) : .29);
+          const radius=stop ? stopXz : nextRise ? .95 : nextDrop ? .36 : (nextClear ? (next.y>floor+.6 && bend>.45 ? .26 : bend<=.75 ? .50 : bend<=1.0 ? .45 : .35) : .29);
           const clearTransition=stop ? (!st?.recenter && inCell && speed<.045) :
             (nextRise || nextDrop || nextClear || !bend || groundCorridor(t,p,nextAim,pose) || (inCell && d<.22 && (!tightCorner || speed<=.10)));
           if (!airborne && d<radius && st && clearTransition) {

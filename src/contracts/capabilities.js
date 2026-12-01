@@ -273,8 +273,8 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
     summary: 'Turn head/camera toward coordinates, angles, or a loaded entity without walking (instant work-aim by default).',
     params: [
       { name: 'to', type: 'Point', required: false, default: undefined, description: 'World point to look at.' },
-      { name: 'yaw', type: 'number', required: false, default: undefined, description: 'Target yaw in radians (requires pitch).' },
-      { name: 'pitch', type: 'number', required: false, default: undefined, description: 'Target pitch in radians (requires yaw).' },
+      { name: 'yaw', type: 'number', required: false, default: undefined, description: 'Target yaw in radians.' },
+      { name: 'pitch', type: 'number', required: false, default: undefined, description: 'Target pitch in radians.' },
       { name: 'entityId', type: 'number', required: false, default: undefined, description: 'Entity ID to face.' },
       { name: 'instant', type: 'boolean', required: false, default: true, description: 'Use immediate wire aim (<5ms) vs smooth camera turn (false).' },
     ],
@@ -288,17 +288,16 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       const hasYaw = opts.yaw !== undefined;
       const hasPitch = opts.pitch !== undefined;
       const hasEntity = opts.entityId !== undefined;
-      if (hasYaw !== hasPitch) bad('Params "yaw" and "pitch" must be provided together.');
-      const modes = [hasTo, hasYaw && hasPitch, hasEntity].filter(Boolean).length;
-      if (modes !== 1) bad('Provide exactly one of { to }, { yaw, pitch }, or { entityId }.');
+      const modes = [hasTo, hasYaw || hasPitch, hasEntity].filter(Boolean).length;
+      if (modes !== 1) bad('Provide exactly one of { to }, { yaw/pitch }, or { entityId }.');
       if (hasTo) return { to: assertPoint(opts.to, 'to'), ...extra };
       if (hasEntity) {
         assertIntRange(opts.entityId, 'entityId', 1, 2147483647);
         return { entityId: opts.entityId, ...extra };
       }
-      assertFiniteNumber(opts.yaw, 'yaw');
-      assertFiniteNumber(opts.pitch, 'pitch');
-      return { yaw: opts.yaw, pitch: opts.pitch, ...extra };
+      if (hasYaw) assertFiniteNumber(opts.yaw, 'yaw');
+      if (hasPitch) assertFiniteNumber(opts.pitch, 'pitch');
+      return { ...(hasYaw && { yaw: opts.yaw }), ...(hasPitch && { pitch: opts.pitch }), ...extra };
     },
   }),
   defCap({
@@ -704,7 +703,7 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       { name: 'item', type: 'string', required: false, default: undefined, description: 'Target item name for craft, place_recipe, or slot_options.' },
       { name: 'itemRef', type: 'ItemRef', required: false, default: undefined, description: 'Optional generation-bound itemRef fence for click/quickMove/move/slot_options.' },
       { name: 'useTable', type: 'boolean', required: false, default: true, description: 'For craft/place_recipe: allow nearby crafting_table.' },
-      { name: 'recipe', type: '(string|null)[]', required: false, default: undefined, description: 'Optional 4- or 9-cell grid layout override for place_recipe.' },
+      { name: 'recipe', type: '(string|null)[]|{yield,cost}', required: false, default: undefined, description: 'Grid for place_recipe or {yield,cost} filter for craft.' },
       { name: 'windowId', type: 'number', required: false, default: undefined, description: 'Optional expected window ID fence.' },
       { name: 'generation', type: 'number', required: false, default: undefined, description: 'Optional expected window generation fence.' },
     ],
@@ -751,11 +750,26 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
         assertIntRange(out.count, 'count', 1, 64);
         assertBoolean(out.useTable, 'useTable');
         if (opts.recipe !== undefined) {
-          if (opts.action !== 'place_recipe') bad('Param "recipe" is only valid for place_recipe.');
-          if (!Array.isArray(opts.recipe) || (opts.recipe.length !== 4 && opts.recipe.length !== 9)) {
-            bad('Param "recipe" must be a 4- or 9-element array of item names or null.');
+          if (opts.action === 'craft') {
+            assertPlainObject(opts.recipe, 'recipe');
+            rejectUnknownKeys(opts.recipe, ['yield', 'cost'], 'recipe');
+            assertIntRange(opts.recipe.yield, 'recipe.yield', 1, 64);
+            assertPlainObject(opts.recipe.cost, 'recipe.cost');
+            const costEntries = Object.entries(opts.recipe.cost);
+            if (!costEntries.length) bad('Param "recipe.cost" must be a non-empty ingredient map.');
+            const cost = {};
+            for (const [k, v] of costEntries) {
+              const norm = normalizeRegistryName(k, 'recipe.cost');
+              assertIntRange(v, `recipe.cost.${norm}`, 1, 64);
+              cost[norm] = v;
+            }
+            out.recipe = { yield: opts.recipe.yield, cost };
+          } else {
+            if (!Array.isArray(opts.recipe) || (opts.recipe.length !== 4 && opts.recipe.length !== 9)) {
+              bad('Param "recipe" must be a 4- or 9-element array of item names or null.');
+            }
+            out.recipe = opts.recipe.map((cell, idx) => (cell === null || cell === undefined ? null : normalizeRegistryName(cell, `recipe[${idx}]`)));
           }
-          out.recipe = opts.recipe.map((cell, idx) => (cell === null || cell === undefined ? null : normalizeRegistryName(cell, `recipe[${idx}]`)));
         }
       } else if (opts.action === 'slot_options') {
         if (opts.slot === undefined) bad('Param "slot" is required for window action "slot_options".');

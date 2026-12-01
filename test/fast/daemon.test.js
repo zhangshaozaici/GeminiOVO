@@ -274,7 +274,10 @@ test('handover measures free-body time only; neither recovery, a background leas
   now+=13; await dispatch('mc.observe',{what:'state'}); now+=40; await dispatch('mc.observe',{what:'state'});
   assert.equal(stats().body_timeline.lease_to_first_rpc_ms.calls,1);
   assert.equal(stats().body_timeline.lease_to_first_rpc_ms.avg_ms,13);
-  await assert.rejects(start('busy'),{code:E.BODY_BUSY});
+  const queuedBusy=await start('busy');
+  assert.equal(queuedBusy.state,'queued');
+  assert.equal(queuedBusy.queue_pos,1);
+  await core.call('stop',{job_id:queuedBusy.job_id});
   assert.equal(stats().handover_gap_ms.calls,0);
   now+=1000; await finish(); now+=5;
   await start('one'); await core.call('status',{job_id:first.job_id});
@@ -2235,12 +2238,18 @@ test('queued VITAL_ESCAPE survives 4th resample hop, resampleReflex rejection, a
   revokeGate.resolve(true);
   await escapeStarted.promise;
   const replies=await Promise.allSettled([rs1,rs2]);
-  const reservation=replies.find(r=>r.status==='fulfilled')?.value;
+  assert.equal(replies.every(r=>r.status==='fulfilled'),true);
+  const values=replies.map(r=>r.value);
+  const reservation=values.find(v=>v?.phase==='waiting_for_body');
+  const queuedReply=values.find(v=>v?.state==='queued');
   assert.equal(reservation?.phase,'waiting_for_body');
-  assert.equal(replies.find(r=>r.status==='rejected')?.reason.code,E.BODY_BUSY);
+  assert.equal(queuedReply?.state,'queued');
+  assert.equal(queuedReply?.queue_pos,1);
   const job=core.jobs.get(reservation.job_id);
+  const queuedJob=core.jobs.get(queuedReply.job_id);
   escapeGate.resolve();
   assert.equal((await job.done).state,'ok');
+  assert.equal((await queuedJob.done).state,'ok');
   await idle3;
   assert.deepEqual(log3, ['mc.look', 'mc.move']);
 });
@@ -5913,7 +5922,10 @@ test('fast reflex admission, job reservation, rejection metrics, return intent, 
   assert.equal(same.job_id,reservation.job_id);
   assert.equal(same.phase,'waiting_for_body');
   await assert.rejects(core.call('run_script',{...args,code:'return 3;'}),{code:E.REQUEST_CONFLICT});
-  await assert.rejects(core.call('run_script',{...args,request_id:'unrelated'}),{code:E.BODY_BUSY});
+  const unrelatedQueued=await core.call('run_script',{...args,request_id:'unrelated'});
+  assert.equal(unrelatedQueued.state,'queued');
+  assert.equal(unrelatedQueued.queue_pos,1);
+  await core.call('stop',{job_id:unrelatedQueued.job_id});
 
   longGate.resolve({ status: 'ok', effects: 'confirmed' });
   await longReflex;

@@ -3,221 +3,35 @@ import { ERROR_CODES as E, ContractError } from '../contracts/index.js';
 import { decisionForObservation, evaluateCombatEatPreemption, isEscapeDisposition } from './combat/defense-planner.js';
 import { bindEpisodeCache, buildFullCombatKit, createCombatEpisodeStore, episodeForDecision, evaluateDefenseIntent, shieldBlockInput } from './combat/defense-adapter.js';
 import { UnreachableTargetCache, assessReflexThreat, buildCombatSnapshot, entityPos, targetKeyOf } from './combat/targeting.js';
+import { AUTONOMY_TIERS, FATAL_HAZARDS, StopLatch, snapshotActiveReflex } from './autonomy/stop-latch.js';
+import {
+  ANCHOR_KINDS,
+  AnchorLeashManager,
+  DEFAULT_LEASH_RADII,
+  RETURN_BLOCKED_COOLDOWN_MS,
+  copyPoint,
+  isValidPoint,
+  isWithinLeash,
+  pointDistance,
+  toCellKey,
+  toRegionKey,
+} from './autonomy/anchor-leash.js';
+import {
+  BREATH_REFUGE_COOLDOWN_MS,
+  BackoffLedger,
+  MAINTENANCE_BACKOFF_MS,
+  VITAL_BACKOFF_BASE_MS,
+  VITAL_BACKOFF_MAX_MS,
+  extractDestPoint,
+  resolveExitKeyValue,
+  resolveStateSigValue,
+} from './autonomy/backoff-ledger.js';
 
-/**
- * Six-tier arbitration priority scale (lowest integer = highest priority).
- */
-export const AUTONOMY_TIERS = Object.freeze({
-  VITAL_ESCAPE: 10,
-  THREAT_RESPONSE: 20,
-  COMBAT_DEFENSE: 30,
-  BODY_MAINTENANCE: 40,
-  COGNITIVE_TASK: 50,
-  IDLE_AUTONOMY: 60,
-});
-
-/**
- * Only fatal hazards that justify breaking stop-latch quiescence with a safe-only vital escape.
- */
-export const FATAL_HAZARDS = Object.freeze(new Set(['lava', 'fire', 'suffocation', 'drowning']));
-
-export function snapshotActiveReflex(lease, epoch) {
-  if (!lease || lease.epoch !== epoch || lease.signal?.aborted || !['reflex', 'fall-water'].includes(lease.jobId)) return null;
-  return { tier:lease.tier, action:lease.action, hazard:lease.hazard ?? null, target:lease.target ?? null };
-}
-
-export const ANCHOR_KINDS = Object.freeze({
-  WORK: 'work',
-  BASE: 'base',
-});
-
-const DEFAULT_LEASH_RADII = Object.freeze({
-  work: 12,
-  base: 24,
-});
-
-const VITAL_BACKOFF_BASE_MS = 500;
-const VITAL_BACKOFF_MAX_MS = 2000;
-const BREATH_REFUGE_COOLDOWN_MS = 1500;
-const RETURN_STABLE_WINDOW_MS = 1500;
-const RETURN_BLOCKED_COOLDOWN_MS = 3000;
-const DROP_BACKOFF_MS = 5000;
-const DROP_MOVE_RESET_DIST = 0.35;
+export { AUTONOMY_TIERS, FATAL_HAZARDS, StopLatch, snapshotActiveReflex, ANCHOR_KINDS, isWithinLeash };
 
 const isIdlePickup = (tier, ruleId, action, entityId) =>
   (tier === AUTONOMY_TIERS.IDLE_AUTONOMY || tier == null) &&
   (ruleId === 'idle_pickup' || (action === 'mc.move' && entityId != null));
-
-function isValidPoint(pos) {
-  return Boolean(pos && typeof pos === 'object' && Number.isFinite(pos.x) && Number.isFinite(pos.y) && Number.isFinite(pos.z));
-}
-
-function copyPoint(pos) {
-  return { x: Number(pos.x), y: Number(pos.y), z: Number(pos.z) };
-}
-
-function pointDistance(a, b) {
-  if (!isValidPoint(a) || !isValidPoint(b)) return Infinity;
-  return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
-}
-
-function toCellKey(pos) {
-  if (!isValidPoint(pos)) return null;
-  return `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
-}
-
-function toRegionKey(pos) {
-  if (!isValidPoint(pos)) return 'unknown';
-  return `${Math.floor(pos.x / 4)},${Math.floor(pos.y / 4)},${Math.floor(pos.z / 4)}`;
-}
-
-function extractDestPoint(obj) {
-  if (!obj || typeof obj !== 'object') return null;
-  if (isValidPoint(obj.to)) return obj.to;
-  if (isValidPoint(obj.pos)) return obj.pos;
-  if (isValidPoint(obj)) return obj;
-  return null;
-}
-
-function resolveExitKeyValue(explicitKey, destObj) {
-  if (typeof explicitKey === 'string' && explicitKey.length > 0) return explicitKey;
-  const pt = extractDestPoint(destObj);
-  return toCellKey(pt) ?? 'none';
-}
-
-function resolveStateSigValue(explicitSig, obs, sectionRev) {
-  if (explicitSig !== undefined && explicitSig !== null && String(explicitSig).length > 0) {
-    return String(explicitSig);
-  }
-  const flow = obs?.waterFlowSig ?? obs?.flowSig ?? obs?.waterFlowRev ?? null;
-  const rev = Number.isFinite(sectionRev) ? sectionRev : 0;
-  return flow != null ? `rev:${rev}:flow:${flow}` : `rev:${rev}`;
-}
-
-/**
- * Checks whether a 3D position lies within an active leash radius (+ optional margin).
- */
-export function isWithinLeash(pos, leash, extraMargin = 0) {
-  if (!leash || !isValidPoint(leash.pos)) return true;
-  if (!isValidPoint(pos)) return false;
-  const margin = Number.isFinite(extraMargin) ? extraMargin : 0;
-  const limit = Math.max(0, (Number.isFinite(leash.radius) ? leash.radius : 0) + margin);
-  return pointDistance(pos, leash.pos) <= limit;
-}
-
-/**
- * Lifecycle-independent stop latch.
- * Once stopped, background autonomy remains halted across death/respawn/dimension/epoch changes
- * until an explicit resumeAutonomy() call. Explicit cognitive commands may run via allowCognitiveTask()
- * without unlocking idle or background autonomous chains.
- */
-export class StopLatch {
-  constructor({ clock = Date.now, halted = false, autonomyMode = null, haltOrigin = 'none', haltQuerySeq = null } = {}) {
-    this._clock = clock;
-    const initialHalted = autonomyMode !== null ? autonomyMode === 'halted' : Boolean(halted);
-    this.autonomyMode = initialHalted ? 'halted' : 'active';
-    this.haltOrigin = initialHalted ? haltOrigin : 'none';
-    this.haltQuerySeq = initialHalted ? (haltQuerySeq ?? null) : null;
-    this.stopGeneration = 0;
-    this.haltedAt = initialHalted ? this._clock() : null;
-    this.lastStopAt = initialHalted ? this.haltedAt : 0;
-    this.cognitiveAllowed = !initialHalted;
-    this.lastLifecycleEvent = null;
-    Object.defineProperties(this, {
-      _lifecycleSeq: { value: 0, writable: true, enumerable: false },
-      _commandSeq: { value: 0, writable: true, enumerable: false },
-    });
-  }
-
-  get halted() {
-    return this.autonomyMode === 'halted';
-  }
-
-  set halted(value) {
-    this.autonomyMode = value ? 'halted' : 'active';
-  }
-
-  stop(now = this._clock(), { origin = 'tool_stop', querySeq = null } = {}) {
-    if (!Number.isFinite(now)) {
-      throw new ContractError(E.BAD_ARGUMENT, 'StopLatch.stop(now) requires a finite timestamp.');
-    }
-    if (origin !== 'tool_stop' && origin !== 'owner_chat') {
-      throw new ContractError(E.BAD_ARGUMENT, `Invalid StopLatch halt origin "${origin}".`);
-    }
-    const preserveOwnerFence =
-      this.autonomyMode === 'halted' &&
-      this.haltOrigin === 'owner_chat' &&
-      this.haltQuerySeq != null &&
-      origin === 'tool_stop' &&
-      querySeq == null;
-    this.autonomyMode = 'halted';
-    if (!preserveOwnerFence) {
-      this.haltOrigin = origin;
-      this.haltQuerySeq = querySeq ?? null;
-    }
-    this.stopGeneration += 1;
-    this.haltedAt = now;
-    this.lastStopAt = now;
-    this.cognitiveAllowed = false;
-    return this.stopGeneration;
-  }
-
-  cancelTask(now = this._clock()) {
-    if (!Number.isFinite(now)) {
-      throw new ContractError(E.BAD_ARGUMENT, 'StopLatch.cancelTask(now) requires a finite timestamp.');
-    }
-    this.stopGeneration += 1;
-    this.lastStopAt = now;
-    return this.stopGeneration;
-  }
-
-  /**
-   * Lifecycle transitions (death/respawn/dimension) never silently unlock a halted StopLatch.
-   */
-  onLifecycle(event, now) {
-    this.lastLifecycleEvent = event ?? null;
-    this._lifecycleSeq += 1;
-    if (now !== undefined && now !== null) {
-      if (!Number.isFinite(now)) {
-        throw new ContractError(E.BAD_ARGUMENT, 'StopLatch.onLifecycle(event, now) requires a finite timestamp.');
-      }
-      this.lastStopAt = Math.max(this.lastStopAt ?? 0, now);
-    }
-    return this.snapshot();
-  }
-
-  /**
-   * Permits an explicit new user command (COGNITIVE_TASK) while keeping background autonomy halted.
-   */
-  allowCognitiveTask() {
-    this.cognitiveAllowed = true;
-    this._commandSeq += 1;
-  }
-
-  /**
-   * Explicitly resumes all autonomous tiers while preserving lastStopAt fencing.
-   */
-  resumeAutonomy() {
-    this.autonomyMode = 'active';
-    this.haltOrigin = 'none';
-    this.haltQuerySeq = null;
-    this.haltedAt = null;
-    this.cognitiveAllowed = true;
-  }
-
-  snapshot() {
-    return {
-      autonomyMode: this.autonomyMode,
-      haltOrigin: this.haltOrigin,
-      haltQuerySeq: this.haltQuerySeq,
-      lastStopAt: this.lastStopAt,
-      stopGeneration: this.stopGeneration,
-      halted: this.halted,
-      haltedAt: this.haltedAt,
-      cognitiveAllowed: this.cognitiveAllowed,
-    };
-  }
-}
 
 /**
  * Six-tier priority arbiter producing typed proposals for Daemon BodySlot.
@@ -237,20 +51,21 @@ export class AutonomyStack {
     this._dimension = dimension ?? null;
     this.unreachableCache = unreachableCache ?? new UnreachableTargetCache();
     this.setFallWaterReflex(fallWaterReflex);
-    this.retreatBlock = null;
     this._rules = [];
     this._seq = 0;
-    this._anchors = { work: null, base: null };
-    this._anchorMeta = { work: null, base: null };
-    this._returnIntent = null;
-    this._blockedReturn = null;
-    this._lastThreatAt = null;
-    this._lastDrowningVitalAt = null;
-    this._vitalExitBackoffs = new Map();
-    this._breathRefuge = null;
-    this._activeVitalHazard = null;
-    this._lastVitalProposal = null;
-    this._dropBackoffs = new Map();
+    this._anchorManager = new AnchorLeashManager({
+      get epoch() { return self.epoch; },
+      get worldProfile() { return self._worldProfile; },
+      get dimension() { return self._dimension; },
+      get stopLatch() { return self.stopLatch; },
+      get readinessState() { return self._readinessState; },
+      syncExternalSignals: (obs) => this._syncExternalSignals(obs),
+    });
+    const self = this;
+    this._backoffs = new BackoffLedger({
+      get epoch() { return self.epoch; },
+      get stopLatch() { return self.stopLatch; },
+    });
     this.reports = new WeakSet();
     this._lastLifecycleSeq = this.stopLatch._lifecycleSeq ?? 0;
     this._lastCommandSeq = this.stopLatch._commandSeq ?? 0;
@@ -264,6 +79,34 @@ export class AutonomyStack {
     this._combatRecovery = null;
     this._lastKnockbackWaitHint = null;
   }
+
+  get _anchors() { return this._anchorManager._anchors; }
+  set _anchors(v) { this._anchorManager._anchors = v; }
+  get _anchorMeta() { return this._anchorManager._anchorMeta; }
+  set _anchorMeta(v) { this._anchorManager._anchorMeta = v; }
+  get _returnIntent() { return this._anchorManager._returnIntent; }
+  set _returnIntent(v) { this._anchorManager._returnIntent = v; }
+  get _blockedReturn() { return this._anchorManager._blockedReturn; }
+  set _blockedReturn(v) { this._anchorManager._blockedReturn = v; }
+  get _lastThreatAt() { return this._anchorManager._lastThreatAt; }
+  set _lastThreatAt(v) { this._anchorManager._lastThreatAt = v; }
+  get _lastDrowningVitalAt() { return this._anchorManager._lastDrowningVitalAt; }
+  set _lastDrowningVitalAt(v) { this._anchorManager._lastDrowningVitalAt = v; }
+
+  get retreatBlock() { return this._backoffs.retreatBlock; }
+  set retreatBlock(v) { this._backoffs.retreatBlock = v; }
+  get _vitalExitBackoffs() { return this._backoffs._vitalExitBackoffs; }
+  set _vitalExitBackoffs(v) { this._backoffs._vitalExitBackoffs = v; }
+  get _breathRefuge() { return this._backoffs._breathRefuge; }
+  set _breathRefuge(v) { this._backoffs._breathRefuge = v; }
+  get _activeVitalHazard() { return this._backoffs._activeVitalHazard; }
+  set _activeVitalHazard(v) { this._backoffs._activeVitalHazard = v; }
+  get _lastVitalProposal() { return this._backoffs._lastVitalProposal; }
+  set _lastVitalProposal(v) { this._backoffs._lastVitalProposal = v; }
+  get _dropBackoffs() { return this._backoffs._dropBackoffs; }
+  set _dropBackoffs(v) { this._backoffs._dropBackoffs = v; }
+  get _maintenanceBackoffs() { return this._backoffs._maintenanceBackoffs; }
+  set _maintenanceBackoffs(v) { this._backoffs._maintenanceBackoffs = v; }
 
   attachCombat(owner) {
     this._combatOwner = owner;
@@ -328,23 +171,12 @@ export class AutonomyStack {
     this.retreatBlock = null;
   }
 
-  _clearWorkState({ clearAnchor = true, clearBlocked = true } = {}) {
-    if (clearAnchor) {
-      this._anchors.work = null;
-      this._anchorMeta.work = null;
-    }
-    this._returnIntent = null;
-    this._lastThreatAt = null;
-    this._lastDrowningVitalAt = null;
-    if (clearBlocked) {
-      this._blockedReturn = null;
-    }
+  _clearWorkState(opts) {
+    this._anchorManager.clearWorkState(opts);
   }
 
   _assertAnchorKind(kind) {
-    if (kind !== ANCHOR_KINDS.WORK && kind !== ANCHOR_KINDS.BASE) {
-      throw new ContractError(E.BAD_ARGUMENT, `Unknown anchor kind "${kind}". Expected "work" or "base".`);
-    }
+    this._anchorManager.assertAnchorKind(kind);
   }
 
   _findMatchingThreat(threats, cand, { leash = null, margin = 0 } = {}) {
@@ -371,6 +203,7 @@ export class AutonomyStack {
     this._vitalExitBackoffs.clear();
     this._breathRefuge = null;
     this._dropBackoffs.clear();
+    this._maintenanceBackoffs.clear();
     this._activeVitalHazard = null;
     this._lastVitalProposal = null;
     this._activeEat = null;
@@ -410,9 +243,11 @@ export class AutonomyStack {
     if (lifecycleSeq !== this._lastLifecycleSeq) {
       this._lastLifecycleSeq = lifecycleSeq;
       this._clearWorkState();
+      this._maintenanceBackoffs.clear();
     }
     if (commandSeq !== this._lastCommandSeq || obs?.newCommand === true || obs?.explicitTaskResume === true) {
       this._lastCommandSeq = commandSeq;
+      this._maintenanceBackoffs.clear();
       this.notifyNewCommand();
       if (this._readinessState === 'recovering') {
         this._readinessState = 'available';
@@ -453,139 +288,34 @@ export class AutonomyStack {
    * Sets a fixed `'work'` or `'base'` anchor for leash containment and post-threat return.
    */
   setAnchor(kind, anchor) {
-    this._assertAnchorKind(kind);
-    if (anchor === null || anchor === undefined) {
-      this.clearAnchor(kind);
-      return null;
-    }
-    if (typeof anchor !== 'object' || Array.isArray(anchor)) {
-      throw new ContractError(E.BAD_ARGUMENT, `Anchor "${kind}" must be an object or null.`);
-    }
-    const rawPos = anchor.pos ?? anchor;
-    if (!isValidPoint(rawPos)) {
-      throw new ContractError(E.BAD_ARGUMENT, `Anchor "${kind}" requires finite numeric x, y, z coordinates.`);
-    }
-    if (kind === ANCHOR_KINDS.BASE && (anchor.source === 'idle_pickup' || anchor.source === 'pickup')) {
-      throw new ContractError(E.BAD_ARGUMENT, 'Idle pickup short anchors cannot be promoted to base anchors.');
-    }
-    const radius = anchor.radius === undefined || anchor.radius === null
-      ? DEFAULT_LEASH_RADII[kind]
-      : anchor.radius;
-    if (typeof radius !== 'number' || !Number.isFinite(radius) || radius <= 0) {
-      throw new ContractError(E.BAD_ARGUMENT, `Anchor "${kind}".radius must be a finite positive number.`);
-    }
-    const worldProfile = anchor.worldProfile ?? anchor.profile ?? this._worldProfile ?? null;
-    if (worldProfile !== null && (typeof worldProfile !== 'string' || !worldProfile.trim())) {
-      throw new ContractError(E.BAD_ARGUMENT, `Anchor "${kind}".worldProfile must be a non-empty string or null.`);
-    }
-    const dimension = anchor.dimension ?? this._dimension ?? null;
-    if (dimension !== null && (typeof dimension !== 'string' || !dimension.trim())) {
-      throw new ContractError(E.BAD_ARGUMENT, `Anchor "${kind}".dimension must be a non-empty string or null.`);
-    }
-    const entry = {
-      worldProfile: worldProfile ? worldProfile.trim() : null,
-      dimension: dimension ? dimension.trim() : null,
-      epoch: anchor.epoch !== undefined ? anchor.epoch : this.epoch,
-      stopGeneration: anchor.stopGeneration !== undefined ? anchor.stopGeneration : this.stopLatch.stopGeneration,
-      pos: copyPoint(rawPos),
-      radius,
-      source: anchor.source ?? (kind === ANCHOR_KINDS.BASE ? 'profile' : 'work'),
-    };
-    this._anchors[kind] = entry;
-    this._anchorMeta[kind] = {
-      lifecycleSeq: this.stopLatch._lifecycleSeq ?? 0,
-      commandSeq: this.stopLatch._commandSeq ?? 0,
-    };
-    this._clearWorkState({ clearAnchor: false });
-    return this.getAnchor(kind);
+    return this._anchorManager.setAnchor(kind, anchor);
   }
 
   getAnchor(kind) {
-    this._assertAnchorKind(kind);
-    if (!this._isAnchorValid(kind)) {
-      if (kind === ANCHOR_KINDS.WORK) {
-        this._anchors.work = null;
-        this._anchorMeta.work = null;
-      }
-      return null;
-    }
-    const entry = this._anchors[kind];
-    return entry ? { ...entry, pos: copyPoint(entry.pos) } : null;
+    return this._anchorManager.getAnchor(kind);
   }
 
   clearAnchor(kind) {
-    this._assertAnchorKind(kind);
-    const existed = Boolean(this._anchors[kind]);
-    this._anchors[kind] = null;
-    this._anchorMeta[kind] = null;
-    if (this._returnIntent?.anchorKind === kind) {
-      this.clearReturnIntent();
-    }
-    if (this._blockedReturn?.anchorKind === kind) {
-      this._blockedReturn = null;
-    }
-    return existed;
+    return this._anchorManager.clearAnchor(kind);
   }
 
-  _isAnchorValid(kind, {
-    profile = this._worldProfile,
-    dimension = this._dimension,
-    epoch = this.epoch,
-    stopGeneration = this.stopLatch.stopGeneration,
-  } = {}) {
-    const entry = this._anchors[kind];
-    const meta = this._anchorMeta[kind];
-    if (!entry) return false;
-    if (entry.worldProfile != null && profile != null && entry.worldProfile !== profile) return false;
-    if (entry.dimension != null && dimension != null && entry.dimension !== dimension) return false;
-    if (kind === ANCHOR_KINDS.WORK) {
-      if (entry.epoch != null && epoch != null && entry.epoch !== epoch) return false;
-      if (entry.stopGeneration != null && stopGeneration != null && entry.stopGeneration !== stopGeneration) return false;
-      if (meta && meta.lifecycleSeq !== (this.stopLatch._lifecycleSeq ?? 0)) return false;
-      if (meta && meta.commandSeq !== (this.stopLatch._commandSeq ?? 0)) return false;
-    }
-    return true;
+  _isAnchorValid(kind, opts) {
+    return this._anchorManager.isAnchorValid(kind, opts);
   }
 
   /**
    * Resolves the currently active leash (`work` takes precedence over `base` when valid).
    */
-  resolveActiveLeash({ profile, dimension, epoch, stopGeneration } = {}) {
-    const scope = {
-      profile: profile !== undefined ? profile : this._worldProfile,
-      dimension: dimension !== undefined ? dimension : this._dimension,
-      epoch: epoch !== undefined ? epoch : this.epoch,
-      stopGeneration: stopGeneration !== undefined ? stopGeneration : this.stopLatch.stopGeneration,
-    };
-    for (const kind of [ANCHOR_KINDS.WORK, ANCHOR_KINDS.BASE]) {
-      if (this._isAnchorValid(kind, scope)) {
-        const entry = this._anchors[kind];
-        return { kind, ...entry, pos: copyPoint(entry.pos) };
-      }
-    }
-    return null;
+  resolveActiveLeash(opts) {
+    return this._anchorManager.resolveActiveLeash(opts);
   }
 
   isWithinLeash(pos, leash, extraMargin = 0) {
     return isWithinLeash(pos, leash, extraMargin);
   }
 
-  _armReturnIntent(leash, { now, epoch, stopGeneration, profile, dimension } = {}) {
-    if (!leash || this.stopLatch.halted) return;
-    this._returnIntent = {
-      anchorKind: leash.kind,
-      anchorPos: copyPoint(leash.pos),
-      radius: leash.radius,
-      epoch,
-      stopGeneration,
-      profile: profile ?? null,
-      dimension: dimension ?? null,
-      lifecycleSeq: this.stopLatch._lifecycleSeq ?? 0,
-      commandSeq: this.stopLatch._commandSeq ?? 0,
-      armedAt: now,
-      threatClearedAt: null,
-      inProgress: this._returnIntent?.anchorKind === leash.kind ? Boolean(this._returnIntent.inProgress) : false,
-    };
+  _armReturnIntent(leash, opts) {
+    this._anchorManager.armReturnIntent(leash, opts);
   }
 
   /**
@@ -593,309 +323,23 @@ export class AutonomyStack {
    * should be proposed after threats subside and a stability window elapses.
    */
   evaluatePostThreatReturn(obs = {}) {
-    this._syncExternalSignals(obs);
-    if (this.stopLatch.halted || this._readinessState === 'recovering') {
-      this._returnIntent = null;
-      return null;
-    }
-    const threatSample = obs?.threatSample ?? null;
-    const epoch = obs?.epoch !== undefined ? obs.epoch : this.epoch;
-    const stopGeneration = obs?.stopGeneration !== undefined ? obs.stopGeneration : this.stopLatch.stopGeneration;
-    if (epoch !== this.epoch || stopGeneration !== this.stopLatch.stopGeneration) {
-      this._returnIntent = null;
-      return null;
-    }
-    const hp = obs?.hp ?? obs?.health ?? threatSample?.hp ?? threatSample?.health;
-    if (obs?.dead === true || (Number.isFinite(hp) && hp <= 0)) {
-      this._returnIntent = null;
-      return null;
-    }
-    if (obs?.returnBlocked === true || obs?.returnRouteSafe === false || obs?.safeRouteAvailable === false || obs?.routeSafe === false) {
-      this._returnIntent = null;
-      return null;
-    }
-    const ownerTier = obs?.activeSlotTier ?? obs?.currentOwnerTier ?? null;
-    const foregroundActive = Boolean(obs?.foregroundActive);
-    const allowExistingInProgress = Boolean(obs?._allowExistingInProgress && this._returnIntent?.inProgress === true && !foregroundActive);
-    if ((foregroundActive || ownerTier === AUTONOMY_TIERS.COGNITIVE_TASK) && !allowExistingInProgress) {
-      return null;
-    }
-
-    const now = obs?.sampleAt ?? obs?.now ?? threatSample?.sampleAt ?? Date.now();
-    const profile = obs?.profile ?? obs?.worldProfile ?? threatSample?.scope?.profile ?? this._worldProfile;
-    const dimension = obs?.dimension ?? threatSample?.scope?.dimension ?? this._dimension;
-    const leash = this.resolveActiveLeash({ profile, dimension, epoch, stopGeneration });
-    if (!leash) {
-      this._returnIntent = null;
-      return null;
-    }
-
-    const pos = obs?.pos ?? threatSample?.pos ?? null;
-    if (!isValidPoint(pos)) return null;
-
-    const threats = obs?.threats ?? threatSample?.threats ?? [];
-    const dw = obs?.damageWindow ?? threatSample?.damageWindow ?? null;
-    const hasExplicitNonDrowning = Boolean(dw && Object.hasOwn(dw, 'lastNonDrowningDamageAt'));
-    const recentDamageAt = hasExplicitNonDrowning
-      ? (dw.lastNonDrowningDamageAt ?? null)
-      : (dw?.lastDamageAt ?? null);
-    const stableWindowMs = Number.isFinite(obs?.stableWindowMs) && obs.stableWindowMs >= 0
-      ? obs.stableWindowMs
-      : RETURN_STABLE_WINDOW_MS;
-    const isDrowningVital = obs?.vital?.hazard === 'drowning';
-    if (isDrowningVital && Number.isFinite(now)) {
-      this._lastDrowningVitalAt = now;
-    }
-    const dwEntries = Array.isArray(dw?.events) ? dw.events : (Array.isArray(dw?.entries) ? dw.entries : null);
-    const recentEntries = !hasExplicitNonDrowning && dwEntries && Number.isFinite(now)
-      ? dwEntries.filter((e) => Number.isFinite(e?.at) && now >= e.at && now - e.at < stableWindowMs)
-      : null;
-    const allRecentEntriesDrowning = Boolean(
-      recentEntries &&
-      recentEntries.length > 0 &&
-      recentEntries.every((e) => e.cause === 'drowning')
-    );
-    const suppressedLegacyDrowningDamage = Boolean(
-      !hasExplicitNonDrowning &&
-      (
-        allRecentEntriesDrowning ||
-        (Number.isFinite(this._lastDrowningVitalAt) &&
-          Number.isFinite(recentDamageAt) &&
-          recentDamageAt <= this._lastDrowningVitalAt + 250 &&
-          (threats?.length ?? 0) === 0)
-      )
-    );
-    const hasRecentDamage =
-      !isDrowningVital &&
-      !suppressedLegacyDrowningDamage &&
-      Number.isFinite(recentDamageAt) &&
-      Number.isFinite(now) &&
-      now >= recentDamageAt &&
-      now - recentDamageAt < stableWindowMs;
-    const shouldArmThreat =
-      obs?.inThreat === true ||
-      Boolean(obs?.vital && !isDrowningVital) ||
-      hasRecentDamage;
-    const hasOngoingThreat =
-      shouldArmThreat ||
-      isDrowningVital ||
-      (Array.isArray(threats) && threats.length > 0);
-
-    if (shouldArmThreat) {
-      this._lastThreatAt = now;
-      this._armReturnIntent(leash, { now, epoch, stopGeneration, profile, dimension });
-      return null;
-    }
-    if (hasOngoingThreat) {
-      if (
-        this._returnIntent &&
-        this._returnIntent.anchorKind === leash.kind &&
-        this._returnIntent.epoch === epoch &&
-        this._returnIntent.stopGeneration === stopGeneration
-      ) {
-        this._returnIntent.threatClearedAt = null;
-      }
-      return null;
-    }
-
-    const returnRange = Number.isFinite(obs?.returnRange) && obs.returnRange >= 0
-      ? obs.returnRange
-      : Math.min(4, Math.max(1, Math.floor(leash.radius * 0.25) || 1));
-    const distToAnchor = pointDistance(pos, leash.pos);
-    const outsideLeash = !this.isWithinLeash(pos, leash);
-    const inProgress = Boolean(
-      this._returnIntent?.inProgress &&
-      this._returnIntent.anchorKind === leash.kind &&
-      this._returnIntent.epoch === epoch &&
-      this._returnIntent.stopGeneration === stopGeneration
-    );
-
-    if (distToAnchor <= returnRange || (!outsideLeash && !inProgress && obs?.forceReturn !== true)) {
-      if (distToAnchor <= returnRange || !outsideLeash) {
-        this._returnIntent = null;
-      }
-      return null;
-    }
-
-    const sectionRev =
-      obs?.localSectionRev ??
-      threatSample?.scope?.localSectionRev ??
-      obs?.sectionRev ??
-      obs?.terrainRev ??
-      threatSample?.scope?.sectionRev ??
-      0;
-    const cellKey = toCellKey(pos);
-    if (
-      this._blockedReturn &&
-      now < this._blockedReturn.until &&
-      this._blockedReturn.epoch === epoch &&
-      this._blockedReturn.sectionRev === sectionRev &&
-      this._blockedReturn.cellKey === cellKey &&
-      this._blockedReturn.anchorKind === leash.kind
-    ) {
-      return null;
-    }
-    this._blockedReturn = null;
-
-    const explicitClearedAt = Number.isFinite(obs?.threatClearedAt)
-      ? obs.threatClearedAt
-      : (Number.isFinite(obs?.lastThreatAt) ? obs.lastThreatAt : null);
-    const hasMatchingReturnIntent = Boolean(
-      this._returnIntent &&
-      this._returnIntent.anchorKind === leash.kind &&
-      this._returnIntent.epoch === epoch &&
-      this._returnIntent.stopGeneration === stopGeneration
-    );
-    const hasThreatHistory = Boolean(
-      hasMatchingReturnIntent ||
-      explicitClearedAt !== null ||
-      Number.isFinite(this._lastThreatAt) ||
-      obs?.hasThreatHistory === true
-    );
-    if (!hasThreatHistory) {
-      return null;
-    }
-    if (!hasMatchingReturnIntent) {
-      this._armReturnIntent(leash, { now, epoch, stopGeneration, profile, dimension });
-    }
-    if (this._returnIntent.threatClearedAt === null) {
-      this._returnIntent.threatClearedAt = explicitClearedAt ?? now;
-    }
-    const refClearedAt = explicitClearedAt ?? this._returnIntent.threatClearedAt;
-    if (Number.isFinite(now) && Number.isFinite(refClearedAt) && now - refClearedAt < stableWindowMs) {
-      return null;
-    }
-
-    this._returnIntent.inProgress = true;
-    return {
-      kind: 'autonomy_proposal',
-      ruleId: 'post_threat_return',
-      tier: AUTONOMY_TIERS.IDLE_AUTONOMY,
-      id: 'mc.move',
-      action: 'mc.move',
-      args: {
-        to: copyPoint(leash.pos),
-        range: returnRange,
-        route: 'safe',
-        maxBreak: 0,
-        maxPlace: 0,
-        timeoutMs: 6000,
-      },
-      safeOnly: true,
-      allowEdit: false,
-      anchorKind: leash.kind,
-      anchorPos: copyPoint(leash.pos),
-      leashRadius: leash.radius,
-      epoch,
-      stopGeneration,
-      sampleAt: Number.isFinite(now) ? now : null,
-    };
+    return this._anchorManager.evaluatePostThreatReturn(obs);
   }
 
   _vitalBackoffKey(hazard, regionKey, exitKey) {
-    return `${hazard ?? 'unknown'}|${regionKey ?? 'unknown'}|${exitKey ?? 'none'}`;
+    return this._backoffs.vitalBackoffKey(hazard, regionKey, exitKey);
   }
 
-  _isVitalExitBackedOff({ hazard, regionKey, exitKey, stateSig, epoch, now }) {
-    const key = this._vitalBackoffKey(hazard, regionKey, exitKey);
-    const entry = this._vitalExitBackoffs.get(key);
-    if (!entry) return false;
-    if (entry.epoch !== epoch || entry.stateSig !== stateSig || (Number.isFinite(now) && now >= entry.until)) {
-      this._vitalExitBackoffs.delete(key);
-      return false;
-    }
-    return true;
+  _isVitalExitBackedOff(opts) {
+    return this._backoffs.isVitalExitBackedOff(opts);
   }
 
   _clearOtherVitalHazardBackoffs(currentHazard) {
-    if (!currentHazard) return;
-    if (this._activeVitalHazard && this._activeVitalHazard !== currentHazard) {
-      for (const [key, entry] of this._vitalExitBackoffs.entries()) {
-        if (entry.hazard !== currentHazard) {
-          this._vitalExitBackoffs.delete(key);
-        }
-      }
-    }
-    this._activeVitalHazard = currentHazard;
+    this._backoffs.clearOtherVitalHazardBackoffs(currentHazard);
   }
 
-  _resolveVitalExitInternal(intent, { obs = null, pos = null, sectionRev = null, epoch = undefined, now = undefined } = {}) {
-    if (!intent || intent.tier !== AUTONOMY_TIERS.VITAL_ESCAPE) {
-      return { accepted: true, intent: intent ?? null };
-    }
-    const hazard = intent.hazard ?? null;
-    if (hazard) this._clearOtherVitalHazardBackoffs(hazard);
-
-    const effPos = pos ?? intent.pos ?? obs?.pos ?? null;
-    const effSectionRev =
-      sectionRev ??
-      intent.localSectionRev ??
-      intent.sectionRev ??
-      obs?.localSectionRev ??
-      obs?.sectionRev ??
-      obs?.terrainRev ??
-      0;
-    const effEpoch = epoch !== undefined ? epoch : (intent.epoch !== undefined ? intent.epoch : this.epoch);
-    const effNow = Number.isFinite(now) ? now : (Number.isFinite(intent.sampleAt) ? intent.sampleAt : Date.now());
-
-    let regionKey = intent.regionKey ?? intent.waterRegionKey ?? obs?.regionKey ?? obs?.waterRegionKey ?? toRegionKey(effPos);
-    let exitKey = resolveExitKeyValue(intent.exitKey ?? obs?.exitKey, intent.args?.to ?? intent.args);
-    let stateSig = resolveStateSigValue(intent.stateSig ?? obs?.stateSig, obs, effSectionRev);
-    let nextArgs = intent.args;
-
-    const refuge=this._breathRefuge;
-    if (hazard === 'drowning' && !intent.critical && refuge?.epoch === effEpoch &&
-        refuge.regionKey === regionKey && effNow < refuge.until) {
-      return { accepted:false, intent:null, rejectedInfo:{ hazard, regionKey, exitKey, stateSig } };
-    }
-
-    if (this._isVitalExitBackedOff({ hazard, regionKey, exitKey, stateSig, epoch: effEpoch, now: effNow })) {
-      const alternateExits = intent.alternateExits ?? obs?.alternateExits ?? obs?.vital?.alternateExits ?? null;
-      let switched = false;
-      if (Array.isArray(alternateExits)) {
-        for (const alt of alternateExits) {
-          const altDest = extractDestPoint(alt);
-          const altExitKey = resolveExitKeyValue(alt?.exitKey, altDest);
-          const altRegionKey = alt?.regionKey ?? alt?.waterRegionKey ?? regionKey;
-          const altStateSig =
-            alt?.stateSig !== undefined && alt?.stateSig !== null && String(alt.stateSig).length > 0
-              ? String(alt.stateSig)
-              : (obs ? resolveStateSigValue(null, obs, effSectionRev) : stateSig);
-          if (!this._isVitalExitBackedOff({ hazard, regionKey: altRegionKey, exitKey: altExitKey, stateSig: altStateSig, epoch: effEpoch, now: effNow })) {
-            if (altDest) {
-              if (intent.args && typeof intent.args === 'object' && 'to' in intent.args) {
-                nextArgs = { ...intent.args, to: copyPoint(altDest) };
-              } else {
-                nextArgs = { ...(intent.args ?? {}), to: copyPoint(altDest) };
-              }
-            }
-            regionKey = altRegionKey;
-            exitKey = altExitKey;
-            stateSig = altStateSig;
-            switched = true;
-            break;
-          }
-        }
-      }
-      if (!switched) {
-        return {
-          accepted: false,
-          intent: null,
-          rejectedInfo: { hazard, regionKey, exitKey, stateSig },
-        };
-      }
-    }
-
-    return {
-      accepted: true,
-      intent: {
-        ...intent,
-        args: nextArgs,
-        regionKey,
-        exitKey,
-        stateSig,
-      },
-    };
+  _resolveVitalExitInternal(intent, opts) {
+    return this._backoffs.resolveVitalExitInternal(intent, opts);
   }
 
   /**
@@ -906,69 +350,24 @@ export class AutonomyStack {
     return this._resolveVitalExitInternal(intent, opts).intent;
   }
 
-  isDropBackedOff({
-    dropId,
-    dropPos = null,
-    emptySlots = null,
-    dropSpawnKey = null,
-    dropApproach = null,
-    dropCapacity = null,
-    dimension = null,
-    epoch = this.epoch,
-    stopGeneration = this.stopLatch.stopGeneration,
-    now = Date.now(),
-  } = {}) {
-    if (dropId == null) return false;
-    const entry = this._dropBackoffs.get(dropId);
-    if (!entry) return false;
-    if (
-      (Number.isFinite(now) && now >= entry.until) ||
-      entry.epoch !== epoch ||
-      entry.stopGeneration !== stopGeneration ||
-      (dimension != null && entry.dimension != null && dimension !== entry.dimension) ||
-      (dropSpawnKey != null && entry.dropSpawnKey != null && dropSpawnKey !== entry.dropSpawnKey) ||
-      (dropApproach != null && entry.dropApproach != null && dropApproach !== entry.dropApproach) ||
-      (Number.isFinite(dropCapacity) && Number.isFinite(entry.dropCapacity)
-        ? dropCapacity > entry.dropCapacity
-        : Number.isFinite(emptySlots) && Number.isFinite(entry.emptySlots) && emptySlots > entry.emptySlots) ||
-      (isValidPoint(dropPos) && isValidPoint(entry.dropPos) && pointDistance(dropPos, entry.dropPos) > DROP_MOVE_RESET_DIST)
-    ) {
-      this._dropBackoffs.delete(dropId);
-      return false;
-    }
-    return true;
+  isDropBackedOff(opts) {
+    return this._backoffs.isDropBackedOff(opts);
   }
 
   clearDropBackoff(dropId) {
-    if (dropId != null) this._dropBackoffs.delete(dropId);
+    this._backoffs.clearDropBackoff(dropId);
   }
 
-  _recordDropBackoff({
-    dropId,
-    dropPos = null,
-    emptySlots = null,
-    dropSpawnKey = null,
-    dropApproach = null,
-    dropCapacity = null,
-    dimension = null,
-    epoch = this.epoch,
-    stopGeneration = this.stopLatch.stopGeneration,
-    now = Date.now(),
-    reason = null,
-  } = {}) {
-    if (dropId == null) return null;
-    const entry = {
-      dropId, dropSpawnKey, dropApproach, dropCapacity, dimension,
-      dropPos: isValidPoint(dropPos) ? copyPoint(dropPos) : null,
-      emptySlots: Number.isFinite(emptySlots) ? emptySlots : null,
-      epoch,
-      stopGeneration,
-      blockedAt: now,
-      until: now + DROP_BACKOFF_MS,
-      reason: reason ?? 'blocked',
-    };
-    this._dropBackoffs.set(dropId, entry);
-    return entry;
+  _recordDropBackoff(opts) {
+    return this._backoffs.recordDropBackoff(opts);
+  }
+
+  isMaintenanceBackedOff(opts) {
+    return this._backoffs.isMaintenanceBackedOff(opts);
+  }
+
+  clearMaintenanceBackoffs() {
+    this._backoffs.clearMaintenanceBackoffs();
   }
 
   /**
@@ -1001,6 +400,9 @@ export class AutonomyStack {
     targetId = null,
     dropPos = null,
     emptySlots = null,
+    item = null,
+    slot = null,
+    foodLevel = null,
     dropSpawnKey, dropApproach, dropCapacity, dimension,
     preempted = false,
     knockbackWaitMs = null,
@@ -1036,6 +438,50 @@ export class AutonomyStack {
 
     if (tier === AUTONOMY_TIERS.BODY_MAINTENANCE && (ruleId === 'reflex_eat' || effAction === 'mc.use')) {
       this._activeEat = null;
+      const maintKey = ruleId ?? 'reflex_eat';
+      const candItem = item ?? args?.held ?? args?.item ?? null;
+      const candSlot = slot ?? null;
+      const candFood = Number.isFinite(foodLevel) ? foodLevel : null;
+      const isSuccess = !effThrew && (effStatus === 'ok' || effStatus === 'confirmed');
+      const isFailure = effThrew || (
+        effStatus === 'blocked' ||
+        effStatus === 'failed' ||
+        effStatus === 'error' ||
+        effStatus === 'unconfirmed' ||
+        effStatus === 'partial' ||
+        effStatus === 'timeout'
+      );
+      if (isSuccess) {
+        this._maintenanceBackoffs.delete(maintKey);
+        return { recorded: true, kind: 'body_maintenance', cleared: true, ruleId: maintKey };
+      }
+      if (isFailure) {
+        const prev = this._maintenanceBackoffs.get(maintKey);
+        const sameSig = Boolean(
+          prev &&
+          prev.epoch === epoch &&
+          prev.item === candItem &&
+          prev.slot === candSlot &&
+          prev.foodLevel === candFood
+        );
+        const failures = sameSig ? prev.failures + 1 : 1;
+        const backoffMs = MAINTENANCE_BACKOFF_MS[Math.min(failures - 1, MAINTENANCE_BACKOFF_MS.length - 1)];
+        const entry = {
+          ruleId: maintKey,
+          epoch,
+          stopGeneration,
+          item: candItem,
+          slot: candSlot,
+          foodLevel: candFood,
+          failures,
+          lastFailedAt: effNow,
+          until: effNow + backoffMs,
+          reason: effReason ?? (effThrew ? 'threw' : 'failed'),
+          threw: effThrew,
+        };
+        this._maintenanceBackoffs.set(maintKey, entry);
+        return { recorded: true, kind: 'body_maintenance', ...entry };
+      }
     }
 
     const succeeded = !effThrew && (
@@ -1171,70 +617,16 @@ export class AutonomyStack {
     return { recorded: false, reason: 'unhandled_outcome' };
   }
 
-  recordRetreatOutcome({ route = 'safe', reached = true, pos = null, localSectionRev = null, sectionRev = 0, epoch = this.epoch, now = Date.now() } = {}) {
-    if (reached === true) {
-      this.retreatBlock = null;
-      return null;
-    }
-    const effSectionRev = localSectionRev ?? sectionRev ?? 0;
-    const cellKey = toCellKey(pos);
-    const prev = this.retreatBlock;
-    const sameCell =
-      prev &&
-      prev.epoch === epoch &&
-      prev.sectionRev === effSectionRev &&
-      prev.cellKey === cellKey;
-    this.retreatBlock = {
-      epoch,
-      sectionRev: effSectionRev,
-      cellKey,
-      safeBlocked: (sameCell ? prev.safeBlocked : false) || route === 'safe',
-      wildernessBlocked: (sameCell ? prev.wildernessBlocked : false) || route === 'wilderness',
-      blockedAt: now,
-      until: now + 1500,
-    };
-    return this.retreatBlock;
+  recordRetreatOutcome(opts) {
+    return this._backoffs.recordRetreatOutcome(opts);
   }
 
   isRetreatSuppressed(pos, sectionRev = 0, epoch = this.epoch, now = Date.now(), localSectionRev = null) {
-    const prev = this.retreatBlock;
-    if (!prev) return false;
-    const effSectionRev =
-      sectionRev && typeof sectionRev === 'object'
-        ? (sectionRev.localSectionRev ?? sectionRev.sectionRev ?? 0)
-        : (localSectionRev ?? sectionRev ?? 0);
-    const cellKey = toCellKey(pos);
-    if (
-      (Number.isFinite(now) && now >= prev.until) ||
-      prev.epoch !== epoch ||
-      prev.sectionRev !== effSectionRev ||
-      prev.cellKey !== cellKey
-    ) {
-      return false;
-    }
-    return Boolean(prev.wildernessBlocked || this.stopLatch.halted);
+    return this._backoffs.isRetreatSuppressed(pos, sectionRev, epoch, now, localSectionRev);
   }
 
   _resolveRetreatRoute(pos, sectionRev, epoch, now) {
-    const cellKey = toCellKey(pos);
-    const prev = this.retreatBlock;
-    if (
-      !prev ||
-      now >= prev.until ||
-      prev.epoch !== epoch ||
-      prev.sectionRev !== sectionRev ||
-      prev.cellKey !== cellKey
-    ) {
-      this.retreatBlock = null;
-      return { suppressed: false, route: 'safe' };
-    }
-    if (prev.wildernessBlocked || this.stopLatch.halted) {
-      return { suppressed: true, route: null };
-    }
-    if (prev.safeBlocked && !this.stopLatch.halted) {
-      return { suppressed: false, route: 'wilderness' };
-    }
-    return { suppressed: false, route: 'safe' };
+    return this._backoffs.resolveRetreatRoute(pos, sectionRev, epoch, now);
   }
 
   ensureSlotRules() {
@@ -1356,6 +748,18 @@ export class AutonomyStack {
       if (tier === AUTONOMY_TIERS.IDLE_AUTONOMY && effForegroundActive && !isCognitiveActive) {
         rejected.push({ ruleId, tier, reason: 'foreground_reserved' });
         return false;
+      }
+      if (
+        tier === AUTONOMY_TIERS.BODY_MAINTENANCE &&
+        (ruleId === 'reflex_eat' || ((raw.id ?? raw.action) === 'mc.use' && raw.args?.held !== 'shield' && raw.args?.hand !== 'off'))
+      ) {
+        const candItem = raw.item ?? raw.args?.held ?? raw.args?.item ?? null;
+        const candSlot = raw.slot ?? null;
+        const candFood = raw.foodLevel ?? obs?.food ?? threatSample?.food ?? null;
+        if (this.isMaintenanceBackedOff({ ruleId, item: candItem, slot: candSlot, foodLevel: candFood, epoch, now })) {
+          rejected.push({ ruleId, tier, reason: 'maintenance_backoff' });
+          return false;
+        }
       }
       if (isIdlePickup(tier, ruleId, raw.id ?? raw.action, raw.args?.entityId)) {
         const dropId = raw.targetId ?? raw.args?.entityId ?? null;
@@ -1957,6 +1361,7 @@ export class AutonomyStack {
       };
     } else if (proposal.tier === AUTONOMY_TIERS.COGNITIVE_TASK) {
       this._activeEat = null;
+      this._maintenanceBackoffs.clear();
       this._clearWorkState({ clearAnchor: false, clearBlocked: false });
       if (this._readinessState === 'recovering') {
         this._readinessState = 'available';

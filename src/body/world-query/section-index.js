@@ -1,23 +1,16 @@
 import minecraftData from 'minecraft-data';
-import { TARGET_MC_VERSION } from '../../contracts/index.js';
+import {
+  AIR_BLOCKS,
+  FLUID_VOLUME_BLOCKS,
+  LAVA_BLOCKS,
+  TARGET_MC_VERSION,
+  WATER_VOLUME_BLOCKS,
+} from '../../contracts/index.js';
 import { DEFAULT_MIN_Y, DEFAULT_WORLD_HEIGHT, columnKey, sectionCoord, sectionKey } from './sphere-aabb.js';
 
 const SECTION_VOLUME = 4096;
 const DIRTY_RING_CAPACITY = 64;
-export const WATER_VOLUME_BLOCKS = Object.freeze(new Set([
-  'water',
-  'flowing_water',
-  'bubble_column',
-  'kelp',
-  'kelp_plant',
-  'seagrass',
-  'tall_seagrass',
-]));
-export const LAVA_BLOCKS = Object.freeze(new Set(['lava', 'flowing_lava']));
-export const FLUID_VOLUME_BLOCKS = new Set([
-  ...WATER_VOLUME_BLOCKS,
-  ...LAVA_BLOCKS,
-]);
+export { WATER_VOLUME_BLOCKS, LAVA_BLOCKS, FLUID_VOLUME_BLOCKS };
 export const CARDINAL_FACES = Object.freeze([
   [0, 1],   // 0: +X
   [0, -1],  // 1: -X
@@ -258,7 +251,7 @@ export function getRegistryTables(blocksByStateId, blocksByName, fallbackMcData 
 
     const isLava = LAVA_BLOCKS.has(name);
     const isWaterVol = WATER_VOLUME_BLOCKS.has(name);
-    const isAir = name === 'air' || name === 'cave_air' || name === 'void_air';
+    const isAir = AIR_BLOCKS.has(name);
     const fullDef = def.states ? def : (baseDef?.states ? baseDef : null);
     const hasWaterloggedState = Boolean(fullDef?.states?.some((s) => s.name === 'waterlogged'));
     const isWaterlogged = hasWaterloggedState && decodeBlockProperties(fullDef, sid).waterlogged === true;

@@ -1,4 +1,5 @@
 // Built-in Minecraft Java 1.20.1 vanilla survival knowledge cards (zero I/O, zero external deps).
+import { isOreYDeviated } from './survival-rules.js';
 
 export const KNOWLEDGE_CATEGORIES = Object.freeze([
   'starter',
@@ -22,6 +23,14 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '首夜若无床，用火把照亮 3x3 封闭土/石庇护所并留观察口，等天亮（timeOfDay < 12000）再出门。',
       '记录初始出生点或临时家址坐标，便于回城熔炼与死亡后寻回遗物。',
     ]),
+    micro: '入夜无床先封简易庇护所并插火把，记家址等天亮再出门。',
+    priority: 1,
+    cooldownMs: 300_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['decision_needed', 'queue_paused']),
+      dimensions: Object.freeze(['overworld']),
+      failureReasons: Object.freeze(['missing_home', 'bed_unsafe', 'night_danger']),
+    }),
   }),
   Object.freeze({
     id: 'starter_tools_progression',
@@ -35,6 +44,13 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '石斧/铁斧在 Java 1.20.1 单击伤害高于同级剑（但冷却更慢），前期可兼顾砍树与爆发清怪。',
       '下矿前始终保留备用木棍与圆石/原木，避免主镐断掉后无工具脱困。',
     ]),
+    micro: '镐级严格分层：石镐挖铁，铁镐挖钻/金/红石，钻镐挖黑曜石/残骸。',
+    priority: 2,
+    cooldownMs: 180_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['decision_needed', 'queue_paused']),
+      failureReasons: Object.freeze(['needs_tool', 'tool_broken', 'no_tool', 'missing_tool', 'pickaxe_tier']),
+    }),
   }),
   Object.freeze({
     id: 'starter_food_shelter',
@@ -48,6 +64,15 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '缺动物时优先打草收集小麦种子种田，或采甜浆果/烤马铃薯过渡，避免生吃腐肉与毒马铃薯。',
       '生命值低于 10 且附近有怪时先脱离视线、举盾或垫高再进食。',
     ]),
+    micro: '1.20.1 饱食>=18才回血、<=6不能疾跑；低血低食先脱离安全补熟食。',
+    priority: 2,
+    cooldownMs: 180_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['decision_needed', 'queue_paused', 'vital_emergency']),
+      failureReasons: Object.freeze(['low_food', 'low_health', 'hungry', 'starving', 'need_food', 'food_low']),
+      hpMax: 12,
+      foodMax: 16,
+    }),
   }),
   Object.freeze({
     id: 'starter_wood_charcoal',
@@ -61,6 +86,14 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '1.20.1 怪物仅在方块光照等级为 0 时生成，矿道每隔 10~12 格插一根火把即可基本压制刷怪。',
       '岩浆桶可烧 100 物品、煤炭块烧 80 物品，批量烧矿建议优先用高炉（速度翻倍）。',
     ]),
+    micro: '缺煤可直接熔炉烧原木制木炭造火把；矿道每10格插火把抑怪。',
+    priority: 1,
+    cooldownMs: 240_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['decision_needed', 'queue_paused']),
+      noTorchesWithLogs: true,
+      failureReasons: Object.freeze(['no_targets_found', 'missing_fuel', 'missing_torch']),
+    }),
   }),
   Object.freeze({
     id: 'starter_death_recovery',
@@ -74,6 +107,12 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '到达死亡点附近先清怪与确认危险源（岩浆/深坑/苦力怕），再扫描并核对背包净增。',
       '死亡点只是线索而非证据：掉落物可能已烧毁、超时消失或被其他玩家拾取，核实后再报数。',
     ]),
+    micro: '掉落物仅加载时计5分钟消失；整备武器食物再近deathPos，先清危再核实拾取。',
+    priority: 3,
+    cooldownMs: 60_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['death']),
+    }),
   }),
 
   // --- Mining & Y-Level Distribution (4) ---
@@ -89,6 +128,15 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '挖钻石首选 Y=-58 或 Y=-59：空气暴露减产机制让封闭鱼骨矿道收益极稳，且脚下紧贴基岩少掉岩浆。',
       '下界远古残骸峰值在 Y=15（主要分布 Y=8~22），需钻石镐以上挖掘。',
     ]),
+    micro: '1.20.1 最佳矿层: 煤96/铜48/铁16/青金石0/金-16/红石钻-59/残骸15。',
+    priority: 3,
+    cooldownMs: 120_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['decision_needed', 'queue_paused']),
+      playbooks: Object.freeze(['gather', 'survey']),
+      failureReasons: Object.freeze(['no_targets_found', 'stalled', 'stall_deferred']),
+      oreYDeviated: true,
+    }),
   }),
   Object.freeze({
     id: 'mining_branch_and_cave',
@@ -102,6 +150,15 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '1.20.1 常见地下含水层（水淹洞穴），若无水肺/门换气手段优先绕行或堵水改道。',
       '矿道入口做明显火把标记（如火把统一插右侧，回城时火把在左侧即朝出口），避免迷路。',
     ]),
+    micro: '深层找钻优先封闭鱼骨矿道（间隔3格）；遇含水洞无换气手段先改道。',
+    priority: 2,
+    cooldownMs: 240_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['decision_needed', 'queue_paused']),
+      playbooks: Object.freeze(['gather']),
+      yMax: 0,
+      failureReasons: Object.freeze(['no_path', 'insufficient_air', 'stalled']),
+    }),
   }),
   Object.freeze({
     id: 'mining_lava_safety',
@@ -115,6 +172,13 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '下界维度（ultrawarm）禁止倒水，需改用防火药水、方块封堵与潜行搭路应对岩浆。',
       '挖到砾石/沙子上方时脚底放火把可快速破坏整柱重力方块，防止窒息。',
     ]),
+    micro: '遇岩浆保持2格试探，主世界用水桶硬化通路，下界改方块封堵/抗火。',
+    priority: 3,
+    cooldownMs: 120_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['vital_emergency', 'death', 'decision_needed']),
+      hazards: Object.freeze(['lava', 'fire']),
+    }),
   }),
   Object.freeze({
     id: 'mining_fortune_silk',
@@ -128,6 +192,14 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '未出时运镐前，遇到钻石矿脉只需挖够附魔台/钻石镐用量，其余可标地标留待时运 III 再采。',
       '精准采集还能直接回收书架、玻璃、冰块与紫水晶母岩外的普通方块。',
     ]),
+    micro: '背包满时可将9粗矿合成粗矿块压缩空间，或先回城存箱再采。',
+    priority: 1,
+    cooldownMs: 240_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['decision_needed', 'queue_paused']),
+      playbooks: Object.freeze(['gather']),
+      failureReasons: Object.freeze(['inventory_full', 'bag_full', 'no_space']),
+    }),
   }),
 
   // --- Combat & Hazard Escape (3) ---
@@ -143,6 +215,13 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '多怪围攻时不要原地硬换血：后退卡窄口、利用地形高度差或先拉远进食回满状态再反打。',
       '疾跑第一击可打出高击退，对苦力怕可“疾跑敲一下后退”防引爆。',
     ]),
+    micro: '卫道士/猪灵蛮兵会破盾5秒，改拉扯走位或远程/方块阻挡，勿硬举盾换血。',
+    priority: 3,
+    cooldownMs: 120_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['vital_emergency', 'death', 'decision_needed', 'queue_paused']),
+      mobs: Object.freeze(['vindicator', 'piglin_brute']),
+    }),
   }),
   Object.freeze({
     id: 'combat_mobs_counters',
@@ -156,6 +235,13 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '连续 3 天未睡觉夜间会刷幻翼，定期在床睡一下或室内避夜可避免高空骚扰。',
       '女巫免疫大部分伤害药水并会投掷剧毒/虚弱，血量健康时疾跑近身连斩或远程拉弓解决。',
     ]),
+    micro: '苦力怕击退举盾、末影人搭2格顶棚避直视、女巫需近身爆发防喝药。',
+    priority: 2,
+    cooldownMs: 180_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['death', 'decision_needed', 'queue_paused']),
+      mobs: Object.freeze(['creeper', 'skeleton', 'enderman', 'witch', 'drowned', 'phantom']),
+    }),
   }),
   Object.freeze({
     id: 'combat_hazard_escape',
@@ -169,6 +255,14 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '站在岩浆块上按住潜行（Shift）可完全免疫烫伤，同时在水中享受气泡柱瞬间回满氧气。',
       '深坑脱困优先阶梯斜挖或确认上方安全后垫脚上行，禁止在有水流/岩浆/细雪处盲目硬顶。',
     ]),
+    micro: '水下可用木门造2格永久气穴或潜行站岩浆气泡柱换气，勿在低氧处死磕。',
+    priority: 3,
+    cooldownMs: 120_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['vital_emergency', 'death', 'decision_needed', 'queue_paused']),
+      hazards: Object.freeze(['drowning', 'suffocation', 'fall']),
+      failureReasons: Object.freeze(['insufficient_air', 'vital_trapped']),
+    }),
   }),
 
   // --- Farming, Villagers, Enchanting & Brewing (3) ---
@@ -184,6 +278,14 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '牛/羊用小麦繁殖，猪用胡萝卜/马铃薯/甜菜根，鸡用任意种子；繁殖后有 5 分钟冷却。',
       '收割前优先保留至少 1/3 种子或留种田，确保随时能补种循环。',
     ]),
+    micro: '1格水源润9x9耕地，甘蔗须紧邻水；耕地防跳踩并保留1/3种子。',
+    priority: 1,
+    cooldownMs: 240_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['decision_needed', 'queue_paused']),
+      playbooks: Object.freeze(['tend']),
+      failureReasons: Object.freeze(['no_water_nearby', 'no_farmland', 'no_seeds']),
+    }),
   }),
   Object.freeze({
     id: 'villager_trading_iron',
@@ -197,6 +299,13 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '保护村庄务必先插满火把并围墙封门，带“不祥之兆”效果前先喝牛奶再进村，避免触发袭击。',
       '经验修补（Mending）与耐久 III 附魔书是中后期装备永动的核心目标。',
     ]),
+    micro: '未交易村民可拆放工作站刷交易；带不祥之兆先喝牛奶再进村防袭击。',
+    priority: 1,
+    cooldownMs: 300_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['decision_needed']),
+      items: Object.freeze(['emerald', 'lectern', 'fletching_table']),
+    }),
   }),
   Object.freeze({
     id: 'enchanting_brewing_1201',
@@ -210,6 +319,13 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '水肺药水（粗制药水 + 河豚 + 红石 = 8 分钟）与夜视（金胡萝卜）可极大简化海底神殿与沉船探索。',
       '铁砧合并装备按二叉树两两合并（而非一本本硬砸主武器），能显著降低“过于昂贵”等级惩罚。',
     ]),
+    micro: '附魔台隔1格空隙围15书架达30级（空隙禁放火把地毯）；炼药先加下界疣。',
+    priority: 1,
+    cooldownMs: 300_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['decision_needed']),
+      items: Object.freeze(['enchanting_table', 'brewing_stand', 'anvil']),
+    }),
   }),
 
   // --- Late Game: Nether, Fortress, Stronghold, Dragon, Deep Dark (5) ---
@@ -225,6 +341,14 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '用金锭向猪灵以物易物可稳定获取末影珍珠、抗火药水、黑曜石与灵魂疾行书。',
       '记住下界门坐标并留圆石地标柱，灵魂沙峡谷与玄武岩三角洲地形极险，优先沿安全高度搭桥。',
     ]),
+    micro: '下界未穿金甲会被猪灵主动攻击；下界禁水禁床，落地先用圆石护门防恶魂。',
+    priority: 3,
+    cooldownMs: 120_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['dimension', 'death', 'decision_needed', 'vital_emergency']),
+      dimensions: Object.freeze(['the_nether']),
+      missingArmorPrefix: 'golden_',
+    }),
   }),
   Object.freeze({
     id: 'nether_fortress_blaze',
@@ -238,6 +362,14 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '凋灵骷髅高约 2.4 格：在要塞走廊过道距地面第 3 格横搭一排方块即可卡住它们安全输出。',
       '离开要塞前记得顺手带走几块灵魂沙与下界疣，回家建室内种植区即可量产药水。',
     ]),
+    micro: '打烈焰人喝抗火+举盾，走廊第3格横搭方块可卡住2.4格高凋灵骷髅。',
+    priority: 2,
+    cooldownMs: 180_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['vital_emergency', 'death', 'decision_needed']),
+      dimensions: Object.freeze(['the_nether']),
+      mobs: Object.freeze(['blaze', 'wither_skeleton']),
+    }),
   }),
   Object.freeze({
     id: 'stronghold_eye_of_ender',
@@ -251,6 +383,14 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '门前刷怪笼会刷蠹虫，先插满火把或敲掉刷怪笼，避免被推入下方岩浆池。',
       '若主世界要塞被洞穴切碎，重点检查石砖走廊与图书馆附近隐藏通道。',
     ]),
+    micro: '末地门前先设床定重生点并敲掉蠹虫刷怪笼，备12~16颗末影之眼。',
+    priority: 2,
+    cooldownMs: 240_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['decision_needed']),
+      dimensions: Object.freeze(['overworld']),
+      items: Object.freeze(['ender_eye']),
+    }),
   }),
   Object.freeze({
     id: 'end_dragon_fight',
@@ -264,6 +404,13 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '进入末地平台若刷在虚空边缘，潜行搭桥到主岛并用方块留退路；不要直视周围末影人。',
       '可用玻璃瓶右键龙息收集龙息药水材料，击杀后别忘拿经验并谨慎用末影珍珠穿折跃门。',
     ]),
+    micro: '进末地先拆柱顶水晶，潜行搭桥避虚空与末影人视线，远离紫色龙息。',
+    priority: 3,
+    cooldownMs: 120_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['dimension', 'death', 'vital_emergency', 'decision_needed']),
+      dimensions: Object.freeze(['the_end']),
+    }),
   }),
   Object.freeze({
     id: 'deep_dark_warden',
@@ -277,6 +424,13 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
       '监守者血量高达 500 且音爆穿透护甲与盾牌，纯生存遇到召唤优先静音潜行拉远 48 格以上等待其 60 秒后钻地消失。',
       '进城前标记撤离阶梯与临时安全箱，拿到迅捷潜行附魔书优先回传存档。',
     ]),
+    micro: '监守者音爆穿透护甲盾牌！立刻静音潜行拉远48格等60秒钻地消失。',
+    priority: 3,
+    cooldownMs: 120_000,
+    triggers: Object.freeze({
+      events: Object.freeze(['vital_emergency', 'death', 'decision_needed']),
+      mobs: Object.freeze(['warden']),
+    }),
   }),
 ]);
 
@@ -306,6 +460,148 @@ function tokenizeQuery(raw) {
     }
   }
   return [...tokens];
+}
+
+function normalizeDim(dim) {
+  if (typeof dim !== 'string' || !dim.trim()) return null;
+  return dim.trim().toLowerCase().replace(/^minecraft:/, '');
+}
+
+function normalizeTokenList(list) {
+  const out = new Set();
+  for (const item of Array.isArray(list) ? list : []) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().toLowerCase().replace(/^minecraft:/, '');
+    if (clean) out.add(clean);
+  }
+  return out;
+}
+
+/**
+ * Pure synchronous declarative trigger matcher for the 20 built-in 1.20.1 cards.
+ */
+export function matchKnowledgeTriggers(ctx = {}, { forgottenIds = null } = {}) {
+  const forgotten = forgottenIds instanceof Set
+    ? forgottenIds
+    : new Set(Array.isArray(forgottenIds) ? forgottenIds : []);
+  const eventType = typeof ctx.eventType === 'string' ? ctx.eventType.trim() : '';
+  const dim = normalizeDim(ctx.dimension);
+  const y = Number.isFinite(ctx.y) ? Math.floor(ctx.y) : null;
+  const hp = Number.isFinite(ctx.hp) ? ctx.hp : null;
+  const food = Number.isFinite(ctx.food) ? ctx.food : null;
+  const playbook = typeof ctx.playbook === 'string' ? ctx.playbook.trim().toLowerCase() : null;
+  const failureReason = typeof ctx.failureReason === 'string' ? ctx.failureReason.trim().toLowerCase() : null;
+  const hazards = normalizeTokenList(ctx.hazards);
+  const mobs = normalizeTokenList(ctx.mobs);
+  const items = normalizeTokenList(ctx.items);
+  const armorNames = normalizeTokenList(ctx.armorNames);
+  const hasGoldArmor = typeof ctx.hasGoldArmor === 'boolean'
+    ? ctx.hasGoldArmor
+    : [...armorNames].some((n) => n.startsWith('golden_'));
+  const noTorchesWithLogs = ctx.noTorchesWithLogs === true;
+
+  const matches = [];
+  for (const card of SURVIVAL_KNOWLEDGE_CARDS) {
+    if (forgotten.has(card.id)) continue;
+    const tr = card.triggers;
+    if (!tr) continue;
+
+    if (tr.events?.length && (!eventType || !tr.events.includes(eventType))) continue;
+    if (tr.dimensions?.length && (!dim || !tr.dimensions.includes(dim))) continue;
+    if (Number.isFinite(tr.yMin) && (y === null || y < tr.yMin)) continue;
+    if (Number.isFinite(tr.yMax) && (y === null || y > tr.yMax)) continue;
+    if (tr.playbooks?.length && (!playbook || !tr.playbooks.includes(playbook))) continue;
+
+    let score = (card.priority ?? 1) * 10;
+    let specificHits = 0;
+    let microOverride = null;
+
+    if (tr.missingArmorPrefix) {
+      const missing = tr.missingArmorPrefix === 'golden_'
+        ? !hasGoldArmor
+        : ![...armorNames].some((n) => n.startsWith(tr.missingArmorPrefix));
+      if (!missing) continue;
+      score += 12;
+      specificHits++;
+    }
+
+    if (tr.oreYDeviated) {
+      const dev = isOreYDeviated([...items], y, dim ?? 'overworld');
+      if (!dev || !dev.deviated) continue;
+      score += 18;
+      specificHits++;
+      microOverride = dev.wrongDimension
+        ? `${dev.ore}在${dev.band.dimension}最佳Y=${dev.band.bestY}(当前维度${dim ?? 'unknown'})`
+        : `${dev.ore}最佳Y=${dev.band.bestY}(当前Y=${dev.currentY}),建议到Y=${dev.band.recommendMinY}~${dev.band.recommendMaxY}采矿`;
+    }
+
+    if (tr.noTorchesWithLogs) {
+      if (!noTorchesWithLogs) continue;
+      score += 8;
+      specificHits++;
+    }
+
+    const hasConditionGroup = Boolean(
+      tr.hazards?.length ||
+      tr.mobs?.length ||
+      tr.failureReasons?.length ||
+      tr.items?.length ||
+      Number.isFinite(tr.hpMax) ||
+      Number.isFinite(tr.foodMax)
+    );
+
+    if (hasConditionGroup) {
+      let groupMatched = false;
+      if (tr.hazards?.length && tr.hazards.some((h) => hazards.has(h))) {
+        groupMatched = true;
+        score += 14;
+        specificHits++;
+      }
+      if (tr.mobs?.length && tr.mobs.some((m) => mobs.has(m))) {
+        groupMatched = true;
+        score += 14;
+        specificHits++;
+      }
+      if (tr.failureReasons?.length && failureReason && tr.failureReasons.includes(failureReason)) {
+        groupMatched = true;
+        score += 10;
+        specificHits++;
+      }
+      if (tr.items?.length && tr.items.some((it) => items.has(it))) {
+        groupMatched = true;
+        score += 8;
+        specificHits++;
+      }
+      if (Number.isFinite(tr.hpMax) && Number.isFinite(tr.foodMax)) {
+        if (hp !== null && food !== null && hp <= tr.hpMax && food <= tr.foodMax) {
+          groupMatched = true;
+          score += 10;
+          specificHits++;
+        }
+      } else if (Number.isFinite(tr.hpMax) && hp !== null && hp <= tr.hpMax) {
+        groupMatched = true;
+        score += 8;
+        specificHits++;
+      } else if (Number.isFinite(tr.foodMax) && food !== null && food <= tr.foodMax) {
+        groupMatched = true;
+        score += 8;
+        specificHits++;
+      }
+      if (!groupMatched) continue;
+    }
+
+    matches.push({
+      id: card.id,
+      card,
+      tip: microOverride ?? card.micro,
+      priority: card.priority ?? 1,
+      cooldownMs: card.cooldownMs ?? 180_000,
+      score: score + specificHits * 2,
+    });
+  }
+
+  matches.sort((a, b) => b.score - a.score || b.priority - a.priority || a.id.localeCompare(b.id));
+  return matches;
 }
 
 export function searchSurvivalKnowledge({ query = '', category = null, tags = null, limit = 5 } = {}) {

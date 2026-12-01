@@ -1,7 +1,7 @@
 import * as itemCatalog from '../../contracts/item-catalog.js';
+import * as blockClasses from '../../contracts/block-classes.js';
 import { classifyReceipt } from '../../contracts/protocol.js';
 import * as boxHelpersMod from './box-helpers.js';
-import * as miningHelpersMod from './mining-helpers.js';
 import * as containerHelpersMod from './container-helpers.js';
 import * as craftHelpersMod from './craft-helpers.js';
 
@@ -19,6 +19,8 @@ function defineGlobal(name, mod) {
 defineGlobal('__ITEM_CATALOG', itemCatalog);
 defineGlobal('__PROTOCOL', { classifyReceipt });
 defineGlobal('__BOX_HELPERS', boxHelpersMod);
+defineGlobal('__BLOCK_CLASSES', blockClasses);
+const miningHelpersMod = await import('./mining-helpers.js');
 defineGlobal('__MINING_HELPERS', miningHelpersMod);
 defineGlobal('__CORE_HELPERS', await import('./core-helpers.js'));
 defineGlobal('__CONTAINER_HELPERS', containerHelpersMod);

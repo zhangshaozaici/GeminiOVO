@@ -1,6 +1,6 @@
 # GeminiOVO
 
-面向 **Antigravity 桌面端** 的本地 **Minecraft Java 1.20.1** 原版纯生存 AI 伙伴系统（当前版本：**V6**）。
+面向 **Antigravity 桌面端** 的本地 **Minecraft Java 1.20.1** 原版纯生存 AI 伙伴系统（当前版本：**V6.1**）。
 
 Antigravity 负责高层决策与目标下发，本机 Node.js 常驻 Daemon 负责物理身体控制、协议 763 键鼠执行、寻路导航、战斗生存反射、策略护栏与服务端回执核验。**零外部模型 SDK/Key、零 TTS、服务端零 Mod。**
 
@@ -10,10 +10,10 @@ Antigravity 负责高层决策与目标下发，本机 Node.js 常驻 Daemon 负
 
 - **零额外依赖边界**：不接入外部 LLM API Key、不包含 TTS、不要求 Minecraft 客户端或服务端安装任何 Mod；直接通过标准 Minecraft 1.20.1（协议 763）连接本地局域网或原版服务器。
 - **8 MCP 工具 + 8 通用 Playbook + 13 物理原语**：
-  - 常规生存直接调用内置 Playbook 或单次提交多步本地 `pipeline`（支持 `$ref` 传递已核验方块锚点与物品，无需逐步回调外脑）；新增 `memory` 工具承载本档/跨档持久记忆、20 张 MC 1.20.1 生存知识卡、里程碑与等待唤醒条件，以及连续停滞指纹避让。
-  - 仅 13 个玩家级键鼠物理原语（`mc.*`），扩展 `itemRef` 附魔/耐久句柄、通用窗口槽位探测与动态摆配方、战斗单租约检查点 `prep` 连招；所有方块/背包/窗口写入以服务端入站包核验，状态存疑如实上报 `effects: unknown`，不以本地预测冒充成功。
+  - 常规生存直接调用内置 Playbook、前台有界 FIFO 排队（上限 6 条，异常/新指令自动 `queue_paused` 暂停并支持 `queue: "resume" | "clear"`）或单次提交多步本地 `pipeline`（支持运行/排队中 `append`/`revise` 与 `$ref` 实证传递）；`run_script` 可附带每回合 `intent`/`reason` 驱动内存回合状态机（`<runtime_state>.turn` 与异步 `decision_needed` 解耦）；`memory` 工具承载本档/跨档持久记忆、20 张 MC 1.20.1 生存知识卡、里程碑与等待唤醒条件，以及连续停滞指纹避让。
+  - 仅 13 个玩家级键鼠物理原语（`mc.*`），支持 `itemRef` 附魔/耐久句柄、复活快捷栏强制同步与饮品消耗实证（药水/牛奶/蜂蜜瓶）、通用窗口槽位探测与配方过滤/手工摆槽、战斗单租约检查点 `prep` 连招、同块门类原位交互与单轴转头；所有方块/背包/窗口写入以服务端入站包核验，状态存疑如实上报 `effects: unknown`，不以本地预测冒充成功。
 - **安全沙箱与策略护栏**：脚本在独立 `--permission` + `ShadowRealm` 子进程中执行，宿主侧统一通过 `acorn` AST 拦截未授权导入；游戏聊天与告示牌恒作不可信数据；本机配置绑定 `owners` 与可选 `friends` 白名单（三档信任与承诺实证核销），斜杠命令经 `CommandPolicy` 审计。
-- **物理寻路、水域通行与战术闭环**：`RegionGraph` 区域图提示 + 姿态图滚动加权 A*（`w = 1.35`）+ 统一执行器核验移动与预算内编辑；支持水下气穴（门/气泡柱/岩浆块潜行）分阶段换气与船只放/上/划/下/回收渡水闭环；`TacticalFrame` 随启动与 RPC 回执注入有界地形、危害与库存证据；`Encounter` 与 `AutonomyStack` 共用接战、掩护、脱离与恢复判断。
+- **物理寻路、水域通行与战术闭环**：`RegionGraph` 区域图提示 + 姿态图滚动加权 A*（`w = 1.35`）+ 统一执行器核验移动与预算内编辑；`route: "safe"` 默认允许开关木门/栅栏门（保持零破放块），导航全局禁止跳落踩踏耕地；支持水下气穴（门/气泡柱/岩浆块潜行、优先近岸侧移）分阶段换气与船只渡水回收闭环；`TacticalFrame` 随启动与 RPC 回执注入有界地形、危害与库存证据；`Encounter` 与 `AutonomyStack` 共用接战、掩护、脱离、进食退避与恢复判断。
 - **可观测与可对比**：内置全链路指标追踪（作业耗时、Token 估算、状态压缩率、写确认率、起手延迟、反射统计），支持 `npm run metrics` 一键生成诊断报告及与历史基线对比。
 
 ---
@@ -63,13 +63,13 @@ flowchart LR
 
 | 工具 | 读写 | 用途 |
 | :--- | :---: | :--- |
-| `status` | 只读 | 查看连接/实例状态、找回作业回执、查询 `plan_id` 进度或指标快照 |
+| `status` | 只读 | 查看连接/实例状态、队列与回合态摘要、找回作业回执、查询 `plan_id` 进度或指标快照 |
 | `connect` | 写 | 按本机预设档案幂等连接 Minecraft 服务器 |
-| `disconnect` | 写 | 显式退服并停止自动重连 |
+| `disconnect` | 写 | 显式退服并清空队列、停止自动重连 |
 | `say` | 写 | 主人优先单行游戏聊天通道（拒绝 `/` 指令与换行） |
-| `get_events` | 只读 | 唯一等待与游标事件入口（支持 `wait_mode: "attention"` 与 `decision_needed`/`wait_triggered` 唤醒） |
-| `run_script` | 写 | 执行内置 Playbook、多步本地 `pipeline` 或沙箱自定义 JS |
-| `stop` | 写 | 取消指定作业/计划，或触发 `StopLatch` 全面停手不断线 |
+| `get_events` | 只读 | 唯一等待与游标事件入口（支持 `wait_mode: "attention"` 与 `decision_needed`/`queue_paused`/`wait_triggered` 唤醒） |
+| `run_script` | 写 | 执行内置 Playbook、多步本地 `pipeline`（支持 `append`/`revise`）、前台 FIFO 排队与 `queue: "resume" \| "clear"`、沙箱自定义 JS，可附带 `intent`/`reason` |
+| `stop` | 写 | 取消指定作业/计划（含排队项），或清空队列并触发 `StopLatch` 全面停手不断线 |
 | `memory` | 读/写 | 本档/跨档持久记忆、地标、里程碑与等待唤醒、承诺核销与 MC 1.20.1 生存知识卡检索（查询类动作离线可读） |
 
 ### 8 个通用生存 Playbook
@@ -152,23 +152,23 @@ npm run metrics -- -c docs/benchmarks/records/2026-11-29-v52-home-smelt-combat-4
 
 ## 测试体系与当前验证状态
 
-> **验证范围说明**：V6 现行版本已通过全部静态架构守卫、契约与插件校验、快测、集成测、协议 763 离线闭环仿真（含 9/9 MCP 综合基准）与断连重附着冒烟；**V6 版本的 MC 1.20.1 原版局域网实机复测待执行**，离线仿真成绩不替代真服实测。
+> **验证范围说明**：V6 已完成首轮 MC 1.20.1 原版局域网实机测试（端口 `7556`，完整记录见 [`docs/benchmarks/2026-12-01-v6-lan-live-issues-7556.md`](docs/benchmarks/2026-12-01-v6-lan-live-issues-7556.md)），暴露的 9 类问题已按根因在 **V6.1** 全部修复并补齐回归测试。V6.1 现行版本已通过全部静态架构守卫、契约与插件校验、快测、集成测、协议 763 离线闭环仿真（含 9/9 MCP 综合基准）与断连重附着冒烟；**V6.1 版本的 MC 1.20.1 原版局域网实机复测待执行**，离线仿真成绩不替代真服实测。
 
-| 验证层级 | 命令 | 当前实测结果（V6） |
+| 验证层级 | 命令 | 当前实测结果（V6.1） |
 | :--- | :--- | :--- |
 | 契约与生成文档同步 | `npm run check:api` | 7 份生成文档一致通过 |
-| 插件清单与字节上限 | `npm run check:plugin` | OK（`playbooks-index` 3,695 B、`api-index` 12,086 B、`companion` 1,346 B、`rules` 2,644 B） |
-| 快速单测与架构守卫 | `npm run test:fast` | **1,142 / 1,142** 通过（36 份测试文件，118 模块 / 431 边无环零外部 LLM/TTS；注：满核高并发下个别墙钟寻路断言可能抖动，`--test-concurrency=2` 全通过） |
+| 插件清单与字节上限 | `npm run check:plugin` | OK（`playbooks-index` 3,695 B、`api-index` 12,086 B、`companion` 1,346 B、`rules` 2,671 B、`SKILL` 3,811 B） |
+| 快速单测与架构守卫 | `npm run test:fast`（`--test-concurrency=2`） | **1,163 / 1,163** 通过（39 份测试文件，118 模块 / 431 边无环零外部 LLM/TTS） |
 | 进程联调集成测试 | `npm run test:integration` | **9 / 9** 通过（Bridge + Daemon + Runner 全链路） |
-| 协议 763 离线仿真 | `npm run test:offline` | **102 / 102** 通过（9 份仿真测试：含物理闭环、复杂导航、战斗原型、对抗故障、生存剧本与 9/9 MCP 基准；注：与快测并跑时 2 份时间敏感仿真受负载影响，单独复跑均全通过） |
-| 端到端离线基准 | `npm run bench:offline` | **9 / 9** 生存目标达成，0 剧本失败，详见 [`docs/benchmarks/README.md`](docs/benchmarks/README.md) |
+| 协议 763 离线仿真 | `npm run test:offline`（`--test-concurrency=2`） | **102 / 102** 通过（9 份仿真测试：含物理闭环、复杂导航、战斗原型、对抗故障、生存剧本与 9/9 MCP 基准） |
+| 端到端离线基准 | `npm run bench:offline` | **9 / 9** 生存目标达成，0 剧本失败，起手 P95 `190.6 ms`，详见 [`docs/benchmarks/README.md`](docs/benchmarks/README.md) |
 | 断连重附着冒烟 | `demo-smoke.mjs --offline-only --isolated` | Bridge #2 复用同一 `daemon_instance_id` 无断线通过（8 工具校验通过） |
 
 ---
 
 ## 真实测试数据与迭代优化成果
 
-项目经历了 **V5 重构 -> V5.1/V5.2 挖矿与流水线演进 -> V5.3 根因攻坚 -> V6 记忆、自主唤醒、泛化操控与水域/社交闭环** 四阶段迭代。仓库已完整留存 **4 份真实 MC 1.20.1 局域网联机实测原始 JSON** 与 **V5.3 离线仿真基准数据**：
+项目经历了 **V5 重构 -> V5.1/V5.2 挖矿与流水线演进 -> V5.3 根因攻坚 -> V6 记忆与泛化闭环（含 7556 真服实测） -> V6.1 真服根因修复、前台排队与回合状态机** 五阶段迭代。仓库已完整留存 **4 份真实 MC 1.20.1 局域网联机原始 JSON**、**1 份 V6 局域网 7556 真服实测问题记录** 与 **离线仿真基准数据**：
 
 | 阶段 / 实测记录 | 环境类型 | 时长 / 作业 | 写确认率 | `mc.move` 异常率 / P95 | 起手延迟 P95 (`lease_to_first_input_ms`) | 关键观察与后续动作 |
 | :--- | :--- | :--- | ---: | :--- | ---: | :--- |
@@ -177,7 +177,8 @@ npm run metrics -- -c docs/benchmarks/records/2026-11-29-v52-home-smelt-combat-4
 | V5.1/V5.2 挖矿 (`10512`) | 真服局域网 | 1h22m / 59 作业 | **97.8%** | 12.7% 阻塞 / **978.9 ms** | **149.78 ms** | 3,442 次写确认、1,390 挖掘实得、3,946 掉落拾取；但内联 JS 占比过高（55/59）且 `out_of_reach` 446 次 |
 | V5.2 回家烧矿遇怪 (`4744`) | 真服局域网 | 18m17s / 14 作业 | 91.9% | 38.1% / 25,000.6 ms | 881.80 ms | 4 次阵亡（9 epoch）、非指令聊天卡滞、战斗薄弱与 `trip_deadline`(5)，直接催生 V5.3 根因改造 |
 | V5.3 根因修复基线 | 本地 763 仿真基准 | 9/9 目标 | 100% 离线 | 0 剧本失败 | **195.81 ms**（离线基准） | 解耦读写围栏、重构战斗防御适配与无阻塞闲聊、剔除过度保守预算与 `write_fence` 误判 |
-| V6 记忆与泛化闭环（现行） | 本地 763 仿真（待真服复测） | 9/9 目标（1,142 快测） | 100% 离线 | 0 剧本失败 | **217.03 ms**（离线 MCP 基准） | 落地 `memory` 双层记忆/知识卡/唤醒与停滞避让、`itemRef`/窗口泛化/`prep` 连招、水下/划船与三档信任社交 |
+| V6 首轮真服实测 (`7556`) | 真服局域网 | 31m15s / 87 作业 | 93.4% | 33.0%（294 次） | —（详见问题记录） | 均摊 Token 降至 **533.3**、85.1% 首窗完成；暴露复活选槽致吃喝失效、火把烧炭、农耕漏收踩田、关门寻路等 9 类根因，直接催生 V6.1 |
+| V6.1 根因修复与队列回合态（现行） | 本地 763 仿真（待真服复测） | 9/9 目标（1,163 快测） | 100% 离线 | 0 剧本失败 | **190.60 ms**（离线基准） | 根治 7556 全部 9 类问题；落地前台 FIFO 排队（上限 6、`queue_paused`）、运行/排队中 `pipeline.append`/`revise` 与 `<runtime_state>.turn` 回合态 |
 
 完整的测试明细、逐项数据对比、原始 JSON 档案与各版本迭代改造详情见：**[`docs/benchmarks/README.md`](docs/benchmarks/README.md)**。
 
@@ -190,14 +191,15 @@ GeminiOVO/
 ├── README.md                         # 项目总览与快速开始（本文件）
 ├── AGENTS.md                         # 研发治理规范与测试门禁
 ├── docs/
-│   ├── architecture.md               # V6 系统架构与内核机制
-│   ├── mcp-and-script-contracts.md   # 8 MCP 工具、事件游标、沙箱与 13 原语契约
-│   ├── archive/                      # 历史阶段技术规格归档（如 v6-plan.md）
+│   ├── architecture.md               # V6.1 系统架构与内核机制
+│   ├── mcp-and-script-contracts.md   # 8 MCP 工具、FIFO 排队、回合态、沙箱与 13 原语契约
+│   ├── archive/                      # 已落地阶段规格归档（v6-plan.md、v6.1-root-cause-and-queue-turn-plan.md）
 │   └── benchmarks/
 │       ├── README.md                 # 测试矩阵、真实局域网数据对比与迭代优化档案
+│       ├── 2026-12-01-v6-lan-live-issues-7556.md # V6 真服局域网 7556 实测问题记录
 │       └── records/                  # 真实局域网实测与离线基准原始 JSON 数据
 ├── plugin/                           # Antigravity 插件源码（rules、SKILL、自动生成参考）
 ├── scripts/                          # 契约生成、插件安装校验、指标报告、冒烟与离线基准
 ├── src/                              # contracts / policy / body / runner / daemon / bridge
-└── test/                             # fast (36) / integration (1) / offline-sim (9)
+└── test/                             # fast (39) / integration (1) / offline-sim (9)
 ```

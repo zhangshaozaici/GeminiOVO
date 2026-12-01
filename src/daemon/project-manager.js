@@ -75,6 +75,7 @@ export class ProjectManager {
   #clock;
   #lastDecisionRev = new Map();     // worldKey -> last emitted decision_needed rev
   #lastWaitTriggerId = new Map();   // worldKey -> last emitted wait id
+  #turnStates = new Map();          // worldKey -> in-memory turn state
 
   constructor({
     memoryStore = null,
@@ -154,7 +155,107 @@ export class ProjectManager {
       wait: prev.wait ?? null,
       updatedAt: now,
     };
-    return this._saveProject(key, next);
+    const saved = this._saveProject(key, next);
+    const curTurn = this.#turnStates.get(key);
+    this.#turnStates.set(key, {
+      phase: curTurn?.phase ?? (saved.wait && !saved.wait.triggeredAt ? 'waiting' : 'idle'),
+      intent: saved.intent || null,
+      reason: saved.reason || null,
+      trigger: curTurn?.trigger ?? null,
+      queue_len: curTurn?.queue_len ?? 0,
+      queue_paused: curTurn?.queue_paused ?? false,
+      active_job_id: curTurn?.active_job_id ?? null,
+      updated_at: now,
+    });
+    return saved;
+  }
+
+  updateTurnState({
+    worldKey = null,
+    phase = null,
+    intent = undefined,
+    reason = undefined,
+    trigger = undefined,
+    queueLen = undefined,
+    queuePaused = undefined,
+    activeJobId = undefined,
+    persistIntent = false,
+  } = {}) {
+    const key = this._worldKey(worldKey);
+    const now = this.#clock();
+    const project = this._loadProject(key);
+    const prev = this.#turnStates.get(key);
+
+    const cleanIntent = typeof intent === 'string' ? intent.trim().slice(0, 120) : undefined;
+    const cleanReason = typeof reason === 'string' ? reason.trim().slice(0, 160) : undefined;
+
+    if (persistIntent && (cleanIntent !== undefined || cleanReason !== undefined)) {
+      const nextIntent = cleanIntent !== undefined ? cleanIntent : (project.intent ?? '');
+      const nextReason = cleanReason !== undefined ? cleanReason : (project.reason ?? '');
+      if (nextIntent !== (project.intent ?? '') || nextReason !== (project.reason ?? '')) {
+        project.rev = (Number.isSafeInteger(project.rev) ? project.rev : 0) + 1;
+        project.intent = nextIntent;
+        project.reason = nextReason;
+        project.updatedAt = now;
+        this._saveProject(key, project);
+      }
+    }
+
+    const effQueueLen = Number.isSafeInteger(queueLen) && queueLen >= 0 ? queueLen : (prev?.queue_len ?? 0);
+    const effQueuePaused = typeof queuePaused === 'boolean' ? queuePaused : Boolean(prev?.queue_paused);
+    const effActiveJobId = activeJobId !== undefined ? activeJobId : (prev?.active_job_id ?? null);
+    const validPhase = ['idle', 'acting', 'needs_decision', 'waiting'].includes(phase)
+      ? phase
+      : (effActiveJobId
+          ? 'acting'
+          : (effQueuePaused
+              ? 'needs_decision'
+              : (project.wait && !project.wait.triggeredAt ? 'waiting' : 'idle')));
+    const effIntent = cleanIntent !== undefined
+      ? (cleanIntent || null)
+      : (prev?.intent ?? (project.intent || null));
+    const effReason = cleanReason !== undefined
+      ? (cleanReason || null)
+      : (prev?.reason ?? (project.reason || null));
+    const effTrigger = trigger !== undefined ? trigger : (prev?.trigger ?? null);
+
+    const nextTurn = {
+      phase: validPhase,
+      intent: effIntent,
+      reason: effReason,
+      trigger: effTrigger,
+      queue_len: effQueueLen,
+      queue_paused: effQueuePaused,
+      active_job_id: effActiveJobId,
+      updated_at: now,
+    };
+    this.#turnStates.set(key, nextTurn);
+    return this.getTurnState({ worldKey: key });
+  }
+
+  getTurnState({ worldKey = null, queueLen = undefined, queuePaused = undefined, activeJobId = undefined } = {}) {
+    const key = this._worldKey(worldKey);
+    const project = this._loadProject(key);
+    const cur = this.#turnStates.get(key);
+    const effQueueLen = Number.isSafeInteger(queueLen) && queueLen >= 0 ? queueLen : (cur?.queue_len ?? 0);
+    const effQueuePaused = typeof queuePaused === 'boolean' ? queuePaused : Boolean(cur?.queue_paused);
+    const effActiveJobId = activeJobId !== undefined ? activeJobId : (cur?.active_job_id ?? null);
+    let phase = cur?.phase ?? (project.wait && !project.wait.triggeredAt ? 'waiting' : 'idle');
+    if (effActiveJobId && phase === 'idle') phase = 'acting';
+    if (!effActiveJobId && phase === 'acting') {
+      phase = effQueuePaused ? 'needs_decision' : (project.wait && !project.wait.triggeredAt ? 'waiting' : 'idle');
+    }
+    const intent = cur?.intent ?? (project.intent || null);
+    const reason = cur?.reason ?? (project.reason || null);
+    const trigger = cur?.trigger ?? null;
+    return {
+      phase,
+      ...(intent ? { intent } : {}),
+      ...(reason ? { reason } : {}),
+      ...(trigger ? { trigger } : {}),
+      queue_len: effQueueLen,
+      queue_paused: effQueuePaused,
+    };
   }
 
   _syncMilestonesWithSnapshot(project, snapshot) {
@@ -280,35 +381,58 @@ export class ProjectManager {
     return [...new Set(opts)].slice(0, 4);
   }
 
-  emitDecisionNeeded({ worldKey = null, trigger = 'job_completed', confirmedProgress = null, stall = null, hasPendingOwnerDirective = false } = {}) {
+  emitDecisionNeeded({ worldKey = null, trigger = 'job_completed', confirmedProgress = null, stall = null, advisories = null, hasPendingOwnerDirective = false, queueLen = 0, queuePaused = false, forceEdge = false } = {}) {
     if (this._isHalted() || hasPendingOwnerDirective || !this.#events) return null;
     const key = this._worldKey(worldKey);
     const project = this._loadProject(key);
     const rev = project.rev ?? 0;
-    if (this.#lastDecisionRev.get(key) === rev) return null;
+    const edgeKey = forceEdge ? `${rev}:${trigger}:${queuePaused ? 1 : 0}:${queueLen}` : rev;
+    if (this.#lastDecisionRev.get(key) === edgeKey) return null;
 
-    this.#lastDecisionRev.set(key, rev);
+    this.#lastDecisionRev.set(key, edgeKey);
+    const turn = this.updateTurnState({
+      worldKey: key,
+      phase: 'needs_decision',
+      trigger,
+      queueLen,
+      queuePaused,
+      activeJobId: null,
+    });
     return this.#events.append('decision_needed', {
       worldKey: key,
       rev,
       trigger,
-      intent: project.intent || null,
-      reason: project.reason || null,
+      intent: turn.intent || project.intent || null,
+      reason: turn.reason || project.reason || null,
       milestones: structuredClone(project.milestones),
+      queue_len: queueLen,
+      queue_paused: Boolean(queuePaused),
       ...(confirmedProgress ? { confirmed_progress: confirmedProgress } : {}),
       ...(stall ? { stall_fingerprint: stall.fingerprint ?? null, stall } : {}),
+      ...(Array.isArray(advisories) && advisories.length ? { advisories } : {}),
       recommended_options: this._buildRecommendedOptions(project, { stall, trigger }),
     });
   }
 
-  onJobCompleted({ worldKey = null, result = null, plan = null, snapshot = null, hasPendingOwnerDirective = false, stall = null } = {}) {
+  onJobCompleted({
+    worldKey = null,
+    result = null,
+    plan = null,
+    snapshot = null,
+    hasPendingOwnerDirective = false,
+    stall = null,
+    advisories = null,
+    emitEvent = true,
+    queueLen = 0,
+    queuePaused = false,
+    trigger: explicitTrigger = null,
+  } = {}) {
     const key = this._worldKey(worldKey);
     const project = this._loadProject(key);
-    const active = Boolean(project.intent || project.milestones.length > 0 || stall);
-    if (!active) return null;
-
     const now = this.#clock();
-    this._syncMilestonesWithSnapshot(project, snapshot);
+    const beforeDone = project.milestones.filter((m) => m.status === 'done').length;
+    const milestonesChanged = this._syncMilestonesWithSnapshot(project, snapshot);
+    const milestoneReached = project.milestones.filter((m) => m.status === 'done').length > beforeDone;
 
     if (stall) {
       const activeMs = project.milestones.find((m) => m.status === 'active' || m.status === 'pending');
@@ -321,23 +445,58 @@ export class ProjectManager {
       }
     }
 
-    // Always advance project revision on tracked job completion so edge-triggered emission fires once.
-    project.rev = (project.rev ?? 0) + 1;
-    project.updatedAt = now;
-    this._saveProject(key, project);
+    const active = Boolean(project.intent || project.milestones.length > 0 || stall);
+    const needsDecision = Boolean(
+      queuePaused ||
+      stall ||
+      milestoneReached ||
+      result?.returned?.status === 'escalate' ||
+      plan?.state === 'needs_attention' ||
+      plan?.state === 'owner_hold'
+    );
+    const trigger = explicitTrigger ?? (
+      queuePaused ? 'queue_paused'
+        : stall ? 'stalled'
+          : milestoneReached ? 'milestone_reached'
+            : (plan ? 'plan_finished' : 'job_completed')
+    );
 
+    const nextPhase = needsDecision
+      ? 'needs_decision'
+      : (queueLen > 0 ? 'acting' : (project.wait && !project.wait.triggeredAt ? 'waiting' : 'idle'));
+    this.updateTurnState({
+      worldKey: key,
+      phase: nextPhase,
+      trigger,
+      queueLen,
+      queuePaused,
+      activeJobId: null,
+    });
+
+    const shouldPersist = Boolean(milestonesChanged || stall || (active && emitEvent));
+    if (shouldPersist) {
+      project.rev = (project.rev ?? 0) + 1;
+      project.updatedAt = now;
+      this._saveProject(key, project);
+    }
+
+    if (!emitEvent && !milestoneReached && !queuePaused && !stall) return null;
+    if (!active && !queuePaused && !emitEvent) return null;
     if (this._isHalted() || hasPendingOwnerDirective) return null;
-    if (result?.state === 'stopped' && !stall) return null;
-    if (project.wait && !stall) return null;
+    if (result?.state === 'stopped' && !stall && !queuePaused) return null;
+    if (project.wait && !stall && !queuePaused && !milestoneReached) return null;
 
-    const trigger = stall ? 'stalled' : (plan ? 'plan_finished' : 'job_completed');
     const confirmedProgress = result?.returned?.confirmedByItem ?? result?.returned?.confirmed ?? result?.progress?.confirmed ?? null;
     return this.emitDecisionNeeded({
       worldKey: key,
       trigger,
       confirmedProgress,
       stall,
+      advisories,
       hasPendingOwnerDirective,
+      queueLen,
+      queuePaused,
+      forceEdge: !shouldPersist,
     });
   }
 

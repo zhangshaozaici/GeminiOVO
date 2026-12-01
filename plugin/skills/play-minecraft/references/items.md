@@ -54,7 +54,7 @@ Cursor-safe slot ops, transfers, crafting/manual place_recipe, slot inspection, 
 - `item` (`string`, optional, default=undefined): Target item name for craft, place_recipe, or slot_options.
 - `itemRef` (`ItemRef`, optional, default=undefined): Optional generation-bound itemRef fence for click/quickMove/move/slot_options.
 - `useTable` (`boolean`, optional, default=true): For craft/place_recipe: allow nearby crafting_table.
-- `recipe` (`(string|null)[]`, optional, default=undefined): Optional 4- or 9-cell grid layout override for place_recipe.
+- `recipe` (`(string|null)[]|{yield,cost}`, optional, default=undefined): Grid for place_recipe or {yield,cost} filter for craft.
 - `windowId` (`number`, optional, default=undefined): Optional expected window ID fence.
 - `generation` (`number`, optional, default=undefined): Optional expected window generation fence.
 - Returns: `{ status, action?, changedSlots?, cursor?, closed?, crafted?, slots?, zones?, accepts?, effects, reason? }`

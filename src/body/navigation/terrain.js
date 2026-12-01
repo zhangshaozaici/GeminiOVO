@@ -1,6 +1,16 @@
 import minecraftData from 'minecraft-data';
 import { Vec3 } from 'vec3';
-import { TARGET_MC_VERSION } from '../../contracts/index.js';
+import {
+  AIR_BLOCKS,
+  FIRE_BLOCKS,
+  FLUID_VOLUME_BLOCKS,
+  TARGET_MC_VERSION,
+  isAirBlockName,
+  isFallingBlockName,
+  isLavaBlockName,
+  isWaterBlockName,
+  isWaterloggedState,
+} from '../../contracts/index.js';
 import { DEFAULT_MIN_Y, DEFAULT_WORLD_HEIGHT } from '../world-query/sphere-aabb.js';
 import {
   decodeBlockProperties,
@@ -36,13 +46,11 @@ const fenced = Object.freeze({
 const axes = ['x','y','z'];
 const sides = [[1,0],[-1,0],[0,1],[0,-1]];
 const wood = /^(oak|spruce|birch|jungle|acacia|dark_oak|mangrove|cherry|bamboo|crimson|warped)_(door|trapdoor|fence_gate)$/;
-const air = /^(air|cave_air|void_air)$/;
 const REPLACEABLE_BLOCKS = Object.freeze(new Set([
-  'air', 'cave_air', 'void_air',
-  'water', 'flowing_water', 'lava', 'flowing_lava', 'bubble_column',
-  'fire', 'soul_fire',
+  ...AIR_BLOCKS,
+  ...FLUID_VOLUME_BLOCKS,
+  ...FIRE_BLOCKS,
   'grass', 'tall_grass', 'fern', 'large_fern', 'dead_bush',
-  'seagrass', 'tall_seagrass', 'kelp', 'kelp_plant',
   'vine', 'glow_lichen',
   'hanging_roots', 'crimson_roots', 'warped_roots', 'nether_sprouts',
   'structure_void',
@@ -273,10 +281,10 @@ export class TerrainView {
   classify(name,id,properties,rawShapes,def) {
     const shapes=Object.freeze(rawShapes.map(s=>Object.freeze([...s])));
     const maxY=shapes.reduce((h,s)=>Math.max(h,s[4]),0);
-    const isLava=/^(flowing_)?lava$/.test(name);
-    const isWaterVolume=/^(flowing_)?water$|^(bubble_column|kelp|kelp_plant|seagrass|tall_seagrass)$/.test(name) && !shapes.length;
-    const isWaterlogged=properties.waterlogged===true;
-    const isHazard=isLava || /^(fire|soul_fire|magma_block|cactus|sweet_berry_bush|powder_snow)$/.test(name) ||
+    const isLava=isLavaBlockName(name);
+    const isWaterVolume=isWaterBlockName(name) && !shapes.length;
+    const isWaterlogged=isWaterloggedState(properties);
+    const isHazard=isLava || FIRE_BLOCKS.has(name) || /^(magma_block|cactus|sweet_berry_bush|powder_snow)$/.test(name) ||
       (name.endsWith('campfire') && properties.lit!==false);
     const isWoodenDoorLike=wood.test(name);
     const isFullBlock=shapes.length===1 && shapes[0].every((v,i)=>v===cube[0][i]);
@@ -287,9 +295,9 @@ export class TerrainView {
     const isReplaceable = REPLACEABLE_BLOCKS.has(name) ||
       (name==='snow' && (properties.layers==null || Number(properties.layers)<=1));
     return Object.freeze({ loaded:true,fenced:false,name,stateId:id,properties:Object.freeze(properties),shapes,minY:shapes.length?Math.min(...shapes.map(s=>s[1])):0,
-      maxY,isFullBlock,isSolidFloor,isAir:air.test(name),isReplaceable,isWater:isWaterVolume || isWaterlogged,isWaterVolume,isWaterlogged,
+      maxY,isFullBlock,isSolidFloor,isAir:isAirBlockName(name),isReplaceable,isWater:isWaterVolume || isWaterlogged,isWaterVolume,isWaterlogged,
       isLava,isHazard,isPointedDripstone,isIce:/^(ice|packed_ice|blue_ice|frosted_ice)$/.test(name),
-      isFalling:/^(sand|red_sand|gravel|suspicious_(sand|gravel)|.*concrete_powder|.*anvil|dragon_egg)$/.test(name),
+      isFalling:isFallingBlockName(name),
       diggable:def?.diggable===true,hardness:def?.hardness??null,
       harvestTools:def?.harvestTools && Object.freeze(Object.keys(def.harvestTools).map(Number)),
       isClimbable:isClimbableName(name),
@@ -438,7 +446,9 @@ export class TerrainView {
   }
   breathable(p) {
     const b=this.at(p), surface=this.waterSurface(p);
-    return b.loaded && !b.fenced && !b.isHazard && !b.isFullBlock && (surface===null || p.y>=surface);
+    if (!b.loaded || b.fenced || b.isHazard || b.isFullBlock) return false;
+    if (b.name==='bubble_column') return true;
+    return surface===null || p.y>=surface;
   }
   clearRay(a,b,pad) {
     if (![a?.x,a?.y,a?.z,b?.x,b?.y,b?.z].every(Number.isFinite)) return false;

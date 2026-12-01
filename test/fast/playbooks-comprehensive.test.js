@@ -144,7 +144,7 @@ test('survey separates a stale chest, an unseen barrel, and a verified empty win
   assert.deepEqual(inspected.candidates.map(c => c.contents), ['inspected_empty', 'never_inspected']);
   assert.equal(inspected.candidates[0].stacks, 0);
   assert.equal(inspected.candidates[1].inspectReason, 'contents_unobserved');
-  assert.ok(opened.every(o => o.autoApproach === false));
+  assert.ok(opened.every(o => o.autoApproach === true));
   assert.deepEqual(closed, Array(2).fill({ action: 'close', windowId: 3, generation: 4 }));
   const supplemental = await run('survey', { target: 'iron_ore', includeContainers: true, checkHazards: false }, mc);
   assert.deepEqual(supplemental.candidates, []);
@@ -755,18 +755,19 @@ test('multi-ore expedition delegates a budgeted descent and resumes exact net de
       if (mode === 'open') {
         assert.equal(args.route, 'safe');
         assert.equal(args.maxBreak, 0);
-        assert.equal(args.to.y, -50);
+        assert.equal(args.level?.y ?? args.to?.y, -50);
         mode = 'enclosed';
         pos = p(1.5, -49, 0.5);
         return { status: 'partial', effects: 'partial', reached: false, reason: 'no_path', pos };
       }
       if (!args.work) {
-        assert.equal(args.to.y, -50);
+        const targetY = args.level?.y ?? args.to?.y;
+        assert.equal(targetY, -50);
         assert.equal(args.maxPlace, 0);
         if (args.route === 'safe') return { ...blocked('no_path'), reached: false, pos };
         assert.equal(args.route, 'wilderness');
         assert.equal(args.maxBreak, remainingUses - 1);
-        pos = args.to;
+        pos = args.to ?? p(pos.x, targetY, pos.z);
         remainingUses -= 3;
         return { status: 'partial', effects: 'partial', reached: true, pos, edits: { broken: 3, placed: 0 } };
       }

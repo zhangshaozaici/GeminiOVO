@@ -109,3 +109,70 @@ export class StuckWatchdog {
     return this.stalls>=this.stallThreshold;
   }
 }
+
+/**
+ * Macro-level oscillation & stagnation detector across replanning rounds.
+ * Detects ping-pong (A->B->A->B), 3-cycles (A->B->C->A->B->C), and stagnant revisits
+ * without net heuristic improvement or confirmed world edits.
+ */
+export class GlobalOscillationWatchdog {
+  constructor({ maxStagnantRounds = 4, minHImprovement = 0.1, windowSize = 12 } = {}) {
+    this.maxStagnantRounds = Math.max(2, maxStagnantRounds);
+    this.minHImprovement = minHImprovement;
+    this.windowSize = Math.max(6, windowSize);
+    this.reset();
+  }
+  reset() {
+    this.bestH = Infinity;
+    this.lastEdits = 0;
+    this.stagnantRounds = 0;
+    this.recentKeys = [];
+    this.visitCounts = new Map();
+  }
+  record(stance, h, editCount = 0) {
+    if (!stance) return { oscillating: false, reason: null, stagnantRounds: this.stagnantRounds, bestH: this.bestH };
+    const k = `${Math.floor(stance.x)},${Math.floor(stance.y)},${Math.floor(stance.z)}:${stance.medium ?? 'ground'}`;
+    const improvedH = Number.isFinite(h) && h < this.bestH - this.minHImprovement;
+    const edited = editCount > this.lastEdits;
+    if (improvedH || edited) {
+      if (Number.isFinite(h) && h < this.bestH) this.bestH = h;
+      this.lastEdits = Math.max(this.lastEdits, editCount);
+      this.stagnantRounds = 0;
+    } else {
+      this.stagnantRounds++;
+    }
+    this.recentKeys.push(k);
+    if (this.recentKeys.length > this.windowSize) this.recentKeys.shift();
+    const visits = (this.visitCounts.get(k) ?? 0) + 1;
+    this.visitCounts.set(k, visits);
+
+    const n = this.recentKeys.length;
+    const cycle2 = n >= 4 &&
+      this.recentKeys[n - 1] === this.recentKeys[n - 3] &&
+      this.recentKeys[n - 2] === this.recentKeys[n - 4] &&
+      this.recentKeys[n - 1] !== this.recentKeys[n - 2];
+    const cycle3 = n >= 6 &&
+      this.recentKeys[n - 1] === this.recentKeys[n - 4] &&
+      this.recentKeys[n - 2] === this.recentKeys[n - 5] &&
+      this.recentKeys[n - 3] === this.recentKeys[n - 6] &&
+      (this.recentKeys[n - 1] !== this.recentKeys[n - 2] || this.recentKeys[n - 2] !== this.recentKeys[n - 3]);
+
+    if ((cycle2 || cycle3) && this.stagnantRounds >= 2) {
+      return {
+        oscillating: true,
+        reason: cycle2 ? 'ping_pong' : 'cycle_3',
+        stagnantRounds: this.stagnantRounds,
+        bestH: this.bestH,
+      };
+    }
+    if (this.stagnantRounds >= this.maxStagnantRounds && visits >= 3) {
+      return {
+        oscillating: true,
+        reason: 'stagnant_revisit',
+        stagnantRounds: this.stagnantRounds,
+        bestH: this.bestH,
+      };
+    }
+    return { oscillating: false, reason: null, stagnantRounds: this.stagnantRounds, bestH: this.bestH };
+  }
+}

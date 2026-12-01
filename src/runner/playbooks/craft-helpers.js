@@ -62,6 +62,15 @@ export function makeCraftPlan(item, count, inventory, options = {}) {
       ...dependencyRecipes(name, state.bag),
       ...(options.smelting?.(name, deficit, state.bag) ?? []),
     ];
+    if (recipes.length > 1) {
+      const rank = (r) => {
+        const n = r.smelt ? 1 : Math.ceil(deficit / Math.max(1, r.yield ?? 1));
+        let m = r.smelt ? 1e4 : 0;
+        for (const [k, u] of Object.entries(r.ingredients ?? {})) m += Math.max(0, u * n - (state.bag[k] ?? 0));
+        return m;
+      };
+      recipes.sort((a, b) => rank(a) - rank(b));
+    }
     for (const r of recipes) {
       if (++choices > 1024) { reason = 'dependency_budget_exhausted'; return; }
       const ingredients = Object.entries(r.ingredients ?? {});
@@ -82,7 +91,7 @@ export function makeCraftPlan(item, count, inventory, options = {}) {
           const steps = [...materialized.steps];
           if (r.smelt) steps.push({ item: name, smelt: r.smelt, count: reps });
           else for (let remaining = reps; remaining > 0; remaining -= batch) {
-            steps.push({ item: name, count: Math.min(batch, remaining), yield: output, useTable: r.requiresTable === true });
+            steps.push({ item: name, count: Math.min(batch, remaining), yield: output, useTable: r.requiresTable === true, ...(r.ingredients && { recipe: { yield: output, cost: r.ingredients } }) });
           }
           if (steps.length > limit) { reason = 'dependency_budget_exhausted'; continue; }
           yield { ...materialized, steps, bag: { ...materialized.bag, [name]: (materialized.bag[name] ?? 0) + output * reps } };

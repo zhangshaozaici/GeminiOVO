@@ -587,6 +587,8 @@ test('MetricsTracker tracks V5 sub-actions, dispatch×effects, bounded rings, an
   });
   assert.deepEqual(snap.v5_breakdown.signals, {
     fenced_count: 1,
+    fenced_events_total: 1,
+    active_fenced_cells: 0,
     cursor_unknown_count: 1,
     goal_not_met_count: 0,
     known_rejected_count: 0,

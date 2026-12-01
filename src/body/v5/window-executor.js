@@ -495,7 +495,13 @@ export async function executeWindow(driver, args = {}, ctx = {}) {
       }
       const res = await driver.craft(
         { item: args.item.trim(), count, useTable },
-        { ...ctx, signal: op.signal, guard: op.guard, mutationRecord: op.mutationRecord }
+        {
+          ...ctx,
+          ...(args.recipe && !Array.isArray(args.recipe) ? { recipe: args.recipe } : {}),
+          signal: op.signal,
+          guard: op.guard,
+          mutationRecord: op.mutationRecord,
+        }
       );
       return {
         status: res.partial ? 'partial' : 'ok',

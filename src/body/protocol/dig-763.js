@@ -1,6 +1,14 @@
 import { performance } from 'node:perf_hooks';
 import { Vec3 } from 'vec3';
-import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
+import {
+  AIR_BLOCKS,
+  ContractError,
+  ERROR_CODES as E,
+  EFFECT_CERTAINTY as FX,
+  LAVA_BLOCKS,
+  isAirBlockName,
+  isWaterBlock,
+} from '../../contracts/index.js';
 import {
   heldToolSnapshot,
   isCompatibleHeldTool,
@@ -24,13 +32,10 @@ export const DIG_STATES = Object.freeze({
 
 export const BROKEN_BLOCK_NAMES = Object.freeze(
   new Set([
-    'air',
-    'cave_air',
-    'void_air',
+    ...AIR_BLOCKS,
     'water',
     'flowing_water',
-    'lava',
-    'flowing_lava',
+    ...LAVA_BLOCKS,
   ])
 );
 
@@ -109,7 +114,7 @@ function isBrokenState(bot, stateId, prevStateId) {
   const name = resolveBlockName(bot, stateId);
   if (name != null) {
     if (!BROKEN_BLOCK_NAMES.has(name)) return false;
-    return prevStateId == null || stateId !== prevStateId || name === 'air' || name === 'cave_air' || name === 'void_air';
+    return prevStateId == null || stateId !== prevStateId || isAirBlockName(name);
   }
   return stateId === 0;
 }
@@ -250,7 +255,7 @@ export function createDig763Controller(bot, options = {}) {
 
     const creative = bot.game?.gameMode === 'creative';
     const eyeBlock = bot._getBlockAtEyeLevel?.();
-    const inWater = eyeBlock?.name === 'water' || eyeBlock?.name === 'flowing_water';
+    const inWater = isWaterBlock(eyeBlock);
     const notOnGround = bot.entity?.onGround === false;
 
     if (typeof block.digTime === 'function') {
@@ -683,14 +688,34 @@ export function createDig763Controller(bot, options = {}) {
       activeStartedSession = session;
       transition(DIG_STATES.STARTED);
 
+      const startedAtMono = performance.now();
+      let plannedDelayMs = Math.max(0, Number.isFinite(waitTime) ? waitTime : 0);
+      let initialNotOnGround = bot.entity?.onGround === false;
+      let initialInWater = isWaterBlock(bot._getBlockAtEyeLevel?.());
+
       bot.swingArm?.();
       swingInterval = setInterval(() => {
-        if (state === DIG_STATES.STARTED) bot.swingArm?.();
+        if (state !== DIG_STATES.STARTED) return;
+        bot.swingArm?.();
+        // Dynamically extend dig timer if player lifted off ground or eyes entered water mid-dig
+        const curNotOnGround = bot.entity?.onGround === false;
+        const curInWater = isWaterBlock(bot._getBlockAtEyeLevel?.());
+        if ((curNotOnGround && !initialNotOnGround) || (curInWater && !initialInWater)) {
+          initialNotOnGround = initialNotOnGround || curNotOnGround;
+          initialInWater = initialInWater || curInWater;
+          const recomputed = typeof bot.digTime === 'function' ? bot.digTime(block) : computeDigTime(block);
+          if (Number.isFinite(recomputed) && recomputed > plannedDelayMs) {
+            plannedDelayMs = Math.min(recomputed, plannedDelayMs * 5 + 200);
+            const rem = Math.max(50, plannedDelayMs - (performance.now() - startedAtMono));
+            if (waitTimeout) clearTimeout(waitTimeout);
+            waitTimeout = setTimeout(finishDigging, rem);
+            waitTimeout.unref?.();
+          }
+        }
       }, swingIntervalMs);
       swingInterval.unref?.();
 
-      const delayMs = Math.max(0, Number.isFinite(waitTime) ? waitTime : 0);
-      waitTimeout = setTimeout(finishDigging, delayMs);
+      waitTimeout = setTimeout(finishDigging, plannedDelayMs);
       waitTimeout.unref?.();
     };
 

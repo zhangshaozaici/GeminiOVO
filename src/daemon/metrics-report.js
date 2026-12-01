@@ -203,8 +203,12 @@ export function computeDiagnosis(snapshot) {
   if (num(signals.cursor_unknown_count) > 0) {
     pushAlert('critical', 'window_cursor_unknown', `${num(signals.cursor_unknown_count)} window op(s) left cursor_unknown`);
   }
-  if (num(signals.fenced_count) > 0) {
-    pushAlert('critical', 'fenced_write_cells', `${num(signals.fenced_count)} call(s) left active write fence lock(s)`);
+  const activeFenced = signals.active_fenced_cells !== undefined ? num(signals.active_fenced_cells) : num(signals.fenced_count);
+  const fencedTotal = signals.fenced_events_total !== undefined ? num(signals.fenced_events_total) : num(signals.fenced_count);
+  if (activeFenced > 0) {
+    pushAlert('critical', 'fenced_write_cells', `${activeFenced} active write fence lock(s) remaining (${fencedTotal} total fenced events)`);
+  } else if (fencedTotal > 0) {
+    pushAlert('warn', 'fenced_write_events', `${fencedTotal} historical fenced write event(s), 0 active locks remaining`);
   }
 
   if (num(rs.renders) >= 15 && num(rs.saved_pct) < 30) {

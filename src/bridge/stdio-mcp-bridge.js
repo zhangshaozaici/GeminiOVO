@@ -292,7 +292,7 @@ export class StdioMcpBridge {
             const isRun=resolvedTool==='run_script';
             const events=!isRun && Array.isArray(parsed.events) ? parsed.events : [];
             const terminals=isRun ? (parsed.final_event_seq ? [parsed] : []) : events.filter(ev=>ev?.type==='job_finished' && !ev.acked);
-            if (isRun && parsed.state==='running') {
+            if (isRun && (parsed.state==='running' || parsed.state==='queued')) {
               count('running_delivered');
               if (parsed.owner_query_pending) count('owner_query_woken');
             } else for (const _ of terminals) count('terminal_delivered');

@@ -6079,7 +6079,7 @@ test('V5.3 combat kit sees a stored weapon and only explicit fight can propose a
     disposition:'take_cover',action:'engage',awayFrom:origin,defensiveEditAllowed:true,rangedOrigins:[origin],
     targetId:72,reason:'crossfire_or_swarm',
   },{});
-  assert.deepEqual(cover,[[20,'mc.move',{awayFrom:origin,distance:8,route:'wilderness',maxPlace:2},
+  assert.deepEqual(cover,[[20,'mc.move',{awayFrom:origin,distance:8,route:'wilderness',maxPlace:2,timeoutMs:6000},
     {urgent:true,bypassWorkLeash:true,rangedOrigins:[origin],preferCover:true,reason:'crossfire_or_swarm',targetId:72}]]);
   bot.emit('death');
   assert.equal(d.session._combatEpisodeStore,null);

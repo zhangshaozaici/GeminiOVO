@@ -85,8 +85,8 @@ mc.look(opts: { to?: Point; yaw?: number; pitch?: number; entityId?: number; ins
 Turn head/camera toward coordinates, angles, or a loaded entity without walking (instant work-aim by default).
 
 - `to` (`Point`, optional, default=undefined): World point to look at.
-- `yaw` (`number`, optional, default=undefined): Target yaw in radians (requires pitch).
-- `pitch` (`number`, optional, default=undefined): Target pitch in radians (requires yaw).
+- `yaw` (`number`, optional, default=undefined): Target yaw in radians.
+- `pitch` (`number`, optional, default=undefined): Target pitch in radians.
 - `entityId` (`number`, optional, default=undefined): Entity ID to face.
 - `instant` (`boolean`, optional, default=true): Use immediate wire aim (<5ms) vs smooth camera turn (false).
 - Returns: `{ status, yaw, pitch, effects }`
@@ -239,7 +239,7 @@ Cursor-safe slot ops, transfers, crafting/manual place_recipe, slot inspection, 
 - `item` (`string`, optional, default=undefined): Target item name for craft, place_recipe, or slot_options.
 - `itemRef` (`ItemRef`, optional, default=undefined): Optional generation-bound itemRef fence for click/quickMove/move/slot_options.
 - `useTable` (`boolean`, optional, default=true): For craft/place_recipe: allow nearby crafting_table.
-- `recipe` (`(string|null)[]`, optional, default=undefined): Optional 4- or 9-cell grid layout override for place_recipe.
+- `recipe` (`(string|null)[]|{yield,cost}`, optional, default=undefined): Grid for place_recipe or {yield,cost} filter for craft.
 - `windowId` (`number`, optional, default=undefined): Optional expected window ID fence.
 - `generation` (`number`, optional, default=undefined): Optional expected window generation fence.
 - Returns: `{ status, action?, changedSlots?, cursor?, closed?, crafted?, slots?, zones?, accepts?, effects, reason? }`

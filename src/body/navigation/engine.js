@@ -1,6 +1,6 @@
 import { ContractError } from '../../contracts/index.js';
 import { EntityIndex, NavigationMovements, naturalScaffolds, navigationMiningTools, routeSpec, startMove, toolAdmits } from './movements.js';
-import { JourneyExits, TripMemory } from './stuck-watchdog.js';
+import { JourneyExits, TripMemory, GlobalOscillationWatchdog } from './stuck-watchdog.js';
 import { Executor, NavigationStop } from './executor.js';
 import { Goals, navigationGoal } from './goals.js';
 import { cell, key, offset, distance, pickupOffset, withinPickupBox } from './terrain.js';
@@ -10,6 +10,7 @@ import { STOP_XZ } from './work-geometry.js';
 import { TripPlanner } from './planner.js';
 import { scaffoldSupply } from './bridging.js';
 import { isStableWaterExit } from './locomotion.js';
+import { MOVE_TIMEOUT_CONFIRM_GRACE_MS, resolvePendingWriteGraceMs } from './step-actions.js';
 
 const edgeHasEdit=e=>Boolean(edit(e) || e?.bridge || e?.foothold);
 const isPrefix=plan=>plan?.kind==='prefix' && plan.path?.length && !plan.path.some(edgeHasEdit);
@@ -177,8 +178,8 @@ export class NavigationEngine {
     const end=Math.min(started+(ctx.timeoutMs??30000),ctx.deadlineMs??Infinity);
     const deadline=new AbortController();
     const signal=ctx.signal?AbortSignal.any([ctx.signal,deadline.signal]):deadline.signal;
-    const expired=()=>deadline.signal.aborted || now()>=end;
     let ex=null;
+    const expired=()=>ex?.pendingWrite ? now()>=end+MOVE_TIMEOUT_CONFIRM_GRACE_MS : (deadline.signal.aborted || now()>=end);
     const guard=(deadlineReason='move_timeout')=>{
       if (ctx.signal?.aborted || (ctx.softYieldSignal?.aborted && !ex?.pendingWrite) ||
           epoch!==body.epoch || host.dimension()!==dimension ||
@@ -371,7 +372,9 @@ export class NavigationEngine {
       }
       if (plan.cost!==undefined) timing.pathCostMs=plan.cost;
       if (plan.match) {
-        coveredIds=plan.match.ids;selected={id:coveredIds[0],stance:position(plan.path.at(-1)??ex.stance())};
+        coveredIds=plan.match.ids;
+        const rawStance=plan.path.at(-1)??ex.stance()??observed;
+        selected={id:coveredIds[0],stance:rawStance?position(rawStance):null};
         exact=plan.exact;
       }
     };
@@ -452,7 +455,7 @@ export class NavigationEngine {
       const tail=p?.path?.at(-1);
       const witness=p?.progressWitness;
       return Boolean(tail && witness && !p.path.some(e=>triedExit(e.from,e,p.goalKey)) &&
-        (!p.path.some(edgeHasEdit) || witness.kind==='witnessed_cut') &&
+        (!p.path.some(edgeHasEdit) || witness.kind==='witnessed_cut' || (p.safePlacePrefix===true && witness.kind==='witnessed_place')) &&
         (!witness.to || !triedExit(tail,witness.to,p.goalKey)));
     };
     const startSuffix=()=>{
@@ -493,11 +496,13 @@ export class NavigationEngine {
           checkPlan();
           if (!permittedEdge(edge,terrain)) return reject('changed',edge,from);
           if (!commitmentChecked && edgeHasEdit(edge)) {
-            if (plan.invRevision!==invRevision || plan.kind!=='goal' && plan.progressWitness?.kind!=='witnessed_cut')
+            const allowedPrefixEdit=plan.progressWitness?.kind==='witnessed_cut' ||
+              (plan.safePlacePrefix===true && plan.progressWitness?.kind==='witnessed_place');
+            if (plan.invRevision!==invRevision || plan.kind!=='goal' && !allowedPrefixEdit)
               return reject('changed',edge,from);
             const commitment=new Map();
             for (const e of plan.path.slice(i)) if (e.toPlace?.length) {
-              if (plan.kind!=='goal') return reject('changed',edge,from);
+              if (plan.kind!=='goal' && plan.safePlacePrefix!==true) return reject('changed',edge,from);
               const name=e.material??plan.material;
               commitment.set(name,(commitment.get(name)??0)+e.toPlace.length);
             }
@@ -570,7 +575,15 @@ export class NavigationEngine {
       return null;
     }
 
-    const timer=Number.isFinite(end)?setTimeout(()=>deadline.abort(),Math.max(0,end-now())):null;
+    let graceTimer=null;
+    const timer=Number.isFinite(end)?setTimeout(()=>{
+      const grace=resolvePendingWriteGraceMs(ex,now(),MOVE_TIMEOUT_CONFIRM_GRACE_MS);
+      if (grace>0) {
+        graceTimer=setTimeout(()=>deadline.abort(),grace);
+      } else {
+        deadline.abort();
+      }
+    },Math.max(0,end-now())):null;
     try {
       guard();
       if (goal.escape) {
@@ -587,6 +600,7 @@ export class NavigationEngine {
         return await ex.motion.escape(hazard) ? result(true) : result(false,'hazard');
       }
       let directTried=false,prevRoundSig=null,scaffoldSyncTried=false;
+      const oscillation=new GlobalOscillationWatchdog({maxStagnantRounds:4});
       const directArrived=(!flatArea && (goal.selection!=='max_coverage' || goal.maxCoverage===1))
         ? st=>Boolean(st && stoppedAtLivePose(st) && (!goal.prefersCover?.() || goal.isOccluded?.(st,terrain)) && live(st).length)
         : undefined;
@@ -624,6 +638,13 @@ export class NavigationEngine {
         if (!plan && roundSig===prevRoundSig)
           return result(false,'search_budget','search_budget',{...lastBudgetInfo,subCause:'round_limit'});
         prevRoundSig=roundSig;
+        if (!probe && round>0) {
+          const curH=goal.lowerBound ? goal.lowerBound(stance) : (goal.heuristic?.(stance) ?? 0);
+          const osc=oscillation.record(stance,curH,edits.broken+edits.placed+edits.opened);
+          if (osc.oscillating) {
+            return result(false,'search_budget','oscillation_loop',{...lastBudgetInfo,subCause:'round_limit'});
+          }
+        }
         frontier=observed=ex.pose();
         const deferExposedForCover=goal.kind==='retreat' && goal.prefersCover?.() && !goal.isOccluded?.(stance,terrain) && !coverTried;
         if (deferExposedForCover) coverTried=true;
@@ -782,6 +803,7 @@ export class NavigationEngine {
       throw err;
     } finally {
       clearTimeout(timer);
+      if (graceTimer) clearTimeout(graceTimer);
       try { if (!probe) ex.clear(); } catch { /* Controls may already be disconnected. */ }
       try {
         await cancelBackground();

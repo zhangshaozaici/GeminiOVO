@@ -56,13 +56,13 @@ export class Executor {
   }
   guard() { if (this.bridgeInDoubt) stop('unconfirmed_edit');this.ctx.guard(); }
   async sleep(ms) {
-    await (this.host.sleep ? this.host.sleep(ms) : delay(ms,undefined,{signal:this.ctx.signal}));
+    await (this.host.sleep ? this.host.sleep(ms,this.ctx.signal) : delay(ms,undefined,{signal:this.ctx.signal}));
     this.guard();
   }
   async tick() {
     if (this.host.sleep) {
       const before=this.tickSeq;
-      await this.host.sleep(50);
+      await this.host.sleep(50,this.ctx.signal);
       // Some deterministic adapters emit physicsTick during sleep; count once.
       if (this.tickSeq===before) this.physicsTick();
       this.guard();return;
@@ -148,7 +148,10 @@ export class Executor {
     if (this.bridgeBrake) this.controls.set('sneak',true);
     this.watch.pause();
   }
-  pose() { return xyz(this.bot.entity.position); }
+  pose() {
+    const p=this.bot?.entity?.position;
+    return p ? xyz(p) : null;
+  }
   stance() {return this.motion.stance();}
   oxygenLevel() { return this.host.body.ownOxygenLevel?.() ?? this.bot.oxygenLevel; }
   correct() {this.corrections++;this.clear();}

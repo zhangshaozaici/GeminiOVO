@@ -340,6 +340,23 @@ export async function run(params = {}, ctx = {}) {
 
   if (cells.length > 0 && !(isIgniteMode && !cells.some((c) => c.want?.block || c.block))) {
     const normalized = cells.map(normalizeCell);
+    // Align adjacent side-by-side chest pairs to a shared perpendicular facing so they merge into a double chest.
+    for (let a = 0; a < normalized.length; a++) {
+      const ca = normalized[a];
+      if ((ca.block !== 'chest' && ca.block !== 'trapped_chest') || ca.want?.props?.type === 'single' || ca.want?.props?.facing) continue;
+      for (let b = a + 1; b < normalized.length; b++) {
+        const cb = normalized[b];
+        if (cb.block !== ca.block || cb.want?.props?.type === 'single' || cb.want?.props?.facing) continue;
+        const dx = cb.pos.x - ca.pos.x, dy = cb.pos.y - ca.pos.y, dz = cb.pos.z - ca.pos.z;
+        if (dy !== 0 || Math.abs(dx) + Math.abs(dz) !== 1) continue;
+        const facing = dx !== 0
+          ? ((snap?.pos?.z ?? ca.pos.z) < ca.pos.z + 0.5 ? 'north' : 'south')
+          : ((snap?.pos?.x ?? ca.pos.x) < ca.pos.x + 0.5 ? 'west' : 'east');
+        ca.want = { ...(ca.want ?? {}), block: ca.block, props: { ...(ca.want?.props ?? {}), facing } };
+        cb.want = { ...(cb.want ?? {}), block: cb.block, props: { ...(cb.want?.props ?? {}), facing } };
+        break;
+      }
+    }
     const keyOf = helpers.keyOf;
     const isSatisfied = (cell, block) => block?.state === 'known' && block.block === cell.block &&
       propsMatch(cell.want?.props, block.properties ?? block.props);
@@ -357,7 +374,14 @@ export async function run(params = {}, ctx = {}) {
       const targets = [...new Map(normalized.slice(i, i + 32)
         .filter((c) => !isSatisfied(c, observed.get(keyOf(c.pos))) && helpers.dist3(c.pos, first) <= 6)
         .map((c) => [keyOf(c.pos), c.pos])).values()];
-      const result = await mc.move({ work: { op: 'place', targets }, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 8000 });
+      let result = await mc.move({ work: { op: 'place', targets }, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 8000 });
+      if (!result?.reached && result?.reason === 'no_path' && typeof helpers.moveSafeOrThroughDoor === 'function') {
+        const approach = await helpers.moveSafeOrThroughDoor(first, { near: first, range: 3.5, snap });
+        if (approach?.pos) snap = { ...snap, pos: approach.pos };
+        if (approach?.reached) {
+          result = await mc.move({ work: { op: 'place', targets }, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 8000 });
+        }
+      }
       covered = result?.reached ? helpers.workCoverage(result, result.coveredIds ? [] : targets) : new Set();
       if (result?.pos) snap = { ...snap, pos: result.pos };
       return result;

@@ -1,932 +1,74 @@
 import {
-  BLOCK_MATCH_GROUPS,
   ContractError,
-  DISPLAY_FAMILY_MAP,
   DEFAULT_DEFENSIVE_EDIT_ALLOWANCE,
   EFFECT_CERTAINTY as FX,
   ERROR_CODES as E,
   JOB_STATES as J,
-  KNOWN_SAFE_FOODS,
   LIMITS,
   PLAYBOOK_CATALOG,
+  buildRuntimeSurvivalPolicy,
   classifyReceipt,
-  expectedSmeltOutputFor,
-  isLogItemName,
-  isOreItemName,
+  getCapability,
   isValidPoint,
-  matchResourceCategory,
-  matchResourceCategoryLabel,
   mergeEffects,
   normalizeError,
-  resolveHarvestProducts,
-  getCapability,
   toCellKey,
-  tryNormalizeAvoidHeading,
 } from '../contracts/index.js';
 import { DiagnosticLedger, classifyDiagnosticRow, readDiagnosticRows } from '../runner/index.js';
 import { journeyEditDefaults } from '../runner/playbooks/travel.js';
-import { RISKY_FOODS } from '../body/survival/food-catalog.js';
+import {
+  BENIGN_COMPLETION_REASONS,
+  GENERIC_ITEM_CONFIRMED_KEYS,
+  ITEM_OBJECTIVE_PLAYBOOKS,
+  buildInventorySignature,
+  buildSegmentLoopSignature,
+  buildStallFingerprint,
+  captureTransfer,
+  clipStr,
+  cloneJsonSafe,
+  computeWorldRevBucket,
+  extractObjectiveConfirmed,
+  filterObjectiveConfirmed,
+  hasObjectiveCompletionEvidence,
+  isObjectiveItemMatch,
+  isZeroRemaining,
+  mergeConfirmedCounts,
+  mergeObjectiveCheckpointConfirmed,
+  objectiveInventory,
+  planStockGoal,
+  refreshPlanStock,
+  resolveObjectiveRequirements,
+  safeWorldRev,
+  sumConfirmedNumbers,
+} from './mission-objective-accounting.js';
+import {
+  DEFAULT_FOOD_MIN_HEALTH,
+  DEFAULT_FOOD_MIN_LEVEL,
+  DEFAULT_MAX_SEGMENTS,
+  PHYSICAL_PLAYBOOKS,
+  UNRECOVERABLE_REASONS,
+  appendBoundedStdout,
+  appendSegmentDiagnostics,
+  buildCompactEscalationReceipt,
+  evaluateRecoveryRule,
+  hasAuthorizedFood,
+  isMakeRoomAuthorized,
+  isRoomAcquiringPlaybook,
+  requiresCrossDimension,
+  requiresUnauthorizedDiamonds,
+  resolveAvoidHeading,
+  sanitizeBookState,
+  suggestEscalationDecision,
+} from './mission-recovery-policy.js';
 
-const DEFAULT_FOOD_MIN_HEALTH = 12;
-const DEFAULT_FOOD_MIN_LEVEL = 12;
-const DEFAULT_MAX_SEGMENTS = 12;
-const DEFAULT_MAX_SUSTAIN_TOOL_SEGMENTS = 2;
-const ESCALATION_MAX_BYTES = 400;
-const BOOK_STATE_MAX_BYTES = 1024;
-
-const PHYSICAL_PLAYBOOKS = new Set(['gather', 'travel', 'produce', 'place', 'tend']);
-const DIAMOND_TOOL_TARGETS = new Set(['obsidian', 'crying_obsidian', 'ancient_debris']);
-const TOOL_TIER_NAMES = Object.freeze({
-  wood: 1,
-  wooden: 1,
-  gold: 1,
-  golden: 1,
-  stone: 2,
-  iron: 3,
-  diamond: 4,
-  netherite: 5,
-});
-
-const FOOD_BLOCK_REASONS = new Set(['low_food', 'low_health', 'hungry', 'starving', 'need_food', 'food_low']);
-const ROOM_BLOCK_REASONS = new Set(['inventory_full', 'bag_full', 'no_space', 'make_room', 'need_room']);
-const TOOL_BLOCK_REASONS = new Set(['needs_tool', 'tool_broken', 'tool_depleted', 'no_tool', 'missing_tool', 'pickaxe_tier']);
-const UNRECOVERABLE_REASONS = new Set([
-  'protected_region',
-  'policy_denied',
-  'diamond_craft_requires_approval',
-  'cross_dimension_forbidden',
-  'player_protected',
-  'cheat_disabled',
-  'unbreakable',
-  'bed_unsafe_dimension',
-  'owner_halt_unacknowledged',
-]);
-const BENIGN_COMPLETION_REASONS = new Set(['already_satisfied', 'no_crops_found', 'completed', 'ok']);
-
-function cloneJsonSafe(value) {
-  if (value === undefined) return undefined;
-  if (value === null || typeof value !== 'object') return value;
-  return JSON.parse(JSON.stringify(value));
-}
-
-function clipStr(str, maxLen) {
-  if (typeof str !== 'string') return '';
-  if (str.length <= maxLen) return str;
-  return maxLen <= 3 ? str.slice(0, maxLen) : `${str.slice(0, maxLen - 3)}...`;
-}
-
-function byteLen(obj) {
-  return Buffer.byteLength(JSON.stringify(obj), 'utf8');
-}
-
-const ACTION_LEDGER_KEYS = new Set(['broken', 'placed', 'opened', 'hits']);
-const NON_PLACE_ACTION_LEDGER_KEYS = new Set(['broken', 'opened', 'hits']);
-const ITEM_OBJECTIVE_PLAYBOOKS = new Set(['gather', 'produce', 'transfer']);
-const GENERIC_ITEM_CONFIRMED_PRECEDENCE = ['obtained', 'confirmed', 'crafted'];
-const GENERIC_ITEM_CONFIRMED_KEYS = new Set(GENERIC_ITEM_CONFIRMED_PRECEDENCE);
-
-function stripMcPrefix(name) {
-  return typeof name === 'string' ? name.trim().replace(/^minecraft:/, '') : '';
-}
-
-function safeWorldRev(body, snapshot) {
-  try {
-    const wq = typeof body?.worldQuery === 'function' ? body.worldQuery() : body?.worldQuery;
-    if (Number.isFinite(wq?.sectionRev)) return wq.sectionRev;
-  } catch {}
-  if (Number.isFinite(snapshot?.sectionRev)) return snapshot.sectionRev;
-  return 0;
-}
-
-export function computeWorldRevBucket(worldRev) {
-  return Math.floor(Math.max(0, Number.isFinite(worldRev) ? worldRev : 0) / 4);
-}
-
-export function buildInventorySignature(snapshot) {
-  const inv = snapshot?.inventory;
-  if (!inv) return '';
-  const counts = new Map();
-  if (Array.isArray(inv)) {
-    for (const s of inv) {
-      const name = stripMcPrefix(s?.name ?? s?.item ?? '');
-      const count = Number.isFinite(s?.count) && s.count > 0 ? Math.floor(s.count) : 0;
-      if (name && count > 0) counts.set(name, (counts.get(name) ?? 0) + count);
-    }
-  } else if (typeof inv === 'object') {
-    for (const [k, v] of Object.entries(inv)) {
-      const name = stripMcPrefix(k);
-      if (name && Number.isFinite(v) && v > 0) counts.set(name, (counts.get(name) ?? 0) + Math.floor(v));
-    }
-  }
-  return [...counts.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([k, v]) => `${k}:${v}`).join(',');
-}
-
-export function buildStallFingerprint({ playbook, params, snapshot, worldRev } = {}) {
-  const targetKey = JSON.stringify({
-    playbook: playbook ?? null,
-    item: params?.item ?? null,
-    items: params?.items ?? null,
-    block: params?.block ?? null,
-    blocks: params?.blocks ?? null,
-    to: params?.to ?? null,
-    near: params?.near ?? null,
-    anchor: params?.anchor ?? null,
-    entityId: params?.entityId ?? null,
-    mode: params?.mode ?? null,
-    intent: params?.intent ?? null,
-  });
-  const inventorySig = buildInventorySignature(snapshot);
-  const worldRevBucket = computeWorldRevBucket(worldRev);
-  return { targetKey, inventorySig, worldRevBucket };
-}
-
-function buildSegmentLoopSignature({ playbook, params, snapshot, worldRev, retObj, bookState } = {}) {
-  const poseKey = toCellKey(snapshot?.pos) ?? 'no_pose';
-  const exitKey = String(retObj?.checkpoint?.exitKey ?? retObj?.exitKey ?? '');
-  const targetKey = JSON.stringify({
-    playbook,
-    item: params?.item ?? null,
-    items: params?.items ?? null,
-    block: params?.block ?? null,
-    blocks: params?.blocks ?? null,
-    to: params?.to ?? null,
-    near: params?.near ?? null,
-    returnTo: params?.returnTo ?? null,
-    anchor: params?.anchor ?? null,
-    entityId: params?.entityId ?? null,
-    mode: params?.mode ?? null,
-    cells: params?.cells ?? null,
-    failedClusters: Array.isArray(bookState?.failedClusters) ? bookState.failedClusters : null,
-  });
-  return JSON.stringify([poseKey, exitKey, targetKey, worldRev ?? 0]);
-}
-
-function extractObjectiveTargets(objectivePlaybook, objectiveParams) {
-  const targets = [];
-  const addTarget = (raw) => {
-    const clean = stripMcPrefix(raw);
-    if (clean) targets.push(clean);
-  };
-  if (objectivePlaybook === 'gather') {
-    addTarget(objectiveParams?.item);
-    if (Array.isArray(objectiveParams?.items)) objectiveParams.items.forEach(addTarget);
-    // Source blocks restrict where to work, not what can satisfy an item objective.
-    if (targets.length === 0) {
-      addTarget(objectiveParams?.block);
-      if (Array.isArray(objectiveParams?.blocks)) objectiveParams.blocks.forEach(addTarget);
-    }
-  } else if (objectivePlaybook === 'produce') {
-    const smeltFallback = objectiveParams?.input ? expectedSmeltOutputFor(objectiveParams.input) : null;
-    addTarget(objectiveParams?.item ?? objectiveParams?.output ?? smeltFallback);
-  } else if (objectivePlaybook === 'transfer') {
-    if (objectiveParams?.mode === 'make_room') return { hasTargets: false, targets: [] };
-    addTarget(objectiveParams?.item);
-    if (Array.isArray(objectiveParams?.items)) {
-      for (const entry of objectiveParams.items) {
-        if (typeof entry === 'string') addTarget(entry);
-        else if (entry && typeof entry === 'object') addTarget(entry.item);
-      }
-    } else if (objectiveParams?.items && typeof objectiveParams.items === 'object') {
-      Object.keys(objectiveParams.items).forEach(addTarget);
-    }
-  }
-  return { hasTargets: targets.length > 0, targets };
-}
-
-function isObjectiveItemMatch(key, objectivePlaybook, objectiveParams) {
-  if (typeof key !== 'string' || !key) return false;
-  if (!ITEM_OBJECTIVE_PLAYBOOKS.has(objectivePlaybook)) return true;
-  if (ACTION_LEDGER_KEYS.has(key)) return false;
-  if (key === 'obtained' || key === 'confirmed') return true;
-  if (objectivePlaybook === 'produce' && key === 'crafted') return true;
-  if (objectivePlaybook === 'gather' && objectiveParams?.quotas) return Object.hasOwn(objectiveParams.quotas, stripMcPrefix(key));
-
-  const { hasTargets, targets } = extractObjectiveTargets(objectivePlaybook, objectiveParams);
-  if (!hasTargets) return objectivePlaybook === 'transfer';
-
-  const cleanKey = stripMcPrefix(key);
-  if (!cleanKey) return false;
-  if (objectivePlaybook === 'gather' && objectiveParams?.recoverDrops === true) return targets.includes(cleanKey);
-
-  for (const cleanTarget of targets) {
-    if (objectivePlaybook !== 'gather') {
-      if (cleanKey === cleanTarget) return true;
-      continue;
-    }
-    const targetTag = Object.hasOwn(BLOCK_MATCH_GROUPS, cleanTarget) ? BLOCK_MATCH_GROUPS[cleanTarget][0] : null;
-    if (targetTag === '#logs') {
-      if (isLogItemName(cleanKey)) return true;
-      continue;
-    }
-    if (targetTag === '#ores') {
-      if (isOreItemName(cleanKey)) return true;
-      continue;
-    }
-    if (resolveHarvestProducts(cleanTarget).includes(cleanKey)) return true;
-    const isRegistryLike = /^[a-z0-9_]+$/.test(cleanTarget);
-    if (!isRegistryLike && !Object.hasOwn(DISPLAY_FAMILY_MAP, cleanTarget)) {
-      if (matchResourceCategory(cleanTarget, cleanKey)) return true;
-      const targetLabel = matchResourceCategoryLabel(cleanTarget);
-      const keyLabel = matchResourceCategoryLabel(cleanKey);
-      if (targetLabel && keyLabel && targetLabel === keyLabel) return true;
-    }
-  }
-  return false;
-}
-
-function deduplicateItemConfirmedKeys(out) {
-  const keys = Object.keys(out);
-  const hasSpecificKey = keys.some((k) => !GENERIC_ITEM_CONFIRMED_KEYS.has(k));
-  if (hasSpecificKey) {
-    for (const genericKey of GENERIC_ITEM_CONFIRMED_KEYS) {
-      delete out[genericKey];
-    }
-  } else if (keys.length > 1) {
-    let kept = null;
-    for (const genericKey of GENERIC_ITEM_CONFIRMED_PRECEDENCE) {
-      if (Object.hasOwn(out, genericKey)) {
-        if (kept === null) kept = genericKey;
-        else delete out[genericKey];
-      }
-    }
-  }
-  return out;
-}
-
-function filterObjectiveConfirmed(countsObj, objectivePlaybook, objectiveParams, { deduplicate = true } = {}) {
-  if (!countsObj || typeof countsObj !== 'object' || Array.isArray(countsObj)) {
-    return Object.create(null);
-  }
-  const out = Object.create(null);
-  const isItemObjective = ITEM_OBJECTIVE_PLAYBOOKS.has(objectivePlaybook);
-  for (const [k, v] of Object.entries(countsObj)) {
-    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) continue;
-    if (isItemObjective && !isObjectiveItemMatch(k, objectivePlaybook, objectiveParams)) continue;
-    out[k] = (out[k] ?? 0) + v;
-  }
-  return isItemObjective && deduplicate ? deduplicateItemConfirmedKeys(out) : out;
-}
-
-function sumConfirmedNumbers(confirmed, excludeKeys = null) {
-  if (!confirmed || typeof confirmed !== 'object') return 0;
-  let sum = 0;
-  for (const [k, v] of Object.entries(confirmed)) {
-    if (excludeKeys && excludeKeys.has(k)) continue;
-    if (typeof v === 'number' && Number.isFinite(v) && v > 0) sum += v;
-  }
-  return sum;
-}
-
-function mergeConfirmedCounts(target, src, excludeKeys = null) {
-  if (!src || typeof src !== 'object' || Array.isArray(src)) return;
-  for (const [k, v] of Object.entries(src)) {
-    if (excludeKeys && excludeKeys.has(k)) continue;
-    if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
-      target[k] = (target[k] ?? 0) + v;
-    }
-  }
-}
-
-function mergeObjectiveCheckpointConfirmed(target, extracted, objectivePlaybook) {
-  if (!extracted || typeof extracted !== 'object') return;
-  if (!ITEM_OBJECTIVE_PLAYBOOKS.has(objectivePlaybook)) {
-    mergeConfirmedCounts(target, extracted);
-    return;
-  }
-  let hasExtractedGeneric = false;
-  for (const [k, v] of Object.entries(extracted)) {
-    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) continue;
-    if (GENERIC_ITEM_CONFIRMED_KEYS.has(k)) {
-      hasExtractedGeneric = true;
-    } else {
-      target[k] = (target[k] ?? 0) + v;
-    }
-  }
-  if (!hasExtractedGeneric) return;
-
-  let keptGenericKey = null;
-  let genericSum = 0;
-  for (const g of GENERIC_ITEM_CONFIRMED_PRECEDENCE) {
-    const targetVal = Object.hasOwn(target, g) ? target[g] : undefined;
-    const extractedVal = Object.hasOwn(extracted, g) ? extracted[g] : undefined;
-    const hasTargetVal = typeof targetVal === 'number' && Number.isFinite(targetVal) && targetVal > 0;
-    const hasExtractedVal = typeof extractedVal === 'number' && Number.isFinite(extractedVal) && extractedVal > 0;
-    if ((hasTargetVal || hasExtractedVal) && keptGenericKey === null) {
-      keptGenericKey = g;
-    }
-    if (Object.hasOwn(target, g)) {
-      if (hasTargetVal) genericSum += targetVal;
-      delete target[g];
-    }
-    if (hasExtractedVal) genericSum += extractedVal;
-  }
-  if (keptGenericKey !== null && genericSum > 0) {
-    target[keptGenericKey] = genericSum;
-  }
-}
-
-function extractObjectiveConfirmed(segRes, retObj, objectivePlaybook, params, { includeProgress = true } = {}) {
-  const out = Object.create(null);
-  const isItemObjective = ITEM_OBJECTIVE_PLAYBOOKS.has(objectivePlaybook);
-  const excludeKeys = isItemObjective
-    ? ACTION_LEDGER_KEYS
-    : (objectivePlaybook === 'place' ? NON_PLACE_ACTION_LEDGER_KEYS : ACTION_LEDGER_KEYS);
-  if (params?.recoverDrops === true && !(retObj?.drops?.recovered > 0)) return out;
-
-  if (retObj?.confirmed && typeof retObj.confirmed === 'object' && !Array.isArray(retObj.confirmed)) {
-    mergeConfirmedCounts(out, retObj.confirmed, isItemObjective ? ACTION_LEDGER_KEYS : null);
-    return isItemObjective ? filterObjectiveConfirmed(out, objectivePlaybook, params) : out;
-  }
-  if (retObj?.confirmedByItem && typeof retObj.confirmedByItem === 'object' && !Array.isArray(retObj.confirmedByItem)) {
-    mergeConfirmedCounts(out, retObj.confirmedByItem, isItemObjective ? ACTION_LEDGER_KEYS : null);
-    return isItemObjective ? filterObjectiveConfirmed(out, objectivePlaybook, params) : out;
-  }
-  const progress = segRes?.progress?.confirmed;
-  if (objectivePlaybook === 'gather' && progress && typeof progress === 'object' && !Array.isArray(progress)) {
-    const itemized = Object.entries(progress).filter(([key, qty]) => Number.isFinite(qty) && qty > 0 &&
-      !ACTION_LEDGER_KEYS.has(key) && !GENERIC_ITEM_CONFIRMED_KEYS.has(key));
-    // A scalar count cannot relabel itemized evidence for another product.
-    if (itemized.length) return filterObjectiveConfirmed(Object.fromEntries(itemized), objectivePlaybook, params);
-  }
-  const scalarKey = (fallback) => {
-    if (objectivePlaybook !== 'gather') return params?.item ?? fallback;
-    if (params?.recoverDrops === true) return params.item ?? fallback;
-    const { targets } = extractObjectiveTargets(objectivePlaybook, params);
-    const products = targets.length === 1 ? resolveHarvestProducts(targets[0]) : [];
-    return products.length === 1 ? products[0] : fallback;
-  };
-  if (typeof retObj?.confirmed === 'number' && Number.isFinite(retObj.confirmed)) {
-    if (retObj.confirmed > 0) {
-      out[scalarKey('confirmed')] = retObj.confirmed;
-    }
-    return isItemObjective ? filterObjectiveConfirmed(out, objectivePlaybook, params) : out;
-  }
-  if (typeof retObj?.obtained === 'number' && Number.isFinite(retObj.obtained)) {
-    if (retObj.obtained > 0) {
-      out[scalarKey('obtained')] = retObj.obtained;
-    }
-    return isItemObjective ? filterObjectiveConfirmed(out, objectivePlaybook, params) : out;
-  }
-  if (includeProgress && progress && typeof progress === 'object' && !Array.isArray(progress)) {
-    mergeConfirmedCounts(out, progress, excludeKeys);
-    return isItemObjective ? filterObjectiveConfirmed(out, objectivePlaybook, params) : out;
-  }
-  return out;
-}
-
-function isZeroRemaining(rem) {
-  if (rem === 0) return true;
-  if (Array.isArray(rem)) return rem.length === 0;
-  if (rem && typeof rem === 'object') {
-    return Object.values(rem).every((v) => typeof v === 'number' && Number.isFinite(v) && v <= 0);
-  }
-  return false;
-}
-
-function hasObjectiveCompletionEvidence({
-  retObj,
-  segRes,
-  checkpoint,
-  objectivePlaybook,
-  objectiveParams,
-  isRecovery = false,
-} = {}) {
-  if (!retObj || typeof retObj !== 'object' || retObj.status !== 'ok' || retObj.continue === true) return false;
-  if (segRes?.state !== J.OK || segRes?.error || segRes.effects === FX.UNKNOWN || retObj.unconfirmed != null) return false;
-  if (retObj.unresolved?.length || retObj.failed?.length) return false;
-  if (typeof retObj.reason === 'string' && retObj.reason && !BENIGN_COMPLETION_REASONS.has(retObj.reason)) return false;
-  if (!isRecovery && objectivePlaybook === 'survey') {
-    return Array.isArray(retObj.candidates) && typeof retObj.count === 'number' &&
-      (retObj.remaining === undefined || isZeroRemaining(retObj.remaining));
-  }
-  if (objectiveParams?.recoverDrops === true && !(retObj.drops?.recovered > 0)) return false;
-  const allowFiniteTendRemaining =
-    !isRecovery &&
-    objectivePlaybook === 'tend' &&
-    segRes?.effects === FX.CONFIRMED &&
-    typeof retObj.remaining === 'number' &&
-    Number.isFinite(retObj.remaining) &&
-    retObj.remaining >= 0;
-  if (!allowFiniteTendRemaining && !isZeroRemaining(retObj.remaining)) return false;
-
-  const isItemObjective = ITEM_OBJECTIVE_PLAYBOOKS.has(objectivePlaybook);
-  const excludeKeys = isItemObjective ? ACTION_LEDGER_KEYS : null;
-  const filteredRetObj = extractObjectiveConfirmed(segRes, retObj, objectivePlaybook, objectiveParams, { includeProgress:false });
-  const filteredCheckpointObj = !isRecovery
-    ? (isItemObjective
-        ? filterObjectiveConfirmed(checkpoint?.confirmed, objectivePlaybook, objectiveParams, { deduplicate: false })
-        : (checkpoint?.confirmed ?? null))
-    : null;
-  const bestTotal = Math.max(
-    sumConfirmedNumbers(filteredRetObj, excludeKeys),
-    isRecovery ? 0 : sumConfirmedNumbers(filteredCheckpointObj, excludeKeys)
-  );
-  const req = resolveObjectiveRequirements(objectivePlaybook, objectiveParams);
-  const hasGain = bestTotal > 0 || (Number(retObj.harvested) > 0) || (Number(retObj.replanted) > 0);
-  const allowAlreadySatisfiedEmpty = retObj.reason === 'already_satisfied' && req.totalCount === null && !(req.byItem?.size);
-  const satisfiedEmpty = allowAlreadySatisfiedEmpty || retObj.reason === 'no_crops_found' ||
-    (objectivePlaybook === 'sustain' && segRes?.effects === FX.CONFIRMED && isZeroRemaining(retObj.remaining)) ||
-    (objectivePlaybook === 'gather' && typeof objectiveParams?.target === 'number' &&
-      Number.isFinite(retObj.checkpoint?.initialCount) && retObj.checkpoint.initialCount >= objectiveParams.target) ||
-    (objectivePlaybook === 'transfer' && objectiveParams?.mode === 'make_room' &&
-      Number.isFinite(retObj.checkpoint?.freeSlots));
-  if (!hasGain && !satisfiedEmpty) return false;
-  if (req.totalCount !== null && bestTotal < req.totalCount) {
-    return false;
-  }
-  if (req.byItem && req.byItem.size > 0) {
-    const sumNamedForItem = (obj, reqItem) => {
-      if (!obj || typeof obj !== 'object') return 0;
-      let sum = 0;
-      for (const [k, v] of Object.entries(obj)) {
-        if (GENERIC_ITEM_CONFIRMED_KEYS.has(k) || (excludeKeys && excludeKeys.has(k))) continue;
-        if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) continue;
-        if (stripMcPrefix(k) === reqItem) sum += v;
-      }
-      return sum;
-    };
-    for (const [reqItem, reqNeed] of req.byItem) {
-      const retNamed = sumNamedForItem(filteredRetObj, reqItem);
-      const cpNamed = isRecovery ? 0 : sumNamedForItem(filteredCheckpointObj, reqItem);
-      if (Math.max(retNamed, cpNamed) < reqNeed) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-function resolveObjectiveRequirements(objectivePlaybook, objectiveParams) {
-  if (objectivePlaybook === 'gather' && objectiveParams?.quotas) {
-    return { totalCount: sumConfirmedNumbers(objectiveParams.quotas), byItem: new Map(Object.entries(objectiveParams.quotas)) };
-  }
-  const rawNetGain = objectiveParams?.net_gain;
-  const positiveNetGain =
-    typeof rawNetGain === 'number' && Number.isFinite(rawNetGain) && rawNetGain > 0 ? rawNetGain : null;
-
-  if (objectivePlaybook === 'transfer' && objectiveParams?.mode !== 'make_room' && objectiveParams?.items != null) {
-    const byItem = new Map();
-    let unnamedCount = 0;
-    if (Array.isArray(objectiveParams.items)) {
-      for (const entry of objectiveParams.items) {
-        if (entry && typeof entry === 'object' && typeof entry.count === 'number' && Number.isFinite(entry.count) && entry.count > 0) {
-          const cleanItem = stripMcPrefix(entry.item);
-          if (cleanItem) {
-            byItem.set(cleanItem, (byItem.get(cleanItem) ?? 0) + entry.count);
-          } else {
-            unnamedCount += entry.count;
-          }
-        }
-      }
-    } else if (typeof objectiveParams.items === 'object') {
-      for (const [rawItem, v] of Object.entries(objectiveParams.items)) {
-        if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
-          const cleanItem = stripMcPrefix(rawItem);
-          if (cleanItem) {
-            byItem.set(cleanItem, (byItem.get(cleanItem) ?? 0) + v);
-          } else {
-            unnamedCount += v;
-          }
-        }
-      }
-    }
-    let itemSum = unnamedCount;
-    for (const c of byItem.values()) itemSum += c;
-    const rawTotal = Math.max(itemSum, positiveNetGain ?? 0);
-    return {
-      totalCount: rawTotal > 0 ? rawTotal : null,
-      byItem: byItem.size > 0 ? byItem : null,
-    };
-  }
-
-  if (positiveNetGain !== null) {
-    return { totalCount: positiveNetGain, byItem: null };
-  }
-  if (!ITEM_OBJECTIVE_PLAYBOOKS.has(objectivePlaybook)) {
-    return { totalCount: null, byItem: null };
-  }
-  if (objectiveParams?.mode === 'make_room' || objectiveParams?.target != null) {
-    return { totalCount: null, byItem: null };
-  }
-  const val = objectiveParams?.count;
-  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
-    return { totalCount: val, byItem: null };
-  }
-  return { totalCount: null, byItem: null };
-}
-
-function planStockGoal(playbook, params) {
-  if (params.recoverDrops === true) return null;
-  const { totalCount } = resolveObjectiveRequirements(playbook, params);
-  if (playbook === 'gather' && params.quotas) return { byItem: params.quotas, absolute: params.basis !== 'net_gain' };
-  if (playbook === 'gather' || playbook === 'produce') {
-    return { total: params.target ?? totalCount, absolute: params.target != null };
-  }
-  if (playbook !== 'transfer' || params.mode === 'make_room') return null;
-  const byItem = Object.create(null);
-  for (const entry of params.items ?? (params.item ? [params.item] : [])) {
-    const item = typeof entry === 'string' ? entry : entry.item;
-    const count = entry.count ?? params.count ?? (params.mode === 'restock' ? 1 : null);
-    if (!count) return null; // Flexible transfers don't promise a fixed quantity.
-    byItem[item] = (byItem[item] ?? 0) + count;
-  }
-  return Object.keys(byItem).length ? { byItem, absolute: params.mode === 'restock', transferMode: params.mode } : null;
-}
-
-function objectiveInventory(body, playbook, params) {
-  const inventory = body.slotSnapshot();
-  if (inventory.stale || inventory.epoch !== body.epoch) {
-    throw new ContractError(E.INTERRUPTED, 'Objective inventory is not current.', {
-      details: { reason: 'inventory_unobserved', wholeCallNotSent: true },
-    });
-  }
-  const counts = Object.create(null);
-  for (const slot of inventory.slots) {
-    if (slot?.state !== 'present_unknown' && slot?.count > 0 && isObjectiveItemMatch(slot.name, playbook, params)) {
-      counts[slot.name] = (counts[slot.name] ?? 0) + slot.count;
-    }
-  }
-  return counts;
-}
-
-function refreshPlanStock(state, goal, counts) {
-  const baseline = state.inventoryBaseline ??= counts;
-  const confirmed = Object.create(null);
-  if (goal.byItem) {
-    state.remainingByItem = Object.create(null);
-    for (const [item, target] of Object.entries(goal.byItem)) {
-      const credited = goal.transferMode && !goal.absolute ? state.transferred?.[item] ?? 0
-        : Math.max(0, (counts[item] ?? 0) - (goal.absolute ? 0 : baseline[item] ?? 0));
-      if (credited > 0) confirmed[item] = Math.min(credited, target);
-      state.remainingByItem[item] = Math.max(0, target - credited);
-    }
-    state.remaining = sumConfirmedNumbers(state.remainingByItem);
-  } else {
-    const baselineTotal = sumConfirmedNumbers(baseline), currentTotal = sumConfirmedNumbers(counts);
-    let net = Math.max(0, currentTotal - baselineTotal);
-    state.remaining = Math.max(0, goal.total - (goal.absolute ? currentTotal : net));
-    for (const [item, count] of Object.entries(counts)) {
-      const gain = Math.min(net, count - (baseline[item] ?? 0));
-      if (gain > 0) { confirmed[item] = gain; net -= gain; }
-    }
-  }
-  return confirmed;
-}
-
-function captureTransfer(body, state, goal, params, cap, args) {
-  const credit = (item, amount) => {
-    if (!Object.hasOwn(goal.byItem, item) || !(amount > 0)) return;
-    const transferred = state.transferred ??= Object.create(null);
-    transferred[item] = (transferred[item] ?? 0) + amount;
-  };
-  if (goal.transferMode === 'give') {
-    if (cap !== 'mc.drop' || args.toPlayer !== params.toPlayer) return;
-    return res => {
-      const proof = classifyReceipt(res);
-      if (proof.canContinue && !proof.isNotSent) credit(res?.item, res?.count);
-    };
-  }
-  if (goal.absolute || cap !== 'mc.window' || !['move','quickMove'].includes(args.action)) return;
-  const window = body.inspectWindow();
-  if (window.isPlayerInventory || args.windowId != null && args.windowId !== window.id) return;
-  const from = args.from ?? args.slot, intoPlayer = from < window.inventoryStart;
-  if (intoPlayer !== (goal.transferMode === 'fetch') ||
-      (args.to !== undefined && (args.to < window.inventoryStart) === (from < window.inventoryStart))) return;
-  const slots = intoPlayer ? window.containerSlots : window.playerSlots;
-  const item = slots.find(slot => (intoPlayer ? slot.slot : slot.windowSlot) === from)?.name;
-  return res => {
-    const proof = classifyReceipt(res);
-    if (proof.isUnknown || proof.isNotSent || proof.isRejected) return;
-    const playerDelta = res?.changedSlots?.reduce((total, { slot, before, after }) => slot < window.inventoryStart
-      ? total : total + (after?.name === item ? after.count : 0) - (before?.name === item ? before.count : 0), 0);
-    credit(item, playerDelta !== undefined ? (intoPlayer ? playerDelta : -playerDelta) : res?.count);
-  };
-}
-
-function appendBoundedStdout(acc, chunk, limit = LIMITS.STDOUT_MAX_CHARS) {
-  if (typeof chunk !== 'string' || !chunk.length) return { stdout: acc, omitted: 0 };
-  const room = Math.max(0, limit - acc.length);
-  const added = chunk.slice(0, room);
-  return {
-    stdout: acc + added,
-    omitted: chunk.length - added.length,
-  };
-}
-
-function appendSegmentDiagnostics(ledger, segment, reasonCounts) {
-  let hasDiagnostic=false, hasHardDiagnostic=false, hasSoftDiagnostic=false;
-  const counts=segment.progress?.diagnostic_reasons;
-  const addCount=(key,n)=>{ reasonCounts[key]=(reasonCounts[key] ?? 0)+n; };
-  if (counts) for (const [key,n] of Object.entries(counts)) addCount(key,n);
-  for (const row of readDiagnosticRows(segment)) {
-    const classification=classifyDiagnosticRow(row), isClean=classification==='clean';
-    hasDiagnostic ||= !isClean;
-    hasHardDiagnostic ||= classification==='hard';
-    hasSoftDiagnostic ||= classification==='soft';
-    if (!counts && classification==='soft') {
-      if (row.reason) addCount(row.id+':'+row.reason,row.calls ?? 1);
-      for (const [reason,n] of Object.entries(row.recovered_blocked ?? {})) {
-        addCount(reason.includes(':') ? reason : row.id+':'+reason,n);
-      }
-    }
-    ledger.add(row,isClean ? JSON.stringify(row) : null,{isClean,classification});
-  }
-  return { hasDiagnostic, hasHardDiagnostic, hasSoftDiagnostic };
-}
-
-function hasAuthorizedFood(snapshot, toolSnap, policy) {
-  if (policy?.allowFood === false) return false;
-  if (toolSnap?.food && Number.isFinite(toolSnap.food.safeCount)) {
-    return toolSnap.food.safeCount > 0;
-  }
-  const inv = snapshot?.inventory;
-  if (!inv || typeof inv !== 'object') return false;
-  for (const [name, count] of Object.entries(inv)) {
-    if (!Number.isFinite(count) || count <= 0) continue;
-    if (RISKY_FOODS.has(name)) continue;
-    if (KNOWN_SAFE_FOODS.has(name)) return true;
-  }
-  return false;
-}
-
-export function resolveAvoidHeading(ret, snapshot) {
-  const candidates = [];
-  if (ret && typeof ret === 'object') {
-    if (ret.avoidHeading !== undefined) candidates.push(ret.avoidHeading);
-    if (ret.workHeading !== undefined) candidates.push(ret.workHeading);
-    if (ret.checkpoint?.avoidHeading !== undefined) candidates.push(ret.checkpoint.avoidHeading);
-  }
-  if (Number.isFinite(snapshot?.yaw)) {
-    candidates.push(snapshot.yaw);
-  }
-  for (const candidate of candidates) {
-    const normalized = tryNormalizeAvoidHeading(candidate);
-    if (normalized !== undefined) return normalized;
-  }
-  return undefined;
-}
-
-function isRoomAcquiringPlaybook(playbook, params) {
-  return (
-    playbook === 'gather' ||
-    playbook === 'tend' ||
-    playbook === 'produce' ||
-    (playbook === 'transfer' && params?.mode === 'fetch')
-  );
-}
-
-function sanitizeBookState(raw, prev = null) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return prev ?? undefined;
-  const out = {};
-
-  const clusters = [];
-  const clusterSeen = new Set();
-  const addCluster = (v) => {
-    if (typeof v !== 'string' && typeof v !== 'number') return;
-    const s = clipStr(String(v), 32);
-    if (!s || clusterSeen.has(s)) return;
-    clusterSeen.add(s);
-    clusters.push(s);
-  };
-  if (Array.isArray(prev?.failedClusters)) prev.failedClusters.forEach(addCluster);
-  if (Array.isArray(raw.failedClusters)) raw.failedClusters.forEach(addCluster);
-  if (clusters.length > 0) out.failedClusters = clusters.slice(-32);
-
-  const dropIds = [];
-  const dropSeen = new Set();
-  const addDrop = (v) => {
-    const val = typeof v === 'number' && Number.isSafeInteger(v)
-      ? v
-      : (typeof v === 'string' && v.length > 0 ? clipStr(v, 32) : null);
-    if (val === null) return;
-    const k = String(val);
-    if (dropSeen.has(k)) return;
-    dropSeen.add(k);
-    dropIds.push(val);
-  };
-  if (Array.isArray(prev?.failedDropIds)) prev.failedDropIds.forEach(addDrop);
-  if (Array.isArray(raw.failedDropIds)) raw.failedDropIds.forEach(addDrop);
-  if (dropIds.length > 0) out.failedDropIds = dropIds.slice(-32);
-
-  const prevUsed = typeof prev?.blocksBrokenUsed === 'number' && Number.isFinite(prev.blocksBrokenUsed) && prev.blocksBrokenUsed >= 0
-    ? Math.floor(prev.blocksBrokenUsed)
-    : 0;
-  const rawUsedVal = raw.blocksBrokenUsed !== undefined ? raw.blocksBrokenUsed : raw.blocksBroken;
-  const hasRawUsed = typeof rawUsedVal === 'number' && Number.isFinite(rawUsedVal) && rawUsedVal >= 0;
-  if (hasRawUsed || prev?.blocksBrokenUsed !== undefined) {
-    out.blocksBrokenUsed = Math.max(prevUsed, hasRawUsed ? Math.floor(rawUsedVal) : 0);
-  }
-  const inventoryBaseline = prev?.inventoryBaseline ?? raw.inventoryBaseline;
-  if (Number.isSafeInteger(inventoryBaseline) && inventoryBaseline >= 0) out.inventoryBaseline = inventoryBaseline;
-  const placed = Math.max(prev?.blocksPlacedUsed ?? 0, raw.blocksPlacedUsed ?? 0);
-  if (Number.isSafeInteger(placed) && placed > 0) out.blocksPlacedUsed = placed;
-  const quotaBaseline = prev?.quotaBaseline ?? raw.quotaBaseline;
-  if (quotaBaseline && typeof quotaBaseline === 'object') {
-    out.quotaBaseline = Object.fromEntries(Object.entries(quotaBaseline)
-      .filter(([item,count])=>/^[a-z0-9_]{1,64}$/.test(item) && Number.isSafeInteger(count) && count>=0).slice(0,16));
-  }
-
-  if (Object.keys(out).length === 0) return prev ?? undefined;
-
-  while (byteLen(out) > BOOK_STATE_MAX_BYTES) {
-    const cLen = out.failedClusters?.length ?? 0;
-    const dLen = out.failedDropIds?.length ?? 0;
-    if (cLen >= dLen && cLen > 0) {
-      out.failedClusters.shift();
-      if (out.failedClusters.length === 0) delete out.failedClusters;
-    } else if (dLen > 0) {
-      out.failedDropIds.shift();
-      if (out.failedDropIds.length === 0) delete out.failedDropIds;
-    } else {
-      break;
-    }
-  }
-  return byteLen(out) <= BOOK_STATE_MAX_BYTES ? out : undefined;
-}
-
-function extractMinToolTier(ret) {
-  if (!ret || typeof ret !== 'object') return undefined;
-  const raw = ret.minToolTier;
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.floor(raw);
-  if (typeof raw === 'string') {
-    const key = raw.trim().toLowerCase();
-    if (Object.hasOwn(TOOL_TIER_NAMES, key)) return TOOL_TIER_NAMES[key];
-    const parsed = Number(key);
-    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
-  }
-  return undefined;
-}
-
-function extractRequestedTool(ret) {
-  if (!ret || typeof ret !== 'object') return undefined;
-  for (const cand of [ret.needed_tool, ret.toolItem, ret.tool]) {
-    if (typeof cand === 'string' && cand.trim().length > 0) return cand.trim();
-  }
-  return undefined;
-}
-
-function requiresUnauthorizedDiamonds(ret, objectiveParams, policy, { wantsTool = false } = {}) {
-  const allowed = Boolean(objectiveParams?.allowDiamondCraft === true || policy?.allowDiamondCraft === true);
-  if (allowed) return false;
-  const needed = extractRequestedTool(ret) ?? objectiveParams?.toolItem ?? objectiveParams?.tool ?? null;
-  if (typeof needed === 'string' && (needed.includes('diamond') || needed.includes('netherite'))) return true;
-  const tier = extractMinToolTier(ret);
-  if (tier !== undefined && tier >= 4) return true;
-  if (ret?.requiresDiamond === true) return true;
-  if (Array.isArray(ret?.missing_materials) && ret.missing_materials.includes('diamond')) return true;
-  if (wantsTool) {
-    if (typeof objectiveParams?.item === 'string' && DIAMOND_TOOL_TARGETS.has(objectiveParams.item)) return true;
-    if (
-      Array.isArray(objectiveParams?.items) &&
-      objectiveParams.items.length > 0 &&
-      objectiveParams.items.every((it) => typeof it === 'string' && DIAMOND_TOOL_TARGETS.has(it))
-    ) {
-      return true;
-    }
-    const decisions = Array.isArray(ret?.decision) ? ret.decision : (typeof ret?.decision === 'string' ? [ret.decision] : []);
-    if (decisions.some((d) => typeof d === 'string' && /(?:tier_[45]\b|diamond_pickaxe|diamond)/i.test(d))) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function requiresCrossDimension(ret, objectiveParams, policy) {
-  const allowed = Boolean(objectiveParams?.allowDimensionTravel === true || policy?.allowDimensionTravel === true);
-  if (allowed) return false;
-  return Boolean(ret?.cross_dimension === true || ret?.requires_dimension_travel === true);
-}
-
-function compactConfirmedForEscalation(confirmed) {
-  if (!confirmed || typeof confirmed !== 'object') return {};
-  const entries = Object.entries(confirmed).filter(([, v]) => typeof v === 'number' && Number.isFinite(v) && v > 0);
-  if (entries.length <= 3) return Object.fromEntries(entries);
-  const total = entries.reduce((sum, [, v]) => sum + v, 0);
-  return { total };
-}
-
-function compactRemainingForEscalation(remaining) {
-  if (remaining === undefined) return null;
-  if (remaining === null || typeof remaining === 'number' || typeof remaining === 'boolean') return remaining;
-  if (typeof remaining === 'string') return clipStr(remaining, 48);
-  if (Array.isArray(remaining)) return remaining.length;
-  if (typeof remaining === 'object') {
-    if (typeof remaining.count === 'number') return remaining.count;
-    const entries = Object.entries(remaining).slice(0, 2);
-    return Object.fromEntries(entries);
-  }
-  return null;
-}
-
-function formatEscalationDecision(decision, reason) {
-  if (typeof decision === 'string' && decision.trim().length > 0) {
-    return clipStr(decision.trim(), 64);
-  }
-  if (Array.isArray(decision)) {
-    const parts = decision
-      .filter((d) => typeof d === 'string' && d.trim().length > 0)
-      .map((d) => clipStr(d.trim(), 48))
-      .slice(0, 2);
-    if (parts.length > 0) return parts;
-  }
-  return clipStr(suggestEscalationDecision(reason), 64);
-}
-
-export function buildCompactEscalationReceipt({
-  playbook,
-  checkpoint,
-  confirmed,
-  remaining,
-  reason,
-  attempts,
-  decision,
-} = {}) {
-  const out = {
-    status: 'escalate',
-    playbook: String(playbook ?? 'unknown'),
-    checkpoint: {
-      book: String(checkpoint?.book ?? playbook ?? 'unknown'),
-      ...(Number.isFinite(checkpoint?.attempts) ? { step: checkpoint.attempts } : {}),
-    },
-    confirmed: compactConfirmedForEscalation(confirmed ?? checkpoint?.confirmed),
-    remaining: compactRemainingForEscalation(remaining ?? checkpoint?.remaining),
-    reason: clipStr(String(reason ?? 'unrecoverable_blocker'), 64),
-    attempts: Number.isFinite(attempts) ? attempts : (checkpoint?.attempts ?? 1),
-    decision: formatEscalationDecision(decision, reason),
-  };
-
-  if (byteLen(out) < ESCALATION_MAX_BYTES) return out;
-
-  out.checkpoint = { book: clipStr(out.checkpoint.book, 24) };
-  out.reason = clipStr(out.reason, 40);
-  out.decision = Array.isArray(out.decision)
-    ? clipStr(out.decision[0] ?? 'replan_or_abort', 32)
-    : clipStr(out.decision, 32);
-  if (byteLen(out) < ESCALATION_MAX_BYTES) return out;
-
-  const total = sumConfirmedNumbers(out.confirmed);
-  out.confirmed = total > 0 ? { total } : {};
-  if (typeof out.remaining === 'object' && out.remaining !== null) out.remaining = null;
-  out.playbook = clipStr(out.playbook, 24);
-  out.reason = clipStr(out.reason, 24);
-  out.decision = clipStr(String(out.decision), 24);
-  return out;
-}
-
-export function suggestEscalationDecision(reason) {
-  switch (reason) {
-    case 'unknown_effects':
-    case 'unconfirmed_effect':
-      return 'inspect_world_before_retry';
-    case 'partial_unresolved':
-      return 'verify_partial_progress';
-    case 'diamond_craft_requires_approval':
-      return 'confirm_diamond_spend';
-    case 'cross_dimension_forbidden':
-      return 'confirm_dimension_travel';
-    case 'protected_region':
-    case 'policy_denied':
-      return 'choose_unprotected_target';
-    case 'inventory_full':
-    case 'bag_full':
-    case 'no_space':
-      return 'clear_bag_or_place_chest';
-    case 'needs_tool':
-    case 'tool_broken':
-    case 'tool_depleted':
-    case 'no_tool':
-    case 'pickaxe_tier':
-      return 'supply_or_authorize_tool';
-    case 'low_food':
-    case 'low_health':
-    case 'hungry':
-    case 'starving':
-    case 'need_food':
-    case 'food_low':
-      return 'supply_food_or_retreat';
-    case 'bed_unsafe_dimension':
-      return 'do_not_sleep_in_nether_or_end';
-    case 'no_fuel':
-      return 'supply_fuel_for_furnace';
-    case 'no_safe_disposal':
-    case 'no_step_away_exit':
-      return 'move_to_open_space_or_chest';
-    case 'owner_halt_unacknowledged':
-      return 'acknowledge_owner_halt';
-    case 'paused_by_reflex':
-      return 'clear_threat_before_resuming';
-    case 'break_budget_exhausted':
-      return 'increase_break_budget_or_relocate';
-    case 'no_targets_found':
-      return 'expand_search_radius_or_relocate';
-    case 'stall_deferred':
-      return 'defer_stalled_target_and_replan';
-    case 'zero_progress_loop':
-      return 'relocate_or_change_target';
-    default:
-      return 'replan_or_abort';
-  }
-}
+export {
+  computeWorldRevBucket,
+  buildInventorySignature,
+  buildStallFingerprint,
+  resolveAvoidHeading,
+  buildCompactEscalationReceipt,
+  suggestEscalationDecision,
+};
 
 export class MissionSupervisor {
   constructor({
@@ -958,6 +100,38 @@ export class MissionSupervisor {
     this.maxSegments = Math.max(2, maxSegments);
     this._activeMission = null;
     this._localStalls = new Map();
+    this._failedClusters = new Map();
+    this._failedClusterEpoch = null;
+  }
+
+  _getActiveFailedClusters(dimension, now = Date.now()) {
+    const dim = String(dimension ?? 'overworld');
+    const curEpoch = this.getBody?.()?.epoch ?? null;
+    if (curEpoch != null && this._failedClusterEpoch != null && curEpoch !== this._failedClusterEpoch) {
+      this._failedClusters.clear();
+    }
+    this._failedClusterEpoch = curEpoch;
+    const out = [];
+    for (const [k, exp] of this._failedClusters) {
+      if (exp <= now) { this._failedClusters.delete(k); continue; }
+      if (k.startsWith(`${dim}|`)) out.push(k.slice(dim.length + 1));
+    }
+    return out.slice(-32);
+  }
+
+  _recordFailedClusters(dimension, keys, ttlMs = 90_000, now = Date.now()) {
+    if (!Array.isArray(keys) || !keys.length) return;
+    const dim = String(dimension ?? 'overworld');
+    for (const ck of keys) {
+      if (typeof ck === 'string' && ck.trim()) {
+        this._failedClusters.set(`${dim}|${ck.trim()}`, now + ttlMs);
+      }
+    }
+    while (this._failedClusters.size > 128) {
+      const oldest = this._failedClusters.keys().next().value;
+      if (oldest === undefined) break;
+      this._failedClusters.delete(oldest);
+    }
   }
 
   _recordStall({ playbook, params, snapshot, worldRev, reason }) {
@@ -1074,150 +248,11 @@ export class MissionSupervisor {
   }
 
   _isMakeRoomAuthorized(policy, objectiveParams) {
-    if (objectiveParams?.allowMakeRoom === false) return false;
-    return policy?.allowAutoDrop !== false;
+    return isMakeRoomAuthorized(policy, objectiveParams);
   }
 
-  _evaluateRecoveryRule({
-    objectivePlaybook,
-    objectiveParams,
-    ret,
-    snapshot,
-    toolSnapshot,
-    policy,
-    attemptedStrategies,
-    failedStrategies,
-    sustainCraftCount,
-  }) {
-    const retObj = ret && typeof ret === 'object' ? ret : null;
-    const reason = typeof retObj?.reason === 'string' ? retObj.reason : null;
-    const status = typeof retObj?.status === 'string' ? retObj.status : null;
-    const needs = Array.isArray(retObj?.needs) ? retObj.needs : [];
-
-    if (reason === 'diamond_craft_requires_authorization') {
-      return { action: 'escalate', reason: 'diamond_craft_requires_approval' };
-    }
-    if (reason && UNRECOVERABLE_REASONS.has(reason)) {
-      return { action: 'escalate', reason };
-    }
-    if (requiresCrossDimension(retObj, objectiveParams, policy)) {
-      return { action: 'escalate', reason: 'cross_dimension_forbidden' };
-    }
-
-    const wantsTool =
-      TOOL_BLOCK_REASONS.has(reason) ||
-      status === 'need_tool' ||
-      needs.includes('tool');
-    const needsUnauthorizedDiamonds =
-      wantsTool && requiresUnauthorizedDiamonds(retObj, objectiveParams, policy, { wantsTool: true });
-
-    const wantsFood =
-      FOOD_BLOCK_REASONS.has(reason) ||
-      needs.includes('food') ||
-      (PHYSICAL_PLAYBOOKS.has(objectivePlaybook) &&
-        snapshot &&
-        (((Number.isFinite(snapshot.health) && snapshot.health <= DEFAULT_FOOD_MIN_HEALTH) &&
-          (snapshot.food ?? 20) < 18) ||
-         (Number.isFinite(snapshot.food) && snapshot.food <= DEFAULT_FOOD_MIN_LEVEL)));
-
-    if (wantsFood && !failedStrategies.has('sustain:food') && !attemptedStrategies.has('sustain:food')) {
-      if (hasAuthorizedFood(snapshot, toolSnapshot, policy)) {
-        return {
-          action: 'recover',
-          strategyKey: 'sustain:food',
-          segment: {
-            playbook: 'sustain',
-            params: { needs: ['food'] },
-            isRecovery: true,
-            strategyKey: 'sustain:food',
-          },
-        };
-      }
-      if (FOOD_BLOCK_REASONS.has(reason) || needs.includes('food')) {
-        return { action: 'escalate', reason: reason ?? 'low_food' };
-      }
-    }
-
-    const wantsRoom =
-      ROOM_BLOCK_REASONS.has(reason) ||
-      status === 'make_room' ||
-      status === 'need_room' ||
-      needs.includes('make_room') ||
-      needs.includes('room') ||
-      (objectiveParams?.recoverDrops !== true && isRoomAcquiringPlaybook(objectivePlaybook, objectiveParams) && snapshot?.emptySlots === 0);
-
-    if (wantsRoom && !failedStrategies.has('transfer:make_room') && !attemptedStrategies.has('transfer:make_room')) {
-      if (this._isMakeRoomAuthorized(policy, objectiveParams)) {
-        const avoidHeading = resolveAvoidHeading(retObj, snapshot);
-        return {
-          action: 'recover',
-          strategyKey: 'transfer:make_room',
-          segment: {
-            playbook: 'transfer',
-            params: {
-              mode: 'make_room',
-              ...(avoidHeading !== undefined && { avoidHeading }),
-            },
-            isRecovery: true,
-            strategyKey: 'transfer:make_room',
-          },
-        };
-      }
-      if (ROOM_BLOCK_REASONS.has(reason) || status === 'make_room' || status === 'need_room' || snapshot?.emptySlots === 0) {
-        return { action: 'escalate', reason: reason ?? 'inventory_full' };
-      }
-    }
-
-    if (wantsTool && !failedStrategies.has('sustain:tool') && !attemptedStrategies.has('sustain:tool')) {
-      const toolCraftDisabled = objectiveParams?.allowToolCraft === false;
-      if (!toolCraftDisabled && sustainCraftCount >= DEFAULT_MAX_SUSTAIN_TOOL_SEGMENTS) {
-        return { action: 'escalate', reason: reason ?? 'tool_craft_budget_exhausted' };
-      }
-      const toolNeeds = Array.isArray(retObj?.needs) && retObj.needs.length ? retObj.needs : ['tool'];
-      const requestedTool = extractRequestedTool(retObj);
-      const minToolTier = extractMinToolTier(retObj);
-      const minDurability = retObj?.minDurability ?? objectiveParams?.minDurability;
-      const diamondAuthorized = Boolean(
-        !toolCraftDisabled && (objectiveParams?.allowDiamondCraft === true || policy?.allowDiamondCraft === true)
-      );
-      const forwardedCraftBudget = Array.isArray(objectiveParams?.craftBudget)
-        ? (diamondAuthorized
-            ? [...objectiveParams.craftBudget]
-            : objectiveParams.craftBudget.filter((m) => m !== 'diamond'))
-        : null;
-      return {
-        action: 'recover',
-        strategyKey: 'sustain:tool',
-        isToolCraft: !toolCraftDisabled,
-        segment: {
-          playbook: 'sustain',
-          params: {
-            needs: toolNeeds,
-            ...(requestedTool ? { toolItem: requestedTool } : {}),
-            ...(minToolTier !== undefined ? { minToolTier } : {}),
-            ...(Number.isFinite(minDurability) && minDurability > 0 && { minDurability }),
-            allowChestSearch: true,
-            ...(toolCraftDisabled ? { maxCrafts: 0 } : {}),
-            ...(forwardedCraftBudget ? { craftBudget: forwardedCraftBudget } : {}),
-            ...(diamondAuthorized ? { allowDiamondCraft: true } : {}),
-          },
-          isRecovery: true,
-          strategyKey: 'sustain:tool',
-          toolCraftDisabled,
-          needsUnauthorizedDiamonds,
-        },
-      };
-    }
-
-    if (needsUnauthorizedDiamonds && (failedStrategies.has('sustain:tool') || attemptedStrategies.has('sustain:tool'))) {
-      return { action: 'escalate', reason: 'diamond_craft_requires_approval' };
-    }
-
-    if (status === 'escalate') {
-      return { action: 'escalate', reason: reason ?? 'playbook_escalated' };
-    }
-
-    return { action: 'none', reason };
+  _evaluateRecoveryRule(opts) {
+    return evaluateRecoveryRule(opts);
   }
 
   _launchSegment({ segment, checkpoint, primaryCheckpoint, overrideDir, dispatch, policy, snapshot, wallMs, missionGate,
@@ -1251,6 +286,7 @@ export class MissionSupervisor {
         budget: { ...checkpoint.budget },
       },
       policy: {
+        ...buildRuntimeSurvivalPolicy(),
         ...profileHints,
         allowAutoDrop: policy?.allowAutoDrop !== false,
         keepItems: Array.isArray(policy?.keepItems) ? [...policy.keepItems] : [],
@@ -1258,6 +294,8 @@ export class MissionSupervisor {
         ...(policy?.worldProfile ? { worldProfile: policy.worldProfile } : {}),
         ...(policy?.dimension ? { dimension: policy.dimension } : {}),
         allowDiamondCraft: Boolean(policy?.allowDiamondCraft),
+        ...(Number.isFinite(policy?.regenMinFood) ? { regenMinFood: policy.regenMinFood } : {}),
+        ...(segment.playbook === 'gather' ? { failedClusters: this._getActiveFailedClusters(snapshot?.dimension ?? policy?.dimension) } : {}),
       },
       ...(snapshot ? {
         snapshot: {
@@ -1712,6 +750,10 @@ export class MissionSupervisor {
           if (incomingBookState && typeof incomingBookState === 'object' && !Array.isArray(incomingBookState)) {
             const sanitized = sanitizeBookState(incomingBookState, primaryCheckpoint.bookState);
             if (sanitized) primaryCheckpoint.bookState = sanitized;
+            if (primaryCheckpoint.objective.playbook === 'gather' && Array.isArray(sanitized?.failedClusters) && sanitized.failedClusters.length) {
+              const dim = this.body?.snapshot?.()?.dimension ?? this.body?.worldDimension ?? 'overworld';
+              this._recordFailedClusters(dim, sanitized.failedClusters);
+            }
           }
 
           segRemainingDropped =
@@ -2402,3 +1444,4 @@ export class MissionSupervisor {
     };
   }
 }
+
