@@ -40,8 +40,8 @@ export async function run(params = {}, ctx = {}) {
   const checkFatal = (acq) => (helpers.classifyReceipt(acq).isUnknown || acq?.closeBlocked)
     ? blockedReceipt(acq) : null;
 
-  const equipVerified = async (itemName, destination, slot) => {
-    const eq = await mc.equip({ item: itemName, destination, ...(slot !== undefined && { slot }) });
+  const equipVerified = async (itemName, destination, slot, itemRef) => {
+    const eq = await mc.equip({ item: itemName, destination, ...(slot !== undefined && { slot }), ...(itemRef && { itemRef }) });
     if (helpers.classifyReceipt(eq).isUnknown) return { ok: false, fatal: true, ...helpers.mutationFailure(eq) };
     if (!helpers.confirmedOk(eq) || eq.equipped === false) return { ok: false, fatal: false, reason: eq?.reason ?? 'equip_failed' };
     didMutate = true;
@@ -126,7 +126,7 @@ export async function run(params = {}, ctx = {}) {
     if (acq.source === 'craft' || acq.source === 'chest' || acq.source === 'drop') didMutate = true;
     if (!acq.ok) { unresolved.push({ deficit, reason: acq.reason ?? fallbackReason }); return null; }
     if (dest === 'off-hand' && snap.equipment?.offhand === 'shield' && acq.alreadyEquipped) { satisfied.push(deficit); return null; }
-    const eq = await equipVerified(acq.item, dest, acq.slot);
+    const eq = await equipVerified(acq.item, dest, acq.slot, acq.itemRef);
     if (eq.fatal) return blockedReceipt(eq);
     if (!eq.ok) { unresolved.push({ deficit, reason: eq.reason }); return null; }
     satisfied.push(deficit);

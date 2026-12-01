@@ -17,6 +17,7 @@
 | `get_events` | yes | Wait for events or only attention. |
 | `run_script` | no | Playbook/pipeline first. Await via get_events. |
 | `stop` | no | Stop a plan, a job, or globally. |
+| `memory` | no | Memory, milestones, waits & MC 1.20.1 guide. |
 
 ## Whitelisted `mc.*` Script Capabilities
 
@@ -135,27 +136,30 @@ Navigate to a point, reach band, work face or journey goal, or retreat. Safe all
 ### `mc.equip` (write)
 
 ```ts
-mc.equip(opts: { item?: string; slot?: number; destination?: "hand"|"off-hand"|"head"|"torso"|"legs"|"feet" }): Promise<EquipResult>
+mc.equip(opts: { item?: string; slot?: number; itemRef?: ItemRef; destination?: "hand"|"off-hand"|"head"|"torso"|"legs"|"feet" }): Promise<EquipResult>
 ```
 
-Select a hotbar slot or move an item into hand, off-hand, or armor slot with server confirmation.
+Select a hotbar slot or move an item (or exact itemRef) into hand, off-hand, or armor slot with server confirmation.
 
 - `item` (`string`, optional, default=undefined): Item registry name from inventory.
 - `slot` (`number`, optional, default=undefined): Specific player slot index (0..45).
+- `itemRef` (`ItemRef`, optional, default=undefined): Generation-bound exact item handle from observe.
 - `destination` (`"hand"|"off-hand"|"head"|"torso"|"legs"|"feet"`, optional, default=undefined): Target equipment slot ("offhand" alias accepted).
 - Returns: `{ status, item, destination, equipped, effects, dispatch?, reason? }`
 
 ### `mc.use` (write)
 
 ```ts
-mc.use(opts: { via: "held"|"block"|"entity"; hand?: "main"|"off"; held?: string; posture?: "stand"|"sneak"; gesture?: "tap"|"hold"|"release"|"cancel"|"fire"; holdMs?: number; aim?: object; want?: object; autoApproach?: boolean; timeoutMs?: number }): Promise<UseResult>
+mc.use(opts: { via: "held"|"block"|"entity"; hand?: "main"|"off"; held?: string; itemRef?: ItemRef; prep?: PrepStep[]; posture?: "stand"|"sneak"; gesture?: "tap"|"hold"|"release"|"cancel"|"fire"; holdMs?: number; aim?: object; want?: object; autoApproach?: boolean; timeoutMs?: number }): Promise<UseResult>
 ```
 
-Unified player right-click / item-use across held items (buckets/fluids/eat/bow/crossbow/shield), block targets (placement cells, portals, doors, workstations), and entities.
+Unified right-click / item-use across held items, blocks, and entities, with optional itemRef check and atomic prep.
 
 - `via` (`"held"|"block"|"entity"`, required): Interaction receiver channel.
 - `hand` (`"main"|"off"`, optional, default="main"): Hand used for the gesture.
 - `held` (`string`, optional, default=undefined): Optional assertion on held item name before dispatch.
+- `itemRef` (`ItemRef`, optional, default=undefined): Optional exact held item handle fence.
+- `prep` (`PrepStep[]`, optional, default=undefined): Single-lease checkpointed prep steps (equip/offhand/shield/aim) before use.
 - `posture` (`"stand"|"sneak"`, optional, default=undefined): Optional posture override (defaults to stand when non-interactive; auto-sneaks on interactive block placement when omitted).
 - `gesture` (`"tap"|"hold"|"release"|"cancel"|"fire"`, optional, default="tap"): Mouse gesture (hold/release/cancel/fire require via="held"; "fire" aims with ballistic lead and shoots bow or crossbow).
 - `holdMs` (`number`, optional, default=0): Hold duration ms (0..15000) for via="held", gesture="hold": 0 stays active until release/cancel; >0 releases after delay.
@@ -184,10 +188,10 @@ Break one authorized block within reach using the best server-backed tool and aw
 ### `mc.attack` (write)
 
 ```ts
-mc.attack(opts?: { entityId?: number; target?: string; radius?: number; maxHits?: number; timeoutMs?: number; mode?: "melee"|"ranged"|"auto" }): Promise<AttackResult>
+mc.attack(opts?: { entityId?: number; target?: string; radius?: number; maxHits?: number; timeoutMs?: number; mode?: "melee"|"ranged"|"auto"; itemRef?: ItemRef; prep?: PrepStep[] }): Promise<AttackResult>
 ```
 
-Approach/aim and attack a legal non-player entity within radius via melee, ranged, or auto mode (never attacks players).
+Approach/aim and attack a legal non-player entity via melee/ranged/auto with optional itemRef weapon and atomic prep.
 
 - `entityId` (`number`, optional, default=undefined): Optional specific entity ID.
 - `target` (`string`, optional, default=undefined): Optional entity name, e.g. "zombie".
@@ -195,6 +199,8 @@ Approach/aim and attack a legal non-player entity within radius via melee, range
 - `maxHits` (`number`, optional, default=4): Maximum melee swings or shots (1..12).
 - `timeoutMs` (`number`, optional, default=15000): Attack timeout in ms (1000..30000).
 - `mode` (`"melee"|"ranged"|"auto"`, optional, default="melee"): Combat mode: melee, ranged (bow/crossbow), or auto.
+- `itemRef` (`ItemRef`, optional, default=undefined): Optional exact weapon handle to equip/verify before attacking.
+- `prep` (`PrepStep[]`, optional, default=undefined): Single-lease checkpointed prep steps (equip/offhand/shield/aim) before attacking.
 - Returns: `{ status, target, hits, confirmedHits, killed, killCredit, effects }`
 
 ### `mc.drop` (write)
@@ -219,22 +225,24 @@ Drop items by slot/item (or auto=true drops a full non-keep junk stack to free a
 ### `mc.window` (write)
 
 ```ts
-mc.window(opts: { action: "click"|"quickMove"|"move"|"craft"|"close"; slot?: number; from?: number; to?: number; count?: number; button?: "left"|"right"; item?: string; useTable?: boolean; windowId?: number; generation?: number }): Promise<WindowResult>
+mc.window(opts: { action: "click"|"quickMove"|"move"|"craft"|"close"|"inspect_slots"|"slot_options"|"place_recipe"; slot?: number; from?: number; to?: number; count?: number; button?: "left"|"right"; item?: string; itemRef?: ItemRef; useTable?: boolean; recipe?: (string|null)[]; windowId?: number; generation?: number }): Promise<WindowResult>
 ```
 
-Execute cursor-safe slot interactions, transfers, single-recipe crafting, or closing on the active inventory or container/workstation window.
+Cursor-safe slot ops, transfers, crafting/manual place_recipe, slot inspection, or closing on active window.
 
-- `action` (`"click"|"quickMove"|"move"|"craft"|"close"`, required): Window operation. changedSlots reports confirmed deltas at window-relative indices.
-- `slot` (`number`, optional, default=undefined): Window-relative slot index for click or quickMove (0..90).
+- `action` (`"click"|"quickMove"|"move"|"craft"|"close"|"inspect_slots"|"slot_options"|"place_recipe"`, required): Window operation. changedSlots reports confirmed deltas at window-relative indices.
+- `slot` (`number`, optional, default=undefined): Window-relative slot index for click, quickMove, or slot_options (0..90).
 - `from` (`number`, optional, default=undefined): Source slot index for move (0..90).
 - `to` (`number`, optional, default=undefined): Destination slot index for move (0..90).
-- `count` (`number`, optional, default=undefined): Count to transfer in move or craft repetitions (1..64).
+- `count` (`number`, optional, default=undefined): Count to transfer in move or craft/place_recipe repetitions (1..64).
 - `button` (`"left"|"right"`, optional, default="left"): Mouse button for click.
-- `item` (`string`, optional, default=undefined): Target item name for craft.
-- `useTable` (`boolean`, optional, default=true): For craft: allow nearby crafting_table.
+- `item` (`string`, optional, default=undefined): Target item name for craft, place_recipe, or slot_options.
+- `itemRef` (`ItemRef`, optional, default=undefined): Optional generation-bound itemRef fence for click/quickMove/move/slot_options.
+- `useTable` (`boolean`, optional, default=true): For craft/place_recipe: allow nearby crafting_table.
+- `recipe` (`(string|null)[]`, optional, default=undefined): Optional 4- or 9-cell grid layout override for place_recipe.
 - `windowId` (`number`, optional, default=undefined): Optional expected window ID fence.
 - `generation` (`number`, optional, default=undefined): Optional expected window generation fence.
-- Returns: `{ status, action?, changedSlots?, cursor?, closed?, crafted?, effects, reason? }`
+- Returns: `{ status, action?, changedSlots?, cursor?, closed?, crafted?, slots?, zones?, accepts?, effects, reason? }`
 
 ### `mc.say` (read)
 

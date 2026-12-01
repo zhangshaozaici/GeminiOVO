@@ -25,6 +25,7 @@ export const DEFAULT_LOCAL_PROFILE = Object.freeze({
   username: 'GeminiOVO',
   auth: 'offline',
   owners: ['ZSHqwert'],
+  friends: Object.freeze([]),
   cheatShortcuts: false,
   autoDefend: true,
   allowAutoDrop: true,
@@ -79,21 +80,29 @@ function validateBoxEntry(raw, index, isAuthorized) {
   return box;
 }
 
-function validateOwners(owners) {
-  if (owners === undefined) return [];
-  if (!Array.isArray(owners)) bad('Profile owners must be an array.');
-  return owners.map((entry, idx) => {
+function validateIdentityList(list, label) {
+  if (list === undefined) return [];
+  if (!Array.isArray(list)) bad(`Profile ${label} must be an array.`);
+  return list.map((entry, idx) => {
     if (typeof entry === 'string') {
       const name = entry.trim();
-      if (!name) bad(`Profile owners[${idx}] string must be non-empty.`);
+      if (!name) bad(`Profile ${label}[${idx}] string must be non-empty.`);
       return name;
     }
-    if (!isPlainObject(entry)) bad(`Profile owners[${idx}] must be a string or object.`);
+    if (!isPlainObject(entry)) bad(`Profile ${label}[${idx}] must be a string or object.`);
     const name = typeof entry.name === 'string' ? entry.name.trim() : undefined;
     const uuid = typeof entry.uuid === 'string' ? entry.uuid.trim().toLowerCase() : undefined;
-    if (!name && !uuid) bad(`Profile owners[${idx}] requires name or uuid.`);
+    if (!name && !uuid) bad(`Profile ${label}[${idx}] requires name or uuid.`);
     return { ...(name ? { name } : {}), ...(uuid ? { uuid } : {}) };
   });
+}
+
+function validateOwners(owners) {
+  return validateIdentityList(owners, 'owners');
+}
+
+function validateFriends(friends) {
+  return validateIdentityList(friends, 'friends');
 }
 
 function validateKeepItems(keepItems, profileName) {
@@ -214,6 +223,13 @@ export function validateProfile(name, raw) {
   if (raw.ambientChat !== undefined && typeof raw.ambientChat !== 'boolean') {
     bad(`Profile "${name}".ambientChat must be a boolean.`);
   }
+  let worldKey;
+  if (raw.worldKey !== undefined && raw.worldKey !== null) {
+    if (typeof raw.worldKey !== 'string' || !raw.worldKey.trim()) {
+      bad(`Profile "${name}".worldKey must be a non-empty string.`);
+    }
+    worldKey = raw.worldKey.trim();
+  }
   const defensiveEditAllowance = raw.defensiveEditAllowance === undefined
     ? DEFAULT_DEFENSIVE_EDIT_ALLOWANCE : raw.defensiveEditAllowance;
   if (!Number.isSafeInteger(defensiveEditAllowance) || defensiveEditAllowance < 0) {
@@ -241,12 +257,14 @@ export function validateProfile(name, raw) {
     username,
     auth,
     owners: validateOwners(raw.owners),
+    friends: validateFriends(raw.friends),
     cheatShortcuts: Boolean(raw.cheatShortcuts),
     autoDefend: raw.autoDefend === undefined ? true : raw.autoDefend,
     allowAutoDrop: raw.allowAutoDrop === undefined ? true : raw.allowAutoDrop,
     ...(raw.ownerAck !== undefined ? { ownerAck: raw.ownerAck } : {}),
     ...(raw.fallWaterReflex !== undefined ? { fallWaterReflex: raw.fallWaterReflex } : {}),
     ...(raw.ambientChat !== undefined ? { ambientChat: raw.ambientChat } : {}),
+    ...(worldKey !== undefined ? { worldKey } : {}),
     keepItems: validateKeepItems(raw.keepItems, name.trim()),
     baseAnchor: validateBaseAnchor(raw.baseAnchor, name.trim()),
     home: validateHome(raw.home, name.trim()),

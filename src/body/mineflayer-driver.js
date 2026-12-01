@@ -35,6 +35,7 @@ import { ProjectileShotTracker, RANGED_DAMAGE_TYPES } from './combat/projectile-
 import { assertLegalCombatTarget, isHostileEntity, isNonCombatEntity, isPlayerEntity } from '../policy/entity-policy.js';
 import { WorldQuery, buildToolSnapshot, DamageWindowTracker, buildThreatSample, isRangedThreatEntity, sampleHostileProjectiles, getRegistryTables, sectionCoord } from './world-query/index.js';
 import { PlayerSlots, equipmentSlots, handSlot, mapPlayerSetSlot, safeDroppedItem, toUpdateSlotItem } from './inventory/player-slots.js';
+import { makeItemRef, verifyItemRef } from './inventory/item-ref.js';
 import { ContainerMemory } from './inventory/container-memory.js';
 import { planMinimalMoveClicks } from './inventory/window-clicks.js';
 import { freeStorageFor, itemVariantKey, resolveMaxStackSize, simulateCraft,
@@ -2820,15 +2821,20 @@ class MineflayerDriver extends EventEmitter {
       ? Math.max(Number.isFinite(feetBlock?.light) ? feetBlock.light : 0, Number.isFinite(feetBlock?.skyLight) ? feetBlock.skyLight : 0)
       : null;
     const effectsList=Object.values(e.effects ?? {}).map(({ id,amplifier,duration })=>({ id,amplifier,duration }));
+    const containerRev=this.ledger.seq ?? 0;
     const hotbar=Array.from({ length:9 },(_,i)=>{
       const slot=36+i, it=this.ledger.item(slot);
-      return { slot, index:i, name:it?.name ?? null, count:it?.count ?? 0 };
+      return {
+        slot, index:i, name:it?.name ?? null, count:it?.count ?? 0,
+        ...(it ? { itemRef:makeItemRef(it,{ epoch:this.epoch,containerRev,windowId:0,slot,registryData:this.data }) } : {}),
+      };
     });
     return {
-      epoch:this.epoch,dimension:bot.game.dimension,ultrawarm:s.ultrawarm??null,bedWorks:this.bedWorks(),isSleeping:Boolean(bot.isSleeping),
+      epoch:this.epoch,containerRev,dimension:bot.game.dimension,ultrawarm:s.ultrawarm??null,bedWorks:this.bedWorks(),isSleeping:Boolean(bot.isSleeping),
       ...(s.levelId && { levelId:s.levelId }),pos:xyz(e.position),yaw:e.yaw,pitch:e.pitch,
       ...journeyHints(s.lastDeathHint,this.profile.home),
-      onGround:e.onGround===true,oxygen:this.ownOxygenLevel(),airSupply:this.ownAirSupply(bot),isInWater:Boolean(e.isInWater),isInLava:Boolean(e.isInLava),
+      onGround:e.onGround===true,inVehicle:Boolean(bot.vehicle),...(bot.vehicle && { vehicle:{ id:bot.vehicle.id,name:bot.vehicle.name ?? 'vehicle' } }),
+      oxygen:this.ownOxygenLevel(),airSupply:this.ownAirSupply(bot),isInWater:Boolean(e.isInWater),isInLava:Boolean(e.isInLava),
       inWater,breathState:motion.breathState(inWater),activeReflex:snapshotActiveReflex(lease,this.epoch),
       health:bot.health,food:bot.food,
       equipment:{
@@ -5023,101 +5029,207 @@ class MineflayerDriver extends EventEmitter {
     }
     return results;
   }
-  equipItem({ item,slot,destination },ctx) {
-    return this.operation(ctx,async op=>{
-      const { bot,guard,signal,wait }=op;
-      op._trackMutationOnly=true;
-      const ledger=this.ledger;
-      const normDest=destination==='offhand' ? 'off-hand' : destination==='chest' ? 'torso' : destination;
-      if (ledger.inventoryStateStale && bot._syncWindow) {
-        await this.syncPlayerInventory({ bot,guard,signal },null,400);
+  async _equipWithinOp(op,{ item,slot,destination,itemRef }) {
+    const { bot,guard,signal,wait }=op;
+    const ledger=this.ledger;
+    const normDest=destination==='offhand' ? 'off-hand' : destination==='chest' ? 'torso' : destination;
+    if (ledger.inventoryStateStale && bot._syncWindow) {
+      await this.syncPlayerInventory({ bot,guard,signal },null,400);
+    }
+    let resolvedSlot=slot;
+    let resolvedItem=item;
+    if (itemRef) {
+      resolvedSlot=resolvedSlot ?? itemRef.slot;
+      resolvedItem=resolvedItem ?? itemRef.itemId;
+      const liveForRef=ledger.item(itemRef.slot) ?? bot.inventory?.slots?.[itemRef.slot] ?? null;
+      const refCheck=verifyItemRef(itemRef,liveForRef,{
+        epoch:this.epoch,
+        containerRev:ledger.seq,
+        windowId:0,
+        slot:resolvedSlot,
+        registryData:this.data,
+      });
+      if (!refCheck.ok) {
+        return { status:'blocked',item:resolvedItem ?? null,destination:normDest ?? 'hand',equipped:false,effects:FX.CONFIRMED,dispatch:'notSent',reason:refCheck.reason };
       }
-      const slotItem=slot!=null ? (ledger.item(slot) ?? bot.inventory?.slots?.[slot] ?? null) : null;
-      if (slot!=null && !slotItem) {
-        const fallbackDest=normDest ?? 'hand';
-        return { status:'blocked',item:item ?? null,destination:fallbackDest,equipped:false,effects:FX.CONFIRMED,dispatch:'notSent',reason:'missing_item' };
-      }
-      if (slot!=null && item!=null && slotItem.name!==item) {
-        const fallbackDest=normDest ?? 'hand';
-        return { status:'blocked',item,destination:fallbackDest,equipped:false,effects:FX.CONFIRMED,dispatch:'notSent',reason:'missing_item' };
-      }
-      const requestedVariant=slotItem ? itemVariantKey(slotItem) : null;
-      const targetName=item ?? slotItem.name;
-      const inferDest=name=>{
-        if (/_helmet$/.test(name)) return 'head';
-        if (/_chestplate$/.test(name)) return 'torso';
-        if (/_leggings$/.test(name)) return 'legs';
-        if (/_boots$/.test(name)) return 'feet';
-        if (name==='shield') return 'off-hand';
-        return 'hand';
-      };
-      const dest=normDest ?? inferDest(targetName);
-      const target=()=>dest==='hand' ? handSlot(bot) : equipmentSlots[dest];
-      const generation=ledger.windowGeneration, startSeq=target()>=5 && target()<=8 ? ledger.armorSeq : ledger.seq;
-      const ok={ status:'ok',item:targetName,destination:dest,equipped:true,effects:FX.CONFIRMED };
-      if (slot==null && ledger.item(target())?.name===targetName) return ok;
-      if (slot!=null && target()===slot && ledger.item(slot) && itemVariantKey(ledger.item(slot))===requestedVariant) return ok;
+    }
+    const slotItem=resolvedSlot!=null ? (ledger.item(resolvedSlot) ?? bot.inventory?.slots?.[resolvedSlot] ?? null) : null;
+    if (resolvedSlot!=null && !slotItem) {
+      const fallbackDest=normDest ?? 'hand';
+      return { status:'blocked',item:resolvedItem ?? null,destination:fallbackDest,equipped:false,effects:FX.CONFIRMED,dispatch:'notSent',reason:'missing_item' };
+    }
+    if (resolvedSlot!=null && resolvedItem!=null && slotItem.name!==resolvedItem) {
+      const fallbackDest=normDest ?? 'hand';
+      return { status:'blocked',item:resolvedItem,destination:fallbackDest,equipped:false,effects:FX.CONFIRMED,dispatch:'notSent',reason:'missing_item' };
+    }
+    const requestedVariant=slotItem ? itemVariantKey(slotItem) : null;
+    const targetName=resolvedItem ?? slotItem.name;
+    const inferDest=name=>{
+      if (/_helmet$/.test(name)) return 'head';
+      if (/_chestplate$/.test(name)) return 'torso';
+      if (/_leggings$/.test(name)) return 'legs';
+      if (/_boots$/.test(name)) return 'feet';
+      if (name==='shield') return 'off-hand';
+      return 'hand';
+    };
+    const dest=normDest ?? inferDest(targetName);
+    const target=()=>dest==='hand' ? handSlot(bot) : equipmentSlots[dest];
+    const generation=ledger.windowGeneration, startSeq=target()>=5 && target()<=8 ? ledger.armorSeq : ledger.seq;
+    const ok={ status:'ok',item:targetName,destination:dest,equipped:true,effects:FX.CONFIRMED };
+    if (resolvedSlot==null && ledger.item(target())?.name===targetName) return ok;
+    if (resolvedSlot!=null && target()===resolvedSlot && ledger.item(resolvedSlot) && itemVariantKey(ledger.item(resolvedSlot))===requestedVariant) return ok;
 
-      let found=null;
-      if (slot!=null) {
-        const authSlot=ledger.item(slot), botSlot=bot.inventory?.slots?.[slot];
-        found=(authSlot && botSlot && itemVariantKey(authSlot)===itemVariantKey(botSlot)) ? botSlot : (botSlot ?? authSlot);
-      } else {
-        const candidates=bot.inventory.slots.slice(5,46).filter(i=>i?.name===targetName && i.slot!==target());
-        const auth=candidates.filter(i=>ledger.item(i.slot)?.name===targetName);
-        const pool=auth.length ? auth : candidates;
-        const isHotbar=i=>i.slot>=36 && i.slot<=44;
-        found=(dest==='hand' ? pool.find(isHotbar) : null) ?? pool[0];
+    let found=null;
+    if (resolvedSlot!=null) {
+      const authSlot=ledger.item(resolvedSlot), botSlot=bot.inventory?.slots?.[resolvedSlot];
+      found=(authSlot && botSlot && itemVariantKey(authSlot)===itemVariantKey(botSlot)) ? botSlot : (botSlot ?? authSlot);
+    } else {
+      const candidates=bot.inventory.slots.slice(5,46).filter(i=>i?.name===targetName && i.slot!==target());
+      const auth=candidates.filter(i=>ledger.item(i.slot)?.name===targetName);
+      const pool=auth.length ? auth : candidates;
+      const isHotbar=i=>i.slot>=36 && i.slot<=44;
+      found=(dest==='hand' ? pool.find(isHotbar) : null) ?? pool[0];
+    }
+    const source=found?.slot ?? resolvedSlot, before=source!=null ? ledger.item(source) : null;
+    const needsMove=Boolean(found && !(dest==='hand' && source>=36 && source<=44));
+    if (needsMove) {
+      if (bot.currentWindow) {
+        return { status:'blocked',item:targetName,destination:dest,equipped:false,effects:FX.CONFIRMED,dispatch:'notSent',reason:'window_busy' };
       }
-      const source=found?.slot ?? slot, before=source!=null ? ledger.item(source) : null;
-      const needsMove=Boolean(found && !(dest==='hand' && source>=36 && source<=44));
-      if (needsMove) {
-        if (bot.currentWindow) {
-          return { status:'blocked',item:targetName,destination:dest,equipped:false,effects:FX.CONFIRMED,dispatch:'notSent',reason:'window_busy' };
-        }
-        const blockedRes=await this.withPinnedWindowClick(this.inventoryWindow(bot.inventory,op),async pin=>{
-          try {
-            if (dest==='hand' && source>=9 && source<=35 && typeof bot.clickWindow==='function') {
-              await this._atomicHandSwap(bot,source,op);
-            } else {
-              await wait(dispatchInput(op,()=>bot.equip(found,dest)));
-            }
-            op._mutated=true;
-          } catch (err) {
-            guard();
-            if (pin.blocked) return { status:'blocked',item:targetName,destination:dest,equipped:false,effects:FX.CONFIRMED,dispatch:'notSent',reason:'window_busy' };
-            throw err;
+      const blockedRes=await this.withPinnedWindowClick(this.inventoryWindow(bot.inventory,op),async pin=>{
+        try {
+          if (dest==='hand' && source>=9 && source<=35 && typeof bot.clickWindow==='function') {
+            await this._atomicHandSwap(bot,source,op);
+          } else {
+            await wait(dispatchInput(op,()=>bot.equip(found,dest)));
           }
+          op._mutated=true;
+        } catch (err) {
           guard();
           if (pin.blocked) return { status:'blocked',item:targetName,destination:dest,equipped:false,effects:FX.CONFIRMED,dispatch:'notSent',reason:'window_busy' };
-          return null;
-        });
-        if (blockedRes) return blockedRes;
-      } else if (found) {
-        await wait(dispatchInput(op,()=>bot.equip(found,dest)));
-        op._mutated=true;
+          throw err;
+        }
         guard();
-      } else if (bot.inventory.slots[target()]?.name!==targetName && !ledger.count(targetName) &&
-          ![...ledger.armorSlots.values()].some(i=>i.name===targetName)) {
-        return { status:'blocked',item:targetName,destination:dest,equipped:false,effects:FX.CONFIRMED,dispatch:'notSent',reason:'missing_item' };
-      }
+        if (pin.blocked) return { status:'blocked',item:targetName,destination:dest,equipped:false,effects:FX.CONFIRMED,dispatch:'notSent',reason:'window_busy' };
+        return null;
+      });
+      if (blockedRes) return blockedRes;
+    } else if (found) {
+      await wait(dispatchInput(op,()=>bot.equip(found,dest)));
+      op._mutated=true;
+      guard();
+    } else if (bot.inventory.slots[target()]?.name!==targetName && !ledger.count(targetName) &&
+        ![...ledger.armorSlots.values()].some(i=>i.name===targetName)) {
+      return { status:'blocked',item:targetName,destination:dest,equipped:false,effects:FX.CONFIRMED,dispatch:'notSent',reason:'missing_item' };
+    }
 
-      const verified=()=>{
-        const dst=target(), equipped=ledger.item(dst);
-        if (ledger.windowGeneration!==generation || equipped?.name!==targetName) return false;
-        if (requestedVariant && itemVariantKey(equipped)!==requestedVariant) return false;
-        // Selecting an existing hotbar stack moves no items. All click moves
-        // need a post-send target receipt and a debit (or swap) at the source.
-        if (!found || (dest==='hand' && dst===source)) return true;
-        const after=ledger.item(source);
-        return before?.name===targetName && equipped.seq>startSeq &&
-          (!after || after.name!==targetName || after.count<before.count || itemVariantKey(after)!==itemVariantKey(before));
-      };
-      if (!verified() && bot._syncWindow && ledger.windowGeneration===generation) {
-        await this.syncPlayerInventory({ bot,guard,signal },()=>ledger.windowGeneration!==generation || verified(),400);
-      }
-      return verified() ? ok : { status:'unknown',item:targetName,destination:dest,equipped:false,effects:FX.UNKNOWN,reason:'unconfirmed_equip' };
+    const verified=()=>{
+      const dst=target(), equipped=ledger.item(dst);
+      if (ledger.windowGeneration!==generation || equipped?.name!==targetName) return false;
+      if (requestedVariant && itemVariantKey(equipped)!==requestedVariant) return false;
+      if (!found || (dest==='hand' && dst===source)) return true;
+      const after=ledger.item(source);
+      return before?.name===targetName && equipped.seq>startSeq &&
+        (!after || after.name!==targetName || after.count<before.count || itemVariantKey(after)!==itemVariantKey(before));
+    };
+    if (!verified() && bot._syncWindow && ledger.windowGeneration===generation) {
+      await this.syncPlayerInventory({ bot,guard,signal },()=>ledger.windowGeneration!==generation || verified(),400);
+    }
+    return verified() ? ok : { status:'unknown',item:targetName,destination:dest,equipped:false,effects:FX.UNKNOWN,reason:'unconfirmed_equip' };
+  }
+  equipItem({ item,slot,destination,itemRef },ctx) {
+    return this.operation(ctx,async op=>{
+      op._trackMutationOnly=true;
+      return this._equipWithinOp(op,{ item,slot,destination,itemRef });
     });
+  }
+  async executePrepSteps(op,prep,{ defaultEntity=null }={}) {
+    if (!Array.isArray(prep) || !prep.length) return { ok:true,mutated:false,completed:[] };
+    const { bot,guard }=op;
+    const session=this.session;
+    let mutated=false;
+    const completed=[];
+    for (let idx=0; idx<prep.length; idx++) {
+      guard();
+      const step=prep[idx];
+      if (step.op==='equip' || step.op==='offhand') {
+        const dest=step.op==='offhand' ? 'off-hand' : (step.destination ?? 'hand');
+        const eq=await this._equipWithinOp(op,{ item:step.item,slot:step.slot,itemRef:step.itemRef,destination:dest });
+        if (eq.dispatch!=='notSent' && eq.status!=='blocked') mutated=true;
+        if (eq.status!=='ok' || eq.equipped!==true) {
+          return {
+            ok:false,
+            status:eq.status==='unknown' ? 'unconfirmed' : 'blocked',
+            reason:eq.reason ?? 'prep_equip_failed',
+            prepFailedStep:idx,
+            effects:eq.effects===FX.UNKNOWN ? FX.UNKNOWN : (mutated ? FX.PARTIAL : FX.CONFIRMED),
+            dispatch:mutated || eq.dispatch==='sent' ? 'sent' : 'notSent',
+            completed,
+          };
+        }
+        completed.push({ op:step.op,destination:dest,item:eq.item });
+        continue;
+      }
+      if (step.op==='shield') {
+        const wantActive=step.active!==false;
+        if (wantActive) {
+          const offName=this.ledger.item(equipmentSlots['off-hand'])?.name ?? bot.inventory?.slots?.[equipmentSlots['off-hand']]?.name ?? null;
+          const handName=this.ledger.item(handSlot(bot))?.name ?? bot.heldItem?.name ?? null;
+          const offhand=offName==='shield';
+          if (!offhand && handName!=='shield') {
+            return {
+              ok:false,status:'blocked',reason:'missing_shield',prepFailedStep:idx,
+              effects:mutated ? FX.PARTIAL : FX.CONFIRMED,dispatch:mutated ? 'sent' : 'notSent',completed,
+            };
+          }
+          const ok=await dispatchInput(op,()=>bot.activateItem?.(offhand));
+          if (ok===false) {
+            return {
+              ok:false,status:'blocked',reason:'prep_shield_failed',prepFailedStep:idx,
+              effects:mutated ? FX.PARTIAL : FX.CONFIRMED,dispatch:mutated ? 'sent' : 'notSent',completed,
+            };
+          }
+          if (session) { session.shieldRaised=true; session.shieldRaisedAt=Date.now(); }
+          mutated=true; op._mutated=true;
+          completed.push({ op:'shield',active:true,offhand });
+        } else {
+          bot.deactivateItem?.();
+          if (session) { session.shieldRaised=false; session.shieldRaisedAt=null; }
+          completed.push({ op:'shield',active:false });
+        }
+        continue;
+      }
+      if (step.op==='aim') {
+        let pt=null;
+        if (step.point) pt=vec(step.point);
+        else if (step.pos) pt=vec({ x:step.pos.x+0.5,y:step.pos.y+0.5,z:step.pos.z+0.5 });
+        else if (step.entityId!=null) {
+          const ent=bot.entities?.[step.entityId];
+          if (ent?.position) pt=vec(ent.position).offset(0,(ent.height ?? 1.6)*0.65,0);
+        } else if (defaultEntity?.position) {
+          pt=vec(defaultEntity.position).offset(0,(defaultEntity.height ?? 1.6)*0.65,0);
+        }
+        if (!pt) {
+          return {
+            ok:false,status:'blocked',reason:'prep_aim_target_missing',prepFailedStep:idx,
+            effects:mutated ? FX.PARTIAL : FX.CONFIRMED,dispatch:mutated ? 'sent' : 'notSent',completed,
+          };
+        }
+        const [yaw,pitch]=lookAngles(bot.entity,pt);
+        await op.wait(dispatchInput(op,()=>bot.look(yaw,pitch,true)));
+        const yawDiff=Math.abs(Math.atan2(Math.sin(yaw-(bot.entity.yaw ?? yaw)),Math.cos(yaw-(bot.entity.yaw ?? yaw))));
+        const pitchDiff=Math.abs(pitch-(bot.entity.pitch ?? pitch));
+        if (yawDiff>0.25 || pitchDiff>0.25) {
+          return {
+            ok:false,status:'blocked',reason:'prep_aim_unconfirmed',prepFailedStep:idx,
+            effects:mutated ? FX.PARTIAL : FX.CONFIRMED,dispatch:'sent',completed,
+          };
+        }
+        mutated=true; op._mutated=true;
+        completed.push({ op:'aim',yaw,pitch });
+      }
+    }
+    return { ok:true,mutated,completed };
   }
   attackEntity(opts={},ctx={}) {
     return this.operation(ctx,async op=>{

@@ -3,15 +3,16 @@ name: play-minecraft
 description: Drive GeminiOVO, the local Minecraft Java 1.20.1 survival companion, with MCP playbooks and pipelines.
 ---
 
-# GeminiOVO V5.3
+# GeminiOVO V6
 
-Antigravity chooses the goal. The local body finds routes, handles interruptions, and verifies results with server receipts.
+Antigravity chooses the goal. The local body finds routes, handles interruptions, persists world/character memory, and verifies results with server receipts.
 
 ## Load just what you need
 
 1. **Drive:** Use the recipes below. Look up unfamiliar playbook parameters in [the playbook index](references/playbooks-index.md); use [the companion guide](references/companion.md) for game chat.
-2. **Chain:** Submit one `run_script` for a multi-step job. A pipeline takes up to 24 named steps and shares 400 writes, 1600 reads and 20 minutes. Pass verified block anchors and items with `$ref`; the local queue rechecks them.
-3. **Customize:** Read [the API index](references/api-index.md) only for custom `code` or a local hotfix. Common survival tasks need neither inline JS nor helper source.
+2. **Remember & Learn:** Use `memory` for world home/landmarks/containers (`world_get`, `mark_landmark`), cross-world lessons (`remember`/`recall`/`forget`), active project milestones & waits (`project_set`/`project_status`/`set_wait`), commitments, and MC 1.20.1 survival cards (`knowledge_search`).
+3. **Chain:** Submit one `run_script` for a multi-step job. A pipeline takes up to 24 named steps and shares 400 writes, 1600 reads and 20 minutes. Pass verified block anchors and items with `$ref`; the local queue rechecks them.
+4. **Customize:** Read [the API index](references/api-index.md) only for custom `code` or a local hotfix. Common survival tasks need neither inline JS nor helper source.
 
 ## Three ready-to-run paths
 
@@ -33,6 +34,6 @@ Report recovery only when the bot picked up the tracked drop and its inventory i
 
 ## Wait for the body, not for another prompt
 
-- Connect a configured profile if offline. For `running + job_id`, including `phase: "waiting_for_body"`, wait once through the cursor loop: `get_events({ after, wait_s: 45, wait_mode: "attention" })`. The reservation starts locally as soon as the body is free; don't submit it again. A dry reflex pause also resumes locally.
+- Connect a configured profile if offline. For `running + job_id`, including `phase: "waiting_for_body"`, or active project wakeups (`decision_needed` / `wait_triggered`), wait once through the cursor loop: `get_events({ after, wait_s: 45, wait_mode: "attention" })`. The reservation starts locally as soon as the body is free; don't submit it again. A dry reflex pause also resumes locally.
 - Encouragement and remarks don't pause or defer work. Facts can be answered locally (`local_answered: true`); use `say` with `reply_to` for an answer the owner still needs. A new directive can hold work; an explicit stop halts it.
-- On `needs_attention`, repair the specific blocker. Reconcile unknown writes before resuming or revising the remaining steps. Don't replay unresolved writes.
+- On `needs_attention` or `stall_deferred`, repair the blocker or switch strategy. Reconcile unknown writes before resuming or revising the remaining steps. Don't replay unresolved writes.

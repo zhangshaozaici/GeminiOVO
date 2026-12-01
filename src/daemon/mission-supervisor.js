@@ -98,6 +98,48 @@ function safeWorldRev(body, snapshot) {
   return 0;
 }
 
+export function computeWorldRevBucket(worldRev) {
+  return Math.floor(Math.max(0, Number.isFinite(worldRev) ? worldRev : 0) / 4);
+}
+
+export function buildInventorySignature(snapshot) {
+  const inv = snapshot?.inventory;
+  if (!inv) return '';
+  const counts = new Map();
+  if (Array.isArray(inv)) {
+    for (const s of inv) {
+      const name = stripMcPrefix(s?.name ?? s?.item ?? '');
+      const count = Number.isFinite(s?.count) && s.count > 0 ? Math.floor(s.count) : 0;
+      if (name && count > 0) counts.set(name, (counts.get(name) ?? 0) + count);
+    }
+  } else if (typeof inv === 'object') {
+    for (const [k, v] of Object.entries(inv)) {
+      const name = stripMcPrefix(k);
+      if (name && Number.isFinite(v) && v > 0) counts.set(name, (counts.get(name) ?? 0) + Math.floor(v));
+    }
+  }
+  return [...counts.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([k, v]) => `${k}:${v}`).join(',');
+}
+
+export function buildStallFingerprint({ playbook, params, snapshot, worldRev } = {}) {
+  const targetKey = JSON.stringify({
+    playbook: playbook ?? null,
+    item: params?.item ?? null,
+    items: params?.items ?? null,
+    block: params?.block ?? null,
+    blocks: params?.blocks ?? null,
+    to: params?.to ?? null,
+    near: params?.near ?? null,
+    anchor: params?.anchor ?? null,
+    entityId: params?.entityId ?? null,
+    mode: params?.mode ?? null,
+    intent: params?.intent ?? null,
+  });
+  const inventorySig = buildInventorySignature(snapshot);
+  const worldRevBucket = computeWorldRevBucket(worldRev);
+  return { targetKey, inventorySig, worldRevBucket };
+}
+
 function buildSegmentLoopSignature({ playbook, params, snapshot, worldRev, retObj, bookState } = {}) {
   const poseKey = toCellKey(snapshot?.pos) ?? 'no_pose';
   const exitKey = String(retObj?.checkpoint?.exitKey ?? retObj?.exitKey ?? '');
@@ -877,6 +919,8 @@ export function suggestEscalationDecision(reason) {
       return 'increase_break_budget_or_relocate';
     case 'no_targets_found':
       return 'expand_search_radius_or_relocate';
+    case 'stall_deferred':
+      return 'defer_stalled_target_and_replan';
     case 'zero_progress_loop':
       return 'relocate_or_change_target';
     default:
@@ -891,6 +935,9 @@ export class MissionSupervisor {
     getPolicy,
     getOverrideDir,
     overrideDir,
+    getMemoryStore = null,
+    getWorldKey = null,
+    stallThreshold = 3,
     wallMs = LIMITS.RUN_SCRIPT_WALL_MS,
     maxWriteCalls,
     maxReadCalls,
@@ -902,11 +949,64 @@ export class MissionSupervisor {
     this.getOverrideDir = typeof getOverrideDir === 'function'
       ? getOverrideDir
       : () => (overrideDir ?? process.env.GEMINI_OVO_PLAYBOOK_OVERRIDE_DIR ?? undefined);
+    this.getMemoryStore = typeof getMemoryStore === 'function' ? getMemoryStore : () => getMemoryStore;
+    this.getWorldKey = typeof getWorldKey === 'function' ? getWorldKey : () => (getWorldKey ?? 'local');
+    this.stallThreshold = Number.isSafeInteger(stallThreshold) && stallThreshold >= 2 ? stallThreshold : 3;
     this.wallMs = Math.min(wallMs, LIMITS.RUN_SCRIPT_WALL_MS);
     this.maxWriteCalls = maxWriteCalls;
     this.maxReadCalls = maxReadCalls;
     this.maxSegments = Math.max(2, maxSegments);
     this._activeMission = null;
+    this._localStalls = new Map();
+  }
+
+  _recordStall({ playbook, params, snapshot, worldRev, reason }) {
+    const fp = buildStallFingerprint({ playbook, params, snapshot, worldRev });
+    const store = this.getMemoryStore?.();
+    if (store?.recordStall) {
+      return store.recordStall({
+        worldKey: this.getWorldKey?.() || 'local',
+        ...fp,
+        reason,
+        threshold: this.stallThreshold,
+      });
+    }
+    const key = `${fp.targetKey}|${fp.inventorySig}|${fp.worldRevBucket}`;
+    const prev = this._localStalls.get(key) ?? { count: 0 };
+    const count = prev.count + 1;
+    const entry = {
+      fingerprint: key,
+      ...fp,
+      count,
+      reason: String(reason ?? 'blocked'),
+      stalled: count >= this.stallThreshold,
+      deferredUntil: count >= this.stallThreshold ? Date.now() + 5 * 60_000 : 0,
+    };
+    this._localStalls.set(key, entry);
+    if (this._localStalls.size > 128) this._localStalls.delete(this._localStalls.keys().next().value);
+    return entry;
+  }
+
+  _checkStallDeferred({ playbook, params, snapshot, worldRev }) {
+    const fp = buildStallFingerprint({ playbook, params, snapshot, worldRev });
+    const store = this.getMemoryStore?.();
+    if (store?.isStallDeferred) {
+      return store.isStallDeferred({ worldKey: this.getWorldKey?.() || 'local', ...fp });
+    }
+    const key = `${fp.targetKey}|${fp.inventorySig}|${fp.worldRevBucket}`;
+    const entry = this._localStalls.get(key);
+    return entry?.stalled && entry.deferredUntil > Date.now() ? entry : null;
+  }
+
+  _clearStall({ playbook, params, snapshot, worldRev }) {
+    const fp = buildStallFingerprint({ playbook, params, snapshot, worldRev });
+    const store = this.getMemoryStore?.();
+    if (store?.clearStall) {
+      store.clearStall({ worldKey: this.getWorldKey?.() || 'local', targetKey: fp.targetKey });
+    }
+    for (const [k, entry] of this._localStalls.entries()) {
+      if (entry.targetKey === fp.targetKey) this._localStalls.delete(k);
+    }
   }
 
   getActiveMissionProgress() {
@@ -1397,7 +1497,7 @@ export class MissionSupervisor {
         });
       };
 
-      const escalateResult = ({ reason, state = J.OK, error = null, decision } = {}) => {
+      const escalateResult = ({ reason, state = J.OK, error = null, decision, stall = null } = {}) => {
         aggCompactEligible = false;
         const receipt = buildCompactEscalationReceipt({
           playbook: invocation.playbook,
@@ -1408,6 +1508,7 @@ export class MissionSupervisor {
           attempts: checkpoint.attempts,
           decision: decision !== undefined ? decision : suggestEscalationDecision(reason),
         });
+        if (stall) receipt.stall = stall;
         return buildAggregatedResult({
           state,
           ...(error && { error }),
@@ -2174,6 +2275,14 @@ export class MissionSupervisor {
           segStats.segConfirmedGain > 0 ||
           segStats.segRemainingDropped
         );
+        if (madeProgress) {
+          this._clearStall({
+            playbook: segment.playbook,
+            params: segment.params,
+            snapshot: postSnap ?? snapshot,
+            worldRev: postWorldRev,
+          });
+        }
         const hasHardBlocker = Boolean(
           aggEffects === FX.UNKNOWN ||
           segRes.effects === FX.UNKNOWN ||
@@ -2183,6 +2292,30 @@ export class MissionSupervisor {
           segStats.unbackedZeroRemaining ||
           (typeof retObj?.reason === 'string' && UNRECOVERABLE_REASONS.has(retObj.reason))
         );
+        const stallReason = retObj?.reason ?? segRes.error?.code ?? 'blocked';
+        const stallEntry = !madeProgress
+          ? this._recordStall({
+              playbook: segment.playbook,
+              params: segment.params,
+              snapshot: postSnap ?? snapshot,
+              worldRev: postWorldRev,
+              reason: stallReason,
+            })
+          : null;
+        if (stallEntry?.stalled) {
+          return escalateResult({
+            reason: 'stall_deferred',
+            decision: `Target stalled ${stallEntry.count}x (${stallReason}) with unchanged inventory/world; defer and switch strategy.`,
+            stall: {
+              fingerprint: stallEntry.fingerprint,
+              targetKey: stallEntry.targetKey,
+              count: stallEntry.count,
+              underlyingReason: stallReason,
+              deferred: true,
+              deferredUntil: stallEntry.deferredUntil,
+            },
+          });
+        }
         const isRepeatedZeroProgressLoop = Boolean(
           !madeProgress &&
           prevZeroProgressPrimarySig !== null &&

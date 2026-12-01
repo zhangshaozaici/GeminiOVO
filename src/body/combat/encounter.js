@@ -261,6 +261,39 @@ export class CombatEncounter {
       return result('leash_exceeded', 'blocked');
     }
 
+    // Single-lease checkpointed prep & exact itemRef weapon verification before attacking.
+    const prepSteps = [];
+    if (Array.isArray(opts.prep) && opts.prep.length > 0) prepSteps.push(...opts.prep);
+    if (opts.itemRef !== undefined) prepSteps.push({ op: 'equip', itemRef: opts.itemRef, destination: 'hand' });
+    if (prepSteps.length > 0 && typeof driver.executePrepSteps === 'function') {
+      const prepRes = await driver.executePrepSteps(op, prepSteps, { defaultEntity: explicit });
+      if (prepRes.mutated) {
+        dispatched = true;
+        if (prepRes.completed?.some(c => c.op === 'equip' || c.op === 'offhand')) {
+          weaponSwapCount++;
+          handChanged = true;
+          observeWeapon();
+        }
+      }
+      if (!prepRes.ok) {
+        return {
+          target: opts.target && !area ? opts.target : explicit?.name ?? null,
+          status: prepRes.status,
+          hits: 0,
+          shotsFired: 0,
+          confirmedHits: 0,
+          killed: false,
+          killCredit: false,
+          modeUsed,
+          ...swapMeta(),
+          effects: prepRes.effects,
+          dispatch: prepRes.dispatch,
+          reason: prepRes.reason,
+          prepFailedStep: prepRes.prepFailedStep,
+        };
+      }
+    }
+
     const valid = live => live?.isValid !== false && live?.position && !fight.closed.has(live.id) &&
       (!pinned || pinned === live) && distance(live.position, bot.entity.position) <= radius;
     const canHunt = live => eligibleCombatTarget(live, { explicit: !area, defense: area, entitiesByName: defs,

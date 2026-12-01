@@ -7187,3 +7187,52 @@ test('an owner-held stock objective cannot resume past a write with unknown effe
   await assert.rejects(resume(receipt),{ code:E.BAD_ARGUMENT });
   assert.equal(writes,1);
 });
+
+test('V6 B1: memory tool persists home across DaemonCore reload, searches knowledge, and emits decision_needed on job completion unless StopLatch halted', async t=>{
+  const { mkdtempSync, rmSync }=await import('node:fs');
+  const { tmpdir }=await import('node:os');
+  const { join }=await import('node:path');
+  const memDir=mkdtempSync(join(tmpdir(),'gvo-b1-daemon-'));
+  t.after(()=>rmSync(memDir,{ recursive:true,force:true }));
+
+  const body1=new FakeBodyAdapter({ inventory:{ oak_log:4 } });
+  const core1=new DaemonCore({ body:body1,memoryDir:memDir });
+  t.after(()=>core1.close());
+  await core1.call('connect',{ profile:'local' });
+
+  const know=await core1.call('memory',{ action:'knowledge_search',query:'钻石' });
+  assert.ok(Array.isArray(know.results) && know.results.length>=1);
+
+  await core1.call('memory',{ action:'mark_landmark',id:'home',label:'home',kind:'home',pos:{ x:12,y:64,z:-8 },dimension:'overworld' });
+  await core1.call('memory',{
+    action:'project_set',
+    intent:'备好铁装',
+    milestones:[{ id:'m1',title:'挖铁',done:false }],
+  });
+  await core1.close();
+
+  // Reload in fresh DaemonCore instance using same memoryDir
+  const body2=new FakeBodyAdapter({ inventory:{ oak_log:4 } });
+  const core2=new DaemonCore({ body:body2,memoryDir:memDir });
+  t.after(()=>core2.close());
+  await core2.call('connect',{ profile:'local' });
+  const world=await core2.call('memory',{ action:'world_get' });
+  assert.equal(world.home?.x,12);
+  assert.equal(world.home?.y,64);
+  assert.equal(world.home?.z,-8);
+  assert.equal(core2._profileHints().home.x,12);
+
+  const beforeCursor=core2.events.seq;
+  const res=await core2.call('run_script',{ code:'return { ok: true }',request_id:'b1-wake-1' });
+  assert.equal(res.state,'ok');
+  const evs=await core2.call('get_events',{ after:beforeCursor,wait_s:0,wait_mode:'attention' });
+  assert.ok(evs.events.some(e=>e.type==='decision_needed'),'expected decision_needed wake after job completion');
+
+  // Halted StopLatch suppresses decision_needed
+  await core2.call('stop');
+  const afterStopCursor=core2.events.seq;
+  core2.projectManager.setProject({ intent:'停机后不该唤醒',milestones:[{ id:'m2',title:'等指令',done:false }] });
+  const evs2=await core2.call('get_events',{ after:afterStopCursor,wait_s:0,wait_mode:'attention' });
+  assert.equal(evs2.events.some(e=>e.type==='decision_needed'),false);
+});
+

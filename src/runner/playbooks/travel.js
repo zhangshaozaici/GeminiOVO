@@ -42,6 +42,7 @@ export async function run(params = {}, ctx = {}) {
   const leashOpt = params.leash != null && params.anchor ? { pos: params.anchor, radius: params.leash } : null;
   const arrived = (fields, target = null, edits = { broken: 0, placed: 0 }, effects = 'confirmed') => ({
     ...helpers.buildReceipt({ status: 'ok', playbook: 'travel', confirmed: 1, remaining: 0, ...fields, stateSummary: helpers.summarizeState(snap) }),
+    ...fields,
     reached: true, pos: snap.pos, edits, effects, ...(target && { distance: helpers.dist3(snap.pos, target) }), ...(intent && { intent }),
   });
   const editsUsed = { broken: 0, placed: 0 };
@@ -127,6 +128,103 @@ export async function run(params = {}, ctx = {}) {
           : horizontal(snap.pos, around) <= goal[intent].range + 1e-6)));
     if (!atGoal) return journeyFailure({ reason: 'out_of_reach' });
     return arrived({ attempts: journeyAttempts }, null, editsUsed, journeyEffects);
+  }
+
+  if (mode === 'boat') {
+    const dest = params.to ?? params.near;
+    if (!isPoint(dest)) return fail({ reason: 'bad_target', snap });
+    const isBoatName = (n) => typeof n === 'string' && /_(chest_)?(boat|raft)$/.test(n);
+    const isBoatEnt = (e) => typeof e?.name === 'string' && /(boat|raft)$/.test(e.name);
+    const countBoats = (inv) => Object.entries(inv ?? {}).reduce((s, [k, v]) => s + (v > 0 && isBoatName(k) ? v : 0), 0);
+    const findBoatItem = (inv) => Object.keys(inv ?? {}).find((k) => (inv[k] ?? 0) > 0 && isBoatName(k)) ?? null;
+    const recoverBoat = params.recoverBoat !== false;
+    const boatsBefore = countBoats(snap.inventory);
+    let boatEnt = ((await mc.find({ kind: 'entities', radius: 10, limit: 16 })) ?? []).find(isBoatEnt) ?? null;
+    let placedBoat = false;
+    if (!boatEnt) {
+      const boatItem = findBoatItem(snap.inventory);
+      if (!boatItem) return fail({ reason: 'missing_boat', snap });
+      const eq = await mc.equip({ item: boatItem, destination: 'hand' });
+      const eqProof = helpers.classifyReceipt(eq);
+      if (eqProof.isUnknown) return fail({ ...helpers.mutationFailure(eq, 'equip_boat_unconfirmed'), snap });
+      if (eqProof.isNotSent || eq?.equipped === false) return fail({ reason: eq?.reason ?? 'equip_boat_failed', snap });
+      const waterCell = { x: Math.floor(snap.pos.x + Math.sign(dest.x - snap.pos.x)), y: Math.floor(snap.pos.y) - 1, z: Math.floor(snap.pos.z + Math.sign(dest.z - snap.pos.z)) };
+      const placed = await mc.use({ via: 'block', held: boatItem, aim: { pos: waterCell, normal: { x: 0, y: 1, z: 0 } } });
+      const pProof = helpers.classifyReceipt(placed);
+      if (pProof.isUnknown) return fail({ ...helpers.mutationFailure(placed, 'boat_place_unconfirmed'), snap });
+      if (pProof.isNotSent || (placed?.status !== 'ok' && placed?.status !== 'partial')) return fail({ reason: placed?.reason ?? 'boat_place_failed', snap });
+      placedBoat = true;
+      boatEnt = ((await mc.find({ kind: 'entities', radius: 8, limit: 16 })) ?? []).find(isBoatEnt) ?? null;
+      if (!boatEnt) return fail({ reason: 'boat_entity_not_confirmed', effects: 'unknown', snap });
+    }
+    const boarded = await mc.use({ via: 'entity', aim: { entityId: boatEnt.id } });
+    if (helpers.classifyReceipt(boarded).isUnknown) return fail({ reason: 'boat_board_unconfirmed', effects: 'unknown', snap });
+    snap = await mc.observe({ what: 'state' });
+    if (!snap.inVehicle && !snap.vehicle) return fail({ reason: 'boat_board_not_confirmed', effects: 'partial', snap });
+    let reached = false, stagnant = 0, prevDist = horizontal(snap.pos, dest);
+    for (let s = 0; s < 40 && Date.now() < deadline; s++) {
+      if (prevDist <= Math.max(2, range)) { reached = true; break; }
+      const yaw = Math.atan2(-(dest.x - snap.pos.x), -(dest.z - snap.pos.z));
+      await mc.look({ yaw, pitch: 0, instant: true });
+      await mc.control({ action: 'forward', active: true, durationMs: 450 });
+      snap = await mc.observe({ what: 'state' });
+      if (!snap.inVehicle && !snap.vehicle) break;
+      const d = horizontal(snap.pos, dest);
+      if (d <= Math.max(2, range)) { reached = true; break; }
+      if (prevDist - d < 0.15) { if (++stagnant >= 4) break; } else stagnant = 0;
+      prevDist = d;
+    }
+    if (snap.inVehicle || snap.vehicle) {
+      await mc.control({ action: 'dismount', active: true, durationMs: 100 });
+      snap = await mc.observe({ what: 'state' });
+    }
+    if (snap.inVehicle || snap.vehicle) return fail({ reason: 'boat_dismount_unconfirmed', effects: 'unknown', snap });
+    let boatRecovered = false;
+    if (recoverBoat && boatEnt) {
+      const beforeRec = countBoats(snap.inventory);
+      const atk = await mc.attack({ entityId: boatEnt.id, maxHits: 3, radius: 6, mode: 'melee' });
+      if (!helpers.classifyReceipt(atk).isUnknown) {
+        await mc.wait({ durationMs: 400, until: 'inventory' }).catch(() => {});
+        snap = await mc.observe({ what: 'state' });
+        const afterRec = countBoats(snap.inventory);
+        boatRecovered = afterRec > beforeRec || (placedBoat && afterRec >= boatsBefore);
+      }
+    }
+    if (!reached) return fail({ reason: 'boat_crossing_incomplete', effects: 'partial', boatRecovered, snap });
+    return arrived({ mode: 'boat', boatRecovered }, dest, editsUsed, 'confirmed');
+  }
+
+  if (mode === 'swim') {
+    const dest = params.to ?? params.near;
+    if (!isPoint(dest)) return fail({ reason: 'bad_target', snap });
+    const legSpan = Math.max(6, Math.min(16, segmentDist ?? 12));
+    const totalHoriz = horizontal(snap.pos, dest);
+    const legs = Math.max(1, Math.ceil(totalHoriz / legSpan));
+    let swimEffects = 'confirmed';
+    for (let i = 1; i <= legs; i++) {
+      if (Date.now() >= deadline) return fail({ reason: 'timeout', effects: swimEffects, snap });
+      const frac = i / legs;
+      const wp = i === legs ? dest : {
+        x: Math.round(snap.pos.x + (dest.x - snap.pos.x) * frac),
+        y: Math.round(snap.pos.y + (dest.y - snap.pos.y) * frac),
+        z: Math.round(snap.pos.z + (dest.z - snap.pos.z) * frac),
+      };
+      const stepRes = await mc.move({ to: wp, route, range: i === legs ? Math.min(8, range) : 2.5, timeoutMs: Math.max(1000, Math.min(20_000, deadline - Date.now())) });
+      const proof = helpers.classifyReceipt(stepRes);
+      if (proof.isUnknown) return fail({ ...helpers.mutationFailure(stepRes, 'swim_unconfirmed'), snap });
+      if (proof.isPartial) swimEffects = 'partial';
+      snap = await mc.observe({ what: 'state' });
+      // Mid-swim oxygen pause if air is getting low
+      if (i < legs && ((snap.oxygen != null && snap.oxygen <= 12) || (snap.airSupply != null && snap.airSupply <= 180))) {
+        await mc.move({ surface: true, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 6000 }).catch(() => {});
+        await mc.wait({ durationMs: 600 }).catch(() => {});
+        snap = await mc.observe({ what: 'state' });
+      }
+      if (i === legs && !stepRes.reached && helpers.dist3(snap.pos, dest) > Math.max(2, range)) {
+        return fail({ reason: stepRes.reason ?? 'swim_incomplete', effects: swimEffects, snap });
+      }
+    }
+    return arrived({ mode: 'swim' }, dest, editsUsed, swimEffects);
   }
 
   if (mode === 'entity' || mode === 'follow') {

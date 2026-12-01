@@ -103,3 +103,87 @@ export function rejectUnknownKeys(obj, allowed, label = 'opts') {
     if (!allowed.includes(k)) bad(`Unexpected parameter "${k}" in ${label}.`);
   }
 }
+
+export function assertItemRef(val, name = 'itemRef') {
+  assertPlainObject(val, name);
+  rejectUnknownKeys(val, ['epoch', 'containerRev', 'windowId', 'slot', 'itemId', 'durability', 'enchantSig', 'nbtHash'], name);
+  assertIntRange(val.epoch, `${name}.epoch`, 0, 2147483647);
+  assertIntRange(val.containerRev, `${name}.containerRev`, 0, 2147483647);
+  assertIntRange(val.slot, `${name}.slot`, 0, 90);
+  const itemId = normalizeRegistryName(val.itemId, `${name}.itemId`);
+  const out = {
+    epoch: val.epoch,
+    containerRev: val.containerRev,
+    slot: val.slot,
+    itemId,
+  };
+  if (val.windowId !== undefined) {
+    assertIntRange(val.windowId, `${name}.windowId`, 0, 2147483647);
+    out.windowId = val.windowId;
+  }
+  if (val.durability !== undefined && val.durability !== null) {
+    assertIntRange(val.durability, `${name}.durability`, 0, 100000);
+    out.durability = val.durability;
+  } else if (val.durability === null) {
+    out.durability = null;
+  }
+  if (val.enchantSig !== undefined) {
+    if (typeof val.enchantSig !== 'string' || val.enchantSig.length > 256) {
+      bad(`Param "${name}.enchantSig" must be a string (<=256 chars).`);
+    }
+    out.enchantSig = val.enchantSig;
+  }
+  if (val.nbtHash !== undefined) {
+    if (typeof val.nbtHash !== 'string' || val.nbtHash.length > 64) {
+      bad(`Param "${name}.nbtHash" must be a string (<=64 chars).`);
+    }
+    out.nbtHash = val.nbtHash;
+  }
+  return out;
+}
+
+export function assertPrepSteps(val, name = 'prep') {
+  const list = Array.isArray(val) ? val : [val];
+  if (list.length < 1 || list.length > 4) {
+    bad(`Param "${name}" must contain 1..4 checkpointed prep steps.`);
+  }
+  return list.map((raw, idx) => {
+    const label = `${name}[${idx}]`;
+    assertPlainObject(raw, label);
+    rejectUnknownKeys(raw, ['op', 'item', 'slot', 'itemRef', 'destination', 'active', 'point', 'pos', 'entityId'], label);
+    assertEnum(raw.op, ['equip', 'offhand', 'shield', 'aim'], `${label}.op`);
+    const step = { op: raw.op };
+    if (raw.op === 'equip' || raw.op === 'offhand') {
+      if (raw.item === undefined && raw.slot === undefined && raw.itemRef === undefined) {
+        bad(`Step "${label}" requires item, slot, or itemRef.`);
+      }
+      if (raw.item !== undefined) step.item = normalizeRegistryName(raw.item, `${label}.item`);
+      if (raw.slot !== undefined) {
+        assertIntRange(raw.slot, `${label}.slot`, 0, 45);
+        step.slot = raw.slot;
+      }
+      if (raw.itemRef !== undefined) step.itemRef = assertItemRef(raw.itemRef, `${label}.itemRef`);
+      if (raw.destination !== undefined) {
+        const dest = raw.destination === 'offhand' ? 'off-hand' : raw.destination;
+        assertEnum(dest, ['hand', 'off-hand', 'head', 'torso', 'legs', 'feet'], `${label}.destination`);
+        step.destination = dest;
+      } else if (raw.op === 'offhand') {
+        step.destination = 'off-hand';
+      }
+    } else if (raw.op === 'shield') {
+      step.active = raw.active === undefined ? true : raw.active;
+      assertBoolean(step.active, `${label}.active`);
+    } else if (raw.op === 'aim') {
+      if (raw.point !== undefined) step.point = assertPoint(raw.point, `${label}.point`);
+      if (raw.pos !== undefined) step.pos = assertIntPos(raw.pos, `${label}.pos`);
+      if (raw.entityId !== undefined) {
+        assertIntRange(raw.entityId, `${label}.entityId`, 1, 2147483647);
+        step.entityId = raw.entityId;
+      }
+      if (step.point === undefined && step.pos === undefined && step.entityId === undefined) {
+        bad(`Step "${label}" requires point, pos, or entityId.`);
+      }
+    }
+    return step;
+  });
+}

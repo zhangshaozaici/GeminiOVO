@@ -58,7 +58,7 @@ import {
 } from '../../src/policy/index.js';
 import { getCapability } from '../../src/contracts/capabilities.js';
 
-test('M1 exposes exactly 7 MCP tools with no TTS/guide/todo/skill bloat', () => {
+test('V6 exposes exactly 8 MCP tools with no TTS/todo/skill bloat', () => {
   assert.deepEqual(MCP_TOOL_NAMES, [
     'status',
     'connect',
@@ -67,8 +67,9 @@ test('M1 exposes exactly 7 MCP tools with no TTS/guide/todo/skill bloat', () => 
     'get_events',
     'run_script',
     'stop',
+    'memory',
   ]);
-  assert.equal(MCP_TOOLS.length, 7);
+  assert.equal(MCP_TOOLS.length, 8);
 });
 
 test('validateCapabilityArgs enforces V5 whitelist, API_VERSION 2.0.0, and strict bounds', () => {
@@ -426,8 +427,8 @@ test('navigation guards reject fractional cells and defer to scoped dig/place au
   for(const action of ['dig','place']) assert.equal(policy.canEditForNavigation({...q,action}).code,ERROR_CODES.PROTECTED_REGION);
 });
 
-test('seven tools fit the resident schema budget; generated references split 4 V5 domains, cover all 13 once, and make api-index.md self-contained', () => {
-  assert.ok(Buffer.byteLength(JSON.stringify(MCP_TOOLS)) <= 3489);
+test('eight tools fit the resident schema budget; generated references split 4 V5 domains, cover all 13 once, and make api-index.md self-contained', () => {
+  assert.ok(Buffer.byteLength(JSON.stringify(MCP_TOOLS)) <= 5120);
   const schema = MCP_TOOLS.find((t) => t.name === 'get_events').inputSchema;
   assert.deepEqual(Object.keys(schema.properties).sort(), ['ack_final_seq', 'ack_job_id', 'after', 'full_state', 'limit', 'state_rev', 'wait_mode', 'wait_s']);
   assert.deepEqual(schema.properties.wait_mode.enum, ['attention']);
@@ -624,8 +625,8 @@ test('entity-policy excludes neutral mobs by default and enforces vanilla MC 1.2
   assert.equal(canSweepSafely({ attackerPos, targetPos, entities: [outOfReachPlayer] }).safe, true);
 });
 
-test('run_script exposes exclusive playbook, code and pipeline inputs within the 3489B MCP_TOOLS budget', () => {
-  assert.ok(Buffer.byteLength(JSON.stringify(MCP_TOOLS)) <= 3489);
+test('run_script exposes exclusive playbook, code and pipeline inputs within the 5120B V6 MCP_TOOLS budget', () => {
+  assert.ok(Buffer.byteLength(JSON.stringify(MCP_TOOLS)) <= 5120);
   const runScript = MCP_TOOLS.find((t) => t.name === 'run_script');
   assert.deepEqual(runScript.inputSchema.required, ['request_id']);
   assert.deepEqual(

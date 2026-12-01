@@ -7,6 +7,7 @@ export * from './secret-store.js';
 export * from './item-catalog.js';
 export * from './item-nlp.js';
 export * from './log-hygiene.js';
+export * from './seed-knowledge.js';
 
 /**
  * Checks whether an arbitrary point-like value has finite numeric x, y, z fields.

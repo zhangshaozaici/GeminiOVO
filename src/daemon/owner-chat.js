@@ -308,6 +308,8 @@ export class OwnerChatController {
     getLastIssue,
     getBaseAnchor,
     getMetrics,
+    getMemoryStore,
+    getWorldKey,
     ownerAck = true,
     ownerAckCooldownMs = DEFAULT_OWNER_ACK_COOLDOWN_MS,
     ambientChat = true,
@@ -331,6 +333,8 @@ export class OwnerChatController {
     this.getLastIssue = getLastIssue ?? (() => null);
     this.getBaseAnchor = getBaseAnchor ?? (() => null);
     this.getMetrics = getMetrics ?? (() => null);
+    this.getMemoryStore = getMemoryStore ?? (() => null);
+    this.getWorldKey = getWorldKey ?? (() => 'local');
     this.ownerAck = ownerAck !== false;
     this.ownerAckCooldownMs = Number.isFinite(ownerAckCooldownMs) && ownerAckCooldownMs >= 0 ? ownerAckCooldownMs : DEFAULT_OWNER_ACK_COOLDOWN_MS;
     this.ambientChat = ambientChat !== false;
@@ -342,7 +346,10 @@ export class OwnerChatController {
     this._lastOwnerAckAt = -Infinity;
     this._lastWireChatAt = -Infinity;
     this._lastAmbientAt = -Infinity;
+    this._lastSocialAt = -Infinity;
     this._recentLines = [];
+    this._socialBuffer = [];
+    this._containerTotals = new Map();
     this.resetFacts();
   }
 
@@ -1206,8 +1213,9 @@ export class OwnerChatController {
   }
 
   handleInventory() {
-    if (!this._isAmbientEnabled()) return;
-    const frame=this.getBody().slotSnapshot();
+    const body = this.getBody?.();
+    if (typeof body?.slotSnapshot !== 'function') return;
+    const frame=body.slotSnapshot();
     if (frame.stale || frame.epoch!==this.getEpoch()) {
       this._inventory=null; this._gain=null; this._pickups.clear();
       return;
@@ -1220,10 +1228,213 @@ export class OwnerChatController {
     }
     this._inventory={ seq,counts };
     const now=this.clock();
-    this._gain=prev && seq>prev.seq ? {
-      seq, before:prev.seq, at:now, counts:new Map([...counts].map(([name,count])=>[name,count-(prev.counts.get(name) ?? 0)])),
-    } : null;
-    this._matchPickups(now);
+    if (prev && seq>prev.seq) {
+      const deltas = new Map();
+      const allNames = new Set([...counts.keys(), ...prev.counts.keys()]);
+      for (const name of allNames) {
+        const d = (counts.get(name) ?? 0) - (prev.counts.get(name) ?? 0);
+        if (d !== 0) deltas.set(name, d);
+      }
+      this._gain={ seq, before:prev.seq, at:now, counts:deltas };
+      this._verifyCommitmentsFromInventoryDelta(deltas, now);
+    } else {
+      this._gain=null;
+    }
+    if (this._isAmbientEnabled()) this._matchPickups(now);
+  }
+
+  _detectCommitmentRequest(text) {
+    const raw = String(text ?? '').trim();
+    if (!raw) return null;
+    const isReq = /(给我|带点|带些|拿点|送我|借我|分我|放箱子|帮忙拿|give\s+me|bring\s+me|drop\s+me|spare\s+some)/i.test(raw);
+    if (!isReq) return null;
+    const qtyMatch = raw.match(/(\d{1,2})\s*(?:个|块|根|组|颗)?/);
+    const count = qtyMatch ? Math.max(1, Math.min(64, Number(qtyMatch[1]))) : 1;
+    const itemMap = [
+      [/铁锭|iron_ingot/i, 'iron_ingot'],
+      [/铁矿|粗铁|raw_iron/i, 'raw_iron'],
+      [/煤炭?|coal/i, 'coal'],
+      [/木头|原木|oak_log/i, 'oak_log'],
+      [/木板|planks/i, 'oak_planks'],
+      [/火把|torch/i, 'torch'],
+      [/圆石|石头|cobblestone/i, 'cobblestone'],
+      [/面包|bread/i, 'bread'],
+      [/牛肉|牛排|cooked_beef/i, 'cooked_beef'],
+      [/钻石|diamond/i, 'diamond'],
+      [/箭|arrow/i, 'arrow'],
+    ];
+    let item = null;
+    for (const [re, id] of itemMap) {
+      if (re.test(raw)) { item = id; break; }
+    }
+    return { kind: 'deliver', item, count, note: raw.slice(0, 120) };
+  }
+
+  _estimateOnlinePlayers(fallback = 2) {
+    try {
+      const snap = this.getBody?.()?.snapshot?.();
+      const nearbyPlayers = (snap?.nearby ?? []).filter((e) => e.type === 'player').length;
+      return Math.max(fallback, nearbyPlayers + 1);
+    } catch {
+      return fallback;
+    }
+  }
+
+  /**
+   * Handles multiplayer social chat with bounded 8-entry dedup buffer,
+   * 2-player / 3+-player / whisper turn-taking, and owner/friend/stranger trust tiers.
+   */
+  handleSocialChat(msg, {
+    role = 'stranger',
+    channel = null,
+    onlinePlayers = null,
+    memoryStore = null,
+    worldKey = null,
+    allowReply = true,
+  } = {}) {
+    const now = this.clock();
+    const sender = String(msg?.name ?? '').trim();
+    const text = String(msg?.text ?? '').trim();
+    if (!sender || !text) return { accepted: false, reason: 'empty' };
+
+    const resolvedChannel = channel ?? (msg?.whisper === true || msg?.channel === 'whisper' ? 'whisper' : 'public');
+    const dedupeKey = `${sender.toLowerCase()}|${resolvedChannel}|${text}`;
+    if (this._socialBuffer.some((e) => e.dedupeKey === dedupeKey && now - e.at <= 10_000)) {
+      return { accepted: false, deduplicated: true, role, channel: resolvedChannel };
+    }
+    const entry = { name: sender, role, text, channel: resolvedChannel, at: now, dedupeKey };
+    this._socialBuffer.push(entry);
+    if (this._socialBuffer.length > 8) this._socialBuffer.shift();
+
+    const botName = String(this.getProfileMeta?.()?.username ?? 'GeminiOVO').toLowerCase();
+    const addressed = resolvedChannel === 'whisper' || text.toLowerCase().includes(botName) || /^(嗨|你好|哈喽|hello|hi|hey|在吗)/i.test(text);
+    const req = this._detectCommitmentRequest(text);
+    const isOrder = classifyOwnerOrder(text) !== null;
+    const players = Number.isFinite(onlinePlayers) ? onlinePlayers : this._estimateOnlinePlayers(resolvedChannel === 'whisper' ? 2 : 2);
+    const store = memoryStore ?? this.getMemoryStore?.();
+    const wKey = worldKey ?? this.getWorldKey?.() ?? 'local';
+
+    let decision = 'observe_only';
+    let commitment = null;
+    let replyText = null;
+
+    if (role === 'stranger') {
+      if (req || isOrder) {
+        decision = 'decline_stranger';
+        replyText = '不好意思，物资和操作只能听主人或白名单好友的安排，闲聊随时欢迎。';
+      } else if (resolvedChannel === 'whisper' || addressed) {
+        decision = 'friendly_chat';
+        replyText = `嗨 ${sender}，我在这边忙生存呢，有空随时聊。`;
+      }
+    } else if (role === 'friend' || role === 'owner') {
+      if (req && store) {
+        commitment = store.addCommitment(wKey, {
+          player: sender,
+          role,
+          kind: req.kind,
+          item: req.item,
+          count: req.count,
+          note: req.note,
+        });
+        decision = 'commitment_recorded';
+        const label = req.item ? `${req.count}个${formatItemZh(req.item)}` : '这批物资';
+        replyText = `记下了，备好${label}交给你后再跟你说。`;
+      } else if (resolvedChannel === 'whisper' || players <= 2 || addressed) {
+        decision = 'friendly_chat';
+        replyText = resolvedChannel === 'whisper'
+          ? `收到，${sender}，我在呢。`
+          : `在呢 ${sender}，有需要帮忙随时叫我。`;
+      }
+    }
+
+    let sent = false;
+    const busyWithJob = Boolean(this.getActiveJob?.());
+    if (replyText && allowReply && !busyWithJob && now - this._lastSocialAt >= 2000) {
+      const safe = sanitizeChatLine(replyText);
+      if (safe) {
+        const res = this._sendBestEffort(safe, { lane: 'ambient', now });
+        if (res === 'sent' || res === 'pending') {
+          this._lastSocialAt = now;
+          sent = true;
+        }
+      }
+    }
+
+    return {
+      accepted: true,
+      role,
+      channel: resolvedChannel,
+      onlinePlayers: players,
+      decision,
+      commitment,
+      replyText,
+      sent,
+      bufferSize: this._socialBuffer.length,
+    };
+  }
+
+  getSocialBuffer() {
+    return this._socialBuffer.map(({ name, role, text, channel, at }) => ({ name, role, text, channel, at }));
+  }
+
+  _verifyCommitmentsFromInventoryDelta(deltas, now = this.clock()) {
+    const store = this.getMemoryStore?.();
+    if (!store || !deltas || deltas.size === 0) return [];
+    const wKey = this.getWorldKey?.() ?? 'local';
+    const pending = store.listCommitments(wKey, { status: 'open' });
+    const fulfilled = [];
+    for (const c of pending) {
+      if (!c.item) continue;
+      const delta = deltas.get(c.item) ?? 0;
+      // Fulfillment requires verified net decrease in our inventory matching committed count
+      if (delta <= -(c.count ?? 1)) {
+        const done = store.fulfillCommitment(wKey, c.id, {
+          inventory_delta: { [c.item]: delta },
+          item: c.item,
+          delta,
+          observedAt: now,
+        });
+        fulfilled.push(done);
+        const safe = sanitizeChatLine(`${c.player}，${c.count}个${formatItemZh(c.item)}已经交付核对完了。`);
+        if (safe && !this.getActiveJob?.()) this._sendBestEffort(safe, { lane: 'ambient', now });
+      }
+    }
+    return fulfilled;
+  }
+
+  verifyCommitmentsFromContainerSnapshot({ containerKey, items = [] } = {}, now = this.clock()) {
+    const store = this.getMemoryStore?.();
+    if (!containerKey) return [];
+    const nextCounts = new Map();
+    for (const it of Array.isArray(items) ? items : []) {
+      if (it?.name && Number.isFinite(it.count) && it.count > 0) {
+        nextCounts.set(it.name, (nextCounts.get(it.name) ?? 0) + it.count);
+      }
+    }
+    const prevCounts = this._containerTotals.get(containerKey) ?? null;
+    this._containerTotals.set(containerKey, nextCounts);
+    if (!prevCounts || !store) return [];
+
+    const wKey = this.getWorldKey?.() ?? 'local';
+    const pending = store.listCommitments(wKey, { status: 'open' });
+    const fulfilled = [];
+    for (const c of pending) {
+      if (!c.item) continue;
+      const gain = (nextCounts.get(c.item) ?? 0) - (prevCounts.get(c.item) ?? 0);
+      if (gain >= (c.count ?? 1)) {
+        const done = store.fulfillCommitment(wKey, c.id, {
+          container_delta: { [c.item]: gain },
+          containerKey,
+          item: c.item,
+          delta: gain,
+          observedAt: now,
+        });
+        fulfilled.push(done);
+        const safe = sanitizeChatLine(`${c.player}，${c.count}个${formatItemZh(c.item)}已经放进箱子核对好了。`);
+        if (safe && !this.getActiveJob?.()) this._sendBestEffort(safe, { lane: 'ambient', now });
+      }
+    }
+    return fulfilled;
   }
 
   _matchPickups(now) {

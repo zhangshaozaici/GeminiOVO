@@ -1,4 +1,4 @@
-import { LIMITS } from './protocol.js';
+import { LIMITS, MEMORY_ACTIONS } from './protocol.js';
 import { PLAYBOOK_IDS, normalizeRunScriptInvocation } from './playbooks.js';
 import { assertIntPos, assertIntRange, assertPlainObject, assertPropsMap, bad, normalizeRegistryName, rejectUnknownKeys } from './validators.js';
 
@@ -21,8 +21,8 @@ const pipelineSchema = {
 };
 
 /**
- * Single source of truth for GeminiOVO M1/M3 MCP tool definitions.
- * Exposes strictly 7 resident tools.
+ * Single source of truth for GeminiOVO MCP tool definitions.
+ * Exposes strictly 8 resident tools.
  */
 export const MCP_TOOLS = Object.freeze([
   {
@@ -175,6 +175,46 @@ export const MCP_TOOLS = Object.freeze([
       properties: {
         job_id: { type: 'string' },
         plan_id: planId,
+      },
+    },
+  },
+  {
+    name: 'memory',
+    readOnly: false,
+    description:
+      'Memory, milestones, waits & MC 1.20.1 guide.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: MEMORY_ACTIONS },
+        scope: { type: 'string', enum: ['world', 'character', 'all'] },
+        query: { type: 'string' },
+        category: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+        limit: { type: 'integer', minimum: 1, maximum: 50 },
+        id: { type: 'string' },
+        key: { type: 'string' },
+        kind: { type: 'string' },
+        text: { type: 'string' },
+        label: { type: 'string' },
+        pos: { type: 'object' },
+        dimension: { type: 'string' },
+        meta: { type: 'object' },
+        intent: { type: 'string' },
+        reason: { type: 'string' },
+        milestones: { type: 'array' },
+        wait: { type: 'object' },
+        clear: { type: 'boolean' },
+        op: { type: 'string', enum: ['list', 'add', 'fulfill', 'cancel'] },
+        player: { type: 'string' },
+        role: { type: 'string', enum: ['owner', 'friend', 'stranger'] },
+        item: { type: 'string' },
+        count: { type: 'integer', minimum: 1 },
+        evidence: { type: 'object' },
+        world_key: { type: 'string' },
+        profile: { type: 'string' },
       },
     },
   },

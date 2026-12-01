@@ -100,8 +100,12 @@ export function createCraftHelpers(mc, _state, core, container = null) {
 
   const runCraftWin = async (activeMc, snap, item, count, useTable, counter, failFallback) => {
     if (counter && counter.left <= 0) return { ok: false, reason: 'craft_budget_exhausted', snap };
-    const r = await activeMc.window({ action: 'craft', item, count, useTable });
-    const proof = classifyReceipt(r);
+    let r = await activeMc.window({ action: 'craft', item, count, useTable });
+    let proof = classifyReceipt(r);
+    if (proof.isNotSent && (r?.reason === 'no_recipe' || r?.reason === 'missing_recipe' || r?.reason === 'recipe_unavailable')) {
+      r = await activeMc.window({ action: 'place_recipe', item, count, useTable });
+      proof = classifyReceipt(r);
+    }
     if (counter && !proof.isNotSent) counter.left--;
     if (proof.isUnknown) return { ok: false, fatal: true, ...mutationFailure(r), snap };
     if (proof.isNotSent || (r?.status !== 'ok' && r?.status !== 'partial')) return { ok: false, reason: r?.reason ?? failFallback, snap };

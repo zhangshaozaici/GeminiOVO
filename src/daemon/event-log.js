@@ -1,6 +1,6 @@
-import { LIMITS, CONNECTION_STATES as C, ERROR_CODES as E, ContractError } from '../contracts/index.js';
+import { ATTENTION_EVENT_TYPES, LIMITS, CONNECTION_STATES as C, ERROR_CODES as E, ContractError } from '../contracts/index.js';
 
-const attentionTypes=new Set(['plan_finished','needs_attention','owner_hold','plan_cancelled','vital_emergency','vital_trapped','death','disconnected','stop','owner_halt']);
+const attentionTypes=new Set(ATTENTION_EVENT_TYPES);
 export function isAttentionEvent(event) {
   if (event.type==='query') return !event.local_answered && !event.local_answer_pending;
   if (event.type==='job_finished') return !event.plan_id;

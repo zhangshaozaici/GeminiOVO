@@ -7,13 +7,14 @@ Read capabilities may run concurrently with `Promise.all(...)`. Write capabiliti
 ### `mc.equip` (write)
 
 ```ts
-mc.equip(opts: { item?: string; slot?: number; destination?: "hand"|"off-hand"|"head"|"torso"|"legs"|"feet" }): Promise<EquipResult>
+mc.equip(opts: { item?: string; slot?: number; itemRef?: ItemRef; destination?: "hand"|"off-hand"|"head"|"torso"|"legs"|"feet" }): Promise<EquipResult>
 ```
 
-Select a hotbar slot or move an item into hand, off-hand, or armor slot with server confirmation.
+Select a hotbar slot or move an item (or exact itemRef) into hand, off-hand, or armor slot with server confirmation.
 
 - `item` (`string`, optional, default=undefined): Item registry name from inventory.
 - `slot` (`number`, optional, default=undefined): Specific player slot index (0..45).
+- `itemRef` (`ItemRef`, optional, default=undefined): Generation-bound exact item handle from observe.
 - `destination` (`"hand"|"off-hand"|"head"|"torso"|"legs"|"feet"`, optional, default=undefined): Target equipment slot ("offhand" alias accepted).
 - Returns: `{ status, item, destination, equipped, effects, dispatch?, reason? }`
 
@@ -39,19 +40,21 @@ Drop items by slot/item (or auto=true drops a full non-keep junk stack to free a
 ### `mc.window` (write)
 
 ```ts
-mc.window(opts: { action: "click"|"quickMove"|"move"|"craft"|"close"; slot?: number; from?: number; to?: number; count?: number; button?: "left"|"right"; item?: string; useTable?: boolean; windowId?: number; generation?: number }): Promise<WindowResult>
+mc.window(opts: { action: "click"|"quickMove"|"move"|"craft"|"close"|"inspect_slots"|"slot_options"|"place_recipe"; slot?: number; from?: number; to?: number; count?: number; button?: "left"|"right"; item?: string; itemRef?: ItemRef; useTable?: boolean; recipe?: (string|null)[]; windowId?: number; generation?: number }): Promise<WindowResult>
 ```
 
-Execute cursor-safe slot interactions, transfers, single-recipe crafting, or closing on the active inventory or container/workstation window.
+Cursor-safe slot ops, transfers, crafting/manual place_recipe, slot inspection, or closing on active window.
 
-- `action` (`"click"|"quickMove"|"move"|"craft"|"close"`, required): Window operation. changedSlots reports confirmed deltas at window-relative indices.
-- `slot` (`number`, optional, default=undefined): Window-relative slot index for click or quickMove (0..90).
+- `action` (`"click"|"quickMove"|"move"|"craft"|"close"|"inspect_slots"|"slot_options"|"place_recipe"`, required): Window operation. changedSlots reports confirmed deltas at window-relative indices.
+- `slot` (`number`, optional, default=undefined): Window-relative slot index for click, quickMove, or slot_options (0..90).
 - `from` (`number`, optional, default=undefined): Source slot index for move (0..90).
 - `to` (`number`, optional, default=undefined): Destination slot index for move (0..90).
-- `count` (`number`, optional, default=undefined): Count to transfer in move or craft repetitions (1..64).
+- `count` (`number`, optional, default=undefined): Count to transfer in move or craft/place_recipe repetitions (1..64).
 - `button` (`"left"|"right"`, optional, default="left"): Mouse button for click.
-- `item` (`string`, optional, default=undefined): Target item name for craft.
-- `useTable` (`boolean`, optional, default=true): For craft: allow nearby crafting_table.
+- `item` (`string`, optional, default=undefined): Target item name for craft, place_recipe, or slot_options.
+- `itemRef` (`ItemRef`, optional, default=undefined): Optional generation-bound itemRef fence for click/quickMove/move/slot_options.
+- `useTable` (`boolean`, optional, default=true): For craft/place_recipe: allow nearby crafting_table.
+- `recipe` (`(string|null)[]`, optional, default=undefined): Optional 4- or 9-cell grid layout override for place_recipe.
 - `windowId` (`number`, optional, default=undefined): Optional expected window ID fence.
 - `generation` (`number`, optional, default=undefined): Optional expected window generation fence.
-- Returns: `{ status, action?, changedSlots?, cursor?, closed?, crafted?, effects, reason? }`
+- Returns: `{ status, action?, changedSlots?, cursor?, closed?, crafted?, slots?, zones?, accepts?, effects, reason? }`

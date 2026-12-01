@@ -25,22 +25,22 @@ Protocol `1.0.0`, Script API `2.0.0`: max `400` calls/script, `20` min wall, `25
 `mc.move(opts: { to?: Point; near?: Pos; entityId?: number; awayFrom?: Point; work?: { op: "dig"|"use"|"place"; targets: Point[]; reach?: number }; surface?: boolean|{ minY?: number; skyClearance?: number }; level?: { y: number; near?: { x: number; y?: number; z: number }; range?: number }; overland?: { x: number; y?: number; z: number; range?: number }; distance?: number; range?: number; route?: "safe"|"wilderness"; maxBreak?: number; maxPlace?: number; allowParkour?: boolean; allowLongParkour?: boolean; allowBridge?: boolean; allowPillar?: boolean; leash?: { pos: Point; radius: number }; timeoutMs?: number }): Promise<MoveResult>` — Navigate to a point, reach band, work face or journey goal, or retreat. Safe allows natural clearance and a shore foothold; wilderness adds budgeted digs, bridges and pillars. Returns `{ status, reached, pos, distance, edits, effects, reason?, diagnosis?, frontier?, retryOn?, selected?, coveredIds? }`.
 
 ### `mc.equip` (write)
-`mc.equip(opts: { item?: string; slot?: number; destination?: "hand"|"off-hand"|"head"|"torso"|"legs"|"feet" }): Promise<EquipResult>` — Select a hotbar slot or move an item into hand, off-hand, or armor slot with server confirmation. Returns `{ status, item, destination, equipped, effects, dispatch?, reason? }`.
+`mc.equip(opts: { item?: string; slot?: number; itemRef?: ItemRef; destination?: "hand"|"off-hand"|"head"|"torso"|"legs"|"feet" }): Promise<EquipResult>` — Select a hotbar slot or move an item (or exact itemRef) into hand, off-hand, or armor slot with server confirmation. Returns `{ status, item, destination, equipped, effects, dispatch?, reason? }`.
 
 ### `mc.use` (write)
-`mc.use(opts: { via: "held"|"block"|"entity"; hand?: "main"|"off"; held?: string; posture?: "stand"|"sneak"; gesture?: "tap"|"hold"|"release"|"cancel"|"fire"; holdMs?: number; aim?: object; want?: object; autoApproach?: boolean; timeoutMs?: number }): Promise<UseResult>` — Unified player right-click / item-use across held items (buckets/fluids/eat/bow/crossbow/shield), block targets (placement cells, portals, doors, workstations), and entities. Returns `{ status, dispatch, effects, confirmed, observed, missingEvidence, fencedCells, window?, portal? }`.
+`mc.use(opts: { via: "held"|"block"|"entity"; hand?: "main"|"off"; held?: string; itemRef?: ItemRef; prep?: PrepStep[]; posture?: "stand"|"sneak"; gesture?: "tap"|"hold"|"release"|"cancel"|"fire"; holdMs?: number; aim?: object; want?: object; autoApproach?: boolean; timeoutMs?: number }): Promise<UseResult>` — Unified right-click / item-use across held items, blocks, and entities, with optional itemRef check and atomic prep. Returns `{ status, dispatch, effects, confirmed, observed, missingEvidence, fencedCells, window?, portal? }`.
 
 ### `mc.dig` (write)
 `mc.dig(opts: { pos: Pos; expectedBlock?: string; requireDrops?: boolean; collect?: boolean; autoApproach?: boolean; timeoutMs?: number }): Promise<DigResult>` — Break one authorized block within reach using the best server-backed tool and await server confirmation (opt-in drop pickup). Returns `{ status, pos, block, dug, broken, obtained, effects, dispatch?, reason? }`.
 
 ### `mc.attack` (write)
-`mc.attack(opts?: { entityId?: number; target?: string; radius?: number; maxHits?: number; timeoutMs?: number; mode?: "melee"|"ranged"|"auto" }): Promise<AttackResult>` — Approach/aim and attack a legal non-player entity within radius via melee, ranged, or auto mode (never attacks players). Returns `{ status, target, hits, confirmedHits, killed, killCredit, effects }`.
+`mc.attack(opts?: { entityId?: number; target?: string; radius?: number; maxHits?: number; timeoutMs?: number; mode?: "melee"|"ranged"|"auto"; itemRef?: ItemRef; prep?: PrepStep[] }): Promise<AttackResult>` — Approach/aim and attack a legal non-player entity via melee/ranged/auto with optional itemRef weapon and atomic prep. Returns `{ status, target, hits, confirmedHits, killed, killCredit, effects }`.
 
 ### `mc.drop` (write)
 `mc.drop(opts: { slot?: number; item?: string; count?: number; toPlayer?: string; auto?: boolean; stepAway?: boolean; allowKeepItem?: boolean; keepItems?: string[]; avoidHeading?: { x: number; z: number } }): Promise<DropResult>` — Drop items by slot/item (or auto=true drops a full non-keep junk stack to free a slot, optionally stepping away). Returns `{ status, slot, item, count, entityId, entityIds?, stepAwayPos?, steppedAway?, effects }`.
 
 ### `mc.window` (write)
-`mc.window(opts: { action: "click"|"quickMove"|"move"|"craft"|"close"; slot?: number; from?: number; to?: number; count?: number; button?: "left"|"right"; item?: string; useTable?: boolean; windowId?: number; generation?: number }): Promise<WindowResult>` — Execute cursor-safe slot interactions, transfers, single-recipe crafting, or closing on the active inventory or container/workstation window. Returns `{ status, action?, changedSlots?, cursor?, closed?, crafted?, effects, reason? }`.
+`mc.window(opts: { action: "click"|"quickMove"|"move"|"craft"|"close"|"inspect_slots"|"slot_options"|"place_recipe"; slot?: number; from?: number; to?: number; count?: number; button?: "left"|"right"; item?: string; itemRef?: ItemRef; useTable?: boolean; recipe?: (string|null)[]; windowId?: number; generation?: number }): Promise<WindowResult>` — Cursor-safe slot ops, transfers, crafting/manual place_recipe, slot inspection, or closing on active window. Returns `{ status, action?, changedSlots?, cursor?, closed?, crafted?, slots?, zones?, accepts?, effects, reason? }`.
 
 ### `mc.say` (read)
 `mc.say(opts: { text: string }): Promise<SayResult>` — Send a single-line plain chat message during a running script without acquiring the physical write lease (rate-limited, max 5/script, "/" disallowed). Returns `{ status, sent, text, effects, reason? }`.
@@ -102,6 +102,7 @@ await mc.say({ text: "发现铁矿脉，正在顺着矿道往下挖。" });
 | `get_events` | yes | Wait for events or only attention. |
 | `run_script` | no | Playbook/pipeline first. Await via get_events. |
 | `stop` | no | Stop a plan, a job, or globally. |
+| `memory` | no | Memory, milestones, waits & MC 1.20.1 guide. |
 
 ## Error Codes
 

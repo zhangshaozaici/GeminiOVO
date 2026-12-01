@@ -1,6 +1,7 @@
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
 import { diffSlotSnapshots, playerWindowSlot } from '../inventory/player-slots.js';
 import { itemVariantKey, resolveMaxStackSize, STORAGE_SLOTS_END, STORAGE_SLOTS_START } from '../inventory/capacity.js';
+import { isHighValueEnchanted, makeItemRef, verifyItemRef } from '../inventory/item-ref.js';
 import { check as checkSignal, error, wholeNotSent } from '../world/driver-helpers.js';
 
 function blocked(reason, extra = {}) {
@@ -11,6 +12,163 @@ function unknownCursor(reason = 'cursor_unknown', extra = {}) {
   return { status: 'unconfirmed', effects: FX.UNKNOWN, reason, cursorUnknown: true, ...extra };
 }
 
+const FUEL_ITEM_NAMES = new Set([
+  'coal', 'charcoal', 'coal_block', 'blaze_rod', 'lava_bucket', 'stick', 'bamboo',
+  'dried_kelp_block', 'oak_planks', 'spruce_planks', 'birch_planks', 'jungle_planks',
+  'acacia_planks', 'dark_oak_planks', 'mangrove_planks', 'cherry_planks', 'bamboo_planks',
+  'oak_log', 'spruce_log', 'birch_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log',
+  'scaffolding', 'wooden_pickaxe', 'wooden_axe', 'wooden_shovel', 'wooden_hoe', 'wooden_sword', 'bowl',
+]);
+
+function classifyWindowSlots(win, isPlayerInventory, totalSlots, inventoryStart) {
+  const type = win?.type ? String(win.type).replace(/^minecraft:/, '').toLowerCase() : 'player';
+  const resultSlot = inferCraftingResultSlot(win, isPlayerInventory);
+  const slots = [];
+  for (let i = 0; i < totalSlots; i++) {
+    let zone = 'container';
+    let writable = true;
+    let takeOnly = false;
+    let accepts = ['any'];
+    if (isPlayerInventory) {
+      if (i === 0) { zone = 'output'; writable = false; takeOnly = true; accepts = ['none']; }
+      else if (i >= 1 && i <= 4) { zone = 'crafting_grid'; accepts = ['any']; }
+      else if (i === 5) { zone = 'armor'; accepts = ['helmet']; }
+      else if (i === 6) { zone = 'armor'; accepts = ['chestplate']; }
+      else if (i === 7) { zone = 'armor'; accepts = ['leggings']; }
+      else if (i === 8) { zone = 'armor'; accepts = ['boots']; }
+      else if (i >= 9 && i <= 35) { zone = 'storage'; accepts = ['any']; }
+      else if (i >= 36 && i <= 44) { zone = 'hotbar'; accepts = ['any']; }
+      else if (i === 45) { zone = 'offhand'; accepts = ['any']; }
+    } else if (i >= inventoryStart) {
+      zone = i >= inventoryStart + 27 ? 'hotbar' : 'storage';
+      accepts = ['any'];
+    } else if (/crafting/.test(type)) {
+      if (i === 0) { zone = 'output'; writable = false; takeOnly = true; accepts = ['none']; }
+      else { zone = 'crafting_grid'; accepts = ['any']; }
+    } else if (/(furnace|blast_furnace|smoker)/.test(type)) {
+      if (i === 0) { zone = 'input'; accepts = ['smeltable']; }
+      else if (i === 1) { zone = 'fuel'; accepts = ['fuel']; }
+      else if (i === 2) { zone = 'output'; writable = false; takeOnly = true; accepts = ['none']; }
+    } else if (/brewing/.test(type)) {
+      if (i <= 2) { zone = 'bottle'; accepts = ['potion']; }
+      else if (i === 3) { zone = 'input'; accepts = ['any']; }
+      else if (i === 4) { zone = 'fuel'; accepts = ['blaze_powder']; }
+    } else if (/(anvil|grindstone|cartography|merchant|villager)/.test(type)) {
+      if (i <= 1) { zone = 'input'; accepts = ['any']; }
+      else { zone = 'output'; writable = false; takeOnly = true; accepts = ['none']; }
+    } else if (/smithing/.test(type)) {
+      const outIdx = inventoryStart >= 4 ? 3 : 2;
+      if (i === outIdx) { zone = 'output'; writable = false; takeOnly = true; accepts = ['none']; }
+      else { zone = 'input'; accepts = ['any']; }
+    } else if (/stonecutter/.test(type)) {
+      if (i === 0) { zone = 'input'; accepts = ['any']; }
+      else { zone = 'output'; writable = false; takeOnly = true; accepts = ['none']; }
+    } else if (/enchant/.test(type)) {
+      if (i === 0) { zone = 'input'; accepts = ['any']; }
+      else if (i === 1) { zone = 'fuel'; accepts = ['lapis_lazuli']; }
+    } else if (/loom/.test(type)) {
+      if (i <= 2) { zone = 'input'; accepts = ['any']; }
+      else { zone = 'output'; writable = false; takeOnly = true; accepts = ['none']; }
+    } else if (i === resultSlot) {
+      zone = 'output'; writable = false; takeOnly = true; accepts = ['none'];
+    }
+    slots.push({ slot: i, zone, writable, takeOnly, accepts });
+  }
+  return slots;
+}
+
+function itemMatchesSlotAccepts(item, accepts) {
+  if (!item?.name || !Array.isArray(accepts)) return false;
+  if (accepts.includes('none')) return false;
+  if (accepts.includes('any') || accepts.includes('smeltable')) return true;
+  const n = item.name;
+  for (const rule of accepts) {
+    if (rule === 'helmet' && (n.endsWith('_helmet') || n === 'turtle_helmet' || n === 'carved_pumpkin')) return true;
+    if (rule === 'chestplate' && (n.endsWith('_chestplate') || n === 'elytra')) return true;
+    if (rule === 'leggings' && n.endsWith('_leggings')) return true;
+    if (rule === 'boots' && n.endsWith('_boots')) return true;
+    if (rule === 'fuel' && (FUEL_ITEM_NAMES.has(n) || n.endsWith('_planks') || n.endsWith('_log') || n.endsWith('_wood'))) return true;
+    if (rule === 'blaze_powder' && n === 'blaze_powder') return true;
+    if (rule === 'lapis_lazuli' && n === 'lapis_lazuli') return true;
+    if (rule === 'potion' && (n.includes('potion') || n === 'glass_bottle')) return true;
+  }
+  return false;
+}
+
+function resolveRecipeGrid(driver, targetItem, gridDim, explicitRecipe, availableCounts) {
+  const maxCells = gridDim * gridDim;
+  if (Array.isArray(explicitRecipe)) {
+    if (explicitRecipe.length === 9 && gridDim < 3) return { error: 'requires_crafting_table' };
+    const cells = new Array(maxCells).fill(null);
+    if (explicitRecipe.length === 4 && gridDim === 3) {
+      cells[0] = explicitRecipe[0] ?? null;
+      cells[1] = explicitRecipe[1] ?? null;
+      cells[3] = explicitRecipe[2] ?? null;
+      cells[4] = explicitRecipe[3] ?? null;
+    } else {
+      for (let i = 0; i < Math.min(maxCells, explicitRecipe.length); i++) cells[i] = explicitRecipe[i] ?? null;
+    }
+    return { cells, expectedYield: 1 };
+  }
+  const data = driver.data;
+  const itemMeta = data?.itemsByName?.[targetItem];
+  if (!itemMeta) return { error: 'unknown_recipe' };
+  const recipes = data?.recipes?.[itemMeta.id];
+  if (!Array.isArray(recipes) || !recipes.length) return { error: 'no_recipe' };
+
+  const resolveItemName = (raw) => {
+    if (raw === null || raw === undefined) return null;
+    const id = typeof raw === 'object' ? raw.id : raw;
+    return data.items?.[id]?.name ?? null;
+  };
+
+  let needsTableOnly = false;
+  for (const r of recipes) {
+    const cells = new Array(maxCells).fill(null);
+    if (Array.isArray(r.inShape)) {
+      const h = r.inShape.length;
+      const w = Math.max(0, ...r.inShape.map((row) => (Array.isArray(row) ? row.length : 0)));
+      if (h > gridDim || w > gridDim) { needsTableOnly = true; continue; }
+      let invalid = false;
+      for (let row = 0; row < h; row++) {
+        for (let col = 0; col < (r.inShape[row]?.length ?? 0); col++) {
+          const cellVal = r.inShape[row][col];
+          if (cellVal === null || cellVal === undefined) continue;
+          const name = resolveItemName(cellVal);
+          if (!name) { invalid = true; break; }
+          cells[row * gridDim + col] = name;
+        }
+        if (invalid) break;
+      }
+      if (invalid) continue;
+    } else if (Array.isArray(r.ingredients)) {
+      if (r.ingredients.length > maxCells) { needsTableOnly = true; continue; }
+      let invalid = false;
+      for (let i = 0; i < r.ingredients.length; i++) {
+        const name = resolveItemName(r.ingredients[i]);
+        if (!name) { invalid = true; break; }
+        cells[i] = name;
+      }
+      if (invalid) continue;
+    } else {
+      continue;
+    }
+    const needed = new Map();
+    for (const c of cells) {
+      if (c) needed.set(c, (needed.get(c) ?? 0) + 1);
+    }
+    if (needed.size === 0) continue;
+    let enough = true;
+    for (const [name, qty] of needed) {
+      if ((availableCounts.get(name) ?? 0) < qty) { enough = false; break; }
+    }
+    if (enough) {
+      return { cells, expectedYield: r.result?.count ?? 1, needed };
+    }
+  }
+  return { error: needsTableOnly ? 'requires_crafting_table' : 'missing_ingredients' };
+}
+
 function resolveWindowState(driver) {
   const bot = driver.session?.bot;
   const win = bot?.currentWindow ?? null;
@@ -18,27 +176,45 @@ function resolveWindowState(driver) {
   const isPlayerInventory = !win;
   const id = win ? win.id : 0;
   const type = win?.type ? String(win.type).replace(/^minecraft:/, '') : 'player';
+  const epoch = driver.epoch ?? 0;
+  const containerRev = driver.ledger.seq ?? 0;
   const properties = current?.properties ? Object.fromEntries(current.properties) : {};
   const containerSlots = current?.containerSlots
     ? current.containerSlots
-        .map((s, slot) => (s ? { slot, ...structuredClone(s) } : null))
+        .map((s, slot) => (s ? {
+          slot,
+          ...structuredClone(s),
+          itemRef: makeItemRef(s, { epoch, containerRev, windowId: id, slot, registryData: driver.data }),
+        } : null))
         .filter(Boolean)
     : [];
   const inventoryStart = win?.inventoryStart ?? STORAGE_SLOTS_START;
-  const playerSlots = [...driver.ledger.slots.entries()].map(([slot, entry]) => ({
-    ...structuredClone(entry),
-    slot,
-    windowSlot: playerWindowSlot(slot, inventoryStart, !isPlayerInventory),
-  }));
+  const playerSlots = [...driver.ledger.slots.entries()].map(([slot, entry]) => {
+    const windowSlot = playerWindowSlot(slot, inventoryStart, !isPlayerInventory);
+    return {
+      ...structuredClone(entry),
+      slot,
+      windowSlot,
+      itemRef: makeItemRef(entry, {
+        epoch,
+        containerRev,
+        windowId: isPlayerInventory ? 0 : id,
+        slot: isPlayerInventory ? slot : windowSlot,
+        registryData: driver.data,
+      }),
+    };
+  });
   const craftingSlots = isPlayerInventory
     ? [...driver.ledger.craftingSlots.entries()].map(([slot, entry]) => ({
         slot,
         ...structuredClone(entry),
+        itemRef: makeItemRef(entry, { epoch, containerRev, windowId: 0, slot, registryData: driver.data }),
       }))
     : [];
   const armorSlots = [...driver.ledger.armorSlots.entries()].map(([slot, entry]) => ({
     slot,
     ...structuredClone(entry),
+    itemRef: makeItemRef(entry, { epoch, containerRev, windowId: 0, slot, registryData: driver.data }),
   }));
   const cursor = (win ? current?.cursor : driver.session?.playerCursor) ?? null;
   const lastOpened = driver.session?.lastOpenedContainer ?? null;
@@ -56,6 +232,7 @@ function resolveWindowState(driver) {
   return {
     epoch: driver.epoch,
     windowGeneration: driver.ledger.windowGeneration,
+    containerRev,
     isPlayerInventory,
     id,
     type,
@@ -202,21 +379,112 @@ function eligibleQuickMoveDestSlots(win, isPlayerInventory, sourceSlot, totalSlo
  */
 export async function executeWindow(driver, args = {}, ctx = {}) {
   const action = args.action;
-  if (!['click', 'quickMove', 'move', 'craft', 'close'].includes(action)) {
-    throw wholeNotSent(error(E.BAD_ARGUMENT, 'Param "action" must be click, quickMove, move, craft, or close.'));
+  if (!['click', 'quickMove', 'move', 'craft', 'close', 'inspect_slots', 'slot_options', 'place_recipe'].includes(action)) {
+    throw wholeNotSent(error(E.BAD_ARGUMENT, 'Param "action" must be click, quickMove, move, craft, close, inspect_slots, slot_options, or place_recipe.'));
   }
 
-  if (action === 'craft' && (typeof args.item !== 'string' || !args.item.trim())) {
-    throw wholeNotSent(error(E.BAD_ARGUMENT, 'Window craft action requires a non-empty item name.'));
+  if ((action === 'craft' || action === 'place_recipe') && (typeof args.item !== 'string' || !args.item.trim())) {
+    throw wholeNotSent(error(E.BAD_ARGUMENT, `Window ${action} action requires a non-empty item name.`));
   }
 
   return driver.operation(ctx, async (op) => {
     const { bot, epoch } = op;
     const s = driver.session;
     const win = bot.currentWindow ?? bot.inventory;
+    const isPlayerInv = !bot.currentWindow;
+    const windowId = bot.currentWindow ? bot.currentWindow.id : 0;
 
     if (!assertWindowHandleMatches(driver, bot.currentWindow, args)) {
       return blocked('window_stale');
+    }
+
+    const totalSlots = win === bot.inventory ? STORAGE_SLOTS_END + 2 : (win.slots?.length ?? STORAGE_SLOTS_START + 36);
+    const inventoryStart = win?.inventoryStart ?? STORAGE_SLOTS_START;
+
+    if (action === 'inspect_slots' || action === 'slot_options') {
+      const snap = resolveWindowState(driver);
+      const classified = classifyWindowSlots(bot.currentWindow, isPlayerInv, totalSlots, inventoryStart);
+      const itemBySlot = new Map();
+      for (const it of snap.containerSlots) itemBySlot.set(it.slot, it);
+      for (const it of snap.craftingSlots) itemBySlot.set(it.slot, it);
+      for (const it of snap.armorSlots) itemBySlot.set(it.slot, it);
+      for (const it of snap.playerSlots) itemBySlot.set(isPlayerInv ? it.slot : it.windowSlot, it);
+
+      if (action === 'inspect_slots') {
+        const zones = {};
+        const slots = classified.map((meta) => {
+          (zones[meta.zone] ??= []).push(meta.slot);
+          const entry = itemBySlot.get(meta.slot) ?? null;
+          return {
+            ...meta,
+            item: entry ? { name: entry.name, count: entry.count } : null,
+            itemRef: entry?.itemRef ?? null,
+          };
+        });
+        return {
+          status: 'ok',
+          action: 'inspect_slots',
+          effects: FX.CONFIRMED,
+          epoch,
+          windowId: snap.id,
+          windowGeneration: snap.windowGeneration,
+          containerRev: snap.containerRev,
+          isPlayerInventory: snap.isPlayerInventory,
+          type: snap.type,
+          slotCount: totalSlots,
+          inventoryStart,
+          zones,
+          slots,
+        };
+      }
+
+      // action === 'slot_options'
+      const targetSlot = args.slot;
+      if (!Number.isSafeInteger(targetSlot) || targetSlot < 0 || targetSlot >= totalSlots) {
+        throw wholeNotSent(error(E.BAD_ARGUMENT, `Window slot ${targetSlot} out of bounds.`));
+      }
+      const meta = classified[targetSlot];
+      const currentEntry = itemBySlot.get(targetSlot) ?? null;
+      if (args.itemRef) {
+        const refEntry = itemBySlot.get(args.itemRef.slot) ?? null;
+        const check = verifyItemRef(args.itemRef, refEntry, {
+          epoch,
+          containerRev: snap.containerRev,
+          windowId,
+          slot: args.itemRef.slot,
+          registryData: driver.data,
+        });
+        if (!check.ok) return blocked(check.reason);
+      }
+      const matchingPlayerSlots = [];
+      if (meta.writable && !meta.takeOnly) {
+        for (const ps of snap.playerSlots) {
+          if (args.item && ps.name !== args.item) continue;
+          if (args.itemRef && ps.itemRef?.slot !== args.itemRef.slot) continue;
+          if (itemMatchesSlotAccepts(ps, meta.accepts)) {
+            matchingPlayerSlots.push({
+              slot: ps.slot,
+              windowSlot: ps.windowSlot,
+              name: ps.name,
+              count: ps.count,
+              itemRef: ps.itemRef,
+            });
+          }
+        }
+      }
+      return {
+        status: 'ok',
+        action: 'slot_options',
+        effects: FX.CONFIRMED,
+        slot: targetSlot,
+        zone: meta.zone,
+        writable: meta.writable,
+        takeOnly: meta.takeOnly,
+        accepts: meta.accepts,
+        currentItem: currentEntry ? { name: currentEntry.name, count: currentEntry.count } : null,
+        currentItemRef: currentEntry?.itemRef ?? null,
+        matchingPlayerSlots,
+      };
     }
 
     if (action === 'craft') {
@@ -293,7 +561,187 @@ export async function executeWindow(driver, args = {}, ctx = {}) {
       return blocked('window_contents_unconfirmed');
     }
 
-    const totalSlots = win === bot.inventory ? STORAGE_SLOTS_END + 2 : (win.slots?.length ?? STORAGE_SLOTS_START + 36);
+    if (action === 'place_recipe') {
+      const targetItem = args.item.trim();
+      const repetitions = args.count ?? 1;
+      const isCraftingTable = !isPlayerInv && /crafting/i.test(String(bot.currentWindow?.type ?? ''));
+      if (!isPlayerInv && !isCraftingTable) {
+        return blocked('window_busy');
+      }
+      const gridDim = isCraftingTable ? 3 : 2;
+      const gridSize = gridDim * gridDim;
+      const invStart = isPlayerInv ? STORAGE_SLOTS_START : (win.inventoryStart ?? 10);
+      const invEnd = Math.min(totalSlots, invStart + 36);
+
+      // Ensure crafting grid is clean before placing
+      for (let g = 1; g <= gridSize; g++) {
+        if (scope.slot(g)) return blocked('crafting_grid_not_empty', { occupiedSlot: g });
+      }
+      if (!(await driver.inventoryReady(scope))) {
+        return unknownCursor('cursor_unknown');
+      }
+
+      const countPlayerItems = () => {
+        const totals = new Map();
+        for (let i = invStart; i < invEnd; i++) {
+          const it = scope.slot(i);
+          if (it?.name) totals.set(it.name, (totals.get(it.name) ?? 0) + (it.count ?? 0));
+        }
+        return totals;
+      };
+      const beforeTotals = countPlayerItems();
+      const plan = resolveRecipeGrid(driver, targetItem, gridDim, args.recipe, beforeTotals);
+      if (plan.error) return blocked(plan.error);
+
+      const requiredPerCraft = new Map();
+      for (const name of plan.cells) {
+        if (name) requiredPerCraft.set(name, (requiredPerCraft.get(name) ?? 0) + 1);
+      }
+      for (const [name, qty] of requiredPerCraft) {
+        if ((beforeTotals.get(name) ?? 0) < qty * repetitions) {
+          return blocked('missing_ingredients', { missing: name });
+        }
+      }
+
+      const findSourceSlot = (name) => {
+        let fallback = -1;
+        for (let i = invStart; i < invEnd; i++) {
+          const it = scope.slot(i);
+          if (!it || it.name !== name || (it.count ?? 0) < 1) continue;
+          if (!isHighValueEnchanted(it)) return i;
+          if (fallback < 0) fallback = i;
+        }
+        return fallback;
+      };
+
+      let totalCrafted = 0;
+      let anyPlaced = false;
+      const consumedExpected = new Map();
+
+      for (let rep = 0; rep < repetitions; rep++) {
+        const repBeforeOut = countPlayerItems().get(targetItem) ?? 0;
+        const repBeforeIngs = new Map();
+        for (const name of requiredPerCraft.keys()) {
+          repBeforeIngs.set(name, countPlayerItems().get(name) ?? 0);
+        }
+
+        try {
+          for (let idx = 0; idx < gridSize; idx++) {
+            const needName = plan.cells[idx];
+            if (!needName) continue;
+            const gridSlot = idx + 1;
+            const srcSlot = findSourceSlot(needName);
+            if (srcSlot < 0) {
+              return {
+                status: anyPlaced ? 'partial' : 'blocked',
+                action: 'place_recipe',
+                effects: anyPlaced ? FX.PARTIAL : FX.CONFIRMED,
+                dispatch: anyPlaced ? 'sent' : 'notSent',
+                reason: 'missing_ingredients',
+                crafted: totalCrafted,
+              };
+            }
+            const srcItem = scope.slot(srcSlot);
+            await driver.moveInventoryStack(scope, srcSlot, gridSlot, 1, srcItem, scope.slot(gridSlot));
+            anyPlaced = true;
+          }
+        } catch (err) {
+          checkSignal(op.signal);
+          if (driver.epoch !== epoch || driver.session !== s || s.ended) {
+            throw error(E.EPOCH_STALE, 'Body generation changed.');
+          }
+          if (err instanceof ContractError && (err.code === E.INTERRUPTED || err.code === E.EPOCH_STALE)) throw err;
+          return unknownCursor('recipe_placement_unconfirmed', { action: 'place_recipe', crafted: totalCrafted, dispatch: anyPlaced ? 'sent' : 'notSent' });
+        }
+
+        // Wait for server confirmation that output slot 0 holds the expected crafted item
+        const outReady = await driver.inventoryEvidence(
+          scope,
+          () => scope.valid() && scope.initialized() && scope.slot(0)?.name === targetItem && (scope.slot(0)?.count ?? 0) >= 1,
+          driver.inventoryWaitMs(op, 800)
+        );
+        if (!outReady) {
+          return {
+            status: 'blocked',
+            action: 'place_recipe',
+            effects: FX.PARTIAL,
+            dispatch: 'sent',
+            reason: 'recipe_output_not_confirmed',
+            crafted: totalCrafted,
+          };
+        }
+
+        const outBefore = scope.slot(0);
+        const expectedYield = Math.max(1, outBefore?.count ?? plan.expectedYield ?? 1);
+        const takeAt = s.slotReceipt;
+        let pin, dispatched, takeFailed = false;
+        const dispatchTake = async (pinned) => {
+          pin = pinned;
+          op.guard();
+          op.markDispatched?.();
+          try {
+            dispatched = op.bot.clickWindow(0, 0, 1);
+            if (dispatched === false) return;
+            op.markFirstInput?.();
+            op.mutationRecord?.markInput?.();
+            await op.wait(dispatched);
+          } catch (err) {
+            if (op.signal?.aborted) op.guard();
+            if (!pin?.blocked && !(pin?.sent ?? true)) throw err;
+            takeFailed = true;
+          }
+        };
+        if (typeof driver.withPinnedWindowClick === 'function') {
+          await driver.withPinnedWindowClick(scope, dispatchTake);
+        } else {
+          await dispatchTake();
+        }
+        if (pin?.blocked || takeFailed || dispatched === false) {
+          return unknownCursor('recipe_take_unconfirmed', { action: 'place_recipe', crafted: totalCrafted, dispatch: 'sent' });
+        }
+        scope.sent = true;
+
+        // Bilateral verification: output gained AND ingredients consumed
+        let bilateralOk = false;
+        const verified = await driver.inventoryEvidence(scope, () => {
+          if (!scope.valid() || !scope.initialized() || s.slotReceipt <= takeAt) return false;
+          const afterMap = countPlayerItems();
+          const gained = (afterMap.get(targetItem) ?? 0) - repBeforeOut;
+          if (gained < expectedYield) return false;
+          for (const [ing, reqQty] of requiredPerCraft) {
+            const consumed = (repBeforeIngs.get(ing) ?? 0) - (afterMap.get(ing) ?? 0);
+            if (consumed < reqQty) return false;
+          }
+          bilateralOk = true;
+          return true;
+        }, driver.inventoryWaitMs(op, 800));
+
+        if (!verified || !bilateralOk) {
+          return {
+            status: 'unconfirmed',
+            action: 'place_recipe',
+            effects: FX.UNKNOWN,
+            dispatch: 'sent',
+            reason: 'recipe_bilateral_unconfirmed',
+            crafted: totalCrafted,
+          };
+        }
+        totalCrafted += expectedYield;
+        for (const [ing, reqQty] of requiredPerCraft) {
+          consumedExpected.set(ing, (consumedExpected.get(ing) ?? 0) + reqQty);
+        }
+      }
+
+      return {
+        status: 'ok',
+        action: 'place_recipe',
+        item: targetItem,
+        crafted: totalCrafted,
+        consumed: Object.fromEntries(consumedExpected),
+        effects: FX.CONFIRMED,
+        cursor: scope.cursor() ? structuredClone(scope.cursor()) : null,
+      };
+    }
 
     if (action === 'click' || action === 'quickMove') {
       const slot = args.slot;
@@ -310,6 +758,16 @@ export async function executeWindow(driver, args = {}, ctx = {}) {
       const predCursor = win.selectedItem ?? null;
       if (!sameCursorOrNull(beforeSlot, predSlot) || !sameCursorOrNull(beforeCursor, predCursor)) {
         return blocked('inventory_changed');
+      }
+      if (args.itemRef) {
+        const refCheck = verifyItemRef(args.itemRef, beforeSlot, {
+          epoch,
+          containerRev: driver.ledger.seq,
+          windowId,
+          slot,
+          registryData: driver.data,
+        });
+        if (!refCheck.ok) return blocked(refCheck.reason);
       }
       if (action === 'quickMove' && !beforeSlot) {
         return blocked('empty_slot');
@@ -419,6 +877,16 @@ export async function executeWindow(driver, args = {}, ctx = {}) {
     const source = scope.slot(from);
     const target = scope.slot(to);
     if (!source) return blocked('missing_item');
+    if (args.itemRef) {
+      const refCheck = verifyItemRef(args.itemRef, source, {
+        epoch,
+        containerRev: driver.ledger.seq,
+        windowId,
+        slot: from,
+        registryData: driver.data,
+      });
+      if (!refCheck.ok) return blocked(refCheck.reason);
+    }
     const moveCount = args.count ?? source.count;
     if (!Number.isSafeInteger(moveCount) || moveCount < 1 || moveCount > source.count) {
       throw wholeNotSent(error(E.BAD_ARGUMENT, `Invalid move count ${moveCount}.`));

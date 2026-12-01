@@ -10,7 +10,7 @@ import { SCRIPT_CAPABILITIES,MCP_TOOL_NAMES } from '../../src/contracts/index.js
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const SRC = resolve(ROOT, 'src');
 
-test('V5 script surface stays bounded to 13 orthogonal primitives and 7 MCP tools',()=>{
+test('V6 script surface stays bounded to 13 orthogonal primitives and 8 MCP tools',()=>{
   assert.deepEqual(
     SCRIPT_CAPABILITIES.map(s=>[s.id,s.kind]),
     [
@@ -29,7 +29,7 @@ test('V5 script surface stays bounded to 13 orthogonal primitives and 7 MCP tool
       ['mc.say','read'],
     ]
   );
-  assert.deepEqual(MCP_TOOL_NAMES,['status','connect','disconnect','say','get_events','run_script','stop']);
+  assert.deepEqual(MCP_TOOL_NAMES,['status','connect','disconnect','say','get_events','run_script','stop','memory']);
 });
 
 const ALLOWED_LAYER_DEPS = Object.freeze({

@@ -143,7 +143,7 @@ async function main() {
   try {
     session1 = await openStdioSession(env);
     const list = await session1.request('tools/list', {});
-    assert.equal(list.result.tools.length, 7, 'Expected 7 M1 MCP tools over stdio.');
+    assert.equal(list.result.tools.length, 8, 'Expected 8 V6 MCP tools over stdio.');
 
     const status1 = await session1.callTool('status', {});
     console.log('[demo-smoke] Bridge #1 status:', JSON.stringify({

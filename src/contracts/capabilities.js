@@ -15,6 +15,8 @@ import {
   assertEnum,
   assertUsername,
   rejectUnknownKeys,
+  assertItemRef,
+  assertPrepSteps,
 } from './validators.js';
 
 export const JOURNEY_GOAL_TYPES = Object.freeze({
@@ -411,24 +413,28 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'equip',
     kind: 'write',
-    signature: 'mc.equip(opts: { item?: string; slot?: number; destination?: "hand"|"off-hand"|"head"|"torso"|"legs"|"feet" }): Promise<EquipResult>',
-    summary: 'Select a hotbar slot or move an item into hand, off-hand, or armor slot with server confirmation.',
+    signature: 'mc.equip(opts: { item?: string; slot?: number; itemRef?: ItemRef; destination?: "hand"|"off-hand"|"head"|"torso"|"legs"|"feet" }): Promise<EquipResult>',
+    summary: 'Select a hotbar slot or move an item (or exact itemRef) into hand, off-hand, or armor slot with server confirmation.',
     params: [
       { name: 'item', type: 'string', required: false, default: undefined, description: 'Item registry name from inventory.' },
       { name: 'slot', type: 'number', required: false, default: undefined, description: 'Specific player slot index (0..45).' },
+      { name: 'itemRef', type: 'ItemRef', required: false, default: undefined, description: 'Generation-bound exact item handle from observe.' },
       { name: 'destination', type: '"hand"|"off-hand"|"head"|"torso"|"legs"|"feet"', required: false, default: undefined, description: 'Target equipment slot ("offhand" alias accepted).' },
     ],
     returns: '{ status, item, destination, equipped, effects, dispatch?, reason? }',
     validate: (opts) => {
       assertPlainObject(opts, 'opts');
-      rejectUnknownKeys(opts, ['item', 'slot', 'destination']);
-      if (opts.item === undefined && opts.slot === undefined) bad('Provide "item" or "slot".');
+      rejectUnknownKeys(opts, ['item', 'slot', 'itemRef', 'destination']);
+      if (opts.item === undefined && opts.slot === undefined && opts.itemRef === undefined) {
+        bad('Provide "item", "slot", or "itemRef".');
+      }
       const out = {};
       if (opts.item !== undefined) out.item = normalizeRegistryName(opts.item, 'item');
       if (opts.slot !== undefined) {
         assertIntRange(opts.slot, 'slot', 0, 45);
         out.slot = opts.slot;
       }
+      if (opts.itemRef !== undefined) out.itemRef = assertItemRef(opts.itemRef, 'itemRef');
       if (opts.destination !== undefined) {
         const dest = opts.destination === 'offhand' ? 'off-hand' : opts.destination;
         assertEnum(dest, DESTINATIONS, 'destination');
@@ -440,12 +446,14 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'use',
     kind: 'write',
-    signature: 'mc.use(opts: { via: "held"|"block"|"entity"; hand?: "main"|"off"; held?: string; posture?: "stand"|"sneak"; gesture?: "tap"|"hold"|"release"|"cancel"|"fire"; holdMs?: number; aim?: object; want?: object; autoApproach?: boolean; timeoutMs?: number }): Promise<UseResult>',
-    summary: 'Unified player right-click / item-use across held items (buckets/fluids/eat/bow/crossbow/shield), block targets (placement cells, portals, doors, workstations), and entities.',
+    signature: 'mc.use(opts: { via: "held"|"block"|"entity"; hand?: "main"|"off"; held?: string; itemRef?: ItemRef; prep?: PrepStep[]; posture?: "stand"|"sneak"; gesture?: "tap"|"hold"|"release"|"cancel"|"fire"; holdMs?: number; aim?: object; want?: object; autoApproach?: boolean; timeoutMs?: number }): Promise<UseResult>',
+    summary: 'Unified right-click / item-use across held items, blocks, and entities, with optional itemRef check and atomic prep.',
     params: [
       { name: 'via', type: '"held"|"block"|"entity"', required: true, description: 'Interaction receiver channel.' },
       { name: 'hand', type: '"main"|"off"', required: false, default: 'main', description: 'Hand used for the gesture.' },
       { name: 'held', type: 'string', required: false, default: undefined, description: 'Optional assertion on held item name before dispatch.' },
+      { name: 'itemRef', type: 'ItemRef', required: false, default: undefined, description: 'Optional exact held item handle fence.' },
+      { name: 'prep', type: 'PrepStep[]', required: false, default: undefined, description: 'Single-lease checkpointed prep steps (equip/offhand/shield/aim) before use.' },
       { name: 'posture', type: '"stand"|"sneak"', required: false, default: undefined, description: 'Optional posture override (defaults to stand when non-interactive; auto-sneaks on interactive block placement when omitted).' },
       { name: 'gesture', type: '"tap"|"hold"|"release"|"cancel"|"fire"', required: false, default: 'tap', description: 'Mouse gesture (hold/release/cancel/fire require via="held"; "fire" aims with ballistic lead and shoots bow or crossbow).' },
       { name: 'holdMs', type: 'number', required: false, default: 0, description: 'Hold duration ms (0..15000) for via="held", gesture="hold": 0 stays active until release/cancel; >0 releases after delay.' },
@@ -457,7 +465,7 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
     returns: '{ status, dispatch, effects, confirmed, observed, missingEvidence, fencedCells, window?, portal? }',
     validate: (opts) => {
       assertPlainObject(opts, 'opts');
-      rejectUnknownKeys(opts, ['via', 'hand', 'held', 'posture', 'gesture', 'holdMs', 'aim', 'want', 'autoApproach', 'timeoutMs']);
+      rejectUnknownKeys(opts, ['via', 'hand', 'held', 'itemRef', 'prep', 'posture', 'gesture', 'holdMs', 'aim', 'want', 'autoApproach', 'timeoutMs']);
       assertEnum(opts.via, ['held', 'block', 'entity'], 'via');
       const hand = opts.hand ?? 'main';
       const gesture = opts.gesture ?? 'tap';
@@ -475,6 +483,8 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       if (opts.posture !== undefined) out.posture = opts.posture;
       if (opts.autoApproach !== undefined) out.autoApproach = opts.autoApproach;
       if (opts.held !== undefined) out.held = normalizeRegistryName(opts.held, 'held');
+      if (opts.itemRef !== undefined) out.itemRef = assertItemRef(opts.itemRef, 'itemRef');
+      if (opts.prep !== undefined) out.prep = assertPrepSteps(opts.prep, 'prep');
 
       if (opts.aim !== undefined) {
         assertPlainObject(opts.aim, 'aim');
@@ -558,8 +568,8 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'attack',
     kind: 'write',
-    signature: 'mc.attack(opts?: { entityId?: number; target?: string; radius?: number; maxHits?: number; timeoutMs?: number; mode?: "melee"|"ranged"|"auto" }): Promise<AttackResult>',
-    summary: 'Approach/aim and attack a legal non-player entity within radius via melee, ranged, or auto mode (never attacks players).',
+    signature: 'mc.attack(opts?: { entityId?: number; target?: string; radius?: number; maxHits?: number; timeoutMs?: number; mode?: "melee"|"ranged"|"auto"; itemRef?: ItemRef; prep?: PrepStep[] }): Promise<AttackResult>',
+    summary: 'Approach/aim and attack a legal non-player entity via melee/ranged/auto with optional itemRef weapon and atomic prep.',
     params: [
       { name: 'entityId', type: 'number', required: false, default: undefined, description: 'Optional specific entity ID.' },
       { name: 'target', type: 'string', required: false, default: undefined, description: 'Optional entity name, e.g. "zombie".' },
@@ -567,11 +577,13 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       { name: 'maxHits', type: 'number', required: false, default: 4, description: 'Maximum melee swings or shots (1..12).' },
       { name: 'timeoutMs', type: 'number', required: false, default: 15_000, description: 'Attack timeout in ms (1000..30000).' },
       { name: 'mode', type: '"melee"|"ranged"|"auto"', required: false, default: 'melee', description: 'Combat mode: melee, ranged (bow/crossbow), or auto.' },
+      { name: 'itemRef', type: 'ItemRef', required: false, default: undefined, description: 'Optional exact weapon handle to equip/verify before attacking.' },
+      { name: 'prep', type: 'PrepStep[]', required: false, default: undefined, description: 'Single-lease checkpointed prep steps (equip/offhand/shield/aim) before attacking.' },
     ],
     returns: '{ status, target, hits, confirmedHits, killed, killCredit, effects }',
     validate: (opts = {}) => {
       assertPlainObject(opts, 'opts');
-      rejectUnknownKeys(opts, ['entityId', 'target', 'radius', 'maxHits', 'timeoutMs', 'mode']);
+      rejectUnknownKeys(opts, ['entityId', 'target', 'radius', 'maxHits', 'timeoutMs', 'mode', 'itemRef', 'prep']);
       const target = opts.target !== undefined ? normalizeRegistryName(opts.target, 'target') : undefined;
       if (target === 'player') {
         throw new ContractError(ERROR_CODES.POLICY_DENIED, 'Players are never valid combat targets.');
@@ -593,6 +605,8 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
         out.entityId = opts.entityId;
       }
       if (target !== undefined) out.target = target;
+      if (opts.itemRef !== undefined) out.itemRef = assertItemRef(opts.itemRef, 'itemRef');
+      if (opts.prep !== undefined) out.prep = assertPrepSteps(opts.prep, 'prep');
       return out;
     },
   }),
@@ -678,25 +692,27 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'window',
     kind: 'write',
-    signature: 'mc.window(opts: { action: "click"|"quickMove"|"move"|"craft"|"close"; slot?: number; from?: number; to?: number; count?: number; button?: "left"|"right"; item?: string; useTable?: boolean; windowId?: number; generation?: number }): Promise<WindowResult>',
-    summary: 'Execute cursor-safe slot interactions, transfers, single-recipe crafting, or closing on the active inventory or container/workstation window.',
+    signature: 'mc.window(opts: { action: "click"|"quickMove"|"move"|"craft"|"close"|"inspect_slots"|"slot_options"|"place_recipe"; slot?: number; from?: number; to?: number; count?: number; button?: "left"|"right"; item?: string; itemRef?: ItemRef; useTable?: boolean; recipe?: (string|null)[]; windowId?: number; generation?: number }): Promise<WindowResult>',
+    summary: 'Cursor-safe slot ops, transfers, crafting/manual place_recipe, slot inspection, or closing on active window.',
     params: [
-      { name: 'action', type: '"click"|"quickMove"|"move"|"craft"|"close"', required: true, description: 'Window operation. changedSlots reports confirmed deltas at window-relative indices.' },
-      { name: 'slot', type: 'number', required: false, default: undefined, description: 'Window-relative slot index for click or quickMove (0..90).' },
+      { name: 'action', type: '"click"|"quickMove"|"move"|"craft"|"close"|"inspect_slots"|"slot_options"|"place_recipe"', required: true, description: 'Window operation. changedSlots reports confirmed deltas at window-relative indices.' },
+      { name: 'slot', type: 'number', required: false, default: undefined, description: 'Window-relative slot index for click, quickMove, or slot_options (0..90).' },
       { name: 'from', type: 'number', required: false, default: undefined, description: 'Source slot index for move (0..90).' },
       { name: 'to', type: 'number', required: false, default: undefined, description: 'Destination slot index for move (0..90).' },
-      { name: 'count', type: 'number', required: false, default: undefined, description: 'Count to transfer in move or craft repetitions (1..64).' },
+      { name: 'count', type: 'number', required: false, default: undefined, description: 'Count to transfer in move or craft/place_recipe repetitions (1..64).' },
       { name: 'button', type: '"left"|"right"', required: false, default: 'left', description: 'Mouse button for click.' },
-      { name: 'item', type: 'string', required: false, default: undefined, description: 'Target item name for craft.' },
-      { name: 'useTable', type: 'boolean', required: false, default: true, description: 'For craft: allow nearby crafting_table.' },
+      { name: 'item', type: 'string', required: false, default: undefined, description: 'Target item name for craft, place_recipe, or slot_options.' },
+      { name: 'itemRef', type: 'ItemRef', required: false, default: undefined, description: 'Optional generation-bound itemRef fence for click/quickMove/move/slot_options.' },
+      { name: 'useTable', type: 'boolean', required: false, default: true, description: 'For craft/place_recipe: allow nearby crafting_table.' },
+      { name: 'recipe', type: '(string|null)[]', required: false, default: undefined, description: 'Optional 4- or 9-cell grid layout override for place_recipe.' },
       { name: 'windowId', type: 'number', required: false, default: undefined, description: 'Optional expected window ID fence.' },
       { name: 'generation', type: 'number', required: false, default: undefined, description: 'Optional expected window generation fence.' },
     ],
-    returns: '{ status, action?, changedSlots?, cursor?, closed?, crafted?, effects, reason? }',
+    returns: '{ status, action?, changedSlots?, cursor?, closed?, crafted?, slots?, zones?, accepts?, effects, reason? }',
     validate: (opts) => {
       assertPlainObject(opts, 'opts');
-      rejectUnknownKeys(opts, ['action', 'slot', 'from', 'to', 'count', 'button', 'item', 'useTable', 'windowId', 'generation']);
-      assertEnum(opts.action, ['click', 'quickMove', 'move', 'craft', 'close'], 'action');
+      rejectUnknownKeys(opts, ['action', 'slot', 'from', 'to', 'count', 'button', 'item', 'itemRef', 'useTable', 'recipe', 'windowId', 'generation']);
+      assertEnum(opts.action, ['click', 'quickMove', 'move', 'craft', 'close', 'inspect_slots', 'slot_options', 'place_recipe'], 'action');
       const out = { action: opts.action };
       if (opts.windowId !== undefined) {
         assertIntRange(opts.windowId, 'windowId', 0, 2147483647);
@@ -706,6 +722,7 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
         assertIntRange(opts.generation, 'generation', 0, 2147483647);
         out.generation = opts.generation;
       }
+      if (opts.itemRef !== undefined) out.itemRef = assertItemRef(opts.itemRef, 'itemRef');
       if (opts.action === 'click' || opts.action === 'quickMove') {
         if (opts.slot === undefined) bad(`Param "slot" is required for window action "${opts.action}".`);
         assertIntRange(opts.slot, 'slot', 0, 90);
@@ -726,13 +743,25 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
           assertIntRange(opts.count, 'count', 1, 64);
           out.count = opts.count;
         }
-      } else if (opts.action === 'craft') {
-        if (opts.item === undefined) bad('Param "item" is required for window action "craft".');
+      } else if (opts.action === 'craft' || opts.action === 'place_recipe') {
+        if (opts.item === undefined) bad(`Param "item" is required for window action "${opts.action}".`);
         out.item = normalizeRegistryName(opts.item, 'item');
         out.count = opts.count ?? 1;
         out.useTable = opts.useTable ?? true;
         assertIntRange(out.count, 'count', 1, 64);
         assertBoolean(out.useTable, 'useTable');
+        if (opts.recipe !== undefined) {
+          if (opts.action !== 'place_recipe') bad('Param "recipe" is only valid for place_recipe.');
+          if (!Array.isArray(opts.recipe) || (opts.recipe.length !== 4 && opts.recipe.length !== 9)) {
+            bad('Param "recipe" must be a 4- or 9-element array of item names or null.');
+          }
+          out.recipe = opts.recipe.map((cell, idx) => (cell === null || cell === undefined ? null : normalizeRegistryName(cell, `recipe[${idx}]`)));
+        }
+      } else if (opts.action === 'slot_options') {
+        if (opts.slot === undefined) bad('Param "slot" is required for window action "slot_options".');
+        assertIntRange(opts.slot, 'slot', 0, 90);
+        out.slot = opts.slot;
+        if (opts.item !== undefined) out.item = normalizeRegistryName(opts.item, 'item');
       }
       return out;
     },

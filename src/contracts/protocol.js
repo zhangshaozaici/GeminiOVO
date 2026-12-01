@@ -26,6 +26,34 @@ export const PLAN_STATES = Object.freeze({
   CANCELLED: 'cancelled',
 });
 
+export const MEMORY_ACTIONS = Object.freeze([
+  'recall',
+  'world_get',
+  'remember',
+  'forget',
+  'mark_landmark',
+  'project_set',
+  'project_status',
+  'set_wait',
+  'commitments',
+  'knowledge_search',
+]);
+
+export const ATTENTION_EVENT_TYPES = Object.freeze([
+  'plan_finished',
+  'needs_attention',
+  'owner_hold',
+  'plan_cancelled',
+  'vital_emergency',
+  'vital_trapped',
+  'death',
+  'disconnected',
+  'stop',
+  'owner_halt',
+  'decision_needed',
+  'wait_triggered',
+]);
+
 export const EFFECT_CERTAINTY = Object.freeze({
   CONFIRMED: 'confirmed',
   PARTIAL: 'partial',

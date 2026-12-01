@@ -751,7 +751,7 @@ test('seven tool MCP schema and the private HTTP path forward plan IDs and atten
   await bridge.handle({ jsonrpc:'2.0',method:'notifications/initialized' });
   const tools=(await rpc('tools/list')).result.tools;
   assert.deepEqual(tools.map(t=>t.name),MCP_TOOL_NAMES);
-  assert.ok(Buffer.byteLength(JSON.stringify(MCP_TOOLS))<=3489);
+  assert.ok(Buffer.byteLength(JSON.stringify(MCP_TOOLS))<=5120);
   assert.ok(tools.find(t=>t.name==='run_script').inputSchema.properties.pipeline);
   const call=async(name,args)=>{
     const { result }=await rpc('tools/call',{name,arguments:args});

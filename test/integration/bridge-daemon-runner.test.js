@@ -39,7 +39,7 @@ async function stack(t,opts={},syncWaitMs=25000,coreOpts={}) {
     clients.add(link);
     await request('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'test',version:'1'}});
     input.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
-    assert.equal((await request('tools/list')).result.tools.length,7);
+    assert.equal((await request('tools/list')).result.tools.length,8);
     return link;
   }
   return {body,core,attach};

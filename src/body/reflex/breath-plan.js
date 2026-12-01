@@ -2,6 +2,7 @@ import { cell, distance, key, offset } from '../navigation/terrain.js';
 import { IndexedMinHeap } from '../navigation/search.js';
 import { WorldGeometry } from '../navigation/work-geometry.js';
 import { isEyeSubmerged, quoteDig, resolveRemainingAirMs } from '../world/work-quote.js';
+import { classifyUnderwaterBreathBlock, isMagmaColumnHazard } from '../navigation/water-and-boat.js';
 
 export const DEFAULT_BREATH_TIME_BUDGET_MS = 20;
 export const DEFAULT_BREATH_MAX_DISTANCE = 48;
@@ -410,6 +411,30 @@ export function planBreathEscape(view, botPose, opts = {}) {
           motion: node.motion,
         });
       }
+    }
+
+    // (c2) Underwater door or bubble column air pocket (magma bubble column requires sneak!)
+    const curBlock = t.at(p);
+    const pocket = classifyUnderwaterBreathBlock(curBlock) ?? classifyUnderwaterBreathBlock(t.at(offset(p, 0, 1, 0)));
+    if (pocket && t.hasBodyClearance(p)) {
+      if (firstBreathMs == null) firstBreathMs = node.ms;
+      const sneakNeeded = Boolean(pocket.requiresSneak || isMagmaColumnHazard(t, p));
+      if (node.ms <= 4000) fastDryOrCaveCount++;
+      recordCandidate({
+        category: pocket.kind,
+        kind: pocket.kind,
+        requiresDig: false,
+        requiresSneak: sneakNeeded,
+        groundGroup: 0,
+        tier: 1,
+        subRank: pocket.kind === 'underwater_door' ? 0 : 1,
+        pos: { x: p.x, y: p.y, z: p.z },
+        ms: node.ms,
+        recoveryMs: firstBreathMs,
+        submergedMs: firstBreathMs,
+        route: nodePath(node),
+        motion: sneakNeeded ? 'sneak_breath' : node.motion,
+      });
     }
 
     // (c) Open-water surface / confined air pocket above water

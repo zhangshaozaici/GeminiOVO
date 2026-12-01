@@ -7,14 +7,16 @@ Read capabilities may run concurrently with `Promise.all(...)`. Write capabiliti
 ### `mc.use` (write)
 
 ```ts
-mc.use(opts: { via: "held"|"block"|"entity"; hand?: "main"|"off"; held?: string; posture?: "stand"|"sneak"; gesture?: "tap"|"hold"|"release"|"cancel"|"fire"; holdMs?: number; aim?: object; want?: object; autoApproach?: boolean; timeoutMs?: number }): Promise<UseResult>
+mc.use(opts: { via: "held"|"block"|"entity"; hand?: "main"|"off"; held?: string; itemRef?: ItemRef; prep?: PrepStep[]; posture?: "stand"|"sneak"; gesture?: "tap"|"hold"|"release"|"cancel"|"fire"; holdMs?: number; aim?: object; want?: object; autoApproach?: boolean; timeoutMs?: number }): Promise<UseResult>
 ```
 
-Unified player right-click / item-use across held items (buckets/fluids/eat/bow/crossbow/shield), block targets (placement cells, portals, doors, workstations), and entities.
+Unified right-click / item-use across held items, blocks, and entities, with optional itemRef check and atomic prep.
 
 - `via` (`"held"|"block"|"entity"`, required): Interaction receiver channel.
 - `hand` (`"main"|"off"`, optional, default="main"): Hand used for the gesture.
 - `held` (`string`, optional, default=undefined): Optional assertion on held item name before dispatch.
+- `itemRef` (`ItemRef`, optional, default=undefined): Optional exact held item handle fence.
+- `prep` (`PrepStep[]`, optional, default=undefined): Single-lease checkpointed prep steps (equip/offhand/shield/aim) before use.
 - `posture` (`"stand"|"sneak"`, optional, default=undefined): Optional posture override (defaults to stand when non-interactive; auto-sneaks on interactive block placement when omitted).
 - `gesture` (`"tap"|"hold"|"release"|"cancel"|"fire"`, optional, default="tap"): Mouse gesture (hold/release/cancel/fire require via="held"; "fire" aims with ballistic lead and shoots bow or crossbow).
 - `holdMs` (`number`, optional, default=0): Hold duration ms (0..15000) for via="held", gesture="hold": 0 stays active until release/cancel; >0 releases after delay.
@@ -43,10 +45,10 @@ Break one authorized block within reach using the best server-backed tool and aw
 ### `mc.attack` (write)
 
 ```ts
-mc.attack(opts?: { entityId?: number; target?: string; radius?: number; maxHits?: number; timeoutMs?: number; mode?: "melee"|"ranged"|"auto" }): Promise<AttackResult>
+mc.attack(opts?: { entityId?: number; target?: string; radius?: number; maxHits?: number; timeoutMs?: number; mode?: "melee"|"ranged"|"auto"; itemRef?: ItemRef; prep?: PrepStep[] }): Promise<AttackResult>
 ```
 
-Approach/aim and attack a legal non-player entity within radius via melee, ranged, or auto mode (never attacks players).
+Approach/aim and attack a legal non-player entity via melee/ranged/auto with optional itemRef weapon and atomic prep.
 
 - `entityId` (`number`, optional, default=undefined): Optional specific entity ID.
 - `target` (`string`, optional, default=undefined): Optional entity name, e.g. "zombie".
@@ -54,4 +56,6 @@ Approach/aim and attack a legal non-player entity within radius via melee, range
 - `maxHits` (`number`, optional, default=4): Maximum melee swings or shots (1..12).
 - `timeoutMs` (`number`, optional, default=15000): Attack timeout in ms (1000..30000).
 - `mode` (`"melee"|"ranged"|"auto"`, optional, default="melee"): Combat mode: melee, ranged (bow/crossbow), or auto.
+- `itemRef` (`ItemRef`, optional, default=undefined): Optional exact weapon handle to equip/verify before attacking.
+- `prep` (`PrepStep[]`, optional, default=undefined): Single-lease checkpointed prep steps (equip/offhand/shield/aim) before attacking.
 - Returns: `{ status, target, hits, confirmedHits, killed, killCredit, effects }`

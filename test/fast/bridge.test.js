@@ -854,7 +854,7 @@ test('M3-C MCP resources/list and resources/read expose gemini-ovo://playbooks f
   assert.ok(payload.limits);
 
   const toolsRes = await sendReq(103, 'tools/list');
-  assert.equal(toolsRes?.result?.tools?.length, 7);
+  assert.equal(toolsRes?.result?.tools?.length, 8);
 });
 
 test('P1-15: Bridge keepalive fallback never assigns two different inventories to the same rev', async (t) => {
@@ -1131,4 +1131,17 @@ test('Wave2-M: desktopCompact bridge keeps compact receipt delivery on recoverab
   assert.equal(unkRes.stdout, 'trace');
   assert.ok(unkRes.truncated);
   assert.match(unkRes.stderr, /unconfirmed/);
+
+  // 3. V6 B1: memory tool forwards through StdioMcpBridge + DaemonClient
+  const knowRes = JSON.parse((await rpc('tools/call', {
+    name: 'memory',
+    arguments: { action: 'knowledge_search', query: 'blaze' },
+  })).result.content[0].text);
+  assert.ok(Array.isArray(knowRes.results) && knowRes.results.length >= 1);
+  const projRes = JSON.parse((await rpc('tools/call', {
+    name: 'memory',
+    arguments: { action: 'project_set', intent: 'prepare_nether', milestones: [{ id: 'm1', title: 'mine obsidian' }] },
+  })).result.content[0].text);
+  assert.equal(projRes.intent, 'prepare_nether');
 });
+

@@ -3,7 +3,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { API_VERSION, PROTOCOL_VERSION, LIMITS, CONNECTION_STATES as C, JOB_STATES as J, PLAN_STATES as P,
   EFFECT_CERTAINTY as FX, ERROR_CODES as E, ContractError, normalizeError, mergeEffects, classifyReceipt, PLAYBOOK_CATALOG,
   SCRIPT_CAPABILITIES, getMcpTool, normalizeRunScriptInvocation, isValidPoint, toCellKey, toRegionKey,
-  checkPipelineTail, mapPipelineRefs, normalizePipelineExpect, normalizePipelineInvocation, DEFAULT_DEFENSIVE_EDIT_ALLOWANCE } from '../contracts/index.js';
+  checkPipelineTail, mapPipelineRefs, normalizePipelineExpect, normalizePipelineInvocation, DEFAULT_DEFENSIVE_EDIT_ALLOWANCE,
+  searchSurvivalKnowledge } from '../contracts/index.js';
 import { CommandPolicy, OwnerRegistry } from '../policy/index.js';
 import { BodyPort, MineflayerAdapter, ReflexScheduler } from '../body/index.js';
 import { AUTONOMY_TIERS, FATAL_HAZARDS, StopLatch } from '../body/autonomy-stack.js';
@@ -11,7 +12,9 @@ import { ScriptRunner, DiagnosticLedger, classifyDiagnosticRow, readDiagnosticRo
 import { ActionArbiter, REVOKE_REASONS, withMutationEvidence } from './action-arbiter.js';
 import { EventLog, isAttentionEvent } from './event-log.js';
 import { MetricsTracker, estimateTokens } from './metrics-tracker.js';
-import { MissionSupervisor } from './mission-supervisor.js';
+import { MissionSupervisor, buildStallFingerprint } from './mission-supervisor.js';
+import { MemoryStore, resolveWorldKey } from './memory-store.js';
+import { ProjectManager } from './project-manager.js';
 import {
   OwnerChatController,
   classifyOwnerOrder,
@@ -304,7 +307,8 @@ export class DaemonCore {
     eventLog=new EventLog(),cleanupMs, metricsPath=null, metrics,
     desktopCompact=false, ownerAck=true, ownerAckCooldownMs=DEFAULT_OWNER_ACK_COOLDOWN_MS,
     ambientChat=true, ambientCooldownMs, ownerAwayThresholdMs,
-    playbookOverrideDir, overrideDir }={}) {
+    playbookOverrideDir, overrideDir,
+    memoryDir=process.env.GEMINI_OVO_MEMORY_DIR ?? null, memoryStore=null }={}) {
     const profileSet=profiles instanceof Map ? new Set(profiles.keys()) : new Set(profiles);
     const resolvedMeta=profileMeta ?? (profiles instanceof Map ? profiles : null);
     Object.assign(this,{ body,runner,commandPolicy,owners,profiles:profileSet,profileMeta:resolvedMeta,resolveProfileServices,events:eventLog });
@@ -352,15 +356,26 @@ export class DaemonCore {
       getLastIssue:()=>this._lastIssueReason ? { reason:this._lastIssueReason, at:this._lastIssueAt } : null,
       getBaseAnchor:()=>this.reflex?.getAnchor?.('base') ?? (this.profile ? this._getProfileMeta(this.profile)?.baseAnchor ?? null : null),
       getMetrics:()=>this.metrics,
+      getMemoryStore:()=>this.memoryStore,
+      getWorldKey:()=>this._activeWorldKey(),
       ownerAck:this.ownerAck,
       ownerAckCooldownMs:this.ownerAckCooldownMs,
       ambientChat,
       ...(ambientCooldownMs!==undefined ? { ambientCooldownMs } : {}),
       ...(ownerAwayThresholdMs!==undefined ? { ownerAwayThresholdMs } : {}),
     });
+    this.memoryStore=memoryStore ?? new MemoryStore({ dir:memoryDir });
+    this.projectManager=new ProjectManager({
+      memoryStore:this.memoryStore,
+      events:this.events,
+      getStopLatch:()=>this.stopLatch,
+      getWorldKey:()=>this._activeWorldKey(),
+    });
     this.missionSupervisor=new MissionSupervisor({
       getRunner:()=>this.runner,
       getBody:()=>this.body,
+      getMemoryStore:()=>this.memoryStore,
+      getWorldKey:()=>this._activeWorldKey(),
       getPolicy:()=>{
         const meta=this.profile ? this._getProfileMeta(this.profile) : null;
         const dim=this._safeBodyDimension();
@@ -408,14 +423,29 @@ export class DaemonCore {
     };
     this.onServerInventory=pkt=>{
       this.onEquipmentChange();
-      if (pkt?.epoch===this.epoch && this.state===C.READY) this.ownerChat.handleInventory();
+      if (pkt?.epoch===this.epoch && this.state===C.READY) {
+        this.ownerChat.handleInventory();
+        this._checkProjectWait();
+      }
     };
     this.onChat=msg=>{
       if ((this.state!==C.READY && this.state!==C.SPAWNING) || this.disconnecting || this._closed || msg.epoch!==this.epoch) return;
-      const owner=this.owners.isOwner(msg);
+      const role=typeof this.owners.getRole==='function'
+        ? this.owners.getRole(msg)
+        : (this.owners.isOwner(msg) ? 'owner' : 'stranger');
       const text=String(msg.text ?? '');
-      if (!owner) {
-        this.events.append('chat',{ name:msg.name,text },{ noise:true,foldKey:JSON.stringify(['chat',msg.name,msg.text]) });
+      if (role!=='owner') {
+        const social=this.state===C.READY
+          ? this.ownerChat.handleSocialChat(msg,{ role,memoryStore:this.memoryStore,worldKey:this._activeWorldKey() })
+          : null;
+        this.events.append('chat',{
+          name:msg.name,
+          text,
+          role,
+          ...(msg.whisper && { channel:'whisper' }),
+          ...(social?.decision && { social_decision:social.decision }),
+        },{ noise:true,foldKey:JSON.stringify(['chat',msg.name,msg.text]) });
+        this._checkProjectWait({ name:msg.name,text });
         return;
       }
       const order=classifyOwnerOrder(text);
@@ -438,6 +468,7 @@ export class DaemonCore {
         ...(prep.local_ack_text ? { local_ack_text:prep.local_ack_text } : {}),
       });
       this.ownerChat.afterQueryAppended(event,msg,prep);
+      if (!order) this._checkProjectWait({ name:msg.name,text });
       if (order==='directive') {
         this._wakeAdmissionWaiters();
         if (this.active) this._requestOwnerSoftYield(this.active,event,msg);
@@ -509,6 +540,7 @@ export class DaemonCore {
       if (epoch===this.epoch && this.state===C.READY) {
         this.events.append(type,{ text },{ noise:true,foldKey:type });
         this.ownerChat.handleEnvironment(evt);
+        this._checkProjectWait();
       }
     };
     this.onReflex=intents=>this.runReflex(intents).catch(err=>{
@@ -730,9 +762,188 @@ export class DaemonCore {
     }
     return null;
   }
+  _activeWorldKey(profile=this.profile, explicit=null) {
+    if (typeof explicit==='string' && explicit.trim()) return explicit.trim();
+    const prof=typeof profile==='string' && profile.trim() ? profile.trim() : 'local';
+    const meta=this._getProfileMeta(prof);
+    return resolveWorldKey({
+      profile:prof,
+      host:meta?.host ?? '127.0.0.1',
+      port:meta?.port ?? 'auto-lan',
+      worldKey:meta?.worldKey ?? null,
+    });
+  }
+  _syncLiveContainersToMemory(worldKey=this._activeWorldKey()) {
+    const cm=this.body?.containerMemory ?? this.body?.driver?.containerMemory;
+    if (!cm || typeof cm.query!=='function') return;
+    try {
+      const records=cm.query({ radius:1e6, includeStale:true });
+      for (const rec of Array.isArray(records) ? records : []) {
+        const synced=this.memoryStore.syncContainerSnapshot({
+          worldKey,
+          dimension:rec.dimension ?? this._safeBodyDimension() ?? 'overworld',
+          pos:rec.canonicalPos,
+          partnerPos:rec.partnerPos ?? null,
+          title:rec.title ?? null,
+          containerType:rec.containerType ?? null,
+          slots:rec.slots ?? [],
+          updatedAt:rec.updatedAt,
+          stale:Boolean(rec.stale),
+        });
+        if (synced && !synced.stale) {
+          this.ownerChat.verifyCommitmentsFromContainerSnapshot({ containerKey:synced.key,items:synced.items });
+        }
+      }
+    } catch {}
+  }
+  _hasPendingOwnerDirective() {
+    return this.events.rows.some(({ event })=>{
+      if (event.type!=='query' || this._repliedQuerySeqs.has(event.seq)) return false;
+      const order=event.owner_intent ?? classifyOwnerOrder(event.text);
+      return order==='stop' || (order==='directive' && event.local_answered!==true);
+    });
+  }
+  _checkProjectWait(chatEvent=null) {
+    if (this._closed || this.disconnecting) return null;
+    let snapshot=null;
+    if (this.state===C.READY) {
+      try { snapshot=this.body.snapshot?.() ?? null; } catch {}
+    }
+    return this.projectManager.evaluateWait({
+      worldKey:this._activeWorldKey(),
+      snapshot,
+      chatEvent,
+      hasPendingOwnerDirective:this._hasPendingOwnerDirective(),
+    });
+  }
+  async _handleMemoryCall(args={}) {
+    const profile=typeof args.profile==='string' && args.profile.trim()
+      ? args.profile.trim()
+      : (this.profile ?? 'local');
+    const worldKey=this._activeWorldKey(profile, args.world_key ?? null);
+    const { action }=args;
+    if (action==='knowledge_search') {
+      return searchSurvivalKnowledge({
+        query:args.query ?? '',
+        category:args.category ?? null,
+        tags:args.tags ?? null,
+        limit:args.limit ?? 5,
+      });
+    }
+    await this.memoryStore.load({ worldKey, profile });
+    const liveDim=this._safeBodyDimension();
+    if (action==='world_get') {
+      if (this.state===C.READY) this._syncLiveContainersToMemory(worldKey);
+      return this.memoryStore.worldGet({ worldKey, dimension:args.dimension ?? liveDim });
+    }
+    if (action==='recall') {
+      if (this.state===C.READY) this._syncLiveContainersToMemory(worldKey);
+      return this.memoryStore.recall({
+        worldKey,
+        profile,
+        scope:args.scope ?? 'all',
+        query:args.query ?? '',
+        kind:args.kind ?? null,
+        dimension:args.dimension ?? null,
+        limit:args.limit ?? 20,
+      });
+    }
+    if (action==='remember') {
+      return this.memoryStore.remember({
+        worldKey,
+        profile,
+        scope:args.scope ?? 'character',
+        id:args.id ?? args.key ?? null,
+        kind:args.kind ?? 'note',
+        text:args.text,
+        tags:args.tags ?? [],
+        dimension:args.dimension ?? liveDim,
+        pos:args.pos ?? null,
+        meta:args.meta ?? null,
+      });
+    }
+    if (action==='forget') {
+      return this.memoryStore.forget({
+        worldKey,
+        profile,
+        id:args.id ?? args.key,
+        scope:args.scope ?? 'all',
+      });
+    }
+    if (action==='mark_landmark') {
+      const res=this.memoryStore.markLandmark({
+        worldKey,
+        id:args.id ?? args.key,
+        label:args.label,
+        kind:args.kind ?? 'landmark',
+        pos:args.pos,
+        dimension:args.dimension ?? liveDim ?? 'overworld',
+        meta:args.meta ?? null,
+      });
+      if (this.profile && (args.kind==='home' || args.id==='home' || args.key==='home')) {
+        this._syncProfileAnchorsAndPolicy(this.profile);
+      }
+      return res;
+    }
+    if (action==='project_set') {
+      return this.projectManager.setProject({
+        worldKey,
+        intent:args.intent ?? '',
+        reason:args.reason ?? '',
+        milestones:args.milestones,
+        clear:args.clear===true,
+      });
+    }
+    if (action==='project_status') {
+      const snapshot=this.state===C.READY ? (()=>{ try { return this.body.snapshot?.(); } catch { return null; } })() : null;
+      return this.projectManager.getStatus({ worldKey, snapshot });
+    }
+    if (action==='set_wait') {
+      const snapshot=this.state===C.READY ? (()=>{ try { return this.body.snapshot?.(); } catch { return null; } })() : null;
+      const updated=this.projectManager.setWait({
+        worldKey,
+        wait:args.wait ?? null,
+        clear:args.clear===true,
+        snapshot,
+      });
+      this._checkProjectWait();
+      return updated;
+    }
+    if (action==='commitments') {
+      const op=args.op ?? 'list';
+      if (op==='list') {
+        return { worldKey, commitments:this.memoryStore.listCommitments(worldKey,{ player:args.player ?? null }) };
+      }
+      if (op==='add') {
+        return this.memoryStore.addCommitment(worldKey,{
+          id:args.id ?? null,
+          player:args.player,
+          role:args.role ?? 'owner',
+          kind:args.kind ?? 'deliver',
+          item:args.item ?? null,
+          count:args.count ?? 1,
+          note:args.text ?? args.reason ?? '',
+          targetPos:args.pos ?? null,
+        });
+      }
+      if (op==='fulfill') {
+        return this.memoryStore.fulfillCommitment(worldKey,args.id,args.evidence);
+      }
+      if (op==='cancel') {
+        return this.memoryStore.cancelCommitment(worldKey,args.id,args.reason ?? 'cancelled');
+      }
+      bad('Unknown commitments op.');
+    }
+    bad('Unknown memory action.');
+  }
   _profileHints(meta=this._getProfileMeta(this.profile)) {
-    return { home:meta?.home ? { ...meta.home } : null,
-      ...(!meta?.home && meta?.baseAnchor && { baseAnchor:{ dimension:'overworld',...meta.baseAnchor } }),
+    const dim=this._safeBodyDimension();
+    const memHome=!meta?.home && this.profile
+      ? this.memoryStore?.getHome(this._activeWorldKey(this.profile),{ dimension:dim })
+      : null;
+    const resolvedHome=meta?.home ? { ...meta.home } : (memHome ? { x:memHome.x, y:memHome.y, z:memHome.z, ...(memHome.dimension && { dimension:memHome.dimension }) } : null);
+    return { home:resolvedHome,
+      ...(!resolvedHome && meta?.baseAnchor && { baseAnchor:{ dimension:'overworld',...meta.baseAnchor } }),
       defensiveEditAllowance:meta?.defensiveEditAllowance ?? DEFAULT_DEFENSIVE_EDIT_ALLOWANCE };
   }
   _autonomyStacks() {
@@ -1416,10 +1627,13 @@ export class DaemonCore {
     const current=()=>{ if (epoch!==this.epoch || this.disconnecting) throw new ContractError(E.EPOCH_STALE,'Login superseded.'); };
     this.setPhase(C.CONNECTING);
     this.connecting=Promise.resolve().then(async()=>{
-      current(); await this.body.connect(profile,epoch);
+      current();
+      const memoryLoad=this.memoryStore.load({ worldKey:this._activeWorldKey(profile), profile }).catch(()=>{});
+      await this.body.connect(profile,epoch);
       if (this.disconnecting || this.state===C.OFFLINE) throw new ContractError(E.EPOCH_STALE,'Login superseded.');
       this._bindBodyAutonomy(this.body);
       this._syncStopLatch(null);
+      const homeBefore=JSON.stringify(this._profileHints(this._getProfileMeta(profile)).home);
       this._syncProfileAnchorsAndPolicy(profile);
       if (epoch===this.epoch) {
         this.setPhase(C.SPAWNING);
@@ -1444,16 +1658,26 @@ export class DaemonCore {
         }
       }
       if (epoch===this.epoch && !this.disconnecting && this.state===C.SPAWNING) {
-        if (this.arbiter.dirty) {
-          await this.disconnect();
-          throw new ContractError(E.BODY_DIRTY,'Body quarantined; disconnect and establish a fresh connection.');
+        await memoryLoad;
+        if (epoch===this.epoch && !this.disconnecting && this.state===C.SPAWNING) {
+          if (JSON.stringify(this._profileHints(this._getProfileMeta(profile)).home)!==homeBefore) {
+            this._syncProfileAnchorsAndPolicy(profile);
+          }
+          if (this.arbiter.dirty) {
+            await this.disconnect();
+            throw new ContractError(E.BODY_DIRTY,'Body quarantined; disconnect and establish a fresh connection.');
+          }
+          this.setPhase(C.READY);
+          return this.status();
         }
-        this.setPhase(C.READY);
-        return this.status();
       }
       await this._waitForSpawnLifecycle();
+      await memoryLoad;
       if (this.state!==C.READY || this.disconnecting) {
         throw new ContractError(E.NOT_CONNECTED,'Connection closed before spawn completed.');
+      }
+      if (JSON.stringify(this._profileHints(this._getProfileMeta(profile)).home)!==homeBefore) {
+        this._syncProfileAnchorsAndPolicy(profile);
       }
       return this.status();
     }).catch(async err=>{
@@ -1860,6 +2084,10 @@ export class DaemonCore {
       checkpoint.unresolvedDispatch ||= classifyReceipt(result).isUnknown;
       effects=mergeEffects(effects,result.effects,checkpoint.effects,checkpoint.unresolvedDispatch ? FX.UNKNOWN : FX.CONFIRMED);
       if (verified) {
+        if (invocation?.mode==='playbook') {
+          const fp=buildStallFingerprint({ playbook:invocation.playbook, params:invocation.params });
+          this.memoryStore.clearStall({ worldKey:this._activeWorldKey(), targetKey:fp.targetKey });
+        }
         const confirmed=invocation.mode==='playbook'
           ? result.returned?.confirmedByItem ?? result.returned?.confirmed ?? result.progress?.confirmed
           : result.progress?.confirmed;
@@ -1869,11 +2097,38 @@ export class DaemonCore {
         this.ownerChat.handleMilestone({ playbook:invocation.playbook, episode:`${plan.id}:${step.id}`, phase:'verified', silent:job.stepSilent,fact });
         if (!job.yieldRequested) { advancing=true; continue; }
       }
+      let stall=result.returned?.stall ?? null;
+      if (!verified && !job.stopping && !job.yieldRequested && !stall && invocation?.mode==='playbook') {
+        const snap=this.state===C.READY ? (()=>{ try { return this.body.snapshot?.(); } catch { return null; } })() : null;
+        const fp=buildStallFingerprint({
+          playbook:invocation.playbook,
+          params:invocation.params,
+          snapshot:snap,
+          worldRev:this._safeSectionRev(),
+        });
+        const rec=this.memoryStore.recordStall({
+          worldKey:this._activeWorldKey(),
+          ...fp,
+          reason:reason ?? 'blocked',
+          threshold:3,
+        });
+        if (rec.stalled) {
+          stall={
+            fingerprint:rec.fingerprint,
+            targetKey:rec.targetKey,
+            count:rec.count,
+            underlyingReason:reason ?? 'blocked',
+            deferred:true,
+            deferredUntil:rec.deferredUntil,
+          };
+          reason='stall_deferred';
+        }
+      }
       const heldObjective=job.yieldRequested && invocation?.mode==='playbook' && checkpoint.inventoryBaseline!=null;
       const requiresRevision=!verified && (checkpoint.dispatched && !heldObjective || checkpoint.unresolvedDispatch ||
-        effects===FX.UNKNOWN || reason==='stale_reference');
+        effects===FX.UNKNOWN || reason==='stale_reference' || reason==='stall_deferred');
       if (launched && !verified && !requiresRevision) plan.retry=index;
-      job.planBlocker={ reason, requires_revision:requiresRevision };
+      job.planBlocker={ reason, requires_revision:requiresRevision, ...(stall ? { stall } : {}) };
       break;
     }
     return {
@@ -2010,6 +2265,20 @@ export class DaemonCore {
     }
     delete job.handle; delete job.lease;
     if (this.active===job) this.active=null;
+    if (!this._closed && !this.disconnecting) {
+      if (this.state===C.READY) this._syncLiveContainersToMemory();
+      const snapshot=this.state===C.READY ? (()=>{ try { return this.body.snapshot?.(); } catch { return null; } })() : null;
+      const stall=result?.returned?.stall ?? plan?.blocker?.stall ?? null;
+      this.projectManager.onJobCompleted({
+        worldKey:this._activeWorldKey(),
+        job,
+        result,
+        plan,
+        snapshot,
+        hasPendingOwnerDirective:this._hasPendingOwnerDirective(),
+        stall,
+      });
+    }
     this._pruneJobs();
     this.metrics.scheduleFlush(()=>this.metricsSnapshot({ includeDiagnosis:false }));
     return job.receipt;
@@ -2645,7 +2914,16 @@ export class DaemonCore {
       if (args.job_id!==undefined) this.metrics.recordRecoveryLookup();
       return this.status(args.job_id, args.metrics === true, args.capabilities === true, { desktopCompact: isCompact });
     }
+    if (name==='memory') {
+      const isReadMemory=['recall','world_get','project_status','knowledge_search'].includes(args.action) ||
+        (args.action==='commitments' && (!args.op || args.op==='list'));
+      if (!isReadMemory && this.controller && this.controller!==client) {
+        throw new ContractError(E.BODY_BUSY,'Another attached driver holds control.');
+      }
+      return this._handleMemoryCall(args);
+    }
     if (name==='get_events') {
+      this._checkProjectWait();
       const attention=args.wait_mode==='attention';
       this.advanceProcessedAfter(client,args.after);
       const issuedForClient=this.issuedSyncReceipts.get(client);
@@ -2671,7 +2949,8 @@ export class DaemonCore {
         if (attention) return isAttentionEvent(event);
         if (event.type==='death' || event.type==='respawn' || event.type==='dimension' || event.type==='disconnected') return true;
         if (event.type==='connection' && (event.state==='offline' || event.state==='ready')) return true;
-        if (event.type==='stop' || event.type==='owner_halt' || event.type==='vital_trapped') return true;
+        if (event.type==='stop' || event.type==='owner_halt' || event.type==='vital_trapped' ||
+            event.type==='decision_needed' || event.type==='wait_triggered') return true;
         if (event.type==='reflex') return event.tier<=AUTONOMY_TIERS.COMBAT_DEFENSE;
         return false;
       };
@@ -2919,6 +3198,7 @@ export class DaemonCore {
     await this.disconnect();
     this._wakePhaseWaiters();
     await this.runner?.close?.();
+    await this.memoryStore?.flush?.();
     await this.metrics.flushNow(()=>this.metricsSnapshot({ includeDiagnosis:false }));
     this._unbindBody();
   }

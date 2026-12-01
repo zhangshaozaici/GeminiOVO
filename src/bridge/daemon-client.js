@@ -436,7 +436,11 @@ export class DaemonClient {
 
   async _postAuthenticated(path, data, {signal, onAttachment, onEnvelope} = {}) {
     const { name, args } = data;
-    const read = path === '/metrics' || name === 'status' || name === 'get_events';
+    const isReadOnlyMemory = name === 'memory' && (
+      ['recall', 'world_get', 'project_status', 'knowledge_search'].includes(args?.action) ||
+      (args?.action === 'commitments' && (!args?.op || args.op === 'list'))
+    );
+    const read = path === '/metrics' || name === 'status' || name === 'get_events' || isReadOnlyMemory;
     const targetlessStop = name === 'stop' && args?.job_id === undefined && args?.plan_id === undefined;
     const keyId =
       path === '/call' && (name === 'say' || name === 'run_script') &&

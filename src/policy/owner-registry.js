@@ -17,60 +17,82 @@ function normalizeName(raw) {
  * Never auto-promotes the first seen player in-game (unlike legacy permissions.js).
  */
 export class OwnerRegistry {
-  constructor({ owners = [], authMode = 'offline' } = {}) {
+  constructor({ owners = [], friends = [], authMode = 'offline' } = {}) {
     this.authMode = authMode === 'microsoft' ? 'microsoft' : 'offline';
     this._owners = new Map();
+    this._friends = new Map();
     for (const entry of owners) {
       this.bindOwner(entry);
     }
+    for (const entry of friends) {
+      this.bindFriend(entry);
+    }
   }
 
-  bindOwner(entry) {
+  _bindInto(map, entry, label) {
     if (typeof entry === 'string') {
       const name = normalizeName(entry);
-      if (!name) throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Owner name must be non-empty.');
-      this._owners.set(`name:${name.toLowerCase()}`, { name, uuid: null, trustedIdentity: this.authMode === 'microsoft' });
+      if (!name) throw new ContractError(ERROR_CODES.BAD_ARGUMENT, `${label} name must be non-empty.`);
+      map.set(`name:${name.toLowerCase()}`, { name, uuid: null, trustedIdentity: this.authMode === 'microsoft' });
       return;
     }
     if (!entry || typeof entry !== 'object') {
-      throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Owner entry must be a string or object.');
+      throw new ContractError(ERROR_CODES.BAD_ARGUMENT, `${label} entry must be a string or object.`);
     }
     const name = normalizeName(entry.name);
     const uuid = normalizeUuid(entry.uuid);
     if (!name && !uuid) {
-      throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Owner entry requires name or uuid.');
+      throw new ContractError(ERROR_CODES.BAD_ARGUMENT, `${label} entry requires name or uuid.`);
     }
     const key = uuid ? `uuid:${uuid}` : `name:${name.toLowerCase()}`;
-    this._owners.set(key, {
+    map.set(key, {
       name,
       uuid,
       trustedIdentity: Boolean(uuid && this.authMode === 'microsoft'),
     });
   }
 
-  isOwner({ name = null, uuid = null } = {}) {
+  _matchesMap(map, { name = null, uuid = null } = {}) {
     const normUuid = normalizeUuid(uuid);
     const normName = normalizeName(name)?.toLowerCase() ?? null;
     if (this.authMode === 'microsoft') {
-      if (normUuid && this._owners.has(`uuid:${normUuid}`)) {
-        return true;
-      }
+      if (normUuid && map.has(`uuid:${normUuid}`)) return true;
       if (normName) {
-        const entry = this._owners.get(`name:${normName}`);
+        const entry = map.get(`name:${normName}`);
         if (entry && !entry.uuid) return true;
       }
       return false;
     }
-    // Offline servers cannot cryptographically verify player identity; match configured local owner
-    // for chat routing only, while keeping host/config actions strictly forbidden from in-game chat.
-    if (normUuid && this._owners.has(`uuid:${normUuid}`)) return true;
+    if (normUuid && map.has(`uuid:${normUuid}`)) return true;
     if (normName) {
-      if (this._owners.has(`name:${normName}`)) return true;
-      for (const entry of this._owners.values()) {
+      if (map.has(`name:${normName}`)) return true;
+      for (const entry of map.values()) {
         if (entry.name && entry.name.toLowerCase() === normName) return true;
       }
     }
     return false;
+  }
+
+  bindOwner(entry) {
+    this._bindInto(this._owners, entry, 'Owner');
+  }
+
+  bindFriend(entry) {
+    this._bindInto(this._friends, entry, 'Friend');
+  }
+
+  isOwner({ name = null, uuid = null } = {}) {
+    return this._matchesMap(this._owners, { name, uuid });
+  }
+
+  isFriend({ name = null, uuid = null } = {}) {
+    return !this.isOwner({ name, uuid }) && this._matchesMap(this._friends, { name, uuid });
+  }
+
+  getRole({ name = null, uuid = null } = {}) {
+    if (this.isOwner({ name, uuid })) return 'owner';
+    if (this._matchesMap(this._friends, { name, uuid })) return 'friend';
+    return 'stranger';
   }
 
   canMutateHostConfigFromChat() {
@@ -79,5 +101,9 @@ export class OwnerRegistry {
 
   listOwners() {
     return Array.from(this._owners.values()).map((o) => ({ ...o }));
+  }
+
+  listFriends() {
+    return Array.from(this._friends.values()).map((f) => ({ ...f }));
   }
 }

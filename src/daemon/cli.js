@@ -1,4 +1,4 @@
-import { ContractError, DEFAULT_METRICS_PATH, ensureSharedSecret, ERROR_CODES as E, LIMITS } from '../contracts/index.js';
+import { ContractError, DEFAULT_MEMORY_DIR, DEFAULT_METRICS_PATH, ensureSharedSecret, ERROR_CODES as E, LIMITS } from '../contracts/index.js';
 import { BlockWritePolicy, CommandPolicy, OwnerRegistry } from '../policy/index.js';
 import { createMineflayerDriver, MineflayerAdapter } from '../body/index.js';
 import { ChildProcessEngine, ScriptRunner } from '../runner/index.js';
@@ -43,7 +43,7 @@ try {
     if (serviceCache.has(profileName)) return serviceCache.get(profileName);
     const profile = loaded.profiles.get(profileName);
     if (!profile) throw new ContractError(E.BAD_ARGUMENT, 'Unknown configured profile: ' + profileName);
-    const owners = new OwnerRegistry({ owners:profile.owners, authMode:profile.auth });
+    const owners = new OwnerRegistry({ owners:profile.owners, friends:profile.friends ?? [], authMode:profile.auth });
     const commandPolicy = new CommandPolicy({ cheatShortcuts:profile.cheatShortcuts });
     const blockPolicy = new BlockWritePolicy({ requireAuthorizedZones:profile.writePolicy.requireAuthorizedZones });
     for (const box of profile.writePolicy.protectedRegions) blockPolicy.addProtectedRegion({ ...box, worldProfile:profile.name });
@@ -57,6 +57,7 @@ try {
 
   const initial = resolveProfileServices(defaultName);
   const metricsPath = process.env.GEMINI_OVO_METRICS_PATH ?? DEFAULT_METRICS_PATH;
+  const memoryDir = process.env.GEMINI_OVO_MEMORY_DIR ?? DEFAULT_MEMORY_DIR;
   const runner = new ScriptRunner();
   core = new DaemonCore({
     ...initial,
@@ -65,6 +66,7 @@ try {
     profileMeta:loaded.profiles,
     resolveProfileServices,
     metricsPath,
+    memoryDir,
   });
   const server = new PrivateHttpServer({ core, secret:await ensureSharedSecret(),
     host:process.env.GEMINI_OVO_DAEMON_HOST, port:Number(process.env.GEMINI_OVO_DAEMON_PORT ?? LIMITS.DEFAULT_DAEMON_PORT) });

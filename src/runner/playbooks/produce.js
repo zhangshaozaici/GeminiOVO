@@ -272,7 +272,11 @@ export async function run(params = {}, ctx = {}) {
           if (helpers.classifyReceipt(err?.details).isNotSent) return finish(err.details.reason ?? 'craft_rejected');
           throw err;
         }
-        const proof = helpers.classifyReceipt(used);
+        let proof = helpers.classifyReceipt(used);
+        if (proof.isNotSent && (used?.reason === 'no_recipe' || used?.reason === 'missing_recipe' || used?.reason === 'recipe_unavailable')) {
+          used = await mc.window({ action: 'place_recipe', item: step.item, count, useTable: step.useTable });
+          proof = helpers.classifyReceipt(used);
+        }
         if (proof.isUnknown) return finish('unconfirmed_effect', 'unknown');
         if (proof.isPartial) effects = 'partial';
         if (proof.isNotSent || (used?.status !== 'ok' && used?.status !== 'partial')) return finish(used?.reason ?? 'craft_incomplete');

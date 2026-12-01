@@ -9,6 +9,7 @@ export const DEFAULT_SECRET_PATH = join(DEFAULT_DATA_DIR, 'daemon.key');
 export const DEFAULT_PROFILES_PATH = join(DEFAULT_DATA_DIR, 'profiles.json');
 export const DEFAULT_LOG_PATH = join(DEFAULT_DATA_DIR, 'daemon.log');
 export const DEFAULT_METRICS_PATH = join(DEFAULT_DATA_DIR, 'metrics.json');
+export const DEFAULT_MEMORY_DIR = join(DEFAULT_DATA_DIR, 'memory');
 
 export function isValidSecretHex(value) {
   return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);

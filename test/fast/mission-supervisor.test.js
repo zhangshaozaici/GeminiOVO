@@ -2667,3 +2667,45 @@ test('Batch1 cleanup: MissionSupervisor skips sustain:food at food >= 18 even wh
     assert.deepEqual(calls, ['sustain:food', 'gather', 'transfer', 'gather', 'sustain:tool', 'gather']);
   }
 });
+
+test('V6 B1: MissionSupervisor defers target after 3 consecutive stalls with unchanged inventory/world', async () => {
+  const { MemoryStore } = await import('../../src/daemon/memory-store.js');
+  const memoryStore = new MemoryStore();
+  let calls = 0;
+  const sup = new MissionSupervisor({
+    getRunner: () => ({
+      async run() {
+        calls++;
+        return {
+          state: 'ok',
+          elapsed_ms: 5,
+          api_calls: 2,
+          effects: 'none',
+          stdout: '',
+          stderr: '',
+          returned: { status: 'escalate', reason: 'out_of_reach', remaining: 4 },
+          truncated: {},
+        };
+      },
+    }),
+    getBody: () => ({
+      snapshot: () => ({ health: 20, food: 20, emptySlots: 10, inventory: { stick: 2 }, dimension: 'overworld' }),
+      toolSnapshot: () => ({}),
+    }),
+    getPolicy: () => ({}),
+    getMemoryStore: () => memoryStore,
+    getWorldKey: () => 'local',
+    stallThreshold: 3,
+  });
+
+  const runOnce = () => sup.start({ playbook: 'gather', params: { item: 'iron_ore', net_gain: 4 } }, { dispatch: async () => ({}) }).done;
+  const r1 = await runOnce();
+  assert.equal(r1.returned.reason, 'out_of_reach');
+  const r2 = await runOnce();
+  assert.equal(r2.returned.reason, 'out_of_reach');
+  const r3 = await runOnce();
+  assert.equal(r3.returned.reason, 'stall_deferred');
+  assert.equal(r3.returned.stall?.count, 3);
+  assert.equal(calls, 3);
+});
+

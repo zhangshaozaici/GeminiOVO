@@ -28,6 +28,7 @@ import {
 } from '../navigation/work-geometry.js';
 import { handSlot } from '../inventory/player-slots.js';
 import { OFFHAND_SLOT } from '../inventory/capacity.js';
+import { verifyItemRef } from '../inventory/item-ref.js';
 import { occupiedByEntity } from '../placement-verifier.js';
 import {
   compilePlacementSpec,
@@ -1210,13 +1211,48 @@ export async function executeUse(driver, args = {}, ctx = {}) {
       return blocked('window_busy');
     }
 
+    let prepMutated = false;
+    if (Array.isArray(args.prep) && args.prep.length > 0 && typeof driver.executePrepSteps === 'function') {
+      const prepRes = await driver.executePrepSteps(op, args.prep);
+      prepMutated = Boolean(prepRes.mutated);
+      if (!prepRes.ok) {
+        return {
+          status: prepRes.status,
+          dispatch: prepRes.dispatch,
+          effects: prepRes.effects,
+          confirmed: false,
+          observed: emptyObserved(),
+          missingEvidence: [prepRes.reason],
+          fencedCells: [],
+          reason: prepRes.reason,
+          prepFailedStep: prepRes.prepFailedStep,
+        };
+      }
+    }
+
     const activeSlot = handWire === 1 ? OFFHAND_SLOT : handSlot(bot);
     const ledgerHeld = activeSlot != null ? driver.ledger.item(activeSlot) : null;
     const liveHeld = handWire === 1 ? bot.inventory?.slots?.[OFFHAND_SLOT] : bot.heldItem;
     const heldName = ledgerHeld?.name ?? liveHeld?.name ?? null;
     const heldItemSnapshot = resolveHeldSnapshotItem(heldName, ledgerHeld, liveHeld);
+    if (args.itemRef !== undefined) {
+      const refCheck = verifyItemRef(args.itemRef, ledgerHeld ?? liveHeld, {
+        epoch,
+        containerRev: driver.ledger.seq,
+        windowId: 0,
+        slot: activeSlot,
+        registryData: driver.data,
+      });
+      if (!refCheck.ok) {
+        return prepMutated
+          ? { status: 'blocked', dispatch: 'sent', effects: FX.PARTIAL, confirmed: false, observed: emptyObserved(), missingEvidence: [refCheck.reason], fencedCells: [], reason: refCheck.reason }
+          : blocked(refCheck.reason);
+      }
+    }
     if (args.held !== undefined && args.held !== heldName) {
-      return blocked('held_item_mismatch');
+      return prepMutated
+        ? { status: 'blocked', dispatch: 'sent', effects: FX.PARTIAL, confirmed: false, observed: emptyObserved(), missingEvidence: ['held_item_mismatch'], fencedCells: [], reason: 'held_item_mismatch' }
+        : blocked('held_item_mismatch');
     }
 
     // Release stale raised shield before non-shield actions (edible/bow/bucket/block/entity).

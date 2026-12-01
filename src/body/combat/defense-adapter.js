@@ -12,6 +12,7 @@ import { chooseMeleeWeapon } from './melee.js';
 import { resetCombatEpisodeEvidence } from './evidence.js';
 import { countAvailableArrows, isCrossbowLoaded } from './projectile-763.js';
 import { buildCombatSnapshot, CreeperFuseTracker, isRecentAttacker, targetKeyOf, UnreachableTargetCache } from './targeting.js';
+import { enchantScore, extractItemDurability } from '../inventory/item-ref.js';
 
 const kitDetails = new WeakMap();
 const episodeCaches = new WeakMap();
@@ -52,12 +53,19 @@ export function buildFullCombatKit({
   const available = [...slots.values()].filter(functional);
   const { armor: armorPoints, toughness } = computeArmorAndToughness(Object.fromEntries(
     Object.entries(armor).filter(([, item]) => usableArmor(item))));
-  const ranged = available.filter(i => i.name === 'bow' || i.name === 'crossbow');
+  const ranged = available
+    .filter(i => i.name === 'bow' || i.name === 'crossbow')
+    .sort((a, b) => enchantScore(b) - enchantScore(a));
   const arrows = countAvailableArrows(available) > 0;
   const loaded = ranged.find(i => i.name === 'crossbow' && isCrossbowLoaded(i));
   const rangedReady = loaded ?? ranged.find(i => arrows || (i.name === 'crossbow' &&
     offhand?.name === 'firework_rocket' && functional(offhand)));
-  const melee = chooseMeleeWeapon(available, { held: hand });
+  const healthyPool = available.filter(i => {
+    const dur = extractItemDurability(i, registry());
+    return !(dur?.remaining != null && dur.remaining <= 5 && enchantScore(i) > 0 &&
+      available.some(other => other !== i && other.name === i.name && (extractItemDurability(other, registry())?.remaining ?? 99) > 5));
+  });
+  const melee = chooseMeleeWeapon(healthyPool, { held: hand });
   const hasWeapon = Boolean(melee?.isWeapon || rangedReady);
   const bestWeapon = melee?.isWeapon ? melee : rangedReady ? { item: rangedReady, name: rangedReady.name, slot: rangedReady.slot ?? null } : melee;
   const activeShield = offhand?.name === 'shield' && functional(offhand);

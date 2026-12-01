@@ -509,7 +509,7 @@ export const PLAYBOOK_SPECS = deepFreeze({
     summary: 'Reach a point, home or terrain goal.',
     returns: '{ status, playbook, reached?, pos?, distance?, edits?, intent?, selected?, coveredIds?, reason? }',
     params: {
-      mode: { kind: 'enum', type: 'string', enum: ['point', 'entity', 'follow', 'return'], required: false, description: 'Travel mode.' },
+      mode: { kind: 'enum', type: 'string', enum: ['point', 'entity', 'follow', 'return', 'boat', 'swim'], required: false, description: 'Travel mode.' },
       intent: { kind: 'enum', type: 'string', enum: ['exact', 'work_face', 'dry_shore', 'escort', 'retreat_home', 'surface', 'level', 'overland'], required: false, description: 'Point, work face, dry shore, escort, return home, or a terrain goal.' },
       workOp: { kind: 'enum', type: 'string', enum: ['dig', 'use', 'place'], required: false, description: 'Interaction face to approach with intent="work_face" (default use).' },
       to: { kind: 'point', type: 'Point', required: false, description: 'Target world point.' },
@@ -520,6 +520,7 @@ export const PLAYBOOK_SPECS = deepFreeze({
       surface: { kind: 'journey', type: JOURNEY_GOAL_TYPES.surface, required: false, description: 'Optional surface goal bounds; true by default with intent="surface".' },
       level: { kind: 'journey', type: JOURNEY_GOAL_TYPES.level, required: false, description: 'Feet Y and optional horizontal neighborhood for intent="level".' },
       overland: { kind: 'journey', type: JOURNEY_GOAL_TYPES.overland, required: false, description: 'Surface destination for intent="overland".' },
+      recoverBoat: { kind: 'boolean', type: 'boolean', required: false, default: true, description: 'Recover boat on shore.' },
       entityId: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 2_147_483_647, description: 'Target entity ID.' },
       player: { kind: 'username', type: 'string', required: false, description: 'Target player username.' },
       name: { kind: 'registryName', type: 'string', required: false, description: 'Target entity registry name.' },
