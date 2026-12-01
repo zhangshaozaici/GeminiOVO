@@ -1,0 +1,741 @@
+export const META = Object.freeze({
+  id: 'produce',
+  version: 1,
+  description: 'Craft recipes (with optional table placement) or smelt items in compatible furnaces with fuel and output verification.',
+});
+
+const SMELT_INPUT_FOR_OUTPUT = Object.freeze({
+  iron_ingot: 'raw_iron',
+  gold_ingot: 'raw_gold',
+  copper_ingot: 'raw_copper',
+  netherite_scrap: 'ancient_debris',
+  glass: 'sand',
+  stone: 'cobblestone',
+  smooth_stone: 'stone',
+  deepslate: 'cobbled_deepslate',
+  charcoal: 'oak_log',
+  brick: 'clay_ball',
+  terracotta: 'clay',
+  nether_brick: 'netherrack',
+  cracked_stone_bricks: 'stone_bricks',
+  cracked_nether_bricks: 'nether_bricks',
+  cracked_deepslate_bricks: 'deepslate_bricks',
+  cracked_deepslate_tiles: 'deepslate_tiles',
+  cracked_polished_blackstone_bricks: 'polished_blackstone_bricks',
+  sponge: 'wet_sponge',
+  green_dye: 'cactus',
+  lime_dye: 'sea_pickle',
+  popped_chorus_fruit: 'chorus_fruit',
+  smooth_sandstone: 'sandstone',
+  smooth_red_sandstone: 'red_sandstone',
+  smooth_quartz: 'quartz_block',
+  smooth_basalt: 'basalt',
+  cooked_beef: 'beef',
+  cooked_porkchop: 'porkchop',
+  cooked_mutton: 'mutton',
+  cooked_chicken: 'chicken',
+  cooked_rabbit: 'rabbit',
+  cooked_cod: 'cod',
+  cooked_salmon: 'salmon',
+  baked_potato: 'potato',
+  dried_kelp: 'kelp',
+  white_glazed_terracotta: 'white_terracotta',
+  orange_glazed_terracotta: 'orange_terracotta',
+  magenta_glazed_terracotta: 'magenta_terracotta',
+  light_blue_glazed_terracotta: 'light_blue_terracotta',
+  yellow_glazed_terracotta: 'yellow_terracotta',
+  lime_glazed_terracotta: 'lime_terracotta',
+  pink_glazed_terracotta: 'pink_terracotta',
+  gray_glazed_terracotta: 'gray_terracotta',
+  light_gray_glazed_terracotta: 'light_gray_terracotta',
+  cyan_glazed_terracotta: 'cyan_terracotta',
+  purple_glazed_terracotta: 'purple_terracotta',
+  blue_glazed_terracotta: 'blue_terracotta',
+  brown_glazed_terracotta: 'brown_terracotta',
+  green_glazed_terracotta: 'green_terracotta',
+  red_glazed_terracotta: 'red_terracotta',
+  black_glazed_terracotta: 'black_terracotta',
+});
+
+const NON_SMELT_OUTPUT_JUNK = new Set([
+  'dirt', 'coarse_dirt', 'rooted_dirt', 'gravel', 'sand', 'red_sand', 'cobblestone',
+  'cobbled_deepslate', 'netherrack', 'stick', 'oak_log', 'spruce_log', 'birch_log',
+  'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log',
+  'rotten_flesh', 'bone', 'string', 'spider_eye', 'gunpowder', 'wheat_seeds',
+]);
+
+const PREFERRED_FUELS = Object.freeze([
+  'coal',
+  'charcoal',
+  'coal_block',
+  'dried_kelp_block',
+  'blaze_rod',
+  'oak_planks',
+  'spruce_planks',
+  'birch_planks',
+  'jungle_planks',
+  'acacia_planks',
+  'dark_oak_planks',
+  'mangrove_planks',
+  'cherry_planks',
+  'bamboo_planks',
+  'stick',
+]);
+
+const DO_NOT_AUTO_BURN = new Set([
+  'crafting_table', 'chest', 'trapped_chest', 'barrel', 'lectern', 'bookshelf',
+  'chiseled_bookshelf', 'jukebox', 'note_block', 'loom', 'composter',
+  'cartography_table', 'fletching_table', 'smithing_table', 'daylight_detector',
+  'bow', 'crossbow', 'fishing_rod', 'lava_bucket',
+]);
+
+function isCharcoalBurnableWood(name) {
+  if (typeof name !== 'string') return false;
+  if (name.startsWith('crimson_') || name.startsWith('warped_') || name.startsWith('stripped_crimson_') || name.startsWith('stripped_warped_')) {
+    return false;
+  }
+  return name.endsWith('_log') || name.endsWith('_wood');
+}
+
+function resolveCharcoalInput(snap) {
+  const inv = snap?.inventory ?? {};
+  for (const [name, count] of Object.entries(inv)) {
+    if (count > 0 && isCharcoalBurnableWood(name)) return name;
+  }
+  return 'oak_log';
+}
+
+function pickBestFuelFromInventory(snap, catalog, excludeItem = null) {
+  const inv = snap?.inventory ?? {};
+  for (const f of PREFERRED_FUELS) {
+    if (f !== excludeItem && (inv[f] ?? 0) > 0) return f;
+  }
+  let bestName = null;
+  let bestUnits = 0;
+  for (const [name, count] of Object.entries(inv)) {
+    if (count <= 0 || name === excludeItem || !canAutoBurn(name)) continue;
+    const units = catalog.fuelUnitsFor(name);
+    if (units > bestUnits) {
+      bestUnits = units;
+      bestName = name;
+    }
+  }
+  return bestName;
+}
+
+const canAutoBurn = (item) => !DO_NOT_AUTO_BURN.has(item) &&
+  !/_(?:sword|pickaxe|axe|hoe|shovel|bed|boat|chest_boat|raft)$/.test(item);
+
+// Look at real stock, not just one preferred wood or ore name. A smelt step
+// reserves both the feedstock and the fuel before we spend either.
+function smeltDependencies(output, count, bag, catalog) {
+  const direct = Object.hasOwn(SMELT_INPUT_FOR_OUTPUT, output) ? SMELT_INPUT_FOR_OUTPUT[output] : null;
+  if (!direct) return [];
+  const carried = Object.keys(bag);
+  const inputs = [...new Set([...carried.filter((i) => catalog.expectedSmeltOutputFor(i) === output ||
+    (output === 'charcoal' && isCharcoalBurnableWood(i))), direct])];
+  const woods = carried.filter(isCharcoalBurnableWood).map((i) => i.replace(/^stripped_/, '').replace(/_(log|wood)$/, '_planks'));
+  const fuels = [pickBestFuelFromInventory({ inventory: bag }, catalog), ...carried.filter(canAutoBurn), ...woods].filter(Boolean);
+  return inputs.flatMap((input) => [...new Set(fuels)].flatMap((fuel) => {
+    const units = catalog.fuelUnitsFor(fuel);
+    if (!units) return [];
+    const fuelCount = Math.ceil(count / units);
+    return [{ smelt: { input, fuel }, ingredients: { [input]: count, [fuel]: fuelCount + (input === fuel ? count : 0) } }];
+  }));
+}
+
+export async function run(params = {}, ctx = {}) {
+  const { mc, helpers, budget } = ctx;
+  const fail = (opts = {}) => helpers.failReceipt({ playbook: 'produce', ...opts });
+  const rawMethod = params.method ?? (params.input || params.fuel || params.fuelItem || params.furnacePos ? 'smelt' : 'auto');
+  let snap = await mc.observe({ what: 'state' });
+  let method = rawMethod;
+  let initialRecipesRes = null;
+  let initialRecipesUseTable = null;
+  if (method === 'auto') {
+    if (params.input || params.station) method = 'smelt';
+    else if (params.item) {
+      initialRecipesUseTable = params.useTable ?? true;
+      initialRecipesRes = await mc.find({ kind: 'recipes', name: params.item, useTable: initialRecipesUseTable, limit: 4 });
+      if ((initialRecipesRes?.recipes?.length ?? 0) > 0) method = 'craft';
+      else if (Object.hasOwn(SMELT_INPUT_FOR_OUTPUT, params.item)) method = 'smelt';
+      else method = 'craft';
+    } else {
+      method = 'craft';
+    }
+  }
+
+  if (method === 'craft') {
+    const item = params.item;
+    if (!item) {
+      return fail({ reason: 'missing_item', decision: ['specify_item_to_craft'], snap });
+    }
+    const requestedCount = Math.max(1, params.count ?? 1);
+    const maxCraftBatch = Math.max(1, Math.min(64, params.maxCraftBatch ?? 64));
+    const useTable = params.useTable ?? true;
+    const before = helpers.countItem(snap, item);
+    let tablePos = params.stationPos ?? params.pos ?? null;
+    let movedToTable = false, initialMovePartial = false;
+
+    if (useTable && tablePos && helpers.dist3(snap.pos, tablePos) > 3.8) {
+      const mv = await helpers.moveSafeOrThroughDoor(tablePos, { near: tablePos, range: 3.5, snap });
+      if (helpers.classifyReceipt(mv).isUnknown) return fail({ ...helpers.mutationFailure(mv), remaining: requestedCount, snap });
+      if (!mv.reached) return fail({ reason: mv.reason ?? 'no_path', remaining: requestedCount, snap });
+      movedToTable = true;
+      initialMovePartial = helpers.classifyReceipt(mv).isPartial;
+      if (mv?.pos) snap = { ...snap, pos: mv.pos };
+      else snap = await mc.observe({ what: 'state' });
+    }
+
+    const recipesRes = initialRecipesRes && !movedToTable && initialRecipesUseTable === useTable
+      ? initialRecipesRes
+      : await mc.find({ kind: 'recipes', name: item, useTable, limit: 4 });
+    const recipe = recipesRes?.recipes?.[0];
+    const enough = recipe && Object.entries(recipe.ingredients ?? {}).every(([ing, units]) =>
+      helpers.countItem(snap, ing) >= units * Math.ceil(requestedCount / (recipe.yield || 1)));
+    let gained = 0, effects = 'confirmed';
+    const finish = (reason = null, certainty = effects) => ({
+      status: reason ? (reason === 'budget_slice' ? 'checkpoint' : 'escalate') : 'ok', playbook: 'produce',
+      item, methodUsed: 'craft', produced: gained, confirmed: gained, confirmedByItem: gained ? { [item]: gained } : {},
+      remaining: Math.max(0, requestedCount - gained), ...(tablePos && { stationPos: tablePos }),
+      effects: certainty, ...(reason && { reason }),
+    });
+    if (useTable && !tablePos && (recipe?.requiresTable || (!enough && params.autoDependencies !== false))) {
+      const tables = await mc.find({ kind: 'blocks', name: 'crafting_table', radius: params.radius ?? 12, limit: 1 });
+      tablePos = tables[0]?.pos ?? null;
+      if (tablePos && helpers.dist3(snap.pos, tablePos) > 3.8) {
+        const mv = await helpers.moveSafeOrThroughDoor(tablePos, { near: tablePos, range: 3.5, snap });
+        if (helpers.classifyReceipt(mv).isUnknown) return finish('unconfirmed_effect', 'unknown');
+        if (helpers.classifyReceipt(mv).isPartial) effects = 'partial';
+        if (!mv.reached) return finish(mv.reason ?? 'no_path');
+        snap = await mc.observe({ what: 'state' });
+      }
+    }
+    if (recipe && params.autoDependencies === false && !enough) return finish('missing_ingredients');
+    const planOptions = {
+      recipe, table: useTable && Boolean(tablePos), allowTable: useTable, placeTable: params.autoPlaceTable !== false,
+      maxSteps: params.maxDependencySteps ?? 16, maxBatch: maxCraftBatch,
+      smelting: (name, count, stock) => name === item ? [] : smeltDependencies(name, count, stock, helpers.catalog),
+    };
+    let steps = enough
+      ? [{ item, count: Math.ceil(requestedCount / (recipe.yield || 1)), yield: recipe.yield || 1, useTable: recipe.requiresTable ?? useTable }]
+      : params.autoDependencies === false ? null : helpers.makeCraftPlan(item, requestedCount, snap.inventory, {
+          ...planOptions, hasFurnace: () => true,
+        });
+    if (steps?.steps?.some((step) => step.smelt)) {
+      const stations = await mc.find({ kind: 'blocks', names: ['furnace', 'smoker', 'blast_furnace'], radius: params.radius ?? 16, limit: 6 });
+      steps = helpers.makeCraftPlan(item, requestedCount, snap.inventory, {
+        ...planOptions, placeFurnace: params.autoPlaceFurnace !== false,
+        hasFurnace: (input) => stations.some((f) => helpers.catalog.compatibleFurnacesFor(input).includes(f.block)),
+      });
+    }
+    const plan = Array.isArray(steps) ? steps : steps?.steps;
+    if (!plan) return finish(steps?.reason ?? 'no_craftable_recipe');
+    if (movedToTable) effects = initialMovePartial ? 'partial' : effects;
+    if (plan.length > 1 || requestedCount > maxCraftBatch * (recipe?.yield ?? 1)) {
+      await helpers.narrate(ctx, 'produce', `开工啦，先把${helpers.formatItemZh(item)}的材料理一理。`, { silent: params.silent });
+    }
+    let intermediate = 0;
+    let smeltStation = null;
+    for (const step of plan) {
+      if (budget?.nearLimit?.(4, 6)) return finish('budget_slice');
+      if (step.place) {
+        const placed = await helpers.placeStation(step.place, snap);
+        if (!placed.ok) return finish(placed.reason, placed.effects ?? effects);
+        if (step.place === 'crafting_table') tablePos = placed.pos;
+        else smeltStation = placed.pos;
+        snap = placed.snap;
+        continue;
+      }
+      if (step.smelt) {
+        const smelt = await run({ method: 'smelt', item: step.item, input: step.smelt.input, fuelItem: step.smelt.fuel, count: step.count,
+          ...(smeltStation && { stationPos: smeltStation }), autoPlaceFurnace: false, useTable,
+          ...(params.maxPolls && { maxPolls: params.maxPolls }), ...(params.pollMs && { pollMs: params.pollMs }), silent: true }, ctx);
+        if (helpers.classifyReceipt(smelt).isUnknown) return finish(smelt.reason ?? 'unconfirmed_effect', 'unknown');
+        if (helpers.classifyReceipt(smelt).isPartial) effects = 'partial';
+        if (smelt.status !== 'ok') return finish(smelt.reason ?? 'smelt_dependency_incomplete');
+        snap = await mc.observe({ what: 'state' });
+        intermediate++;
+        continue;
+      }
+      const perCraft = step.yield ?? 1;
+      const batchTarget = step.item === item ? Math.min(step.count * perCraft, requestedCount - gained) : step.count * perCraft;
+      for (let completed = 0; completed < batchTarget;) {
+        if (budget?.nearLimit?.(4, 6)) return finish('budget_slice');
+        const prior = helpers.countItem(snap, step.item);
+        const count = Math.min(maxCraftBatch, Math.ceil((batchTarget - completed) / perCraft));
+        let used;
+        try {
+          used = await mc.window({ action: 'craft', item: step.item, count, useTable: step.useTable });
+        } catch (err) {
+          if (helpers.classifyReceipt(err?.details).isUnknown) return finish('unconfirmed_effect', 'unknown');
+          if (helpers.classifyReceipt(err?.details).isNotSent) return finish(err.details.reason ?? 'craft_rejected');
+          throw err;
+        }
+        const proof = helpers.classifyReceipt(used);
+        if (proof.isUnknown) return finish('unconfirmed_effect', 'unknown');
+        if (proof.isPartial) effects = 'partial';
+        if (proof.isNotSent || (used?.status !== 'ok' && used?.status !== 'partial')) return finish(used?.reason ?? 'craft_incomplete');
+        snap = await mc.observe({ what: 'state' });
+        const gain = helpers.countItem(snap, step.item) - prior;
+        if (gain <= 0) return finish(used.reason ?? 'craft_incomplete');
+        completed += gain;
+        if (step.item === item) gained = Math.max(0, helpers.countItem(snap, item) - before);
+        else intermediate++;
+      }
+    }
+    if (gained < requestedCount) return finish('craft_incomplete');
+    return { ...finish(), ...(intermediate && { dependencySteps: intermediate }) };
+  }
+
+  // Smelting mode (method === 'smelt')
+  const outputItem = params.output ?? params.item ?? null;
+  const inputItem = params.input ?? (
+    params.item === 'charcoal'
+      ? resolveCharcoalInput(snap)
+      : (params.item ? (SMELT_INPUT_FOR_OUTPUT[params.item] ?? params.item) : null)
+  );
+  const targetCount = Math.max(1, params.count ?? 1);
+  const explicitFuel = params.fuelItem ?? params.fuel ?? null;
+  const preferredFuel = explicitFuel ?? pickBestFuelFromInventory(snap, helpers.catalog, inputItem);
+
+  if (!inputItem) {
+    return fail({ reason: 'missing_smelt_input', decision: ['specify_input_item'], snap });
+  }
+
+  const catalog = helpers.catalog;
+  const expectedOutputItem = outputItem ?? (
+    typeof catalog.expectedSmeltOutputFor === 'function'
+      ? catalog.expectedSmeltOutputFor(inputItem)
+      : null
+  );
+  const vanillaOutput = catalog.expectedSmeltOutputFor(inputItem);
+  if (outputItem && vanillaOutput && outputItem !== vanillaOutput) {
+    return fail({ reason: 'smelt_output_mismatch', confirmed: 0, remaining: targetCount, snap });
+  }
+  const knownSmeltOutputs = catalog.KNOWN_SMELT_OUTPUTS;
+  const inputCategory = catalog.smeltCategoryFor(inputItem || outputItem);
+  const isExpectedOutputItem = (name) => {
+    if (typeof name !== 'string' || !name) return false;
+    if (expectedOutputItem) return name === expectedOutputItem;
+    if (name === inputItem || NON_SMELT_OUTPUT_JUNK.has(name)) return false;
+    if (knownSmeltOutputs && typeof knownSmeltOutputs.has === 'function' && knownSmeltOutputs.has(name)) {
+      return false;
+    }
+    if (inputCategory === 'ore' || inputCategory === 'food') {
+      return catalog.smeltCategoryFor(name) === inputCategory;
+    }
+    return true;
+  };
+
+  const allowedStations = catalog.compatibleFurnacesFor(inputItem || outputItem);
+  const compatibleStations = params.station ? allowedStations.filter((name) => name === params.station) : allowedStations;
+  if (compatibleStations.length === 0) return fail({ reason: 'incompatible_furnace', confirmed: 0, remaining: targetCount, snap });
+  const observeBlocksMap = async (positions) => {
+    if (typeof mc.observe !== 'function' || positions.length === 0) return null;
+    const obs = await mc.observe({ what: 'blocks', positions }).catch(() => null);
+    return new Map(
+      (Array.isArray(obs?.blocks) ? obs.blocks : [])
+        .filter((b) => b?.pos)
+        .map((b) => [helpers.cellKey(b.pos.x, b.pos.y, b.pos.z), b])
+    );
+  };
+  const classifyBelowBlock = (rec) => (
+    rec?.state === 'known'
+      ? (rec.block === 'hopper' ? 'hopper' : 'ok')
+      : 'uncertain'
+  );
+
+  let furnacePos = params.stationPos ?? params.furnacePos ?? params.pos ?? null;
+  let hopperBlockedAll = false;
+  let uncertainBelowAll = false;
+  if (!furnacePos) {
+    const furnaces = await mc.find({
+      kind: 'blocks',
+      names: [...compatibleStations],
+      radius: params.radius ?? 16,
+      limit: 6,
+    });
+    const compatible = (Array.isArray(furnaces) ? furnaces : []).filter(
+      (f) => !f.block || compatibleStations.includes(f.block)
+    );
+    if (furnaces.length > 0 && compatible.length === 0) {
+      return fail({ reason: 'incompatible_furnace', remaining: targetCount, decision: [`find_or_place_${compatibleStations[0]}`], snap });
+    }
+    let filtered = compatible;
+    if (compatible.length > 0) {
+      const seenBelow = new Set();
+      const belowPositions = [];
+      for (const cand of compatible) {
+        if (!cand?.pos) continue;
+        const fp = helpers.floorPos(cand.pos);
+        const bp = { x: fp.x, y: fp.y - 1, z: fp.z };
+        if (snap?.pos && helpers.dist3(snap.pos, bp) > 48) continue;
+        const bk = helpers.cellKey(bp.x, bp.y, bp.z);
+        if (!seenBelow.has(bk)) { seenBelow.add(bk); belowPositions.push(bp); }
+      }
+      const belowMap = await observeBlocksMap(belowPositions);
+      if (!belowMap) {
+        uncertainBelowAll = true;
+        filtered = [];
+      } else {
+        filtered = compatible.filter((cand) => {
+          if (!cand?.pos) return false;
+          const fp = helpers.floorPos(cand.pos);
+          const status = classifyBelowBlock(belowMap.get(helpers.cellKey(fp.x, fp.y - 1, fp.z)));
+          if (status === 'hopper') { hopperBlockedAll = true; return false; }
+          if (status !== 'ok') { uncertainBelowAll = true; return false; }
+          return true;
+        });
+        if (filtered.length > 0) { hopperBlockedAll = false; uncertainBelowAll = false; }
+      }
+    }
+    furnacePos = filtered[0]?.pos ?? null;
+    if (!furnacePos && !hopperBlockedAll && !uncertainBelowAll && params.autoPlaceFurnace !== false &&
+        helpers.countItem(snap, inputItem) > 0 && preferredFuel) {
+      const station = compatibleStations.find((name) => helpers.countItem(snap, name) > 0) ?? compatibleStations[0];
+      if (helpers.countItem(snap, station) === 0 && params.autoDependencies !== false &&
+          (station !== 'furnace' || helpers.countItem(snap, ['cobblestone', 'cobbled_deepslate', 'blackstone']) >= 8)) {
+        const crafted = await run({ method: 'craft', item: station, count: 1, autoPlaceTable: params.autoPlaceTable,
+          useTable: params.useTable, maxDependencySteps: params.maxDependencySteps, silent: true }, ctx);
+        if (helpers.classifyReceipt(crafted).isUnknown) return fail({ ...helpers.mutationFailure(crafted), confirmed: 0, remaining: targetCount, snap });
+        if (crafted.status === 'ok') snap = await mc.observe({ what: 'state' });
+      }
+      if (helpers.countItem(snap, station) > 0) {
+        const placed = await helpers.placeStation(station, snap);
+        if (!placed.ok) return fail({ reason: placed.reason, remaining: targetCount, snap });
+        furnacePos = placed.pos;
+        snap = placed.snap;
+      }
+    }
+  } else {
+    const fp = helpers.floorPos(furnacePos);
+    const belowPos = { x: fp.x, y: fp.y - 1, z: fp.z };
+    const obsMap = await observeBlocksMap([fp, belowPos]);
+    const knownStation = obsMap?.get(helpers.cellKey(fp.x, fp.y, fp.z));
+    if (knownStation?.state === 'known' && !compatibleStations.includes(knownStation.block)) {
+      const isOtherFurnace = ['furnace', 'blast_furnace', 'smoker'].includes(knownStation.block);
+      return fail({
+        reason: isOtherFurnace ? 'incompatible_furnace' : 'invalid_station',
+        remaining: targetCount,
+        decision: [`find_or_place_${compatibleStations[0]}`],
+        snap,
+      });
+    }
+    const belowStatus = classifyBelowBlock(obsMap?.get(helpers.cellKey(belowPos.x, belowPos.y, belowPos.z)));
+    if (belowStatus !== 'ok') {
+      const reason = belowStatus === 'hopper' ? 'hopper_attached_furnace' : 'furnace_below_uncertain';
+      return fail({
+        reason,
+        remaining: targetCount,
+        decision: ['choose_unhoppered_furnace', belowStatus === 'hopper' ? 'remove_hopper_below_furnace' : 'inspect_below_furnace'],
+        snap,
+      });
+    }
+  }
+
+  if (!furnacePos) {
+    const noValidReason = hopperBlockedAll && !uncertainBelowAll
+      ? 'hopper_attached_furnace'
+      : uncertainBelowAll
+        ? 'furnace_below_uncertain'
+        : 'no_furnace_found';
+    return fail({
+      reason: noValidReason,
+      decision: noValidReason === 'no_furnace_found' ? ['place_furnace_or_provide_pos'] : ['choose_unhoppered_furnace', 'remove_hopper_below_furnace'],
+      snap,
+    });
+  }
+
+  let collected = 0;
+  let unconfirmed = false, effects = 'confirmed';
+  let windowMismatch = false;
+  let earlyFailReason = null;
+  let collectedItem = null;
+  const smeltFields = () => ({
+    item: expectedOutputItem ?? collectedItem, produced: collected, methodUsed: 'smelt', stationPos: furnacePos,
+    ...(collectedItem && { confirmedByItem: { [collectedItem]: collected } }),
+  });
+
+  const winRes = await helpers.withContainerWindow(
+    furnacePos,
+    {
+      acceptFamilies: compatibleStations,
+      snap,
+      maxDist: 3.8,
+      approachRange: 3,
+      route: 'safe',
+    },
+    async (initialWin, { fenceArgs, winId: fenceWinId, winGen: fenceWinGen }) => {
+      let win = initialWin;
+      const invStart = win.inventoryStart ?? 3;
+      
+      const slotMap = new Map((win.containerSlots ?? []).map((s) => [s.slot, s]));
+
+      let belowVerified = false;
+      const verifyBelowSafe = async () => {
+        if (belowVerified) return true;
+        const fp = helpers.floorPos(furnacePos);
+        const bp = { x: fp.x, y: fp.y - 1, z: fp.z };
+        const obsMap = await observeBlocksMap([bp]);
+        const status = classifyBelowBlock(obsMap?.get(helpers.cellKey(bp.x, bp.y, bp.z)));
+        if (status !== 'ok') {
+          earlyFailReason = status === 'hopper' ? 'hopper_attached_furnace' : 'furnace_below_uncertain';
+          return false;
+        }
+        belowVerified = true;
+        return true;
+      };
+
+      // Load input into slot 0 if needed.
+      const existingInput = slotMap.get(0);
+      const existingOutput = slotMap.get(2);
+      const alreadyReadyOut = existingOutput && isExpectedOutputItem(existingOutput.name) ? (existingOutput.count ?? 0) : 0;
+      const inputMatchesExisting = existingInput && (
+        existingInput.name === inputItem ||
+        (expectedOutputItem === 'charcoal' && isCharcoalBurnableWood(existingInput.name))
+      );
+      const haveInInput = inputMatchesExisting ? existingInput.count : 0;
+      const needInput = Math.max(0, Math.min(targetCount - haveInInput - alreadyReadyOut, 64 - haveInInput));
+      if (needInput && existingInput && !inputMatchesExisting) earlyFailReason = 'furnace_input_occupied';
+      if (needInput > 0 && !earlyFailReason) {
+        const pInput = (win.playerSlots ?? []).find((s) =>
+          s && s.slot >= 9 && s.slot <= 44 && s.count > 0 && (
+            s.name === inputItem || (expectedOutputItem === 'charcoal' && isCharcoalBurnableWood(s.name))
+          )
+        );
+        if (!pInput) {
+          earlyFailReason = `missing_${inputItem}`;
+        } else if (await verifyBelowSafe()) {
+          const mv = await mc.window({
+            action: 'move',
+            from: helpers.playerWindowSlot(pInput, invStart),
+            to: 0,
+            count: Math.min(needInput, pInput.count),
+            ...fenceArgs,
+          });
+          const proof = helpers.classifyReceipt(mv);
+          if (proof.isPartial) effects = 'partial';
+          if (proof.isUnknown) {
+            unconfirmed = true;
+          } else if (helpers.extractWindowMovedCount(mv, helpers.playerWindowSlot(pInput, invStart), pInput.count, 0, {
+            invStart, direction: 'to_container', sourceItem: pInput,
+          }) <= 0 && !helpers.confirmedOk(mv)) {
+            earlyFailReason = mv?.reason ?? 'input_load_failed';
+          }
+        }
+      }
+
+      // Load fuel into slot 1 using exact fuelUnitsFor(fuelItem), accounting for active burn & existing slot 1 fuel.
+      const burnRemaining = Number(win.properties?.['0'] ?? 0);
+      const existingFuelSlot = slotMap.get(1);
+      const cookTicks = Number(win.properties?.['3']) || (['smoker', 'blast_furnace'].includes(win.type) ? 100 : 200);
+      const existingFuelUnits = (burnRemaining > 0 ? burnRemaining / cookTicks : 0) +
+        (existingFuelSlot ? existingFuelSlot.count * Math.max(0.25, helpers.catalog.fuelUnitsFor(existingFuelSlot.name) || 1) : 0);
+      const smeltsStillNeeded = Math.max(0, targetCount - alreadyReadyOut);
+
+      if (!unconfirmed && !earlyFailReason && smeltsStillNeeded > 0 && existingFuelUnits < smeltsStillNeeded) {
+        const playerSlots = (win.playerSlots ?? []).filter((s) => s && s.slot >= 9 && s.slot <= 44 && s.count > 0);
+        const loadFuel = existingFuelSlot?.name ?? preferredFuel;
+        let pFuel = loadFuel ? playerSlots.find((s) => s.name === loadFuel) : null;
+        if (!pFuel && !explicitFuel && !existingFuelSlot) {
+          pFuel = playerSlots.find(
+            (s) => s.name !== inputItem && canAutoBurn(s.name) && helpers.catalog.fuelUnitsFor(s.name) > 0
+          ) ?? null;
+        }
+        if (!pFuel) {
+          if (burnRemaining <= 0 && !existingFuelSlot) {
+            earlyFailReason = 'no_fuel';
+          }
+        } else if (await verifyBelowSafe()) {
+          const unitsPerFuel = Math.max(0.25, helpers.catalog.fuelUnitsFor(pFuel.name) || 1);
+          const deficitSmelts = Math.max(0, smeltsStillNeeded - existingFuelUnits);
+          const wantFuel = Math.min(pFuel.count, Math.max(1, Math.ceil(deficitSmelts / unitsPerFuel)));
+          const mv = await mc.window({
+            action: 'move',
+            from: helpers.playerWindowSlot(pFuel, invStart),
+            to: 1,
+            count: wantFuel,
+            ...fenceArgs,
+          });
+          const proof = helpers.classifyReceipt(mv);
+          if (proof.isPartial) effects = 'partial';
+          if (proof.isUnknown) {
+            unconfirmed = true;
+          } else if (helpers.extractWindowMovedCount(mv, helpers.playerWindowSlot(pFuel, invStart), pFuel.count, 1, {
+            invStart, direction: 'to_container', sourceItem: pFuel,
+          }) <= 0 && !helpers.confirmedOk(mv)) {
+            if (burnRemaining <= 0 && !existingFuelSlot) {
+              earlyFailReason = mv?.reason ?? 'no_fuel';
+            }
+          }
+        }
+      }
+
+      // Adaptive polling bounded by budget.remainingWallMs() (while respecting explicit params.maxPolls).
+      const pollMs = params.pollMs ?? 2500;
+      let maxPolls;
+      if (params.maxPolls !== undefined) {
+        maxPolls = Math.max(1, params.maxPolls);
+      } else {
+        const remWall = typeof budget?.remainingWallMs === 'function' ? budget.remainingWallMs() : Infinity;
+        const safeWallMs = Number.isFinite(remWall) ? Math.max(10_000, remWall - 10_000) : Math.max(60_000, targetCount * 12_000);
+        const targetWindowMs = Math.min(safeWallMs, Math.max(15_000, targetCount * 12_000));
+        maxPolls = Math.max(4, Math.min(240, Math.ceil(targetWindowMs / Math.max(250, pollMs)) + 2));
+      }
+
+      let idleNoFuelPolls = 0;
+      for (let poll = 0; !unconfirmed && (!earlyFailReason || (poll === 0 && alreadyReadyOut > 0)) && poll < maxPolls; poll++) {
+        if (budget?.nearLimit?.(4, 6)) break;
+        const wallLeft = typeof budget?.remainingWallMs === 'function' ? budget.remainingWallMs() : Infinity;
+        if (poll > 0 && Number.isFinite(wallLeft) && wallLeft <= 5_000) break;
+
+        win = await mc.observe({ what: 'window' });
+        const pollWinId = win?.id ?? null;
+        const pollWinGen = win?.windowGeneration ?? win?.generation ?? null;
+        if (
+          !win ||
+          (fenceWinId !== null && pollWinId !== fenceWinId) ||
+          (fenceWinGen !== null && pollWinGen !== fenceWinGen)
+        ) {
+          windowMismatch = true;
+          break;
+        }
+
+        const cSlots = win.containerSlots ?? [];
+        const inSlot = cSlots.find((s) => s.slot === 0);
+        const fuelSlot = cSlots.find((s) => s.slot === 1);
+        const outSlot = cSlots.find((s) => s.slot === 2);
+        const liveBurn = Number(win.properties?.['0'] ?? 0);
+        const isLastPoll = Boolean(earlyFailReason) || poll + 1 === maxPolls;
+        const furnaceIdleOut = liveBurn <= 0 && !fuelSlot && (!inSlot || idleNoFuelPolls >= 1);
+        const remainingNeeded = Math.max(0, targetCount - collected);
+
+        if (remainingNeeded > 0 && outSlot && isExpectedOutputItem(outSlot.name) && (!collectedItem || collectedItem === outSlot.name)) {
+          if (outSlot.count >= remainingNeeded || isLastPoll || furnaceIdleOut) {
+            // MC 1.20.1 furnace output slot 2 is craftingResultSlot (atomic take-only; cannot split via partial move).
+            const expectedMoved = outSlot.count;
+            const ext = await mc.window({
+              action: 'quickMove',
+              slot: 2,
+              ...fenceArgs,
+            });
+
+            const proof = helpers.classifyReceipt(ext);
+            if (proof.isPartial) effects = 'partial';
+            if (proof.isUnknown) {
+              unconfirmed = true;
+              break;
+            }
+            if (!proof.isNotSent && (ext?.status === 'ok' || ext?.status === 'partial')) {
+              let moved = 0;
+              if (Array.isArray(ext.changedSlots)) {
+                const slot2Diff = ext.changedSlots.find((s) => s && s.slot === 2);
+                if (slot2Diff) {
+                  if (slot2Diff.before !== undefined || slot2Diff.after !== undefined) {
+                    const beforeCount = Number.isFinite(slot2Diff.before?.count) ? slot2Diff.before.count : outSlot.count;
+                    const afterCount = Number.isFinite(slot2Diff.after?.count) ? slot2Diff.after.count : 0;
+                    moved = Math.max(0, beforeCount - afterCount);
+                  } else if (Number.isFinite(slot2Diff.countDelta)) {
+                    moved = Math.max(0, -slot2Diff.countDelta);
+                  }
+                }
+              } else if (Number.isFinite(ext.count ?? ext.transferred)) {
+                moved = Math.max(0, ext.count ?? ext.transferred);
+              } else {
+                const afterWin = await mc.observe({ what: 'window' });
+                const afterId = afterWin?.id ?? null;
+                const afterGen = afterWin?.windowGeneration ?? afterWin?.generation ?? null;
+                if (
+                  !afterWin ||
+                  (fenceWinId !== null && afterId !== fenceWinId) ||
+                  (fenceWinGen !== null && afterGen !== fenceWinGen)
+                ) {
+                  windowMismatch = true;
+                  break;
+                }
+                const afterOut = (afterWin.containerSlots ?? []).find((s) => s.slot === 2);
+                const remainingInSlot = afterOut && isExpectedOutputItem(afterOut.name) ? (afterOut.count ?? 0) : 0;
+                moved = Math.max(0, outSlot.count - remainingInSlot);
+              }
+              if (moved > 0) {
+                collected += moved;
+                collectedItem = outSlot.name;
+              }
+              if (collected >= targetCount || moved < expectedMoved || furnaceIdleOut) break;
+            } else if (ext?.reason === 'inventory_full') {
+              earlyFailReason = 'inventory_full';
+              break;
+            }
+          }
+        } else if (liveBurn <= 0 && !fuelSlot) {
+          idleNoFuelPolls++;
+          if (idleNoFuelPolls >= 2) {
+            earlyFailReason = 'no_fuel';
+            break;
+          }
+        }
+
+        if (!isLastPoll) {
+          let delayMs = pollMs;
+          if (params.pollMs === undefined || params.pollMs >= 250) {
+            const cookProgress = Number(win.properties?.['2'] ?? win.properties?.cookProgress ?? 0);
+            const cookTotal = Number(win.properties?.['3'] ?? win.properties?.cookTotal ?? 0) || (win.type === 'blast_furnace' || win.type === 'smoker' ? 100 : 200);
+            const outCount = outSlot && isExpectedOutputItem(outSlot.name) ? (outSlot.count ?? 0) : 0;
+            const itemsLeft = Math.max(1, remainingNeeded - outCount);
+            const ticksToNext = Math.max(1, cookTotal - cookProgress);
+            const ticksLeft = cookProgress > 0 || itemsLeft === 1
+              ? ticksToNext + Math.max(0, itemsLeft - 1) * cookTotal
+              : 0;
+            if (ticksLeft > 0) {
+              let estMs = ticksLeft * 50 + 100;
+              if (liveBurn > 0 && !fuelSlot) estMs = Math.min(estMs, liveBurn * 50 + 100);
+              delayMs = Math.max(250, Math.min(params.pollMs !== undefined ? Math.min(5000, params.pollMs) : 5000, estMs));
+            } else if (liveBurn > 0 && !fuelSlot) {
+              delayMs = Math.max(250, Math.min(5000, liveBurn * 50 + 100));
+            }
+          }
+          await mc.wait({ durationMs: delayMs });
+        }
+      }
+    }
+  );
+
+  if (unconfirmed || winRes.closeUnconfirmed || winRes.fatal || winRes.closeBlocked) {
+    const reason = unconfirmed ? 'unconfirmed_effect' : winRes.closeReason ?? winRes.reason;
+    const certainty = unconfirmed ? 'unknown' : winRes.closeEffects ?? winRes.effects ?? effects;
+    return { ...await fail({ reason, effects: certainty, confirmed: collected, remaining: Math.max(0, targetCount - collected), snap }), ...smeltFields() };
+  }
+  if (!winRes.ok) {
+    const otherFurnace = ['furnace', 'blast_furnace', 'smoker'].includes(winRes.actualType);
+    const reason = winRes.reason === 'incompatible_window_type' ? (otherFurnace ? 'incompatible_furnace' : 'invalid_station')
+      : winRes.reason === 'window_open_failed' ? 'furnace_open_failed' : winRes.reason ?? 'furnace_open_failed';
+    return fail({ reason, confirmed: 0, remaining: targetCount });
+  }
+
+  snap = await mc.observe({ what: 'state' });
+  if (windowMismatch) {
+    return fail({ reason: 'window_mismatch', confirmed: collected, remaining: Math.max(0, targetCount - collected), decision: ['reopen_furnace_window'], snap });
+  }
+  if (earlyFailReason && collected === 0) {
+    return fail({
+      reason: earlyFailReason,
+      confirmed: 0,
+      remaining: targetCount,
+      decision: (earlyFailReason === 'hopper_attached_furnace' || earlyFailReason === 'furnace_below_uncertain')
+        ? ['choose_unhoppered_furnace', 'remove_hopper_below_furnace']
+        : earlyFailReason === 'no_fuel'
+          ? ['gather_coal_or_wood_fuel']
+          : ['gather_smelt_input'],
+      snap,
+    });
+  }
+  return { ...helpers.buildReceipt({
+    status: collected >= targetCount ? 'ok' : collected > 0 ? 'checkpoint' : 'escalate',
+    playbook: 'produce',
+    confirmed: collected,
+    remaining: Math.max(0, targetCount - collected),
+    ...(collected === 0 && { reason: earlyFailReason ?? 'smelt_incomplete', decision: ['wait_longer_or_add_fuel'] }),
+    stateSummary: helpers.summarizeState(snap),
+  }), ...smeltFields(), effects };
+}

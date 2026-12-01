@@ -1,0 +1,527 @@
+export const META = Object.freeze({
+  id: 'place',
+  version: 1,
+  description: 'Batch block placement, area lighting, gap repair, and portal ignition with server confirmation.',
+});
+
+const REPLACEABLE_BLOCKS = new Set(['short_grass', 'tall_grass', 'grass', 'fern', 'large_fern', 'dead_bush', 'snow', 'vine']);
+const AIR_OR_FLUID_BLOCKS = new Set(['air', 'cave_air', 'void_air', 'water', 'flowing_water', 'lava', 'flowing_lava']);
+const NATURAL_FILL = ['dirt', 'cobblestone', 'cobbled_deepslate', 'stone', 'netherrack'];
+const POCKET_GROUND = /^(?:grass_block|dirt|coarse_dirt|rooted_dirt|dirt_path|farmland|podzol|stone|cobblestone|cobbled_deepslate|deepslate|netherrack|sand|gravel)$/;
+
+async function terraform(params, { mc, helpers, budget }, mode) {
+  const { boxFrom, columns, boxWithin, padColumn, atY, isAir, confirmedOk, mutationFailure, classifyReceipt, retryOnReflexPause } = helpers;
+  const bounds = params.box ?? boxFrom(params.origin, params.size);
+  const targetY = params.targetY ?? bounds.min.y;
+  const top = mode === 'level' ? Math.max(targetY + 2, bounds.max.y) : bounds.max.y;
+  const min = atY(bounds.min, mode === 'level' ? Math.max(-64, bounds.min.y - 1) : bounds.min.y);
+  const max = atY(bounds.max, top);
+  const autoApproach = params.autoApproach !== false;
+  let cleared = 0, filled = 0, remaining = 1, certainty = 'confirmed';
+  const track = (receipt) => {
+    const state = classifyReceipt(receipt);
+    if (state.isPartial) certainty = 'partial';
+    return state;
+  };
+  const finish = (reason = null, blockedCell = null, effects = certainty) => ({
+    status: reason ? (reason === 'budget_slice' ? 'checkpoint' : 'escalate') : 'ok', playbook: 'place',
+    mode, box: bounds, ...(mode === 'level' && { targetY }), cleared, filled, placed: filled,
+    confirmed: cleared + filled, remaining, effects,
+    ...(reason ? { reason, ...(blockedCell && { blockedCell }) } : (!cleared && !filled && { reason: 'already_satisfied' })),
+  });
+  const failedWrite = (receipt, fallback, pos) => {
+    const err = mutationFailure(receipt, fallback);
+    return finish(err.reason, pos, err.effects);
+  };
+  let snap = await mc.observe({ what: 'state' });
+  if (!boxWithin(snap.pos, min, max) && autoApproach) {
+    const near = helpers.floorPos({ x: (min.x + max.x) / 2, y: (min.y + max.y) / 2, z: (min.z + max.z) / 2 });
+    const mv = await mc.move({ near, range: 4, route: 'safe' });
+    if (track(mv).isUnknown || !mv?.reached) return failedWrite(mv, 'no_path');
+    snap = await mc.observe({ what: 'state' });
+  }
+  if (!boxWithin(snap.pos, min, max)) return finish('region_out_of_range');
+  const grid = helpers.decodeBox(await mc.observe({ what: 'box', min, max, includeProps: true }));
+  const clear = [], fill = [];
+  const isFillable = (b) => isAir(b) || b === 'water' || b === 'flowing_water';
+  for (const column of columns(bounds)) {
+    if (mode === 'level') {
+      const d = padColumn(grid, atY(column, targetY), bounds.min.y, top);
+      if (!d) return finish('unsuitable_pad_column', atY(column, targetY));
+      clear.push(...d.clear);
+      fill.push(...d.fill);
+      continue;
+    }
+    for (let y = bounds.min.y; y <= top; y++) {
+      const p = atY(column, y), b = grid.at(p.x, p.y, p.z);
+      if (!b || ['unloaded', 'uncertain', 'unknown'].includes(b)) return finish('unobserved_terrain', p);
+      if (mode === 'fill' && isFillable(b)) fill.push(p);
+      if (mode === 'fill' && (b === 'lava' || b === 'flowing_lava')) return finish('lava_in_fill_region', p);
+      if (mode === 'clear' && !isAir(b)) {
+        if (AIR_OR_FLUID_BLOCKS.has(b)) return finish('fluid_requires_fill', p);
+        clear.push(p);
+      }
+    }
+  }
+  clear.sort((a, b) => b.y - a.y);
+  fill.sort((a, b) => a.y - b.y);
+  remaining = clear.length + fill.length;
+  const allowedFill = params.item || params.block ? [params.item ?? params.block] : NATURAL_FILL;
+  const stock = { ...snap.inventory };
+  if (fill.length && !allowedFill.some((i) => stock[i] > 0)) return finish('missing_fill_blocks');
+  for (const pos of clear) {
+    if (budget?.nearLimit?.(4, 4)) return finish('budget_slice');
+    const feet = helpers.floorPos(snap.pos);
+    if (feet.x === pos.x && feet.z === pos.z && feet.y === pos.y + 1) {
+      const mv = await mc.move({ awayFrom: pos, distance: 2, route: 'safe' });
+      if (track(mv).isUnknown || !mv?.reached) return failedWrite(mv, 'no_safe_clear_stance', pos);
+      snap = { ...snap, pos: mv.pos };
+    }
+    const dug = await retryOnReflexPause(() => mc.dig({ pos, expectedBlock: grid.at(pos.x, pos.y, pos.z), collect: false, autoApproach }));
+    if (track(dug).isUnknown || !dug?.broken) return failedWrite(dug, 'clear_failed', pos);
+    if (dug.playerPos) snap = { ...snap, pos: dug.playerPos };
+    cleared++;
+    remaining--;
+  }
+  const hand = helpers.handUse();
+  for (const pos of fill) {
+    if (budget?.nearLimit?.(3, 4)) return finish('budget_slice');
+    const item = allowedFill.find((i) => stock[i] > 0);
+    if (!item) return finish('missing_fill_blocks', pos);
+    const used = await hand.use({ via: 'block', held: item, aim: { pos }, want: { block: params.block ?? item }, autoApproach });
+    const proof = track(used);
+    if (!confirmedOk(used) && !(proof.isPartial &&
+        (await helpers.readBlocks([pos])).get(helpers.keyOf(pos))?.block === (params.block ?? item))) return failedWrite(used, 'fill_failed', pos);
+    stock[item]--;
+    filled++;
+    remaining--;
+  }
+  return finish();
+}
+
+async function transferFluid(params, { mc, helpers, budget }) {
+  const { atY, keyOf, isAir, isSource, confirmedOk, mutationFailure, classifyReceipt, readBlocks, countItem, retryOnReflexPause } = helpers;
+  const action = params.action ?? 'place', fluid = params.fluid ?? 'water';
+  const origin = params.pos ?? params.origin;
+  const infinite = action === 'infinite_water', scoop = action === 'scoop';
+  const cells = infinite ? [origin, { ...origin, x: origin.x + 1 }, { ...origin, z: origin.z + 1 }, { ...origin, x: origin.x + 1, z: origin.z + 1 }] : [origin];
+  const full = `${fluid}_bucket`;
+  const from = scoop ? 'bucket' : full, to = scoop ? full : 'bucket';
+  const autoApproach = params.autoApproach !== false;
+  let snap = await mc.observe({ what: 'state' });
+  let sourceCells = [], poured = 0, scooped = 0, excavated = 0;
+  let certainty = 'confirmed';
+  const track = (receipt) => {
+    const proof = classifyReceipt(receipt);
+    if (proof.isPartial) certainty = 'partial';
+    return proof;
+  };
+  const finish = (reason = null, effects = certainty) => ({
+    status: reason ? 'escalate' : 'ok', playbook: 'place', mode: 'fluid', fluid, action, fluidPos: origin,
+    ...(fluid === 'water' && !scoop && sourceCells.length > 0 && { waterPos: sourceCells[0] }),
+    sourceCells, poured, scooped, excavated,
+    confirmed: scoop ? scooped : sourceCells.length, placed: poured,
+    remaining: scoop ? 1 - scooped : cells.length - sourceCells.length,
+    effects,
+    ...(reason ? { reason } : (!scooped && !poured && { reason: 'already_satisfied' })),
+  });
+  const failedWrite = (receipt, fallback) => {
+    const err = mutationFailure(receipt, fallback);
+    return finish(err.reason, err.effects);
+  };
+  if (!scoop && fluid === 'water' && (snap.ultrawarm === true || /^(?:minecraft:)?(?:the_)?nether$/.test(snap.dimension ?? ''))) return finish('water_evaporates');
+  if (helpers.dist3(snap.pos, origin) > 43) {
+    if (!autoApproach) return finish('region_out_of_range');
+    const mv = await mc.move({ near: origin, range: 3, route: 'safe' });
+    if (track(mv).isUnknown || !mv?.reached) return failedWrite(mv, 'no_path');
+    snap = await mc.observe({ what: 'state' });
+  }
+  const bottoms = infinite ? cells.map((p) => atY(p, p.y - 1)) : [];
+  let blocks = await readBlocks([...cells, ...bottoms]);
+  const sources = () => cells.filter((p) => isSource(blocks.get(keyOf(p)), fluid));
+  if (!scoop) sourceCells = sources();
+  if (scoop && !sources().length) return finish('not_fluid_source');
+  if (!scoop && sourceCells.length === cells.length) return finish();
+  if (infinite && bottoms.some((p) => {
+    const b = blocks.get(keyOf(p));
+    return b?.state !== 'known' || isAir(b.block) || (AIR_OR_FLUID_BLOCKS.has(b.block) && !isSource(b));
+  })) return finish('pool_needs_support');
+  const contains = (p) => sourceCells.some((c) => keyOf(c) === keyOf(p));
+  const diagonals = [[cells[0], cells[3]], [cells[1], cells[2]]];
+  const targets = infinite ? diagonals.map((d) => d.filter((p) => !contains(p))).sort((a, b) => a.length - b.length)[0] : cells;
+  if (countItem(snap, from) < targets.length) return finish(`missing_${from}`);
+  if (!scoop) {
+    for (const pos of cells) {
+      if (contains(pos)) continue;
+      const b = blocks.get(keyOf(pos));
+      if (b?.state !== 'known') return finish('unobserved_fluid_cell');
+      if (isAir(b.block) || b.block === fluid || b.block === `flowing_${fluid}`) continue;
+      if (!params.excavate || !POCKET_GROUND.test(b.block)) return finish('fluid_cell_occupied');
+    }
+    for (const pos of cells) {
+      if (!POCKET_GROUND.test(blocks.get(keyOf(pos))?.block)) continue;
+      if (budget?.nearLimit?.(4, 6)) return finish('budget_slice');
+      const feet = helpers.floorPos(snap.pos);
+      if (feet.x === pos.x && feet.z === pos.z && feet.y === pos.y + 1) {
+        if (!autoApproach) return finish('occupied_fluid_cell');
+        const mv = await mc.move({ awayFrom: pos, distance: 2, route: 'safe' });
+        if (track(mv).isUnknown || !mv?.reached) return failedWrite(mv, 'no_safe_clear_stance');
+        snap = { ...snap, pos: mv.pos };
+      }
+      const dug = await retryOnReflexPause(() => mc.dig({ pos, expectedBlock: blocks.get(keyOf(pos)).block, collect: false, autoApproach }));
+      if (track(dug).isUnknown || !dug?.broken) return failedWrite(dug, 'excavate_failed');
+      if (dug.playerPos) snap = { ...snap, pos: dug.playerPos };
+      excavated++;
+    }
+  }
+  for (const pos of targets) {
+    if (budget?.nearLimit?.(3, 5)) return finish('budget_slice');
+    const eq = await mc.equip({ item: from, destination: 'hand' });
+    if (track(eq).isUnknown || !confirmedOk(eq) || eq.equipped === false) return failedWrite(eq, 'equip_failed');
+    const used = await retryOnReflexPause(() => mc.use({ via: 'held', held: from, aim: { fluidSource: pos }, autoApproach }));
+    const proof = track(used);
+    if (!confirmedOk(used) && !(proof.isPartial && !proof.isNotSent)) return failedWrite(used, 'bucket_use_failed');
+    const missingWitness = proof.isPartial ? 'partial' : 'unknown';
+    const after = await mc.observe({ what: 'state' });
+    if (countItem(after, from) >= countItem(snap, from) || countItem(after, to) <= countItem(snap, to)) return finish('bucket_exchange_not_verified', missingWitness);
+    snap = after;
+    blocks = await readBlocks(cells);
+    if (scoop) {
+      const removed = used.observed?.changedBlocks?.some((b) => keyOf(b.pos) === keyOf(pos) && isAir(b.afterState));
+      const live = blocks.get(keyOf(pos));
+      if (!removed && (live?.state !== 'known' || isSource(live, fluid))) return finish('fluid_source_not_verified', missingWitness);
+      scooped++;
+    } else {
+      sourceCells = sources();
+      if (!contains(pos)) return finish('fluid_source_not_verified', missingWitness);
+      poured++;
+    }
+  }
+  for (let poll = 0; infinite && sourceCells.length < cells.length && poll < 3; poll++) {
+    await mc.wait({ durationMs: 350 });
+    blocks = await readBlocks(cells);
+    sourceCells = sources();
+  }
+  return finish(!scoop && sourceCells.length < cells.length ? 'infinite_source_incomplete' : null);
+}
+
+function propsMatch(wantProps, liveProps) {
+  if (!wantProps || typeof wantProps !== 'object') return true;
+  for (const [k, v] of Object.entries(wantProps)) {
+    if (liveProps?.[k] !== v) return false;
+  }
+  return true;
+}
+
+export async function run(params = {}, ctx = {}) {
+  const { mc, helpers, budget } = ctx;
+  const fail = (opts = {}) => helpers.failReceipt({ playbook: 'place', ...opts });
+  const mode = params.mode ?? (params.ignite ? 'ignite' : 'build');
+  if (mode === 'fluid') return transferFluid(params, ctx);
+  if (mode === 'level' || mode === 'clear' || mode === 'fill') return terraform(params, ctx, mode);
+  const isLightMode = mode === 'light';
+  const isRepairMode = mode === 'repair';
+  const isIgniteMode = mode === 'ignite';
+
+  const defaultItem = params.item ?? params.block ?? (isLightMode ? 'torch' : undefined);
+  const defaultBlock = params.block ?? params.item ?? (isLightMode ? 'torch' : undefined);
+  const defaultPosture = params.posture;
+  const autoClear = params.clearBeforePlace !== false;
+  const replaceMismatched = params.replaceMismatched === true;
+  const autoApproach = params.autoApproach !== false;
+
+  let snap = await mc.observe({ what: 'state' });
+  let cells = Array.isArray(params.cells)
+    ? params.cells
+    : (params.pos ? [{ pos: params.pos, normal: params.normal, block: params.block, item: params.item }] : []);
+
+  // Auto-scan dark solid floor cells >= 6m from existing torches when mode === 'light' and cells omitted.
+  let autoLitAlreadySatisfied = false;
+  if (isLightMode && cells.length === 0) {
+    const lightRadius = Math.max(2, Math.min(16, params.radius ?? 12));
+    const base = helpers.floorPos(snap?.pos ?? { x: 0, y: 64, z: 0 });
+    const existingTorches = typeof mc.find === 'function'
+      ? await mc.find({
+          kind: 'blocks',
+          names: ['torch', 'wall_torch', 'soul_torch', 'soul_wall_torch'],
+          radius: Math.min(96, lightRadius + 6),
+          limit: 64,
+        }).catch(() => [])
+      : [];
+    const torchPositions = (Array.isArray(existingTorches) ? existingTorches : [])
+      .map((t) => t?.pos)
+      .filter(Boolean);
+
+    const boxR = Math.min(8, lightRadius);
+    const box = await mc.observe({
+      what: 'box',
+      min: { x: base.x - boxR, y: Math.max(-64, base.y - 3), z: base.z - boxR },
+      max: { x: base.x + boxR, y: Math.min(319, base.y + 4), z: base.z + boxR },
+    }).catch(() => null);
+
+    if (box && box.min && box.max && Array.isArray(box.palette) && Array.isArray(box.rle)) {
+      const grid = helpers.decodeBox(box);
+      const floorCandidates = [];
+      for (let y = grid.min.y + 1; y <= grid.max.y; y++) {
+        for (let z = grid.min.z; z <= grid.max.z; z++) {
+          for (let x = grid.min.x; x <= grid.max.x; x++) {
+            if (!grid.isAirLike(x, y, z)) continue;
+            if (snap.env?.light > 7 && Array.from({ length: grid.max.y - y }, (_, i) => y + i + 1)
+              .every((h) => grid.isAirLike(x, h, z))) continue;
+            const floor = grid.at(x, y - 1, z);
+            if (!floor || floor === 'unloaded' || floor === 'uncertain') continue;
+            if (grid.isPassable(x, y - 1, z) || grid.isHazard(x, y - 1, z)) continue;
+            const p = { x, y, z };
+            if (helpers.dist3(base, p) > lightRadius) continue;
+            floorCandidates.push(p);
+          }
+        }
+      }
+      floorCandidates.sort((a, b) => helpers.dist3(base, a) - helpers.dist3(base, b));
+      const chosenLights = [];
+      const ownedTorches = snap?.inventory ? helpers.countItem(snap, defaultItem) : 16;
+      const maxTorchesToPick = Math.max(1, Math.min(16, ownedTorches || 16));
+      for (const p of floorCandidates) {
+        if (chosenLights.length >= maxTorchesToPick) break;
+        const nearExisting = torchPositions.some((tp) => helpers.dist3(tp, p) < 6);
+        if (nearExisting) continue;
+        const nearChosen = chosenLights.some((cp) => helpers.dist3(cp, p) < 6);
+        if (nearChosen) continue;
+        chosenLights.push(p);
+      }
+      if (chosenLights.length === 0) {
+        autoLitAlreadySatisfied = true;
+      } else {
+        cells = chosenLights.map((pos) => ({
+          pos,
+          normal: { x: 0, y: 1, z: 0 },
+          item: defaultItem,
+          block: defaultBlock,
+        }));
+      }
+    }
+  }
+
+  let confirmed = 0;
+  let alreadySatisfied = 0;
+  const remaining = [];
+  let lastReason = null, effects = 'confirmed';
+
+  const normalizeCell = (entry) => {
+    const p = entry.pos ?? entry;
+    const posture = entry.posture !== undefined ? entry.posture : defaultPosture;
+    const blockName = entry.want?.block ?? entry.block ?? entry.item ?? defaultBlock;
+    const itemName = entry.item ?? entry.block ?? defaultItem;
+    return {
+      pos: helpers.floorPos(p),
+      normal: entry.normal ?? params.normal,
+      want: entry.want ?? null,
+      item: itemName,
+      block: blockName,
+      ...(posture !== undefined && { posture }),
+    };
+  };
+
+  const willIgnite = Boolean(params.ignite || isIgniteMode || Array.isArray(params.portalFrame));
+
+  if (cells.length === 0 && !willIgnite) {
+    if (autoLitAlreadySatisfied) {
+      return helpers.buildReceipt({
+        status: 'ok',
+        playbook: 'place',
+        confirmed: 0,
+        remaining: 0,
+        reason: 'already_satisfied',
+        stateSummary: helpers.summarizeState(snap),
+      });
+    }
+    return fail({ confirmed: 0, remaining: 1, reason: isRepairMode ? 'missing_repair_cells' : 'missing_cells', decision: ['provide_target_cells'], snap });
+  }
+
+  if (cells.length > 0 && !(isIgniteMode && !cells.some((c) => c.want?.block || c.block))) {
+    const normalized = cells.map(normalizeCell);
+    const keyOf = helpers.keyOf;
+    const isSatisfied = (cell, block) => block?.state === 'known' && block.block === cell.block &&
+      propsMatch(cell.want?.props, block.properties ?? block.props);
+    const observed = await helpers.readBlocks(normalized.filter((cell) => helpers.dist3(snap.pos, cell.pos) <= 46).map((cell) => cell.pos));
+    const hand = helpers.handUse(snap.equipment?.hand);
+    let covered = new Set();
+    const track = (result) => {
+      const proof = helpers.classifyReceipt(result);
+      if (proof.isPartial) effects = 'partial';
+      return proof;
+    };
+    const failed = (result) => fail({ ...helpers.mutationFailure(result), confirmed, remaining: normalized.length - confirmed, snap });
+    const goToWork = async (i) => {
+      const first = normalized[i].pos;
+      const targets = [...new Map(normalized.slice(i, i + 32)
+        .filter((c) => !isSatisfied(c, observed.get(keyOf(c.pos))) && helpers.dist3(c.pos, first) <= 6)
+        .map((c) => [keyOf(c.pos), c.pos])).values()];
+      const result = await mc.move({ work: { op: 'place', targets }, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 8000 });
+      covered = result?.reached ? helpers.workCoverage(result, result.coveredIds ? [] : targets) : new Set();
+      if (result?.pos) snap = { ...snap, pos: result.pos };
+      return result;
+    };
+    if (normalized.length >= 4 && normalized.some((c) => !isSatisfied(c, observed.get(keyOf(c.pos))))) {
+      await helpers.narrate(ctx, 'place', '我先找个踏实的落脚点，一格一格来。', { silent: params.silent });
+    }
+
+    for (let i = 0; i < normalized.length; i++) {
+      const cell = normalized[i], key = keyOf(cell.pos);
+      let live = observed.get(key);
+      if (isSatisfied(cell, live)) { alreadySatisfied++; confirmed++; continue; }
+      if (budget?.nearLimit?.(6, 12)) {
+        lastReason = 'budget_slice';
+        remaining.push(...normalized.slice(i).filter((c) => !isSatisfied(c, observed.get(keyOf(c.pos)))).map((c) => c.pos));
+        break;
+      }
+      if (autoApproach && helpers.dist3(snap.pos, cell.pos) > 46) {
+        const mv = await helpers.moveSegmented(cell.pos, { near: cell.pos, range: 3.8, route: 'wilderness', snap });
+        if (track(mv).isUnknown) return failed(mv);
+        if (mv?.pos) snap = { ...snap, pos: mv.pos };
+        if (helpers.dist3(snap.pos, cell.pos) > 46) { remaining.push(cell.pos); lastReason = mv?.reason ?? 'out_of_reach'; continue; }
+        live = (await helpers.readBlocks([cell.pos])).get(key);
+        if (isSatisfied(cell, live)) { alreadySatisfied++; confirmed++; continue; }
+      }
+
+      const liveName = live?.state === 'known' ? live.block : null;
+      const soft = REPLACEABLE_BLOCKS.has(liveName) && (autoClear || isRepairMode);
+      const occupied = liveName && !AIR_OR_FLUID_BLOCKS.has(liveName) && !REPLACEABLE_BLOCKS.has(liveName);
+      const wrongBlock = cell.block && liveName !== cell.block;
+      const wrongProps = !wrongBlock && occupied && cell.block && !isSatisfied(cell, live);
+      if ((wrongProps || (isRepairMode && occupied && wrongBlock)) && !replaceMismatched) {
+        lastReason = wrongProps ? 'property_mismatch' : 'block_mismatch';
+        remaining.push(cell.pos);
+        continue;
+      }
+      if (soft || (replaceMismatched && occupied && (wrongBlock || wrongProps))) {
+        const dug = await helpers.retryOnReflexPause(() =>
+          mc.dig({ pos: cell.pos, expectedBlock: liveName, collect: false, autoApproach }));
+        if (track(dug).isUnknown) return failed(dug);
+        if (!dug?.broken && dug?.reason !== 'air') { remaining.push(cell.pos); lastReason = dug?.reason ?? 'clear_failed'; continue; }
+        if (dug.playerPos) snap = { ...snap, pos: dug.playerPos };
+        covered.clear();
+        hand.reset();
+      }
+
+      const aim = cell.normal
+        ? { pos: { x: cell.pos.x - cell.normal.x, y: cell.pos.y - cell.normal.y, z: cell.pos.z - cell.normal.z }, normal: cell.normal }
+        : { pos: cell.pos };
+      const want = cell.want ?? (cell.block && { block: cell.block });
+      const use = (allowApproach) => {
+        const args = { via: 'block', ...(cell.item && { held: cell.item }), ...(cell.posture && { posture: cell.posture }),
+          aim, ...(want && { want }), autoApproach: allowApproach };
+        return cell.item ? hand.use(args) : helpers.retryOnReflexPause(() => mc.use(args));
+      };
+      const needsMove = autoApproach && typeof mc.move === 'function' && !covered.has(key) && (helpers.dist3(snap.pos, cell.pos) > 4.2 || (ctx.tactical && i + 1 < normalized.length));
+      if (needsMove) {
+        const mv = await goToWork(i);
+        const proof = track(mv);
+        if (proof.isUnknown) return failed(mv);
+        if (proof.isReflexPause) {
+          lastReason = 'paused_by_reflex';
+          remaining.push(...normalized.slice(i).filter((c) => !isSatisfied(c, observed.get(keyOf(c.pos)))).map((c) => c.pos));
+          break;
+        }
+        if (!covered.has(key)) {
+          lastReason = mv?.reason ?? 'no_stance';
+          remaining.push(cell.pos);
+          continue;
+        }
+      }
+      let res = await use(autoApproach && !covered.has(key)), proof = track(res);
+      if (proof.isUnknown) return failed(res);
+      const occupiedByEntity = res?.reason === 'occupied_by_entity';
+      if (autoApproach && proof.isNotSent && !proof.isReflexPause && typeof mc.move === 'function' &&
+          (occupiedByEntity || (!needsMove && !covered.has(key) && ['out_of_reach', 'no_stance'].includes(res.reason)))) {
+        const mv = occupiedByEntity
+          ? await mc.move({ awayFrom: cell.pos, distance: 2, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 5000 })
+          : await goToWork(i);
+        const moveProof = track(mv);
+        if (moveProof.isUnknown) return failed(mv);
+        if (moveProof.isReflexPause) { res = mv; proof = moveProof; }
+        else if (mv?.reached && (occupiedByEntity || covered.has(key))) {
+          if (mv.pos) snap = { ...snap, pos: mv.pos };
+          if (occupiedByEntity) covered.clear();
+          res = await use(false);
+          proof = track(res);
+          if (proof.isUnknown) return failed(res);
+        }
+      }
+      const verified = helpers.confirmedOk(res) || (proof.isPartial && cell.block &&
+        isSatisfied(cell, (await helpers.readBlocks([cell.pos])).get(key)));
+      if (verified) {
+        confirmed++;
+        if (cell.block) observed.set(key, { state: 'known', block: cell.block, properties: cell.want?.props });
+      } else {
+        remaining.push(cell.pos);
+        lastReason = res?.reason ?? 'place_failed';
+      }
+      if (proof.isReflexPause) {
+        lastReason = 'paused_by_reflex';
+        remaining.push(...normalized.slice(i + 1).filter((c) => !isSatisfied(c, observed.get(keyOf(c.pos)))).map((c) => c.pos));
+        break;
+      }
+    }
+  }
+
+  if (remaining.length > 0) {
+    return fail({ status: ['budget_slice', 'paused_by_reflex'].includes(lastReason) ? 'checkpoint' : 'escalate',
+      confirmed, remaining: remaining.length + (willIgnite ? 1 : 0), reason: lastReason ?? 'partial_placement', effects, snap });
+  }
+
+  // Optional Nether portal ignition after frame placement or when mode === 'ignite'.
+  let portalIgnited = false;
+  if (willIgnite) {
+    const normal = params.igniteNormal ?? helpers.UP;
+    const interior = params.portalFrame?.[0];
+    const basePos = params.ignitePos ?? (interior && { x: interior.x - normal.x, y: interior.y - normal.y, z: interior.z - normal.z }) ?? cells[0]?.pos;
+    if (!basePos) {
+      return fail({ reason: 'missing_ignite_target', confirmed, remaining: remaining.length + 1, snap });
+    }
+    const interiorCells = params.portalFrame ?? [];
+    if (interiorCells.length && interiorCells.every((pos) => helpers.dist3(snap.pos, pos) <= 46)) {
+      const live = await helpers.readBlocks(interiorCells);
+      if (interiorCells.every((pos) => live.get(helpers.keyOf(pos))?.block === 'nether_portal')) {
+        return { status: 'ok', playbook: 'place', confirmed: confirmed + 1, placed: confirmed - alreadySatisfied, remaining: 0,
+          portalIgnited: true, effects, ...(confirmed === alreadySatisfied && { reason: 'already_satisfied' }) };
+      }
+    }
+    const eq = await mc.equip({ item: 'flint_and_steel', destination: 'hand' });
+    if (helpers.classifyReceipt(eq).isUnknown) {
+      return fail({ ...helpers.mutationFailure(eq), confirmed, remaining: 1, snap });
+    }
+    if (!helpers.confirmedOk(eq) || eq.equipped === false) {
+      return fail({ reason: eq.reason ?? 'missing_flint_and_steel', confirmed, remaining: remaining.length + 1, decision: ['craft_or_fetch_flint_and_steel'], snap });
+    }
+    const ign = await helpers.retryOnReflexPause(() =>
+      mc.use({
+        via: 'block',
+        held: 'flint_and_steel',
+        aim: { pos: basePos, normal },
+        want: { ...(Array.isArray(params.portalFrame) && { portalFrame: params.portalFrame }) },
+        autoApproach,
+      })
+    );
+    if (helpers.classifyReceipt(ign).isUnknown) {
+      return fail({ ...helpers.mutationFailure(ign), confirmed, remaining: 1, snap });
+    }
+    if (ign?.portal !== true && !ign?.observed?.changedBlocks?.some((b) => b.afterState === 'nether_portal')) {
+      return fail({ reason: ign?.reason ?? 'portal_ignite_failed', confirmed, remaining: remaining.length + 1, decision: ['verify_obsidian_frame_geometry'] });
+    }
+    portalIgnited = true;
+    confirmed++;
+  }
+
+  snap = await mc.observe({ what: 'state' });
+  const newlyPlaced = confirmed - alreadySatisfied;
+  return { ...helpers.buildReceipt({
+    status: 'ok',
+    playbook: 'place',
+    confirmed,
+    remaining: 0,
+    ...(alreadySatisfied > 0 && newlyPlaced === 0 && !portalIgnited && { reason: 'already_satisfied' }),
+    ...(portalIgnited && { checkpoint: { portalIgnited: true } }),
+    stateSummary: helpers.summarizeState(snap),
+  }), placed: newlyPlaced - (portalIgnited ? 1 : 0), ...(portalIgnited && { portalIgnited }), effects };
+}

@@ -1,0 +1,32 @@
+{
+  "name": "gemini-ovo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local Antigravity MCP + Plugin embodied Minecraft 1.20.1 companion (no TTS, no external LLM key).",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "dependencies": {
+    "acorn": "8.15.0",
+    "minecraft-data": "3.119.0",
+    "mineflayer": "4.39.0",
+    "mineflayer-pathfinder": "2.4.5",
+    "vec3": "0.1.10"
+  },
+  "scripts": {
+    "daemon": "node src/daemon/cli.js",
+    "bridge": "node src/bridge/cli.js",
+    "install:plugin": "node scripts/install-plugin.mjs",
+    "metrics": "node scripts/metrics-report.mjs",
+    "demo:smoke": "node scripts/demo-smoke.mjs",
+    "gen:api": "node scripts/gen-api-docs.mjs",
+    "check:api": "node scripts/gen-api-docs.mjs --check",
+    "check:plugin": "node scripts/check-plugin.mjs",
+    "test:fast": "node --test test/fast/*.test.js",
+    "test:integration": "node --test test/integration/*.test.js",
+    "test:offline": "node --test test/offline-sim/*.test.js",
+    "bench:offline": "node scripts/offline-bench.mjs",
+    "check": "npm run check:api && npm run check:plugin && npm run test:fast && npm run test:integration"
+  }
+}

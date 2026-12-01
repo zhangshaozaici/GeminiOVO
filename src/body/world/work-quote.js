@@ -1,0 +1,741 @@
+import minecraftData from 'minecraft-data';
+import { TARGET_MC_VERSION } from '../../contracts/index.js';
+import { chooseMiningTool, miningWear, normalizeMiningEffects } from '../policies.js';
+import { extractItemEnchants, parseToolInfo } from '../world-query/tool-snapshot.js';
+import { cell, distance, key, offset } from '../navigation/terrain.js';
+import { WorldGeometry } from '../navigation/work-geometry.js';
+
+const DEFAULT_MC_DATA = minecraftData(TARGET_MC_VERSION);
+export const TICKS_PER_SECOND = 20;
+export const MS_PER_TICK = 1000 / TICKS_PER_SECOND;
+const FATIGUE_MULTIPLIERS = Object.freeze([1.0, 0.3, 0.09, 0.0027, 0.00081]);
+const CARDINALS = Object.freeze([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]);
+const HORIZONTAL_DIRS = Object.freeze([[1, 0], [-1, 0], [0, 1], [0, -1]]);
+
+function getEnchantLevel(enchants, name) {
+  let maxLvl = 0;
+  for (const e of enchants) {
+    if (!e) continue;
+    const raw = String(e.name ?? '').replace(/^minecraft:/, '');
+    if (raw === name || raw.includes(name)) {
+      const lvl = Number(e.lvl ?? 1);
+      if (lvl > maxLvl) maxLvl = lvl;
+    }
+  }
+  return maxLvl;
+}
+
+function getEffectLevel(effectsById, effectId) {
+  const info = effectsById?.[effectId];
+  return info ? (info.amplifier ?? 0) + 1 : 0;
+}
+
+function resolveToolTypeId(tool, mcData) {
+  if (!tool) return null;
+  if (typeof tool.itemId === 'number') return tool.itemId;
+  if (typeof tool.type === 'number') return tool.type;
+  if (tool.name && mcData?.itemsByName?.[tool.name]?.id != null) {
+    return mcData.itemsByName[tool.name].id;
+  }
+  return null;
+}
+
+function canToolHarvest(block, def, tid) {
+  if (typeof block?.canHarvest === 'function') return Boolean(block.canHarvest(tid));
+  const harvestTools = block?.harvestTools ?? def?.harvestTools;
+  if (!harvestTools) return true;
+  if (tid == null) return false;
+  if (Array.isArray(harvestTools)) return harvestTools.includes(tid);
+  if (harvestTools instanceof Set) return harvestTools.has(tid);
+  return Boolean(harvestTools[tid]);
+}
+
+/**
+ * Computes exact MC 1.20.1 block dig time in ms, honoring tool efficiency,
+ * Haste/Conduit Power, Mining Fatigue, Aqua Affinity, submerged (5x), and ungrounded (5x).
+ */
+export function computeDigTimeMs({
+  block,
+  item = null,
+  tool = item,
+  submerged = false,
+  grounded = true,
+  effects = {},
+  helmetEffects = [],
+  helmet = null,
+  creative = false,
+  mcData = DEFAULT_MC_DATA,
+} = {}) {
+  const data = mcData ?? DEFAULT_MC_DATA;
+  const def = block?.name ? data?.blocksByName?.[block.name] : null;
+  if (!block || block.isAir || block.isWater || block.isLava) return Infinity;
+  const diggable = block.diggable ?? def?.diggable;
+  const hardness = block.hardness ?? def?.hardness;
+  if (!diggable || hardness == null || hardness < 0) return Infinity;
+  if (creative) return 0;
+
+  const combinedEnchants = [
+    ...(Array.isArray(tool?.enchants) ? tool.enchants : extractItemEnchants(tool)),
+    ...(Array.isArray(helmetEffects) ? helmetEffects : []),
+    ...extractItemEnchants(helmet),
+  ];
+  const normEffects = normalizeMiningEffects(effects);
+  const tid = resolveToolTypeId(tool, data);
+
+  if (typeof block.digTime === 'function') {
+    const ms = block.digTime(tid, false, Boolean(submerged), !grounded, combinedEnchants, normEffects);
+    if (ms !== undefined) return ms;
+  }
+
+  const material = block.material ?? def?.material;
+  const matMultipliers = material ? data?.materials?.[material] : null;
+  const isBestTool = tid != null && matMultipliers && matMultipliers[tid] != null;
+  let speed = isBestTool ? matMultipliers[tid] : 1;
+
+  const efficiencyLvl = getEnchantLevel(combinedEnchants, 'efficiency');
+  if (efficiencyLvl > 0 && speed > 1.0) {
+    speed += efficiencyLvl * efficiencyLvl + 1;
+  }
+
+  const hasteId = data?.effectsByName?.Haste?.id ?? 3;
+  const conduitId = data?.effectsByName?.ConduitPower?.id ?? 29;
+  const fatigueId = data?.effectsByName?.MiningFatigue?.id ?? 4;
+  const hasteLvl = Math.max(getEffectLevel(normEffects, hasteId), getEffectLevel(normEffects, conduitId));
+  if (hasteLvl > 0) speed *= 1 + 0.2 * hasteLvl;
+
+  const fatigueLvl = getEffectLevel(normEffects, fatigueId);
+  if (fatigueLvl > 0) {
+    speed *= FATIGUE_MULTIPLIERS[Math.min(4, fatigueLvl)];
+  }
+
+  const aquaLvl = getEnchantLevel(combinedEnchants, 'aqua_affinity');
+  if (submerged && aquaLvl === 0) speed /= 5.0;
+  if (!grounded) speed /= 5.0;
+
+  if (hardness === 0) return 0;
+  const harvestDivisor = canToolHarvest(block, def, tid) ? 30.0 : 100.0;
+  const delta = speed / hardness / harvestDivisor;
+  if (delta <= 0) return Infinity;
+  if (delta >= 1.0) return 0;
+  return Math.ceil(1.0 / delta) * 50;
+}
+
+/**
+ * Resolves remaining underwater air budget in ms from raw inbound `air_supply` ticks
+ * (falling back to `oxygenLevel * 15` ticks; 20 ticks = 1000ms).
+ */
+export function resolveRemainingAirMs({ airSupply = null, oxygenLevel = null } = {}) {
+  const ticks = Number.isFinite(airSupply)
+    ? Math.max(0, airSupply)
+    : (Number.isFinite(oxygenLevel) ? Math.max(0, oxygenLevel) * 15 : Infinity);
+  return Number.isFinite(ticks) ? ticks * MS_PER_TICK : Infinity;
+}
+
+/**
+ * Computes underwater breath margin:
+ * `remainingAirMs - approachMs - expectedMs - receiptTailMs - timeToNearestAirMs`.
+ */
+export function computeAirMarginMs({
+  airSupply = null,
+  oxygenLevel = null,
+  remainingAirMs = null,
+  approachMs = 0,
+  expectedMs = 0,
+  receiptTailMs = 180,
+  timeToNearestAirMs = 0,
+} = {}) {
+  const airMs = Number.isFinite(remainingAirMs)
+    ? Math.max(0, remainingAirMs)
+    : resolveRemainingAirMs({ airSupply, oxygenLevel });
+  if (!Number.isFinite(airMs)) return Infinity;
+  return airMs - Math.max(0, approachMs) - Math.max(0, expectedMs) - Math.max(0, receiptTailMs) - Math.max(0, timeToNearestAirMs);
+}
+
+export function isEyeSubmerged(view, eye) {
+  const block = view.at(eye);
+  if (!block.loaded || !block.isWater) return false;
+  const surface = view.waterSurface?.(eye);
+  return surface == null || eye.y < surface;
+}
+
+export function isPoseSubmerged(view, pose) {
+  const feet = pose?.feet ?? pose?.position;
+  return Boolean(view && feet && isEyeSubmerged(view, offset(feet, 0, pose.eyeHeight ?? 1.62, 0)));
+}
+
+/**
+ * Estimates swim/climb time (ms) from `startFeet` to the nearest breathable air voxel.
+ */
+export function estimateTimeToNearestAirMs(view, startFeet, { eyeHeight = 1.62, maxNodes = 192, maxDist = 12 } = {}) {
+  if (!view || !startFeet) return Infinity;
+  if (view.breathable?.(offset(startFeet, 0, eyeHeight, 0))) return 0;
+  const start = cell(startFeet);
+  const queue = [{ pos: start, ms: 0 }];
+  const best = new Map([[key(start), 0]]);
+  let qi = 0;
+  const clear = (a, b) => !view.transitionBoxes || view.transitionBoxes(a, b).every((box) => !view.obstacles(box).length);
+
+  while (qi < queue.length && qi < maxNodes) {
+    const cur = queue[qi++];
+    if (cur.ms > (best.get(key(cur.pos)) ?? Infinity)) continue;
+    if (view.breathable?.({ x: cur.pos.x + 0.5, y: cur.pos.y + eyeHeight, z: cur.pos.z + 0.5 })) {
+      return cur.ms;
+    }
+    for (const [dx, dz] of HORIZONTAL_DIRS) {
+      for (const dy of [0, 1, -1]) {
+        const col = offset(cur.pos, dx, dy, dz);
+        const sy = view.surfaceAt?.(col);
+        if (sy !== null && sy !== undefined && Math.abs(sy - cur.pos.y) <= 1.25 && !view.at(col).isWater) {
+          const dry = { ...col, y: sy };
+          if (view.breathable?.({ x: dry.x + 0.5, y: dry.y + eyeHeight, z: dry.z + 0.5 }) && clear(cur.pos, dry)) {
+            return cur.ms + 550;
+          }
+        }
+      }
+    }
+    for (const [dx, dy, dz] of [[0, 1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, -1, 0]]) {
+      const next = offset(cur.pos, dx, dy, dz);
+      if (distance(start, next) > maxDist) continue;
+      const b = view.at(next);
+      if (!b.loaded || b.fenced || b.isLava || b.isHazard) continue;
+      if (!b.isWaterVolume && !b.isAir) continue;
+      if (!clear(cur.pos, next)) continue;
+      const stepMs = dy > 0 ? 300 : dy < 0 ? 560 : 450;
+      const nextMs = cur.ms + stepMs;
+      const nk = key(next);
+      if ((best.get(nk) ?? Infinity) <= nextMs) continue;
+      best.set(nk, nextMs);
+      queue.push({ pos: next, ms: nextMs });
+    }
+  }
+  return Infinity;
+}
+
+function normalizePose(pose) {
+  const feet = pose?.feet ?? pose?.position;
+  if (!feet || !Number.isFinite(feet.x) || !Number.isFinite(feet.y) || !Number.isFinite(feet.z)) return null;
+  return {
+    feet: { x: feet.x, y: feet.y, z: feet.z },
+    width: pose?.width ?? 0.6,
+    height: pose?.height ?? 1.8,
+    eyeHeight: pose?.eyeHeight ?? 1.62,
+    onGround: pose?.onGround,
+    airSupply: pose?.airSupply,
+    oxygenLevel: pose?.oxygenLevel,
+  };
+}
+
+function normalizeToolContext(toolContext, mcData) {
+  if (!toolContext) {
+    return { items: [], held: null, effects: {}, helmetEffects: [], helmet: null, block: null };
+  }
+  const effects = normalizeMiningEffects(toolContext.effects);
+  let helmetEffects = Array.isArray(toolContext.helmetEffects) ? [...toolContext.helmetEffects] : [];
+  if (toolContext.helmet) {
+    helmetEffects = helmetEffects.concat(extractItemEnchants(toolContext.helmet));
+  }
+
+  // ToolSnapshot format
+  if (Array.isArray(toolContext.usableTools)) {
+    const items = toolContext.usableTools.map((i) => ({ ...i }));
+    const held = toolContext.heldSlot != null ? (items.find((i) => i.slot === toolContext.heldSlot) ?? null) : null;
+    return { items, held, effects, helmetEffects, helmet: toolContext.helmet ?? null, block: toolContext.block ?? null };
+  }
+
+  // Raw items / bot format
+  const rawItems = Array.isArray(toolContext.items)
+    ? toolContext.items
+    : (Array.isArray(toolContext.bot?.inventory?.slots) ? toolContext.bot.inventory.slots.filter(Boolean) : []);
+  const items = rawItems.filter((i) => i && i.name && (parseToolInfo(i.name) || i.type != null || i.itemId != null));
+  if (!helmetEffects.length && toolContext.bot?.inventory?.slots?.[5]) {
+    helmetEffects = extractItemEnchants(toolContext.bot.inventory.slots[5]);
+  }
+  const heldSlot = toolContext.heldSlot ?? (Number.isInteger(toolContext.bot?.quickBarSlot) ? 36 + toolContext.bot.quickBarSlot : null);
+  const held = toolContext.held ?? (heldSlot != null ? (items.find((i) => i.slot === heldSlot) ?? null) : null);
+  const resolvedEffects = Object.keys(effects).length ? effects : normalizeMiningEffects(toolContext.bot?.entity?.effects);
+  return {
+    items,
+    held,
+    effects: resolvedEffects,
+    helmetEffects,
+    helmet: toolContext.helmet ?? toolContext.bot?.inventory?.slots?.[5] ?? null,
+    block: toolContext.block ?? null,
+  };
+}
+
+function isGroundedAt(view, pose) {
+  if (pose.onGround !== undefined) return Boolean(pose.onGround);
+  const sy = view.surfaceAt?.(pose.feet);
+  return sy !== null && sy !== undefined && Math.abs(pose.feet.y - sy) <= 0.1;
+}
+
+function analyzeDigHazards(view, stancePose, targetPos, submerged, intent) {
+  const hazards = [];
+  const width = stancePose.width ?? 0.6;
+  const height = stancePose.height ?? 1.8;
+  const half = width / 2;
+  const bodyMinX = Math.floor(stancePose.feet.x - half + 1e-4);
+  const bodyMaxX = Math.floor(stancePose.feet.x + half - 1e-4);
+  const bodyMinZ = Math.floor(stancePose.feet.z - half + 1e-4);
+  const bodyMaxZ = Math.floor(stancePose.feet.z + half - 1e-4);
+  const bodyOverlapsCol = (cx, cz) => cx >= bodyMinX && cx <= bodyMaxX && cz >= bodyMinZ && cz <= bodyMaxZ;
+
+  const corridor = new Set();
+  for (const p of intent.escapeCorridor ?? intent.corridorCells ?? []) {
+    if (p && Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z)) {
+      corridor.add(key(cell(p)));
+    }
+  }
+
+  // 1. Check stance's own support when grounded
+  if (stancePose.grounded) {
+    const supportY = Math.floor(stancePose.feet.y - 0.01);
+    let anyLoadedSupport = false;
+    let anyUnloadedSupport = false;
+    for (let cx = bodyMinX; cx <= bodyMaxX; cx++) {
+      for (let cz = bodyMinZ; cz <= bodyMaxZ; cz++) {
+        const sb = view.at({ x: cx, y: supportY, z: cz });
+        if (!sb.loaded) anyUnloadedSupport = true;
+        else if (sb.isSolidFloor) anyLoadedSupport = true;
+      }
+    }
+    if (anyUnloadedSupport && !anyLoadedSupport) {
+      hazards.push('unknown_support');
+      return { ok: false, reason: 'unknown_support', hazards };
+    }
+  }
+
+  // 2. Breaking the block directly supporting the bot's stance
+  if (bodyOverlapsCol(targetPos.x, targetPos.z) && targetPos.y === Math.floor(stancePose.feet.y - 0.01)) {
+    let landed = false;
+    for (let dy = -1; dy >= -4; dy--) {
+      const below = view.at({ x: targetPos.x, y: targetPos.y + dy, z: targetPos.z });
+      if (!below.loaded) {
+        hazards.push('unknown_support');
+        return { ok: false, reason: 'unknown_support', hazards };
+      }
+      if (below.isLava || below.isHazard) {
+        hazards.push('lava');
+        return { ok: false, reason: 'lava_hazard', hazards };
+      }
+      if (below.isSolidFloor || below.isWater) {
+        landed = true;
+        break;
+      }
+    }
+    if (!landed && intent.allowSelfDrop === false) {
+      hazards.push('drop_hazard');
+      return { ok: false, reason: 'drop_hazard', hazards };
+    }
+  }
+
+  // 3. Check 6 cardinal neighbors for lava, unknown overhead, falling sand/gravel, and geometric water flow
+  for (const [dx, dy, dz] of CARDINALS) {
+    const nPos = { x: targetPos.x + dx, y: targetPos.y + dy, z: targetPos.z + dz };
+    const n = view.at(nPos);
+    if (n.isLava) {
+      hazards.push('lava');
+      return { ok: false, reason: 'lava_hazard', hazards };
+    }
+    if (dy === 1) {
+      if (!n.loaded) {
+        hazards.push('unknown_support');
+        return { ok: false, reason: 'unknown_support', hazards };
+      }
+      if (n.fenced || view.isWriteFenced?.(nPos)) {
+        hazards.push('write_fence');
+        return { ok: false, reason: 'write_fence', hazards };
+      }
+      if (n.isPointedDripstone) {
+        hazards.push('pointed_dripstone');
+        return { ok: false, reason: 'falling_hazard', hazards };
+      }
+      if (n.isFalling) {
+        for (let ay = targetPos.y + 2; ay <= targetPos.y + 6; ay++) {
+          const ab = view.at({ x: targetPos.x, y: ay, z: targetPos.z });
+          if (!ab.loaded) break;
+          if (ab.isLava) {
+            hazards.push('lava');
+            return { ok: false, reason: 'lava_hazard', hazards };
+          }
+          if (!ab.isFalling) break;
+        }
+        const hitsBot = bodyOverlapsCol(targetPos.x, targetPos.z) && stancePose.feet.y <= targetPos.y + 1 + 1e-4;
+        let hitsCorridor = corridor.has(key(targetPos));
+        if (!hitsCorridor) {
+          for (let fy = targetPos.y - 1; fy >= targetPos.y - 4; fy--) {
+            const fb = view.at({ x: targetPos.x, y: fy, z: targetPos.z });
+            if (!fb.loaded || fb.isSolidFloor || fb.shapes?.length) break;
+            if (corridor.has(key({ x: targetPos.x, y: fy, z: targetPos.z }))) {
+              hitsCorridor = true;
+              break;
+            }
+          }
+        }
+        if (hitsBot || hitsCorridor || intent.requireAirPocket) {
+          hazards.push('falling_column');
+          return { ok: false, reason: 'falling_hazard', hazards };
+        }
+        hazards.push('falling_adjacent');
+      }
+      if (n.isWater) {
+        if (intent.requireAirPocket) {
+          hazards.push('water_above');
+          return { ok: false, reason: 'water_inrush', hazards };
+        }
+        const under = view.at({ x: targetPos.x, y: targetPos.y - 1, z: targetPos.z });
+        const spreadsAtTargetY = under.loaded && (under.isSolidFloor || under.shapes?.length > 0);
+        const entersBot = !submerged && !view.at(stancePose.feet).isWater && (
+          (bodyOverlapsCol(targetPos.x, targetPos.z) && stancePose.feet.y <= targetPos.y + 1) ||
+          (spreadsAtTargetY && Math.abs(stancePose.feet.y - targetPos.y) <= 1.5 &&
+            HORIZONTAL_DIRS.some(([hx, hz]) => bodyOverlapsCol(targetPos.x + hx, targetPos.z + hz)))
+        );
+        const entersCorridor = corridor.has(key(targetPos)) ||
+          (spreadsAtTargetY && HORIZONTAL_DIRS.some(([hx, hz]) => corridor.has(key({ x: targetPos.x + hx, y: targetPos.y, z: targetPos.z + hz }))));
+        if (intent.allowWater === false && (entersBot || entersCorridor)) {
+          hazards.push('water_inrush');
+          return { ok: false, reason: 'water_hazard', hazards };
+        }
+        hazards.push('water_adjacent');
+      }
+    } else if (dy === 0 && n.isWater) {
+      if (intent.requireAirPocket && (!n.isWaterVolume || Number(n.properties?.level ?? 0) < 7)) {
+        hazards.push('water_side');
+        return { ok: false, reason: 'water_inrush', hazards };
+      }
+      if (intent.allowWater === false && !submerged && !view.at(stancePose.feet).isWater) {
+        const under = view.at({ x: targetPos.x, y: targetPos.y - 1, z: targetPos.z });
+        const spreads = under.loaded && (under.isSolidFloor || under.shapes?.length > 0);
+        const entersBot = (bodyOverlapsCol(targetPos.x, targetPos.z) && Math.abs(stancePose.feet.y - targetPos.y) <= 1.5) ||
+          (spreads && Math.abs(stancePose.feet.y - targetPos.y) <= 1.5 &&
+            HORIZONTAL_DIRS.some(([hx, hz]) => bodyOverlapsCol(targetPos.x + hx, targetPos.z + hz)));
+        const entersCorridor = corridor.has(key(targetPos)) ||
+          (spreads && HORIZONTAL_DIRS.some(([hx, hz]) => corridor.has(key({ x: targetPos.x + hx, y: targetPos.y, z: targetPos.z + hz }))));
+        if (entersBot || entersCorridor) {
+          hazards.push('water_side');
+          return { ok: false, reason: 'water_hazard', hazards };
+        }
+      }
+      hazards.push('water_adjacent');
+    }
+  }
+
+  return { ok: true, hazards };
+}
+
+function findSeabedCandidates(view, geom, currentPose, targetPos, autoApproach) {
+  const candidates = [];
+  const fx = Math.floor(currentPose.feet.x);
+  const fz = Math.floor(currentPose.feet.z);
+  const startY = Math.floor(currentPose.feet.y);
+
+  // 1. Directly below current X,Z (pure sink settle)
+  for (let y = startY; y >= startY - 6; y--) {
+    const cur = view.at({ x: fx, y, z: fz });
+    if (!cur.loaded || cur.fenced || cur.isLava || cur.isHazard) break;
+    const bedY = view.surfaceAt?.({ x: fx, y, z: fz });
+    if (bedY !== null && bedY !== undefined && bedY <= currentPose.feet.y + 0.1) {
+      const feet = { x: currentPose.feet.x, y: bedY, z: currentPose.feet.z };
+      const p = { ...currentPose, feet, onGround: true };
+      const hit = geom.hit('dig', p, targetPos);
+      if (hit) {
+        candidates.push({
+          pose: p,
+          hit,
+          approachMs: Math.max(200, Math.ceil((currentPose.feet.y - bedY) * 450)),
+          needsSettle: Math.abs(currentPose.feet.y - bedY) > 0.05 || currentPose.onGround === false,
+        });
+      }
+      break;
+    }
+    if (!cur.isWaterVolume && !cur.isAir && cur.shapes?.length) break;
+  }
+
+  // 2. Nearby seabed stances within reach of target when autoApproach is enabled
+  if (autoApproach) {
+    const nearby = [];
+    for (let dx = -3; dx <= 3; dx++) {
+      for (let dz = -3; dz <= 3; dz++) {
+        if (dx === 0 && dz === 0) continue;
+        const cx = targetPos.x + dx;
+        const cz = targetPos.z + dz;
+        for (let y = targetPos.y + 1; y >= targetPos.y - 4; y--) {
+          const bedY = view.surfaceAt?.({ x: cx, y, z: cz });
+          if (bedY === null || bedY === undefined) continue;
+          const feet = { x: cx + 0.5, y: bedY, z: cz + 0.5 };
+          const dist = distance(currentPose.feet, feet);
+          if (dist > 4.5) continue;
+          const p = { ...currentPose, feet, onGround: true };
+          const hit = geom.hit('dig', p, targetPos);
+          if (hit) {
+            nearby.push({
+              pose: p,
+              hit,
+              approachMs: Math.max(250, Math.ceil(dist * 450)),
+              needsSettle: true,
+              dist,
+            });
+            break;
+          }
+        }
+      }
+    }
+    nearby.sort((a, b) => a.dist - b.dist);
+    candidates.push(...nearby.slice(0, 4));
+  }
+
+  return candidates;
+}
+
+/**
+ * Single shared dig-admission truth: evaluates reach, aim/face, grounded-vs-floating
+ * underwater mining time, raw air_supply breath margin, seabed preference,
+ * geometric sand/gravel/water hazards, and tool durability policy.
+ */
+export function quoteDig(view, pose, target, toolContext = null, intent = {}) {
+  const mcData = intent.mcData ?? view?.data ?? DEFAULT_MC_DATA;
+  const normalizedPose = normalizePose(pose);
+  if (!view || !normalizedPose || !target) {
+    return { ok: false, reason: 'bad_argument', expectedMs: Infinity, hazards: [] };
+  }
+
+  const targetPos = cell(target);
+  const dimension = intent.dimension ?? 'overworld';
+  const worldProfile = intent.worldProfile ?? 'local';
+
+  // Policy & protection hard rejection
+  if (intent.isProtectedCell?.(targetPos, dimension)) {
+    return { ok: false, reason: 'policy_denied', expectedMs: Infinity, hazards: ['protected_region'] };
+  }
+  if (intent.blockPolicy && typeof intent.blockPolicy.checkWrite === 'function') {
+    const verdict = intent.blockPolicy.checkWrite({
+      action: 'dig',
+      worldProfile,
+      dimension,
+      pos: targetPos,
+      isTargetEmpty: false,
+    });
+    if (!verdict?.allowed) {
+      return { ok: false, reason: 'policy_denied', expectedMs: Infinity, hazards: [verdict?.reason ?? 'policy_denied'] };
+    }
+  }
+
+  if (view.isWriteFenced?.(targetPos)) {
+    return { ok: false, reason: 'write_fence', expectedMs: Infinity, hazards: ['write_fence'] };
+  }
+  const blockDesc = view.at(targetPos);
+  if (blockDesc.fenced) {
+    return { ok: false, reason: 'write_fence', expectedMs: Infinity, hazards: ['write_fence'] };
+  }
+  if (!blockDesc.loaded) {
+    return { ok: false, reason: 'unloaded', expectedMs: Infinity, hazards: ['unloaded'] };
+  }
+  if (blockDesc.isAir) {
+    return { ok: false, reason: 'air', expectedMs: Infinity, hazards: [] };
+  }
+
+  const def = mcData.blocksByName?.[blockDesc.name];
+  const rawBlock = intent.block ?? toolContext?.block ?? null;
+  const hardness = rawBlock?.hardness ?? blockDesc.hardness ?? def?.hardness;
+  const diggable = rawBlock?.diggable ?? blockDesc.diggable ?? def?.diggable;
+  if (blockDesc.isWater || blockDesc.isLava || blockDesc.isHazard || !diggable || hardness == null || hardness < 0) {
+    return { ok: false, reason: 'unbreakable', expectedMs: Infinity, hazards: [] };
+  }
+
+  const toolCtx = normalizeToolContext(toolContext, mcData);
+  const dropFilter = intent.requireDrops && typeof intent.dropNames === 'function'
+    ? (item) => intent.dropNames(blockDesc.name, item)?.size > 0
+    : () => true;
+
+  const priceBlock = rawBlock && typeof rawBlock.digTime === 'function'
+    ? rawBlock
+    : {
+        name: blockDesc.name,
+        hardness,
+        material: def?.material,
+        harvestTools: def?.harvestTools,
+        diggable: true,
+        digTime: (tid, _creative, inWater, notOnGround, enchants, effects) => computeDigTimeMs({
+          block: rawBlock ?? { ...blockDesc, material: def?.material, harvestTools: def?.harvestTools, hardness, diggable: true },
+          tool: tid != null ? { itemId: tid, enchants } : null,
+          submerged: inWater,
+          grounded: !notOnGround,
+          effects,
+          mcData,
+        }),
+      };
+
+  const evalStance = (candPose, hit, approachMs, needsSettle) => {
+    const grounded = isGroundedAt(view, candPose);
+    const submerged = isPoseSubmerged(view, candPose);
+    const stanceWithFlags = {
+      ...candPose.feet,
+      feet: candPose.feet,
+      width: candPose.width,
+      height: candPose.height,
+      eyeHeight: candPose.eyeHeight,
+      grounded,
+      submerged,
+    };
+
+    const hazardCheck = analyzeDigHazards(view, stanceWithFlags, targetPos, submerged, intent);
+    if (!hazardCheck.ok) {
+      return {
+        ok: false,
+        reason: hazardCheck.reason,
+        face: hit?.normal,
+        aim: hit?.point,
+        stance: stanceWithFlags,
+        expectedMs: Infinity,
+        needsSettle,
+        hazards: hazardCheck.hazards,
+      };
+    }
+
+    const choice = chooseMiningTool({
+      block: priceBlock,
+      items: toolCtx.items,
+      held: toolCtx.held,
+      requirePick: Boolean(intent.requirePick),
+      requireHarvestTool: Boolean(intent.requireHarvestTool),
+      harvestTools: def?.harvestTools,
+      harvestToolNames: intent.harvestToolNames ?? null,
+      submerged,
+      grounded,
+      effects: toolCtx.effects,
+      helmetEffects: toolCtx.helmetEffects,
+      admitsItem: (i) => dropFilter(i),
+      allowFinalDurability: intent.allowFinalDurability !== false,
+      reserveFinalWhenSpare: intent.reserveFinalWhenSpare !== false,
+      itemsByName: mcData.itemsByName,
+    });
+
+    if (!choice || choice.reason === 'pickaxe_tier' || !Number.isFinite(choice.timeMs)) {
+      return {
+        ok: false,
+        reason: choice?.reason === 'pickaxe_tier' ? 'needs_tool' : 'unbreakable',
+        face: hit?.normal,
+        aim: hit?.point,
+        stance: stanceWithFlags,
+        tool: null,
+        expectedMs: Infinity,
+        needsSettle,
+        hazards: hazardCheck.hazards,
+      };
+    }
+
+    const expectedMs = choice.costMs;
+    const receiptTailMs = intent.receiptTailMs ?? 180;
+    const airSupply = intent.airSupply ?? toolContext?.airSupply ?? pose?.airSupply ?? null;
+    const oxygenLevel = intent.oxygenLevel ?? toolContext?.oxygenLevel ?? pose?.oxygenLevel ?? null;
+    const timeToNearestAirMs = !submerged
+      ? 0
+      : Number.isFinite(intent.timeToNearestAirMs)
+        ? intent.timeToNearestAirMs
+        : (intent.emergencyBreath ? 0 : estimateTimeToNearestAirMs(view, candPose.feet, { eyeHeight: candPose.eyeHeight }));
+
+    const airMarginMs = submerged
+      ? computeAirMarginMs({
+          airSupply,
+          oxygenLevel,
+          approachMs,
+          expectedMs,
+          receiptTailMs,
+          timeToNearestAirMs,
+        })
+      : Infinity;
+
+    if (submerged && !intent.emergencyBreath && Number.isFinite(airMarginMs) && airMarginMs <= 0) {
+      return {
+        ok: false,
+        reason: 'insufficient_air',
+        face: hit?.normal,
+        aim: hit?.point,
+        stance: stanceWithFlags,
+        tool: choice.item ?? null,
+        swap: Boolean(choice.swap),
+        digTimeMs: choice.timeMs,
+        expectedMs,
+        approachMs,
+        airMarginMs,
+        needsSettle,
+        hazards: hazardCheck.hazards,
+      };
+    }
+
+    return {
+      ok: true,
+      face: hit?.normal,
+      aim: hit?.point,
+      delta: hit?.delta,
+      support: hit?.support,
+      stance: stanceWithFlags,
+      tool: choice.item ?? null,
+      swap: Boolean(choice.swap),
+      digTimeMs: choice.timeMs,
+      expectedMs,
+      approachMs,
+      airMarginMs,
+      needsSettle,
+      hazards: hazardCheck.hazards,
+    };
+  };
+
+  const geom = new WorldGeometry(view);
+  const currentGrounded = isGroundedAt(view, normalizedPose);
+  const currentSubmerged = isPoseSubmerged(view, normalizedPose);
+  const reach = intent.verifiedHit ? { hit: intent.verifiedHit }
+    : intent.diagnose !== false ? geom.diagnoseHit('dig', normalizedPose, targetPos)
+    : { hit: geom.hit('dig', normalizedPose, targetPos) };
+  const currentHit = reach.hit;
+  const reachFailure = { reason: reach.reason ?? 'out_of_reach',
+    ...(reach.occluderPos && { occluderPos: reach.occluderPos, blockerPos: reach.occluderPos }) };
+
+  // When not in emergency breath mode and currently floating underwater, prefer a grounded seabed stance.
+  if (!intent.verifiedHit && !intent.emergencyBreath && currentSubmerged && !currentGrounded) {
+    const seabedCands = findSeabedCandidates(view, geom, normalizedPose, targetPos, intent.autoApproach !== false);
+    let bestSeabed = null;
+    let firstFailure = null;
+    for (const cand of seabedCands) {
+      const q = evalStance(cand.pose, cand.hit, cand.approachMs, cand.needsSettle);
+      if (q.ok) {
+        if (!bestSeabed || (q.approachMs + q.expectedMs) < (bestSeabed.approachMs + bestSeabed.expectedMs)) {
+          bestSeabed = q;
+        }
+      } else if (!firstFailure) {
+        firstFailure = q;
+      }
+    }
+    if (bestSeabed) return bestSeabed;
+
+    // Fallback to floating underwater dig if reachable and airMarginMs > 0
+    if (currentHit) {
+      const floatQuote = evalStance(normalizedPose, currentHit, intent.approachMs ?? 0, false);
+      if (floatQuote.ok || !firstFailure) return floatQuote;
+      return firstFailure;
+    }
+    return firstFailure ?? {
+      ok: false,
+      ...reachFailure,
+      expectedMs: Infinity,
+      stance: { ...normalizedPose.feet, feet: normalizedPose.feet, grounded: false, submerged: true },
+      needsSettle: false,
+      hazards: [],
+    };
+  }
+
+  if (!currentHit) {
+    return {
+      ok: false,
+      ...reachFailure,
+      expectedMs: Infinity,
+      stance: { ...normalizedPose.feet, feet: normalizedPose.feet, grounded: currentGrounded, submerged: currentSubmerged },
+      needsSettle: false,
+      hazards: [],
+    };
+  }
+
+  return evalStance(normalizedPose, currentHit, intent.approachMs ?? 0, false);
+}
+
+export { miningWear };

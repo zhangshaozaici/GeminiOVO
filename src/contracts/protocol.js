@@ -1,0 +1,98 @@
+export const PROTOCOL_VERSION = '1.0.0';
+export const API_VERSION = '2.0.0';
+export const TARGET_MC_VERSION = '1.20.1';
+export const DEFAULT_DEFENSIVE_EDIT_ALLOWANCE = 0;
+
+export const CONNECTION_STATES = Object.freeze({
+  OFFLINE: 'offline',
+  CONNECTING: 'connecting',
+  SPAWNING: 'spawning',
+  READY: 'ready',
+});
+
+export const JOB_STATES = Object.freeze({
+  RUNNING: 'running',
+  OK: 'ok',
+  ERROR: 'error',
+  STOPPED: 'stopped',
+});
+
+export const PLAN_STATES = Object.freeze({
+  READY: 'ready',
+  RUNNING: 'running',
+  COMPLETED: 'completed',
+  NEEDS_ATTENTION: 'needs_attention',
+  OWNER_HOLD: 'owner_hold',
+  CANCELLED: 'cancelled',
+});
+
+export const EFFECT_CERTAINTY = Object.freeze({
+  CONFIRMED: 'confirmed',
+  PARTIAL: 'partial',
+  UNKNOWN: 'unknown',
+});
+
+const EFFECT_RANK = Object.freeze({
+  [EFFECT_CERTAINTY.CONFIRMED]: 0,
+  [EFFECT_CERTAINTY.PARTIAL]: 1,
+  [EFFECT_CERTAINTY.UNKNOWN]: 2,
+});
+
+export function mergeEffects(...values) {
+  let worst = EFFECT_CERTAINTY.CONFIRMED;
+  for (const value of values) {
+    if (value && (EFFECT_RANK[value] ?? -1) > EFFECT_RANK[worst]) worst = value;
+  }
+  return worst;
+}
+
+// Self-contained so the runner can preload this function without the host protocol constants.
+export function classifyReceipt(receipt) {
+  const { effects, dispatch, reason, status, confirmed, rejected, cursorUnknown, fenced, fencedCells,
+    wholeCallNotSent, unconfirmed, hasPendingMutation, pendingWrite } = receipt ?? {};
+  const knownRejected = rejected === true || status === 'rejected' || reason === 'known_rejected' || reason === 'rejected_by_server';
+  const isNotSent = dispatch === 'notSent' || wholeCallNotSent === true;
+  const hasUnconfirmed = Array.isArray(unconfirmed) ? unconfirmed.length > 0 : Boolean(unconfirmed);
+  const knownPause = reason === 'paused_by_reflex' && (isNotSent || hasPendingMutation === false);
+  const dryFence = dispatch === 'notSent' && effects === 'confirmed';
+  const isUnknown = effects === 'unknown' || hasPendingMutation === true || cursorUnknown === true || Boolean(pendingWrite) ||
+    fenced === true || Boolean(fencedCells?.length) || (reason === 'write_fence' && !dryFence) ||
+    hasUnconfirmed || (!knownPause && (dispatch === 'inDoubt' ||
+      (dispatch === 'sent' && !knownRejected && confirmed !== true && effects !== 'confirmed' && effects !== 'partial')));
+  const isReflexPause = !isUnknown && reason === 'paused_by_reflex';
+  const isPartial = !isUnknown && effects === 'partial';
+  const isRejected = !isUnknown && !isReflexPause && knownRejected;
+  const outcome = isUnknown ? 'unknown' : isReflexPause ? 'paused_by_reflex' : isRejected ? 'rejected' :
+    isPartial ? 'partial' : isNotSent ? 'not_sent' : 'confirmed';
+  return { outcome, isUnknown, isPartial, isNotSent, isRejected, isReflexPause, canContinue: !isUnknown };
+}
+
+export const LIMITS = Object.freeze({
+  RUN_SCRIPT_SYNC_WAIT_MS: 25_000,
+  RUN_SCRIPT_WALL_MS: 20 * 60 * 1_000,
+  RUN_SCRIPT_MAX_API_CALLS: 400,
+  RUN_SCRIPT_PLAYBOOK_MAX_WRITE_CALLS: 400,
+  RUN_SCRIPT_PLAYBOOK_MAX_READ_CALLS: 1600,
+  RUN_SCRIPT_MAX_CONCURRENT_WRITES: 1,
+  SCRIPT_PIPELINE_MAX_STEPS: 24,
+  SCRIPT_PIPELINE_MAX_PLANS: 32,
+  SCRIPT_MAX_SAY_CALLS: 5,
+  GET_EVENTS_MIN_WAIT_S: 0,
+  GET_EVENTS_MAX_WAIT_S: 50,
+  GET_EVENTS_DEFAULT_WAIT_S: 45,
+  EVENT_LOG_CAPACITY: 200,
+  STDOUT_MAX_CHARS: 6_000,
+  STDERR_MAX_CHARS: 12_000,
+  STDERR_RECORD_MAX_CHARS: 4_000,
+  RETURNED_MAX_CHARS: 32_768,
+  RETURNED_INLINE_MAX_CHARS: 2_400,
+  SAY_MAX_CHARS: 200,
+  SAY_MIN_INTERVAL_MS: 600,
+  PLACEMENT_CONFIRM_TIMEOUT_MS: 5_000,
+  SCAN_AROUND_DEFAULT_RADIUS: 8,
+  SCAN_AROUND_MIN_RADIUS: 4,
+  SCAN_AROUND_MAX_RADIUS: 24,
+  BUILD_SMALL_MAX_REACH: 4.4,
+  DEFAULT_DAEMON_HOST: '127.0.0.1',
+  DEFAULT_DAEMON_PORT: 38471,
+});

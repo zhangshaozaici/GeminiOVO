@@ -1,0 +1,793 @@
+import * as acorn from 'acorn';
+import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, relative, resolve, isAbsolute } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ContractError, ERROR_CODES as E, PLAYBOOK_IDS as BUILTIN_PLAYBOOK_IDS, WRITE_CAPABILITY_IDS, classifyReceipt } from '../contracts/index.js';
+
+export { BUILTIN_PLAYBOOK_IDS };
+export const PLAYBOOK_RUNTIME_VERSION = 1;
+export const DEFAULT_OVERRIDE_DIR = join(homedir(), '.gemini-ovo', 'playbooks');
+
+const BUILTIN_DIR = fileURLToPath(new URL('./playbooks', import.meta.url));
+const ITEM_CATALOG_PATH = fileURLToPath(new URL('../contracts/item-catalog.js', import.meta.url));
+const PLAYBOOK_ALLOWLIST = new Set(BUILTIN_PLAYBOOK_IDS);
+const BOX_HELPERS_PLAYBOOKS = new Set(['survey', 'gather', 'travel', 'transfer', 'place']);
+const MINING_HELPERS_PLAYBOOKS = new Set(['survey', 'gather']);
+const CONTAINER_HELPERS_PLAYBOOKS = new Set(['survey', 'transfer', 'sustain', 'produce']);
+const CRAFT_HELPERS_PLAYBOOKS = new Set(['sustain', 'produce']);
+export const COMPOSING_BUILTIN_PLAYBOOKS = Object.freeze(new Set());
+export const NON_COMPOSING_BUILTIN_PLAYBOOKS = Object.freeze(
+  new Set(BUILTIN_PLAYBOOK_IDS.filter((id) => !COMPOSING_BUILTIN_PLAYBOOKS.has(id)))
+);
+const VALID_MODULE_ID_RE = /^[a-z][a-z0-9_]{0,31}$/;
+
+const MAX_OVERRIDE_BYTES = 256 * 1024;
+const MAX_OVERRIDE_CACHE_ENTRIES = 256;
+const MAX_PRELOAD_CACHE_ENTRIES = 64;
+const BUILTIN_COMPILED_CACHE = new Map();
+const OVERRIDE_CACHE = new Map();
+const PRELOAD_CODE_CACHE = new Map();
+const TOKEN_DELIMITERS = new Set(['(', ')', '[', ']', '{', '}', ',', ';', ':']);
+const WORD_TOKENS = new Set(['name', 'privateId', 'num']);
+const wordToken = ({ type }) => Boolean(type.keyword || WORD_TOKENS.has(type.label));
+
+function canRemoveTokenSpace(left, right) {
+  const a = left.type.label, b = right.type.label;
+  if (TOKEN_DELIMITERS.has(a) || TOKEN_DELIMITERS.has(b) || a === 'string' || b === 'string') return true;
+  // Keep regex flags, numeric dots, and neighbouring operators distinct.
+  if (a === 'regexp' || b === 'regexp' || (a === 'num' && (b === '.' || b === '...')) ||
+      (a === '.' && b === 'num')) return false;
+  return wordToken(left) !== wordToken(right);
+}
+const CACHE_STATS = {
+  builtinCompiles: 0,
+  overrideCompiles: 0,
+  preloadHits: 0,
+  preloadMisses: 0,
+};
+
+export function getPlaybookCacheStats() {
+  return {
+    builtinSize: BUILTIN_COMPILED_CACHE.size,
+    overrideSize: OVERRIDE_CACHE.size,
+    preloadSize: PRELOAD_CODE_CACHE.size,
+    ...CACHE_STATS,
+  };
+}
+
+function getBuiltinCompiled(id) {
+  if (BUILTIN_COMPILED_CACHE.has(id)) {
+    return BUILTIN_COMPILED_CACHE.get(id);
+  }
+  const src = id === 'protocol' ? `export ${classifyReceipt.toString()}`
+    : readFileSync(id === 'item-catalog' ? ITEM_CATALOG_PATH : join(BUILTIN_DIR, `${id}.js`), 'utf8');
+  const iife = compileSingleFileEsm(src, id, { compactLayout:true });
+  CACHE_STATS.builtinCompiles++;
+  BUILTIN_COMPILED_CACHE.set(id, iife);
+  return iife;
+}
+
+export function validatePlaybookId(id) {
+  if (typeof id !== 'string' || !VALID_MODULE_ID_RE.test(id) || !PLAYBOOK_ALLOWLIST.has(id)) {
+    throw new ContractError(E.BAD_ARGUMENT, `Unknown or disallowed playbook "${String(id)}".`, {
+      hint: `Allowed playbooks: ${BUILTIN_PLAYBOOK_IDS.join(', ')}`,
+    });
+  }
+  return id;
+}
+
+function scanOverrideDir(overrideDir) {
+  if (!overrideDir) return { realDir: null, dirStat: null, presentFiles: null };
+  let realDir;
+  let dirStat;
+  try {
+    realDir = realpathSync(overrideDir);
+    dirStat = statSync(realDir);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { realDir: null, dirStat: null, presentFiles: null };
+    }
+    throw err;
+  }
+  if (!dirStat.isDirectory()) {
+    return { realDir: null, dirStat: null, presentFiles: null };
+  }
+  let names;
+  try {
+    names = readdirSync(realDir);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { realDir: null, dirStat: null, presentFiles: null };
+    }
+    throw err;
+  }
+  const presentFiles = new Set(
+    process.platform === 'win32' ? names.map((n) => n.toLowerCase()) : names
+  );
+  return { realDir, dirStat, presentFiles };
+}
+
+function isContainedInDir(realDir, targetPath) {
+  const rel = relative(realDir, targetPath);
+  return Boolean(rel && !rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function readBoundedFd(fd, maxBytes, moduleId) {
+  const chunks = [];
+  let totalBytes = 0;
+  const chunkBuf = Buffer.allocUnsafe(16 * 1024);
+  while (true) {
+    const remaining = maxBytes + 1 - totalBytes;
+    const toRead = Math.min(chunkBuf.length, remaining);
+    const bytesRead = readSync(fd, chunkBuf, 0, toRead, null);
+    if (bytesRead === 0) break;
+    totalBytes += bytesRead;
+    if (totalBytes > maxBytes) {
+      throw new ContractError(
+        E.BAD_ARGUMENT,
+        `Override "${moduleId}" exceeds max size of ${maxBytes} bytes (${totalBytes}+ bytes).`
+      );
+    }
+    chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+  }
+  if (chunks.length === 0) return Buffer.alloc(0);
+  return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
+}
+
+function resolveSafeOverrideStat(realOverrideDir, moduleId, expectedDirStat = null) {
+  if (typeof moduleId !== 'string' || !VALID_MODULE_ID_RE.test(moduleId)) {
+    throw new ContractError(E.BAD_ARGUMENT, `Invalid playbook module name "${String(moduleId)}".`);
+  }
+  if (moduleId !== 'helpers' && !PLAYBOOK_ALLOWLIST.has(moduleId)) {
+    throw new ContractError(E.BAD_ARGUMENT, `Disallowed playbook override "${moduleId}".`);
+  }
+  let preRealDir;
+  let preDirStat;
+  try {
+    preRealDir = realpathSync(realOverrideDir);
+    preDirStat = statSync(realOverrideDir);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return null;
+    throw err;
+  }
+  if (
+    preRealDir !== realOverrideDir ||
+    !preDirStat.isDirectory() ||
+    (expectedDirStat && (preDirStat.dev !== expectedDirStat.dev || preDirStat.ino !== expectedDirStat.ino))
+  ) {
+    throw new ContractError(E.BAD_ARGUMENT, `Unsafe override directory swap detected for "${moduleId}".`);
+  }
+  const candidate = resolve(realOverrideDir, `${moduleId}.js`);
+  const lexRel = relative(realOverrideDir, candidate);
+  if (!lexRel || lexRel.startsWith('..') || isAbsolute(lexRel) || lexRel !== `${moduleId}.js`) {
+    throw new ContractError(E.BAD_ARGUMENT, `Unsafe override path for "${moduleId}".`);
+  }
+  let realTarget;
+  try {
+    realTarget = realpathSync(candidate);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return null;
+    throw err;
+  }
+  if (!isContainedInDir(realOverrideDir, realTarget)) {
+    throw new ContractError(E.BAD_ARGUMENT, `Unsafe override symlink/path for "${moduleId}".`);
+  }
+  let fd = -1;
+  let st;
+  let buf;
+  try {
+    // Node node:fs lacks openat(dirfd); O_NOFOLLOW blocks symlink follow atomically on POSIX (0 on Windows).
+    fd = openSync(candidate, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new ContractError(E.BAD_ARGUMENT, `Override target for "${moduleId}" must be a regular file.`);
+    }
+    if (st.size > MAX_OVERRIDE_BYTES) {
+      throw new ContractError(E.BAD_ARGUMENT, `Override "${moduleId}" exceeds max size of ${MAX_OVERRIDE_BYTES} bytes (${st.size} bytes).`);
+    }
+    const postRealDir = realpathSync(realOverrideDir);
+    const postDirStat = statSync(realOverrideDir);
+    if (
+      postRealDir !== realOverrideDir ||
+      !postDirStat.isDirectory() ||
+      postDirStat.dev !== preDirStat.dev ||
+      postDirStat.ino !== preDirStat.ino
+    ) {
+      throw new ContractError(E.BAD_ARGUMENT, `Unsafe override directory swap detected for "${moduleId}".`);
+    }
+    const postRealTarget = realpathSync(candidate);
+    if (postRealTarget !== realTarget || !isContainedInDir(realOverrideDir, postRealTarget)) {
+      throw new ContractError(E.BAD_ARGUMENT, `Unsafe override symlink/path swap detected for "${moduleId}".`);
+    }
+    const lst = lstatSync(postRealTarget);
+    if (!lst.isFile() || st.dev !== lst.dev || st.ino !== lst.ino) {
+      throw new ContractError(E.BAD_ARGUMENT, `Unsafe override swap detected for "${moduleId}".`);
+    }
+    buf = readBoundedFd(fd, MAX_OVERRIDE_BYTES, moduleId);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return null;
+    if (err?.code === 'ELOOP') {
+      throw new ContractError(E.BAD_ARGUMENT, `Unsafe override symlink detected for "${moduleId}".`);
+    }
+    throw err;
+  } finally {
+    if (fd !== -1) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+  const hash = createHash('sha256').update(buf).digest('hex');
+  return { realpath: realTarget, mtimeMs: st.mtimeMs, size: buf.length, hash, buf };
+}
+
+function loadOverrideModule(realOverrideDir, presentFiles, moduleId, dirStat = null) {
+  if (!realOverrideDir) {
+    return { present: false, iife: null, err: null, sig: `${moduleId}:builtin` };
+  }
+  const cacheKey = `${realOverrideDir}\0${moduleId}`;
+  if (!presentFiles?.has(`${moduleId}.js`)) {
+    OVERRIDE_CACHE.delete(cacheKey);
+    return { present: false, iife: null, err: null, sig: `${moduleId}:builtin` };
+  }
+  let st;
+  try {
+    st = resolveSafeOverrideStat(realOverrideDir, moduleId, dirStat);
+  } catch (err) {
+    OVERRIDE_CACHE.delete(cacheKey);
+    throw err;
+  }
+  if (!st) {
+    OVERRIDE_CACHE.delete(cacheKey);
+    return { present: false, iife: null, err: null, sig: `${moduleId}:builtin` };
+  }
+  const cached = OVERRIDE_CACHE.get(cacheKey);
+  if (cached && cached.realpath === st.realpath && cached.mtimeMs === st.mtimeMs && cached.hash === st.hash) {
+    const sig = cached.err
+      ? `${moduleId}:err:${st.realpath}:${st.hash}`
+      : `${moduleId}:ovr:${st.realpath}:${st.hash}`;
+    return { present: true, iife: cached.iife, err: cached.err, sig };
+  }
+
+  const src = st.buf.toString('utf8');
+  let iife = null;
+  let err = null;
+  try {
+    iife = compileSingleFileEsm(src, moduleId);
+    new Function('return ' + iife);
+  } catch (compileErr) {
+    iife = null;
+    const msg = compileErr?.message ?? String(compileErr);
+    const detail = msg.startsWith(`Invalid playbook "${moduleId}": `)
+      ? msg.slice(`Invalid playbook "${moduleId}": `.length)
+      : msg;
+    err = compileErr instanceof ContractError && detail === msg
+      ? compileErr
+      : new ContractError(E.BAD_ARGUMENT, `Invalid playbook override "${moduleId}": ${detail}`);
+  }
+  CACHE_STATS.overrideCompiles++;
+  if (OVERRIDE_CACHE.size >= MAX_OVERRIDE_CACHE_ENTRIES && !OVERRIDE_CACHE.has(cacheKey)) {
+    const oldestKey = OVERRIDE_CACHE.keys().next().value;
+    if (oldestKey !== undefined) OVERRIDE_CACHE.delete(oldestKey);
+  }
+  OVERRIDE_CACHE.set(cacheKey, {
+    realpath: st.realpath,
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    hash: st.hash,
+    iife,
+    err,
+  });
+  const sig = err
+    ? `${moduleId}:err:${st.realpath}:${st.hash}`
+    : `${moduleId}:ovr:${st.realpath}:${st.hash}`;
+  return { present: true, iife, err, sig };
+}
+
+function walkAst(node, visitor, parent = null, key = null) {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i++) walkAst(node[i], visitor, parent, key);
+    return;
+  }
+  if (typeof node.type !== 'string') return;
+  visitor(node, parent, key);
+  for (const k of Object.keys(node)) {
+    if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range') continue;
+    const child = node[k];
+    if (child && typeof child === 'object') walkAst(child, visitor, node, k);
+  }
+}
+
+function isNonComputedKeyOrMember(node, parent, key) {
+  if (!parent) return false;
+  if (parent.type === 'MemberExpression' && key === 'property' && !parent.computed) return true;
+  if ((parent.type === 'Property' || parent.type === 'MethodDefinition' || parent.type === 'PropertyDefinition') && key === 'key' && !parent.computed) {
+    return true;
+  }
+  if (parent.type === 'ExportSpecifier' && key === 'exported') return true;
+  return false;
+}
+
+function checkForbiddenImportOrRequire(ast, { allowTypeofRequire = true, onIdentifier = null } = {}) {
+  walkAst(ast, (node, parent, key) => {
+    if (node.type === 'ImportDeclaration' || node.type === 'ImportExpression') {
+      throw new SyntaxError('Module imports are not available to scripts.');
+    }
+    if (node.type === 'MetaProperty' && node.meta?.name === 'import') {
+      throw new SyntaxError('Module imports are not available to scripts.');
+    }
+    if (node.type !== 'Identifier') return;
+    onIdentifier?.(node.name);
+    if (node.name !== 'import' && node.name !== 'require') return;
+    if (isNonComputedKeyOrMember(node, parent, key)) return;
+    if (
+      node.name === 'require' &&
+      allowTypeofRequire &&
+      parent?.type === 'UnaryExpression' &&
+      parent.operator === 'typeof' &&
+      key === 'argument'
+    ) {
+      return;
+    }
+    if (node.name === 'require') {
+      throw new SyntaxError('Module imports and require() are not available to scripts.');
+    }
+    throw new SyntaxError('Module imports are not available to scripts.');
+  });
+}
+
+function collectPatternBindings(pattern, out = []) {
+  if (!pattern || typeof pattern !== 'object') return out;
+  switch (pattern.type) {
+    case 'Identifier':
+      out.push(pattern.name);
+      break;
+    case 'ObjectPattern':
+      for (const prop of pattern.properties) {
+        if (prop.type === 'RestElement') collectPatternBindings(prop.argument, out);
+        else collectPatternBindings(prop.value, out);
+      }
+      break;
+    case 'ArrayPattern':
+      for (const elem of pattern.elements) {
+        if (elem) collectPatternBindings(elem, out);
+      }
+      break;
+    case 'RestElement':
+      collectPatternBindings(pattern.argument, out);
+      break;
+    case 'AssignmentPattern':
+      collectPatternBindings(pattern.left, out);
+      break;
+  }
+  return out;
+}
+
+/**
+ * Validates script/preload source via Acorn AST before entering the isolated worker.
+ */
+export function assertNoModuleImports(source, { isAsyncRoot = true, allowTypeofRequire = true } = {}) {
+  if (typeof source !== 'string') return;
+  const wrapped = isAsyncRoot
+    ? `(async function(){\n"use strict";\n${source}\n})`
+    : `"use strict";\n${source}`;
+  let ast;
+  try {
+    ast = acorn.parse(wrapped, { ecmaVersion: 'latest', sourceType: 'script' });
+  } catch (err) {
+    if (err instanceof SyntaxError && /(?:import|require|\\u)/i.test(source)) {
+      throw new SyntaxError('Module imports and require() are not available to scripts.');
+    }
+    return;
+  }
+  checkForbiddenImportOrRequire(ast, { allowTypeofRequire });
+}
+
+/**
+ * Converts a single-file ESM playbook module (with zero cross-file imports)
+ * into a pure-JS IIFE string returning a frozen exports object.
+ */
+export function compileSingleFileEsm(source, moduleLabel = 'playbook', { compactLayout = false } = {}) {
+  if (typeof source !== 'string') {
+    throw new ContractError(E.BAD_ARGUMENT, `Playbook "${moduleLabel}" source must be a string.`);
+  }
+  const comments = [];
+  const tokens = compactLayout ? [] : null;
+  let ast;
+  try {
+    ast = acorn.parse(source, {
+      ecmaVersion: 'latest',
+      sourceType: 'script',
+      allowImportExportEverywhere: true,
+      onComment: comments,
+      ...(tokens ? { onToken: tokens } : {}),
+    });
+  } catch (err) {
+    throw new ContractError(E.BAD_ARGUMENT, `Invalid playbook "${moduleLabel}": ${err?.message ?? err}`);
+  }
+
+  const usedIdents = new Set();
+  try {
+    checkForbiddenImportOrRequire(ast, {
+      allowTypeofRequire: false,
+      onIdentifier: (name) => usedIdents.add(name),
+    });
+  } catch (err) {
+    throw new ContractError(E.BAD_ARGUMENT, `Playbook "${moduleLabel}": ${err?.message ?? err}`);
+  }
+
+  let defaultBinding = '__ovo_default__';
+  let defaultSuffix = 1;
+  while (usedIdents.has(defaultBinding)) {
+    defaultBinding = `__ovo_default_${defaultSuffix++}__`;
+  }
+
+  walkAst(ast, (node, parent) => {
+    if (
+      (node.type === 'ExportNamedDeclaration' || node.type === 'ExportDefaultDeclaration' || node.type === 'ExportAllDeclaration') &&
+      parent !== ast
+    ) {
+      throw new ContractError(E.BAD_ARGUMENT, `Unexpected nested export in "${moduleLabel}".`);
+    }
+  });
+
+  const replacements = [];
+  const exportedBindings = [];
+
+  for (const node of ast.body) {
+    if (node.type === 'ExportAllDeclaration') {
+      throw new ContractError(E.BAD_ARGUMENT, `Re-export "*" is disallowed in "${moduleLabel}".`);
+    }
+    if (node.type === 'ExportNamedDeclaration') {
+      if (node.source) {
+        throw new ContractError(E.BAD_ARGUMENT, `Cross-file re-export is disallowed in "${moduleLabel}".`);
+      }
+      if (node.declaration) {
+        replacements.push({ start: node.start, end: node.declaration.start, text: '' });
+        if (node.declaration.type === 'FunctionDeclaration' || node.declaration.type === 'ClassDeclaration') {
+          if (!node.declaration.id?.name) {
+            throw new ContractError(E.BAD_ARGUMENT, `Unnamed exported declaration in "${moduleLabel}".`);
+          }
+          exportedBindings.push({ local: node.declaration.id.name, exported: node.declaration.id.name });
+        } else if (node.declaration.type === 'VariableDeclaration') {
+          for (const decl of node.declaration.declarations) {
+            for (const name of collectPatternBindings(decl.id)) {
+              exportedBindings.push({ local: name, exported: name });
+            }
+          }
+        }
+      } else {
+        replacements.push({ start: node.start, end: node.end, text: '' });
+        for (const spec of node.specifiers) {
+          const exported = spec.exported.type === 'Literal' ? String(spec.exported.value) : spec.exported.name;
+          exportedBindings.push({ local: spec.local.name, exported });
+        }
+      }
+      continue;
+    }
+    if (node.type === 'ExportDefaultDeclaration') {
+      const decl = node.declaration;
+      if ((decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') && decl.id?.name) {
+        replacements.push({ start: node.start, end: decl.start, text: '' });
+        exportedBindings.push({ local: decl.id.name, exported: 'default' });
+      } else if (decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') {
+        replacements.push({ start: node.start, end: decl.start, text: `const ${defaultBinding} = (` });
+        replacements.push({ start: decl.end, end: decl.end, text: ');' });
+        exportedBindings.push({ local: defaultBinding, exported: 'default' });
+      } else {
+        replacements.push({ start: node.start, end: decl.start, text: `const ${defaultBinding} = ` });
+        exportedBindings.push({ local: defaultBinding, exported: 'default' });
+      }
+    }
+  }
+
+  const overlapsExport = (start, end) => replacements.some(r => start < r.end && r.start < end);
+  const lineBreak = /[\r\n\u2028\u2029]/;
+  const triviaEdits = [];
+  if (tokens) {
+    for (let i = 0; i < tokens.length; i++) {
+      const left = tokens[i - 1], right = tokens[i];
+      const start = left?.end ?? 0, end = right.start;
+      if (start === end || overlapsExport(start, end)) continue;
+      const gap = source.slice(start, end);
+      // Keep line breaks except at structural boundaries where they cannot affect parsing.
+      const text = !left || right.type.label === 'eof' ? '' :
+        lineBreak.test(gap) && !['(', '[', '{', ';', ',', ':'].includes(left.type.label) &&
+          ![')', ']', '}', ';', ','].includes(right.type.label) ? '\n' :
+          canRemoveTokenSpace(left, right) ? '' : ' ';
+      if (text !== gap) triviaEdits.push({ start, end, text });
+    }
+  } else {
+    for (const { start, end } of comments) {
+      if (!overlapsExport(start, end)) triviaEdits.push({ start, end, text: lineBreak.test(source.slice(start, end)) ? '\n' : ' ' });
+    }
+  }
+
+  const allEdits = [...replacements, ...triviaEdits].sort((a, b) => (a.start - b.start) || (a.end - b.end));
+  let rewritten = '';
+  let pos = 0;
+  for (const r of allEdits) {
+    rewritten += source.slice(pos, r.start) + r.text;
+    pos = r.end;
+  }
+  rewritten += source.slice(pos);
+
+  const declaredExports = compactLayout && ast.body.every(n => n.type !== 'ExportNamedDeclaration' || n.declaration);
+  const exportLines = declaredExports ? [
+    `const __exports={__proto__:null,${exportedBindings.map(({ local, exported }) =>
+      local === exported && local !== '__proto__' ? local : `[${JSON.stringify(exported)}]:${local}`).join(',')}};`,
+    'for(const k in __exports)if(__exports[k]===void 0)delete __exports[k];',
+  ] : [
+    'const __exports = Object.create(null);',
+    ...exportedBindings.map(({ local, exported }) =>
+      `if (typeof ${local} !== 'undefined') __exports[${JSON.stringify(exported)}] = ${local};`),
+  ];
+
+  return [
+    '(() => {',
+    '  \'use strict\';',
+    rewritten,
+    ...exportLines.map((l) => '  ' + l),
+    '  return Object.freeze(__exports);',
+    '})()',
+  ].join('\n');
+}
+
+/**
+ * Loads compiled built-in item-catalog + helpers + 8 playbooks and overlays stat-keyed
+ * overrides from `overrideDir` so hotfixes in `~/.gemini-ovo/playbooks/<id>.js` take
+ * effect immediately while unchanged modules hit O(1) caches.
+ */
+export function loadPlaybookRuntime({ overrideDir = DEFAULT_OVERRIDE_DIR, playbook = null, mode = 'auto' } = {}) {
+  const requestedPlaybook = playbook != null ? validatePlaybookId(playbook) : null;
+  const { realDir: realOverrideDir, dirStat, presentFiles } = scanOverrideDir(overrideDir);
+
+  const overridesApplied = [];
+  const overrideErrors = Object.create(null);
+  const sigParts = [];
+
+  const helperMod = loadOverrideModule(realOverrideDir, presentFiles, 'helpers', dirStat);
+  if (helperMod.err) {
+    throw helperMod.err;
+  }
+  if (helperMod.present) overridesApplied.push('helpers');
+  sigParts.push(helperMod.sig);
+
+  // The requested override (and overridden helpers) may compose other books.
+  // An unrelated file must not change a non-composing built-in's preload.
+  const useSingle = requestedPlaybook !== null && (mode === 'single' || (
+    mode !== 'all' && !helperMod.present && !presentFiles?.has(`${requestedPlaybook}.js`) &&
+    NON_COMPOSING_BUILTIN_PLAYBOOKS.has(requestedPlaybook)
+  ));
+  const effectiveMode = useSingle ? `single:${requestedPlaybook}` : 'all';
+  const targetIds = useSingle ? [requestedPlaybook] : BUILTIN_PLAYBOOK_IDS;
+  const resolvedPlaybooks = new Map();
+  for (const id of targetIds) {
+    validatePlaybookId(id);
+    let mod;
+    try {
+      mod = loadOverrideModule(realOverrideDir, presentFiles, id, dirStat);
+    } catch (err) {
+      const overrideErr = err instanceof ContractError
+        ? err
+        : new ContractError(E.BAD_ARGUMENT, `Invalid playbook override "${id}": ${err?.message ?? err}`);
+      mod = { present: true, iife: null, err: overrideErr, sig: `${id}:patherr:${overrideErr.message}` };
+    }
+
+    if (mod.err) {
+      if (requestedPlaybook === id) {
+        throw mod.err;
+      }
+      overrideErrors[id] = mod.err.message;
+    } else if (mod.present && mod.iife !== null) {
+      overridesApplied.push(id);
+    }
+
+    sigParts.push(mod.sig);
+    resolvedPlaybooks.set(id, mod);
+  }
+
+  const hasAnyOverride = overridesApplied.length > 0 || Object.keys(overrideErrors).length > 0;
+  const preloadTrusted = !hasAnyOverride;
+
+  const preloadCacheKey = `${effectiveMode}\0${sigParts.join('|')}`;
+  const cachedPreload = PRELOAD_CODE_CACHE.get(preloadCacheKey);
+  if (cachedPreload) {
+    CACHE_STATS.preloadHits++;
+    return {
+      preloadCode: cachedPreload.preloadCode,
+      preloadTrusted: cachedPreload.preloadTrusted,
+      mode: cachedPreload.mode,
+      overridesApplied: [...cachedPreload.overridesApplied],
+      ...(cachedPreload.overrideErrors ? { overrideErrors: { ...cachedPreload.overrideErrors } } : {}),
+      version: PLAYBOOK_RUNTIME_VERSION,
+      playbooks: BUILTIN_PLAYBOOK_IDS,
+    };
+  }
+  CACHE_STATS.preloadMisses++;
+
+  const itemCatalogIife = getBuiltinCompiled('item-catalog');
+  const protocolIife = getBuiltinCompiled('protocol');
+  const coreHelpersIife = getBuiltinCompiled('core-helpers');
+  const includeAllHelpers = effectiveMode === 'all' || helperMod.present;
+  const optionalHelperDefs = [
+    ['__BOX_HELPERS', 'box-helpers', BOX_HELPERS_PLAYBOOKS],
+    ['__MINING_HELPERS', 'mining-helpers', MINING_HELPERS_PLAYBOOKS],
+    ['__CONTAINER_HELPERS', 'container-helpers', CONTAINER_HELPERS_PLAYBOOKS],
+    ['__CRAFT_HELPERS', 'craft-helpers', CRAFT_HELPERS_PLAYBOOKS],
+  ];
+  const helperIife = helperMod.present && helperMod.iife !== null
+    ? helperMod.iife
+    : getBuiltinCompiled('helpers');
+
+  const playbookEntries = [];
+  for (const id of targetIds) {
+    const mod = resolvedPlaybooks.get(id);
+    if (mod.err) {
+      const errMsg = JSON.stringify(mod.err.message);
+      playbookEntries.push(
+        `  ${id}: () => Object.freeze({ META: Object.freeze({ id: ${JSON.stringify(id)}, version: 1, broken: true }), async run() { throw new Error(${errMsg}); } })`
+      );
+      continue;
+    }
+    if (mod.present && mod.iife !== null) {
+      playbookEntries.push(`  ${id}: () => (${mod.iife})`);
+    } else {
+      const iife = getBuiltinCompiled(id);
+      playbookEntries.push(`  ${id}: () => (${iife})`);
+    }
+  }
+
+  const preloadCode = [
+    '(() => {',
+    '  \'use strict\';',
+    `  Object.defineProperty(globalThis, '__ITEM_CATALOG', { value: ${itemCatalogIife} });`,
+    `  Object.defineProperty(globalThis, '__PROTOCOL', { value: ${protocolIife} });`,
+    `  Object.defineProperty(globalThis, '__CORE_HELPERS', { value: ${coreHelpersIife} });`,
+    ...optionalHelperDefs.filter(([, , books]) => includeAllHelpers || books.has(requestedPlaybook))
+      .map(([key, id]) => `  Object.defineProperty(globalThis, ${JSON.stringify(key)}, { value: ${getBuiltinCompiled(id)} });`),
+    `  const __mod_helpers = ${helperIife};`,
+    '  const __PLAYBOOK_FACTORIES = Object.freeze({',
+    playbookEntries.join(',\n'),
+    '  });',
+    '  const __PLAYBOOK_CACHE = Object.create(null);',
+    '  function __loadPlaybook(id) {',
+    '    if (typeof id !== \'string\' || !Object.hasOwn(__PLAYBOOK_FACTORIES, id)) return null;',
+    '    if (!Object.hasOwn(__PLAYBOOK_CACHE, id)) {',
+    '      __PLAYBOOK_CACHE[id] = __PLAYBOOK_FACTORIES[id]();',
+    '    }',
+    '    return __PLAYBOOK_CACHE[id];',
+    '  }',
+    `  const __OVERRIDES = Object.freeze(${JSON.stringify(overridesApplied)});`,
+    `  const __VERSION = ${PLAYBOOK_RUNTIME_VERSION};`,
+    `  const __IDS = Object.freeze(${JSON.stringify(BUILTIN_PLAYBOOK_IDS)});`,
+    `  const __WRITE_IDS = new Set(${JSON.stringify(WRITE_CAPABILITY_IDS.map(id=>id.slice(3)))});`,
+    '  const __mcRef = typeof globalThis.mc === \'object\' && globalThis.mc !== null ? globalThis.mc : null;',
+    '  let __helpersBase = null;',
+    '  function __wrapMc(rawMc, state) {',
+    '    if (!rawMc) return null;',
+    '    const wrapped = Object.create(null);',
+    '    for (const key of Object.keys(rawMc)) {',
+    '      const fn = rawMc[key];',
+    '      if (typeof fn !== \'function\') continue;',
+    '      if (__WRITE_IDS.has(key)) {',
+    '        wrapped[key] = Object.freeze((args) => { state.writeUsed++; return fn(args); });',
+    '      } else {',
+    '        wrapped[key] = Object.freeze((args) => {',
+    '          if (key === \'say\') state.sayUsed++;',
+    '          state.readUsed++;',
+    '          return fn(args);',
+    '        });',
+    '      }',
+    '    }',
+    '    return Object.freeze(wrapped);',
+    '  }',
+    '  const __lib = Object.freeze({',
+    '    VERSION: __VERSION,',
+    '    overridesApplied: __OVERRIDES,',
+    "    tactical: () => (typeof globalThis.__GET_TACTICAL === 'function' ? globalThis.__GET_TACTICAL() : null),",
+    '    get helpers() { return (__helpersBase ??= __mod_helpers.createHelpers(__mcRef, Object.create(null))); },',
+    '    list() { return __IDS; },',
+    '    meta(id) {',
+    '      const mod = __loadPlaybook(id);',
+    '      return mod?.META ? Object.freeze({ ...mod.META, overridden: __OVERRIDES.includes(id) }) : null;',
+    '    },',
+    '    async run(id, params = {}, opts = {}) {',
+    '      const mod = __loadPlaybook(id);',
+    '      if (!mod) {',
+    '        throw new Error(\'Unknown playbook: \' + String(id));',
+    '      }',
+    '      const fn = typeof mod.run === \'function\' ? mod.run : mod.default;',
+    '      if (typeof fn !== \'function\') {',
+    '        throw new Error(\'Playbook missing run export: \' + id);',
+    '      }',
+    '      const mcTarget = opts?.mc ?? __mcRef;',
+    '      const state = {',
+    '        playbook: id,',
+    '        startedAt: Date.now(),',
+    '        writeUsed: 0,',
+    '        readUsed: 0,',
+    '        sayUsed: 0,',
+    '        maxWriteCalls: opts?.maxWriteCalls ?? 400,',
+    '        maxReadCalls: opts?.maxReadCalls ?? 1600,',
+    '        maxSayCalls: opts?.maxSayCalls ?? 5,',
+    '        wallMs: Number.isFinite(opts?.wallMs) ? opts.wallMs : null,',
+    '        lastCheckpoint: null,',
+    '      };',
+    '      const countedMc = __wrapMc(mcTarget, state);',
+    '      const runHelpers = __mod_helpers.createHelpers(countedMc, state);',
+    '      const budget = Object.freeze({',
+    '        get writeUsed() { return state.writeUsed; },',
+    '        get readUsed() { return state.readUsed; },',
+    '        get maxWriteCalls() { return state.maxWriteCalls; },',
+    '        get maxReadCalls() { return state.maxReadCalls; },',
+    '        get wallMs() { return state.wallMs; },',
+    '        remainingWrite: () => Math.max(0, state.maxWriteCalls - state.writeUsed),',
+    '        remainingRead: () => Math.max(0, state.maxReadCalls - state.readUsed),',
+    '        elapsedMs: () => Date.now() - state.startedAt,',
+    '        remainingWallMs: () => (state.wallMs == null ? Infinity : Math.max(0, state.wallMs - (Date.now() - state.startedAt))),',
+    '        nearLimit: (reserveWrite = 10, reserveRead = 20) =>',
+    '          (state.maxWriteCalls - state.writeUsed <= reserveWrite) ||',
+    '          (state.maxReadCalls - state.readUsed <= reserveRead),',
+    '      });',
+    '      const checkpoint = (data) => { state.lastCheckpoint = data; return data; };',
+    '      const emit = async (text) => {',
+    '        if (!countedMc?.say || typeof text !== \'string\') return null;',
+    '        const clean = text.replace(/[\\r\\n]/g, \' \').trim();',
+    '        if (!clean || clean.startsWith(\'/\')) return null;',
+    '        if (state.sayUsed >= state.maxSayCalls) {',
+    '          return { status: \'blocked\', sent: false, reason: \'say_limit\', effects: \'confirmed\' };',
+    '        }',
+    '        try { return await countedMc.say({ text: clean.slice(0, 200) }); } catch { return null; }',
+    '      };',
+    '      const log = (...args) => {',
+    '        if (typeof console !== \'undefined\' && typeof console.log === \'function\') console.log(...args);',
+    '      };',
+    '      const ctx = Object.freeze({',
+    "        get tactical() { return typeof globalThis.__GET_TACTICAL === 'function' ? globalThis.__GET_TACTICAL() : null; },",
+    '        mc: countedMc,',
+    '        helpers: runHelpers,',
+    '        checkpoint,',
+    '        emit,',
+    '        budget,',
+    '        log,',
+    '        runtimeCtx: opts?.runtimeCtx ?? opts ?? {},',
+    '      });',
+    '      return await fn(params ?? {}, ctx);',
+    '    },',
+    '  });',
+    '  Object.defineProperty(globalThis, \'lib\', {',
+    '    value: __lib,',
+    '    enumerable: true,',
+    '    configurable: false,',
+    '    writable: false,',
+    '  });',
+    '  return __lib;',
+    '})();',
+  ].map(line => line.trimStart()).join('\n');
+
+  const hasErrors = Object.keys(overrideErrors).length > 0;
+  if (PRELOAD_CODE_CACHE.size >= MAX_PRELOAD_CACHE_ENTRIES && !PRELOAD_CODE_CACHE.has(preloadCacheKey)) {
+    const oldestKey = PRELOAD_CODE_CACHE.keys().next().value;
+    if (oldestKey !== undefined) PRELOAD_CODE_CACHE.delete(oldestKey);
+  }
+  const resolvedMode = useSingle ? 'single' : 'all';
+  PRELOAD_CODE_CACHE.set(preloadCacheKey, {
+    preloadCode,
+    preloadTrusted,
+    mode: resolvedMode,
+    overridesApplied: Object.freeze([...overridesApplied]),
+    overrideErrors: hasErrors ? Object.freeze({ ...overrideErrors }) : null,
+  });
+
+  return {
+    preloadCode,
+    preloadTrusted,
+    mode: resolvedMode,
+    overridesApplied,
+    ...(hasErrors ? { overrideErrors } : {}),
+    version: PLAYBOOK_RUNTIME_VERSION,
+    playbooks: BUILTIN_PLAYBOOK_IDS,
+  };
+}

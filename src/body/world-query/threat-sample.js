@@ -1,0 +1,365 @@
+export const ARMOR_STATS = Object.freeze({
+  leather_helmet: { armor: 1, toughness: 0, durability: 55 },
+  leather_chestplate: { armor: 3, toughness: 0, durability: 80 },
+  leather_leggings: { armor: 2, toughness: 0, durability: 75 },
+  leather_boots: { armor: 1, toughness: 0, durability: 65 },
+  golden_helmet: { armor: 2, toughness: 0, durability: 77 },
+  golden_chestplate: { armor: 5, toughness: 0, durability: 112 },
+  golden_leggings: { armor: 3, toughness: 0, durability: 105 },
+  golden_boots: { armor: 1, toughness: 0, durability: 91 },
+  chainmail_helmet: { armor: 2, toughness: 0, durability: 165 },
+  chainmail_chestplate: { armor: 5, toughness: 0, durability: 240 },
+  chainmail_leggings: { armor: 4, toughness: 0, durability: 225 },
+  chainmail_boots: { armor: 1, toughness: 0, durability: 195 },
+  iron_helmet: { armor: 2, toughness: 0, durability: 165 },
+  iron_chestplate: { armor: 6, toughness: 0, durability: 240 },
+  iron_leggings: { armor: 5, toughness: 0, durability: 225 },
+  iron_boots: { armor: 2, toughness: 0, durability: 195 },
+  turtle_helmet: { armor: 2, toughness: 0, durability: 275 },
+  diamond_helmet: { armor: 3, toughness: 2, durability: 363 },
+  diamond_chestplate: { armor: 8, toughness: 2, durability: 528 },
+  diamond_leggings: { armor: 6, toughness: 2, durability: 495 },
+  diamond_boots: { armor: 3, toughness: 2, durability: 429 },
+  netherite_helmet: { armor: 3, toughness: 3, durability: 407 },
+  netherite_chestplate: { armor: 8, toughness: 3, durability: 592 },
+  netherite_leggings: { armor: 6, toughness: 3, durability: 555 },
+  netherite_boots: { armor: 3, toughness: 3, durability: 481 },
+});
+
+export const RANGED_THREAT_NAMES = Object.freeze(new Set([
+  'skeleton',
+  'stray',
+  'pillager',
+  'blaze',
+  'ghast',
+  'witch',
+  'illusioner',
+  'evoker',
+  'guardian',
+  'elder_guardian',
+  'shulker',
+  'bogged',
+]));
+
+export const HOSTILE_PROJECTILE_NAMES = Object.freeze(new Set([
+  'arrow',
+  'spectral_arrow',
+  'trident',
+  'fireball',
+  'small_fireball',
+  'dragon_fireball',
+  'wither_skull',
+  'shulker_bullet',
+  'llama_spit',
+  'potion',
+  'evoker_fangs',
+]));
+
+const UNBLOCKABLE_PROJECTILE_NAMES = Object.freeze(new Set([
+  'potion',
+  'dragon_fireball',
+  'evoker_fangs',
+]));
+
+function cleanEntityOrItemName(raw) {
+  if (typeof raw === 'string') return raw.replace(/^minecraft:/, '').toLowerCase();
+  if (raw && typeof raw === 'object' && typeof raw.name === 'string') {
+    return raw.name.replace(/^minecraft:/, '').toLowerCase();
+  }
+  return '';
+}
+
+/**
+ * Extracts normalized mainhand/offhand/equipped item names from a Mineflayer or normalized entity.
+ */
+export function readEntityHeldItems(entity) {
+  if (!entity || typeof entity !== 'object') return [];
+  const items = [];
+  const push = (raw) => {
+    const n = cleanEntityOrItemName(raw);
+    if (n) items.push(n);
+  };
+  push(entity.heldItem);
+  push(entity.hand);
+  push(entity.mainhand);
+  push(entity.offhand);
+  const eq = entity.equipment;
+  if (Array.isArray(eq)) {
+    // Mineflayer equipment array: [mainhand, offhand, feet, legs, chest, head]
+    push(eq[0]);
+    push(eq[1]);
+  } else if (eq && typeof eq === 'object') {
+    push(eq.hand);
+    push(eq.mainhand);
+    push(eq.offhand);
+    push(eq[0]);
+    push(eq[1]);
+  }
+  return items;
+}
+
+/**
+ * Returns true if an entity is intrinsically ranged OR equipped with a ranged weapon
+ * (e.g. a drowned holding a trident, or piglin holding a crossbow).
+ */
+export function isRangedThreatEntity(entity) {
+  if (!entity || typeof entity !== 'object') return false;
+  if (entity.isRanged === true || entity.ranged === true) return true;
+  const name = cleanEntityOrItemName(entity.name ?? entity.kind);
+  if (RANGED_THREAT_NAMES.has(name)) return true;
+  const held = readEntityHeldItems(entity);
+  if (held.length === 0) return false;
+  if (name === 'drowned' && held.includes('trident')) return true;
+  if (
+    (name === 'piglin' || name === 'skeleton' || name === 'stray' || name === 'pillager' || name === 'illusioner') &&
+    (held.includes('bow') || held.includes('crossbow'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Samples nearby active hostile projectiles heading toward or menacing `botPos` for shield/evasion decisions.
+ */
+export function sampleHostileProjectiles(entities, botPos, { maxDist = 24, botEntityId = null } = {}) {
+  if (!entities || !botPos || !Number.isFinite(botPos.x) || !Number.isFinite(botPos.y) || !Number.isFinite(botPos.z)) {
+    return [];
+  }
+  const list = Array.isArray(entities)
+    ? entities
+    : entities instanceof Map
+      ? [...entities.values()]
+      : typeof entities === 'object'
+        ? Object.values(entities)
+        : [];
+  const out = [];
+  const targetCenterY = botPos.y + 0.9;
+  for (const e of list) {
+    if (!e || typeof e !== 'object' || e.isValid === false) continue;
+    if (e.inGround === true) continue;
+    const name = cleanEntityOrItemName(e.name ?? e.kind);
+    if (!HOSTILE_PROJECTILE_NAMES.has(name)) continue;
+    const p = e.position ?? e.pos;
+    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) continue;
+    const dist = Math.hypot(p.x - botPos.x, p.y - botPos.y, p.z - botPos.z);
+    if (dist > maxDist) continue;
+    const shooterId = e.shooterId ?? e.ownerId ?? e.sourceId ?? null;
+    const v = e.velocity;
+    const hasVel = Boolean(v && Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z));
+    let etaMs = null;
+    let speed = 0;
+    if (hasVel) {
+      speed = Math.hypot(v.x, v.y, v.z);
+      if (speed <= 0.05) {
+        // Mineflayer's remote entities start onGround even for a projectile
+        // with an explicit spawn velocity. Trust motion over that default.
+        if (e.onGround === true || dist > 1.5) continue;
+      } else {
+        const dx = botPos.x - p.x;
+        const dy = targetCenterY - p.y;
+        const dz = botPos.z - p.z;
+        const dot = dx * v.x + dy * v.y + dz * v.z;
+        if (dot <= 0 && dist > 1.8) continue;
+        if (botEntityId != null && shooterId === botEntityId && dot <= 0) continue;
+        const tClosest = Math.max(0, dot / (speed * speed));
+        if (tClosest > 45) continue;
+        const sx = p.x + v.x * tClosest;
+        const sy = p.y + v.y * tClosest;
+        const sz = p.z + v.z * tClosest;
+        const missStraight = Math.hypot(sx - botPos.x, sy - targetCenterY, sz - botPos.z);
+        const gravY = name === 'fireball' || name === 'small_fireball' || name === 'dragon_fireball' || name === 'wither_skull' || name === 'shulker_bullet'
+          ? sy
+          : sy - 0.5 * 0.05 * tClosest * tClosest;
+        const missGrav = Math.hypot(sx - botPos.x, gravY - targetCenterY, sz - botPos.z);
+        if (Math.min(missStraight, missGrav) > 2.6) continue;
+        etaMs = Math.round(tClosest * 50);
+      }
+    } else {
+      if (e.onGround === true) continue;
+      if (botEntityId != null && shooterId === botEntityId) continue;
+      if (dist > 16) continue;
+    }
+    out.push({
+      id: e.id ?? null,
+      name,
+      pos: { x: p.x, y: p.y, z: p.z },
+      velocity: hasVel ? { x: v.x, y: v.y, z: v.z } : null,
+      speed: Number(speed.toFixed(4)),
+      dist: Number(dist.toFixed(4)),
+      etaMs,
+      blockable: !UNBLOCKABLE_PROJECTILE_NAMES.has(name),
+      shooterId,
+    });
+  }
+  out.sort((a, b) => (a.etaMs ?? a.dist * 50) - (b.etaMs ?? b.dist * 50) || a.dist - b.dist);
+  return out;
+}
+
+function readAttrValue(prop) {
+  if (typeof prop === 'number' && Number.isFinite(prop)) return prop;
+  if (typeof prop?.value !== 'number' || !Number.isFinite(prop.value)) return null;
+  const mods = Array.isArray(prop.modifiers) ? prop.modifiers : [];
+  return (
+    (prop.value + mods.filter((m) => m.operation === 0).reduce((n, m) => n + m.amount, 0)) *
+    (1 + mods.filter((m) => m.operation === 1).reduce((n, m) => n + m.amount, 0)) *
+    mods.filter((m) => m.operation === 2).reduce((n, m) => n * (1 + m.amount), 1)
+  );
+}
+
+/**
+ * Computes armor and toughness from authoritative equipment slots (head/torso/legs/feet),
+ * falling back to entity armor attributes if slots contain custom modded armor.
+ */
+export function computeArmorAndToughness(equipment = {}, attributes = null) {
+  let armor = 0;
+  let toughness = 0;
+  let hasKnownPieces = false;
+  for (const key of ['head', 'torso', 'legs', 'feet']) {
+    const name = typeof equipment[key] === 'string' ? equipment[key] : equipment[key]?.name ?? null;
+    if (!name) continue;
+    const stats = ARMOR_STATS[name];
+    if (stats) {
+      armor += stats.armor;
+      toughness += stats.toughness;
+      hasKnownPieces = true;
+    }
+  }
+  if (!hasKnownPieces && attributes) {
+    const attrArmor = readAttrValue(attributes['minecraft:generic.armor'] ?? attributes['generic.armor']);
+    const attrTough = readAttrValue(attributes['minecraft:generic.armor_toughness'] ?? attributes['generic.armor_toughness']);
+    if (attrArmor != null) armor = attrArmor;
+    if (attrTough != null) toughness = attrTough;
+  }
+  return { armor, toughness };
+}
+
+/**
+ * Tracks net post-armor HP + absorption deltas across health/damage events without
+ * re-applying armor mitigation to already-reduced server health values.
+ */
+export class DamageWindowTracker {
+  constructor({ windowMs = 10_000, maxEntries = 32 } = {}) {
+    this.windowMs = windowMs;
+    this.maxEntries = maxEntries;
+    this.lastHp = null;
+    this.lastAbsorption = null;
+    this.entries = [];
+  }
+
+  reset(hp = null, absorption = 0) {
+    this.lastHp = Number.isFinite(hp) ? hp : null;
+    this.lastAbsorption = Number.isFinite(absorption) ? absorption : 0;
+    this.entries = [];
+  }
+
+  recordSample(hp, absorption = 0, now = Date.now(), sourceId = null, cause = null) {
+    const curHp = Number.isFinite(hp) ? hp : null;
+    const curAbs = Number.isFinite(absorption) ? Math.max(0, absorption) : 0;
+    let netLoss = 0;
+
+    if (curHp !== null) {
+      if (this.lastHp !== null) {
+        const hpLoss = Math.max(0, this.lastHp - curHp);
+        const absLoss = Math.max(0, (this.lastAbsorption ?? 0) - curAbs);
+        netLoss = Number((hpLoss + absLoss).toFixed(4));
+        if (netLoss > 0) {
+          this.entries.push({
+            at: now,
+            amount: netLoss,
+            hpLoss: Number(hpLoss.toFixed(4)),
+            absorptionLoss: Number(absLoss.toFixed(4)),
+            hpAfter: curHp,
+            ...(sourceId != null ? { sourceId } : {}),
+            ...(cause ? { cause } : {}),
+          });
+          if (this.entries.length > this.maxEntries) {
+            this.entries.shift();
+          }
+        }
+      }
+      this.lastHp = curHp;
+      this.lastAbsorption = curAbs;
+    }
+    this.prune(now);
+    return netLoss;
+  }
+
+  prune(now = Date.now()) {
+    while (this.entries.length && now - this.entries[0].at > this.windowMs) {
+      this.entries.shift();
+    }
+  }
+
+  snapshot(now = Date.now()) {
+    this.prune(now);
+    const totalLoss = Number(this.entries.reduce((s, e) => s + e.amount, 0).toFixed(4));
+    let lastNonDrowningDamageAt = null;
+    for (const e of this.entries) {
+      if (e.cause !== 'drowning' && (lastNonDrowningDamageAt === null || e.at > lastNonDrowningDamageAt)) {
+        lastNonDrowningDamageAt = e.at;
+      }
+    }
+    return {
+      windowMs: this.windowMs,
+      totalLoss,
+      lastDamageAt: this.entries.length ? this.entries[this.entries.length - 1].at : null,
+      lastNonDrowningDamageAt,
+      events: this.entries.map((e) => ({ ...e })),
+    };
+  }
+}
+
+export function buildThreatSample({
+  scope = {},
+  sampleAt = Date.now(),
+  stopGeneration = 0,
+  pose = null,
+  pos = null,
+  hp = 20,
+  absorption = 0,
+  food = 20,
+  equipment = {},
+  attributes = null,
+  shield = { equipped: false, raised: false },
+  weapon = { name: null, slot: null, cooldownMs: 250, attackSpeedAttr: null },
+  damageWindow = { windowMs: 10_000, totalLoss: 0, lastDamageAt: null, events: [] },
+  threats = [],
+  projectiles = null,
+  rawEntities = null,
+  botEntityId = null,
+} = {}) {
+  const { armor, toughness } = computeArmorAndToughness(equipment, attributes);
+  const normalizedThreats = Array.isArray(threats)
+    ? threats.map((t) => (t && typeof t === 'object' && t.isRanged == null && isRangedThreatEntity(t) ? { ...t, isRanged: true } : t))
+    : [];
+  const sampledProjectiles = Array.isArray(projectiles)
+    ? projectiles
+    : (rawEntities && pos ? sampleHostileProjectiles(rawEntities, pos, { botEntityId }) : []);
+  return {
+    scope: { ...scope },
+    sampleAt,
+    stopGeneration,
+    pose,
+    pos,
+    hp,
+    health: hp,
+    absorption,
+    food,
+    armor,
+    toughness,
+    shield: {
+      equipped: Boolean(shield?.equipped),
+      raised: Boolean(shield?.raised),
+    },
+    weapon: {
+      name: weapon?.name ?? null,
+      slot: weapon?.slot ?? null,
+      cooldownMs: weapon?.cooldownMs ?? 250,
+      attackSpeedAttr: weapon?.attackSpeedAttr ?? null,
+    },
+    damageWindow,
+    threats: normalizedThreats,
+    projectiles: sampledProjectiles,
+  };
+}

@@ -1,0 +1,8 @@
+node_modules/
+.DS_Store
+*.log
+.env
+data/
+runtime-data/
+coverage/
+.agents/plugins/

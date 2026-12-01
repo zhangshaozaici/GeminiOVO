@@ -1,0 +1,13 @@
+export { TerrainView } from './terrain.js';
+export { WorldGeometry, STOP_XZ, STOP_Y } from './work-geometry.js';
+export { Locomotion } from './locomotion.js';
+export { verifyNavigationStep } from './corridor.js';
+export { Goals, GoalSet } from './goals.js';
+export { NavigationMovements, routeSpec, EntityIndex } from './movements.js';
+export { TripMemory, StuckWatchdog } from './stuck-watchdog.js';
+export { Executor } from './executor.js';
+export { NavigationEngine } from './engine.js';
+export { createGuardedPhysicsPlugin, installDismountFix } from './dismount-physics.js';
+export { StanceGraph } from './stance-graph.js';
+export { parkourCandidates, verifyParkour, forecastParkour, forecastBankStep, forecastRunUpHop } from './parkour.js';
+export { bridgeCandidates, scaffoldSupply, edgeBrake } from './bridging.js';

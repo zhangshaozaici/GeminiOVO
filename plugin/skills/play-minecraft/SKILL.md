@@ -1,0 +1,38 @@
+---
+name: play-minecraft
+description: Drive GeminiOVO, the local Minecraft Java 1.20.1 survival companion, with MCP playbooks and pipelines.
+---
+
+# GeminiOVO V5.3
+
+Antigravity chooses the goal. The local body finds routes, handles interruptions, and verifies results with server receipts.
+
+## Load just what you need
+
+1. **Drive:** Use the recipes below. Look up unfamiliar playbook parameters in [the playbook index](references/playbooks-index.md); use [the companion guide](references/companion.md) for game chat.
+2. **Chain:** Submit one `run_script` for a multi-step job. A pipeline takes up to 24 named steps and shares 400 writes, 1600 reads and 20 minutes. Pass verified block anchors and items with `$ref`; the local queue rechecks them.
+3. **Customize:** Read [the API index](references/api-index.md) only for custom `code` or a local hotfix. Common survival tasks need neither inline JS nor helper source.
+
+## Three ready-to-run paths
+
+**Go home and smelt.** Use the configured home or pass a known `home` point. If travel reports `missing_home`, ask for that one location; don't guess. The default route edits no blocks.
+
+```json
+{"request_id":"home-smelt-1","pipeline":{"op":"start","steps":[{"id":"home","playbook":"travel","params":{"intent":"retreat_home"}},{"id":"smelt","playbook":"produce","params":{"method":"smelt","item":"iron_ingot","count":4}}]}}
+```
+
+**Get out of a cave.** Submit `{"request_id":"surface-1","playbook":"travel","params":{"intent":"surface","route":"safe","maxBreak":0,"maxPlace":0}}`. `surface` seeks dry footing under open sky. If natural routes fail, only use an authorized wilderness edit budget. Use `level:{y}` for a working elevation or `overland:{x,z}` for a surface destination, with the matching intent.
+
+**Recover drops after respawn.** Use a same-dimension `deathPos` as a search hint. Stop outside pickup range, survey current drops, then sweep only the requested items. Replace the example point and item/count with the known loss:
+
+```json
+{"request_id":"recover-1","pipeline":{"op":"start","steps":[{"id":"approach","playbook":"travel","params":{"to":{"x":36,"y":64,"z":8},"range":4,"route":"safe"}},{"id":"look","playbook":"survey","params":{"kind":"drops","deathPos":{"x":36,"y":64,"z":8}}},{"id":"pickup","playbook":"gather","params":{"recoverDrops":true,"anchor":{"x":36,"y":64,"z":8},"item":"iron_pickaxe","count":1}}]}}
+```
+
+Report recovery only when the bot picked up the tracked drop and its inventory increased. Report no sighting, a vanished drop or another player's pickup separately. Neither a death point nor a sighting proves ownership.
+
+## Wait for the body, not for another prompt
+
+- Connect a configured profile if offline. For `running + job_id`, including `phase: "waiting_for_body"`, wait once through the cursor loop: `get_events({ after, wait_s: 45, wait_mode: "attention" })`. The reservation starts locally as soon as the body is free; don't submit it again. A dry reflex pause also resumes locally.
+- Encouragement and remarks don't pause or defer work. Facts can be answered locally (`local_answered: true`); use `say` with `reply_to` for an answer the owner still needs. A new directive can hold work; an explicit stop halts it.
+- On `needs_attention`, repair the specific blocker. Reconcile unknown writes before resuming or revising the remaining steps. Don't replay unresolved writes.

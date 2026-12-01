@@ -1,0 +1,42 @@
+import { MINERAL_CATEGORY_ITEMS } from './item-catalog.js';
+
+function stripNamespace(name) {
+  return typeof name === 'string' ? name.trim().replace(/^minecraft:/, '') : '';
+}
+
+const MINERAL_CATEGORY_SETS = Object.freeze(
+  Object.fromEntries(Object.entries(MINERAL_CATEGORY_ITEMS).map(([k, list]) => [k, new Set(list)]))
+);
+const TOOL_OR_ARMOR_QUERY_RE = /镐|剑|斧|锹|铲|锄|头盔|胸甲|护腿|靴子|装备|工具|\b(?:pickaxe|sword|axe|shovel|hoe|helmet|chestplate|leggings|boots)\b/i;
+const RESOURCE_CATEGORY_RULES = [
+  { label: '绿宝石', re: /绿宝石|\bemerald\b/i, match: (n) => MINERAL_CATEGORY_SETS.emerald.has(n) },
+  { label: '青金石', re: /青金石|\blapis(?:_lazuli)?\b/i, match: (n) => MINERAL_CATEGORY_SETS.lapis.has(n) },
+  { label: '钻石', re: /钻石|\bdiamond\b/i, match: (n) => MINERAL_CATEGORY_SETS.diamond.has(n) },
+  { label: '红石', re: /红石|\bredstone\b/i, match: (n) => MINERAL_CATEGORY_SETS.redstone.has(n) },
+  { label: '木炭', re: /木炭|\bcharcoal\b/i, match: (n) => n === 'charcoal' },
+  { label: '煤炭', re: /煤炭|煤矿|\bcoal\b/i, match: (n) => MINERAL_CATEGORY_SETS.coal.has(n) },
+  { label: '铁矿/铁', re: /铁矿|粗铁|铁锭|铁块|\biron\b|(?<![a-z])铁(?![砧桶镐剑斧锹铲锄盔甲靴])/i, match: (n) => MINERAL_CATEGORY_SETS.iron.has(n) },
+  { label: '金矿/金', re: /金矿|黄金|粗金|金锭|金粒|金块|\bgold\b|(?<![青合])金(?![苹果胡萝卜镐剑斧锹铲锄盔甲靴])/i, match: (n) => MINERAL_CATEGORY_SETS.gold.has(n) },
+  { label: '铜矿/铜', re: /铜矿|粗铜|铜锭|铜块|\bcopper\b/i, match: (n) => MINERAL_CATEGORY_SETS.copper.has(n) },
+  { label: '石料', re: /圆石|石头|石料|\bcobblestone\b|\bstone\b/i, match: (n) => n === 'cobblestone' || n === 'stone' || n === 'cobbled_deepslate' || n === 'deepslate' },
+  { label: '木材', re: /原木|木头|木材|\blogs?\b|\bwood\b/i, match: (n) => /_(?:log|stem|planks|wood|hyphae)$/.test(n) || n === 'bamboo_block' || n === 'stripped_bamboo_block' },
+  { label: '火把', re: /火把|\btorch\b/i, match: (n) => n === 'torch' || n === 'soul_torch' },
+];
+
+function findResourceCategoryRule(queryText) {
+  const query = String(queryText ?? '').trim();
+  if (!query || TOOL_OR_ARMOR_QUERY_RE.test(query)) return null;
+  for (const rule of RESOURCE_CATEGORY_RULES) if (rule.re.test(query)) return rule;
+  return null;
+}
+
+export function matchResourceCategoryLabel(queryText) {
+  return findResourceCategoryRule(queryText)?.label ?? null;
+}
+
+export function matchResourceCategory(queryText, itemName) {
+  const cleanItem = stripNamespace(itemName);
+  if (!cleanItem) return false;
+  const rule = findResourceCategoryRule(queryText);
+  return rule ? rule.match(cleanItem) : false;
+}

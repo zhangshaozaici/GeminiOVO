@@ -1,0 +1,248 @@
+import test from 'node:test';
+import { parse } from 'acorn';
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, relative, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { SCRIPT_CAPABILITIES,MCP_TOOL_NAMES } from '../../src/contracts/index.js';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const SRC = resolve(ROOT, 'src');
+
+test('V5 script surface stays bounded to 13 orthogonal primitives and 7 MCP tools',()=>{
+  assert.deepEqual(
+    SCRIPT_CAPABILITIES.map(s=>[s.id,s.kind]),
+    [
+      ['mc.observe','read'],
+      ['mc.find','read'],
+      ['mc.wait','read'],
+      ['mc.look','write'],
+      ['mc.control','write'],
+      ['mc.move','write'],
+      ['mc.equip','write'],
+      ['mc.use','write'],
+      ['mc.dig','write'],
+      ['mc.attack','write'],
+      ['mc.drop','write'],
+      ['mc.window','write'],
+      ['mc.say','read'],
+    ]
+  );
+  assert.deepEqual(MCP_TOOL_NAMES,['status','connect','disconnect','say','get_events','run_script','stop']);
+});
+
+const ALLOWED_LAYER_DEPS = Object.freeze({
+  contracts: new Set(['contracts']),
+  policy: new Set(['policy', 'contracts']),
+  body: new Set(['body', 'contracts', 'policy']),
+  runner: new Set(['runner', 'contracts']),
+  daemon: new Set(['daemon', 'contracts', 'policy', 'runner', 'body']),
+  bridge: new Set(['bridge', 'contracts']),
+});
+
+const ALLOWED_EXTERNAL_DEPS = Object.freeze({
+  body: new Set(['mineflayer', 'mineflayer-pathfinder', 'minecraft-data', 'vec3']),
+  runner: new Set(['acorn']),
+});
+
+function externalPackageName(spec) {
+  if (spec.startsWith('@')) {
+    const parts = spec.split('/');
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : spec;
+  }
+  return spec.split('/')[0];
+}
+
+const FORBIDDEN_IMPORTS = [
+  'openai',
+  '@anthropic-ai/sdk',
+  '@google/genai',
+  'speak.js',
+  'minimax',
+  't2a_v2',
+  'SpeechSynthesizer',
+];
+
+function walkJs(dir) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = resolve(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkJs(full));
+    else if (entry.isFile() && entry.name.endsWith('.js')) out.push(full);
+  }
+  return out;
+}
+
+// Parse syntax without importing or evaluating the module. Only literal targets
+// are statically knowable; nested calls and template substitutions still count.
+function extractSpecifiers(code, sourceFile) {
+  const refs = [];
+  function visit(node) {
+    let kind, source;
+    switch (node.type) {
+      case 'ImportDeclaration': case 'ImportExpression':
+        kind = 'import'; source = node.source; break;
+      case 'ExportNamedDeclaration': case 'ExportAllDeclaration':
+        kind = 'export'; source = node.source; break;
+      case 'CallExpression':
+        if (node.callee.type === 'Identifier' && node.callee.name === 'require') {
+          kind = 'require'; source = node.arguments[0];
+        }
+    }
+    if (source?.type === 'Literal' && typeof source.value === 'string') {
+      refs.push({ kind, spec: source.value });
+    } else if (source?.type === 'TemplateLiteral' && source.expressions.length === 0) {
+      refs.push({ kind, spec: source.quasis[0].value.cooked });
+    }
+    for (const child of Object.values(node)) {
+      if (Array.isArray(child)) child.forEach(n => { if (n?.type) visit(n); });
+      else if (child?.type) visit(child);
+    }
+  }
+  visit(parse(code, { ecmaVersion: 'latest', sourceType: 'module', sourceFile }));
+  return refs;
+}
+
+function resolveRelative(file, { kind, spec }) {
+  try {
+    // CommonJS tries file extensions and directory entrypoints; ESM does neither.
+    if (kind === 'require') return createRequire(file).resolve(spec);
+    const target = fileURLToPath(new URL(spec, pathToFileURL(file)));
+    return statSync(target, { throwIfNoEntry: false })?.isFile() ? realpathSync(target) : null;
+  } catch (err) {
+    if (err.code === 'MODULE_NOT_FOUND') return null;
+    throw err;
+  }
+}
+
+// Tarjan components: report every cyclic group, including a module importing itself.
+function cyclicGroups(graph) {
+  const index = new Map(), low = new Map(), stack = [], active = new Set(), cycles = [];
+  function visit(v) {
+    index.set(v, index.size); low.set(v, index.get(v));
+    stack.push(v); active.add(v);
+    for (const w of graph.get(v)) {
+      if (!index.has(w)) {
+        visit(w);
+        low.set(v, Math.min(low.get(v), low.get(w)));
+      } else if (active.has(w)) low.set(v, Math.min(low.get(v), index.get(w)));
+    }
+    if (low.get(v) !== index.get(v)) return;
+    const component = [];
+    let w;
+    do {
+      w = stack.pop(); active.delete(w); component.push(w);
+    } while (w !== v);
+    if (component.length > 1 || graph.get(v).has(v)) cycles.push(component.sort());
+  }
+  for (const v of graph.keys()) if (!index.has(v)) visit(v);
+  return cycles;
+}
+
+const modules = new Map(walkJs(SRC).map(file => [file, extractSpecifiers(readFileSync(file, 'utf8'), file).map(ref =>
+  ref.spec.startsWith('.') ? { ...ref, target: resolveRelative(file, ref) } : ref)]));
+const srcName = file => relative(SRC, file).replaceAll('\\', '/');
+
+test('literal dependency scanner handles all import forms without reading comments or string contents', () => {
+  const code = [
+    "import /* load */ './side.js';",
+    "import thing, {", "  alias as other", "} from './named.js';",
+    "export * as api from './api.js'; export { 'public-name' as alias } from './public.js';",
+    "const mod = import /* comment */ ('./dynamic.js', {}); require('../common');",
+    "if (enabled) /['\"]/.test(text); import './after.js';",
+    "if (other) /require('fake')/.test(text);",
+    "import(('./dep.js')); require(('./second.js'));",
+    "// import './line.js';", "/* require('./comment.js') */",
+    '"export * from \'./quoted.js\'"; obj.require("./method.js");',
+    "const pattern = /require('fake')/; import('./prefix/' + name);",
+    "`require('./text.js') ${import('./expression.js')}`;",
+  ].join('\n');
+  assert.deepEqual(extractSpecifiers(code).map(r => r.spec), [
+    './side.js','./named.js','./api.js','./public.js','./dynamic.js','../common',
+    './after.js','./dep.js','./second.js','./expression.js',
+  ]);
+});
+
+test('resolution respects ESM file paths and CommonJS directory resolution', () => {
+  const file = fileURLToPath(import.meta.url);
+  const spec = '../../src/contracts';
+  assert.equal(resolveRelative(file, { kind: 'require', spec }), resolve(SRC, 'contracts/index.js'));
+  assert.equal(resolveRelative(file, { kind: 'import', spec }), null);
+  for (const kind of ['import','require']) {
+    assert.equal(resolveRelative(file, { kind, spec: './missing-module.js' }), null);
+  }
+});
+
+test('cycle detection isolates disjoint components and self-imports from acyclic dependents', () => {
+  const graph = new Map(Object.entries({ a:['b'], b:['a','c'], c:['c'], d:['b'], e:['f'], f:[] })
+    .map(([name, deps]) => [name, new Set(deps)]));
+  assert.deepEqual(cyclicGroups(graph).sort(), [['a','b'], ['c']]);
+});
+
+test('all relative src/ imports resolve to files and their dependency graph is acyclic', t => {
+  const graph = new Map([...modules.keys()].map(file => [srcName(file), new Set()]));
+  const unresolved = [];
+  for (const [file, refs] of modules) {
+    for (const { spec, target } of refs) {
+      if (target === null) unresolved.push(`${srcName(file)}: ${spec}`);
+      else if (modules.has(target)) graph.get(srcName(file)).add(srcName(target));
+    }
+  }
+  assert.deepEqual(unresolved, [], 'Unresolved relative imports under src/');
+  assert.deepEqual(cyclicGroups(graph), [], 'Cyclic dependency groups under src/');
+  const edges = [...graph.values()].reduce((n, deps) => n + deps.size, 0);
+  t.diagnostic(`${graph.size} source modules; ${edges} internal dependency edges`);
+});
+
+test('six-layer architecture maintains strict unidirectional imports', () => {
+  assert.ok(modules.size >= 25, `Expected full framework files under src/, got ${modules.size}`);
+
+  const violations = [];
+  for (const [file, refs] of modules) {
+    const rel = srcName(file);
+    const layer = rel.split('/')[0];
+    const allowed = ALLOWED_LAYER_DEPS[layer];
+    assert.ok(allowed, `Unexpected top-level directory under src/: ${layer}`);
+
+    for (const { kind, spec, target } of refs) {
+      if (spec.startsWith('node:')) continue;
+      if (!spec.startsWith('.')) {
+        const pkgName = externalPackageName(spec);
+        // The player-slot decoder already uses Mineflayer's transitive item codec.
+        if (kind === 'require' && rel === 'body/inventory/player-slots.js' && spec === 'prismarine-item') continue;
+        if (!ALLOWED_EXTERNAL_DEPS[layer]?.has(pkgName)) {
+          violations.push(`${rel}: external package "${spec}" disallowed in layer "${layer}"`);
+        }
+        continue;
+      }
+      if (!target) continue; // diagnosed by the unresolved-import gate
+      const targetRel = srcName(target);
+      if (targetRel.startsWith('..')) {
+        violations.push(`${rel}: imports outside src/ (${spec})`);
+        continue;
+      }
+      const targetLayer = targetRel.split('/')[0];
+      if (!allowed.has(targetLayer)) {
+        violations.push(`${rel}: layer "${layer}" must not import layer "${targetLayer}" (${spec})`);
+      }
+    }
+  }
+
+  assert.deepEqual(violations, [], `Architecture boundary violations:\n${violations.join('\n')}`);
+});
+
+test('src/ contains zero TTS and zero external LLM SDK dependencies', () => {
+  const files = walkJs(SRC);
+  const hits = [];
+  for (const file of files) {
+    const rel = relative(ROOT, file).replaceAll('\\', '/');
+    const code = readFileSync(file, 'utf8');
+    for (const forbidden of FORBIDDEN_IMPORTS) {
+      if (code.includes(forbidden)) {
+        hits.push(`${rel} contains forbidden reference "${forbidden}"`);
+      }
+    }
+  }
+  assert.deepEqual(hits, [], `Forbidden TTS/LLM references found:\n${hits.join('\n')}`);
+});

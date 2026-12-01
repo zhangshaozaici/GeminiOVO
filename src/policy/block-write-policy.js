@@ -1,0 +1,204 @@
+import { ERROR_CODES, ContractError } from '../contracts/index.js';
+
+/**
+ * Governs every physical block dig/place/replace decision per worldProfile + dimension.
+ * Protected regions always win over broad gathering; build authorization never grants
+ * blanket demolition of surrounding structures.
+ */
+export class BlockWritePolicy {
+  constructor({ requireAuthorizedZones = false } = {}) {
+    this.requireAuthorizedZones = Boolean(requireAuthorizedZones);
+    this._protectedRegions = [];
+    this._authorizedZones = [];
+  }
+
+  addProtectedRegion({ id, worldProfile, dimension, min, max, label = '' } = {}) {
+    const region = normalizeBox({ id, worldProfile, dimension, min, max, label });
+    this._protectedRegions.push(region);
+    return region;
+  }
+
+  addAuthorizedZone({ id, worldProfile, dimension, min, max, allowDig = false, allowPlace = true } = {}) {
+    if (typeof allowDig !== 'boolean' || typeof allowPlace !== 'boolean') {
+      throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Authorized zone allowDig and allowPlace must be booleans.');
+    }
+    const zone = {
+      ...normalizeBox({ id, worldProfile, dimension, min, max }),
+      allowDig,
+      allowPlace,
+    };
+    this._authorizedZones.push(zone);
+    return zone;
+  }
+
+  isProtected({ worldProfile, dimension, pos, bufferRadius = 0 }) {
+    if (!pos || !['x', 'y', 'z'].every((k) => Number.isSafeInteger(pos[k]))) {
+      throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Protection checks require integer block coordinates.');
+    }
+    if (!Number.isSafeInteger(bufferRadius) || bufferRadius < 0 || bufferRadius > 8) {
+      throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Protection bufferRadius must be an integer between 0 and 8.');
+    }
+    return this._protectedRegions.some((box) => containsWithBuffer(box, worldProfile, dimension, pos, bufferRadius));
+  }
+
+  _checkRegionAndZones({ worldProfile, dimension, pos, bufferRadius = 0, requireAuthorized = false, zoneAllows, outsideZoneMsg, deniedZoneReason }) {
+    const hitCore = this._protectedRegions.find((r) => contains(r, worldProfile, dimension, pos));
+    if (hitCore) {
+      return {
+        allowed: false,
+        code: ERROR_CODES.PROTECTED_REGION,
+        reason: `Position (${pos.x},${pos.y},${pos.z}) is inside protected region "${hitCore.id}".`,
+      };
+    }
+    if (bufferRadius > 0) {
+      const hitBuffer = this._protectedRegions.find((r) => containsWithBuffer(r, worldProfile, dimension, pos, bufferRadius));
+      if (hitBuffer) {
+        return {
+          allowed: false,
+          code: ERROR_CODES.PROTECTED_REGION,
+          reason: `Position (${pos.x},${pos.y},${pos.z}) is within ${bufferRadius}-block buffer of protected region "${hitBuffer.id}".`,
+        };
+      }
+    }
+
+    const scopedZones = this._authorizedZones.filter(
+      (z) => z.worldProfile === worldProfile && z.dimension === dimension
+    );
+    if (requireAuthorized && scopedZones.length === 0) {
+      return {
+        allowed: false,
+        code: ERROR_CODES.POLICY_DENIED,
+        reason: this._authorizedZones.length === 0
+          ? 'No authorized zones configured for this profile.'
+          : `No authorized zones configured for ${worldProfile}/${dimension}.`,
+      };
+    }
+    if (scopedZones.length > 0) {
+      const matched = scopedZones.filter((z) => contains(z, worldProfile, dimension, pos));
+      if (matched.length === 0) {
+        return { allowed: false, code: ERROR_CODES.POLICY_DENIED, reason: outsideZoneMsg };
+      }
+      if (!matched.some(zoneAllows)) {
+        return { allowed: false, code: ERROR_CODES.POLICY_DENIED, reason: deniedZoneReason(matched) };
+      }
+    }
+    return { allowed: true };
+  }
+
+  /**
+   * Authorizes a spatial player-input action (e.g. generic right-click / use)
+   * outside protected regions (and their buffer band) and within authorized zones.
+   */
+  checkUse({ worldProfile, dimension, pos, bufferRadius = 1, requireAuthorized = false } = {}) {
+    if (!pos || !['x', 'y', 'z'].every((k) => Number.isSafeInteger(pos[k]))) {
+      throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Use target pos must have integer x, y, z.');
+    }
+    if (!Number.isSafeInteger(bufferRadius) || bufferRadius < 0 || bufferRadius > 8) {
+      throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Use bufferRadius must be an integer between 0 and 8.');
+    }
+    return this._checkRegionAndZones({
+      worldProfile,
+      dimension,
+      pos,
+      bufferRadius,
+      requireAuthorized: this.requireAuthorizedZones || requireAuthorized,
+      zoneAllows: (z) => z.allowPlace || z.allowDig,
+      outsideZoneMsg: `Position (${pos.x},${pos.y},${pos.z}) is outside authorized zones for player use.`,
+      deniedZoneReason: () => `Position (${pos.x},${pos.y},${pos.z}) is outside authorized zones for player use.`,
+    });
+  }
+
+  assertUse(request) {
+    const verdict = this.checkUse(request);
+    if (!verdict.allowed) {
+      throw new ContractError(verdict.code, verdict.reason);
+    }
+  }
+
+  canEditForNavigation({ action, worldProfile, dimension, pos, isTargetEmpty = true, isTargetReplaceable = false, allowReplaceable }) {
+    const effectiveAllowReplaceable = allowReplaceable !== undefined ? Boolean(allowReplaceable) : Boolean(isTargetReplaceable);
+    return this.checkWrite({ action, worldProfile, dimension, pos, isTargetEmpty, isTargetReplaceable, allowReplaceable: effectiveAllowReplaceable });
+  }
+
+  checkWrite({ action, worldProfile, dimension, pos, isTargetEmpty = true, isTargetReplaceable = false, allowOverwrite = false, allowReplaceable = false }) {
+    if (!['dig', 'place', 'replace'].includes(action)) {
+      throw new ContractError(ERROR_CODES.BAD_ARGUMENT, `Invalid block write action "${action}".`);
+    }
+    if (!pos || !Number.isSafeInteger(pos.x) || !Number.isSafeInteger(pos.y) || !Number.isSafeInteger(pos.z)) {
+      throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Block write pos must have integer x, y, z.');
+    }
+    const canReplace = Boolean(allowReplaceable && isTargetReplaceable);
+    if (action === 'place' && !isTargetEmpty && !allowOverwrite && !canReplace) {
+      return {
+        allowed: false,
+        code: ERROR_CODES.POLICY_DENIED,
+        reason: `Target cell (${pos.x},${pos.y},${pos.z}) is occupied and overwrite is forbidden.`,
+      };
+    }
+    const zoneAllows = (z) =>
+      action === 'dig' ? z.allowDig : action === 'place' ? z.allowPlace : z.allowDig && z.allowPlace;
+    return this._checkRegionAndZones({
+      worldProfile,
+      dimension,
+      pos,
+      bufferRadius: 0,
+      requireAuthorized: this.requireAuthorizedZones,
+      zoneAllows,
+      outsideZoneMsg: `Position (${pos.x},${pos.y},${pos.z}) is outside authorized zones.`,
+      deniedZoneReason: (matched) => {
+        const needsDig = (action === 'dig' || action === 'replace') && !matched.some((z) => z.allowDig);
+        return needsDig
+          ? `Authorized zone(s) at (${pos.x},${pos.y},${pos.z}) do not authorize digging.`
+          : `Authorized zone(s) at (${pos.x},${pos.y},${pos.z}) do not authorize placing.`;
+      },
+    });
+  }
+
+  assertWrite(request) {
+    const verdict = this.checkWrite(request);
+    if (!verdict.allowed) {
+      throw new ContractError(verdict.code, verdict.reason);
+    }
+  }
+}
+
+function normalizeBox({ id, worldProfile, dimension, min, max, label = '' } = {}) {
+  if (!id || !worldProfile || !dimension || !min || !max) {
+    throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Box requires id, worldProfile, dimension, min, max.');
+  }
+  for (const [cornerName, corner] of [['min', min], ['max', max]]) {
+    if (!corner || typeof corner !== 'object' || !['x', 'y', 'z'].every((k) => Number.isSafeInteger(corner[k]))) {
+      throw new ContractError(ERROR_CODES.BAD_ARGUMENT, `Box "${cornerName}" must have integer x, y, z.`);
+    }
+  }
+  return {
+    id: String(id),
+    worldProfile: String(worldProfile),
+    dimension: String(dimension),
+    label: String(label),
+    min: {
+      x: Math.min(min.x, max.x),
+      y: Math.min(min.y, max.y),
+      z: Math.min(min.z, max.z),
+    },
+    max: {
+      x: Math.max(min.x, max.x),
+      y: Math.max(min.y, max.y),
+      z: Math.max(min.z, max.z),
+    },
+  };
+}
+
+function containsWithBuffer(box, worldProfile, dimension, pos, buffer = 0) {
+  return (
+    box.worldProfile === worldProfile &&
+    box.dimension === dimension &&
+    pos.x >= box.min.x - buffer && pos.x <= box.max.x + buffer &&
+    pos.y >= box.min.y - buffer && pos.y <= box.max.y + buffer &&
+    pos.z >= box.min.z - buffer && pos.z <= box.max.z + buffer
+  );
+}
+
+function contains(box, worldProfile, dimension, pos) {
+  return containsWithBuffer(box, worldProfile, dimension, pos, 0);
+}

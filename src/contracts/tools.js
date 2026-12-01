@@ -1,0 +1,281 @@
+import { LIMITS } from './protocol.js';
+import { PLAYBOOK_IDS, normalizeRunScriptInvocation } from './playbooks.js';
+import { assertIntPos, assertIntRange, assertPlainObject, assertPropsMap, bad, normalizeRegistryName, rejectUnknownKeys } from './validators.js';
+
+const planId = { type: 'string' };
+const stepId = /^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/;
+const refPattern = /^([a-zA-Z][a-zA-Z0-9_-]{0,31})\.(anchor|item)$/;
+const choice = (...groups) => groups.map(required => ({ required }));
+const stepList = { type: 'array', maxItems: LIMITS.SCRIPT_PIPELINE_MAX_STEPS, items: { $ref: '#/$defs/step' } };
+const pipelineSchema = {
+  type: 'object', additionalProperties: false, required: ['op'],
+  description: 'start: steps; revise: plan_id+expected_rev+tail; resume: plan_id+expected_rev.',
+  properties: {
+    op: { enum: ['start', 'revise', 'resume'] },
+    steps: { ...stepList, minItems: 1 },
+    tail: stepList,
+    plan_id: planId,
+    expected_rev: { type: 'integer', minimum: 1 },
+    silent: { type: 'boolean' },
+  },
+};
+
+/**
+ * Single source of truth for GeminiOVO M1/M3 MCP tool definitions.
+ * Exposes strictly 7 resident tools.
+ */
+export const MCP_TOOLS = Object.freeze([
+  {
+    name: 'status',
+    readOnly: true,
+    description:
+      'Inspect state, job or plan.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        job_id: { type: 'string' },
+        plan_id: planId,
+        metrics: { type: 'boolean', default: false },
+        capabilities: { type: 'boolean', default: false },
+      },
+    },
+  },
+  {
+    name: 'connect',
+    readOnly: false,
+    description:
+      'Connect a configured profile.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['profile'],
+      properties: {
+        profile: {
+          type: 'string',
+          minLength: 1,
+        },
+      },
+    },
+  },
+  {
+    name: 'disconnect',
+    readOnly: false,
+    description:
+      'Disconnect and stop work & reconnects.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {},
+    },
+  },
+  {
+    name: 'say',
+    readOnly: false,
+    description:
+      'Send one plain line per request_id.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['text', 'request_id'],
+      properties: {
+        text: {
+          type: 'string',
+          minLength: 1,
+          maxLength: LIMITS.SAY_MAX_CHARS,
+        },
+        request_id: {
+          type: 'string',
+          minLength: 1,
+        },
+        reply_to: {
+          type: 'integer',
+          minimum: 1,
+        },
+      },
+    },
+  },
+  {
+    name: 'get_events',
+    readOnly: true,
+    description:
+      'Wait for events or only attention.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        after: { type: 'integer', minimum: 0 },
+        wait_s: {
+          type: 'integer',
+          minimum: LIMITS.GET_EVENTS_MIN_WAIT_S,
+          maximum: LIMITS.GET_EVENTS_MAX_WAIT_S,
+          default: LIMITS.GET_EVENTS_DEFAULT_WAIT_S,
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: LIMITS.EVENT_LOG_CAPACITY,
+          default: 50,
+        },
+        ack_job_id: { type: 'string', minLength: 1 },
+        ack_final_seq: { type: 'integer', minimum: 1 },
+        state_rev: { type: 'integer', minimum: 0 },
+        full_state: { type: 'boolean', default: false },
+        wait_mode: { type: 'string', enum: ['attention'] },
+      },
+    },
+  },
+  {
+    name: 'run_script',
+    readOnly: false,
+    description:
+      'Playbook/pipeline first. Await via get_events.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['request_id'],
+      oneOf: choice(['playbook'], ['code'], ['pipeline']),
+      properties: {
+        playbook: { type: 'string', enum: PLAYBOOK_IDS },
+        params: { type: 'object', additionalProperties: true },
+        version: { type: 'integer', minimum: 1, default: 1 },
+        code: { type: 'string', minLength: 1 },
+        pipeline: pipelineSchema,
+        processed_after: { type: 'integer', minimum: 0 },
+        request_id: { type: 'string', minLength: 1 },
+        state_rev: { type: 'integer', minimum: 0 },
+        full_state: { type: 'boolean', default: false },
+      },
+      $defs: {
+        step: {
+          type: 'object', additionalProperties: false, required: ['id'],
+          oneOf: choice(['playbook'], ['code', 'expect']),
+          properties: {
+            id: { type: 'string' },
+            playbook: { $ref: '#/properties/playbook' },
+            params: { type: 'object' },
+            version: { const: 1 },
+            code: { $ref: '#/properties/code' },
+            expect: { type: 'object', description: '{block,pos,props?} or {item,min}.' },
+            inputs: { type: 'object' },
+            silent: { type: 'boolean' },
+          },
+        },
+      },
+    },
+  },
+  {
+    name: 'stop',
+    readOnly: false,
+    description:
+      'Stop a plan, a job, or globally.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        job_id: { type: 'string' },
+        plan_id: planId,
+      },
+    },
+  },
+]);
+
+const MCP_TOOL_MAP = new Map(MCP_TOOLS.map((t) => [t.name, t]));
+export const MCP_TOOL_NAMES = Object.freeze(MCP_TOOLS.map((t) => t.name));
+
+export function getMcpTool(name) {
+  return MCP_TOOL_MAP.get(name) ?? null;
+}
+
+// References are JSON values, never paths into an arbitrary worker return.
+export function mapPipelineRefs(value, resolve) {
+  if (Array.isArray(value)) return value.map(v => mapPipelineRefs(v, resolve));
+  if (!value || typeof value !== 'object') return value;
+  if (Object.hasOwn(value, '$ref')) {
+    const ref = value.$ref;
+    const match = typeof ref === 'string' && ref.match(refPattern);
+    if (!match || Object.keys(value).length !== 1) bad('Use {$ref:"stepId.anchor"} or {$ref:"stepId.item"}.');
+    return resolve(match[1], match[2]);
+  }
+  return Object.fromEntries(Object.keys(value).sort().map(k => [k, mapPipelineRefs(value[k], resolve)]));
+}
+
+export function normalizePipelineExpect(expect, allowRefs = false) {
+  assertPlainObject(expect, 'expect');
+  const field = (key, check) => allowRefs && expect[key]?.$ref ? expect[key] : check(expect[key], `expect.${key}`);
+  if (Object.hasOwn(expect, 'block')) {
+    rejectUnknownKeys(expect, ['block', 'pos', 'props'], 'expect');
+    return { block: normalizeRegistryName(expect.block, 'expect.block'), pos: field('pos', assertIntPos),
+      ...(expect.props !== undefined && { props: assertPropsMap(expect.props, 'expect.props') }) };
+  }
+  rejectUnknownKeys(expect, ['item', 'min'], 'expect');
+  assertIntRange(expect.min, 'expect.min', 1, Number.MAX_SAFE_INTEGER);
+  return { item: field('item', normalizeRegistryName), min: expect.min };
+}
+
+export function checkPipelineTail(prefix, tail) {
+  const ids = new Set(prefix.map(step => step.id));
+  if (prefix.length + tail.length > LIMITS.SCRIPT_PIPELINE_MAX_STEPS) bad('Pipeline exceeds its step limit.');
+  for (const step of tail) {
+    if (ids.has(step.id)) bad(`Duplicate or already started pipeline step "${step.id}".`);
+    for (const id of step.refs) {
+      if (!ids.has(id)) bad(`Step "${step.id}" references "${id}", which is not earlier in the pipeline.`);
+    }
+    ids.add(step.id);
+  }
+}
+
+export function normalizePipelineInvocation(args) {
+  for (const key of ['code', 'playbook', 'params', 'version']) {
+    if (Object.hasOwn(args, key)) bad('pipeline is exclusive with code and playbook arguments.');
+  }
+  const p = args.pipeline;
+  assertPlainObject(p, 'pipeline');
+  const { op } = p;
+  if (!['start', 'revise', 'resume'].includes(op)) bad('Unknown pipeline op.');
+  const start = op === 'start', listKey = start ? 'steps' : 'tail';
+  rejectUnknownKeys(p, start ? ['op', 'steps', 'silent'] :
+    ['op', 'plan_id', 'expected_rev', ...(op === 'revise' ? ['tail'] : [])], 'pipeline');
+  if (!start) {
+    if (typeof p.plan_id !== 'string' || !p.plan_id) bad('Invalid plan_id.');
+    assertIntRange(p.expected_rev, 'expected_rev', 1, Number.MAX_SAFE_INTEGER);
+  } else if (p.silent !== undefined && typeof p.silent !== 'boolean') bad('Invalid pipeline silent flag.');
+  const command = start ? { op, silent: p.silent === true } : { op, plan_id: p.plan_id, expected_rev: p.expected_rev };
+  if (op !== 'resume') {
+    const list = p[listKey];
+    if (!Array.isArray(list) || list.length < Number(start) || list.length > LIMITS.SCRIPT_PIPELINE_MAX_STEPS)
+      bad(`Invalid pipeline ${listKey} length.`);
+    command[listKey] = list.map(raw => {
+      assertPlainObject(raw, 'step');
+      const { id, silent, code, playbook, version } = raw;
+      if (typeof id !== 'string' || !stepId.test(id)) bad('Invalid pipeline step id.');
+      if (silent !== undefined && typeof silent !== 'boolean') bad('Invalid step silent flag.');
+      const isCode = Object.hasOwn(raw, 'code');
+      rejectUnknownKeys(raw, ['id', 'silent', 'expect', ...(isCode ? ['code', 'inputs'] : ['playbook', 'params', 'version'])], 'step');
+      const refs = new Set();
+      const canonical = value => mapPipelineRefs(value, (ref, key) => {
+        refs.add(ref);
+        return { $ref: `${ref}.${key}` };
+      });
+      let invocation, inputs;
+      if (isCode) {
+        invocation = normalizeRunScriptInvocation({ code });
+        assertPlainObject(raw.inputs ?? {}, 'inputs');
+        inputs = canonical(raw.inputs ?? {});
+      } else {
+        if (!PLAYBOOK_IDS.includes(playbook)) bad('Unknown pipeline playbook.');
+        if (version !== undefined && version !== 1) bad('Unsupported pipeline playbook version.');
+        assertPlainObject(raw.params ?? {}, 'params');
+        const params = canonical(raw.params ?? {});
+        invocation = refs.size ? { mode: 'playbook', playbook, version: 1, params } :
+          normalizeRunScriptInvocation({ playbook, params, version });
+      }
+      const expect = raw.expect !== undefined || isCode ? canonical(normalizePipelineExpect(raw.expect, true)) : undefined;
+      delete invocation.keyParts;
+      return { id, ...invocation, ...(expect && { expect }), ...(inputs && { inputs }),
+        silent: silent === true, refs: [...refs] };
+    });
+    if (start) checkPipelineTail([], command.steps);
+  }
+  return { mode: 'pipeline', command, keyParts: ['pipeline', command] };
+}
