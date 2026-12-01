@@ -384,7 +384,7 @@ export function createCoreHelpers(mc, state = {}) {
       if (eq.skip) continue;
       if (eq.stop) break;
       const prevFood = cur.food ?? 20;
-      const use = await runStep(() => mc.use({ via: 'held', held: food, gesture: 'hold', holdMs: 1800 }), (r) => r?.status !== 'ok' && !classifyReceipt(r).isPartial, 'eat_blocked');
+      const use = await runStep(() => mc.use({ via: 'held', held: food, gesture: 'hold', holdMs: 2100 }), (r) => r?.status !== 'ok' && !classifyReceipt(r).isPartial, 'eat_blocked');
       if (use.fatal) return { ate: bites > 0, reachedTarget: false, fatal: true, bites, food: prevFood, reason: 'unconfirmed_effect', effects: 'unknown' };
       if (use.skip) continue;
       if (use.stop) break;

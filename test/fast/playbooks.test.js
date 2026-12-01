@@ -3650,10 +3650,12 @@ test('W2-D repro 3 (doors): authorized indoor wooden door passage with wildernes
   assert.equal(fetchDoorRes.status, 'ok', JSON.stringify(fetchDoorRes));
   assert.equal(fetchDoorRes.confirmed, 4);
   assert.equal(doorMoveRoutes[0].route, 'safe', 'Initial attempt preserves safe default');
+  assert.equal(doorMoveRoutes[0].maxBreak, 0, 'Safe wooden door passage keeps maxBreak: 0');
+  assert.equal(doorMoveRoutes[0].maxPlace, 0, 'Safe wooden door passage keeps maxPlace: 0');
   assert.equal(
-    doorMoveRoutes.some((m) => m.route === 'wilderness' && m.maxBreak === 0 && m.maxPlace === 0),
+    doorMoveRoutes.every((m) => m.route === 'safe' && m.maxBreak === 0 && m.maxPlace === 0),
     true,
-    `Door fallback must retry with wilderness(maxBreak:0, maxPlace:0): ${JSON.stringify(doorMoveRoutes)}`
+    `V6.1 safe route opens wooden doors directly without needing wilderness fallback: ${JSON.stringify(doorMoveRoutes)}`
   );
 });
 

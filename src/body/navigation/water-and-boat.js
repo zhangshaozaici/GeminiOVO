@@ -1,4 +1,4 @@
-import { EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
+import { EFFECT_CERTAINTY as FX, isWaterloggedState, normalizeBlockName } from '../../contracts/index.js';
 import { cell, distance, offset } from './terrain.js';
 
 export const BOAT_ITEM_NAMES = Object.freeze([
@@ -61,14 +61,13 @@ export function countInventoryBoats(inventory = {}) {
  */
 export function classifyUnderwaterBreathBlock(block) {
   if (!block || block.loaded === false || block.fenced) return null;
-  const name = String(block.name ?? '').replace(/^minecraft:/, '');
+  const name = normalizeBlockName(block.name);
   if (!name) return null;
   if (name === 'bubble_column') {
     const drag = block.properties?.drag === true || block.properties?.drag === 'true';
     return { kind: 'bubble_column', dragDown: drag, requiresSneak: drag };
   }
-  const waterlogged = block.properties?.waterlogged === true || block.properties?.waterlogged === 'true';
-  if (waterlogged) return null;
+  if (isWaterloggedState(block)) return null;
   if (name.endsWith('_door') || name === 'iron_door') {
     return { kind: 'underwater_door', dragDown: false, requiresSneak: false };
   }

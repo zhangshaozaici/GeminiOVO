@@ -13,6 +13,7 @@ const SEGMENT_EDGES=32;
 const SEGMENT_CUTS=6;
 const H_WEIGHT=1.35;
 const STAGE='unified';
+export const BARITONE_COEFFICIENTS=Object.freeze([1.5,2.0,2.5,3.0,4.0,5.0,10.0]);
 const isPillar=e=>e?.primitive==='PillarUp' || e?.primitive==='DigAndPillar';
 
 function withPlanMeta(plan,{witness,stats}={}) {
@@ -92,20 +93,22 @@ export class TripPlanner {
   }
   async plan(start,moves,goal,{prefix=false,invalid=()=>false,stopped=()=>false,triedExit=()=>false}={}) {
     const {timing,spec,clock,now}=this;
-    const editing=spec.maxBreak>0 || spec.maxPlace>0 || spec.allowOpenDoors;
+    const terrainEdit=spec.maxBreak>0 || spec.maxPlace>0;
+    const editing=terrainEdit || spec.allowOpenDoors;
     const battle=goal.kind==='engage' && goal.combat!==false;
     const wallStart=now(), cpuStart=timing.cpuMs;
+    const primaryTimeoutMs=battle?220:Math.min(500,spec.searchTimeoutMs);
     const wallEnd=Math.min(this.deadlineMs,wallStart+(battle?220:spec.searchTimeoutMs));
     const cpuEnd=cpuStart+(battle?190:spec.searchTimeoutMs);
     const anchored=moves.initial?.(start)??start;
-    const upper=Math.max(1,goal.upperBound(moves.terrain),editing?goal.maxCoverage??1:0);
+    const upper=Math.max(1,goal.upperBound(moves.terrain),terrainEdit?goal.maxCoverage??1:0);
     const guideY=goal.guideY?.(anchored,moves.terrain);
     const gRef=goal.point ?? goal.targets?.[0] ?? (!battle && goal.kind!=='retreat' ? goal.directTargets?.()?.[0] : null) ??
       (Number.isFinite(guideY) ? {...anchored,y:guideY} : null);
     const guideTarget=gRef && moves.graph?.identify({x:Math.floor(gRef.x),y:gRef.y,z:Math.floor(gRef.z)});
     const portal=guideTarget && this.regions?.hint(anchored,guideTarget,clock,clock()+Math.max(0,Math.min(2,wallEnd-now())));
     const pace=moves.sprintAvailable?1000/5.612+10:1000/4.317+35;
-    const rock=spec.mode==='wilderness' && goal.selection==='first' ? estimateBuriedRockPace(moves,anchored,goal,gRef) : 0;
+    const rock=spec.mode==='wilderness' && (goal.selection==='first' || goal.selection==='work_local') ? estimateBuriedRockPace(moves,anchored,goal,gRef) : 0;
     const h=p=>{
       const dy=gRef ? gRef.y-p.y : 0;
       const lb=Math.max(goal.lowerBound(p),goal.kind==='surface'?dy:0);
@@ -142,6 +145,20 @@ export class TripPlanner {
       if (goal.selection==='first' || match.count>=upper) outcome=select(true);
     };
 
+    const startH=h(anchored);
+    const bestSoFar=new Array(BARITONE_COEFFICIENTS.length).fill(null);
+    const bestSoFarScore=BARITONE_COEFFICIENTS.map(c=>c*startH);
+    const recordBestSoFar=node=>{
+      if (!node?.prefixable || !node.parent) return;
+      if (startH>0.1 && !(node.h<startH-0.1)) return;
+      for (let idx=0;idx<BARITONE_COEFFICIENTS.length;idx++) {
+        const score=node.g+BARITONE_COEFFICIENTS[idx]*node.h;
+        if (score<bestSoFarScore[idx]) {
+          bestSoFarScore[idx]=score;
+          bestSoFar[idx]=node;
+        }
+      }
+    };
     const consider=node=>{
       const {data:p,parent}=node;
       if (!parent) return;
@@ -149,12 +166,19 @@ export class TripPlanner {
       const natural=p.medium==='water' ? /^(swim_|dive)/.test(p.motion) :
         p.medium==='climb' ? p.motion==='climb' : p.parkour || dy>=-spec.maxDropDown && dy<=1.25;
       const dry=!edit(p) && !p.bridge && !p.foothold && !p.occupied && !p.ice && natural;
+      const safePlace=Boolean(
+        (p.bridge || p.primitive==='PillarUp') &&
+        !p.occupied && !p.ice &&
+        (p.toPlace?.length??0)>0 &&
+        (p.toBreak?.length??0)===0
+      );
       node.unwritten=(parent.unwritten??!parent.parent) && dry;
-      node.prefixable=(parent.prefixable??!parent.parent) && (dry || p.cutWitness && !p.occupied && !p.ice);
+      node.prefixable=(parent.prefixable??!parent.parent) && (dry || p.cutWitness && !p.occupied && !p.ice || safePlace);
       if (node.unwritten && portal && stanceBucket(p.from)===stanceBucket(portal.from) &&
           stanceBucket(p)===stanceBucket(portal.to)) portalNode=node;
+      recordBestSoFar(node);
     };
-    const segment=(node,witness,next=null)=>{
+    const segment=(node,witness,next=null,{allowSafePlace=false}={})=>{
       if (battle || !node?.prefixable) return null;
       const route=searchPath(node), path=[], visited=new Set([stanceBucket(anchored)]);
       let cuts=0;
@@ -175,31 +199,57 @@ export class TripPlanner {
           stanceBucket(onward)===stanceBucket(anchored))) return null;
       const to=onward && {x:onward.x,y:onward.y,z:onward.z,medium:onward.medium};
       const hasCuts=path.some(e=>e.cutWitness);
-      if (hasCuts) {
+      const hasPlace=path.some(e=>(e.toPlace?.length??0)>0);
+      let safePlacePrefix=false;
+      if (hasCuts && hasPlace) return null;
+      if (hasPlace) {
+        if (!allowSafePlace) return null;
+        if (startH>0.1 && !(h(tail)<startH-0.1)) return null;
+        if (tail.medium!=='ground' || (moves.landingSafe && !moves.landingSafe(tail))) return null;
+        safePlacePrefix=true;
+        witness={kind:'witnessed_place',...(to && {to})};
+      } else if (hasCuts) {
         // The frontier is real geometry in the overlay, not a blind probe.
         // Never buy a bridge/door/pillar on the strength of a provisional leg.
-        if (!onward || onward.bridge || onward.foothold || edit(onward) && !onward.cutWitness || h(onward)>=h(anchored)) return null;
+        if (!onward || onward.bridge || onward.foothold || edit(onward) && !onward.cutWitness || h(onward)>=startH) return null;
         if (tail.medium!=='ground' || !moves.landingSafe?.(tail)) return null;
         witness={kind:'witnessed_cut',to};
       } else if (to) witness={...witness,to};
       const air=waterPrefixMargin(moves,path,node);
       if (air!==null && air<=0) return null;
-      return {path,safePrefix:path.every(e=>eligibleContinuousDry(e,spec.maxDropDown)),
+      return {path,safePrefix:!hasPlace && path.every(e=>eligibleContinuousDry(e,spec.maxDropDown)),
+        ...(safePlacePrefix && {safePlacePrefix:true}),
         witness:air!==null ? {...witness,kind:'water_oxygen',airMarginMs:air} : witness};
     };
     const checked=node=>node?.prefixable && node.parent?.parent && !triedExit(node.data.from,node.data);
     const portalCut=()=>portalNode && search.best.get(portalNode.key)===portalNode &&
       segment(portalNode,{kind:'portal',portal:portal.kind});
+    const bestSoFarCut=({allowSafePlace=true}={})=>{
+      for (let idx=0;idx<BARITONE_COEFFICIENTS.length;idx++) {
+        const cand=bestSoFar[idx];
+        if (!cand || search.best.get(cand.key)!==cand) continue;
+        const targetNode=search.closed.has(cand.key) ? cand : cand.parent;
+        const nextEdge=search.closed.has(cand.key) ? null : cand.data;
+        if (!targetNode?.parent) continue;
+        const cut=segment(targetNode,{kind:'baritone_progress',coeff:BARITONE_COEFFICIENTS[idx]},nextEdge,{allowSafePlace});
+        if (cut && cut.path.length && (startH<=0.1 || h(cut.path.at(-1))<startH-0.1)) return cut;
+      }
+      return null;
+    };
     const entranceCut=(next,onBudget=false)=>{
-      const cut=segment(next.parent,{kind:'loaded_entrance'},next.data);
+      const cut=segment(next.parent,{kind:'loaded_entrance'},next.data,{allowSafePlace:onBudget});
       // A nearby excavation gets its full search before committing a dry
       // branch aimed away from the job. Budgeted dry detours can still roll.
-      return cut && (!rock || h(next.data)<h(anchored)) &&
-        (cut.witness.kind==='witnessed_cut' || onBudget || !editing || h(cut.path[0])<=h(anchored)) ? cut : null;
+      return cut && (!rock || h(next.data)<startH) &&
+        (cut.witness.kind==='witnessed_cut' || cut.witness.kind==='witnessed_place' || onBudget || !terrainEdit || h(cut.path[0])<=startH) ? cut : null;
     };
     const liveEntrance=(onBudget=false)=>{
       const directed=portalCut();
       if (directed) return directed;
+      if (onBudget) {
+        const baritone=bestSoFarCut({allowSafePlace:true});
+        if (baritone) return baritone;
+      }
       // Only an open, already checked next edge witnesses an untried branch.
       // Retired / exhausted labels cannot become a prefix again.
       const options=search.open.items.filter(checked);
@@ -264,7 +314,8 @@ export class TripPlanner {
       // A paused scheduler has not explored more terrain. Only work advances the prefix threshold.
       const ready=timing.cpuMs-cpuStart>=spec.firstSegmentMs;
       if (!outcome && !best && prefix && ready) {
-        const cut=liveEntrance();
+        const primaryHit=(now()-wallStart)>=primaryTimeoutMs;
+        const cut=liveEntrance() ?? (primaryHit ? bestSoFarCut() : null);
         if (cut) {
           const {witness:w,...leg}=cut;
           outcome={kind:'prefix',...leg};witness=w;

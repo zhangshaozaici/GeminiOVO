@@ -7,8 +7,11 @@ import { parkourCandidates } from './parkour.js';
 import { bridgeCandidates, confirmationTail, scaffoldPrep, stairCap } from './bridging.js';
 import { chooseMiningTool, miningDurability, miningWear } from '../policies.js';
 import { parseToolInfo } from '../world-query/tool-snapshot.js';
-import { isInteractiveBlock } from '../world/driver-helpers.js';
-import { computeAirMarginMs, estimateTimeToNearestAirMs, isPoseSubmerged, quoteDig } from '../world/work-quote.js';
+import { computeAirMarginMs, isPoseSubmerged } from '../world/work-quote.js';
+import { MiningCache, admitDigFast, admitDigWithQuote, breakable, checkAdjacentDigSafety } from './dig-admission.js';
+import { evaluateSafeDownwardDig } from './edit-macros.js';
+
+export { MiningCache, admitDigFast, admitDigWithQuote, breakable, checkAdjacentDigSafety };
 
 const directions=[[1,0],[-1,0],[0,1],[0,-1]];
 const diagonals=[[1,1],[1,-1],[-1,1],[-1,-1]];
@@ -18,33 +21,11 @@ export const naturalScaffolds=[
   'oak_planks','spruce_planks','birch_planks','jungle_planks','acacia_planks','dark_oak_planks',
   'basalt','blackstone','andesite','granite','diorite',
 ];
-const UNBREAKABLE_OR_UTILITY_NAMES=new Set([
-  'bedrock','barrier','command_block','chain_command_block','repeating_command_block',
-  'structure_block','jigsaw','light','spawner','trial_spawner','budding_amethyst',
-  'obsidian','crying_obsidian','reinforced_deepslate','ancient_debris','respawn_anchor',
-  'dragon_egg','turtle_egg','sniffer_egg','bee_nest','beehive','farmland',
-  'wheat','carrots','potatoes','beetroots','nether_wart','sugar_cane','cocoa','pumpkin_stem','melon_stem',
-  'attached_pumpkin_stem','attached_melon_stem','torchflower_crop','pitcher_crop',
-  'nether_portal','end_portal','end_portal_frame','end_gateway',
-  'piston','sticky_piston','piston_head','moving_piston','observer',
-  'tnt','conduit','end_rod','sculk_shrieker','sculk_catalyst','sculk_sensor','calibrated_sculk_sensor',
-  'anvil','chipped_anvil','damaged_anvil',
-]);
-const UNBREAKABLE_OR_UTILITY_PATTERN=/^(infested_.*|.*_(bed|door|trapdoor|rail|piston|command_block|portal|portal_frame|shulker_box|anvil|planks|fence|fence_gate|bricks|glass|wool|carpet))$/;
 const MAX_DOOR_USES=12;
 const EMPTY_MAP=new Map();
 const NO_AFFECTED_CELLS=Object.freeze([]);
 const MAX_DIG_TIME_MS=8000;
 export const EDIT_HORIZON=12;
-export const breakable=b=>{
-  if (!b || !b.loaded || b.fenced || b.isAir || b.isHazard || b.isWater || b.isLava ||
-      b.isIce || b.isPointedDripstone || b.isClimbable) return false;
-  if (b.isSoftCover || b.isFoliageObstacle) return true;
-  if (!b.diggable || typeof b.hardness!=='number' || b.hardness<0 || b.hardness>10) return false;
-  if (isInteractiveBlock(b.name) || UNBREAKABLE_OR_UTILITY_NAMES.has(b.name) ||
-      UNBREAKABLE_OR_UTILITY_PATTERN.test(b.name)) return false;
-  return true;
-};
 export const FASTEST_BLOCKS_PER_MS=.018; // Includes short drops, not merely ground sprint.
 const BANK_MATERIALS=new Set([
   'grass_block','dirt','coarse_dirt','rooted_dirt','clay','stone','sandstone',
@@ -61,7 +42,7 @@ export function routeSpec(input={}) {
   if (typeof input==='string') input={mode:input};
   const wild=(input.mode??input.route)==='wilderness';
   return Object.freeze({ mode:wild?'wilderness':'safe',maxBreak:limit(input.maxBreak,wild?16:0,0,wild?32:2),
-    maxPlace:limit(input.maxPlace,wild?16:0,0,wild?32:1),allowOpenDoors:input.allowOpenDoors===undefined?wild:input.allowOpenDoors===true,
+    maxPlace:limit(input.maxPlace,wild?16:0,0,wild?32:1),allowOpenDoors:input.allowOpenDoors!==false,
     allowWater:input.allowWater===undefined || input.allowWater===true,maxDropDown:limit(input.maxDropDown,3,0,3),
     waterDrop:limit(input.waterDrop,6,0,6),firstSegmentMs:limit(input.firstSegmentMs,65,1,200),
     searchTimeoutMs:limit(input.searchTimeoutMs,2500,1,5000),
@@ -237,105 +218,6 @@ export function miningEstimate(price,hasTool,pos,b,medium) {
   return Number.isFinite(ms) && ms>=0 ? ms : Infinity;
 }
 
-const QUOTE_DIG_REASON_MAP=Object.freeze({
-  policy_denied:'zone_denied',
-  write_fence:'write_fence',
-  unloaded:'unloaded',
-  unknown_support:'unloaded',
-  needs_tool:'needs_tool',
-  unbreakable:'no_path',
-  air:'changed',
-  lava_hazard:'unsafe_edit',
-  falling_hazard:'unsafe_edit',
-  water_hazard:'unsafe_edit',
-  water_inrush:'unsafe_edit',
-  drop_hazard:'unsafe_edit',
-  insufficient_air:'unsafe_edit',
-  out_of_reach:'no_pose',
-  occluded:'no_pose',
-});
-
-/**
- * Shared dig admission backed by Stream W's `quoteDig`, aligning planner
- * and executor checks for hazards, underwater breath margin, and reach.
- */
-export function admitDigWithQuote({
-  terrain,
-  pose,
-  targetPos,
-  rawBlock=null,
-  toolContext=null,
-  mockedCostMs=null,
-  worldProfile='local',
-  dimension='overworld',
-  allowWater=true,
-  requireAirPocket=false,
-  corridorCells=[],
-  approachMs=0,
-  receiptTailMs=180,
-  airSupply=null,
-  oxygenLevel=null,
-}={}) {
-  const b=terrain.at(targetPos);
-  if (!b.loaded) return {ok:false,reason:'unloaded'};
-  if (b.fenced || terrain.isWriteFenced?.(targetPos)) return {ok:false,reason:'write_fence'};
-  if (!breakable(b) || b.isHazard || b.isWater) return {ok:false,reason:'unsafe_edit'};
-  const intent={
-    mcData:terrain?.data,
-    worldProfile,
-    dimension,
-    allowWater:allowWater!==false,
-    requireAirPocket:Boolean(requireAirPocket),
-    corridorCells,
-    approachMs,
-    receiptTailMs,
-    airSupply,
-    oxygenLevel,
-    autoApproach:false,
-    diagnose:false,
-    ...(mockedCostMs!=null && {
-      block:{
-        name:rawBlock?.name??b.name,
-        hardness:rawBlock?.hardness??b.hardness??1,
-        diggable:true,
-        harvestTools:!b.isSoftCover && !b.isFoliageObstacle ? (rawBlock?.harvestTools??b.harvestTools) : undefined,
-        canHarvest:()=>true,
-        digTime:()=>mockedCostMs,
-      },
-    }),
-  };
-  if (!isPoseSubmerged(terrain,pose) && !terrain.at(pose.feet).isWater &&
-      terrain.at({x:targetPos.x,y:targetPos.y+1,z:targetPos.z}).isWater) {
-    return {ok:false,reason:'unsafe_edit'};
-  }
-  const q=quoteDig(terrain,pose,targetPos,toolContext,intent);
-  if (!q.ok) {
-    return {ok:false,reason:QUOTE_DIG_REASON_MAP[q.reason]??'unsafe_edit',quote:q};
-  }
-  const airTracked=Number.isFinite(airSupply??pose?.airSupply??toolContext?.airSupply??oxygenLevel??pose?.oxygenLevel??toolContext?.oxygenLevel);
-  if (isPoseSubmerged(terrain,q.stance??pose) && airTracked && q.airMarginMs<=0) {
-    return {ok:false,reason:'unsafe_edit',quote:q};
-  }
-  // If quoteDig picked a deeper seabed candidate while the caller's stance is floating,
-  // verify the floating pose itself also retains positive breath margin.
-  if (q.needsSettle && Math.abs((q.stance?.y??pose.feet.y)-pose.feet.y)>.05 && isPoseSubmerged(terrain,pose)) {
-    const timeToNearestAirMs=estimateTimeToNearestAirMs(terrain,pose.feet,{eyeHeight:pose.eyeHeight??1.62});
-    const expectedMs=mockedCostMs!=null?mockedCostMs:(q.stance?.grounded && pose.onGround===false?q.expectedMs*5:q.expectedMs);
-    const floatMargin=computeAirMarginMs({
-      airSupply:airSupply??pose.airSupply??toolContext?.airSupply??null,
-      oxygenLevel:oxygenLevel??pose.oxygenLevel??toolContext?.oxygenLevel??null,
-      approachMs,
-      expectedMs,
-      receiptTailMs,
-      timeToNearestAirMs,
-    });
-    if (Number.isFinite(floatMargin) && floatMargin<=0) {
-      return {ok:false,reason:'unsafe_edit',quote:q};
-    }
-  }
-  return {ok:true,quote:q};
-}
-
 function groundTime(from,to,motion,ice,cruise=false) {
   const d=Math.hypot(to.x-from.x,to.z-from.z), dy=to.y-from.y;
   const walk=d*1000/(ice?3:cruise?5.612:4.317);
@@ -401,7 +283,7 @@ export class NavigationMovements {
       airSupply,helmet,effects,lockedCells,startPos,graph,parkourAvailable,sprintAvailable,goalKey,stockRevision});
     this.denials=new Map();
     this.overlays=new WeakMap();
-    this._digPriceCache=new Map();
+    this.miningCache=new MiningCache();
     this._airBlock=terrain?.describe?terrain.describe('air'):null;
     const target=goal?.point ?? (goal?.kind!=='retreat' ? goal?.directTarget?.() : null);
     this.waterEntryPenalty=(target && terrain.at(target).isWaterVolume ||
@@ -682,6 +564,9 @@ export class NavigationMovements {
         }
         if (!to || to.y-from.y>1.25 || from.y-to.y>spec.maxDropDown || t.at(to).isWater) { yield null;continue; }
         const dy=to.y-from.y, motion=groundMotion(dy);
+        if ((motion==='jump' || motion==='drop') && b.name==='farmland') {
+          yield null; continue;
+        }
         if (dy<-1 && !water && ((Number.isInteger(to.y) && (t.at(to).isFullBlock || t.at({x:to.x,y:to.y+1,z:to.z}).isFullBlock)) ||
             !t.hasBodyClearance(to))) { yield null;continue; }
         let hits=fastCardinalHits(to,dy), boxes=null;
@@ -764,7 +649,9 @@ export class NavigationMovements {
       if (water || from.medium!=='ground') continue;
       const high=offset(to,0,1,0), y=t.surfaceAt(high);
       if (y===null || y-from.y<=.6 || y-from.y>1.25) continue;
-      const elevated={...high,y}, witness=this.jumpWitness(t,from,elevated);
+      const elevated={...high,y};
+      if (t.at({x:elevated.x,y:Math.floor(elevated.y-1e-6),z:elevated.z}).name==='farmland') continue;
+      const witness=this.jumpWitness(t,from,elevated);
       yield witness && this.edge(from,elevated,'jump','jump',witness.ms,{stairJump:witness});
     }
     for (const dy of [-1,1]) {
@@ -813,21 +700,32 @@ export class NavigationMovements {
     }
     // Price cheap unmodified walk, step-up/down, diagonal, water, and climb edges first.
     const blockedCands=[];
-    yield* this.terrainEdges(from,t,water,blockedCands);
+    let naturalYielded=0;
+    for (const edge of this.terrainEdges(from,t,water,blockedCands)) {
+      if (edge) naturalYielded++;
+      yield edge;
+    }
     const sources=[];
     if (blockedCands.length) sources.push(this.cutEdges(from,blockedCands));
     if (this.goal?.wantLowerFor?.(from)) yield this.lowerShaft(from,t);
     if (from.medium==='water' && from.remainingBlocks>0) sources.push(this.shoreEdges(from));
     if (this.spec.mode==='wilderness' && from.remainingBlocks>0) {
+      const hasConfirmedBase=Boolean(this.confirmedBase && stanceKey(from)===stanceKey(this.confirmedBase.from));
       const hasBridgeGap=this.spec.allowBridge!==false && from.medium==='ground' &&
         directions.some(([dx,dz])=>{
           const below=t.at({x:fx+dx,y:fy-1,z:fz+dz}), atSame=t.at({x:fx+dx,y:fy,z:fz+dz});
           return below.isAir && atSame.isAir;
         });
-      const canConstruct=(this.confirmedBase && stanceKey(from)===stanceKey(this.confirmedBase.from)) ||
-        hasBridgeGap ||
-        (this.spec.allowPillar!==false && from.medium==='ground' && Number.isInteger(from.y));
-      if (canConstruct) sources.push(this.construction(from));
+      const wantHigher=this.goal?.wantHigherFor ? this.goal.wantHigherFor(from,t) :
+        (this.goal?.point ? this.goal.point.y>from.y+.5 : false);
+      const hasAdjacentWall=this.spec.allowPillar!==false && from.medium==='ground' && Number.isInteger(from.y) &&
+        directions.some(([dx,dz])=>t.at({x:fx+dx,y:fy+1,z:fz+dz}).shapes.length>0);
+      const needBridge=hasConfirmedBase || hasBridgeGap;
+      const needPillar=this.spec.allowPillar!==false && from.medium==='ground' && Number.isInteger(from.y) &&
+        (wantHigher || blockedCands.length>0 || naturalYielded===0 || hasAdjacentWall);
+      if (needBridge || needPillar) {
+        sources.push(this.construction(from,()=>true,{bridge:needBridge,pillar:needPillar}));
+      }
     }
     if (parkour) sources.push(this.parkourEdges(from,t));
     // Interleave heavy families (terrain cuts, construction, parkour) after cheap edges.
@@ -842,9 +740,9 @@ export class NavigationMovements {
     const budget=this.toolBudget;
     const mediumKey=`${medium.grounded!==false?1:0}${medium.submerged?1:0}`;
     const toolRemainingKey=budget && tools ? [...budget.items].map(([k,i])=>`${k}:${tools.get(k)>miningWear(i)?1:0}`).join(',') : '';
-    const cacheKey=`${b.name}|${b.isSoftCover?1:0}|${b.isFoliageObstacle?1:0}|${hand??''}|${mediumKey}|${toolRemainingKey}`;
-    let entry=this._digPriceCache.get(cacheKey);
-    if (!entry) {
+    const stateKey=`${b.stateId??b.name}|${b.isSoftCover?1:0}|${b.isFoliageObstacle?1:0}`;
+    const bucketKey=`${hand??''}|${mediumKey}|${toolRemainingKey}`;
+    const entry=this.miningCache.getOrCompute(stateKey,bucketKey,()=>{
       if (budget) {
         const raw=t.source?.rawBlock ?? t.source?.blockAt;
         const items=[...budget.items.values()], tool=hand?.startsWith('tool:')?hand.slice(5):null;
@@ -855,23 +753,21 @@ export class NavigationMovements {
         const chosen=chooseMiningTool({block,items,held,harvestTools,requireHarvestTool:!!harvestTools,
           admitsItem:i=>!i || tools.get(toolKey(i))>miningWear(i),effects:budget.effects,...medium});
         if (!chosen || chosen.reason==='pickaxe_tier' || !Number.isFinite(chosen.costMs)) {
-          entry={reason:'needs_tool'};
-        } else if (chosen.costMs>MAX_DIG_TIME_MS) {
-          entry={reason:'too_slow'};
-        } else {
-          const item=chosen.item, wear=miningWear(item);
-          const nextHand=item?'tool:'+toolKey(item):(chosen.swap?null:hand);
-          entry={price:chosen.costMs,item,wear,nextHand};
+          return {reason:'needs_tool'};
         }
-      } else {
-        const price=miningEstimate(this.miningCost,null,pos,b,medium);
-        if (!Number.isFinite(price)) entry={reason:'needs_tool'};
-        else if (price>MAX_DIG_TIME_MS) entry={reason:'too_slow'};
-        else if (b.harvestTools?.length && !b.isSoftCover && !b.isFoliageObstacle && !this.hasTool) entry={reason:'needs_tool'};
-        else entry={price,item:null,wear:0,nextHand:hand};
+        if (chosen.costMs>MAX_DIG_TIME_MS) {
+          return {reason:'too_slow'};
+        }
+        const item=chosen.item, wear=miningWear(item);
+        const nextHand=item?'tool:'+toolKey(item):(chosen.swap?null:hand);
+        return {price:chosen.costMs,item,wear,nextHand};
       }
-      this._digPriceCache.set(cacheKey,entry);
-    }
+      const price=miningEstimate(this.miningCost,null,pos,b,medium);
+      if (!Number.isFinite(price)) return {reason:'needs_tool'};
+      if (price>MAX_DIG_TIME_MS) return {reason:'too_slow'};
+      if (b.harvestTools?.length && !b.isSoftCover && !b.isFoliageObstacle && !this.hasTool) return {reason:'needs_tool'};
+      return {price,item:null,wear:0,nextHand:hand};
+    });
     if (entry.reason) return entry;
     return {
       price:entry.price,
@@ -908,7 +804,7 @@ export class NavigationMovements {
       const launchRoof=motion==='jump' && pos.x===from.x && pos.z===from.z && pos.y>=Math.floor(from.y)+2;
       if (b.fenced) { this.denied('write_fence',pos); return null; }
       if (!b.loaded || !targetColumn && !launchRoof || to.support && pos.x===to.support.x && pos.y===to.support.y && pos.z===to.support.z) return null;
-      if (spec.allowOpenDoors && targetColumn && b.isWoodenDoorLike && !b.properties.open) continue;
+      if (spec.allowOpenDoors && targetColumn && b.isWoodenDoorLike && !b.properties.open && (spec.mode==='wilderness' || !b.name.endsWith('_trapdoor'))) continue;
       if (!allowDig || !breakable(b) || from.changes?.has(key(pos)) ||
           spec.mode==='safe' && !safeClearance(b,{bank:inWater && targetColumn && dy>=0})) {
         if (b.loaded && !breakable(b) && !b.isWoodenDoorLike) this.denied('no_path',pos);
@@ -948,7 +844,7 @@ export class NavigationMovements {
       if (next.has(id)) continue;
       bCurrent=b;
       const targetColumn=pos.x===to.x && pos.z===to.z && pos.y>=Math.floor(to.y);
-      if (spec.allowOpenDoors && targetColumn && b.isWoodenDoorLike && !b.properties.open) {
+      if (spec.allowOpenDoors && targetColumn && b.isWoodenDoorLike && !b.properties.open && (spec.mode==='wilderness' || !b.name.endsWith('_trapdoor'))) {
         const parts=doorCells(t,pos);
         if (use.length>=from.remainingDoors) { this.denied('edit_budget',pos);return null; }
         if (!parts.every(q=>this.allowed('use',q) && t.at(q).name===b.name && !t.at(q).isWater)) return null;
@@ -960,6 +856,11 @@ export class NavigationMovements {
         continue;
       }
       if (!this.allowed('dig',pos)) return null;
+      const fastSafe=admitDigFast(before,digPose,pos,{allowWater:spec.allowWater!==false});
+      if (!fastSafe.ok) {
+        this.denied(fastSafe.reason,pos);
+        return null;
+      }
       const quote=this.digPrice(t,from,pos,b,tools,hand,digMedium);
       if (!quote || quote.reason) {
         this.denied(quote?.reason==='too_slow'?'unsafe_edit':'needs_tool',pos);
@@ -1047,6 +948,11 @@ export class NavigationMovements {
         from.medium!=='ground' || !Number.isInteger(from.y)) return null;
     const pos=offset(from,0,-1,0), block=t.at(pos);
     if (!block.isSolidFloor || !block.isFullBlock || !breakable(block) || !this.allowed('dig',pos)) return null;
+    const safeDown=evaluateSafeDownwardDig(t,from,{maxDropDown:spec.maxDropDown,allowWater:false});
+    if (!safeDown.ok) {
+      this.denied(safeDown.reason==='unloaded'?'unloaded':safeDown.reason==='write_fence'?'write_fence':'unsafe_edit',pos);
+      return null;
+    }
     const updates=new Map([[key(pos),this._airBlock]]);
     const post=t.withChanges(updates), outlet=shaftExit(post,from,(a,b)=>this.entities.blocksSweep(a,b));
     if (!outlet) return null;
@@ -1136,9 +1042,9 @@ export class NavigationMovements {
       if (edge) yield edge;
     }
   }
-  *construction(from,canOutlet=()=>true) {
+  *construction(from,canOutlet=()=>true,{bridge=true,pillar=true}={}) {
     const view=this.stackView(from);
-    if (this.spec.allowBridge!==false) {
+    if (bridge && this.spec.allowBridge!==false) {
       // A previously confirmed stair base can be resumed from its old support.
       // An externally opened exit still competes normally on time and cost.
       if (this.confirmedBase && stanceKey(from)===stanceKey(this.confirmedBase.from)) {
@@ -1147,7 +1053,7 @@ export class NavigationMovements {
       }
       for (const b of bridgeCandidates(view,from,canOutlet,{cooperative:true})) yield b && this.bridgeEdge(from,b);
     }
-    if (this.spec.allowPillar!==false) {
+    if (pillar && this.spec.allowPillar!==false) {
       const ascent=this.verticalAscentEdge(from);
       if (ascent) yield ascent;
     }

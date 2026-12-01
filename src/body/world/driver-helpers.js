@@ -1,5 +1,5 @@
 import { Vec3 } from 'vec3';
-import { ContractError, ERROR_CODES as E } from '../../contracts/index.js';
+import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
 
 export const xyz = ({ x,y,z }) => ({ x,y,z });
 export const vec = ({ x,y,z }) => new Vec3(x,y,z);
@@ -70,5 +70,122 @@ export function abortable(promise,signal) {
     signal.addEventListener('abort',abort,{ once:true });
     Promise.resolve(promise).then(resolve,reject).finally(() => signal.removeEventListener('abort',abort));
     if (signal.aborted) abort();
+  });
+}
+
+
+export const meleeTypes=new Set(['player_attack']);
+const axes=['x','y','z'];
+export const point=p=>p && axes.every(k=>Number.isFinite(p[k])) ? { x:Number(p.x), y:Number(p.y), z:Number(p.z) } : null;
+export const dimensionName=name=>typeof name==='string' && name ? name.replace(/^minecraft:/,'') : null;
+export const deathHint=(pos,dimension,at,source)=>({pos,dimension,at,source,hintOnly:true});
+export const samePoint=(a,b)=>Boolean(a && b && a.x===b.x && a.y===b.y && a.z===b.z);
+export const withCount=(item,count)=>count>0?{...item,count}:null;
+export const STONE_CLASS_BLOCKS=new Set(['stone','deepslate','granite','diorite','andesite','tuff']);
+export const DIRT_CLASS_BLOCKS=new Set(['dirt','grass_block','podzol','mycelium','coarse_dirt','rooted_dirt']);
+export const SAND_CLASS_BLOCKS=new Set(['sand','red_sand','gravel']);
+export const changedDigTarget=(block,expected)=>!block ? 'unloaded'
+  : ['air','cave_air','void_air'].includes(normalize(block.name)) ? 'air'
+  : expected && normalize(block.name)!==expected ? 'target_changed' : null;
+export const HAZARDOUS_DIG_BLOCKS=new Set(['lava','flowing_lava','fire','soul_fire','magma_block','cactus','sweet_berry_bush','wither_rose','powder_snow']);
+export const PROCESSING_CONTAINERS=new Set(['furnace','blast_furnace','smoker']);
+export const DRAINING_CONTAINERS=new Set(['hopper']);
+export const NEAR_WORLD_MUTATION_RADIUS=26;
+export const NEAR_CHUNK_MUTATION_RADIUS=2;
+export const SHIELD_REBLOCK_COOLDOWN_MS=600;
+export const VITAL_TRAPPED_THROTTLE_MS=2000;
+export const DIG_CLICK_TIMEOUT=500;
+export const ROUTINE_REFLEX_INTERVAL_MS=220;
+export const COSMETIC_GAZE_MAX_STEP_RAD=0.28;
+export const COSMETIC_GAZE_TTL_MS=2500;
+export const dayPhaseFromTime=rawTod=>{
+  if (!Number.isFinite(rawTod)) return null;
+  const tod=((rawTod%24000)+24000)%24000;
+  return tod<1000||tod>=23000 ? 'dawn' : tod<12000 ? 'day' : tod<13000 ? 'dusk' : 'night';
+};
+export const computeLoadedChunkRadius=(bot,pos,s=null)=>{
+  const world=bot?.world;
+  if (!world || typeof world.getColumn!=='function' || !pos) return null;
+  const bcx=Math.floor(pos.x/16), bcz=Math.floor(pos.z/16);
+  const seq=s?.chunkEventSeq ?? 0;
+  const cached=s?.loadedChunkRadiusCache;
+  if (cached && cached.world===world && cached.bcx===bcx && cached.bcz===bcz && cached.seq===seq) {
+    return cached.radius;
+  }
+  if (!world.getColumn(bcx,bcz)) {
+    if (s) s.loadedChunkRadiusCache={ world,bcx,bcz,seq,radius:null };
+    return null;
+  }
+  let radius=0;
+  for (let r=1;r<=24;r++) {
+    let full=true;
+    for (let d=-r;d<=r;d++) {
+      if (!world.getColumn(bcx+d,bcz-r) || !world.getColumn(bcx+d,bcz+r) ||
+          !world.getColumn(bcx-r,bcz+d) || !world.getColumn(bcx+r,bcz+d)) {
+        full=false;
+        break;
+      }
+    }
+    if (!full) break;
+    radius=r;
+  }
+  if (s) s.loadedChunkRadiusCache={ world,bcx,bcz,seq,radius };
+  return radius;
+};
+export const lookAngles=(e,p)=>{
+  const dx=p.x-e.position.x, dz=p.z-e.position.z, dy=p.y-e.position.y-(e.eyeHeight??1.62);
+  return [Math.atan2(-dx,-dz),Math.atan2(dy,Math.hypot(dx,dz))];
+};
+export const inventoryFull=()=>wholeNotSent(new ContractError(E.BODY_BUSY,'The player inventory cannot fit the output.',
+  {details:{reason:'inventory_full'}}));
+export const regionOf=pos=>axes.map(k=>Math.floor(pos[k]/4)).join(',');
+export function resetAir(s) {
+  s.ownOxygenLevel=null;
+  s.airSupply=null;
+  s.suppressForeignBreath=null;
+  if (s.bot) s.bot.oxygenLevel=null;
+}
+export const switchedHazard=(hazard,current)=>new ContractError(E.NO_PATH,'Vital escape changed to '+current+'.',
+  {details:{reason:'hazard_switched',hazard,switchedHazard:current}});
+export function recipeInventory(recipe,item,count,registry,returns) {
+  const named=entries=>entries.flatMap(i=>{
+    const name=registry.items[i?.id]?.name;
+    return name?[{name,count:Math.abs(i.count||1),...(i.metadata && {metadata:i.metadata})}]:[];
+  });
+  const cost=named(recipe.inShape?.flat() ?? recipe.ingredients ?? recipe.delta.filter(d=>d.count<0));
+  const outputId=recipe.result.id??registry.itemsByName[item]?.id;
+  const remaining=recipe.outShape ? named(recipe.outShape.flat()) : named(recipe.delta.filter(d=>d.count>0)
+    .map(d=>({...d,count:d.count-(d.id===outputId?recipe.result.count:0)})).filter(d=>d.count>0));
+  return {cost,item:{name:item,...(recipe.result.metadata && {metadata:recipe.result.metadata})},
+    yield:recipe.result.count,count,returns:returns??remaining};
+}
+export function dispatchInput(ctx,send) {
+  ctx.guard();
+  if (ctx && typeof ctx==='object') {
+    ctx._dispatched=true;
+    ctx._onDispatched?.();
+  }
+  const result=send();
+  if (result!==false) {
+    ctx.markFirstInput?.();
+    ctx.mutationRecord?.markInput?.();
+  }
+  return result;
+}
+export function preserveOrAnnotateAbort(signal,op,err) {
+  if (err instanceof ContractError && err.details?.dispatch) return err;
+  const base=abortReason(signal);
+  const existingDispatch=err?.details?.dispatch;
+  const hasWritten=op?._trackMutationOnly ? Boolean(op._mutated) : Boolean(op?._mutated || op?._dispatched);
+  const dispatch=existingDispatch ?? (hasWritten ? 'sent' : 'notSent');
+  const effects=dispatch==='notSent' ? FX.CONFIRMED : FX.UNKNOWN;
+  return new ContractError(base.code,base.message,{
+    hint:base.hint,
+    details:{
+      ...(err?.details && typeof err.details==='object' ? err.details : {}),
+      ...(base.details && typeof base.details==='object' ? base.details : {}),
+      dispatch,
+      effects,
+    },
   });
 }

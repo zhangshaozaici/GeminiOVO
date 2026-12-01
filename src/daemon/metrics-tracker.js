@@ -1069,7 +1069,11 @@ export class MetricsTracker {
       v5_breakdown: {
         sub_actions: subActions,
         dispatch_effects: { ...this.v5DispatchEffects },
-        signals: { ...this.v5Signals },
+        signals: {
+          ...this.v5Signals,
+          fenced_events_total: this.v5Signals.fenced_count,
+          active_fenced_cells: Number.isFinite(bodyTelemetry?.active_fenced_cells) ? bodyTelemetry.active_fenced_cells : 0,
+        },
         block_reasons: { ...this.v5BlockReasons },
         navigation_issues: { ...this.navigationIssues },
         missing_evidence: { ...this.v5MissingEvidence },

@@ -26,9 +26,11 @@ function blocked(reason, extra = {}) {
 export async function executeLook(driver, args = {}, ctx = {}) {
   const hasTo = args.to && typeof args.to === 'object';
   const hasEntity = Number.isSafeInteger(args.entityId);
-  const hasAngles = Number.isFinite(args.yaw) && Number.isFinite(args.pitch);
+  const hasYaw = Number.isFinite(args.yaw);
+  const hasPitch = Number.isFinite(args.pitch);
+  const hasAngles = hasYaw || hasPitch;
   if ([hasTo, hasEntity, hasAngles].filter(Boolean).length !== 1) {
-    throw wholeNotSent(error(E.BAD_ARGUMENT, 'Look requires exactly one of { to }, { entityId }, or { yaw, pitch }.'));
+    throw wholeNotSent(error(E.BAD_ARGUMENT, 'Look requires exactly one of { to }, { entityId }, or { yaw/pitch }.'));
   }
 
   return driver.operation(ctx, async (op) => {
@@ -47,6 +49,8 @@ export async function executeLook(driver, args = {}, ctx = {}) {
       await driver.lookAt(args.to, { ...op, instant });
     } else {
       guard();
+      const targetYaw = hasYaw ? args.yaw : (bot.entity?.yaw ?? 0);
+      const targetPitch = hasPitch ? args.pitch : (bot.entity?.pitch ?? 0);
       if (typeof bot.look === 'function') {
         const initial = bot.entity;
         const initYaw = initial?.yaw;
@@ -78,7 +82,7 @@ export async function executeLook(driver, args = {}, ctx = {}) {
           : null;
         aborted?.catch(() => {});
         try {
-          const res = bot.look(args.yaw, args.pitch, instant);
+          const res = bot.look(targetYaw, targetPitch, instant);
           if (res === false) {
             if (!wasDispatched) op._dispatched = false;
             guard();
@@ -98,7 +102,7 @@ export async function executeLook(driver, args = {}, ctx = {}) {
         }
       }
       guard();
-      driver.sendLookPacket?.(args.yaw, args.pitch, op);
+      driver.sendLookPacket?.(targetYaw, targetPitch, op);
     }
     return {
       status: 'ok',

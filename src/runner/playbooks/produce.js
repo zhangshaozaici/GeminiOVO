@@ -190,7 +190,18 @@ export async function run(params = {}, ctx = {}) {
     const recipesRes = initialRecipesRes && !movedToTable && initialRecipesUseTable === useTable
       ? initialRecipesRes
       : await mc.find({ kind: 'recipes', name: item, useTable, limit: 4 });
-    const recipe = recipesRes?.recipes?.[0];
+    const recipeList = Array.isArray(recipesRes?.recipes) ? recipesRes.recipes : [];
+    const recipeDeficit = (r) => {
+      const reps = Math.ceil(requestedCount / Math.max(1, r?.yield || 1));
+      let miss = 0;
+      for (const [ing, units] of Object.entries(r?.ingredients ?? {})) {
+        miss += Math.max(0, units * reps - helpers.countItem(snap, ing));
+      }
+      return miss;
+    };
+    const recipe = recipeList.length > 1
+      ? [...recipeList].sort((a, b) => recipeDeficit(a) - recipeDeficit(b))[0]
+      : recipeList[0];
     const enough = recipe && Object.entries(recipe.ingredients ?? {}).every(([ing, units]) =>
       helpers.countItem(snap, ing) >= units * Math.ceil(requestedCount / (recipe.yield || 1)));
     let gained = 0, effects = 'confirmed';
@@ -218,7 +229,8 @@ export async function run(params = {}, ctx = {}) {
       smelting: (name, count, stock) => name === item ? [] : smeltDependencies(name, count, stock, helpers.catalog),
     };
     let steps = enough
-      ? [{ item, count: Math.ceil(requestedCount / (recipe.yield || 1)), yield: recipe.yield || 1, useTable: recipe.requiresTable ?? useTable }]
+      ? [{ item, count: Math.ceil(requestedCount / (recipe.yield || 1)), yield: recipe.yield || 1, useTable: recipe.requiresTable ?? useTable,
+          ...(recipe.ingredients && { recipe: { yield: recipe.yield || 1, cost: recipe.ingredients } }) }]
       : params.autoDependencies === false ? null : helpers.makeCraftPlan(item, requestedCount, snap.inventory, {
           ...planOptions, hasFurnace: () => true,
         });
@@ -266,7 +278,13 @@ export async function run(params = {}, ctx = {}) {
         const count = Math.min(maxCraftBatch, Math.ceil((batchTarget - completed) / perCraft));
         let used;
         try {
-          used = await mc.window({ action: 'craft', item: step.item, count, useTable: step.useTable });
+          used = await mc.window({
+            action: 'craft',
+            item: step.item,
+            count,
+            useTable: step.useTable,
+            ...(step.recipe && { recipe: step.recipe }),
+          });
         } catch (err) {
           if (helpers.classifyReceipt(err?.details).isUnknown) return finish('unconfirmed_effect', 'unknown');
           if (helpers.classifyReceipt(err?.details).isNotSent) return finish(err.details.reason ?? 'craft_rejected');

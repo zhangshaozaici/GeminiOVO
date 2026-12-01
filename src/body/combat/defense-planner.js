@@ -105,7 +105,7 @@ export function chooseBetterArmor(items = [], equipment = {}, opts = {}) {
   return best;
 }
 
-const LOW_HP = 8;
+const LOW_HP = 10;
 const RECOVERED_HP = 16;
 const SPRINT_FOOD = 7;
 const ITEM_USE_SPEED = 0.2 * 4.3;
@@ -262,8 +262,8 @@ function decideCombatTick({
   const danger = (lateFuse || fuse && fuse.ms <= (projectile?.ms ?? Infinity)) ? fuse : projectile ?? fuse ?? urgentMelee;
   const drawing = pressure.ranged.find(c => c.drawing && !c.profile.unblockable);
   const face = danger?.source.pos ?? drawing?.pos ?? target?.pos;
-  const guardingArcher = !swarm && (drawing || snapshot.shieldRaised && pressure.ranged.length === 1 &&
-    snapshot.projectiles.length > 0 && pressure.ranged[0].dist > snapshot.attackReach);
+  const guardingArcher = !swarm && (drawing || (snapshot.shieldRaised && pressure.ranged.length >= 1 &&
+    snapshot.projectiles.length > 0 && pressure.ranged[0].dist > snapshot.attackReach));
   const reangleWithShield = failedFight?.until > snapshot.now && !unarmed && !recover && !survivalMargin.shouldRetreat &&
     !pressure.outmatched && snapshot.shieldRaised && guardingArcher;
   let shield = shieldAvailable && Boolean(lateFuse || !escaping &&

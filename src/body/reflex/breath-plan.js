@@ -4,7 +4,7 @@ import { WorldGeometry } from '../navigation/work-geometry.js';
 import { isEyeSubmerged, quoteDig, resolveRemainingAirMs } from '../world/work-quote.js';
 import { classifyUnderwaterBreathBlock, isMagmaColumnHazard } from '../navigation/water-and-boat.js';
 
-export const DEFAULT_BREATH_TIME_BUDGET_MS = 20;
+export const DEFAULT_BREATH_TIME_BUDGET_MS = 45;
 export const DEFAULT_BREATH_MAX_DISTANCE = 48;
 export const DEFAULT_BREATH_MAX_NODES = 8192;
 
@@ -426,15 +426,56 @@ export function planBreathEscape(view, botPose, opts = {}) {
         requiresDig: false,
         requiresSneak: sneakNeeded,
         groundGroup: 0,
-        tier: 1,
-        subRank: pocket.kind === 'underwater_door' ? 0 : 1,
+        tier: pocket.kind === 'underwater_door' ? 1 : (sneakNeeded ? 1.5 : 1),
+        subRank: pocket.kind === 'underwater_door' ? 0 : (sneakNeeded ? 2 : 0),
         pos: { x: p.x, y: p.y, z: p.z },
-        ms: node.ms,
-        recoveryMs: firstBreathMs,
+        ms: node.ms + (sneakNeeded ? 350 : 0),
+        recoveryMs: firstBreathMs + (sneakNeeded ? 350 : 0),
         submergedMs: firstBreathMs,
         route: nodePath(node),
         motion: sneakNeeded ? 'sneak_breath' : node.motion,
       });
+    }
+
+    // (c3) Non-halted enclosed deep-water 2-step wooden door air-pocket placement
+    if (!safeOnly && !opts.stopLatch?.halted && node.ms <= 1200) {
+      const invItems = toolContext?.items ?? opts.items ?? [];
+      const woodenDoor = invItems.find((it) => typeof it?.name === 'string' && it.name.endsWith('_door') && it.name !== 'iron_door' && (it.count ?? 1) > 0);
+      if (woodenDoor && curBlock.isWaterVolume && t.at(offset(p, 0, 1, 0)).isWaterVolume) {
+        const supportPos = offset(p, 0, -1, 0);
+        const sup = t.at(supportPos);
+        if (sup.loaded && !sup.fenced && sup.isSolidFloor && !sup.isHazard) {
+          const upperPos = offset(p, 0, 1, 0);
+          const dim = opts.dimension ?? 'overworld';
+          const prof = opts.worldProfile ?? 'local';
+          const canPlaceCell = (cPos) => {
+            if (opts.isProtectedCell?.(cPos, dim)) return false;
+            if (typeof opts.blockPolicy?.checkWrite === 'function') {
+              return Boolean(opts.blockPolicy.checkWrite({ action: 'place', worldProfile: prof, dimension: dim, pos: cPos, isTargetEmpty: true })?.allowed);
+            }
+            return true;
+          };
+          if (canPlaceCell(p) && canPlaceCell(upperPos)) {
+            recordCandidate({
+              category: 'place_underwater_door',
+              kind: 'place_underwater_door',
+              requiresDig: false,
+              requiresDoorPlace: true,
+              doorItem: woodenDoor.name,
+              supportPos: { x: supportPos.x, y: supportPos.y, z: supportPos.z },
+              groundGroup: 2,
+              tier: 2.2,
+              subRank: 0,
+              pos: { x: p.x, y: p.y, z: p.z },
+              ms: node.ms + 600,
+              recoveryMs: node.ms + 600,
+              submergedMs: node.ms + 600,
+              route: nodePath(node),
+              motion: 'place_door',
+            });
+          }
+        }
+      }
     }
 
     // (c) Open-water surface / confined air pocket above water
@@ -551,10 +592,12 @@ export function planBreathEscape(view, botPose, opts = {}) {
   const rankBucket = (c) => {
     if (!c.requiresDig) {
       if ((c.submergedMs ?? c.recoveryMs) <= effectiveAirMs) {
-        if (c.groundGroup === 0) return c.ms <= 4000 ? 0 : 2;
+        if (c.groundGroup === 0) return c.ms <= 5000 ? 0 : 2;
         if (c.category === 'open_water_surface') return 1;
         return 1.5; // confined water_air_pocket
       }
+      if (c.category === 'open_water_surface') return 3.0;
+      if (c.groundGroup === 0 && c.ms <= 6000) return 3.0;
       return 3.5;
     }
     if (Number.isFinite(c.airMarginMs) && c.airMarginMs > 0) {

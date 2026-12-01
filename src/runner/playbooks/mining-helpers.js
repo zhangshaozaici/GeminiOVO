@@ -1,15 +1,20 @@
-const AIR_BLOCKS = new Set(['air', 'cave_air', 'void_air']);
-const LAVA_OR_FIRE = new Set(['lava', 'flowing_lava', 'fire', 'soul_fire']);
-const WATER_BLOCKS = new Set(['water', 'flowing_water']);
-const UNBREAKABLE_BLOCKS = new Set([
+const __bc = () => globalThis.__BLOCK_CLASSES;
+const FALLBACK_AIR = new Set(['air', 'cave_air', 'void_air']);
+const FALLBACK_LAVA_FIRE = new Set(['lava', 'flowing_lava', 'fire', 'soul_fire']);
+const FALLBACK_WATER = new Set(['water', 'flowing_water', 'bubble_column', 'kelp', 'kelp_plant', 'seagrass', 'tall_seagrass']);
+const FALLBACK_UNBREAKABLE = new Set([
   'bedrock', 'barrier', 'end_portal_frame', 'end_portal', 'nether_portal',
   'command_block', 'chain_command_block', 'repeating_command_block',
   'structure_block', 'jigsaw', 'reinforced_deepslate', 'spawner',
 ]);
-const FALLING_BLOCKS = new Set([
+const FALLBACK_FALLING = new Set([
   'sand', 'red_sand', 'gravel', 'suspicious_sand', 'suspicious_gravel',
   'anvil', 'chipped_anvil', 'damaged_anvil', 'dragon_egg',
 ]);
+const isAirBlock = (n) => __bc()?.isAirBlockName ? __bc().isAirBlockName(n) : FALLBACK_AIR.has(n);
+const isWaterBlock = (n) => __bc()?.isWaterBlockName ? __bc().isWaterBlockName(n) : FALLBACK_WATER.has(n);
+const isLavaOrFire = (n) => __bc()?.isLavaBlockName ? (__bc().isLavaBlockName(n) || __bc().isFireBlockName(n)) : FALLBACK_LAVA_FIRE.has(n);
+const isUnbreakable = (n) => __bc()?.isUnbreakableBlockName ? __bc().isUnbreakableBlockName(n) : FALLBACK_UNBREAKABLE.has(n);
 const FACE_DIRS = [
   [1, 0, 0], [-1, 0, 0],
   [0, 1, 0], [0, -1, 0],
@@ -23,13 +28,15 @@ const floorPos = (p) => ({
   z: Math.floor(p?.z ?? 0),
 });
 const dist3 = (a, b) => Math.hypot((a.x ?? 0) - (b.x ?? 0), (a.y ?? 0) - (b.y ?? 0), (a.z ?? 0) - (b.z ?? 0));
-const isFallingBlock = (name) => Boolean(name && (FALLING_BLOCKS.has(name) || name.endsWith('_concrete_powder')));
+const isFallingBlock = (name) => __bc()?.isFallingBlockName
+  ? __bc().isFallingBlockName(name)
+  : Boolean(name && (FALLBACK_FALLING.has(name) || name.endsWith('_concrete_powder')));
 
 export function isSafeToBreak(grid, x, y, z, opts = {}) {
   if (!grid || !grid.inBounds(x, y, z)) return false;
   const block = grid.at(x, y, z);
   if (!block || block === 'unloaded' || block === 'uncertain') return false;
-  if (AIR_BLOCKS.has(block) || LAVA_OR_FIRE.has(block) || WATER_BLOCKS.has(block) || UNBREAKABLE_BLOCKS.has(block)) {
+  if (isAirBlock(block) || isLavaOrFire(block) || isWaterBlock(block) || isUnbreakable(block)) {
     return false;
   }
   const requireKnown = opts?.requireKnownNeighbors === true;
@@ -41,11 +48,11 @@ export function isSafeToBreak(grid, x, y, z, opts = {}) {
     }
     const nb = grid.at(nx, ny, nz);
     if (!nb || nb === 'unloaded' || nb === 'uncertain') return false;
-    if (LAVA_OR_FIRE.has(nb)) return false;
+    if (isLavaOrFire(nb)) return false;
   }
   if (grid.inBounds(x, y + 1, z)) {
     const above = grid.at(x, y + 1, z);
-    if (!opts?.allowWater && WATER_BLOCKS.has(above)) return false;
+    if (!opts?.allowWater && isWaterBlock(above)) return false;
     if (!opts?.allowFalling && !isFallingBlock(block) && isFallingBlock(above)) return false;
   }
   return true;
@@ -201,7 +208,7 @@ export function quoteWorkSteps(grid, from, y, toward, avoid, allowSupport) {
   const solid = (x, y, z) => {
     const block = grid.at(x, y, z);
     return Boolean(block && !['unknown', 'unloaded', 'uncertain'].includes(block) &&
-      !grid.isPassable(x, y, z) && !grid.isHazard(x, y, z) && !WATER_BLOCKS.has(block) &&
+      !grid.isPassable(x, y, z) && !grid.isHazard(x, y, z) && !isWaterBlock(block) &&
       !isFallingBlock(block) && !/_(door|trapdoor|fence|fence_gate|wall)$/.test(block));
   };
   return [[1, 0], [-1, 0], [0, 1], [0, -1]].flatMap(([dx, dz]) => {
@@ -211,7 +218,7 @@ export function quoteWorkSteps(grid, from, y, toward, avoid, allowSupport) {
     let breaks = 0;
     for (let h = y; h <= Math.max(y, here.y) + 1; h++) {
       const block = grid.at(x, h, z);
-      if (grid.isHazard(x, h, z) || WATER_BLOCKS.has(block) || avoid(block)) return [];
+      if (grid.isHazard(x, h, z) || isWaterBlock(block) || avoid(block)) return [];
       if (grid.isPassable(x, h, z)) continue;
       if (!isSafeToBreak(grid, x, h, z, { requireKnownNeighbors: true })) return [];
       breaks++;

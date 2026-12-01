@@ -72,7 +72,7 @@ export function searchPath(node) {
 // next() processes one label or one neighbor. Voxel generators may also yield
 // null between geometry checks, so the caller can yield even inside an expansion.
 export class AStar {
-  constructor({start,neighbors,heuristic=()=>0,key=data=>data.hash,dominates,maxBucket=2,tieBreak}) {
+  constructor({start,neighbors,heuristic=()=>0,key=data=>data.hash,dominates,maxBucket=4,tieBreak}) {
     Object.assign(this,{neighbors,heuristic,key,dominates,maxBucket,tieBreak});
     this.open=new IndexedMinHeap((a,b)=>a.f-b.f || a.edits-b.edits || a.guide-b.guide || a.h-b.h || a.order-b.order);
     this.best=new Map(); this.closed=new Map(); this.expanded=0; this.reopened=0; this.order=0;

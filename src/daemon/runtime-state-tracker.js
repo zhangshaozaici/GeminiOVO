@@ -1,8 +1,8 @@
 import { isHighValueDrop } from '../contracts/index.js';
 
-const fields=['position','vitals','equipment','inventory','effects','env','nearby','active_job'];
-const LEGACY_TAGS={position:'position',vitals:'vitals',equipment:'equipment',inventory:'inventory',effects:'effects',env:'env',nearby:'nearby',active_job:'active_job'};
-const COMPACT_KEYS={position:'p',vitals:'v',equipment:'eq',inventory:'i',effects:'e',env:'w',nearby:'n',active_job:'j'};
+const fields=['position','vitals','equipment','inventory','effects','env','nearby','active_job','turn'];
+const LEGACY_TAGS={position:'position',vitals:'vitals',equipment:'equipment',inventory:'inventory',effects:'effects',env:'env',nearby:'nearby',active_job:'active_job',turn:'turn'};
+const COMPACT_KEYS={position:'p',vitals:'v',equipment:'eq',inventory:'i',effects:'e',env:'w',nearby:'n',active_job:'j',turn:'t'};
 const EQUIP_SLOTS=[['hand','h'],['offhand','o'],['head','hd'],['torso','t'],['legs','l'],['feet','f']];
 const r1=n=>Number.isFinite(n)?Number(n.toFixed(1)):n;
 function stable(value) {
@@ -131,6 +131,17 @@ function compactEquipmentProjection(equipment) {
   }
   return out;
 }
+function compactTurnProjection(turn) {
+  if (!turn || typeof turn !== 'object') return null;
+  const out = {};
+  if (turn.phase) out.ph = turn.phase;
+  if (turn.intent) out.in = turn.intent;
+  if (turn.reason) out.rs = turn.reason;
+  if (Number.isSafeInteger(turn.queue_len) && turn.queue_len > 0) out.q = turn.queue_len;
+  if (turn.queue_paused) out.qp = true;
+  if (turn.trigger) out.tr = turn.trigger;
+  return Object.keys(out).length ? out : null;
+}
 function objectSlotDelta(from, to) {
   const prev = JSON.parse(from);
   const next = JSON.parse(to);
@@ -169,6 +180,7 @@ function hasCriticalChange(baseline, snapshot, projected, compact) {
   if (snapshot.effects !== baseline.effects) return true;
   if (snapshot.equipment !== baseline.equipment) return true;
   if (snapshot.active_job !== baseline.active_job) return true;
+  if (snapshot.turn !== baseline.turn) return true;
   if (extractProjectedDimension(baseline.position, compact) !== extractProjectedDimension(snapshot.position, compact)) {
     return true;
   }
@@ -178,7 +190,7 @@ function hasCriticalChange(baseline, snapshot, projected, compact) {
   return false;
 }
 function isEmptyCompactValue(field,value) {
-  if (field==='position' || field==='vitals' || field==='env' || field==='active_job') return value===null || value===undefined;
+  if (field==='position' || field==='vitals' || field==='env' || field==='active_job' || field==='turn') return value===null || value===undefined;
   if (field==='inventory' || field==='equipment') return !value || (typeof value==='object' && !Array.isArray(value) && Object.keys(value).length===0);
   if (field==='effects') return !value || (Array.isArray(value)?value.length===0:typeof value==='object'&&Object.keys(value).length===0);
   if (field==='nearby') return !value || (Array.isArray(value) && value.length===0);
@@ -312,7 +324,8 @@ export class RuntimeStateTracker {
       env:state.env ?? null,
       nearby:nearby.value ?? [],
       active_job:state.active_job ?? null,
-    } : {...state,position:effectivePosition,equipment:state.equipment ?? null,env:state.env ?? null,nearby:nearby.value,effects:effectsProjection(state.effects)};
+      turn:compactTurnProjection(state.turn),
+    } : {...state,position:effectivePosition,equipment:state.equipment ?? null,env:state.env ?? null,nearby:nearby.value,effects:effectsProjection(state.effects),turn:state.turn ?? null};
     const snapshot=Object.fromEntries(fields.map(f=>[f,stable(projected[f])]));
 
     const isSlimKeepaliveCandidate = Boolean(
@@ -396,7 +409,8 @@ export class RuntimeStateTracker {
                   : null);
     const header='<runtime_state epoch="'+epoch+'" offline="'+!!offline+'" stale="'+!!stale+'" rev="'+this.rev+'"';
     const end='</runtime_state>';
-    const rawChars=(header+'>'+fields.map(f=>tag(f,stable(state[f]))).join('')+end).length;
+    const legacyFields=fields.filter(f=>f!=='turn' || projected.turn!=null);
+    const rawChars=(header+'>'+legacyFields.map(f=>tag(f,stable(state[f]))).join('')+end).length;
     let full, emitted;
     if (useCompact) {
       const fullObj={};
@@ -431,7 +445,7 @@ export class RuntimeStateTracker {
           : header+' base_rev="'+baseRev+'"/>';
       }
     } else {
-      full=header+'>'+fields.map(f=>tag(LEGACY_TAGS[f],snapshot[f])).join('')+end;
+      full=header+'>'+legacyFields.map(f=>tag(LEGACY_TAGS[f],snapshot[f])).join('')+end;
       emitted=full;
       if (!fullReason) {
         const changed=[];

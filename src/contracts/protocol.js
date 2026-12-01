@@ -11,6 +11,7 @@ export const CONNECTION_STATES = Object.freeze({
 });
 
 export const JOB_STATES = Object.freeze({
+  QUEUED: 'queued',
   RUNNING: 'running',
   OK: 'ok',
   ERROR: 'error',
@@ -19,6 +20,7 @@ export const JOB_STATES = Object.freeze({
 
 export const PLAN_STATES = Object.freeze({
   READY: 'ready',
+  QUEUED: 'queued',
   RUNNING: 'running',
   COMPLETED: 'completed',
   NEEDS_ATTENTION: 'needs_attention',
@@ -52,6 +54,7 @@ export const ATTENTION_EVENT_TYPES = Object.freeze([
   'owner_halt',
   'decision_needed',
   'wait_triggered',
+  'queue_paused',
 ]);
 
 export const EFFECT_CERTAINTY = Object.freeze({
@@ -102,6 +105,7 @@ export const LIMITS = Object.freeze({
   RUN_SCRIPT_PLAYBOOK_MAX_WRITE_CALLS: 400,
   RUN_SCRIPT_PLAYBOOK_MAX_READ_CALLS: 1600,
   RUN_SCRIPT_MAX_CONCURRENT_WRITES: 1,
+  RUN_SCRIPT_MAX_QUEUE_DEPTH: 6,
   SCRIPT_PIPELINE_MAX_STEPS: 24,
   SCRIPT_PIPELINE_MAX_PLANS: 32,
   SCRIPT_MAX_SAY_CALLS: 5,

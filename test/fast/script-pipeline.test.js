@@ -520,7 +520,7 @@ test('CAS changes only the unstarted tail; normalized lost-reply retries precede
   settle.resolve();
   const found=await start('lost',steps);
   assert.equal(found.plan_id,plan.id);
-  assert.equal(found.plan_rev,1,'attempt revision does not drift with tail edits');
+  assert.equal(found.plan_rev,3,'receipt reports live plan revision after tail edits');
   assert.equal(found.job_id,id);
   assert.equal(found.plan_state,'completed');
   assert.deepEqual(Object.keys((await status(plan.id)).confirmed_outputs),['first','replacement']);

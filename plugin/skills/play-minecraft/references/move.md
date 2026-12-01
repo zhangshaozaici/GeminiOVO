@@ -13,8 +13,8 @@ mc.look(opts: { to?: Point; yaw?: number; pitch?: number; entityId?: number; ins
 Turn head/camera toward coordinates, angles, or a loaded entity without walking (instant work-aim by default).
 
 - `to` (`Point`, optional, default=undefined): World point to look at.
-- `yaw` (`number`, optional, default=undefined): Target yaw in radians (requires pitch).
-- `pitch` (`number`, optional, default=undefined): Target pitch in radians (requires yaw).
+- `yaw` (`number`, optional, default=undefined): Target yaw in radians.
+- `pitch` (`number`, optional, default=undefined): Target pitch in radians.
 - `entityId` (`number`, optional, default=undefined): Entity ID to face.
 - `instant` (`boolean`, optional, default=true): Use immediate wire aim (<5ms) vs smooth camera turn (false).
 - Returns: `{ status, yaw, pitch, effects }`

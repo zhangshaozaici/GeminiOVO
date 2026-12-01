@@ -36,9 +36,15 @@ export async function run(params = {}, ctx = {}) {
   const segmentDist = params.segmentDist;
   const maxBreak = route === 'safe' ? 0 : params.maxBreak;
   const maxPlace = route === 'safe' ? 0 : params.maxPlace;
-  const timeoutMs = params.timeoutMs ?? 25_000;
 
   let snap = await mc.observe({ what: 'state' });
+  const estTarget = intent === 'retreat_home'
+    ? (params.returnTo ?? params.to ?? params.anchor ?? params.home ?? params.baseAnchor ?? helpers.runtimePoint(ctx, snap, 'home', 'baseAnchor', 'homeHint'))
+    : (params.to ?? params.near ?? params.returnTo ?? params.overland ?? params.anchor ?? null);
+  const estDist = estTarget && isPoint(snap?.pos)
+    ? (Number.isFinite(estTarget.y) ? helpers.dist3(snap.pos, estTarget) : horizontal(snap.pos, estTarget))
+    : 0;
+  const timeoutMs = params.timeoutMs ?? Math.max(25_000, Math.min(90_000, Math.round(estDist * 450)));
   const leashOpt = params.leash != null && params.anchor ? { pos: params.anchor, radius: params.leash } : null;
   const arrived = (fields, target = null, edits = { broken: 0, placed: 0 }, effects = 'confirmed') => ({
     ...helpers.buildReceipt({ status: 'ok', playbook: 'travel', confirmed: 1, remaining: 0, ...fields, stateSummary: helpers.summarizeState(snap) }),
@@ -70,6 +76,15 @@ export async function run(params = {}, ctx = {}) {
   const journeyFailure = (r) => fail({ ...helpers.mutationFailure(r, 'no_path'), attempts: journeyAttempts, effects: journeyEffects, edits: editsUsed, remaining: 1, snap });
   const moveJourney = async (goal) => {
     let r;
+    const destPt = isPoint(goal?.to) ? goal.to
+      : isPoint(goal?.near) ? goal.near
+      : isPoint(goal?.overland) ? goal.overland
+      : isPoint(goal?.level?.near) ? goal.level.near
+      : null;
+    const targetY = Number.isFinite(goal?.level?.y) ? goal.level.y : null;
+    let bestDist = destPt && isPoint(snap?.pos) ? helpers.dist3(snap.pos, destPt) : Infinity;
+    let bestYGap = targetY !== null && isPoint(snap?.pos) ? Math.abs(snap.pos.y - targetY) : Infinity;
+    let noProgressLegs = 0;
     do {
       const before = snap?.pos, used = editsUsed.broken + editsUsed.placed;
       let caps;
@@ -96,7 +111,23 @@ export async function run(params = {}, ctx = {}) {
       const proof = helpers.classifyReceipt(r);
       if (proof.isUnknown || proof.isReflexPause || r.reached || !(helpers.canContinueEditLeg(r, caps) ||
         RETRYABLE_ENTITY_REASONS.has(r.reason))) return r;
-      if (!(editsUsed.broken + editsUsed.placed > used || (before && snap?.pos && helpers.dist3(before, snap.pos) >= 0.25))) return r;
+      const madeEdits = editsUsed.broken + editsUsed.placed > used;
+      const moved = before && snap?.pos ? helpers.dist3(before, snap.pos) : 0;
+      if (destPt && isPoint(snap?.pos)) {
+        const curDist = helpers.dist3(snap.pos, destPt);
+        const improvedDist = curDist < bestDist - 0.5;
+        if (improvedDist) { bestDist = curDist; noProgressLegs = 0; }
+        else if (!madeEdits) noProgressLegs++;
+        if (!(madeEdits || improvedDist || (moved >= 0.25 && noProgressLegs < 2))) return r;
+      } else if (targetY !== null && isPoint(snap?.pos)) {
+        const curGap = Math.abs(snap.pos.y - targetY);
+        const improvedY = curGap < bestYGap - 0.5;
+        if (improvedY) { bestYGap = curGap; noProgressLegs = 0; }
+        else if (!madeEdits) noProgressLegs++;
+        if (!(madeEdits || improvedY || (moved >= 0.25 && noProgressLegs < 2))) return r;
+      } else if (!(madeEdits || moved >= 0.25)) {
+        return r;
+      }
     } while (Date.now() + 1000 <= deadline);
     return r;
   };

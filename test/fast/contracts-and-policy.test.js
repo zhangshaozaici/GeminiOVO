@@ -298,7 +298,9 @@ test('mc.drop and mc.look accept valid targets/usernames and generated V5 domain
     assert.throws(() => validateCapabilityArgs('mc.drop', { item: 'iron_ingot', ...bad }), { code: 'BAD_ARGUMENT' });
   }
   assert.deepEqual(validateCapabilityArgs('mc.look', { entityId: 7 }), { entityId: 7 });
-  for (const bad of [{}, { yaw: 0 }, { to: { x: 1, y: 64, z: 0 }, entityId: 7 }]) {
+  assert.deepEqual(validateCapabilityArgs('mc.look', { yaw: 0 }), { yaw: 0 });
+  assert.deepEqual(validateCapabilityArgs('mc.look', { pitch: -0.5 }), { pitch: -0.5 });
+  for (const bad of [{}, { to: { x: 1, y: 64, z: 0 }, entityId: 7 }, { yaw: 0, entityId: 7 }]) {
     assert.throws(() => validateCapabilityArgs('mc.look', bad), { code: 'BAD_ARGUMENT' });
   }
   assert.equal(getCapability('mc.social.say'), null);
@@ -631,10 +633,10 @@ test('run_script exposes exclusive playbook, code and pipeline inputs within the
   assert.deepEqual(runScript.inputSchema.required, ['request_id']);
   assert.deepEqual(
     Object.keys(runScript.inputSchema.properties).sort(),
-    ['code', 'full_state', 'params', 'pipeline', 'playbook', 'processed_after', 'request_id', 'state_rev', 'version']
+    ['code', 'full_state', 'intent', 'params', 'pipeline', 'playbook', 'processed_after', 'queue', 'reason', 'request_id', 'state_rev', 'version']
   );
-  assert.deepEqual(runScript.inputSchema.oneOf.map(({ required }) => required), [['playbook'], ['code'], ['pipeline']]);
-  assert.deepEqual(runScript.inputSchema.properties.pipeline.properties.op.enum, ['start', 'revise', 'resume']);
+  assert.deepEqual(runScript.inputSchema.oneOf.map(({ required }) => required), [['playbook'], ['code'], ['pipeline'], ['queue']]);
+  assert.deepEqual(runScript.inputSchema.properties.pipeline.properties.op.enum, ['start', 'append', 'revise', 'resume']);
   assert.equal(runScript.inputSchema.properties.playbook.type, 'string');
   assert.deepEqual(runScript.inputSchema.properties.playbook.enum, PLAYBOOK_IDS);
   assert.equal(runScript.inputSchema.properties.params.type, 'object');

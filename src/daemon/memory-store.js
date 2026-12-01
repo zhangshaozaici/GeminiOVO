@@ -11,6 +11,8 @@ const MAX_CONTAINERS = 128;
 const MAX_STALLS = 128;
 const MAX_COMMITMENTS = 100;
 const MAX_FORGOTTEN = 512;
+export const MAX_HABITS = 64;
+const HABIT_FLUSH_INTERVAL_MS = 10_000;
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
@@ -190,6 +192,7 @@ export class MemoryStore {
   #characters = new Map();
   #writeQueues = new Map();
   #corruptFiles = new Set();
+  #lastHabitFlushAt = new Map();
   #seq = 0;
 
   constructor({ dir = null, clock = Date.now, onWarning = null } = {}) {
@@ -763,6 +766,37 @@ export class MemoryStore {
     entry.cancelReason = typeof reason === 'string' ? reason : 'cancelled';
     entry.updatedAt = this.#clock();
     this._persistWorld(worldKey);
+    return structuredClone(entry);
+  }
+
+  recordHabitHit(profile = 'local', cardId, { isFailure = false, dimension = null, now = this.#clock(), forceFlush = false } = {}) {
+    if (typeof cardId !== 'string' || !cardId.trim()) return null;
+    const cleanId = cardId.trim();
+    const prof = String(profile ?? 'local').trim() || 'local';
+    const c = this.getCharacterSync(prof);
+    if (c.forgottenIds.includes(cleanId)) return null;
+    if (!isPlainObject(c.habits)) c.habits = {};
+    const prev = isPlainObject(c.habits[cleanId]) ? c.habits[cleanId] : null;
+    const entry = {
+      shown: (Number.isFinite(prev?.shown) ? prev.shown : 0) + 1,
+      failures: (Number.isFinite(prev?.failures) ? prev.failures : 0) + (isFailure ? 1 : 0),
+      lastAt: now,
+      lastDim: typeof dimension === 'string' && dimension.trim() ? dimension.trim() : (prev?.lastDim ?? null),
+    };
+    c.habits[cleanId] = entry;
+    const keys = Object.keys(c.habits);
+    if (keys.length > MAX_HABITS) {
+      keys.sort((a, b) => (c.habits[a]?.lastAt ?? 0) - (c.habits[b]?.lastAt ?? 0));
+      while (keys.length > MAX_HABITS) {
+        const dropKey = keys.shift();
+        if (dropKey && dropKey !== cleanId) delete c.habits[dropKey];
+      }
+    }
+    const lastFlush = this.#lastHabitFlushAt.get(prof) ?? 0;
+    if (forceFlush || !lastFlush || now - lastFlush >= HABIT_FLUSH_INTERVAL_MS) {
+      this.#lastHabitFlushAt.set(prof, now);
+      this._persistCharacter(prof);
+    }
     return structuredClone(entry);
   }
 }

@@ -659,7 +659,24 @@ export function compilePlacementSpec(terrain, entry) {
 
   // 6. Chest & Trapped Chest (auto-merge unless props.type === 'single' explicitly requested)
   if (block === 'chest' || block === 'trapped_chest') {
-    const { expectedProps, allowedStateIds } = validatePropsAgainstDefs(def, props);
+    let effectiveProps = props;
+    if (props.type !== 'single' && !props.facing) {
+      for (const [dx, dz, axis] of [[1, 0, 'x'], [-1, 0, 'x'], [0, 1, 'z'], [0, -1, 'z']]) {
+        const nb = terrain.at(offset(anchor, dx, 0, dz));
+        const nbFacing = nb?.properties?.facing;
+        const nbType = nb?.properties?.type;
+        if (nb?.loaded && nb.name === block && (!nbType || nbType === 'single') && nbFacing) {
+          const perp = axis === 'x'
+            ? (nbFacing === 'north' || nbFacing === 'south')
+            : (nbFacing === 'east' || nbFacing === 'west');
+          if (perp) {
+            effectiveProps = { ...props, facing: nbFacing };
+            break;
+          }
+        }
+      }
+    }
+    const { expectedProps, allowedStateIds } = validatePropsAgainstDefs(def, effectiveProps);
     const supportFaces = [...ALL_FACINGS];
     return {
       kind: 'chest',

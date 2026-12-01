@@ -154,6 +154,7 @@ export function computeAirMarginMs({
 export function isEyeSubmerged(view, eye) {
   const block = view.at(eye);
   if (!block.loaded || !block.isWater) return false;
+  if (block.name === 'bubble_column') return false;
   const surface = view.waterSurface?.(eye);
   return surface == null || eye.y < surface;
 }

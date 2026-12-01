@@ -134,16 +134,64 @@ function within(pos,radius=0,{leash}={}) {
   return withLeash(goal,leash);
 }
 
+export function preScreenWorkStances(targets, mode, terrain, opts = {}) {
+  if (!Array.isArray(targets) || !targets.length || !terrain || typeof terrain.at !== 'function') {
+    return new Map();
+  }
+  const reach = Math.ceil(opts.reach ?? (mode === 'dig' ? 4.5 : 4));
+  const map = new Map();
+  const seen = new Set();
+  for (const ref of targets) {
+    if (!ref || !Number.isFinite(ref.x) || !Number.isFinite(ref.y) || !Number.isFinite(ref.z)) continue;
+    const rx = Math.floor(ref.x), ry = Math.floor(ref.y), rz = Math.floor(ref.z);
+    for (let dx = -reach; dx <= reach; dx++) {
+      for (let dz = -reach; dz <= reach; dz++) {
+        if (dx * dx + dz * dz > reach * reach + 1) continue;
+        for (let dy = -3; dy <= 2; dy++) {
+          const sx = rx + dx, sy = ry + dy, sz = rz + dz;
+          const k = `${sx},${sy},${sz}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          const p = { x: sx, y: sy, z: sz };
+          if (opts.exclude?.has(k)) continue;
+          const surf = terrain.surfaceAt?.(p);
+          if (surf !== sy) continue;
+          const bAt = terrain.at(p);
+          if (bAt.isWater || bAt.isHazard) continue;
+          if (!terrain.hasBodyClearance?.(p, sy)) continue;
+          map.set(k, p);
+        }
+      }
+    }
+  }
+  return map;
+}
+
 function reachFace(targets,mode,terrain,opts={}) {
   if (!targets.length) throw new RangeError('reachFace needs at least one target.');
   const maxReach=opts.reach??(mode==='dig'?4.5:4);
   const planReach=Math.min(maxReach,opts.planningReach??(mode==='dig'?4.25:4));
   const allowed=(target,t)=>!opts.accept || opts.accept(target,t.at(target));
   const entries=targets.map((ref,i)=>({ref,id:opts.ids?.[i]??key(ref)}));
-  const possible=(p,t)=>!opts.exclude?.has(key(p)) &&
-    (t.surfaceAt(p)===p.y || t.at(p).isWater || t.at(p).isClimbable);
+  const possible=(p,t)=>{
+    if (opts.exclude?.has(key(p))) return false;
+    const grounded=t.surfaceAt(p)===p.y;
+    const inWater=t.at(p).isWater;
+    if (!grounded && !inWater && !t.at(p).isClimbable) return false;
+    if (mode==='dig' && inWater && !grounded && opts.allowSubmergedDig!==true) {
+      const eyeY=p.y+(opts.sneak===true?1.27:1.62);
+      if (typeof t.breathable==='function' && !t.breathable({ x:p.x+.5, y:eyeY, z:p.z+.5 })) return false;
+    }
+    return true;
+  };
+  const preScreened = targets.length > 1 && mode === 'dig' && opts.preScreen !== false && terrain && typeof terrain.surfaceAt === 'function'
+    ? preScreenWorkStances(targets, mode, terrain, opts)
+    : null;
   function* matchSteps(p,t=terrain) {
     if (!possible(p,t)) return;
+    if (preScreened && preScreened.size > 0 && t === terrain && t.surfaceAt(p) === p.y && !t.at(p).isWater && !preScreened.has(key(p))) {
+      return;
+    }
     const g=new WorldGeometry(t);
     for (const {ref,id} of entries) {
       yield distance(p,ref)<=maxReach+3 && allowed(ref,t) && g.plan(mode,p,ref,opts) ? {id} : null;
@@ -448,8 +496,10 @@ function trackedPickup(read,constraints={}) {
 }
 
 function work({op,targets,reach},route) {
+  const validTargets=(Array.isArray(targets)?targets:[])
+    .filter(p=>p && typeof p==='object' && Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z));
   return new GoalSet({kind:'face',selection:'work_local',route,
-    targets:targets.map(p=>{const ref=cell(p);return {id:key(ref),ref};}),
+    targets:validTargets.map(p=>{const ref=cell(p);return {id:key(ref),ref};}),
     constraints:{mode:op,reach,accept:(_p,b)=>b.loaded && !b.fenced &&
       (op!=='dig' || b.diggable && !b.isHazard && !b.isWater)}});
 }

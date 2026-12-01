@@ -12,6 +12,7 @@ export const DEFAULT_OVERRIDE_DIR = join(homedir(), '.gemini-ovo', 'playbooks');
 
 const BUILTIN_DIR = fileURLToPath(new URL('./playbooks', import.meta.url));
 const ITEM_CATALOG_PATH = fileURLToPath(new URL('../contracts/item-catalog.js', import.meta.url));
+const BLOCK_CLASSES_PATH = fileURLToPath(new URL('../contracts/block-classes.js', import.meta.url));
 const PLAYBOOK_ALLOWLIST = new Set(BUILTIN_PLAYBOOK_IDS);
 const BOX_HELPERS_PLAYBOOKS = new Set(['survey', 'gather', 'travel', 'transfer', 'place']);
 const MINING_HELPERS_PLAYBOOKS = new Set(['survey', 'gather']);
@@ -62,7 +63,12 @@ function getBuiltinCompiled(id) {
     return BUILTIN_COMPILED_CACHE.get(id);
   }
   const src = id === 'protocol' ? `export ${classifyReceipt.toString()}`
-    : readFileSync(id === 'item-catalog' ? ITEM_CATALOG_PATH : join(BUILTIN_DIR, `${id}.js`), 'utf8');
+    : readFileSync(
+        id === 'item-catalog' ? ITEM_CATALOG_PATH
+          : id === 'block-classes' ? BLOCK_CLASSES_PATH
+          : join(BUILTIN_DIR, `${id}.js`),
+        'utf8'
+      );
   const iife = compileSingleFileEsm(src, id, { compactLayout:true });
   CACHE_STATS.builtinCompiles++;
   BUILTIN_COMPILED_CACHE.set(id, iife);
@@ -613,6 +619,7 @@ export function loadPlaybookRuntime({ overrideDir = DEFAULT_OVERRIDE_DIR, playbo
   const includeAllHelpers = effectiveMode === 'all' || helperMod.present;
   const optionalHelperDefs = [
     ['__BOX_HELPERS', 'box-helpers', BOX_HELPERS_PLAYBOOKS],
+    ['__BLOCK_CLASSES', 'block-classes', MINING_HELPERS_PLAYBOOKS],
     ['__MINING_HELPERS', 'mining-helpers', MINING_HELPERS_PLAYBOOKS],
     ['__CONTAINER_HELPERS', 'container-helpers', CONTAINER_HELPERS_PLAYBOOKS],
     ['__CRAFT_HELPERS', 'craft-helpers', CRAFT_HELPERS_PLAYBOOKS],

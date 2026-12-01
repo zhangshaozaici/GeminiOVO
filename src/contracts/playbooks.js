@@ -475,7 +475,8 @@ export const PLAYBOOK_SPECS = deepFreeze({
     constraints: (out, raw) => {
       if (raw.item !== undefined && raw.items !== undefined) bad('Provide either "item" or "items", not both.');
       if (raw.block !== undefined && raw.blocks !== undefined) bad('Provide either "block" or "blocks", not both.');
-      if (out.deathPos && (!out.recoverDrops || out.anchor)) bad('Use deathPos instead of anchor with recoverDrops.');
+      if (out.deathPos && !out.recoverDrops) bad('Param "deathPos" requires recoverDrops.');
+      if (out.deathPos && out.anchor) bad('Provide either "deathPos" or "anchor" with recoverDrops, not both.');
       if (out.recoverDrops) {
         const items = out.items ?? [out.item];
         if (!items.every(item => item && normalizeRegistryName(item, 'recovery item') === item) ||
@@ -519,7 +520,7 @@ export const PLAYBOOK_SPECS = deepFreeze({
       baseAnchor: { kind: 'point', type: 'Point', aliasFor: 'home', required: false, description: 'Alias for home.' },
       surface: { kind: 'journey', type: JOURNEY_GOAL_TYPES.surface, required: false, description: 'Optional surface goal bounds; true by default with intent="surface".' },
       level: { kind: 'journey', type: JOURNEY_GOAL_TYPES.level, required: false, description: 'Feet Y and optional horizontal neighborhood for intent="level".' },
-      overland: { kind: 'journey', type: JOURNEY_GOAL_TYPES.overland, required: false, description: 'Surface destination for intent="overland".' },
+      overland: { kind: 'journey', type: JOURNEY_GOAL_TYPES.overland, required: false, description: 'Surface destination (requires intent="overland").' },
       recoverBoat: { kind: 'boolean', type: 'boolean', required: false, default: true, description: 'Recover boat on shore.' },
       entityId: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 2_147_483_647, description: 'Target entity ID.' },
       player: { kind: 'username', type: 'string', required: false, description: 'Target player username.' },
@@ -626,7 +627,7 @@ export const PLAYBOOK_SPECS = deepFreeze({
       minHealth: { kind: 'number', type: 'number', required: false, default: 12, min: 1, max: 20, description: 'Minimum health threshold.' },
       toolItem: { kind: 'registryName', type: 'string', required: false, description: 'Target tool item to equip or craft.' },
       tool: { kind: 'registryName', type: 'string', aliasFor: 'toolItem', required: false, description: 'Alias for toolItem.' },
-      minToolTier: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 5, description: 'Minimum pickaxe tier (1..5).' },
+      minToolTier: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 5, description: 'Min pickaxe tier integer 1..5 (1=wood..5=netherite).' },
       minDurability: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 64, description: 'Minimum remaining durability for tools and armor (default 3).' },
       netherBlocksMin: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 256, description: 'Minimum solid non-flammable blocks for Nether preparation (default 32).' },
       netherFoodMin: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 64, description: 'Minimum safe food items for Nether preparation (default 8).' },
@@ -705,7 +706,7 @@ export const PLAYBOOK_SPECS = deepFreeze({
       item: { kind: 'registryName', type: 'string', required: false, description: 'Inventory item used for placement.' },
       pos: { kind: 'intPos', type: 'Pos', required: false, description: 'Single placement target coordinates.' },
       normal: { kind: 'intPos', type: 'Pos', required: false, description: 'Default placement face normal.' },
-      cells: { kind: 'placeCells', type: 'Array<{pos,normal?,want?,block?,item?,posture?}>', required: false, description: 'Ordered placement targets.' },
+      cells: { kind: 'placeCells', type: 'Array<{pos,normal?,want?,block?,item?,posture?}>', required: false, description: 'Ordered targets; each entry requires pos:{x,y,z}.' },
       mode: { kind: 'enum', type: 'string', enum: ['build', 'light', 'repair', 'ignite', 'level', 'clear', 'fill', 'fluid'], required: false, default: 'build', description: 'Placement behavior mode.' },
       box: { kind: 'box', type: '{min:Pos,max:Pos}', required: false, description: 'Inclusive terraform bounds; at most 4096 observed cells including level clearance/support.' },
       origin: { kind: 'intPos', type: 'Pos', required: false, description: 'Minimum corner for size, or northwest cell for an infinite pool.' },
@@ -770,12 +771,12 @@ export const PLAYBOOK_SPECS = deepFreeze({
       action: { kind: 'enum', type: 'string', enum: TEND_ACTIONS, required: false, default: 'harvest', description: 'Prepare tills soil; plant fills empty crop cells; maintain harvests mature crops and fills or repairs the plot.' },
       mode: { kind: 'enum', type: 'string', enum: TEND_ACTIONS, aliasFor: 'action', required: false, description: 'Alias for action.' },
       area: { kind: 'area', type: '{min:Pos,max:Pos}|{origin:Pos,size:{x,z}}', required: false, description: 'Inclusive one-layer ground footprint (up to 256 cells). Harvest keeps sugar cane bases and melon/pumpkin stems.' },
-      origin: { kind: 'intPos', type: 'Pos', required: false, description: 'Minimum ground cell for size.' },
-      size: { kind: 'size', type: '{x,z}', required: false, description: 'Ground footprint from origin.' },
+      origin: { kind: 'intPos', type: 'Pos', required: false, description: 'Min ground cell (must pair with size).' },
+      size: { kind: 'size', type: '{x,z}', required: false, description: 'Ground footprint from origin (paired with origin).' },
       waterCenter: { kind: 'intPos', type: 'Pos', required: false, description: 'Require a known water source and reserve this ground cell. irrigated counts source reach; hydrated counts observed farmland moisture > 0.' },
       pos: { kind: 'intPos', type: 'Pos', required: false, description: 'Explicit station or block position for interact.' },
       openWindow: { kind: 'boolean', type: 'boolean', required: false, description: 'Verify and close the workstation or villager window before returning its type.' },
-      radius: { kind: 'number', type: 'integer', integer: true, required: false, default: 12, min: 1, max: 96, description: 'Search radius (1..96); for a radius-based farm use 1..7 (default 4 for prepare/plant/maintain).' },
+      radius: { kind: 'number', type: 'integer', integer: true, required: false, default: 12, min: 1, max: 96, description: 'Search radius (1..96; default 4 for prepare/plant/maintain, 12 for harvest).' },
       replantItem: { kind: 'registryName', type: 'string', required: false, description: 'Seed/crop item to replant.' },
       replant: { kind: 'boolean', type: 'boolean', required: false, description: 'Replant after harvest.' },
       limit: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 256, description: 'Max work cells in a farm pass (already satisfied cells do not count), or max block/entity interactions.' },
@@ -801,7 +802,6 @@ export const PLAYBOOK_SPECS = deepFreeze({
       if (area || out.waterCenter || ['prepare', 'plant', 'maintain'].includes(out.action)) {
         if (!['harvest', 'replant', 'prepare', 'plant', 'maintain'].includes(out.action)) bad('Area is only valid for crop actions.');
         if ((out.crops?.length ?? 0) > 1 || (out.targets?.length ?? 0) > 1) bad('Choose one crop per farm area.');
-        if (!area && out.radius > 7) bad('Radius-based farm areas are limited to 7; use explicit bounds for larger plots.');
         const w = out.waterCenter;
         if (w && area && (w.y !== area.min.y || w.x < area.min.x || w.x > area.max.x || w.z < area.min.z || w.z > area.max.z)) {
           bad('waterCenter must be within the ground area.');

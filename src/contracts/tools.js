@@ -9,9 +9,9 @@ const choice = (...groups) => groups.map(required => ({ required }));
 const stepList = { type: 'array', maxItems: LIMITS.SCRIPT_PIPELINE_MAX_STEPS, items: { $ref: '#/$defs/step' } };
 const pipelineSchema = {
   type: 'object', additionalProperties: false, required: ['op'],
-  description: 'start: steps; revise: plan_id+expected_rev+tail; resume: plan_id+expected_rev.',
+  description: 'start:steps;append:plan_id+expected_rev+steps;revise:+tail;resume.',
   properties: {
-    op: { enum: ['start', 'revise', 'resume'] },
+    op: { enum: ['start', 'append', 'revise', 'resume'] },
     steps: { ...stepList, minItems: 1 },
     tail: stepList,
     plan_id: planId,
@@ -134,13 +134,16 @@ export const MCP_TOOLS = Object.freeze([
       type: 'object',
       additionalProperties: false,
       required: ['request_id'],
-      oneOf: choice(['playbook'], ['code'], ['pipeline']),
+      oneOf: choice(['playbook'], ['code'], ['pipeline'], ['queue']),
       properties: {
         playbook: { type: 'string', enum: PLAYBOOK_IDS },
         params: { type: 'object', additionalProperties: true },
         version: { type: 'integer', minimum: 1, default: 1 },
         code: { type: 'string', minLength: 1 },
         pipeline: pipelineSchema,
+        queue: { type: 'string', enum: ['resume', 'clear'] },
+        intent: { type: 'string', maxLength: 120 },
+        reason: { type: 'string', maxLength: 160 },
         processed_after: { type: 'integer', minimum: 0 },
         request_id: { type: 'string', minLength: 1 },
         state_rev: { type: 'integer', minimum: 0 },
@@ -266,16 +269,16 @@ export function checkPipelineTail(prefix, tail) {
 }
 
 export function normalizePipelineInvocation(args) {
-  for (const key of ['code', 'playbook', 'params', 'version']) {
-    if (Object.hasOwn(args, key)) bad('pipeline is exclusive with code and playbook arguments.');
+  for (const key of ['code', 'playbook', 'params', 'version', 'queue']) {
+    if (Object.hasOwn(args, key)) bad('pipeline is exclusive with code, playbook and queue arguments.');
   }
   const p = args.pipeline;
   assertPlainObject(p, 'pipeline');
   const { op } = p;
-  if (!['start', 'revise', 'resume'].includes(op)) bad('Unknown pipeline op.');
-  const start = op === 'start', listKey = start ? 'steps' : 'tail';
+  if (!['start', 'append', 'revise', 'resume'].includes(op)) bad('Unknown pipeline op.');
+  const start = op === 'start', append = op === 'append', listKey = (start || append) ? 'steps' : 'tail';
   rejectUnknownKeys(p, start ? ['op', 'steps', 'silent'] :
-    ['op', 'plan_id', 'expected_rev', ...(op === 'revise' ? ['tail'] : [])], 'pipeline');
+    ['op', 'plan_id', 'expected_rev', ...(append ? ['steps'] : op === 'revise' ? ['tail'] : [])], 'pipeline');
   if (!start) {
     if (typeof p.plan_id !== 'string' || !p.plan_id) bad('Invalid plan_id.');
     assertIntRange(p.expected_rev, 'expected_rev', 1, Number.MAX_SAFE_INTEGER);
@@ -283,7 +286,7 @@ export function normalizePipelineInvocation(args) {
   const command = start ? { op, silent: p.silent === true } : { op, plan_id: p.plan_id, expected_rev: p.expected_rev };
   if (op !== 'resume') {
     const list = p[listKey];
-    if (!Array.isArray(list) || list.length < Number(start) || list.length > LIMITS.SCRIPT_PIPELINE_MAX_STEPS)
+    if (!Array.isArray(list) || list.length < Number(start || append) || list.length > LIMITS.SCRIPT_PIPELINE_MAX_STEPS)
       bad(`Invalid pipeline ${listKey} length.`);
     command[listKey] = list.map(raw => {
       assertPlainObject(raw, 'step');

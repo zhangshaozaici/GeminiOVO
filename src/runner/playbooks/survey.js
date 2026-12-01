@@ -215,12 +215,17 @@ async function scanContainers(params, ctx, snap, origin, radius, limit, kind, se
     if (!family) continue;
     const prior = byPos.get(helpers.keyOf(entry.pos));
     Object.assign(entry, helpers.containerSummary(prior?.items, prior));
-    if (!params.inspect || !snap?.pos || helpers.dist3(snap.pos, entry.pos) > 4.5) continue;
+    if (!params.inspect) continue;
+    if (!snap?.pos) { entry.inspectReason = 'pos_unknown'; continue; }
+    const centerPos = { x: entry.pos.x + 0.5, y: entry.pos.y + 0.5, z: entry.pos.z + 0.5 };
+    if (helpers.dist3(snap.pos, centerPos) > radius + 1) { entry.inspectReason = 'out_of_radius'; continue; }
     const key = helpers.canonicalChestKey(entry.pos, prior?.partnerPos);
     if (peeks.has(key)) { applySummary(entry, peeks.get(key)); continue; }
-    if (peeks.size >= 4 || budget?.nearLimit?.(2, 3)) continue;
-    const peek = await helpers.withContainerWindow(entry.pos, { snap, approach: false, acceptFamilies: [family] }, (win) =>
+    if (peeks.size >= 4) { entry.inspectReason = 'inspect_limit_reached'; continue; }
+    if (budget?.nearLimit?.(2, 3)) { entry.inspectReason = 'budget_slice'; continue; }
+    const peek = await helpers.withContainerWindow(entry.pos, { snap, approach: true, route: 'safe', maxDist: 4.4, acceptFamilies: [family] }, (win) =>
       win.inventoryStateStale || !Array.isArray(win.containerSlots) ? null : helpers.containerSummary(win.containerSlots));
+    if (peek.snap) snap = peek.snap;
     if (peek.fatal || peek.closeUnconfirmed) return { ...result, status: 'escalate', reason: 'unconfirmed_effect', effects: 'unknown' };
     if (peek.closeBlocked || peek.closeReason === 'paused_by_reflex' || peek.reason === 'paused_by_reflex') {
       const reason = peek.closeReason ?? peek.reason;

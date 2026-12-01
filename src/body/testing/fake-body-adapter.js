@@ -782,6 +782,12 @@ export class FakeBodyAdapter extends BodyPort {
         this.terrain(),
         { min: 0, max: Math.max(0.5, args.range ?? 1.5), visible: false, combat: Boolean(args.combat) }
       );
+    } else if (args.surface) {
+      goal = Goals.surface(args.surface);
+    } else if (args.level) {
+      goal = Goals.level(args.level);
+    } else if (args.overland) {
+      goal = Goals.overland(args.overland);
     } else if (args.awayFrom) {
       const targetId = ctx?.targetId ?? args.targetId ?? null;
       const target = (targetId != null && this.entities.find(e => e.id === targetId && e.isValid !== false)) ||
@@ -789,7 +795,7 @@ export class FakeBodyAdapter extends BodyPort {
         null;
       goal = Goals.retreatFrom(() => (target && target.isValid !== false ? (target.pos ?? target.position) : args.awayFrom), args.distance ?? 8);
     } else {
-      throw notSent(E.BAD_ARGUMENT, 'Move requires one of { to, near, entityId, awayFrom, work }.', 'bad_argument');
+      throw notSent(E.BAD_ARGUMENT, 'Move requires one of { to, near, entityId, awayFrom, work, surface, level, overland }.', 'bad_argument');
     }
     const r = await this.navigate(Goals.withLeash(goal, args.leash ?? ctx.leash), spec, { ...ctx, timeoutMs: args.timeoutMs ?? 30_000 });
     this.walks.push(cell(r.pos ?? this.pos));

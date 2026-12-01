@@ -115,7 +115,7 @@ const STALE_DIG_REASONS = new Set(['air', 'block_changed', 'target_changed', 'cr
 async function recoverDrops(params, ctx) {
   const { mc, helpers: h, budget } = ctx;
   let snap = await mc.observe({ what: 'state' });
-  const origin = params.anchor ?? params.deathPos ?? h.runtimePoint(ctx, snap, 'lastDeathHint', 'deathPos');
+  const origin = params.deathPos ?? params.anchor ?? h.runtimePoint(ctx, snap, 'lastDeathHint', 'deathPos') ?? (finitePos(snap?.pos) ? snap.pos : null);
   const radius = params.radius ?? 12, wanted = params.net_gain ?? params.count ?? 1;
   const items = new Set(params.items ?? [params.item]);
   const quantities = new Map(), drops = { recovered: 0, vanished: 0, foreign: 0 };
@@ -187,10 +187,11 @@ export async function run(params = {}, ctx = {}) {
   const flora = !mob && params.requireDrops !== true && spec.blockNames.every((b) => SURFACE_FLORA_BLOCKS.has(b));
   const radius = params.radius ?? 48, collectDrops = params.collectDrops !== false;
   const maxBreak = params.maxBreakBudget ?? 2000;
-  const maxPlace = params.maxPlaceBudget ?? (quotas || params.workY != null ? 0 : 16);
+  const maxPlace = params.maxPlaceBudget ?? 16;
   const reserve = params.minDurability ?? 2, minSlots = params.minEmptySlots ?? 1;
   const tierFor = (block) => params.requireDrops === false ? 0 : h.requiredPickaxeTier(block);
-  const failed = new Set(saved.failedClusters ?? []), handled = new Set();
+  const policyFailed = Array.isArray(ctx.runtimeCtx?.policy?.failedClusters) ? ctx.runtimeCtx.policy.failedClusters : [];
+  const failed = new Set([...policyFailed, ...(saved.failedClusters ?? [])]), handled = new Set();
   const failedDrops = new Set(saved.failedDropIds ?? []), dropAttempts = new Map(), litSites = [];
   let broken = saved.blocksBrokenUsed ?? saved.blocksBroken ?? 0, placed = saved.blocksPlacedUsed ?? 0;
   let snap = await mc.observe({ what: 'state' });
@@ -218,7 +219,7 @@ export async function run(params = {}, ctx = {}) {
   let heading = params.anchor, workY = params.workY, lastReason, effects = 'confirmed';
   let tool, toolSample, failedRoutes = 0, pauses = 0, killed = 0, narrated = false, pendingDrops = true;
   const bookState = () => ({
-    failedClusters: [...failed].slice(-12), failedDropIds: [...failedDrops].slice(-12),
+    failedClusters: [...failed].slice(-32), failedDropIds: [...failedDrops].slice(-12),
     blocksBrokenUsed: broken, blocksPlacedUsed: placed, ...(quotas ? { quotaBaseline } : { inventoryBaseline }),
   });
   const save = () => checkpoint?.({ bookState: bookState() });
@@ -458,7 +459,7 @@ export async function run(params = {}, ctx = {}) {
       if (row.block !== block) return { reason: 'block_changed' };
       if (Object.hasOwn(LIVING_CROPS, block) && !(Number(row.properties?.age) >= LIVING_CROPS[block])) return { reason: 'crop_not_ripe' };
       const loaded = { inBounds: (x, y, z) => at(x, y, z)?.state === 'known', at: (x, y, z) => at(x, y, z)?.block };
-      if (!h.isSafeToBreak(loaded, pos.x, pos.y, pos.z, { allowWater: open })) return { reason: 'hazard_or_unreachable_cell' };
+      if (!h.isSafeToBreak(loaded, pos.x, pos.y, pos.z)) return { reason: 'hazard_or_unreachable_cell' };
     }
     const reason = await toolFor(tier);
     if (reason) return { reason, toolTier: tier };
@@ -521,8 +522,10 @@ export async function run(params = {}, ctx = {}) {
     if (budget?.nearLimit?.(2, 4)) return finish('budget_slice');
     if (!mob && broken >= maxBreak) return finish('break_budget_exhausted');
     if (!(await hasRoom())) return roomFailure();
-    if ((snap.food ?? 20) < 12 && !ctx.tactical?.hazards?.feetHazard) {
-      const eat = await h.eatIfNeeded(snap, { minFood: 12 });
+    const regenMinFood = Number.isFinite(ctx.runtimeCtx?.policy?.regenMinFood) ? ctx.runtimeCtx.policy.regenMinFood : 18;
+    const eatMinFood = (snap.health ?? 20) < 16 ? regenMinFood : 12;
+    if ((snap.food ?? 20) < eatMinFood && !ctx.tactical?.hazards?.feetHazard) {
+      const eat = await h.eatIfNeeded(snap, { minFood: eatMinFood });
       if (record(eat).isUnknown) return finish(eat.reason);
       if (eat.ate) await refresh();
     }
@@ -554,7 +557,7 @@ export async function run(params = {}, ctx = {}) {
     }
 
     if (workY != null && Math.floor(snap.pos.y) !== workY) {
-      const goal = { to: { ...snap.pos, ...heading, y: workY }, range: 0.6 };
+      const goal = { level: { y: workY, ...(heading ? { near: heading } : {}) } };
       const before = Math.abs(snap.pos.y - workY), closer = () => Math.abs(snap.pos.y - workY) < before - 0.4;
       const leg = await approach(goal, closer);
       if (effects === 'unknown') return finish('unconfirmed_effect');
@@ -669,9 +672,11 @@ export async function run(params = {}, ctx = {}) {
     if (remaining() === 0) return finish();
     if (closer()) progress();
     const covered = coverage(mv, targets);
+    const clusterFailReasons = new Set(['insufficient_air', 'no_path', 'confirm_timeout', 'hazard_or_unreachable_cell', 'search_budget']);
     if (!covered.size || (!finitePos(mv?.pos) && !(await refreshPose()))) {
       if (!mv?.reached && (closer() || mv?.edits?.broken > 0)) continue;
-      if (markFailed(mv?.reached ? targets : [focus.pos], mv?.reason)) break;
+      const toBlacklist = (mv?.reached || clusterFailReasons.has(mv?.reason)) ? targets : [focus.pos];
+      if (markFailed(toBlacklist, mv?.reason)) break;
       continue;
     }
 
@@ -723,12 +728,18 @@ export async function run(params = {}, ctx = {}) {
         if (remaining() === 0) return finish();
       } else if (STALE_DIG_REASONS.has(result?.reason)) {
         handled.add(key);
-      } else if (markFailed([pos], result?.reason ?? 'dig_blocked')) break gather;
+      } else {
+        const toBlacklist = clusterFailReasons.has(result?.reason) ? targets : [pos];
+        if (markFailed(toBlacklist, result?.reason ?? 'dig_blocked')) break gather;
+      }
       if (h.dist3(stance, snap.pos) > 1.0) break; // Larger moves require fresh coverage for the other cells.
     }
     const fatal = await sweep();
     if (fatal) return finish(fatal);
   }
-  const fatal = await sweep();
+  if (collectDrops && remaining() > 0 && (lastReason === 'search_budget' || lastReason === 'no_stance')) {
+    pendingDrops = true;
+  }
+  const fatal = await sweep(snap.pos, (lastReason === 'search_budget' || lastReason === 'no_stance') ? 6 : undefined);
   return finish(fatal ?? (remaining() > 0 ? lastReason ?? 'no_targets_found' : null));
 }

@@ -58,6 +58,7 @@ function inspect(t,m,spec,collect=false) {
     };
   }
   if (![...runUpCells,...(m.firstBank?[m.firstBank]:[]),landing,...runOutCells].every(p=>bank(view,p)) ||
+      view.at({x:landing.x,y:Math.floor(landing.y-1e-6),z:landing.z}).name==='farmland' ||
       !groundCorridor(view,center(from),a) || !groundCorridor(view,b,center(runOutCells.at(-1)))) return null;
   if (m.firstBank && !groundCorridor(view,center(m.firstBank),b)) return null;
   if (m.kind==='vault' && !sweptBodyClear(view,center(from),a,{height:3.052,dry:true})) return null;
