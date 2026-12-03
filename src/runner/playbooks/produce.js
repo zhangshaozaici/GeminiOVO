@@ -519,6 +519,7 @@ export async function run(params = {}, ctx = {}) {
       );
       const haveInInput = inputMatchesExisting ? existingInput.count : 0;
       const needInput = Math.max(0, Math.min(targetCount - haveInInput - alreadyReadyOut, 64 - haveInInput));
+      let missingBagInput = false;
       if (needInput && existingInput && !inputMatchesExisting) earlyFailReason = 'furnace_input_occupied';
       if (needInput > 0 && !earlyFailReason) {
         const pInput = (win.playerSlots ?? []).find((s) =>
@@ -527,7 +528,8 @@ export async function run(params = {}, ctx = {}) {
           )
         );
         if (!pInput) {
-          earlyFailReason = `missing_${inputItem}`;
+          if (haveInInput > 0 || alreadyReadyOut > 0) missingBagInput = true;
+          else earlyFailReason = `missing_${inputItem}`;
         } else if (await verifyBelowSafe()) {
           const mv = await mc.window({
             action: 'move',
@@ -629,12 +631,15 @@ export async function run(params = {}, ctx = {}) {
         const fuelSlot = cSlots.find((s) => s.slot === 1);
         const outSlot = cSlots.find((s) => s.slot === 2);
         const liveBurn = Number(win.properties?.['0'] ?? 0);
+        if (liveBurn <= 0 && !fuelSlot) idleNoFuelPolls++;
+        else idleNoFuelPolls = 0;
         const isLastPoll = Boolean(earlyFailReason) || poll + 1 === maxPolls;
-        const furnaceIdleOut = liveBurn <= 0 && !fuelSlot && (!inSlot || idleNoFuelPolls >= 1);
+        const furnaceIdleOut = liveBurn <= 0 && !fuelSlot && (!inSlot || idleNoFuelPolls >= 2);
+        const inputExhausted = !inSlot && (missingBagInput || (outSlot && outSlot.count > 0));
         const remainingNeeded = Math.max(0, targetCount - collected);
 
         if (remainingNeeded > 0 && outSlot && isExpectedOutputItem(outSlot.name) && (!collectedItem || collectedItem === outSlot.name)) {
-          if (outSlot.count >= remainingNeeded || isLastPoll || furnaceIdleOut) {
+          if (outSlot.count >= remainingNeeded || isLastPoll || furnaceIdleOut || inputExhausted) {
             // MC 1.20.1 furnace output slot 2 is craftingResultSlot (atomic take-only; cannot split via partial move).
             const expectedMoved = outSlot.count;
             const ext = await mc.window({
@@ -684,18 +689,22 @@ export async function run(params = {}, ctx = {}) {
                 collected += moved;
                 collectedItem = outSlot.name;
               }
-              if (collected >= targetCount || moved < expectedMoved || furnaceIdleOut) break;
+              if (furnaceIdleOut && inSlot && collected < targetCount) earlyFailReason = 'no_fuel';
+              else if (missingBagInput && !inSlot && collected < targetCount) earlyFailReason = `missing_${inputItem}`;
+              if (collected >= targetCount || moved < expectedMoved || furnaceIdleOut || (missingBagInput && !inSlot)) break;
             } else if (ext?.reason === 'inventory_full') {
               earlyFailReason = 'inventory_full';
               break;
             }
           }
-        } else if (liveBurn <= 0 && !fuelSlot) {
-          idleNoFuelPolls++;
-          if (idleNoFuelPolls >= 2) {
-            earlyFailReason = 'no_fuel';
-            break;
-          }
+        }
+        if (idleNoFuelPolls >= 2 && liveBurn <= 0 && !fuelSlot) {
+          earlyFailReason = 'no_fuel';
+          break;
+        }
+        if (missingBagInput && !inSlot && collected < targetCount) {
+          earlyFailReason = `missing_${inputItem}`;
+          break;
         }
 
         if (!isLastPoll) {
@@ -757,7 +766,9 @@ export async function run(params = {}, ctx = {}) {
     playbook: 'produce',
     confirmed: collected,
     remaining: Math.max(0, targetCount - collected),
-    ...(collected === 0 && { reason: earlyFailReason ?? 'smelt_incomplete', decision: ['wait_longer_or_add_fuel'] }),
+    ...(collected === 0
+      ? { reason: earlyFailReason ?? 'smelt_incomplete', decision: ['wait_longer_or_add_fuel'] }
+      : (collected < targetCount && earlyFailReason ? { reason: earlyFailReason } : {})),
     stateSummary: helpers.summarizeState(snap),
   }), ...smeltFields(), effects };
 }

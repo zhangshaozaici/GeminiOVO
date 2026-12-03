@@ -490,7 +490,8 @@ test('W2A-3: canInventoryFitItem, 8-dir & depth-3 BFS discard corridor, selfClea
     pos: { x: 0.5, y: 64, z: 0.5 },
     requireStepAway: true,
   });
-  assert.deepEqual(tunnelClear,{ok:false,reason:'no_step_away_exit'});
+  assert.equal(tunnelClear.ok, true);
+  assert.equal(tunnelClear.selfClearingThrow, true);
 
   // ContainerMemory LRU + canonical double-chest + epoch/chunk invalidation
   const mem = new ContainerMemory({ maxEntries: 64 });

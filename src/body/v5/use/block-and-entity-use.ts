@@ -1,6 +1,40 @@
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../../contracts/index.js';
 import { isHostileEntity, isPlayerEntity } from '../../../policy/index.js';
 import { blockProperties, cell, distance, hasSturdySupport, key, offset } from '../../navigation/terrain.js';
+
+const BED_FACING_OFFSETS: Record<string, { x: number; z: number }> = {
+  north: { x: 0, z: -1 },
+  south: { x: 0, z: 1 },
+  west: { x: -1, z: 0 },
+  east: { x: 1, z: 0 },
+};
+
+/**
+ * Resolve the true MC 1.20.1 bed head voxel (`part === 'head'`) from either half of a bed.
+ */
+export function resolveBedHeadPos(terrain: any, pos: any) {
+  const b = terrain?.at?.(pos);
+  if (!b?.name?.endsWith('_bed')) return pos;
+  const props = b.properties ?? {};
+  if (props.part === 'foot' && typeof props.facing === 'string' && Object.hasOwn(BED_FACING_OFFSETS, props.facing)) {
+    const dir = BED_FACING_OFFSETS[props.facing];
+    const head = offset(pos, dir.x, 0, dir.z);
+    const hb = terrain?.at?.(head);
+    if (hb?.name === b.name && hb?.properties?.part !== 'foot') {
+      return head;
+    }
+  }
+  return pos;
+}
+
+function isWithinBedHeadBox(botPos: any, headPos: any) {
+  if (!botPos || !headPos) return false;
+  return (
+    Math.abs(botPos.x - (headPos.x + 0.5)) <= 2.0 &&
+    Math.abs(botPos.z - (headPos.z + 0.5)) <= 2.0 &&
+    Math.abs(botPos.y - headPos.y) <= 1.0
+  );
+}
 import { Goals } from '../../navigation/goals.js';
 import { doorUseCells } from '../../navigation/executor.js';
 import { WorldGeometry } from '../../navigation/work-geometry.js';
@@ -664,6 +698,25 @@ export async function executeBlockUse(driver: any, op: any, state: any) {
 
       // 4C. Generic block right-click (containers, doors, buttons, levers, tools, unknown)
       const willSneak = posture === 'sneak';
+      const preBlock = terrain.at(targetPos);
+      const isBedTarget = Boolean(!willSneak && preBlock?.name?.endsWith('_bed'));
+      if (isBedTarget && driver.bedWorks?.() === false) {
+        return blocked('bed_explodes_in_dimension', { dimension });
+      }
+      if (isBedTarget && autoApproach) {
+        const bedHeadPos = resolveBedHeadPos(terrain, targetPos);
+        if (!isWithinBedHeadBox(bot?.entity?.position, bedHeadPos)) {
+          if (op.softYieldSignal?.aborted) return blocked('yielded_to_owner');
+          await tryApproachUse(
+            driver,
+            op,
+            Goals.within(bedHeadPos, 1.8),
+            approachTimeoutMs,
+            { targetPos: bedHeadPos, normal: null }
+          );
+          if (op.softYieldSignal?.aborted) return blocked('yielded_to_owner');
+        }
+      }
       let hit = resolveBlockHit(driver, bot, targetPos, aim, { sneak: willSneak });
       if (!hit && autoApproach) {
         if (op.softYieldSignal?.aborted) return blocked('yielded_to_owner');
@@ -994,6 +1047,7 @@ export async function executeBlockUse(driver: any, op: any, state: any) {
         if (!verified) return { unverified: true, partner: null };
         return { unverified: false, partner: explicitlySingle ? null : receiptPartner };
       };
+      const isBedUse = Boolean(!willSneak && !isWindowOpen && !isGenericBlockPlace && bName.endsWith('_bed'));
       const fenceTtlMs = isSimpleToggle ? 600 : undefined;
       const onLateRollback = isSimpleToggle && Number.isInteger(liveBlock.stateId)
         ? (pkt: any) => pkt.stateId === liveBlock.stateId
@@ -1014,6 +1068,7 @@ export async function executeBlockUse(driver: any, op: any, state: any) {
           writeCells,
           watchCells,
           watchSlots: activeSlot != null ? [activeSlot] : [],
+          ...(isBedUse && { trackSleep: true, settleMs: 350 }),
           ...(fenceTtlMs != null && { fenceTtlMs }),
           ...(onLateRollback && { onLateRollback }),
           match,

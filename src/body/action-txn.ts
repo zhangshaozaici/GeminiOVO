@@ -504,6 +504,8 @@ export class ActionTxnManager {
       windowOpenPending: false,
       vitalsDelta: null,
       entityDelta: null,
+      slept: false,
+      sleepNote: null,
       truncated: false,
     });
     const observed: Record<string, any> = buildObserved();
@@ -668,6 +670,7 @@ export class ActionTxnManager {
     let settled = false;
     let waitEnded = false;
     let rejectedByServer = false;
+    let rejectedReason = 'rejected_by_server';
     let invalidatedReason: any = null;
     let claimedMatch = false;
     let claimedTokens: any[] = [];
@@ -969,6 +972,50 @@ export class ActionTxnManager {
         invalidateScope('chunk_unloaded');
       }
     };
+    const BED_ACTIONBAR_MAP: Record<string, { kind: 'reject' | 'confirm'; reason: string }> = {
+      'block.minecraft.bed.no_sleep': { kind: 'reject', reason: 'not_night_or_thunder' },
+      'block.minecraft.bed.not_safe': { kind: 'reject', reason: 'monsters_nearby' },
+      'block.minecraft.bed.too_far_away': { kind: 'reject', reason: 'bed_too_far' },
+      'block.minecraft.bed.occupied': { kind: 'reject', reason: 'bed_occupied' },
+      'block.minecraft.bed.obstructed': { kind: 'reject', reason: 'bed_obstructed' },
+      'sleep.players_sleeping': { kind: 'confirm', reason: 'waiting_other_players' },
+      'sleep.skipping_night': { kind: 'confirm', reason: 'skipping_night' },
+    };
+    const onSleep = () => {
+      if (waitEnded || !capturing || rejectedByServer || !isScopeValid()) return;
+      observed.slept = true;
+      if (matchFn) triggerCheck();
+      else {
+        settled = true;
+        waitEnded = true;
+        clearTimeout(graceTimer);
+        clearTimeout(mainTimer);
+        resolveWait('sleep_confirmed');
+      }
+    };
+    const onActionBar = (msg: any) => {
+      if (waitEnded || !capturing || rejectedByServer || !isScopeValid()) return;
+      const key = typeof msg === 'string'
+        ? msg
+        : (msg?.translate ?? msg?.json?.translate ?? msg?.extra?.[0]?.translate ?? null);
+      if (!key || !Object.hasOwn(BED_ACTIONBAR_MAP, key)) return;
+      const mapped = BED_ACTIONBAR_MAP[key];
+      if (mapped.kind === 'reject') {
+        rejectedReason = mapped.reason;
+        resolveRejectedByServer();
+      } else {
+        observed.slept = true;
+        observed.sleepNote = mapped.reason;
+        if (matchFn) triggerCheck();
+        else {
+          settled = true;
+          waitEnded = true;
+          clearTimeout(graceTimer);
+          clearTimeout(mainTimer);
+          resolveWait('sleep_confirmed');
+        }
+      }
+    };
     const onBotRespawn = () => {
       if (dimension == null || resolveDimension(body) !== dimension) {
         invalidateScope('dimension_changed');
@@ -994,6 +1041,12 @@ export class ActionTxnManager {
     rawBot?.on?.('respawn', onBotRespawn);
     rawBot?.on?.('chunkColumnUnload', onBotColUnload);
     if (spec.trackVitals) rawBot?.on?.('health', onVitals);
+    if (spec.trackSleep) {
+      rawBot?.on?.('sleep', onSleep);
+      rawBot?.on?.('actionBar', onActionBar);
+      body.on?.('sleep', onSleep);
+      body.on?.('actionBar', onActionBar);
+    }
     signal?.addEventListener('abort', onAbort, { once: true });
 
     const cleanupListeners = () => {
@@ -1018,6 +1071,12 @@ export class ActionTxnManager {
       rawBot?.off?.('respawn', onBotRespawn);
       rawBot?.off?.('chunkColumnUnload', onBotColUnload);
       if (spec.trackVitals) rawBot?.off?.('health', onVitals);
+      if (spec.trackSleep) {
+        rawBot?.off?.('sleep', onSleep);
+        rawBot?.off?.('actionBar', onActionBar);
+        body.off?.('sleep', onSleep);
+        body.off?.('actionBar', onActionBar);
+      }
       signal?.removeEventListener('abort', onAbort);
     };
 
@@ -1129,7 +1188,7 @@ export class ActionTxnManager {
       }
 
       if (rejectedByServer) {
-        rejectMutation('rejected_by_server');
+        rejectMutation(rejectedReason);
         if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
         return {
           status: 'blocked',
@@ -1140,7 +1199,7 @@ export class ActionTxnManager {
           observed: structuredClone(observed),
           missingEvidence: [],
           fencedCells: [],
-          reason: 'rejected_by_server',
+          reason: rejectedReason,
         };
       }
 
