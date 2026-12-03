@@ -351,7 +351,7 @@ export class NavigationEngine {
           for (const edge of neighbors.call(this,from)) yield edge && permittedEdge(edge,view)?edge:null;
         };
       }
-      return planner.plan(start,moves,target,{prefix,triedExit:(from: any,to: any)=>triedExit(from,to,goalKey),
+      return planner.plan(start,moves,target,{prefix,allowEditPrefix:!job,triedExit:(from: any,to: any)=>triedExit(from,to,goalKey),
         stopped:()=>job?.stopped===true,invalid:()=>ex.snapshotChanged({seq,view})}).then(plan=>{
           const reason=plan.path && goal.constraints?.checkPickupPath?.(plan.path,moves);
           return reason?{...plan,kind:'unsafe_pickup',reason,exact:false}:{...plan,goalKey,arrivalKey,material,view,seq,invRevision:planInvRev};

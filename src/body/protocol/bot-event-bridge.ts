@@ -31,6 +31,37 @@ import {
   xyz,
 } from '../world/driver-helpers.js';
 
+export function shouldInvalidateContainerMemory({
+  prevName,
+  prevProps,
+  nextName,
+  nextProps,
+  knownType,
+  partnerPos,
+}: {
+  prevName?: string | null;
+  prevProps?: Record<string, any> | null;
+  nextName?: string | null;
+  nextProps?: Record<string, any> | null;
+  knownType?: string | null;
+  partnerPos?: any;
+}): boolean {
+  if (!nextName) return true;
+  if ((prevName && prevName !== nextName) || (knownType && knownType !== nextName && !knownType.includes(':'))) {
+    // Block replaced or broken (e.g. chest/barrel -> air or another block)
+    return true;
+  }
+  if (nextName === 'chest' || nextName === 'trapped_chest') {
+    const prevType = prevProps?.type ?? null;
+    const nextType = nextProps?.type ?? null;
+    if (prevType && nextType && prevType !== nextType) return true;
+    if (partnerPos != null && nextType === 'single') return true;
+    if (partnerPos == null && (nextType === 'left' || nextType === 'right')) return true;
+  }
+  // barrel[open], furnace/smoker/blast_furnace[lit] attribute flips must NOT invalidate container memory
+  return false;
+}
+
 export const botEventBridgeMethods = {
   resetSessionState(this: any, s: any, mode='connect', { dimension=null }: { dimension?: any }={}) {
     if (!s) return s;
@@ -627,8 +658,8 @@ export const botEventBridgeMethods = {
     };
     const captureCellBeforePatch=(pos: any)=>{
       const dim=bot.game?.dimension ?? 'overworld';
-      const existing=this.containerMemory?.get?.({ epoch:this.epoch,dimension:dim,pos });
-      if (!existing) return null;
+      const existing=this.containerMemory?.get?.({ epoch:this.epoch,dimension:dim,pos }) ?? null;
+      if (!existing) return { existing:null, prevStateId:null, prevName:null, prevProps:null, dim };
       let prevStateId: any=null;
       try {
         const si=this.worldQuery?.sectionIndex;
@@ -643,27 +674,26 @@ export const botEventBridgeMethods = {
       return { existing, prevStateId, prevName, prevProps, dim };
     };
     const maybeInvalidateContainer=(pos: any,nextStateId: any,preCaptured: any)=>{
-      if (!preCaptured?.existing) return;
-      const { existing, prevName, prevProps, dim }=preCaptured;
+      const dim=preCaptured?.dim ?? (bot.game?.dimension ?? 'overworld');
+      if (!preCaptured?.existing) {
+        this.containerMemory?.invalidatePos?.({ epoch:this.epoch,dimension:dim,pos });
+        return;
+      }
+      const { existing, prevName, prevProps }=preCaptured;
       const nextDef=nextStateId!=null ? bot.registry?.blocksByStateId?.[nextStateId] : null;
       const nextName=nextDef?.name ? normalize(nextDef.name) : null;
       const nextProps=nextDef ? blockProperties(nextDef,nextStateId) : null;
       const knownType=typeof existing.containerType==='string'
         ? normalize(existing.containerType.replace(/^minecraft:/,''))
         : null;
-      let shouldInvalidate=false;
-      if (!nextName) {
-        shouldInvalidate=true;
-      } else if ((prevName && prevName!==nextName) || (knownType && knownType!==nextName && !knownType.includes(':'))) {
-        // Block replaced or broken (e.g. chest/barrel -> air or another block)
-        shouldInvalidate=true;
-      } else if (nextName==='chest' || nextName==='trapped_chest') {
-        const prevType=prevProps?.type ?? null;
-        const nextType=nextProps?.type ?? null;
-        if (prevType && nextType && prevType!==nextType) shouldInvalidate=true;
-        else if (existing.partnerPos!=null && nextType==='single') shouldInvalidate=true;
-        else if (existing.partnerPos==null && (nextType==='left' || nextType==='right')) shouldInvalidate=true;
-      }
+      const shouldInvalidate = shouldInvalidateContainerMemory({
+        prevName,
+        prevProps,
+        nextName,
+        nextProps,
+        knownType,
+        partnerPos: existing.partnerPos,
+      });
       if (shouldInvalidate) {
         this.containerMemory?.invalidatePos?.({ epoch:this.epoch,dimension:dim,pos });
       }

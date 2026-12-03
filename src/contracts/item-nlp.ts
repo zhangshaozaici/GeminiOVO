@@ -7,7 +7,28 @@ function stripNamespace(name: any) {
 const MINERAL_CATEGORY_SETS: Record<string, Set<string>> = Object.freeze(
   Object.fromEntries(Object.entries(MINERAL_CATEGORY_ITEMS).map(([k, list]) => [k, new Set(list as readonly string[])]))
 );
-const TOOL_OR_ARMOR_QUERY_RE = /镐|剑|斧|锹|铲|锄|头盔|胸甲|护腿|靴子|装备|工具|\b(?:pickaxe|sword|axe|shovel|hoe|helmet|chestplate|leggings|boots)\b/i;
+const TOOL_OR_ARMOR_QUERY_RE = /镐|剑|斧|锹|铲|锄|头盔|胸甲|护腿|靴子|装备|工具|武器|\b(?:pickaxe|sword|axe|shovel|hoe|helmet|chestplate|leggings|boots|tool|weapon)\b/i;
+
+const TOOL_EXTRA_ITEMS = new Set(['shears', 'flint_and_steel', 'fishing_rod', 'compass', 'clock', 'spyglass', 'brush']);
+const WEAPON_EXTRA_ITEMS = new Set(['bow', 'crossbow', 'trident', 'shield']);
+const FURNACE_ITEMS = new Set(['furnace', 'blast_furnace', 'smoker']);
+
+export function isToolItem(itemName: any): boolean {
+  const clean = stripNamespace(itemName);
+  if (!clean) return false;
+  return /_(?:pickaxe|axe|shovel|hoe)$/.test(clean) || TOOL_EXTRA_ITEMS.has(clean);
+}
+
+export function isWeaponItem(itemName: any): boolean {
+  const clean = stripNamespace(itemName);
+  if (!clean) return false;
+  return clean.endsWith('_sword') || WEAPON_EXTRA_ITEMS.has(clean);
+}
+
+export function isFurnaceItem(itemName: any): boolean {
+  const clean = stripNamespace(itemName);
+  return FURNACE_ITEMS.has(clean);
+}
 const RESOURCE_CATEGORY_RULES = [
   { label: '绿宝石', re: /绿宝石|\bemerald\b/i, match: (n: any) => MINERAL_CATEGORY_SETS.emerald.has(n) },
   { label: '青金石', re: /青金石|\blapis(?:_lazuli)?\b/i, match: (n: any) => MINERAL_CATEGORY_SETS.lapis.has(n) },

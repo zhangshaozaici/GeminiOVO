@@ -243,3 +243,13 @@ test('All 14 zero-import playbook and helper files match byte-for-byte between s
     assert.ok(srcBuf.equals(distBuf), `dist/runner/playbooks/${file} diverged from src/runner/playbooks/${file}`);
   }
 });
+
+test('V7-F guard: playbooks never match removed phantom body reason literals', () => {
+  const PHANTOM_REASONS = ['unstable_dig_stance'];
+  for (const id of [...PLAYBOOK_IDS, 'core-helpers', 'container-helpers', 'craft-helpers', 'mining-helpers']) {
+    const src = readFileSync(resolve(PLAYBOOKS_DIR, `${id}.js`), 'utf8');
+    for (const phantom of PHANTOM_REASONS) {
+      assert.equal(src.includes(phantom), false, `${id}.js must not reference removed phantom reason "${phantom}"`);
+    }
+  }
+});

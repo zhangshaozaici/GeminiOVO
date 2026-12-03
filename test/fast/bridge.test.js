@@ -1101,7 +1101,7 @@ test('Wave2-M: desktopCompact bridge keeps compact receipt delivery on recoverab
   // 1. Recoverable blocked/partial moves stay compact-eligible on run_script & status(job_id), preserving effects:'partial' and full returned in status.
   const partialRes = JSON.parse((await rpc('tools/call', {
     name: 'run_script',
-    arguments: { playbook: 'gather', params: { item: 'coal', net_gain: 4 }, request_id: 'w2m-compact-partial' },
+    arguments: { code: 'return { status: "ok" };', request_id: 'w2m-compact-partial' },
   })).result.content[0].text);
   assert.equal(partialRes.state, 'ok');
   assert.equal(partialRes.effects, 'partial');

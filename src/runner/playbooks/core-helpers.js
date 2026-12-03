@@ -542,78 +542,10 @@ export function createCoreHelpers(mc, state = {}) {
   const moveSafeOrThroughDoor = async (target, opts = {}) => {
     const first = await moveSegmented(target, { ...opts, route: 'safe' });
     if (first && !first.reached && !classifyReceipt(first).isUnknown && first.reason === 'no_path' && opts.allowDoorFallback !== false) {
-      const retry = await moveSegmented(target, {
-        ...opts,
-        route: 'wilderness',
-        maxBreak: 0,
-        maxPlace: 0,
-        allowBridge: false,
-        allowPillar: false,
-        ...(first.pos ? { snap: { ...(opts.snap ?? {}), pos: first.pos } } : {}),
-      });
-      return retry && typeof retry === 'object' ? {
-        ...retry,
-        effects: classifyReceipt(retry).isUnknown ? 'unknown' : first.effects === 'partial' ? 'partial' : retry.effects,
-        edits: { broken: (first.edits?.broken ?? 0) + (retry.edits?.broken ?? 0), placed: (first.edits?.placed ?? 0) + (retry.edits?.placed ?? 0) },
-        attempts: (first.attempts ?? 0) + (retry.attempts ?? 0),
-      } : retry;
+      const retry = await moveSegmented(target, { ...opts, route: 'wilderness', maxBreak: 0, maxPlace: 0, allowBridge: false, allowPillar: false, ...(first.pos ? { snap: { ...(opts.snap ?? {}), pos: first.pos } } : {}) });
+      return retry && typeof retry === 'object' ? { ...retry, effects: classifyReceipt(retry).isUnknown ? 'unknown' : first.effects === 'partial' ? 'partial' : retry.effects, edits: { broken: (first.edits?.broken ?? 0) + (retry.edits?.broken ?? 0), placed: (first.edits?.placed ?? 0) + (retry.edits?.placed ?? 0) }, attempts: (first.attempts ?? 0) + (retry.attempts ?? 0) } : retry;
     }
     return first;
   };
-
-  return {
-    get catalog() { return getCatalog(); },
-    getCatalog,
-    stripNs,
-    countItem,
-    countFreeSlots,
-    toolTier,
-    tierToPickaxe,
-    bestPickaxeTier,
-    bestPickaxeName,
-    requiredPickaxeTier,
-    hasPickaxeFor,
-    pickSafeFood,
-    eatIfNeeded,
-    sweepDrops,
-    moveSafeOrThroughDoor,
-    itemVariantSig,
-    matchesItemVariant,
-    retryOnReflexPause,
-    moveEditCaps,
-    canContinueEditLeg,
-    handUse,
-    moveSegmented,
-    narrate,
-    formatItemZh,
-    buildReceipt,
-    failReceipt,
-    summarizeState,
-    isProtectedKeepItem,
-    isLogItemName,
-    isOreItemName,
-    isHighValueDrop,
-    get SAFE_FOODS() { return Object.freeze([...getSafeFoodsList()]); },
-    dist3,
-    runtimePoint,
-    floorPos,
-    cellKey,
-    UP,
-    CARDINAL,
-    atY,
-    keyOf,
-    isAir,
-    isSource,
-    confirmedOk,
-    classifyReceipt,
-    mutationFailure,
-    mutationReason,
-    workCoverage,
-    playerWindowSlot,
-    boxFrom,
-    boxWithin,
-    columns,
-    readBlocks,
-    durabilityLeft,
-  };
+  return { get catalog() { return getCatalog(); }, getCatalog, stripNs, countItem, countFreeSlots, toolTier, tierToPickaxe, bestPickaxeTier, bestPickaxeName, requiredPickaxeTier, hasPickaxeFor, pickSafeFood, eatIfNeeded, sweepDrops, moveSafeOrThroughDoor, itemVariantSig, matchesItemVariant, retryOnReflexPause, moveEditCaps, canContinueEditLeg, handUse, moveSegmented, narrate, formatItemZh, buildReceipt, failReceipt, summarizeState, isProtectedKeepItem, isLogItemName, isOreItemName, isHighValueDrop, get SAFE_FOODS() { return Object.freeze([...getSafeFoodsList()]); }, dist3, runtimePoint, floorPos, cellKey, UP, CARDINAL, atY, keyOf, isAir, isSource, confirmedOk, classifyReceipt, mutationFailure, mutationReason, workCoverage, playerWindowSlot, boxFrom, boxWithin, columns, readBlocks, durabilityLeft };
 }

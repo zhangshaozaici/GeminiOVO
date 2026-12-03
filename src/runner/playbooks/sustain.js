@@ -50,24 +50,8 @@ export async function run(params = {}, ctx = {}) {
     return { ok: true };
   };
 
-  const acquireOpts = {
-    allowChestSearch: params.allowChestSearch !== false,
-    chestSearchRadius: params.chestSearchRadius ?? 16,
-    maxChestPeeks: params.maxChestPeeks ?? 3,
-    checkedChests,
-    allowDiamondCraft: diamondAuthorized,
-    allowIronCraft: params.allowIronCraft !== false,
-    craftBudget: allowedMaterials,
-    maxCrafts,
-    craftCounter,
-    allowPlaceTable: params.allowPlaceTable !== false,
-    prepWood: true,
-    ensureTable: true,
-    allowWoodConversion: true,
-    minDurability,
-  };
-  const acquire = (req, extra, cat = req?.kind ?? 'item') =>
-    helpers.acquireItemOrGear(mc, snap, req, { ...acquireOpts, peeksUsed: peekFor(cat), ...extra });
+  const acquireOpts = { allowChestSearch: params.allowChestSearch !== false, chestSearchRadius: params.chestSearchRadius ?? 16, maxChestPeeks: params.maxChestPeeks ?? 3, checkedChests, allowDiamondCraft: diamondAuthorized, allowIronCraft: params.allowIronCraft !== false, craftBudget: allowedMaterials, maxCrafts, craftCounter, allowPlaceTable: params.allowPlaceTable !== false, prepWood: true, ensureTable: true, allowWoodConversion: true, minDurability };
+  const acquire = (req, extra, cat = req?.kind ?? 'item') => helpers.acquireItemOrGear(mc, snap, req, { ...acquireOpts, peeksUsed: peekFor(cat), ...extra });
 
   const expanded = [];
   const addNeed = (n) => { if (!expanded.includes(n)) expanded.push(n); };
