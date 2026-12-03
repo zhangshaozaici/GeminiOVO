@@ -4,6 +4,9 @@ import { decisionForObservation, evaluateCombatEatPreemption, isEscapeDispositio
 import { bindEpisodeCache, buildFullCombatKit, createCombatEpisodeStore, episodeForDecision, evaluateDefenseIntent, shieldBlockInput } from './combat/defense-adapter.js';
 import { UnreachableTargetCache, assessReflexThreat, buildCombatSnapshot, entityPos, targetKeyOf } from './combat/targeting.js';
 import { AUTONOMY_TIERS, FATAL_HAZARDS, StopLatch, snapshotActiveReflex } from './autonomy/stop-latch.js';
+import { shouldBypassVitalBackoff } from './autonomy/vital-policy.js';
+import { evaluateCombatSovereignty } from './autonomy/combat-arbitration.js';
+import { isForegroundEatProtected } from './autonomy/maintenance-policy.js';
 import {
   ANCHOR_KINDS,
   AnchorLeashManager,
@@ -828,16 +831,26 @@ export class AutonomyStack {
       if (cand.tier !== AUTONOMY_TIERS.VITAL_ESCAPE) continue;
       const resolved = this._resolveVitalExitInternal(cand, { obs, pos: obsPos, sectionRev, epoch, now });
       if (!resolved.accepted) {
-        candidates.splice(i, 1);
-        rejected.push({
-          ruleId: cand.ruleId,
-          tier: cand.tier,
-          reason: 'vital_exit_backoff',
-          ...resolved.rejectedInfo,
+        const bypass = shouldBypassVitalBackoff({
+          hazard: cand.hazard,
+          critical: Boolean(cand.critical || obs?.vital?.critical),
+          oxygen: obs?.vital?.oxygen ?? obs?.oxygen ?? null,
+          airSupply: obs?.vital?.airSupply ?? obs?.airSupply ?? null,
+          remainingCount: 0,
+          totalCount: 1,
         });
-        continue;
+        if (!bypass) {
+          candidates.splice(i, 1);
+          rejected.push({
+            ruleId: cand.ruleId,
+            tier: cand.tier,
+            reason: 'vital_exit_backoff',
+            ...resolved.rejectedInfo,
+          });
+          continue;
+        }
       }
-      candidates[i] = resolved.intent;
+      candidates[i] = resolved.accepted ? resolved.intent : cand;
     }
 
     if (obs?.unreachableTarget) {
@@ -927,7 +940,13 @@ export class AutonomyStack {
       }
 
       const emergency = decision.emergency;
-      const needsResponse = emergency ? !(ownedDecision && decision.controlled) : escape && !ownedDecision;
+      const sovereignty = evaluateCombatSovereignty({
+        ownedDecision,
+        combatPrepActive: Boolean(obs?.combatPrepActive),
+        decision,
+        escape,
+      });
+      const needsResponse = sovereignty.allowTier20Preempt;
       if (!this.stopLatch.halted && snapshot.hp > 0 && needsResponse) {
         const shieldImpact = emergency?.canBlock ? emergency : decision.shield && decision.impacts.find((i: any) => i.kind === 'creeper_fuse');
         const to = emergency?.escape?.pos ?? (!emergency || !shieldImpact ? decision.retreatTo : null);
@@ -1302,6 +1321,28 @@ export class AutonomyStack {
           rejected,
         };
       }
+    }
+
+    if (
+      isForegroundEatProtected({
+        ownerTier,
+        isCognitiveActive,
+        foregroundActive: effForegroundActive,
+        candidateTier: best.tier,
+        foregroundEating: Boolean(obs?.foregroundEating),
+        activeEat: this._activeEat,
+        epoch,
+        now,
+      })
+    ) {
+      return {
+        accepted: false,
+        proposal: null,
+        candidate: best,
+        preempts: false,
+        reason: 'eat_window_protected',
+        rejected,
+      };
     }
 
     if (ownerTier !== null && ownerTier !== undefined) {

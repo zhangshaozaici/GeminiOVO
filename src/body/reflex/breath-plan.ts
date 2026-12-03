@@ -550,8 +550,8 @@ export function planBreathEscape(view: any, botPose: any, opts: Record<string, a
       }
     }
 
-    // (d) Discover overhead/side 1-block air-pocket breaches reachable along short swim approach
-    if (!safeOnly && !isOrigin && node.ms <= maxBreachApproachMs) {
+    // (d) Discover overhead/side 1-block air-pocket breaches at origin or reachable along short swim approach
+    if (!safeOnly && node.ms <= maxBreachApproachMs) {
       const nodePose = {
         ...pose,
         feet: isOrigin ? pose.feet : center(p),
@@ -589,11 +589,12 @@ export function planBreathEscape(view: any, botPose: any, opts: Record<string, a
   }
 
   const effectiveAirMs = Number.isFinite(remainingAirMs) ? remainingAirMs : Infinity;
+  const lowAirBreachPriority = effectiveAirMs <= 7500;
   const rankBucket = (c: any) => {
     if (!c.requiresDig) {
       if ((c.submergedMs ?? c.recoveryMs) <= effectiveAirMs) {
-        if (c.groundGroup === 0) return c.ms <= 5000 ? 0 : 2;
-        if (c.category === 'open_water_surface') return 1;
+        if (c.groundGroup === 0) return c.ms <= 3500 ? 0 : (lowAirBreachPriority ? 2.8 : (c.ms <= 5000 ? 0 : 2));
+        if (c.category === 'open_water_surface') return lowAirBreachPriority && c.ms > 3500 ? 2.6 : 1;
         return 1.5; // confined water_air_pocket
       }
       if (c.category === 'open_water_surface') return 3.0;
@@ -601,7 +602,7 @@ export function planBreathEscape(view: any, botPose: any, opts: Record<string, a
       return 3.5;
     }
     if (Number.isFinite(c.airMarginMs) && c.airMarginMs > 0) {
-      return 2.5 + (c.kind === 'ceiling' ? 0 : 0.1);
+      return (lowAirBreachPriority ? 1.8 : 2.5) + (c.kind === 'ceiling' ? 0 : 0.1);
     }
     return 4.5 + (c.kind === 'ceiling' ? 0 : 0.1);
   };

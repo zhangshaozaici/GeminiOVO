@@ -273,7 +273,13 @@ export class CombatEncounter {
     if (Array.isArray(opts.prep) && opts.prep.length > 0) prepSteps.push(...opts.prep);
     if (opts.itemRef !== undefined) prepSteps.push({ op: 'equip', itemRef: opts.itemRef, destination: 'hand' });
     if (prepSteps.length > 0 && typeof driver.executePrepSteps === 'function') {
-      const prepRes = await driver.executePrepSteps(op, prepSteps, { defaultEntity: explicit });
+      session.combatPrepActive = true;
+      let prepRes;
+      try {
+        prepRes = await driver.executePrepSteps(op, prepSteps, { defaultEntity: explicit });
+      } finally {
+        session.combatPrepActive = false;
+      }
       if (prepRes.mutated) {
         dispatched = true;
         if (prepRes.completed?.some((c: any) => c.op === 'equip' || c.op === 'offhand')) {

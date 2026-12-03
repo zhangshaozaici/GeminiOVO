@@ -600,17 +600,21 @@ export const reflexOrchestratorMethods = {
       const normErr=normalizeError(err);
       const wasPreempted=own.revokeReason===REVOKE_REASONS.PREEMPTED;
       const preemptedSilent=Boolean(intent.silent && (own.signal.aborted || this.arbiter.lease!==own));
-      if (preemptedSilent) {
+      if (preemptedSilent || wasPreempted) {
         this.metrics.recordReflex({
-          action:intent.id, tier:intent.tier, silent:true, ok:true, threw:false,
+          action:intent.id, tier:intent.tier, silent:Boolean(intent.silent), ok:true, threw:false,
           outcome:'preempted', durationMs:Date.now()-startedAt,
+          preempted:true,
         });
+        if (!preemptedSilent) {
+          this._recordReflexOutcome(buildOutcome({ err, preempted:true }));
+        }
       } else {
-        this._recordReflexOutcome(buildOutcome({ err, preempted:wasPreempted }));
+        this._recordReflexOutcome(buildOutcome({ err, preempted:false }));
         this.metrics.recordReflex({
           action:intent.id, tier:intent.tier, silent:intent.silent, ok:false, threw:true,
           errorCode:normErr.code, durationMs:Date.now()-startedAt,
-          preempted:wasPreempted,
+          preempted:false,
         });
       }
       const revokeOpts=own.revokeReason ? { reason:own.revokeReason } : undefined;
