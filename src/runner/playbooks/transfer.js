@@ -146,11 +146,75 @@ export async function run(params = {}, ctx = {}) {
       return finish(stashed.reason, stashed.effects);
     }
     await helpers.narrate(ctx, 'transfer', '背包有点挤，我先把能腾的格子腾出来。', { silent: params.silent });
+    const NATURAL_ROCK = new Set(['stone', 'deepslate', 'tuff', 'netherrack']);
+    const UNSAFE_ADJ = new Set(['water', 'flowing_water', 'lava', 'flowing_lava', 'sand', 'red_sand', 'gravel']);
+    const SEAL_BLOCKS = ['cobblestone', 'cobbled_deepslate', 'netherrack', 'dirt'];
+    const canTunnelSeal = Boolean(
+      gathering &&
+      gathering.route !== 'safe' &&
+      (gathering.maxBreak ?? 0) >= 2 &&
+      (gathering.maxPlace ?? 0) >= 1 &&
+      typeof mc.dig === 'function' &&
+      typeof mc.place === 'function'
+    );
+    const tryTunnelSealDrop = async (protectedItems) => {
+      if (!canTunnelSeal || !snap?.pos) return null;
+      const sealItem = SEAL_BLOCKS.find((n) => helpers.countItem(snap, n) >= 1);
+      if (!sealItem) return null;
+      const fp = helpers.floorPos(snap.pos);
+      const pairs = [
+        [{ x: fp.x, y: fp.y - 1, z: fp.z }, { x: fp.x, y: fp.y - 2, z: fp.z }],
+        ...helpers.CARDINAL.map(([dx, dz]) => [
+          { x: fp.x + dx, y: fp.y, z: fp.z + dz },
+          { x: fp.x + dx * 2, y: fp.y, z: fp.z + dz * 2 },
+        ]),
+      ];
+      const probe = new Map();
+      const addP = (p) => probe.set(helpers.cellKey(p.x, p.y, p.z), p);
+      for (const [o, inner] of pairs) {
+        for (const c of [o, inner]) {
+          addP(c);
+          for (const [dx, dy, dz] of [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]) {
+            addP({ x: c.x + dx, y: c.y + dy, z: c.z + dz });
+          }
+        }
+      }
+      const obs = await mc.observe({ what: 'blocks', positions: [...probe.values()] }).catch(() => null);
+      const bMap = new Map((obs?.blocks ?? []).map((b) => [helpers.cellKey(b.pos.x, b.pos.y, b.pos.z), b]));
+      const safePair = pairs.find(([o, inner]) => {
+        const bo = bMap.get(helpers.cellKey(o.x, o.y, o.z)), bi = bMap.get(helpers.cellKey(inner.x, inner.y, inner.z));
+        if (!bo || bo.state !== 'known' || !NATURAL_ROCK.has(bo.block)) return false;
+        if (!bi || bi.state !== 'known' || !NATURAL_ROCK.has(bi.block)) return false;
+        for (const c of [o, inner]) {
+          for (const [dx, dy, dz] of [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]) {
+            const nb = bMap.get(helpers.cellKey(c.x + dx, c.y + dy, c.z + dz));
+            if (nb?.state === 'known' && UNSAFE_ADJ.has(nb.block)) return false;
+          }
+        }
+        return true;
+      });
+      if (!safePair) return null;
+      const [outer, inner] = safePair;
+      const d1 = await mc.dig({ pos: outer, route: 'wilderness', maxBreak: 1, maxPlace: 0, collect: false });
+      if (!helpers.confirmedOk(d1)) return d1;
+      const d2 = await mc.dig({ pos: inner, route: 'wilderness', maxBreak: 1, maxPlace: 0, collect: false });
+      if (!helpers.confirmedOk(d2)) {
+        await mc.place({ pos: outer, item: sealItem }).catch(() => {});
+        return d2;
+      }
+      const dr = await mc.drop({ auto: true, stepAway: false, keepItems: protectedItems });
+      await mc.place({ pos: outer, item: sealItem }).catch(() => {});
+      return dr;
+    };
     let reason, effects = 'confirmed';
     for (let i = 0; i < (params.maxDrops ?? Math.max(8, targetFree)); i++) {
       if (helpers.countFreeSlots(snap) >= targetFree || budget?.nearLimit?.(2, 4)) break;
       const protectedItems = [...new Set([...keep, ...Object.keys(snap.inventory ?? {}).filter((item) => !DISCARDABLE_BULK.has(item))])];
-      const receipt = await mc.drop({ auto: true, stepAway: true, keepItems: protectedItems, ...(avoidHeading && { avoidHeading }) });
+      let receipt = await mc.drop({ auto: true, stepAway: true, keepItems: protectedItems, ...(avoidHeading && { avoidHeading }) });
+      if (canTunnelSeal && ['no_step_away_exit', 'drop_bounced_back', 'step_away_failed'].includes(receipt?.reason)) {
+        const sealed = await tryTunnelSealDrop(protectedItems);
+        if (sealed) receipt = sealed;
+      }
       const proof = helpers.classifyReceipt(receipt);
       if (proof.isUnknown) return finish('unconfirmed_effect', 'unknown');
       if (proof.isPartial) effects = 'partial';

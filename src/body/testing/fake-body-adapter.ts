@@ -1439,6 +1439,7 @@ export class FakeBodyAdapter extends BodyPort {
     let stepAwayPos: any = null;
     let resolvedSelfClearing = Boolean(selfClearingThrow);
 
+    let dropPlan: Array<{ slot: number; stack: any; count: number }> = [];
     if (isAuto) {
       const plan = planRoomClear({
         ledger: slots,
@@ -1461,13 +1462,45 @@ export class FakeBodyAdapter extends BodyPort {
       if (toPlayer == null && stepAway === true && !stepAwayPos && !resolvedSelfClearing) {
         return blocked('no_step_away_exit');
       }
+      const autoStack = slots[resolvedSlot];
+      if (!autoStack || (item && autoStack.name !== item) || autoStack.count < resolvedCount) return blocked('missing_item');
+      dropPlan = [{ slot: resolvedSlot, stack: autoStack, count: resolvedCount }];
     } else if (resolvedSlot == null) {
-      resolvedSlot = slots.findIndex((s, i) => i >= STORAGE_SLOTS_START && i <= STORAGE_SLOTS_END && s?.name === item);
+      const matching: Array<{ slot: number; stack: any }> = [];
+      let total = 0;
+      for (let i = STORAGE_SLOTS_START; i <= STORAGE_SLOTS_END; i++) {
+        const st = slots[i];
+        if (st && st.name === item && st.count > 0) {
+          matching.push({ slot: i, stack: st });
+          total += st.count;
+        }
+      }
+      if (total < resolvedCount || matching.length === 0) return blocked('missing_item');
+      const exactOrLarger = matching
+        .filter((m) => m.stack.count >= resolvedCount)
+        .sort((a, b) => a.stack.count - b.stack.count || a.slot - b.slot);
+      if (exactOrLarger.length > 0) {
+        const chosen = exactOrLarger[0];
+        resolvedSlot = chosen.slot;
+        dropPlan = [{ slot: chosen.slot, stack: chosen.stack, count: resolvedCount }];
+      } else {
+        let rem = resolvedCount;
+        for (const m of [...matching].sort((a, b) => a.stack.count - b.stack.count || a.slot - b.slot)) {
+          if (rem <= 0) break;
+          const take = Math.min(m.stack.count, rem);
+          dropPlan.push({ slot: m.slot, stack: m.stack, count: take });
+          rem -= take;
+        }
+        resolvedSlot = dropPlan[0].slot;
+      }
+    } else {
+      if (resolvedSlot < STORAGE_SLOTS_START || resolvedSlot > STORAGE_SLOTS_END) return blocked('missing_item');
+      const explicitStack = slots[resolvedSlot];
+      if (!explicitStack || (item && explicitStack.name !== item) || explicitStack.count < resolvedCount) return blocked('missing_item');
+      dropPlan = [{ slot: resolvedSlot, stack: explicitStack, count: resolvedCount }];
     }
 
-    if (resolvedSlot < STORAGE_SLOTS_START || resolvedSlot > STORAGE_SLOTS_END) return blocked('missing_item');
-    const stack = slots[resolvedSlot];
-    if (!stack || (item && stack.name !== item) || stack.count < resolvedCount) return blocked('missing_item');
+    const stack = dropPlan[0].stack;
     if (allowKeepItem !== true && Array.isArray(ctx.keepItems) && ctx.keepItems.includes(stack.name)) {
       return blocked('keep_item_protected');
     }
@@ -1485,14 +1518,25 @@ export class FakeBodyAdapter extends BodyPort {
     }
 
     const next = normalizeSlots(slots, terrain.data);
-    if (stack.count === resolvedCount) next.storage.delete(resolvedSlot);
-    else next.storage.set(resolvedSlot, { ...stack, count: stack.count - resolvedCount });
-    const entityId = this._allocEntityId();
-    const drop = { id: entityId, entityId, item: stack.name, count: resolvedCount, pos: { ...this.pos } };
-    this.entities.push(drop);
-    this.excludedDropIds.add(entityId);
+    const entityIds: number[] = [];
+    let firstDrop: any = null;
+    for (const entry of dropPlan) {
+      if (entry.stack.count === entry.count) next.storage.delete(entry.slot);
+      else next.storage.set(entry.slot, { ...entry.stack, count: entry.stack.count - entry.count });
+      const entityId = this._allocEntityId();
+      const d = { id: entityId, entityId, item: stack.name, count: entry.count, pos: { ...this.pos } };
+      this.entities.push(d);
+      this.excludedDropIds.add(entityId);
+      entityIds.push(entityId);
+      if (!firstDrop) firstDrop = d;
+    }
+    const entityId = entityIds[0];
+    const drop = firstDrop;
     this.#commitSlots(next);
-    this.emit('drop', { epoch: this.epoch, type: 'spawn', drop });
+    for (const eid of entityIds) {
+      const d = this.entities.find((e: any) => e.id === eid);
+      if (d) this.emit('drop', { epoch: this.epoch, type: 'spawn', drop: d });
+    }
     const shouldStepAway = (isAuto || stepAway === true) && toPlayer == null && Boolean(stepAwayPos) && selfClearingThrow !== true;
     const isSelfClearing = !shouldStepAway && toPlayer == null && resolvedSelfClearing && (stepAway === true || selfClearingThrow === true);
     if (shouldStepAway) {
@@ -1502,10 +1546,11 @@ export class FakeBodyAdapter extends BodyPort {
       status: 'ok',
       effects: FX.CONFIRMED,
       slot: resolvedSlot,
+      ...(dropPlan.length > 1 && { slots: dropPlan.map((e) => e.slot) }),
       item: stack.name,
       count: resolvedCount,
       entityId,
-      entityIds: [entityId],
+      entityIds,
       drop,
       ...(shouldStepAway && { stepAwayPos, steppedAway: true }),
       ...(isSelfClearing && { selfClearingThrow: true, cleared: true }),

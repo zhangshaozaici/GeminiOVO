@@ -125,25 +125,37 @@ export function createCraftHelpers(mc, _state, core, container = null) {
 
   const placeStation = async (item, snap, opts = {}) => {
     const activeMc = opts.mc ?? mc;
-    const b = floorPos(snap.pos), adj = CARDINAL.map(([x, z]) => ({ x: b.x + x, y: b.y, z: b.z + z }));
-    const below = (c) => atY(c, c.y - 1);
-    const obs = await activeMc.observe({ what: 'blocks', positions: [...adj, ...adj.map(below)] });
-    const bMap = new Map((obs?.blocks ?? []).map((blk) => [keyOf(blk.pos), blk]));
-    const isAir = (c) => bMap.get(keyOf(c))?.block === 'air';
-    const overlaps = (c) => Boolean(snap.pos && Math.abs(snap.pos.x - (c.x + 0.5)) < 0.78 && Math.abs(snap.pos.z - (c.z + 0.5)) < 0.78);
-    const spotCandidates = adj
-      .filter((c) => {
-        const cell = bMap.get(keyOf(c)), fl = bMap.get(keyOf(below(c)));
-        return cell?.state === 'known' && REPLACEABLE_TABLE_CELLS.has(cell.block)
-          && (fl ? (fl.state === 'known' && !NON_SOLID_TABLE_FLOOR.has(fl.block) && fl.block !== 'hopper') : opts.tolerateMissingFloor === true);
-      })
-      .sort((a, b) => isAir(b) - isAir(a) || overlaps(a) - overlaps(b));
+    const b = floorPos(snap.pos), below = (c) => atY(c, c.y - 1);
+    const overlaps = (c) => Boolean(snap.pos && c.y === b.y && Math.abs(snap.pos.x - (c.x + 0.5)) < 0.78 && Math.abs(snap.pos.z - (c.z + 0.5)) < 0.78);
+    const probeSpots = async (cells) => {
+      const obs = await activeMc.observe({ what: 'blocks', positions: [...cells, ...cells.map(below)] });
+      const bMap = new Map((obs?.blocks ?? []).map((blk) => [keyOf(blk.pos), blk]));
+      const isAir = (c) => bMap.get(keyOf(c))?.block === 'air';
+      return cells
+        .filter((c) => {
+          const cell = bMap.get(keyOf(c)), fl = bMap.get(keyOf(below(c)));
+          return cell?.state === 'known' && REPLACEABLE_TABLE_CELLS.has(cell.block)
+            && (fl ? (fl.state === 'known' && !NON_SOLID_TABLE_FLOOR.has(fl.block) && fl.block !== 'hopper') : opts.tolerateMissingFloor === true);
+        })
+        .sort((a, d) => isAir(d) - isAir(a) || overlaps(a) - overlaps(d));
+    };
+    const tier0 = CARDINAL.map(([x, z]) => ({ x: b.x + x, y: b.y, z: b.z + z }));
+    let spotCandidates = await probeSpots(tier0);
+    if (spotCandidates.length === 0) {
+      const diag = [[1, 1], [1, -1], [-1, 1], [-1, -1]];
+      const tier3d = [
+        ...CARDINAL.map(([x, z]) => ({ x: b.x + x, y: b.y + 1, z: b.z + z })),
+        ...diag.map(([x, z]) => ({ x: b.x + x, y: b.y, z: b.z + z })),
+        ...CARDINAL.flatMap(([x, z]) => [2, 3].map((d) => ({ x: b.x + x * d, y: b.y, z: b.z + z * d }))),
+      ];
+      spotCandidates = await probeSpots(tier3d);
+    }
     if (spotCandidates.length === 0) return { ok: false, reason: item === 'crafting_table' ? 'no_table_spot' : 'no_station_spot', snap };
     const eq = await activeMc.equip({ item, destination: 'hand' });
     if (!confirmedOk(eq) || eq.equipped === false) return { ok: false, fatal: classifyReceipt(eq).isUnknown, ...mutationFailure(eq, 'equip_failed'), snap };
     let lastReason = null;
     for (const spot of spotCandidates) {
-      const placed = await activeMc.use({ via: 'block', held: item, aim: { pos: below(spot), normal: core.UP }, want: { block: item } });
+      const placed = await activeMc.use({ via: 'block', held: item, aim: { pos: below(spot), normal: core.UP }, want: { block: item }, autoApproach: true });
       if (classifyReceipt(placed).isUnknown) return { ok: false, ...mutationFailure(placed), fatal: true, snap };
       if (confirmedOk(placed)) return { ok: true, pos: spot, placed: true, snap: await activeMc.observe({ what: 'state' }) };
       lastReason = placed?.reason ?? 'table_place_failed';
@@ -205,11 +217,18 @@ export function createCraftHelpers(mc, _state, core, container = null) {
       const table = useStation && (await activeMc.find({ kind: 'blocks', name: 'crafting_table', radius: 4, limit: 1 })).length > 0;
       const placeTable = useStation && opts.allowPlaceTable !== false && (opts.allowCraftTable !== false || countItem(snap, 'crafting_table') > 0);
       const yieldCount = recipe?.yield ?? dependencyRecipes(baseTarget, snap.inventory ?? {})[0]?.yield ?? 1;
-      const plan = makeCraftPlan(baseTarget, count * yieldCount, snap.inventory, {
+      const buildPlan = () => makeCraftPlan(baseTarget, count * yieldCount, snap.inventory, {
         recipe, table, allowTable: useTableFlag, placeTable,
         maxSteps: (counter?.left ?? 16) + (placeTable ? 1 : 0),
         isIngredientAllowed: ingAllowed,
       });
+      let plan = buildPlan();
+      if (!plan.steps && container && opts.allowChestSearch !== false && !opts._fetchingRawMaterials) {
+        const rawMatch = (n) => typeof n === 'string' && (isLogItemName(n) || n.endsWith('_planks') || ['stick', 'cobblestone', 'cobbled_deepslate', 'coal', 'charcoal', 'iron_ingot'].includes(n));
+        const rawAcq = await acquireItemOrGear(activeMc, snap, { match: rawMatch, count: 8, minCount: 1 }, { ...opts, allowCraft: false, allowDrops: false, maxChestPeeks: 0, _fetchingRawMaterials: true });
+        if (rawAcq.fatal) return { ok: false, fatal: true, reason: rawAcq.reason, effects: rawAcq.effects, snap: rawAcq.snap ?? snap };
+        if (rawAcq.ok && rawAcq.snap) { snap = rawAcq.snap; plan = buildPlan(); }
+      }
       if (!plan.steps) return { ok: false, reason: plan.reason, snap };
       for (const step of plan.steps) {
         if (step.item === baseTarget) break;

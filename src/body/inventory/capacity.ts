@@ -716,7 +716,7 @@ export function planDiscardCorridor(terrain: any, pos: any, { avoidHeading, work
     const clears=(p: any,d: any)=>isOutsidePickupZone(p,d) && (!requireStepAway || pickupGap(p,d)>=.35);
     const stepAway = findStepAwayPos(terrain,feet,dx,dz,(cand: any)=>clears(cand,nearDrop) && clears(cand,farDrop),
       requireStepAway ? pos : null);
-    if (requireStepAway && !stepAway.pos) continue;
+    if (requireStepAway && !stepAway.pos && !selfClearingThrow) continue;
     const headingTier = heading ? (dot < -1e-6 ? 2 : Math.abs(dot) <= 1e-6 ? 1 : 0) : 0;
 
     candidates.push({

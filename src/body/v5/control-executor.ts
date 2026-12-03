@@ -426,6 +426,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
     let slot = args.slot;
     let throwAim = null;
     let stepAwayPos = null, selfClearingThrow=Boolean(args.selfClearingThrow);
+    let dropPlan: Array<{ slot: number; stack: any; count: number }> = [];
 
     if (auto) {
       const plan = planRoomClear({
@@ -450,21 +451,51 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
       throwAim = plan.throwAim ?? null;
       stepAwayPos = plan.stepAwayPos ?? null;
       selfClearingThrow=Boolean(args.selfClearingThrow??plan.selfClearingThrow);
+      const autoStack = scope.slot(slot);
+      if (!autoStack || (args.item && autoStack.name !== args.item) || autoStack.count < count) {
+        return blocked('missing_item');
+      }
+      dropPlan = [{ slot, stack: autoStack, count }];
     } else if (slot == null) {
+      const matching: Array<{ slot: number; stack: any }> = [];
+      let total = 0;
       for (let i = STORAGE_SLOTS_START; i <= STORAGE_SLOTS_END; i++) {
-        if (scope.slot(i)?.name === args.item) {
-          slot = i;
-          break;
+        const st = scope.slot(i);
+        if (st && st.name === args.item && st.count > 0) {
+          matching.push({ slot: i, stack: st });
+          total += st.count;
         }
       }
-      if (slot == null) return blocked('missing_item');
+      if (total < count || matching.length === 0) return blocked('missing_item');
+      const exactOrLarger = matching
+        .filter((m) => m.stack.count >= count)
+        .sort((a, b) => a.stack.count - b.stack.count || a.slot - b.slot);
+      if (exactOrLarger.length > 0) {
+        const chosen = exactOrLarger[0];
+        slot = chosen.slot;
+        dropPlan = [{ slot: chosen.slot, stack: chosen.stack, count }];
+      } else {
+        let rem = count;
+        const sorted = [...matching].sort((a, b) => a.stack.count - b.stack.count || a.slot - b.slot);
+        for (const m of sorted) {
+          if (rem <= 0) break;
+          const take = Math.min(m.stack.count, rem);
+          dropPlan.push({ slot: m.slot, stack: m.stack, count: take });
+          rem -= take;
+        }
+        slot = dropPlan[0].slot;
+      }
+    } else {
+      const explicitStack = scope.slot(slot);
+      if (!explicitStack || (args.item && explicitStack.name !== args.item) || explicitStack.count < count) {
+        return blocked('missing_item');
+      }
+      dropPlan = [{ slot, stack: explicitStack, count }];
     }
 
-    const stack = scope.slot(slot);
-    if (!stack || (args.item && stack.name !== args.item) || stack.count < count) {
-      return blocked('missing_item');
-    }
-    if (args.allowKeepItem !== true && effectiveKeepItems.includes(stack.name)) {
+    const stack = dropPlan[0].stack;
+    const itemName = stack.name;
+    if (args.allowKeepItem !== true && effectiveKeepItems.includes(itemName)) {
       return blocked('keep_item_protected');
     }
 
@@ -491,33 +522,55 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
       }
     }
 
-    const observedDrops = new Map();
-    const existing = new Set((Object.values(bot.entities ?? {}) as any[]).map((e) => e.id));
+    const observedDrops = new Map<number, any>();
+    const observedGainById = new Map<number, number>();
+    const existing = new Set<number>();
+    const existingDropCounts = new Map<number, number>();
+    for (const e of Object.values(bot.entities ?? {}) as any[]) {
+      if (e?.id == null) continue;
+      existing.add(e.id);
+      const di = typeof e.getDroppedItem === 'function' ? e.getDroppedItem() : null;
+      const prevCnt = Number.isFinite(di?.count) ? di.count : (Number.isFinite(e.count) ? e.count : 0);
+      existingDropCounts.set(e.id, prevCnt);
+    }
     const origin = { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z };
-    const beforeTotal = driver.authoritativeCount(stack.name);
+    const beforeTotal = driver.authoritativeCount(itemName);
     const variantKey = itemVariantKey(stack);
-    const isSingleClickDrops = count < stack.count && count <= stack.count - count;
     let issued = false;
+    let slotReceiptConfirmed = false;
+    let confirmedDropped = 0;
+    const droppedSlots: number[] = [];
 
     const observedCount = () =>
-      [...observedDrops.values()].reduce((sum, d) => sum + (Number.isFinite(d.count) ? d.count : 0), 0);
+      [...observedGainById.values()].reduce((sum, n) => sum + (Number.isFinite(n) ? n : 0), 0);
 
     const onDrop = (p: any) => {
       if (!issued || p.epoch !== epoch || driver.session !== s || bot.game?.dimension !== dimension) return;
       const d = p.drop;
-      const countMatches = d?.count >= 1 && d.count <= count;
+      if (!d || d.id == null) return;
       if (
         (p.type === 'spawn' || p.type === 'update' || p.type === 'move') &&
-        d &&
-        !existing.has(d.id) &&
-        d.item === stack.name &&
+        d.item === itemName &&
         (!d.variantKey || d.variantKey === variantKey) &&
-        countMatches &&
         d.pos &&
         distance(d.pos, offset(origin, 0, 1, 0)) <= (selfClearingThrow ? 8.0 : 4.5)
       ) {
-        observedDrops.set(d.id,d);
-        s.excludedDropIds.add(d.id);
+        if (!existing.has(d.id)) {
+          if (d.count >= 1 && d.count <= count) {
+            observedDrops.set(d.id, d);
+            observedGainById.set(d.id, Number.isFinite(d.count) ? d.count : 0);
+            s.excludedDropIds.add(d.id);
+          }
+        } else if (Number.isFinite(d.count)) {
+          const prevCnt = existingDropCounts.get(d.id) ?? 0;
+          if (d.count > prevCnt) {
+            const delta = d.count - prevCnt;
+            existingDropCounts.set(d.id, d.count);
+            observedDrops.set(d.id, d);
+            observedGainById.set(d.id, (observedGainById.get(d.id) ?? 0) + delta);
+            s.excludedDropIds.add(d.id);
+          }
+        }
       }
     };
     driver.on('drop', onDrop);
@@ -527,42 +580,85 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
 
     try {
       const useRawMinimal = typeof driver._dispatchRawWindowClick === 'function' && typeof driver.inventoryEvidence === 'function';
-      if (useRawMinimal) {
-        const at = s.slotReceipt ?? 0;
-        let mutation;
-        const maxStack = resolveMaxStackSize(stack, driver.data);
-        const clicks = planMinimalDropClicks(stack.count, count, maxStack);
-        const targetCount = stack.count - count;
-        for (const step of clicks) {
-          const targetSlot = step.target === 'outside' ? -999 : slot;
-          arm();
-          await driver._dispatchRawWindowClick(scope, targetSlot, step.button, step.mode,()=>{
-            mutation??=op.mutationRecord?.beginMutation?.({kind:'drop',slot});
-          });
+      const startSlotReceipt = s.slotReceipt ?? 0;
+      let allSynced = true;
+      for (const entry of dropPlan) {
+        const entrySlot = entry.slot;
+        const entryStack = entry.stack;
+        const entryCount = entry.count;
+        const entrySingleClick = entryCount < entryStack.count && entryCount <= entryStack.count - entryCount;
+        if (useRawMinimal) {
+          const at = s.slotReceipt ?? 0;
+          let mutation;
+          const maxStack = resolveMaxStackSize(entryStack, driver.data);
+          const clicks = planMinimalDropClicks(entryStack.count, entryCount, maxStack);
+          const targetCount = entryStack.count - entryCount;
+          for (const step of clicks) {
+            const targetSlot = step.target === 'outside' ? -999 : entrySlot;
+            arm();
+            await driver._dispatchRawWindowClick(scope, targetSlot, step.button, step.mode, () => {
+              mutation ??= op.mutationRecord?.beginMutation?.({ kind: 'drop', slot: entrySlot });
+            });
+          }
+          const clickSynced = await driver.inventoryEvidence(
+            scope,
+            () => scope.valid() && (s.slotReceipt ?? 0) > at && (scope.cursor() ?? null) === null && ((scope.slot(entrySlot)?.count ?? 0) === targetCount)
+          );
+          if (!clickSynced) {
+            allSynced = false;
+            const dropHead = observedDrops.values().next().value;
+            if (confirmedDropped > 0) {
+              return {
+                status: scope.valid() ? 'partial' : 'unconfirmed',
+                effects: scope.valid() ? FX.PARTIAL : FX.UNKNOWN,
+                reason: scope.valid() ? 'partial_drop_failed' : 'discard_unconfirmed',
+                slot: entrySlot,
+                slots: droppedSlots,
+                item: itemName,
+                count: confirmedDropped,
+                confirmedCount: confirmedDropped,
+                remaining: count - confirmedDropped,
+                failedSlot: entrySlot,
+                entityId: dropHead?.id ?? null,
+                entityIds: [...observedDrops.keys()],
+                ...(dropHead && { drop: dropHead }),
+              };
+            }
+            if (!scope.valid()) {
+              return { status: 'unconfirmed', effects: FX.UNKNOWN, reason: 'discard_unconfirmed' };
+            }
+          } else {
+            if (mutation) op.mutationRecord?.confirmMutation?.(mutation);
+            confirmedDropped += entryCount;
+            droppedSlots.push(entrySlot);
+          }
+        } else if (entryCount === entryStack.count) {
+          await driver.inventoryClick(scope, entrySlot, 1, 4, null, null, arm);
+          confirmedDropped += entryCount;
+          droppedSlots.push(entrySlot);
+        } else if (entrySingleClick) {
+          for (let i = 1; i <= entryCount; i++) {
+            const remaining = entryStack.count - i;
+            const remainingAfter = remaining === 0 ? null : { ...entryStack, count: remaining };
+            await driver.inventoryClick(scope, entrySlot, 0, 4, remainingAfter, null, arm);
+          }
+          confirmedDropped += entryCount;
+          droppedSlots.push(entrySlot);
+        } else {
+          await driver.inventoryClick(scope, entrySlot, 0, 0, null, entryStack);
+          for (let n = 1; n <= entryStack.count - entryCount; n++) {
+            await driver.inventoryClick(scope, entrySlot, 1, 0, { ...entryStack, count: n }, { ...entryStack, count: entryStack.count - n });
+          }
+          await driver.inventoryClick(scope, -999, 0, 0, null, null, arm);
+          confirmedDropped += entryCount;
+          droppedSlots.push(entrySlot);
         }
-        const clickSynced = await driver.inventoryEvidence(
-          scope,
-          () => scope.valid() && (s.slotReceipt ?? 0) > at && (scope.cursor() ?? null) === null && ((scope.slot(slot)?.count ?? 0) === targetCount)
-        );
-        if (!clickSynced && !scope.valid()) {
-          return { status: 'unconfirmed', effects: FX.UNKNOWN, reason: 'discard_unconfirmed' };
-        }
-        if (mutation && clickSynced) op.mutationRecord?.confirmMutation?.(mutation);
-      } else if (count === stack.count) {
-        await driver.inventoryClick(scope, slot, 1, 4, null, null, arm);
-      } else if (isSingleClickDrops) {
-        for (let i = 1; i <= count; i++) {
-          const remaining = stack.count - i;
-          const remainingAfter = remaining === 0 ? null : { ...stack, count: remaining };
-          await driver.inventoryClick(scope, slot, 0, 4, remainingAfter, null, arm);
-        }
-      } else {
-        await driver.inventoryClick(scope, slot, 0, 0, null, stack);
-        for (let n = 1; n <= stack.count - count; n++) {
-          await driver.inventoryClick(scope, slot, 1, 0, { ...stack, count: n }, { ...stack, count: stack.count - n });
-        }
-        await driver.inventoryClick(scope, -999, 0, 0, null, null, arm);
       }
+      slotReceiptConfirmed = Boolean(
+        allSynced &&
+        confirmedDropped === count &&
+        (useRawMinimal ? (s.slotReceipt ?? 0) > startSlotReceipt : true)
+      );
 
       const wantStepAway = (args.auto === true || args.stepAway === true) && !args.toPlayer;
       const shouldStepAway = wantStepAway && Boolean(stepAwayPos) && args.selfClearingThrow !== true;
@@ -586,7 +682,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
         }
       };
 
-      const isConfirmed = () => observedCount() >= count && driver.authoritativeCount(stack.name) === beforeTotal - count;
+      const isConfirmed = () => observedCount() >= count && driver.authoritativeCount(itemName) === beforeTotal - count;
       const clearsSelfZone = () => observedDrops.size > 0 && [...observedDrops.values()].every((d) =>
         d.pos && (
           Math.max(Math.abs(d.pos.x - origin.x), Math.abs(d.pos.z - origin.z)) > 1.425 ||
@@ -594,13 +690,14 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
           d.pos.y > origin.y + 2.3
         )
       );
+      const dropWaitBudgetMs = slotReceiptConfirmed ? 350 : 1200;
       let steppedAway = false;
       if (shouldStepAway) {
         // Initiate step-away navigation concurrently while drop spawn + debit settle so pickupDelay isn't wasted stationary.
         const confirmPromise = driver.waitForCondition(
           op,
           isConfirmed,
-          driver.inventoryWaitMs(op, 1200),
+          driver.inventoryWaitMs(op, dropWaitBudgetMs),
           [[driver, 'drop'], [driver, 'serverInventory'], [driver, 'inventoryReceipt']]
         );
         const navPromise = runStepNav(stepAwayPos, 0.35, 4000);
@@ -643,10 +740,10 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
         await driver.waitForCondition(
           op,
           isConfirmed,
-          driver.inventoryWaitMs(op, 1200),
+          driver.inventoryWaitMs(op, dropWaitBudgetMs),
           [[driver, 'drop'], [driver, 'serverInventory'], [driver, 'inventoryReceipt']]
         );
-        if (isSelfClearing && isConfirmed() && !clearsSelfZone()) {
+        if (isSelfClearing && (isConfirmed() || (slotReceiptConfirmed && observedDrops.size > 0)) && !clearsSelfZone()) {
           await driver.waitForCondition(
             op,
             clearsSelfZone,
@@ -656,9 +753,10 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
         }
       }
 
-      const debited = driver.authoritativeCount(stack.name) === beforeTotal - count;
+      const debited = driver.authoritativeCount(itemName) === beforeTotal - count;
       const drop = observedDrops.values().next().value;
-      if (observedCount() < count || !debited) {
+      const hasSlotPrimaryProof = Boolean(debited && slotReceiptConfirmed);
+      if (!debited || (observedCount() < count && !hasSlotPrimaryProof)) {
         if (debited && shouldStepAway && !steppedAway) {
           return {
             status: 'partial',
@@ -666,7 +764,8 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
             reason: 'step_away_failed',
             dispatch: 'sent',
             slot,
-            item: stack.name,
+            ...(droppedSlots.length > 1 && { slots: droppedSlots }),
+            item: itemName,
             count,
             entityId: drop?.id ?? null,
             entityIds: [...observedDrops.keys()],
@@ -678,7 +777,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
         return { status: 'unconfirmed', effects: FX.UNKNOWN, reason: 'discard_unconfirmed' };
       }
 
-      if (isSelfClearing && !clearsSelfZone()) {
+      if (isSelfClearing && observedDrops.size > 0 && !clearsSelfZone()) {
         // Drop bounced back within +-1.425m; try fallback step-away if available, else report honest partial.
         if (stepAwayPos) {
           const fallbackNav = await runStepNav(stepAwayPos, 0.35, 2500);
@@ -696,11 +795,12 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
               status: 'ok',
               effects: FX.CONFIRMED,
               slot,
-              item: stack.name,
+              ...(droppedSlots.length > 1 && { slots: droppedSlots }),
+              item: itemName,
               count,
-              entityId: drop.id,
+              entityId: drop?.id ?? null,
               entityIds: [...observedDrops.keys()],
-              drop,
+              ...(drop && { drop }),
               stepAwayPos,
               steppedAway: true,
               selfClearingThrow: true,
@@ -712,11 +812,12 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
           effects: FX.PARTIAL,
           reason: 'drop_bounced_back',
           slot,
-          item: stack.name,
+          ...(droppedSlots.length > 1 && { slots: droppedSlots }),
+          item: itemName,
           count,
-          entityId: drop.id,
+          entityId: drop?.id ?? null,
           entityIds: [...observedDrops.keys()],
-          drop,
+          ...(drop && { drop }),
           selfClearingThrow: true,
           cleared: false,
         };
@@ -729,11 +830,12 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
           reason: 'step_away_failed',
           dispatch: 'sent',
           slot,
-          item: stack.name,
+          ...(droppedSlots.length > 1 && { slots: droppedSlots }),
+          item: itemName,
           count,
-          entityId: drop.id,
+          entityId: drop?.id ?? null,
           entityIds: [...observedDrops.keys()],
-          drop,
+          ...(drop && { drop }),
           stepAwayPos,
           steppedAway: false,
         };
@@ -742,11 +844,12 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
         status: 'ok',
         effects: FX.CONFIRMED,
         slot,
-        item: stack.name,
+        ...(droppedSlots.length > 1 && { slots: droppedSlots }),
+        item: itemName,
         count,
-        entityId: drop.id,
+        entityId: drop?.id ?? null,
         entityIds: [...observedDrops.keys()],
-        drop,
+        ...(drop && { drop }),
         ...(shouldStepAway && { stepAwayPos, steppedAway }),
         ...(isSelfClearing && { selfClearingThrow: true, cleared: true }),
       };

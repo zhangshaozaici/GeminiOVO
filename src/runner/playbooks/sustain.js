@@ -7,6 +7,7 @@ export const META = Object.freeze({
 const OVERWORLD_DIMENSIONS = new Set(['overworld', 'minecraft:overworld', 'overworld_caves', 'minecraft:overworld_caves']);
 const TIER_TO_SWORD = Object.freeze({ 1: 'wooden_sword', 2: 'stone_sword', 3: 'iron_sword', 4: 'diamond_sword', 5: 'netherite_sword' });
 const NETHER_BUILDING_STOCK = /^(?:stone|cobblestone|mossy_cobblestone|granite|diorite|andesite|tuff|deepslate|cobbled_deepslate|blackstone|netherrack|basalt|end_stone|obsidian|dirt|(?:polished_)?blackstone_bricks|stone_bricks|deepslate_bricks|nether_bricks)$/;
+const RAW_MEATS = new Set(['mutton', 'beef', 'porkchop', 'chicken', 'rabbit', 'cod', 'salmon']);
 
 function isBedUnsafeDimension(snap) {
   return snap?.bedWorks === false || (typeof snap?.dimension === 'string' && snap.dimension.length > 0 && !OVERWORLD_DIMENSIONS.has(snap.dimension));
@@ -23,7 +24,8 @@ export async function run(params = {}, ctx = {}) {
   const minDurability = params.minDurability ?? (mission?.isRecovery && mission.playbook === 'gather' ? mission.params?.minDurability ?? 2 : 3);
   const maxCrafts = params.maxCrafts ?? 8;
   const craftCounter = { left: maxCrafts };
-  const peeksUsed = { count: 0 };
+  const peeksByCat = Object.create(null);
+  const peekFor = (cat) => (peeksByCat[cat] ??= { count: 0 });
   const checkedChests = new Map();
 
   let snap = await mc.observe({ what: 'state' });
@@ -31,7 +33,7 @@ export async function run(params = {}, ctx = {}) {
   const satisfied = [];
   const unresolved = [];
   const foodCount = (s) => helpers.countItem(s, (name) => helpers.catalog.isSafeFood(name));
-  let nether, shelterNext;
+  let nether, shelterNext, restMeta;
 
   const blockedReceipt = (receipt) => helpers.failReceipt({
     playbook: 'sustain', snap, confirmed: satisfied.length, remaining: Math.max(1, unresolved.length),
@@ -52,7 +54,6 @@ export async function run(params = {}, ctx = {}) {
     allowChestSearch: params.allowChestSearch !== false,
     chestSearchRadius: params.chestSearchRadius ?? 16,
     maxChestPeeks: params.maxChestPeeks ?? 3,
-    peeksUsed,
     checkedChests,
     allowDiamondCraft: diamondAuthorized,
     allowIronCraft: params.allowIronCraft !== false,
@@ -65,7 +66,8 @@ export async function run(params = {}, ctx = {}) {
     allowWoodConversion: true,
     minDurability,
   };
-  const acquire = (req, extra) => helpers.acquireItemOrGear(mc, snap, req, extra ? { ...acquireOpts, ...extra } : acquireOpts);
+  const acquire = (req, extra, cat = req?.kind ?? 'item') =>
+    helpers.acquireItemOrGear(mc, snap, req, { ...acquireOpts, peeksUsed: peekFor(cat), ...extra });
 
   const expanded = [];
   const addNeed = (n) => { if (!expanded.includes(n)) expanded.push(n); };
@@ -119,7 +121,7 @@ export async function run(params = {}, ctx = {}) {
   };
 
   const acquireAndEquip = async (deficit, req, dest, fallbackReason, extraOpts = {}) => {
-    const acq = await acquire(req, extraOpts);
+    const acq = await acquire(req, extraOpts, deficit);
     const f = checkFatal(acq);
     if (f) return f;
     snap = acq.snap ?? await mc.observe({ what: 'state' });
@@ -171,7 +173,8 @@ export async function run(params = {}, ctx = {}) {
       }
 
       if (!satisfiedFood) {
-        unresolved.push({ deficit: 'food', reason: foodFailReason ?? 'insufficient_food' });
+        const hasRawMeat = Object.entries(snap?.inventory ?? {}).some(([n, c]) => c > 0 && RAW_MEATS.has(n));
+        unresolved.push({ deficit: 'food', reason: hasRawMeat ? 'raw_food_needs_smelt' : (foodFailReason ?? 'insufficient_food') });
         continue;
       }
       const stockTarget = params.foodMinStock ?? 0;
@@ -221,7 +224,7 @@ export async function run(params = {}, ctx = {}) {
       for (let i = 0; i < slots.length; i++) {
         const slot = slots[i], worn = gear.some((s) => s.slot === armorSlot[slot] && helpers.durabilityLeft(s) < minDurability);
         const curRank = worn ? 0 : helpers.catalog.armorRank(snap.equipment?.[slot]);
-        const acq = await acquire({ kind: 'armor', slot, minRank: curRank || 1 }, { extraPulls: addPulls(snap, remainingDeficits, slots.slice(i + 1)) });
+        const acq = await acquire({ kind: 'armor', slot, minRank: curRank || 1 }, { extraPulls: addPulls(snap, remainingDeficits, slots.slice(i + 1)) }, 'armor');
         const f = checkFatal(acq);
         if (f) return f;
         snap = acq.snap ?? await mc.observe({ what: 'state' });
@@ -259,7 +262,7 @@ export async function run(params = {}, ctx = {}) {
       if (helpers.countItem(snap, 'torch') >= torchTarget) {
         satisfied.push('torch');
       } else {
-        const acq = await acquire({ item: 'torch', exact: true, count: torchTarget }, { allowCraft: false });
+        const acq = await acquire({ item: 'torch', exact: true, count: torchTarget }, { allowCraft: false }, 'torch');
         const f = checkFatal(acq);
         if (f) return f;
         snap = acq.snap ?? await mc.observe({ what: 'state' });
@@ -267,7 +270,7 @@ export async function run(params = {}, ctx = {}) {
         if (afterBorrow >= torchTarget) {
           satisfied.push('torch');
         } else {
-          const crafted = await helpers.craftRecipe('torch', Math.max(1, params.count ?? Math.ceil((torchTarget - afterBorrow) / 4)), { ...acquireOpts, snap });
+          const crafted = await helpers.craftRecipe('torch', Math.max(1, params.count ?? Math.ceil((torchTarget - afterBorrow) / 4)), { ...acquireOpts, peeksUsed: peekFor('torch'), snap });
           if (crafted.snap) snap = crafted.snap;
           if (crafted.fatal) return blockedReceipt(crafted);
           if (crafted.ok && helpers.countItem(snap, 'torch') >= torchTarget) { didMutate = true; satisfied.push('torch'); }
@@ -317,16 +320,29 @@ export async function run(params = {}, ctx = {}) {
       const useBed = await helpers.retryOnReflexPause(() => mc.use({ via: 'block', aim: { pos: beds[0].pos }, autoApproach: true }));
       if (helpers.classifyReceipt(useBed).isUnknown) return blockedReceipt(helpers.mutationFailure(useBed));
       if (useBed?.status !== 'ok') { unresolved.push({ deficit: 'rest', reason: useBed?.reason ?? 'rest_failed' }); continue; }
-      const waitMs = params.sleepWaitMs ?? 600;
-      if (waitMs > 0 && typeof mc.wait === 'function') await mc.wait({ durationMs: waitMs }).catch(() => {});
-      const afterSnap = await mc.observe({ what: 'state' });
-      snap = afterSnap ?? snap;
-      const slept = afterSnap?.isSleeping === true ||
-        (beforeSnap?.env?.dayPhase === 'night' && (afterSnap?.env?.dayPhase === 'dawn' || afterSnap?.env?.dayPhase === 'day')) ||
-        (beforeSnap?.time?.isDay === false && afterSnap?.time?.isDay === true);
+      const totalWaitMs = Math.max(0, params.sleepWaitMs ?? 6500);
+      let waited = 0, seenSleeping = false, daySkipped = false, afterSnap = beforeSnap;
+      do {
+        const stepMs = Math.min(500, Math.max(0, totalWaitMs - waited));
+        if (stepMs > 0 && typeof mc.wait === 'function') {
+          await mc.wait({ durationMs: stepMs }).catch(() => {});
+          waited += stepMs;
+        }
+        afterSnap = (await mc.observe({ what: 'state' })) ?? afterSnap;
+        snap = afterSnap;
+        if (afterSnap?.isSleeping === true) seenSleeping = true;
+        daySkipped = (beforeSnap?.env?.dayPhase === 'night' && (afterSnap?.env?.dayPhase === 'dawn' || afterSnap?.env?.dayPhase === 'day')) ||
+          (beforeSnap?.time?.isDay === false && afterSnap?.time?.isDay === true);
+        if (daySkipped || (seenSleeping && afterSnap?.isSleeping === false)) break;
+        if (waited >= totalWaitMs || stepMs === 0) break;
+      } while (waited < totalWaitMs);
+      const stillSleeping = afterSnap?.isSleeping === true;
+      const slept = daySkipped || stillSleeping;
       if (slept) {
         didMutate = true;
         satisfied.push('rest');
+        if (stillSleeping && !daySkipped) restMeta = { sleeping: true, nightSkipped: false, note: 'waiting_other_players' };
+        else if (daySkipped) restMeta = { sleeping: false, nightSkipped: true };
       } else {
         let failReason = 'sleep_not_confirmed';
         if (typeof mc.find === 'function') {
@@ -353,5 +369,5 @@ export async function run(params = {}, ctx = {}) {
     ...(unresolved.length && { reason: unresolved[0].reason, decision: shelterNext ? ['find_shelter', 'build_emergency_bunker'] : ['gather_missing_materials', 'adjust_craft_budget'] }),
     stateSummary: helpers.summarizeState(snap),
   }), readiness: satisfied, ...(unresolved.length && { deficits: unresolved }),
-    ...(nether && { nether }), ...(shelterNext && { next: shelterNext }) };
+    ...(nether && { nether }), ...(shelterNext && { next: shelterNext }), ...(restMeta && restMeta) };
 }
