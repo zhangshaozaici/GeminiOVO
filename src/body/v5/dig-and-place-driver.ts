@@ -374,9 +374,9 @@ export const digAndPlaceDriverMethods = {
     if (!recheck && prior && Object.keys(scope).every(k=>scope[k]===prior[k]) &&
         samePoint(prior.pose.feet,pose.feet) && prior.pose.eyeHeight===pose.eyeHeight)
       return {ok:true,witness:prior};
-    // Dispatch must still agree with the aimed face, even when a section
-    // revision or a physics tick invalidated the saved pose.
-    const hit=recheck && geom.hit(mode,pose,pos,{witness:prior.hit,normal:prior.hit.normal});
+    // Dispatch accepts the aimed face or any currently visible valid face point on the same block,
+    // avoiding false no_approach_stance on sub-pixel movement drift.
+    const hit=recheck && (geom.hit(mode,pose,pos,{witness:prior.hit,normal:prior.hit.normal}) ?? geom.hit(mode,pose,pos));
     const reach=hit ? {ok:true,hit} : geom.diagnoseHit(mode,pose,pos);
     if (!reach.ok) return reach;
     if (recheck && !hit) return {ok:false,reason:'no_approach_stance',blockerPos:pos};
@@ -408,10 +408,9 @@ export const digAndPlaceDriverMethods = {
         })) return initial;
     const rawGoal=Goals.reachFace([pos],mode,view,{accept:(_: any,b: any)=>accepted(b).ok,exclude});
     const goal=Goals.withLeash(rawGoal,{ pos:xyz(bot.entity.position),radius:8 });
-    const result=await this.runNavigation(goal,{mode:'safe',maxBreak:0,maxPlace:0,allowOpenDoors:false},{
-      ...op,
+    const result=await this.runNavigation(goal,{mode:'safe',maxBreak:0,maxPlace:0,allowOpenDoors:false},deriveOperationContext(op,{
       timeoutMs:Math.min(op.timeoutMs ?? 5000,5000),
-    });
+    }));
     guard();
     const live=observe();
     if (live.reason!=='out_of_reach' || result.reached) return live;
@@ -692,6 +691,12 @@ export const digAndPlaceDriverMethods = {
         }
         let gained=()=>0;
         let uncollected: any[]=[];
+        // Capture pre-break drop entity IDs so pre-existing stuck drops are never misattributed as uncollected
+        // or used to zero out waitForSpawnMs for the newly mined block's drop.
+        const preBreakDropIds=new Set<number>();
+        for (const e of Object.values(bot.entities ?? {}) as any[]) {
+          if (e?.name==='item' && e.isValid!==false && e.id!=null) preBreakDropIds.add(e.id);
+        }
         try {
           await this.cutBlock(target,pos,op,(p: any)=>{
             if(ctx.canDig && !ctx.canDig()) throw error(E.POLICY_DENIED,'Dig safety conditions changed.',undefined);
@@ -705,7 +710,7 @@ export const digAndPlaceDriverMethods = {
                 ? async()=>{
                     if (op.softYieldSignal?.aborted) return;
                     const res=await this.pickup(
-                      { origin:xyz(vec(pos).offset(.5,.5,.5)),radius:4.5,items:drops,timeoutMs:3000,waitForSpawnMs:gained()>0 ? 0 : 500 },
+                      { origin:xyz(vec(pos).offset(.5,.5,.5)),radius:4.5,items:drops,timeoutMs:3000,waitForSpawnMs:500,ignoreDropIds:preBreakDropIds },
                       op
                     );
                     uncollected=res?.remaining ?? [];

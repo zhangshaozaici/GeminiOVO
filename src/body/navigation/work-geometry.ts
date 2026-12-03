@@ -323,8 +323,13 @@ export class WorldGeometry {
       });
       const specified=delta && offset(support,delta.x,delta.y,delta.z);
       const exact=opts.witness?.point??specified;
+      const edgeStrips = mode === 'dig' || mode === 'use'
+        ? [[0.12, 0.5], [0.88, 0.5], [0.5, 0.12], [0.5, 0.88], [0.12, 0.12], [0.88, 0.88], [0.12, 0.88], [0.88, 0.12]]
+            .map(([u, v]) => axes.map((j, k) => shape[j] + [u, v][k] * (shape[j + 3] - shape[j])))
+        : [];
       const points=exact?[axes.map(j=>exact[keys[j]])]:[center,near,
-        ...[.25,.75].flatMap(u=>[.25,.75].map(v=>axes.map((j,k)=>shape[j]+[u,v][k]*(shape[j+3]-shape[j]))))];
+        ...[.25,.75].flatMap(u=>[.25,.75].map(v=>axes.map((j,k)=>shape[j]+[u,v][k]*(shape[j+3]-shape[j])))),
+        ...edgeStrips];
       for (const pair of points) {
         const start: number[]=[]; start[i]=shape[i+(sign>0?3:0)]; axes.forEach((j,k)=>{start[j]=pair[k];});
         if (i!==1 && clickHeight!=null && !exact) start[1]=support.y+clickHeight;

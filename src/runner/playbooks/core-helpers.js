@@ -313,7 +313,7 @@ export function createCoreHelpers(mc, state = {}) {
       const attempts = prevAttempts + 1;
       attemptCounts.set(dk, attempts);
       if (attempts > maxPerDrop) { markFailedDrop(drop); handled.add(dk); continue; }
-      const timeoutMs = opts.timeoutMs ?? 3500;
+      const timeoutMs = opts.timeoutMs ?? 8000;
       const target = drop.id != null ? { entityId: drop.id } : drop.pos ? { to: drop.pos, range: 1.1 } : null;
       const moveArgs = target && { ...target, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs };
       if (!moveArgs) { handled.add(dk); continue; }

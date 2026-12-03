@@ -3499,7 +3499,7 @@ test('W2-D repro 2 (gather): body-led excavation, live stance recovery, and near
     dig: async ({ pos }) => {
       digCalls++;
       if (digCalls === 1 && !stanceRecovered) {
-        return { status: 'blocked', dispatch: 'notSent', reason: 'unstable_dig_stance', effects: 'confirmed' };
+        return { status: 'blocked', dispatch: 'notSent', reason: 'no_approach_stance', effects: 'confirmed' };
       }
       veinBlocks.delete(`${pos.x},${pos.y},${pos.z}`);
       coalCount++;
@@ -4146,7 +4146,7 @@ test('F4 repro 6 (gather): safety reads are live after digging or settling a sta
     assert.equal(result.reason, 'hazard_or_unreachable_cell');
   }
 
-  for (const blocker of ['unstable_dig_stance', 'out_of_reach']) {
+  for (const blocker of ['no_approach_stance', 'out_of_reach']) {
     let moves = 0, digs = 0;
     const mc = {
       observe: async ({ what, positions }) => {
@@ -5644,7 +5644,7 @@ test('Stream P: gather open faces first, bounded transit, collectDrops:false, an
       return { min, max, size: { x: max.x - min.x + 1, y: max.y - min.y + 1, z: max.z - min.z + 1 }, palette: ['stone', 'air', 'coal_ore'], rle, complete: true };
     },
     find: async ({ kind }) => kind === 'blocks' ? [{ block: 'coal_ore', pos: { x: 2, y: 64, z: 0 }, samplePos: { x: 2, y: 64, z: 0 }, count: 1, distance: 2 }] : [],
-    dig: async () => { stanceDigCalls++; return { status: 'blocked', dispatch: 'notSent', reason: 'unstable_dig_stance', effects: 'confirmed' }; },
+    dig: async () => { stanceDigCalls++; return { status: 'blocked', dispatch: 'notSent', reason: 'no_approach_stance', effects: 'confirmed' }; },
     move: async ({ work }) => ++stanceMoveCalls === 1 ? workReached(work, { x: 0.5, y: 64, z: 0.5 }) :
       { status: 'blocked', reached: false, reason: 'no_path', pos: { x: 0.5, y: 64, z: 0.5 }, effects: 'confirmed' },
     wait: async () => ({ status: 'ok', effects: 'confirmed' }),
