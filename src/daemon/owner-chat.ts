@@ -1,18 +1,28 @@
 import {
   LIMITS,
   CONNECTION_STATES as C,
-  MINERAL_CATEGORY_ITEMS,
   formatItemZh,
   isHighValueDrop,
-  isSafeFood,
   isValidPoint,
-  matchResourceCategory,
-  matchResourceCategoryLabel,
   toCellKey,
 } from '../contracts/index.js';
 import { isHostileEntity, isOwnerStopPhrase } from '../policy/index.js';
 import { AUTONOMY_TIERS } from '../body/autonomy-stack.js';
 import { raycastFirstHit } from '../body/navigation/work-geometry.js';
+import {
+  HOME_CHECK_RE,
+  classifyOwnerOrder,
+  classifyTier1Query,
+  isOwnerDirectiveOrCorrection,
+} from './chat/intent-classifier.js';
+import {
+  mentionsItemOrResource,
+  summarizeContainers,
+  summarizeGear,
+  summarizeInventory,
+} from './chat/inventory-responder.js';
+
+export { classifyOwnerOrder, isOwnerDirectiveOrCorrection };
 
 export const DEFAULT_OWNER_ACK_COOLDOWN_MS = LIMITS.SAY_MIN_INTERVAL_MS;
 export const DEFAULT_AMBIENT_COOLDOWN_MS = 18_000;
@@ -148,31 +158,10 @@ function hostileLabel(target: any): string | null {
   return Object.hasOwn(HOSTILE_ZH, name) ? HOSTILE_ZH[name] : null;
 }
 
-const ALL_MINERAL_ITEMS = new Set([
-  ...Object.values(MINERAL_CATEGORY_ITEMS).flat(),
-  'charcoal',
-  'quartz',
-  'ancient_debris',
-  'netherite_scrap',
-  'netherite_ingot',
-]);
-
-const SPECIFIC_ITEM_EXTRACT_RE = /(?:下界合金|钻石|深板岩|黄金|去皮)?(?:木|石|铁|金|钻石|下界合金|皮革|锁链)?(?:镐|剑|斧|锹|铲|锄|头盔|胸甲|护腿|靴子)|水桶|岩浆桶|铁桶|火把|盾牌|打火石|面包|牛排|熟猪排|苹果|金苹果|胡萝卜|马铃薯|土豆|甜菜根|小麦种子|甜菜种子|小麦|甘蔗|西瓜|南瓜|弓|弩|箭|床|工作台|熔炉|高炉|烟熏炉|木炭|煤炭|铁矿石?|粗铁|铁锭|金矿石?|粗金|金锭|钻石矿?|绿宝石|青金石|红石|黑曜石|圆石|石头|原木|木板|木头|木棍|纸|书|皮革|羽毛|线|骨头|火药/;
-
-const GENERIC_CLASS_RULES = Object.freeze([
-  { re: /(?<![木石铁金钻合])镐/, match: (n: any) => n.endsWith('_pickaxe'), label: '镐' },
-  { re: /(?<![木石铁金钻合])剑/, match: (n: any) => n.endsWith('_sword'), label: '剑' },
-  { re: /(?<![木石铁金钻合])斧/, match: (n: any) => n.endsWith('_axe'), label: '斧' },
-  { re: /(?<![木石铁金钻合])(?:锹|铲)/, match: (n: any) => n.endsWith('_shovel'), label: '锹' },
-  { re: /(?<![木石铁金钻合])锄/, match: (n: any) => n.endsWith('_hoe'), label: '锄' },
-  { re: /(?<![小甜南西]瓜?|麦|菜)种子/, match: (n: any) => n.endsWith('_seeds'), label: '种子' },
-  { re: /食物|吃的|口粮/, match: (n: any) => isSafeFood(n), label: '食物' },
-  { re: /床/, match: (n: any) => n.endsWith('_bed'), label: '床' },
-  { re: /矿石?|矿产/, match: (n: any) => ALL_MINERAL_ITEMS.has(n) || n.endsWith('_ore') || n.startsWith('raw_'), label: '矿石' },
-]);
-
 const ISSUE_ZH_MAP: Record<string, string> = Object.freeze({
   BAD_ARGUMENT: '刚才参数或条件没对上',
+  OBJECTIVE_BLOCKED: '刚才那步受条件或地形限制，暂时没法继续执行',
+  objective_blocked: '刚才那步受条件或地形限制，暂时没法继续执行',
   UNCONFIRMED_EFFECT: '刚才动作没收到服务端确认，先稳了一步',
   PAUSED_BY_REFLEX: '刚才先避开了一点危险状况',
   TIMED_OUT: '刚才那步超时没过去',
@@ -203,73 +192,6 @@ function humanizeIssueReason(reason: any): string | null {
   if (/[\u4e00-\u9fff]/.test(trimmed) && !/[A-Z0-9_]{3,}|[a-z]+_[a-z]+/.test(trimmed)) return trimmed;
   return '刚才遇到点小状况卡了一下';
 }
-
-const IMPERATIVE_PREFIX_RE = /(?:帮我(?!看|查)|去帮|顺便|待会|等会儿?|快去|快回|快过来|给我(?!看)|麻烦你?去|请去|准备去)/;
-const IMPERATIVE_DIRECTIVE_RE = /(?:过来|跟着我|跟我来|回家吧|回来吧|走吧|出发|去挖|去砍|去打|去杀|去找|去采|去拿|去放|去建|去造|去盖|去做|去烧|去炼|去合成|去睡|去吃|做把|做个|造个|盖个|建个|烧一|炼一|合成一|挖点|砍点|采点|找点|拿点|拿把|拿个|放个|给我拿|给我做|帮我挖|帮我砍|帮我打|帮我造|帮我做|帮我烧|帮我拿|帮我找|把.+(?:放|存|扔|丢|给|拿|带|交|递|送|搬|取)|(?:副手|主手|左手|右手)(?:里|上)?(?:放|拿|切(?:换)?|换(?:成|上|为)?|装(?:上)?|举(?:起)?|配)(?!着|了|的|什么|啥|哪)[^了吗么呢啊呀吧嘛？?\s]|(?:有怪|遇怪|遇敌|遇到怪|见到怪|看到怪|看见怪|被打|挨打).*(?:切|换|举|拿|用|挡|防|打|跑|撤|退|躲))/;
-
-const ORDER_CLAUSES = /[，,。！!；;\n]+/;
-const CN_ORDER_LEAD = /^(?:(?:请|麻烦|拜托|你|先|现在|接着|然后|改(?:成|为)?|转去|立刻|马上|赶快|赶紧|快点|快速|快|帮我|给我|去(?=帮我))\s*)+/;
-const CN_ORDER = /^(?:回(?:家|基地|营地|来|去)|过来|跟(?:着我|我来)(?:[吧呀啊]|$)|出发|走吧|前往.+|换个地方|(?:去)?(?:挖|砍|采|捡|找|拿|放|带|建|造|盖|做|烧|炼|合成|睡|吃|打|种|整理|清理|修|补|扔|丢|换上|穿上|脱下|切(?:换)?(?:到|成|为)?|换(?:成|为)|装上|举(?:起)?)\s*(?!着|了|的|什么|啥|哪)[^了吗么呢啊呀吧嘛？?\s]|把.+(?:放|存|扔|丢|给|拿|带|交|递|送|搬|取|补|修)|(?:副手|主手|左手|右手)(?:里|上)?(?:放|拿|切(?:换)?|换(?:成|上|为)?|装(?:上)?|举(?:起)?|配)\s*(?!着|了|的|什么|啥|哪)[^了吗么呢啊呀吧嘛？?\s]|(?:(?:如果|要是|一旦|等会儿?)?(?:有怪|遇怪|遇敌|遇到怪|见到怪|看到怪|看见怪|被打|挨打|遇险)).*(?:切|换|举|拿|用|防|挡|打|撤|跑|退|躲))/;
-const EN_ORDER = /^(?:(?:please|first|then|instead|now|go(?:\s+and)?)\s+)*(?:come (?:here|back)|go (?:home|back|to\s+\S+)|return (?:home|to\s+\S+)|follow me|(?:mine|dig|collect|pick up|gather|find|craft|build|place|bring|drop|equip)\s+\S+)/i;
-const CANCEL_CURRENT_TASK = /^(?:(?:先)?(?:别|不要)(?:再)?\s*(?:挖|砍|打|攻击|追|采|建|捡|走|干|做|继续)了|don['’]t (?:dig|mine|chop|attack|follow|continue))$/i;
-
-function isOrderClause(clause: string): boolean {
-  if (/[？?]$|(?:没有|没|吗|么|呢|什么|啥|怎么样|咋样)$/.test(clause)) return false;
-  const rest = clause.replace(CN_ORDER_LEAD, '').trim();
-  return CN_ORDER.test(rest) || EN_ORDER.test(clause);
-}
-
-export function classifyOwnerOrder(text: any): 'stop' | 'directive' | null {
-  const clauses = String(text ?? '').trim().split(ORDER_CLAUSES).map(clause => clause.trim()).filter(Boolean);
-  const replacement = clauses.findIndex(isOrderClause);
-  // “别挖了，先回家” replaces a task. An explicit “停手” still wins in any clause.
-  if (clauses.some((clause, i) => !(i < replacement && CANCEL_CURRENT_TASK.test(clause)) && isOwnerStopPhrase(clause))) {
-    return 'stop';
-  }
-  return replacement < 0 ? null : 'directive';
-}
-
-export function isOwnerDirectiveOrCorrection(text: any): boolean {
-  return classifyOwnerOrder(text) === 'directive';
-}
-
-const NONFACTUAL_QUERY_RE = /^(?:你)?(?:不是|不对|别|不要|该|应该|穿上|脱下|卸下|换上)|为什么|为何|为啥|怎么(?!样)|如何|(?<!在)做(?:啥|什么)|\b(?:why|how (?:to|do|should|come))\b/i;
-const BOX_ZH = '(?:储物箱|末影箱|箱子|木桶|熔炉|容器)';
-const BOX_EN = '(?:chests?|barrels?|furnaces?|containers?)';
-const BOX_SUBJECT = `(?:附近的?|[这那]个)?${BOX_ZH}`;
-const BOX_INSIDE = '(?:里(?:面)?|内|中)';
-const CLAUSE_CHAR = '[^，。！？,.?!；;]';
-const QUESTION_END = '[？?。！!.]*$';
-const CONTAINER_QUERY_RE = new RegExp(`${BOX_ZH}|\\b${BOX_EN}\\b`, 'i');
-const CONTAINER_CONTENTS_RE = new RegExp(
-  `^(?:请问|(?:帮我|给我)?(?:看|查)(?:一下)?)?${BOX_SUBJECT}${BOX_INSIDE}?(?:现在|目前)?(?:还|都)?` +
-  `(?:(?:有(?:啥|什么|多少|几|没有|没)|剩(?:多少|几)|(?:装|放|存)(?:了|着)?(?:啥|什么|多少|几))${CLAUSE_CHAR}*` +
-  `|有${CLAUSE_CHAR}+(?:吗|没有|没))${QUESTION_END}`,
-);
-const CONTAINER_POSITION_RE = new RegExp(
-  `^(?:${BOX_SUBJECT}在?哪(?:里|儿|边)?|哪(?:里|儿)?(?:有|[放存]着)${BOX_ZH}` +
-  `|where (?:is|are) (?:the )?${BOX_EN})${QUESTION_END}`, 'i',
-);
-const CONTAINER_ITEM_LOCATION_RE = new RegExp(
-  `^(?:(?:${BOX_ZH}${BOX_INSIDE})?哪(?:里|儿)?[放存]着${CLAUSE_CHAR}+` +
-  `|${CLAUSE_CHAR}+?在哪(?:个|口)${BOX_ZH}${BOX_INSIDE}?` +
-  `|哪(?:个|口)${BOX_ZH}${BOX_INSIDE}?(?:有|放着|存着)${CLAUSE_CHAR}+` +
-  `|which ${BOX_EN} (?:has|holds|contains) ${CLAUSE_CHAR}+)${QUESTION_END}`, 'i',
-);
-const ENGLISH_CONTAINER_CONTENTS_RE = new RegExp(
-  `^(?:(?:what(?:'s| is| are)|(?:how (?:much|many)|is there|are there) ${CLAUSE_CHAR}+) in (?:the |this |that )?${BOX_EN}` +
-  `|does (?:the|this|that) ${BOX_EN} have ${CLAUSE_CHAR}+)${QUESTION_END}`, 'i',
-);
-const CONTAINER_OVERVIEW_RE = /(?:有|装|放|存)(?:了|着)?(?:什么|啥)|(?:有没有|有)(?:东西|物品)|多少(?:东西|物品)|^what(?:'s| is| are) in/i;
-const GEAR_QUERY_RE = /(?:穿(?:着|的)?(?:什么|啥)|身上穿(?:着|了)?(?:什么|啥)?|(?:副手|主手|手里|手上)(?:里|上)?(?:(?:拿|握|装|放|带)(?:着|了|的)?|是|有)(?:什么|啥|哪个|啥东西|吗|没)|(?:装备|护甲|盔甲|防具)(?:怎么样|咋样|如何|还有|有(?:什么|啥|多少|没|吗)|是(?:什么|啥)|满了吗|够吗|坏了吗|耐久|情况|状态|呢|[？?])|(?:什么|啥|哪[套个件把])(?:装备|护甲|盔甲|防具)|(?:看看|查一下|说一下)(?:你的?)?(?:装备|护甲|副手|手里)|拿着(?:什么|啥)|拿的(?:什么|啥)|\b(?:what\s+(?:gear|armor|armour|equipment|are you (?:wearing|holding))|(?:gear|armor|armour|equipment)\s*(?:status|check|\?)|holding\?)\b)/i;
-const VITALS_QUERY_RE = /(?:血量|多少血|还有.*血|掉血|残血|生命值?|饥饿|饱食|饿吗|饿不|饿了|健康|受伤|\b(?:vitals|hp|health|food|hunger)\b)/i;
-const INVENTORY_QUERY_RE = /(?:包里|背包|身上有|库存|带了多少|带了几个|挖了多少|采了多少|砍了多少|有多少|还有多少|还有几|几个|几块|几颗|几组|够了没|够不够|够了吗|\binventory\b)/i;
-const MISSION_QUOTA_QUERY_RE = /(?:(?:到底|一共|总共|还要|准备|打算|计划|需要|还得)?(?:弄|收|收集|挖|采|砍|打|攒|种|造|做|烧|抓|凑|集齐)(?:多少|几[个组颗根块把张件份])|(?:目标|配额|数量)(?:是|有)?(?:多少|几)|还差(?:多少|几))/;
-const RESOURCE_PROGRESS_QUERY_RE = /(?:(?:挖|采|砍|打|拿|弄|收集|捡|找)到|有没有|有没|还有|有).*(?:了吗|了没|吗|没|\?|？)/;
-const HOME_CHECK_RE = /(?:回来了吗|回来没|到家了吗|到家没|回家了吗|回到家了吗|在家吗|离家多远)/;
-const LOCATION_QUERY_RE = /(?:在哪|哪儿|哪里|到哪了|去哪了|位置|坐标|什么地方|没看到你|看不到你|找不到你|回来了吗|回来没|到家了吗|到家没|回家了吗|回到家了吗|在家吗|离家多远|\bwhere\b)/i;
-const ACTIVITY_QUERY_RE = /^(?:你)?干(?:嘛|啥|什么)(?:呢)?[？?。！!]*$|(?:在干(?:嘛|啥|什么)|在做(?:啥|什么)|在忙什么|在忙啥|忙啥呢|忙什么|弄啥呢|进度|找到没|找到了吗|找着没|挖到没|挖到了吗|采到没|采到了吗|砍到没|砍到了吗|挖完没|挖完了吗|弄好没|弄好了吗|好了吗|搞定没|做完没|做完了吗|怎么样了|咋样了|\b(?:doing|progress|status)\b)/i;
-const GREETING_QUERY_RE = /^(?:你?在吗|在不在|在么|还在吗|你好|您好|哈喽|嗨|早安|早上好|晚上好|hi|hello|hey|yo)(?:[\s？?。!！~～,，]*)$/i;
 
 function formatDimZh(dim: any): string | null {
   if (typeof dim !== 'string' || !dim) return null;
@@ -444,32 +366,15 @@ export class OwnerChatController {
   }
 
   _mentionsItemOrResource(q: string): boolean {
-    return Boolean(
-      matchResourceCategoryLabel(q) ||
-      SPECIFIC_ITEM_EXTRACT_RE.test(q) ||
-      GENERIC_CLASS_RULES.some((r) => r.re.test(q))
-    );
+    return mentionsItemOrResource(q);
   }
 
   classifyTier1(queryText: any, { skipStopCheck = false }: { skipStopCheck?: boolean } = {}): string | null {
-    const q = String(queryText ?? '').trim();
-    if (!q || (!skipStopCheck && isOwnerStopPhrase(q))) return null;
-    if (GREETING_QUERY_RE.test(q)) return 'greeting';
-    if (NONFACTUAL_QUERY_RE.test(q) || IMPERATIVE_PREFIX_RE.test(q) || IMPERATIVE_DIRECTIVE_RE.test(q) || classifyOwnerOrder(q) === 'directive') return null;
-    if (CONTAINER_POSITION_RE.test(q) || CONTAINER_ITEM_LOCATION_RE.test(q)) return 'containers';
-    if (CONTAINER_QUERY_RE.test(q)) {
-      return CONTAINER_CONTENTS_RE.test(q) || ENGLISH_CONTAINER_CONTENTS_RE.test(q) ? 'containers' : null;
-    }
-    if (GEAR_QUERY_RE.test(q)) return 'gear';
-    if (VITALS_QUERY_RE.test(q)) return 'vitals';
-    if (MISSION_QUOTA_QUERY_RE.test(q)) {
-      const mp = this.getActiveMissionProgress?.();
-      return mp && Number.isFinite(mp.target) && mp.target > 0 ? 'mission_quota' : null;
-    }
-    if (INVENTORY_QUERY_RE.test(q) || (RESOURCE_PROGRESS_QUERY_RE.test(q) && this._mentionsItemOrResource(q))) return 'inventory';
-    if (LOCATION_QUERY_RE.test(q)) return 'location';
-    if (ACTIVITY_QUERY_RE.test(q)) return 'activity';
-    return null;
+    return classifyTier1Query(queryText, {
+      skipStopCheck,
+      mentionsItemOrResource: (q) => this._mentionsItemOrResource(q),
+      getActiveMissionProgress: this.getActiveMissionProgress,
+    });
   }
 
   _pickLine(...lines: string[]): string {
@@ -613,198 +518,34 @@ export class OwnerChatController {
   _summarizeInventory(queryText: any): string | null {
     const inv = this._readInventoryCounts();
     if (!inv) return null;
-    const { counts, emptySlots, stale } = inv;
-    const q = String(queryText ?? '');
-    const space = emptySlots !== null ? `，还空着 ${emptySlots} 格` : '';
-    const age = stale ? '（背包数据可能滞后）' : '';
-    const present = (detail: any) => this._pickLine(
-      `我包里有${detail}${space}。${age}`, `数了下背包，有${detail}${space}。${age}`,
-    );
-    const absent = (label: any) => this._pickLine(
-      `我包里暂时没有${label}${space}。${age}`, `翻了眼背包，还没有${label}${space}。${age}`,
-    );
-
-    // 1. Exact resource category match via contracts matchResourceCategory (ignores tools/armor!).
-    const catLabel = matchResourceCategoryLabel(q);
-    if (catLabel) {
-      let total = 0;
-      const parts = [];
-      for (const [name, cnt] of counts.entries()) {
-        if (matchResourceCategory(q, name)) {
-          total += cnt;
-          parts.push(`${formatItemZh(name)} ${cnt}`);
-        }
-      }
-      if (total > 0) {
-        return present(`${catLabel}共 ${total} 个（${parts.slice(0, 3).join('、')}）`);
-      }
-      return absent(catLabel);
-    }
-
-    // 2. Specific Chinese item name match (tools, buckets, food, etc.) via formatItemZh.
-    const matchedSpecific = [];
-    for (const [name, cnt] of counts.entries()) {
-      const zh = formatItemZh(name);
-      if ((zh && zh.length >= 2 && q.includes(zh)) || q.toLowerCase().includes(name.toLowerCase())) {
-        matchedSpecific.push([zh || name, cnt]);
-      }
-    }
-    if (matchedSpecific.length > 0) {
-      const total = matchedSpecific.reduce((s, [, c]) => s + c, 0);
-      const parts = matchedSpecific.slice(0, 3).map(([zh, c]) => `${zh} ${c}个`).join('、');
-      return present(`${parts}（共 ${total} 个）`);
-    }
-
-    // 3. Explicit item or generic class absent from bag.
-    const explicitMention = SPECIFIC_ITEM_EXTRACT_RE.exec(q)?.[0] ?? null;
-    if (explicitMention) return absent(explicitMention);
-
-    for (const rule of GENERIC_CLASS_RULES) {
-      if (!rule.re.test(q)) continue;
-      const hits = [];
-      for (const [name, cnt] of counts.entries()) {
-        if (rule.match(name)) hits.push([formatItemZh(name), cnt]);
-      }
-      if (hits.length > 0) {
-        const parts = hits.slice(0, 3).map(([zh, c]) => `${zh} ${c}个`).join('、');
-        return present(parts);
-      }
-      return absent(rule.label);
-    }
-
-    // 4. General inventory overview in Chinese.
-    if (counts.size === 0) {
-      return this._pickLine(`背包空空的${space}。${age}`, `这会儿背包是空的${space}。${age}`);
-    }
-    const top = [...counts.entries()]
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .slice(0, 4)
-      .map(([name, cnt]) => `${formatItemZh(name)} ${cnt}个`);
-    return this._pickLine(
-      `包里主要有 ${top.join('、')}${space}。${age}`,
-      `翻了翻，包里大头是 ${top.join('、')}${space}。${age}`,
-    );
+    return summarizeInventory({
+      counts: inv.counts,
+      emptySlots: inv.emptySlots,
+      stale: inv.stale,
+      queryText,
+      pickLine: (...lines) => this._pickLine(...lines),
+    });
   }
 
   _summarizeGear(ctx: any, queryText: any): string | null {
-    const eq = ctx.snap?.equipment;
-    if (!eq || typeof eq !== 'object') return null;
-    const armorSlots = ['head', 'torso', 'legs', 'feet'];
-    const armorKnown = armorSlots.every(slot => slot in eq);
-    if ((/副手/.test(queryText) && !('offhand' in eq))
-      || (/手里|手上|拿着什么|拿的什么|\bholding\b/i.test(queryText) && !('hand' in eq))
-      || (/穿|护甲|盔甲|防具|\barmou?r\b/i.test(queryText) && !armorKnown)) return null;
-    const armor = armorSlots.map(slot => eq[slot]).filter(Boolean).map(formatItemZh);
-    const parts = [];
-    if ('hand' in eq) parts.push(eq.hand ? `主手拿着${formatItemZh(eq.hand)}` : '主手空着');
-    if ('offhand' in eq) parts.push(eq.offhand ? `副手拿着${formatItemZh(eq.offhand)}` : '副手空着');
-    if (armor.length) parts.push(`身上穿着${armor.join('、')}`);
-    else if (armorKnown) parts.push('身上没穿护甲');
-    return parts.length ? this._pickLine(`我${parts.join('，')}。`, `嗯，${parts.join('，')}。`) : null;
+    return summarizeGear({
+      snap: ctx.snap,
+      queryText,
+      pickLine: (...lines) => this._pickLine(...lines),
+    });
   }
 
   _summarizeContainers(queryText: any): string | null {
     let records;
     try { records = this.getBody?.()?.knownContainers?.(32); } catch {}
     if (!Array.isArray(records)) return null;
-    const q = String(queryText ?? '');
-    const noun = CONTAINER_QUERY_RE.exec(q)?.[0] ?? '';
-    const [label, type] = /^(?:箱子|储物箱|chests?)$/i.test(noun) ? ['箱子', /^(?:trapped_)?chest$/]
-      : /^(?:木桶|barrels?)$/i.test(noun) ? ['木桶', /^barrel$/]
-        : /^(?:熔炉|furnaces?)$/i.test(noun) ? ['熔炉', /^(?:blast_)?furnace$/]
-          : noun === '末影箱' ? ['末影箱', /^ender_chest$/] : ['容器', null];
-    const containers = records.filter(c => Array.isArray(c?.items) && (!type || !c.containerType || type.test(bareName(c.containerType))));
-    if (!containers.length) return null;
-
-    if (CONTAINER_POSITION_RE.test(q)) {
-      const places = containers.map(c => formatCoords(c.pos)).filter(Boolean).slice(0, 3).join('、');
-      return places ? this._pickLine(`我记的${label}在 ${places}。`, `上次在 ${places} 看过${label}。`) : null;
-    }
-
-    const where = CONTAINER_ITEM_LOCATION_RE.test(q);
-    const explicitMention = SPECIFIC_ITEM_EXTRACT_RE.exec(q)?.[0] ?? null;
-    const namedMineral = /^(?:粗[铁金]|[铁金]锭|(?:铁|金|钻石)矿石?)$/.test(explicitMention ?? '');
-    const matchedCatLabel = namedMineral ? null : matchResourceCategoryLabel(q);
-    const genericRule = !matchedCatLabel && !explicitMention
-      ? (GENERIC_CLASS_RULES.find((r) => r.re.test(q)) ?? null)
-      : null;
-
-    const itemMatchesQuery = (itemName: any) => {
-      const clean = String(itemName ?? '').replace(/^minecraft:/, '');
-      if (!clean) return false;
-      if (matchedCatLabel) return matchResourceCategory(q, clean);
-      const zh = formatItemZh(clean);
-      if (explicitMention) {
-        return zh.includes(explicitMention);
-      }
-      if (genericRule) return genericRule.match(clean);
-      return (zh && zh.length >= 2 && q.includes(zh)) || q.toLowerCase().includes(clean.toLowerCase());
-    };
-
-    const isTargeted = matchedCatLabel || explicitMention || genericRule ||
-      containers.some(c => c.items.some((it: any) => itemMatchesQuery(it?.name)));
-    if (isTargeted) {
-      const hits = [];
-      let total = 0;
-      for (const c of containers) {
-        const posStr = formatCoords(c.pos);
-        if (where && !posStr) continue;
-        const chestCounts = new Map();
-        for (const it of c.items) {
-          if (!it?.name || !itemMatchesQuery(it.name)) continue;
-          const clean = bareName(it.name);
-          const cnt = it.count ?? 1;
-          chestCounts.set(clean, (chestCounts.get(clean) ?? 0) + cnt);
-          total += cnt;
-        }
-        if (chestCounts.size > 0) {
-          const detail = [...chestCounts.entries()]
-            .slice(0, 2)
-            .map(([n, cnt]) => `${formatItemZh(n)} ${cnt}个`)
-            .join('、');
-          hits.push(`${posStr ? `${posStr} 的` : ''}${label}里有${detail}`);
-        }
-      }
-      if (hits.length > 0) {
-        const detail = hits.slice(0, 2).join('，');
-        return this._pickLine(
-          `上次开箱看到 ${detail}。我翻过的加起来是 ${total} 个。`,
-          `我记得上次 ${detail}。记过的合起来是 ${total} 个。`,
-        );
-      }
-      if (where) return null;
-      const wanted = matchedCatLabel ?? explicitMention ?? genericRule?.label;
-      return this._pickLine(
-        `我上次翻的 ${containers.length} 处${label}里没见到${wanted}。`,
-        `上次那 ${containers.length} 处${label}我看过，里面没找到${wanted}。`,
-      );
-    }
-
-    if (where || !CONTAINER_OVERVIEW_RE.test(q)) return null;
-    const totals = new Map();
-    for (const c of containers) {
-      for (const it of c.items) {
-        if (!it?.name) continue;
-        const clean = String(it.name).replace(/^minecraft:/, '');
-        totals.set(clean, (totals.get(clean) ?? 0) + (it.count ?? 1));
-      }
-    }
-    if (totals.size === 0) {
-      return this._pickLine(
-        `上次翻的 ${containers.length} 处${label}空空的。`,
-        `我记得上次看的 ${containers.length} 处${label}都还是空的。`,
-      );
-    }
-    const top = [...totals.entries()]
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .slice(0, 4)
-      .map(([n, cnt]) => `${formatItemZh(n)} ${cnt}个`)
-      .join('、');
-    const count = /多少(?:东西|物品)/.test(q) ? `共 ${[...totals.values()].reduce((sum, n) => sum + n, 0)} 个，` : '';
-    return this._pickLine(
-      `上次看的 ${containers.length} 处${label}${count}主要有 ${top}。`,
-      `我记得上回开的 ${containers.length} 处${label}${count}大头是 ${top}。`,
-    );
+    return summarizeContainers({
+      records,
+      queryText,
+      pickLine: (...lines) => this._pickLine(...lines),
+      formatCoords,
+      bareName,
+    });
   }
 
   _summarizeLocation(queryText: any, ctx: any): string | null {

@@ -602,7 +602,8 @@ export const reflexOrchestratorMethods = {
       const preemptedSilent=Boolean(intent.silent && (own.signal.aborted || this.arbiter.lease!==own));
       if (preemptedSilent || wasPreempted) {
         this.metrics.recordReflex({
-          action:intent.id, tier:intent.tier, silent:Boolean(intent.silent), ok:true, threw:false,
+          action:intent.id, tier:intent.tier, silent:Boolean(intent.silent), ok:preemptedSilent, threw:false,
+          ...(wasPreempted && !preemptedSilent ? { errorCode:normErr.code } : {}),
           outcome:'preempted', durationMs:Date.now()-startedAt,
           preempted:true,
         });

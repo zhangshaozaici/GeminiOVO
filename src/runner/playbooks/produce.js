@@ -609,6 +609,8 @@ export async function run(params = {}, ctx = {}) {
       }
 
       let idleNoFuelPolls = 0;
+      let prevOutCount = alreadyReadyOut;
+      let prevInCount = -1;
       for (let poll = 0; !unconfirmed && (!earlyFailReason || (poll === 0 && alreadyReadyOut > 0)) && poll < maxPolls; poll++) {
         if (budget?.nearLimit?.(4, 6)) break;
         const wallLeft = typeof budget?.remainingWallMs === 'function' ? budget.remainingWallMs() : Infinity;
@@ -631,10 +633,16 @@ export async function run(params = {}, ctx = {}) {
         const fuelSlot = cSlots.find((s) => s.slot === 1);
         const outSlot = cSlots.find((s) => s.slot === 2);
         const liveBurn = Number(win.properties?.['0'] ?? 0);
-        if (liveBurn <= 0 && !fuelSlot) idleNoFuelPolls++;
-        else idleNoFuelPolls = 0;
+        const cookProgNow = Number(win.properties?.['2'] ?? win.properties?.cookProgress ?? 0);
+        const curOutCount = outSlot && isExpectedOutputItem(outSlot.name) ? (outSlot.count ?? 0) : 0;
+        const curInCount = inSlot ? (inSlot.count ?? 0) : 0;
+        const madeProgress = curOutCount > prevOutCount || (prevInCount >= 0 && curInCount < prevInCount);
+        prevOutCount = curOutCount;
+        prevInCount = curInCount;
+        if (liveBurn > 0 || fuelSlot || cookProgNow > 0 || madeProgress) idleNoFuelPolls = 0;
+        else idleNoFuelPolls++;
         const isLastPoll = Boolean(earlyFailReason) || poll + 1 === maxPolls;
-        const furnaceIdleOut = liveBurn <= 0 && !fuelSlot && (!inSlot || idleNoFuelPolls >= 2);
+        const furnaceIdleOut = liveBurn <= 0 && !fuelSlot && cookProgNow <= 0 && (!inSlot || idleNoFuelPolls >= 2);
         const inputExhausted = !inSlot && (missingBagInput || (outSlot && outSlot.count > 0));
         const remainingNeeded = Math.max(0, targetCount - collected);
 

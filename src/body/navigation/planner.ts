@@ -102,7 +102,7 @@ export class TripPlanner {
     start: any,
     moves: any,
     goal: any,
-    { prefix = false, invalid = () => false, stopped = () => false, triedExit = (_from?: any, _to?: any) => false }: Record<string, any> = {}
+    { prefix = false, allowEditPrefix = true, invalid = () => false, stopped = () => false, triedExit = (_from?: any, _to?: any) => false }: Record<string, any> = {}
   ) {
     const { timing, spec, clock, now } = this;
     const terrainEdit = spec.maxBreak > 0 || spec.maxPlace > 0;
@@ -214,7 +214,7 @@ export class TripPlanner {
     );
     const portalCut = () => portalNode && search.best.get(portalNode.key) === portalNode &&
       segment(portalNode, { kind: 'portal', portal: portal.kind });
-    const bestSoFarCut = ({ allowSafePlace = true }: Record<string, any> = {}) => {
+    const bestSoFarCut = ({ allowSafePlace = true, allowClosedCut = true, dryOnly = false }: Record<string, any> = {}) => {
       for (let idx = 0; idx < BARITONE_COEFFICIENTS.length; idx++) {
         const cand = bestSoFar[idx];
         if (!cand || search.best.get(cand.key) !== cand) continue;
@@ -222,13 +222,14 @@ export class TripPlanner {
         const targetNode = isClosed ? cand : (cand.parent?.parent ? cand.parent : cand);
         const nextEdge = targetNode === cand ? null : cand.data;
         if (!targetNode?.parent) continue;
+        if (dryOnly && !targetNode.unwritten) continue;
         const cut = segment(
           targetNode,
           { kind: 'baritone_progress', coeff: BARITONE_COEFFICIENTS[idx] },
           nextEdge,
-          { allowSafePlace, allowClosedCut: true }
+          { allowSafePlace, allowClosedCut }
         );
-        if (cut && cut.path.length && (startH <= 0.1 || h(cut.path.at(-1)) < startH - 0.1)) return cut;
+        if (cut && cut.path.length && (!dryOnly || !cut.path.some(edit)) && (startH <= 0.1 || h(cut.path.at(-1)) < startH - 0.1)) return cut;
       }
       return null;
     };
@@ -252,17 +253,29 @@ export class TripPlanner {
     const liveEntrance = (onBudget = false, allowCut = true) => {
       const directed = portalCut();
       if (directed) return directed;
+      let options = frontierTracker.candidates(checked, search.active);
+      if (options.length === 0 && search.open.items.length > 0) {
+        options = search.open.items.filter(checked);
+        if (checked(search.active)) options.push(search.active);
+        options.sort((a: any, b: any) => a.h - b.h || a.g - b.g || a.order - b.order);
+      }
       if (onBudget) {
-        const baritone = bestSoFarCut({ allowSafePlace: true });
+        const dryBaritone = bestSoFarCut({ allowSafePlace: false, allowClosedCut: false, dryOnly: true });
+        if (dryBaritone) return dryBaritone;
+        for (const next of options) {
+          if (!next.parent?.parent || !next.parent.unwritten) continue;
+          const cut = entranceCut(next, false);
+          if (cut && !cut.path.some(edit)) return cut;
+        }
+        const baritone = bestSoFarCut({ allowSafePlace: true, allowClosedCut: true });
         if (baritone) return baritone;
       }
-      const options = frontierTracker.candidates(checked, search.active);
       // Prefer dry depth >= 2 frontier nodes first before cut prefixes when not on budget.
       if (!onBudget) {
         for (const next of options) {
           if (!next.parent?.parent || !next.parent.unwritten) continue;
           const cut = entranceCut(next, onBudget);
-          if (cut) return cut;
+          if (cut && !cut.path.some(edit)) return cut;
         }
         if (!allowCut) return null;
       }
@@ -325,10 +338,11 @@ export class TripPlanner {
       } while (!outcome && elapsed < SLICE_MS);
 
       // Account all prefix evaluation inside the same slice timing so cpuMs is honest.
-      const ready = timing.cpuMs + Math.max(0, clock() - at) - cpuStart >= spec.firstSegmentMs;
+      const primaryHit = (now() - wallStart) >= primaryTimeoutMs;
+      const ready = (timing.cpuMs + Math.max(0, clock() - at) - cpuStart >= spec.firstSegmentMs) &&
+        (spec.firstSegmentMs < 20 || timing.slices >= 1 || primaryHit || timing.expanded >= 64);
       if (!outcome && !best && prefix && ready) {
-        const primaryHit = (now() - wallStart) >= primaryTimeoutMs;
-        const cut = liveEntrance(false, primaryHit || rock > 0) ?? (primaryHit ? bestSoFarCut() : null);
+        const cut = liveEntrance(false, allowEditPrefix && primaryHit) ?? (allowEditPrefix && primaryHit ? bestSoFarCut() : null);
         if (cut) {
           const { witness: w, ...leg } = cut;
           outcome = { kind: 'prefix', ...leg };

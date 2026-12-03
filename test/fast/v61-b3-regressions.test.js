@@ -366,7 +366,7 @@ test('V6.1 B3-7: gather(recoverDrops) accepts anchor/current-pos and performs fi
     }),
     find: async ({ kind, radius }) => {
       if (kind === 'drops') {
-        if (radius <= 6) return [{ id: 99, item: 'raw_iron', count: 2, pos: p(3, 64, 0), spawnSeq: 1 }];
+        if (radius <= 14) return [{ id: 99, item: 'raw_iron', count: 2, pos: p(3, 64, 0), spawnSeq: 1 }];
         return [];
       }
       if (kind === 'blocks') return [{ block: 'iron_ore', pos: p(12, 64, 0), samplePos: p(12, 64, 0), count: 1 }];
