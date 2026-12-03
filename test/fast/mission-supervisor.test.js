@@ -659,16 +659,33 @@ test('W3-4 MissionSupervisor runs pre-flight food on produce/place/travel/tend a
   ]) {
     const seq = [];
     let food = 8;
+    const inv = { bread: 4 };
+    let pos = { x: 0, y: 64, z: 0 };
     const sup = new MissionSupervisor({
       getRunner: () => ({
         async run(opts) {
           seq.push(opts.playbook);
           if (opts.playbook === 'sustain') food = 20;
-          return { state: 'ok', effects: 'confirmed', api_calls: 1, stdout: '', stderr: '', returned: { status: 'ok' }, truncated: {} };
+          if (opts.playbook === 'produce') inv.iron_ingot = 2;
+          if (opts.playbook === 'travel') pos = { x: 20, y: 64, z: 0 };
+          const extraRet =
+            opts.playbook === 'produce' ? { confirmed: { iron_ingot: 2 }, remaining: 0 } :
+            opts.playbook === 'place' ? { confirmed: 1, remaining: 0 } :
+            opts.playbook === 'travel' ? { reached: true, arrived: true, remaining: 0, confirmed: 1, pos: { ...pos } } :
+            opts.playbook === 'tend' ? { confirmed: 1, remaining: 0 } : {};
+          return {
+            state: 'ok',
+            effects: 'confirmed',
+            api_calls: 1,
+            stdout: '',
+            stderr: '',
+            returned: { status: 'ok', ...extraRet },
+            truncated: {},
+          };
         },
       }),
       getBody: () => ({
-        snapshot: () => ({ health: 20, food, emptySlots: 8, inventory: { bread: 4 }, pos: { x: 0, y: 64, z: 0 } }),
+        snapshot: () => ({ health: 20, food, emptySlots: 8, inventory: { ...inv }, pos: { ...pos } }),
         toolSnapshot: () => ({ food: { safeCount: 4 } }),
       }),
       getPolicy: () => ({ allowAutoDrop: true }),
@@ -687,16 +704,27 @@ test('W3-4 MissionSupervisor runs pre-flight food on produce/place/travel/tend a
   ]) {
     const seq = [];
     let emptySlots = 0;
+    const inv = { cobblestone: 4 };
     const sup = new MissionSupervisor({
       getRunner: () => ({
         async run(opts) {
           seq.push(`${opts.playbook}:${opts.params?.mode ?? ''}`);
           if (opts.playbook === 'transfer' && opts.params?.mode === 'make_room') emptySlots = 4;
-          return { state: 'ok', effects: 'confirmed', api_calls: 1, stdout: '', stderr: '', returned: { status: 'ok' }, truncated: {} };
+          if (opts.playbook === 'produce') inv.torch = 4;
+          if (opts.playbook === 'transfer' && opts.params?.mode === 'fetch') inv.iron_ingot = 4;
+          if (opts.playbook === 'transfer' && opts.params?.mode === 'stash') inv.cobblestone = 0;
+          const extraRet =
+            opts.playbook === 'produce' ? { confirmed: { torch: 4 }, remaining: 0 } :
+            opts.playbook === 'transfer' && opts.params?.mode === 'fetch' ? { confirmed: { iron_ingot: 4 }, remaining: 0 } :
+            opts.playbook === 'transfer' && opts.params?.mode === 'stash' ? { confirmed: { cobblestone: 4 }, remaining: 0 } :
+            opts.playbook === 'transfer' ? { confirmed: 4, remaining: 0, checkpoint: { freeSlots: 4 } } :
+            opts.playbook === 'tend' ? { confirmed: 1, remaining: 0 } :
+            opts.playbook === 'survey' ? { candidates: [], count: 0, remaining: 0 } : {};
+          return { state: 'ok', effects: 'confirmed', api_calls: 1, stdout: '', stderr: '', returned: { status: 'ok', ...extraRet }, truncated: {} };
         },
       }),
       getBody: () => ({
-        snapshot: () => ({ health: 20, food: 20, emptySlots, yaw: 0, inventory: {}, pos: { x: 0, y: 64, z: 0 } }),
+        snapshot: () => ({ health: 20, food: 20, emptySlots, yaw: 0, inventory: { ...inv }, pos: { x: 0, y: 64, z: 0 } }),
         toolSnapshot: () => ({}),
       }),
       getPolicy: () => ({ allowAutoDrop: true }),
@@ -1195,7 +1223,7 @@ test('W2-C MissionSupervisor triage truth: partial primary/recovery completion w
   });
   const partialOkRes = await partialOkSup.start({ playbook: 'gather', params: { item: 'coal', net_gain: 6 } }, { dispatch: async () => ({}) }).done;
   assert.equal(partialOkRes.state, 'ok');
-  assert.equal(partialOkRes.effects, 'partial');
+  assert.equal(partialOkRes.effects, 'confirmed');
   assert.equal(partialOkRes.returned.status, 'ok');
   assert.equal(partialOkRes.returned.remaining, 0);
   assert.deepEqual(partialOkRes.returned.confirmed, { coal: 6 });
@@ -1245,7 +1273,7 @@ test('W2-C MissionSupervisor triage truth: partial primary/recovery completion w
   });
   const partialRecRes = await partialRecSup.start({ playbook: 'gather', params: { item: 'diamond_ore', net_gain: 4 } }, { dispatch: async () => ({}) }).done;
   assert.equal(partialRecRes.state, 'ok');
-  assert.equal(partialRecRes.effects, 'partial');
+  assert.equal(partialRecRes.effects, 'confirmed');
   assert.deepEqual(recSeq, ['gather', 'sustain', 'gather']);
 
   // 3. Forged bare { status: 'ok' } or zero-confirmed or remaining > 0 under effects:'partial' MUST escalate as partial_unresolved.
@@ -1323,7 +1351,7 @@ test('W2-C MissionSupervisor triage truth: partial primary/recovery completion w
     params: { block: 'cobblestone', cells: [{ x: 1, y: 64, z: 1 }] },
   }, { dispatch: async () => ({}) }).done;
   assert.equal(placePartialRes.state, 'ok');
-  assert.equal(placePartialRes.effects, 'partial');
+  assert.equal(placePartialRes.effects, 'confirmed');
   assert.equal(placePartialRes.returned.confirmed, 3);
 });
 
@@ -1388,7 +1416,7 @@ test('F3-2 MissionSupervisor separates action ledger (broken/placed/opened) from
     { dispatch: async () => ({}) }
   ).done;
   assert.equal(fullRes.state, 'ok');
-  assert.equal(fullRes.effects, 'partial');
+  assert.equal(fullRes.effects, 'confirmed');
   assert.equal(fullRes.returned.status, 'ok');
   assert.deepEqual(fullRes.returned.confirmed, { coal: 6 });
   assert.deepEqual(fullRes.progress?.confirmed, { coal: 6 });
@@ -1546,7 +1574,7 @@ test('R3F-C MissionSupervisor enforces objective-specific units and completion e
       },
     });
     assert.equal(cleanMixed.state, 'ok');
-    assert.equal(cleanMixed.effects, effects);
+    assert.equal(cleanMixed.effects, 'confirmed');
     assert.equal(cleanMixed.returned.status, 'ok');
     assert.deepEqual(cleanMixed.returned.confirmed, { coal: 6 });
 
@@ -1685,7 +1713,7 @@ test('R4F-C MissionSupervisor deduplicates generic/specific confirmed keys, bloc
       },
     });
     assert.equal(exactDup.state, 'ok');
-    assert.equal(exactDup.effects, effects);
+    assert.equal(exactDup.effects, 'confirmed');
     assert.equal(exactDup.returned.status, 'ok');
     assert.deepEqual(exactDup.returned.confirmed, { coal: 3 }, `exact match must strip obtained under ${effects}`);
     assert.deepEqual(exactDup.progress?.confirmed, { coal: 3 });
@@ -1927,7 +1955,7 @@ test('R5F-C MissionSupervisor keeps generic progress separate across segments an
         },
       });
       assert.equal(exactBreakdown.state, 'ok');
-      assert.equal(exactBreakdown.effects, effects);
+      assert.equal(exactBreakdown.effects, 'confirmed');
       assert.equal(exactBreakdown.returned.status, 'ok', `2 coal + 4 iron_ingot must pass under ${effects}`);
       assert.deepEqual(exactBreakdown.returned.confirmed, { coal: 2, iron_ingot: 4 });
     }
@@ -2442,7 +2470,7 @@ test('Wave2-M: MissionSupervisor decouples checkpoint continuation from partial 
   assert.equal(seg1Step, 2, 'checkpoint with effects:partial and host-verified progress must continue to segment 2');
   assert.equal(digDispatchCount, 2);
   assert.equal(cpRes.state, 'ok');
-  assert.equal(cpRes.effects, 'partial', 'aggregate effects must remain monotonically partial');
+  assert.equal(cpRes.effects, 'confirmed', 'fully verified multi-segment mission callbacks recovered partial to confirmed');
   assert.equal(cpRes.returned.status, 'ok');
   assert.deepEqual(cpRes.returned.confirmed, { coal: 4 });
   assert.equal(cpRes.compactEligible, true, 'recoverable blocked/partial moves must keep compactEligible=true');
@@ -2534,7 +2562,7 @@ test('Wave2-M: MissionSupervisor decouples checkpoint continuation from partial 
   });
   const compacted = await compactSup.start({ playbook: 'gather', params: { item: 'coal', net_gain: 4 } }, { dispatch: async () => ({}) }).done;
   assert.equal(compacted.state, 'ok');
-  assert.equal(compacted.effects, 'partial');
+  assert.equal(compacted.effects, 'confirmed');
   assert.equal(compacted.compactEligible, true);
   assert.ok(compacted.stderr.length < noisyStderr.length / 2, 'expected deduplicated compact stderr');
   assert.equal(compacted.stderr.split('\n').filter(Boolean).length, 1);
@@ -2579,7 +2607,7 @@ test('Wave2-M: MissionSupervisor decouples checkpoint continuation from partial 
     assert.equal(different.progress?.recovered_blocked,undefined);
     assert.equal(different.progress?.first_blocker?.reason,'no_path');
     const same=await runner.run(`${initial} await mc.move({entityId:100,route:'wilderness'});`,dispatch);
-    assert.equal(same.effects,'partial','the historical partial receipt remains visible');
+    assert.equal(same.effects,'confirmed','recovered same-goal partial callback to confirmed');
     assert.equal(same.compactEligible,true);
     assert.deepEqual(same.progress?.recovered_blocked,{'mc.move:no_path':1});
     assert.equal(same.progress?.first_blocker,undefined);

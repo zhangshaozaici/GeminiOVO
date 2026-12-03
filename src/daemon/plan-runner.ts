@@ -323,8 +323,10 @@ export const planRunnerMethods = {
     }
     plan.activeIndex=null;
     plan.finishing=true;
+    const allVerified=Boolean(!job.planBlocker && !job.stopping && !job.yieldRequested && !job.planCancelled && result.state===J.OK);
+    const finalEffects=allVerified && effects===FX.PARTIAL ? FX.CONFIRMED : effects;
     return {
-      ...result, effects, elapsed_ms:Date.now()-job.startedAt, api_calls:budget.usedReadCalls+budget.usedWriteCalls-callsBefore,
+      ...result, effects:finalEffects, elapsed_ms:Date.now()-job.startedAt, api_calls:budget.usedReadCalls+budget.usedWriteCalls-callsBefore,
       state:job.yieldRequested || job.stopping ? J.STOPPED : result.state,
     };
   },

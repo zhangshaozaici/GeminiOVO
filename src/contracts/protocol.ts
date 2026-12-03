@@ -127,13 +127,14 @@ export function classifyReceipt(receipt?: ActionReceipt | null): ReceiptClassifi
   const { effects, dispatch, reason, status, confirmed, rejected, cursorUnknown, fenced, fencedCells,
     wholeCallNotSent, unconfirmed, hasPendingMutation, pendingWrite } = receipt ?? {};
   const knownRejected = rejected === true || status === 'rejected' || reason === 'known_rejected' || reason === 'rejected_by_server';
+  const isAbortedClean = reason === 'aborted_clean' && effects === 'confirmed';
   const isNotSent = dispatch === 'notSent' || wholeCallNotSent === true;
   const hasUnconfirmed = Array.isArray(unconfirmed) ? unconfirmed.length > 0 : Boolean(unconfirmed);
   const knownPause = reason === 'paused_by_reflex' && (isNotSent || hasPendingMutation === false);
   const dryFence = dispatch === 'notSent' && effects === 'confirmed';
   const isUnknown = effects === 'unknown' || hasPendingMutation === true || cursorUnknown === true || Boolean(pendingWrite) ||
     fenced === true || Boolean(fencedCells?.length) || (reason === 'write_fence' && !dryFence) ||
-    hasUnconfirmed || (!knownPause && (dispatch === 'inDoubt' ||
+    hasUnconfirmed || (!knownPause && !isAbortedClean && (dispatch === 'inDoubt' ||
       (dispatch === 'sent' && !knownRejected && confirmed !== true && effects !== 'confirmed' && effects !== 'partial')));
   const isReflexPause = !isUnknown && reason === 'paused_by_reflex';
   const isPartial = !isUnknown && effects === 'partial';

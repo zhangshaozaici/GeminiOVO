@@ -19,6 +19,13 @@ export const FLUID_VOLUME_BLOCKS = Object.freeze(new Set([
   ...LAVA_BLOCKS,
 ]));
 
+export const BROKEN_REPLACEMENT_BLOCKS = Object.freeze(new Set([
+  ...AIR_BLOCKS,
+  'water',
+  'flowing_water',
+  ...LAVA_BLOCKS,
+]));
+
 export const UNBREAKABLE_BLOCKS = Object.freeze(new Set([
   'bedrock',
   'barrier',
@@ -69,6 +76,10 @@ export function isFireBlockName(name: any) {
 
 export function isFluidBlockName(name: any) {
   return FLUID_VOLUME_BLOCKS.has(normalizeBlockName(name));
+}
+
+export function isBrokenReplacementBlockName(name: any) {
+  return BROKEN_REPLACEMENT_BLOCKS.has(normalizeBlockName(name));
 }
 
 export function isUnbreakableBlockName(name: any) {

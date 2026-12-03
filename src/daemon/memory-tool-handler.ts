@@ -15,6 +15,39 @@ export const memoryToolHandlerMethods = {
       worldKey:meta?.worldKey ?? null,
     });
   },
+  _handleContainerObserved(this: any, pkt: Record<string, any> = {}): void {
+    if (this._closed || this.disconnecting) return;
+    if (pkt.epoch !== undefined && pkt.epoch !== this.epoch) return;
+    const pos = pkt.canonicalPos ?? pkt.pos;
+    if (!pos) return;
+    const worldKey = this._activeWorldKey();
+    const dimension = pkt.dimension ?? this._safeBodyDimension() ?? 'overworld';
+    const snapshotArgs = {
+      worldKey,
+      dimension,
+      pos,
+      partnerPos: pkt.partnerPos ?? null,
+      title: pkt.title ?? null,
+      containerType: pkt.containerType ?? null,
+      slots: Array.isArray(pkt.slots) ? pkt.slots : [],
+      updatedAt: pkt.updatedAt ?? Date.now(),
+      stale: Boolean(pkt.stale),
+    };
+    Promise.resolve(this.memoryStore.loadWorld(worldKey))
+      .then(() => {
+        if (this._closed) return;
+        const synced = this.memoryStore.syncContainerSnapshot(snapshotArgs);
+        if (synced && !synced.stale) {
+          this.ownerChat?.verifyCommitmentsFromContainerSnapshot?.({
+            containerKey: synced.key,
+            items: synced.items,
+          });
+        }
+      })
+      .catch((err: any) => {
+        console.error('[memory] container_observed persistence failed:', err?.message ?? err);
+      });
+  },
   _syncLiveContainersToMemory(this: any, worldKey: string = this._activeWorldKey()): void {
     const cm=this.body?.containerMemory ?? this.body?.driver?.containerMemory;
     if (!cm || typeof cm.query!=='function') return;
@@ -36,7 +69,9 @@ export const memoryToolHandlerMethods = {
           this.ownerChat.verifyCommitmentsFromContainerSnapshot({ containerKey:synced.key,items:synced.items });
         }
       }
-    } catch {}
+    } catch (err: any) {
+      console.error('[memory] live container sync failed:', err?.message ?? err);
+    }
   },
   _hasPendingOwnerDirective(this: any): boolean {
     return this.events.rows.some(({ event }: { event: any })=>{

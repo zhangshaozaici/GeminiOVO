@@ -2,6 +2,7 @@ import { performance } from 'node:perf_hooks';
 import { Vec3 } from 'vec3';
 import {
   AIR_BLOCKS,
+  BROKEN_REPLACEMENT_BLOCKS,
   ContractError,
   ERROR_CODES as E,
   EFFECT_CERTAINTY as FX,
@@ -30,14 +31,7 @@ export const DIG_STATES = Object.freeze({
   ABORTED: 'aborted',
 });
 
-export const BROKEN_BLOCK_NAMES = Object.freeze(
-  new Set([
-    ...AIR_BLOCKS,
-    'water',
-    'flowing_water',
-    ...LAVA_BLOCKS,
-  ])
-);
+export const BROKEN_BLOCK_NAMES = BROKEN_REPLACEMENT_BLOCKS;
 
 const ALLOWED_TRANSITIONS: Readonly<Record<string, ReadonlySet<any>>> = Object.freeze({
   [DIG_STATES.PREPARED]: new Set([DIG_STATES.STARTED, DIG_STATES.REJECTED, DIG_STATES.UNKNOWN, DIG_STATES.ABORTED]),
@@ -535,26 +529,37 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       resolve(makeReceipt(extra));
     }
 
+    let stopSent = false;
+    let wasInstantDig = false;
+
     function cancel(reason = 'cancelled') {
       if (state !== DIG_STATES.STARTED) return false;
       clearDigTimers();
       detachToolWatchers();
       clearTargetRefs();
       cleanupAllListeners();
+      let abortSent = false;
       try {
         cancelSeq = nextSequenceId(bot, sequenceCounter);
-        sendBlockDig(bot, {
+        const written = sendBlockDig(bot, {
           status: 1,
           location: makeBlockPosVec(pos),
           face,
           sequence: cancelSeq,
         });
+        abortSent = written !== false;
       } catch {
         cancelSeq = null;
+        abortSent = false;
       }
       transition(DIG_STATES.CANCELLED);
       bot.emit?.('diggingAborted', block);
-      resolve(makeReceipt({ reason }));
+      const isCleanPreCommitAbort = !wasInstantDig && !stopSent && abortSent;
+      resolve(makeReceipt(
+        isCleanPreCommitAbort
+          ? { reason: 'aborted_clean', rawReason: reason, effects: FX.CONFIRMED, abortedClean: true }
+          : { reason, effects: FX.UNKNOWN }
+      ));
       return true;
     }
 
@@ -565,6 +570,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       clearTargetRefs();
       // NEVER write fake local air via bot._updateBlockState(pos, 0).
       try {
+        stopSent = true;
         finishSeq = nextSequenceId(bot, sequenceCounter);
         const written = sendBlockDig(bot, {
           status: 2,
@@ -690,6 +696,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
 
       const startedAtMono = performance.now();
       let plannedDelayMs = Math.max(0, Number.isFinite(waitTime) ? waitTime : 0);
+      wasInstantDig = !(Number.isFinite(waitTime) && waitTime > 0);
       let initialNotOnGround = bot.entity?.onGround === false;
       let initialInWater = isWaterBlock(bot._getBlockAtEyeLevel?.());
 
@@ -807,8 +814,32 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       }));
     }
     if (receipt.state === DIG_STATES.CANCELLED) {
+      if (receipt.abortedClean === true && receipt.effects === FX.CONFIRMED) {
+        throw new ContractError(E.INTERRUPTED, 'Digging aborted cleanly before finish.', {
+          details: {
+            dispatch: 'sent',
+            effects: FX.CONFIRMED,
+            state: receipt.state,
+            pos: receipt.pos,
+            reason: 'aborted_clean',
+            ...(receipt.rawReason ? { rawReason: receipt.rawReason } : {}),
+          },
+        });
+      }
       throw new ContractError(E.INTERRUPTED, 'Digging aborted.', {
-        details: { dispatch: 'sent', state: receipt.state, pos: receipt.pos, reason: receipt.reason },
+        details: { dispatch: 'sent', effects: FX.UNKNOWN, state: receipt.state, pos: receipt.pos, reason: receipt.reason },
+      });
+    }
+    if (receipt.state === DIG_STATES.REJECTED) {
+      throw new ContractError(E.POLICY_DENIED, receipt.reason || 'Dig rejected by server.', {
+        details: {
+          dispatch: 'sent',
+          effects: FX.CONFIRMED,
+          rejected: true,
+          state: receipt.state,
+          pos: receipt.pos,
+          reason: receipt.reason || 'rejected_by_server',
+        },
       });
     }
     throw new ContractError(E.UNCONFIRMED_EFFECT, receipt.reason || 'Dig not confirmed by server.', {

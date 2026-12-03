@@ -38,6 +38,111 @@ export function createMutationRecord() {
   };
 }
 
+/**
+ * Derives a child OperationContext that shares the exact same mutable write/mutation tracker
+ * (`mutationRecord`, `_dispatched`, `_mutated`) with its parent so nested helpers never drop
+ * dispatch or mutation evidence via shallow `{ ...op }` cloning.
+ */
+export function deriveOperationContext(op: any, overrides: Record<string, any> = {}): any {
+  const base = op && typeof op === 'object' ? op : {};
+  let tracker = base._mutationTracker;
+  if (!tracker) {
+    tracker = {
+      mutationRecord: base.mutationRecord,
+      dispatched: Boolean(base._dispatched),
+      mutated: Boolean(base._mutated),
+    };
+    if (op && typeof op === 'object' && Object.isExtensible(op)) {
+      Object.defineProperty(op, '_mutationTracker', { value: tracker, enumerable: false, configurable: true });
+      const origOnDispatched = typeof base._onDispatched === 'function' ? base._onDispatched : null;
+      Object.defineProperties(op, {
+        _dispatched: {
+          get() { return tracker.dispatched; },
+          set(v) { tracker.dispatched = Boolean(v); },
+          enumerable: true,
+          configurable: true,
+        },
+        _mutated: {
+          get() { return tracker.mutated; },
+          set(v) { tracker.mutated = Boolean(v); },
+          enumerable: true,
+          configurable: true,
+        },
+        mutationRecord: {
+          get() { return tracker.mutationRecord; },
+          set(v) { tracker.mutationRecord = v; },
+          enumerable: true,
+          configurable: true,
+        },
+      });
+      if (typeof op.derive !== 'function') {
+        Object.defineProperty(op, 'derive', {
+          value: (next: Record<string, any> = {}) => deriveOperationContext(op, next),
+          enumerable: false,
+          configurable: true,
+        });
+      }
+      if (!origOnDispatched) {
+        op._onDispatched = () => { tracker.dispatched = true; };
+      }
+    }
+  }
+  const derived: Record<string, any> = {};
+  for (const key of Object.keys(base)) {
+    if (key === '_dispatched' || key === '_mutated' || key === 'mutationRecord') continue;
+    derived[key] = base[key];
+  }
+  for (const key of Object.keys(overrides)) {
+    if (key === 'mutationRecord') {
+      if (overrides.mutationRecord !== undefined) tracker.mutationRecord = overrides.mutationRecord;
+      continue;
+    }
+    if (key === '_dispatched') {
+      if (overrides._dispatched) tracker.dispatched = true;
+      continue;
+    }
+    if (key === '_mutated') {
+      if (overrides._mutated) tracker.mutated = true;
+      continue;
+    }
+    derived[key] = overrides[key];
+  }
+  Object.defineProperty(derived, '_mutationTracker', { value: tracker, enumerable: false, configurable: true });
+  Object.defineProperties(derived, {
+    _dispatched: {
+      get() { return tracker.dispatched; },
+      set(v) { tracker.dispatched = Boolean(v); },
+      enumerable: true,
+      configurable: true,
+    },
+    _mutated: {
+      get() { return tracker.mutated; },
+      set(v) { tracker.mutated = Boolean(v); },
+      enumerable: true,
+      configurable: true,
+    },
+    mutationRecord: {
+      get() { return tracker.mutationRecord; },
+      set(v) { tracker.mutationRecord = v; },
+      enumerable: true,
+      configurable: true,
+    },
+    derive: {
+      value: (next: Record<string, any> = {}) => deriveOperationContext(derived, next),
+      enumerable: false,
+      configurable: true,
+    },
+  });
+  const baseOnDispatched = typeof base._onDispatched === 'function' ? base._onDispatched : null;
+  derived._onDispatched = () => {
+    tracker.dispatched = true;
+    baseOnDispatched?.();
+  };
+  derived.markDispatched = () => { tracker.dispatched = true; };
+  derived.markMutated = () => { tracker.mutated = true; };
+  return derived;
+}
+
 function dedupeCells(cells: any) {
   if (!Array.isArray(cells) || cells.length === 0) return [];
   const seen = new Map();
@@ -1147,7 +1252,7 @@ export class ActionTxnManager {
                 : (verdict.missing[0] ?? 'missing_server_receipt');
         const fenced = fenceHandle && isScopeValid() && placementVerifier?.holdExternalWrite(fenceHandle);
         if (!fenced && fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-        return {
+        const unknownRes: Record<string, any> = {
           dispatch: 'sent',
           effects: FX.UNKNOWN,
           goalMet: false,
@@ -1156,6 +1261,13 @@ export class ActionTxnManager {
           fencedCells: fenced ? writeCells.map((p) => ({ ...p })) : [],
           reason,
         };
+        if (mutation && writeCells.length === 0) {
+          Object.defineProperty(unknownRes, '_settleAbortedClean', {
+            value: () => { rejectMutation('aborted_clean'); },
+            enumerable: false,
+          });
+        }
+        return unknownRes;
       }
 
       // Open (unmatched) action path: report whatever authoritative deltas arrived.

@@ -353,7 +353,7 @@ test('local objective survives five dry reflex pauses and a known partial; an un
   const view=await status(receipt.plan_id);
   assert.equal(pauses,5);
   assert.deepEqual(attempts,[[5,0],[5,0],[5,0],[5,0],[5,0],[5,0],[3,1]]);
-  assert.deepEqual(view.confirmed_outputs,{ gather:{ effects:'partial',confirmed:{ dirt:5 } } });
+  assert.deepEqual(view.confirmed_outputs,{ gather:{ effects:'confirmed',confirmed:{ dirt:5 } } });
   assert.equal(body.inventory.dirt,12);
   assert.equal(writes,1,'queued writes must not reach the body');
   assert.equal(receipt.effects,'unknown');

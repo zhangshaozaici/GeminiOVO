@@ -1,5 +1,6 @@
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, LIMITS, isAirBlockName } from '../../../contracts/index.js';
 import { isNonCombatEntity } from '../../../policy/index.js';
+import { deriveOperationContext } from '../../action-txn.js';
 import { isCreeperFusing } from '../../combat/targeting.js';
 import { ProjectileShotTracker, readCrossbowProjectileName } from '../../combat/projectile-763.js';
 import { blockProperties, cell, distance, key, offset } from '../../navigation/terrain.js';
@@ -544,7 +545,7 @@ export async function tryApproachUse(driver: any, op: any, goal: any, approachTi
     const nav = await driver.runNavigation(
       goal,
       { mode: 'safe', maxBreak: 0, maxPlace: 0, searchTimeoutMs },
-      { ...op, timeoutMs: approachTimeoutMs }
+      deriveOperationContext(op, { timeoutMs: approachTimeoutMs })
     );
     op.guard();
     return Boolean(nav?.reached);

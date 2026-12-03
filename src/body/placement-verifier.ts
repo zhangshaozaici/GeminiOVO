@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, LIMITS } from '../contracts/index.js';
+import { BROKEN_REPLACEMENT_BLOCKS, ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, LIMITS } from '../contracts/index.js';
 import { diffSlotSnapshots } from './inventory/player-slots.js';
 import { entityBox, intersects } from './navigation/terrain.js';
 import { getLoadedColumn, readSectionStateId } from './world-query/section-index.js';
@@ -53,7 +53,7 @@ const parseCellKey = (k: any) => {
   if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
   return { x, y, z, cx: Math.floor(x / 16), cz: Math.floor(z / 16) };
 };
-const brokenStates=new Set(['air','cave_air','void_air','water','lava']);
+const brokenStates = BROKEN_REPLACEMENT_BLOCKS;
 const brokenBy=(packet: any,prevStateId: any)=>!!packet && brokenStates.has(packet.state) &&
   (prevStateId==null || packet.stateId!==prevStateId);
 const matchesState=(packet: any,cell: any)=>cell.expectedStates.includes(packet.state) &&
@@ -1256,9 +1256,14 @@ export class PlacementVerifier {
         }
       }
       catch (err: any) {
-        if (err?.details?.dispatch==='notSent') {
-          if (entry.mutation) mutationRecord.rejectMutation(entry.mutation,err.details.reason ?? 'not_sent');
-          entry.sent=false;
+        const cleanPreCommit = Boolean(
+          err?.details?.dispatch === 'notSent' ||
+          (err?.details?.effects === FX.CONFIRMED &&
+            (err?.details?.reason === 'aborted_clean' || err?.details?.rejected === true))
+        );
+        if (cleanPreCommit && (!entry.receipt || !brokenBy(entry.receipt, prevStateId))) {
+          if (entry.mutation) mutationRecord.rejectMutation(entry.mutation, err.details.reason ?? 'not_sent');
+          entry.sent = false;
           this.#geometryUncertain.delete(key);
           this.#syncBlockListener();
           throw err;

@@ -4745,7 +4745,8 @@ test('R1-D regressions: MissionSupervisor primaryCheckpoint isolation, hard wall
     playbook: 'gather',
     params: { item: 'iron_ore', net_gain: 8 },
   }, { dispatch: async () => ({}) }).done;
-  assert.equal(p15Esc.state, 'ok');
+  assert.equal(p15Esc.state, 'error');
+  assert.equal(p15Esc.error?.code, 'OBJECTIVE_BLOCKED');
   assert.deepEqual(p15EscCalls.map((c) => c.playbook), ['gather', 'sustain']);
   assert.equal(p15Esc.returned.status, 'escalate');
   assert.equal(p15Esc.returned.reason, 'missing_cobblestone');

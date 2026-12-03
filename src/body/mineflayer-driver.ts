@@ -3,7 +3,7 @@ import mineflayer from 'mineflayer';
 import minecraftData from 'minecraft-data';
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, TARGET_MC_VERSION } from '../contracts/index.js';
 import { PlacementVerifier } from './placement-verifier.js';
-import { ActionTxnManager } from './action-txn.js';
+import { ActionTxnManager, deriveOperationContext } from './action-txn.js';
 import { cancelHeldUse, createSequenceCounter, sendArmSwing } from './protocol/input-763.js';
 import { createDig763Plugin, installDig763 } from './protocol/dig-763.js';
 import { createPickupController, dropApproachKey } from './inventory/pickup.js';
@@ -808,12 +808,12 @@ class MineflayerDriver extends EventEmitter {
   navigate(goal: any,spec: any,ctx: Record<string, any>={}) {
     return this.operation(ctx,(op: any)=>{
       const leash=ctx.leash??(op.isReflex && goal.kind==='retreat' ? this.activeLeash(op.bot) : null);
-      return this.runNavigation(leash?Goals.withLeash(goal,leash):goal,spec,{...op,...this._navigationTimingCtx(ctx)});
+      return this.runNavigation(leash?Goals.withLeash(goal,leash):goal,spec,deriveOperationContext(op,this._navigationTimingCtx(ctx)));
     });
   }
   navigateShortStep(goal: any,spec: any,ctx: Record<string, any>={}) {
     return this.operation(ctx,(op: any)=>new NavigationEngine(this._navigationHost(op)).shortStep(
-      goal,spec,{...op,...this._navigationTimingCtx(ctx)}));
+      goal,spec,deriveOperationContext(op,this._navigationTimingCtx(ctx))));
   }
   harvestToolPolicy(raw: any,bot=this.bot) {
     if (!raw) return { requireHarvestTool:false,harvestToolNames:null };
@@ -930,10 +930,10 @@ class MineflayerDriver extends EventEmitter {
       aim:readOnly?denyWrite:(p: any)=>op.wait(bot.lookAt(p,true)),
       cut:readOnly?denyWrite:(block: any,pos: any,authorize: any,ctx: any)=>{
         const policy=this.harvestToolPolicy(block,bot);
-        return this.cutBlock(block,pos,{...op,...ctx},authorize,this.verifier,policy);
+        return this.cutBlock(block,pos,deriveOperationContext(op,ctx),authorize,this.verifier,policy);
       },
       useDoor:readOnly?denyWrite:(pos: any,hit: any,ctx: any)=>{
-        const sent=dispatchInput({...op,...ctx},()=>this.useInput(bot,pos,hit));
+        const sent=dispatchInput(deriveOperationContext(op,ctx),()=>this.useInput(bot,pos,hit));
         if (sent!==false) op._mutated=true;
         return sent;
       },
@@ -1044,7 +1044,7 @@ class MineflayerDriver extends EventEmitter {
           guard();
           if (instant && bot.entity) {
             const [tyaw,tpitch]=lookAngles(bot.entity,point);
-            this.sendLookPacket?.(tyaw,tpitch,{ ...op,markFirstInput:undefined });
+            this.sendLookPacket?.(tyaw,tpitch,deriveOperationContext(op,{ markFirstInput:undefined }));
           }
         }
         guard();
@@ -1112,18 +1112,15 @@ class MineflayerDriver extends EventEmitter {
     this._cancelSmoothGaze(s);
     const wait=(promise: any)=>abortable(this.track(promise),signal);
     const timing=this._navigationTimingCtx(ctx);
-    const op={
+    const op=deriveOperationContext({
       ...timing,bot,guard,signal,softYieldSignal:ctx.softYieldSignal ?? null,wait,epoch,isReflex,reflexHazard,
       mutationRecord:ctx.mutationRecord,
       _dispatched:false,
       _mutated:false,
       _trackMutationOnly:false,
-      _onDispatched:()=>{ op._dispatched=true; },
-      markDispatched:()=>{ op._dispatched=true; },
-      markMutated:()=>{ op._mutated=true; },
       ...(reflexExitKey!=null && { reflexExitKey }),
       ...(reflexIntent!=null && { reflexIntent }),
-    };
+    });
     const tactical=s.tactical, dimension=bot.game?.dimension;
     const record=(reason: any,pos: any)=>{
       if (cap && this.session===s && this.epoch===epoch && !s.ended && s.tactical===tactical && bot.game?.dimension===dimension)

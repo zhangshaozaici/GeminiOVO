@@ -23,6 +23,7 @@ import {
   meleeTypes,
   normalize,
   point,
+  vec,
   resetAir,
   samePoint,
   sourceId,
@@ -624,11 +625,55 @@ export const botEventBridgeMethods = {
       }
       syncPatched.set(k,{ stateId,source });
     };
-    const patchWorldCell=(pos: any,stateId=undefined)=>{
+    const captureCellBeforePatch=(pos: any)=>{
+      const dim=bot.game?.dimension ?? 'overworld';
+      const existing=this.containerMemory?.get?.({ epoch:this.epoch,dimension:dim,pos });
+      if (!existing) return null;
+      let prevStateId: any=null;
+      try {
+        const si=this.worldQuery?.sectionIndex;
+        if (si && typeof si.getStateId==='function') prevStateId=si.getStateId(pos);
+      } catch {}
+      if (prevStateId==null) {
+        try { prevStateId=bot.blockAt?.(vec(pos))?.stateId ?? null; } catch {}
+      }
+      const prevDef=prevStateId!=null ? bot.registry?.blocksByStateId?.[prevStateId] : null;
+      const prevName=prevDef?.name ? normalize(prevDef.name) : null;
+      const prevProps=prevDef ? blockProperties(prevDef,prevStateId) : null;
+      return { existing, prevStateId, prevName, prevProps, dim };
+    };
+    const maybeInvalidateContainer=(pos: any,nextStateId: any,preCaptured: any)=>{
+      if (!preCaptured?.existing) return;
+      const { existing, prevName, prevProps, dim }=preCaptured;
+      const nextDef=nextStateId!=null ? bot.registry?.blocksByStateId?.[nextStateId] : null;
+      const nextName=nextDef?.name ? normalize(nextDef.name) : null;
+      const nextProps=nextDef ? blockProperties(nextDef,nextStateId) : null;
+      const knownType=typeof existing.containerType==='string'
+        ? normalize(existing.containerType.replace(/^minecraft:/,''))
+        : null;
+      let shouldInvalidate=false;
+      if (!nextName) {
+        shouldInvalidate=true;
+      } else if ((prevName && prevName!==nextName) || (knownType && knownType!==nextName && !knownType.includes(':'))) {
+        // Block replaced or broken (e.g. chest/barrel -> air or another block)
+        shouldInvalidate=true;
+      } else if (nextName==='chest' || nextName==='trapped_chest') {
+        const prevType=prevProps?.type ?? null;
+        const nextType=nextProps?.type ?? null;
+        if (prevType && nextType && prevType!==nextType) shouldInvalidate=true;
+        else if (existing.partnerPos!=null && nextType==='single') shouldInvalidate=true;
+        else if (existing.partnerPos==null && (nextType==='left' || nextType==='right')) shouldInvalidate=true;
+      }
+      if (shouldInvalidate) {
+        this.containerMemory?.invalidatePos?.({ epoch:this.epoch,dimension:dim,pos });
+      }
+    };
+    const patchWorldCell=(pos: any,stateId=undefined,preCaptured: any=null)=>{
+      const before=preCaptured ?? captureCellBeforePatch(pos);
       markWorldMutation(pos);
-      this.containerMemory?.invalidatePos?.({ epoch:this.epoch,dimension:bot.game?.dimension ?? 'overworld',pos });
       if (typeof this.worldQuery.patchPos==='function') this.worldQuery.patchPos(pos,stateId);
       else this.worldQuery.invalidatePos(pos,stateId);
+      maybeInvalidateContainer(pos,stateId,before);
     };
     const block=(pos: any,stateId: any,{ skipPatch=false }={})=>{
       if (!skipPatch) {
@@ -702,9 +747,14 @@ export const botEventBridgeMethods = {
       }
     };
     const prePatchedMultiBlocks=new WeakMap();
+    const preMultiContainerSnapshots=new WeakMap();
     on(bot._client,'multi_block_change',(pkt: any)=>{
       const c=pkt?.chunkCoordinates;
       const parsed=parseMultiBlockRecords(c,pkt?.records);
+      if (c && parsed.length>0) {
+        const captured=parsed.map((r: any)=>({ r, before:captureCellBeforePatch(r.pos) }));
+        if (pkt && typeof pkt==='object') preMultiContainerSnapshots.set(pkt,captured);
+      }
       patchMultiBlockPacket(c,parsed);
       if (pkt && typeof pkt==='object') prePatchedMultiBlocks.set(pkt,parsed);
     },{ prepend:true });
@@ -713,16 +763,20 @@ export const botEventBridgeMethods = {
       const c=pkt?.chunkCoordinates;
       const preParsed=pkt && typeof pkt==='object' ? prePatchedMultiBlocks.get(pkt) : null;
       if (preParsed) prePatchedMultiBlocks.delete(pkt);
+      const preSnapshots=pkt && typeof pkt==='object' ? preMultiContainerSnapshots.get(pkt) : null;
+      if (preSnapshots) preMultiContainerSnapshots.delete(pkt);
       const parsed=preParsed ?? parseMultiBlockRecords(c,pkt?.records);
       if (c) {
+        const snapshots=preSnapshots ?? parsed.map((r: any)=>({ r, before:captureCellBeforePatch(r.pos) }));
         if (!preParsed || parsed.length>0) patchMultiBlockPacket(c,parsed);
         const now=Date.now();
         const botPos=bot.entity?.position;
         if (botPos && parsed.some((r: any)=>distance(r.pos,botPos)<=NEAR_WORLD_MUTATION_RADIUS)) {
           s.lastNearWorldMutationAt=now;
         }
-        const dim=bot.game?.dimension ?? 'overworld';
-        for (const r of parsed) this.containerMemory?.invalidatePos?.({ epoch:this.epoch,dimension:dim,pos:r.pos });
+        for (const { r, before } of snapshots) {
+          maybeInvalidateContainer(r.pos,r.stateId,before);
+        }
       }
       for (const r of parsed) {
         if(c) s.tactical.invalidate(r.pos);
@@ -749,8 +803,15 @@ export const botEventBridgeMethods = {
       const k=key(p), sid=b?.stateId;
       const seen=syncPatched.get(k);
       if (seen && seen.source==='packet' && (seen.stateId===sid || sid===undefined)) return;
+      const before=a?.name ? {
+        existing:this.containerMemory?.get?.({ epoch:this.epoch,dimension:bot.game?.dimension ?? 'overworld',pos:p }),
+        prevStateId:a.stateId ?? null,
+        prevName:normalize(a.name),
+        prevProps:a.getProperties?.() ?? (a.stateId!=null && bot.registry?.blocksByStateId?.[a.stateId] ? blockProperties(bot.registry.blocksByStateId[a.stateId],a.stateId) : null),
+        dim:bot.game?.dimension ?? 'overworld',
+      } : null;
       noteSyncPatch(k,sid,'update');
-      patchWorldCell(p,sid);
+      patchWorldCell(p,sid,before);
     };
     const onColEvent=(corner: any,unload=false)=>{
       if(corner && Number.isFinite(corner.x) && Number.isFinite(corner.z)) {
