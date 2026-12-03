@@ -393,7 +393,8 @@ export class Locomotion {
       const sneak=climb && edge.y<p.y && (t.at(cellEdge).name==='scaffolding' || t.at(cell(p)).name==='scaffolding');
       const moving=horizontal||jump||descend||aquatic&&supported&&!atHeight||edge.motion==='drop'||climb&&edge.y<p.y;
       const waypoint=aquatic?{...aim,y:shallow??edge.y+(descend?.2:.15)}:aim;
-      if(ex.watch.sample(p,moving,waypoint)) return false;
+      const viscousEmergency=(emergency || escape) && (this.entity.isInLava || this.t.at(p).isLava || this.t.at(p).isWaterVolume);
+      if(!viscousEmergency && ex.watch.sample(p,moving,waypoint)) return false;
       if(horizontal) await ex.steer(new Vec3(aim.x-sw.leadX,sw.lookY,aim.z-sw.leadZ));
       if(revision!==ex.corrections) return false;
       ex.control('forward',horizontal);ex.control('jump',jump);

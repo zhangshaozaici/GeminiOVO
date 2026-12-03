@@ -5,6 +5,7 @@ import { ActionTxnManager } from '../action-txn.js';
 import { cell, key, offset } from './terrain.js';
 import { admitDigWithQuote, doorCells, EntityIndex, miningEstimate, naturalScaffolds, naturalWaterLanding, NavigationMovements, toolAdmits, breakable, safeClearance, shaftExit, shoreFoothold } from './movements.js';
 import { StuckWatchdog } from './stuck-watchdog.js';
+import { StallDetector } from './stall-detector.js';
 import { STOP_XZ, STOP_Y, WorldGeometry } from './work-geometry.js';
 import { computeSwimControls, Locomotion } from './locomotion.js';
 import { corridorBounds, eligibleContinuousWater, groundCorridor, jumpCorridor, sweptBodyClear, waterCorridor } from './corridor.js';
@@ -75,7 +76,7 @@ export class Executor {
   constructor(host: any,spec: any,ctx: any,edits: any) {
     Object.assign(this,{host,spec,ctx,edits,bot:host.bot,t:host.terrain});
     this.now=host.now ?? (()=>performance.now());
-    this.watch=new StuckWatchdog({now:this.now,pendingWrite:()=>this.pendingWrite,
+    this.watch=new StallDetector({now:this.now,pendingWrite:()=>this.pendingWrite,
       onStall:(ms: any)=>ctx.recordPhase?.('stall_with_move_intent_ms',ms)});
     this.corrections=0;this.motion=new Locomotion(this);
     this.tickSeq=0;this.inputsSent=0;

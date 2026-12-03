@@ -404,7 +404,7 @@ test('B10 | wall-clock watchdog, L0 controls, verified and settled survival pill
   const a=new World(); a.freeze=true;
   a.onTick=()=>{ if (a.controls.jump) a.freeze=false; };
   reached(await a.go(v(2))); const recovery=a.inputs.find(([,k,b])=>k==='jump' && b);
-  assert.ok(recovery[0]>=1500 && recovery[0]<2000); assert.deepEqual(a.writes,[]);
+  assert.ok(recovery[0]>=350 && recovery[0]<800); assert.deepEqual(a.writes,[]);
   const b=new World({length:1,width:2,material:2}); const r=await b.go(v(0,66),wild); reached(r);
   assert.equal(r.edits.placed,2); assert.equal(b.material,0); assert.equal(b.bot.entity.onGround,true); assert.equal(b.gotos,0);
   const c=new World({length:1,width:2,material:2}); c.noDebit=true;
@@ -1171,7 +1171,7 @@ test('review: ladder travel rejects a removed ladder and watches stalled descent
   const down=ladder(65), descent=new Executor(down.host,routeSpec(safe),down.ctx,{});
   down.freeze=true;
   assert.equal(await descent.motion.travel({...v(1,64),motion:'climb'},descent.stance()),false);
-  assert.equal(down.ms,1500);
+  assert.equal(down.ms,400);
 });
 
 test('review: sprint forecasting requires a version and tolerates missing modifiers',()=>{
@@ -1482,12 +1482,12 @@ test('body_timeline: actual control or aim marks the lease once; idle and vertic
       ex.watch.pause();w.freeze=true;
       const at=w.ms;
       assert.equal((await ex.motion.followGround([v(2)],ex.stance())).reason,'stuck');
-      assert.equal(w.ms-at,1500);
+      assert.equal(w.ms-at,400);
     };
     await rpc('mc.move',{to:{x:1,y:64,z:0}});
     task.resolve({state:'ok',effects:'confirmed'});await job.done;
     assert.equal(stats().lease_to_first_input_ms.calls,i+1);assert.equal(stats().lease_to_first_input_ms.avg_ms,23);
-    assert.equal(stats().stall_with_move_intent_ms.calls,i+1);assert.equal(stats().stall_with_move_intent_ms.avg_ms,1500);
+    assert.equal(stats().stall_with_move_intent_ms.calls,i+1);assert.equal(stats().stall_with_move_intent_ms.avg_ms,400);
   }
 });
 
@@ -3259,7 +3259,7 @@ test('landed off-center steps recenter before the next edge; a failed recenter d
     if (fails) assert.equal(res.diagnosis.code,'start_unsettled');
     else reached(res);
     assert.equal(w.engine.memory.edges.size,0);
-    assert.equal(recenter.mock.callCount(),1);
+    assert.equal(recenter.mock.callCount(),fails?2:1);
     assert.equal(step.mock.callCount(),fails?1:2);
     plan.mock.restore();step.mock.restore();recenter.mock.restore();
   }
@@ -3273,7 +3273,7 @@ test('recenter failure before the first edge leaves the directed exit available'
   }));
   const recenter=t.mock.method(Locomotion.prototype,'recenter',async()=>false);
   assert.equal((await w.go(v(3,65),safe)).diagnosis.code,'start_unsettled');
-  assert.equal(recenter.mock.callCount(),1);
+  assert.equal(recenter.mock.callCount(),2);
   assert.equal(w.engine.memory.edges.size,0);
 });
 

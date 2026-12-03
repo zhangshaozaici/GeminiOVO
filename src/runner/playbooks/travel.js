@@ -74,62 +74,40 @@ export async function run(params = {}, ctx = {}) {
     return proof;
   };
   const journeyFailure = (r) => fail({ ...helpers.mutationFailure(r, 'no_path'), attempts: journeyAttempts, effects: journeyEffects, edits: editsUsed, remaining: 1, snap });
-  const moveJourney = async (goal) => {
-    let r;
-    const destPt = isPoint(goal?.to) ? goal.to
-      : isPoint(goal?.near) ? goal.near
-      : isPoint(goal?.overland) ? goal.overland
-      : isPoint(goal?.level?.near) ? goal.level.near
-      : null;
+  const runGoalLeg = async (goal) => {
+    const destPt = isPoint(goal?.overland) ? goal.overland : isPoint(goal?.level?.near) ? goal.level.near : null;
     const targetY = Number.isFinite(goal?.level?.y) ? goal.level.y : null;
     let bestDist = destPt && isPoint(snap?.pos) ? helpers.dist3(snap.pos, destPt) : Infinity;
-    let bestYGap = targetY !== null && isPoint(snap?.pos) ? Math.abs(snap.pos.y - targetY) : Infinity;
-    let noProgressLegs = 0;
+    let bestY = targetY !== null && isPoint(snap?.pos) ? Math.abs(snap.pos.y - targetY) : Infinity;
+    let noProg = 0, move;
     do {
       const before = snap?.pos, used = editsUsed.broken + editsUsed.placed;
       let caps;
-      const left = deadline - Date.now();
-      if (journeyAttempts > 0 && left < 1000) return { reason: 'timeout' };
-      r = await helpers.retryOnReflexPause(async () => {
+      if (journeyAttempts > 0 && deadline - Date.now() < 1000) return { reason: 'timeout' };
+      move = await helpers.retryOnReflexPause(async () => {
         if (budget?.remainingWrite?.() === 0) return { reason: 'budget_slice' };
-        caps = remainingEdits();
-        journeyAttempts++;
-        let receipt;
-        try {
-          receipt = await mc.move({ ...goal, ...journeyOptions, range: Math.min(8, range),
-            ...helpers.moveEditCaps(caps),
-            timeoutMs: Math.max(1000, Math.min(120_000, deadline - Date.now())) });
-        } catch (error) {
-          // Older in-process adapters assume to/near and can throw before invoking movement.
-          if (!(error instanceof TypeError)) throw error;
-          return { reason: 'unsupported_goal' };
-        }
-        const proof = recordJourney(receipt);
-        if (!proof.isUnknown && (!receipt || (receipt.reached && !isPoint(receipt.pos)))) return { reason: 'unsupported_goal' };
-        return receipt;
-      });
-      const proof = helpers.classifyReceipt(r);
-      if (proof.isUnknown || proof.isReflexPause || r.reached || !(helpers.canContinueEditLeg(r, caps) ||
-        RETRYABLE_ENTITY_REASONS.has(r.reason))) return r;
-      const madeEdits = editsUsed.broken + editsUsed.placed > used;
-      const moved = before && snap?.pos ? helpers.dist3(before, snap.pos) : 0;
-      if (destPt && isPoint(snap?.pos)) {
-        const curDist = helpers.dist3(snap.pos, destPt);
-        const improvedDist = curDist < bestDist - 0.5;
-        if (improvedDist) { bestDist = curDist; noProgressLegs = 0; }
-        else if (!madeEdits) noProgressLegs++;
-        if (!(madeEdits || improvedDist || (moved >= 0.25 && noProgressLegs < 2))) return r;
-      } else if (targetY !== null && isPoint(snap?.pos)) {
-        const curGap = Math.abs(snap.pos.y - targetY);
-        const improvedY = curGap < bestYGap - 0.5;
-        if (improvedY) { bestYGap = curGap; noProgressLegs = 0; }
-        else if (!madeEdits) noProgressLegs++;
-        if (!(madeEdits || improvedY || (moved >= 0.25 && noProgressLegs < 2))) return r;
-      } else if (!(madeEdits || moved >= 0.25)) {
+        caps = remainingEdits(); journeyAttempts++;
+        let r;
+        try { r = await mc.move({ ...goal, ...journeyOptions, range: Math.min(8, range), ...helpers.moveEditCaps(caps), timeoutMs: Math.max(1000, Math.min(120_000, deadline - Date.now())) }); }
+        catch (err) { if (err instanceof TypeError) return { reason: 'unsupported_goal' }; throw err; }
+        const proof = recordJourney(r);
+        if (!proof.isUnknown && (!r || (r.reached && !isPoint(r.pos)))) return { reason: 'unsupported_goal' };
         return r;
-      }
+      });
+      const proof = helpers.classifyReceipt(move);
+      if (proof.isUnknown || proof.isReflexPause || move.reached || !(helpers.canContinueEditLeg(move, caps) || RETRYABLE_ENTITY_REASONS.has(move.reason))) break;
+      const edited = editsUsed.broken + editsUsed.placed > used, moved = before && snap?.pos ? helpers.dist3(before, snap.pos) : 0;
+      if (destPt && isPoint(snap?.pos)) {
+        const d = helpers.dist3(snap.pos, destPt);
+        if (d < bestDist - 0.5) { bestDist = d; noProg = 0; } else if (!edited) noProg++;
+        if (!(edited || d < bestDist - 0.5 || (moved >= 0.25 && noProg < 2))) break;
+      } else if (targetY !== null && isPoint(snap?.pos)) {
+        const g = Math.abs(snap.pos.y - targetY);
+        if (g < bestY - 0.5) { bestY = g; noProg = 0; } else if (!edited) noProg++;
+        if (!(edited || g < bestY - 0.5 || (moved >= 0.25 && noProg < 2))) break;
+      } else if (!(edited || moved >= 0.25)) break;
     } while (Date.now() + 1000 <= deadline);
-    return r;
+    return move;
   };
 
   if (['surface', 'level', 'overland'].includes(intent)) {
@@ -140,10 +118,9 @@ export async function run(params = {}, ctx = {}) {
     if (goal[intent] == null) return fail({ reason: 'bad_target', snap });
     const spec = goal[intent];
     if (typeof spec === 'object' && intent !== 'surface') goal[intent] = { ...spec, range: spec.range ?? Math.min(8, range) };
-    let move = await moveJourney(goal);
+    let move = await runGoalLeg(goal);
     const around = intent === 'level' ? spec.near : intent === 'overland' ? spec : null;
     if (move.reason === 'unsupported_goal' && intent === 'level' && isPoint(snap?.pos)) {
-      // A coordinate adapter can still prove the requested level, but not open sky.
       const to = { x: around?.x ?? snap.pos.x, y: spec.y, z: around?.z ?? snap.pos.z };
       move = await helpers.moveSegmented(to, { ...journeyOptions, ...remainingEdits(), segmentDist, snap, to, range: .1,
         timeoutMs: Math.max(1000, deadline - Date.now()) });
@@ -503,10 +480,10 @@ export async function run(params = {}, ctx = {}) {
   const retreat = intent === 'retreat_home';
   if (retreat && snap?.pos && target.y >= 48 && target.y - snap.pos.y > 24 &&
       (!snap.dimension || helpers.stripNs(snap.dimension) === 'overworld')) {
-    const surface = await moveJourney({ surface: true });
+    const surface = await runGoalLeg({ surface: true });
     if (surface.reason !== 'unsupported_goal' && (helpers.classifyReceipt(surface).isUnknown || !surface.reached)) return journeyFailure(surface);
     if (surface.reached && horizontal(snap.pos, target) > (segmentDist ?? 48)) {
-      const overland = await moveJourney({ overland: { x: target.x, z: target.z, range: 8 } });
+      const overland = await runGoalLeg({ overland: { x: target.x, z: target.z, range: 8 } });
       if (overland.reason !== 'unsupported_goal' && (helpers.classifyReceipt(overland).isUnknown || !overland.reached)) return journeyFailure(overland);
     }
   }

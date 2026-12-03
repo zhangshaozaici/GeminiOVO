@@ -184,9 +184,11 @@ function reachFace(targets: any,mode: any,terrain: any,opts: Record<string, any>
     }
     return true;
   };
-  const preScreened = targets.length > 1 && mode === 'dig' && opts.preScreen !== false && terrain && typeof terrain.surfaceAt === 'function'
-    ? preScreenWorkStances(targets, mode, terrain, opts)
-    : null;
+  const preScreened = opts.preScreened instanceof Map
+    ? opts.preScreened
+    : targets.length > 1 && mode === 'dig' && opts.preScreen !== false && terrain && typeof terrain.surfaceAt === 'function'
+      ? preScreenWorkStances(targets, mode, terrain, opts)
+      : null;
   function* matchSteps(p: any,t=terrain) {
     if (!possible(p,t)) return;
     if (preScreened && preScreened.size > 0 && t === terrain && t.surfaceAt(p) === p.y && !t.at(p).isWater && !preScreened.has(key(p))) {
@@ -261,13 +263,33 @@ function reachFace(targets: any,mode: any,terrain: any,opts: Record<string, any>
     }
     return anchors;
   };
+  // Precompute static face occlusion once per target so lowerBound stays strictly O(1).
+  const targetOccluded = targets.map((ref: any) => {
+    if (mode !== 'dig' || !terrain || typeof terrain.at !== 'function') return false;
+    const g = new WorldGeometry(terrain);
+    const surfs = [...g.surfaces(mode, ref, opts)];
+    if (!surfs.length) return true;
+    return surfs.every(({ n }: any) => hasCollisionOcclusion(terrain, ref, { x: n[0], y: n[1], z: n[2] }));
+  });
   // Distance from the feasible eye envelope to the nearest target AABB minus
   // maxReach gives an exact admissible lower bound without a dead zone.
   const eyeBoxDistance=(p: any,box: any)=>{
     const x=p.x+.5, z=p.z+.5, yLo=p.y+eyeHeight, yHi=yLo+jumpLift;
     return Math.hypot(gap(x,box[0],box[3]),Math.max(box[1]-yHi,yLo-box[4],0),gap(z,box[2],box[5]));
   };
-  const lowerBound=(p: any)=>Math.max(0,Math.min(...targetBoxes.map((box: any)=>eyeBoxDistance(p,box)))-maxReach);
+  const OCCLUDED_WALL_LOWER_BOUND = 1.2;
+  const lowerBound=(p: any)=>{
+    let bestLb = Infinity;
+    let bestIdx = 0;
+    for (let i = 0; i < targetBoxes.length; i++) {
+      const d = Math.max(0, eyeBoxDistance(p, targetBoxes[i]) - maxReach);
+      if (d < bestLb) { bestLb = d; bestIdx = i; }
+    }
+    if (bestLb <= 0 && targetOccluded[bestIdx] && !(p.changes?.size > 0)) {
+      return OCCLUDED_WALL_LOWER_BOUND;
+    }
+    return bestLb;
+  };
   const workCells=mode==='place'?targets.flatMap((p: any)=>placementCells(p,opts)??[p]):targets;
   const excludedKeys=new Set(workCells.map((p: any)=>key(cell(p))));
   const editExcluded=(p: any)=>Boolean(p && excludedKeys.has(key(cell(p))));
@@ -277,13 +299,16 @@ function reachFace(targets: any,mode: any,terrain: any,opts: Record<string, any>
     if (list.length) return list.some((a: any)=>a.minStandY>from.y);
     return targetBoxes.some((box: any)=>box[1]-eyeHeight-jumpLift-planReach>from.y);
   };
+  const wantLowerFor=(from: any)=>{
+    return targetBoxes.some((box: any)=>box[4] < from.y - 0.5);
+  };
   const matches=(livePose: any,view=terrain)=>{
     const lp=normalizeLivePose(livePose);
     return Boolean(lp && liveIds(lp.entity,cell(lp.pos),view??terrain).length>0);
   };
   return withLeash({kind:'face',targets,coverage,baseCoverage:coverage,goalIds,liveIds,matchSteps,maxCoverage:targets.length,
     ...(opts.selection && {selection:opts.selection}),
-    faceAnchors,anchors,wantHigherFor,upperBound:(t: any)=>faceCeiling(faceAnchors(t)),
+    faceAnchors,anchors,wantHigherFor,wantLowerFor,upperBound:(t: any)=>faceCeiling(faceAnchors(t)),
     isEnd:(p: any)=>coverage(p)>0, atPose:(entity: any,p: any)=>liveIds(entity,p).length>0, matches,
     editExcluded, ...(opts.forbidsEdit && {forbidsEdit:opts.forbidsEdit}),
     heuristic:lowerBound,lowerBound,
@@ -515,13 +540,28 @@ function worldTop(t: any) {
 }
 
 const skyPasses=(b: any)=>b.loaded && !b.fenced && !b.isWater && !b.isHazard && !b.shapes.length;
-function openSky(p: any,t: any) {
-  const top=worldTop(t);
-  const head=Math.floor(p.y+1.62);
-  // Skylight levels also propagate sideways into caves. Only a loaded,
-  // uninterrupted column to the build limit proves an exterior landing.
-  // That proof also covers skyClearance: above the limit nothing can occlude it.
-  for (let y=head;y<top;y++) if (!skyPasses(t.at({...p,y}))) return false;
+function columnTopSolidY(x: number, z: number, t: any, cache?: Map<string, number>) {
+  const k = `${x},${z}`;
+  if (cache?.has(k)) return cache.get(k)!;
+  const top = worldTop(t);
+  let highest = -Infinity;
+  // Scan downward from top until the first non-sky block (or unloaded/fenced boundary).
+  for (let y = top - 1; y >= -64; y--) {
+    const b = t.at({ x, y, z });
+    if (!b.loaded || b.fenced) { highest = top; break; }
+    if (!skyPasses(b)) { highest = y; break; }
+  }
+  cache?.set(k, highest);
+  return highest;
+}
+function openSky(p: any, t: any, cache?: Map<string, number>) {
+  const head = Math.floor(p.y + 1.62);
+  if (cache) {
+    const highest = columnTopSolidY(Math.floor(p.x), Math.floor(p.z), t, cache);
+    return highest < head;
+  }
+  const top = worldTop(t);
+  for (let y = head; y < top; y++) if (!skyPasses(t.at({ ...p, y }))) return false;
   return true;
 }
 
@@ -530,6 +570,7 @@ function journeyGoal(kind: any,spec: any) {
   const near=kind==='level'?spec.near:kind==='overland'?spec:null;
   const overland=kind==='overland', surface=kind==='surface';
   const minY=spec.minY??56;
+  const skyCache = new Map<string, number>();
   const horizontal=(p: any)=>near?Math.max(0,Math.hypot(p.x-near.x,p.z-near.z)-range):0;
   const yGap=(p: any)=>Number.isFinite(y)?Math.max(0,Math.abs(p.y-y)-.1):0;
   const distanceTo=(p: any)=>Math.hypot(horizontal(p),surface&&spec.minY!==undefined?Math.max(0,minY-p.y):yGap(p));
@@ -540,17 +581,19 @@ function journeyGoal(kind: any,spec: any) {
     z:Math.max(p.z+.001,Math.min(p.z+.999,near.z))}));
   const matches=(p: any,t: any,feet: any)=>horizontalMatch(feet) && yGap(p)<=1e-6 && dryStance(p,t) &&
     (!surface || spec.minY===undefined || p.y>=minY) &&
-    (!(surface || overland) || openSky(p,t));
+    (!(surface || overland) || openSky(p,t,skyCache));
   const guideY=(p: any,t: any)=>{
-    if (!surface) return y;
-    // The default elevation guides ascent but does not disqualify an actual
-    // low exterior. An explicit minY is a hard constraint.
-    const head=Math.floor(p.y+1.62);
-    for (let at=worldTop(t)-1;at>=head;at--) {
-      const b=t.at({...p,y:at});
-      if (!b.loaded || b.fenced) break;
-      if (!skyPasses(b)) return Math.max(minY,at+1);
+    if (overland && !Number.isFinite(y) && near && t && typeof t.at === 'function') {
+      const highest = columnTopSolidY(Math.floor(near.x), Math.floor(near.z), t, skyCache);
+      if (Number.isFinite(highest) && highest > -64 && highest < worldTop(t)) return highest + 1;
+      const hereHigh = columnTopSolidY(Math.floor(p.x), Math.floor(p.z), t, skyCache);
+      if (Number.isFinite(hereHigh) && hereHigh > -64 && hereHigh < worldTop(t)) return Math.max(minY, hereHigh + 1);
+      return p.y;
     }
+    if (!surface) return y;
+    const head=Math.floor(p.y+1.62);
+    const highest = columnTopSolidY(Math.floor(p.x), Math.floor(p.z), t, skyCache);
+    if (highest >= head && highest < worldTop(t)) return Math.max(minY, highest + 1);
     return Math.max(minY,p.y);
   };
   return {kind,journeySpec:spec,lowerBound,heuristic:lowerBound,distanceTo,guideY,
@@ -596,11 +639,23 @@ export class GoalSet {
 
 function compileSet(value: any,terrain: any) {
   const set=value instanceof GoalSet?value:new GoalSet(value);
+  // Batch preScreenWorkStances once across all face targets before building per-target goals.
+  let batchPreScreened: any = null;
+  if (set.kind === 'face' && set.targets.length > 1 && (set.constraints?.mode ?? 'dig') === 'dig' &&
+      set.constraints?.preScreen !== false && terrain && typeof terrain.surfaceAt === 'function') {
+    const allRefs = set.targets
+      .map(({ ref }: any) => {
+        const v = typeof ref === 'function' ? ref() : ref;
+        return entityPosition(v) ?? v;
+      })
+      .filter(Boolean);
+    batchPreScreened = preScreenWorkStances(allRefs, 'dig', terrain, set.constraints);
+  }
   const entries=set.targets.map(({id,ref,geometry={}}: any)=>{
     const opts={...set.constraints,...geometry}, at=typeof ref==='function'?ref:()=>ref;
     const pos=(e: any)=>entityPosition(e)??e;
     let goal;
-    if (set.kind==='face') goal=reachFace([pos(at())],opts.mode??'dig',terrain,{...opts,ids:[id]});
+    if (set.kind==='face') goal=reachFace([pos(at())],opts.mode??'dig',terrain,{...opts,ids:[id],...(batchPreScreened && { preScreened: batchPreScreened })});
     else if (set.kind==='engage') goal=entityBand(at,terrain,opts);
     else if (set.kind==='retreat') goal=retreatFrom(at,opts.distance??opts.radius??8,opts);
     else if (set.kind==='pickup') goal=withLeash(trackedPickup(at,opts),opts.leash);
@@ -638,6 +693,7 @@ function compileSet(value: any,terrain: any) {
       matches:(livePose: any,t=terrain)=>list.some(({goal:g}: any)=>g.matches?g.matches(livePose,t):false),
       anchors:(view=terrain)=>list.flatMap(({goal:g}: any)=>g.anchors?g.anchors(view):[]),
       wantHigherFor:(from: any,view=terrain)=>list.some(({goal:g}: any)=>g.wantHigherFor?.(from,view)),
+      wantLowerFor:(from: any,view=terrain)=>list.some(({goal:g}: any)=>g.wantLowerFor?.(from,view)),
       editExcluded:(p: any)=>list.some(({goal:g}: any)=>g.editExcluded?.(p)),
       directTargets:()=>list.map(({goal:g}: any)=>g.directTarget?.()).filter(Boolean),
       valid:()=>list.some(({goal:g}: any)=>!g.valid || g.valid()),

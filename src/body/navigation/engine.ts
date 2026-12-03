@@ -11,6 +11,7 @@ import { TripPlanner } from './planner.js';
 import { scaffoldSupply } from './bridging.js';
 import { isStableWaterExit } from './locomotion.js';
 import { MOVE_TIMEOUT_CONFIRM_GRACE_MS, resolvePendingWriteGraceMs } from './step-actions.js';
+import { canAdvancePrefix, isAllowedPrefixEditWitness } from './prefix-policy.js';
 
 const edgeHasEdit=(e: any)=>Boolean(edit(e) || e?.bridge || e?.foothold);
 const isPrefix=(plan: any)=>plan?.kind==='prefix' && plan.path?.length && !plan.path.some(edgeHasEdit);
@@ -22,7 +23,7 @@ function edgeCorridorBounds(from: any,to: any) {
     Math.max(from.x,to.x)+1, Math.floor(Math.max(from.y,to.y))+3, Math.max(from.z,to.z)+1,
   ];
 }
-const transient=new Set(['stuck','changed','blocked_entity','no_pose','correction','hazard_transition']);
+const transient=new Set(['stuck','changed','blocked_entity','no_pose','correction','hazard_transition','recenter_failed']);
 const retryByReason: Record<string, string>={needs_tool:'inventory_change',missing_scaffold:'inventory_change',unloaded:'chunk_load',
   changed:'world_change',unsafe_edit:'world_change',zone_denied:'authorization_change',no_stance:'world_change',
   no_path:'world_change',no_pose:'pose_change',correction:'pose_change',blocked_entity:'entity_move',
@@ -181,7 +182,9 @@ export class NavigationEngine {
     const deadline=new AbortController();
     const signal=ctx.signal?AbortSignal.any([ctx.signal,deadline.signal]):deadline.signal;
     let ex: any=null;
-    const expired=()=>ex?.pendingWrite ? now()>=end+MOVE_TIMEOUT_CONFIRM_GRACE_MS : (deadline.signal.aborted || now()>=end);
+    const expired=()=>ex?.pendingWrite
+      ? resolvePendingWriteGraceMs(ex,now(),MOVE_TIMEOUT_CONFIRM_GRACE_MS)<=0
+      : (deadline.signal.aborted || now()>=end);
     const guard=(deadlineReason='move_timeout')=>{
       if (ctx.signal?.aborted || (ctx.softYieldSignal?.aborted && !ex?.pendingWrite) ||
           epoch!==body.epoch || host.dimension()!==dimension ||
@@ -453,15 +456,10 @@ export class NavigationEngine {
         ? groundCorridor(terrain,poseFeet,stanceCenter(edge))
         : Boolean(jumpCorridor(terrain,st,edge) && groundCorridor(terrain,poseFeet,stanceCenter(st)));
     };
-    const canAdvance=(p: any)=>{
-      const tail=p?.path?.at(-1);
-      const witness=p?.progressWitness;
-      return Boolean(tail && witness && !p.path.some((e: any)=>triedExit(e.from,e,p.goalKey)) &&
-        (!p.path.some(edgeHasEdit) || witness.kind==='witnessed_cut' || (p.safePlacePrefix===true && witness.kind==='witnessed_place')) &&
-        (!witness.to || !triedExit(tail,witness.to,p.goalKey)));
-    };
+    const canAdvance=(p: any)=>canAdvancePrefix(p,triedExit,edgeHasEdit);
     const startSuffix=()=>{
-      if (probe || ctx.shortStep || ex.pendingWrite || ex.bridgeBrake || !isPrefix(plan)) return;
+      // Edit-leg background suffix planning stays disabled to avoid double-spending edit budgets on unconfirmed terrain.
+      if (probe || ctx.shortStep || ex.pendingWrite || ex.bridgeBrake || !isPrefix(plan) || plan.path?.some(edgeHasEdit)) return;
       const tail=plan.path.at(-1), anchor: Record<string, any>=position(tail), anchorMedium=tail.medium??'ground';
       if (!['ground','water'].includes(anchorMedium)) return;
       anchor.medium=anchorMedium;
@@ -498,8 +496,7 @@ export class NavigationEngine {
           checkPlan();
           if (!permittedEdge(edge,terrain)) return reject('changed',edge,from);
           if (!commitmentChecked && edgeHasEdit(edge)) {
-            const allowedPrefixEdit=plan.progressWitness?.kind==='witnessed_cut' ||
-              (plan.safePlacePrefix===true && plan.progressWitness?.kind==='witnessed_place');
+            const allowedPrefixEdit=isAllowedPrefixEditWitness(plan);
             if (plan.invRevision!==invRevision || plan.kind!=='goal' && !allowedPrefixEdit)
               return reject('changed',edge,from);
             const commitment=new Map();
@@ -570,7 +567,7 @@ export class NavigationEngine {
         if (st.recenter && goal.kind!=='retreat' &&
             !(nextEdge ? canEnterEdgeDirectly(st,nextEdge) : plan.kind==='prefix' || stoppedAtLivePose(st))) {
           if (!await ex.motion.recenter(st) || flatArea && !flatArea(ex.pose()))
-            return reject('no_stance',landed,st);
+            return reject(flatArea ? 'no_stance' : 'recenter_failed',landed,st);
         }
         frontier=observed=ex.pose();
       }
@@ -601,7 +598,7 @@ export class NavigationEngine {
         if (probe) return result(false,null,ex.motion.findHazardExit(hazard)?'route_available':'no_escape');
         return await ex.motion.escape(hazard) ? result(true) : result(false,'hazard');
       }
-      let directTried=false,prevRoundSig=null,scaffoldSyncTried=false;
+      let directTried=false,prevRoundSig=null,scaffoldSyncTried=false,recenterFails=0;
       const oscillation=new GlobalOscillationWatchdog({maxStagnantRounds:4});
       const directArrived=(!flatArea && (goal.selection!=='max_coverage' || goal.maxCoverage===1))
         ? (st: any)=>Boolean(st && stoppedAtLivePose(st) && (!goal.prefersCover?.() || goal.isOccluded?.(st,terrain)) && live(st).length)
@@ -706,6 +703,11 @@ export class NavigationEngine {
         if (firstEdge && stance.recenter && goal.kind!=='retreat' && !canEnterEdgeDirectly(stance,firstEdge)) {
           if (ex.snapshotChanged(plan)) { plan=null;continue; }
           if (!await ex.motion.recenter(stance) || flatArea && !flatArea(ex.pose())) {
+            if (!flatArea && recenterFails < 1) {
+              recenterFails++;
+              await ex.recover(stance, firstEdge).catch(() => {});
+              prevRoundSig=null;plan=null;continue;
+            }
             return result(false,'no_stance','start_unsettled');
           }
         }
@@ -716,6 +718,14 @@ export class NavigationEngine {
           await cancelBackground();
           lastReason=failed.reason;
           if (failed.reason==='no_stance') return result(false,'no_stance','start_unsettled');
+          if (failed.reason==='recenter_failed') {
+            if (recenterFails < 2) {
+              recenterFails++;
+              await ex.recover(failed.from ?? stance, failed.edge).catch(() => {});
+              prevRoundSig=null;plan=null;continue;
+            }
+            return result(false,'no_stance','start_unsettled');
+          }
           if (failed.edge.bridge && ex.bridgeBrake || !transient.has(failed.reason)) return result(false,failed.reason);
           if (!recovered && failed.reason==='stuck' && failed.from && !failed.edge.parkour && !flatArea && !goal.allowsEdge) {
             recovered=true;
