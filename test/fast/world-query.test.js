@@ -190,7 +190,9 @@ test('radius 48 sparse, dense, negative-coord, multi-block, and exposedOnly matc
     radius: 48,
     limit: 64,
   });
-  assert.deepEqual(actualSparse, expectedSparse);
+  const stripExposure = (list) => list.map(({ exposure: _e, ...rest }) => rest);
+  assert.deepEqual(stripExposure(actualSparse), expectedSparse);
+  assert.ok(actualSparse.every((m) => m.exposure === 'open_air' || m.exposure === 'open_water' || m.exposure === 'buried'));
   assert.equal(actualSparse.length, sparseTargets.length);
 
   // 2. Dense exposedOnly=false equivalence (radius 48, limit 150).
@@ -208,7 +210,7 @@ test('radius 48 sparse, dense, negative-coord, multi-block, and exposedOnly matc
     limit: 150,
     exposedOnly: false,
   });
-  assert.deepEqual(actualDense, expectedDense);
+  assert.deepEqual(stripExposure(actualDense), expectedDense);
 
   // 3. Dense exposedOnly=true equivalence (radius 24, limit 64) + at-most-once exposure check.
   const seenExposureChecks = new Map();
@@ -239,7 +241,7 @@ test('radius 48 sparse, dense, negative-coord, multi-block, and exposedOnly matc
     limit: 64,
     exposedOnly: true,
   });
-  assert.deepEqual(actualExposed, expectedExposed);
+  assert.deepEqual(stripExposure(actualExposed), expectedExposed);
   for (const [k, count] of seenExposureChecks) {
     assert.equal(count, 1, `Expected exposure check at most once for ${k}, got ${count}`);
   }
@@ -1688,7 +1690,7 @@ test('W2A-1: WorldQuery expanded #tags (#ores/#logs/#stations/#beds), isCellUnce
   assert.equal(Array.isArray(ores), true);
   assert.equal(Object.keys(ores).includes('coverage'), false);
   assert.ok(ores.coverage && ores.coverage.sectionsLoaded > 0 && ores.coverage.ratio <= 1);
-  assert.deepEqual(ores, [{ block: 'ancient_debris', pos: { x: 1, y: 64, z: 1 }, distance: ores[0].distance }]);
+  assert.deepEqual(ores, [{ block: 'ancient_debris', pos: { x: 1, y: 64, z: 1 }, distance: ores[0].distance, exposure: 'open_air' }]);
 
   const logs = await wq.findBlocks({ origin: { x: 0.5, y: 64, z: 0.5 }, name: '#logs', radius: 12 });
   assert.deepEqual(logs.map((m) => m.block).sort(), ['bamboo_block', 'oak_wood', 'stripped_crimson_hyphae']);

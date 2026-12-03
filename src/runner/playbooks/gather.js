@@ -273,6 +273,7 @@ export async function run(params = {}, ctx = {}) {
     return fresh && !h.classifyReceipt(receipt).isPartial && receipt.status !== 'partial' &&
       receipt.dispatch !== 'sent' && !receipt.broken && !receipt.killed && !receipt.edits?.broken && !receipt.edits?.placed && ++pauses <= 3;
   };
+  const standingStepFails = new Map();
   const move = async (args) => {
     const mv = await mc.move(args);
     const proof = record(mv);
@@ -283,7 +284,7 @@ export async function run(params = {}, ctx = {}) {
       broken += cuts;
       placed += supports;
       if (tool) tool.left -= cuts;
-      if (cuts) { progress(); pendingDrops = true; }
+      if (cuts) { pendingDrops = true; }
       save();
       if (!proof.isReflexPause) await refresh();
     }
@@ -397,29 +398,44 @@ export async function run(params = {}, ctx = {}) {
   const find = async (deficits, open) => {
     const query = !quotas || explicitBlocks ? spec.blockNames :
       [...new Set(names.filter((item) => deficits[item] > 0).flatMap((item) => targetBlocks[item]))];
-    const found = [];
-    for (let i = 0; i < query.length; i += 16) {
-      const entries = await mc.find({ kind: 'blocks', ...(flora && query.length === 1 ? { name: query[0] } : { names: query.slice(i, i + 16) }),
-        radius, limit: 64, cluster: false, ...(open && { exposedOnly: 'open_face' }), ...(params.anchor && { origin: params.anchor }),
-        ...(params.yMin != null && { yMin: params.yMin }), ...(params.yMax != null && { yMax: params.yMax }),
-      });
-      found.push(...(Array.isArray(entries) ? entries : entries?.matches ?? []));
+    const runFind = async (rad, originOverride, exposedFlag) => {
+      const acc = [];
+      for (let i = 0; i < query.length; i += 16) {
+        const entries = await mc.find({ kind: 'blocks', ...(flora && query.length === 1 ? { name: query[0] } : { names: query.slice(i, i + 16) }),
+          radius: rad, limit: 64, cluster: false, ...(exposedFlag && { exposedOnly: 'open_face' }), ...(originOverride && { origin: originOverride }),
+          ...(params.yMin != null && { yMin: params.yMin }), ...(params.yMax != null && { yMax: params.yMax }),
+        });
+        acc.push(...(Array.isArray(entries) ? entries : entries?.matches ?? []));
+      }
+      return acc;
+    };
+    const found = await runFind(radius, params.anchor, open);
+    // Tier 0 fallback when explicit anchor is far from live snap.pos: scan radius <= 6 around feet.
+    if (!flora && params.anchor && finitePos(snap?.pos) && h.dist3(snap.pos, params.anchor) > 6) {
+      found.push(...(await runFind(Math.min(6, radius), snap.pos, open)));
     }
     const unique = new Map();
     for (const entry of found) {
       const point = entry.pos ?? entry.samplePos;
       if (!finitePos(point) || !entry.block || !useful(entry.block, deficits)) continue;
       const pos = h.floorPos(point), key = h.keyOf(pos);
-      if (!failed.has(key) && !handled.has(key)) unique.set(key, { pos, key, block: entry.block, tier: tierFor(entry.block) });
+      if (!failed.has(key) && !handled.has(key)) {
+        unique.set(key, { pos, key, block: entry.block, tier: tierFor(entry.block), exposure: entry.exposure ?? null });
+      }
     }
     const entries = [...unique.values()];
     if (flora) return entries;
     const visible = new Set((ctx.tactical?.targets ?? []).filter((entry) => entry.state === 'visible').map((entry) => h.keyOf(entry.pos)));
     return entries.map((entry) => {
+      const dist = h.dist3(snap.pos, entry.pos);
       const near = entries.filter((other) => other.block === entry.block && h.dist3(other.pos, entry.pos) <= 2).length;
       const yieldNear = quotas ? names.reduce((n, item) => n + (yields(entry.block, item) ? Math.min(deficits[item], near) : 0), 0) : near;
-      const cost = h.dist3(snap.pos, entry.pos) + Math.abs((params.workY ?? snap.pos.y) - entry.pos.y) * 0.4;
-      return { ...entry, score: Math.min(8, yieldNear) / (1 + cost + (visible.has(entry.key) ? 0 : 1)) };
+      const refY = workY ?? snap.pos.y;
+      const cost = dist + Math.abs(refY - entry.pos.y) * 0.4;
+      const exposurePenalty = entry.exposure === 'open_water' ? 8 : entry.exposure === 'buried' ? 1.5 : 0;
+      // Tier 0 priority: close dry ores (<= 6m) strictly outrank distant 13-40m clusters.
+      const tier0Boost = dist <= 6 && entry.exposure !== 'open_water' ? 6 : 1;
+      return { ...entry, score: (Math.min(8, yieldNear) * tier0Boost) / (1 + cost + exposurePenalty + (visible.has(entry.key) ? 0 : 1)) };
     }).sort((a, b) => b.score - a.score);
   };
   const wilderness = async (goal) => {
@@ -672,7 +688,7 @@ export async function run(params = {}, ctx = {}) {
     if (remaining() === 0) return finish();
     if (closer()) progress();
     const covered = coverage(mv, targets);
-    const clusterFailReasons = new Set(['insufficient_air', 'no_path', 'confirm_timeout', 'hazard_or_unreachable_cell', 'search_budget']);
+    const clusterFailReasons = new Set(['insufficient_air', 'no_path', 'no_stance', 'confirm_timeout', 'search_budget']);
     if (!covered.size || (!finitePos(mv?.pos) && !(await refreshPose()))) {
       if (!mv?.reached && (closer() || mv?.edits?.broken > 0)) continue;
       const toBlacklist = (mv?.reached || clusterFailReasons.has(mv?.reason)) ? targets : [focus.pos];
@@ -686,6 +702,7 @@ export async function run(params = {}, ctx = {}) {
       if (await resume(lit)) continue;
       return finish('paused_by_reflex');
     }
+    const PEEL_ROCK = new Set(['stone', 'deepslate', 'tuff', 'andesite', 'granite', 'diorite', 'cobblestone', 'cobbled_deepslate', 'dirt', 'netherrack', 'calcite']);
     for (const entry of batch) {
       const { pos, block, key, tier } = entry;
       if (!covered.has(key) || !useful(block, gap())) continue;
@@ -693,29 +710,75 @@ export async function run(params = {}, ctx = {}) {
       if (broken >= maxBreak || budget?.nearLimit?.(2, 4) || !(await hasRoom())) break;
       const stance = snap.pos;
       if (standingOn(pos)) {
-        // A valid ray can point at our support. Ask the body for a safe step off it.
-        const step = await safeMove({ awayFrom: { x: pos.x + 0.5, y: snap.pos.y, z: pos.z + 0.5 }, distance: 1 });
+        // Step off standing support by integer distance 2 (>= 1.25 Chebyshev); fail cleanly if blocked or unverified.
+        const step = await safeMove({ awayFrom: { x: pos.x + 0.5, y: snap.pos.y, z: pos.z + 0.5 }, distance: 2 });
         if (effects === 'unknown') return finish('unconfirmed_effect');
         if (h.classifyReceipt(step).isReflexPause) {
           if (await resume(step)) continue gather;
           return finish('paused_by_reflex');
         }
-        if ((!finitePos(step?.pos) && !(await refreshPose())) || standingOn(pos)) {
+        const poseValid = finitePos(step?.pos) || (await refreshPose());
+        if (!poseValid || (standingOn(pos) && !step?.reached)) {
           if (markFailed([pos], step?.reason ?? 'no_stance')) break gather;
+          break;
+        }
+        if (standingOn(pos)) {
+          const tries = (standingStepFails.get(key) ?? 0) + 1;
+          standingStepFails.set(key, tries);
+          if (tries >= 2 && markFailed([pos], step?.reason ?? 'no_stance')) break gather;
           break;
         }
       }
       let result = await dig(entry, { open });
       const proof = h.classifyReceipt(result);
-      if (proof.isNotSent && !proof.isUnknown && !proof.isReflexPause && ['unstable_dig_stance', 'out_of_reach'].includes(result.reason)) {
-        const from = snap.pos;
+      if (proof.isNotSent && !proof.isUnknown && !proof.isReflexPause && ['no_approach_stance', 'out_of_reach'].includes(result.reason)) {
+        const fromPos = snap.pos;
         const settled = await safeMove({ work: { op: 'dig', targets: [pos] } });
         if (effects === 'unknown') return finish('unconfirmed_effect');
         if (h.classifyReceipt(settled).isReflexPause) {
           if (await resume(settled)) continue gather;
           return finish('paused_by_reflex');
         }
-        if (coverage(settled, [pos]).size && h.dist3(from, snap.pos) > 0.05 && !standingOn(pos)) result = await dig(entry, { open });
+        if (coverage(settled, [pos]).size && h.dist3(fromPos, snap.pos) > 0.05 && !standingOn(pos)) result = await dig(entry, { open });
+      } else if (
+        proof.isNotSent && !proof.isUnknown && !proof.isReflexPause &&
+        result.reason === 'occluded' && params.route !== 'safe' && broken < maxBreak
+      ) {
+        // Wire mining-helpers findPeelChain to safely peel 1-2 rock blocks occluding an adjacent ore.
+        const peelBox = [];
+        const base = h.floorPos(snap.pos);
+        const minX = Math.min(base.x, pos.x) - 1, maxX = Math.max(base.x, pos.x) + 1;
+        const minY = Math.max(-64, Math.min(base.y, pos.y) - 1), maxY = Math.min(319, Math.max(base.y, pos.y) + 2);
+        const minZ = Math.min(base.z, pos.z) - 1, maxZ = Math.max(base.z, pos.z) + 1;
+        for (let x = minX; x <= maxX; x++) for (let y = minY; y <= maxY; y++) for (let z = minZ; z <= maxZ; z++) peelBox.push({ x, y, z });
+        const liveMap = await h.readBlocks(peelBox).catch(() => new Map());
+        const grid = {
+          inBounds: (x, y, z) => liveMap.get(h.cellKey(x, y, z))?.state === 'known',
+          at: (x, y, z) => liveMap.get(h.cellKey(x, y, z))?.block,
+        };
+        const reachAir = typeof h.findReachableAir === 'function' ? h.findReachableAir(grid, snap.pos) : null;
+        const chain = reachAir && typeof h.findPeelChain === 'function'
+          ? h.findPeelChain(grid, snap.pos, reachAir, pos.x, pos.y, pos.z, {})
+          : (result.occluderPos ? [result.occluderPos] : null);
+        let peeled = false;
+        if (Array.isArray(chain) && chain.length > 0 && chain.length <= 2) {
+          for (const occ of chain) {
+            const occBlk = grid.at(occ.x, occ.y, occ.z);
+            if (!PEEL_ROCK.has(occBlk) || broken >= maxBreak) break;
+            const pr = await dig({ pos: occ, block: occBlk, tier: tierFor(occBlk) }, { open: false });
+            if (effects === 'unknown') return finish('unconfirmed_effect');
+            if (h.classifyReceipt(pr).isReflexPause) {
+              if (await resume(pr)) continue gather;
+              return finish('paused_by_reflex');
+            }
+            if (pr?.broken) peeled = true;
+            else break;
+          }
+          if (peeled) {
+            progress();
+            result = await dig(entry, { open });
+          }
+        }
       }
       if (effects === 'unknown') return finish('unconfirmed_effect');
       if (result?.toolTier || result?.reason === 'needs_tool') return toolFailure(result.reason, result.toolTier ?? tier);
@@ -724,7 +787,9 @@ export async function run(params = {}, ctx = {}) {
         return finish('paused_by_reflex');
       }
       if (result?.broken) {
+        const beforeRem = remaining();
         await refresh();
+        if (remaining() < beforeRem) progress();
         if (remaining() === 0) return finish();
       } else if (STALE_DIG_REASONS.has(result?.reason)) {
         handled.add(key);
@@ -740,6 +805,6 @@ export async function run(params = {}, ctx = {}) {
   if (collectDrops && remaining() > 0 && (lastReason === 'search_budget' || lastReason === 'no_stance')) {
     pendingDrops = true;
   }
-  const fatal = await sweep(snap.pos, (lastReason === 'search_budget' || lastReason === 'no_stance') ? 6 : undefined);
+  const fatal = await sweep(snap.pos);
   return finish(fatal ?? (remaining() > 0 ? lastReason ?? 'no_targets_found' : null));
 }

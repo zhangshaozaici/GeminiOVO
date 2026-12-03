@@ -7,7 +7,7 @@ import { cachedScanColumns } from '../scan-around.js';
 import { isEyeSubmerged } from './work-quote.js';
 
 const SIDES=[[1,0],[-1,0],[0,1],[0,-1]];
-const RADIUS=3;
+const RADIUS=4;
 const isTarget=(name: any)=>name?.endsWith('_ore') || name==='ancient_debris';
 const isFire=(b: any)=>['fire','soul_fire','campfire','soul_campfire','magma_block'].includes(b.name);
 const open=(b: any)=>b.loaded && !b.fenced && !b.isWater && !b.isHazard && !b.shapes.length;
@@ -50,6 +50,7 @@ export class TacticalContext {
   declare dirty: boolean;
   declare friction: any[];
   declare targets: any[];
+  declare oreTargets: any[];
   declare targetCoverage: any;
   declare revision: any;
   declare frame: any;
@@ -59,6 +60,7 @@ export class TacticalContext {
     this.dirty=true;
     this.friction=[];
     this.targets=[];
+    this.oreTargets=[];
     this.frame=null;
   }
   due(now: any,revision: any,interval: any) {
@@ -69,10 +71,21 @@ export class TacticalContext {
   }
   rememberTargets(matches: any,feet: any) {
     if (!feet || !matches?.length) return;
-    const targets=matches.map((m: any)=>({block:m.block,pos:m.pos??m.samplePos}))
+    const mapped=matches.map((m: any)=>({block:m.block,pos:m.pos??m.samplePos}))
       .filter((m: any)=>m.block && m.pos && distance(m.pos,feet)<=10).slice(0,16);
-    if (!targets.length) return;
-    this.targets=targets;
+    if (!mapped.length) return;
+    const ores=mapped.filter((m: any)=>isTarget(m.block));
+    if (ores.length) {
+      const merged=new Map(this.oreTargets.filter((m: any)=>distance(m.pos,feet)<=12).map((m: any)=>[key(m.pos),m]));
+      for (const o of ores) merged.set(key(o.pos),o);
+      this.oreTargets=[...merged.values()].slice(0,16);
+    }
+    const general=mapped.filter((m: any)=>!isTarget(m.block));
+    if (general.length) {
+      this.targets=general;
+    } else if (!this.targets.length) {
+      this.targets=ores;
+    }
     // Array metadata on WorldQuery results is deliberately non-enumerable.
     this.targetCoverage=matches.coverage && {...matches.coverage};
     this.dirty=true;
@@ -107,14 +120,14 @@ export class TacticalContext {
       feet.y-here.y<.05 && below.isHazard && below.maxY===1 ? below.name : null;
     const yaw=Number.isFinite(entity.yaw)?entity.yaw:0, pitch=Number.isFinite(entity.pitch)?entity.pitch:0;
     const inWater=Boolean(entity.isInWater || foot.isWaterVolume);
-    const known=new Map(this.targets.map(hit=>[key(hit.pos),hit]));
+    const known=new Map([...this.targets,...this.oreTargets].map(hit=>[key(hit.pos),hit]));
     const add=(block: any,pos: any)=>known.set(key(pos),{block,pos});
     const loaded=new Set(), chunks=new Set();
     let loadedCells=0,cells=0,nearbyLava=false,nearbyWater=false,nearFire=false;
     for (let dx=-RADIUS;dx<=RADIUS;dx++) for (let dz=-RADIUS;dz<=RADIUS;dz++) {
       const col=offset(here,dx,0,dz), chunk=`${Math.floor(col.x/16)},${Math.floor(col.z/16)}`;
       chunks.add(chunk);
-      for(let dy=-1;dy<=2;dy++){
+      for(let dy=-2;dy<=3;dy++){
         const pos=offset(col,0,dy,0), b=t.at(pos);
         cells++;
         if (!b.loaded || b.fenced) continue;
@@ -138,7 +151,7 @@ export class TacticalContext {
       .filter(m=>m.dist<=10 && t.at(m.pos).name===m.block && !t.at(m.pos).fenced)
       .sort((a,b)=>a.dist-b.dist).slice(0,8).map(m=>{
         const exposed=([...SIDES.map(([x,z])=>[x,0,z]),[0,1,0],[0,-1,0]] as [number,number,number][]).some(d=>open(t.at(offset(m.pos,...d))));
-        return {...m,dist:Number(m.dist.toFixed(2)),state:geometry.hit('use',pose,m.pos)?'visible':exposed?'exposed':'indexed'};
+        return {...m,dist:Number(m.dist.toFixed(2)),state:geometry.hit('dig',pose,m.pos)?'visible':exposed?'exposed':'indexed'};
       });
     const threats=threatSample?.threats??[];
     let nearest=null, nearestDist=Infinity, visibleFusingCreeper=null, fuseDist=Infinity;

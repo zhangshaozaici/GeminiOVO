@@ -497,22 +497,30 @@ export class PickupController {
       });
     };
 
+    const onEntityMeta = () => {
+      woke = true;
+    };
+
     bot._client?.on?.('collect', onCollect);
     bot._client?.on?.('entity_destroy', onEntityDestroy);
+    bot._client?.on?.('entity_metadata', onEntityMeta);
     bot._client?.on?.('set_slot', onSlotMicrotask);
     bot._client?.on?.('window_items', onSlotMicrotask);
     bot.on?.('entitySpawn', onEntitySpawn);
     bot.on?.('entityMoved', onEntityMoved);
+    bot.on?.('entityUpdate', onEntityMeta);
     bot.on?.('entityGone', onEntityGone);
     eventEmitter?.on?.('serverInventory', onServerInventory);
 
     const cleanupListeners = () => {
       bot._client?.off?.('collect', onCollect);
       bot._client?.off?.('entity_destroy', onEntityDestroy);
+      bot._client?.off?.('entity_metadata', onEntityMeta);
       bot._client?.off?.('set_slot', onSlotMicrotask);
       bot._client?.off?.('window_items', onSlotMicrotask);
       bot.off?.('entitySpawn', onEntitySpawn);
       bot.off?.('entityMoved', onEntityMoved);
+      bot.off?.('entityUpdate', onEntityMeta);
       bot.off?.('entityGone', onEntityGone);
       eventEmitter?.off?.('serverInventory', onServerInventory);
     };
@@ -550,6 +558,7 @@ export class PickupController {
       for (const e of entities) {
         if (!e || e.name !== 'item' || e.isValid === false || !e.position) continue;
         if (excludeIds.has(e.id)) continue;
+        if (!isSingleMode && opts.ignoreDropIds?.has?.(e.id)) continue;
         if (isSingleMode) {
           if (e.id !== targetId || !isLiveSameTarget(targetId, e)) continue;
         } else {
@@ -619,10 +628,12 @@ export class PickupController {
     const evList = [
       [bot._client, 'collect'],
       [bot._client, 'entity_destroy'],
+      [bot._client, 'entity_metadata'],
       [bot._client, 'set_slot'],
       [bot._client, 'window_items'],
       [bot, 'entitySpawn'],
       [bot, 'entityMoved'],
+      [bot, 'entityUpdate'],
       [bot, 'entityGone'],
       ...(eventEmitter ? [[eventEmitter, 'serverInventory']] : []),
     ];
@@ -754,10 +765,18 @@ export class PickupController {
             const stepTimeoutMs = (opts.entityId != null && explicitStepCap == null)
               ? rem
               : Math.min(navStepTimeoutMs, rem);
+            const allowLipBreak = Boolean(
+              !idle &&
+              !opts.recoverDrops &&
+              opts.routeSpec?.mode === 'wilderness' &&
+              (opts.routeSpec?.maxBreak ?? 0) >= 1
+            );
+            const navRouteSpec = allowLipBreak
+              ? { ...(opts.routeSpec ?? {}), mode: 'wilderness', maxBreak: Math.min(1, opts.routeSpec.maxBreak), maxPlace: 0 }
+              : { ...(opts.routeSpec ?? {}), mode: 'safe', maxBreak: 0, maxPlace: 0, ...(idle && { allowOpenDoors: false }) };
             const navRes = await runNavigation(
               goal,
-              { mode: 'safe', maxBreak: 0, maxPlace: 0, ...(opts.routeSpec ?? {}),
-                ...(idle && {mode:'safe',maxBreak:0,maxPlace:0,allowOpenDoors:false}) },
+              navRouteSpec,
               deriveOperationContext(op, { timeoutMs: stepTimeoutMs, ...(idle && { shortStep: true }) })
             );
             const edits=navRes?.edits;

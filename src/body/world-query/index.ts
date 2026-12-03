@@ -17,23 +17,24 @@ import {
   readSectionStateId,
 } from './section-index.js';
 
+import {
+  FACE_OFFSETS,
+  classifyBlockExposure,
+  isBlockFaceOccluding,
+  isBlockFaceOpen,
+  makeExposureChecker,
+} from './exposure-filter.js';
+
 export * from './sphere-aabb.js';
 export * from './section-index.js';
 export * from './tool-snapshot.js';
 export * from './threat-sample.js';
+export { classifyBlockExposure } from './exposure-filter.js';
 
 const aliases = new Map(Object.entries({ cave_air: 'air', void_air: 'air', flowing_water: 'water', flowing_lava: 'lava' }));
 const normalizeName = (name: any) => aliases.get(name) ?? name;
 const cellKey = (x: any, y: any, z: any) => `${x},${y},${z}`;
 const MAX_WORLD_COORD = 30_000_000;
-const FACE_OFFSETS = Object.freeze([
-  [1, 0, 0],
-  [-1, 0, 0],
-  [0, 1, 0],
-  [0, -1, 0],
-  [0, 0, 1],
-  [0, 0, -1],
-]);
 
 const DEFAULT_ORES = Object.freeze([
   'coal_ore', 'deepslate_coal_ore',
@@ -1123,135 +1124,35 @@ export class WorldQuery {
   }
 
   _isBlockFaceOccluding(b: any, tables: any) {
-    if (!b) return true;
-    const occludes = tables.occludesFaceByStateId ?? tables.opaqueByStateId;
-    if (b.stateId != null && b.stateId >= 0 && b.stateId < occludes.length) {
-      return occludes[b.stateId] === 1;
-    }
-    const name = b.name ?? b.rawName ?? null;
-    if (name) {
-      if (FLUID_VOLUME_BLOCKS.has(name)) return true;
-      const props = b.properties ?? b.getProperties?.();
-      if (props?.waterlogged === true) return true;
-      const def = tables.blocksByName?.[name] ?? this.mcData?.blocksByName?.[name];
-      if (def) {
-        if (props && def.states) {
-          const matched: any = matchingStateIdsForProps(def, props);
-          if (matched.length > 0 && matched[0] < occludes.length) {
-            return occludes[matched[0]] === 1;
-          }
-        }
-        if (Number.isInteger(def.defaultState) && def.defaultState < occludes.length) {
-          return occludes[def.defaultState] === 1;
-        }
-      }
-    }
-    return b.boundingBox === 'block' && b.transparent !== true;
+    return isBlockFaceOccluding(b, tables, this.mcData, matchingStateIdsForProps);
   }
 
   _isBlockFaceOpen(b: any, tables: any, oppFaceIdx: any) {
-    if (!b) return false;
-    const name = b.name ?? b.rawName ?? null;
-    if (name) {
-      if (LAVA_BLOCKS.has(name)) return false;
-      if (WATER_VOLUME_BLOCKS.has(name)) return true;
-    }
-    const solidMasks = tables.solidFaceMaskByStateId;
-    const voxelFlags = tables.voxelFlagsByStateId;
-    const props = b.properties ?? b.getProperties?.();
-    if (b.stateId != null && b.stateId >= 0 && solidMasks && b.stateId < solidMasks.length && !b.shapes && !props) {
-      if ((voxelFlags[b.stateId] & VOXEL_FLAG_LAVA) !== 0) return false;
-      return (solidMasks[b.stateId] & (1 << oppFaceIdx)) === 0;
-    }
-    if (Array.isArray(b.shapes)) {
-      const [axis, sign] = CARDINAL_FACES[oppFaceIdx];
-      return !faceCoversUnitSquare(b.shapes, axis, sign);
-    }
-    if (name) {
-      const def = tables.blocksByName?.[name] ?? this.mcData?.blocksByName?.[name];
-      if (def) {
-        if (props && def.states) {
-          const matched: any = matchingStateIdsForProps(def, props);
-          if (matched.length > 0 && solidMasks && matched[0] < solidMasks.length) {
-            if ((voxelFlags[matched[0]] & VOXEL_FLAG_LAVA) !== 0) return false;
-            return (solidMasks[matched[0]] & (1 << oppFaceIdx)) === 0;
-          }
-        }
-        if (Number.isInteger(def.defaultState) && solidMasks && def.defaultState < solidMasks.length) {
-          if ((voxelFlags[def.defaultState] & VOXEL_FLAG_LAVA) !== 0) return false;
-          return (solidMasks[def.defaultState] & (1 << oppFaceIdx)) === 0;
-        }
-      }
-    }
-    return b.boundingBox !== 'block';
+    return isBlockFaceOpen(b, tables, oppFaceIdx, this.mcData, matchingStateIdsForProps);
   }
 
   _makeExposureChecker(bot: any, world: any, tables: any, minY: any, maxY: any, exposedOnly: any = true) {
-    if (this._isExposedHook) {
-      return (bx: any, by: any, bz: any) => this._isExposedHook({ x: bx, y: by, z: bz }, exposedOnly);
-    }
-    const uncertainFn = this._isCellUncertain;
-    const openFaceMode = exposedOnly === 'open_face';
-    const occludes = tables.occludesFaceByStateId ?? tables.opaqueByStateId;
-    const solidMasks = tables.solidFaceMaskByStateId;
-    const voxelFlags = tables.voxelFlagsByStateId;
-    const hasCustomBlockAt = Boolean(bot && !world && typeof bot.blockAt === 'function');
-    if (hasCustomBlockAt || (!world && bot?.cells instanceof Map)) {
-      return (bx: any, by: any, bz: any) => {
-        for (let f = 0; f < 6; f++) {
-          const nx = bx + FACE_OFFSETS[f][0];
-          const ny = by + FACE_OFFSETS[f][1];
-          const nz = bz + FACE_OFFSETS[f][2];
-          if (uncertainFn && uncertainFn(cellKey(nx, ny, nz), { x: nx, y: ny, z: nz })) continue;
-          let b = null;
-          if (typeof bot?.blockAt === 'function') {
-            b = bot.blockAt(new Vec3(nx, ny, nz), false);
-          } else if (bot?.cells instanceof Map && bot.cells.has(cellKey(nx, ny, nz))) {
-            const raw = bot.cells.get(cellKey(nx, ny, nz));
-            b = typeof raw === 'string' ? { name: raw } : raw;
-          } else {
-            b = { name: 'air', boundingBox: 'empty' };
-          }
-          if (!b) continue;
-          if (openFaceMode) {
-            if (this._isBlockFaceOpen(b, tables, f ^ 1)) return true;
-          } else if (!this._isBlockFaceOccluding(b, tables)) {
-            return true;
-          }
-        }
-        return false;
-      };
-    }
+    return makeExposureChecker(bot, world, tables, minY, maxY, exposedOnly, {
+      mcData: this.mcData,
+      uncertainFn: this._isCellUncertain,
+      isExposedHook: this._isExposedHook,
+      matchingStateIdsForProps,
+    });
+  }
 
-    return (bx: any, by: any, bz: any) => {
-      const colHint = { cx: null, cz: null, col: null };
-      for (let f = 0; f < 6; f++) {
-        const nx = bx + FACE_OFFSETS[f][0];
-        const ny = by + FACE_OFFSETS[f][1];
-        const nz = bz + FACE_OFFSETS[f][2];
-        if (ny >= maxY) return true;
-        if (ny < minY) continue;
-        if (uncertainFn && uncertainFn(cellKey(nx, ny, nz), { x: nx, y: ny, z: nz })) continue;
-        const stateId = readColumnStateId(world, nx, ny, nz, minY, maxY - minY, colHint);
-        if (stateId == null) continue;
-        if (openFaceMode) {
-          if (stateId >= 0 && solidMasks && stateId < solidMasks.length) {
-            if ((voxelFlags[stateId] & VOXEL_FLAG_LAVA) === 0 && (solidMasks[stateId] & (1 << (f ^ 1))) === 0) {
-              return true;
-            }
-          } else {
-            const b = bot?.blockAt?.(new Vec3(nx, ny, nz), false);
-            if (b && this._isBlockFaceOpen(b, tables, f ^ 1)) return true;
-          }
-        } else if (stateId >= 0 && stateId < occludes.length) {
-          if (occludes[stateId] === 0) return true;
-        } else {
-          const b = bot?.blockAt?.(new Vec3(nx, ny, nz), false);
-          if (b && !this._isBlockFaceOccluding(b, tables)) return true;
-        }
-      }
-      return false;
-    };
+  _tagExposure(matches: any[], bot: any, world: any, spec: any) {
+    if (!Array.isArray(matches) || !matches.length) return matches;
+    for (let i = 0; i < matches.length; i++) {
+      const m = matches[i];
+      const p = m?.pos ?? m?.samplePos;
+      if (!p || !Number.isFinite(p.x)) continue;
+      m.exposure = classifyBlockExposure(bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, p.x, p.y, p.z, {
+        mcData: this.mcData,
+        uncertainFn: this._isCellUncertain,
+        matchingStateIdsForProps,
+      });
+    }
+    return matches;
   }
 
   _collectCandidate(candidates: any, heap: any, block: any, bx: any, by: any, bz: any, distSq: any) {
@@ -1548,21 +1449,21 @@ export class WorldQuery {
     return { matches, rawTruncated };
   }
 
-  _finalizeBlockResults(heap: any, spec: any, rawLimit: any, stats: any) {
+  _finalizeBlockResults(heap: any, spec: any, rawLimit: any, stats: any, bot: any = null, world: any = null) {
     const { matches, rawTruncated } = this._prepareMatches(heap, spec, rawLimit);
-    if (!spec.cluster) return this._attachCoverage(matches, stats);
-    return this._attachCoverage(clusterMatches(matches, spec.origin, spec.limit, { truncated: rawTruncated }), stats);
+    if (!spec.cluster) return this._attachCoverage(this._tagExposure(matches, bot, world, spec), stats);
+    return this._attachCoverage(this._tagExposure(clusterMatches(matches, spec.origin, spec.limit, { truncated: rawTruncated }), bot, world, spec), stats);
   }
 
-  async _finalizeBlockResultsAsync(heap: any, spec: any, rawLimit: any, stats: any, checkCtx: any, yieldBudgetMs: any) {
+  async _finalizeBlockResultsAsync(heap: any, spec: any, rawLimit: any, stats: any, checkCtx: any, yieldBudgetMs: any, bot: any = null, world: any = null) {
     const { matches, rawTruncated } = this._prepareMatches(heap, spec, rawLimit);
-    if (!spec.cluster) return this._attachCoverage(matches, stats);
+    if (!spec.cluster) return this._attachCoverage(this._tagExposure(matches, bot, world, spec), stats);
     const clustered = await clusterMatchesAsync(matches, spec.origin, spec.limit, {
       truncated: rawTruncated,
       checkCtx,
       yieldBudgetMs,
     });
-    return this._attachCoverage(clustered, stats);
+    return this._attachCoverage(this._tagExposure(clustered, bot, world, spec), stats);
   }
 
   _initWorldScan(bot: any, spec: any, world: any) {
@@ -1592,7 +1493,7 @@ export class WorldQuery {
     if (!world) {
       if (bot?.cells instanceof Map) {
         this._scanMockCells(bot, spec, heap, isExposed, stats);
-        return this._finalizeBlockResults(heap, spec, rawLimit, stats);
+        return this._finalizeBlockResults(heap, spec, rawLimit, stats, bot, world);
       }
       if (typeof bot?.blockAt === 'function') {
         const boundMinY = opts?.yMin !== undefined ? spec.yMin : (bot?.game?.minY ?? Math.floor(spec.origin.y - 0.5 - spec.radius));
@@ -1601,7 +1502,7 @@ export class WorldQuery {
           : (bot?.game?.height != null ? boundMinY + bot.game.height : Math.ceil(spec.origin.y - 0.5 + spec.radius) + 1);
         const sections = this._enumerateBoundedSections(spec, boundMinY, boundMaxY);
         this._scanBlockAtFallback(bot, spec, sections, heap, isExposed, stats);
-        return this._finalizeBlockResults(heap, spec, rawLimit, stats);
+        return this._finalizeBlockResults(heap, spec, rawLimit, stats, bot, world);
       }
       return this._attachCoverage([], stats);
     }
@@ -1610,7 +1511,7 @@ export class WorldQuery {
     for (let i = 0; i < sections.length; i++) {
       if (this._scanWorldSection(world, sections[i], spec, heap, isExposed, stats, clusterTracker, sections.length - i) === 'break') break;
     }
-    return this._finalizeBlockResults(heap, spec, rawLimit, stats);
+    return this._finalizeBlockResults(heap, spec, rawLimit, stats, bot, world);
   }
 
   /**
@@ -1665,6 +1566,6 @@ export class WorldQuery {
       }
     }
 
-    return this._finalizeBlockResultsAsync(heap, spec, rawLimit, stats, checkCtx, yieldBudgetMs);
+    return this._finalizeBlockResultsAsync(heap, spec, rawLimit, stats, checkCtx, yieldBudgetMs, bot, world);
   }
 }
