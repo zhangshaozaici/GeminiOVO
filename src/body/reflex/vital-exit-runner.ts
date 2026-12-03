@@ -3,13 +3,16 @@ import { deriveOperationContext } from '../action-txn.js';
 import { Executor, Locomotion, routeSpec } from '../navigation/index.js';
 import { isStableWaterExit } from '../navigation/locomotion.js';
 import { cell, distance, key } from '../navigation/terrain.js';
+import { hasHorizontalVitalProgress } from '../autonomy/vital-policy.js';
 import { check, error, interrupted, switchedHazard } from '../world/driver-helpers.js';
 
 export const vitalExitRunnerMethods = {
   async runSelectedVitalExit(this: any, host: any,goal: any,spec: any,op: any) {
     const {vitalPlan:plan,escape:hazard}=goal, {bot}=op, dimension=bot.game.dimension;
     const end=Math.min(op.deadlineMs??Infinity,performance.now()+(op.timeoutMs??4000));
-    const startY=bot.entity.position.y;
+    const startPos={ x:bot.entity.position.x, y:bot.entity.position.y, z:bot.entity.position.z };
+    const startY=startPos.y;
+    const targetExitPos=plan.pos ?? plan.route?.at(-1) ?? null;
     const localAbort=new AbortController();
     const onParentAbort=()=>localAbort.abort(op.signal?.reason ?? interrupted());
     if (op.signal?.aborted) onParentAbort();
@@ -92,7 +95,13 @@ export const vitalExitRunnerMethods = {
       }
       return finish();
     } catch(err: any) {
-      if(hazard==='drowning' && err.code===E.TIMEOUT && (treading || (ex.pose()?.y ?? -Infinity)>=startY+.5))return finish();
+      if (hazard==='drowning' && err.code===E.TIMEOUT) {
+        const curPose=ex.pose();
+        if (treading || (curPose?.y ?? -Infinity)>=startY+.5) return finish();
+        if (hasHorizontalVitalProgress(startPos, curPose, targetExitPos)) {
+          return progress(host.terrain.breathable(ex.motion.eye()));
+        }
+      }
       throw err;
     } finally {
       if (deadlineTimer) clearTimeout(deadlineTimer);

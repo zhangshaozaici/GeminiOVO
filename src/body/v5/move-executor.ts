@@ -2,6 +2,7 @@ import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../c
 import { deriveOperationContext } from '../action-txn.js';
 import { uncertain } from '../placement-verifier.js';
 import { ANCHOR_KINDS, FATAL_HAZARDS } from '../autonomy-stack.js';
+import { shouldKeepShieldOnMove } from '../autonomy/combat-arbitration.js';
 import { Goals, JourneyOrchestrator, Locomotion, estimateJourneyTimeoutMs, routeSpec, shouldOrchestrateJourney } from '../navigation/index.js';
 import { distance } from '../navigation/terrain.js';
 import { safeDroppedItem } from '../inventory/player-slots.js';
@@ -27,10 +28,14 @@ export const moveExecutorMethods = {
       };
       const s=this.session;
       const startPos=xyz(bot.entity.position);
-      const keepShieldInCombat=Boolean(
-        s.combat && (s.shieldRaised || this._activeHold?.itemName==='shield') &&
-        (this.ledger.item(OFFHAND_SLOT)?.name==='shield' || bot.inventory?.slots?.[OFFHAND_SLOT]?.name==='shield')
-      );
+      const keepShieldInCombat=shouldKeepShieldOnMove({
+        inCombat:Boolean(s.combat),
+        isReflex:Boolean(op.isReflex),
+        args,
+        ctx,
+        hasOffhandShield:this.ledger.item(OFFHAND_SLOT)?.name==='shield' || bot.inventory?.slots?.[OFFHAND_SLOT]?.name==='shield',
+        shieldActive:Boolean(s.shieldRaised || this._activeHold?.itemName==='shield'),
+      });
       if (!keepShieldInCombat && (s.shieldRaised || this._activeHold?.itemName==='shield')) {
         this._releaseActiveHold(s,bot);
       }

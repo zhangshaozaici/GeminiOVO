@@ -153,12 +153,25 @@ export function evaluateDefenseIntent(ctx: Record<string, any> = {}) {
     disposition, action, reason, targetId: id ?? target?.entity.id ?? null, decision, urgent: false, ...fields,
   });
   const fuse = decision.impacts.find((i: any) => i.kind === 'creeper_fuse');
-  if (snapshot.shieldEquipped && kit.shieldAvailable && (emergency?.canBlock && !emergency.escape ||
-      fuse && decision.shield)) {
+  const rangedImpact = emergency?.kind === 'projectile';
+  if (snapshot.shieldEquipped && kit.shieldAvailable && (
+      (emergency?.canBlock && (!emergency.escape || rangedImpact)) ||
+      (fuse && decision.shield)
+  )) {
     const impact = emergency?.canBlock ? emergency : fuse;
     return result('take_cover', 'shield_block', impact.kind, {
       ...shieldBlockInput(impact), urgent: true,
     });
+  }
+  const hasRangedPressure = Boolean(decision.rangedOrigins?.length || target?.rangedLos);
+  if (!snapshot.shieldEquipped && kit.shieldAvailable && kit.shieldSlot != null && !details?.offhand &&
+      hasRangedPressure && (!emergency || emergency.ms > 250)) {
+    return result('equip_shield', 'equip_shield', 'ranged_need_shield',
+      { slot: kit.shieldSlot, equipSlot: 'off-hand', itemName: 'shield' });
+  }
+  if (snapshot.shieldRaised && hasRangedPressure && kit.hasFood && snapshot.hp < 12 &&
+      !emergency && decision.disposition === 'recover') {
+    return result('recover', decision.action ?? 'eat', 'ranged_cover_heal');
   }
   if (isEscapeDisposition(decision.disposition)) {
     const escape = {

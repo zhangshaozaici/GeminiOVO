@@ -182,8 +182,12 @@ function chooseResponse({ snapshot, pressure, footwork, terrain, shieldAvailable
     ? { ...serious, escape: escape ?? null, canBlock, responseMs, burstDamage: pressure.burstDamage } : null;
   const blockedDamage = burst.reduce((sum: any, i: any) => sum +
     (i.blockable && i.ms >= shieldWarmMs && sameShieldArc(i.source.pos, face, snapshot.pos) ? 0 : i.damage), 0);
-  const controlled = survives(footwork.step) || (canBlock && blockedDamage < hp &&
-    (serious.kind !== 'creeper_fuse' || (serious.ms >= shieldWarmMs && sameShieldArc(serious.source.pos, face, snapshot.pos))));
+  const controlled = Boolean(
+    survives(footwork.step) ||
+    escape ||
+    (canBlock && blockedDamage < hp &&
+      (serious.kind !== 'creeper_fuse' || (serious.ms >= shieldWarmMs && sameShieldArc(serious.source.pos, face, snapshot.pos))))
+  );
   return { emergency, controlled };
 }
 

@@ -8,6 +8,8 @@ import { Goals, Locomotion, WorldGeometry } from '../navigation/index.js';
 import { isStableWaterExit } from '../navigation/locomotion.js';
 import { cell, distance, key, offset, withinPickupBox } from '../navigation/terrain.js';
 import { chooseFood, scoreThreat } from '../policies.js';
+import { computeVitalExitTimeoutMs } from '../autonomy/vital-policy.js';
+import { shouldAllowReflexEat } from '../autonomy/maintenance-policy.js';
 import { ANCHOR_KINDS, FATAL_HAZARDS, isWithinLeash, snapshotActiveReflex, AUTONOMY_TIERS as T } from '../autonomy-stack.js';
 import { resolveAttackCooldownMs } from '../combat/melee.js';
 import { chooseBetterArmor } from '../combat/defense-planner.js';
@@ -363,9 +365,10 @@ export const driverReflexObserverMethods = {
     }
     if(first) {
       const {pos,exitKey,stateSig,regionKey,waterRegionKey,category}=first;
+      const dynamicTimeoutMs = hazard === 'drowning' ? computeVitalExitTimeoutMs(first.ms) : 4000;
       candidates.set(T.VITAL_ESCAPE,{
         id:'mc.move',
-        args:{to:pos,range:.5,route:'safe',maxBreak:0,maxPlace:0,timeoutMs:4000},
+        args:{to:pos,range:.5,route:'safe',maxBreak:0,maxPlace:0,timeoutMs:dynamicTimeoutMs},
         hazard,
         critical,
         ...(category && { category }),
@@ -891,17 +894,20 @@ export const driverReflexObserverMethods = {
         entities,recent,threatSample,idleCheckpoint,foregroundActive,returning,kit,
       });
       const takingUrgentDamage=threatSample.damageWindow.totalLoss>0 || recent.size>0 || bot.food<=0;
-      const urgentEat=bot.food<=6 || (bot.health<=10 && bot.food<20) ||
-        (bot.health<=12 && bot.food<=17 && takingUrgentDamage) ||
-        (bot.health<12 && bot.food<18 && !underThreat);
-      const shouldProposeEat=foregroundActive
-        ? urgentEat
-        : (urgentEat || bot.food<(bot.health<20?18:16));
-      const canEatNow=urgentEat
-        ? urgentMaintenanceReady
-        : (idleCheckpoint && !underThreat && !s.combat);
+      const eatPolicy=shouldAllowReflexEat({
+        inWater,
+        food:bot.food,
+        health:bot.health,
+        underThreat,
+        takingUrgentDamage,
+        foregroundActive,
+        urgentMaintenanceReady,
+        idleCheckpoint,
+        inCombat:Boolean(s.combat || s.combatPrepActive),
+      });
+      const urgentEat=eatPolicy.urgentEat;
       let eatProposed=false;
-      if(canEatNow && motion.stance() && shouldProposeEat) {
+      if(eatPolicy.canEat && motion.stance()) {
         const chosen=chooseFood(this.authoritativeItems(bot),this.data.foodsByName??{},{safeOnly:true});
         if(chosen) {
           add(T.BODY_MAINTENANCE,'mc.use',{
@@ -1001,6 +1007,13 @@ export const driverReflexObserverMethods = {
         s.idleAloneSince=null;
       }
     }
+    candidates.foregroundEating = Boolean(
+      foregroundActive &&
+      (bot.usingHeldItem || this._activeHold) &&
+      this._activeHold?.itemName !== 'shield' &&
+      !s.shieldRaised
+    );
+    candidates.combatPrepActive = Boolean(s.combatPrepActive);
     const {accepted,proposal}=this.autonomy.evaluate({obs:candidates,epoch:this.epoch,
       stopGeneration:this.stopGeneration,sampleAt:now,...owner});
     this._emitReadinessIfChanged();
