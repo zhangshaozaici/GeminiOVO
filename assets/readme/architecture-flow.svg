@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="444" viewBox="0 0 1200 444"
+     role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">GeminiOVO Process Topology and Six-Layer Unidirectional Dependency Graph</title>
+  <desc id="arch-desc">Top band shows Antigravity Desktop communicating through Stdio MCP Bridge to a persistent local Bot Daemon, ShadowRealm Runner pool, and Minecraft 1.20.1 over Protocol 763. Bottom band shows the six-layer acyclic TypeScript dependency order from contracts to bridge.</desc>
+
+  <rect width="1200" height="444" rx="20" fill="#0E1318"/>
+  <rect x="1" y="1" width="1198" height="442" rx="19" fill="none" stroke="#24303E" stroke-width="2"/>
+
+  <!-- Section 1: Runtime Process Topology -->
+  <g id="process-topology" transform="translate(40 30)">
+    <text x="0" y="24" fill="#F0F4F8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="24" font-weight="700">进程拓扑（Bridge 重载不掉线）</text>
+    <text x="1120" y="24" text-anchor="end" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">127.0.0.1:38471 · ZERO MODS</text>
+
+    <!-- 5 nodes across 1120 width -->
+    <!-- Node 1: Antigravity -->
+    <g transform="translate(0 46)">
+      <rect x="0" y="0" width="196" height="122" rx="12" fill="#151E28" stroke="#3B536B" stroke-width="1.5"/>
+      <text x="98" y="36" text-anchor="middle" fill="#56CCF2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="20" font-weight="700">Antigravity</text>
+      <text x="98" y="66" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18">高层决策大脑</text>
+      <text x="98" y="96" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">rules + SKILL</text>
+    </g>
+
+    <!-- Connector 1-2 -->
+    <path d="M 196 107 L 232 107" stroke="#56CCF2" stroke-width="2.5"/>
+    <polygon points="226,101 236,107 226,113" fill="#56CCF2"/>
+
+    <!-- Node 2: Bridge -->
+    <g transform="translate(236 46)">
+      <rect x="0" y="0" width="196" height="122" rx="12" fill="#151E28" stroke="#2D4053" stroke-width="1.5"/>
+      <text x="98" y="36" text-anchor="middle" fill="#F0F4F8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="20" font-weight="700">MCP Bridge</text>
+      <text x="98" y="66" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18">Stdio 协议转发</text>
+      <text x="98" y="96" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">8 MCP Tools</text>
+    </g>
+
+    <!-- Connector 2-3 -->
+    <path d="M 432 107 L 468 107" stroke="#56CCF2" stroke-width="2.5"/>
+    <polygon points="462,101 472,107 462,113" fill="#56CCF2"/>
+
+    <!-- Node 3: Bot Daemon -->
+    <g transform="translate(472 46)">
+      <rect x="0" y="0" width="212" height="122" rx="12" fill="#132722" stroke="#2D775E" stroke-width="2"/>
+      <text x="106" y="36" text-anchor="middle" fill="#38D39F" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="20" font-weight="700">Bot Daemon</text>
+      <text x="106" y="66" text-anchor="middle" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18">常驻状态机与护栏</text>
+      <text x="106" y="96" text-anchor="middle" fill="#A7F3D0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">FIFO · Memory</text>
+    </g>
+
+    <!-- Connector 3-4 -->
+    <path d="M 684 107 L 720 107" stroke="#38D39F" stroke-width="2.5"/>
+    <polygon points="714,101 724,107 714,113" fill="#38D39F"/>
+
+    <!-- Node 4: Runner + Body -->
+    <g transform="translate(724 46)">
+      <rect x="0" y="0" width="196" height="122" rx="12" fill="#151E28" stroke="#2D4053" stroke-width="1.5"/>
+      <text x="98" y="36" text-anchor="middle" fill="#F0F4F8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="20" font-weight="700">Runner &amp; Body</text>
+      <text x="98" y="66" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18">沙箱与键鼠执行</text>
+      <text x="98" y="96" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">13 mc.* · AST</text>
+    </g>
+
+    <!-- Connector 4-5 -->
+    <path d="M 920 107 L 956 107" stroke="#F2A65A" stroke-width="2.5"/>
+    <polygon points="950,101 960,107 950,113" fill="#F2A65A"/>
+
+    <!-- Node 5: Minecraft 1.20.1 -->
+    <g transform="translate(960 46)">
+      <rect x="0" y="0" width="160" height="122" rx="12" fill="#231D15" stroke="#7A5226" stroke-width="1.5"/>
+      <text x="80" y="36" text-anchor="middle" fill="#F6C177" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="20" font-weight="700">MC 1.20.1</text>
+      <text x="80" y="66" text-anchor="middle" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18">原版局域网</text>
+      <text x="80" y="96" text-anchor="middle" fill="#F2A65A" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Proto 763</text>
+    </g>
+  </g>
+
+  <line x1="40" y1="224" x2="1160" y2="224" stroke="#22303F" stroke-width="1.5"/>
+
+  <!-- Section 2: Six-Layer Acyclic Dependency Order -->
+  <g id="six-layers" transform="translate(40 248)">
+    <text x="0" y="24" fill="#F0F4F8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="24" font-weight="700">严格 TypeScript 六层单向依赖</text>
+    <text x="1120" y="24" text-anchor="end" fill="#38D39F" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">162 MODULES · 660 EDGES · 0 CYCLES</text>
+
+    <!-- Layer strip -->
+    <g transform="translate(0 48)">
+      <!-- L1 contracts -->
+      <rect x="0" y="0" width="168" height="114" rx="10" fill="#16212C" stroke="#36536E" stroke-width="1.5"/>
+      <text x="84" y="34" text-anchor="middle" fill="#56CCF2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="700">contracts</text>
+      <text x="84" y="64" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18">契约与词表</text>
+      <text x="84" y="92" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">21 Errors</text>
+
+      <!-- Arrow -->
+      <text x="180" y="64" text-anchor="middle" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="22">←</text>
+
+      <!-- L2 policy -->
+      <rect x="192" y="0" width="164" height="114" rx="10" fill="#16212C" stroke="#2D4053" stroke-width="1.5"/>
+      <text x="274" y="34" text-anchor="middle" fill="#F0F4F8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="700">policy</text>
+      <text x="274" y="64" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18">信任与护栏</text>
+      <text x="274" y="92" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Owner/Cmd</text>
+
+      <!-- Arrow -->
+      <text x="368" y="64" text-anchor="middle" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="22">←</text>
+
+      <!-- L3 body + runner stacked cleanly -->
+      <rect x="380" y="0" width="352" height="52" rx="10" fill="#132922" stroke="#2B725A" stroke-width="1.5"/>
+      <text x="400" y="33" fill="#38D39F" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="700">body</text>
+      <text x="478" y="33" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18">分段寻路 · 事务 · 战斗反射</text>
+
+      <rect x="380" y="62" width="352" height="52" rx="10" fill="#231D15" stroke="#7A5226" stroke-width="1.5"/>
+      <text x="400" y="95" fill="#F6C177" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="700">runner</text>
+      <text x="498" y="95" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18">AST 门控 · 8 Playbooks</text>
+
+      <!-- Arrow -->
+      <text x="746" y="64" text-anchor="middle" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="22">←</text>
+
+      <!-- L4 daemon -->
+      <rect x="760" y="0" width="166" height="114" rx="10" fill="#16212C" stroke="#2D4053" stroke-width="1.5"/>
+      <text x="843" y="34" text-anchor="middle" fill="#F0F4F8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="700">daemon</text>
+      <text x="843" y="64" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18">队列与记忆</text>
+      <text x="843" y="92" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Chat/State</text>
+
+      <!-- Arrow -->
+      <text x="938" y="64" text-anchor="middle" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="22">←</text>
+
+      <!-- L5 bridge -->
+      <rect x="952" y="0" width="168" height="114" rx="10" fill="#16212C" stroke="#36536E" stroke-width="1.5"/>
+      <text x="1036" y="34" text-anchor="middle" fill="#56CCF2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="700">bridge</text>
+      <text x="1036" y="64" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18">MCP 转发</text>
+      <text x="1036" y="92" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Delta Pack</text>
+    </g>
+  </g>
+</svg>
