@@ -20,7 +20,7 @@ export class MineflayerAdapter extends BodyPort {
     if(this.stopGeneration!=null)driver.setStopGeneration?.(this.stopGeneration,this.stopSampleAt);
     // The driver stamps packets at receipt, before dispatching async callbacks.
     this.listenersByType = new Map();
-    for (const type of ['auth','serverBlock','serverInventory','serverEquipment','lifecycle','chat','environment','reflex','drop','vital_trapped','readiness']) {
+    for (const type of ['auth','serverBlock','serverInventory','serverEquipment','lifecycle','chat','environment','reflex','drop','vital_trapped','readiness','container_observed']) {
       const relay = (packet: any) => {
         if (this.driver !== driver || packet.epoch !== this.epoch) return;
         if (type==='serverInventory') this.invSeq=packet.seq ?? this.invSeq+1;

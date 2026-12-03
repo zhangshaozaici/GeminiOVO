@@ -1,4 +1,5 @@
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, mergeEffects } from '../../contracts/index.js';
+import { deriveOperationContext } from '../action-txn.js';
 import { Goals } from '../navigation/goals.js';
 import { cell, distance, key, offset, withinPickupBox } from '../navigation/terrain.js';
 import { canInventoryFitItem, itemVariantKey } from './capacity.js';
@@ -757,7 +758,7 @@ export class PickupController {
               goal,
               { mode: 'safe', maxBreak: 0, maxPlace: 0, ...(opts.routeSpec ?? {}),
                 ...(idle && {mode:'safe',maxBreak:0,maxPlace:0,allowOpenDoors:false}) },
-              { ...op, timeoutMs: stepTimeoutMs, ...(idle && {shortStep:true}) }
+              deriveOperationContext(op, { timeoutMs: stepTimeoutMs, ...(idle && { shortStep: true }) })
             );
             const edits=navRes?.edits;
             for (const k of ['broken','placed','opened']) {

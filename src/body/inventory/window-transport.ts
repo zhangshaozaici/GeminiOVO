@@ -41,7 +41,7 @@ export const windowTransportMethods = {
     if (!win || !active || active.window!==win || active.generation!==this.ledger.windowGeneration || !Array.isArray(active.containerSlots)) return null;
     if (opened.windowId!=null && active.id!==opened.windowId) return null;
     if (opened.generation!=null && active.generation!=null && opened.generation!==active.generation) return null;
-    return this.containerMemory.recordSnapshot({
+    const rec = this.containerMemory.recordSnapshot({
       epoch:this.epoch,
       dimension:opened.dimension ?? s?.bot?.game?.dimension ?? 'overworld',
       pos:opened.pos,
@@ -51,6 +51,20 @@ export const windowTransportMethods = {
       slots:active.containerSlots,
       updatedAt:Date.now(),
     });
+    if (rec) {
+      this.emit('container_observed', {
+        epoch: rec.epoch,
+        dimension: rec.dimension,
+        pos: rec.canonicalPos,
+        canonicalPos: rec.canonicalPos,
+        partnerPos: rec.partnerPos ?? null,
+        title: rec.title ?? null,
+        containerType: rec.containerType ?? null,
+        slots: rec.slots ?? [],
+        updatedAt: rec.updatedAt,
+      });
+    }
+    return rec;
   },
   captureSlotPacket(this: any, s: any,bot: any,p: any,bulk: any,inventory: any,armor: any,crafting=false) {
     const owner=this.ledger.current, win=bot.currentWindow;

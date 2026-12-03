@@ -12,7 +12,7 @@ export const DEFAULT_FOOD_MIN_HEALTH = 12;
 export const DEFAULT_FOOD_MIN_LEVEL = 12;
 export const DEFAULT_MAX_SEGMENTS = 12;
 export const DEFAULT_MAX_SUSTAIN_TOOL_SEGMENTS = 2;
-export const ESCALATION_MAX_BYTES = 400;
+export const ESCALATION_MAX_BYTES = 1024;
 export const BOOK_STATE_MAX_BYTES = 1024;
 
 export const PHYSICAL_PLAYBOOKS = new Set(['gather', 'travel', 'produce', 'place', 'tend']);
@@ -280,6 +280,9 @@ export function buildCompactEscalationReceipt({
   reason,
   attempts,
   decision,
+  readiness,
+  deficits,
+  blocker,
 }: {
   playbook?: any;
   checkpoint?: any;
@@ -288,6 +291,9 @@ export function buildCompactEscalationReceipt({
   reason?: any;
   attempts?: any;
   decision?: any;
+  readiness?: any;
+  deficits?: any;
+  blocker?: any;
 } = {}): Record<string, any> {
   const out: Record<string, any> = {
     status: 'escalate',
@@ -302,15 +308,46 @@ export function buildCompactEscalationReceipt({
     attempts: Number.isFinite(attempts) ? attempts : (checkpoint?.attempts ?? 1),
     decision: formatEscalationDecision(decision, reason),
   };
+  if (readiness && typeof readiness === 'object' && !Array.isArray(readiness)) {
+    const r: Record<string, any> = {};
+    for (const [k, v] of Object.entries(readiness).slice(0, 8)) {
+      r[k] = typeof v === 'string' ? clipStr(v, 32) : v;
+    }
+    if (Object.keys(r).length > 0) out.readiness = r;
+  }
+  if (Array.isArray(deficits) && deficits.length > 0) {
+    out.deficits = deficits.slice(0, 8).map((d) => (typeof d === 'string' ? clipStr(d, 40) : cloneJsonSafe(d)));
+  } else if (deficits && typeof deficits === 'object' && !Array.isArray(deficits) && Object.keys(deficits).length > 0) {
+    const d: Record<string, any> = {};
+    for (const [k, v] of Object.entries(deficits).slice(0, 8)) d[k] = typeof v === 'string' ? clipStr(v, 32) : v;
+    out.deficits = d;
+  }
+  if (blocker !== undefined && blocker !== null) {
+    out.blocker = typeof blocker === 'string' ? clipStr(blocker, 64) : cloneJsonSafe(blocker);
+  }
 
-  if (byteLen(out) < ESCALATION_MAX_BYTES) return out;
+  if (byteLen(out) <= ESCALATION_MAX_BYTES) return out;
 
   out.checkpoint = { book: clipStr(out.checkpoint.book, 24) };
   out.reason = clipStr(out.reason, 40);
   out.decision = Array.isArray(out.decision)
     ? clipStr(out.decision[0] ?? 'replan_or_abort', 32)
     : clipStr(out.decision, 32);
-  if (byteLen(out) < ESCALATION_MAX_BYTES) return out;
+  if (out.blocker && typeof out.blocker === 'object') {
+    out.blocker = {
+      ...(out.blocker.reason ? { reason: clipStr(String(out.blocker.reason), 32) } : {}),
+      ...(out.blocker.at ? { at: out.blocker.at } : {}),
+    };
+  }
+  if (byteLen(out) <= ESCALATION_MAX_BYTES) return out;
+
+  if (out.blocker !== undefined) delete out.blocker;
+  if (byteLen(out) <= ESCALATION_MAX_BYTES) return out;
+
+  if (Array.isArray(out.deficits) && out.deficits.length > 4) {
+    out.deficits = out.deficits.slice(0, 4);
+  }
+  if (byteLen(out) <= ESCALATION_MAX_BYTES) return out;
 
   const total = sumConfirmedNumbers(out.confirmed);
   out.confirmed = total > 0 ? { total } : {};
@@ -318,6 +355,10 @@ export function buildCompactEscalationReceipt({
   out.playbook = clipStr(out.playbook, 24);
   out.reason = clipStr(out.reason, 24);
   out.decision = clipStr(String(out.decision), 24);
+  if (byteLen(out) > ESCALATION_MAX_BYTES) {
+    delete out.readiness;
+    delete out.deficits;
+  }
   return out;
 }
 

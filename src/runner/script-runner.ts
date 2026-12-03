@@ -844,6 +844,9 @@ export class ScriptRunner {
       const truncated={stdout_chars:outOmitted,stdout_lines:outLines,stderr_chars:ledger.chars,stderr_records:ledger.omitted,returned_chars:retOmitted};
       const hasTruncation=outOmitted>0 || outLines>0 || ledger.chars>0 || ledger.omitted>0 || retOmitted>0;
       const recoverablePartialOnly=effects===FX.PARTIAL && Object.keys(recoveredBlocked).length>0;
+      if (terminal.state===J.OK && recoverablePartialOnly && failures.size===0 && nonConfirmedWrites===0 && unconfirmedCoords.length===0 && !writeFenced) {
+        effects=FX.CONFIRMED;
+      }
       const compactEligible=terminal.state===J.OK && (effects===FX.CONFIRMED || recoverablePartialOnly) &&
         failures.size===0 && nonConfirmedWrites===0 && !hasTruncation;
       const progressSummary={

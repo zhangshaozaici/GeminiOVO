@@ -468,7 +468,7 @@ export class FakeBodyAdapter extends BodyPort {
     if (!isEnder) {
       const maxIdx = Math.max(-1, ...normalized.keys());
       const arr = Array.from({ length: Math.max(27, maxIdx + 1) }, (_, i) => normalized.get(i) ?? null);
-      this.containerMemory.recordSnapshot({
+      const rec = this.containerMemory.recordSnapshot({
         epoch: this.epoch,
         dimension: this.dimension(),
         pos,
@@ -476,6 +476,19 @@ export class FakeBodyAdapter extends BodyPort {
         slots: arr,
         updatedAt: Date.now(),
       });
+      if (rec) {
+        this.emit('container_observed', {
+          epoch: rec.epoch,
+          dimension: rec.dimension,
+          pos: rec.canonicalPos,
+          canonicalPos: rec.canonicalPos,
+          partnerPos: rec.partnerPos ?? null,
+          title: rec.title ?? null,
+          containerType: rec.containerType ?? null,
+          slots: rec.slots ?? [],
+          updatedAt: rec.updatedAt,
+        });
+      }
     }
   }
 

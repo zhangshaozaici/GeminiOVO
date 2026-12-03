@@ -1,6 +1,6 @@
 import { Vec3 } from 'vec3';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ContractError, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
+import { BROKEN_REPLACEMENT_BLOCKS, ContractError, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
 import { ActionTxnManager } from '../action-txn.js';
 import { cell, key, offset } from './terrain.js';
 import { admitDigWithQuote, doorCells, EntityIndex, miningEstimate, naturalScaffolds, naturalWaterLanding, NavigationMovements, toolAdmits, breakable, safeClearance, shaftExit, shoreFoothold } from './movements.js';
@@ -518,7 +518,7 @@ export class Executor {
     if (check(false,true)==='already_cleared') return;
     const b=host.rawBlock(pos);
     if (!b) stop('changed');
-    const mark=()=>this.markWrite('dig',pos,[[key(pos),(p: any)=>['air','cave_air','void_air'].includes(blockName(p)) &&
+    const mark=()=>this.markWrite('dig',pos,[[key(pos),(p: any)=>BROKEN_REPLACEMENT_BLOCKS.has(blockName(p)) &&
       (p.stateId==null || p.stateId!==b.stateId)]]);
     try {
       if (host.cut) {

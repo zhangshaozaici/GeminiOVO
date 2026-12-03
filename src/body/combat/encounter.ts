@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
 import { assertLegalCombatTarget } from '../../policy/entity-policy.js';
+import { deriveOperationContext } from '../action-txn.js';
 import { ANCHOR_KINDS, isWithinLeash } from '../autonomy-stack.js';
 import { OFFHAND_SLOT, itemVariantKey } from '../inventory/capacity.js';
 import { equipmentSlots, handSlot } from '../inventory/player-slots.js';
@@ -356,7 +357,7 @@ export class CombatEncounter {
       if (!item || (item.slot === handSlot(bot) && item.name === weaponName())) return false;
       setKeys([]);
       clearShield();
-      await driver.equip(item, { ...op, guard: checkGuard });
+      await driver.equip(item, deriveOperationContext(op, { guard: checkGuard }));
       if (countSwap) weaponSwapCount++;
       handChanged = true;
       recordInput();
@@ -601,7 +602,7 @@ export class CombatEncounter {
             if (fight.preview()?.action !== 'strike') continue;
           }
         }
-        await this._lookAtEntity(live, { ...op, guard: checkGuard });
+        await this._lookAtEntity(live, deriveOperationContext(op, { guard: checkGuard }));
         checkGuard();
         const current = driver.geometry().entityDistance(driver.workPose(), live);
         if (bot.entities[live.id] !== live || !valid(live) || !current.visible || current.distance > snapshot.attackReach ||
@@ -689,7 +690,7 @@ export class CombatEncounter {
     };
     try {
       guard();
-      const restore = { ...op, guard };
+      const restore = deriveOperationContext(op, { guard });
       const current = currentHeld();
       if (!previous) {
         if (current) await driver._unequipHand?.(restore);

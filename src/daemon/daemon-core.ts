@@ -161,6 +161,7 @@ export class DaemonCore {
   connecting?: Promise<any> | null;
   disconnecting?: Promise<any> | null;
   onDrop: (pkt?: Record<string, any>) => void;
+  onContainerObserved: (pkt?: Record<string, any>) => void;
   onEquipmentChange: () => void;
   onServerInventory: (pkt?: Record<string, any>) => void;
   onChat: (msg: Record<string, any>) => void;
@@ -286,6 +287,9 @@ export class DaemonCore {
           this.metrics.recordRecollectedJunk({ count, events:1 });
         }
       }
+    };
+    this.onContainerObserved=(pkt: Record<string, any> = {})=>{
+      this._handleContainerObserved?.(pkt);
     };
     this.onEquipmentChange=()=>{
       const track=this._combatTrack;
@@ -565,6 +569,7 @@ export class DaemonCore {
     this._boundBody.off('reflex',this.onReflex);
     this._boundBody.off?.('vital_trapped',this.onVitalTrapped);
     this._boundBody.off?.('drop',this.onDrop);
+    this._boundBody.off?.('container_observed',this.onContainerObserved);
     this._boundBody.off?.('serverInventory',this.onServerInventory);
     this._boundBody.off?.('serverEquipment',this.onEquipmentChange);
     this._boundBody=null;
@@ -597,6 +602,7 @@ export class DaemonCore {
     body.on('reflex',this.onReflex);
     body.on?.('vital_trapped',this.onVitalTrapped);
     body.on?.('drop',this.onDrop);
+    body.on?.('container_observed',this.onContainerObserved);
     body.on?.('serverInventory',this.onServerInventory);
     body.on?.('serverEquipment',this.onEquipmentChange);
   }

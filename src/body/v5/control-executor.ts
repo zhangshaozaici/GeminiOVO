@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
+import { deriveOperationContext } from '../action-txn.js';
 import { Goals } from '../navigation/index.js';
 import { cell, distance, offset } from '../navigation/terrain.js';
 import {
@@ -41,12 +42,12 @@ export async function executeLook(driver: any, args: Record<string, any> = {}, c
       const entity = bot.entities?.[args.entityId];
       if (!entity || entity.isValid === false || !entity.position) return blocked('target_changed');
       const eyeTarget = offset(entity.position, 0, entity.eyeHeight ?? (entity.height ?? 1) * 0.5, 0);
-      await driver.lookAt(eyeTarget, { ...op, instant });
+      await driver.lookAt(eyeTarget, deriveOperationContext(op, { instant }));
     } else if (hasTo) {
       if (!['x', 'y', 'z'].every((k) => Number.isFinite(args.to[k]))) {
         throw wholeNotSent(error(E.BAD_ARGUMENT, 'Look { to } requires finite x, y, z.', undefined));
       }
-      await driver.lookAt(args.to, { ...op, instant });
+      await driver.lookAt(args.to, deriveOperationContext(op, { instant }));
     } else {
       guard();
       const targetYaw = hasYaw ? args.yaw : (bot.entity?.yaw ?? 0);
@@ -486,7 +487,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
         stepAwayPos = corridor.stepAwayPos;
       }
       if (aimPoint && typeof driver.aimOnWire === 'function' && typeof bot.lookAt === 'function') {
-        await driver.aimOnWire(aimPoint, { ...op, markFirstInput: undefined });
+        await driver.aimOnWire(aimPoint, deriveOperationContext(op, { markFirstInput: undefined }));
       }
     }
 
@@ -575,7 +576,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
           return await driver.runNavigation(
             Goals.within(targetPos, radius),
             { mode: 'safe', maxBreak: 0, maxPlace: 0 },
-            { ...op, timeoutMs: navTimeoutMs }
+            deriveOperationContext(op, { timeoutMs: navTimeoutMs })
           );
         } catch (navErr) {
           if (navErr instanceof ContractError && (navErr.code === E.NO_PATH || navErr.code === E.TIMEOUT)) {

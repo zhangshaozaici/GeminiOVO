@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
+import { deriveOperationContext } from '../action-txn.js';
 import { notSent, uncertain } from '../placement-verifier.js';
 import { sendArmSwing, sendBlockPlace } from '../protocol/input-763.js';
 import { isEyeSubmerged, quoteDig } from '../world/work-quote.js';
@@ -674,7 +675,7 @@ export const digAndPlaceDriverMethods = {
       for (let attempt=0;attempt<2;attempt++) {
         const timeoutMs=deadline-Date.now();
         if (timeoutMs<=0) throw error(E.TIMEOUT,'Dig approach deadline expired.',undefined);
-        const reach=await this.approachBlock(pos,name,{...op,timeoutMs},{
+        const reach=await this.approachBlock(pos,name,deriveOperationContext(op,{timeoutMs}),{
           exclude,direct:ctx.direct || !autoApproach,
           accept:(b: any)=>{
             const reason=changedDigTarget(b,expectedBlock);

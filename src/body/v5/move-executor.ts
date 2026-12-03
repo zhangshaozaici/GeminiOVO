@@ -1,4 +1,5 @@
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
+import { deriveOperationContext } from '../action-txn.js';
 import { uncertain } from '../placement-verifier.js';
 import { ANCHOR_KINDS, FATAL_HAZARDS } from '../autonomy-stack.js';
 import { Goals, Locomotion, routeSpec } from '../navigation/index.js';
@@ -61,7 +62,7 @@ export const moveExecutorMethods = {
         const motion=new Locomotion({t:this.terrain(),bot,source:this});
         const sample=!s.ended && s.gate?.done && bot.health>0 ? this._sampleReflexMotion(motion) : null;
         if (sample?.hazard===hazard) {
-          const intent=this.reflexContext('mc.move',args,{ ...op,reflexHazard:hazard });
+          const intent=this.reflexContext('mc.move',args,deriveOperationContext(op,{ reflexHazard:hazard }));
           if (intent?.exitKey || hazard==='drowning') {
             const plans=this.vitalExits(motion,hazard,sample.breath);
             const vitalPlan=intent?.exitKey ? plans.find((x: any)=>x.exitKey===intent.exitKey) : (plans.find((x: any)=>!x.requiresDig) ?? plans[0]);
@@ -201,7 +202,7 @@ export const moveExecutorMethods = {
         }
       }
       const boundedGoal=leash && !goal.leash ? Goals.withLeash(goal,leash) : goal;
-      const r=await this.runNavigation(boundedGoal,spec,{ ...op,timeoutMs:args.timeoutMs ?? (hazard ? 4000 : 30000) });
+      const r=await this.runNavigation(boundedGoal,spec,deriveOperationContext(op,{ timeoutMs:args.timeoutMs ?? (hazard ? 4000 : 30000) }));
       const {mutationRecord}=op;
       const pos=r.pos ?? xyz(bot.entity.position), edits=r.edits ?? {broken:0,placed:0};
       const hadEdits=Boolean(edits.broken || edits.placed || edits.opened || mutationRecord?.hasConfirmedMutation?.());

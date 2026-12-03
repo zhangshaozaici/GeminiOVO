@@ -588,8 +588,33 @@ export class MissionSupervisor {
         });
       };
 
-      const escalateResult = ({ reason, state = J.OK, error = null, decision, stall = null }: { reason?: any; state?: string; error?: any; decision?: any; stall?: any } = {}): Record<string, any> => {
+      let lastSegRetObj: Record<string, any> | null = null;
+      const resolveEscalationErrorCode = (reason: any): string => {
+        if (aggEffects === FX.UNKNOWN || reason === 'unknown_effects' || reason === 'unconfirmed_effect' || reason === E.UNCONFIRMED_EFFECT) {
+          return E.UNCONFIRMED_EFFECT;
+        }
+        const r = String(reason ?? '').toLowerCase();
+        if (r === 'protected_region' || reason === E.PROTECTED_REGION) return E.PROTECTED_REGION;
+        if (r === 'no_path' || reason === E.NO_PATH) return E.NO_PATH;
+        if (r === 'out_of_reach' || reason === E.OUT_OF_REACH) return E.OUT_OF_REACH;
+        if (r === 'policy_denied' || reason === E.POLICY_DENIED) return E.POLICY_DENIED;
+        if (r === 'timeout' || r === 'wall_clock_exhausted' || reason === E.TIMEOUT) return E.TIMEOUT;
+        return E.OBJECTIVE_BLOCKED;
+      };
+
+      const escalateResult = ({ reason, state = J.ERROR, error = null, decision, stall = null, readiness, deficits, blocker }: { reason?: any; state?: string; error?: any; decision?: any; stall?: any; readiness?: any; deficits?: any; blocker?: any } = {}): Record<string, any> => {
         aggCompactEligible = false;
+        const resolvedState = state === J.OK ? J.ERROR : state;
+        const resolvedCode = error?.code && !(error.code === E.UNCONFIRMED_EFFECT && aggEffects !== FX.UNKNOWN)
+          ? error.code
+          : resolveEscalationErrorCode(reason);
+        const resolvedError = error && !(error.code === E.UNCONFIRMED_EFFECT && aggEffects !== FX.UNKNOWN)
+          ? error
+          : normalizeError(new ContractError(
+              resolvedCode,
+              `Playbook "${invocation.playbook}" blocked: ${String(reason ?? 'unrecoverable_blocker')}`,
+              { details: { playbook: invocation.playbook, reason: String(reason ?? 'unrecoverable_blocker') } }
+            ));
         const receipt = buildCompactEscalationReceipt({
           playbook: invocation.playbook,
           checkpoint,
@@ -598,11 +623,14 @@ export class MissionSupervisor {
           reason,
           attempts: checkpoint.attempts,
           decision: decision !== undefined ? decision : suggestEscalationDecision(reason),
+          readiness: readiness !== undefined ? readiness : lastSegRetObj?.readiness,
+          deficits: deficits !== undefined ? deficits : lastSegRetObj?.deficits,
+          blocker: blocker !== undefined ? blocker : (lastSegRetObj?.blocker ?? aggFirstBlocker),
         });
         if (stall) receipt.stall = stall;
         return buildAggregatedResult({
-          state,
-          ...(error && { error }),
+          state: resolvedState,
+          error: resolvedError,
           returned: receipt,
           clearSolvedBlocker: false,
         });
@@ -937,6 +965,9 @@ export class MissionSupervisor {
       const stockComplete = () => stockGoal && primaryCheckpoint.remaining === 0;
       const completeStock = (retObj: Record<string, any> = {}) => {
         onVerified?.();
+        if (aggEffects === FX.PARTIAL && aggUnconfirmed.length === 0 && !objectiveState?.unresolvedDispatch) {
+          aggEffects = FX.CONFIRMED;
+        }
         const { reason, decision, continue:more, escalation, ...fields } = retObj;
         const confirmedByItem = { ...primaryCheckpoint.confirmed };
         const confirmed = typeof retObj.confirmed === 'object' && retObj.confirmed !== null
@@ -1127,6 +1158,7 @@ export class MissionSupervisor {
 
         const ret = segRes.returned;
         const retObj = ret && typeof ret === 'object' && !Array.isArray(ret) ? ret : null;
+        if (retObj) lastSegRetObj = retObj;
         const retStatus = typeof retObj?.status === 'string' ? retObj.status : null;
         const reason = retObj?.reason ?? segRes.error?.details?.reason;
         const isResumableReflexPause = classifyReceipt({ ...retObj, effects: mergeEffects(segRes.effects, retObj?.effects), reason }).isReflexPause;
@@ -1158,6 +1190,9 @@ export class MissionSupervisor {
         const isPartialComplete = isCleanPrimary && segRes.effects === FX.PARTIAL && retStatus === 'ok' && hasObjectiveEvidence;
         if (isConfirmedComplete || isPartialComplete) {
           if (aggEffects !== FX.UNKNOWN) onVerified?.();
+          if (aggEffects === FX.PARTIAL && aggUnconfirmed.length === 0 && !segDispatchUnknown && !objectiveState?.unresolvedDispatch) {
+            aggEffects = FX.CONFIRMED;
+          }
           const isItemObjective = Boolean(invocation.playbook && ITEM_OBJECTIVE_PLAYBOOKS.has(invocation.playbook));
           const filteredRetConfirmed =
             isItemObjective &&

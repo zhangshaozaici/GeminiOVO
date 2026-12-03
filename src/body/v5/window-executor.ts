@@ -254,7 +254,11 @@ function resolveWindowState(driver: any) {
  * Pure read-only snapshot of the current player or open container/workstation window.
  */
 export function inspectWindow(driver: any) {
-  return resolveWindowState(driver);
+  const state = resolveWindowState(driver);
+  if (!state.isPlayerInventory && typeof driver._recordOpenedContainerSnapshot === 'function') {
+    driver._recordOpenedContainerSnapshot(driver.session);
+  }
+  return state;
 }
 
 function captureScopedSlots(scope: any, slots: any) {

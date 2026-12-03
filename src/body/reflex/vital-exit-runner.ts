@@ -1,4 +1,5 @@
 import { ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
+import { deriveOperationContext } from '../action-txn.js';
 import { Executor, Locomotion, routeSpec } from '../navigation/index.js';
 import { isStableWaterExit } from '../navigation/locomotion.js';
 import { cell, distance, key } from '../navigation/terrain.js';
@@ -28,7 +29,7 @@ export const vitalExitRunnerMethods = {
       if(performance.now()>=end)throw error(E.TIMEOUT,'Vital exit deadline expired.',undefined);
     };
     const edits={broken:0,placed:0,opened:0};
-    ex=new Executor(host,routeSpec(spec),{...op,signal:localAbort.signal,guard,dimension,goal,deadlineMs:end},edits);
+    ex=new Executor(host,routeSpec(spec),deriveOperationContext(op,{signal:localAbort.signal,guard,dimension,goal,deadlineMs:end}),edits);
     const startOx=ex.motion.oxygenLevel();
     const startAir=ex.motion.airSupply();
     const forced=()=>ex.correct();

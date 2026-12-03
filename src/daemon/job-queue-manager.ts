@@ -778,7 +778,15 @@ export const jobQueueManagerMethods = {
       const phases=result.phases??{};
       if (!plan && !isPlaybook) this.metrics.recordRunnerPhases(phases);
       let yielded=Boolean(job.yieldRequested && !job.stopping);
-      let needRevoke=(result.state!==J.OK && !yielded) || job.stopping || Boolean(lease.write);
+      const isCleanObjectiveBlocked=Boolean(
+        result.state===J.ERROR &&
+        result.effects!==FX.UNKNOWN &&
+        !lease.write &&
+        !job.stopping &&
+        !yielded &&
+        (result.error?.code===E.OBJECTIVE_BLOCKED || result.returned?.status==='escalate')
+      );
+      let needRevoke=(result.state!==J.OK && !yielded && !isCleanObjectiveBlocked) || job.stopping || Boolean(lease.write);
       if (!needRevoke && this.arbiter.lease===lease) {
         try {
           let rel=this.body.releaseControlKeys?.();
@@ -823,7 +831,7 @@ export const jobQueueManagerMethods = {
         this.ownerChat?.triggerMicroExpression?.('turn',{ ownerName:job.yieldOwnerName ?? null });
       }
       const markHandover=()=>{
-        if (result.state!==J.OK || job.stopping || this.epoch!==lease.epoch || this.state!==C.READY ||
+        if ((result.state!==J.OK && !isCleanObjectiveBlocked) || job.stopping || this.epoch!==lease.epoch || this.state!==C.READY ||
             this.stopLatch.halted || this.active || this._reflexTransition ||
             this.arbiter.lease || this.arbiter.revoking || this.arbiter.dirty) return;
         this.handoverSince=performance.now();
@@ -844,12 +852,23 @@ export const jobQueueManagerMethods = {
             yielded ? 'owner_query_yield' : job.planBlocker?.reason ?? result.error?.code ?? job.revokeReason ?? 'pipeline_interrupted',
           requires_revision:result.effects===FX.UNKNOWN || job.planBlocker?.requires_revision===true,
         } : null;
-        if (plan.state===P.NEEDS_ATTENTION && result.state===J.OK) result={ ...result,state:J.ERROR,
-          error:normalizeError(new ContractError(E.UNCONFIRMED_EFFECT,'Pipeline did not verify the current objective.',{ details:plan.blocker })) };
+        if (plan.state===P.NEEDS_ATTENTION && result.state===J.OK) {
+          const isUnknownPlanBlocker=result.effects===FX.UNKNOWN || plan.blocker?.reason==='unknown_effects';
+          const blockerCode=isUnknownPlanBlocker ? E.UNCONFIRMED_EFFECT : E.OBJECTIVE_BLOCKED;
+          result={ ...result,state:J.ERROR,
+            error:normalizeError(new ContractError(
+              blockerCode,
+              isUnknownPlanBlocker
+                ? 'Pipeline did not verify the current objective.'
+                : `Pipeline objective blocked: ${plan.blocker?.reason ?? 'objective_unverified'}.`,
+              { details:plan.blocker }
+            )) };
+        }
       } else if (objectiveVerified && result.state===J.OK && result.effects!==FX.UNKNOWN) {
         this.ownerChat.handleMilestone({ playbook:invocation.playbook, episode:id, phase:'verified', silent:invocation.params?.silent===true });
       }
-      const countError=result.state===J.ERROR && !job.callErrored;
+      const isCleanDeclarativeEscalation=Boolean(isCleanObjectiveBlocked && result.returned?.status==='escalate');
+      const countError=result.state===J.ERROR && !job.callErrored && !isCleanDeclarativeEscalation;
       if (countError) job.erroredCounted=true;
       let topCap=null, topCapCalls=0;
       for (const [k,v] of jobCapCounts) { if (v>topCapCalls) { topCap=k; topCapCalls=v; } }
