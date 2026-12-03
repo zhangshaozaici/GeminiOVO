@@ -1,8 +1,26 @@
 import { isInteractiveBlock } from '../world/driver-helpers.js';
 import { computeAirMarginMs, estimateTimeToNearestAirMs, isPoseSubmerged, quoteDig } from '../world/work-quote.js';
 import { MiningCache, checkAdjacentDigSafety } from './mining-cache.js';
+import { WorldGeometry } from './work-geometry.js';
+import { cell, key } from './terrain.js';
+import { isFallingBlockName, isFireBlockName, isLavaBlockName, isWaterBlockName, isWaterloggedState } from '../../contracts/index.js';
 
 export { MiningCache, checkAdjacentDigSafety };
+
+const SIX_NEIGHBORS = Object.freeze([
+  [0, 1, 0],
+  [0, -1, 0],
+  [1, 0, 0],
+  [-1, 0, 0],
+  [0, 0, 1],
+  [0, 0, -1],
+]);
+const HORIZ_FOUR = Object.freeze([
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+]);
 
 const UNBREAKABLE_OR_UTILITY_NAMES = new Set([
   'bedrock', 'barrier', 'command_block', 'chain_command_block', 'repeating_command_block',
@@ -149,4 +167,220 @@ export function admitDigFast(terrain: any, pose: any, targetPos: any, { allowWat
     return { ok: false, reason: QUOTE_DIG_REASON_MAP[fast.reason as string] ?? 'unsafe_edit' };
   }
   return { ok: true };
+}
+
+/**
+ * Single-source A* dig expansion admission that explicitly preserves all 6 safety
+ * invariants of `quoteDig` while bypassing redundant 36-ray scans and tool re-selection:
+ *   1. 6-neighbor lava (including dy = -1) & grounded self-support check
+ *   2. Overhead pointed_dripstone check
+ *   3. Overhead dy = +1 write-fence & unloaded check
+ *   4. Dry-stance overhead water block & DigAndPillar `requireAirPocket: true` water/falling check
+ *   5. Submerged airMarginMs / floatMargin breath reserve check
+ *   6. Fast reach hit check with single-target `geom.hit('dig', pose, targetPos)` fallback
+ */
+export function admitDigExpansion({
+  terrain,
+  pose,
+  targetPos,
+  block = null,
+  allowWater = true,
+  requireAirPocket = false,
+  corridorCells = [],
+  approachMs = 0,
+  costMs = 0,
+  receiptTailMs = 180,
+  airSupply = null,
+  oxygenLevel = null,
+  fastDigHit = null,
+  geom = null,
+  allowSelfDrop = false,
+}: Record<string, any> = {}) {
+  if (!terrain || !pose?.feet || !targetPos) return { ok: false, reason: 'unloaded' };
+  const tx = Math.floor(targetPos.x);
+  const ty = Math.floor(targetPos.y);
+  const tz = Math.floor(targetPos.z);
+  const b = block ?? terrain.at({ x: tx, y: ty, z: tz });
+  if (!b?.loaded) return { ok: false, reason: 'unloaded' };
+  if (b.fenced || terrain.isWriteFenced?.({ x: tx, y: ty, z: tz })) return { ok: false, reason: 'write_fence' };
+  if (!breakable(b) || b.isHazard || b.isWater || b.isLava || b.isAir) {
+    return { ok: false, reason: 'unsafe_edit' };
+  }
+
+  const feet = pose.feet;
+  const width = pose.width ?? 0.6;
+  const half = width / 2;
+  const bodyMinX = Math.floor(feet.x - half + 1e-4);
+  const bodyMaxX = Math.floor(feet.x + half - 1e-4);
+  const bodyMinZ = Math.floor(feet.z - half + 1e-4);
+  const bodyMaxZ = Math.floor(feet.z + half - 1e-4);
+  const bodyOverlapsCol = (cx: number, cz: number) => cx >= bodyMinX && cx <= bodyMaxX && cz >= bodyMinZ && cz <= bodyMaxZ;
+
+  const submerged = isPoseSubmerged(terrain, pose);
+  const footInWater = Boolean(terrain.at(feet)?.isWater);
+  const grounded = pose.onGround !== undefined
+    ? Boolean(pose.onGround)
+    : (() => {
+        const sy = terrain.surfaceAt?.(feet);
+        return sy !== null && sy !== undefined && Math.abs(feet.y - sy) <= 0.1;
+      })();
+
+  // Invariant 1a: grounded stance support check
+  if (grounded) {
+    const supportY = Math.floor(feet.y - 0.01);
+    let anyLoaded = false;
+    let anyUnloaded = false;
+    for (let cx = bodyMinX; cx <= bodyMaxX; cx++) {
+      for (let cz = bodyMinZ; cz <= bodyMaxZ; cz++) {
+        const sb = terrain.at({ x: cx, y: supportY, z: cz });
+        if (!sb?.loaded) anyUnloaded = true;
+        else if (sb.isSolidFloor) anyLoaded = true;
+      }
+    }
+    if (anyUnloaded && !anyLoaded) return { ok: false, reason: 'unloaded' };
+  }
+
+  // Invariant 1b: breaking block directly beneath stance
+  if (bodyOverlapsCol(tx, tz) && ty === Math.floor(feet.y - 0.01)) {
+    let landed = false;
+    for (let dy = -1; dy >= -4; dy--) {
+      const below = terrain.at({ x: tx, y: ty + dy, z: tz });
+      if (!below?.loaded) return { ok: false, reason: 'unloaded' };
+      if (below.isLava || below.isHazard || isLavaBlockName(below.name)) return { ok: false, reason: 'unsafe_edit' };
+      if (below.isSolidFloor || below.isWater) {
+        landed = true;
+        break;
+      }
+    }
+    if (!landed && !allowSelfDrop) return { ok: false, reason: 'unsafe_edit' };
+  }
+
+  let corridorSet: Set<string> | null = null;
+  const getCorridor = () => {
+    if (!corridorSet) {
+      corridorSet = new Set();
+      for (const p of corridorCells) {
+        if (p && Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z)) {
+          corridorSet.add(key(cell(p)));
+        }
+      }
+    }
+    return corridorSet;
+  };
+
+  let waterInrushSide = false;
+
+  // Invariants 1c, 2, 3, 4: 6-neighbor check (including dy = -1)
+  for (let i = 0; i < SIX_NEIGHBORS.length; i++) {
+    const [dx, dy, dz] = SIX_NEIGHBORS[i];
+    const nPos = { x: tx + dx, y: ty + dy, z: tz + dz };
+    const n = terrain.at(nPos);
+    if (!n?.loaded) {
+      if (dy === 1) return { ok: false, reason: 'unloaded' };
+      continue;
+    }
+    const name = n.name;
+    // Invariant 1c: 6-neighbor lava/fire (includes dy = -1)
+    if (n.isLava || isLavaBlockName(name) || isFireBlockName(name)) {
+      return { ok: false, reason: 'unsafe_edit' };
+    }
+    if (dy === 1) {
+      // Invariant 3: overhead write fence
+      if (n.fenced || terrain.isWriteFenced?.(nPos)) {
+        return { ok: false, reason: 'write_fence' };
+      }
+      // Invariant 2: overhead pointed_dripstone
+      if (n.isPointedDripstone) {
+        return { ok: false, reason: 'unsafe_edit' };
+      }
+      // Invariant 4a: dry stance overhead water & requireAirPocket overhead water
+      if (n.isWater || isWaterBlockName(name) || isWaterloggedState(n)) {
+        if (requireAirPocket || (!submerged && !footInWater)) {
+          return { ok: false, reason: 'unsafe_edit' };
+        }
+        if (allowWater === false) return { ok: false, reason: 'unsafe_edit' };
+      }
+      // Falling gravel/sand overhead: check lava above falling column; block only if hits bot, corridor, or requireAirPocket
+      if (n.isFalling || isFallingBlockName(name)) {
+        for (let ay = ty + 2; ay <= ty + 6; ay++) {
+          const ab = terrain.at({ x: tx, y: ay, z: tz });
+          if (!ab?.loaded) break;
+          if (ab.isLava || isLavaBlockName(ab.name)) return { ok: false, reason: 'unsafe_edit' };
+          if (!ab.isFalling && !isFallingBlockName(ab.name)) break;
+        }
+        if (!isFallingBlockName(b.name)) {
+          const hitsBot = bodyOverlapsCol(tx, tz) && feet.y <= ty + 1 + 1e-4;
+          const cor = getCorridor();
+          let hitsCorridor = cor.has(`${tx},${ty},${tz}`);
+          if (!hitsCorridor) {
+            for (let fy = ty - 1; fy >= ty - 4; fy--) {
+              const fb = terrain.at({ x: tx, y: fy, z: tz });
+              if (!fb?.loaded || fb.isSolidFloor || fb.shapes?.length) break;
+              if (cor.has(`${tx},${fy},${tz}`)) {
+                hitsCorridor = true;
+                break;
+              }
+            }
+          }
+          if (hitsBot || hitsCorridor || requireAirPocket) {
+            return { ok: false, reason: 'unsafe_edit' };
+          }
+        }
+      }
+    } else if (dy === 0 && (n.isWater || isWaterBlockName(name) || isWaterloggedState(n))) {
+      waterInrushSide = true;
+      // Invariant 4b: requireAirPocket (DigAndPillar) rejects side water inrush
+      if (requireAirPocket && (!n.isWaterVolume || Number(n.properties?.level ?? 0) < 7)) {
+        return { ok: false, reason: 'unsafe_edit' };
+      }
+      if (allowWater === false && !submerged && !footInWater) {
+        const under = terrain.at({ x: tx, y: ty - 1, z: tz });
+        const spreads = under?.loaded && (under.isSolidFloor || under.shapes?.length > 0);
+        const cor = getCorridor();
+        const entersBot = (bodyOverlapsCol(tx, tz) && Math.abs(feet.y - ty) <= 1.5) ||
+          (spreads && Math.abs(feet.y - ty) <= 1.5 && HORIZ_FOUR.some(([hx, hz]) => bodyOverlapsCol(tx + hx, tz + hz)));
+        const entersCorridor = cor.has(`${tx},${ty},${tz}`) ||
+          (spreads && HORIZ_FOUR.some(([hx, hz]) => cor.has(`${tx + hx},${ty},${tz + hz}`)));
+        if (entersBot || entersCorridor) return { ok: false, reason: 'unsafe_edit' };
+      }
+    }
+  }
+
+  // Invariant 5: submerged breath margin & floatMargin
+  const resolvedAirSupply = airSupply ?? pose.airSupply ?? null;
+  const resolvedOxygen = oxygenLevel ?? pose.oxygenLevel ?? null;
+  const airTracked = Number.isFinite(resolvedAirSupply ?? resolvedOxygen);
+  if (submerged && airTracked) {
+    const timeToNearestAirMs = estimateTimeToNearestAirMs(terrain, feet, { eyeHeight: pose.eyeHeight ?? 1.62 });
+    const expectedMs = !grounded ? costMs * 5 : costMs;
+    const airMarginMs = computeAirMarginMs({
+      airSupply: resolvedAirSupply,
+      oxygenLevel: resolvedOxygen,
+      approachMs,
+      expectedMs,
+      receiptTailMs,
+      timeToNearestAirMs,
+    });
+    if (Number.isFinite(airMarginMs) && airMarginMs <= 0) {
+      return { ok: false, reason: 'unsafe_edit' };
+    }
+  }
+
+  // Invariant 6: fast reach hit, falling back only on miss to single-target geom.hit('dig')
+  const fastHit = typeof fastDigHit === 'function' ? fastDigHit(targetPos) : fastDigHit;
+  if (!fastHit) {
+    const eyeY = feet.y + (pose.eyeHeight ?? 1.62);
+    const dx = tx + 0.5 - feet.x;
+    const dy = ty + 0.5 - eyeY;
+    const dz = tz + 0.5 - feet.z;
+    if (dx * dx + dy * dy + dz * dz > 5.5 * 5.5) {
+      return { ok: false, reason: 'no_pose' };
+    }
+    const g = geom ?? new WorldGeometry(terrain);
+    if (!g.hit('dig', pose, { x: tx, y: ty, z: tz })) {
+      return { ok: false, reason: 'no_pose' };
+    }
+  }
+
+  return { ok: true, waterInrush: waterInrushSide };
 }

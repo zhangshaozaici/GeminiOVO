@@ -308,6 +308,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
     let finishSeq: any = null;
     let cancelSeq: any = null;
     let swingInterval: any = null;
+    let mediumCheckInterval: any = null;
     let waitTimeout: any = null;
     let confirmTimer: any = null;
     let listenersCleaned = false;
@@ -337,6 +338,10 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       if (swingInterval) {
         clearInterval(swingInterval);
         swingInterval = null;
+      }
+      if (mediumCheckInterval) {
+        clearInterval(mediumCheckInterval);
+        mediumCheckInterval = null;
       }
       if (waitTimeout) {
         clearTimeout(waitTimeout);
@@ -704,23 +709,30 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       swingInterval = setInterval(() => {
         if (state !== DIG_STATES.STARTED) return;
         bot.swingArm?.();
-        // Dynamically extend dig timer if player lifted off ground or eyes entered water mid-dig
-        const curNotOnGround = bot.entity?.onGround === false;
-        const curInWater = isWaterBlock(bot._getBlockAtEyeLevel?.());
-        if ((curNotOnGround && !initialNotOnGround) || (curInWater && !initialInWater)) {
-          initialNotOnGround = initialNotOnGround || curNotOnGround;
-          initialInWater = initialInWater || curInWater;
-          const recomputed = typeof bot.digTime === 'function' ? bot.digTime(block) : computeDigTime(block);
-          if (Number.isFinite(recomputed) && recomputed > plannedDelayMs) {
-            plannedDelayMs = Math.min(recomputed, plannedDelayMs * 5 + 200);
-            const rem = Math.max(50, plannedDelayMs - (performance.now() - startedAtMono));
-            if (waitTimeout) clearTimeout(waitTimeout);
-            waitTimeout = setTimeout(finishDigging, rem);
-            waitTimeout.unref?.();
-          }
-        }
       }, swingIntervalMs);
       swingInterval.unref?.();
+
+      // Sample onGround / underwater eye state every tick (50ms), decoupled from 350ms arm swing.
+      if (plannedDelayMs > 0) {
+        mediumCheckInterval = setInterval(() => {
+          if (state !== DIG_STATES.STARTED) return;
+          const curNotOnGround = bot.entity?.onGround === false;
+          const curInWater = isWaterBlock(bot._getBlockAtEyeLevel?.());
+          if ((curNotOnGround && !initialNotOnGround) || (curInWater && !initialInWater)) {
+            initialNotOnGround = initialNotOnGround || curNotOnGround;
+            initialInWater = initialInWater || curInWater;
+            const recomputed = typeof bot.digTime === 'function' ? bot.digTime(block) : computeDigTime(block);
+            if (Number.isFinite(recomputed) && recomputed > plannedDelayMs) {
+              plannedDelayMs = Math.min(recomputed, plannedDelayMs * 5 + 200);
+              const rem = Math.max(50, plannedDelayMs - (performance.now() - startedAtMono));
+              if (waitTimeout) clearTimeout(waitTimeout);
+              waitTimeout = setTimeout(finishDigging, rem);
+              waitTimeout.unref?.();
+            }
+          }
+        }, 50);
+        mediumCheckInterval.unref?.();
+      }
 
       waitTimeout = setTimeout(finishDigging, plannedDelayMs);
       waitTimeout.unref?.();

@@ -459,155 +459,84 @@ export function createCoreHelpers(mc, state = {}) {
     });
   };
 
-  const moveSegmented = async (target, opts = {}) => {
+  const moveSegmented = async (target, o = {}) => {
     if (!mc) throw new Error('mc is required for moveSegmented.');
-    const route = opts.route ?? 'wilderness';
-    const rawRange = opts.range ?? (opts.near ? 3 : 1.5);
-    const mcMoveRange = Math.max(0, Math.min(8, rawRange));
-    const totalTimeoutMs = opts.timeoutMs ?? 25_000;
-    const maxRetries = opts.maxRetries ?? 2;
-    const startedAt = Date.now();
-    const clampMs = (ms) => Math.max(1000, Math.min(120_000, Math.floor(ms)));
-    const remCap = (cap, used) => route === 'safe' ? 0 : Math.max(0, cap - used);
-    let snap = opts.snap ?? null, cur = snap?.pos ?? null, totalBroken = 0, totalPlaced = 0, attempts = 0, effects = 'confirmed';
-
-    const goalPos = opts.entityId != null ? null : (opts.near ?? opts.to ?? target);
-    const goalTarget = goalPos ? (opts.near ? { x: Math.floor(goalPos.x) + 0.5, y: Math.floor(goalPos.y) + 0.5, z: Math.floor(goalPos.z) + 0.5 } : goalPos) : null;
-    const moveResult = (reached, ov = {}) => ({
-      ...(ov.raw ?? {}),
-      status: ov.status ?? (reached ? 'ok' : 'blocked'),
-      reached,
-      ...(cur && { pos: cur }),
-      ...(goalTarget && cur && { distance: dist3(cur, reached ? goalTarget : goalPos) }),
-      edits: { broken: totalBroken, placed: totalPlaced },
-      attempts,
-      effects,
-      ...(ov.reason !== undefined && { reason: ov.reason }),
-    });
-    const unkResult = (r) => moveResult(false, { raw: r, reason: r.reason });
-
-    const runMoveHop = async (args, caps) => {
-      let res, remaining;
+    const rt = o.route ?? 'wilderness', rr = o.range ?? (o.near ? 3 : 1.5), mr = Math.max(0, Math.min(8, rr));
+    const lim = o.timeoutMs ?? 25_000, mrty = o.maxRetries ?? 2, t0 = Date.now();
+    const rc = (c, u) => (rt === 'safe' ? 0 : Math.max(0, c - u));
+    let sn = o.snap ?? null, cur = sn?.pos ?? null, brk = 0, plc = 0, att = 0, fx = 'confirmed';
+    const ro = { ...(o.allowBridge !== undefined && rt === 'wilderness' && { allowBridge: o.allowBridge }), ...(o.allowPillar !== undefined && rt === 'wilderness' && { allowPillar: o.allowPillar }), ...(o.leash && { leash: o.leash }) };
+    const hop = async (a, caps) => {
+      let r, rem;
       do {
-        res = await retryOnReflexPause(async () => {
-          remaining = { maxBreak: remCap(caps.maxBreak, totalBroken), maxPlace: remCap(caps.maxPlace, totalPlaced) };
-          const left = totalTimeoutMs - (Date.now() - startedAt);
-          if (attempts > 0 && left < 1000) return { reason: 'timeout' };
-          attempts++;
-          const r = await mc.move({ ...args, ...moveEditCaps(remaining), timeoutMs: clampMs(left) });
-          totalBroken += r?.edits?.broken ?? 0;
-          totalPlaced += r?.edits?.placed ?? 0;
-          if (r?.pos) cur = r.pos;
-          const proof = classifyReceipt(r);
-          if (proof.isUnknown) effects = 'unknown';
-          else if (proof.isPartial) effects = 'partial';
-          return r;
+        r = await retryOnReflexPause(async () => {
+          rem = { maxBreak: rc(caps.maxBreak, brk), maxPlace: rc(caps.maxPlace, plc) };
+          const left = lim - (Date.now() - t0);
+          if (att > 0 && left < 1000) return { reason: 'timeout' };
+          att++;
+          const res = await mc.move({ ...a, ...moveEditCaps(rem), timeoutMs: Math.max(1000, Math.min(120_000, Math.floor(left))) });
+          brk += res?.edits?.broken ?? 0; plc += res?.edits?.placed ?? 0;
+          if (res?.pos) cur = res.pos;
+          const pr = classifyReceipt(res);
+          if (pr.isUnknown) fx = 'unknown'; else if (pr.isPartial && fx !== 'unknown') fx = 'partial';
+          return res;
         });
-      } while (effects !== 'unknown' && canContinueEditLeg(res, remaining) && Date.now() - startedAt + 1000 <= totalTimeoutMs);
-      return res;
+      } while (fx !== 'unknown' && canContinueEditLeg(r, rem) && Date.now() - t0 + 1000 <= lim);
+      return r;
     };
-
-    const routeOpts = {
-      ...(opts.allowBridge !== undefined && route === 'wilderness' && { allowBridge: opts.allowBridge }),
-      ...(opts.allowPillar !== undefined && route === 'wilderness' && { allowPillar: opts.allowPillar }),
-      ...(opts.leash && { leash: opts.leash }),
-    };
-
-    if (opts.entityId != null) {
-      const res = await runMoveHop({
-        entityId: opts.entityId, range: mcMoveRange, route, ...routeOpts,
-      }, { maxBreak: opts.maxBreak ?? 16, maxPlace: opts.maxPlace ?? 16 });
-      return res && typeof res === 'object' ? { ...res, edits: { broken: totalBroken, placed: totalPlaced }, effects, attempts } : res;
+    if (o.entityId != null) {
+      const r = await hop({ entityId: o.entityId, range: mr, route: rt, ...ro }, { maxBreak: o.maxBreak ?? 16, maxPlace: o.maxPlace ?? 16 });
+      return r && typeof r === 'object' ? { ...r, edits: { broken: brk, placed: plc }, effects: fx, attempts: att } : r;
     }
-
-    const isWithinGoal = (p) => (!opts.near && dist3(p, goalPos) <= rawRange);
-    if (!snap) snap = await mc.observe({ what: 'state' });
-    cur = snap?.pos;
-    if (!cur) return moveResult(false, { reason: 'position_unobserved' });
-    let totalDist = dist3(cur, goalPos);
-    if (isWithinGoal(cur)) return moveResult(true);
-
-    const hasExplicitSeg = Number.isFinite(opts.segmentDist) && opts.segmentDist > 0;
-    const requestedSpan = hasExplicitSeg ? Math.max(1, opts.segmentDist) : 48;
-    const segmentDist = Math.abs(cur.y - goalPos.y) > 24 ? Math.min(requestedSpan, 24) : requestedSpan;
-    const maxHops = Number.isFinite(segmentDist) ? Math.max(2, Math.ceil(totalDist / segmentDist) + 2) : 1;
-    let hopBudget = maxHops, relaxedRecoveryUsed = false;
-    const defaultPlace = 16;
-    const totalMaxBreak = opts.maxBreak ?? (hasExplicitSeg ? Math.min(128, Math.max(16, maxHops * 12)) : 32);
-    const totalMaxPlace = opts.maxPlace ?? (hasExplicitSeg ? Math.min(128, Math.max(16, maxHops * 12)) : defaultPlace);
-    const budgetCaps = { maxBreak: totalMaxBreak, maxPlace: totalMaxPlace };
-    const isRetryable = (r) => !classifyReceipt(r).isUnknown && (r?.status === 'blocked' || r?.status === 'partial') &&
-      (classifyReceipt(r).isNotSent || r?.reason === 'search_budget' || r?.reason === 'no_stance') &&
-      (r.reason === undefined || RETRYABLE_MOVE_REASONS.has(r.reason));
-
-    const probeFn = typeof globalThis !== 'undefined'
-      ? (globalThis.__BOX_HELPERS?.probeTerrainWaypoint ?? globalThis.__MINING_HELPERS?.probeTerrainWaypoint ?? null)
-      : null;
-
-    for (let hop = 0; hop < hopBudget; hop++) {
-      totalDist = dist3(cur, goalPos);
-      if (isWithinGoal(cur)) return moveResult(true);
-      const remWall = totalTimeoutMs - (Date.now() - startedAt);
-      if (hop > 0 && remWall < 1000) return moveResult(false, { reason: 'timeout' });
-      const isFinalHop = !Number.isFinite(segmentDist) || totalDist <= segmentDist;
-      const hopStartCur = { ...cur }, hopStartDist = totalDist;
-
-      let moveArgs = isFinalHop && opts.near ? { near: floorPos(goalPos), range: mcMoveRange } : { to: goalPos, range: mcMoveRange };
-      if (!isFinalHop) {
-        const stepRatio = segmentDist / totalDist;
-        const interp = { x: Number((cur.x + (goalPos.x - cur.x) * stepRatio).toFixed(2)), y: Number((cur.y + (goalPos.y - cur.y) * stepRatio).toFixed(2)), z: Number((cur.z + (goalPos.z - cur.z) * stepRatio).toFixed(2)) };
-        const probed = typeof probeFn === 'function' ? await probeFn(mc, cur, interp) : { kind: 'unchanged', point: interp };
-        const hopRange = Math.min(2.5, Math.max(0.8, Number((segmentDist * 0.6).toFixed(2))));
-        const cf = floorPos(cur), curCell = cellKey(cf.x, cf.y, cf.z), minAdv = Math.min(1.5, segmentDist * 0.25);
-        const okWp = (pt) => pt && keyOf(floorPos(pt)) !== curCell && dist3(pt, cur) > hopRange &&
-          dist3(pt, cur) <= segmentDist + hopRange && dist3(pt, goalPos) < totalDist - minAdv;
-        const wp = okWp(probed.point) ? probed.point : interp;
-        if (!okWp(wp)) return moveResult(false, { reason: 'no_progress' });
-        moveArgs = { to: wp, range: hopRange };
+    const gp = o.near ?? o.to ?? target, gt = o.near ? { x: Math.floor(gp.x) + .5, y: Math.floor(gp.y) + .5, z: Math.floor(gp.z) + .5 } : gp;
+    const out = (ok, ov = {}) => ({ ...(ov.raw ?? {}), status: ov.status ?? (ok ? 'ok' : 'blocked'), reached: ok, ...(cur && { pos: cur, distance: dist3(cur, ok ? gt : gp) }), edits: { broken: brk, placed: plc }, attempts: att, effects: fx, ...(ov.reason !== undefined && { reason: ov.reason }) });
+    const inG = (p) => !o.near && dist3(p, gp) <= rr;
+    if (!sn) sn = await mc.observe({ what: 'state' });
+    cur = sn?.pos;
+    if (!cur) return out(false, { reason: 'position_unobserved' });
+    let td = dist3(cur, gp);
+    if (inG(cur)) return out(true);
+    const hasSeg = Number.isFinite(o.segmentDist) && o.segmentDist > 0, sd = hasSeg ? Math.max(1, o.segmentDist) : Infinity;
+    const mh = Number.isFinite(sd) ? Math.max(2, Math.ceil(td / sd) + 2) : 2;
+    let hb = mh, relU = false;
+    const caps = { maxBreak: o.maxBreak ?? (hasSeg ? Math.min(128, Math.max(16, mh * 12)) : 32), maxPlace: o.maxPlace ?? (hasSeg ? Math.min(128, Math.max(16, mh * 12)) : 16) };
+    const rOk = (r) => { const p = classifyReceipt(r); return !p.isUnknown && (r?.status === 'blocked' || r?.status === 'partial') && (p.isNotSent || r?.reason === 'search_budget' || r?.reason === 'no_stance') && (r.reason === undefined || RETRYABLE_MOVE_REASONS.has(r.reason)); };
+    const probe = typeof globalThis !== 'undefined' ? (globalThis.__BOX_HELPERS?.probeTerrainWaypoint ?? globalThis.__MINING_HELPERS?.probeTerrainWaypoint) : null;
+    for (let h = 0; h < hb; h++) {
+      td = dist3(cur, gp);
+      if (inG(cur)) return out(true);
+      if (h > 0 && lim - (Date.now() - t0) < 1000) return out(false, { reason: 'timeout' });
+      const fin = !Number.isFinite(sd) || td <= sd, hs = { ...cur }, hd = td;
+      let a = fin && o.near ? { near: floorPos(gp), range: mr } : { to: gp, range: mr };
+      if (!fin) {
+        const s = sd / td, ip = { x: +(cur.x + (gp.x - cur.x) * s).toFixed(2), y: +(cur.y + (gp.y - cur.y) * s).toFixed(2), z: +(cur.z + (gp.z - cur.z) * s).toFixed(2) };
+        const hr = Math.min(2.5, Math.max(.8, +(sd * .6).toFixed(2))), cf = floorPos(cur), cc = cellKey(cf.x, cf.y, cf.z), ma = Math.min(1.5, sd * .25);
+        const okW = (p) => p && keyOf(floorPos(p)) !== cc && dist3(p, cur) > hr && dist3(p, cur) <= sd + hr && dist3(p, gp) < td - ma;
+        const pr = typeof probe === 'function' ? await probe(mc, cur, ip) : null, wp = okW(pr?.point) ? pr.point : ip;
+        if (!okW(wp)) return out(false, { reason: 'no_progress' });
+        a = { to: wp, range: hr };
       }
-      moveArgs = { ...moveArgs, route, ...routeOpts };
-
-      const beforeB = remCap(totalMaxBreak, totalBroken), beforeP = remCap(totalMaxPlace, totalPlaced);
-      let res = await runMoveHop(moveArgs, budgetCaps);
-      if (classifyReceipt(res).isUnknown) return unkResult(res);
-
-      let lastTriedRange = moveArgs.range ?? 1.5;
-      const isFinalDone = (r, tried) => Boolean(isWithinGoal(cur) || (isFinalHop && r?.reached === true && tried <= rawRange + 1e-6 && (Boolean(opts.near) || !r.pos)));
-      let hopProgressed = Boolean(res?.reached);
-      if (!isFinalDone(res, lastTriedRange) && !hopProgressed) {
-        let prevRange = lastTriedRange, prevB = beforeB, prevP = beforeP, prevPose = hopStartCur;
-        for (let retry = 0; retry < maxRetries && isRetryable(res); retry++) {
-          const retryRemWall = totalTimeoutMs - (Date.now() - startedAt);
-          if (retryRemWall < 1000) break;
-          const rB = remCap(totalMaxBreak, totalBroken), rP = remCap(totalMaxPlace, totalPlaced), base = moveArgs.range ?? 1.5;
-          const relaxed = Number((isFinalHop ? Math.min(8, Math.max(base, Math.min(4.2, base + 0.8 * (retry + 1)))) : Math.min(4.5, Math.max(base, base + (retry + 1)))).toFixed(2));
-          const advanced = dist3(cur, prevPose) >= 0.25;
-          if (!advanced && relaxed <= prevRange + 1e-6 && rB === prevB && rP === prevP) break;
-          if (!hasExplicitSeg && (res?.reason === 'no_path' || res?.reason === 'no_stance') && dist3(hopStartCur, cur) < 0.25 && dist3(cur, goalPos) > relaxed + 4.0) break;
-          prevRange = lastTriedRange = relaxed; prevB = rB; prevP = rP; prevPose = cur;
-          res = await runMoveHop({ ...moveArgs, range: relaxed }, budgetCaps);
-          if (classifyReceipt(res).isUnknown) return unkResult(res);
-          if (isWithinGoal(cur)) { hopProgressed = true; break; }
-          if (res?.reached) {
-            if (relaxed <= rawRange + 1e-6 || !isFinalHop || dist3(cur, goalPos) < hopStartDist - 0.1) hopProgressed = true;
-            break;
-          }
-        }
+      a = { ...a, route: rt, ...ro };
+      let r = await hop(a, caps), lr = a.range ?? 1.5, pR = lr, pB = rc(caps.maxBreak, brk), pP = rc(caps.maxPlace, plc), pPos = hs;
+      if (classifyReceipt(r).isUnknown) return out(false, { raw: r, reason: r.reason });
+      const done = (x, tr) => Boolean(inG(cur) || (fin && x?.reached === true && tr <= rr + 1e-6 && (Boolean(o.near) || !x.pos)));
+      let prog = Boolean(r?.reached);
+      for (let k = 0; !done(r, lr) && !prog && k < mrty && rOk(r) && lim - (Date.now() - t0) >= 1000; k++) {
+        const rB = rc(caps.maxBreak, brk), rP = rc(caps.maxPlace, plc), bs = a.range ?? 1.5;
+        const rel = +(fin ? Math.min(8, Math.max(bs, Math.min(4.2, bs + .8 * (k + 1)))) : Math.min(4.5, Math.max(bs, bs + k + 1))).toFixed(2);
+        if ((dist3(cur, pPos) < .25 && rel <= pR + 1e-6 && rB === pB && rP === pP) || (!hasSeg && (r?.reason === 'no_path' || r?.reason === 'no_stance') && dist3(hs, cur) < .25 && dist3(cur, gp) > rel + 4)) break;
+        pR = lr = rel; pB = rB; pP = rP; pPos = cur;
+        r = await hop({ ...a, range: rel }, caps);
+        if (classifyReceipt(r).isUnknown) return out(false, { raw: r, reason: r.reason });
+        if (inG(cur) || (r?.reached && (rel <= rr + 1e-6 || !fin || dist3(cur, gp) < hd - .1))) { prog = true; break; }
+        if (r?.reached) break;
       }
-      if (hopProgressed) {
-        if (isFinalDone(res, lastTriedRange)) return moveResult(true, { raw: res });
-        if (dist3(hopStartCur, cur) < 0.25 && dist3(cur, goalPos) >= hopStartDist - 0.1) {
-          return moveResult(false, { raw: res, status: 'blocked', reason: isFinalHop ? 'out_of_reach' : 'no_progress' });
-        }
-        if (isFinalHop) {
-          if (lastTriedRange > rawRange + 1e-6) relaxedRecoveryUsed = true;
-          if (hopBudget < maxHops + 4) hopBudget++;
-        }
-        continue;
-      }
-      return moveResult(false, { raw: res, status: 'blocked', reason: res?.reason ?? 'out_of_reach' });
+      if (!prog) return out(false, { raw: r, status: 'blocked', reason: r?.reason ?? 'out_of_reach' });
+      if (done(r, lr)) return out(true, { raw: r });
+      if (dist3(hs, cur) < .25 && dist3(cur, gp) >= hd - .1) return out(false, { raw: r, status: 'blocked', reason: fin ? 'out_of_reach' : 'no_progress' });
+      if (fin) { if (lr > rr + 1e-6) relU = true; if (hb < mh + 4) hb++; }
     }
-    return isWithinGoal(cur) ? moveResult(true) : moveResult(false, { reason: relaxedRecoveryUsed ? 'out_of_reach' : 'hop_limit' });
+    return inG(cur) ? out(true) : out(false, { reason: relU ? 'out_of_reach' : 'hop_limit' });
   };
 
   const moveSafeOrThroughDoor = async (target, opts = {}) => {

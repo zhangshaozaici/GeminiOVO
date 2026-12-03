@@ -2,7 +2,7 @@ import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../c
 import { deriveOperationContext } from '../action-txn.js';
 import { uncertain } from '../placement-verifier.js';
 import { ANCHOR_KINDS, FATAL_HAZARDS } from '../autonomy-stack.js';
-import { Goals, Locomotion, routeSpec } from '../navigation/index.js';
+import { Goals, JourneyOrchestrator, Locomotion, estimateJourneyTimeoutMs, routeSpec, shouldOrchestrateJourney } from '../navigation/index.js';
 import { distance } from '../navigation/terrain.js';
 import { safeDroppedItem } from '../inventory/player-slots.js';
 import { OFFHAND_SLOT } from '../inventory/capacity.js';
@@ -48,8 +48,8 @@ export const moveExecutorMethods = {
           }
         : {
             ...routeSpec('wilderness'),
-            maxBreak:args.maxBreak ?? 6,
-            maxPlace:args.maxPlace ?? 4,
+            ...(args.maxBreak !== undefined && { maxBreak: args.maxBreak }),
+            ...(args.maxPlace !== undefined && { maxPlace: args.maxPlace }),
             ...(args.allowParkour!==undefined && { allowParkour:args.allowParkour }),
             ...(args.allowLongParkour!==undefined && { allowLongParkour:args.allowLongParkour }),
             ...(args.allowBridge!==undefined && { allowBridge:args.allowBridge }),
@@ -201,8 +201,38 @@ export const moveExecutorMethods = {
           leash=this.activeLeash(bot);
         }
       }
-      const boundedGoal=leash && !goal.leash ? Goals.withLeash(goal,leash) : goal;
-      const r=await this.runNavigation(boundedGoal,spec,deriveOperationContext(op,{ timeoutMs:args.timeoutMs ?? (hazard ? 4000 : 30000) }));
+      const buildGoal = (gArgs: Record<string, any>) => {
+        if (gArgs.work) return Goals.work(gArgs.work, routeMode);
+        if (gArgs.surface) return Goals.surface(gArgs.surface);
+        if (gArgs.level) return Goals.level(gArgs.level);
+        if (gArgs.overland) return Goals.overland(gArgs.overland);
+        if (gArgs.to) return Goals.within(gArgs.to, gArgs.range ?? 1.5);
+        if (gArgs.near) return Goals.approach(gArgs.near, gArgs.range ?? 3, this.terrain());
+        return goal;
+      };
+      const wrapLeash = (g: any) => (leash && !g.leash ? Goals.withLeash(g, leash) : g);
+      let r: any;
+      if (!hazard && !args.work && !args.entityId && !args.awayFrom && shouldOrchestrateJourney(args, startPos)) {
+        const orch = new JourneyOrchestrator({
+          getPos: () => (bot.entity?.position ? xyz(bot.entity.position) : null),
+          getEpoch: () => this.epoch,
+          runLeg: async (legArgs, legCtx) => {
+            const legSpec = routeMode === 'safe'
+              ? { ...spec, maxBreak: Math.min(spec.maxBreak, legArgs.maxBreak ?? spec.maxBreak), maxPlace: Math.min(spec.maxPlace, legArgs.maxPlace ?? spec.maxPlace) }
+              : { ...spec, maxBreak: Math.min(spec.maxBreak, legArgs.maxBreak ?? spec.maxBreak), maxPlace: Math.min(spec.maxPlace, legArgs.maxPlace ?? spec.maxPlace) };
+            const legGoal = wrapLeash(buildGoal(legArgs));
+            return this.runNavigation(legGoal, legSpec, deriveOperationContext(op, { timeoutMs: legCtx.timeoutMs }));
+          },
+        });
+        r = await orch.execute({ ...args, route: routeMode, maxBreak: spec.maxBreak, maxPlace: spec.maxPlace }, { epoch: this.epoch, signal: op.signal });
+      } else {
+        const boundedGoal=wrapLeash(goal);
+        const destRef = args.to ?? args.near ?? args.level?.near ?? args.overland ?? null;
+        const dh = destRef && startPos ? Math.hypot((destRef.x ?? startPos.x) - startPos.x, (destRef.z ?? startPos.z) - startPos.z) : 0;
+        const dv = destRef && Number.isFinite(destRef.y) && startPos ? Math.abs(destRef.y - startPos.y) : (args.level && startPos ? Math.abs(args.level.y - startPos.y) : 0);
+        const defaultTimeout = hazard ? 4000 : (args.to || args.level || args.surface || args.overland ? estimateJourneyTimeoutMs(dh, dv) : 30000);
+        r=await this.runNavigation(boundedGoal,spec,deriveOperationContext(op,{ timeoutMs:args.timeoutMs ?? defaultTimeout }));
+      }
       const {mutationRecord}=op;
       const pos=r.pos ?? xyz(bot.entity.position), edits=r.edits ?? {broken:0,placed:0};
       const hadEdits=Boolean(edits.broken || edits.placed || edits.opened || mutationRecord?.hasConfirmedMutation?.());
