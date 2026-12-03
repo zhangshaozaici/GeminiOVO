@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { OwnerChatController, classifyOwnerOrder, isOwnerDirectiveOrCorrection } from '../../src/daemon/owner-chat.js';
-import { CONNECTION_STATES as C, ERROR_CODES } from '../../src/contracts/index.js';
+import { OwnerChatController, classifyOwnerOrder, isOwnerDirectiveOrCorrection } from '../../dist/daemon/owner-chat.js';
+import { CONNECTION_STATES as C, ERROR_CODES } from '../../dist/contracts/index.js';
 
 test('task replacements and explicit stops are distinct from chatter and questions',()=>{
   for (const line of ['别挖了，先回家','先快速去捡掉落物','改去挖钻石','先别弄这批，去整理一下箱子','please pick up the drops']) {

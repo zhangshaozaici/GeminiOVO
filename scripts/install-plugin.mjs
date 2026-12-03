@@ -1,13 +1,23 @@
+import { existsSync } from 'node:fs';
 import { copyFile, mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { LIMITS } from '../src/contracts/index.js';
-import { loadProfiles } from '../src/daemon/index.js';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { API_DOC_FILES, renderApiDocFiles } from './gen-api-docs.mjs';
 import { verifyPluginDir } from './check-plugin.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const CONTRACTS_DIST = resolve(ROOT, 'dist/contracts/index.js');
+const DAEMON_DIST = resolve(ROOT, 'dist/daemon/index.js');
+const BRIDGE_DIST = resolve(ROOT, 'dist/bridge/cli.js');
+const PLAYBOOK_SENTINEL = resolve(ROOT, 'dist/runner/playbooks/sustain.js');
+for (const required of [CONTRACTS_DIST, DAEMON_DIST, BRIDGE_DIST, PLAYBOOK_SENTINEL]) {
+  if (!existsSync(required)) {
+    throw new Error(`Missing build output (${required}). 请先运行 npm run build`);
+  }
+}
+const { LIMITS } = await import(pathToFileURL(CONTRACTS_DIST).href);
+const { loadProfiles } = await import(pathToFileURL(DAEMON_DIST).href);
 const SOURCE_PLUGIN_DIR = resolve(ROOT, 'plugin');
 const WORKSPACE_TARGET_DIR = resolve(ROOT, '.agents', 'plugins', 'gemini-ovo');
 const GLOBAL_TARGET_DIR = join(homedir(), '.gemini', 'config', 'plugins', 'gemini-ovo');
@@ -59,7 +69,7 @@ export async function installPlugin({ target = DEFAULT_TARGET_DIR, createProfile
   }
 
   const template = JSON.parse(await readFile(resolve(SOURCE_PLUGIN_DIR, 'mcp_config.json'), 'utf8'));
-  const bridgeEntry = resolve(ROOT, 'src/bridge/cli.js');
+  const bridgeEntry = resolve(ROOT, 'dist/bridge/cli.js');
   const existingEnv = template?.mcpServers?.['gemini-ovo']?.env ?? {};
   const installedMcp = {
     mcpServers: {

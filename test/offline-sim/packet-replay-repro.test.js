@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { NavigationEngine } from '../../src/body/navigation/engine.js';
+import { NavigationEngine } from '../../dist/body/navigation/engine.js';
 import { ProtocolWorld, protocolStack, point as p, until } from './protocol-763-harness.js';
 import { shallowPool, drownAndRespawn, replayAir, replayPosition, replayWading } from './replay-scenarios.js';
 

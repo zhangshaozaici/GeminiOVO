@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { validateCapabilityArgs } from '../../src/contracts/capabilities.js';
-import { validatePlaybookParams } from '../../src/contracts/playbooks.js';
-import { PLAYBOOK_MODULES, createHelpers } from '../../src/runner/playbooks/index.js';
-import { NavigationMovements, routeSpec } from '../../src/body/navigation/index.js';
-import { TerrainView } from '../../src/body/navigation/terrain.js';
-import { parkourCandidates } from '../../src/body/navigation/parkour.js';
-import { executeLook } from '../../src/body/v5/control-executor.js';
-import { executeWindow } from '../../src/body/v5/window-executor.js';
-import { compilePlacementSpec } from '../../src/body/world/placement-spec.js';
-import { BlockWritePolicy } from '../../src/policy/index.js';
+import { validateCapabilityArgs } from '../../dist/contracts/capabilities.js';
+import { validatePlaybookParams } from '../../dist/contracts/playbooks.js';
+import { PLAYBOOK_MODULES, createHelpers } from '../../dist/runner/playbooks/index.js';
+import { NavigationMovements, routeSpec } from '../../dist/body/navigation/index.js';
+import { TerrainView } from '../../dist/body/navigation/terrain.js';
+import { parkourCandidates } from '../../dist/body/navigation/parkour.js';
+import { executeLook } from '../../dist/body/v5/control-executor.js';
+import { executeWindow } from '../../dist/body/v5/window-executor.js';
+import { compilePlacementSpec } from '../../dist/body/world/placement-spec.js';
+import { BlockWritePolicy } from '../../dist/policy/index.js';
 
 const p = (x, y, z) => ({ x, y, z });
 const ok = (fields = {}) => ({ status: 'ok', effects: 'confirmed', ...fields });

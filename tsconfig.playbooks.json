@@ -1,0 +1,28 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "allowJs": true,
+    "checkJs": false,
+    "noEmit": true,
+    "skipLibCheck": true
+  },
+  "include": [
+    "src/runner/playbooks/globals.d.ts",
+    "src/runner/playbooks/box-helpers.js",
+    "src/runner/playbooks/container-helpers.js",
+    "src/runner/playbooks/core-helpers.js",
+    "src/runner/playbooks/craft-helpers.js",
+    "src/runner/playbooks/gather.js",
+    "src/runner/playbooks/helpers.js",
+    "src/runner/playbooks/mining-helpers.js",
+    "src/runner/playbooks/place.js",
+    "src/runner/playbooks/produce.js",
+    "src/runner/playbooks/survey.js",
+    "src/runner/playbooks/sustain.js",
+    "src/runner/playbooks/tend.js",
+    "src/runner/playbooks/transfer.js",
+    "src/runner/playbooks/travel.js"
+  ]
+}

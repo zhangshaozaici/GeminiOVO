@@ -5,22 +5,22 @@ import { createRequire } from 'node:module';
 import { Vec3 } from 'vec3';
 import minecraftData from 'minecraft-data';
 import pathfinder from 'mineflayer-pathfinder';
-import { PlacementVerifier } from '../../src/body/placement-verifier.js';
-import { BlockWritePolicy } from '../../src/policy/block-write-policy.js';
-import { chooseMiningTool } from '../../src/body/policies.js';
-import { TripPlanner } from '../../src/body/navigation/planner.js';
-import { forecastParkour, verifyParkour } from '../../src/body/navigation/parkour.js';
+import { PlacementVerifier } from '../../dist/body/placement-verifier.js';
+import { BlockWritePolicy } from '../../dist/policy/block-write-policy.js';
+import { chooseMiningTool } from '../../dist/body/policies.js';
+import { TripPlanner } from '../../dist/body/navigation/planner.js';
+import { forecastParkour, verifyParkour } from '../../dist/body/navigation/parkour.js';
 
 const require=createRequire(import.meta.url), data=minecraftData('1.20.1');
 const Block=require('prismarine-block')('1.20.1'), {Physics,PlayerState}=require('prismarine-physics');
 const prototype=Object.getOwnPropertyDescriptors(pathfinder.Movements.prototype);
 const {TerrainView,StanceGraph,GoalSet,WorldGeometry,Goals,NavigationEngine,NavigationMovements,Executor,EntityIndex,
-  routeSpec,TripMemory,StuckWatchdog,createGuardedPhysicsPlugin,Locomotion}=await import('../../src/body/navigation/index.js');
-const {navigationGoal}=await import('../../src/body/navigation/goals.js');
-const {installDismountFix}=await import('../../src/body/navigation/dismount-physics.js');
-const {admitDigWithQuote,breakable,naturalScaffolds,startMove,toolAdmits}=await import('../../src/body/navigation/movements.js');
-const {findDrowningBreachCandidates}=await import('../../src/body/reflex/breath-plan.js');
-const {groundCorridor}=await import('../../src/body/navigation/corridor.js');
+  routeSpec,TripMemory,StuckWatchdog,createGuardedPhysicsPlugin,Locomotion}=await import('../../dist/body/navigation/index.js');
+const {navigationGoal}=await import('../../dist/body/navigation/goals.js');
+const {installDismountFix}=await import('../../dist/body/navigation/dismount-physics.js');
+const {admitDigWithQuote,breakable,naturalScaffolds,startMove,toolAdmits}=await import('../../dist/body/navigation/movements.js');
+const {findDrowningBreachCandidates}=await import('../../dist/body/reflex/breath-plan.js');
+const {groundCorridor}=await import('../../dist/body/navigation/corridor.js');
 const v=(x,y=64,z=0)=>new Vec3(x,y,z), key=p=>[p.x,p.y,p.z].join(',');
 const wild={mode:'wilderness'}, safe={mode:'safe'};
 const xyz=p=>({x:p.x,y:p.y,z:p.z});
@@ -1188,7 +1188,7 @@ test('review: sprint forecasting requires a version and tolerates missing modifi
 });
 
 test('pickup boxes use axial gaps above and below the feet, without routing through walls',async()=>{
-  const {pickupGap,withinPickupBox}=await import('../../src/body/navigation/terrain.js');
+  const {pickupGap,withinPickupBox}=await import('../../dist/body/navigation/terrain.js');
   const feet=v(.5,64,.5), high=v(1.5,65,.5);
   assert.equal(withinPickupBox(feet,high),true);
   assert.equal(withinPickupBox(feet,v(.5,63.26,.5)),true);
@@ -1448,8 +1448,8 @@ test('mid-jump abort and forcedMove synchronously release controls and cancel a 
 });
 
 test('body_timeline: actual control or aim marks the lease once; idle and vertical progress do not stall',async t=>{
-  const {DaemonCore}=await import('../../src/daemon/index.js');
-  const {FakeBodyAdapter,createMineflayerDriver}=await import('../../src/body/index.js');
+  const {DaemonCore}=await import('../../dist/daemon/index.js');
+  const {FakeBodyAdapter,createMineflayerDriver}=await import('../../dist/body/index.js');
   const w=new World(), body=new FakeBodyAdapter(), driver=createMineflayerDriver({});
   let rpc,task,now=100,drive;
   const runner={start(_code,dispatch){rpc=dispatch;task=Promise.withResolvers();return {done:task.promise,stop:()=>task.resolve({state:'stopped'})};}};

@@ -2,13 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { EventEmitter } from 'node:events';
-import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../src/contracts/index.js';
-import { BlockWritePolicy } from '../../src/policy/block-write-policy.js';
+import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../dist/contracts/index.js';
+import { BlockWritePolicy } from '../../dist/policy/block-write-policy.js';
 import {
   PlayerSlots,
   diffSlotSnapshots,
   extractItemDamage,
-} from '../../src/body/inventory/player-slots.js';
+} from '../../dist/body/inventory/player-slots.js';
 import { createRequire } from 'node:module';
 import {
   cancelHeldUse,
@@ -19,12 +19,12 @@ import {
   sendPositionLookSync,
   sendUseEntity,
   sendUseItem,
-} from '../../src/body/protocol/input-763.js';
-import { PlacementVerifier } from '../../src/body/placement-verifier.js';
-import { ActionTxnManager, createMutationRecord } from '../../src/body/action-txn.js';
-import { estimateConservativeDpsUpperBound, isCreeperImminent } from '../../src/body/combat/targeting.js';
-import { chooseBetterArmor, planTacticalDefense } from '../../src/body/combat/defense-planner.js';
-import { MineflayerFallWater, readDimensionTypes } from '../../src/body/reflex/mineflayer-fall-water.js';
+} from '../../dist/body/protocol/input-763.js';
+import { PlacementVerifier } from '../../dist/body/placement-verifier.js';
+import { ActionTxnManager, createMutationRecord } from '../../dist/body/action-txn.js';
+import { estimateConservativeDpsUpperBound, isCreeperImminent } from '../../dist/body/combat/targeting.js';
+import { chooseBetterArmor, planTacticalDefense } from '../../dist/body/combat/defense-planner.js';
+import { MineflayerFallWater, readDimensionTypes } from '../../dist/body/reflex/mineflayer-fall-water.js';
 
 function createTestBody({ epoch = 1, dimension = 'overworld' } = {}) {
   const blocks = new Map();
@@ -1076,7 +1076,7 @@ test('W2A-3: ActionTxn tightened defaults, per-entry fenceTtlMs, early rollback 
 });
 
 test('W2-X RED/GREEN: input-763 per-connection monotonic sequence counter interleaves across dig/place/use and ignores epoch', async () => {
-  const input763 = await import('../../src/body/protocol/input-763.js');
+  const input763 = await import('../../dist/body/protocol/input-763.js');
   assert.equal(typeof input763.createSequenceCounter, 'function');
   assert.equal(typeof input763.nextSequenceId, 'function');
   assert.equal(typeof input763.resetSequenceCounter, 'function');
@@ -1123,8 +1123,8 @@ test('W2-X RED/GREEN: input-763 per-connection monotonic sequence counter interl
 });
 
 test('W2-X RED/GREEN: dig-763 state machine, ack watermark, no fake local air, mid-dig vs post-finish tool break, and Unbreaking', async (t) => {
-  const { DIG_STATES, createDig763Controller, createDig763Plugin } = await import('../../src/body/protocol/dig-763.js');
-  const { resetSequenceCounter } = await import('../../src/body/protocol/input-763.js');
+  const { DIG_STATES, createDig763Controller, createDig763Plugin } = await import('../../dist/body/protocol/dig-763.js');
+  const { resetSequenceCounter } = await import('../../dist/body/protocol/input-763.js');
 
   const createDigBot = () => {
     const writes = [];
@@ -1481,8 +1481,8 @@ test('Batch1 RED/GREEN: ActionTxn and dig-763 ignore softYieldSignal once sendin
   assert.equal(inFlightRes.goalMet, true);
 
   // 3. dig-763 aborts without packet in PREPARED on softYieldSignal, but completes single block when STARTED/FINISHED.
-  const { DIG_STATES, createDig763Controller } = await import('../../src/body/protocol/dig-763.js');
-  const { resetSequenceCounter } = await import('../../src/body/protocol/input-763.js');
+  const { DIG_STATES, createDig763Controller } = await import('../../dist/body/protocol/dig-763.js');
+  const { resetSequenceCounter } = await import('../../dist/body/protocol/input-763.js');
   const writes = [];
   const digBot = Object.assign(new EventEmitter(), {
     _client: new EventEmitter(),

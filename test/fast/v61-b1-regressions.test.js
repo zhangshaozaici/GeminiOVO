@@ -4,15 +4,15 @@ import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import { Vec3 } from 'vec3';
 
-import { EFFECT_CERTAINTY as FX } from '../../src/contracts/index.js';
-import { createMineflayerDriver } from '../../src/body/mineflayer-driver.js';
-import { ALWAYS_EDIBLE_FOODS } from '../../src/body/survival/food-catalog.js';
-import { AUTONOMY_TIERS, AutonomyStack } from '../../src/body/autonomy-stack.js';
-import { DEFAULT_BREATH_TIME_BUDGET_MS, planBreathEscape } from '../../src/body/reflex/breath-plan.js';
-import { decideCombat } from '../../src/body/combat/defense-planner.js';
-import { buildCombatSnapshot } from '../../src/body/combat/targeting.js';
-import { OwnerChatController, classifyOwnerOrder } from '../../src/daemon/owner-chat.js';
-import { TerrainView } from '../../src/body/navigation/terrain.js';
+import { EFFECT_CERTAINTY as FX } from '../../dist/contracts/index.js';
+import { createMineflayerDriver } from '../../dist/body/mineflayer-driver.js';
+import { ALWAYS_EDIBLE_FOODS } from '../../dist/body/survival/food-catalog.js';
+import { AUTONOMY_TIERS, AutonomyStack } from '../../dist/body/autonomy-stack.js';
+import { DEFAULT_BREATH_TIME_BUDGET_MS, planBreathEscape } from '../../dist/body/reflex/breath-plan.js';
+import { decideCombat } from '../../dist/body/combat/defense-planner.js';
+import { buildCombatSnapshot } from '../../dist/body/combat/targeting.js';
+import { OwnerChatController, classifyOwnerOrder } from '../../dist/daemon/owner-chat.js';
+import { TerrainView } from '../../dist/body/navigation/terrain.js';
 
 const require = createRequire(import.meta.url);
 const mcData = require('minecraft-data')('1.20.1');

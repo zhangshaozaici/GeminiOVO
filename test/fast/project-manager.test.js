@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EventLog, isAttentionEvent, MemoryStore, ProjectManager } from '../../src/daemon/index.js';
-import { StopLatch } from '../../src/body/autonomy-stack.js';
+import { EventLog, isAttentionEvent, MemoryStore, ProjectManager } from '../../dist/daemon/index.js';
+import { StopLatch } from '../../dist/body/autonomy-stack.js';
 
 test('ProjectManager enforces <=4 milestones, edge-triggers decision_needed once per rev, and respects StopLatch', () => {
   const events = new EventLog();

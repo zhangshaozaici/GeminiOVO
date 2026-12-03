@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import minecraftData from 'minecraft-data';
-import { validateCapabilityArgs } from '../../src/contracts/capabilities.js';
-import { PLAYBOOK_CATALOG, PLAYBOOK_IDS, validatePlaybookParams } from '../../src/contracts/playbooks.js';
-import { classifyReceipt } from '../../src/contracts/protocol.js';
-import { ScriptRunner } from '../../src/runner/index.js';
-import { assertNoModuleImports, loadPlaybookRuntime } from '../../src/runner/playbook-loader.js';
-import { PLAYBOOK_MODULES, createHelpers } from '../../src/runner/playbooks/index.js';
-import { FakeBodyAdapter } from '../../src/body/index.js';
+import { validateCapabilityArgs } from '../../dist/contracts/capabilities.js';
+import { PLAYBOOK_CATALOG, PLAYBOOK_IDS, validatePlaybookParams } from '../../dist/contracts/playbooks.js';
+import { classifyReceipt } from '../../dist/contracts/protocol.js';
+import { ScriptRunner } from '../../dist/runner/index.js';
+import { assertNoModuleImports, loadPlaybookRuntime } from '../../dist/runner/playbook-loader.js';
+import { PLAYBOOK_MODULES, createHelpers } from '../../dist/runner/playbooks/index.js';
+import { FakeBodyAdapter } from '../../dist/body/index.js';
 
 const p = (x, y, z) => ({ x, y, z });
 const posKey = (v) => `${v.x},${v.y},${v.z}`;

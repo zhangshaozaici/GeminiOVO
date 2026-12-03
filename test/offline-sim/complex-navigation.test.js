@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ProtocolWorld, protocolStack, point as p, until } from './protocol-763-harness.js';
 import { replayPosition } from './replay-scenarios.js';
-import { Goals } from '../../src/body/navigation/index.js';
+import { Goals } from '../../dist/body/navigation/index.js';
 
 async function ready(t,world) {
   const stack=await protocolStack(world);

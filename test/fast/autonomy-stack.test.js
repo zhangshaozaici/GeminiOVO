@@ -1,19 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ReflexScheduler } from '../../src/body/reflex-scheduler.js';
+import { ReflexScheduler } from '../../dist/body/reflex-scheduler.js';
 import {
   AUTONOMY_TIERS,
   FATAL_HAZARDS,
   StopLatch,
   AutonomyStack,
-} from '../../src/body/autonomy-stack.js';
-import { BodyPort } from '../../src/body/body-port-base.js';
-import { FakeBodyAdapter } from '../../src/body/testing/fake-body-adapter.js';
-import { ActionArbiter } from '../../src/daemon/action-arbiter.js';
-import { isOwnerStopPhrase } from '../../src/policy/index.js';
-import { buildThreatSample, DamageWindowTracker } from '../../src/body/world-query/threat-sample.js';
-import { buildFullCombatKit, evaluateDefenseIntent } from '../../src/body/combat/defense-adapter.js';
-import { TerrainView, Locomotion } from '../../src/body/navigation/index.js';
+} from '../../dist/body/autonomy-stack.js';
+import { BodyPort } from '../../dist/body/body-port-base.js';
+import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { ActionArbiter } from '../../dist/daemon/action-arbiter.js';
+import { isOwnerStopPhrase } from '../../dist/policy/index.js';
+import { buildThreatSample, DamageWindowTracker } from '../../dist/body/world-query/threat-sample.js';
+import { buildFullCombatKit, evaluateDefenseIntent } from '../../dist/body/combat/defense-adapter.js';
+import { TerrainView, Locomotion } from '../../dist/body/navigation/index.js';
 import { EventEmitter } from 'node:events';
 
 test('idle gaze loses to higher priority, a cognitive owner and the stop latch',()=>{

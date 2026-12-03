@@ -1,16 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EFFECT_CERTAINTY as FX, JOB_STATES as J } from '../../src/contracts/index.js';
-import { PlacementVerifier } from '../../src/body/placement-verifier.js';
-import { BackoffLedger } from '../../src/body/autonomy/backoff-ledger.js';
-import { AUTONOMY_TIERS, StopLatch } from '../../src/body/autonomy-stack.js';
-import { TerrainView, Goals, Executor, NavigationEngine } from '../../src/body/navigation/index.js';
-import { planBreathEscape } from '../../src/body/reflex/breath-plan.js';
-import { isEyeSubmerged } from '../../src/body/world/work-quote.js';
-import { vitalExitRunnerMethods } from '../../src/body/reflex/vital-exit-runner.js';
-import { DaemonCore } from '../../src/daemon/daemon-core.js';
-import { FakeBodyAdapter } from '../../src/body/index.js';
-import { PLAYBOOK_MODULES, createHelpers } from '../../src/runner/playbooks/index.js';
+import { EFFECT_CERTAINTY as FX, JOB_STATES as J } from '../../dist/contracts/index.js';
+import { PlacementVerifier } from '../../dist/body/placement-verifier.js';
+import { BackoffLedger } from '../../dist/body/autonomy/backoff-ledger.js';
+import { AUTONOMY_TIERS, StopLatch } from '../../dist/body/autonomy-stack.js';
+import { TerrainView, Goals, Executor, NavigationEngine } from '../../dist/body/navigation/index.js';
+import { planBreathEscape } from '../../dist/body/reflex/breath-plan.js';
+import { isEyeSubmerged } from '../../dist/body/world/work-quote.js';
+import { vitalExitRunnerMethods } from '../../dist/body/reflex/vital-exit-runner.js';
+import { DaemonCore } from '../../dist/daemon/daemon-core.js';
+import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { PLAYBOOK_MODULES, createHelpers } from '../../dist/runner/playbooks/index.js';
 import minecraftData from 'minecraft-data';
 
 const mcData = minecraftData('1.20.1');

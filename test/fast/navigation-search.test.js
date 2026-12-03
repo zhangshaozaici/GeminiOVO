@@ -1,17 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { AStar, IndexedMinHeap, searchPath } from '../../src/body/navigation/search.js';
-import { TripPlanner } from '../../src/body/navigation/planner.js';
-import { NavigationMovements, routeSpec, startMove } from '../../src/body/navigation/movements.js';
-import { Goals, GoalSet, navigationGoal } from '../../src/body/navigation/goals.js';
-import { budgetRank, localEditSignature, pruneStanceBucket, routeDominates, stanceBucket, stanceKey } from '../../src/body/navigation/stance-graph.js';
-import { TerrainView } from '../../src/body/navigation/terrain.js';
-import { NavigationEngine } from '../../src/body/navigation/engine.js';
-import { JourneyExits, TripMemory } from '../../src/body/navigation/stuck-watchdog.js';
-import { RegionGraph } from '../../src/body/navigation/region-graph.js';
-import { PlacementVerifier } from '../../src/body/placement-verifier.js';
-import { BlockWritePolicy } from '../../src/policy/block-write-policy.js';
+import { AStar, IndexedMinHeap, searchPath } from '../../dist/body/navigation/search.js';
+import { TripPlanner } from '../../dist/body/navigation/planner.js';
+import { NavigationMovements, routeSpec, startMove } from '../../dist/body/navigation/movements.js';
+import { Goals, GoalSet, navigationGoal } from '../../dist/body/navigation/goals.js';
+import { budgetRank, localEditSignature, pruneStanceBucket, routeDominates, stanceBucket, stanceKey } from '../../dist/body/navigation/stance-graph.js';
+import { TerrainView } from '../../dist/body/navigation/terrain.js';
+import { NavigationEngine } from '../../dist/body/navigation/engine.js';
+import { JourneyExits, TripMemory } from '../../dist/body/navigation/stuck-watchdog.js';
+import { RegionGraph } from '../../dist/body/navigation/region-graph.js';
+import { PlacementVerifier } from '../../dist/body/placement-verifier.js';
+import { BlockWritePolicy } from '../../dist/policy/block-write-policy.js';
 
 test('parkour and long jumps default on, bridge/pillar default by mode, and incoming velocity never forks an A* stance',()=>{
   const s={x:2,y:64,z:3,medium:'ground'};

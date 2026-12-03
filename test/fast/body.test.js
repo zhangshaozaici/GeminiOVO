@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BodyPort as IndexBodyPort, FakeBodyAdapter,GoalSet,scanAround,ReflexScheduler } from '../../src/body/index.js';
-import { cell } from '../../src/body/navigation/terrain.js';
-import { BodyPort, FakeBodyAdapter as PortFake } from '../../src/body/body-port.js';
-import { FakeBodyAdapter as Fixture } from '../../src/body/testing/fake-body-adapter.js';
-import { ContractError } from '../../src/contracts/index.js';
-import { TripPlanner } from '../../src/body/navigation/planner.js';
-import { Goals } from '../../src/body/navigation/goals.js';
+import { BodyPort as IndexBodyPort, FakeBodyAdapter,GoalSet,scanAround,ReflexScheduler } from '../../dist/body/index.js';
+import { cell } from '../../dist/body/navigation/terrain.js';
+import { BodyPort, FakeBodyAdapter as PortFake } from '../../dist/body/body-port.js';
+import { FakeBodyAdapter as Fixture } from '../../dist/body/testing/fake-body-adapter.js';
+import { ContractError } from '../../dist/contracts/index.js';
+import { TripPlanner } from '../../dist/body/navigation/planner.js';
+import { Goals } from '../../dist/body/navigation/goals.js';
 
 const sameCell=(a,b)=>a && b && Math.floor(a.x)===Math.floor(b.x) && Math.floor(a.y)===Math.floor(b.y) && Math.floor(a.z)===Math.floor(b.z);
 
@@ -371,7 +371,7 @@ test('fake body collects the high shelf stack at rest using the inflated player 
 });
 
 test('Stage 1 Batch 5C: TerrainView.clearRay 3D DDA matches brute-force AABB across edge cases and cuts 24m voxel reads',async()=>{
-  const { TerrainView } = await import('../../src/body/navigation/index.js');
+  const { TerrainView } = await import('../../dist/body/navigation/index.js');
   const cube=[[0,0,0,1,1,1]], eps=1e-7, axes=['x','y','z'];
   const rayHitsRef=(a,b,box,pad)=>{
     let near=0, far=1;

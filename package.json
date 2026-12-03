@@ -15,18 +15,25 @@
     "vec3": "0.1.10"
   },
   "scripts": {
-    "daemon": "node src/daemon/cli.js",
-    "bridge": "node src/bridge/cli.js",
+    "build": "tsc && node scripts/copy-playbooks.mjs",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.playbooks.json --noEmit",
+    "daemon": "node dist/daemon/cli.js",
+    "bridge": "node dist/bridge/cli.js",
     "install:plugin": "node scripts/install-plugin.mjs",
     "metrics": "node scripts/metrics-report.mjs",
     "demo:smoke": "node scripts/demo-smoke.mjs",
     "gen:api": "node scripts/gen-api-docs.mjs",
     "check:api": "node scripts/gen-api-docs.mjs --check",
     "check:plugin": "node scripts/check-plugin.mjs",
+    "test:one": "node scripts/test-one.mjs",
     "test:fast": "node --test test/fast/*.test.js",
     "test:integration": "node --test test/integration/*.test.js",
     "test:offline": "node --test test/offline-sim/*.test.js",
     "bench:offline": "node scripts/offline-bench.mjs",
-    "check": "npm run check:api && npm run check:plugin && npm run test:fast && npm run test:integration"
+    "check": "npm run typecheck && npm run build && npm run check:api && npm run check:plugin && npm run test:fast && npm run test:integration"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
   }
 }

@@ -1,18 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { blockProperties, hasSturdySupport, key, TerrainView } from '../../src/body/navigation/terrain.js';
+import { blockProperties, hasSturdySupport, key, TerrainView } from '../../dist/body/navigation/terrain.js';
 import {
   raycastFirstHit,
   intersectRayBox,
   hasExposedSurface,
   WorldGeometry,
-} from '../../src/body/navigation/work-geometry.js';
+} from '../../dist/body/navigation/work-geometry.js';
 import {
   compilePlacementSpec,
   isPlaceableBlockItem,
   resolveItemToPlacementBlocks,
   validatePropsAgainstDefs,
-} from '../../src/body/world/placement-spec.js';
+} from '../../dist/body/world/placement-spec.js';
 
 const p = (x, y = 64, z = 0) => ({ x, y, z });
 
@@ -508,10 +508,10 @@ test('W2A-3: exact 1.20.1 directional classes, attachables, scaffolding, double 
 
 test('W2A-3: executeUse bed safety rail, non-mutating watchCells 0ms fence, container stamp, and 4C match predicates', async () => {
   const { EventEmitter } = await import('node:events');
-  const { executeUse } = await import('../../src/body/v5/use-executor.js');
-  const { ActionTxnManager } = await import('../../src/body/action-txn.js');
-  const { PlacementVerifier } = await import('../../src/body/placement-verifier.js');
-  const { BlockWritePolicy } = await import('../../src/policy/block-write-policy.js');
+  const { executeUse } = await import('../../dist/body/v5/use-executor.js');
+  const { ActionTxnManager } = await import('../../dist/body/action-txn.js');
+  const { PlacementVerifier } = await import('../../dist/body/placement-verifier.js');
+  const { BlockWritePolicy } = await import('../../dist/policy/block-write-policy.js');
 
   const blocks = new Map();
   const leverOffId = tStateId('lever', { face: 'floor', facing: 'north', powered: false });

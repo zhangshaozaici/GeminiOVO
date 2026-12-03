@@ -46,8 +46,8 @@ import {
   isValidPoint,
   toCellKey,
   toRegionKey,
-} from '../../src/contracts/index.js';
-import * as contracts from '../../src/contracts/index.js';
+} from '../../dist/contracts/index.js';
+import * as contracts from '../../dist/contracts/index.js';
 import {
   OwnerRegistry,
   CommandPolicy,
@@ -55,8 +55,8 @@ import {
   isHostileEntity,
   canSweepSafely,
   isOwnerStopPhrase,
-} from '../../src/policy/index.js';
-import { getCapability } from '../../src/contracts/capabilities.js';
+} from '../../dist/policy/index.js';
+import { getCapability } from '../../dist/contracts/capabilities.js';
 
 test('V6 exposes exactly 8 MCP tools with no TTS/todo/skill bloat', () => {
   assert.deepEqual(MCP_TOOL_NAMES, [
@@ -1190,7 +1190,7 @@ test('Wave 1A protocol limits, mc.observe containers, and mc.find #beds contract
 });
 
 test('Wave 1A item-catalog exposes pure ESM 1.20.1 survival tables and strict resource matching', () => {
-  const src = readFileSync(new URL('../../src/contracts/item-catalog.js', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('../../dist/contracts/item-catalog.js', import.meta.url), 'utf8');
   assert.doesNotMatch(src, /\bimport\b|\brequire\s*\(/);
 
   assert.equal(ALL_BED_BLOCKS.length, 16);

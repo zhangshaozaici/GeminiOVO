@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { BlockWritePolicy } from '../../src/policy/block-write-policy.js';
-import { AUTONOMY_TIERS, AutonomyStack } from '../../src/body/autonomy-stack.js';
-import { planTacticalDefense } from '../../src/body/combat/defense-planner.js';
-import { assessReflexThreat, assessSurvivalMargin } from '../../src/body/combat/targeting.js';
-import { footprintSupports, sweptBodyClear } from '../../src/body/navigation/corridor.js';
-import { Goals, navigationGoal } from '../../src/body/navigation/goals.js';
-import { routeSpec, startMove, NavigationMovements } from '../../src/body/navigation/movements.js';
-import { TripPlanner } from '../../src/body/navigation/planner.js';
-import { TerrainView } from '../../src/body/navigation/terrain.js';
-import { createHelpers } from '../../src/runner/playbooks/helpers.js';
-import { PLAYBOOK_MODULES } from '../../src/runner/playbooks/index.js';
+import { BlockWritePolicy } from '../../dist/policy/block-write-policy.js';
+import { AUTONOMY_TIERS, AutonomyStack } from '../../dist/body/autonomy-stack.js';
+import { planTacticalDefense } from '../../dist/body/combat/defense-planner.js';
+import { assessReflexThreat, assessSurvivalMargin } from '../../dist/body/combat/targeting.js';
+import { footprintSupports, sweptBodyClear } from '../../dist/body/navigation/corridor.js';
+import { Goals, navigationGoal } from '../../dist/body/navigation/goals.js';
+import { routeSpec, startMove, NavigationMovements } from '../../dist/body/navigation/movements.js';
+import { TripPlanner } from '../../dist/body/navigation/planner.js';
+import { TerrainView } from '../../dist/body/navigation/terrain.js';
+import { createHelpers } from '../../dist/runner/playbooks/helpers.js';
+import { PLAYBOOK_MODULES } from '../../dist/runner/playbooks/index.js';
 import { OWNER, ProtocolWorld, protocolStack, data, point as p, until } from './protocol-763-harness.js';
 
 function createTickObserver(stack) {

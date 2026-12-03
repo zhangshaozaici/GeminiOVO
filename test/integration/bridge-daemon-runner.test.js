@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import { createInterface } from 'node:readline';
-import { FakeBodyAdapter } from '../../src/body/index.js';
-import { AUTONOMY_TIERS } from '../../src/body/autonomy-stack.js';
-import { ScriptRunner } from '../../src/runner/index.js';
-import { DaemonCore,PrivateHttpServer } from '../../src/daemon/index.js';
-import { DaemonClient,StdioMcpBridge,lineTransport } from '../../src/bridge/index.js';
-import { CommandPolicy,OwnerRegistry } from '../../src/policy/index.js';
-import { SCRIPT_CAPABILITIES } from '../../src/contracts/index.js';
+import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { AUTONOMY_TIERS } from '../../dist/body/autonomy-stack.js';
+import { ScriptRunner } from '../../dist/runner/index.js';
+import { DaemonCore,PrivateHttpServer } from '../../dist/daemon/index.js';
+import { DaemonClient,StdioMcpBridge,lineTransport } from '../../dist/bridge/index.js';
+import { CommandPolicy,OwnerRegistry } from '../../dist/policy/index.js';
+import { SCRIPT_CAPABILITIES } from '../../dist/contracts/index.js';
 
 async function stack(t,opts={},syncWaitMs=25000,coreOpts={}) {
   const body=new FakeBodyAdapter(opts),secret=randomBytes(32);

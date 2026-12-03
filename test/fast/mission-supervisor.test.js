@@ -8,13 +8,13 @@ import {
   buildCompactEscalationReceipt,
   resolveAvoidHeading,
   suggestEscalationDecision,
-} from '../../src/daemon/mission-supervisor.js';
-import { ContractError, ERROR_CODES as E, normalizeRunScriptInvocation, validateCapabilityArgs } from '../../src/contracts/index.js';
-import { loadPlaybookRuntime } from '../../src/runner/playbook-loader.js';
-import { ScriptRunner } from '../../src/runner/index.js';
-import { PLAYBOOK_MODULES, createHelpers } from '../../src/runner/playbooks/index.js';
-import { DaemonCore } from '../../src/daemon/index.js';
-import { FakeBodyAdapter } from '../../src/body/index.js';
+} from '../../dist/daemon/mission-supervisor.js';
+import { ContractError, ERROR_CODES as E, normalizeRunScriptInvocation, validateCapabilityArgs } from '../../dist/contracts/index.js';
+import { loadPlaybookRuntime } from '../../dist/runner/playbook-loader.js';
+import { ScriptRunner } from '../../dist/runner/index.js';
+import { PLAYBOOK_MODULES, createHelpers } from '../../dist/runner/playbooks/index.js';
+import { DaemonCore } from '../../dist/daemon/index.js';
+import { FakeBodyAdapter } from '../../dist/body/index.js';
 
 test('P1-3 resolveAvoidHeading & MissionSupervisor make_room recovery canonicalize yaw/vectors to { x, z }', async () => {
   const fromSnap = resolveAvoidHeading(null, { yaw: 0 });
@@ -2669,7 +2669,7 @@ test('Batch1 cleanup: MissionSupervisor skips sustain:food at food >= 18 even wh
 });
 
 test('V6 B1: MissionSupervisor defers target after 3 consecutive stalls with unchanged inventory/world', async () => {
-  const { MemoryStore } = await import('../../src/daemon/memory-store.js');
+  const { MemoryStore } = await import('../../dist/daemon/memory-store.js');
   const memoryStore = new MemoryStore();
   let calls = 0;
   const sup = new MissionSupervisor({

@@ -6,3 +6,6 @@ data/
 runtime-data/
 coverage/
 .agents/plugins/
+dist/
+native/nav-core/target/
+*.node

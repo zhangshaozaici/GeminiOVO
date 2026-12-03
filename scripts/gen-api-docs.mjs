@@ -1,7 +1,13 @@
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import {
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const CONTRACTS_DIST = resolve(ROOT, 'dist/contracts/index.js');
+if (!existsSync(CONTRACTS_DIST)) {
+  throw new Error(`Missing build output (${CONTRACTS_DIST}). 请先运行 npm run build`);
+}
+const {
   API_VERSION,
   PROTOCOL_VERSION,
   LIMITS,
@@ -9,9 +15,7 @@ import {
   SCRIPT_CAPABILITIES,
   PLAYBOOK_CATALOG,
   ERROR_CODES,
-} from '../src/contracts/index.js';
-
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+} = await import(pathToFileURL(CONTRACTS_DIST).href);
 const DIRECTORY = resolve(ROOT, 'plugin/skills/play-minecraft/references');
 const notice = '<!-- AUTO-GENERATED FROM src/contracts/. DO NOT EDIT BY HAND. Run `npm run gen:api`. -->';
 const domains = [

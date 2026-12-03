@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { diffSlotSnapshots, PlayerSlots } from '../../src/body/inventory/player-slots.js';
+import { diffSlotSnapshots, PlayerSlots } from '../../dist/body/inventory/player-slots.js';
 import {
   canInventoryFitItem,
   itemVariantKey,
@@ -10,10 +10,10 @@ import {
   planRoomClear,
   resolveMaxStackSize,
   simulateCraft,
-} from '../../src/body/inventory/capacity.js';
-import { planMinimalDropClicks, planMinimalMoveClicks } from '../../src/body/inventory/window-clicks.js';
-import { ContainerMemory } from '../../src/body/inventory/container-memory.js';
-import { key, TerrainView } from '../../src/body/navigation/terrain.js';
+} from '../../dist/body/inventory/capacity.js';
+import { planMinimalDropClicks, planMinimalMoveClicks } from '../../dist/body/inventory/window-clicks.js';
+import { ContainerMemory } from '../../dist/body/inventory/container-memory.js';
+import { key, TerrainView } from '../../dist/body/navigation/terrain.js';
 
 const require = createRequire(import.meta.url);
 const Item = require('prismarine-item')('1.20.1');
@@ -353,8 +353,8 @@ test('W2A-3: planMinimalMoveClicks and planMinimalDropClicks achieve exact count
 });
 
 test('W2A-3: executeWindow 3-state move failures and executeDrop raw minimal clicks + selfClearingThrow', async () => {
-  const { executeWindow } = await import('../../src/body/v5/window-executor.js');
-  const { executeDrop } = await import('../../src/body/v5/control-executor.js');
+  const { executeWindow } = await import('../../dist/body/v5/window-executor.js');
+  const { executeDrop } = await import('../../dist/body/v5/control-executor.js');
   const { EventEmitter } = await import('node:events');
 
   const slots = new Map([[9, { name: 'cobblestone', count: 64 }]]);
@@ -513,7 +513,7 @@ test('W2A-3: canInventoryFitItem, 8-dir & depth-3 BFS discard corridor, selfClea
 });
 
 test('W2-X RED/GREEN: PlayerSlots slotRevision & heldToolSnapshot block stale pre-break metadata after 1-durability break', async () => {
-  const playerSlotsMod = await import('../../src/body/inventory/player-slots.js');
+  const playerSlotsMod = await import('../../dist/body/inventory/player-slots.js');
   assert.equal(typeof playerSlotsMod.heldToolSnapshot, 'function');
   assert.equal(typeof playerSlotsMod.isCompatibleHeldTool, 'function');
 
@@ -551,8 +551,8 @@ test('W2-X RED/GREEN: PlayerSlots slotRevision & heldToolSnapshot block stale pr
 
 test('W2-X RED/GREEN: PickupController & projectDropTarget separate reached/collected/obtained, handle merge/reuse/nudge, and never blind-sleep', async () => {
   const { EventEmitter } = await import('node:events');
-  const { createPickupController, projectDropTarget } = await import('../../src/body/inventory/pickup.js');
-  const { TerrainView } = await import('../../src/body/navigation/terrain.js');
+  const { createPickupController, projectDropTarget } = await import('../../dist/body/inventory/pickup.js');
+  const { TerrainView } = await import('../../dist/body/navigation/terrain.js');
 
   // 1. projectDropTarget projects falling drop onto loaded floor (<=3m) and leaves grounded drop unchanged.
   const terrain = createCorridorTerrain({}, 63);
@@ -732,8 +732,8 @@ test('W2-X RED/GREEN: PickupController & projectDropTarget separate reached/coll
   // 8. Single-entity pickup uses remaining timeout > 1200ms and continues across search_budget legs with >0.5m progress.
   {
     const { EventEmitter } = await import('node:events');
-    const { createPickupController } = await import('../../src/body/inventory/pickup.js');
-    const { TerrainView } = await import('../../src/body/navigation/terrain.js');
+    const { createPickupController } = await import('../../dist/body/inventory/pickup.js');
+    const { TerrainView } = await import('../../dist/body/navigation/terrain.js');
     const terrain = createCorridorTerrain({}, 63);
     const ledger = new PlayerSlots();
     const emitter = new EventEmitter();

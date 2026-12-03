@@ -4,9 +4,9 @@ import { readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'acorn';
-import { CONTRACT_PARAM_KEYS, PLAYBOOK_IDS, PLAYBOOK_SPECS, validatePlaybookParams } from '../../src/contracts/playbooks.js';
-import { getCapability, validateCapabilityArgs } from '../../src/contracts/capabilities.js';
-import { loadPlaybookRuntime } from '../../src/runner/playbook-loader.js';
+import { CONTRACT_PARAM_KEYS, PLAYBOOK_IDS, PLAYBOOK_SPECS, validatePlaybookParams } from '../../dist/contracts/playbooks.js';
+import { getCapability, validateCapabilityArgs } from '../../dist/contracts/capabilities.js';
+import { loadPlaybookRuntime } from '../../dist/runner/playbook-loader.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const PLAYBOOKS_DIR = resolve(ROOT, 'src/runner/playbooks');
@@ -223,4 +223,23 @@ test('V5.3 Brain and built-in sustain preloads fit the UTF-8 budgets', () => {
   assert.equal(runtime.mode, 'single');
   const bytes = Buffer.byteLength(runtime.preloadCode);
   assert.ok(bytes <= 115_000, `sustain preload: ${bytes} > 115000`);
+});
+
+test('All 14 zero-import playbook and helper files match byte-for-byte between src/ and dist/', () => {
+  const distDir = resolve(ROOT, 'dist/runner/playbooks');
+  const files = [
+    ...PLAYBOOK_IDS.map((id) => `${id}.js`),
+    'helpers.js',
+    'core-helpers.js',
+    'container-helpers.js',
+    'craft-helpers.js',
+    'box-helpers.js',
+    'mining-helpers.js',
+  ];
+  assert.equal(files.length, 14);
+  for (const file of files) {
+    const srcBuf = readFileSync(resolve(PLAYBOOKS_DIR, file));
+    const distBuf = readFileSync(resolve(distDir, file));
+    assert.ok(srcBuf.equals(distBuf), `dist/runner/playbooks/${file} diverged from src/runner/playbooks/${file}`);
+  }
 });

@@ -3,10 +3,10 @@ import { once } from 'node:events';
 import test from 'node:test';
 import { setImmediate as turn } from 'node:timers/promises';
 import { openMcpFixture, stderrStress } from '../../scripts/offline-bench.mjs';
-import { AUTONOMY_TIERS as T } from '../../src/body/autonomy-stack.js';
-import { FakeBodyAdapter } from '../../src/body/testing/fake-body-adapter.js';
-import { ERROR_CODES } from '../../src/contracts/index.js';
-import { CommandPolicy } from '../../src/policy/index.js';
+import { AUTONOMY_TIERS as T } from '../../dist/body/autonomy-stack.js';
+import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { ERROR_CODES } from '../../dist/contracts/index.js';
+import { CommandPolicy } from '../../dist/policy/index.js';
 import { data, OWNER, point as p, ProtocolWorld, until } from './protocol-763-harness.js';
 import { drownAndRespawn, replayAir, replayClock, replayHealth, replayPosition, shallowPool } from './replay-scenarios.js';
 

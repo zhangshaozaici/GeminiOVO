@@ -2,12 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { Vec3 } from 'vec3';
-import { WorldQuery, SectionIndex, enumerateIntersectingSections, sectionMinDistSq, computeArmorAndToughness, DamageWindowTracker, getRegistryTables, ARMOR_STATS } from '../../src/body/world-query/index.js';
-import { scanAround } from '../../src/body/scan-around.js';
-import { FakeBodyAdapter, Goals, MineflayerAdapter, TripMemory } from '../../src/body/index.js';
-import { TerrainView, createGuardedPhysicsPlugin } from '../../src/body/navigation/index.js';
-import { createClimbablePhysics } from '../../src/body/navigation/dismount-physics.js';
-import { ALL_BED_BLOCKS, ERROR_CODES } from '../../src/contracts/index.js';
+import { WorldQuery, SectionIndex, enumerateIntersectingSections, sectionMinDistSq, computeArmorAndToughness, DamageWindowTracker, getRegistryTables, ARMOR_STATS } from '../../dist/body/world-query/index.js';
+import { scanAround } from '../../dist/body/scan-around.js';
+import { FakeBodyAdapter, Goals, MineflayerAdapter, TripMemory } from '../../dist/body/index.js';
+import { TerrainView, createGuardedPhysicsPlugin } from '../../dist/body/navigation/index.js';
+import { createClimbablePhysics } from '../../dist/body/navigation/dismount-physics.js';
+import { ALL_BED_BLOCKS, ERROR_CODES } from '../../dist/contracts/index.js';
 
 const require = createRequire(import.meta.url);
 const mcData = require('minecraft-data')('1.20.1');
@@ -2215,7 +2215,7 @@ test('Wave 2 Red-Green | scanAround records internal water surface/bed/overhead 
 });
 
 test('Wave 2 Red-Green | policies chooseMiningTool allows final 1-durability dig by default and reserves >1 when allowFinalDurability=false', async () => {
-  const { chooseMiningTool } = await import('../../src/body/policies.js');
+  const { chooseMiningTool } = await import('../../dist/body/policies.js');
   const stone = mcData.blocksByName.stone;
   const pickDef = mcData.itemsByName.iron_pickaxe;
   const oneDurPick = {

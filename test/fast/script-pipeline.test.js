@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FakeBodyAdapter } from '../../src/body/index.js';
-import { AUTONOMY_TIERS } from '../../src/body/autonomy-stack.js';
-import { DaemonCore,EventLog,PrivateHttpServer } from '../../src/daemon/index.js';
-import { DaemonClient,StdioMcpBridge } from '../../src/bridge/index.js';
-import { ContractError,ERROR_CODES as E,LIMITS,MCP_TOOLS,MCP_TOOL_NAMES } from '../../src/contracts/index.js';
-import { CommandPolicy, OwnerRegistry } from '../../src/policy/index.js';
+import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { AUTONOMY_TIERS } from '../../dist/body/autonomy-stack.js';
+import { DaemonCore,EventLog,PrivateHttpServer } from '../../dist/daemon/index.js';
+import { DaemonClient,StdioMcpBridge } from '../../dist/bridge/index.js';
+import { ContractError,ERROR_CODES as E,LIMITS,MCP_TOOLS,MCP_TOOL_NAMES } from '../../dist/contracts/index.js';
+import { CommandPolicy, OwnerRegistry } from '../../dist/policy/index.js';
 
 const pos=(x,y=64,z=0)=>({x,y,z});
 const ref=(id,key='anchor')=>({ $ref:`${id}.${key}` });

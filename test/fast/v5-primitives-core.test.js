@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, validateCapabilityArgs } from '../../src/contracts/index.js';
-import { BlockWritePolicy } from '../../src/policy/block-write-policy.js';
-import { cancelHeldUse } from '../../src/body/protocol/input-763.js';
-import { createMineflayerDriver } from '../../src/body/mineflayer-driver.js';
-import { FakeBodyAdapter } from '../../src/body/body-port.js';
-import { MineflayerAdapter } from '../../src/body/mineflayer-adapter.js';
-import { blockProperties } from '../../src/body/navigation/terrain.js';
-import { inferCraftingResultSlot } from '../../src/body/v5/window-executor.js';
+import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, validateCapabilityArgs } from '../../dist/contracts/index.js';
+import { BlockWritePolicy } from '../../dist/policy/block-write-policy.js';
+import { cancelHeldUse } from '../../dist/body/protocol/input-763.js';
+import { createMineflayerDriver } from '../../dist/body/mineflayer-driver.js';
+import { FakeBodyAdapter } from '../../dist/body/body-port.js';
+import { MineflayerAdapter } from '../../dist/body/mineflayer-adapter.js';
+import { blockProperties } from '../../dist/body/navigation/terrain.js';
+import { inferCraftingResultSlot } from '../../dist/body/v5/window-executor.js';
 
 const require = createRequire(import.meta.url);
 const mcData = require('minecraft-data')('1.20.1');
@@ -4323,7 +4323,7 @@ test('W2B: v5Window tolerates hopper draining counts and sets cursorUnknown:fals
 });
 
 test('P1-6 / P1-7 / S5: close-while-stale stays unknown, airborne jump placement validates witness, and interactive predicate is unified', async (t) => {
-  const { isInteractiveBlock } = await import('../../src/body/world/driver-helpers.js');
+  const { isInteractiveBlock } = await import('../../dist/body/world/driver-helpers.js');
 
   // S5: unified interactive predicate agrees across explicit use and navigation helpers
   for (const name of ['chest', 'oak_door', 'candle', 'red_candle', 'candle_cake', 'flower_pot', 'potted_poppy', 'campfire', 'red_shulker_box']) {
@@ -4461,9 +4461,9 @@ test('P1-6 / P1-7 / S5: close-while-stale stays unknown, airborne jump placement
 
   // P1-5: Executor.pillar uses host.terrainForPrepared(packet) to ignore ONLY its own prepared reservation
   // while still enforcing foreign reservations and verifier.uncertainCells
-  const { Executor } = await import('../../src/body/navigation/executor.js');
-  const { TerrainView } = await import('../../src/body/navigation/terrain.js');
-  const { PlacementVerifier } = await import('../../src/body/placement-verifier.js');
+  const { Executor } = await import('../../dist/body/navigation/executor.js');
+  const { TerrainView } = await import('../../dist/body/navigation/terrain.js');
+  const { PlacementVerifier } = await import('../../dist/body/placement-verifier.js');
   const { EventEmitter } = await import('node:events');
   const makePillarHarness = ({ foreignDuringPrep = false, uncertainDuringPrep = false } = {}) => {
     const pillarPos = { x: 0, y: 64, z: 0 };

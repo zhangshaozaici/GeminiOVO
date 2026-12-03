@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyReceipt } from '../../src/contracts/protocol.js';
-import { ScriptRunner } from '../../src/runner/index.js';
+import { classifyReceipt } from '../../dist/contracts/protocol.js';
+import { ScriptRunner } from '../../dist/runner/index.js';
 
 const dryFence = { reason: 'write_fence', dispatch: 'notSent', effects: 'confirmed' };
 
