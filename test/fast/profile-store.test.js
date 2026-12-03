@@ -5,8 +5,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ERROR_CODES as E } from '../../src/contracts/index.js';
-import { BlockWritePolicy } from '../../src/policy/index.js';
+import { ERROR_CODES as E } from '../../dist/contracts/index.js';
+import { BlockWritePolicy } from '../../dist/policy/index.js';
 import {
   DEFAULT_LOCAL_PROFILE,
   MC_1201_PROTOCOL_VERSION,
@@ -17,7 +17,7 @@ import {
   resolveProfileEndpoint,
   startDefaultUdpLanListener,
   validateProfile,
-} from '../../src/daemon/index.js';
+} from '../../dist/daemon/index.js';
 
 test('home is a finite point and defensive edits default to zero',()=>{
   const defaults=validateProfile('local',{});

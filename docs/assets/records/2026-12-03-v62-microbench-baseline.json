@@ -1,0 +1,214 @@
+{
+  "recordedAt": "2026-12-03T08:24:58.467Z",
+  "nodeVersion": "v24.15.0",
+  "platform": "win32-x64",
+  "sourceBase": "src",
+  "navigation": {
+    "totalRuns": 20,
+    "wallMs": {
+      "count": 20,
+      "mean": 55.98,
+      "p50": 69.8,
+      "p95": 72.53,
+      "max": 73.58
+    },
+    "cpuMs": {
+      "count": 20,
+      "mean": 52.83,
+      "p50": 66.46,
+      "p95": 67.34,
+      "max": 67.38
+    },
+    "maxSliceMs": {
+      "count": 20,
+      "mean": 3.28,
+      "p50": 3.15,
+      "p95": 3.97,
+      "max": 4.74
+    },
+    "expanded": {
+      "count": 20,
+      "mean": 178.55,
+      "p50": 173,
+      "p95": 255,
+      "max": 261
+    },
+    "byCase": {
+      "cave-walk-22m-safe": {
+        "wallMs": {
+          "count": 5,
+          "mean": 24.3,
+          "p50": 22.56,
+          "p95": 36.01,
+          "max": 36.01
+        },
+        "maxSliceMs": {
+          "count": 5,
+          "mean": 3.34,
+          "p50": 3.19,
+          "p95": 3.97,
+          "max": 3.97
+        },
+        "expanded": {
+          "count": 5,
+          "mean": 94,
+          "p50": 94,
+          "p95": 94,
+          "max": 94
+        },
+        "kinds": {
+          "goal": 5
+        }
+      },
+      "cave-edit-24m-wilderness": {
+        "wallMs": {
+          "count": 5,
+          "mean": 57.71,
+          "p50": 56.01,
+          "p95": 72.53,
+          "max": 72.53
+        },
+        "maxSliceMs": {
+          "count": 5,
+          "mean": 3.2,
+          "p50": 3.18,
+          "p95": 3.32,
+          "max": 3.32
+        },
+        "expanded": {
+          "count": 5,
+          "mean": 169.2,
+          "p50": 173,
+          "p95": 173,
+          "max": 173
+        },
+        "kinds": {
+          "prefix": 1,
+          "goal": 4
+        }
+      },
+      "cave-vertical-up-12": {
+        "wallMs": {
+          "count": 5,
+          "mean": 71.46,
+          "p50": 71.29,
+          "p95": 73.58,
+          "max": 73.58
+        },
+        "maxSliceMs": {
+          "count": 5,
+          "mean": 3.48,
+          "p50": 3.16,
+          "p95": 4.74,
+          "max": 4.74
+        },
+        "expanded": {
+          "count": 5,
+          "mean": 241,
+          "p50": 237,
+          "p95": 261,
+          "max": 261
+        },
+        "kinds": {
+          "prefix": 5
+        }
+      },
+      "cave-buried-unreachable": {
+        "wallMs": {
+          "count": 5,
+          "mean": 70.46,
+          "p50": 70.44,
+          "p95": 71.15,
+          "max": 71.15
+        },
+        "maxSliceMs": {
+          "count": 5,
+          "mean": 3.11,
+          "p50": 3.1,
+          "p95": 3.17,
+          "max": 3.17
+        },
+        "expanded": {
+          "count": 5,
+          "mean": 210,
+          "p50": 209,
+          "p95": 219,
+          "max": 219
+        },
+        "kinds": {
+          "prefix": 5
+        }
+      }
+    }
+  },
+  "sectionScan": {
+    "chunksLoaded": 49,
+    "sectionsIndexed": 18,
+    "radius": 48,
+    "coldMs": 92.91,
+    "coldHits": 64,
+    "exposedHits": 64,
+    "warmAllMs": {
+      "count": 30,
+      "mean": 0.09,
+      "p50": 0.07,
+      "p95": 0.22,
+      "max": 0.46
+    },
+    "warmExposedMs": {
+      "count": 30,
+      "mean": 0.46,
+      "p50": 0.36,
+      "p95": 0.69,
+      "max": 2.22
+    }
+  },
+  "sandbox": {
+    "cold": {
+      "runs": 20,
+      "prewarm": false,
+      "reusedCount": 0,
+      "prewarmOutcomes": {
+        "cold": 20
+      },
+      "jobWallMs": {
+        "count": 20,
+        "mean": 69.11,
+        "p50": 68.03,
+        "p95": 72.83,
+        "max": 77.65
+      },
+      "forkToReadyMs": {
+        "count": 20,
+        "mean": 43.95,
+        "p50": 43.25,
+        "p95": 46.63,
+        "max": 49.02
+      },
+      "hostRssMb": 255.67
+    },
+    "warm": {
+      "runs": 20,
+      "prewarm": true,
+      "reusedCount": 19,
+      "prewarmOutcomes": {
+        "ready_hit": 20
+      },
+      "jobWallMs": {
+        "count": 20,
+        "mean": 7.9,
+        "p50": 6.49,
+        "p95": 8.86,
+        "max": 27.73
+      },
+      "forkToReadyMs": {
+        "count": 20,
+        "mean": 2.24,
+        "p50": 0,
+        "p95": 0,
+        "max": 44.9
+      },
+      "hostRssMb": 256.13
+    }
+  }
+}

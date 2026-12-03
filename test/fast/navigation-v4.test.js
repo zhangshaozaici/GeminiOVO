@@ -4,16 +4,16 @@ import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import minecraftData from 'minecraft-data';
 import { Vec3 } from 'vec3';
-import { notSent, PlacementVerifier, verifyPlacement } from '../../src/body/placement-verifier.js';
-import { BlockWritePolicy } from '../../src/policy/block-write-policy.js';
-import { ContractError } from '../../src/contracts/index.js';
-import { TerrainView, cell, offset } from '../../src/body/navigation/terrain.js';
-import { footprintSupports, jumpCorridor, verifyNavigationStep } from '../../src/body/navigation/corridor.js';
-import { naturalWaterLanding, NavigationMovements, routeSpec, safeClearance, startMove } from '../../src/body/navigation/movements.js';
-import { Goals } from '../../src/body/navigation/goals.js';
-import { Executor } from '../../src/body/navigation/executor.js';
-import { Locomotion } from '../../src/body/navigation/locomotion.js';
-import { findDrowningBreachCandidates } from '../../src/body/reflex/breath-plan.js';
+import { notSent, PlacementVerifier, verifyPlacement } from '../../dist/body/placement-verifier.js';
+import { BlockWritePolicy } from '../../dist/policy/block-write-policy.js';
+import { ContractError } from '../../dist/contracts/index.js';
+import { TerrainView, cell, offset } from '../../dist/body/navigation/terrain.js';
+import { footprintSupports, jumpCorridor, verifyNavigationStep } from '../../dist/body/navigation/corridor.js';
+import { naturalWaterLanding, NavigationMovements, routeSpec, safeClearance, startMove } from '../../dist/body/navigation/movements.js';
+import { Goals } from '../../dist/body/navigation/goals.js';
+import { Executor } from '../../dist/body/navigation/executor.js';
+import { Locomotion } from '../../dist/body/navigation/locomotion.js';
+import { findDrowningBreachCandidates } from '../../dist/body/reflex/breath-plan.js';
 
 const p=(x,y=64,z=0)=>({x,y,z});
 const key=({x,y,z})=>`${x},${y},${z}`;
@@ -84,7 +84,7 @@ test('combat navigation verifies exact feet, headroom, downhill budget and braki
 // Observe the same Java 1.20.1 player physics independently of the navigation
 // witness. Production code can only move the body through the control inputs.
 async function practice(world,start) {
-  const {NavigationEngine}=await import('../../src/body/navigation/engine.js');
+  const {NavigationEngine}=await import('../../dist/body/navigation/engine.js');
   const body=Object.assign(new EventEmitter(),{epoch:1});
   const bot=new EventEmitter(), frames=[];
   const controls=Object.fromEntries(['forward','back','left','right','jump','sprint','sneak'].map(k=>[k,false]));
@@ -258,7 +258,7 @@ test('V4 only a breathable endpoint is an air route, including an adjacent dry l
 });
 
 test('repro 2a | drowningPaths expands breathable water surface to find dry shore ledges including 1-block slab banks and exports isStableWaterExit',async()=>{
-  const {isStableWaterExit}=await import('../../src/body/navigation/locomotion.js');
+  const {isStableWaterExit}=await import('../../dist/body/navigation/locomotion.js');
   // Open-sky pool at x=0,y=63..64 water with dry stone bank at x=1,y=64 and 1-block higher slab bank at x=-1,y=65.5
   const pool=course(({x,y,z})=>{
     if (y<=62) return 'stone';
@@ -561,7 +561,7 @@ test('Wave 2 Red-Green | TerrainView split isNavBlocked vs isWriteFenced and geo
 });
 
 test('Wave 2 Red-Green | isStableWaterExit recognizes safe/recovering open-water surface and findDrowningBreachCandidates handles thick stone ceilings without ascent shadowing', async () => {
-  const { isStableWaterExit } = await import('../../src/body/navigation/locomotion.js');
+  const { isStableWaterExit } = await import('../../dist/body/navigation/locomotion.js');
 
   // 1. Open-ocean surface with safe oxygen (ox=20) and clear overhead is stable breathable state
   const ocean = course(({ y }) => y <= 64 ? 'water' : 'air');
@@ -592,9 +592,9 @@ test('Wave 2 Red-Green | isStableWaterExit recognizes safe/recovering open-water
 });
 
 test('Wave 2 Red-Green | water motion avoids ceiling bonk during swim_horiz under 2-high ceiling and actively sinks during swim_down', async () => {
-  const { NavigationEngine } = await import('../../src/body/navigation/engine.js');
-  const { BlockWritePolicy } = await import('../../src/policy/block-write-policy.js');
-  const { PlacementVerifier } = await import('../../src/body/placement-verifier.js');
+  const { NavigationEngine } = await import('../../dist/body/navigation/engine.js');
+  const { BlockWritePolicy } = await import('../../dist/policy/block-write-policy.js');
+  const { PlacementVerifier } = await import('../../dist/body/placement-verifier.js');
   const { EventEmitter } = await import('node:events');
 
   // Helper building a prismarine-physics simulated water world
@@ -669,7 +669,7 @@ test('Wave 2 | quoteDig, computeDigTimeMs, and computeAirMarginMs cover underwat
     computeDigTimeMs,
     computeAirMarginMs,
     resolveRemainingAirMs,
-  } = await import('../../src/body/world/work-quote.js');
+  } = await import('../../dist/body/world/work-quote.js');
 
   const ironPickDef = data.itemsByName.iron_pickaxe;
   const stoneDef = data.blocksByName.stone;
@@ -816,7 +816,7 @@ test('Wave 2 | quoteDig, computeDigTimeMs, and computeAirMarginMs cover underwat
 });
 
 test('Wave 2 | planBreathEscape unifies >16m time-sliced search, ranks a>b>c>d, includes 2-stage postBreakVerification, never shadows breaches with ascentOnly, and handles airSupply <= 0 & safeOnly', async () => {
-  const { planBreathEscape } = await import('../../src/body/reflex/breath-plan.js');
+  const { planBreathEscape } = await import('../../dist/body/reflex/breath-plan.js');
   const ironPickDef = data.itemsByName.iron_pickaxe;
   const ironPick = { name: 'iron_pickaxe', itemId: ironPickDef.id, slot: 36, damage: 0, maxDurability: ironPickDef.maxDurability };
 

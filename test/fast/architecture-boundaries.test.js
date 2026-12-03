@@ -2,10 +2,10 @@ import test from 'node:test';
 import { parse } from 'acorn';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { createRequire, stripTypeScriptTypes } from 'node:module';
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { SCRIPT_CAPABILITIES,MCP_TOOL_NAMES } from '../../src/contracts/index.js';
+import { SCRIPT_CAPABILITIES, MCP_TOOL_NAMES } from '../../dist/contracts/index.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const SRC = resolve(ROOT, 'src');
@@ -64,20 +64,40 @@ const FORBIDDEN_IMPORTS = [
   'SpeechSynthesizer',
 ];
 
-function walkJs(dir) {
+function walkSource(dir) {
   const out = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = resolve(dir, entry.name);
-    if (entry.isDirectory()) out.push(...walkJs(full));
-    else if (entry.isFile() && entry.name.endsWith('.js')) out.push(full);
+    if (entry.isDirectory()) out.push(...walkSource(full));
+    else if (entry.isFile() && !entry.name.endsWith('.d.ts') && (entry.name.endsWith('.ts') || entry.name.endsWith('.js'))) {
+      out.push(full);
+    }
   }
   return out;
 }
 
 // Parse syntax without importing or evaluating the module. Only literal targets
 // are statically knowable; nested calls and template substitutions still count.
-function extractSpecifiers(code, sourceFile) {
+// For .ts files, stripTypeScriptTypes blanks type-only syntax in place so acorn
+// parses all runtime imports, while blanked `import/export type ... from '...'`
+// spans are also recovered to enforce layer boundaries on type-only imports.
+function extractSpecifiers(code, sourceFile = 'module.js') {
   const refs = [];
+  const isTs = sourceFile.endsWith('.ts') || sourceFile.endsWith('.mts') || sourceFile.endsWith('.cts');
+  const parseCode = isTs ? stripTypeScriptTypes(code, { mode: 'strip' }) : code;
+
+  if (isTs && parseCode !== code) {
+    const typeStmtRe = /\b(import|export)\s+type\b[\s\S]*?\bfrom\s*(['"])([^'"]+)\2/g;
+    for (const m of code.matchAll(typeStmtRe)) {
+      const start = m.index;
+      const end = start + m[0].length;
+      // Only accept matches that Node's TS parser genuinely stripped (blanked to spaces/newlines).
+      if (/^\s*$/.test(parseCode.slice(start, end))) {
+        refs.push({ kind: m[1], spec: m[3] });
+      }
+    }
+  }
+
   function visit(node) {
     let kind, source;
     switch (node.type) {
@@ -100,16 +120,34 @@ function extractSpecifiers(code, sourceFile) {
       else if (child?.type) visit(child);
     }
   }
-  visit(parse(code, { ecmaVersion: 'latest', sourceType: 'module', sourceFile }));
+  visit(parse(parseCode, { ecmaVersion: 'latest', sourceType: 'module', sourceFile }));
   return refs;
 }
 
 function resolveRelative(file, { kind, spec }) {
   try {
     // CommonJS tries file extensions and directory entrypoints; ESM does neither.
-    if (kind === 'require') return createRequire(file).resolve(spec);
+    if (kind === 'require') {
+      try {
+        return createRequire(file).resolve(spec);
+      } catch (err) {
+        if (err.code !== 'MODULE_NOT_FOUND') throw err;
+        // Allow NodeNext TS directory/extension fallback during progressive migration.
+        const base = fileURLToPath(new URL(spec, pathToFileURL(file)));
+        for (const candidate of [base + '.ts', resolve(base, 'index.ts'), resolve(base, 'index.js')]) {
+          if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return realpathSync(candidate);
+        }
+        return null;
+      }
+    }
     const target = fileURLToPath(new URL(spec, pathToFileURL(file)));
-    return statSync(target, { throwIfNoEntry: false })?.isFile() ? realpathSync(target) : null;
+    if (statSync(target, { throwIfNoEntry: false })?.isFile()) return realpathSync(target);
+    // Match TS NodeNext relative import rewriting (.js -> .ts, .mjs -> .mts, .cjs -> .cts).
+    const tsFallback = target.replace(/\.([mc])?js$/i, '.$1ts');
+    if (tsFallback !== target && statSync(tsFallback, { throwIfNoEntry: false })?.isFile()) {
+      return realpathSync(tsFallback);
+    }
+    return null;
   } catch (err) {
     if (err.code === 'MODULE_NOT_FOUND') return null;
     throw err;
@@ -140,7 +178,7 @@ function cyclicGroups(graph) {
   return cycles;
 }
 
-const modules = new Map(walkJs(SRC).map(file => [file, extractSpecifiers(readFileSync(file, 'utf8'), file).map(ref =>
+const modules = new Map(walkSource(SRC).map(file => [file, extractSpecifiers(readFileSync(file, 'utf8'), file).map(ref =>
   ref.spec.startsWith('.') ? { ...ref, target: resolveRelative(file, ref) } : ref)]));
 const srcName = file => relative(SRC, file).replaceAll('\\', '/');
 
@@ -167,7 +205,10 @@ test('literal dependency scanner handles all import forms without reading commen
 test('resolution respects ESM file paths and CommonJS directory resolution', () => {
   const file = fileURLToPath(import.meta.url);
   const spec = '../../src/contracts';
-  assert.equal(resolveRelative(file, { kind: 'require', spec }), resolve(SRC, 'contracts/index.js'));
+  const expected = statSync(resolve(SRC, 'contracts/index.ts'), { throwIfNoEntry: false })?.isFile()
+    ? resolve(SRC, 'contracts/index.ts')
+    : resolve(SRC, 'contracts/index.js');
+  assert.equal(resolveRelative(file, { kind: 'require', spec }), expected);
   assert.equal(resolveRelative(file, { kind: 'import', spec }), null);
   for (const kind of ['import','require']) {
     assert.equal(resolveRelative(file, { kind, spec: './missing-module.js' }), null);
@@ -210,7 +251,7 @@ test('six-layer architecture maintains strict unidirectional imports', () => {
       if (!spec.startsWith('.')) {
         const pkgName = externalPackageName(spec);
         // The player-slot decoder already uses Mineflayer's transitive item codec.
-        if (kind === 'require' && rel === 'body/inventory/player-slots.js' && spec === 'prismarine-item') continue;
+        if (kind === 'require' && (rel === 'body/inventory/player-slots.js' || rel === 'body/inventory/player-slots.ts') && spec === 'prismarine-item') continue;
         if (!ALLOWED_EXTERNAL_DEPS[layer]?.has(pkgName)) {
           violations.push(`${rel}: external package "${spec}" disallowed in layer "${layer}"`);
         }
@@ -233,7 +274,7 @@ test('six-layer architecture maintains strict unidirectional imports', () => {
 });
 
 test('src/ contains zero TTS and zero external LLM SDK dependencies', () => {
-  const files = walkJs(SRC);
+  const files = walkSource(SRC);
   const hits = [];
   for (const file of files) {
     const rel = relative(ROOT, file).replaceAll('\\', '/');

@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import { createInterface } from 'node:readline';
-import { StdioMcpBridge,DaemonClient,lineTransport } from '../../src/bridge/index.js';
-import { PrivateHttpServer,DaemonCore } from '../../src/daemon/index.js';
-import { MCP_TOOL_NAMES, SCRIPT_CAPABILITIES } from '../../src/contracts/index.js';
-import { FakeBodyAdapter } from '../../src/body/index.js';
+import { StdioMcpBridge,DaemonClient,lineTransport } from '../../dist/bridge/index.js';
+import { PrivateHttpServer,DaemonCore } from '../../dist/daemon/index.js';
+import { MCP_TOOL_NAMES, SCRIPT_CAPABILITIES } from '../../dist/contracts/index.js';
+import { FakeBodyAdapter } from '../../dist/body/index.js';
 import { once } from 'node:events';
 
 test('in-memory line transport negotiates MCP, lists and forwards exactly the contract tools',async t=>{
@@ -814,8 +814,8 @@ test('SF1: flushed run_script pending_queries marks deliveredQuerySeqs and skips
 });
 
 test('M3-C MCP resources/list and resources/read expose gemini-ovo://playbooks from contracts without daemon auth', async (t) => {
-  const { StdioMcpBridge } = await import('../../src/bridge/stdio-mcp-bridge.js');
-  const { PLAYBOOKS_RESOURCE_URI } = await import('../../src/bridge/stdio-mcp-bridge.js').catch(() => ({}));
+  const { StdioMcpBridge } = await import('../../dist/bridge/stdio-mcp-bridge.js');
+  const { PLAYBOOKS_RESOURCE_URI } = await import('../../dist/bridge/stdio-mcp-bridge.js').catch(() => ({}));
 
   const lines = [];
   let onLineFn = null;

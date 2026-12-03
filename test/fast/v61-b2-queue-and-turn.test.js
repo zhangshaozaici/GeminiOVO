@@ -4,11 +4,11 @@ import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import { Vec3 } from 'vec3';
 
-import { DaemonCore } from '../../src/daemon/daemon-core.js';
-import { RuntimeStateTracker } from '../../src/daemon/runtime-state-tracker.js';
-import { FakeBodyAdapter } from '../../src/body/index.js';
-import { createMineflayerDriver } from '../../src/body/mineflayer-driver.js';
-import { ERROR_CODES as E, EFFECT_CERTAINTY as FX, LIMITS } from '../../src/contracts/index.js';
+import { DaemonCore } from '../../dist/daemon/daemon-core.js';
+import { RuntimeStateTracker } from '../../dist/daemon/runtime-state-tracker.js';
+import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { createMineflayerDriver } from '../../dist/body/mineflayer-driver.js';
+import { ERROR_CODES as E, EFFECT_CERTAINTY as FX, LIMITS } from '../../dist/contracts/index.js';
 
 const require = createRequire(import.meta.url);
 const mcData = require('minecraft-data')('1.20.1');

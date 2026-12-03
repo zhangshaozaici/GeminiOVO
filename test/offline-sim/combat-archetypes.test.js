@@ -4,12 +4,12 @@ import minecraftData from 'minecraft-data';
 import BlockFactory from 'prismarine-block';
 import { Physics, PlayerState } from 'prismarine-physics';
 import { Vec3 } from 'vec3';
-import { AutonomyStack, AUTONOMY_TIERS as T } from '../../src/body/autonomy-stack.js';
-import { CombatEncounter } from '../../src/body/combat/encounter.js';
-import { ProjectileShotTracker } from '../../src/body/combat/projectile-763.js';
-import { TerrainView } from '../../src/body/navigation/terrain.js';
-import { WorldGeometry } from '../../src/body/navigation/work-geometry.js';
-import { computeArmorAndToughness, DamageWindowTracker } from '../../src/body/world-query/threat-sample.js';
+import { AutonomyStack, AUTONOMY_TIERS as T } from '../../dist/body/autonomy-stack.js';
+import { CombatEncounter } from '../../dist/body/combat/encounter.js';
+import { ProjectileShotTracker } from '../../dist/body/combat/projectile-763.js';
+import { TerrainView } from '../../dist/body/navigation/terrain.js';
+import { WorldGeometry } from '../../dist/body/navigation/work-geometry.js';
+import { computeArmorAndToughness, DamageWindowTracker } from '../../dist/body/world-query/threat-sample.js';
 
 const VERSION = '1.20.1';
 const data = minecraftData(VERSION);

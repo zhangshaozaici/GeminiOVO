@@ -6,10 +6,10 @@ import protocol from 'minecraft-protocol';
 import chunkFactory from 'prismarine-chunk';
 import minecraftData from 'minecraft-data';
 import vec3 from 'vec3';
-import { MineflayerAdapter, createMineflayerDriver } from '../../src/body/index.js';
-import { DaemonCore } from '../../src/daemon/index.js';
-import { OwnerRegistry } from '../../src/policy/index.js';
-import { ScriptRunner } from '../../src/runner/index.js';
+import { MineflayerAdapter, createMineflayerDriver } from '../../dist/body/index.js';
+import { DaemonCore } from '../../dist/daemon/index.js';
+import { OwnerRegistry } from '../../dist/policy/index.js';
+import { ScriptRunner } from '../../dist/runner/index.js';
 
 export const VERSION = '1.20.1';
 export const OWNER = 'ZSHqwert';

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
-import { EFFECT_CERTAINTY as FX, validatePlaybookParams } from '../../src/contracts/index.js';
+import { EFFECT_CERTAINTY as FX, validatePlaybookParams } from '../../dist/contracts/index.js';
 import {
   classifyUnderwaterBreathBlock,
   executeBoatCrossing,
@@ -10,13 +10,13 @@ import {
   isMagmaColumnHazard,
   planBoatCrossing,
   planUnderwaterStagedRoute,
-} from '../../src/body/navigation/water-and-boat.js';
-import { planBreathEscape } from '../../src/body/reflex/breath-plan.js';
-import { OwnerRegistry } from '../../src/policy/owner-registry.js';
-import { validateProfile } from '../../src/daemon/profile-store.js';
-import { OwnerChatController } from '../../src/daemon/owner-chat.js';
-import { MemoryStore } from '../../src/daemon/memory-store.js';
-import { loadPlaybookRuntime } from '../../src/runner/playbook-loader.js';
+} from '../../dist/body/navigation/water-and-boat.js';
+import { planBreathEscape } from '../../dist/body/reflex/breath-plan.js';
+import { OwnerRegistry } from '../../dist/policy/owner-registry.js';
+import { validateProfile } from '../../dist/daemon/profile-store.js';
+import { OwnerChatController } from '../../dist/daemon/owner-chat.js';
+import { MemoryStore } from '../../dist/daemon/memory-store.js';
+import { loadPlaybookRuntime } from '../../dist/runner/playbook-loader.js';
 
 function makeWaterTerrain(blocks = new Map()) {
   const keyOf = (p) => `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;

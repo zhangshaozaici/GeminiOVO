@@ -5,7 +5,7 @@ import {
   SURVIVAL_KNOWLEDGE_CARDS,
   getSurvivalKnowledgeCard,
   searchSurvivalKnowledge,
-} from '../../src/contracts/index.js';
+} from '../../dist/contracts/index.js';
 
 test('seed knowledge bundles exactly 20 vanilla MC 1.20.1 cards across 5 categories', () => {
   assert.equal(SURVIVAL_KNOWLEDGE_CARDS.length, 20);

@@ -7,11 +7,11 @@ import { mkdtempSync, mkdirSync, rmdirSync, rmSync, statSync, symlinkSync, unlin
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ScriptRunner,ChildProcessEngine } from '../../src/runner/index.js';
-import { BUILTIN_PLAYBOOK_IDS, compileSingleFileEsm, loadPlaybookRuntime, getPlaybookCacheStats } from '../../src/runner/playbook-loader.js';
-import { LIMITS, PLAYBOOK_IDS, SCRIPT_CAPABILITIES, ContractError, ERROR_CODES as E } from '../../src/contracts/index.js';
-import * as contracts from '../../src/contracts/index.js';
-import { createMutationRecord } from '../../src/body/action-txn.js';
+import { ScriptRunner,ChildProcessEngine } from '../../dist/runner/index.js';
+import { BUILTIN_PLAYBOOK_IDS, compileSingleFileEsm, loadPlaybookRuntime, getPlaybookCacheStats } from '../../dist/runner/playbook-loader.js';
+import { LIMITS, PLAYBOOK_IDS, SCRIPT_CAPABILITIES, ContractError, ERROR_CODES as E } from '../../dist/contracts/index.js';
+import * as contracts from '../../dist/contracts/index.js';
+import { createMutationRecord } from '../../dist/body/action-txn.js';
 
 function launch(t,code,dispatch=()=>({}),options={}) {
   const runner=new ScriptRunner({ wallMs:4000,...options });
@@ -120,7 +120,7 @@ test('runner publishes done before quiescence while local handoff waits for the 
 function workerEntryChild(t, preload) {
   const execArgv=['--permission','--experimental-shadow-realm'];
   if (preload) execArgv.push('--import','data:text/javascript,'+encodeURIComponent(preload));
-  const child=fork(new URL('../../src/runner/worker-entry.js',import.meta.url),[],{
+  const child=fork(new URL('../../dist/runner/worker-entry.js',import.meta.url),[],{
     execArgv,env:{},windowsHide:true,stdio:['ignore','ignore','inherit','ipc'],
   });
   const closed=new Promise(resolve=>child.once('close',(code,signal)=>resolve([code,signal])));
@@ -3244,7 +3244,7 @@ test('Stream P: sustain single-book preload is <= 115KB UTF-8 while all/gather/b
   const allRt = loadPlaybookRuntime({ overrideDir: null, mode: 'all' });
   assert.equal(allRt.mode, 'all');
 
-  const pbIndex = await import('../../src/runner/playbooks/index.js');
+  const pbIndex = await import('../../dist/runner/playbooks/index.js');
   for (const sym of ['HELPER_META', 'createHelpers', 'getCatalog', 'decodeBox', 'findPeelChain', 'findReachableAir', 'isSafeToBreak']) {
     assert.ok(pbIndex[sym] !== undefined, `Expected playbooks/index.js export ${sym}`);
   }

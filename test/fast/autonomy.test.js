@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { AUTONOMY_TIERS, AutonomyStack, StopLatch } from '../../src/body/autonomy-stack.js';
-import { ReflexScheduler } from '../../src/body/reflex-scheduler.js';
-import { BodyPort } from '../../src/body/body-port-base.js';
-import { MineflayerAdapter } from '../../src/body/mineflayer-adapter.js';
-import { ActionArbiter } from '../../src/daemon/action-arbiter.js';
+import { AUTONOMY_TIERS, AutonomyStack, StopLatch } from '../../dist/body/autonomy-stack.js';
+import { ReflexScheduler } from '../../dist/body/reflex-scheduler.js';
+import { BodyPort } from '../../dist/body/body-port-base.js';
+import { MineflayerAdapter } from '../../dist/body/mineflayer-adapter.js';
+import { ActionArbiter } from '../../dist/daemon/action-arbiter.js';
 
 test('fall-water is a literal host opt-in, including when policy is set before connecting', async () => {
   const driver = Object.assign(new EventEmitter(), {

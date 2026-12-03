@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateCapabilityArgs } from '../../src/contracts/capabilities.js';
-import { validatePlaybookParams } from '../../src/contracts/playbooks.js';
-import { ScriptRunner } from '../../src/runner/index.js';
+import { validateCapabilityArgs } from '../../dist/contracts/capabilities.js';
+import { validatePlaybookParams } from '../../dist/contracts/playbooks.js';
+import { ScriptRunner } from '../../dist/runner/index.js';
 import { ProtocolWorld, protocolStack, point as p, data } from './protocol-763-harness.js';
 
 const key = (o) => `${o.x},${o.y},${o.z}`;

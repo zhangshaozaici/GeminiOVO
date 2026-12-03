@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { FakeBodyAdapter } from '../../src/body/index.js';
-import { AUTONOMY_TIERS } from '../../src/body/autonomy-stack.js';
-import { DaemonCore } from '../../src/daemon/index.js';
-import { ScriptRunner } from '../../src/runner/index.js';
+import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { AUTONOMY_TIERS } from '../../dist/body/autonomy-stack.js';
+import { DaemonCore } from '../../dist/daemon/index.js';
+import { ScriptRunner } from '../../dist/runner/index.js';
 import { ProtocolWorld, protocolStack } from './protocol-763-harness.js';
 
 const p = (x, y, z) => ({ x, y, z });

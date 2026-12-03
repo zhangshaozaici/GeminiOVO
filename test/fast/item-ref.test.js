@@ -4,7 +4,7 @@ import minecraftData from 'minecraft-data';
 import {
   EFFECT_CERTAINTY as FX,
   validateCapabilityArgs,
-} from '../../src/contracts/index.js';
+} from '../../dist/contracts/index.js';
 import {
   buildEnchantSignature,
   enchantScore,
@@ -12,13 +12,13 @@ import {
   makeItemRef,
   selectBestItemByRef,
   verifyItemRef,
-} from '../../src/body/inventory/item-ref.js';
-import { executeWindow, inspectWindow } from '../../src/body/v5/window-executor.js';
-import { executeUse } from '../../src/body/v5/use-executor.js';
+} from '../../dist/body/inventory/item-ref.js';
+import { executeWindow, inspectWindow } from '../../dist/body/v5/window-executor.js';
+import { executeUse } from '../../dist/body/v5/use-executor.js';
 import { runInNewContext } from 'node:vm';
-import { buildFullCombatKit } from '../../src/body/combat/defense-adapter.js';
-import { runCombatEncounter } from '../../src/body/combat/encounter.js';
-import { loadPlaybookRuntime } from '../../src/runner/playbook-loader.js';
+import { buildFullCombatKit } from '../../dist/body/combat/defense-adapter.js';
+import { runCombatEncounter } from '../../dist/body/combat/encounter.js';
+import { loadPlaybookRuntime } from '../../dist/runner/playbook-loader.js';
 
 const mcData = minecraftData('1.20.1');
 

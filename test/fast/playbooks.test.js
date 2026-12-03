@@ -7,13 +7,13 @@ import { runInNewContext } from 'node:vm';
 import {
   ChildProcessEngine,
   ScriptRunner,
-} from '../../src/runner/index.js';
+} from '../../dist/runner/index.js';
 import {
   BUILTIN_PLAYBOOK_IDS,
   compileSingleFileEsm,
   loadPlaybookRuntime,
   validatePlaybookId,
-} from '../../src/runner/playbook-loader.js';
+} from '../../dist/runner/playbook-loader.js';
 import {
   PLAYBOOK_MODULES,
   createHelpers,
@@ -21,8 +21,8 @@ import {
   findPeelChain,
   findReachableAir,
   isSafeToBreak,
-} from '../../src/runner/playbooks/index.js';
-import { FakeBodyAdapter } from '../../src/body/index.js';
+} from '../../dist/runner/playbooks/index.js';
+import { FakeBodyAdapter } from '../../dist/body/index.js';
 import {
   EFFECT_CERTAINTY as FX,
   KNOWN_SMELT_OUTPUTS,
@@ -30,7 +30,7 @@ import {
   expectedSmeltOutputFor,
   normalizeRunScriptInvocation,
   validateCapabilityArgs,
-} from '../../src/contracts/index.js';
+} from '../../dist/contracts/index.js';
 
 function makeBodyCtx(body) {
   const ac = new AbortController();

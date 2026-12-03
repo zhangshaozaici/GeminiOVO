@@ -2,17 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import { createRequire } from 'node:module';
-import { createDig763Plugin, createGuardedPhysicsPlugin, createMineflayerDriver, FakeBodyAdapter, Locomotion, MineflayerAdapter } from '../../src/body/index.js';
+import { createDig763Plugin, createGuardedPhysicsPlugin, createMineflayerDriver, FakeBodyAdapter, Locomotion, MineflayerAdapter } from '../../dist/body/index.js';
 import { Vec3 } from 'vec3';
-import { BlockWritePolicy } from '../../src/policy/index.js';
-import { ActionArbiter } from '../../src/daemon/action-arbiter.js';
-import { OwnerChatController } from '../../src/daemon/owner-chat.js';
-import { verifyPlacement } from '../../src/body/placement-verifier.js';
-import { createMutationRecord } from '../../src/body/action-txn.js';
-import { WorldGeometry } from '../../src/body/navigation/index.js';
-import { compilePlacementSpec } from '../../src/body/world/placement-spec.js';
-import { validateCapabilityArgs } from '../../src/contracts/index.js';
-import { AutonomyStack, StopLatch } from '../../src/body/autonomy-stack.js';
+import { BlockWritePolicy } from '../../dist/policy/index.js';
+import { ActionArbiter } from '../../dist/daemon/action-arbiter.js';
+import { OwnerChatController } from '../../dist/daemon/owner-chat.js';
+import { verifyPlacement } from '../../dist/body/placement-verifier.js';
+import { createMutationRecord } from '../../dist/body/action-txn.js';
+import { WorldGeometry } from '../../dist/body/navigation/index.js';
+import { compilePlacementSpec } from '../../dist/body/world/placement-spec.js';
+import { validateCapabilityArgs } from '../../dist/contracts/index.js';
+import { AutonomyStack, StopLatch } from '../../dist/body/autonomy-stack.js';
 
 const profile={ name:'local',host:'127.0.0.1',port:'auto-lan',version:'1.20.1',username:'GeminiOVO',auth:'offline' };
 const endpoint={host:'127.0.0.1',port:43210};
@@ -364,7 +364,7 @@ test('opt-in driver navigation binds adapter policy, authoritative inventory and
   body.blockPolicy.addProtectedRegion({id:'spawn',worldProfile:'local',dimension:'overworld',
     min:{x:0,y:64,z:0},max:p});
   bot.pathfinder.goto=()=>assert.fail('opt-in driver used legacy movement');
-  const {Goals}=await import('../../src/body/navigation/index.js');
+  const {Goals}=await import('../../dist/body/navigation/index.js');
   const goal=Goals.stand(p);
   assert.equal((await body.navigate(goal,{mode:'wilderness'},context())).reason,'zone_denied');
   const blocked=await body.execute('mc.move',{to:p,range:0,route:'safe'},context());
@@ -1511,7 +1511,7 @@ test('Wave 1: tool-gated miningCost refuses bare-hand hard blocks while soft cov
     for(let y=64;y<=66;y++) bot.cells.set(key(pos(4+dx,y,dz)),'stone');
   }
   bot.cells.set(key(pos(4,66,0)),'stone');
-  const {Goals}=await import('../../src/body/navigation/index.js');
+  const {Goals}=await import('../../dist/body/navigation/index.js');
   bot.dig=()=>assert.fail('bare-handed navigation attempted to dig stone wall');
   const blocked=await body.navigate(Goals.stand(pos(4,64,0)),{mode:'wilderness',maxBreak:6,maxPlace:0},context());
   assert.equal(blocked.reached,false);
@@ -1695,7 +1695,7 @@ test('Wave 1: idle pickup ignores unattached junk and bounds valuable and attrib
 
 test('Wave 1 follow-up: probeNavigation performs zero controls/digs, avoids write lease mutation, and respects stopGeneration/epoch',async t=>{
   const {bot,d,body}=await readyAdapter(t);
-  const {GoalSet}=await import('../../src/body/navigation/index.js');
+  const {GoalSet}=await import('../../dist/body/navigation/index.js');
   const startPos=pos(bot.entity.position.x,bot.entity.position.y,bot.entity.position.z);
   bot.cells.set('8,64,0','oak_log');
   bot.setControlState=()=>assert.fail('probeNavigation must never emit control states');
@@ -1983,7 +1983,7 @@ test('Post-review fixes: hasActiveHazard, resampleReflex, threat targetId, snow 
   assert.equal(recordedBlock.properties.layers,2);
 
   // navigate forwards stopGeneration to NavigationEngine
-  const {GoalSet}=await import('../../src/body/navigation/index.js');
+  const {GoalSet}=await import('../../dist/body/navigation/index.js');
   const gs=new GoalSet({kind:'face',targets:[{id:'far',ref:pos(8,64,0)}]});
   const navStopped=await body.navigate(gs,{mode:'safe'},{...context(2),stopGeneration:0,onSearch:()=>{body.setStopGeneration(1);}});
   assert.equal(navStopped.reached,false);
@@ -3826,7 +3826,7 @@ test('W2B: v5Move clears stale shieldRaised, skips unused stock sync, and keeps 
 });
 
 test('R1F-4 P1-5: owner-scoped prepared reservation lets Executor.pillar succeed without zone_denied while keeping foreign/uncertain cells fenced', async (t) => {
-  const { Executor, routeSpec } = await import('../../src/body/navigation/index.js');
+  const { Executor, routeSpec } = await import('../../dist/body/navigation/index.js');
   const { bot, d } = await readyFull(t);
   bot.entity.id = 1;
   bot.entity.position = pos(0.5, 64, 0.5);
@@ -4170,7 +4170,7 @@ test('R1F-4 P1-11 & S3/F1: _planDefense preserves equipped torso elytra/diamond_
 });
 
 test('R1F-4 S7 & F5: isUltrawarm avoids snapshot(), and _navigationHost.excludedDrops resolves live positions for NavigationMovements avoidDrops penalty', async (t) => {
-  const { NavigationMovements, routeSpec } = await import('../../src/body/navigation/index.js');
+  const { NavigationMovements, routeSpec } = await import('../../dist/body/navigation/index.js');
   const { bot, d } = await readyFull(t);
   bot.entity.id = 1;
 

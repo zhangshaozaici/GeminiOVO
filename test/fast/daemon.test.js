@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac,randomBytes } from 'node:crypto';
-import { EventLog,RuntimeStateTracker,DaemonCore,PrivateHttpServer,ActionArbiter,MissionSupervisor } from '../../src/daemon/index.js';
-import { FakeBodyAdapter } from '../../src/body/index.js';
-import { AUTONOMY_TIERS } from '../../src/body/autonomy-stack.js';
-import { createMutationRecord } from '../../src/body/action-txn.js';
-import { API_VERSION,PROTOCOL_VERSION,LIMITS,SCRIPT_CAPABILITIES,ContractError,ERROR_CODES as E,classifyReceipt } from '../../src/contracts/index.js';
-import { CommandPolicy,OwnerRegistry } from '../../src/policy/index.js';
+import { EventLog,RuntimeStateTracker,DaemonCore,PrivateHttpServer,ActionArbiter,MissionSupervisor } from '../../dist/daemon/index.js';
+import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { AUTONOMY_TIERS } from '../../dist/body/autonomy-stack.js';
+import { createMutationRecord } from '../../dist/body/action-txn.js';
+import { API_VERSION,PROTOCOL_VERSION,LIMITS,SCRIPT_CAPABILITIES,ContractError,ERROR_CODES as E,classifyReceipt } from '../../dist/contracts/index.js';
+import { CommandPolicy,OwnerRegistry } from '../../dist/policy/index.js';
 
 test('leases and capability operations share the same mutation record through a reflex pause',async t=>{
   for (const [stage,expected] of [['before','confirmed'],['motion','confirmed'],['settled','confirmed'],['pending','unknown'],['fence','unknown']]) {
@@ -4166,8 +4166,8 @@ test('M1-C: Option 2A owner chat gives crisp factual replies immediately and can
 });
 
 async function createM3CTestCore(t, { runner, bodyOpts = {}, coreOpts = {}, autoConnect = true } = {}) {
-  const { FakeBodyAdapter } = await import('../../src/body/testing/fake-body-adapter.js');
-  const { DaemonCore } = await import('../../src/daemon/daemon-core.js');
+  const { FakeBodyAdapter } = await import('../../dist/body/testing/fake-body-adapter.js');
+  const { DaemonCore } = await import('../../dist/daemon/daemon-core.js');
   const body = new FakeBodyAdapter(bodyOpts);
   const core = new DaemonCore({
     body,
@@ -6888,7 +6888,7 @@ test('non-directive feedback and Tier-1 cooldown or send failure keep active wor
 });
 
 test('owner directives drain confirmed and unknown writes without latching stop', async () => {
-  const { ScriptRunner } = await import('../../src/runner/index.js');
+  const { ScriptRunner } = await import('../../dist/runner/index.js');
 
   // An in-flight atomic 763 write drains to its receipt; the next write does not dispatch.
   {

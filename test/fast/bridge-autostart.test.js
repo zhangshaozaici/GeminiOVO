@@ -6,12 +6,12 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
-import { ContractError, ERROR_CODES as E, ensureSharedSecret, isValidSecretHex } from '../../src/contracts/index.js';
+import { ContractError, ERROR_CODES as E, ensureSharedSecret, isValidSecretHex } from '../../dist/contracts/index.js';
 import { PassThrough } from 'node:stream';
-import { DaemonClient, StdioMcpBridge } from '../../src/bridge/index.js';
-import { createAutoStarter, isDesktopCompactEnv, runBridgeCli } from '../../src/bridge/cli.js';
-import { DaemonCore, PrivateHttpServer } from '../../src/daemon/index.js';
-import { FakeBodyAdapter } from '../../src/body/index.js';
+import { DaemonClient, StdioMcpBridge } from '../../dist/bridge/index.js';
+import { createAutoStarter, isDesktopCompactEnv, runBridgeCli } from '../../dist/bridge/cli.js';
+import { DaemonCore, PrivateHttpServer } from '../../dist/daemon/index.js';
+import { FakeBodyAdapter } from '../../dist/body/index.js';
 import {API_DOC_FILES,renderApiDocFiles} from '../../scripts/gen-api-docs.mjs';
 import { installPlugin } from '../../scripts/install-plugin.mjs';
 

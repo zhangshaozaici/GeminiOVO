@@ -1,0 +1,44 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2024"],
+    "useDefineForClassFields": false,
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "rootDir": "src",
+    "outDir": "dist",
+    "declaration": false,
+    "sourceMap": true,
+    "allowJs": false,
+    "checkJs": false,
+    "strict": true,
+    "strictNullChecks": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "forceConsistentCasingInFileNames": true,
+    "incremental": true,
+    "tsBuildInfoFile": "dist/.tsbuildinfo"
+  },
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.js",
+    "src/**/*.d.ts"
+  ],
+  "exclude": [
+    "src/runner/playbooks/box-helpers.js",
+    "src/runner/playbooks/container-helpers.js",
+    "src/runner/playbooks/core-helpers.js",
+    "src/runner/playbooks/craft-helpers.js",
+    "src/runner/playbooks/gather.js",
+    "src/runner/playbooks/helpers.js",
+    "src/runner/playbooks/mining-helpers.js",
+    "src/runner/playbooks/place.js",
+    "src/runner/playbooks/produce.js",
+    "src/runner/playbooks/survey.js",
+    "src/runner/playbooks/sustain.js",
+    "src/runner/playbooks/tend.js",
+    "src/runner/playbooks/transfer.js",
+    "src/runner/playbooks/travel.js"
+  ]
+}

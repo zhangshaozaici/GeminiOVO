@@ -6,12 +6,12 @@ import {
   isOreYDeviated,
   matchKnowledgeTriggers,
   resolveOreYBand,
-} from '../../src/contracts/index.js';
-import { KnowledgeAdvisor, DEFAULT_ADVISORY_MAX_BYTES } from '../../src/daemon/knowledge-advisor.js';
-import { MemoryStore, MAX_HABITS } from '../../src/daemon/memory-store.js';
-import { DaemonCore } from '../../src/daemon/daemon-core.js';
-import { FakeBodyAdapter } from '../../src/body/index.js';
-import { PLAYBOOK_MODULES, createHelpers } from '../../src/runner/playbooks/index.js';
+} from '../../dist/contracts/index.js';
+import { KnowledgeAdvisor, DEFAULT_ADVISORY_MAX_BYTES } from '../../dist/daemon/knowledge-advisor.js';
+import { MemoryStore, MAX_HABITS } from '../../dist/daemon/memory-store.js';
+import { DaemonCore } from '../../dist/daemon/daemon-core.js';
+import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { PLAYBOOK_MODULES, createHelpers } from '../../dist/runner/playbooks/index.js';
 
 test('all 20 knowledge cards carry micro <= 85 chars and valid trigger metadata without underwater-ore rule', () => {
   assert.equal(SURVIVAL_KNOWLEDGE_CARDS.length, 20);

@@ -1,19 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { TerrainView } from '../../src/body/navigation/terrain.js';
-import { MiningCache, checkAdjacentDigSafety } from '../../src/body/navigation/mining-cache.js';
-import { admitDigFast, breakable } from '../../src/body/navigation/dig-admission.js';
-import { evaluateSafeDownwardDig, collectBridgeClearanceCells } from '../../src/body/navigation/edit-macros.js';
-import { MOVE_TIMEOUT_CONFIRM_GRACE_MS, resolvePendingWriteGraceMs, isCleanPillarTakeoffWindow } from '../../src/body/navigation/step-actions.js';
-import { GlobalOscillationWatchdog } from '../../src/body/navigation/stuck-watchdog.js';
-import { BARITONE_COEFFICIENTS, TripPlanner } from '../../src/body/navigation/planner.js';
-import { AStar } from '../../src/body/navigation/search.js';
-import { routeDominates, stanceBucket } from '../../src/body/navigation/stance-graph.js';
-import { Goals, navigationGoal, preScreenWorkStances } from '../../src/body/navigation/goals.js';
-import { NavigationMovements, routeSpec, startMove } from '../../src/body/navigation/movements.js';
-import { BlockWritePolicy } from '../../src/policy/block-write-policy.js';
-import { run as runTravel } from '../../src/runner/playbooks/travel.js';
+import { TerrainView } from '../../dist/body/navigation/terrain.js';
+import { MiningCache, checkAdjacentDigSafety } from '../../dist/body/navigation/mining-cache.js';
+import { admitDigFast, breakable } from '../../dist/body/navigation/dig-admission.js';
+import { evaluateSafeDownwardDig, collectBridgeClearanceCells } from '../../dist/body/navigation/edit-macros.js';
+import { MOVE_TIMEOUT_CONFIRM_GRACE_MS, resolvePendingWriteGraceMs, isCleanPillarTakeoffWindow } from '../../dist/body/navigation/step-actions.js';
+import { GlobalOscillationWatchdog } from '../../dist/body/navigation/stuck-watchdog.js';
+import { BARITONE_COEFFICIENTS, TripPlanner } from '../../dist/body/navigation/planner.js';
+import { AStar } from '../../dist/body/navigation/search.js';
+import { routeDominates, stanceBucket } from '../../dist/body/navigation/stance-graph.js';
+import { Goals, navigationGoal, preScreenWorkStances } from '../../dist/body/navigation/goals.js';
+import { NavigationMovements, routeSpec, startMove } from '../../dist/body/navigation/movements.js';
+import { BlockWritePolicy } from '../../dist/policy/block-write-policy.js';
+import { run as runTravel } from '../../dist/runner/playbooks/travel.js';
 
 const timing = () => ({ cpuMs: 0, maxSliceMs: 0, slices: 0, searches: 0, expanded: 0, prefixes: 0 });
 

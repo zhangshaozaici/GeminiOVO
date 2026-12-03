@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MemoryStore, resolveWorldKey } from '../../src/daemon/index.js';
+import { MemoryStore, resolveWorldKey } from '../../dist/daemon/index.js';
 
 async function withTempDir(t) {
   const dir = await mkdtemp(join(tmpdir(), 'gemini-ovo-mem-'));

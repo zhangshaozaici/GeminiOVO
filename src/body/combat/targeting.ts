@@ -1,0 +1,913 @@
+import { assertLegalCombatTarget, isHostileEntity, isNonCombatEntity, isPlayerEntity } from '../../policy/entity-policy.js';
+import { computeArmorAndToughness, isRangedThreatEntity, sampleHostileProjectiles } from '../world-query/threat-sample.js';
+
+export { assertLegalCombatTarget, isRangedThreatEntity, sampleHostileProjectiles };
+
+/** Selection permission is separate from the risk score. Explicit engage can hunt a passive mob; defense cannot. */
+export function eligibleCombatTarget(entity: any, {explicit = false, defense = false, entitiesByName, recentAttackers}: Record<string, any> = {}) {
+  if (!entity || entity.isValid === false || isPlayerEntity(entity) || isNonCombatEntity(entity)) return false;
+  if (typeof entity.name !== 'string' && typeof entity.type !== 'string') return false;
+  if (explicit && !defense) return true;
+  return isHostileEntity(entity, entitiesByName) || isAggressive(entity, entitiesByName) || isInAttackerList(entity, recentAttackers);
+}
+
+const HOSTILE_DPS_PROFILES: Record<string, any> = Object.freeze({
+  zombie: { rawHit: 4.5, rate: 1.0 },
+  zombie_villager: { rawHit: 4.5, rate: 1.0 },
+  husk: { rawHit: 4.5, rate: 1.0 },
+  drowned: { rawHit: 4.5, rate: 1.0 },
+  piglin: { rawHit: 5.0, rate: 1.0 },
+  zombified_piglin: { rawHit: 5.0, rate: 1.0 },
+  spider: { rawHit: 3.0, rate: 1.0 },
+  cave_spider: { rawHit: 3.0, rate: 1.0, bypassDps: 0.75 },
+  skeleton: { rawHit: 4.0, rate: 0.5, ranged: true },
+  stray: { rawHit: 4.0, rate: 0.5, ranged: true },
+  bogged: { rawHit: 4.0, rate: 0.5, ranged: true },
+  pillager: { rawHit: 4.0, rate: 0.5, ranged: true },
+  witch: { rawHit: 6.0, rate: 0.4, ranged: true, ignoresArmor: true },
+  blaze: { rawHit: 5.0, rate: 0.6, ranged: true },
+  ghast: { rawHit: 12.0, rate: 0.35, ranged: true },
+  vindicator: { rawHit: 10.0, rate: 1.0 },
+  hoglin: { rawHit: 9.0, rate: 1.0 },
+  zoglin: { rawHit: 9.0, rate: 1.0 },
+  piglin_brute: { rawHit: 11.0, rate: 1.0 },
+  enderman: { rawHit: 7.0, rate: 1.0 },
+  wither_skeleton: { rawHit: 8.0, rate: 1.0, bypassDps: 0.8 },
+  ravager: { rawHit: 12.0, rate: 0.55 },
+  warden: { rawHit: 30.0, rate: 1.0 },
+  silverfish: { rawHit: 1.5, rate: 1.0 },
+  endermite: { rawHit: 1.5, rate: 1.0 },
+  slime: { rawHit: 4.0, rate: 1.0 },
+  magma_cube: { rawHit: 4.5, rate: 1.0 },
+  phantom: { rawHit: 6.0, rate: 0.5 },
+});
+const DEFAULT_HOSTILE_PROFILE: Record<string, any> = Object.freeze({ rawHit: 4.5, rate: 1.0 });
+
+export function normalizeList(items: any) {
+  if (!items) return [];
+  if (Array.isArray(items)) return items;
+  if (items instanceof Map) return [...items.values()];
+  if (typeof items === 'object') return Object.values(items);
+  return [];
+}
+
+export function entityPos(entity: any) {
+  const p = entity?.pos ?? entity?.position ?? null;
+  if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) return null;
+  return p;
+}
+
+export function dist3d(a: any, b: any) {
+  if (!a || !b) return Infinity;
+  return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+export function isRecentAttacker(entity: any, recentAttackers: any, now = null) {
+  if (!entity) return false;
+  if (Number.isFinite(entity.lastDamageAt) && (now == null || (now >= entity.lastDamageAt && now - entity.lastDamageAt <= 4000))) {
+    return true;
+  }
+  return isInAttackerList(entity, recentAttackers);
+}
+
+function isInAttackerList(entity: any, recentAttackers: any) {
+  if (!recentAttackers) return false;
+  const id = entity.id ?? entity.uuid ?? null;
+  if (recentAttackers instanceof Set) {
+    return (id != null && recentAttackers.has(id)) || (entity.uuid != null && recentAttackers.has(entity.uuid));
+  }
+  if (recentAttackers instanceof Map) {
+    return (id != null && recentAttackers.has(id)) || (entity.uuid != null && recentAttackers.has(entity.uuid));
+  }
+  if (Array.isArray(recentAttackers)) {
+    return recentAttackers.some((entry) => entry === id || entry === entity.uuid || entry === entity);
+  }
+  if (typeof recentAttackers === 'object') {
+    return (id != null && Object.hasOwn(recentAttackers, String(id))) ||
+      (entity.uuid != null && Object.hasOwn(recentAttackers, String(entity.uuid)));
+  }
+  return false;
+}
+
+export const COMBAT_TICK_MS = 50;
+export const CREEPER_CANCEL_RANGE = 7;
+const CREEPER_FUSE_TICKS = 30;
+const LATE_FUSE_TICKS = 10;
+const FUSE_MEMORY_MS = 3000;
+
+function metadata(entity: any, data: any, name: any, index: any) {
+  const keys = Array.isArray(data) ? data : (data?.entitiesByName ?? data)?.[entity.name]?.metadataKeys;
+  const namedIndex = keys?.indexOf(name) ?? -1;
+  return entity.metadata?.[namedIndex < 0 ? index : namedIndex];
+}
+
+function isAggressive(entity: any, data: any) {
+  return entity.aggressive === true ||
+    (entity.name === 'enderman' && metadata(entity, data, 'creepy', 17) === true) ||
+    (['piglin', 'zombified_piglin'].includes(entity.name) && (metadata(entity, data, 'mob_flags', 15) & 4) !== 0);
+}
+
+function creeperSignal(entity: any, data: any) {
+  if ((entity?.name ?? entity?.kind) !== 'creeper') return null;
+  const ignited = entity.ignited === true || entity.is_ignited === true || metadata(entity, data, 'is_ignited', 18) === true;
+  const powered = entity.powered === true || entity.is_powered === true || metadata(entity, data, 'is_powered', 17) === true;
+  const direction = entity.swell_dir ?? metadata(entity, data, 'swell_dir', 16) ?? entity.creeperState;
+  const swells = direction == null
+    ? Boolean(entity.fusing ?? entity.fuseActive ?? entity.swelling ?? ((entity.fuseProgress ?? entity.fuse ?? 0) > 0))
+    : direction > 0;
+  return { active: ignited || swells, ignited, powered, radius: powered ? 12 : 6 };
+}
+
+export function isCreeperFusing(entity: any, data = null) {
+  return creeperSignal(entity, data)?.active === true;
+}
+
+export function isCreeperImminent(entity: any, distOrOrigin?: any, rangeOrOpts?: any) {
+  const signal = creeperSignal(entity, rangeOrOpts?.data ?? rangeOrOpts?.entitiesByName);
+  if (!signal?.active) return false;
+  const d = typeof distOrOrigin === 'number' ? distOrOrigin
+    : dist3d(entityPos(entity), distOrOrigin?.position ?? distOrOrigin?.feet ?? distOrOrigin);
+  const radius = firstFinite(rangeOrOpts?.creeperRange, rangeOrOpts?.creeperEarlyRange, rangeOrOpts, signal.radius)!;
+  return distOrOrigin == null || d <= radius;
+}
+
+/** Packet metadata gives direction, not fuse progress. Integrate observed swell/decay in server tick units. */
+export class CreeperFuseTracker {
+  #observations = new Map();
+
+  observe(entity: any, now: any, data: any) {
+    const signal = creeperSignal(entity, data);
+    if (!signal) return null;
+    const key = targetKeyOf(entity);
+    const observed = this.#observations.get(key);
+    const previous = observed && now - observed.at <= FUSE_MEMORY_MS ? observed : null;
+    const elapsed = previous && now >= previous.at ? (now - previous.at) / COMBAT_TICK_MS : 0;
+    const inferred = previous
+      ? Math.max(previous.ticks + (previous.active ? elapsed : -elapsed),
+          signal.active && !previous.active ? Math.min(LATE_FUSE_TICKS, elapsed - 1) : 0)
+      : signal.active ? LATE_FUSE_TICKS : 0;
+    const ticks = Math.min(CREEPER_FUSE_TICKS, Math.max(0,
+      entity.fuseTicks ?? inferred));
+    if (!previous || now >= previous.at) this.#observations.set(key, { active: signal.active, ticks, at: now });
+    return { ...signal, ticks, remainingMs: signal.active ? (CREEPER_FUSE_TICKS - ticks) * COMBAT_TICK_MS : Infinity };
+  }
+
+  prune(now: any) {
+    for (const [key, { at }] of this.#observations) {
+      if (now - at > FUSE_MEMORY_MS) this.#observations.delete(key);
+    }
+  }
+}
+
+export function hasRangedLineOfSight(entity: any, dist: any, canSee: any, pos: any) {
+  const isRanged = isRangedThreatEntity(entity);
+  if (!isRanged || dist > 24) return false;
+  if (typeof canSee === 'function') return Boolean(canSee(entity, pos));
+  if (entity.rangedLos !== undefined) return Boolean(entity.rangedLos);
+  if (entity.hasLineOfSight !== undefined) return Boolean(entity.hasLineOfSight);
+  if (entity.lineOfSight !== undefined) return Boolean(entity.lineOfSight);
+  if (entity.los !== undefined) return Boolean(entity.los);
+  if (entity.geometry?.visible !== undefined && entity.geometry.visible !== null) return Boolean(entity.geometry.visible);
+  return true;
+}
+
+function firstFinite(...values: any[]) {
+  for (const v of values) {
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+  }
+  return null;
+}
+
+function cellKeyOf(pos: any) {
+  if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) return null;
+  return `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
+}
+
+export function targetKeyOf(entity: any) {
+  if (!entity) return null;
+  if (typeof entity === 'string') return entity;
+  if (typeof entity.spawnKey === 'string' && entity.spawnKey.length > 0) return entity.spawnKey;
+  if (entity.uuid != null) return `${entity.id ?? ''}:${entity.uuid}`;
+  if (entity.id != null) return `${entity.id}:${entity.name ?? 'entity'}`;
+  const cell = cellKeyOf(entityPos(entity));
+  if (typeof entity.name === 'string') return `${entity.name}:${cell ?? 'pos'}`;
+  return cell;
+}
+
+// Match the live WorldGeometry eye-to-AABB measurement for observations without a ray sample.
+export function eyeToHitboxDistance(eye: any, entity: any, feet = entityPos(entity)) {
+  if (!eye || !feet) return Infinity;
+  const half = (entity.width ?? 0.6) / 2, height = entity.height ?? 1.8;
+  const gap = (v: any, lo: any, hi: any) => Math.max(0, lo - v, v - hi);
+  return Math.hypot(gap(eye.x, feet.x - half, feet.x + half), gap(eye.y, feet.y, feet.y + height),
+    gap(eye.z, feet.z - half, feet.z + half));
+}
+
+export function targetReachDistance(entity: any, pos: any, ePos = entityPos(entity), eyeHeight = 1.62) {
+  return firstFinite(entity?.reachDistance, entity?.geometry?.reachDistance,
+    pos && ePos ? eyeToHitboxDistance({x:pos.x, y:pos.y + eyeHeight, z:pos.z}, entity, ePos) : null) ?? Infinity;
+}
+
+export function targetCenterDistance(entity: any, pos: any, ePos = entityPos(entity)) {
+  return firstFinite(
+    ePos && pos ? dist3d(pos, ePos) : null,
+    entity?.geometry?.centerDistance,
+    entity?.geometry?.distance,
+    entity?.distance,
+    entity?.dist,
+    entity?.reachDistance
+  ) ?? Infinity;
+}
+
+/**
+ * Bounded stance/terrain/target-cell versioned negative cache for unreachable attack targets.
+ * Invalidates immediately when target moves/descends, defender moves stance, terrain rev changes, or TTL expires.
+ */
+export class UnreachableTargetCache {
+  maxEntries: number;
+  ttlMs: number;
+  _entries: Map<string, any>;
+
+  constructor({ maxEntries = 64, ttlMs = 5000 }: Record<string, any> = {}) {
+    this.maxEntries = maxEntries;
+    this.ttlMs = ttlMs;
+    this._entries = new Map();
+  }
+
+  get size() {
+    return this._entries.size;
+  }
+
+  clear() {
+    this._entries.clear();
+  }
+
+  invalidate(target: any) {
+    const key = targetKeyOf(target);
+    if (!key) return false;
+    return this._entries.delete(key);
+  }
+
+  record({
+    target,
+    targetPos = null,
+    defenderPos = null,
+    localSectionRev = null,
+    sectionRev = 0,
+    epoch = 0,
+    reason = 'unreachable',
+    now = Date.now(),
+  }: Record<string, any> = {}) {
+    const key = targetKeyOf(target);
+    if (!key) return false;
+    const tPos = targetPos ?? entityPos(target);
+    const entry = {
+      key,
+      defenderStanceCell: cellKeyOf(defenderPos),
+      targetCell: cellKeyOf(tPos),
+      sectionRev: firstFinite(localSectionRev, sectionRev, 0),
+      epoch: epoch ?? 0,
+      reason: reason ?? 'unreachable',
+      recordedAt: Number.isFinite(now) ? now : Date.now(),
+    };
+    this._entries.delete(key);
+    this._entries.set(key, entry);
+    while (this._entries.size > this.maxEntries) {
+      const oldestKey = this._entries.keys().next().value;
+      this._entries.delete(oldestKey!);
+    }
+    return true;
+  }
+
+  getEntry({
+    target,
+    targetPos = null,
+    defenderPos = null,
+    localSectionRev = null,
+    sectionRev = 0,
+    epoch = 0,
+    attackReach = 3.0,
+    now = Date.now(),
+  }: Record<string, any> = {}) {
+    const key = targetKeyOf(target);
+    if (!key) return null;
+    const entry = this._entries.get(key);
+    if (!entry) return null;
+
+    if (Number.isFinite(now) && now - entry.recordedAt > this.ttlMs) {
+      this._entries.delete(key);
+      return null;
+    }
+    if ((epoch ?? 0) !== entry.epoch) {
+      this._entries.delete(key);
+      return null;
+    }
+    const rev = firstFinite(localSectionRev, sectionRev, 0);
+    if (rev !== entry.sectionRev) {
+      this._entries.delete(key);
+      return null;
+    }
+    const dCell = cellKeyOf(defenderPos);
+    if (entry.defenderStanceCell && dCell && dCell !== entry.defenderStanceCell) {
+      this._entries.delete(key);
+      return null;
+    }
+    const tPos = targetPos ?? entityPos(target);
+    const tCell = cellKeyOf(tPos);
+    if (entry.targetCell && tCell && tCell !== entry.targetCell) {
+      this._entries.delete(key);
+      return null;
+    }
+    const reachDist = targetReachDistance(target, defenderPos, tPos);
+    const dy = tPos && defenderPos ? tPos.y - defenderPos.y : 0;
+    const losOk = target?.hasLineOfSight !== false && target?.los !== false && target?.geometry?.visible !== false;
+    if (Number.isFinite(reachDist) && reachDist <= attackReach && Math.abs(dy) <= 1.25 && losOk) {
+      this._entries.delete(key);
+      return null;
+    }
+    return entry;
+  }
+
+  isUnreachable(opts: Record<string, any> = {}) {
+    return Boolean(this.getEntry(opts));
+  }
+}
+
+const DIVE = 'phantom';
+const CLIMBERS = new Set(['spider', 'cave_spider']);
+const JUMPERS = new Set(['slime', 'magma_cube']);
+
+function attackProfile(entity: any, data: any) {
+  const name = entity.name;
+  const ranged = isRangedThreatEntity(entity);
+  const base = HOSTILE_DPS_PROFILES[name] ?? DEFAULT_HOSTILE_PROFILE;
+  const hit = JUMPERS.has(name) ? (metadata(entity, data, 'size', 16) ?? Math.round((entity.width ?? 0.52) / 0.52)) : null;
+  const rawHit = hit != null ? hit + (name === 'magma_cube' ? 2 : 0)
+    : name === 'drowned' && ranged ? 8 : base.rawHit;
+  return {
+    ...base, rawHit, ranged,
+    reach: hit != null ? 0.6 * hit : name === 'enderman' ? 2.45 : CLIMBERS.has(name) ? Math.sqrt(4.6)
+      : Math.hypot((entity.width ?? 0.6) * 2, Math.sqrt(0.6)),
+    closingSpeed: name === DIVE ? 8 : CLIMBERS.has(name) || name === 'enderman' ? 4.5 : 3.1,
+    rangedRange: name === 'witch' ? 10 : name === 'drowned' || name === 'pillager' ? 12 : 16,
+    unblockable: name === 'witch' || name === 'warden',
+  };
+}
+
+// Snapshot contacts carry the same geometry/ranking into survival, footwork and arbitration.
+function rankContacts(threats: any, { pos, entitiesByName, recentAttackers, canSee, now, fuseTracker, hunted }: Record<string, any>) {
+  return normalizeList(threats).filter(e => eligibleCombatTarget(e, { defense: true, entitiesByName, recentAttackers }) ||
+    (hunted?.has(e?.id) && eligibleCombatTarget(e, { explicit: true, entitiesByName })) ||
+    (e?.isValid !== false && !isPlayerEntity(e) && !isNonCombatEntity(e) && isRecentAttacker(e, recentAttackers, now)))
+    .map(entity => {
+      const point = entityPos(entity);
+      const dist = targetCenterDistance(entity, pos);
+      const los = entity.hasLineOfSight ?? entity.geometry?.visible ?? entity.los ?? true;
+      const profile = attackProfile(entity, entitiesByName);
+      const fuse = fuseTracker.observe(entity, now, entitiesByName);
+      const threatLos = canSee ? canSee(entity, pos) : los;
+      const rangedLos = profile.ranged && hasRangedLineOfSight(entity, dist, canSee, pos);
+      const drawing = entity.drawing === true || entity.chargingCrossbow === true ||
+        (metadata(entity, entitiesByName, 'living_entity_flags', 8) & 1) !== 0 ||
+        ((entity.name === 'pillager' || entity.name === 'piglin') &&
+          metadata(entity, entitiesByName, 'is_charging_crossbow', entity.name === 'piglin' ? 18 : 17) === true);
+      const drinking = entity.name === 'witch' && (entity.drinking === true || metadata(entity, entitiesByName, 'using_item', 17) === true);
+      const reach = targetReachDistance(entity, pos);
+      const diving = entity.name === DIVE && (entity.diving === true || ((entity.velocity?.y ?? 0) < -0.08 && reach < 5));
+      const tier = fuse?.active && dist < fuse.radius ? 4 : rangedLos ? 3 :
+        isRecentAttacker(entity, recentAttackers, now) ? 2 : 1;
+      return { entity, pos: point, dist, reach, los, threatLos, rangedLos, profile, fuse, drawing, drinking, diving, tier,
+        huntOnly: hunted?.has(entity.id) === true };
+    }).sort((a, b) => b.tier - a.tier || a.dist - b.dist);
+}
+
+export function rankThreats(threats: any, opts: Record<string, any> = {}) {
+  return rankContacts(threats, { now: 0, fuseTracker: new CreeperFuseTracker(), ...opts }).map(c => c.entity);
+}
+
+export function buildCombatSnapshot(input: Record<string, any> = {}) {
+  if (input.snapshot) return input.snapshot;
+  const ctx = normalizeThreatContext(input);
+  const { liveEntities } = input;
+  const threats = normalizeList(ctx.rawThreats).filter(Boolean);
+  const liveList = normalizeList(liveEntities);
+  const liveById = new Map(liveList.filter(Boolean).map(e => [e.id, e]));
+  if (liveList.length && ctx.pos) {
+    const seen = new Set();
+    for (const t of threats) seen.add(t.id);
+    for (const live of liveList) {
+      if (!live || live.id === input.selfId) continue;
+      const pos = entityPos(live);
+      if (seen.has(live.id) || !pos || dist3d(pos, ctx.pos) > 24 || !isAggressive(live, ctx.entitiesByName)) continue;
+      const visible = input.terrain?.clearRay?.(eye(ctx.pos), eye(pos, (live.height ?? 1.8) * 0.8));
+      threats.push({ ...live, hasLineOfSight: visible });
+    }
+  }
+  const observed = liveList.length ? threats.map(t => {
+    const live = liveById.get(t.id);
+    return live ? { ...live, ...t, metadata: live.metadata ?? t.metadata, velocity: live.velocity ?? t.velocity } : t;
+  }) : threats;
+  const fuseTracker = input.fuseTracker ?? new CreeperFuseTracker();
+  const contacts = rankContacts(observed, { ...ctx, fuseTracker });
+  fuseTracker.prune(ctx.now);
+  const bodies = liveList.filter(e => e && e.id !== input.selfId && !e.isSelf && e.isValid !== false &&
+    (isPlayerEntity(e) || Number.isFinite(e.height) && !isNonCombatEntity(e)));
+  return { ...ctx, contacts, bodies, projectiles: input.projectiles ?? ctx.ts?.projectiles ?? [] };
+}
+
+export function canCancelFuse(contact: any, feet: any, terrain: any) {
+  return !contact.fuse.ignited && (dist3d(feet, contact.pos) > CREEPER_CANCEL_RANGE ||
+    (terrain?.clearRay && !terrain.clearRay(eye(feet), eye(contact.pos, 1.45))));
+}
+
+export const eye = (p: any, height = 1.62) => ({ x: p.x, y: p.y + height, z: p.z });
+
+export function creeperBlastDamage(contact: any, feet: any, terrain: any) {
+  const distanceFactor = Math.max(0, 1 - dist3d(feet, contact.pos) / contact.fuse.radius);
+  if (!distanceFactor) return 0;
+  // Three body samples distinguish full cover from an exposed head/body behind a low block.
+  const visible = terrain?.clearRay
+    ? [0.2, 0.9, 1.62].filter(h => terrain.clearRay(eye(contact.pos, 0.85), eye(feet, h))).length / 3
+    : 1;
+  const exposure = distanceFactor * visible;
+  return exposure > 0 ? Math.floor((exposure * exposure + exposure) * 3.5 * contact.fuse.radius + 1) : 0;
+}
+
+export function projectileImpact(projectile: any, feet: any, terrain: any, from = feet, travelMs = 0, velocityAtFeet = null) {
+  const { pos, velocity } = projectile;
+  if (!pos || !feet) return null;
+  const splash = projectile.name === 'potion' ? 2.5 : 0;
+  const gravity = /^(.*fireball|wither_skull|shulker_bullet)$/.test(projectile.name) ? 0 :
+    0.05;
+  if (!velocity) {
+    const ms = projectile.etaMs ?? dist3d(pos, feet) / 0.9 * COMBAT_TICK_MS;
+    return ms <= 500 && (!terrain?.clearRay || terrain.clearRay(pos, eye(feet))) ? { ms, pos } : null;
+  }
+  let previous = pos;
+  for (let tick = 1; tick <= 12; tick++) {
+    const next = {
+      x: previous.x + velocity.x * 0.99 ** (tick - 1),
+      y: previous.y + velocity.y * 0.99 ** (tick - 1) - gravity * (tick - 1),
+      z: previous.z + velocity.z * 0.99 ** (tick - 1),
+    };
+    const f = travelMs ? Math.min(1, tick * COMBAT_TICK_MS / travelMs) : 1;
+    const offset = (axis: any) => {
+      const delta = feet[axis] - from[axis];
+      if (!velocityAtFeet || f === 1 || axis === 'y') return delta * f;
+      // Ground input accelerates from the current velocity; a two-tick reversal
+      // cannot be treated as instant movement along the chosen direction.
+      const drag = 0.546, desired = delta * COMBAT_TICK_MS / travelMs;
+      return delta * f + ((velocityAtFeet[axis] ?? 0) - drag * desired) * (1 - drag ** tick) / (1 - drag);
+    };
+    const body = eye({ x: from.x + offset('x'), y: from.y + offset('y'), z: from.z + offset('z') }, 0.9);
+    const dx = next.x - previous.x, dy = next.y - previous.y, dz = next.z - previous.z;
+    const lengthSq = dx * dx + dy * dy + dz * dz;
+    const u = lengthSq ? Math.max(0, Math.min(1, ((body.x - previous.x) * dx +
+      (body.y - previous.y) * dy + (body.z - previous.z) * dz) / lengthSq)) : 0;
+    const closest = { x: previous.x + dx * u, y: previous.y + dy * u, z: previous.z + dz * u };
+    const collision = terrain?.clearRay && !terrain.clearRay(previous, next);
+    if (collision && (!splash || !terrain.clearRay(previous, body))) break;
+    const horizontal = Math.hypot(body.x - closest.x, body.z - closest.z);
+    if (horizontal <= (collision ? splash : Math.max(0.5, splash)) && Math.abs(body.y - closest.y) <= (splash || 1.05)) {
+      return { ms: (tick - 1 + u) * COMBAT_TICK_MS, pos: previous };
+    }
+    if (collision) break;
+    previous = next;
+  }
+  return null;
+}
+
+/** Conditional impacts, not DPS: a cancelled fuse never produces a damage event. */
+export function imminentImpacts(snapshot: any, terrain?: any) {
+  const { pos, contacts, projectiles, armor, toughness, now } = snapshot;
+  if (!pos) return [];
+  const impacts: any[] = [];
+  const add = (kind: any, ms: any, raw: any, source: any, blockable = true, piercing = false) => {
+    const damage = piercing ? raw : applyArmorDamageReduction(raw, armor, toughness);
+    if (damage > 0 || kind === 'creeper_fuse') impacts.push({ kind, ms, damage, source, blockable });
+  };
+  for (const contact of contacts) {
+    const { entity, fuse, profile, dist, diving } = contact;
+    if (!contact.pos || contact.huntOnly) continue;
+    if (fuse) {
+      if (fuse.active && !canCancelFuse(contact, pos, terrain)) {
+        add('creeper_fuse', fuse.remainingMs, creeperBlastDamage(contact, pos, terrain), contact);
+      }
+    } else if ((!profile.ranged || dist <= profile.reach) && contact.threatLos && (entity.name !== DIVE || diving)) {
+      const gapMs = Math.max(0, dist - profile.reach) * 1000 / profile.closingSpeed;
+      const cooldownMs = Math.max(0, (entity.nextAttackAt ?? now) - now);
+      add('melee', Math.max(gapMs, cooldownMs), profile.rawHit, contact, !profile.unblockable);
+    }
+  }
+  for (const p of projectiles) {
+    const hit = projectileImpact(p, pos, terrain);
+    if (hit) add('projectile', hit.ms, p.name === 'trident' ? 8 : p.name === 'potion' ? 6 : 5,
+      { entity: { id: p.shooterId }, pos: hit.pos, projectile: p }, p.blockable !== false, p.name === 'potion');
+  }
+  return impacts.sort((a, b) => a.ms - b.ms);
+}
+
+export const COMBAT_PRESSURE_MS = 1750;
+
+/** Near-term burst and sustained pressure are alternatives, not additive estimates of the same hits. */
+export function assessImpactPressure(snapshot: any, impacts = imminentImpacts(snapshot), horizonMs = COMBAT_PRESSURE_MS) {
+  const nearby = impacts.filter(i => i.ms <= horizonMs && i.damage > 0);
+  const hp = snapshot.hp + snapshot.absorption;
+  let burstDamage = 0;
+  let lethalImpact = null;
+  const sources = new Set();
+  for (const i of nearby) {
+    burstDamage += i.damage;
+    if (burstDamage >= hp && !lethalImpact) lethalImpact = i;
+    sources.add(i.source.entity.id ?? i.source.projectile ?? i.source.entity);
+  }
+  const ranged = snapshot.contacts.filter((c: any) => !c.huntOnly && c.rangedLos && c.dist <= c.profile.rangedRange);
+  const melee = snapshot.contacts.filter((c: any) => !c.huntOnly && !c.fuse && !c.profile.ranged && c.threatLos &&
+    c.dist <= c.profile.reach + c.profile.closingSpeed * horizonMs / 1000);
+  for (const c of [...ranged, ...melee]) sources.add(c.entity.id ?? c.entity);
+  const sustainedDamage = estimateConservativeDpsUpperBound({ snapshot }) * horizonMs / 1000;
+  return { nearby, burstDamage, sustainedDamage, lethalImpact, ranged, melee,
+    sourceCount: sources.size, outmatched: burstDamage >= hp || (sources.size >= 2 && sustainedDamage >= hp) };
+}
+
+/**
+ * Vanilla 1.20.1 armor + toughness damage reduction for hypothetical incoming attacks.
+ */
+export function applyArmorDamageReduction(rawDamage: any, armor = 0, toughness = 0) {
+  if (!Number.isFinite(rawDamage) || rawDamage <= 0) return 0;
+  const a = Math.max(0, Number.isFinite(armor) ? armor : 0);
+  const t = Math.max(0, Number.isFinite(toughness) ? toughness : 0);
+  const defensePoints = Math.min(20, Math.max(a / 5, a - rawDamage / (2 + t / 4)));
+  return rawDamage * (1 - defensePoints / 25);
+}
+
+function normalizeThreatContext(input: Record<string, any> = {}) {
+  const ts = input?.threatSample && typeof input.threatSample === 'object' ? input.threatSample : null;
+  const hp = Math.max(0, firstFinite(input?.hp, input?.health, ts?.hp, ts?.health, 20)!);
+  const absorption = Math.max(0, firstFinite(input?.absorption, ts?.absorption, 0)!);
+  const food = firstFinite(input?.food, ts?.food, 20);
+  const pos = input?.pos ?? ts?.pos ?? ts?.pose?.feet ?? null;
+  const equipment = input?.equipment ?? ts?.equipment ?? null;
+  const attributes = input?.attributes ?? ts?.attributes ?? null;
+  let armor = firstFinite(input?.armor, ts?.armor);
+  let toughness = firstFinite(input?.toughness, ts?.toughness);
+  if (armor == null || toughness == null) {
+    const computed = computeArmorAndToughness(equipment ?? {}, attributes);
+    armor ??= computed.armor;
+    toughness ??= computed.toughness;
+  }
+  const offhand = input?.offhandItem ?? equipment?.offhand ?? null;
+  const shieldEquipped = Boolean(
+    input?.shieldEquipped ?? input?.shield?.equipped ?? input?.hasShield ?? ts?.shield?.equipped ?? ((offhand?.name ?? offhand) === 'shield')
+  );
+  const shieldRaised = Boolean(
+    input?.shield?.raised ?? input?.shieldRaised ?? input?.usingShield ?? input?.blocking ?? ts?.shield?.raised
+  );
+  const damageWindow = input?.damageWindow ?? ts?.damageWindow ?? { windowMs: 10_000, totalLoss: 0, lastDamageAt: null, events: [] };
+  const rawThreats = input?.rawThreats ?? input?.threats ?? ts?.threats ?? input?.entities ?? [];
+  const now = firstFinite(input?.now, input?.sampleAt, ts?.sampleAt, damageWindow?.lastDamageAt, 0);
+  const recentAttackers = input?.recentAttackers ?? ts?.recentAttackers ?? null;
+  const entitiesByName = input?.entitiesByName;
+  const attackReach = firstFinite(input?.attackReach, 3.0);
+  const lowHpThreshold = firstFinite(input?.lowHpThreshold, 8);
+  const sectionRev = firstFinite(
+    input?.localSectionRev,
+    ts?.localSectionRev,
+    input?.scope?.localSectionRev,
+    ts?.scope?.localSectionRev,
+    input?.sectionRev,
+    input?.terrainRev,
+    input?.scope?.sectionRev,
+    ts?.scope?.sectionRev,
+    0
+  );
+  const epoch = input?.epoch ?? input?.scope?.epoch ?? ts?.scope?.epoch ?? 0;
+
+  return {
+    hp,
+    absorption,
+    food,
+    pos,
+    velocity: input.velocity ?? null,
+    weapon: input.weapon ?? ts?.weapon,
+    hunted: input.hunted,
+    armor: Math.max(0, armor),
+    toughness: Math.max(0, toughness),
+    shieldEquipped,
+    shieldRaised,
+    damageWindow,
+    rawThreats,
+    now,
+    recentAttackers,
+    entitiesByName,
+    canSee: input.canSee ?? (input.terrain?.clearRay
+      ? (entity: any, from: any) => {
+        const at = entityPos(entity);
+        return Boolean(from && at && input.terrain.clearRay(eye(at, (entity.height ?? 1.8) * 0.8), eye(from)));
+      } : null),
+    attackReach,
+    lowHpThreshold,
+    sectionRev,
+    epoch,
+    ts,
+  };
+}
+
+/**
+ * Computes net post-armor HP + absorption buffer (never inflated by armor multipliers so
+ * post-armor observed damageWindow deltas are never double-reduced).
+ */
+export function estimateEffectiveHp(input: Record<string, any> = {}) {
+  const ctx = normalizeThreatContext(input);
+  return Number((ctx.hp + ctx.absorption).toFixed(4));
+}
+
+function estimateObservedNetDps(damageWindow: any, now: any) {
+  if (!damageWindow || typeof damageWindow !== 'object') return 0;
+  const events = Array.isArray(damageWindow.events) ? damageWindow.events : [];
+  const totalLoss = Number.isFinite(damageWindow.totalLoss) ? Math.max(0, damageWindow.totalLoss) : 0;
+  const windowMs = Number.isFinite(damageWindow.windowMs) && damageWindow.windowMs > 0 ? damageWindow.windowMs : 10_000;
+  const lastFiniteEventAt = [...events].reverse().find((e) => Number.isFinite(e?.at))?.at ?? null;
+  const refNow = Number.isFinite(now) && now > 0
+    ? now
+    : firstFinite(damageWindow.lastDamageAt, lastFiniteEventAt, 0);
+
+  if (events.length > 0) {
+    const recentCutoff = refNow - Math.min(windowMs, 4000);
+    const recentEvents = events.filter(
+      (e: any) => Number.isFinite(e?.amount) && e.amount > 0 && Number.isFinite(e?.at) && e.at >= recentCutoff && e.at <= refNow + 50
+    );
+    if (recentEvents.length > 0) {
+      const recentLoss = recentEvents.reduce((sum: any, e: any) => sum + e.amount, 0);
+      const earliest = recentEvents[0].at;
+      const spanMs = Math.max(1000, Math.min(4000, refNow - earliest));
+      return recentLoss / (spanMs / 1000);
+    }
+    const validEvents = events.filter((e: any) => Number.isFinite(e?.amount) && e.amount > 0);
+    if (validEvents.length > 0) {
+      const sumLoss = validEvents.reduce((sum: any, e: any) => sum + e.amount, 0);
+      const earliestDatedAt = validEvents.find((e: any) => Number.isFinite(e?.at))?.at ?? null;
+      const rawSpan = Number.isFinite(earliestDatedAt) && Number.isFinite(refNow) ? refNow - earliestDatedAt : windowMs;
+      const spanMs = Number.isFinite(rawSpan) ? Math.max(1000, Math.min(windowMs, rawSpan)) : Math.max(1000, windowMs);
+      return sumLoss / (spanMs / 1000);
+    }
+  }
+
+  if (totalLoss <= 0) return 0;
+  if (Number.isFinite(damageWindow.lastDamageAt) && refNow >= damageWindow.lastDamageAt) {
+    const age = refNow - damageWindow.lastDamageAt;
+    if (age <= 4000) {
+      return totalLoss / (Math.max(1000, age + 1000) / 1000);
+    }
+  }
+  return totalLoss / Math.max(1, windowMs / 1000);
+}
+
+/**
+ * Estimates a conservative post-armor DPS upper bound combining:
+ * 1) Observed post-armor net damageWindow burst DPS (NEVER reduced by armor again!)
+ * 2) Hypothetical incoming hostile attack DPS reduced by armor/toughness/shield per threat type,
+ *    pack size, distance/elevation, and ranged line-of-sight.
+ */
+export function estimateConservativeDpsUpperBound(input: Record<string, any> = {}) {
+  const ctx = buildCombatSnapshot(input);
+  const observed = estimateObservedNetDps(ctx.damageWindow, ctx.now);
+  let hypothetical = 0;
+  let meleeCount = 0;
+  for (const contact of ctx.contacts) {
+    if (contact.fuse || contact.huntOnly) continue;
+    const { dist, reach, pos, profile, rangedLos } = contact;
+    const dy = pos && ctx.pos ? pos.y - ctx.pos.y : 0;
+    const close = reach <= 3 || dist <= 3.2;
+    const nearby = dist <= 5.5 || (dy >= 1.5 && dist <= 6.5);
+    const exposure = profile.ranged
+      ? (rangedLos ? (dist <= 16 ? 1 : 0.65) : (dist <= 6 ? 0.15 : 0))
+      : (close ? 1 : nearby ? 0.75 : dist <= 10 ? 0.35 : dist <= 16 ? 0.1 : 0);
+    if (!profile.ranged && (close || nearby)) meleeCount++;
+    const hit = profile.ignoresArmor ? profile.rawHit : applyArmorDamageReduction(profile.rawHit, ctx.armor, ctx.toughness);
+    const shieldFactor = !ctx.shieldRaised || profile.unblockable ? 1
+      : profile.ranged && rangedLos ? (ctx.contacts.length === 1 ? 0.25 : 0.5)
+      : ctx.contacts.length === 1 ? 0.5 : meleeCount <= 2 ? 0.75 : 1;
+    hypothetical += (hit * profile.rate + (profile.bypassDps ?? 0)) * exposure * shieldFactor;
+  }
+  return Number(Math.max(observed, hypothetical).toFixed(4));
+}
+
+function resolveUnreachableSet(input: any, ranked: any, ctx: any) {
+  const keys = new Set();
+  if (input?.unreachableTargetKeys instanceof Set) {
+    for (const k of input.unreachableTargetKeys) keys.add(k);
+  } else if (Array.isArray(input?.unreachableTargetKeys)) {
+    for (const k of input.unreachableTargetKeys) keys.add(k);
+  }
+  const cache = input?.unreachableCache ?? null;
+  if (cache && typeof cache.isUnreachable === 'function') {
+    for (const threat of ranked) {
+      const k = targetKeyOf(threat);
+      if (!k) continue;
+      if (cache.isUnreachable({
+        target: threat,
+        targetPos: entityPos(threat),
+        defenderPos: ctx.pos,
+        sectionRev: input.localSectionRev ?? input.sectionRev ?? ctx.sectionRev,
+        epoch: input.epoch ?? ctx.epoch,
+        attackReach: ctx.attackReach,
+        now: ctx.now,
+      })) {
+        keys.add(k);
+      }
+    }
+  }
+  return keys;
+}
+
+/**
+ * Shared survival budget for combat tactics, reflex eligibility and respawn readiness.
+ */
+export function assessSurvivalMargin(obsOrSample: Record<string, any> = {}) {
+  const ctx = buildCombatSnapshot(obsOrSample);
+  const ranked = ctx.contacts.filter((c: any) => !c.huntOnly).map((c: any) => c.entity);
+  const unreachableKeys = resolveUnreachableSet(obsOrSample, ranked, ctx);
+
+  const effectiveHp = estimateEffectiveHp(ctx);
+  const conservativeDpsUpperBound = estimateConservativeDpsUpperBound({ snapshot: ctx });
+  const survivalTimeMs = Number.isFinite(conservativeDpsUpperBound) && conservativeDpsUpperBound > 0
+    ? (effectiveHp / conservativeDpsUpperBound) * 1000
+    : Infinity;
+
+  const closestThreat = ranked[0] ?? null;
+  const closestThreatPos = entityPos(closestThreat);
+  const closestThreatDist = closestThreat ? targetCenterDistance(closestThreat, ctx.pos, closestThreatPos) : Infinity;
+
+  let nearbyHostileCount = 0;
+  let elevatedThreatCount = 0;
+  let rangedLosCount = 0;
+  let closestRangedDist = Infinity;
+  for (const threat of ranked) {
+    const ePos = entityPos(threat);
+    const d = targetCenterDistance(threat, ctx.pos, ePos);
+    if (d <= 10) nearbyHostileCount++;
+    if (ePos && ctx.pos && ePos.y - ctx.pos.y >= 1.8 && d <= 8) elevatedThreatCount++;
+    if (hasRangedLineOfSight(threat, d, ctx.canSee, ctx.pos) && d <= 24) {
+      rangedLosCount++;
+      if (d < closestRangedDist) closestRangedDist = d;
+    }
+  }
+
+  const primaryTarget = (obsOrSample?.target && obsOrSample.target.isValid !== false ? obsOrSample.target : null) ?? closestThreat;
+  const primaryPos = entityPos(primaryTarget);
+  const primaryDy = primaryPos && ctx.pos ? primaryPos.y - ctx.pos.y : 0;
+  const primaryReachDist = primaryTarget ? targetReachDistance(primaryTarget, ctx.pos, primaryPos) : Infinity;
+  const primaryKey = targetKeyOf(primaryTarget);
+  const closestKey = targetKeyOf(closestThreat);
+  const primaryCachedUnreachable = Boolean(
+    (primaryKey && unreachableKeys.has(primaryKey)) ||
+    (closestKey && unreachableKeys.has(closestKey))
+  );
+  const primaryLedgeUnreachable = Boolean(primaryTarget && primaryDy >= 1.8 && (primaryReachDist > ctx.attackReach || obsOrSample?.approachBlocked === true || primaryCachedUnreachable || primaryTarget?.stanceReachable !== true));
+  const primaryUnreachable = Boolean(
+    obsOrSample?.primaryUnreachable === true ||
+    primaryCachedUnreachable ||
+    obsOrSample?.approachBlocked === true ||
+    primaryTarget?.stanceReachable === false ||
+    primaryLedgeUnreachable
+  );
+
+  const unarmored = ctx.armor <= 4;
+  const armorFactor = Number(Math.min(1, ctx.armor / 15).toFixed(4));
+  const heldWeaponName = obsOrSample?.weapon?.name ?? ctx.ts?.weapon?.name ?? null;
+  const hasRangedWeapon = Boolean(
+    obsOrSample?.hasRangedWeapon === true || (obsOrSample?.kit?.hasRangedWeapon && obsOrSample.kit.hasAmmo) ||
+    heldWeaponName === 'bow' ||
+    heldWeaponName === 'crossbow'
+  );
+  const reactionMs = firstFinite(obsOrSample?.reactionMs, 250)!;
+  const revokeMs = firstFinite(obsOrSample?.revokeMs, 250)!;
+  const clearanceBlocks = Number.isFinite(closestThreatDist) ? Math.max(3, 6 - Math.min(4, closestThreatDist)) : 4;
+  const speedPenalty = ctx.food <= 6 ? 320 : 250;
+  const ledgePenaltyMs = (elevatedThreatCount > 0 || primaryLedgeUnreachable) ? 450 : 0;
+  const packPenaltyMs = (nearbyHostileCount >= 2 || rangedLosCount >= 2) ? 300 : 0;
+  const shieldBonusMs = ctx.shieldEquipped && ctx.shieldRaised ? 250 : 0;
+  const losBreakBlocks = firstFinite(
+    obsOrSample?.losBreakBlocks,
+    rangedLosCount > 0 ? 4 + Math.min(4, rangedLosCount - 1) + (unarmored ? 1 : 0) : 0
+  )!;
+  const losBreakMs = rangedLosCount > 0
+    ? firstFinite(obsOrSample?.losBreakMs, obsOrSample?.coverTimeMs, losBreakBlocks * speedPenalty)!
+    : 0;
+  const approachOrLosBreakMs = firstFinite(
+    obsOrSample?.approachOrLosBreakMs,
+    rangedLosCount > 0
+      ? Math.max(
+          losBreakMs,
+          Number.isFinite(closestRangedDist)
+            ? (hasRangedWeapon
+                ? Math.min(1000, Math.max(0, closestRangedDist - ctx.attackReach) * 120)
+                : Math.min(2500, Math.max(0, closestRangedDist - ctx.attackReach) * 220))
+            : 0
+        )
+      : (Number.isFinite(closestThreatDist) && closestThreatDist > ctx.attackReach
+          ? Math.min(1500, (closestThreatDist - ctx.attackReach) * speedPenalty)
+          : 0)
+  )!;
+  const actionPrepMs = firstFinite(
+    obsOrSample?.actionPrepMs,
+    reactionMs +
+      revokeMs +
+      (unarmored ? 300 : 100) +
+      (ctx.shieldEquipped && !ctx.shieldRaised ? 250 : 0) +
+      (elevatedThreatCount > 0 ? 200 : 0)
+  )!;
+  const exposureBudgetMs = approachOrLosBreakMs + actionPrepMs;
+  const baseRetreatEtaMs = Math.max(500, clearanceBlocks * speedPenalty + ledgePenaltyMs + packPenaltyMs - shieldBonusMs);
+  const retreatEtaMs = firstFinite(
+    obsOrSample?.retreatEtaMs,
+    rangedLosCount > 0 ? Math.max(baseRetreatEtaMs, losBreakMs) : baseRetreatEtaMs
+  )!;
+  const safetyMarginMs = firstFinite(obsOrSample?.safetyMarginMs, ctx.shieldRaised ? 500 : 750)!;
+  const escapeBudgetMs = reactionMs + revokeMs + retreatEtaMs + safetyMarginMs;
+
+  const recentDmgWindowMs = 6000;
+  const hasRecentDamage = Boolean(
+    (ctx.damageWindow?.totalLoss ?? 0) > 0 ||
+    (Number.isFinite(ctx.damageWindow?.lastDamageAt) && ctx.now - ctx.damageWindow.lastDamageAt <= recentDmgWindowMs) ||
+    ranked.some((t: any) => isRecentAttacker(t, ctx.recentAttackers, ctx.now))
+  );
+  const imminentPack = nearbyHostileCount >= 2 && Number.isFinite(closestThreatDist) && closestThreatDist <= 5.5;
+  const takingHitsOrImminent = hasRecentDamage || imminentPack || obsOrSample?.takingHits === true;
+
+  const criticalLowHp = ctx.hp <= ctx.lowHpThreshold && ranked.length > 0;
+  const marginCritical =
+    ranked.length > 0 &&
+    conservativeDpsUpperBound > 0 &&
+    survivalTimeMs <= Math.max(escapeBudgetMs, exposureBudgetMs);
+  const caveLedgeEscalation = Boolean(
+    unarmored &&
+    nearbyHostileCount >= 2 &&
+    takingHitsOrImminent &&
+    primaryUnreachable
+  );
+  const shouldRetreat = Boolean(criticalLowHp || marginCritical || caveLedgeEscalation);
+
+  let reason = null;
+  if (caveLedgeEscalation) reason = 'unarmored_outnumbered_unreachable';
+  else if (criticalLowHp) reason = 'low_hp';
+  else if (marginCritical) reason = 'survival_margin_low';
+
+  return {
+    effectiveHp,
+    conservativeDpsUpperBound,
+    survivalTimeMs: Number.isFinite(survivalTimeMs) ? Number(survivalTimeMs.toFixed(2)) : Infinity,
+    estimatedSurvivalMs: Number.isFinite(survivalTimeMs) ? Number(survivalTimeMs.toFixed(2)) : Infinity,
+    escapeBudgetMs,
+    approachOrLosBreakMs: Number(approachOrLosBreakMs.toFixed(2)),
+    actionPrepMs: Number(actionPrepMs.toFixed(2)),
+    exposureBudgetMs: Number(exposureBudgetMs.toFixed(2)),
+    armorFactor,
+    rangedLosCount,
+    survivalMarginMs: Number.isFinite(survivalTimeMs)
+      ? Number((survivalTimeMs - Math.max(escapeBudgetMs, exposureBudgetMs)).toFixed(2))
+      : Infinity,
+    criticalLowHp,
+    marginCritical,
+    caveLedgeEscalation,
+    shouldRetreat,
+    reason,
+    armor: ctx.armor,
+    toughness: ctx.toughness,
+    hp: ctx.hp,
+    food: ctx.food,
+    nearbyHostileCount,
+    primaryUnreachable,
+    primaryCachedUnreachable,
+    unreachableTargetKeys: unreachableKeys,
+    closestThreat,
+    closestThreatDist,
+    shieldEquipped: ctx.shieldEquipped,
+    shieldRaised: ctx.shieldRaised,
+    escapeAvailable: obsOrSample?.escapeAvailable ?? null,
+  };
+}
+
+/**
+ * Unified reflex escalation & unreachable-defense suppression assessment for AutonomyStack / observeReflex.
+ */
+export function assessReflexThreat(input: Record<string, any> = {}) {
+  const snapshot = buildCombatSnapshot(input);
+  const margin = input.survivalMargin ?? assessSurvivalMargin({ ...input, snapshot });
+  const impacts = input.impacts ?? imminentImpacts(snapshot, input.terrain);
+  const imminentCreeper = impacts.find((i: any) => i.kind === 'creeper_fuse' && i.ms <= (input.responseMs ?? 250));
+  const target = input.target ?? snapshot.contacts[0]?.entity ?? null;
+  const targetCachedUnreachable = margin.unreachableTargetKeys.has(targetKeyOf(target));
+  const hasReachableAlternative = snapshot.contacts.some((c: any) => !margin.unreachableTargetKeys.has(targetKeyOf(c.entity)));
+  const suppressCombatDefense = targetCachedUnreachable && (input.target != null || !hasReachableAlternative);
+  return {
+    ...margin,
+    escapeAvailable: input.escapeAvailable ?? margin.escapeAvailable,
+    imminentCreeper: Boolean(imminentCreeper),
+    targetCachedUnreachable,
+    hasReachableAlternative,
+    suppressCombatDefense,
+    reason: suppressCombatDefense ? 'target_cached_unreachable' : margin.reason,
+  };
+}

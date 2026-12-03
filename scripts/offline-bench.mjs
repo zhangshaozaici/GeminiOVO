@@ -8,10 +8,10 @@ import { PassThrough } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { PrivateHttpServer } from '../src/daemon/index.js';
-import { DaemonClient, StdioMcpBridge, lineTransport } from '../src/bridge/index.js';
-import { AUTONOMY_TIERS as T } from '../src/body/autonomy-stack.js';
-import { ERROR_CODES, LIMITS } from '../src/contracts/index.js';
+import { PrivateHttpServer } from '../dist/daemon/index.js';
+import { DaemonClient, StdioMcpBridge, lineTransport } from '../dist/bridge/index.js';
+import { AUTONOMY_TIERS as T } from '../dist/body/autonomy-stack.js';
+import { ERROR_CODES, LIMITS } from '../dist/contracts/index.js';
 import { ProtocolWorld, protocolStack, data, OWNER, point as p, until } from '../test/offline-sim/protocol-763-harness.js';
 import { shallowPool, drownAndRespawn, replayClock, replayPosition, replayWading } from '../test/offline-sim/replay-scenarios.js';
 

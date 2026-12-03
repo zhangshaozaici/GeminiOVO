@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { setImmediate as turn } from 'node:timers/promises';
-import { AUTONOMY_TIERS as T } from '../../src/body/autonomy-stack.js';
+import { AUTONOMY_TIERS as T } from '../../dist/body/autonomy-stack.js';
 import { point as p, until } from './protocol-763-harness.js';
 
 export function shallowPool(world, x = 4, z = 4) {

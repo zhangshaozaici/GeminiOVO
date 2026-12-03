@@ -16,10 +16,10 @@ import {
   computeDiagnosis,
   renderMetricsReport,
   compareMetricsSnapshots,
-} from '../../src/daemon/index.js';
-import { DaemonClient, StdioMcpBridge, lineTransport } from '../../src/bridge/index.js';
-import { FakeBodyAdapter, createMineflayerDriver } from '../../src/body/index.js';
-import { SCRIPT_CAPABILITIES } from '../../src/contracts/index.js';
+} from '../../dist/daemon/index.js';
+import { DaemonClient, StdioMcpBridge, lineTransport } from '../../dist/bridge/index.js';
+import { FakeBodyAdapter, createMineflayerDriver } from '../../dist/body/index.js';
+import { SCRIPT_CAPABILITIES } from '../../dist/contracts/index.js';
 import { runMetricsCli, validateSaveLabel } from '../../scripts/metrics-report.mjs';
 
 test('estimateTokens and RollingStats compute CJK/ASCII weights and rolling percentiles', () => {
@@ -874,7 +874,7 @@ test('R2-SF8: 65+ disjoint short intervals followed by a spanning interval do no
 });
 
 test('M3-C separated script_source, payload bytes, mc.dig:require_drops vs loot_and_combat, missions, and report rendering', async (t) => {
-  const { renderMetricsReport } = await import('../../src/daemon/metrics-report.js');
+  const { renderMetricsReport } = await import('../../dist/daemon/metrics-report.js');
   const body = new FakeBodyAdapter();
   let digCalls = 0;
   body.execute = async (cap, args) => {

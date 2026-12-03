@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FakeBodyAdapter } from '../../src/body/index.js';
-import { AUTONOMY_TIERS } from '../../src/body/autonomy-stack.js';
-import { DaemonCore } from '../../src/daemon/index.js';
-import { CommandPolicy, OwnerRegistry } from '../../src/policy/index.js';
+import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { AUTONOMY_TIERS } from '../../dist/body/autonomy-stack.js';
+import { DaemonCore } from '../../dist/daemon/index.js';
+import { CommandPolicy, OwnerRegistry } from '../../dist/policy/index.js';
 
 const pos=(x,y=64,z=0)=>({x,y,z});
 const flush=()=>new Promise(setImmediate);

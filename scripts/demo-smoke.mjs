@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -9,7 +10,10 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const BRIDGE_ENTRY = resolve(ROOT, 'src/bridge/cli.js');
+const BRIDGE_ENTRY = resolve(ROOT, 'dist/bridge/cli.js');
+if (!existsSync(BRIDGE_ENTRY)) {
+  throw new Error(`Missing build output (${BRIDGE_ENTRY}). 请先运行 npm run build`);
+}
 
 function parseFlags(argv) {
   return {

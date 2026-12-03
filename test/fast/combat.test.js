@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { Vec3 } from 'vec3';
-import { validateCapabilityArgs } from '../../src/contracts/index.js';
+import { validateCapabilityArgs } from '../../dist/contracts/index.js';
 import {
   NON_COMBAT_ENTITY_NAMES,
   isPlayerEntity,
@@ -10,16 +10,16 @@ import {
   isHostileEntity,
   assertLegalCombatTarget,
   canSweepSafely,
-} from '../../src/policy/entity-policy.js';
-import { createMutationRecord } from '../../src/body/action-txn.js';
-import { combatEpisodeEvidence, CombatEvidenceTracker } from '../../src/body/combat/evidence.js';
-import * as melee from '../../src/body/combat/melee.js';
+} from '../../dist/policy/entity-policy.js';
+import { createMutationRecord } from '../../dist/body/action-txn.js';
+import { combatEpisodeEvidence, CombatEvidenceTracker } from '../../dist/body/combat/evidence.js';
+import * as melee from '../../dist/body/combat/melee.js';
 import {
   WEAPON_COOLDOWN_TICKS,
   resolveAttackCooldownMs,
   checkMeleeSweep,
   chooseMeleeWeapon,
-} from '../../src/body/combat/melee.js';
+} from '../../dist/body/combat/melee.js';
 import {
   rankThreats,
   applyArmorDamageReduction,
@@ -28,20 +28,20 @@ import {
   assessSurvivalMargin,
   assessReflexThreat,
   UnreachableTargetCache,
-} from '../../src/body/combat/targeting.js';
-import * as targeting from '../../src/body/combat/targeting.js';
-import * as threatSampleMod from '../../src/body/world-query/threat-sample.js';
-import { ARMOR_STATS, buildThreatSample } from '../../src/body/world-query/threat-sample.js';
-import { chooseBetterArmor, decideCombat, planTacticalDefense } from '../../src/body/combat/defense-planner.js';
-import { buildFullCombatKit, createCombatEpisodeStore, evaluateDefenseIntent } from '../../src/body/combat/defense-adapter.js';
-import * as projectile763 from '../../src/body/combat/projectile-763.js';
-import * as encounterMod from '../../src/body/combat/encounter.js';
-import { isShieldBlocking, SHIELD_WARMUP_MS } from '../../src/body/v5/use-executor.js';
-import { FakeBodyAdapter } from '../../src/body/body-port.js';
-import { createMineflayerDriver } from '../../src/body/mineflayer-driver.js';
-import { TerrainView } from '../../src/body/navigation/terrain.js';
-import { AutonomyStack, AUTONOMY_TIERS as T } from '../../src/body/autonomy-stack.js';
-import { planFootwork, verifyCombatStep } from '../../src/body/combat/footwork.js';
+} from '../../dist/body/combat/targeting.js';
+import * as targeting from '../../dist/body/combat/targeting.js';
+import * as threatSampleMod from '../../dist/body/world-query/threat-sample.js';
+import { ARMOR_STATS, buildThreatSample } from '../../dist/body/world-query/threat-sample.js';
+import { chooseBetterArmor, decideCombat, planTacticalDefense } from '../../dist/body/combat/defense-planner.js';
+import { buildFullCombatKit, createCombatEpisodeStore, evaluateDefenseIntent } from '../../dist/body/combat/defense-adapter.js';
+import * as projectile763 from '../../dist/body/combat/projectile-763.js';
+import * as encounterMod from '../../dist/body/combat/encounter.js';
+import { isShieldBlocking, SHIELD_WARMUP_MS } from '../../dist/body/v5/use-executor.js';
+import { FakeBodyAdapter } from '../../dist/body/body-port.js';
+import { createMineflayerDriver } from '../../dist/body/mineflayer-driver.js';
+import { TerrainView } from '../../dist/body/navigation/terrain.js';
+import { AutonomyStack, AUTONOMY_TIERS as T } from '../../dist/body/autonomy-stack.js';
+import { planFootwork, verifyCombatStep } from '../../dist/body/combat/footwork.js';
 
 const MOCK_ENTITIES_BY_NAME = Object.freeze({
   zombie: { name: 'zombie', type: 'hostile', category: 'Hostile mobs' },

@@ -1,9 +1,19 @@
 import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { DEFAULT_DATA_DIR, DEFAULT_METRICS_PATH } from '../src/contracts/index.js';
-import { compareMetricsSnapshots, computeDiagnosis, renderMetricsReport } from '../src/daemon/metrics-report.js';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const CONTRACTS_DIST = resolve(ROOT, 'dist/contracts/index.js');
+const METRICS_DIST = resolve(ROOT, 'dist/daemon/metrics-report.js');
+for (const required of [CONTRACTS_DIST, METRICS_DIST]) {
+  if (!existsSync(required)) {
+    throw new Error(`Missing build output (${required}). 请先运行 npm run build`);
+  }
+}
+const { DEFAULT_DATA_DIR, DEFAULT_METRICS_PATH } = await import(pathToFileURL(CONTRACTS_DIST).href);
+const { compareMetricsSnapshots, computeDiagnosis, renderMetricsReport } = await import(pathToFileURL(METRICS_DIST).href);
 
 const LABEL_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
