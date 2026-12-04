@@ -1,6 +1,7 @@
 import {
   LIMITS,
   CONNECTION_STATES as C,
+  EFFECT_CERTAINTY as FX,
   formatItemZh,
   isHighValueDrop,
   isValidPoint,
@@ -729,8 +730,11 @@ export class OwnerChatController {
     const prevOwnerAckAt = this._lastOwnerAckAt;
     const getSeq = () => pendingAckBox?.seq ?? seq;
     const finishSuccess = (at: any) => {
-      if (this.isClosed() || (epoch != null && this.getEpoch?.() !== epoch)) return;
       const targetSeq = getSeq();
+      if (this.isClosed() || (epoch != null && this.getEpoch?.() !== epoch)) {
+        if (!this.isClosed() && targetSeq != null) this._clearEventLocalAcked(targetSeq);
+        return;
+      }
       if (targetSeq != null) this._markEventLocalAcked(targetSeq, safeText, { answered: true });
       if (chatKind) this._recordMetric(chatKind, Math.max(0, at - metricStartAt));
     };
@@ -1056,7 +1060,6 @@ export class OwnerChatController {
         if (d !== 0) deltas.set(name, d);
       }
       this._gain={ seq, before:prev.seq, at:now, counts:deltas };
-      this._verifyCommitmentsFromInventoryDelta(deltas, now);
     } else {
       this._gain=null;
     }
@@ -1118,7 +1121,27 @@ export class OwnerChatController {
     memoryStore?: any;
     worldKey?: string | null;
     allowReply?: boolean;
-  } = {}) {
+  } = {}): {
+    accepted: boolean;
+    reason?: string;
+    deduplicated?: boolean;
+    role?: string;
+    channel?: string;
+    onlinePlayers?: number | null;
+    decision?: string;
+    commitment?: any;
+    commitmentRequest?: {
+      player: string;
+      role: string;
+      kind: string;
+      item: string | null;
+      count: number;
+      note: string;
+    };
+    replyText?: string | null;
+    sent?: boolean;
+    bufferSize?: number;
+  } {
     const now = this.clock();
     const sender = String(msg?.name ?? '').trim();
     const text = String(msg?.text ?? '').trim();
@@ -1143,6 +1166,7 @@ export class OwnerChatController {
 
     let decision = 'observe_only';
     let commitment = null;
+    let commitmentRequest = null;
     let replyText = null;
 
     if (role === 'stranger') {
@@ -1153,7 +1177,27 @@ export class OwnerChatController {
         decision = 'friendly_chat';
         replyText = `嗨 ${sender}，我在这边忙生存呢，有空随时聊。`;
       }
-    } else if (role === 'friend' || role === 'owner') {
+    } else if (role === 'friend') {
+      if (req) {
+        commitmentRequest = {
+          player: sender,
+          role,
+          kind: req.kind,
+          item: req.item,
+          count: req.count,
+          note: req.note,
+        };
+        decision = 'commitment_requested';
+        if (resolvedChannel === 'whisper' || players! <= 2 || addressed) {
+          replyText = `收到，${sender}，你的消息我记在对话里转告一下。`;
+        }
+      } else if (resolvedChannel === 'whisper' || players! <= 2 || addressed) {
+        decision = 'friendly_chat';
+        replyText = resolvedChannel === 'whisper'
+          ? `收到，${sender}，我在呢。`
+          : `在呢 ${sender}，有需要帮忙随时叫我。`;
+      }
+    } else if (role === 'owner') {
       if (req && store) {
         commitment = store.addCommitment(wKey, {
           player: sender,
@@ -1194,6 +1238,7 @@ export class OwnerChatController {
       onlinePlayers: players,
       decision,
       commitment,
+      ...(commitmentRequest ? { commitmentRequest } : {}),
       replyText,
       sent,
       bufferSize: this._socialBuffer.length,
@@ -1204,64 +1249,193 @@ export class OwnerChatController {
     return this._socialBuffer.map(({ name, role, text, channel, at }) => ({ name, role, text, channel, at }));
   }
 
-  _verifyCommitmentsFromInventoryDelta(deltas: Map<string, number>, now = this.clock()): any[] {
+  verifyCommitmentsFromDropReceipt({
+    toPlayer = null,
+    item = null,
+    count = 0,
+    status = null,
+    effects = null,
+  }: {
+    toPlayer?: string | null;
+    item?: string | null;
+    count?: number;
+    status?: string | null;
+    effects?: string | null;
+  } = {}, now = this.clock()): any[] {
     const store = this.getMemoryStore?.();
-    if (!store || !deltas || deltas.size === 0) return [];
+    const cleanPlayer = typeof toPlayer === 'string' ? toPlayer.trim() : '';
+    const cleanItem = typeof item === 'string' ? item.trim() : '';
+    if (!store || status !== 'ok' || effects !== FX.CONFIRMED || !cleanPlayer || !cleanItem || !Number.isFinite(count) || count < 1) {
+      return [];
+    }
     const wKey = this.getWorldKey?.() ?? 'local';
+    const targetLower = cleanPlayer.toLowerCase();
     const pending = store.listCommitments(wKey, { status: 'open' });
     const fulfilled = [];
+    let remaining = count;
     for (const c of pending) {
-      if (!c.item) continue;
-      const delta = deltas.get(c.item) ?? 0;
-      // Fulfillment requires verified net decrease in our inventory matching committed count
-      if (delta <= -(c.count ?? 1)) {
+      if (!c.item || c.item !== cleanItem) continue;
+      if (String(c.player ?? '').trim().toLowerCase() !== targetLower) continue;
+      const need = c.count ?? 1;
+      if (remaining >= need) {
+        remaining -= need;
         const done = store.fulfillCommitment(wKey, c.id, {
-          inventory_delta: { [c.item]: delta },
+          verified: true,
+          via: 'mc.drop',
+          toPlayer: cleanPlayer,
+          inventory_delta: { [c.item]: -need },
           item: c.item,
-          delta,
+          delta: -need,
           observedAt: now,
         });
         fulfilled.push(done);
-        const safe = sanitizeChatLine(`${c.player}，${c.count}个${formatItemZh(c.item)}已经交付核对完了。`);
+        const safe = sanitizeChatLine(`${c.player}，${need}个${formatItemZh(c.item)}已经交给你核对完了。`);
         if (safe && !this.getActiveJob?.()) this._sendBestEffort(safe, { lane: 'ambient', now });
       }
     }
     return fulfilled;
   }
 
-  verifyCommitmentsFromContainerSnapshot({ containerKey, items = [] }: { containerKey?: string; items?: any[] } = {}, now = this.clock()): any[] {
+  verifyCommitmentsFromContainerReceipt({
+    containerKey = null,
+    pos = null,
+    dimension = null,
+    items = null,
+    deltaByItem = null,
+    confirmedWrite = false,
+  }: {
+    containerKey?: string | null;
+    pos?: any;
+    dimension?: string | null;
+    items?: any[] | null;
+    deltaByItem?: Record<string, number> | Map<string, number> | null;
+    confirmedWrite?: boolean;
+  } = {}, now = this.clock()): any[] {
     const store = this.getMemoryStore?.();
-    if (!containerKey) return [];
-    const nextCounts = new Map();
-    for (const it of Array.isArray(items) ? items : []) {
-      if (it?.name && Number.isFinite(it.count) && it.count > 0) {
-        nextCounts.set(it.name, (nextCounts.get(it.name) ?? 0) + it.count);
+    if (!confirmedWrite || !store) return [];
+
+    let resolvedDim = typeof dimension === 'string' && dimension.trim() ? dimension.trim() : null;
+    let resolvedPos = isValidPoint(pos)
+      ? { x: Math.floor(Number(pos.x)), y: Math.floor(Number(pos.y)), z: Math.floor(Number(pos.z)) }
+      : null;
+    let resolvedKey = typeof containerKey === 'string' && containerKey.trim() ? containerKey.trim() : null;
+
+    if (resolvedKey && (!resolvedPos || !resolvedDim)) {
+      const pipe = resolvedKey.indexOf('|');
+      if (pipe > 0) {
+        const dimPart = resolvedKey.slice(0, pipe).trim();
+        const coords = resolvedKey.slice(pipe + 1).split(',').map(Number);
+        if (!resolvedDim && dimPart) resolvedDim = dimPart;
+        if (!resolvedPos && coords.length === 3 && coords.every(Number.isFinite)) {
+          resolvedPos = { x: Math.floor(coords[0]), y: Math.floor(coords[1]), z: Math.floor(coords[2]) };
+        }
       }
     }
-    const prevCounts = this._containerTotals.get(containerKey) ?? null;
-    this._containerTotals.set(containerKey, nextCounts);
-    if (!prevCounts || !store) return [];
+    if (!resolvedKey && resolvedPos) {
+      resolvedKey = `${resolvedDim ?? 'overworld'}|${resolvedPos.x},${resolvedPos.y},${resolvedPos.z}`;
+    }
+    if (!resolvedKey) return [];
+
+    const gains = new Map<string, number>();
+    if (deltaByItem instanceof Map) {
+      for (const [k, v] of deltaByItem.entries()) {
+        if (typeof k === 'string' && k.trim() && Number.isFinite(v) && v > 0) gains.set(k.trim(), v);
+      }
+    } else if (deltaByItem && typeof deltaByItem === 'object') {
+      for (const [k, v] of Object.entries(deltaByItem)) {
+        if (k.trim() && Number.isFinite(v) && v > 0) gains.set(k.trim(), v);
+      }
+    } else if (Array.isArray(items)) {
+      const nextCounts = new Map<string, number>();
+      for (const it of items) {
+        if (it?.name && Number.isFinite(it.count) && it.count > 0) {
+          nextCounts.set(it.name, (nextCounts.get(it.name) ?? 0) + it.count);
+        }
+      }
+      const prevCounts = this._containerTotals.get(resolvedKey) ?? null;
+      this._containerTotals.set(resolvedKey, nextCounts);
+      if (!prevCounts) return [];
+      for (const [name, cnt] of nextCounts.entries()) {
+        const diff = cnt - (prevCounts.get(name) ?? 0);
+        if (diff > 0) gains.set(name, diff);
+      }
+    }
+    if (gains.size === 0) return [];
 
     const wKey = this.getWorldKey?.() ?? 'local';
     const pending = store.listCommitments(wKey, { status: 'open' });
     const fulfilled = [];
     for (const c of pending) {
       if (!c.item) continue;
-      const gain = (nextCounts.get(c.item) ?? 0) - (prevCounts.get(c.item) ?? 0);
-      if (gain >= (c.count ?? 1)) {
+      // Only fulfill commitments explicitly targeting this designated container.
+      const hasDesignatedPos = isValidPoint(c.targetPos);
+      const hasDesignatedKey = typeof c.containerKey === 'string' && c.containerKey.trim().length > 0;
+      if (!hasDesignatedPos && !hasDesignatedKey) continue;
+      let targetMatches = false;
+      if (hasDesignatedKey && c.containerKey.trim() === resolvedKey) {
+        targetMatches = true;
+      } else if (hasDesignatedPos && resolvedPos) {
+        const samePos =
+          Math.floor(Number(c.targetPos.x)) === resolvedPos.x &&
+          Math.floor(Number(c.targetPos.y)) === resolvedPos.y &&
+          Math.floor(Number(c.targetPos.z)) === resolvedPos.z;
+        const sameDim = !c.dimension || !resolvedDim || c.dimension === resolvedDim;
+        targetMatches = samePos && sameDim;
+      }
+      if (!targetMatches) continue;
+
+      const gain = gains.get(c.item) ?? 0;
+      const need = c.count ?? 1;
+      if (gain >= need) {
+        gains.set(c.item, gain - need);
         const done = store.fulfillCommitment(wKey, c.id, {
-          container_delta: { [c.item]: gain },
-          containerKey,
+          verified: true,
+          via: 'container_write',
+          container_delta: { [c.item]: need },
+          containerKey: resolvedKey,
           item: c.item,
-          delta: gain,
+          delta: need,
           observedAt: now,
         });
         fulfilled.push(done);
-        const safe = sanitizeChatLine(`${c.player}，${c.count}个${formatItemZh(c.item)}已经放进箱子核对好了。`);
+        const safe = sanitizeChatLine(`${c.player}，${need}个${formatItemZh(c.item)}已经放进指定箱子核对好了。`);
         if (safe && !this.getActiveJob?.()) this._sendBestEffort(safe, { lane: 'ambient', now });
       }
     }
     return fulfilled;
+  }
+
+  verifyCommitmentsFromContainerSnapshot({
+    containerKey,
+    items = [],
+    confirmedWrite = false,
+    pos = null,
+    dimension = null,
+  }: {
+    containerKey?: string;
+    items?: any[];
+    confirmedWrite?: boolean;
+    pos?: any;
+    dimension?: string | null;
+  } = {}, now = this.clock()): any[] {
+    if (!containerKey) return [];
+    if (confirmedWrite) {
+      return this.verifyCommitmentsFromContainerReceipt({
+        containerKey,
+        pos,
+        dimension,
+        items,
+        confirmedWrite: true,
+      }, now);
+    }
+    const nextCounts = new Map<string, number>();
+    for (const it of Array.isArray(items) ? items : []) {
+      if (it?.name && Number.isFinite(it.count) && it.count > 0) {
+        nextCounts.set(it.name, (nextCounts.get(it.name) ?? 0) + it.count);
+      }
+    }
+    this._containerTotals.set(containerKey, nextCounts);
+    return [];
   }
 
   _matchPickups(now: number): void {
@@ -1322,6 +1496,7 @@ export class OwnerChatController {
 
   resetForEpoch() {
     this.clearDeferredSpawnAcks();
+    this.getEvents?.()?.clearPendingLocalAnswers?.();
     this.resetFacts();
   }
 }

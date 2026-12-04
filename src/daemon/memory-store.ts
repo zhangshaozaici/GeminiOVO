@@ -184,12 +184,125 @@ function addForgotten(state: any, id: string): void {
   }
 }
 
+function mergeWorldStates(
+  diskState: Record<string, any>,
+  memState: Record<string, any>,
+  { projectCleared = false }: { projectCleared?: boolean } = {},
+): Record<string, any> {
+  const merged = structuredClone(diskState);
+  const diskForgotten = Array.isArray(diskState.forgottenIds) ? diskState.forgottenIds : [];
+  const memForgotten = Array.isArray(memState.forgottenIds) ? memState.forgottenIds : [];
+  const allForgottenSet = new Set<string>([...diskForgotten, ...memForgotten]);
+  merged.forgottenIds = [...allForgottenSet].slice(-MAX_FORGOTTEN);
+  merged.updatedAt = Math.max(Number(diskState.updatedAt ?? 0), Number(memState.updatedAt ?? 0));
+
+  if (allForgottenSet.has('home')) {
+    merged.home = null;
+  } else if (memState.home) {
+    merged.home = structuredClone(memState.home);
+  }
+
+  merged.landmarks = { ...(diskState.landmarks ?? {}), ...(memState.landmarks ?? {}) };
+  for (const id of allForgottenSet) delete merged.landmarks[id];
+
+  merged.containers = { ...(diskState.containers ?? {}), ...(memState.containers ?? {}) };
+  for (const k of Object.keys(merged.containers)) {
+    if (allForgottenSet.has(k) || allForgottenSet.has(`container:${k}`)) delete merged.containers[k];
+  }
+  const cKeys = Object.keys(merged.containers);
+  if (cKeys.length > MAX_CONTAINERS) {
+    cKeys.sort((a, b) => (merged.containers[a]?.last_seen ?? 0) - (merged.containers[b]?.last_seen ?? 0));
+    while (cKeys.length > MAX_CONTAINERS) delete merged.containers[cKeys.shift()!];
+  }
+
+  const notesById = new Map<string, any>();
+  for (const n of Array.isArray(diskState.notes) ? diskState.notes : []) {
+    if (n?.id && !allForgottenSet.has(n.id)) notesById.set(n.id, structuredClone(n));
+  }
+  for (const n of Array.isArray(memState.notes) ? memState.notes : []) {
+    if (n?.id && !allForgottenSet.has(n.id)) notesById.set(n.id, structuredClone(n));
+  }
+  merged.notes = [...notesById.values()].slice(-MAX_NOTES);
+
+  if (projectCleared) {
+    merged.project = null;
+  } else if (memState.project !== null && memState.project !== undefined) {
+    merged.project = structuredClone(memState.project);
+  }
+
+  merged.stalls = { ...(diskState.stalls ?? {}), ...(memState.stalls ?? {}) };
+  const sKeys = Object.keys(merged.stalls);
+  if (sKeys.length > MAX_STALLS) {
+    sKeys.sort((a, b) => (merged.stalls[a]?.updatedAt ?? 0) - (merged.stalls[b]?.updatedAt ?? 0));
+    while (sKeys.length > MAX_STALLS) delete merged.stalls[sKeys.shift()!];
+  }
+
+  const commitsById = new Map<string, any>();
+  for (const cm of Array.isArray(diskState.commitments) ? diskState.commitments : []) {
+    if (cm?.id && !allForgottenSet.has(cm.id)) commitsById.set(cm.id, structuredClone(cm));
+  }
+  for (const cm of Array.isArray(memState.commitments) ? memState.commitments : []) {
+    if (cm?.id && !allForgottenSet.has(cm.id)) commitsById.set(cm.id, structuredClone(cm));
+  }
+  merged.commitments = [...commitsById.values()].slice(-MAX_COMMITMENTS);
+
+  return merged;
+}
+
+function mergeCharacterStates(diskState: Record<string, any>, memState: Record<string, any>): Record<string, any> {
+  const merged = structuredClone(diskState);
+  const diskForgotten = Array.isArray(diskState.forgottenIds) ? diskState.forgottenIds : [];
+  const memForgotten = Array.isArray(memState.forgottenIds) ? memState.forgottenIds : [];
+  const allForgottenSet = new Set<string>([...diskForgotten, ...memForgotten]);
+  merged.forgottenIds = [...allForgottenSet].slice(-MAX_FORGOTTEN);
+  merged.updatedAt = Math.max(Number(diskState.updatedAt ?? 0), Number(memState.updatedAt ?? 0));
+
+  const lessonsById = new Map<string, any>();
+  for (const l of Array.isArray(diskState.lessons) ? diskState.lessons : []) {
+    if (l?.id && !allForgottenSet.has(l.id)) lessonsById.set(l.id, structuredClone(l));
+  }
+  for (const l of Array.isArray(memState.lessons) ? memState.lessons : []) {
+    if (l?.id && !allForgottenSet.has(l.id)) lessonsById.set(l.id, structuredClone(l));
+  }
+  merged.lessons = [...lessonsById.values()].slice(-MAX_LESSONS);
+
+  const habits: Record<string, any> = isPlainObject(diskState.habits) ? structuredClone(diskState.habits) : {};
+  for (const [k, v] of Object.entries(isPlainObject(memState.habits) ? memState.habits : {})) {
+    if (allForgottenSet.has(k) || !isPlainObject(v)) continue;
+    const prev = isPlainObject(habits[k]) ? habits[k] : null;
+    habits[k] = prev
+      ? {
+          shown: (Number.isFinite(prev.shown) ? prev.shown : 0) + (Number.isFinite(v.shown) ? v.shown : 0),
+          failures: (Number.isFinite(prev.failures) ? prev.failures : 0) + (Number.isFinite(v.failures) ? v.failures : 0),
+          lastAt: Math.max(Number(prev.lastAt ?? 0), Number(v.lastAt ?? 0)),
+          lastDim: v.lastDim ?? prev.lastDim ?? null,
+        }
+      : structuredClone(v);
+  }
+  for (const id of allForgottenSet) delete habits[id];
+  const hKeys = Object.keys(habits);
+  if (hKeys.length > MAX_HABITS) {
+    hKeys.sort((a, b) => (habits[a]?.lastAt ?? 0) - (habits[b]?.lastAt ?? 0));
+    while (hKeys.length > MAX_HABITS) delete habits[hKeys.shift()!];
+  }
+  merged.habits = habits;
+
+  return merged;
+}
+
 export class MemoryStore {
   #dir: string | null;
   #clock: () => number;
   #onWarning: ((entry: any) => void) | null;
   #worlds: Map<string, any> = new Map();
   #characters: Map<string, any> = new Map();
+  #loadedWorlds: Set<string> = new Set();
+  #loadingWorlds: Map<string, Promise<any>> = new Map();
+  #dirtyWorlds: Set<string> = new Set();
+  #clearedProjects: Set<string> = new Set();
+  #loadedCharacters: Set<string> = new Set();
+  #loadingCharacters: Map<string, Promise<any>> = new Map();
+  #dirtyCharacters: Set<string> = new Set();
   #writeQueues: Map<string, Promise<any>> = new Map();
   #corruptFiles: Set<string> = new Set();
   #lastHabitFlushAt: Map<string, number> = new Map();
@@ -292,27 +405,59 @@ export class MemoryStore {
   }
 
   async flush() {
+    while (this.#loadingWorlds.size > 0 || this.#loadingCharacters.size > 0) {
+      await Promise.allSettled([...this.#loadingWorlds.values(), ...this.#loadingCharacters.values()]);
+    }
     await Promise.allSettled([...this.#writeQueues.values()]);
   }
 
   async loadWorld(worldKey: any): Promise<any> {
     const key = String(worldKey ?? 'local').trim() || 'local';
-    if (this.#worlds.has(key)) return this.#worlds.get(key);
-    const filePath = this._worldFilePath(key);
-    const loaded = await this._readJsonFile(filePath, (p) => validateLoadedWorld(p, key), `world:${key}`);
-    const state = loaded ?? emptyWorldState(key);
-    this.#worlds.set(key, state);
-    return state;
+    if (this.#loadedWorlds.has(key)) return this.#worlds.get(key);
+    const inflight = this.#loadingWorlds.get(key);
+    if (inflight) return inflight;
+    const promise = (async () => {
+      const filePath = this._worldFilePath(key);
+      const loaded = await this._readJsonFile(filePath, (p) => validateLoadedWorld(p, key), `world:${key}`);
+      const diskState = loaded ?? emptyWorldState(key);
+      const pendingMem = this.#worlds.get(key);
+      const projectCleared = this.#clearedProjects.delete(key);
+      const merged = pendingMem ? mergeWorldStates(diskState, pendingMem, { projectCleared }) : diskState;
+      this.#worlds.set(key, merged);
+      this.#loadedWorlds.add(key);
+      if (this.#dirtyWorlds.delete(key)) {
+        await this._persistWorld(key);
+      }
+      return merged;
+    })().finally(() => {
+      this.#loadingWorlds.delete(key);
+    });
+    this.#loadingWorlds.set(key, promise);
+    return promise;
   }
 
   async loadCharacter(profile: any): Promise<any> {
     const key = String(profile ?? 'local').trim() || 'local';
-    if (this.#characters.has(key)) return this.#characters.get(key);
-    const filePath = this._characterFilePath(key);
-    const loaded = await this._readJsonFile(filePath, (p) => validateLoadedCharacter(p, key), `character:${key}`);
-    const state = loaded ?? emptyCharacterState(key);
-    this.#characters.set(key, state);
-    return state;
+    if (this.#loadedCharacters.has(key)) return this.#characters.get(key);
+    const inflight = this.#loadingCharacters.get(key);
+    if (inflight) return inflight;
+    const promise = (async () => {
+      const filePath = this._characterFilePath(key);
+      const loaded = await this._readJsonFile(filePath, (p) => validateLoadedCharacter(p, key), `character:${key}`);
+      const diskState = loaded ?? emptyCharacterState(key);
+      const pendingMem = this.#characters.get(key);
+      const merged = pendingMem ? mergeCharacterStates(diskState, pendingMem) : diskState;
+      this.#characters.set(key, merged);
+      this.#loadedCharacters.add(key);
+      if (this.#dirtyCharacters.delete(key)) {
+        await this._persistCharacter(key);
+      }
+      return merged;
+    })().finally(() => {
+      this.#loadingCharacters.delete(key);
+    });
+    this.#loadingCharacters.set(key, promise);
+    return promise;
   }
 
   async load({ worldKey = 'local', profile = 'local' }: { worldKey?: string; profile?: string } = {}): Promise<{ world: any; character: any }> {
@@ -320,7 +465,7 @@ export class MemoryStore {
     return { world, character };
   }
 
-  getWorldSync(worldKey: any): any {
+  _ensureWorldForWrite(worldKey: any): any {
     const key = String(worldKey ?? 'local').trim() || 'local';
     let state = this.#worlds.get(key);
     if (!state) {
@@ -330,7 +475,7 @@ export class MemoryStore {
     return state;
   }
 
-  getCharacterSync(profile: any): any {
+  _ensureCharacterForWrite(profile: any): any {
     const key = String(profile ?? 'local').trim() || 'local';
     let state = this.#characters.get(key);
     if (!state) {
@@ -340,28 +485,63 @@ export class MemoryStore {
     return state;
   }
 
+  getWorldSync(worldKey: any): any {
+    const key = String(worldKey ?? 'local').trim() || 'local';
+    return this.#worlds.get(key) ?? emptyWorldState(key);
+  }
+
+  getCharacterSync(profile: any): any {
+    const key = String(profile ?? 'local').trim() || 'local';
+    return this.#characters.get(key) ?? emptyCharacterState(key);
+  }
+
   _persistWorld(worldKey: string): Promise<any> {
-    const state = this.getWorldSync(worldKey);
+    const key = String(worldKey ?? 'local').trim() || 'local';
+    const state = this._ensureWorldForWrite(key);
     state.updatedAt = this.#clock();
-    return this._enqueueWrite(this._worldFilePath(worldKey), state);
+    if (this.#dir && !this.#loadedWorlds.has(key)) {
+      this.#dirtyWorlds.add(key);
+      return this.loadWorld(key).then(() => {
+        const filePath = this._worldFilePath(key);
+        if (filePath && this.#corruptFiles.has(filePath)) {
+          return { persisted: false, reason: 'corrupt_file_preserved', filePath };
+        }
+        return this.#writeQueues.get(filePath!) ?? { persisted: true, deferredMerge: true };
+      });
+    }
+    return this._enqueueWrite(this._worldFilePath(key), state);
   }
 
   _persistCharacter(profile: string): Promise<any> {
-    const state = this.getCharacterSync(profile);
+    const key = String(profile ?? 'local').trim() || 'local';
+    const state = this._ensureCharacterForWrite(key);
     state.updatedAt = this.#clock();
-    return this._enqueueWrite(this._characterFilePath(profile), state);
+    if (this.#dir && !this.#loadedCharacters.has(key)) {
+      this.#dirtyCharacters.add(key);
+      return this.loadCharacter(key).then(() => {
+        const filePath = this._characterFilePath(key);
+        if (filePath && this.#corruptFiles.has(filePath)) {
+          return { persisted: false, reason: 'corrupt_file_preserved', filePath };
+        }
+        return this.#writeQueues.get(filePath!) ?? { persisted: true, deferredMerge: true };
+      });
+    }
+    return this._enqueueWrite(this._characterFilePath(key), state);
   }
 
   isForgotten({ worldKey, profile, id }: { worldKey?: string | null; profile?: string | null; id?: string | null }): boolean {
     if (typeof id !== 'string' || !id.trim()) return false;
     const cleanId = id.trim();
-    const w = worldKey ? this.#worlds.get(worldKey) : null;
-    const c = profile ? this.#characters.get(profile) : null;
+    const wKey = worldKey ? (String(worldKey).trim() || 'local') : null;
+    const pKey = profile ? (String(profile).trim() || 'local') : null;
+    const w = wKey ? this.#worlds.get(wKey) : null;
+    const c = pKey ? this.#characters.get(pKey) : null;
     return Boolean(w?.forgottenIds?.includes(cleanId) || c?.forgottenIds?.includes(cleanId));
   }
 
   getHome(worldKey: string, { dimension = null }: { dimension?: string | null } = {}): any {
-    const w = this.#worlds.get(worldKey);
+    const key = String(worldKey ?? 'local').trim() || 'local';
+    const w = this.#worlds.get(key);
     if (!w?.home) return null;
     if (dimension && w.home.dimension && w.home.dimension !== dimension) return null;
     return { ...w.home };
@@ -403,7 +583,7 @@ export class MemoryStore {
     const cleanId = typeof id === 'string' && id.trim()
       ? id.trim()
       : `${cleanKind}:${cleanDim}:${cleanPos.x},${cleanPos.y},${cleanPos.z}`;
-    const w = this.getWorldSync(worldKey);
+    const w = this._ensureWorldForWrite(worldKey);
     if (source === 'sync' && w.forgottenIds.includes(cleanId)) {
       return { skipped: true, reason: 'tombstoned', id: cleanId };
     }
@@ -430,7 +610,7 @@ export class MemoryStore {
     if (!cleanPos) return null;
     const cleanDim = typeof dimension === 'string' && dimension.trim() ? dimension.trim() : 'overworld';
     const key = containerKey(cleanDim, cleanPos);
-    const w = this.getWorldSync(worldKey);
+    const w = this._ensureWorldForWrite(worldKey);
     if (w.forgottenIds.includes(key) || w.forgottenIds.includes(`container:${key}`)) {
       return { skipped: true, reason: 'tombstoned', key };
     }
@@ -468,7 +648,7 @@ export class MemoryStore {
       : `${scope === 'world' ? 'wn' : 'cl'}_${now.toString(36)}_${(++this.#seq).toString(36)}`;
 
     if (scope === 'world') {
-      const w = this.getWorldSync(worldKey);
+      const w = this._ensureWorldForWrite(worldKey);
       if (w.forgottenIds.includes(cleanId)) {
         return { skipped: true, reason: 'tombstoned', id: cleanId, scope: 'world' };
       }
@@ -490,7 +670,11 @@ export class MemoryStore {
       return { saved: true, scope: 'world', entry: structuredClone(entry) };
     }
 
-    const c = this.getCharacterSync(profile);
+    const normWorldKey = String(worldKey ?? 'local').trim() || 'local';
+    if (source === 'sync' && wHasForgotten(this.#worlds.get(normWorldKey), cleanId)) {
+      return { skipped: true, reason: 'tombstoned', id: cleanId, scope: 'character' };
+    }
+    const c = this._ensureCharacterForWrite(profile);
     if (c.forgottenIds.includes(cleanId)) {
       return { skipped: true, reason: 'tombstoned', id: cleanId, scope: 'character' };
     }
@@ -506,9 +690,6 @@ export class MemoryStore {
     if (idx >= 0) c.lessons[idx] = entry;
     else c.lessons.push(entry);
     if (c.lessons.length > MAX_LESSONS) c.lessons = c.lessons.slice(-MAX_LESSONS);
-    if (source === 'sync' && wHasForgotten(this.#worlds.get(worldKey), cleanId)) {
-      return { skipped: true, reason: 'tombstoned', id: cleanId, scope: 'character' };
-    }
     this._persistCharacter(profile);
     return { saved: true, scope: 'character', entry: structuredClone(entry) };
   }
@@ -522,7 +703,7 @@ export class MemoryStore {
     let removedCharacter = 0;
 
     if (scope === 'world' || scope === 'all') {
-      const w = this.getWorldSync(worldKey);
+      const w = this._ensureWorldForWrite(worldKey);
       addForgotten(w, cleanId);
       if (Object.hasOwn(w.landmarks, cleanId)) {
         delete w.landmarks[cleanId];
@@ -546,7 +727,7 @@ export class MemoryStore {
     }
 
     if (scope === 'character' || scope === 'all') {
-      const c = this.getCharacterSync(profile);
+      const c = this._ensureCharacterForWrite(profile);
       addForgotten(c, cleanId);
       const prevLessons = c.lessons.length;
       c.lessons = c.lessons.filter((l: any) => l.id !== cleanId);
@@ -636,19 +817,25 @@ export class MemoryStore {
   }
 
   getProject(worldKey = 'local'): any {
-    const w = this.getWorldSync(worldKey);
-    return w.project ? structuredClone(w.project) : null;
+    const key = String(worldKey ?? 'local').trim() || 'local';
+    const w = this.#worlds.get(key);
+    return w?.project ? structuredClone(w.project) : null;
   }
 
   setProject(worldKey = 'local', project?: any): any {
-    const w = this.getWorldSync(worldKey);
+    const key = String(worldKey ?? 'local').trim() || 'local';
+    const w = this._ensureWorldForWrite(key);
     w.project = project ? structuredClone(project) : null;
-    this._persistWorld(worldKey);
+    if (!this.#loadedWorlds.has(key)) {
+      if (w.project === null) this.#clearedProjects.add(key);
+      else this.#clearedProjects.delete(key);
+    }
+    this._persistWorld(key);
     return w.project ? structuredClone(w.project) : null;
   }
 
   recordStall({ worldKey = 'local', targetKey, inventorySig = '', worldRevBucket = 0, reason = 'blocked', threshold = 3, deferMs = 5 * 60_000, now = this.#clock() }: { worldKey?: string; targetKey?: any; inventorySig?: string; worldRevBucket?: number; reason?: string; threshold?: number; deferMs?: number; now?: number } = {}): Record<string, any> {
-    const w = this.getWorldSync(worldKey);
+    const w = this._ensureWorldForWrite(worldKey);
     const fp = stallKey(targetKey, inventorySig, worldRevBucket);
     const prev = w.stalls[fp];
     const count = (prev?.count ?? 0) + 1;
@@ -676,7 +863,9 @@ export class MemoryStore {
   }
 
   isStallDeferred({ worldKey = 'local', targetKey, inventorySig = '', worldRevBucket = 0, now = this.#clock() }: { worldKey?: string; targetKey?: any; inventorySig?: string; worldRevBucket?: number; now?: number } = {}): Record<string, any> | null {
-    const w = this.getWorldSync(worldKey);
+    const key = String(worldKey ?? 'local').trim() || 'local';
+    const w = this.#worlds.get(key);
+    if (!w) return null;
     const fp = stallKey(targetKey, inventorySig, worldRevBucket);
     const entry = w.stalls[fp];
     if (!entry || !entry.stalled) return null;
@@ -685,7 +874,9 @@ export class MemoryStore {
   }
 
   clearStall({ worldKey = 'local', targetKey }: { worldKey?: string; targetKey?: any } = {}): number {
-    const w = this.getWorldSync(worldKey);
+    const key = String(worldKey ?? 'local').trim() || 'local';
+    const w = this.#worlds.get(key);
+    if (!w) return 0;
     let cleared = 0;
     for (const [fp, entry] of Object.entries(w.stalls) as [string, any][]) {
       if (!targetKey || entry.targetKey === String(targetKey)) {
@@ -698,7 +889,9 @@ export class MemoryStore {
   }
 
   listCommitments(worldKey = 'local', { player = null, status = null }: { player?: string | null; status?: string | null } = {}): any[] {
-    const w = this.getWorldSync(worldKey);
+    const key = String(worldKey ?? 'local').trim() || 'local';
+    const w = this.#worlds.get(key);
+    if (!w) return [];
     const pLower = typeof player === 'string' && player.trim() ? player.trim().toLowerCase() : null;
     return w.commitments
       .filter((c: any) => !pLower || String(c.player ?? '').toLowerCase() === pLower)
@@ -706,19 +899,21 @@ export class MemoryStore {
       .map((c: any) => structuredClone(c));
   }
 
-  addCommitment(worldKey = 'local', { id = null, player, role = 'owner', kind = 'deliver', item = null, count = 1, note = '', targetPos = null }: { id?: string | null; player?: string; role?: string; kind?: string; item?: string | null; count?: number; note?: string; targetPos?: any } = {}): Record<string, any> {
+  addCommitment(worldKey = 'local', { id = null, player, role = 'owner', kind = 'deliver', item = null, count = 1, note = '', targetPos = null, dimension = null, containerKey = null }: { id?: string | null; player?: string; role?: string; kind?: string; item?: string | null; count?: number; note?: string; targetPos?: any; dimension?: string | null; containerKey?: string | null } = {}): Record<string, any> {
     if (typeof player !== 'string' || !player.trim()) {
       throw new ContractError(E.BAD_ARGUMENT, 'Commitment requires non-empty player.');
     }
     if (role !== 'owner' && role !== 'friend') {
       throw new ContractError(E.POLICY_DENIED, 'Commitments are only allowed for owner or friend players.');
     }
-    const w = this.getWorldSync(worldKey);
+    const w = this._ensureWorldForWrite(worldKey);
     const now = this.#clock();
     const cleanId = typeof id === 'string' && id.trim() ? id.trim() : `cm_${now.toString(36)}_${(++this.#seq).toString(36)}`;
     if (w.forgottenIds.includes(cleanId)) {
       return { skipped: true, reason: 'tombstoned', id: cleanId };
     }
+    const cleanDim = typeof dimension === 'string' && dimension.trim() ? dimension.trim() : null;
+    const cleanContainerKey = typeof containerKey === 'string' && containerKey.trim() ? containerKey.trim() : null;
     const entry = {
       id: cleanId,
       player: player.trim(),
@@ -728,6 +923,8 @@ export class MemoryStore {
       ...(Number.isSafeInteger(count) && count >= 1 ? { count } : {}),
       note: typeof note === 'string' ? note.trim().slice(0, 300) : '',
       ...(isValidPoint(targetPos) ? { targetPos: normalizePos(targetPos) } : {}),
+      ...(cleanDim ? { dimension: cleanDim } : {}),
+      ...(cleanContainerKey ? { containerKey: cleanContainerKey } : {}),
       status: 'open',
       evidence: null,
       createdAt: now,
@@ -746,7 +943,7 @@ export class MemoryStore {
     if (!isPlainObject(evidence) || (!evidence.inventory_delta && !evidence.container_delta && !evidence.verified)) {
       throw new ContractError(E.BAD_ARGUMENT, 'Fulfilling a commitment requires verified inventory_delta or container_delta evidence.');
     }
-    const w = this.getWorldSync(worldKey);
+    const w = this._ensureWorldForWrite(worldKey);
     const entry = w.commitments.find((c: any) => c.id === id.trim());
     if (!entry) throw new ContractError(E.BAD_ARGUMENT, `Unknown commitment id: ${id}`);
     entry.status = 'fulfilled';
@@ -760,7 +957,7 @@ export class MemoryStore {
     if (typeof id !== 'string' || !id.trim()) {
       throw new ContractError(E.BAD_ARGUMENT, 'cancelCommitment requires commitment id.');
     }
-    const w = this.getWorldSync(worldKey);
+    const w = this._ensureWorldForWrite(worldKey);
     const entry = w.commitments.find((c: any) => c.id === id.trim());
     if (!entry) throw new ContractError(E.BAD_ARGUMENT, `Unknown commitment id: ${id}`);
     entry.status = 'cancelled';
@@ -774,7 +971,7 @@ export class MemoryStore {
     if (typeof cardId !== 'string' || !cardId.trim()) return null;
     const cleanId = cardId.trim();
     const prof = String(profile ?? 'local').trim() || 'local';
-    const c = this.getCharacterSync(prof);
+    const c = this._ensureCharacterForWrite(prof);
     if (c.forgottenIds.includes(cleanId)) return null;
     if (!isPlainObject(c.habits)) c.habits = {};
     const prev = isPlainObject(c.habits[cleanId]) ? c.habits[cleanId] : null;
