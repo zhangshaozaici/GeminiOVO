@@ -411,7 +411,10 @@ export class ChildProcessEngine extends JsEnginePort {
     const targets = new Set(this.children);
     if (this.spare) targets.add(this.spare);
     this.spare = null;
-    for (const handle of targets) handle.kill();
+    for (const handle of targets) {
+      handle.setIdle(false);
+      handle.kill();
+    }
     await Promise.allSettled([...targets].map(handle => handle.exited));
   }
 }

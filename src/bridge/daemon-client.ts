@@ -260,7 +260,6 @@ export class DaemonClient {
         err.name = 'TimeoutError';
         attachTimeout.abort(err);
       }, this.handshakeTimeoutMs);
-      attachTimer.unref?.();
       const attachSignal = AbortSignal.any([
         this.lifetime.signal,
         handshake.signal,

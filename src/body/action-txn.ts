@@ -752,7 +752,6 @@ export class ActionTxnManager {
             resolveWait('settled');
           }
         }, g);
-        graceTimer.unref?.();
       }
     };
 
@@ -1190,7 +1189,6 @@ export class ActionTxnManager {
               resolveWait('timeout');
             }
           }, waitLimit);
-          mainTimer.unref?.();
           await waitPromise;
         }
       }

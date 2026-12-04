@@ -681,7 +681,6 @@ export class FakeBodyAdapter extends BodyPort {
         try { ctx.guard?.(); } catch (err) { reject(err); return; }
         resolve({ status: 'ok', waitedMs: Date.now() - startedAt, event: until ?? null, effects: FX.CONFIRMED });
       }, durationMs);
-      timer.unref?.();
     });
   }
 
