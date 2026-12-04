@@ -806,7 +806,8 @@ test('DiagnosticLedger, ReceiptProjector, handover clock, MissionSupervisor neth
   assert.deepEqual([sup._getActiveFailedClusters('the_nether'), sup._getActiveFailedClusters('overworld')], [['12,64,-8'], []]);
   assert.ok(Object.values(store.worldGet({ worldKey: 'nether-test' }).stalls).some((s) => s.worldRevBucket === 10));
 
-  const { body: bWin, core: cWin } = await makeDaemon(t, { runner: new ScriptRunner({ overrideDir: null }), memoryStore: new MemoryStore({ dir: withTempDir(t, 'gvo-mf2-') }) });
+  const mf2Store = new MemoryStore({ dir: withTempDir(t, 'gvo-mf2-') });
+  const { body: bWin, core: cWin } = await makeDaemon(t, { runner: new ScriptRunner({ overrideDir: null }), memoryStore: mf2Store });
   const ow = await cWin.call('memory', { action: 'commitments', op: 'add', player: 'Alice', role: 'owner', item: 'iron_ingot', count: 4, pos: { x: 10, y: 64, z: 10 }, dimension: 'overworld', containerKey: 'overworld|10,64,10' });
   const neth = await cWin.call('memory', { action: 'commitments', op: 'add', player: 'Bob', role: 'owner', item: 'iron_ingot', count: 4, pos: { x: 10, y: 64, z: 10 }, containerKey: 'the_nether|10,64,10' });
   const containerWin = { id: 3, type: 'minecraft:generic_9x3', inventoryStart: 27, slots: Array(63).fill(null), selectedItem: null }, containerSlots = Array(27).fill(null), playerSlots = new Map([[9, { name: 'iron_ingot', count: 6, type: 265, itemId: 265 }]]);
@@ -825,6 +826,9 @@ test('DiagnosticLedger, ReceiptProjector, handover clock, MissionSupervisor neth
   assert.equal((await cWin.call('run_script', { request_id: 'mf2-run', code: 'return await mc.window({action:"move",from:27,to:0,count:4,windowId:3,generation:7});' })).state, 'ok');
   const listed = await cWin.call('memory', { action: 'commitments', op: 'list' });
   assert.deepEqual([listed.commitments.find((c) => c.id === ow.id)?.status, listed.commitments.find((c) => c.id === neth.id)?.status], ['fulfilled', 'open']);
+  await cWin.close();
+  await mf2Store.flush?.();
+  await store.flush?.();
 });
 
 test('PrivateHttpServer: loopback auth, exclusive bind, challenge/attach, /call, /metrics, and /detach', async (t) => {
