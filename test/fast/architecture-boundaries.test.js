@@ -287,3 +287,103 @@ test('src/ contains zero TTS and zero external LLM SDK dependencies', () => {
   }
   assert.deepEqual(hits, [], `Forbidden TTS/LLM references found:\n${hits.join('\n')}`);
 });
+
+function walkAst(node, visitor) {
+  if (!node || typeof node !== 'object') return;
+  visitor(node);
+  for (const child of Object.values(node)) {
+    if (Array.isArray(child)) {
+      for (const item of child) if (item && typeof item.type === 'string') walkAst(item, visitor);
+    } else if (child && typeof child.type === 'string') {
+      walkAst(child, visitor);
+    }
+  }
+}
+
+function findPlaybookMcAccesses(code, sourceFile = 'playbook.js') {
+  const ast = parse(code, { ecmaVersion: 'latest', sourceType: 'module', locations: true, sourceFile });
+  const accesses = [];
+  walkAst(ast, (node) => {
+    if (node.type !== 'MemberExpression') return;
+    if (node.object?.type !== 'Identifier' || node.object.name !== 'mc') return;
+    if (!node.computed && node.property?.type === 'Identifier') {
+      accesses.push({ name: node.property.name, line: node.loc?.start?.line ?? 0 });
+    } else if (node.computed && node.property?.type === 'Literal' && typeof node.property.value === 'string') {
+      accesses.push({ name: node.property.value, line: node.loc?.start?.line ?? 0 });
+    }
+  });
+  return accesses;
+}
+
+function findBodyOpSpreads(code, sourceFile = 'body.ts') {
+  const isTs = sourceFile.endsWith('.ts') || sourceFile.endsWith('.mts') || sourceFile.endsWith('.cts');
+  const parseCode = isTs ? stripTypeScriptTypes(code, { mode: 'strip' }) : code;
+  const ast = parse(parseCode, { ecmaVersion: 'latest', sourceType: 'module', locations: true, sourceFile });
+  const spreads = [];
+  walkAst(ast, (node) => {
+    if (node.type !== 'ObjectExpression') return;
+    for (const prop of node.properties ?? []) {
+      if (prop.type === 'SpreadElement' && prop.argument?.type === 'Identifier' && prop.argument.name === 'op') {
+        spreads.push({ line: prop.loc?.start?.line ?? 0 });
+      }
+    }
+  });
+  return spreads;
+}
+
+test('static guard: all src/runner/playbooks/*.js mc.<method> accesses stay within the 13 legal primitives', () => {
+  // Self-check that the scanner catches both call and property-existence checks of ghost primitives.
+  const synthetic = `
+    export async function run(p, { mc }) {
+      if (typeof mc.place === 'function') await mc.place({ pos: p.pos });
+      await mc['teleport']({ to: p.pos });
+      await mc.dig({ pos: p.pos });
+    }
+  `;
+  const syntheticHits = findPlaybookMcAccesses(synthetic).map((a) => a.name);
+  assert.deepEqual(syntheticHits, ['place', 'place', 'teleport', 'dig']);
+
+  const allowed = new Set(SCRIPT_CAPABILITIES.map((c) => c.id.replace(/^mc\./, '')));
+  const playbooksDir = resolve(SRC, 'runner', 'playbooks');
+  const files = readdirSync(playbooksDir, { withFileTypes: true })
+    .filter((e) => e.isFile() && e.name.endsWith('.js'))
+    .map((e) => resolve(playbooksDir, e.name));
+  assert.ok(files.length >= 8, `Expected >= 8 playbook JS files, got ${files.length}`);
+
+  const violations = [];
+  for (const file of files) {
+    const rel = srcName(file);
+    const code = readFileSync(file, 'utf8');
+    for (const acc of findPlaybookMcAccesses(code, rel)) {
+      if (!allowed.has(acc.name)) {
+        violations.push(`${rel}:${acc.line} references non-primitive mc.${acc.name}`);
+      }
+    }
+  }
+  assert.deepEqual(violations, [], `Illegal mc.* accesses in playbooks:\n${violations.join('\n')}`);
+});
+
+test('static guard: src/body/**/*.ts never shallow-spreads { ...op } (must use deriveOperationContext)', () => {
+  // Self-check that the scanner detects shallow op spreading in TS code.
+  const syntheticTs = `
+    export function bad(op: Record<string, any>) {
+      const child = { ...op, guard: () => true };
+      return child;
+    }
+  `;
+  assert.equal(findBodyOpSpreads(syntheticTs, 'synthetic.ts').length, 1);
+
+  const bodyDir = resolve(SRC, 'body');
+  const files = walkSource(bodyDir).filter((f) => f.endsWith('.ts'));
+  assert.ok(files.length >= 20, `Expected >= 20 body TS files, got ${files.length}`);
+
+  const violations = [];
+  for (const file of files) {
+    const rel = srcName(file);
+    const code = readFileSync(file, 'utf8');
+    for (const hit of findBodyOpSpreads(code, rel)) {
+      violations.push(`${rel}:${hit.line} shallow-spreads { ...op }; use deriveOperationContext(op, ...) instead`);
+    }
+  }
+  assert.deepEqual(violations, [], `Forbidden { ...op } spreads under src/body/:\n${violations.join('\n')}`);
+});

@@ -14,7 +14,7 @@ import * as contracts from '../../dist/contracts/index.js';
 import { createMutationRecord } from '../../dist/body/action-txn.js';
 
 function launch(t,code,dispatch=()=>({}),options={}) {
-  const runner=new ScriptRunner({ wallMs:4000,...options });
+  const runner=new ScriptRunner({ wallMs:4000,overrideDir:null,...options });
   const handle=runner.start(code,dispatch);
   t.after(async ()=>{ await handle.stop(); await runner.close(); });
   return handle;
@@ -99,7 +99,7 @@ test('tactical frames reach preload and live playbook context before RPC deliver
 test('runner publishes done before quiescence while local handoff waits for the clean slot', async t=>{
   let receive,released=false;
   const exited=Promise.withResolvers();
-  const runner=new ScriptRunner({ engine:{ start(rx) {
+  const runner=new ScriptRunner({ overrideDir:null,engine:{ start(rx) {
     receive=rx;
     return { exited:exited.promise,send(){},release(){ released=true; exited.resolve({}); },kill(){ exited.resolve({}); } };
   } } });
@@ -410,7 +410,7 @@ test('real worker sends stdout only once and returns valid bounded structured pr
 
 test('optional prewarm and worker pooling reuse clean workers with fresh ShadowRealm and reap cleanly on close',async t=>{
   const cold=new ChildProcessEngine(); assert.equal(cold.spare,null); await cold.close();
-  const engine=new ChildProcessEngine({prewarm:true}), runner=new ScriptRunner({engine});
+  const engine=new ChildProcessEngine({prewarm:true}), runner=new ScriptRunner({engine,overrideDir:null});
   t.after(()=>runner.close());
   const first=engine.spare; assert.ok(await first.readyPromise>0); assert.equal(engine.spare,first);
   const a=runner.start('globalThis.marker=42;return 1',()=>{}); assert.equal(a.pid,first.pid);
@@ -431,7 +431,7 @@ test('optional prewarm and worker pooling reuse clean workers with fresh ShadowR
 });
 
 test('cold fork to ready and first RPC measured on fresh children',async t=>{
-  const runner=new ScriptRunner({engine:new ChildProcessEngine({maxJobsPerWorker:1})}), ready=[], rpc=[]; t.after(()=>runner.close());
+  const runner=new ScriptRunner({engine:new ChildProcessEngine({maxJobsPerWorker:1}),overrideDir:null}), ready=[], rpc=[]; t.after(()=>runner.close());
   for (let n=0;n<20;n++) {
     const r=await runner.start('await mc.observe({what:"state"})',()=>({})).done;
     assert.equal(r.state,'ok'); assert.equal(r.stderr,'');
@@ -521,7 +521,7 @@ test('ScriptRunner draining ignores post-done calls and suppresses reply frames'
   };
   let dispatches = 0;
   const inflight = Promise.withResolvers();
-  const runner = new ScriptRunner({ engine: fakeEngine, wallMs: 4000 });
+  const runner = new ScriptRunner({ engine: fakeEngine, wallMs: 4000, overrideDir: null });
   const handle = runner.start('return 1', async (id) => {
     dispatches++;
     return inflight.promise;
@@ -701,7 +701,7 @@ test('prewarm deferred replenish avoids start-path fork, replenishes after first
 
   // 1. Clean completion pools healthy worker back into spare (no unnecessary mid-RPC fork), then reuses with fork_to_ready_ms=0.
   const engine = new ChildProcessEngine({ prewarm: true });
-  const runner = new ScriptRunner({ engine, wallMs: 4000 });
+  const runner = new ScriptRunner({ engine, wallMs: 4000, overrideDir: null });
   t.after(() => runner.close());
   const firstSpare = engine.spare;
   assert.ok(await firstSpare.readyPromise > 0);
@@ -739,7 +739,7 @@ test('prewarm deferred replenish avoids start-path fork, replenishes after first
   // 2. Pre-dispatch crash of prewarmed spare falls back cleanly once to cold fresh().
   await secondSpare.readyPromise;
   const crashEngine = new ChildProcessEngine({ prewarm: true });
-  const crashRunner = new ScriptRunner({ engine: crashEngine, wallMs: 4000 });
+  const crashRunner = new ScriptRunner({ engine: crashEngine, wallMs: 4000, overrideDir: null });
   t.after(() => crashRunner.close());
   const doomedSpare = crashEngine.spare;
   assert.ok(doomedSpare);
@@ -754,7 +754,7 @@ test('prewarm deferred replenish avoids start-path fork, replenishes after first
 
   // 3. Once user code is dispatched, a worker crash never replays.
   const noReplayEngine = new ChildProcessEngine({ prewarm: true });
-  const noReplayRunner = new ScriptRunner({ engine: noReplayEngine, wallMs: 4000 });
+  const noReplayRunner = new ScriptRunner({ engine: noReplayEngine, wallMs: 4000, overrideDir: null });
   t.after(() => noReplayRunner.close());
   await noReplayEngine.spare.readyPromise;
   let dispatchRuns = 0;
@@ -773,7 +773,7 @@ test('prewarm deferred replenish avoids start-path fork, replenishes after first
 
   // 4. Warm start -> first RPC P95 <= 25ms across 20 runs.
   const benchEngine = new ChildProcessEngine({ prewarm: true });
-  const benchRunner = new ScriptRunner({ engine: benchEngine, wallMs: 4000 });
+  const benchRunner = new ScriptRunner({ engine: benchEngine, wallMs: 4000, overrideDir: null });
   t.after(() => benchRunner.close());
   const firstRpcSamples = [];
   for (let i = 0; i < 20; i++) {
@@ -792,7 +792,7 @@ test('prewarm deferred replenish avoids start-path fork, replenishes after first
 
   // 5. close() kills and awaits both active running job and any spare with 0 orphan processes.
   const reapEngine = new ChildProcessEngine({ prewarm: true });
-  const reapRunner = new ScriptRunner({ engine: reapEngine, wallMs: 4000 });
+  const reapRunner = new ScriptRunner({ engine: reapEngine, wallMs: 4000, overrideDir: null });
   await reapEngine.spare.readyPromise;
   const activeEntered = Promise.withResolvers();
   const activeJob = reapRunner.start('await mc.observe({what:"state"}); while (true) {}', () => {
@@ -949,7 +949,7 @@ test('hasLedgerDiagnostic ignores benign mc.attack no_target, pooling recycles a
   assert.equal(noTarget.compactEligible, true);
 
   const engine = new ChildProcessEngine({ maxJobsPerWorker: 2 });
-  const runner = new ScriptRunner({ engine, wallMs: 4000 });
+  const runner = new ScriptRunner({ engine, wallMs: 4000, overrideDir: null });
   t.after(() => runner.close());
   const j1 = runner.start('return 1;', () => ({}));
   const r1 = await j1.done;
@@ -990,7 +990,7 @@ test('hasLedgerDiagnostic ignores benign mc.attack no_target, pooling recycles a
 test('MF9: worker pool destroys and replaces workers with unawaited RPCs, unhandled rejections, RSS threshold breach, or quiesce timeout', async (t) => {
   // 1. Unawaited in-flight RPC fails quiescence (pendingRpc > 0) -> worker is destroyed and replaced.
   const engine = new ChildProcessEngine({ prewarm: true });
-  const runner = new ScriptRunner({ engine, wallMs: 4000 });
+  const runner = new ScriptRunner({ engine, wallMs: 4000, overrideDir: null });
   t.after(() => runner.close());
   await engine.spare.readyPromise;
   const hUnawaited = runner.start('mc.observe({ what: "state" }); return 1;', async () => {
@@ -1017,7 +1017,7 @@ test('MF9: worker pool destroys and replaces workers with unawaited RPCs, unhand
 
   // 3. Clean worker exceeding maxWorkerRssBytes is NOT returned to pool -> destroyed and replaced.
   const tightRssEngine = new ChildProcessEngine({ prewarm: true });
-  const tightRssRunner = new ScriptRunner({ engine: tightRssEngine, wallMs: 4000, maxWorkerRssBytes: 1024 });
+  const tightRssRunner = new ScriptRunner({ engine: tightRssEngine, wallMs: 4000, maxWorkerRssBytes: 1024, overrideDir: null });
   t.after(() => tightRssRunner.close());
   await tightRssEngine.spare.readyPromise;
   const overRssPid = tightRssEngine.spare.pid;
@@ -1046,7 +1046,7 @@ test('MF9: worker pool destroys and replaces workers with unawaited RPCs, unhand
       };
     },
   };
-  const timeoutRunner = new ScriptRunner({ engine: fakePoolEngine, wallMs: 4000, quiesceTimeoutMs: 10 });
+  const timeoutRunner = new ScriptRunner({ engine: fakePoolEngine, wallMs: 4000, quiesceTimeoutMs: 10, overrideDir: null });
   const hTimeout = timeoutRunner.start('return 4;', () => ({}));
   receive({ type: 'done', ok: true, text: '4', length: 1, logChars: 0, omittedLines: 0 });
   const rTimeout = await hTimeout.done;
@@ -1073,7 +1073,7 @@ test('MF9: worker pool destroys and replaces workers with unawaited RPCs, unhand
       };
     },
   };
-  const pendingRunner = new ScriptRunner({ engine: fakePendingEngine, wallMs: 4000, quiesceTimeoutMs: 15 });
+  const pendingRunner = new ScriptRunner({ engine: fakePendingEngine, wallMs: 4000, quiesceTimeoutMs: 15, overrideDir: null });
   const hPending = pendingRunner.start('return 5;', () => ({}));
   rx2({ type: 'done', ok: true, text: '5', length: 1, logChars: 0, omittedLines: 0 });
   rx2({ type: 'quiesced', ok: false, pendingRpc: 1, tainted: false, rssBytes: 1024 });
@@ -1103,7 +1103,7 @@ test('R2-MF8: completed job is not turned into TIMEOUT during quiesce wait, and 
       };
     },
   };
-  const runner1 = new ScriptRunner({ engine: engine1, wallMs: 8, quiesceTimeoutMs: 18 });
+  const runner1 = new ScriptRunner({ engine: engine1, wallMs: 8, quiesceTimeoutMs: 18, overrideDir: null });
   const h1 = runner1.start('return 7;', () => ({}));
   rx1({ type: 'done', ok: true, text: '7', length: 1, logChars: 0, omittedLines: 0 });
   const r1 = await h1.done;
@@ -1132,7 +1132,7 @@ test('R2-MF8: completed job is not turned into TIMEOUT during quiesce wait, and 
       };
     },
   };
-  const runner2 = new ScriptRunner({ engine: engine2, wallMs: 8, quiesceTimeoutMs: 18 });
+  const runner2 = new ScriptRunner({ engine: engine2, wallMs: 8, quiesceTimeoutMs: 18, overrideDir: null });
   const h2 = runner2.start('return 7;', () => ({}));
   rx2({ type: 'done', ok: true, text: '7', length: 1, logChars: 0, omittedLines: 0 });
   await Promise.resolve();
@@ -3173,7 +3173,7 @@ export class C2 {
   `;
   assertValidScript(validWorkerSrc);
   const engine = new ChildProcessEngine();
-  const runner = new ScriptRunner({ wallMs: 4000, engine });
+  const runner = new ScriptRunner({ wallMs: 4000, engine, overrideDir: null });
   t.after(async () => { await runner.close(); await engine.close(); });
   const workerRes = await runner.run(validWorkerSrc, () => ({}));
   assert.equal(workerRes.state, 'ok', JSON.stringify(workerRes.error));

@@ -206,30 +206,50 @@ export async function run(params = {}, ctx = {}) {
     const dest = params.to ?? params.near;
     if (!isPoint(dest)) return fail({ reason: 'bad_target', snap });
     const legSpan = Math.max(6, Math.min(16, segmentDist ?? 12));
-    const totalHoriz = horizontal(snap.pos, dest);
-    const legs = Math.max(1, Math.ceil(totalHoriz / legSpan));
+    const totalDist = helpers.dist3(snap.pos, dest);
+    const maxLegs = Math.max(1, Math.ceil(totalDist / legSpan) + 2);
     let swimEffects = 'confirmed';
-    for (let i = 1; i <= legs; i++) {
-      if (Date.now() >= deadline) return fail({ reason: 'timeout', effects: swimEffects, snap });
-      const frac = i / legs;
-      const wp = i === legs ? dest : {
-        x: Math.round(snap.pos.x + (dest.x - snap.pos.x) * frac),
-        y: Math.round(snap.pos.y + (dest.y - snap.pos.y) * frac),
-        z: Math.round(snap.pos.z + (dest.z - snap.pos.z) * frac),
+    for (let i = 1; i <= maxLegs; i++) {
+      const remDist = helpers.dist3(snap.pos, dest);
+      if (remDist <= range || (i > 1 && remDist <= Math.max(2, range))) break;
+      if (Date.now() >= deadline) return fail({ reason: 'timeout', effects: swimEffects, edits: editsUsed, snap });
+      const isFinal = remDist <= legSpan || i === maxLegs;
+      const stepFrac = isFinal ? 1 : Math.min(1, legSpan / remDist);
+      const wp = isFinal ? dest : {
+        x: Math.round(snap.pos.x + (dest.x - snap.pos.x) * stepFrac),
+        y: Math.round(snap.pos.y + (dest.y - snap.pos.y) * stepFrac),
+        z: Math.round(snap.pos.z + (dest.z - snap.pos.z) * stepFrac),
       };
-      const stepRes = await mc.move({ to: wp, route, range: i === legs ? Math.min(8, range) : 2.5, timeoutMs: Math.max(1000, Math.min(20_000, deadline - Date.now())) });
+      const caps = route === 'safe'
+        ? { maxBreak: 0, maxPlace: 0 }
+        : helpers.moveEditCaps(remainingEdits());
+      const stepRes = await mc.move({
+        to: wp,
+        route,
+        ...caps,
+        range: isFinal ? Math.min(8, range) : 2.5,
+        timeoutMs: Math.max(1000, Math.min(20_000, deadline - Date.now())),
+      });
+      editsUsed.broken += stepRes?.edits?.broken ?? 0;
+      editsUsed.placed += stepRes?.edits?.placed ?? 0;
       const proof = helpers.classifyReceipt(stepRes);
-      if (proof.isUnknown) return fail({ ...helpers.mutationFailure(stepRes, 'swim_unconfirmed'), snap });
+      if (proof.isUnknown) return fail({ ...helpers.mutationFailure(stepRes, 'swim_unconfirmed'), edits: editsUsed, snap });
       if (proof.isPartial) swimEffects = 'partial';
       snap = await mc.observe({ what: 'state' });
       // Mid-swim oxygen pause if air is getting low
-      if (i < legs && ((snap.oxygen != null && snap.oxygen <= 12) || (snap.airSupply != null && snap.airSupply <= 180))) {
-        await mc.move({ surface: true, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 6000 }).catch(() => {});
+      if (!isFinal && ((snap.oxygen != null && snap.oxygen <= 12) || (snap.airSupply != null && snap.airSupply <= 180))) {
+        const surf = await mc.move({ surface: true, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 6000 }).catch(() => null);
+        if (surf && helpers.classifyReceipt(surf).isUnknown) {
+          return fail({ ...helpers.mutationFailure(surf, 'swim_surface_unconfirmed'), edits: editsUsed, snap });
+        }
         await mc.wait({ durationMs: 600 }).catch(() => {});
         snap = await mc.observe({ what: 'state' });
       }
-      if (i === legs && !stepRes.reached && helpers.dist3(snap.pos, dest) > Math.max(2, range)) {
-        return fail({ reason: stepRes.reason ?? 'swim_incomplete', effects: swimEffects, snap });
+      if (isFinal) {
+        if (!stepRes?.reached && helpers.dist3(snap.pos, dest) > Math.max(2, range)) {
+          return fail({ reason: stepRes?.reason ?? 'swim_incomplete', effects: swimEffects, edits: editsUsed, snap });
+        }
+        break;
       }
     }
     return arrived({ mode: 'swim' }, dest, editsUsed, swimEffects);

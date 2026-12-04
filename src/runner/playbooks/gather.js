@@ -745,23 +745,38 @@ export async function run(params = {}, ctx = {}) {
         result.reason === 'occluded' && params.route !== 'safe' && broken < maxBreak
       ) {
         // Wire mining-helpers findPeelChain to safely peel 1-2 rock blocks occluding an adjacent ore.
-        const peelBox = [];
         const base = h.floorPos(snap.pos);
-        const minX = Math.min(base.x, pos.x) - 1, maxX = Math.max(base.x, pos.x) + 1;
-        const minY = Math.max(-64, Math.min(base.y, pos.y) - 1), maxY = Math.min(319, Math.max(base.y, pos.y) + 2);
-        const minZ = Math.min(base.z, pos.z) - 1, maxZ = Math.max(base.z, pos.z) + 1;
-        for (let x = minX; x <= maxX; x++) for (let y = minY; y <= maxY; y++) for (let z = minZ; z <= maxZ; z++) peelBox.push({ x, y, z });
-        const liveMap = await h.readBlocks(peelBox).catch(() => new Map());
-        const grid = {
-          inBounds: (x, y, z) => liveMap.get(h.cellKey(x, y, z))?.state === 'known',
-          at: (x, y, z) => liveMap.get(h.cellKey(x, y, z))?.block,
+        const min = {
+          x: Math.min(base.x, pos.x) - 1,
+          y: Math.max(-64, Math.min(base.y, pos.y) - 1),
+          z: Math.min(base.z, pos.z) - 1,
         };
-        const reachAir = typeof h.findReachableAir === 'function' ? h.findReachableAir(grid, snap.pos) : null;
-        const chain = reachAir && typeof h.findPeelChain === 'function'
-          ? h.findPeelChain(grid, snap.pos, reachAir, pos.x, pos.y, pos.z, {})
-          : (result.occluderPos ? [result.occluderPos] : null);
+        const max = {
+          x: Math.max(base.x, pos.x) + 1,
+          y: Math.min(319, Math.max(base.y, pos.y) + 2),
+          z: Math.max(base.z, pos.z) + 1,
+        };
+        const box = await mc.observe({ what: 'box', min, max }).catch(() => null);
+        const grid = box && typeof h.decodeBox === 'function' ? h.decodeBox(box) : null;
+        const reachAir = grid && typeof h.findReachableAir === 'function' ? h.findReachableAir(grid, snap.pos) : null;
+        const rawChain = grid && reachAir && typeof h.findPeelChain === 'function'
+          ? h.findPeelChain(grid, snap.pos, reachAir, pos.x, pos.y, pos.z, { canPeel: (b) => PEEL_ROCK.has(b) })
+          : null;
+        let chain = Array.isArray(rawChain)
+          ? rawChain.filter((c) => c && !(c.x === pos.x && c.y === pos.y && c.z === pos.z))
+          : [];
+        if (
+          chain.length === 0 &&
+          grid &&
+          result.occluderPos &&
+          !(result.occluderPos.x === pos.x && result.occluderPos.y === pos.y && result.occluderPos.z === pos.z) &&
+          typeof h.isSafeToBreak === 'function' &&
+          h.isSafeToBreak(grid, result.occluderPos.x, result.occluderPos.y, result.occluderPos.z)
+        ) {
+          chain = [result.occluderPos];
+        }
         let peeled = false;
-        if (Array.isArray(chain) && chain.length > 0 && chain.length <= 2) {
+        if (chain.length > 0 && chain.length <= 2) {
           for (const occ of chain) {
             const occBlk = grid.at(occ.x, occ.y, occ.z);
             if (!PEEL_ROCK.has(occBlk) || broken >= maxBreak) break;
