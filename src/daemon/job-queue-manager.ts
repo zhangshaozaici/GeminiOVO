@@ -30,9 +30,10 @@ import {
   recordPlanWrite,
   summarizeProgressMetrics,
 } from './receipt-projector.js';
+import type { DaemonHost } from './daemon-host.js';
 
 export const jobQueueManagerMethods = {
-  _buildJobMeta(this: any, invocation: any, plan: any) {
+  _buildJobMeta(this: DaemonHost, invocation: any, plan: any) {
     const isPlaybook=invocation?.mode==='playbook';
     const inputSummary=plan ? { mode:'pipeline',plan_id:plan.id,plan_rev:plan.rev } : isPlaybook
       ? {
@@ -52,7 +53,7 @@ export const jobQueueManagerMethods = {
     return { inputSummary, scriptSourceChars };
   },
 
-  _removeQueuedAt(this: any, idx: number, reason = 'stopped') {
+  _removeQueuedAt(this: DaemonHost, idx: number, reason = 'stopped') {
     if (idx<0 || idx>=this.jobQueue.length) return null;
     const [entry]=this.jobQueue.splice(idx,1);
     const { job, doneDeferred }=entry;
@@ -90,7 +91,7 @@ export const jobQueueManagerMethods = {
     return receipt;
   },
 
-  _clearJobQueue(this: any, reason = 'stopped') {
+  _clearJobQueue(this: DaemonHost, reason = 'stopped') {
     const count=this.jobQueue.length;
     while (this.jobQueue.length>0) {
       this._removeQueuedAt(0,reason);
@@ -100,7 +101,7 @@ export const jobQueueManagerMethods = {
     return count;
   },
 
-  _pauseQueue(this: any, reason: string, { job = null, plan = null, querySeq = null, stall = null, result = null }: { job?: any; plan?: any; querySeq?: any; stall?: any; result?: any } = {}) {
+  _pauseQueue(this: DaemonHost, reason: string, { job = null, plan = null, querySeq = null, stall = null, result = null }: { job?: any; plan?: any; querySeq?: any; stall?: any; result?: any } = {}) {
     if (!this.jobQueue.length || this.queuePaused) return false;
     this.queuePaused=true;
     this.queuePauseReason=reason;
@@ -132,7 +133,7 @@ export const jobQueueManagerMethods = {
     return true;
   },
 
-  _enqueueJob(this: any, invocation: any, { client = 'local', clientAckSeq = 0, intent = null, reason = null }: { client?: string; clientAckSeq?: number; intent?: string | null; reason?: string | null } = {}) {
+  _enqueueJob(this: DaemonHost, invocation: any, { client = 'local', clientAckSeq = 0, intent = null, reason = null }: { client?: string; clientAckSeq?: number; intent?: string | null; reason?: string | null } = {}) {
     this.ready();
     this._assertOwnerHaltAcked(clientAckSeq);
     if (this.jobQueue.length>=this.maxQueueDepth) {
@@ -172,7 +173,7 @@ export const jobQueueManagerMethods = {
     return job;
   },
 
-  _launchQueuedEntry(this: any, entry: any) {
+  _launchQueuedEntry(this: DaemonHost, entry: any) {
     const { job, invocation, scriptSourceChars, doneDeferred }=entry;
     job.queued=false;
     job.startedAt=Date.now();
@@ -277,7 +278,7 @@ export const jobQueueManagerMethods = {
     );
   },
 
-  _drainQueue(this: any, clientAckSeq = 0) {
+  _drainQueue(this: DaemonHost, clientAckSeq = 0) {
     if (this._drainingQueue || this.active || this.queuePaused || !this.jobQueue.length ||
         this._closed || this.disconnecting || this.state!==C.READY || this.stopLatch.halted || this.arbiter.dirty) {
       return;
@@ -295,7 +296,7 @@ export const jobQueueManagerMethods = {
     }
   },
 
-  _handleQueueControl(this: any, action: string, { clientAckSeq = 0, renderRuntime }: { clientAckSeq?: number; renderRuntime?: () => Record<string, any> } = {}) {
+  _handleQueueControl(this: DaemonHost, action: string, { clientAckSeq = 0, renderRuntime }: { clientAckSeq?: number; renderRuntime?: () => Record<string, any> } = {}) {
     if (action==='clear') {
       const clearedCount=this._clearJobQueue('queue_cleared');
       const turn=this.projectManager.updateTurnState({
@@ -333,7 +334,7 @@ export const jobQueueManagerMethods = {
     };
   },
 
-  startJob(this: any, invocationOrCode: any, { handoverSince = null, clientAckSeq = 0, plan = null,
+  startJob(this: DaemonHost, invocationOrCode: any, { handoverSince = null, clientAckSeq = 0, plan = null,
     waitingForBody = false, admissionStarted = performance.now(), intent = null, reason = null }: {
     handoverSince?: number | null;
     clientAckSeq?: number;
@@ -395,7 +396,7 @@ export const jobQueueManagerMethods = {
     return job;
   },
 
-  async _runReservedJob(this: any, job: any, launch: () => any, sourceMode: string, scriptSourceChars: number, admissionStarted: number) {
+  async _runReservedJob(this: DaemonHost, job: any, launch: () => any, sourceMode: string, scriptSourceChars: number, admissionStarted: number) {
     const { epoch,stopGeneration,controller,deadline }=job.reservation;
     try {
       for (;;) {
@@ -430,7 +431,7 @@ export const jobQueueManagerMethods = {
     }
   },
 
-  _publishJobReceipt(this: any, job: any, result: any, compactEligible?: any, diagnosticRows?: any) {
+  _publishJobReceipt(this: DaemonHost, job: any, result: any, compactEligible?: any, diagnosticRows?: any) {
     const { id,plan }=job;
     if (plan) plan.finishing=false;
     const receipt={ ...result,daemon_instance_id:this.instanceId,job_id:id,
@@ -505,7 +506,7 @@ export const jobQueueManagerMethods = {
     return job.receipt;
   },
 
-  _runJob(this: any, job: any, invocation: any, lease: any, scriptSourceChars: number, pendingHandover: number | null) {
+  _runJob(this: DaemonHost, job: any, invocation: any, lease: any, scriptSourceChars: number, pendingHandover: number | null) {
     const { id,plan }=job;
     const isPlaybook=invocation.mode==='playbook';
     job.lease=lease;
@@ -964,7 +965,7 @@ export const jobQueueManagerMethods = {
       return this._publishJobReceipt(job,result,compactEligible,diagnosticRows);
     });
   },
-  cancel(this: any, job: any, { preserveOverlay = false, reason = REVOKE_REASONS.STOPPED }: { preserveOverlay?: boolean; reason?: string } = {}) {
+  cancel(this: DaemonHost, job: any, { preserveOverlay = false, reason = REVOKE_REASONS.STOPPED }: { preserveOverlay?: boolean; reason?: string } = {}) {
     if (!job.stopping && !job.receipt) {
       job.stopping=true;
       job.preserveOverlay=Boolean(preserveOverlay);
@@ -984,7 +985,7 @@ export const jobQueueManagerMethods = {
     }
     return job.done;
   },
-  _requestOwnerSoftYield(this: any, job: any, event: any, msg: { name?: string | null } = {}) {
+  _requestOwnerSoftYield(this: DaemonHost, job: any, event: any, msg: { name?: string | null } = {}) {
     if (!job || job.stopping || job.receipt || job.yieldRequested) return;
     job.yieldRequested=true;
     job.yieldQuerySeq=event?.seq ?? null;

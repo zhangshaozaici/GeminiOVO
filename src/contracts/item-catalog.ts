@@ -194,6 +194,10 @@ export function fuelUnitsFor(name: any) {
   return 0;
 }
 
+export function isFuelItem(name: any) {
+  return fuelUnitsFor(name) > 0;
+}
+
 /**
  * Compatible smelting stations per recipe category in MC 1.20.1.
  */

@@ -1449,7 +1449,8 @@ test('mid-jump abort and forcedMove synchronously release controls and cancel a 
 
 test('body_timeline: actual control or aim marks the lease once; idle and vertical progress do not stall',async t=>{
   const {DaemonCore}=await import('../../dist/daemon/index.js');
-  const {FakeBodyAdapter,createMineflayerDriver}=await import('../../dist/body/index.js');
+  const {createMineflayerDriver}=await import('../../dist/body/index.js');
+  const {FakeBodyAdapter}=await import('../../dist/body/testing/fake-body-adapter.js');
   const w=new World(), body=new FakeBodyAdapter(), driver=createMineflayerDriver({});
   let rpc,task,now=100,drive;
   const runner={start(_code,dispatch){rpc=dispatch;task=Promise.withResolvers();return {done:task.promise,stop:()=>task.resolve({state:'stopped'})};}};

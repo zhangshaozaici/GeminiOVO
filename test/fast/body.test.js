@@ -1,21 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BodyPort as IndexBodyPort, FakeBodyAdapter,GoalSet,scanAround,ReflexScheduler } from '../../dist/body/index.js';
+import * as BodyIndex from '../../dist/body/index.js';
+import { BodyPort as IndexBodyPort,GoalSet,scanAround,ReflexScheduler } from '../../dist/body/index.js';
 import { cell } from '../../dist/body/navigation/terrain.js';
-import { BodyPort, FakeBodyAdapter as PortFake } from '../../dist/body/body-port.js';
-import { FakeBodyAdapter as Fixture } from '../../dist/body/testing/fake-body-adapter.js';
+import * as BodyPortMod from '../../dist/body/body-port.js';
+import { BodyPort } from '../../dist/body/body-port.js';
+import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
 import { ContractError } from '../../dist/contracts/index.js';
 import { TripPlanner } from '../../dist/body/navigation/planner.js';
 import { Goals } from '../../dist/body/navigation/goals.js';
 
 const sameCell=(a,b)=>a && b && Math.floor(a.x)===Math.floor(b.x) && Math.floor(a.y)===Math.floor(b.y) && Math.floor(a.z)===Math.floor(b.z);
 
-test('body entry points share the same BodyPort and FakeBodyAdapter',()=>{
+test('body entry points share BodyPort and exclude FakeBodyAdapter from production barrels',()=>{
   assert.equal(IndexBodyPort,BodyPort);
-  assert.equal(PortFake,Fixture);
-  assert.equal(FakeBodyAdapter,Fixture);
-  assert.equal(PortFake,FakeBodyAdapter);
-  assert.equal(Object.getPrototypeOf(Fixture.prototype),BodyPort.prototype);
+  assert.equal('FakeBodyAdapter' in BodyIndex, false);
+  assert.equal('FakeBodyAdapter' in BodyPortMod, false);
+  assert.equal(Object.getPrototypeOf(FakeBodyAdapter.prototype),BodyPort.prototype);
 });
 
 test('FakeBodyAdapter keeps advanceVoxel discrete even if its bot advertises physics',async t=>{

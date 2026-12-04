@@ -11,7 +11,7 @@ GeminiOVO 是面向 **Antigravity 桌面端** 的本地 Minecraft Java 1.20.1 �
 | 任务类型 | 先读文档 | 覆盖内容 |
 | :--- | :--- | :--- |
 | 项目文档总入口与阅读协议 | [00. 顶层：项目文档索引与阅读协议](<docs/00. 顶层：项目文档索引与阅读协议.md>) | `docs/` 00~99 平铺地图、三域分工、01 背景、02 边界与 90 全局复盘 |
-| V7.0 架构、目录分工与内核机制 | [11. 架构：系统拓扑与内核机制](<docs/11. 架构：系统拓扑与内核机制.md>) | 进程拓扑、严格 TS 六层 162 模块依赖、分段导航、自主决策分工与验证状态 |
+| `v0.7.1` 架构、目录分工与内核机制 | [11. 架构：系统拓扑与内核机制](<docs/11. 架构：系统拓扑与内核机制.md>) | 进程拓扑、严格 TS 六层 168 模块依赖、分段导航、自主决策分工与验证状态 |
 | 8 大生存 Playbook 索引 | [plugin/skills/play-minecraft/references/playbooks-index.md](plugin/skills/play-minecraft/references/playbooks-index.md) | 自动生成索引（400 写 / 1600 读配额、`boat`/`swim` 与 `~/.gemini-ovo/playbooks/` 热修） |
 | Bridge / Daemon / Runner / 契约 | [12. Spec：MCP 工具与脚本契约](<docs/12. Spec：MCP 工具与脚本契约.md>) | 8 MCP 工具（含 `memory`）、FIFO 排队、`pipeline.append`/`revise`、回合态与 21 错误码（含 `OBJECTIVE_BLOCKED`） |
 | 13 个 `mc.*` 原语签名索引 | [plugin/skills/play-minecraft/references/api-index.md](plugin/skills/play-minecraft/references/api-index.md) | 自动生成单页精简索引（`<= 12 KB`，含 `itemRef`、通用窗口与 `prep` 连招签名） |
@@ -28,7 +28,7 @@ GeminiOVO 是面向 **Antigravity 桌面端** 的本地 Minecraft Java 1.20.1 �
 
 ## 当前状态与常用入口
 
-V7.0 保持 **13 原语、8 MCP 工具、8 个通用 Playbook**，将 `src/` 全部迁移到严格 TypeScript（`allowJs: false`、`strict: true`、`strictNullChecks: true`，14 个零导入 Playbook/Helper 原样同步到 `dist/runner/playbooks/`），现有 162 个模块、660 条内部依赖边、零环。针对 V6.2 真服（`12670`）实测暴露的 28 项问题，分 V7-A~V7-F 6 批完成修复：共享 `MutationTracker` 与 `OBJECTIVE_BLOCKED` 报错契约、木桶/熔炉状态变化不再误删箱子记忆、`mc.move` 内部自动分段与增量前缘追踪、脚边矿优先与隔墙剥岩、战斗与溺水/进食互不抢占、按槽扣减丢弃与窄矿道挖坑隔离、床头交互和熔炼余料续烧，以及主人对话纠偏与 4 条静态防回归守卫。本机门禁全部通过（`typecheck` / `build` / `check:api` / `check:plugin --installed` / 快测 1,219 / 集成 9 / 离线仿真 102 / 离线基准 9/9 / 离线冒烟），**V7.0 MC 1.20.1 局域网真服复测待执行**。
+`v0.7.1`（预发布版；未通过长期真服流畅验收前统一使用 `0.x` 版本号，稳定后再切 `1.x` 正式版）保持 **13 原语、8 MCP 工具、8 个通用 Playbook**，全仓严格 TypeScript（`allowJs: false`、`strict: true`、`strictNullChecks: true`，14 个零导入 Playbook/Helper 原样同步到 `dist/runner/playbooks/`），现有 **168 个模块、716 条内部依赖边、零环**。在 `v0.7.0`（12670 全量 28 项缺陷修复）基础上，`v0.7.1` 分 Part 1~6 完成了全仓独立审查治理与解耦：修复 24 项阻塞缺陷与核心改进，落地 2 条跨模块静态守卫（非法 `mc.*` 与 `{ ...op }` 浅拷贝），消除 `NavigationMovements` 原型混入及 `DaemonHost` / `DriverSession` / `MineflayerDriverHost` 的 `this: any` 类型盲区，拆解 `executeBlockUse`、`MissionSupervisor.start`、`AutonomyStack.evaluate`、`followWater` 与 `world-query` 聚类/堆热点，统一垃圾/燃料/作物单源词表（`survival-catalogs.ts` 按需注入以守住 `sustain <= 115KB`），并将 `FakeBodyAdapter` 移出生产桶默认导出。本机门禁全部通过（`typecheck` / `build` / `check:api` / `check:plugin` / 快测 1,269 / 集成 9 / 离线仿真 102 / 离线基准 9/9 / 微基准 / 离线冒烟），**`v0.7.1` MC 1.20.1 局域网真服复测待执行**。
 
 - 构建与校验：`npm run typecheck`、`npm run build`、`npm run install:plugin`（全局加 `-- --global`）、`npm run gen:api`、`npm run check:api`、`npm run check:plugin`
 - 服务与诊断：`npm run daemon`、`npm run bridge`、`npm run metrics`、`npm run metrics -- -c <baseline.json>`

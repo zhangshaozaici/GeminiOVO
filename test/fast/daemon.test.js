@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac,randomBytes } from 'node:crypto';
 import { EventLog,RuntimeStateTracker,DaemonCore,PrivateHttpServer,ActionArbiter,MissionSupervisor } from '../../dist/daemon/index.js';
-import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
 import { AUTONOMY_TIERS } from '../../dist/body/autonomy-stack.js';
 import { createMutationRecord } from '../../dist/body/action-txn.js';
 import { API_VERSION,PROTOCOL_VERSION,LIMITS,SCRIPT_CAPABILITIES,ContractError,ERROR_CODES as E,classifyReceipt } from '../../dist/contracts/index.js';

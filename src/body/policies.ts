@@ -120,7 +120,7 @@ export function chooseMiningTool({block,items=[],held=null,requirePick=false,req
             (swap===choice.swap && item && choice.item && steady(item,choice.item)<0))))))))
       choice={item,timeMs,costMs,swap};
   }
-  return choice;
+  return choice ?? { item: null, timeMs: Infinity, costMs: Infinity, reason: 'pickaxe_tier' };
 }
 
 export function chooseFood(items: any,foods: any,{item,safeOnly=true}: Record<string, any>={}) {

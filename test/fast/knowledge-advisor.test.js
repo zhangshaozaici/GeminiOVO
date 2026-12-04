@@ -10,7 +10,7 @@ import {
 import { KnowledgeAdvisor, DEFAULT_ADVISORY_MAX_BYTES } from '../../dist/daemon/knowledge-advisor.js';
 import { MemoryStore, MAX_HABITS } from '../../dist/daemon/memory-store.js';
 import { DaemonCore } from '../../dist/daemon/daemon-core.js';
-import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
 import { PLAYBOOK_MODULES, createHelpers } from '../../dist/runner/playbooks/index.js';
 
 test('all 20 knowledge cards carry micro <= 85 chars and valid trigger metadata without underwater-ore rule', () => {

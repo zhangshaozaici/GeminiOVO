@@ -11,7 +11,7 @@ import { PassThrough } from 'node:stream';
 import { DaemonClient, StdioMcpBridge } from '../../dist/bridge/index.js';
 import { createAutoStarter, isDesktopCompactEnv, runBridgeCli } from '../../dist/bridge/cli.js';
 import { DaemonCore, PrivateHttpServer } from '../../dist/daemon/index.js';
-import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
 import {API_DOC_FILES,renderApiDocFiles} from '../../scripts/gen-api-docs.mjs';
 import { installPlugin } from '../../scripts/install-plugin.mjs';
 

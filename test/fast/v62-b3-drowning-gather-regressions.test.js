@@ -9,7 +9,7 @@ import { planBreathEscape } from '../../dist/body/reflex/breath-plan.js';
 import { isEyeSubmerged } from '../../dist/body/world/work-quote.js';
 import { vitalExitRunnerMethods } from '../../dist/body/reflex/vital-exit-runner.js';
 import { DaemonCore } from '../../dist/daemon/daemon-core.js';
-import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
 import { PLAYBOOK_MODULES, createHelpers } from '../../dist/runner/playbooks/index.js';
 import minecraftData from 'minecraft-data';
 

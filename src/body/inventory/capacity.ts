@@ -1,4 +1,4 @@
-import { ContractError, ERROR_CODES as E } from '../../contracts/index.js';
+import { BULK_JUNK_ITEMS, ContractError, ERROR_CODES as E } from '../../contracts/index.js';
 import { cell, pickupGap, withinPickupBox } from '../navigation/terrain.js';
 import { groundCorridor } from '../navigation/corridor.js';
 import { RISKY_FOODS } from '../survival/food-catalog.js';
@@ -459,21 +459,6 @@ const DISCARD_DIRS = [
   [-1, 1],
   [-1, -1],
 ];
-
-const BULK_JUNK_ITEMS = new Set([
-  'dirt',
-  'cobblestone',
-  'cobbled_deepslate',
-  'netherrack',
-  'gravel',
-  'andesite',
-  'diorite',
-  'granite',
-  'tuff',
-  'rotten_flesh',
-  'sand',
-  'deepslate',
-]);
 
 const PROTECTED_GEAR_SUFFIX = /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|shulker_box)$/;
 const PROTECTED_GEAR_ITEMS = new Set([

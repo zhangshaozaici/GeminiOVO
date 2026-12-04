@@ -6,7 +6,7 @@ import { Vec3 } from 'vec3';
 
 import { DaemonCore } from '../../dist/daemon/daemon-core.js';
 import { RuntimeStateTracker } from '../../dist/daemon/runtime-state-tracker.js';
-import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
 import { createMineflayerDriver } from '../../dist/body/mineflayer-driver.js';
 import { ERROR_CODES as E, EFFECT_CERTAINTY as FX, LIMITS } from '../../dist/contracts/index.js';
 

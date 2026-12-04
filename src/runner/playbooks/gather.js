@@ -15,9 +15,9 @@ const SURFACE_FLORA_BLOCKS = new Set([
   'dandelion', 'poppy', 'blue_orchid', 'allium', 'azure_bluet',
   'oxeye_daisy', 'cornflower', 'lily_of_the_valley', 'sweet_berry_bush',
 ]);
-const LIVING_CROPS = Object.freeze({ wheat: 7, carrots: 7, potatoes: 7, beetroots: 3, nether_wart: 3 });
-const CROP_SOURCES = Object.freeze({ carrot: 'carrots', potato: 'potatoes', beetroot: 'beetroots', beetroot_seeds: 'beetroots' });
-const CROP_RESULTS = Object.freeze({ carrots: ['carrot'], potatoes: ['potato'], beetroots: ['beetroot', 'beetroot_seeds'] });
+const livingCrops = () => globalThis.__SURVIVAL_CATALOGS.LIVING_CROP_MATURE_AGE;
+const cropSources = () => globalThis.__SURVIVAL_CATALOGS.CROP_HARVEST_SOURCES;
+const cropResults = () => globalThis.__SURVIVAL_CATALOGS.CROP_HARVEST_RESULTS;
 
 function isOreLikeBlockName(name) {
   return Boolean(typeof name === 'string' && (name.endsWith('_ore') || name === 'ancient_debris'));
@@ -59,7 +59,7 @@ function resolveTargetSpec(params, helpers = null) {
   for (const item of items) {
     if (explicitBlocks.length === 0) {
       const mapped = INGOT_BLOCK_FALLBACK[item]
-        ?? (Object.hasOwn(CROP_SOURCES, item) ? [CROP_SOURCES[item]] : null)
+        ?? (Object.hasOwn(cropSources(), item) ? [cropSources()[item]] : null)
         ?? (cat?.resolveBlockMatchNames ? cat.resolveBlockMatchNames(item) : [item]);
       for (const b of mapped) addBlock(b);
     }
@@ -69,7 +69,7 @@ function resolveTargetSpec(params, helpers = null) {
   if (items.length === 0) {
     for (const b of explicitBlocks) {
       if (!b.startsWith('#')) {
-        const mapped = CROP_RESULTS[b] ?? (cat?.resolveHarvestProducts ? cat.resolveHarvestProducts(b) : null);
+        const mapped = cropResults()[b] ?? (cat?.resolveHarvestProducts ? cat.resolveHarvestProducts(b) : null);
         if (Array.isArray(mapped) && mapped.length > 0) {
           for (const d of mapped) dropItems.add(d);
         } else {
@@ -374,11 +374,11 @@ export async function run(params = {}, ctx = {}) {
     });
   };
   const targetBlocks = Object.fromEntries(names.map((item) => [item,
-    CROP_SOURCES[item] ? [CROP_SOURCES[item]] : h.catalog.resolveBlockMatchNames(item)
+    cropSources()[item] ? [cropSources()[item]] : h.catalog.resolveBlockMatchNames(item)
       .filter((block) => h.catalog.resolveHarvestProducts(block).includes(item)),
   ]));
   const yields = (block, item) => explicitBlocks
-    ? (CROP_RESULTS[block] ?? h.catalog.resolveHarvestProducts(block)).includes(item)
+    ? (cropResults()[block] ?? h.catalog.resolveHarvestProducts(block)).includes(item)
     : targetBlocks[item].includes(block);
   const useful = (block, deficits) => !quotas ? spec.matchesBlock(block) :
     (!explicitBlocks || spec.matchesBlock(block)) && names.some((item) => deficits[item] > 0 && yields(block, item));
@@ -473,7 +473,7 @@ export async function run(params = {}, ctx = {}) {
         return { reason: 'hazard_or_unreachable_cell' };
       }
       if (row.block !== block) return { reason: 'block_changed' };
-      if (Object.hasOwn(LIVING_CROPS, block) && !(Number(row.properties?.age) >= LIVING_CROPS[block])) return { reason: 'crop_not_ripe' };
+      if (Object.hasOwn(livingCrops(), block) && !(Number(row.properties?.age) >= livingCrops()[block])) return { reason: 'crop_not_ripe' };
       const loaded = { inBounds: (x, y, z) => at(x, y, z)?.state === 'known', at: (x, y, z) => at(x, y, z)?.block };
       if (!h.isSafeToBreak(loaded, pos.x, pos.y, pos.z)) return { reason: 'hazard_or_unreachable_cell' };
     }

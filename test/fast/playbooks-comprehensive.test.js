@@ -7,7 +7,7 @@ import { classifyReceipt } from '../../dist/contracts/protocol.js';
 import { ScriptRunner } from '../../dist/runner/index.js';
 import { assertNoModuleImports, loadPlaybookRuntime } from '../../dist/runner/playbook-loader.js';
 import { PLAYBOOK_MODULES, createHelpers } from '../../dist/runner/playbooks/index.js';
-import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
 
 const p = (x, y, z) => ({ x, y, z });
 const posKey = (v) => `${v.x},${v.y},${v.z}`;

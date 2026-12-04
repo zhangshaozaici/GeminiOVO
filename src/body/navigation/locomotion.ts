@@ -8,7 +8,8 @@ import { corridorBounds, elevationCorridor, footprintCorridor, footprintSupports
 import { forecastBankApproach, forecastBankStep, forecastParkour, forecastRunUpHop, verifyParkour } from './parkour.js';
 import { planBreathEscape } from '../reflex/breath-plan.js';
 import { isEyeSubmerged, resolveRemainingAirMs } from '../world/work-quote.js';
-import { treadWaterSurface } from './water-locomotion.js';
+import { computeSwimControls, treadWaterSurface } from './water-locomotion.js';
+export { computeSwimControls };
 
 const require=createRequire(import.meta.url);
 const {PlayerState}=createRequire(require.resolve('mineflayer/package.json'))('prismarine-physics');
@@ -22,35 +23,6 @@ const between=(a: any,b: any)=>Math.atan2(Math.sin(a-b),Math.cos(a-b));
 const aimAt=(e: any)=>e.aim??center(e);
 const smooth=(a: any,b: any,c: any)=>Math.abs(between(angle(aimAt(a),aimAt(b)),angle(aimAt(b),aimAt(c))))<=.9;
 const withMedium=(pos: any,medium: any)=>Object.defineProperty(pos,'medium',{value:medium,enumerable:false,configurable:true});
-
-export function computeSwimControls(t: any,p: any,vel: any,aim: any,edge: any,startY: any,{width=.6,height=1.8,eyeHeight=1.62,onGround=false,isInWater=false,shallow=null,swimPump=false,d,horizontal=true,aquatic=true}: Record<string, any>={}) {
-  const supported=shallow!==null, descend=edge.motion==='swim_down'||edge.motion==='dive';
-  const wading=supported && Math.abs(edge.y-startY)<.09 && onGround===true;
-  const ceilingPad=Math.max(.251,Math.max(0,vel.y)*2.5+.14);
-  const ceilingClear=!t.obstacles(t.bodyBoxAt(offset(p,0,ceilingPad,0),width,height)).length;
-  const ceilingTight=aquatic && !supported && edge.motion==='swim_horiz' &&
-    t.obstacles(t.bodyBoxAt({x:p.x,y:edge.y+.25,z:p.z},width,height)).length>0;
-  const nextPump=ceilingTight ? (p.y<=edge.y-.55 ? true : (p.y>=edge.y || !ceilingClear ? false : swimPump)) : false;
-  const horizCeilingClear=!aquatic || edge.motion!=='swim_horiz' || supported ||
-    !t.obstacles(t.bodyBoxAt(offset(aim,0,Math.max(p.y,edge.y)-aim.y+ceilingPad,0),width,height)).length;
-  const rising=aquatic && !wading && ceilingClear && (
-    edge.motion==='swim_up' ? p.y<edge.y+(supported&&d<STOP_XZ?-.08:.18) :
-    edge.motion==='swim_horiz' && (ceilingTight
-      ? nextPump
-      : p.y<edge.y+(supported&&d<STOP_XZ?-.08:(horizCeilingClear?.18:-.06)) && (horizCeilingClear || p.y<edge.y-.06)));
-  const targetWaterY=shallow??edge.y;
-  const inWaterNow=Boolean(isInWater || t.at(p).isWaterVolume);
-  const sink=descend && inWaterNow && (!supported || p.y>targetWaterY+.05) && p.y>targetWaterY+.08 &&
-    (d<=.45 || !horizontal || p.y>targetWaterY+.35);
-  let leadX=aquatic?vel.x*2:0, leadZ=aquatic?vel.z*2:0;
-  if (aquatic) {
-    const lMag=Math.hypot(leadX,leadZ), maxLead=d*.5;
-    if (lMag>maxLead && lMag>0) { const s=maxLead/lMag; leadX*=s; leadZ*=s; }
-  }
-  const eyeY=p.y+eyeHeight;
-  const lookY=descend ? Math.min(eyeY,targetWaterY+eyeHeight*.5) : eyeY;
-  return { ceilingClear, swimPump: nextPump, rising, sink, leadX, leadZ, lookY, descend };
-}
 
 export function isStableWaterExit(t: any,entity: any,motion: any=null,opts: Record<string, any>={}) {
   const feet=entity?.position;

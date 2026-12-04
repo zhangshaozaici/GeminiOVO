@@ -18,15 +18,16 @@ import {
 } from '../contracts/index.js';
 import { buildStallFingerprint } from './mission-supervisor.js';
 import { bad, recordPlanWrite } from './receipt-projector.js';
+import type { DaemonHost } from './daemon-host.js';
 
 export const planRunnerMethods = {
-  _getPlan(this: any, id: string) {
+  _getPlan(this: DaemonHost, id: string) {
     const plan=this.plans.get(id);
     if (!plan) bad('Unknown plan_id.');
     return plan;
   },
 
-  _planStatus(this: any, plan: any) {
+  _planStatus(this: DaemonHost, plan: any) {
     const { budget }=plan;
     return structuredClone({
       plan_id:plan.id, plan_rev:plan.rev, job_id:plan.jobId, state:plan.state, effects:plan.effects,
@@ -41,7 +42,7 @@ export const planRunnerMethods = {
     });
   },
 
-  _planForCommand(this: any, { plan_id, expected_rev }: { plan_id: string; expected_rev: number }) {
+  _planForCommand(this: DaemonHost, { plan_id, expected_rev }: { plan_id: string; expected_rev: number }) {
     const plan=this._getPlan(plan_id);
     if (plan.rev!==expected_rev)
       throw new ContractError(E.REQUEST_CONFLICT,'Pipeline revision changed.',{ details:{ plan_rev:plan.rev } });
@@ -50,7 +51,7 @@ export const planRunnerMethods = {
     return plan;
   },
 
-  _revisePlan(this: any, command: any) {
+  _revisePlan(this: DaemonHost, command: any) {
     const plan=this._planForCommand(command);
     const cutIndex=plan.activeIndex!==null && plan.activeIndex!==undefined ? plan.activeIndex+1 : plan.next;
     const prefix=plan.steps.slice(0,cutIndex);
@@ -62,7 +63,7 @@ export const planRunnerMethods = {
     return { plan_id:plan.id,plan_rev:plan.rev,job_id:plan.jobId,state:plan.state };
   },
 
-  _appendPlan(this: any, command: any) {
+  _appendPlan(this: DaemonHost, command: any) {
     const plan=this._planForCommand(command);
     checkPipelineTail(plan.steps,command.steps);
     plan.steps=[...plan.steps,...command.steps];
@@ -70,7 +71,7 @@ export const planRunnerMethods = {
     return { plan_id:plan.id,plan_rev:plan.rev,job_id:plan.jobId,state:plan.state,total_steps:plan.steps.length };
   },
 
-  _resumePlan(this: any, command: any) {
+  _resumePlan(this: DaemonHost, command: any) {
     const plan=this._planForCommand(command);
     if (plan.state!==P.NEEDS_ATTENTION && plan.state!==P.OWNER_HOLD) bad('Pipeline is not paused.');
     if (plan.epoch!==this.epoch || plan.dimension!==this._safeBodyDimension())
@@ -81,7 +82,7 @@ export const planRunnerMethods = {
     return plan;
   },
 
-  _createPlanRecord(this: any, invocation: any, { queued = false }: { queued?: boolean } = {}) {
+  _createPlanRecord(this: DaemonHost, invocation: any, { queued = false }: { queued?: boolean } = {}) {
     let retired: any;
     if (this.plans.size>=LIMITS.SCRIPT_PIPELINE_MAX_PLANS) {
       retired=[...this.plans.values()].find(p=>p.state===P.COMPLETED || p.state===P.CANCELLED);
@@ -98,7 +99,7 @@ export const planRunnerMethods = {
     return { plan, retired };
   },
 
-  _startPlan(this: any, invocation: any, admission: any) {
+  _startPlan(this: DaemonHost, invocation: any, admission: any) {
     if (invocation.command.op==='resume')
       return this.startJob(invocation,{ ...admission, plan:this._resumePlan(invocation.command) });
     const { plan, retired }=this._createPlanRecord(invocation,{ queued:false });
@@ -108,14 +109,14 @@ export const planRunnerMethods = {
     return job;
   },
 
-  _planTime(this: any, plan: any): number {
+  _planTime(this: DaemonHost, plan: any): number {
     if (plan.deadlineMono==null) return plan.budget.wallMs;
     const left=plan.deadlineMono-performance.now();
     if (left<=0) throw new ContractError(E.TIMEOUT,'Pipeline wall-clock budget exhausted.',{ details:{ wholeCallNotSent:true } });
     return left;
   },
 
-  _chargePlan(this: any, plan: any, kind: string): void {
+  _chargePlan(this: DaemonHost, plan: any, kind: string): void {
     this._planTime(plan);
     const budget=plan.budget;
     const [used,limit]=kind==='write' ? ['usedWriteCalls','writeCalls'] : ['usedReadCalls','readCalls'];
@@ -124,7 +125,7 @@ export const planRunnerMethods = {
     budget[used]++;
   },
 
-  _observePlanFact(this: any, plan: any, expect: any) {
+  _observePlanFact(this: DaemonHost, plan: any, expect: any) {
     this._chargePlan(plan,'read');
     if (expect.item) {
       const inv=this.body.slotSnapshot();
@@ -151,7 +152,7 @@ export const planRunnerMethods = {
       ? { key:'anchor',value:pos,expect } : null;
   },
 
-  _observePlaybookAnchor(this: any, plan: any, playbook: string, ret: any) {
+  _observePlaybookAnchor(this: DaemonHost, plan: any, playbook: string, ret: any) {
     if (playbook==='survey' && ret?.kind==='site' && isValidPoint(ret.site?.anchor)) {
       return this._observePlanFact(plan,{ pos:ret.site.anchor });
     }
@@ -165,7 +166,7 @@ export const planRunnerMethods = {
     return null;
   },
 
-  _resolvePlanStep(this: any, plan: any, step: any) {
+  _resolvePlanStep(this: DaemonHost, plan: any, step: any) {
     const resolve=(id: string, key: string)=>{
       const fact=plan.outputs.get(id)?.fact;
       if (fact?.key!==key || !this._observePlanFact(plan,fact.expect))
@@ -183,7 +184,7 @@ export const planRunnerMethods = {
     return { mode:'code', code:binding+step.code, expect };
   },
 
-  async _runPlan(this: any, job: any, dispatch: any, getTactical: any, checkScope: () => void) {
+  async _runPlan(this: DaemonHost, job: any, dispatch: any, getTactical: any, checkScope: () => void) {
     const { plan,lease }=job;
     const { budget }=plan;
     const callsBefore=budget.usedReadCalls+budget.usedWriteCalls;
@@ -331,7 +332,7 @@ export const planRunnerMethods = {
     };
   },
 
-  _publishPlan(this: any, plan: any) {
+  _publishPlan(this: DaemonHost, plan: any) {
     const type=({ [P.COMPLETED]:'plan_finished', [P.NEEDS_ATTENTION]:'needs_attention',
       [P.OWNER_HOLD]:'owner_hold', [P.CANCELLED]:'plan_cancelled' } as Record<string, string>)[plan.state];
     this.events.append(type,{
@@ -341,7 +342,7 @@ export const planRunnerMethods = {
     });
   },
 
-  _cancelPlan(this: any, plan: any) {
+  _cancelPlan(this: DaemonHost, plan: any) {
     if (plan.state===P.COMPLETED || plan.state===P.CANCELLED) return;
     if (plan.state===P.QUEUED) {
       const idx=this.jobQueue.findIndex((e: any)=>e.job.plan===plan);

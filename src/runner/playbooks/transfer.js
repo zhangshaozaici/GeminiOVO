@@ -4,7 +4,7 @@ export const META = Object.freeze({
   description: 'Make inventory room safely, give items to visible players, and stash/fetch across multiple chests.',
 });
 
-const DISCARDABLE_BULK = new Set(['dirt', 'cobblestone', 'cobbled_deepslate', 'gravel', 'sand', 'netherrack', 'andesite', 'diorite', 'granite', 'tuff', 'deepslate']);
+const discardableBulk = () => globalThis.__SURVIVAL_CATALOGS.BULK_JUNK_ITEMS;
 const FOOD_INGREDIENTS = new Set(['wheat', 'beef', 'porkchop', 'mutton', 'chicken', 'rabbit', 'cod', 'salmon', 'tropical_fish', 'pufferfish', 'egg']);
 const OTHER_GEAR = new Set(['shield', 'bow', 'crossbow', 'trident', 'shears', 'flint_and_steel', 'fishing_rod', 'elytra', 'totem_of_undying', 'arrow', 'spectral_arrow']);
 const OTHER_VALUABLES = new Set(['ancient_debris', 'netherite_scrap', 'quartz', 'amethyst_shard', 'ender_pearl', 'ender_eye', 'blaze_rod', 'nether_star', 'heart_of_the_sea', 'nautilus_shell', 'enchanted_book']);
@@ -139,7 +139,7 @@ export async function run(params = {}, ctx = {}) {
     if (chestPos) {
       const { playerSlots } = await mc.observe({ what: 'window' });
       const items = (playerSlots ?? []).filter((s) => s.slot >= 9 && s.slot <= 44 && s.count > 0 &&
-        DISCARDABLE_BULK.has(s.name) && !keep.has(s.name)).slice(0, targetFree - initialFree)
+        discardableBulk().has(s.name) && !keep.has(s.name)).slice(0, targetFree - initialFree)
         .map((s) => ({ item: s.name, count: s.count }));
       if (!items.length) return finish('no_stashable_surplus');
       const stashed = await run({ mode: 'stash', chestPos, items, keepItems: [...keep], strictCount: true, silent: true }, ctx);
@@ -168,7 +168,7 @@ export async function run(params = {}, ctx = {}) {
       if (!sealItem) return null;
       const sealCnt = helpers.countItem(snap, sealItem);
       const hasOtherDiscardable = Object.entries(snap.inventory ?? {}).some(
-        ([name, cnt]) => cnt > 0 && name !== sealItem && DISCARDABLE_BULK.has(name) && !keep.has(name),
+        ([name, cnt]) => cnt > 0 && name !== sealItem && discardableBulk().has(name) && !keep.has(name),
       );
       if (!hasOtherDiscardable && sealCnt <= 1) return null;
       const fp = helpers.floorPos(snap.pos);
@@ -269,7 +269,7 @@ export async function run(params = {}, ctx = {}) {
     let reason, effects = 'confirmed';
     for (let i = 0; i < (params.maxDrops ?? Math.max(8, targetFree)); i++) {
       if (helpers.countFreeSlots(snap) >= targetFree || budget?.nearLimit?.(2, 4)) break;
-      const protectedItems = [...new Set([...keep, ...Object.keys(snap.inventory ?? {}).filter((item) => !DISCARDABLE_BULK.has(item))])];
+      const protectedItems = [...new Set([...keep, ...Object.keys(snap.inventory ?? {}).filter((item) => !discardableBulk().has(item))])];
       let receipt = await mc.drop({ auto: true, stepAway: true, keepItems: protectedItems, ...(avoidHeading && { avoidHeading }) });
       if (canTunnelSeal && ['no_step_away_exit', 'drop_bounced_back', 'step_away_failed'].includes(receipt?.reason)) {
         const sealed = await tryTunnelSealDrop(protectedItems);

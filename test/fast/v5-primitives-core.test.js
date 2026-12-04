@@ -7,7 +7,7 @@ import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, validateCapabi
 import { BlockWritePolicy } from '../../dist/policy/block-write-policy.js';
 import { cancelHeldUse } from '../../dist/body/protocol/input-763.js';
 import { createMineflayerDriver } from '../../dist/body/mineflayer-driver.js';
-import { FakeBodyAdapter } from '../../dist/body/body-port.js';
+import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
 import { MineflayerAdapter } from '../../dist/body/mineflayer-adapter.js';
 import { blockProperties } from '../../dist/body/navigation/terrain.js';
 import { inferCraftingResultSlot } from '../../dist/body/v5/window-executor.js';

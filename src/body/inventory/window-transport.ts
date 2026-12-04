@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { MineflayerDriverHost } from '../driver-types.js';
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
 import { deriveOperationContext } from '../action-txn.js';
 import { notSent, uncertain } from '../placement-verifier.js';
@@ -37,7 +38,7 @@ export function decodeSlotStack(bot: any,wire: any) {
 }
 
 export const windowTransportMethods = {
-  _recordOpenedContainerSnapshot(this: any, s: any, opened=s?.lastOpenedContainer, win=s?.bot?.currentWindow, active=this.ledger.current): any {
+  _recordOpenedContainerSnapshot(this: MineflayerDriverHost, s: any, opened=s?.lastOpenedContainer, win=s?.bot?.currentWindow, active=this.ledger.current): any {
     if (!opened || opened.epoch!==this.epoch) return null;
     if (!win || !active || active.window!==win || active.generation!==this.ledger.windowGeneration || !Array.isArray(active.containerSlots)) return null;
     if (opened.windowId!=null && active.id!==opened.windowId) return null;
@@ -67,7 +68,7 @@ export const windowTransportMethods = {
     }
     return rec;
   },
-  captureSlotPacket(this: any, s: any,bot: any,p: any,bulk: any,inventory: any,armor: any,crafting=false) {
+  captureSlotPacket(this: MineflayerDriverHost, s: any,bot: any,p: any,bulk: any,inventory: any,armor: any,crafting=false) {
     const owner=this.ledger.current, win=bot.currentWindow;
     const active=owner?.window===win && win!=null && owner.generation===this.ledger.windowGeneration ? owner : null;
     // Decode from the packet, never from the Mineflayer window prediction.
@@ -112,7 +113,7 @@ export const windowTransportMethods = {
       windowId:p.windowId,inventory,bulk,generation:this.ledger.windowGeneration});
   },
 
-  inventoryWindow(this: any, window: any,op: any) {
+  inventoryWindow(this: MineflayerDriverHost, window: any,op: any) {
     const {bot,epoch}=op, s=this.session, ledger=this.ledger, player=window===bot.inventory;
     const owner=player?null:ledger.current, generation=ledger.windowGeneration;
     const valid=()=>this.session===s && this.epoch===epoch && ledger.windowGeneration===generation && (player
@@ -122,11 +123,11 @@ export const windowTransportMethods = {
     return {window,valid,owner,player,top,op,s,generation,sent:false,
       slot:(i: any)=>player ? ledger.item(i)??null : i<top ? owner?.containerSlots?.[i]??null :
         i<top+storageCount ? ledger.item(STORAGE_SLOTS_START+i-top)??null : null,
-      cursor:()=>(player?s.playerCursor:owner?.cursor)??null,
+      cursor:()=>(player?s?.playerCursor:owner?.cursor)??null,
       initialized:()=>player?!ledger.inventoryStateStale:Boolean(owner?.containerSlots),
     };
   },
-  async withPinnedWindowClick(this: any, scope: any,fn: any) {
+  async withPinnedWindowClick(this: MineflayerDriverHost, scope: any,fn: any) {
     const s=scope.s ?? this.session, bot=scope.op?.bot ?? s?.bot;
     const pin={
       window:scope.window,
@@ -157,7 +158,7 @@ export const windowTransportMethods = {
       if (s && s.activeWindowClick===pin) s.activeWindowClick=prev;
     }
   },
-  async withDynamicWindowClick(this: any, { allowedType=null }: Record<string, any>={},op: any,fn: any) {
+  async withDynamicWindowClick(this: MineflayerDriverHost, { allowedType=null }: Record<string, any>={},op: any,fn: any) {
     const { bot }=op;
     if (bot.currentWindow) {
       if (allowedType && !allowedType.test(String(bot.currentWindow.type ?? ''))) {
@@ -166,7 +167,18 @@ export const windowTransportMethods = {
       return this.withPinnedWindowClick(this.inventoryWindow(bot.currentWindow,op),fn);
     }
     const s=this.session;
-    const pin={
+    const pin: {
+      window: any;
+      isPlayer: boolean;
+      windowId: any;
+      generation: number | null;
+      pendingOpen: boolean;
+      blocked: boolean;
+      closed: boolean;
+      clientClosed: boolean;
+      sent: boolean;
+      armResult?: any;
+    } = {
       window:null,
       isPlayer:false,
       windowId:null,
@@ -213,21 +225,21 @@ export const windowTransportMethods = {
       if (s && s.activeWindowClick===pin) s.activeWindowClick=prev;
     }
   },
-  inventoryWaitMs(this: any, op: any,maximum=1100) {
+  inventoryWaitMs(this: MineflayerDriverHost, op: any,maximum=1100) {
     return Math.max(0,Math.min(maximum,(op.deadlineMs??Infinity)-performance.now()));
   },
-  async inventoryEvidence(this: any, scope: any,check: any) {
+  async inventoryEvidence(this: MineflayerDriverHost, scope: any,check: any) {
     const {op,window,valid}=scope;
     if(valid() && check())return true;
     if(valid())await this.syncEvidence(window,op,this.inventoryWaitMs(op,700));
     return this.waitForCondition(op,()=>!valid() || check(),this.inventoryWaitMs(op,400),[[this,'inventoryReceipt'],
       [op.bot,'windowOpen'],[op.bot,'windowClose']]).then(()=>valid() && check());
   },
-  async inventoryReady(this: any, scope: any) {
+  async inventoryReady(this: MineflayerDriverHost, scope: any) {
     const ready=()=>scope.initialized() && (scope.cursor()??null)===null && !scope.window.selectedItem;
     return this.inventoryEvidence(scope,ready);
   },
-  async _pinAndSendWindowClick(this: any, scope: any,index: any,button: any,mode: any,onDispatch: any=null,onAccepted: any=null) {
+  async _pinAndSendWindowClick(this: MineflayerDriverHost, scope: any,index: any,button: any,mode: any,onDispatch: any=null,onAccepted: any=null) {
     const {op}=scope;
     op.guard();
     await this.withPinnedWindowClick(scope,async (pin: any)=>{
@@ -249,7 +261,7 @@ export const windowTransportMethods = {
     scope.sent=true;
     op.guard();
   },
-  async inventoryClick(this: any, scope: any,index: any,button: any,mode: any,after: any,cursor: any,onDispatch: any) {
+  async inventoryClick(this: MineflayerDriverHost, scope: any,index: any,button: any,mode: any,after: any,cursor: any,onDispatch: any=null) {
     const {op,window,s,valid}=scope;
     op.guard();
     if(!valid() || this.inventoryWaitMs(op)<=0) throw notSent(error(E.BODY_BUSY,'Inventory window changed before the click.'));
@@ -266,10 +278,10 @@ export const windowTransportMethods = {
       throw uncertain(null,'Inventory click did not receive the expected slot and cursor state.');
     if (mutation) op.mutationRecord?.confirmMutation?.(mutation);
   },
-  async _dispatchRawWindowClick(this: any, scope: any,index: any,button: any,mode: any,onAccepted: any) {
+  async _dispatchRawWindowClick(this: MineflayerDriverHost, scope: any,index: any,button: any,mode: any,onAccepted: any=null) {
     return this._pinAndSendWindowClick(scope,index,button,mode,null,onAccepted);
   },
-  async moveInventoryStack(this: any, scope: any,from: any,to: any,count: any,source: any,target: any) {
+  async moveInventoryStack(this: MineflayerDriverHost, scope: any,from: any,to: any,count: any,source: any,target: any) {
     const { op, window, valid } = scope;
     const { bot } = op;
     const resultSlot=inferCraftingResultSlot(window,scope.player);

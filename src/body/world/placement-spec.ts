@@ -1,4 +1,4 @@
-import { ContractError, ERROR_CODES as E } from '../../contracts/index.js';
+import { CROP_CATALOG, ContractError, ERROR_CODES as E } from '../../contracts/index.js';
 import { blockProperties, key, offset } from '../navigation/terrain.js';
 
 const HORIZONTAL_FACINGS = Object.freeze(['north', 'south', 'east', 'west']);
@@ -55,18 +55,15 @@ const UNPLACEABLE_WORLD_ONLY_BLOCKS = new Set([
   'powder_snow_cauldron', 'candle_cake',
 ]);
 
+const IRREGULAR_CROP_ENTRIES = Object.entries(CROP_CATALOG).filter(
+  ([block, spec]: [string, any]) => spec.seed && spec.seed !== block
+);
+
 const IRREGULAR_ITEM_TO_BLOCKS: Readonly<Record<string, string[]>> = Object.freeze({
   redstone: ['redstone_wire'],
   string: ['tripwire'],
   cocoa_beans: ['cocoa'],
-  wheat_seeds: ['wheat'],
-  carrot: ['carrots'],
-  potato: ['potatoes'],
-  beetroot_seeds: ['beetroots'],
-  melon_seeds: ['melon_stem'],
-  pumpkin_seeds: ['pumpkin_stem'],
-  torchflower_seeds: ['torchflower_crop'],
-  pitcher_pod: ['pitcher_crop'],
+  ...Object.fromEntries(IRREGULAR_CROP_ENTRIES.map(([block, spec]: [string, any]) => [spec.seed, [block]])),
   sweet_berries: ['sweet_berry_bush'],
   glow_berries: ['cave_vines'],
   bamboo: ['bamboo_sapling', 'bamboo'],
@@ -77,30 +74,20 @@ const BLOCK_TO_IRREGULAR_ITEM: Readonly<Record<string, string>> = Object.freeze(
   redstone_wire: 'redstone',
   tripwire: 'string',
   cocoa: 'cocoa_beans',
-  wheat: 'wheat_seeds',
-  carrots: 'carrot',
-  potatoes: 'potato',
-  beetroots: 'beetroot_seeds',
-  melon_stem: 'melon_seeds',
-  pumpkin_stem: 'pumpkin_seeds',
-  torchflower_crop: 'torchflower_seeds',
-  pitcher_crop: 'pitcher_pod',
+  ...Object.fromEntries(IRREGULAR_CROP_ENTRIES.map(([block, spec]: [string, any]) => [block, spec.seed])),
   sweet_berry_bush: 'sweet_berries',
   cave_vines: 'glow_berries',
   bamboo_sapling: 'bamboo',
   powder_snow: 'powder_snow_bucket',
 });
 
-const CROP_FAMILIES: Readonly<Record<string, Readonly<{ item: string; support: string }>>> = Object.freeze({
-  wheat: Object.freeze({ item: 'wheat_seeds', support: 'farmland' }),
-  carrots: Object.freeze({ item: 'carrot', support: 'farmland' }),
-  potatoes: Object.freeze({ item: 'potato', support: 'farmland' }),
-  beetroots: Object.freeze({ item: 'beetroot_seeds', support: 'farmland' }),
-  melon_stem: Object.freeze({ item: 'melon_seeds', support: 'farmland' }),
-  pumpkin_stem: Object.freeze({ item: 'pumpkin_seeds', support: 'farmland' }),
-  torchflower_crop: Object.freeze({ item: 'torchflower_seeds', support: 'farmland' }),
-  nether_wart: Object.freeze({ item: 'nether_wart', support: 'soul_sand' }),
-});
+const CROP_FAMILIES: Readonly<Record<string, Readonly<{ item: string; support: string }>>> = Object.freeze(
+  Object.fromEntries(
+    Object.entries(CROP_CATALOG)
+      .filter(([block, spec]: [string, any]) => block !== 'pitcher_crop' && (spec.support === 'farmland' || spec.support === 'soul_sand'))
+      .map(([block, spec]: [string, any]) => [block, Object.freeze({ item: spec.seed, support: spec.support })])
+  )
+);
 
 const SUPPORT_NORMAL_ALIGNED = new Set([
   'shulker_box', 'end_rod', 'lightning_rod', 'amethyst_cluster', 'large_amethyst_bud',

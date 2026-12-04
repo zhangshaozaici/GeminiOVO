@@ -12,33 +12,34 @@ import { BodyPort } from '../body/index.js';
 import { AUTONOMY_TIERS, FATAL_HAZARDS } from '../body/autonomy-stack.js';
 import { REVOKE_REASONS, withMutationEvidence } from './action-arbiter.js';
 import { bad, capabilities, classifyCapabilityOutcome, extractCapSubAction, navigationPhases } from './receipt-projector.js';
+import type { DaemonHost } from './daemon-host.js';
 
 export const reflexOrchestratorMethods = {
-  _autonomyStacks(this: any): any[] {
+  _autonomyStacks(this: DaemonHost): any[] {
     const seen=new Set<any>();
     for (const candidate of [this.reflex?.stack,this.body?.autonomy,this.body?.driver?.autonomy]) {
       if (candidate && typeof candidate==='object' && !seen.has(candidate)) seen.add(candidate);
     }
     return [...seen];
   },
-  _safeBodyPos(this: any) {
+  _safeBodyPos(this: DaemonHost) {
     try {
       const p=this.body?.snapshot?.()?.pos;
       return isValidPoint(p) ? { x:p.x, y:p.y, z:p.z } : null;
     } catch { return null; }
   },
-  _safeBodyDimension(this: any) {
+  _safeBodyDimension(this: DaemonHost) {
     try {
       const d=this.body?.dimension?.() ?? this.body?.snapshot?.()?.dimension;
       return typeof d==='string' && d.trim() ? d.trim() : null;
     } catch { return null; }
   },
-  _safeHandItem(this: any) {
+  _safeHandItem(this: DaemonHost) {
     try {
       return this.body?.snapshot?.()?.equipment?.hand ?? null;
     } catch { return null; }
   },
-  _rememberDiscardedDrops(this: any, ids: any, item?: any, count?: any) {
+  _rememberDiscardedDrops(this: DaemonHost, ids: any, item?: any, count?: any) {
     if (!Array.isArray(ids) || !ids.length) return;
     for (const rawId of ids) {
       if (rawId === undefined || rawId === null) continue;
@@ -48,24 +49,24 @@ export const reflexOrchestratorMethods = {
       }
     }
   },
-  _safeSectionRev(this: any) {
+  _safeSectionRev(this: DaemonHost) {
     try {
       const wq=typeof this.body?.worldQuery==='function' ? this.body.worldQuery() : this.body?.worldQuery;
       return Number.isFinite(wq?.sectionRev) ? wq.sectionRev : 0;
     } catch { return 0; }
   },
-  _hasCustomHazardProbe(this: any) {
+  _hasCustomHazardProbe(this: DaemonHost) {
     return typeof this.body?.hasActiveHazard==='function' && this.body.hasActiveHazard!==BodyPort.prototype.hasActiveHazard;
   },
-  _hasCustomResample(this: any) {
+  _hasCustomResample(this: DaemonHost) {
     return typeof this.body?.resampleReflex==='function' && this.body.resampleReflex!==BodyPort.prototype.resampleReflex;
   },
-  _syncDimension(this: any, dimension: any) {
+  _syncDimension(this: DaemonHost, dimension: any) {
     if (typeof dimension!=='string' || !dimension.trim()) return;
     const dim=dimension.trim();
     for (const stack of this._autonomyStacks()) stack._dimension=dim;
   },
-  _clearWorkAndReturnIntent(this: any, reason: any, { clearWork = true, notifyCommand = false }: { clearWork?: boolean; notifyCommand?: boolean } = {}) {
+  _clearWorkAndReturnIntent(this: DaemonHost, reason: any, { clearWork = true, notifyCommand = false }: { clearWork?: boolean; notifyCommand?: boolean } = {}) {
     const stacks=this._autonomyStacks();
     const wasInProgress=stacks.some((s: any)=>s._returnIntent?.inProgress===true);
     if (wasInProgress) this.metrics?.recordReturnEvent?.({ event:'cancelled', reason });
@@ -75,14 +76,14 @@ export const reflexOrchestratorMethods = {
       if (clearWork) stack.clearAnchor?.('work');
     }
   },
-  _clearAllAnchors(this: any) {
+  _clearAllAnchors(this: DaemonHost) {
     for (const stack of this._autonomyStacks()) {
       stack.clearReturnIntent?.();
       stack.clearAnchor?.('work');
       stack.clearAnchor?.('base');
     }
   },
-  _syncProfileAnchorsAndPolicy(this: any, profile: any) {
+  _syncProfileAnchorsAndPolicy(this: DaemonHost, profile: any) {
     const meta=this._getProfileMeta(profile);
     const base=meta?.baseAnchor ?? meta?.home;
     const dim=this._safeBodyDimension();
@@ -111,7 +112,7 @@ export const reflexOrchestratorMethods = {
       ...(meta?.keepItems!==undefined && { keepItems:[...meta.keepItems] }),
     });
   },
-  _setWorkAnchor(this: any, pos: any, { epoch = this.epoch, stopGeneration = this.stopLatch.stopGeneration, dimension = null }: { epoch?: number; stopGeneration?: number; dimension?: string | null } = {}) {
+  _setWorkAnchor(this: DaemonHost, pos: any, { epoch = this.epoch, stopGeneration = this.stopLatch.stopGeneration, dimension = null }: { epoch?: number; stopGeneration?: number; dimension?: string | null } = {}) {
     if (!isValidPoint(pos)) return;
     const dim=dimension ?? this._safeBodyDimension();
     const entry={
@@ -126,7 +127,7 @@ export const reflexOrchestratorMethods = {
       stack.setAnchor?.('work',entry);
     }
   },
-  _recordReflexOutcome(this: any, entry: any) {
+  _recordReflexOutcome(this: DaemonHost, entry: any) {
     const stack=this.reflex.stack;
     // The live adapter can supply receipt-local context, but writes to the same
     // bound stack. Never report to both sinks, especially for preemption.
@@ -140,7 +141,7 @@ export const reflexOrchestratorMethods = {
     if (report?.recorded && !entry.preempted) this.metrics.recordReflexOutcome(report);
     return report;
   },
-  _isHaltedEscapeAllowed(this: any, intent: any) {
+  _isHaltedEscapeAllowed(this: DaemonHost, intent: any) {
     if (intent.tier!==AUTONOMY_TIERS.VITAL_ESCAPE) return false;
     if (!FATAL_HAZARDS.has(intent.hazard)) return false;
     if (intent.hazardConfirmed===false || intent.hazardActive===false) return false;
@@ -155,7 +156,7 @@ export const reflexOrchestratorMethods = {
     if (intent.id==='mc.move') return intent.args?.route==='safe';
     return false;
   },
-  _parseReflexProposal(this: any, payload: any) {
+  _parseReflexProposal(this: DaemonHost, payload: any) {
     if (!payload || typeof payload!=='object') return null;
     const unwrapped=payload.proposal && typeof payload.proposal==='object' ? payload.proposal : payload;
     const epoch=payload.epoch ?? unwrapped.epoch;
@@ -165,7 +166,7 @@ export const reflexOrchestratorMethods = {
     if (stopGeneration===undefined || stopGeneration===null || stopGeneration!==this.stopLatch.stopGeneration) return null;
     if (sampleAt!==undefined && sampleAt!==null) {
       if (typeof sampleAt!=='number' || !Number.isFinite(sampleAt)) return null;
-      if (Number.isFinite(this.stopLatch.haltedAt) && sampleAt<this.stopLatch.haltedAt) return null;
+      if (this.stopLatch.haltedAt !== null && Number.isFinite(this.stopLatch.haltedAt) && sampleAt<this.stopLatch.haltedAt) return null;
     }
 
     const isTyped=payload.kind==='autonomy_proposal' || unwrapped.kind==='autonomy_proposal' ||
@@ -218,7 +219,7 @@ export const reflexOrchestratorMethods = {
     if (this.stopLatch.halted && !this._isHaltedEscapeAllowed(intent)) return null;
     return intent;
   },
-  _resolveVitalExit(this: any, intent: any) {
+  _resolveVitalExit(this: DaemonHost, intent: any) {
     if (!intent || intent.tier!==AUTONOMY_TIERS.VITAL_ESCAPE) return intent;
     const stack=this.reflex?.stack;
     if (!stack?.resolveVitalExit) return intent;
@@ -228,7 +229,7 @@ export const reflexOrchestratorMethods = {
       now:intent.sampleAt ?? Date.now(),
     });
   },
-  async _verifyVitalEscape(this: any, intent: any, { phase = 'post_handover', allowResample = true }: { phase?: string; allowResample?: boolean } = {}) {
+  async _verifyVitalEscape(this: DaemonHost, intent: any, { phase = 'post_handover', allowResample = true }: { phase?: string; allowResample?: boolean } = {}) {
     if (!intent || intent.tier!==AUTONOMY_TIERS.VITAL_ESCAPE) return intent;
     let current=intent;
     if (allowResample && this._hasCustomResample()) {
@@ -255,7 +256,7 @@ export const reflexOrchestratorMethods = {
     }
     return current;
   },
-  async _resampleThreatResponse(this: any, intent: any) {
+  async _resampleThreatResponse(this: DaemonHost, intent: any) {
     if (typeof this.body?.resampleReflex==='function') {
       const fresh=await this.body.resampleReflex(intent,{
         epoch:this.epoch,
@@ -280,7 +281,7 @@ export const reflexOrchestratorMethods = {
     }
     return intent;
   },
-  _enqueueReflex(this: any, intent: any, payload: any) {
+  _enqueueReflex(this: DaemonHost, intent: any, payload: any) {
     const cur=this._queuedReflex;
     if (
       !cur ||
@@ -290,7 +291,7 @@ export const reflexOrchestratorMethods = {
       this._queuedReflex={ intent,payload };
     }
   },
-  _resumePausedLeaseIfIdle(this: any) {
+  _resumePausedLeaseIfIdle(this: DaemonHost) {
     if (
       this.arbiter.pausedLease &&
       !this._reflexTransition &&
@@ -302,7 +303,7 @@ export const reflexOrchestratorMethods = {
     }
   },
   // Trusted adapter intents contain capability IDs and JSON, never arbitrary callbacks.
-  async runReflex(this: any, payload: any = {}) {
+  async runReflex(this: DaemonHost, payload: any = {}) {
     let intent=this._parseReflexProposal(payload);
     if (!intent) return;
     if(intent.silent && (this.active || this._reflexTransition || this.arbiter.lease || this.arbiter.revoking))return;
@@ -363,7 +364,7 @@ export const reflexOrchestratorMethods = {
     const initialTier=intent.tier;
     const hadWait=Boolean(lease || this.arbiter.revoking);
     const isPauseCandidate=
-      Boolean(lease) &&
+      lease!=null &&
       lease.tier===AUTONOMY_TIERS.COGNITIVE_TASK &&
       this.active?.lease===lease &&
       intent.tier>AUTONOMY_TIERS.VITAL_ESCAPE &&
@@ -442,7 +443,7 @@ export const reflexOrchestratorMethods = {
           this.arbiter.dirty ||
           this.arbiter.lease ||
           this.arbiter.revoking ||
-          (Number.isFinite(this.stopLatch.haltedAt) && Number.isFinite(intent.sampleAt) && intent.sampleAt<this.stopLatch.haltedAt) ||
+          (this.stopLatch.haltedAt !== null && Number.isFinite(this.stopLatch.haltedAt) && Number.isFinite(intent.sampleAt) && intent.sampleAt<this.stopLatch.haltedAt) ||
           (this.stopLatch.halted && !this._isHaltedEscapeAllowed(intent))) {
         return;
       }

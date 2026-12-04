@@ -5,6 +5,7 @@ export * from './capabilities.js';
 export * from './playbooks.js';
 export * from './secret-store.js';
 export * from './item-catalog.js';
+export * from './survival-catalogs.js';
 export * from './item-nlp.js';
 export * from './log-hygiene.js';
 export * from './seed-knowledge.js';
