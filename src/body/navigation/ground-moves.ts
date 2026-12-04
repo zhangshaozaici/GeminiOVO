@@ -16,18 +16,22 @@ import type { NavigationMovementsHost } from './movements-host.js';
 
 export function* groundCandidates(host: NavigationMovementsHost, from: any) {
   const { terrain: t, spec, graph } = host.stateFor(from);
-    const water = t.at(from).isWaterVolume;
-    const fromIce = t.at({ x: from.x, y: Math.floor(from.y - 0.01), z: from.z }).isIce;
+    const hasAtXYZ = typeof t.atXYZ === 'function';
+    const atXYZ = hasAtXYZ
+      ? (x: number, y: number, z: number) => t.atXYZ(x, y, z)
+      : (x: number, y: number, z: number) => t.at({ x, y, z });
+    const water = atXYZ(from.x, from.y, from.z).isWaterVolume;
+    const fromIce = atXYZ(from.x, Math.floor(from.y - 0.01), from.z).isIce;
     const intFromY = Number.isInteger(from.y);
     const fastCardinalHits = (to: any, dy: any) => {
       if (!intFromY || !Number.isInteger(to.y) || dy < -1 || dy > 1) return null;
       const fx = from.x, fy = from.y, fz = from.z, tx = to.x, ty = to.y, tz = to.z;
-      const belowF = t.at({ x: fx, y: fy - 1, z: fz }), belowT = t.at({ x: tx, y: ty - 1, z: tz });
+      const belowF = atXYZ(fx, fy - 1, fz), belowT = atXYZ(tx, ty - 1, tz);
       if (!belowF.loaded || belowF.fenced || belowF.isHazard || belowF.maxY > 1 ||
           !belowT.loaded || belowT.fenced || belowT.isHazard || belowT.maxY > 1) return null;
       const hits = new Map();
-      const visit = (cx: any, cy: any, cz: any) => {
-        const b = t.at({ x: cx, y: cy, z: cz });
+      const visit = (cx: number, cy: number, cz: number) => {
+        const b = atXYZ(cx, cy, cz);
         if (!b.loaded || b.fenced || b.isHazard || b.isWoodenDoorLike || (b.shapes.length && !b.isFullBlock)) return false;
         if (b.isFullBlock) hits.set(cx + ',' + cy + ',' + cz, { pos: { x: cx, y: cy, z: cz }, b });
         return true;
@@ -36,21 +40,22 @@ export function* groundCandidates(host: NavigationMovementsHost, from: any) {
       for (let y = ty; y <= (dy < 0 ? ty + 2 : ty + 1); y++) if (!visit(tx, y, tz)) return null;
       return hits;
     };
+    const fromFloorX = Math.floor(from.x), fromFloorY = Math.floor(from.y), fromFloorZ = Math.floor(from.z);
     for (const [dx, dz] of directions) {
-      const base = cell(offset(from, dx, 0, dz));
+      const bx = fromFloorX + dx, by = fromFloorY, bz = fromFloorZ + dz;
       const lowest = from.y - Math.max(spec.maxDropDown, spec.allowWater ? spec.waterDrop : 0);
-      const fyFloor = Math.floor(from.y), minEditFloorY = fyFloor - 2;
+      const fyFloor = fromFloorY, minEditFloorY = fyFloor - 2;
       let blockedBelow = false;
       for (let ly = Math.floor(from.y + 1.25), endY = Math.floor(lowest - 1); ly >= endY; ly--) {
         if (blockedBelow && ly < minEditFloorY) break;
-        const { pos: p, block: b, ground: to } = graph.layer(base.x, ly, base.z);
+        const { pos: p, block: b, ground: to } = graph.layer(bx, ly, bz);
         if (ly <= fyFloor && b.loaded && !b.isWaterVolume && b.isFullBlock && b.maxY >= 1) blockedBelow = true;
-        if (!b.loaded) { if (p.y === base.y) host.denied('unloaded', p, from); yield null; continue; }
-        if (b.fenced) { if (p.y === base.y) host.denied('write_fence', p); yield null; continue; }
+        if (!b.loaded) { if (p.y === by) host.denied('unloaded', p, from); continue; }
+        if (b.fenced) { if (p.y === by) host.denied('write_fence', p); continue; }
         if (spec.allowWater && b.isWaterVolume) {
-          const stepUpWater = p.y === Math.floor(from.y) + 1 && (water || t.at(offset(p, 0, -1, 0)).isSolidFloor);
+          const stepUpWater = p.y === fyFloor + 1 && (water || atXYZ(p.x, p.y - 1, p.z).isSolidFloor);
           if ((p.y <= from.y || stepUpWater) && p.y >= lowest &&
-              (p.y === base.y || stepUpWater || water || !t.at(offset(p, 0, 1, 0)).isWaterVolume)) {
+              (p.y === by || stepUpWater || water || !atXYZ(p.x, p.y + 1, p.z).isWaterVolume)) {
             const deep = from.y - p.y > SAFE_WATER_DEPTH && !water;
             const landing = deep ? naturalWaterLanding(t, from, p, {
               waterDrop: spec.waterDrop,
@@ -68,20 +73,23 @@ export function* groundCandidates(host: NavigationMovementsHost, from: any) {
             }
           }
         }
-        if (!to || to.y - from.y > 1.25 || from.y - to.y > spec.maxDropDown || t.at(to).isWater) { yield null; continue; }
+        if (!to || to.y - from.y > 1.25 || from.y - to.y > spec.maxDropDown || atXYZ(to.x, to.y, to.z).isWater) { continue; }
         const dy = to.y - from.y, motion = groundMotion(dy);
         if ((motion === 'jump' || motion === 'drop') && b.name === 'farmland') {
-          yield null; continue;
+          continue;
         }
-        if (dy < -1 && !water && ((Number.isInteger(to.y) && (t.at(to).isFullBlock || t.at({ x: to.x, y: to.y + 1, z: to.z }).isFullBlock)) ||
-            !t.hasBodyClearance(to))) { yield null; continue; }
+        if (dy < -1 && !water && ((Number.isInteger(to.y) && (atXYZ(to.x, to.y, to.z).isFullBlock || atXYZ(to.x, to.y + 1, to.z).isFullBlock)) ||
+            !t.hasBodyClearance(to))) { continue; }
         let hits = fastCardinalHits(to, dy), boxes = null;
         if (!hits) {
           boxes = t.transitionBoxes(from, to); hits = new Map();
           for (const box of boxes) for (const h of t.obstacles(box)) hits.set(key(h.pos), h);
           for (let y = Math.floor(to.y); y < to.y + 1.8; y++) {
-            const pos = { x: to.x, y, z: to.z }, v = t.at(pos);
-            if (v.shapes.length && !v.isFullBlock && v.name?.endsWith('_door') && !v.properties.open) hits.set(key(pos), { pos, b: v });
+            const v = atXYZ(to.x, y, to.z);
+            if (v.shapes.length && !v.isFullBlock && v.name?.endsWith('_door') && !v.properties.open) {
+              const pos = { x: to.x, y, z: to.z };
+              hits.set(to.x + ',' + y + ',' + to.z, { pos, b: v });
+            }
           }
           if (hits.size) {
             let hasUnloaded = false, hasFenced = false, hasLoadedWall = false;
@@ -97,15 +105,14 @@ export function* groundCandidates(host: NavigationMovementsHost, from: any) {
         } else if (hits.size && spec.mode === 'safe') {
           host.denied('no_path', to);
         }
-        if (motion === 'drop' && !water && !hits.size && !host.dryDrop(t, from, to)) { yield null; continue; }
+        if (motion === 'drop' && !water && !hits.size && !host.dryDrop(t, from, to)) { continue; }
         let witness;
         if (motion === 'jump' && !water && from.medium === 'ground' && !hits.size) {
           witness = host.jumpWitness(t, from, to);
-          if (!witness) { yield null; continue; }
+          if (!witness) { continue; }
         }
         const ice = to.ice || fromIce;
         const cruise = host.sprintAvailable && from.medium === 'ground' && !water && !hits.size;
-        if (!hits.size && !boxes) boxes = t.transitionBoxes(from, to);
         yield { to: { ...to, ice }, motion, ms: witness?.ms ?? groundTime(from, to, motion, ice, cruise), boxes, hits, stairJump: witness };
       }
     }
@@ -121,18 +128,17 @@ export function* terrainEdges(host: NavigationMovementsHost, from: any, t: any, 
   const fyFloor = Math.floor(from.y);
   const openCols = new Set();
   for (const c of host.groundCandidates(from)) {
-    if (!c) yield null;
-    else if (c.hits?.size) {
+    if (!c) continue;
+    if (c.hits?.size) {
       if (allowEdit && c.to.y - from.y >= -1) {
         if (blockedOut) blockedOut.push(c);
         else yield host.clearanceEdit(from, c);
       } else {
         if (!allowEdit && [...c.hits.values()].every((h: any) => h.b.loaded && !h.b.fenced)) host.denied('no_path', c.to);
-        yield null;
       }
     } else {
       if (c.to.medium === 'ground' && Math.floor(c.to.y) === fyFloor) openCols.add(c.to.x + ',' + c.to.z);
-      yield host.edge(from, c.to, c.motion, c.motion, c.ms, { boxes: c.boxes, stairJump: c.stairJump, waterLanding: c.waterLanding });
+      yield host.edge(from, c.to, c.motion, c.motion, c.ms, { boxes: c.boxes, lazyBoxes: !c.boxes, stairJump: c.stairJump, waterLanding: c.waterLanding });
     }
   }
   if (blockedOut && openCols.size) {
@@ -147,44 +153,75 @@ export function* terrainEdges(host: NavigationMovementsHost, from: any, t: any, 
       }
     }
   }
+  const hasAtXYZ = typeof t.atXYZ === 'function';
+  const hasSurfaceXYZ = typeof t.surfaceAtXYZ === 'function';
+  const fxFloor = Math.floor(from.x), fzFloor = Math.floor(from.z);
   for (const [dx, dz] of diagonals) {
-    const to = { ...offset(from, dx, 0, dz), medium: 'ground' };
-    const clear = !water && t.surfaceAt(to) === to.y && t.surfaceAt(offset(from, dx, 0, 0)) === from.y &&
-      t.surfaceAt(offset(from, 0, 0, dz)) === from.y && groundCorridor(t, stanceCenter(from), stanceCenter(to));
-    if (clear) yield host.edge(from, to, 'walk', 'walk', groundTime(from, to, 'walk', false, host.sprintAvailable), { primitive: 'diagonal' });
-    else yield null;
+    const tx = from.x + dx, tz = from.z + dz;
+    const txf = Math.floor(tx), tzf = Math.floor(tz);
+    const clear = !water &&
+      (hasSurfaceXYZ ? t.surfaceAtXYZ(txf, fyFloor, tzf) : t.surfaceAt({ x: tx, y: from.y, z: tz })) === from.y &&
+      (hasSurfaceXYZ ? t.surfaceAtXYZ(Math.floor(from.x + dx), fyFloor, fzFloor) : t.surfaceAt(offset(from, dx, 0, 0))) === from.y &&
+      (hasSurfaceXYZ ? t.surfaceAtXYZ(fxFloor, fyFloor, Math.floor(from.z + dz)) : t.surfaceAt(offset(from, 0, 0, dz))) === from.y &&
+      groundCorridor(t, stanceCenter(from), { x: tx + 0.5, y: from.y, z: tz + 0.5 });
+    if (clear) {
+      const to = { x: tx, y: from.y, z: tz, medium: 'ground' };
+      yield host.edge(from, to, 'walk', 'walk', groundTime(from, to, 'walk', false, host.sprintAvailable), { primitive: 'diagonal' });
+    }
     if (water || from.medium !== 'ground') continue;
-    const high = offset(to, 0, 1, 0), y = t.surfaceAt(high);
+    const y = hasSurfaceXYZ ? t.surfaceAtXYZ(txf, fyFloor + 1, tzf) : t.surfaceAt({ x: tx, y: from.y + 1, z: tz });
     if (y === null || y - from.y <= 0.6 || y - from.y > 1.25) continue;
-    const elevated = { ...high, y };
-    if (t.at({ x: elevated.x, y: Math.floor(elevated.y - 1e-6), z: elevated.z }).name === 'farmland') continue;
+    const elevated = { x: tx, y, z: tz };
+    const supBlock = hasAtXYZ ? t.atXYZ(elevated.x, Math.floor(elevated.y - 1e-6), elevated.z) : t.at({ x: elevated.x, y: Math.floor(elevated.y - 1e-6), z: elevated.z });
+    if (supBlock.name === 'farmland') continue;
     const witness = host.jumpWitness(t, from, elevated);
     yield witness && host.edge(from, elevated, 'jump', 'jump', witness.ms, { stairJump: witness });
   }
+  const fromBlock = hasAtXYZ ? t.atXYZ(from.x, from.y, from.z) : t.at(from);
   for (const dy of [-1, 1]) {
-    const to = offset(cell(from), 0, dy, 0), b = t.at(to);
-    if (!b.loaded || !t.hasBodyClearance(to, to.y)) continue;
+    const ty = fyFloor + dy;
+    const b = hasAtXYZ ? t.atXYZ(fxFloor, ty, fzFloor) : t.at({ x: fxFloor, y: ty, z: fzFloor });
+    if (!b.loaded) continue;
+    const clearBody = typeof t.hasBodyClearanceXYZ === 'function' ? t.hasBodyClearanceXYZ(fxFloor, ty, fzFloor, ty) : t.hasBodyClearance({ x: fxFloor, y: ty, z: fzFloor }, ty);
+    if (!clearBody) continue;
     const motion = water && host.spec.allowWater && b.isWaterVolume ? (dy > 0 ? 'swim_up' : 'swim_down') :
-      t.at(from).isClimbable && (b.isClimbable || (dy < 0 && t.surfaceAt(to) === to.y)) ? 'climb' : null;
-    if (motion) yield host.edge(from, { ...to, medium: motion === 'climb' ? 'climb' : 'water' }, motion, motion, 340);
+      fromBlock.isClimbable && (b.isClimbable || (dy < 0 && (hasSurfaceXYZ ? t.surfaceAtXYZ(fxFloor, ty, fzFloor) : t.surfaceAt({ x: fxFloor, y: ty, z: fzFloor })) === ty)) ? 'climb' : null;
+    if (motion) yield host.edge(from, { x: fxFloor, y: ty, z: fzFloor, medium: motion === 'climb' ? 'climb' : 'water' }, motion, motion, 340);
   }
 }
 
-export function* parkourEdges(host: NavigationMovementsHost, from: any, t: any) {
+export function* parkourEdges(host: NavigationMovementsHost, from: any, t: any, { naturalYielded = null }: { naturalYielded?: number | null } = {}) {
   const fy = Math.floor(from.y), checkLow = from.y - fy <= 0.5;
-  if (t.at({ x: from.x, y: fy + 2, z: from.z }).shapes.length > 0 || t.at({ x: from.x, y: fy + 3, z: from.z }).shapes.length > 0) {
-    let hasRunway = false;
-    for (const [dx, dz] of directions) {
-      if (t.at({ x: from.x + dx, y: fy + 1, z: from.z + dz }).isFullBlock) continue;
-      if (checkLow && t.at({ x: from.x + dx, y: fy, z: from.z + dz }).isFullBlock) continue;
-      const y = t.surfaceAt({ x: from.x + dx, y: from.y, z: from.z + dz });
-      if (y !== null && Math.abs(y - from.y) <= 0.25) { hasRunway = true; break; }
+  const hasAtXYZ = typeof t.atXYZ === 'function';
+  const hasSurfaceXYZ = typeof t.surfaceAtXYZ === 'function';
+  const target = host.goal?.point ?? host.goal?.targets?.[0] ?? null;
+  const nearTarget = target ? Math.hypot(target.x - from.x, target.y - from.y, target.z - from.z) <= 6 : false;
+  const blockedDirections: Array<[number, number]> = [];
+  for (const [dx, dz] of directions) {
+    const nx = from.x + dx, nz = from.z + dz;
+    const b1 = hasAtXYZ ? t.atXYZ(nx, fy + 1, nz) : t.at({ x: nx, y: fy + 1, z: nz });
+    const b0 = hasAtXYZ ? t.atXYZ(nx, fy, nz) : t.at({ x: nx, y: fy, z: nz });
+    const blocked = b1.isFullBlock || (checkLow && b0.isFullBlock);
+    const y = blocked ? null : (hasSurfaceXYZ ? t.surfaceAtXYZ(Math.floor(nx), fy, Math.floor(nz)) : t.surfaceAt({ x: nx, y: from.y, z: nz }));
+    if (y === null || Math.abs(y - from.y) > 0.25) {
+      blockedDirections.push([dx, dz]);
     }
+  }
+  if (naturalYielded !== 0 && blockedDirections.length === 0 && !nearTarget) return;
+  if (blockedDirections.length > 0 && target && (naturalYielded ?? 0) > 1 && !nearTarget) {
+    const tdx = target.x - from.x, tdz = target.z - from.z;
+    if (!blockedDirections.some(([dx, dz]) => tdx * dx + tdz * dz >= 0)) return;
+  }
+  const head2 = hasAtXYZ ? t.atXYZ(from.x, fy + 2, from.z) : t.at({ x: from.x, y: fy + 2, z: from.z });
+  const head3 = hasAtXYZ ? t.atXYZ(from.x, fy + 3, from.z) : t.at({ x: from.x, y: fy + 3, z: from.z });
+  if (head2.shapes.length > 0 || head3.shapes.length > 0) {
+    let hasRunway = blockedDirections.length < directions.length;
     if (!hasRunway) {
       for (const [dx, dz] of diagonals) {
-        if (t.at({ x: from.x + dx, y: fy + 1, z: from.z + dz }).isFullBlock) continue;
-        if (checkLow && t.at({ x: from.x + dx, y: fy, z: from.z + dz }).isFullBlock) continue;
-        const y = t.surfaceAt({ x: from.x + dx, y: from.y, z: from.z + dz });
+        const nx = from.x + dx, nz = from.z + dz;
+        if ((hasAtXYZ ? t.atXYZ(nx, fy + 1, nz) : t.at({ x: nx, y: fy + 1, z: nz })).isFullBlock) continue;
+        if (checkLow && (hasAtXYZ ? t.atXYZ(nx, fy, nz) : t.at({ x: nx, y: fy, z: nz })).isFullBlock) continue;
+        const y = hasSurfaceXYZ ? t.surfaceAtXYZ(Math.floor(nx), fy, Math.floor(nz)) : t.surfaceAt({ x: nx, y: from.y, z: nz });
         if (y !== null && Math.abs(y - from.y) <= 0.25) { hasRunway = true; break; }
       }
     }

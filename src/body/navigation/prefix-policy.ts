@@ -187,74 +187,137 @@ export function evaluatePrefixSegment(
   };
 }
 
+interface FrontierNode {
+  key: unknown;
+  h: number;
+  g: number;
+  order: number;
+  prefixable?: boolean;
+  unwritten?: boolean;
+  parent?: FrontierNode | null;
+}
+
 /**
  * Incremental bounded Top-K frontier tracker eliminating per-slice full-heap scans.
- * Maintains the lowest-h open prefixable nodes in O(K) per insert.
+ * Maintains separate bounded sorted arrays for dry vs edit prefixable nodes in O(K) per insert.
  */
+const compareFrontierNodes = (a: FrontierNode, b: FrontierNode) => a.h - b.h || a.g - b.g || a.order - b.order;
+const isDryFrontierNode = (node: FrontierNode | null) => Boolean(node?.parent?.unwritten ?? node?.unwritten);
+
+function insertSortedBounded(
+  items: FrontierNode[],
+  keys: Set<unknown>,
+  allKeys: Set<unknown>,
+  node: FrontierNode,
+  capacity: number
+) {
+  const n = items.length;
+  if (n >= capacity) {
+    const worst = items[n - 1];
+    if (node.h > worst.h || (node.h === worst.h && node.g >= worst.g)) {
+      return;
+    }
+  }
+  let idx = n;
+  while (idx > 0) {
+    const prev = items[idx - 1];
+    if (node.h < prev.h || (node.h === prev.h && (node.g < prev.g || (node.g === prev.g && node.order < prev.order)))) {
+      idx--;
+    } else {
+      break;
+    }
+  }
+  items.splice(idx, 0, node);
+  keys.add(node.key);
+  allKeys.add(node.key);
+  if (items.length > capacity) {
+    const dropped = items.pop()!;
+    keys.delete(dropped.key);
+    allKeys.delete(dropped.key);
+  }
+}
+
+function pruneBucket(items: FrontierNode[], keys: Set<unknown>, allKeys: Set<unknown>, isValid: (n: FrontierNode) => boolean) {
+  for (let i = 0; i < items.length;) {
+    const node = items[i];
+    if (!isValid(node)) {
+      keys.delete(node.key);
+      allKeys.delete(node.key);
+      items.splice(i, 1);
+    } else {
+      i++;
+    }
+  }
+}
+
+function mergeSortedBuckets(a: FrontierNode[], b: FrontierNode[]) {
+  if (!a.length) return b.slice();
+  if (!b.length) return a.slice();
+  const out = new Array<FrontierNode>(a.length + b.length);
+  let i = 0, j = 0, k = 0;
+  while (i < a.length && j < b.length) {
+    out[k++] = compareFrontierNodes(a[i], b[j]) <= 0 ? a[i++] : b[j++];
+  }
+  while (i < a.length) out[k++] = a[i++];
+  while (j < b.length) out[k++] = b[j++];
+  return out;
+}
+
 export class BoundedFrontierTracker {
   capacity: number;
-  items: any[];
-  keys: Set<any>;
+  dryItems: FrontierNode[];
+  dryKeys: Set<unknown>;
+  editItems: FrontierNode[];
+  editKeys: Set<unknown>;
+  keys: Set<unknown>;
 
-  constructor(capacity = 24) {
+  constructor(capacity = 16) {
     this.capacity = Math.max(4, capacity);
-    this.items = [];
+    this.dryItems = [];
+    this.dryKeys = new Set();
+    this.editItems = [];
+    this.editKeys = new Set();
     this.keys = new Set();
   }
 
-  offer(node: any) {
+  get items(): FrontierNode[] {
+    return mergeSortedBuckets(this.dryItems, this.editItems);
+  }
+
+  offer(node: FrontierNode) {
     if (!node || !node.prefixable || !node.parent) return;
     if (this.keys.has(node.key)) this.remove(node.key);
-    const n = this.items.length;
-    if (n >= this.capacity) {
-      const worst = this.items[n - 1];
-      if (
-        node.h > worst.h ||
-        (node.h === worst.h && node.g >= worst.g)
-      ) {
-        return;
-      }
-    }
-    // Insertion sort into tiny Top-K array (K <= 24)
-    let idx = n;
-    while (idx > 0) {
-      const prev = this.items[idx - 1];
-      if (node.h < prev.h || (node.h === prev.h && (node.g < prev.g || (node.g === prev.g && node.order < prev.order)))) {
-        idx--;
-      } else {
-        break;
-      }
-    }
-    this.items.splice(idx, 0, node);
-    this.keys.add(node.key);
-    if (this.items.length > this.capacity) {
-      const dropped = this.items.pop();
-      this.keys.delete(dropped.key);
+    if (isDryFrontierNode(node)) {
+      insertSortedBounded(this.dryItems, this.dryKeys, this.keys, node, this.capacity);
+    } else {
+      insertSortedBounded(this.editItems, this.editKeys, this.keys, node, this.capacity);
     }
   }
 
-  remove(key: any) {
+  remove(key: unknown) {
     if (!this.keys.has(key)) return;
     this.keys.delete(key);
-    const idx = this.items.findIndex((n) => n.key === key);
-    if (idx >= 0) this.items.splice(idx, 1);
+    if (this.dryKeys.delete(key)) {
+      const idx = this.dryItems.findIndex((n) => n.key === key);
+      if (idx >= 0) this.dryItems.splice(idx, 1);
+    } else if (this.editKeys.delete(key)) {
+      const idx = this.editItems.findIndex((n) => n.key === key);
+      if (idx >= 0) this.editItems.splice(idx, 1);
+    }
   }
 
-  candidates(isValid: (n: any) => boolean, activeNode: any = null): any[] {
-    const out: any[] = [];
-    for (let i = 0; i < this.items.length;) {
-      const node = this.items[i];
-      if (!isValid(node)) {
-        this.keys.delete(node.key);
-        this.items.splice(i, 1);
-      } else {
-        out.push(node);
-        i++;
-      }
-    }
-    if (activeNode && isValid(activeNode) && !this.keys.has(activeNode.key)) {
+  candidates(isValid: (n: FrontierNode) => boolean, activeNode: FrontierNode | null = null, { dryOnly = false } = {}): FrontierNode[] {
+    pruneBucket(this.dryItems, this.dryKeys, this.keys, isValid);
+    if (!dryOnly) pruneBucket(this.editItems, this.editKeys, this.keys, isValid);
+    const out = dryOnly ? this.dryItems.slice() : mergeSortedBuckets(this.dryItems, this.editItems);
+    if (
+      activeNode &&
+      isValid(activeNode) &&
+      !this.keys.has(activeNode.key) &&
+      (!dryOnly || isDryFrontierNode(activeNode))
+    ) {
       out.push(activeNode);
-      out.sort((a, b) => a.h - b.h || a.g - b.g || a.order - b.order);
+      out.sort(compareFrontierNodes);
     }
     return out;
   }

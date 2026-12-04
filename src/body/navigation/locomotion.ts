@@ -501,7 +501,12 @@ export class Locomotion {
     const origin=center(from), lip=center(takeoff);
     const proof={bot,terrain:t,macro,entities:ex.entities(),verifier:ex.host.verifier,memory:ex.host.memory};
     let interrupted: any=null, playback: any=null, cursor=0;
-    const interrupt=(why: any)=>{interrupted=why;ex.clear();};
+    let finishParkour: ((reason: any) => void) | null = null;
+    const interrupt=(why: any)=>{
+      interrupted=why;
+      ex.clear();
+      finishParkour?.(why);
+    };
     const abort=()=>interrupt('interrupted');
     const occupied=()=>{
       const index=ex.entities();
@@ -524,102 +529,238 @@ export class Locomotion {
       if (occupied()) return 'blocked_entity';
       return null;
     };
-    const replay=async (flight: any,bank=false)=>{
-      const half=(this.entity.width??.6)/2+.015, height=this.entity.height??1.8;
-      // The candidate's certified world footprint is fixed. Reject boosted
-      // or off-axis arcs escaping it instead of replaying unchecked frames.
-      if (flight.frames.some(({position:p}: any)=>p.y>takeoff.y+1.253 ||
-          Math.floor(p.x-half)<bounds[0] || Math.floor(p.x+half)>bounds[3] ||
-          Math.floor(p.z-half)<bounds[2] || Math.floor(p.z+half)>bounds[5] ||
-          Math.floor(p.y)-1<bounds[1] || Math.floor(p.y+height)>bounds[4])) return 'changed';
-      const launchTick=ex.tickSeq;
-      playback=flight;
-      try {
-        // Launch, airborne and settle controls share one tick-indexed proof.
-        // Short bank pacing frames have no launch and must remain grounded.
-        for (cursor=0;cursor<flight.frames.length;cursor++) {
-          const frame=flight.frames[cursor], issue=check();
-          if (issue) return issue;
-          const airborne=!bank && flight.landingTick!=null && cursor<=flight.landingTick;
-          if ((airborne && ex.tickSeq!==launchTick+cursor) || (!cursor || bank && frame.controls.sprint) && !this.canSprint())
-            return 'changed';
-          if (!await ex.parkourFrame(frame.controls) && (airborne || cursor===0)) return 'changed';
-          const changed=check();
-          if (changed) return changed;
-          if (distance(this.feet,frame.position)>(airborne?.10:.18) ||
-              (airborne && this.entity.onGround!==frame.onGround) ||
-              (frame.velocity && distance(this.entity.velocity,frame.velocity)>(airborne?.06:.12)) ||
-              this.entity.isInWater || this.entity.isInLava ||
-              (airborne && this.entity.isCollidedHorizontally) ||
-              this.entity.isCollidedVertically && !this.entity.onGround) return 'changed';
-        }
-        return null;
-      } finally {playback=null;cursor=0;}
-    };
     signal?.addEventListener('abort',abort,{once:true});
     try {
       clock=ex.trackParkourTicks();
       const blocked=check();
       if (blocked) return blocked;
-      let verifySeq=ex.changeSeq;
+      const verifySeq=ex.changeSeq;
       if (!this.canSprint() || !verifyParkour(t,macro,ex.spec)) return 'changed';
       // align_runup: a planner label has no trusted momentum or sub-cell
-      // position. Recenter a skewed approach on the certified starting bank.
+      // position. Recenter a skewed or edge-clipped approach inside the
+      // certified footprint (STOP_XZ = 0.19 exceeds the 0.185 back-shoulder margin).
       const lateral=(this.feet.x-origin.x)*uz-(this.feet.z-origin.z)*ux;
-      if (Math.abs(lateral)>.1) {
-        const align=await this.followGround([from],from,{direct:true});
+      const alongFrom=(this.feet.x-origin.x)*ux+(this.feet.z-origin.z)*uz;
+      if (Math.abs(lateral)>.1 || alongFrom<-.15 || (key(from)===key(takeoff) && alongFrom>.15)) {
+        const align=await this.followGround([{...from,stopXz:.14}],from,{direct:true});
         if (!align.reached) return align.reason;
       }
       ex.activeCorridor={bounds,hit:0,interrupt,checkEntities};
       await ex.steer(new Vec3(this.feet.x+ux,this.eye().y,this.feet.z+uz));
-      let flight, issue, hopped=false, paced=false;
-      // A freshly spawned adapter can report onGround before its first gravity
-      // update. Observe the resting stance without accelerating toward the lip.
-      if (this.entity.velocity.y===0 && Math.hypot(this.entity.velocity.x,this.entity.velocity.z)<.005) {
-        for (let k=0;k<2;k++) {
-          if ((issue=check())) return issue;
-          if (!await ex.parkourFrame({})) return 'changed';
-          if (this.entity.onGround && this.entity.velocity.y!==0) break;
+
+      // Unified synchronous tick-driven parkour state machine:
+      // Mineflayer catch-up loops (e.g., Windows 62.5ms timer firing 2 ticks
+      // synchronously) deliver every physicsTick through ex.onParkourTick before
+      // any microtask resumes, preventing dropped frames or accidental coasting.
+      const half=(this.entity.width??.6)/2+.015, height=this.entity.height??1.8;
+      let done=false, finalReason: any='changed', thrownErr: unknown=null, hasThrown=false;
+      let resolveDone: (() => void) | null = null;
+      let watchdog: ReturnType<typeof setTimeout> | null = null;
+      const clearWatchdog=()=>{
+        if (watchdog!==null) { clearTimeout(watchdog); watchdog=null; }
+      };
+      const armWatchdog=()=>{
+        if (ex.host.sleep || done) return;
+        clearWatchdog();
+        watchdog=setTimeout(()=>{ finish('changed'); },Math.min(250,Math.max(1,(ex.ctx.deadlineMs??Infinity)-ex.now())));
+      };
+      const finish=(reason: any)=>{
+        if (done) return;
+        done=true;
+        finalReason=reason;
+        ex.onParkourTick=null;
+        playback=null;
+        cursor=0;
+        clearWatchdog();
+        ex.releaseParkourMove();
+        resolveDone?.();
+      };
+      const failErr=(err: unknown)=>{
+        if (done) return;
+        done=true;
+        thrownErr=err;
+        hasThrown=true;
+        ex.onParkourTick=null;
+        playback=null;
+        cursor=0;
+        clearWatchdog();
+        ex.clear();
+        resolveDone?.();
+      };
+      finishParkour=finish;
+
+      let phase: 'rest' | 'run' | 'replay' | 'settle' = 'run';
+      let restTicks=0, runSteps=0, settleTicks=0;
+      let hopped=false, paced=false;
+      let replayBank=false, replayNext: 'after_hop' | 'after_approach' | 'after_flight' = 'after_flight';
+      let launchTick=0;
+
+      const startReplay=(fl: any, bank: boolean, nextStage: 'after_hop' | 'after_approach' | 'after_flight')=>{
+        if (fl.frames.some(({position:p}: any)=>p.y>takeoff.y+1.253 ||
+            Math.floor(p.x-half)<bounds[0] || Math.floor(p.x+half)>bounds[3] ||
+            Math.floor(p.z-half)<bounds[2] || Math.floor(p.z+half)>bounds[5] ||
+            Math.floor(p.y)-1<bounds[1] || Math.floor(p.y+height)>bounds[4])) {
+          finish('changed');
+          return;
         }
-      }
-      // accelerate -> takeoff. Forecast from THIS velocity, not a nominal
-      // speed at the A* stance. If the next tick cannot brake on the bank,
-      // the opportunity is already lost.
-      for (let run=0;run<36;run++) {
-        if ((issue=check())) return issue;
+        if (!fl.frames.length) {
+          finish('changed');
+          return;
+        }
+        const issue=check();
+        if (issue) { finish(issue); return; }
+        if (!this.canSprint()) { finish('changed'); return; }
+        phase='replay';
+        playback=fl;
+        replayBank=bank;
+        replayNext=nextStage;
+        cursor=0;
+        launchTick=ex.tickSeq;
+        ex.applyParkourControls(fl.frames[0].controls);
+      };
+
+      const stepSettle=()=>{
+        const stNow=this.stance(), spd=Math.hypot(this.entity.velocity.x,this.entity.velocity.z);
+        if (stNow && key(stNow)===key(landing) && spd<.045) { finish(null); return; }
+        if (!stNow || key(stNow)!==key(landing) || settleTicks>=2) { finish('changed'); return; }
+        const issue=check();
+        if (issue) { finish(issue); return; }
+        settleTicks++;
+        ex.applyParkourControls({sneak:true});
+      };
+
+      const stepRun=()=>{
+        const issue=check();
+        if (issue) { finish(issue); return; }
         const p=this.feet, st=this.stance(), projected=(p.x-lip.x)*ux+(p.z-lip.z)*uz;
         if (!this.canSprint() || !st || !macro.runUpCells.some((c: any)=>key(c)===key(st)) ||
-            Math.abs((p.x-lip.x)*uz-(p.z-lip.z)*ux)>.2 || projected>.72) return 'changed';
+            Math.abs((p.x-lip.x)*uz-(p.z-lip.z)*ux)>.2 || projected>.72) {
+          finish('changed');
+          return;
+        }
         if (macro.kind==='vault' && !hopped && projected>=-6 && projected<=-2) {
           const hop=forecastRunUpHop(proof);
-          if (hop) {
-            if ((issue=await replay(hop))) return issue;
-            hopped=true;continue;
-          }
+          if (hop) { startReplay(hop,false,'after_hop'); return; }
         }
         if (projected>=-2) {
-          flight=forecastParkour(proof);
-          if (flight) break;
+          const fl=forecastParkour(proof);
+          if (fl) {
+            if (ex.changeSeq!==verifySeq && ex.corridorChanged(verifySeq,bounds) && !verifyParkour(t,macro,ex.spec)) {
+              finish('changed');
+              return;
+            }
+            startReplay(fl,false,'after_flight');
+            return;
+          }
         }
+        if (runSteps>=36) { finish('changed'); return; }
         const accelerate={forward:true,sprint:true};
         if (!forecastBankStep(proof,accelerate)) {
           const approach=!paced && forecastBankApproach(proof);
-          if (!approach) return 'changed';
-          if ((issue=await replay(approach,true))) return issue;
-          paced=true;continue;
+          if (!approach) { finish('changed'); return; }
+          startReplay(approach,true,'after_approach');
+          return;
         }
-        if (!await ex.parkourFrame(accelerate)) return 'changed';
+        runSteps++;
+        ex.applyParkourControls(accelerate);
+      };
+
+      const onTick=()=>{
+        if (done) return;
+        try {
+          ex.releaseParkourMove();
+          if (phase==='rest') {
+            restTicks++;
+            const issue=check();
+            if (issue) { finish(issue); return; }
+            if ((this.entity.onGround && this.entity.velocity.y!==0) || restTicks>=2) {
+              phase='run';
+              stepRun();
+            } else {
+              ex.applyParkourControls({});
+            }
+          } else if (phase==='run') {
+            stepRun();
+          } else if (phase==='replay') {
+            const frame=playback.frames[cursor];
+            const airborne=!replayBank && playback.landingTick!=null && cursor<=playback.landingTick;
+            const changed=check();
+            if (changed) { finish(changed); return; }
+            if (distance(this.feet,frame.position)>(airborne?.10:.18) ||
+                (airborne && this.entity.onGround!==frame.onGround) ||
+                (frame.velocity && distance(this.entity.velocity,frame.velocity)>(airborne?.06:.12)) ||
+                this.entity.isInWater || this.entity.isInLava ||
+                (airborne && this.entity.isCollidedHorizontally) ||
+                this.entity.isCollidedVertically && !this.entity.onGround) {
+              finish('changed');
+              return;
+            }
+            cursor++;
+            if (cursor<playback.frames.length) {
+              const nextFrame=playback.frames[cursor];
+              const nextAirborne=!replayBank && playback.landingTick!=null && cursor<=playback.landingTick;
+              if ((nextAirborne && ex.tickSeq!==launchTick+cursor) ||
+                  (replayBank && nextFrame.controls.sprint && !this.canSprint())) {
+                finish('changed');
+                return;
+              }
+              ex.applyParkourControls(nextFrame.controls);
+            } else {
+              const completedStage=replayNext;
+              playback=null;
+              cursor=0;
+              if (completedStage==='after_hop') {
+                hopped=true;
+                phase='run';
+                stepRun();
+              } else if (completedStage==='after_approach') {
+                paced=true;
+                phase='run';
+                stepRun();
+              } else {
+                phase='settle';
+                settleTicks=0;
+                stepSettle();
+              }
+            }
+          } else {
+            stepSettle();
+          }
+          if (!done) armWatchdog();
+        } catch (err) {
+          failErr(err);
+        }
+      };
+
+      const donePromise=ex.host.sleep ? null : new Promise<void>(resolve=>{ resolveDone=resolve; });
+      ex.onParkourTick=onTick;
+      try {
+        // Kick off tick 0 synchronously before waiting for the first physicsTick.
+        if (this.entity.velocity.y===0 && Math.hypot(this.entity.velocity.x,this.entity.velocity.z)<.005) {
+          const issue=check();
+          if (issue) { finish(issue); }
+          else { phase='rest'; restTicks=0; ex.applyParkourControls({}); }
+        } else {
+          phase='run';
+          stepRun();
+        }
+        if (!done) {
+          if (ex.host.sleep) {
+            while (!done) await ex.tick();
+          } else {
+            armWatchdog();
+            await donePromise;
+          }
+        }
+      } catch (err) {
+        failErr(err);
+      } finally {
+        finishParkour=null;
+        ex.onParkourTick=null;
+        clearWatchdog();
       }
-      if (!flight || (ex.changeSeq!==verifySeq && ex.corridorChanged(verifySeq,bounds) && !verifyParkour(t,macro,ex.spec))) return 'changed';
-      if ((issue=await replay(flight))) return issue;
-      for (let s=0;s<2;s++) {
-        const stNow=this.stance(), spd=Math.hypot(this.entity.velocity.x,this.entity.velocity.z);
-        if (stNow && key(stNow)===key(landing) && spd<.045) return null;
-        if (!stNow || key(stNow)!==key(landing)) break;
-        if ((issue=check())) return issue;
-        await ex.parkourFrame({sneak:true});
-      }
-      return key(this.stance()??{})===key(landing) && Math.hypot(this.entity.velocity.x,this.entity.velocity.z)<.045 ? null:'changed';
+      if (hasThrown) throw thrownErr;
+      return finalReason;
     } finally {
       ex.activeCorridor=null;clock?.();signal?.removeEventListener('abort',abort);ex.clear();
     }

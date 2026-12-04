@@ -278,7 +278,7 @@ test('logs-inspect helpers parse durations, filter anomalies, ignore corrupt lin
   assert.equal(errorsOnly[0].reason, 'write_fence');
 
   const formatted = formatTraceLine(errorsOnly[0]);
-  assert.match(formatted, /^07:58:00\.000 \[ERR \] \[job-cur-\] txn\.mc\.dig 420ms fail reason=write_fence effects=unknown$/);
+  assert.match(formatted, /^07:58:00\.000 \[ERR \] \[job-cur-\] txn\.mc\.dig ep=1 420ms fail reason=write_fence effects=unknown$/);
 
   const bundle = exportIncidentBundle({ traceFile: tracePath, metricsFile: metricsPath, outPath, nowMs: now });
   assert.equal(bundle.incidentCount, 1);

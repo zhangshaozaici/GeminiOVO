@@ -1,4 +1,12 @@
-import { distance, key, offset, withinPickupBox } from './terrain.js';
+import {
+  computeChangesAabb,
+  distance,
+  extendChangesAabb,
+  key,
+  offset,
+  withinPickupBox,
+} from './terrain.js';
+import type { ChangesAabb } from './terrain.js';
 import { computeLocalEditSignature, localEditSignature, StanceGraph, stanceCenter, stanceKey } from './stance-graph.js';
 import { elevationCorridor, groundCorridor, jumpCorridor } from './corridor.js';
 import { MiningCache, admitDigExpansion, admitDigFast, admitDigWithQuote, breakable, checkAdjacentDigSafety } from './dig-admission.js';
@@ -57,6 +65,216 @@ export {
   shaftExit,
 };
 
+const EMPTY_ARR: readonly unknown[] = Object.freeze([]);
+const EMPTY_OPTS: Record<string, unknown> = Object.freeze({});
+
+function computeEdgeSignature(
+  moves: NavigationMovements,
+  t: Record<string, any>,
+  from: Record<string, any>,
+  to: Record<string, any>,
+  parkour: Record<string, any> | undefined,
+  occupied: unknown,
+  dig: readonly unknown[],
+  place: readonly unknown[]
+): string {
+  let fromSig = '';
+  if (!parkour) {
+    if (moves._sigFrom !== from || moves._sigTerrain !== t) {
+      moves._sigFrom = from;
+      moves._sigTerrain = t;
+      const fx = from.x, fy = from.y, fz = from.z;
+      const atXYZ = typeof t.atXYZ === 'function';
+      const s0 = (atXYZ ? t.atXYZ(fx, fy - 1, fz) : t.at({ x: fx, y: fy - 1, z: fz })).stateId ?? '?';
+      const s1 = (atXYZ ? t.atXYZ(fx, fy, fz) : t.at(from)).stateId ?? '?';
+      const s2 = (atXYZ ? t.atXYZ(fx, fy + 1, fz) : t.at({ x: fx, y: fy + 1, z: fz })).stateId ?? '?';
+      const s3 = (atXYZ ? t.atXYZ(fx, fy + 2, fz) : t.at({ x: fx, y: fy + 2, z: fz })).stateId ?? '?';
+      moves._fromSig = s0 + '/' + s1 + '/' + s2 + '/' + s3 + '>';
+    }
+    fromSig = moves._fromSig;
+  }
+  let geometry: string;
+  if (parkour?.signature != null) {
+    geometry = parkour.signature;
+  } else {
+    const tx = to.x, ty = to.y, tz = to.z;
+    const atXYZ = typeof t.atXYZ === 'function';
+    const t0 = (atXYZ ? t.atXYZ(tx, ty - 1, tz) : t.at({ x: tx, y: ty - 1, z: tz })).stateId ?? '?';
+    const t1 = (atXYZ ? t.atXYZ(tx, ty, tz) : t.at(to)).stateId ?? '?';
+    const t2 = (atXYZ ? t.atXYZ(tx, ty + 1, tz) : t.at({ x: tx, y: ty + 1, z: tz })).stateId ?? '?';
+    const t3 = (atXYZ ? t.atXYZ(tx, ty + 2, tz) : t.at({ x: tx, y: ty + 2, z: tz })).stateId ?? '?';
+    geometry = fromSig + t0 + '/' + t1 + '/' + t2 + '/' + t3;
+  }
+  return geometry + (occupied ? '#entity' : '') + ((dig.length || place.length) ? '#' + moves.stockRevision : '');
+}
+
+export class NavEdge {
+  x: number;
+  y: number;
+  z: number;
+  medium: unknown;
+  support: unknown;
+  ice: unknown;
+  hash: string;
+  motion: unknown;
+  kind: unknown;
+  primitive: unknown;
+  cost: number;
+  outlet: unknown;
+  from: Record<string, unknown>;
+  occupied: unknown;
+  parkour: Record<string, unknown> | undefined;
+  stairJump: unknown;
+  waterLanding: unknown;
+  foothold: unknown;
+  material: unknown;
+  cutWitness: unknown;
+  digTools: unknown;
+  bridge: unknown;
+  sequence: unknown;
+  changes: unknown;
+  remainingDoors: number;
+  hand: unknown;
+  remainingTools: unknown;
+  scaffoldRemaining: unknown;
+  remainingBlocks: number;
+  remainingBreak: number;
+  toBreak: readonly unknown[];
+  toPlace: readonly unknown[];
+  toUse: readonly unknown[];
+  expected: unknown;
+  affectedCells: unknown;
+  completionCondition: unknown;
+  _boxes: unknown;
+  _signature: string | undefined;
+  _localEditSig: string | undefined;
+  _terrain: Record<string, any>;
+  _moves: NavigationMovements;
+  _fromRaw: Record<string, unknown>;
+
+  constructor(
+    moves: NavigationMovements,
+    t: Record<string, any>,
+    from: Record<string, any>,
+    to: Record<string, any>,
+    kind: unknown,
+    motion: unknown,
+    primitive: unknown,
+    cost: number,
+    outlet: unknown,
+    occupied: unknown,
+    parkour: Record<string, unknown> | undefined,
+    stairJump: unknown,
+    waterLanding: unknown,
+    foothold: unknown,
+    material: unknown,
+    cutWitness: unknown,
+    digTools: Map<string, unknown> | undefined,
+    changes: Map<string, unknown> | undefined,
+    hand: unknown,
+    tools: unknown,
+    scaffoldRemaining: unknown,
+    dig: readonly unknown[],
+    place: readonly unknown[],
+    use: readonly unknown[],
+    expected: unknown,
+    affectedCells: unknown,
+    boxesInit: unknown,
+    eagerSignature: string | undefined
+  ) {
+    this.x = to.x;
+    this.y = to.y;
+    this.z = to.z;
+    this.medium = to.medium;
+    this.support = to.support;
+    this.ice = to.ice;
+    this.hash = stanceKey(to);
+    this.motion = motion;
+    this.kind = kind;
+    this.primitive = primitive;
+    this.cost = cost;
+    this.outlet = outlet;
+    this.from = stance(from);
+    this.occupied = occupied;
+    this.parkour = parkour;
+    this.stairJump = stairJump;
+    this.waterLanding = waterLanding;
+    this.foothold = foothold;
+    this.material = material;
+    this.cutWitness = cutWitness;
+    this.digTools = digTools?.size ? digTools : undefined;
+    this.bridge = undefined;
+    this.sequence = undefined;
+    this.changes = changes;
+    this.remainingDoors = from.remainingDoors - use.length;
+    this.hand = hand;
+    this.remainingTools = tools;
+    this.scaffoldRemaining = scaffoldRemaining;
+    this.remainingBlocks = from.remainingBlocks - place.length;
+    this.remainingBreak = from.remainingBreak - dig.length;
+    this.toBreak = dig;
+    this.toPlace = place;
+    this.toUse = use;
+    this.expected = expected;
+    this.affectedCells = affectedCells;
+    this.completionCondition = to.medium ?? 'ground';
+    this._boxes = boxesInit;
+    this._signature = eagerSignature;
+    this._localEditSig = changes?.size ? undefined : '';
+    this._terrain = t;
+    this._moves = moves;
+    this._fromRaw = from;
+  }
+
+  get boxes(): unknown {
+    if (this._boxes === null) {
+      this._boxes = this._terrain.transitionBoxes(this._fromRaw, this);
+    }
+    return this._boxes;
+  }
+
+  set boxes(v: unknown) {
+    this._boxes = v;
+  }
+
+  get signature(): string {
+    if (this._signature === undefined) {
+      this._signature = computeEdgeSignature(
+        this._moves,
+        this._terrain,
+        this._fromRaw,
+        this,
+        this.parkour,
+        this.occupied,
+        this.toBreak,
+        this.toPlace
+      );
+    }
+    return this._signature;
+  }
+
+  set signature(v: string) {
+    this._signature = v;
+  }
+
+  get localEditSig(): string {
+    if (this._localEditSig === undefined) {
+      this._localEditSig = computeLocalEditSignature(this);
+    }
+    return this._localEditSig;
+  }
+
+  set localEditSig(v: string) {
+    this._localEditSig = v;
+  }
+
+  get requiredSupport() {
+    return this.support
+      ? { medium: this.from.medium ?? 'ground', landing: this.support }
+      : { medium: this.from.medium ?? 'ground' };
+  }
+}
+
 export class NavigationMovements implements NavigationMovementsHost {
   terrain: any;
   spec: any;
@@ -100,7 +318,7 @@ export class NavigationMovements implements NavigationMovementsHost {
   groundCandidates(from: any) { return groundCandidates(this, from); }
   dryDrop(t: any, from: any, to: any) { return dryDrop(t, from, to); }
   terrainEdges(from: any, t: any, water: any, blockedOut: any = null) { return terrainEdges(this, from, t, water, blockedOut); }
-  parkourEdges(from: any, t: any) { return parkourEdges(this, from, t); }
+  parkourEdges(from: any, t: any, opts?: { naturalYielded?: number | null }) { return parkourEdges(this, from, t, opts); }
   stableOutlet(from: any, to: any, primitive = 'walk') { return stableOutlet(this, from, to, primitive); }
   cutEdges(from: any, blockedCands: any) { return cutEdges(this, from, blockedCands); }
   digPrice(t: any, from: any, pos: any, b: any, tools: any, hand: any, medium?: Record<string, any>) { return digPrice(this, t, from, pos, b, tools, hand, medium); }
@@ -125,7 +343,7 @@ export class NavigationMovements implements NavigationMovementsHost {
     });
     this.denials = new Map();
     this.overlays = new WeakMap();
-    this.miningCache = new MiningCache();
+    this.miningCache = memory?.miningCache ?? new MiningCache();
     this._airBlock = terrain?.describe ? terrain.describe('air') : null;
     const target = goal?.point ?? (goal?.kind !== 'retreat' ? goal?.directTarget?.() : null);
     this.waterEntryPenalty = (target && terrain.at(target).isWaterVolume ||
@@ -137,6 +355,7 @@ export class NavigationMovements implements NavigationMovementsHost {
       this.startPos = { x: start.x, y: start.y, z: start.z };
     }
     if (start.scaffoldRemaining) {
+      if (start instanceof NavEdge) return start;
       return typeof start.localEditSig === 'string' ? start : { ...start, localEditSig: localEditSignature(start) };
     }
     const scaffoldRemaining = new Map(this.bridgeSupply.map((s) => [s.slot, s.count]));
@@ -162,20 +381,30 @@ export class NavigationMovements implements NavigationMovementsHost {
       view = Object.create(this);
       const base = this.terrain, changes = label.changes;
       const overlay = Object.create(base);
-      if (typeof base.hasRead === 'function') {
-        const localCache = new Map();
-        overlay.at = (p: any) => {
-          const k = `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
-          let v = localCache.get(k);
-          if (v === undefined) {
-            v = changes.get(k) ?? base.at(p);
-            localCache.set(k, v);
-          }
-          return v;
-        };
-      } else {
-        overlay.at = (p: any) => changes.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? base.at(p);
-      }
+      const baseHasAtXYZ = typeof base.atXYZ === 'function';
+      let trackedSize = changes.size;
+      let aabb: ChangesAabb | null = changes._aabb ?? computeChangesAabb(changes);
+      const fastAtXYZ = (x: number, y: number, z: number) => {
+        const fx = Math.floor(x), fy = Math.floor(y), fz = Math.floor(z);
+        if (changes.size !== trackedSize) {
+          trackedSize = changes.size;
+          aabb = computeChangesAabb(changes);
+        }
+        if (!aabb || (fx >= aabb.minX && fx <= aabb.maxX && fy >= aabb.minY && fy <= aabb.maxY && fz >= aabb.minZ && fz <= aabb.maxZ)) {
+          const hit = changes.get(`${fx},${fy},${fz}`);
+          if (hit !== undefined) return hit;
+        }
+        return baseHasAtXYZ ? base.atXYZ(fx, fy, fz) : base.at({ x: fx, y: fy, z: fz });
+      };
+      const ownAt = (p: any) => fastAtXYZ(p.x, p.y, p.z);
+      overlay.at = ownAt;
+      overlay._atPaired = ownAt;
+      overlay._atXYZ = fastAtXYZ;
+      overlay.atXYZ = function(x: number, y: number, z: number) {
+        if (this.at === ownAt) return fastAtXYZ(x, y, z);
+        if (this._atPaired === this.at && this._atXYZ) return this._atXYZ(x, y, z);
+        return this.at({ x, y, z });
+      };
       view.terrain = overlay;
       let changedCols = changes._changedCols;
       if (!changedCols) {
@@ -308,31 +537,36 @@ export class NavigationMovements implements NavigationMovementsHost {
 
   edge(
     from: any, to: any, kind: any, motion: any, ms: any,
-    {
-      dig = [], place = [], use = [], boxes = [], primitive = motion, outlet,
-      parkour, stairJump, waterLanding, foothold, material, updates, stackSlot,
-      tools = from.remainingTools, hand = from.hand, digTools, cutWitness,
-    }: Record<string, any> = {}
+    opts: Record<string, any> = EMPTY_OPTS
   ) {
+    const dig = opts.dig ?? EMPTY_ARR;
+    const place = opts.place ?? EMPTY_ARR;
+    const use = opts.use ?? EMPTY_ARR;
+    const boxes = opts.boxes;
+    const lazyBoxes = opts.lazyBoxes ?? false;
+    const primitive = opts.primitive ?? motion;
+    const outlet = opts.outlet;
+    const parkour = opts.parkour;
+    const stairJump = opts.stairJump;
+    const waterLanding = opts.waterLanding;
+    const foothold = opts.foothold;
+    const material = opts.material;
+    const updates = opts.updates;
+    const stackSlot = opts.stackSlot;
+    const tools = opts.tools !== undefined ? opts.tools : from.remainingTools;
+    const hand = opts.hand !== undefined ? opts.hand : from.hand;
+    const digTools = opts.digTools;
+    const cutWitness = opts.cutWitness;
+
     const t = this.terrainFor(from);
     const occupied = parkour ? this.entities.blocksParkour(parkour) : this.entities.occupies(to, from);
     if (occupied && (parkour || waterLanding || dig.length || use.length || place.length)) return null;
-    let fromSig = null;
-    if (!parkour) {
-      if (this._sigFrom !== from || this._sigTerrain !== t) {
-        this._sigFrom = from;
-        this._sigTerrain = t;
-        this._fromSig = (t.at({ x: from.x, y: from.y - 1, z: from.z }).stateId ?? '?') + '/' + (t.at(from).stateId ?? '?') + '/' +
-          (t.at({ x: from.x, y: from.y + 1, z: from.z }).stateId ?? '?') + '/' + (t.at({ x: from.x, y: from.y + 2, z: from.z }).stateId ?? '?') + '>';
-      }
-      fromSig = this._fromSig;
+    const memoryMayHave = Boolean(!from.changes?.size && this.memory && (this.memory.edges ? this.memory.edges.size > 0 : true));
+    let eagerSignature: string | undefined;
+    if (memoryMayHave) {
+      eagerSignature = computeEdgeSignature(this, t, from, to, parkour, occupied, dig, place);
+      if (this.memory.has(from, to, eagerSignature, this.goalKey, t)) return null;
     }
-    const geometry = parkour?.signature ??
-      fromSig +
-      (t.at({ x: to.x, y: to.y - 1, z: to.z }).stateId ?? '?') + '/' + (t.at(to).stateId ?? '?') + '/' +
-      (t.at({ x: to.x, y: to.y + 1, z: to.z }).stateId ?? '?') + '/' + (t.at({ x: to.x, y: to.y + 2, z: to.z }).stateId ?? '?');
-    const signature = geometry + (occupied ? '#entity' : '') + ((dig.length || place.length) ? '#' + this.stockRevision : '');
-    if (!from.changes?.size && this.memory?.has(from, to, signature, this.goalKey, t)) return null;
     let dropPenalty = 0;
     if (this.avoidDrops?.length) {
       const a = stanceCenter(from), b = stanceCenter(to);
@@ -352,6 +586,7 @@ export class NavigationMovements implements NavigationMovementsHost {
     if (updates?.size) {
       changes = new Map(changes) as any;
       let changedCols = from.changes?._changedCols ? new Set(from.changes._changedCols) : null;
+      let aabb: ChangesAabb | null = from.changes?._aabb ?? (from.changes?.size ? computeChangesAabb(from.changes) : null);
       if (!changedCols && from.changes?.size) {
         changedCols = new Set();
         for (const k of from.changes.keys()) {
@@ -364,57 +599,48 @@ export class NavigationMovements implements NavigationMovementsHost {
         changes.set(k, b);
         const first = k.indexOf(','), last = k.lastIndexOf(',');
         changedCols.add(k.slice(0, first) + k.slice(last));
+        const kx = Number(k.slice(0, first)), ky = Number(k.slice(first + 1, last)), kz = Number(k.slice(last + 1));
+        if (Number.isFinite(kx) && Number.isFinite(ky) && Number.isFinite(kz)) {
+          aabb = extendChangesAabb(aabb, kx, ky, kz);
+        }
       }
       changes._changedCols = changedCols;
+      changes._aabb = aabb;
     }
     const expected = dig.length ? new Map(dig.map((p: any) => [key(p), t.at(p)])) : EMPTY_MAP;
-    const next: Record<string, any> = {
-      ...to,
-      hash: stanceKey(to),
-      motion,
+    const scaffoldRemaining = place.length ? spend(from.scaffoldRemaining, stackSlot, place.length) : from.scaffoldRemaining;
+    const affectedCells = dig.length || place.length || use.length ? [...dig, ...place, ...use] : NO_AFFECTED_CELLS;
+    const boxesInit = boxes !== undefined ? boxes : (lazyBoxes ? null : EMPTY_ARR);
+    return new NavEdge(
+      this,
+      t,
+      from,
+      to,
       kind,
+      motion,
       primitive,
       cost,
       outlet,
-      boxes,
-      from: stance(from),
       occupied,
-      signature,
-      ...(parkour && { parkour }),
-      ...(stairJump && { stairJump }),
-      ...(waterLanding && { waterLanding }),
-      ...(foothold && { foothold }),
-      ...(material && { material }),
-      ...(cutWitness && { cutWitness }),
-      ...(digTools?.size && { digTools }),
+      parkour,
+      stairJump,
+      waterLanding,
+      foothold,
+      material,
+      cutWitness,
+      digTools,
       changes,
-      remainingDoors: from.remainingDoors - use.length,
       hand,
-      remainingTools: tools,
-      scaffoldRemaining: place.length ? spend(from.scaffoldRemaining, stackSlot, place.length) : from.scaffoldRemaining,
-      remainingBlocks: from.remainingBlocks - place.length,
-      remainingBreak: from.remainingBreak - dig.length,
-      toBreak: dig,
-      toPlace: place,
-      toUse: use,
+      tools,
+      scaffoldRemaining,
+      dig,
+      place,
+      use,
       expected,
-      requiredSupport: { medium: from.medium ?? 'ground', ...(to.support && { landing: to.support }) },
-      affectedCells: dig.length || place.length || use.length ? [...dig, ...place, ...use] : NO_AFFECTED_CELLS,
-      completionCondition: to.medium ?? 'ground',
-    };
-    if (!changes?.size) next.localEditSig = '';
-    else {
-      Object.defineProperty(next, 'localEditSig', {
-        enumerable: true,
-        configurable: true,
-        get() {
-          const sig = computeLocalEditSignature(this);
-          Object.defineProperty(this, 'localEditSig', { value: sig, enumerable: true, writable: true, configurable: true });
-          return sig;
-        },
-      });
-    }
-    return next;
+      affectedCells,
+      boxesInit,
+      eagerSignature
+    );
   }
 
   *neighbors(label: any) {
@@ -423,8 +649,11 @@ export class NavigationMovements implements NavigationMovementsHost {
     const fx = Math.floor(from.x), fy = Math.floor(from.y), fz = Math.floor(from.z);
     const parkour = this.parkourAvailable && this.spec.allowParkour && this.spec.allowSprint && from.medium === 'ground' && !water;
     if (!this.canEditFrom()) {
-      yield* this.terrainEdges(from, t, water);
-      if (parkour) yield* this.parkourEdges(from, t);
+      let naturalYielded = 0;
+      for (const edge of this.terrainEdges(from, t, water)) {
+        if (edge) { naturalYielded++; yield edge; }
+      }
+      if (parkour) yield* this.parkourEdges(from, t, { naturalYielded });
       return;
     }
     const blockedCands: any[] = [];
@@ -439,8 +668,12 @@ export class NavigationMovements implements NavigationMovementsHost {
     if (from.medium === 'water' && from.remainingBlocks > 0) sources.push(this.shoreEdges(from));
     if (this.spec.mode === 'wilderness' && from.remainingBlocks > 0) {
       const hasConfirmedBase = Boolean(this.confirmedBase && stanceKey(from) === stanceKey(this.confirmedBase.from));
+      const target = this.goal?.point ?? this.goal?.targets?.[0] ?? null;
+      const nearTarget = target ? Math.hypot(target.x - from.x, target.y - from.y, target.z - from.z) <= 4 : false;
+      const gateBridgeDir = Boolean(target && naturalYielded > 1 && !hasConfirmedBase && !nearTarget);
       const hasBridgeGap = this.spec.allowBridge !== false && from.medium === 'ground' &&
         directions.some(([dx, dz]) => {
+          if (gateBridgeDir && (target.x - from.x) * dx + (target.z - from.z) * dz < 0) return false;
           const below = t.at({ x: fx + dx, y: fy - 1, z: fz + dz }), atSame = t.at({ x: fx + dx, y: fy, z: fz + dz });
           return below.isAir && atSame.isAir;
         });
@@ -454,7 +687,7 @@ export class NavigationMovements implements NavigationMovementsHost {
         sources.push(this.construction(from, () => true, { bridge: needBridge, pillar: needPillar }));
       }
     }
-    if (parkour) sources.push(this.parkourEdges(from, t));
+    if (parkour) sources.push(this.parkourEdges(from, t, { naturalYielded }));
     while (sources.length) {
       for (let i = 0; i < sources.length;) {
         const { done, value } = sources[i].next();

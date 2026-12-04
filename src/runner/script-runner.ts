@@ -431,6 +431,7 @@ export class ScriptRunner {
 
     let code;
     let preloadCode = null;
+    let preloadHash: string | null = null;
     let preloadTrusted = false;
     let overridesApplied = [];
     let splitBudgets = false;
@@ -445,6 +446,7 @@ export class ScriptRunner {
       const resolvedOverrideDir = inv.overrideDir !== undefined ? inv.overrideDir : this.overrideDir;
       const runtime = loadPlaybookRuntime({ overrideDir: resolvedOverrideDir, playbook: playbookId, mode: 'auto' });
       preloadCode = runtime.preloadCode;
+      preloadHash = runtime.preloadHash ?? null;
       preloadTrusted = runtime.preloadTrusted === true;
       overridesApplied = runtime.overridesApplied;
       splitBudgets = true;
@@ -470,6 +472,7 @@ export class ScriptRunner {
         const resolvedOverrideDir = inv.overrideDir !== undefined ? inv.overrideDir : this.overrideDir;
         const runtime = loadPlaybookRuntime({ overrideDir: resolvedOverrideDir, mode: 'all' });
         preloadCode = runtime.preloadCode;
+        preloadHash = runtime.preloadHash ?? null;
         preloadTrusted = runtime.preloadTrusted === true;
         overridesApplied = runtime.overridesApplied;
       }
@@ -623,6 +626,13 @@ export class ScriptRunner {
     function account(certainty: any) {
       if (certainty===FX.UNKNOWN || (effects===FX.CONFIRMED && certainty===FX.PARTIAL)) effects=certainty;
     }
+    const initialTactical = inv.getTactical?.(true) ?? null;
+    let lastSentTactical: any = initialTactical;
+    const sameTacticalSig = (a: any, b: any) => {
+      if (a === b) return true;
+      if (!a || !b) return false;
+      return a.epoch === b.epoch && a.dimension === b.dimension && a.rev === b.rev;
+    };
     const perform=async ({n,id,args,oversize}: any)=>{
       if (terminal || draining) return;
       const write=kinds.get(id)==='write';
@@ -630,7 +640,15 @@ export class ScriptRunner {
       let started=false;
       let targetKey=null;
       const reply=(fields: any)=>{
-        if (!draining && !terminal) child.send({ type:'reply',n,...fields,tactical:inv.getTactical?.() });
+        if (draining || terminal) return;
+        const nextTac = inv.getTactical?.();
+        const tacNorm = nextTac ?? null;
+        if (!sameTacticalSig(tacNorm, lastSentTactical)) {
+          lastSentTactical = tacNorm;
+          child.send({ type:'reply',n,...fields,tactical:nextTac });
+        } else {
+          child.send({ type:'reply',n,...fields });
+        }
       };
       try {
         if (!kinds.has(id)) throw new ContractError(E.API_UNKNOWN,'Capability not allowed.');
@@ -818,7 +836,17 @@ export class ScriptRunner {
         retOmitted=Math.max(0,frame.length-frame.text.length);
         let error: any;
         try {
-          if (!frame.ok) throw failures.get(frame.failedCall)??new ContractError(E.BAD_ARGUMENT,frame.text);
+          if (!frame.ok) {
+            const stack = typeof frame.stack === 'string' && frame.stack.length > 0 ? frame.stack : undefined;
+            const known = failures.get(frame.failedCall);
+            if (known) {
+              if (stack && known instanceof ContractError) {
+                known.details = { ...(known.details && typeof known.details === 'object' ? known.details : {}), stack };
+              }
+              throw known;
+            }
+            throw new ContractError(E.BAD_ARGUMENT, frame.text, stack ? { details: { stack } } : undefined);
+          }
           returned=frame.abbreviated&&!frame.isJson ? frame.text : JSON.parse(frame.text);
         } catch (err) { error=err; }
         Promise.allSettled([...tasks]).then(()=>end(error?J.ERROR:J.OK,error,failures.has(frame.failedCall)));
@@ -873,8 +901,8 @@ export class ScriptRunner {
       stdoutLimit:LIMITS.STDOUT_MAX_CHARS,
       returnedLimit:effectiveReturnedMaxChars,
       wallMs:effectiveWallMs,
-      tactical:inv.getTactical?.(true),
-      ...(preloadCode ? { preloadCode, ...(preloadTrusted ? { preloadTrusted:true } : {}) } : {}),
+      tactical:initialTactical,
+      ...(preloadCode ? { preloadCode, ...(preloadHash ? { preloadHash } : {}), ...(preloadTrusted ? { preloadTrusted:true } : {}) } : {}),
       ...(splitBudgets ? { writeIds:WRITE_CAPABILITY_IDS, maxWriteCalls, maxReadCalls } : {}),
     };
     if (!terminal && !(this.engine instanceof ChildProcessEngine)) {

@@ -10,15 +10,85 @@ interface WorkerJob {
   currentTactical?: any;
   tacticalJSON?: string;
 }
+interface RealmHandlers {
+  rpc: (n: any, id: any, json: any) => void;
+  output: (line: any) => void;
+  finish: (ok: boolean, text: string, failedCall?: number, length?: number, isJson?: boolean, stack?: string) => void;
+  readTactical: () => string;
+}
+interface StandbyRealmEntry {
+  key: string;
+  realm: ShadowRealm;
+  dispatch: (op: string, arg: string) => void;
+  handlers: RealmHandlers;
+}
+interface PrewarmSpec {
+  key: string;
+  preloadCode: string;
+  ids: string[];
+  returnedLimit: number;
+  globals: string[];
+}
+
+const MAX_PRELOAD_CACHE = 12;
+const MAX_STANDBY_RSS_BYTES = 256 * 1024 * 1024;
+const MAX_STACK_CHARS = 1500;
+const REALM_GLOBALS = (
+  'globalThis Infinity NaN undefined Object Array Number Boolean String Symbol BigInt Date Promise ' +
+  'RegExp Error AggregateError EvalError RangeError ReferenceError SyntaxError TypeError URIError JSON Math Intl ' +
+  'Map Set WeakMap WeakSet Proxy Reflect Iterator ' +
+  'ArrayBuffer DataView Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array ' +
+  'Float32Array Float64Array BigInt64Array BigUint64Array ' +
+  'parseFloat parseInt isFinite isNaN encodeURI encodeURIComponent decodeURI decodeURIComponent'
+).split(' ');
+
 let currentJob: WorkerJob | null = null;
 let workerTainted = false;
+let standbyRealm: StandbyRealmEntry | null = null;
+let standbyTimer: ReturnType<typeof setImmediate> | null = null;
+let lastPrewarmSpec: PrewarmSpec | null = null;
 const pendingCalls = new Set();
+const preloadCache = new Map<string, string>();
 const send = (frame: any) => { if (process.connected) process.send!(frame); };
 const MAX_FRAME = 65536;
 const DEFAULT_RETURNED_MAX_CHARS = 32_768;
 
+function getCachedPreload(hash: string): string | undefined {
+  if (!preloadCache.has(hash)) return undefined;
+  const val = preloadCache.get(hash)!;
+  preloadCache.delete(hash);
+  preloadCache.set(hash, val);
+  return val;
+}
+
+function setCachedPreload(hash: string, code: string): void {
+  if (preloadCache.has(hash)) preloadCache.delete(hash);
+  else if (preloadCache.size >= MAX_PRELOAD_CACHE) {
+    const oldest = preloadCache.keys().next().value;
+    if (oldest !== undefined) preloadCache.delete(oldest);
+  }
+  preloadCache.set(hash, code);
+}
+
+function scrubStack(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || !raw) return undefined;
+  const cleaned = raw
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b[0-9a-f]{64}\b/gi, '[REDACTED_SECRET]');
+  return cleaned.length > MAX_STACK_CHARS ? cleaned.slice(0, MAX_STACK_CHARS) : cleaned;
+}
+
+function clearStandbyTimer() {
+  if (standbyTimer) {
+    clearImmediate(standbyTimer);
+    standbyTimer = null;
+  }
+}
+
 function taintWorker() {
   workerTainted = true;
+  clearStandbyTimer();
+  standbyRealm = null;
   if (!currentJob) process.exit(1);
 }
 process.on('unhandledRejection', taintWorker);
@@ -27,16 +97,16 @@ process.on('uncaughtException', taintWorker);
 function updateTactical(job: any, frame: any) {
   if (frame === undefined) return;
   const prev = job.currentTactical;
-  if (frame && prev && frame.epoch === prev.epoch && frame.dimension === prev.dimension && frame.rev < prev.rev) return;
+  if (frame && prev && frame.epoch === prev.epoch && frame.dimension === prev.dimension && frame.rev <= prev.rev) return;
   job.currentTactical = Object.freeze(frame);
   job.tacticalJSON = JSON.stringify(job.currentTactical);
 }
 
-const bootstrap = (rpc: any, output: any, finish: any, specJSON: any, source: any, preloadCode: any, readTactical: any) => {
+const bootstrap = (rpc: any, output: any, finish: any, specJSON: any, preloadCode: any, readTactical: any) => {
   'use strict';
   const spec = JSON.parse(specJSON);
   for (const name of Object.getOwnPropertyNames(globalThis)) {
-    if (!spec.globals.includes(name)) Reflect.deleteProperty(globalThis,name);
+    if (!spec.globals.includes(name)) Reflect.deleteProperty(globalThis, name);
   }
   const SyncFunction = Object.getPrototypeOf(function(){}).constructor;
   const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
@@ -57,18 +127,18 @@ const bootstrap = (rpc: any, output: any, finish: any, specJSON: any, source: an
   let seq = 0;
   const mc = Object.create(null);
   function invoke(id: any, args: any) {
-    return new Promise((resolve,reject) => {
+    return new Promise((resolve, reject) => {
       const n = ++seq;
-      pending.set(n, { resolve,reject });
-      try { rpc(n,id,encode(args) ?? 'null'); } catch (err) { pending.delete(n); reject(err); }
+      pending.set(n, { resolve, reject });
+      try { rpc(n, id, encode(args) ?? 'null'); } catch (err) { pending.delete(n); reject(err); }
     });
   }
   for (const id of spec.ids) {
-    const [,group,method] = id.split('.');
+    const [, group, method] = id.split('.');
     const container = method ? (mc[group] ??= Object.create(null)) : mc;
     const key = method ?? group;
-    if (typeof container !== 'object' || Object.hasOwn(container,key)) throw new Error('Capability path collision: '+id);
-    container[key] = Object.freeze((args: any) => invoke(id,args));
+    if (typeof container !== 'object' || Object.hasOwn(container, key)) throw new Error('Capability path collision: ' + id);
+    container[key] = Object.freeze((args: any) => invoke(id, args));
   }
   for (const value of Object.values(mc)) Object.freeze(value);
   const formatLogArg = (a: any) => {
@@ -80,10 +150,10 @@ const bootstrap = (rpc: any, output: any, finish: any, specJSON: any, source: an
       try { return String(a); } catch { return '[unserializable]'; }
     }
   };
-  Object.defineProperties(globalThis,{
-    mc:{ value:Object.freeze(mc) },
-    console:{ value:Object.freeze({ log:(...args: any[]) => output(args.map(formatLogArg).join(' ')) }) },
-    __GET_TACTICAL:{ value:() => {
+  Object.defineProperties(globalThis, {
+    mc: { value: Object.freeze(mc) },
+    console: { value: Object.freeze({ log: (...args: any[]) => output(args.map(formatLogArg).join(' ')) }) },
+    __GET_TACTICAL: { value: () => {
       const json = readTactical();
       if (json !== tacticalJSON) {
         currentTactical = freezeFrame(decode(json));
@@ -93,7 +163,7 @@ const bootstrap = (rpc: any, output: any, finish: any, specJSON: any, source: an
     } },
   });
   for (const sample of [function(){}, async function(){}, function*(){}, async function*(){}]) {
-    Object.defineProperty(Object.getPrototypeOf(sample),'constructor',{ value:undefined,configurable:false,writable:false });
+    Object.defineProperty(Object.getPrototypeOf(sample), 'constructor', { value: undefined, configurable: false, writable: false });
   }
   if (typeof preloadCode === 'string' && preloadCode.length > 0) {
     const preloadFn = new SyncFunction('"use strict";\n' + preloadCode);
@@ -107,86 +177,138 @@ const bootstrap = (rpc: any, output: any, finish: any, specJSON: any, source: an
       });
     }
   }
-  const body = '"use strict";\n' + source;
-  const program = new AsyncFunction(body);
   const settle = (json: any) => {
     const { n, value, error } = decode(json), call = pending.get(n);
     if (!call) return;
     pending.delete(n);
     if (error) {
-      const err = Object.assign(new Error(error.message),error);
-      rejected.set(err,n); call.reject(err);
+      const err = Object.assign(new Error(error.message), error);
+      rejected.set(err, n); call.reject(err);
     } else call.resolve(value);
   };
-  const fail = (e: any) => finish(false, String(e?.message ?? e),rejected.get(e));
+  const fail = (e: any) => {
+    let stack = '';
+    try { stack = typeof e?.stack === 'string' ? e.stack.slice(0, 1500) : ''; } catch {}
+    finish(false, String(e?.message ?? e), rejected.get(e), undefined, undefined, stack);
+  };
   // Work from the JSON representation: user getters/toJSON run only during the
   // original serialization. Each child gets a byte-independent character budget.
   function shorten(value: any, limit: any) {
-    const full=encode(value);
-    if (full.length<=limit) return value;
-    if (typeof value==='string') {
-      let keep=Math.min(value.length-1,limit);
-      while (keep>=0) {
-        const head=Math.ceil(keep/2), tail=keep-head;
-        const s=value.slice(0,head)+'... (+'+(value.length-keep)+' chars omitted)'+(tail?value.slice(-tail):'');
-        if (encode(s).length<=limit) return s;
+    const full = encode(value);
+    if (full.length <= limit) return value;
+    if (typeof value === 'string') {
+      let keep = Math.min(value.length - 1, limit);
+      while (keep >= 0) {
+        const head = Math.ceil(keep / 2), tail = keep - head;
+        const s = value.slice(0, head) + '... (+' + (value.length - keep) + ' chars omitted)' + (tail ? value.slice(-tail) : '');
+        if (encode(s).length <= limit) return s;
         if (!keep) break;
-        keep=Math.floor(keep*.75);
+        keep = Math.floor(keep * .75);
       }
       return '...';
     }
-    if (!value || typeof value!=='object') return null;
-    const array=Array.isArray(value), keys=Object.keys(value), n=keys.length;
-    let triedFull=false;
-    for (let edge=3;edge>=0;edge--) {
-      const headCount=Math.min(edge,n);
-      const tailStart=edge>0 ? Math.max(headCount,n-edge) : n;
-      const head=keys.slice(0,headCount), tail=keys.slice(tailStart);
-      const omitted=Math.max(0,n-head.length-tail.length);
-      if (omitted===0) {
+    if (!value || typeof value !== 'object') return null;
+    const array = Array.isArray(value), keys = Object.keys(value), n = keys.length;
+    let triedFull = false;
+    for (let edge = 3; edge >= 0; edge--) {
+      const headCount = Math.min(edge, n);
+      const tailStart = edge > 0 ? Math.max(headCount, n - edge) : n;
+      const head = keys.slice(0, headCount), tail = keys.slice(tailStart);
+      const omitted = Math.max(0, n - head.length - tail.length);
+      if (omitted === 0) {
         if (triedFull) continue;
-        triedFull=true;
+        triedFull = true;
       }
-      const out=array?[]:Object.create(null);
-      for (const k of head) { if (array) out.push(null); else out[k]=null; }
-      if (omitted>0) {
-        if (array) out.push('... (+'+omitted+' items omitted)');
-        else out.__omitted__='+'+omitted+' keys omitted';
+      const out = array ? [] : Object.create(null);
+      for (const k of head) { if (array) out.push(null); else out[k] = null; }
+      if (omitted > 0) {
+        if (array) out.push('... (+' + omitted + ' items omitted)');
+        else out.__omitted__ = '+' + omitted + ' keys omitted';
       }
-      for (const k of tail) { if (array) out.push(null); else out[k]=null; }
-      const selected=[...head,...tail], budget=Math.floor((limit-encode(out).length)/Math.max(1,selected.length))+4;
-      if ((selected.length && budget<5) || encode(out).length>limit) continue;
-      for (let i=0;i<selected.length;i++) {
-        const k=selected[i], index=i+(omitted>0 && i>=head.length ? 1 : 0);
-        out[array?index:k]=shorten(value[k],budget);
+      for (const k of tail) { if (array) out.push(null); else out[k] = null; }
+      const selected = [...head, ...tail], budget = Math.floor((limit - encode(out).length) / Math.max(1, selected.length)) + 4;
+      if ((selected.length && budget < 5) || encode(out).length > limit) continue;
+      for (let i = 0; i < selected.length; i++) {
+        const k = selected[i], index = i + (omitted > 0 && i >= head.length ? 1 : 0);
+        out[array ? index : k] = shorten(value[k], budget);
       }
-      if (encode(out).length<=limit) return out;
+      if (encode(out).length <= limit) return out;
     }
-    const compact=array ? ['+'+n+' items'] : { __omitted__:'+'+n+' keys' };
-    if (encode(compact).length<=limit) return compact;
-    return array ? [n] : { __omitted__:n };
+    const compact = array ? ['+' + n + ' items'] : { __omitted__: '+' + n + ' keys' };
+    if (encode(compact).length <= limit) return compact;
+    return array ? [n] : { __omitted__: n };
   }
   function complete(value: any) {
-    const full=encode(value ?? null) ?? 'null', limit=spec.returnedLimit;
-    if (full.length<=limit) return finish(true,full);
-    const json=decode(full);
-    let text=encode(shorten(json,limit));
-    if (text.length>limit) {
-      const fallback=typeof json==='string'
+    const full = encode(value ?? null) ?? 'null', limit = spec.returnedLimit;
+    if (full.length <= limit) return finish(true, full);
+    const json = decode(full);
+    let text = encode(shorten(json, limit));
+    if (text.length > limit) {
+      const fallback = typeof json === 'string'
         ? '...'
         : Array.isArray(json)
-          ? ['... (+'+json.length+' items omitted)']
-          : { __omitted__:'+'+Object.keys(json).length+' keys omitted' };
-      text=encode(fallback);
-      if (text.length>limit) {
-        text=encode(typeof json==='string'?'':Array.isArray(json)?[json.length]:{ __omitted__:Object.keys(json).length });
+          ? ['... (+' + json.length + ' items omitted)']
+          : { __omitted__: '+' + Object.keys(json).length + ' keys omitted' };
+      text = encode(fallback);
+      if (text.length > limit) {
+        text = encode(typeof json === 'string' ? '' : Array.isArray(json) ? [json.length] : { __omitted__: Object.keys(json).length });
       }
     }
-    return finish(true,text,undefined,full.length,true);
+    return finish(true, text, undefined, full.length, true);
   }
-  Promise.resolve().then(program).then(complete,fail).catch(fail);
-  return settle;
+  return (op: string, arg: string) => {
+    if (op === 'settle') { settle(arg); return; }
+    if (op === 'run') {
+      try {
+        const body = '"use strict";\n' + arg + '\n//# sourceURL=user-script.js';
+        const program = new AsyncFunction(body);
+        Promise.resolve().then(program).then(complete, fail).catch(fail);
+      } catch (err) {
+        fail(err);
+      }
+    }
+  };
 };
+
+const NOOP_HANDLERS: RealmHandlers = {
+  rpc: () => {},
+  output: () => {},
+  finish: () => {},
+  readTactical: () => 'null',
+};
+
+function buildFreshRealm(spec: { preloadCode: string; ids: string[]; returnedLimit: number; globals: string[] }, handlers: RealmHandlers) {
+  const realm = new ShadowRealm();
+  const dispatch = realm.evaluate('(' + bootstrap.toString() + ')')(
+    (n: any, id: any, json: any) => handlers.rpc(n, id, json),
+    (line: any) => handlers.output(line),
+    (ok: boolean, text: string, failedCall?: number, length?: number, isJson?: boolean, stack?: string) =>
+      handlers.finish(ok, text, failedCall, length, isJson, stack),
+    JSON.stringify({ globals: spec.globals, ids: spec.ids, returnedLimit: spec.returnedLimit }),
+    spec.preloadCode,
+    () => handlers.readTactical(),
+  ) as (op: string, arg: string) => void;
+  return { realm, dispatch };
+}
+
+function scheduleStandbyPrewarm() {
+  clearStandbyTimer();
+  if (workerTainted || currentJob || pendingCalls.size > 0 || standbyRealm || !lastPrewarmSpec) return;
+  const spec = lastPrewarmSpec;
+  standbyTimer = setImmediate(() => {
+    standbyTimer = null;
+    if (workerTainted || currentJob || pendingCalls.size > 0 || standbyRealm) return;
+    if (process.memoryUsage().rss > MAX_STANDBY_RSS_BYTES) return;
+    try {
+      const handlers: RealmHandlers = { ...NOOP_HANDLERS };
+      const { realm, dispatch } = buildFreshRealm(spec, handlers);
+      standbyRealm = { key: spec.key, realm, dispatch, handlers };
+    } catch {
+      standbyRealm = null;
+    }
+  });
+  standbyTimer.unref?.();
+}
 
 process.on('message', (frame: any) => {
   if (frame.type === 'reply') {
@@ -201,7 +323,8 @@ process.on('message', (frame: any) => {
   }
   if (frame.type !== 'start' || currentJob) return;
   if (workerTainted || pendingCalls.size > 0) process.exit(1);
-  const { code, preloadCode, preloadTrusted, ids, writeIds, stdoutLimit, returnedLimit, returnedMaxChars, maxCalls, maxWriteCalls, maxReadCalls, wallMs } = frame;
+  clearStandbyTimer();
+  const { code, preloadCode, preloadHash, ids, writeIds, stdoutLimit, returnedLimit, returnedMaxChars, maxCalls, maxWriteCalls, maxReadCalls, wallMs } = frame;
   const rawReturnedLimit = returnedLimit ?? returnedMaxChars ?? DEFAULT_RETURNED_MAX_CHARS;
   const effectiveReturnedLimit = Number.isSafeInteger(rawReturnedLimit) && rawReturnedLimit >= 16
     ? rawReturnedLimit
@@ -212,17 +335,30 @@ process.on('message', (frame: any) => {
   ]);
   let sent = 0, logChars = 0, logLines = 0, omittedLines = 0, calls = 0, writeCalls = 0, readCalls = 0;
   let done = false;
-  let realm: ShadowRealm | null = new ShadowRealm();
   const job: WorkerJob = { deliver: null, wallMs: Number.isFinite(wallMs) ? wallMs : null };
   updateTactical(job, frame.tactical ?? null);
   currentJob = job;
-  // Realm-local ECMAScript TypedArrays only; SharedArrayBuffer and Atomics remain excluded.
-  const globals = ('globalThis Infinity NaN undefined Object Array Number Boolean String Symbol BigInt Date Promise ' +
-    'RegExp Error AggregateError EvalError RangeError ReferenceError SyntaxError TypeError URIError JSON Math Intl ' +
-    'Map Set WeakMap WeakSet Proxy Reflect Iterator ' +
-    'ArrayBuffer DataView Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array ' +
-    'Float32Array Float64Array BigInt64Array BigUint64Array ' +
-    'parseFloat parseInt isFinite isNaN encodeURI encodeURIComponent decodeURI decodeURIComponent').split(' ');
+
+  let resolvedPreload = '';
+  let resolvedPreloadHash = typeof preloadHash === 'string' ? preloadHash : '';
+  if (typeof preloadCode === 'string' && preloadCode.length > 0) {
+    resolvedPreload = preloadCode;
+    if (resolvedPreloadHash) setCachedPreload(resolvedPreloadHash, preloadCode);
+  } else if (resolvedPreloadHash) {
+    const cached = getCachedPreload(resolvedPreloadHash);
+    if (cached === undefined) {
+      currentJob = null;
+      const text = `Missing cached preload for hash "${resolvedPreloadHash}".`;
+      send({ type: 'done', ok: false, text, length: text.length, logChars: 0, omittedLines: 0 });
+      return;
+    }
+    resolvedPreload = cached;
+  }
+
+  const idsList: string[] = Array.isArray(ids) ? ids : [];
+  const idsKey = idsList.join('\0');
+  const realmKey = `${resolvedPreloadHash}\0${idsKey}\0${effectiveReturnedLimit}`;
+
   function rpc(n: any, id: any, json: any) {
     if (done || currentJob !== job) throw new Error('Job already finished.');
     if (hasSplitBudget) {
@@ -249,18 +385,41 @@ process.on('message', (frame: any) => {
     sent += chunk.length;
     if (chunk.length) send({ type: 'stdout', text: chunk });
   }
-  function finish(ok: boolean, text: string, failedCall?: number, length = text.length, isJson?: boolean) {
+
+  let realmRef: ShadowRealm | null = null;
+  let realmHandlers: RealmHandlers | null = null;
+
+  function finish(ok: boolean, text: string, failedCall?: number, length = text.length, isJson?: boolean, stack?: string) {
     if (done) return;
     done = true;
     const bounded = isJson ? text : text.slice(0, effectiveReturnedLimit);
+    const cleanedStack = !ok ? scrubStack(stack) : undefined;
     job.deliver = null;
-    realm = null;
-    send({ type: 'done', ok, text: bounded, length, logChars, omittedLines, failedCall,
-      ...(isJson !== undefined && { abbreviated: true, isJson }) });
+    if (realmHandlers) Object.assign(realmHandlers, NOOP_HANDLERS);
+    realmHandlers = null;
+    realmRef = null;
+    send({
+      type: 'done',
+      ok,
+      text: bounded,
+      length,
+      logChars,
+      omittedLines,
+      failedCall,
+      ...(isJson !== undefined && { abbreviated: true, isJson }),
+      ...(cleanedStack !== undefined && { stack: cleanedStack }),
+    });
     if (!ok) {
       currentJob = null;
       return;
     }
+    lastPrewarmSpec = {
+      key: realmKey,
+      preloadCode: resolvedPreload,
+      ids: idsList,
+      returnedLimit: effectiveReturnedLimit,
+      globals: REALM_GLOBALS,
+    };
     const quiesce = () => {
       const pendingRpc = pendingCalls.size;
       currentJob = null;
@@ -271,18 +430,46 @@ process.on('message', (frame: any) => {
         tainted: workerTainted,
         rssBytes: process.memoryUsage().rss,
       });
+      if (!workerTainted && pendingRpc === 0) {
+        scheduleStandbyPrewarm();
+      }
     };
     // Keep the job active until the rejection checkpoint unless already tainted.
     if (workerTainted) quiesce();
     else setImmediate(quiesce);
   }
+
   try {
-    job.deliver = realm.evaluate('(' + bootstrap.toString() + ')')(
-      rpc, log, finish,
-      JSON.stringify({ globals, ids, returnedLimit: effectiveReturnedLimit, preloadTrusted: preloadTrusted === true }),
-      code, preloadCode ?? '', () => job.tacticalJSON
-    );
-  } catch (err: any) { finish(false, err.message); }
+    const jobHandlers: RealmHandlers = {
+      rpc,
+      output: log,
+      finish,
+      readTactical: () => job.tacticalJSON ?? 'null',
+    };
+    let dispatch: (op: string, arg: string) => void;
+    if (standbyRealm && standbyRealm.key === realmKey) {
+      const ready = standbyRealm;
+      standbyRealm = null;
+      Object.assign(ready.handlers, jobHandlers);
+      realmHandlers = ready.handlers;
+      realmRef = ready.realm;
+      dispatch = ready.dispatch;
+    } else {
+      standbyRealm = null;
+      realmHandlers = jobHandlers;
+      const fresh = buildFreshRealm(
+        { preloadCode: resolvedPreload, ids: idsList, returnedLimit: effectiveReturnedLimit, globals: REALM_GLOBALS },
+        jobHandlers,
+      );
+      realmRef = fresh.realm;
+      dispatch = fresh.dispatch;
+    }
+    void realmRef;
+    job.deliver = (json: string) => dispatch('settle', json);
+    dispatch('run', code);
+  } catch (err: any) {
+    finish(false, err.message, undefined, undefined, undefined, err?.stack);
+  }
 });
 process.on('disconnect', () => process.exit(0));
-send({ type:'ready' });
+send({ type: 'ready' });

@@ -174,6 +174,8 @@ export class DaemonCore implements DaemonHost {
   onReadiness: (e?: Record<string, any>) => void;
   onLifecycle: (e?: Record<string, any>) => void;
   onNoise: (evt?: Record<string, any>) => void;
+  onFallWater: (report?: Record<string, any>) => void;
+  onBodyTrace: (ev?: Record<string, any>) => void;
   onReflex: (intents: any) => Promise<void>;
 
   constructor({ body=new MineflayerAdapter(),runner=new ScriptRunner(), commandPolicy=new CommandPolicy(),
@@ -211,7 +213,11 @@ export class DaemonCore implements DaemonHost {
     this.recordPhase=(phase,ms)=>this.metrics.recordPhaseTiming(phase,ms);
     this.recordBodyState=state=>this.metrics.recordBodyState(state);
     this.handoverSince=null;
-    this.arbiter=new ActionArbiter(body,{ cleanupMs,onAvailable:()=>this._wakeAdmissionWaiters() });
+    this.arbiter=new ActionArbiter(body,{
+      cleanupMs,
+      onAvailable:()=>this._wakeAdmissionWaiters(),
+      onTrace:(ev)=>this.trace.record(ev),
+    });
     this.stopLatch=new StopLatch();
     this.reflex=new ReflexScheduler(0,{ stopLatch:this.stopLatch });
     const stack=this.reflex.stack, isDropBackedOff=stack.isDropBackedOff.bind(stack);
@@ -481,6 +487,38 @@ export class DaemonCore implements DaemonHost {
         this._checkProjectWait();
       }
     };
+    this.onFallWater=(report: Record<string, any> = {})=>{
+      const isUnknown = report?.effects === FX.UNKNOWN;
+      const isFailed = report?.ok === false || report?.status === 'failed' || report?.status === 'blocked';
+      if (!isUnknown && !isFailed) return;
+      this.trace.record({
+        cat:'reflex',
+        event:'fallWater',
+        level:isUnknown ? 'error' : 'warn',
+        ok:false,
+        reason:typeof report?.reason==='string' ? report.reason : (isUnknown ? 'unknown_effects' : 'fall_water_failed'),
+        urgent:isUnknown,
+        detail:report,
+      });
+    };
+    this.onBodyTrace=(ev: Record<string, any> = {})=>{
+      if (!ev || typeof ev.event!=='string') return;
+      this.trace.record({
+        cat:ev.cat ?? 'reflex',
+        event:ev.event,
+        level:ev.level ?? 'info',
+        epoch:typeof ev.epoch==='number' ? ev.epoch : undefined,
+        job_id:ev.job_id ?? null,
+        plan_id:ev.plan_id ?? null,
+        request_id:ev.request_id ?? null,
+        step_id:ev.step_id ?? null,
+        ms:typeof ev.ms==='number' ? ev.ms : null,
+        ok:typeof ev.ok==='boolean' ? ev.ok : null,
+        reason:typeof ev.reason==='string' ? ev.reason : null,
+        urgent:ev.urgent === true,
+        detail:ev.detail ?? null,
+      });
+    };
     this.onReflex=(intents: any)=>this.runReflex(intents).catch((err: any)=>{
       if (intents?.epoch===this.epoch) {
         const parsed=this._parseReflexProposal(intents);
@@ -598,6 +636,8 @@ export class DaemonCore implements DaemonHost {
     this._boundBody.off?.('container_observed',this.onContainerObserved);
     this._boundBody.off?.('serverInventory',this.onServerInventory);
     this._boundBody.off?.('serverEquipment',this.onEquipmentChange);
+    this._boundBody.off?.('fallWater',this.onFallWater);
+    this._boundBody.off?.('trace',this.onBodyTrace);
     this._boundBody=null;
   }
   _bindBody(body: any) {
@@ -622,6 +662,9 @@ export class DaemonCore implements DaemonHost {
       onRelease:()=>{
         this._resumePausedLeaseIfIdle();
       },
+      onDirty:()=>{
+        this.arbiter.markDirty('fall_water_unknown');
+      },
     });
     this._bindBodyAutonomy(this.body);
     body.on('chat',this.onChat);
@@ -634,6 +677,8 @@ export class DaemonCore implements DaemonHost {
     body.on?.('container_observed',this.onContainerObserved);
     body.on?.('serverInventory',this.onServerInventory);
     body.on?.('serverEquipment',this.onEquipmentChange);
+    body.on?.('fallWater',this.onFallWater);
+    body.on?.('trace',this.onBodyTrace);
   }
   _applyProfileServices(profile: string) {
     if (!this.resolveProfileServices) return;
@@ -798,13 +843,17 @@ export class DaemonCore implements DaemonHost {
     if (this.arbiter.dirty) throw new ContractError(E.BODY_DIRTY,'Body quarantined until a fresh login.');
   }
   metricsSnapshot(opts: Record<string, any> = {}) {
-    return this.metrics.snapshot({
+    const snap = this.metrics.snapshot({
       bodyTelemetry:this.body.telemetry?.() ?? null,
       eventStats:this.events.stats(),
       connectionState:this.state,
       connectionEpoch:this.epoch,
       ...opts,
     });
+    if (opts?.includeTraces !== false) {
+      snap.recent_traces = this.trace.recent(20);
+    }
+    return snap;
   }
   _turnSummary() {
     return this.projectManager.getTurnState({
@@ -921,8 +970,9 @@ export class DaemonCore implements DaemonHost {
     if (!preserveReconnect) { this._clearReconnectTimer(); this._reconnectAttempts=0; }
     this._cancelPendingOwnerAcks({ clearAll:true });
     if (this.disconnecting) return this.disconnecting;
-    if (this.state===C.OFFLINE && !this.active && !this.arbiter.lease) {
+    if (this.state===C.OFFLINE && !this.active && !this.arbiter.lease && !this.arbiter.pausedLease) {
       this._wakePhaseWaiters();
+      this.arbiter.dirty=false;
       if (!preserveReconnect) this.controller=null;
       return Promise.resolve(this.status());
     }
@@ -1116,6 +1166,8 @@ export class DaemonCore implements DaemonHost {
           level:errorCode ? 'error' : 'info',
           job_id:typeof reply?.job_id==='string' ? reply.job_id : (typeof args?.job_id==='string' ? args.job_id : null),
           plan_id:typeof reply?.plan_id==='string' ? reply.plan_id : (typeof args?.plan_id==='string' ? args.plan_id : null),
+          request_id:typeof args?.request_id==='string' ? args.request_id : null,
+          step_id:typeof reply?.current_step==='string' ? reply.current_step : null,
           ms:durationMs,
           ok:!errorCode,
           reason:errorCode,
@@ -1520,10 +1572,10 @@ export class DaemonCore implements DaemonHost {
     const job=this.once(args.request_id,dedupSig,()=>{
       this.controller??=client;
       if (shouldQueue || this.active) {
-        return this._enqueueJob(invocation,{ client,clientAckSeq:effectiveAckSeq,intent:args.intent,reason:args.reason });
+        return this._enqueueJob(invocation,{ client,clientAckSeq:effectiveAckSeq,intent:args.intent,reason:args.reason,requestId:args.request_id });
       }
       const admission={ handoverSince,clientAckSeq:effectiveAckSeq,waitingForBody,admissionStarted,
-        intent:args.intent,reason:args.reason };
+        intent:args.intent,reason:args.reason,requestId:args.request_id };
       return pipeline ? this._startPlan(invocation,admission) : this.startJob(invocation,admission);
     },()=>this.metrics.recordRecoveryLookup());
     if (job.queued && !job.receipt) {

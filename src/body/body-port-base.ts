@@ -10,10 +10,57 @@ import { resolveAttackCooldownMs } from './combat/melee.js';
 import { buildThreatSample, buildToolSnapshot, isRangedThreatEntity } from './world-query/index.js';
 import { AUTONOMY_TIERS } from './autonomy-stack.js';
 
-const unavailable = (name: any): any => { throw new ContractError(E.NOT_CONNECTED, 'Body port not connected: ' + name); };
+export interface Point3D {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface FallWaterArbiterPort {
+  body: unknown;
+  dirty: boolean;
+  lease: { signal: AbortSignal; guard: () => void } | null;
+  pausedLease: unknown;
+  revoking: Promise<unknown> | null;
+  canPreempt(tier: number): boolean;
+  acquire(jobId: string, epoch: number, tier: number, opts?: { nonPreemptible?: boolean; action?: string | null }): { signal: AbortSignal; guard: () => void };
+  release(lease: unknown): void;
+  resume(lease: unknown): boolean;
+  markDirty?: (reason?: string) => void;
+}
+
+export interface FallWaterAuthority {
+  arbiter: FallWaterArbiterPort;
+  stopLatch: { halted: boolean; stopGeneration: number };
+  onPreempt: ((ctx?: Record<string, unknown>) => boolean | void) | null;
+  onRelease: ((report?: unknown) => void) | null;
+  onDirty: (() => void) | null;
+}
+
+export interface BodyPortOptions {
+  blockPolicy?: BlockWritePolicy;
+  confirmationTimeoutMs?: number;
+  digConfirmTimeoutMs?: number;
+  navigationMode?: string;
+}
+
+export interface BodyCapabilityContext {
+  guard: () => void;
+  jobId?: string;
+  epoch?: number;
+  stopGeneration?: number;
+  isReflex?: boolean;
+  reflexHazard?: string | null;
+  targetId?: number | string | null;
+  excludedEntityIds?: Set<number>;
+  signal?: AbortSignal;
+  [key: string]: unknown;
+}
+
+const unavailable = (name: string): any => { throw new ContractError(E.NOT_CONNECTED, 'Body port not connected: ' + name); };
 export class BodyPort extends EventEmitter {
   declare blockPolicy: BlockWritePolicy;
-  declare navigationMode: any;
+  declare navigationMode: string | undefined;
   declare autoDefend: boolean;
   declare fallWaterReflex: boolean;
   declare verifier: PlacementVerifier;
@@ -23,18 +70,18 @@ export class BodyPort extends EventEmitter {
   declare stopSampleAt: number | null;
   declare invSeq: number;
   declare driver: any;
-  declare profile: any;
-  declare view: any;
-  declare fallWaterAuthority: any;
-  declare autonomyAuthority: any;
-  declare lastFallWaterReport: any;
-  declare navigationMemory: any;
-  declare predictions: any;
-  declare clearRay: any;
-  declare blockProperties: any;
-  declare _activeHold: any;
+  declare profile: string | undefined;
+  declare view: TerrainView | undefined;
+  declare fallWaterAuthority: FallWaterAuthority | undefined;
+  declare autonomyAuthority: { stack: unknown; stopLatch: unknown; arbiter: unknown; isForegroundActive: unknown } | null | undefined;
+  declare lastFallWaterReport: Record<string, unknown> | undefined;
+  declare navigationMemory: { pendingDoors?: Set<string>; epoch?: number | null; dimension?: string | null } | undefined;
+  declare predictions: Map<unknown, unknown> | Set<string> | undefined;
+  declare clearRay: ((a: Point3D, b: Point3D) => boolean) | undefined;
+  declare blockProperties: ((pos: Point3D) => Record<string, unknown>) | undefined;
+  declare _activeHold: { item?: string } | null | undefined;
 
-  constructor({ blockPolicy = new BlockWritePolicy(), confirmationTimeoutMs, digConfirmTimeoutMs, navigationMode }: Record<string, any> = {}) {
+  constructor({ blockPolicy = new BlockWritePolicy(), confirmationTimeoutMs, digConfirmTimeoutMs, navigationMode }: BodyPortOptions = {}) {
     super();
     this.blockPolicy = blockPolicy;
     this.navigationMode = navigationMode;
@@ -47,19 +94,31 @@ export class BodyPort extends EventEmitter {
     this.stopSampleAt = null;
     this.invSeq = 0;
   }
-  setEpoch(epoch: any) { this.epoch = epoch; this.unreachableCache?.clear(); this.emit('epoch', epoch); }
-  readinessState() { return this.driver?.readinessState?.() ?? 'ready/available'; }
-  setStopGeneration(gen: any, sampleAt = Date.now()) {
+  setEpoch(epoch: number) { this.epoch = epoch; this.unreachableCache?.clear(); this.emit('epoch', epoch); }
+  readinessState(): string { return this.driver?.readinessState?.() ?? 'ready/available'; }
+  setStopGeneration(gen: number, sampleAt = Date.now()) {
     if (!Number.isSafeInteger(gen) || gen < this.stopGeneration) return;
     this.stopGeneration = gen;
     this.stopSampleAt = sampleAt;
   }
-  setAutonomyPolicy({ autoDefend, fallWaterReflex = false }: Record<string, any> = {}) {
+  setAutonomyPolicy({ autoDefend, fallWaterReflex = false }: { autoDefend?: boolean; fallWaterReflex?: boolean } = {}) {
     this.autoDefend = autoDefend !== false;
     this.fallWaterReflex = fallWaterReflex === true;
   }
   // Local host only. Share the actual BodySlot, never a second "idle" lock.
-  bindFallWaterArbiter(arbiter: any, stopLatch: any, { onPreempt = null, onRelease = null }: Record<string, any> = {}) {
+  bindFallWaterArbiter(
+    arbiter: FallWaterArbiterPort,
+    stopLatch: { halted: boolean; stopGeneration: number },
+    {
+      onPreempt = null,
+      onRelease = null,
+      onDirty = null,
+    }: {
+      onPreempt?: ((ctx?: Record<string, unknown>) => boolean | void) | null;
+      onRelease?: ((report?: unknown) => void) | null;
+      onDirty?: (() => void) | null;
+    } = {},
+  ) {
     if (arbiter?.body !== this || typeof stopLatch?.halted !== 'boolean')
       throw new ContractError(E.BAD_ARGUMENT, 'Fall-water requires this body’s arbiter and host stop latch.');
     if (onPreempt !== undefined && onPreempt !== null && typeof onPreempt !== 'function') {
@@ -68,9 +127,18 @@ export class BodyPort extends EventEmitter {
     if (onRelease !== undefined && onRelease !== null && typeof onRelease !== 'function') {
       throw new ContractError(E.BAD_ARGUMENT, 'Fall-water onRelease must be a function when provided.');
     }
-    this.fallWaterAuthority = { arbiter, stopLatch, onPreempt: onPreempt ?? null, onRelease: onRelease ?? null };
+    if (onDirty !== undefined && onDirty !== null && typeof onDirty !== 'function') {
+      throw new ContractError(E.BAD_ARGUMENT, 'Fall-water onDirty must be a function when provided.');
+    }
+    this.fallWaterAuthority = {
+      arbiter,
+      stopLatch,
+      onPreempt: onPreempt ?? null,
+      onRelease: onRelease ?? null,
+      onDirty: onDirty ?? null,
+    };
   }
-  requestFallWaterPreempt(context: Record<string, any> = {}) {
+  requestFallWaterPreempt(context: Record<string, unknown> = {}) {
     const authority = this.fallWaterAuthority;
     if (!authority) return false;
     const { arbiter, stopLatch, onPreempt } = authority;
@@ -88,11 +156,11 @@ export class BodyPort extends EventEmitter {
     const res = onPreempt(context);
     return res === undefined ? true : res;
   }
-  bindAutonomyStack(stack: any, stopLatch = null, { arbiter = null, isForegroundActive = null }: Record<string, any> = {}) {
+  bindAutonomyStack(stack: unknown, stopLatch: unknown = null, { arbiter = null, isForegroundActive = null }: Record<string, unknown> = {}) {
     this.autonomyAuthority = stack ? { stack, stopLatch, arbiter, isForegroundActive } : null;
     this.driver?.setAutonomyStack?.(stack, stopLatch, { arbiter, isForegroundActive });
   }
-  tryAcquireFallWaterLease({ epoch, stopGeneration, targetCells = null, cells = null, cell: targetCell = null }: Record<string, any> = {}) {
+  tryAcquireFallWaterLease({ epoch, stopGeneration, targetCells = null, cells = null, cell: targetCell = null }: { epoch?: number; stopGeneration?: number; targetCells?: Point3D[] | null; cells?: Point3D[] | null; cell?: Point3D | null } = {}) {
     const authority = this.fallWaterAuthority;
     if (!authority) return null;
     const { arbiter, stopLatch } = authority;
@@ -104,7 +172,7 @@ export class BodyPort extends EventEmitter {
           this.verifier.uncertainCells.has([Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)].join(','))
         );
       }
-      let snapPos = null;
+      let snapPos: Point3D | null = null;
       try { snapPos = this.snapshot?.()?.pos ?? null; } catch { snapPos = null; }
       if (!snapPos) return true;
       const px = Math.floor(snapPos.x), py = Math.floor(snapPos.y), pz = Math.floor(snapPos.z);
@@ -120,7 +188,7 @@ export class BodyPort extends EventEmitter {
       stopLatch.stopGeneration === stopGeneration && !arbiter.dirty;
     if (!allowed() || arbiter.lease || arbiter.revoking ||
         (arbiter.pausedLease && !arbiter.canPreempt?.(AUTONOMY_TIERS.VITAL_ESCAPE))) return null;
-    const lease = arbiter.acquire('fall-water', epoch, AUTONOMY_TIERS.VITAL_ESCAPE,
+    const lease = arbiter.acquire('fall-water', epoch!, AUTONOMY_TIERS.VITAL_ESCAPE,
       { nonPreemptible: true, action: 'fall-water' });
     let released = false;
     return {
@@ -129,10 +197,14 @@ export class BodyPort extends EventEmitter {
         lease.guard();
         if (!allowed()) throw new ContractError(E.INTERRUPTED, 'Fall-water authority changed.');
       },
-      release: (report: any) => {
+      release: (report: Record<string, unknown> | null | undefined) => {
         if (released) return;
         released = true;
-        if (report?.effects === FX.UNKNOWN && arbiter.body === this) arbiter.dirty = true;
+        if (report?.effects === FX.UNKNOWN && arbiter.body === this) {
+          if (typeof authority.onDirty === 'function') authority.onDirty();
+          else if (typeof arbiter.markDirty === 'function') arbiter.markDirty('fall_water_unknown');
+          else arbiter.dirty = true;
+        }
         arbiter.release(lease);
         if (report) {
           this.lastFallWaterReport = report;
@@ -146,8 +218,8 @@ export class BodyPort extends EventEmitter {
       },
     };
   }
-  hasActiveHazard(_hazard?: any) { return false; }
-  resampleReflex(intent?: any, _ctx?: any) {
+  hasActiveHazard(_hazard?: string) { return false; }
+  resampleReflex(intent?: Record<string, any>, _ctx?: Record<string, unknown>) {
     if (intent?.targetId != null && typeof this.nearbyEntities === 'function') {
       let entities;
       try { entities = this.nearbyEntities(32); } catch { entities = null; }
@@ -167,45 +239,45 @@ export class BodyPort extends EventEmitter {
     }
     return intent ?? null;
   }
-  recordForegroundAnchor(_opts?: any) {}
-  connect(profile: any, epoch: any) { return unavailable('connect'); }
-  waitForSpawn(_epoch?: any) { return unavailable('spawn'); }
+  recordForegroundAnchor(_opts?: unknown) {}
+  connect(_profile: string, _epoch: number) { return unavailable('connect'); }
+  waitForSpawn(_epoch?: number) { return unavailable('spawn'); }
   disconnect() { return unavailable('disconnect'); }
   stopControls() { return unavailable('stopControls'); } // Return true only after all controls and callbacks are quiescent.
-  releaseControlKeys(_opts?: any) {}
-  telemetry() { return null; }
-  tacticalFrame() { return null; }
+  releaseControlKeys(_opts?: unknown) {}
+  telemetry(): Record<string, unknown> | null { return null; }
+  tacticalFrame(): Record<string, unknown> | null { return null; }
   snapshot() { return unavailable('snapshot'); }
-  dimension() { return this.snapshot().dimension; }
-  blockAt(pos: any) { return unavailable('blockAt'); } // null means unloaded, never air.
+  dimension(): string { return this.snapshot().dimension; }
+  blockAt(_pos: Point3D) { return unavailable('blockAt'); } // null means unloaded, never air.
   terrain() { return this.view ??= new TerrainView(this); }
   workPose() { return WorldGeometry.pose({position:this.snapshot().pos}); }
-  observedBlock(pos: any): any { return null; }
-  navigationHost(_ctx?: any) { return unavailable('navigationHost'); }
-  navigate(goal: any,routeSpec: any,ctx: any) {
+  observedBlock(_pos: Point3D): Record<string, unknown> | null { return null; }
+  navigationHost(_ctx?: unknown) { return unavailable('navigationHost'); }
+  navigate(goal: unknown, routeSpec: unknown, ctx: Record<string, any>) {
     return new NavigationEngine({...this.navigationHost(ctx),body:this,terrain:this.terrain(),verifier:this.verifier,memory:ctx.memory,
       worldProfile:this.profile,blockPolicy:this.blockPolicy,dimension:()=>this.dimension()}).run(
-        ctx.leash && !goal.leash ? Goals.withLeash(goal,ctx.leash) : goal,routeSpec,ctx);
+        ctx.leash && !(goal as Record<string, unknown>).leash ? Goals.withLeash(goal,ctx.leash) : goal,routeSpec,ctx);
   }
-  probeNavigation(goalSet: any,routeSpec: any,ctx: any) { return unavailable('probeNavigation'); }
-  isPassable(pos: any) { return this.blockAt(pos) === 'air'; }
-  blocksSight(pos: any) { return this.blockAt(pos) !== 'air'; }
-  isFullBlock(name: any) { return unavailable('isFullBlock'); }
-  count(block: any, lastSlot = 45) { return this.snapshot().inventory[block] ?? 0; }
-  authoritativeCount(block: any, lastSlot = 45) { return this.count(block, lastSlot); }
+  probeNavigation(_goalSet: unknown, _routeSpec: unknown, _ctx: unknown) { return unavailable('probeNavigation'); }
+  isPassable(pos: Point3D) { return this.blockAt(pos) === 'air'; }
+  blocksSight(pos: Point3D) { return this.blockAt(pos) !== 'air'; }
+  isFullBlock(_name: string) { return unavailable('isFullBlock'); }
+  count(block: string, _lastSlot = 45) { return this.snapshot().inventory[block] ?? 0; }
+  authoritativeCount(block: string, lastSlot = 45) { return this.count(block, lastSlot); }
   authoritativeInventorySeq() { return this.invSeq; }
   slotSnapshot() { return unavailable('slotSnapshot'); }
-  authorize(action: any, pos: any) {
+  authorize(action: string, pos: Point3D) {
     const state = this.snapshot(), block = this.blockAt(pos);
     if (block === null) throw new ContractError(E.NO_PATH, 'Target chunk is not loaded.');
     this.blockPolicy.assertWrite({ action, pos, worldProfile: this.profile, dimension: state.dimension, isTargetEmpty: block === 'air' });
   }
-  findBlocks(opts: any) { return unavailable('findBlocks'); }
-  findBlocksAsync(opts: any, _ctx: any) { return Promise.resolve(this.findBlocks(opts)); }
-  worldSnapshot(scope: Record<string, any> = {}) {
+  findBlocks(_opts: Record<string, unknown>) { return unavailable('findBlocks'); }
+  findBlocksAsync(opts: Record<string, unknown>, _ctx?: unknown) { return Promise.resolve(this.findBlocks(opts)); }
+  worldSnapshot(scope: Record<string, unknown> = {}) {
     const dim = this.dimension() ?? 'overworld';
     const resolvedScope = { epoch: this.epoch, dimension: dim, ...(scope && typeof scope === 'object' ? scope : {}) };
-    const readCell = (pos: any) => {
+    const readCell = (pos: Point3D | null | undefined) => {
       if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) {
         return { state: 'unloaded', status: 'unloaded', loaded: false, uncertain: false, block: null, name: null, stateId: null, pos: null };
       }
@@ -231,7 +303,7 @@ export class BodyPort extends EventEmitter {
     };
     return { scope: resolvedScope, readCell, sectionRev: this._worldSectionRev() };
   }
-  observeBlocks({ positions, includeProps = false }: Record<string, any>, ctx?: any) {
+  observeBlocks({ positions, includeProps = false }: { positions: Point3D[]; includeProps?: boolean }, ctx?: { guard?: () => void }) {
     ctx?.guard?.();
     const originCell = cell(this.workPose().feet);
     for (const p of positions) {
@@ -242,12 +314,12 @@ export class BodyPort extends EventEmitter {
       }
     }
     const snap = this.worldSnapshot();
-    const blocks = positions.map((p: any) => {
+    const blocks = positions.map((p) => {
       const pos = { x: p.x, y: p.y, z: p.z };
-      const r: any = snap.readCell(pos);
+      const r: Record<string, unknown> = snap.readCell(pos);
       if (r?.state === 'known') {
         if (includeProps) {
-          const props = r.properties ?? this.blockProperties?.(pos) ?? {};
+          const props = (r.properties as Record<string, unknown> | undefined) ?? this.blockProperties?.(pos) ?? {};
           return { pos, state: 'known', block: r.block, properties: props };
         }
         return { pos, state: 'known', block: r.block };
@@ -257,9 +329,9 @@ export class BodyPort extends EventEmitter {
     });
     return { epoch: snap.scope.epoch, dimension: snap.scope.dimension, blocks };
   }
-  observeBox({ min, max, includeProps = false }: Record<string, any>, ctx?: any) {
+  observeBox({ min, max, includeProps = false }: { min: Point3D; max: Point3D; includeProps?: boolean }, ctx?: { guard?: () => void }) {
     ctx?.guard?.();
-    if (!min || !max || !['x', 'y', 'z'].every(k => Number.isSafeInteger(min[k]) && Number.isSafeInteger(max[k]))) {
+    if (!min || !max || !(['x', 'y', 'z'] as const).every(k => Number.isSafeInteger(min[k]) && Number.isSafeInteger(max[k]))) {
       throw new ContractError(E.BAD_ARGUMENT, 'Box "min" and "max" must have integer x, y, z.', {
         details: { wholeCallNotSent: true },
       });
@@ -285,12 +357,12 @@ export class BodyPort extends EventEmitter {
       });
     }
     const snap = this.worldSnapshot();
-    const palette: any[] = [];
-    const paletteMap = new Map();
-    const rle = [];
+    const palette: Array<string | { block: string; props: Record<string, unknown> | null }> = [];
+    const paletteMap = new Map<string, number>();
+    const rle: Array<[number, number]> = [];
     let complete = true;
-    const idxOf = (pos: any) => {
-      const r: any = snap.readCell(pos);
+    const idxOf = (pos: Point3D) => {
+      const r: Record<string, any> = snap.readCell(pos);
       if (r?.state !== 'known') {
         complete = false;
         const sentinel = r?.state === 'uncertain' ? 'uncertain' : 'unloaded';
@@ -349,10 +421,10 @@ export class BodyPort extends EventEmitter {
       complete,
     };
   }
-  toolSnapshot(scope: Record<string, any> = {}) {
+  toolSnapshot(scope: Record<string, unknown> = {}) {
     const snap = this.snapshot();
     const mcData = this.terrain()?.data ?? null;
-    const items: Array<Record<string, any>> = (Object.entries(snap.inventory ?? {}) as [string, any][])
+    const items: Array<{ name: string; count: number; slot: number | null; type: number | null }> = (Object.entries(snap.inventory ?? {}) as [string, number][])
       .filter(([, count]) => count > 0)
       .map(([name, count]) => ({ name, count, slot: null, type: mcData?.itemsByName?.[name]?.id ?? null }));
     if (snap.equipment?.hand) {
@@ -374,16 +446,16 @@ export class BodyPort extends EventEmitter {
       entityEffects: snap.effects ?? [],
     });
   }
-  _worldSectionRev() {
-    const wqProp = (this as any).worldQuery;
-    const wq = typeof wqProp === 'function' ? wqProp.call(this) : wqProp;
+  _worldSectionRev(): number {
+    const wqProp = (this as unknown as { worldQuery?: unknown }).worldQuery;
+    const wq = (typeof wqProp === 'function' ? wqProp.call(this) : wqProp) as { sectionRev?: number } | null | undefined;
     return wq?.sectionRev ?? 0;
   }
   threatSample() {
     const snap = this.snapshot();
-    const pose: any = this.workPose();
-    const entities = this.nearbyEntities?.(24) ?? snap.nearby ?? [];
-    const threats = entities.filter((e: any) => e && e.isValid !== false && !isPlayerEntity(e) && !isNonCombatEntity(e)).map((e: any) => {
+    const pose = this.workPose() as unknown as { feet: Point3D; eye: Point3D };
+    const entities: Array<Record<string, any>> = this.nearbyEntities?.(24) ?? snap.nearby ?? [];
+    const threats = entities.filter((e) => e && e.isValid !== false && !isPlayerEntity(e) && !isNonCombatEntity(e)).map((e) => {
       const dist = distance(e.pos, snap.pos);
       const visible = typeof this.clearRay === 'function'
         ? Boolean(this.clearRay(pose.eye, { x: e.pos.x, y: e.pos.y + 0.9, z: e.pos.z }))
@@ -426,23 +498,23 @@ export class BodyPort extends EventEmitter {
       rawEntities: entities,
     });
   }
-  findRecipes(_opts: any, _ctx?: any): any[] { return []; }
+  findRecipes(_opts: Record<string, unknown>, _ctx?: unknown): Array<Record<string, unknown>> { return []; }
   inspectWindow() { return unavailable('inspectWindow'); }
-  wait(opts: any, ctx: any) { return unavailable('wait'); }
-  look(opts: any, ctx: any) { return unavailable('look'); }
-  control(opts: any, ctx: any) { return unavailable('control'); }
-  move(opts: any, ctx: any) { return unavailable('move'); }
-  equipItem(opts: any, ctx: any) { return unavailable('equipItem'); }
-  use(opts: any, ctx: any) { return unavailable('use'); }
-  digAt(opts: any, ctx: any) { return unavailable('digAt'); }
-  attackEntity(opts: any, ctx: any) { return unavailable('attackEntity'); }
-  drop(opts: any, ctx: any) { return unavailable('drop'); }
-  window(opts: any, ctx: any) { return unavailable('window'); }
-  preparePlacement(packet: any, ctx: any) { return unavailable('preparePlacement'); }
-  placementInput(packet: any, ctx: any) { return unavailable('placementInput'); }
-  sendPlacement(packet: any, ctx: any) { return unavailable('sendPlacement'); }
-  nearbyEntities(radius: any, origin?: any, username?: any) { return unavailable('nearbyEntities'); }
-  knownContainers(_radius?: any, _origin?: any): any[] { return []; }
+  wait(_opts: Record<string, unknown>, _ctx: unknown) { return unavailable('wait'); }
+  look(_opts: Record<string, unknown>, _ctx: unknown) { return unavailable('look'); }
+  control(_opts: Record<string, unknown>, _ctx: unknown) { return unavailable('control'); }
+  move(_opts: Record<string, unknown>, _ctx: unknown) { return unavailable('move'); }
+  equipItem(_opts: Record<string, unknown>, _ctx: unknown) { return unavailable('equipItem'); }
+  use(_opts: Record<string, unknown>, _ctx: unknown) { return unavailable('use'); }
+  digAt(_opts: Point3D, _ctx: unknown) { return unavailable('digAt'); }
+  attackEntity(_opts: Record<string, unknown>, _ctx: unknown) { return unavailable('attackEntity'); }
+  drop(_opts: Record<string, unknown>, _ctx: unknown) { return unavailable('drop'); }
+  window(_opts: Record<string, unknown>, _ctx: unknown) { return unavailable('window'); }
+  preparePlacement(_packet: Record<string, unknown>, _ctx: unknown) { return unavailable('preparePlacement'); }
+  placementInput(_packet: Record<string, unknown>, _ctx: unknown) { return unavailable('placementInput'); }
+  sendPlacement(_packet: Record<string, unknown>, _ctx: unknown) { return unavailable('sendPlacement'); }
+  nearbyEntities(_radius: number, _origin?: Point3D | null, _username?: string) { return unavailable('nearbyEntities'); }
+  knownContainers(_radius?: number, _origin?: Point3D | null): Array<Record<string, unknown>> { return []; }
   bedWorks() {
     try {
       const dim = this.dimension?.();
@@ -452,32 +524,39 @@ export class BodyPort extends EventEmitter {
     } catch {}
     return true;
   }
-  express(_kind: any, _opts = {}) { return false; }
-  lookAt(point: any, ctx: any) { return unavailable('lookAt'); }
-  droppedItems(radius: any, origin?: any) { return unavailable('droppedItems'); }
-  chat(line: any) { return unavailable('chat'); }
+  express(_kind: string, _opts: Record<string, unknown> = {}) { return false; }
+  lookAt(_point: Point3D, _ctx: unknown) { return unavailable('lookAt'); }
+  droppedItems(_radius: number, _origin?: Point3D | null) { return unavailable('droppedItems'); }
+  chat(_line: string) { return unavailable('chat'); }
 
-  execute(id: any, raw: any, ctx: any) {
+  execute(id: string, raw: unknown, ctx: BodyCapabilityContext) {
     // The daemon owns receipts for its leased reflex, including failures that
     // occur before entering the body. Standalone reflex callers use this sink.
     if (!ctx.isReflex || ctx.jobId==='reflex' && ctx.action===id) return this.#execute(id,raw,ctx);
-    const meta=(this as any).reflexContext?.(id,raw,ctx);
+    const selfWithReflex = this as unknown as {
+      reflexContext?: (id: string, raw: unknown, ctx: BodyCapabilityContext) => Record<string, unknown> | undefined;
+      recordReflexOutcome?: (entry: Record<string, unknown>) => void;
+    };
+    const meta=selfWithReflex.reflexContext?.(id,raw,ctx);
     const scope={...meta,id,args:raw,epoch:ctx.epoch??this.epoch,
       stopGeneration:ctx.stopGeneration??this.stopGeneration,
       hazard:ctx.reflexHazard??meta?.hazard,targetId:ctx.targetId??meta?.targetId};
-    const success=(result: any)=>{(this as any).recordReflexOutcome?.({...scope,result});return result;};
-    const failure=(error: any)=>{
-      try {(this as any).recordReflexOutcome?.({...scope,error,threw:true});} finally {throw error;}
+    const success=(result: unknown)=>{selfWithReflex.recordReflexOutcome?.({...scope,result});return result;};
+    const failure=(error: unknown)=>{
+      try {selfWithReflex.recordReflexOutcome?.({...scope,error,threw:true});} finally {throw error;}
     };
-    let result;
+    let result: unknown;
     try {result=this.#execute(id,raw,ctx);} catch (error) {return failure(error);}
-    return typeof result?.then==='function' ? Promise.resolve(result).then(success,failure) : success(result);
+    return typeof (result as { then?: unknown } | null)?.then==='function'
+      ? Promise.resolve(result).then(success,failure)
+      : success(result);
   }
 
-  #execute(id: any, raw: any, ctx: any) {
-    const a: any = validateCapabilityArgs(id, raw);
+  #execute(id: string, raw: unknown, ctx: BodyCapabilityContext) {
+    const a: Record<string, any> = validateCapabilityArgs(id, raw);
     ctx.guard();
-    if ((this as any).excludedDropIds && !ctx.excludedEntityIds) ctx = { ...ctx, excludedEntityIds: (this as any).excludedDropIds };
+    const selfDrops = (this as unknown as { excludedDropIds?: Set<number> }).excludedDropIds;
+    if (selfDrops && !ctx.excludedEntityIds) ctx = { ...ctx, excludedEntityIds: selfDrops };
     switch (id) {
       case 'mc.observe': {
         if (a.what === 'state') return { ...this.snapshot(), activeJob: ctx.jobId };
@@ -520,17 +599,17 @@ export class BodyPort extends EventEmitter {
         if (a.kind === 'entities') {
           const origin = a.origin ?? this.workPose().feet;
           const defs = this.terrain()?.data?.entitiesByName;
-          const catOf = (e: any) => e.category ?? (isPlayerEntity(e) ? 'player' : isHostileEntity(e, defs) ? 'hostile' : 'passive');
+          const catOf = (e: Record<string, any>) => e.category ?? (isPlayerEntity(e) ? 'player' : isHostileEntity(e, defs) ? 'hostile' : 'passive');
           const entities = (this.nearbyEntities(a.radius, a.origin, a.username) ?? [])
-            .filter((e: any) => e && !e.item && e.name !== 'item' && (!a.name || e.name === a.name) && (!a.category || catOf(e) === a.category))
-            .filter((e: any) => a.username === undefined || e.username === a.username || e.name === a.username)
-            .filter((e: any) => (e.pos ? distance(e.pos, origin) <= a.radius : (e.distance === undefined || e.distance <= a.radius)))
-            .map((e: any) => {
+            .filter((e: Record<string, any>) => e && !e.item && e.name !== 'item' && (!a.name || e.name === a.name) && (!a.category || catOf(e) === a.category))
+            .filter((e: Record<string, any>) => a.username === undefined || e.username === a.username || e.name === a.username)
+            .filter((e: Record<string, any>) => (e.pos ? distance(e.pos, origin) <= a.radius : (e.distance === undefined || e.distance <= a.radius)))
+            .map((e: Record<string, any>) => {
               const dist = e.pos ? Number(distance(e.pos, origin).toFixed(2)) : e.distance;
               const category = catOf(e);
               return { ...e, category, ...(dist !== undefined && { distance: dist }) };
             });
-          entities.sort((x: any, y: any) => ((x.distance ?? 0) - (y.distance ?? 0)) || ((x.id ?? 0) - (y.id ?? 0)));
+          entities.sort((x: Record<string, any>, y: Record<string, any>) => ((x.distance ?? 0) - (y.distance ?? 0)) || ((x.id ?? 0) - (y.id ?? 0)));
           return entities.slice(0, a.limit);
         }
         if (a.kind === 'drops') {

@@ -2,7 +2,7 @@ import { ContractError } from '../../contracts/index.js';
 import { EntityIndex, NavigationMovements, naturalScaffolds, navigationMiningTools, routeSpec, startMove, toolAdmits } from './movements.js';
 import { JourneyExits, TripMemory, GlobalOscillationWatchdog } from './stuck-watchdog.js';
 import { Executor, NavigationStop } from './executor.js';
-import { Goals, navigationGoal } from './goals.js';
+import { GoalSet, Goals, navigationGoal } from './goals.js';
 import { cell, key, offset, distance, pickupOffset, withinPickupBox } from './terrain.js';
 import { stanceBucket, stanceCenter } from './stance-graph.js';
 import { edit, eligibleContinuousDry, eligibleContinuousWater, elevationCorridor, footprintCorridor, groundCorridor, jumpCorridor, sweptBodyClear, waterCorridor } from './corridor.js';
@@ -159,7 +159,22 @@ export class NavigationEngine {
       if (verifier?.uncertainCells?.has(k)) return true;
       return Boolean(typeof base.isWriteFencedFn!=='function' && base.isCellUncertain?.(k,c));
     };
-    const terrain=base.withFenceOverrides({ isNavBlockedKey, isWriteFencedKey });
+    const hasActiveNavFences=()=>{
+      if (memory.epoch===epoch && memory.dimension===dimension && memory.pendingDoors.size>0) return true;
+      if (typeof base.hasActiveNavFencesFn==='function') {
+        if (base.hasActiveNavFencesFn()) return true;
+        if (typeof base.isNavBlockedFn==='function') return false;
+      } else if (typeof base.isNavBlockedFn==='function' || typeof base.isCellUncertain==='function') {
+        return true;
+      }
+      if (typeof verifier?.hasActiveNavFences==='function') {
+        if (verifier.hasActiveNavFences()) return true;
+      } else if (typeof verifier?.isGeometryUncertain==='function' || (verifier?.uncertainCells?.size ?? 0)>0) {
+        return true;
+      }
+      return false;
+    };
+    const terrain=base.withFenceOverrides({ isNavBlockedKey, isWriteFencedKey, hasActiveNavFences });
     const opts=typeof input==='string'?{mode:input}:input;
     const route=typeof value.route==='string'?{mode:value.route}:value.route;
     const goal=navigationGoal(value,terrain), edits={broken:0,placed:0,opened:0}, timing=tripTiming();
@@ -268,15 +283,28 @@ export class NavigationEngine {
     let invRevision=0;
     const onInventory=(p: any)=>{
       if (p?.epoch!=null && p.epoch!==epoch) return;
+      memory.invalidateMiningCache?.();
       if (!ex.pendingWrite) invRevision++;
     };
     const update=(p: any)=>{
       if (p.epoch!==epoch || (p.dimension!==undefined && p.dimension!==dimension) || host.dimension()!==dimension) return;
+      if (p.pos) {
+        base.invalidatePos?.(p.pos);
+        terrain.invalidatePos?.(p.pos);
+      }
       if (ex.serverBlock(p) && p.pos) triedExits.edited(p.pos);
       if (!probe && p.pos) memory.serverBlock(p);
     };
     const chunk=(p: any,load=false)=>{
       ex.invalidate(p,true,load);
+      if (!p) {
+        base.clearSubchunkCache?.();
+        terrain.clearSubchunkCache?.();
+      } else {
+        const cx=Math.floor(p.x/16), cz=Math.floor(p.z/16);
+        base.invalidateColumn?.(cx,cz);
+        terrain.invalidateColumn?.(cx,cz);
+      }
       if (probe) return;
       if (!p) { memory.edges.clear();regions?.clear();return; }
       regions?.invalidate(p);
@@ -298,9 +326,16 @@ export class NavigationEngine {
     bot.on('chunkColumnLoad',onChunkLoad);bot.on('chunkColumnUnload',onChunkUnload);
     for (const e of ['entityMoved','entitySpawn','entityGone']) bot.on(e,entity);
 
-    const makePlan=(stance: any,{prefix=false,job}: Record<string, any>={})=>{
-      const view=terrain.cached(), seq=ex.changeSeq, planInvRev=invRevision;
-      const supply=spec.maxPlace>edits.placed ? naturalScaffolds
+    const buildMoves=(
+      view: any,
+      target: any,
+      stance: any,
+      moveSpec: any=spec,
+      hasBreakBudget=moveSpec.maxBreak>edits.broken,
+      hasPlaceBudget=moveSpec.maxPlace>edits.placed,
+      goalKey?: string
+    )=>{
+      const supply=hasPlaceBudget ? naturalScaffolds
         .map(name=>({name,count:body.authoritativeCount?.(name)??0})).filter(s=>s.count>0) : [];
       const material=(supply.find(s=>s.name===bot.heldItem?.name)??supply[0])?.name;
       // Planning captures one immutable tool snapshot; liveCheck stays false
@@ -314,8 +349,36 @@ export class NavigationEngine {
           }
         : null;
       const toolHost=planningToolSnapshot ? {...host,toolSnapshot:()=>planningToolSnapshot} : host;
-      const frozen=goal.snapshot?.()??goal;
       const canSprint=ex.motion.canSprint();
+      const bridgeSupply=hasPlaceBudget?scaffoldSupply(host,naturalScaffolds):[];
+      const stockRevision=JSON.stringify([supply,planningToolSnapshot?.usableTools?.map((t: any)=>[t.slot,t.name,t.damage])]);
+      const writeFences=verifier
+        ? {has:(k: any)=>Boolean(verifier.isWriteLocked?.(k) || verifier.uncertainCells?.has(k) || base.isWriteFencedFn?.(k))}
+        : (typeof base.isWriteFencedFn==='function' ? {has:(k: any)=>Boolean(base.isWriteFencedFn(k))} : undefined);
+      const moves=new NavigationMovements({terrain:view,spec:moveSpec,blockPolicy,worldProfile,dimension,
+        memory:scopedMemory,
+        entities:new EntityIndex(bot.entities,bot.entity),scaffold:material,parkourAvailable:moveSpec.allowParkour && canSprint,
+        sprintAvailable:canSprint && !host.advanceVoxel && !flatArea,
+        scaffoldCount:supply.reduce((n,s)=>n+s.count,0),goal:target,miningCost:host.miningCost,
+        bridgeSupply,...(goalKey!==undefined && {goalKey}),stockRevision,
+        avoidDrops:host.excludedDrops?.()??[],
+        placeConfirmTailMs:memory.placeConfirmTailMs,confirmedBase:ex.confirmedBase,
+        oxygenLevel:ex.oxygenLevel(),airSupply:ex.motion.airSupply?.(),
+        helmet:bot.inventory?.slots?.[5]??null,effects:bot.entity?.effects??null,
+        lockedCells:writeFences,startPos:stance,
+        toolBudget:hasBreakBudget ? navigationMiningTools(toolHost,{liveCheck:false}) : undefined,
+        hasTool:(b: any)=>toolAdmits(toolHost,b,{liveCheck:false})});
+      if (flatArea || goal.allowsEdge) {
+        const neighbors=moves.neighbors;
+        moves.neighbors=function*(from) {
+          for (const edge of neighbors.call(this,from)) yield edge && permittedEdge(edge,view)?edge:null;
+        };
+      }
+      return { moves, material };
+    };
+    const makePlan=(stance: any,{prefix=false,job}: Record<string, any>={})=>{
+      const view=terrain.cached(), seq=ex.changeSeq, planInvRev=invRevision;
+      const frozen=goal.snapshot?.()??goal;
       const goalKey=JSON.stringify([frozen.kind,frozen.intent,frozen.point,frozen.targets,frozen.journeySpec,
         frozen.directTargets?.(),frozen.revisionKey?.(),frozen.requireCover,frozen.radius,frozen.leash,
         spec.mode,spec.maxBreak,spec.maxPlace]);
@@ -325,32 +388,8 @@ export class NavigationEngine {
       const allowsMatch=(p: any,t: any)=>p.from ? !scopedMemory?.has(p.from,p,p.signature,arrivalKey,t) : !omitOrigin;
       const target={...frozen,match:(p: any,t: any)=>allowsMatch(p,t)?frozen.match(p,t):{ids:[],count:0},
         matchSteps:frozen.matchSteps && function*(p: any,t: any){ if (allowsMatch(p,t)) yield* frozen.matchSteps(p,t); }};
-
-      const bridgeSupply=spec.maxPlace>edits.placed?scaffoldSupply(host,naturalScaffolds):[];
-      const stockRevision=JSON.stringify([supply,planningToolSnapshot?.usableTools?.map((t: any)=>[t.slot,t.name,t.damage])]);
-      const writeFences=verifier
-        ? {has:(k: any)=>Boolean(verifier.isWriteLocked?.(k) || verifier.uncertainCells?.has(k) || base.isWriteFencedFn?.(k))}
-        : (typeof base.isWriteFencedFn==='function' ? {has:(k: any)=>Boolean(base.isWriteFencedFn(k))} : undefined);
-      const moves=new NavigationMovements({terrain:view,spec,blockPolicy,worldProfile,dimension,
-        memory:scopedMemory,
-        entities:new EntityIndex(bot.entities,bot.entity),scaffold:material,parkourAvailable:spec.allowParkour && canSprint,
-        sprintAvailable:canSprint && !host.advanceVoxel && !flatArea,
-        scaffoldCount:supply.reduce((n,s)=>n+s.count,0),goal:target,miningCost:host.miningCost,
-        bridgeSupply,goalKey,stockRevision,
-        avoidDrops:host.excludedDrops?.()??[],
-        placeConfirmTailMs:memory.placeConfirmTailMs,confirmedBase:ex.confirmedBase,
-        oxygenLevel:ex.oxygenLevel(),airSupply:ex.motion.airSupply?.(),
-        helmet:bot.inventory?.slots?.[5]??null,effects:bot.entity?.effects??null,
-        lockedCells:writeFences,startPos:stance,
-        toolBudget:spec.maxBreak>edits.broken ? navigationMiningTools(toolHost,{liveCheck:false}) : undefined,
-        hasTool:(b: any)=>toolAdmits(toolHost,b,{liveCheck:false})});
+      const { moves, material }=buildMoves(view,target,stance,spec,spec.maxBreak>edits.broken,spec.maxPlace>edits.placed,goalKey);
       const start=startMove(moves.graph.identify(stance),spec.maxBreak-edits.broken,spec.maxPlace-edits.placed,edits.opened);
-      if (flatArea || goal.allowsEdge) {
-        const neighbors=moves.neighbors;
-        moves.neighbors=function*(from) {
-          for (const edge of neighbors.call(this,from)) yield edge && permittedEdge(edge,view)?edge:null;
-        };
-      }
       return planner.plan(start,moves,target,{prefix,allowEditPrefix:!job,triedExit:(from: any,to: any)=>triedExit(from,to,goalKey),
         stopped:()=>job?.stopped===true,invalid:()=>ex.snapshotChanged({seq,view})}).then(plan=>{
           const reason=plan.path && goal.constraints?.checkPickupPath?.(plan.path,moves);
@@ -474,40 +513,41 @@ export class NavigationEngine {
       while (!flatArea && endIdx<path.length && pred(path[endIdx])) endIdx++;
       return path.slice(i,endIdx);
     };
-    let steppedSinceLastOsc=false;
+    let steppedSinceLastOsc=false, localRepairs=0, isRepairedPlan=false, repairEndIdx=0;
     async function execute() {
       let departure: any;
-      const reject=(reason: any,edge: any,from: any)=>{
+      const reject=(reason: any,edge: any,from: any,index=0)=>{
         ex.clear();
-        return {reason,edge,from,departure};
+        return {reason,edge,from,departure,index};
       };
       let commitmentChecked=false;
       for (let i=0;i<(plan.path?.length??0);) {
         guard();
+        const stepStart=i;
         const edge=plan.path[i], from=ex.stance();
         departure=ex.pose();
         if (!from || key(from)!==key(edge.from) || (from.medium??'ground')!==(edge.requiredSupport?.medium??edge.from.medium??'ground') ||
             (from.recenter && goal.kind!=='retreat' && !canEnterEdgeDirectly(from,edge)))
-          return reject('changed',edge,from);
+          return reject('changed',edge,from,i);
         try {
           const checkPlan=()=>{
             if (ex.snapshotChanged(plan,i))
               throw new NavigationStop('changed');
           };
           checkPlan();
-          if (!permittedEdge(edge,terrain)) return reject('changed',edge,from);
+          if (!permittedEdge(edge,terrain)) return reject('changed',edge,from,i);
           if (!commitmentChecked && edgeHasEdit(edge)) {
             const allowedPrefixEdit=isAllowedPrefixEditWitness(plan);
             if (plan.invRevision!==invRevision || plan.kind!=='goal' && !allowedPrefixEdit)
-              return reject('changed',edge,from);
+              return reject('changed',edge,from,i);
             const commitment=new Map();
             for (const e of plan.path.slice(i)) if (e.toPlace?.length) {
-              if (plan.kind!=='goal' && plan.safePlacePrefix!==true) return reject('changed',edge,from);
+              if (plan.kind!=='goal' && plan.safePlacePrefix!==true) return reject('changed',edge,from,i);
               const name=e.material??plan.material;
               commitment.set(name,(commitment.get(name)??0)+e.toPlace.length);
             }
             for (const [material,count] of commitment) if (body.authoritativeCount(material)<count)
-              return reject('missing_scaffold',edge,from);
+              return reject('missing_scaffold',edge,from,i);
             commitmentChecked=true;
           }
           const occupied=ex.occupied(edge,from);
@@ -533,12 +573,20 @@ export class NavigationEngine {
           };
           if (continuousDry) {
             steppedSinceLastOsc=true;
+            const chainStart=i;
             const chain=sliceRun(plan.path,i,eligible);
             i+=chain.length;
             const r=await ex.motion.followGround(chain,from,plan.kind==='prefix'?{takeContinuation:makeContinuation(eligible)}:{});
-            if (!r.reached) return reject(r.reason,chain[r.index]??edge,ex.stance()??from);
+            if (!r.reached) {
+              const failedEdge=chain[r.index??0]??edge;
+              const failedIdx=plan.path?.[chainStart+(r.index??0)]===failedEdge
+                ? chainStart+(r.index??0)
+                : Math.max(0,plan.path?.indexOf(failedEdge)??chainStart);
+              return reject(r.reason,failedEdge,ex.stance()??from,failedIdx);
+            }
           } else if (continuousWater) {
             steppedSinceLastOsc=true;
+            const chainStart=i;
             const chain=sliceRun(plan.path,i,eligibleWater);
             i+=chain.length;
             const nextEdge=plan.path[i];
@@ -547,7 +595,13 @@ export class NavigationEngine {
               ...(plan.kind==='prefix' && {takeContinuation:makeContinuation(eligibleWater)}),
               clearAfter,
             });
-            if (!r.reached) return reject(r.reason,chain[r.index]??edge,ex.stance()??from);
+            if (!r.reached) {
+              const failedEdge=chain[r.index??0]??edge;
+              const failedIdx=plan.path?.[chainStart+(r.index??0)]===failedEdge
+                ? chainStart+(r.index??0)
+                : Math.max(0,plan.path?.indexOf(failedEdge)??chainStart);
+              return reject(r.reason,failedEdge,ex.stance()??from,failedIdx);
+            }
           } else {
             steppedSinceLastOsc=true;
             const prevEdge=i>0?plan.path[i-1]:null, nextEdge=plan.path[i+1];
@@ -562,21 +616,232 @@ export class NavigationEngine {
         } catch(err: any) {
           await ex.clear();
           if (!transient.has(err.reason) || ex.pendingWrite) throw err;
-          return {reason:err.reason,edge,from,departure};
+          return {reason:err.reason,edge,from,departure,index:stepStart};
         }
         const st=ex.stance(), nextEdge=plan.path[i], landed=plan.path[i-1];
         const okAtStance=st && key(st)===key(landed) && (st.medium??'ground')===(landed.completionCondition??landed.medium??'ground');
-        if (!okAtStance) return reject('changed',landed,from);
+        if (!okAtStance) return reject('changed',landed,from,i-1);
         if (edgeHasEdit(edge)) regions?.observe(edge.from,edge);
         if (st.recenter && goal.kind!=='retreat' &&
             !(nextEdge ? canEnterEdgeDirectly(st,nextEdge) : plan.kind==='prefix' || stoppedAtLivePose(st))) {
           if (!await ex.motion.recenter(st) || flatArea && !flatArea(ex.pose()))
-            return reject(flatArea ? 'no_stance' : 'recenter_failed',landed,st);
+            return reject(flatArea ? 'no_stance' : 'recenter_failed',landed,st,i-1);
+        }
+        if (!isRepairedPlan || i>=repairEndIdx) {
+          localRepairs=0;
+          isRepairedPlan=false;
         }
         frontier=observed=ex.pose();
       }
       return null;
     }
+
+    const tryLocalRepair=async(failed: any,currentPlan: any,failIndex: number)=>{
+      if (
+        probe ||
+        flatArea ||
+        ex.pendingWrite ||
+        ex.bridgeBrake ||
+        ex.confirmedBase ||
+        !['changed','blocked_entity','stuck'].includes(failed?.reason) ||
+        localRepairs>=2 ||
+        !Array.isArray(currentPlan?.path) ||
+        failIndex<0 ||
+        currentPlan.path.length<=failIndex+1 ||
+        currentPlan.path[failIndex]?.bridge ||
+        currentPlan.path[failIndex]?.foothold ||
+        currentPlan.path[failIndex]?.parkour
+      ) {
+        return null;
+      }
+      const failedEdge=currentPlan.path[failIndex];
+      if (
+        failed?.reason!=='blocked_entity' &&
+        failedEdge?.from &&
+        !ex.corridorChanged(currentPlan.seq,edgeCorridorBounds(failedEdge.from,failedEdge)) &&
+        failed?.departure &&
+        distance(ex.pose(),failed.departure)<=.2
+      ) {
+        return null;
+      }
+      if (ex.motion.hazard()) return null;
+      const liveStance=ex.stance();
+      if (!liveStance) return null;
+
+      interface RejoinCandidate {
+        joinIdx: number;
+        pos: { x: number; y: number; z: number };
+        medium: string;
+        suffixBroken: number;
+        suffixPlaced: number;
+        suffixOpened: number;
+        suffixMaterials: Map<string, number>;
+      }
+      const rawSlice=currentPlan.path.slice(failIndex+1,Math.min(currentPlan.path.length,failIndex+5));
+      const validCands: RejoinCandidate[]=[];
+      for (let offsetIdx=0;offsetIdx<rawSlice.length;offsetIdx++) {
+        const cand=rawSlice[offsetIdx];
+        const joinIdx=failIndex+1+offsetIdx;
+        if (cand.bridge || cand.foothold || currentPlan.path[joinIdx+1]?.bridge || currentPlan.path[joinIdx+1]?.foothold) continue;
+        const med=cand.medium ?? 'ground';
+        const b=terrain.at(cand);
+        if (!b || !b.loaded || b.fenced || b.isHazard) continue;
+        if (med==='ground') {
+          const sy=terrain.surfaceAt(cand);
+          if (sy===null || Math.abs(sy-cand.y)>1e-4 || b.isWater) continue;
+        } else if (med==='water') {
+          if (!b.isWaterVolume || !terrain.hasBodyClearance(cand)) continue;
+        } else if (med==='climb') {
+          if (!b.isClimbable || !terrain.hasBodyClearance(cand)) continue;
+        } else {
+          continue;
+        }
+        let suffixBroken=0, suffixPlaced=0, suffixOpened=0;
+        const suffixMaterials=new Map<string, number>();
+        for (const e of currentPlan.path.slice(joinIdx+1)) {
+          suffixBroken+=e.toBreak?.length ?? 0;
+          suffixPlaced+=e.toPlace?.length ?? 0;
+          suffixOpened+=e.toUse?.length ?? 0;
+          if (e.toPlace?.length) {
+            const matName=e.material ?? currentPlan.material;
+            if (matName) suffixMaterials.set(matName,(suffixMaterials.get(matName)??0)+e.toPlace.length);
+          }
+        }
+        if ((suffixBroken+suffixPlaced+suffixOpened)>0 && currentPlan.invRevision!==invRevision) continue;
+        validCands.push({
+          joinIdx,
+          pos:{ x:cand.x, y:cand.y, z:cand.z },
+          medium:med,
+          suffixBroken,
+          suffixPlaced,
+          suffixOpened,
+          suffixMaterials,
+        });
+      }
+      if (!validCands.length) return null;
+
+      const minSuffixBroken=Math.min(...validCands.map(c=>c.suffixBroken));
+      const minSuffixPlaced=Math.min(...validCands.map(c=>c.suffixPlaced));
+      const allowRepairEdits=currentPlan.kind==='goal' || isAllowedPrefixEditWitness(currentPlan);
+      const maxLocalBreak=allowRepairEdits ? Math.max(0,spec.maxBreak-edits.broken-minSuffixBroken) : 0;
+      const maxLocalPlace=allowRepairEdits ? Math.max(0,spec.maxPlace-edits.placed-minSuffixPlaced) : 0;
+
+      const repairView=terrain.cached(), repairSeq=ex.changeSeq, repairInvRev=invRevision;
+      const repairSpec=routeSpec({
+        ...spec,
+        maxBreak:maxLocalBreak,
+        maxPlace:maxLocalPlace,
+        searchTimeoutMs:30,
+        firstSegmentMs:30,
+      });
+      const candById=new Map<string, RejoinCandidate>();
+      const goalTargets=validCands.map(c=>{
+        const id=String(c.joinIdx);
+        candById.set(id,c);
+        return { id, ref:c.pos, geometry:{ radius:0 } };
+      });
+      const compiled=navigationGoal(
+        new GoalSet({ kind:'point', selection:'first', targets:goalTargets }),
+        repairView
+      );
+      const repairGoal: Record<string, unknown>={
+        ...compiled,
+        ...(goal.forbidsEdit && { forbidsEdit:goal.forbidsEdit }),
+        ...(goal.editExcluded && { editExcluded:goal.editExcluded }),
+        ...(goal.allowsEdge && { allowsEdge:goal.allowsEdge }),
+      };
+      const finalRepairGoal=goal.leash ? Goals.withLeash(repairGoal,goal.leash) : repairGoal;
+      const { moves:repairMoves, material:repairMaterial }=buildMoves(
+        repairView,
+        finalRepairGoal,
+        liveStance,
+        repairSpec,
+        maxLocalBreak>0,
+        maxLocalPlace>0,
+        currentPlan.goalKey
+      );
+      const repairStart=startMove(
+        repairMoves.graph.identify(liveStance),
+        maxLocalBreak,
+        maxLocalPlace,
+        edits.opened
+      );
+      const repairPlanner=new TripPlanner({
+        spec:repairSpec,
+        timing,
+        now,
+        guard:()=>guard('search_budget'),
+        deadlineMs:end,
+        regions:null,
+      });
+      const detourPlan=await awaitPlan(()=>repairPlanner.plan(repairStart,repairMoves,finalRepairGoal,{
+        prefix:false,
+        stopped:()=>false,
+        invalid:()=>ex.snapshotChanged({ seq:repairSeq, view:repairView }),
+      }));
+      if (!detourPlan || detourPlan.kind!=='goal') return null;
+
+      const detourTail=detourPlan.path.at(-1) ?? liveStance;
+      let matchedCand: RejoinCandidate | null=null;
+      for (const id of detourPlan.match?.ids ?? []) {
+        const cand=candById.get(String(id));
+        if (cand && stanceBucket(detourTail)===stanceBucket(currentPlan.path[cand.joinIdx])) {
+          matchedCand=cand;
+          break;
+        }
+      }
+      if (!matchedCand) {
+        for (const cand of validCands) {
+          if (stanceBucket(detourTail)===stanceBucket(currentPlan.path[cand.joinIdx])) {
+            matchedCand=cand;
+            break;
+          }
+        }
+      }
+      if (!matchedCand) return null;
+
+      let detourBroken=0, detourPlaced=0, detourOpened=0;
+      const totalPlaceMaterials=new Map(matchedCand.suffixMaterials);
+      for (const e of detourPlan.path) {
+        detourBroken+=e.toBreak?.length ?? 0;
+        detourPlaced+=e.toPlace?.length ?? 0;
+        detourOpened+=e.toUse?.length ?? 0;
+        if (e.toPlace?.length) {
+          const matName=e.material ?? repairMaterial;
+          if (matName) totalPlaceMaterials.set(matName,(totalPlaceMaterials.get(matName)??0)+e.toPlace.length);
+        }
+      }
+      if (edits.broken+detourBroken+matchedCand.suffixBroken>spec.maxBreak) return null;
+      if (edits.placed+detourPlaced+matchedCand.suffixPlaced>spec.maxPlace) return null;
+      if (
+        (detourBroken+detourPlaced+detourOpened+matchedCand.suffixBroken+matchedCand.suffixPlaced+matchedCand.suffixOpened)>0 &&
+        (invRevision!==repairInvRev || currentPlan.invRevision!==invRevision)
+      ) {
+        return null;
+      }
+      for (const [matName,count] of totalPlaceMaterials) {
+        if ((body.authoritativeCount?.(matName)??0)<count) return null;
+      }
+      if (goal.allowsEdge && !detourPlan.path.every((e: any)=>goal.allowsEdge(e))) return null;
+      if (ex.snapshotChanged({ seq:repairSeq, view:repairView })) return null;
+
+      const splicedPath=[...detourPlan.path,...currentPlan.path.slice(matchedCand.joinIdx+1)];
+      if (!splicedPath.length) return null;
+      return {
+        plan:{
+          ...currentPlan,
+          path:splicedPath,
+          seq:repairSeq,
+          view:repairView,
+          invRevision:repairInvRev,
+          material:repairMaterial ?? currentPlan.material,
+          _pathBoxes:undefined,
+          _pathCols:undefined,
+          _pathLoaded:undefined,
+        },
+        repairEndIdx:detourPlan.path.length,
+      };
+    };
 
     let graceTimer: any=null;
     const timer=Number.isFinite(end)?setTimeout(()=>{
@@ -742,6 +1007,15 @@ export class NavigationEngine {
             return result(false,'no_stance','start_unsettled');
           }
           if (failed.edge.bridge && ex.bridgeBrake || !transient.has(failed.reason)) return result(false,failed.reason);
+          const repaired=await tryLocalRepair(failed,plan,failed.index??0);
+          if (repaired) {
+            localRepairs++;
+            isRepairedPlan=true;
+            repairEndIdx=repaired.repairEndIdx;
+            plan=repaired.plan;
+            prevRoundSig=null;
+            continue;
+          }
           if (!recovered && failed.reason==='stuck' && failed.from && !failed.edge.parkour && !flatArea && !goal.allowsEdge) {
             recovered=true;
             const before=ex.pose();
@@ -760,8 +1034,11 @@ export class NavigationEngine {
             prevRoundSig=null;plan=null;continue;
           }
           if (!failed.from?.recenter || failed.reason!=='changed') rememberFailedExit(failed.edge,plan);
+          isRepairedPlan=false;
           plan=null;continue;
         }
+        localRepairs=0;
+        isRepairedPlan=false;
         if (plan.kind==='prefix' || plan.kind==='failure' && plan.path?.length) markPrefix(plan);
         if (plan.kind!=='failure' || plan.path?.length) lastReason=null;
         if (plan.kind==='failure') {

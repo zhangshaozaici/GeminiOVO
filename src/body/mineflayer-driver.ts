@@ -230,6 +230,21 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
     );
   }
 
+  hasActiveNavFences({ includePrepared=true,ignorePreparedPacket=null }={}): boolean {
+    if (typeof this.verifier?.hasActiveNavFences==='function') {
+      if (this.verifier.hasActiveNavFences()) return true;
+    } else if (typeof this.verifier?.isGeometryUncertain==='function' || (this.verifier?.uncertainCells?.size ?? 0)>0) {
+      return true;
+    }
+    const mem=this.session?.navigationMemory;
+    if (mem?.pendingDoors?.size) return true;
+    if (includePrepared && this.prepared) {
+      const ignoreOwnPrepared=ignorePreparedPacket!=null && this.prepared?.packet===ignorePreparedPacket;
+      if (!ignoreOwnPrepared) return true;
+    }
+    return false;
+  }
+
   isNavBlockedCell(k: any,opts={}) {
     const skipActivePlaceGeo=Boolean(
       this._inGenericPlaceDepth>0 &&
@@ -699,6 +714,7 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
       isNavBlocked:(k: any)=>this.isNavBlockedCell(k,{ includePrepared:false }),
       isWriteFenced:(k: any)=>this.isWriteFencedCell(k,{ includePrepared:false }),
       isCellUncertain:(k: any)=>this.isNavBlockedCell(k,{ includePrepared:false }),
+      hasActiveNavFences:()=>this.hasActiveNavFences({ includePrepared:false }),
     });
   }
   _navigationTerrain({ ignorePreparedPacket=null }={}) {
@@ -707,12 +723,14 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
         isNavBlocked:(k: any)=>this.isNavBlockedCell(k),
         isWriteFenced:(k: any)=>this.isWriteFencedCell(k),
         isCellUncertain:(k: any)=>this.isNavBlockedCell(k),
+        hasActiveNavFences:()=>this.hasActiveNavFences(),
       });
     }
     return new TerrainView(this,this.data,{
       isNavBlocked:(k: any)=>this.isNavBlockedCell(k,{ ignorePreparedPacket }),
       isWriteFenced:(k: any)=>this.isWriteFencedCell(k,{ ignorePreparedPacket }),
       isCellUncertain:(k: any)=>this.isNavBlockedCell(k,{ ignorePreparedPacket }),
+      hasActiveNavFences:()=>this.hasActiveNavFences({ ignorePreparedPacket }),
     });
   }
   terrain() {
@@ -779,6 +797,9 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
       );
     }
     if (port?.verifier) {
+      if (this.verifier && this.verifier !== port.verifier) {
+        this.verifier.dispose?.();
+      }
       this.verifier=port.verifier;
       if (this.actionTxn) this.actionTxn.placementVerifier=port.verifier;
     }
@@ -822,9 +843,9 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
     const harvestTools=botDef?.harvestTools ?? mcDef?.harvestTools;
     const bareCanHarvest=typeof raw.canHarvest==='function' ? Boolean(raw.canHarvest(null)) : !harvestTools;
     const requireHarvestTool=Boolean(harvestTools) || !bareCanHarvest;
-    let harvestToolNames=null;
+    let harvestToolNames: Set<string> | null = null;
     if (requireHarvestTool && !botDef?.harvestTools && mcDef?.harvestTools) {
-      harvestToolNames=new Set();
+      harvestToolNames = new Set<string>();
       for (const tid of Object.keys(mcDef.harvestTools)) {
         const itemName=this.data.items[Number(tid)]?.name;
         if (itemName) harvestToolNames.add(itemName);
@@ -1219,7 +1240,7 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
           !bot?.targetDigBlock && !bot?.currentWindow && !this.prepared &&
           !(session?.playerCursor || bot?.inventory?.selectedItem || bot?.currentWindow?.selectedItem);
       })().catch(()=>false);
-      return await Promise.race([quiet,new Promise(resolve=>{
+      return await Promise.race([quiet,new Promise<boolean>(resolve=>{
         timer=setTimeout(()=>{ timedOut=true; resolve(false); },1500);
         timer?.unref?.();
       })]);

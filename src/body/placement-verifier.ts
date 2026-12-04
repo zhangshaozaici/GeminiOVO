@@ -29,21 +29,21 @@ const isPureGainDiff = (d: any) =>
   d.countDelta > 0 &&
   (d.before === null || (!d.transformed && sameItemIdentity(d.before, d.after)));
 
-export function uncertain(pos: any, reason: any) {
+export function uncertain(pos: { x: number; y: number; z: number } | string | null, reason: string) {
   return new ContractError(E.UNCONFIRMED_EFFECT, reason, {
     details: { pos, effects: FX.UNKNOWN, dispatch:'inDoubt' }, hint: 'Inspect the server state and inventory before retrying.',
   });
 }
 
-const cellKey = ({ x,y,z }: any) => [x,y,z].join(',');
-const toCellKey = (cellOrKey: any) => {
+const cellKey = ({ x, y, z }: { x: number; y: number; z: number }) => [x, y, z].join(',');
+const toCellKey = (cellOrKey: string | { x: number; y: number; z: number }) => {
   if (typeof cellOrKey === 'string') return cellOrKey;
-  if (cellOrKey && ['x', 'y', 'z'].every((k) => Number.isFinite(cellOrKey[k]))) {
+  if (cellOrKey && Number.isFinite(cellOrKey.x) && Number.isFinite(cellOrKey.y) && Number.isFinite(cellOrKey.z)) {
     return cellKey({ x: Math.floor(cellOrKey.x), y: Math.floor(cellOrKey.y), z: Math.floor(cellOrKey.z) });
   }
   throw new ContractError(E.BAD_ARGUMENT, 'Cell key or { x, y, z } position is required.');
 };
-const parseCellKey = (k: any) => {
+const parseCellKey = (k: string) => {
   const first = k.indexOf(',');
   const last = k.lastIndexOf(',');
   if (first <= 0 || last <= first) return null;
@@ -81,8 +81,12 @@ function placementCells(pos: any,expectedStates: any,expectedProps: any,footprin
   return cells;
 }
 
-export function notSent(err: any) {
-  err.details={...err.details,dispatch:'notSent'};
+export function notSent<T>(err: T): T {
+  if (err && typeof err === 'object') {
+    const target = err as { details?: unknown };
+    const prev = target.details && typeof target.details === 'object' ? (target.details as Record<string, unknown>) : {};
+    target.details = { ...prev, dispatch: 'notSent' };
+  }
   return err;
 }
 
@@ -201,6 +205,11 @@ export class PlacementVerifier {
   #externalCleanupSeq = 0;
   #pruning = false;
   #clock: () => number;
+  #onEpoch: (epoch: unknown) => void;
+  #onDimension: (nextDim: unknown) => void;
+  #onDeath: () => void;
+  #onLifecycle: (ev: unknown) => void;
+  #onChunkUnload: (ev: unknown) => void;
   declare body: any;
   declare timeoutMs: number;
   declare digConfirmTimeoutMs: number;
@@ -226,32 +235,52 @@ export class PlacementVerifier {
     this.uncertainPlacements = new Map();
     this.epoch=body.epoch;
     this.#lastDimension = this.#safeBodyDimension();
-    body.on('epoch', (epoch: any) => {
+    this.#onEpoch = (epoch: unknown) => {
       if (this.epoch === epoch) return;
       this.epoch = epoch;
       this.#lastDimension = this.#safeBodyDimension() ?? this.#lastDimension;
       this.cleanup('epoch_changed');
-    });
-    body.on?.('dimension', (nextDim: any) => {
+    };
+    this.#onDimension = (nextDim: unknown) => {
       if (nextDim !== undefined && nextDim === this.#lastDimension) return;
       this.#lastDimension = nextDim ?? this.#safeBodyDimension();
       this.cleanup('dimension_changed');
-    });
-    body.on?.('death', () => this.cleanup('death'));
-    body.on?.('lifecycle', (ev: any) => {
+    };
+    this.#onDeath = () => this.cleanup('death');
+    this.#onLifecycle = (ev: unknown) => {
       if (!ev || typeof ev !== 'object') return;
-      if (ev.type === 'dimension' || ev.type === 'respawn') {
-        if (ev.dimension !== undefined) this.#lastDimension = ev.dimension;
-        this.cleanup(ev.type);
-      } else if (ev.type === 'death' || ev.type === 'end' || ev.type === 'kicked') {
-        this.cleanup(ev.type);
+      const evt = ev as Record<string, unknown>;
+      if (evt.type === 'dimension' || evt.type === 'respawn') {
+        if (evt.dimension !== undefined) this.#lastDimension = evt.dimension;
+        this.cleanup(String(evt.type));
+      } else if (evt.type === 'death' || evt.type === 'end' || evt.type === 'kicked') {
+        this.cleanup(String(evt.type));
       }
-    });
-    body.on?.('chunkUnload', (ev: any) => {
-      if (Number.isInteger(ev?.chunkX) && Number.isInteger(ev?.chunkZ)) {
-        this.clearChunk(ev.chunkX, ev.chunkZ);
+    };
+    this.#onChunkUnload = (ev: unknown) => {
+      const chunkEv = ev as { chunkX?: unknown; chunkZ?: unknown } | null | undefined;
+      if (Number.isInteger(chunkEv?.chunkX) && Number.isInteger(chunkEv?.chunkZ)) {
+        this.clearChunk(chunkEv!.chunkX, chunkEv!.chunkZ);
       }
-    });
+    };
+    body.on('epoch', this.#onEpoch);
+    body.on?.('dimension', this.#onDimension);
+    body.on?.('death', this.#onDeath);
+    body.on?.('lifecycle', this.#onLifecycle);
+    body.on?.('chunkUnload', this.#onChunkUnload);
+  }
+
+  dispose() {
+    this.cleanup('disposed');
+    this.body?.off?.('epoch', this.#onEpoch);
+    this.body?.off?.('dimension', this.#onDimension);
+    this.body?.off?.('death', this.#onDeath);
+    this.body?.off?.('lifecycle', this.#onLifecycle);
+    this.body?.off?.('chunkUnload', this.#onChunkUnload);
+  }
+
+  #resolveBot() {
+    return this.body?.session?.bot ?? this.body?.driver?.session?.bot ?? this.body?._bot ?? this.body?.bot ?? null;
   }
 
   #safeBodyDimension() {
@@ -273,7 +302,7 @@ export class PlacementVerifier {
 
   #readLiveBlockCell(pos: any) {
     if (!pos) return null;
-    const bot = this.body?.session?.bot ?? this.body?._bot ?? this.body?.bot ?? null;
+    const bot = this.#resolveBot();
     const world = bot?.world ?? null;
     if (world) {
       const col = getLoadedColumn(world, sectionCoord(pos.x), sectionCoord(pos.z));
@@ -324,7 +353,7 @@ export class PlacementVerifier {
   }
 
   #ensureBotLifecycleListeners() {
-    const bot = this.body?.session?.bot ?? this.body?._bot ?? this.body?.bot ?? null;
+    const bot = this.#resolveBot();
     if (!bot || (this.#writes.size === 0 && this.#geometryUncertain.size === 0)) return;
     if (this.#botLifecycleTarget === bot && this.#botLifecycleCleanup) return;
     this.#detachBotLifecycleListeners();
@@ -403,7 +432,57 @@ export class PlacementVerifier {
           continue;
         }
         // Perform lazy live-chunk re-check before releasing expired fence.
-        this.#readLiveBlockCell(entry.pos);
+        if (entry.external) {
+          const live = this.#readLiveBlockCell(entry.pos);
+          if (live?.loaded && typeof entry.onLateRollback === 'function') {
+            try {
+              if (
+                entry.onLateRollback({
+                  epoch: entry.epoch,
+                  pos: entry.pos,
+                  state: live.name,
+                  stateId: live.stateId,
+                }) === true &&
+                entry.mutation
+              ) {
+                entry.mutationRecord?.rejectMutation(entry.mutation, 'ttl_reconciled_rollback');
+              }
+            } catch { /* keep mutation unsettled if rollback predicate throws */ }
+          }
+        } else if (!entry.footprint) {
+          const live = this.#readLiveBlockCell(entry.pos);
+          if (
+            live?.loaded &&
+            live.name != null &&
+            brokenStates.has(live.name) &&
+            (entry.prevStateId == null || live.stateId !== entry.prevStateId)
+          ) {
+            if (entry.mutation) entry.mutationRecord?.confirmMutation(entry.mutation);
+          } else if (live?.loaded && entry.prevStateId != null && live.stateId === entry.prevStateId) {
+            if (entry.mutation) entry.mutationRecord?.rejectMutation(entry.mutation, 'ttl_reconciled_unchanged');
+          }
+        } else {
+          let allMatched = entry.footprint.size > 0;
+          for (const spec of entry.footprint.values()) {
+            if (Object.keys(spec.expectedProps ?? {}).length > 0) {
+              allMatched = false;
+              break;
+            }
+            const cellLive = this.#readLiveBlockCell(spec.pos);
+            if (
+              !cellLive?.loaded ||
+              cellLive.name == null ||
+              !spec.expectedStates.includes(cellLive.name) ||
+              (spec.allowedStateIds && !spec.allowedStateIds.has(cellLive.stateId))
+            ) {
+              allMatched = false;
+              break;
+            }
+          }
+          if (allMatched && entry.mutation) {
+            entry.mutationRecord?.confirmMutation(entry.mutation);
+          }
+        }
         this.#release(entry);
         released++;
       }
@@ -526,6 +605,14 @@ export class PlacementVerifier {
   activeFencedCount() {
     this.pruneExpired();
     return this.#writes.size;
+  }
+
+  hasActiveGeometryFences(): boolean {
+    return this.#geometryUncertain.size > 0;
+  }
+
+  hasActiveNavFences(): boolean {
+    return this.#geometryUncertain.size > 0 || this.uncertainCells.size > 0;
   }
 
   /**

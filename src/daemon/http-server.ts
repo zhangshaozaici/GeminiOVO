@@ -25,6 +25,8 @@ export interface PrivateHttpServerOptions {
   host?: string;
   port?: number;
   heartbeatMs?: number;
+  bodyTimeoutMs?: number;
+  maxMissedHeartbeats?: number;
 }
 
 export class PrivateHttpServer {
@@ -33,14 +35,16 @@ export class PrivateHttpServer {
   host!: string;
   port!: number;
   heartbeatMs!: number;
+  bodyTimeoutMs!: number;
+  maxMissedHeartbeats!: number;
   pending: Map<string, PendingChallenge>;
   sessions: Map<string, HttpSession>;
   requests: Set<AbortController>;
   server: http.Server;
 
-  constructor({ core, secret, host = LIMITS.DEFAULT_DAEMON_HOST, port = LIMITS.DEFAULT_DAEMON_PORT, heartbeatMs = 30_000 }: PrivateHttpServerOptions) {
+  constructor({ core, secret, host = LIMITS.DEFAULT_DAEMON_HOST, port = LIMITS.DEFAULT_DAEMON_PORT, heartbeatMs = 30_000, bodyTimeoutMs = 15_000, maxMissedHeartbeats = 3 }: PrivateHttpServerOptions) {
     if (host!=='127.0.0.1' || !secret) throw new TypeError('A loopback address and shared secret are required.');
-    Object.assign(this,{ core,secret,host,port,heartbeatMs });
+    Object.assign(this,{ core,secret,host,port,heartbeatMs,bodyTimeoutMs,maxMissedHeartbeats });
     this.pending=new Map(); this.sessions=new Map(); this.requests=new Set();
     this.server=http.createServer((req,res)=>this.serve(req,res));
     this.server.requestTimeout=0;
@@ -66,9 +70,24 @@ export class PrivateHttpServer {
           (req.headers.origin!==undefined && req.headers.origin!=='http://'+req.headers.host)) deny();
       if (req.method!=='POST' || req.headers['content-type']!=='application/json') deny();
       const chunks: Buffer[]=[]; let bytes=0;
-      for await (const chunk of req) {
-        if ((bytes+=chunk.length)>1024*1024) throw new ContractError(E.BAD_ARGUMENT,'Request too large.');
-        chunks.push(chunk as Buffer);
+      let bodyTimedOut = false;
+      const bodyTimer = Number.isFinite(this.bodyTimeoutMs) && this.bodyTimeoutMs > 0
+        ? setTimeout(() => {
+            bodyTimedOut = true;
+            req.destroy(new ContractError(E.TIMEOUT, 'Request body read timed out.'));
+          }, this.bodyTimeoutMs)
+        : null;
+      bodyTimer?.unref?.();
+      try {
+        for await (const chunk of req) {
+          if ((bytes+=chunk.length)>1024*1024) throw new ContractError(E.BAD_ARGUMENT,'Request too large.');
+          chunks.push(chunk as Buffer);
+        }
+      } catch (err) {
+        if (bodyTimedOut) throw new ContractError(E.TIMEOUT, 'Request body read timed out.');
+        throw err;
+      } finally {
+        if (bodyTimer) clearTimeout(bodyTimer);
       }
       let data: any;
       try { data=JSON.parse(Buffer.concat(chunks).toString()); }
@@ -93,8 +112,24 @@ export class PrivateHttpServer {
         // releases control without a login or replaying a write.
         const session: HttpSession = { client, lease: res, signal: controller.signal };
         this.sessions.set(token,session);
-        session.timer=setInterval(()=>{ if (!res.destroyed && !res.writableNeedDrain) res.write('\n'); },this.heartbeatMs).unref();
-        res.once('close',()=>{ clearInterval(session.timer); this.sessions.delete(token); this.core.detach(client); });
+        let missedHeartbeats = 0;
+        const onDrain = () => { missedHeartbeats = 0; };
+        res.on('drain', onDrain);
+        session.timer=setInterval(()=>{
+          if (res.destroyed) return;
+          if (res.writableNeedDrain) {
+            missedHeartbeats++;
+            if (missedHeartbeats >= this.maxMissedHeartbeats) {
+              clearInterval(session.timer);
+              res.off('drain', onDrain);
+              res.destroy();
+            }
+            return;
+          }
+          missedHeartbeats = 0;
+          res.write('\n');
+        },this.heartbeatMs).unref();
+        res.once('close',()=>{ clearInterval(session.timer); res.off('drain', onDrain); this.sessions.delete(token); this.core.detach(client); });
         req.setTimeout?.(0); res.setTimeout?.(0); req.socket?.setKeepAlive?.(true,30_000);
         res.writeHead(200,{ 'Cache-Control':'no-store','X-Gemini-Session':token,'X-Gemini-Instance':this.core.instanceId }); res.flushHeaders(); return;
       }

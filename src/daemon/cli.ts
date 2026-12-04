@@ -37,6 +37,33 @@ process.stderr.write = function clippedStderrWrite(
 } as typeof process.stderr.write;
 
 let core: DaemonCore | undefined;
+let server: PrivateHttpServer | undefined;
+let runner: ScriptRunner | undefined;
+let closing: Promise<void> | undefined;
+
+const shutdown = ({ forceExitMs }: { forceExitMs?: number } = {}) => {
+  let forceTimer: ReturnType<typeof setTimeout> | undefined;
+  if (typeof forceExitMs === 'number' && Number.isFinite(forceExitMs) && forceExitMs >= 0) {
+    forceTimer = setTimeout(() => {
+      process.exit(1);
+    }, forceExitMs);
+    forceTimer.unref?.();
+  }
+  closing ??= (async () => {
+    try {
+      await server?.close();
+      await core?.close();
+    } finally {
+      await (core?.runner ?? runner)?.close?.();
+    }
+  })();
+  return forceTimer
+    ? closing.finally(() => {
+        clearTimeout(forceTimer);
+      })
+    : closing;
+};
+
 try {
   const loaded = await loadProfiles();
   const defaultName = process.env.GEMINI_OVO_PROFILE ?? loaded.defaultProfile;
@@ -63,7 +90,9 @@ try {
   const metricsPath = process.env.GEMINI_OVO_METRICS_PATH ?? DEFAULT_METRICS_PATH;
   const tracePath = process.env.GEMINI_OVO_TRACE_PATH ?? DEFAULT_TRACE_PATH;
   const memoryDir = process.env.GEMINI_OVO_MEMORY_DIR ?? DEFAULT_MEMORY_DIR;
-  const runner = new ScriptRunner();
+  runner = process.env.GEMINI_OVO_PREWARM !== '0'
+    ? new ScriptRunner({ engine: new ChildProcessEngine({ prewarm: true }) })
+    : new ScriptRunner();
   core = new DaemonCore({
     ...initial,
     runner,
@@ -76,33 +105,27 @@ try {
   });
   process.once('uncaughtException', (err: Error) => {
     core?.trace?.record({ cat: 'conn', event: 'uncaught_exception', level: 'error', ok: false, reason: err?.message ?? String(err), urgent: true });
+    core?.trace?.flushSync?.();
     console.error(clipLogLine('GeminiOVO Daemon uncaughtException: ' + (err?.stack ?? err?.message ?? String(err))));
     process.exitCode = 1;
+    void shutdown({ forceExitMs: 5000 }).finally(() => {
+      process.exit(1);
+    });
   });
-  process.once('unhandledRejection', (reason: unknown) => {
+  process.on('unhandledRejection', (reason: unknown) => {
     const msg = reason instanceof Error ? reason.message : String(reason);
     core?.trace?.record({ cat: 'conn', event: 'unhandled_rejection', level: 'error', ok: false, reason: msg, urgent: true });
   });
-  const server = new PrivateHttpServer({ core, secret:await ensureSharedSecret(),
+  process.once('SIGINT', () => void shutdown());
+  process.once('SIGTERM', () => void shutdown());
+  server = new PrivateHttpServer({ core, secret:await ensureSharedSecret(),
     host:process.env.GEMINI_OVO_DAEMON_HOST, port:Number(process.env.GEMINI_OVO_DAEMON_PORT ?? LIMITS.DEFAULT_DAEMON_PORT) });
   await server.listen();
-  if (process.env.GEMINI_OVO_PREWARM !== '0') {
-    core.runner = new ScriptRunner({ engine: new ChildProcessEngine({ prewarm: true }) });
-    await runner.close();
-  }
   console.error(`GeminiOVO Daemon listening on 127.0.0.1:${server.port} (pid=${process.pid})`);
-  let closing: Promise<void> | undefined;
-  const shutdown = () => (closing ??= (async () => {
-    try {
-      await server.close();
-      await core!.close();
-    } finally {
-      await core!.runner?.close?.();
-    }
-  })());
-  process.once('SIGINT', shutdown); process.once('SIGTERM', shutdown);
 } catch (err: any) {
-  await core?.runner?.close?.().catch(() => {});
+  await server?.close().catch(() => {});
+  await core?.close().catch(() => {});
+  await (core?.runner ?? runner)?.close?.().catch(() => {});
   console.error(clipLogLine('GeminiOVO Daemon startup failed: ' + (err?.message ?? String(err))));
   process.exitCode = 1;
 }

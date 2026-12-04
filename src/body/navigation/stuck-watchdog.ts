@@ -1,5 +1,8 @@
 import { distance, key } from './terrain.js';
 import { RegionGraph } from './region-graph.js';
+import { MiningCache } from './mining-cache.js';
+
+const MAX_PENDING_DOORS = 64;
 
 const atState=(terrain: any,pos: any)=>{
   const b=terrain.at(pos);
@@ -35,20 +38,24 @@ export class TripMemory {
   pendingDoors: Map<string, any>;
   placeConfirmSamples: number[];
   regions: RegionGraph;
+  miningCache: MiningCache;
   epoch: any;
   dimension: any;
   constructor({capacity=256}: Record<string, any>={}) {
     this.capacity=capacity;
     this.edges=new Map();this.pendingDoors=new Map();this.placeConfirmSamples=[];
     this.regions=new RegionGraph();
+    this.miningCache=new MiningCache();
   }
   scope(epoch: any,dimension: any) {
     if (epoch!==this.epoch || dimension!==this.dimension) {
       this.edges.clear();this.pendingDoors.clear();this.placeConfirmSamples.length=0;
       this.regions.clear();
+      this.miningCache.clear();
     }
     Object.assign(this,{epoch,dimension});
   }
+  invalidateMiningCache() { this.miningCache.clear(); }
   id(from: any,to: any,goalKey='') { return `${goalKey}|${key(from)}:${from.medium??'ground'}>${key(to)}:${to.medium??'ground'}`; }
   remember(from: any,to: any,revision: any,bounds=to.parkour?.bounds,goalKey='',terrain: any=null) {
     const k=this.id(from,to,goalKey); this.edges.delete(k);
@@ -62,6 +69,7 @@ export class TripMemory {
     this.edges.set(k,{from,to,revision,bounds,states});
   }
   has(from: any,to: any,revision: any,goalKey='',terrain: any=null) {
+    if (!this.edges.size) return false;
     const id=this.id(from,to,goalKey), failed=this.edges.get(id);
     if (!failed || failed.revision!==revision) return false;
     if (terrain) for (const [k,state] of failed.states) {
@@ -70,7 +78,15 @@ export class TripMemory {
     }
     return true;
   }
-  markDoor(pos: any,name: any) { this.pendingDoors.set(key(pos),name); }
+  markDoor(pos: any,name: any) {
+    const k = key(pos);
+    if (this.pendingDoors.has(k)) this.pendingDoors.delete(k);
+    else if (this.pendingDoors.size >= MAX_PENDING_DOORS) {
+      const oldest = this.pendingDoors.keys().next().value;
+      if (oldest !== undefined) this.pendingDoors.delete(oldest);
+    }
+    this.pendingDoors.set(k, name);
+  }
   resolveDoor(pos: any) { this.pendingDoors.delete(key(pos)); }
   recordPlaceConfirm(ms: any) {
     this.placeConfirmSamples.push(ms);

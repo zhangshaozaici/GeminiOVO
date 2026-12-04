@@ -169,7 +169,10 @@ export class EntityIndex {
     for (const [e, entry] of this.entries) if (!seen.has(e)) this.remove(e, entry);
     return this;
   }
-  occupies(to: any, from = to) { return this.blocksSweep(stanceCenter(from), stanceCenter(to)); }
+  occupies(to: any, from = to) {
+    if (!this.entries.size) return false;
+    return this.blocksSweep(stanceCenter(from), stanceCenter(to));
+  }
   blocksParkour(m: any, width = 0.6, height = 1.8) {
     if (!this.entries.size) return false;
     const a = stanceCenter(m.takeoff), b = stanceCenter(m.landing);
@@ -179,6 +182,7 @@ export class EntityIndex {
       this.blocksSweep(b, stanceCenter(m.runOutCells.at(-1)), width, height);
   }
   blocksSweep(a: any, b: any, width = 0.6, height = 1.8) {
+    if (!this.entries.size) return false;
     const half = width / 2;
     for (let x = Math.floor(Math.min(a.x, b.x) - half); x <= Math.floor(Math.max(a.x, b.x) + half); x++) {
       for (let z = Math.floor(Math.min(a.z, b.z) - half); z <= Math.floor(Math.max(a.z, b.z) + half); z++) {

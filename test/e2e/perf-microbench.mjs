@@ -38,6 +38,7 @@ const [
   { TripPlanner },
   { Goals, navigationGoal },
   { NavigationMovements, routeSpec, startMove },
+  { TripMemory },
   { BlockWritePolicy },
   { WorldQuery },
   { ChildProcessEngine, ScriptRunner },
@@ -46,6 +47,7 @@ const [
   import(modUrl('body/navigation/planner.js')),
   import(modUrl('body/navigation/goals.js')),
   import(modUrl('body/navigation/movements.js')),
+  import(modUrl('body/navigation/stuck-watchdog.js')),
   import(modUrl('policy/block-write-policy.js')),
   import(modUrl('body/world-query/index.js')),
   import(modUrl('runner/index.js')),
@@ -63,6 +65,20 @@ function stats(samples) {
   const mean = s.reduce((a, b) => a + b, 0) / s.length;
   const at = (q) => s[Math.min(s.length - 1, Math.max(0, Math.ceil(s.length * q) - 1))];
   return { count: s.length, mean: round(mean), p50: round(at(0.5)), p95: round(at(0.95)), max: round(s[s.length - 1]) };
+}
+
+function summarizeNavCase(cWall, cMaxSlice, cExpanded, kinds) {
+  const totalWallMs = cWall.reduce((a, b) => a + b, 0);
+  const totalExpanded = cExpanded.reduce((a, b) => a + b, 0);
+  const round2 = (v) => Math.round(v * 100) / 100;
+  return {
+    wallMs: stats(cWall),
+    maxSliceMs: stats(cMaxSlice),
+    expanded: stats(cExpanded),
+    nodesPerSec: totalWallMs > 0 ? round2((totalExpanded / totalWallMs) * 1000) : 0,
+    usPerNode: totalExpanded > 0 ? round2((totalWallMs * 1000) / totalExpanded) : null,
+    kinds,
+  };
 }
 
 async function benchNavigation() {
@@ -118,9 +134,174 @@ async function benchNavigation() {
       cWall.push(wallMs); cExpanded.push(timing.expanded); cMaxSlice.push(timing.maxSliceMs);
       kinds[plan.kind] = (kinds[plan.kind] ?? 0) + 1;
     }
-    byCase[c.name] = { wallMs: stats(cWall), maxSliceMs: stats(cMaxSlice), expanded: stats(cExpanded), kinds };
+    byCase[c.name] = summarizeNavCase(cWall, cMaxSlice, cExpanded, kinds);
   }
-  return { totalRuns: wallSamples.length, wallMs: stats(wallSamples), cpuMs: stats(cpuSamples), maxSliceMs: stats(sliceMaxSamples), expanded: stats(expandedSamples), byCase };
+
+  // Extended navigation microbench cases (kept separate from core 4-case aggregation)
+  const extended = {};
+
+  // 1. work-12-ores-occluded
+  {
+    const oreTargets = [];
+    const oreSet = new Set();
+    for (let x = 15; x <= 16; x++) {
+      for (let y = 21; y <= 23; y++) {
+        for (let z = 0; z <= 1; z++) {
+          oreTargets.push({ x, y, z });
+          oreSet.add(`${x},${y},${z}`);
+        }
+      }
+    }
+    const workTerrain = new TerrainView({
+      rawBlock: ({ x, y, z }) => {
+        if (y <= 10) return 'bedrock';
+        if (y <= 20 || y >= 26) return 'stone';
+        if (oreSet.has(`${x},${y},${z}`)) return 'iron_ore';
+        if (x >= -2 && x <= 12 && Math.abs(z) <= 3 && y >= 21 && y <= 24) return 'air';
+        return 'stone';
+      },
+    });
+    const cWall = [], cExpanded = [], cMaxSlice = [], kinds = {};
+    for (let i = 0; i < 5; i++) {
+      const t = workTerrain.cached();
+      const spec = routeSpec({ mode: 'wilderness', maxBreak: 12, maxPlace: 4, searchTimeoutMs: 450 });
+      const goal = navigationGoal(Goals.work({ op: 'dig', targets: oreTargets }), t);
+      const moves = new NavigationMovements({
+        terrain: t, spec, blockPolicy: policy, worldProfile: 'local', dimension: 'overworld', goal,
+        scaffold: 'cobblestone', scaffoldCount: 32,
+        hasTool: () => true, miningCost: () => 450,
+      });
+      const start = startMove({ x: 0, y: 21, z: 0 }, spec.maxBreak, spec.maxPlace);
+      const timing = { cpuMs: 0, maxSliceMs: 0, slices: 0, searches: 0, expanded: 0, prefixes: 0 };
+      const planner = new TripPlanner({ spec, timing, now: () => performance.now(), guard: () => {} });
+      const t0 = performance.now();
+      const plan = await planner.plan(start, moves, goal, { prefix: true });
+      const wallMs = performance.now() - t0;
+      cWall.push(wallMs); cExpanded.push(timing.expanded); cMaxSlice.push(timing.maxSliceMs);
+      kinds[plan.kind] = (kinds[plan.kind] ?? 0) + 1;
+    }
+    extended['work-12-ores-occluded'] = summarizeNavCase(cWall, cMaxSlice, cExpanded, kinds);
+  }
+
+  // 2. surface-40m-climb (real ChunkColumn + World so columnTopSolidY exercises empty upper sections)
+  {
+    const minY = -64, worldHeight = 384;
+    const asyncWorld = new World(() => null, null, 0);
+    const worldSync = asyncWorld.sync;
+    const stoneId = mcData.blocksByName.stone.defaultState;
+    const airId = mcData.blocksByName.air.defaultState;
+    for (let cx = -1; cx <= 1; cx++) for (let cz = -1; cz <= 1; cz++) {
+      const col = new ChunkColumn({ minY, worldHeight });
+      for (let lx = 0; lx < 16; lx++) for (let lz = 0; lz < 16; lz++) {
+        const wx = cx * 16 + lx, wz = cz * 16 + lz;
+        for (let y = 16; y <= 59; y++) {
+          const inRoom = wx >= -2 && wx <= 2 && wz >= -2 && wz <= 2 && y >= 20 && y <= 23;
+          const rampY = 20 + Math.max(0, wx);
+          const inShaft = wx >= 0 && wx <= 40 && Math.abs(wz) <= 1 && y >= rampY && y <= rampY + 3;
+          col.setBlockStateId(new Vec3(lx, y, lz), (inRoom || inShaft) ? airId : stoneId);
+        }
+      }
+      worldSync.setColumn(cx, cz, col, false);
+    }
+    const surfaceTerrain = new TerrainView({ world: worldSync, game: { dimension: 'overworld', minY, height: worldHeight } });
+    const cWall = [], cExpanded = [], cMaxSlice = [], kinds = {};
+    for (let i = 0; i < 5; i++) {
+      const t = surfaceTerrain.cached();
+      const spec = routeSpec({ mode: 'wilderness', maxBreak: 16, maxPlace: 16, searchTimeoutMs: 450 });
+      const goal = navigationGoal(Goals.surface({ minY: 60 }), t);
+      const moves = new NavigationMovements({
+        terrain: t, spec, blockPolicy: policy, worldProfile: 'local', dimension: 'overworld', goal,
+        scaffold: 'cobblestone', scaffoldCount: 32,
+        hasTool: () => true, miningCost: () => 450,
+      });
+      const start = startMove({ x: 0, y: 20, z: 0 }, spec.maxBreak, spec.maxPlace);
+      const timing = { cpuMs: 0, maxSliceMs: 0, slices: 0, searches: 0, expanded: 0, prefixes: 0 };
+      const planner = new TripPlanner({ spec, timing, now: () => performance.now(), guard: () => {} });
+      const t0 = performance.now();
+      const plan = await planner.plan(start, moves, goal, { prefix: true });
+      const wallMs = performance.now() - t0;
+      cWall.push(wallMs); cExpanded.push(timing.expanded); cMaxSlice.push(timing.maxSliceMs);
+      kinds[plan.kind] = (kinds[plan.kind] ?? 0) + 1;
+    }
+    extended['surface-40m-climb'] = summarizeNavCase(cWall, cMaxSlice, cExpanded, kinds);
+  }
+
+  // 3. replan-10-rounds-warm (reuses single TripMemory across 10 consecutive replan rounds)
+  {
+    const memory = new TripMemory();
+    memory.scope(1, 'overworld');
+    const toolBudget = {
+      heldSlot: 36,
+      items: new Map([
+        [36, { slot: 36, name: 'iron_pickaxe', type: mcData.itemsByName.iron_pickaxe.id, remaining: 250, enchants: [] }],
+        [37, { slot: 37, name: 'iron_shovel', type: mcData.itemsByName.iron_shovel.id, remaining: 250, enchants: [] }],
+        [38, { slot: 38, name: 'iron_axe', type: mcData.itemsByName.iron_axe.id, remaining: 250, enchants: [] }],
+      ]),
+    };
+    const cWall = [], cExpanded = [], cMaxSlice = [], kinds = {};
+    for (let i = 0; i < 10; i++) {
+      const t = terrain.cached();
+      const spec = routeSpec({ mode: 'wilderness', maxBreak: 8, maxPlace: 4, searchTimeoutMs: 450 });
+      const goal = navigationGoal(Goals.within({ x: 24, y: 25, z: -1 }, 1.5), t);
+      const moves = new NavigationMovements({
+        terrain: t, spec, blockPolicy: policy, worldProfile: 'local', dimension: 'overworld', goal,
+        memory, toolBudget,
+        scaffold: 'cobblestone', scaffoldCount: 32,
+      });
+      const sx = i % 3;
+      const start = startMove({ x: sx, y: 21, z: 0 }, spec.maxBreak, spec.maxPlace);
+      const timing = { cpuMs: 0, maxSliceMs: 0, slices: 0, searches: 0, expanded: 0, prefixes: 0 };
+      const planner = new TripPlanner({ spec, timing, now: () => performance.now(), guard: () => {}, regions: memory.regions });
+      const t0 = performance.now();
+      const plan = await planner.plan(start, moves, goal, { prefix: true });
+      const wallMs = performance.now() - t0;
+      cWall.push(wallMs); cExpanded.push(timing.expanded); cMaxSlice.push(timing.maxSliceMs);
+      kinds[plan.kind] = (kinds[plan.kind] ?? 0) + 1;
+    }
+    extended['replan-10-rounds-warm'] = summarizeNavCase(cWall, cMaxSlice, cExpanded, kinds);
+  }
+
+  // 4. unreachable-safe-mode (sealed room target with safe route, 0 edits)
+  {
+    const sealedTerrain = new TerrainView({
+      rawBlock: ({ x, y, z }) => {
+        if (y <= 10) return 'bedrock';
+        if (y <= 20 || y >= 26) return 'stone';
+        if (x >= -4 && x <= 14 && Math.abs(z) <= 4 && y >= 21 && y <= 24) return 'air';
+        if (x >= 24 && x <= 28 && z >= 10 && z <= 14 && y >= 21 && y <= 24) return 'air';
+        return 'stone';
+      },
+    });
+    const cWall = [], cExpanded = [], cMaxSlice = [], kinds = {};
+    for (let i = 0; i < 5; i++) {
+      const t = sealedTerrain.cached();
+      const spec = routeSpec({ mode: 'safe', maxBreak: 0, maxPlace: 0, searchTimeoutMs: 450 });
+      const goal = navigationGoal(Goals.within({ x: 26, y: 21, z: 12 }, 1.5), t);
+      const moves = new NavigationMovements({
+        terrain: t, spec, blockPolicy: policy, worldProfile: 'local', dimension: 'overworld', goal,
+        hasTool: () => true, miningCost: () => 450,
+      });
+      const start = startMove({ x: 0, y: 21, z: 0 }, spec.maxBreak, spec.maxPlace);
+      const timing = { cpuMs: 0, maxSliceMs: 0, slices: 0, searches: 0, expanded: 0, prefixes: 0 };
+      const planner = new TripPlanner({ spec, timing, now: () => performance.now(), guard: () => {} });
+      const t0 = performance.now();
+      const plan = await planner.plan(start, moves, goal, { prefix: true });
+      const wallMs = performance.now() - t0;
+      cWall.push(wallMs); cExpanded.push(timing.expanded); cMaxSlice.push(timing.maxSliceMs);
+      kinds[plan.kind] = (kinds[plan.kind] ?? 0) + 1;
+    }
+    extended['unreachable-safe-mode'] = summarizeNavCase(cWall, cMaxSlice, cExpanded, kinds);
+  }
+
+  return {
+    totalRuns: wallSamples.length,
+    wallMs: stats(wallSamples),
+    cpuMs: stats(cpuSamples),
+    maxSliceMs: stats(sliceMaxSamples),
+    expanded: stats(expandedSamples),
+    byCase,
+    extended,
+  };
 }
 
 async function benchSectionScan() {
@@ -265,6 +446,13 @@ if (values.markdown) {
 console.log(`[perf-microbench] ${comparison.status} (${report.platform}, ${report.nodeVersion})`);
 for (const c of comparison.checks) {
   console.log(`  [${c.status}] ${c.name}: current=${c.current} baseline=${c.baseline ?? 'n/a'} budget=${c.budget}`);
+}
+console.log('  [nav-cases] case                      | wall.p95_ms | expanded.mean | nodes/sec | us/node | kinds');
+for (const [name, s] of [...Object.entries(report.navigation.byCase), ...Object.entries(report.navigation.extended)]) {
+  const kindsStr = Object.entries(s.kinds).map(([k, v]) => `${k}:${v}`).join(',');
+  console.log(
+    `  [nav-cases] ${name.padEnd(25)} | ${String(s.wallMs.p95).padStart(11)} | ${String(s.expanded.mean).padStart(13)} | ${String(s.nodesPerSec).padStart(9)} | ${String(s.usPerNode ?? 'n/a').padStart(7)} | ${kindsStr}`
+  );
 }
 if (comparison.status === 'REGRESSION') {
   process.exitCode = 1;

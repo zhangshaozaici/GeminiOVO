@@ -12,9 +12,9 @@
  *   --metrics <path>          Metrics JSON path for --export-incident
  *   --export-incident <file>  Write sanitized incident bundle (recent anomalies + metrics snapshot)
  */
-import { existsSync, mkdirSync, openSync, readFileSync, readSync, closeSync, statSync, unwatchFile, watchFile, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, closeSync, statSync, unwatchFile, watchFile, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_DATA_DIR = join(homedir(), '.gemini-ovo');
@@ -43,6 +43,7 @@ export function parseLogsArgs(argv) {
     job: null,
     sinceMs: null,
     exportIncident: null,
+    includeRotated: true,
     help: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -50,6 +51,7 @@ export function parseLogsArgs(argv) {
     if (arg === '--help' || arg === '-h') opts.help = true;
     else if (arg === '-f' || arg === '--follow') opts.follow = true;
     else if (arg === '--errors') opts.errors = true;
+    else if (arg === '--no-rotated') opts.includeRotated = false;
     else if (arg === '--tail') {
       const next = argv[i + 1];
       if (next && !next.startsWith('-')) {
@@ -121,19 +123,53 @@ export function filterTraceEvents(events, { errors = false, job = null, sinceMs 
   });
 }
 
+export function readTraceWithRotated(filePath, { includeRotated = true } = {}) {
+  const chunks = [];
+  if (includeRotated && filePath) {
+    const dir = dirname(filePath);
+    const base = basename(filePath);
+    if (existsSync(dir)) {
+      const backups = [];
+      for (const name of readdirSync(dir)) {
+        if (!name.startsWith(`${base}.`)) continue;
+        const suffix = name.slice(base.length + 1);
+        if (!/^\d+$/.test(suffix)) continue;
+        backups.push({ n: Number(suffix), path: join(dir, name) });
+      }
+      backups.sort((a, b) => b.n - a.n);
+      for (const b of backups) {
+        try {
+          chunks.push(readFileSync(b.path, 'utf8'));
+        } catch {
+          // Ignore transient rotated file removal.
+        }
+      }
+    }
+  }
+  if (filePath && existsSync(filePath)) {
+    chunks.push(readFileSync(filePath, 'utf8'));
+  }
+  return chunks.join('\n');
+}
+
 export function formatTraceLine(ev) {
   const time = typeof ev.ts === 'string' && ev.ts.length >= 23 ? ev.ts.slice(11, 23) : (ev.ts ?? '--:--:--.---');
   const lvl = ev.level === 'error' ? 'ERR ' : ev.level === 'warn' ? 'WARN' : 'INFO';
   const jobTag = typeof ev.job_id === 'string' && ev.job_id ? ev.job_id.slice(0, 8) : '-       ';
   const parts = [`${time} [${lvl}] [${jobTag}] ${ev.cat ?? '?'}.${ev.event ?? '?'}`];
+  if (typeof ev.epoch === 'number' && Number.isFinite(ev.epoch)) parts.push(`ep=${ev.epoch}`);
+  if (ev.plan_id) parts.push(`plan=${ev.plan_id}`);
+  if (ev.request_id) parts.push(`req=${ev.request_id}`);
+  if (ev.step_id) parts.push(`step=${ev.step_id}`);
   if (typeof ev.ms === 'number' && Number.isFinite(ev.ms)) parts.push(`${Math.round(ev.ms)}ms`);
   if (typeof ev.ok === 'boolean') parts.push(ev.ok ? 'ok' : 'fail');
   if (ev.reason) parts.push(`reason=${ev.reason}`);
   if (ev.detail && typeof ev.detail === 'object') {
     const hints = [];
-    for (const key of ['playbook', 'sub', 'effects', 'state', 'hazard', 'profile', 'queueLen']) {
+    for (const key of ['playbook', 'sub', 'effects', 'state', 'hazard', 'profile', 'queueLen', 'diagnosis']) {
       if (ev.detail[key] !== undefined && ev.detail[key] !== null) {
-        hints.push(`${key}=${ev.detail[key]}`);
+        const val = typeof ev.detail[key] === 'object' ? JSON.stringify(ev.detail[key]) : ev.detail[key];
+        hints.push(`${key}=${val}`);
       }
     }
     if (hints.length > 0) parts.push(hints.join(' '));
@@ -157,8 +193,8 @@ function redactSnapshot(value) {
   return value;
 }
 
-export function exportIncidentBundle({ traceFile, metricsFile, outPath, tail = 100, sinceMs = null, job = null, nowMs = Date.now() }) {
-  const rawTrace = existsSync(traceFile) ? readFileSync(traceFile, 'utf8') : '';
+export function exportIncidentBundle({ traceFile, metricsFile, outPath, tail = 100, sinceMs = null, job = null, nowMs = Date.now(), includeRotated = true }) {
+  const rawTrace = readTraceWithRotated(traceFile, { includeRotated });
   const allEvents = parseTraceLines(rawTrace);
   const scoped = filterTraceEvents(allEvents, { job, sinceMs, nowMs });
   const incidents = scoped.filter(isErrorLikeEvent).slice(-tail);
@@ -245,11 +281,13 @@ function main() {
       tail: opts.tail,
       sinceMs: opts.sinceMs,
       job: opts.job,
+      includeRotated: opts.includeRotated,
     });
     console.log(`[logs] Exported incident bundle to ${opts.exportIncident} (${bundle.incidentCount} incidents, ${bundle.recentTimeline.length} timeline events).`);
     return;
   }
-  if (!existsSync(opts.file)) {
+  const rawTrace = readTraceWithRotated(opts.file, { includeRotated: opts.includeRotated });
+  if (!rawTrace && !existsSync(opts.file)) {
     if (opts.follow) {
       console.log(`[logs] Waiting for trace file: ${opts.file}`);
       followFile(opts);
@@ -258,7 +296,7 @@ function main() {
     console.log(`[logs] No trace file found at ${opts.file}.`);
     return;
   }
-  const all = parseTraceLines(readFileSync(opts.file, 'utf8'));
+  const all = parseTraceLines(rawTrace);
   const filtered = filterTraceEvents(all, { errors: opts.errors, job: opts.job, sinceMs: opts.sinceMs });
   const shown = filtered.slice(-opts.tail);
   if (shown.length === 0 && !opts.follow) {

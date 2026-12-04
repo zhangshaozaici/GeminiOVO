@@ -4,6 +4,7 @@ import type { TacticalFrame } from '../contracts/index.js';
 import { assertNoModuleImports } from './playbook-loader.js';
 
 const DEFAULT_MAX_JOBS_PER_WORKER = 24;
+const MAX_WORKER_PRELOAD_HASHES = 12;
 
 export interface EngineReadyFrame {
   type: 'ready';
@@ -13,6 +14,7 @@ export interface EngineStartFrame {
   type: 'start';
   code: string;
   preloadCode?: string;
+  preloadHash?: string;
   preloadTrusted?: boolean;
   ids: string[];
   writeIds?: string[];
@@ -57,6 +59,7 @@ export interface EngineDoneFrame {
   failedCall?: number;
   abbreviated?: boolean;
   isJson?: boolean;
+  stack?: string;
 }
 
 export interface EngineQuiescedFrame {
@@ -103,6 +106,7 @@ interface ChildSlot {
   killed: boolean;
   reused: boolean;
   jobsUsed: number;
+  sentPreloadHashes: Set<string>;
   receive?: ((frame: any) => void) | null;
   isAlive(): boolean;
   send(frame: any, onSent?: (err: Error | null) => void): boolean;
@@ -163,6 +167,7 @@ export class ChildProcessEngine extends JsEnginePort {
       killed: false,
       reused: false,
       jobsUsed: 0,
+      sentPreloadHashes: new Set(),
       receive: null,
       isAlive: () => !closed && !handle.killed && child.exitCode === null && child.signalCode === null && child.connected,
       send(frame, onSent) {
@@ -267,16 +272,35 @@ export class ChildProcessEngine extends JsEnginePort {
       this.pendingReplenishes.add(timer);
     }
 
-    const dispatchFrame = (slot: any, frame: any) => {
+    const dispatchFrame = (slot: ChildSlot, frame: any) => {
       const isStart = frame?.type === 'start';
+      let wireFrame = frame;
+      let addedHash: string | null = null;
       if (isStart) {
         dispatched = true;
         startFrame = frame;
         pendingStartCallbacks++;
+        const hash = typeof frame.preloadHash === 'string' && frame.preloadHash.length > 0 ? frame.preloadHash : null;
+        if (hash) {
+          if (slot.sentPreloadHashes.has(hash)) {
+            slot.sentPreloadHashes.delete(hash);
+            slot.sentPreloadHashes.add(hash);
+            const { preloadCode: _omit, ...rest } = frame;
+            wireFrame = rest;
+          } else if (typeof frame.preloadCode === 'string' && frame.preloadCode.length > 0) {
+            if (slot.sentPreloadHashes.size >= MAX_WORKER_PRELOAD_HASHES) {
+              const oldest = slot.sentPreloadHashes.values().next().value;
+              if (oldest !== undefined) slot.sentPreloadHashes.delete(oldest);
+            }
+            slot.sentPreloadHashes.add(hash);
+            addedHash = hash;
+          }
+        }
       }
-      slot.send(frame, (err: any) => {
+      slot.send(wireFrame, (err: any) => {
         if (!isStart) return;
         pendingStartCallbacks = Math.max(0, pendingStartCallbacks - 1);
+        if (err && addedHash) slot.sentPreloadHashes.delete(addedHash);
         if (slot !== current) return;
         if (err) dispatchFailed = true;
         else startFrame = null;

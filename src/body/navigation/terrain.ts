@@ -65,6 +65,197 @@ const SUPPORT_DIR_NORMALS: Record<string, number[]> = Object.freeze({
 });
 const registryStates = new WeakMap();
 
+export const SC_BIT_LOADED = 1;
+export const SC_BIT_AIR = 2;
+export const SC_BIT_SOLID_FLOOR = 4;
+export const SC_BIT_FULL_BLOCK = 8;
+export const SC_BIT_WATER = 16;
+export const SC_BIT_HAZARD = 32;
+export const SC_BIT_PASSABLE = 64;
+export const SC_BIT_CACHED = 128;
+
+const SC_CHUNK_OFFSET = 2097152; // 2^21 -> covers cx, cz in [-2097152, 2097151] (> MC +-1,875,000)
+const SC_CHUNK_SPAN = 4194304;   // 2^22
+const SC_SECY_OFFSET = 256;      // 2^8  -> covers secY in [-256, 255] (y in [-4096, 4095])
+const SC_SECY_SPAN = 512;        // 2^9  -> max key = 2^53 - 1 = Number.MAX_SAFE_INTEGER
+
+export function subchunkKey(cx: number, secY: number, cz: number): number | string {
+  const ux = cx + SC_CHUNK_OFFSET;
+  const uz = cz + SC_CHUNK_OFFSET;
+  const uy = secY + SC_SECY_OFFSET;
+  if (
+    ux >= 0 && ux < SC_CHUNK_SPAN &&
+    uz >= 0 && uz < SC_CHUNK_SPAN &&
+    uy >= 0 && uy < SC_SECY_SPAN
+  ) {
+    return (uy * SC_CHUNK_SPAN + ux) * SC_CHUNK_SPAN + uz;
+  }
+  return `${cx},${secY},${cz}`;
+}
+
+export interface ChangesAabb {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+}
+
+export function computeChangesAabb(changes: Map<string, any>): ChangesAabb | null {
+  if (!changes?.size) return null;
+  let minX = Infinity, maxX = -Infinity;
+  let minY = Infinity, maxY = -Infinity;
+  let minZ = Infinity, maxZ = -Infinity;
+  for (const k of changes.keys()) {
+    const first = k.indexOf(','), last = k.lastIndexOf(',');
+    if (first <= 0 || last <= first) return null;
+    const x = Number(k.slice(0, first));
+    const y = Number(k.slice(first + 1, last));
+    const z = Number(k.slice(last + 1));
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+  return minX <= maxX ? { minX, maxX, minY, maxY, minZ, maxZ } : null;
+}
+
+export function extendChangesAabb(prev: ChangesAabb | null | undefined, x: number, y: number, z: number): ChangesAabb {
+  if (!prev) return { minX: x, maxX: x, minY: y, maxY: y, minZ: z, maxZ: z };
+  return {
+    minX: x < prev.minX ? x : prev.minX,
+    maxX: x > prev.maxX ? x : prev.maxX,
+    minY: y < prev.minY ? y : prev.minY,
+    maxY: y > prev.maxY ? y : prev.maxY,
+    minZ: z < prev.minZ ? z : prev.minZ,
+    maxZ: z > prev.maxZ ? z : prev.maxZ,
+  };
+}
+
+export interface SectionIndexLike {
+  rev: number;
+  clearEpoch: number;
+  getColumnRev(cx: number, cz: number): number;
+  ensureColumnRev?(cx: number, cz: number): number;
+}
+
+export interface SubchunkEntry {
+  cx: number;
+  secY: number;
+  cz: number;
+  rev: number;
+  descs: unknown[];
+  flags: Uint8Array;
+}
+
+function computeSubchunkFlags(v: Record<string, unknown> | null | undefined): number {
+  if (!v) return SC_BIT_CACHED;
+  let f = SC_BIT_CACHED;
+  if (v.loaded) f |= SC_BIT_LOADED;
+  if (v.isAir) f |= SC_BIT_AIR;
+  if (v.isSolidFloor) f |= SC_BIT_SOLID_FLOOR;
+  if (v.isFullBlock) f |= SC_BIT_FULL_BLOCK;
+  if (v.isWater || v.isWaterVolume) f |= SC_BIT_WATER;
+  if (v.isHazard) f |= SC_BIT_HAZARD;
+  const shapes = Array.isArray(v.shapes) ? v.shapes : null;
+  if (v.loaded && !v.fenced && !v.isHazard && (!shapes?.length || v.isAir || v.isReplaceable)) {
+    f |= SC_BIT_PASSABLE;
+  }
+  return f;
+}
+
+export class SubchunkCache {
+  maxSubchunks: number;
+  entries: Map<number | string, SubchunkEntry>;
+  hits: number;
+  misses: number;
+
+  constructor(maxSubchunks = 512) {
+    this.maxSubchunks = maxSubchunks;
+    this.entries = new Map();
+    this.hits = 0;
+    this.misses = 0;
+  }
+
+  getOrCreate(cx: number, secY: number, cz: number, currentRev: number, sk: number | string = subchunkKey(cx, secY, cz)): SubchunkEntry {
+    const existing = this.entries.get(sk);
+    if (existing) {
+      if (existing.rev === currentRev) {
+        this.entries.delete(sk);
+        this.entries.set(sk, existing);
+        return existing;
+      }
+      existing.rev = -1;
+      this.entries.delete(sk);
+    }
+    if (this.entries.size >= this.maxSubchunks) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey !== undefined) {
+        const oldest = this.entries.get(oldestKey);
+        if (oldest) oldest.rev = -1;
+        this.entries.delete(oldestKey);
+      }
+    }
+    const entry: SubchunkEntry = {
+      cx,
+      secY,
+      cz,
+      rev: currentRev,
+      descs: new Array<unknown>(4096),
+      flags: new Uint8Array(4096),
+    };
+    this.entries.set(sk, entry);
+    return entry;
+  }
+
+  getEntry(cx: number, secY: number, cz: number, currentRev?: number): SubchunkEntry | null {
+    const sk = subchunkKey(cx, secY, cz);
+    const existing = this.entries.get(sk);
+    if (!existing) return null;
+    if (currentRev !== undefined && existing.rev !== currentRev) {
+      existing.rev = -1;
+      this.entries.delete(sk);
+      return null;
+    }
+    return existing;
+  }
+
+  invalidatePos(x: number, y: number, z: number): boolean {
+    const cx = Math.floor(x) >> 4;
+    const secY = Math.floor(y) >> 4;
+    const cz = Math.floor(z) >> 4;
+    const sk = subchunkKey(cx, secY, cz);
+    const existing = this.entries.get(sk);
+    if (!existing) return false;
+    existing.rev = -1;
+    this.entries.delete(sk);
+    return true;
+  }
+
+  invalidateColumn(cx: number, cz: number): number {
+    let removed = 0;
+    for (const [sk, entry] of this.entries) {
+      if (entry.cx === cx && entry.cz === cz) {
+        entry.rev = -1;
+        this.entries.delete(sk);
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  clear(): void {
+    for (const entry of this.entries.values()) {
+      entry.rev = -1;
+    }
+    this.entries.clear();
+  }
+}
+
 function parseSupportNormal(normal: any) {
   if (typeof normal === 'string') return SUPPORT_DIR_NORMALS[normal] ?? null;
   if (Array.isArray(normal) && normal.length === 3) {
@@ -174,7 +365,16 @@ export class TerrainView {
   isCellUncertain: any;
   isNavBlockedFn: any;
   isWriteFencedFn: any;
+  hasActiveNavFencesFn: (() => boolean) | null;
+  _isNavBlockedKeyFn: ((k: string, c: { x: number; y: number; z: number }) => boolean) | null;
+  _atPaired: any;
+  _atXYZ: ((x: number, y: number, z: number, colHint?: any) => any) | null;
   states: Map<number, any>;
+  sectionIndex: SectionIndexLike | null;
+  subchunkCache: SubchunkCache | null;
+  _maxSubchunks: number;
+  _localColRevs: Map<string, number>;
+  _localRevVersion: number;
 
   constructor(source: any,mcData: any=minecraftData(TARGET_MC_VERSION),opts: Record<string, any>={}) {
     if (mcData && !mcData.blocksByStateId && typeof mcData.isCellUncertain==='function') {
@@ -185,8 +385,49 @@ export class TerrainView {
     this.isCellUncertain=opts?.isCellUncertain ?? source?.isCellUncertain ?? null;
     this.isNavBlockedFn=opts?.isNavBlocked ?? source?.isNavBlocked ?? null;
     this.isWriteFencedFn=opts?.isWriteFenced ?? source?.isWriteFenced ?? null;
+    this.hasActiveNavFencesFn=typeof opts?.hasActiveNavFences==='function'
+      ? opts.hasActiveNavFences
+      : (opts?.isNavBlocked!==undefined || opts?.isCellUncertain!==undefined)
+        ? null
+        : (typeof source?.hasActiveNavFences==='function' ? () => source.hasActiveNavFences() : null);
+    this._isNavBlockedKeyFn=null;
+    this._atPaired=null;
+    this._atXYZ=null;
     if (!registryStates.has(mcData)) registryStates.set(mcData,new Map());
     this.states=registryStates.get(mcData);
+    this.sectionIndex=(opts?.sectionIndex ?? source?.worldQuery?.sectionIndex ?? source?.session?.worldQuery?.sectionIndex ?? null) as SectionIndexLike | null;
+    this._maxSubchunks=typeof opts?.maxSubchunks==='number' && opts.maxSubchunks>0 ? Math.floor(opts.maxSubchunks) : 512;
+    this._localColRevs=new Map();
+    this._localRevVersion=0;
+    this.subchunkCache=(opts?.subchunkCache as SubchunkCache | undefined) ?? (this._getWorld()!==null ? new SubchunkCache(this._maxSubchunks) : null);
+  }
+  _getSectionIndex(): SectionIndexLike | null {
+    return this.sectionIndex ?? (this.source?.worldQuery?.sectionIndex ?? this.source?.session?.worldQuery?.sectionIndex ?? null) as SectionIndexLike | null;
+  }
+  localColRev(cx: number, cz: number): number {
+    return this._localColRevs.get(`${cx},${cz}`) ?? 0;
+  }
+  invalidatePos(pos: { x: number; y: number; z: number } | null | undefined): boolean {
+    if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) return false;
+    const fx=Math.floor(pos.x), fy=Math.floor(pos.y), fz=Math.floor(pos.z);
+    const cx=fx>>4, cz=fz>>4;
+    const ck=`${cx},${cz}`;
+    this._localColRevs.set(ck, (this._localColRevs.get(ck) ?? 0)+1);
+    this._localRevVersion++;
+    return this.subchunkCache ? this.subchunkCache.invalidatePos(fx, fy, fz) : false;
+  }
+  invalidateColumn(cx: number, cz: number): number {
+    if (!Number.isFinite(cx) || !Number.isFinite(cz)) return 0;
+    const icx=Math.floor(cx), icz=Math.floor(cz);
+    const ck=`${icx},${icz}`;
+    this._localColRevs.set(ck, (this._localColRevs.get(ck) ?? 0)+1);
+    this._localRevVersion++;
+    return this.subchunkCache ? this.subchunkCache.invalidateColumn(icx, icz) : 0;
+  }
+  clearSubchunkCache(): void {
+    this._localColRevs.clear();
+    this._localRevVersion++;
+    this.subchunkCache?.clear();
   }
   state(def: any,id: any) {
     let value=this.states.get(id);
@@ -219,25 +460,42 @@ export class TerrainView {
   hasCollisionOcclusion(from: any,dir: any) {
     return hasCollisionOcclusion(this,from,dir);
   }
-  withFenceOverrides({ isNavBlockedKey, isWriteFencedKey }: Record<string, any>={}) {
+  withFenceOverrides({ isNavBlockedKey, isWriteFencedKey, hasActiveNavFences }: Record<string, any>={}) {
     const view=Object.create(this);
     if (isNavBlockedKey) {
+      const checkActive = typeof hasActiveNavFences === 'function' ? hasActiveNavFences : null;
+      view.hasActiveNavFencesFn = checkActive;
+      view._isNavBlockedKeyFn = isNavBlockedKey;
       view.isNavBlocked=(p: any)=>{
         if (!p) return false;
-        const c=cell(p);
-        return isNavBlockedKey(key(c),c);
+        if (checkActive && !checkActive()) return false;
+        const fx=Math.floor(p.x), fy=Math.floor(p.y), fz=Math.floor(p.z);
+        return Boolean(isNavBlockedKey(`${fx},${fy},${fz}`,{x:fx,y:fy,z:fz}));
       };
-      view.at=(p: any,colHint=null)=>{
-        const x=Math.floor(p.x), y=Math.floor(p.y), z=Math.floor(p.z);
-        if (isNavBlockedKey(`${x},${y},${z}`,{x,y,z})) return this.describeFenced();
-        return typeof this._atKnown==='function' ? this._atKnown(x,y,z,colHint) : this.at(p,colHint);
+      const base=this;
+      const fastAtXYZ=(x: number, y: number, z: number, colHint: any = null)=>{
+        const fx=Math.floor(x), fy=Math.floor(y), fz=Math.floor(z);
+        if ((!checkActive || checkActive()) && isNavBlockedKey(`${fx},${fy},${fz}`,{x:fx,y:fy,z:fz})) {
+          return base.describeFenced();
+        }
+        return typeof base._atKnown==='function' ? base._atKnown(fx,fy,fz,colHint) : base.atXYZ(fx,fy,fz,colHint);
+      };
+      const ownAt=(p: any,colHint=null)=>fastAtXYZ(p.x,p.y,p.z,colHint);
+      view.at=ownAt;
+      view._atPaired=ownAt;
+      view._fenceOverrideAt=ownAt;
+      view._atXYZ=fastAtXYZ;
+      view.atXYZ=function(x: number, y: number, z: number, colHint: any = null) {
+        if (this.at===ownAt) return fastAtXYZ(x,y,z,colHint);
+        if (this._atPaired===this.at && this._atXYZ) return this._atXYZ(x,y,z,colHint);
+        return this.at({x,y,z},colHint);
       };
     }
     if (isWriteFencedKey) {
       view.isWriteFenced=(p: any)=>{
         if (!p) return false;
-        const c=cell(p);
-        return isWriteFencedKey(key(c),c);
+        const fx=Math.floor(p.x), fy=Math.floor(p.y), fz=Math.floor(p.z);
+        return Boolean(isWriteFencedKey(`${fx},${fy},${fz}`,{x:fx,y:fy,z:fz}));
       };
     }
     view.fenced=(p: any)=>view.isWriteFenced(p) || view.isNavBlocked(p);
@@ -339,41 +597,162 @@ export class TerrainView {
     const p=new Vec3(x,y,z);
     return this.describe(this.source.rawBlock ? this.source.rawBlock(p) : this.source.blockAt(p,false));
   }
+  atXYZ(x: number, y: number, z: number, colHint: any = null) {
+    if (this._atPaired === this.at && this._atXYZ) {
+      return this._atXYZ(x, y, z, colHint);
+    }
+    if (this.at !== TerrainView.prototype.at) {
+      return this.at({ x, y, z }, colHint);
+    }
+    const fx = Math.floor(x), fy = Math.floor(y), fz = Math.floor(z);
+    if (this.isNavBlockedFn || this.isCellUncertain || this.isNavBlocked !== TerrainView.prototype.isNavBlocked) {
+      if ((!this.hasActiveNavFencesFn || this.hasActiveNavFencesFn()) && this.isNavBlocked({ x: fx, y: fy, z: fz })) {
+        return fenced;
+      }
+    }
+    return this._atKnown(fx, fy, fz, colHint);
+  }
   at(pos: any,colHint: any=null) {
     const x=Math.floor(pos.x), y=Math.floor(pos.y), z=Math.floor(pos.z);
-    if (this.isNavBlocked({x,y,z})) return fenced;
+    if (this.isNavBlockedFn || this.isCellUncertain || this.isNavBlocked !== TerrainView.prototype.isNavBlocked) {
+      if ((!this.hasActiveNavFencesFn || this.hasActiveNavFencesFn()) && this.isNavBlocked({x,y,z})) return fenced;
+    }
     return this._atKnown(x,y,z,colHint);
   }
   // A search snapshot is disposable. Lookahead and execution always start with fresh reads.
   cached() {
-    const cache=new Map(), columns=new Set(), loadedColumns=new Set(), unloadedColumns=new Set(), view=Object.create(this);
-    const colHint={ cx:null, cz:null, col:null };
-    view.at=(p: any)=>{
-      const x=Math.floor(p.x), y=Math.floor(p.y), z=Math.floor(p.z);
-      const k=`${x},${y},${z}`;
-      let v=cache.get(k);
-      if (v===undefined) {
-        v=this.at({x,y,z},colHint);
-        cache.set(k,v);
-        const cx=x>>4, cz=z>>4, ck=`${cx},${cz}`;
+    const hasCustomAt=this.at!==TerrainView.prototype.at && this.at!==(this as Record<string, unknown>)._fenceOverrideAt;
+    const world=hasCustomAt ? null : this._getWorld();
+    const snapMinY=world ? (this.source?.game?.minY ?? this.source?.session?.bot?.game?.minY ?? DEFAULT_MIN_Y) : DEFAULT_MIN_Y;
+    const snapHeight=world ? (this.source?.game?.height ?? this.source?.session?.bot?.game?.height ?? DEFAULT_WORLD_HEIGHT) : DEFAULT_WORLD_HEIGHT;
+    const states=this.states;
+    const blocksByStateId=this.data?.blocksByStateId;
+    const persistent=hasCustomAt ? null : (this.subchunkCache ?? (world!==null ? (this.subchunkCache=new SubchunkCache(this._maxSubchunks)) : null));
+    const cache=persistent ?? new SubchunkCache(this._maxSubchunks);
+    const isPersistent=Boolean(persistent);
+    const secIdx=hasCustomAt ? null : this._getSectionIndex();
+    const getRev=secIdx
+      ? (cx: number,cz: number)=>(secIdx.clearEpoch ? secIdx.clearEpoch*4294967296 : 0)+(secIdx.ensureColumnRev ? secIdx.ensureColumnRev(cx,cz) : secIdx.getColumnRev(cx,cz))
+      : (cx: number,cz: number)=>this.localColRev(cx,cz);
+    const columns=new Set<string>(), loadedColumns=new Set<string>(), unloadedColumns=new Set<string>();
+    const readSubchunks=new Map<number | string, Uint8Array>();
+    const colHint={ cx:null as number | null, cz:null as number | null, col:null as unknown };
+    let hot: { cx: number; secY: number; cz: number; ck: string; globalRev: number; entry: SubchunkEntry; readBits: Uint8Array } | null = null;
+    const view=Object.create(this);
+    const hasNavFence=Boolean(
+      !hasCustomAt && (
+        this.isNavBlockedFn ||
+        this.isCellUncertain ||
+        this._isNavBlockedKeyFn ||
+        this.isNavBlocked!==TerrainView.prototype.isNavBlocked
+      )
+    );
+    const hasActiveNavFences=this.hasActiveNavFencesFn;
+    const directNavKeyFn=this._isNavBlockedKeyFn ?? (this.isNavBlocked===TerrainView.prototype.isNavBlocked ? (this.isNavBlockedFn ?? this.isCellUncertain) : null);
+    const customRead=hasCustomAt
+      ? (this._atPaired===this.at && this._atXYZ
+        ? (x: number, y: number, z: number)=>this._atXYZ!(x,y,z) as Record<string, unknown>
+        : (x: number, y: number, z: number)=>this.at({x,y,z}) as Record<string, unknown>)
+      : null;
+    const getHot=(cx: number, secY: number, cz: number)=>{
+      const globalRev=secIdx ? (secIdx.clearEpoch*4294967296+secIdx.rev) : this._localRevVersion;
+      if (hot && hot.cx===cx && hot.secY===secY && hot.cz===cz && hot.globalRev===globalRev && hot.entry.rev>=0) {
+        return hot;
+      }
+      const rev=getRev(cx,cz);
+      const sk=subchunkKey(cx,secY,cz);
+      const entry=cache.getOrCreate(cx,secY,cz,rev,sk);
+      let readBits=readSubchunks.get(sk);
+      if (!readBits) {
+        readBits=new Uint8Array(512);
+        readSubchunks.set(sk,readBits);
+      }
+      const ck=(hot && hot.cx===cx && hot.cz===cz) ? hot.ck : `${cx},${cz}`;
+      hot={ cx, secY, cz, ck, globalRev, entry, readBits };
+      return hot;
+    };
+    const markRead=(h: { cx: number; cz: number; ck: string; readBits: Uint8Array }, idx: number, v: Record<string, unknown>)=>{
+      const byteIdx=idx>>3;
+      const bitMask=1<<(idx&7);
+      if ((h.readBits[byteIdx] & bitMask)===0) {
+        h.readBits[byteIdx]|=bitMask;
+        const ck=h.ck;
         columns.add(ck);
         if (v.loaded) {
           loadedColumns.add(ck);
           unloadedColumns.delete(ck);
-        } else {
-          const world=this._getWorld();
-          if (!world || !getLoadedColumn(world,cx,cz)) {
-            if (!loadedColumns.has(ck)) unloadedColumns.add(ck);
-          }
+        } else if (!world || !getLoadedColumn(world,h.cx,h.cz)) {
+          if (!loadedColumns.has(ck)) unloadedColumns.add(ck);
         }
       }
+    };
+    const readKnown=(x: number, y: number, z: number): Record<string, unknown>=>{
+      if (customRead) return customRead(x,y,z);
+      if (world) {
+        const stateId=readColumnStateId(world,x,y,z,snapMinY,snapHeight,colHint);
+        if (stateId===null) return unloaded as unknown as Record<string, unknown>;
+        if (stateId!==undefined) {
+          const cached=states.get(stateId);
+          if (cached) return cached;
+          const def=blocksByStateId[stateId];
+          return def ? this.state(def,stateId) : (unloaded as unknown as Record<string, unknown>);
+        }
+      }
+      const p=new Vec3(x,y,z);
+      return this.describe(this.source.rawBlock ? this.source.rawBlock(p) : this.source.blockAt(p,false));
+    };
+    const fastAtXYZ=(px: number, py: number, pz: number)=>{
+      const x=Math.floor(px), y=Math.floor(py), z=Math.floor(pz);
+      const cx=x>>4, secY=y>>4, cz=z>>4;
+      const idx=((y&15)<<8) | ((z&15)<<4) | (x&15);
+      const h=getHot(cx,secY,cz);
+      if (hasNavFence && (!hasActiveNavFences || hasActiveNavFences())) {
+        const blocked = directNavKeyFn
+          ? Boolean(directNavKeyFn(`${x},${y},${z}`,{x,y,z}))
+          : this.isNavBlocked({x,y,z});
+        if (blocked) {
+          markRead(h,idx,fenced as unknown as Record<string, unknown>);
+          return fenced;
+        }
+      }
+      if ((h.entry.flags[idx] & SC_BIT_CACHED)!==0) {
+        cache.hits++;
+        const cachedDesc=h.entry.descs[idx] as Record<string, unknown>;
+        markRead(h,idx,cachedDesc);
+        return cachedDesc;
+      }
+      cache.misses++;
+      const v=readKnown(x,y,z);
+      if (!isPersistent || !v.fenced) {
+        h.entry.descs[idx]=v;
+        h.entry.flags[idx]=computeSubchunkFlags(v);
+      }
+      markRead(h,idx,v);
       return v;
+    };
+    const ownAt=(p: { x: number; y: number; z: number })=>fastAtXYZ(p.x,p.y,p.z);
+    view.at=ownAt;
+    view._atPaired=ownAt;
+    view._atXYZ=fastAtXYZ;
+    view.atXYZ=function(x: number, y: number, z: number) {
+      if (this.at===ownAt) return fastAtXYZ(x,y,z);
+      if (this._atPaired===this.at && this._atXYZ) return this._atXYZ(x,y,z);
+      return this.at({x,y,z});
     };
     view.loadedColumns=loadedColumns;
     view.unloadedColumns=unloadedColumns;
     view._isCachedSnapshot=true;
-    view.hasRead=(p: any)=>cache.has(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`);
-    view.hasReadColumn=(p: any)=>columns.has(`${Math.floor(p.x)>>4},${Math.floor(p.z)>>4}`);
+    view.subchunkCache=cache;
+    view.hasRead=(p: { x: number; y: number; z: number })=>{
+      const x=Math.floor(p.x), y=Math.floor(p.y), z=Math.floor(p.z);
+      const cx=x>>4, secY=y>>4, cz=z>>4;
+      const idx=((y&15)<<8) | ((z&15)<<4) | (x&15);
+      const bits=(hot && hot.cx===cx && hot.secY===secY && hot.cz===cz)
+        ? hot.readBits
+        : readSubchunks.get(subchunkKey(cx,secY,cz));
+      return bits ? (bits[idx>>3] & (1<<(idx&7)))!==0 : false;
+    };
+    view.hasReadColumn=(p: { x: number; z: number })=>columns.has(`${Math.floor(p.x)>>4},${Math.floor(p.z)>>4}`);
     return view;
   }
   withChanges(changes: any) {
@@ -386,7 +765,30 @@ export class TerrainView {
       if (first>0 && last>first) changedCols.add(`${k.slice(0,first)},${k.slice(last+1)}`);
     }
     view._changedCols=changedCols;
-    view.at=(p: any)=>changes.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? this.at(p);
+    let trackedSize = changes.size;
+    let aabb: ChangesAabb | null = computeChangesAabb(changes);
+    const base = this;
+    const fastAtXYZ = (x: number, y: number, z: number) => {
+      const fx = Math.floor(x), fy = Math.floor(y), fz = Math.floor(z);
+      if (changes.size !== trackedSize) {
+        trackedSize = changes.size;
+        aabb = computeChangesAabb(changes);
+      }
+      if (!aabb || (fx >= aabb.minX && fx <= aabb.maxX && fy >= aabb.minY && fy <= aabb.maxY && fz >= aabb.minZ && fz <= aabb.maxZ)) {
+        const hit = changes.get(`${fx},${fy},${fz}`);
+        if (hit !== undefined) return hit;
+      }
+      return base.atXYZ(fx, fy, fz);
+    };
+    const ownAt = (p: any) => fastAtXYZ(p.x, p.y, p.z);
+    view.at = ownAt;
+    view._atPaired = ownAt;
+    view._atXYZ = fastAtXYZ;
+    view.atXYZ = function(x: number, y: number, z: number) {
+      if (this.at === ownAt) return fastAtXYZ(x, y, z);
+      if (this._atPaired === this.at && this._atXYZ) return this._atXYZ(x, y, z);
+      return this.at({ x, y, z });
+    };
     return view;
   }
   // Cells contributing a collision to an axis-aligned swept player box.
@@ -399,38 +801,75 @@ export class TerrainView {
     for (let x=x0;x<x1;x++)
       for (let z=z0;z<z1;z++)
         for (let y=y0;y<y1;y++) {
-          const pos={x,y,z}, b=this.at(pos);
+          const b=this.atXYZ(x,y,z);
           if (b.loaded && !b.fenced && b.name==='scaffolding') continue;
           const boxes=!b.loaded || b.fenced || b.isHazard ? cube : b.shapes;
           for (let i=0;i<boxes.length;i++) {
             const s=boxes[i];
             if (b0<x+s[3]-eps && b3>x+s[0]+eps &&
               b1<y+s[4]-eps && b4>y+s[1]+eps && b2<z+s[5]-eps && b5>z+s[2]+eps) {
-              hits.push({pos,b});
+              hits.push({pos:{x,y,z},b});
               break;
             }
           }
         }
     return hits;
   }
+  hasObstacleInBounds(b0: number, b1: number, b2: number, b3: number, b4: number, b5: number): boolean {
+    const x0=Math.floor(b0+eps), x1=b3-eps;
+    const z0=Math.floor(b2+eps), z1=b5-eps;
+    const y0=Math.floor(b1+eps)-1, y1=b4-eps;
+    for (let x=x0;x<x1;x++)
+      for (let z=z0;z<z1;z++)
+        for (let y=y0;y<y1;y++) {
+          const b=this.atXYZ(x,y,z);
+          if (b.loaded && !b.fenced && b.name==='scaffolding') continue;
+          const boxes=!b.loaded || b.fenced || b.isHazard ? cube : b.shapes;
+          for (let i=0;i<boxes.length;i++) {
+            const s=boxes[i];
+            if (b0<x+s[3]-eps && b3>x+s[0]+eps &&
+              b1<y+s[4]-eps && b4>y+s[1]+eps && b2<z+s[5]-eps && b5>z+s[2]+eps) {
+              return true;
+            }
+          }
+        }
+    return false;
+  }
   bodyBox(p: any,surfaceY=p.y) {
-    return this.bodyBoxAt(offset(p,.5,surfaceY-p.y,.5));
+    const px=p.x+.5, pz=p.z+.5;
+    return [px-.3,surfaceY,pz-.3,px+.3,surfaceY+1.8,pz+.3];
   }
-  bodyBoxAt(p: any,width=.6,height=1.8,pad={x:0,y:0,z:0}) {
-    return [p.x-width/2-pad.x,p.y,p.z-width/2-pad.z,p.x+width/2+pad.x,p.y+height+pad.y,p.z+width/2+pad.z];
+  bodyBoxAt(p: any,width=.6,height=1.8,pad?: { x: number; y: number; z: number }) {
+    const half=width/2;
+    const px=pad?pad.x:0, py=pad?pad.y:0, pz=pad?pad.z:0;
+    return [p.x-half-px,p.y,p.z-half-pz,p.x+half+px,p.y+height+py,p.z+half+pz];
   }
-  hasBodyClearance(pos: any,surfaceY=pos.y) { return !this.obstacles(this.bodyBox(pos,surfaceY)).length; }
-  surfaceAt(pos: any) {
-    const p=cell(pos);
-    for (const y of [p.y,p.y-1]) {
-      const b=this.at({...p,y}), h=y+b.maxY;
-      if (b.isSolidFloor && Math.floor(h+eps)===p.y && this.hasBodyClearance(p,h)) return h;
-    }
+  hasBodyClearanceXYZ(x: number, y: number, z: number, surfaceY = y): boolean {
+    const px = x + 0.5, pz = z + 0.5;
+    return !this.hasObstacleInBounds(px - 0.3, surfaceY, pz - 0.3, px + 0.3, surfaceY + 1.8, pz + 0.3);
+  }
+  hasBodyClearance(pos: any,surfaceY=pos.y) {
+    const px = pos.x + 0.5, pz = pos.z + 0.5;
+    return !this.hasObstacleInBounds(px - 0.3, surfaceY, pz - 0.3, px + 0.3, surfaceY + 1.8, pz + 0.3);
+  }
+  surfaceAtXYZ(px: number, py: number, pz: number) {
+    const b0 = this.atXYZ(px, py, pz);
+    const h0 = py + b0.maxY;
+    if (b0.isSolidFloor && Math.floor(h0 + eps) === py && this.hasBodyClearanceXYZ(px, py, pz, h0)) return h0;
+    const b1 = this.atXYZ(px, py - 1, pz);
+    const h1 = py - 1 + b1.maxY;
+    if (b1.isSolidFloor && Math.floor(h1 + eps) === py && this.hasBodyClearanceXYZ(px, py, pz, h1)) return h1;
     return null;
+  }
+  surfaceAt(pos: any) {
+    return this.surfaceAtXYZ(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z));
   }
   transitionBoxes(from: any,to: any) {
     const h=Math.max(from.y,to.y), a=this.bodyBox(from,h), b=this.bodyBox(to,h);
-    const span=a.map((v,i)=>(i<3?Math.min:Math.max)(v,b[i]));
+    const span=[
+      a[0]<b[0]?a[0]:b[0], a[1]<b[1]?a[1]:b[1], a[2]<b[2]?a[2]:b[2],
+      a[3]>b[3]?a[3]:b[3], a[4]>b[4]?a[4]:b[4], a[5]>b[5]?a[5]:b[5],
+    ];
     const low=from.y<to.y ? from : to, vertical=this.bodyBox(low);
     vertical[4]=h+1.8;
     return [span,vertical];
@@ -441,27 +880,34 @@ export class TerrainView {
       this.transitionBoxes(from,to).every(box=>!this.obstacles(box).length);
   }
   waterSurface(p: any) {
-    const c=cell(p), b=this.at(c);
+    const cx=Math.floor(p.x), cy=Math.floor(p.y), cz=Math.floor(p.z);
+    const b=this.atXYZ(cx,cy,cz);
     if (!b.isWater) return null;
     const level=Number(b.properties.level??0);
-    return c.y+(this.at(offset(c,0,1,0)).isWater?1:(8-(level>=8?0:level))/9);
+    return cy+(this.atXYZ(cx,cy+1,cz).isWater?1:(8-(level>=8?0:level))/9);
   }
   // An open, still source cell. Check the local flow gradient, including a
   // drop into a lower water neighbour. Waterlogged shapes and bubble columns
   // are not landing media even if their fluid level happens to be zero.
   stillWater(pos: any) {
-    const p=cell(pos), b=this.at(p);
+    const px=Math.floor(pos.x), py=Math.floor(pos.y), pz=Math.floor(pos.z);
+    const b=this.atXYZ(px,py,pz);
     if (!b.isWaterVolume || b.name!=='water' || b.properties.level!==0) return false;
-    return sides.every(([x,z])=>{
-      const q=offset(p,x,0,z), n=this.at(q);
+    for (let i=0;i<sides.length;i++) {
+      const qx=px+sides[i][0], qz=pz+sides[i][1];
+      const n=this.atXYZ(qx,py,qz);
       if (!n.loaded || n.fenced || n.isHazard || n.isPointedDripstone) return false;
-      if (n.isWater) return n.isWaterVolume && n.name==='water' && n.properties.level===0;
-      const below=this.at(offset(q,0,-1,0));
-      return below.loaded && !below.isHazard && !below.isPointedDripstone && !below.isWater;
-    });
+      if (n.isWater) {
+        if (!(n.isWaterVolume && n.name==='water' && n.properties.level===0)) return false;
+        continue;
+      }
+      const below=this.atXYZ(qx,py-1,qz);
+      if (!below.loaded || below.isHazard || below.isPointedDripstone || below.isWater) return false;
+    }
+    return true;
   }
   breathable(p: any) {
-    const b=this.at(p), surface=this.waterSurface(p);
+    const b=this.atXYZ(p.x,p.y,p.z), surface=this.waterSurface(p);
     if (!b.loaded || b.fenced || b.isHazard || b.isFullBlock) return false;
     if (b.name==='bubble_column') return true;
     return surface===null || p.y>=surface;
@@ -475,7 +921,7 @@ export class TerrainView {
       for (let x=lo('x');x<=hi('x');x++)
         for (let z=lo('z');z<=hi('z');z++)
           for (let y=lo('y')-1;y<=hi('y');y++) {
-            const v=this.at({x,y,z});
+            const v=this.atXYZ(x,y,z);
             if ((v.loaded?v.shapes:cube).some((s: any)=>rayHits(a,b,s.map((n: any,i: any)=>n+[x,y,z][i%3]),pad))) return false;
           }
       return true;
@@ -487,7 +933,7 @@ export class TerrainView {
       const k=`${vx},${vy},${vz}`;
       if (seen.has(k)) return false;
       seen.add(k);
-      const v=this.at({x:vx,y:vy,z:vz});
+      const v=this.atXYZ(vx,vy,vz);
       return (v.loaded?v.shapes:cube).some((s: any)=>rayHits(a,b,s.map((n: any,i: any)=>n+[vx,vy,vz][i%3]),pad));
     };
     const visit=(cx: any,cy: any,cz: any)=>{

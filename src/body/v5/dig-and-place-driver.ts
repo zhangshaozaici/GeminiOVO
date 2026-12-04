@@ -23,6 +23,7 @@ import {
   check,
   dispatchInput,
   error,
+  getAuthoritativeItems,
   interrupted,
   isInteractiveBlock,
   lookAngles,
@@ -38,7 +39,7 @@ import {
 
 export const digAndPlaceDriverMethods = {
   authoritativeItems(this: MineflayerDriverHost, bot: any,start=9,end=46) {
-    return bot.inventory.slots.slice(start,end).filter((i: any)=>i && this.ledger.item(i.slot)?.name===i.name);
+    return getAuthoritativeItems(this.ledger, bot, start, end);
   },
   miningChoice(this: MineflayerDriverHost, block: any,{bot}: Record<string, any>,{requirePick=false,requireHarvestTool=false,requireDrops=false,harvestToolNames=null,medium}: Record<string, any>={}) {
     const def=bot.registry.blocksByName[block?.name];
@@ -643,9 +644,13 @@ export const digAndPlaceDriverMethods = {
       if (signal.aborted && bot.targetDigBlock) bot.stopDigging();
     }
   },
-  dropNames(this: MineflayerDriverHost, name: any,item: any) {
-    const silk=item?.enchants?.some((e: any)=>e.name==='silk_touch');
-    return new Set((this.data.blockLoot[name]?.drops??[]).filter((d: any)=>!(silk?d.noSilkTouch:d.silkTouch)).map((d: any)=>d.item));
+  dropNames(this: MineflayerDriverHost, name: string, item: unknown): Set<string> {
+    const silk = (item as { enchants?: Array<{ name?: string }> } | null | undefined)?.enchants?.some((e) => e.name === 'silk_touch');
+    return new Set<string>(
+      (this.data.blockLoot[name]?.drops ?? [])
+        .filter((d: { noSilkTouch?: boolean; silkTouch?: boolean; item: string }) => !(silk ? d.noSilkTouch : d.silkTouch))
+        .map((d: { item: string }) => d.item)
+    );
   },
   digAt(this: MineflayerDriverHost, {x,y,z}: Record<string, any>,ctx: any,authorizeCell: any,verifier=this.verifier) {
     return this.operation(ctx,async (op: any)=>{

@@ -835,7 +835,10 @@ export const botEventBridgeMethods = {
       }
     });
     const purgeProjectedColumn=(cx: any,cz: any,unload=false)=>{
-      if (unload) this.verifier?.clearChunk?.(cx,cz);
+      if (unload) {
+        this.verifier?.clearChunk?.(cx,cz);
+        this.emit('chunkUnload',{ epoch:this.epoch,chunkX:cx,chunkZ:cz });
+      }
       s.projectedPlaces?.purgeColumn?.(cx,cz);
       s.tactical.invalidate({x:cx*16,z:cz*16},true);
     };

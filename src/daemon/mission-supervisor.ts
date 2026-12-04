@@ -1380,13 +1380,17 @@ export class MissionSupervisor {
         PHYSICAL_PLAYBOOKS.has(invocation.playbook) ||
         isRoomAcquiringPlaybook(invocation.playbook, invocation.params),
       nextSegment: null as any,
+      timeoutPromise: null as unknown as Promise<void>,
     };
+    const timeoutResolvers = Promise.withResolvers<void>();
+    ms.timeoutPromise = timeoutResolvers.promise;
 
     const activeEntry = { invocation, checkpoint, primaryCheckpoint };
     this._activeMission = activeEntry;
     const missionTimer = setTimeout(() => {
       if (ms.stopping || ms.timedOut) return;
       ms.timedOut = true;
+      timeoutResolvers.resolve();
       try { Promise.resolve(ms.currentHandle?.stop?.()).catch(() => {}); } catch {}
     }, Math.max(0, missionDeadlineMono - startMono));
     missionTimer.unref?.();
@@ -1412,7 +1416,9 @@ export class MissionSupervisor {
             const handoff = this.getRunner()?.waitForHandoff?.();
             if (handoff) await handoff;
           }
-          for (let pause; !ms.stopping && !ms.softYielded && (pause = waitForResume?.());) await pause;
+          for (let pause; !ms.stopping && !ms.softYielded && !ms.timedOut && (pause = waitForResume?.());) {
+            await Promise.race([pause, ms.timeoutPromise]);
+          }
           const gateBefore = this._checkMissionBoundaryGates(ms, () => {
             checkAdmission?.();
             if (ms.checkpoint.attempts > 0 && !ms.nextSegment.isRecovery && ms.stockGoal) {
@@ -1467,7 +1473,9 @@ export class MissionSupervisor {
           };
 
           const segRes = await this._runMissionSegment(ms, segment, { onDispatchOutcome });
-          for (let pause; !ms.stopping && !ms.softYielded && (pause = waitForResume?.());) await pause;
+          for (let pause; !ms.stopping && !ms.softYielded && !ms.timedOut && (pause = waitForResume?.());) {
+            await Promise.race([pause, ms.timeoutPromise]);
+          }
           const postSnap = this._safeSnapshots().snapshot;
           const postWorldRev = safeWorldRev(this.getBody?.(), postSnap);
           const hostPoseMoved = Boolean(
@@ -1613,6 +1621,7 @@ export class MissionSupervisor {
         return this._escalateMissionResult(ms, { reason: 'max_segments_reached' });
       } finally {
         clearTimeout(missionTimer);
+        timeoutResolvers.resolve();
         if (this._activeMission === activeEntry) this._activeMission = null;
       }
     })();

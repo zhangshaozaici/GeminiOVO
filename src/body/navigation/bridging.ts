@@ -142,50 +142,118 @@ function goalOnNewGround(moves: any,p: any,cells: any) {
 }
 const dryReach=(t: any,a: any,b: any)=>a.y===b.y?groundCorridor(t,center(a),center(b)):elevationCorridor(t,a,b,undefined,1);
 
+interface BridgeStackOption {
+  material: string;
+  slot: number;
+  count: number;
+  held?: boolean;
+}
+
+interface BridgeCell {
+  x: number;
+  y: number;
+  z: number;
+}
+
+interface BridgeMacro {
+  from: BridgeCell;
+  dx: number;
+  dz: number;
+  cells: BridgeCell[];
+  outlet: unknown;
+  top: BridgeCell;
+  stage?: string;
+  primitive?: string;
+  material?: string;
+  bridgehead?: boolean;
+  support?: BridgeCell;
+  supportFace?: BridgeCell;
+  to?: unknown;
+  slot?: number;
+  cost?: number;
+  estimate?: number;
+}
+
+type ProvedBridgeMacro = BridgeMacro & {
+  material: string;
+  slot: number;
+  cost: number;
+  estimate: number;
+};
+
+interface BridgeMoves {
+  terrain: {
+    at(p: unknown): { loaded?: boolean; fenced?: boolean; isAir?: boolean; name?: string; isFullBlock?: boolean; isSolidFloor?: boolean; isIce?: boolean; isHazard?: boolean; isWater?: boolean; isFalling?: boolean };
+    isWriteFenced?(p: unknown): boolean;
+    describe(name: string): unknown;
+    withChanges(c: Map<string, unknown>): unknown;
+  };
+  spec: { mode: string; allowBridge?: boolean; maxPlace: number };
+  bridgeSupply?: BridgeStackOption[];
+  allowed(action: string, p: unknown, empty?: boolean): boolean;
+  denied?(reason: string, p: unknown): void;
+  entities?: { occupies?(a: unknown, b?: unknown): boolean };
+  goal?: { match?(p: unknown, t: unknown): { count: number }; isEnd?(p: unknown, t: unknown): boolean };
+  placeConfirmTailMs?: number;
+}
+
 // Shared whole-crossing proof: call with a planning snapshot or a fresh live
 // view. A hypothetical material enters only the local overlay, never bot.world.
-function prove(moves: any,m: any,budget: any,preferred?: any) {
-  const {terrain:t}=moves, {from,dx,dz,cells,outlet,top,stage}=m;
+function provePrecheck(moves: BridgeMoves, m: BridgeMacro, budget: number) {
+  const {terrain:t}=moves, {from,dx,dz,cells,stage}=m;
   if (moves.spec.mode!=='wilderness' || moves.spec.allowBridge===false || !cells.length ||
       cells.length>Math.min(BRIDGE_SEG_CAP,budget,moves.spec.maxPlace) ||
-      !dryStand(t,from)) return null;
+      !dryStand(t,from)) return false;
   for (const p of cells) {
     const b=t.at(p);
-    if (b.fenced || t.isWriteFenced?.(p)) { moves.denied?.('write_fence',p); return null; }
-    if (!air(b)) return null;
+    if (b.fenced || t.isWriteFenced?.(p)) { moves.denied?.('write_fence',p); return false; }
+    if (!air(b)) return false;
   }
+  const base=offset(from,dx,-1,dz);
+  if (stage==='cap' && (t.at(base).name!==m.material || !bank(t.at(base)))) return false;
+  if (stage==='side' && !cells.filter((p)=>p.y===base.y).every((p)=>bridgeableGap(t,p))) return false;
+  if (!cells.every((p)=>moves.allowed('place',p,true))) return false;
+  return true;
+}
+
+function proveGeometry(moves: BridgeMoves, m: BridgeMacro, budget: number, block: unknown) {
+  if (!provePrecheck(moves,m,budget) || !bank(block)) return false;
+  const {terrain:t}=moves, {from,dx,dz,cells,outlet,top}=m;
   const stair=m.primitive==='StairBridge', base=offset(from,dx,-1,dz);
-  if (stage==='cap' && (t.at(base).name!==m.material || !bank(t.at(base)))) return null;
-  if (stage==='side' && !cells.filter((p: any)=>p.y===base.y).every((p: any)=>bridgeableGap(t,p))) return null;
-  if (!cells.every((p: any)=>moves.allowed('place',p,true))) return null;
-  const options=(moves.bridgeSupply??[]).filter((s: any)=>s.count>=cells.length && (!m.material || s.material===m.material));
-  const stack=preferred ? options.find((s: any)=>s.slot===preferred.slot) :
-    options.find((s: any)=>s.held)??options.find((s: any)=>s.slot>=36)??options[0];
-  if (!stack) { moves.denied?.('missing_scaffold',top);return null; }
-  const changes=new Map(), block=t.describe(stack.material);
-  if (!bank(block)) return null;
-  let predicted=t, previous=from;
+  const changes=new Map<string, unknown>();
+  let predicted: unknown=t, previous=from;
   for (const pos of cells) {
     const cap=stair && pos.y===from.y, support=cap?base:offset(pos,-dx,0,-dz);
     const next=stand(offset(pos,0,1,0));
     const entry=cap?from:previous;
-    if (occupies(moves,next,entry)) return null;
+    if (occupies(moves,next,entry)) return false;
     if (cap) {
       const g=new WorldGeometry(predicted);
       if (!g.hit('place',{feet:center(from),width:.6,height:1.8,eyeHeight:1.27},pos,
-        {allowSupport:(_p: any,q: any)=>same(q,base)})) return null;
+        {allowSupport:(_p: unknown,q: unknown)=>same(q,base)})) return false;
     } else {
       const ledge=offset(support,.5+.54*dx,1,.5+.54*dz);
       if (!edgeBrake(predicted,{dx,dz,support,cells:[pos]},{
         position:ledge,velocity:{x:0,y:-.0784,z:0},width:.6,height:1.8,onGround:true
-      }).ready) return null;
+      }).ready) return false;
     }
     changes.set(key(pos),block);predicted=t.withChanges(changes);
-    if (!dryStand(predicted,next) || !dryReach(predicted,entry,next) || !dryReach(predicted,next,entry)) return null;
+    if (!dryStand(predicted,next) || !dryReach(predicted,entry,next) || !dryReach(predicted,next,entry)) return false;
     previous=next;
   }
   if (!dryStand(predicted,outlet) || (same(top,outlet)?!(m.bridgehead || goalAt(moves,top,predicted)):
-      !dryReach(predicted,top,outlet) || !dryReach(predicted,outlet,top) || occupies(moves,outlet,top))) return null;
+      !dryReach(predicted,top,outlet) || !dryReach(predicted,outlet,top) || occupies(moves,outlet,top))) return false;
+  return true;
+}
+
+function prove(moves: BridgeMoves, m: BridgeMacro, budget: number, preferred?: BridgeStackOption): ProvedBridgeMacro | null {
+  if (!provePrecheck(moves,m,budget)) return null;
+  const options: BridgeStackOption[]=(moves.bridgeSupply??[]).filter((s)=>s.count>=m.cells.length && (!m.material || s.material===m.material));
+  const stack=preferred ? options.find((s)=>s.slot===preferred.slot) :
+    options.find((s)=>s.held)??options.find((s)=>s.slot>=36)??options[0];
+  if (!stack) { moves.denied?.('missing_scaffold',m.top);return null; }
+  const block=moves.terrain.describe(stack.material);
+  if (!proveGeometry(moves,m,budget,block)) return null;
   return {...m,...price(moves,m,stack),material:stack.material,slot:stack.slot};
 }
 
@@ -211,16 +279,37 @@ export function bridgeAfterReceipt(moves: any,m: any,remaining: any) {
     dryReach(t,m.top,m.outlet) && dryReach(t,m.outlet,m.top) && !occupies(moves,m.outlet,m.top));
 }
 
-function* proveForEachStack(moves: any,m: any,budget: any,cooperative: any) {
-  const options=moves.bridgeSupply?.filter((s: any)=>s.count>=m.cells.length) ?? [];
+function* proveForEachStack(moves: BridgeMoves, m: BridgeMacro, budget: number, cooperative: boolean) {
+  const options: BridgeStackOption[]=(moves.bridgeSupply??[]).filter((s)=>s.count>=m.cells.length && (!m.material || s.material===m.material));
   if (!options.length) {
-    const proved=prove(moves,m,budget);
-    if (proved || cooperative) yield proved;
+    if (provePrecheck(moves,m,budget)) moves.denied?.('missing_scaffold',m.top);
+    if (cooperative) yield null;
     return;
   }
+  if (m.stage==='cap') {
+    for (const stack of options) {
+      const proved=prove(moves,m,budget,stack);
+      if (proved || cooperative) yield proved;
+    }
+    return;
+  }
+  const t=moves.terrain;
+  const validStacks: Array<{stack: BridgeStackOption; block: unknown}>=[];
   for (const stack of options) {
-    const proved=prove(moves,m,budget,stack);
-    if (proved || cooperative) yield proved;
+    const block=t.describe(stack.material);
+    if (bank(block)) validStacks.push({stack,block});
+  }
+  if (!validStacks.length || !proveGeometry(moves,m,budget,validStacks[0].block)) {
+    if (cooperative) {
+      for (let i=0;i<options.length;i++) yield null;
+    }
+    return;
+  }
+  for (const {stack} of validStacks) {
+    yield {...m,...price(moves,m,stack),material:stack.material,slot:stack.slot};
+  }
+  if (cooperative && validStacks.length<options.length) {
+    for (let i=validStacks.length;i<options.length;i++) yield null;
   }
 }
 

@@ -22,6 +22,11 @@ export interface EventLogPage {
   dropped: number;
 }
 
+export interface EventLogWaiterEntry {
+  cancel: () => void;
+  matches: (row: EventLogRow, evictedSeq?: number | null, evictedOnly?: boolean, evictedAttention?: boolean) => boolean;
+}
+
 export class EventLog {
   capacity: number;
   foldMs: number;
@@ -30,7 +35,7 @@ export class EventLog {
   evictedRanges: Array<[number, number]>;
   attentionEvictedRanges: Array<[number, number]>;
   rows: EventLogRow[];
-  waiters: Map<() => void, () => void>;
+  waiters: Map<() => void, EventLogWaiterEntry>;
   dropped: number;
   appended: number;
   folded: number;
@@ -56,15 +61,26 @@ export class EventLog {
     const event: Record<string, any> = { ...structuredClone(data),type,at,seq,event_id:'e'+seq, ...(foldKey !== undefined && { count,
       summary:count===1 ? (data.text??type) : (data.text??type)+' (x'+count+')' }) };
     if (type==='job_finished') event.final_event_seq=seq;
-    this.rows.push({ event,noise,key:foldKey,attentionOnly });
+    const newRow: EventLogRow = { event, noise, key: foldKey, attentionOnly };
+    this.rows.push(newRow);
+    let evictedSeq: number | null = null;
+    let evictedOnly = false;
+    let evictedAttention = false;
     if (this.rows.length>this.capacity) {
       const n=this.rows.findIndex(r=>r.noise);
       const [{event:lost,attentionOnly:only}]=this.rows.splice(Math.max(n,0),1);
+      evictedSeq = lost.seq;
+      evictedOnly = only;
       if (!only) this.recordEviction(lost.seq);
       this.dropped++;
-      if (isAttentionEvent(lost)) this.recordEviction(lost.seq,this.attentionEvictedRanges);
+      if (isAttentionEvent(lost)) {
+        evictedAttention = true;
+        this.recordEviction(lost.seq,this.attentionEvictedRanges);
+      }
     }
-    for (const wake of this.waiters.keys()) wake();
+    for (const [wake, entry] of [...this.waiters.entries()]) {
+      if (entry.matches(newRow, evictedSeq, evictedOnly, evictedAttention)) wake();
+    }
     if (type==='query') for (const wake of this.queryListeners) wake();
     return structuredClone(event);
   }
@@ -97,7 +113,9 @@ export class EventLog {
       row.event.event_id='e'+nextSeq;
       this.rows.push(row);
     }
-    for (const wake of this.waiters.keys()) wake();
+    for (const [wake, entry] of [...this.waiters.entries()]) {
+      if (entry.matches(row, null, false, false)) wake();
+    }
     for (const wake of this.queryListeners) wake();
     return true;
   }
@@ -174,10 +192,18 @@ export class EventLog {
       const wake=()=>{ const result=read(); if(hasWake(result)) finish(result); };
       const finish=(result: any)=>{ clean(); resolve(result); };
       const abort=()=>{ clean(); reject(new ContractError(E.INTERRUPTED,'Event wait canceled.')); };
+      const matches=(row: EventLogRow, evictedSeq: number | null = null, evictedOnly = false, evictedAttention = false)=>{
+        if (evictedSeq !== null && evictedSeq > after) {
+          if (attention ? evictedAttention : !evictedOnly) return true;
+        }
+        if (row.event.seq <= after) return false;
+        if (attention) return wakeFilter ? wakeFilter(row.event) : true;
+        return !row.attentionOnly && (!wakeFilter || wakeFilter(row.event));
+      };
       const timer=setTimeout(()=>finish(read()),waitS*1000);
-      this.waiters.set(wake,abort); signal?.addEventListener('abort',abort,{ once:true });
+      this.waiters.set(wake,{ cancel: abort, matches }); signal?.addEventListener('abort',abort,{ once:true });
     });
   }
   stats() { return { appended:this.appended,folded:this.folded,dropped:this.dropped,retained:this.rows.length }; }
-  close() { for (const cancel of this.waiters.values()) cancel(); this.queryListeners.clear(); }
+  close() { for (const entry of this.waiters.values()) entry.cancel(); this.queryListeners.clear(); }
 }

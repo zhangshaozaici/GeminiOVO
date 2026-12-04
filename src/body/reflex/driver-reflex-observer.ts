@@ -741,13 +741,104 @@ export const driverReflexObserverMethods = {
   },
   observeReflex(this: MineflayerDriverHost, s: any,bot: any,now: any,emit: any,{ forceEval=false }: Record<string, any>={}) {
     if(!s.gate?.done || !bot.entity?.position || bot.health<=0)return;
-    const t=this.terrain().cached(), motion=new Locomotion({t,bot,source:this}), feet=cell(bot.entity.position);
+    const botPos=bot.entity.position;
+    const lastEval=s.lastReflexEvalAt;
+    const sinceEval=lastEval==null ? Infinity : (now-lastEval);
+    const vitalsChanged=bot.health!==s.lastReflexHealth || bot.food!==s.lastReflexFood || (bot.oxygenLevel ?? null)!==s.lastReflexOxygen;
+    const damageBypass=(s.lastDamageEventAt ?? -Infinity)>(lastEval ?? -Infinity);
+    const nearMutationBypass=(s.lastNearWorldMutationAt ?? -Infinity)>(lastEval ?? -Infinity);
+    const spawnChanged=s.entitySpawnSeq!==s.lastReflexSpawnSeq;
+    const sectionRevNow=this.worldQuery?.localSectionRev?.(botPos,1) ?? this.worldQuery?.sectionRev ?? 0;
+    const sectionChanged=sectionRevNow!==s.lastReflexSectionRev;
+    const playerGazePending=Boolean(s.gazeCandidate && !s.idleAloneSince && (now-s.gazeCandidate.since)>=300 &&
+      (now-(s.lastGazeAt ?? -Infinity))>=2000 && s.gazeCandidate.player?.id!==s._lastProposedGazeId);
+    const fastHazard=Boolean(
+      bot.entity.isInLava ||
+      bot.entity.isInWater ||
+      bot.entity.isOnFire ||
+      (bot.oxygenLevel ?? 20) < 20 ||
+      (bot.entity.velocity?.y ?? 0) < -0.55
+    );
+    const defs=this.data.entitiesByName;
+    if (!forceEval && !fastHazard && !vitalsChanged && !damageBypass && !nearMutationBypass &&
+        !sectionChanged && !spawnChanged && !playerGazePending &&
+        sinceEval>=0 && sinceEval<ROUTINE_REFLEX_INTERVAL_MS) {
+      const amb=s.ambience;
+      const weatherNow=(bot.thunderState>0) ? 'thunder' : (bot.isRaining || bot.rainState>0) ? 'rain' : 'clear';
+      const dayPhaseNow=dayPhaseFromTime(bot.time?.timeOfDay);
+      let needsFullEval=Boolean(amb && (
+        amb.weather===undefined ||
+        (weatherNow!==amb.weather && now-amb.weatherAt>=5000) ||
+        (dayPhaseNow!=null && (amb.dayPhase===undefined || (dayPhaseNow!==amb.dayPhase && now-amb.dayPhaseAt>=10000)))
+      ));
+      let activeInsideCount=0;
+      if (!needsFullEval && amb?.ownersInside?.size) {
+        for (const st of amb.ownersInside.values()) {
+          if (st.inside) activeInsideCount++;
+        }
+      }
+      let ownerInsideSeen=0;
+      if (!needsFullEval && bot.entities) {
+        const attackers=s.attackers;
+        for (const k in bot.entities) {
+          const e=bot.entities[k];
+          if (!e || e===bot.entity || !e.position || e.isValid===false) continue;
+          const d=distance(e.position,botPos);
+          if (isPlayerEntity(e)) {
+            if (d<=15) {
+              const name=e.username ?? e.name ?? null;
+              const uuid=e.uuid ?? (name ? bot.players?.[name]?.uuid ?? null : null);
+              if (this.ownerRegistry?.isOwner({ name, uuid })) {
+                const oKey=uuid ?? name?.toLowerCase();
+                if (oKey) {
+                  const prev=amb?.ownersInside?.get(oKey);
+                  if (d<=12) {
+                    if (!prev?.inside) { needsFullEval=true; break; }
+                    ownerInsideSeen++;
+                  } else if (prev?.inside) {
+                    needsFullEval=true; break;
+                  }
+                }
+              }
+            }
+            continue;
+          }
+          if (!Number.isInteger(e.id) || d>24) continue;
+          const att=attackers?.get(e.id);
+          const isRecentAttacker=Boolean(att && now-att.at<15000);
+          if (!isNonCombatEntity(e) && (isHostileEntity(e,defs) || isRecentAttacker)) {
+            if (!s._seenHostiles?.has(e.id) || (d<=8 && !s._seenCloseHostiles?.has(e.id))) {
+              needsFullEval=true; break;
+            }
+            if (isCreeperFusing(e,this.data) && !s._seenFusingCreepers?.has(e.id)) {
+              needsFullEval=true; break;
+            }
+          }
+        }
+      }
+      if (!needsFullEval && ownerInsideSeen<activeInsideCount) {
+        needsFullEval=true;
+      }
+      if (!needsFullEval) {
+        const tacRev=this._tacticalRevision(s,bot,sectionRevNow);
+        if (s.tactical.due(now,tacRev,ROUTINE_REFLEX_INTERVAL_MS)) {
+          const t=this.terrain().cached(), feet=cell(botPos);
+          const eyeCell=cell(offset(botPos,0,bot.entity.eyeHeight ?? 1.62,0));
+          if (!t.at(feet).loaded || !t.at(eyeCell).loaded) {
+            this._sampleTactical(s,bot,t,now,null,[],sectionRevNow);
+          } else {
+            this._sampleTactical(s,bot,t,now,s.lastThreatSample,this.droppedItems(6),sectionRevNow);
+          }
+        }
+        return;
+      }
+    }
+    const t=this.terrain().cached(), motion=new Locomotion({t,bot,source:this}), feet=cell(botPos);
     if(!t.at(feet).loaded || !t.at(motion.eye()).loaded) {
       this._sampleTactical(s,bot,t,now,null,[]);
       return;
     }
-    const defs=this.data.entitiesByName, recent=this.recentAttackers(s,bot,now);
-    const botPos=bot.entity.position;
+    const recent=this.recentAttackers(s,bot,now);
     const ownerPlayers=[];
     const rawWithin24=[];
     const playersWithin12: any[]=[];
@@ -795,16 +886,6 @@ export const driverReflexObserverMethods = {
     s._seenCloseHostiles=currentCloseHostiles;
     s._seenFusingCreepers=currentFusingCreepers;
     const {hazard,breath}=this._sampleReflexMotion(motion);
-    const lastEval=s.lastReflexEvalAt;
-    const sinceEval=lastEval==null ? Infinity : (now-lastEval);
-    const vitalsChanged=bot.health!==s.lastReflexHealth || bot.food!==s.lastReflexFood || (bot.oxygenLevel ?? null)!==s.lastReflexOxygen;
-    const damageBypass=(s.lastDamageEventAt ?? -Infinity)>(lastEval ?? -Infinity);
-    const nearMutationBypass=(s.lastNearWorldMutationAt ?? -Infinity)>(lastEval ?? -Infinity);
-    const spawnChanged=s.entitySpawnSeq!==s.lastReflexSpawnSeq;
-    const sectionRevNow=this.worldQuery?.localSectionRev?.(botPos,1) ?? this.worldQuery?.sectionRev ?? 0;
-    const sectionChanged=sectionRevNow!==s.lastReflexSectionRev;
-    const playerGazePending=Boolean(s.gazeCandidate && !s.idleAloneSince && (now-s.gazeCandidate.since)>=300 &&
-      (now-(s.lastGazeAt ?? -Infinity))>=2000 && s.gazeCandidate.player?.id!==s._lastProposedGazeId);
     if (!forceEval && !hazard && !vitalsChanged && !damageBypass && !nearMutationBypass && !sectionChanged &&
         !spawnChanged && !hasNewCloseHostile && !hasNewFusingCreeper && !playerGazePending && sinceEval>=0 && sinceEval<ROUTINE_REFLEX_INTERVAL_MS) {
       this._sampleTactical(s,bot,t,now,s.lastThreatSample,dropsWithin6,sectionRevNow);

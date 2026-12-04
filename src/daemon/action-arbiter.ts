@@ -1,4 +1,4 @@
-import { classifyReceipt, ContractError, EFFECT_CERTAINTY as FX, ERROR_CODES as E } from '../contracts/index.js';
+import { classifyReceipt, ContractError, EFFECT_CERTAINTY as FX, ERROR_CODES as E, type TraceRecordInput } from '../contracts/index.js';
 import { createMutationRecord } from '../body/action-txn.js';
 import { AUTONOMY_TIERS } from '../body/autonomy-stack.js';
 
@@ -89,19 +89,42 @@ export class ActionArbiter {
   body: any;
   cleanupMs: number;
   onAvailable: (() => void) | undefined;
+  onTrace: ((input: TraceRecordInput) => void) | undefined;
   dirty: boolean;
   lease: BodyLease | null;
   pausedLease: BodyLease | null;
   revoking: Promise<any> | null;
 
-  constructor(body: any, { cleanupMs = 2000, onAvailable }: { cleanupMs?: number; onAvailable?: () => void } = {}) {
+  constructor(body: any, { cleanupMs = 2000, onAvailable, onTrace }: { cleanupMs?: number; onAvailable?: () => void; onTrace?: (input: TraceRecordInput) => void } = {}) {
     this.body = body;
     this.cleanupMs = cleanupMs;
     this.onAvailable = onAvailable;
+    this.onTrace = onTrace;
     this.dirty = false;
     this.lease = null;
     this.pausedLease = null;
     this.revoking = null;
+  }
+
+  markDirty(reason = 'dirty', lease: BodyLease | null = this.lease ?? this.pausedLease): void {
+    const wasDirty = this.dirty;
+    this.dirty = true;
+    if (!wasDirty) {
+      this.onTrace?.({
+        cat: 'lease',
+        event: 'dirty',
+        level: 'error',
+        epoch: lease?.epoch,
+        job_id: lease?.jobId ?? null,
+        ok: false,
+        reason,
+        urgent: true,
+        detail: {
+          owner: lease?.jobId ?? null,
+          tier: lease?.tier ?? null,
+        },
+      });
+    }
   }
 
   canPreempt(incomingTier: unknown): boolean {
@@ -152,6 +175,19 @@ export class ActionArbiter {
       }
     };
     this.lease = lease;
+    this.onTrace?.({
+      cat: 'lease',
+      event: 'acquire',
+      epoch,
+      job_id: jobId,
+      ok: true,
+      detail: {
+        owner: jobId,
+        tier,
+        nonPreemptible: lease.nonPreemptible,
+        ...(action ? { action } : {}),
+      },
+    });
     return lease;
   }
 
@@ -297,6 +333,15 @@ export class ActionArbiter {
     lease.revokeReason = suspendReason;
     this.pausedLease = lease;
     this.lease = null;
+    this.onTrace?.({
+      cat: 'lease',
+      event: 'suspend',
+      epoch: lease.epoch,
+      job_id: lease.jobId,
+      ok: true,
+      reason: suspendReason,
+      detail: { owner: lease.jobId, tier: lease.tier },
+    });
     const pending = lease.write;
     if (pending && lease.writeController) {
       lease.writeController._pausedByReflex = true;
@@ -353,7 +398,7 @@ export class ActionArbiter {
         if (clean !== true) throw new Error('Body did not acknowledge stop.');
         return !lease.signal.aborted && lease.epoch === this.body.epoch;
       } catch (err: any) {
-        this.dirty = true;
+        this.markDirty(err?.message ?? 'suspend_cleanup_failed', lease);
         lease.revoked = true;
         lease.revokeReason = REVOKE_REASONS.PHYSICAL_FAILURE;
         lease.controller.abort();
@@ -383,6 +428,14 @@ export class ActionArbiter {
     if (!this.dirty && !this.lease && !this.revoking && !lease.signal.aborted && lease.epoch === this.body.epoch) {
       lease.revokeReason = null;
       this.lease = lease;
+      this.onTrace?.({
+        cat: 'lease',
+        event: 'resume',
+        epoch: lease.epoch,
+        job_id: lease.jobId,
+        ok: true,
+        detail: { owner: lease.jobId, tier: lease.tier },
+      });
       resolve?.();
       return true;
     }
@@ -392,6 +445,16 @@ export class ActionArbiter {
         ? REVOKE_REASONS.PHYSICAL_FAILURE
         : (lease.epoch !== this.body?.epoch ? REVOKE_REASONS.STALE : REVOKE_REASONS.STOPPED);
     }
+    this.onTrace?.({
+      cat: 'lease',
+      event: 'resume',
+      level: 'warn',
+      epoch: lease.epoch,
+      job_id: lease.jobId,
+      ok: false,
+      reason: lease.revokeReason,
+      detail: { owner: lease.jobId, tier: lease.tier },
+    });
     lease.controller.abort();
     resolve?.();
     return false;
@@ -426,6 +489,16 @@ export class ActionArbiter {
           : (this.dirty ? REVOKE_REASONS.PHYSICAL_FAILURE : REVOKE_REASONS.STOPPED));
     lease.revoked = true;
     lease.revokeReason = resolvedReason;
+    this.onTrace?.({
+      cat: 'lease',
+      event: 'revoke',
+      level: resolvedReason === REVOKE_REASONS.PHYSICAL_FAILURE ? 'warn' : 'info',
+      epoch: lease.epoch,
+      job_id: lease.jobId,
+      ok: resolvedReason !== REVOKE_REASONS.PHYSICAL_FAILURE,
+      reason: resolvedReason,
+      detail: { owner: lease.jobId, tier: lease.tier, preserveOverlay },
+    });
     if (lease.writeController && !lease.writeController._revokeReason) {
       lease.writeController._revokeReason = resolvedReason;
     }
@@ -451,7 +524,7 @@ export class ActionArbiter {
                 }),
               ]);
             } catch (err: any) {
-              this.dirty = true;
+              this.markDirty(err?.message ?? 'revoke_overlay_cleanup_failed', lease);
               lease.revokeReason = REVOKE_REASONS.PHYSICAL_FAILURE;
               throw new ContractError(E.BODY_DIRTY, err.message, { details: { effects: 'unknown' } });
             } finally {
@@ -487,7 +560,7 @@ export class ActionArbiter {
         ]);
         if (clean !== true) throw new Error('Body did not acknowledge stop.');
       } catch (err: any) {
-        this.dirty = true;
+        this.markDirty(err?.message ?? 'revoke_cleanup_failed', lease);
         lease.revokeReason = REVOKE_REASONS.PHYSICAL_FAILURE;
         if (overlay) overlay.revokeReason = REVOKE_REASONS.PHYSICAL_FAILURE;
         throw new ContractError(E.BODY_DIRTY, err.message, { details: { effects: 'unknown' } });
