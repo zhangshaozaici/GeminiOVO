@@ -12,17 +12,21 @@ export * from './seed-knowledge.js';
 export * from './survival-rules.js';
 export * from './block-classes.js';
 
+import type { Vec3Like } from './validators.js';
+
 /**
  * Checks whether an arbitrary point-like value has finite numeric x, y, z fields.
  */
-export function isValidPoint(pos: any) {
-  return Boolean(pos && typeof pos === 'object' && Number.isFinite(pos.x) && Number.isFinite(pos.y) && Number.isFinite(pos.z));
+export function isValidPoint(pos: unknown): pos is Vec3Like & Record<string, unknown> {
+  if (!pos || typeof pos !== 'object') return false;
+  const p = pos as Record<string, unknown>;
+  return Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z);
 }
 
 /**
  * Formats an integer-floored voxel cell key `x,y,z`, or `null` for invalid points.
  */
-export function toCellKey(pos: any) {
+export function toCellKey(pos: unknown): string | null {
   if (!isValidPoint(pos)) return null;
   return `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
 }
@@ -31,7 +35,7 @@ export function toCellKey(pos: any) {
  * Formats a 4x4x4 region key (`dimension|rx,ry,rz` when dimension is present, else `rx,ry,rz`).
  * Accepts either `(dimension, pos)` or 1-arg `(pos)`; returns `null` for invalid points.
  */
-export function toRegionKey(dimension: any, pos: any) {
+export function toRegionKey(dimension: unknown, pos?: unknown): string | null {
   const hasDim = pos !== undefined || typeof dimension !== 'object' || dimension === null;
   const point = hasDim ? pos : dimension;
   if (!isValidPoint(point)) return null;

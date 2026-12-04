@@ -179,7 +179,6 @@ export async function executeControl(driver: any, args: Record<string, any> = {}
               bot.on?.('dismount', onDismount);
               signal.addEventListener('abort', onAbort, { once: true });
               timer = setTimeout(resolve, deadline);
-              timer.unref?.();
               if (!bot.vehicle) resolve();
             });
           } finally {
@@ -345,7 +344,6 @@ export async function executeWait(driver: any, args: Record<string, any> = {}, c
           cleanup();
           resolve(null);
         }, durationMs);
-        timer.unref?.();
       });
     } catch (err: any) {
       if (err?._softYield || signal.reason?._softYield) return softYieldResult();

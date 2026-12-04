@@ -463,7 +463,7 @@ export async function run(params = {}, ctx = {}) {
   };
   const standingOn = (pos) => Math.floor(snap.pos.y - 0.01) === pos.y &&
     Math.abs(snap.pos.x - (pos.x + 0.5)) < 0.8 && Math.abs(snap.pos.z - (pos.z + 0.5)) < 0.8;
-  const dig = async ({ pos, block, tier }, { open, autoApproach = false } = {}) => {
+  const dig = async ({ pos, block, tier }, /** @type {{ open?: boolean; autoApproach?: boolean }} */ { open, autoApproach = false } = {}) => {
     if (!flora) {
       const cells = [pos, ...NEIGHBORS.map((d) => offset(pos, ...d))].filter((p) => p.y >= -64 && p.y <= 319);
       const live = await h.readBlocks(cells).catch(() => new Map());

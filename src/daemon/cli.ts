@@ -1,4 +1,4 @@
-import { ContractError, DEFAULT_MEMORY_DIR, DEFAULT_METRICS_PATH, ensureSharedSecret, ERROR_CODES as E, LIMITS } from '../contracts/index.js';
+import { ContractError, DEFAULT_MEMORY_DIR, DEFAULT_METRICS_PATH, DEFAULT_TRACE_PATH, ensureSharedSecret, ERROR_CODES as E, LIMITS } from '../contracts/index.js';
 import { BlockWritePolicy, CommandPolicy, OwnerRegistry } from '../policy/index.js';
 import { createMineflayerDriver, MineflayerAdapter } from '../body/index.js';
 import { ChildProcessEngine, ScriptRunner } from '../runner/index.js';
@@ -61,6 +61,7 @@ try {
 
   const initial = resolveProfileServices(defaultName);
   const metricsPath = process.env.GEMINI_OVO_METRICS_PATH ?? DEFAULT_METRICS_PATH;
+  const tracePath = process.env.GEMINI_OVO_TRACE_PATH ?? DEFAULT_TRACE_PATH;
   const memoryDir = process.env.GEMINI_OVO_MEMORY_DIR ?? DEFAULT_MEMORY_DIR;
   const runner = new ScriptRunner();
   core = new DaemonCore({
@@ -70,7 +71,17 @@ try {
     profileMeta:loaded.profiles,
     resolveProfileServices,
     metricsPath,
+    tracePath,
     memoryDir,
+  });
+  process.once('uncaughtException', (err: Error) => {
+    core?.trace?.record({ cat: 'conn', event: 'uncaught_exception', level: 'error', ok: false, reason: err?.message ?? String(err), urgent: true });
+    console.error(clipLogLine('GeminiOVO Daemon uncaughtException: ' + (err?.stack ?? err?.message ?? String(err))));
+    process.exitCode = 1;
+  });
+  process.once('unhandledRejection', (reason: unknown) => {
+    const msg = reason instanceof Error ? reason.message : String(reason);
+    core?.trace?.record({ cat: 'conn', event: 'unhandled_rejection', level: 'error', ok: false, reason: msg, urgent: true });
   });
   const server = new PrivateHttpServer({ core, secret:await ensureSharedSecret(),
     host:process.env.GEMINI_OVO_DAEMON_HOST, port:Number(process.env.GEMINI_OVO_DAEMON_PORT ?? LIMITS.DEFAULT_DAEMON_PORT) });

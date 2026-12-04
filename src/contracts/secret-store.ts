@@ -9,18 +9,60 @@ export const DEFAULT_SECRET_PATH = join(DEFAULT_DATA_DIR, 'daemon.key');
 export const DEFAULT_PROFILES_PATH = join(DEFAULT_DATA_DIR, 'profiles.json');
 export const DEFAULT_LOG_PATH = join(DEFAULT_DATA_DIR, 'daemon.log');
 export const DEFAULT_METRICS_PATH = join(DEFAULT_DATA_DIR, 'metrics.json');
+export const DEFAULT_TRACE_PATH = join(DEFAULT_DATA_DIR, 'trace.ndjson');
 export const DEFAULT_MEMORY_DIR = join(DEFAULT_DATA_DIR, 'memory');
 
-export function isValidSecretHex(value: any) {
+export type TraceLevel = 'info' | 'warn' | 'error';
+
+export type TraceCategory =
+  | 'mcp'
+  | 'queue'
+  | 'lease'
+  | 'rpc'
+  | 'reflex'
+  | 'txn'
+  | 'nav'
+  | 'chat'
+  | 'conn';
+
+export interface TraceEvent {
+  ts: string;
+  level: TraceLevel;
+  epoch: number;
+  job_id: string | null;
+  plan_id: string | null;
+  cat: TraceCategory;
+  event: string;
+  ms: number | null;
+  ok: boolean | null;
+  reason: string | null;
+  detail: Record<string, unknown> | null;
+}
+
+export interface TraceRecordInput {
+  level?: TraceLevel;
+  epoch?: number;
+  job_id?: string | null;
+  plan_id?: string | null;
+  cat: TraceCategory;
+  event: string;
+  ms?: number | null;
+  ok?: boolean | null;
+  reason?: string | null;
+  detail?: Record<string, unknown> | null;
+  urgent?: boolean;
+}
+
+export function isValidSecretHex(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 }
 
-async function readValidSecret(secretPath: any) {
+async function readValidSecret(secretPath: string) {
   try {
     const content = (await readFile(secretPath, 'utf8')).trim();
     return isValidSecretHex(content) ? content : null;
-  } catch (err: any) {
-    if (err.code === 'ENOENT') return null;
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
     throw err;
   }
 }
@@ -42,8 +84,8 @@ export async function ensureSharedSecret(secretPath = process.env.GEMINI_OVO_SEC
     try {
       await link(tmpPath, secretPath);
       return secret;
-    } catch (err: any) {
-      if (err.code !== 'EEXIST') throw err;
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
     }
   } finally {
     await unlink(tmpPath).catch(() => {});

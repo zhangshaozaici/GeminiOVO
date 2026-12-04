@@ -206,7 +206,6 @@ export class PickupController {
       }
       signal?.addEventListener?.('abort', onAbort, { once: true });
       timer = setTimeout(done, timeoutMs);
-      timer.unref?.();
       if (signal?.aborted) onAbort();
     });
     op?.guard?.();

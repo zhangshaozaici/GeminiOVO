@@ -602,14 +602,30 @@ export const reflexOrchestratorMethods = {
         (noOp || progress || partial || !outcome?.blocked);
       const wasPreempted=!ok && own.revokeReason===REVOKE_REASONS.PREEMPTED;
       this._recordReflexOutcome(buildOutcome({ res, outcome, preempted:wasPreempted }));
+      const reflexDurationMs=Date.now()-startedAt;
+      const reflexOutcomeCode=outcome?.unconfirmed?'UNCONFIRMED':outcome?.knownRejected?'REJECTED':failedBreach?'NO_ESCAPE':
+        noOp?'NO_OP':progress?'PROGRESS':partial?'PARTIAL':outcome?.blocked?'BLOCKED':null;
       this.metrics.recordReflex({
         action:intent.id, tier:intent.tier, silent:intent.silent,
         ok,
         threw:false,
-        outcome:outcome?.unconfirmed?'UNCONFIRMED':outcome?.knownRejected?'REJECTED':failedBreach?'NO_ESCAPE':
-          noOp?'NO_OP':progress?'PROGRESS':partial?'PARTIAL':outcome?.blocked?'BLOCKED':null,
-        durationMs:Date.now()-startedAt,
+        outcome:reflexOutcomeCode,
+        durationMs:reflexDurationMs,
         preempted:wasPreempted,
+      });
+      this.trace.record({
+        cat:'reflex',
+        event:intent.id,
+        level:outcome?.unconfirmed ? 'error' : !ok ? 'warn' : 'info',
+        ms:reflexDurationMs,
+        ok,
+        reason:reflexOutcomeCode ?? (typeof res?.reason==='string' ? res.reason : null),
+        urgent:Boolean(outcome?.unconfirmed),
+        detail:{
+          tier:intent.tier,
+          ...(intent.hazard ? { hazard:intent.hazard } : {}),
+          ...(wasPreempted ? { preempted:true } : {}),
+        },
       });
       if(!intent.silent) {
         const finalHazard=res?.hazard ?? reflexHazard;
@@ -644,6 +660,10 @@ export const reflexOrchestratorMethods = {
           outcome:'preempted', durationMs:Date.now()-startedAt,
           preempted:true,
         });
+        this.trace.record({
+          cat:'reflex', event:intent.id, level:'warn', ms:Date.now()-startedAt,
+          ok:preemptedSilent, reason:'preempted', detail:{ tier:intent.tier, preempted:true },
+        });
         if (!preemptedSilent) {
           this._recordReflexOutcome(buildOutcome({ err, preempted:true }));
         }
@@ -653,6 +673,10 @@ export const reflexOrchestratorMethods = {
           action:intent.id, tier:intent.tier, silent:intent.silent, ok:false, threw:true,
           errorCode:normErr.code, durationMs:Date.now()-startedAt,
           preempted:false,
+        });
+        this.trace.record({
+          cat:'reflex', event:intent.id, level:'error', ms:Date.now()-startedAt,
+          ok:false, reason:normErr.code, detail:{ tier:intent.tier, message:normErr.message },
         });
       }
       const revokeOpts=own.revokeReason ? { reason:own.revokeReason } : undefined;

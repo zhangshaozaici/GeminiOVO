@@ -2,6 +2,7 @@ import type { StopLatch } from '../body/autonomy-stack.js';
 import type { ReflexScheduler } from '../body/reflex-scheduler.js';
 import type { ActionArbiter } from './action-arbiter.js';
 import type { EventLog } from './event-log.js';
+import type { FlightRecorder } from './flight-recorder.js';
 import type { KnowledgeAdvisor } from './knowledge-advisor.js';
 import type { MemoryStore } from './memory-store.js';
 import type { MetricsTracker } from './metrics-tracker.js';
@@ -38,6 +39,7 @@ export interface DaemonHost {
   reconnectConfig: { maxAttempts: number; baseDelayMs: number; maxDelayMs: number } | null;
   syncWaitMs: number;
   metrics: MetricsTracker;
+  trace: FlightRecorder;
   recordPhase: (phase: string, ms: unknown) => void;
   recordBodyState: (state: string) => void;
   handoverSince: number | null;

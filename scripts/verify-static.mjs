@@ -1,0 +1,871 @@
+#!/usr/bin/env node
+/**
+ * Unified static verification gate (`npm run verify:static`).
+ *
+ * Chains:
+ *   1. `npm run typecheck && npm run build` (strict TS + Playbook checkJs + dist build)
+ *   2. `tsconfig.playbooks.json` checkJs lock
+ *   3. In-memory render check of all 7 API reference docs (`scripts/gen-api-docs.mjs`)
+ *   4. Plugin manifest, MCP config, byte budgets & optional `--ci-installed` temp-dir install check
+ *   5. Contracts surface guard (13 orthogonal `mc.*` primitives + 8 MCP tools)
+ *   6. Architecture boundaries & static AST guards (6-layer acyclic imports, zero TTS/LLM, legal `mc.*`, no `{ ...op }`)
+ *   7. Playbook contract sync & UTF-8 preload budget guards (`sustain <= 115,000 B`, src/dist byte parity)
+ *   8. Explicit TypeScript `any` ratchet (only allowed to go down, never up)
+ *   9. Test directory naming & file size governance guard
+ */
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { createRequire, stripTypeScriptTypes } from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parse } from 'acorn';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const SRC = resolve(ROOT, 'src');
+const PLAYBOOKS_DIR = resolve(SRC, 'runner/playbooks');
+const TEST_DIR = resolve(ROOT, 'test');
+
+// Ratchet ceiling for type-position `any` tokens in `src/**/*.ts` (excluding `.d.ts`).
+// Only lower this ceiling as `any` annotations are eliminated; never raise it.
+export const MAX_EXPLICIT_ANY = 7589;
+export const UNIT_TEST_SOFT_MAX_LINES = 900;
+export const UNIT_TEST_HARD_MAX_LINES = 1000;
+
+const FORBIDDEN_TEST_NAME_RE = /(?:^|\/)(?:v\d+|[^/]*-v\d+|[^/]*part\d+|[^/]*regressions|[^/]*refactor)/i;
+
+// Legacy directories are unconditionally forbidden after Phase 3/4 cleanup.
+const LEGACY_TEST_DIRS = ['fast', 'offline-sim'];
+
+const ALLOWED_LAYER_DEPS = Object.freeze({
+  contracts: new Set(['contracts']),
+  policy: new Set(['policy', 'contracts']),
+  body: new Set(['body', 'contracts', 'policy']),
+  runner: new Set(['runner', 'contracts']),
+  daemon: new Set(['daemon', 'contracts', 'policy', 'runner', 'body']),
+  bridge: new Set(['bridge', 'contracts']),
+});
+
+const ALLOWED_EXTERNAL_DEPS = Object.freeze({
+  body: new Set(['mineflayer', 'mineflayer-pathfinder', 'minecraft-data', 'vec3']),
+  runner: new Set(['acorn']),
+});
+
+const FORBIDDEN_IMPORTS = [
+  'openai',
+  '@anthropic-ai/sdk',
+  '@google/genai',
+  'speak.js',
+  'minimax',
+  't2a_v2',
+  'SpeechSynthesizer',
+];
+
+function runNpmScript(scriptName) {
+  const isWin = process.platform === 'win32';
+  const cmd = isWin ? 'cmd.exe' : 'npm';
+  const args = isWin ? ['/d', '/s', '/c', `npm run ${scriptName}`] : ['run', scriptName];
+  const res = spawnSync(cmd, args, { cwd: ROOT, stdio: 'inherit' });
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    throw new Error(`npm run ${scriptName} exited with code ${res.status ?? 1}`);
+  }
+}
+
+function walkSource(dir) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = resolve(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkSource(full));
+    else if (entry.isFile() && !entry.name.endsWith('.d.ts') && (entry.name.endsWith('.ts') || entry.name.endsWith('.js'))) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function walkFiles(dir, prefix = '') {
+  const out = [];
+  if (!existsSync(dir)) return out;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = resolve(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkFiles(full, rel));
+    else if (entry.isFile()) out.push({ rel, full });
+  }
+  return out;
+}
+
+function externalPackageName(spec) {
+  if (spec.startsWith('@')) {
+    const parts = spec.split('/');
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : spec;
+  }
+  return spec.split('/')[0];
+}
+
+function walkAst(node, visitor) {
+  if (!node || typeof node !== 'object') return;
+  visitor(node);
+  for (const child of Object.values(node)) {
+    if (Array.isArray(child)) {
+      for (const item of child) if (item && typeof item.type === 'string') walkAst(item, visitor);
+    } else if (child && typeof child.type === 'string') {
+      walkAst(child, visitor);
+    }
+  }
+}
+
+function extractSpecifiers(code, sourceFile = 'module.js') {
+  const refs = [];
+  const isTs = sourceFile.endsWith('.ts') || sourceFile.endsWith('.mts') || sourceFile.endsWith('.cts');
+  const parseCode = isTs ? stripTypeScriptTypes(code, { mode: 'strip' }) : code;
+
+  if (isTs && parseCode !== code) {
+    const typeStmtRe = /\b(import|export)\s+type\b[\s\S]*?\bfrom\s*(['"])([^'"]+)\2/g;
+    for (const m of code.matchAll(typeStmtRe)) {
+      const start = m.index;
+      const end = start + m[0].length;
+      if (/^\s*$/.test(parseCode.slice(start, end))) {
+        refs.push({ kind: m[1], spec: m[3] });
+      }
+    }
+  }
+
+  walkAst(parse(parseCode, { ecmaVersion: 'latest', sourceType: 'module', sourceFile }), (node) => {
+    let kind;
+    let source;
+    switch (node.type) {
+      case 'ImportDeclaration':
+      case 'ImportExpression':
+        kind = 'import';
+        source = node.source;
+        break;
+      case 'ExportNamedDeclaration':
+      case 'ExportAllDeclaration':
+        kind = 'export';
+        source = node.source;
+        break;
+      case 'CallExpression':
+        if (node.callee.type === 'Identifier' && node.callee.name === 'require') {
+          kind = 'require';
+          source = node.arguments[0];
+        }
+        break;
+    }
+    if (source?.type === 'Literal' && typeof source.value === 'string') {
+      refs.push({ kind, spec: source.value });
+    } else if (source?.type === 'TemplateLiteral' && source.expressions.length === 0) {
+      refs.push({ kind, spec: source.quasis[0].value.cooked });
+    }
+  });
+  return refs;
+}
+
+function resolveRelative(file, { kind, spec }) {
+  try {
+    if (kind === 'require') {
+      try {
+        return createRequire(file).resolve(spec);
+      } catch (err) {
+        if (err.code !== 'MODULE_NOT_FOUND') throw err;
+        const base = fileURLToPath(new URL(spec, pathToFileURL(file)));
+        for (const candidate of [base + '.ts', resolve(base, 'index.ts'), resolve(base, 'index.js')]) {
+          if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return realpathSync(candidate);
+        }
+        return null;
+      }
+    }
+    const target = fileURLToPath(new URL(spec, pathToFileURL(file)));
+    if (statSync(target, { throwIfNoEntry: false })?.isFile()) return realpathSync(target);
+    const tsFallback = target.replace(/\.([mc])?js$/i, '.$1ts');
+    if (tsFallback !== target && statSync(tsFallback, { throwIfNoEntry: false })?.isFile()) {
+      return realpathSync(tsFallback);
+    }
+    return null;
+  } catch (err) {
+    if (err.code === 'MODULE_NOT_FOUND') return null;
+    throw err;
+  }
+}
+
+function cyclicGroups(graph) {
+  const index = new Map();
+  const low = new Map();
+  const stack = [];
+  const active = new Set();
+  const cycles = [];
+  function visit(v) {
+    index.set(v, index.size);
+    low.set(v, index.get(v));
+    stack.push(v);
+    active.add(v);
+    for (const w of graph.get(v)) {
+      if (!index.has(w)) {
+        visit(w);
+        low.set(v, Math.min(low.get(v), low.get(w)));
+      } else if (active.has(w)) {
+        low.set(v, Math.min(low.get(v), index.get(w)));
+      }
+    }
+    if (low.get(v) !== index.get(v)) return;
+    const component = [];
+    let w;
+    do {
+      w = stack.pop();
+      active.delete(w);
+      component.push(w);
+    } while (w !== v);
+    if (component.length > 1 || graph.get(v).has(v)) cycles.push(component.sort());
+  }
+  for (const v of graph.keys()) if (!index.has(v)) visit(v);
+  return cycles;
+}
+
+function isMcRef(node) {
+  return (
+    (node?.type === 'Identifier' && (node.name === 'mc' || node.name === 'activeMc')) ||
+    (node?.type === 'MemberExpression' && !node.computed && node.property?.type === 'Identifier' && node.property.name === 'mc')
+  );
+}
+
+function findPlaybookMcAccesses(code, sourceFile = 'playbook.js') {
+  const ast = parse(code, { ecmaVersion: 'latest', sourceType: 'module', locations: true, sourceFile });
+  const accesses = [];
+  walkAst(ast, (node) => {
+    if (node.type === 'MemberExpression' && isMcRef(node.object)) {
+      if (!node.computed && node.property?.type === 'Identifier') {
+        accesses.push({ name: node.property.name, line: node.loc?.start?.line ?? 0 });
+      } else if (node.computed && node.property?.type === 'Literal' && typeof node.property.value === 'string') {
+        accesses.push({ name: node.property.value, line: node.loc?.start?.line ?? 0 });
+      }
+      return;
+    }
+    if (node.type === 'VariableDeclarator' && node.id?.type === 'ObjectPattern' && isMcRef(node.init)) {
+      for (const prop of node.id.properties ?? []) {
+        if (prop.type !== 'Property') continue;
+        if (!prop.computed && prop.key?.type === 'Identifier') {
+          accesses.push({ name: prop.key.name, line: prop.loc?.start?.line ?? 0 });
+        } else if (prop.computed && prop.key?.type === 'Literal' && typeof prop.key.value === 'string') {
+          accesses.push({ name: prop.key.value, line: prop.loc?.start?.line ?? 0 });
+        }
+      }
+    }
+  });
+  return accesses;
+}
+
+function findBodyOpSpreads(code, sourceFile = 'body.ts') {
+  const isTs = sourceFile.endsWith('.ts') || sourceFile.endsWith('.mts') || sourceFile.endsWith('.cts');
+  const parseCode = isTs ? stripTypeScriptTypes(code, { mode: 'strip' }) : code;
+  const ast = parse(parseCode, { ecmaVersion: 'latest', sourceType: 'module', locations: true, sourceFile });
+  const spreads = [];
+  walkAst(ast, (node) => {
+    if (node.type === 'ObjectExpression') {
+      for (const prop of node.properties ?? []) {
+        if (prop.type === 'SpreadElement' && prop.argument?.type === 'Identifier' && prop.argument.name === 'op') {
+          spreads.push({ line: prop.loc?.start?.line ?? 0 });
+        }
+      }
+      return;
+    }
+    if (
+      node.type === 'CallExpression' &&
+      node.callee?.type === 'MemberExpression' &&
+      !node.callee.computed &&
+      node.callee.object?.type === 'Identifier' &&
+      node.callee.object.name === 'Object' &&
+      node.callee.property?.type === 'Identifier' &&
+      node.callee.property.name === 'assign' &&
+      Array.isArray(node.arguments) &&
+      node.arguments.length >= 2 &&
+      node.arguments[0]?.type === 'ObjectExpression' &&
+      node.arguments.slice(1).some((arg) => arg?.type === 'Identifier' && arg.name === 'op')
+    ) {
+      spreads.push({ line: node.loc?.start?.line ?? 0 });
+    }
+  });
+  return spreads;
+}
+
+function analyzePlaybookAst(filePath) {
+  const code = readFileSync(filePath, 'utf8');
+  const ast = parse(code, { ecmaVersion: 'latest', sourceType: 'module', sourceFile: filePath });
+  const accessedParamKeys = new Set();
+  const stringLiterals = new Set();
+  const forbiddenImports = [];
+
+  walkAst(ast, (node) => {
+    if (node.type === 'ImportDeclaration' || node.type === 'ImportExpression') {
+      forbiddenImports.push(node.type);
+    }
+    if (node.type === 'CallExpression' && node.callee?.type === 'Identifier' && node.callee.name === 'require') {
+      forbiddenImports.push('require()');
+    }
+    if (node.type === 'MemberExpression' && node.object?.type === 'Identifier' && node.object.name === 'params') {
+      if (!node.computed && node.property?.type === 'Identifier') {
+        accessedParamKeys.add(node.property.name);
+      } else if (node.computed && node.property?.type === 'Literal' && typeof node.property.value === 'string') {
+        accessedParamKeys.add(node.property.value);
+      }
+    }
+    if (
+      node.type === 'VariableDeclarator' &&
+      node.init?.type === 'Identifier' &&
+      node.init.name === 'params' &&
+      node.id?.type === 'ObjectPattern'
+    ) {
+      for (const prop of node.id.properties ?? []) {
+        if (prop.type === 'Property') {
+          if (!prop.computed && prop.key?.type === 'Identifier') accessedParamKeys.add(prop.key.name);
+          else if (prop.key?.type === 'Literal' && typeof prop.key.value === 'string') accessedParamKeys.add(prop.key.value);
+        }
+      }
+    }
+    if (node.type === 'Literal' && typeof node.value === 'string') {
+      stringLiterals.add(node.value);
+    } else if (node.type === 'TemplateLiteral' && node.expressions.length === 0) {
+      const cooked = node.quasis?.[0]?.value?.cooked;
+      if (typeof cooked === 'string') stringLiterals.add(cooked);
+    }
+  });
+
+  return { accessedParamKeys, stringLiterals, forbiddenImports };
+}
+
+export function countExplicitAnyInSrc(srcDir = SRC) {
+  let total = 0;
+  for (const file of walkSource(srcDir)) {
+    if (!file.endsWith('.ts')) continue;
+    const code = readFileSync(file, 'utf8');
+    const stripped = stripTypeScriptTypes(code, { mode: 'strip' });
+    for (const match of code.matchAll(/\bany\b/g)) {
+      if (stripped.slice(match.index, match.index + 3) === '   ') {
+        total++;
+      }
+    }
+  }
+  return total;
+}
+
+function checkArchitectureBoundaries(SCRIPT_CAPABILITIES) {
+  const srcName = (file) => relative(SRC, file).replaceAll('\\', '/');
+
+  // Scanner self-checks
+  const syntheticImports = [
+    "import /* load */ './side.js';",
+    "import thing, {", "  alias as other", "} from './named.js';",
+    "export * as api from './api.js'; export { 'public-name' as alias } from './public.js';",
+    "const mod = import /* comment */ ('./dynamic.js', {}); require('../common');",
+    "if (enabled) /['\"]/.test(text); import './after.js';",
+    "if (other) /require('fake')/.test(text);",
+    "import(('./dep.js')); require(('./second.js'));",
+    "// import './line.js';", "/* require('./comment.js') */",
+    '"export * from \'./quoted.js\'"; obj.require("./method.js");',
+    "const pattern = /require('fake')/; import('./prefix/' + name);",
+    "`require('./text.js') ${import('./expression.js')}`;",
+  ].join('\n');
+  assert.deepEqual(extractSpecifiers(syntheticImports).map((r) => r.spec), [
+    './side.js', './named.js', './api.js', './public.js', './dynamic.js', '../common',
+    './after.js', './dep.js', './second.js', './expression.js',
+  ]);
+
+  const selfFile = fileURLToPath(import.meta.url);
+  const expectedContracts = resolve(SRC, 'contracts/index.ts');
+  assert.equal(resolveRelative(selfFile, { kind: 'require', spec: '../src/contracts' }), expectedContracts);
+  assert.equal(resolveRelative(selfFile, { kind: 'import', spec: '../src/contracts' }), null);
+  assert.equal(resolveRelative(selfFile, { kind: 'import', spec: './missing-module.js' }), null);
+
+  const syntheticGraph = new Map(
+    Object.entries({ a: ['b'], b: ['a', 'c'], c: ['c'], d: ['b'], e: ['f'], f: [] }).map(([n, d]) => [n, new Set(d)])
+  );
+  assert.deepEqual(cyclicGroups(syntheticGraph).sort(), [['a', 'b'], ['c']]);
+
+  const syntheticMc = `
+    export async function run(p, ctx) {
+      const { mc } = ctx;
+      const { place: pFn } = mc;
+      if (typeof mc.place === 'function') await ctx.mc.place({ pos: p.pos });
+      await mc['teleport']({ to: p.pos });
+      await mc.dig({ pos: p.pos });
+      void pFn;
+    }
+  `;
+  assert.deepEqual(findPlaybookMcAccesses(syntheticMc).map((a) => a.name), ['place', 'place', 'place', 'teleport', 'dig']);
+
+  const syntheticOp = `
+    export function bad(op: Record<string, any>) {
+      const child = { ...op, guard: () => true };
+      const child2 = Object.assign({}, op, { guard: () => true });
+      return [child, child2];
+    }
+  `;
+  assert.equal(findBodyOpSpreads(syntheticOp, 'synthetic.ts').length, 2);
+
+  // Real src/ graph scan
+  const modules = new Map(
+    walkSource(SRC).map((file) => [
+      file,
+      extractSpecifiers(readFileSync(file, 'utf8'), file).map((ref) =>
+        ref.spec.startsWith('.') ? { ...ref, target: resolveRelative(file, ref) } : ref
+      ),
+    ])
+  );
+  assert.ok(modules.size >= 25, `Expected full framework files under src/, got ${modules.size}`);
+
+  const graph = new Map([...modules.keys()].map((file) => [srcName(file), new Set()]));
+  const unresolved = [];
+  const layerViolations = [];
+  const forbiddenHits = [];
+
+  for (const [file, refs] of modules) {
+    const rel = srcName(file);
+    const layer = rel.split('/')[0];
+    const allowed = ALLOWED_LAYER_DEPS[layer];
+    assert.ok(allowed, `Unexpected top-level directory under src/: ${layer}`);
+
+    const code = readFileSync(file, 'utf8');
+    for (const forbidden of FORBIDDEN_IMPORTS) {
+      if (code.includes(forbidden)) {
+        forbiddenHits.push(`${rel} contains forbidden reference "${forbidden}"`);
+      }
+    }
+
+    for (const { kind, spec, target } of refs) {
+      if (spec.startsWith('node:')) continue;
+      if (!spec.startsWith('.')) {
+        const pkgName = externalPackageName(spec);
+        if (kind === 'require' && (rel === 'body/inventory/player-slots.js' || rel === 'body/inventory/player-slots.ts') && spec === 'prismarine-item') {
+          continue;
+        }
+        if (!ALLOWED_EXTERNAL_DEPS[layer]?.has(pkgName)) {
+          layerViolations.push(`${rel}: external package "${spec}" disallowed in layer "${layer}"`);
+        }
+        continue;
+      }
+      if (target === null) {
+        unresolved.push(`${rel}: ${spec}`);
+        continue;
+      }
+      if (modules.has(target)) {
+        graph.get(rel).add(srcName(target));
+      }
+      const targetRel = srcName(target);
+      if (targetRel.startsWith('..')) {
+        layerViolations.push(`${rel}: imports outside src/ (${spec})`);
+        continue;
+      }
+      const targetLayer = targetRel.split('/')[0];
+      if (!allowed.has(targetLayer)) {
+        layerViolations.push(`${rel}: layer "${layer}" must not import layer "${targetLayer}" (${spec})`);
+      }
+    }
+  }
+
+  assert.deepEqual(unresolved, [], `Unresolved relative imports under src/:\n${unresolved.join('\n')}`);
+  assert.deepEqual(cyclicGroups(graph), [], 'Cyclic dependency groups under src/');
+  assert.deepEqual(layerViolations, [], `Architecture boundary violations:\n${layerViolations.join('\n')}`);
+  assert.deepEqual(forbiddenHits, [], `Forbidden TTS/LLM references found:\n${forbiddenHits.join('\n')}`);
+
+  // Legal mc.* accesses in playbooks
+  const allowedMc = new Set(SCRIPT_CAPABILITIES.map((c) => c.id.replace(/^mc\./, '')));
+  const pbFiles = readdirSync(PLAYBOOKS_DIR, { withFileTypes: true })
+    .filter((e) => e.isFile() && e.name.endsWith('.js'))
+    .map((e) => resolve(PLAYBOOKS_DIR, e.name));
+  assert.ok(pbFiles.length >= 8, `Expected >= 8 playbook JS files, got ${pbFiles.length}`);
+
+  const mcViolations = [];
+  for (const file of pbFiles) {
+    const rel = srcName(file);
+    const code = readFileSync(file, 'utf8');
+    for (const acc of findPlaybookMcAccesses(code, rel)) {
+      if (!allowedMc.has(acc.name)) {
+        mcViolations.push(`${rel}:${acc.line} references non-primitive mc.${acc.name}`);
+      }
+    }
+  }
+  assert.deepEqual(mcViolations, [], `Illegal mc.* accesses in playbooks:\n${mcViolations.join('\n')}`);
+
+  // No shallow { ...op } spread under src/body/
+  const bodyFiles = walkSource(resolve(SRC, 'body')).filter((f) => f.endsWith('.ts'));
+  assert.ok(bodyFiles.length >= 20, `Expected >= 20 body TS files, got ${bodyFiles.length}`);
+  const opViolations = [];
+  for (const file of bodyFiles) {
+    const rel = srcName(file);
+    const code = readFileSync(file, 'utf8');
+    for (const hit of findBodyOpSpreads(code, rel)) {
+      opViolations.push(`${rel}:${hit.line} shallow-spreads { ...op }; use deriveOperationContext(op, ...) instead`);
+    }
+  }
+  assert.deepEqual(opViolations, [], `Forbidden { ...op } spreads under src/body/:\n${opViolations.join('\n')}`);
+
+  const edges = [...graph.values()].reduce((n, deps) => n + deps.size, 0);
+  return `${graph.size} modules, ${edges} edges, 0 cycles`;
+}
+
+function checkPlaybookContractSync({ CONTRACT_PARAM_KEYS, PLAYBOOK_IDS, PLAYBOOK_SPECS, validatePlaybookParams, getCapability, validateCapabilityArgs, loadPlaybookRuntime }) {
+  const all14 = [
+    ...PLAYBOOK_IDS.map((id) => `${id}.js`),
+    'helpers.js',
+    'core-helpers.js',
+    'container-helpers.js',
+    'craft-helpers.js',
+    'box-helpers.js',
+    'mining-helpers.js',
+  ];
+  assert.equal(all14.length, 14);
+
+  // 1. Zero imports or require()
+  const importViolations = [];
+  for (const file of all14) {
+    const { forbiddenImports } = analyzePlaybookAst(resolve(PLAYBOOKS_DIR, file));
+    if (forbiddenImports.length > 0) importViolations.push(`${file}: ${forbiddenImports.join(', ')}`);
+  }
+  assert.deepEqual(importViolations, [], `ShadowRealm single-file playbooks must have zero imports:\n${importViolations.join('\n')}`);
+
+  // 2. Every params.<key> declared in CONTRACT_PARAM_KEYS
+  const undeclared = [];
+  for (const id of PLAYBOOK_IDS) {
+    const allowed = new Set(CONTRACT_PARAM_KEYS[id]);
+    const { accessedParamKeys } = analyzePlaybookAst(resolve(PLAYBOOKS_DIR, `${id}.js`));
+    for (const key of accessedParamKeys) {
+      if (!allowed.has(key)) undeclared.push(`${id}.js accesses undeclared params.${key}`);
+    }
+  }
+  assert.deepEqual(undeclared, [], `Undeclared params accesses found:\n${undeclared.join('\n')}`);
+
+  // 3. Every declared enum discriminator handled
+  const checkedEnums = [
+    ['survey', 'kind'],
+    ['place', 'mode'],
+    ['tend', 'action'],
+    ['sustain', 'needs'],
+    ['transfer', 'mode'],
+    ['produce', 'method'],
+    ['travel', 'intent'],
+  ];
+  const missingEnums = [];
+  for (const [id, paramKey] of checkedEnums) {
+    const specEnum = PLAYBOOK_SPECS[id]?.params?.[paramKey]?.enum;
+    assert.ok(Array.isArray(specEnum) && specEnum.length > 0, `Expected enum array on ${id}.${paramKey}`);
+    const { stringLiterals } = analyzePlaybookAst(resolve(PLAYBOOKS_DIR, `${id}.js`));
+    for (const enumVal of specEnum) {
+      if (!stringLiterals.has(enumVal)) missingEnums.push(`${id}.js does not handle ${paramKey}="${enumVal}"`);
+    }
+  }
+  assert.deepEqual(missingEnums, [], `Unhandled contract enum values:\n${missingEnums.join('\n')}`);
+
+  // 4. Cross-contract sync invariants
+  const surveyExposedSpec = PLAYBOOK_SPECS.survey?.params?.exposedOnly;
+  const findExposedSpec = getCapability('mc.find')?.params?.find((p) => p.name === 'exposedOnly');
+  assert.ok(surveyExposedSpec && findExposedSpec);
+  assert.equal(surveyExposedSpec.type, findExposedSpec.type);
+  assert.match(surveyExposedSpec.type, /open_face/);
+  for (const validExposed of [true, false, 'open_face']) {
+    assert.equal(validatePlaybookParams('survey', { exposedOnly: validExposed }).exposedOnly, validExposed);
+    assert.equal(validateCapabilityArgs('mc.find', { kind: 'blocks', name: 'stone', exposedOnly: validExposed }).exposedOnly, validExposed);
+  }
+  for (const badExposed of ['invalid', 1, null]) {
+    assert.throws(() => validatePlaybookParams('survey', { exposedOnly: badExposed }));
+    assert.throws(() => validateCapabilityArgs('mc.find', { kind: 'blocks', name: 'stone', exposedOnly: badExposed }));
+  }
+  const useCap = getCapability('mc.use');
+  assert.match(useCap.params.find((p) => p.name === 'gesture').type, /"fire"/);
+  assert.equal(validateCapabilityArgs('mc.use', { via: 'held', gesture: 'fire' }).gesture, 'fire');
+  assert.throws(() => validateCapabilityArgs('mc.use', { via: 'block', gesture: 'fire', aim: { pos: { x: 0, y: 64, z: 0 } } }));
+  const attackCap = getCapability('mc.attack');
+  assert.equal(attackCap.params.find((p) => p.name === 'mode')?.type, '"melee"|"ranged"|"auto"');
+  assert.equal(validateCapabilityArgs('mc.attack', { mode: 'ranged', radius: 32 }).radius, 32);
+  assert.throws(() => validateCapabilityArgs('mc.attack', { radius: 33 }));
+
+  // 5. Quota maps & journey target schema parity
+  const gather = validatePlaybookParams('gather', {
+    quotas: { 'minecraft:raw_iron': 64, raw_gold: 64, diamond: 32 },
+    basis: 'net_gain',
+    workY: -54,
+    yMin: -60,
+    yMax: -55,
+    maxBreakBudget: 2000,
+    maxPlaceBudget: 0,
+  });
+  assert.deepEqual(gather.quotas, { raw_iron: 64, raw_gold: 64, diamond: 32 });
+  assert.equal(gather.workY, -54);
+  assert.equal(gather.net_gain, undefined);
+  for (const badParams of [
+    { quotas: {} }, { quotas: { diamond: 0 } }, { quotas: { diamond: 1.5 } },
+    { quotas: { diamond: 1, 'minecraft:diamond': 2 } }, { quotas: { diamond: 1 }, count: 1 },
+    { quotas: { diamond: 1 }, target: 1 }, { quotas: { diamond: 1 }, net_gain: 1 },
+    { item: 'diamond', basis: 'stock' },
+  ]) {
+    assert.throws(() => validatePlaybookParams('gather', badParams), { code: 'BAD_ARGUMENT' });
+  }
+  assert.throws(() => validatePlaybookParams('sustain', { maxCrafts: -1 }), { code: 'BAD_ARGUMENT' });
+  assert.throws(() => validatePlaybookParams('sustain', { minDurability: 0 }), { code: 'BAD_ARGUMENT' });
+  assert.throws(() => validatePlaybookParams('travel', { to: { x: 0, y: 64, z: 0 }, workOp: 'dig' }), { code: 'BAD_ARGUMENT' });
+
+  for (const goal of [
+    { surface: true },
+    { surface: { minY: -56, skyClearance: 8 } },
+    { level: { y: -54, near: { x: 0.5, z: -4 }, range: 0 } },
+    { overland: { x: 180, y: 73, z: -50 } },
+    { overland: { x: 180, z: -50, range: 8 } },
+  ]) {
+    const [intent] = Object.keys(goal);
+    const args = validateCapabilityArgs('mc.move', { ...goal, maxBreak: 0, maxPlace: 0 });
+    const pb = validatePlaybookParams('travel', { intent, ...goal, maxBreak: 0, maxPlace: 0 });
+    assert.deepEqual(args[intent], goal[intent]);
+    assert.deepEqual(pb[intent], args[intent]);
+    assert.equal(args.maxBreak, 0);
+    assert.equal(pb.maxPlace, 0);
+  }
+  for (const badMove of [
+    {},
+    { surface: true, to: { x: 1, y: 64, z: 2 } },
+    { level: { y: -54, near: { x: 1 } } },
+    { level: { near: { x: 1, z: 2 } } },
+    { surface: { skyClearance: -1 } },
+    { overland: { x: 1, y: null, z: 2 } },
+    { overland: { x: 1, z: 2, range: 9 } },
+  ]) {
+    assert.throws(() => validateCapabilityArgs('mc.move', badMove), { code: 'BAD_ARGUMENT' });
+  }
+  assert.equal(validatePlaybookParams('travel', { intent: 'retreat_home' }).route, 'safe');
+  assert.equal(validatePlaybookParams('travel', { intent: 'surface' }).intent, 'surface');
+  assert.throws(() => validatePlaybookParams('travel', { intent: 'level', overland: { x: 1, z: 2 } }), { code: 'BAD_ARGUMENT' });
+  assert.throws(() => validatePlaybookParams('gather', { recoverDrops: true, item: '#ores' }), { code: 'BAD_ARGUMENT' });
+  assert.equal(validatePlaybookParams('gather', { recoverDrops: true, item: 'iron_pickaxe' }).count, 1);
+  assert.equal(validatePlaybookParams('survey', { target: '#containers', inspect: false }).target, '#containers');
+
+  // 6. Receipt pruning & phantom reason literal guards
+  const PHANTOM_REASONS = ['unstable_dig_stance'];
+  for (const id of [...PLAYBOOK_IDS, 'core-helpers', 'container-helpers', 'craft-helpers']) {
+    const source = readFileSync(resolve(PLAYBOOKS_DIR, `${id}.js`), 'utf8');
+    assert.doesNotMatch(source, /effects\s*!==\s*['"]confirmed['"]|(?:reason|outcome)\s*===\s*['"]unconfirmed_effect['"]/);
+  }
+  for (const id of [...PLAYBOOK_IDS, 'core-helpers', 'container-helpers', 'craft-helpers', 'mining-helpers']) {
+    const source = readFileSync(resolve(PLAYBOOKS_DIR, `${id}.js`), 'utf8');
+    for (const phantom of PHANTOM_REASONS) {
+      assert.equal(source.includes(phantom), false, `${id}.js must not reference removed phantom reason "${phantom}"`);
+    }
+  }
+
+  // 7. UTF-8 budgets & sustain preload budget
+  const ref = 'plugin/skills/play-minecraft/references/';
+  for (const [file, max] of [
+    [ref + 'playbooks-index.md', 4096],
+    [ref + 'api-index.md', 12288],
+    [ref + 'companion.md', 2048],
+    ['plugin/rules/AGENTS.md', 4096],
+  ]) {
+    const bytes = statSync(resolve(ROOT, file)).size;
+    assert.ok(bytes <= max, `${file}: ${bytes} > ${max}`);
+  }
+  const runtime = loadPlaybookRuntime({ playbook: 'sustain' });
+  assert.equal(runtime.mode, 'single');
+  const sustainBytes = Buffer.byteLength(runtime.preloadCode);
+  assert.ok(sustainBytes <= 115_000, `sustain preload: ${sustainBytes} > 115000`);
+
+  // 8. src/dist byte parity for all 14 zero-import files
+  const distDir = resolve(ROOT, 'dist/runner/playbooks');
+  for (const file of all14) {
+    const srcBuf = readFileSync(resolve(PLAYBOOKS_DIR, file));
+    const distBuf = readFileSync(resolve(distDir, file));
+    assert.ok(srcBuf.equals(distBuf), `dist/runner/playbooks/${file} diverged from src/runner/playbooks/${file}`);
+  }
+
+  return `14 playbooks synced, sustain=${sustainBytes}/115000 B`;
+}
+
+function checkTestGovernance() {
+  const files = walkFiles(TEST_DIR);
+  const violations = [];
+  const warnings = [];
+
+  for (const legacyDir of LEGACY_TEST_DIRS) {
+    if (existsSync(resolve(TEST_DIR, legacyDir))) {
+      violations.push(`Deprecated test directory is forbidden: test/${legacyDir}/`);
+    }
+  }
+
+  for (const { rel, full } of files) {
+    const topDir = rel.split('/')[0];
+
+    if (LEGACY_TEST_DIRS.includes(topDir)) {
+      violations.push(`File disallowed in deprecated directory test/${topDir}/: test/${rel}`);
+      continue;
+    }
+
+    if (!['unit', 'integration', 'e2e'].includes(topDir)) {
+      violations.push(`Unexpected top-level path under test/: test/${rel} (allowed: unit/, integration/, e2e/)`);
+      continue;
+    }
+
+    if (FORBIDDEN_TEST_NAME_RE.test(rel)) {
+      violations.push(`Forbidden version/batch/regression test filename: test/${rel}`);
+    }
+
+    if (topDir === 'unit' && rel.endsWith('.test.js')) {
+      const lineCount = readFileSync(full, 'utf8').split(/\r?\n/).length;
+      if (lineCount > UNIT_TEST_HARD_MAX_LINES) {
+        violations.push(`test/${rel} has ${lineCount} lines (hard limit <= ${UNIT_TEST_HARD_MAX_LINES})`);
+      } else if (lineCount > UNIT_TEST_SOFT_MAX_LINES) {
+        warnings.push(`test/${rel} has ${lineCount} lines (soft target <= ${UNIT_TEST_SOFT_MAX_LINES})`);
+      }
+    }
+  }
+
+  assert.deepEqual(violations, [], `Test governance violations:\n${violations.join('\n')}`);
+  const summaryParts = [`${files.length} test files checked`];
+  if (warnings.length > 0) {
+    for (const w of warnings) console.warn(`[verify:static] WARN: ${w}`);
+  }
+  return summaryParts.join(', ');
+}
+
+export async function runVerifyStatic({ ciInstalled = false, skipBuild = false } = {}) {
+  const steps = [];
+  let failed = 0;
+
+  async function runStep(label, fn) {
+    const t0 = Date.now();
+    try {
+      const detail = await fn();
+      const ms = Date.now() - t0;
+      steps.push({ label, ok: true, ms, detail });
+      console.log(`[verify:static] PASS ${label} (${ms}ms)${detail ? ` — ${detail}` : ''}`);
+    } catch (err) {
+      const ms = Date.now() - t0;
+      failed++;
+      steps.push({ label, ok: false, ms, error: err });
+      console.error(`[verify:static] FAIL ${label} (${ms}ms): ${err?.message ?? err}`);
+    }
+  }
+
+  // 1. Typecheck & Build (must precede dist/ imports)
+  if (!skipBuild) {
+    await runStep('typecheck-and-build', () => {
+      runNpmScript('typecheck');
+      runNpmScript('build');
+      return 'tsconfig.json + tsconfig.playbooks.json + dist build ok';
+    });
+    if (failed > 0) {
+      throw new Error('Static verification aborted: typecheck or build failed.');
+    }
+  }
+
+  // 2. Lock checkJs: true on tsconfig.playbooks.json
+  await runStep('playbook-checkjs-lock', () => {
+    const cfg = JSON.parse(readFileSync(resolve(ROOT, 'tsconfig.playbooks.json'), 'utf8'));
+    assert.equal(cfg?.compilerOptions?.checkJs, true, 'tsconfig.playbooks.json must keep compilerOptions.checkJs === true');
+    return 'checkJs=true';
+  });
+
+  // Dynamic imports after build
+  const { API_DOC_FILES, renderApiDocFiles } = await import(pathToFileURL(resolve(ROOT, 'scripts/gen-api-docs.mjs')).href);
+  const { verifyPluginDir } = await import(pathToFileURL(resolve(ROOT, 'scripts/check-plugin.mjs')).href);
+  const contracts = await import(pathToFileURL(resolve(ROOT, 'dist/contracts/index.js')).href);
+  const { loadPlaybookRuntime } = await import(pathToFileURL(resolve(ROOT, 'dist/runner/playbook-loader.js')).href);
+
+  // 3. API docs sync
+  let renderedDocs = null;
+  await runStep('api-docs-sync', () => {
+    renderedDocs = renderApiDocFiles();
+    const refDir = resolve(ROOT, 'plugin/skills/play-minecraft/references');
+    const drifted = [];
+    for (const name of API_DOC_FILES) {
+      const full = resolve(refDir, name);
+      let actual;
+      try {
+        actual = readFileSync(full, 'utf8').replace(/\r\n/g, '\n');
+      } catch {
+        drifted.push(`${name} (missing)`);
+        continue;
+      }
+      if (actual !== renderedDocs[name]) drifted.push(name);
+    }
+    assert.deepEqual(drifted, [], `API docs drifted (${drifted.join(', ')}); run npm run gen:api`);
+    return `${API_DOC_FILES.length} reference docs in sync`;
+  });
+
+  // 4. Plugin package & optional --ci-installed temp-dir install check
+  await runStep(ciInstalled ? 'plugin-package+ci-installed' : 'plugin-package', async () => {
+    const docs = renderedDocs ?? renderApiDocFiles();
+    const srcRes = verifyPluginDir({ installed: false, docs });
+    assert.ok(srcRes.ok, `Source plugin check failed:\n${srcRes.errors.join('\n')}`);
+    if (!ciInstalled) return 'source plugin verified';
+
+    const { installPlugin } = await import(pathToFileURL(resolve(ROOT, 'scripts/install-plugin.mjs')).href);
+    const tmpTarget = mkdtempSync(join(tmpdir(), 'gemini-ovo-plugin-ci-'));
+    try {
+      await installPlugin({ target: tmpTarget, createProfiles: false });
+      const instRes = verifyPluginDir({ dir: tmpTarget, installed: true, docs });
+      assert.ok(instRes.ok, `Installed plugin check failed:\n${instRes.errors.join('\n')}`);
+    } finally {
+      rmSync(tmpTarget, { recursive: true, force: true });
+    }
+    return 'source + temp-dir installed plugin verified';
+  });
+
+  // 5. Contracts surface guard
+  await runStep('contracts-surface', () => {
+    assert.deepEqual(
+      contracts.SCRIPT_CAPABILITIES.map((s) => [s.id, s.kind]),
+      [
+        ['mc.observe', 'read'],
+        ['mc.find', 'read'],
+        ['mc.wait', 'read'],
+        ['mc.look', 'write'],
+        ['mc.control', 'write'],
+        ['mc.move', 'write'],
+        ['mc.equip', 'write'],
+        ['mc.use', 'write'],
+        ['mc.dig', 'write'],
+        ['mc.attack', 'write'],
+        ['mc.drop', 'write'],
+        ['mc.window', 'write'],
+        ['mc.say', 'read'],
+      ]
+    );
+    assert.deepEqual(contracts.MCP_TOOL_NAMES, ['status', 'connect', 'disconnect', 'say', 'get_events', 'run_script', 'stop', 'memory']);
+    return '13 primitives, 8 MCP tools';
+  });
+
+  // 6. Architecture boundaries & AST guards
+  await runStep('architecture-boundaries', () => checkArchitectureBoundaries(contracts.SCRIPT_CAPABILITIES));
+
+  // 7. Playbook contract sync & budgets
+  await runStep('playbook-contract-sync', () =>
+    checkPlaybookContractSync({ ...contracts, loadPlaybookRuntime })
+  );
+
+  // 8. Explicit `any` ratchet
+  await runStep('explicit-any-ratchet', () => {
+    const count = countExplicitAnyInSrc(SRC);
+    assert.ok(
+      count <= MAX_EXPLICIT_ANY,
+      `Explicit type-position \`any\` count increased: ${count} > ceiling ${MAX_EXPLICIT_ANY}. Remove added \`any\` annotations.`
+    );
+    return `${count} / ${MAX_EXPLICIT_ANY} max`;
+  });
+
+  // 9. Test directory naming & size governance
+  await runStep('test-governance', () => checkTestGovernance());
+
+  if (failed > 0) {
+    throw new Error(`verify:static failed (${failed}/${steps.length} check(s) failed).`);
+  }
+  console.log(`[verify:static] ALL ${steps.length} CHECKS PASSED.`);
+}
+
+const isMain = resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url);
+if (isMain) {
+  const argv = new Set(process.argv.slice(2));
+  runVerifyStatic({
+    ciInstalled: argv.has('--ci-installed'),
+    skipBuild: argv.has('--skip-build'),
+  }).catch((err) => {
+    console.error(`[verify:static] FAILED: ${err?.message ?? err}`);
+    process.exit(1);
+  });
+}

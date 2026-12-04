@@ -1,6 +1,11 @@
 import { readdir, rename, rm, stat } from 'node:fs/promises';
 
-function splitDirAndBase(filePath: any) {
+function isErrno(err: unknown, ...codes: string[]): boolean {
+  const code = (err as NodeJS.ErrnoException | null | undefined)?.code;
+  return typeof code === 'string' && codes.includes(code);
+}
+
+function splitDirAndBase(filePath: string) {
   const slash = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
   return {
     dir: slash >= 0 ? (filePath.slice(0, slash) || '.') : '.',
@@ -8,12 +13,12 @@ function splitDirAndBase(filePath: any) {
   };
 }
 
-async function renameReplacing(src: any, dst: any) {
+async function renameReplacing(src: string, dst: string) {
   try {
     await rename(src, dst);
-  } catch (err: any) {
-    if (err?.code === 'ENOENT') return false;
-    if (err?.code === 'EEXIST' || err?.code === 'EPERM') {
+  } catch (err: unknown) {
+    if (isErrno(err, 'ENOENT')) return false;
+    if (isErrno(err, 'EEXIST', 'EPERM')) {
       await rm(dst, { force: true });
       await rename(src, dst);
       return true;
@@ -23,14 +28,14 @@ async function renameReplacing(src: any, dst: any) {
   return true;
 }
 
-async function pruneOverflowBackups(logPath: any, keepBackups: any) {
+async function pruneOverflowBackups(logPath: string, keepBackups: number) {
   const { dir, base } = splitDirAndBase(logPath);
   const prefix = `${base}.`;
   let entries;
   try {
     entries = await readdir(dir);
-  } catch (err: any) {
-    if (err?.code === 'ENOENT') return;
+  } catch (err: unknown) {
+    if (isErrno(err, 'ENOENT')) return;
     throw err;
   }
   for (const entry of entries) {
@@ -47,12 +52,12 @@ async function pruneOverflowBackups(logPath: any, keepBackups: any) {
 /**
  * Size-gated log rotation keeping up to `keepBackups` numbered `.1`, `.2`, ... backups.
  */
-export async function rotateLogIfNeeded(logPath: any, { maxBytes = 2 * 1024 * 1024, keepBackups = 2 } = {}) {
+export async function rotateLogIfNeeded(logPath: string, { maxBytes = 2 * 1024 * 1024, keepBackups = 2 } = {}) {
   let info;
   try {
     info = await stat(logPath);
-  } catch (err: any) {
-    if (err?.code === 'ENOENT') return { rotated: false, reason: 'missing' };
+  } catch (err: unknown) {
+    if (isErrno(err, 'ENOENT')) return { rotated: false, reason: 'missing' };
     throw err;
   }
   if (info.size < maxBytes) {

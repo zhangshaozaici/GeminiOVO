@@ -30,7 +30,6 @@ import {
   STORAGE_SLOTS_START,
 } from '../inventory/capacity.js';
 import { occupiedByEntity } from '../placement-verifier.js';
-import { isTransformToolItem, resolveToolTransformSpec } from '../world/placement-spec.js';
 import { chooseMiningTool } from '../policies.js';
 import { snapshotActiveReflex } from '../autonomy-stack.js';
 import { isEyeSubmerged } from '../reflex/breath-plan.js';
@@ -124,47 +123,6 @@ export class FakeBodyAdapter extends BodyPort {
   declare yaw: number;
 
   get usesNavigationEngine() { return this.navigationMode === 'engine'; }
-
-  probeNavigation(goalSet: any, routeSpecArg: Record<string, any> = {}, ctx: Record<string, any> = {}) {
-    const epoch = ctx.epoch ?? this.epoch;
-    const stopGeneration = ctx.stopGeneration ?? this.stopGeneration;
-    const guard = () => {
-      ctx.signal?.throwIfAborted?.();
-      ctx.guard?.();
-      if (epoch !== this.epoch) throw new ContractError(E.EPOCH_STALE, 'Body generation changed.');
-      if (stopGeneration !== undefined && this.stopGeneration !== undefined && stopGeneration !== this.stopGeneration) {
-        throw new ContractError(E.INTERRUPTED, 'Stop generation changed.');
-      }
-    };
-    const nowPerf = performance.now();
-    const wallRem = ctx.deadline != null ? Math.max(0, ctx.deadline - Date.now()) : Infinity;
-    const timeoutRem = ctx.timeoutMs != null ? Math.max(0, ctx.timeoutMs) : Infinity;
-    const baseDeadlineMs = ctx.deadlineMs != null ? ctx.deadlineMs : Infinity;
-    const deadlineMs = Math.min(baseDeadlineMs, nowPerf + Math.min(wallRem, timeoutRem));
-    const readCtx = {
-      ...ctx,
-      epoch,
-      guard,
-      ...(stopGeneration !== undefined && { stopGeneration }),
-      ...(Number.isFinite(deadlineMs) && { deadlineMs }),
-    };
-    const host = this.navigationHost(readCtx);
-    const denyWrite = () => { throw new ContractError(E.POLICY_DENIED, 'Read-only navigation probe cannot perform physical writes.'); };
-    return new NavigationEngine({
-      ...host,
-      sendDig: denyWrite,
-      useDoor: denyWrite,
-      advanceVoxel: denyWrite,
-      body: this,
-      terrain: this.terrain(),
-      blockPolicy: this.blockPolicy,
-      worldProfile: this.profile,
-      dimension: () => this.dimension(),
-      memory: this.navigationMemory ??= new TripMemory(),
-      verifier: this.verifier,
-      now: () => performance.now(),
-    }).probe(goalSet, routeSpecArg, readCtx);
-  }
 
   navigationHost(ctx?: any) {
     const body = this, bot: any = new EventEmitter();
@@ -644,50 +602,7 @@ export class FakeBodyAdapter extends BodyPort {
       if (d <= radius && (!exposedOnly || isExposed(pos))) matches.push({ block: bName, pos, distance: d });
     }
     matches.sort((a, b) => a.distance - b.distance || a.pos.x - b.pos.x || a.pos.y - b.pos.y || a.pos.z - b.pos.z);
-    if (!cluster) return matches.slice(0, limit);
-
-    const byKey = new Map(matches.map(m => [key(m.pos), m]));
-    const visited = new Set();
-    const clusters = [];
-    for (const seed of matches) {
-      const sk = key(seed.pos);
-      if (visited.has(sk)) continue;
-      visited.add(sk);
-      const queue = [seed];
-      let sumX = 0, sumY = 0, sumZ = 0, minCY = Infinity, maxCY = -Infinity, sample = seed;
-      for (let qi = 0; qi < queue.length; qi++) {
-        const cur = queue[qi], { x, y, z } = cur.pos;
-        sumX += x; sumY += y; sumZ += z;
-        if (y < minCY) minCY = y;
-        if (y > maxCY) maxCY = y;
-        if (cur.distance < sample.distance) sample = cur;
-        for (let dx = -1; dx <= 1; dx++) {
-          for (let dy = -1; dy <= 1; dy++) {
-            for (let dz = -1; dz <= 1; dz++) {
-              if (dx === 0 && dy === 0 && dz === 0) continue;
-              const nk = `${x + dx},${y + dy},${z + dz}`;
-              if (visited.has(nk)) continue;
-              const nb = byKey.get(nk);
-              if (!nb) continue;
-              visited.add(nk);
-              queue.push(nb);
-            }
-          }
-        }
-      }
-      const count = queue.length;
-      clusters.push({
-        center: { x: Number((sumX / count).toFixed(2)), y: Number((sumY / count).toFixed(2)), z: Number((sumZ / count).toFixed(2)) },
-        samplePos: { ...sample.pos },
-        count,
-        minY: minCY,
-        maxY: maxCY,
-        distance: sample.distance,
-        block: sample.block,
-      });
-    }
-    clusters.sort((a, b) => a.distance - b.distance || a.samplePos.x - b.samplePos.x || a.samplePos.y - b.samplePos.y || a.samplePos.z - b.samplePos.z);
-    return clusters.slice(0, limit);
+    return matches.slice(0, limit);
   }
 
   findRecipes({ name, limit = 16, useTable = true }: Record<string, any> = {}, _ctx?: any) {
@@ -766,7 +681,6 @@ export class FakeBodyAdapter extends BodyPort {
         try { ctx.guard?.(); } catch (err) { reject(err); return; }
         resolve({ status: 'ok', waitedMs: Date.now() - startedAt, event: until ?? null, effects: FX.CONFIRMED });
       }, durationMs);
-      timer.unref?.();
     });
   }
 
@@ -916,23 +830,8 @@ export class FakeBodyAdapter extends BodyPort {
     };
   }
 
-  preparePlacement(packet: any, ctx: any) {
-    ctx.guard();
-    const spec = placeSpec(packet), footprint = placeFootprint(packet);
-    if (!spec && !footprint) return;
-    const { pos, pose } = packet;
-    const geometry = new WorldGeometry(this.terrain());
-    const hit = geometry.ready('place', this.workPose(), pos, {
-      ...packet,
-      placementSpec: spec,
-      footprint,
-      ...(pose?.normal && pose?.point && { witness: pose }),
-    });
-    if (!hit) throw notSent(E.NO_PLACEMENT_POSE, 'No visible support for the placement footprint.', 'no_stance');
-    this.lookAt(hit.point, ctx);
-    const yaw = packet.yawHint ?? hit.yawHint ?? spec?.yawHint, pitch = packet.pitchHint ?? hit.pitchHint ?? spec?.pitchHint;
-    if (Number.isFinite(yaw)) this.yaw = yaw;
-    if (Number.isFinite(pitch)) this.pitch = pitch;
+  preparePlacement(_packet: any, ctx: any) {
+    ctx?.guard?.();
   }
 
   #placementCells(packet: any) {
@@ -1245,62 +1144,6 @@ export class FakeBodyAdapter extends BodyPort {
     }
     if (args.via === 'block') {
       const pos = args.aim.pos;
-      const liveCell = this.terrain().at(pos);
-      if (
-        isTransformToolItem(heldName) &&
-        !args.want?.window &&
-        (args.want?.block || resolveToolTransformSpec(heldName, liveCell.name, null))
-      ) {
-        const useDenied = this.#checkUseCells([pos]);
-        if (useDenied) return useDenied;
-        if (!liveCell.loaded) throw notSent(E.NO_PATH, 'Target chunk is not loaded.', 'unloaded');
-        const transformSpec = resolveToolTransformSpec(heldName, liveCell.name, args.want?.block ?? null);
-        if (args.want?.block && !transformSpec) {
-          return blocked('unsupported_face', { confirmed: false, pos });
-        }
-        if (transformSpec?.requiresEmptyAbove) {
-          const above = this.terrain().at(offset(pos, 0, 1, 0));
-          if (above.loaded && !above.isAir && !above.isReplaceable) {
-            return blocked('unsupported_face', { confirmed: false, pos });
-          }
-        }
-        const writeVerdict = this.blockPolicy.checkWrite({
-          action: 'place',
-          worldProfile: this.profile,
-          dimension: this.dimension(),
-          pos,
-          allowOverwrite: true,
-          isTargetEmpty: liveCell.isReplaceable ?? liveCell.isAir,
-        });
-        if (!writeVerdict.allowed) {
-          return blocked(writeVerdict.code === E.PROTECTED_REGION ? 'protected_region' : 'policy_denied', {
-            confirmed: false,
-            pos,
-            message: writeVerdict.reason,
-          });
-        }
-        if (transformSpec) {
-          const nextName = transformSpec.expectedBlock;
-          const nextProps = {
-            ...(liveCell.properties ?? {}),
-            ...(transformSpec.expectedProps ?? {}),
-            ...(args.want?.props ?? {}),
-          };
-          this.setBlock(pos, { name: nextName, properties: nextProps });
-          this.emit('serverBlock', { epoch: this.epoch, pos, state: nextName, properties: nextProps });
-          return {
-            status: 'ok',
-            dispatch: 'sent',
-            confirmed: true,
-            pos,
-            block: nextName,
-            effects: FX.CONFIRMED,
-            observed: {},
-            missingEvidence: [],
-            fencedCells: [],
-          };
-        }
-      }
       if (args.want?.block) {
         const target = args.aim.normal
           ? offset(pos, args.aim.normal.x, args.aim.normal.y, args.aim.normal.z)
@@ -1373,30 +1216,6 @@ export class FakeBodyAdapter extends BodyPort {
       const denied = this.#checkUseCells([pos]);
       if (denied) return denied;
       const live = this.terrain().at(pos);
-      if (heldName && this.terrain().data?.blocksByName?.[heldName] && (args.posture === 'sneak' || (!args.want?.window && !args.want?.props))) {
-        const normal = args.aim?.normal ?? (live.isReplaceable ?? live.isAir ? null : (new WorldGeometry(this.terrain()).hit('use', this.workPose(), pos)?.normal ?? { x: 0, y: 1, z: 0 }));
-        const placeCell = normal ? offset(pos, normal.x, normal.y, normal.z) : pos;
-        if (!sameCell(placeCell, pos)) {
-          const placeUseDenied = this.#checkUseCells([placeCell]);
-          if (placeUseDenied) return placeUseDenied;
-        }
-        const placeTarget = this.terrain().at(placeCell);
-        if (!placeTarget.loaded) throw notSent(E.NO_PATH, 'Target chunk is not loaded.', 'unloaded');
-        const writeVerdict = this.blockPolicy.checkWrite({
-          action: 'place',
-          worldProfile: this.profile,
-          dimension: this.dimension(),
-          pos: placeCell,
-          isTargetEmpty: placeTarget.isReplaceable ?? placeTarget.isAir,
-        });
-        if (!writeVerdict.allowed) {
-          return blocked(writeVerdict.code === E.PROTECTED_REGION ? 'protected_region' : 'policy_denied', {
-            confirmed: false,
-            pos: placeCell,
-            message: writeVerdict.reason,
-          });
-        }
-      }
       if (args.want?.props) {
         const props = { ...live.properties, ...args.want.props };
         this.setBlock(pos, { name: live.name, properties: props });
@@ -1606,105 +1425,6 @@ export class FakeBodyAdapter extends BodyPort {
     const totalSlots = beforeSlots.length;
     const data = this.terrain().data;
     const next = normalizeSlots(beforeSlots, data);
-
-    if (args.action === 'click') {
-      const slot = args.slot;
-      if (!Number.isSafeInteger(slot) || slot < 0 || slot >= totalSlots) {
-        throw notSent(E.BAD_ARGUMENT, `Window slot ${slot} out of bounds.`, 'bad_argument');
-      }
-      const button = args.button === 'right' ? 1 : 0;
-      let slotItem = beforeSlots[slot] ? structuredClone(beforeSlots[slot]) : null;
-      let cursor = this.cursor ? structuredClone(this.cursor) : null;
-      if (!cursor && slotItem) {
-        if (button === 0) {
-          cursor = slotItem;
-          slotItem = null;
-        } else {
-          const take = Math.ceil(slotItem.count / 2);
-          cursor = { ...slotItem, count: take };
-          slotItem = slotItem.count - take > 0 ? { ...slotItem, count: slotItem.count - take } : null;
-        }
-      } else if (cursor && !slotItem) {
-        if (button === 0) {
-          slotItem = cursor;
-          cursor = null;
-        } else {
-          slotItem = { ...cursor, count: 1 };
-          cursor = cursor.count - 1 > 0 ? { ...cursor, count: cursor.count - 1 } : null;
-        }
-      } else if (cursor && slotItem) {
-        if (itemVariantKey(cursor) === itemVariantKey(slotItem)) {
-          const maxStack = resolveMaxStackSize(slotItem, data);
-          const room = Math.max(0, maxStack - slotItem.count);
-          const put = button === 1 ? Math.min(1, room) : Math.min(cursor.count, room);
-          if (put > 0) {
-            slotItem = { ...slotItem, count: slotItem.count + put };
-            cursor = cursor.count - put > 0 ? { ...cursor, count: cursor.count - put } : null;
-          }
-        } else {
-          [slotItem, cursor] = [cursor, slotItem];
-        }
-      }
-      this.#writeSlotInNorm(next, slot, slotItem);
-      this.cursor = cursor;
-      this.#commitSlots(next);
-      const { slots: afterSlots } = this.slotSnapshot();
-      return {
-        status: 'ok',
-        effects: FX.CONFIRMED,
-        action: 'click',
-        slot,
-        changedSlots: diffSlotSnapshots(beforeSlots, afterSlots),
-        cursor: this.cursor ? structuredClone(this.cursor) : null,
-      };
-    }
-
-    if (args.action === 'quickMove') {
-      const slot = args.slot;
-      if (!Number.isSafeInteger(slot) || slot < 0 || slot >= totalSlots) {
-        throw notSent(E.BAD_ARGUMENT, `Window slot ${slot} out of bounds.`, 'bad_argument');
-      }
-      const source = beforeSlots[slot] ? structuredClone(beforeSlots[slot]) : null;
-      if (source) {
-        const targets = [];
-        if (slot >= 36 && slot <= STORAGE_SLOTS_END) {
-          for (let i = STORAGE_SLOTS_START; i <= 35; i++) targets.push(i);
-        } else if (slot >= STORAGE_SLOTS_START && slot <= 35) {
-          for (let i = 36; i <= STORAGE_SLOTS_END; i++) targets.push(i);
-        } else {
-          for (let i = STORAGE_SLOTS_START; i <= STORAGE_SLOTS_END; i++) targets.push(i);
-        }
-        let remaining = source.count;
-        const maxStack = resolveMaxStackSize(source, data);
-        const srcKey = itemVariantKey(source);
-        for (const t of targets) {
-          if (remaining <= 0) break;
-          const dest = next.storage.get(t);
-          if (!dest || itemVariantKey(dest) !== srcKey || dest.count >= maxStack) continue;
-          const add = Math.min(remaining, maxStack - dest.count);
-          this.#writeSlotInNorm(next, t, { ...dest, count: dest.count + add });
-          remaining -= add;
-        }
-        for (const t of targets) {
-          if (remaining <= 0) break;
-          if (next.storage.has(t)) continue;
-          const add = Math.min(remaining, maxStack);
-          this.#writeSlotInNorm(next, t, { ...source, count: add });
-          remaining -= add;
-        }
-        this.#writeSlotInNorm(next, slot, remaining > 0 ? { ...source, count: remaining } : null);
-        this.#commitSlots(next);
-      }
-      const { slots: afterSlots } = this.slotSnapshot();
-      return {
-        status: 'ok',
-        effects: FX.CONFIRMED,
-        action: 'quickMove',
-        slot,
-        changedSlots: diffSlotSnapshots(beforeSlots, afterSlots),
-        cursor: this.cursor ? structuredClone(this.cursor) : null,
-      };
-    }
 
     if (args.action === 'move') {
       const { from, to } = args;

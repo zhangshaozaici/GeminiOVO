@@ -616,7 +616,6 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
           settleTerminal(DIG_STATES.UNKNOWN, { reason: 'confirm_timeout' });
         }
       }, effectiveConfirmMs);
-      confirmTimer.unref?.();
     }
 
     const abortPreStartYield = () => {
@@ -735,7 +734,6 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
               const rem = Math.max(50, plannedDelayMs - (performance.now() - startedAtMono));
               if (waitTimeout) clearTimeout(waitTimeout);
               waitTimeout = setTimeout(finishDigging, rem);
-              waitTimeout.unref?.();
             }
           }
         }, 50);
@@ -743,7 +741,6 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       }
 
       waitTimeout = setTimeout(finishDigging, plannedDelayMs);
-      waitTimeout.unref?.();
     };
 
     const session = {

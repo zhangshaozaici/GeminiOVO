@@ -238,7 +238,7 @@ async function scanContainers(params, ctx, snap, origin, radius, limit, kind, se
   return result;
 }
 
-export async function run(params = {}, ctx = {}) {
+export async function run(params = {}, /** @type {any} */ ctx = {}) {
   const { mc, helpers } = ctx;
   const kind = params.kind ?? (params.siteSize || params.footprint ? 'site' : 'blocks');
   const radius = Math.max(1, Math.min(96, params.radius ?? (params.deathPos ? 12 : 32)));
@@ -258,6 +258,7 @@ export async function run(params = {}, ctx = {}) {
   if (['site', 'shelter', 'animals', 'pens', 'villagers', 'ores', 'work_face', 'fluids'].includes(kind)) {
     const snap = await mc.observe({ what: 'state' });
     const origin = params.origin ?? snap.pos;
+    /** @type {Record<string, any>} */
     const result = { status: 'ok', playbook: 'survey', kind, stateSummary: helpers.summarizeState(snap) };
     let candidates;
     if (kind === 'site') {
@@ -287,6 +288,7 @@ export async function run(params = {}, ctx = {}) {
     return { ...result, count: candidates.length, candidates: candidates.slice(0, Math.min(8, limit)) };
   }
 
+  /** @type {Record<string, any>} */
   const findOpts = {
     kind,
     radius,

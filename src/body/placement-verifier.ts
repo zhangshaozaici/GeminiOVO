@@ -1266,7 +1266,6 @@ export class PlacementVerifier {
               sendPromise,
               new Promise((resolve) => {
                 abortGraceTimer = setTimeout(() => resolve(EXPIRED_SENTINEL), 20);
-                abortGraceTimer.unref?.();
               }),
             ]);
             if (settled === false) {
@@ -1295,7 +1294,7 @@ export class PlacementVerifier {
       checkLease();
       // Slow mining is not packet latency: the receipt deadline starts after the swing.
       if (!entry.receipt) await Promise.race([changed.promise, expired.promise,
-        new Promise(resolve => { timer = setTimeout(resolve, this.digConfirmTimeoutMs); timer.unref?.(); })]);
+        new Promise(resolve => { timer = setTimeout(resolve, this.digConfirmTimeoutMs); })]);
       checkBreak();
       broken=true;
       // Keep observing this cell through pickup; a rollback before returning wins.
@@ -1373,7 +1372,6 @@ export class PlacementVerifier {
         else finish(notSent(new ContractError(body.epoch!==epoch?E.EPOCH_STALE:E.INTERRUPTED,'Placement revoked before dispatch.')));
       };
       const timer = setTimeout(() => finish(uncertain(pos, 'Server confirmation timed out.')), this.timeoutMs);
-      timer.unref?.();
       signal?.addEventListener('abort', expired, { once: true });
       let input;
       try {
