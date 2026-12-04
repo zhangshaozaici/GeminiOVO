@@ -21,6 +21,7 @@ import { buildStallFingerprint } from './mission-supervisor.js';
 import {
   bad,
   buildCompactBodyProgress,
+  buildJobReceiptTrace,
   capabilities,
   classifyCapabilityOutcome,
   extractCapSubAction,
@@ -122,6 +123,11 @@ export const jobQueueManagerMethods = {
       ...(stall && { stall }),
       ...(advisories && { advisories }),
     });
+    this.trace.record({
+      cat:'queue', event:'queue_paused', level:'warn',
+      job_id:job?.id ?? null, plan_id:plan?.id ?? null,
+      ok:false, reason, detail:{ queueLen:this.jobQueue.length },
+    });
     this.projectManager?.updateTurnState?.({
       worldKey:this._activeWorldKey(),
       phase:'needs_decision',
@@ -164,6 +170,10 @@ export const jobQueueManagerMethods = {
     const entry={ job,invocation,scriptSourceChars,client,clientAckSeq,doneDeferred };
     this.jobQueue.push(entry);
     this.jobs.set(id,job);
+    this.trace.record({
+      cat:'queue', event:'enqueue', job_id:id, plan_id:plan?.id ?? null, ok:true,
+      detail:{ mode:invocation?.mode ?? null, playbook:invocation?.playbook ?? null, queueLen:this.jobQueue.length },
+    });
     this.projectManager?.updateTurnState?.({
       worldKey:this._activeWorldKey(),
       queueLen:this.jobQueue.length,
@@ -437,6 +447,7 @@ export const jobQueueManagerMethods = {
     const receipt={ ...result,daemon_instance_id:this.instanceId,job_id:id,
       ...(plan && { plan_id:plan.id,plan_rev:plan.rev,plan_state:plan.state,blocker:plan.blocker }) };
     const event=this.events.append('job_finished',receipt);
+    this.trace.record(buildJobReceiptTrace(id, plan?.id ?? null, result));
     job.receipt={ ...receipt,final_event_seq:event.seq };
     job.compactReceipt=projectCompactReceipt(job.receipt,compactEligible,diagnosticRows);
     if (plan) {
@@ -784,8 +795,9 @@ export const jobQueueManagerMethods = {
             jobTopIssue=capErr ?? capReason ?? (capOutcome?.unconfirmed ? 'unconfirmed' : capOutcome?.knownRejected ? 'rejected' : capOutcome?.blocked ? 'blocked' : null);
           }
           const capDurationMs=Math.max(0,capEndMono-capStartMono);
+          const capSub=extractCapSubAction(cap,args);
           this.metrics.recordCapability({
-            id:cap, sub:extractCapSubAction(cap,args), kind:spec.kind,
+            id:cap, sub:capSub, kind:spec.kind,
             durationMs:capDurationMs, startedAt:capStartMono, endedAt:capEndMono,
             errorCode:capErr, outcome:capOutcome,
             phases:navigationPhases(capTiming),
@@ -794,6 +806,26 @@ export const jobQueueManagerMethods = {
             fenced:capFenced, cursorUnknown:capCursorUnknown, goalMet:capGoalMet,
             confirmed:capConfirmed, diagnosis:capDiagnosis, jobId:id,
             foregroundMode:bodyCalled && spec.kind==='write' ? (isPlaybook || job.stepPlaybook ? 'playbook' : 'code') : null,
+          });
+          const capUnknown=capEffects===FX.UNKNOWN || Boolean(capOutcome?.unconfirmed);
+          const capOk=!capErr && !capUnknown && !capOutcome?.blocked && !capOutcome?.knownRejected;
+          this.trace.record({
+            cat:capFenced || capUnknown ? 'txn' : cap==='mc.move' ? 'nav' : 'rpc',
+            event:cap,
+            level:(capErr || capUnknown || capFenced) ? 'error' : !capOk ? 'warn' : 'info',
+            job_id:id,
+            plan_id:plan?.id ?? null,
+            ms:capDurationMs,
+            ok:capOk,
+            reason:capFenced ? 'write_fence' : (capReason ?? capErr),
+            urgent:capFenced || capUnknown,
+            detail:{
+              ...(capSub ? { sub:capSub } : {}),
+              ...(capEffects ? { effects:capEffects } : {}),
+              ...(capDispatch ? { dispatch:capDispatch } : {}),
+              ...(capFenced ? { fenced:true } : {}),
+              ...(capDiagnosis ? { diagnosis:capDiagnosis } : {}),
+            },
           });
         }
       })();

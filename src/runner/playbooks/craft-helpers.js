@@ -137,7 +137,7 @@ export function createCraftHelpers(mc, _state, core, container = null) {
           return cell?.state === 'known' && REPLACEABLE_TABLE_CELLS.has(cell.block)
             && (fl ? (fl.state === 'known' && !NON_SOLID_TABLE_FLOOR.has(fl.block) && fl.block !== 'hopper') : opts.tolerateMissingFloor === true);
         })
-        .sort((a, d) => isAir(d) - isAir(a) || overlaps(a) - overlaps(d));
+        .sort((a, d) => Number(isAir(d)) - Number(isAir(a)) || Number(overlaps(a)) - Number(overlaps(d)));
     };
     const tier0 = CARDINAL.map(([x, z]) => ({ x: b.x + x, y: b.y, z: b.z + z }));
     let spotCandidates = await probeSpots(tier0);

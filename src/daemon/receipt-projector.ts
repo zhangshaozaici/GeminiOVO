@@ -13,6 +13,8 @@ import {
   mergeEffects,
   normalizePipelineInvocation,
   normalizeRunScriptInvocation,
+  type TraceLevel,
+  type TraceRecordInput,
 } from '../contracts/index.js';
 import { DiagnosticLedger, classifyDiagnosticRow, readDiagnosticRows, renderDiagnosticRows } from '../runner/index.js';
 
@@ -297,4 +299,40 @@ export function checkArgs(name: string, args: any) {
   }
   if (args.job_id!==undefined && args.plan_id!==undefined) bad('Specify job_id or plan_id, not both.');
   return null;
+}
+
+export function buildJobReceiptTrace(
+  jobId: string,
+  planId: string | null,
+  result: Record<string, unknown> | null | undefined,
+): TraceRecordInput {
+  const state = typeof result?.state === 'string' ? result.state : null;
+  const effects = typeof result?.effects === 'string' ? result.effects : null;
+  const proof = classifyReceipt(result ?? {});
+  const unknown = effects === FX.UNKNOWN || proof.isUnknown;
+  const level: TraceLevel = unknown || state === J.ERROR ? 'error' : state === J.STOPPED ? 'warn' : 'info';
+  const errObj = result?.error && typeof result.error === 'object' ? (result.error as Record<string, unknown>) : null;
+  const retObj = result?.returned && typeof result.returned === 'object' ? (result.returned as Record<string, unknown>) : null;
+  const reason =
+    (typeof result?.reason === 'string' && result.reason) ||
+    (typeof errObj?.code === 'string' && errObj.code) ||
+    (typeof retObj?.reason === 'string' && retObj.reason) ||
+    null;
+  const ms = typeof result?.elapsed_ms === 'number' ? result.elapsed_ms : null;
+  return {
+    cat: unknown ? 'txn' : 'queue',
+    event: 'job_finished',
+    level,
+    job_id: jobId,
+    plan_id: planId,
+    ms,
+    ok: state === J.OK && !unknown,
+    reason,
+    urgent: unknown,
+    detail: {
+      ...(state ? { state } : {}),
+      ...(effects ? { effects } : {}),
+      ...(typeof result?.api_calls === 'number' ? { api_calls: result.api_calls } : {}),
+    },
+  };
 }

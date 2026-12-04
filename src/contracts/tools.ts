@@ -5,7 +5,7 @@ import { assertIntPos, assertIntRange, assertPlainObject, assertPropsMap, bad, n
 const planId = { type: 'string' };
 const stepId = /^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/;
 const refPattern = /^([a-zA-Z][a-zA-Z0-9_-]{0,31})\.(anchor|item)$/;
-const choice = (...groups: any[]) => groups.map(required => ({ required }));
+const choice = (...groups: string[][]) => groups.map(required => ({ required }));
 const stepList = { type: 'array', maxItems: LIMITS.SCRIPT_PIPELINE_MAX_STEPS, items: { $ref: '#/$defs/step' } };
 const pipelineSchema = {
   type: 'object', additionalProperties: false, required: ['op'],
@@ -227,26 +227,28 @@ export const MCP_TOOLS = Object.freeze([
 const MCP_TOOL_MAP = new Map(MCP_TOOLS.map((t) => [t.name, t]));
 export const MCP_TOOL_NAMES = Object.freeze(MCP_TOOLS.map((t) => t.name));
 
-export function getMcpTool(name: any) {
-  return MCP_TOOL_MAP.get(name) ?? null;
+export function getMcpTool(name: unknown) {
+  return typeof name === 'string' ? (MCP_TOOL_MAP.get(name) ?? null) : null;
 }
 
 // References are JSON values, never paths into an arbitrary worker return.
-export function mapPipelineRefs(value: any, resolve: any): any {
-  if (Array.isArray(value)) return value.map(v => mapPipelineRefs(v, resolve));
+export function mapPipelineRefs<T = unknown>(value: T, resolve: (stepId: string, field: string) => unknown): T {
+  if (Array.isArray(value)) return value.map(v => mapPipelineRefs(v, resolve)) as T;
   if (!value || typeof value !== 'object') return value;
-  if (Object.hasOwn(value, '$ref')) {
-    const ref = value.$ref;
+  const record = value as Record<string, unknown>;
+  if (Object.hasOwn(record, '$ref')) {
+    const ref = record.$ref;
     const match = typeof ref === 'string' && ref.match(refPattern);
-    if (!match || Object.keys(value).length !== 1) bad('Use {$ref:"stepId.anchor"} or {$ref:"stepId.item"}.');
-    return resolve(match[1], match[2]);
+    if (!match || Object.keys(record).length !== 1) bad('Use {$ref:"stepId.anchor"} or {$ref:"stepId.item"}.');
+    return resolve(match[1], match[2]) as T;
   }
-  return Object.fromEntries(Object.keys(value).sort().map(k => [k, mapPipelineRefs(value[k], resolve)]));
+  return Object.fromEntries(Object.keys(record).sort().map(k => [k, mapPipelineRefs(record[k], resolve)])) as T;
 }
 
-export function normalizePipelineExpect(expect: any, allowRefs = false) {
+export function normalizePipelineExpect(expect: unknown, allowRefs = false) {
   assertPlainObject(expect, 'expect');
-  const field = (key: any, check: any) => allowRefs && expect[key]?.$ref ? expect[key] : check(expect[key], `expect.${key}`);
+  const field = <T>(key: string, check: (v: unknown, label: string) => T) =>
+    allowRefs && expect[key]?.$ref ? expect[key] : check(expect[key], `expect.${key}`);
   if (Object.hasOwn(expect, 'block')) {
     rejectUnknownKeys(expect, ['block', 'pos', 'props'], 'expect');
     return { block: normalizeRegistryName(expect.block, 'expect.block'), pos: field('pos', assertIntPos),
@@ -257,8 +259,8 @@ export function normalizePipelineExpect(expect: any, allowRefs = false) {
   return { item: field('item', normalizeRegistryName), min: expect.min };
 }
 
-export function checkPipelineTail(prefix: any, tail: any) {
-  const ids = new Set(prefix.map((step: any) => step.id));
+export function checkPipelineTail(prefix: ReadonlyArray<{ id: string }>, tail: ReadonlyArray<{ id: string; refs: Iterable<string> }>) {
+  const ids = new Set(prefix.map((step) => step.id));
   if (prefix.length + tail.length > LIMITS.SCRIPT_PIPELINE_MAX_STEPS) bad('Pipeline exceeds its step limit.');
   for (const step of tail) {
     if (ids.has(step.id)) bad(`Duplicate or already started pipeline step "${step.id}".`);
@@ -297,7 +299,7 @@ export function normalizePipelineInvocation(args: any) {
       const isCode = Object.hasOwn(raw, 'code');
       rejectUnknownKeys(raw, ['id', 'silent', 'expect', ...(isCode ? ['code', 'inputs'] : ['playbook', 'params', 'version'])], 'step');
       const refs = new Set();
-      const canonical = (value: any) => mapPipelineRefs(value, (ref: any, key: any) => {
+      const canonical = <T>(value: T): T => mapPipelineRefs(value, (ref: string, key: string) => {
         refs.add(ref);
         return { $ref: `${ref}.${key}` };
       });

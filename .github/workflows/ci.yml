@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: CI (${{ matrix.os }} / Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            node: '24'
+          - os: ubuntu-latest
+            node: '24'
+          - os: ubuntu-latest
+            node: '22'
+    env:
+      CI: 'true'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run CI gate (static + unit coverage + integration)
+        id: run_ci
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/ci-logs"
+          npm run ci 2>&1 | tee "$RUNNER_TEMP/ci-logs/ci-output.log"
+
+      - name: Publish CI summary & extract diagnostics
+        if: always()
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const logDir = path.join(process.env.RUNNER_TEMP, "ci-logs");
+            const logPath = path.join(logDir, "ci-output.log");
+            const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+            const text = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
+            const lines = text.split(/\r?\n/);
+
+            const staticLines = lines.filter((l) => l.includes("[verify:static]"));
+            const staticPassed = staticLines.some((l) => l.includes("ALL ") && l.includes("PASSED"));
+            const covAll = lines.find((l) => /all files\s*\|/.test(l)) ?? null;
+            const testSummaries = [];
+            for (let i = 0; i < lines.length; i++) {
+              if (/^\s*ℹ tests \d+/.test(lines[i])) {
+                const block = lines.slice(i, i + 8).filter((l) => /^\s*ℹ (tests|pass|fail|duration_ms) /.test(l));
+                testSummaries.push(block.map((l) => l.replace(/^\s*ℹ\s*/, "")).join(" | "));
+              }
+            }
+
+            const timelines = [];
+            for (let i = 0; i < lines.length; i++) {
+              if (lines[i].includes("=== Integration Failure Timeline ===")) {
+                const end = lines.findIndex((l, j) => j > i && l.includes("===================================="));
+                timelines.push(lines.slice(i, end > i ? end + 1 : i + 40).join("\n"));
+              }
+            }
+            const failSectionIdx = lines.findIndex((l) => l.includes("failing tests:"));
+            const failingExcerpt = failSectionIdx >= 0 ? lines.slice(failSectionIdx, failSectionIdx + 80).join("\n") : "";
+
+            const hasFailure = process.env.CI_OUTCOME !== "success" || Boolean(failingExcerpt);
+            if (hasFailure && (timelines.length > 0 || failingExcerpt)) {
+              fs.writeFileSync(
+                path.join(logDir, "failure-diagnostics.txt"),
+                [...timelines, failingExcerpt].filter(Boolean).join("\n\n") + "\n",
+                "utf8"
+              );
+            }
+
+            const covIdx = lines.findIndex((l) => l.includes("start of coverage report"));
+            const covEnd = lines.findIndex((l) => l.includes("end of coverage report"));
+            if (covIdx >= 0) {
+              const covBlock = lines.slice(covIdx, covEnd > covIdx ? covEnd + 1 : lines.length).join("\n");
+              fs.writeFileSync(path.join(logDir, "coverage-summary.txt"), covBlock + "\n", "utf8");
+            }
+
+            const md = [
+              `## CI Summary — \`${process.env.MATRIX_OS}\` / Node \`${process.env.MATRIX_NODE}\``,
+              "",
+              `- **Static gate**: ${staticPassed ? "PASS" : "FAIL / NOT RUN"}`,
+              ...(testSummaries.length ? testSummaries.map((s, idx) => `- **Suite #${idx + 1}**: \`${s}\``) : ["- **Test suites**: no summary recorded"]),
+              ...(covAll ? [`- **Unit coverage**: \`${covAll.replace(/^\s*ℹ\s*/, "").trim()}\``] : []),
+              "",
+            ];
+            if (failingExcerpt) {
+              md.push("### Failing Tests", "", "```text", failingExcerpt.slice(0, 6000), "```", "");
+            }
+            if (hasFailure && timelines.length > 0) {
+              md.push("### Failure Timelines", "", "```text", timelines.join("\n\n").slice(0, 6000), "```", "");
+            }
+            const mdText = md.join("\n");
+            fs.writeFileSync(path.join(logDir, "summary.md"), mdText, "utf8");
+            if (summaryPath) fs.appendFileSync(summaryPath, mdText + "\n", "utf8");
+          '
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          MATRIX_NODE: ${{ matrix.node }}
+          CI_OUTCOME: ${{ steps.run_ci.outcome }}
+
+      - name: Upload failure diagnostics & coverage artifact
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-diagnostics-${{ matrix.os }}-node${{ matrix.node }}
+          path: ${{ runner.temp }}/ci-logs
+          retention-days: 7
+          if-no-files-found: ignore

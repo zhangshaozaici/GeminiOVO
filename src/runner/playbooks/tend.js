@@ -414,7 +414,7 @@ async function tendAnimals(params, ctx, action, snap) {
   return finish();
 }
 
-export async function run(params = {}, ctx = {}) {
+export async function run(params = {}, /** @type {any} */ ctx = {}) {
   const { mc, helpers, budget } = ctx;
   const fail = (opts = {}) => helpers.failReceipt({ playbook: 'tend', ...opts });
   const action = params.action ?? params.mode ?? (params.entityName || params.entityId ? 'interact_entity' : 'harvest');

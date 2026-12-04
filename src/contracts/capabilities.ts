@@ -25,12 +25,12 @@ export const JOURNEY_GOAL_TYPES = Object.freeze({
   overland: '{ x: number; y?: number; z: number; range?: number }',
 });
 
-function horizontalPoint(raw: any, name: any) {
+function horizontalPoint(raw: Record<string, unknown>, name: string) {
   const { x, y, z } = assertPoint({ x: raw.x, y: raw.y === undefined ? 0 : raw.y, z: raw.z }, name);
   return { x, ...(raw.y !== undefined && { y }), z };
 }
 
-export function validateJourneyGoal(kind: any, raw: any) {
+export function validateJourneyGoal(kind: 'surface' | 'level' | 'overland', raw: unknown) {
   if (kind === 'surface' && typeof raw === 'boolean') return raw;
   assertPlainObject(raw, kind);
   if (kind === 'surface') {
@@ -39,7 +39,7 @@ export function validateJourneyGoal(kind: any, raw: any) {
     if (raw.skyClearance !== undefined) assertNumberRange(raw.skyClearance, 'surface.skyClearance', 0, 384);
     return { ...raw };
   }
-  const out: Record<string, any> = {};
+  const out: Record<string, unknown> = {};
   if (kind === 'level') {
     rejectUnknownKeys(raw, ['y', 'near', 'range'], kind);
     assertNumberRange(raw.y, 'level.y', -64, 320);
@@ -60,11 +60,11 @@ export function validateJourneyGoal(kind: any, raw: any) {
   return out;
 }
 
-function assertDistinctIntPositions(list: any, name: any, max = 32) {
+function assertDistinctIntPositions(list: unknown, name: string, max = 32) {
   if (!Array.isArray(list) || list.length < 1 || list.length > max) {
     bad(`Param "${name}" must contain 1..${max} positions.`);
   }
-  const seen = new Set();
+  const seen = new Set<string>();
   const out = [];
   for (const raw of list) {
     const p = assertIntPos(raw, name);
@@ -76,7 +76,35 @@ function assertDistinctIntPositions(list: any, name: any, max = 32) {
   return out;
 }
 
-function defCap({ name, kind, signature, summary, params, returns, validate }: Record<string, any>) {
+export interface CapabilityParamSpec {
+  name: string;
+  type: string;
+  required: boolean;
+  default?: unknown;
+  description: string;
+}
+
+export interface CapabilityDefinition {
+  id: string;
+  namespace: string;
+  method: string;
+  kind: 'read' | 'write';
+  signature: string;
+  summary: string;
+  params: CapabilityParamSpec[];
+  returns: string;
+  validate: (opts?: any) => Record<string, any>;
+}
+
+function defCap({ name, kind, signature, summary, params, returns, validate }: {
+  name: string;
+  kind: 'read' | 'write';
+  signature: string;
+  summary: string;
+  params: CapabilityParamSpec[];
+  returns: string;
+  validate: (opts?: any) => Record<string, any>;
+}): CapabilityDefinition {
   return {
     id: `mc.${name}`,
     namespace: name,
@@ -405,7 +433,7 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
         assertIntRange(opts.entityId, 'entityId', 1, 2147483647);
         out.entityId = opts.entityId;
       }
-      if (Object.hasOwn(JOURNEY_GOAL_TYPES, targets[0])) out[targets[0]] = validateJourneyGoal(targets[0], opts[targets[0]]);
+      if (Object.hasOwn(JOURNEY_GOAL_TYPES, targets[0])) out[targets[0]] = validateJourneyGoal(targets[0] as 'surface' | 'level' | 'overland', opts[targets[0]]);
       return out;
     },
   }),
@@ -808,11 +836,11 @@ export const CAPABILITY_MAP = Object.freeze(
   Object.fromEntries(SCRIPT_CAPABILITIES.map((cap) => [cap.id, cap]))
 );
 
-export function getCapability(id: any) {
+export function getCapability(id: unknown): CapabilityDefinition | null {
   return typeof id === 'string' && Object.hasOwn(CAPABILITY_MAP, id) ? CAPABILITY_MAP[id] : null;
 }
 
-export function validateCapabilityArgs(id: any, rawArgs: any) {
+export function validateCapabilityArgs(id: unknown, rawArgs: unknown): Record<string, any> {
   const cap = getCapability(id);
   if (!cap) {
     throw new ContractError(ERROR_CODES.API_UNKNOWN, `Unknown capability "${id}".`, {

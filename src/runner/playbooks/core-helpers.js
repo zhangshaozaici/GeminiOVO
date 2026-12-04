@@ -7,7 +7,7 @@ const canonVal = (v) => {
   if (typeof v === 'bigint') return `${v}n`;
   if (typeof v !== 'object') return v;
   if (Array.isArray(v)) return v.map(canonVal);
-  if (ArrayBuffer.isView(v)) return [...v];
+  if (ArrayBuffer.isView(v)) return v instanceof DataView ? Array.from(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)) : Array.from(/** @type {any} */ (v));
   if (v.type === 'compound' && v.value && typeof v.value === 'object') {
     const x = canonVal(v.value);
     return x && Object.keys(x).length ? x : undefined;
@@ -415,6 +415,7 @@ export function createCoreHelpers(mc, state = {}) {
     return out;
   };
   const buildReceipt = (fields = {}) => {
+    /** @type {Record<string, any>} */
     const receipt = { status: fields.status ?? 'ok', playbook: fields.playbook ?? state.playbook ?? 'unknown' };
     for (const k of RECEIPT_FIELDS) if (fields[k] !== undefined) receipt[k] = fields[k];
     if (JSON.stringify(receipt).length <= 400) return receipt;

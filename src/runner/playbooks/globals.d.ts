@@ -19,19 +19,29 @@ declare global {
     say(opts: Record<string, any>): Promise<any>;
   }
 
-  const mc: PlaybookMcApi;
-  const lib: Record<string, any>;
-  const ctx: Record<string, any>;
-  const params: Record<string, any>;
-  const __ITEM_CATALOG: Record<string, any>;
-  const __SURVIVAL_CATALOGS: Record<string, any>;
-  const __BLOCK_CLASSES: Record<string, any>;
-  const __PROTOCOL: Record<string, any>;
-  const __CORE_HELPERS: Record<string, any>;
-  const __BOX_HELPERS: Record<string, any>;
-  const __MINING_HELPERS: Record<string, any>;
-  const __CONTAINER_HELPERS: Record<string, any>;
-  const __CRAFT_HELPERS: Record<string, any>;
+  interface PlaybookLibApi {
+    readonly VERSION: number;
+    readonly overridesApplied: readonly string[];
+    readonly helpers: Record<string, any>;
+    tactical(): { epoch: number; dimension: string; rev: number; [key: string]: any } | null;
+    list(): readonly string[];
+    meta(id: string): Record<string, any> | null;
+    run(id: string, params?: Record<string, any>, opts?: Record<string, any>): Promise<any>;
+  }
+
+  var mc: PlaybookMcApi;
+  var lib: PlaybookLibApi;
+  var ctx: Record<string, any>;
+  var params: Record<string, any>;
+  var __ITEM_CATALOG: Record<string, any>;
+  var __SURVIVAL_CATALOGS: Record<string, any>;
+  var __BLOCK_CLASSES: Record<string, any>;
+  var __PROTOCOL: Record<string, any>;
+  var __CORE_HELPERS: Record<string, any>;
+  var __BOX_HELPERS: Record<string, any>;
+  var __MINING_HELPERS: Record<string, any>;
+  var __CONTAINER_HELPERS: Record<string, any>;
+  var __CRAFT_HELPERS: Record<string, any>;
   function __GET_TACTICAL(): { epoch: number; dimension: string; rev: number; [key: string]: any } | null;
 }
 

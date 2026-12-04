@@ -213,7 +213,7 @@ function propsMatch(wantProps, liveProps) {
   return true;
 }
 
-export async function run(params = {}, ctx = {}) {
+export async function run(params = {}, /** @type {any} */ ctx = {}) {
   const { mc, helpers, budget } = ctx;
   const fail = (opts = {}) => helpers.failReceipt({ playbook: 'place', ...opts });
   const mode = params.mode ?? (params.ignite ? 'ignite' : 'build');

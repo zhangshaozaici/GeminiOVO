@@ -67,7 +67,7 @@ export class ContractError extends Error {
 
 export function normalizeError(err: unknown, fallbackCode: string = ERROR_CODES.INTERNAL_ERROR): NormalizedError {
   if (err instanceof ContractError) return err.toJSON();
-  const obj = err as Record<string, any> | null | undefined;
+  const obj = err as Record<string, unknown> | null | undefined;
   if (obj && typeof obj === 'object' && typeof obj.code === 'string' && typeof obj.message === 'string') {
     const out: NormalizedError = {
       code: obj.code,

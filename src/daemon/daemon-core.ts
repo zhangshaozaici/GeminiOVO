@@ -24,6 +24,7 @@ import { AUTONOMY_TIERS, StopLatch } from '../body/autonomy-stack.js';
 import { ScriptRunner } from '../runner/index.js';
 import { ActionArbiter, REVOKE_REASONS } from './action-arbiter.js';
 import { EventLog, isAttentionEvent } from './event-log.js';
+import { FlightRecorder } from './flight-recorder.js';
 import { MetricsTracker, estimateTokens } from './metrics-tracker.js';
 import { MissionSupervisor } from './mission-supervisor.js';
 import { MemoryStore } from './memory-store.js';
@@ -73,6 +74,8 @@ export interface DaemonCoreOptions {
   cleanupMs?: number;
   metricsPath?: string | null;
   metrics?: MetricsTracker;
+  tracePath?: string | null;
+  trace?: FlightRecorder;
   desktopCompact?: boolean;
   ownerAck?: boolean;
   ownerAckCooldownMs?: number;
@@ -124,6 +127,7 @@ export class DaemonCore implements DaemonHost {
   reconnectConfig: { maxAttempts: number; baseDelayMs: number; maxDelayMs: number } | null;
   syncWaitMs: number;
   metrics: MetricsTracker;
+  trace: FlightRecorder;
   recordPhase: (phase: string, ms: unknown) => void;
   recordBodyState: (state: string) => void;
   handoverSince: number | null;
@@ -175,7 +179,7 @@ export class DaemonCore implements DaemonHost {
   constructor({ body=new MineflayerAdapter(),runner=new ScriptRunner(), commandPolicy=new CommandPolicy(),
     owners=new OwnerRegistry(),profiles=['local'],profileMeta=null,resolveProfileServices=null,reconnect=false,
     syncWaitMs=LIMITS.RUN_SCRIPT_SYNC_WAIT_MS,reflexAdmissionWaitMs=REFLEX_FAST_SETTLE_MS,bodyReservationMs=BODY_RESERVATION_MS,
-    eventLog=new EventLog(),cleanupMs, metricsPath=null, metrics,
+    eventLog=new EventLog(),cleanupMs, metricsPath=null, metrics, tracePath=null, trace,
     desktopCompact=false, ownerAck=true, ownerAckCooldownMs=DEFAULT_OWNER_ACK_COOLDOWN_MS,
     ambientChat=true, ambientCooldownMs, ownerAwayThresholdMs,
     playbookOverrideDir, overrideDir,
@@ -203,6 +207,7 @@ export class DaemonCore implements DaemonHost {
     this.reconnectConfig=normalizeReconnectConfig(reconnect);
     this.syncWaitMs=Math.min(syncWaitMs,LIMITS.RUN_SCRIPT_SYNC_WAIT_MS);
     this.metrics=metrics ?? new MetricsTracker({ metricsPath });
+    this.trace=trace ?? new FlightRecorder({ tracePath, getEpoch:()=>this.epoch });
     this.recordPhase=(phase,ms)=>this.metrics.recordPhaseTiming(phase,ms);
     this.recordBodyState=state=>this.metrics.recordBodyState(state);
     this.handoverSince=null;
@@ -318,6 +323,10 @@ export class DaemonCore implements DaemonHost {
         const social=this.state===C.READY
           ? this.ownerChat.handleSocialChat(msg,{ role,memoryStore:this.memoryStore,worldKey:this._activeWorldKey() })
           : null;
+        this.trace.record({
+          cat:'chat', event:'inbound', ok:true,
+          detail:{ role, speaker:msg.name, decision:social?.decision ?? null },
+        });
         this.events.append('chat',{
           name:msg.name,
           text,
@@ -330,6 +339,12 @@ export class DaemonCore implements DaemonHost {
         return;
       }
       const order=classifyOwnerOrder(text);
+      this.trace.record({
+        cat:'chat', event:order ? `owner_${order}` : 'owner_chat',
+        level:order==='stop' ? 'warn' : 'info',
+        ok:true,
+        detail:{ speaker:msg.name, len:text.length },
+      });
       if (order==='stop') {
         const event=this.events.append('query',{ name:msg.name,text,local_acked:false,owner_intent:order });
         this._executeLocalOwnerHalt(event,msg);
@@ -394,10 +409,19 @@ export class DaemonCore implements DaemonHost {
       if (epoch!==this.epoch || this.state===C.OFFLINE || this.disconnecting) return;
       if (type==='readiness') { this.onReadiness(e); return; }
       if (['end','error','kicked'].includes(type)) {
+        this.trace.record({
+          cat:'conn', event:type, level:type==='error' ? 'error' : 'warn', ok:false,
+          reason:typeof e.reason==='string' ? e.reason : type, urgent:true,
+        });
         if (this._canTransientReconnect(type,e)) { this._scheduleTransientReconnect(); return; }
         this.disconnect().catch(()=>{}); return;
       }
       if (['death','respawn','dimension'].includes(type)) {
+        this.trace.record({
+          cat:'conn', event:type, level:type==='death' ? 'error' : 'info',
+          ok:type!=='death', urgent:type==='death',
+          detail:e.dimension ? { dimension:e.dimension } : null,
+        });
         this.stopLatch.onLifecycle(type);
         this._clearJobQueue(type);
         this._clearWorkAndReturnIntent(type);
@@ -870,6 +894,7 @@ export class DaemonCore implements DaemonHost {
             throw new ContractError(E.BODY_DIRTY,'Body quarantined; disconnect and establish a fresh connection.');
           }
           this.setPhase(C.READY);
+          this.trace.record({ cat:'conn', event:'connect', ok:true, detail:{ profile, fromReconnect } });
           return this.status();
         }
       }
@@ -883,6 +908,8 @@ export class DaemonCore implements DaemonHost {
       }
       return this.status();
     }).catch(async err=>{
+      const norm=normalizeError(err);
+      this.trace.record({ cat:'conn', event:'connect', level:'error', ok:false, reason:norm.code, detail:{ profile, message:norm.message }, urgent:true });
       if (!this.disconnecting && this.state!==C.OFFLINE) {
         this.setPhase(C.OFFLINE); await Promise.resolve().then(()=>this.body.disconnect()).catch(()=>{});
       }
@@ -904,6 +931,7 @@ export class DaemonCore implements DaemonHost {
     this._clearWorkAndReturnIntent('disconnect');
     this._clearAllAnchors();
     this.bumpEpoch(); this.setPhase(C.OFFLINE);
+    this.trace.record({ cat:'conn', event:'disconnect', ok:true, detail:{ preserveReconnect }, urgent:true });
     const cleanup=this.active
       ? Promise.all([this.cancel(this.active,{ reason:REVOKE_REASONS.STOPPED }),this.arbiter.waitUntilClear()])
       : Promise.all([
@@ -1069,16 +1097,35 @@ export class DaemonCore implements DaemonHost {
       throw err;
     } finally {
       const resText=JSON.stringify(reply??{});
+      const durationMs=Date.now()-startedAt;
       this.metrics.recordToolCall({
         name,
         requestChars:reqText.length,
         responseChars:resText.length,
         requestTokens:estimateTokens(reqText),
         responseTokens:estimateTokens(resText),
-        durationMs:Date.now()-startedAt,
+        durationMs,
         errorCode,
         countScriptError:callMeta.countScriptError,
       });
+      const quietKeepalive=name==='get_events' && !errorCode && Array.isArray(reply?.events) && reply.events.length===0;
+      if (!quietKeepalive) {
+        this.trace.record({
+          cat:'mcp',
+          event:name,
+          level:errorCode ? 'error' : 'info',
+          job_id:typeof reply?.job_id==='string' ? reply.job_id : (typeof args?.job_id==='string' ? args.job_id : null),
+          plan_id:typeof reply?.plan_id==='string' ? reply.plan_id : (typeof args?.plan_id==='string' ? args.plan_id : null),
+          ms:durationMs,
+          ok:!errorCode,
+          reason:errorCode,
+          detail:{
+            ...(typeof args?.playbook==='string' ? { playbook:args.playbook } : {}),
+            ...(typeof args?.action==='string' ? { action:args.action } : {}),
+            ...(Array.isArray(reply?.events) ? { events:reply.events.length } : {}),
+          },
+        });
+      }
       this.metrics.scheduleFlush(()=>this.metricsSnapshot({ includeDiagnosis:false }));
     }
   }
@@ -1560,6 +1607,7 @@ export class DaemonCore implements DaemonHost {
     await this.runner?.close?.();
     await this.memoryStore?.flush?.();
     await this.metrics.flushNow(()=>this.metricsSnapshot({ includeDiagnosis:false }));
+    await this.trace.close();
     this._unbindBody();
   }
 }

@@ -3,6 +3,7 @@ export * from './event-log.js';
 export * from './runtime-state-tracker.js';
 export * from './metrics-tracker.js';
 export * from './metrics-report.js';
+export * from './flight-recorder.js';
 export * from './daemon-core.js';
 export * from './http-server.js';
 export * from './profile-store.js';
