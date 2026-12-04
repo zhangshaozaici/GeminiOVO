@@ -239,37 +239,55 @@ test('B3 tiered trust (owner/friend/stranger), 8-entry deduped social buffer, an
   assert.equal(sGroup.decision, 'observe_only');
   assert.equal(sGroup.sent, false);
 
-  // Friend asks for 4 iron ingots -> commitment recorded in MemoryStore
+  // Friend asks for 4 iron ingots -> reported to brain only (non-owner chat must not write MemoryStore directly)
   now += 25_000;
   const sFriend = chat.handleSocialChat({ name: 'Alice', text: '帮我带点 4 个铁锭' }, { role: 'friend', channel: 'whisper', onlinePlayers: 5 });
-  assert.equal(sFriend.decision, 'commitment_recorded');
-  assert.equal(sFriend.commitment?.item, 'iron_ingot');
-  assert.equal(sFriend.commitment?.count, 4);
+  assert.equal(sFriend.decision, 'commitment_requested');
+  assert.equal(sFriend.commitment, null);
+  assert.equal(sFriend.commitmentRequest?.item, 'iron_ingot');
+  assert.equal(sFriend.commitmentRequest?.count, 4);
+  assert.equal(memoryStore.listCommitments('coop', { status: 'open' }).length, 0);
+
+  // Brain explicitly records commitment via MemoryStore
+  memoryStore.addCommitment('coop', { player: 'Alice', role: 'friend', kind: 'deliver', item: 'iron_ingot', count: 4 });
   assert.equal(memoryStore.listCommitments('coop', { status: 'open' }).length, 1);
 
-  // Unrelated inventory change (only 1 iron spent) does NOT fulfill the 4-iron commitment
-  now += 25_000;
-  invSeq++;
-  ironCount = 7;
-  chat.handleInventory();
-  assert.equal(memoryStore.listCommitments('coop', { status: 'open' }).length, 1);
-
-  // Dropping/delivering 4 iron ingots (net inventory decrease >= 4) fulfills commitment with real evidence!
+  // Unrelated inventory decrease alone does NOT fulfill the commitment
   now += 25_000;
   invSeq++;
   ironCount = 3;
   chat.handleInventory();
+  assert.equal(memoryStore.listCommitments('coop', { status: 'open' }).length, 1);
+
+  // Confirmed drop receipt targeting Alice fulfills the commitment with real evidence
+  now += 25_000;
+  const fulfilledDrop = chat.verifyCommitmentsFromDropReceipt({
+    toPlayer: 'Alice',
+    item: 'iron_ingot',
+    count: 4,
+    status: 'ok',
+    effects: 'confirmed',
+  }, now);
+  assert.equal(fulfilledDrop.length, 1);
   assert.equal(memoryStore.listCommitments('coop', { status: 'open' }).length, 0);
   const doneList = memoryStore.listCommitments('coop', { status: 'fulfilled' });
   assert.equal(doneList.length, 1);
   assert.deepEqual(doneList[0].evidence?.inventory_delta, { iron_ingot: -4 });
 
-  // Container net increase also fulfills a pending commitment
+  // Confirmed container write into the designated target chest fulfills Bob's commitment (passive snapshots do not)
   now += 25_000;
-  memoryStore.addCommitment('coop', { player: 'Bob', role: 'friend', kind: 'deliver', item: 'coal', count: 6 });
+  memoryStore.addCommitment('coop', { player: 'Bob', role: 'friend', kind: 'deliver', item: 'coal', count: 6, targetPos: { x: 1, y: 64, z: 1 } });
   chat.verifyCommitmentsFromContainerSnapshot({ containerKey: 'overworld|1,64,1', items: [{ name: 'coal', count: 2 }] }, now);
   assert.equal(memoryStore.listCommitments('coop', { status: 'open' }).length, 1);
-  const fulfilledBox = chat.verifyCommitmentsFromContainerSnapshot({ containerKey: 'overworld|1,64,1', items: [{ name: 'coal', count: 8 }] }, now + 1000);
+  const passiveBox = chat.verifyCommitmentsFromContainerSnapshot({ containerKey: 'overworld|1,64,1', items: [{ name: 'coal', count: 8 }] }, now + 500);
+  assert.equal(passiveBox.length, 0);
+  assert.equal(memoryStore.listCommitments('coop', { status: 'open' }).length, 1);
+  const fulfilledBox = chat.verifyCommitmentsFromContainerReceipt({
+    containerKey: 'overworld|1,64,1',
+    pos: { x: 1, y: 64, z: 1 },
+    deltaByItem: { coal: 6 },
+    confirmedWrite: true,
+  }, now + 1000);
   assert.equal(fulfilledBox.length, 1);
   assert.deepEqual(fulfilledBox[0].evidence?.container_delta, { coal: 6 });
 

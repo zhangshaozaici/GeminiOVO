@@ -196,8 +196,15 @@ export const jobQueueManagerMethods = {
     } catch {
       waitingForBody=true;
     }
+    let acquiredLease: any = null;
     const launch=()=>{
+      if (job.stopping || job.yieldRequested || job.receipt) {
+        const code=job.revokeReason===REVOKE_REASONS.STALE ? E.EPOCH_STALE : E.INTERRUPTED;
+        throw new ContractError(code,job.yieldRequested ? 'Queued job yielded before launch.' : 'Queued job stopped before launch.');
+      }
       const lease=this.arbiter.acquire(job.id,this.epoch,AUTONOMY_TIERS.COGNITIVE_TASK);
+      acquiredLease=lease;
+      job.lease=lease;
       delete job.reservation;
       const admissionElapsed=performance.now()-admissionStarted;
       const done=this._runJob(job,invocation,lease,scriptSourceChars,null);
@@ -222,19 +229,60 @@ export const jobQueueManagerMethods = {
           this._wakeAdmissionWaiters();
           return Promise.resolve().then(()=>this._runReservedJob(job,launch,invocation.mode,scriptSourceChars,admissionStarted));
         })()
-      : launch();
+      : new Promise((resolve)=>resolve(launch()));
     runPromise.then(
       (receipt: any)=>doneDeferred.resolve(receipt),
-      (err: any)=>doneDeferred.reject(err),
+      async (err: any)=>{
+        delete job.reservation;
+        const leaseToRelease=job.lease ?? acquiredLease;
+        if (leaseToRelease && this.arbiter.lease===leaseToRelease) {
+          await this.arbiter.revoke(leaseToRelease,{
+            preserveOverlay:Boolean(job.preserveOverlay),
+            reason:job.revokeReason ?? REVOKE_REASONS.STOPPED,
+          }).catch(()=>{});
+        }
+        if (job.receipt) {
+          if (this.active===job) this.active=null;
+          doneDeferred.resolve(job.receipt);
+          return;
+        }
+        const yielded=job.yieldRequested && !job.stopping;
+        const stopped=yielded || job.stopping || [E.INTERRUPTED,E.EPOCH_STALE,E.NOT_CONNECTED].includes(err?.code);
+        const result: Record<string, any>={
+          state:stopped ? J.STOPPED : J.ERROR,
+          effects:FX.CONFIRMED,
+          dispatch:'notSent',
+          elapsed_ms:Math.max(0,Date.now()-job.startedAt),
+          api_calls:0,
+          ...(yielded ? { reason:'owner_query_yield' } : { error:normalizeError(err) }),
+        };
+        if (plan) {
+          plan.state=job.planCancelled ? P.CANCELLED : yielded ? P.OWNER_HOLD : P.NEEDS_ATTENTION;
+          plan.blocker=job.planCancelled ? null : {
+            step_id:plan.current,
+            plan_rev:plan.rev,
+            ...(yielded && { query_seq:job.yieldQuerySeq }),
+            reason:result.reason ?? result.error.code,
+            requires_revision:false,
+          };
+        }
+        this.metrics.recordJob({
+          jobId:job.id, effects:result.effects, state:result.state, sourceMode:invocation.mode, scriptSourceChars,
+          synced:job.synced, elapsedMs:result.elapsed_ms, apiCalls:0, hadInput:false, issue:result.error?.code,
+          countError:result.state===J.ERROR && !job.callErrored,
+        });
+        const receipt=this._publishJobReceipt(job,result);
+        doneDeferred.resolve(receipt);
+      },
     );
   },
 
-  _drainQueue(this: any) {
+  _drainQueue(this: any, clientAckSeq = 0) {
     if (this._drainingQueue || this.active || this.queuePaused || !this.jobQueue.length ||
         this._closed || this.disconnecting || this.state!==C.READY || this.stopLatch.halted || this.arbiter.dirty) {
       return;
     }
-    if (this._hasPendingOwnerDirective()) {
+    if (this._hasPendingOwnerDirective(clientAckSeq)) {
       this._pauseQueue('owner_query_yield');
       return;
     }
@@ -265,7 +313,7 @@ export const jobQueueManagerMethods = {
     this.queuePaused=false;
     this.queuePauseReason=null;
     if (!this.active && this.jobQueue.length>0) {
-      this._drainQueue();
+      this._drainQueue(clientAckSeq);
     }
     const turn=this.projectManager.updateTurnState({
       worldKey:this._activeWorldKey(),
@@ -646,6 +694,25 @@ export const jobQueueManagerMethods = {
             if (droppedCount>0) this.metrics.recordDiscard({ count:droppedCount, stacks:1 });
             const droppedIds=Array.isArray(res.entityIds) ? res.entityIds : (res.entityId!=null ? [res.entityId] : []);
             this._rememberDiscardedDrops(droppedIds,res.item,droppedCount || 1);
+            if (res.status==='ok' && res.effects===FX.CONFIRMED && typeof args?.toPlayer==='string' && args.toPlayer.trim()) {
+              this.ownerChat?.verifyCommitmentsFromDropReceipt?.({
+                toPlayer:args.toPlayer,
+                item:res.item,
+                count:droppedCount,
+                status:res.status,
+                effects:res.effects,
+              });
+            }
+          } else if (cap==='mc.window' && res && typeof res==='object' && res.status==='ok' && res.effects===FX.CONFIRMED) {
+            if ((res.containerKey || res.containerPos) && (res.deltaByItem || res.containerDelta)) {
+              this.ownerChat?.verifyCommitmentsFromContainerReceipt?.({
+                containerKey:res.containerKey,
+                pos:res.containerPos,
+                dimension:res.dimension ?? this._safeBodyDimension() ?? 'overworld',
+                deltaByItem:res.deltaByItem ?? res.containerDelta,
+                confirmedWrite:true,
+              });
+            }
           } else if (cap==='mc.attack' && combatTrack) {
             this._finalizeCombatTrack(combatTrack,res,{ checkHand:false });
           }
@@ -908,8 +975,9 @@ export const jobQueueManagerMethods = {
         job.reservation.controller.abort(new ContractError(code,'Body reservation canceled before dispatch.'));
         if (!preserveOverlay && this.arbiter.lease) this.arbiter.revoke(this.arbiter.lease,{ reason }).catch(()=>{});
       } else {
-        this.arbiter.revoke(job.lease,{ preserveOverlay:job.preserveOverlay, reason }).catch(()=>{});
-        job.handle.stop();
+        if (job.lease) this.arbiter.revoke(job.lease,{ preserveOverlay:job.preserveOverlay, reason }).catch(()=>{});
+        else if (!preserveOverlay && this.arbiter.lease) this.arbiter.revoke(this.arbiter.lease,{ reason }).catch(()=>{});
+        job.handle?.stop?.();
       }
     } else if (!preserveOverlay && this.arbiter.lease && this.arbiter.lease!==job.lease) {
       this.arbiter.revoke(this.arbiter.lease,{ reason }).catch(()=>{});
@@ -926,7 +994,9 @@ export const jobQueueManagerMethods = {
       return;
     }
     // Soft-yield NEVER engages persistent StopLatch.
-    this.arbiter.requestSoftYield(job.lease,{ reason:'owner_query_yield', querySeq:job.yieldQuerySeq });
+    if (job.lease) {
+      this.arbiter.requestSoftYield(job.lease,{ reason:'owner_query_yield', querySeq:job.yieldQuerySeq });
+    }
     const handle=job.plan ? job.stepHandle : job.handle;
     if (typeof handle?.softYield==='function') {
       handle.softYield({ reason:'owner_query_yield', querySeq:job.yieldQuerySeq });

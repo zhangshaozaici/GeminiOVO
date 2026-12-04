@@ -323,6 +323,7 @@ export class DaemonCore {
           role,
           ...(msg.whisper && { channel:'whisper' }),
           ...(social?.decision && { social_decision:social.decision }),
+          ...(social?.commitmentRequest && { commitment_request:social.commitmentRequest }),
         },{ noise:true,foldKey:JSON.stringify(['chat',msg.name,msg.text]) });
         this._checkProjectWait({ name:msg.name,text });
         return;
@@ -697,7 +698,14 @@ export class DaemonCore {
   }
   setPhase(state: string) {
     this.state=state;
-    this._bodyReadiness=state===C.READY ? 'ready/available' : null;
+    if (state===C.READY) {
+      const liveReadiness=this.body?.readinessState?.();
+      this._bodyReadiness=(liveReadiness==='ready/recovering' || liveReadiness==='recovering')
+        ? 'ready/recovering'
+        : 'ready/available';
+    } else {
+      this._bodyReadiness=null;
+    }
     this._bodyReadinessReason=null;
     this.events.append('connection',{ state,connectionEpoch:this.epoch });
     if (state===C.READY) {
@@ -1306,6 +1314,7 @@ export class DaemonCore {
       const now=Date.now();
       if (targeted) {
         const stopping={ state:'stopping',job_id:job.id,...(job.plan && { plan_id:job.plan.id,plan_rev:job.plan.rev }) };
+        job.explicitStop=true;
         if (job.plan) {
           this._cancelPlan(job.plan);
           if (job.stopping) return stopping;

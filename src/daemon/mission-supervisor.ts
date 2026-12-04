@@ -87,7 +87,6 @@ export class MissionSupervisor {
   _localStalls: Map<string, any>;
   _failedClusters: Map<string, number>;
   _failedClusterEpoch: any;
-  body?: any;
 
   constructor({
     getRunner,
@@ -724,7 +723,7 @@ export class MissionSupervisor {
         return segRes;
       };
 
-      const mergeSegmentOutput = (segment: any, segRes: any, { hostVerifiedProgress = false }: { hostVerifiedProgress?: boolean } = {}) => {
+      const mergeSegmentOutput = (segment: any, segRes: any, { hostVerifiedProgress = false, postSnap = null }: { hostVerifiedProgress?: boolean; postSnap?: any } = {}) => {
         aggApiCalls += segRes.api_calls ?? 0;
         aggEffects = mergeEffects(aggEffects, segRes.effects);
 
@@ -832,7 +831,8 @@ export class MissionSupervisor {
             const sanitized = sanitizeBookState(incomingBookState, primaryCheckpoint.bookState);
             if (sanitized) primaryCheckpoint.bookState = sanitized;
             if (primaryCheckpoint.objective.playbook === 'gather' && Array.isArray(sanitized?.failedClusters) && sanitized.failedClusters.length) {
-              const dim = this.body?.snapshot?.()?.dimension ?? this.body?.worldDimension ?? 'overworld';
+              const liveBody = this.getBody?.();
+              const dim = postSnap?.dimension ?? liveBody?.snapshot?.()?.dimension ?? liveBody?.dimension?.() ?? liveBody?.worldDimension ?? 'overworld';
               this._recordFailedClusters(dim, sanitized.failedClusters);
             }
           }
@@ -1073,7 +1073,7 @@ export class MissionSupervisor {
         const segRes = await runOneSegment(segment, { onDispatchOutcome });
         for (let pause; !stopping && !softYielded && (pause = waitForResume?.());) await pause;
         const postSnap = this._safeSnapshots().snapshot;
-        const postWorldRev = safeWorldRev(this.body, postSnap);
+        const postWorldRev = safeWorldRev(this.getBody?.(), postSnap);
         const hostPoseMoved = Boolean(
           isValidPoint(preSnap?.pos) &&
           isValidPoint(postSnap?.pos) &&
@@ -1119,7 +1119,7 @@ export class MissionSupervisor {
               refreshStock();
           } catch (err) { scopeError = err; }
         }
-        const segStats = mergeSegmentOutput(segment, segRes, { hostVerifiedProgress: segHostVerified });
+        const segStats = mergeSegmentOutput(segment, segRes, { hostVerifiedProgress: segHostVerified, postSnap });
 
         // Rule 1: Stop / soft-yield / epoch / disconnect / wall-clock
         if (stopping || softYielded) {

@@ -35,11 +35,13 @@ export class EventLog {
   appended: number;
   folded: number;
   queryListeners: Set<() => void>;
+  _maxAttentionCursor: number;
 
   constructor({ capacity = LIMITS.EVENT_LOG_CAPACITY, foldMs = 1500, clock = Date.now }: { capacity?: number; foldMs?: number; clock?: () => number } = {}) {
     this.capacity=capacity; this.foldMs=foldMs; this.clock=clock; this.seq=0;
     this.evictedRanges=[]; this.attentionEvictedRanges=[]; this.rows=[]; this.waiters=new Map(); this.dropped=0; this.appended=0; this.folded=0;
     this.queryListeners=new Set();
+    this._maxAttentionCursor=0;
   }
   append(type: string, data: Record<string, any> = {}, { noise = false, foldKey, attentionOnly = false }: { noise?: boolean; foldKey?: string; attentionOnly?: boolean } = {}): Record<string, any> {
     if (['query','death','job_finished'].includes(type)) foldKey=undefined;
@@ -80,15 +82,32 @@ export class EventLog {
     return true;
   }
   clearQueryLocalAcked(seq: number): boolean {
-    const row=this.rows.find(r=>r.event.type==='query' && r.event.seq===seq);
-    if (!row) return false;
+    const idx=this.rows.findIndex(r=>r.event.type==='query' && r.event.seq===seq);
+    if (idx<0) return false;
+    const row=this.rows[idx];
     row.event.local_acked=false;
     row.event.local_answered=false;
     delete row.event.local_answer_pending;
     delete row.event.local_ack_text;
+    if (seq<=this._maxAttentionCursor) {
+      this.rows.splice(idx,1);
+      const nextSeq=++this.seq;
+      row.event.seq=nextSeq;
+      row.event.event_id='e'+nextSeq;
+      this.rows.push(row);
+    }
     for (const wake of this.waiters.keys()) wake();
     for (const wake of this.queryListeners) wake();
     return true;
+  }
+  clearPendingLocalAnswers(): number {
+    const pendingSeqs=this.rows
+      .filter(r=>r.event.type==='query' && r.event.local_answer_pending===true)
+      .map(r=>r.event.seq);
+    for (const seq of pendingSeqs) {
+      this.clearQueryLocalAcked(seq);
+    }
+    return pendingSeqs.length;
   }
   isQueryLocalAcked(seq: number): boolean {
     return Boolean(this.rows.find(r=>r.event.type==='query' && r.event.seq===seq)?.event?.local_acked);
@@ -108,15 +127,32 @@ export class EventLog {
   }
   read(after = 0, limit = 50, { attentionFilter }: { attentionFilter?: (event: Record<string, any>) => boolean } = {}): EventLogPage {
     const rows=this.rows.filter(r=>attentionFilter ? attentionFilter(r.event) : !r.attentionOnly);
+    const earliestPendingSeq=attentionFilter
+      ? this.rows.reduce<number | undefined>((min,r)=>{
+          if (r.event.local_answer_pending!==true) return min;
+          if (after<=this.seq && r.event.seq<=after) return min;
+          return min===undefined || r.event.seq<min ? r.event.seq : min;
+        },undefined)
+      : undefined;
     if (after>this.seq) {
       const events=rows.slice(0,limit).map(r=>structuredClone(r.event));
-      const next_cursor=rows.length>limit && events.length>0 ? events.at(-1)!.seq : this.seq;
+      let next_cursor=rows.length>limit && events.length>0 ? events.at(-1)!.seq : this.seq;
+      const lastReturnedSeq=events.length>0 ? events.at(-1)!.seq : 0;
+      if (earliestPendingSeq!==undefined && lastReturnedSeq<earliestPendingSeq) {
+        next_cursor=Math.max(0,Math.min(next_cursor,earliestPendingSeq-1));
+      }
+      if (attentionFilter && next_cursor>this._maxAttentionCursor) this._maxAttentionCursor=next_cursor;
       return { events,next_cursor,gap:true,dropped:this.dropped };
     }
     const available=rows.filter(r=>r.event.seq>after);
     const events=available.slice(0,limit).map(r=>structuredClone(r.event));
     // Include internal holes caused by priority eviction, not just a missing prefix.
-    const cursor=available.length>limit && events.length>0 ? events.at(-1)!.seq : Math.max(after,this.seq);
+    let cursor=available.length>limit && events.length>0 ? events.at(-1)!.seq : Math.max(after,this.seq);
+    const lastReturnedSeq=events.length>0 ? events.at(-1)!.seq : 0;
+    if (earliestPendingSeq!==undefined && lastReturnedSeq<earliestPendingSeq) {
+      cursor=Math.max(after,Math.min(cursor,earliestPendingSeq-1));
+    }
+    if (attentionFilter && cursor>this._maxAttentionCursor) this._maxAttentionCursor=cursor;
     const ranges=attentionFilter ? this.attentionEvictedRanges : this.evictedRanges;
     const gap=ranges.some(([lo,hi])=>hi>after && lo<=cursor);
     return { events,next_cursor:cursor,gap,dropped:this.dropped };

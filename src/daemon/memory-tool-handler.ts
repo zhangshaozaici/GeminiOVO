@@ -36,13 +36,7 @@ export const memoryToolHandlerMethods = {
     Promise.resolve(this.memoryStore.loadWorld(worldKey))
       .then(() => {
         if (this._closed) return;
-        const synced = this.memoryStore.syncContainerSnapshot(snapshotArgs);
-        if (synced && !synced.stale) {
-          this.ownerChat?.verifyCommitmentsFromContainerSnapshot?.({
-            containerKey: synced.key,
-            items: synced.items,
-          });
-        }
+        this.memoryStore.syncContainerSnapshot(snapshotArgs);
       })
       .catch((err: any) => {
         console.error('[memory] container_observed persistence failed:', err?.message ?? err);
@@ -54,7 +48,7 @@ export const memoryToolHandlerMethods = {
     try {
       const records=cm.query({ radius:1e6, includeStale:true });
       for (const rec of Array.isArray(records) ? records : []) {
-        const synced=this.memoryStore.syncContainerSnapshot({
+        this.memoryStore.syncContainerSnapshot({
           worldKey,
           dimension:rec.dimension ?? this._safeBodyDimension() ?? 'overworld',
           pos:rec.canonicalPos,
@@ -65,17 +59,16 @@ export const memoryToolHandlerMethods = {
           updatedAt:rec.updatedAt,
           stale:Boolean(rec.stale),
         });
-        if (synced && !synced.stale) {
-          this.ownerChat.verifyCommitmentsFromContainerSnapshot({ containerKey:synced.key,items:synced.items });
-        }
       }
     } catch (err: any) {
       console.error('[memory] live container sync failed:', err?.message ?? err);
     }
   },
-  _hasPendingOwnerDirective(this: any): boolean {
+  _hasPendingOwnerDirective(this: any, clientAckSeq = 0): boolean {
+    const controllerAck = this.controller ? (this.processedAfter?.get?.(this.controller) ?? 0) : 0;
+    const ackSeq = Math.max(Number.isFinite(clientAckSeq) ? clientAckSeq : 0, controllerAck);
     return this.events.rows.some(({ event }: { event: any })=>{
-      if (event.type!=='query' || this._repliedQuerySeqs.has(event.seq)) return false;
+      if (event.type!=='query' || event.seq<=ackSeq || this._repliedQuerySeqs.has(event.seq)) return false;
       const order=event.owner_intent ?? classifyOwnerOrder(event.text);
       return order==='stop' || (order==='directive' && event.local_answered!==true);
     });
@@ -243,6 +236,8 @@ export const memoryToolHandlerMethods = {
           count:args.count ?? 1,
           note:args.text ?? args.reason ?? '',
           targetPos:args.pos ?? null,
+          dimension:args.dimension ?? (args.pos ? (liveDim ?? 'overworld') : null),
+          containerKey:args.containerKey ?? null,
         });
       }
       if (op==='fulfill') {
