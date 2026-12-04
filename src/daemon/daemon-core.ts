@@ -47,6 +47,7 @@ import { memoryToolHandlerMethods } from './memory-tool-handler.js';
 import { reflexOrchestratorMethods } from './reflex-orchestrator.js';
 import { planRunnerMethods } from './plan-runner.js';
 import { jobQueueManagerMethods } from './job-queue-manager.js';
+import type { DaemonHost } from './daemon-host.js';
 
 const MAX_COMPLETED_JOBS = 200;
 const MAX_REQUESTS = 500;
@@ -95,7 +96,7 @@ export interface DaemonCore
     PlanRunnerMethods,
     JobQueueManagerMethods {}
 
-export class DaemonCore {
+export class DaemonCore implements DaemonHost {
   body: any;
   runner: any;
   commandPolicy: any;

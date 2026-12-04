@@ -57,30 +57,12 @@ const SMELT_INPUT_FOR_OUTPUT = Object.freeze({
   black_glazed_terracotta: 'black_terracotta',
 });
 
-const NON_SMELT_OUTPUT_JUNK = new Set([
-  'dirt', 'coarse_dirt', 'rooted_dirt', 'gravel', 'sand', 'red_sand', 'cobblestone',
-  'cobbled_deepslate', 'netherrack', 'stick', 'oak_log', 'spruce_log', 'birch_log',
+const EXTRA_NON_SMELT_JUNK = new Set([
+  'coarse_dirt', 'rooted_dirt', 'red_sand', 'stick', 'oak_log', 'spruce_log', 'birch_log',
   'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log',
-  'rotten_flesh', 'bone', 'string', 'spider_eye', 'gunpowder', 'wheat_seeds',
+  'bone', 'string', 'spider_eye', 'gunpowder', 'wheat_seeds',
 ]);
-
-const PREFERRED_FUELS = Object.freeze([
-  'coal',
-  'charcoal',
-  'coal_block',
-  'dried_kelp_block',
-  'blaze_rod',
-  'oak_planks',
-  'spruce_planks',
-  'birch_planks',
-  'jungle_planks',
-  'acacia_planks',
-  'dark_oak_planks',
-  'mangrove_planks',
-  'cherry_planks',
-  'bamboo_planks',
-  'stick',
-]);
+const isNonSmeltOutputJunk = (name) => Boolean(globalThis.__SURVIVAL_CATALOGS?.BULK_JUNK_ITEMS?.has(name) || EXTRA_NON_SMELT_JUNK.has(name));
 
 const DO_NOT_AUTO_BURN = new Set([
   'crafting_table', 'chest', 'trapped_chest', 'barrel', 'lectern', 'bookshelf',
@@ -107,7 +89,7 @@ function resolveCharcoalInput(snap) {
 
 function pickBestFuelFromInventory(snap, catalog, excludeItem = null) {
   const inv = snap?.inventory ?? {};
-  for (const f of PREFERRED_FUELS) {
+  for (const f of (catalog?.PREFERRED_FUELS ?? globalThis.__SURVIVAL_CATALOGS.PREFERRED_FUELS)) {
     if (f !== excludeItem && (inv[f] ?? 0) > 0) return f;
   }
   let bestName = null;
@@ -340,7 +322,7 @@ export async function run(params = {}, ctx = {}) {
   const isExpectedOutputItem = (name) => {
     if (typeof name !== 'string' || !name) return false;
     if (expectedOutputItem) return name === expectedOutputItem;
-    if (name === inputItem || NON_SMELT_OUTPUT_JUNK.has(name)) return false;
+    if (name === inputItem || isNonSmeltOutputJunk(name)) return false;
     if (knownSmeltOutputs && typeof knownSmeltOutputs.has === 'function' && knownSmeltOutputs.has(name)) {
       return false;
     }

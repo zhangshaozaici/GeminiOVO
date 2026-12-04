@@ -1,4 +1,5 @@
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
+import type { MineflayerDriverHost } from '../driver-types.js';
 import { notSent } from '../placement-verifier.js';
 import { equipmentSlots, handSlot } from '../inventory/player-slots.js';
 import { verifyItemRef } from '../inventory/item-ref.js';
@@ -15,7 +16,7 @@ import {
 } from '../world/driver-helpers.js';
 
 export const equipExecutorMethods = {
-  async _atomicHandSwap(this: any, bot: any,source: any,op: any,onAccepted?: any) {
+  async _atomicHandSwap(this: MineflayerDriverHost, bot: any,source: any,op: any,onAccepted?: any) {
     const hb=Number.isInteger(bot.quickBarSlot) && bot.quickBarSlot>=0 && bot.quickBarSlot<=8 ? bot.quickBarSlot : 0;
     const sent=dispatchInput(op,()=>bot.clickWindow(source,hb,2));
     if (sent!==false) onAccepted?.();
@@ -30,7 +31,7 @@ export const equipExecutorMethods = {
     }
     return sent;
   },
-  async _unequipHand(this: any, op: any) {
+  async _unequipHand(this: MineflayerDriverHost, op: any) {
     const { bot,guard,wait }=op;
     const prevHandSlot=handSlot(bot);
     const isSlotEmpty=(slot: any)=>this.ledger.item(slot)==null && bot.inventory?.slots?.[slot]==null;
@@ -73,7 +74,7 @@ export const equipExecutorMethods = {
     }
     return false;
   },
-  async equip(this: any, item: any,op: any) {
+  async equip(this: MineflayerDriverHost, item: any,op: any) {
     const { bot,guard,wait }=op;
     guard();
     const targetVariant=itemVariantKey(item);
@@ -93,7 +94,7 @@ export const equipExecutorMethods = {
     }
     const curHand=handSlot(bot);
     const needsClickMove=!(curHand>=36 && curHand<=44 && targetItem.slot>=36 && targetItem.slot<=44);
-    const at=this.session.slotReceipt, {mutationRecord}=op;
+    const at=this.session?.slotReceipt ?? 0, {mutationRecord}=op;
     const verified=()=>{
       const cur=this.ledger.item(handSlot(bot));
       return Boolean(cur && itemVariantKey(cur)===itemVariantKey(targetItem) &&
@@ -119,7 +120,7 @@ export const equipExecutorMethods = {
           op._mutated=true;
         } catch (err) {
           if (mutation && pin.blocked && !pin.sent) mutationRecord?.rejectMutation?.(mutation,'window_stale');
-          else if (mutation && this.session.slotReceipt>at && verified()) mutationRecord?.confirmMutation?.(mutation);
+          else if (mutation && (this.session?.slotReceipt ?? 0)>at && verified()) mutationRecord?.confirmMutation?.(mutation);
           guard();
           if (pin.blocked) throw notSent(error(E.BODY_BUSY,'Inventory window changed before equip click.',undefined));
           throw err;
@@ -141,9 +142,9 @@ export const equipExecutorMethods = {
     // Moving a stack via clicks can be predicted with no changed-slot reply.
     // Reconcile its new slot before taking any debit baseline.
     if (moved && bot._syncWindow) await this.syncPlayerInventory(op,verified,400);
-    if (mutation && this.session.slotReceipt>at && verified()) mutationRecord?.confirmMutation?.(mutation);
+    if (mutation && (this.session?.slotReceipt ?? 0)>at && verified()) mutationRecord?.confirmMutation?.(mutation);
   },
-  async _equipWithinOp(this: any, op: any,{ item,slot,destination,itemRef }: Record<string, any>) {
+  async _equipWithinOp(this: MineflayerDriverHost, op: any,{ item,slot,destination,itemRef }: Record<string, any>) {
     const { bot,guard,signal,wait }=op;
     const ledger=this.ledger;
     const normDest=destination==='offhand' ? 'off-hand' : destination==='chest' ? 'torso' : destination;
@@ -265,13 +266,13 @@ export const equipExecutorMethods = {
     }
     return verified() ? ok : { status:'unknown',item:targetName,destination:dest,equipped:false,effects:FX.UNKNOWN,reason:'unconfirmed_equip' };
   },
-  equipItem(this: any, { item,slot,destination,itemRef }: Record<string, any>,ctx: any) {
+  equipItem(this: MineflayerDriverHost, { item,slot,destination,itemRef }: Record<string, any>,ctx: any) {
     return this.operation(ctx,async (op: any)=>{
       op._trackMutationOnly=true;
       return this._equipWithinOp(op,{ item,slot,destination,itemRef });
     });
   },
-  async executePrepSteps(this: any, op: any,prep: any,{ defaultEntity=null }: Record<string, any>={}) {
+  async executePrepSteps(this: MineflayerDriverHost, op: any,prep: any,{ defaultEntity=null }: Record<string, any>={}) {
     if (!Array.isArray(prep) || !prep.length) return { ok:true,mutated:false,completed:[] };
     const { bot,guard }=op;
     const session=this.session;

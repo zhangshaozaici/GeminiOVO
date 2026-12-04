@@ -9,9 +9,10 @@ import { safeDroppedItem } from '../inventory/player-slots.js';
 import { OFFHAND_SLOT } from '../inventory/capacity.js';
 import { isPlayerEntity } from '../../policy/entity-policy.js';
 import { abortReason, error, switchedHazard, wholeNotSent, xyz } from '../world/driver-helpers.js';
+import type { MineflayerDriverHost } from '../driver-types.js';
 
 export const moveExecutorMethods = {
-  v5Move(this: any, args: Record<string, any>={},ctx: Record<string, any>={}) {
+  v5Move(this: MineflayerDriverHost, args: Record<string, any>={},ctx: Record<string, any>={}) {
     return this.operation(ctx,async (op: any)=>{
       const { bot,guard }=op;
       op._trackMutationOnly=true;
@@ -27,6 +28,7 @@ export const moveExecutorMethods = {
         return {searchMs,execMs:Math.max(0,totalMs-searchMs),totalMs,firstInputMs};
       };
       const s=this.session;
+      if (!s) throw error(E.NOT_CONNECTED,'No connected bot.');
       const startPos=xyz(bot.entity.position);
       const keepShieldInCombat=shouldKeepShieldOnMove({
         inCombat:Boolean(s.combat),

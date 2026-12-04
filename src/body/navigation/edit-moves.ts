@@ -16,73 +16,74 @@ import {
   toolKey,
 } from './route-policy.js';
 
-export const editMoveMethods = {
-  *cutEdges(this: any, from: any, blockedCands: any) {
-    for (const c of blockedCands) yield this.clearanceEdit(from, c);
-  },
+import type { NavigationMovementsHost } from './movements-host.js';
 
-  digPrice(this: any, t: any, from: any, pos: any, b: any, tools: any, hand: any, medium: Record<string, any> = { grounded: true, submerged: false }): any {
-    if (this.hasTool && !this.hasTool(b)) return { reason: 'needs_tool' };
-    const budget = this.toolBudget;
-    const mediumKey = `${medium.grounded !== false ? 1 : 0}${medium.submerged ? 1 : 0}`;
-    const toolRemainingKey = budget && tools ? [...budget.items].map(([k, i]) => `${k}:${tools.get(k) > miningWear(i) ? 1 : 0}`).join(',') : '';
-    const stateKey = `${b.stateId ?? b.name}|${b.isSoftCover ? 1 : 0}|${b.isFoliageObstacle ? 1 : 0}`;
-    const bucketKey = `${hand ?? ''}|${mediumKey}|${toolRemainingKey}`;
-    const entry = this.miningCache.getOrCompute(stateKey, bucketKey, () => {
-      if (budget) {
-        const raw = t.source?.rawBlock ?? t.source?.blockAt;
-        const items = [...budget.items.values()], tool = hand?.startsWith('tool:') ? hand.slice(5) : null;
-        const held = tool === null ? null : budget.items.get(tool) ?? budget.items.get(Number(tool));
-        const harvestTools = !b.isSoftCover && !b.isFoliageObstacle ? t.data.blocksByName[b.name]?.harvestTools : undefined;
-        const live = budget.rawBlock?.(pos) ?? raw?.call(t.source, new Vec3(pos.x, pos.y, pos.z), false);
-        const block = live?.name === b.name && live?.stateId === b.stateId ? live : (t.data.blocksByName[b.name] ?? b);
-        const chosen = chooseMiningTool({
-          block,
-          items,
-          held,
-          harvestTools,
-          requireHarvestTool: !!harvestTools,
-          admitsItem: (i: any) => !i || tools.get(toolKey(i)) > miningWear(i),
-          effects: budget.effects,
-          ...medium,
-        });
-        if (!chosen || chosen.reason === 'pickaxe_tier' || !Number.isFinite(chosen.costMs)) {
-          return { reason: 'needs_tool' };
-        }
-        if (chosen.costMs > MAX_DIG_TIME_MS) {
-          return { reason: 'too_slow' };
-        }
-        const item = chosen.item, wear = miningWear(item);
-        const nextHand = item ? 'tool:' + toolKey(item) : (chosen.swap ? null : hand);
-        return { price: chosen.costMs, item, wear, nextHand };
-      }
-      const price = miningEstimate(this.miningCost, null, pos, b, medium);
-      if (!Number.isFinite(price)) return { reason: 'needs_tool' };
-      if (price > MAX_DIG_TIME_MS) return { reason: 'too_slow' };
-      if (b.harvestTools?.length && !b.isSoftCover && !b.isFoliageObstacle && !this.hasTool) return { reason: 'needs_tool' };
-      return { price, item: null, wear: 0, nextHand: hand };
-    });
-    if (entry.reason) return entry;
-    return {
-      price: entry.price,
-      tools: entry.item ? spend(tools, toolKey(entry.item), entry.wear) : tools,
-      hand: entry.nextHand,
-      item: entry.item,
-    };
-  },
+export function* cutEdges(host: NavigationMovementsHost, from: any, blockedCands: any) {
+  for (const c of blockedCands) yield host.clearanceEdit(from, c);
+}
 
-  clearanceEdit(this: any, from: any, c: any) {
-    const t = this.terrainFor(from), { spec } = this, { to, motion, ms, hits } = c;
-    const dy = to.y - from.y;
-    if (dy < -1) return null;
-    const maxBreak = Math.min(3, from.remainingBreak);
-    if (!maxBreak && !spec.allowOpenDoors) {
-      if (spec.mode === 'wilderness' && from.remainingBreak <= 0) {
-        const first = hits.values().next().value;
-        if (first) this.denied('edit_budget', first.pos);
+export function digPrice(host: NavigationMovementsHost, t: any, from: any, pos: any, b: any, tools: any, hand: any, medium: Record<string, any> = { grounded: true, submerged: false }): any {
+  if (host.hasTool && !host.hasTool(b)) return { reason: 'needs_tool' };
+  const budget = host.toolBudget;
+  const mediumKey = `${medium.grounded !== false ? 1 : 0}${medium.submerged ? 1 : 0}`;
+  const toolRemainingKey = budget && tools ? [...budget.items].map(([k, i]) => `${k}:${tools.get(k) > miningWear(i) ? 1 : 0}`).join(',') : '';
+  const stateKey = `${b.stateId ?? b.name}|${b.isSoftCover ? 1 : 0}|${b.isFoliageObstacle ? 1 : 0}`;
+  const bucketKey = `${hand ?? ''}|${mediumKey}|${toolRemainingKey}`;
+  const entry = host.miningCache.getOrCompute(stateKey, bucketKey, () => {
+    if (budget) {
+      const raw = t.source?.rawBlock ?? t.source?.blockAt;
+      const items = [...budget.items.values()], tool = hand?.startsWith('tool:') ? hand.slice(5) : null;
+      const held = tool === null ? null : budget.items.get(tool) ?? budget.items.get(Number(tool));
+      const harvestTools = !b.isSoftCover && !b.isFoliageObstacle ? t.data.blocksByName[b.name]?.harvestTools : undefined;
+      const live = budget.rawBlock?.(pos) ?? raw?.call(t.source, new Vec3(pos.x, pos.y, pos.z), false);
+      const block = live?.name === b.name && live?.stateId === b.stateId ? live : (t.data.blocksByName[b.name] ?? b);
+      const chosen = chooseMiningTool({
+        block,
+        items,
+        held,
+        harvestTools,
+        requireHarvestTool: !!harvestTools,
+        admitsItem: (i: any) => !i || tools.get(toolKey(i)) > miningWear(i),
+        effects: budget.effects,
+        ...medium,
+      });
+      if (!chosen || chosen.reason === 'pickaxe_tier' || !Number.isFinite(chosen.costMs)) {
+        return { reason: 'needs_tool' };
       }
-      return null;
+      if (chosen.costMs > MAX_DIG_TIME_MS) {
+        return { reason: 'too_slow' };
+      }
+      const item = chosen.item, wear = miningWear(item);
+      const nextHand = item ? 'tool:' + toolKey(item) : (chosen.swap ? null : hand);
+      return { price: chosen.costMs, item, wear, nextHand };
     }
+    const price = miningEstimate(host.miningCost, null, pos, b, medium);
+    if (!Number.isFinite(price)) return { reason: 'needs_tool' };
+    if (price > MAX_DIG_TIME_MS) return { reason: 'too_slow' };
+    if (b.harvestTools?.length && !b.isSoftCover && !b.isFoliageObstacle && !host.hasTool) return { reason: 'needs_tool' };
+    return { price, item: null, wear: 0, nextHand: hand };
+  });
+  if (entry.reason) return entry;
+  return {
+    price: entry.price,
+    tools: entry.item ? spend(tools, toolKey(entry.item), entry.wear) : tools,
+    hand: entry.nextHand,
+    item: entry.item,
+  };
+}
+
+export function clearanceEdit(host: NavigationMovementsHost, from: any, c: any) {
+  const t = host.terrainFor(from), { spec } = host, { to, motion, ms, hits } = c;
+  const dy = to.y - from.y;
+  if (dy < -1) return null;
+  const maxBreak = Math.min(3, from.remainingBreak);
+  if (!maxBreak && !spec.allowOpenDoors) {
+    if (spec.mode === 'wilderness' && from.remainingBreak <= 0) {
+      const first = hits.values().next().value;
+      if (first) host.denied('edit_budget', first.pos);
+    }
+    return null;
+  }
     const sorted = hits.size > 1
       ? [...hits.values()].sort((a: any, b: any) => b.pos.y - a.pos.y ||
           Number(b.pos.x === from.x && b.pos.z === from.z) - Number(a.pos.x === from.x && a.pos.z === from.z))
@@ -99,23 +100,23 @@ export const editMoveMethods = {
     for (const { pos, b } of sorted) {
       const targetColumn = pos.x === to.x && pos.z === to.z && pos.y >= Math.floor(to.y);
       const launchRoof = motion === 'jump' && pos.x === from.x && pos.z === from.z && pos.y >= Math.floor(from.y) + 2;
-      if (b.fenced) { this.denied('write_fence', pos); return null; }
+      if (b.fenced) { host.denied('write_fence', pos); return null; }
       if (!b.loaded || (!targetColumn && !launchRoof) || (to.support && pos.x === to.support.x && pos.y === to.support.y && pos.z === to.support.z)) return null;
       if (spec.allowOpenDoors && targetColumn && b.isWoodenDoorLike && !b.properties.open && (spec.mode === 'wilderness' || !b.name.endsWith('_trapdoor'))) continue;
       if (!allowDig || !breakable(b) || from.changes?.has(key(pos)) ||
           (spec.mode === 'safe' && !safeClearance(b, { bank: inWater && targetColumn && dy >= 0 }))) {
-        if (b.loaded && !breakable(b) && !b.isWoodenDoorLike) this.denied('no_path', pos);
+        if (b.loaded && !breakable(b) && !b.isWoodenDoorLike) host.denied('no_path', pos);
         return null;
       }
       digPre++;
-      if (digPre > maxBreak) { this.denied('edit_budget', pos); return null; }
+      if (digPre > maxBreak) { host.denied('edit_budget', pos); return null; }
     }
     const next = new Map(), digTools = new Map(), use: any[] = [], dig: any[] = [];
     let cost = 0, tools = from.remainingTools, hand = from.hand;
-    const tail = confirmationTail(this.digConfirmTailMs, 180);
+    const tail = confirmationTail(host.digConfirmTailMs, 180);
     const pose = centeredPose(from);
-    const digPose = { ...pose, onGround: !inDeepWater, airSupply: this.airSupply, oxygenLevel: this.oxygenLevel };
-    const air = this._airBlock ?? t.describe('air');
+    const digPose = { ...pose, onGround: !inDeepWater, airSupply: host.airSupply, oxygenLevel: host.oxygenLevel };
+    const air = host._airBlock ?? t.describe('air');
     let before = t, geom: any = null, bCurrent: any = null;
     const bAt = () => bCurrent;
     const clearBlock = (q: any) => { const v = before.at(q); return v.loaded && !v.shapes.length; };
@@ -143,8 +144,8 @@ export const editMoveMethods = {
       const targetColumn = pos.x === to.x && pos.z === to.z && pos.y >= Math.floor(to.y);
       if (spec.allowOpenDoors && targetColumn && b.isWoodenDoorLike && !b.properties.open && (spec.mode === 'wilderness' || !b.name.endsWith('_trapdoor'))) {
         const parts = doorCells(t, pos);
-        if (use.length >= from.remainingDoors) { this.denied('edit_budget', pos); return null; }
-        if (!parts.every((q: any) => this.allowed('use', q) && t.at(q).name === b.name && !t.at(q).isWater)) return null;
+        if (use.length >= from.remainingDoors) { host.denied('edit_budget', pos); return null; }
+        if (!parts.every((q: any) => host.allowed('use', q) && t.at(q).name === b.name && !t.at(q).isWater)) return null;
         use.push(pos); cost += 150 + tail;
         for (const q of parts) next.set(key(q), t.describe({ name: b.name, properties: { ...t.at(q).properties, open: true } }));
         before = Object.create(t);
@@ -152,10 +153,10 @@ export const editMoveMethods = {
         geom = null;
         continue;
       }
-      if (!this.allowed('dig', pos)) return null;
-      const quote = this.digPrice(t, from, pos, b, tools, hand, digMedium);
+      if (!host.allowed('dig', pos)) return null;
+      const quote = host.digPrice(t, from, pos, b, tools, hand, digMedium);
       if (!quote || quote.reason) {
-        this.denied(quote?.reason === 'too_slow' ? 'unsafe_edit' : 'needs_tool', pos);
+        host.denied(quote?.reason === 'too_slow' ? 'unsafe_edit' : 'needs_tool', pos);
         return null;
       }
       const fastHit = fastDigHit(pos);
@@ -171,14 +172,14 @@ export const editMoveMethods = {
         approachMs: cumDigMs,
         costMs: quote.price,
         receiptTailMs: tail,
-        airSupply: this.airSupply,
-        oxygenLevel: this.oxygenLevel,
+        airSupply: host.airSupply,
+        oxygenLevel: host.oxygenLevel,
         fastDigHit: Boolean(fastHit),
         geom,
       });
       if (!admitted.ok) {
         if (admitted.reason === 'no_pose') return null;
-        this.denied(admitted.reason, pos);
+        host.denied(admitted.reason, pos);
         return null;
       }
       ({ tools, hand } = quote);
@@ -201,7 +202,7 @@ export const editMoveMethods = {
       boxes ??= t.transitionBoxes(from, to);
       if (before.surfaceAt(to) !== to.y || boxes.some((box: any) => before.obstacles(box).length)) return null;
     }
-    const canFastDry = !inWater && from.medium === 'ground' && cleanDig && intFromY && Number.isInteger(to.y) && !this.entities.entries.size;
+    const canFastDry = !inWater && from.medium === 'ground' && cleanDig && intFromY && Number.isInteger(to.y) && !host.entities.entries.size;
     const dryCell = (cx: any, cy: any, cz: any) => {
       if (next.has(cx + ',' + cy + ',' + cz)) return true;
       const b = t.at({ x: cx, y: cy, z: cz });
@@ -214,20 +215,20 @@ export const editMoveMethods = {
           dryCell(to.x, to.y, to.z) && dryCell(to.x, to.y + 1, to.z)) {
         stairJump = { ms: Math.max(450, Math.hypot(to.x - from.x, to.z - from.z) * 1000 / 4.317 + 150), crest: to.y + 0.02, clipped: false };
       } else {
-        stairJump = this.jumpWitness(before, from, to);
+        stairJump = host.jumpWitness(before, from, to);
         if (!stairJump) return null;
       }
     } else if (motion === 'drop') {
       if (canFastDry) {
         if (!dryCell(from.x, from.y, from.z) || !dryCell(from.x, from.y + 1, from.z) ||
             !dryCell(to.x, to.y, to.z) || !dryCell(to.x, from.y, to.z) || !dryCell(to.x, from.y + 1, to.z)) return null;
-      } else if (!this.dryDrop(before, from, to)) return null;
+      } else if (!host.dryDrop(before, from, to)) return null;
     }
     boxes ??= t.transitionBoxes(from, to);
     const kind = dig.length ? 'dig' : 'use', primitive = dig.length
       ? (motion === 'jump' ? 'ClearAndAscend' : dy < -0.6 ? 'ClearAndDescend' : 'ClearAndWalk')
       : 'OpenAndWalk';
-    return this.edge(from, to, kind, motion, cost + (stairJump?.ms ?? ms), {
+    return host.edge(from, to, kind, motion, cost + (stairJump?.ms ?? ms), {
       use,
       dig,
       boxes,
@@ -239,50 +240,49 @@ export const editMoveMethods = {
       digTools,
       cutWitness: dig.length && !use.length && !inWater && from.medium === 'ground' && to.medium === 'ground' && to.support,
     });
-  },
+}
 
-  lowerShaft(this: any, from: any, t: any) {
-    const { spec } = this;
-    if (spec.mode !== 'wilderness' || spec.maxDropDown < 1 || from.remainingBreak < 1 ||
-        from.medium !== 'ground' || !Number.isInteger(from.y)) return null;
-    const pos = offset(from, 0, -1, 0), block = t.at(pos);
-    if (!block.isSolidFloor || !block.isFullBlock || !breakable(block) || !this.allowed('dig', pos)) return null;
-    const safeDown = evaluateSafeDownwardDig(t, from, { maxDropDown: spec.maxDropDown, allowWater: false });
-    if (!safeDown.ok) {
-      this.denied(safeDown.reason === 'unloaded' ? 'unloaded' : safeDown.reason === 'write_fence' ? 'write_fence' : 'unsafe_edit', pos);
-      return null;
-    }
-    const updates = new Map([[key(pos), this._airBlock]]);
-    const post = t.withChanges(updates), outlet = shaftExit(post, from, (a: any, b: any) => this.entities.blocksSweep(a, b));
-    if (!outlet) return null;
-    const quote = this.digPrice(t, from, pos, block, from.remainingTools, from.hand);
-    if (quote.reason) { this.denied(quote.reason === 'needs_tool' ? 'needs_tool' : 'unsafe_edit', pos); return null; }
-    const tail = confirmationTail(this.digConfirmTailMs, 180);
-    const admitted = admitDigExpansion({
-      terrain: t,
-      pose: { ...centeredPose(from), onGround: true, airSupply: this.airSupply, oxygenLevel: this.oxygenLevel },
-      targetPos: pos,
-      block,
-      allowWater: false,
-      allowSelfDrop: true,
-      corridorCells: [from, pos, outlet],
-      costMs: quote.price,
-      receiptTailMs: tail,
-      airSupply: this.airSupply,
-      oxygenLevel: this.oxygenLevel,
-      fastDigHit: true,
-    });
-    if (!admitted.ok) { this.denied(admitted.reason, pos); return null; }
-    const support = offset(pos, 0, -1, 0);
-    return this.edge(from, { ...pos, support, medium: 'ground' }, 'dig', 'lower_shaft', quote.price + tail + 700, {
-      primitive: 'LowerShaft',
-      dig: [pos],
-      outlet,
-      updates,
-      cutWitness: support,
-      tools: quote.tools,
-      hand: quote.hand,
-      digTools: quote.item ? new Map([[key(pos), quote.item.name]]) : undefined,
-    });
-  },
-};
+export function lowerShaft(host: NavigationMovementsHost, from: any, t: any) {
+  const { spec } = host;
+  if (spec.mode !== 'wilderness' || spec.maxDropDown < 1 || from.remainingBreak < 1 ||
+      from.medium !== 'ground' || !Number.isInteger(from.y)) return null;
+  const pos = offset(from, 0, -1, 0), block = t.at(pos);
+  if (!block.isSolidFloor || !block.isFullBlock || !breakable(block) || !host.allowed('dig', pos)) return null;
+  const safeDown = evaluateSafeDownwardDig(t, from, { maxDropDown: spec.maxDropDown, allowWater: false });
+  if (!safeDown.ok) {
+    host.denied(safeDown.reason === 'unloaded' ? 'unloaded' : safeDown.reason === 'write_fence' ? 'write_fence' : 'unsafe_edit', pos);
+    return null;
+  }
+  const updates = new Map([[key(pos), host._airBlock]]);
+  const post = t.withChanges(updates), outlet = shaftExit(post, from, (a: any, b: any) => host.entities.blocksSweep(a, b));
+  if (!outlet) return null;
+  const quote = host.digPrice(t, from, pos, block, from.remainingTools, from.hand);
+  if (quote.reason) { host.denied(quote.reason === 'needs_tool' ? 'needs_tool' : 'unsafe_edit', pos); return null; }
+  const tail = confirmationTail(host.digConfirmTailMs, 180);
+  const admitted = admitDigExpansion({
+    terrain: t,
+    pose: { ...centeredPose(from), onGround: true, airSupply: host.airSupply, oxygenLevel: host.oxygenLevel },
+    targetPos: pos,
+    block,
+    allowWater: false,
+    allowSelfDrop: true,
+    corridorCells: [from, pos, outlet],
+    costMs: quote.price,
+    receiptTailMs: tail,
+    airSupply: host.airSupply,
+    oxygenLevel: host.oxygenLevel,
+    fastDigHit: true,
+  });
+  if (!admitted.ok) { host.denied(admitted.reason, pos); return null; }
+  const support = offset(pos, 0, -1, 0);
+  return host.edge(from, { ...pos, support, medium: 'ground' }, 'dig', 'lower_shaft', quote.price + tail + 700, {
+    primitive: 'LowerShaft',
+    dig: [pos],
+    outlet,
+    updates,
+    cutWitness: support,
+    tools: quote.tools,
+    hand: quote.hand,
+    digTools: quote.item ? new Map([[key(pos), quote.item.name]]) : undefined,
+  });
+}

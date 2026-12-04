@@ -6,8 +6,9 @@ import { cell, key, offset } from './terrain.js';
 import { admitDigWithQuote, doorCells, EntityIndex, miningEstimate, naturalScaffolds, naturalWaterLanding, NavigationMovements, toolAdmits, breakable, safeClearance, shaftExit, shoreFoothold } from './movements.js';
 import { StallDetector, StuckWatchdog } from './stuck-watchdog.js';
 import { STOP_XZ, STOP_Y, WorldGeometry } from './work-geometry.js';
-import { computeSwimControls, Locomotion } from './locomotion.js';
-import { corridorBounds, eligibleContinuousWater, groundCorridor, jumpCorridor, sweptBodyClear, waterCorridor } from './corridor.js';
+import { Locomotion } from './locomotion.js';
+import { followWater as followWaterPath } from './water-locomotion.js';
+import { groundCorridor, jumpCorridor } from './corridor.js';
 import { stanceCenter } from './stance-graph.js';
 import { verifyPlacement } from '../placement-verifier.js';
 import { isEyeSubmerged } from '../world/work-quote.js';
@@ -812,155 +813,8 @@ export class Executor {
     }
     return this.motion.travel(edge,from);
   }
-  async followWater(edges: any,from: any,{takeContinuation,clearAfter=true}: Record<string, any>={}): Promise<{ reached?: boolean; reason?: any; index?: number }> {
-    if (this.pendingWrite) stop('unconfirmed_edit');
-    const t=this.t, bot=this.bot, {signal}=this.ctx, revision=this.corrections;
-    const pose={width:bot.entity.width??.6,height:bot.entity.height??1.8};
-    const bodyPose={...pose,pad:0};
-    const chain=[...edges], aimAt=(e: any)=>e.aim??stanceCenter(e);
-    const angle=(a: any,b: any)=>Math.atan2(a.x-b.x,a.z-b.z);
-    const between=(a: any,b: any)=>Math.atan2(Math.sin(a-b),Math.cos(a-b));
-    const origin=(k: any)=>k?chain[k-1]:from;
-    let i=0, segment=null, tailCommitted=false, swimPump=false;
-    let end=this.now()+Math.max(4500,chain.length*800);
-    const fail=(reason: any)=>({reason,index:i});
-    const abort=()=>this.clear();
-    this.watch.pause();
-    signal?.addEventListener('abort',abort,{once:true});
-    let succeeded=false;
-    try {
-      while (i<chain.length) {
-        if (signal?.aborted) return fail('interrupted');
-        this.guard();
-        if (revision!==this.corrections) return fail('correction');
-        if (this.motion.hazard()) return fail('hazard_transition');
-        if (this.spec.allowWater===false) return fail('changed');
-        const p=this.pose()!, vel=bot.entity.velocity??{x:0,y:0,z:0};
-        const tail=chain.at(-1);
-        if (takeContinuation && !tailCommitted) {
-          const prevOrigin=origin(chain.length-1);
-          const more=takeContinuation(tail,(next: any)=>{
-            if (!eligibleContinuousWater(next)) return false;
-            const turn=Math.abs(between(angle(aimAt(prevOrigin),aimAt(tail)),angle(aimAt(tail),aimAt(next))));
-            return turn<=1.15 && waterCorridor(t,aimAt(tail),aimAt(next),bodyPose) && !this.occupied(next,tail);
-          });
-          if (more?.length) {
-            const waterMore=[];
-            for (const e of more) {
-              if (!eligibleContinuousWater(e)) break;
-              waterMore.push(e);
-            }
-            if (waterMore.length) {
-              chain.push(...waterMore);
-              end+=waterMore.length*800;
-            }
-          }
-        }
-        const start=origin(i), edge=chain[i];
-        if (segment && this.changeSeq!==segment.seq) {
-          if (this.corridorChanged(segment.seq,this.activeCorridor?.bounds)) {
-            if (!waterCorridor(t,p,segment.aim,bodyPose)) return fail('changed');
-          }
-          segment.seq=this.changeSeq;
-        }
-        if (!segment) {
-          const firstAim=aimAt(edge);
-          if (!waterCorridor(t,p,firstAim,bodyPose)) {
-            return fail(this.entities().blocksSweep(p,firstAim,pose.width,pose.height)?'blocked_entity':'changed');
-          }
-          if (this.entities().blocksSweep(p,firstAim,pose.width,pose.height)) return fail('blocked_entity');
-          const baseHeading=angle(aimAt(start),firstAim);
-          let j=i, bestAim=firstAim;
-          if (edge.motion==='swim_horiz' && edge.y===start.y) {
-            for (let k=i+1;k<Math.min(chain.length,i+6);k++) {
-              const cand=chain[k], candAim=aimAt(cand);
-              if (cand.y!==start.y || cand.motion!=='swim_horiz') break;
-              const prevAim=aimAt(chain[k-1]);
-              if (Math.abs(between(baseHeading,angle(prevAim,candAim)))>.85) break;
-              if (Math.hypot(candAim.x-p.x,candAim.z-p.z)>6) break;
-              if (!waterCorridor(t,p,candAim,bodyPose)) break;
-              if (this.entities().blocksSweep(p,candAim,pose.width,pose.height)) break;
-              j=k; bestAim=candAim;
-            }
-          }
-          segment={j,aim:bestAim,heading:baseHeading,seq:this.changeSeq};
-        }
-        const {j,aim}=segment, corner=chain[j], terminal=j===chain.length-1;
-        const cellEdge={x:Math.floor(corner.x),y:corner.y,z:Math.floor(corner.z)};
-        // Per-tick water volume, body clearance, and entity sweep verification
-        if (!t.at(cellEdge).isWaterVolume || !t.hasBodyClearance(cellEdge,corner.y)) return fail('changed');
-        const d=Math.hypot(aim.x-p.x,aim.z-p.z);
-        const ahead=d>1.8?offset(p,(aim.x-p.x)*1.8/d,0,(aim.z-p.z)*1.8/d):aim;
-        if (!sweptBodyClear(t,p,ahead,{...bodyPose,dry:false})) return fail('changed');
-        if (this.entities().blocksSweep(p,ahead,pose.width,pose.height)) return fail('blocked_entity');
-        // Drift re-verification (vertical and lateral out-of-corridor drift)
-        if (p.y<Math.min(start.y,corner.y)-1.35 || p.y>Math.max(start.y,corner.y)+1.35) return fail('changed');
-        const sAim=aimAt(start), segDx=aim.x-sAim.x, segDz=aim.z-sAim.z, segLen=Math.hypot(segDx,segDz);
-        if (segLen>.05) {
-          const lateral=Math.abs((p.x-sAim.x)*(-segDz/segLen)+(p.z-sAim.z)*(segDx/segLen));
-          if (lateral>.85 && !waterCorridor(t,p,aim,bodyPose)) return fail('changed');
-        }
-        const st=this.stance(), shallow=t.surfaceAt(cellEdge), supported=shallow!==null;
-        const descend=corner.motion==='swim_down';
-        const stopXz=corner.stopXz??STOP_XZ;
-        const atHeight=supported ? Math.abs(shallow-p.y)<STOP_Y && bot.entity.onGround!==false
-          : (st?.y===Math.floor(corner.y) || !descend && p.y>=corner.y && p.y<corner.y+1);
-        const next=chain[j+1];
-        if (!terminal && next) {
-          const nextAim=aimAt(next);
-          const readyNext=(d<.48 || (st && key(st)===key(corner) && d<.6)) &&
-            next.y===corner.y && next.motion==='swim_horiz' &&
-            waterCorridor(t,p,nextAim,bodyPose) &&
-            !this.entities().blocksSweep(p,nextAim,pose.width,pose.height);
-          if (readyNext) {
-            i=j+1; segment=null; continue;
-          }
-        }
-        if (d<stopXz && atHeight && st) {
-          i=j+1; segment=null; continue;
-        }
-        const horizontal=d>Math.min(.10,stopXz*.6);
-        const sw=computeSwimControls(t,p,vel,aim,corner,start.y,{
-          width:pose.width,
-          height:pose.height,
-          eyeHeight:bot.entity.eyeHeight??1.62,
-          onGround:bot.entity.onGround===true,
-          isInWater:bot.entity.isInWater,
-          shallow,
-          swimPump,
-          d,
-          horizontal,
-          aquatic:true,
-        });
-        swimPump=sw.swimPump;
-        const jump=!descend && sw.rising;
-        const moving=horizontal||jump||descend||supported&&!atHeight;
-        const waypoint={...aim,y:shallow??corner.y+(descend?.2:.15)};
-        if (terminal && d<=Math.max(stopXz,.35)) tailCommitted=true;
-        if (this.now()>=end || this.watch.sample(p,moving,waypoint)) return fail('stuck');
-        const bounds=corridorBounds(p,aim,aim,pose.height,pose.width,Math.max(p.y,corner.y));
-        this.activeCorridor={bounds,hit:0};
-        const seq=this.changeSeq;
-        if (horizontal) await this.steer(new Vec3(aim.x-sw.leadX,sw.lookY,aim.z-sw.leadZ));
-        if (signal?.aborted) return fail('interrupted');
-        this.guard();
-        if (revision!==this.corrections) return fail('correction');
-        if (seq!==this.changeSeq && this.corridorChanged(seq,bounds)) continue;
-        this.control('sprint',false);
-        this.control('back',false);
-        this.control('forward',horizontal);
-        this.control('jump',jump);
-        this.control('sneak',sw.sink);
-        if (!jump && bot.jumpQueued) bot.jumpQueued=false;
-        await this.tick();
-      }
-      succeeded=true;
-      return {reached:true};
-    } finally {
-      this.activeCorridor=null;
-      signal?.removeEventListener('abort',abort);
-      if (!succeeded || clearAfter) this.clear();
-    }
+  async followWater(edges: any,from: any,opts: Record<string, any>={}): Promise<{ reached?: boolean; reason?: any; index?: number }> {
+    return followWaterPath(this,edges,from,{ ...opts, onPendingWrite:stop });
   }
   async recover(from: any,to: any) {
     if (this.pendingWrite || this.bridgeBrake || typeof this.bot.setControlState!=='function') return false;

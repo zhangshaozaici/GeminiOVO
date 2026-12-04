@@ -1,6 +1,6 @@
 {
   "name": "gemini-ovo",
-  "version": "0.1.0",
+  "version": "0.7.1",
   "private": true,
   "type": "module",
   "description": "Local Antigravity MCP + Plugin embodied Minecraft 1.20.1 companion (no TTS, no external LLM key).",

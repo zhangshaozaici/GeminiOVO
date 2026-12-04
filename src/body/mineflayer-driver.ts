@@ -59,36 +59,34 @@ import { moveExecutorMethods } from './v5/move-executor.js';
 import { equipExecutorMethods } from './v5/equip-executor.js';
 import { digAndPlaceDriverMethods } from './v5/dig-and-place-driver.js';
 import { craftExecutorMethods } from './v5/craft-executor.js';
+import type { DriverSession, DriverTelemetryData, MineflayerDriverHost } from './driver-types.js';
+
+export type { DriverSession, DriverTelemetryData, MineflayerDriverHost };
 
 export function createMineflayerDriver(profileConfig: any, options: Record<string, any> = {}) {
   return new MineflayerDriver(profileConfig,options);
 }
 
-interface MineflayerDriver {
-  resetSessionState: (...args: any[]) => any;
-  bind: (...args: any[]) => any;
-  _recordOpenedContainerSnapshot: (...args: any[]) => any;
-  _cancelSmoothGaze: (...args: any[]) => any;
-  _canRunCosmeticGaze: (...args: any[]) => any;
-  _startSmoothGaze: (...args: any[]) => any;
-  computeThreatSample: (...args: any[]) => any;
-  miningChoice: (...args: any[]) => any;
-  syncPlayerInventory: (...args: any[]) => any;
-  inventoryWaitMs: (...args: any[]) => any;
-  cutBlock: (...args: any[]) => any;
-  useInput: (...args: any[]) => any;
-  runSelectedVitalExit: (...args: any[]) => any;
-  sendLookPacket: (...args: any[]) => any;
-  closeWindowSafely: (...args: any[]) => any;
-  reflexContext: (...args: any[]) => any;
-  activeLeash: (...args: any[]) => any;
-  ownOxygenLevel: (...args: any[]) => any;
-  ownAirSupply: (...args: any[]) => any;
-  waitForCondition: (...args: any[]) => any;
-  [mixinMethod: string]: any;
-}
+type BotEventBridgeMethods = typeof botEventBridgeMethods;
+type DriverReflexObserverMethods = typeof driverReflexObserverMethods;
+type VitalExitRunnerMethods = typeof vitalExitRunnerMethods;
+type WindowTransportMethods = typeof windowTransportMethods;
+type MoveExecutorMethods = typeof moveExecutorMethods;
+type EquipExecutorMethods = typeof equipExecutorMethods;
+type DigAndPlaceDriverMethods = typeof digAndPlaceDriverMethods;
+type CraftExecutorMethods = typeof craftExecutorMethods;
 
-class MineflayerDriver extends EventEmitter {
+interface MineflayerDriver
+  extends BotEventBridgeMethods,
+    DriverReflexObserverMethods,
+    VitalExitRunnerMethods,
+    WindowTransportMethods,
+    MoveExecutorMethods,
+    EquipExecutorMethods,
+    DigAndPlaceDriverMethods,
+    CraftExecutorMethods {}
+
+class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
   declare profile: any;
   declare resolveEndpoint: any;
   declare createBotImpl: any;
@@ -124,15 +122,8 @@ class MineflayerDriver extends EventEmitter {
   declare worldQuery: WorldQuery;
   declare _inGenericPlaceDepth: number;
   declare _wrappedGenericPlaceBots: WeakSet<object>;
-  declare telemetryData: {
-    lastTickAt: number | null;
-    tickDeltas: number[];
-    blockPackets: number;
-    inventoryPackets: number;
-    lastWorldTime: number | null;
-    serverTpsSamples: number[];
-  };
-  declare session: any;
+  declare telemetryData: DriverTelemetryData;
+  declare session: DriverSession | null;
   declare epoch: any;
   declare prepared: any;
   declare _lastEmittedReadiness: any;
@@ -218,8 +209,9 @@ class MineflayerDriver extends EventEmitter {
     };
     bot._genericPlace=wrappedPlace;
     this._wrappedGenericPlaceBots.add(bot);
-    if (this.session?.bot===bot && Array.isArray(this.session.removers)) {
-      this.session.removers.push(()=>{
+    const s=this.session;
+    if (s && s.bot===bot && Array.isArray(s.removers)) {
+      s.removers.push(()=>{
         if (bot._genericPlace===wrappedPlace) bot._genericPlace=rawPlace;
         this._wrappedGenericPlaceBots.delete(bot);
       });
@@ -360,7 +352,7 @@ class MineflayerDriver extends EventEmitter {
         const gate=s.gate=Promise.withResolvers();
         gate.promise.catch(()=>{});
         const setAuthTimer=(ms: any)=>{
-          clearTimeout(s.authTimer);
+          if (s.authTimer) clearTimeout(s.authTimer);
           s.authTimer=setTimeout(()=>{
             if (this.session===s && s.authPending && !s.ended) {
               s.ended=true;
@@ -485,7 +477,8 @@ class MineflayerDriver extends EventEmitter {
     this.ledger.reset();
     const s=this.session;
     if (!s) return;
-    clearTimeout(s.authTimer); s.authTimer=null;
+    if (s.authTimer) clearTimeout(s.authTimer);
+    s.authTimer=null;
     if (!s.bot) s.controller.abort(interrupted());
     s.gate?.reject(error(E.EPOCH_STALE,'Spawn generation changed.'));
     s.gate=null;
@@ -545,7 +538,8 @@ class MineflayerDriver extends EventEmitter {
     this._activeHold=null;
     this._activeControlKeys.clear();
     s.fallWater?.interrupt('disconnect');
-    clearTimeout(s.authTimer); s.authTimer=null;
+    if (s.authTimer) clearTimeout(s.authTimer);
+    s.authTimer=null;
     s.controller.abort(interrupted()); s.gate?.reject(interrupted());
     this.controls.abort(interrupted()); this.controls=new AbortController();
     this.session=null;
@@ -565,7 +559,7 @@ class MineflayerDriver extends EventEmitter {
   }
 
   telemetry() {
-    const bot=this.session?.bot, connected=Boolean(bot && !this.session.ended);
+    const bot=this.session?.bot, connected=Boolean(bot && !this.session?.ended);
     const deltas=this.telemetryData.tickDeltas;
     const sorted=deltas.length ? [...deltas].sort((a,b)=>a-b) : [];
     const avgMs=sorted.length ? Number((sorted.reduce((a,b)=>a+b,0)/sorted.length).toFixed(2)) : null;
@@ -606,6 +600,7 @@ class MineflayerDriver extends EventEmitter {
   pos() { return xyz(this.bot.entity.position); }
   snapshot() {
     const bot=this.bot, e=bot.entity, s=this.session;
+    if (!s) throw error(E.NOT_CONNECTED,'No connected bot.');
     const related=s.relatedEntityIds, now=Date.now();
     for (const [id,until] of related) if (until<=now) related.delete(id);
     const nearby=(Object.values(bot.entities) as any[])
@@ -757,7 +752,7 @@ class MineflayerDriver extends EventEmitter {
     const s=this.session, bot=s?.bot;
     if (!bot?.entity?.position || !this.containerMemory) return [];
     const base=origin ?? xyz(bot.entity.position);
-    const dim=bot.game?.dimension ?? s.dimension ?? 'overworld';
+    const dim=bot.game?.dimension ?? s?.dimension ?? 'overworld';
     return this.containerMemory.query(radius,base,{ epoch:this.epoch,dimension:dim,includeStale:true })
       .map(rec=>({
         pos:rec.canonicalPos,
@@ -889,7 +884,7 @@ class MineflayerDriver extends EventEmitter {
   _resolveExcludedDropPositions() {
     const s=this.session;
     const ids=s?.excludedDropIds;
-    if (!ids?.size) return [];
+    if (!s || !ids?.size) return [];
     const entities=s.bot?.entities;
     const tracked=s.trackedDrops;
     const out=[];
@@ -909,7 +904,7 @@ class MineflayerDriver extends EventEmitter {
     return {bot,body:this,terrain:this._navigationTerrain(),
       terrainForPrepared:(packet: any)=>this._navigationTerrain({ ignorePreparedPacket:packet }),
       verifier:this.verifier,actionTxn:this.actionTxn,
-      memory:this.session.navigationMemory,worldProfile:this.navigationPort?.profile??this.profile.name,
+      memory:this.session?.navigationMemory,worldProfile:this.navigationPort?.profile??this.profile.name,
       blockPolicy:port.blockPolicy,dimension:()=>bot.game.dimension,rawBlock:(p: any)=>this.rawBlock(p),
       isCellUncertain:(k: any)=>this.isNavBlockedCell(k),
       isNavBlocked:(k: any)=>this.isNavBlockedCell(k),
@@ -948,6 +943,7 @@ class MineflayerDriver extends EventEmitter {
   }
   probeNavigation(goalSet: any,spec: Record<string, any>={},ctx: Record<string, any>={}) {
     const s=this.session, bot=this.bot;
+    if (!s) throw error(E.NOT_CONNECTED,'No connected bot.');
     const epoch=ctx.epoch ?? this.epoch;
     const timing=this._navigationTimingCtx(ctx);
     const { stopGeneration }=timing;
@@ -955,7 +951,7 @@ class MineflayerDriver extends EventEmitter {
     const guard=()=>{
       check(signal);
       ctx.guard?.();
-      if (epoch!==this.epoch || this.session!==s || s.ended) throw error(E.EPOCH_STALE,'Body generation changed.');
+      if (epoch!==this.epoch || this.session!==s || !s || s.ended) throw error(E.EPOCH_STALE,'Body generation changed.');
       if (stopGeneration!==this.stopGeneration) throw interrupted();
     };
     const readOp={ bot,guard,signal,epoch,...timing };
@@ -999,7 +995,7 @@ class MineflayerDriver extends EventEmitter {
       isPlayerEntity(e) && (e.username??e.name)===player);
     const uuid=e?.uuid;
     // Entity IDs can be reused, including by the same account after respawn.
-    return ()=>e && s===this.session && !s.ended && this.epoch===epoch && bot.game.dimension===dim && (!e.dimension || e.dimension===dim) &&
+    return ()=>e && s && s===this.session && !s.ended && this.epoch===epoch && bot.game.dimension===dim && (!e.dimension || e.dimension===dim) &&
       bot.entities[e.id]===e && e.uuid===uuid && (e.username??e.name)===player && e.isValid!==false && e.position &&
       distance(e.position,bot.entity.position)<=64 && this.rawBlock(e.position) ?
       {id:e.id,uuid:e.uuid,pos:xyz(e.position),width:e.width,height:e.height,eyeHeight:e.eyeHeight} : null;
@@ -1012,7 +1008,7 @@ class MineflayerDriver extends EventEmitter {
       const reflex=ctx?.isReflex ?? isReflex;
       const instant=ctx?.instant !== undefined ? ctx.instant !== false : !reflex;
       const s=this.session;
-      if(reflex)s.idleGaze=true;
+      if(reflex && s)s.idleGaze=true;
       // Finish Mineflayer's smooth look task at the current angle if the owner revokes the lease.
       const cancel=()=>{ try { const cur=bot.entity; if (cur) Promise.resolve(bot.look?.(cur.yaw,cur.pitch,true)).catch(()=>{}); } catch {} };
       try {
@@ -1050,18 +1046,18 @@ class MineflayerDriver extends EventEmitter {
         guard();
         return viewCosine(bot.entity,point)>=Math.cos(Math.PI/90);
       }
-      finally {if(reflex)s.idleGaze=false;}
+      finally {if(reflex && s)s.idleGaze=false;}
     });
   }
   droppedItems(radius: any, origin = null) {
     const bot=this.bot, base=origin ?? bot.entity.position;
-    return (Object.values(bot.entities) as any[]).filter(e=>e?.name==='item' && !this.session.excludedDropIds.has(e.id) && e.isValid!==false && e.position &&
+    return (Object.values(bot.entities) as any[]).filter(e=>e?.name==='item' && !this.session?.excludedDropIds.has(e.id) && e.isValid!==false && e.position &&
       distance(e.position,base)<=radius)
       .map(e=>{
         const stack=safeDroppedItem(bot,e);
         return stack && {id:e.id,item:stack.name,count:stack.count??1,nbt:stack.nbt??null,
           distance:Number(distance(e.position,base).toFixed(2)),
-          spawnSeq:this.session.trackedDrops.get(e.id)?.spawnSeq,pos:xyz(e.position)};
+          spawnSeq:this.session?.trackedDrops.get(e.id)?.spawnSeq,pos:xyz(e.position)};
       }).filter(d=>d?.item)
       .sort((a,b)=>(a.distance-b.distance) || (a.id-b.id));
   }
@@ -1093,12 +1089,13 @@ class MineflayerDriver extends EventEmitter {
   operation(ctx: any,fn: any,cap=null,target=null) {
     ctx.guard();
     const s=this.session, bot=this.bot;
+    if (!s) throw error(E.NOT_CONNECTED,'No connected bot.');
     if(s.fallWater?.lease)throw error(E.BODY_BUSY,'Fall-water owns the body.');
     const epoch=this.epoch;
     const signal=AbortSignal.any([this.controls.signal,...(ctx.signal?[ctx.signal]:[])]);
     const guard=()=>{
       check(signal); ctx.guard();
-      if (epoch!==this.epoch || this.session!==s || s.ended) throw error(E.EPOCH_STALE,'Body generation changed.');
+      if (epoch!==this.epoch || this.session!==s || !s || s.ended) throw error(E.EPOCH_STALE,'Body generation changed.');
     };
     guard();
     const isReflex=Boolean(ctx?.isReflex || ctx?.jobId==='reflex');

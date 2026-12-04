@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline';
 import { StdioMcpBridge,DaemonClient,lineTransport } from '../../dist/bridge/index.js';
 import { PrivateHttpServer,DaemonCore } from '../../dist/daemon/index.js';
 import { MCP_TOOL_NAMES, SCRIPT_CAPABILITIES } from '../../dist/contracts/index.js';
-import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
 import { once } from 'node:events';
 
 test('in-memory line transport negotiates MCP, lists and forwards exactly the contract tools',async t=>{

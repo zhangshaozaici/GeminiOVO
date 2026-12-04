@@ -1,4 +1,4 @@
-import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
+import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, isFuelItem } from '../../contracts/index.js';
 import { diffSlotSnapshots, playerWindowSlot } from '../inventory/player-slots.js';
 import { itemVariantKey, resolveMaxStackSize, STORAGE_SLOTS_END, STORAGE_SLOTS_START } from '../inventory/capacity.js';
 import { isHighValueEnchanted, makeItemRef, verifyItemRef } from '../inventory/item-ref.js';
@@ -11,14 +11,6 @@ function blocked(reason: any, extra: Record<string, any> = {}) {
 function unknownCursor(reason = 'cursor_unknown', extra: Record<string, any> = {}) {
   return { status: 'unconfirmed', effects: FX.UNKNOWN, reason, cursorUnknown: true, ...extra };
 }
-
-const FUEL_ITEM_NAMES = new Set([
-  'coal', 'charcoal', 'coal_block', 'blaze_rod', 'lava_bucket', 'stick', 'bamboo',
-  'dried_kelp_block', 'oak_planks', 'spruce_planks', 'birch_planks', 'jungle_planks',
-  'acacia_planks', 'dark_oak_planks', 'mangrove_planks', 'cherry_planks', 'bamboo_planks',
-  'oak_log', 'spruce_log', 'birch_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log',
-  'scaffolding', 'wooden_pickaxe', 'wooden_axe', 'wooden_shovel', 'wooden_hoe', 'wooden_sword', 'bowl',
-]);
 
 function classifyWindowSlots(win: any, isPlayerInventory: any, totalSlots: any, inventoryStart: any) {
   const type = win?.type ? String(win.type).replace(/^minecraft:/, '').toLowerCase() : 'player';
@@ -87,7 +79,7 @@ function itemMatchesSlotAccepts(item: any, accepts: any) {
     if (rule === 'chestplate' && (n.endsWith('_chestplate') || n === 'elytra')) return true;
     if (rule === 'leggings' && n.endsWith('_leggings')) return true;
     if (rule === 'boots' && n.endsWith('_boots')) return true;
-    if (rule === 'fuel' && (FUEL_ITEM_NAMES.has(n) || n.endsWith('_planks') || n.endsWith('_log') || n.endsWith('_wood'))) return true;
+    if (rule === 'fuel' && isFuelItem(n)) return true;
     if (rule === 'blaze_powder' && n === 'blaze_powder') return true;
     if (rule === 'lapis_lazuli' && n === 'lapis_lazuli') return true;
     if (rule === 'potion' && (n.includes('potion') || n === 'glass_bottle')) return true;

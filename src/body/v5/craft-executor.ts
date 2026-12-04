@@ -1,4 +1,5 @@
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
+import type { MineflayerDriverHost } from '../driver-types.js';
 import { notSent, uncertain } from '../placement-verifier.js';
 import { sendBlockPlace } from '../protocol/input-763.js';
 import { Goals } from '../navigation/index.js';
@@ -75,7 +76,7 @@ export const craftExecutorMethods = {
       }
     }
   },
-  async withStationInput(this: any, block: any,op: any,run: any,isAllowed=()=>true) {
+  async withStationInput(this: MineflayerDriverHost, block: any,op: any,run: any,isAllowed=()=>true) {
     const {bot,guard,wait}=op,pos=block.position;
     const preflight=(witness?: any)=>{
       guard();
@@ -102,7 +103,7 @@ export const craftExecutorMethods = {
     catch(err) {restore();throw err;}
     return wait(work.finally(restore));
   },
-  craft(this: any, { item,count,useTable }: Record<string, any>,ctx: any) {
+  craft(this: MineflayerDriverHost, { item,count,useTable }: Record<string, any>,ctx: any) {
     return this.operation(ctx,async (op: any)=>{
       const {bot,guard,signal,wait,epoch}=op, s=this.session, ledger=this.ledger;
       const id=bot.registry.itemsByName[item]?.id;
@@ -120,7 +121,7 @@ export const craftExecutorMethods = {
         const win=bot.currentWindow;
         if (!win || !/crafting/i.test(String(win.type??'')) || ledger.current?.window!==win) return false;
         if (openedHere?.window===win && openedHere.generation===ledger.windowGeneration && samePoint(openedHere.pos,pos)) return true;
-        const opened=s.lastOpenedContainer;
+        const opened=s?.lastOpenedContainer;
         return opened?.block==='crafting_table' && opened.windowId===win.id && opened.epoch===epoch &&
           opened.dimension===bot.game?.dimension && opened.generation===ledger.windowGeneration && samePoint(opened.pos,pos);
       };
@@ -241,7 +242,7 @@ export const craftExecutorMethods = {
       let confirmedBatches=0;
       const cursorClean=()=>{
         const win=bot.currentWindow;
-        return !(bot.inventory.selectedItem || win?.selectedItem || (win ? ledger.current?.cursor : s.playerCursor));
+        return !(bot.inventory.selectedItem || win?.selectedItem || (win ? ledger.current?.cursor : s?.playerCursor));
       };
       const assertSettled=()=>{
         if (ledger.inventoryStateStale || !cursorClean())
@@ -375,7 +376,7 @@ export const craftExecutorMethods = {
       return { item,requested:count,crafted,partial,effects:partial ? FX.PARTIAL : FX.CONFIRMED };
     });
   },
-  async syncWindowOnce(this: any, window: any,{bot,guard,signal}: Record<string, any>,timeoutMs=1500) {
+  async syncWindowOnce(this: MineflayerDriverHost, window: any,{bot,guard,signal}: Record<string, any>,timeoutMs=1500) {
     if (!bot._syncWindow || timeoutMs<=0) return { timedOut:false };
     const s=this.session;
     const isPlayer=Boolean(bot.inventory && window===bot.inventory);
@@ -432,10 +433,10 @@ export const craftExecutorMethods = {
     guard();
     return failed ? { timedOut, failed: true } : { timedOut };
   },
-  async syncEvidence(this: any, window: any,op: any,timeoutMs=1500) {
+  async syncEvidence(this: MineflayerDriverHost, window: any,op: any,timeoutMs=1500) {
     await this.syncWindowOnce(window,op,timeoutMs);
   },
-  async waitForCondition(this: any, op: any,checkFn: any,timeoutMs: any,events: any) {
+  async waitForCondition(this: MineflayerDriverHost, op: any,checkFn: any,timeoutMs: any,events: any) {
     const { bot,guard,signal }=op;
     if (checkFn()) return true;
     if (timeoutMs<=0) return false;
@@ -463,7 +464,7 @@ export const craftExecutorMethods = {
     guard();
     return checkFn();
   },
-  async syncPlayerInventory(this: any, op: any,ready: any=null,timeoutMs=1500) {
+  async syncPlayerInventory(this: MineflayerDriverHost, op: any,ready: any=null,timeoutMs=1500) {
     const { bot,guard,signal }=op;
     if (!bot._syncWindow) return;
     const deadline=Date.now()+timeoutMs;
@@ -489,14 +490,14 @@ export const craftExecutorMethods = {
       }
     }
   },
-  isProtectedCell(this: any, pos: any,dimension: any) {
+  isProtectedCell(this: MineflayerDriverHost, pos: any,dimension: any) {
     const c=cell(pos);
     if (this.blockPolicy?.isProtected?.({ worldProfile:this.profile.name,dimension,pos:c })) return true;
     const portPolicy=this.navigationPort?.blockPolicy;
     const portProfile=this.navigationPort?.profile ?? this.profile.name;
     return Boolean(portPolicy?.isProtected?.({ worldProfile:portProfile,dimension,pos:c }));
   },
-  findRecipes(this: any, { name,limit=16,useTable=true }: Record<string, any>={}) {
+  findRecipes(this: MineflayerDriverHost, { name,limit=16,useTable=true }: Record<string, any>={}) {
     const bot=this.session?.bot;
     if (!bot?.recipesFor || !bot?.registry) return [];
     const table=useTable

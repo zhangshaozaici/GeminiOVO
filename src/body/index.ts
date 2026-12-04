@@ -1,5 +1,4 @@
 export { BodyPort } from './body-port-base.js';
-export { FakeBodyAdapter } from './testing/fake-body-adapter.js';
 export * from './placement-verifier.js';
 export * from './action-txn.js';
 export * from './protocol/input-763.js';

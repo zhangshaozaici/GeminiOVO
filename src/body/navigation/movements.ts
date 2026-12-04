@@ -28,9 +28,10 @@ import {
   startMove,
   toolAdmits,
 } from './route-policy.js';
-import { groundMoveMethods } from './ground-moves.js';
-import { editMoveMethods } from './edit-moves.js';
-import { verticalMoveMethods } from './vertical-moves.js';
+import { dryDrop, groundCandidates, parkourEdges, stableOutlet, terrainEdges } from './ground-moves.js';
+import { clearanceEdit, cutEdges, digPrice, lowerShaft } from './edit-moves.js';
+import { bridgeEdge, construction, finishMacro, shoreEdges, verticalAscentEdge } from './vertical-moves.js';
+import type { NavigationMovementsHost } from './movements-host.js';
 
 export {
   MiningCache,
@@ -56,7 +57,7 @@ export {
   shaftExit,
 };
 
-export class NavigationMovements {
+export class NavigationMovements implements NavigationMovementsHost {
   terrain: any;
   spec: any;
   blockPolicy: any;
@@ -95,21 +96,21 @@ export class NavigationMovements {
   _sigTerrain: any;
   _fromSig!: string;
 
-  // Mixed-in from ground-moves, edit-moves, vertical-moves
-  groundCandidates!: (from: any) => Generator<any>;
-  dryDrop!: (t: any, from: any, to: any) => boolean;
-  terrainEdges!: (from: any, t: any, water: any, blockedOut?: any) => Generator<any>;
-  parkourEdges!: (from: any, t: any) => Generator<any>;
-  stableOutlet!: (from: any, to: any, primitive?: string) => any;
-  cutEdges!: (from: any, blockedCands: any) => Generator<any>;
-  digPrice!: (t: any, from: any, pos: any, b: any, tools: any, hand: any, medium?: Record<string, any>) => any;
-  clearanceEdit!: (from: any, c: any) => any;
-  lowerShaft!: (from: any, t: any) => any;
-  finishMacro!: (from: any, sequence: any, fields: any) => any;
-  bridgeEdge!: (from: any, macro: any) => any;
-  shoreEdges!: (from: any) => Generator<any>;
-  construction!: (from: any, canOutlet?: (p: any) => boolean, opts?: Record<string, any>) => Generator<any>;
-  verticalAscentEdge!: (label: any) => any;
+  // Delegated move generators and edit planners (explicit typed composition, no prototype mixin)
+  groundCandidates(from: any) { return groundCandidates(this, from); }
+  dryDrop(t: any, from: any, to: any) { return dryDrop(t, from, to); }
+  terrainEdges(from: any, t: any, water: any, blockedOut: any = null) { return terrainEdges(this, from, t, water, blockedOut); }
+  parkourEdges(from: any, t: any) { return parkourEdges(this, from, t); }
+  stableOutlet(from: any, to: any, primitive = 'walk') { return stableOutlet(this, from, to, primitive); }
+  cutEdges(from: any, blockedCands: any) { return cutEdges(this, from, blockedCands); }
+  digPrice(t: any, from: any, pos: any, b: any, tools: any, hand: any, medium?: Record<string, any>) { return digPrice(this, t, from, pos, b, tools, hand, medium); }
+  clearanceEdit(from: any, c: any) { return clearanceEdit(this, from, c); }
+  lowerShaft(from: any, t: any) { return lowerShaft(this, from, t); }
+  finishMacro(from: any, sequence: any, fields: any) { return finishMacro(from, sequence, fields); }
+  bridgeEdge(from: any, macro: any) { return bridgeEdge(this, from, macro); }
+  shoreEdges(from: any) { return shoreEdges(this, from); }
+  construction(from: any, canOutlet: (p: any) => boolean = () => true, opts: Record<string, any> = {}) { return construction(this, from, canOutlet, opts); }
+  verticalAscentEdge(label: any) { return verticalAscentEdge(this, label); }
 
   constructor({
     terrain, spec, blockPolicy, worldProfile, dimension, memory, entities = new EntityIndex(),
@@ -463,10 +464,3 @@ export class NavigationMovements {
     }
   }
 }
-
-Object.assign(
-  NavigationMovements.prototype,
-  groundMoveMethods,
-  editMoveMethods,
-  verticalMoveMethods,
-);

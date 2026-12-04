@@ -8,7 +8,7 @@ import { DaemonCore } from '../../dist/daemon/daemon-core.js';
 import { MemoryStore } from '../../dist/daemon/memory-store.js';
 import { OwnerChatController } from '../../dist/daemon/owner-chat.js';
 import { MissionSupervisor } from '../../dist/daemon/mission-supervisor.js';
-import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
 import { OwnerRegistry } from '../../dist/policy/index.js';
 import { ERROR_CODES as E, EFFECT_CERTAINTY as FX, CONNECTION_STATES as C } from '../../dist/contracts/index.js';
 

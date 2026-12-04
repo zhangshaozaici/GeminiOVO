@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import type { MineflayerDriverHost } from '../driver-types.js';
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
 import { deriveOperationContext } from '../action-txn.js';
 import { notSent, uncertain } from '../placement-verifier.js';
@@ -36,10 +37,10 @@ import {
 } from '../world/driver-helpers.js';
 
 export const digAndPlaceDriverMethods = {
-  authoritativeItems(this: any, bot: any,start=9,end=46) {
+  authoritativeItems(this: MineflayerDriverHost, bot: any,start=9,end=46) {
     return bot.inventory.slots.slice(start,end).filter((i: any)=>i && this.ledger.item(i.slot)?.name===i.name);
   },
-  miningChoice(this: any, block: any,{bot}: Record<string, any>,{requirePick=false,requireHarvestTool=false,requireDrops=false,harvestToolNames=null,medium}: Record<string, any>={}) {
+  miningChoice(this: MineflayerDriverHost, block: any,{bot}: Record<string, any>,{requirePick=false,requireHarvestTool=false,requireDrops=false,harvestToolNames=null,medium}: Record<string, any>={}) {
     const def=bot.registry.blocksByName[block?.name];
     const eligible=(item: any)=>(
       !!def?.harvestTools?.[item?.type] ||
@@ -64,7 +65,7 @@ export const digAndPlaceDriverMethods = {
       details:{reason:'pickaxe_tier'},hint:'Craft or equip a pickaxe of the required tier.',
     });
   },
-  async prepareMining(this: any, target: any,op: any,requirePick: any,requireDrops: any,requireHarvestTool=false,harvestToolNames=null) {
+  async prepareMining(this: MineflayerDriverHost, target: any,op: any,requirePick: any,requireDrops: any,requireHarvestTool=false,harvestToolNames=null) {
     const choice=this.miningChoice(target,op,{requirePick,requireDrops,requireHarvestTool,harvestToolNames});
     if (choice.reason==='pickaxe_tier') throw this.missingPick(target.name);
     if (!Number.isFinite(choice.timeMs)) throw error(E.BAD_ARGUMENT,'Block cannot be broken.',undefined);
@@ -84,7 +85,7 @@ export const digAndPlaceDriverMethods = {
       throw err;
     }
   },
-  workHit(this: any, mode: any,pos: any,bot: any,opts?: any) {
+  workHit(this: MineflayerDriverHost, mode: any,pos: any,bot: any,opts?: any) {
     return this.geometry().hit(mode,WorldGeometry.pose(bot.entity),pos,opts);
   },
   sendLookPacket(yaw: any,pitch: any,op: any) {
@@ -96,7 +97,7 @@ export const digAndPlaceDriverMethods = {
       pitch:-pitch*180/Math.PI,onGround:!!bot.entity.onGround}))===false)
       throw notSent(error(E.OUT_OF_REACH,'The server-facing rotation was not dispatched.',undefined));
   },
-  async aimOnWire(this: any, point: any,op: any,{yawHint,pitchHint}: Record<string, any>={}) {
+  async aimOnWire(this: MineflayerDriverHost, point: any,op: any,{yawHint,pitchHint}: Record<string, any>={}) {
     const {bot,wait,guard}=op;
     if(Number.isFinite(yawHint) || Number.isFinite(pitchHint)) {
       if(typeof bot.look!=='function')throw notSent(error(E.NO_PLACEMENT_POSE,'This host cannot orient a placement.',undefined));
@@ -107,7 +108,7 @@ export const digAndPlaceDriverMethods = {
     const [yaw,pitch]=lookAngles(bot.entity,point);
     this.sendLookPacket?.(yawHint??yaw,pitchHint??pitch,op);
   },
-  placementGeometry(this: any, packet: any) {
+  placementGeometry(this: MineflayerDriverHost, packet: any) {
     const {pos,block}=packet, t=this.terrain();
     const spec=packet.placementSpec??packet.spec??((packet.props || !t.describe(block).isFullBlock &&
       block!=='torch' && block!=='soul_torch')?compilePlacementSpec(t,{pos,block,props:packet.props??packet.footprint
@@ -122,7 +123,7 @@ export const digAndPlaceDriverMethods = {
       throw notSent(error(E.BAD_ARGUMENT,'Placement footprint does not match the block and anchor.',undefined));
     return {opts,cells,footprint};
   },
-  authorizePlacementCells(this: any, cells: any,dimension: any,_opts?: any) {
+  authorizePlacementCells(this: MineflayerDriverHost, cells: any,dimension: any,_opts?: any) {
     const policy=this.navigationPort?.blockPolicy??this.blockPolicy, profile=this.navigationPort?.profile??this.profile.name;
     const t=this._placementTerrain();
     for(const pos of cells) {
@@ -136,7 +137,7 @@ export const digAndPlaceDriverMethods = {
     }
     return t;
   },
-  placeHit(this: any, pos: any,bot: any,allowSupport: any,sneaking: any,witness?: any,options: Record<string, any>={}) {
+  placeHit(this: MineflayerDriverHost, pos: any,bot: any,allowSupport: any,sneaking: any,witness?: any,options: Record<string, any>={}) {
     const geometry=options.placementTerrain?new WorldGeometry(options.placementTerrain):this.geometry(), pose=WorldGeometry.pose(bot.entity);
     // The input reaches the server before our crouch metadata may come back.
     // Until it does, use a point valid at both observed and crouched eye heights.
@@ -148,7 +149,7 @@ export const digAndPlaceDriverMethods = {
       : (crouchAccept ?? customAccept ?? undefined);
     return geometry.ready('place',pose,pos,{...options,allowSupport,witness,jump:Boolean(options.allowJump ?? options.jump),sneak:sneaking,acceptHit});
   },
-  aimPlacement(this: any, hit: any,op: any) {
+  aimPlacement(this: MineflayerDriverHost, hit: any,op: any) {
     return this.aimOnWire(hit.point,op,hit);
   },
   placementOrientationMatches(bot: any,hit: any) {
@@ -156,7 +157,7 @@ export const digAndPlaceDriverMethods = {
     return (!Number.isFinite(hit.yawHint) || Math.abs(Math.atan2(Math.sin(d),Math.cos(d)))<.06) &&
       (!Number.isFinite(hit.pitchHint) || Math.abs(pitch-hit.pitchHint)<.06);
   },
-  async prepareJumpPlacement(this: any, op: any,hit: any,options: Record<string, any>={}) {
+  async prepareJumpPlacement(this: MineflayerDriverHost, op: any,hit: any,options: Record<string, any>={}) {
     const {
       pos=null,
       placePos=null,
@@ -274,7 +275,7 @@ export const digAndPlaceDriverMethods = {
     Object.defineProperty(out,'hit',{ value:resolvedHit,enumerable:false,configurable:true });
     return out;
   },
-  preparePlacement(this: any, packet: any,ctx: any) {
+  preparePlacement(this: MineflayerDriverHost, packet: any,ctx: any) {
     return this.operation(ctx,async (op: any)=>{
       const {bot,guard}=op,{pos,block,pose,allowSupport}=packet;
       op._trackMutationOnly=true;
@@ -330,7 +331,7 @@ export const digAndPlaceDriverMethods = {
       } finally {if(!prepared)release();}
     });
   },
-  placementInput(this: any, packet: any,ctx: any) {
+  placementInput(this: MineflayerDriverHost, packet: any,ctx: any) {
     ctx.guard();
     if (this.prepared?.packet!==packet || packet.epoch!==this.epoch) throw interrupted();
     const {guard,hit,sneaking,opts,cells,material,dimension}=this.prepared, bot=this.bot;
@@ -344,15 +345,15 @@ export const digAndPlaceDriverMethods = {
       throw error(E.NO_PLACEMENT_POSE,'Placement pose or held stack changed.',undefined);
     guard();
     return ()=>dispatchInput(ctx,()=>{
-      const projected=this.session.projectedPlaces;
-      for(const p of cells)projected.add(key(p));
+      const projected=this.session?.projectedPlaces;
+      if(projected)for(const p of cells)projected.add(key(p));
       const sent=bot._genericPlace(support,vec(live.normal),{forceLook:'ignore',swingArm:'right',delta:vec(live.delta)});
-      if(sent===false)for(const p of cells)projected.delete(key(p));
+      if(sent===false && projected)for(const p of cells)projected.delete(key(p));
       else if (ctx && typeof ctx==='object') ctx._mutated=true;
       return sent;
     });
   },
-  sendPlacement(this: any, packet: any,ctx: any) {
+  sendPlacement(this: MineflayerDriverHost, packet: any,ctx: any) {
     const prepared=this.prepared;
     if(prepared?.packet!==packet || !prepared.opts?.footprint)return this.placementInput(packet,ctx)();
     // Direct physical callers can opt into the same authoritative fence as
@@ -365,8 +366,8 @@ export const digAndPlaceDriverMethods = {
       beforeSend:()=>{ctx.guard();this.authorizePlacementCells(prepared.cells,dimension,prepared.opts);}},send);
   },
 
-  inDigReach(this: any, bot: any,b: any) { return Boolean(b && this.workHit('dig',b.position,bot)); },
-  workWitness(this: any, mode: any,pos: any,bot: any,block: any,{view=this.terrain(),prior,recheck=false}: Record<string, any>={}) {
+  inDigReach(this: MineflayerDriverHost, bot: any,b: any) { return Boolean(b && this.workHit('dig',b.position,bot)); },
+  workWitness(this: MineflayerDriverHost, mode: any,pos: any,bot: any,block: any,{view=this.terrain(),prior,recheck=false}: Record<string, any>={}) {
     if (view.isWriteFenced(pos) || view.at(pos).fenced) return {ok:false,reason:'write_fence',blockerPos:pos};
     const pose={...WorldGeometry.pose(bot.entity),feet:xyz(bot.entity.position)}, geom=new WorldGeometry(view);
     const scope: Record<string, any>={epoch:this.epoch,dimension:bot.game?.dimension,sectionRev:this.worldQuery.localSectionRev(pos,1),
@@ -382,7 +383,7 @@ export const digAndPlaceDriverMethods = {
     if (recheck && !hit) return {ok:false,reason:'no_approach_stance',blockerPos:pos};
     return {ok:true,witness:{...scope,pose,hit:reach.hit}};
   },
-  async approachBlock(this: any, pos: any,name: any,op: any,{mode='dig',exclude,accept=null,direct=false}: Record<string, any>={}) {
+  async approachBlock(this: MineflayerDriverHost, pos: any,name: any,op: any,{mode='dig',exclude,accept=null,direct=false}: Record<string, any>={}) {
     const {bot,guard}=op;
     const view=this.terrain();
     const accepted=(b: any)=>{
@@ -416,10 +417,10 @@ export const digAndPlaceDriverMethods = {
     if (live.reason!=='out_of_reach' || result.reached) return live;
     return {ok:false,reason:'no_approach_stance',...(result.diagnosis?.blocker && {blockerPos:result.diagnosis.blocker})};
   },
-  async pickup(this: any, opts: Record<string, any>={},op: Record<string, any>={}) {
+  async pickup(this: MineflayerDriverHost, opts: Record<string, any>={},op: Record<string, any>={}) {
     return this.pickupController.pickup(opts ?? {}, op ?? {});
   },
-  coupledDigCells(this: any, block: any,pos: any) {
+  coupledDigCells(this: MineflayerDriverHost, block: any,pos: any) {
     const desc=this.terrain().describe(block);
     const name=desc.name ?? block?.name;
     if (!name) return [pos];
@@ -439,7 +440,7 @@ export const digAndPlaceDriverMethods = {
     }
     return [pos];
   },
-  compatibleDigTarget(this: any, target: any,live: any,op: any,{ requirePick=false, requireHarvestTool=false, requireDrops=false, harvestToolNames=null }: Record<string, any>={}) {
+  compatibleDigTarget(this: MineflayerDriverHost, target: any,live: any,op: any,{ requirePick=false, requireHarvestTool=false, requireDrops=false, harvestToolNames=null }: Record<string, any>={}) {
     const { bot }=op;
     const lName=live ? normalize(live.name) : null;
     const changed=(changedDigTarget as any)(live);
@@ -459,7 +460,7 @@ export const digAndPlaceDriverMethods = {
     if (!Number.isFinite(choice.timeMs)) return { ok:false, reason:'unbreakable', live };
     return { ok:true, live };
   },
-  _quoteDigTarget(this: any, bot: any,pos: any,op: Record<string, any>={},opts: Record<string, any>={}) {
+  _quoteDigTarget(this: MineflayerDriverHost, bot: any,pos: any,op: Record<string, any>={},opts: Record<string, any>={}) {
     const view=opts.view ?? this.terrain();
     const raw=opts.block ?? this.rawBlock(pos);
     const items=this.authoritativeItems(bot);
@@ -516,7 +517,7 @@ export const digAndPlaceDriverMethods = {
       verifiedHit:opts.verifiedHit,
     });
   },
-  async cutBlock(this: any, target: any,pos: any,op: any,authorize: any,verifier: any,{requirePick=false,requireHarvestTool=false,requireDrops=false,harvestToolNames=null,expectedBlock,witness,afterBreak}: Record<string, any>={}) {
+  async cutBlock(this: MineflayerDriverHost, target: any,pos: any,op: any,authorize: any,verifier: any,{requirePick=false,requireHarvestTool=false,requireDrops=false,harvestToolNames=null,expectedBlock,witness,afterBreak}: Record<string, any>={}) {
     const {bot,guard,signal,wait}=op;
     const checkTarget=()=>{
       guard();
@@ -642,11 +643,11 @@ export const digAndPlaceDriverMethods = {
       if (signal.aborted && bot.targetDigBlock) bot.stopDigging();
     }
   },
-  dropNames(this: any, name: any,item: any) {
+  dropNames(this: MineflayerDriverHost, name: any,item: any) {
     const silk=item?.enchants?.some((e: any)=>e.name==='silk_touch');
     return new Set((this.data.blockLoot[name]?.drops??[]).filter((d: any)=>!(silk?d.noSilkTouch:d.silkTouch)).map((d: any)=>d.item));
   },
-  digAt(this: any, {x,y,z}: Record<string, any>,ctx: any,authorizeCell: any,verifier=this.verifier) {
+  digAt(this: MineflayerDriverHost, {x,y,z}: Record<string, any>,ctx: any,authorizeCell: any,verifier=this.verifier) {
     return this.operation(ctx,async (op: any)=>{
       op._trackMutationOnly=true;
       const {bot,guard}=op,pos={x,y,z},target=this.rawBlock(pos);

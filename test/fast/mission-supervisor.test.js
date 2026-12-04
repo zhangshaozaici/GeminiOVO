@@ -14,7 +14,7 @@ import { loadPlaybookRuntime } from '../../dist/runner/playbook-loader.js';
 import { ScriptRunner } from '../../dist/runner/index.js';
 import { PLAYBOOK_MODULES, createHelpers } from '../../dist/runner/playbooks/index.js';
 import { DaemonCore } from '../../dist/daemon/index.js';
-import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
 
 test('P1-3 resolveAvoidHeading & MissionSupervisor make_room recovery canonicalize yaw/vectors to { x, z }', async () => {
   const fromSnap = resolveAvoidHeading(null, { yaw: 0 });

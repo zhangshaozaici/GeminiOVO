@@ -22,7 +22,7 @@ import {
   findReachableAir,
   isSafeToBreak,
 } from '../../dist/runner/playbooks/index.js';
-import { FakeBodyAdapter } from '../../dist/body/index.js';
+import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
 import {
   EFFECT_CERTAINTY as FX,
   KNOWN_SMELT_OUTPUTS,

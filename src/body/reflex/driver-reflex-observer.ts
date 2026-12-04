@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { MineflayerDriverHost } from '../driver-types.js';
 import { isHighValueDrop } from '../../contracts/index.js';
 import { dropApproachKey } from '../inventory/pickup.js';
 import { isEyeSubmerged } from '../world/work-quote.js';
@@ -39,32 +40,32 @@ import {
 } from '../world/driver-helpers.js';
 
 export const driverReflexObserverMethods = {
-  markRelated(this: any, entity: any) {
+  markRelated(this: MineflayerDriverHost, entity: any) {
     const ids=this.session?.relatedEntityIds;
     if (!ids || entity?.id==null) return;
     ids.delete(entity.id); ids.set(entity.id,Date.now()+15000);
     if (ids.size>64) ids.delete(ids.keys().next().value);
   },
-  ownOxygenLevel(this: any) {
+  ownOxygenLevel(this: MineflayerDriverHost) {
     const s=this.session;
     if (!s) return null;
     return s.suppressForeignBreath
       ? (s.suppressForeignBreath.prevOxygen ?? s.ownOxygenLevel ?? null)
       : (s.ownOxygenLevel ?? s.bot?.oxygenLevel ?? null);
   },
-  ownAirSupply(this: any, bot=this.bot) {
+  ownAirSupply(this: MineflayerDriverHost, bot=this.bot) {
     const s=this.session;
     if (!s) return null;
     if (Number.isFinite(s.airSupply)) return s.airSupply;
     const ox=this.ownOxygenLevel();
     return Number.isFinite(ox) ? Math.max(0,ox)*15 : null;
   },
-  _effectiveDamageSourceId(this: any, s: any,now=Date.now()) {
+  _effectiveDamageSourceId(this: MineflayerDriverHost, s: any,now=Date.now()) {
     return s?.lastDamageSourceId!=null && Number.isFinite(s.lastDamageSourceAt) && now-s.lastDamageSourceAt<=1000
       ? s.lastDamageSourceId
       : null;
   },
-  _inferDamageCause(this: any, s: any,bot: any,now=Date.now()) {
+  _inferDamageCause(this: MineflayerDriverHost, s: any,bot: any,now=Date.now()) {
     if (this._effectiveDamageSourceId(s,now)!=null) return null;
     const activeType=s?.lastDamageType && Number.isFinite(s?.lastDamageTypeAt) && now-s.lastDamageTypeAt<=1000
       ? s.lastDamageType
@@ -78,7 +79,7 @@ export const driverReflexObserverMethods = {
     }
     return null;
   },
-  _recordDamageSample(this: any, s: any,bot: any,now=Date.now()) {
+  _recordDamageSample(this: MineflayerDriverHost, s: any,bot: any,now=Date.now()) {
     if (Number.isFinite(bot?.health) && s.damageTracker.lastHp!=null && bot.health>s.damageTracker.lastHp) {
       s.lastDamageSourceId=null;
       s.lastDamageSourceAt=null;
@@ -95,7 +96,7 @@ export const driverReflexObserverMethods = {
     }
     return absorption;
   },
-  combatEntities(this: any, radius: any,bot=this.bot,checkSight=true,sharedGeometry=null,{sightFilter=null,rawEntities=null}: Record<string, any>={}) {
+  combatEntities(this: MineflayerDriverHost, radius: any,bot=this.bot,checkSight=true,sharedGeometry=null,{sightFilter=null,rawEntities=null}: Record<string, any>={}) {
     const s=this.session, pose=this.workPose();
     const g=checkSight ? (sharedGeometry ?? new WorldGeometry(this.terrain().cached())) : null;
     const source=rawEntities ?? Object.values(bot.entities??{});
@@ -115,7 +116,7 @@ export const driverReflexObserverMethods = {
         ...(geom&&{hasLineOfSight:geom.visible,reachDistance:geom.distance})};
     });
   },
-  computeThreatSample(this: any, s: any,bot: any,now=Date.now(),{radius=24,geometry=null,threatsOverride=null,rawEntities=null,checkSight=true}: Record<string, any>={}) {
+  computeThreatSample(this: MineflayerDriverHost, s: any,bot: any,now=Date.now(),{radius=24,geometry=null,threatsOverride=null,rawEntities=null,checkSight=true}: Record<string, any>={}) {
     const absorption=this._recordDamageSample(s,bot,now);
     const slotName=(dest: any)=>this.ledger.item(dest==='hand'?handSlot(bot):(equipmentSlots as Record<string, number>)[dest])?.name??null;
     const equipment={
@@ -163,7 +164,7 @@ export const driverReflexObserverMethods = {
     s.lastThreatSample=sample;
     return sample;
   },
-  recordForegroundAnchor(this: any, sessionOrOpts: any=null,botArg: any=null,optsArg: Record<string, any>={}) {
+  recordForegroundAnchor(this: MineflayerDriverHost, sessionOrOpts: any=null,botArg: any=null,optsArg: Record<string, any>={}) {
     const singleArg=botArg==null && sessionOrOpts!==this.session && (!sessionOrOpts || !('gate' in sessionOrOpts));
     const s=singleArg ? this.session : sessionOrOpts;
     const bot=singleArg ? s?.bot : botArg;
@@ -181,27 +182,27 @@ export const driverReflexObserverMethods = {
       provisional:Boolean(provisional),at:now,epoch:this.epoch,stopGeneration:this.stopGeneration});
     s.foregroundAnchors=anchors.slice(-8);
   },
-  foregroundAnchors(this: any, s: any,now: any) {
+  foregroundAnchors(this: MineflayerDriverHost, s: any,now: any) {
     return s.foregroundAnchors.filter((a: any)=>a.epoch===this.epoch && a.stopGeneration===this.stopGeneration && now-a.at<=15000);
   },
-  recentAttackers(this: any, s: any,bot: any,now: any) {
+  recentAttackers(this: MineflayerDriverHost, s: any,bot: any,now: any) {
     for(const [id,hit] of s.attackers) if(now-hit.at>4000 || hit.entity!==bot.entities[id])s.attackers.delete(id);
     return new Set(s.attackers.keys());
   },
-  currentHazard(this: any) {
+  currentHazard(this: MineflayerDriverHost) {
     const s=this.session, bot=s?.bot;
     if(!s || s.ended || !s.gate?.done || !bot?.entity?.position || bot.health<=0)return null;
     return new Locomotion({t:this.terrain(),bot,source:this}).hazard();
   },
-  hasActiveHazard(this: any, hazard?: any) {
+  hasActiveHazard(this: MineflayerDriverHost, hazard?: any) {
     const current=this.currentHazard();
     return Boolean(current && (!hazard || current===hazard));
   },
-  activeLeash(this: any, bot=this.bot) {
+  activeLeash(this: MineflayerDriverHost, bot=this.bot) {
     return this.autonomy.resolveActiveLeash({profile:this.profile.name,dimension:bot.game.dimension,
       epoch:this.epoch,stopGeneration:this.stopGeneration});
   },
-  activeReflexOwner(this: any, s: any) {
+  activeReflexOwner(this: MineflayerDriverHost, s: any) {
     const arbiter=this.navigationPort?.fallWaterAuthority?.arbiter ?? this._hostArbiter;
     const lease=arbiter?.lease;
     const pausedLease=arbiter?.pausedLease;
@@ -221,7 +222,7 @@ export const driverReflexObserverMethods = {
       foregroundActive:hostFg || pausedFg || (writeTier!=null && writeTier<=T.COGNITIVE_TASK),
     };
   },
-  returnPending(this: any, bot: any) {
+  returnPending(this: MineflayerDriverHost, bot: any) {
     if(this.stopLatch.halted)return false;
     const leash=this.activeLeash(bot);
     if(!leash)return false;
@@ -237,7 +238,7 @@ export const driverReflexObserverMethods = {
     const range=Math.min(4,Math.max(1,Math.floor((leash.radius??0)*.25)||1));
     return Boolean(sameIntent && intent?.inProgress && distance(bot.entity.position,leash.pos)>range);
   },
-  _planDrowningEscape(this: any, motion: any) {
+  _planDrowningEscape(this: MineflayerDriverHost, motion: any) {
     const {bot}=motion, items=this.authoritativeItems(bot);
     const airSupply=motion.airSupply(), oxygenLevel=motion.oxygenLevel();
     return planBreathEscape(motion.t.cached(),{
@@ -258,14 +259,14 @@ export const driverReflexObserverMethods = {
       dropNames:(n: any,it: any)=>this.dropNames(n,it),
     });
   },
-  _sampleReflexMotion(this: any, motion: any) {
+  _sampleReflexMotion(this: MineflayerDriverHost, motion: any) {
     // Share one search within this observation only. Pre-revoke and post-handover
     // samples (and the executor's own validation) still read the current world.
     let breath;
     const hazard=motion.hazard({breathPlan:()=>breath ??= this._planDrowningEscape(motion)});
     return {hazard,breath};
   },
-  vitalExits(this: any, motion: any,hazard: any,breath?: any) {
+  vitalExits(this: MineflayerDriverHost, motion: any,hazard: any,breath?: any) {
     const t=motion.t.cached(), origin=cell(motion.feet), bot=motion.bot;
     let plans=[];
     if(hazard==='drowning') {
@@ -296,13 +297,13 @@ export const driverReflexObserverMethods = {
         exitKey:key(cell(plan.pos)),stateSig:signature.join('|')};
     });
   },
-  reflexObservation(this: any, candidates: any,s: any,bot: any,threatSample: any) {
+  reflexObservation(this: MineflayerDriverHost, candidates: any,s: any,bot: any,threatSample: any) {
     const pos=xyz(bot.entity.position), dimension=bot.game.dimension, profile=this.profile.name;
     const localSectionRev=threatSample.scope?.localSectionRev ?? this.worldQuery?.localSectionRev?.(pos,1) ?? this.worldQuery?.sectionRev ?? 0;
     Object.assign(candidates,{threatSample,pos,dimension,profile,
       localSectionRev,sectionRev:threatSample.scope?.sectionRev??this.worldQuery.sectionRev??0});
   },
-  _canAuthorizeDigCell(this: any, pos: any,bot=this.bot) {
+  _canAuthorizeDigCell(this: MineflayerDriverHost, pos: any,bot=this.bot) {
     const c=cell(pos);
     const dim=bot?.game?.dimension ?? this.session?.dimension ?? 'overworld';
     if (this.isProtectedCell(c,dim)) return false;
@@ -318,7 +319,7 @@ export const driverReflexObserverMethods = {
     }
     return true;
   },
-  proposeVital(this: any, candidates: any,motion: any,hazard: any,breath?: any) {
+  proposeVital(this: MineflayerDriverHost, candidates: any,motion: any,hazard: any,breath?: any) {
     const [first,...alternates]=this.vitalExits(motion,hazard,breath);
     const air=motion.airSupply();
     const critical=hazard==='drowning' && Number.isFinite(air) && air<=45;
@@ -388,7 +389,7 @@ export const driverReflexObserverMethods = {
       }
     }
   },
-  stampReflex(this: any, s: any,proposal: any,obs: any) {
+  stampReflex(this: MineflayerDriverHost, s: any,proposal: any,obs: any) {
     const {id,args,tier,epoch,stopGeneration,sampleAt,safeOnly,ruleId}=proposal;
     const stamped: Record<string, any>={id,args,tier,epoch,stopGeneration,sampleAt,safeOnly,ruleId,
       pos:obs.pos,dimension:obs.dimension,profile:obs.profile,sectionRev:obs.sectionRev,
@@ -407,7 +408,7 @@ export const driverReflexObserverMethods = {
     if(s.reflexProposals.length>8)s.reflexProposals.shift();
     return stamped;
   },
-  reflexContext(this: any, id: any,args: any,ctx: Record<string, any>={}) {
+  reflexContext(this: MineflayerDriverHost, id: any,args: any,ctx: Record<string, any>={}) {
     const entries=this.session?.reflexProposals??[], gen=ctx.stopGeneration??this.stopGeneration;
     const recent=(entry: any)=>entry.id===id && entry.epoch===(ctx.epoch??this.epoch) && entry.stopGeneration===gen;
     const wantedExitKey=ctx.reflexExitKey ?? ctx.reflexIntent?.exitKey;
@@ -451,7 +452,7 @@ export const driverReflexObserverMethods = {
     }
     return ctx.reflexIntent && typeof ctx.reflexIntent==='object' ? ctx.reflexIntent : null;
   },
-  _planDefense(this: any, s: any,bot: any,now: any,entities: any,recent: any,threatSample: any) {
+  _planDefense(this: MineflayerDriverHost, s: any,bot: any,now: any,entities: any,recent: any,threatSample: any) {
     const pos=bot.entity.position, defs=this.data.entitiesByName;
     const qb=bot.quickBarSlot ?? 0;
     const cacheKey=`${this.ledger.seq}|${this.ledger.armorSeq}|${this.ledger.windowGeneration}|${qb}`;
@@ -496,7 +497,7 @@ export const driverReflexObserverMethods = {
     }
     return { plan,kit,threats:plan.decision.snapshot.contacts };
   },
-  _applyDefensePlan(this: any, add: any,s: any,bot: any,plan: any,{entities,recent,threatSample,idleCheckpoint,foregroundActive,returning,kit}: Record<string, any>) {
+  _applyDefensePlan(this: MineflayerDriverHost, add: any,s: any,bot: any,plan: any,{entities,recent,threatSample,idleCheckpoint,foregroundActive,returning,kit}: Record<string, any>) {
     const pos=bot.entity.position;
     const foregroundCalmGate=(e: any)=>{
       if (!foregroundActive) return true;
@@ -549,7 +550,7 @@ export const driverReflexObserverMethods = {
     }
     return null;
   },
-  resampleReflex(this: any, intent: any,ctx: Record<string, any>={}) {
+  resampleReflex(this: MineflayerDriverHost, intent: any,ctx: Record<string, any>={}) {
     const s=this.session, bot=s?.bot;
     if(!s || s.ended || !s.gate?.done || !bot?.entity?.position || bot.health<=0)return null;
     const epoch=ctx.epoch ?? this.epoch;
@@ -580,7 +581,7 @@ export const driverReflexObserverMethods = {
     if(!accepted || (proposal.tier!==T.THREAT_RESPONSE && proposal.tier!==T.VITAL_ESCAPE))return null;
     return this.stampReflex(s,proposal,candidates);
   },
-  _canRunCosmeticGaze(this: any, s: any,bot: any,{ allowExpressLease=false }: Record<string, any>={}) {
+  _canRunCosmeticGaze(this: MineflayerDriverHost, s: any,bot: any,{ allowExpressLease=false }: Record<string, any>={}) {
     const lease=this._hostArbiter?.lease;
     const pausedLease=this._hostArbiter?.pausedLease;
     const leaseBlocks=Boolean(lease && !(allowExpressLease && lease.action==='express')) || Boolean(pausedLease);
@@ -592,10 +593,10 @@ export const driverReflexObserverMethods = {
       !leaseBlocks && !this._isForegroundActive?.()
     );
   },
-  _cancelSmoothGaze(this: any, s=this.session) {
+  _cancelSmoothGaze(this: MineflayerDriverHost, s=this.session) {
     if (s) s.gaze=null;
   },
-  _stepCosmeticLook(this: any, bot: any,yaw: any,pitch: any) {
+  _stepCosmeticLook(this: MineflayerDriverHost, bot: any,yaw: any,pitch: any) {
     if (!bot?.entity) return false;
     bot.entity.yaw=yaw;
     bot.entity.pitch=pitch;
@@ -612,7 +613,7 @@ export const driverReflexObserverMethods = {
     }
     return false;
   },
-  _startSmoothGaze(this: any, s: any,bot: any,{ targetId=null,yaw=null,pitch=null,stepImmediately=false,allowExpressLease=false }: Record<string, any>={},now=Date.now()) {
+  _startSmoothGaze(this: MineflayerDriverHost, s: any,bot: any,{ targetId=null,yaw=null,pitch=null,stepImmediately=false,allowExpressLease=false }: Record<string, any>={},now=Date.now()) {
     if (!this._canRunCosmeticGaze(s,bot,{ allowExpressLease })) return false;
     let tyaw=yaw, tpitch=pitch;
     if (targetId!=null) {
@@ -626,7 +627,7 @@ export const driverReflexObserverMethods = {
     if (stepImmediately) this._tickSmoothGaze(s,bot,now);
     return true;
   },
-  _tickSmoothGaze(this: any, s: any,bot: any,now=Date.now()) {
+  _tickSmoothGaze(this: MineflayerDriverHost, s: any,bot: any,now=Date.now()) {
     const gaze=s?.gaze;
     if (!gaze) return;
     if (!s.gate?.done || bot.health<=0 || !this._canRunCosmeticGaze(s,bot,{ allowExpressLease:Boolean(gaze.allowExpressLease) }) || now>=gaze.expiresAt) {
@@ -658,7 +659,7 @@ export const driverReflexObserverMethods = {
     const nextPitch=Math.max(-Math.PI/2,Math.min(Math.PI/2,curPitch+stepPitch));
     this._stepCosmeticLook(bot,nextYaw,nextPitch);
   },
-  checkAmbienceEvents(this: any, s: any,bot: any,now: any,emit: any,playerEntries: any=null) {
+  checkAmbienceEvents(this: MineflayerDriverHost, s: any,bot: any,now: any,emit: any,playerEntries: any=null) {
     const amb=s.ambience;
     if (!amb) return;
     const weather=(bot.thunderState>0) ? 'thunder' : (bot.isRaining || bot.rainState>0) ? 'rain' : 'clear';
@@ -718,10 +719,10 @@ export const driverReflexObserverMethods = {
     }
     amb.tickCount++;
   },
-  _tacticalRevision(this: any, s: any,bot: any,sectionRev=this.worldQuery.localSectionRev(bot.entity.position,1)) {
+  _tacticalRevision(this: MineflayerDriverHost, s: any,bot: any,sectionRev=this.worldQuery.localSectionRev(bot.entity.position,1)) {
     return `${sectionRev}|${this.ledger.revision}|${s.entitySpawnSeq}`;
   },
-  _sampleTactical(this: any, s: any,bot: any,t: any,now: any,threatSample: any,drops: any,sectionRev?: any) {
+  _sampleTactical(this: MineflayerDriverHost, s: any,bot: any,t: any,now: any,threatSample: any,drops: any,sectionRev?: any) {
     const dimension=this.dimension(), revision=this._tacticalRevision(s,bot,sectionRev);
     if (s.tactical.frame && s.tactical.frame.dimension!==dimension) s.tactical=new TacticalContext();
     if (!s.tactical.due(now,revision,ROUTINE_REFLEX_INTERVAL_MS)) return;
@@ -730,7 +731,7 @@ export const driverReflexObserverMethods = {
       query:this.worldQuery,ledger:this.ledger,data:this.data,drops,threatSample,revision,
       lastDeathHint:s.lastDeathHint,home:this.profile.home,ultrawarm:s.ultrawarm===true});
   },
-  tacticalFrame(this: any) {
+  tacticalFrame(this: MineflayerDriverHost) {
     const s=this.session, bot=s?.bot, input=s?.tacticalInputs;
     if (!s?.gate?.done || s.ended || s.waitingPhysicsAfterRespawn || bot.health<=0 ||
         !input || input.dimension!==this.dimension() || input.spawnSeq!==s.entitySpawnSeq) return null;
@@ -738,7 +739,7 @@ export const driverReflexObserverMethods = {
       this._sampleTactical(s,bot,this.terrain().cached(),Date.now(),input.threatSample,input.drops);
     return s.tactical.read(this.epoch,input.dimension);
   },
-  observeReflex(this: any, s: any,bot: any,now: any,emit: any,{ forceEval=false }: Record<string, any>={}) {
+  observeReflex(this: MineflayerDriverHost, s: any,bot: any,now: any,emit: any,{ forceEval=false }: Record<string, any>={}) {
     if(!s.gate?.done || !bot.entity?.position || bot.health<=0)return;
     const t=this.terrain().cached(), motion=new Locomotion({t,bot,source:this}), feet=cell(bot.entity.position);
     if(!t.at(feet).loaded || !t.at(motion.eye()).loaded) {
@@ -933,7 +934,7 @@ export const driverReflexObserverMethods = {
       const idleReady=idleCheckpoint&&!foregroundActive&&!returning&&!underThreat&&!inWater&&motion.stance()&&
         !s.activeWrite && !s.combat && !this.stopLatch.halted && !candidates.size &&
         !threatSample.threats.length && !threatSample.damageWindow.totalLoss;
-      if (idleReady) candidates.idleChoices=(function* (this: any) {
+      if (idleReady) candidates.idleChoices=(function* (this: MineflayerDriverHost) {
         const anchors=this.foregroundAnchors(s,now);
         const priority=(drop: any)=>isHighValueDrop(drop.item) ? 0 : 1;
         dropsWithin6.sort((a,b)=>priority(a)-priority(b) || a.distance-b.distance || a.id-b.id);

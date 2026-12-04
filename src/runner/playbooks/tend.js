@@ -4,29 +4,8 @@ export const META = Object.freeze({
   description: 'Bounded crop harvesting, replanting, and repeatable world/entity interactions.',
 });
 
-const CROP_CATALOG = Object.freeze({
-  wheat: { matureAge: 7, seed: 'wheat_seeds', drops: ['wheat', 'wheat_seeds'], support: 'farmland' },
-  carrots: { matureAge: 7, seed: 'carrot', drops: ['carrot'], support: 'farmland' },
-  potatoes: { matureAge: 7, seed: 'potato', drops: ['potato', 'poisonous_potato'], support: 'farmland' },
-  beetroots: { matureAge: 3, seed: 'beetroot_seeds', drops: ['beetroot', 'beetroot_seeds'], support: 'farmland' },
-  nether_wart: { matureAge: 3, seed: 'nether_wart', drops: ['nether_wart'], support: 'soul_sand' },
-  sugar_cane: { seed: 'sugar_cane', drops: ['sugar_cane'], support: 'riverbank' },
-  pumpkin_stem: { seed: 'pumpkin_seeds', drops: ['pumpkin'], support: 'farmland', fruit: 'pumpkin' },
-  melon_stem: { seed: 'melon_seeds', drops: ['melon_slice'], support: 'farmland', fruit: 'melon' },
-});
-
-const SEED_TO_CROP = Object.freeze({
-  wheat_seeds: 'wheat',
-  carrot: 'carrots',
-  potato: 'potatoes',
-  beetroot_seeds: 'beetroots',
-  beetroot: 'beetroots',
-  nether_wart: 'nether_wart',
-  pumpkin: 'pumpkin_stem',
-  pumpkin_seeds: 'pumpkin_stem',
-  melon: 'melon_stem',
-  melon_seeds: 'melon_stem',
-});
+const cropCatalog = () => globalThis.__SURVIVAL_CATALOGS.CROP_CATALOG;
+const seedToCrop = () => globalThis.__SURVIVAL_CATALOGS.SEED_TO_CROP;
 const TILLABLE = new Set(['dirt', 'grass_block', 'dirt_path', 'coarse_dirt', 'rooted_dirt']);
 const REED_SOIL = new Set(['grass_block', 'dirt', 'coarse_dirt', 'rooted_dirt', 'podzol', 'mycelium', 'moss_block', 'sand', 'red_sand', 'mud']);
 const FRUIT_SOIL = new Set(['grass_block', 'dirt', 'coarse_dirt', 'rooted_dirt', 'podzol', 'mycelium', 'farmland', 'moss_block', 'mud']);
@@ -42,10 +21,11 @@ const MILK_ANIMALS = new Set(['cow', 'mooshroom', 'goat']);
 function resolveCropAndSeed(rawCropOrSeed, explicitSeed) {
   const cleanTarget = typeof rawCropOrSeed === 'string' ? rawCropOrSeed.trim().replace(/^minecraft:/, '') : '';
   const cleanSeed = typeof explicitSeed === 'string' ? explicitSeed.trim().replace(/^minecraft:/, '') : '';
-  const cropBlock = CROP_CATALOG[cleanTarget]
+  const catalog = cropCatalog();
+  const cropBlock = catalog[cleanTarget]
     ? cleanTarget
-    : SEED_TO_CROP[cleanTarget] ?? SEED_TO_CROP[cleanSeed] ?? (cleanTarget || 'wheat');
-  const spec = CROP_CATALOG[cropBlock] ?? null;
+    : seedToCrop()[cleanTarget] ?? seedToCrop()[cleanSeed] ?? (cleanTarget || 'wheat');
+  const spec = catalog[cropBlock] ?? null;
   const seed = cleanSeed || spec?.seed || null;
   const support = spec?.support ?? 'farmland';
   const drops = spec?.drops ?? (seed ? [seed] : []);
@@ -536,7 +516,7 @@ export async function run(params = {}, ctx = {}) {
       ? params.targets
       : params.crop
         ? [params.crop]
-        : (Array.isArray(params.crops) ? params.crops : Object.keys(CROP_CATALOG).filter((name) => CROP_CATALOG[name].matureAge));
+        : (Array.isArray(params.crops) ? params.crops : Object.keys(cropCatalog()).filter((name) => cropCatalog()[name].matureAge));
 
   if (action === 'replant') {
     const { cropBlock, seed, support } = resolveCropAndSeed(cropNames[0], params.replantItem);
@@ -662,7 +642,7 @@ export async function run(params = {}, ctx = {}) {
 
   const matureCells = (obs.blocks ?? []).filter((b) => {
     if (b.state !== 'known') return false;
-    const spec = CROP_CATALOG[b.block];
+    const spec = cropCatalog()[b.block];
     if (!spec) return true;
     const age = b.properties?.age;
     return age !== undefined && Number(age) >= spec.matureAge;

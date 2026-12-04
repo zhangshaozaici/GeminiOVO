@@ -18,7 +18,8 @@ import {
   compareMetricsSnapshots,
 } from '../../dist/daemon/index.js';
 import { DaemonClient, StdioMcpBridge, lineTransport } from '../../dist/bridge/index.js';
-import { FakeBodyAdapter, createMineflayerDriver } from '../../dist/body/index.js';
+import { createMineflayerDriver } from '../../dist/body/index.js';
+import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
 import { SCRIPT_CAPABILITIES } from '../../dist/contracts/index.js';
 import { runMetricsCli, validateSaveLabel } from '../../scripts/metrics-report.mjs';
 

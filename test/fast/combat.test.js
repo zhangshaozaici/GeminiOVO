@@ -37,7 +37,7 @@ import { buildFullCombatKit, createCombatEpisodeStore, evaluateDefenseIntent } f
 import * as projectile763 from '../../dist/body/combat/projectile-763.js';
 import * as encounterMod from '../../dist/body/combat/encounter.js';
 import { isShieldBlocking, SHIELD_WARMUP_MS } from '../../dist/body/v5/use-executor.js';
-import { FakeBodyAdapter } from '../../dist/body/body-port.js';
+import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
 import { createMineflayerDriver } from '../../dist/body/mineflayer-driver.js';
 import { TerrainView } from '../../dist/body/navigation/terrain.js';
 import { AutonomyStack, AUTONOMY_TIERS as T } from '../../dist/body/autonomy-stack.js';

@@ -24,6 +24,7 @@ declare global {
   const ctx: Record<string, any>;
   const params: Record<string, any>;
   const __ITEM_CATALOG: Record<string, any>;
+  const __SURVIVAL_CATALOGS: Record<string, any>;
   const __BLOCK_CLASSES: Record<string, any>;
   const __PROTOCOL: Record<string, any>;
   const __CORE_HELPERS: Record<string, any>;

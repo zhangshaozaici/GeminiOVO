@@ -12,12 +12,14 @@ export const DEFAULT_OVERRIDE_DIR = join(homedir(), '.gemini-ovo', 'playbooks');
 
 const BUILTIN_DIR = fileURLToPath(new URL('./playbooks', import.meta.url));
 const ITEM_CATALOG_PATH = fileURLToPath(new URL('../contracts/item-catalog.js', import.meta.url));
+const SURVIVAL_CATALOGS_PATH = fileURLToPath(new URL('../contracts/survival-catalogs.js', import.meta.url));
 const BLOCK_CLASSES_PATH = fileURLToPath(new URL('../contracts/block-classes.js', import.meta.url));
 const PLAYBOOK_ALLOWLIST = new Set(BUILTIN_PLAYBOOK_IDS);
 const BOX_HELPERS_PLAYBOOKS = new Set(['survey', 'gather', 'travel', 'transfer', 'place']);
 const MINING_HELPERS_PLAYBOOKS = new Set(['survey', 'gather']);
 const CONTAINER_HELPERS_PLAYBOOKS = new Set(['survey', 'transfer', 'sustain', 'produce']);
 const CRAFT_HELPERS_PLAYBOOKS = new Set(['sustain', 'produce']);
+const SURVIVAL_CATALOGS_PLAYBOOKS = new Set(['transfer', 'gather', 'produce', 'tend']);
 export const COMPOSING_BUILTIN_PLAYBOOKS = Object.freeze(new Set());
 export const NON_COMPOSING_BUILTIN_PLAYBOOKS = Object.freeze(
   new Set(BUILTIN_PLAYBOOK_IDS.filter((id) => !COMPOSING_BUILTIN_PLAYBOOKS.has(id)))
@@ -65,6 +67,7 @@ function getBuiltinCompiled(id: any) {
   const src = id === 'protocol' ? `export ${classifyReceipt.toString()}`
     : readFileSync(
         id === 'item-catalog' ? ITEM_CATALOG_PATH
+          : id === 'survival-catalogs' ? SURVIVAL_CATALOGS_PATH
           : id === 'block-classes' ? BLOCK_CLASSES_PATH
           : join(BUILTIN_DIR, `${id}.js`),
         'utf8'
@@ -618,6 +621,7 @@ export function loadPlaybookRuntime({ overrideDir = DEFAULT_OVERRIDE_DIR, playbo
   const coreHelpersIife = getBuiltinCompiled('core-helpers');
   const includeAllHelpers = effectiveMode === 'all' || helperMod.present;
   const optionalHelperDefs = [
+    ['__SURVIVAL_CATALOGS', 'survival-catalogs', SURVIVAL_CATALOGS_PLAYBOOKS],
     ['__BOX_HELPERS', 'box-helpers', BOX_HELPERS_PLAYBOOKS],
     ['__BLOCK_CLASSES', 'block-classes', MINING_HELPERS_PLAYBOOKS],
     ['__MINING_HELPERS', 'mining-helpers', MINING_HELPERS_PLAYBOOKS],

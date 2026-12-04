@@ -5,9 +5,10 @@ import { isStableWaterExit } from '../navigation/locomotion.js';
 import { cell, distance, key } from '../navigation/terrain.js';
 import { hasHorizontalVitalProgress } from '../autonomy/vital-policy.js';
 import { check, error, interrupted, switchedHazard } from '../world/driver-helpers.js';
+import type { MineflayerDriverHost } from '../driver-types.js';
 
 export const vitalExitRunnerMethods = {
-  async runSelectedVitalExit(this: any, host: any,goal: any,spec: any,op: any) {
+  async runSelectedVitalExit(this: MineflayerDriverHost, host: any,goal: any,spec: any,op: any) {
     const {vitalPlan:plan,escape:hazard}=goal, {bot}=op, dimension=bot.game.dimension;
     const end=Math.min(op.deadlineMs??Infinity,performance.now()+(op.timeoutMs??4000));
     const startPos={ x:bot.entity.position.x, y:bot.entity.position.y, z:bot.entity.position.z };

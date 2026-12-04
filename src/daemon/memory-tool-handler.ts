@@ -2,9 +2,10 @@ import { CONNECTION_STATES as C, ERROR_CODES as E, ContractError, searchSurvival
 import { resolveWorldKey } from './memory-store.js';
 import { classifyOwnerOrder } from './owner-chat.js';
 import { bad } from './receipt-projector.js';
+import type { DaemonHost } from './daemon-host.js';
 
 export const memoryToolHandlerMethods = {
-  _activeWorldKey(this: any, profile: any = this.profile, explicit: string | null = null): string {
+  _activeWorldKey(this: DaemonHost, profile: any = this.profile, explicit: string | null = null): string {
     if (typeof explicit==='string' && explicit.trim()) return explicit.trim();
     const prof=typeof profile==='string' && profile.trim() ? profile.trim() : 'local';
     const meta=this._getProfileMeta(prof);
@@ -15,7 +16,7 @@ export const memoryToolHandlerMethods = {
       worldKey:meta?.worldKey ?? null,
     });
   },
-  _handleContainerObserved(this: any, pkt: Record<string, any> = {}): void {
+  _handleContainerObserved(this: DaemonHost, pkt: Record<string, any> = {}): void {
     if (this._closed || this.disconnecting) return;
     if (pkt.epoch !== undefined && pkt.epoch !== this.epoch) return;
     const pos = pkt.canonicalPos ?? pkt.pos;
@@ -42,7 +43,7 @@ export const memoryToolHandlerMethods = {
         console.error('[memory] container_observed persistence failed:', err?.message ?? err);
       });
   },
-  _syncLiveContainersToMemory(this: any, worldKey: string = this._activeWorldKey()): void {
+  _syncLiveContainersToMemory(this: DaemonHost, worldKey: string = this._activeWorldKey()): void {
     const cm=this.body?.containerMemory ?? this.body?.driver?.containerMemory;
     if (!cm || typeof cm.query!=='function') return;
     try {
@@ -64,7 +65,7 @@ export const memoryToolHandlerMethods = {
       console.error('[memory] live container sync failed:', err?.message ?? err);
     }
   },
-  _hasPendingOwnerDirective(this: any, clientAckSeq = 0): boolean {
+  _hasPendingOwnerDirective(this: DaemonHost, clientAckSeq = 0): boolean {
     const controllerAck = this.controller ? (this.processedAfter?.get?.(this.controller) ?? 0) : 0;
     const ackSeq = Math.max(Number.isFinite(clientAckSeq) ? clientAckSeq : 0, controllerAck);
     return this.events.rows.some(({ event }: { event: any })=>{
@@ -73,7 +74,7 @@ export const memoryToolHandlerMethods = {
       return order==='stop' || (order==='directive' && event.local_answered!==true);
     });
   },
-  _checkProjectWait(this: any, chatEvent: any = null): any {
+  _checkProjectWait(this: DaemonHost, chatEvent: any = null): any {
     if (this._closed || this.disconnecting) return null;
     let snapshot=null;
     if (this.state===C.READY) {
@@ -86,7 +87,7 @@ export const memoryToolHandlerMethods = {
       hasPendingOwnerDirective:this._hasPendingOwnerDirective(),
     });
   },
-  async _handleMemoryCall(this: any, args: Record<string, any> = {}): Promise<any> {
+  async _handleMemoryCall(this: DaemonHost, args: Record<string, any> = {}): Promise<any> {
     const profile=typeof args.profile==='string' && args.profile.trim()
       ? args.profile.trim()
       : (this.profile ?? 'local');

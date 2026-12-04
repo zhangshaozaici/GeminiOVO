@@ -10,6 +10,7 @@ import { isHostileEntity, isPlayerEntity } from '../../policy/entity-policy.js';
 import { DamageWindowTracker, getRegistryTables, sectionCoord } from '../world-query/index.js';
 import { equipmentSlots, handSlot, mapPlayerSetSlot, safeDroppedItem } from '../inventory/player-slots.js';
 import { itemVariantKey } from '../inventory/capacity.js';
+import type { DriverSession, MineflayerDriverHost } from '../driver-types.js';
 import { installDismountFix } from '../navigation/dismount-physics.js';
 import { blockProperties, cell, distance, key, withinPickupBox } from '../navigation/terrain.js';
 import {
@@ -81,7 +82,7 @@ export function shouldInvalidateContainerMemory({
 }
 
 export const botEventBridgeMethods = {
-  resetSessionState(this: any, s: any, mode='connect', { dimension=null }: { dimension?: any }={}) {
+  resetSessionState(this: MineflayerDriverHost, s: any, mode='connect', { dimension=null }: { dimension?: any }={}): DriverSession {
     if (!s) return s;
     const ensureMap=(k: any)=>{ if (s[k]) s[k].clear(); else s[k]=new Map(); };
     const ensureSet=(k: any)=>{ if (s[k]) s[k].clear(); else s[k]=new Set(); };
@@ -187,7 +188,7 @@ export const botEventBridgeMethods = {
     }
     return s;
   },
-  bind(this: any, s: any,bot: any) {
+  bind(this: MineflayerDriverHost, s: DriverSession,bot: any) {
     const on=(emitter: any,type: any,fn: any,prepend: any=false) => {
       if (!emitter || typeof emitter.on!=='function') return;
       const handler=(...args: any[]) => { if (this.session===s && !s.ended) fn(...args); };
@@ -299,7 +300,8 @@ export const botEventBridgeMethods = {
     const completeAuth=()=>{
       if (!s.authPending) return;
       s.authPending=false;
-      clearTimeout(s.authTimer); s.authTimer=null;
+      if (s.authTimer) clearTimeout(s.authTimer);
+      s.authTimer=null;
       this.emit('auth',{ epoch:this.epoch,state:'authenticated' });
       this.armSpawn(s);
     };
@@ -316,7 +318,8 @@ export const botEventBridgeMethods = {
     for (const type of ['error','kicked','end']) on(bot,type,(reason: any)=>{
       const wasAuth=s.authPending;
       s.authPending=false;
-      clearTimeout(s.authTimer); s.authTimer=null;
+      if (s.authTimer) clearTimeout(s.authTimer);
+      s.authTimer=null;
       s.ended=true;
       s.fallWater.interrupt(type);
       if (wasAuth) s.gate?.reject(error(E.AUTH_FAILED,`Microsoft sign-in failed (${type}): ${reason instanceof Error ? reason.message : String(reason)}`));
@@ -680,7 +683,7 @@ export const botEventBridgeMethods = {
       if (!existing) return { existing:null, prevStateId:null, prevName:null, prevProps:null, dim };
       let prevStateId: any=null;
       try {
-        const si=this.worldQuery?.sectionIndex;
+        const si=this.worldQuery?.sectionIndex as { getStateId?: (pos: any) => any } | undefined;
         if (si && typeof si.getStateId==='function') prevStateId=si.getStateId(pos);
       } catch {}
       if (prevStateId==null) {

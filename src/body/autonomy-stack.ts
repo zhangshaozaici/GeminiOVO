@@ -79,6 +79,7 @@ export class AutonomyStack {
     this.setFallWaterReflex(fallWaterReflex);
     this._rules = [];
     this._seq = 0;
+    const self = this;
     this._anchorManager = new AnchorLeashManager({
       get epoch() { return self.epoch; },
       get worldProfile() { return self._worldProfile; },
@@ -87,7 +88,6 @@ export class AutonomyStack {
       get readinessState() { return self._readinessState; },
       syncExternalSignals: (obs: any) => this._syncExternalSignals(obs),
     });
-    const self = this;
     this._backoffs = new BackoffLedger({
       get epoch() { return self.epoch; },
       get stopLatch() { return self.stopLatch; },
@@ -713,56 +713,8 @@ export class AutonomyStack {
     return entry;
   }
 
-  evaluate({
-    obs = {},
-    sampleAt,
-    epoch,
-    stopGeneration,
-    activeSlotTier = null,
-    currentOwnerTier = null,
-    activeSlotNonPreemptible = false,
-    foregroundActive = false,
-  }: Record<string, any> = {}) {
-    if (epoch === undefined || epoch === null) {
-      return { accepted: false, proposal: null, reason: 'missing_epoch' };
-    }
-    if (this.epoch !== null && this.epoch !== undefined && epoch !== this.epoch) {
-      return { accepted: false, proposal: null, reason: 'epoch_stale' };
-    }
-    if (stopGeneration === undefined || stopGeneration === null) {
-      return { accepted: false, proposal: null, reason: 'missing_stop_generation' };
-    }
-    if (stopGeneration !== this.stopLatch.stopGeneration) {
-      return { accepted: false, proposal: null, reason: 'stale_stop_generation' };
-    }
-    if (sampleAt !== undefined && !Number.isFinite(sampleAt)) {
-      return { accepted: false, proposal: null, reason: 'invalid_sample_timestamp' };
-    }
-    if (Number.isFinite(sampleAt) && Number.isFinite(this.stopLatch.lastStopAt) && sampleAt < this.stopLatch.lastStopAt) {
-      return { accepted: false, proposal: null, reason: 'pre_stop_sample' };
-    }
-    if (this.stopLatch.haltedAt !== null) {
-      if (!Number.isFinite(sampleAt)) {
-        return { accepted: false, proposal: null, reason: 'missing_sample_timestamp' };
-      }
-      if (sampleAt < this.stopLatch.haltedAt) {
-        return { accepted: false, proposal: null, reason: 'pre_stop_sample' };
-      }
-    }
-
-    this._syncExternalSignals(obs);
-
-    const rejected = [];
-    const candidates: any[] = [];
-    const threatSample =
-      obs?.threatSample ??
-      (obs && !(obs instanceof Map) && Array.isArray(obs.threats) && obs.damageWindow ? obs : null);
-    const now = sampleAt ?? threatSample?.sampleAt ?? Date.now();
-    const dimension = obs?.dimension ?? threatSample?.scope?.dimension ?? this._dimension;
-    const ownerTier = activeSlotTier ?? currentOwnerTier ?? obs?.activeSlotTier ?? obs?.currentOwnerTier ?? null;
-    const effForegroundActive = Boolean(foregroundActive || obs?.foregroundActive);
-    const isCognitiveActive = ownerTier === AUTONOMY_TIERS.COGNITIVE_TASK;
-
+  _collectEvaluateCandidates(ctx: any) {
+    const { obs, threatSample, now, dimension, epoch, stopGeneration, effForegroundActive, isCognitiveActive, candidates, rejected } = ctx;
     const consider = (raw: any, rule: any) => {
       if (!raw || typeof raw !== 'object') return false;
       const tier = raw.tier ?? rule.tier;
@@ -830,20 +782,13 @@ export class AutonomyStack {
         consider(raw, rule);
       }
     }
+  }
 
-    const cache = obs?.unreachableCache ?? this.unreachableCache;
-    const sectionRev =
-      obs?.localSectionRev ??
-      threatSample?.scope?.localSectionRev ??
-      obs?.sectionRev ??
-      obs?.terrainRev ??
-      threatSample?.scope?.sectionRev ??
-      0;
-    const obsPos = obs?.pos ?? threatSample?.pos ?? null;
-    const profile = obs?.profile ?? obs?.worldProfile ?? threatSample?.scope?.profile ?? this._worldProfile;
+  _evaluateVitalStage(ctx: any) {
+    const { obs, threatSample, obsPos, sectionRev, epoch, now, cache, candidates, rejected } = ctx;
     if (
       obs?.vital?.hazard === 'drowning' ||
-      candidates.some((c) => c.tier === AUTONOMY_TIERS.VITAL_ESCAPE && c.hazard === 'drowning')
+      candidates.some((c: any) => c.tier === AUTONOMY_TIERS.VITAL_ESCAPE && c.hazard === 'drowning')
     ) {
       if (Number.isFinite(now)) this._lastDrowningVitalAt = now;
     }
@@ -897,9 +842,13 @@ export class AutonomyStack {
         now,
       });
     }
+  }
 
-    const leashScope = { profile, dimension, epoch, stopGeneration };
-    const activeLeash = this.resolveActiveLeash(leashScope);
+  _evaluateCombatStage(ctx: any) {
+    const {
+      obs, threatSample, obsPos, sectionRev, epoch, stopGeneration, now, sampleAt,
+      cache, activeLeash, leashScope, candidates, rejected,
+    } = ctx;
     const combatOwner = this._combatOwner;
     const ownedDecision = !this.stopLatch.halted && combatOwner?.epoch === epoch &&
       combatOwner.generation === stopGeneration ? combatOwner.preview() : null;
@@ -913,7 +862,7 @@ export class AutonomyStack {
         this.combatEpisodeStore = observedEpisode;
         bindEpisodeCache(observedEpisode, this.unreachableCache);
       }
-      const combatCand = candidates.find(c => c.tier === AUTONOMY_TIERS.COMBAT_DEFENSE);
+      const combatCand = candidates.find((c: any) => c.tier === AUTONOMY_TIERS.COMBAT_DEFENSE);
       const sample = threatSample ?? obs;
       combatKit = decision?.kit ?? combatContext?.kit;
       if (!combatKit) {
@@ -922,7 +871,6 @@ export class AutonomyStack {
           equipment: { hand: sample.weapon?.name, ...sample.equipment },
           shieldEquipped: sample.shield?.equipped, shieldRaised: sample.shield?.raised,
         });
-        // The wire snapshot reports armor totals, not the individual worn slots.
         if (!sample.equipment && sample.armor > 0) {
           Object.assign(combatKit, { equipped: true, armorPoints: sample.armor, toughness: sample.toughness ?? 0 });
         }
@@ -944,8 +892,6 @@ export class AutonomyStack {
       });
       const escape = isEscapeDisposition(decision.disposition) && decision.sawDanger;
 
-      // Driver candidates are requests, not proof of urgency. Never revoke a lease
-      // for the same response the Encounter can deliver on its current tick.
       for (let i = candidates.length - 1; i >= 0; i--) {
         const c = candidates[i];
         if (c.tier !== AUTONOMY_TIERS.THREAT_RESPONSE) continue;
@@ -1034,7 +980,17 @@ export class AutonomyStack {
       }
     }
 
-    // Respawn readiness ('recovering' | 'available') update & guardrails
+    ctx.assessment = assessment;
+    ctx.decision = decision;
+    ctx.combatKit = combatKit;
+    ctx.combatContext = combatContext;
+
+    this._evaluateRecoveryGuardrails(ctx);
+    this._filterRetreatAndLeash(ctx);
+  }
+
+  _evaluateRecoveryGuardrails(ctx: any) {
+    const { obs, threatSample, obsPos, sectionRev, epoch, now, assessment, decision, combatKit, candidates, rejected } = ctx;
     if (this._readinessState === 'recovering') {
       if (isValidPoint(obsPos) && (!this._recoveryAnchor || (this._recoveryAnchor.kind === 'base' && !this.isWithinLeash(obsPos, this._recoveryAnchor)))) {
         this._recoveryAnchor = {
@@ -1059,9 +1015,9 @@ export class AutonomyStack {
         const snapThreats = threatSample?.threats ?? obs?.threats ?? [];
         const snapDmg = threatSample?.damageWindow ?? obs?.damageWindow ?? null;
         const snapTotalLoss = snapDmg?.totalLoss ?? 0;
-        const snapVital = Boolean(obs?.vital || candidates.some((c) => c.tier === AUTONOMY_TIERS.VITAL_ESCAPE));
+        const snapVital = Boolean(obs?.vital || candidates.some((c: any) => c.tier === AUTONOMY_TIERS.VITAL_ESCAPE));
         const hasPendingEquip = candidates.some(
-          (c) => c.tier === AUTONOMY_TIERS.BODY_MAINTENANCE && (c.id === 'mc.equip' || c.action === 'mc.equip')
+          (c: any) => c.tier === AUTONOMY_TIERS.BODY_MAINTENANCE && (c.id === 'mc.equip' || c.action === 'mc.equip')
         );
         const snapAssessment = assessment ?? assessReflexThreat({ ...obs, now, epoch, localSectionRev: sectionRev });
         const isGeared = snapArmor > 0 || snapShieldEquipped;
@@ -1124,7 +1080,10 @@ export class AutonomyStack {
         }
       }
     }
+  }
 
+  _filterRetreatAndLeash(ctx: any) {
+    const { obs, threatSample, obsPos, sectionRev, epoch, sampleAt, activeLeash, leashScope, decision, candidates, rejected } = ctx;
     for (let i = candidates.length - 1; i >= 0; i--) {
       const cand = candidates[i];
       if (cand.tier !== AUTONOMY_TIERS.THREAT_RESPONSE || (cand.id ?? cand.action) !== 'mc.move') continue;
@@ -1155,9 +1114,7 @@ export class AutonomyStack {
           activeLeash.kind === ANCHOR_KINDS.WORK
             ? baseLeash
             : activeLeash;
-        if (!candLeash) {
-          continue;
-        }
+        if (!candLeash) continue;
         const margin = Number.isFinite(cand.leashMargin)
           ? cand.leashMargin
           : (Number.isFinite(obs?.leashMargin) ? obs.leashMargin : 0);
@@ -1179,17 +1136,11 @@ export class AutonomyStack {
 
           if (targetOutside || pathOutside || (selfOutside && !movingInward)) {
             candidates.splice(i, 1);
-            rejected.push({
-              ruleId: cand.ruleId,
-              tier: cand.tier,
-              reason: 'leash_exceeded',
-              anchorKind: candLeash.kind,
-            });
+            rejected.push({ ruleId: cand.ruleId, tier: cand.tier, reason: 'leash_exceeded', anchorKind: candLeash.kind });
           }
           continue;
         }
 
-        // THREAT_RESPONSE
         const retreatFrom = cand.args?.awayFrom ?? cand.args?.from ?? null;
         const retreatDist = Number.isFinite(cand.args?.distance) ? cand.args.distance : 8;
         const destPos = extractDestPoint(cand.args) ?? (isValidPoint(cand.targetPos) ? cand.targetPos : null);
@@ -1205,7 +1156,6 @@ export class AutonomyStack {
             const dz = obsPos.z - retreatFrom.z;
             const len = Math.hypot(dx, dy, dz);
             if (len > 1e-6) {
-              // retreatDist is desired final separation from retreatFrom, not extra delta travel.
               const remainingStep = Math.max(0, retreatDist - len);
               const projected = {
                 x: obsPos.x + (dx / len) * remainingStep,
@@ -1226,12 +1176,7 @@ export class AutonomyStack {
 
         if (exceeds) {
           candidates.splice(i, 1);
-          rejected.push({
-            ruleId: cand.ruleId,
-            tier: cand.tier,
-            reason: 'leash_exceeded',
-            anchorKind: candLeash.kind,
-          });
+          rejected.push({ ruleId: cand.ruleId, tier: cand.tier, reason: 'leash_exceeded', anchorKind: candLeash.kind });
         }
       }
     }
@@ -1254,8 +1199,14 @@ export class AutonomyStack {
         cand.safeOnly = false;
       }
     }
+  }
 
-    const hasHigherReflexCandidate = candidates.some((c) => c.tier < AUTONOMY_TIERS.IDLE_AUTONOMY);
+  _evaluateIdleStage(ctx: any) {
+    const {
+      obs, threatSample, obsPos, now, epoch, stopGeneration, profile, dimension,
+      sectionRev, ownerTier, effForegroundActive, isCognitiveActive, candidates,
+    } = ctx;
+    const hasHigherReflexCandidate = candidates.some((c: any) => c.tier < AUTONOMY_TIERS.IDLE_AUTONOMY);
     if (
       this._readinessState !== 'recovering' &&
       !this.stopLatch.halted &&
@@ -1296,7 +1247,14 @@ export class AutonomyStack {
         candidates.push(returnProposal);
       }
     }
+  }
 
+  _arbitrateMaintenanceAndPreemption(ctx: any) {
+    const {
+      obs, threatSample, now, sampleAt, epoch, stopGeneration, profile, dimension,
+      ownerTier, effForegroundActive, isCognitiveActive, activeSlotNonPreemptible,
+      activeLeash, decision, combatContext, candidates, rejected,
+    } = ctx;
     if (candidates.length === 0) {
       let primaryRejected = rejected[0] ?? null;
       for (const r of rejected) {
@@ -1312,8 +1270,7 @@ export class AutonomyStack {
       };
     }
 
-    // A quiet glance is the last choice within IDLE_AUTONOMY, not a seventh tier.
-    candidates.sort((a, b) => a.tier - b.tier || Number(a.silent===true)-Number(b.silent===true));
+    candidates.sort((a: any, b: any) => a.tier - b.tier || Number(a.silent === true) - Number(b.silent === true));
     const best = candidates[0];
 
     if (ownerTier !== null && ownerTier !== undefined && activeSlotNonPreemptible) {
@@ -1460,5 +1417,99 @@ export class AutonomyStack {
       proposal,
       rejected,
     };
+  }
+
+  evaluate({
+    obs = {},
+    sampleAt,
+    epoch,
+    stopGeneration,
+    activeSlotTier = null,
+    currentOwnerTier = null,
+    activeSlotNonPreemptible = false,
+    foregroundActive = false,
+  }: Record<string, any> = {}) {
+    if (epoch === undefined || epoch === null) {
+      return { accepted: false, proposal: null, reason: 'missing_epoch' };
+    }
+    if (this.epoch !== null && this.epoch !== undefined && epoch !== this.epoch) {
+      return { accepted: false, proposal: null, reason: 'epoch_stale' };
+    }
+    if (stopGeneration === undefined || stopGeneration === null) {
+      return { accepted: false, proposal: null, reason: 'missing_stop_generation' };
+    }
+    if (stopGeneration !== this.stopLatch.stopGeneration) {
+      return { accepted: false, proposal: null, reason: 'stale_stop_generation' };
+    }
+    if (sampleAt !== undefined && !Number.isFinite(sampleAt)) {
+      return { accepted: false, proposal: null, reason: 'invalid_sample_timestamp' };
+    }
+    if (Number.isFinite(sampleAt) && Number.isFinite(this.stopLatch.lastStopAt) && sampleAt < this.stopLatch.lastStopAt) {
+      return { accepted: false, proposal: null, reason: 'pre_stop_sample' };
+    }
+    if (this.stopLatch.haltedAt !== null) {
+      if (!Number.isFinite(sampleAt)) {
+        return { accepted: false, proposal: null, reason: 'missing_sample_timestamp' };
+      }
+      if (sampleAt < this.stopLatch.haltedAt) {
+        return { accepted: false, proposal: null, reason: 'pre_stop_sample' };
+      }
+    }
+
+    this._syncExternalSignals(obs);
+
+    const threatSample =
+      obs?.threatSample ??
+      (obs && !(obs instanceof Map) && Array.isArray(obs.threats) && obs.damageWindow ? obs : null);
+    const now = sampleAt ?? threatSample?.sampleAt ?? Date.now();
+    const dimension = obs?.dimension ?? threatSample?.scope?.dimension ?? this._dimension;
+    const ownerTier = activeSlotTier ?? currentOwnerTier ?? obs?.activeSlotTier ?? obs?.currentOwnerTier ?? null;
+    const effForegroundActive = Boolean(foregroundActive || obs?.foregroundActive);
+    const isCognitiveActive = ownerTier === AUTONOMY_TIERS.COGNITIVE_TASK;
+    const cache = obs?.unreachableCache ?? this.unreachableCache;
+    const sectionRev =
+      obs?.localSectionRev ??
+      threatSample?.scope?.localSectionRev ??
+      obs?.sectionRev ??
+      obs?.terrainRev ??
+      threatSample?.scope?.sectionRev ??
+      0;
+    const obsPos = obs?.pos ?? threatSample?.pos ?? null;
+    const profile = obs?.profile ?? obs?.worldProfile ?? threatSample?.scope?.profile ?? this._worldProfile;
+    const leashScope = { profile, dimension, epoch, stopGeneration };
+    const activeLeash = this.resolveActiveLeash(leashScope);
+
+    const ctx: Record<string, any> = {
+      obs,
+      sampleAt,
+      epoch,
+      stopGeneration,
+      activeSlotNonPreemptible,
+      threatSample,
+      now,
+      dimension,
+      ownerTier,
+      effForegroundActive,
+      isCognitiveActive,
+      cache,
+      sectionRev,
+      obsPos,
+      profile,
+      leashScope,
+      activeLeash,
+      candidates: [],
+      rejected: [],
+      assessment: null,
+      decision: null,
+      combatKit: undefined,
+      combatContext: undefined,
+    };
+
+    // 4-stage priority pipeline: Collect -> Vital -> Combat -> Idle -> Maintenance/Preemption
+    this._collectEvaluateCandidates(ctx);
+    this._evaluateVitalStage(ctx);
+    this._evaluateCombatStage(ctx);
+    this._evaluateIdleStage(ctx);
+    return this._arbitrateMaintenanceAndPreemption(ctx);
   }
 }
