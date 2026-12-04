@@ -1143,10 +1143,9 @@ class MineflayerDriver extends EventEmitter {
   attackEntity(opts: Record<string, any>={},ctx: Record<string, any>={}) {
     return this.operation(ctx,async (op: any)=>{
       op._trackMutationOnly=true;
-      return runCombatEncounter(this,{
-        ...op,
+      return runCombatEncounter(this,deriveOperationContext(op,{
         stopGeneration:ctx.stopGeneration ?? this.stopGeneration,
-      },{
+      }),{
         ...opts,
         leash:opts.leash ?? ctx?.leash,
         reflexTargetId:op.isReflex ? ctx?.targetId : undefined,

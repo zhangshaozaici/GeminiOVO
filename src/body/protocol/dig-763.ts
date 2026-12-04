@@ -493,7 +493,14 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       else if (ev?.type === 'dimension' || ev?.type === 'respawn') onScopeInvalidated(ev.type);
     };
     const onAbortSignal = () => {
-      if (state === DIG_STATES.STARTED) {
+      if (state === DIG_STATES.PREPARED) {
+        cleanupAllListeners();
+        transition(DIG_STATES.REJECTED);
+        resolve(makeReceipt({
+          reason: 'pre_send_aborted',
+          error: notSentError(new ContractError(E.INTERRUPTED, 'Dig aborted before start.')),
+        }));
+      } else if (state === DIG_STATES.STARTED) {
         cancel('aborted');
       } else if (state === DIG_STATES.FINISHED) {
         settleTerminal(DIG_STATES.UNKNOWN, { reason: 'aborted' });
@@ -662,6 +669,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       bot.on?.('end', onEnd);
       body?.on?.('epoch', onEpochChanged);
       body?.on?.('lifecycle', onLifecycle);
+      signal?.removeEventListener?.('abort', onAbortSignal);
       signal?.addEventListener?.('abort', onAbortSignal, { once: true });
 
       bot.on?.('heldItemChanged', onHeldToolCheck);
@@ -781,14 +789,26 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       const resolvedFace = typeof digFace === 'object' && digFace !== null ? normalToFace(digFace) : 1;
       enterStarted(waitTime, resolvedFace);
     } else {
+      if (signal?.aborted) {
+        const err = notSentError(new ContractError(E.INTERRUPTED, 'Dig aborted before start.'));
+        transition(DIG_STATES.REJECTED);
+        resolve(makeReceipt({ reason: 'pre_send_aborted', error: err }));
+        return session;
+      }
+      signal?.addEventListener?.('abort', onAbortSignal, { once: true });
       if (softYieldSignal) {
         onPreStartSoftYield = () => { abortPreStartYield(); };
         softYieldSignal.addEventListener?.('abort', onPreStartSoftYield, { once: true });
       }
       resolveDigFace(bot, block, forceLook, digFace)
         .then(({ face: resolvedFace }) => {
+          if (state !== DIG_STATES.PREPARED) {
+            detachSoftYield();
+            return;
+          }
           const updatedWait = typeof bot.digTime === 'function' ? bot.digTime(block) : computeDigTime(block);
           if (updatedWait === Infinity) {
+            cleanupAllListeners();
             const err = notSentError(new ContractError(E.BAD_ARGUMENT, `dig time for ${block?.name ?? block} is Infinity`));
             transition(DIG_STATES.REJECTED);
             resolve(makeReceipt({ reason: 'unbreakable', error: err }));

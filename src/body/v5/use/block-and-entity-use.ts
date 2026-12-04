@@ -27,6 +27,28 @@ export function resolveBedHeadPos(terrain: any, pos: any) {
   return pos;
 }
 
+function resolveBedCells(terrain: any, pos: any) {
+  const b = terrain?.at?.(pos);
+  if (!b?.name?.endsWith('_bed')) return [pos];
+  const props = b.properties ?? {};
+  if (typeof props.facing === 'string' && Object.hasOwn(BED_FACING_OFFSETS, props.facing)) {
+    const dir = BED_FACING_OFFSETS[props.facing];
+    const other =
+      props.part === 'foot'
+        ? offset(pos, dir.x, 0, dir.z)
+        : props.part === 'head'
+          ? offset(pos, -dir.x, 0, -dir.z)
+          : null;
+    if (other) {
+      const ob = terrain?.at?.(other);
+      if (!ob || ob.loaded === false || ob.name === b.name) {
+        return dedupeCells([pos, other]);
+      }
+    }
+  }
+  return [pos];
+}
+
 function isWithinBedHeadBox(botPos: any, headPos: any) {
   if (!botPos || !headPos) return false;
   return (
@@ -893,6 +915,7 @@ export async function executeBlockUse(driver: any, op: any, state: any) {
         )
       );
 
+      const isBedUse = Boolean(!willSneak && !isWindowOpen && !isGenericBlockPlace && bName.endsWith('_bed'));
       const writeCells = (isWindowOpen || isNonMutatingProbe)
         ? []
         : doorParts
@@ -900,7 +923,9 @@ export async function executeBlockUse(driver: any, op: any, state: any) {
           : isGenericBlockPlace
             ? [...placeCells]
             : [targetPos];
-      const watchCells = (isWindowOpen || isGenericBlockPlace || isNonMutatingProbe) ? [targetPos] : [];
+      const watchCells = isBedUse
+        ? resolveBedCells(terrain, targetPos)
+        : (isWindowOpen || isGenericBlockPlace || isNonMutatingProbe) ? [targetPos] : [];
       const orientationIndependentPlace = isGenericBlockPlace && !needsFacingCheck(driver.data, genericSpec?.block ?? heldName, genericSpec);
 
       let toggleMatch = null;
@@ -1002,7 +1027,9 @@ export async function executeBlockUse(driver: any, op: any, state: any) {
                       if (want.block) return false;
                       return b.afterState !== bName || b.properties?.lit === false;
                     })
-                : null;
+                : isBedUse
+                  ? (obs: any) => Boolean(obs.slept)
+                  : null;
 
       const abortPreSend = (code: any, message: any, blockedResult: any) => {
         throw new ContractError(code, message, {
@@ -1047,7 +1074,6 @@ export async function executeBlockUse(driver: any, op: any, state: any) {
         if (!verified) return { unverified: true, partner: null };
         return { unverified: false, partner: explicitlySingle ? null : receiptPartner };
       };
-      const isBedUse = Boolean(!willSneak && !isWindowOpen && !isGenericBlockPlace && bName.endsWith('_bed'));
       const fenceTtlMs = isSimpleToggle ? 600 : undefined;
       const onLateRollback = isSimpleToggle && Number.isInteger(liveBlock.stateId)
         ? (pkt: any) => pkt.stateId === liveBlock.stateId

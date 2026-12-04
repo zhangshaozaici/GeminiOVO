@@ -31,6 +31,14 @@ import {
   xyz,
 } from '../world/driver-helpers.js';
 
+const GENERIC_WINDOW_MATCHERS: Record<string, (blockName: string) => boolean> = {
+  generic_9x3: (n) => n === 'chest' || n === 'trapped_chest' || n === 'barrel' || n === 'ender_chest',
+  generic_9x6: (n) => n === 'chest' || n === 'trapped_chest',
+  generic_3x3: (n) => n === 'dispenser' || n === 'dropper',
+  container: (n) => n === 'chest' || n === 'trapped_chest' || n === 'barrel' || n === 'ender_chest' || n === 'shulker_box' || n.endsWith('_shulker_box'),
+  shulker_box: (n) => n === 'shulker_box' || n.endsWith('_shulker_box'),
+};
+
 export function shouldInvalidateContainerMemory({
   prevName,
   prevProps,
@@ -47,9 +55,19 @@ export function shouldInvalidateContainerMemory({
   partnerPos?: any;
 }): boolean {
   if (!nextName) return true;
-  if ((prevName && prevName !== nextName) || (knownType && knownType !== nextName && !knownType.includes(':'))) {
+  if (prevName && prevName !== nextName) {
     // Block replaced or broken (e.g. chest/barrel -> air or another block)
     return true;
+  }
+  const normKnown = typeof knownType === 'string'
+    ? knownType.trim().toLowerCase().replace(/^minecraft:/, '')
+    : null;
+  if (normKnown) {
+    if (Object.hasOwn(GENERIC_WINDOW_MATCHERS, normKnown)) {
+      if (!GENERIC_WINDOW_MATCHERS[normKnown](nextName)) return true;
+    } else if (normKnown !== nextName) {
+      return true;
+    }
   }
   if (nextName === 'chest' || nextName === 'trapped_chest') {
     const prevType = prevProps?.type ?? null;

@@ -176,17 +176,20 @@ function normalizeExpectedSpec(raw: any) {
 
 function resolveRollbackTargets(spec: any, writeCells: any) {
   const perCell = new Map();
+  const cells: any[] = [];
   if (Array.isArray(spec.targetCells) && spec.targetCells.length > 0) {
     for (const item of spec.targetCells) {
       const pos = item?.pos ?? item;
       if (!pos || !['x', 'y', 'z'].every((k) => Number.isSafeInteger(pos[k]))) {
         throw new ContractError(E.BAD_ARGUMENT, 'Transaction targetCells must have integer x, y, z.');
       }
-      const k = cellKey(pos);
+      const cellObj = { x: pos.x, y: pos.y, z: pos.z };
+      const k = cellKey(cellObj);
       const cellExpected = normalizeExpectedSpec(item) ?? normalizeExpectedSpec(spec.expectedAfter?.[k] ?? spec.expectedAfter);
       perCell.set(k, cellExpected);
+      cells.push(cellObj);
     }
-    return perCell;
+    return { perCell, cells: dedupeCells(cells) };
   }
 
   if (spec.expectedAfter && writeCells.length > 0) {
@@ -195,8 +198,9 @@ function resolveRollbackTargets(spec: any, writeCells: any) {
       const k = cellKey(pos);
       const cellExpected = shared ?? normalizeExpectedSpec(spec.expectedAfter[k]);
       perCell.set(k, cellExpected);
+      cells.push(pos);
     }
-    return perCell;
+    return { perCell, cells: dedupeCells(cells) };
   }
 
   if (
@@ -205,9 +209,10 @@ function resolveRollbackTargets(spec: any, writeCells: any) {
   ) {
     for (const pos of writeCells) {
       perCell.set(cellKey(pos), null);
+      cells.push(pos);
     }
   }
-  return perCell;
+  return { perCell, cells: dedupeCells(cells) };
 }
 
 function packetMatchesExpected(expectedSpec: any, expectedAfterFn: any, packet: any, prev: any) {
@@ -353,7 +358,8 @@ function hasRelevantObservedDiff(observed: any, { writeCells, watchSlotSet }: an
     observed.changedBlocks.length ||
     observed.windowOpened ||
     observed.vitalsDelta ||
-    observed.entityDelta
+    observed.entityDelta ||
+    observed.slept
   ) {
     return true;
   }
@@ -430,7 +436,7 @@ export class ActionTxnManager {
     const watchCells = dedupeCells(spec.watchCells);
     const writeKeys = writeCells.map((p) => cellKey(p));
     const watchKeys = watchCells.map((p) => cellKey(p));
-    const rollbackTargets = resolveRollbackTargets(spec, writeCells);
+    const { perCell: rollbackTargets, cells: rollbackCells } = resolveRollbackTargets(spec, writeCells);
     const expectedAfterFn = typeof spec.expectedAfter === 'function' ? spec.expectedAfter : null;
     const trackedKeys = new Set([...writeKeys, ...watchKeys, ...rollbackTargets.keys()]);
     const trackAllBlocks = spec.trackAllBlocks === true;
@@ -953,7 +959,9 @@ export class ActionTxnManager {
     const onLifecycle = (ev: any) => {
       if (!ev || typeof ev !== 'object') return;
       if (ev.type === 'death') invalidateScope('death');
-      else if (ev.type === 'dimension' || ev.type === 'respawn') {
+      else if (ev.type === 'end' || ev.type === 'kicked' || ev.type === 'error') {
+        invalidateScope('disconnected');
+      } else if (ev.type === 'dimension' || ev.type === 'respawn') {
         if (dimension == null || ev.dimension == null || ev.dimension !== dimension) {
           invalidateScope(ev.type === 'dimension' ? 'dimension_changed' : 'respawn');
         }
@@ -1085,7 +1093,7 @@ export class ActionTxnManager {
       try {
         input = await spec.beforeSend?.();
         assertPreSend();
-        beforeBlocks = captureBlocks(body, [...new Set([...writeCells, ...watchCells, ...rollbackTargets.keys()])]);
+        beforeBlocks = captureBlocks(body, dedupeCells([...writeCells, ...watchCells, ...rollbackCells]));
         beforeSlots = snapshotSlots(body, ledger);
         startInventorySeq = ledger ? ledger.seq : (body.authoritativeInventorySeq?.() ?? 0);
         startCraftingSeq = ledger?.craftingSeq ?? 0;

@@ -1224,8 +1224,10 @@ export class PlacementVerifier {
     const stillScoped=()=>dimension==null || body.dimension()===dimension;
     const scope=(packet: any)=>stillScoped() && (dimension==null || packet.dimension==null || packet.dimension===dimension) &&
       (!receiptScope || receiptScope(packet));
+    const EXPIRED_SENTINEL = Symbol('dig_expired');
     const changed = Promise.withResolvers<any>(), expired = Promise.withResolvers<any>();
-    const entry: Record<string, any>={epoch,pos,key,keys:[key],prevStateId,changed,receiptScope:scope,revoke:expired.resolve,sent:false,receipt:null,mutationRecord};
+    const onExpired = () => expired.resolve(EXPIRED_SENTINEL);
+    const entry: Record<string, any>={epoch,pos,key,keys:[key],prevStateId,changed,receiptScope:scope,revoke:onExpired,sent:false,receipt:null,mutationRecord};
     const checkLease = () => {
       if (entry.revokedReason || body.epoch !== epoch || !stillScoped() || (signal?.aborted && !entry.receipt)) {
         throw uncertain(pos, entry.revokedReason ? `Dig lease revoked (${entry.revokedReason}).` : 'Dig lease expired.');
@@ -1239,7 +1241,7 @@ export class PlacementVerifier {
       if (!brokenBy(entry.receipt,prevStateId))
         throw uncertain(pos, 'Server did not confirm the block was broken.');
     };
-    signal?.addEventListener('abort', expired.resolve, { once: true });
+    signal?.addEventListener('abort', onExpired, { once: true });
     try {
       let input;
       try {
@@ -1251,8 +1253,28 @@ export class PlacementVerifier {
         entry.sent=true;
         this.#setGeometryEntry(key, { pos, entryRef: entry, active: true, epoch, dimension });
         entry.mutation=mutationRecord?.beginMutation({ kind:'block',cellKey:key });
-        if (await Promise.race([send(input), expired.promise])===false) {
+        const sendPromise = Promise.resolve(send(input));
+        sendPromise.catch(() => {});
+        const raceResult = await Promise.race([sendPromise, expired.promise]);
+        if (raceResult === false) {
           throw notSent(new ContractError(E.INTERRUPTED,'Dig input was declined.'));
+        }
+        if (raceResult === EXPIRED_SENTINEL && signal?.aborted) {
+          let abortGraceTimer: any;
+          try {
+            const settled = await Promise.race([
+              sendPromise,
+              new Promise((resolve) => {
+                abortGraceTimer = setTimeout(() => resolve(EXPIRED_SENTINEL), 20);
+                abortGraceTimer.unref?.();
+              }),
+            ]);
+            if (settled === false) {
+              throw notSent(new ContractError(E.INTERRUPTED, 'Dig input was declined.'));
+            }
+          } finally {
+            clearTimeout(abortGraceTimer);
+          }
         }
       }
       catch (err: any) {
@@ -1273,7 +1295,7 @@ export class PlacementVerifier {
       checkLease();
       // Slow mining is not packet latency: the receipt deadline starts after the swing.
       if (!entry.receipt) await Promise.race([changed.promise, expired.promise,
-        new Promise(resolve => { timer = setTimeout(resolve, this.digConfirmTimeoutMs); })]);
+        new Promise(resolve => { timer = setTimeout(resolve, this.digConfirmTimeoutMs); timer.unref?.(); })]);
       checkBreak();
       broken=true;
       // Keep observing this cell through pickup; a rollback before returning wins.
@@ -1288,7 +1310,7 @@ export class PlacementVerifier {
       throw err;
     } finally {
       clearTimeout(timer);
-      signal?.removeEventListener('abort', expired.resolve);
+      signal?.removeEventListener('abort', onExpired);
       if (broken && entry.mutation) mutationRecord.confirmMutation(entry.mutation);
       if (!entry.uncertain) this.#release(entry);
     }
@@ -1351,12 +1373,31 @@ export class PlacementVerifier {
         else finish(notSent(new ContractError(body.epoch!==epoch?E.EPOCH_STALE:E.INTERRUPTED,'Placement revoked before dispatch.')));
       };
       const timer = setTimeout(() => finish(uncertain(pos, 'Server confirmation timed out.')), this.timeoutMs);
+      timer.unref?.();
       signal?.addEventListener('abort', expired, { once: true });
       let input;
       try {
         input=beforeSend?.();
         guardBeforeWrite(body,epoch,signal);
-        if (softYieldSignal?.aborted) throw softYieldSignal.reason;
+        if (softYieldSignal?.aborted) {
+          const raw = softYieldSignal.reason;
+          if (raw instanceof ContractError) throw raw;
+          const reasonStr = typeof raw === 'string'
+            ? raw
+            : (raw && typeof raw === 'object' && typeof raw.reason === 'string' ? raw.reason : 'yielded_to_owner');
+          const msg = typeof raw === 'string'
+            ? raw
+            : (raw && typeof raw === 'object' && typeof raw.message === 'string' ? raw.message : 'Placement yielded to owner before dispatch.');
+          throw new ContractError(E.INTERRUPTED, msg, {
+            details: {
+              ...(raw && typeof raw === 'object' && !(raw instanceof Error) ? raw : {}),
+              reason: reasonStr,
+              dispatch: 'notSent',
+              wholeCallNotSent: true,
+              effects: FX.CONFIRMED,
+            },
+          });
+        }
         if (this.#slotSnapshotProvider && entry.before !== undefined) {
           this.#collectExternalInvTokens(this.#slotSnapshotProvider);
           entry.startTokenSeq = this.#externalTokenSeq;
