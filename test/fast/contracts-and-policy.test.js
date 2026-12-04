@@ -92,7 +92,7 @@ test('validateCapabilityArgs enforces V5 whitelist, API_VERSION 2.0.0, and stric
     (err) => err.code === ERROR_CODES.BAD_ARGUMENT
   );
   const safe = { to: { x: 1, y: 64, z: 0 }, route: 'safe' };
-  for (const [budget, breaks, places] of [[{}, 2, 1], [{ maxBreak: 1, maxPlace: 0 }, 1, 0], [{ maxBreak: 0, maxPlace: 0 }, 0, 0]]) {
+  for (const [budget, breaks, places] of [[{}, 0, 0], [{ maxBreak: 1, maxPlace: 0 }, 1, 0], [{ maxBreak: 2, maxPlace: 1 }, 2, 1], [{ maxBreak: 0, maxPlace: 0 }, 0, 0]]) {
     const move = validateCapabilityArgs('mc.move', { ...safe, ...budget });
     assert.deepEqual([move.maxBreak, move.maxPlace], [breaks, places]);
   }

@@ -653,18 +653,22 @@ export class WorldQuery {
   }
 
   get sectionRev() {
+    this._syncScope();
     return this.sectionIndex.rev;
   }
 
   getColumnRev(cx: any, cz: any) {
+    this._syncScope();
     return this.sectionIndex.getColumnRev(cx, cz);
   }
 
   ensureColumnRev(cx: any, cz: any) {
+    this._syncScope();
     return this.sectionIndex.ensureColumnRev(cx, cz);
   }
 
   localSectionRev(pos: any, chunkRadius = 1) {
+    this._syncScope();
     return this.sectionIndex.getLocalRev(pos, chunkRadius);
   }
 
@@ -680,9 +684,10 @@ export class WorldQuery {
     const epoch = this._getEpoch();
     const dimension = this._getDimension();
     if (epoch !== this._boundEpoch || dimension !== this._boundDimension) {
+      const hadScope = this._boundEpoch !== null || this._boundDimension !== null;
       this._boundEpoch = epoch;
       this._boundDimension = dimension;
-      this.sectionIndex.clear();
+      if (hadScope) this.sectionIndex.clear();
     }
     return { epoch, dimension };
   }
@@ -692,6 +697,7 @@ export class WorldQuery {
    * Accepts `(pos, stateId)` or `(x, y, z, stateId)`.
    */
   patchPos(xOrPos: any, yOrStateId: any, z = undefined, newStateId = undefined) {
+    this._syncScope();
     const bot = this._getBot();
     const tables = this._tables(bot);
     if (xOrPos && typeof xOrPos === 'object') {
@@ -701,6 +707,7 @@ export class WorldQuery {
   }
 
   invalidatePos(pos: any, newStateId: any = undefined) {
+    this._syncScope();
     if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) return false;
     const fx = Math.floor(pos.x);
     const fy = Math.floor(pos.y);
@@ -740,10 +747,12 @@ export class WorldQuery {
   }
 
   invalidateSection(sx: any, sy: any, sz: any) {
+    this._syncScope();
     return this.sectionIndex.invalidateSection(sx, sy, sz);
   }
 
   invalidateColumn(cx: any, cz: any, opts: any = undefined) {
+    this._syncScope();
     let retire = opts?.retire;
     if (retire === undefined) {
       const world = this._getBot()?.world ?? null;

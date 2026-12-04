@@ -190,11 +190,13 @@ export function readColumnStateId(
   const minY = col.minY ?? fallbackMinY;
   const height = col.worldHeight ?? fallbackHeight;
   if (fy < minY || fy >= minY + height) return null;
-  const secIdx = sectionCoord(fy) - Math.floor(minY / 16);
-  const sec = col.sections?.[secIdx];
-  if (!sec) return 0;
-  const sid = readSectionStateId(sec, fx & 15, fy & 15, fz & 15);
-  if (sid != null) return sid;
+  if (Array.isArray(col.sections)) {
+    const secIdx = sectionCoord(fy) - Math.floor(minY / 16);
+    const sec = col.sections[secIdx];
+    if (!sec) return 0;
+    const sid = readSectionStateId(sec, fx & 15, fy & 15, fz & 15);
+    if (sid != null) return sid;
+  }
   if (typeof col.getBlockStateId === 'function') {
     return col.getBlockStateId({ x: fx & 15, y: fy, z: fz & 15 });
   }

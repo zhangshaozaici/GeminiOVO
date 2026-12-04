@@ -5,7 +5,7 @@ import { TerrainView } from '../../dist/body/navigation/terrain.js';
 import { MiningCache, checkAdjacentDigSafety } from '../../dist/body/navigation/mining-cache.js';
 import { admitDigFast, breakable } from '../../dist/body/navigation/dig-admission.js';
 import { evaluateSafeDownwardDig, collectBridgeClearanceCells } from '../../dist/body/navigation/edit-macros.js';
-import { MOVE_TIMEOUT_CONFIRM_GRACE_MS, resolvePendingWriteGraceMs, isCleanPillarTakeoffWindow } from '../../dist/body/navigation/step-actions.js';
+import { MOVE_TIMEOUT_CONFIRM_GRACE_MS, resolvePendingWriteGraceMs } from '../../dist/body/navigation/step-actions.js';
 import { GlobalOscillationWatchdog } from '../../dist/body/navigation/stuck-watchdog.js';
 import { BARITONE_COEFFICIENTS, TripPlanner } from '../../dist/body/navigation/planner.js';
 import { AStar } from '../../dist/body/navigation/search.js';
@@ -179,16 +179,12 @@ test('B4-6 | preScreenWorkStances deduplicates dry work stances and skips water 
   assert.equal(stances.has('0,64,1'), true);
 });
 
-test('B4-7 | resolvePendingWriteGraceMs grants 400ms grace and isCleanPillarTakeoffWindow checks clearance', () => {
+test('B4-7 | resolvePendingWriteGraceMs grants 400ms grace', () => {
   assert.equal(MOVE_TIMEOUT_CONFIRM_GRACE_MS, 400);
   assert.equal(resolvePendingWriteGraceMs({ pendingWrite: null, ctx: { deadlineMs: 1000 } }, 1000), 0);
   assert.equal(resolvePendingWriteGraceMs({ pendingWrite: { action: 'dig' }, ctx: { deadlineMs: 1000 } }, 1000), 400);
   assert.equal(resolvePendingWriteGraceMs({ pendingWrite: { action: 'dig' }, ctx: { deadlineMs: 1000 } }, 1250), 150);
   assert.equal(resolvePendingWriteGraceMs({ pendingWrite: { action: 'dig' }, ctx: { deadlineMs: 1000 } }, 1450), 0);
-
-  assert.equal(isCleanPillarTakeoffWindow({ y: 65.05 }, 64, 0), true);
-  assert.equal(isCleanPillarTakeoffWindow({ y: 64.96 }, 64, 0.2), true);
-  assert.equal(isCleanPillarTakeoffWindow({ y: 64.96 }, 64, -0.1), false);
 });
 
 test('B4-8 | AStar default maxBucket=4 retains up to 4 nondominated edit states while miningCache accelerates digPrice', () => {

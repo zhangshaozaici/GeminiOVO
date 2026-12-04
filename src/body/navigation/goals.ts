@@ -191,7 +191,7 @@ function reachFace(targets: any,mode: any,terrain: any,opts: Record<string, any>
       : null;
   function* matchSteps(p: any,t=terrain) {
     if (!possible(p,t)) return;
-    if (preScreened && preScreened.size > 0 && t === terrain && t.surfaceAt(p) === p.y && !t.at(p).isWater && !preScreened.has(key(p))) {
+    if (preScreened && preScreened.size > 0 && !t?._hasEdits && t.surfaceAt(p) === p.y && !t.at(p).isWater && !preScreened.has(key(p))) {
       return;
     }
     const g=new WorldGeometry(t);
@@ -540,24 +540,35 @@ function worldTop(t: any) {
 }
 
 const skyPasses=(b: any)=>b.loaded && !b.fenced && !b.isWater && !b.isHazard && !b.shapes.length;
-function columnTopSolidY(x: number, z: number, t: any, cache?: Map<string, number>) {
+function getSkyColumnMap(t: any, caches?: WeakMap<object, Map<string, number>>) {
+  if (!caches || !t || typeof t !== 'object' || t._isCachedSnapshot !== true || t._hasEdits) return null;
+  let map = caches.get(t);
+  if (!map) {
+    map = new Map<string, number>();
+    caches.set(t, map);
+  }
+  return map;
+}
+function columnTopSolidY(x: number, z: number, t: any, caches?: WeakMap<object, Map<string, number>>) {
   const k = `${x},${z}`;
+  const cache = getSkyColumnMap(t, caches);
   if (cache?.has(k)) return cache.get(k)!;
   const top = worldTop(t);
   let highest = -Infinity;
+  let cacheable = true;
   // Scan downward from top until the first non-sky block (or unloaded/fenced boundary).
   for (let y = top - 1; y >= -64; y--) {
     const b = t.at({ x, y, z });
-    if (!b.loaded || b.fenced) { highest = top; break; }
+    if (!b.loaded || b.fenced) { highest = top; cacheable = false; break; }
     if (!skyPasses(b)) { highest = y; break; }
   }
-  cache?.set(k, highest);
+  if (cache && cacheable) cache.set(k, highest);
   return highest;
 }
-function openSky(p: any, t: any, cache?: Map<string, number>) {
+function openSky(p: any, t: any, caches?: WeakMap<object, Map<string, number>>) {
   const head = Math.floor(p.y + 1.62);
-  if (cache) {
-    const highest = columnTopSolidY(Math.floor(p.x), Math.floor(p.z), t, cache);
+  if (getSkyColumnMap(t, caches)) {
+    const highest = columnTopSolidY(Math.floor(p.x), Math.floor(p.z), t, caches);
     return highest < head;
   }
   const top = worldTop(t);
@@ -570,7 +581,7 @@ function journeyGoal(kind: any,spec: any) {
   const near=kind==='level'?spec.near:kind==='overland'?spec:null;
   const overland=kind==='overland', surface=kind==='surface';
   const minY=spec.minY??56;
-  const skyCache = new Map<string, number>();
+  const skyCache = new WeakMap<object, Map<string, number>>();
   const horizontal=(p: any)=>near?Math.max(0,Math.hypot(p.x-near.x,p.z-near.z)-range):0;
   const yGap=(p: any)=>Number.isFinite(y)?Math.max(0,Math.abs(p.y-y)-.1):0;
   const distanceTo=(p: any)=>Math.hypot(horizontal(p),surface&&spec.minY!==undefined?Math.max(0,minY-p.y):yGap(p));

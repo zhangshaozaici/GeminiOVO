@@ -339,8 +339,8 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       { name: 'level', type: JOURNEY_GOAL_TYPES.level, required: false, description: 'Reach dry footing at feet Y; near and range limit the horizontal search.' },
       { name: 'overland', type: JOURNEY_GOAL_TYPES.overland, required: false, description: 'Reach dry ground under open sky within a horizontal range of X/Z; optional Y constrains feet height.' },
       { name: 'route', type: '"safe"|"wilderness"', required: false, default: 'wilderness', description: 'safe=natural clearance/shore foothold; wilderness=budgeted dig/bridge/pillar.' },
-      { name: 'maxBreak', type: 'number', required: false, default: undefined, description: 'Break budget: safe 0..2 (default 2); wilderness 0..32 (default 16).' },
-      { name: 'maxPlace', type: 'number', required: false, default: undefined, description: 'Place budget: safe 0..1 (default 1); wilderness 0..32 (default 16).' },
+      { name: 'maxBreak', type: 'number', required: false, default: undefined, description: 'Break budget: safe 0..2 (default 0); wilderness 0..32 (default 16).' },
+      { name: 'maxPlace', type: 'number', required: false, default: undefined, description: 'Place budget: safe 0..1 (default 0); wilderness 0..32 (default 16).' },
       { name: 'allowParkour', type: 'boolean', required: false, default: true, description: 'Allow jumping 1-2 block gaps.' },
       { name: 'allowLongParkour', type: 'boolean', required: false, default: true, description: 'Allow 3-block and vertical gap jumps.' },
       { name: 'allowBridge', type: 'boolean', required: false, default: undefined, description: 'Allow sneak-bridging across air/water/lava gaps (wilderness only).' },
@@ -360,8 +360,8 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       const distance = opts.distance ?? 8;
       const range = opts.range ?? (opts.near !== undefined ? 3 : 1.5);
       const safe = route === 'safe';
-      const maxBreak = opts.maxBreak ?? (safe ? 2 : 16);
-      const maxPlace = opts.maxPlace ?? (safe ? 1 : 16);
+      const maxBreak = opts.maxBreak ?? (safe ? 0 : 16);
+      const maxPlace = opts.maxPlace ?? (safe ? 0 : 16);
       const timeoutMs = opts.timeoutMs ?? 30_000;
       assertIntRange(distance, 'distance', 1, 32);
       assertNumberRange(range, 'range', 0, 8);

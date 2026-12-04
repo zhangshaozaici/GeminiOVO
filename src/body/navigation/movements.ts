@@ -223,7 +223,6 @@ export class NavigationMovements {
     const view = Object.create(this);
     view.denials = new Map();
     view.overlays = new WeakMap();
-    view._digPriceCache = new Map();
     return Object.assign(view, fields);
   }
 

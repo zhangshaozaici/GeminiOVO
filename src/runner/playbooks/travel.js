@@ -95,7 +95,7 @@ export async function run(params = {}, ctx = {}) {
         return r;
       });
       const proof = helpers.classifyReceipt(move);
-      if (proof.isUnknown || proof.isReflexPause || move.reached || !(helpers.canContinueEditLeg(move, caps) || RETRYABLE_ENTITY_REASONS.has(move.reason))) break;
+      if (proof.isUnknown || proof.isReflexPause || move.reached || move.reason === 'oscillation_loop' || move.diagnosis?.code === 'oscillation_loop' || !(helpers.canContinueEditLeg(move, caps) || RETRYABLE_ENTITY_REASONS.has(move.reason))) break;
       const edited = editsUsed.broken + editsUsed.placed > used, moved = before && snap?.pos ? helpers.dist3(before, snap.pos) : 0;
       if (destPt && isPoint(snap?.pos)) {
         const d = helpers.dist3(snap.pos, destPt);

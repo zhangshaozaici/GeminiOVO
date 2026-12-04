@@ -474,6 +474,7 @@ export class NavigationEngine {
       while (!flatArea && endIdx<path.length && pred(path[endIdx])) endIdx++;
       return path.slice(i,endIdx);
     };
+    let steppedSinceLastOsc=false;
     async function execute() {
       let departure: any;
       const reject=(reason: any,edge: any,from: any)=>{
@@ -531,11 +532,13 @@ export class NavigationEngine {
             return more;
           };
           if (continuousDry) {
+            steppedSinceLastOsc=true;
             const chain=sliceRun(plan.path,i,eligible);
             i+=chain.length;
             const r=await ex.motion.followGround(chain,from,plan.kind==='prefix'?{takeContinuation:makeContinuation(eligible)}:{});
             if (!r.reached) return reject(r.reason,chain[r.index]??edge,ex.stance()??from);
           } else if (continuousWater) {
+            steppedSinceLastOsc=true;
             const chain=sliceRun(plan.path,i,eligibleWater);
             i+=chain.length;
             const nextEdge=plan.path[i];
@@ -546,6 +549,7 @@ export class NavigationEngine {
             });
             if (!r.reached) return reject(r.reason,chain[r.index]??edge,ex.stance()??from);
           } else {
+            steppedSinceLastOsc=true;
             const prevEdge=i>0?plan.path[i-1]:null, nextEdge=plan.path[i+1];
             const dryStep=!edgeHasEdit(edge) && !edge.parkour;
             const clearBefore=!dryStep || !prevEdge || edgeHasEdit(prevEdge) || Boolean(prevEdge.parkour) ||
@@ -599,6 +603,7 @@ export class NavigationEngine {
         return await ex.motion.escape(hazard) ? result(true) : result(false,'hazard');
       }
       let directTried=false,prevRoundSig=null,scaffoldSyncTried=false,recenterFails=0;
+      let oscBaselineRecorded=false;
       const oscillation=new GlobalOscillationWatchdog({maxStagnantRounds:4});
       const directArrived=(!flatArea && (goal.selection!=='max_coverage' || goal.maxCoverage===1))
         ? (st: any)=>Boolean(st && stoppedAtLivePose(st) && (!goal.prefersCover?.() || goal.isOccluded?.(st,terrain)) && live(st).length)
@@ -637,11 +642,17 @@ export class NavigationEngine {
         if (!plan && roundSig===prevRoundSig)
           return result(false,'search_budget','search_budget',{...lastBudgetInfo,subCause:'round_limit'});
         prevRoundSig=roundSig;
-        if (!probe && round>0) {
+        if (!probe) {
           const curH=goal.lowerBound ? goal.lowerBound(stance) : (goal.heuristic?.(stance) ?? 0);
-          const osc=oscillation.record(stance,curH,edits.broken+edits.placed+edits.opened);
-          if (osc.oscillating) {
-            return result(false,'search_budget','oscillation_loop',{...lastBudgetInfo,subCause:'round_limit'});
+          if (!oscBaselineRecorded) {
+            oscillation.record(stance,curH,edits.broken+edits.placed+edits.opened);
+            oscBaselineRecorded=true;
+          } else if (steppedSinceLastOsc) {
+            steppedSinceLastOsc=false;
+            const osc=oscillation.record(stance,curH,edits.broken+edits.placed+edits.opened);
+            if (osc.oscillating) {
+              return result(false,'oscillation_loop','oscillation_loop',{...lastBudgetInfo,subCause:'round_limit'});
+            }
           }
         }
         frontier=observed=ex.pose();
@@ -663,6 +674,7 @@ export class NavigationEngine {
               return result(false,null,'route_available');
             }
             verifiedSegment();
+            steppedSinceLastOsc=true;
             const r=await ex.motion.followGround([aim],stance,{direct:true,arrived:directArrived});
             if (r.reached && ex.stance() && (!goal.prefersCover?.() || goal.isOccluded?.(ex.stance(),terrain)) && arrive(ex.stance())) {
               frontier=ex.pose();return result(true);
@@ -788,6 +800,7 @@ export class NavigationEngine {
         if (st) {
           const aim=directAim(ex,goal,st,{fine:true,avoidDrops:host.excludedDrops?.()??[]});
           if (aim) {
+            steppedSinceLastOsc=true;
             const r=await ex.motion.followGround([aim],st,{direct:true,arrived:directArrived});
             if (r.reached && ex.stance() && arrive(ex.stance())) { frontier=ex.pose();return result(true); }
           }

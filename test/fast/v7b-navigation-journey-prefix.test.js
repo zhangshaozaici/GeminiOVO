@@ -8,7 +8,7 @@ import { TripPlanner } from '../../dist/body/navigation/planner.js';
 import { Goals, navigationGoal } from '../../dist/body/navigation/goals.js';
 import { NavigationMovements, routeSpec, startMove } from '../../dist/body/navigation/movements.js';
 import { admitDigExpansion } from '../../dist/body/navigation/dig-admission.js';
-import { StallDetector } from '../../dist/body/navigation/stall-detector.js';
+import { StallDetector } from '../../dist/body/navigation/index.js';
 import { JourneyOrchestrator } from '../../dist/body/navigation/journey-orchestrator.js';
 import { resolvePendingWriteGraceMs } from '../../dist/body/navigation/step-actions.js';
 import { BlockWritePolicy } from '../../dist/policy/block-write-policy.js';

@@ -131,6 +131,16 @@ export class StuckWatchdog {
 }
 
 /**
+ * Unified fast stall detector (350-500ms trigger window) for ground, water,
+ * travel, and recenter movement loops, sharing StuckWatchdog's implementation.
+ */
+export class StallDetector extends StuckWatchdog {
+  constructor(opts: Record<string, any>={}) {
+    super({ windowMs: 200, stallThreshold: 2, ...opts });
+  }
+}
+
+/**
  * Macro-level oscillation & stagnation detector across replanning rounds.
  * Detects ping-pong (A->B->A->B), 3-cycles (A->B->C->A->B->C), and stagnant revisits
  * without net heuristic improvement or confirmed world edits.

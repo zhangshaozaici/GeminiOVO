@@ -128,6 +128,7 @@ export class TripPlanner {
       const grade = (dy > 0 ? 160 : 120) + rock;
       return (lb * (pace + rock) + Math.min(lb, Math.abs(dy)) * grade) * H_WEIGHT;
     };
+    const frontierTracker = new BoundedFrontierTracker(24);
     // Zero-edit safe mode (maxBreak === 0 && maxPlace === 0) disables 4-bucket dominance search.
     const search = new AStar({
       start: anchored,
@@ -135,9 +136,9 @@ export class TripPlanner {
       heuristic: h,
       key: stanceBucket,
       dominates: terrainEdit ? routeDominates : undefined,
+      onEvict: (k: any) => frontierTracker.remove(k),
       ...(portal && { tieBreak: (p: any) => distance(p, portal.from) }),
     });
-    const frontierTracker = new BoundedFrontierTracker(24);
     const notify = (status: any) => this.onSearch?.({ stage: STAGE, status, expanded: timing.expanded, searches: timing.searches });
     timing.searches++;
     notify('started');
@@ -188,6 +189,7 @@ export class TripPlanner {
           stanceBucket(p) === stanceBucket(portal.to)) portalNode = node;
       recordBestSoFar(node);
       if (node.prefixable) frontierTracker.offer(node);
+      else frontierTracker.remove(node.key);
     };
     const segment = (node: any, w: any, next: any = null, { allowSafePlace = false, allowClosedCut = false }: Record<string, any> = {}) =>
       evaluatePrefixSegment(node, w, {

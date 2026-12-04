@@ -174,11 +174,16 @@ export function evaluatePrefixSegment(
 
   const air = waterPrefixMargin(moves, path, node);
   if (air !== null && air <= 0) return null;
+  const finalWitness = air !== null
+    ? (!hasCuts && !hasPlace
+        ? { ...witness, kind: 'water_oxygen', airMarginMs: air }
+        : { ...witness, airMarginMs: air })
+    : witness;
   return {
     path,
     safePrefix: !hasPlace && !hasCuts && path.every((e) => eligibleContinuousDry(e, spec.maxDropDown)),
     ...(safePlacePrefix && { safePlacePrefix: true }),
-    witness: air !== null ? { ...witness, kind: 'water_oxygen', airMarginMs: air } : witness,
+    witness: finalWitness,
   };
 }
 
@@ -199,7 +204,7 @@ export class BoundedFrontierTracker {
 
   offer(node: any) {
     if (!node || !node.prefixable || !node.parent) return;
-    if (this.keys.has(node.key)) return;
+    if (this.keys.has(node.key)) this.remove(node.key);
     const n = this.items.length;
     if (n >= this.capacity) {
       const worst = this.items[n - 1];
