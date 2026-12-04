@@ -491,7 +491,7 @@ test('763 move deadline during a sent cut is move_timeout with unknown effects',
   world.omitBreakReceipt.add('1,65,0');
   const s = await connectWorld(t, world);
   await withFailureTimeline(t, s, async () => {
-    const r = await s.move({ to: p(2.5, 64, 0.5), range: 0.4, route: 'wilderness', maxBreak: 2, maxPlace: 0, timeoutMs: 1200 });
+    const r = await s.move({ to: p(2.5, 64, 0.5), range: 0.4, route: 'wilderness', maxBreak: 2, maxPlace: 0, timeoutMs: 1000 });
     assert.equal(r.reason, 'move_timeout', JSON.stringify(r));
     assert.equal(r.effects, 'unknown');
     assert.equal(r.edits.broken, 0);
