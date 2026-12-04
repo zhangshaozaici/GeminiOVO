@@ -1062,7 +1062,17 @@ test('W2A-3: ActionTxn tightened defaults, per-entry fenceTtlMs, early rollback 
   const preempts = [];
   const fallDriver = {
     halted: false,
-    session: { bot: { entity: { position: { x: 0, y: 80, z: 0 }, velocity: { x: 0, y: -0.1, z: 0 }, isInWater: false, isInLava: false }, look: async () => {}, activateItem: () => {}, deactivateItem: () => {} } },
+    session: {
+      bot: {
+        quickBarSlot: 0,
+        heldItem: { name: 'water_bucket', count: 1 },
+        inventory: { slots: Object.assign(new Array(46).fill(null), { 36: { name: 'water_bucket', count: 1 } }) },
+        entity: { position: { x: 0, y: 80, z: 0 }, velocity: { x: 0, y: -0.1, z: 0 }, isInWater: false, isInLava: false },
+        look: async () => {},
+        activateItem: () => {},
+        deactivateItem: () => {},
+      },
+    },
     snapshot: () => ({ ultrawarm: false, position: { x: 0, y: 80, z: 0 }, inventorySlots: [] }),
     navigationPort: { requestFallWaterPreempt: (info) => preempts.push(info) },
   };

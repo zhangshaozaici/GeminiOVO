@@ -1011,10 +1011,10 @@ class MineflayerDriver extends EventEmitter {
       if (signal.aborted) throw abortReason(signal);
       const reflex=ctx?.isReflex ?? isReflex;
       const instant=ctx?.instant !== undefined ? ctx.instant !== false : !reflex;
-      const s=this.session, initial=bot.entity, {yaw,pitch}=initial;
+      const s=this.session;
       if(reflex)s.idleGaze=true;
-      // Finish Mineflayer's smooth look task if the owner revokes the lease.
-      const cancel=()=>{ try { Promise.resolve(bot.look?.(bot.entity===initial?yaw:bot.entity.yaw,bot.entity===initial?pitch:bot.entity.pitch,true)).catch(()=>{}); } catch {} };
+      // Finish Mineflayer's smooth look task at the current angle if the owner revokes the lease.
+      const cancel=()=>{ try { const cur=bot.entity; if (cur) Promise.resolve(bot.look?.(cur.yaw,cur.pitch,true)).catch(()=>{}); } catch {} };
       try {
         guard();
         if (signal.aborted) throw abortReason(signal);
@@ -1176,7 +1176,7 @@ class MineflayerDriver extends EventEmitter {
     this._releaseControlKeysOnly(bot);
     if (abortDig && bot?.targetDigBlock) bot.stopDigging?.();
     const holdOk=this._releaseActiveHold(session,bot);
-    return Boolean(holdOk && !bot?.targetDigBlock && !(session?.playerCursor || bot?.inventory?.selectedItem || bot?.currentWindow?.selectedItem));
+    return Boolean(holdOk && !bot?.targetDigBlock && !bot?.currentWindow && !this.prepared && !(session?.playerCursor || bot?.inventory?.selectedItem || bot?.currentWindow?.selectedItem));
   }
   async stopControls() {
     const controller=this.controls, session=this.session, bot=session?.bot;
@@ -1191,26 +1191,33 @@ class MineflayerDriver extends EventEmitter {
     }
     session?.fallWater?.interrupt('controls_stopped');
     controller.abort(interrupted());
-    let timer, stoppedHoldOnce=false;
+    let timer;
     try {
-      const stops=[
-        ()=>this.prepared?.release(),
-        ()=>bot?.stopDigging?.(),
-        ()=>this._releaseControlKeysOnly(bot),
-        ()=>bot?.clearControlStates?.(),
-        ()=>{
-          if (!stoppedHoldOnce) {
-            stoppedHoldOnce=true;
-            if (!this._releaseActiveHold(session,bot,activeHold,hadShield)) return false;
-          }
-          const winClosed=this.closeWindowSafely(session,bot,bot?.currentWindow);
-          if (winClosed===false) return false;
-        },
-      ];
-      const commands=stops.map(async stop=>stop());
-      if (bot?.jumpQueued) bot.jumpQueued=false; // clearControlStates leaves this one-tick input latched
-      const quiet=Promise.all([Promise.all(commands),Promise.allSettled([...this.pending])])
-        .then(([results])=>!results.includes(false) && !bot?.targetDigBlock && !bot?.currentWindow && !(session?.playerCursor || bot?.inventory?.selectedItem || bot?.currentWindow?.selectedItem));
+      const runStops=async (passActiveHold: any, passHadShield: boolean)=>{
+        const stops=[
+          ()=>this.prepared?.release(),
+          ()=>bot?.stopDigging?.(),
+          ()=>this._releaseControlKeysOnly(bot),
+          ()=>bot?.clearControlStates?.(),
+          ()=>{
+            if (passActiveHold || passHadShield || this._activeHold || session?.shieldRaised || bot?.usingHeldItem) {
+              if (!this._releaseActiveHold(session,bot,passActiveHold ?? this._activeHold,Boolean(passHadShield || session?.shieldRaised))) return false;
+            }
+            const winClosed=this.closeWindowSafely(session,bot,bot?.currentWindow);
+            if (winClosed===false) return false;
+          },
+        ];
+        if (bot?.jumpQueued) bot.jumpQueued=false;
+        return Promise.all(stops.map(async stop=>stop()));
+      };
+      const quiet=(async ()=>{
+        const firstResults=await runStops(activeHold,hadShield);
+        await Promise.allSettled([...this.pending]);
+        const finalResults=await runStops(null,false);
+        return !firstResults.includes(false) && !finalResults.includes(false) &&
+          !bot?.targetDigBlock && !bot?.currentWindow && !this.prepared &&
+          !(session?.playerCursor || bot?.inventory?.selectedItem || bot?.currentWindow?.selectedItem);
+      })();
       return await Promise.race([quiet,new Promise(resolve=>{ timer=setTimeout(()=>resolve(false),1500); })]);
     } catch { return false; }
     finally {

@@ -255,18 +255,25 @@ export async function executeHeldUse(driver: any, op: any, state: any) {
             const elapsedMs = Date.now() - eatStartedAt;
             let unchangedAfterSettle = elapsedMs < Math.max(0, eatWindowMs - 250);
             if (!unchangedAfterSettle) {
-              await delay(100).catch(() => {});
-              const afterSlotEntry = activeSlot != null ? driver.ledger.item(activeSlot) : null;
-              const afterSlotCount = afterSlotEntry?.count ?? null;
-              const afterFood = Number.isFinite(bot.food) ? bot.food : null;
-              if (
-                driver.epoch === epoch &&
-                beforeSlotCount !== null &&
-                afterSlotCount === beforeSlotCount &&
-                afterSlotEntry?.name === beforeSlotEntry?.name &&
-                (beforeFood === null || afterFood === beforeFood)
-              ) {
-                unchangedAfterSettle = true;
+              let settledDelay = true;
+              try {
+                await delay(100, undefined, driver.controls?.signal ? { signal: driver.controls.signal } : undefined);
+              } catch {
+                settledDelay = false;
+              }
+              if (settledDelay && !driver.controls?.signal?.aborted) {
+                const afterSlotEntry = activeSlot != null ? driver.ledger.item(activeSlot) : null;
+                const afterSlotCount = afterSlotEntry?.count ?? null;
+                const afterFood = Number.isFinite(bot.food) ? bot.food : null;
+                if (
+                  driver.epoch === epoch &&
+                  beforeSlotCount !== null &&
+                  afterSlotCount === beforeSlotCount &&
+                  afterSlotEntry?.name === beforeSlotEntry?.name &&
+                  (beforeFood === null || afterFood === beforeFood)
+                ) {
+                  unchangedAfterSettle = true;
+                }
               }
             }
             if (unchangedAfterSettle) {

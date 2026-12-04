@@ -473,7 +473,7 @@ export const driverReflexObserverMethods = {
       defCache=s._defenseCache={key:cacheKey,equipment,bagItems,armorUpgrade};
     }
     const {equipment,bagItems,armorUpgrade}=defCache;
-    const episodeStore=s._combatEpisodeStore ??= createCombatEpisodeStore();
+    const episodeStore=s._combatEpisodeStore ??= createCombatEpisodeStore(this.autonomy?.unreachableCache);
     const shieldCooldownMs=Math.max(0,SHIELD_REBLOCK_COOLDOWN_MS-(now-(s.lastShieldBlockEndAt ?? -Infinity)));
     const terrain=this.terrain().cached(), leash=this.activeLeash(bot);
     const kit=buildFullCombatKit({items:bagItems,equipment,foodsByName:this.data.foodsByName,
@@ -886,10 +886,14 @@ export const driverReflexObserverMethods = {
       const pos=bot.entity.position;
       const inWater=Boolean(bot.entity.isInWater || motion.waterCell());
       if (inWater) this._cancelSmoothGaze(s);
-      const idleCheckpoint=!this.pending.size&&!bot.currentWindow&&!bot.targetDigBlock&&!this.prepared&&!s.shieldRaised;
       const urgentMaintenanceReady=!bot.currentWindow&&!this.prepared&&!s.combat;
       const { plan,kit,threats }=this._planDefense(s,bot,now,entities,recent,threatSample);
       const underThreat=plan.decision.impacts.length>0 || threats.some((c: any)=>c.los || c.fuse?.active || recent.has(c.entity.id));
+      const hasActiveLease=Boolean(this._hostArbiter?.lease || this._hostArbiter?.revoking || s.fallWater?.lease);
+      if (s.shieldRaised && !s.combat && !s.activeWrite && !underThreat && !hasActiveLease) {
+        this._releaseActiveHold(s,bot);
+      }
+      const idleCheckpoint=!this.pending.size&&!bot.currentWindow&&!bot.targetDigBlock&&!this.prepared&&!s.shieldRaised;
       const calmMaintenanceProposal=this._applyDefensePlan(add,s,bot,plan,{
         entities,recent,threatSample,idleCheckpoint,foregroundActive,returning,kit,
       });
@@ -1022,6 +1026,7 @@ export const driverReflexObserverMethods = {
     const throttle=String(tier)+':'+(proposal.hazard ? [proposal.hazard,proposal.exitKey,proposal.stateSig].join(':') :
       proposal.ruleId==='idle_pickup' ? [proposal.dropSpawnKey,proposal.dropApproach,proposal.dropCapacity].join(':') :
       tier===T.THREAT_RESPONSE ? [id,proposal.reason,proposal.targetId].join(':') :
+      tier===T.BODY_MAINTENANCE ? [proposal.ruleId ?? id,proposal.item ?? args.held ?? args.item ?? ''].join(':') :
       args.target??args.entityId??(tier===T.IDLE_AUTONOMY?id:''));
     const last=s.lastSamples.get(tier), debounce=tier<=T.THREAT_RESPONSE?600:tier===T.COMBAT_DEFENSE?1000:(id==='mc.look'?2000:5000);
     if(last?.key===throttle && last.gen===stopGeneration && now-last.at<debounce)return;

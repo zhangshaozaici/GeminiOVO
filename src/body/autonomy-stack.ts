@@ -396,6 +396,25 @@ export class AutonomyStack {
     this._backoffs.clearMaintenanceBackoffs();
   }
 
+  beginActiveEat({
+    startedAt = Date.now(),
+    holdMs = 2100,
+    epoch = this.epoch,
+    stopGeneration = this.stopLatch.stopGeneration,
+  }: Record<string, any> = {}) {
+    const eatHoldMs = Number.isFinite(holdMs) && holdMs > 0 ? holdMs : 2100;
+    this._activeEat = {
+      startedAt,
+      until: startedAt + eatHoldMs,
+      epoch,
+      stopGeneration,
+    };
+  }
+
+  clearActiveEat() {
+    this._activeEat = null;
+  }
+
   /**
    * Unified outcome sink for reflex executions (both normal returns and thrown exceptions).
    */
@@ -452,6 +471,9 @@ export class AutonomyStack {
     }
 
     if (preempted === true) {
+      if (tier === AUTONOMY_TIERS.BODY_MAINTENANCE && (ruleId === 'reflex_eat' || effAction === 'mc.use')) {
+        this._activeEat = null;
+      }
       return {
         recorded: false,
         preempted: true,
@@ -1401,19 +1423,7 @@ export class AutonomyStack {
       stopGeneration,
     };
 
-    if (
-      proposal.tier === AUTONOMY_TIERS.BODY_MAINTENANCE &&
-      (proposal.ruleId === 'reflex_eat' ||
-        (proposal.action === 'mc.use' && proposal.args?.via === 'held' && proposal.args?.gesture === 'hold' && proposal.args?.held !== 'shield'))
-    ) {
-      const eatHoldMs = Number.isFinite(proposal.args?.holdMs) && proposal.args.holdMs > 0 ? proposal.args.holdMs : 1800;
-      this._activeEat = {
-        startedAt: now,
-        until: now + eatHoldMs,
-        epoch,
-        stopGeneration,
-      };
-    } else if (proposal.tier === AUTONOMY_TIERS.VITAL_ESCAPE) {
+    if (proposal.tier === AUTONOMY_TIERS.VITAL_ESCAPE) {
       this._activeEat = null;
       this._lastVitalProposal = {
         hazard: proposal.hazard,

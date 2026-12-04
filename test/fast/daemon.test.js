@@ -5307,7 +5307,7 @@ test('W3-3: get_events double-wake suppression & combat/vital_trapped wakeup, Ac
   const elapsedFast = Date.now() - t0;
   assert.equal(okFast, true);
   assert.ok(elapsedFast < 200, `expected suspend fast path <200ms, got ${elapsedFast}ms`);
-  assert.deepEqual(releaseCalls, [{ abortDig: true }]);
+  assert.deepEqual(releaseCalls, [{ abortDig: true }, { abortDig: true }]);
   assert.equal(stopControlsCalls, 0);
   assert.equal(arbiter.resume(fastLease), true);
   await fastExec;

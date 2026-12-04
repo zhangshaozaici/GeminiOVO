@@ -39,14 +39,9 @@ export function isForegroundEatProtected({
   foregroundActive = false,
   candidateTier = null,
   foregroundEating = false,
-  activeEat = null,
-  epoch = null,
-  now = 0,
 }: Record<string, any> = {}): boolean {
   // Tier 50 = COGNITIVE_TASK, Tier 40 = BODY_MAINTENANCE
   const isFg = ownerTier === 50 || isCognitiveActive || (ownerTier == null && foregroundActive);
   if (!isFg || candidateTier !== 40) return false;
-  if (foregroundEating) return true;
-  if (activeEat && activeEat.epoch === epoch && now <= activeEat.until) return true;
-  return false;
+  return Boolean(foregroundEating);
 }

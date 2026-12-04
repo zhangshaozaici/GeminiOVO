@@ -39,6 +39,7 @@ export const moveExecutorMethods = {
       if (!keepShieldInCombat && (s.shieldRaised || this._activeHold?.itemName==='shield')) {
         this._releaseActiveHold(s,bot);
       }
+      try {
       if (op.isReflex && args.entityId!=null && s.excludedDropIds?.has(args.entityId)) {
         return { status:'blocked',reached:false,pos:startPos,distance:null,edits:{ broken:0,placed:0 },effects:FX.CONFIRMED,dispatch:'notSent',wholeCallNotSent:true,reason:'excluded_drop',timing:timing() };
       }
@@ -295,6 +296,35 @@ export const moveExecutorMethods = {
         distance:r.distance ?? 0,
         ...meta,
       };
+      } finally {
+        if (
+          keepShieldInCombat &&
+          op.isReflex &&
+          !s.combat &&
+          this.session===s &&
+          this.epoch===op.epoch &&
+          !s.ended &&
+          (s.shieldRaised || this._activeHold?.itemName==='shield')
+        ) {
+          let stillThreatened=false;
+          try {
+            if (bot.entity?.position) {
+              const now=Date.now();
+              const recent=this.recentAttackers?.(s,bot,now);
+              const ts=this.computeThreatSample?.(s,bot,now,{ radius:24,checkSight:true });
+              stillThreatened=Boolean(
+                (ts?.projectiles?.length ?? 0)>0 ||
+                (ts?.threats ?? []).some((th: any)=>th.hasLineOfSight || th.fusing || recent?.has?.(th.id))
+              );
+            }
+          } catch {
+            stillThreatened=false;
+          }
+          if (!stillThreatened) {
+            this._releaseActiveHold(s,bot);
+          }
+        }
+      }
     },'mc.move',args.work?.targets[0]??args.to??args.near);
   }
 

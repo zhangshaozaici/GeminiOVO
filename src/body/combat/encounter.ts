@@ -508,8 +508,9 @@ export class CombatEncounter {
           if (!await equip(d.food, false)) {
             move({ ...d, sprint: false, shield: false });
             const controller = new AbortController();
-            const meal: Record<string, any> = eating = { startedAt: snapshot.now, until: snapshot.now + COMBAT_EAT_MS + COMBAT_TICK_MS, controller };
-            meal.work = driver.v5Use({ via: 'held', gesture: 'hold', held: d.food.name, holdMs: COMBAT_EAT_MS + COMBAT_TICK_MS }, {
+            const eatHoldMs = Math.max(2100, COMBAT_EAT_MS + COMBAT_TICK_MS);
+            const meal: Record<string, any> = eating = { startedAt: snapshot.now, until: snapshot.now + eatHoldMs, controller };
+            meal.work = driver.v5Use({ via: 'held', gesture: 'hold', held: d.food.name, holdMs: eatHoldMs }, {
               ...op, signal: AbortSignal.any([signal, controller.signal]), guard: checkGuard,
             }).catch((err: any) => { meal.error = err; }).finally(() => { meal.done = true; });
             recordInput();
@@ -618,8 +619,16 @@ export class CombatEncounter {
         }
         if (weaponName()?.endsWith('_sword') && !sweep().safe) throw notSent(error(E.OUT_OF_REACH, 'Nearby player makes melee sweep unsafe.', undefined));
         const latest = fight.preview();
-        if (latest?.action !== 'strike' || latest.live !== live) continue;
-        if (!latest.cornerCounter && (!inside(bot.entity.position) || !inside(live.position))) continue;
+        if (latest?.action !== 'strike' || latest.live !== live) {
+          cached = null;
+          await tick();
+          continue;
+        }
+        if (!latest.cornerCounter && (!inside(bot.entity.position) || !inside(live.position))) {
+          cached = null;
+          await tick();
+          continue;
+        }
         const stepContext = { from: bot.entity.position, terrain: d.terrain, inside: latest.cornerCounter ? undefined : inside,
           stepEvaluator, velocity: bot.entity.velocity };
         const exit = latest.exit && verifiedStep(stepContext, latest.exit.pos, latest.exit.side);
@@ -773,6 +782,10 @@ export class CombatEncounter {
     const dispatchAmmo = (loaded: any, send: any) => rangedDebits ? rangedDebits.dispatch(weaponItem, loaded, send) : send();
 
     if (loadedCrossbow) {
+      const curLive = bot.entities?.[live.id];
+      if (curLive !== live || curLive.isValid === false || shouldYield()) {
+        return { fired: false, retry: true };
+      }
       const att = tracker.recordAttempt({
         epoch,
         entityId: live.id,
