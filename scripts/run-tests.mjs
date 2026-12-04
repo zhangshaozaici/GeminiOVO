@@ -87,8 +87,11 @@ function matchesFilters(filePath, filters) {
   });
 }
 
-function runNodeTest(files, { coverage, reporterArgs }) {
+function runNodeTest(files, { layer, coverage, reporterArgs }) {
   const nodeArgs = ['--test'];
+  if (layer === 'integration' && process.env.CI === 'true') {
+    nodeArgs.push('--test-concurrency=2');
+  }
   if (coverage) nodeArgs.push(...COVERAGE_FLAGS);
   if (reporterArgs.length > 0) nodeArgs.push(...reporterArgs);
   nodeArgs.push(...files.map((f) => relative(ROOT, f)));
