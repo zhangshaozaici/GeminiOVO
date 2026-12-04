@@ -615,6 +615,7 @@ export const digAndPlaceDriverMethods = {
         activeSession.foregroundAnchors=activeSession.foregroundAnchors.filter((a: any)=>!(a.provisional && key(a.targetPos)===digKey));
       }
       if (signal.aborted && digSent && err?.details?.dispatch!=='notSent') {
+        const isCleanAbort = err?.details?.effects === FX.CONFIRMED && err?.details?.reason === 'aborted_clean';
         const base=abortReason(signal);
         throw new ContractError(base.code,base.message,{
           hint:base.hint,
@@ -623,7 +624,8 @@ export const digAndPlaceDriverMethods = {
             ...(base.details && typeof base.details==='object' ? base.details : {}),
             pos,
             dispatch:'sent',
-            effects:FX.UNKNOWN,
+            effects: isCleanAbort ? FX.CONFIRMED : FX.UNKNOWN,
+            ...(isCleanAbort ? { reason: 'aborted_clean' } : {}),
           },
         });
       }
@@ -716,8 +718,12 @@ export const digAndPlaceDriverMethods = {
                     uncollected=res?.remaining ?? [];
                   }
                 : ()=>new Promise<void>(resolve=>{
-                    const id=setImmediate(resolve);
-                    op.signal?.addEventListener?.('abort',()=>{ clearImmediate(id); resolve(); },{ once:true });
+                    const onAbort=()=>{ clearImmediate(id); resolve(); };
+                    const id=setImmediate(()=>{
+                      op.signal?.removeEventListener?.('abort', onAbort);
+                      resolve();
+                    });
+                    op.signal?.addEventListener?.('abort', onAbort, { once:true });
                   });
             }
             return undefined;

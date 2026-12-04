@@ -510,9 +510,9 @@ export class CombatEncounter {
             const controller = new AbortController();
             const eatHoldMs = Math.max(2100, COMBAT_EAT_MS + COMBAT_TICK_MS);
             const meal: Record<string, any> = eating = { startedAt: snapshot.now, until: snapshot.now + eatHoldMs, controller };
-            meal.work = driver.v5Use({ via: 'held', gesture: 'hold', held: d.food.name, holdMs: eatHoldMs }, {
-              ...op, signal: AbortSignal.any([signal, controller.signal]), guard: checkGuard,
-            }).catch((err: any) => { meal.error = err; }).finally(() => { meal.done = true; });
+            meal.work = driver.v5Use({ via: 'held', gesture: 'hold', held: d.food.name, holdMs: eatHoldMs }, deriveOperationContext(op, {
+              signal: AbortSignal.any([signal, controller.signal]), guard: checkGuard,
+            })).catch((err: any) => { meal.error = err; }).finally(() => { meal.done = true; });
             recordInput();
           }
           await tick();

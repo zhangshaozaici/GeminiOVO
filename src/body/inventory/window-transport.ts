@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
+import { deriveOperationContext } from '../action-txn.js';
 import { notSent, uncertain } from '../placement-verifier.js';
 import { inferCraftingResultSlot } from '../v5/window-executor.js';
 import { mapPlayerSetSlot, toUpdateSlotItem } from './player-slots.js';
@@ -47,7 +48,7 @@ export const windowTransportMethods = {
       pos:opened.pos,
       partnerPos:opened.partnerPos ?? null,
       title:win.title ?? null,
-      containerType:opened.block ?? win.type ?? null,
+      containerType:opened.block ?? this.rawBlock?.(opened.pos)?.name ?? win.type ?? null,
       slots:active.containerSlots,
       updatedAt:Date.now(),
     });
@@ -362,12 +363,11 @@ export const windowTransportMethods = {
         const waitEvents=[[this,'inventoryReceipt'],...(isProcessingDest?[[this,'windowProperty']]:[]),[op.bot,'windowOpen'],[op.bot,'windowClose']];
         const verifyAbort=new AbortController();
         const verifySignal=AbortSignal.any([op.signal,verifyAbort.signal]);
-        const verifyOp={
-          ...op,
+        const verifyOp=deriveOperationContext(op,{
           signal:verifySignal,
           wait:(p: any)=>abortable(this.track(p),verifySignal),
           guard:()=>{ op.guard(); check(verifySignal); },
-        };
+        });
         const syncPromise=bot._syncWindow
           ? this.syncEvidence(window,verifyOp,verifyBudget).catch(()=>{})
           : Promise.resolve();
@@ -421,12 +421,11 @@ export const windowTransportMethods = {
           if (!cursorClean() && recBudget>0) {
             const recAbort=new AbortController();
             const recSignal=AbortSignal.any([op.signal,recAbort.signal]);
-            const recOp={
-              ...op,
+            const recOp=deriveOperationContext(op,{
               signal:recSignal,
               wait:(p: any)=>abortable(this.track(p),recSignal),
               guard:()=>{ op.guard(); check(recSignal); },
-            };
+            });
             const recSync=bot._syncWindow
               ? this.syncEvidence(window,recOp,recBudget).catch(()=>{})
               : Promise.resolve();

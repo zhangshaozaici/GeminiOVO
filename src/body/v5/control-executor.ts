@@ -607,26 +607,21 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
           if (!clickSynced) {
             allSynced = false;
             const dropHead = observedDrops.values().next().value;
-            if (confirmedDropped > 0) {
-              return {
-                status: scope.valid() ? 'partial' : 'unconfirmed',
-                effects: scope.valid() ? FX.PARTIAL : FX.UNKNOWN,
-                reason: scope.valid() ? 'partial_drop_failed' : 'discard_unconfirmed',
-                slot: entrySlot,
-                slots: droppedSlots,
-                item: itemName,
-                count: confirmedDropped,
-                confirmedCount: confirmedDropped,
-                remaining: count - confirmedDropped,
-                failedSlot: entrySlot,
-                entityId: dropHead?.id ?? null,
-                entityIds: [...observedDrops.keys()],
-                ...(dropHead && { drop: dropHead }),
-              };
-            }
-            if (!scope.valid()) {
-              return { status: 'unconfirmed', effects: FX.UNKNOWN, reason: 'discard_unconfirmed' };
-            }
+            return {
+              status: 'unconfirmed',
+              effects: FX.UNKNOWN,
+              reason: 'discard_unconfirmed',
+              slot: entrySlot,
+              slots: droppedSlots,
+              item: itemName,
+              count: confirmedDropped,
+              confirmedCount: confirmedDropped,
+              remaining: count - confirmedDropped,
+              failedSlot: entrySlot,
+              entityId: dropHead?.id ?? null,
+              entityIds: [...observedDrops.keys()],
+              ...(dropHead && { drop: dropHead }),
+            };
           } else {
             if (mutation) op.mutationRecord?.confirmMutation?.(mutation);
             confirmedDropped += entryCount;
@@ -660,7 +655,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
         (useRawMinimal ? (s.slotReceipt ?? 0) > startSlotReceipt : true)
       );
 
-      const wantStepAway = (args.auto === true || args.stepAway === true) && !args.toPlayer;
+      const wantStepAway = args.stepAway !== false && (args.auto === true || args.stepAway === true) && !args.toPlayer;
       const shouldStepAway = wantStepAway && Boolean(stepAwayPos) && args.selfClearingThrow !== true;
       const isSelfClearing = !shouldStepAway && !args.toPlayer && selfClearingThrow &&
         (wantStepAway || args.selfClearingThrow === true);

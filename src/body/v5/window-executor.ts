@@ -313,7 +313,8 @@ export function inferCraftingResultSlot(win: any, isPlayerInv: any) {
   const type = String(win?.type ?? '');
   if (/crafting/i.test(type)) return 0;
   if (/stonecutter/i.test(type)) return 1;
-  if (/(furnace|blast_furnace|smoker|anvil|grindstone|merchant|villager|smithing|cartography)/i.test(type)) return 2;
+  if (/smithing/i.test(type)) return Number.isInteger(win?.inventoryStart) && win.inventoryStart >= 4 ? 3 : 2;
+  if (/(furnace|blast_furnace|smoker|anvil|grindstone|merchant|villager|cartography)/i.test(type)) return 2;
   if (/loom/i.test(type)) return 3;
   return -1;
 }
@@ -685,6 +686,7 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
         const expectedYield = Math.max(1, outBefore?.count ?? plan.expectedYield ?? 1);
         const takeAt = s.slotReceipt;
         let pin: any, dispatched: any, takeFailed = false;
+        let takeMutation: any = null;
         const dispatchTake = async (pinned?: any) => {
           pin = pinned;
           op.guard();
@@ -694,10 +696,14 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
             if (dispatched === false) return;
             op.markFirstInput?.();
             op.mutationRecord?.markInput?.();
+            takeMutation = op.mutationRecord?.beginMutation?.({ kind: 'craft_take', slot: 0 }) ?? null;
             await op.wait(dispatched);
           } catch (err) {
             if (op.signal?.aborted) op.guard();
-            if (!pin?.blocked && !(pin?.sent ?? true)) throw err;
+            if (!pin?.blocked && !(pin?.sent ?? true)) {
+              if (takeMutation) op.mutationRecord?.rejectMutation?.(takeMutation, 'take_not_sent');
+              throw err;
+            }
             takeFailed = true;
           }
         };
@@ -707,6 +713,9 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
           await dispatchTake();
         }
         if (pin?.blocked || takeFailed || dispatched === false) {
+          if (pin?.blocked && !pin?.sent && takeMutation) {
+            op.mutationRecord?.rejectMutation?.(takeMutation, 'take_blocked');
+          }
           return unknownCursor('recipe_take_unconfirmed', { action: 'place_recipe', crafted: totalCrafted, dispatch: 'sent' });
         }
         scope.sent = true;
@@ -736,6 +745,7 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
             crafted: totalCrafted,
           };
         }
+        if (takeMutation) op.mutationRecord?.confirmMutation?.(takeMutation);
         totalCrafted += expectedYield;
         for (const [ing, reqQty] of requiredPerCraft) {
           consumedExpected.set(ing, (consumedExpected.get(ing) ?? 0) + reqQty);
