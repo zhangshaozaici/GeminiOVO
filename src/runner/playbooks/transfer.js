@@ -152,27 +152,29 @@ export async function run(params = {}, ctx = {}) {
     const canTunnelSeal = Boolean(
       gathering &&
       gathering.route !== 'safe' &&
-      (gathering.maxBreak ?? 0) >= 2 &&
-      (gathering.maxPlace ?? 0) >= 1 &&
+      (gathering.maxBreakBudget ?? 0) >= 2 &&
+      (gathering.maxPlaceBudget ?? 0) >= 1 &&
       typeof mc.dig === 'function' &&
-      typeof mc.place === 'function'
+      typeof mc.equip === 'function' &&
+      typeof mc.use === 'function'
     );
     const tryTunnelSealDrop = async (protectedItems) => {
       if (!canTunnelSeal || !snap?.pos) return null;
       const sealItem = SEAL_BLOCKS.find((n) => helpers.countItem(snap, n) >= 1);
       if (!sealItem) return null;
       const fp = helpers.floorPos(snap.pos);
-      const pairs = [
-        [{ x: fp.x, y: fp.y - 1, z: fp.z }, { x: fp.x, y: fp.y - 2, z: fp.z }],
-        ...helpers.CARDINAL.map(([dx, dz]) => [
-          { x: fp.x + dx, y: fp.y, z: fp.z + dz },
-          { x: fp.x + dx * 2, y: fp.y, z: fp.z + dz * 2 },
-        ]),
-      ];
+      const pocketY = fp.y + 1;
+      if (pocketY < -64 || pocketY > 319) return null;
+      const candidates = helpers.CARDINAL.map(([dx, dz]) => ({
+        dx,
+        dz,
+        outer: { x: fp.x + dx, y: pocketY, z: fp.z + dz },
+        inner: { x: fp.x + dx * 2, y: pocketY, z: fp.z + dz * 2 },
+      }));
       const probe = new Map();
       const addP = (p) => probe.set(helpers.cellKey(p.x, p.y, p.z), p);
-      for (const [o, inner] of pairs) {
-        for (const c of [o, inner]) {
+      for (const { outer, inner } of candidates) {
+        for (const c of [outer, inner]) {
           addP(c);
           for (const [dx, dy, dz] of [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]) {
             addP({ x: c.x + dx, y: c.y + dy, z: c.z + dz });
@@ -181,29 +183,53 @@ export async function run(params = {}, ctx = {}) {
       }
       const obs = await mc.observe({ what: 'blocks', positions: [...probe.values()] }).catch(() => null);
       const bMap = new Map((obs?.blocks ?? []).map((b) => [helpers.cellKey(b.pos.x, b.pos.y, b.pos.z), b]));
-      const safePair = pairs.find(([o, inner]) => {
-        const bo = bMap.get(helpers.cellKey(o.x, o.y, o.z)), bi = bMap.get(helpers.cellKey(inner.x, inner.y, inner.z));
+      const chosen = candidates.find(({ outer, inner }) => {
+        const bo = bMap.get(helpers.cellKey(outer.x, outer.y, outer.z));
+        const bi = bMap.get(helpers.cellKey(inner.x, inner.y, inner.z));
         if (!bo || bo.state !== 'known' || !NATURAL_ROCK.has(bo.block)) return false;
         if (!bi || bi.state !== 'known' || !NATURAL_ROCK.has(bi.block)) return false;
-        for (const c of [o, inner]) {
+        for (const c of [outer, inner]) {
           for (const [dx, dy, dz] of [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]) {
             const nb = bMap.get(helpers.cellKey(c.x + dx, c.y + dy, c.z + dz));
-            if (nb?.state === 'known' && UNSAFE_ADJ.has(nb.block)) return false;
+            if (!nb || nb.state !== 'known' || UNSAFE_ADJ.has(nb.block)) return false;
           }
         }
         return true;
       });
-      if (!safePair) return null;
-      const [outer, inner] = safePair;
-      const d1 = await mc.dig({ pos: outer, route: 'wilderness', maxBreak: 1, maxPlace: 0, collect: false });
-      if (!helpers.confirmedOk(d1)) return d1;
-      const d2 = await mc.dig({ pos: inner, route: 'wilderness', maxBreak: 1, maxPlace: 0, collect: false });
+      if (!chosen) return null;
+      const { dx, dz, outer, inner } = chosen;
+      const bo = bMap.get(helpers.cellKey(outer.x, outer.y, outer.z));
+      const bi = bMap.get(helpers.cellKey(inner.x, inner.y, inner.z));
+      const sealOuter = async () => {
+        const eq = await mc.equip({ item: sealItem, destination: 'hand' });
+        const eqProof = helpers.classifyReceipt(eq);
+        if (eqProof.isUnknown || !helpers.confirmedOk(eq)) return eq;
+        return mc.use({ via: 'block', held: sealItem, aim: { pos: outer }, want: { block: sealItem }, autoApproach: false });
+      };
+      const d1 = await mc.dig({ pos: outer, expectedBlock: bo.block, collect: false, autoApproach: false });
+      if (helpers.classifyReceipt(d1).isUnknown || !helpers.confirmedOk(d1)) return d1;
+      const d2 = await mc.dig({ pos: inner, expectedBlock: bi.block, collect: false, autoApproach: false });
+      if (helpers.classifyReceipt(d2).isUnknown) return d2;
       if (!helpers.confirmedOk(d2)) {
-        await mc.place({ pos: outer, item: sealItem }).catch(() => {});
+        const sealed = await sealOuter().catch(() => null);
+        if (sealed && helpers.classifyReceipt(sealed).isUnknown) return sealed;
         return d2;
       }
-      const dr = await mc.drop({ auto: true, stepAway: false, keepItems: protectedItems });
-      await mc.place({ pos: outer, item: sealItem }).catch(() => {});
+      const hasOtherDiscardable = Object.entries(snap.inventory ?? {}).some(
+        ([name, cnt]) => cnt > 0 && name !== sealItem && DISCARDABLE_BULK.has(name) && !keep.has(name),
+      );
+      const dropKeep = hasOtherDiscardable && helpers.countItem(snap, sealItem) <= 64
+        ? [...new Set([...protectedItems, sealItem])]
+        : protectedItems;
+      const dr = await mc.drop({
+        auto: true,
+        stepAway: false,
+        keepItems: dropKeep,
+        avoidHeading: { x: -dx, z: -dz },
+      });
+      if (helpers.classifyReceipt(dr).isUnknown) return dr;
+      const sealed = await sealOuter().catch(() => null);
+      if (sealed && helpers.classifyReceipt(sealed).isUnknown) return sealed;
       return dr;
     };
     let reason, effects = 'confirmed';

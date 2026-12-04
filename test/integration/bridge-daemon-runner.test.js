@@ -13,7 +13,7 @@ import { SCRIPT_CAPABILITIES } from '../../dist/contracts/index.js';
 
 async function stack(t,opts={},syncWaitMs=25000,coreOpts={}) {
   const body=new FakeBodyAdapter(opts),secret=randomBytes(32);
-  const core=new DaemonCore({body,runner:new ScriptRunner({wallMs:5000}),owners:new OwnerRegistry({owners:['Alex']}),syncWaitMs,...coreOpts});
+  const core=new DaemonCore({body,runner:new ScriptRunner({wallMs:5000,overrideDir:null}),owners:new OwnerRegistry({owners:['Alex']}),syncWaitMs,...coreOpts});
   const server=await new PrivateHttpServer({core,secret,port:0}).listen();
   const clients=new Set();
   t.after(async()=>{
@@ -310,7 +310,7 @@ test('desktopCompact end-to-end: auto StateAck rev-chain + 8-delta refresh, stru
   };
   const asyncCore = new DaemonCore({
     body: asyncBody,
-    runner: new ScriptRunner({ wallMs: 5000 }),
+    runner: new ScriptRunner({ wallMs: 5000, overrideDir: null }),
     owners: new OwnerRegistry({ owners: ['Alex'] }),
     syncWaitMs: 5,
     ownerAck: false,
