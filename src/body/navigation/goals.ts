@@ -1,8 +1,9 @@
-import { cell, key, offset, distance, hasCollisionOcclusion, pickupGap, withinPickupBox } from './terrain.js';
+import { TerrainView, cell, key, offset, distance, hasCollisionOcclusion, pickupGap, withinPickupBox } from './terrain.js';
 import { placementCells, STOP_XZ, STOP_Y, WorldGeometry } from './work-geometry.js';
 import { footprintCorridor } from './corridor.js';
 import { isWithinLeash } from '../autonomy-stack.js';
 import { DEFAULT_MIN_Y, DEFAULT_WORLD_HEIGHT } from '../world-query/sphere-aabb.js';
+import { getLoadedColumn } from '../world-query/section-index.js';
 
 const center=(p: any)=>offset(p,.5,0,.5);
 const gap=(v: any,lo: any,hi: any)=>Math.max(lo-v,v-hi,0);
@@ -134,7 +135,17 @@ function within(pos: any,radius=0,{leash}: Record<string, any>={}) {
   return withLeash(goal,leash);
 }
 
-export function preScreenWorkStances(targets: any, mode: any, terrain: any, opts: Record<string, any> = {}) {
+export function preScreenWorkStances(
+  targets: Array<{ x: number; y: number; z: number }>,
+  mode: string,
+  terrain: {
+    at: (p: { x: number; y: number; z: number }) => { isWater?: boolean; isHazard?: boolean; [key: string]: unknown };
+    surfaceAt?: (p: { x: number; y: number; z: number }) => number | null | undefined;
+    hasBodyClearance?: (p: { x: number; y: number; z: number }, sy: number) => boolean;
+    [key: string]: unknown;
+  } | null,
+  opts: { reach?: number; exclude?: Set<string>; [key: string]: unknown } = {},
+) {
   if (!Array.isArray(targets) || !targets.length || !terrain || typeof terrain.at !== 'function') {
     return new Map();
   }
@@ -235,40 +246,62 @@ function reachFace(targets: any,mode: any,terrain: any,opts: Record<string, any>
     return x0===Infinity ? [ref.x,ref.y,ref.z,ref.x+1,ref.y+1,ref.z+1] : [x0,y0,z0,x1,y1,z1];
   };
   const targetBoxes=targets.map((ref: any)=>targetBox(ref));
-  const faceAnchors=(t=terrain)=>{
-    if (!t || typeof t.at!=='function') {
-      return targets.map((ref: any,i: any)=>{
-        const box=targetBoxes[i];
-        return {x:ref.x+.5,y:(box[1]+box[4])/2,z:ref.z+.5,minY:box[1],maxY:box[4],radius:maxReach,
-          minStandY:box[1]-eyeHeight-jumpLift-planReach};
+  const anchorCache = new WeakMap<object, { anchors: Array<{ x: number; y: number; z: number; minY: number; maxY: number; radius: number; minStandY: number }>; maxMinStandY: number }>();
+  const computeAnchorInfo = (t: typeof terrain) => {
+    let anchors: Array<{ x: number; y: number; z: number; minY: number; maxY: number; radius: number; minStandY: number }>;
+    if (!t || typeof t.at !== 'function') {
+      anchors = targets.map((ref: { x: number; y: number; z: number }, i: number) => {
+        const box = targetBoxes[i];
+        return {
+          x: ref.x + .5, y: (box[1] + box[4]) / 2, z: ref.z + .5, minY: box[1], maxY: box[4], radius: maxReach,
+          minStandY: box[1] - eyeHeight - jumpLift - planReach,
+        };
       });
-    }
-    const g=new WorldGeometry(t), anchors=[];
-    for (const {ref} of entries) {
-      if (!t.at(ref).loaded || !allowed(ref,t)) continue;
-      let extent=-1, minY=Infinity, maxY=-Infinity, minStandAll=Infinity, minStandOpen=Infinity;
-      for (const s of g.surfaces(mode,ref,opts)) {
-        const {shape,n}=s;
-        extent=Math.max(extent,Math.hypot(
-          Math.max(Math.abs(shape[0]-ref.x-.5),Math.abs(shape[3]-ref.x-.5)),
-          Math.max(Math.abs(shape[2]-ref.z-.5),Math.abs(shape[5]-ref.z-.5))));
-        if (shape[1]<minY) minY=shape[1];
-        if (shape[4]>maxY) maxY=shape[4];
-        const standY=minStandForSurface(s);
-        if (standY<minStandAll) minStandAll=standY;
-        if (mode==='place' || !hasCollisionOcclusion(t,ref,{x:n[0],y:n[1],z:n[2]})) {
-          if (standY<minStandOpen) minStandOpen=standY;
+    } else {
+      const g = new WorldGeometry(t);
+      anchors = [];
+      for (const { ref } of entries) {
+        if (!t.at(ref).loaded || !allowed(ref, t)) continue;
+        let extent = -1, minY = Infinity, maxY = -Infinity, minStandAll = Infinity, minStandOpen = Infinity;
+        for (const s of g.surfaces(mode, ref, opts)) {
+          const { shape, n } = s;
+          extent = Math.max(extent, Math.hypot(
+            Math.max(Math.abs(shape[0] - ref.x - .5), Math.abs(shape[3] - ref.x - .5)),
+            Math.max(Math.abs(shape[2] - ref.z - .5), Math.abs(shape[5] - ref.z - .5))));
+          if (shape[1] < minY) minY = shape[1];
+          if (shape[4] > maxY) maxY = shape[4];
+          const standY = minStandForSurface(s);
+          if (standY < minStandAll) minStandAll = standY;
+          if (mode === 'place' || !hasCollisionOcclusion(t, ref, { x: n[0], y: n[1], z: n[2] })) {
+            if (standY < minStandOpen) minStandOpen = standY;
+          }
+        }
+        if (extent >= 0) {
+          anchors.push({
+            x: ref.x + .5, y: (minY + maxY) / 2, z: ref.z + .5, minY, maxY, radius: maxReach + extent,
+            minStandY: minStandOpen < Infinity ? minStandOpen : minStandAll,
+          });
         }
       }
-      if (extent>=0) {
-        anchors.push({
-          x:ref.x+.5,y:(minY+maxY)/2,z:ref.z+.5,minY,maxY,radius:maxReach+extent,
-          minStandY:minStandOpen<Infinity?minStandOpen:minStandAll,
-        });
-      }
     }
-    return anchors;
+    let maxMinStandY = -Infinity;
+    for (let i = 0; i < anchors.length; i++) {
+      if (anchors[i].minStandY > maxMinStandY) maxMinStandY = anchors[i].minStandY;
+    }
+    return { anchors, maxMinStandY };
   };
+  const getAnchorInfo = (t = terrain) => {
+    if (t && typeof t === 'object') {
+      let cached = anchorCache.get(t);
+      if (!cached) {
+        cached = computeAnchorInfo(t);
+        anchorCache.set(t, cached);
+      }
+      return cached;
+    }
+    return computeAnchorInfo(t);
+  };
+  const faceAnchors = (t = terrain) => getAnchorInfo(t).anchors;
   // Precompute static face occlusion once per target so lowerBound stays strictly O(1).
   const targetOccluded = targets.map((ref: any) => {
     if (mode !== 'dig' || !terrain || typeof terrain.at !== 'function') return false;
@@ -301,8 +334,8 @@ function reachFace(targets: any,mode: any,terrain: any,opts: Record<string, any>
   const editExcluded=(p: any)=>Boolean(p && excludedKeys.has(key(cell(p))));
   const anchors=(view=terrain)=>faceAnchors(view??terrain);
   const wantHigherFor=(from: any,view=terrain)=>{
-    const list=anchors(view);
-    if (list.length) return list.some((a: any)=>a.minStandY>from.y);
+    const cached=getAnchorInfo(view??terrain);
+    if (cached.anchors.length) return cached.maxMinStandY>from.y;
     return targetBoxes.some((box: any)=>box[1]-eyeHeight-jumpLift-planReach>from.y);
   };
   const wantLowerFor=(from: any)=>{
@@ -555,6 +588,15 @@ function getSkyColumnMap(t: any, caches?: WeakMap<object, Map<string, number>>) 
   }
   return map;
 }
+function hasFencePredicates(t: Record<string, unknown>) {
+  return Boolean(
+    t.isCellUncertain ||
+    t.isNavBlockedFn ||
+    t.isWriteFencedFn ||
+    t.isNavBlocked !== TerrainView.prototype.isNavBlocked ||
+    t.isWriteFenced !== TerrainView.prototype.isWriteFenced
+  );
+}
 function columnTopSolidY(x: number, z: number, t: any, caches?: WeakMap<object, Map<string, number>>) {
   const k = `${x},${z}`;
   const cache = getSkyColumnMap(t, caches);
@@ -562,11 +604,45 @@ function columnTopSolidY(x: number, z: number, t: any, caches?: WeakMap<object, 
   const top = worldTop(t);
   let highest = -Infinity;
   let cacheable = true;
-  // Scan downward from top until the first non-sky block (or unloaded/fenced boundary).
-  for (let y = top - 1; y >= -64; y--) {
-    const b = t.at({ x, y, z });
-    if (!b.loaded || b.fenced) { highest = top; cacheable = false; break; }
-    if (!skyPasses(b)) { highest = y; break; }
+  const world = (!t._hasEdits && typeof t._getWorld === 'function' && !hasFencePredicates(t)) ? t._getWorld() : null;
+  const col = world ? getLoadedColumn(world, x >> 4, z >> 4) : null;
+  if (col && Array.isArray(col.sections)) {
+    const colMinY = col.minY ?? DEFAULT_MIN_Y;
+    const colTop = colMinY + (col.worldHeight ?? DEFAULT_WORLD_HEIGHT);
+    const minSec = Math.floor(colMinY / 16);
+    let y = top - 1;
+    while (y >= -64) {
+      if (y >= colMinY && y < colTop) {
+        const secBaseY = y & ~15;
+        const sec = col.sections[(y >> 4) - minSec];
+        if (
+          sec == null ||
+          (sec.data && !sec.data.palette && Object.hasOwn(sec.data, 'value') &&
+            (sec.data.value === 0 || t.describe({ stateId: sec.data.value }).isAir))
+        ) {
+          y = secBaseY - 1;
+          continue;
+        }
+        const floorY = Math.max(-64, secBaseY);
+        for (; y >= floorY; y--) {
+          const b = t.at({ x, y, z });
+          if (!b.loaded || b.fenced) { highest = top; cacheable = false; y = -65; break; }
+          if (!skyPasses(b)) { highest = y; y = -65; break; }
+        }
+        continue;
+      }
+      const b = t.at({ x, y, z });
+      if (!b.loaded || b.fenced) { highest = top; cacheable = false; break; }
+      if (!skyPasses(b)) { highest = y; break; }
+      y--;
+    }
+  } else {
+    // Scan downward from top until the first non-sky block (or unloaded/fenced boundary).
+    for (let y = top - 1; y >= -64; y--) {
+      const b = t.at({ x, y, z });
+      if (!b.loaded || b.fenced) { highest = top; cacheable = false; break; }
+      if (!skyPasses(b)) { highest = y; break; }
+    }
   }
   if (cache && cacheable) cache.set(k, highest);
   return highest;
@@ -609,8 +685,18 @@ function journeyGoal(kind: any,spec: any) {
     }
     if (!surface) return y;
     const head=Math.floor(p.y+1.62);
-    const highest = columnTopSolidY(Math.floor(p.x), Math.floor(p.z), t, skyCache);
-    if (highest >= head && highest < worldTop(t)) return Math.max(minY, highest + 1);
+    const px=Math.floor(p.x), pz=Math.floor(p.z);
+    const top=worldTop(t);
+    const samples: number[]=[];
+    for (const [dx, dz] of [[0, 0], [2, 0], [-2, 0], [0, 2], [0, -2]]) {
+      const h = columnTopSolidY(px + dx, pz + dz, t, skyCache);
+      if (Number.isFinite(h) && h >= head && h < top) samples.push(h);
+    }
+    if (samples.length) {
+      samples.sort((a, b) => a - b);
+      const chosen = samples[Math.floor((samples.length - 1) / 2)];
+      return Math.max(minY, chosen + 1);
+    }
     return Math.max(minY,p.y);
   };
   return {kind,journeySpec:spec,lowerBound,heuristic:lowerBound,distanceTo,guideY,
@@ -699,7 +785,14 @@ function compileSet(value: any,terrain: any) {
     }
     const covered=(p: any,t: any)=>[...matchSteps(p,t)].filter(Boolean).map((hit: any)=>hit.id);
     const liveIds=(e: any,p: any,t: any)=>list.filter(({goal:g}: any)=>g.atPose?g.atPose(e,p,t):g.isEnd(p,t)).map((q: any)=>q.id);
-    const lowerBound=(p: any)=>Math.min(...list.map(({goal:g}: any)=>g.lowerBound(p)));
+    const lowerBound=(p: any)=>{
+      let best=Infinity;
+      for (let i=0;i<list.length;i++) {
+        const d=list[i].goal.lowerBound(p);
+        if (d<best) best=d;
+      }
+      return best;
+    };
     const limits=list.map(({goal:g}: any)=>g.allowsEdge).filter(Boolean);
     return {kind:set.kind,selection:set.selection,constraints:set.constraints,maxCoverage:list.length,
       targets:list.flatMap(({goal:g}: any)=>g.targets ?? (g.point ? [g.point] : [])),

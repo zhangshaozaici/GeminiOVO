@@ -42,6 +42,8 @@ const require = createRequire(import.meta.url);
 const data = minecraftData('1.20.1');
 const Block = require('prismarine-block')('1.20.1');
 const { Physics, PlayerState } = require('prismarine-physics');
+const ChunkColumn = require('prismarine-chunk')('1.20.1');
+const World = require('prismarine-world')('1.20.1');
 const pfProto = Object.getOwnPropertyDescriptors(pathfinder.Movements.prototype);
 const v = (x, y = 64, z = 0) => new Vec3(x, y, z);
 const p3 = (x, y = 64, z = 0) => ({ x, y, z });
@@ -860,4 +862,125 @@ test('NavigationEngine probe, directAim, forcedMove, interruption, prefix contin
     advanceVoxel: (e, { pos, body }) => { if (Math.floor(pos.x) === 0 && e.x === 1 && e.z === 0) { pos.x = 1.5; body.emit('serverBlock', { epoch: 1, pos: null }); } else pos.x = 0.5; },
   }).run(Goals.within(p3(10.5, 64, 0.5), 0.5), { mode: 'safe', maxBreak: 0, maxPlace: 0, allowParkour: false, allowLongParkour: false, searchTimeoutMs: 200 });
   assert.deepEqual([ppR.reason, ppR.diagnosis?.code, ppR.retryOn], ['oscillation_loop', 'oscillation_loop', null]);
+});
+
+// 12. Wave 1 navigation optimization regressions
+test('Wave 1 navigation optimizations: dual-bucket tracker, seekContinuation batching, lazy edge/cache, and ChunkColumn surface skipping', async () => {
+  // 12a. BoundedFrontierTracker dual-bucket isolation
+  const tracker = new BoundedFrontierTracker(4);
+  const dryNode = { key: 'dry-1', h: 100, g: 10, order: 1, prefixable: true, unwritten: true, parent: { key: 'root', parent: null, unwritten: true } };
+  tracker.offer(dryNode);
+  for (let i = 0; i < 20; i++) {
+    tracker.offer({ key: `edit-${i}`, h: i + 1, g: 10, order: i + 2, prefixable: true, unwritten: false, parent: { key: 'e-root', parent: null, unwritten: false } });
+  }
+  assert.equal(tracker.keys.has('dry-1'), true);
+  assert.equal(tracker.dryItems.length, 1);
+  assert.equal(tracker.editItems.length, 4);
+  assert.deepEqual(tracker.candidates(() => true, null, { dryOnly: true }).map((n) => n.key), ['dry-1']);
+  assert.equal(tracker.candidates(() => true, null, { dryOnly: false }).length, 5);
+
+  // 12b. seekContinuation between firstSegmentMs and primaryTimeoutMs does not thrash 1 node/slice on edit nodes
+  {
+    let fakeMs = 0;
+    const rawT = new TerrainView({
+      rawBlock: ({ x, y, z }) => {
+        fakeMs += 0.05;
+        if (y <= 63) return 'stone';
+        if (y >= 66) return 'stone';
+        if (x === 0 && z === 0 && (y === 64 || y === 65)) return 'air';
+        if (x >= 1 && x <= 12 && Math.abs(z) <= 2 && (y === 64 || y === 65)) return 'stone';
+        return 'stone';
+      },
+    });
+    const t = rawT.cached();
+    const spec = routeSpec({ mode: 'wilderness', maxBreak: 12, maxPlace: 0, firstSegmentMs: 5, searchTimeoutMs: 400 });
+    const goal = navigationGoal(Goals.stand(p3(20, 64, 0)), t);
+    const mv = mkMv(t, spec, { goal, hasTool: () => true, miningCost: () => 200 });
+    const tInfo = timing();
+    const pl = mkPlan(spec, () => fakeMs);
+    pl.timing = tInfo;
+    const res = await pl.plan(startMove(p3(0, 64, 0), 12, 0), mv, goal, { prefix: true });
+    assert.ok(['prefix', 'failure', 'goal'].includes(res.kind));
+    assert.ok(tInfo.expanded >= 20, `expected >= 20 expanded nodes, got ${tInfo.expanded}`);
+    assert.ok(tInfo.slices < tInfo.expanded / 2, `expected batched slices (${tInfo.slices}) << expanded (${tInfo.expanded})`);
+  }
+
+  // 12c. Lazy edge.boxes & edge.signature + TripMemory.miningCache reuse & invalidation
+  {
+    const mem = new TripMemory();
+    mem.scope(1, 'overworld');
+    const t = mkT(({ x, y }) => (y <= 63 ? 'stone' : x === 1 && y === 64 ? 'stone' : 'air'));
+    const mv1 = mkMv(t, wild, { memory: mem, goal: Goals.stand(p3(4)), hasTool: () => true, miningCost: () => 200 });
+    const from = startMove(p3(0), 4, 0);
+    const to = { x: 1, y: 64, z: 0, medium: 'ground' };
+    const lazyEdge = mv1.edge(from, to, 'walk', 'walk', 235, { lazyBoxes: true });
+    const proto = Object.getPrototypeOf(lazyEdge);
+    assert.equal(typeof Object.getOwnPropertyDescriptor(proto, 'boxes')?.get, 'function');
+    assert.equal(typeof Object.getOwnPropertyDescriptor(proto, 'signature')?.get, 'function');
+    assert.equal(lazyEdge._boxes, null);
+    assert.equal(lazyEdge._signature, undefined);
+    let tbCalls = 0;
+    const origTb = t.transitionBoxes.bind(t);
+    t.transitionBoxes = (...args) => { tbCalls++; return origTb(...args); };
+    const expectedBoxes = origTb(from, to);
+    assert.equal(tbCalls, 0);
+    assert.deepEqual(lazyEdge.boxes, expectedBoxes);
+    assert.equal(tbCalls, 1);
+    assert.deepEqual(lazyEdge.boxes, expectedBoxes);
+    assert.equal(tbCalls, 1);
+    t.transitionBoxes = origTb;
+
+    const memNonEmpty = new TripMemory();
+    memNonEmpty.scope(1, 'overworld');
+    memNonEmpty.remember(p3(9), p3(10), 'other-sig');
+    const mvEager = mkMv(t, wild, { memory: memNonEmpty, goal: Goals.stand(p3(4)), hasTool: () => true, miningCost: () => 200 });
+    const eagerEdge = mvEager.edge(from, to, 'walk', 'walk', 235);
+    assert.equal(typeof eagerEdge._signature, 'string');
+    assert.equal(lazyEdge.signature, eagerEdge.signature);
+    assert.equal(typeof lazyEdge._signature, 'string');
+
+    mv1.digPrice(t, from, p3(1), t.at(p3(1)), from.remainingTools, from.hand);
+    assert.equal(mem.miningCache.misses, 1);
+    const mv2 = mkMv(t, wild, { memory: mem, goal: Goals.stand(p3(4)), hasTool: () => true, miningCost: () => 200 });
+    assert.equal(mv2.miningCache, mem.miningCache);
+    mv2.digPrice(t, from, p3(1), t.at(p3(1)), from.remainingTools, from.hand);
+    assert.equal(mem.miningCache.hits, 1);
+    mem.invalidateMiningCache();
+    assert.equal(mem.miningCache.size, 0);
+    mv2.digPrice(t, from, p3(1), t.at(p3(1)), from.remainingTools, from.hand);
+    assert.equal(mem.miningCache.size, 1);
+    mem.scope(2, 'overworld');
+    assert.equal(mem.miningCache.size, 0);
+  }
+
+  // 12d. columnTopSolidY / Goals.surface with real ChunkColumn empty upper sections + write-fence safety
+  {
+    const minY = -64, worldHeight = 384;
+    const asyncWorld = new World(() => null, null, 0);
+    const worldSync = asyncWorld.sync;
+    const col = new ChunkColumn({ minY, worldHeight });
+    const stoneId = data.blocksByName.stone.defaultState;
+    for (let lx = 0; lx < 16; lx++) for (let lz = 0; lz < 16; lz++) {
+      for (let y = 0; y <= 58; y++) col.setBlockStateId(new Vec3(lx, y, lz), stoneId);
+    }
+    worldSync.setColumn(0, 0, col, false);
+    const chunkView = new TerrainView({ world: worldSync, game: { minY, height: worldHeight } }, data).cached();
+    const rawView = new TerrainView({
+      rawBlock: ({ x, y, z }) => (x >= 0 && x < 16 && z >= 0 && z < 16 ? (y >= 0 && y <= 58 ? 'stone' : 'air') : null),
+    }, data).cached();
+    const sGoal = Goals.surface({ minY: 59 });
+    const feetPass = { x: 4, y: 59, z: 4, medium: 'ground' };
+    const feetLow = { x: 4, y: 55, z: 4, medium: 'ground' };
+    assert.equal(sGoal.isEnd(feetPass, chunkView), true);
+    assert.equal(sGoal.isEnd(feetPass, rawView), true);
+    assert.equal(sGoal.isEnd(feetLow, chunkView), false);
+    assert.equal(sGoal.guideY(feetLow, chunkView), sGoal.guideY(feetLow, rawView));
+
+    const fencedView = new TerrainView(
+      { world: worldSync, game: { minY, height: worldHeight } },
+      data,
+      { isNavBlocked: (k) => k === '4,120,4' }
+    ).cached();
+    assert.equal(sGoal.isEnd(feetPass, fencedView), false);
+  }
 });

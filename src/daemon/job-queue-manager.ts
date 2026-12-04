@@ -126,6 +126,7 @@ export const jobQueueManagerMethods = {
     this.trace.record({
       cat:'queue', event:'queue_paused', level:'warn',
       job_id:job?.id ?? null, plan_id:plan?.id ?? null,
+      request_id:job?.requestId ?? null, step_id:plan?.current ?? null,
       ok:false, reason, detail:{ queueLen:this.jobQueue.length },
     });
     this.projectManager?.updateTurnState?.({
@@ -139,7 +140,7 @@ export const jobQueueManagerMethods = {
     return true;
   },
 
-  _enqueueJob(this: DaemonHost, invocation: any, { client = 'local', clientAckSeq = 0, intent = null, reason = null }: { client?: string; clientAckSeq?: number; intent?: string | null; reason?: string | null } = {}) {
+  _enqueueJob(this: DaemonHost, invocation: any, { client = 'local', clientAckSeq = 0, intent = null, reason = null, requestId = null }: { client?: string; clientAckSeq?: number; intent?: string | null; reason?: string | null; requestId?: string | null } = {}) {
     this.ready();
     this._assertOwnerHaltAcked(clientAckSeq);
     if (this.jobQueue.length>=this.maxQueueDepth) {
@@ -159,7 +160,7 @@ export const jobQueueManagerMethods = {
     doneDeferred.promise.catch(()=>{});
     const job={
       id,queued:true,stopping:false,receipt:null,synced:false,startedAt:null,queuedAt:Date.now(),
-      inputSummary,plan,intent:intent ?? null,reason:reason ?? null,done:doneDeferred.promise,
+      inputSummary,plan,intent:intent ?? null,reason:reason ?? null,requestId:requestId ?? null,done:doneDeferred.promise,
       ...(plan && { stepSilent:plan.silent }),
     };
     if (plan) {
@@ -171,7 +172,8 @@ export const jobQueueManagerMethods = {
     this.jobQueue.push(entry);
     this.jobs.set(id,job);
     this.trace.record({
-      cat:'queue', event:'enqueue', job_id:id, plan_id:plan?.id ?? null, ok:true,
+      cat:'queue', event:'enqueue', job_id:id, plan_id:plan?.id ?? null,
+      request_id:requestId ?? null, step_id:plan?.current ?? null, ok:true,
       detail:{ mode:invocation?.mode ?? null, playbook:invocation?.playbook ?? null, queueLen:this.jobQueue.length },
     });
     this.projectManager?.updateTurnState?.({
@@ -345,7 +347,7 @@ export const jobQueueManagerMethods = {
   },
 
   startJob(this: DaemonHost, invocationOrCode: any, { handoverSince = null, clientAckSeq = 0, plan = null,
-    waitingForBody = false, admissionStarted = performance.now(), intent = null, reason = null }: {
+    waitingForBody = false, admissionStarted = performance.now(), intent = null, reason = null, requestId = null }: {
     handoverSince?: number | null;
     clientAckSeq?: number;
     plan?: any;
@@ -353,6 +355,7 @@ export const jobQueueManagerMethods = {
     admissionStarted?: number;
     intent?: string | null;
     reason?: string | null;
+    requestId?: string | null;
   } = {}) {
     this.ready();
     this._assertOwnerHaltAcked(clientAckSeq);
@@ -370,7 +373,7 @@ export const jobQueueManagerMethods = {
     this.handoverSince=null;
     const id=randomUUID();
     const job: Record<string, any>={ id,queued:false,stopping:false,receipt:null,synced:true,startedAt:Date.now(),inputSummary,plan,
-      intent:intent ?? null,reason:reason ?? null,
+      intent:intent ?? null,reason:reason ?? null,requestId:requestId ?? null,
       ...(plan && { stepSilent:plan.silent }) };
     if (plan) {
       if (plan.deadlineMono==null) plan.deadlineMono=performance.now()+plan.budget.wallMs;
@@ -447,7 +450,11 @@ export const jobQueueManagerMethods = {
     const receipt={ ...result,daemon_instance_id:this.instanceId,job_id:id,
       ...(plan && { plan_id:plan.id,plan_rev:plan.rev,plan_state:plan.state,blocker:plan.blocker }) };
     const event=this.events.append('job_finished',receipt);
-    this.trace.record(buildJobReceiptTrace(id, plan?.id ?? null, result));
+    this.trace.record({
+      ...buildJobReceiptTrace(id, plan?.id ?? null, result),
+      request_id: job.requestId ?? null,
+      step_id: plan?.current ?? null,
+    });
     job.receipt={ ...receipt,final_event_seq:event.seq };
     job.compactReceipt=projectCompactReceipt(job.receipt,compactEligible,diagnosticRows);
     if (plan) {
@@ -635,7 +642,10 @@ export const jobQueueManagerMethods = {
       let capDispatch=null, capEffects=null, capReason=null, capMissing=null;
       let capFenced=false, capCursorUnknown=false, capGoalMet=null, capConfirmed=null, capDiagnosis=null;
       let capTiming=null;
-      const onRunnerAbort=()=>{ this.arbiter.revoke(lease,{ preserveOverlay:Boolean(job.preserveOverlay), reason:job.revokeReason ?? (this.epoch!==lease.epoch ? REVOKE_REASONS.STALE : REVOKE_REASONS.STOPPED) }).catch(()=>{}); };
+      const onRunnerAbort=()=>{
+        const preserveOverlay=Boolean(job.preserveOverlay || (!job.stopping && this.arbiter.pausedLease===lease && this.arbiter.lease && this.arbiter.lease!==lease));
+        this.arbiter.revoke(lease,{ preserveOverlay, reason:job.revokeReason ?? (this.epoch!==lease.epoch ? REVOKE_REASONS.STALE : REVOKE_REASONS.STOPPED) }).catch(()=>{});
+      };
       if (signal) {
         if (signal.aborted) onRunnerAbort();
         else signal.addEventListener('abort',onRunnerAbort,{ once:true });
@@ -815,6 +825,8 @@ export const jobQueueManagerMethods = {
             level:(capErr || capUnknown || capFenced) ? 'error' : !capOk ? 'warn' : 'info',
             job_id:id,
             plan_id:plan?.id ?? null,
+            request_id:job.requestId ?? null,
+            step_id:plan?.current ?? null,
             ms:capDurationMs,
             ok:capOk,
             reason:capFenced ? 'write_fence' : (capReason ?? capErr),
@@ -898,7 +910,8 @@ export const jobQueueManagerMethods = {
       }
       if (needRevoke) {
         const revokeReason=job.stopping ? (job.revokeReason ?? REVOKE_REASONS.STOPPED) : (yielded ? REVOKE_REASONS.STOPPED : (this.epoch!==lease.epoch ? REVOKE_REASONS.STALE : REVOKE_REASONS.PHYSICAL_FAILURE));
-        try { await this.arbiter.revoke(lease,{ preserveOverlay:Boolean(job.preserveOverlay), reason:revokeReason }); }
+        const preserveOverlay=Boolean(job.preserveOverlay || (!job.stopping && this.arbiter.pausedLease===lease && this.arbiter.lease && this.arbiter.lease!==lease));
+        try { await this.arbiter.revoke(lease,{ preserveOverlay, reason:revokeReason }); }
         catch(err) { result={ ...result,state:J.ERROR,error:normalizeError(err),effects:FX.UNKNOWN }; }
       } else {
         this.arbiter.release(lease);

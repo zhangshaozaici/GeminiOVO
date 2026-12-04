@@ -7,6 +7,16 @@ export const BREATH_REFUGE_COOLDOWN_MS = 1500;
 export const DROP_BACKOFF_MS = 5000;
 export const DROP_MOVE_RESET_DIST = 0.35;
 export const MAINTENANCE_BACKOFF_MS = Object.freeze([8_000, 20_000, 45_000]);
+export const MAX_BACKOFF_ENTRIES = 128;
+
+export function setBounded<K, V>(map: Map<K, V>, key: K, val: V, cap = MAX_BACKOFF_ENTRIES): void {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= cap) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, val);
+}
 
 export function extractDestPoint(obj: any) {
   if (!obj || typeof obj !== 'object') return null;
@@ -249,8 +259,16 @@ export class BackoffLedger {
       until: now + DROP_BACKOFF_MS,
       reason: reason ?? 'blocked',
     };
-    this._dropBackoffs.set(dropId, entry);
+    setBounded(this._dropBackoffs, dropId, entry);
     return entry;
+  }
+
+  recordVitalExitBackoff(key: string, entry: any): void {
+    setBounded(this._vitalExitBackoffs, key, entry);
+  }
+
+  recordMaintenanceBackoff(key: string, entry: any): void {
+    setBounded(this._maintenanceBackoffs, key, entry);
   }
 
   isMaintenanceBackedOff({ ruleId = 'reflex_eat', item = null, slot = null, foodLevel = null, epoch = this._host.epoch, now = Date.now() }: Record<string, any> = {}) {

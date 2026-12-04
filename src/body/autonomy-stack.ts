@@ -188,6 +188,14 @@ export class AutonomyStack {
     this.fallWaterReflex = enabled === true;
   }
 
+  setDimension(dim: string | null) {
+    this._dimension = typeof dim === 'string' && dim.trim() ? dim.trim() : null;
+  }
+
+  setWorldProfile(profile: string | null) {
+    this._worldProfile = typeof profile === 'string' && profile.trim() ? profile.trim() : null;
+  }
+
   recordUnreachableTarget(entry: Record<string, any> = {}) {
     return this.unreachableCache.record({ epoch: this.epoch, ...entry });
   }
@@ -527,7 +535,7 @@ export class AutonomyStack {
           reason: effReason ?? (effThrew ? 'threw' : 'failed'),
           threw: effThrew,
         };
-        this._maintenanceBackoffs.set(maintKey, entry);
+        this._backoffs.recordMaintenanceBackoff(maintKey, entry);
         return { recorded: true, kind: 'body_maintenance', ...entry };
       }
     }
@@ -597,7 +605,7 @@ export class AutonomyStack {
           reason: effReason ?? (effThrew ? 'threw' : 'failed'),
           threw: effThrew,
         };
-        this._vitalExitBackoffs.set(key, entry);
+        this._backoffs.recordVitalExitBackoff(key, entry);
         return { recorded: true, kind: 'vital_escape', ...entry };
       }
       return { recorded: false, reason: 'indeterminate_outcome' };

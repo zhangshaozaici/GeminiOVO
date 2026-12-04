@@ -29,7 +29,11 @@ export function createAutoStarter({
     if (pending) return pending;
     pending = (async () => {
       await mkdir(dirname(logPath), { recursive: true, mode: 0o700 });
-      await rotateLogIfNeeded(logPath, { maxBytes: 2 * 1024 * 1024, keepBackups: 2 });
+      try {
+        await rotateLogIfNeeded(logPath, { maxBytes: 2 * 1024 * 1024, keepBackups: 2 });
+      } catch {
+        /* ignore concurrent Windows lock during autostart */
+      }
       const logHandle = await open(logPath, 'a', 0o600);
       try {
         const child = spawnImpl(process.execPath, [daemonEntry], {

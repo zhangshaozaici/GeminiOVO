@@ -31,6 +31,8 @@ export interface TraceEvent {
   epoch: number;
   job_id: string | null;
   plan_id: string | null;
+  request_id?: string | null;
+  step_id?: string | null;
   cat: TraceCategory;
   event: string;
   ms: number | null;
@@ -44,6 +46,8 @@ export interface TraceRecordInput {
   epoch?: number;
   job_id?: string | null;
   plan_id?: string | null;
+  request_id?: string | null;
+  step_id?: string | null;
   cat: TraceCategory;
   event: string;
   ms?: number | null;

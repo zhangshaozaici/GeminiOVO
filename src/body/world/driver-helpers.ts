@@ -172,6 +172,66 @@ export function dispatchInput(ctx: any,send: any) {
   }
   return result;
 }
+export async function waitForDriverCondition(
+  op: { guard: () => void; signal: AbortSignal },
+  checkFn: () => boolean,
+  timeoutMs: number,
+  events: ReadonlyArray<readonly [unknown, string]>,
+): Promise<boolean> {
+  const { guard, signal } = op;
+  if (checkFn()) return true;
+  if (timeoutMs <= 0) return false;
+  await new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const done = () => { cleanup(); resolve(); };
+    const onAbort = () => { cleanup(); reject(abortReason(signal)); };
+    const evaluate = () => { if (signal.aborted) onAbort(); else if (checkFn()) done(); };
+    const unsubs: Array<() => void> = [];
+    const listen = (emitter: unknown, ev: string) => {
+      const target = emitter as { on?: (e: string, fn: () => void) => void; off?: (e: string, fn: () => void) => void } | null;
+      if (!target || typeof target.on !== 'function' || typeof target.off !== 'function') return;
+      target.on(ev, evaluate);
+      unsubs.push(() => target.off!(ev, evaluate));
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      for (const off of unsubs) off();
+    };
+    for (const [emitter, ev] of events) listen(emitter, ev);
+    signal.addEventListener('abort', onAbort, { once: true });
+    timer = setTimeout(done, timeoutMs);
+    if (signal.aborted) onAbort();
+  });
+  guard();
+  return checkFn();
+}
+
+export function isDriverProtectedCell(
+  host: {
+    blockPolicy?: { isProtected?: (args: { worldProfile?: string; dimension: unknown; pos: { x: number; y: number; z: number } }) => boolean } | null;
+    profile?: { name?: string } | null;
+    navigationPort?: { blockPolicy?: { isProtected?: (args: { worldProfile?: string; dimension: unknown; pos: { x: number; y: number; z: number } }) => boolean } | null; profile?: string } | null;
+  },
+  pos: { x: number; y: number; z: number },
+  dimension: unknown,
+): boolean {
+  const c = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
+  if (host.blockPolicy?.isProtected?.({ worldProfile: host.profile?.name, dimension, pos: c })) return true;
+  const portPolicy = host.navigationPort?.blockPolicy;
+  const portProfile = host.navigationPort?.profile ?? host.profile?.name;
+  return Boolean(portPolicy?.isProtected?.({ worldProfile: portProfile, dimension, pos: c }));
+}
+
+export function getAuthoritativeItems<T extends { slot: number; name: string }>(
+  ledger: { item: (slot: number) => { name?: string } | null | undefined },
+  bot: { inventory: { slots: Array<T | null | undefined> } },
+  start = 9,
+  end = 46,
+): T[] {
+  return bot.inventory.slots.slice(start, end).filter((i): i is T => Boolean(i && ledger.item(i.slot)?.name === i.name));
+}
+
 export function preserveOrAnnotateAbort(signal: any,op: any,err: any) {
   if (err instanceof ContractError && (err.details as any)?.dispatch) return err;
   const base=abortReason(signal);

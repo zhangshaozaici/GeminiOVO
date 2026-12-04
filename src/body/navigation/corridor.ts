@@ -20,42 +20,72 @@ export function eligibleContinuousWater(edge: any) {
   return dx<=1 && dz<=1 && (dx+dz<=1) && dy>=-1.25 && dy<=1.25;
 }
 
-// Continuous segment vs. an open box, not a series of point samples.
-export function crossesBox(a: any,b: any,box: any) {
-  let enter=0, leave=1;
-  for (let i=0;i<3;i++) {
-    const k=axes[i], delta=b[k]-a[k], lo=box[i]+eps, hi=box[i+3]-eps;
-    if (Math.abs(delta)<eps) {
-      if (a[k]<=lo || a[k]>=hi) return false;
-      continue;
-    }
-    const t1=(lo-a[k])/delta,t2=(hi-a[k])/delta;
-    enter=Math.max(enter,Math.min(t1,t2)); leave=Math.min(leave,Math.max(t1,t2));
-    if (enter>=leave) return false;
+function crossesBoxBounds(a: any, b: any, loX: number, loY: number, loZ: number, hiX: number, hiY: number, hiZ: number): boolean {
+  let enter = 0, leave = 1;
+  const dx = b.x - a.x;
+  if (Math.abs(dx) < eps) {
+    if (a.x <= loX + eps || a.x >= hiX - eps) return false;
+  } else {
+    const t1 = (loX + eps - a.x) / dx, t2 = (hiX - eps - a.x) / dx;
+    const mn = t1 < t2 ? t1 : t2, mx = t1 < t2 ? t2 : t1;
+    if (mn > enter) enter = mn;
+    if (mx < leave) leave = mx;
+    if (enter >= leave) return false;
+  }
+  const dy = b.y - a.y;
+  if (Math.abs(dy) < eps) {
+    if (a.y <= loY + eps || a.y >= hiY - eps) return false;
+  } else {
+    const t1 = (loY + eps - a.y) / dy, t2 = (hiY - eps - a.y) / dy;
+    const mn = t1 < t2 ? t1 : t2, mx = t1 < t2 ? t2 : t1;
+    if (mn > enter) enter = mn;
+    if (mx < leave) leave = mx;
+    if (enter >= leave) return false;
+  }
+  const dz = b.z - a.z;
+  if (Math.abs(dz) < eps) {
+    if (a.z <= loZ + eps || a.z >= hiZ - eps) return false;
+  } else {
+    const t1 = (loZ + eps - a.z) / dz, t2 = (hiZ - eps - a.z) / dz;
+    const mn = t1 < t2 ? t1 : t2, mx = t1 < t2 ? t2 : t1;
+    if (mn > enter) enter = mn;
+    if (mx < leave) leave = mx;
+    if (enter >= leave) return false;
   }
   return true;
 }
 
+// Continuous segment vs. an open box, not a series of point samples.
+export function crossesBox(a: any,b: any,box: any) {
+  return crossesBoxBounds(a, b, box[0], box[1], box[2], box[3], box[4], box[5]);
+}
+
 export function sweptBodyClear(t: any,a: any,b: any,{width=.6,height=1.8,pad=.015,dry=false}: Record<string, any>={}) {
   const half=width/2+pad;
-  for (let x=Math.floor(Math.min(a.x,b.x)-half);x<=Math.floor(Math.max(a.x,b.x)+half);x++)
-    for (let z=Math.floor(Math.min(a.z,b.z)-half);z<=Math.floor(Math.max(a.z,b.z)+half);z++)
-      for (let y=Math.floor(Math.min(a.y,b.y))-1;y<=Math.floor(Math.max(a.y,b.y)+height);y++) {
-        const pos={x,y,z}, s=t.at(pos);
+  const hasAtXYZ=typeof t.atXYZ==='function';
+  const minX=Math.floor(Math.min(a.x,b.x)-half), maxX=Math.floor(Math.max(a.x,b.x)+half);
+  const minZ=Math.floor(Math.min(a.z,b.z)-half), maxZ=Math.floor(Math.max(a.z,b.z)+half);
+  const minY=Math.floor(Math.min(a.y,b.y))-1, maxY=Math.floor(Math.max(a.y,b.y)+height);
+  for (let x=minX;x<=maxX;x++)
+    for (let z=minZ;z<=maxZ;z++)
+      for (let y=minY;y<=maxY;y++) {
+        const s=hasAtXYZ ? t.atXYZ(x,y,z) : t.at({x,y,z});
         let shapes;
         if (!s.loaded || s.fenced || s.isHazard || (dry && (s.isPointedDripstone ||
             (s.isWoodenDoorLike && !s.properties.open)))) {
           shapes=[unit];
         } else if (dry && (s.isWaterVolume || s.isWaterlogged)) {
-          const ws=typeof t.waterSurface==='function'?t.waterSurface(pos):null;
+          const ws=typeof t.waterSurface==='function'?t.waterSurface({x,y,z}):null;
           const fluidTop=ws!==null?Math.max(0,Math.min(1,ws-y)):1;
           shapes=s.shapes;
-          if (fluidTop>eps && crossesBox(a,b,[x-half,y-height,z-half,x+1+half,y+fluidTop,z+1+half])) return false;
+          if (fluidTop>eps && crossesBoxBounds(a,b,x-half,y-height,z-half,x+1+half,y+fluidTop,z+1+half)) return false;
         } else {
           shapes=s.shapes;
         }
-        for (const [x0,y0,z0,x1,y1,z1] of shapes)
-          if (crossesBox(a,b,[x+x0-half,y+y0-height,z+z0-half,x+x1+half,y+y1,z+z1+half])) return false;
+        for (let i=0;i<shapes.length;i++) {
+          const sh=shapes[i];
+          if (crossesBoxBounds(a,b,x+sh[0]-half,y+sh[1]-height,z+sh[2]-half,x+sh[3]+half,y+sh[4],z+sh[5]+half)) return false;
+        }
       }
   return true;
 }
@@ -64,10 +94,11 @@ export function sweptBodyClear(t: any,a: any,b: any,{width=.6,height=1.8,pad=.01
 // shape's horizontal top. Touching only along an edge carries no weight.
 function* supportTops(t: any,a: any,b: any,width: any,tolerance: any) {
   const half=width/2, low=Math.floor(a.y-tolerance)-1, high=Math.floor(a.y+tolerance);
+  const hasAtXYZ=typeof t.atXYZ==='function';
   for (let x=Math.floor(Math.min(a.x,b.x)-half);x<Math.max(a.x,b.x)+half;x++)
     for (let z=Math.floor(Math.min(a.z,b.z)-half);z<Math.max(a.z,b.z)+half;z++)
       for (let y=low;y<=high;y++) {
-        const block=t.at({x,y,z});
+        const block=hasAtXYZ ? t.atXYZ(x,y,z) : t.at({x,y,z});
         if (!block.isSolidFloor) continue;
         for (const [x0,,z0,x1,y1,z1] of block.shapes) {
           const top=y+y1;
@@ -88,14 +119,19 @@ export function footprintSupports(t: any,feet: any,{width=.6,height=1.8,toleranc
 
 function pushSupportInterval(intervals: any,a: any,b: any,loX: any,hiX: any,loZ: any,hiZ: any) {
   let start=-Infinity, end=Infinity;
-  for (const [k,lo,hi] of [['x',loX+eps,hiX-eps],['z',loZ+eps,hiZ-eps]]) {
-    const d=b[k]-a[k];
-    if (!d) {
-      if (a[k]<=lo || a[k]>=hi) return;
-    } else {
-      const u=(lo-a[k])/d, v=(hi-a[k])/d;
-      start=Math.max(start,Math.min(u,v)); end=Math.min(end,Math.max(u,v));
-    }
+  const dx=b.x-a.x, lx=loX+eps, hx=hiX-eps;
+  if (!dx) {
+    if (a.x<=lx || a.x>=hx) return;
+  } else {
+    const u=(lx-a.x)/dx, v=(hx-a.x)/dx;
+    start=Math.max(start,u<v?u:v); end=Math.min(end,u<v?v:u);
+  }
+  const dz=b.z-a.z, lz=loZ+eps, hz=hiZ-eps;
+  if (!dz) {
+    if (a.z<=lz || a.z>=hz) return;
+  } else {
+    const u=(lz-a.z)/dz, v=(hz-a.z)/dz;
+    start=Math.max(start,u<v?u:v); end=Math.min(end,u<v?v:u);
   }
   if (start<end && start<1 && end>0) intervals.push([start,end]);
 }
@@ -137,15 +173,23 @@ export function groundCorridor(t: any,a: any,b: any,{width=.6,height=1.8,pad=.01
   const dx=b.x-a.x, dz=b.z-a.z, isPoint=Math.abs(dx)<=eps && Math.abs(dz)<=eps;
   const intervals: any[]=[];
   let startCovered=false, endCovered=false;
-  for (let x=Math.floor(Math.min(a.x,b.x)-half);x<Math.max(a.x,b.x)+half;x++)
-    for (let z=Math.floor(Math.min(a.z,b.z)-half);z<Math.max(a.z,b.z)+half;z++)
-      for (let y=Math.floor(minY-.6)-1;y<=Math.floor(maxY+.6);y++) {
-        const block=t.at({x,y,z});
+  const hasAtXYZ=typeof t.atXYZ==='function';
+  const xMin=Math.floor(Math.min(a.x,b.x)-half), xMax=Math.max(a.x,b.x)+half;
+  const zMin=Math.floor(Math.min(a.z,b.z)-half), zMax=Math.max(a.z,b.z)+half;
+  const yMin=Math.floor(minY-.6)-1, yMax=Math.floor(maxY+.6);
+  const wHalf=width/2;
+  for (let x=xMin;x<xMax;x++)
+    for (let z=zMin;z<zMax;z++)
+      for (let y=yMin;y<=yMax;y++) {
+        const block=hasAtXYZ ? t.atXYZ(x,y,z) : t.at({x,y,z});
         if (!block.loaded || block.fenced || !block.isSolidFloor || block.isWater || (!allowIce && block.isIce)) continue;
-        for (const [x0,,z0,x1,y1,z1] of block.shapes) {
+        const shapes=block.shapes;
+        for (let i=0;i<shapes.length;i++) {
+          const sh=shapes[i];
+          const x0=sh[0], z0=sh[2], x1=sh[3], y1=sh[4], z1=sh[5];
           const top=y+y1;
           if (x1-x0<=eps || z1-z0<=eps || top<maxY-.6-eps || top>minY+.6+eps) continue;
-          const loX=x+x0-width/2, hiX=x+x1+width/2, loZ=z+z0-width/2, hiZ=z+z1+width/2;
+          const loX=x+x0-wHalf, hiX=x+x1+wHalf, loZ=z+z0-wHalf, hiZ=z+z1+wHalf;
           const hitsA=Math.abs(top-a.y)<1e-5 && a.x>loX+eps && a.x<hiX-eps && a.z>loZ+eps && a.z<hiZ-eps;
           const hitsB=Math.abs(top-b.y)<1e-5 && b.x>loX+eps && b.x<hiX-eps && b.z>loZ+eps && b.z<hiZ-eps;
           if (hitsA) startCovered=true;

@@ -224,6 +224,7 @@ export const moveExecutorMethods = {
         const orch = new JourneyOrchestrator({
           getPos: () => (bot.entity?.position ? xyz(bot.entity.position) : null),
           getEpoch: () => this.epoch,
+          getTerrain: () => this.terrain(),
           runLeg: async (legArgs, legCtx) => {
             const legSpec = { ...spec, maxBreak: Math.min(spec.maxBreak, legArgs.maxBreak ?? spec.maxBreak), maxPlace: Math.min(spec.maxPlace, legArgs.maxPlace ?? spec.maxPlace) };
             const legGoal = wrapLeash(buildGoal(legArgs));

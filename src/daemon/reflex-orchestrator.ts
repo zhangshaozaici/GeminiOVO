@@ -64,7 +64,10 @@ export const reflexOrchestratorMethods = {
   _syncDimension(this: DaemonHost, dimension: any) {
     if (typeof dimension!=='string' || !dimension.trim()) return;
     const dim=dimension.trim();
-    for (const stack of this._autonomyStacks()) stack._dimension=dim;
+    for (const stack of this._autonomyStacks()) {
+      if (typeof stack.setDimension==='function') stack.setDimension(dim);
+      else stack._dimension=dim;
+    }
   },
   _clearWorkAndReturnIntent(this: DaemonHost, reason: any, { clearWork = true, notifyCommand = false }: { clearWork?: boolean; notifyCommand?: boolean } = {}) {
     const stacks=this._autonomyStacks();
@@ -88,8 +91,12 @@ export const reflexOrchestratorMethods = {
     const base=meta?.baseAnchor ?? meta?.home;
     const dim=this._safeBodyDimension();
     for (const stack of this._autonomyStacks()) {
-      stack._worldProfile=profile;
-      if (dim) stack._dimension=dim;
+      if (typeof stack.setWorldProfile==='function') stack.setWorldProfile(profile);
+      else stack._worldProfile=profile;
+      if (dim) {
+        if (typeof stack.setDimension==='function') stack.setDimension(dim);
+        else stack._dimension=dim;
+      }
       stack.clearReturnIntent?.();
       stack.clearAnchor?.('work');
       if (base) {
@@ -327,7 +334,7 @@ export const reflexOrchestratorMethods = {
       }
       return;
     }
-    const lease=this.arbiter.lease;
+    let lease=this.arbiter.lease;
     const pausedFg=this.arbiter.pausedLease;
     if (lease) {
       if (lease.signal.aborted) return;
@@ -349,7 +356,19 @@ export const reflexOrchestratorMethods = {
           if (intent.tier<=nowTransition.tier) this._enqueueReflex(intent,{ ...payload, ...intent });
           return;
         }
-        if (this.arbiter.lease!==lease || lease.signal.aborted) return;
+        const currentLease=this.arbiter.lease;
+        if (currentLease!==lease || lease.signal.aborted) {
+          if (currentLease===null) {
+            lease=null;
+          } else if (!currentLease.signal.aborted && this.arbiter.canPreempt(intent.tier)) {
+            lease=currentLease;
+          } else if (currentLease.signal.aborted) {
+            this._enqueueReflex(intent,{ ...payload, ...intent });
+            return;
+          } else {
+            return;
+          }
+        }
         const resolved=this._resolveVitalExit(intent);
         if (!resolved) {
           this.metrics.recordBackoffSuppression({ reason:'vital_exit_backoff' });

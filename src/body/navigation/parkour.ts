@@ -15,12 +15,17 @@ const clear=(b: any)=>!forbidden(b) && !b.isWater && !b.isClimbable && !b.isWood
 
 function bankAt(t: any,x: any,refY: any,z: any,maxDelta=.15) {
   const base=Math.floor(refY);
-  for (const py of [base,base-1,base+1]) {
-    const h=t.surfaceAt({x,y:py,z});
+  const hasAtXYZ=typeof t.atXYZ==='function';
+  const hasSurfaceXYZ=typeof t.surfaceAtXYZ==='function';
+  const hasClearXYZ=typeof t.hasBodyClearanceXYZ==='function';
+  const fx=Math.floor(x), fz=Math.floor(z);
+  for (let i=0;i<3;i++) {
+    const py=i===0?base:i===1?base-1:base+1;
+    const h=hasSurfaceXYZ ? t.surfaceAtXYZ(fx,py,fz) : t.surfaceAt({x,y:py,z});
     if (h===null || Math.abs(h-refY)>maxDelta) continue;
-    if (t.at({x,y:Math.floor(h),z}).isWater) continue;
-    const sup=t.at({x,y:Math.floor(h-1e-6),z});
-    if (top(sup) && t.hasBodyClearance({x,y:py,z},h)) return {x,y:h,z};
+    if ((hasAtXYZ ? t.atXYZ(x,Math.floor(h),z) : t.at({x,y:Math.floor(h),z})).isWater) continue;
+    const sup=hasAtXYZ ? t.atXYZ(x,Math.floor(h-1e-6),z) : t.at({x,y:Math.floor(h-1e-6),z});
+    if (top(sup) && (hasClearXYZ ? t.hasBodyClearanceXYZ(x,py,z,h) : t.hasBodyClearance({x,y:py,z},h))) return {x,y:h,z};
   }
   return null;
 }
@@ -46,19 +51,35 @@ function inspect(t: any,m: any,spec: any,collect=false): any {
   const readings=new Map(), bounds=[Infinity,Infinity,Infinity,-Infinity,-Infinity,-Infinity];
   if (collect) {
     view=Object.create(t);
-    view.at=(p: any)=>{
-      const c=cell(p), id=key(c);
-      if (readings.has(id)) return readings.get(id);
-      const block=t.at(c);
+    const baseAtXYZ=typeof t.atXYZ==='function';
+    const fastAtXYZ=(px: number, py: number, pz: number)=>{
+      const cx=Math.floor(px), cy=Math.floor(py), cz=Math.floor(pz);
+      const id=`${cx},${cy},${cz}`;
+      let block=readings.get(id);
+      if (block!==undefined) return block;
+      block=baseAtXYZ ? t.atXYZ(cx,cy,cz) : t.at({x:cx,y:cy,z:cz});
       readings.set(id,block);
-      for (const [i,n] of [c.x,c.y,c.z].entries()) {
-        bounds[i]=Math.min(bounds[i],n);bounds[i+3]=Math.max(bounds[i+3],n);
-      }
+      if (cx<bounds[0]) bounds[0]=cx;
+      if (cx>bounds[3]) bounds[3]=cx;
+      if (cy<bounds[1]) bounds[1]=cy;
+      if (cy>bounds[4]) bounds[4]=cy;
+      if (cz<bounds[2]) bounds[2]=cz;
+      if (cz>bounds[5]) bounds[5]=cz;
       return block;
     };
+    const ownAt=(p: any)=>fastAtXYZ(p.x,p.y,p.z);
+    view.at=ownAt;
+    view._atPaired=ownAt;
+    view._atXYZ=fastAtXYZ;
+    view.atXYZ=function(px: number, py: number, pz: number) {
+      if (this.at===ownAt) return fastAtXYZ(px,py,pz);
+      if (this._atPaired===this.at && this._atXYZ) return this._atXYZ(px,py,pz);
+      return this.at({x:px,y:py,z:pz});
+    };
   }
+  const viewAtXYZ=typeof view.atXYZ==='function';
   if (![...runUpCells,...(m.firstBank?[m.firstBank]:[]),landing,...runOutCells].every(p=>bank(view,p)) ||
-      view.at({x:landing.x,y:Math.floor(landing.y-1e-6),z:landing.z}).name==='farmland' ||
+      (viewAtXYZ ? view.atXYZ(landing.x,Math.floor(landing.y-1e-6),landing.z) : view.at({x:landing.x,y:Math.floor(landing.y-1e-6),z:landing.z})).name==='farmland' ||
       !groundCorridor(view,center(from),a) || !groundCorridor(view,b,center(runOutCells.at(-1)))) return null;
   if (m.firstBank && !groundCorridor(view,center(m.firstBank),b)) return null;
   if (m.kind==='vault' && !sweptBodyClear(view,center(from),a,{height:3.052,dry:true})) return null;
@@ -70,7 +91,7 @@ function inspect(t: any,m: any,spec: any,collect=false): any {
   for (const {x,z} of columns(a,b)) {
     const betweenBanks=(x!==takeoff.x || z!==takeoff.z) && (x!==landing.x || z!==landing.z);
     for (let y=roof;y>=minFlightY;y--) {
-      const s=view.at({x,y,z});
+      const s=viewAtXYZ ? view.atXYZ(x,y,z) : view.at({x,y,z});
       if (!s.loaded || s.fenced) return null;
       if (!betweenBanks) {
         if (y>=Math.ceil(x===takeoff.x && z===takeoff.z ? a.y : b.y) && (forbidden(s) || s.isWater || s.shapes.length)) return null;
@@ -87,16 +108,16 @@ function inspect(t: any,m: any,spec: any,collect=false): any {
         if (s.isWater) riskMs=Math.max(riskMs,120);
       }
     }
-    const lip=view.at({x,y:minFlightY-1,z});
+    const lip=viewAtXYZ ? view.atXYZ(x,minFlightY-1,z) : view.at({x,y:minFlightY-1,z});
     if (!lip.loaded || lip.fenced || lip.maxY>1) return null;
     for (let d=1;d<=3;d++) {
-      const s=view.at({x,y:minFlightY-d,z});
+      const s=viewAtXYZ ? view.atXYZ(x,minFlightY-d,z) : view.at({x,y:minFlightY-d,z});
       if (!s.loaded || s.fenced) return null;
     }
     if (betweenBanks) {
       let colRisk=0, settled=false;
       for (let d=1;d<=6;d++) {
-        const s=view.at({x,y:minFlightY-d,z});
+        const s=viewAtXYZ ? view.atXYZ(x,minFlightY-d,z) : view.at({x,y:minFlightY-d,z});
         if (!s.loaded) break;
         if (s.isLava || s.isHazard) { colRisk=450; settled=true; break; }
         if (s.isWater) { colRisk=Math.max(colRisk,120); settled=true; break; }
@@ -217,7 +238,16 @@ function simulation({bot,terrain,entities,verifier,memory,macro}: any) {
       bot.blockAt(new Vec3(c.x,c.y,c.z),false);
     cache.set(k,b);return b;
   };
-  view.at=(p: any)=>raw(p)?terrain.at(p):terrain.describe(null);
+  const simAtXYZ=(px: number, py: number, pz: number)=>raw({x:px,y:py,z:pz})?(typeof terrain.atXYZ==='function'?terrain.atXYZ(px,py,pz):terrain.at({x:px,y:py,z:pz})):terrain.describe(null);
+  const simOwnAt=(p: any)=>raw(p)?terrain.at(p):terrain.describe(null);
+  view.at=simOwnAt;
+  view._atPaired=simOwnAt;
+  view._atXYZ=simAtXYZ;
+  view.atXYZ=function(px: number, py: number, pz: number) {
+    if (this.at===simOwnAt) return simAtXYZ(px,py,pz);
+    if (this._atPaired===this.at && this._atXYZ) return this._atXYZ(px,py,pz);
+    return this.at({x:px,y:py,z:pz});
+  };
   const t=view.cached(), world={getBlock:(p: any)=>{
     const b=t.at(p);
     if (!b.loaded || b.fenced) throw unknown;

@@ -8,8 +8,9 @@ import type { NavigationMovementsHost } from './movements-host.js';
 
 export function finishMacro(from: any, sequence: any, fields: any) {
   const cost = sequence.reduce((n: any, e: any) => n + e.cost, 0), last = sequence.at(-1);
-  return {
-    ...last,
+  const proto = last ? Object.getPrototypeOf(last) : Object.prototype;
+  const out = Object.create(proto);
+  Object.assign(out, last, {
     from: stance(from),
     kind: 'place',
     cost,
@@ -17,7 +18,8 @@ export function finishMacro(from: any, sequence: any, fields: any) {
     toPlace: sequence.flatMap((e: any) => e.toPlace),
     affectedCells: sequence.flatMap((e: any) => e.affectedCells),
     ...fields,
-  };
+  });
+  return out;
 }
 
 export function bridgeEdge(host: NavigationMovementsHost, from: any, macro: any) {
@@ -39,7 +41,8 @@ export function bridgeEdge(host: NavigationMovementsHost, from: any, macro: any)
       next.stairJump = host.jumpWitness(host.terrainFor(next), cursor, to);
       if (!next.stairJump) return false;
     }
-    cursor = { ...next, bridge: m };
+    next.bridge = m;
+    cursor = next;
     edges.push(cursor);
     return true;
   };

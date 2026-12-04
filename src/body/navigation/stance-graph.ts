@@ -63,6 +63,22 @@ function noLess(a: any,b: any) {
   return true;
 }
 
+function toolsDominate(
+  aTools: Map<number, number> | null | undefined,
+  bTools: Map<number, number> | null | undefined,
+  maxBreakNeeded = 2
+): boolean {
+  if (aTools === bTools || !bTools?.size) return true;
+  const threshold = Math.max(2, maxBreakNeeded) + 1;
+  for (const [id, bRem] of bTools) {
+    if (bRem <= 0) continue;
+    const aRem = aTools?.get(id) ?? 0;
+    if (aRem > threshold && bRem > threshold) continue;
+    if (aRem < bRem) return false;
+  }
+  return true;
+}
+
 export function routeDominates(a: any,b: any) {
   if ((a.remainingBreak??0)<(b.remainingBreak??0) ||
       (a.remainingBlocks??0)<(b.remainingBlocks??0) ||
@@ -75,7 +91,7 @@ export function routeDominates(a: any,b: any) {
     return true;
   }
   return noLess(a.scaffoldRemaining,b.scaffoldRemaining) &&
-    noLess(a.remainingTools,b.remainingTools) &&
+    toolsDominate(a.remainingTools,b.remainingTools,Math.max(a.remainingBreak??0,b.remainingBreak??0,2)) &&
     localEditSignature(a)===localEditSignature(b);
 }
 
@@ -186,7 +202,8 @@ export class StanceGraph {
     if (!column) { column=new Map(); this.columns.set(id,column); }
     let entry=column.get(y);
     if (entry===undefined) {
-      const pos={x,y,z}, block=this.terrain.at(pos);
+      const pos={x,y,z};
+      const block=typeof this.terrain.atXYZ==='function' ? this.terrain.atXYZ(x,y,z) : this.terrain.at(pos);
       const ground=block.isSolidFloor ? {
         x,y:y+block.maxY,z,medium:'ground',support:pos,ice:block.isIce,
       } : null;

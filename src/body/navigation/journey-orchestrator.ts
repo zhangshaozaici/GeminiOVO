@@ -38,6 +38,65 @@ export function shouldOrchestrateJourney(args: Record<string, any>, startPos: an
   return false;
 }
 
+export interface TerrainLike {
+  at?: (pos: { x: number; y: number; z: number }) => { loaded?: boolean; fenced?: boolean; isHazard?: boolean } | null | undefined;
+  surfaceAt?: (pos: { x: number; y: number; z: number }) => number | null;
+  hasBodyClearance?: (pos: { x: number; y: number; z: number }, surfaceY?: number) => boolean;
+}
+
+function snapRelayToStandable(
+  terrain: TerrainLike | null,
+  relay: { x: number; y: number; z: number },
+  _cur: { x: number; y: number; z: number },
+  goalTarget: { x: number; y?: number; z: number } | null
+): { x: number; y: number; z: number } {
+  if (!terrain || typeof terrain.at !== 'function' || typeof terrain.surfaceAt !== 'function') {
+    return relay;
+  }
+  const relayCell = { x: Math.floor(relay.x), y: Math.floor(relay.y), z: Math.floor(relay.z) };
+  const atRelay = terrain.at(relayCell);
+  if (!atRelay || atRelay.loaded === false) return relay;
+
+  const isStandable = (c: { x: number; y: number; z: number }): boolean => {
+    const b = terrain.at!(c);
+    if (!b || !b.loaded || b.fenced || b.isHazard) return false;
+    const sy = terrain.surfaceAt!(c);
+    if (sy === null || Math.abs(sy - c.y) > 1e-4) return false;
+    const below = terrain.at!({ x: c.x, y: c.y - 1, z: c.z });
+    if (below?.isHazard) return false;
+    if (typeof terrain.hasBodyClearance === 'function' && !terrain.hasBodyClearance(c, sy)) return false;
+    return true;
+  };
+
+  if (isStandable(relayCell)) return relay;
+
+  let best: { x: number; y: number; z: number } | null = null;
+  let bestScore = Infinity;
+  let bestGoalDist = Infinity;
+  for (let dx = -3; dx <= 3; dx++) {
+    for (let dz = -3; dz <= 3; dz++) {
+      for (let dy = -6; dy <= 6; dy++) {
+        const cand = { x: relayCell.x + dx, y: relayCell.y + dy, z: relayCell.z + dz };
+        if (!isStandable(cand)) continue;
+        const score = distance(cand, relayCell) + 0.25 * Math.abs(cand.y - relayCell.y);
+        const goalDist = goalTarget
+          ? Math.hypot(
+              cand.x + 0.5 - goalTarget.x,
+              cand.z + 0.5 - goalTarget.z,
+              Number.isFinite(goalTarget.y) ? cand.y - (goalTarget.y as number) : 0
+            )
+          : 0;
+        if (score < bestScore - 1e-6 || (Math.abs(score - bestScore) <= 1e-6 && goalDist < bestGoalDist - 1e-6)) {
+          best = cand;
+          bestScore = score;
+          bestGoalDist = goalDist;
+        }
+      }
+    }
+  }
+  return best ? { x: best.x + 0.5, y: best.y, z: best.z + 0.5 } : relay;
+}
+
 /**
  * Macro-level journey orchestrator inside `mc.move`:
  * automatically relays long vertical (|ΔY| > 12) and horizontal (> 34m) legs
@@ -48,22 +107,26 @@ export class JourneyOrchestrator {
   getEpoch: () => any;
   runLeg: (legArgs: Record<string, any>, legCtx: Record<string, any>) => Promise<any>;
   now: () => number;
+  getTerrain: () => TerrainLike | null;
 
   constructor({
     getPos,
     getEpoch,
     runLeg,
     now = () => performance.now(),
+    getTerrain,
   }: {
     getPos: () => any;
     getEpoch?: () => any;
     runLeg: (legArgs: Record<string, any>, legCtx: Record<string, any>) => Promise<any>;
     now?: () => number;
+    getTerrain?: () => TerrainLike | null;
   }) {
     this.getPos = getPos;
     this.getEpoch = getEpoch ?? (() => 0);
     this.runLeg = runLeg;
     this.now = now;
+    this.getTerrain = getTerrain ?? (() => null);
   }
 
   async execute(args: Record<string, any>, ctx: Record<string, any> = {}) {
@@ -135,6 +198,7 @@ export class JourneyOrchestrator {
       }
 
       const cur = this.getPos() ?? startPos;
+      const terrain = this.getTerrain();
       const remBreak = Math.max(0, maxBreakTotal - totalEdits.broken);
       const remPlace = Math.max(0, maxPlaceTotal - totalEdits.placed);
 
@@ -151,11 +215,12 @@ export class JourneyOrchestrator {
           const vSteps = Math.abs(dy) > VERTICAL_SEGMENT_TRIGGER ? Math.ceil(Math.abs(dy) / VERTICAL_RELAY_STEP) : 1;
           const hSteps = dh > HORIZONTAL_SEGMENT_TRIGGER ? Math.ceil(dh / HORIZONTAL_RELAY_STEP) : 1;
           const steps = Math.max(vSteps, hSteps);
-          const relay = {
+          const rawRelay = {
             x: Number((cur.x + dx / steps).toFixed(2)),
             y: Math.round(cur.y + dy / steps),
             z: Number((cur.z + dz / steps).toFixed(2)),
           };
+          const relay = snapRelayToStandable(terrain, rawRelay, cur, args.to);
           legArgs = { ...legArgs, to: relay, range: Math.max(args.range ?? 1.5, 2.5) };
         }
       } else if (args.level) {
@@ -168,18 +233,21 @@ export class JourneyOrchestrator {
           const hSteps = dh > HORIZONTAL_SEGMENT_TRIGGER ? Math.ceil(dh / HORIZONTAL_RELAY_STEP) : 1;
           const steps = Math.max(vSteps, hSteps);
           const relayY = Math.round(cur.y + dy / steps);
-          const relayNear = near
+          const rawRelayNear = near
             ? {
                 x: Number((cur.x + (near.x - cur.x) / steps).toFixed(2)),
                 y: relayY,
                 z: Number((cur.z + (near.z - cur.z) / steps).toFixed(2)),
               }
             : undefined;
+          const relayNear = rawRelayNear
+            ? snapRelayToStandable(terrain, rawRelayNear, cur, near)
+            : undefined;
           legArgs = {
             ...legArgs,
             level: {
               ...args.level,
-              y: relayY,
+              y: relayNear ? relayNear.y : relayY,
               ...(relayNear ? { near: relayNear } : {}),
               range: Math.max(args.level.range ?? args.range ?? 1.5, 3),
             },

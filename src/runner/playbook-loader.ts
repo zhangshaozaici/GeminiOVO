@@ -28,8 +28,10 @@ const VALID_MODULE_ID_RE = /^[a-z][a-z0-9_]{0,31}$/;
 
 const MAX_OVERRIDE_BYTES = 256 * 1024;
 const MAX_OVERRIDE_CACHE_ENTRIES = 256;
+const MAX_OVERRIDE_DIR_CACHE_ENTRIES = 16;
 const MAX_PRELOAD_CACHE_ENTRIES = 64;
 const BUILTIN_COMPILED_CACHE = new Map();
+const OVERRIDE_DIR_CACHE = new Map<string, { realDir: string; mtimeMs: number; ctimeMs: number; size: number; dev: number; ino: number; cachedAt: number; dirStat: any; presentFiles: Set<string> }>();
 const OVERRIDE_CACHE = new Map();
 const PRELOAD_CODE_CACHE = new Map();
 const TOKEN_DELIMITERS = new Set(['(', ')', '[', ']', '{', '}', ',', ';', ':']);
@@ -88,7 +90,7 @@ export function validatePlaybookId(id: any) {
 }
 
 function scanOverrideDir(overrideDir: any) {
-  if (!overrideDir) return { realDir: null, dirStat: null, presentFiles: null };
+  if (!overrideDir || typeof overrideDir !== 'string') return { realDir: null, dirStat: null, presentFiles: null };
   let realDir;
   let dirStat;
   try {
@@ -96,18 +98,39 @@ function scanOverrideDir(overrideDir: any) {
     dirStat = statSync(realDir);
   } catch (err: any) {
     if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      OVERRIDE_DIR_CACHE.delete(overrideDir);
       return { realDir: null, dirStat: null, presentFiles: null };
     }
     throw err;
   }
   if (!dirStat.isDirectory()) {
+    OVERRIDE_DIR_CACHE.delete(overrideDir);
     return { realDir: null, dirStat: null, presentFiles: null };
+  }
+  const now = Date.now();
+  const cachedDir = OVERRIDE_DIR_CACHE.get(overrideDir);
+  if (
+    cachedDir &&
+    cachedDir.realDir === realDir &&
+    cachedDir.mtimeMs === dirStat.mtimeMs &&
+    cachedDir.ctimeMs === dirStat.ctimeMs &&
+    cachedDir.size === dirStat.size &&
+    cachedDir.dev === dirStat.dev &&
+    cachedDir.ino === dirStat.ino &&
+    now - dirStat.mtimeMs >= 50 &&
+    now - dirStat.ctimeMs >= 50 &&
+    now - cachedDir.cachedAt >= 50
+  ) {
+    OVERRIDE_DIR_CACHE.delete(overrideDir);
+    OVERRIDE_DIR_CACHE.set(overrideDir, cachedDir);
+    return { realDir: cachedDir.realDir, dirStat: cachedDir.dirStat, presentFiles: cachedDir.presentFiles };
   }
   let names;
   try {
     names = readdirSync(realDir);
   } catch (err: any) {
     if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      OVERRIDE_DIR_CACHE.delete(overrideDir);
       return { realDir: null, dirStat: null, presentFiles: null };
     }
     throw err;
@@ -115,6 +138,21 @@ function scanOverrideDir(overrideDir: any) {
   const presentFiles = new Set(
     process.platform === 'win32' ? names.map((n) => n.toLowerCase()) : names
   );
+  if (OVERRIDE_DIR_CACHE.size >= MAX_OVERRIDE_DIR_CACHE_ENTRIES && !OVERRIDE_DIR_CACHE.has(overrideDir)) {
+    const oldestKey = OVERRIDE_DIR_CACHE.keys().next().value;
+    if (oldestKey !== undefined) OVERRIDE_DIR_CACHE.delete(oldestKey);
+  }
+  OVERRIDE_DIR_CACHE.set(overrideDir, {
+    realDir,
+    mtimeMs: dirStat.mtimeMs,
+    ctimeMs: dirStat.ctimeMs,
+    size: dirStat.size,
+    dev: dirStat.dev,
+    ino: dirStat.ino,
+    cachedAt: now,
+    dirStat,
+    presentFiles,
+  });
   return { realDir, dirStat, presentFiles };
 }
 
@@ -533,12 +571,14 @@ export function compileSingleFileEsm(source: any, moduleLabel = 'playbook', { co
       `if (typeof ${local} !== 'undefined') __exports[${JSON.stringify(exported)}] = ${local};`),
   ];
 
+  const safeLabel = String(moduleLabel ?? 'playbook').replace(/[\r\n]/g, '');
   return [
     '(() => {',
     '  \'use strict\';',
     rewritten,
     ...exportLines.map((l) => '  ' + l),
     '  return Object.freeze(__exports);',
+    `  //# sourceURL=playbook:${safeLabel}.js`,
     '})()',
   ].join('\n');
 }
@@ -606,6 +646,7 @@ export function loadPlaybookRuntime({ overrideDir = DEFAULT_OVERRIDE_DIR, playbo
     CACHE_STATS.preloadHits++;
     return {
       preloadCode: cachedPreload.preloadCode,
+      preloadHash: cachedPreload.preloadHash,
       preloadTrusted: cachedPreload.preloadTrusted,
       mode: cachedPreload.mode,
       overridesApplied: [...cachedPreload.overridesApplied],
@@ -778,6 +819,7 @@ export function loadPlaybookRuntime({ overrideDir = DEFAULT_OVERRIDE_DIR, playbo
     '})();',
   ].map(line => line.trimStart()).join('\n');
 
+  const preloadHash = createHash('sha256').update(preloadCode).digest('hex').slice(0, 16);
   const hasErrors = Object.keys(overrideErrors).length > 0;
   if (PRELOAD_CODE_CACHE.size >= MAX_PRELOAD_CACHE_ENTRIES && !PRELOAD_CODE_CACHE.has(preloadCacheKey)) {
     const oldestKey = PRELOAD_CODE_CACHE.keys().next().value;
@@ -786,6 +828,7 @@ export function loadPlaybookRuntime({ overrideDir = DEFAULT_OVERRIDE_DIR, playbo
   const resolvedMode = useSingle ? 'single' : 'all';
   PRELOAD_CODE_CACHE.set(preloadCacheKey, {
     preloadCode,
+    preloadHash,
     preloadTrusted,
     mode: resolvedMode,
     overridesApplied: Object.freeze([...overridesApplied]),
@@ -794,6 +837,7 @@ export function loadPlaybookRuntime({ overrideDir = DEFAULT_OVERRIDE_DIR, playbo
 
   return {
     preloadCode,
+    preloadHash,
     preloadTrusted,
     mode: resolvedMode,
     overridesApplied,

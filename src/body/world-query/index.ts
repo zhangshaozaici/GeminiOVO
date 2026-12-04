@@ -174,7 +174,7 @@ function expandSingleTag(tag: any, blocksByName: any) {
 /**
  * Expands block names and #tag patterns (#ores, #logs, #fluids, #stations, #beds) into unique registry names.
  */
-export function expandBlockPatterns(patterns: any, blocksByName = null) {
+export function expandBlockPatterns(patterns: Iterable<string>, blocksByName: Record<string, unknown> | null = null): string[] {
   const out = [];
   const seen = new Set();
   for (const raw of patterns) {
@@ -334,11 +334,11 @@ export class WorldQuery {
   declare _rawBlock: any;
   declare _isExposedHook: any;
   declare _isCellUncertain: any;
-  declare _getEpoch: () => any;
-  declare _getDimension: () => any;
+  declare _getEpoch: () => number;
+  declare _getDimension: () => string;
   declare sectionIndex: SectionIndex;
-  declare _boundDimension: any;
-  declare _boundEpoch: any;
+  declare _boundDimension: string | null;
+  declare _boundEpoch: number | null;
 
   constructor({
     bot = null,
@@ -369,7 +369,7 @@ export class WorldQuery {
     return this.sectionIndex.rev;
   }
 
-  getColumnRev(cx: any, cz: any) {
+  getColumnRev(cx: number, cz: number) {
     this._syncScope();
     return this.sectionIndex.getColumnRev(cx, cz);
   }

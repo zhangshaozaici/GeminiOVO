@@ -13,9 +13,11 @@ import {
   dispatchInput,
   error,
   inventoryFull,
+  isDriverProtectedCell,
   recipeInventory,
   samePoint,
   vec,
+  waitForDriverCondition,
   wholeNotSent,
 } from '../world/driver-helpers.js';
 
@@ -437,32 +439,7 @@ export const craftExecutorMethods = {
     await this.syncWindowOnce(window,op,timeoutMs);
   },
   async waitForCondition(this: MineflayerDriverHost, op: any,checkFn: any,timeoutMs: any,events: any) {
-    const { bot,guard,signal }=op;
-    if (checkFn()) return true;
-    if (timeoutMs<=0) return false;
-    await new Promise<void>((resolve,reject)=>{
-      let timer: any;
-      const done=()=>{ cleanup(); resolve(); };
-      const onAbort=()=>{ cleanup(); reject(abortReason(signal)); };
-      const evaluate=()=>{ if (signal.aborted) onAbort(); else if (checkFn()) done(); };
-      const unsubs: Array<() => void>=[];
-      const listen=(emitter: any,ev: any)=>{
-        if (!emitter || typeof emitter.on!=='function' || typeof emitter.off!=='function') return;
-        emitter.on(ev,evaluate);
-        unsubs.push(()=>emitter.off(ev,evaluate));
-      };
-      const cleanup=()=>{
-        clearTimeout(timer);
-        signal.removeEventListener('abort',onAbort);
-        for (const off of unsubs) off();
-      };
-      for (const [emitter,ev] of events) listen(emitter,ev);
-      signal.addEventListener('abort',onAbort,{ once:true });
-      timer=setTimeout(done,timeoutMs);
-      if (signal.aborted) onAbort();
-    });
-    guard();
-    return checkFn();
+    return waitForDriverCondition(op, checkFn, timeoutMs, events);
   },
   async syncPlayerInventory(this: MineflayerDriverHost, op: any,ready: any=null,timeoutMs=1500) {
     const { bot,guard,signal }=op;
@@ -491,11 +468,7 @@ export const craftExecutorMethods = {
     }
   },
   isProtectedCell(this: MineflayerDriverHost, pos: any,dimension: any) {
-    const c=cell(pos);
-    if (this.blockPolicy?.isProtected?.({ worldProfile:this.profile.name,dimension,pos:c })) return true;
-    const portPolicy=this.navigationPort?.blockPolicy;
-    const portProfile=this.navigationPort?.profile ?? this.profile.name;
-    return Boolean(portPolicy?.isProtected?.({ worldProfile:portProfile,dimension,pos:c }));
+    return isDriverProtectedCell(this, pos, dimension);
   },
   findRecipes(this: MineflayerDriverHost, { name,limit=16,useTable=true }: Record<string, any>={}) {
     const bot=this.session?.bot;

@@ -365,7 +365,12 @@ export class StdioMcpBridge {
           }
           throw sendErr;
         }
-      } catch(err: any) { this.diagnostics.write(err.message+'\n'); transport.send(JSON.stringify(failure(frame?.id,-32603,'Internal error'))); }
+      } catch(err: any) {
+        this.diagnostics.write(err.message+'\n');
+        if (this.phase !== 'closed') {
+          try { transport.send(JSON.stringify(failure(frame?.id,-32603,'Internal error'))); } catch {}
+        }
+      }
     });
     return this;
   }
@@ -378,15 +383,45 @@ export class StdioMcpBridge {
 }
 export function lineTransport(input=process.stdin,output=process.stdout) {
   const lines=createInterface({ input,crlfDelay:Infinity });
+  let closed = false;
+  const closeListeners = new Set<() => void>();
+  const notifyClosed = () => {
+    if (closed) return;
+    closed = true;
+    for (const fn of [...closeListeners]) {
+      try { fn(); } catch {}
+    }
+    closeListeners.clear();
+    output.off?.('error', onOutputError);
+    lines.close();
+  };
+  const onOutputError = (err: NodeJS.ErrnoException) => {
+    if (err?.code === 'EPIPE' || err?.code === 'ERR_STREAM_DESTROYED') {
+      notifyClosed();
+      return;
+    }
+    notifyClosed();
+  };
+  output.on?.('error', onOutputError);
+  lines.once('close', notifyClosed);
   return {
     listen:(fn: any)=>lines.on('line',fn),
     send:(line: any,onWritten: any)=>{
+      if (closed || output.destroyed || output.writableEnded) {
+        const err = Object.assign(new Error('Output stream closed'), { code: 'EPIPE' });
+        if (typeof onWritten === 'function') onWritten(err);
+        return false;
+      }
       if (typeof onWritten==='function') {
         return output.write(line+'\n',err=>onWritten(err ?? null));
       }
       return output.write(line+'\n');
     },
-    onClose:(fn: any)=>lines.once('close',fn),
-    close:()=>lines.close(),
+    onClose:(fn: any)=>{
+      if (typeof fn !== 'function') return;
+      if (closed) { fn(); return; }
+      closeListeners.add(fn);
+    },
+    close:()=>notifyClosed(),
   };
 }

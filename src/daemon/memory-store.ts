@@ -5,6 +5,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ContractError, ERROR_CODES as E, isValidPoint } from '../contracts/index.js';
 
 export const MEMORY_SCHEMA_VERSION = 1;
+export type SchemaMigrator = (doc: Record<string, unknown>) => Record<string, unknown>;
+export const WORLD_SCHEMA_MIGRATIONS: Record<number, SchemaMigrator> = {};
+export const CHARACTER_SCHEMA_MIGRATIONS: Record<number, SchemaMigrator> = {};
 const MAX_NOTES = 200;
 const MAX_LESSONS = 200;
 const MAX_CONTAINERS = 128;
@@ -37,9 +40,9 @@ export function resolveWorldKey({ profile = 'local', host = '127.0.0.1', port = 
   return `${cleanProfile}@${cleanHost}:${portPart}`;
 }
 
-function emptyWorldState(worldKey: string): Record<string, any> {
+function emptyWorldState(worldKey: string, schemaVersion = MEMORY_SCHEMA_VERSION): Record<string, any> {
   return {
-    schemaVersion: MEMORY_SCHEMA_VERSION,
+    schemaVersion,
     worldKey,
     updatedAt: 0,
     home: null,
@@ -53,9 +56,9 @@ function emptyWorldState(worldKey: string): Record<string, any> {
   };
 }
 
-function emptyCharacterState(profile: string): Record<string, any> {
+function emptyCharacterState(profile: string, schemaVersion = MEMORY_SCHEMA_VERSION): Record<string, any> {
   return {
-    schemaVersion: MEMORY_SCHEMA_VERSION,
+    schemaVersion,
     profile,
     updatedAt: 0,
     lessons: [] as any[],
@@ -94,9 +97,36 @@ function stallKey(targetKey: any, inventorySig: any, worldRevBucket: any): strin
     .slice(0, 20);
 }
 
-function validateLoadedWorld(parsed: unknown, worldKey: string): Record<string, any> | null {
-  if (!isPlainObject(parsed) || parsed.schemaVersion !== MEMORY_SCHEMA_VERSION) return null;
-  const base = emptyWorldState(worldKey);
+export function migrateSchemaDocument(
+  parsed: unknown,
+  { targetVersion = MEMORY_SCHEMA_VERSION, migrations = {} }: { targetVersion?: number; migrations?: Record<number, SchemaMigrator> } = {},
+): { doc: Record<string, unknown>; migrated: boolean } | null {
+  if (!isPlainObject(parsed)) return null;
+  const originalVersion = parsed.schemaVersion;
+  if (!Number.isSafeInteger(originalVersion) || originalVersion < 1 || originalVersion > targetVersion) {
+    return null;
+  }
+  let doc = structuredClone(parsed) as Record<string, unknown>;
+  let v = originalVersion as number;
+  while (v < targetVersion) {
+    const migrator = migrations[v];
+    if (typeof migrator !== 'function') return null;
+    try {
+      const next = migrator(doc);
+      if (!isPlainObject(next)) return null;
+      doc = next;
+      v += 1;
+      doc.schemaVersion = v;
+    } catch {
+      return null;
+    }
+  }
+  return { doc, migrated: v !== originalVersion };
+}
+
+function validateLoadedWorld(parsed: unknown, worldKey: string, expectedVersion = MEMORY_SCHEMA_VERSION): Record<string, any> | null {
+  if (!isPlainObject(parsed) || parsed.schemaVersion !== expectedVersion) return null;
+  const base = emptyWorldState(worldKey, expectedVersion);
   base.updatedAt = Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0;
   if (parsed.home && isPlainObject(parsed.home) && isValidPoint(parsed.home)) {
     base.home = {
@@ -159,9 +189,9 @@ function validateLoadedWorld(parsed: unknown, worldKey: string): Record<string, 
   return base;
 }
 
-function validateLoadedCharacter(parsed: unknown, profile: string): Record<string, any> | null {
-  if (!isPlainObject(parsed) || parsed.schemaVersion !== MEMORY_SCHEMA_VERSION) return null;
-  const base = emptyCharacterState(profile);
+function validateLoadedCharacter(parsed: unknown, profile: string, expectedVersion = MEMORY_SCHEMA_VERSION): Record<string, any> | null {
+  if (!isPlainObject(parsed) || parsed.schemaVersion !== expectedVersion) return null;
+  const base = emptyCharacterState(profile, expectedVersion);
   base.updatedAt = Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0;
   if (Array.isArray(parsed.lessons)) {
     base.lessons = parsed.lessons.filter((l) => isPlainObject(l) && typeof l.id === 'string' && typeof l.text === 'string').slice(-MAX_LESSONS);
@@ -326,6 +356,9 @@ export class MemoryStore {
   #dir: string | null;
   #clock: () => number;
   #onWarning: ((entry: any) => void) | null;
+  #schemaVersion: number;
+  #worldMigrations: Record<number, SchemaMigrator>;
+  #characterMigrations: Record<number, SchemaMigrator>;
   #worlds: Map<string, any> = new Map();
   #characters: Map<string, any> = new Map();
   #loadedWorlds: Set<string> = new Set();
@@ -337,14 +370,34 @@ export class MemoryStore {
   #dirtyCharacters: Set<string> = new Set();
   #writeQueues: Map<string, Promise<any>> = new Map();
   #corruptFiles: Set<string> = new Set();
+  #transientReadFailures: Set<string> = new Set();
   #lastHabitFlushAt: Map<string, number> = new Map();
+  #dirtyHabitProfiles: Set<string> = new Set();
+  #habitFlushTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   #seq = 0;
   warnings: any[];
 
-  constructor({ dir = null, clock = Date.now, onWarning = null }: { dir?: string | null; clock?: () => number; onWarning?: ((entry: any) => void) | null } = {}) {
+  constructor({
+    dir = null,
+    clock = Date.now,
+    onWarning = null,
+    schemaVersion = MEMORY_SCHEMA_VERSION,
+    worldMigrations = WORLD_SCHEMA_MIGRATIONS,
+    characterMigrations = CHARACTER_SCHEMA_MIGRATIONS,
+  }: {
+    dir?: string | null;
+    clock?: () => number;
+    onWarning?: ((entry: any) => void) | null;
+    schemaVersion?: number;
+    worldMigrations?: Record<number, SchemaMigrator>;
+    characterMigrations?: Record<number, SchemaMigrator>;
+  } = {}) {
     this.#dir = typeof dir === 'string' && dir.trim() ? dir.trim() : null;
     this.#clock = clock;
     this.#onWarning = typeof onWarning === 'function' ? onWarning : null;
+    this.#schemaVersion = Number.isSafeInteger(schemaVersion) && schemaVersion >= 1 ? schemaVersion : MEMORY_SCHEMA_VERSION;
+    this.#worldMigrations = worldMigrations ?? WORLD_SCHEMA_MIGRATIONS;
+    this.#characterMigrations = characterMigrations ?? CHARACTER_SCHEMA_MIGRATIONS;
     this.warnings = [];
   }
 
@@ -372,15 +425,24 @@ export class MemoryStore {
 
   async _readJsonFile<T = any>(filePath: string | null, validator: (parsed: unknown) => T | null, label: string): Promise<T | null> {
     if (!filePath) return null;
-    let raw;
-    try {
-      raw = await readFile(filePath, 'utf8');
-    } catch (err: any) {
-      if (err.code === 'ENOENT') return null;
-      this._warn('memory_read_error', `Failed to read ${label}: ${err.message}`, { filePath });
-      this.#corruptFiles.add(filePath);
-      return null;
+    this.#transientReadFailures.delete(filePath);
+    let raw: string | undefined;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        raw = await readFile(filePath, 'utf8');
+        break;
+      } catch (err: any) {
+        if (err?.code === 'ENOENT') return null;
+        if (['EBUSY', 'EPERM', 'EACCES', 'EAGAIN'].includes(err?.code) && attempt < 3) {
+          await delay(15 * (attempt + 1));
+          continue;
+        }
+        this._warn('memory_read_error', `Failed to read ${label}: ${err.message}`, { filePath, errorCode: err?.code });
+        this.#transientReadFailures.add(filePath);
+        return null;
+      }
     }
+    if (raw === undefined) return null;
     let parsed;
     try {
       parsed = JSON.parse(raw);
@@ -437,6 +499,15 @@ export class MemoryStore {
   }
 
   async flush() {
+    for (const [prof, timer] of this.#habitFlushTimers) {
+      clearTimeout(timer);
+      this.#habitFlushTimers.delete(prof);
+    }
+    for (const prof of [...this.#dirtyHabitProfiles]) {
+      this.#dirtyHabitProfiles.delete(prof);
+      this.#lastHabitFlushAt.set(prof, this.#clock());
+      void this._persistCharacter(prof);
+    }
     while (this.#loadingWorlds.size > 0 || this.#loadingCharacters.size > 0) {
       await Promise.allSettled([...this.#loadingWorlds.values(), ...this.#loadingCharacters.values()]);
     }
@@ -450,13 +521,27 @@ export class MemoryStore {
     if (inflight) return inflight;
     const promise = (async () => {
       const filePath = this._worldFilePath(key);
-      const loaded = await this._readJsonFile(filePath, (p) => validateLoadedWorld(p, key), `world:${key}`);
-      const diskState = loaded ?? emptyWorldState(key);
+      let wasMigrated = false;
+      const loaded = await this._readJsonFile(filePath, (p) => {
+        const res = migrateSchemaDocument(p, { targetVersion: this.#schemaVersion, migrations: this.#worldMigrations });
+        if (!res) return null;
+        const valid = validateLoadedWorld(res.doc, key, this.#schemaVersion);
+        if (valid && res.migrated) wasMigrated = true;
+        return valid;
+      }, `world:${key}`);
+      if (filePath && this.#transientReadFailures.has(filePath)) {
+        const pendingMem = this.#worlds.get(key);
+        const existing = pendingMem ?? emptyWorldState(key, this.#schemaVersion);
+        if (!pendingMem) this.#worlds.set(key, existing);
+        return existing;
+      }
+      const diskState = loaded ?? emptyWorldState(key, this.#schemaVersion);
       const pendingMem = this.#worlds.get(key);
       const projectCleared = this.#clearedProjects.delete(key);
       const merged = pendingMem ? mergeWorldStates(diskState, pendingMem, { projectCleared }) : diskState;
       this.#worlds.set(key, merged);
       this.#loadedWorlds.add(key);
+      if (wasMigrated) this.#dirtyWorlds.add(key);
       if (this.#dirtyWorlds.delete(key)) {
         await this._persistWorld(key);
       }
@@ -475,12 +560,26 @@ export class MemoryStore {
     if (inflight) return inflight;
     const promise = (async () => {
       const filePath = this._characterFilePath(key);
-      const loaded = await this._readJsonFile(filePath, (p) => validateLoadedCharacter(p, key), `character:${key}`);
-      const diskState = loaded ?? emptyCharacterState(key);
+      let wasMigrated = false;
+      const loaded = await this._readJsonFile(filePath, (p) => {
+        const res = migrateSchemaDocument(p, { targetVersion: this.#schemaVersion, migrations: this.#characterMigrations });
+        if (!res) return null;
+        const valid = validateLoadedCharacter(res.doc, key, this.#schemaVersion);
+        if (valid && res.migrated) wasMigrated = true;
+        return valid;
+      }, `character:${key}`);
+      if (filePath && this.#transientReadFailures.has(filePath)) {
+        const pendingMem = this.#characters.get(key);
+        const existing = pendingMem ?? emptyCharacterState(key, this.#schemaVersion);
+        if (!pendingMem) this.#characters.set(key, existing);
+        return existing;
+      }
+      const diskState = loaded ?? emptyCharacterState(key, this.#schemaVersion);
       const pendingMem = this.#characters.get(key);
       const merged = pendingMem ? mergeCharacterStates(diskState, pendingMem) : diskState;
       this.#characters.set(key, merged);
       this.#loadedCharacters.add(key);
+      if (wasMigrated) this.#dirtyCharacters.add(key);
       if (this.#dirtyCharacters.delete(key)) {
         await this._persistCharacter(key);
       }
@@ -501,7 +600,7 @@ export class MemoryStore {
     const key = String(worldKey ?? 'local').trim() || 'local';
     let state = this.#worlds.get(key);
     if (!state) {
-      state = emptyWorldState(key);
+      state = emptyWorldState(key, this.#schemaVersion);
       this.#worlds.set(key, state);
     }
     return state;
@@ -511,7 +610,7 @@ export class MemoryStore {
     const key = String(profile ?? 'local').trim() || 'local';
     let state = this.#characters.get(key);
     if (!state) {
-      state = emptyCharacterState(key);
+      state = emptyCharacterState(key, this.#schemaVersion);
       this.#characters.set(key, state);
     }
     return state;
@@ -519,12 +618,12 @@ export class MemoryStore {
 
   getWorldSync(worldKey: any): any {
     const key = String(worldKey ?? 'local').trim() || 'local';
-    return this.#worlds.get(key) ?? emptyWorldState(key);
+    return this.#worlds.get(key) ?? emptyWorldState(key, this.#schemaVersion);
   }
 
   getCharacterSync(profile: any): any {
     const key = String(profile ?? 'local').trim() || 'local';
-    return this.#characters.get(key) ?? emptyCharacterState(key);
+    return this.#characters.get(key) ?? emptyCharacterState(key, this.#schemaVersion);
   }
 
   _persistWorld(worldKey: string): Promise<any> {
@@ -537,6 +636,9 @@ export class MemoryStore {
         const filePath = this._worldFilePath(key);
         if (filePath && this.#corruptFiles.has(filePath)) {
           return { persisted: false, reason: 'corrupt_file_preserved', filePath };
+        }
+        if (filePath && this.#transientReadFailures.has(filePath)) {
+          return { persisted: false, reason: 'transient_read_error', filePath };
         }
         return this.#writeQueues.get(filePath!) ?? { persisted: true, deferredMerge: true };
       });
@@ -554,6 +656,9 @@ export class MemoryStore {
         const filePath = this._characterFilePath(key);
         if (filePath && this.#corruptFiles.has(filePath)) {
           return { persisted: false, reason: 'corrupt_file_preserved', filePath };
+        }
+        if (filePath && this.#transientReadFailures.has(filePath)) {
+          return { persisted: false, reason: 'transient_read_error', filePath };
         }
         return this.#writeQueues.get(filePath!) ?? { persisted: true, deferredMerge: true };
       });
@@ -999,6 +1104,17 @@ export class MemoryStore {
     return structuredClone(entry);
   }
 
+  _flushDirtyHabit(prof: string): Promise<unknown> | void {
+    const timer = this.#habitFlushTimers.get(prof);
+    if (timer) {
+      clearTimeout(timer);
+      this.#habitFlushTimers.delete(prof);
+    }
+    if (!this.#dirtyHabitProfiles.delete(prof)) return;
+    this.#lastHabitFlushAt.set(prof, this.#clock());
+    return this._persistCharacter(prof);
+  }
+
   recordHabitHit(profile = 'local', cardId?: string, { isFailure = false, dimension = null, now = this.#clock(), forceFlush = false }: { isFailure?: boolean; dimension?: string | null; now?: number; forceFlush?: boolean } = {}): Record<string, any> | null {
     if (typeof cardId !== 'string' || !cardId.trim()) return null;
     const cleanId = cardId.trim();
@@ -1024,8 +1140,25 @@ export class MemoryStore {
     }
     const lastFlush = this.#lastHabitFlushAt.get(prof) ?? 0;
     if (forceFlush || !lastFlush || now - lastFlush >= HABIT_FLUSH_INTERVAL_MS) {
+      const pendingTimer = this.#habitFlushTimers.get(prof);
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        this.#habitFlushTimers.delete(prof);
+      }
+      this.#dirtyHabitProfiles.delete(prof);
       this.#lastHabitFlushAt.set(prof, now);
       this._persistCharacter(prof);
+    } else {
+      this.#dirtyHabitProfiles.add(prof);
+      if (!this.#habitFlushTimers.has(prof)) {
+        const waitMs = Math.max(25, HABIT_FLUSH_INTERVAL_MS - (now - lastFlush));
+        const timer = setTimeout(() => {
+          this.#habitFlushTimers.delete(prof);
+          void this._flushDirtyHabit(prof);
+        }, waitMs);
+        timer.unref?.();
+        this.#habitFlushTimers.set(prof, timer);
+      }
     }
     return structuredClone(entry);
   }

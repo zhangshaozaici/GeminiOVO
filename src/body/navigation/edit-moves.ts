@@ -1,7 +1,8 @@
 import { Vec3 } from 'vec3';
-import { key, offset } from './terrain.js';
+import { computeChangesAabb, key, offset } from './terrain.js';
+import type { ChangesAabb } from './terrain.js';
 import { confirmationTail } from './bridging.js';
-import { chooseMiningTool, miningWear } from '../policies.js';
+import { chooseMiningTool, miningWear, normalizeMiningEffects } from '../policies.js';
 import { admitDigExpansion, breakable } from './dig-admission.js';
 import { evaluateSafeDownwardDig } from './edit-macros.js';
 import { WorldGeometry } from './work-geometry.js';
@@ -22,13 +23,65 @@ export function* cutEdges(host: NavigationMovementsHost, from: any, blockedCands
   for (const c of blockedCands) yield host.clearanceEdit(from, c);
 }
 
+const miningEnvKeyCache = new WeakMap<object, string>();
+
+interface MiningBudgetTool {
+  name?: string;
+  type?: string;
+  enchants?: Array<{ name?: string; id?: string | number; lvl?: number; level?: number }>;
+}
+
+interface MiningToolBudget {
+  items: Map<unknown, MiningBudgetTool>;
+  effects?: unknown;
+}
+
+function getMiningEnvKey(host: NavigationMovementsHost, budget: MiningToolBudget | undefined): string {
+  const cached = miningEnvKeyCache.get(host);
+  if (cached !== undefined) return cached;
+  let envKey = 'm';
+  if (budget) {
+    const toolSig: string[] = [];
+    for (const [k, item] of budget.items) {
+      const ench = Array.isArray(item?.enchants) && item.enchants.length
+        ? item.enchants.map((e) => `${e.name ?? e.id}:${e.lvl ?? e.level ?? 1}`).join('+')
+        : '';
+      toolSig.push(`${String(k)}=${item?.name ?? item?.type ?? ''}${ench ? '@' + ench : ''}`);
+    }
+    const eff = normalizeMiningEffects(budget.effects);
+    const haste = eff[3]?.amplifier ?? -1;
+    const fatigue = eff[4]?.amplifier ?? -1;
+    const conduit = eff[29]?.amplifier ?? -1;
+    envKey = `b:${toolSig.join(';')}:e${haste},${fatigue},${conduit}`;
+  }
+  miningEnvKeyCache.set(host, envKey);
+  return envKey;
+}
+
 export function digPrice(host: NavigationMovementsHost, t: any, from: any, pos: any, b: any, tools: any, hand: any, medium: Record<string, any> = { grounded: true, submerged: false }): any {
   if (host.hasTool && !host.hasTool(b)) return { reason: 'needs_tool' };
   const budget = host.toolBudget;
-  const mediumKey = `${medium.grounded !== false ? 1 : 0}${medium.submerged ? 1 : 0}`;
-  const toolRemainingKey = budget && tools ? [...budget.items].map(([k, i]) => `${k}:${tools.get(k) > miningWear(i) ? 1 : 0}`).join(',') : '';
-  const stateKey = `${b.stateId ?? b.name}|${b.isSoftCover ? 1 : 0}|${b.isFoliageObstacle ? 1 : 0}`;
-  const bucketKey = `${hand ?? ''}|${mediumKey}|${toolRemainingKey}`;
+  const mediumBits = (medium.grounded !== false ? 1 : 0) | (medium.submerged ? 2 : 0);
+  let toolRemainingKey: number | string = '';
+  if (budget && tools) {
+    if (budget.items.size <= 30) {
+      let mask = 0, bit = 1;
+      for (const [k, i] of budget.items) {
+        if (tools.get(k) > miningWear(i)) mask |= bit;
+        bit <<= 1;
+      }
+      toolRemainingKey = mask;
+    } else {
+      const parts: string[] = [];
+      for (const [k, i] of budget.items) parts.push(`${k}:${tools.get(k) > miningWear(i) ? 1 : 0}`);
+      toolRemainingKey = parts.join(',');
+    }
+  }
+  const stateKey = Number.isInteger(b.stateId)
+    ? ((b.stateId << 2) | (b.isSoftCover ? 2 : 0) | (b.isFoliageObstacle ? 1 : 0))
+    : `${b.name}|${b.isSoftCover ? 1 : 0}|${b.isFoliageObstacle ? 1 : 0}`;
+  const envKey = getMiningEnvKey(host, budget);
+  const bucketKey = `${envKey}|${hand ?? ''}|${mediumBits}|${toolRemainingKey}`;
   const entry = host.miningCache.getOrCompute(stateKey, bucketKey, () => {
     if (budget) {
       const raw = t.source?.rawBlock ?? t.source?.blockAt;
@@ -70,6 +123,35 @@ export function digPrice(host: NavigationMovementsHost, t: any, from: any, pos: 
     hand: entry.nextHand,
     item: entry.item,
   };
+}
+
+function createDynamicOverlay(base: any, next: Map<string, any>) {
+  const overlay = Object.create(base);
+  const baseHasAtXYZ = typeof base.atXYZ === 'function';
+  let trackedSize = next.size;
+  let aabb: ChangesAabb | null = computeChangesAabb(next);
+  const fastAtXYZ = (x: number, y: number, z: number) => {
+    const fx = Math.floor(x), fy = Math.floor(y), fz = Math.floor(z);
+    if (next.size !== trackedSize) {
+      trackedSize = next.size;
+      aabb = computeChangesAabb(next);
+    }
+    if (!aabb || (fx >= aabb.minX && fx <= aabb.maxX && fy >= aabb.minY && fy <= aabb.maxY && fz >= aabb.minZ && fz <= aabb.maxZ)) {
+      const hit = next.get(`${fx},${fy},${fz}`);
+      if (hit !== undefined) return hit;
+    }
+    return baseHasAtXYZ ? base.atXYZ(fx, fy, fz) : base.at({ x: fx, y: fy, z: fz });
+  };
+  const ownAt = (p: any) => fastAtXYZ(p.x, p.y, p.z);
+  overlay.at = ownAt;
+  overlay._atPaired = ownAt;
+  overlay._atXYZ = fastAtXYZ;
+  overlay.atXYZ = function(x: number, y: number, z: number) {
+    if (this.at === ownAt) return fastAtXYZ(x, y, z);
+    if (this._atPaired === this.at && this._atXYZ) return this._atXYZ(x, y, z);
+    return this.at({ x, y, z });
+  };
+  return overlay;
 }
 
 export function clearanceEdit(host: NavigationMovementsHost, from: any, c: any) {
@@ -148,8 +230,7 @@ export function clearanceEdit(host: NavigationMovementsHost, from: any, c: any) 
         if (!parts.every((q: any) => host.allowed('use', q) && t.at(q).name === b.name && !t.at(q).isWater)) return null;
         use.push(pos); cost += 150 + tail;
         for (const q of parts) next.set(key(q), t.describe({ name: b.name, properties: { ...t.at(q).properties, open: true } }));
-        before = Object.create(t);
-        before.at = (p: any) => next.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? t.at(p);
+        before = createDynamicOverlay(t, next);
         geom = null;
         continue;
       }
@@ -190,14 +271,15 @@ export function clearanceEdit(host: NavigationMovementsHost, from: any, c: any) 
       cost += stepMs + 100 + 80 + (admitted.waterInrush ? 250 : 0);
       next.set(id, air);
       if (next.size === 1 && needBeforeOverlay()) {
-        before = Object.create(t);
-        before.at = (p: any) => next.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? t.at(p);
+        before = createDynamicOverlay(t, next);
         geom = null;
       }
     }
     let boxes = c.boxes;
+    const hasAtXYZ = typeof t.atXYZ === 'function';
     const cleanDig = use.length === 0 && dig.length === hits.size && to.support && !next.has(key(to.support)) &&
-      (to.support.y === Math.floor(to.y) || next.has(to.x + ',' + Math.floor(to.y) + ',' + to.z) || !t.at({ x: to.x, y: Math.floor(to.y), z: to.z }).isSolidFloor);
+      (to.support.y === Math.floor(to.y) || next.has(to.x + ',' + Math.floor(to.y) + ',' + to.z) ||
+        !(hasAtXYZ ? t.atXYZ(to.x, Math.floor(to.y), to.z) : t.at({ x: to.x, y: Math.floor(to.y), z: to.z })).isSolidFloor);
     if (!cleanDig) {
       boxes ??= t.transitionBoxes(from, to);
       if (before.surfaceAt(to) !== to.y || boxes.some((box: any) => before.obstacles(box).length)) return null;
@@ -205,12 +287,13 @@ export function clearanceEdit(host: NavigationMovementsHost, from: any, c: any) 
     const canFastDry = !inWater && from.medium === 'ground' && cleanDig && intFromY && Number.isInteger(to.y) && !host.entities.entries.size;
     const dryCell = (cx: any, cy: any, cz: any) => {
       if (next.has(cx + ',' + cy + ',' + cz)) return true;
-      const b = t.at({ x: cx, y: cy, z: cz });
+      const b = hasAtXYZ ? t.atXYZ(cx, cy, cz) : t.at({ x: cx, y: cy, z: cz });
       return !b.isWater && !b.isPointedDripstone;
     };
     let stairJump: any = false;
     if (motion === 'jump' && !inWater && from.medium === 'ground') {
-      if (canFastDry && fromColClear && t.at({ x: from.x, y: from.y - 1, z: from.z }).isSolidFloor && !t.at(from).isSolidFloor &&
+      if (canFastDry && fromColClear && (hasAtXYZ ? t.atXYZ(from.x, from.y - 1, from.z) : t.at({ x: from.x, y: from.y - 1, z: from.z })).isSolidFloor &&
+          !(hasAtXYZ ? t.atXYZ(from.x, from.y, from.z) : t.at(from)).isSolidFloor &&
           dryCell(from.x, from.y, from.z) && dryCell(from.x, from.y + 1, from.z) && dryCell(from.x, from.y + 2, from.z) &&
           dryCell(to.x, to.y, to.z) && dryCell(to.x, to.y + 1, to.z)) {
         stairJump = { ms: Math.max(450, Math.hypot(to.x - from.x, to.z - from.z) * 1000 / 4.317 + 150), crest: to.y + 0.02, clipped: false };
@@ -224,7 +307,6 @@ export function clearanceEdit(host: NavigationMovementsHost, from: any, c: any) 
             !dryCell(to.x, to.y, to.z) || !dryCell(to.x, from.y, to.z) || !dryCell(to.x, from.y + 1, to.z)) return null;
       } else if (!host.dryDrop(before, from, to)) return null;
     }
-    boxes ??= t.transitionBoxes(from, to);
     const kind = dig.length ? 'dig' : 'use', primitive = dig.length
       ? (motion === 'jump' ? 'ClearAndAscend' : dy < -0.6 ? 'ClearAndDescend' : 'ClearAndWalk')
       : 'OpenAndWalk';
@@ -232,6 +314,7 @@ export function clearanceEdit(host: NavigationMovementsHost, from: any, c: any) 
       use,
       dig,
       boxes,
+      lazyBoxes: !boxes,
       primitive,
       updates: next,
       stairJump,

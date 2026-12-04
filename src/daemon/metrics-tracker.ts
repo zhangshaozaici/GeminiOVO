@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { renameWithRetry } from '../contracts/index.js';
 import { computeDiagnosis, sanitizeMetricTag } from './metrics-report.js';
 
 export const TOKEN_ESTIMATION_NOTE =
@@ -1241,7 +1242,7 @@ export class MetricsTracker {
       try {
         await mkdir(dirname(target), { recursive: true, mode: 0o700 });
         await writeFile(tmp, JSON.stringify(snapshotBuilder({ includeDiagnosis: false })) + '\n', { mode: 0o600 });
-        await rename(tmp, target);
+        await renameWithRetry(tmp, target);
         this._lastFlushAt = this.clock();
       } catch {
         await unlink(tmp).catch(() => {});

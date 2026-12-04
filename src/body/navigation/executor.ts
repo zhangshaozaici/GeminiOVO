@@ -65,6 +65,7 @@ export class Executor {
   latchedControls: boolean;
   trackTicks: any;
   releaseFrame: any;
+  onParkourTick: (() => void) | null = null;
   bridgeInDoubt!: boolean;
   bridgeBrake!: boolean;
   expectedWrites!: Map<string, any> | null;
@@ -111,7 +112,23 @@ export class Executor {
     });
     this.guard();
   }
-  physicsTick() { this.tickSeq++;this.releaseFrame?.(); }
+  physicsTick() {
+    this.tickSeq++;
+    if (this.onParkourTick) {
+      this.onParkourTick();
+      return;
+    }
+    this.releaseFrame?.();
+  }
+  applyParkourControls(controls: Record<string, boolean | undefined>) {
+    for (const k of ['sprint','sneak','forward','back','left','right','jump']) this.control(k,controls[k]===true);
+  }
+  releaseParkourMove() {
+    // Sprint alone supplies no acceleration. Leave it latched so we don't
+    // send redundant start/stop sprint packets at 20 Hz.
+    for (const k of ['forward','back','left','right','jump','sneak']) this.control(k,false);
+    if (this.bot.jumpQueued) this.bot.jumpQueued=false;
+  }
   // Real Mineflayer can simulate several catch-up ticks before promise
   // continuations run. Count them all; never repeat a bank/launch input.
   trackParkourTicks() {
@@ -193,11 +210,11 @@ export class Executor {
       if(this.pendingWrite?.action!=='use')this.expectedWrites.delete(k);
       return true;
     }
-    this.invalidate(packet.pos);
+    this.invalidate(packet.pos,false,false,packet.stateId);
     return false;
   }
-  invalidate(pos: any,column=false,load=false) {
-    const change={seq:++this.changeSeq,pos,column,load};
+  invalidate(pos: any,column=false,load=false,stateId: number | undefined=undefined) {
+    const change={seq:++this.changeSeq,pos,column,load,stateId};
     // Keep an active hit even if a burst of unrelated packets rolls the
     // planner's bounded change journal over before the next physics tick.
     if (this.activeCorridor && inCorridor(change,this.activeCorridor.bounds)) {
@@ -214,10 +231,12 @@ export class Executor {
     if (seq===this.changeSeq) return false;
     if (this.changedCells[0]?.seq>seq+1) return true;
     if (path?.length) {
+      const LOOKAHEAD_EDGES=4;
+      const endIdx=Math.min(path.length,fromIndex+LOOKAHEAD_EDGES);
       let boxes=plan._pathBoxes?.[fromIndex], pathCols=plan._pathCols?.[fromIndex];
       if (!boxes) {
         boxes=[]; pathCols=new Set();
-        for (let idx=fromIndex;idx<path.length;idx++) {
+        for (let idx=fromIndex;idx<endIdx;idx++) {
           const e=path[idx];
           const pts=[e];
           if (e.from) pts.push(e.from);
@@ -241,22 +260,36 @@ export class Executor {
         plan._pathCols??=[];
         plan._pathCols[fromIndex]=pathCols;
       }
-      if (plan._pathLoaded===undefined) {
-        plan._pathLoaded=plan.kind!=='failure' && path.slice(fromIndex).every((e: any)=>
+      if (!Array.isArray(plan._pathLoaded)) plan._pathLoaded=[];
+      if (plan._pathLoaded[fromIndex]===undefined) {
+        plan._pathLoaded[fromIndex]=plan.kind!=='failure' && path.slice(fromIndex,endIdx).every((e: any)=>
           this.t.at(e).loaded && (!e.from || this.t.at(e.from).loaded));
       }
+      const pathLoaded=plan._pathLoaded[fromIndex];
       return this.changedCells.some(c=>{
         if (c.seq<=seq) return false;
         if (!c.pos) return true;
         if (c.column && c.load) {
           if (view?.hasReadColumn && !view.hasReadColumn(c.pos)) return false;
-          if (plan._pathLoaded && !pathCols.has(`${Math.floor(c.pos.x/16)},${Math.floor(c.pos.z/16)}`)) return false;
+          if (pathLoaded && !pathCols.has(`${Math.floor(c.pos.x/16)},${Math.floor(c.pos.z/16)}`)) return false;
         }
         return boxes.some((b: any)=>inCorridor(c,b));
       });
     }
-    return this.changedCells.some(c=>c.seq>seq && (!c.pos ||
-      (c.column?view.hasReadColumn(c.pos):view.hasRead(c.pos))));
+    return this.changedCells.some(c=>{
+      if (c.seq<=seq) return false;
+      if (!c.pos) return true;
+      if (c.column) {
+        if (c.load && view.unloadedColumns) {
+          const ck=`${Math.floor(c.pos.x/16)},${Math.floor(c.pos.z/16)}`;
+          if (!view.unloadedColumns.has(ck)) return false;
+        }
+        return view.hasReadColumn(c.pos);
+      }
+      if (!view.hasRead(c.pos)) return false;
+      if (c.stateId!==undefined && view.at(c.pos)?.stateId===c.stateId) return false;
+      return true;
+    });
   }
   corridorChanged(seq: any,bounds: any) {
     if (bounds===this.activeCorridor?.bounds) {
