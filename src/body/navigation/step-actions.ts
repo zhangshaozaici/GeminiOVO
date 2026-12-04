@@ -21,14 +21,3 @@ export function resolvePendingWriteGraceMs(executor: any, nowMs = performance.no
   const overshoot = -remaining;
   return overshoot < adaptiveGrace ? (adaptiveGrace - overshoot) : 0;
 }
-
-/**
- * Checks whether a PillarUp jump-place takeoff window is clean (player has risen
- * sufficiently above the placement cell without descending back into it).
- */
-export function isCleanPillarTakeoffWindow(entityPos: any, placeCellY: any, velocityY = 0) {
-  if (!entityPos || !Number.isFinite(entityPos.y) || !Number.isFinite(placeCellY)) return false;
-  const clearance = entityPos.y - (placeCellY + 1.0);
-  if (clearance >= 0.02) return true;
-  return clearance >= -0.05 && velocityY > 0.08;
-}

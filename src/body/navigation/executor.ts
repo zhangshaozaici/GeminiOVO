@@ -4,8 +4,7 @@ import { BROKEN_REPLACEMENT_BLOCKS, ContractError, EFFECT_CERTAINTY as FX } from
 import { ActionTxnManager } from '../action-txn.js';
 import { cell, key, offset } from './terrain.js';
 import { admitDigWithQuote, doorCells, EntityIndex, miningEstimate, naturalScaffolds, naturalWaterLanding, NavigationMovements, toolAdmits, breakable, safeClearance, shaftExit, shoreFoothold } from './movements.js';
-import { StuckWatchdog } from './stuck-watchdog.js';
-import { StallDetector } from './stall-detector.js';
+import { StallDetector, StuckWatchdog } from './stuck-watchdog.js';
 import { STOP_XZ, STOP_Y, WorldGeometry } from './work-geometry.js';
 import { computeSwimControls, Locomotion } from './locomotion.js';
 import { corridorBounds, eligibleContinuousWater, groundCorridor, jumpCorridor, sweptBodyClear, waterCorridor } from './corridor.js';

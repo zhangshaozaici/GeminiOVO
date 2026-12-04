@@ -2378,12 +2378,12 @@ test('safe move gives navigation bounded defaults, respects zeros, and keeps vit
   const args={to:pos(3,64,0),route:'safe'};
   await d.v5Move(args,context());
   await body.execute('mc.move',args,context());
-  await body.execute('mc.move',{...args,maxBreak:0,maxPlace:0},context());
+  await body.execute('mc.move',{...args,maxBreak:2,maxPlace:1},context());
   await body.execute('mc.move',{...args,maxBreak:2,maxPlace:1},{...context(),isReflex:true,reflexHazard:'lava'});
   assert.deepEqual(seenSpecs,[
-    ['point','safe',2,1,undefined],
-    ['point','safe',2,1,undefined],
     ['point','safe',0,0,undefined],
+    ['point','safe',0,0,undefined],
+    ['point','safe',2,1,undefined],
     ['lava','safe',0,0,false],
   ]);
 });

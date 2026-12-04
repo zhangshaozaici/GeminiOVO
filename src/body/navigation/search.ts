@@ -81,6 +81,7 @@ export class AStar {
   dominates: any;
   maxBucket!: number;
   tieBreak: any;
+  onEvict?: (key: any) => void;
   open: IndexedMinHeap;
   best: Map<any, any>;
   closed: Map<any, any>;
@@ -93,8 +94,8 @@ export class AStar {
   buckets!: Map<any, Set<any>>;
   active: any;
   edges: any;
-  constructor({start,neighbors,heuristic=(_data?: any)=>0,key=(data: any)=>data.hash,dominates,maxBucket=4,tieBreak}: Record<string, any>) {
-    Object.assign(this,{neighbors,heuristic,key,dominates,maxBucket,tieBreak});
+  constructor({start,neighbors,heuristic=(_data?: any)=>0,key=(data: any)=>data.hash,dominates,maxBucket=4,tieBreak,onEvict}: Record<string, any>) {
+    Object.assign(this,{neighbors,heuristic,key,dominates,maxBucket,tieBreak,onEvict});
     this.open=new IndexedMinHeap((a,b)=>a.f-b.f || a.edits-b.edits || a.guide-b.guide || a.h-b.h || a.order-b.order);
     this.best=new Map(); this.closed=new Map(); this.expanded=0; this.reopened=0; this.order=0;
     this.offered=0; this.admitted=0; this.evicted=0;
@@ -127,6 +128,7 @@ export class AStar {
         bucket.delete(n);this.best.delete(n.key);this.open.delete(n.key);
         if (this.closed.delete(n.key)) this.reopened++;
         this.evicted++;
+        this.onEvict?.(n.key);
       }
       bucket.add(label);
     } else if (this.closed.delete(key)) this.reopened++;

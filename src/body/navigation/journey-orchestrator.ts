@@ -77,7 +77,7 @@ export class JourneyOrchestrator {
       : Number.isFinite(args.level?.y)
         ? args.level.y
         : args.surface
-          ? (typeof args.surface === 'object' && Number.isFinite(args.surface.minY) ? args.surface.minY : 62)
+          ? (typeof args.surface === 'object' && Number.isFinite(args.surface.minY) ? args.surface.minY : 56)
           : startPos?.y ?? 64;
     const initHoriz = targetPos && startPos ? Math.hypot((targetPos.x ?? startPos.x) - startPos.x, (targetPos.z ?? startPos.z) - startPos.z) : 0;
     const initVert = startPos ? Math.abs(targetY - startPos.y) : 0;
@@ -117,7 +117,7 @@ export class JourneyOrchestrator {
           reason: 'interrupted',
           pos: this.getPos() ?? lastRes?.pos ?? startPos,
           edits: { ...totalEdits },
-          effects: lastRes?.effects === 'unknown' ? 'unknown' : (totalEdits.broken || totalEdits.placed ? 'partial' : 'confirmed'),
+          effects: lastRes?.effects === 'unknown' ? 'unknown' : (totalEdits.broken || totalEdits.placed || totalEdits.opened ? 'partial' : 'confirmed'),
           timing: { ...totalTiming, totalMs: Math.max(0, this.now() - startedAt) },
         };
       }
@@ -129,7 +129,7 @@ export class JourneyOrchestrator {
           reason: 'move_timeout',
           pos: this.getPos() ?? lastRes?.pos ?? startPos,
           edits: { ...totalEdits },
-          effects: lastRes?.effects === 'unknown' ? 'unknown' : (totalEdits.broken || totalEdits.placed ? 'partial' : 'confirmed'),
+          effects: lastRes?.effects === 'unknown' ? 'unknown' : (totalEdits.broken || totalEdits.placed || totalEdits.opened ? 'partial' : 'confirmed'),
           timing: { ...totalTiming, totalMs: Math.max(0, this.now() - startedAt) },
         };
       }
@@ -212,9 +212,10 @@ export class JourneyOrchestrator {
         }
       }
 
+      const remFloor = Math.max(1, Math.floor(remMs));
       const legTimeoutMs = isFinalLeg
-        ? Math.max(1000, Math.floor(remMs))
-        : Math.max(4000, Math.min(Math.floor(remMs), 25_000));
+        ? remFloor
+        : Math.min(remFloor, 25_000);
 
       const r = await this.runLeg(legArgs, { timeoutMs: legTimeoutMs, isFinalLeg, legIndex: leg });
       lastRes = r;
@@ -248,7 +249,7 @@ export class JourneyOrchestrator {
 
       const afterPos = r?.pos ?? this.getPos() ?? cur;
       const curMetric = metricFor(afterPos);
-      const madeEdits = (r?.edits?.broken ?? 0) + (r?.edits?.placed ?? 0) > 0;
+      const madeEdits = (r?.edits?.broken ?? 0) + (r?.edits?.placed ?? 0) + (r?.edits?.opened ?? 0) > 0;
       const progressed = curMetric < bestMetric - 0.5 || distance(cur, afterPos) >= 1.5;
 
       if (curMetric < bestMetric - 0.5) {
@@ -259,7 +260,8 @@ export class JourneyOrchestrator {
       }
 
       if (!r?.reached) {
-        const retryable = r?.reason === 'search_budget' || r?.reason === 'no_stance' || r?.reason === 'stuck';
+        const oscillationBlocked = r?.reason === 'oscillation_loop' || r?.diagnosis?.code === 'oscillation_loop';
+        const retryable = !oscillationBlocked && (r?.reason === 'search_budget' || r?.reason === 'no_stance' || r?.reason === 'stuck');
         if (!retryable || (!progressed && !madeEdits) || stagnantLegs >= 2) {
           return {
             ...r,

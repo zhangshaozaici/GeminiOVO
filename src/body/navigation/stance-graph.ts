@@ -114,7 +114,7 @@ function selectStanceBucketKeepers(bucket: any,dominates=routeDominates) {
   return { bestG, bestBudget, bestScore, bestSub };
 }
 
-export function canEnterStanceBucket(bucket: any,data: any,g: any,dominates: any,maxLabels=2) {
+export function canEnterStanceBucket(bucket: any,data: any,g: any,dominates: any,maxLabels=4) {
   if (!bucket || maxLabels<=0 || bucket.size<maxLabels) return true;
   const { bestG, bestBudget, bestScore, bestSub } = selectStanceBucketKeepers(bucket, dominates);
   const incomingRank=budgetRank(data);
@@ -122,15 +122,27 @@ export function canEnterStanceBucket(bucket: any,data: any,g: any,dominates: any
   if (bestG.g<=g && dominates(bestG.data,data)) return false;
   if (maxLabels===1) return false;
   if (!bestBudget) return true;
-  if (incomingRank!==bestScore) return incomingRank>bestScore;
-  const incomingSub=mapSum(data.scaffoldRemaining)+mapSum(data.remainingTools);
-  if (incomingSub!==bestSub) return incomingSub>bestSub;
-  return g<bestBudget.g-1e-9;
+  if (incomingRank>bestScore) return true;
+  if (incomingRank===bestScore) {
+    const incomingSub=mapSum(data.scaffoldRemaining)+mapSum(data.remainingTools);
+    if (incomingSub>bestSub || (incomingSub===bestSub && g<bestBudget.g-1e-9)) return true;
+  }
+  if (maxLabels<=2) return false;
+  const keep=new Set<any>();
+  if (bestG) keep.add(bestG);
+  if (bestBudget && keep.size<maxLabels) keep.add(bestBudget);
+  const extraSlots=maxLabels-keep.size;
+  if (extraSlots<=0) return false;
+  const rest=[...bucket].filter(l=>!keep.has(l)).sort((a,b)=>a.g-b.g || budgetRank(b.data)-budgetRank(a.data) || a.order-b.order);
+  if (rest.length<extraSlots) return true;
+  const cutoff=rest[extraSlots-1];
+  return g<cutoff.g-1e-9 || (Math.abs(g-cutoff.g)<=1e-9 && incomingRank>budgetRank(cutoff.data));
 }
 
-// Keep at most 2 nondominated labels per stance bucket:
-// 1. Cheapest arrival (minimum g), and
-// 2. At most one budget-preserving arrival with strictly more remaining edit reserve.
+// Keep at most maxLabels nondominated labels per stance bucket:
+// 1. Cheapest arrival (minimum g),
+// 2. Budget-preserving arrival with highest remaining edit reserve, and
+// 3. Remaining slots filled by lowest g (tie-broken by budgetRank and order).
 export function pruneStanceBucket(search: any,bucketKey: any,offered: any=null,maxLabels=4,dominates=routeDominates) {
   const bucket=search.buckets?.get(bucketKey);
   if (!bucket || bucket.size<=maxLabels) return true;
@@ -152,6 +164,7 @@ export function pruneStanceBucket(search: any,bucketKey: any,offered: any=null,m
     search.open.delete(label.key);
     search.closed.delete(label.key);
     if (Number.isInteger(search.evicted)) search.evicted++;
+    search.onEvict?.(label.key);
   }
   return !offered || bucket.has(offered);
 }

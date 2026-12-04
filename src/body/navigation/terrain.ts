@@ -371,6 +371,7 @@ export class TerrainView {
     };
     view.loadedColumns=loadedColumns;
     view.unloadedColumns=unloadedColumns;
+    view._isCachedSnapshot=true;
     view.hasRead=(p: any)=>cache.has(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`);
     view.hasReadColumn=(p: any)=>columns.has(`${Math.floor(p.x)>>4},${Math.floor(p.z)>>4}`);
     return view;
@@ -378,6 +379,13 @@ export class TerrainView {
   withChanges(changes: any) {
     if (!changes?.size) return this;
     const view=Object.create(this);
+    view._hasEdits=true;
+    const changedCols=new Set<string>((this as any)._changedCols ?? []);
+    for (const k of changes.keys()) {
+      const first=k.indexOf(','), last=k.lastIndexOf(',');
+      if (first>0 && last>first) changedCols.add(`${k.slice(0,first)},${k.slice(last+1)}`);
+    }
+    view._changedCols=changedCols;
     view.at=(p: any)=>changes.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? this.at(p);
     return view;
   }

@@ -459,13 +459,16 @@ export function createCoreHelpers(mc, state = {}) {
     });
   };
 
+  const isOsc = (r) => r?.reason === 'oscillation_loop' || r?.diagnosis?.code === 'oscillation_loop';
+  const clampTo = (ms) => Math.max(1000, Math.min(120_000, Math.floor(ms)));
+
   const moveSegmented = async (target, o = {}) => {
     if (!mc) throw new Error('mc is required for moveSegmented.');
     const rt = o.route ?? 'wilderness', rr = o.range ?? (o.near ? 3 : 1.5), mr = Math.max(0, Math.min(8, rr));
-    const lim = o.timeoutMs ?? 25_000, mrty = o.maxRetries ?? 2, t0 = Date.now();
+    const hasTo = Number.isFinite(o.timeoutMs) && o.timeoutMs > 0, lim = hasTo ? o.timeoutMs : 120_000, mrty = o.maxRetries ?? 2, t0 = Date.now();
     const rc = (c, u) => (rt === 'safe' ? 0 : Math.max(0, c - u));
     let sn = o.snap ?? null, cur = sn?.pos ?? null, brk = 0, plc = 0, att = 0, fx = 'confirmed';
-    const ro = { ...(o.allowBridge !== undefined && rt === 'wilderness' && { allowBridge: o.allowBridge }), ...(o.allowPillar !== undefined && rt === 'wilderness' && { allowPillar: o.allowPillar }), ...(o.leash && { leash: o.leash }) };
+    const ro = { ...(o.allowBridge != null && rt === 'wilderness' && { allowBridge: o.allowBridge }), ...(o.allowPillar != null && rt === 'wilderness' && { allowPillar: o.allowPillar }), ...(o.leash && { leash: o.leash }) };
     const hop = async (a, caps) => {
       let r, rem;
       do {
@@ -474,7 +477,7 @@ export function createCoreHelpers(mc, state = {}) {
           const left = lim - (Date.now() - t0);
           if (att > 0 && left < 1000) return { reason: 'timeout' };
           att++;
-          const res = await mc.move({ ...a, ...moveEditCaps(rem), timeoutMs: Math.max(1000, Math.min(120_000, Math.floor(left))) });
+          const res = await mc.move({ ...a, ...moveEditCaps(rem), ...(hasTo && { timeoutMs: clampTo(left) }) });
           brk += res?.edits?.broken ?? 0; plc += res?.edits?.placed ?? 0;
           if (res?.pos) cur = res.pos;
           const pr = classifyReceipt(res);
@@ -500,8 +503,8 @@ export function createCoreHelpers(mc, state = {}) {
     const mh = Number.isFinite(sd) ? Math.max(2, Math.ceil(td / sd) + 2) : 2;
     let hb = mh, relU = false;
     const caps = { maxBreak: o.maxBreak ?? (hasSeg ? Math.min(128, Math.max(16, mh * 12)) : 32), maxPlace: o.maxPlace ?? (hasSeg ? Math.min(128, Math.max(16, mh * 12)) : 16) };
-    const rOk = (r) => { const p = classifyReceipt(r); return !p.isUnknown && (r?.status === 'blocked' || r?.status === 'partial') && (p.isNotSent || r?.reason === 'search_budget' || r?.reason === 'no_stance') && (r.reason === undefined || RETRYABLE_MOVE_REASONS.has(r.reason)); };
-    const probe = typeof globalThis !== 'undefined' ? (globalThis.__BOX_HELPERS?.probeTerrainWaypoint ?? globalThis.__MINING_HELPERS?.probeTerrainWaypoint) : null;
+    const rOk = (r) => { const p = classifyReceipt(r); return !p.isUnknown && !isOsc(r) && (r?.status === 'blocked' || r?.status === 'partial') && (p.isNotSent || r?.reason === 'search_budget' || r?.reason === 'no_stance') && (r.reason === undefined || RETRYABLE_MOVE_REASONS.has(r.reason)); };
+    const probe = globalThis.__BOX_HELPERS?.probeTerrainWaypoint ?? globalThis.__MINING_HELPERS?.probeTerrainWaypoint ?? null;
     for (let h = 0; h < hb; h++) {
       td = dist3(cur, gp);
       if (inG(cur)) return out(true);

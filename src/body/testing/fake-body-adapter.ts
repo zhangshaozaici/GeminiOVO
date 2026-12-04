@@ -799,7 +799,7 @@ export class FakeBodyAdapter extends BodyPort {
     const route = hazard ? 'safe' : args.route ?? 'wilderness';
     const spec = route === 'safe'
       ? {
-          mode: 'safe', maxBreak: hazard ? 0 : args.maxBreak ?? 2, maxPlace: hazard ? 0 : args.maxPlace ?? 1,
+          mode: 'safe', maxBreak: hazard ? 0 : args.maxBreak ?? 0, maxPlace: hazard ? 0 : args.maxPlace ?? 0,
           ...(args.allowParkour !== undefined && { allowParkour: args.allowParkour }),
           ...(args.allowLongParkour !== undefined && { allowLongParkour: args.allowLongParkour }),
         }

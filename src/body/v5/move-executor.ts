@@ -47,7 +47,7 @@ export const moveExecutorMethods = {
       const routeMode=hazard ? 'safe' : (args.route ?? 'wilderness');
       const spec=routeMode==='safe'
         ? {
-            mode:'safe',maxBreak:hazard ? 0 : args.maxBreak ?? 2,maxPlace:hazard ? 0 : args.maxPlace ?? 1,
+            mode:'safe',maxBreak:hazard ? 0 : args.maxBreak ?? 0,maxPlace:hazard ? 0 : args.maxPlace ?? 0,
             ...(hazard && { allowOpenDoors:false }),
             ...(!hazard && args.allowParkour!==undefined && { allowParkour:args.allowParkour }),
             ...(!hazard && args.allowLongParkour!==undefined && { allowLongParkour:args.allowLongParkour }),
@@ -223,9 +223,7 @@ export const moveExecutorMethods = {
           getPos: () => (bot.entity?.position ? xyz(bot.entity.position) : null),
           getEpoch: () => this.epoch,
           runLeg: async (legArgs, legCtx) => {
-            const legSpec = routeMode === 'safe'
-              ? { ...spec, maxBreak: Math.min(spec.maxBreak, legArgs.maxBreak ?? spec.maxBreak), maxPlace: Math.min(spec.maxPlace, legArgs.maxPlace ?? spec.maxPlace) }
-              : { ...spec, maxBreak: Math.min(spec.maxBreak, legArgs.maxBreak ?? spec.maxBreak), maxPlace: Math.min(spec.maxPlace, legArgs.maxPlace ?? spec.maxPlace) };
+            const legSpec = { ...spec, maxBreak: Math.min(spec.maxBreak, legArgs.maxBreak ?? spec.maxBreak), maxPlace: Math.min(spec.maxPlace, legArgs.maxPlace ?? spec.maxPlace) };
             const legGoal = wrapLeash(buildGoal(legArgs));
             return this.runNavigation(legGoal, legSpec, deriveOperationContext(op, { timeoutMs: legCtx.timeoutMs }));
           },
