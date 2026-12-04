@@ -184,6 +184,9 @@ function addForgotten(state: any, id: string): void {
   }
 }
 
+const DEFAULT_STALL_THRESHOLD = 3;
+const DEFAULT_STALL_DEFER_MS = 5 * 60_000;
+
 function mergeWorldStates(
   diskState: Record<string, any>,
   memState: Record<string, any>,
@@ -230,7 +233,36 @@ function mergeWorldStates(
     merged.project = structuredClone(memState.project);
   }
 
-  merged.stalls = { ...(diskState.stalls ?? {}), ...(memState.stalls ?? {}) };
+  const mergedStalls: Record<string, any> = {};
+  for (const [k, v] of Object.entries(diskState.stalls ?? {})) {
+    mergedStalls[k] = structuredClone(v);
+  }
+  for (const [k, v] of Object.entries(memState.stalls ?? {}) as Array<[string, any]>) {
+    const prev = mergedStalls[k];
+    if (prev && v && typeof v === 'object') {
+      const mergedCount = (Number(prev.count) || 0) + (Number(v.count) || 0);
+      const mergedUpdatedAt = Math.max(Number(prev.updatedAt) || 0, Number(v.updatedAt) || 0);
+      const mergedStalled = Boolean(prev.stalled || v.stalled || mergedCount >= DEFAULT_STALL_THRESHOLD);
+      let mergedDeferredUntil = Math.max(Number(prev.deferredUntil) || 0, Number(v.deferredUntil) || 0);
+      const memUpdatedAt = Number(v.updatedAt) || 0;
+      if (mergedStalled && (Number(v.count) || 0) > 0 && memUpdatedAt > 0 && mergedDeferredUntil <= memUpdatedAt) {
+        mergedDeferredUntil = memUpdatedAt + DEFAULT_STALL_DEFER_MS;
+      } else if (mergedStalled && mergedDeferredUntil <= 0 && mergedUpdatedAt > 0) {
+        mergedDeferredUntil = mergedUpdatedAt + DEFAULT_STALL_DEFER_MS;
+      }
+      mergedStalls[k] = {
+        ...prev,
+        ...structuredClone(v),
+        count: mergedCount,
+        stalled: mergedStalled,
+        deferredUntil: mergedDeferredUntil,
+        updatedAt: mergedUpdatedAt,
+      };
+    } else {
+      mergedStalls[k] = structuredClone(v);
+    }
+  }
+  merged.stalls = mergedStalls;
   const sKeys = Object.keys(merged.stalls);
   if (sKeys.length > MAX_STALLS) {
     sKeys.sort((a, b) => (merged.stalls[a]?.updatedAt ?? 0) - (merged.stalls[b]?.updatedAt ?? 0));
@@ -834,7 +866,7 @@ export class MemoryStore {
     return w.project ? structuredClone(w.project) : null;
   }
 
-  recordStall({ worldKey = 'local', targetKey, inventorySig = '', worldRevBucket = 0, reason = 'blocked', threshold = 3, deferMs = 5 * 60_000, now = this.#clock() }: { worldKey?: string; targetKey?: any; inventorySig?: string; worldRevBucket?: number; reason?: string; threshold?: number; deferMs?: number; now?: number } = {}): Record<string, any> {
+  recordStall({ worldKey = 'local', targetKey, inventorySig = '', worldRevBucket = 0, reason = 'blocked', threshold = DEFAULT_STALL_THRESHOLD, deferMs = DEFAULT_STALL_DEFER_MS, now = this.#clock() }: { worldKey?: string; targetKey?: any; inventorySig?: string; worldRevBucket?: number; reason?: string; threshold?: number; deferMs?: number; now?: number } = {}): Record<string, any> {
     const w = this._ensureWorldForWrite(worldKey);
     const fp = stallKey(targetKey, inventorySig, worldRevBucket);
     const prev = w.stalls[fp];

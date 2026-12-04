@@ -209,6 +209,7 @@ export async function run(params = {}, ctx = {}) {
     const totalDist = helpers.dist3(snap.pos, dest);
     const maxLegs = Math.max(1, Math.ceil(totalDist / legSpan) + 2);
     let swimEffects = 'confirmed';
+    let stagnantLegs = 0;
     for (let i = 1; i <= maxLegs; i++) {
       const remDist = helpers.dist3(snap.pos, dest);
       if (remDist <= range || (i > 1 && remDist <= Math.max(2, range))) break;
@@ -236,6 +237,8 @@ export async function run(params = {}, ctx = {}) {
       if (proof.isUnknown) return fail({ ...helpers.mutationFailure(stepRes, 'swim_unconfirmed'), edits: editsUsed, snap });
       if (proof.isPartial) swimEffects = 'partial';
       snap = await mc.observe({ what: 'state' });
+      const isOsc = stepRes?.reason === 'oscillation_loop' || stepRes?.diagnosis?.code === 'oscillation_loop';
+      if (isOsc) return fail({ reason: 'oscillation_loop', effects: swimEffects, edits: editsUsed, snap });
       // Mid-swim oxygen pause if air is getting low
       if (!isFinal && ((snap.oxygen != null && snap.oxygen <= 12) || (snap.airSupply != null && snap.airSupply <= 180))) {
         const surf = await mc.move({ surface: true, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 6000 }).catch(() => null);
@@ -250,6 +253,29 @@ export async function run(params = {}, ctx = {}) {
           return fail({ reason: stepRes?.reason ?? 'swim_incomplete', effects: swimEffects, edits: editsUsed, snap });
         }
         break;
+      }
+      const nextDist = helpers.dist3(snap.pos, dest);
+      const madeProgress = nextDist < remDist - 0.5;
+      if (proof.isReflexPause) {
+        await mc.wait({ durationMs: 400 }).catch(() => {});
+        snap = await mc.observe({ what: 'state' });
+        const postWaitProgress = helpers.dist3(snap.pos, dest) < remDist - 0.5;
+        stagnantLegs = (madeProgress || postWaitProgress) ? 0 : stagnantLegs + 1;
+        if (stagnantLegs >= 2) {
+          return fail({ reason: stepRes?.reason ?? 'paused_by_reflex', effects: swimEffects, edits: editsUsed, snap });
+        }
+        continue;
+      }
+      if (!stepRes?.reached && !madeProgress) {
+        if (stepRes?.reason === 'no_path') {
+          return fail({ reason: 'no_path', effects: swimEffects, edits: editsUsed, snap });
+        }
+        stagnantLegs++;
+        if (stagnantLegs >= 2) {
+          return fail({ reason: stepRes?.reason ?? 'swim_stalled', effects: swimEffects, edits: editsUsed, snap });
+        }
+      } else {
+        stagnantLegs = 0;
       }
     }
     return arrived({ mode: 'swim' }, dest, editsUsed, swimEffects);

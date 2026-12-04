@@ -598,17 +598,20 @@ export const digAndPlaceDriverMethods = {
         for (const cellPos of this.coupledDigCells(live,pos)) authorize(cellPos);
         guard();
         return live;
-      }},(live: any)=>wait(dispatchInput(op,()=>{
-        digSent=true;
-        op._mutated=true;
-        if (activeSession?.activeDigKeys && !digKeyActive) {
-          digKeyActive=true;
-          activeSession.activeDigKeys.set(digKey,(activeSession.activeDigKeys.get(digKey) ?? 0)+1);
-        }
-        return bot.dig763
-          ? bot.dig(live,'ignore',vec(hit.normal),{ signal, ...(op.softYieldSignal && { softYieldSignal:op.softYieldSignal }) })
-          : bot.dig(live,'ignore',vec(hit.normal));
-      })),followup);
+      }},(live: any)=>{
+        const run=dispatchInput(op,()=>{
+          digSent=true;
+          op._mutated=true;
+          if (activeSession?.activeDigKeys && !digKeyActive) {
+            digKeyActive=true;
+            activeSession.activeDigKeys.set(digKey,(activeSession.activeDigKeys.get(digKey) ?? 0)+1);
+          }
+          return bot.dig763
+            ? bot.dig(live,'ignore',vec(hit.normal),{ signal, ...(op.softYieldSignal && { softYieldSignal:op.softYieldSignal }) })
+            : bot.dig(live,'ignore',vec(hit.normal));
+        });
+        return bot.dig763 ? (typeof this.track==='function' ? this.track(run) : run) : wait(run);
+      },followup);
       if(!signal.aborted && !op?.isReflex)this.recordForegroundAnchor(this.session,bot,{targetPos:pos,itemNames:this.dropNames(readyTarget.name,bot.heldItem)});
     } catch (err: any) {
       if (!digSent && !op?.isReflex && activeSession?.foregroundAnchors) {

@@ -124,10 +124,12 @@ export async function run(params = {}, ctx = {}) {
     const dropped = [];
     const finish = (reason, effects = 'confirmed') => {
       const freeSlots = helpers.countFreeSlots(snap), remaining = Math.max(0, targetFree - freeSlots);
+      const sealFailed = typeof reason === 'string' && reason.startsWith('seal_failed');
+      const needsEscalate = effects === 'unknown' || remaining > 0 || sealFailed;
       return helpers.buildReceipt({
-        status: effects === 'unknown' || remaining > 0 ? 'escalate' : 'ok',
+        status: needsEscalate ? 'escalate' : 'ok',
         playbook: 'transfer', confirmed: Math.max(0, freeSlots - initialFree), remaining, effects,
-        ...((effects === 'unknown' || remaining > 0) && {
+        ...(needsEscalate && {
           reason: reason ?? 'insufficient_room_freed', decision: ['stash_into_chest', 'move_to_open_space'],
         }),
         checkpoint: { dropped, freeSlots }, stateSummary: helpers.summarizeState(snap),
@@ -149,19 +151,26 @@ export async function run(params = {}, ctx = {}) {
     const NATURAL_ROCK = new Set(['stone', 'deepslate', 'tuff', 'netherrack']);
     const UNSAFE_ADJ = new Set(['water', 'flowing_water', 'lava', 'flowing_lava', 'sand', 'red_sand', 'gravel']);
     const SEAL_BLOCKS = ['cobblestone', 'cobbled_deepslate', 'netherrack', 'dirt'];
+    let tunnelBreakRemaining = Math.max(0, gathering?.maxBreakBudget ?? 0);
+    let tunnelPlaceRemaining = Math.max(0, gathering?.maxPlaceBudget ?? 0);
     const canTunnelSeal = Boolean(
       gathering &&
       gathering.route !== 'safe' &&
-      (gathering.maxBreakBudget ?? 0) >= 2 &&
-      (gathering.maxPlaceBudget ?? 0) >= 1 &&
+      tunnelBreakRemaining >= 2 &&
+      tunnelPlaceRemaining >= 1 &&
       typeof mc.dig === 'function' &&
       typeof mc.equip === 'function' &&
       typeof mc.use === 'function'
     );
     const tryTunnelSealDrop = async (protectedItems) => {
-      if (!canTunnelSeal || !snap?.pos) return null;
-      const sealItem = SEAL_BLOCKS.find((n) => helpers.countItem(snap, n) >= 1);
+      if (!canTunnelSeal || !snap?.pos || tunnelBreakRemaining < 2 || tunnelPlaceRemaining < 1) return null;
+      const sealItem = SEAL_BLOCKS.find((n) => !keep.has(n) && helpers.countItem(snap, n) >= 1);
       if (!sealItem) return null;
+      const sealCnt = helpers.countItem(snap, sealItem);
+      const hasOtherDiscardable = Object.entries(snap.inventory ?? {}).some(
+        ([name, cnt]) => cnt > 0 && name !== sealItem && DISCARDABLE_BULK.has(name) && !keep.has(name),
+      );
+      if (!hasOtherDiscardable && sealCnt <= 1) return null;
       const fp = helpers.floorPos(snap.pos);
       const pocketY = fp.y + 1;
       if (pocketY < -64 || pocketY > 319) return null;
@@ -204,32 +213,57 @@ export async function run(params = {}, ctx = {}) {
         const eq = await mc.equip({ item: sealItem, destination: 'hand' });
         const eqProof = helpers.classifyReceipt(eq);
         if (eqProof.isUnknown || !helpers.confirmedOk(eq)) return eq;
-        return mc.use({ via: 'block', held: sealItem, aim: { pos: outer }, want: { block: sealItem }, autoApproach: false });
+        const placed = await mc.use({ via: 'block', held: sealItem, aim: { pos: outer }, want: { block: sealItem }, autoApproach: false });
+        if (helpers.confirmedOk(placed)) tunnelPlaceRemaining = Math.max(0, tunnelPlaceRemaining - 1);
+        return placed;
       };
       const d1 = await mc.dig({ pos: outer, expectedBlock: bo.block, collect: false, autoApproach: false });
+      if (helpers.confirmedOk(d1)) tunnelBreakRemaining = Math.max(0, tunnelBreakRemaining - 1);
       if (helpers.classifyReceipt(d1).isUnknown || !helpers.confirmedOk(d1)) return d1;
       const d2 = await mc.dig({ pos: inner, expectedBlock: bi.block, collect: false, autoApproach: false });
+      if (helpers.confirmedOk(d2)) tunnelBreakRemaining = Math.max(0, tunnelBreakRemaining - 1);
       if (helpers.classifyReceipt(d2).isUnknown) return d2;
       if (!helpers.confirmedOk(d2)) {
         const sealed = await sealOuter().catch(() => null);
         if (sealed && helpers.classifyReceipt(sealed).isUnknown) return sealed;
+        if (!sealed || !helpers.confirmedOk(sealed)) {
+          return {
+            ...d2,
+            status: 'partial',
+            effects: 'partial',
+            reason: sealed?.reason ? `seal_failed:${sealed.reason}` : 'seal_failed',
+            sealed: false,
+          };
+        }
         return d2;
       }
-      const hasOtherDiscardable = Object.entries(snap.inventory ?? {}).some(
-        ([name, cnt]) => cnt > 0 && name !== sealItem && DISCARDABLE_BULK.has(name) && !keep.has(name),
-      );
-      const dropKeep = hasOtherDiscardable && helpers.countItem(snap, sealItem) <= 64
-        ? [...new Set([...protectedItems, sealItem])]
-        : protectedItems;
-      const dr = await mc.drop({
-        auto: true,
-        stepAway: false,
-        keepItems: dropKeep,
-        avoidHeading: { x: -dx, z: -dz },
-      });
+      const dr = !hasOtherDiscardable && sealCnt <= 64
+        ? await mc.drop({
+            item: sealItem,
+            count: sealCnt - 1,
+            stepAway: false,
+            avoidHeading: { x: -dx, z: -dz },
+          })
+        : await mc.drop({
+            auto: true,
+            stepAway: false,
+            keepItems: hasOtherDiscardable && sealCnt <= 64
+              ? [...new Set([...protectedItems, sealItem])]
+              : protectedItems,
+            avoidHeading: { x: -dx, z: -dz },
+          });
       if (helpers.classifyReceipt(dr).isUnknown) return dr;
       const sealed = await sealOuter().catch(() => null);
       if (sealed && helpers.classifyReceipt(sealed).isUnknown) return sealed;
+      if (!sealed || !helpers.confirmedOk(sealed)) {
+        return {
+          ...dr,
+          status: 'partial',
+          effects: 'partial',
+          reason: sealed?.reason ? `seal_failed:${sealed.reason}` : 'seal_failed',
+          sealed: false,
+        };
+      }
       return dr;
     };
     let reason, effects = 'confirmed';

@@ -738,18 +738,31 @@ export function planDiscardCorridor(terrain: any, pos: any, { avoidHeading, work
 
   if (candidates.length === 0) return null;
 
-  candidates.sort((a, b) =>
-    Number(b.stepAwayPos != null || b.selfClearingThrow) - Number(a.stepAwayPos != null || a.selfClearingThrow) ||
-    Number(b.stepAwayPos != null) - Number(a.stepAwayPos != null) ||
-    b.headingTier - a.headingTier ||
-    Number(b.hasStep2) - Number(a.hasStep2) ||
-    Number(b.selfClearingThrow) - Number(a.selfClearingThrow) ||
-    Number(b.notWater) - Number(a.notWater) ||
-    b.feetClearScore - a.feetClearScore ||
-    a.dot - b.dot ||
-    Number(a.isDiag) - Number(b.isDiag) ||
-    b.oppositeDist - a.oppositeDist
-  );
+  candidates.sort((a, b) => {
+    if (!requireStepAway && heading) {
+      return (
+        b.headingTier - a.headingTier ||
+        Number(b.hasStep2) - Number(a.hasStep2) ||
+        a.dot - b.dot ||
+        Number(a.isDiag) - Number(b.isDiag) ||
+        Number(b.notWater) - Number(a.notWater) ||
+        Number(b.selfClearingThrow) - Number(a.selfClearingThrow) ||
+        b.feetClearScore - a.feetClearScore
+      );
+    }
+    return (
+      Number(b.stepAwayPos != null || b.selfClearingThrow) - Number(a.stepAwayPos != null || a.selfClearingThrow) ||
+      Number(b.stepAwayPos != null) - Number(a.stepAwayPos != null) ||
+      b.headingTier - a.headingTier ||
+      Number(b.hasStep2) - Number(a.hasStep2) ||
+      Number(b.selfClearingThrow) - Number(a.selfClearingThrow) ||
+      Number(b.notWater) - Number(a.notWater) ||
+      b.feetClearScore - a.feetClearScore ||
+      a.dot - b.dot ||
+      Number(a.isDiag) - Number(b.isDiag) ||
+      b.oppositeDist - a.oppositeDist
+    );
+  });
 
   const best = candidates[0];
   const throwDist = best.hasStep2 ? 2 : 1;

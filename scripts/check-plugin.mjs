@@ -85,7 +85,7 @@ export function verifyPluginDir({ dir = DEFAULT_PLUGIN_DIR, installed = false, d
 
   for (const name of API_DOC_FILES) {
     const path = checkExists('skills/play-minecraft/references/'+name);
-    if (path && readFileSync(path,'utf8') !== docs[name])
+    if (path && readFileSync(path,'utf8').replace(/\r\n/g,'\n') !== docs[name])
       errors.push(name+' drifted from src/contracts/. Run npm run gen:api.');
     if (path && name === 'playbooks-index.md' && statSync(path).size > 4096) {
       errors.push(`skills/play-minecraft/references/${name} exceeds 4096 bytes progressive budget.`);

@@ -212,7 +212,7 @@ test('V7-A5 | ESCALATION_MAX_BYTES is 1024 and preserves readiness/deficits; sin
   let revokeReasons = [];
   const core = new DaemonCore({
     body,
-    runner: new ScriptRunner(),
+    runner: new ScriptRunner({ overrideDir: null }),
   });
   core.state = 'ready';
   core.epoch = 1;

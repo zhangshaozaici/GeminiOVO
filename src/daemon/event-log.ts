@@ -85,6 +85,7 @@ export class EventLog {
     const idx=this.rows.findIndex(r=>r.event.type==='query' && r.event.seq===seq);
     if (idx<0) return false;
     const row=this.rows[idx];
+    if (!row.event.local_answer_pending && !row.event.local_acked && !row.event.local_answered) return false;
     row.event.local_acked=false;
     row.event.local_answered=false;
     delete row.event.local_answer_pending;

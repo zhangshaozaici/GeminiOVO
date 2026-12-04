@@ -346,7 +346,7 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       { name: 'allowBridge', type: 'boolean', required: false, default: undefined, description: 'Allow sneak-bridging across air/water/lava gaps (wilderness only).' },
       { name: 'allowPillar', type: 'boolean', required: false, default: undefined, description: 'Allow upward pillaring with scaffold blocks (wilderness only).' },
       { name: 'leash', type: '{ pos: Point, radius: number }', required: false, default: undefined, description: 'Optional anchor leash sphere { pos, radius } constraining movement within radius (0.5..256).' },
-      { name: 'timeoutMs', type: 'number', required: false, default: 30_000, description: 'Navigation timeout in ms (1000..120000).' },
+      { name: 'timeoutMs', type: 'number', required: false, default: undefined, description: 'Optional navigation timeout in ms (1000..120000); omit for distance-based estimate / 30s default.' },
     ],
     returns: '{ status, reached, pos, distance, edits, effects, reason?, diagnosis?, frontier?, retryOn?, selected?, coveredIds? }',
     validate: (opts: any) => {
@@ -362,19 +362,19 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       const safe = route === 'safe';
       const maxBreak = opts.maxBreak ?? (safe ? 0 : 16);
       const maxPlace = opts.maxPlace ?? (safe ? 0 : 16);
-      const timeoutMs = opts.timeoutMs ?? 30_000;
       assertIntRange(distance, 'distance', 1, 32);
       assertNumberRange(range, 'range', 0, 8);
       assertIntRange(maxBreak, 'maxBreak', 0, safe ? 2 : 32);
       assertIntRange(maxPlace, 'maxPlace', 0, safe ? 1 : 32);
-      assertIntRange(timeoutMs, 'timeoutMs', 1000, 120_000);
+      if (opts.timeoutMs !== undefined) assertIntRange(opts.timeoutMs, 'timeoutMs', 1000, 120_000);
       for (const k of ['allowParkour', 'allowLongParkour', 'allowBridge', 'allowPillar']) {
         if (opts[k] !== undefined) assertBoolean(opts[k], k);
       }
       if (safe && (opts.allowBridge === true || opts.allowPillar === true)) {
         bad('Safe routes forbid allowBridge/allowPillar.');
       }
-      const out: Record<string, any> = { route, distance, range, maxBreak, maxPlace, timeoutMs };
+      const out: Record<string, any> = { route, distance, range, maxBreak, maxPlace };
+      if (opts.timeoutMs !== undefined) out.timeoutMs = opts.timeoutMs;
       for (const k of ['allowParkour', 'allowLongParkour', 'allowBridge', 'allowPillar']) {
         if (opts[k] !== undefined) out[k] = opts[k];
       }

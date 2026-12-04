@@ -215,6 +215,7 @@ export const MCP_TOOLS = Object.freeze([
         role: { type: 'string', enum: ['owner', 'friend', 'stranger'] },
         item: { type: 'string' },
         count: { type: 'integer', minimum: 1 },
+        containerKey: { type: 'string' },
         evidence: { type: 'object' },
         world_key: { type: 'string' },
         profile: { type: 'string' },

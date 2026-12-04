@@ -340,15 +340,7 @@ export class MineflayerFallWater {
     const ultrawarm=getUltrawarm();
     const heldSlot=enabled?handSlot(b):null, held=enabled?d.ledger?.item(heldSlot):null;
     const heldName=enabled && this.swapConfirmed() && sameStack(held,b.heldItem)?held?.name:null;
-    let bucketSlot;
-    if(enabled && d.ledger?.slots) {
-      if(heldName==='water_bucket')bucketSlot=heldSlot;
-      else for(const [slot,v] of d.ledger.slots) {
-        if(slot<9 || slot>44 || v.name!=='water_bucket' || v.count!==1 || !sameStack(b.inventory?.slots?.[slot],v))continue;
-        bucketSlot=slot;
-        if(slot>=36)break;
-      }
-    }
+    const bucketSlot=enabled && d.ledger?.slots ? findWaterBucketSlot() : undefined;
     const dim=b.game?.dimension,frame={now,epoch:d.epoch,dimension:dim,ultrawarm,
       position:{x:e.position.x,y:e.position.y,z:e.position.z},velocity:{x:e.velocity.x,y:e.velocity.y,z:e.velocity.z},
       onGround:e.onGround===true,eyeHeight:e.eyeHeight??1.62,health:b.health,

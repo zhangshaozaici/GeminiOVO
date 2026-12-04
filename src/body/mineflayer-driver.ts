@@ -1154,7 +1154,10 @@ class MineflayerDriver extends EventEmitter {
   }
   _releaseActiveHold(session: any,bot: any,activeHold=this._activeHold,hadShield=Boolean(session?.shieldRaised)) {
     if (this._activeHold===activeHold) this._activeHold=null;
-    if (session) session.shieldRaised=false;
+    if (session) {
+      session.shieldRaised=false;
+      session.shieldRaisedAt=null;
+    }
     if ((activeHold?.isBow || (bot?.usingHeldItem && !hadShield && bot?.heldItem?.name==='bow')) && bot) {
       if (!cancelHeldUse(bot,{isBow:true,currentQuickBarSlot:activeHold?.quickBarSlot??bot.quickBarSlot})) return false;
     } else if (activeHold?.release) {
@@ -1190,7 +1193,8 @@ class MineflayerDriver extends EventEmitter {
     }
     session?.fallWater?.interrupt('controls_stopped');
     controller.abort(interrupted());
-    let timer;
+    let timer: any;
+    let timedOut = false;
     try {
       const runStops=async (passActiveHold: any, passHadShield: boolean)=>{
         const stops=[
@@ -1212,12 +1216,16 @@ class MineflayerDriver extends EventEmitter {
       const quiet=(async ()=>{
         const firstResults=await runStops(activeHold,hadShield);
         await Promise.allSettled([...this.pending]);
+        if (timedOut || this.controls!==controller || this.session!==session) return false;
         const finalResults=await runStops(null,false);
         return !firstResults.includes(false) && !finalResults.includes(false) &&
           !bot?.targetDigBlock && !bot?.currentWindow && !this.prepared &&
           !(session?.playerCursor || bot?.inventory?.selectedItem || bot?.currentWindow?.selectedItem);
-      })();
-      return await Promise.race([quiet,new Promise(resolve=>{ timer=setTimeout(()=>resolve(false),1500); })]);
+      })().catch(()=>false);
+      return await Promise.race([quiet,new Promise(resolve=>{
+        timer=setTimeout(()=>{ timedOut=true; resolve(false); },1500);
+        timer?.unref?.();
+      })]);
     } catch { return false; }
     finally {
       clearTimeout(timer);
