@@ -182,9 +182,9 @@ export class NavigationEngine {
     const deadline=new AbortController();
     const signal=ctx.signal?AbortSignal.any([ctx.signal,deadline.signal]):deadline.signal;
     let ex: any=null;
-    const expired=()=>ex?.pendingWrite
+    const expired=()=>deadline.signal.aborted || (ex?.pendingWrite
       ? resolvePendingWriteGraceMs(ex,now(),MOVE_TIMEOUT_CONFIRM_GRACE_MS)<=0
-      : (deadline.signal.aborted || now()>=end);
+      : now()>=end);
     const guard=(deadlineReason='move_timeout')=>{
       if (ctx.signal?.aborted || (ctx.softYieldSignal?.aborted && !ex?.pendingWrite) ||
           epoch!==body.epoch || host.dimension()!==dimension ||
