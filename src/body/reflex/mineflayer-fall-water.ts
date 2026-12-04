@@ -283,6 +283,35 @@ export class MineflayerFallWater {
       }
       return ultrawarmCached;
     };
+    const findWaterBucketSlot=()=>{
+      if (d.ledger?.slots) {
+        const hs=handSlot(b), hi=d.ledger.item(hs);
+        if (this.swapConfirmed() && sameStack(hi,b.heldItem) && hi?.name==='water_bucket' && hi?.count===1) return hs;
+        let found: number | undefined;
+        for (const [slot,v] of d.ledger.slots) {
+          if (slot<9 || slot>44 || v?.name!=='water_bucket' || v?.count!==1) continue;
+          if (b.inventory?.slots && !sameStack(b.inventory.slots[slot],v)) continue;
+          found=slot;
+          if (slot>=36) break;
+        }
+        return found;
+      }
+      const hs=handSlot(b);
+      if (b.heldItem?.name==='water_bucket' && (b.heldItem.count ?? 1)===1) return hs;
+      const invSlots=b.inventory?.slots;
+      if (Array.isArray(invSlots)) {
+        let found: number | undefined;
+        for (let slot=9; slot<=44; slot++) {
+          const item=invSlots[slot];
+          if (item?.name==='water_bucket' && (item.count ?? 1)===1) {
+            found=slot;
+            if (slot>=36) break;
+          }
+        }
+        return found;
+      }
+      return undefined;
+    };
     const halted=Boolean(d.halted || d.stopLatch?.halted);
     if(e.onGround===true || e.isInWater || e.isInLava || e.elytraFlying) {
       this.fallPeakY=e.position.y;
@@ -290,8 +319,9 @@ export class MineflayerFallWater {
     } else {
       if(this.fallPeakY==null || e.position.y>this.fallPeakY) this.fallPeakY=e.position.y;
       const fallDistance=this.fallPeakY!-e.position.y;
-      if(fallDistance>3.0 && e.velocity.y<-0.35 && !halted && !this.lease &&
-          !e.isInWater && !e.isInLava && !this.fallPreempted && getUltrawarm()===false) {
+      if(fallDistance>3.0 && e.velocity.y<-0.35 && enabled!==false && !halted && !this.lease &&
+          !e.isInWater && !e.isInLava && !this.fallPreempted && getUltrawarm()===false &&
+          findWaterBucketSlot()!==undefined) {
         this.fallPreempted=true;
         d.navigationPort?.requestFallWaterPreempt?.({
           epoch: d.epoch ?? 0,

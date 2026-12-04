@@ -7,6 +7,7 @@ export const REVOKE_REASONS = Object.freeze({
   STOPPED: 'stopped',
   STALE: 'stale',
   PHYSICAL_FAILURE: 'physical_failure',
+  TIMEOUT: 'timeout',
 } as const);
 export type RevokeReason = (typeof REVOKE_REASONS)[keyof typeof REVOKE_REASONS];
 const VALID_REVOKE_REASONS = new Set<string>(Object.values(REVOKE_REASONS));
@@ -144,6 +145,9 @@ export class ActionArbiter {
     lease.guard = () => {
       if (lease.epoch !== this.body.epoch) throw new ContractError(E.EPOCH_STALE, 'Connection epoch changed.');
       if ((this.lease !== lease && this.pausedLease !== lease) || lease.signal.aborted) {
+        if (lease.revokeReason === REVOKE_REASONS.TIMEOUT) {
+          throw new ContractError(E.TIMEOUT, 'Body lease timed out.');
+        }
         throw new ContractError(E.INTERRUPTED, 'Body lease revoked.');
       }
     };
@@ -325,7 +329,14 @@ export class ActionArbiter {
             ]);
             clearTimeout(fastTimer);
             fastTimer = undefined;
-            if (settled === true) return true;
+            if (settled === true) {
+              try {
+                const postRel = await Promise.resolve().then(() => this.body.releaseControlKeys({ abortDig: true }));
+                if (postRel !== false) return true;
+              } catch {
+                // Fall through to full stopControls()
+              }
+            }
           }
           const [clean] = await Promise.all([
             Promise.resolve().then(() => this.body.stopControls()),
@@ -418,7 +429,10 @@ export class ActionArbiter {
     if (lease.writeController && !lease.writeController._revokeReason) {
       lease.writeController._revokeReason = resolvedReason;
     }
-    lease.controller.abort();
+    const abortReasonErr = resolvedReason === REVOKE_REASONS.TIMEOUT
+      ? new ContractError(E.TIMEOUT, 'Body lease timed out.')
+      : undefined;
+    lease.controller.abort(abortReasonErr);
     const pending = lease.write;
     if (isPaused && preserveOverlay) {
       if (this.pausedLease === lease) this.pausedLease = null;
@@ -452,7 +466,7 @@ export class ActionArbiter {
     if (overlay) {
       overlay.revoked = true;
       overlay.revokeReason = resolvedReason;
-      overlay.controller.abort();
+      overlay.controller.abort(abortReasonErr);
     }
     const overlayPending = overlay?.write;
     const priorRevoking = this.revoking;

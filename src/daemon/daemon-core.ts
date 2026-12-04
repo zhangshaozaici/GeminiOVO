@@ -594,6 +594,9 @@ export class DaemonCore {
         }
         return true;
       },
+      onRelease:()=>{
+        this._resumePausedLeaseIfIdle();
+      },
     });
     this._bindBodyAutonomy(this.body);
     body.on('chat',this.onChat);

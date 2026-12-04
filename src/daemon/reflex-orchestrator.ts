@@ -290,6 +290,17 @@ export const reflexOrchestratorMethods = {
       this._queuedReflex={ intent,payload };
     }
   },
+  _resumePausedLeaseIfIdle(this: any) {
+    if (
+      this.arbiter.pausedLease &&
+      !this._reflexTransition &&
+      !this._queuedReflex &&
+      !this.arbiter.lease &&
+      !this.arbiter.revoking
+    ) {
+      this.arbiter.resume(this.arbiter.pausedLease);
+    }
+  },
   // Trusted adapter intents contain capability IDs and JSON, never arbitrary callbacks.
   async runReflex(this: any, payload: any = {}) {
     let intent=this._parseReflexProposal(payload);
@@ -444,22 +455,44 @@ export const reflexOrchestratorMethods = {
       this.handoverSince=null; // Not an uninterrupted wait for the driver.
     } finally {
       const queuedAfter=!own ? this._queuedReflex : null;
-      if (!own || (this._queuedReflex && this._queuedReflex.intent.tier>=own.tier)) {
+      const preemptWithHigher=own && !own.nonPreemptible && this._queuedReflex && this._queuedReflex.intent.tier<own.tier
+        ? this._queuedReflex
+        : null;
+      if (!own || preemptWithHigher || (this._queuedReflex && this._queuedReflex.intent.tier>=own.tier)) {
         this._queuedReflex=null;
       }
       if (this._reflexTransition===transition) this._reflexTransition=null;
-      if (queuedAfter && !this.arbiter.lease && !this.arbiter.dirty && this.state===C.READY) {
+      if (preemptWithHigher && !this.arbiter.dirty && this.state===C.READY) {
+        void this.runReflex(preemptWithHigher.payload).catch((err: any)=>{
+          if (preemptWithHigher.payload?.epoch===this.epoch) this.events.append('reflex',{ error:normalizeError(err) });
+        });
+      } else if (queuedAfter && !this.arbiter.lease && !this.arbiter.dirty && this.state===C.READY) {
         void this.runReflex(queuedAfter.payload).catch((err: any)=>{
           if (queuedAfter.payload?.epoch===this.epoch) this.events.append('reflex',{ error:normalizeError(err) });
         });
-      } else if (!own && this.arbiter.pausedLease && !this.arbiter.lease && !this.arbiter.revoking) {
-        this.arbiter.resume(this.arbiter.pausedLease);
+      }
+      if (!own) {
+        this._resumePausedLeaseIfIdle();
       }
       this._wakeAdmissionWaiters();
     }
     own.priority=intent.tier<=AUTONOMY_TIERS.THREAT_RESPONSE ? 'survival'
       : intent.tier<AUTONOMY_TIERS.COGNITIVE_TASK ? 'autonomy' : 'idle';
     const startedAt=Date.now();
+    const isReflexEat=intent.tier===AUTONOMY_TIERS.BODY_MAINTENANCE && (
+      intent.ruleId==='reflex_eat' ||
+      (intent.id==='mc.use' && intent.args?.via==='held' && intent.args?.gesture==='hold' && intent.args?.held!=='shield')
+    );
+    if (isReflexEat) {
+      for (const stack of this._autonomyStacks()) {
+        stack.beginActiveEat?.({
+          startedAt,
+          holdMs:intent.args?.holdMs ?? 2100,
+          epoch:intent.epoch,
+          stopGeneration:intent.stopGeneration,
+        });
+      }
+    }
     let resolveSettled;
     const settled=new Promise(resolve=>{ resolveSettled=resolve; });
     const entry={ lease:own, settled, silent:intent.silent };
@@ -534,7 +567,7 @@ export const reflexOrchestratorMethods = {
     const hardWatchdog=hardCapMs!=null
       ? setTimeout(()=>{
           if (!own.signal.aborted) {
-            this.arbiter.revoke(own,{ reason:(REVOKE_REASONS as Record<string, string | undefined>).TIMEOUT }).catch(()=>{});
+            this.arbiter.revoke(own,{ reason:REVOKE_REASONS.TIMEOUT }).catch(()=>{});
           }
         },hardCapMs)
       : null;
@@ -623,21 +656,26 @@ export const reflexOrchestratorMethods = {
       else {await this.arbiter.revoke(own,revokeOpts);throw err;}
     } finally {
       if (hardWatchdog) clearTimeout(hardWatchdog);
+      if (isReflexEat) {
+        for (const stack of this._autonomyStacks()) {
+          stack.clearActiveEat?.();
+        }
+      }
       if (reflexCombatTrack && this._combatTrack===reflexCombatTrack) this._combatTrack=null;
       this.arbiter.release(own);
       if (this._activeReflex===entry) this._activeReflex=null;
       resolveSettled!();
       this._wakeAdmissionWaiters();
-      if (
-        this.arbiter.pausedLease &&
-        !this._reflexTransition &&
-        !this._queuedReflex &&
-        !this.arbiter.lease &&
-        !this.arbiter.revoking &&
-        !this.arbiter.dirty
-      ) {
-        this.arbiter.resume(this.arbiter.pausedLease);
+      const remainingQueued=(!this._reflexTransition && !this.arbiter.lease && !this.arbiter.revoking && !this.arbiter.dirty && this.state===C.READY)
+        ? this._queuedReflex
+        : null;
+      if (remainingQueued) {
+        this._queuedReflex=null;
+        void this.runReflex(remainingQueued.payload).catch((err: any)=>{
+          if (remainingQueued.payload?.epoch===this.epoch) this.events.append('reflex',{ error:normalizeError(err) });
+        });
       }
+      this._resumePausedLeaseIfIdle();
       if (remark && this.epoch===intent.epoch) this.ownerChat.handlePostCombat(remark);
       if (intent.id==='mc.move' && this.epoch===intent.epoch && this.state===C.READY) {
         try { this.ownerChat.observeCurrentBiome(); } catch {}

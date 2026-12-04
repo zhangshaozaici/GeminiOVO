@@ -59,13 +59,16 @@ export class BodyPort extends EventEmitter {
     this.fallWaterReflex = fallWaterReflex === true;
   }
   // Local host only. Share the actual BodySlot, never a second "idle" lock.
-  bindFallWaterArbiter(arbiter: any, stopLatch: any, { onPreempt = null }: Record<string, any> = {}) {
+  bindFallWaterArbiter(arbiter: any, stopLatch: any, { onPreempt = null, onRelease = null }: Record<string, any> = {}) {
     if (arbiter?.body !== this || typeof stopLatch?.halted !== 'boolean')
       throw new ContractError(E.BAD_ARGUMENT, 'Fall-water requires this body’s arbiter and host stop latch.');
     if (onPreempt !== undefined && onPreempt !== null && typeof onPreempt !== 'function') {
       throw new ContractError(E.BAD_ARGUMENT, 'Fall-water onPreempt must be a function when provided.');
     }
-    this.fallWaterAuthority = { arbiter, stopLatch, onPreempt: onPreempt ?? null };
+    if (onRelease !== undefined && onRelease !== null && typeof onRelease !== 'function') {
+      throw new ContractError(E.BAD_ARGUMENT, 'Fall-water onRelease must be a function when provided.');
+    }
+    this.fallWaterAuthority = { arbiter, stopLatch, onPreempt: onPreempt ?? null, onRelease: onRelease ?? null };
   }
   requestFallWaterPreempt(context: Record<string, any> = {}) {
     const authority = this.fallWaterAuthority;
@@ -115,7 +118,8 @@ export class BodyPort extends EventEmitter {
       this.fallWaterReflex && !hasUncertainBasin() &&
       this.epoch === epoch && !stopLatch.halted && this.stopGeneration === stopGeneration &&
       stopLatch.stopGeneration === stopGeneration && !arbiter.dirty;
-    if (!allowed() || arbiter.lease || arbiter.revoking) return null;
+    if (!allowed() || arbiter.lease || arbiter.revoking ||
+        (arbiter.pausedLease && !arbiter.canPreempt?.(AUTONOMY_TIERS.VITAL_ESCAPE))) return null;
     const lease = arbiter.acquire('fall-water', epoch, AUTONOMY_TIERS.VITAL_ESCAPE,
       { nonPreemptible: true, action: 'fall-water' });
     let released = false;
@@ -133,6 +137,11 @@ export class BodyPort extends EventEmitter {
         if (report) {
           this.lastFallWaterReport = report;
           this.emit('fallWater', report);
+        }
+        if (typeof authority.onRelease === 'function') {
+          authority.onRelease(report);
+        } else if (arbiter.pausedLease && !arbiter.lease && !arbiter.revoking) {
+          arbiter.resume(arbiter.pausedLease);
         }
       },
     };
