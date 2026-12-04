@@ -666,11 +666,18 @@ test('FT-6: DaemonCore.disconnect clears dirty, MissionSupervisor exits pause on
     getPolicy: () => ({}),
   });
   const neverResumes = new Promise(() => {});
+  // missionTimer is intentionally .unref()'d; keep event loop alive in isolated Node 22 test workers until wallMs expires.
+  const keepAlive = setTimeout(() => {}, 2000);
   const tStart = Date.now();
-  const msRes = await sup.start(
-    { playbook: 'gather', params: { item: 'coal', net_gain: 1 } },
-    { dispatch: async () => ({}), waitForResume: () => neverResumes },
-  ).done;
+  let msRes;
+  try {
+    msRes = await sup.start(
+      { playbook: 'gather', params: { item: 'coal', net_gain: 1 } },
+      { dispatch: async () => ({}), waitForResume: () => neverResumes },
+    ).done;
+  } finally {
+    clearTimeout(keepAlive);
+  }
   assert.equal(msRes.state, 'error');
   assert.equal(msRes.error?.code, E.TIMEOUT);
   assert.ok(Date.now() - tStart < 1000, 'MissionSupervisor pause loop did not exit promptly on timeout');
