@@ -17,18 +17,18 @@ GeminiOVO 让 **Antigravity 桌面端** 直接扮演 **Minecraft Java 1.20.1** �
 ## 实测证据与验证状态
 
 <p align="center">
-  <img src="./assets/readme/proof-board.svg" width="100%" alt="GeminiOVO 真实 MC 1.20.1 局域网实测数据（12670 单局 1h46m 挖齐 64 粗铁、66 粗金、64 钻石）与 v0.7.1 严格 TypeScript 门禁及同机微基准对比（无解埋藏场景 A* 节点展开提升 51.8%，切片 P50 3.18ms / P95 3.83ms）">
+  <img src="./assets/readme/proof-board.svg" width="100%" alt="GeminiOVO 真实 MC 1.20.1 局域网实测数据（12670 单局 1h46m 挖齐 64 粗铁、66 粗金、64 钻石）与 v0.7.1 严格 TypeScript 门禁（169 模块 / 723 边零环、192 单测、117 集成）及同机微基准对比（荒野 24m 寻路 P50 4.9ms、热重规划 4.8ms、无解埋藏展开吞吐较 v0.6.2 提升超 2 倍）">
 </p>
 
 | 验证层级 | 命令 | 当前结果（`v0.7.1` 预发布） |
 | :--- | :--- | :--- |
-| 静态门禁（9 项合一） | `npm run verify:static` | 通过（严格 TS + Playbook `checkJs`、169 模块 / 720 边零环、7 份文档同步、插件校验、`any` 棘轮、测试规范） |
-| L1 领域单元测试 | `npm run test:unit` | **170 / 170** 通过（15 个业务域文件，约 7.6s；支持 `--coverage` 过滤统计） |
-| L2 集成与 763 协议仿真 | `npm run test:integration` | **117 / 117** 通过（4 套件：跨进程重载重附着、真实物理导航、挖矿/熔炉/耐久闭环、战斗与发包抖动） |
-| L3 端到端生存与性能基准 | `npm run test:e2e` | **9 / 9** 生存目标达成 + **6 / 6** 微基准对比 `v0.6.2` 基线全通过 |
-| 完整 CI 门禁 | `npm run ci` | 通过（`verify:static --ci-installed` + L1 覆盖率 + L2 并发全绿；已配 GitHub Actions `ci.yml` / `nightly.yml`） |
+| 静态门禁（9 项合一） | `npm run verify:static` | 通过（严格 TS + Playbook `checkJs`、169 模块 / 723 边零环、7 份文档同步、插件校验、`any` 棘轮 `6996/7589`、测试规范） |
+| L1 领域单元测试 | `npm run test:unit` | **192 / 192** 通过（18 个业务域文件，含寻路 4 波/同步跑酷/容错/可观测闭环回归；支持 `--coverage`） |
+| L2 集成与 763 协议仿真 | `npm run test:integration` | **117 / 117** 通过（4 套件：跨进程重载重附着、真实物理导航与跑酷、挖矿/熔炉/耐久闭环、战斗与发包抖动） |
+| L3 端到端生存与性能基准 | `npm run test:e2e` | **9 / 9** 生存目标达成 + **6 / 6** 微基准对比 `v0.6.2` 基线全通过（热重规划 P50 4.8ms，不可达 20.8k–24.9k nodes/s） |
+| 完整 CI 门禁 | `npm run ci` | 本机与远端三矩阵全绿（`verify:static --ci-installed` + L1 覆盖率 + L2 并发；GitHub Actions `ci.yml` / `nightly.yml`） |
 
-> **版本与验证范围说明**：本项目在真服长期实测流畅且无明显缺陷前统一采用 `0.x` 预发布版本号（正式稳定版再切入 `1.x`）。历史已完成 7 轮 MC 1.20.1 原版局域网真服实测（留存 5 份原始 JSON 与 `7556` / `9142` / `12670` 问题单）。`v0.7.0` 已落地 `12670` 全部 28 项缺陷修复，`v0.7.1` 在其基础上完成全仓独立审查治理（24 项阻塞与核心修复、Mixin 强类型化、四大热点拆解与词表单源收口）并跑通上述本机门禁与离线仿真；**`v0.7.1` 的 MC 1.20.1 局域网真服实机复测待执行**，离线数据不替代真服实测。
+> **版本与验证范围说明**：本项目在真服长期实测流畅且无明显缺陷前统一采用 `0.x` 预发布版本号（正式稳定版再切入 `1.x`）。历史已完成 7 轮 MC 1.20.1 原版局域网真服实测（留存 5 份原始 JSON 与 `7556` / `9142` / `12670` 对照数据）。`v0.7.0` 已落地 `12670` 全部 28 项缺陷修复，`v0.7.1` 在其基础上完成全仓审查解耦、三层测试/日志/CI 重构及寻路 4 波/同步跑酷/容错/运行期优化并跑通上述本机与远端门禁；**`v0.7.1` 的 MC 1.20.1 局域网真服实机复测待执行**，离线数据不替代真服实测。
 
 <details>
 <summary>展开查看历代真服局域网实测横向对比（v0.5 → v0.7.1）</summary>
@@ -42,7 +42,7 @@ GeminiOVO 让 **Antigravity 桌面端** 直接扮演 **Minecraft Java 1.20.1** �
 | `v0.6.0` (`7556`) | 真服局域网 | 31m15s / 87 作业 | 93.4% | 33.0%（294 次） | 均摊 Token 降至 **533.3**、85.1% 首窗完成 |
 | `v0.6.1` (`9142`) | 真服局域网 | 33m18s / 46 作业 | 60.0% | 70.9%（172 次） | 0 内联 JS + FIFO 排队生效；暴露溺水占锁 |
 | `v0.6.2` (`12670`) | 真服局域网 | 1h46m / 78 作业 | 65.9% | 68.8%（`search_ms` 1.84s） | 挖齐 64 铁/66 金/64 钻并熔炼；暴露 28 项缺陷催生 `v0.7.0` |
-| `v0.7.1`（当前预发布） | 本地 763 集成与 E2E | 9/9 目标（170 单测 + 117 集成） | 100% 离线 | 6/6 微基准 PASS | 严格 TS + 28 项缺陷根治 + 全仓审查解耦 + 三层测试/日志/CI 重构，待真服复测 |
+| `v0.7.1`（当前预发布） | 本地与远端 CI / E2E | 9/9 目标（192 单测 + 117 集成） | 100% 离线 | 6/6 微基准 PASS（热重规划 4.8ms） | 严格 TS + 28 项缺陷根治 + 寻路 4 波与同步跑酷 + 容错与可观测重构，待真服复测 |
 
 完整档案与原始 JSON 复现方式见 [21. 报告：测试矩阵与历代真服对比](<docs/21. 报告：测试矩阵与历代真服对比.md>)。
 
@@ -61,7 +61,7 @@ GeminiOVO 让 **Antigravity 桌面端** 直接扮演 **Minecraft Java 1.20.1** �
 ## 系统架构与接口
 
 <p align="center">
-  <img src="./assets/readme/architecture-flow.svg" width="100%" alt="GeminiOVO 进程拓扑图与严格 TypeScript 六层单向依赖图：contracts <- policy <- body & runner <- daemon <- bridge，共 168 模块 716 条边零环">
+  <img src="./assets/readme/architecture-flow.svg" width="100%" alt="GeminiOVO 进程拓扑图与严格 TypeScript 六层单向依赖图：contracts <- policy <- body & runner <- daemon <- bridge，共 169 模块 723 条边零环">
 </p>
 
 `src/` 由 [`scripts/verify-static.mjs`](scripts/verify-static.mjs) 静态守卫无环单向依赖与零外部 LLM/TTS，同时内置 Playbook `checkJs`、显式 `any` 棘轮、测试目录规范与跨模块防回归守卫（`src/body/` 禁 `{ ...op }` 浅拷贝、Playbook 合法 `mc.*` 原语调用、单源方块与生存词表、Playbook 契约参数同步与 `sustain <= 115,000 B` 预载体积门禁）。
@@ -136,13 +136,13 @@ GeminiOVO/
 ├── README.md                    # 项目主页与快速上手（本文件）
 ├── AGENTS.md                    # 研发治理规范、路由表与测试门禁
 ├── assets/readme/               # README 专属纯 SVG 视觉资产
-├── docs/                        # 00~99 平铺项目文档与 assets/records/ 实测 JSON
+├── docs/                        # 7 篇现行单源文档与 assets/records/ 实测 JSON
 ├── dist/                        # TypeScript 编译产物与同步的 Playbook/Helper
 ├── plugin/                      # Antigravity 插件源码（rules、SKILL、自动生成参考）
 ├── scripts/                     # 静态门禁、三层测试运行器、因果日志排查、契约生成与指标报告
 ├── src/                         # 严格 TS 六层源码（contracts / policy / body / runner / daemon / bridge）
 ├── .github/workflows/           # GitHub Actions 流水线（ci.yml 双平台主干质检 / nightly.yml 夜间基准）
-└── test/                        # 标准三层测试（unit 15 / integration 4+2夹具 / e2e 2）
+└── test/                        # 标准三层测试（unit 18 / integration 4+2夹具 / e2e 2）
 ```
 
 </details>

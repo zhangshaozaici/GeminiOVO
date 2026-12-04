@@ -10,8 +10,8 @@ GeminiOVO 是面向 **Antigravity 桌面端** 的本地 Minecraft Java 1.20.1 �
 
 | 任务类型 | 先读文档 | 覆盖内容 |
 | :--- | :--- | :--- |
-| 项目文档总入口与阅读协议 | [00. 顶层：项目文档索引与阅读协议](<docs/00. 顶层：项目文档索引与阅读协议.md>) | `docs/` 00~99 平铺地图、三域分工、01 背景、02 边界与 90 全局复盘 |
-| `v0.7.1` 架构、目录分工与内核机制 | [11. 架构：系统拓扑与内核机制](<docs/11. 架构：系统拓扑与内核机制.md>) | 进程拓扑、严格 TS 六层 169 模块依赖、飞行记录仪、分段导航与自主决策分工 |
+| 项目文档总入口与阅读协议 | [00. 顶层：项目文档索引与阅读协议](<docs/00. 顶层：项目文档索引与阅读协议.md>) | 7 篇现行单源文档地图、三域分工、01 背景、02 边界与 90 全局复盘 |
+| `v0.7.1` 架构、目录分工与内核机制 | [11. 架构：系统拓扑与内核机制](<docs/11. 架构：系统拓扑与内核机制.md>) | 进程拓扑、严格 TS 六层 169 模块依赖、寻路/同步跑酷、容错、飞行记录仪与记忆机制 |
 | 8 大生存 Playbook 索引 | [plugin/skills/play-minecraft/references/playbooks-index.md](plugin/skills/play-minecraft/references/playbooks-index.md) | 自动生成索引（400 写 / 1600 读配额、`boat`/`swim` 与 `~/.gemini-ovo/playbooks/` 热修） |
 | Bridge / Daemon / Runner / 契约 | [12. Spec：MCP 工具与脚本契约](<docs/12. Spec：MCP 工具与脚本契约.md>) | 8 MCP 工具（含 `memory`）、FIFO 排队、`pipeline.append`/`revise`、回合态与 21 错误码（含 `OBJECTIVE_BLOCKED`） |
 | 13 个 `mc.*` 原语签名索引 | [plugin/skills/play-minecraft/references/api-index.md](plugin/skills/play-minecraft/references/api-index.md) | 自动生成单页精简索引（`<= 12 KB`，含 `itemRef`、通用窗口与 `prep` 连招签名） |
@@ -28,7 +28,7 @@ GeminiOVO 是面向 **Antigravity 桌面端** 的本地 Minecraft Java 1.20.1 �
 
 ## 当前状态与常用入口
 
-`v0.7.1`（预发布版；未通过长期真服流畅验收前统一使用 `0.x` 版本号，稳定后再切 `1.x` 正式版）保持 **13 原语、8 MCP 工具、8 个通用 Playbook**，全仓严格 TypeScript（`allowJs: false`、`strict: true`、`strictNullChecks: true`，14 个零导入 Playbook/Helper 开启 `checkJs: true` 并原样同步到 `dist/runner/playbooks/`），现有 **169 个模块、720 条内部依赖边、零环**。在 `v0.7.0`（12670 全量 28 项缺陷修复）与 `v0.7.1` 全仓审查解耦基础上，已完成测试体系与可观测重构（[37. 方案](<docs/37. 方案：测试体系重构、旧测清理、CI 流水线与可观测日志执行规格.md>)）：统一 9 项静态门禁（`verify:static`）、新增 `FlightRecorder` 因果日志与 `npm run logs`、清理旧测试并收拢为标准三层（`unit` 15 文件 / 170 用例、`integration` 4 套件 / 117 用例、`e2e` 9/9 生存目标 + 6 项基线微基准），并配置 GitHub Actions `ci.yml` 与 `nightly.yml`。本机门禁全部通过（`npm run ci` 与 `npm run test:e2e`），**`v0.7.1` MC 1.20.1 局域网真服复测待执行**。
+`v0.7.1`（预发布版；未通过长期真服流畅验收前统一使用 `0.x` 版本号，稳定后再切 `1.x` 正式版）保持 **13 原语、8 MCP 工具、8 个通用 Playbook**，全仓严格 TypeScript（`allowJs: false`、`strict: true`、`strictNullChecks: true`，14 个零导入 Playbook/Helper 开启 `checkJs: true` 并原样同步到 `dist/runner/playbooks/`），现有 **169 个模块、723 条内部依赖边、零环**（显式 `any` 棘轮 `6996 / 7589`）。在 `v0.7.0`（12670 全量 28 项缺陷修复）与 `v0.7.1` 全仓审查解耦基础上，已完成测试/可观测/CI 重构与寻路 4 波、同步跑酷、容错止血及运行期优化（详录见 [11. 架构](<docs/11. 架构：系统拓扑与内核机制.md>) 与 [21. 报告](<docs/21. 报告：测试矩阵与历代真服对比.md>)）：统一 9 项静态门禁（`verify:static`）、`FlightRecorder` 因果日志与 `npm run logs`、标准三层测试（`unit` 18 文件 / 192 用例、`integration` 4 套件 / 117 用例、`e2e` 9/9 生存目标 + 6 项基线微基准）及 GitHub Actions `ci.yml`/`nightly.yml`。本机与远端三矩阵 CI 门禁全部通过（`npm run ci` 与 `npm run test:e2e`），**`v0.7.1` MC 1.20.1 局域网真服复测待执行**。
 
 - 构建与校验：`npm run typecheck`、`npm run build`、`npm run install:plugin`（全局加 `-- --global`）、`npm run gen:api`、`npm run verify:static`
 - 服务与诊断：`npm run daemon`、`npm run bridge`、`npm run logs`（`--tail` / `--errors` / `--job` / `--export-incident`）、`npm run metrics`、`npm run metrics -- -c <baseline.json>`
