@@ -130,7 +130,7 @@ Navigate to a point, reach band, work face or journey goal, or retreat. Safe all
 - `allowBridge` (`boolean`, optional, default=undefined): Allow sneak-bridging across air/water/lava gaps (wilderness only).
 - `allowPillar` (`boolean`, optional, default=undefined): Allow upward pillaring with scaffold blocks (wilderness only).
 - `leash` (`{ pos: Point, radius: number }`, optional, default=undefined): Optional anchor leash sphere { pos, radius } constraining movement within radius (0.5..256).
-- `timeoutMs` (`number`, optional, default=30000): Navigation timeout in ms (1000..120000).
+- `timeoutMs` (`number`, optional, default=undefined): Optional navigation timeout in ms (1000..120000); omit for distance-based estimate / 30s default.
 - Returns: `{ status, reached, pos, distance, edits, effects, reason?, diagnosis?, frontier?, retryOn?, selected?, coveredIds? }`
 
 ### `mc.equip` (write)

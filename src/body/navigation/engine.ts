@@ -610,6 +610,9 @@ export class NavigationEngine {
         : undefined;
       for (let round=0;round<64;round++) {
         guard();
+        if (edits.broken + edits.placed + edits.opened > 0 || ex.changeSeq > 0) {
+          goal.invalidatePreScreen?.();
+        }
         const hazard=ex.motion.hazard();
         if (hazard && (flatArea || probe || !await ex.motion.escape(hazard))) return result(false,'hazard');
         if (flatArea && !flatArea(ex.pose())) return result(false,'no_stance');

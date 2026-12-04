@@ -138,7 +138,10 @@ export function preScreenWorkStances(targets: any, mode: any, terrain: any, opts
   if (!Array.isArray(targets) || !targets.length || !terrain || typeof terrain.at !== 'function') {
     return new Map();
   }
-  const reach = Math.ceil(opts.reach ?? (mode === 'dig' ? 4.5 : 4));
+  const maxReach = opts.reach ?? (mode === 'dig' ? 4.5 : 4);
+  const reach = Math.ceil(maxReach);
+  const dyMin = Math.floor(-maxReach - 1.62);
+  const dyMax = Math.ceil(maxReach - 0.62);
   const map = new Map();
   const seen = new Set();
   for (const ref of targets) {
@@ -147,7 +150,7 @@ export function preScreenWorkStances(targets: any, mode: any, terrain: any, opts
     for (let dx = -reach; dx <= reach; dx++) {
       for (let dz = -reach; dz <= reach; dz++) {
         if (dx * dx + dz * dz > reach * reach + 1) continue;
-        for (let dy = -3; dy <= 2; dy++) {
+        for (let dy = dyMin; dy <= dyMax; dy++) {
           const sx = rx + dx, sy = ry + dy, sz = rz + dz;
           const k = `${sx},${sy},${sz}`;
           if (seen.has(k)) continue;
@@ -184,14 +187,17 @@ function reachFace(targets: any,mode: any,terrain: any,opts: Record<string, any>
     }
     return true;
   };
-  const preScreened = opts.preScreened instanceof Map
+  let preScreened = opts.preScreened instanceof Map
     ? opts.preScreened
     : targets.length > 1 && mode === 'dig' && opts.preScreen !== false && terrain && typeof terrain.surfaceAt === 'function'
       ? preScreenWorkStances(targets, mode, terrain, opts)
       : null;
+  const preScreenRev = terrain?.worldQuery?.sectionRev ?? null;
+  const invalidatePreScreen = () => { preScreened = null; };
   function* matchSteps(p: any,t=terrain) {
     if (!possible(p,t)) return;
-    if (preScreened && preScreened.size > 0 && !t?._hasEdits && t.surfaceAt(p) === p.y && !t.at(p).isWater && !preScreened.has(key(p))) {
+    const revChanged = preScreenRev != null && t?.worldQuery?.sectionRev != null && t.worldQuery.sectionRev !== preScreenRev;
+    if (preScreened && preScreened.size > 0 && !revChanged && !t?._hasEdits && t.surfaceAt(p) === p.y && !t.at(p).isWater && !preScreened.has(key(p))) {
       return;
     }
     const g=new WorldGeometry(t);
@@ -310,9 +316,9 @@ function reachFace(targets: any,mode: any,terrain: any,opts: Record<string, any>
     ...(opts.selection && {selection:opts.selection}),
     faceAnchors,anchors,wantHigherFor,wantLowerFor,upperBound:(t: any)=>faceCeiling(faceAnchors(t)),
     isEnd:(p: any)=>coverage(p)>0, atPose:(entity: any,p: any)=>liveIds(entity,p).length>0, matches,
-    editExcluded, ...(opts.forbidsEdit && {forbidsEdit:opts.forbidsEdit}),
+    editExcluded, invalidatePreScreen, ...(opts.forbidsEdit && {forbidsEdit:opts.forbidsEdit}),
     heuristic:lowerBound,lowerBound,
-    snapshot:()=>reachFace(targets,mode,terrain,opts)},opts.leash);
+    snapshot:()=>reachFace(targets,mode,terrain,preScreened ? opts : { ...opts, preScreen:false, preScreened:null })},opts.leash);
 }
 
 // "Near" names an interaction cell; exact "to" continues to name feet.
@@ -706,6 +712,7 @@ function compileSet(value: any,terrain: any) {
       wantHigherFor:(from: any,view=terrain)=>list.some(({goal:g}: any)=>g.wantHigherFor?.(from,view)),
       wantLowerFor:(from: any,view=terrain)=>list.some(({goal:g}: any)=>g.wantLowerFor?.(from,view)),
       editExcluded:(p: any)=>list.some(({goal:g}: any)=>g.editExcluded?.(p)),
+      invalidatePreScreen:()=>{ for (const {goal:g} of list) g.invalidatePreScreen?.(); },
       directTargets:()=>list.map(({goal:g}: any)=>g.directTarget?.()).filter(Boolean),
       valid:()=>list.some(({goal:g}: any)=>!g.valid || g.valid()),
       point:list.length===1?list[0].goal.point:undefined,radius:list.length===1?list[0].goal.radius:undefined,

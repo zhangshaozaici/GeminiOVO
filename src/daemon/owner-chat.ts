@@ -1353,7 +1353,7 @@ export class OwnerChatController {
         }
       }
       const prevCounts = this._containerTotals.get(resolvedKey) ?? null;
-      this._containerTotals.set(resolvedKey, nextCounts);
+      this._rememberContainerTotals(resolvedKey, nextCounts);
       if (!prevCounts) return [];
       for (const [name, cnt] of nextCounts.entries()) {
         const diff = cnt - (prevCounts.get(name) ?? 0);
@@ -1372,8 +1372,8 @@ export class OwnerChatController {
       const hasDesignatedKey = typeof c.containerKey === 'string' && c.containerKey.trim().length > 0;
       if (!hasDesignatedPos && !hasDesignatedKey) continue;
       let targetMatches = false;
-      if (hasDesignatedKey && c.containerKey.trim() === resolvedKey) {
-        targetMatches = true;
+      if (hasDesignatedKey) {
+        targetMatches = c.containerKey.trim() === resolvedKey;
       } else if (hasDesignatedPos && resolvedPos) {
         const samePos =
           Math.floor(Number(c.targetPos.x)) === resolvedPos.x &&
@@ -1434,8 +1434,18 @@ export class OwnerChatController {
         nextCounts.set(it.name, (nextCounts.get(it.name) ?? 0) + it.count);
       }
     }
-    this._containerTotals.set(containerKey, nextCounts);
+    this._rememberContainerTotals(containerKey, nextCounts);
     return [];
+  }
+
+  _rememberContainerTotals(containerKey: string, counts: Map<string, number>): void {
+    if (this._containerTotals.has(containerKey)) this._containerTotals.delete(containerKey);
+    this._containerTotals.set(containerKey, counts);
+    while (this._containerTotals.size > 128) {
+      const oldest = this._containerTotals.keys().next().value;
+      if (oldest === undefined) break;
+      this._containerTotals.delete(oldest);
+    }
   }
 
   _matchPickups(now: number): void {
@@ -1490,6 +1500,7 @@ export class OwnerChatController {
   resetFacts() {
     this._seen=new Set(); this._ownerPresence=new Map();
     this._drops=new Map(); this._pickups=new Map();
+    this._containerTotals.clear();
     this._weather=null; this._biome=null; this._night=false;
     this._offer=null; this._inventory=null; this._gain=null; this._candidate=null;
   }

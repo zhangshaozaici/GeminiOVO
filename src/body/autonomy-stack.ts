@@ -1352,9 +1352,6 @@ export class AutonomyStack {
         foregroundActive: effForegroundActive,
         candidateTier: best.tier,
         foregroundEating: Boolean(obs?.foregroundEating),
-        activeEat: this._activeEat,
-        epoch,
-        now,
       })
     ) {
       return {

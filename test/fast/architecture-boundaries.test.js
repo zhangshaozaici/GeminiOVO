@@ -300,16 +300,34 @@ function walkAst(node, visitor) {
   }
 }
 
+function isMcRef(node) {
+  return (
+    (node?.type === 'Identifier' && (node.name === 'mc' || node.name === 'activeMc')) ||
+    (node?.type === 'MemberExpression' && !node.computed && node.property?.type === 'Identifier' && node.property.name === 'mc')
+  );
+}
+
 function findPlaybookMcAccesses(code, sourceFile = 'playbook.js') {
   const ast = parse(code, { ecmaVersion: 'latest', sourceType: 'module', locations: true, sourceFile });
   const accesses = [];
   walkAst(ast, (node) => {
-    if (node.type !== 'MemberExpression') return;
-    if (node.object?.type !== 'Identifier' || node.object.name !== 'mc') return;
-    if (!node.computed && node.property?.type === 'Identifier') {
-      accesses.push({ name: node.property.name, line: node.loc?.start?.line ?? 0 });
-    } else if (node.computed && node.property?.type === 'Literal' && typeof node.property.value === 'string') {
-      accesses.push({ name: node.property.value, line: node.loc?.start?.line ?? 0 });
+    if (node.type === 'MemberExpression' && isMcRef(node.object)) {
+      if (!node.computed && node.property?.type === 'Identifier') {
+        accesses.push({ name: node.property.name, line: node.loc?.start?.line ?? 0 });
+      } else if (node.computed && node.property?.type === 'Literal' && typeof node.property.value === 'string') {
+        accesses.push({ name: node.property.value, line: node.loc?.start?.line ?? 0 });
+      }
+      return;
+    }
+    if (node.type === 'VariableDeclarator' && node.id?.type === 'ObjectPattern' && isMcRef(node.init)) {
+      for (const prop of node.id.properties ?? []) {
+        if (prop.type !== 'Property') continue;
+        if (!prop.computed && prop.key?.type === 'Identifier') {
+          accesses.push({ name: prop.key.name, line: prop.loc?.start?.line ?? 0 });
+        } else if (prop.computed && prop.key?.type === 'Literal' && typeof prop.key.value === 'string') {
+          accesses.push({ name: prop.key.value, line: prop.loc?.start?.line ?? 0 });
+        }
+      }
     }
   });
   return accesses;
@@ -321,11 +339,28 @@ function findBodyOpSpreads(code, sourceFile = 'body.ts') {
   const ast = parse(parseCode, { ecmaVersion: 'latest', sourceType: 'module', locations: true, sourceFile });
   const spreads = [];
   walkAst(ast, (node) => {
-    if (node.type !== 'ObjectExpression') return;
-    for (const prop of node.properties ?? []) {
-      if (prop.type === 'SpreadElement' && prop.argument?.type === 'Identifier' && prop.argument.name === 'op') {
-        spreads.push({ line: prop.loc?.start?.line ?? 0 });
+    if (node.type === 'ObjectExpression') {
+      for (const prop of node.properties ?? []) {
+        if (prop.type === 'SpreadElement' && prop.argument?.type === 'Identifier' && prop.argument.name === 'op') {
+          spreads.push({ line: prop.loc?.start?.line ?? 0 });
+        }
       }
+      return;
+    }
+    if (
+      node.type === 'CallExpression' &&
+      node.callee?.type === 'MemberExpression' &&
+      !node.callee.computed &&
+      node.callee.object?.type === 'Identifier' &&
+      node.callee.object.name === 'Object' &&
+      node.callee.property?.type === 'Identifier' &&
+      node.callee.property.name === 'assign' &&
+      Array.isArray(node.arguments) &&
+      node.arguments.length >= 2 &&
+      node.arguments[0]?.type === 'ObjectExpression' &&
+      node.arguments.slice(1).some((arg) => arg?.type === 'Identifier' && arg.name === 'op')
+    ) {
+      spreads.push({ line: node.loc?.start?.line ?? 0 });
     }
   });
   return spreads;
@@ -334,14 +369,17 @@ function findBodyOpSpreads(code, sourceFile = 'body.ts') {
 test('static guard: all src/runner/playbooks/*.js mc.<method> accesses stay within the 13 legal primitives', () => {
   // Self-check that the scanner catches both call and property-existence checks of ghost primitives.
   const synthetic = `
-    export async function run(p, { mc }) {
-      if (typeof mc.place === 'function') await mc.place({ pos: p.pos });
+    export async function run(p, ctx) {
+      const { mc } = ctx;
+      const { place: pFn } = mc;
+      if (typeof mc.place === 'function') await ctx.mc.place({ pos: p.pos });
       await mc['teleport']({ to: p.pos });
       await mc.dig({ pos: p.pos });
+      void pFn;
     }
   `;
   const syntheticHits = findPlaybookMcAccesses(synthetic).map((a) => a.name);
-  assert.deepEqual(syntheticHits, ['place', 'place', 'teleport', 'dig']);
+  assert.deepEqual(syntheticHits, ['place', 'place', 'place', 'teleport', 'dig']);
 
   const allowed = new Set(SCRIPT_CAPABILITIES.map((c) => c.id.replace(/^mc\./, '')));
   const playbooksDir = resolve(SRC, 'runner', 'playbooks');
@@ -368,10 +406,11 @@ test('static guard: src/body/**/*.ts never shallow-spreads { ...op } (must use d
   const syntheticTs = `
     export function bad(op: Record<string, any>) {
       const child = { ...op, guard: () => true };
-      return child;
+      const child2 = Object.assign({}, op, { guard: () => true });
+      return [child, child2];
     }
   `;
-  assert.equal(findBodyOpSpreads(syntheticTs, 'synthetic.ts').length, 1);
+  assert.equal(findBodyOpSpreads(syntheticTs, 'synthetic.ts').length, 2);
 
   const bodyDir = resolve(SRC, 'body');
   const files = walkSource(bodyDir).filter((f) => f.endsWith('.ts'));

@@ -250,6 +250,50 @@ function resolveWindowState(driver: any) {
   };
 }
 
+function buildContainerReceiptEvidence(driver: any, win: any, bot: any, windowId: number, changedSlots: any[] | null | undefined) {
+  if (!win || win === bot.inventory || !Array.isArray(changedSlots) || changedSlots.length === 0) return null;
+  const lastOpened = driver.session?.lastOpenedContainer ?? null;
+  if (
+    !lastOpened ||
+    lastOpened.epoch !== driver.epoch ||
+    lastOpened.windowId !== windowId ||
+    lastOpened.generation == null ||
+    lastOpened.generation !== driver.ledger.windowGeneration ||
+    !lastOpened.pos
+  ) {
+    return null;
+  }
+  const invStart = typeof win.inventoryStart === 'number' ? win.inventoryStart : 0;
+  if (invStart <= 0) return null;
+  const netByItem: Record<string, number> = {};
+  for (const diff of changedSlots) {
+    if (!Number.isSafeInteger(diff?.slot) || diff.slot < 0 || diff.slot >= invStart) continue;
+    const afterName = diff.after?.name ?? null;
+    const beforeName = diff.before?.name ?? null;
+    const afterCnt = Number(diff.after?.count) || 0;
+    const beforeCnt = Number(diff.before?.count) || 0;
+    if (beforeName && beforeCnt > 0) {
+      netByItem[beforeName] = (netByItem[beforeName] ?? 0) - beforeCnt;
+    }
+    if (afterName && afterCnt > 0) {
+      netByItem[afterName] = (netByItem[afterName] ?? 0) + afterCnt;
+    }
+  }
+  const deltaByItem: Record<string, number> = {};
+  for (const [name, net] of Object.entries(netByItem)) {
+    if (net > 0) deltaByItem[name] = net;
+  }
+  if (Object.keys(deltaByItem).length === 0) return null;
+  const pos = { x: Math.floor(lastOpened.pos.x), y: Math.floor(lastOpened.pos.y), z: Math.floor(lastOpened.pos.z) };
+  const dimension = lastOpened.dimension ?? bot.game?.dimension ?? 'overworld';
+  return {
+    containerKey: `${dimension}|${pos.x},${pos.y},${pos.z}`,
+    containerPos: pos,
+    dimension,
+    containerDelta: deltaByItem,
+  };
+}
+
 /**
  * Pure read-only snapshot of the current player or open container/workstation window.
  */
@@ -696,9 +740,15 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
             if (dispatched === false) return;
             op.markFirstInput?.();
             op.mutationRecord?.markInput?.();
-            takeMutation = op.mutationRecord?.beginMutation?.({ kind: 'craft_take', slot: 0 }) ?? null;
+            if (!pin?.blocked || pin?.sent) {
+              takeMutation = op.mutationRecord?.beginMutation?.({ kind: 'craft_take', slot: 0 }) ?? null;
+            }
             await op.wait(dispatched);
           } catch (err) {
+            if (takeMutation && pin?.blocked && !pin?.sent) {
+              op.mutationRecord?.rejectMutation?.(takeMutation, 'window_stale');
+              takeMutation = null;
+            }
             if (op.signal?.aborted) op.guard();
             if (!pin?.blocked && !(pin?.sent ?? true)) {
               if (takeMutation) op.mutationRecord?.rejectMutation?.(takeMutation, 'take_not_sent');
@@ -876,6 +926,7 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
       if (!gotReceipt || !scope.valid()) return unknownCursor('cursor_unknown',{dispatch:'sent'});
       if (mutation) op.mutationRecord?.confirmMutation?.(mutation);
       const afterCursor=scope.cursor();
+      const containerEvidence = buildContainerReceiptEvidence(driver, win, bot, windowId, changedSlots);
       return {
         status: 'ok',
         effects: FX.CONFIRMED,
@@ -883,6 +934,7 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
         slot,
         changedSlots,
         cursor: afterCursor ? structuredClone(afterCursor) : null,
+        ...(containerEvidence ?? {}),
       };
     }
 
@@ -923,6 +975,8 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
     try {
       await driver.moveInventoryStack(scope, from, to, moveCount, source, target);
       if (!scope.valid()) return unknownCursor('window_stale',{dispatch:'sent'});
+      const changedSlots = changes();
+      const containerEvidence = buildContainerReceiptEvidence(driver, win, bot, windowId, changedSlots);
       return {
         status: 'ok',
         effects: FX.CONFIRMED,
@@ -930,8 +984,9 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
         from,
         to,
         count: moveCount,
-        changedSlots: changes(),
+        changedSlots,
         cursor: null,
+        ...(containerEvidence ?? {}),
       };
     } catch (err: any) {
       checkSignal(op.signal);

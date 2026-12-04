@@ -121,10 +121,13 @@ test('763 safe move: natural shore foothold respects zero budget and protected c
       id:'shore',worldProfile:'local',dimension:'overworld',min:foothold,max:foothold,
     });
     const to=p(1.5,65,.5), opts={to,range:.35,timeoutMs:3500};
+    const defaultSafe=await s.move(opts);
+    assert.equal(defaultSafe.reached,false);
+    assert.equal(world.block(foothold),'air');
     const zero=await s.move({...opts,maxBreak:0,maxPlace:0});
     assert.equal(zero.reached,false);
     assert.equal(world.block(foothold),'air');
-    const adapted=await s.move(opts);
+    const adapted=await s.move({...opts,maxPlace:1});
     assert.equal(adapted.reached,!protectedCell,JSON.stringify(adapted));
     assert.deepEqual(adapted.edits,{ broken:0,placed:protectedCell?0:1,opened:0 });
     assert.equal(world.block(foothold),protectedCell?'air':'cobblestone');

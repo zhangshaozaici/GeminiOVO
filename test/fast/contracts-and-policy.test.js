@@ -480,7 +480,7 @@ test('eight tools fit the resident schema budget; generated references split 4 V
 test('committed reference files stay synchronized with renderApiDocFiles()', () => {
   const docs = renderApiDocFiles();
   for (const file of API_DOC_FILES) {
-    assert.equal(readFileSync(new URL('../../plugin/skills/play-minecraft/references/' + file, import.meta.url), 'utf8'), docs[file]);
+    assert.equal(readFileSync(new URL('../../plugin/skills/play-minecraft/references/' + file, import.meta.url), 'utf8').replace(/\r\n/g, '\n'), docs[file]);
   }
 });
 

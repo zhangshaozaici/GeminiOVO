@@ -260,7 +260,7 @@ if (isMain) {
     const path = resolve(DIRECTORY, name);
     if (checkOnly) {
       let actual;
-      try { actual = readFileSync(path, 'utf8'); } catch { /* missing */ }
+      try { actual = readFileSync(path, 'utf8').replace(/\r\n/g, '\n'); } catch { /* missing */ }
       if (actual !== expected[name]) {
         console.error('[gen-api-docs] Missing or drifted: ' + name + '; run npm run gen:api.');
         process.exitCode = 1;

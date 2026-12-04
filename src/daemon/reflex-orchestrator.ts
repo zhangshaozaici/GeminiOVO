@@ -446,6 +446,9 @@ export const reflexOrchestratorMethods = {
           (this.stopLatch.halted && !this._isHaltedEscapeAllowed(intent))) {
         return;
       }
+      if (!intent.nonPreemptible && this._queuedReflex && this._queuedReflex.intent.tier<intent.tier) {
+        return;
+      }
       own=this.arbiter.acquire('reflex',intent.epoch,intent.tier,{
         nonPreemptible:intent.nonPreemptible,
         action:intent.id,

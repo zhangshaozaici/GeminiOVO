@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events';
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../dist/contracts/index.js';
 import { ActionTxnManager, createMutationRecord, deriveOperationContext } from '../../dist/body/action-txn.js';
 import { PlacementVerifier } from '../../dist/body/placement-verifier.js';
+import { abortable } from '../../dist/body/world/driver-helpers.js';
 import { executeBlockUse } from '../../dist/body/v5/use/block-and-entity-use.js';
 import { digAndPlaceDriverMethods } from '../../dist/body/v5/dig-and-place-driver.js';
 import { executeDrop } from '../../dist/body/v5/control-executor.js';
@@ -247,7 +248,7 @@ test('#15 | verifyDig awaits aborted_clean rejection on signal abort and cutBloc
     epoch: 1,
     signal: ac2.signal,
     guard: () => {},
-    wait: (p) => p,
+    wait: (p) => abortable(p, ac2.signal),
     mutationRecord: createMutationRecord(),
   });
 
