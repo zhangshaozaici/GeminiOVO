@@ -252,8 +252,8 @@ async function tendArea(params, ctx, action, snap) {
       reason ??= reed ? 'sugar_cane_needs_water_edge' : 'irrigation_out_of_range';
       continue;
     }
-    const neighbor = fruit && fruitNeighbor(ground);
-    if (fruit && (!FRUIT_SOIL.has(live(neighbor)?.block) || (!isAir(live(above(neighbor))?.block) && live(above(neighbor))?.block !== fruit))) {
+    const neighbor = fruit && action !== 'harvest' ? fruitNeighbor(ground) : null;
+    if (neighbor && (!FRUIT_SOIL.has(live(neighbor)?.block) || (!isAir(live(above(neighbor))?.block) && live(above(neighbor))?.block !== fruit))) {
       reason ??= 'fruit_needs_adjacent_ground';
       continue;
     }
