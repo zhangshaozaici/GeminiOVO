@@ -24,6 +24,20 @@ const between=(a: any,b: any)=>Math.atan2(Math.sin(a-b),Math.cos(a-b));
 const aimAt=(e: any)=>e.aim??center(e);
 const smooth=(a: any,b: any,c: any)=>Math.abs(between(angle(aimAt(a),aimAt(b)),angle(aimAt(b),aimAt(c))))<=.9;
 const withMedium=(pos: any,medium: any)=>Object.defineProperty(pos,'medium',{value:medium,enumerable:false,configurable:true});
+const nearSculkSensor=(t: any,p: any)=>{
+  if (!t || !p) return false;
+  const cx=Math.floor(p.x), cy=Math.floor(p.y), cz=Math.floor(p.z);
+  const hasXYZ=typeof t.atXYZ==='function';
+  for (let dx=-5;dx<=5;dx++) {
+    for (let dz=-5;dz<=5;dz++) {
+      for (let dy=-2;dy<=2;dy++) {
+        const b=hasXYZ ? t.atXYZ(cx+dx,cy+dy,cz+dz) : t.at({x:cx+dx,y:cy+dy,z:cz+dz});
+        if (b?.isSculkSensor) return true;
+      }
+    }
+  }
+  return false;
+};
 
 export function isStableWaterExit(t: any,entity: any,motion: any=null,opts: Record<string, any>={}) {
   const feet=entity?.position;
@@ -195,6 +209,22 @@ export class Locomotion {
     const hasFireRes=Boolean(fx.fire_resistance && fx.fire_resistance.duration>40);
     if (foot.isLava || head.isLava || this.entity.isInLava) return 'lava';
     if (!hasFireRes && [foot.name,head.name].some(n=>n==='fire'||n==='soul_fire')) return 'fire';
+    if (foot.isPortal || head.isPortal) return 'portal';
+    if (foot.name==='cobweb' || head.name==='cobweb' || this.entity.isInWeb) return 'cobweb';
+    const fireLike = (n: any) => n === 'fire' || n === 'soul_fire' || n === 'magma_block' || (typeof n === 'string' && n.endsWith('campfire'));
+    if (foot.isHazard || head.isHazard) {
+      const footSafe = !foot.isHazard || (hasFireRes && fireLike(foot.name));
+      const headSafe = !head.isHazard || (hasFireRes && fireLike(head.name));
+      if (!footSafe || !headSafe) return 'hazard_block';
+    }
+    const belowCell=this.t.at(offset(cell(this.feet),0,-1,0));
+    if (this.feet.y - Math.floor(this.feet.y) <= 0.15 && (belowCell.isHazard || belowCell.isPointedDripstone)) {
+      if (belowCell.name==='magma_block') {
+        if (!hasFireRes && !this.bot?.getControlState?.('sneak')) return 'hazard_block';
+      } else {
+        return 'hazard_block';
+      }
+    }
     if (head.isFullBlock) return 'suffocation';
     if (fx.water_breathing || fx.conduit_power) return null;
     const ox=this.oxygenLevel();
@@ -247,7 +277,7 @@ export class Locomotion {
         permitted(t.obstacles(b),(h: any)=>t.obstacles(t.bodyBox(edge)).some((q: any)=>key(q.pos)===key(h.pos))))) continue;
       return {pos:{x:target.x,y:target.y,z:target.z},y,motion};
     }
-    if (hazard==='lava' || hazard==='fire') {
+    if (hazard==='lava' || hazard==='fire' || hazard==='hazard_block' || hazard==='cobweb' || hazard==='portal') {
       const visited=new Set<string>([key(from)]);
       const queue: Array<{ cur: any; firstStep: any; depth: number }> = [];
       for (const dy of [0,1,-1]) for (const [x,z] of sides) {
@@ -814,7 +844,7 @@ export class Locomotion {
   // ordinary ground with enough certified run-out; this is not a gap jump.
   sprintJump(aim: any,floor: any,pose: any) {
     const {bot,t,ex}=this, p=this.feet;
-    if (!ex.spec.allowSprintJump || !bot.version || !bot.physics?.simulatePlayer || !bot.inventory?.slots || !p.clone ||
+    if (!ex.spec.allowSprintJump || !this.canSprint() || bot.food<=8 || !bot.version || !bot.physics?.simulatePlayer || !bot.inventory?.slots || !p.clone ||
         !this.entity.velocity?.clone || !this.entity.effects ||
         !this.entity.onGround || bot.jumpTicks>0 || bot.jumpQueued || horizontal(p,aim)<4.5) return false;
     const control={forward:true,back:false,left:false,right:false,sneak:false,sprint:true,jump:true};
@@ -1079,6 +1109,8 @@ export class Locomotion {
         ex.guard();
         if (revision!==ex.corrections) return fail('correction');
         if (seq!==ex.changeSeq && ex.corridorChanged(seq,bounds)) continue;
+        const sculkQuiet=!direct && !airborne && grounded && nearSculkSensor(t,p);
+        if (sculkQuiet) { sneak=true; sprint=false; launch=false; }
         ex.control('sneak',sneak);ex.control('sprint',sprint);ex.control('back',back);
         ex.control('forward',forward);ex.control('jump',launch);
         if (!launch && this.bot.jumpQueued) this.bot.jumpQueued=false;

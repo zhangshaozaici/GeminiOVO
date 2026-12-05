@@ -137,6 +137,36 @@ export async function executeControl(driver: any, args: Record<string, any> = {}
       if (!bot.vehicle) {
         return { status: 'ok', dismounted: false, alreadyDismounted: true, effects: FX.CONFIRMED };
       }
+      if (args.force !== true && typeof driver.terrain === 'function' && bot.entity?.position) {
+        const t = driver.terrain();
+        const cx = Math.floor(bot.entity.position.x);
+        const cy = Math.floor(bot.entity.position.y);
+        const cz = Math.floor(bot.entity.position.z);
+        let sawLoaded = false;
+        let sawSafe = false;
+        for (let dx = -1; dx <= 1 && !sawSafe; dx++) {
+          for (let dz = -1; dz <= 1 && !sawSafe; dz++) {
+            const b = t.at({ x: cx + dx, y: cy, z: cz + dz });
+            const below = t.at({ x: cx + dx, y: cy - 1, z: cz + dz });
+            if (b?.loaded || below?.loaded) sawLoaded = true;
+            if (b?.isLava || below?.isLava) continue;
+            if (b?.isWaterVolume || below?.isWaterVolume) { sawSafe = true; break; }
+            for (let drop = 0; drop <= 3; drop++) {
+              const sup = t.at({ x: cx + dx, y: cy - drop - 1, z: cz + dz });
+              if (sup?.loaded && sup.isSolidFloor && !sup.isHazard && !sup.isLava) { sawSafe = true; break; }
+            }
+          }
+        }
+        if (sawLoaded && !sawSafe) {
+          return {
+            status: 'blocked',
+            dispatch: 'notSent',
+            dismounted: false,
+            reason: 'unsafe_dismount_location',
+            effects: FX.CONFIRMED,
+          };
+        }
+      }
       let sneaking = false;
       try {
         guard();
@@ -159,7 +189,7 @@ export async function executeControl(driver: any, args: Record<string, any> = {}
           op.mutationRecord?.markInput?.();
         }
         if (bot.vehicle) {
-          const deadline = Math.min(durationMs || 800, 1500);
+          const deadline = Math.max(500, Math.min(durationMs || 800, 1500));
           let timer;
           let onDismount;
           let onAbort;

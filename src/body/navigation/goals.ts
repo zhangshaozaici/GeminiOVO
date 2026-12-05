@@ -121,6 +121,7 @@ function within(pos: any,radius=0,{leash}: Record<string, any>={}) {
     },
     anchors:()=>[{x:point.x,y:point.y,z:point.z,minY:point.y,maxY:point.y,radius}],
     wantHigherFor:(from: any)=>point.y>from.y+.5,
+    wantLowerFor:(from: any)=>point.y<from.y-.5,
     editExcluded:neverExcluded,
     isEnd,
     matches:(livePose: any,t: any)=>{
@@ -410,6 +411,10 @@ function entityBand(read: any,terrain: any,{min=0,max=3,visible=true,combat,leas
       const e=current(), q=entityPosition(e);
       return Boolean(q && q.y>from.y+.5);
     },
+    wantLowerFor:(from: any)=>{
+      const e=current(), q=entityPosition(e);
+      return Boolean(q && q.y<from.y-.5);
+    },
     editExcluded:neverExcluded,
     heuristic:lowerBound,lowerBound,
     snapshot:()=>{const e=frozenEntity(current());return entityBand(()=>e,terrain,{min,max,visible,combat:isCombat});}},leash);
@@ -540,6 +545,7 @@ function trackedPickup(read: any,constraints: Record<string, any>={}) {
   return {kind:'pickup',valid:()=>!!current(),directTarget:current,constraints,distanceTo,
     anchors:()=>{const q=current();return q?[{x:q.x,y:q.y,z:q.z,minY:q.y,maxY:q.y,radius:1}]:[];},
     wantHigherFor:(from: any)=>{const q=current();return Boolean(q && q.y>from.y+.5);},
+    wantLowerFor:(from: any)=>{const q=current();return Boolean(q && q.y<from.y-.5);},
     editExcluded:neverExcluded,
     atPose,
     matches:(livePose: any)=>{

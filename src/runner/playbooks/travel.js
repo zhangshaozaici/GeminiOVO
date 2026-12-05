@@ -183,8 +183,11 @@ export async function run(params = {}, ctx = {}) {
       prevDist = d;
     }
     if (snap.inVehicle || snap.vehicle) {
-      await mc.control({ action: 'dismount', active: true, durationMs: 100 });
+      const disRes = await mc.control({ action: 'dismount', active: true, durationMs: 600 });
       snap = await mc.observe({ what: 'state' });
+      if ((snap.inVehicle || snap.vehicle) && disRes?.reason === 'unsafe_dismount_location') {
+        return fail({ reason: 'unsafe_dismount_location', effects: 'partial', snap });
+      }
     }
     if (snap.inVehicle || snap.vehicle) return fail({ reason: 'boat_dismount_unconfirmed', effects: 'unknown', snap });
     let boatRecovered = false;

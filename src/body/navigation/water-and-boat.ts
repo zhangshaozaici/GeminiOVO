@@ -266,6 +266,7 @@ export function planBoatCrossing(terrain: any, start: any, goal: any, { inventor
   const horiz = Math.hypot(goal.x - start.x, goal.z - start.z);
   const samples = Math.max(2, Math.min(64, Math.ceil(horiz)));
   let waterCells = 0;
+  let bubbleCells = 0;
   let firstWater = null;
   let lastWater = null;
 
@@ -278,6 +279,9 @@ export function planBoatCrossing(terrain: any, start: any, goal: any, { inventor
     };
     const b = terrain?.at?.(samplePos);
     const below = terrain?.at?.(offset(samplePos, 0, -1, 0));
+    if (b?.name === 'bubble_column' || below?.name === 'bubble_column') {
+      bubbleCells++;
+    }
     const isWater = Boolean(b?.isWaterVolume || below?.isWaterVolume);
     if (isWater) {
       waterCells++;
@@ -289,14 +293,15 @@ export function planBoatCrossing(terrain: any, start: any, goal: any, { inventor
 
   const waterSpan = waterCells;
   const hasBoat = Boolean(boatItem || nearbyBoat);
-  const recommended = hasBoat && waterSpan >= 4;
+  const recommended = hasBoat && waterSpan >= 4 && bubbleCells === 0;
   return {
     recommended,
-    reason: !hasBoat ? 'missing_boat' : (waterSpan < 4 ? 'insufficient_water' : 'boat_viable'),
+    reason: !hasBoat ? 'missing_boat' : (bubbleCells > 0 ? 'bubble_column_hazard' : (waterSpan < 4 ? 'insufficient_water' : 'boat_viable')),
     hasBoatItem: Boolean(boatItem),
     boatItem,
     nearbyBoat,
     waterSpan,
+    bubbleCells,
     launchPos: firstWater,
     landPos: lastWater ?? cell(goal),
   };

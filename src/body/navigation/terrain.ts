@@ -55,6 +55,11 @@ const REPLACEABLE_BLOCKS = Object.freeze(new Set([
   'hanging_roots', 'crimson_roots', 'warped_roots', 'nether_sprouts',
   'structure_void',
 ]));
+export const HARMLESS_REPLACEABLE_PLANTS = Object.freeze(new Set([
+  'grass', 'tall_grass', 'fern', 'large_fern', 'dead_bush',
+  'glow_lichen', 'hanging_roots', 'crimson_roots', 'warped_roots', 'nether_sprouts',
+]));
+export const isHarmlessReplaceablePlant = (name: any) => typeof name === 'string' && HARMLESS_REPLACEABLE_PLANTS.has(name);
 const SUPPORT_DIR_NORMALS: Record<string, number[]> = Object.freeze({
   down: [0, -1, 0],
   up: [0, 1, 0],
@@ -550,8 +555,11 @@ export class TerrainView {
     const isLava=isLavaBlockName(name);
     const isWaterVolume=isWaterBlockName(name) && !shapes.length;
     const isWaterlogged=isWaterloggedState(properties);
-    const isHazard=isLava || FIRE_BLOCKS.has(name) || /^(magma_block|cactus|sweet_berry_bush|powder_snow)$/.test(name) ||
-      (name.endsWith('campfire') && properties.lit!==false);
+    const isPortal = name === 'nether_portal' || name === 'end_portal' || name === 'end_gateway';
+    const isSculkSensor = name === 'sculk_sensor' || name === 'calibrated_sculk_sensor' || name === 'sculk_shrieker';
+    const isHazard = isLava || FIRE_BLOCKS.has(name) || isPortal ||
+      /^(magma_block|cactus|sweet_berry_bush|powder_snow|wither_rose|cobweb)$/.test(name) ||
+      (name.endsWith('campfire') && properties.lit !== false);
     const isWoodenDoorLike=wood.test(name);
     const isFullBlock=shapes.length===1 && shapes[0].every((v: any,i: any)=>v===cube[0][i]);
     // A narrow upright panel or a 1.5-high wall is not a landing surface.
@@ -562,7 +570,7 @@ export class TerrainView {
       (name==='snow' && (properties.layers==null || Number(properties.layers)<=1));
     return Object.freeze({ loaded:true,fenced:false,name,stateId:id,properties:Object.freeze(properties),shapes,minY:shapes.length?Math.min(...shapes.map((s: any)=>s[1])):0,
       maxY,isFullBlock,isSolidFloor,isAir:isAirBlockName(name),isReplaceable,isWater:isWaterVolume || isWaterlogged,isWaterVolume,isWaterlogged,
-      isLava,isHazard,isPointedDripstone,isIce:/^(ice|packed_ice|blue_ice|frosted_ice)$/.test(name),
+      isLava,isHazard,isPortal,isSculkSensor,isPointedDripstone,isIce:/^(ice|packed_ice|blue_ice|frosted_ice)$/.test(name),
       isFalling:isFallingBlockName(name),
       diggable:def?.diggable===true,hardness:def?.hardness??null,
       harvestTools:def?.harvestTools && Object.freeze(Object.keys(def.harvestTools).map(Number)),

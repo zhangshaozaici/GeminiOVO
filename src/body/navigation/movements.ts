@@ -2,6 +2,7 @@ import {
   computeChangesAabb,
   distance,
   extendChangesAabb,
+  isHarmlessReplaceablePlant,
   key,
   offset,
   withinPickupBox,
@@ -675,7 +676,7 @@ export class NavigationMovements implements NavigationMovementsHost {
         directions.some(([dx, dz]) => {
           if (gateBridgeDir && (target.x - from.x) * dx + (target.z - from.z) * dz < 0) return false;
           const below = t.at({ x: fx + dx, y: fy - 1, z: fz + dz }), atSame = t.at({ x: fx + dx, y: fy, z: fz + dz });
-          return below.isAir && atSame.isAir;
+          return below.isAir && (atSame.isAir || isHarmlessReplaceablePlant(atSame.name));
         });
       const wantHigher = goalWantsHigher(this.goal, from, t);
       const localDeadEnd = naturalYielded === 0;

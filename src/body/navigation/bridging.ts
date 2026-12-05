@@ -1,4 +1,4 @@
-import { distance, key, offset } from './terrain.js';
+import { distance, isHarmlessReplaceablePlant, key, offset } from './terrain.js';
 import { elevationCorridor, groundCorridor, sweptBodyClear } from './corridor.js';
 import { STOP_XZ, WorldGeometry } from './work-geometry.js';
 export { collectBridgeClearanceCells } from './edit-macros.js';
@@ -9,9 +9,20 @@ const center=(p: any)=>offset(p,.5,0,.5);
 const stand=(p: any)=>({...p,medium:'ground'});
 const same=(a: any,b: any)=>a.x===b.x && a.y===b.y && a.z===b.z;
 const air=(b: any)=>b.loaded && !b.fenced && b.isAir && b.name!=='void_air';
+const clearStandCell=(b: any)=>air(b) || (b.loaded && !b.fenced && !b.isHazard && !b.isWater && !b.shapes?.length && isHarmlessReplaceablePlant(b.name));
 const bank=(b: any)=>b.loaded && !b.fenced && b.isFullBlock && b.isSolidFloor && !b.isIce && !b.isHazard &&
   !b.isWater && !b.isFalling && b.name!=='slime_block';
-const dryStand=(t: any,p: any)=>bank(t.at(offset(p,0,-1,0))) && air(t.at(p)) && air(t.at(offset(p,0,1,0)));
+const outletBank=(b: any)=>b.loaded && !b.fenced && b.isSolidFloor && !b.isIce && !b.isHazard &&
+  !b.isWater && b.name!=='slime_block';
+const dryStand=(t: any,p: any)=>bank(t.at(offset(p,0,-1,0))) && clearStandCell(t.at(p)) && clearStandCell(t.at(offset(p,0,1,0)));
+const outletStand=(t: any,p: any)=>{
+  const sy=t.surfaceAt(p);
+  if (sy===null || Math.abs(sy-p.y)>0.15) return false;
+  const sup=t.at({ x:p.x, y:Math.floor(sy-1e-6), z:p.z });
+  const footY=Math.ceil(sy-1e-6);
+  return outletBank(sup) && clearStandCell(t.at({ x:p.x, y:footY, z:p.z })) &&
+    clearStandCell(t.at({ x:p.x, y:footY+1, z:p.z }));
+};
 
 // Inventory totals cannot authorize a particular slot. Pin both views; a moved
 // stack is eligible again only when its new slot and the server ledger agree.
@@ -140,7 +151,7 @@ function goalOnNewGround(moves: any,p: any,cells: any) {
   const t=moves.terrain, block=t.describe('dirt');
   return goalAt(moves,p,t.withChanges(new Map(cells.map((c: any)=>[key(c),block]))));
 }
-const dryReach=(t: any,a: any,b: any)=>a.y===b.y?groundCorridor(t,center(a),center(b)):elevationCorridor(t,a,b,undefined,1);
+const dryReach=(t: any,a: any,b: any,maxDrop=1)=>Math.abs(a.y-b.y)<=.6?groundCorridor(t,center(a),center(b)):elevationCorridor(t,a,b,undefined,maxDrop);
 
 interface BridgeStackOption {
   material: string;
@@ -241,8 +252,12 @@ function proveGeometry(moves: BridgeMoves, m: BridgeMacro, budget: number, block
     if (!dryStand(predicted,next) || !dryReach(predicted,entry,next) || !dryReach(predicted,next,entry)) return false;
     previous=next;
   }
-  if (!dryStand(predicted,outlet) || (same(top,outlet)?!(m.bridgehead || goalAt(moves,top,predicted)):
-      !dryReach(predicted,top,outlet) || !dryReach(predicted,outlet,top) || occupies(moves,outlet,top))) return false;
+  const maxDrop=Math.max(1,(moves.spec as any).maxDropDown??1);
+  const outOk=same(top,outlet)
+    ? (m.bridgehead || goalAt(moves,top,predicted))
+    : (outletStand(predicted,outlet) && dryReach(predicted,top,outlet,maxDrop) &&
+       ((outlet as any).y < top.y || dryReach(predicted,outlet,top,1)) && !occupies(moves,outlet,top));
+  if (!outOk) return false;
   return true;
 }
 
@@ -275,8 +290,11 @@ export function bridgeAfterReceipt(moves: any,m: any,remaining: any) {
   if (!dryStand(t,from) || !dryReach(t,m.from,from) || occupies(moves,from,m.from)) return false;
   if (rest.length) return !!prove(moves,{...m,from,support:placed,cells:rest,
     to:stand(offset(rest[0],0,1,0))},remaining);
-  return dryStand(t,m.outlet) && (same(m.top,m.outlet)?(m.bridgehead || goalAt(moves,m.top,t)):
-    dryReach(t,m.top,m.outlet) && dryReach(t,m.outlet,m.top) && !occupies(moves,m.outlet,m.top));
+  const maxDrop=Math.max(1,moves.spec?.maxDropDown??1);
+  return same(m.top,m.outlet)
+    ? (dryStand(t,m.outlet) && (m.bridgehead || goalAt(moves,m.top,t)))
+    : (outletStand(t,m.outlet) && dryReach(t,m.top,m.outlet,maxDrop) &&
+       (m.outlet.y < m.top.y || dryReach(t,m.outlet,m.top,1)) && !occupies(moves,m.outlet,m.top));
 }
 
 function* proveForEachStack(moves: BridgeMoves, m: BridgeMacro, budget: number, cooperative: boolean) {
@@ -325,32 +343,45 @@ export function* bridgeCandidates(moves: any,from: any,canOutlet: (p: any) => bo
     const common={from:p,dx,dz,support,supportFace:{x:dx,y:0,z:dz},stage:'side'};
     const cells=[];
     let reachedOutlet=false;
+    const maxDrop=Math.min(3,Math.max(0,spec.maxDropDown??1));
+    const bankDys=[0,1,...Array.from({length:maxDrop},(_,k)=>-(k+1))];
     for (let i=1;i<=budget;i++) {
       const pos=offset(support,i*dx,0,i*dz);
       if (i>1 && !bridgeableGap(t,pos)) break;
       cells.push(pos);
-      const top=stand(offset(pos,0,1,0)), bankStand=stand(offset(top,dx,0,dz));
-      const outlet=goalOnNewGround(moves,top,cells)?top:dryStand(t,bankStand)?bankStand:null;
+      const top=stand(offset(pos,0,1,0));
+      let outlet=goalOnNewGround(moves,top,cells)?top:null;
+      if (!outlet) {
+        for (const dy of bankDys) {
+          const probe={x:top.x+dx,y:top.y+dy,z:top.z+dz};
+          const sy=t.surfaceAt(probe);
+          if (sy===null) continue;
+          const cand=stand({x:probe.x,y:sy,z:probe.z});
+          if (outletStand(t,cand) && cand.y-top.y<=1.25 && top.y-cand.y<=maxDrop) {
+            outlet=cand;
+            break;
+          }
+        }
+      }
       if (outlet && canOutlet(outlet)) {
         yield* proveForEachStack(moves,{...common,primitive:'BridgeAcross',cells:[...cells],top,outlet,
           to:stand(offset(base,0,1,0))},budget,cooperative);
       }
       if (outlet) { reachedOutlet=true; break; }
     }
-    if (!reachedOutlet && cells.length===BRIDGE_SEG_CAP) {
+    if (!reachedOutlet && cells.length>=Math.min(BRIDGE_SEG_CAP,budget) && cells.length>=2) {
       const top=stand(offset(cells.at(-1),0,1,0));
-      const beyondPos=offset(support,(BRIDGE_SEG_CAP+1)*dx,0,(BRIDGE_SEG_CAP+1)*dz);
+      const beyondPos=offset(support,(cells.length+1)*dx,0,(cells.length+1)*dz);
       if (bridgeableGap(t,beyondPos) && canOutlet(top)) {
         yield* proveForEachStack(moves,{...common,primitive:'BridgeAcross',cells:[...cells],top,outlet:top,
           bridgehead:true,to:stand(offset(base,0,1,0))},budget,cooperative);
       }
     }
     const cap=offset(base,0,1,0), top=stand(offset(cap,0,1,0));
-    if (budget<2 || !air(t.at(cap)) || !air(t.at(top)) ||
-        new WorldGeometry(t).hit('place',{feet:center(from),width:.6,height:1.8,eyeHeight:1.62},cap)) continue;
+    if (budget<2 || !air(t.at(cap)) || !clearStandCell(t.at(top))) continue;
     const outlets=goalOnNewGround(moves,top,[base,cap])?[top]:[0,1].map(h=>stand(offset(top,dx,h,dz)));
     for (const outlet of outlets) {
-      if ((!same(top,outlet) && !dryStand(t,outlet)) || !canOutlet(outlet)) continue;
+      if ((!same(top,outlet) && !outletStand(t,outlet)) || !canOutlet(outlet)) continue;
       yield* proveForEachStack(moves,{...common,primitive:'StairBridge',cells:[base,cap],top,outlet,to:p},budget,cooperative);
     }
   }
