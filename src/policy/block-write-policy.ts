@@ -25,6 +25,73 @@ export interface PolicyVerdict {
   reason?: string;
 }
 
+export const PIGLIN_GUARDED_CONTAINERS = Object.freeze(new Set([
+  'chest',
+  'trapped_chest',
+  'ender_chest',
+  'barrel',
+  'shulker_box',
+  'hopper',
+  'dropper',
+  'dispenser',
+]));
+
+export const PIGLIN_GUARDED_GOLD_BLOCKS = Object.freeze(new Set([
+  'gold_ore',
+  'deepslate_gold_ore',
+  'nether_gold_ore',
+  'gilded_blackstone',
+  'gold_block',
+  'raw_gold_block',
+]));
+
+/**
+ * Pure-data policy check for MC 1.20.1 Piglin sensitivity (16-block radius):
+ * opening guarded containers or mining gold-related blocks near adult Piglins provokes pack aggro.
+ */
+export function checkPiglinSensitivity({
+  action,
+  blockName,
+  pos,
+  nearbyEntities = [],
+  radius = 16,
+}: {
+  action: 'open_container' | 'dig';
+  blockName: string | null | undefined;
+  dimension?: string | null;
+  pos: { x: number; y: number; z: number } | null | undefined;
+  nearbyEntities?: Array<Record<string, any>>;
+  radius?: number;
+}): PolicyVerdict & { piglinId?: number } {
+  const clean = typeof blockName === 'string' ? blockName.replace(/^minecraft:/, '') : '';
+  if (!clean || !pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) {
+    return { allowed: true };
+  }
+  const guarded = action === 'open_container'
+    ? (PIGLIN_GUARDED_CONTAINERS.has(clean) || clean.endsWith('_shulker_box'))
+    : (action === 'dig' && PIGLIN_GUARDED_GOLD_BLOCKS.has(clean));
+  if (!guarded) return { allowed: true };
+
+  for (const e of nearbyEntities ?? []) {
+    if (!e || e.isValid === false) continue;
+    const eName = typeof e.name === 'string' ? e.name.replace(/^minecraft:/, '') : '';
+    if (eName !== 'piglin') continue;
+    if (e.isBaby === true || e.metadata?.[16] === true) continue;
+    const ep = e.position ?? e.pos;
+    if (!ep || !Number.isFinite(ep.x) || !Number.isFinite(ep.y) || !Number.isFinite(ep.z)) continue;
+    const d = Math.hypot(ep.x - (pos.x + 0.5), ep.y - pos.y, ep.z - (pos.z + 0.5));
+    if (d <= radius) {
+      return {
+        allowed: false,
+        code: ERROR_CODES.POLICY_DENIED,
+        reason: action === 'open_container' ? 'piglin_guarded_container' : 'piglin_guarded_gold_block',
+        ...(e.id != null ? { piglinId: e.id } : {}),
+      };
+    }
+  }
+  return { allowed: true };
+}
+
 export class BlockWritePolicy {
   requireAuthorizedZones: boolean;
   _protectedRegions: RegionBox[];

@@ -468,12 +468,24 @@ export async function run(params = {}, ctx = {}) {
   const strictCount = restock || params.strictCount === true;
   const categories = params.categories ?? {};
   const routed = isSort || Object.keys(categories).length > 0;
-  const keepSet = new Set(params.keepItems ?? []);
+  const policyKeep = Array.isArray(ctx?.runtimeCtx?.policy?.keepItems) ? ctx.runtimeCtx.policy.keepItems : [];
+  const keepSet = new Set([...policyKeep, ...(params.keepItems ?? [])]);
+  const explicitCatItems = new Set(Object.values(categories).flatMap((rule) => Array.isArray(rule?.items) ? rule.items : []));
+  const isProtectedSortKit = (name) => {
+    if (explicitCatItems.has(name)) return false;
+    return /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|bed|shulker_box)$/.test(name) ||
+      name === 'shield' || name === 'bow' || name === 'crossbow' || name === 'trident' ||
+      name === 'shears' || name === 'flint_and_steel' || name === 'totem_of_undying' ||
+      name === 'torch' || name === 'soul_torch' || name === 'bucket' || name.endsWith('_bucket') ||
+      name === 'shulker_box' || name === 'crafting_table' || name === 'furnace';
+  };
   const classify = (item) => sortCategory(item, helpers.catalog, categories);
   if (isSort && !params.item && !params.items) {
     const { playerSlots } = await mc.observe({ what: 'window' });
     for (const { name, count, slot } of playerSlots) {
-      if (name && count > 0 && slot >= 9 && slot <= 44 && !keepSet.has(name)) wantedMap[name] = (wantedMap[name] ?? 0) + count;
+      if (name && count > 0 && slot >= 9 && slot <= 44 && !keepSet.has(name) && !isProtectedSortKit(name)) {
+        wantedMap[name] = (wantedMap[name] ?? 0) + count;
+      }
     }
   }
   const stockTarget = restock ? { ...wantedMap } : null;

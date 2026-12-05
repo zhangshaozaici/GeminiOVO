@@ -516,8 +516,9 @@ export async function run(params = {}, ctx = {}) {
       return row?.state === 'known' ? row.block : null;
     };
     const solid = (b) => b && !h.isAir(b) && !SURFACE_FLORA_BLOCKS.has(b) && !/water|lava|fire|torch/.test(b);
+    const sturdyFloor = (b) => solid(b) && !/(?:slab|stairs|ice|leaves|rail|chest|farmland|glass|carpet|fence|wall|pane|door|trapdoor|gate|bed|snow|pressure_plate|button|sign|banner|hopper|cauldron|composter|anvil|enchanting_table|brewing_stand|campfire|lantern|candle|dirt_path|soul_sand|honey_block)/.test(b);
     if (!solid(name(roof))) return;
-    const pos = sites.find((p) => h.isAir(name(p)) && solid(name(offset(p, 0, -1, 0))));
+    const pos = sites.find((p) => h.isAir(name(p)) && sturdyFloor(name(offset(p, 0, -1, 0))));
     if (!pos) return;
     const eq = await mc.equip({ item: 'torch', destination: 'hand' });
     if (record(eq).isUnknown || !h.confirmedOk(eq) || eq.equipped === false) return;

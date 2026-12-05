@@ -579,7 +579,29 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
       const track = driver.trackPlayer?.(args.toPlayer);
       const target = typeof track === 'function' ? track() : track;
       if (!target?.pos) return blocked('player_not_visible');
-      await driver.aimOnWire(offset(target.pos, 0, target.eyeHeight ?? 1.5, 0), op);
+      const playerDist = distance(bot.entity.position, target.pos);
+      if (playerDist > 6.0) {
+        return blocked('player_too_far', { distance: Number(playerDist.toFixed(2)) });
+      }
+      const myEye = offset(bot.entity.position, 0, bot.entity.eyeHeight ?? 1.62, 0);
+      const targetEye = offset(target.pos, 0, target.eyeHeight ?? 1.5, 0);
+      if (terrain && typeof terrain.clearRay === 'function' && !terrain.clearRay(myEye, targetEye)) {
+        return blocked('player_line_of_sight_blocked');
+      }
+      if (terrain && typeof terrain.at === 'function') {
+        const footCell = cell(target.pos);
+        const atFoot = terrain.at(footCell);
+        const belowFoot = terrain.at(offset(footCell, 0, -1, 0));
+        let hasFloorBelow = false;
+        for (let dy = 0; dy <= 4; dy++) {
+          const b = terrain.at(offset(footCell, 0, -dy, 0));
+          if (b?.loaded && !b.isAir && !b.isHazard && b.shapes?.length) { hasFloorBelow = true; break; }
+        }
+        if (atFoot?.isHazard || belowFoot?.isHazard || target.pos.y < -62 || (!hasFloorBelow && atFoot?.loaded && belowFoot?.loaded)) {
+          return blocked('unsafe_drop_target');
+        }
+      }
+      await driver.aimOnWire(targetEye, op);
     } else {
       const needCorridor = !throwAim || !auto && args.selfClearingThrow==null;
       const corridor = needCorridor

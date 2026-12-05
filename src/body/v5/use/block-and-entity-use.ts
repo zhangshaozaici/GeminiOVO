@@ -1,5 +1,5 @@
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../../contracts/index.js';
-import { isHostileEntity, isPlayerEntity } from '../../../policy/index.js';
+import { checkPiglinSensitivity, isHostileEntity, isPlayerEntity, isTamedEntity } from '../../../policy/index.js';
 import { blockProperties, cell, distance, hasSturdySupport, key, offset } from '../../navigation/terrain.js';
 
 const BED_FACING_OFFSETS: Record<string, { x: number; z: number }> = {
@@ -159,6 +159,29 @@ export async function executeEntityUse(driver: any, op: any, state: any) {
             (posture === 'sneak' && MOUNTABLE_WINDOW_ENTITIES.has(entity?.name)))
       );
       if (isEntityWindowOpen && bot?.currentWindow) return blocked('window_busy');
+
+      // #78: Guard against opening trade windows on baby, unemployed (0), or nitwit (11) villagers
+      if (entity.name === 'villager' && want.window !== false) {
+        const isBaby = entity.isBaby === true || entity.metadata?.[16] === true;
+        const vData = entity.villagerData ?? entity.metadata?.[18];
+        const rawProf = vData?.villagerProfession ?? vData?.profession ?? entity.profession ?? null;
+        const nonTradableProf = rawProf === 0 || rawProf === 11 || rawProf === 'none' || rawProf === 'nitwit' ||
+          rawProf === 'minecraft:none' || rawProf === 'minecraft:nitwit';
+        if (isBaby || nonTradableProf) {
+          return blocked('villager_not_tradable', { entityId: entity.id });
+        }
+      }
+      // #98: Precondition guard for untamed mount inventory or unsaddled pig/strider
+      if (MOUNTABLE_WINDOW_ENTITIES.has(entity?.name) && posture === 'sneak' && !isTamedEntity(entity)) {
+        return blocked('mount_not_tamed', { entityId: entity.id });
+      }
+      if ((entity.name === 'pig' || entity.name === 'strider') && posture !== 'sneak') {
+        const saddleIdx = entity.name === 'strider' ? 19 : 17;
+        const hasSaddleFlag = entity.metadata?.[saddleIdx];
+        if (hasSaddleFlag === false || hasSaddleFlag === 0) {
+          return blocked('mount_missing_saddle', { entityId: entity.id });
+        }
+      }
 
       let sneaking = false;
       try {
@@ -380,11 +403,43 @@ async function executeGenericBlockInteract(driver: any, op: any, ctx: any) {
     if (doorDenied) return doorDenied;
   }
 
-  const isWindowOpen = Boolean(want.window && !willSneak && isWindowBlock(liveBlock.name));
+  const isOpeningContainer = Boolean(!willSneak && isWindowBlock(liveBlock.name));
+  const isWindowOpen = Boolean(want.window && isOpeningContainer);
   if (isWindowOpen && bot?.currentWindow) return blocked('window_busy');
   const chestPartner = !willSneak && (liveBlock.name === 'chest' || liveBlock.name === 'trapped_chest')
     ? doubleChestPartnerPos(driver, targetPos, liveBlock)
     : null;
+  if (isOpeningContainer && (liveBlock.name === 'chest' || liveBlock.name === 'trapped_chest')) {
+    const isChestRoofBlocking = (pos: any) => {
+      const above = terrain.at(offset(pos, 0, 1, 0));
+      if (!above?.loaded || !above.isFullBlock) return false;
+      const n = above.name ?? '';
+      if (n.endsWith('glass') || n.endsWith('_leaves') || n === 'ice' || n === 'packed_ice' || n === 'blue_ice' ||
+          n === 'glowstone' || n === 'sea_lantern' || n === 'slime_block' || n === 'honey_block' ||
+          n === 'tnt' || n === 'beacon' || n === 'redstone_lamp') return false;
+      return true;
+    };
+    if (isChestRoofBlocking(targetPos)) {
+      return blocked('chest_blocked_above', { pos: offset(targetPos, 0, 1, 0) });
+    }
+    if (chestPartner && isChestRoofBlocking(chestPartner)) {
+      return blocked('chest_blocked_above', { pos: offset(chestPartner, 0, 1, 0) });
+    }
+  }
+  if (isOpeningContainer && state.args?.ignorePiglinGuard !== true) {
+    const piglinVerdict = checkPiglinSensitivity({
+      action: 'open_container',
+      blockName: liveBlock.name,
+      dimension,
+      pos: targetPos,
+      nearbyEntities: Object.values(bot.entities ?? {}),
+    });
+    if (!piglinVerdict.allowed) {
+      return blocked(piglinVerdict.reason ?? 'piglin_guarded_container', {
+        ...(piglinVerdict.piglinId != null ? { piglinId: piglinVerdict.piglinId } : {}),
+      });
+    }
+  }
   if (chestPartner) {
     const livePartnerDenied = authUse([chestPartner], { bufferRadius: isWindowOpen ? 0 : 1 });
     if (livePartnerDenied) return livePartnerDenied;
@@ -750,6 +805,30 @@ async function executeGenericBlockInteract(driver: any, op: any, ctx: any) {
   if (isGenericBlockPlace) {
     await reconcilePlacementSlot(driver, op, useRes, { activeSlot, heldName });
   }
+  if (isBedUse) {
+    if (useRes.confirmed === true || useRes.observed?.slept === true) {
+      return { ...useRes, bedStatus: 'slept' };
+    }
+    const headPos = resolveBedHeadPos(terrain, targetPos);
+    const defs = driver.data?.entitiesByName;
+    const hasNearbyMonster = Object.values(bot.entities ?? {}).some((e: any) =>
+      e && e !== bot.entity && e.isValid !== false && e.position && isHostileEntity(e, defs) &&
+      Math.abs(e.position.x - (headPos.x + 0.5)) <= 8 &&
+      Math.abs(e.position.z - (headPos.z + 0.5)) <= 8 &&
+      Math.abs(e.position.y - headPos.y) <= 5
+    );
+    const isDayClear = bot.time?.isDay === true && !((bot.thunderState ?? 0) > 0);
+    const bedStatus = hasNearbyMonster ? 'monsters_nearby' : (isDayClear ? 'respawn_set_only' : 'not_possible_now');
+    return {
+      ...useRes,
+      bedStatus,
+      ...(useRes.status !== 'ok' && {
+        status: bedStatus === 'respawn_set_only' ? 'ok' : 'blocked',
+        reason: bedStatus,
+        effects: FX.CONFIRMED,
+      }),
+    };
+  }
   return useRes;
 }
 
@@ -842,7 +921,22 @@ export async function executeBlockUse(driver: any, op: any, state: any) {
     }
 
     // 4B. Ignition & Nether Portal (`flint_and_steel` / `fire_charge`)
-    if (heldName === 'flint_and_steel' || heldName === 'fire_charge') {
+    // Only route to ignition when target is NOT a normal interactive block (e.g. chest/furnace/door),
+    // or when explicitly sneaking / lighting a portal / campfire / candle / TNT.
+    const isExplicitIgniteTarget = Boolean(
+      posture === 'sneak' ||
+      want.portalFrame ||
+      want.block === 'fire' ||
+      want.block === 'soul_fire' ||
+      topBlock?.name === 'tnt' ||
+      topBlock?.name === 'campfire' ||
+      topBlock?.name === 'soul_campfire' ||
+      topBlock?.name === 'candle' ||
+      topBlock?.name?.endsWith('_candle') ||
+      topBlock?.name?.endsWith('_candle_cake')
+    );
+    if ((heldName === 'flint_and_steel' || heldName === 'fire_charge') &&
+        (!isInteractiveBlock(topBlock?.name) || isExplicitIgniteTarget)) {
       return await executeBlockIgnition(driver, op, subCtx);
     }
 

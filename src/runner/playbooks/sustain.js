@@ -348,6 +348,14 @@ export async function run(params = {}, ctx = {}) {
       const useBed = await helpers.retryOnReflexPause(() => mc.use({ via: 'block', aim: { pos: beds[0].pos }, autoApproach: true }));
       if (helpers.classifyReceipt(useBed).isUnknown) return blockedReceipt(helpers.mutationFailure(useBed));
       if (useBed?.status !== 'ok') { unresolved.push({ deficit: 'rest', reason: useBed?.reason ?? 'rest_failed' }); continue; }
+      if (useBed?.bedStatus === 'monsters_nearby' || useBed?.bedStatus === 'not_possible_now') {
+        unresolved.push({ deficit: 'rest', reason: useBed.bedStatus });
+        continue;
+      }
+      if (useBed?.bedStatus === 'respawn_set_only' && beforeSnap?.env?.dayPhase !== 'night' && beforeSnap?.env?.dayPhase !== 'dusk' && beforeSnap?.env?.weather !== 'thunder') {
+        unresolved.push({ deficit: 'rest', reason: 'respawn_set_only' });
+        continue;
+      }
       const totalWaitMs = Math.max(0, params.sleepWaitMs ?? 6500);
       let waited = 0, seenSleeping = false, daySkipped = false, afterSnap = beforeSnap;
       do {
@@ -372,8 +380,8 @@ export async function run(params = {}, ctx = {}) {
         if (stillSleeping && !daySkipped) restMeta = { sleeping: true, nightSkipped: false, note: 'waiting_other_players' };
         else if (daySkipped) restMeta = { sleeping: false, nightSkipped: true };
       } else {
-        let failReason = 'sleep_not_confirmed';
-        if (typeof mc.find === 'function') {
+        let failReason = useBed?.bedStatus === 'respawn_set_only' ? 'respawn_set_only' : 'sleep_not_confirmed';
+        if (failReason === 'sleep_not_confirmed' && typeof mc.find === 'function') {
           const hostiles = await mc.find({ kind: 'entities', category: 'hostile', radius: 10, limit: 4 }).catch(() => []);
           if (Array.isArray(hostiles) && hostiles.length > 0) failReason = 'monsters_nearby';
         }

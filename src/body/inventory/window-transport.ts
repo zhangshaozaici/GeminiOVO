@@ -406,8 +406,19 @@ export const windowTransportMethods = {
     let cursorRecovered=false;
     if (!cursorCleanAtEnd && valid()) {
       const heldCursor=scope.cursor()??window.selectedItem;
+      const resSlot=inferCraftingResultSlot(window,scope.player);
+      const isShulkerWin=/shulker/i.test(String(window?.type??''));
+      const heldIsShulker=Boolean(heldCursor?.name && (heldCursor.name==='shulker_box' || String(heldCursor.name).endsWith('_shulker_box')));
+      const invStart=scope.player ? STORAGE_SLOTS_START : (Number.isInteger(window.inventoryStart) ? window.inventoryStart : Math.max(0,totalSlots-36));
+      const invEnd=scope.player ? Math.min(totalSlots,STORAGE_SLOTS_END+1) : totalSlots;
+      const isWritableRecoverySlot=(idx: any)=>{
+        if (idx<0 || idx>=totalSlots || idx===resSlot) return false;
+        if (scope.player) return idx>=STORAGE_SLOTS_START && idx<=STORAGE_SLOTS_END;
+        if (isShulkerWin && heldIsShulker && idx<invStart) return false;
+        return true;
+      };
       const canStackSlot=(idx: any)=>{
-        if (idx<0 || idx>=totalSlots) return false;
+        if (!isWritableRecoverySlot(idx)) return false;
         const cur=scope.slot(idx)??window.slots?.[idx]??null;
         if (!cur) return true;
         return heldCursor && itemVariantKey(cur)===itemVariantKey(heldCursor) &&
@@ -415,13 +426,17 @@ export const windowTransportMethods = {
       };
       let recSlot=canStackSlot(from) ? from : null;
       if (recSlot==null) {
-        const invStart=scope.player ? STORAGE_SLOTS_START : (window.inventoryStart ?? 0);
-        for (let i=invStart;i<totalSlots;i++) {
-          if (!(scope.slot(i)??window.slots?.[i]??null)) { recSlot=i; break; }
+        for (let i=invStart;i<invEnd;i++) {
+          if (isWritableRecoverySlot(i) && !(scope.slot(i)??window.slots?.[i]??null)) { recSlot=i; break; }
         }
         if (recSlot==null) {
+          for (let i=invStart;i<invEnd;i++) {
+            if (canStackSlot(i)) { recSlot=i; break; }
+          }
+        }
+        if (recSlot==null && !scope.player) {
           for (let i=0;i<invStart;i++) {
-            if (!(scope.slot(i)??window.slots?.[i]??null)) { recSlot=i; break; }
+            if (isWritableRecoverySlot(i) && !(scope.slot(i)??window.slots?.[i]??null)) { recSlot=i; break; }
           }
         }
       }

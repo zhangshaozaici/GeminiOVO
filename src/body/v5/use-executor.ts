@@ -72,6 +72,9 @@ export async function executeUse(driver: any, args: Record<string, any> = {}, ct
     if (gesture !== 'release' && gesture !== 'cancel' && bot.currentWindow) {
       return blocked('window_busy');
     }
+    if (gesture !== 'release' && gesture !== 'cancel' && driver.ledger?.inventoryStateStale && typeof driver.syncPlayerInventory === 'function') {
+      await driver.syncPlayerInventory(op, () => !driver.ledger.inventoryStateStale, 500).catch(() => {});
+    }
 
     let prepMutated = false;
     if (Array.isArray(args.prep) && args.prep.length > 0 && typeof driver.executePrepSteps === 'function') {

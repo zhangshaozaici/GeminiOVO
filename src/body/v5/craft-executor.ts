@@ -5,6 +5,7 @@ import { sendBlockPlace } from '../protocol/input-763.js';
 import { Goals } from '../navigation/index.js';
 import { cell, distance, key } from '../navigation/terrain.js';
 import { STORAGE_SLOTS_END, STORAGE_SLOTS_START, itemVariantKey, simulateCraft } from '../inventory/capacity.js';
+import { isHighValueEnchanted } from '../inventory/item-ref.js';
 import {
   DIG_CLICK_TIMEOUT,
   abortable,
@@ -215,6 +216,24 @@ export const craftExecutorMethods = {
       }
       if(count>1 && ledger.inventoryStateStale) throw wholeNotSent(error(E.BODY_BUSY,'Craft inventory is not synchronized.',undefined));
       const recipeSpec=recipeInventory(recipe,item,count,bot.registry,ctx.recipe?.returns);
+      if (ctx?.allowEnchantedIngredients !== true) {
+        const mult = Number.isFinite(recipeSpec.count) ? recipeSpec.count : count;
+        for (const [ingName, perCraftQty] of Object.entries(recipeSpec.cost ?? {})) {
+          const reqQty = Number(perCraftQty) * mult;
+          let plainCount = 0;
+          let enchantedCount = 0;
+          for (let sIdx = STORAGE_SLOTS_START; sIdx <= STORAGE_SLOTS_END; sIdx++) {
+            const st = ledger.item?.(sIdx) ?? ledger.slots?.get?.(sIdx);
+            if (!st || st.name !== ingName || !(st.count > 0)) continue;
+            if (isHighValueEnchanted(st)) enchantedCount += st.count;
+            else plainCount += st.count;
+          }
+          if (plainCount < reqQty && enchantedCount > 0) {
+            throw wholeNotSent(new ContractError(E.BAD_ARGUMENT, `Refusing to consume enchanted ${ingName} during craft.`,
+              { details: { reason: 'enchanted_ingredient_protected', item: ingName } }));
+          }
+        }
+      }
       const capacity=simulateCraft(ledger,recipeSpec,this.data);
       if(!capacity.ok) {
         if(capacity.reason==='inventory_full')throw inventoryFull();

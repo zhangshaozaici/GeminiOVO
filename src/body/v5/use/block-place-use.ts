@@ -61,8 +61,14 @@ export async function executeExplicitBlockPlace(driver: any, op: any, ctx: any) 
   let preOcc = findOccupiedCell();
   if (preOcc) return blocked('occupied_by_entity', { pos: preOcc });
 
-  const needsSturdySupport = spec.kind === 'torch';
-  if ((needsSturdySupport || spec.kind === 'crop') && fpCells.some((c: any) => {
+  const FRAGILE_STURDY_KINDS = new Set(['torch', 'door', 'attachable', 'floor']);
+  const FRAGILE_STURDY_BLOCKS = new Set(['ladder', 'rail', 'powered_rail', 'detector_rail', 'activator_rail', 'redstone_wire', 'repeater', 'comparator']);
+  const needsSturdySupport = FRAGILE_STURDY_KINDS.has(spec.kind) || FRAGILE_STURDY_BLOCKS.has(spec.block) ||
+    spec.block?.endsWith('_pressure_plate') || spec.block?.endsWith('_button');
+  const cannotPlaceInWater = spec.kind === 'torch' || spec.kind === 'crop' || spec.block === 'redstone_wire' ||
+    spec.block === 'repeater' || spec.block === 'comparator' || spec.block?.endsWith('_carpet') ||
+    spec.block === 'lever' || spec.block?.endsWith('_button');
+  if (cannotPlaceInWater && fpCells.some((c: any) => {
     const b = terrain.at(c);
     return b.isWater || b.isLava;
   })) {

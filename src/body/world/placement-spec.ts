@@ -746,7 +746,15 @@ export function compilePlacementSpec(terrain: any, entry: any) {
     if (expectedProps.part !== undefined && expectedProps.part !== 'foot') {
       badArg('Bed placement must be anchored at the foot cell (props.part cannot be "head").');
     }
-    const facing = expectedProps.facing ?? 'north';
+    let facing = expectedProps.facing;
+    if (!facing) {
+      facing = HORIZONTAL_FACINGS.find((dirName) => {
+        const d = DIR_VEC[dirName];
+        const hp = offset(anchor, d.x, 0, d.z);
+        const hb = terrain?.at?.(hp);
+        return hb && hb.loaded && (hb.isAir || hb.isReplaceable) && !hb.isHazard && !hb.isWater;
+      }) ?? 'north';
+    }
     const dir = DIR_VEC[facing];
     const headPos = offset(anchor, dir.x, 0, dir.z);
     const footProps = { ...expectedProps, facing, part: 'foot' };
@@ -898,6 +906,19 @@ export function compilePlacementSpec(terrain: any, entry: any) {
       : expectedProps.axis === 'y' ? ['down', 'up']
       : expectedProps.axis === 'z' ? ['north', 'south']
       : [...ALL_FACINGS];
+  } else if (block.endsWith('_sapling') || block === 'mangrove_propagule' || block === 'azalea' || block === 'flowering_azalea') {
+    kind = 'crop';
+    supportFaces = ['down'];
+    const SAPLING_SOIL = new Set(['grass_block', 'dirt', 'coarse_dirt', 'rooted_dirt', 'podzol', 'mycelium', 'moss_block', 'mud', 'muddy_mangrove_roots', 'farmland']);
+    if (block === 'mangrove_propagule') SAPLING_SOIL.add('clay');
+    allowSupport = (target: any, support: any) =>
+      supportDirection(target, support) === 'down' && SAPLING_SOIL.has(terrain.at(support)?.name);
+  } else if (block === 'crimson_fungus' || block === 'warped_fungus') {
+    kind = 'crop';
+    supportFaces = ['down'];
+    const FUNGUS_SOIL = new Set(['crimson_nylium', 'warped_nylium', 'mycelium', 'soul_soil', 'grass_block', 'dirt', 'coarse_dirt', 'rooted_dirt', 'podzol', 'moss_block', 'mud']);
+    allowSupport = (target: any, support: any) =>
+      supportDirection(target, support) === 'down' && FUNGUS_SOIL.has(terrain.at(support)?.name);
   } else if (isFloorOnlyBlock(block)) {
     kind = 'floor';
     supportFaces = ['down'];
