@@ -492,7 +492,7 @@ export class TripPlanner {
         // Account all prefix evaluation inside the same slice timing so cpuMs is honest.
         const primaryHit = (now() - wallStart) >= primaryTimeoutMs;
         const ready = (timing.cpuMs + Math.max(0, clock() - at) - cpuStart >= spec.firstSegmentMs) &&
-          (spec.firstSegmentMs < 20 || timing.slices >= 1 || primaryHit || timing.expanded >= 64);
+          (spec.firstSegmentMs < 20 || primaryHit || timing.expanded >= 64);
         if (!outcome && !best && allowPrefixPass && ready) {
           const cut = liveEntrance(false, allowEditPrefix && primaryHit) ?? (allowEditPrefix && primaryHit ? bestSoFarCut() : null);
           if (cut) {

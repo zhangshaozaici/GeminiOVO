@@ -14,6 +14,31 @@ import {
 
 import type { NavigationMovementsHost } from './movements-host.js';
 
+type SurfaceNearTerrain = {
+  surfaceAtXYZ?: (x: number, y: number, z: number) => number | null;
+  surfaceAt: (p: { x: number; y: number; z: number }) => number | null;
+  atXYZ?: (x: number, y: number, z: number) => { isSolidFloor?: boolean; maxY: number };
+  at: (p: { x: number; y: number; z: number }) => { isSolidFloor?: boolean; maxY: number };
+};
+
+function surfaceNear(t: SurfaceNearTerrain, hasSurfaceXYZ: boolean, hasAtXYZ: boolean, cx: number, refY: number, cz: number): number | null {
+  const base = Math.floor(refY);
+  const s0 = hasSurfaceXYZ && t.surfaceAtXYZ ? t.surfaceAtXYZ(cx, base, cz) : t.surfaceAt({ x: cx, y: base, z: cz });
+  if (s0 !== null && Math.abs(s0 - refY) <= 0.15) return s0;
+  const frac = refY - base;
+  if (frac >= 0.85) {
+    const sUp = hasSurfaceXYZ && t.surfaceAtXYZ ? t.surfaceAtXYZ(cx, base + 1, cz) : t.surfaceAt({ x: cx, y: base + 1, z: cz });
+    if (sUp !== null && Math.abs(sUp - refY) <= 0.15) return sUp;
+  } else if (frac <= 0.15) {
+    const bBelow = hasAtXYZ && t.atXYZ ? t.atXYZ(cx, base - 1, cz) : t.at({ x: cx, y: base - 1, z: cz });
+    if (bBelow.isSolidFloor && bBelow.maxY >= 0.85 && bBelow.maxY < 1 - 1e-6) {
+      const sDn = hasSurfaceXYZ && t.surfaceAtXYZ ? t.surfaceAtXYZ(cx, base - 1, cz) : t.surfaceAt({ x: cx, y: base - 1, z: cz });
+      if (sDn !== null && Math.abs(sDn - refY) <= 0.15) return sDn;
+    }
+  }
+  return null;
+}
+
 export function* groundCandidates(host: NavigationMovementsHost, from: any) {
   const { terrain: t, spec, graph } = host.stateFor(from);
     const hasAtXYZ = typeof t.atXYZ === 'function';
@@ -164,20 +189,12 @@ export function* terrainEdges(host: NavigationMovementsHost, from: any, t: any, 
   const hasAtXYZ = typeof t.atXYZ === 'function';
   const hasSurfaceXYZ = typeof t.surfaceAtXYZ === 'function';
   const fxFloor = Math.floor(from.x), fzFloor = Math.floor(from.z);
-  const surfaceNear = (cx: number, refY: number, cz: number) => {
-    const base = Math.floor(refY);
-    for (const py of [base, base + 1, base - 1]) {
-      const s = hasSurfaceXYZ ? t.surfaceAtXYZ(cx, py, cz) : t.surfaceAt({ x: cx, y: py, z: cz });
-      if (s !== null && Math.abs(s - refY) <= 0.15) return s;
-    }
-    return null;
-  };
   for (const [dx, dz] of diagonals) {
     const tx = from.x + dx, tz = from.z + dz;
     const txf = Math.floor(tx), tzf = Math.floor(tz);
-    const destY = !water ? surfaceNear(txf, from.y, tzf) : null;
-    const side1Y = destY !== null ? surfaceNear(Math.floor(from.x + dx), from.y, fzFloor) : null;
-    const side2Y = side1Y !== null ? surfaceNear(fxFloor, from.y, Math.floor(from.z + dz)) : null;
+    const destY = !water ? surfaceNear(t, hasSurfaceXYZ, hasAtXYZ, txf, from.y, tzf) : null;
+    const side1Y = destY !== null ? surfaceNear(t, hasSurfaceXYZ, hasAtXYZ, Math.floor(from.x + dx), from.y, fzFloor) : null;
+    const side2Y = side1Y !== null ? surfaceNear(t, hasSurfaceXYZ, hasAtXYZ, fxFloor, from.y, Math.floor(from.z + dz)) : null;
     const clear = destY !== null && side1Y !== null && side2Y !== null &&
       groundCorridor(t, stanceCenter(from), { x: tx + 0.5, y: destY, z: tz + 0.5 });
     if (clear) {
@@ -194,17 +211,24 @@ export function* terrainEdges(host: NavigationMovementsHost, from: any, t: any, 
     yield witness && host.edge(from, elevated, 'jump', 'jump', witness.ms, { stairJump: witness });
   }
   const fromBlock = hasAtXYZ ? t.atXYZ(from.x, from.y, from.z) : t.at(from);
-  for (const dy of [-1, 1]) {
-    const ty = fyFloor + dy;
-    const b = hasAtXYZ ? t.atXYZ(fxFloor, ty, fzFloor) : t.at({ x: fxFloor, y: ty, z: fzFloor });
-    if (!b.loaded) continue;
-    const clearBody = typeof t.hasBodyClearanceXYZ === 'function' ? t.hasBodyClearanceXYZ(fxFloor, ty, fzFloor, ty) : t.hasBodyClearance({ x: fxFloor, y: ty, z: fzFloor }, ty);
-    if (!clearBody) continue;
-    const topSurf = (hasSurfaceXYZ ? t.surfaceAtXYZ(fxFloor, ty, fzFloor) : t.surfaceAt({ x: fxFloor, y: ty, z: fzFloor }));
-    const climbExitTop = dy > 0 && fromBlock.name === 'scaffolding' && topSurf === ty;
-    const motion = water && host.spec.allowWater && b.isWaterVolume ? (dy > 0 ? 'swim_up' : 'swim_down') :
-      fromBlock.isClimbable && (b.isClimbable || (dy < 0 && topSurf === ty) || climbExitTop) ? 'climb' : null;
-    if (motion) yield host.edge(from, { x: fxFloor, y: ty, z: fzFloor, medium: motion === 'climb' ? (climbExitTop ? 'ground' : 'climb') : 'water' }, motion, motion, 340);
+  if ((water && host.spec.allowWater) || fromBlock.isClimbable) {
+    for (let dy = -1; dy <= 1; dy += 2) {
+      const ty = fyFloor + dy;
+      const b = hasAtXYZ ? t.atXYZ(fxFloor, ty, fzFloor) : t.at({ x: fxFloor, y: ty, z: fzFloor });
+      if (!b.loaded) continue;
+      const clearBody = typeof t.hasBodyClearanceXYZ === 'function' ? t.hasBodyClearanceXYZ(fxFloor, ty, fzFloor, ty) : t.hasBodyClearance({ x: fxFloor, y: ty, z: fzFloor }, ty);
+      if (!clearBody) continue;
+      let motion: string | null = null;
+      let climbExitTop = false;
+      if (water && host.spec.allowWater && b.isWaterVolume) {
+        motion = dy > 0 ? 'swim_up' : 'swim_down';
+      } else if (fromBlock.isClimbable) {
+        const topSurf = (hasSurfaceXYZ ? t.surfaceAtXYZ(fxFloor, ty, fzFloor) : t.surfaceAt({ x: fxFloor, y: ty, z: fzFloor }));
+        climbExitTop = dy > 0 && fromBlock.name === 'scaffolding' && topSurf === ty;
+        if (b.isClimbable || (dy < 0 && topSurf === ty) || climbExitTop) motion = 'climb';
+      }
+      if (motion) yield host.edge(from, { x: fxFloor, y: ty, z: fzFloor, medium: motion === 'climb' ? (climbExitTop ? 'ground' : 'climb') : 'water' }, motion, motion, 340);
+    }
   }
 }
 
