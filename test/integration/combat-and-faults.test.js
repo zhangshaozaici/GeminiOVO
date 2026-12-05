@@ -1054,3 +1054,93 @@ test('integration diagnostic hook: failure timeline formatter dumps last 15 flig
   assert.equal(seen.length, 1);
   assert.match(seen[0], /rpc\.mc\.observe/);
 });
+
+test('763 protocol: 40-slot MC 1.20.1 smithing table opens cleanly and mid-window respawn clears currentWindow (#74, #100)', { timeout: ciScale(20_000) }, async (t) => {
+  const world = new ProtocolWorld();
+  world.setBlock(p(2, 64, 0), 'smithing_table');
+  world.setSlot(36, 'netherite_ingot', 2);
+  const stack = await readyStack(t, world, { syncWaitMs: 5000 });
+  await withFailureTimeline(t, stack, async () => {
+    // Step 1 (#74): end-to-end 40-slot MC 1.20.1 smithing table open, observe, and clean close
+    const opened = await stack.core.call('run_script', {
+      request_id: 'open-smithing-1201',
+      code: `
+        const u = await mc.use({ via: 'block', aim: { pos: { x: 2, y: 64, z: 0 } }, want: { window: true } });
+        const w = await mc.observe({ what: 'window' });
+        const c = await mc.window({ action: 'close' });
+        return { u, w, c };
+      `,
+    });
+    const openedDone = opened.state === 'running' ? await stack.core.jobs.get(opened.job_id).done : opened;
+    assert.equal(openedDone.state, 'ok');
+    assert.equal(openedDone.returned?.u?.status, 'ok');
+    assert.equal(openedDone.returned?.w?.inventoryStart, 4);
+    assert.equal(openedDone.returned?.w?.slotCount, 40);
+    assert.ok(openedDone.returned?.w?.playerSlots?.some((s) => s.name === 'netherite_ingot' && s.count === 2 && s.stackSize === 64));
+    assert.equal(openedDone.returned?.c?.status, 'ok');
+    assert.equal(stack.driver.bot.currentWindow, null);
+
+    // Step 2 (#100): hold the 40-slot smithing window open inside an active script and fire respawn mid-window
+    const holdJob = stack.core.call('run_script', {
+      request_id: 'hold-smithing-for-respawn',
+      code: `
+        await mc.use({ via: 'block', aim: { pos: { x: 2, y: 64, z: 0 } }, want: { window: true } });
+        await mc.wait({ durationMs: 8000 });
+        return { unexpected: true };
+      `,
+    });
+    await until(
+      () =>
+        stack.driver.bot.currentWindow != null &&
+        stack.driver.ledger.current?.window === stack.driver.bot.currentWindow &&
+        !stack.driver.session?.expectingWindowOpen &&
+        stack.driver.session?.lastOpenedContainer?.windowId === stack.driver.bot.currentWindow.id &&
+        !stack.core.arbiter.lease?.write,
+      'smithing window settled open during active script',
+      5000,
+    );
+    const openWin = stack.driver.bot.currentWindow;
+    assert.equal(openWin.inventoryStart, 4);
+    assert.equal(openWin.slots.length, 40);
+
+    // Synchronous anti-masking probes sampled during respawn before stopControls() microtask runs.
+    let closedWin = null;
+    let winRightAfterRespawn = 'not_observed';
+    let closedWinDuringRespawn = 'not_observed';
+    let lastContainerDuringRespawn = 'not_observed';
+    let ledgerRightAfterRespawn = 'not_observed';
+    const closePacketsBefore = world.trace.filter((e) => e.dir === 'out' && e.name === 'close_window').length;
+
+    stack.driver.bot.once('windowClose', (w) => { closedWin = w; });
+    stack.driver.bot.once('respawn', () => {
+      winRightAfterRespawn = stack.driver.bot.currentWindow;
+      closedWinDuringRespawn = closedWin;
+      lastContainerDuringRespawn = stack.driver.session?.lastOpenedContainer ?? null;
+      ledgerRightAfterRespawn = stack.driver.ledger.current;
+    });
+
+    const epochBefore = stack.core.epoch;
+    world.respawn(p(0.5, 64, 0.5));
+    await until(() => stack.core.epoch > epochBefore && stack.core.state === 'ready', 'respawn ready after open window', 6000);
+    const holdRes = await holdJob;
+    const holdDone = holdRes.state === 'running' ? await stack.core.jobs.get(holdRes.job_id).done : holdRes;
+
+    assert.equal(holdDone.state, 'stopped');
+    assert.equal(stack.core.arbiter.dirty, false);
+    assert.equal(winRightAfterRespawn, null);
+    assert.equal(closedWinDuringRespawn, openWin);
+    assert.equal(lastContainerDuringRespawn, null);
+    assert.equal(ledgerRightAfterRespawn, null);
+    assert.equal(world.trace.filter((e) => e.dir === 'out' && e.name === 'close_window').length, closePacketsBefore);
+    assert.equal(stack.driver.bot.currentWindow, null);
+    assert.equal(stack.driver.ledger.current, null);
+
+    const after = await stack.core.call('run_script', {
+      request_id: 'post-respawn-window',
+      code: 'return await mc.observe({ what: "window" });',
+    });
+    const afterDone = after.state === 'running' ? await stack.core.jobs.get(after.job_id).done : after;
+    assert.equal(afterDone.state, 'ok');
+    assert.equal(afterDone.returned?.isPlayerInventory, true);
+  });
+});

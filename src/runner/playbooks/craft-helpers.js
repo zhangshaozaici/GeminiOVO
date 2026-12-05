@@ -21,7 +21,10 @@ function dependencyRecipes(item, bag) {
   if (item === 'torch') return ['coal', 'charcoal'].map((f) => recipe({ stick: 1, [f]: 1 }, false, 4));
   if (item === 'furnace') return STONE_MATERIALS.map((p) => recipe({ [p]: 8 }));
   if (item === 'blast_furnace') return [recipe({ furnace: 1, iron_ingot: 5, smooth_stone: 3 })];
-  if (item === 'smoker') return WOODS.map((w) => recipe({ furnace: 1, [`${w}_log`]: 4 }));
+  if (item === 'smoker') {
+    const smokerLogs = [...WOODS.filter((w) => w !== 'crimson' && w !== 'warped' && w !== 'bamboo').map((w) => `${w}_log`), 'crimson_stem', 'warped_stem'];
+    return smokerLogs.map((log) => recipe({ furnace: 1, [log]: 4 }));
+  }
   if (item === 'bucket') return [recipe({ iron_ingot: 3 })];
   if (item === 'shears') return [recipe({ iron_ingot: 2 }, false)];
   if (item === 'flint_and_steel') return [recipe({ flint: 1, iron_ingot: 1 }, false)];
@@ -435,12 +438,12 @@ export function createCraftHelpers(mc, _state, core, container = null) {
             const usedPlayer = new Map((win.playerSlots ?? []).filter((s) => s && s.slot >= 9 && s.slot <= 44).map((s) => [playerWindowSlot(s, invStart), { ...s }]));
             let chestPartial = false;
             const withdrawSlot = async (cSlot, qty) => {
-              const limit = cSlot.maxStackSize ?? 64;
+              const limit = cSlot.stackSize ?? cSlot.maxStackSize ?? getCatalog().maxStackSizeFor(cSlot.name);
               const dst = findWindowDestSlot(usedPlayer, invStart, invStart + 36, cSlot, limit);
               if (dst < 0) return 0;
               const cur = usedPlayer.get(dst);
               const quick = qty >= cSlot.count && windowCapacityFor(usedPlayer, invStart, invStart + 36, cSlot) >= cSlot.count;
-              const take = quick ? cSlot.count : Math.min(cSlot.count, qty, (cur?.maxStackSize ?? limit) - (cur?.count ?? 0));
+              const take = quick ? cSlot.count : Math.min(cSlot.count, qty, (cur?.stackSize ?? cur?.maxStackSize ?? limit) - (cur?.count ?? 0));
               if (take <= 0) return 0;
               const w = await activeMc.window(quick ? { action: 'quickMove', slot: cSlot.slot, ...fenceArgs } : { action: 'move', from: cSlot.slot, to: dst, count: take, ...fenceArgs });
               const proof = classifyReceipt(w);

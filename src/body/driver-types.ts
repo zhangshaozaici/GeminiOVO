@@ -75,6 +75,8 @@ export interface DriverSession {
   lastDamageEventAt: number;
   lastVitalTrappedAt: number;
   lastShieldBlockEndAt: number;
+  shieldDisabledUntil: number;
+  itemCooldowns: Map<string, number>;
   absorption: number;
   lastDamageSourceId: any;
   lastDamageSourceAt: number | null;

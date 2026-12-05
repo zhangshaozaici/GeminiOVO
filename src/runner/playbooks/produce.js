@@ -69,6 +69,7 @@ const DO_NOT_AUTO_BURN = new Set([
   'chiseled_bookshelf', 'jukebox', 'note_block', 'loom', 'composter',
   'cartography_table', 'fletching_table', 'smithing_table', 'daylight_detector',
   'bow', 'crossbow', 'fishing_rod', 'lava_bucket',
+  'ladder', 'scaffolding', 'azalea', 'flowering_azalea', 'mangrove_propagule', 'bamboo_block', 'stripped_bamboo_block',
 ]);
 
 function isCharcoalBurnableWood(name) {
@@ -106,7 +107,7 @@ function pickBestFuelFromInventory(snap, catalog, excludeItem = null) {
 }
 
 const canAutoBurn = (item) => !DO_NOT_AUTO_BURN.has(item) &&
-  !/_(?:sword|pickaxe|axe|hoe|shovel|bed|boat|chest_boat|raft)$/.test(item);
+  !/_(?:sword|pickaxe|axe|hoe|shovel|bed|boat|chest_boat|raft|chest_raft|door|trapdoor|fence|fence_gate|sign|hanging_sign|stairs|slab|pressure_plate|button|wool|carpet|sapling|log|stem|wood|hyphae)$/.test(item);
 
 // Look at real stock, not just one preferred wood or ore name. A smelt step
 // reserves both the feedstock and the fuel before we spend either.

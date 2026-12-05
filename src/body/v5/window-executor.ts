@@ -176,6 +176,7 @@ function resolveWindowState(driver: any) {
         .map((s: any, slot: any) => (s ? {
           slot,
           ...structuredClone(s),
+          stackSize: s.stackSize ?? resolveMaxStackSize(s.name, driver.data),
           itemRef: makeItemRef(s, { epoch, containerRev, windowId: id, slot, registryData: driver.data }),
         } : null))
         .filter(Boolean)
@@ -185,6 +186,7 @@ function resolveWindowState(driver: any) {
     const windowSlot = playerWindowSlot(slot, inventoryStart, !isPlayerInventory);
     return {
       ...structuredClone(entry),
+      stackSize: entry.stackSize ?? resolveMaxStackSize(entry.name, driver.data),
       slot,
       windowSlot,
       itemRef: makeItemRef(entry, {
@@ -200,12 +202,14 @@ function resolveWindowState(driver: any) {
     ? [...driver.ledger.craftingSlots.entries()].map(([slot, entry]) => ({
         slot,
         ...structuredClone(entry),
+        stackSize: entry.stackSize ?? resolveMaxStackSize(entry.name, driver.data),
         itemRef: makeItemRef(entry, { epoch, containerRev, windowId: 0, slot, registryData: driver.data }),
       }))
     : [];
   const armorSlots = [...driver.ledger.armorSlots.entries()].map(([slot, entry]) => ({
     slot,
     ...structuredClone(entry),
+    stackSize: entry.stackSize ?? resolveMaxStackSize(entry.name, driver.data),
     itemRef: makeItemRef(entry, { epoch, containerRev, windowId: 0, slot, registryData: driver.data }),
   }));
   const cursor = (win ? current?.cursor : driver.session?.playerCursor) ?? null;

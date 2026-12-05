@@ -1,4 +1,5 @@
 import * as itemCatalog from '../../contracts/item-catalog.js';
+import * as itemCatalogExtra from '../../contracts/item-catalog-extra.js';
 import * as survivalCatalogs from '../../contracts/survival-catalogs.js';
 import * as blockClasses from '../../contracts/block-classes.js';
 import { classifyReceipt } from '../../contracts/protocol.js';
@@ -20,7 +21,7 @@ function defineGlobal(name: any, mod: any) {
   }
 }
 
-defineGlobal('__ITEM_CATALOG', itemCatalog);
+defineGlobal('__ITEM_CATALOG', { ...itemCatalog, ...itemCatalogExtra });
 defineGlobal('__SURVIVAL_CATALOGS', survivalCatalogs);
 defineGlobal('__PROTOCOL', { classifyReceipt });
 defineGlobal('__BOX_HELPERS', boxHelpersMod);

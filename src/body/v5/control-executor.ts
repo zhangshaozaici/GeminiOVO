@@ -119,7 +119,7 @@ export async function executeLook(driver: any, args: Record<string, any> = {}, c
  */
 export async function executeControl(driver: any, args: Record<string, any> = {}, ctx: Record<string, any> = {}) {
   const action = args.action;
-  if (action !== 'dismount' && !CONTROL_KEYS.has(action)) {
+  if (action !== 'dismount' && action !== 'wake' && !CONTROL_KEYS.has(action)) {
     throw wholeNotSent(error(E.BAD_ARGUMENT, `Unsupported control action "${action}".`, undefined));
   }
   const active = args.active ?? true;
@@ -195,6 +195,54 @@ export async function executeControl(driver: any, args: Record<string, any> = {}
       } finally {
         if (sneaking) bot.setControlState?.('sneak', false);
       }
+    }
+
+    if (action === 'wake') {
+      if (!bot.isSleeping) {
+        return { status: 'ok', woke: false, alreadyAwake: true, effects: FX.CONFIRMED };
+      }
+      guard();
+      op.markDispatched?.();
+      let wakePromise: any = undefined;
+      if (typeof bot.wake === 'function') {
+        wakePromise = bot.wake();
+      } else if (typeof bot._client?.write === 'function' && bot.entity?.id != null) {
+        bot._client.write('entity_action', { entityId: bot.entity.id, actionId: 2, jumpBoost: 0 });
+      }
+      op.markFirstInput?.();
+      op.mutationRecord?.markInput?.();
+      if (wakePromise && typeof wakePromise.then === 'function') {
+        try { await op.wait(wakePromise); } catch {}
+      }
+      if (bot.isSleeping) {
+        const deadline = Math.min(Math.max(durationMs || 800, 500), 1500);
+        let timer: any;
+        let onWake: any;
+        let onAbort: any;
+        try {
+          await new Promise<void>((resolve, reject) => {
+            onWake = () => {
+              if (!bot.isSleeping) resolve();
+              else queueMicrotask(() => { if (!bot.isSleeping) resolve(); });
+            };
+            onAbort = () => reject(abortReason(signal));
+            if (signal.aborted) { onAbort(); return; }
+            bot.on?.('wake', onWake);
+            signal.addEventListener('abort', onAbort, { once: true });
+            timer = setTimeout(resolve, deadline);
+            if (!bot.isSleeping) resolve();
+          });
+        } finally {
+          clearTimeout(timer);
+          if (onWake) bot.off?.('wake', onWake);
+          if (onAbort) signal.removeEventListener('abort', onAbort);
+        }
+      }
+      return {
+        status: bot.isSleeping ? 'unconfirmed' : 'ok',
+        woke: !bot.isSleeping,
+        effects: bot.isSleeping ? FX.UNKNOWN : FX.CONFIRMED,
+      };
     }
 
     guard();

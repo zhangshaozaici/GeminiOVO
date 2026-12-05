@@ -57,14 +57,20 @@ function resolveTargetSpec(params, helpers = null) {
     addBlock(clean);
   }
   for (const item of items) {
+    const ingotBlocks = INGOT_BLOCK_FALLBACK[item] ?? null;
     if (explicitBlocks.length === 0) {
-      const mapped = INGOT_BLOCK_FALLBACK[item]
+      const mapped = ingotBlocks
         ?? (Object.hasOwn(cropSources(), item) ? [cropSources()[item]] : null)
         ?? (cat?.resolveBlockMatchNames ? cat.resolveBlockMatchNames(item) : [item]);
       for (const b of mapped) addBlock(b);
     }
     const prods = cat?.resolveHarvestProducts ? cat.resolveHarvestProducts(item) : [item];
     for (const d of prods) dropItems.add(d);
+    if (ingotBlocks && cat?.resolveHarvestProducts) {
+      for (const b of ingotBlocks) {
+        for (const d of cat.resolveHarvestProducts(b)) dropItems.add(d);
+      }
+    }
   }
   if (items.length === 0) {
     for (const b of explicitBlocks) {
@@ -357,11 +363,11 @@ export async function run(params = {}, ctx = {}) {
     if (empty >= minSlots) return true;
     if (quotas || params.minEmptySlots != null || params.workY != null) return false;
     const stacks = Object.entries(snap.inventory ?? {}).filter(([name, n]) => n > 0 && spec.matchesItem(name) && !h.catalog.isNonStackableItem(name));
-    if (stacks.some(([, n]) => n % 64 !== 0)) return true;
+    if (stacks.some(([name, n]) => n % h.catalog.maxStackSizeFor(name) !== 0)) return true;
     if (!stacks.length) return false;
     const view = await mc.observe({ what: 'window' });
     return (view?.playerSlots ?? []).some((slot) => slot.slot >= 9 && slot.slot <= 44 &&
-      spec.matchesItem(slot.name) && slot.count < (slot.maxStackSize ?? 64));
+      spec.matchesItem(slot.name) && slot.count < (slot.stackSize ?? slot.maxStackSize ?? h.catalog.maxStackSizeFor(slot.name)));
   };
   const roomFailure = () => {
     const keepItems = [...new Set([...names, ...Object.keys(snap.inventory ?? {}).filter(spec.matchesItem)])];

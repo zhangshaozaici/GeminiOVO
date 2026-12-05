@@ -10,9 +10,11 @@ export const directions = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 export const diagonals = [[1, 1], [1, -1], [-1, 1], [-1, -1]];
 export const adjacent = [[0, 1, 0], [0, -1, 0], ...directions.map(([x, z]) => [x, 0, z])];
 export const naturalScaffolds = [
-  'cobblestone', 'cobbled_deepslate', 'dirt', 'netherrack', 'stone', 'deepslate', 'tuff', 'sandstone',
+  'cobblestone', 'cobbled_deepslate', 'dirt', 'coarse_dirt', 'rooted_dirt', 'netherrack', 'stone', 'deepslate', 'tuff', 'sandstone', 'red_sandstone',
   'oak_planks', 'spruce_planks', 'birch_planks', 'jungle_planks', 'acacia_planks', 'dark_oak_planks',
-  'basalt', 'blackstone', 'andesite', 'granite', 'diorite',
+  'mangrove_planks', 'cherry_planks', 'bamboo_planks', 'crimson_planks', 'warped_planks',
+  'basalt', 'smooth_basalt', 'blackstone', 'soul_soil', 'nether_bricks', 'dripstone_block', 'moss_block', 'calcite', 'terracotta',
+  'andesite', 'granite', 'diorite',
 ];
 export const MAX_DOOR_USES = 12;
 export const EMPTY_MAP = new Map();

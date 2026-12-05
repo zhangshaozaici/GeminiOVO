@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { DEFAULT_ENCHANT_WEIGHTS } from '../../contracts/index.js';
 import { itemVariantKey } from './capacity.js';
 import { extractItemDamage, extractItemEnchants } from './player-slots.js';
 
@@ -9,34 +10,6 @@ function normalizeEnchants(enchants: any): Array<[string, number]> {
     .filter(([name]) => Boolean(name))
     .sort((a, b) => a[0].localeCompare(b[0]) || a[1] - b[1]);
 }
-
-const DEFAULT_ENCHANT_WEIGHTS: Readonly<Record<string, number>> = Object.freeze({
-  mending: 30,
-  silk_touch: 28,
-  fortune: 26,
-  looting: 24,
-  infinity: 24,
-  sharpness: 14,
-  smite: 10,
-  bane_of_arthropods: 6,
-  power: 14,
-  efficiency: 12,
-  protection: 12,
-  unbreaking: 10,
-  feather_falling: 10,
-  respiration: 10,
-  aqua_affinity: 10,
-  depth_strider: 10,
-  fire_aspect: 8,
-  flame: 8,
-  punch: 6,
-  knockback: 4,
-  quick_charge: 12,
-  multishot: 16,
-  piercing: 10,
-  sweeping: 10,
-  thorns: 6,
-});
 
 function normalizedEnchantsOf(item: any) {
   if (!item || typeof item !== 'object') return [];

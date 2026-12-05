@@ -331,18 +331,18 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'control',
     kind: 'write',
-    signature: 'mc.control(opts: { action: "forward"|"back"|"left"|"right"|"jump"|"sneak"|"sprint"|"dismount"; active?: boolean; durationMs?: number }): Promise<ControlResult>',
-    summary: 'Press or release an in-game movement/posture control for a bounded duration, or dismount a vehicle.',
+    signature: 'mc.control(opts: { action: "forward"|"back"|"left"|"right"|"jump"|"sneak"|"sprint"|"dismount"|"wake"; active?: boolean; durationMs?: number }): Promise<ControlResult>',
+    summary: 'Hold a movement/posture control, dismount a vehicle, or wake from bed.',
     params: [
-      { name: 'action', type: '"forward"|"back"|"left"|"right"|"jump"|"sneak"|"sprint"|"dismount"', required: true, description: 'Keyboard control action.' },
+      { name: 'action', type: '"forward"|"back"|"left"|"right"|"jump"|"sneak"|"sprint"|"dismount"|"wake"', required: true, description: 'Control action.' },
       { name: 'active', type: 'boolean', required: false, default: true, description: 'Whether control is pressed (released automatically after durationMs).' },
       { name: 'durationMs', type: 'number', required: false, default: 250, description: 'Hold duration in ms (0..5000).' },
     ],
-    returns: '{ status, action?, active?, dismounted?, effects }',
+    returns: '{ status, action?, active?, dismounted?, woke?, effects }',
     validate: (opts: any) => {
       assertPlainObject(opts, 'opts');
       rejectUnknownKeys(opts, ['action', 'active', 'durationMs']);
-      assertEnum(opts.action, ['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint', 'dismount'], 'action');
+      assertEnum(opts.action, ['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint', 'dismount', 'wake'], 'action');
       const active = opts.active ?? true;
       const durationMs = opts.durationMs ?? 250;
       assertBoolean(active, 'active');

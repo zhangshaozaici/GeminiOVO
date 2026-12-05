@@ -8,7 +8,7 @@ import { readDimensionTypes } from '../reflex/mineflayer-fall-water.js';
 import { ProjectileShotTracker, RANGED_DAMAGE_TYPES } from '../combat/projectile-763.js';
 import { isHostileEntity, isPlayerEntity } from '../../policy/entity-policy.js';
 import { DamageWindowTracker, getRegistryTables, sectionCoord } from '../world-query/index.js';
-import { equipmentSlots, handSlot, mapPlayerSetSlot, safeDroppedItem } from '../inventory/player-slots.js';
+import { equipmentSlots, handSlot, mapPlayerSetSlot, patchSmithingWindow1201, safeDroppedItem } from '../inventory/player-slots.js';
 import { itemVariantKey } from '../inventory/capacity.js';
 import type { DriverSession, MineflayerDriverHost } from '../driver-types.js';
 import { installDismountFix } from '../navigation/dismount-physics.js';
@@ -132,6 +132,9 @@ export const botEventBridgeMethods = {
     s.lastDamageEventAt=-Infinity;
     s.lastVitalTrappedAt=-Infinity;
     s.lastShieldBlockEndAt=-Infinity;
+    s.shieldDisabledUntil=0;
+    if (!s.itemCooldowns) s.itemCooldowns=new Map();
+    else if (mode==='connect' || mode==='respawn') s.itemCooldowns.clear();
     s.absorption=0;
     s.lastDamageSourceId=null;
     s.lastDamageSourceAt=null;
@@ -179,6 +182,17 @@ export const botEventBridgeMethods = {
       s.chunkEventSeq=(s.chunkEventSeq ?? 0)+1;
       this.autonomy.clearAnchor(ANCHOR_KINDS.WORK);
       this.autonomy.clearReturnIntent();
+      s.lastOpenedContainer=null;
+      s.expectingWindowOpen=false;
+      s.abandonedWindowOpen=null;
+      s.closingOrphanWindow=null;
+      s.playerCursor=null;
+      if (s.activeWindowClick) {
+        s.activeWindowClick.closed=true;
+        s.activeWindowClick.blocked=true;
+      }
+      s.activeWindowClick=null;
+      s.activeSyncWindow=null;
       s.ambience={ weather:undefined,weatherAt:-Infinity,dayPhase:undefined,dayPhaseAt:-Infinity,ownersInside:new Map(),ownerNearAt:-Infinity,tickCount:0 };
       s.shotTracker?.setEpoch?.(this.epoch);
       s.damageTracker?.reset(s.bot?.health,0);
@@ -415,8 +429,31 @@ export const botEventBridgeMethods = {
     });
     on(bot._client,'entity_status',(p: any)=>{
       if(p.entityStatus===3)s.combat?.closed.add(p.entityId);
+      if(p.entityStatus===30 && p.entityId===bot.entity?.id) {
+        const until=Date.now()+5000;
+        s.shieldDisabledUntil=Math.max(s.shieldDisabledUntil ?? 0,until);
+        s.itemCooldowns.set('shield',Math.max(s.itemCooldowns.get('shield') ?? 0,until));
+        sendReflex();
+      }
       s.combat?.tracker.onEntityStatus({epoch:this.epoch,entityId:p.entityId,
         entityUuid:bot.entities[p.entityId]?.uuid,status:p.entityStatus});
+    });
+    on(bot._client,'set_cooldown',(p: any)=>{
+      const rawId=p?.itemID ?? p?.itemId;
+      const itemName=rawId!=null ? (bot.registry?.items?.[rawId]?.name ?? String(rawId)) : null;
+      if(!itemName)return;
+      const ticks=Number(p?.cooldownTicks ?? p?.ticks ?? 0);
+      if(ticks>0) {
+        const until=Date.now()+ticks*50;
+        s.itemCooldowns.set(itemName,until);
+        if(itemName==='shield') {
+          s.shieldDisabledUntil=Math.max(s.shieldDisabledUntil ?? 0,until);
+          sendReflex();
+        }
+      } else {
+        s.itemCooldowns.delete(itemName);
+        if(itemName==='shield') s.shieldDisabledUntil=0;
+      }
     });
     const readDropInfo=(e: any): Record<string, any> | null=>{
       if(!e || e.name!=='item' || e.isValid===false || !e.position)return null;
@@ -572,6 +609,8 @@ export const botEventBridgeMethods = {
       event('lifecycle',{type:'death',...(hint && {deathPos:hint.pos,deathDimension:hint.dimension,deathAt:hint.at,lastDeathHint:hint})});
     });
     on(bot,'respawn',()=>{
+      const oldWin=bot.currentWindow ?? null;
+      bot.currentWindow=null;
       const dimension=bot.game?.dimension;
       const type=(s.dimension && dimension!==s.dimension) || s.respawnLevelChanged ? 'dimension' : 'respawn';
       if (type==='dimension') s.navigationMemory.edges.clear();
@@ -581,6 +620,9 @@ export const botEventBridgeMethods = {
         s.waitingPhysicsAfterRespawn=true;
       }
       this.ledger.reset();
+      if (oldWin) {
+        try { bot.emit?.('windowClose',oldWin); } catch {}
+      }
       this.autonomy.setEpoch?.(this.epoch,type,{ respawnPos:bot.entity?.position ? xyz(bot.entity.position) : null });
       event('lifecycle',{ type,dimension,...(s.levelId && { levelId:s.levelId }),
         ...(s.lastDeathHint && {lastDeathHint:s.lastDeathHint}) });
@@ -894,6 +936,11 @@ export const botEventBridgeMethods = {
         }
       }
     },true);
+    on(bot._client,'open_window',(p: any)=>{
+      if (bot.currentWindow && bot.currentWindow.id===p?.windowId) {
+        patchSmithingWindow1201(bot.currentWindow);
+      }
+    });
     on(bot._client,'craft_progress_bar',(p: any)=>{
       if (this.ledger.setWindowProperty(p.windowId, p.property, p.value)) {
         s.windowPropertyReceipt=(s.windowPropertyReceipt ?? 0)+1;
@@ -901,6 +948,7 @@ export const botEventBridgeMethods = {
       }
     });
     on(bot,'windowOpen',(win: any)=>{
+      patchSmithingWindow1201(win);
       if (win===bot.currentWindow) this.ledger.bindWindow(win);
       if (!win || s.expectingWindowOpen) return;
       const now=Date.now();

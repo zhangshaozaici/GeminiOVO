@@ -526,6 +526,9 @@ export class ProtocolWorld {
       if (!this.furnaces.has(key)) this.furnaces.set(key, { items: Array(3).fill(null), fuel: 0, smelted: 0 });
       this.window = { id: ++this.windowId, kind, items: this.furnaces.get(key).items };
       this.send('open_window', { windowId: this.window.id, inventoryType: 13, windowTitle: JSON.stringify({ text: 'Furnace' }) });
+    } else if (kind === 'smithing_table') {
+      this.window = { id: ++this.windowId, kind, items: Array(4).fill(null) };
+      this.send('open_window', { windowId: this.window.id, inventoryType: 20, windowTitle: JSON.stringify({ text: 'Upgrade Gear' }) });
     } else {
       this.window = { id: ++this.windowId, kind, items: Array(10).fill(null) };
       this.send('open_window', { windowId: this.window.id, inventoryType: 11, windowTitle: JSON.stringify({ text: kind }) });
@@ -747,7 +750,7 @@ export class ProtocolWorld {
       this.rejectedOccluded++;
       return;
     }
-    if (support === 'crafting_table' || support === 'chest' || support === 'furnace') {
+    if (support === 'crafting_table' || support === 'chest' || support === 'furnace' || support === 'smithing_table') {
       if (support === 'furnace' && distance(this.eye(), p(at.x + 0.5, at.y + 0.5, at.z + 0.5)) > 4.5) return;
       this.open(support, at);
       return;
