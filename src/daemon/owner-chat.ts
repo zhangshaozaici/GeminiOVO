@@ -493,10 +493,10 @@ export class OwnerChatController {
     if (slots) {
       const counts = new Map();
       let emptySlots = 0;
-      for (let slot = 9; slot <= 45; slot++) {
+      for (let slot = 5; slot <= 45; slot++) {
         const stack = slots[slot];
         if (!stack?.name) {
-          if (slot <= 44) emptySlots++;
+          if (slot >= 9 && slot <= 44) emptySlots++;
           continue;
         }
         const cleanName = String(stack.name).replace(/^minecraft:/, '');
@@ -510,6 +510,15 @@ export class OwnerChatController {
       const counts = new Map<string, number>();
       for (const [name, cnt] of Object.entries(snap.inventory)) {
         if ((cnt as number) > 0) counts.set(String(name).replace(/^minecraft:/, ''), cnt as number);
+      }
+      if (snap.equipment && typeof snap.equipment === 'object') {
+        for (const armorKey of ['head', 'torso', 'legs', 'feet']) {
+          const worn = snap.equipment[armorKey];
+          if (typeof worn === 'string' && worn) {
+            const cleanWorn = worn.replace(/^minecraft:/, '');
+            counts.set(cleanWorn, (counts.get(cleanWorn) ?? 0) + 1);
+          }
+        }
       }
       return { counts, emptySlots: Number.isFinite(snap.emptySlots) ? snap.emptySlots : null, stale: Boolean(snap.stale) };
     }

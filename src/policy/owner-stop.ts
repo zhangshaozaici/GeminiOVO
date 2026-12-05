@@ -29,7 +29,10 @@ const CN_DONT_MOVE_RE =
   /^(?:别|不要|先别|别再|不要再)\s*动(?:$|了|[\s,，!！.。~～;；:：]|(?:先|快|马上|给我|站着|待着|等|看|听|过来|回来|别))/;
 
 const CN_DONT_ACT_RE =
-  /^(?:别|不要|先别|别再|不要再)\s*(?:挖|砍|打|攻击|杀|射|拆|建|造|盖|放|倒|走|跑|追|干|弄|做|采|烧|炼|捡|扔|丢|继续)(?:了(?:$|[\s,，!！.。~～;；:：\u4e00-\u9fff])|(?:$|[\s,，!！.。~～;；:：]|(?:先|快|过来|回来|停|等)))/;
+  /^(?:别|不要|先别|别再|不要再)\s*(?:挖|砍|打|攻击|杀|射|拆|建|造|盖|放|倒|走|跑|追|干|弄|做|采|烧|炼|捡|扔|丢|继续)(?:[^\s,，!！.。~～;；:：？?]{0,6}了(?:$|[\s,，!！.。~～;；:：\u4e00-\u9fff])|(?:$|[\s,，!！.。~～;；:：]|(?:先|快|过来|回来|停|等)))/;
+
+const CN_SOFT_DISMISS_RE = /^(?:算了|没事(?:了)?|没关系|不用了|好吧)(?:[吧呀啊嘛]?)$/;
+const CONTINUE_OVERRIDE_RE = /(?:继续|接着|照常|照旧|不用停|别停|接着干|没事了|\b(?:keep\s+going|carry\s+on|continue|never\s*mind)\b)/i;
 
 const CN_STRICT_STOP_RE =
   /^(?:停停|停|暂停(?:一下|一会)?|取消|算了)(?:[吧呀啊嘛]?)(?:$|[\s,，!！.。~～;；:：])/;
@@ -115,5 +118,14 @@ export function isOwnerStopPhrase(text: any) {
     .filter(Boolean);
   if (clauses.length === 0) return false;
 
-  return clauses.some(isStopClause);
+  // #115: "算了，你继续挖吧" — a soft dismissal followed by an explicit continuation does not trigger emergency stop.
+  for (let i = 0; i < clauses.length; i++) {
+    if (!isStopClause(clauses[i])) continue;
+    const cnRest = clauses[i].replace(CN_LEAD_PREFIX_RE, '').trim();
+    if (CN_SOFT_DISMISS_RE.test(cnRest) && clauses.slice(i + 1).some((next) => CONTINUE_OVERRIDE_RE.test(next))) {
+      continue;
+    }
+    return true;
+  }
+  return false;
 }

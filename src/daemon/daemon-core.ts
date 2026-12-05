@@ -423,14 +423,29 @@ export class DaemonCore implements DaemonHost {
         this.disconnect().catch(()=>{}); return;
       }
       if (['death','respawn','dimension'].includes(type)) {
+        // #112: Capture death cause & coordinates BEFORE bumpEpoch clears _combatTrack and session state.
+        const deathCause=type==='death'
+          ? (e.deathCause ?? e.cause ?? (this.reflex as any)?.active?.hazard ?? (this.reflex as any)?.active?.ruleId ?? this._lastIssueReason ?? null)
+          : null;
+        const deathPos=type==='death' ? (e.deathPos ?? e.lastDeathHint?.pos ?? this._safeBodyPos() ?? null) : null;
+        const deathDimension=type==='death' ? (e.deathDimension ?? e.lastDeathHint?.dimension ?? this._safeBodyDimension() ?? null) : null;
         this.trace.record({
           cat:'conn', event:type, level:type==='death' ? 'error' : 'info',
           ok:type!=='death', urgent:type==='death',
-          detail:e.dimension ? { dimension:e.dimension } : null,
+          detail:(e.dimension || deathCause || deathPos) ? {
+            ...(e.dimension ? { dimension:e.dimension } : {}),
+            ...(deathCause ? { deathCause } : {}),
+            ...(deathPos ? { deathPos } : {}),
+            ...(deathDimension ? { deathDimension } : {}),
+          } : null,
         });
         this.stopLatch.onLifecycle(type);
         this._clearJobQueue(type);
         this._clearWorkAndReturnIntent(type);
+        // #113: Mark active pipeline cancelled on death/dimension so it transitions to CANCELLED and releases cleanly.
+        if ((type==='death' || type==='dimension') && this.active?.plan) {
+          this.active.planCancelled=true;
+        }
         this.projectManager?.updateTurnState?.({
           worldKey:this._activeWorldKey(),
           phase:type==='death' ? 'needs_decision' : 'idle',
@@ -441,10 +456,16 @@ export class DaemonCore implements DaemonHost {
         });
         this.bumpEpoch(type); this.setPhase(C.SPAWNING);
         if (type==='dimension' && e.dimension) this._syncDimension(e.dimension);
-        const deathAdvisories=type==='death' ? this._adviseForEvent('death',{ result:e }) : undefined;
+        const enrichedEvent=type==='death'
+          ? { ...e, ...(deathCause && { deathCause }), ...(deathPos && { deathPos }), ...(deathDimension && { deathDimension }) }
+          : e;
+        const deathAdvisories=type==='death' ? this._adviseForEvent('death',{ result:enrichedEvent }) : undefined;
         this.events.append(type,{
           connectionEpoch:this.epoch,
           ...(e.dimension?{ dimension:e.dimension }:{}),
+          ...(deathCause?{ deathCause }:{}),
+          ...(deathPos?{ deathPos }:{}),
+          ...(deathDimension?{ deathDimension }:{}),
           ...(deathAdvisories?{ advisories:deathAdvisories }:{}),
         },{ noise:false });
         const next=this.epoch;

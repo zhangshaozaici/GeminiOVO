@@ -88,7 +88,8 @@ export const reflexOrchestratorMethods = {
   },
   _syncProfileAnchorsAndPolicy(this: DaemonHost, profile: any) {
     const meta=this._getProfileMeta(profile);
-    const base=meta?.baseAnchor ?? meta?.home;
+    const hints=this._profileHints(meta);
+    const base=hints.home ?? meta?.baseAnchor ?? meta?.home;
     const dim=this._safeBodyDimension();
     for (const stack of this._autonomyStacks()) {
       if (typeof stack.setWorldProfile==='function') stack.setWorldProfile(profile);
@@ -105,7 +106,7 @@ export const reflexOrchestratorMethods = {
           radius:base.radius ?? 24,
           dimension:base.dimension ?? 'overworld',
           worldProfile:profile,
-          source:'profile',
+          source:meta?.home || meta?.baseAnchor ? 'profile' : 'memory',
         });
       } else {
         stack.clearAnchor?.('base');
@@ -113,7 +114,7 @@ export const reflexOrchestratorMethods = {
     }
     this.body.setAutonomyPolicy?.({
       autoDefend:meta?.autoDefend ?? true,
-      ...this._profileHints(meta),
+      ...hints,
       ...(meta?.fallWaterReflex===true && { fallWaterReflex:true }),
       ...(meta?.allowAutoDrop!==undefined && { allowAutoDrop:meta.allowAutoDrop }),
       ...(meta?.keepItems!==undefined && { keepItems:[...meta.keepItems] }),

@@ -963,6 +963,7 @@ export const jobQueueManagerMethods = {
           ...(yielded && { query_seq:job.yieldQuerySeq }),
           reason:result.effects===FX.UNKNOWN ? 'unknown_effects' :
             yielded ? 'owner_query_yield' : job.planBlocker?.reason ?? result.error?.code ?? job.revokeReason ?? 'pipeline_interrupted',
+          ...(job.planBlocker?.stall && { stall:job.planBlocker.stall }),
           requires_revision:result.effects===FX.UNKNOWN || job.planBlocker?.requires_revision===true,
         } : null;
         if (plan.state===P.NEEDS_ATTENTION && result.state===J.OK) {
