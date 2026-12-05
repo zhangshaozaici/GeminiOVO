@@ -557,8 +557,14 @@ export async function run(params = {}, ctx = {}) {
         const fatal = await sweep(snap.pos, 8);
         if (fatal || remaining() === 0) return finish(fatal);
         const entities = await mc.find({ kind: 'entities', ...(params.entityName && { name: params.entityName }), radius: range, limit: params.entityId != null ? 128 : 16 });
-        mobTargets = entities.filter((e) => e.category !== 'player' && e.type !== 'player' &&
-          (params.entityId == null || e.id === params.entityId));
+        const PROTECTED_NPCS = new Set(['villager', 'wandering_trader', 'iron_golem', 'allay']);
+        mobTargets = entities.filter((e) => {
+          if (e.category === 'player' || e.type === 'player') return false;
+          if (params.entityId != null) return e.id === params.entityId;
+          if (e.tamed === true || e.ownerUUID != null || e.hasCustomName === true) return false;
+          if (PROTECTED_NPCS.has(e.name) && params.entityName !== e.name) return false;
+          return true;
+        });
       }
       const target = mobTargets[0];
       if (!target) return finish(killed ? 'insufficient_mob_drops' : 'no_eligible_mob_killed');

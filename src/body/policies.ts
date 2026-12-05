@@ -123,9 +123,12 @@ export function chooseMiningTool({block,items=[],held=null,requirePick=false,req
   return choice ?? { item: null, timeMs: Infinity, costMs: Infinity, reason: 'pickaxe_tier' };
 }
 
-export function chooseFood(items: any,foods: any,{item,safeOnly=true}: Record<string, any>={}) {
+const HEALING_PRIORITY_FOODS = new Set(['enchanted_golden_apple', 'golden_apple']);
+
+export function chooseFood(items: any,foods: any,{item,safeOnly=true,preferHealing=false}: Record<string, any>={}) {
   if (item) return items.find((i: any)=>i.name===item && Boolean(foods?.[item]) && (!safeOnly || !RISKY_FOODS.has(item)))??null;
   return items.filter((i: any)=>foods?.[i.name] && (!safeOnly || !RISKY_FOODS.has(i.name))).sort((a: any,b: any)=>
+    (preferHealing ? Number(HEALING_PRIORITY_FOODS.has(b.name))-Number(HEALING_PRIORITY_FOODS.has(a.name)) : 0) ||
     Number(RISKY_FOODS.has(a.name))-Number(RISKY_FOODS.has(b.name)) || foods[b.name].foodPoints-foods[a.name].foodPoints || steady(a,b))[0]??null;
 }
 

@@ -200,8 +200,11 @@ export async function executeHeldUse(driver: any, op: any, state: any) {
       }
 
       if (isConsumable) {
-        driver._activeHold = holdState;
         const requiresFoodGain = isEdible && !ALWAYS_EDIBLE_FOODS.has(heldName) && !isDrinkable;
+        if (requiresFoodGain && Number.isFinite(bot.food) && bot.food >= 20) {
+          return blocked('already_full_food');
+        }
+        driver._activeHold = holdState;
         const eatStartedAt = Date.now();
         const eatWindowMs = Math.max(holdMs, 1600);
         const beforeSlotEntry = activeSlot != null ? driver.ledger.item(activeSlot) : null;

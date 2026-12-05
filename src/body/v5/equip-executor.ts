@@ -189,6 +189,13 @@ export const equipExecutorMethods = {
     };
     const dest=normDest ?? inferDest(targetName);
     const target=()=>dest==='hand' ? handSlot(bot) : (equipmentSlots as Record<string, number>)[dest];
+    if (dest==='head' || dest==='torso' || dest==='legs' || dest==='feet') {
+      const curWorn=ledger.item(target()) ?? bot.inventory?.slots?.[target()];
+      const curEnch=Array.isArray(curWorn?.enchants) ? curWorn.enchants : [];
+      if (curEnch.some((e: any)=>String(e?.name ?? e?.id ?? '').replace(/^minecraft:/,'')==='binding_curse')) {
+        return { status:'blocked',item:targetName,destination:dest,equipped:false,effects:FX.CONFIRMED,dispatch:'notSent',reason:'binding_curse_equipped' };
+      }
+    }
     const generation=ledger.windowGeneration, startSeq=target()>=5 && target()<=8 ? ledger.armorSeq : ledger.seq;
     const ok={ status:'ok',item:targetName,destination:dest,equipped:true,effects:FX.CONFIRMED };
     if (resolvedSlot==null && ledger.item(target())?.name===targetName) {

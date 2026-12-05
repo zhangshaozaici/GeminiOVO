@@ -9,6 +9,7 @@ import { forecastBankApproach, forecastBankStep, forecastParkour, forecastRunUpH
 import { planBreathEscape } from '../reflex/breath-plan.js';
 import { isEyeSubmerged, resolveRemainingAirMs } from '../world/work-quote.js';
 import { computeSwimControls, treadWaterSurface } from './water-locomotion.js';
+import { readEntityStatusEffects } from '../world-query/threat-sample.js';
 export { computeSwimControls };
 
 const require=createRequire(import.meta.url);
@@ -190,9 +191,12 @@ export class Locomotion {
   hazard({checkAir=true,breathPlan}: Record<string, any>={}) {
     const eye=this.eye();
     const foot=this.t.at(this.feet), head=this.t.at(eye);
+    const fx=readEntityStatusEffects(this.entity?.effects);
+    const hasFireRes=Boolean(fx.fire_resistance && fx.fire_resistance.duration>40);
     if (foot.isLava || head.isLava || this.entity.isInLava) return 'lava';
-    if ([foot.name,head.name].some(n=>n==='fire'||n==='soul_fire')) return 'fire';
+    if (!hasFireRes && [foot.name,head.name].some(n=>n==='fire'||n==='soul_fire')) return 'fire';
     if (head.isFullBlock) return 'suffocation';
+    if (fx.water_breathing || fx.conduit_power) return null;
     const ox=this.oxygenLevel();
     const airSupply=this.airSupply();
     if (isEyeSubmerged(this.t,eye) && (Number.isFinite(airSupply) ? airSupply<=150 : Number.isFinite(ox) && ox<=10)) {
@@ -242,6 +246,45 @@ export class Locomotion {
       if (occupied(edge,from) || !t.transitionBoxes({...from,y:this.feet.y},edge).every((b: any)=>
         permitted(t.obstacles(b),(h: any)=>t.obstacles(t.bodyBox(edge)).some((q: any)=>key(q.pos)===key(h.pos))))) continue;
       return {pos:{x:target.x,y:target.y,z:target.z},y,motion};
+    }
+    if (hazard==='lava' || hazard==='fire') {
+      const visited=new Set<string>([key(from)]);
+      const queue: Array<{ cur: any; firstStep: any; depth: number }> = [];
+      for (const dy of [0,1,-1]) for (const [x,z] of sides) {
+        const next=offset(from,x,dy,z);
+        const k=key(next);
+        if (visited.has(k) || exclude?.has(k)) continue;
+        const b=t.at(next), above=t.at(offset(next,0,1,0));
+        if (!b.loaded || b.isFullBlock || above.isFullBlock) continue;
+        if (b.isLava || b.name==='fire' || b.name==='soul_fire') {
+          visited.add(k);
+          queue.push({ cur:next, firstStep:{ pos:{x:next.x,y:next.y,z:next.z}, y:next.y, motion:'escape' }, depth:1 });
+        }
+      }
+      while (queue.length && visited.size<48) {
+        const { cur, firstStep, depth }=queue.shift()!;
+        if (depth>=5) continue;
+        for (const dy of [0,1,-1]) for (const [x,z] of sides) {
+          const cand=offset(cur,x,dy,z);
+          const ck=key(cand);
+          if (visited.has(ck)) continue;
+          const cb=t.at(cand);
+          if (!cb.loaded) continue;
+          const surf=t.surfaceAt(cand);
+          if (cb.isWaterVolume && t.hasBodyClearance(cand,cand.y) && t.breathable(this.eye(center(cand)))) {
+            return firstStep;
+          }
+          if (!cb.isLava && cb.name!=='fire' && cb.name!=='soul_fire' && surf!==null &&
+              t.breathable(this.eye({...cand,y:surf})) && Math.abs(surf-cur.y)<=1.25) {
+            return firstStep;
+          }
+          const above=t.at(offset(cand,0,1,0));
+          if (!cb.isFullBlock && !above.isFullBlock && (cb.isLava || cb.name==='fire' || cb.name==='soul_fire')) {
+            visited.add(ck);
+            queue.push({ cur:cand, firstStep, depth:depth+1 });
+          }
+        }
+      }
     }
     return null;
   }
@@ -380,7 +423,8 @@ export class Locomotion {
   canSprint() {
     const e=this.entity, bot=this.bot;
     return this.ex.spec.allowSprint && bot.food>6 && !bot.usingHeldItem && !this.source?.session?.shieldRaised &&
-      !bot.getControlState?.('sneak') && !e.isInWater && !e.isInLava && !e.isInWeb && !e.elytraFlying;
+      !bot.getControlState?.('sneak') && !e.isInWater && !e.isInLava && !e.isInWeb && !e.elytraFlying &&
+      !readEntityStatusEffects(e.effects).blindness;
   }
 
   async stepJump(from: any,to: any,{stop=true,runout=false}: Record<string, any>={}) {

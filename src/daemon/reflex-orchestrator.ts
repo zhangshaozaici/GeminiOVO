@@ -199,6 +199,8 @@ export const reflexOrchestratorMethods = {
     const silentRaw=pick('silent', undefined);
     const bypassWorkLeashRaw=pick('bypassWorkLeash', undefined);
     const urgentRetreatRaw=pick('urgentRetreat', undefined);
+    const rangedOrigins=src.rangedOrigins ?? payload.rangedOrigins;
+    const preferCoverRaw=pick('preferCover', undefined);
 
     if (typeof id!=='string' || typeof tier!=='number' || !Number.isFinite(tier)) return null;
     if (!args || typeof args!=='object' || Array.isArray(args)) return null;
@@ -211,6 +213,8 @@ export const reflexOrchestratorMethods = {
       ...(typeof urgentRaw==='boolean' ? { urgent:urgentRaw } : {}),
       ...(bypassWorkLeashRaw!==undefined ? { bypassWorkLeash:Boolean(bypassWorkLeashRaw) } : {}),
       ...(urgentRetreatRaw!==undefined ? { urgentRetreat:Boolean(urgentRetreatRaw) } : {}),
+      ...(Array.isArray(rangedOrigins) && rangedOrigins.length ? { rangedOrigins } : {}),
+      ...(preferCoverRaw!==undefined ? { preferCover:Boolean(preferCoverRaw) } : {}),
       ...(hazardConfirmed!==undefined ? { hazardConfirmed } : {}),
       ...(hazardActive!==undefined ? { hazardActive } : {}),
       ...(Number.isSafeInteger(targetId) ? { targetId } : {}),
@@ -606,6 +610,7 @@ export const reflexOrchestratorMethods = {
         ...(intent.bypassWorkLeash===true ? { bypassWorkLeash:true } : {}),
         ...(intent.urgentRetreat===true ? { urgentRetreat:true } : {}),
         ...(Array.isArray(intent.rangedOrigins) && intent.rangedOrigins.length ? { rangedOrigins:intent.rangedOrigins } : {}),
+        ...(intent.preferCover===true ? { preferCover:true } : {}),
         recordPhase:this.recordPhase,
       }));
       if (hardWatchdog) clearTimeout(hardWatchdog);

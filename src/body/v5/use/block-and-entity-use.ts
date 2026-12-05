@@ -305,10 +305,20 @@ async function executeGenericBlockInteract(driver: any, op: any, ctx: any) {
   } = state;
 
   const willSneak = posture === 'sneak';
+  const sneakingWithItem = Boolean(willSneak && (heldName || driver.ledger?.item?.(45)?.name));
   const preBlock = terrain.at(targetPos);
-  const isBedTarget = Boolean(!willSneak && preBlock?.name?.endsWith('_bed'));
+  const isBedTarget = Boolean(!sneakingWithItem && preBlock?.name?.endsWith('_bed'));
   if (isBedTarget && driver.bedWorks?.() === false) {
     return blocked('bed_explodes_in_dimension', { dimension });
+  }
+  const isUnsafeAnchor = (blk: any) => Boolean(
+    !sneakingWithItem &&
+    blk?.name === 'respawn_anchor' &&
+    driver.respawnAnchorWorks?.() === false &&
+    (Number(blk.properties?.charges ?? 0) > 0 || heldName !== 'glowstone')
+  );
+  if (isUnsafeAnchor(preBlock)) {
+    return blocked('respawn_anchor_explodes_in_dimension', { dimension });
   }
   if (isBedTarget && autoApproach) {
     const bedHeadPos = resolveBedHeadPos(terrain, targetPos);
@@ -355,8 +365,11 @@ async function executeGenericBlockInteract(driver: any, op: any, ctx: any) {
     });
   }
 
-  if (!willSneak && liveBlock.name?.endsWith('_bed') && driver.bedWorks?.() === false) {
+  if (!sneakingWithItem && liveBlock.name?.endsWith('_bed') && driver.bedWorks?.() === false) {
     return blocked('bed_explodes_in_dimension', { dimension });
+  }
+  if (isUnsafeAnchor(liveBlock)) {
+    return blocked('respawn_anchor_explodes_in_dimension', { dimension });
   }
 
   const isDoor = !willSneak && liveBlock.isWoodenDoorLike && liveBlock.name.endsWith('_door');

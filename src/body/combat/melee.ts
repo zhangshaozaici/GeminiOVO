@@ -1,35 +1,9 @@
-import { canSweepSafely, isHostileEntity, isNonCombatEntity, isPlayerEntity } from '../../policy/entity-policy.js';
+import { canSweepSafely, isHostileEntity, isNonCombatEntity, isPlayerEntity, isProtectedFriendlyEntity } from '../../policy/entity-policy.js';
 import { itemDamageUsed } from '../world-query/tool-snapshot.js';
 import { dist3d, entityPos, normalizeList } from './targeting.js';
 
-const PROTECTED_BYSTANDER_NAMES = Object.freeze(new Set([
-  'villager',
-  'wandering_trader',
-  'iron_golem',
-]));
-const TAMEABLE_PET_NAMES = Object.freeze(new Set([
-  'wolf',
-  'cat',
-  'parrot',
-  'horse',
-  'donkey',
-  'mule',
-  'llama',
-  'trader_llama',
-  'fox',
-  'allay',
-]));
-
 function isProtectedBystander(entity: any) {
-  if (!entity || typeof entity !== 'object') return false;
-  if (entity.tamed === true) return true;
-  if (typeof entity.name === 'string') {
-    if (PROTECTED_BYSTANDER_NAMES.has(entity.name)) return true;
-    if (TAMEABLE_PET_NAMES.has(entity.name) && (entity.owner != null || entity.ownerUUID != null || entity.ownerUuid != null)) {
-      return true;
-    }
-  }
-  return false;
+  return isProtectedFriendlyEntity(entity, { includeNeutralPack: true });
 }
 
 /**
@@ -189,17 +163,24 @@ function classifyMeleeWeapon(cleanName: any) {
   return null;
 }
 
-function sharpnessBonus(item: any) {
+const UNDEAD_MOBS = new Set(['zombie', 'zombie_villager', 'husk', 'drowned', 'skeleton', 'stray', 'wither_skeleton', 'zombified_piglin', 'zoglin', 'phantom', 'wither', 'skeleton_horse', 'zombie_horse']);
+const ARTHROPOD_MOBS = new Set(['spider', 'cave_spider', 'silverfish', 'endermite', 'bee']);
+
+function meleeEnchantDamageBonus(item: any, targetName: any = null) {
   if (!Array.isArray(item?.enchants)) return 0;
-  let maxLvl = 0;
+  let bonus = 0;
+  const cleanTarget = typeof targetName === 'string' ? targetName.replace(/^minecraft:/, '') : '';
   for (const e of item.enchants) {
     const name = String(e?.name ?? e?.id ?? '').replace(/^minecraft:/, '');
-    if (name === 'sharpness') {
-      const lvl = Number(e?.lvl ?? e?.level ?? 1);
-      if (Number.isFinite(lvl) && lvl > maxLvl) maxLvl = lvl;
-    }
+    const lvl = Number(e?.lvl ?? e?.level ?? 1);
+    if (!Number.isFinite(lvl) || lvl <= 0) continue;
+    if (name === 'sharpness') bonus += 0.5 * lvl + 0.5;
+    else if (name === 'smite' && UNDEAD_MOBS.has(cleanTarget)) bonus += 2.5 * lvl;
+    else if (name === 'bane_of_arthropods' && ARTHROPOD_MOBS.has(cleanTarget)) bonus += 2.5 * lvl;
+    else if (name === 'fire_aspect' && cleanTarget !== 'blaze' && cleanTarget !== 'zombified_piglin' && cleanTarget !== 'wither_skeleton' && cleanTarget !== 'magma_cube') bonus += 0.8 * lvl;
+    else if (name === 'sweeping') bonus += 0.35 * lvl;
   }
-  return maxLvl > 0 ? 0.5 * maxLvl + 0.5 : 0;
+  return bonus;
 }
 
 function isBetterWeaponCandidate(cand: any, best: any) {
@@ -217,7 +198,7 @@ function isBetterWeaponCandidate(cand: any, best: any) {
  * Selects the best melee weapon from inventory items.
  * When `avoidSweep` is true, excludes `*_sword` so melee attacks never trigger sweep damage onto nearby players or protected bystanders.
  */
-export function chooseMeleeWeapon(items: any[] = [], { avoidSweep = false, held = null }: Record<string, any> = {}) {
+export function chooseMeleeWeapon(items: any[] = [], { avoidSweep = false, held = null, targetName = null }: Record<string, any> = {}) {
   if (!Array.isArray(items) || items.length === 0) return null;
   let best = null;
   for (const item of items) {
@@ -235,7 +216,7 @@ export function chooseMeleeWeapon(items: any[] = [], { avoidSweep = false, held 
     if (!spec) continue;
     if (avoidSweep && spec.kind === 'sword') continue;
 
-    const damage = spec.baseDamage + sharpnessBonus(item);
+    const damage = spec.baseDamage + meleeEnchantDamageBonus(item, targetName);
     if (damage <= 1) continue;
     const score = damage / spec.periodS;
     const slot = Number.isInteger(item.slot) ? item.slot : null;

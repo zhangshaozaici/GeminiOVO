@@ -12,6 +12,7 @@ export function shouldAllowReflexEat({
   urgentMaintenanceReady = false,
   idleCheckpoint = false,
   inCombat = false,
+  hasAlwaysEdibleFood = false,
 }: Record<string, any> = {}) {
   // Hard gate: never initiate eating while in water.
   if (inWater) {
@@ -19,7 +20,7 @@ export function shouldAllowReflexEat({
   }
   const urgentEat = Boolean(
     food <= 6 ||
-    (health <= 10 && food < 20) ||
+    (health <= 10 && (food < 20 || hasAlwaysEdibleFood)) ||
     (health <= 12 && food <= 17 && takingUrgentDamage) ||
     (health < 12 && food < 18 && !underThreat)
   );

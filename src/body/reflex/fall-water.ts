@@ -366,9 +366,10 @@ export class FallWaterReflex {
         (Number.isFinite(f.plannedMinY) && p.y>=f.plannedMinY))
       return this.report();
     this.out.armed=true;
-    if (f.enabled!==true || f.allowed!==true || f.owner==null || f.ultrawarm!==false ||
+    if (f.enabled!==true || f.owner==null || f.ultrawarm!==false ||
         !(f.health>0) || typeof io.canWrite!=='function' || typeof io.use!=='function')
       return this.finish('policy_or_dimension');
+    if (f.allowed!==true) return this.report();
     const time=budget(f);
     if (!time) return this.finish('stale_or_missing_timing');
     const path=forecast(f,io);

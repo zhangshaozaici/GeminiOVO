@@ -1,4 +1,5 @@
-import { armorRank, armorSlotFor } from '../../contracts/index.js';
+import { armorRank, armorSlotFor, DEFAULT_ENCHANT_WEIGHTS } from '../../contracts/index.js';
+import { isDeflectableProjectile } from '../../policy/entity-policy.js';
 import { ARMOR_STATS } from '../world-query/threat-sample.js';
 import { itemDamageUsed } from '../world-query/tool-snapshot.js';
 import { escapeHeading, escapeRisk, laneObstruction, planFootwork, verifiedStep } from './footwork.js';
@@ -36,14 +37,40 @@ function isBrokenArmor(item: any, stats: any) {
   return false;
 }
 
-function scoreArmorItem(item: any) {
+export function hasBindingCurse(item: any) {
+  if (!item || typeof item !== 'object') return false;
+  const enchants = Array.isArray(item.enchants) ? item.enchants : [];
+  return enchants.some((e: any) => String(e?.name ?? e?.id ?? '').replace(/^minecraft:/, '') === 'binding_curse');
+}
+
+function isGoldenArmorName(name: any) {
+  return typeof name === 'string' && /^golden_(?:helmet|chestplate|leggings|boots)$/.test(name.replace(/^minecraft:/, ''));
+}
+
+export function scoreArmorItem(item: any) {
   if (!item?.name) return -Infinity;
   const stats = (ARMOR_STATS as Record<string, any>)[item.name] ?? null;
   const points = Number(item.armorPoints ?? stats?.armor ?? 0);
   const toughness = Number(item.armorToughness ?? stats?.toughness ?? 0);
   const rank = armorRank(item.name);
-  const enchants = Array.isArray(item.enchants) ? item.enchants.length : 0;
-  return points + toughness * 0.25 + rank * 0.1 + enchants * 0.35;
+  let enchantBonus = 0;
+  if (Array.isArray(item.enchants)) {
+    for (const e of item.enchants) {
+      const name = String(e?.name ?? e?.id ?? '').replace(/^minecraft:/, '');
+      const lvl = Math.max(1, Number(e?.lvl ?? e?.level ?? 1) || 1);
+      const weight = Object.hasOwn(DEFAULT_ENCHANT_WEIGHTS, name) ? DEFAULT_ENCHANT_WEIGHTS[name] : 4;
+      if (weight < 0) {
+        enchantBonus += weight;
+      } else if (name === 'protection') {
+        enchantBonus += lvl * 1.15;
+      } else if (name === 'blast_protection' || name === 'fire_protection' || name === 'projectile_protection') {
+        enchantBonus += lvl * 0.45;
+      } else {
+        enchantBonus += (weight / 20) * Math.sqrt(lvl);
+      }
+    }
+  }
+  return points + toughness * 0.25 + rank * 0.1 + enchantBonus;
 }
 
 function normalizeEquippedItem(raw: any) {
@@ -71,6 +98,15 @@ export const usableArmor = (item: any) => Boolean((item?.count ?? 1) > 0 && (ARM
  */
 export function chooseBetterArmor(items: any[] = [], equipment: Record<string, any> = {}, opts: Record<string, any> = {}) {
   let best = null;
+  const dim = typeof opts.dimension === 'string' ? opts.dimension.replace(/^minecraft:/, '') : '';
+  const preserveNetherGold = opts.preserveNetherGold === true || dim === 'the_nether';
+  const wornGoldSlots = new Set<string>();
+  if (preserveNetherGold) {
+    for (const s of ['head', 'torso', 'legs', 'feet']) {
+      const eq = readEquippedForSlot(equipment, s);
+      if (eq && isGoldenArmorName(eq.name)) wornGoldSlots.add(s);
+    }
+  }
 
   for (const item of items ?? []) {
     if (!item?.name || (item.count ?? 1) <= 0) continue;
@@ -78,8 +114,13 @@ export function chooseBetterArmor(items: any[] = [], equipment: Record<string, a
     if (!equipSlot) continue;
 
     const current = readEquippedForSlot(equipment, equipSlot);
+    if (current && hasBindingCurse(current)) continue;
+    if (hasBindingCurse(item) && !opts.allowBindingCurse) continue;
     if (current?.name === 'elytra' && !opts.allowReplaceElytra) continue;
     if (equipSlot === 'head' && current?.name === 'carved_pumpkin' && !opts.allowReplacePumpkin) continue;
+    if (preserveNetherGold && wornGoldSlots.size === 1 && wornGoldSlots.has(equipSlot) && !isGoldenArmorName(item.name)) {
+      continue;
+    }
 
     const stats = (ARMOR_STATS as Record<string, any>)[item.name] ?? null;
     if (!opts.allowBroken && isBrokenArmor(item, stats)) continue;
@@ -127,10 +168,19 @@ function needsRecovery(snapshot: any, recovering: any) {
   return snapshot.hp <= LOW_HP || snapshot.food < SPRINT_FOOD || (recovering && snapshot.hp < RECOVERED_HP);
 }
 
+const PASSIVE_DOT_CAUSES = new Set(['drowning', 'fire', 'on_fire', 'in_fire', 'poison', 'magic', 'wither']);
+
 export function evaluateCombatEatPreemption({ activeEat, snapshot, hazard, terrain, now, impacts, step }: Record<string, any> = {}) {
   if (!activeEat || now > activeEat.until) return { preempt: true, reason: 'eat_window_expired' };
   if (hazard) return { preempt: true, reason: 'fatal_hazard' };
-  const recent = snapshot.damageWindow.events?.some((e: any) => e.at > activeEat.startedAt && e.cause !== 'drowning');
+  const effects = snapshot.effects ?? {};
+  const hasPassiveDotEffect = Boolean(effects.poison || effects.wither || snapshot.isOnFire);
+  const recent = snapshot.damageWindow.events?.some((e: any) => {
+    if (e.at <= activeEat.startedAt) return false;
+    if (e.cause && PASSIVE_DOT_CAUSES.has(e.cause)) return false;
+    if (e.sourceId == null && hasPassiveDotEffect && (e.amount ?? 0) <= 2.5) return false;
+    return true;
+  });
   const impact = (impacts ?? imminentImpacts(snapshot, terrain)).find((i: any) =>
     i.ms <= activeEat.until - now && !stepBeatsImpact(step, i, snapshot, terrain));
   const reason = recent ? 'damage_during_eat' : impact?.kind;
@@ -164,13 +214,18 @@ function sameShieldArc(origin: any, face: any, from: any) {
 function chooseResponse({ snapshot, pressure, footwork, terrain, shieldAvailable, shieldWarmMs, face, fuseRun }: Record<string, any>) {
   const hp = snapshot.hp + snapshot.absorption;
   const hazardousFuse = pressure.nearby.find((i: any) => i.kind === 'creeper_fuse' && i.damage >= LOW_HP);
+  const heavyProjectile = pressure.nearby.find((i: any) =>
+    i.kind === 'projectile' && (i.damage >= LOW_HP || i.damage >= hp * 0.45 || i.source?.projectile?.name === 'fireball' || i.source?.projectile?.name === 'wither_skull'));
   const lethal = pressure.lethalImpact;
-  const serious = lethal && lethal.ms <= (hazardousFuse?.ms ?? Infinity) ? lethal : hazardousFuse;
+  const primaryCandidate = [lethal, hazardousFuse, heavyProjectile]
+    .filter(Boolean)
+    .sort((a: any, b: any) => a.ms - b.ms)[0] ?? null;
+  const serious = primaryCandidate;
   if (!serious) return { emergency: null, controlled: false };
   const burst = pressure.nearby.filter((i: any) => i.ms <= serious.ms);
   const shieldResidual = burst.reduce((sum: any, i: any) => sum +
-    (i.blockable && sameShieldArc(i.source.pos, serious.source.pos, snapshot.pos) ? 0 : i.damage), 0);
-  const canBlock = shieldAvailable && serious.blockable && shieldResidual < hp;
+    (i.blockable && i.ms >= shieldWarmMs && sameShieldArc(i.source.pos, serious.source.pos, snapshot.pos) ? 0 : i.damage), 0);
+  const canBlock = shieldAvailable && serious.blockable && serious.ms >= shieldWarmMs && shieldResidual < hp;
   const blockMs = canBlock ? shieldWarmMs + COMBAT_TICK_MS : Infinity;
   const survives = (step: any) => burst.reduce((sum: any, i: any) => sum +
     (i === fuseRun || stepBeatsImpact(step, i, snapshot, terrain) ? 0 : i.damage), 0) < hp &&
@@ -272,7 +327,17 @@ function decideCombatTick({
     !pressure.outmatched && snapshot.shieldRaised && guardingArcher;
   let shield = shieldAvailable && Boolean(lateFuse || !escaping &&
     (danger?.blockable && danger !== fuse && (!swarm || !projectile && danger === urgentMelee) || guardingArcher) || reangleWithShield);
-  const sprint = snapshot.food >= SPRINT_FOOD && !inWater;
+  const effects = snapshot.effects ?? {};
+  const sprint = snapshot.food >= SPRINT_FOOD && !inWater && !effects.blindness;
+  const deflectTarget = (snapshot.projectiles ?? []).find((p: any) => {
+    if (p?.id == null || !isDeflectableProjectile(p)) return false;
+    const d = Number.isFinite(p.dist) ? p.dist : (snapshot.pos && p.pos ? dist3d(snapshot.pos, p.pos) : Infinity);
+    if (d > 4.5) return false;
+    const imp = impacts.find((i: any) => i.kind === 'projectile' && i.source?.projectile === p);
+    const speed = p.velocity ? Math.hypot(p.velocity.x ?? 0, p.velocity.y ?? 0, p.velocity.z ?? 0) : 0;
+    const eta = Number.isFinite(p.etaMs) ? p.etaMs : (imp ? imp.ms : (speed > 0.05 ? Math.round((d / speed) * 50) : 9999));
+    return eta <= 900;
+  }) ?? null;
   const rangedStandoff = ranged && target?.entity.name === 'witch';
 
   const core = { snapshot, target, kit, recover, face, impacts, pressure, survivalMargin, sawDanger, threats,
@@ -291,10 +356,13 @@ function decideCombatTick({
     blockedHeading: failedRoute?.until > snapshot.now ? failedRoute.heading : null };
   let footwork = planFootwork(options);
   let coveredFuse = null;
+  const activeFuses = impacts.filter((i: any) => i.kind === 'creeper_fuse');
   if (fuse) {
     const continuing = Math.hypot(velocity?.x ?? 0, velocity?.z ?? 0) > 0.06 && !snapshot.shieldRaised;
     const run = !lateFuse || continuing || !shieldAvailable ? fuseRun(fuse, footwork, stepCtx, snapshot) : null;
-    if (run && !projectile) {
+    const runEscapesAllFuses = Boolean(run && activeFuses.every((f: any) =>
+      f === fuse || canCancelFuse(f.source, run.pos, terrain) || creeperBlastDamage(f.source, run.pos, terrain) === 0));
+    if (run && !projectile && runEscapesAllFuses) {
       footwork.step = run.keys.includes('forward') && !shield ? run : {
         ...run, keys: ['forward'], yaw: Math.atan2(snapshot.pos.x - run.pos.x, snapshot.pos.z - run.pos.z),
         travelMs: Math.hypot(run.pos.x - snapshot.pos.x, run.pos.z - snapshot.pos.z) * 1000 / (sprint ? 5.6 : 4.3),
@@ -315,7 +383,7 @@ function decideCombatTick({
     footwork.escapeRoute!.exposure.ranged < hold.exposure.ranged;
   const disposition = retreat ? (underCover ? 'take_cover' : 'break_contact') :
     recover ? 'recover' : target && !unarmed ? 'fight' : 'none';
-  const base = { ...core, target, shield, ...footwork, ...response, disposition, rangedOrigins,
+  const base = { ...core, target, shield, deflectTarget, ...footwork, ...response, disposition, rangedOrigins,
     retreatTo: retreat ? escapeGoal : null, awayFrom: retreat ? face ?? snapshot.contacts[0]?.pos : null,
     reason: unarmed && sawDanger ? 'undergeared' : survivalMargin.reason ?? (recover ? 'combat_recover' : fuse ? 'creeper_fuse' :
       pressure.outmatched ? 'crossfire_or_swarm' : stillWithdrawing && sawDanger ? retreatReason :
@@ -347,7 +415,7 @@ function decideCombatTick({
       (!target.fuse || (!target.fuse.active && supported && exit)) && !(hold.ledge && !footwork.step.ledge)) {
     const meleeGap = !target.fuse && !target.profile.ranged &&
       target.dist - target.profile.reach > target.profile.closingSpeed * 0.4;
-    const jumpCrit = sprint && onGround && hold.jumpClear && !shield && !hold.ledge &&
+    const jumpCrit = sprint && !effects.blindness && onGround && hold.jumpClear && !shield && !hold.ledge &&
       Math.hypot(velocity?.x ?? 0, velocity?.z ?? 0) < 0.04 &&
       snapshot.contacts.length === 1 && target.reach <= 2.7 && (target.drinking || meleeGap) && !projectile;
     const sprintReset = sprint && !jumpCrit && Boolean(verifiedAdvance && (!target.fuse || exit));
@@ -438,7 +506,7 @@ export function planTacticalDefense(ctx: Record<string, any> = {}) {
   }
   if (target) return defend('engage', decision.recover ? 'combat_recover'
     : target.rangedLos ? (target.dist <= 3.5 ? 'ranged_close_counter' : 'ranged_rush') : 'fight_first');
-  const upgrade = snapshot.contacts.length === 0 && chooseBetterArmor(ctx.items, ctx.equipment);
+  const upgrade = snapshot.contacts.length === 0 && chooseBetterArmor(ctx.items, ctx.equipment, { dimension: ctx.dimension ?? ctx.threatSample?.scope?.dimension });
   return upgrade ? defend('equip_armor', 'calm_armor_upgrade', upgrade)
     : defend('none', snapshot.contacts.length ? 'no_visible_target' : 'calm');
 }
