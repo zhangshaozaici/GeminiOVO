@@ -10,12 +10,12 @@ GeminiOVO 是面向 **Antigravity 桌面端** 的本地 Minecraft Java 1.20.1 �
 
 | 任务类型 | 先读文档 | 覆盖内容 |
 | :--- | :--- | :--- |
-| 项目文档总入口与阅读协议 | [00. 顶层：项目文档索引与阅读协议](<docs/00. 顶层：项目文档索引与阅读协议.md>) | 7 篇现行单源文档地图、三域分工、01 背景、02 边界与 90 全局复盘 |
-| `v0.7.1` 架构、目录分工与内核机制 | [11. 架构：系统拓扑与内核机制](<docs/11. 架构：系统拓扑与内核机制.md>) | 进程拓扑、严格 TS 六层 169 模块依赖、寻路/同步跑酷、容错、飞行记录仪与记忆机制 |
-| 8 大生存 Playbook 索引 | [plugin/skills/play-minecraft/references/playbooks-index.md](plugin/skills/play-minecraft/references/playbooks-index.md) | 自动生成索引（400 写 / 1600 读配额、`boat`/`swim` 与 `~/.gemini-ovo/playbooks/` 热修） |
-| Bridge / Daemon / Runner / 契约 | [12. Spec：MCP 工具与脚本契约](<docs/12. Spec：MCP 工具与脚本契约.md>) | 8 MCP 工具（含 `memory`）、FIFO 排队、`pipeline.append`/`revise`、回合态与 21 错误码（含 `OBJECTIVE_BLOCKED`） |
+| 项目文档总入口与阅读协议 | [00. 顶层：项目文档索引与阅读协议](docs/00.%20顶层：项目文档索引与阅读协议.md) | 7 篇现行单源文档地图、三域分工、01 背景、02 边界与 90 全局复盘 |
+| `v0.7.1` 架构、目录分工与内核机制 | [11. 架构：系统拓扑与内核机制](docs/11.%20架构：系统拓扑与内核机制.md) | 进程拓扑、严格 TS 六层 170 模块依赖、寻路/同步跑酷、战斗/交互/生产闭环与记忆机制 |
+| 8 大生存 Playbook 索引 | [plugin/skills/play-minecraft/references/playbooks-index.md](plugin/skills/play-minecraft/references/playbooks-index.md) | 自动生成索引（400 写 / 1600 读配额、`boat`/`swim`/`barter` 与 `~/.gemini-ovo/playbooks/` 热修） |
+| Bridge / Daemon / Runner / 契约 | [12. Spec：MCP 工具与脚本契约](docs/12.%20Spec：MCP%20工具与脚本契约.md) | 8 MCP 工具（含 `memory`）、FIFO 排队、`pipeline.append`/`revise`、回合态与 21 错误码（含 `OBJECTIVE_BLOCKED`） |
 | 13 个 `mc.*` 原语签名索引 | [plugin/skills/play-minecraft/references/api-index.md](plugin/skills/play-minecraft/references/api-index.md) | 自动生成单页精简索引（`<= 12 KB`，含 `itemRef`、通用窗口与 `prep` 连招签名） |
-| 实测记录、问题单与离线基准 | [21. 报告：测试矩阵与历代真服对比](<docs/21. 报告：测试矩阵与历代真服对比.md>) | 真服局域网对比（含 7556 / 9142 / 12670 问题单）、自动化测试矩阵与 `docs/assets/records/` 原始 JSON |
+| 实测记录、问题单与离线基准 | [21. 报告：测试矩阵与历代真服对比](docs/21.%20报告：测试矩阵与历代真服对比.md) | 真服局域网对比（含 7556 / 9142 / 12670 问题单）、自动化测试矩阵与 `docs/assets/records/` 原始 JSON |
 | 游戏内驾驶与对话规范 | [plugin/skills/play-minecraft/SKILL.md](plugin/skills/play-minecraft/SKILL.md) | 三层渐进加载、Playbook/排队/记忆优先、语气参考（含 [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md)） |
 
 ## 架构红线
@@ -28,7 +28,7 @@ GeminiOVO 是面向 **Antigravity 桌面端** 的本地 Minecraft Java 1.20.1 �
 
 ## 当前状态与常用入口
 
-`v0.7.1`（预发布版；未通过长期真服流畅验收前统一使用 `0.x` 版本号，稳定后再切 `1.x` 正式版）保持 **13 原语、8 MCP 工具、8 个通用 Playbook**，全仓严格 TypeScript（`allowJs: false`、`strict: true`、`strictNullChecks: true`，14 个零导入 Playbook/Helper 开启 `checkJs: true` 并原样同步到 `dist/runner/playbooks/`），现有 **169 个模块、723 条内部依赖边、零环**（显式 `any` 棘轮 `6996 / 7589`）。在 `v0.7.0`（12670 全量 28 项缺陷修复）与 `v0.7.1` 全仓审查解耦基础上，已完成测试/可观测/CI 重构与寻路 4 波、同步跑酷、容错止血及运行期优化（详录见 [11. 架构](<docs/11. 架构：系统拓扑与内核机制.md>) 与 [21. 报告](<docs/21. 报告：测试矩阵与历代真服对比.md>)）：统一 9 项静态门禁（`verify:static`）、`FlightRecorder` 因果日志与 `npm run logs`、标准三层测试（`unit` 18 文件 / 192 用例、`integration` 4 套件 / 117 用例、`e2e` 9/9 生存目标 + 6 项基线微基准）及 GitHub Actions `ci.yml`/`nightly.yml`。本机与远端三矩阵 CI 门禁全部通过（`npm run ci` 与 `npm run test:e2e`），**`v0.7.1` MC 1.20.1 局域网真服复测待执行**。
+`v0.7.1`（预发布版；未通过长期真服流畅验收前统一使用 `0.x` 版本号，稳定后再切 `1.x` 正式版）保持 **13 原语、8 MCP 工具、8 个通用 Playbook**，全仓严格 TypeScript（`allowJs: false`、`strict: true`、`strictNullChecks: true`，14 个零导入 Playbook/Helper 开启 `checkJs: true` 并原样同步到 `dist/runner/playbooks/`），现有 **170 个模块、731 条内部依赖边、零环**（显式 `any` 棘轮 `7112 / 7589`）。在 `v0.7.0`（12670 全量 28 项缺陷修复）与 `v0.7.1` 全仓审查解耦、测试/可观测/CI 重构、寻路 4 波与同步跑酷优化基础上，已完成 Wave 0–6 MC 1.20.1 生存逻辑全链路治理（详录见 [11. 架构](docs/11.%20架构：系统拓扑与内核机制.md) 与 [21. 报告](docs/21.%20报告：测试矩阵与历代真服对比.md)）：涵盖 1.20.1 协议归一化、恶魂弹反/盾牌时序/下界金甲防卸、搭路净空与耕地/地形灾害保护、交互与 7 工作站前置门控、猪灵三段式以物易物（`tend(barter)`）与挖掘工具保护、生产农牧跨维睡眠闭环及末影箱全局单例/家址同步。统一 9 项静态门禁（`verify:static`）、`FlightRecorder` 因果日志与标准三层测试（`unit` 25 文件 / 223 用例、`integration` 4 套件 / 118 用例、`e2e` 9/9 生存目标 + 6 项基线微基准）均已通过本机门禁，**`v0.7.1` MC 1.20.1 局域网真服复测待执行**。
 
 - 构建与校验：`npm run typecheck`、`npm run build`、`npm run install:plugin`（全局加 `-- --global`）、`npm run gen:api`、`npm run verify:static`
 - 服务与诊断：`npm run daemon`、`npm run bridge`、`npm run logs`（`--tail` / `--errors` / `--job` / `--export-incident`）、`npm run metrics`、`npm run metrics -- -c <baseline.json>`

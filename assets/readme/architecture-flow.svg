@@ -75,7 +75,7 @@
   <!-- Section 2: Six-Layer Acyclic Dependency Order -->
   <g id="six-layers" transform="translate(40 248)">
     <text x="0" y="24" fill="#F0F4F8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="24" font-weight="700">严格 TypeScript 六层单向依赖</text>
-    <text x="1120" y="24" text-anchor="end" fill="#38D39F" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">169 MODULES · 723 EDGES · 0 CYCLES</text>
+    <text x="1120" y="24" text-anchor="end" fill="#38D39F" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">170 MODULES · 731 EDGES · 0 CYCLES</text>
 
     <!-- Layer strip -->
     <g transform="translate(0 48)">
