@@ -122,6 +122,13 @@ const STALE_DIG_REASONS = new Set(['air', 'block_changed', 'target_changed', 'cr
 async function recoverDrops(params, ctx) {
   const { mc, helpers: h, budget } = ctx;
   let snap = await mc.observe({ what: 'state' });
+  const deathHint = ctx?.runtimeCtx?.lastDeathHint ?? snap?.lastDeathHint ?? null;
+  if (!params.deathPos && !params.anchor && deathHint?.dimension && snap?.dimension && deathHint.dimension !== snap.dimension) {
+    return {
+      status: 'escalate', playbook: 'gather', confirmed: 0, confirmedByItem: {}, remaining: params.net_gain ?? params.count ?? 1,
+      drops: { recovered: 0, vanished: 0, foreign: 0 }, effects: 'confirmed', reason: 'death_in_other_dimension',
+    };
+  }
   const origin = params.deathPos ?? params.anchor ?? h.runtimePoint(ctx, snap, 'lastDeathHint', 'deathPos') ?? (finitePos(snap?.pos) ? snap.pos : null);
   const radius = params.radius ?? 12, wanted = params.net_gain ?? params.count ?? 1;
   const items = new Set(params.items ?? [params.item]);

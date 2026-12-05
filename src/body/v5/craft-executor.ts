@@ -204,11 +204,16 @@ export const craftExecutorMethods = {
         });
       };
       const recipes=bot.recipesFor(id,null,1,table ?? null);
-      const recipe=recipes.find((r: any)=>(!r.requiresTable || table) &&
+      const validRecipes=recipes.filter((r: any)=>(!r.requiresTable || table) &&
         (!ctx.recipe || (r.result.count===ctx.recipe.yield &&
           r.delta.filter((d: any)=>d.count<0).length===Object.keys(ctx.recipe.cost).length &&
           r.delta.filter((d: any)=>d.count<0).every((d: any)=>ctx.recipe.cost[bot.registry.items[d.id].name]===-d.count))) && r.delta.every((d: any)=>
         d.count>=0 || this.ledger.count(bot.registry.items[d.id].name,44)>=-d.count*count));
+      const recipeMaxReps=(r: any)=>Math.min(...r.delta.filter((d: any)=>d.count<0).map((d: any)=>
+        Math.floor(this.ledger.count(bot.registry.items[d.id].name,44)/Math.max(1,-d.count))));
+      const recipe=validRecipes.length>1
+        ? [...validRecipes].sort((a: any,b: any)=>recipeMaxReps(b)-recipeMaxReps(a))[0]
+        : validRecipes[0];
       if (!recipe) throw wholeNotSent(error(E.BAD_ARGUMENT,'No available recipe with materials for '+count+' repetitions of '+item+'.',
         'Check ingredients and, for a 3x3 recipe, enable a crafting table within four blocks.'));
       if(ledger.inventoryStateStale && bot._syncWindow) {

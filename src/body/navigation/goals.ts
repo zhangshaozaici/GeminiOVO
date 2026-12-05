@@ -679,6 +679,7 @@ function journeyGoal(kind: any,spec: any) {
   const finishPoint=near && ((p: any)=>({x:Math.max(p.x+.001,Math.min(p.x+.999,near.x)),y:p.y,
     z:Math.max(p.z+.001,Math.min(p.z+.999,near.z))}));
   const matches=(p: any,t: any,feet: any)=>horizontalMatch(feet) && yGap(p)<=1e-6 && dryStance(p,t) &&
+    !(surface && (t?.bot?.game?.dimension === 'the_nether' || t?.bot?.game?.dimension === 'minecraft:the_nether')) &&
     (!surface || spec.minY===undefined || p.y>=minY) &&
     (!(surface || overland) || openSky(p,t,skyCache));
   const guideY=(p: any,t: any)=>{

@@ -367,18 +367,27 @@ export async function run(params = {}, ctx = {}) {
         afterSnap = (await mc.observe({ what: 'state' })) ?? afterSnap;
         snap = afterSnap;
         if (afterSnap?.isSleeping === true) seenSleeping = true;
-        daySkipped = (beforeSnap?.env?.dayPhase === 'night' && (afterSnap?.env?.dayPhase === 'dawn' || afterSnap?.env?.dayPhase === 'day')) ||
+        daySkipped = (['night', 'dusk'].includes(beforeSnap?.env?.dayPhase) && (afterSnap?.env?.dayPhase === 'dawn' || afterSnap?.env?.dayPhase === 'day')) ||
+          (beforeSnap?.env?.weather === 'thunder' && afterSnap?.env?.weather && afterSnap.env.weather !== 'thunder') ||
           (beforeSnap?.time?.isDay === false && afterSnap?.time?.isDay === true);
         if (daySkipped || (seenSleeping && afterSnap?.isSleeping === false)) break;
         if (waited >= totalWaitMs || stepMs === 0) break;
       } while (waited < totalWaitMs);
       const stillSleeping = afterSnap?.isSleeping === true;
-      const slept = daySkipped || stillSleeping;
+      const slept = daySkipped || stillSleeping || (seenSleeping && afterSnap?.isSleeping === false);
       if (slept) {
         didMutate = true;
         satisfied.push('rest');
-        if (stillSleeping && !daySkipped) restMeta = { sleeping: true, nightSkipped: false, note: 'waiting_other_players' };
-        else if (daySkipped) restMeta = { sleeping: false, nightSkipped: true };
+        if (stillSleeping && !daySkipped) {
+          let wokeUp = false;
+          if (waited >= totalWaitMs && totalWaitMs >= 6000 && typeof mc.control === 'function') {
+            const wRes = await mc.control({ action: 'wake' }).catch(() => null);
+            wokeUp = Boolean(wRes && wRes.status === 'ok');
+          }
+          restMeta = { sleeping: !wokeUp, nightSkipped: false, ...(wokeUp && { wokeUp: true }), note: 'waiting_other_players' };
+        } else if (daySkipped) {
+          restMeta = { sleeping: false, nightSkipped: true };
+        }
       } else {
         let failReason = useBed?.bedStatus === 'respawn_set_only' ? 'respawn_set_only' : 'sleep_not_confirmed';
         if (failReason === 'sleep_not_confirmed' && typeof mc.find === 'function') {

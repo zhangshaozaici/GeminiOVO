@@ -111,6 +111,9 @@ export async function run(params = {}, ctx = {}) {
   };
 
   if (['surface', 'level', 'overland'].includes(intent)) {
+    if (intent === 'surface' && (snap?.dimension === 'the_nether' || snap?.dimension === 'minecraft:the_nether')) {
+      return fail({ reason: 'surface_unsupported_in_nether', snap });
+    }
     const point = params.to ?? params.near ?? params.returnTo;
     const goal = intent === 'surface' ? { surface: params.surface ?? true }
       : intent === 'level' ? { level: params.level ?? (point && { y: point.y, near: point }) }
@@ -156,7 +159,14 @@ export async function run(params = {}, ctx = {}) {
       const eqProof = helpers.classifyReceipt(eq);
       if (eqProof.isUnknown) return fail({ ...helpers.mutationFailure(eq, 'equip_boat_unconfirmed'), snap });
       if (eqProof.isNotSent || eq?.equipped === false) return fail({ reason: eq?.reason ?? 'equip_boat_failed', snap });
-      const waterCell = { x: Math.floor(snap.pos.x + Math.sign(dest.x - snap.pos.x)), y: Math.floor(snap.pos.y) - 1, z: Math.floor(snap.pos.z + Math.sign(dest.z - snap.pos.z)) };
+      let waterCell = { x: Math.floor(snap.pos.x + Math.sign(dest.x - snap.pos.x)), y: Math.floor(snap.pos.y) - 1, z: Math.floor(snap.pos.z + Math.sign(dest.z - snap.pos.z)) };
+      if (typeof mc.find === 'function') {
+        const waters = await mc.find({ kind: 'blocks', name: 'water', radius: 5, limit: 8 }).catch(() => []);
+        if (Array.isArray(waters) && waters.length > 0) {
+          waters.sort((a, b) => horizontal(a.pos, dest) - horizontal(b.pos, dest));
+          waterCell = waters[0].pos;
+        }
+      }
       const placed = await mc.use({ via: 'block', held: boatItem, aim: { pos: waterCell, normal: { x: 0, y: 1, z: 0 } } });
       const pProof = helpers.classifyReceipt(placed);
       if (pProof.isUnknown) return fail({ ...helpers.mutationFailure(placed, 'boat_place_unconfirmed'), snap });
@@ -165,15 +175,22 @@ export async function run(params = {}, ctx = {}) {
       boatEnt = ((await mc.find({ kind: 'entities', radius: 8, limit: 16 })) ?? []).find(isBoatEnt) ?? null;
       if (!boatEnt) return fail({ reason: 'boat_entity_not_confirmed', effects: 'unknown', snap });
     }
-    const boarded = await mc.use({ via: 'entity', aim: { entityId: boatEnt.id } });
+    const boarded = await mc.use({ via: 'entity', aim: { entityId: boatEnt.id }, autoApproach: true });
     if (helpers.classifyReceipt(boarded).isUnknown) return fail({ reason: 'boat_board_unconfirmed', effects: 'unknown', snap });
     snap = await mc.observe({ what: 'state' });
     if (!snap.inVehicle && !snap.vehicle) return fail({ reason: 'boat_board_not_confirmed', effects: 'partial', snap });
     let reached = false, stagnant = 0, prevDist = horizontal(snap.pos, dest);
     for (let s = 0; s < 40 && Date.now() < deadline; s++) {
       if (prevDist <= Math.max(2, range)) { reached = true; break; }
-      const yaw = Math.atan2(-(dest.x - snap.pos.x), -(dest.z - snap.pos.z));
-      await mc.look({ yaw, pitch: 0, instant: true });
+      const targetYaw = Math.atan2(-(dest.x - snap.pos.x), -(dest.z - snap.pos.z));
+      await mc.look({ yaw: targetYaw, pitch: 0, instant: true });
+      const curYaw = Number.isFinite(snap.yaw) ? snap.yaw : (Number.isFinite(snap.vehicle?.yaw) ? snap.vehicle.yaw : targetYaw);
+      let yawDiff = targetYaw - curYaw;
+      while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+      while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+      if (Math.abs(yawDiff) > 0.35) {
+        await mc.control({ action: yawDiff > 0 ? 'left' : 'right', active: true, durationMs: Math.min(350, Math.max(120, Math.round(Math.abs(yawDiff) * 180))) });
+      }
       await mc.control({ action: 'forward', active: true, durationMs: 450 });
       snap = await mc.observe({ what: 'state' });
       if (!snap.inVehicle && !snap.vehicle) break;
@@ -196,6 +213,9 @@ export async function run(params = {}, ctx = {}) {
       const atk = await mc.attack({ entityId: boatEnt.id, maxHits: 3, radius: 6, mode: 'melee' });
       if (!helpers.classifyReceipt(atk).isUnknown) {
         await mc.wait({ durationMs: 400, until: 'inventory' }).catch(() => {});
+        if (typeof helpers.sweepDrops === 'function') {
+          await helpers.sweepDrops({ origin: boatEnt.pos ?? snap.pos, radius: 6, match: isBoatName, maxMoves: 4 }).catch(() => {});
+        }
         snap = await mc.observe({ what: 'state' });
         const afterRec = countBoats(snap.inventory);
         boatRecovered = afterRec > beforeRec || (placedBoat && afterRec >= boatsBefore);
@@ -411,6 +431,8 @@ export async function run(params = {}, ctx = {}) {
       } else {
         consecutiveFailures = 0;
         lastStepReached = true;
+        if (res?.pos) snap = { ...snap, pos: res.pos };
+        else snap = (await mc.observe({ what: 'state' })) ?? snap;
         if (mode !== 'follow') break;
       }
       // Skip fixed chase wait when target is out of range or moving away; stationary pauses are handled at step start.
@@ -451,10 +473,27 @@ export async function run(params = {}, ctx = {}) {
     }, lastEntity?.pos, edits, effects);
   }
 
-  const target = intent === 'retreat_home' ? (params.returnTo ?? params.to ?? params.anchor ?? params.home ?? params.baseAnchor ??
+  let target = intent === 'retreat_home' ? (params.returnTo ?? params.to ?? params.anchor ?? params.home ?? params.baseAnchor ??
     helpers.runtimePoint(ctx, snap, 'home', 'baseAnchor', 'homeHint'))
     : (params.to ?? params.near ?? params.returnTo ?? params.anchor);
-  if (!target && intent === 'retreat_home') return fail({ reason: 'missing_home', decision: ['ask_home_position'], snap });
+  if (!target && intent === 'retreat_home') {
+    const rawHome = ctx?.runtimeCtx?.home ?? snap?.home ?? ctx?.runtimeCtx?.baseAnchor ?? snap?.baseAnchor ?? ctx?.runtimeCtx?.homeHint ?? snap?.homeHint ?? null;
+    if (isPoint(rawHome) && rawHome.dimension && snap?.dimension && rawHome.dimension !== snap.dimension) {
+      target = rawHome;
+    } else {
+      return fail({ reason: 'missing_home', decision: ['ask_home_position'], snap });
+    }
+  }
+  if (intent === 'retreat_home' && target?.dimension && snap?.dimension && target.dimension !== snap.dimension) {
+    const portals = typeof mc.find === 'function'
+      ? await mc.find({ kind: 'blocks', name: 'nether_portal', radius: 64, limit: 4 }).catch(() => [])
+      : [];
+    if (Array.isArray(portals) && portals.length > 0 && portals[0]?.pos) {
+      target = portals[0].pos;
+    } else {
+      return fail({ reason: 'home_in_other_dimension', targetDimension: target.dimension, currentDimension: snap.dimension, snap });
+    }
+  }
   if (!isPoint(target)) {
     return fail({ reason: 'bad_target', decision: ['provide_valid_coordinates'], snap });
   }

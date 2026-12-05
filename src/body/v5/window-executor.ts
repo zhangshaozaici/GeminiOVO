@@ -124,6 +124,7 @@ function resolveRecipeGrid(driver: any, targetItem: any, gridDim: any, explicitR
   };
 
   let needsTableOnly = false;
+  let bestCandidate: any = null;
   for (const r of recipes) {
     const cells = new Array(maxCells).fill(null);
     if (Array.isArray(r.inShape)) {
@@ -159,13 +160,17 @@ function resolveRecipeGrid(driver: any, targetItem: any, gridDim: any, explicitR
       if (c) needed.set(c, (needed.get(c) ?? 0) + 1);
     }
     if (needed.size === 0) continue;
-    let enough = true;
+    let maxReps = Infinity;
     for (const [name, qty] of needed) {
-      if ((availableCounts.get(name) ?? 0) < qty) { enough = false; break; }
+      const avail = availableCounts.get(name) ?? 0;
+      maxReps = Math.min(maxReps, Math.floor(avail / qty));
     }
-    if (enough) {
-      return { cells, expectedYield: r.result?.count ?? 1, needed };
+    if (maxReps >= 1 && (!bestCandidate || maxReps > bestCandidate.maxReps)) {
+      bestCandidate = { cells, expectedYield: r.result?.count ?? 1, needed, maxReps };
     }
+  }
+  if (bestCandidate) {
+    return { cells: bestCandidate.cells, expectedYield: bestCandidate.expectedYield, needed: bestCandidate.needed };
   }
   return { error: needsTableOnly ? 'requires_crafting_table' : 'missing_ingredients' };
 }
@@ -651,6 +656,9 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
       const targetItem = args.item.trim();
       const repetitions = args.count ?? 1;
       const isCraftingTable = !isPlayerInv && /crafting/i.test(String(bot.currentWindow?.type ?? ''));
+      if (args.useTable === true && !isCraftingTable) {
+        return blocked('requires_crafting_table');
+      }
       if (!isPlayerInv && !isCraftingTable) {
         return blocked('window_busy');
       }
@@ -833,6 +841,23 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
         totalCrafted += expectedYield;
         for (const [ing, reqQty] of requiredPerCraft) {
           consumedExpected.set(ing, (consumedExpected.get(ing) ?? 0) + reqQty);
+        }
+        // #84: Clear leftover byproduct containers (bucket/glass_bottle/bowl) from crafting grid between repetitions.
+        if (rep + 1 < repetitions) {
+          for (let g = 1; g <= gridSize; g++) {
+            const remItem = scope.slot(g);
+            if (!remItem) continue;
+            const beforeRem = s.slotReceipt;
+            try {
+              const cleared = op.bot.clickWindow(g, 0, 1);
+              if (cleared !== false) {
+                await op.wait(cleared);
+                await driver.inventoryEvidence(scope, () => !scope.valid() || (s.slotReceipt > beforeRem && !scope.slot(g)), driver.inventoryWaitMs(op, 400)).catch(() => {});
+              }
+            } catch {
+              op.guard();
+            }
+          }
         }
       }
 

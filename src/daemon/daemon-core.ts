@@ -764,7 +764,9 @@ export class DaemonCore implements DaemonHost {
     const memHome=!meta?.home && this.profile
       ? this.memoryStore?.getHome(this._activeWorldKey(this.profile),{ dimension:dim })
       : null;
-    const resolvedHome=meta?.home ? { ...meta.home } : (memHome ? { x:memHome.x, y:memHome.y, z:memHome.z, ...(memHome.dimension && { dimension:memHome.dimension }) } : null);
+    const resolvedHome=meta?.home
+      ? { dimension:'overworld', ...meta.home }
+      : (memHome ? { x:memHome.x, y:memHome.y, z:memHome.z, dimension:memHome.dimension ?? 'overworld' } : null);
     return { home:resolvedHome,
       ...(!resolvedHome && meta?.baseAnchor && { baseAnchor:{ dimension:'overworld',...meta.baseAnchor } }),
       defensiveEditAllowance:meta?.defensiveEditAllowance ?? DEFAULT_DEFENSIVE_EDIT_ALLOWANCE };

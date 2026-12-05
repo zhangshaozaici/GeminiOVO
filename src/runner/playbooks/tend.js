@@ -115,7 +115,7 @@ async function tendArea(params, ctx, action, snap) {
   let positions = [...columns(area)].filter((p) => !params.waterCenter || keyOf(p) !== keyOf(params.waterCenter));
   const fruitAxis = area.max.x - area.min.x >= area.max.z - area.min.z ? 'x' : 'z';
   const fruitNeighbor = (p) => ({ ...p, [fruitAxis]: p[fruitAxis] + 1 });
-  let rows = fruit ? positions.filter((p) => (p[fruitAxis] - area.min[fruitAxis]) % 2 === 0 && p[fruitAxis] < area.max[fruitAxis] &&
+  let rows = fruit && action !== 'harvest' ? positions.filter((p) => (p[fruitAxis] - area.min[fruitAxis]) % 2 === 0 && p[fruitAxis] < area.max[fruitAxis] &&
     (!params.waterCenter || keyOf(fruitNeighbor(p)) !== keyOf(params.waterCenter))) : positions;
   let remaining = rows.length, prepared = 0, planted = 0, replanted = 0, harvested = 0, irrigated = 0, hydrated = 0, skipped = 0;
   let waterPos, reason, effects = 'confirmed';
@@ -148,24 +148,25 @@ async function tendArea(params, ctx, action, snap) {
     ...positions.flatMap((p) => [p, above(p), ...(reed ? [above(p, 2), above(p, 3), ...adjacent(p)] : [])]),
     ...(params.waterCenter ? [params.waterCenter] : []),
   ]);
-  // Auto-normalize crop-layer origin/area down 1 block when caller passed the crop Y instead of farmland/soul_sand Y.
-  if ((farmland || support === 'soul_sand') && area.min.y === area.max.y && !params.waterCenter) {
-    const atLayerSupport = positions.filter((p) => {
-      const blk = observed.get(keyOf(p))?.block;
-      return blk === support || (prepare && TILLABLE.has(blk));
-    }).length;
+  // Auto-normalize crop-layer origin/area down 1 block when caller passed the crop Y instead of soil/riverbank Y.
+  if ((farmland || support === 'soul_sand' || reed) && area.min.y === area.max.y && !params.waterCenter) {
+    const isSoilBlock = (blk) => reed ? REED_SOIL.has(blk) : (blk === support || (prepare && TILLABLE.has(blk)));
+    const atLayerSupport = positions.filter((p) => isSoilBlock(observed.get(keyOf(p))?.block)).length;
     const atLayerCropOrAir = positions.filter((p) => {
       const blk = observed.get(keyOf(p))?.block;
       return blk === cropBlock || isAir(blk);
     }).length;
     if (atLayerSupport === 0 && atLayerCropOrAir > 0) {
       const belowPositions = positions.map((p) => atY(p, p.y - 1));
-      const belowObs = await readBlocks(belowPositions);
-      const belowSupport = belowPositions.filter((p) => belowObs.get(keyOf(p))?.block === support).length;
+      const belowObs = await readBlocks([
+        ...belowPositions,
+        ...(reed ? belowPositions.flatMap((p) => adjacent(p)) : []),
+      ]);
+      const belowSupport = belowPositions.filter((p) => isSoilBlock(belowObs.get(keyOf(p))?.block)).length;
       if (belowSupport > 0) {
         area = { min: atY(area.min, area.min.y - 1), max: atY(area.max, area.max.y - 1) };
         positions = belowPositions;
-        rows = fruit ? positions.filter((p) => (p[fruitAxis] - area.min[fruitAxis]) % 2 === 0 && p[fruitAxis] < area.max[fruitAxis]) : positions;
+        rows = fruit && action !== 'harvest' ? positions.filter((p) => (p[fruitAxis] - area.min[fruitAxis]) % 2 === 0 && p[fruitAxis] < area.max[fruitAxis]) : positions;
         for (const [k, v] of belowObs.entries()) observed.set(k, v);
       }
     }
@@ -343,8 +344,8 @@ async function tendAnimals(params, ctx, action, snap) {
     confirmed: animals.length, remaining: reason ? Math.max(1, limit - animals.length) : 0,
     effects, ...(reason && { reason }),
   });
-  const valid = known.filter((e) => !alreadyTended.has(e.id) &&
-    (action === 'breed' ? Object.hasOwn(FEEDS, e.name) : action === 'shear' ? e.name === 'sheep' : MILK_ANIMALS.has(e.name)));
+  const valid = known.filter((e) => !alreadyTended.has(e.id) && e.isBaby !== true &&
+    (action === 'breed' ? Object.hasOwn(FEEDS, e.name) : action === 'shear' ? (e.name === 'sheep' && e.sheared !== true) : MILK_ANIMALS.has(e.name)));
   let eligible = requested ? valid.filter((e) => requested.includes(e.id)) : valid;
   if (action === 'breed' && eligible.length === 1 && requested?.length === 1) {
     const e = eligible[0], mate = valid.find((m) => m.id !== e.id && m.name === e.name && helpers.dist3(e.pos, m.pos) <= 8);
@@ -392,8 +393,10 @@ async function tendAnimals(params, ctx, action, snap) {
       const feeds = feedsFor(e).flatMap((item) => Array(Math.min(2, helpers.countItem(snap, item))).fill(item));
       if (feeds.length < 2) { reason ??= 'missing_breeding_food'; continue; }
       const first = await interact(e, feeds[0], mate.id);
+      if (first === 'animal_effect_not_verified') { alreadyTended.add(e.id); continue; }
       if (first) { reason = first; return finish(); }
       const second = await interact(mate, feeds[1]);
+      if (second === 'animal_effect_not_verified') { alreadyTended.add(mate.id); continue; }
       if (second) { reason = second; return finish(); }
       delete animals[animals.length - 2].mateId;
       save();
@@ -408,6 +411,9 @@ async function tendAnimals(params, ctx, action, snap) {
       const err = await interact(e, item);
       if (effects === 'unknown' || err === 'paused_by_reflex') { reason = err; break; }
       reason ??= err;
+    }
+    if (action === 'shear' && animals.length > 0 && typeof helpers.sweepDrops === 'function') {
+      await helpers.sweepDrops({ origin: snap.pos, radius: 10, match: (n) => n.endsWith('_wool'), maxMoves: 8, budget }).catch(() => {});
     }
     if (!animals.length) reason ??= alreadyTended.size ? null : 'no_eligible_animals';
   }
