@@ -75,6 +75,8 @@ export interface DriverSession {
   lastDamageEventAt: number;
   lastVitalTrappedAt: number;
   lastShieldBlockEndAt: number;
+  shieldDisabledUntil: number;
+  itemCooldowns: Map<string, number>;
   absorption: number;
   lastDamageSourceId: any;
   lastDamageSourceAt: number | null;
@@ -265,6 +267,8 @@ export interface MineflayerDriverHost extends EventEmitter {
   v5Control(args: Record<string, unknown>, ctx: unknown): Promise<any>;
   v5Wait(args: Record<string, unknown>, ctx: unknown): Promise<any>;
   v5Drop(args: Record<string, unknown>, ctx: unknown): Promise<any>;
+  itemCooldownRemainingMs(itemName: string, now?: number): number;
+  respawnAnchorWorks(): boolean;
 
   // bot-event-bridge
   resetSessionState(s: Record<string, unknown> | DriverSession | null, mode?: string, opts?: { dimension?: string | null }): DriverSession;
@@ -301,6 +305,7 @@ export interface MineflayerDriverHost extends EventEmitter {
   _canRunCosmeticGaze(s: DriverSession | null, bot: unknown, opts?: Record<string, unknown>): boolean;
   _cancelSmoothGaze(s?: DriverSession | null): void;
   _stepCosmeticLook(bot: unknown, yaw: number, pitch: number): boolean;
+  _wouldLookAtEnderman(bot: unknown, yaw: number, pitch: number): boolean;
   _startSmoothGaze(s: DriverSession, bot: unknown, opts?: Record<string, unknown>, now?: number): boolean;
   _tickSmoothGaze(s: DriverSession, bot: unknown, now?: number): void;
   checkAmbienceEvents(s: DriverSession, bot: unknown, now: number, emit: (ev: string, data: unknown) => void, playerEntries?: unknown): void;

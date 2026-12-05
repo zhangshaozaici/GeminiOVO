@@ -115,7 +115,7 @@ async function tendArea(params, ctx, action, snap) {
   let positions = [...columns(area)].filter((p) => !params.waterCenter || keyOf(p) !== keyOf(params.waterCenter));
   const fruitAxis = area.max.x - area.min.x >= area.max.z - area.min.z ? 'x' : 'z';
   const fruitNeighbor = (p) => ({ ...p, [fruitAxis]: p[fruitAxis] + 1 });
-  let rows = fruit ? positions.filter((p) => (p[fruitAxis] - area.min[fruitAxis]) % 2 === 0 && p[fruitAxis] < area.max[fruitAxis] &&
+  let rows = fruit && action !== 'harvest' ? positions.filter((p) => (p[fruitAxis] - area.min[fruitAxis]) % 2 === 0 && p[fruitAxis] < area.max[fruitAxis] &&
     (!params.waterCenter || keyOf(fruitNeighbor(p)) !== keyOf(params.waterCenter))) : positions;
   let remaining = rows.length, prepared = 0, planted = 0, replanted = 0, harvested = 0, irrigated = 0, hydrated = 0, skipped = 0;
   let waterPos, reason, effects = 'confirmed';
@@ -148,24 +148,25 @@ async function tendArea(params, ctx, action, snap) {
     ...positions.flatMap((p) => [p, above(p), ...(reed ? [above(p, 2), above(p, 3), ...adjacent(p)] : [])]),
     ...(params.waterCenter ? [params.waterCenter] : []),
   ]);
-  // Auto-normalize crop-layer origin/area down 1 block when caller passed the crop Y instead of farmland/soul_sand Y.
-  if ((farmland || support === 'soul_sand') && area.min.y === area.max.y && !params.waterCenter) {
-    const atLayerSupport = positions.filter((p) => {
-      const blk = observed.get(keyOf(p))?.block;
-      return blk === support || (prepare && TILLABLE.has(blk));
-    }).length;
+  // Auto-normalize crop-layer origin/area down 1 block when caller passed the crop Y instead of soil/riverbank Y.
+  if ((farmland || support === 'soul_sand' || reed) && area.min.y === area.max.y && !params.waterCenter) {
+    const isSoilBlock = (blk) => reed ? REED_SOIL.has(blk) : (blk === support || (prepare && TILLABLE.has(blk)));
+    const atLayerSupport = positions.filter((p) => isSoilBlock(observed.get(keyOf(p))?.block)).length;
     const atLayerCropOrAir = positions.filter((p) => {
       const blk = observed.get(keyOf(p))?.block;
       return blk === cropBlock || isAir(blk);
     }).length;
     if (atLayerSupport === 0 && atLayerCropOrAir > 0) {
       const belowPositions = positions.map((p) => atY(p, p.y - 1));
-      const belowObs = await readBlocks(belowPositions);
-      const belowSupport = belowPositions.filter((p) => belowObs.get(keyOf(p))?.block === support).length;
+      const belowObs = await readBlocks([
+        ...belowPositions,
+        ...(reed ? belowPositions.flatMap((p) => adjacent(p)) : []),
+      ]);
+      const belowSupport = belowPositions.filter((p) => isSoilBlock(belowObs.get(keyOf(p))?.block)).length;
       if (belowSupport > 0) {
         area = { min: atY(area.min, area.min.y - 1), max: atY(area.max, area.max.y - 1) };
         positions = belowPositions;
-        rows = fruit ? positions.filter((p) => (p[fruitAxis] - area.min[fruitAxis]) % 2 === 0 && p[fruitAxis] < area.max[fruitAxis]) : positions;
+        rows = fruit && action !== 'harvest' ? positions.filter((p) => (p[fruitAxis] - area.min[fruitAxis]) % 2 === 0 && p[fruitAxis] < area.max[fruitAxis]) : positions;
         for (const [k, v] of belowObs.entries()) observed.set(k, v);
       }
     }
@@ -251,8 +252,8 @@ async function tendArea(params, ctx, action, snap) {
       reason ??= reed ? 'sugar_cane_needs_water_edge' : 'irrigation_out_of_range';
       continue;
     }
-    const neighbor = fruit && fruitNeighbor(ground);
-    if (fruit && (!FRUIT_SOIL.has(live(neighbor)?.block) || (!isAir(live(above(neighbor))?.block) && live(above(neighbor))?.block !== fruit))) {
+    const neighbor = fruit && action !== 'harvest' ? fruitNeighbor(ground) : null;
+    if (neighbor && (!FRUIT_SOIL.has(live(neighbor)?.block) || (!isAir(live(above(neighbor))?.block) && live(above(neighbor))?.block !== fruit))) {
       reason ??= 'fruit_needs_adjacent_ground';
       continue;
     }
@@ -343,8 +344,8 @@ async function tendAnimals(params, ctx, action, snap) {
     confirmed: animals.length, remaining: reason ? Math.max(1, limit - animals.length) : 0,
     effects, ...(reason && { reason }),
   });
-  const valid = known.filter((e) => !alreadyTended.has(e.id) &&
-    (action === 'breed' ? Object.hasOwn(FEEDS, e.name) : action === 'shear' ? e.name === 'sheep' : MILK_ANIMALS.has(e.name)));
+  const valid = known.filter((e) => !alreadyTended.has(e.id) && e.isBaby !== true &&
+    (action === 'breed' ? Object.hasOwn(FEEDS, e.name) : action === 'shear' ? (e.name === 'sheep' && e.sheared !== true) : MILK_ANIMALS.has(e.name)));
   let eligible = requested ? valid.filter((e) => requested.includes(e.id)) : valid;
   if (action === 'breed' && eligible.length === 1 && requested?.length === 1) {
     const e = eligible[0], mate = valid.find((m) => m.id !== e.id && m.name === e.name && helpers.dist3(e.pos, m.pos) <= 8);
@@ -392,8 +393,10 @@ async function tendAnimals(params, ctx, action, snap) {
       const feeds = feedsFor(e).flatMap((item) => Array(Math.min(2, helpers.countItem(snap, item))).fill(item));
       if (feeds.length < 2) { reason ??= 'missing_breeding_food'; continue; }
       const first = await interact(e, feeds[0], mate.id);
+      if (first === 'animal_effect_not_verified') { alreadyTended.add(e.id); continue; }
       if (first) { reason = first; return finish(); }
       const second = await interact(mate, feeds[1]);
+      if (second === 'animal_effect_not_verified') { alreadyTended.add(mate.id); continue; }
       if (second) { reason = second; return finish(); }
       delete animals[animals.length - 2].mateId;
       save();
@@ -408,6 +411,9 @@ async function tendAnimals(params, ctx, action, snap) {
       const err = await interact(e, item);
       if (effects === 'unknown' || err === 'paused_by_reflex') { reason = err; break; }
       reason ??= err;
+    }
+    if (action === 'shear' && animals.length > 0 && typeof helpers.sweepDrops === 'function') {
+      await helpers.sweepDrops({ origin: snap.pos, radius: 10, match: (n) => n.endsWith('_wool'), maxMoves: 8, budget }).catch(() => {});
     }
     if (!animals.length) reason ??= alreadyTended.size ? null : 'no_eligible_animals';
   }
@@ -461,6 +467,134 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
     return { status: 'ok', playbook: 'tend', confirmed: 1, remaining: 0, effects, ...(params.pos ? { stationPos: params.pos } : { entityId }), ...(windowType && { windowType }) };
   }
 
+  if (action === 'barter') {
+    const currency = params.item ?? 'gold_ingot';
+    const wantTrades = Math.max(1, params.limit ?? params.maxActions ?? 1);
+    const barterRadius = Math.max(4, Math.min(32, params.radius ?? 16));
+    let traded = 0;
+    let lastReason = null;
+    const isIdleAdultPiglin = (e) => {
+      if (!e || e.id == null) return false;
+      if (e.isBaby === true || e.aggressive === true) return false;
+      if (e.offhand === currency || e.holdingGold === true) return false;
+      return true;
+    };
+    const findPiglins = async () => {
+      const list = await mc.find({ kind: 'entities', name: 'piglin', radius: barterRadius, limit: 16 });
+      if (!Array.isArray(list)) return [];
+      const filtered = params.entityId != null
+        ? list.filter((e) => e.id === params.entityId)
+        : list;
+      return filtered.filter(isIdleAdultPiglin).sort((a, b) => (a.distance ?? 99) - (b.distance ?? 99));
+    };
+    if (helpers.countItem(snap, currency) < 1) {
+      return fail({ reason: `missing_${currency}`, confirmed: 0, remaining: wantTrades, snap });
+    }
+    for (let t = 0; t < wantTrades; t++) {
+      if (budget?.nearLimit?.(4, 10)) break;
+      if (helpers.countItem(snap, currency) < 1) { lastReason = `missing_${currency}`; break; }
+      let candidates = await findPiglins();
+      if (!candidates.length) {
+        if (typeof mc.wait === 'function' && t > 0) {
+          await mc.wait({ durationMs: 2500 }).catch(() => {});
+          candidates = await findPiglins();
+        }
+        if (!candidates.length) { lastReason = 'no_idle_adult_piglin'; break; }
+      }
+      let target = candidates[0];
+      let dist = Number.isFinite(target.distance)
+        ? target.distance
+        : (target.pos && snap?.pos ? helpers.dist3(snap.pos, target.pos) : 99);
+      // Band 3 (> 5.5m): dynamic track to within 4.5m
+      if (dist > 5.5) {
+        const mv = await helpers.retryOnReflexPause(() =>
+          mc.move({ entityId: target.id, range: 4.5, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 8000 })
+        );
+        if (helpers.classifyReceipt(mv).isUnknown) {
+          return fail({ reason: 'unconfirmed_effect', effects: 'unknown', confirmed: traded, remaining: wantTrades - traded, snap });
+        }
+        snap = await mc.observe({ what: 'state' });
+        const refreshed = (await findPiglins()).find((e) => e.id === target.id);
+        if (!refreshed) { lastReason = 'target_changed'; continue; }
+        target = refreshed;
+        dist = Number.isFinite(target.distance)
+          ? target.distance
+          : (target.pos && snap?.pos ? helpers.dist3(snap.pos, target.pos) : 99);
+        if (dist > 5.8) { lastReason = mv?.reason ?? 'out_of_reach'; continue; }
+      }
+      const beforeGold = helpers.countItem(snap, currency);
+      let delivered = false;
+      // Band 1 (<= 2.6m): direct right-click via reflex-safe hand
+      if (dist <= 2.6) {
+        const used = await helpers.withReflexSafeHand(currency, () =>
+          mc.use({ via: 'entity', held: currency, aim: { entityId: target.id }, autoApproach: false })
+        );
+        if (helpers.classifyReceipt(used).isUnknown) {
+          return fail({ reason: 'unconfirmed_effect', effects: 'unknown', confirmed: traded, remaining: wantTrades - traded, snap });
+        }
+        snap = await mc.observe({ what: 'state' });
+        if (helpers.countItem(snap, currency) < beforeGold || helpers.confirmedOk(used)) {
+          delivered = true;
+        } else {
+          lastReason = used?.reason ?? 'interact_failed';
+        }
+      }
+      // Band 2 (2.6–5.5m, or direct right-click fallback): stationary aimed drop bypassing discard corridor
+      if (!delivered && dist <= 5.8 && typeof mc.drop === 'function') {
+        const dropped = await helpers.retryOnReflexPause(() =>
+          mc.drop({ item: currency, count: 1, toEntityId: target.id })
+        );
+        if (helpers.classifyReceipt(dropped).isUnknown) {
+          return fail({ reason: 'unconfirmed_effect', effects: 'unknown', confirmed: traded, remaining: wantTrades - traded, snap });
+        }
+        snap = await mc.observe({ what: 'state' });
+        if (helpers.confirmedOk(dropped) || helpers.countItem(snap, currency) < beforeGold) {
+          delivered = true;
+        } else {
+          lastReason = dropped?.reason ?? 'drop_failed';
+        }
+      }
+      if (!delivered) continue;
+      traded++;
+      // Wait 6–8s for Piglin inspection & barter output drop, then collect
+      const dropOrigin = target.pos ?? snap?.pos;
+      let sawOutput = false;
+      for (let w = 0; w < 8 && typeof mc.wait === 'function'; w++) {
+        await mc.wait({ durationMs: 1000 }).catch(() => {});
+        if (w >= 4 && typeof mc.find === 'function') {
+          const nearDrops = await mc.find({ kind: 'drops', origin: dropOrigin, radius: 6, limit: 12 }).catch(() => []);
+          if (Array.isArray(nearDrops) && nearDrops.some((d) => d?.item && d.item !== currency)) {
+            sawOutput = true;
+            break;
+          }
+        }
+      }
+      if (sawOutput || typeof helpers.sweepDrops === 'function') {
+        const swept = await helpers.sweepDrops({
+          snap,
+          origin: dropOrigin,
+          radius: 7,
+          match: (name) => name !== currency,
+          maxMoves: 6,
+        });
+        if (swept?.snap) snap = swept.snap;
+      }
+      snap = await mc.observe({ what: 'state' });
+    }
+    const remaining = Math.max(0, wantTrades - traded);
+    if (traded === 0) {
+      return fail({ reason: lastReason ?? 'barter_failed', confirmed: 0, remaining, snap });
+    }
+    return helpers.buildReceipt({
+      status: remaining === 0 ? 'ok' : 'partial',
+      playbook: 'tend',
+      confirmed: traded,
+      remaining,
+      ...(remaining > 0 && lastReason ? { reason: lastReason } : {}),
+      stateSummary: helpers.summarizeState(snap),
+    });
+  }
+
   if (action === 'interact_entity') {
     const entities = params.entityId != null
       ? [{ id: params.entityId }]
@@ -473,23 +607,15 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
     for (let i = 0; i < targetCount; i++) {
       const ent = entities[i];
       if (completed >= maxActions || budget?.nearLimit?.(4, 8)) break;
-      if (params.item) {
-        const eq = await mc.equip({ item: params.item, destination: 'hand' });
-        if (helpers.classifyReceipt(eq).isUnknown) {
-          return fail({ reason: 'unconfirmed_effect', effects: 'unknown', confirmed: completed, remaining: Math.max(0, targetCount - completed) });
-        }
-        if (eq?.status === 'blocked' && !eq.equipped) {
-          return fail({ reason: eq.reason ?? 'missing_item', confirmed: completed, remaining: Math.max(0, targetCount - completed) });
-        }
-      }
-      const res = await helpers.retryOnReflexPause(() =>
-        mc.use({
-          via: 'entity',
-          ...(params.item && { held: params.item }),
-          aim: { entityId: ent.id },
-          autoApproach: true,
-        })
-      );
+      const runInteract = () => mc.use({
+        via: 'entity',
+        ...(params.item && { held: params.item }),
+        aim: { entityId: ent.id },
+        autoApproach: true,
+      });
+      const res = params.item
+        ? await helpers.withReflexSafeHand(params.item, runInteract)
+        : await helpers.retryOnReflexPause(runInteract);
       if (helpers.classifyReceipt(res).isUnknown) {
         return fail({ reason: 'unconfirmed_effect', effects: 'unknown', confirmed: completed, remaining: Math.max(0, targetCount - completed) });
       }

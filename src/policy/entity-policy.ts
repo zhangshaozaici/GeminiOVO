@@ -112,6 +112,93 @@ const DEFAULT_HOSTILE_NAMES = Object.freeze(new Set([
   'zombie_villager',
 ]));
 
+export const DEFLECTABLE_PROJECTILE_NAMES = Object.freeze(new Set([
+  'fireball',
+  'shulker_bullet',
+]));
+
+export const PROTECTED_FRIENDLY_NAMES = Object.freeze(new Set([
+  'villager',
+  'wandering_trader',
+  'iron_golem',
+  'allay',
+]));
+
+export const PACK_AGGRO_NEUTRAL_NAMES = Object.freeze(new Set([
+  'zombified_piglin',
+  'piglin',
+  'enderman',
+  'bee',
+  'wolf',
+]));
+
+export const TAMABLE_PET_NAMES = Object.freeze(new Set([
+  'wolf',
+  'cat',
+  'parrot',
+  'horse',
+  'donkey',
+  'mule',
+  'llama',
+  'trader_llama',
+  'camel',
+  'fox',
+  'allay',
+]));
+
+/**
+ * Returns true if the entity is a deflectable hostile projectile (ghast fireball or shulker bullet).
+ */
+export function isDeflectableProjectile(entity: any) {
+  const name = typeof entity?.name === 'string' ? entity.name.replace(/^minecraft:/, '') : '';
+  return Boolean(name && DEFLECTABLE_PROJECTILE_NAMES.has(name));
+}
+
+/**
+ * Detects whether a Prismarine/normalized entity is tamed (reading both normalized fields
+ * and MC 1.20.1 entity metadata index 17/18 directly).
+ */
+export function isTamedEntity(entity: any) {
+  if (!entity || typeof entity !== 'object') return false;
+  if (entity.tamed === true || entity.owner != null || entity.ownerUUID != null || entity.ownerUuid != null) return true;
+  const name = typeof entity.name === 'string' ? entity.name.replace(/^minecraft:/, '') : '';
+  if (!TAMABLE_PET_NAMES.has(name)) return false;
+  const meta = entity.metadata && typeof entity.metadata === 'object' ? entity.metadata : {};
+  const flags = typeof meta[17] === 'number' ? meta[17] : 0;
+  if ((name === 'wolf' || name === 'cat' || name === 'parrot') && (flags & 0x04) !== 0) return true;
+  if ((name === 'horse' || name === 'donkey' || name === 'mule' || name === 'llama' || name === 'trader_llama' || name === 'camel') && (flags & 0x02) !== 0) return true;
+  if (typeof meta[18] === 'string' && meta[18].length > 0) return true;
+  return false;
+}
+
+/**
+ * Returns true if the entity has a player-applied custom name tag (metadata[2]).
+ */
+export function hasCustomNameTag(entity: any) {
+  if (!entity || typeof entity !== 'object') return false;
+  if (typeof entity.customName === 'string' && entity.customName.trim().length > 0) return true;
+  const meta2 = entity.metadata && typeof entity.metadata === 'object' ? entity.metadata[2] : null;
+  if (typeof meta2 === 'string' && meta2.trim().length > 0) return true;
+  if (meta2 && typeof meta2 === 'object' && (meta2.text || meta2.translate || meta2.value)) return true;
+  return false;
+}
+
+/**
+ * Unified friendly/bystander protection check for melee sweep and ranged ballistic fire.
+ */
+export function isProtectedFriendlyEntity(entity: any, { includeNeutralPack = true }: Record<string, any> = {}) {
+  if (!entity || typeof entity !== 'object' || entity.isValid === false) return false;
+  if (isPlayerEntity(entity)) return true;
+  if (isTamedEntity(entity)) return true;
+  if (hasCustomNameTag(entity)) return true;
+  const name = typeof entity.name === 'string' ? entity.name.replace(/^minecraft:/, '') : '';
+  if (PROTECTED_FRIENDLY_NAMES.has(name)) return true;
+  if (includeNeutralPack && PACK_AGGRO_NEUTRAL_NAMES.has(name) && entity.aggressive !== true && entity.hostile !== true) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Returns true if the entity represents any Minecraft player.
  */
@@ -153,9 +240,10 @@ export function isHostileEntity(entity: any, entitiesByName: any) {
 }
 
 /**
- * Asserts that an entity is a legal non-player living combat target.
+ * Asserts that an entity is a legal non-player living combat target (or a deflectable
+ * projectile / ranged-targeted end_crystal).
  */
-export function assertLegalCombatTarget(entity: any) {
+export function assertLegalCombatTarget(entity: any, opts: Record<string, any> = {}) {
   if (!entity || typeof entity !== 'object' || entity.isValid === false) {
     throw new ContractError(E.POLICY_DENIED, 'Combat target must be a valid living entity.');
   }
@@ -164,6 +252,13 @@ export function assertLegalCombatTarget(entity: any) {
   }
   if (isPlayerEntity(entity)) {
     throw new ContractError(E.POLICY_DENIED, 'Players are never valid combat targets.');
+  }
+  const cleanName = typeof entity.name === 'string' ? entity.name.replace(/^minecraft:/, '') : '';
+  if (DEFLECTABLE_PROJECTILE_NAMES.has(cleanName)) {
+    return entity;
+  }
+  if (cleanName === 'end_crystal' && opts?.mode === 'ranged') {
+    return entity;
   }
   if (isNonCombatEntity(entity)) {
     throw new ContractError(

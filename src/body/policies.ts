@@ -1,6 +1,18 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { benefitsFromFortune, prefersSilkTouch } from '../contracts/index.js';
 import { RISKY_FOODS } from './survival/food-catalog.js';
 import { itemDamageUsed, parseToolInfo } from './world-query/tool-snapshot.js';
+
+function getEnchantLevel(item: any, enchName: string): number {
+  const list = item?.enchants;
+  if (!Array.isArray(list)) return 0;
+  let best = 0;
+  for (const e of list) {
+    const n = String(e?.name ?? '').replace(/^minecraft:/, '');
+    if (n === enchName) best = Math.max(best, Number(e?.lvl ?? e?.level ?? 1));
+  }
+  return best;
+}
 
 const tiers=['wooden','golden','stone','iron','diamond','netherite'];
 const steady=(a: any,b: any)=>(a.slot??Infinity)-(b.slot??Infinity) || a.name.localeCompare(b.name);
@@ -64,7 +76,8 @@ export const withMiningAdmission=(admits: any,run: any)=>miningAdmission.run(adm
 // assessment prices a search edge and chooses the item when it is executed.
 export function chooseMiningTool({block,items=[],held=null,requirePick=false,requireHarvestTool=false,harvestTools=block?.harvestTools,
   harvestToolNames=null,submerged=false,grounded=true,effects={},helmetEffects=[],admitsItem=(_i?: any)=>true,
-  allowFinalDurability=true,reserveFinalWhenSpare=true,itemsByName=null}: Record<string, any>) {
+  allowFinalDurability=true,reserveFinalWhenSpare=true,allowBreakEnchanted=false,allowDestroyEnderChest=false,
+  preferSilkTouch=false,itemsByName=null}: Record<string, any>) {
   if (!block) return {item:null,timeMs:Infinity,costMs:Infinity,reason:'changed'};
   const harvests=(i: any)=>{
     const tid=toolTypeId(i);
@@ -75,21 +88,44 @@ export function chooseMiningTool({block,items=[],held=null,requirePick=false,req
   };
   const scopedAdmission=miningAdmission.getStore();
   const isToolItem=(i: any)=>Boolean(i && (parseToolInfo(i.name) || ['pickaxe','axe','shovel','hoe','sword','shears'].includes(i.type)));
+  const isEnchantedTool=(i: any)=>Boolean(i && isToolItem(i) && Array.isArray(i.enchants) && i.enchants.length>0);
+  const isPreciousTool=(i: any)=>Boolean(i && isToolItem(i) && (isEnchantedTool(i) || /^(diamond|netherite)_/.test(i.name ?? '')));
   const durable=(i: any)=>{
     if (!i || !isToolItem(i)) return true;
     const def=itemsByName?.[i.name];
+    if (!allowBreakEnchanted && isEnchantedTool(i) && miningDurability(i,def)<=Math.max(2,miningWear(i))) {
+      return false;
+    }
     return hasToolDurability(i,def,{allowFinalDurability});
   };
+  const needsSilkForEnderChest = block.name === 'ender_chest' && !allowDestroyEnderChest;
   const legal=(i: any)=>durable(i) && admitsItem(i) && (!scopedAdmission || scopedAdmission(i)) &&
-    (!requirePick || i?.name?.endsWith('_pickaxe')) && (!(requirePick || requireHarvestTool) || harvests(i));
+    (!requirePick || i?.name?.endsWith('_pickaxe')) && (!(requirePick || requireHarvestTool) || harvests(i)) &&
+    (!needsSilkForEnderChest || getEnchantLevel(i,'silk_touch')>0);
   const toolWear=(i: any)=>isToolItem(i) ? miningWear(i) : 0;
-  const hasHealthySpare=(i: any)=>!i || !isToolItem(i) || miningDurability(i,itemsByName?.[i.name])>miningWear(i);
+  const hasHealthySpare=(i: any)=>{
+    if (!i || !isToolItem(i)) return true;
+    const rem=miningDurability(i,itemsByName?.[i.name]);
+    return isPreciousTool(i) ? rem>Math.max(3,miningWear(i)+1) : rem>miningWear(i);
+  };
   const candidates=[
     ...(legal(held)?[held]:[]),
     ...items.filter((i: any)=>i && i!==held && (held?.slot==null || i.slot!==held.slot) && legal(i)),
-    ...(held!=null && !(requirePick || requireHarvestTool) && legal(null) ? [null] : []),
+    ...(held!=null && !(requirePick || requireHarvestTool || needsSilkForEnderChest) && legal(null) ? [null] : []),
   ];
-  if (!candidates.length) return {item:null,timeMs:Infinity,costMs:Infinity,reason:'pickaxe_tier'};
+  if (!candidates.length) {
+    return {item:null,timeMs:Infinity,costMs:Infinity,reason:needsSilkForEnderChest ? 'needs_silk_touch' : 'pickaxe_tier'};
+  }
+  const wantSilk = Boolean(preferSilkTouch || prefersSilkTouch(block.name));
+  const wantFortune = Boolean(!wantSilk && benefitsFromFortune(block.name));
+  const enchantScore = (i: any) => {
+    if (!i) return 0;
+    const silk = getEnchantLevel(i, 'silk_touch');
+    const fort = getEnchantLevel(i, 'fortune');
+    if (wantSilk) return silk > 0 ? 10 : 0;
+    if (wantFortune) return fort > 0 ? 10 + fort : (silk > 0 ? 1 : 0);
+    return 0;
+  };
   const normEffects=normalizeMiningEffects(effects);
   const hasAqua=helmetEffects?.some?.((e: any)=>String(e?.name??'').includes('aqua_affinity'));
   const hasHealthyCandidate=reserveFinalWhenSpare && candidates.some(i=>i && isToolItem(i) && hasHealthySpare(i));
@@ -114,18 +150,31 @@ export function chooseMiningTool({block,items=[],held=null,requirePick=false,req
     const wear=toolWear(item), bestWear=choice ? toolWear(choice.item) : Infinity;
     const healthy=!hasHealthyCandidate || hasHealthySpare(item);
     const bestHealthy=choice ? (!hasHealthyCandidate || hasHealthySpare(choice.item)) : false;
-    if (!choice || costMs<choice.costMs || (costMs===choice.costMs &&
-        (Number(healthy)>Number(bestHealthy) || (healthy===bestHealthy &&
-          (wear<bestWear || (wear===bestWear && (!swap && choice.swap ||
-            (swap===choice.swap && item && choice.item && steady(item,choice.item)<0))))))))
-      choice={item,timeMs,costMs,swap};
+    const eScore=enchantScore(item), bestEScore=choice ? enchantScore(choice.item) : -Infinity;
+    const better = !choice ||
+      eScore > bestEScore ||
+      (eScore === bestEScore && (
+        Number(healthy) > Number(bestHealthy) ||
+        (healthy === bestHealthy && (
+          costMs < choice.costMs ||
+          (costMs === choice.costMs && (
+            wear < bestWear ||
+            (wear === bestWear && (!swap && choice.swap ||
+              (swap === choice.swap && item && choice.item && steady(item, choice.item) < 0)))
+          ))
+        ))
+      ));
+    if (better) choice={item,timeMs,costMs,swap};
   }
-  return choice ?? { item: null, timeMs: Infinity, costMs: Infinity, reason: 'pickaxe_tier' };
+  return choice ?? { item: null, timeMs: Infinity, costMs: Infinity, reason: needsSilkForEnderChest ? 'needs_silk_touch' : 'pickaxe_tier' };
 }
 
-export function chooseFood(items: any,foods: any,{item,safeOnly=true}: Record<string, any>={}) {
+const HEALING_PRIORITY_FOODS = new Set(['enchanted_golden_apple', 'golden_apple']);
+
+export function chooseFood(items: any,foods: any,{item,safeOnly=true,preferHealing=false}: Record<string, any>={}) {
   if (item) return items.find((i: any)=>i.name===item && Boolean(foods?.[item]) && (!safeOnly || !RISKY_FOODS.has(item)))??null;
   return items.filter((i: any)=>foods?.[i.name] && (!safeOnly || !RISKY_FOODS.has(i.name))).sort((a: any,b: any)=>
+    (preferHealing ? Number(HEALING_PRIORITY_FOODS.has(b.name))-Number(HEALING_PRIORITY_FOODS.has(a.name)) : 0) ||
     Number(RISKY_FOODS.has(a.name))-Number(RISKY_FOODS.has(b.name)) || foods[b.name].foodPoints-foods[a.name].foodPoints || steady(a,b))[0]??null;
 }
 

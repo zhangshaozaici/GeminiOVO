@@ -86,7 +86,11 @@ export async function executeBlockIgnition(driver: any, op: any, ctx: any) {
 
   const beforeHeld = ledgerHeld ?? liveHeld;
   const unbreaking = heldName === 'flint_and_steel' && hasUnbreaking(beforeHeld);
+  const isTntTarget = clicked.name === 'tnt';
   const expectPortal = Boolean(portalCells.length);
+  if (expectPortal && /^(?:minecraft:)?the_end$/.test(String(dimension ?? ''))) {
+    return blocked('portal_unsupported_dimension', { dimension });
+  }
   let activeHit = hit;
   const txn = await driver.actionTxn.run(
     {
@@ -109,11 +113,13 @@ export async function executeBlockIgnition(driver: any, op: any, ctx: any) {
       match: (obs: any) => {
         const worldOk = expectPortal
           ? portalCells.every((pc) => obs.changedBlocks.some((b: any) => sameCell(b.pos, pc) && b.afterState === 'nether_portal'))
-          : obs.changedBlocks.some(
-              (b: any) =>
-                (sameCell(b.pos, ignitePos) && (b.afterState === 'fire' || b.afterState === 'nether_portal')) ||
-                (sameCell(b.pos, targetPos) && b.properties?.lit === true)
-            );
+          : isTntTarget
+            ? obs.changedBlocks.some((b: any) => sameCell(b.pos, targetPos) && (b.afterState === 'air' || b.afterState === 'cave_air'))
+            : obs.changedBlocks.some(
+                (b: any) =>
+                  (sameCell(b.pos, ignitePos) && (b.afterState === 'fire' || b.afterState === 'soul_fire' || b.afterState === 'nether_portal')) ||
+                  (sameCell(b.pos, targetPos) && b.properties?.lit === true)
+              );
         const itemOk =
           heldName === 'fire_charge'
             ? obs.changedSlots.some((s: any) => s.slot === activeSlot && s.before?.name === 'fire_charge' && s.countDelta === -1)

@@ -492,7 +492,7 @@ export class AutonomyStack {
       };
     }
 
-    if (tier === AUTONOMY_TIERS.BODY_MAINTENANCE && (ruleId === 'reflex_eat' || effAction === 'mc.use')) {
+    if (tier === AUTONOMY_TIERS.BODY_MAINTENANCE && (ruleId === 'reflex_eat' || ruleId === 'reflex_equip_armor' || ruleId === 'reflex_equip_shield' || effAction === 'mc.use' || effAction === 'mc.equip')) {
       this._activeEat = null;
       const maintKey = ruleId ?? 'reflex_eat';
       const candItem = item ?? args?.held ?? args?.item ?? null;
@@ -903,9 +903,13 @@ export class AutonomyStack {
       for (let i = candidates.length - 1; i >= 0; i--) {
         const c = candidates[i];
         if (c.tier !== AUTONOMY_TIERS.THREAT_RESPONSE) continue;
-        if (!decision.emergency && !escape && !ownedDecision && c.reason === 'ranged_need_shield' && (c.id ?? c.action) === 'mc.equip') {
-          c.tier = AUTONOMY_TIERS.BODY_MAINTENANCE;
-          c.urgent = false;
+        if (c.reason === 'ranged_need_shield' && (c.id ?? c.action) === 'mc.equip') {
+          c.urgent = true;
+          c.lifeSaving = true;
+        } else if ((c.reason === 'totem_emergency_swap' && (c.id ?? c.action) === 'mc.equip') ||
+            (String(c.reason ?? '').startsWith('deflect_') && (c.id ?? c.action) === 'mc.attack')) {
+          c.urgent = true;
+          c.lifeSaving = true;
         } else if (escape && decision.defensiveEditAllowed && !decision.cornerCounter && !decision.controlled &&
             (c.id ?? c.action) === 'mc.move' && c.args?.route === 'wilderness' && c.args.maxPlace > 0) {
           c.args = { ...c.args, maxBreak: 0, maxPlace: Math.min(2, combatKit.scaffoldBlocks, Math.floor(c.args.maxPlace)) };
@@ -930,8 +934,9 @@ export class AutonomyStack {
         const awayFrom = escape && !decision.cornerCounter && !holdingCover ? decision.awayFrom : null;
         const reason = emergency?.kind ?? decision.reason ?? decision.disposition;
         const targetId = (emergency?.kind !== 'projectile' ? emergency?.source.entity.id : null) ?? decision.target?.entity.id;
+        const rangedImpact = shieldImpact?.kind === 'projectile';
         const useShield = shieldImpact && !snapshot.shieldRaised &&
-          (!emergency?.escape && (!to || shieldImpact.kind === 'creeper_fuse' && decision.shield));
+          (rangedImpact || (!emergency?.escape && (!to || shieldImpact.kind === 'creeper_fuse' && decision.shield)));
         const response = useShield ? {
           id: 'mc.use', args: { via: 'held', hand: 'off', gesture: 'hold', ...shieldBlockInput(shieldImpact) },
         } : to ? {

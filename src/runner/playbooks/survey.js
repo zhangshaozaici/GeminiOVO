@@ -250,9 +250,15 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
     const snap = await mc.observe({ what: 'state' });
     return scanContainers(params, ctx, snap, params.origin ?? snap.pos, radius, limit, kind, selector);
   }
-  const deathSnap = params.deathPos && kind === 'drops' ? await mc.observe({ what: 'state' }) : null;
-  if (deathSnap && (!deathSnap.pos || helpers.dist3(deathSnap.pos, params.deathPos) > radius)) {
-    return { status: 'escalate', playbook: 'survey', kind, count: 0, candidates: [], reason: 'not_at_death_site' };
+  const deathSnap = (params.deathPos || ctx?.runtimeCtx?.lastDeathHint) && kind === 'drops' ? await mc.observe({ what: 'state' }) : null;
+  if (deathSnap && kind === 'drops') {
+    const deathHint = ctx?.runtimeCtx?.lastDeathHint ?? deathSnap?.lastDeathHint ?? null;
+    if (!params.deathPos && deathHint?.dimension && deathSnap?.dimension && deathHint.dimension !== deathSnap.dimension) {
+      return { status: 'escalate', playbook: 'survey', kind, count: 0, candidates: [], reason: 'death_in_other_dimension' };
+    }
+    if (params.deathPos && (!deathSnap.pos || helpers.dist3(deathSnap.pos, params.deathPos) > radius)) {
+      return { status: 'escalate', playbook: 'survey', kind, count: 0, candidates: [], reason: 'not_at_death_site' };
+    }
   }
 
   if (['site', 'shelter', 'animals', 'pens', 'villagers', 'ores', 'work_face', 'fluids'].includes(kind)) {

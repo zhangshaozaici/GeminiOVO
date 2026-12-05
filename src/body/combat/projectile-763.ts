@@ -1,4 +1,4 @@
-import { isPlayerEntity } from '../../policy/entity-policy.js';
+import { isPlayerEntity, isProtectedFriendlyEntity } from '../../policy/entity-policy.js';
 import { extractItemEnchants } from '../inventory/player-slots.js';
 import { intersectRayBox, raycastFirstHit } from '../navigation/work-geometry.js';
 
@@ -188,8 +188,10 @@ function buildEntityBox(entity: any, pad = 0.3) {
 /**
  * Collects non-self valid player entities from `entities`.
  */
-export function collectOtherPlayers(entities: any, botEntity: any = null) {
+export function collectOtherPlayers(entities: any, botEntity: any = null, opts: Record<string, any> = {}) {
   if (!entities) return [];
+  const includeFriendly = opts?.includeFriendly === true;
+  const target = opts?.target ?? null;
   const list = entities instanceof Map
     ? [...entities.values()]
     : Array.isArray(entities)
@@ -200,14 +202,16 @@ export function collectOtherPlayers(entities: any, botEntity: any = null) {
     if (
       !e ||
       e === botEntity ||
+      e === target ||
       e.isSelf === true ||
       e.isValid === false ||
       (botEntity?.id != null && e.id === botEntity.id) ||
-      (botEntity?.uuid != null && e.uuid === botEntity.uuid)
+      (botEntity?.uuid != null && e.uuid === botEntity.uuid) ||
+      (target?.id != null && e.id === target.id)
     ) {
       continue;
     }
-    if (!isPlayerEntity(e)) continue;
+    if (!isPlayerEntity(e) && !(includeFriendly && isProtectedFriendlyEntity(e, { includeNeutralPack: true }))) continue;
     const pos = e.position ?? e.pos;
     if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) continue;
     out.push(e);

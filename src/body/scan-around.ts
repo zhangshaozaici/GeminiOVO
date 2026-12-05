@@ -13,6 +13,7 @@ export const isSolid = (block: any) => block != null && !['air', 'water', 'lava'
 const hazard = (block: any) => [
   'lava', 'flowing_lava', 'fire', 'soul_fire', 'magma_block',
   'campfire', 'soul_campfire', 'cactus', 'sweet_berry_bush', 'powder_snow', 'pointed_dripstone',
+  'wither_rose', 'cobweb', 'sculk_sensor', 'calibrated_sculk_sensor', 'sculk_shrieker',
 ].includes(block);
 const isWaterName = (block: any) => block === 'water' || block === 'flowing_water';
 const isTreeName = (name: any) => Boolean(name && (/^.*_(?:log|stem|leaves)$/.test(name) || name === 'bamboo_block' || name === 'stripped_bamboo_block'));
@@ -73,7 +74,7 @@ export function* cachedScanColumns(world: any, query: any, center: any, radius: 
 }
 
 function isTerrainHazard(b: any) {
-  return Boolean(b && (b.isHazard || b.isPointedDripstone));
+  return Boolean(b && !b.isPortal && (b.isHazard || b.isPointedDripstone || b.isSculkSensor));
 }
 
 function findColumnMarker(readNameAtDy: any, worldMinY: any, centerY: any) {

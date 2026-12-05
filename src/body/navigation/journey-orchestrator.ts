@@ -61,8 +61,8 @@ function snapRelayToStandable(
     const b = terrain.at!(c);
     if (!b || !b.loaded || b.fenced || b.isHazard) return false;
     const sy = terrain.surfaceAt!(c);
-    if (sy === null || Math.abs(sy - c.y) > 1e-4) return false;
-    const below = terrain.at!({ x: c.x, y: c.y - 1, z: c.z });
+    if (sy === null || Math.abs(sy - c.y) > 0.16) return false;
+    const below = terrain.at!({ x: c.x, y: Math.floor(sy - 1e-6), z: c.z });
     if (below?.isHazard) return false;
     if (typeof terrain.hasBodyClearance === 'function' && !terrain.hasBodyClearance(c, sy)) return false;
     return true;
@@ -329,8 +329,13 @@ export class JourneyOrchestrator {
 
       if (!r?.reached) {
         const oscillationBlocked = r?.reason === 'oscillation_loop' || r?.diagnosis?.code === 'oscillation_loop';
-        const retryable = !oscillationBlocked && (r?.reason === 'search_budget' || r?.reason === 'no_stance' || r?.reason === 'stuck');
-        if (!retryable || (!progressed && !madeEdits) || stagnantLegs >= 2) {
+        const retryable = !oscillationBlocked && (
+          r?.reason === 'search_budget' ||
+          r?.reason === 'no_stance' ||
+          r?.reason === 'stuck' ||
+          (!isFinalLeg && r?.reason === 'no_path')
+        );
+        if (!retryable || (!progressed && !madeEdits && isFinalLeg) || stagnantLegs >= 2) {
           return {
             ...r,
             edits: { ...totalEdits },

@@ -15,9 +15,9 @@ import { ANCHOR_KINDS, FATAL_HAZARDS, isWithinLeash, snapshotActiveReflex, AUTON
 import { resolveAttackCooldownMs } from '../combat/melee.js';
 import { chooseBetterArmor } from '../combat/defense-planner.js';
 import { buildFullCombatKit, createCombatEpisodeStore, evaluateDefenseIntent } from '../combat/defense-adapter.js';
-import { isCreeperFusing } from '../combat/targeting.js';
-import { isHostileEntity, isNonCombatEntity, isPlayerEntity } from '../../policy/entity-policy.js';
-import { buildThreatSample, isRangedThreatEntity, sampleHostileProjectiles } from '../world-query/index.js';
+import { isCreeperFusing, rangedMaxRangeFor } from '../combat/targeting.js';
+import { isDeflectableProjectile, isHostileEntity, isNonCombatEntity, isPlayerEntity } from '../../policy/entity-policy.js';
+import { buildThreatSample, isRangedThreatEntity, readEntityStatusEffects, sampleHazardClouds, sampleHostileProjectiles } from '../world-query/index.js';
 import { equipmentSlots, handSlot, safeDroppedItem } from '../inventory/player-slots.js';
 import { freeStorageFor } from '../inventory/capacity.js';
 import {
@@ -70,12 +70,21 @@ export const driverReflexObserverMethods = {
     const activeType=s?.lastDamageType && Number.isFinite(s?.lastDamageTypeAt) && now-s.lastDamageTypeAt<=1000
       ? s.lastDamageType
       : null;
+    const fx=readEntityStatusEffects(bot?.entity?.effects);
+    if (activeType==='inFire' || activeType==='onFire' || activeType==='fire' || activeType==='hotFloor') return 'fire';
+    if (activeType==='wither') return 'wither';
+    if (activeType==='poison' || activeType==='magic' || activeType==='indirectMagic') return fx.poison ? 'poison' : null;
     const typedDrown=activeType==='drown' || activeType==='drowning';
     if (activeType!=null && !typedDrown) return null;
     const air=this.ownAirSupply();
     if (bot?.entity?.position && (typedDrown || air!=null && air<=30)) {
       const motion=new Locomotion({t:this.terrain(),bot,source:this});
       if (isEyeSubmerged(motion.t,motion.eye())) return 'drowning';
+    }
+    if (activeType==null) {
+      if (bot?.entity?.isOnFire && !fx.fire_resistance) return 'fire';
+      if (fx.wither) return 'wither';
+      if (fx.poison) return 'poison';
     }
     return null;
   },
@@ -101,14 +110,14 @@ export const driverReflexObserverMethods = {
     const g=checkSight ? (sharedGeometry ?? new WorldGeometry(this.terrain().cached())) : null;
     const source=rawEntities ?? Object.values(bot.entities??{});
     return source.filter((e: any)=>e!==bot.entity && e?.position && e.isValid!==false &&
-      Number.isInteger(e.id) && distance(e.position,bot.entity.position)<=radius).map((e: any)=>{
+      Number.isInteger(e.id) && distance(e.position,bot.entity.position)<=Math.max(radius,rangedMaxRangeFor(e.name))).map((e: any)=>{
       const fusing=isCreeperFusing(e,this.data);
       const centerDistance=distance(e.position,bot.entity.position);
       const geom=g && (!sightFilter || sightFilter(e,centerDistance)) ? g.entityDistance(pose,e) : null;
       const spawnKey=s?.entitySpawnKeys.get(e.id) ?? (e.uuid?`${e.id}:${e.uuid}`:`${e.id}:${e.name??'entity'}`);
       const lastDamageAt=s?.attackers.get(e.id)?.at ?? s?.entityLastDamageAt.get(e.id) ?? null;
       const ranged=isRangedThreatEntity(e);
-      const rangedLos=Boolean(geom && ranged && centerDistance<=24 && geom.visible);
+      const rangedLos=Boolean(geom && ranged && centerDistance<=Math.max(24,rangedMaxRangeFor(e.name)) && geom.visible);
       return {id:e.id,spawnKey,uuid:e.uuid,name:e.name,type:e.type,pos:xyz(e.position),width:e.width,height:e.height,
         isValid:true,fusing,lastDamageAt,isRanged:ranged,rangedLos,
         ...(e.equipment && { equipment:e.equipment }),...(e.heldItem && { heldItem:e.heldItem }),
@@ -144,16 +153,19 @@ export const driverReflexObserverMethods = {
         lastDamageAt:e.lastDamageAt??s.attackers.get(e.id)?.at??s.entityLastDamageAt.get(e.id)??null,
         fusing:Boolean(e.fusing),isRanged:Boolean(e.isRanged ?? isRangedThreatEntity(e)),rangedLos:Boolean(e.rangedLos),
       }));
-    const projectiles=sampleHostileProjectiles(rawEntities ?? Object.values(bot.entities ?? {}),bot.entity.position,{ botEntityId:bot.entity?.id ?? null });
+    const allRaw=rawEntities ?? Object.values(bot.entities ?? {});
+    const projectiles=sampleHostileProjectiles(allRaw,bot.entity.position,{ maxDist:64, botEntityId:bot.entity?.id ?? null });
+    const clouds=sampleHazardClouds(allRaw,bot.entity.position,{ maxDist:10 });
     const localSectionRev=this.worldQuery?.localSectionRev?.(bot.entity.position,1) ?? this.worldQuery?.sectionRev ?? 0;
     const baseSample=buildThreatSample({
       scope:{epoch:this.epoch,profile:this.profile.name,dimension:bot.game?.dimension??s.dimension??'overworld',
         sectionRev:this.worldQuery?.sectionRev??0,localSectionRev},
       sampleAt:now,stopGeneration:this.stopGeneration,pose,pos:xyz(bot.entity.position) as any,
       hp:bot.health??20,absorption,food:bot.food??20,equipment,attributes:bot.entity?.attributes??null,
+      effects:bot.entity?.effects??null,
       shield:{equipped:this.ledger.item(45)?.name==='shield',raised:Boolean(s.shieldRaised)},
       weapon:{name:weaponName,slot:handSlot(bot),cooldownMs,attackSpeedAttr},
-      damageWindow:s.damageTracker.snapshot(now),threats,projectiles:projectiles as any,
+      damageWindow:s.damageTracker.snapshot(now),threats,projectiles:projectiles as any,clouds:clouds as any,
     });
     const sample={
       ...baseSample,
@@ -280,6 +292,20 @@ export const driverReflexObserverMethods = {
         excluded.add(key(exit.pos));
         plans.push({pos:{...exit.pos,y:exit.y},motion:exit.motion,route:[{...exit.pos,y:exit.y,motion:exit.motion}]});
       }
+      if (hazard==='suffocation' && !plans.length && !this.stopLatch.halted) {
+        const eyeCell=cell(motion.eye());
+        const eyeBlock=t.at(eyeCell);
+        if (eyeBlock.loaded && eyeBlock.isFullBlock && eyeBlock.diggable!==false && this._canAuthorizeDigCell(eyeCell,bot)) {
+          plans.push({
+            pos:eyeCell,
+            targetPos:eyeCell,
+            requiresDig:true,
+            category:'suffocation_breach',
+            kind:'suffocation',
+            route:[],
+          });
+        }
+      }
     }
     const dimension=bot.game.dimension, regionKey=dimension+'|'+regionOf(origin);
     return plans.map((plan: any)=>{
@@ -351,8 +377,8 @@ export const driverReflexObserverMethods = {
       candidates.set(T.VITAL_ESCAPE,{
         id:'mc.dig',
         args:{ pos:cPos,autoApproach:(first.route?.length ?? 0)>0,collect:false,timeoutMs:digTimeout },
-        hazard:'drowning',
-        critical,
+        hazard,
+        critical:critical || hazard==='suffocation',
         category:first.category,
         kind:first.kind,
         postBreakVerification:first.postBreakVerification,
@@ -380,12 +406,12 @@ export const driverReflexObserverMethods = {
       });
       return;
     }
-    if (hazard==='drowning') {
+    if (hazard==='drowning' || hazard==='suffocation' || hazard==='lava') {
       const s=this.session, ox=motion.oxygenLevel();
       const now=Date.now();
       if (s && now-(s.lastVitalTrappedAt ?? -Infinity)>=VITAL_TRAPPED_THROTTLE_MS) {
         s.lastVitalTrappedAt=now;
-        this.emit('vital_trapped',{ epoch:this.epoch,hazard:'drowning',oxygen:ox,pos:xyz(motion.feet) });
+        this.emit('vital_trapped',{ epoch:this.epoch,hazard,oxygen:ox,pos:xyz(motion.feet) });
       }
     }
   },
@@ -455,7 +481,8 @@ export const driverReflexObserverMethods = {
   _planDefense(this: MineflayerDriverHost, s: any,bot: any,now: any,entities: any,recent: any,threatSample: any) {
     const pos=bot.entity.position, defs=this.data.entitiesByName;
     const qb=bot.quickBarSlot ?? 0;
-    const cacheKey=`${this.ledger.seq}|${this.ledger.armorSeq}|${this.ledger.windowGeneration}|${qb}`;
+    const dim=bot.game?.dimension ?? s.dimension ?? 'overworld';
+    const cacheKey=`${this.ledger.seq}|${this.ledger.armorSeq}|${this.ledger.windowGeneration}|${qb}|${dim}`;
     let defCache=s._defenseCache;
     if (!defCache || defCache.key!==cacheKey) {
       const slotItem=(dest: any)=>{
@@ -470,12 +497,14 @@ export const driverReflexObserverMethods = {
         offhand:slotItem('off-hand'),hand:slotItem('hand'),
       };
       const bagItems=this.authoritativeItems(bot,9,45);
-      const armorUpgrade=chooseBetterArmor(bagItems,equipment);
+      const armorUpgrade=chooseBetterArmor(bagItems,equipment,{ dimension:dim });
       defCache=s._defenseCache={key:cacheKey,equipment,bagItems,armorUpgrade};
     }
     const {equipment,bagItems,armorUpgrade}=defCache;
     const episodeStore=s._combatEpisodeStore ??= createCombatEpisodeStore(this.autonomy?.unreachableCache);
-    const shieldCooldownMs=Math.max(0,SHIELD_REBLOCK_COOLDOWN_MS-(now-(s.lastShieldBlockEndAt ?? -Infinity)));
+    const reblockCd=Math.max(0,SHIELD_REBLOCK_COOLDOWN_MS-(now-(s.lastShieldBlockEndAt ?? -Infinity)));
+    const itemCd=typeof this.itemCooldownRemainingMs==='function' ? this.itemCooldownRemainingMs('shield',now) : 0;
+    const shieldCooldownMs=Math.max(reblockCd,itemCd);
     const terrain=this.terrain().cached(), leash=this.activeLeash(bot);
     const kit=buildFullCombatKit({items:bagItems,equipment,foodsByName:this.data.foodsByName,
       shieldRaised:s.shieldRaised,shieldCooldownMs});
@@ -505,12 +534,20 @@ export const driverReflexObserverMethods = {
       if (recent.has(e.id)) return true;
       if (e.name==='creeper' && (e.fusing || distance(e.pos,pos)<=6)) return true;
       const d=distance(e.pos,pos);
-      if (e.isRanged || isRangedThreatEntity(e)) return d<=16 && e.hasLineOfSight===true;
+      if (e.isRanged || isRangedThreatEntity(e)) return d<=Math.max(16,rangedMaxRangeFor(e.name)) && e.hasLineOfSight===true;
       return d<=6 && e.hasLineOfSight===true;
     };
     const idleMaintenance=idleCheckpoint && !foregroundActive && !returning && !this.stopLatch.halted &&
       !s.activeWrite && !threatSample.damageWindow.totalLoss;
-    if (plan.action==='shield_block') {
+    if (plan.action==='equip_totem' && plan.slot!=null && !bot.currentWindow && !this.prepared) {
+      add(T.THREAT_RESPONSE,'mc.equip',{
+        item:'totem_of_undying',slot:plan.slot,destination:'off-hand',
+      },{urgent:true,safeOnly:true,reason:plan.reason ?? 'totem_emergency_swap'});
+    } else if (plan.action==='deflect' && plan.entityId!=null) {
+      add(T.THREAT_RESPONSE,'mc.attack',{
+        entityId:plan.entityId,target:plan.targetName ?? 'fireball',mode:'melee',radius:5,maxHits:1,timeoutMs:1200,
+      },{urgent:true,safeOnly:true,reason:plan.reason ?? 'deflect_projectile',targetId:plan.entityId});
+    } else if (plan.action==='shield_block') {
       add(T.THREAT_RESPONSE,'mc.use',{
         via:'held',hand:'off',gesture:'hold',holdMs:plan.holdMs??500,aim:plan.aim,
       },{urgent:true,safeOnly:true,reason:plan.reason,targetId:plan.targetId});
@@ -613,6 +650,26 @@ export const driverReflexObserverMethods = {
     }
     return false;
   },
+  _wouldLookAtEnderman(this: MineflayerDriverHost, bot: any,yaw: number,pitch: number) {
+    if (!bot?.entity?.position || !bot.entities) return false;
+    const headItem=this.ledger?.item?.(5)?.name ?? bot.inventory?.slots?.[5]?.name;
+    if (headItem==='carved_pumpkin') return false;
+    const eyeY=bot.entity.position.y + (bot.entity.eyeHeight ?? 1.62);
+    const lx=-Math.sin(yaw)*Math.cos(pitch);
+    const ly=Math.sin(pitch);
+    const lz=-Math.cos(yaw)*Math.cos(pitch);
+    for (const k in bot.entities) {
+      const e=bot.entities[k];
+      if (!e || e.name!=='enderman' || !e.position || e.isValid===false) continue;
+      const dx=e.position.x - bot.entity.position.x;
+      const dy=(e.position.y + (e.eyeHeight ?? 2.55)) - eyeY;
+      const dz=e.position.z - bot.entity.position.z;
+      const dist=Math.hypot(dx,dy,dz);
+      if (dist<0.2 || dist>64) continue;
+      if ((dx*lx + dy*ly + dz*lz)/dist > 0.985) return true;
+    }
+    return false;
+  },
   _startSmoothGaze(this: MineflayerDriverHost, s: any,bot: any,{ targetId=null,yaw=null,pitch=null,stepImmediately=false,allowExpressLease=false }: Record<string, any>={},now=Date.now()) {
     if (!this._canRunCosmeticGaze(s,bot,{ allowExpressLease })) return false;
     let tyaw=yaw, tpitch=pitch;
@@ -623,6 +680,7 @@ export const driverReflexObserverMethods = {
       [tyaw,tpitch]=lookAngles(bot.entity,pt);
     }
     if (!Number.isFinite(tyaw) || !Number.isFinite(tpitch)) return false;
+    if (this._wouldLookAtEnderman(bot,tyaw,tpitch)) return false;
     s.gaze={ targetId,yaw:tyaw,pitch:tpitch,expiresAt:now+COSMETIC_GAZE_TTL_MS,allowExpressLease };
     if (stepImmediately) this._tickSmoothGaze(s,bot,now);
     return true;
@@ -644,6 +702,10 @@ export const driverReflexObserverMethods = {
       const pt=vec(ent.position).offset(0,ent.eyeHeight ?? (ent.height ?? 1)*0.85,0);
       [tyaw,tpitch]=lookAngles(bot.entity,pt);
       gaze.yaw=tyaw; gaze.pitch=tpitch;
+    }
+    if (this._wouldLookAtEnderman(bot,tyaw,tpitch)) {
+      s.gaze=null;
+      return;
     }
     const curYaw=bot.entity.yaw ?? 0, curPitch=bot.entity.pitch ?? 0;
     const dYaw=Math.atan2(Math.sin(tyaw-curYaw),Math.cos(tyaw-curYaw));
@@ -803,7 +865,14 @@ export const driverReflexObserverMethods = {
             }
             continue;
           }
-          if (!Number.isInteger(e.id) || d>24) continue;
+          if (!Number.isInteger(e.id)) continue;
+          const isBlastProj=isDeflectableProjectile(e) || e.name==='dragon_fireball' || e.name==='wither_skull' || e.name==='small_fireball';
+          const isAnyProj=isBlastProj || e.name==='arrow' || e.name==='spectral_arrow' || e.name==='trident' || e.name==='llama_spit';
+          const maxScan=isBlastProj ? 64 : isAnyProj ? 24 : e.name==='area_effect_cloud' ? 10 : Math.max(24,rangedMaxRangeFor(e.name));
+          if (d>maxScan) continue;
+          if (isAnyProj || e.name==='area_effect_cloud') {
+            needsFullEval=true; break;
+          }
           const att=attackers?.get(e.id);
           const isRecentAttacker=Boolean(att && now-att.at<15000);
           if (!isNonCombatEntity(e) && (isHostileEntity(e,defs) || isRecentAttacker)) {
@@ -811,6 +880,9 @@ export const driverReflexObserverMethods = {
               needsFullEval=true; break;
             }
             if (isCreeperFusing(e,this.data) && !s._seenFusingCreepers?.has(e.id)) {
+              needsFullEval=true; break;
+            }
+            if (e.name==='ghast' && e.metadata?.[16]===true) {
               needsFullEval=true; break;
             }
           }
@@ -857,9 +929,16 @@ export const driverReflexObserverMethods = {
         if (d<=15) ownerPlayers.push({ e,d });
         if (d<=12 && Number.isInteger(e.id)) playersWithin12.push({ e,d });
       }
-      if (!Number.isInteger(e.id) || d>24) continue;
+      if (!Number.isInteger(e.id)) continue;
+      const isBlastProj=isDeflectableProjectile(e) || e.name==='dragon_fireball' || e.name==='wither_skull' || e.name==='small_fireball';
+      const isAnyProj=isBlastProj || e.name==='arrow' || e.name==='spectral_arrow' || e.name==='trident' || e.name==='llama_spit';
+      const maxScan=isBlastProj ? 64 : isAnyProj ? 24 : e.name==='area_effect_cloud' ? 10 : Math.max(24,rangedMaxRangeFor(e.name));
+      if (d>maxScan) continue;
       rawWithin24.push(e);
-      if (!isPlayer && !isNonCombatEntity(e) && (isHostileEntity(e,defs) || recent.has(e.id))) {
+      if (isAnyProj || e.name==='area_effect_cloud') {
+        hasNearbyThreats=true;
+        hasNewCloseHostile=true;
+      } else if (!isPlayer && !isNonCombatEntity(e) && (isHostileEntity(e,defs) || recent.has(e.id))) {
         hasNearbyThreats=true;
         currentHostiles.add(e.id);
         if (!s._seenHostiles?.has(e.id)) hasNewCloseHostile=true;
@@ -870,6 +949,9 @@ export const driverReflexObserverMethods = {
         if (isCreeperFusing(e,this.data)) {
           currentFusingCreepers.add(e.id);
           if (!s._seenFusingCreepers?.has(e.id)) hasNewFusingCreeper=true;
+        }
+        if (e.name==='ghast' && e.metadata?.[16]===true) {
+          hasNewCloseHostile=true;
         }
       } else if (e.name==='item' && d<=6 && !s.excludedDropIds.has(e.id)) {
         const stack=safeDroppedItem(bot,e);
@@ -964,7 +1046,8 @@ export const driverReflexObserverMethods = {
     if(hazard) {
       this._cancelSmoothGaze(s);
       this.proposeVital(candidates,motion,hazard,breath);
-    } else {
+    }
+    if (!candidates.has(T.VITAL_ESCAPE)) {
       const pos=bot.entity.position;
       const inWater=Boolean(bot.entity.isInWater || motion.waterCell());
       if (inWater) this._cancelSmoothGaze(s);
@@ -979,6 +1062,8 @@ export const driverReflexObserverMethods = {
       const calmMaintenanceProposal=this._applyDefensePlan(add,s,bot,plan,{
         entities,recent,threatSample,idleCheckpoint,foregroundActive,returning,kit,
       });
+      const bagItems=this.authoritativeItems(bot);
+      const hasAlwaysEdibleFood=bagItems.some((i: any)=>i?.name==='golden_apple' || i?.name==='enchanted_golden_apple');
       const takingUrgentDamage=threatSample.damageWindow.totalLoss>0 || recent.size>0 || bot.food<=0;
       const eatPolicy=shouldAllowReflexEat({
         inWater,
@@ -990,11 +1075,15 @@ export const driverReflexObserverMethods = {
         urgentMaintenanceReady,
         idleCheckpoint,
         inCombat:Boolean(s.combat || s.combatPrepActive),
+        hasAlwaysEdibleFood,
       });
       const urgentEat=eatPolicy.urgentEat;
       let eatProposed=false;
       if(eatPolicy.canEat && motion.stance()) {
-        const chosen=chooseFood(this.authoritativeItems(bot),this.data.foodsByName??{},{safeOnly:true});
+        const chosen=chooseFood(bagItems,this.data.foodsByName??{},{
+          safeOnly:true,
+          preferHealing:(bot.health ?? 20)<=10 || (bot.food ?? 20)>=20,
+        });
         if(chosen) {
           add(T.BODY_MAINTENANCE,'mc.use',{
             via:'held',gesture:'hold',holdMs:2100,held:chosen.name,
@@ -1004,9 +1093,28 @@ export const driverReflexObserverMethods = {
             item:chosen.name,
             slot:chosen.slot ?? null,
             foodLevel:bot.food,
-            urgent:foregroundActive ? urgentEat : (urgentEat || bot.food<=6 || (bot.health<=10 && bot.food<20)),
+            urgent:foregroundActive ? urgentEat : (urgentEat || bot.food<=6 || bot.health<=10),
           });
           eatProposed=true;
+        }
+      }
+      if (!eatProposed && urgentMaintenanceReady && motion.stance() && !candidates.has(T.BODY_MAINTENANCE)) {
+        const fx=readEntityStatusEffects(bot.entity?.effects);
+        if ((fx.wither || (fx.poison && (bot.health ?? 20)<=12)) && kit.hasMilkBucket) {
+          add(T.BODY_MAINTENANCE,'mc.use',{
+            via:'held',gesture:'hold',holdMs:1800,held:'milk_bucket',
+            prep:[{op:'equip',item:'milk_bucket',destination:'hand'}],
+          },{ ruleId:'reflex_drink_milk',item:'milk_bucket',urgent:true });
+          eatProposed=true;
+        } else if ((bot.entity.isOnFire || bot.entity.isInLava) && !fx.fire_resistance) {
+          const firePot=bagItems.find((i: any)=>i?.name==='potion' && /fire_resistance/i.test(JSON.stringify(i.nbt ?? '')));
+          if (firePot) {
+            add(T.BODY_MAINTENANCE,'mc.use',{
+              via:'held',gesture:'hold',holdMs:1800,held:'potion',
+              prep:[{op:'equip',item:'potion',slot:firePot.slot,destination:'hand'}],
+            },{ ruleId:'reflex_drink_potion',item:'potion',slot:firePot.slot,urgent:true });
+            eatProposed=true;
+          }
         }
       }
       if (!eatProposed && calmMaintenanceProposal && !candidates.has(T.BODY_MAINTENANCE)) {

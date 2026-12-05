@@ -5,8 +5,83 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ContractError, ERROR_CODES as E, isValidPoint } from '../contracts/index.js';
 
 export const MEMORY_SCHEMA_VERSION = 1;
+export const ENDER_CHEST_GLOBAL_KEY = 'global:ender_chest';
 export type SchemaMigrator = (doc: Record<string, unknown>) => Record<string, unknown>;
-export const WORLD_SCHEMA_MIGRATIONS: Record<number, SchemaMigrator> = {};
+
+function isEnderChestContainerType(t: any): boolean {
+  return typeof t === 'string' && t.replace(/^minecraft:/, '').toLowerCase() === 'ender_chest';
+}
+
+function compareContainerPos(a: any, b: any): number {
+  if (a.y !== b.y) return a.y - b.y;
+  if (a.x !== b.x) return a.x - b.x;
+  return a.z - b.z;
+}
+
+/**
+ * Idempotent consolidation: merges duplicate ender_chest entries into a single
+ * global singleton (preventing item double-counting) and removes ghost single-half
+ * entries shadowed by merged double chests.
+ */
+export function consolidateWorldContainers(containers: Record<string, any>): Record<string, any> {
+  if (!isPlainObject(containers)) return {};
+  const out: Record<string, any> = {};
+  let bestEnder: any = null;
+  const enderPositions = new Map<string, { dimension: string; pos: { x: number; y: number; z: number } }>();
+  const partnerKeysToDrop = new Set<string>();
+
+  for (const [k, raw] of Object.entries(containers)) {
+    if (!isPlainObject(raw) || !isValidPoint(raw.pos)) continue;
+    if (k === ENDER_CHEST_GLOBAL_KEY || isEnderChestContainerType(raw.containerType)) {
+      const dim = typeof raw.dimension === 'string' && raw.dimension.trim() ? raw.dimension.trim() : 'overworld';
+      const p = normalizePos(raw.pos)!;
+      enderPositions.set(`${dim}|${p.x},${p.y},${p.z}`, { dimension: dim, pos: p });
+      if (Array.isArray(raw.positions)) {
+        for (const ep of raw.positions) {
+          if (isPlainObject(ep) && isValidPoint(ep.pos)) {
+            const ed = typeof ep.dimension === 'string' && ep.dimension.trim() ? ep.dimension.trim() : dim;
+            const np = normalizePos(ep.pos)!;
+            enderPositions.set(`${ed}|${np.x},${np.y},${np.z}`, { dimension: ed, pos: np });
+          }
+        }
+      }
+      if (!bestEnder || (Number(raw.last_seen ?? 0) >= Number(bestEnder.last_seen ?? 0))) {
+        bestEnder = raw;
+      }
+      continue;
+    }
+    out[k] = raw;
+    if (isValidPoint(raw.partnerPos)) {
+      const dim = typeof raw.dimension === 'string' && raw.dimension.trim() ? raw.dimension.trim() : 'overworld';
+      const partnerK = containerKey(dim, normalizePos(raw.partnerPos)!);
+      if (partnerK !== k) partnerKeysToDrop.add(partnerK);
+    }
+  }
+  for (const ghostK of partnerKeysToDrop) {
+    delete out[ghostK];
+  }
+  if (bestEnder) {
+    const sortedPositions = [...enderPositions.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([, v]) => v);
+    out[ENDER_CHEST_GLOBAL_KEY] = {
+      ...bestEnder,
+      key: ENDER_CHEST_GLOBAL_KEY,
+      containerType: 'ender_chest',
+      partnerPos: null,
+      positions: sortedPositions,
+    };
+  }
+  return out;
+}
+
+export const WORLD_SCHEMA_MIGRATIONS: Record<number, SchemaMigrator> = {
+  1: (doc) => ({
+    ...doc,
+    ...(isPlainObject(doc.containers) ? { containers: consolidateWorldContainers(doc.containers as Record<string, any>) } : {}),
+    schemaVersion: 2,
+  }),
+};
 export const CHARACTER_SCHEMA_MIGRATIONS: Record<number, SchemaMigrator> = {};
 const MAX_NOTES = 200;
 const MAX_LESSONS = 200;
@@ -167,9 +242,11 @@ function validateLoadedWorld(parsed: unknown, worldKey: string, expectedVersion 
           last_seen: Number.isFinite(v.last_seen) ? v.last_seen : 0,
           // Persisted container memory is always marked stale until re-verified by opening the window.
           stale: true,
+          ...(Array.isArray(v.positions) ? { positions: v.positions.filter((ep: any) => isPlainObject(ep) && isValidPoint(ep.pos)).map((ep: any) => ({ dimension: typeof ep.dimension === 'string' ? ep.dimension : 'overworld', pos: normalizePos(ep.pos) })) } : {}),
         };
       }
     }
+    base.containers = consolidateWorldContainers(base.containers);
   }
   if (Array.isArray(parsed.notes)) {
     base.notes = parsed.notes.filter((n) => isPlainObject(n) && typeof n.id === 'string' && typeof n.text === 'string').slice(-MAX_NOTES);
@@ -746,10 +823,49 @@ export class MemoryStore {
     const cleanPos = normalizePos(pos);
     if (!cleanPos) return null;
     const cleanDim = typeof dimension === 'string' && dimension.trim() ? dimension.trim() : 'overworld';
-    const key = containerKey(cleanDim, cleanPos);
+    const isEnder = isEnderChestContainerType(containerType);
+    const cleanPartner = !isEnder && isValidPoint(partnerPos) ? normalizePos(partnerPos) : null;
+    const canonicalPos = cleanPartner && compareContainerPos(cleanPartner, cleanPos) < 0 ? cleanPartner : cleanPos;
+    const otherPos = cleanPartner ? (canonicalPos === cleanPos ? cleanPartner : cleanPos) : null;
+    const key = isEnder ? ENDER_CHEST_GLOBAL_KEY : containerKey(cleanDim, canonicalPos);
     const w = this._ensureWorldForWrite(worldKey);
     if (w.forgottenIds.includes(key) || w.forgottenIds.includes(`container:${key}`)) {
       return { skipped: true, reason: 'tombstoned', key };
+    }
+    if (isEnder) {
+      // Consolidate all ender chests into a single shared entry; preserve physical coordinates list.
+      const prev = w.containers[ENDER_CHEST_GLOBAL_KEY];
+      const posMap = new Map<string, { dimension: string; pos: { x: number; y: number; z: number } }>();
+      for (const existing of prev?.positions ?? []) {
+        if (existing?.pos) posMap.set(`${existing.dimension ?? 'overworld'}|${existing.pos.x},${existing.pos.y},${existing.pos.z}`, existing);
+      }
+      posMap.set(`${cleanDim}|${cleanPos.x},${cleanPos.y},${cleanPos.z}`, { dimension: cleanDim, pos: cleanPos });
+      for (const [ck, cv] of Object.entries(w.containers) as Array<[string, any]>) {
+        if (ck !== ENDER_CHEST_GLOBAL_KEY && isEnderChestContainerType(cv?.containerType)) {
+          if (cv?.pos) posMap.set(`${cv.dimension ?? 'overworld'}|${cv.pos.x},${cv.pos.y},${cv.pos.z}`, { dimension: cv.dimension ?? 'overworld', pos: cv.pos });
+          delete w.containers[ck];
+        }
+      }
+      const record = {
+        key: ENDER_CHEST_GLOBAL_KEY,
+        dimension: cleanDim,
+        pos: cleanPos,
+        partnerPos: null,
+        positions: [...posMap.values()],
+        title: typeof title === 'string' ? title : null,
+        containerType: 'ender_chest',
+        items: summarizeSlots(slots),
+        last_seen: Number.isFinite(updatedAt) ? updatedAt : this.#clock(),
+        stale: Boolean(stale),
+      };
+      w.containers[ENDER_CHEST_GLOBAL_KEY] = record;
+      this._persistWorld(worldKey);
+      return structuredClone(record);
+    }
+    // Remove ghost single-half entries when two chests merge into a double chest.
+    if (otherPos) {
+      const otherKey = containerKey(cleanDim, otherPos);
+      if (otherKey !== key) delete w.containers[otherKey];
     }
     const keys = Object.keys(w.containers);
     if (!Object.hasOwn(w.containers, key) && keys.length >= MAX_CONTAINERS) {
@@ -759,8 +875,8 @@ export class MemoryStore {
     const record = {
       key,
       dimension: cleanDim,
-      pos: cleanPos,
-      partnerPos: isValidPoint(partnerPos) ? normalizePos(partnerPos) : null,
+      pos: canonicalPos,
+      partnerPos: otherPos,
       title: typeof title === 'string' ? title : null,
       containerType: typeof containerType === 'string' ? containerType : null,
       items: summarizeSlots(slots),

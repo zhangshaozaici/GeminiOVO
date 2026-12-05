@@ -368,7 +368,7 @@ export class FakeBodyAdapter extends BodyPort {
       for (let slot = STORAGE_SLOTS_START; delta > 0 && slot <= STORAGE_SLOTS_END; slot++) {
         if (slots.has(slot)) continue;
         const count = Math.min(delta, maxStackSize);
-        slots.set(slot, { slot, name, count, maxStackSize, variantKey: name, nbt: null });
+        slots.set(slot, { slot, name, count, stackSize: maxStackSize, variantKey: name, nbt: null });
         delta -= count;
       }
     }

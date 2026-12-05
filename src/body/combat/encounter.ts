@@ -65,7 +65,8 @@ export function selectCombatMode({
     if (!hasAmmo) return { mode: 'blocked', reason: 'missing_ammo' };
     return { mode: 'ranged', reason: 'explicit_ranged' };
   }
-  // auto mode
+  // auto mode: never use ranged arrows against arrow-immune endermen
+  if (target?.name === 'enderman') return { mode: 'melee', reason: 'arrow_immune_target' };
   if (hasRangedWeapon && hasAmmo && target?.name === 'witch' && dist > 3) return { mode: 'ranged', reason: 'witch_standoff' };
   if (hasRangedWeapon && hasAmmo && hasLos) {
     if (
@@ -91,11 +92,26 @@ export function findBestRangedWeapon(items: any[] = [], { bot = null, ledger = n
     const ammoOk = loaded || hasAvailableAmmo(bot, ledger, { weaponName: clean, item });
     if (!ammoOk) continue;
     const isHeld = Boolean(held && (item === held || (item.slot != null && held.slot === item.slot)));
+    let enchBonus = 0;
+    if (Array.isArray(item.enchants)) {
+      for (const e of item.enchants) {
+        const ename = String(e?.name ?? e?.id ?? '').replace(/^minecraft:/, '');
+        const lvl = Math.max(1, Number(e?.lvl ?? e?.level ?? 1) || 1);
+        if (ename === 'power') enchBonus += lvl * 6;
+        else if (ename === 'quick_charge') enchBonus += lvl * 5;
+        else if (ename === 'multishot') enchBonus += 12;
+        else if (ename === 'piercing') enchBonus += lvl * 3.5;
+        else if (ename === 'flame') enchBonus += 5;
+        else if (ename === 'infinity') enchBonus += 4;
+        else if (ename === 'punch') enchBonus += lvl * 2;
+        else enchBonus += 1.5;
+      }
+    }
     const score =
       (loaded ? 100 : 0) +
       (clean === 'bow' ? 20 : 15) +
       (isHeld ? 5 : 0) +
-      (Array.isArray(item.enchants) ? item.enchants.length * 2 : 0);
+      enchBonus;
     candidates.push({ item, name: clean, loaded, isHeld, score });
   }
   candidates.sort((a, b) => b.score - a.score || (a.item.slot ?? 99) - (b.item.slot ?? 99));
@@ -199,7 +215,7 @@ export class CombatEncounter {
     const explicit = seedId != null ? bot.entities?.[seedId] : null;
     if (opts.target === 'player') throw wholeNotSent(error(E.POLICY_DENIED, 'Players are never valid combat targets.', undefined));
     if (explicit) {
-      try { assertLegalCombatTarget(explicit); }
+      try { assertLegalCombatTarget(explicit, { mode: requestedMode }); }
       catch (err) { throw wholeNotSent(err); }
     }
 
@@ -388,8 +404,9 @@ export class CombatEncounter {
       const equipment: Record<string, any> = Object.fromEntries(Object.entries(equipmentSlots).map(([dest, slot]) =>
         [dest, driver.ledger?.item?.(slot) ?? bot.inventory?.slots?.[slot]]));
       equipment.hand = currentHeld();
+      const shieldCooldownMs = driver.itemCooldownRemainingMs?.('shield', now) ?? 0;
       const kit = buildFullCombatKit({ items, equipment, shieldEquipped: offhandShield(), shieldRaised: session.shieldRaised,
-        foodsByName: driver.data?.foodsByName });
+        shieldCooldownMs, foodsByName: driver.data?.foodsByName });
       const recent = driver.recentAttackers?.(session, bot, now);
       const localSectionRev = driver.worldQuery?.localSectionRev?.(pos, 1) ?? driver.worldQuery?.sectionRev ?? 0;
       const raw: any[] = Object.values(bot.entities ?? {}).filter(e => !tracker.isClosed(e));
@@ -412,6 +429,8 @@ export class CombatEncounter {
         hp: bot.health, absorption: bot.entity.absorption ?? bot.absorption ?? session.absorption,
         food: bot.food, armor: kit.armorPoints, toughness: kit.toughness,
         shield: { equipped: offhandShield(), raised: session.shieldRaised },
+        effects: bot.entity?.effects,
+        isOnFire: Boolean(bot.entity?.isOnFire),
         projectiles: sampleHostileProjectiles(raw, pos, { botEntityId: bot.entity.id }),
         damageWindow: session.damageTracker?.snapshot(now) ?? session.lastThreatSample?.damageWindow,
       });
@@ -432,9 +451,16 @@ export class CombatEncounter {
         dist: target.reach, hasLos: target.los, targetUnreachable: unreachable(target),
         hasRangedWeapon: kit.hasRangedWeapon, hasAmmo: Boolean(rangedWeapon),
       });
-      const food = opts.enableCombatEat !== false && !bot.currentWindow && chooseFood(
-        items.filter((i: any) => !ALWAYS_EDIBLE_FOODS.has(i.name) || (bot.health <= 8 && !bot.entity.absorption)),
-        driver.data?.foodsByName);
+      const alwaysEdiblePool = bot.health <= 10 && !bot.entity.absorption
+        ? items.filter((i: any) => ALWAYS_EDIBLE_FOODS.has(i.name))
+        : [];
+      const regularPool = items.filter((i: any) => !ALWAYS_EDIBLE_FOODS.has(i.name) || (bot.health <= 8 && !bot.entity.absorption));
+      const food = opts.enableCombatEat !== false && !bot.currentWindow && (
+        (bot.food >= 20 && alwaysEdiblePool.length
+          ? chooseFood(alwaysEdiblePool, driver.data?.foodsByName, { preferHealing: true })
+          : null) ??
+        chooseFood(regularPool, driver.data?.foodsByName, { preferHealing: bot.health <= 10 })
+      );
       const inWater = Boolean(bot.entity.isInWater || terrain?.at?.(pos)?.isWater);
       const shieldWarmMs = observeEpisodeShield(episodeStore, session.shieldRaised, now,
         session.shieldRaisedAt ?? episodeStore.shieldRaisedAt);
@@ -521,11 +547,12 @@ export class CombatEncounter {
 
         if (!live || limit || d.action === 'step' || d.action === 'hold') {
           const chasing = !limit && live && d.disposition === 'fight' && !postStrike && !d.target.fuse?.active &&
-            live.name !== 'phantom' && !d.impacts.some((i: any) => i.kind !== 'melee') &&
+            !d.impacts.some((i: any) => i.kind !== 'melee') &&
             (!d.target.los || d.target.reach > snapshot.attackReach);
-          if (chasing && (d.step.keys.length || !d.target.los)) {
+          if (chasing) {
+            const stallLimitMs = live.name === 'phantom' ? 2500 : Math.max(550, 2 * (d.step.travelMs || 400));
             if (intercept?.live !== live || !samePoint(intercept.pos, snapshot.pos)) {
-              intercept = { live, pos: { ...snapshot.pos }, expires: snapshot.now + Math.max(550, 2 * d.step.travelMs) };
+              intercept = { live, pos: { ...snapshot.pos }, expires: snapshot.now + stallLimitMs };
             } else if (snapshot.now >= intercept.expires) {
               driver.autonomy?.recordUnreachableTarget?.({
                 target: d.target.entity, defenderPos: snapshot.pos, localSectionRev: d.localSectionRev,
@@ -581,7 +608,7 @@ export class CombatEncounter {
         modeUsed = 'melee';
         const sweep = () => checkMeleeSweep({ attackerPos: bot.entity.position, targetPos: live.position, target: live,
           entities: bot.entities, attacker: bot.entity, attackerId: bot.entity.id });
-        const choice: any = !bot.currentWindow && chooseMeleeWeapon(getItems(), { avoidSweep: !sweep().safe, held: currentHeld() });
+        const choice: any = !bot.currentWindow && chooseMeleeWeapon(getItems(), { avoidSweep: !sweep().safe, held: currentHeld(), targetName: live?.name });
         if (choice?.swap && await equip(choice.item)) {
           await tick();
           continue;
@@ -749,7 +776,7 @@ export class CombatEncounter {
     const terrain = driver.terrain?.();
     const eyeHeight = Number.isFinite(bot.entity.eyeHeight) ? bot.entity.eyeHeight : 1.62;
     const eyePos = { x: bot.entity.position.x, y: bot.entity.position.y + eyeHeight, z: bot.entity.position.z };
-    const players = collectOtherPlayers(bot.entities, bot.entity);
+    const players = collectOtherPlayers(bot.entities, bot.entity, { includeFriendly: true, target: live });
     const projName = loadedCrossbow ? (readCrossbowProjectileName(weaponItem) ?? 'arrow') : 'arrow';
     const speed = isBow ? BOW_FULL_SPEED : (projName === 'firework_rocket' ? CROSSBOW_FIREWORK_SPEED : CROSSBOW_SPEED);
     const gravity = projName === 'firework_rocket' ? 0 : 0.05;
@@ -840,7 +867,7 @@ export class CombatEncounter {
           speed: isBow ? bowSpeedForChargeMs(Math.max(200, this.clock() - startAt)) : speed,
           gravity,
           terrain,
-          players: collectOtherPlayers(bot.entities, bot.entity),
+          players: collectOtherPlayers(bot.entities, bot.entity, { includeFriendly: true, target: live }),
           multishot,
         });
         if (stepSol.blockedByPlayer) throw error(E.POLICY_DENIED, 'Player in bow line of fire.', undefined);
@@ -868,7 +895,7 @@ export class CombatEncounter {
         speed: actualSpeed,
         gravity,
         terrain,
-        players: collectOtherPlayers(bot.entities, bot.entity),
+        players: collectOtherPlayers(bot.entities, bot.entity, { includeFriendly: true, target: live }),
         multishot,
       });
       if (finalSol.blockedByPlayer) throw error(E.POLICY_DENIED, 'Player in bow line of fire.', undefined);

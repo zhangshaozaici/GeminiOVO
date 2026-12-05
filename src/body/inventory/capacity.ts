@@ -460,7 +460,7 @@ const DISCARD_DIRS = [
   [-1, -1],
 ];
 
-const PROTECTED_GEAR_SUFFIX = /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|shulker_box)$/;
+const PROTECTED_GEAR_SUFFIX = /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|shulker_box|bed|smithing_template|horse_armor)$/;
 const PROTECTED_GEAR_ITEMS = new Set([
   'shield',
   'bow',
@@ -478,6 +478,35 @@ const PROTECTED_GEAR_ITEMS = new Set([
   'clock',
   'shulker_box',
   'enchanted_book',
+  'diamond',
+  'diamond_block',
+  'emerald',
+  'emerald_block',
+  'netherite_ingot',
+  'netherite_scrap',
+  'netherite_block',
+  'ancient_debris',
+  'ender_pearl',
+  'ender_eye',
+  'blaze_rod',
+  'blaze_powder',
+  'nether_star',
+  'beacon',
+  'dragon_egg',
+  'ender_chest',
+  'enchanting_table',
+  'anvil',
+  'crafting_table',
+  'furnace',
+  'blast_furnace',
+  'smoker',
+  'golden_apple',
+  'enchanted_golden_apple',
+  'saddle',
+  'name_tag',
+  'heart_of_the_sea',
+  'nautilus_shell',
+  'echo_shard',
 ]);
 
 const PROTECTED_TORCHES = new Set(['torch', 'soul_torch', 'redstone_torch']);

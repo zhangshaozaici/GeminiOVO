@@ -24,7 +24,7 @@ const ALL_MINERAL_ITEMS = new Set([
   'netherite_ingot',
 ]);
 
-export const SPECIFIC_ITEM_EXTRACT_RE = /(?:下界合金|钻石|深板岩|黄金|去皮)?(?:木|石|铁|金|钻石|下界合金|皮革|锁链)?(?:镐|剑|斧|锹|铲|锄|头盔|胸甲|护腿|靴子)|水桶|岩浆桶|铁桶|火把|盾牌|打火石|面包|牛排|熟猪排|苹果|金苹果|胡萝卜|马铃薯|土豆|甜菜根|小麦种子|甜菜种子|小麦|甘蔗|西瓜|南瓜|弓|弩|箭|床|工作台|高炉|烟熏炉|木炭|煤炭|铁矿石?|粗铁|铁锭|金矿石?|粗金|金锭|钻石矿?|绿宝石|青金石|红石|黑曜石|圆石|石头|原木|木板|木头|木棍|纸|书|皮革|羽毛|线|骨头|火药/;
+export const SPECIFIC_ITEM_EXTRACT_RE = /(?:下界合金|钻石|深板岩|黄金|去皮)?(?:木|石|铁|金|钻石|下界合金|皮革|锁链)?(?:镐|剑|斧|锹|铲|锄|头盔|胸甲|护腿|靴子)|水桶|岩浆桶|铁桶|火把|盾牌|打火石|面包|牛排|熟猪排|附魔金苹果|金苹果|苹果|金胡萝卜|胡萝卜|烤马铃薯|马铃薯|土豆|甜菜根|小麦种子|甜菜种子|小麦|甘蔗|西瓜|南瓜|弓|弩|箭|床|工作台|高炉|烟熏炉|木炭|煤炭|铁矿石?|粗铁|铁锭|金矿石?|粗金|金锭|钻石矿?|绿宝石|青金石|红石|黑曜石|圆石|石头|原木|木板|木头|木棍|纸|书|皮革|羽毛|线|骨头|火药/;
 
 export const GENERIC_CLASS_RULES = Object.freeze([
   { re: /工具/, match: (n: any) => isToolItem(n), label: '工具' },
@@ -91,7 +91,8 @@ export function summarizeInventory({
     return absent(catLabel);
   }
 
-  // 2. Specific Chinese item name match (tools, buckets, food, etc.) via formatItemZh.
+  // 2. Specific Chinese item name match (tools, buckets, food, etc.) via formatItemZh (exact-match-first!).
+  const explicitMention = SPECIFIC_ITEM_EXTRACT_RE.exec(q)?.[0] ?? null;
   const matchedSpecific: Array<[string, number]> = [];
   for (const [name, cnt] of counts.entries()) {
     const zh = formatItemZh(name);
@@ -99,14 +100,18 @@ export function summarizeInventory({
       matchedSpecific.push([zh || name, cnt]);
     }
   }
-  if (matchedSpecific.length > 0) {
-    const total = matchedSpecific.reduce((s, [, c]) => s + c, 0);
-    const parts = matchedSpecific.slice(0, 3).map(([zh, c]) => `${zh} ${c}个`).join('、');
+  // #116: Drop shorter substring false positives (e.g. "苹果" when query asks for "金苹果").
+  const exactFiltered = matchedSpecific.filter(([zh]) => {
+    if (explicitMention && zh !== explicitMention && explicitMention.includes(zh)) return false;
+    return !matchedSpecific.some(([otherZh]) => otherZh.length > zh.length && otherZh.includes(zh));
+  });
+  if (exactFiltered.length > 0) {
+    const total = exactFiltered.reduce((s, [, c]) => s + c, 0);
+    const parts = exactFiltered.slice(0, 3).map(([zh, c]) => `${zh} ${c}个`).join('、');
     return present(`${parts}（共 ${total} 个）`);
   }
 
   // 3. Explicit item or aggregate/generic class (including 工具/武器/熔炉).
-  const explicitMention = SPECIFIC_ITEM_EXTRACT_RE.exec(q)?.[0] ?? null;
   if (explicitMention) return absent(explicitMention);
 
   for (const rule of GENERIC_CLASS_RULES) {

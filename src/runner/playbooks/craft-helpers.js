@@ -21,7 +21,10 @@ function dependencyRecipes(item, bag) {
   if (item === 'torch') return ['coal', 'charcoal'].map((f) => recipe({ stick: 1, [f]: 1 }, false, 4));
   if (item === 'furnace') return STONE_MATERIALS.map((p) => recipe({ [p]: 8 }));
   if (item === 'blast_furnace') return [recipe({ furnace: 1, iron_ingot: 5, smooth_stone: 3 })];
-  if (item === 'smoker') return WOODS.map((w) => recipe({ furnace: 1, [`${w}_log`]: 4 }));
+  if (item === 'smoker') {
+    const smokerLogs = [...WOODS.filter((w) => w !== 'crimson' && w !== 'warped' && w !== 'bamboo').map((w) => `${w}_log`), 'crimson_stem', 'warped_stem'];
+    return smokerLogs.map((log) => recipe({ furnace: 1, [log]: 4 }));
+  }
   if (item === 'bucket') return [recipe({ iron_ingot: 3 })];
   if (item === 'shears') return [recipe({ iron_ingot: 2 }, false)];
   if (item === 'flint_and_steel') return [recipe({ flint: 1, iron_ingot: 1 }, false)];
@@ -317,28 +320,45 @@ export function createCraftHelpers(mc, _state, core, container = null) {
     const reserve = opts.minDurability ?? 0;
     const goodWear = (s) => !reserve || core.durabilityLeft(s) >= reserve;
     let liveGear = null;
+    let liveArmor = null;
     const refreshGear = async () => {
       const carriesGear = Object.keys(snap.inventory ?? {}).some((name) => matches(name) && Number.isFinite(core.durabilityLeft({ name }))) ||
         Object.values(snap.equipment ?? {}).some((name) => matches(name) && Number.isFinite(core.durabilityLeft({ name })));
       if (!reserve || !carriesGear) return;
       const view = await activeMc.observe({ what: 'window' });
-      if (Array.isArray(view?.playerSlots)) liveGear = [...view.playerSlots, ...(view.armorSlots ?? [])];
+      if (Array.isArray(view?.playerSlots)) {
+        liveGear = [...view.playerSlots, ...(view.armorSlots ?? [])];
+        liveArmor = view.armorSlots ?? [];
+      }
     };
-    const wornGear = (name) => liveGear?.some((s) => s.name === name && !goodWear(s));
+    const armorSlotIdx = { head: 5, torso: 6, legs: 7, feet: 8 };
+    const isEquippedWorn = (name, eqSlot) => {
+      if (!liveGear) return false;
+      if (Object.hasOwn(armorSlotIdx, eqSlot)) {
+        const wornSlot = (liveArmor ?? []).find((s) => s.slot === armorSlotIdx[eqSlot] && s.name === name);
+        return Boolean(wornSlot && !goodWear(wornSlot));
+      }
+      if (eqSlot === 'offhand') {
+        const off = liveGear.find((s) => s.slot === 45 && s.name === name);
+        return Boolean(off && !goodWear(off));
+      }
+      return liveGear.some((s) => s.slot >= 9 && s.slot <= 44 && s.name === name && !goodWear(s));
+    };
     const inspectCarried = (s) => {
       const eq = s?.equipment ?? {}, inv = s?.inventory ?? {};
       let bestItem = null, bestRank = -1, bestSource = null, bestSlot, totalMatching = 0;
       const eqSlots = kind === 'armor' ? [req.slot] : kind === 'shield' ? ['offhand', 'hand'] : ['hand'];
       for (const es of eqSlots) {
         const eqName = eq[es];
-        if (!eqName || !matches(eqName) || wornGear(eqName)) continue;
+        if (!eqName || !matches(eqName) || isEquippedWorn(eqName, es)) continue;
         const r = rankOf(eqName);
         if (r > bestRank) { bestRank = r; bestItem = eqName; bestSource = 'equipment'; bestSlot = undefined; }
       }
       for (const [name, c] of Object.entries(inv)) {
         if (c > 0 && matches(name)) {
-          const spare = wornGear(name) ? liveGear.find((s) => s.name === name && s.slot >= 9 && s.slot <= 44 && goodWear(s)) : null;
-          if (wornGear(name) && !spare) continue;
+          const bagMatches = liveGear ? liveGear.filter((s) => s.slot >= 9 && s.slot <= 44 && s.name === name) : null;
+          const spare = bagMatches?.find((s) => goodWear(s)) ?? null;
+          if (bagMatches && bagMatches.length > 0 && !spare) continue;
           totalMatching += c;
           const r = rankOf(name);
           if (r > bestRank) { bestRank = r; bestItem = name; bestSource = 'inventory'; bestSlot = spare?.slot; }
@@ -435,12 +455,12 @@ export function createCraftHelpers(mc, _state, core, container = null) {
             const usedPlayer = new Map((win.playerSlots ?? []).filter((s) => s && s.slot >= 9 && s.slot <= 44).map((s) => [playerWindowSlot(s, invStart), { ...s }]));
             let chestPartial = false;
             const withdrawSlot = async (cSlot, qty) => {
-              const limit = cSlot.maxStackSize ?? 64;
+              const limit = cSlot.stackSize ?? cSlot.maxStackSize ?? getCatalog().maxStackSizeFor(cSlot.name);
               const dst = findWindowDestSlot(usedPlayer, invStart, invStart + 36, cSlot, limit);
               if (dst < 0) return 0;
               const cur = usedPlayer.get(dst);
               const quick = qty >= cSlot.count && windowCapacityFor(usedPlayer, invStart, invStart + 36, cSlot) >= cSlot.count;
-              const take = quick ? cSlot.count : Math.min(cSlot.count, qty, (cur?.maxStackSize ?? limit) - (cur?.count ?? 0));
+              const take = quick ? cSlot.count : Math.min(cSlot.count, qty, (cur?.stackSize ?? cur?.maxStackSize ?? limit) - (cur?.count ?? 0));
               if (take <= 0) return 0;
               const w = await activeMc.window(quick ? { action: 'quickMove', slot: cSlot.slot, ...fenceArgs } : { action: 'move', from: cSlot.slot, to: dst, count: take, ...fenceArgs });
               const proof = classifyReceipt(w);

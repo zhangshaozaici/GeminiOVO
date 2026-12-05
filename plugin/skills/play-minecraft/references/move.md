@@ -22,15 +22,15 @@ Turn head/camera toward coordinates, angles, or a loaded entity without walking 
 ### `mc.control` (write)
 
 ```ts
-mc.control(opts: { action: "forward"|"back"|"left"|"right"|"jump"|"sneak"|"sprint"|"dismount"; active?: boolean; durationMs?: number }): Promise<ControlResult>
+mc.control(opts: { action: "forward"|"back"|"left"|"right"|"jump"|"sneak"|"sprint"|"dismount"|"wake"; active?: boolean; durationMs?: number }): Promise<ControlResult>
 ```
 
-Press or release an in-game movement/posture control for a bounded duration, or dismount a vehicle.
+Hold a movement/posture control, dismount a vehicle, or wake from bed.
 
-- `action` (`"forward"|"back"|"left"|"right"|"jump"|"sneak"|"sprint"|"dismount"`, required): Keyboard control action.
+- `action` (`"forward"|"back"|"left"|"right"|"jump"|"sneak"|"sprint"|"dismount"|"wake"`, required): Control action.
 - `active` (`boolean`, optional, default=true): Whether control is pressed (released automatically after durationMs).
 - `durationMs` (`number`, optional, default=250): Hold duration in ms (0..5000).
-- Returns: `{ status, action?, active?, dismounted?, effects }`
+- Returns: `{ status, action?, active?, dismounted?, woke?, effects }`
 
 ### `mc.move` (write)
 

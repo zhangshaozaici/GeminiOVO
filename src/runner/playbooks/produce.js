@@ -69,6 +69,7 @@ const DO_NOT_AUTO_BURN = new Set([
   'chiseled_bookshelf', 'jukebox', 'note_block', 'loom', 'composter',
   'cartography_table', 'fletching_table', 'smithing_table', 'daylight_detector',
   'bow', 'crossbow', 'fishing_rod', 'lava_bucket',
+  'ladder', 'scaffolding', 'azalea', 'flowering_azalea', 'mangrove_propagule', 'bamboo_block', 'stripped_bamboo_block',
 ]);
 
 function isCharcoalBurnableWood(name) {
@@ -106,7 +107,7 @@ function pickBestFuelFromInventory(snap, catalog, excludeItem = null) {
 }
 
 const canAutoBurn = (item) => !DO_NOT_AUTO_BURN.has(item) &&
-  !/_(?:sword|pickaxe|axe|hoe|shovel|bed|boat|chest_boat|raft)$/.test(item);
+  !/_(?:sword|pickaxe|axe|hoe|shovel|bed|boat|chest_boat|raft|chest_raft|door|trapdoor|fence|fence_gate|sign|hanging_sign|stairs|slab|pressure_plate|button|wool|carpet|sapling|log|stem|wood|hyphae)$/.test(item);
 
 // Look at real stock, not just one preferred wood or ore name. A smelt step
 // reserves both the feedstock and the fuel before we spend either.
@@ -169,23 +170,25 @@ export async function run(params = {}, ctx = {}) {
       else snap = await mc.observe({ what: 'state' });
     }
 
-    const recipesRes = initialRecipesRes && !movedToTable && initialRecipesUseTable === useTable
+    let recipesRes = initialRecipesRes && !movedToTable && initialRecipesUseTable === useTable
       ? initialRecipesRes
       : await mc.find({ kind: 'recipes', name: item, useTable, limit: 4 });
-    const recipeList = Array.isArray(recipesRes?.recipes) ? recipesRes.recipes : [];
-    const recipeDeficit = (r) => {
-      const reps = Math.ceil(requestedCount / Math.max(1, r?.yield || 1));
-      let miss = 0;
-      for (const [ing, units] of Object.entries(r?.ingredients ?? {})) {
-        miss += Math.max(0, units * reps - helpers.countItem(snap, ing));
-      }
-      return miss;
+    const pickBestRecipe = (res) => {
+      const list = Array.isArray(res?.recipes) ? res.recipes : [];
+      const deficit = (r) => {
+        const reps = Math.ceil(requestedCount / Math.max(1, r?.yield || 1));
+        let miss = 0;
+        for (const [ing, units] of Object.entries(r?.ingredients ?? {})) {
+          miss += Math.max(0, units * reps - helpers.countItem(snap, ing));
+        }
+        return miss;
+      };
+      return list.length > 1 ? [...list].sort((a, b) => deficit(a) - deficit(b))[0] : list[0];
     };
-    const recipe = recipeList.length > 1
-      ? [...recipeList].sort((a, b) => recipeDeficit(a) - recipeDeficit(b))[0]
-      : recipeList[0];
-    const enough = recipe && Object.entries(recipe.ingredients ?? {}).every(([ing, units]) =>
-      helpers.countItem(snap, ing) >= units * Math.ceil(requestedCount / (recipe.yield || 1)));
+    const isEnoughFor = (r) => Boolean(r && Object.entries(r.ingredients ?? {}).every(([ing, units]) =>
+      helpers.countItem(snap, ing) >= units * Math.ceil(requestedCount / (r.yield || 1))));
+    let recipe = pickBestRecipe(recipesRes);
+    let enough = isEnoughFor(recipe);
     let gained = 0, effects = 'confirmed';
     const finish = (reason = null, certainty = effects) => ({
       status: reason ? (reason === 'budget_slice' ? 'checkpoint' : 'escalate') : 'ok', playbook: 'produce',
@@ -202,6 +205,10 @@ export async function run(params = {}, ctx = {}) {
         if (helpers.classifyReceipt(mv).isPartial) effects = 'partial';
         if (!mv.reached) return finish(mv.reason ?? 'no_path');
         snap = await mc.observe({ what: 'state' });
+        // #36: Re-query recipes after walking up to a 5–12m crafting table so 3x3 recipes become visible.
+        recipesRes = await mc.find({ kind: 'recipes', name: item, useTable: true, limit: 4 });
+        recipe = pickBestRecipe(recipesRes) ?? recipe;
+        enough = isEnoughFor(recipe);
       }
     }
     if (recipe && params.autoDependencies === false && !enough) return finish('missing_ingredients');
@@ -210,12 +217,19 @@ export async function run(params = {}, ctx = {}) {
       maxSteps: params.maxDependencySteps ?? 16, maxBatch: maxCraftBatch,
       smelting: (name, count, stock) => name === item ? [] : smeltDependencies(name, count, stock, helpers.catalog),
     };
-    let steps = enough
+    const needsTablePlace = Boolean(enough && recipe?.requiresTable && useTable && !tablePos);
+    let steps = enough && !needsTablePlace
       ? [{ item, count: Math.ceil(requestedCount / (recipe.yield || 1)), yield: recipe.yield || 1, useTable: recipe.requiresTable ?? useTable,
           ...(recipe.ingredients && { recipe: { yield: recipe.yield || 1, cost: recipe.ingredients } }) }]
-      : params.autoDependencies === false ? null : helpers.makeCraftPlan(item, requestedCount, snap.inventory, {
-          ...planOptions, hasFurnace: () => true,
-        });
+      : needsTablePlace && params.autoPlaceTable !== false && helpers.countItem(snap, 'crafting_table') > 0
+        ? [
+            { place: 'crafting_table' },
+            { item, count: Math.ceil(requestedCount / (recipe.yield || 1)), yield: recipe.yield || 1, useTable: true,
+              ...(recipe.ingredients && { recipe: { yield: recipe.yield || 1, cost: recipe.ingredients } }) },
+          ]
+        : params.autoDependencies === false ? null : helpers.makeCraftPlan(item, requestedCount, snap.inventory, {
+            ...planOptions, hasFurnace: () => true,
+          });
     if (steps?.steps?.some((step) => step.smelt)) {
       const stations = await mc.find({ kind: 'blocks', names: ['furnace', 'smoker', 'blast_furnace'], radius: params.radius ?? 16, limit: 6 });
       steps = helpers.makeCraftPlan(item, requestedCount, snap.inventory, {
@@ -397,13 +411,28 @@ export async function run(params = {}, ctx = {}) {
     furnacePos = filtered[0]?.pos ?? null;
     if (!furnacePos && !hopperBlockedAll && !uncertainBelowAll && params.autoPlaceFurnace !== false &&
         helpers.countItem(snap, inputItem) > 0 && preferredFuel) {
-      const station = compatibleStations.find((name) => helpers.countItem(snap, name) > 0) ?? compatibleStations[0];
-      if (helpers.countItem(snap, station) === 0 && params.autoDependencies !== false &&
-          (station !== 'furnace' || helpers.countItem(snap, ['cobblestone', 'cobbled_deepslate', 'blackstone']) >= 8)) {
-        const crafted = await run({ method: 'craft', item: station, count: 1, autoPlaceTable: params.autoPlaceTable,
-          useTable: params.useTable, maxDependencySteps: params.maxDependencySteps, silent: true }, ctx);
-        if (helpers.classifyReceipt(crafted).isUnknown) return fail({ ...helpers.mutationFailure(crafted), confirmed: 0, remaining: targetCount, snap });
-        if (crafted.status === 'ok') snap = await mc.observe({ what: 'state' });
+      let station = compatibleStations.find((name) => helpers.countItem(snap, name) > 0) ?? compatibleStations[0];
+      if (helpers.countItem(snap, station) === 0 && params.autoDependencies !== false) {
+        const tryCraftStation = async (stName) => {
+          if (stName === 'furnace' && helpers.countItem(snap, ['cobblestone', 'cobbled_deepslate', 'blackstone']) < 8) return null;
+          const crafted = await run({ method: 'craft', item: stName, count: 1, autoPlaceTable: params.autoPlaceTable,
+            useTable: params.useTable, maxDependencySteps: params.maxDependencySteps, silent: true }, ctx);
+          if (helpers.classifyReceipt(crafted).isUnknown) return crafted;
+          if (crafted.status === 'ok') snap = await mc.observe({ what: 'state' });
+          return crafted;
+        };
+        const firstCraft = await tryCraftStation(station);
+        if (firstCraft && helpers.classifyReceipt(firstCraft).isUnknown) {
+          return fail({ ...helpers.mutationFailure(firstCraft), confirmed: 0, remaining: targetCount, snap });
+        }
+        // #79: Fall back to ordinary furnace if crafting blast_furnace/smoker failed (e.g. missing iron).
+        if (helpers.countItem(snap, station) === 0 && station !== 'furnace' && compatibleStations.includes('furnace')) {
+          station = 'furnace';
+          const fallbackCraft = await tryCraftStation('furnace');
+          if (fallbackCraft && helpers.classifyReceipt(fallbackCraft).isUnknown) {
+            return fail({ ...helpers.mutationFailure(fallbackCraft), confirmed: 0, remaining: targetCount, snap });
+          }
+        }
       }
       if (helpers.countItem(snap, station) > 0) {
         const placed = await helpers.placeStation(station, snap);
@@ -491,7 +520,20 @@ export async function run(params = {}, ctx = {}) {
         return true;
       };
 
-      // Load input into slot 0 if needed.
+      // #45: Clear mismatched residual item in output slot 2 or empty bucket in fuel slot 1 before loading.
+      const existingOutputInit = slotMap.get(2);
+      if (existingOutputInit && !isExpectedOutputItem(existingOutputInit.name)) {
+        const clr = await mc.window({ action: 'quickMove', slot: 2, ...fenceArgs });
+        if (helpers.classifyReceipt(clr).isUnknown) { unconfirmed = true; }
+        else if (helpers.confirmedOk(clr)) { slotMap.delete(2); }
+      }
+      if (!unconfirmed && slotMap.get(1)?.name === 'bucket') {
+        const clrB = await mc.window({ action: 'quickMove', slot: 1, ...fenceArgs });
+        if (helpers.classifyReceipt(clrB).isUnknown) { unconfirmed = true; }
+        else if (helpers.confirmedOk(clrB)) { slotMap.delete(1); }
+      }
+
+      // Load input into slot 0 if needed (supporting multi-slot stacks).
       const existingInput = slotMap.get(0);
       const existingOutput = slotMap.get(2);
       const alreadyReadyOut = existingOutput && isExpectedOutputItem(existingOutput.name) ? (existingOutput.count ?? 0) : 0;
@@ -500,34 +542,43 @@ export async function run(params = {}, ctx = {}) {
         (expectedOutputItem === 'charcoal' && isCharcoalBurnableWood(existingInput.name))
       );
       const haveInInput = inputMatchesExisting ? existingInput.count : 0;
-      const needInput = Math.max(0, Math.min(targetCount - haveInInput - alreadyReadyOut, 64 - haveInInput));
+      let needInput = Math.max(0, Math.min(targetCount - haveInInput - alreadyReadyOut, 64 - haveInInput));
       let missingBagInput = false;
       if (needInput && existingInput && !inputMatchesExisting) earlyFailReason = 'furnace_input_occupied';
-      if (needInput > 0 && !earlyFailReason) {
-        const pInput = (win.playerSlots ?? []).find((s) =>
+      if (!unconfirmed && needInput > 0 && !earlyFailReason) {
+        const pInputs = (win.playerSlots ?? []).filter((s) =>
           s && s.slot >= 9 && s.slot <= 44 && s.count > 0 && (
             s.name === inputItem || (expectedOutputItem === 'charcoal' && isCharcoalBurnableWood(s.name))
           )
         );
-        if (!pInput) {
+        if (!pInputs.length) {
           if (haveInInput > 0 || alreadyReadyOut > 0) missingBagInput = true;
           else earlyFailReason = `missing_${inputItem}`;
         } else if (await verifyBelowSafe()) {
-          const mv = await mc.window({
-            action: 'move',
-            from: helpers.playerWindowSlot(pInput, invStart),
-            to: 0,
-            count: Math.min(needInput, pInput.count),
-            ...fenceArgs,
-          });
-          const proof = helpers.classifyReceipt(mv);
-          if (proof.isPartial) effects = 'partial';
-          if (proof.isUnknown) {
-            unconfirmed = true;
-          } else if (helpers.extractWindowMovedCount(mv, helpers.playerWindowSlot(pInput, invStart), pInput.count, 0, {
-            invStart, direction: 'to_container', sourceItem: pInput,
-          }) <= 0 && !helpers.confirmedOk(mv)) {
-            earlyFailReason = mv?.reason ?? 'input_load_failed';
+          for (const pInput of pInputs) {
+            if (needInput <= 0) break;
+            const take = Math.min(needInput, pInput.count);
+            const mv = await mc.window({
+              action: 'move',
+              from: helpers.playerWindowSlot(pInput, invStart),
+              to: 0,
+              count: take,
+              ...fenceArgs,
+            });
+            const proof = helpers.classifyReceipt(mv);
+            if (proof.isPartial) effects = 'partial';
+            if (proof.isUnknown) {
+              unconfirmed = true;
+              break;
+            }
+            const movedIn = helpers.extractWindowMovedCount(mv, helpers.playerWindowSlot(pInput, invStart), pInput.count, 0, {
+              invStart, direction: 'to_container', sourceItem: pInput,
+            });
+            if (movedIn <= 0 && !helpers.confirmedOk(mv)) {
+              earlyFailReason = mv?.reason ?? 'input_load_failed';
+              break;
+            }
+            needInput -= movedIn > 0 ? movedIn : take;
           }
         }
       }
@@ -536,44 +587,56 @@ export async function run(params = {}, ctx = {}) {
       const burnRemaining = Number(win.properties?.['0'] ?? 0);
       const existingFuelSlot = slotMap.get(1);
       const cookTicks = Number(win.properties?.['3']) || (['smoker', 'blast_furnace'].includes(win.type) ? 100 : 200);
+      const existingFuelPerUnit = existingFuelSlot ? helpers.catalog.fuelUnitsFor(existingFuelSlot.name) : 0;
       const existingFuelUnits = (burnRemaining > 0 ? burnRemaining / cookTicks : 0) +
-        (existingFuelSlot ? existingFuelSlot.count * Math.max(0.25, helpers.catalog.fuelUnitsFor(existingFuelSlot.name) || 1) : 0);
+        (existingFuelSlot && existingFuelPerUnit > 0 ? existingFuelSlot.count * existingFuelPerUnit : 0);
       const smeltsStillNeeded = Math.max(0, targetCount - alreadyReadyOut);
 
       if (!unconfirmed && !earlyFailReason && smeltsStillNeeded > 0 && existingFuelUnits < smeltsStillNeeded) {
         const playerSlots = (win.playerSlots ?? []).filter((s) => s && s.slot >= 9 && s.slot <= 44 && s.count > 0);
-        const loadFuel = existingFuelSlot?.name ?? preferredFuel;
-        let pFuel = loadFuel ? playerSlots.find((s) => s.name === loadFuel) : null;
-        if (!pFuel && !explicitFuel && !existingFuelSlot) {
-          pFuel = playerSlots.find(
+        const loadFuel = (existingFuelSlot && existingFuelPerUnit > 0 ? existingFuelSlot.name : null) ?? preferredFuel;
+        let fuelCandidates = loadFuel ? playerSlots.filter((s) => s.name === loadFuel) : [];
+        if (!fuelCandidates.length && !explicitFuel && !(existingFuelSlot && existingFuelPerUnit > 0)) {
+          const fallbackFuel = playerSlots.find(
             (s) => s.name !== inputItem && canAutoBurn(s.name) && helpers.catalog.fuelUnitsFor(s.name) > 0
-          ) ?? null;
+          );
+          if (fallbackFuel) fuelCandidates = playerSlots.filter((s) => s.name === fallbackFuel.name);
         }
-        if (!pFuel) {
-          if (burnRemaining <= 0 && !existingFuelSlot) {
+        if (!fuelCandidates.length) {
+          if (burnRemaining <= 0 && !(existingFuelSlot && existingFuelPerUnit > 0)) {
             earlyFailReason = 'no_fuel';
           }
         } else if (await verifyBelowSafe()) {
-          const unitsPerFuel = Math.max(0.25, helpers.catalog.fuelUnitsFor(pFuel.name) || 1);
-          const deficitSmelts = Math.max(0, smeltsStillNeeded - existingFuelUnits);
-          const wantFuel = Math.min(pFuel.count, Math.max(1, Math.ceil(deficitSmelts / unitsPerFuel)));
-          const mv = await mc.window({
-            action: 'move',
-            from: helpers.playerWindowSlot(pFuel, invStart),
-            to: 1,
-            count: wantFuel,
-            ...fenceArgs,
-          });
-          const proof = helpers.classifyReceipt(mv);
-          if (proof.isPartial) effects = 'partial';
-          if (proof.isUnknown) {
-            unconfirmed = true;
-          } else if (helpers.extractWindowMovedCount(mv, helpers.playerWindowSlot(pFuel, invStart), pFuel.count, 1, {
-            invStart, direction: 'to_container', sourceItem: pFuel,
-          }) <= 0 && !helpers.confirmedOk(mv)) {
-            if (burnRemaining <= 0 && !existingFuelSlot) {
-              earlyFailReason = mv?.reason ?? 'no_fuel';
+          let deficitSmelts = Math.max(0, smeltsStillNeeded - existingFuelUnits);
+          let loadedAnyFuel = false;
+          for (const pFuel of fuelCandidates) {
+            if (deficitSmelts <= 0) break;
+            const unitsPerFuel = Math.max(0.25, helpers.catalog.fuelUnitsFor(pFuel.name));
+            const wantFuel = Math.min(pFuel.count, Math.max(1, Math.ceil(deficitSmelts / unitsPerFuel)));
+            const mv = await mc.window({
+              action: 'move',
+              from: helpers.playerWindowSlot(pFuel, invStart),
+              to: 1,
+              count: wantFuel,
+              ...fenceArgs,
+            });
+            const proof = helpers.classifyReceipt(mv);
+            if (proof.isPartial) effects = 'partial';
+            if (proof.isUnknown) {
+              unconfirmed = true;
+              break;
             }
+            const movedF = helpers.extractWindowMovedCount(mv, helpers.playerWindowSlot(pFuel, invStart), pFuel.count, 1, {
+              invStart, direction: 'to_container', sourceItem: pFuel,
+            });
+            if (movedF <= 0 && !helpers.confirmedOk(mv)) {
+              if (!loadedAnyFuel && burnRemaining <= 0 && !(existingFuelSlot && existingFuelPerUnit > 0)) {
+                earlyFailReason = mv?.reason ?? 'no_fuel';
+              }
+              break;
+            }
+            loadedAnyFuel = true;
+            deficitSmelts -= (movedF > 0 ? movedF : wantFuel) * unitsPerFuel;
           }
         }
       }
@@ -688,7 +751,23 @@ export async function run(params = {}, ctx = {}) {
             }
           }
         }
-        if (idleNoFuelPolls >= 2 && liveBurn <= 0 && !fuelSlot) {
+        if (idleNoFuelPolls >= 2 && liveBurn <= 0 && (!fuelSlot || helpers.catalog.fuelUnitsFor(fuelSlot.name) <= 0)) {
+          // #45: Attempt mid-poll fuel refill if player bag still holds burnable fuel.
+          const refillFuel = (win.playerSlots ?? []).find((s) =>
+            s && s.slot >= 9 && s.slot <= 44 && s.count > 0 && s.name !== inputItem &&
+            (explicitFuel ? s.name === explicitFuel : canAutoBurn(s.name)) &&
+            helpers.catalog.fuelUnitsFor(s.name) > 0
+          );
+          if (refillFuel && inSlot && (!fuelSlot || fuelSlot.name === 'bucket')) {
+            if (fuelSlot?.name === 'bucket') {
+              await mc.window({ action: 'quickMove', slot: 1, ...fenceArgs }).catch(() => {});
+            }
+            const refUnits = Math.max(0.25, helpers.catalog.fuelUnitsFor(refillFuel.name));
+            const refQty = Math.min(refillFuel.count, Math.max(1, Math.ceil(remainingNeeded / refUnits)));
+            const rMv = await mc.window({ action: 'move', from: helpers.playerWindowSlot(refillFuel, invStart), to: 1, count: refQty, ...fenceArgs });
+            if (helpers.classifyReceipt(rMv).isUnknown) { unconfirmed = true; break; }
+            if (helpers.confirmedOk(rMv)) { idleNoFuelPolls = 0; continue; }
+          }
           earlyFailReason = 'no_fuel';
           break;
         }

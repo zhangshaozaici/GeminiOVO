@@ -521,8 +521,17 @@ export class NavigationEngine {
         return {reason,edge,from,departure,index};
       };
       let commitmentChecked=false;
+      const execTargets=snapshotTargets();
+      let edgesSinceTargetCheck=0;
       for (let i=0;i<(plan.path?.length??0);) {
         guard();
+        if (execTargets && ++edgesSinceTargetCheck>=4) {
+          edgesSinceTargetCheck=0;
+          const liveTargets=goal.directTargets?.()??[];
+          if (liveTargets.length!==execTargets.length || liveTargets.some((p: any,idx: any)=>distance(p,execTargets[idx])>=2.0)) {
+            return reject('changed',plan.path[i],ex.stance(),i);
+          }
+        }
         const stepStart=i;
         const edge=plan.path[i], from=ex.stance();
         departure=ex.pose();
@@ -868,6 +877,7 @@ export class NavigationEngine {
         return await ex.motion.escape(hazard) ? result(true) : result(false,'hazard');
       }
       let directTried=false,prevRoundSig=null,scaffoldSyncTried=false,recenterFails=0;
+      let prevRoundTargets=snapshotTargets();
       let oscBaselineRecorded=false;
       const oscillation=new GlobalOscillationWatchdog({maxStagnantRounds:4});
       const directArrived=(!flatArea && (goal.selection!=='max_coverage' || goal.maxCoverage===1))
@@ -884,9 +894,11 @@ export class NavigationEngine {
         let stance=ex.stance();
         if (!probe && !stance) {
           const settleTicks=goal.kind==='retreat'?12:14;
-          let stallTicks=0, prevY=ex.pose().y;
+          let stallTicks=0, groundedTicks=0, prevY=ex.pose().y;
           for (let i=0;!stance && i<settleTicks;i++) {
-            if (bot.entity.onGround!==false) break;
+            if (bot.entity.onGround!==false) {
+              if (++groundedTicks>5) break;
+            }
             await ex.tick(); stance=ex.stance();
             if (stance) break;
             if (goal.kind==='retreat') {
@@ -899,13 +911,25 @@ export class NavigationEngine {
               prevY=curY;
             }
           }
+          if (!stance && bot.entity.onGround!==false && !flatArea) {
+            await ex.recover(cell(ex.pose()),null).catch(()=>{});
+            stance=ex.stance();
+          }
         }
         if (!stance) {
           const atPose=terrain.at(ex.pose());
           return atPose.fenced ? result(false,'write_fence') :
             atPose.loaded ? result(false,'no_stance','start_unsettled') : result(false,'unloaded');
         }
-        const tKeys=snapshotTargets()?.map(key).join(';')??'';
+        const curTargets=snapshotTargets();
+        const targetMoved=prevRoundTargets && curTargets &&
+          (curTargets.length!==prevRoundTargets.length || curTargets.some((p: any,idx: any)=>distance(p,prevRoundTargets[idx])>=1.5));
+        if (targetMoved) {
+          directTried=false;
+          oscBaselineRecorded=false;
+          prevRoundTargets=curTargets;
+        }
+        const tKeys=curTargets?.map(key).join(';')??'';
         const roundSig=`${stanceBucket(stance)}|${ex.changeSeq}|${edits.broken},${edits.placed},${edits.opened}|${invRevision}|${memory.edges.size}|${Number(Boolean(rejectedOrigin))}|${tKeys}`;
         if (!plan && roundSig===prevRoundSig)
           return result(false,'search_budget','search_budget',{...lastBudgetInfo,subCause:'round_limit'});

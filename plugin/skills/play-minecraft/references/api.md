@@ -94,15 +94,15 @@ Turn head/camera toward coordinates, angles, or a loaded entity without walking 
 ### `mc.control` (write)
 
 ```ts
-mc.control(opts: { action: "forward"|"back"|"left"|"right"|"jump"|"sneak"|"sprint"|"dismount"; active?: boolean; durationMs?: number }): Promise<ControlResult>
+mc.control(opts: { action: "forward"|"back"|"left"|"right"|"jump"|"sneak"|"sprint"|"dismount"|"wake"; active?: boolean; durationMs?: number }): Promise<ControlResult>
 ```
 
-Press or release an in-game movement/posture control for a bounded duration, or dismount a vehicle.
+Hold a movement/posture control, dismount a vehicle, or wake from bed.
 
-- `action` (`"forward"|"back"|"left"|"right"|"jump"|"sneak"|"sprint"|"dismount"`, required): Keyboard control action.
+- `action` (`"forward"|"back"|"left"|"right"|"jump"|"sneak"|"sprint"|"dismount"|"wake"`, required): Control action.
 - `active` (`boolean`, optional, default=true): Whether control is pressed (released automatically after durationMs).
 - `durationMs` (`number`, optional, default=250): Hold duration in ms (0..5000).
-- Returns: `{ status, action?, active?, dismounted?, effects }`
+- Returns: `{ status, action?, active?, dismounted?, woke?, effects }`
 
 ### `mc.move` (write)
 
@@ -206,7 +206,7 @@ Approach/aim and attack a legal non-player entity via melee/ranged/auto with opt
 ### `mc.drop` (write)
 
 ```ts
-mc.drop(opts: { slot?: number; item?: string; count?: number; toPlayer?: string; auto?: boolean; stepAway?: boolean; allowKeepItem?: boolean; keepItems?: string[]; avoidHeading?: { x: number; z: number } }): Promise<DropResult>
+mc.drop(opts: { slot?: number; item?: string; count?: number; toPlayer?: string; toEntityId?: number; auto?: boolean; stepAway?: boolean; allowKeepItem?: boolean; keepItems?: string[]; avoidHeading?: { x: number; z: number } }): Promise<DropResult>
 ```
 
 Drop items by slot/item (or auto=true drops a full non-keep junk stack to free a slot, optionally stepping away).
@@ -215,6 +215,7 @@ Drop items by slot/item (or auto=true drops a full non-keep junk stack to free a
 - `item` (`string`, optional, default=undefined): Item registry name if slot is omitted.
 - `count` (`number`, optional, default=1): Drop count (1..64; omit when auto=true to drop full stack).
 - `toPlayer` (`string`, optional, default=undefined): Visible player username to face when dropping (incompatible with stepAway=true).
+- `toEntityId` (`number`, optional, default=undefined): Visible target entity ID to aim drop toward directly (e.g. piglin barter; incompatible with toPlayer/stepAway).
 - `auto` (`boolean`, optional, default=false): Drop a full non-keep junk stack automatically.
 - `stepAway` (`boolean`, optional, default=false): Step away along a clear corridor after dropping (incompatible with toPlayer).
 - `allowKeepItem` (`boolean`, optional, default=false): Explicitly allow dropping or giving an item protected by keepItems.

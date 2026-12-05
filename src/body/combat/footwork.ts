@@ -26,8 +26,9 @@ function ledgeExposure(snapshot: any, step: any, stepCtx: any) {
     const src = targetAt(c, step.travelMs + 200);
     const dist = flatDistance(step.pos, src);
     if (!dist || dist3d(step.pos, src) > c.profile.reach + c.profile.closingSpeed * 0.25) continue;
-    const to = { x: step.pos.x + (step.pos.x - src.x) * KNOCKBACK_LANE / dist, y: step.pos.y,
-      z: step.pos.z + (step.pos.z - src.z) * KNOCKBACK_LANE / dist };
+    const kb = c.profile.knockback ?? KNOCKBACK_LANE;
+    const to = { x: step.pos.x + (step.pos.x - src.x) * kb / dist, y: step.pos.y,
+      z: step.pos.z + (step.pos.z - src.z) * kb / dist };
     if (!verifiedStep({ ...stepCtx, from: step.pos, velocity: null }, to, 'knockback')) return true;
   }
   return false;
@@ -61,7 +62,8 @@ export function footworkExposure(snapshot: any, pos: any, terrain: any, travelMs
     if (!c.pos || c.huntOnly) continue;
     const predicted = targetAt(c, travelMs);
     const dist = dist3d(pos, predicted);
-    if (dist > 18 && !c.fuse?.active) continue;
+    const maxDist = Math.max(18, c.profile.rangedRange ?? 18);
+    if (dist > maxDist && !c.fuse?.active) continue;
     const los = terrain?.clearRay ? terrain.clearRay(eye(predicted, (c.entity.height ?? 1.8) * 0.8), eye(pos)) : c.threatLos;
     if (c.fuse?.active) {
       if (!canCancelFuse(c, pos, terrain)) {
@@ -87,6 +89,13 @@ export function footworkExposure(snapshot: any, pos: any, terrain: any, travelMs
   }
   for (const p of snapshot.projectiles) {
     if (projectileImpact(p, pos, terrain, snapshot.pos, travelMs, velocity)) projectiles += p.blockable === false ? 2 : 1;
+  }
+  for (const cloud of snapshot.clouds ?? []) {
+    if (!cloud?.pos) continue;
+    const r = cloud.radius ?? 3.0;
+    if (Math.hypot(pos.x - cloud.pos.x, pos.z - cloud.pos.z) <= r + 0.4 && Math.abs(pos.y - cloud.pos.y) <= 2.2) {
+      blast += 12;
+    }
   }
   const split = Math.max(0, crowd - Math.hypot(vx, vz));
   return { melee, crowd, split, blast, projectiles, cover, ranged, clearance, rangedClearance };
@@ -229,7 +238,9 @@ export function planFootwork({ snapshot, target, facing = target?.pos, terrain, 
   const intercept = target?.pos ? faceYaw(from, targetAt(target, 200)) : baseYaw;
   const reach = target?.fuse ? 2.75 : target?.profile.ranged ? 2.25 : 2.65;
   const stepCtx = { from, terrain, stepEvaluator, inside, velocity };
-  const speed = shield ? 2 : inWater ? 1.8 : sprint ? 5.6 : 4.3;
+  const slowAmp = snapshot.effects?.slowness ? snapshot.effects.slowness.amplifier + 1 : 0;
+  const slowMult = Math.max(0.25, 1 - 0.15 * slowAmp);
+  const speed = (shield ? 0.86 : inWater ? 1.8 : sprint ? 5.6 : 4.3) * slowMult;
   const support = verifiedStep(stepCtx, from, 'hold');
   const hold: Record<string, any> = { side: 'hold', keys: [], yaw: baseYaw, pos: from, travelMs: 0, jumpClear: support?.jumpClear };
   const entries: any[] = [hold];

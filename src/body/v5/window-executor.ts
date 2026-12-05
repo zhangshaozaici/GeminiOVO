@@ -12,6 +12,15 @@ function unknownCursor(reason = 'cursor_unknown', extra: Record<string, any> = {
   return { status: 'unconfirmed', effects: FX.UNKNOWN, reason, cursorUnknown: true, ...extra };
 }
 
+function isShulkerWindow(win: any) {
+  return /shulker/i.test(String(win?.type ?? ''));
+}
+
+function isShulkerBoxItem(item: any) {
+  const name = item?.name;
+  return typeof name === 'string' && (name === 'shulker_box' || name.endsWith('_shulker_box'));
+}
+
 function classifyWindowSlots(win: any, isPlayerInventory: any, totalSlots: any, inventoryStart: any) {
   const type = win?.type ? String(win.type).replace(/^minecraft:/, '').toLowerCase() : 'player';
   const resultSlot = inferCraftingResultSlot(win, isPlayerInventory);
@@ -115,6 +124,7 @@ function resolveRecipeGrid(driver: any, targetItem: any, gridDim: any, explicitR
   };
 
   let needsTableOnly = false;
+  let bestCandidate: any = null;
   for (const r of recipes) {
     const cells = new Array(maxCells).fill(null);
     if (Array.isArray(r.inShape)) {
@@ -150,13 +160,17 @@ function resolveRecipeGrid(driver: any, targetItem: any, gridDim: any, explicitR
       if (c) needed.set(c, (needed.get(c) ?? 0) + 1);
     }
     if (needed.size === 0) continue;
-    let enough = true;
+    let maxReps = Infinity;
     for (const [name, qty] of needed) {
-      if ((availableCounts.get(name) ?? 0) < qty) { enough = false; break; }
+      const avail = availableCounts.get(name) ?? 0;
+      maxReps = Math.min(maxReps, Math.floor(avail / qty));
     }
-    if (enough) {
-      return { cells, expectedYield: r.result?.count ?? 1, needed };
+    if (maxReps >= 1 && (!bestCandidate || maxReps > bestCandidate.maxReps)) {
+      bestCandidate = { cells, expectedYield: r.result?.count ?? 1, needed, maxReps };
     }
+  }
+  if (bestCandidate) {
+    return { cells: bestCandidate.cells, expectedYield: bestCandidate.expectedYield, needed: bestCandidate.needed };
   }
   return { error: needsTableOnly ? 'requires_crafting_table' : 'missing_ingredients' };
 }
@@ -176,6 +190,7 @@ function resolveWindowState(driver: any) {
         .map((s: any, slot: any) => (s ? {
           slot,
           ...structuredClone(s),
+          stackSize: s.stackSize ?? resolveMaxStackSize(s.name, driver.data),
           itemRef: makeItemRef(s, { epoch, containerRev, windowId: id, slot, registryData: driver.data }),
         } : null))
         .filter(Boolean)
@@ -185,6 +200,7 @@ function resolveWindowState(driver: any) {
     const windowSlot = playerWindowSlot(slot, inventoryStart, !isPlayerInventory);
     return {
       ...structuredClone(entry),
+      stackSize: entry.stackSize ?? resolveMaxStackSize(entry.name, driver.data),
       slot,
       windowSlot,
       itemRef: makeItemRef(entry, {
@@ -200,12 +216,14 @@ function resolveWindowState(driver: any) {
     ? [...driver.ledger.craftingSlots.entries()].map(([slot, entry]) => ({
         slot,
         ...structuredClone(entry),
+        stackSize: entry.stackSize ?? resolveMaxStackSize(entry.name, driver.data),
         itemRef: makeItemRef(entry, { epoch, containerRev, windowId: 0, slot, registryData: driver.data }),
       }))
     : [];
   const armorSlots = [...driver.ledger.armorSlots.entries()].map(([slot, entry]) => ({
     slot,
     ...structuredClone(entry),
+    stackSize: entry.stackSize ?? resolveMaxStackSize(entry.name, driver.data),
     itemRef: makeItemRef(entry, { epoch, containerRev, windowId: 0, slot, registryData: driver.data }),
   }));
   const cursor = (win ? current?.cursor : driver.session?.playerCursor) ?? null;
@@ -557,6 +575,32 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
       }
       const closeSeq = driver.ledger.seq;
       const cursorBeforeClose = driver.ledger.current?.cursor ?? s.playerCursor ?? bot.currentWindow?.selectedItem ?? bot.inventory?.selectedItem ?? null;
+      if (cursorBeforeClose != null && typeof bot.clickWindow === 'function') {
+        const invStart = win === bot.inventory
+          ? STORAGE_SLOTS_START
+          : (Number.isInteger(win?.inventoryStart) ? win.inventoryStart : Math.max(0, totalSlots - 36));
+        const invEnd = Math.min(totalSlots, invStart + 36);
+        const scopeForClose = driver.inventoryWindow(win, op);
+        let emptySlot = -1;
+        for (let i = invStart; i < invEnd; i++) {
+          if (!(scopeForClose.slot(i) ?? win.slots?.[i] ?? null)) { emptySlot = i; break; }
+        }
+        if (emptySlot >= 0) {
+          try {
+            const ret = bot.clickWindow(emptySlot, 0, 0);
+            if (ret !== false) {
+              await op.wait(ret);
+              await driver.inventoryEvidence(
+                scopeForClose,
+                () => !scopeForClose.valid() || ((scopeForClose.cursor() ?? null) === null && (win.selectedItem ?? null) === null),
+                driver.inventoryWaitMs(op, 250)
+              ).catch(() => {});
+            }
+          } catch {
+            op.guard();
+          }
+        }
+      }
       const hasActiveTransfer = Boolean(cursorBeforeClose != null || s.activeWindowClick || s.activeSyncWindow);
       const closed = driver.closeWindowSafely(s, bot, bot.currentWindow);
       if (!closed) return unknownCursor('window_close_unconfirmed');
@@ -612,6 +656,9 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
       const targetItem = args.item.trim();
       const repetitions = args.count ?? 1;
       const isCraftingTable = !isPlayerInv && /crafting/i.test(String(bot.currentWindow?.type ?? ''));
+      if (args.useTable === true && !isCraftingTable) {
+        return blocked('requires_crafting_table');
+      }
       if (!isPlayerInv && !isCraftingTable) {
         return blocked('window_busy');
       }
@@ -650,15 +697,18 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
         }
       }
 
+      let blockedByEnchanted = false;
       const findSourceSlot = (name: any) => {
-        let fallback = -1;
         for (let i = invStart; i < invEnd; i++) {
           const it = scope.slot(i);
           if (!it || it.name !== name || (it.count ?? 0) < 1) continue;
-          if (!isHighValueEnchanted(it)) return i;
-          if (fallback < 0) fallback = i;
+          if (args.allowEnchantedIngredients !== true && isHighValueEnchanted(it)) {
+            blockedByEnchanted = true;
+            continue;
+          }
+          return i;
         }
-        return fallback;
+        return -1;
       };
 
       let totalCrafted = 0;
@@ -684,7 +734,7 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
                 action: 'place_recipe',
                 effects: anyPlaced ? FX.PARTIAL : FX.CONFIRMED,
                 dispatch: anyPlaced ? 'sent' : 'notSent',
-                reason: 'missing_ingredients',
+                reason: blockedByEnchanted ? 'enchanted_ingredient_protected' : 'missing_ingredients',
                 crafted: totalCrafted,
               };
             }
@@ -792,6 +842,23 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
         for (const [ing, reqQty] of requiredPerCraft) {
           consumedExpected.set(ing, (consumedExpected.get(ing) ?? 0) + reqQty);
         }
+        // #84: Clear leftover byproduct containers (bucket/glass_bottle/bowl) from crafting grid between repetitions.
+        if (rep + 1 < repetitions) {
+          for (let g = 1; g <= gridSize; g++) {
+            const remItem = scope.slot(g);
+            if (!remItem) continue;
+            const beforeRem = s.slotReceipt;
+            try {
+              const cleared = op.bot.clickWindow(g, 0, 1);
+              if (cleared !== false) {
+                await op.wait(cleared);
+                await driver.inventoryEvidence(scope, () => !scope.valid() || (s.slotReceipt > beforeRem && !scope.slot(g)), driver.inventoryWaitMs(op, 400)).catch(() => {});
+              }
+            } catch {
+              op.guard();
+            }
+          }
+        }
       }
 
       return {
@@ -833,6 +900,18 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
       }
       if (action === 'quickMove' && !beforeSlot) {
         return blocked('empty_slot');
+      }
+      const resSlot = inferCraftingResultSlot(win, win === bot.inventory);
+      if (action === 'click' && resSlot >= 0 && slot === resSlot && beforeCursor && (!beforeSlot || !sameItemType(beforeCursor, beforeSlot))) {
+        return blocked('readonly_output_slot');
+      }
+      if (isShulkerWindow(win)) {
+        if (action === 'click' && slot < inventoryStart && beforeCursor && isShulkerBoxItem(beforeCursor)) {
+          return blocked('shulker_nesting_forbidden');
+        }
+        if (action === 'quickMove' && slot >= inventoryStart && isShulkerBoxItem(beforeSlot)) {
+          return blocked('shulker_nesting_forbidden');
+        }
       }
 
       if (action==='quickMove' && win===bot.inventory && slot>=STORAGE_SLOTS_START && slot<=STORAGE_SLOTS_END) {
@@ -883,7 +962,7 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
       scope.sent = true;
       op.guard();
 
-      const isCraftingResultSlot=slot===0 && (win===bot.inventory || /crafting/i.test(String(win.type??'')));
+      const isCraftingResultSlot = resSlot >= 0 && slot === resSlot;
       const receipt=()=>{
         const afterSlot=scope.slot(slot), cursor=scope.cursor();
         if (!sameCursorOrNull(cursor,win.selectedItem??null)) return null;
@@ -941,6 +1020,13 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
     const source = scope.slot(from);
     const target = scope.slot(to);
     if (!source) return blocked('missing_item');
+    const resSlot = inferCraftingResultSlot(win, win === bot.inventory);
+    if (resSlot >= 0 && to === resSlot) {
+      return blocked('readonly_output_slot');
+    }
+    if (isShulkerWindow(win) && to < inventoryStart && isShulkerBoxItem(source)) {
+      return blocked('shulker_nesting_forbidden');
+    }
     if (args.itemRef) {
       const refCheck = verifyItemRef(args.itemRef, source, {
         epoch,

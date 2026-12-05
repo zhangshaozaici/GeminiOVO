@@ -12,9 +12,11 @@ export const DEFAULT_OVERRIDE_DIR = join(homedir(), '.gemini-ovo', 'playbooks');
 
 const BUILTIN_DIR = fileURLToPath(new URL('./playbooks', import.meta.url));
 const ITEM_CATALOG_PATH = fileURLToPath(new URL('../contracts/item-catalog.js', import.meta.url));
+const ITEM_CATALOG_EXTRA_PATH = fileURLToPath(new URL('../contracts/item-catalog-extra.js', import.meta.url));
 const SURVIVAL_CATALOGS_PATH = fileURLToPath(new URL('../contracts/survival-catalogs.js', import.meta.url));
 const BLOCK_CLASSES_PATH = fileURLToPath(new URL('../contracts/block-classes.js', import.meta.url));
 const PLAYBOOK_ALLOWLIST = new Set(BUILTIN_PLAYBOOK_IDS);
+const ITEM_CATALOG_EXTRA_PLAYBOOKS = new Set(['survey', 'gather', 'produce']);
 const BOX_HELPERS_PLAYBOOKS = new Set(['survey', 'gather', 'travel', 'transfer', 'place']);
 const MINING_HELPERS_PLAYBOOKS = new Set(['survey', 'gather']);
 const CONTAINER_HELPERS_PLAYBOOKS = new Set(['survey', 'transfer', 'sustain', 'produce']);
@@ -69,6 +71,7 @@ function getBuiltinCompiled(id: any) {
   const src = id === 'protocol' ? `export ${classifyReceipt.toString()}`
     : readFileSync(
         id === 'item-catalog' ? ITEM_CATALOG_PATH
+          : id === 'item-catalog-extra' ? ITEM_CATALOG_EXTRA_PATH
           : id === 'survival-catalogs' ? SURVIVAL_CATALOGS_PATH
           : id === 'block-classes' ? BLOCK_CLASSES_PATH
           : join(BUILTIN_DIR, `${id}.js`),
@@ -691,10 +694,15 @@ export function loadPlaybookRuntime({ overrideDir = DEFAULT_OVERRIDE_DIR, playbo
     }
   }
 
+  const includeExtraCatalog = includeAllHelpers || ITEM_CATALOG_EXTRA_PLAYBOOKS.has(requestedPlaybook!);
+  const itemCatalogExpr = includeExtraCatalog
+    ? `Object.freeze({ ...(${itemCatalogIife}), ...(${getBuiltinCompiled('item-catalog-extra')}) })`
+    : itemCatalogIife;
+
   const preloadCode = [
     '(() => {',
     '  \'use strict\';',
-    `  Object.defineProperty(globalThis, '__ITEM_CATALOG', { value: ${itemCatalogIife} });`,
+    `  Object.defineProperty(globalThis, '__ITEM_CATALOG', { value: ${itemCatalogExpr} });`,
     `  Object.defineProperty(globalThis, '__PROTOCOL', { value: ${protocolIife} });`,
     `  Object.defineProperty(globalThis, '__CORE_HELPERS', { value: ${coreHelpersIife} });`,
     ...(optionalHelperDefs as Array<[string, string, Set<string>]>).filter(([, , books]) => includeAllHelpers || books.has(requestedPlaybook!))

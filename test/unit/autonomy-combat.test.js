@@ -324,7 +324,7 @@ test('Vital policy, drowning backoff/refuge, breath-plan, retreat/drop/maintenan
   const skel = { id: 88, name: 'skeleton', type: 'hostile', pos: pt(10, 64, 0.5), hasLineOfSight: false };
   const midEat = Object.assign(new Map([[T.THREAT_RESPONSE, { id: 'mc.use', args: { via: 'held', hand: 'off', gesture: 'hold', holdMs: 700 }, targetId: 88 }]]), { threatSample: buildThreatSample({ sampleAt: 1600, pos: pt(0.5, 64, 0.5), hp: 10, food: 10, threats: [skel] }) });
   assert.equal(mStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1600, obs: midEat, activeSlotTier: T.BODY_MAINTENANCE }).accepted, false);
-  const burstEat = Object.assign(new Map(), { threatSample: buildThreatSample({ sampleAt: 1700, pos: pt(0.5, 64, 0.5), hp: 6, food: 10, shield: { equipped: true }, projectiles: [{ name: 'trident', pos: pt(2.5, 64.9, 0.5), velocity: pt(-1, 0, 0), shooterId: 88, blockable: true }], damageWindow: { windowMs: 10_000, totalLoss: 4, lastDamageAt: 1650, lastNonDrowningDamageAt: 1650, events: [{ at: 1650, amount: 4 }] }, threats: [skel] }) });
+  const burstEat = Object.assign(new Map(), { threatSample: buildThreatSample({ sampleAt: 1700, pos: pt(0.5, 64, 0.5), hp: 6, food: 10, shield: { equipped: true }, projectiles: [{ name: 'trident', pos: pt(6.5, 64.9, 0.5), velocity: pt(-1, 0, 0), shooterId: 88, blockable: true }], damageWindow: { windowMs: 10_000, totalLoss: 4, lastDamageAt: 1650, lastNonDrowningDamageAt: 1650, events: [{ at: 1650, amount: 4 }] }, threats: [skel] }) });
   assert.equal(mStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1700, obs: burstEat, activeSlotTier: T.BODY_MAINTENANCE }).proposal.args.hand, 'off');
   mStack.clearActiveEat();
   mStack.recordReflexOutcome({ epoch: 1, stopGeneration: 0, tier: T.BODY_MAINTENANCE, ruleId: 'reflex_eat', status: 'blocked', item: 'bread', foodLevel: 10, now: 2000 });
@@ -460,7 +460,7 @@ test('Combat arbitration, respawn readiness, unarmored cave-pack withdrawal, and
   ], ['recovering', 'undergeared', false, null, 'mc.equip']);
   rStack.evaluate({ epoch: 2, stopGeneration: 0, sampleAt: 2200, obs: { pos: pt(0.5), dimension: 'overworld', profile: 'local', threatSample: buildThreatSample({ scope: { epoch: 2, dimension: 'overworld', profile: 'local' }, sampleAt: 2200, pos: pt(0.5), hp: 20, equipment: { torso: 'iron_chestplate', offhand: 'shield' }, shield: { equipped: true }, threats: [] }) } });
   const shObs = Object.assign(new Map([[T.THREAT_RESPONSE, { id: 'mc.equip', reason: 'ranged_need_shield', args: { item: 'shield', destination: 'off-hand' } }]]), { threatSample: buildThreatSample({ sampleAt: 2300, pos: pt(0.5), hp: 20, equipment: { head: 'iron_helmet', torso: 'iron_chestplate', legs: 'iron_leggings', feet: 'iron_boots', hand: 'iron_sword' }, threats: [{ id: 10, name: 'skeleton', type: 'hostile', pos: pt(12), hasLineOfSight: true }] }) });
-  assert.deepEqual([rStack.readinessState(), rStack.evaluate({ epoch: 2, stopGeneration: 0, sampleAt: 2300, obs: shObs }).proposal.tier], ['available', T.BODY_MAINTENANCE]);
+  assert.deepEqual([rStack.readinessState(), rStack.evaluate({ epoch: 2, stopGeneration: 0, sampleAt: 2300, obs: shObs }).proposal.tier], ['available', T.THREAT_RESPONSE]);
 
   const cStack = new AutonomyStack({ epoch: 1, dimension: 'overworld', worldProfile: 'local' }).ensureSlotRules();
   cStack.setAnchor('work', { pos: pt(0.5, 64, 0.5), radius: 1, dimension: 'overworld', worldProfile: 'local' });
@@ -503,9 +503,9 @@ test('Entity policy, threat ranking, creeper fuse tracking, survival math, and U
   const customData = { entitiesByName: { creeper: { name: 'creeper', metadataKeys: shifted } } };
   assert.deepEqual([targeting.isCreeperFusing({ name: 'creeper', metadata: { 16: 1, 17: -1 } }, customData), targeting.isCreeperFusing({ name: 'creeper', metadata: { 16: -1, 17: 1 } }, customData), targeting.isCreeperImminent({ name: 'creeper', metadata: { 16: 1 }, pos: pt(3) }, pt(0))], [false, true, true]);
   const ft = new targeting.CreeperFuseTracker(), cr = { name: 'creeper', id: 12, metadata: { 16: 1, 17: true } };
-  assert.deepEqual([ft.observe(cr, 1000).ticks, ft.observe(cr, 1450).remainingMs], [10, 550]);
-  cr.metadata[16] = -1; assert.deepEqual([ft.observe(cr, 1500).ticks, ft.observe(cr, 1800).ticks], [20, 14]);
-  cr.metadata[18] = true; assert.equal(ft.observe(cr, 1850).remainingMs, 850); ft.prune(6000);
+  assert.deepEqual([ft.observe(cr, 1000).ticks, ft.observe(cr, 1450).remainingMs], [18, 150]);
+  cr.metadata[16] = -1; assert.deepEqual([ft.observe(cr, 1500).ticks, ft.observe(cr, 1800).ticks], [28, 22]);
+  cr.metadata[18] = true; assert.equal(ft.observe(cr, 1850).remainingMs, 450); ft.prune(6000);
 
   assert.deepEqual([
     targeting.estimateEffectiveHp({ hp: 16, absorption: 4, armor: 20, toughness: 8 }),
@@ -573,7 +573,7 @@ test('Defense planner, full combat kit, footwork, recovery walk, cornered counte
   const full = buildFullCombatKit({ items: [...items, { name: 'stone_sword', slot: 11 }, { name: 'bow', slot: 44 }, { name: 'spectral_arrow', slot: 12 }], equipment: { chest: 'diamond_chestplate', feet: 'iron_boots', offhand: 'shield' }, shieldCooldownMs: 200 });
   assert.deepEqual([naked.equipped, naked.bestFood.name, naked.scaffoldBlocks, full.equipped, full.bestWeapon.name, full.hasRangedWeapon, full.hasAmmo, full.armorPoints, full.toughness, full.shieldAvailable, buildFullCombatKit({ equipment: { offhand: { name: 'shield', durabilityUsed: 336 }, head: { name: 'diamond_helmet', remainingDurability: 0 } } }).equipped], [false, 'bread', 16, true, 'stone_sword', true, true, 10, 2, false, false]);
 
-  const calmC = { id: 101, name: 'creeper', position: pt(3) }, fuseC = { id: 102, name: 'creeper', position: pt(-3.5), fusing: true, fuseTicks: 27 };
+  const calmC = { id: 101, name: 'creeper', position: pt(3) }, fuseC = { id: 102, name: 'creeper', position: pt(-3.5), fusing: true, fuseTicks: 24 };
   const sample = buildThreatSample({ pos: pt(0), threats: [calmC, fuseC], shield: { equipped: true }, sampleAt: 1000 });
   let evals = 0;
   const pFuse = planTacticalDefense({ threatSample: sample, stepEvaluator: ({ from, to }) => { evals++; return from === to ? { pos: to } : null; } });

@@ -57,14 +57,20 @@ function resolveTargetSpec(params, helpers = null) {
     addBlock(clean);
   }
   for (const item of items) {
+    const ingotBlocks = INGOT_BLOCK_FALLBACK[item] ?? null;
     if (explicitBlocks.length === 0) {
-      const mapped = INGOT_BLOCK_FALLBACK[item]
+      const mapped = ingotBlocks
         ?? (Object.hasOwn(cropSources(), item) ? [cropSources()[item]] : null)
         ?? (cat?.resolveBlockMatchNames ? cat.resolveBlockMatchNames(item) : [item]);
       for (const b of mapped) addBlock(b);
     }
     const prods = cat?.resolveHarvestProducts ? cat.resolveHarvestProducts(item) : [item];
     for (const d of prods) dropItems.add(d);
+    if (ingotBlocks && cat?.resolveHarvestProducts) {
+      for (const b of ingotBlocks) {
+        for (const d of cat.resolveHarvestProducts(b)) dropItems.add(d);
+      }
+    }
   }
   if (items.length === 0) {
     for (const b of explicitBlocks) {
@@ -87,8 +93,9 @@ function resolveTargetSpec(params, helpers = null) {
   const matchLogs = blockSeen.has('#logs');
   const matchOres = blockSeen.has('#ores');
   const isLogName = (n) => (cat?.isLogItemName ? cat.isLogItemName(n) : (typeof helpers?.isLogItemName === 'function' ? helpers.isLogItemName(n) : false));
+  const isWildLogBlock = (n) => (cat?.isWildTreeLogName ? cat.isWildTreeLogName(n) : Boolean(n && !n.startsWith('stripped_') && (n.endsWith('_log') || n.endsWith('_stem') || n === 'bamboo_block')));
   const isOreItem = (n) => (cat?.isOreItemName ? cat.isOreItemName(n) : (typeof helpers?.isOreItemName === 'function' ? helpers.isOreItemName(n) : false));
-  const matchesBlock = (b) => Boolean(b && (blockSeen.has(b) || (matchLogs && isLogName(b)) || (matchOres && isOreLikeBlockName(b))));
+  const matchesBlock = (b) => Boolean(b && (blockSeen.has(b) || (matchLogs && isWildLogBlock(b)) || (matchOres && isOreLikeBlockName(b))));
   const matchesItem = (name) => Boolean(name && (dropItems.has(name) || (matchLogs && isLogName(name)) || (matchOres && isOreItem(name))));
   const primaryLabel = items[0] ?? blockNames[0];
   return {
@@ -115,6 +122,13 @@ const STALE_DIG_REASONS = new Set(['air', 'block_changed', 'target_changed', 'cr
 async function recoverDrops(params, ctx) {
   const { mc, helpers: h, budget } = ctx;
   let snap = await mc.observe({ what: 'state' });
+  const deathHint = ctx?.runtimeCtx?.lastDeathHint ?? snap?.lastDeathHint ?? null;
+  if (!params.deathPos && !params.anchor && deathHint?.dimension && snap?.dimension && deathHint.dimension !== snap.dimension) {
+    return {
+      status: 'escalate', playbook: 'gather', confirmed: 0, confirmedByItem: {}, remaining: params.net_gain ?? params.count ?? 1,
+      drops: { recovered: 0, vanished: 0, foreign: 0 }, effects: 'confirmed', reason: 'death_in_other_dimension',
+    };
+  }
   const origin = params.deathPos ?? params.anchor ?? h.runtimePoint(ctx, snap, 'lastDeathHint', 'deathPos') ?? (finitePos(snap?.pos) ? snap.pos : null);
   const radius = params.radius ?? 12, wanted = params.net_gain ?? params.count ?? 1;
   const items = new Set(params.items ?? [params.item]);
@@ -141,9 +155,24 @@ async function recoverDrops(params, ctx) {
     const same = d => d.id === drop.id && d.item === drop.item && d.spawnSeq === drop.spawnSeq;
     if (index > 0) {
       // Recheck identity and use a fresh inventory baseline for each pickup.
-      if (!(await find()).some(same)) { drops.vanished++; continue; }
-      snap = await mc.observe({ what: 'state' });
-      if (!snap?.inventory) return finish('inventory_unobserved');
+      const freshSnap = await mc.observe({ what: 'state' });
+      if (!freshSnap?.inventory) return finish('inventory_unobserved');
+      const liveNow = await find();
+      if (!liveNow.some(same)) {
+        const incidentalDelta = h.countItem(freshSnap, drop.item) - h.countItem(snap, drop.item);
+        snap = freshSnap;
+        if (incidentalDelta > 0) {
+          const credit = Math.min(incidentalDelta, drop.count);
+          quantities.set(drop.item, (quantities.get(drop.item) ?? 0) + credit);
+          confirmed += credit;
+          drops.recovered++;
+          if (confirmed >= wanted) return finish();
+        } else {
+          drops.vanished++;
+        }
+        continue;
+      }
+      snap = freshSnap;
     }
     const move = await h.retryOnReflexPause(async attempt => {
       if (attempt) {
@@ -357,11 +386,11 @@ export async function run(params = {}, ctx = {}) {
     if (empty >= minSlots) return true;
     if (quotas || params.minEmptySlots != null || params.workY != null) return false;
     const stacks = Object.entries(snap.inventory ?? {}).filter(([name, n]) => n > 0 && spec.matchesItem(name) && !h.catalog.isNonStackableItem(name));
-    if (stacks.some(([, n]) => n % 64 !== 0)) return true;
+    if (stacks.some(([name, n]) => n % h.catalog.maxStackSizeFor(name) !== 0)) return true;
     if (!stacks.length) return false;
     const view = await mc.observe({ what: 'window' });
     return (view?.playerSlots ?? []).some((slot) => slot.slot >= 9 && slot.slot <= 44 &&
-      spec.matchesItem(slot.name) && slot.count < (slot.maxStackSize ?? 64));
+      spec.matchesItem(slot.name) && slot.count < (slot.stackSize ?? slot.maxStackSize ?? h.catalog.maxStackSizeFor(slot.name)));
   };
   const roomFailure = () => {
     const keepItems = [...new Set([...names, ...Object.keys(snap.inventory ?? {}).filter(spec.matchesItem)])];
@@ -510,8 +539,9 @@ export async function run(params = {}, ctx = {}) {
       return row?.state === 'known' ? row.block : null;
     };
     const solid = (b) => b && !h.isAir(b) && !SURFACE_FLORA_BLOCKS.has(b) && !/water|lava|fire|torch/.test(b);
+    const sturdyFloor = (b) => solid(b) && !/(?:slab|stairs|ice|leaves|rail|chest|farmland|glass|carpet|fence|wall|pane|door|trapdoor|gate|bed|snow|pressure_plate|button|sign|banner|hopper|cauldron|composter|anvil|enchanting_table|brewing_stand|campfire|lantern|candle|dirt_path|soul_sand|honey_block)/.test(b);
     if (!solid(name(roof))) return;
-    const pos = sites.find((p) => h.isAir(name(p)) && solid(name(offset(p, 0, -1, 0))));
+    const pos = sites.find((p) => h.isAir(name(p)) && sturdyFloor(name(offset(p, 0, -1, 0))));
     if (!pos) return;
     const eq = await mc.equip({ item: 'torch', destination: 'hand' });
     if (record(eq).isUnknown || !h.confirmedOk(eq) || eq.equipped === false) return;
@@ -551,8 +581,14 @@ export async function run(params = {}, ctx = {}) {
         const fatal = await sweep(snap.pos, 8);
         if (fatal || remaining() === 0) return finish(fatal);
         const entities = await mc.find({ kind: 'entities', ...(params.entityName && { name: params.entityName }), radius: range, limit: params.entityId != null ? 128 : 16 });
-        mobTargets = entities.filter((e) => e.category !== 'player' && e.type !== 'player' &&
-          (params.entityId == null || e.id === params.entityId));
+        const PROTECTED_NPCS = new Set(['villager', 'wandering_trader', 'iron_golem', 'allay']);
+        mobTargets = entities.filter((e) => {
+          if (e.category === 'player' || e.type === 'player') return false;
+          if (params.entityId != null) return e.id === params.entityId;
+          if (e.tamed === true || e.ownerUUID != null || e.hasCustomName === true) return false;
+          if (PROTECTED_NPCS.has(e.name) && params.entityName !== e.name) return false;
+          return true;
+        });
       }
       const target = mobTargets[0];
       if (!target) return finish(killed ? 'insufficient_mob_drops' : 'no_eligible_mob_killed');
@@ -778,6 +814,7 @@ export async function run(params = {}, ctx = {}) {
         let peeled = false;
         if (chain.length > 0 && chain.length <= 2) {
           for (const occ of chain) {
+            if (standingOn(occ)) break;
             const occBlk = grid.at(occ.x, occ.y, occ.z);
             if (!PEEL_ROCK.has(occBlk) || broken >= maxBreak) break;
             const pr = await dig({ pos: occ, block: occBlk, tier: tierFor(occBlk) }, { open: false });

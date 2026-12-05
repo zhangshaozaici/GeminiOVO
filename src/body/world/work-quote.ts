@@ -1,5 +1,6 @@
 import minecraftData from 'minecraft-data';
-import { TARGET_MC_VERSION } from '../../contracts/index.js';
+import { TARGET_MC_VERSION, isWaterloggedState } from '../../contracts/index.js';
+import { checkPiglinSensitivity } from '../../policy/index.js';
 import { chooseMiningTool, miningWear, normalizeMiningEffects } from '../policies.js';
 import { extractItemEnchants, parseToolInfo } from '../world-query/tool-snapshot.js';
 import { cell, distance, key, offset } from '../navigation/terrain.js';
@@ -373,13 +374,13 @@ function analyzeDigHazards(view: any, stancePose: any, targetPos: any, submerged
             }
           }
         }
-        if (hitsBot || hitsCorridor || intent.requireAirPocket) {
+        if (hitsBot || hitsCorridor || intent.requireAirPocket || (intent.allowFalling === false && !view.at(targetPos).isFalling)) {
           hazards.push('falling_column');
           return { ok: false, reason: 'falling_hazard', hazards };
         }
         hazards.push('falling_adjacent');
       }
-      if (n.isWater) {
+      if (n.isWater || isWaterloggedState(n)) {
         if (intent.requireAirPocket) {
           hazards.push('water_above');
           return { ok: false, reason: 'water_inrush', hazards };
@@ -399,7 +400,7 @@ function analyzeDigHazards(view: any, stancePose: any, targetPos: any, submerged
         }
         hazards.push('water_adjacent');
       }
-    } else if (dy === 0 && n.isWater) {
+    } else if (dy === 0 && (n.isWater || isWaterloggedState(n))) {
       if (intent.requireAirPocket && (!n.isWaterVolume || Number(n.properties?.level ?? 0) < 7)) {
         hazards.push('water_side');
         return { ok: false, reason: 'water_inrush', hazards };
@@ -542,6 +543,26 @@ export function quoteDig(view: any, pose: any, target: any, toolContext: any = n
   if (blockDesc.isWater || blockDesc.isLava || blockDesc.isHazard || !diggable || hardness == null || hardness < 0) {
     return { ok: false, reason: 'unbreakable', expectedMs: Infinity, hazards: [] };
   }
+  if (intent.allowDangerousBlock !== true) {
+    if (blockDesc.name === 'spawner' || blockDesc.name === 'trial_spawner' || blockDesc.name === 'budding_amethyst') {
+      return { ok: false, reason: 'protected_special_block', expectedMs: Infinity, hazards: [blockDesc.name] };
+    }
+    if (typeof blockDesc.name === 'string' && blockDesc.name.startsWith('infested_')) {
+      return { ok: false, reason: 'infested_block_hazard', expectedMs: Infinity, hazards: ['infested_block'] };
+    }
+  }
+  if (Array.isArray(intent.nearbyEntities) && intent.ignorePiglinGuard !== true) {
+    const piglinVerdict = checkPiglinSensitivity({
+      action: 'dig',
+      blockName: blockDesc.name,
+      dimension,
+      pos: targetPos,
+      nearbyEntities: intent.nearbyEntities,
+    });
+    if (!piglinVerdict.allowed) {
+      return { ok: false, reason: piglinVerdict.reason ?? 'piglin_guarded_gold', expectedMs: Infinity, hazards: ['piglin_guarded_gold'] };
+    }
+  }
 
   const toolCtx = normalizeToolContext(toolContext, mcData);
   const dropFilter = intent.requireDrops && typeof intent.dropNames === 'function'
@@ -611,10 +632,10 @@ export function quoteDig(view: any, pose: any, target: any, toolContext: any = n
       itemsByName: mcData.itemsByName,
     });
 
-    if (!choice || choice.reason === 'pickaxe_tier' || !Number.isFinite(choice.timeMs)) {
+    if (!choice || choice.reason === 'pickaxe_tier' || choice.reason === 'needs_silk_touch' || !Number.isFinite(choice.timeMs)) {
       return {
         ok: false,
-        reason: choice?.reason === 'pickaxe_tier' ? 'needs_tool' : 'unbreakable',
+        reason: choice?.reason === 'needs_silk_touch' ? 'needs_silk_touch' : choice?.reason === 'pickaxe_tier' ? 'needs_tool' : 'unbreakable',
         face: hit?.normal,
         aim: hit?.point,
         stance: stanceWithFlags,

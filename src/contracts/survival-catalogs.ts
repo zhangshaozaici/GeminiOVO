@@ -43,12 +43,14 @@ export const CROP_CATALOG = deepFreezeObj({
   sugar_cane: { seed: 'sugar_cane', drops: ['sugar_cane'], support: 'riverbank' },
   pumpkin_stem: { seed: 'pumpkin_seeds', drops: ['pumpkin'], support: 'farmland', fruit: 'pumpkin' },
   melon_stem: { seed: 'melon_seeds', drops: ['melon_slice'], support: 'farmland', fruit: 'melon' },
-  torchflower_crop: { seed: 'torchflower_seeds', drops: ['torchflower'], support: 'farmland' },
-  pitcher_crop: { seed: 'pitcher_pod', drops: ['pitcher_plant'], support: 'farmland' },
+  torchflower_crop: { matureAge: 1, seed: 'torchflower_seeds', drops: ['torchflower'], support: 'farmland' },
+  pitcher_crop: { matureAge: 4, seed: 'pitcher_pod', drops: ['pitcher_plant'], support: 'farmland' },
+  cocoa: { matureAge: 2, seed: 'cocoa_beans', drops: ['cocoa_beans'], support: 'jungle_log' },
+  sweet_berry_bush: { matureAge: 3, seed: 'sweet_berries', drops: ['sweet_berries'], support: 'dirt' },
 });
 
 export const SEED_TO_CROP: Readonly<Record<string, string>> = Object.freeze(
-  kv('wheat_seeds:wheat carrot:carrots potato:potatoes beetroot_seeds:beetroots beetroot:beetroots nether_wart:nether_wart pumpkin:pumpkin_stem pumpkin_seeds:pumpkin_stem melon:melon_stem melon_seeds:melon_stem torchflower_seeds:torchflower_crop pitcher_pod:pitcher_crop')
+  kv('wheat_seeds:wheat carrot:carrots potato:potatoes beetroot_seeds:beetroots beetroot:beetroots nether_wart:nether_wart pumpkin:pumpkin_stem pumpkin_seeds:pumpkin_stem melon:melon_stem melon_seeds:melon_stem torchflower_seeds:torchflower_crop pitcher_pod:pitcher_crop cocoa_beans:cocoa sweet_berries:sweet_berry_bush')
 );
 
 export const LIVING_CROP_MATURE_AGE: Readonly<Record<string, number>> = Object.freeze(

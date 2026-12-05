@@ -88,7 +88,8 @@ export const reflexOrchestratorMethods = {
   },
   _syncProfileAnchorsAndPolicy(this: DaemonHost, profile: any) {
     const meta=this._getProfileMeta(profile);
-    const base=meta?.baseAnchor ?? meta?.home;
+    const hints=this._profileHints(meta);
+    const base=hints.home ?? meta?.baseAnchor ?? meta?.home;
     const dim=this._safeBodyDimension();
     for (const stack of this._autonomyStacks()) {
       if (typeof stack.setWorldProfile==='function') stack.setWorldProfile(profile);
@@ -105,7 +106,7 @@ export const reflexOrchestratorMethods = {
           radius:base.radius ?? 24,
           dimension:base.dimension ?? 'overworld',
           worldProfile:profile,
-          source:'profile',
+          source:meta?.home || meta?.baseAnchor ? 'profile' : 'memory',
         });
       } else {
         stack.clearAnchor?.('base');
@@ -113,7 +114,7 @@ export const reflexOrchestratorMethods = {
     }
     this.body.setAutonomyPolicy?.({
       autoDefend:meta?.autoDefend ?? true,
-      ...this._profileHints(meta),
+      ...hints,
       ...(meta?.fallWaterReflex===true && { fallWaterReflex:true }),
       ...(meta?.allowAutoDrop!==undefined && { allowAutoDrop:meta.allowAutoDrop }),
       ...(meta?.keepItems!==undefined && { keepItems:[...meta.keepItems] }),
@@ -199,6 +200,8 @@ export const reflexOrchestratorMethods = {
     const silentRaw=pick('silent', undefined);
     const bypassWorkLeashRaw=pick('bypassWorkLeash', undefined);
     const urgentRetreatRaw=pick('urgentRetreat', undefined);
+    const rangedOrigins=src.rangedOrigins ?? payload.rangedOrigins;
+    const preferCoverRaw=pick('preferCover', undefined);
 
     if (typeof id!=='string' || typeof tier!=='number' || !Number.isFinite(tier)) return null;
     if (!args || typeof args!=='object' || Array.isArray(args)) return null;
@@ -211,6 +214,8 @@ export const reflexOrchestratorMethods = {
       ...(typeof urgentRaw==='boolean' ? { urgent:urgentRaw } : {}),
       ...(bypassWorkLeashRaw!==undefined ? { bypassWorkLeash:Boolean(bypassWorkLeashRaw) } : {}),
       ...(urgentRetreatRaw!==undefined ? { urgentRetreat:Boolean(urgentRetreatRaw) } : {}),
+      ...(Array.isArray(rangedOrigins) && rangedOrigins.length ? { rangedOrigins } : {}),
+      ...(preferCoverRaw!==undefined ? { preferCover:Boolean(preferCoverRaw) } : {}),
       ...(hazardConfirmed!==undefined ? { hazardConfirmed } : {}),
       ...(hazardActive!==undefined ? { hazardActive } : {}),
       ...(Number.isSafeInteger(targetId) ? { targetId } : {}),
@@ -606,6 +611,7 @@ export const reflexOrchestratorMethods = {
         ...(intent.bypassWorkLeash===true ? { bypassWorkLeash:true } : {}),
         ...(intent.urgentRetreat===true ? { urgentRetreat:true } : {}),
         ...(Array.isArray(intent.rangedOrigins) && intent.rangedOrigins.length ? { rangedOrigins:intent.rangedOrigins } : {}),
+        ...(intent.preferCover===true ? { preferCover:true } : {}),
         recordPhase:this.recordPhase,
       }));
       if (hardWatchdog) clearTimeout(hardWatchdog);

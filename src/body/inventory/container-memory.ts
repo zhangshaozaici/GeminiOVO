@@ -51,10 +51,15 @@ function distSq(a: any, b: any) {
  * Pure LRU container memory store (cap 64) keyed by (epoch, dimension, canonicalPos)
  * with canonical double-chest keying, chunk/pos invalidation, and radius queries.
  */
+function isEnderChestType(t: any) {
+  return typeof t === 'string' && t.replace(/^minecraft:/, '').toLowerCase() === 'ender_chest';
+}
+
 export class ContainerMemory {
   #maxEntries;
   #entries = new Map();     // entryKey -> record (LRU insertion order)
   #posIndex = new Map();    // lookupKey(epoch, dimension, halfPos) -> entryKey
+  #enderContents = new Map(); // epoch -> { slots, updatedAt, title }
 
   constructor({ maxEntries = 64 }: Record<string, any> = {}) {
     this.#maxEntries = Math.max(1, Math.floor(maxEntries));
@@ -93,6 +98,18 @@ export class ContainerMemory {
     }
 
     const entryKey = lookupKey(ep, dim, canonicalPos);
+    const clonedSlots = cloneSlots(slots);
+    const isEnder = isEnderChestType(containerType);
+    if (isEnder) {
+      this.#enderContents.set(ep, { slots: clonedSlots, updatedAt, title });
+      for (const existing of this.#entries.values()) {
+        if (existing.epoch === ep && isEnderChestType(existing.containerType)) {
+          existing.slots = cloneSlots(clonedSlots);
+          existing.updatedAt = updatedAt;
+          existing.stale = false;
+        }
+      }
+    }
     const record = {
       key: entryKey,
       epoch: ep,
@@ -101,9 +118,10 @@ export class ContainerMemory {
       partnerPos: otherPos,
       title,
       containerType,
-      slots: cloneSlots(slots),
+      slots: clonedSlots,
       updatedAt,
       stale: false,
+      ...(isEnder && { sharedEnderChest: true }),
     };
 
     this.#entries.set(entryKey, record);
@@ -112,6 +130,11 @@ export class ContainerMemory {
       this.#posIndex.set(lookupKey(ep, dim, otherPos), entryKey);
     }
     return record;
+  }
+
+  getEnderChest(epoch: any = 0) {
+    const shared = this.#enderContents.get(epoch ?? 0);
+    return shared ? { ...shared, slots: cloneSlots(shared.slots) } : null;
   }
 
   get({ epoch = 0, dimension = 'overworld', pos }: Record<string, any> = {}) {
@@ -160,8 +183,10 @@ export class ContainerMemory {
     if (epoch === undefined) {
       this.#entries.clear();
       this.#posIndex.clear();
+      this.#enderContents.clear();
       return;
     }
+    this.#enderContents.delete(epoch);
     for (const [entryKey, record] of [...this.#entries.entries()]) {
       if (record.epoch === epoch) this.#deleteKey(entryKey);
     }

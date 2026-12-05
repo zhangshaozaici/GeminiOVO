@@ -200,8 +200,11 @@ export async function executeHeldUse(driver: any, op: any, state: any) {
       }
 
       if (isConsumable) {
-        driver._activeHold = holdState;
         const requiresFoodGain = isEdible && !ALWAYS_EDIBLE_FOODS.has(heldName) && !isDrinkable;
+        if (requiresFoodGain && Number.isFinite(bot.food) && bot.food >= 20) {
+          return blocked('already_full_food');
+        }
+        driver._activeHold = holdState;
         const eatStartedAt = Date.now();
         const eatWindowMs = Math.max(holdMs, 1600);
         const beforeSlotEntry = activeSlot != null ? driver.ledger.item(activeSlot) : null;
@@ -388,7 +391,21 @@ export async function executeHeldUse(driver: any, op: any, state: any) {
         return blocked('aim_mismatch');
       }
       const isScoop = heldName === 'bucket' && targetCell != null;
-      const isPour = (heldName === 'water_bucket' || heldName === 'lava_bucket') && targetCell != null;
+      const isPour = (heldName === 'water_bucket' || heldName === 'lava_bucket' || heldName === 'powder_snow_bucket') && targetCell != null;
+      const isThrowableItem = heldName === 'ender_pearl' || heldName === 'snowball' || heldName === 'egg' ||
+        heldName === 'splash_potion' || heldName === 'lingering_potion' || heldName === 'experience_bottle';
+      if (heldName === 'ender_pearl') {
+        if (Number.isFinite(bot.health) && bot.health <= 5) {
+          return blocked('ender_pearl_low_health', { health: bot.health });
+        }
+        if ((driver.itemCooldownRemainingMs?.('ender_pearl') ?? 0) > 0) {
+          return blocked('item_on_cooldown', { item: 'ender_pearl' });
+        }
+      }
+      if (isPour && heldName === 'water_bucket' &&
+          (driver.isUltrawarm?.() === true || /^(?:minecraft:)?(?:the_)?nether$/.test(String(dimension ?? '')))) {
+        return blocked('water_evaporates_in_dimension', { dimension });
+      }
 
       const guardCell = targetCell ?? cell(bot.entity.position);
       const preDenied = authUse([guardCell]);
@@ -417,6 +434,12 @@ export async function executeHeldUse(driver: any, op: any, state: any) {
           }
           if (!sameCell(hit.pos, targetCell) || (targetBlock?.loaded && !isFluidTarget)) {
             return { ok: false, blocked: blocked('aim_mismatch'), reason: 'aim_mismatch' };
+          }
+          if (targetBlock?.loaded && !targetBlock.isWaterlogged && targetBlock.name !== 'powder_snow') {
+            const lvl = Number(targetBlock.properties?.level ?? 0);
+            if (targetBlock.name === 'flowing_water' || targetBlock.name === 'flowing_lava' || (Number.isFinite(lvl) && lvl !== 0)) {
+              return { ok: false, blocked: blocked('not_fluid_source'), reason: 'not_fluid_source' };
+            }
           }
           pourCell = targetCell;
         } else if (isPour) {
@@ -518,7 +541,7 @@ export async function executeHeldUse(driver: any, op: any, state: any) {
             aimPoint = hit.point;
             pourCell = targetCell;
           }
-        } else if (aimPoint && distance(eye, aimPoint) > WORK_REACH) {
+        } else if (aimPoint && !isThrowableItem && distance(eye, aimPoint) > WORK_REACH) {
           return { ok: false, blocked: blocked('out_of_reach'), reason: 'out_of_reach' };
         }
         return { ok: true, aimPoint, pourCell };
@@ -563,11 +586,13 @@ export async function executeHeldUse(driver: any, op: any, state: any) {
       if (isScoop) {
         writeCells = [targetCell];
         const expectedBucket =
-          beforeBlock?.name === 'lava' || beforeBlock?.name === 'flowing_lava'
-            ? 'lava_bucket'
-            : beforeBlock?.name === 'water' || beforeBlock?.name === 'flowing_water' || beforeBlock?.properties?.waterlogged
-              ? 'water_bucket'
-              : null;
+          beforeBlock?.name === 'powder_snow'
+            ? 'powder_snow_bucket'
+            : beforeBlock?.name === 'lava' || beforeBlock?.name === 'flowing_lava'
+              ? 'lava_bucket'
+              : beforeBlock?.name === 'water' || beforeBlock?.name === 'flowing_water' || beforeBlock?.properties?.waterlogged
+                ? 'water_bucket'
+                : null;
         match = (obs: any) => {
           const worldOk = obs.changedBlocks.some(
             (b: any) =>
@@ -594,7 +619,7 @@ export async function executeHeldUse(driver: any, op: any, state: any) {
       } else if (isPour) {
         const writeAt = pourCell ?? targetCell;
         writeCells = [writeAt];
-        const expectedFluid = heldName === 'water_bucket' ? 'water' : 'lava';
+        const expectedFluid = heldName === 'water_bucket' ? 'water' : heldName === 'powder_snow_bucket' ? 'powder_snow' : 'lava';
         const isLavaSource = beforeBlock?.name === 'lava' && Number(beforeBlock.properties?.level ?? 0) === 0;
         const isFlowingLava =
           beforeBlock?.name === 'flowing_lava' ||

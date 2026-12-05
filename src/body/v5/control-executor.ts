@@ -119,7 +119,7 @@ export async function executeLook(driver: any, args: Record<string, any> = {}, c
  */
 export async function executeControl(driver: any, args: Record<string, any> = {}, ctx: Record<string, any> = {}) {
   const action = args.action;
-  if (action !== 'dismount' && !CONTROL_KEYS.has(action)) {
+  if (action !== 'dismount' && action !== 'wake' && !CONTROL_KEYS.has(action)) {
     throw wholeNotSent(error(E.BAD_ARGUMENT, `Unsupported control action "${action}".`, undefined));
   }
   const active = args.active ?? true;
@@ -136,6 +136,36 @@ export async function executeControl(driver: any, args: Record<string, any> = {}
     if (action === 'dismount') {
       if (!bot.vehicle) {
         return { status: 'ok', dismounted: false, alreadyDismounted: true, effects: FX.CONFIRMED };
+      }
+      if (args.force !== true && typeof driver.terrain === 'function' && bot.entity?.position) {
+        const t = driver.terrain();
+        const cx = Math.floor(bot.entity.position.x);
+        const cy = Math.floor(bot.entity.position.y);
+        const cz = Math.floor(bot.entity.position.z);
+        let sawLoaded = false;
+        let sawSafe = false;
+        for (let dx = -1; dx <= 1 && !sawSafe; dx++) {
+          for (let dz = -1; dz <= 1 && !sawSafe; dz++) {
+            const b = t.at({ x: cx + dx, y: cy, z: cz + dz });
+            const below = t.at({ x: cx + dx, y: cy - 1, z: cz + dz });
+            if (b?.loaded || below?.loaded) sawLoaded = true;
+            if (b?.isLava || below?.isLava) continue;
+            if (b?.isWaterVolume || below?.isWaterVolume) { sawSafe = true; break; }
+            for (let drop = 0; drop <= 3; drop++) {
+              const sup = t.at({ x: cx + dx, y: cy - drop - 1, z: cz + dz });
+              if (sup?.loaded && sup.isSolidFloor && !sup.isHazard && !sup.isLava) { sawSafe = true; break; }
+            }
+          }
+        }
+        if (sawLoaded && !sawSafe) {
+          return {
+            status: 'blocked',
+            dispatch: 'notSent',
+            dismounted: false,
+            reason: 'unsafe_dismount_location',
+            effects: FX.CONFIRMED,
+          };
+        }
       }
       let sneaking = false;
       try {
@@ -159,7 +189,7 @@ export async function executeControl(driver: any, args: Record<string, any> = {}
           op.mutationRecord?.markInput?.();
         }
         if (bot.vehicle) {
-          const deadline = Math.min(durationMs || 800, 1500);
+          const deadline = Math.max(500, Math.min(durationMs || 800, 1500));
           let timer;
           let onDismount;
           let onAbort;
@@ -195,6 +225,54 @@ export async function executeControl(driver: any, args: Record<string, any> = {}
       } finally {
         if (sneaking) bot.setControlState?.('sneak', false);
       }
+    }
+
+    if (action === 'wake') {
+      if (!bot.isSleeping) {
+        return { status: 'ok', woke: false, alreadyAwake: true, effects: FX.CONFIRMED };
+      }
+      guard();
+      op.markDispatched?.();
+      let wakePromise: any = undefined;
+      if (typeof bot.wake === 'function') {
+        wakePromise = bot.wake();
+      } else if (typeof bot._client?.write === 'function' && bot.entity?.id != null) {
+        bot._client.write('entity_action', { entityId: bot.entity.id, actionId: 2, jumpBoost: 0 });
+      }
+      op.markFirstInput?.();
+      op.mutationRecord?.markInput?.();
+      if (wakePromise && typeof wakePromise.then === 'function') {
+        try { await op.wait(wakePromise); } catch {}
+      }
+      if (bot.isSleeping) {
+        const deadline = Math.min(Math.max(durationMs || 800, 500), 1500);
+        let timer: any;
+        let onWake: any;
+        let onAbort: any;
+        try {
+          await new Promise<void>((resolve, reject) => {
+            onWake = () => {
+              if (!bot.isSleeping) resolve();
+              else queueMicrotask(() => { if (!bot.isSleeping) resolve(); });
+            };
+            onAbort = () => reject(abortReason(signal));
+            if (signal.aborted) { onAbort(); return; }
+            bot.on?.('wake', onWake);
+            signal.addEventListener('abort', onAbort, { once: true });
+            timer = setTimeout(resolve, deadline);
+            if (!bot.isSleeping) resolve();
+          });
+        } finally {
+          clearTimeout(timer);
+          if (onWake) bot.off?.('wake', onWake);
+          if (onAbort) signal.removeEventListener('abort', onAbort);
+        }
+      }
+      return {
+        status: bot.isSleeping ? 'unconfirmed' : 'ok',
+        woke: !bot.isSleeping,
+        effects: bot.isSleeping ? FX.UNKNOWN : FX.CONFIRMED,
+      };
     }
 
     guard();
@@ -375,8 +453,11 @@ export async function executeWait(driver: any, args: Record<string, any> = {}, c
  */
 export async function executeDrop(driver: any, args: Record<string, any> = {}, ctx: Record<string, any> = {}) {
   const auto = args.auto === true;
-  if (args.toPlayer != null && args.stepAway === true) {
-    throw wholeNotSent(error(E.BAD_ARGUMENT, 'Params "toPlayer" and "stepAway: true" cannot be combined.', undefined));
+  if ((args.toPlayer != null || args.toEntityId != null) && args.stepAway === true) {
+    throw wholeNotSent(error(E.BAD_ARGUMENT, 'Params "toPlayer"/"toEntityId" and "stepAway: true" cannot be combined.', undefined));
+  }
+  if (args.toPlayer != null && args.toEntityId != null) {
+    throw wholeNotSent(error(E.BAD_ARGUMENT, 'Params "toPlayer" and "toEntityId" cannot be combined.', undefined));
   }
   let count = args.count;
   if (count !== undefined || !auto) {
@@ -501,7 +582,55 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
       const track = driver.trackPlayer?.(args.toPlayer);
       const target = typeof track === 'function' ? track() : track;
       if (!target?.pos) return blocked('player_not_visible');
-      await driver.aimOnWire(offset(target.pos, 0, target.eyeHeight ?? 1.5, 0), op);
+      const playerDist = distance(bot.entity.position, target.pos);
+      if (playerDist > 6.0) {
+        return blocked('player_too_far', { distance: Number(playerDist.toFixed(2)) });
+      }
+      const myEye = offset(bot.entity.position, 0, bot.entity.eyeHeight ?? 1.62, 0);
+      const targetEye = offset(target.pos, 0, target.eyeHeight ?? 1.5, 0);
+      if (terrain && typeof terrain.clearRay === 'function' && !terrain.clearRay(myEye, targetEye)) {
+        return blocked('player_line_of_sight_blocked');
+      }
+      if (terrain && typeof terrain.at === 'function') {
+        const footCell = cell(target.pos);
+        const atFoot = terrain.at(footCell);
+        const belowFoot = terrain.at(offset(footCell, 0, -1, 0));
+        let hasFloorBelow = false;
+        for (let dy = 0; dy <= 4; dy++) {
+          const b = terrain.at(offset(footCell, 0, -dy, 0));
+          if (b?.loaded && !b.isAir && !b.isHazard && b.shapes?.length) { hasFloorBelow = true; break; }
+        }
+        if (atFoot?.isHazard || belowFoot?.isHazard || target.pos.y < -62 || (!hasFloorBelow && atFoot?.loaded && belowFoot?.loaded)) {
+          return blocked('unsafe_drop_target');
+        }
+      }
+      await driver.aimOnWire(targetEye, op);
+    } else if (args.toEntityId != null) {
+      const entity = bot.entities?.[args.toEntityId];
+      if (!entity || entity.isValid === false || !entity.position) return blocked('target_changed');
+      const entDist = distance(bot.entity.position, entity.position);
+      if (entDist > 6.0) {
+        return blocked('target_too_far', { distance: Number(entDist.toFixed(2)) });
+      }
+      const myEye = offset(bot.entity.position, 0, bot.entity.eyeHeight ?? 1.62, 0);
+      const targetAim = offset(entity.position, 0, (entity.height ?? 1.8) * 0.55, 0);
+      if (terrain && typeof terrain.clearRay === 'function' && !terrain.clearRay(myEye, targetAim)) {
+        return blocked('target_line_of_sight_blocked');
+      }
+      if (terrain && typeof terrain.at === 'function') {
+        const footCell = cell(entity.position);
+        const atFoot = terrain.at(footCell);
+        const belowFoot = terrain.at(offset(footCell, 0, -1, 0));
+        let hasFloorBelow = false;
+        for (let dy = 0; dy <= 4; dy++) {
+          const b = terrain.at(offset(footCell, 0, -dy, 0));
+          if (b?.loaded && !b.isAir && !b.isHazard && b.shapes?.length) { hasFloorBelow = true; break; }
+        }
+        if (atFoot?.isHazard || belowFoot?.isHazard || entity.position.y < -62 || (!hasFloorBelow && atFoot?.loaded && belowFoot?.loaded)) {
+          return blocked('unsafe_drop_target');
+        }
+      }
+      await driver.aimOnWire(targetAim, op);
     } else {
       const needCorridor = !throwAim || !auto && args.selfClearingThrow==null;
       const corridor = needCorridor
@@ -653,7 +782,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
         (useRawMinimal ? (s.slotReceipt ?? 0) > startSlotReceipt : true)
       );
 
-      const wantStepAway = args.stepAway !== false && (args.auto === true || args.stepAway === true) && !args.toPlayer;
+      const wantStepAway = args.stepAway !== false && (args.auto === true || args.stepAway === true) && !args.toPlayer && args.toEntityId == null;
       const shouldStepAway = wantStepAway && Boolean(stepAwayPos) && args.selfClearingThrow !== true;
       const isSelfClearing = !shouldStepAway && !args.toPlayer && selfClearingThrow &&
         (wantStepAway || args.selfClearingThrow === true);

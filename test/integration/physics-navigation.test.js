@@ -799,6 +799,12 @@ test('threat decisions: calm control vs attacker, ranged rush, pillager cover, l
     assert.equal(waitJob.state, 'ok');
     assert.equal(waitJob.returned?.ok, true);
 
+    world.removeEntity(calmZombie);
+    await until(
+      () => !s.driver.bot.entities[calmZombie.id] && !s.driver.session?.combat,
+      'calm zombie cleared before close creeper check',
+    );
+
     let sawThreatProposal = false;
     let fight;
     const onReflex = (ev) => {
@@ -808,7 +814,8 @@ test('threat decisions: calm control vs attacker, ranged rush, pillager cover, l
     };
     s.body.on('reflex', onReflex);
     try {
-      world.mob('creeper', p(3.5, 64, 0.5));
+      const botPos = s.driver.bot.entity.position;
+      world.mob('creeper', p(Math.floor(botPos.x) + 3.5, 64, 0.5));
       await until(() => fight, 'close creeper starts COMBAT_DEFENSE');
     } finally {
       s.body.off('reflex', onReflex);

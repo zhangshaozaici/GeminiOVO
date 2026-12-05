@@ -129,8 +129,11 @@ export const digAndPlaceDriverMethods = {
     const t=this._placementTerrain();
     for(const pos of cells) {
       if(this.isProtectedCell(pos,dimension))throw notSent(error(E.PROTECTED_REGION,'Placement footprint intersects a protected region.',undefined));
-      const target=t.at(pos), request={action:'place',worldProfile:profile,dimension,pos,isTargetEmpty:target.isAir===true};
-      if(target.loaded && target.isAir && !target.isHazard) {
+      const target=t.at(pos);
+      const isEmptyOrReplaceable=target.isAir===true || target.isReplaceable===true ||
+        Boolean(_opts?.allowWaterReplace && target.isWaterVolume===true);
+      const request={action:'place',worldProfile:profile,dimension,pos,isTargetEmpty:isEmptyOrReplaceable};
+      if(target.loaded && isEmptyOrReplaceable && !target.isHazard) {
         policy.assertWrite(request);
         continue;
       }
@@ -191,6 +194,17 @@ export const digAndPlaceDriverMethods = {
       ? (target: any,support: any)=>samePoint(support,optTargetPos) && (!rawSupportFn || rawSupportFn(target,support))
       : rawSupportFn;
     const startY=pose?.stand?.y ?? bot.entity.position.y;
+    const jumpTerrain=placementTerrain ?? this._placementTerrain?.();
+    if (jumpTerrain && bot.entity?.position) {
+      const underFeet=jumpTerrain.at({
+        x:Math.floor(bot.entity.position.x),
+        y:Math.floor(bot.entity.position.y - 1e-4),
+        z:Math.floor(bot.entity.position.z),
+      });
+      if (underFeet?.name==='farmland') {
+        throw notSent(error(E.POLICY_DENIED,'Refusing jump-placement on farmland to avoid trampling crops.',{ reason:'farmland_trample_guard' }));
+      }
+    }
     const targetDim=dimension ?? bot.game?.dimension;
     // Pre-aim while grounded before triggering jump so airborne ticks only need a fast wire look correction.
     if (hit?.point) {
@@ -513,6 +527,9 @@ export const digAndPlaceDriverMethods = {
       autoApproach:opts.autoApproach!==false,
       allowFinalDurability:opts.allowFinalDurability!==false,
       reserveFinalWhenSpare:opts.reserveFinalWhenSpare!==false,
+      allowSelfDrop:opts.allowSelfDrop ?? false,
+      allowWater:opts.allowWater ?? false,
+      nearbyEntities:Object.values(bot.entities ?? {}),
       blockPolicy:opts.blockPolicy ?? null,
       isProtectedCell:opts.isProtectedCell ?? null,
       verifiedHit:opts.verifiedHit,
@@ -670,12 +687,26 @@ export const digAndPlaceDriverMethods = {
         return blockBlocked('unbreakable',normName);
       }
       const name=target.name, requirePick=!!ctx.requirePick, requireDrops=!!ctx.requireDrops;
-      const collect=ctx.collect ?? false, autoApproach=ctx.autoApproach ?? true;
+      const isShulkerBox = name === 'shulker_box' || name.endsWith('_shulker_box');
+      const collect=ctx.collect ?? isShulkerBox, autoApproach=ctx.autoApproach ?? true;
       const view=this.terrain(), desc=view.at(pos);
       if (desc.fenced || view.isWriteFenced(pos)) {
         return blockBlocked('write_fence',name,{blockerPos:pos});
       }
       if (desc.isHazard || desc.isWater) return blockBlocked('unbreakable',name);
+      if (isShulkerBox) {
+        for (let dx=-2; dx<=2; dx++) {
+          for (let dy=-2; dy<=1; dy++) {
+            for (let dz=-2; dz<=2; dz++) {
+              if (dx===0 && dy===0 && dz===0) continue;
+              const nb = view.at({ x: pos.x + dx, y: pos.y + dy, z: pos.z + dz });
+              if (nb?.isLava || nb?.name === 'fire' || nb?.name === 'soul_fire') {
+                return blockBlocked('lava_hazard', name, { blockerPos: { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz } });
+              }
+            }
+          }
+        }
+      }
       if ((requirePick || requireDrops) &&
           this.miningChoice(target,op,{requirePick,requireDrops}).reason==='pickaxe_tier')
         return blockBlocked('needs_tool',name,{blockerPos:pos});

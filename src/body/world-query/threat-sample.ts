@@ -39,7 +39,53 @@ export const RANGED_THREAT_NAMES = Object.freeze(new Set([
   'elder_guardian',
   'shulker',
   'bogged',
+  'warden',
+  'wither',
+  'ender_dragon',
 ]));
+
+const LONG_RANGE_PROJECTILE_NAMES = Object.freeze(new Set([
+  'fireball',
+  'dragon_fireball',
+  'wither_skull',
+]));
+
+const MC_EFFECT_ID_MAP: Readonly<Record<number, string>> = Object.freeze({
+  1: 'speed',
+  2: 'slowness',
+  5: 'strength',
+  11: 'resistance',
+  12: 'fire_resistance',
+  13: 'water_breathing',
+  15: 'blindness',
+  18: 'weakness',
+  19: 'poison',
+  20: 'wither',
+  25: 'levitation',
+  29: 'conduit_power',
+});
+
+/**
+ * Normalizes Mineflayer `bot.entity.effects` (numeric ID map or array) into amplifier lookup by effect name.
+ */
+export function readEntityStatusEffects(effects: any): Record<string, { amplifier: number; duration: number }> {
+  const out: Record<string, { amplifier: number; duration: number }> = {};
+  if (!effects || typeof effects !== 'object') return out;
+  const entries = Array.isArray(effects) ? effects : Object.values(effects);
+  for (const eff of entries) {
+    if (!eff || typeof eff !== 'object') continue;
+    const rawId = eff.id;
+    const name = typeof eff.name === 'string'
+      ? eff.name.replace(/^minecraft:/, '').toLowerCase()
+      : (Number.isInteger(rawId) ? MC_EFFECT_ID_MAP[rawId] : null);
+    if (!name) continue;
+    const duration = Number.isFinite(eff.duration) ? eff.duration : 1;
+    if (duration <= 0) continue;
+    const amplifier = Number.isFinite(eff.amplifier) ? Math.max(0, Math.floor(eff.amplifier)) : 0;
+    out[name] = { amplifier, duration };
+  }
+  return out;
+}
 
 export const HOSTILE_PROJECTILE_NAMES = Object.freeze(new Set([
   'arrow',
@@ -133,6 +179,8 @@ export function sampleHostileProjectiles(entities: any, botPos: any, { maxDist =
       : typeof entities === 'object'
         ? Object.values(entities)
         : [];
+  const byId = new Map<any, any>();
+  for (const e of list) if (e?.id != null) byId.set(e.id, e);
   const out = [];
   const targetCenterY = botPos.y + 0.9;
   for (const e of list) {
@@ -143,43 +191,58 @@ export function sampleHostileProjectiles(entities: any, botPos: any, { maxDist =
     const p = e.position ?? e.pos;
     if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) continue;
     const dist = Math.hypot(p.x - botPos.x, p.y - botPos.y, p.z - botPos.z);
-    if (dist > maxDist) continue;
+    const effectiveMaxDist = LONG_RANGE_PROJECTILE_NAMES.has(name) ? Math.max(maxDist, 64) : maxDist;
+    if (dist > effectiveMaxDist) continue;
     const shooterId = e.shooterId ?? e.ownerId ?? e.sourceId ?? null;
     const v = e.velocity;
     const hasVel = Boolean(v && Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z));
     let etaMs = null;
     let speed = 0;
+    const isHoming = name === 'shulker_bullet';
+    const isBlast = name === 'fireball' || name === 'dragon_fireball' || name === 'wither_skull';
     if (hasVel) {
       speed = Math.hypot(v.x, v.y, v.z);
       if (speed <= 0.05) {
         // Mineflayer's remote entities start onGround even for a projectile
         // with an explicit spawn velocity. Trust motion over that default.
-        if (e.onGround === true || dist > 1.5) continue;
+        if (e.onGround === true || dist > (isHoming ? 10 : 1.5)) continue;
+        if (isHoming) etaMs = Math.round((dist / 0.2) * 50);
       } else {
         const dx = botPos.x - p.x;
         const dy = targetCenterY - p.y;
         const dz = botPos.z - p.z;
         const dot = dx * v.x + dy * v.y + dz * v.z;
-        if (dot <= 0 && dist > 1.8) continue;
+        if (!isHoming && dot <= 0 && dist > (isBlast ? 3.5 : 1.8)) continue;
         if (botEntityId != null && shooterId === botEntityId && dot <= 0) continue;
-        const tClosest = Math.max(0, dot / (speed * speed));
-        if (tClosest > 45) continue;
-        const sx = p.x + v.x * tClosest;
-        const sy = p.y + v.y * tClosest;
-        const sz = p.z + v.z * tClosest;
-        const missStraight = Math.hypot(sx - botPos.x, sy - targetCenterY, sz - botPos.z);
-        const gravY = name === 'fireball' || name === 'small_fireball' || name === 'dragon_fireball' || name === 'wither_skull' || name === 'shulker_bullet'
-          ? sy
-          : sy - 0.5 * 0.05 * tClosest * tClosest;
-        const missGrav = Math.hypot(sx - botPos.x, gravY - targetCenterY, sz - botPos.z);
-        if (Math.min(missStraight, missGrav) > 2.6) continue;
-        etaMs = Math.round(tClosest * 50);
+        if (isHoming) {
+          if (dist > 14) continue;
+          etaMs = Math.round((dist / Math.max(0.2, speed)) * 50);
+        } else {
+          const tClosest = Math.max(0, dot / (speed * speed));
+          if (tClosest > (isBlast ? 80 : 45)) continue;
+          const sx = p.x + v.x * tClosest;
+          const sy = p.y + v.y * tClosest;
+          const sz = p.z + v.z * tClosest;
+          const missStraight = Math.hypot(sx - botPos.x, sy - targetCenterY, sz - botPos.z);
+          const gravY = name === 'fireball' || name === 'small_fireball' || name === 'dragon_fireball' || name === 'wither_skull'
+            ? sy
+            : sy - 0.5 * 0.05 * tClosest * tClosest;
+          const missGrav = Math.hypot(sx - botPos.x, gravY - targetCenterY, sz - botPos.z);
+          const missLimit = isBlast ? 3.8 : 2.6;
+          if (Math.min(missStraight, missGrav) > missLimit) continue;
+          etaMs = Math.round(tClosest * 50);
+        }
       }
     } else {
       if (e.onGround === true) continue;
       if (botEntityId != null && shooterId === botEntityId) continue;
-      if (dist > 16) continue;
+      if (dist > (isBlast ? 32 : 16)) continue;
     }
+    const rawPierce = Number(e.pierceLevel ?? e.metadata?.[10] ?? 0);
+    const shooter = shooterId != null ? byId.get(shooterId) : null;
+    const shooterPierce = Number(shooter?.pierceLevel ?? 0);
+    const isPiercing = (name === 'arrow' || name === 'spectral_arrow') &&
+      ((Number.isFinite(rawPierce) && rawPierce > 0) || (Number.isFinite(shooterPierce) && shooterPierce > 0));
     out.push({
       id: e.id ?? null,
       name,
@@ -188,11 +251,49 @@ export function sampleHostileProjectiles(entities: any, botPos: any, { maxDist =
       speed: Number(speed.toFixed(4)),
       dist: Number(dist.toFixed(4)),
       etaMs,
-      blockable: !UNBLOCKABLE_PROJECTILE_NAMES.has(name),
+      blockable: !UNBLOCKABLE_PROJECTILE_NAMES.has(name) && !isPiercing,
+      ...(isPiercing ? { piercing: true, pierceLevel: Math.max(rawPierce, shooterPierce) } : {}),
       shooterId,
     });
   }
   out.sort((a, b) => (a.etaMs ?? a.dist * 50) - (b.etaMs ?? b.dist * 50) || a.dist - b.dist);
+  return out;
+}
+
+/**
+ * Samples nearby lingering potion / dragon breath `area_effect_cloud` hazards around `botPos`.
+ */
+export function sampleHazardClouds(entities: any, botPos: any, { maxDist = 10 } = {}) {
+  if (!entities || !botPos || !Number.isFinite(botPos.x) || !Number.isFinite(botPos.y) || !Number.isFinite(botPos.z)) {
+    return [];
+  }
+  const list = Array.isArray(entities)
+    ? entities
+    : entities instanceof Map
+      ? [...entities.values()]
+      : typeof entities === 'object'
+        ? Object.values(entities)
+        : [];
+  const out = [];
+  for (const e of list) {
+    if (!e || typeof e !== 'object' || e.isValid === false) continue;
+    const name = cleanEntityOrItemName(e.name ?? e.kind);
+    if (name !== 'area_effect_cloud') continue;
+    const p = e.position ?? e.pos;
+    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) continue;
+    const radius = Number.isFinite(e.radius) ? e.radius
+      : (Array.isArray(e.metadata) && Number.isFinite(e.metadata[8]) ? Math.max(0.5, Number(e.metadata[8])) : 3.0);
+    const horiz = Math.hypot(p.x - botPos.x, p.z - botPos.z);
+    const dy = Math.abs(p.y - botPos.y);
+    if (horiz > maxDist + radius || dy > 3.5) continue;
+    out.push({
+      id: e.id ?? null,
+      name: 'area_effect_cloud',
+      pos: { x: p.x, y: p.y, z: p.z },
+      radius,
+      inside: horiz <= radius + 0.4 && dy <= 2.2,
+    });
+  }
   return out;
 }
 
@@ -332,8 +433,10 @@ export function buildThreatSample({
   damageWindow = { windowMs: 10_000, totalLoss: 0, lastDamageAt: null, events: [] },
   threats = [],
   projectiles = null,
+  clouds = null,
   rawEntities = null,
   botEntityId = null,
+  effects = null,
 }: Record<string, any> = {}) {
   const { armor, toughness } = computeArmorAndToughness(equipment, attributes);
   const normalizedThreats = Array.isArray(threats)
@@ -342,6 +445,9 @@ export function buildThreatSample({
   const sampledProjectiles = Array.isArray(projectiles)
     ? projectiles
     : (rawEntities && pos ? sampleHostileProjectiles(rawEntities, pos, { botEntityId }) : []);
+  const sampledClouds = Array.isArray(clouds)
+    ? clouds
+    : (rawEntities && pos ? sampleHazardClouds(rawEntities, pos) : []);
   return {
     scope: { ...scope },
     sampleAt,
@@ -367,5 +473,7 @@ export function buildThreatSample({
     damageWindow,
     threats: normalizedThreats,
     projectiles: sampledProjectiles,
+    clouds: sampledClouds,
+    effects: readEntityStatusEffects(effects),
   };
 }

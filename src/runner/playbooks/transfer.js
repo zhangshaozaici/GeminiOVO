@@ -468,12 +468,24 @@ export async function run(params = {}, ctx = {}) {
   const strictCount = restock || params.strictCount === true;
   const categories = params.categories ?? {};
   const routed = isSort || Object.keys(categories).length > 0;
-  const keepSet = new Set(params.keepItems ?? []);
+  const policyKeep = Array.isArray(ctx?.runtimeCtx?.policy?.keepItems) ? ctx.runtimeCtx.policy.keepItems : [];
+  const keepSet = new Set([...policyKeep, ...(params.keepItems ?? [])]);
+  const explicitCatItems = new Set(Object.values(categories).flatMap((rule) => Array.isArray(rule?.items) ? rule.items : []));
+  const isProtectedSortKit = (name) => {
+    if (explicitCatItems.has(name)) return false;
+    return /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|bed|shulker_box)$/.test(name) ||
+      name === 'shield' || name === 'bow' || name === 'crossbow' || name === 'trident' ||
+      name === 'shears' || name === 'flint_and_steel' || name === 'totem_of_undying' ||
+      name === 'torch' || name === 'soul_torch' || name === 'bucket' || name.endsWith('_bucket') ||
+      name === 'shulker_box' || name === 'crafting_table' || name === 'furnace';
+  };
   const classify = (item) => sortCategory(item, helpers.catalog, categories);
   if (isSort && !params.item && !params.items) {
     const { playerSlots } = await mc.observe({ what: 'window' });
     for (const { name, count, slot } of playerSlots) {
-      if (name && count > 0 && slot >= 9 && slot <= 44 && !keepSet.has(name)) wantedMap[name] = (wantedMap[name] ?? 0) + count;
+      if (name && count > 0 && slot >= 9 && slot <= 44 && !keepSet.has(name) && !isProtectedSortKit(name)) {
+        wantedMap[name] = (wantedMap[name] ?? 0) + count;
+      }
     }
   }
   const stockTarget = restock ? { ...wantedMap } : null;
@@ -527,7 +539,7 @@ export async function run(params = {}, ctx = {}) {
       ? Math.max(
           1,
           Object.entries(wantedMap).reduce(
-            (sum, [itemName, qty]) => sum + Math.ceil(qty / (helpers.catalog.isNonStackableItem(itemName) ? 1 : 64)),
+            (sum, [itemName, qty]) => sum + Math.ceil(qty / helpers.catalog.maxStackSizeFor(itemName)),
             0
           )
         )
@@ -727,13 +739,13 @@ export async function run(params = {}, ctx = {}) {
             if (pSlot.slot < 9 || pSlot.slot > 44 || pSlot.count <= 0) continue;
             if (keepSet.has(pSlot.name) || !acceptItem(pSlot.name)) continue;
             let sourceLeft = pSlot.count;
-            const stackLimit = pSlot.maxStackSize ?? 64;
+            const stackLimit = pSlot.stackSize ?? pSlot.maxStackSize ?? helpers.catalog.maxStackSizeFor(pSlot.name);
             while (sourceLeft > 0 && (wantedMap[pSlot.name] ?? 0) > 0) {
               if (budget?.nearLimit?.(2, 4)) break;
               const destSlot = helpers.findWindowDestSlot(usedContainer, 0, containerCapacity, pSlot, stackLimit, blockedDest);
               if (destSlot < 0) break;
               const cur = usedContainer.get(destSlot);
-              const destLimit = cur?.maxStackSize ?? stackLimit;
+              const destLimit = cur?.stackSize ?? cur?.maxStackSize ?? stackLimit;
               const room = cur ? Math.max(0, destLimit - cur.count) : destLimit;
               if (room <= 0) {
                 blockedDest.add(`${destSlot}:${helpers.itemVariantSig?.(pSlot) || pSlot.name}`);
@@ -765,13 +777,13 @@ export async function run(params = {}, ctx = {}) {
           for (const cSlot of (win.containerSlots ?? [])) {
             if (cSlot.count <= 0 || !acceptItem(cSlot.name)) continue;
             let sourceLeft = cSlot.count;
-            const stackLimit = cSlot.maxStackSize ?? 64;
+            const stackLimit = cSlot.stackSize ?? cSlot.maxStackSize ?? helpers.catalog.maxStackSizeFor(cSlot.name);
             while (sourceLeft > 0 && (wantedMap[cSlot.name] ?? 0) > 0) {
               if (budget?.nearLimit?.(2, 4)) break;
               const destSlot = helpers.findWindowDestSlot(usedPlayer, invStart, invStart + 36, cSlot, stackLimit, blockedDest);
               if (destSlot < 0) break;
               const cur = usedPlayer.get(destSlot);
-              const destLimit = cur?.maxStackSize ?? stackLimit;
+              const destLimit = cur?.stackSize ?? cur?.maxStackSize ?? stackLimit;
               const room = cur ? Math.max(0, destLimit - cur.count) : destLimit;
               if (room <= 0) {
                 blockedDest.add(`${destSlot}:${helpers.itemVariantSig?.(cSlot) || cSlot.name}`);

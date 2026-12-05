@@ -78,8 +78,11 @@ function inspect(t: any,m: any,spec: any,collect=false): any {
     };
   }
   const viewAtXYZ=typeof view.atXYZ==='function';
+  const isFarmUnder = (p: any) => p && (viewAtXYZ
+    ? view.atXYZ(p.x, Math.floor(p.y - 1e-6), p.z)
+    : view.at({ x: p.x, y: Math.floor(p.y - 1e-6), z: p.z })).name === 'farmland';
   if (![...runUpCells,...(m.firstBank?[m.firstBank]:[]),landing,...runOutCells].every(p=>bank(view,p)) ||
-      (viewAtXYZ ? view.atXYZ(landing.x,Math.floor(landing.y-1e-6),landing.z) : view.at({x:landing.x,y:Math.floor(landing.y-1e-6),z:landing.z})).name==='farmland' ||
+      isFarmUnder(landing) || isFarmUnder(m.firstBank) || isFarmUnder(runOutCells[0]) ||
       !groundCorridor(view,center(from),a) || !groundCorridor(view,b,center(runOutCells.at(-1)))) return null;
   if (m.firstBank && !groundCorridor(view,center(m.firstBank),b)) return null;
   if (m.kind==='vault' && !sweptBodyClear(view,center(from),a,{height:3.052,dry:true})) return null;

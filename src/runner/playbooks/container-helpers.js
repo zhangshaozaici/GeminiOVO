@@ -138,7 +138,7 @@ export function createContainerHelpers(mc, _state, core) {
     for (let s = minSlot; s < maxSlot; s++) {
       if (blocked(s)) continue;
       const cur = usedMap.get(s);
-      if (cur && matchesItemVariant(cur, wName, wSig) && cur.count < (cur.maxStackSize ?? stackLimit)) return s;
+      if (cur && matchesItemVariant(cur, wName, wSig) && cur.count < (cur.stackSize ?? cur.maxStackSize ?? stackLimit)) return s;
     }
     for (let s = minSlot; s < maxSlot; s++) if (!blocked(s) && !usedMap.has(s)) return s;
     return -1;
@@ -209,13 +209,13 @@ export function createContainerHelpers(mc, _state, core) {
   };
 
   const windowCapacityFor = (slots, min, max, item, blockedDest = null) => {
-    const signature = itemVariantSig(item), limit = item.maxStackSize ?? 64;
+    const signature = itemVariantSig(item), limit = item.stackSize ?? item.maxStackSize ?? core.getCatalog().maxStackSizeFor(item.name);
     let room = 0;
     for (let i = min; i < max; i++) {
       if (blockedDest?.has(`${i}:${signature}`)) continue;
       const stack = slots.get(i);
       if (!stack) room += limit;
-      else if (matchesItemVariant(stack, item.name, signature)) room += Math.max(0, (stack.maxStackSize ?? limit) - stack.count);
+      else if (matchesItemVariant(stack, item.name, signature)) room += Math.max(0, (stack.stackSize ?? stack.maxStackSize ?? limit) - stack.count);
     }
     return room;
   };

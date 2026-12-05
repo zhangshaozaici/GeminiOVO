@@ -71,13 +71,17 @@ export function buildFullCombatKit({
   const activeShield = offhand?.name === 'shield' && functional(offhand);
   const shield = activeShield ? offhand : available.find(i => i.name === 'shield' && i.slot !== equipmentSlots['off-hand']);
   const shieldAvailable = Boolean(shield && (activeShield && shieldRaised || shieldCooldownMs <= 0));
-  const bestFood = available.length ? chooseFood(available, foodsByName ?? registry().foodsByName) : null;
+  const bestFood = available.length ? chooseFood(available, foodsByName ?? registry().foodsByName, { preferHealing: false }) : null;
+  const totem = offhand?.name === 'totem_of_undying' ? offhand : available.find(i => i.name === 'totem_of_undying');
+  const milkBucket = available.find(i => i.name === 'milk_bucket');
   const blocks = available.filter(i => scaffoldNames.has(i.name));
   const kit = {
     equipped: Boolean(hasWeapon || ranged.length || armorPoints || available.some(usableArmor) || shieldAvailable),
     hasWeapon, bestWeapon, hasRangedWeapon: ranged.length > 0, hasAmmo: Boolean(rangedReady || arrows),
     armorPoints, toughness, shieldAvailable,
     shieldSlot: shield?.slot ?? null, hasFood: Boolean(bestFood), bestFood,
+    hasTotem: Boolean(totem), totemSlot: totem?.slot ?? null, totemEquipped: offhand?.name === 'totem_of_undying',
+    milkSlot: milkBucket?.slot ?? null,
     scaffoldBlocks: blocks.reduce((sum, i) => sum + (i.count ?? 1), 0),
   };
   kitDetails.set(kit, { activeShield, shieldRaised: activeShield && shieldRaised, offhand, scaffold: blocks[0] });
@@ -147,11 +151,22 @@ export function evaluateDefenseIntent(ctx: Record<string, any> = {}) {
     decideCombat({ ...ctx, snapshot, kit, target: viable ?? null, unreachableCache, episodeStore, shieldWarmMs,
       shieldAvailable: kit.shieldAvailable && snapshot.shieldEquipped, canEat: kit.hasFood, defensiveEditAllowance }));
   episodeByDecision.set(decision, episodeStore);
-  const { target, emergency } = decision;
+  const { target, emergency, deflectTarget } = decision;
   const id = emergency?.kind !== 'projectile' ? emergency?.source.entity.id : null;
   const result = (disposition: any, action: any, reason: any, fields: Record<string, any> = {}) => ({
     disposition, action, reason, targetId: id ?? target?.entity.id ?? null, decision, urgent: false, ...fields,
   });
+  if (kit.hasTotem && !kit.totemEquipped && kit.totemSlot != null &&
+      (snapshot.hp <= 6 || (emergency && !emergency.canBlock && emergency.damage >= snapshot.hp + snapshot.absorption))) {
+    return result('equip_totem', 'equip_totem', 'totem_emergency_swap', {
+      slot: kit.totemSlot, equipSlot: 'off-hand', itemName: 'totem_of_undying', urgent: true,
+    });
+  }
+  if (deflectTarget?.id != null && (!snapshot.shieldRaised || !kit.shieldAvailable)) {
+    return result('deflect', 'deflect', `deflect_${deflectTarget.name}`, {
+      targetId: deflectTarget.id, entityId: deflectTarget.id, targetName: deflectTarget.name, urgent: true,
+    });
+  }
   const fuse = decision.impacts.find((i: any) => i.kind === 'creeper_fuse');
   const rangedImpact = emergency?.kind === 'projectile';
   if (snapshot.shieldEquipped && kit.shieldAvailable && (
@@ -195,7 +210,7 @@ export function evaluateDefenseIntent(ctx: Record<string, any> = {}) {
     return result('fight', 'engage', target.rangedLos ? (target.dist <= 3.5 ? 'ranged_close_counter' : 'ranged_rush') : 'fight_first');
   }
   if (!snapshot.contacts.length) {
-    const upgrade = ctx.armorUpgrade ?? chooseBetterArmor(ctx.items, equipment);
+    const upgrade = ctx.armorUpgrade ?? chooseBetterArmor(ctx.items, equipment, { dimension: ctx.dimension ?? threatSample?.scope?.dimension });
     if (upgrade) return result('equip_armor', 'equip_armor', 'calm_armor_upgrade',
       { slot: upgrade.slot, equipSlot: upgrade.equipSlot, itemName: upgrade.itemName ?? upgrade.name });
   }

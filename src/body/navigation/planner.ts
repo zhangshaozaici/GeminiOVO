@@ -108,9 +108,9 @@ export class TripPlanner {
     const terrainEdit = spec.maxBreak > 0 || spec.maxPlace > 0;
     const battle = goal.kind === 'engage' && goal.combat !== false;
     const wallStart = now(), cpuStart = timing.cpuMs;
-    const primaryTimeoutMs = battle ? 220 : Math.min(500, spec.searchTimeoutMs);
-    const wallEnd = Math.min(this.deadlineMs, wallStart + (battle ? 220 : spec.searchTimeoutMs));
-    const cpuEnd = cpuStart + (battle ? 190 : spec.searchTimeoutMs);
+    const primaryTimeoutMs = battle ? 350 : Math.min(500, spec.searchTimeoutMs);
+    const wallEnd = Math.min(this.deadlineMs, wallStart + (battle ? 350 : spec.searchTimeoutMs));
+    const cpuEnd = cpuStart + (battle ? 300 : spec.searchTimeoutMs);
     const anchored = moves.initial?.(start) ?? start;
     const upper = Math.max(1, goal.upperBound(moves.terrain), terrainEdit ? goal.maxCoverage ?? 1 : 0);
     const guideY = goal.guideY?.(anchored, moves.terrain);
@@ -492,7 +492,7 @@ export class TripPlanner {
         // Account all prefix evaluation inside the same slice timing so cpuMs is honest.
         const primaryHit = (now() - wallStart) >= primaryTimeoutMs;
         const ready = (timing.cpuMs + Math.max(0, clock() - at) - cpuStart >= spec.firstSegmentMs) &&
-          (spec.firstSegmentMs < 20 || timing.slices >= 1 || primaryHit || timing.expanded >= 64);
+          (spec.firstSegmentMs < 20 || primaryHit || timing.expanded >= 64);
         if (!outcome && !best && allowPrefixPass && ready) {
           const cut = liveEntrance(false, allowEditPrefix && primaryHit) ?? (allowEditPrefix && primaryHit ? bestSoFarCut() : null);
           if (cut) {

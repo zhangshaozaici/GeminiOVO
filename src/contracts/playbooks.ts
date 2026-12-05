@@ -260,7 +260,7 @@ function normalizeCategories(val: any) {
   }));
 }
 
-const TEND_ACTIONS = ['harvest', 'replant', 'interact', 'interact_entity', 'prepare', 'plant', 'maintain', 'breed', 'shear', 'milk'];
+const TEND_ACTIONS = ['harvest', 'replant', 'interact', 'interact_entity', 'prepare', 'plant', 'maintain', 'breed', 'shear', 'milk', 'barter'];
 
 function validateParamValue(val: any, paramSpec: any, key: any, allRaw: any) {
   switch (paramSpec.kind) {
@@ -768,7 +768,7 @@ export const PLAYBOOK_SPECS = deepFreeze({
     params: {
       target: { kind: 'blockPattern', type: 'string', required: false, description: 'Single target crop/block name.' },
       targets: { kind: 'blockPatternList', type: 'string[]', minItems: 1, maxItems: 16, required: false, description: 'Target crop/block list (exclusive with target).' },
-      action: { kind: 'enum', type: 'string', enum: TEND_ACTIONS, required: false, default: 'harvest', description: 'Prepare tills soil; plant fills empty crop cells; maintain harvests mature crops and fills or repairs the plot.' },
+      action: { kind: 'enum', type: 'string', enum: TEND_ACTIONS, required: false, default: 'harvest', description: 'Prepare tills soil; plant fills empty crop cells; maintain harvests mature crops and fills/repairs plot; barter trades gold ingots with adult piglins.' },
       mode: { kind: 'enum', type: 'string', enum: TEND_ACTIONS, aliasFor: 'action', required: false, description: 'Alias for action.' },
       area: { kind: 'area', type: '{min:Pos,max:Pos}|{origin:Pos,size:{x,z}}', required: false, description: 'Inclusive one-layer ground footprint (up to 256 cells). Harvest keeps sugar cane bases and melon/pumpkin stems.' },
       origin: { kind: 'intPos', type: 'Pos', required: false, description: 'Min ground cell (must pair with size).' },
@@ -792,7 +792,7 @@ export const PLAYBOOK_SPECS = deepFreeze({
     },
     applyDefaults: (out: any) => {
       out.action ??= 'harvest';
-      out.radius ??= ['prepare', 'plant', 'maintain'].includes(out.action) || out.waterCenter ? 4 : 12;
+      out.radius ??= ['prepare', 'plant', 'maintain'].includes(out.action) || out.waterCenter ? 4 : out.action === 'barter' ? 16 : 12;
     },
     constraints: (out: any, raw: any) => {
       if (raw.target !== undefined && raw.targets !== undefined) bad('Provide either "target" or "targets", not both.');

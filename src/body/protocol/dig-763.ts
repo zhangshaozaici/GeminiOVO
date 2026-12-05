@@ -492,6 +492,22 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       if (ev?.type === 'death') onScopeInvalidated('death');
       else if (ev?.type === 'dimension' || ev?.type === 'respawn') onScopeInvalidated(ev.type);
     };
+    const onForcedMove = () => {
+      if (state !== DIG_STATES.STARTED || !bot.entity?.position) return;
+      const eye = new Vec3(bot.entity.position.x, bot.entity.position.y + (bot.entity.eyeHeight ?? 1.62), bot.entity.position.z);
+      const center = new Vec3(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5);
+      if (center.distanceTo(eye) > 6.0) {
+        cancel('forced_move_out_of_reach');
+      }
+    };
+    const getEffectiveTps = () => {
+      const samples = body?.telemetryData?.serverTpsSamples;
+      if (!Array.isArray(samples) || samples.length === 0) return 20;
+      const recent = samples.slice(-5).filter((v: any) => Number.isFinite(v) && v > 0);
+      if (recent.length === 0) return 20;
+      const avg = recent.reduce((sum: number, v: number) => sum + v, 0) / recent.length;
+      return Math.min(20, Math.max(5, avg));
+    };
     const onAbortSignal = () => {
       if (state === DIG_STATES.PREPARED) {
         cleanupAllListeners();
@@ -519,6 +535,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       bot.off?.('death', onDeath);
       bot.off?.('respawn', onRespawn);
       bot.off?.('end', onEnd);
+      bot.off?.('forcedMove', onForcedMove);
       body?.off?.('epoch', onEpochChanged);
       body?.off?.('lifecycle', onLifecycle);
       signal?.removeEventListener?.('abort', onAbortSignal);
@@ -611,11 +628,14 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
         settleTerminal(DIG_STATES.UNKNOWN, { reason: 'scope_changed' });
         return;
       }
+      const tps = getEffectiveTps();
+      const tpsScale = tps < 19 ? (20 / tps) : 1;
+      const scaledConfirmMs = Math.ceil(effectiveConfirmMs * tpsScale);
       confirmTimer = setTimeout(() => {
         if (state === DIG_STATES.FINISHED) {
           settleTerminal(DIG_STATES.UNKNOWN, { reason: 'confirm_timeout' });
         }
-      }, effectiveConfirmMs);
+      }, scaledConfirmMs);
     }
 
     const abortPreStartYield = () => {
@@ -666,6 +686,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       bot.on?.('death', onDeath);
       bot.on?.('respawn', onRespawn);
       bot.on?.('end', onEnd);
+      bot.on?.('forcedMove', onForcedMove);
       body?.on?.('epoch', onEpochChanged);
       body?.on?.('lifecycle', onLifecycle);
       signal?.removeEventListener?.('abort', onAbortSignal);
@@ -707,7 +728,9 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       transition(DIG_STATES.STARTED);
 
       const startedAtMono = performance.now();
-      let plannedDelayMs = Math.max(0, Number.isFinite(waitTime) ? waitTime : 0);
+      const startTps = getEffectiveTps();
+      const startTpsScale = startTps < 19 ? (20 / startTps) : 1;
+      let plannedDelayMs = Math.max(0, Number.isFinite(waitTime) ? Math.ceil(waitTime * startTpsScale) : 0);
       wasInstantDig = !(Number.isFinite(waitTime) && waitTime > 0);
       let initialNotOnGround = bot.entity?.onGround === false;
       let initialInWater = isWaterBlock(bot._getBlockAtEyeLevel?.());

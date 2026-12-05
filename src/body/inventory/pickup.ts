@@ -268,7 +268,7 @@ export class PickupController {
       return makeEarlyBlocked('not_connected');
     }
 
-    const targetId = opts.entityId ?? null;
+    let targetId = opts.entityId ?? null;
     const isSingleMode = targetId != null, idle=opts.idle===true;
     const excludeIds = new Set([
       ...(session?.excludedDropIds ?? []),
@@ -675,6 +675,38 @@ export class PickupController {
             await this.#waitEventDriven(ctx, op, () => woke || computeNetObtained() > 0, graceRem, evList);
             if (computeNetObtained() > 0) break;
             continue;
+          }
+          // #99: If the original drop merged into a nearby same-item stack (<= 2m), follow the merged entity.
+          const oldWatch = watchedTargets.get(targetId);
+          const oldPos = oldWatch?.lastPos;
+          const oldMeta = oldWatch?.meta ?? initialSingleMeta;
+          if (oldPos && oldMeta?.name) {
+            let merged: any = null;
+            let bestDist = Infinity;
+            for (const cand of Object.values(bot.entities ?? {}) as any[]) {
+              if (!cand || cand.name !== 'item' || cand.isValid === false || !cand.position) continue;
+              if (cand.id === targetId || excludeIds.has(cand.id) || watchedTargets.get(cand.id)?.destroyed) continue;
+              const d = distance(cand.position, oldPos);
+              if (d > 2.0) continue;
+              const cm = readDropMeta(bot, cand, session);
+              if (!cm || cm.name !== oldMeta.name) continue;
+              if (oldMeta.variantKey && cm.variantKey && cm.variantKey !== oldMeta.variantKey) continue;
+              if (d < bestDist) { bestDist = d; merged = { entity: cand, meta: cm }; }
+            }
+            if (merged) {
+              targetId = merged.entity.id;
+              watchedTargets.set(targetId, {
+                ref: merged.entity,
+                uuid: merged.entity.uuid ?? null,
+                spawnKey: session?.entitySpawnKeys?.get(targetId) ?? (merged.entity.uuid ? `${targetId}:${merged.entity.uuid}` : null),
+                destroyed: false,
+                reused: false,
+                meta: merged.meta,
+                lastPos: xyz(merged.entity.position),
+              });
+              noteTrackedItem(merged.meta);
+              continue;
+            }
           }
           // Entity disappeared with 0 gain and no collect packet: do NOT blind-sleep 250ms.
           break;

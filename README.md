@@ -17,18 +17,18 @@ GeminiOVO 让 **Antigravity 桌面端** 直接扮演 **Minecraft Java 1.20.1** �
 ## 实测证据与验证状态
 
 <p align="center">
-  <img src="./assets/readme/proof-board.svg" width="100%" alt="GeminiOVO 真实 MC 1.20.1 局域网实测数据（12670 单局 1h46m 挖齐 64 粗铁、66 粗金、64 钻石）与 v0.7.1 严格 TypeScript 门禁（169 模块 / 723 边零环、192 单测、117 集成）及同机微基准对比（荒野 24m 寻路 P50 4.9ms、热重规划 4.8ms、无解埋藏展开吞吐较 v0.6.2 提升超 2 倍）">
+  <img src="./assets/readme/proof-board.svg" width="100%" alt="GeminiOVO 真实 MC 1.20.1 局域网实测数据（12670 单局 1h46m 挖齐 64 粗铁、66 粗金、64 钻石）与 v0.7.1 严格 TypeScript 门禁（170 模块 / 731 边零环、223 单测、118 集成）及同机微基准对比（荒野 24m 寻路 P50 4.9ms、热重规划 4.8ms、无解埋藏展开吞吐较 v0.6.2 提升超 2 倍）">
 </p>
 
 | 验证层级 | 命令 | 当前结果（`v0.7.1` 预发布） |
 | :--- | :--- | :--- |
-| 静态门禁（9 项合一） | `npm run verify:static` | 通过（严格 TS + Playbook `checkJs`、169 模块 / 723 边零环、7 份文档同步、插件校验、`any` 棘轮 `6996/7589`、测试规范） |
-| L1 领域单元测试 | `npm run test:unit` | **192 / 192** 通过（18 个业务域文件，含寻路 4 波/同步跑酷/容错/可观测闭环回归；支持 `--coverage`） |
-| L2 集成与 763 协议仿真 | `npm run test:integration` | **117 / 117** 通过（4 套件：跨进程重载重附着、真实物理导航与跑酷、挖矿/熔炉/耐久闭环、战斗与发包抖动） |
+| 静态门禁（9 项合一） | `npm run verify:static` | 通过（严格 TS + Playbook `checkJs`、170 模块 / 731 边零环、7 份文档同步、插件校验、`any` 棘轮 `7112/7589`、测试规范） |
+| L1 领域单元测试 | `npm run test:unit` | **223 / 223** 通过（25 个业务域文件，含寻路 4 波/同步跑酷/Wave 0–6 生存逻辑全链路回归；支持 `--coverage`） |
+| L2 集成与 763 协议仿真 | `npm run test:integration` | **118 / 118** 通过（4 套件：跨进程重载重附着、真实物理导航与跑酷、挖矿/熔炉/耐久闭环、战斗与发包抖动） |
 | L3 端到端生存与性能基准 | `npm run test:e2e` | **9 / 9** 生存目标达成 + **6 / 6** 微基准对比 `v0.6.2` 基线全通过（热重规划 P50 4.8ms，不可达 20.8k–24.9k nodes/s） |
-| 完整 CI 门禁 | `npm run ci` | 本机与远端三矩阵全绿（`verify:static --ci-installed` + L1 覆盖率 + L2 并发；GitHub Actions `ci.yml` / `nightly.yml`） |
+| 完整 CI 门禁 | `npm run ci` | 本机门禁全绿（`verify:static --ci-installed` + L1 覆盖率 + L2 并发；GitHub Actions `ci.yml` / `nightly.yml`） |
 
-> **版本与验证范围说明**：本项目在真服长期实测流畅且无明显缺陷前统一采用 `0.x` 预发布版本号（正式稳定版再切入 `1.x`）。历史已完成 7 轮 MC 1.20.1 原版局域网真服实测（留存 5 份原始 JSON 与 `7556` / `9142` / `12670` 对照数据）。`v0.7.0` 已落地 `12670` 全部 28 项缺陷修复，`v0.7.1` 在其基础上完成全仓审查解耦、三层测试/日志/CI 重构及寻路 4 波/同步跑酷/容错/运行期优化并跑通上述本机与远端门禁；**`v0.7.1` 的 MC 1.20.1 局域网真服实机复测待执行**，离线数据不替代真服实测。
+> **版本与验证范围说明**：本项目在真服长期实测流畅且无明显缺陷前统一采用 `0.x` 预发布版本号（正式稳定版再切入 `1.x`）。历史已完成 7 轮 MC 1.20.1 原版局域网真服实测（留存 5 份原始 JSON 与 `7556` / `9142` / `12670` 对照数据）。`v0.7.0` 已落地 `12670` 全部 28 项缺陷修复，`v0.7.1` 在其基础上完成全仓审查解耦、三层测试/日志/CI 重构、寻路 4 波/同步跑酷/容错优化，以及 Wave 0–6 MC 1.20.1 生存逻辑全链路加固（恶魂弹反/盾牌时序/下界金甲、搭路净空与地形灾害防踩踏、交互与 7 工作站门控、猪灵三段式以物易物、生产农牧跨维睡眠与末影箱全局单例）并跑通上述自动化门禁；**`v0.7.1` 的 MC 1.20.1 局域网真服实机复测待执行**，离线数据不替代真服实测。
 
 <details>
 <summary>展开查看历代真服局域网实测横向对比（v0.5 → v0.7.1）</summary>
@@ -42,9 +42,9 @@ GeminiOVO 让 **Antigravity 桌面端** 直接扮演 **Minecraft Java 1.20.1** �
 | `v0.6.0` (`7556`) | 真服局域网 | 31m15s / 87 作业 | 93.4% | 33.0%（294 次） | 均摊 Token 降至 **533.3**、85.1% 首窗完成 |
 | `v0.6.1` (`9142`) | 真服局域网 | 33m18s / 46 作业 | 60.0% | 70.9%（172 次） | 0 内联 JS + FIFO 排队生效；暴露溺水占锁 |
 | `v0.6.2` (`12670`) | 真服局域网 | 1h46m / 78 作业 | 65.9% | 68.8%（`search_ms` 1.84s） | 挖齐 64 铁/66 金/64 钻并熔炼；暴露 28 项缺陷催生 `v0.7.0` |
-| `v0.7.1`（当前预发布） | 本地与远端 CI / E2E | 9/9 目标（192 单测 + 117 集成） | 100% 离线 | 6/6 微基准 PASS（热重规划 4.8ms） | 严格 TS + 28 项缺陷根治 + 寻路 4 波与同步跑酷 + 容错与可观测重构，待真服复测 |
+| `v0.7.1`（当前预发布） | 本地 CI / E2E | 9/9 目标（223 单测 + 118 集成） | 离线全确认 | 6/6 微基准 PASS（热重规划 4.8ms） | 严格 TS + 28 项缺陷根治 + 寻路 4 波与同步跑酷 + Wave 0–6 生存逻辑治理，待真服复测 |
 
-完整档案与原始 JSON 复现方式见 [21. 报告：测试矩阵与历代真服对比](<docs/21. 报告：测试矩阵与历代真服对比.md>)。
+完整档案与原始 JSON 复现方式见 [21. 报告：测试矩阵与历代真服对比](docs/21.%20报告：测试矩阵与历代真服对比.md)。
 
 </details>
 
@@ -61,7 +61,7 @@ GeminiOVO 让 **Antigravity 桌面端** 直接扮演 **Minecraft Java 1.20.1** �
 ## 系统架构与接口
 
 <p align="center">
-  <img src="./assets/readme/architecture-flow.svg" width="100%" alt="GeminiOVO 进程拓扑图与严格 TypeScript 六层单向依赖图：contracts <- policy <- body & runner <- daemon <- bridge，共 169 模块 723 条边零环">
+  <img src="./assets/readme/architecture-flow.svg" width="100%" alt="GeminiOVO 进程拓扑图与严格 TypeScript 六层单向依赖图：contracts <- policy <- body & runner <- daemon <- bridge，共 170 模块 731 条边零环">
 </p>
 
 `src/` 由 [`scripts/verify-static.mjs`](scripts/verify-static.mjs) 静态守卫无环单向依赖与零外部 LLM/TTS，同时内置 Playbook `checkJs`、显式 `any` 棘轮、测试目录规范与跨模块防回归守卫（`src/body/` 禁 `{ ...op }` 浅拷贝、Playbook 合法 `mc.*` 原语调用、单源方块与生存词表、Playbook 契约参数同步与 `sustain <= 115,000 B` 预载体积门禁）。
@@ -86,7 +86,7 @@ npm test
 ### 2. 运行完整 CI、端到端基准、日志与指标对比
 
 ```bash
-# 完整 CI 门禁（9 项静态检查含临时目录真装 + L1 覆盖率 + L2 117 项集成测试）
+# 完整 CI 门禁（9 项静态检查含临时目录真装 + L1 覆盖率 + L2 118 项集成测试）
 npm run ci
 
 # L3 端到端生存闭环（9 目标）与同机微基准基线对比
@@ -114,7 +114,7 @@ npm run metrics -- -c docs/assets/records/2026-12-03-v62-live-12670.json
 | `get_events` | 唯一游标事件与 `attention` 等待入口 | `transfer` | 存取箱子、玩家交付、按槽清包与窄矿道封坑 |
 | `say` | 主人优先单行聊天（拒绝 `/` 指令与换行） | `sustain` | 食物、工具、盾牌、火把整备与床头入睡 |
 | `stop` | 取消指定任务或锁 `StopLatch` 全面停手不断线 | `produce` | 带依赖链合成（3D 摆工作台）与炉内余料熔炼 |
-| `memory` | 本档/跨档记忆、地标、里程碑与 20 张生存知识卡 | `place` / `tend` | 建筑开挖、流体/传送门构建与农牧养护 |
+| `memory` | 本档/跨档记忆、地标、里程碑与 20 张生存知识卡 | `place` / `tend` | 建筑开挖、流体/传送门构建、农牧养护与猪灵以物易物 |
 
 完整参数与 13 个 `mc.*` 原语签名均由 `src/contracts/` 自动生成（禁止手改）：[`playbooks-index.md`](plugin/skills/play-minecraft/references/playbooks-index.md) · [`api-index.md`](plugin/skills/play-minecraft/references/api-index.md)
 
@@ -122,10 +122,10 @@ npm run metrics -- -c docs/assets/records/2026-12-03-v62-live-12670.json
 
 ## 文档导航与目录结构
 
-- 项目文档总入口：[00. 顶层：项目文档索引与阅读协议](<docs/00. 顶层：项目文档索引与阅读协议.md>)
-- 系统拓扑与内核机制：[11. 架构：系统拓扑与内核机制](<docs/11. 架构：系统拓扑与内核机制.md>)
-- MCP 工具与脚本契约：[12. Spec：MCP 工具与脚本契约](<docs/12. Spec：MCP 工具与脚本契约.md>)
-- 测试矩阵与历代真服对比：[21. 报告：测试矩阵与历代真服对比](<docs/21. 报告：测试矩阵与历代真服对比.md>)
+- 项目文档总入口：[00. 顶层：项目文档索引与阅读协议](docs/00.%20顶层：项目文档索引与阅读协议.md)
+- 系统拓扑与内核机制：[11. 架构：系统拓扑与内核机制](docs/11.%20架构：系统拓扑与内核机制.md)
+- MCP 工具与脚本契约：[12. Spec：MCP 工具与脚本契约](docs/12.%20Spec：MCP%20工具与脚本契约.md)
+- 测试矩阵与历代真服对比：[21. 报告：测试矩阵与历代真服对比](docs/21.%20报告：测试矩阵与历代真服对比.md)
 - 研发治理规范与测试门禁：[AGENTS.md](AGENTS.md)
 
 <details>
@@ -142,7 +142,7 @@ GeminiOVO/
 ├── scripts/                     # 静态门禁、三层测试运行器、因果日志排查、契约生成与指标报告
 ├── src/                         # 严格 TS 六层源码（contracts / policy / body / runner / daemon / bridge）
 ├── .github/workflows/           # GitHub Actions 流水线（ci.yml 双平台主干质检 / nightly.yml 夜间基准）
-└── test/                        # 标准三层测试（unit 18 / integration 4+2夹具 / e2e 2）
+└── test/                        # 标准三层测试（unit 25 / integration 4+2夹具 / e2e 2）
 ```
 
 </details>

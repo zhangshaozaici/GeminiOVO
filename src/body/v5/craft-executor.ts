@@ -5,6 +5,7 @@ import { sendBlockPlace } from '../protocol/input-763.js';
 import { Goals } from '../navigation/index.js';
 import { cell, distance, key } from '../navigation/terrain.js';
 import { STORAGE_SLOTS_END, STORAGE_SLOTS_START, itemVariantKey, simulateCraft } from '../inventory/capacity.js';
+import { isHighValueEnchanted } from '../inventory/item-ref.js';
 import {
   DIG_CLICK_TIMEOUT,
   abortable,
@@ -203,11 +204,16 @@ export const craftExecutorMethods = {
         });
       };
       const recipes=bot.recipesFor(id,null,1,table ?? null);
-      const recipe=recipes.find((r: any)=>(!r.requiresTable || table) &&
+      const validRecipes=recipes.filter((r: any)=>(!r.requiresTable || table) &&
         (!ctx.recipe || (r.result.count===ctx.recipe.yield &&
           r.delta.filter((d: any)=>d.count<0).length===Object.keys(ctx.recipe.cost).length &&
           r.delta.filter((d: any)=>d.count<0).every((d: any)=>ctx.recipe.cost[bot.registry.items[d.id].name]===-d.count))) && r.delta.every((d: any)=>
         d.count>=0 || this.ledger.count(bot.registry.items[d.id].name,44)>=-d.count*count));
+      const recipeMaxReps=(r: any)=>Math.min(...r.delta.filter((d: any)=>d.count<0).map((d: any)=>
+        Math.floor(this.ledger.count(bot.registry.items[d.id].name,44)/Math.max(1,-d.count))));
+      const recipe=validRecipes.length>1
+        ? [...validRecipes].sort((a: any,b: any)=>recipeMaxReps(b)-recipeMaxReps(a))[0]
+        : validRecipes[0];
       if (!recipe) throw wholeNotSent(error(E.BAD_ARGUMENT,'No available recipe with materials for '+count+' repetitions of '+item+'.',
         'Check ingredients and, for a 3x3 recipe, enable a crafting table within four blocks.'));
       if(ledger.inventoryStateStale && bot._syncWindow) {
@@ -215,6 +221,24 @@ export const craftExecutorMethods = {
       }
       if(count>1 && ledger.inventoryStateStale) throw wholeNotSent(error(E.BODY_BUSY,'Craft inventory is not synchronized.',undefined));
       const recipeSpec=recipeInventory(recipe,item,count,bot.registry,ctx.recipe?.returns);
+      if (ctx?.allowEnchantedIngredients !== true) {
+        const mult = Number.isFinite(recipeSpec.count) ? recipeSpec.count : count;
+        for (const [ingName, perCraftQty] of Object.entries(recipeSpec.cost ?? {})) {
+          const reqQty = Number(perCraftQty) * mult;
+          let plainCount = 0;
+          let enchantedCount = 0;
+          for (let sIdx = STORAGE_SLOTS_START; sIdx <= STORAGE_SLOTS_END; sIdx++) {
+            const st = ledger.item?.(sIdx) ?? ledger.slots?.get?.(sIdx);
+            if (!st || st.name !== ingName || !(st.count > 0)) continue;
+            if (isHighValueEnchanted(st)) enchantedCount += st.count;
+            else plainCount += st.count;
+          }
+          if (plainCount < reqQty && enchantedCount > 0) {
+            throw wholeNotSent(new ContractError(E.BAD_ARGUMENT, `Refusing to consume enchanted ${ingName} during craft.`,
+              { details: { reason: 'enchanted_ingredient_protected', item: ingName } }));
+          }
+        }
+      }
       const capacity=simulateCraft(ledger,recipeSpec,this.data);
       if(!capacity.ok) {
         if(capacity.reason==='inventory_full')throw inventoryFull();

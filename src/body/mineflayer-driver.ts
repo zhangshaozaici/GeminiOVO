@@ -25,7 +25,7 @@ import { createCombatEpisodeStore } from './combat/defense-adapter.js';
 import { runCombatEncounter } from './combat/encounter.js';
 import { assertLegalCombatTarget, isHostileEntity, isNonCombatEntity, isPlayerEntity } from '../policy/entity-policy.js';
 import { DamageWindowTracker, WorldQuery, buildToolSnapshot } from './world-query/index.js';
-import { PlayerSlots, equipmentSlots, handSlot, safeDroppedItem } from './inventory/player-slots.js';
+import { PlayerSlots, equipmentSlots, extractItemEnchants, handSlot, safeDroppedItem } from './inventory/player-slots.js';
 import { OFFHAND_SLOT } from './inventory/capacity.js';
 import { makeItemRef } from './inventory/item-ref.js';
 import { ContainerMemory } from './inventory/container-memory.js';
@@ -62,6 +62,91 @@ import { craftExecutorMethods } from './v5/craft-executor.js';
 import type { DriverSession, DriverTelemetryData, MineflayerDriverHost } from './driver-types.js';
 
 export type { DriverSession, DriverTelemetryData, MineflayerDriverHost };
+
+const AGEABLE_BABY_META_16 = new Set([
+  'piglin', 'villager', 'zombie_villager', 'zombie', 'husk', 'drowned', 'zombified_piglin', 'zoglin', 'hoglin',
+  'cow', 'mooshroom', 'sheep', 'pig', 'chicken', 'rabbit', 'wolf', 'cat', 'ocelot', 'fox', 'panda',
+  'polar_bear', 'horse', 'donkey', 'mule', 'llama', 'trader_llama', 'camel', 'goat', 'axolotl', 'bee',
+  'strider', 'turtle', 'sniffer',
+]);
+const TAMABLE_PETS = new Set(['wolf', 'cat', 'parrot']);
+const TAMABLE_MOUNTS = new Set(['horse', 'donkey', 'mule', 'llama', 'trader_llama', 'camel']);
+
+export function computeEffectiveSkyLight(rawSkyLight: any, timeOfDay: any, weather: any, dimension: any) {
+  if (!Number.isFinite(rawSkyLight)) return null;
+  const dim = typeof dimension === 'string' ? dimension.replace(/^minecraft:/, '') : 'overworld';
+  if (dim && dim !== 'overworld' && dim !== 'overworld_caves') return 0;
+  let darken = 0;
+  if (Number.isFinite(timeOfDay)) {
+    const t = ((Math.floor(timeOfDay) % 24000) + 24000) % 24000;
+    if (t >= 13670 && t <= 22330) darken = 11;
+    else if (t > 12000 && t < 13670) darken = Math.round(((t - 12000) / 1670) * 11);
+    else if (t > 22330) darken = Math.round(((24000 - t) / 1670) * 11);
+  }
+  if (weather === 'thunder') darken += 2;
+  else if (weather === 'rain') darken += 1;
+  return Math.max(0, Math.min(15, Math.floor(rawSkyLight) - darken));
+}
+
+export function extractEntityMetaFields(e: any) {
+  if (!e || typeof e !== 'object') return {};
+  const meta = Array.isArray(e.metadata) ? e.metadata : [];
+  const name = typeof e.name === 'string' ? e.name.replace(/^minecraft:/, '') : '';
+  const out: Record<string, any> = {};
+  if (e.isBaby === true || (AGEABLE_BABY_META_16.has(name) && meta[16] === true)) {
+    out.isBaby = true;
+  }
+  if (name === 'ghast' && meta[16] === true) {
+    out.ghastCharging = true;
+  }
+  const mobFlags = typeof meta[15] === 'number' ? meta[15] : 0;
+  const angryWolf = name === 'wolf' && Number(meta[20] ?? 0) > 0;
+  const angryBee = name === 'bee' && Number(meta[18] ?? 0) > 0;
+  if ((mobFlags & 0x04) !== 0 || angryWolf || angryBee) {
+    out.aggressive = true;
+  }
+  const offhandName = e.equipment?.[1]?.name ?? null;
+  if (offhandName) out.offhand = offhandName;
+  if (TAMABLE_PETS.has(name)) {
+    const flags = typeof meta[17] === 'number' ? meta[17] : 0;
+    const tamed = (flags & 0x04) !== 0;
+    const ownerUUID = typeof meta[18] === 'string' && meta[18] ? meta[18] : null;
+    if (tamed) out.tamed = true;
+    if (ownerUUID) out.ownerUUID = ownerUUID;
+  } else if (TAMABLE_MOUNTS.has(name)) {
+    const flags = typeof meta[17] === 'number' ? meta[17] : 0;
+    if ((flags & 0x02) !== 0) out.tamed = true;
+    if ((flags & 0x04) !== 0) out.saddled = true;
+    const ownerUUID = typeof meta[18] === 'string' && meta[18] ? meta[18] : null;
+    if (ownerUUID) out.ownerUUID = ownerUUID;
+  } else if (name === 'pig' && meta[16] === true) {
+    out.saddled = true;
+  } else if (name === 'strider' && meta[18] === true) {
+    out.saddled = true;
+  }
+  if (name === 'arrow' || name === 'spectral_arrow') {
+    const pl = Number(meta[10] ?? 0);
+    if (Number.isFinite(pl) && pl > 0) out.pierceLevel = Math.floor(pl);
+  } else if (Array.isArray(e.equipment)) {
+    for (const eq of [e.equipment[0], e.equipment[1]]) {
+      if (eq?.name === 'crossbow') {
+        const ench = Array.isArray(eq.enchants) && eq.enchants.length > 0 ? eq.enchants : extractItemEnchants(eq.nbt ?? null, null);
+        const pierce = ench.find((x: any) => String(x?.name ?? '').replace(/^minecraft:/, '') === 'piercing');
+        if (pierce && Number(pierce.lvl ?? pierce.level ?? 0) > 0) {
+          out.pierceLevel = Math.floor(Number(pierce.lvl ?? pierce.level));
+          break;
+        }
+      }
+    }
+  }
+  if (name === 'villager' && meta[18] && typeof meta[18] === 'object') {
+    const prof = meta[18].villagerProfession ?? meta[18].profession;
+    const lvl = meta[18].level;
+    if (prof !== undefined) out.villagerProfession = prof;
+    if (Number.isFinite(lvl)) out.villagerLevel = Number(lvl);
+  }
+  return out;
+}
 
 export function createMineflayerDriver(profileConfig: any, options: Record<string, any> = {}) {
   return new MineflayerDriver(profileConfig,options);
@@ -642,8 +727,10 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
     const inWater=Boolean(e.isInWater || motion.waterCell());
     const lease=(this.navigationPort?.fallWaterAuthority?.arbiter ?? this._hostArbiter)?.lease;
     const biome=feetBlock?.biome?.name ?? (feetBlock?.biome?.id!=null ? this.data.biomes?.[feetBlock.biome.id]?.name ?? null : null);
-    const light=(Number.isFinite(feetBlock?.light) || Number.isFinite(feetBlock?.skyLight))
-      ? Math.max(Number.isFinite(feetBlock?.light) ? feetBlock.light : 0, Number.isFinite(feetBlock?.skyLight) ? feetBlock.skyLight : 0)
+    const blockLight=Number.isFinite(feetBlock?.light) ? feetBlock.light : null;
+    const effectiveSkyLight=computeEffectiveSkyLight(feetBlock?.skyLight,rawTod,weather,bot.game?.dimension);
+    const light=(blockLight!=null || effectiveSkyLight!=null)
+      ? Math.max(blockLight ?? 0, effectiveSkyLight ?? 0)
       : null;
     const effectsList=(Object.values(e.effects ?? {}) as any[]).map(({ id,amplifier,duration })=>({ id,amplifier,duration }));
     const containerRev=this.ledger.seq ?? 0;
@@ -655,7 +742,7 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
       };
     });
     return {
-      epoch:this.epoch,containerRev,dimension:bot.game.dimension,ultrawarm:s.ultrawarm??null,bedWorks:this.bedWorks(),isSleeping:Boolean(bot.isSleeping),
+      epoch:this.epoch,containerRev,dimension:bot.game.dimension,ultrawarm:s.ultrawarm??null,bedWorks:this.bedWorks(),respawnAnchorWorks:this.respawnAnchorWorks(),isSleeping:Boolean(bot.isSleeping),
       ...(s.levelId && { levelId:s.levelId }),pos:xyz(e.position),yaw:e.yaw,pitch:e.pitch,
       ...journeyHints(s.lastDeathHint,this.profile.home),
       onGround:e.onGround===true,inVehicle:Boolean(bot.vehicle),...(bot.vehicle && { vehicle:{ id:bot.vehicle.id,name:bot.vehicle.name ?? 'vehicle' } }),
@@ -673,7 +760,7 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
       hotbar,
       loadedChunkRadius:computeLoadedChunkRadius(bot,e.position,s),
       time:{ timeOfDay:bot.time?.timeOfDay ?? null,isDay:bot.time?.isDay ?? null },
-      env:{ dayPhase,weather,biome,light },
+      env:{ dayPhase,weather,biome,light,...(blockLight!=null && { blockLight }),...(effectiveSkyLight!=null && { skyLight:effectiveSkyLight }) },
       inventory:this.ledger.totals(),emptySlots:bot.inventory.emptySlotCount(),
       effects:effectsList,potionEffects:effectsList,nearby,
     };
@@ -750,6 +837,24 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
     const dim=s.bot?.game?.dimension ?? s.dimensionType ?? null;
     if (dim==='the_nether' || dim==='the_end') return false;
     return true;
+  }
+  respawnAnchorWorks() {
+    const s=this.session;
+    if (!s) return false;
+    if (s.dimensionMeta && typeof s.dimensionMeta.respawnAnchorWorks==='boolean') return s.dimensionMeta.respawnAnchorWorks;
+    const rawDim=s.bot?.game?.dimension ?? s.dimensionType ?? s.dimension ?? null;
+    const dim=typeof rawDim==='string' ? rawDim.replace(/^minecraft:/,'') : null;
+    return dim==='the_nether';
+  }
+  itemCooldownRemainingMs(itemName: string, now=Date.now()) {
+    const s=this.session;
+    if (!s || !itemName) return 0;
+    const clean=String(itemName).replace(/^minecraft:/,'');
+    let until=s.itemCooldowns?.get(clean) ?? 0;
+    if (clean==='shield' && Number.isFinite(s.shieldDisabledUntil)) {
+      until=Math.max(until,s.shieldDisabledUntil);
+    }
+    return Math.max(0,until-now);
   }
   isUltrawarm() {
     const s=this.session;
@@ -1006,8 +1111,9 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
       const dist=Number(distance(e.position,base).toFixed(2));
       const category=isPlayerEntity(e) ? 'player' : isHostileEntity(e,defs) ? 'hostile' : 'passive';
       const health=Number.isFinite(e.health) ? e.health : (Number.isFinite(e.metadata?.[9]) ? e.metadata[9] : null);
+      const metaFields=extractEntityMetaFields(e);
       return {id:e.id,uuid:e.uuid,name:e.name,username:e.username,type:e.type,category,distance:dist,
-        ...(health!==null && {health}),pos:xyz(e.position),width:e.width,height:e.height};
+        ...(health!==null && {health}),...metaFields,pos:xyz(e.position),width:e.width,height:e.height};
     }).sort((a,b)=>(a.distance-b.distance) || (a.id-b.id));
   }
   trackPlayer(player: any) {

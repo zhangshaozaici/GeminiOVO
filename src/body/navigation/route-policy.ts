@@ -10,9 +10,11 @@ export const directions = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 export const diagonals = [[1, 1], [1, -1], [-1, 1], [-1, -1]];
 export const adjacent = [[0, 1, 0], [0, -1, 0], ...directions.map(([x, z]) => [x, 0, z])];
 export const naturalScaffolds = [
-  'cobblestone', 'cobbled_deepslate', 'dirt', 'netherrack', 'stone', 'deepslate', 'tuff', 'sandstone',
+  'cobblestone', 'cobbled_deepslate', 'dirt', 'coarse_dirt', 'rooted_dirt', 'netherrack', 'stone', 'deepslate', 'tuff', 'sandstone', 'red_sandstone',
   'oak_planks', 'spruce_planks', 'birch_planks', 'jungle_planks', 'acacia_planks', 'dark_oak_planks',
-  'basalt', 'blackstone', 'andesite', 'granite', 'diorite',
+  'mangrove_planks', 'cherry_planks', 'bamboo_planks', 'crimson_planks', 'warped_planks',
+  'basalt', 'smooth_basalt', 'blackstone', 'soul_soil', 'nether_bricks', 'dripstone_block', 'moss_block', 'calcite', 'terracotta',
+  'andesite', 'granite', 'diorite',
 ];
 export const MAX_DOOR_USES = 12;
 export const EMPTY_MAP = new Map();
@@ -24,9 +26,11 @@ export const SAFE_WATER_DEPTH = 1;
 export const WATER_ENTRY_PENALTY_MS = 1200;
 
 export const BANK_MATERIALS = new Set([
-  'grass_block', 'dirt', 'coarse_dirt', 'rooted_dirt', 'clay', 'stone', 'sandstone',
-  'sand', 'red_sand', 'gravel', 'mud', 'podzol', 'mycelium', 'snow_block', 'terracotta',
-  'andesite', 'granite', 'diorite', 'deepslate', 'tuff', 'calcite',
+  'grass_block', 'dirt', 'coarse_dirt', 'rooted_dirt', 'clay', 'stone', 'sandstone', 'red_sandstone',
+  'sand', 'red_sand', 'gravel', 'mud', 'packed_mud', 'podzol', 'mycelium', 'snow_block', 'terracotta',
+  'andesite', 'granite', 'diorite', 'deepslate', 'cobbled_deepslate', 'cobblestone', 'tuff', 'calcite',
+  'netherrack', 'blackstone', 'basalt', 'smooth_basalt', 'soul_soil', 'soul_sand',
+  'crimson_nylium', 'warped_nylium', 'end_stone', 'moss_block', 'dripstone_block',
 ]);
 
 export function safeClearance(block: any, { bank = false }: Record<string, any> = {}) {
@@ -75,7 +79,8 @@ export function startMove(pos: any, breaks: any, places: any, opened = 0) {
 }
 
 export function shoreFoothold(t: any, from: any, pos: any, pose: any, { airSupply, oxygenLevel, receiptMs = 250, prepMs = 0 }: Record<string, any> = {}) {
-  if (from.medium !== 'water' || !t.at(from).isWaterVolume || !t.at(pos).isAir) return null;
+  const atPos = t.at(pos);
+  if (from.medium !== 'water' || !t.at(from).isWaterVolume || !(atPos.isAir || atPos.isWaterVolume || atPos.isReplaceable)) return null;
   const to = { ...offset(pos, 0, 1, 0), medium: 'ground' };
   if (to.y - from.y <= 0 || to.y - from.y > 1.25 || !t.breathable(offset(stanceCenter(to), 0, 1.62, 0))) return null;
   const dx = pos.x - from.x, dz = pos.z - from.z;
@@ -149,7 +154,9 @@ export class EntityIndex {
     for (const e of Object.values(entities ?? {}) as any[]) {
       if (!e || e === self || e.isValid === false || !e.position || e.width === 0 || e.height === 0 ||
           (!entityTypes.has(e.type) && !/(boat|minecart|shulker)$/.test(e.name))) continue;
-      const { x, y, z } = e.position, w = e.width ?? 0.6, h = e.height ?? 1.8;
+      const { x, y, z } = e.position;
+      const isPuffer = e.name === 'pufferfish';
+      const w = (e.width ?? 0.6) + (isPuffer ? 3.2 : 0), h = (e.height ?? 1.8) + (isPuffer ? 1.0 : 0);
       const previous = this.entries.get(e);
       seen.add(e);
       if (previous && previous.x === x && previous.y === y && previous.z === z && previous.w === w && previous.h === h) continue;

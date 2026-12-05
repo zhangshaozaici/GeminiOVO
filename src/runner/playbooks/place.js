@@ -271,6 +271,7 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
             const floor = grid.at(x, y - 1, z);
             if (!floor || floor === 'unloaded' || floor === 'uncertain') continue;
             if (grid.isPassable(x, y - 1, z) || grid.isHazard(x, y - 1, z)) continue;
+            if (/(?:slab|stairs|ice|leaves|rail|chest|farmland|glass|carpet|fence|wall|pane|door|trapdoor|gate|bed|snow|pressure_plate|button|sign|banner|hopper|cauldron|composter|anvil|enchanting_table|brewing_stand|campfire|lantern|torch|candle|dirt_path|soul_sand|honey_block)/.test(floor)) continue;
             const p = { x, y, z };
             if (helpers.dist3(base, p) > lightRadius) continue;
             floorCandidates.push(p);
@@ -307,11 +308,28 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
   const remaining = [];
   let lastReason = null, effects = 'confirmed';
 
+  const blockToItemName = (blk) => {
+    if (!blk) return blk;
+    const MAP = {
+      wall_torch: 'torch',
+      soul_wall_torch: 'soul_torch',
+      redstone_wall_torch: 'redstone_torch',
+      redstone_wire: 'redstone',
+      wheat: 'wheat_seeds',
+      carrots: 'carrot',
+      potatoes: 'potato',
+      beetroots: 'beetroot_seeds',
+      tripwire: 'string',
+    };
+    if (MAP[blk]) return MAP[blk];
+    const wm = blk.match(/^(.+)_wall_(sign|hanging_sign|banner|head|skull|fan)$/);
+    return wm ? `${wm[1]}_${wm[2]}` : blk;
+  };
   const normalizeCell = (entry) => {
     const p = entry.pos ?? entry;
     const posture = entry.posture !== undefined ? entry.posture : defaultPosture;
     const blockName = entry.want?.block ?? entry.block ?? entry.item ?? defaultBlock;
-    const itemName = entry.item ?? entry.block ?? defaultItem;
+    const itemName = entry.item ?? (entry.block ? blockToItemName(entry.block) : (entry.want?.block ? blockToItemName(entry.want.block) : defaultItem));
     return {
       pos: helpers.floorPos(p),
       normal: entry.normal ?? params.normal,
@@ -358,7 +376,15 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
       }
     }
     const keyOf = helpers.keyOf;
-    const isSatisfied = (cell, block) => block?.state === 'known' && block.block === cell.block &&
+    const matchesBlockName = (wantBlock, actualBlock) => {
+      if (!wantBlock || !actualBlock) return false;
+      if (wantBlock === actualBlock) return true;
+      if (actualBlock === `wall_${wantBlock}`) return true;
+      const wallMatch = actualBlock.match(/^(.+)_wall_(torch|sign|hanging_sign|banner|head|skull|fan)$/);
+      if (wallMatch && `${wallMatch[1]}_${wallMatch[2]}` === wantBlock) return true;
+      return false;
+    };
+    const isSatisfied = (cell, block) => block?.state === 'known' && matchesBlockName(cell.block, block.block) &&
       propsMatch(cell.want?.props, block.properties ?? block.props);
     const observed = await helpers.readBlocks(normalized.filter((cell) => helpers.dist3(snap.pos, cell.pos) <= 46).map((cell) => cell.pos));
     const hand = helpers.handUse(snap.equipment?.hand);
