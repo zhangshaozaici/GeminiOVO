@@ -251,25 +251,46 @@ export function createCoreHelpers(mc, state = {}) {
     return res;
   };
 
+  const withReflexSafeHand = async (item, fn, opts = {}) => {
+    const destination = opts.destination ?? 'hand';
+    const equipItem = async () => {
+      if (!item) return { status: 'ok', effects: 'confirmed', equipped: true };
+      const eq = await mc.equip({ item, destination });
+      if (!confirmedOk(eq) || eq.equipped === false) {
+        return { status: 'blocked', ...mutationFailure(eq, 'equip_failed') };
+      }
+      return eq;
+    };
+    return retryOnReflexPause(async () => {
+      const eq = await equipItem();
+      if (!confirmedOk(eq) || eq.equipped === false) return eq;
+      const res = await fn();
+      const proof = classifyReceipt(res);
+      if (!proof.isUnknown && proof.isNotSent && res?.reason === 'held_item_mismatch' && item) {
+        const reEq = await equipItem();
+        if (!confirmedOk(reEq) || reEq.equipped === false) return reEq;
+        return fn();
+      }
+      return res;
+    }, opts);
+  };
+
   // Batches may exhaust the equipped stack while another stack of the same item remains.
   const handUse = (initial = null) => {
     let held = initial;
     return {
       reset: () => { held = null; },
       async use(args) {
-        const call = () => retryOnReflexPause(() => mc.use(args));
         if (held === args.held) {
-          const result = await call();
+          const result = await retryOnReflexPause(() => mc.use(args));
           const proof = classifyReceipt(result);
           if (proof.isUnknown || !proof.isNotSent || result.reason !== 'held_item_mismatch') return result;
           held = null;
         }
-        const eq = await mc.equip({ item: args.held, destination: 'hand' });
-        if (!confirmedOk(eq) || eq.equipped === false) {
-          return { status: 'blocked', ...mutationFailure(eq, 'equip_failed') };
-        }
-        held = args.held;
-        return call();
+        const res = await withReflexSafeHand(args.held, () => mc.use(args));
+        if (confirmedOk(res)) held = args.held;
+        else held = null;
+        return res;
       },
     };
   };
@@ -551,5 +572,5 @@ export function createCoreHelpers(mc, state = {}) {
     }
     return first;
   };
-  return { get catalog() { return getCatalog(); }, getCatalog, stripNs, countItem, countFreeSlots, toolTier, tierToPickaxe, bestPickaxeTier, bestPickaxeName, requiredPickaxeTier, hasPickaxeFor, pickSafeFood, eatIfNeeded, sweepDrops, moveSafeOrThroughDoor, itemVariantSig, matchesItemVariant, retryOnReflexPause, moveEditCaps, canContinueEditLeg, handUse, moveSegmented, narrate, formatItemZh, buildReceipt, failReceipt, summarizeState, isProtectedKeepItem, isLogItemName, isOreItemName, isHighValueDrop, get SAFE_FOODS() { return Object.freeze([...getSafeFoodsList()]); }, dist3, runtimePoint, floorPos, cellKey, UP, CARDINAL, atY, keyOf, isAir, isSource, confirmedOk, classifyReceipt, mutationFailure, mutationReason, workCoverage, playerWindowSlot, boxFrom, boxWithin, columns, readBlocks, durabilityLeft };
+  return { get catalog() { return getCatalog(); }, getCatalog, stripNs, countItem, countFreeSlots, toolTier, tierToPickaxe, bestPickaxeTier, bestPickaxeName, requiredPickaxeTier, hasPickaxeFor, pickSafeFood, eatIfNeeded, sweepDrops, moveSafeOrThroughDoor, itemVariantSig, matchesItemVariant, retryOnReflexPause, withReflexSafeHand, moveEditCaps, canContinueEditLeg, handUse, moveSegmented, narrate, formatItemZh, buildReceipt, failReceipt, summarizeState, isProtectedKeepItem, isLogItemName, isOreItemName, isHighValueDrop, get SAFE_FOODS() { return Object.freeze([...getSafeFoodsList()]); }, dist3, runtimePoint, floorPos, cellKey, UP, CARDINAL, atY, keyOf, isAir, isSource, confirmedOk, classifyReceipt, mutationFailure, mutationReason, workCoverage, playerWindowSlot, boxFrom, boxWithin, columns, readBlocks, durabilityLeft };
 }

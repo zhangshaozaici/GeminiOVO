@@ -21,7 +21,7 @@ Select a hotbar slot or move an item (or exact itemRef) into hand, off-hand, or 
 ### `mc.drop` (write)
 
 ```ts
-mc.drop(opts: { slot?: number; item?: string; count?: number; toPlayer?: string; auto?: boolean; stepAway?: boolean; allowKeepItem?: boolean; keepItems?: string[]; avoidHeading?: { x: number; z: number } }): Promise<DropResult>
+mc.drop(opts: { slot?: number; item?: string; count?: number; toPlayer?: string; toEntityId?: number; auto?: boolean; stepAway?: boolean; allowKeepItem?: boolean; keepItems?: string[]; avoidHeading?: { x: number; z: number } }): Promise<DropResult>
 ```
 
 Drop items by slot/item (or auto=true drops a full non-keep junk stack to free a slot, optionally stepping away).
@@ -30,6 +30,7 @@ Drop items by slot/item (or auto=true drops a full non-keep junk stack to free a
 - `item` (`string`, optional, default=undefined): Item registry name if slot is omitted.
 - `count` (`number`, optional, default=1): Drop count (1..64; omit when auto=true to drop full stack).
 - `toPlayer` (`string`, optional, default=undefined): Visible player username to face when dropping (incompatible with stepAway=true).
+- `toEntityId` (`number`, optional, default=undefined): Visible target entity ID to aim drop toward directly (e.g. piglin barter; incompatible with toPlayer/stepAway).
 - `auto` (`boolean`, optional, default=false): Drop a full non-keep junk stack automatically.
 - `stepAway` (`boolean`, optional, default=false): Step away along a clear corridor after dropping (incompatible with toPlayer).
 - `allowKeepItem` (`boolean`, optional, default=false): Explicitly allow dropping or giving an item protected by keepItems.

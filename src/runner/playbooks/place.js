@@ -308,11 +308,28 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
   const remaining = [];
   let lastReason = null, effects = 'confirmed';
 
+  const blockToItemName = (blk) => {
+    if (!blk) return blk;
+    const MAP = {
+      wall_torch: 'torch',
+      soul_wall_torch: 'soul_torch',
+      redstone_wall_torch: 'redstone_torch',
+      redstone_wire: 'redstone',
+      wheat: 'wheat_seeds',
+      carrots: 'carrot',
+      potatoes: 'potato',
+      beetroots: 'beetroot_seeds',
+      tripwire: 'string',
+    };
+    if (MAP[blk]) return MAP[blk];
+    const wm = blk.match(/^(.+)_wall_(sign|hanging_sign|banner|head|skull|fan)$/);
+    return wm ? `${wm[1]}_${wm[2]}` : blk;
+  };
   const normalizeCell = (entry) => {
     const p = entry.pos ?? entry;
     const posture = entry.posture !== undefined ? entry.posture : defaultPosture;
     const blockName = entry.want?.block ?? entry.block ?? entry.item ?? defaultBlock;
-    const itemName = entry.item ?? entry.block ?? defaultItem;
+    const itemName = entry.item ?? (entry.block ? blockToItemName(entry.block) : (entry.want?.block ? blockToItemName(entry.want.block) : defaultItem));
     return {
       pos: helpers.floorPos(p),
       normal: entry.normal ?? params.normal,

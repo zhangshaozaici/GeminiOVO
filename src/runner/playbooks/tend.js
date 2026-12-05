@@ -461,6 +461,134 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
     return { status: 'ok', playbook: 'tend', confirmed: 1, remaining: 0, effects, ...(params.pos ? { stationPos: params.pos } : { entityId }), ...(windowType && { windowType }) };
   }
 
+  if (action === 'barter') {
+    const currency = params.item ?? 'gold_ingot';
+    const wantTrades = Math.max(1, params.limit ?? params.maxActions ?? 1);
+    const barterRadius = Math.max(4, Math.min(32, params.radius ?? 16));
+    let traded = 0;
+    let lastReason = null;
+    const isIdleAdultPiglin = (e) => {
+      if (!e || e.id == null) return false;
+      if (e.isBaby === true || e.aggressive === true) return false;
+      if (e.offhand === currency || e.holdingGold === true) return false;
+      return true;
+    };
+    const findPiglins = async () => {
+      const list = await mc.find({ kind: 'entities', name: 'piglin', radius: barterRadius, limit: 16 });
+      if (!Array.isArray(list)) return [];
+      const filtered = params.entityId != null
+        ? list.filter((e) => e.id === params.entityId)
+        : list;
+      return filtered.filter(isIdleAdultPiglin).sort((a, b) => (a.distance ?? 99) - (b.distance ?? 99));
+    };
+    if (helpers.countItem(snap, currency) < 1) {
+      return fail({ reason: `missing_${currency}`, confirmed: 0, remaining: wantTrades, snap });
+    }
+    for (let t = 0; t < wantTrades; t++) {
+      if (budget?.nearLimit?.(4, 10)) break;
+      if (helpers.countItem(snap, currency) < 1) { lastReason = `missing_${currency}`; break; }
+      let candidates = await findPiglins();
+      if (!candidates.length) {
+        if (typeof mc.wait === 'function' && t > 0) {
+          await mc.wait({ durationMs: 2500 }).catch(() => {});
+          candidates = await findPiglins();
+        }
+        if (!candidates.length) { lastReason = 'no_idle_adult_piglin'; break; }
+      }
+      let target = candidates[0];
+      let dist = Number.isFinite(target.distance)
+        ? target.distance
+        : (target.pos && snap?.pos ? helpers.dist3(snap.pos, target.pos) : 99);
+      // Band 3 (> 5.5m): dynamic track to within 4.5m
+      if (dist > 5.5) {
+        const mv = await helpers.retryOnReflexPause(() =>
+          mc.move({ entityId: target.id, range: 4.5, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 8000 })
+        );
+        if (helpers.classifyReceipt(mv).isUnknown) {
+          return fail({ reason: 'unconfirmed_effect', effects: 'unknown', confirmed: traded, remaining: wantTrades - traded, snap });
+        }
+        snap = await mc.observe({ what: 'state' });
+        const refreshed = (await findPiglins()).find((e) => e.id === target.id);
+        if (!refreshed) { lastReason = 'target_changed'; continue; }
+        target = refreshed;
+        dist = Number.isFinite(target.distance)
+          ? target.distance
+          : (target.pos && snap?.pos ? helpers.dist3(snap.pos, target.pos) : 99);
+        if (dist > 5.8) { lastReason = mv?.reason ?? 'out_of_reach'; continue; }
+      }
+      const beforeGold = helpers.countItem(snap, currency);
+      let delivered = false;
+      // Band 1 (<= 2.6m): direct right-click via reflex-safe hand
+      if (dist <= 2.6) {
+        const used = await helpers.withReflexSafeHand(currency, () =>
+          mc.use({ via: 'entity', held: currency, aim: { entityId: target.id }, autoApproach: false })
+        );
+        if (helpers.classifyReceipt(used).isUnknown) {
+          return fail({ reason: 'unconfirmed_effect', effects: 'unknown', confirmed: traded, remaining: wantTrades - traded, snap });
+        }
+        snap = await mc.observe({ what: 'state' });
+        if (helpers.countItem(snap, currency) < beforeGold || helpers.confirmedOk(used)) {
+          delivered = true;
+        } else {
+          lastReason = used?.reason ?? 'interact_failed';
+        }
+      }
+      // Band 2 (2.6–5.5m, or direct right-click fallback): stationary aimed drop bypassing discard corridor
+      if (!delivered && dist <= 5.8 && typeof mc.drop === 'function') {
+        const dropped = await helpers.retryOnReflexPause(() =>
+          mc.drop({ item: currency, count: 1, toEntityId: target.id })
+        );
+        if (helpers.classifyReceipt(dropped).isUnknown) {
+          return fail({ reason: 'unconfirmed_effect', effects: 'unknown', confirmed: traded, remaining: wantTrades - traded, snap });
+        }
+        snap = await mc.observe({ what: 'state' });
+        if (helpers.confirmedOk(dropped) || helpers.countItem(snap, currency) < beforeGold) {
+          delivered = true;
+        } else {
+          lastReason = dropped?.reason ?? 'drop_failed';
+        }
+      }
+      if (!delivered) continue;
+      traded++;
+      // Wait 6–8s for Piglin inspection & barter output drop, then collect
+      const dropOrigin = target.pos ?? snap?.pos;
+      let sawOutput = false;
+      for (let w = 0; w < 8 && typeof mc.wait === 'function'; w++) {
+        await mc.wait({ durationMs: 1000 }).catch(() => {});
+        if (w >= 4 && typeof mc.find === 'function') {
+          const nearDrops = await mc.find({ kind: 'drops', origin: dropOrigin, radius: 6, limit: 12 }).catch(() => []);
+          if (Array.isArray(nearDrops) && nearDrops.some((d) => d?.item && d.item !== currency)) {
+            sawOutput = true;
+            break;
+          }
+        }
+      }
+      if (sawOutput || typeof helpers.sweepDrops === 'function') {
+        const swept = await helpers.sweepDrops({
+          snap,
+          origin: dropOrigin,
+          radius: 7,
+          match: (name) => name !== currency,
+          maxMoves: 6,
+        });
+        if (swept?.snap) snap = swept.snap;
+      }
+      snap = await mc.observe({ what: 'state' });
+    }
+    const remaining = Math.max(0, wantTrades - traded);
+    if (traded === 0) {
+      return fail({ reason: lastReason ?? 'barter_failed', confirmed: 0, remaining, snap });
+    }
+    return helpers.buildReceipt({
+      status: remaining === 0 ? 'ok' : 'partial',
+      playbook: 'tend',
+      confirmed: traded,
+      remaining,
+      ...(remaining > 0 && lastReason ? { reason: lastReason } : {}),
+      stateSummary: helpers.summarizeState(snap),
+    });
+  }
+
   if (action === 'interact_entity') {
     const entities = params.entityId != null
       ? [{ id: params.entityId }]
@@ -473,23 +601,15 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
     for (let i = 0; i < targetCount; i++) {
       const ent = entities[i];
       if (completed >= maxActions || budget?.nearLimit?.(4, 8)) break;
-      if (params.item) {
-        const eq = await mc.equip({ item: params.item, destination: 'hand' });
-        if (helpers.classifyReceipt(eq).isUnknown) {
-          return fail({ reason: 'unconfirmed_effect', effects: 'unknown', confirmed: completed, remaining: Math.max(0, targetCount - completed) });
-        }
-        if (eq?.status === 'blocked' && !eq.equipped) {
-          return fail({ reason: eq.reason ?? 'missing_item', confirmed: completed, remaining: Math.max(0, targetCount - completed) });
-        }
-      }
-      const res = await helpers.retryOnReflexPause(() =>
-        mc.use({
-          via: 'entity',
-          ...(params.item && { held: params.item }),
-          aim: { entityId: ent.id },
-          autoApproach: true,
-        })
-      );
+      const runInteract = () => mc.use({
+        via: 'entity',
+        ...(params.item && { held: params.item }),
+        aim: { entityId: ent.id },
+        autoApproach: true,
+      });
+      const res = params.item
+        ? await helpers.withReflexSafeHand(params.item, runInteract)
+        : await helpers.retryOnReflexPause(runInteract);
       if (helpers.classifyReceipt(res).isUnknown) {
         return fail({ reason: 'unconfirmed_effect', effects: 'unknown', confirmed: completed, remaining: Math.max(0, targetCount - completed) });
       }

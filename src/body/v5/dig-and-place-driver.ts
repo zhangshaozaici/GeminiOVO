@@ -527,6 +527,9 @@ export const digAndPlaceDriverMethods = {
       autoApproach:opts.autoApproach!==false,
       allowFinalDurability:opts.allowFinalDurability!==false,
       reserveFinalWhenSpare:opts.reserveFinalWhenSpare!==false,
+      allowSelfDrop:opts.allowSelfDrop ?? false,
+      allowWater:opts.allowWater ?? false,
+      nearbyEntities:Object.values(bot.entities ?? {}),
       blockPolicy:opts.blockPolicy ?? null,
       isProtectedCell:opts.isProtectedCell ?? null,
       verifiedHit:opts.verifiedHit,
@@ -684,12 +687,26 @@ export const digAndPlaceDriverMethods = {
         return blockBlocked('unbreakable',normName);
       }
       const name=target.name, requirePick=!!ctx.requirePick, requireDrops=!!ctx.requireDrops;
-      const collect=ctx.collect ?? false, autoApproach=ctx.autoApproach ?? true;
+      const isShulkerBox = name === 'shulker_box' || name.endsWith('_shulker_box');
+      const collect=ctx.collect ?? isShulkerBox, autoApproach=ctx.autoApproach ?? true;
       const view=this.terrain(), desc=view.at(pos);
       if (desc.fenced || view.isWriteFenced(pos)) {
         return blockBlocked('write_fence',name,{blockerPos:pos});
       }
       if (desc.isHazard || desc.isWater) return blockBlocked('unbreakable',name);
+      if (isShulkerBox) {
+        for (let dx=-2; dx<=2; dx++) {
+          for (let dy=-2; dy<=1; dy++) {
+            for (let dz=-2; dz<=2; dz++) {
+              if (dx===0 && dy===0 && dz===0) continue;
+              const nb = view.at({ x: pos.x + dx, y: pos.y + dy, z: pos.z + dz });
+              if (nb?.isLava || nb?.name === 'fire' || nb?.name === 'soul_fire') {
+                return blockBlocked('lava_hazard', name, { blockerPos: { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz } });
+              }
+            }
+          }
+        }
+      }
       if ((requirePick || requireDrops) &&
           this.miningChoice(target,op,{requirePick,requireDrops}).reason==='pickaxe_tier')
         return blockBlocked('needs_tool',name,{blockerPos:pos});

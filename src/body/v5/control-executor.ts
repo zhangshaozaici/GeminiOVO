@@ -453,8 +453,11 @@ export async function executeWait(driver: any, args: Record<string, any> = {}, c
  */
 export async function executeDrop(driver: any, args: Record<string, any> = {}, ctx: Record<string, any> = {}) {
   const auto = args.auto === true;
-  if (args.toPlayer != null && args.stepAway === true) {
-    throw wholeNotSent(error(E.BAD_ARGUMENT, 'Params "toPlayer" and "stepAway: true" cannot be combined.', undefined));
+  if ((args.toPlayer != null || args.toEntityId != null) && args.stepAway === true) {
+    throw wholeNotSent(error(E.BAD_ARGUMENT, 'Params "toPlayer"/"toEntityId" and "stepAway: true" cannot be combined.', undefined));
+  }
+  if (args.toPlayer != null && args.toEntityId != null) {
+    throw wholeNotSent(error(E.BAD_ARGUMENT, 'Params "toPlayer" and "toEntityId" cannot be combined.', undefined));
   }
   let count = args.count;
   if (count !== undefined || !auto) {
@@ -602,6 +605,32 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
         }
       }
       await driver.aimOnWire(targetEye, op);
+    } else if (args.toEntityId != null) {
+      const entity = bot.entities?.[args.toEntityId];
+      if (!entity || entity.isValid === false || !entity.position) return blocked('target_changed');
+      const entDist = distance(bot.entity.position, entity.position);
+      if (entDist > 6.0) {
+        return blocked('target_too_far', { distance: Number(entDist.toFixed(2)) });
+      }
+      const myEye = offset(bot.entity.position, 0, bot.entity.eyeHeight ?? 1.62, 0);
+      const targetAim = offset(entity.position, 0, (entity.height ?? 1.8) * 0.55, 0);
+      if (terrain && typeof terrain.clearRay === 'function' && !terrain.clearRay(myEye, targetAim)) {
+        return blocked('target_line_of_sight_blocked');
+      }
+      if (terrain && typeof terrain.at === 'function') {
+        const footCell = cell(entity.position);
+        const atFoot = terrain.at(footCell);
+        const belowFoot = terrain.at(offset(footCell, 0, -1, 0));
+        let hasFloorBelow = false;
+        for (let dy = 0; dy <= 4; dy++) {
+          const b = terrain.at(offset(footCell, 0, -dy, 0));
+          if (b?.loaded && !b.isAir && !b.isHazard && b.shapes?.length) { hasFloorBelow = true; break; }
+        }
+        if (atFoot?.isHazard || belowFoot?.isHazard || entity.position.y < -62 || (!hasFloorBelow && atFoot?.loaded && belowFoot?.loaded)) {
+          return blocked('unsafe_drop_target');
+        }
+      }
+      await driver.aimOnWire(targetAim, op);
     } else {
       const needCorridor = !throwAim || !auto && args.selfClearingThrow==null;
       const corridor = needCorridor
@@ -753,7 +782,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
         (useRawMinimal ? (s.slotReceipt ?? 0) > startSlotReceipt : true)
       );
 
-      const wantStepAway = args.stepAway !== false && (args.auto === true || args.stepAway === true) && !args.toPlayer;
+      const wantStepAway = args.stepAway !== false && (args.auto === true || args.stepAway === true) && !args.toPlayer && args.toEntityId == null;
       const shouldStepAway = wantStepAway && Boolean(stepAwayPos) && args.selfClearingThrow !== true;
       const isSelfClearing = !shouldStepAway && !args.toPlayer && selfClearingThrow &&
         (wantStepAway || args.selfClearingThrow === true);

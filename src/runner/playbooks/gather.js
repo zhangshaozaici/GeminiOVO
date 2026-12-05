@@ -93,8 +93,9 @@ function resolveTargetSpec(params, helpers = null) {
   const matchLogs = blockSeen.has('#logs');
   const matchOres = blockSeen.has('#ores');
   const isLogName = (n) => (cat?.isLogItemName ? cat.isLogItemName(n) : (typeof helpers?.isLogItemName === 'function' ? helpers.isLogItemName(n) : false));
+  const isWildLogBlock = (n) => (cat?.isWildTreeLogName ? cat.isWildTreeLogName(n) : Boolean(n && !n.startsWith('stripped_') && (n.endsWith('_log') || n.endsWith('_stem') || n === 'bamboo_block')));
   const isOreItem = (n) => (cat?.isOreItemName ? cat.isOreItemName(n) : (typeof helpers?.isOreItemName === 'function' ? helpers.isOreItemName(n) : false));
-  const matchesBlock = (b) => Boolean(b && (blockSeen.has(b) || (matchLogs && isLogName(b)) || (matchOres && isOreLikeBlockName(b))));
+  const matchesBlock = (b) => Boolean(b && (blockSeen.has(b) || (matchLogs && isWildLogBlock(b)) || (matchOres && isOreLikeBlockName(b))));
   const matchesItem = (name) => Boolean(name && (dropItems.has(name) || (matchLogs && isLogName(name)) || (matchOres && isOreItem(name))));
   const primaryLabel = items[0] ?? blockNames[0];
   return {
@@ -147,9 +148,24 @@ async function recoverDrops(params, ctx) {
     const same = d => d.id === drop.id && d.item === drop.item && d.spawnSeq === drop.spawnSeq;
     if (index > 0) {
       // Recheck identity and use a fresh inventory baseline for each pickup.
-      if (!(await find()).some(same)) { drops.vanished++; continue; }
-      snap = await mc.observe({ what: 'state' });
-      if (!snap?.inventory) return finish('inventory_unobserved');
+      const freshSnap = await mc.observe({ what: 'state' });
+      if (!freshSnap?.inventory) return finish('inventory_unobserved');
+      const liveNow = await find();
+      if (!liveNow.some(same)) {
+        const incidentalDelta = h.countItem(freshSnap, drop.item) - h.countItem(snap, drop.item);
+        snap = freshSnap;
+        if (incidentalDelta > 0) {
+          const credit = Math.min(incidentalDelta, drop.count);
+          quantities.set(drop.item, (quantities.get(drop.item) ?? 0) + credit);
+          confirmed += credit;
+          drops.recovered++;
+          if (confirmed >= wanted) return finish();
+        } else {
+          drops.vanished++;
+        }
+        continue;
+      }
+      snap = freshSnap;
     }
     const move = await h.retryOnReflexPause(async attempt => {
       if (attempt) {
@@ -791,6 +807,7 @@ export async function run(params = {}, ctx = {}) {
         let peeled = false;
         if (chain.length > 0 && chain.length <= 2) {
           for (const occ of chain) {
+            if (standingOn(occ)) break;
             const occBlk = grid.at(occ.x, occ.y, occ.z);
             if (!PEEL_ROCK.has(occBlk) || broken >= maxBreak) break;
             const pr = await dig({ pos: occ, block: occBlk, tier: tierFor(occBlk) }, { open: false });

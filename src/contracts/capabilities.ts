@@ -640,13 +640,14 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'drop',
     kind: 'write',
-    signature: 'mc.drop(opts: { slot?: number; item?: string; count?: number; toPlayer?: string; auto?: boolean; stepAway?: boolean; allowKeepItem?: boolean; keepItems?: string[]; avoidHeading?: { x: number; z: number } }): Promise<DropResult>',
+    signature: 'mc.drop(opts: { slot?: number; item?: string; count?: number; toPlayer?: string; toEntityId?: number; auto?: boolean; stepAway?: boolean; allowKeepItem?: boolean; keepItems?: string[]; avoidHeading?: { x: number; z: number } }): Promise<DropResult>',
     summary: 'Drop items by slot/item (or auto=true drops a full non-keep junk stack to free a slot, optionally stepping away).',
     params: [
       { name: 'slot', type: 'number', required: false, default: undefined, description: 'Inventory slot (9..44).' },
       { name: 'item', type: 'string', required: false, default: undefined, description: 'Item registry name if slot is omitted.' },
       { name: 'count', type: 'number', required: false, default: 1, description: 'Drop count (1..64; omit when auto=true to drop full stack).' },
       { name: 'toPlayer', type: 'string', required: false, default: undefined, description: 'Visible player username to face when dropping (incompatible with stepAway=true).' },
+      { name: 'toEntityId', type: 'number', required: false, default: undefined, description: 'Visible target entity ID to aim drop toward directly (e.g. piglin barter; incompatible with toPlayer/stepAway).' },
       { name: 'auto', type: 'boolean', required: false, default: false, description: 'Drop a full non-keep junk stack automatically.' },
       { name: 'stepAway', type: 'boolean', required: false, default: false, description: 'Step away along a clear corridor after dropping (incompatible with toPlayer).' },
       { name: 'allowKeepItem', type: 'boolean', required: false, default: false, description: 'Explicitly allow dropping or giving an item protected by keepItems.' },
@@ -656,7 +657,7 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
     returns: '{ status, slot, item, count, entityId, entityIds?, stepAwayPos?, steppedAway?, effects }',
     validate: (opts: any) => {
       assertPlainObject(opts, 'opts');
-      rejectUnknownKeys(opts, ['slot', 'item', 'count', 'toPlayer', 'auto', 'stepAway', 'allowKeepItem', 'keepItems', 'avoidHeading']);
+      rejectUnknownKeys(opts, ['slot', 'item', 'count', 'toPlayer', 'toEntityId', 'auto', 'stepAway', 'allowKeepItem', 'keepItems', 'avoidHeading']);
       const auto = opts.auto ?? false;
       assertBoolean(auto, 'auto');
       if (!auto && opts.slot === undefined && opts.item === undefined) bad('Provide "slot" or "item".');
@@ -710,8 +711,15 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
         }
         out.toPlayer = opts.toPlayer;
       }
-      if (out.toPlayer !== undefined && out.stepAway === true) {
-        bad('Params "toPlayer" and "stepAway: true" cannot be combined.');
+      if (opts.toEntityId !== undefined) {
+        assertIntRange(opts.toEntityId, 'toEntityId', 1, 2_147_483_647);
+        out.toEntityId = opts.toEntityId;
+      }
+      if (out.toPlayer !== undefined && out.toEntityId !== undefined) {
+        bad('Params "toPlayer" and "toEntityId" cannot be combined.');
+      }
+      if ((out.toPlayer !== undefined || out.toEntityId !== undefined) && out.stepAway === true) {
+        bad('Params "toPlayer"/"toEntityId" and "stepAway: true" cannot be combined.');
       }
       return out;
     },

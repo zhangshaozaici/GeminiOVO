@@ -139,7 +139,7 @@ export async function executeEntityUse(driver: any, op: any, state: any) {
               return live && live.isValid !== false ? live : null;
             },
             terrain,
-            { min: 0, max: 2.5, visible: true }
+            { min: 0, max: 2.5, visible: true, combat: false }
           ),
           approachTimeoutMs
         );

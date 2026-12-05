@@ -255,6 +255,42 @@ export function isLogItemName(name: any) {
   return Boolean(clean && (clean.endsWith('_log') || clean.endsWith('_stem') || clean === 'bamboo_block' || clean === 'stripped_bamboo_block'));
 }
 
+export function isWildTreeLogName(name: any) {
+  const clean = stripNamespace(name);
+  if (!clean || clean.startsWith('stripped_')) return false;
+  return clean.endsWith('_log') || clean.endsWith('_stem') || clean === 'bamboo_block';
+}
+
+export const SILK_TOUCH_REQUIRED_BLOCKS: ReadonlySet<string> = Object.freeze(new Set(w(
+  'ender_chest bee_nest beehive glass tinted_glass glass_pane ice packed_ice blue_ice turtle_egg'
+)));
+
+export const SILK_TOUCH_PREFERRED_BLOCKS: ReadonlySet<string> = Object.freeze(new Set([
+  ...SILK_TOUCH_REQUIRED_BLOCKS,
+  ...w('sculk_sensor calibrated_sculk_sensor sculk_shrieker sculk_catalyst bookshelf chiseled_bookshelf gilded_blackstone sea_lantern glowstone melon grass_block mycelium podzol'),
+]));
+
+export const FORTUNE_BENEFIT_BLOCKS: ReadonlySet<string> = Object.freeze(new Set(w(
+  'diamond_ore deepslate_diamond_ore emerald_ore deepslate_emerald_ore coal_ore deepslate_coal_ore iron_ore deepslate_iron_ore gold_ore deepslate_gold_ore copper_ore deepslate_copper_ore lapis_ore deepslate_lapis_ore redstone_ore deepslate_redstone_ore nether_quartz_ore nether_gold_ore amethyst_cluster glowstone'
+)));
+
+export function requiresSilkTouchToPreserve(name: any) {
+  const clean = stripNamespace(name);
+  if (!clean) return false;
+  return SILK_TOUCH_REQUIRED_BLOCKS.has(clean) || clean.endsWith('_stained_glass') || clean.endsWith('_stained_glass_pane');
+}
+
+export function prefersSilkTouch(name: any) {
+  const clean = stripNamespace(name);
+  if (!clean) return false;
+  return SILK_TOUCH_PREFERRED_BLOCKS.has(clean) || clean.endsWith('_stained_glass') || clean.endsWith('_stained_glass_pane');
+}
+
+export function benefitsFromFortune(name: any) {
+  const clean = stripNamespace(name);
+  return Boolean(clean && FORTUNE_BENEFIT_BLOCKS.has(clean));
+}
+
 export function isOreItemName(name: any) {
   const clean = stripNamespace(name);
   return Boolean(clean && (ORE_HARVEST_ITEMS.has(clean) || clean.endsWith('_ore')));
