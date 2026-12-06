@@ -7,21 +7,23 @@ import { API_DOC_FILES, renderApiDocs, renderApiDocFiles } from '../../scripts/g
 import { installPlugin } from '../../scripts/install-plugin.mjs';
 import * as contracts from '../../dist/contracts/index.js';
 import {
-  ALL_BED_BLOCKS, API_VERSION, ARMOR_SLOT_RANK, BLOCK_REQUIRED_TIER, BULK_JUNK_ITEMS, CONTRACT_PARAM_KEYS,
+  ALL_BED_BLOCKS, ALWAYS_EDIBLE_FOODS, API_VERSION, ARMOR_SLOT_RANK, BLOCK_REQUIRED_TIER, BULK_JUNK_ITEMS, CONTRACT_PARAM_KEYS,
   CROP_CATALOG, CROP_HARVEST_RESULTS, CROP_HARVEST_SOURCES, ContractError, ERROR_CODES, FUEL_ITEMS_PER_UNIT,
   ITEM_ZH_LABELS, KNOWLEDGE_CATEGORIES, KNOWN_SAFE_FOODS, LIMITS, LIVING_CROP_MATURE_AGE, MCP_TOOLS, MCP_TOOL_NAMES,
   MINERAL_CATEGORY_ITEMS, PICKAXE_TIERS, PLAYBOOK_CATALOG, PLAYBOOK_IDS, PLAYBOOK_SPECS, PLAYBOOK_VALIDATORS,
-  PREFERRED_FUELS, SAFE_FOODS_RANKED, SCRIPT_CAPABILITIES, SEED_TO_CROP, SMELT_COMPATIBILITY, SURVIVAL_KNOWLEDGE_CARDS,
-  SURVIVAL_RULES_1201, TIER_TO_PICKAXE, WEAPON_RANK, buildRuntimeSurvivalPolicy, checkPipelineTail, classifyReceipt,
-  compatibleFurnacesFor, ensureSharedSecret, formatItemZh, fuelUnitsFor, getMcpTool, getPlaybookSpec,
-  getSurvivalKnowledgeCard, isAirBlockName, isBrokenReplacementBlockName, isFallingBlockName, isFireBlockName,
-  isFluidBlockName, isFuelItem, isFurnaceItem, isHighValueDrop, isLavaBlockName, isNonStackableItem, isOreYDeviated,
-  isSafeFood, isToolItem, isUnbreakableBlockName, isValidPoint, isValidSecretHex, isWaterBlock, isWaterBlockName,
-  isWaterloggedState, isWeaponItem, mapPipelineRefs, matchKnowledgeTriggers, matchResourceCategory,
-  matchResourceCategoryLabel, mergeEffects, normalizeBlockName, normalizeError, normalizePipelineExpect,
-  normalizePipelineInvocation, normalizeRunScriptInvocation, resolveOreYBand, rotateLogIfNeeded,
+  PREFERRED_FUELS, PROTECTED_GEAR_ITEMS, RISKY_FOODS, SAFE_FOODS_RANKED, SCRIPT_CAPABILITIES, SEED_TO_CROP, SMELT_COMPATIBILITY,
+  SURVIVAL_KNOWLEDGE_CARDS, SURVIVAL_RULES_1201, TAMEABLE_ENTITY_NAMES, TIER_TO_PICKAXE, TWO_TALL_PLANTS, WEAPON_RANK,
+  buildRuntimeSurvivalPolicy, checkPipelineTail, classifyReceipt, compatibleFurnacesFor, ensureSharedSecret, formatItemZh,
+  fuelUnitsFor, getMcpTool, getPlaybookSpec, getSurvivalKnowledgeCard, isAirBlockName, isBrokenReplacementBlockName,
+  isFallingBlockName, isFireBlockName, isFluidBlockName, isFuelItem, isFurnaceItem, isHighValueDrop, isLavaBlockName,
+  isNonStackableItem, isOreYDeviated, isProtectedGearItem, isSafeFood, isToolItem, isTwoTallPlantName, isUnbreakableBlockName,
+  isValidPoint, isValidSecretHex, isWaterBlock, isWaterBlockName, isWaterloggedState, isWeaponItem, mapPipelineRefs,
+  matchKnowledgeTriggers, matchResourceCategory, matchResourceCategoryLabel, mergeEffects, normalizeBlockName, normalizeError,
+  normalizePipelineExpect, normalizePipelineInvocation, normalizeRunScriptInvocation, resolveOreYBand, rotateLogIfNeeded,
   searchSurvivalKnowledge, smeltCategoryFor, toCellKey, toRegionKey, validateCapabilityArgs, validatePlaybookParams,
 } from '../../dist/contracts/index.js';
+import * as bodyFoodCatalog from '../../dist/body/survival/food-catalog.js';
+import { TWO_TALL_PLACEABLES } from '../../dist/body/v5/use/shared.js';
 import { getCapability } from '../../dist/contracts/capabilities.js';
 import { assertItemRef, assertPrepSteps } from '../../dist/contracts/validators.js';
 import {
@@ -548,8 +550,15 @@ test('Item/survival catalogs, block classes, NLP, geometry, survival rules, and 
   assert.ok(ARMOR_SLOT_RANK.head.netherite_helmet > ARMOR_SLOT_RANK.head.diamond_helmet && ARMOR_SLOT_RANK.head.turtle_helmet > ARMOR_SLOT_RANK.head.leather_helmet);
   assert.ok(WEAPON_RANK.netherite_sword > WEAPON_RANK.diamond_sword && WEAPON_RANK.trident > WEAPON_RANK.diamond_axe);
 
-  for (const item of ['diamond_pickaxe', 'shield', 'water_bucket', 'red_bed', 'blue_shulker_box', 'splash_potion']) assert.equal(isNonStackableItem(item), true);
-  for (const item of ['cobblestone', 'diamond', 'bucket', 'ender_pearl', 'bread']) assert.equal(isNonStackableItem(item), false);
+  for (const item of ['diamond_pickaxe', 'shield', 'water_bucket', 'red_bed', 'blue_shulker_box', 'splash_potion', 'writable_book']) assert.equal(isNonStackableItem(item), true);
+  for (const item of ['cobblestone', 'diamond', 'bucket', 'ender_pearl', 'bread', 'written_book', 'compass', 'clock']) assert.equal(isNonStackableItem(item), false);
+  assert.equal(isProtectedGearItem('diamond_pickaxe') && PROTECTED_GEAR_ITEMS.has('compass'), true);
+  assert.equal(bodyFoodCatalog.ALWAYS_EDIBLE_FOODS, ALWAYS_EDIBLE_FOODS);
+  assert.equal(bodyFoodCatalog.RISKY_FOODS, RISKY_FOODS);
+  assert.ok(TWO_TALL_PLANTS.has('small_dripleaf') && isTwoTallPlantName('sunflower') && TWO_TALL_PLACEABLES.has('small_dripleaf') && TWO_TALL_PLACEABLES.has('armor_stand'));
+  assert.equal(isHostileEntity({ name: 'bogged' }, null), false);
+  assert.equal(isHostileEntity({ name: 'breeze' }, null), false);
+  assert.equal(TAMEABLE_ENTITY_NAMES.has('wolf') && TAMEABLE_ENTITY_NAMES.has('camel'), true);
   for (const item of ['iron_pickaxe', 'cooked_beef', 'raw_iron', 'oak_log', 'water_bucket']) assert.equal(isHighValueDrop(item), true);
   for (const item of ['dirt', 'cobblestone', 'gravel', 'rotten_flesh']) assert.equal(isHighValueDrop(item), false);
 

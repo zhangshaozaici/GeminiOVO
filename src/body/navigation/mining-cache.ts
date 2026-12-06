@@ -5,9 +5,10 @@ import {
   isWaterBlockName,
   isWaterloggedState,
 } from '../../contracts/index.js';
+import type { TerrainViewLike, Vec3Like } from './types.js';
 
 const MAX_CACHE_ENTRIES = 1024;
-const ADJACENT_FIVE = Object.freeze([
+const ADJACENT_FIVE: readonly (readonly [number, number, number])[] = Object.freeze([
   [0, 1, 0],
   [1, 0, 0],
   [-1, 0, 0],
@@ -15,11 +16,20 @@ const ADJACENT_FIVE = Object.freeze([
   [0, 0, -1],
 ]);
 
+export interface AdjacentDigSafetyResult {
+  ok: boolean;
+  reason?: string;
+}
+
 /**
  * O(1) Baritone-style 5-neighbor fluid/lava/falling-block safety check for A* expansion.
  * Avoids running 36-ray quoteDig geometry checks on every candidate node during search.
  */
-export function checkAdjacentDigSafety(terrain: any, pos: any, { allowWater = false, allowFalling = false } = {}) {
+export function checkAdjacentDigSafety(
+  terrain: Pick<TerrainViewLike, 'at'> | null | undefined,
+  pos: Vec3Like | null | undefined,
+  { allowWater = false, allowFalling = false }: { allowWater?: boolean; allowFalling?: boolean } = {},
+): AdjacentDigSafetyResult {
   if (!terrain || !pos) return { ok: false, reason: 'unloaded' };
   const x = Math.floor(pos.x);
   const y = Math.floor(pos.y);
@@ -55,31 +65,31 @@ export function checkAdjacentDigSafety(terrain: any, pos: any, { allowWater = fa
 /**
  * Azalea-style per-stateId & toolBucket mining cost cache.
  */
-export class MiningCache {
-  #entries = new Map();
-  #maxEntries;
+export class MiningCache<T = unknown> {
+  #entries = new Map<string, T>();
+  #maxEntries: number;
   hits = 0;
   misses = 0;
 
-  constructor({ maxEntries = MAX_CACHE_ENTRIES } = {}) {
+  constructor({ maxEntries = MAX_CACHE_ENTRIES }: { maxEntries?: number } = {}) {
     this.#maxEntries = Math.max(64, maxEntries);
   }
 
-  clear() {
+  clear(): void {
     this.#entries.clear();
     this.hits = 0;
     this.misses = 0;
   }
 
-  get size() {
+  get size(): number {
     return this.#entries.size;
   }
 
-  getOrCompute(stateId: any, toolBucket: any, computeFn: any) {
+  getOrCompute<R extends T = T>(stateId: number | string | null | undefined, toolBucket: string | number | null | undefined, computeFn: () => R): R {
     const k = `${stateId ?? 'none'}|${toolBucket ?? ''}`;
     if (this.#entries.has(k)) {
       this.hits++;
-      return this.#entries.get(k);
+      return this.#entries.get(k) as R;
     }
     this.misses++;
     const val = computeFn();

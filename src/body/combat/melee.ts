@@ -1,8 +1,74 @@
-import { canSweepSafely, isHostileEntity, isNonCombatEntity, isPlayerEntity, isProtectedFriendlyEntity } from '../../policy/entity-policy.js';
+import {
+  canSweepSafely,
+  isHostileEntity,
+  isNonCombatEntity,
+  isPlayerEntity,
+  isProtectedFriendlyEntity,
+  type SweepSafetyInput,
+} from '../../policy/entity-policy.js';
 import { itemDamageUsed } from '../world-query/tool-snapshot.js';
 import { dist3d, entityPos, normalizeList } from './targeting.js';
+import type {
+  CombatEntityLike,
+  CombatItemLike,
+  EntitiesByNameLike,
+  EntityCollectionLike,
+  MeleeWeaponChoice,
+} from './types.js';
 
-function isProtectedBystander(entity: any) {
+export interface CheckMeleeSweepInput extends SweepSafetyInput {
+  attacker?: CombatEntityLike | null;
+  target?: CombatEntityLike | null;
+  entities?: EntityCollectionLike;
+  entitiesByName?: EntitiesByNameLike;
+}
+
+export interface ChooseMeleeWeaponOptions {
+  avoidSweep?: boolean;
+  held?: CombatItemLike | null;
+  targetName?: string | null;
+}
+
+export interface AttackRechargeTrackerOptions {
+  clock?: () => number;
+  lastSwingAt?: number | null;
+  lastEquipAt?: number | null;
+}
+
+export interface ObserveHeldWeaponInput {
+  slot?: number | null;
+  slotRev?: number | null;
+  weaponName?: string | null;
+  itemKey?: string | null;
+  now?: number;
+}
+
+export interface ResolveKnockbackSettleOptions {
+  confirmed?: boolean;
+  cooldownMs?: number;
+  isCreeper?: boolean;
+  knockbackWaitMs?: number | null;
+}
+
+interface WeaponClassification {
+  kind: 'sword' | 'axe' | 'trident' | 'tool';
+  isWeapon: boolean;
+  baseDamage: number;
+  periodS: number;
+}
+
+interface WeaponCandidate {
+  item: CombatItemLike;
+  name: string;
+  slot: number | null;
+  kind: 'sword' | 'axe' | 'trident' | 'tool';
+  isWeapon: boolean;
+  score: number;
+  isHeld: boolean;
+  isHotbar: boolean;
+}
+
+function isProtectedBystander(entity: CombatEntityLike): boolean {
   return isProtectedFriendlyEntity(entity, { includeNeutralPack: true });
 }
 
@@ -45,13 +111,19 @@ export const WEAPON_COOLDOWN_TICKS = Object.freeze({
   default: 5,
 });
 
+const WEAPON_COOLDOWN_TABLE: Readonly<Record<string, number>> = WEAPON_COOLDOWN_TICKS;
+
 /**
  * Resolves conservative attack cooldown in milliseconds for a weapon and optional attack-speed attribute.
  */
-export function resolveAttackCooldownMs(weaponName: any, attackSpeedAttr?: any, minMs = 250) {
+export function resolveAttackCooldownMs(
+  weaponName: string | null | undefined,
+  attackSpeedAttr?: number | null,
+  minMs = 250,
+): number {
   const baseTicks =
-    typeof weaponName === 'string' && Object.hasOwn(WEAPON_COOLDOWN_TICKS, weaponName)
-      ? (WEAPON_COOLDOWN_TICKS as Record<string, number>)[weaponName]
+    typeof weaponName === 'string' && Object.hasOwn(WEAPON_COOLDOWN_TABLE, weaponName)
+      ? WEAPON_COOLDOWN_TABLE[weaponName]
       : WEAPON_COOLDOWN_TICKS.default;
   const attrTicks =
     typeof attackSpeedAttr === 'number' && Number.isFinite(attackSpeedAttr) && attackSpeedAttr > 0
@@ -61,7 +133,7 @@ export function resolveAttackCooldownMs(weaponName: any, attackSpeedAttr?: any, 
   return Math.max(minMs, ticks * 50);
 }
 
-function sameEntity(a: any, b: any) {
+function sameEntity(a: CombatEntityLike | null | undefined, b: CombatEntityLike | null | undefined): boolean {
   return a === b || (a?.id != null && a.id === b?.id) || (a?.uuid != null && a.uuid === b?.uuid);
 }
 
@@ -70,11 +142,11 @@ function sameEntity(a: any, b: any) {
  * and protects villagers/golems/tamed pets, while allowing swings when hostile mobs or wild mobs
  * stand nearby.
  */
-export function checkMeleeSweep(args: any) {
+export function checkMeleeSweep(args: CheckMeleeSweepInput = {}) {
   const players = canSweepSafely(args);
   const { attacker, attackerId, attackerPos, target, entitiesByName } = args;
   const p = args.targetPos ?? entityPos(target);
-  const bystanderIds = [];
+  const bystanderIds: Array<number | string | undefined> = [];
   for (const e of normalizeList(args.entities)) {
     if (
       !p ||
@@ -147,18 +219,18 @@ const TOOL_DAMAGE: Readonly<Record<string, number>> = Object.freeze({
 
 const SWORD_PERIOD_S = 0.625;
 
-function classifyMeleeWeapon(cleanName: any) {
+function classifyMeleeWeapon(cleanName: string): WeaponClassification | null {
   if (Object.hasOwn(SWORD_DAMAGE, cleanName)) {
     return { kind: 'sword', isWeapon: true, baseDamage: SWORD_DAMAGE[cleanName], periodS: SWORD_PERIOD_S };
   }
   if (Object.hasOwn(AXE_DAMAGE, cleanName)) {
-    return { kind: 'axe', isWeapon: true, baseDamage: AXE_DAMAGE[cleanName], periodS: (WEAPON_COOLDOWN_TICKS as Record<string, number>)[cleanName] * 0.05 };
+    return { kind: 'axe', isWeapon: true, baseDamage: AXE_DAMAGE[cleanName], periodS: WEAPON_COOLDOWN_TABLE[cleanName] * 0.05 };
   }
   if (cleanName === 'trident') {
     return { kind: 'trident', isWeapon: true, baseDamage: 9, periodS: WEAPON_COOLDOWN_TICKS.trident * 0.05 };
   }
   if (Object.hasOwn(TOOL_DAMAGE, cleanName)) {
-    return { kind: 'tool', isWeapon: false, baseDamage: TOOL_DAMAGE[cleanName], periodS: (WEAPON_COOLDOWN_TICKS as Record<string, number>)[cleanName] * 0.05 };
+    return { kind: 'tool', isWeapon: false, baseDamage: TOOL_DAMAGE[cleanName], periodS: WEAPON_COOLDOWN_TABLE[cleanName] * 0.05 };
   }
   return null;
 }
@@ -166,7 +238,7 @@ function classifyMeleeWeapon(cleanName: any) {
 const UNDEAD_MOBS = new Set(['zombie', 'zombie_villager', 'husk', 'drowned', 'skeleton', 'stray', 'wither_skeleton', 'zombified_piglin', 'zoglin', 'phantom', 'wither', 'skeleton_horse', 'zombie_horse']);
 const ARTHROPOD_MOBS = new Set(['spider', 'cave_spider', 'silverfish', 'endermite', 'bee']);
 
-function meleeEnchantDamageBonus(item: any, targetName: any = null) {
+function meleeEnchantDamageBonus(item: CombatItemLike | null | undefined, targetName: string | null = null): number {
   if (!Array.isArray(item?.enchants)) return 0;
   let bonus = 0;
   const cleanTarget = typeof targetName === 'string' ? targetName.replace(/^minecraft:/, '') : '';
@@ -183,7 +255,7 @@ function meleeEnchantDamageBonus(item: any, targetName: any = null) {
   return bonus;
 }
 
-function isBetterWeaponCandidate(cand: any, best: any) {
+function isBetterWeaponCandidate(cand: WeaponCandidate, best: WeaponCandidate | null): boolean {
   if (!best) return true;
   if (cand.isWeapon !== best.isWeapon) return cand.isWeapon;
   if (Math.abs(cand.score - best.score) > 1e-9) return cand.score > best.score;
@@ -198,16 +270,19 @@ function isBetterWeaponCandidate(cand: any, best: any) {
  * Selects the best melee weapon from inventory items.
  * When `avoidSweep` is true, excludes `*_sword` so melee attacks never trigger sweep damage onto nearby players or protected bystanders.
  */
-export function chooseMeleeWeapon(items: any[] = [], { avoidSweep = false, held = null, targetName = null }: Record<string, any> = {}) {
+export function chooseMeleeWeapon(
+  items: readonly (CombatItemLike | null | undefined)[] = [],
+  { avoidSweep = false, held = null, targetName = null }: ChooseMeleeWeaponOptions = {},
+): MeleeWeaponChoice | null {
   if (!Array.isArray(items) || items.length === 0) return null;
-  let best = null;
+  let best: WeaponCandidate | null = null;
   for (const item of items) {
     if (!item || typeof item.name !== 'string' || !item.name.length) continue;
     const count = item.count ?? 1;
     if (!Number.isFinite(count) || count <= 0) continue;
     const maxDurability = item.maxDurability;
-    if (Number.isFinite(maxDurability)) {
-      const used = Number.isFinite(item.damage) ? Math.max(0, item.damage) : itemDamageUsed(item);
+    if (typeof maxDurability === 'number' && Number.isFinite(maxDurability)) {
+      const used = typeof item.damage === 'number' && Number.isFinite(item.damage) ? Math.max(0, item.damage) : itemDamageUsed(item);
       if (maxDurability - used <= 0) continue;
     }
 
@@ -219,11 +294,11 @@ export function chooseMeleeWeapon(items: any[] = [], { avoidSweep = false, held 
     const damage = spec.baseDamage + meleeEnchantDamageBonus(item, targetName);
     if (damage <= 1) continue;
     const score = damage / spec.periodS;
-    const slot = Number.isInteger(item.slot) ? item.slot : null;
+    const slot = typeof item.slot === 'number' && Number.isInteger(item.slot) ? item.slot : null;
     const isHeld = item === held || (slot !== null && held?.slot != null && slot === held.slot);
     const isHotbar = slot !== null && slot >= 36 && slot <= 44;
 
-    const cand = {
+    const cand: WeaponCandidate = {
       item,
       name: item.name,
       slot,
@@ -258,16 +333,16 @@ export class AttackRechargeTracker {
   clock: () => number;
   lastSwingAt: number | null;
   lastEquipAt: number | null;
-  lastSlot: any;
-  lastSlotRev: any;
-  lastWeaponName: any;
-  lastItemKey: any;
+  lastSlot: number | null;
+  lastSlotRev: number | null;
+  lastWeaponName: string | null;
+  lastItemKey: string | null;
   _initialized: boolean;
 
-  constructor({ clock = Date.now, lastSwingAt = null, lastEquipAt = null }: Record<string, any> = {}) {
+  constructor({ clock = Date.now, lastSwingAt = null, lastEquipAt = null }: AttackRechargeTrackerOptions = {}) {
     this.clock = clock;
-    this.lastSwingAt = Number.isFinite(lastSwingAt) ? lastSwingAt : null;
-    this.lastEquipAt = Number.isFinite(lastEquipAt) ? lastEquipAt : null;
+    this.lastSwingAt = typeof lastSwingAt === 'number' && Number.isFinite(lastSwingAt) ? lastSwingAt : null;
+    this.lastEquipAt = typeof lastEquipAt === 'number' && Number.isFinite(lastEquipAt) ? lastEquipAt : null;
     this.lastSlot = null;
     this.lastSlotRev = null;
     this.lastWeaponName = null;
@@ -275,7 +350,7 @@ export class AttackRechargeTracker {
     this._initialized = false;
   }
 
-  observeHeld({ slot = null, slotRev = null, weaponName = null, itemKey = null, now = this.clock() }: Record<string, any> = {}) {
+  observeHeld({ slot = null, slotRev = null, weaponName = null, itemKey = null, now = this.clock() }: ObserveHeldWeaponInput = {}): boolean {
     if (!this._initialized) {
       this._initialized = true;
       this.lastSlot = slot;
@@ -302,7 +377,7 @@ export class AttackRechargeTracker {
     return false;
   }
 
-  recordEquip({ slot = null, slotRev = null, weaponName = null, itemKey = null, now = this.clock() }: Record<string, any> = {}) {
+  recordEquip({ slot = null, slotRev = null, weaponName = null, itemKey = null, now = this.clock() }: ObserveHeldWeaponInput = {}): number {
     this._initialized = true;
     this.lastSlot = slot;
     this.lastSlotRev = slotRev;
@@ -312,18 +387,18 @@ export class AttackRechargeTracker {
     return this.lastEquipAt;
   }
 
-  recordSwing(now = this.clock()) {
+  recordSwing(now = this.clock()): number {
     this.lastSwingAt = Number.isFinite(now) ? now : this.clock();
     return this.lastSwingAt;
   }
 
-  lastResetAt() {
+  lastResetAt(): number {
     const s = this.lastSwingAt ?? -Infinity;
     const e = this.lastEquipAt ?? -Infinity;
     return Math.max(s, e);
   }
 
-  remainingMs(weaponName: any, attackSpeedAttr = null, now = this.clock()) {
+  remainingMs(weaponName: string | null | undefined, attackSpeedAttr: number | null = null, now = this.clock()): number {
     const resetAt = this.lastResetAt();
     if (!Number.isFinite(resetAt) || resetAt === -Infinity) return 0;
     const cdMs = resolveAttackCooldownMs(weaponName, attackSpeedAttr);
@@ -331,7 +406,7 @@ export class AttackRechargeTracker {
     return Math.max(0, cdMs - elapsed);
   }
 
-  isReady(weaponName: any, attackSpeedAttr = null, now = this.clock()) {
+  isReady(weaponName: string | null | undefined, attackSpeedAttr: number | null = null, now = this.clock()): boolean {
     return this.remainingMs(weaponName, attackSpeedAttr, now) <= 0;
   }
 }
@@ -340,8 +415,13 @@ export class AttackRechargeTracker {
  * Resolves bounded post-swing knockback settle wait without blindly adding 180ms on top
  * of already-confirmed hits or full weapon cooldown waits.
  */
-export function resolveKnockbackSettleMs({ confirmed = false, cooldownMs = 250, isCreeper = false, knockbackWaitMs = null }: Record<string, any> = {}) {
-  if (Number.isFinite(knockbackWaitMs) && knockbackWaitMs >= 0) {
+export function resolveKnockbackSettleMs({
+  confirmed = false,
+  cooldownMs = 250,
+  isCreeper = false,
+  knockbackWaitMs = null,
+}: ResolveKnockbackSettleOptions = {}): number {
+  if (typeof knockbackWaitMs === 'number' && Number.isFinite(knockbackWaitMs) && knockbackWaitMs >= 0) {
     return Math.min(Math.max(0, cooldownMs), knockbackWaitMs);
   }
   if (confirmed) return 0;

@@ -16,48 +16,82 @@ import {
   type TraceLevel,
   type TraceRecordInput,
 } from '../contracts/index.js';
-import { DiagnosticLedger, classifyDiagnosticRow, readDiagnosticRows, renderDiagnosticRows } from '../runner/index.js';
+import { DiagnosticLedger, classifyDiagnosticRow, readDiagnosticRows, renderDiagnosticRows, type DiagnosticRow } from '../runner/index.js';
+import {
+  asNumber,
+  asRecord,
+  asString,
+  isRecord,
+  type ActionReceipt,
+  type ReconnectConfig,
+  type UnknownRecord,
+} from './types.js';
 
-export function isZeroTruncated(truncated: any): boolean {
+export interface PlanCheckpoint {
+  unresolvedDispatch: boolean;
+  dispatched: boolean;
+  reflexPaused: boolean;
+  effects: string;
+  spentEdits: Record<string, number>;
+}
+
+interface JsonSchemaProp {
+  type?: string;
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+  enum?: readonly unknown[];
+}
+
+interface JsonSchemaObject {
+  properties?: Record<string, JsonSchemaProp | undefined>;
+  required?: readonly string[];
+}
+
+export function isZeroTruncated(truncated: unknown): boolean {
   return Boolean(
-    truncated &&
-      typeof truncated === 'object' &&
-      !Array.isArray(truncated) &&
+    isRecord(truncated) &&
       Object.values(truncated).every((v) => v === 0)
   );
 }
 
-export const isEvidenceRecord = (value: any): value is Record<string, any> => value && typeof value === 'object' && !Array.isArray(value);
-export function hasExactEvidence(records: any[], evidence: any): boolean {
+export const isEvidenceRecord = (value: unknown): value is UnknownRecord => isRecord(value);
+export function hasExactEvidence(records: unknown[], evidence: unknown): boolean {
   if (!isEvidenceRecord(evidence)) return false;
   const fields=Object.entries(evidence);
   return fields.length>0 && records.some(record=>isEvidenceRecord(record) &&
     fields.every(([key,value])=>Object.hasOwn(record,key) && isDeepStrictEqual(record[key],value)));
 }
 
-export function projectCompactReceipt(receipt: any, explicitFlag?: boolean, records?: any[] | null) {
-  const out={...receipt};
+export function projectCompactReceipt(receipt: ActionReceipt, explicitFlag?: boolean, records?: unknown[] | null): ActionReceipt {
+  const out: ActionReceipt = { ...receipt };
   delete out.compactEligible;
   // Only legacy/injected runners or a pruned event still carry text alone.
   const legacy=records ? null : new DiagnosticLedger(LIMITS.STDERR_MAX_CHARS);
-  const diagnostics=[];
+  const diagnostics: DiagnosticRow[] = [];
   let hasHard=false, allSoft=true, hasDiagnostics=false;
-  for (const row of records ?? readDiagnosticRows(receipt)) {
+  const inputRows: DiagnosticRow[] = records ? records.filter((r): r is DiagnosticRow => isRecord(r) || typeof r === 'string') : readDiagnosticRows({
+    stderrRows: Array.isArray(receipt.stderrRows) ? receipt.stderrRows.filter((r): r is DiagnosticRow => isRecord(r) || typeof r === 'string') : undefined,
+    stderr: receipt.stderr,
+  });
+  for (const row of inputRows) {
     const classification=classifyDiagnosticRow(row);
     if (classification==='clean') continue;
     hasDiagnostics=true;
     hasHard ||= classification==='hard';
     allSoft &&= classification==='soft';
-    if (legacy) legacy.add(row,null,{classification});
+    if (legacy) legacy.add(isRecord(row) ? row : { text: String(row) }, null, { classification });
     else diagnostics.push(row);
   }
   if (legacy?.omitted) hasHard=true;
-  const ret=receipt.returned;
-  const returnedEvidence=[ret,ret?.first_blocker,ret?.firstBlocker,ret?.escalation,ret?.escalation?.first_blocker];
-  const visible=(legacy?.records() ?? diagnostics).filter(row=>!hasExactEvidence(returnedEvidence,row));
+  const ret = asRecord(receipt.returned);
+  const escalation = asRecord(ret?.escalation);
+  const returnedEvidence=[ret,ret?.first_blocker,ret?.firstBlocker,escalation,escalation?.first_blocker];
+  const visible: DiagnosticRow[] = (legacy?.records() ?? diagnostics).filter(row=>!hasExactEvidence(returnedEvidence,row));
   if (visible.length) out.stderr=renderDiagnosticRows(visible);
   else delete out.stderr;
-  const bp=receipt.body_progress;
+  const bp = asRecord(receipt.body_progress);
   if (bp?.first_blocker && (hasExactEvidence(returnedEvidence,bp.first_blocker) || hasExactEvidence(visible,bp.first_blocker))) {
     const {first_blocker,...rest}=bp;
     if (Object.keys(rest).length) out.body_progress=rest;
@@ -68,11 +102,13 @@ export function projectCompactReceipt(receipt: any, explicitFlag?: boolean, reco
   // real worker omissions; a preview could not restore omitted evidence anyway.
   const softOnly=hasDiagnostics && allSoft && !hasHard;
   const partial=receipt.effects===FX.PARTIAL && (softOnly || explicitFlag===true);
+  const bpUnconfirmed = bp?.unconfirmed;
+  const hasBpUnconfirmed = Array.isArray(bpUnconfirmed) && bpUnconfirmed.length > 0;
   if (receipt.state!==J.OK || receipt.error || receipt.unconfirmed || hasHard ||
       (receipt.truncated && !isZeroTruncated(receipt.truncated)) ||
       (explicitFlag===false && !softOnly) ||
       (receipt.effects!==FX.CONFIRMED && !partial) ||
-      (bp && (!partial || bp.unconfirmed?.length || bp.effects===FX.UNKNOWN || bp.first_blocker || bp.confirmedBlocks!==undefined))) {
+      (bp && (!partial || hasBpUnconfirmed || bp.effects===FX.UNKNOWN || bp.first_blocker || bp.confirmedBlocks!==undefined))) {
     return out;
   }
   if (!out.stdout) delete out.stdout;
@@ -80,126 +116,159 @@ export function projectCompactReceipt(receipt: any, explicitFlag?: boolean, reco
   return out;
 }
 
-export function compactBoundedArray(list: any, maxItems = 8) {
+export function compactBoundedArray<T>(list: T[], maxItems?: number): T[] | { count: number; sample: T[] };
+export function compactBoundedArray(list: unknown, maxItems?: number): unknown;
+export function compactBoundedArray(list: unknown, maxItems = 8): unknown {
   if (!Array.isArray(list) || list.length <= maxItems) return list;
   return { count: list.length, sample: list.slice(0, Math.min(4, maxItems)) };
 }
 
-export function buildCompactBodyProgress(detail: any, runnerProgress?: any) {
-  if (!detail && !runnerProgress) return null;
-  if (detail && typeof detail === 'object') {
-    const out = { ...detail };
+export function buildCompactBodyProgress(detail: unknown, runnerProgress?: unknown): UnknownRecord | null {
+  const detailObj = asRecord(detail);
+  const runnerObj = asRecord(runnerProgress);
+  if (!detailObj && !runnerObj) return null;
+  if (detailObj) {
+    const out: UnknownRecord = { ...detailObj };
     if (Array.isArray(out.unconfirmed) && out.unconfirmed.length > 8) {
       out.unconfirmed = compactBoundedArray(out.unconfirmed, 8);
     }
     if (Array.isArray(out.remaining) && out.remaining.length > 8) {
       out.remaining = compactBoundedArray(out.remaining, 8);
     }
-    if (runnerProgress) {
-      if (runnerProgress.confirmed && out.confirmedProgress === undefined && out.confirmed === undefined) {
-        out.confirmed = runnerProgress.confirmed;
+    if (runnerObj) {
+      if (runnerObj.confirmed && out.confirmedProgress === undefined && out.confirmed === undefined) {
+        out.confirmed = runnerObj.confirmed;
       }
-      if (runnerProgress.remaining !== undefined && out.remaining === undefined) {
-        out.remaining = runnerProgress.remaining;
+      if (runnerObj.remaining !== undefined && out.remaining === undefined) {
+        out.remaining = runnerObj.remaining;
       }
-      if (runnerProgress.first_blocker && out.first_blocker === undefined) {
-        out.first_blocker = runnerProgress.first_blocker;
+      if (runnerObj.first_blocker && out.first_blocker === undefined) {
+        out.first_blocker = runnerObj.first_blocker;
       }
-      if (runnerProgress.unconfirmed?.length && out.unconfirmed === undefined) {
-        out.unconfirmed = runnerProgress.unconfirmed;
+      if (Array.isArray(runnerObj.unconfirmed) && runnerObj.unconfirmed.length && out.unconfirmed === undefined) {
+        out.unconfirmed = runnerObj.unconfirmed;
       }
     }
     return out;
   }
-  if (!runnerProgress) return null;
-  if (!runnerProgress.first_blocker && !runnerProgress.unconfirmed?.length && runnerProgress.remaining === undefined) {
+  if (!runnerObj) return null;
+  const runnerUnconfirmed = Array.isArray(runnerObj.unconfirmed) ? runnerObj.unconfirmed : null;
+  const runnerUnconfirmedCount = asNumber(runnerObj.unconfirmed_count) ?? 0;
+  if (!runnerObj.first_blocker && !runnerUnconfirmed?.length && runnerObj.remaining === undefined) {
     return null;
   }
   return {
-    ...(runnerProgress.confirmed && { confirmed: runnerProgress.confirmed }),
-    ...(runnerProgress.remaining !== undefined && { remaining: runnerProgress.remaining }),
-    ...(runnerProgress.first_blocker && { first_blocker: runnerProgress.first_blocker }),
-    ...(runnerProgress.unconfirmed?.length && {
-      unconfirmed: runnerProgress.unconfirmed,
-      ...(runnerProgress.unconfirmed_count > runnerProgress.unconfirmed.length && {
-        unconfirmed_count: runnerProgress.unconfirmed_count,
-      }),
-    }),
+    ...(runnerObj.confirmed ? { confirmed: runnerObj.confirmed } : {}),
+    ...(runnerObj.remaining !== undefined ? { remaining: runnerObj.remaining } : {}),
+    ...(runnerObj.first_blocker ? { first_blocker: runnerObj.first_blocker } : {}),
+    ...(runnerUnconfirmed?.length ? {
+      unconfirmed: runnerUnconfirmed,
+      ...(runnerUnconfirmedCount > runnerUnconfirmed.length ? {
+        unconfirmed_count: runnerUnconfirmedCount,
+      } : {}),
+    } : {}),
   };
 }
 
-export function summarizeProgressMetrics(bodyProgress: any, runnerProgress?: any) {
-  const confirmedSrc = bodyProgress?.confirmed ?? bodyProgress?.confirmedProgress ?? runnerProgress?.confirmed ?? null;
+export function summarizeProgressMetrics(bodyProgress: unknown, runnerProgress?: unknown): {
+  confirmedUnits: number;
+  firstBlockerCode: string | null;
+  unconfirmedCount: number;
+} {
+  const bp = asRecord(bodyProgress);
+  const rp = asRecord(runnerProgress);
+  const confirmedSrc = bp?.confirmed ?? bp?.confirmedProgress ?? rp?.confirmed ?? null;
   let confirmedUnits = 0;
-  if (confirmedSrc && typeof confirmedSrc === 'object') {
-    for (const v of Object.values(confirmedSrc)) {
+  const confirmedObj = asRecord(confirmedSrc);
+  if (confirmedObj) {
+    for (const v of Object.values(confirmedObj)) {
       if (typeof v === 'number' && Number.isFinite(v) && v > 0) confirmedUnits += v;
     }
-  } else if (typeof bodyProgress?.confirmedBlocks === 'number' && Number.isFinite(bodyProgress.confirmedBlocks)) {
-    confirmedUnits += bodyProgress.confirmedBlocks;
+  } else if (typeof bp?.confirmedBlocks === 'number' && Number.isFinite(bp.confirmedBlocks)) {
+    confirmedUnits += bp.confirmedBlocks;
   }
-  const blocker = bodyProgress?.first_blocker ?? runnerProgress?.first_blocker ?? null;
-  const firstBlockerCode = blocker?.code ?? blocker?.reason ?? blocker?.status ?? null;
-  const unconfirmed = bodyProgress?.unconfirmed ?? runnerProgress?.unconfirmed ?? null;
-  const unconfirmedCount = runnerProgress?.unconfirmed_count ??
-    (Array.isArray(unconfirmed) ? unconfirmed.length : (unconfirmed && typeof unconfirmed.count === 'number' ? unconfirmed.count : (unconfirmed ? 1 : 0)));
+  const blocker = asRecord(bp?.first_blocker ?? rp?.first_blocker);
+  const firstBlockerCode = asString(blocker?.code) ?? asString(blocker?.reason) ?? asString(blocker?.status) ?? null;
+  const unconfirmed = bp?.unconfirmed ?? rp?.unconfirmed ?? null;
+  const unconfirmedObj = asRecord(unconfirmed);
+  const unconfirmedCount = asNumber(rp?.unconfirmed_count) ??
+    (Array.isArray(unconfirmed) ? unconfirmed.length : (typeof unconfirmedObj?.count === 'number' ? unconfirmedObj.count : (unconfirmed ? 1 : 0)));
   return { confirmedUnits, firstBlockerCode, unconfirmedCount };
 }
 
-export function classifyCapabilityOutcome(result: any) {
-  if (!result || typeof result !== 'object') return null;
-  const proof=planWriteProof(result);
-  const blocked = result.status === 'blocked' || result.reached === false;
-  const partial = proof.isPartial || result.partial === true;
-  const hasUnconfirmed = Array.isArray(result.unconfirmed)
-    ? result.unconfirmed.length > 0
-    : Boolean(result.unconfirmed);
-  const knownRejected = proof.isRejected || Boolean(!proof.isUnknown && result.confirmed === false &&
-    result.effects === FX.CONFIRMED && !hasUnconfirmed);
+export function classifyCapabilityOutcome(result: unknown): {
+  blocked: boolean;
+  partial: boolean;
+  unconfirmed: boolean;
+  knownRejected: boolean;
+} | null {
+  const res = asRecord(result);
+  if (!res) return null;
+  const proof=planWriteProof(res);
+  const blocked = res.status === 'blocked' || res.reached === false;
+  const partial = proof.isPartial || res.partial === true;
+  const hasUnconfirmed = Array.isArray(res.unconfirmed)
+    ? res.unconfirmed.length > 0
+    : Boolean(res.unconfirmed);
+  const knownRejected = proof.isRejected || Boolean(!proof.isUnknown && res.confirmed === false &&
+    res.effects === FX.CONFIRMED && !hasUnconfirmed);
   const unconfirmed =
     proof.isUnknown ||
-    (result.confirmed === false && result.effects == null && !proof.isNotSent && !knownRejected) ||
+    (res.confirmed === false && res.effects == null && !proof.isNotSent && !knownRejected) ||
     hasUnconfirmed;
   if (!blocked && !partial && !unconfirmed && !knownRejected) return null;
   return { blocked, partial, unconfirmed, knownRejected };
 }
 
-export const navigationPhases = (timing: any) => timing ? { search_ms: timing.searchMs, exec_ms: timing.execMs } : {};
+export const navigationPhases = (timing: unknown): Record<string, unknown> => {
+  const t = asRecord(timing);
+  return t ? { search_ms: t.searchMs, exec_ms: t.execMs } : {};
+};
 
-export function planWriteProof(receipt: any, code?: string | null) {
-  const dispatch=receipt?.dispatch ?? (receipt?.status==='unconfirmed' ? 'sent' : undefined);
-  return classifyReceipt({ ...receipt,dispatch,...(code==='WRITE_FENCE' && { reason:'write_fence' }) });
+export function planWriteProof(receipt: unknown, code?: string | null) {
+  const r = asRecord(receipt);
+  const dispatch = asString(r?.dispatch) ?? (r?.status==='unconfirmed' ? 'sent' : undefined);
+  return classifyReceipt({ ...(r ?? {}), dispatch, ...(code==='WRITE_FENCE' ? { reason:'write_fence' } : {}) });
 }
 
-export function recordPlanWrite(checkpoint: any, receipt: any, bodyCalled: boolean, code?: string | null, mutationRecord?: any) {
-  const proof=planWriteProof(receipt,code);
-  const mayHaveDispatched=bodyCalled && receipt?.wholeCallNotSent!==true;
+export function recordPlanWrite(
+  checkpoint: PlanCheckpoint,
+  receipt: unknown,
+  bodyCalled: boolean,
+  code?: string | null,
+  mutationRecord?: { hasConfirmedMutation?: () => boolean } | null,
+): void {
+  const r = asRecord(receipt);
+  const proof=planWriteProof(r,code);
+  const mayHaveDispatched=bodyCalled && r?.wholeCallNotSent!==true;
   checkpoint.unresolvedDispatch ||= proof.isUnknown || code===E.UNCONFIRMED_EFFECT && bodyCalled;
-  checkpoint.dispatched ||= bodyCalled && (proof.isUnknown || mutationRecord?.hasConfirmedMutation()) ||
+  checkpoint.dispatched ||= bodyCalled && (proof.isUnknown || Boolean(mutationRecord?.hasConfirmedMutation?.())) ||
     mayHaveDispatched && (proof.isPartial || !proof.isNotSent);
   checkpoint.reflexPaused=proof.isReflexPause;
-  checkpoint.effects=mergeEffects(checkpoint.effects,receipt?.effects);
+  checkpoint.effects=mergeEffects(checkpoint.effects, asString(r?.effects));
   if (!proof.canContinue) return;
+  const edits = asRecord(r?.edits);
   for (const key of ['broken','placed','opened']) {
-    const count=receipt?.edits?.[key] ?? receipt?.[key];
-    if (count===true || Number.isFinite(count) && count>0) {
-      checkpoint.spentEdits[key]+=Number(count);
+    const count = edits?.[key] ?? r?.[key];
+    if (count===true || (typeof count === 'number' && Number.isFinite(count) && count>0)) {
+      checkpoint.spentEdits[key] = (checkpoint.spentEdits[key] ?? 0) + Number(count);
       // The final action may be notSent after earlier edits in the same call.
       checkpoint.dispatched ||= mayHaveDispatched;
     }
   }
 }
 
-export function extractCapSubAction(cap: string, args: any): string | null {
-  const a = args && typeof args === 'object' ? args : {};
+export function extractCapSubAction(cap: string, args: unknown): string | null {
+  const a = asRecord(args) ?? {};
+  const want = asRecord(a.want);
   switch (cap) {
     case 'mc.use':
       if (a.via === 'entity') return 'entity';
-      if (a.via === 'held') return `held:${a.gesture ?? 'tap'}`;
+      if (a.via === 'held') return `held:${asString(a.gesture) ?? 'tap'}`;
       if (a.via === 'block') {
-        if (a.want?.window) return 'block:window';
-        if (a.want?.portalFrame || a.want?.ignite) return 'block:ignite';
-        if (a.want?.block) return 'block:place';
+        if (want?.window) return 'block:window';
+        if (want?.portalFrame || want?.ignite) return 'block:ignite';
+        if (want?.block) return 'block:place';
         return a.posture === 'sneak' ? 'block:sneak' : 'block:use';
       }
       return a.via ? String(a.via) : null;
@@ -211,7 +280,7 @@ export function extractCapSubAction(cap: string, args: any): string | null {
     }
     case 'mc.observe': return a.what ? String(a.what) : 'state';
     case 'mc.find': return a.kind ? String(a.kind) : null;
-    case 'mc.wait': return a.until ? `until:${a.until}` : 'delay';
+    case 'mc.wait': return a.until ? `until:${String(a.until)}` : 'delay';
     case 'mc.control': return a.action ? String(a.action) : null;
     case 'mc.look': return a.entityId != null ? 'entity' : (a.to ? 'to' : 'angles');
     case 'mc.drop': return a.toPlayer != null ? 'toPlayer' : (a.auto ? 'auto' : 'manual');
@@ -226,43 +295,47 @@ export function extractCapSubAction(cap: string, args: any): string | null {
   }
 }
 
-export function normalizeReconnectConfig(reconnect: any) {
+export function normalizeReconnectConfig(reconnect: unknown): ReconnectConfig | null {
   if (!reconnect) return null;
   if (reconnect === true) return { maxAttempts: 3, baseDelayMs: 500, maxDelayMs: 5000 };
-  if (typeof reconnect === 'object') {
-    const maxAttempts = Number.isSafeInteger(reconnect.maxAttempts) ? Math.max(0, reconnect.maxAttempts) : 3;
-    const baseDelayMs = Number.isFinite(reconnect.baseDelayMs) ? Math.max(0, reconnect.baseDelayMs) : 500;
-    const maxDelayMs = Number.isFinite(reconnect.maxDelayMs) ? Math.max(baseDelayMs, reconnect.maxDelayMs) : 5000;
+  const rec = asRecord(reconnect);
+  if (rec) {
+    const maxAttempts = typeof rec.maxAttempts === 'number' && Number.isSafeInteger(rec.maxAttempts) ? Math.max(0, rec.maxAttempts) : 3;
+    const baseDelayMs = typeof rec.baseDelayMs === 'number' && Number.isFinite(rec.baseDelayMs) ? Math.max(0, rec.baseDelayMs) : 500;
+    const maxDelayMs = typeof rec.maxDelayMs === 'number' && Number.isFinite(rec.maxDelayMs) ? Math.max(baseDelayMs, rec.maxDelayMs) : 5000;
     return maxAttempts > 0 ? { maxAttempts, baseDelayMs, maxDelayMs } : null;
   }
   return null;
 }
 
 export const capabilities=new Map(SCRIPT_CAPABILITIES.map(c=>[c.id,c]));
-export const bad = (message: string): never => { throw new ContractError(E.BAD_ARGUMENT, message); };
+export function bad(message: string): never {
+  throw new ContractError(E.BAD_ARGUMENT, message);
+}
 
-export function listPlaybookSummaries() {
-  return PLAYBOOK_CATALOG.map((spec: any) => ({
+export function listPlaybookSummaries(): Array<{ id: string; summary: string }> {
+  return PLAYBOOK_CATALOG.map((spec: { id: string; summary: string }) => ({
     id: spec.id,
     summary: spec.summary,
   }));
 }
 
-export function checkArgs(name: string, args: any) {
+export function checkArgs(name: string, rawArgs: unknown): UnknownRecord | null {
   const tool=getMcpTool(name);
   if (!tool) throw new ContractError(E.API_UNKNOWN,'Unknown tool: '+name);
-  const schema: any = tool.inputSchema;
-  if (!args || typeof args!=='object' || Array.isArray(args)) bad('Expected a tool argument object.');
+  const schema: JsonSchemaObject = tool.inputSchema;
+  const args = asRecord(rawArgs);
+  if (!args) bad('Expected a tool argument object.');
   if (name==='run_script') {
     const allowed=new Set(Object.keys(schema.properties??{}));
     if (typeof args.request_id!=='string' || args.request_id.length<1) {
       if (!Object.hasOwn(args,'request_id')) bad('Missing argument: request_id');
       bad('Invalid argument: request_id');
     }
-    for (const [k,v] of Object.entries(args) as [string, any][]) {
+    for (const [k,v] of Object.entries(args)) {
       if (!allowed.has(k)) bad('Invalid argument: '+k);
       if (k==='processed_after' || k==='state_rev') {
-        if (!Number.isSafeInteger(v) || v<0) bad('Invalid argument: '+k);
+        if (typeof v !== 'number' || !Number.isSafeInteger(v) || v<0) bad('Invalid argument: '+k);
       } else if (k==='full_state') {
         if (typeof v!=='boolean') bad('Invalid argument: '+k);
       } else if (k==='intent') {
@@ -281,20 +354,21 @@ export function checkArgs(name: string, args: any) {
     }
     return Object.hasOwn(args,'pipeline') ? normalizePipelineInvocation(args) : normalizeRunScriptInvocation(args);
   }
+  const props = schema.properties ?? {};
   for (const k of schema.required??[]) if (!Object.hasOwn(args,k)) bad('Missing argument: '+k);
-  for (const [k,v] of Object.entries(args) as [string, any][]) {
-    const s=Object.hasOwn(schema.properties,k) && schema.properties[k];
+  for (const [k,v] of Object.entries(args)) {
+    const s = Object.hasOwn(props, k) ? props[k] : undefined;
     if (!s) bad('Invalid argument: '+k);
     if (typeof s.type==='string') {
-      if (s.type==='integer') { if (!Number.isSafeInteger(v)) bad('Invalid argument: '+k); }
-      else if (s.type==='object') { if (!v || typeof v!=='object' || Array.isArray(v)) bad('Invalid argument: '+k); }
+      if (s.type==='integer') { if (typeof v !== 'number' || !Number.isSafeInteger(v)) bad('Invalid argument: '+k); }
+      else if (s.type==='object') { if (!isRecord(v)) bad('Invalid argument: '+k); }
       else if (s.type==='array') { if (!Array.isArray(v)) bad('Invalid argument: '+k); }
       else if (typeof v!==s.type) bad('Invalid argument: '+k);
     }
-    if (s.minimum!==undefined && v<s.minimum) bad('Invalid argument: '+k);
-    if (s.maximum!==undefined && v>s.maximum) bad('Invalid argument: '+k);
-    if (s.minLength!==undefined && (v==null || v.length<s.minLength)) bad('Invalid argument: '+k);
-    if (s.maxLength!==undefined && (v==null || v.length>s.maxLength)) bad('Invalid argument: '+k);
+    if (s.minimum!==undefined && (typeof v !== 'number' || v<s.minimum)) bad('Invalid argument: '+k);
+    if (s.maximum!==undefined && (typeof v !== 'number' || v>s.maximum)) bad('Invalid argument: '+k);
+    if (s.minLength!==undefined && (typeof v !== 'string' || v.length<s.minLength)) bad('Invalid argument: '+k);
+    if (s.maxLength!==undefined && (typeof v !== 'string' || v.length>s.maxLength)) bad('Invalid argument: '+k);
     if (Array.isArray(s.enum) && !s.enum.includes(v)) bad('Invalid argument: '+k);
   }
   if (args.job_id!==undefined && args.plan_id!==undefined) bad('Specify job_id or plan_id, not both.');

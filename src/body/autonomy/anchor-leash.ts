@@ -1,12 +1,31 @@
 import { ERROR_CODES as E, ContractError } from '../../contracts/index.js';
 import { AUTONOMY_TIERS } from './stop-latch.js';
+import type {
+  AnchorEntry,
+  AnchorInput,
+  AnchorKind,
+  AnchorLeashHost,
+  AnchorMeta,
+  ArmReturnIntentOptions,
+  AutonomyObservation,
+  BlockedReturn,
+  ClearWorkStateOptions,
+  DamageEventLike,
+  LeashEntry,
+  LeashLike,
+  LeashScope,
+  Point3D,
+  Point3DLike,
+  PostThreatReturnProposal,
+  ReturnIntent,
+} from './types.js';
 
 export const ANCHOR_KINDS = Object.freeze({
-  WORK: 'work',
-  BASE: 'base',
+  WORK: 'work' as AnchorKind,
+  BASE: 'base' as AnchorKind,
 });
 
-export const DEFAULT_LEASH_RADII: Readonly<Record<string, number>> = Object.freeze({
+export const DEFAULT_LEASH_RADII: Readonly<Record<AnchorKind, number>> = Object.freeze({
   work: 12,
   base: 24,
 });
@@ -14,25 +33,37 @@ export const DEFAULT_LEASH_RADII: Readonly<Record<string, number>> = Object.free
 export const RETURN_STABLE_WINDOW_MS = 1500;
 export const RETURN_BLOCKED_COOLDOWN_MS = 3000;
 
-export function isValidPoint(pos: any) {
-  return Boolean(pos && typeof pos === 'object' && Number.isFinite(pos.x) && Number.isFinite(pos.y) && Number.isFinite(pos.z));
+export function isValidPoint(pos: unknown): pos is Point3D {
+  return (
+    typeof pos === 'object' &&
+    pos !== null &&
+    'x' in pos &&
+    'y' in pos &&
+    'z' in pos &&
+    typeof pos.x === 'number' &&
+    typeof pos.y === 'number' &&
+    typeof pos.z === 'number' &&
+    Number.isFinite(pos.x) &&
+    Number.isFinite(pos.y) &&
+    Number.isFinite(pos.z)
+  );
 }
 
-export function copyPoint(pos: any) {
+export function copyPoint(pos: Point3DLike): Point3D {
   return { x: Number(pos.x), y: Number(pos.y), z: Number(pos.z) };
 }
 
-export function pointDistance(a: any, b: any) {
+export function pointDistance(a: unknown, b: unknown): number {
   if (!isValidPoint(a) || !isValidPoint(b)) return Infinity;
   return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 }
 
-export function toCellKey(pos: any) {
+export function toCellKey(pos: unknown): string | null {
   if (!isValidPoint(pos)) return null;
   return `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
 }
 
-export function toRegionKey(pos: any) {
+export function toRegionKey(pos: unknown): string {
   if (!isValidPoint(pos)) return 'unknown';
   return `${Math.floor(pos.x / 4)},${Math.floor(pos.y / 4)},${Math.floor(pos.z / 4)}`;
 }
@@ -40,11 +71,12 @@ export function toRegionKey(pos: any) {
 /**
  * Checks whether a 3D position lies within an active leash radius (+ optional margin).
  */
-export function isWithinLeash(pos: any, leash: any, extraMargin = 0) {
+export function isWithinLeash(pos: unknown, leash: LeashLike | null | undefined, extraMargin = 0): boolean {
   if (!leash || !isValidPoint(leash.pos)) return true;
   if (!isValidPoint(pos)) return false;
   const margin = Number.isFinite(extraMargin) ? extraMargin : 0;
-  const limit = Math.max(0, (Number.isFinite(leash.radius) ? leash.radius : 0) + margin);
+  const radius = typeof leash.radius === 'number' && Number.isFinite(leash.radius) ? leash.radius : 0;
+  const limit = Math.max(0, radius + margin);
   return pointDistance(pos, leash.pos) <= limit;
 }
 
@@ -52,15 +84,15 @@ export function isWithinLeash(pos: any, leash: any, extraMargin = 0) {
  * Manages work/base anchors, leash validation, and post-threat safe return intent.
  */
 export class AnchorLeashManager {
-  declare _host: any;
-  declare _anchors: Record<string, any>;
-  declare _anchorMeta: Record<string, any>;
-  declare _returnIntent: any;
-  declare _blockedReturn: any;
+  declare _host: AnchorLeashHost;
+  declare _anchors: Record<AnchorKind, AnchorEntry | null>;
+  declare _anchorMeta: Record<AnchorKind, AnchorMeta | null>;
+  declare _returnIntent: ReturnIntent | null;
+  declare _blockedReturn: BlockedReturn | null;
   declare _lastThreatAt: number | null;
   declare _lastDrowningVitalAt: number | null;
 
-  constructor(host: any) {
+  constructor(host: AnchorLeashHost) {
     this._host = host;
     this._anchors = { work: null, base: null };
     this._anchorMeta = { work: null, base: null };
@@ -70,13 +102,13 @@ export class AnchorLeashManager {
     this._lastDrowningVitalAt = null;
   }
 
-  assertAnchorKind(kind: any) {
+  assertAnchorKind(kind: unknown): asserts kind is AnchorKind {
     if (kind !== ANCHOR_KINDS.WORK && kind !== ANCHOR_KINDS.BASE) {
-      throw new ContractError(E.BAD_ARGUMENT, `Unknown anchor kind "${kind}". Expected "work" or "base".`);
+      throw new ContractError(E.BAD_ARGUMENT, `Unknown anchor kind "${String(kind)}". Expected "work" or "base".`);
     }
   }
 
-  clearWorkState({ clearAnchor = true, clearBlocked = true }: Record<string, any> = {}) {
+  clearWorkState({ clearAnchor = true, clearBlocked = true }: ClearWorkStateOptions = {}): void {
     if (clearAnchor) {
       this._anchors.work = null;
       this._anchorMeta.work = null;
@@ -89,7 +121,7 @@ export class AnchorLeashManager {
     }
   }
 
-  setAnchor(kind: any, anchor: any) {
+  setAnchor(kind: AnchorKind | string, anchor: AnchorInput | null | undefined): AnchorEntry | null {
     this.assertAnchorKind(kind);
     if (anchor === null || anchor === undefined) {
       this.clearAnchor(kind);
@@ -119,7 +151,7 @@ export class AnchorLeashManager {
     if (dimension !== null && (typeof dimension !== 'string' || !dimension.trim())) {
       throw new ContractError(E.BAD_ARGUMENT, `Anchor "${kind}".dimension must be a non-empty string or null.`);
     }
-    const entry = {
+    const entry: AnchorEntry = {
       worldProfile: worldProfile ? worldProfile.trim() : null,
       dimension: dimension ? dimension.trim() : null,
       epoch: anchor.epoch !== undefined ? anchor.epoch : this._host.epoch,
@@ -137,7 +169,7 @@ export class AnchorLeashManager {
     return this.getAnchor(kind);
   }
 
-  getAnchor(kind: any) {
+  getAnchor(kind: AnchorKind | string): AnchorEntry | null {
     this.assertAnchorKind(kind);
     if (!this.isAnchorValid(kind)) {
       if (kind === ANCHOR_KINDS.WORK) {
@@ -150,7 +182,7 @@ export class AnchorLeashManager {
     return entry ? { ...entry, pos: copyPoint(entry.pos) } : null;
   }
 
-  clearAnchor(kind: any) {
+  clearAnchor(kind: AnchorKind | string): boolean {
     this.assertAnchorKind(kind);
     const existed = Boolean(this._anchors[kind]);
     this._anchors[kind] = null;
@@ -164,12 +196,15 @@ export class AnchorLeashManager {
     return existed;
   }
 
-  isAnchorValid(kind: any, {
-    profile = this._host.worldProfile,
-    dimension = this._host.dimension,
-    epoch = this._host.epoch,
-    stopGeneration = this._host.stopLatch.stopGeneration,
-  }: Record<string, any> = {}) {
+  isAnchorValid(
+    kind: AnchorKind,
+    {
+      profile = this._host.worldProfile,
+      dimension = this._host.dimension,
+      epoch = this._host.epoch,
+      stopGeneration = this._host.stopLatch.stopGeneration,
+    }: LeashScope = {},
+  ): boolean {
     const entry = this._anchors[kind];
     const meta = this._anchorMeta[kind];
     if (!entry) return false;
@@ -184,8 +219,8 @@ export class AnchorLeashManager {
     return true;
   }
 
-  resolveActiveLeash({ profile, dimension, epoch, stopGeneration }: Record<string, any> = {}) {
-    const scope = {
+  resolveActiveLeash({ profile, dimension, epoch, stopGeneration }: LeashScope = {}): LeashEntry | null {
+    const scope: LeashScope = {
       profile: profile !== undefined ? profile : this._host.worldProfile,
       dimension: dimension !== undefined ? dimension : this._host.dimension,
       epoch: epoch !== undefined ? epoch : this._host.epoch,
@@ -194,13 +229,13 @@ export class AnchorLeashManager {
     for (const kind of [ANCHOR_KINDS.WORK, ANCHOR_KINDS.BASE]) {
       if (this.isAnchorValid(kind, scope)) {
         const entry = this._anchors[kind];
-        return { kind, ...entry, pos: copyPoint(entry.pos) };
+        if (entry) return { kind, ...entry, pos: copyPoint(entry.pos) };
       }
     }
     return null;
   }
 
-  armReturnIntent(leash: any, { now, epoch, stopGeneration, profile, dimension }: Record<string, any> = {}) {
+  armReturnIntent(leash: LeashEntry | null | undefined, { now, epoch, stopGeneration, profile, dimension }: ArmReturnIntentOptions = {}): void {
     if (!leash || this._host.stopLatch.halted) return;
     this._returnIntent = {
       anchorKind: leash.kind,
@@ -218,7 +253,7 @@ export class AnchorLeashManager {
     };
   }
 
-  evaluatePostThreatReturn(obs: Record<string, any> = {}) {
+  evaluatePostThreatReturn(obs: AutonomyObservation = {}): PostThreatReturnProposal | null {
     this._host.syncExternalSignals(obs);
     if (this._host.stopLatch.halted || this._host.readinessState === 'recovering') {
       this._returnIntent = null;
@@ -232,7 +267,7 @@ export class AnchorLeashManager {
       return null;
     }
     const hp = obs?.hp ?? obs?.health ?? threatSample?.hp ?? threatSample?.health;
-    if (obs?.dead === true || (Number.isFinite(hp) && hp <= 0)) {
+    if (obs?.dead === true || (typeof hp === 'number' && Number.isFinite(hp) && hp <= 0)) {
       this._returnIntent = null;
       return null;
     }
@@ -263,9 +298,9 @@ export class AnchorLeashManager {
     const dw = obs?.damageWindow ?? threatSample?.damageWindow ?? null;
     const hasExplicitNonDrowning = Boolean(dw && Object.hasOwn(dw, 'lastNonDrowningDamageAt'));
     const recentDamageAt = hasExplicitNonDrowning
-      ? (dw.lastNonDrowningDamageAt ?? null)
+      ? (dw?.lastNonDrowningDamageAt ?? null)
       : (dw?.lastDamageAt ?? null);
-    const stableWindowMs = Number.isFinite(obs?.stableWindowMs) && obs.stableWindowMs >= 0
+    const stableWindowMs = typeof obs?.stableWindowMs === 'number' && Number.isFinite(obs.stableWindowMs) && obs.stableWindowMs >= 0
       ? obs.stableWindowMs
       : RETURN_STABLE_WINDOW_MS;
     const isDrowningVital = obs?.vital?.hazard === 'drowning';
@@ -274,26 +309,29 @@ export class AnchorLeashManager {
     }
     const dwEntries = Array.isArray(dw?.events) ? dw.events : (Array.isArray(dw?.entries) ? dw.entries : null);
     const recentEntries = !hasExplicitNonDrowning && dwEntries && Number.isFinite(now)
-      ? dwEntries.filter((e: any) => Number.isFinite(e?.at) && now >= e.at && now - e.at < stableWindowMs)
+      ? dwEntries.filter((e: DamageEventLike) => typeof e?.at === 'number' && Number.isFinite(e.at) && now >= e.at && now - e.at < stableWindowMs)
       : null;
     const allRecentEntriesDrowning = Boolean(
       recentEntries &&
       recentEntries.length > 0 &&
-      recentEntries.every((e: any) => e.cause === 'drowning')
+      recentEntries.every((e: DamageEventLike) => e.cause === 'drowning')
     );
     const suppressedLegacyDrowningDamage = Boolean(
       !hasExplicitNonDrowning &&
       (
         allRecentEntriesDrowning ||
-        (Number.isFinite(this._lastDrowningVitalAt) &&
+        (typeof this._lastDrowningVitalAt === 'number' &&
+          Number.isFinite(this._lastDrowningVitalAt) &&
+          typeof recentDamageAt === 'number' &&
           Number.isFinite(recentDamageAt) &&
-          recentDamageAt <= this._lastDrowningVitalAt! + 250 &&
+          recentDamageAt <= this._lastDrowningVitalAt + 250 &&
           (threats?.length ?? 0) === 0)
       )
     );
     const hasRecentDamage =
       !isDrowningVital &&
       !suppressedLegacyDrowningDamage &&
+      typeof recentDamageAt === 'number' &&
       Number.isFinite(recentDamageAt) &&
       Number.isFinite(now) &&
       now >= recentDamageAt &&
@@ -324,7 +362,7 @@ export class AnchorLeashManager {
       return null;
     }
 
-    const returnRange = Number.isFinite(obs?.returnRange) && obs.returnRange >= 0
+    const returnRange = typeof obs?.returnRange === 'number' && Number.isFinite(obs.returnRange) && obs.returnRange >= 0
       ? obs.returnRange
       : Math.min(4, Math.max(1, Math.floor(leash.radius * 0.25) || 1));
     const distToAnchor = pointDistance(pos, leash.pos);
@@ -363,9 +401,9 @@ export class AnchorLeashManager {
     }
     this._blockedReturn = null;
 
-    const explicitClearedAt = Number.isFinite(obs?.threatClearedAt)
+    const explicitClearedAt = typeof obs?.threatClearedAt === 'number' && Number.isFinite(obs.threatClearedAt)
       ? obs.threatClearedAt
-      : (Number.isFinite(obs?.lastThreatAt) ? obs.lastThreatAt : null);
+      : (typeof obs?.lastThreatAt === 'number' && Number.isFinite(obs.lastThreatAt) ? obs.lastThreatAt : null);
     const hasMatchingReturnIntent = Boolean(
       this._returnIntent &&
       this._returnIntent.anchorKind === leash.kind &&
@@ -375,7 +413,7 @@ export class AnchorLeashManager {
     const hasThreatHistory = Boolean(
       hasMatchingReturnIntent ||
       explicitClearedAt !== null ||
-      Number.isFinite(this._lastThreatAt) ||
+      (typeof this._lastThreatAt === 'number' && Number.isFinite(this._lastThreatAt)) ||
       obs?.hasThreatHistory === true
     );
     if (!hasThreatHistory) {
@@ -384,15 +422,17 @@ export class AnchorLeashManager {
     if (!hasMatchingReturnIntent) {
       this.armReturnIntent(leash, { now, epoch, stopGeneration, profile, dimension });
     }
-    if (this._returnIntent.threatClearedAt === null) {
-      this._returnIntent.threatClearedAt = explicitClearedAt ?? now;
+    const intent = this._returnIntent;
+    if (!intent) return null;
+    if (intent.threatClearedAt === null) {
+      intent.threatClearedAt = explicitClearedAt ?? now;
     }
-    const refClearedAt = explicitClearedAt ?? this._returnIntent.threatClearedAt;
-    if (Number.isFinite(now) && Number.isFinite(refClearedAt) && now - refClearedAt < stableWindowMs) {
+    const refClearedAt = explicitClearedAt ?? intent.threatClearedAt;
+    if (Number.isFinite(now) && typeof refClearedAt === 'number' && Number.isFinite(refClearedAt) && now - refClearedAt < stableWindowMs) {
       return null;
     }
 
-    this._returnIntent.inProgress = true;
+    intent.inProgress = true;
     return {
       kind: 'autonomy_proposal',
       ruleId: 'post_threat_return',

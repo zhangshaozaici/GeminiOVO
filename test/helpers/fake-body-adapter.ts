@@ -1,13 +1,13 @@
 import { EventEmitter } from 'node:events';
-import { assertLegalCombatTarget, isHostileEntity, isNonCombatEntity, isPlayerEntity } from '../../policy/index.js';
-import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, LIMITS, mergeEffects } from '../../contracts/index.js';
-import { BodyPort } from '../body-port-base.js';
-import { BLOCK_TAGS, CARDINAL_FACES, LAVA_BLOCKS, WATER_VOLUME_BLOCKS, faceCoversUnitSquare } from '../world-query/index.js';
-import { Goals, NavigationEngine, TerrainView, TripMemory, WorldGeometry, routeSpec } from '../navigation/index.js';
-import { cell, distance, offset, withinPickupBox } from '../navigation/terrain.js';
-import { selectCombatMode } from '../combat/encounter.js';
-import { resolveAttackCooldownMs } from '../combat/melee.js';
-import { CombatEvidenceTracker } from '../combat/evidence.js';
+import { assertLegalCombatTarget, isHostileEntity, isNonCombatEntity, isPlayerEntity } from '#dist/policy/index.js';
+import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, LIMITS, mergeEffects } from '#dist/contracts/index.js';
+import { BodyPort } from '#dist/body/body-port-base.js';
+import { BLOCK_TAGS, CARDINAL_FACES, LAVA_BLOCKS, WATER_VOLUME_BLOCKS, faceCoversUnitSquare } from '#dist/body/world-query/index.js';
+import { Goals, NavigationEngine, TerrainView, TripMemory, WorldGeometry, routeSpec } from '#dist/body/navigation/index.js';
+import { cell, distance, offset, withinPickupBox } from '#dist/body/navigation/terrain.js';
+import { selectCombatMode } from '#dist/body/combat/encounter.js';
+import { resolveAttackCooldownMs } from '#dist/body/combat/melee.js';
+import { CombatEvidenceTracker } from '#dist/body/combat/evidence.js';
 import {
   ARROW_ITEM_NAMES,
   ProjectileShotTracker,
@@ -15,9 +15,9 @@ import {
   hasMultishotEnchant,
   isCrossbowLoaded,
   solveBallisticAim,
-} from '../combat/projectile-763.js';
-import { ContainerMemory } from '../inventory/container-memory.js';
-import { diffSlotSnapshots, playerWindowSlot, PlayerSlots } from '../inventory/player-slots.js';
+} from '#dist/body/combat/projectile-763.js';
+import { ContainerMemory } from '#dist/body/inventory/container-memory.js';
+import { diffSlotSnapshots, playerWindowSlot, PlayerSlots } from '#dist/body/inventory/player-slots.js';
 import {
   itemVariantKey,
   normalizeSlots,
@@ -28,12 +28,12 @@ import {
   simulateCraft,
   STORAGE_SLOTS_END,
   STORAGE_SLOTS_START,
-} from '../inventory/capacity.js';
-import { occupiedByEntity } from '../placement-verifier.js';
-import { chooseMiningTool } from '../policies.js';
-import { snapshotActiveReflex } from '../autonomy-stack.js';
-import { isEyeSubmerged } from '../reflex/breath-plan.js';
-import { TacticalContext } from '../world/tactical-context.js';
+} from '#dist/body/inventory/capacity.js';
+import { occupiedByEntity } from '#dist/body/placement-verifier.js';
+import { chooseMiningTool } from '#dist/body/policies.js';
+import { snapshotActiveReflex } from '#dist/body/autonomy-stack.js';
+import { isEyeSubmerged } from '#dist/body/reflex/breath-plan.js';
+import { TacticalContext } from '#dist/body/world/tactical-context.js';
 
 const key = (p: any) => [p.x, p.y, p.z].map(Math.floor).join(',');
 const point = (p: any) => p && [p.x, p.y, p.z].every(Number.isFinite);
@@ -830,8 +830,9 @@ export class FakeBodyAdapter extends BodyPort {
     };
   }
 
-  preparePlacement(_packet: any, ctx: any) {
+  preparePlacement(_packet: any, ctx: any): (() => void) | undefined {
     ctx?.guard?.();
+    return undefined;
   }
 
   #placementCells(packet: any) {
@@ -974,7 +975,7 @@ export class FakeBodyAdapter extends BodyPort {
       ?? null;
   }
 
-  #findProjectileAmmo(weaponName: any, weaponItem = null) {
+  #findProjectileAmmo(weaponName: any, weaponItem: any = null) {
     if (weaponName === 'crossbow' && isCrossbowLoaded(weaponItem)) return { loadedCrossbow: true, ammoName: null };
     for (const arrowName of ARROW_ITEM_NAMES) {
       if (this.count(arrowName) > 0) return { loadedCrossbow: false, ammoName: arrowName };
@@ -1408,12 +1409,13 @@ export class FakeBodyAdapter extends BodyPort {
     }
 
     if (args.action === 'close') {
-      const wasOpen = Boolean(this.slotLedger.current);
-      if (wasOpen) {
-        if (this.slotLedger.current.window) this.slotLedger.close(this.slotLedger.current.window);
+      const openWin = this.slotLedger.current;
+      const wasOpen = Boolean(openWin);
+      if (openWin) {
+        if (openWin.window) this.slotLedger.close(openWin.window);
         else {
           this.slotLedger.inventoryStateStale = true;
-          this.slotLedger.closed = { ...this.slotLedger.current, generation: ++this.slotLedger.windowGeneration };
+          this.slotLedger.closed = { ...openWin, generation: ++this.slotLedger.windowGeneration };
           this.slotLedger.current = null;
         }
       }
@@ -1661,7 +1663,7 @@ export class FakeBodyAdapter extends BodyPort {
       for (let slot = STORAGE_SLOTS_START; slot <= OFFHAND_SLOT; slot++) {
         const item = slots[slot];
         if (!item || item.count <= 0) continue;
-        const itemId = item.type ?? data?.itemsByName?.[item.name]?.id ?? null;
+        const itemId = item.type ?? (item.name ? data?.itemsByName?.[item.name]?.id : null) ?? null;
         candidateItems.push({ ...item, slot, itemId });
       }
       const heldTool = this.heldItem

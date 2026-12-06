@@ -1,64 +1,154 @@
-import { BULK_JUNK_ITEMS, ContractError, ERROR_CODES as E } from '../../contracts/index.js';
+import {
+  BULK_JUNK_ITEMS,
+  ContractError,
+  ERROR_CODES as E,
+  KNOWN_SAFE_FOODS,
+  RISKY_FOODS,
+  isProtectedGearItem,
+  maxStackSizeFor,
+} from '../../contracts/index.js';
 import { cell, pickupGap, withinPickupBox } from '../navigation/terrain.js';
 import { groundCorridor } from '../navigation/corridor.js';
-import { RISKY_FOODS } from '../survival/food-catalog.js';
+import type { TerrainViewLike as NavTerrainViewLike } from '../navigation/types.js';
+import {
+  asRecord,
+  type EnchantEntryLike,
+  type MinecraftDataLike,
+  type SlotItemLike,
+  type TerrainViewLike,
+  type UnknownRecord,
+  type Vec3Like,
+} from '../protocol/types.js';
+
+export type RegistryDataInput = MinecraftDataLike | UnknownRecord | null | undefined;
+export type ItemVariantInput = SlotItemLike | UnknownRecord | string | null | undefined;
+
+export interface NormalizedSlotItem extends SlotItemLike {
+  slot: number;
+  name: string;
+  count: number;
+  maxStackSize: number;
+  nbt: unknown;
+  variantKey: string | null;
+}
+
+export interface NormalizedSlots {
+  storage: Map<number, NormalizedSlotItem>;
+  armor: Map<number, NormalizedSlotItem>;
+  offhand: NormalizedSlotItem | null;
+}
+
+export interface NormalizedItemSpec extends SlotItemLike {
+  name: string;
+  count: number;
+  maxStackSize: number;
+  variantKey: string | null;
+}
+
+export interface SimulateCraftOptions {
+  cost?: unknown;
+  item?: ItemVariantInput;
+  yield?: number;
+  count?: number;
+  returns?: unknown;
+}
+
+export type HeadingInput = number | { x?: number; z?: number; dx?: number; dz?: number } | null | undefined;
+
+export interface DiscardCorridorOptions {
+  avoidHeading?: HeadingInput;
+  workHeading?: HeadingInput;
+  requireStepAway?: boolean;
+}
+
+export interface RoomClearOptions {
+  ledger?: unknown;
+  terrain?: TerrainViewLike | UnknownRecord | null;
+  pos?: Vec3Like | null;
+  allowAutoDrop?: boolean;
+  keepItems?: string[];
+  data?: RegistryDataInput;
+  requireCorridor?: boolean;
+  requireStepAway?: boolean;
+  avoidHeading?: HeadingInput;
+  workHeading?: HeadingInput;
+}
+
+interface TerrainLikeWithSurface {
+  at: (pos: Vec3Like) => { loaded?: boolean; isHazard?: boolean; isAir?: boolean; isWater?: boolean; shapes?: unknown[] } | null | undefined;
+  surfaceAt?: (pos: Vec3Like) => number | null | undefined;
+  hasBodyClearance?: (pos: Vec3Like, surfaceY: number) => boolean;
+}
 
 export const STORAGE_SLOTS_START = 9;
 export const STORAGE_SLOTS_END = 44;
 export const OFFHAND_SLOT = 45;
 export const STORAGE_SLOT_COUNT = STORAGE_SLOTS_END - STORAGE_SLOTS_START + 1; // 36
 
-const STACK_1_ITEMS = new Set([
-  'turtle_helmet', 'elytra', 'shield', 'bow', 'crossbow', 'trident',
-  'fishing_rod', 'flint_and_steel', 'shears', 'carrot_on_a_stick',
-  'warped_fungus_on_a_stick', 'brush', 'spyglass', 'totem_of_undying',
-  'water_bucket', 'lava_bucket', 'milk_bucket', 'powder_snow_bucket',
-  'cod_bucket', 'salmon_bucket', 'tropical_fish_bucket', 'pufferfish_bucket',
-  'axolotl_bucket', 'tadpole_bucket', 'potion', 'splash_potion', 'lingering_potion',
-  'enchanted_book', 'mushroom_stew', 'rabbit_stew', 'beetroot_soup', 'suspicious_stew',
-  'cake', 'saddle', 'minecart', 'chest_minecart', 'furnace_minecart',
-  'tnt_minecart', 'hopper_minecart', 'command_block_minecart',
-  'goat_horn', 'bundle', 'compass', 'recovery_compass', 'clock',
-]);
+const CUSTOM_NAME_CONTROL_RE = /[\x00-\x1f\x7f]+/g;
+const MAX_CUSTOM_NAME_LENGTH = 64;
 
-const STACK_16_ITEMS = new Set([
-  'ender_pearl', 'snowball', 'egg', 'bucket', 'honey_bottle', 'armor_stand',
-  'writable_book', 'written_book',
-]);
+/**
+ * Strips ASCII control characters (`\x00-\x1f`, `\x7f`), trims whitespace, and caps length at 64 chars.
+ */
+export function sanitizeCustomName(raw: unknown): string | null {
+  if (raw == null) return null;
+  const cleaned = String(raw).replace(CUSTOM_NAME_CONTROL_RE, '').trim().slice(0, MAX_CUSTOM_NAME_LENGTH);
+  return cleaned.length > 0 ? cleaned : null;
+}
 
-const STACK_1_SUFFIXES = /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|bed|boat|chest_boat|raft|chest_raft|horse_armor|shulker_box)$/;
-const STACK_16_SUFFIXES = /_(?:sign|hanging_sign|banner)$/;
-
-function canonicalizeValue(value: any): any {
+function canonicalizeValue(value: unknown): unknown {
   if (value === null || value === undefined) return undefined;
   if (typeof value === 'bigint') return `${value}n`;
   if (typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map((v) => canonicalizeValue(v));
-  if (ArrayBuffer.isView(value)) return Array.from(value as any);
+  if (ArrayBuffer.isView(value)) {
+    if (
+      value instanceof Int8Array ||
+      value instanceof Uint8Array ||
+      value instanceof Uint8ClampedArray ||
+      value instanceof Int16Array ||
+      value instanceof Uint16Array ||
+      value instanceof Int32Array ||
+      value instanceof Uint32Array ||
+      value instanceof Float32Array ||
+      value instanceof Float64Array
+    ) {
+      return Array.from(value);
+    }
+    if (value instanceof BigInt64Array || value instanceof BigUint64Array) {
+      return Array.from(value, (v) => `${v}n`);
+    }
+    return Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  }
 
+  const obj = value as UnknownRecord;
   // Normalize prismarine-nbt compound wrapper when empty or structured.
-  if (value.type === 'compound' && value.value && typeof value.value === 'object') {
-    const inner = canonicalizeValue(value.value);
-    if (!inner || Object.keys(inner).length === 0) return undefined;
+  if (obj.type === 'compound' && obj.value && typeof obj.value === 'object') {
+    const inner = canonicalizeValue(obj.value);
+    if (!inner || (typeof inner === 'object' && Object.keys(inner as UnknownRecord).length === 0)) return undefined;
     return inner;
   }
 
-  const keys = Object.keys(value).sort();
-  const out: Record<string, any> = {};
+  const keys = Object.keys(obj).sort();
+  const out: UnknownRecord = {};
   for (const k of keys) {
-    const normalized = canonicalizeValue(value[k]);
+    const normalized = canonicalizeValue(obj[k]);
     if (normalized !== undefined) out[k] = normalized;
   }
   return Object.keys(out).length ? out : undefined;
 }
 
-function normalizeEnchants(enchants: any) {
+function normalizeEnchants(enchants: unknown): Array<{ name: string; lvl: number }> | undefined {
   if (!Array.isArray(enchants) || enchants.length === 0) return undefined;
   return enchants
-    .map((e) => ({
-      name: String(e?.name ?? e?.id ?? ''),
-      lvl: Number(e?.lvl ?? e?.level ?? 1),
-    }))
+    .map((e) => {
+      const rec = asRecord(e);
+      return {
+        name: String(rec?.name ?? rec?.id ?? ''),
+        lvl: Number(rec?.lvl ?? rec?.level ?? 1),
+      };
+    })
     .sort((a, b) => a.name.localeCompare(b.name) || a.lvl - b.lvl);
 }
 
@@ -66,82 +156,95 @@ function normalizeEnchants(enchants: any) {
  * Computes a deterministic variant key distinguishing NBT, enchantments,
  * durability/damage, potions, custom names, and non-zero metadata.
  */
-export function itemVariantKey(item: any) {
+export function itemVariantKey(item: ItemVariantInput): string | null {
   if (item == null) return null;
   if (typeof item === 'string') return item || null;
-  const name = typeof item.name === 'string' ? item.name : null;
+  const rec = asRecord(item);
+  if (!rec) return null;
+  const name = typeof rec.name === 'string' ? rec.name : null;
   if (!name) return null;
 
-  const variant: Record<string, any> = {};
-  const nbt = canonicalizeValue(item.nbt ?? item.nbtData);
+  const variant: UnknownRecord = {};
+  const nbt = canonicalizeValue(rec.nbt ?? rec.nbtData);
   if (nbt !== undefined) {
     variant.nbt = nbt;
   } else {
-    const enchants = normalizeEnchants(item.enchants);
+    const enchants = normalizeEnchants(rec.enchants);
     if (enchants !== undefined) variant.enchants = enchants;
 
-    if (Number.isFinite(item.durabilityUsed) && item.durabilityUsed > 0) {
-      variant.durabilityUsed = item.durabilityUsed;
-    } else if (Number.isFinite(item.damage) && item.damage > 0) {
-      variant.damage = item.damage;
-    } else if (Number.isFinite(item.durability)) {
-      variant.durability = item.durability;
+    if (typeof rec.durabilityUsed === 'number' && Number.isFinite(rec.durabilityUsed) && rec.durabilityUsed > 0) {
+      variant.durabilityUsed = rec.durabilityUsed;
+    } else if (typeof rec.damage === 'number' && Number.isFinite(rec.damage) && rec.damage > 0) {
+      variant.damage = rec.damage;
+    } else if (typeof rec.durability === 'number' && Number.isFinite(rec.durability)) {
+      variant.durability = rec.durability;
     }
 
-    if (item.customName != null && item.customName !== '') variant.customName = String(item.customName);
+    const cleanCustomName = sanitizeCustomName(rec.customName);
+    if (cleanCustomName != null) variant.customName = cleanCustomName;
   }
 
-  if (item.potion != null && item.potion !== '') variant.potion = String(item.potion);
-  if (item.variant != null && item.variant !== '') variant.variant = canonicalizeValue(item.variant);
-  if (Number.isInteger(item.metadata) && item.metadata !== 0) variant.metadata = item.metadata;
+  if (rec.potion != null && rec.potion !== '') variant.potion = String(rec.potion);
+  if (rec.variant != null && rec.variant !== '') variant.variant = canonicalizeValue(rec.variant);
+  if (typeof rec.metadata === 'number' && Number.isInteger(rec.metadata) && rec.metadata !== 0) variant.metadata = rec.metadata;
 
   if (Object.keys(variant).length === 0) return name;
   return `${name}#${JSON.stringify(canonicalizeValue(variant))}`;
 }
 
-export function resolveMaxStackSize(itemOrSpec: any, registryData: any = null) {
-  if (itemOrSpec && typeof itemOrSpec === 'object') {
-    const explicit = itemOrSpec.maxStackSize ?? itemOrSpec.stackSize;
-    if (Number.isInteger(explicit) && explicit > 0) return explicit;
+export function resolveMaxStackSize(itemOrSpec: ItemVariantInput, registryData: RegistryDataInput = null): number {
+  const specRec = asRecord(itemOrSpec);
+  if (specRec) {
+    const explicit = specRec.maxStackSize ?? specRec.stackSize;
+    if (typeof explicit === 'number' && Number.isInteger(explicit) && explicit > 0) return explicit;
   }
-  const name = typeof itemOrSpec === 'string' ? itemOrSpec : itemOrSpec?.name;
+  const name = typeof itemOrSpec === 'string' ? itemOrSpec : (typeof specRec?.name === 'string' ? specRec.name : null);
   if (!name) return 64;
 
-  const fromRegistry =
-    registryData?.itemsByName?.[name]?.stackSize ??
-    (typeof registryData?.getMaxStackSize === 'function' ? registryData.getMaxStackSize(name) : null);
-  if (Number.isInteger(fromRegistry) && fromRegistry > 0) return fromRegistry;
+  const reg = asRecord(registryData);
+  const itemsByName = asRecord(reg?.itemsByName);
+  const byNameEntry = asRecord(itemsByName?.[name]);
+  const getMaxStackSize = typeof reg?.getMaxStackSize === 'function'
+    ? (reg.getMaxStackSize as (itemName: string) => unknown)
+    : null;
+  const fromRegistry = byNameEntry?.stackSize ?? (getMaxStackSize ? getMaxStackSize(name) : null);
+  if (typeof fromRegistry === 'number' && Number.isInteger(fromRegistry) && fromRegistry > 0) return fromRegistry;
 
-  if (registryData?.items && !Array.isArray(registryData.items)) {
-    const direct = registryData.items[name]?.stackSize;
-    if (Number.isInteger(direct) && direct > 0) return direct;
+  if (reg?.items && !Array.isArray(reg.items) && typeof reg.items === 'object') {
+    const itemsMap = reg.items as UnknownRecord;
+    const direct = asRecord(itemsMap[name])?.stackSize;
+    if (typeof direct === 'number' && Number.isInteger(direct) && direct > 0) return direct;
   }
 
-  if (STACK_1_ITEMS.has(name) || STACK_1_SUFFIXES.test(name) || name === 'shulker_box') return 1;
-  if (STACK_16_ITEMS.has(name) || STACK_16_SUFFIXES.test(name)) return 16;
-  return 64;
+  return maxStackSizeFor(name);
 }
 
-function normalizeSlotItem(raw: any, slot: any, registryData: any) {
-  if (!raw || typeof raw !== 'object') return null;
-  const name = typeof raw.name === 'string' ? raw.name : null;
-  const count = Number(raw.count ?? 0);
+function normalizeSlotItem(raw: unknown, slot: number, registryData: RegistryDataInput): NormalizedSlotItem | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const name = typeof rec.name === 'string' ? rec.name : null;
+  const count = Number(rec.count ?? 0);
   if (!name || !Number.isFinite(count) || count <= 0) return null;
 
-  const item: Record<string, any> = {
+  const cleanCustomName = sanitizeCustomName(rec.customName);
+  const enchants = Array.isArray(rec.enchants) && rec.enchants.length
+    ? rec.enchants.map((e) => ({ ...(asRecord(e) ?? {}) }) as EnchantEntryLike)
+    : undefined;
+  const item: NormalizedSlotItem = {
     slot,
     name,
     count: Math.floor(count),
-    maxStackSize: resolveMaxStackSize(raw, registryData),
-    nbt: raw.nbt ?? raw.nbtData ?? null,
-    ...(Array.isArray(raw.enchants) && raw.enchants.length ? { enchants: raw.enchants.map((e: any) => ({ ...e })) } : {}),
-    ...(Number.isFinite(raw.durabilityUsed) ? { durabilityUsed: raw.durabilityUsed } : {}),
-    ...(Number.isFinite(raw.damage) ? { damage: raw.damage } : {}),
-    ...(Number.isFinite(raw.durability) ? { durability: raw.durability } : {}),
-    ...(raw.potion != null ? { potion: raw.potion } : {}),
-    ...(raw.customName != null ? { customName: raw.customName } : {}),
-    ...(raw.variant != null ? { variant: raw.variant } : {}),
-    ...(Number.isInteger(raw.metadata) && raw.metadata !== 0 ? { metadata: raw.metadata } : {}),
+    maxStackSize: resolveMaxStackSize(rec, registryData),
+    nbt: rec.nbt ?? rec.nbtData ?? null,
+    variantKey: null,
+    ...(enchants ? { enchants } : {}),
+    ...(typeof rec.durabilityUsed === 'number' && Number.isFinite(rec.durabilityUsed) ? { durabilityUsed: rec.durabilityUsed } : {}),
+    ...(typeof rec.damage === 'number' && Number.isFinite(rec.damage) ? { damage: rec.damage } : {}),
+    ...(typeof rec.durability === 'number' && Number.isFinite(rec.durability) ? { durability: rec.durability } : {}),
+    ...(rec.potion != null ? { potion: rec.potion } : {}),
+    ...(cleanCustomName != null ? { customName: cleanCustomName } : {}),
+    ...(rec.variant != null ? { variant: rec.variant as string } : {}),
+    ...(typeof rec.metadata === 'number' && Number.isInteger(rec.metadata) && rec.metadata !== 0 ? { metadata: rec.metadata } : {}),
   };
   item.variantKey = itemVariantKey(item);
   return item;
@@ -151,12 +254,12 @@ function normalizeSlotItem(raw: any, slot: any, registryData: any) {
  * Normalizes PlayerSlots, Map, Array, or plain slot dictionaries into
  * isolated { storage: Map<9..44, item>, armor: Map<5..8, item>, offhand: item|null }.
  */
-export function normalizeSlots(slots: any, registryData = null) {
-  const storage = new Map();
-  const armor = new Map();
-  let offhand = null;
+export function normalizeSlots(slots: unknown, registryData: RegistryDataInput = null): NormalizedSlots {
+  const storage = new Map<number, NormalizedSlotItem>();
+  const armor = new Map<number, NormalizedSlotItem>();
+  let offhand: NormalizedSlotItem | null = null;
 
-  const put = (slotNum: any, raw: any) => {
+  const put = (slotNum: number, raw: unknown) => {
     if (!Number.isInteger(slotNum) || slotNum < 5 || slotNum > 45) return;
     const item = normalizeSlotItem(raw, slotNum, registryData);
     if (!item) return;
@@ -180,66 +283,79 @@ export function normalizeSlots(slots: any, registryData = null) {
     for (let i = 0; i < slots.length; i++) {
       const entry = slots[i];
       if (!entry) continue;
-      const slotNum = Number.isInteger(entry.slot) ? entry.slot : i;
+      const entryRec = asRecord(entry);
+      const slotNum = typeof entryRec?.slot === 'number' && Number.isInteger(entryRec.slot) ? entryRec.slot : i;
       put(slotNum, entry);
     }
     return { storage, armor, offhand };
   }
 
-  if (slots.slots instanceof Map || slots.armorSlots instanceof Map) {
-    if (slots.armorSlots instanceof Map) {
-      for (const [k, v] of slots.armorSlots.entries()) put(Number(k), v);
+  const obj = asRecord(slots);
+  if (!obj) return { storage, armor, offhand };
+
+  if (obj.slots instanceof Map || obj.armorSlots instanceof Map) {
+    if (obj.armorSlots instanceof Map) {
+      for (const [k, v] of obj.armorSlots.entries()) put(Number(k), v);
     }
-    if (slots.slots instanceof Map) {
-      for (const [k, v] of slots.slots.entries()) put(Number(k), v);
+    if (obj.slots instanceof Map) {
+      for (const [k, v] of obj.slots.entries()) put(Number(k), v);
     }
     return { storage, armor, offhand };
   }
 
-  if (slots.storage instanceof Map) {
-    for (const [k, v] of slots.storage.entries()) put(Number(k), v);
-    if (slots.armor instanceof Map) {
-      for (const [k, v] of slots.armor.entries()) put(Number(k), v);
+  if (obj.storage instanceof Map) {
+    for (const [k, v] of obj.storage.entries()) put(Number(k), v);
+    if (obj.armor instanceof Map) {
+      for (const [k, v] of obj.armor.entries()) put(Number(k), v);
     }
-    if (slots.offhand) put(OFFHAND_SLOT, slots.offhand);
+    if (obj.offhand) put(OFFHAND_SLOT, obj.offhand);
     return { storage, armor, offhand };
   }
 
-  if (slots.slots && typeof slots.slots === 'object') {
-    for (const [k, v] of Object.entries(slots.slots)) put(Number(k), v);
-    if (slots.armorSlots && typeof slots.armorSlots === 'object') {
-      for (const [k, v] of Object.entries(slots.armorSlots)) put(Number(k), v);
+  if (obj.slots && typeof obj.slots === 'object') {
+    for (const [k, v] of Object.entries(obj.slots as UnknownRecord)) put(Number(k), v);
+    if (obj.armorSlots && typeof obj.armorSlots === 'object') {
+      for (const [k, v] of Object.entries(obj.armorSlots as UnknownRecord)) put(Number(k), v);
     }
     return { storage, armor, offhand };
   }
 
-  for (const [k, v] of Object.entries(slots)) {
+  for (const [k, v] of Object.entries(obj)) {
     const slotNum = Number(k);
     if (Number.isInteger(slotNum)) put(slotNum, v);
   }
   return { storage, armor, offhand };
 }
 
-export function cloneNormalizedSlots(norm: any) {
-  const storage = new Map();
+export function cloneNormalizedSlots(norm: NormalizedSlots): NormalizedSlots {
+  const storage = new Map<number, NormalizedSlotItem>();
   for (const [slot, item] of norm.storage.entries()) storage.set(slot, { ...item });
-  const armor = new Map();
+  const armor = new Map<number, NormalizedSlotItem>();
   for (const [slot, item] of norm.armor.entries()) armor.set(slot, { ...item });
   const offhand = norm.offhand ? { ...norm.offhand } : null;
   return { storage, armor, offhand };
 }
 
-function normalizeItemSpecs(specs: any, registryData: any): any[] {
+function normalizeItemSpecs(specs: unknown, registryData: RegistryDataInput): NormalizedItemSpec[] {
   if (specs == null) return [];
   if (Array.isArray(specs)) {
     return specs.flatMap((entry) => normalizeItemSpecs(entry, registryData));
   }
-  if (typeof specs === 'object' && !specs.name) {
-    const out = [];
-    for (const [name, rawCount] of Object.entries(specs)) {
+  if (typeof specs === 'string') {
+    return [{
+      name: specs,
+      count: 1,
+      maxStackSize: resolveMaxStackSize(specs, registryData),
+      variantKey: specs,
+    }];
+  }
+  const rec = asRecord(specs);
+  if (rec && !rec.name) {
+    const out: NormalizedItemSpec[] = [];
+    for (const [name, rawCount] of Object.entries(rec)) {
       const count = Number(rawCount);
       if (!Number.isFinite(count) || count < 0 || !Number.isInteger(count)) {
-        throw new ContractError(ERROR_CODE_BAD(), `Invalid item count for "${name}": ${rawCount}`);
+        throw new ContractError(ERROR_CODE_BAD(), `Invalid item count for "${name}": ${String(rawCount)}`);
       }
       if (count > 0) {
         out.push({
@@ -252,37 +368,47 @@ function normalizeItemSpecs(specs: any, registryData: any): any[] {
     }
     return out;
   }
-  if (typeof specs === 'string') {
-    return [{
-      name: specs,
-      count: 1,
-      maxStackSize: resolveMaxStackSize(specs, registryData),
-      variantKey: specs,
-    }];
-  }
-  if (typeof specs === 'object' && typeof specs.name === 'string') {
-    const count = specs.count === undefined ? 1 : Number(specs.count);
+  if (rec && typeof rec.name === 'string') {
+    const count = rec.count === undefined ? 1 : Number(rec.count);
     if (!Number.isFinite(count) || count < 0 || !Number.isInteger(count)) {
-      throw new ContractError(ERROR_CODE_BAD(), `Invalid item count for "${specs.name}": ${specs.count}`);
+      throw new ContractError(ERROR_CODE_BAD(), `Invalid item count for "${rec.name}": ${String(rec.count)}`);
     }
     if (count === 0) return [];
-    const maxStackSize = resolveMaxStackSize(specs, registryData);
+    const maxStackSize = resolveMaxStackSize(rec, registryData);
     return [{
-      ...specs,
+      ...rec,
+      name: rec.name,
       count,
       maxStackSize,
-      variantKey: itemVariantKey(specs),
+      variantKey: itemVariantKey(rec),
     }];
   }
   throw new ContractError(ERROR_CODE_BAD(), 'Invalid item specification.');
 }
 
-function ERROR_CODE_BAD() {
+function ERROR_CODE_BAD(): string {
   return E.BAD_ARGUMENT;
 }
 
-function insertIntoStorage(storage: any, specs: any, registryData: any) {
-  const overflow = [];
+interface OverflowEntry {
+  name: string;
+  count: number;
+  variantKey: string | null;
+  maxStackSize: number;
+}
+
+interface MissingOrDeductedEntry {
+  name: string;
+  count: number;
+  variantKey: string | null;
+}
+
+function insertIntoStorage(
+  storage: Map<number, NormalizedSlotItem>,
+  specs: NormalizedItemSpec[],
+  registryData: RegistryDataInput,
+): { ok: boolean; newSlotsOpened: number; overflow: OverflowEntry[] } {
+  const overflow: OverflowEntry[] = [];
   let newSlotsOpened = 0;
 
   for (const spec of specs) {
@@ -309,6 +435,7 @@ function insertIntoStorage(storage: any, specs: any, registryData: any) {
         slot,
         count: take,
         maxStackSize: maxStack,
+        nbt: spec.nbt ?? null,
         variantKey: vKey,
       });
       newSlotsOpened++;
@@ -328,12 +455,15 @@ function insertIntoStorage(storage: any, specs: any, registryData: any) {
   return { ok: overflow.length === 0, newSlotsOpened, overflow };
 }
 
-function deductFromStorage(storage: any, specs: any) {
-  const missing = [];
-  const deducted = [];
+function deductFromStorage(
+  storage: Map<number, NormalizedSlotItem>,
+  specs: NormalizedItemSpec[],
+): { ok: boolean; deducted: MissingOrDeductedEntry[]; missing: MissingOrDeductedEntry[] } {
+  const missing: MissingOrDeductedEntry[] = [];
+  const deducted: MissingOrDeductedEntry[] = [];
 
   for (const spec of specs) {
-    const hasExplicitVariant = spec.variantKey && spec.variantKey !== spec.name;
+    const hasExplicitVariant = Boolean(spec.variantKey && spec.variantKey !== spec.name);
     let remaining = spec.count;
 
     for (let slot = STORAGE_SLOTS_START; slot <= STORAGE_SLOTS_END && remaining > 0; slot++) {
@@ -364,9 +494,9 @@ function deductFromStorage(storage: any, specs: any) {
  * exact batch before output/returns overflow.
  */
 export function simulateCraft(
-  slots: any,
-  { cost = {}, item, yield: yieldCount = 1, count = 1, returns = null }: Record<string, any> = {},
-  registryData = null
+  slots: unknown,
+  { cost = {}, item, yield: yieldCount = 1, count = 1, returns = null }: SimulateCraftOptions = {},
+  registryData: RegistryDataInput = null,
 ) {
   if (!item) {
     throw new ContractError(E.BAD_ARGUMENT, 'simulateCraft requires output item.');
@@ -387,9 +517,9 @@ export function simulateCraft(
 
   let current = cloneNormalizedSlots(initial);
   let craftableCount = 0;
-  let failReason = null;
-  let failMissing: any[] = [];
-  let failOverflow: any[] = [];
+  let failReason: string | null = null;
+  let failMissing: MissingOrDeductedEntry[] = [];
+  let failOverflow: OverflowEntry[] = [];
 
   for (let batch = 0; batch < count; batch++) {
     const candidate = cloneNormalizedSlots(current);
@@ -442,14 +572,14 @@ export function simulateCraft(
   };
 }
 
-const CARDINAL_DIRS = [
+const CARDINAL_DIRS: ReadonlyArray<readonly [number, number]> = [
   [1, 0],
   [-1, 0],
   [0, 1],
   [0, -1],
 ];
 
-const DISCARD_DIRS = [
+const DISCARD_DIRS: ReadonlyArray<readonly [number, number]> = [
   [1, 0],
   [-1, 0],
   [0, 1],
@@ -460,71 +590,22 @@ const DISCARD_DIRS = [
   [-1, -1],
 ];
 
-const PROTECTED_GEAR_SUFFIX = /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|shulker_box|bed|smithing_template|horse_armor)$/;
-const PROTECTED_GEAR_ITEMS = new Set([
-  'shield',
-  'bow',
-  'crossbow',
-  'trident',
-  'shears',
-  'flint_and_steel',
-  'fishing_rod',
-  'turtle_helmet',
-  'elytra',
-  'totem_of_undying',
-  'spyglass',
-  'compass',
-  'recovery_compass',
-  'clock',
-  'shulker_box',
-  'enchanted_book',
-  'diamond',
-  'diamond_block',
-  'emerald',
-  'emerald_block',
-  'netherite_ingot',
-  'netherite_scrap',
-  'netherite_block',
-  'ancient_debris',
-  'ender_pearl',
-  'ender_eye',
-  'blaze_rod',
-  'blaze_powder',
-  'nether_star',
-  'beacon',
-  'dragon_egg',
-  'ender_chest',
-  'enchanting_table',
-  'anvil',
-  'crafting_table',
-  'furnace',
-  'blast_furnace',
-  'smoker',
-  'golden_apple',
-  'enchanted_golden_apple',
-  'saddle',
-  'name_tag',
-  'heart_of_the_sea',
-  'nautilus_shell',
-  'echo_shard',
-]);
-
 const PROTECTED_TORCHES = new Set(['torch', 'soul_torch', 'redstone_torch']);
-const FALLBACK_SAFE_FOODS = new Set([
-  'apple', 'baked_potato', 'beef', 'beetroot', 'beetroot_soup', 'bread', 'carrot',
-  'cooked_beef', 'cooked_chicken', 'cooked_cod', 'cooked_mutton', 'cooked_porkchop',
-  'cooked_rabbit', 'cooked_salmon', 'cookie', 'dried_kelp', 'enchanted_golden_apple',
-  'glow_berries', 'golden_apple', 'golden_carrot', 'honey_bottle', 'melon_slice',
-  'mushroom_stew', 'potato', 'pumpkin_pie', 'rabbit_stew', 'sweet_berries',
-]);
 
-function isClearThrowVoxel(terrain: any, p: any) {
+function isClearThrowVoxel(terrain: TerrainLikeWithSurface, p: Vec3Like): boolean {
   const b = terrain.at(p);
   if (!b || !b.loaded || b.isHazard) return false;
   return Boolean(b.isAir || !b.shapes?.length);
 }
 
-function findWalkableCell(terrain: any, x: any, baseY: any, z: any) {
+interface WalkableCellHit {
+  x: number;
+  y: number;
+  z: number;
+  cellY: number;
+}
+
+function findWalkableCell(terrain: TerrainLikeWithSurface, x: number, baseY: number, z: number): WalkableCellHit | null {
   if (typeof terrain.surfaceAt !== 'function') return null;
   for (const dy of [0, 1, -1]) {
     const p = { x, y: baseY + dy, z };
@@ -536,7 +617,7 @@ function findWalkableCell(terrain: any, x: any, baseY: any, z: any) {
   return null;
 }
 
-function normalizeHeading(avoidHeading: any, workHeading: any) {
+function normalizeHeading(avoidHeading: HeadingInput, workHeading: HeadingInput): { x: number; z: number } | null {
   const raw = avoidHeading ?? workHeading;
   if (raw == null) return null;
   if (typeof raw === 'number') {
@@ -556,7 +637,7 @@ function normalizeHeading(avoidHeading: any, workHeading: any) {
  * Checks whether a candidate standing position is outside MC 1.20.1's ±1.3m
  * item pickup box around `itemPos` (with safety margin beyond item half-width).
  */
-export function isOutsidePickupZone(feet: any, itemPos: any) {
+export function isOutsidePickupZone(feet: Vec3Like | null | undefined, itemPos: Vec3Like | null | undefined): boolean {
   if (!feet || !itemPos) return false;
   if (withinPickupBox(feet, itemPos)) return false;
   if (itemPos.y < feet.y - 0.75 || itemPos.y > feet.y + 2.3) return true;
@@ -566,22 +647,28 @@ export function isOutsidePickupZone(feet: any, itemPos: any) {
 /**
  * Checks whether storage slots (9..44) have room to fit `item` (empty slot or compatible partial stack).
  */
-export function canInventoryFitItem(ledger: any, item: any, registryData = null) {
-  const needed=Number.isFinite(item?.count)?Math.max(1,Math.floor(item.count)):1;
-  return freeStorageFor(ledger,item,registryData)>=needed;
+export function canInventoryFitItem(ledger: unknown, item: ItemVariantInput, registryData: RegistryDataInput = null): boolean {
+  const rec = asRecord(item);
+  const rawCount = rec?.count;
+  const needed = typeof rawCount === 'number' && Number.isFinite(rawCount) ? Math.max(1, Math.floor(rawCount)) : 1;
+  return freeStorageFor(ledger, item, registryData) >= needed;
 }
 
-export function freeStorageFor(ledger: any, item: any, registryData = null) {
-  const reqItem = typeof item === 'string' ? { name: item, count: 1 } : item;
-  if (!reqItem?.name) return 0;
+export function freeStorageFor(ledger: unknown, item: ItemVariantInput, registryData: RegistryDataInput = null): number {
+  const reqItem = typeof item === 'string' ? { name: item, count: 1 } : asRecord(item);
+  if (!reqItem || typeof reqItem.name !== 'string' || !reqItem.name) return 0;
   const maxStack = resolveMaxStackSize(reqItem, registryData);
   const wantKey = itemVariantKey(reqItem);
 
-  const readSlot = typeof ledger?.item === 'function'
-    ? (slot: any) => ledger.item(slot) ?? null
+  const ledgerRec = asRecord(ledger);
+  const ledgerItemFn = typeof ledgerRec?.item === 'function'
+    ? (ledgerRec.item as (slot: number) => SlotItemLike | null | undefined).bind(ledger)
+    : null;
+  const readSlot: (slot: number) => SlotItemLike | null = ledgerItemFn
+    ? (slot: number) => ledgerItemFn(slot) ?? null
     : (() => {
         const norm = normalizeSlots(ledger, registryData);
-        return (slot: any) => norm.storage.get(slot) ?? null;
+        return (slot: number) => norm.storage.get(slot) ?? null;
       })();
 
   let freeCapacity = 0;
@@ -590,14 +677,19 @@ export function freeStorageFor(ledger: any, item: any, registryData = null) {
     if (!stack || (stack.count ?? 0) <= 0) {
       if (stack?.state === 'present_unknown') continue;
       freeCapacity += maxStack;
-    } else if (stack.state !== 'present_unknown' && stack.name === reqItem.name && itemVariantKey(stack) === wantKey && stack.count < maxStack) {
-      freeCapacity += maxStack - stack.count;
+    } else if (
+      stack.state !== 'present_unknown' &&
+      stack.name === reqItem.name &&
+      itemVariantKey(stack) === wantKey &&
+      (stack.count ?? 0) < maxStack
+    ) {
+      freeCapacity += maxStack - (stack.count ?? 0);
     }
   }
   return freeCapacity;
 }
 
-function isDiagonalClearAtY(terrain: any, cx: any, y: any, cz: any, dx: any, dz: any) {
+function isDiagonalClearAtY(terrain: TerrainLikeWithSurface, cx: number, y: number, cz: number, dx: number, dz: number): boolean {
   if (!isClearThrowVoxel(terrain, { x: cx + dx, y, z: cz + dz })) return false;
   if (dx !== 0 && dz !== 0) {
     if (!isClearThrowVoxel(terrain, { x: cx + dx, y, z: cz })) return false;
@@ -606,23 +698,42 @@ function isDiagonalClearAtY(terrain: any, cx: any, y: any, cz: any, dx: any, dz:
   return true;
 }
 
-function findStepAwayPos(terrain: any, feet: any, dx: any, dz: any, isSafeStep: any, start = null) {
+interface StepAwayQueueNode {
+  x: number;
+  y: number;
+  z: number;
+  depth: number;
+  pose?: WalkableCellHit;
+}
+
+function isNavTerrainView(t: TerrainLikeWithSurface): t is TerrainLikeWithSurface & NavTerrainViewLike {
+  return typeof (t as { describe?: unknown }).describe === 'function';
+}
+
+function findStepAwayPos(
+  terrain: TerrainLikeWithSurface,
+  feet: { x: number; y: number; z: number },
+  dx: number,
+  dz: number,
+  isSafeStep: (pos: Vec3Like) => boolean,
+  start: Vec3Like | null = null,
+): { pos: { x: number; y: number; z: number } | null; oppositeDist: number } {
   const dirLen = Math.hypot(dx, dz) || 1;
   const ux = dx / dirLen;
   const uz = dz / dirLen;
 
   const startKey = `${feet.x},${feet.y},${feet.z}`;
-  const visited = new Map([[startKey, 0]]);
-  const queue: Array<Record<string, any>> = [{ x: feet.x, y: feet.y, z: feet.z, depth: 0 }];
+  const visited = new Map<string, number>([[startKey, 0]]);
+  const queue: StepAwayQueueNode[] = [{ x: feet.x, y: feet.y, z: feet.z, depth: 0 }];
   let head = 0;
-  const candidates = [];
+  const candidates: Array<{ pos: { x: number; y: number; z: number }; depth: number; proj: number; distFromOrigin: number }> = [];
 
   while (head < queue.length) {
     const cur = queue[head++];
     if (cur.depth >= 3) continue;
     for (const [nx, nz] of CARDINAL_DIRS) {
       const hit = findWalkableCell(terrain, cur.x + nx, cur.y, cur.z + nz);
-      if (!hit || start && !groundCorridor(terrain,cur.pose??start,hit)) continue;
+      if (!hit || (start && isNavTerrainView(terrain) && !groundCorridor(terrain, cur.pose ?? start, hit))) continue;
       const cellX = Math.floor(hit.x);
       const cellZ = Math.floor(hit.z);
       const k = `${cellX},${hit.cellY},${cellZ}`;
@@ -681,18 +792,41 @@ function findStepAwayPos(terrain: any, feet: any, dx: any, dz: any, isSafeStep: 
  * Selects a clear 8-way throw direction and safe step-away cell (depth-3 BFS)
  * so dropped items do not bounce back from adjacent walls or get re-collected.
  */
-export function planDiscardCorridor(terrain: any, pos: any, { avoidHeading, workHeading, requireStepAway=false }: Record<string, any> = {}) {
-  if (!terrain || typeof terrain.at !== 'function' || !pos || ![pos.x, pos.y, pos.z].every(Number.isFinite)) {
+function isTerrainWithSurface(value: unknown): value is TerrainLikeWithSurface {
+  return typeof value === 'object' && value !== null && typeof (value as UnknownRecord).at === 'function';
+}
+
+export function planDiscardCorridor(
+  terrain: TerrainViewLike | UnknownRecord | null | undefined,
+  pos: Vec3Like | null | undefined,
+  { avoidHeading, workHeading, requireStepAway = false }: DiscardCorridorOptions = {},
+) {
+  if (!isTerrainWithSurface(terrain) || !pos || ![pos.x, pos.y, pos.z].every(Number.isFinite)) {
     return null;
   }
+  const terrainLike = terrain;
   const feet = cell(pos);
   const actualEyeY = pos.y + 1.62;
   const eyeVoxelY = Math.floor(actualEyeY);
   const heading = normalizeHeading(avoidHeading, workHeading);
-  const candidates = [];
+  const candidates: Array<{
+    dx: number;
+    dz: number;
+    isDiag: boolean;
+    clearDist: number;
+    selfClearingThrow: boolean;
+    hasStep2: boolean;
+    feet1Clear: boolean;
+    feetClearScore: number;
+    notWater: boolean;
+    stepAwayPos: { x: number; y: number; z: number } | null;
+    oppositeDist: number;
+    dot: number;
+    headingTier: number;
+  }> = [];
 
   for (const [dx, dz] of DISCARD_DIRS) {
-    if (!isDiagonalClearAtY(terrain, feet.x, eyeVoxelY, feet.z, dx, dz)) continue;
+    if (!isDiagonalClearAtY(terrainLike, feet.x, eyeVoxelY, feet.z, dx, dz)) continue;
     const isDiag = dx !== 0 && dz !== 0;
     const dirLen = Math.hypot(dx, dz);
     const ux = dx / dirLen;
@@ -702,33 +836,33 @@ export function planDiscardCorridor(terrain: any, pos: any, { avoidHeading, work
     for (let step = 2; step <= 4; step++) {
       const prevX = feet.x + dx * (step - 1);
       const prevZ = feet.z + dz * (step - 1);
-      if (!isDiagonalClearAtY(terrain, prevX, eyeVoxelY, prevZ, dx, dz)) break;
+      if (!isDiagonalClearAtY(terrainLike, prevX, eyeVoxelY, prevZ, dx, dz)) break;
       clearDist = step;
     }
 
-    const v1 = terrain.at({ x: feet.x + dx, y: eyeVoxelY, z: feet.z + dz });
+    const v1 = terrainLike.at({ x: feet.x + dx, y: eyeVoxelY, z: feet.z + dz });
     const v2Pos = { x: feet.x + dx * 2, y: eyeVoxelY, z: feet.z + dz * 2 };
-    const v2 = terrain.at(v2Pos);
+    const v2 = terrainLike.at(v2Pos);
     const hasStep2 = clearDist >= 2;
-    const feet1Clear = isDiagonalClearAtY(terrain, feet.x, feet.y, feet.z, dx, dz);
-    const feet2Clear = hasStep2 && isDiagonalClearAtY(terrain, feet.x + dx, feet.y, feet.z + dz, dx, dz);
-    const notWater = !v1.isWater && (!hasStep2 || !v2?.isWater);
+    const feet1Clear = isDiagonalClearAtY(terrainLike, feet.x, feet.y, feet.z, dx, dz);
+    const feet2Clear = hasStep2 && isDiagonalClearAtY(terrainLike, feet.x + dx, feet.y, feet.z + dz, dx, dz);
+    const notWater = !v1?.isWater && (!hasStep2 || !v2?.isWater);
 
     // Check drop-off at step 2 (empty floor below at d=2 so thrown item drops below pickup Y)
     const dropOff = hasStep2 &&
-      isClearThrowVoxel(terrain, { x: feet.x + dx * 2, y: feet.y, z: feet.z + dz * 2 }) &&
-      isClearThrowVoxel(terrain, { x: feet.x + dx * 2, y: feet.y - 1, z: feet.z + dz * 2 });
+      isClearThrowVoxel(terrainLike, { x: feet.x + dx * 2, y: feet.y, z: feet.z + dz * 2 }) &&
+      isClearThrowVoxel(terrainLike, { x: feet.x + dx * 2, y: feet.y - 1, z: feet.z + dz * 2 });
 
     const selfClearingThrow = clearDist >= 3 || (clearDist >= 2 && dropOff);
     const throwDist = hasStep2 ? 2 : 1;
-    const origin=requireStepAway ? pos : {x:feet.x+.5,y:feet.y,z:feet.z+.5};
-    const nearDist=clearDist===1 ? .55 : .85;
-    const nearDrop={x:origin.x+ux*nearDist,y:origin.y,z:origin.z+uz*nearDist};
-    const farDrop={x:origin.x+dx*throwDist,y:origin.y,z:origin.z+dz*throwDist};
+    const origin = requireStepAway ? pos : { x: feet.x + .5, y: feet.y, z: feet.z + .5 };
+    const nearDist = clearDist === 1 ? .55 : .85;
+    const nearDrop = { x: origin.x + ux * nearDist, y: origin.y, z: origin.z + uz * nearDist };
+    const farDrop = { x: origin.x + dx * throwDist, y: origin.y, z: origin.z + dz * throwDist };
     const dot = heading ? ux * heading.x + uz * heading.z : 0;
-    if (requireStepAway && dot>1e-6) continue;
-    const clears=(p: any,d: any)=>isOutsidePickupZone(p,d) && (!requireStepAway || pickupGap(p,d)>=.35);
-    const stepAway = findStepAwayPos(terrain,feet,dx,dz,(cand: any)=>clears(cand,nearDrop) && clears(cand,farDrop),
+    if (requireStepAway && dot > 1e-6) continue;
+    const clears = (p: Vec3Like, d: Vec3Like) => isOutsidePickupZone(p, d) && (!requireStepAway || pickupGap(p, d) >= .35);
+    const stepAway = findStepAwayPos(terrainLike, feet, dx, dz, (cand: Vec3Like) => clears(cand, nearDrop) && clears(cand, farDrop),
       requireStepAway ? pos : null);
     if (requireStepAway && !stepAway.pos && !selfClearingThrow) continue;
     const headingTier = heading ? (dot < -1e-6 ? 2 : Math.abs(dot) <= 1e-6 ? 1 : 0) : 0;
@@ -782,15 +916,15 @@ export function planDiscardCorridor(terrain: any, pos: any, { avoidHeading, work
   const throwDist = best.hasStep2 ? 2 : 1;
   // Level aim avoids dropping items at feet; 1-block corridors pitch up only when ceiling won't deflect back.
   const hasHighCeiling =
-    isClearThrowVoxel(terrain, { x: feet.x, y: eyeVoxelY + 1, z: feet.z }) &&
-    isClearThrowVoxel(terrain, { x: feet.x + best.dx, y: eyeVoxelY + 1, z: feet.z + best.dz });
+    isClearThrowVoxel(terrainLike, { x: feet.x, y: eyeVoxelY + 1, z: feet.z }) &&
+    isClearThrowVoxel(terrainLike, { x: feet.x + best.dx, y: eyeVoxelY + 1, z: feet.z + best.dz });
   const aimY = !best.hasStep2 && hasHighCeiling ? actualEyeY + 0.35 : actualEyeY;
   return {
     throwDir: { dx: best.dx, dz: best.dz },
     throwAim: {
-      x:(requireStepAway?pos.x:feet.x+.5)+best.dx*throwDist,
-      y:aimY,
-      z:(requireStepAway?pos.z:feet.z+.5)+best.dz*throwDist,
+      x: (requireStepAway ? pos.x : feet.x + .5) + best.dx * throwDist,
+      y: aimY,
+      z: (requireStepAway ? pos.z : feet.z + .5) + best.dz * throwDist,
     },
     stepAwayPos: best.stepAwayPos,
     selfClearingThrow: best.selfClearingThrow,
@@ -798,19 +932,20 @@ export function planDiscardCorridor(terrain: any, pos: any, { avoidHeading, work
   };
 }
 
-function isProtectedToolOrGear(stack: any) {
+function isProtectedToolOrGear(stack: SlotItemLike & { name: string }): boolean {
   const name = stack.name;
-  if (PROTECTED_GEAR_ITEMS.has(name) || PROTECTED_GEAR_SUFFIX.test(name)) return true;
+  if (isProtectedGearItem(name)) return true;
   if (Array.isArray(stack.enchants) && stack.enchants.length > 0) return true;
-  if (stack.customName != null && stack.customName !== '') return true;
-  const vKey = stack.variantKey ?? itemVariantKey(stack);
+  if (sanitizeCustomName(stack.customName) != null) return true;
+  const vKey = (typeof stack.variantKey === 'string' ? stack.variantKey : null) ?? itemVariantKey(stack);
   return Boolean(vKey && vKey !== name);
 }
 
-function isEssentialNonTool(name: any, data: any) {
+function isEssentialNonTool(name: string, data: RegistryDataInput): boolean {
   if (name === 'bucket' || name.endsWith('_bucket')) return true;
   if (PROTECTED_TORCHES.has(name)) return true;
-  const isFood = data?.foodsByName ? Boolean(data.foodsByName[name]) : FALLBACK_SAFE_FOODS.has(name);
+  const foodsByName = asRecord(asRecord(data)?.foodsByName);
+  const isFood = foodsByName ? Boolean(foodsByName[name]) : KNOWN_SAFE_FOODS.has(name);
   return Boolean(isFood && !RISKY_FOODS.has(name));
 }
 
@@ -830,32 +965,37 @@ export function planRoomClear({
   requireStepAway = false,
   avoidHeading = null,
   workHeading = null,
-}: Record<string, any> = {}) {
+}: RoomClearOptions = {}) {
   if (allowAutoDrop === false) {
     return { ok: false, reason: 'auto_drop_disabled' };
   }
 
   const keep = new Set(Array.isArray(keepItems) ? keepItems : []);
-  const readSlot = typeof ledger?.item === 'function'
-    ? (slot: any) => ledger.item(slot) ?? null
+  const ledgerRec = asRecord(ledger);
+  const ledgerItemFn = typeof ledgerRec?.item === 'function'
+    ? (ledgerRec.item as (slot: number) => SlotItemLike | null | undefined).bind(ledger)
+    : null;
+  const readSlot: (slot: number) => SlotItemLike | null = ledgerItemFn
+    ? (slot: number) => ledgerItemFn(slot) ?? null
     : (() => {
         const norm = normalizeSlots(ledger, data);
-        return (slot: any) => norm.storage.get(slot) ?? null;
+        return (slot: number) => norm.storage.get(slot) ?? null;
       })();
 
-  const candidates = [];
+  const candidates: Array<{ slot: number; stack: SlotItemLike & { name: string; count: number }; tier: number }> = [];
   for (let slot = STORAGE_SLOTS_START; slot <= STORAGE_SLOTS_END; slot++) {
     const stack = readSlot(slot);
-    if (!stack || stack.state === 'present_unknown' || !stack.name || !(stack.count > 0)) continue;
-    if (keep.has(stack.name)) continue;
-    if (isProtectedToolOrGear(stack)) continue;
+    if (!stack || stack.state === 'present_unknown' || !stack.name || !(typeof stack.count === 'number' && stack.count > 0)) continue;
+    const namedStack = stack as SlotItemLike & { name: string; count: number };
+    if (keep.has(namedStack.name)) continue;
+    if (isProtectedToolOrGear(namedStack)) continue;
 
-    if (BULK_JUNK_ITEMS.has(stack.name)) {
-      candidates.push({ slot, stack, tier: 0 });
+    if (BULK_JUNK_ITEMS.has(namedStack.name)) {
+      candidates.push({ slot, stack: namedStack, tier: 0 });
       continue;
     }
-    if (isEssentialNonTool(stack.name, data)) continue;
-    candidates.push({ slot, stack, tier: 1 });
+    if (isEssentialNonTool(namedStack.name, data)) continue;
+    candidates.push({ slot, stack: namedStack, tier: 1 });
   }
 
   if (candidates.length === 0) {

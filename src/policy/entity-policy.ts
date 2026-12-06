@@ -1,4 +1,10 @@
-import { ERROR_CODES as E, ContractError } from '../contracts/index.js';
+import {
+  ERROR_CODES as E,
+  ContractError,
+  TAMEABLE_ENTITY_NAMES,
+  hasEntityCustomName,
+  isEntityTamed,
+} from '../contracts/index.js';
 
 /**
  * Inanimate, projectile, vehicle, and non-combat entity registry names in MC 1.20.1.
@@ -75,8 +81,6 @@ export const NEUTRAL_MOB_NAMES = Object.freeze(new Set([
 
 const DEFAULT_HOSTILE_NAMES = Object.freeze(new Set([
   'blaze',
-  'bogged',
-  'breeze',
   'cave_spider',
   'creeper',
   'drowned',
@@ -132,68 +136,81 @@ export const PACK_AGGRO_NEUTRAL_NAMES = Object.freeze(new Set([
   'wolf',
 ]));
 
-export const TAMABLE_PET_NAMES = Object.freeze(new Set([
-  'wolf',
-  'cat',
-  'parrot',
-  'horse',
-  'donkey',
-  'mule',
-  'llama',
-  'trader_llama',
-  'camel',
-  'fox',
-  'allay',
-]));
+export const TAMABLE_PET_NAMES = TAMEABLE_ENTITY_NAMES;
+
+export interface EntityPolicyTarget {
+  id?: number | string | null;
+  uuid?: string | null;
+  username?: string;
+  name?: string;
+  type?: string | null;
+  kind?: string;
+  isValid?: boolean;
+  isSelf?: boolean;
+  hostile?: boolean;
+  aggressive?: boolean;
+  pos?: { x: number; y: number; z: number } | null;
+  position?: { x: number; y: number; z: number } | null;
+  width?: number | null;
+  height?: number | null;
+  metadata?: readonly unknown[] | Record<number, unknown> | null;
+}
+
+interface Vec3Coords {
+  x: number;
+  y: number;
+  z: number;
+}
+
+interface AabbBox {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+}
+
+function asEntityObject(entity: unknown): EntityPolicyTarget | null {
+  return entity && typeof entity === 'object' ? (entity as EntityPolicyTarget) : null;
+}
 
 /**
  * Returns true if the entity is a deflectable hostile projectile (ghast fireball or shulker bullet).
  */
-export function isDeflectableProjectile(entity: any) {
-  const name = typeof entity?.name === 'string' ? entity.name.replace(/^minecraft:/, '') : '';
+export function isDeflectableProjectile(entity: unknown): boolean {
+  const e = asEntityObject(entity);
+  const name = typeof e?.name === 'string' ? e.name.replace(/^minecraft:/, '') : '';
   return Boolean(name && DEFLECTABLE_PROJECTILE_NAMES.has(name));
 }
 
 /**
  * Detects whether a Prismarine/normalized entity is tamed (reading both normalized fields
- * and MC 1.20.1 entity metadata index 17/18 directly).
+ * and MC 1.20.1 entity metadata via entity-metadata-1201).
  */
-export function isTamedEntity(entity: any) {
-  if (!entity || typeof entity !== 'object') return false;
-  if (entity.tamed === true || entity.owner != null || entity.ownerUUID != null || entity.ownerUuid != null) return true;
-  const name = typeof entity.name === 'string' ? entity.name.replace(/^minecraft:/, '') : '';
-  if (!TAMABLE_PET_NAMES.has(name)) return false;
-  const meta = entity.metadata && typeof entity.metadata === 'object' ? entity.metadata : {};
-  const flags = typeof meta[17] === 'number' ? meta[17] : 0;
-  if ((name === 'wolf' || name === 'cat' || name === 'parrot') && (flags & 0x04) !== 0) return true;
-  if ((name === 'horse' || name === 'donkey' || name === 'mule' || name === 'llama' || name === 'trader_llama' || name === 'camel') && (flags & 0x02) !== 0) return true;
-  if (typeof meta[18] === 'string' && meta[18].length > 0) return true;
-  return false;
+export function isTamedEntity(entity: unknown): boolean {
+  return isEntityTamed(asEntityObject(entity));
 }
 
 /**
  * Returns true if the entity has a player-applied custom name tag (metadata[2]).
  */
-export function hasCustomNameTag(entity: any) {
-  if (!entity || typeof entity !== 'object') return false;
-  if (typeof entity.customName === 'string' && entity.customName.trim().length > 0) return true;
-  const meta2 = entity.metadata && typeof entity.metadata === 'object' ? entity.metadata[2] : null;
-  if (typeof meta2 === 'string' && meta2.trim().length > 0) return true;
-  if (meta2 && typeof meta2 === 'object' && (meta2.text || meta2.translate || meta2.value)) return true;
-  return false;
+export function hasCustomNameTag(entity: unknown): boolean {
+  return hasEntityCustomName(asEntityObject(entity));
 }
 
 /**
  * Unified friendly/bystander protection check for melee sweep and ranged ballistic fire.
  */
-export function isProtectedFriendlyEntity(entity: any, { includeNeutralPack = true }: Record<string, any> = {}) {
-  if (!entity || typeof entity !== 'object' || entity.isValid === false) return false;
-  if (isPlayerEntity(entity)) return true;
-  if (isTamedEntity(entity)) return true;
-  if (hasCustomNameTag(entity)) return true;
-  const name = typeof entity.name === 'string' ? entity.name.replace(/^minecraft:/, '') : '';
+export function isProtectedFriendlyEntity(entity: unknown, { includeNeutralPack = true }: { includeNeutralPack?: boolean } = {}): boolean {
+  const e = asEntityObject(entity);
+  if (!e || e.isValid === false) return false;
+  if (isPlayerEntity(e)) return true;
+  if (isTamedEntity(e)) return true;
+  if (hasCustomNameTag(e)) return true;
+  const name = typeof e.name === 'string' ? e.name.replace(/^minecraft:/, '') : '';
   if (PROTECTED_FRIENDLY_NAMES.has(name)) return true;
-  if (includeNeutralPack && PACK_AGGRO_NEUTRAL_NAMES.has(name) && entity.aggressive !== true && entity.hostile !== true) {
+  if (includeNeutralPack && PACK_AGGRO_NEUTRAL_NAMES.has(name) && e.aggressive !== true && e.hostile !== true) {
     return true;
   }
   return false;
@@ -202,39 +219,45 @@ export function isProtectedFriendlyEntity(entity: any, { includeNeutralPack = tr
 /**
  * Returns true if the entity represents any Minecraft player.
  */
-export function isPlayerEntity(entity: any) {
-  return Boolean(entity && typeof entity === 'object' && (entity.type === 'player' || entity.name === 'player'));
+export function isPlayerEntity(entity: unknown): boolean {
+  const e = asEntityObject(entity);
+  return Boolean(e && (e.type === 'player' || e.name === 'player'));
 }
 
 /**
  * Returns true if the entity is an inanimate object, projectile, vehicle, or utility entity.
  */
-export function isNonCombatEntity(entity: any) {
-  if (!entity || typeof entity !== 'object') return true;
-  if (NON_COMBAT_ENTITY_TYPES.has(entity.type)) return true;
-  if (typeof entity.name === 'string' && NON_COMBAT_ENTITY_NAMES.has(entity.name)) return true;
+export function isNonCombatEntity(entity: unknown): boolean {
+  const e = asEntityObject(entity);
+  if (!e) return true;
+  if (typeof e.type === 'string' && NON_COMBAT_ENTITY_TYPES.has(e.type)) return true;
+  if (typeof e.name === 'string' && NON_COMBAT_ENTITY_NAMES.has(e.name)) return true;
   return false;
 }
 
 /**
  * Returns true if the entity is classified as hostile (never true for players or non-combat entities).
  */
-export function isHostileEntity(entity: any, entitiesByName: any) {
-  if (!entity || typeof entity !== 'object') return false;
-  if (isPlayerEntity(entity) || isNonCombatEntity(entity)) return false;
-  if (entity.hostile === true) return true;
-  if (typeof entity.name === 'string' && NEUTRAL_MOB_NAMES.has(entity.name)) {
+export function isHostileEntity(
+  entity: unknown,
+  entitiesByName?: Record<string, { type?: string; category?: string } | undefined> | null
+): boolean {
+  const e = asEntityObject(entity);
+  if (!e) return false;
+  if (isPlayerEntity(e) || isNonCombatEntity(e)) return false;
+  if (e.hostile === true) return true;
+  if (typeof e.name === 'string' && NEUTRAL_MOB_NAMES.has(e.name)) {
     return false;
   }
-  if (entity.type === 'hostile' || entity.kind === 'Hostile mobs') {
+  if (e.type === 'hostile' || e.kind === 'Hostile mobs') {
     return true;
   }
-  if (typeof entity.name === 'string') {
+  if (typeof e.name === 'string') {
     if (entitiesByName && typeof entitiesByName === 'object') {
-      const def = Object.hasOwn(entitiesByName, entity.name) ? entitiesByName[entity.name] : null;
+      const def = Object.hasOwn(entitiesByName, e.name) ? entitiesByName[e.name] : null;
       return Boolean(def && (def.type === 'hostile' || def.category === 'Hostile mobs'));
     }
-    return DEFAULT_HOSTILE_NAMES.has(entity.name);
+    return DEFAULT_HOSTILE_NAMES.has(e.name);
   }
   return false;
 }
@@ -243,47 +266,56 @@ export function isHostileEntity(entity: any, entitiesByName: any) {
  * Asserts that an entity is a legal non-player living combat target (or a deflectable
  * projectile / ranged-targeted end_crystal).
  */
-export function assertLegalCombatTarget(entity: any, opts: Record<string, any> = {}) {
-  if (!entity || typeof entity !== 'object' || entity.isValid === false) {
+export function assertLegalCombatTarget<T>(entity: T, opts: { mode?: string } = {}): T {
+  const e = asEntityObject(entity);
+  if (!e || e.isValid === false) {
     throw new ContractError(E.POLICY_DENIED, 'Combat target must be a valid living entity.');
   }
-  if (typeof entity.name !== 'string' && typeof entity.type !== 'string') {
+  if (typeof e.name !== 'string' && typeof e.type !== 'string') {
     throw new ContractError(E.POLICY_DENIED, 'Combat target lacks entity identity metadata.');
   }
-  if (isPlayerEntity(entity)) {
+  if (isPlayerEntity(e)) {
     throw new ContractError(E.POLICY_DENIED, 'Players are never valid combat targets.');
   }
-  const cleanName = typeof entity.name === 'string' ? entity.name.replace(/^minecraft:/, '') : '';
+  const cleanName = typeof e.name === 'string' ? e.name.replace(/^minecraft:/, '') : '';
   if (DEFLECTABLE_PROJECTILE_NAMES.has(cleanName)) {
     return entity;
   }
   if (cleanName === 'end_crystal' && opts?.mode === 'ranged') {
     return entity;
   }
-  if (isNonCombatEntity(entity)) {
+  if (isNonCombatEntity(e)) {
     throw new ContractError(
       E.POLICY_DENIED,
-      `Entity "${entity.name ?? entity.type}" is not a legal combat target.`
+      `Entity "${e.name ?? e.type}" is not a legal combat target.`
     );
   }
   return entity;
 }
 
-function extractPos(entity: any) {
-  const p = entity?.pos ?? entity?.position ?? null;
-  if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) return null;
+function extractPos(entity: unknown): Vec3Coords | null {
+  const e = asEntityObject(entity);
+  const p = e?.pos ?? e?.position ?? null;
+  if (!hasFinitePos(p)) return null;
   return p;
 }
 
-function normalizeEntities(entities: any) {
+function normalizeEntities(entities: unknown): EntityPolicyTarget[] {
   if (!entities) return [];
-  if (Array.isArray(entities)) return entities;
-  if (entities instanceof Map) return [...entities.values()];
-  if (typeof entities === 'object') return Object.values(entities);
+  if (Array.isArray(entities)) return entities.filter((e): e is EntityPolicyTarget => Boolean(e && typeof e === 'object'));
+  if (entities instanceof Map) return [...entities.values()].filter((e): e is EntityPolicyTarget => Boolean(e && typeof e === 'object'));
+  if (typeof entities === 'object') return Object.values(entities as Record<string, unknown>).filter((e): e is EntityPolicyTarget => Boolean(e && typeof e === 'object'));
   return [];
 }
 
-function isAttackerEntity(entity: any, { attacker = null, attackerId = null, attackerEntityId = null, attackerUuid = null }: Record<string, any>) {
+interface AttackerIdentity {
+  attacker?: EntityPolicyTarget | null;
+  attackerId?: number | string | null;
+  attackerEntityId?: number | string | null;
+  attackerUuid?: string | null;
+}
+
+function isAttackerEntity(entity: EntityPolicyTarget, { attacker = null, attackerId = null, attackerEntityId = null, attackerUuid = null }: AttackerIdentity): boolean {
   if (attacker && entity === attacker) return true;
   if (entity.isSelf === true) return true;
   const selfId = attackerId ?? attackerEntityId ?? attacker?.id ?? null;
@@ -293,7 +325,7 @@ function isAttackerEntity(entity: any, { attacker = null, attackerId = null, att
   return false;
 }
 
-function distancePointToForwardSegment(p: any, a: any, b: any) {
+function distancePointToForwardSegment(p: Vec3Coords, a: Vec3Coords, b: Vec3Coords): number {
   const vx = b.x - a.x;
   const vy = b.y - a.y;
   const vz = b.z - a.z;
@@ -308,11 +340,15 @@ function distancePointToForwardSegment(p: any, a: any, b: any) {
   return Math.hypot(p.x - cx, p.y - cy, p.z - cz);
 }
 
-function hasFinitePos(pos: any) {
-  return Boolean(pos && Number.isFinite(pos.x) && Number.isFinite(pos.y) && Number.isFinite(pos.z));
+function hasFinitePos(pos: unknown): pos is Vec3Coords {
+  if (!pos || typeof pos !== 'object') return false;
+  const p = pos as Record<string, unknown>;
+  return typeof p.x === 'number' && Number.isFinite(p.x)
+    && typeof p.y === 'number' && Number.isFinite(p.y)
+    && typeof p.z === 'number' && Number.isFinite(p.z);
 }
 
-function aabbIntersects(a: any, b: any) {
+function aabbIntersects(a: AabbBox, b: AabbBox): boolean {
   return (
     a.maxX >= b.minX && a.minX <= b.maxX &&
     a.maxY >= b.minY && a.minY <= b.maxY &&
@@ -320,9 +356,9 @@ function aabbIntersects(a: any, b: any) {
   );
 }
 
-function buildSweepBox(pos: any, target: any) {
-  const width = Number.isFinite(target?.width) && target.width > 0 ? target.width : 0.6;
-  const height = Number.isFinite(target?.height) && target.height > 0 ? target.height : 1.8;
+function buildSweepBox(pos: Vec3Coords, target: EntityPolicyTarget | null): AabbBox {
+  const width = typeof target?.width === 'number' && Number.isFinite(target.width) && target.width > 0 ? target.width : 0.6;
+  const height = typeof target?.height === 'number' && Number.isFinite(target.height) && target.height > 0 ? target.height : 1.8;
   const halfXZ = width / 2 + 1.0 + 0.35;
   return {
     minX: pos.x - halfXZ,
@@ -334,9 +370,9 @@ function buildSweepBox(pos: any, target: any) {
   };
 }
 
-function buildPlayerBox(pos: any, player: any) {
-  const width = Number.isFinite(player?.width) && player.width > 0 ? player.width : 0.6;
-  const height = Number.isFinite(player?.height) && player.height > 0 ? player.height : 1.8;
+function buildPlayerBox(pos: Vec3Coords, player: EntityPolicyTarget): AabbBox {
+  const width = typeof player.width === 'number' && Number.isFinite(player.width) && player.width > 0 ? player.width : 0.6;
+  const height = typeof player.height === 'number' && Number.isFinite(player.height) && player.height > 0 ? player.height : 1.8;
   const halfXZ = width / 2;
   return {
     minX: pos.x - halfXZ,
@@ -346,6 +382,14 @@ function buildPlayerBox(pos: any, player: any) {
     minZ: pos.z - halfXZ,
     maxZ: pos.z + halfXZ,
   };
+}
+
+export interface SweepSafetyInput extends AttackerIdentity {
+  attackerPos?: Vec3Coords | null;
+  targetPos?: Vec3Coords | null;
+  target?: EntityPolicyTarget | null;
+  entities?: unknown;
+  sweepRadius?: number;
 }
 
 /**
@@ -363,8 +407,8 @@ export function canSweepSafely({
   attackerId = null,
   attackerEntityId = null,
   attackerUuid = null,
-} : Record<string, any> = {}) {
-  const nearbyPlayerIds = [];
+}: SweepSafetyInput = {}) {
+  const nearbyPlayerIds: Array<number | string> = [];
   const list = normalizeEntities(entities);
   const corridorRadius = Math.min(sweepRadius, 1.0);
   const hasAttacker = hasFinitePos(attackerPos);

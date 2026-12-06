@@ -14,7 +14,7 @@ import {
   normalizeReconnectConfig, projectCompactReceipt, summarizeProgressMetrics,
 } from '../../dist/daemon/receipt-projector.js';
 import { DiagnosticLedger, ScriptRunner } from '../../dist/runner/index.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { AUTONOMY_TIERS } from '../../dist/body/autonomy-stack.js';
 import { createMutationRecord, deriveOperationContext } from '../../dist/body/action-txn.js';
 import { executeWindow } from '../../dist/body/v5/window-executor.js';
@@ -123,8 +123,8 @@ test('connection phase gating, single login, readiness sync, mid-login respawn, 
   // Multi-profile resolveProfileServices rebinds fall-water arbiter, switches services, unbinds old body.
   const bindings = [];
   const trackBody = (label) => {
-    const b = makeBodyStub(), orig = b.bindFallWaterArbiter.bind(b);
-    b.bindFallWaterArbiter = (arb, latch, hooks) => { bindings.push({ label, arbiter: arb, stopLatch: latch }); return orig(arb, latch, hooks); };
+    const b = makeBodyStub(), orig = b.setFallWaterLeaseHandler.bind(b);
+    b.setFallWaterLeaseHandler = (handler) => { if (handler) bindings.push({ label, handler }); return orig(handler); };
     return b;
   };
   const alphaBody = trackBody('alpha'), betaBody = trackBody('beta');
@@ -650,7 +650,17 @@ test('profile hints, anchor lifecycle, keepItems forwarding, lean status, and Ru
 
 test('EventLog cursors, eviction, wakeFilter, failed Tier-1 recovery (V7.1 #9), MF-3 idempotency, auto-dedup, and bounded retention', async (t) => {
   const log = new EventLog({ capacity: 4, clock: () => 1 });
-  const q1 = log.append('query', { text: 'a' });
+  const qData = { text: 'a', meta: { tag: 'orig' } };
+  const q1 = log.append('query', qData);
+  qData.text = 'mutated';
+  qData.meta.tag = 'mutated';
+  assert.equal(Object.isFrozen(q1), true);
+  assert.equal(q1.text, 'a');
+  assert.equal(q1.meta.tag, 'orig');
+  assert.equal(log.markQueryLocalAcked(q1.seq, 'ok', { answered: true }), true);
+  assert.equal(q1.local_acked, undefined, 'copy-on-write ack must not mutate previously returned event');
+  assert.equal(log.isQueryLocalAcked(q1.seq), true);
+  log.clearQueryLocalAcked(q1.seq);
   log.append('low_health', { text: 'h' }, { noise: true, foldKey: 'low' });
   log.append('low_health', { text: 'h' }, { noise: true, foldKey: 'low' });
   assert.equal(log.folded, 1);
@@ -681,28 +691,22 @@ test('EventLog cursors, eviction, wakeFilter, failed Tier-1 recovery (V7.1 #9), 
   for (let i = 0; i < 70; i++) bounded.append('query', { extra: i });
   assert.ok(bounded.evictedRanges.length <= 64);
 
-  // V7.1 #9: failed async Tier-1 fast-answer & epoch bump never lose query on attention cursor.
+  // Owner queries always surface immediately on attention cursor (no local template interception) and survive epoch bump.
   const body = makeBodyStub();
   const { core } = await makeDaemon(t, { body, owners: new OwnerRegistry({ owners: ['Alex'] }), syncWaitMs: 5000 });
-  const send1 = Promise.withResolvers();
-  body.chat = () => send1.promise;
+  const localChats = [];
+  body.chat = (line) => { localChats.push(line); return Promise.resolve(); };
   const curA = core.events.seq;
   body.playerChat('Alex', '在吗？');
   const pA1 = await core.call('get_events', { after: curA, wait_s: 0, wait_mode: 'attention' });
-  assert.equal(pA1.events.some((e) => e.type === 'query'), false);
-  send1.reject(new Error('chat drop'));
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal((await core.call('get_events', { after: pA1.next_cursor, wait_s: 0, wait_mode: 'attention' })).events.find((e) => e.type === 'query' && e.text === '在吗？')?.local_answered, false);
+  assert.equal(pA1.events.find((e) => e.type === 'query' && e.text === '在吗？')?.local_answered, false);
+  assert.deepEqual(localChats, []);
 
-  const send2 = Promise.withResolvers();
-  body.chat = () => send2.promise;
   const curC = core.events.seq;
   body.playerChat('Alex', '血量多少？');
   core.bumpEpoch('respawn');
-  send2.resolve();
-  await new Promise((r) => setTimeout(r, 10));
-  assert.ok((await core.call('get_events', { after: curC, wait_s: 0, wait_mode: 'attention' })).events.some((e) => e.type === 'query' && e.text === '血量多少？' && e.local_answer_pending === undefined));
-  body.chat = () => Promise.resolve();
+  assert.ok((await core.call('get_events', { after: curC, wait_s: 0, wait_mode: 'attention' })).events.some((e) => e.type === 'query' && e.text === '血量多少？' && e.local_answered === false));
+  assert.deepEqual(localChats, []);
 
   // wakeFilter wakes on respawn/ready and skips connecting/spawning; auto-dedup & bounded retention.
   const a1 = core.events.seq;

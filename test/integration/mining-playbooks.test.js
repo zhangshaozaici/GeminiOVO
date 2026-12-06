@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { validateCapabilityArgs } from '../../dist/contracts/capabilities.js';
 import { validatePlaybookParams } from '../../dist/contracts/playbooks.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { AUTONOMY_TIERS } from '../../dist/body/autonomy-stack.js';
 import { DaemonCore } from '../../dist/daemon/index.js';
 import { ScriptRunner } from '../../dist/runner/index.js';

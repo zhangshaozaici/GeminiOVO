@@ -1,3 +1,4 @@
+import { lstatSync } from 'node:fs';
 import { link, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -61,7 +62,33 @@ export function isValidSecretHex(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 }
 
+export function assertSafeSecretStat(
+  st: { isSymbolicLink(): boolean; isFile(): boolean; mode: number },
+  secretPath: string,
+  platform: string = process.platform,
+): void {
+  if (st.isSymbolicLink()) {
+    throw new Error(`Shared secret at "${secretPath}" must not be a symbolic link.`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`Shared secret at "${secretPath}" must be a regular file.`);
+  }
+  if (platform !== 'win32' && (st.mode & 0o077) !== 0) {
+    throw new Error(
+      `Shared secret at "${secretPath}" has unsafe permissions (mode 0${(st.mode & 0o777).toString(8)}); expected 0600.`,
+    );
+  }
+}
+
 async function readValidSecret(secretPath: string) {
+  let st;
+  try {
+    st = lstatSync(secretPath);
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+    throw err;
+  }
+  assertSafeSecretStat(st, secretPath);
   try {
     const content = (await readFile(secretPath, 'utf8')).trim();
     return isValidSecretHex(content) ? content : null;

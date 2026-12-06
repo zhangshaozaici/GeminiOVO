@@ -4,12 +4,11 @@ import { EventEmitter, getEventListeners } from 'node:events';
 import { createRequire } from 'node:module';
 import { Vec3 } from 'vec3';
 import minecraftData from 'minecraft-data';
-import pathfinder from 'mineflayer-pathfinder';
 import { EFFECT_CERTAINTY as FX } from '../../dist/contracts/index.js';
 import { BlockWritePolicy } from '../../dist/policy/block-write-policy.js';
 import { PlacementVerifier } from '../../dist/body/placement-verifier.js';
 import { chooseMiningTool } from '../../dist/body/policies.js';
-import { moveExecutorMethods } from '../../dist/body/v5/move-executor.js';
+import { executeMove } from '../../dist/body/v5/move-executor.js';
 import { createMineflayerDriver } from '../../dist/body/mineflayer-driver.js';
 import {
   EntityIndex, Executor, Goals, GoalSet, JourneyOrchestrator, Locomotion, NavigationEngine, NavigationMovements,
@@ -44,7 +43,6 @@ const Block = require('prismarine-block')('1.20.1');
 const { Physics, PlayerState } = require('prismarine-physics');
 const ChunkColumn = require('prismarine-chunk')('1.20.1');
 const World = require('prismarine-world')('1.20.1');
-const pfProto = Object.getOwnPropertyDescriptors(pathfinder.Movements.prototype);
 const v = (x, y = 64, z = 0) => new Vec3(x, y, z);
 const p3 = (x, y = 64, z = 0) => ({ x, y, z });
 const key = ({ x, y, z }) => `${x},${y},${z}`;
@@ -300,8 +298,8 @@ test('routeSpec, safeClearance, TerrainView descriptors/fences/skyCache, corrido
     operation: (_c, fn) => fn({ bot: { entity: { position: p3(0.5, 64, 0.5), onGround: true }, inventory: { slots: [] }, game: { dimension: 'overworld' } }, guard() {}, signal: new AbortController().signal, isReflex: false }),
     runNavigation: async (_g, spec) => { captured.push(spec); return { reached: true, pos: p3(5.5, 64, 0.5), edits: { broken: 0, placed: 0, opened: 0 }, effects: 'confirmed' }; },
   };
-  await moveExecutorMethods.v5Move.call(fakeDriver, { to: p3(5), route: 'safe' });
-  await moveExecutorMethods.v5Move.call(fakeDriver, { to: p3(5), route: 'safe', maxBreak: 1, maxPlace: 1 });
+  await executeMove(fakeDriver, { to: p3(5), route: 'safe' });
+  await executeMove(fakeDriver, { to: p3(5), route: 'safe', maxBreak: 1, maxPlace: 1 });
   assert.deepEqual([captured[0].maxBreak, captured[0].maxPlace, captured[1].maxBreak, captured[1].maxPlace], [0, 0, 1, 1]);
   const c = course(({ y }) => (y < 64 ? 'stone' : 'air'));
   for (const n of ['sand', 'gravel', 'mud', 'deepslate', 'tuff']) assert.deepEqual([safeClearance(c.terrain.describe(n), { bank: true }), safeClearance(c.terrain.describe(n))], [true, false]);
@@ -648,7 +646,7 @@ test('dismount physics guard/set_passengers/entityGone and water-and-boat breath
   const w = new NavWorld(), bot = new EventEmitter(), client = Object.assign(new EventEmitter(), { state: 'play', write() {} });
   const boat = { id: 42, passengers: [] }, raft = { id: 43, passengers: [] }, ent = { id: 1, position: v(0.5, 64, 0.5), velocity: v(0, 0, 0), effects: {}, yaw: 0, pitch: 0, vehicle: null };
   Object.assign(bot, { _client: client, registry: data, version: '1.20.1', inventory: { slots: [] }, blockAt: (p) => w.raw(p), supportFeature: data.supportFeature, entity: ent, entities: { 1: ent, 42: boat, 43: raft }, isAlive: true, vehicle: null });
-  createGuardedPhysicsPlugin()(bot, { physicsEnabled: true }); assert.equal(installDismountFix(bot), bot);
+  createGuardedPhysicsPlugin()(bot, { physicsEnabled: true }); assert.equal(typeof installDismountFix(bot), 'function');
   let ticks = 0; const dismounts = []; bot.on('physicsTick', () => ticks++); bot.on('dismount', (veh) => dismounts.push(veh));
   const pump = () => { const b = ticks; now += 55; tickFn(); return ticks - b; };
   bot.emit('login'); client.emit('position', { ...xyz(v(0.5, 64, 0.5)), flags: 0, yaw: 0, pitch: 0, teleportId: 1 }); assert.ok(pump() > 0);
@@ -801,7 +799,6 @@ test('Executor doors, dig receipts, pillar/DigAndPillar/PillarExit and BridgeAcr
 
 // 11. NavigationEngine lifecycle: probe, directAim, forcedMove, interruption, timeout, prefix splice, oscillation, onlySatisfyingCell, entities
 test('NavigationEngine probe, directAim, forcedMove, interruption, prefix continuation, oscillation, onlySatisfyingCell and entity avoidance', async (t) => {
-  assert.deepEqual(Object.getOwnPropertyDescriptors(pathfinder.Movements.prototype), pfProto);
   const pw = new NavWorld({ length: 14, width: 2, ceiling: 66 }); pw.put(v(5, 64, 1), 'oak_log'); pw.put(v(9, 64, 1), 'oak_log');
   const gs = new GoalSet({ kind: 'face', targets: [{ id: 'a', ref: v(5, 64, 1) }, { id: 'b', ref: v(9, 64, 1) }], route: 'safe', selection: 'work_local', constraints: { mode: 'dig' } });
   const pr = await pw.engine.probe(gs, {}, pw.ctx);

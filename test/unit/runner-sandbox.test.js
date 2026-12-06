@@ -846,3 +846,41 @@ test('ChildProcessEngine warm-pool lifecycle, quiescence, handoff, fallback, rep
   pStart('return 2;');
   assert.deepEqual([await pNext(), await pClosed], [undefined, [1, null]]);
 });
+
+test('ScriptRunner IPC inactivity watchdog kills synchronous infinite loops while sparing slow in-flight host RPCs', async (t) => {
+  const runner = new ScriptRunner({ wallMs: 60_000, idleTimeoutMs: 250, overrideDir: null });
+  t.after(() => runner.close());
+
+  // 1. Pure synchronous infinite loop with 0 in-flight RPCs is SIGKILLed well before wallMs.
+  const loopRes = await runner.run('while (true) {}', () => ({}), { wallMs: 60_000, idleTimeoutMs: 250 });
+  assert.equal(loopRes.state, 'error');
+  assert.equal(loopRes.error?.code, E.TIMEOUT);
+  assert.match(loopRes.error?.message ?? '', /inactivity/i);
+  assert.ok(loopRes.elapsed_ms < 1500, `expected <1500ms, got ${loopRes.elapsed_ms}ms`);
+
+  // 2. Slow in-flight host RPC exceeding idleTimeoutMs is NOT killed while awaiting Body.
+  const slowRes = await runner.run(
+    'const r = await mc.wait({ durationMs: 350 }); return { ok: true, waited: r.waited };',
+    async () => { await delay(350); return { waited: true, effects: 'confirmed' }; },
+    { wallMs: 60_000, idleTimeoutMs: 120 },
+  );
+  assert.equal(slowRes.state, 'ok', JSON.stringify(slowRes.error));
+  assert.deepEqual(slowRes.returned, { ok: true, waited: true });
+
+  // 3. Watchdog resumes once in-flight RPC completes and kills a subsequent infinite loop.
+  const afterRpcLoop = await runner.run(
+    'await mc.wait({ durationMs: 200 }); while (true) {}',
+    async () => { await delay(200); return { effects: 'confirmed' }; },
+    { wallMs: 60_000, idleTimeoutMs: 150 },
+  );
+  assert.equal(afterRpcLoop.state, 'error');
+  assert.equal(afterRpcLoop.error?.code, E.TIMEOUT);
+  assert.ok(afterRpcLoop.elapsed_ms >= 180 && afterRpcLoop.elapsed_ms < 1500, `unexpected elapsed_ms=${afterRpcLoop.elapsed_ms}`);
+
+  // 4. Explicit opt-out (0 or null) disables inactivity watchdog; negative values reject with BAD_ARGUMENT.
+  const noIdle = await runner.run('return 99;', () => ({}), { idleTimeoutMs: 0 });
+  assert.deepEqual([noIdle.state, noIdle.returned], ['ok', 99]);
+  const nullIdle = await runner.run('return 100;', () => ({}), { idleTimeoutMs: null });
+  assert.deepEqual([nullIdle.state, nullIdle.returned], ['ok', 100]);
+  assert.throws(() => runner.start('return 1;', () => ({}), { idleTimeoutMs: -5 }), { code: E.BAD_ARGUMENT });
+});

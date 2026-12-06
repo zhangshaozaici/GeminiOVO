@@ -1,8 +1,250 @@
 import { randomBytes } from 'node:crypto';
 import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { renameWithRetry } from '../contracts/index.js';
+import { SCRIPT_CAPABILITIES, renameWithRetry } from '../contracts/index.js';
 import { computeDiagnosis, sanitizeMetricTag } from './metrics-report.js';
+import {
+  RollingStats,
+  type RollingStatsSummary,
+  estimateTokens,
+  estimateTokensFromSizes,
+  incrementBoundedCounter,
+} from './metrics/rolling-stats.js';
+import { asRecord, isRecord, type UnknownRecord } from './types.js';
+
+export { RollingStats, estimateTokens, estimateTokensFromSizes };
+
+export interface ReflexActionBucket {
+  calls: number;
+  succeeded: number;
+  progressed?: number;
+  partial?: number;
+  no_op?: number;
+  failed: number;
+  last_tier?: unknown;
+}
+
+export interface RecentJobRecord {
+  at: string;
+  job_id: string | null;
+  state: unknown;
+  effects: unknown;
+  synced: boolean;
+  elapsed_ms: number;
+  api_calls: number;
+  had_input: boolean;
+  top_cap: string | null;
+  issue: string | null;
+}
+
+export interface RecentIssueRecord {
+  at: string;
+  job_id: string | null;
+  kind: 'capability' | 'reflex';
+  id: string;
+  sub: string | null;
+  duration_ms: number;
+  dispatch: unknown;
+  effects: unknown;
+  error_code: unknown;
+  reason: string | null;
+  missing_evidence: string[];
+}
+
+export interface CapabilityOutcomeFlags {
+  blocked?: boolean;
+  partial?: boolean;
+  unconfirmed?: boolean;
+  knownRejected?: boolean;
+  [key: string]: unknown;
+}
+
+export interface WriteDispatchContext {
+  dispatch?: unknown;
+  effects?: unknown;
+  errorCode?: unknown;
+  outcome?: CapabilityOutcomeFlags | null;
+  confirmed?: unknown;
+}
+
+export interface ToolCallMetricsInput {
+  name?: string;
+  requestChars?: number;
+  responseChars?: number;
+  requestTokens?: number;
+  responseTokens?: number;
+  durationMs?: number;
+  errorCode?: unknown;
+  countScriptError?: boolean;
+}
+
+export interface RuntimeRenderMetricsInput {
+  rawChars?: number;
+  projectedChars?: number;
+  fullChars?: number;
+  emittedChars?: number;
+  fullReason?: string | null;
+}
+
+export interface StdioEmitMetricsInput {
+  frames?: unknown;
+  chars?: unknown;
+  bytes?: unknown;
+}
+
+export interface NavigationDiagnosticsInput {
+  shortStalls?: unknown;
+  headingReversals?: unknown;
+  searchBudgetCause?: unknown;
+  diagnosis?: unknown;
+  reason?: unknown;
+}
+
+export interface ScriptSourceMetricsInput {
+  mode?: unknown;
+  chars?: unknown;
+}
+
+export interface RunnerPhasesInput {
+  worker_reused?: unknown;
+  fork_to_ready_ms?: unknown;
+}
+
+export interface LootCollectionInput {
+  digObtained?: unknown;
+  digUncollected?: unknown;
+  dropCollected?: unknown;
+  dropEvents?: unknown;
+}
+
+export interface DiscardMetricsInput {
+  count?: unknown;
+  stacks?: unknown;
+}
+
+export interface RecollectedJunkInput {
+  count?: unknown;
+  events?: unknown;
+}
+
+export interface CombatWeaponSwapInput {
+  count?: unknown;
+}
+
+export interface MissionMetricsInput {
+  escalated?: boolean;
+  segments?: unknown;
+  completed?: boolean;
+}
+
+export interface CompanionChatInput {
+  kind?: unknown;
+  latencyMs?: unknown;
+  duringJob?: boolean;
+}
+
+export interface JobFinishedDeliveryInput {
+  chars?: unknown;
+  duplicate?: boolean;
+  autoAcked?: boolean;
+  savedChars?: unknown;
+}
+
+export interface CapabilityMetricsInput {
+  id?: string;
+  sub?: unknown;
+  kind?: unknown;
+  durationMs?: unknown;
+  startedAt?: unknown;
+  endedAt?: unknown;
+  errorCode?: unknown;
+  outcome?: string | CapabilityOutcomeFlags | null;
+  confirmed?: unknown;
+  confirmMs?: unknown;
+  phases?: UnknownRecord;
+  dispatch?: unknown;
+  effects?: unknown;
+  reason?: unknown;
+  missingEvidence?: unknown;
+  fenced?: boolean;
+  cursorUnknown?: boolean;
+  goalMet?: unknown;
+  diagnosis?: unknown;
+  jobId?: unknown;
+  foregroundMode?: unknown;
+}
+
+export interface ReflexMetricsInput {
+  action?: unknown;
+  tier?: unknown;
+  silent?: boolean;
+  ok?: boolean;
+  threw?: boolean;
+  errorCode?: unknown;
+  outcome?: unknown;
+  durationMs?: unknown;
+  preempted?: boolean;
+}
+
+export interface BackoffSuppressionInput {
+  reason?: unknown;
+  count?: unknown;
+}
+
+export interface ReturnEventInput {
+  event?: unknown;
+  reason?: unknown;
+}
+
+export interface ReflexOutcomeInput {
+  kind?: unknown;
+  completed?: unknown;
+  cancelled?: unknown;
+  reason?: unknown;
+}
+
+export interface ProgressReportInput {
+  confirmedUnits?: unknown;
+  firstBlockerCode?: unknown;
+  unconfirmedCount?: unknown;
+}
+
+export interface JobMetricsInput {
+  jobId?: unknown;
+  effects?: unknown;
+  topCap?: unknown;
+  issue?: unknown;
+  synced?: boolean;
+  elapsedMs?: unknown;
+  apiCalls?: number;
+  truncated?: unknown;
+  state?: unknown;
+  phases?: UnknownRecord;
+  prewarmOutcome?: unknown;
+  hadInput?: unknown;
+  countError?: boolean;
+  sourceMode?: unknown;
+  scriptSourceChars?: unknown;
+  script_source_chars?: unknown;
+  stderr_generated_chars?: unknown;
+  stderrGeneratedChars?: unknown;
+  stderr_emitted_chars?: unknown;
+  stderr_emitted_bytes?: unknown;
+  returned_chars_sent?: unknown;
+  returned_bytes_sent?: unknown;
+  stderrEmittedChars?: unknown;
+  stderrEmittedBytes?: unknown;
+  returnedCharsSent?: unknown;
+  returnedBytesSent?: unknown;
+}
+
+export interface MetricsSnapshotOptions {
+  bodyTelemetry?: unknown;
+  eventStats?: unknown;
+  connectionState?: string | null;
+  connectionEpoch?: number;
+  includeDiagnosis?: boolean;
+}
 
 export const TOKEN_ESTIMATION_NOTE =
   'Estimated from MCP JSON payloads (CJK=1, ASCII=0.25); Antigravity host billing tokens are not directly readable by MCP servers.';
@@ -15,7 +257,7 @@ const bodyPhases = ['lease_to_first_rpc_ms', 'lease_to_first_input_ms', 'stall_w
 const zeros = (names: readonly string[]): Record<string, number> => Object.fromEntries(names.map(name => [name, 0]));
 const nonnegative = (n: unknown): n is number => Number.isFinite(n) && (n as number) >= 0;
 const chars = (n: unknown): number => nonnegative(n) ? n : 0;
-const READ_CAPABILITIES = new Set(['mc.observe', 'mc.find', 'mc.wait', 'mc.say']);
+const READ_CAPABILITIES = new Set(SCRIPT_CAPABILITIES.filter((c) => c.kind === 'read').map((c) => c.id));
 const PRE_SEND_ERROR_CODES = new Set([
   'BAD_ARGUMENT',
   'POLICY_DENIED',
@@ -36,57 +278,6 @@ const MAX_RECENT_JOBS = 20;
 const MAX_RECENT_ISSUES = 30;
 const MAX_ACTIVE_INTERVALS = 4096;
 const INVALIDATION_CAUSES = new Set(['changed', 'snapshot_changed', 'world_changed', 'corridor_changed', 'plan_invalidated']);
-
-export function estimateTokens(text: unknown): number {
-  const str = String(text ?? '');
-  if (!str.length) return 0;
-  let nonAscii = 0;
-  for (let i = 0; i < str.length; i++) {
-    if (str.charCodeAt(i) > 0x7f) nonAscii++;
-  }
-  const ascii = str.length - nonAscii;
-  return Math.ceil(nonAscii + ascii * 0.25);
-}
-
-export class RollingStats {
-  capacity: number;
-  samples: number[];
-  calls: number;
-  errors: number;
-
-  constructor(capacity = 100) {
-    this.capacity = capacity;
-    this.samples = [];
-    this.calls = 0;
-    this.errors = 0;
-  }
-
-  record(ms: unknown, isError = false): void {
-    this.calls++;
-    if (isError) this.errors++;
-    if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) {
-      this.samples.push(ms);
-      if (this.samples.length > this.capacity) this.samples.shift();
-    }
-  }
-
-  summary() {
-    const n = this.samples.length;
-    if (n === 0) {
-      return { calls: this.calls, errors: this.errors, avg_ms: 0, p50_ms: 0, p95_ms: 0, max_ms: 0 };
-    }
-    const sorted = [...this.samples].sort((a, b) => a - b);
-    const sum = sorted.reduce((acc, v) => acc + v, 0);
-    return {
-      calls: this.calls,
-      errors: this.errors,
-      avg_ms: round2(sum / n),
-      p50_ms: round2(sorted[Math.floor((n - 1) * 0.5)]),
-      p95_ms: round2(sorted[Math.max(0, Math.ceil(n * 0.95) - 1)]),
-      max_ms: round2(sorted[n - 1]),
-    };
-  }
-}
 
 export class MetricsTracker {
   metricsPath: string | null;
@@ -146,6 +337,7 @@ export class MetricsTracker {
     non_directive_no_interruptions: number;
     tier1_factual: number;
     ambient_lines: number;
+    world_moments: number;
     playbook_narrations: number;
     reply_latency_ms: RollingStats;
   };
@@ -179,10 +371,9 @@ export class MetricsTracker {
       cancelled: number;
       cancel_reasons: Record<string, number>;
     };
-    actions: Record<string, Record<string, any>>;
+    actions: Record<string, ReflexActionBucket>;
     failures: Record<string, number>;
     timing: RollingStats;
-    [key: string]: any;
   };
   progressReports: {
     jobs_with_progress: number;
@@ -200,11 +391,12 @@ export class MetricsTracker {
   navigationIssues: Record<string, number>;
   invalidationCauses: Record<string, number>;
   bodyFluency: { short_stalls: number; heading_reversals: number };
-  recentJobs: Array<Record<string, any>>;
-  recentIssues: Array<Record<string, any>>;
+  recentJobs: RecentJobRecord[];
+  recentIssues: RecentIssueRecord[];
   _lastFlushAt: number;
   _flushTimer: ReturnType<typeof setTimeout> | null;
-  _flushing: Promise<void> | null;
+  _flushChain: Promise<void>;
+  _flushInFlight: number;
 
   constructor({ metricsPath = null, flushIntervalMs = 5000, clock = Date.now }: { metricsPath?: string | null; flushIntervalMs?: number; clock?: () => number } = {}) {
     this.metricsPath = metricsPath;
@@ -291,6 +483,7 @@ export class MetricsTracker {
       non_directive_no_interruptions: 0,
       tier1_factual: 0,
       ambient_lines: 0,
+      world_moments: 0,
       playbook_narrations: 0,
       reply_latency_ms: new RollingStats(100),
     };
@@ -348,7 +541,8 @@ export class MetricsTracker {
     this.recentIssues = [];
     this._lastFlushAt = 0;
     this._flushTimer = null;
-    this._flushing = null;
+    this._flushChain = Promise.resolve();
+    this._flushInFlight = 0;
   }
 
   _bucket(map: Map<string, RollingStats>, key: string): RollingStats {
@@ -360,15 +554,8 @@ export class MetricsTracker {
     return stats;
   }
 
-  _incBounded(obj: Record<string, number>, key: string | null | undefined, cap = MAX_REASON_KEYS): void {
-    if (!key) return;
-    if (Object.hasOwn(obj, key)) {
-      obj[key]++;
-    } else if (Object.keys(obj).length < cap - 1) {
-      obj[key] = 1;
-    } else {
-      obj.__other__ = (obj.__other__ ?? 0) + 1;
-    }
+  _incBounded(obj: Record<string, number>, key: string | null | undefined, cap = MAX_REASON_KEYS, delta = 1): void {
+    incrementBoundedCounter(obj, key, cap, delta);
   }
 
   _subBucket(id: string, sub: unknown) {
@@ -430,7 +617,7 @@ export class MetricsTracker {
     return this._retiredActiveWallMs + openSum + this._untimedActiveWallMs;
   }
 
-  _isKnownRejectedWrite({ dispatch, effects, errorCode, outcome, confirmed }: Record<string, any> = {}): boolean {
+  _isKnownRejectedWrite({ dispatch, effects, errorCode, outcome, confirmed }: WriteDispatchContext = {}): boolean {
     return Boolean(
       dispatch !== 'notSent' &&
       dispatch !== 'inDoubt' &&
@@ -446,7 +633,7 @@ export class MetricsTracker {
     );
   }
 
-  _classifyWriteDispatch({ dispatch, effects, errorCode, outcome, confirmed }: Record<string, any>): string {
+  _classifyWriteDispatch({ dispatch, effects, errorCode, outcome, confirmed }: WriteDispatchContext): string {
     if (dispatch === 'notSent') return 'not_sent';
     if (dispatch === 'inDoubt') return 'in_doubt';
     if (this._isKnownRejectedWrite({ dispatch, effects, errorCode, outcome, confirmed })) {
@@ -458,7 +645,7 @@ export class MetricsTracker {
       return 'sent_confirmed';
     }
     if (errorCode) {
-      if (PRE_SEND_ERROR_CODES.has(errorCode)) return 'not_sent';
+      if (typeof errorCode === 'string' && PRE_SEND_ERROR_CODES.has(errorCode)) return 'not_sent';
       return errorCode === 'UNCONFIRMED_EFFECT' ? 'in_doubt' : 'sent_unknown';
     }
     if (effects === 'unknown' || outcome?.unconfirmed) return 'sent_unknown';
@@ -469,12 +656,11 @@ export class MetricsTracker {
 
   recordError(code: unknown): void {
     if (!code) return;
-    const key = String(code);
-    this.errorCodes[key] = (this.errorCodes[key] ?? 0) + 1;
+    this._incBounded(this.errorCodes, String(code));
   }
 
   recordToolCall({
-    name,
+    name = '',
     requestChars = 0,
     responseChars = 0,
     requestTokens,
@@ -482,7 +668,7 @@ export class MetricsTracker {
     durationMs = 0,
     errorCode = null,
     countScriptError = true,
-  }: Record<string, any> = {}): void {
+  }: ToolCallMetricsInput = {}): void {
     this.mcpCallsTotal++;
     this.requestChars += requestChars;
     this.responseChars += responseChars;
@@ -495,16 +681,16 @@ export class MetricsTracker {
     }
   }
 
-  recordRuntimeRender({ rawChars, projectedChars, fullChars = projectedChars ?? rawChars ?? 0, emittedChars = 0, fullReason }: Record<string, any> = {}): void {
+  recordRuntimeRender({ rawChars, projectedChars, fullChars = projectedChars ?? rawChars ?? 0, emittedChars = 0, fullReason }: RuntimeRenderMetricsInput = {}): void {
     this.runtimeState.renders++;
     this.runtimeState.full_chars += chars(fullChars);
     this.runtimeState.raw_chars += chars(rawChars ?? fullChars);
     this.runtimeState.projected_chars += chars(projectedChars ?? fullChars);
     this.runtimeState.emitted_chars += chars(emittedChars);
-    if (fullReason) this.fullRenderReasons[fullReason] = (this.fullRenderReasons[fullReason] ?? 0) + 1;
+    if (fullReason) this._incBounded(this.fullRenderReasons, String(fullReason));
   }
 
-  recordStdioEmit({ frames = 1, chars: emittedChars = 0, bytes = 0 }: Record<string, any> = {}): void {
+  recordStdioEmit({ frames = 1, chars: emittedChars = 0, bytes = 0 }: StdioEmitMetricsInput = {}): void {
     this.stdio.frames += chars(frames);
     this.stdio.chars += chars(emittedChars);
     this.stdio.bytes += chars(bytes);
@@ -516,21 +702,22 @@ export class MetricsTracker {
     searchBudgetCause,
     diagnosis = null,
     reason = null,
-  }: Record<string, any> = {}): void {
-    const cause = reason ?? diagnosis?.code;
+  }: NavigationDiagnosticsInput = {}): void {
+    const diagRec = asRecord(diagnosis);
+    const cause = reason ?? diagRec?.code;
     const issue = typeof cause === 'string' ? cause.split(':')[0] : null;
     if (issue && Object.hasOwn(this.navigationIssues, issue)) this.navigationIssues[issue]++;
-    const stalls = shortStalls ?? diagnosis?.shortStalls;
+    const stalls = shortStalls ?? diagRec?.shortStalls;
     if (typeof stalls === 'number' && Number.isFinite(stalls) && stalls > 0) {
       this.bodyFluency.short_stalls += Math.floor(stalls);
     }
-    const reversals = headingReversals ?? diagnosis?.headingReversals;
+    const reversals = headingReversals ?? diagRec?.headingReversals;
     if (typeof reversals === 'number' && Number.isFinite(reversals) && reversals > 0) {
       this.bodyFluency.heading_reversals += Math.floor(reversals);
     }
 
-    const seenInvalidations = new Set();
-    const recordInvalidation = (rawTag: any) => {
+    const seenInvalidations = new Set<string>();
+    const recordInvalidation = (rawTag: unknown) => {
       if (!rawTag) return;
       const cleanTag = sanitizeMetricTag(String(rawTag), null);
       if (!cleanTag || !INVALIDATION_CAUSES.has(cleanTag) || seenInvalidations.has(cleanTag)) return;
@@ -538,7 +725,7 @@ export class MetricsTracker {
       this._incBounded(this.invalidationCauses, cleanTag, MAX_SEARCH_BUDGET_CAUSES);
     };
 
-    const normalizeCause = (raw: any) => {
+    const normalizeCause = (raw: unknown): string | null => {
       if (!raw) return null;
       const clean = sanitizeMetricTag(String(raw).replace(/^search_budget[:_]/, ''), null);
       return clean && clean !== 'search_budget' ? clean : null;
@@ -547,21 +734,21 @@ export class MetricsTracker {
     if (typeof reason === 'string' && INVALIDATION_CAUSES.has(reason)) {
       recordInvalidation(reason);
     }
-    if (diagnosis && typeof diagnosis === 'object') {
-      if (typeof diagnosis.code === 'string' && INVALIDATION_CAUSES.has(diagnosis.code)) {
-        recordInvalidation(diagnosis.code);
+    if (diagRec) {
+      if (typeof diagRec.code === 'string' && INVALIDATION_CAUSES.has(diagRec.code)) {
+        recordInvalidation(diagRec.code);
       }
-      if (typeof diagnosis.transientReason === 'string' && INVALIDATION_CAUSES.has(diagnosis.transientReason)) {
-        recordInvalidation(diagnosis.transientReason);
+      if (typeof diagRec.transientReason === 'string' && INVALIDATION_CAUSES.has(diagRec.transientReason)) {
+        recordInvalidation(diagRec.transientReason);
       }
     }
 
-    let rawCause = searchBudgetCause ?? null;
+    let rawCause: unknown = searchBudgetCause ?? null;
     if (!rawCause && typeof reason === 'string' && reason.startsWith('search_budget:')) {
       rawCause = reason.slice('search_budget:'.length);
     }
-    if (!rawCause && diagnosis && typeof diagnosis === 'object') {
-      const cand = diagnosis.subCause ?? (reason === 'search_budget' ? diagnosis.transientReason : null);
+    if (!rawCause && diagRec) {
+      const cand = diagRec.subCause ?? (reason === 'search_budget' ? diagRec.transientReason : null);
       if (cand && cand !== 'search_budget') rawCause = cand;
     }
     if (rawCause) {
@@ -601,7 +788,7 @@ export class MetricsTracker {
     this.delivery.returned_emitted_bytes += chars(emittedBytes);
   }
 
-  recordScriptSource({ mode = 'code', chars: sourceChars = 0 }: Record<string, any> = {}): void {
+  recordScriptSource({ mode = 'code', chars: sourceChars = 0 }: ScriptSourceMetricsInput = {}): void {
     const n = chars(sourceChars);
     if (mode === 'playbook') {
       this.scriptSource.playbook_jobs++;
@@ -617,43 +804,44 @@ export class MetricsTracker {
   }
 
   recordForegroundStep(mode: string, failed: boolean): void {
-    const row=this.foreground[mode==='playbook' ? 'playbook' : 'inline'];
+    const row = this.foreground[mode === 'playbook' ? 'playbook' : 'inline'];
     row.steps++;
     if (failed) row.failed_steps++;
   }
 
-  recordRunnerPhases({ worker_reused, fork_to_ready_ms }: Record<string, any> = {}): void {
-    if (worker_reused===true) this.workerStarts.warm_reuses++;
-    else if (worker_reused===false) {
+  recordRunnerPhases(input: RunnerPhasesInput | null | undefined = {}): void {
+    const { worker_reused, fork_to_ready_ms } = input ?? {};
+    if (worker_reused === true) this.workerStarts.warm_reuses++;
+    else if (worker_reused === false) {
       this.workerStarts.cold_forks++;
-      this.recordPhaseTiming('cold_fork_to_ready_ms',fork_to_ready_ms);
+      this.recordPhaseTiming('cold_fork_to_ready_ms', fork_to_ready_ms);
     }
   }
 
-  recordLootCollection({ digObtained = 0, digUncollected = 0, dropCollected = 0, dropEvents = 0 }: Record<string, any> = {}): void {
+  recordLootCollection({ digObtained = 0, digUncollected = 0, dropCollected = 0, dropEvents = 0 }: LootCollectionInput = {}): void {
     this.lootAndCombat.dig_obtained_items += chars(digObtained);
     this.lootAndCombat.dig_uncollected_drops += chars(digUncollected);
     this.lootAndCombat.drop_collected_items += chars(dropCollected);
     this.lootAndCombat.drop_collected_events += chars(dropEvents);
   }
 
-  recordDiscard({ count = 0, stacks = 1 }: Record<string, any> = {}): void {
+  recordDiscard({ count = 0, stacks = 1 }: DiscardMetricsInput = {}): void {
     if (chars(count) <= 0 && chars(stacks) <= 0) return;
     this.lootAndCombat.discarded_items += chars(count);
     this.lootAndCombat.discarded_stacks += chars(stacks);
   }
 
-  recordRecollectedJunk({ count = 0, events = 1 }: Record<string, any> = {}): void {
+  recordRecollectedJunk({ count = 0, events = 1 }: RecollectedJunkInput = {}): void {
     if (chars(count) <= 0 && chars(events) <= 0) return;
     this.lootAndCombat.recollected_junk_items += chars(count);
     this.lootAndCombat.recollected_junk_events += chars(events);
   }
 
-  recordCombatWeaponSwap({ count = 1 }: Record<string, any> = {}): void {
+  recordCombatWeaponSwap({ count = 1 }: CombatWeaponSwapInput = {}): void {
     this.lootAndCombat.combat_weapon_swaps += chars(count);
   }
 
-  recordMission({ escalated = false, segments = 1, completed = !escalated }: Record<string, any> = {}): void {
+  recordMission({ escalated = false, segments = 1, completed = !escalated }: MissionMetricsInput = {}): void {
     this.missions.total++;
     if (escalated) this.missions.escalated++;
     else if (completed) this.missions.completed++;
@@ -661,27 +849,29 @@ export class MetricsTracker {
   }
 
   recordBodyState(state: string): void {
-    if (Object.hasOwn(this.bodyStates,state)) this.bodyStates[state]++;
+    if (Object.hasOwn(this.bodyStates, state)) this.bodyStates[state]++;
   }
 
   recordRecoveryLookup(): void { this.receiptOutcomes.recovery_lookups++; }
 
-  recordReceiptTotals(source: unknown, totals: Record<string, any> | null | undefined): void {
+  recordReceiptTotals(source: unknown, totals: unknown): void {
     // A lost HTTP response or out-of-order piggyback must not count a flush twice.
-    if (typeof source!=='string' || !/^[a-f0-9]{32}$/.test(source) || !totals) return;
-    const previous=this.bridgeReceipts.get(source)??{};
+    const totalRec = asRecord(totals);
+    if (typeof source !== 'string' || !/^[a-f0-9]{32}$/.test(source) || !totalRec) return;
+    const previous = this.bridgeReceipts.get(source) ?? {};
     for (const key of Object.keys(this.receiptOutcomes)) {
-      if (key==='recovery_lookups') continue; // Only the Daemon observes an actual lookup.
-      const n=totals[key], last=previous[key]??0;
-      if (Number.isSafeInteger(n) && n>last) {
-        this.receiptOutcomes[key]+=n-last;
-        previous[key]=n;
+      if (key === 'recovery_lookups') continue; // Only the Daemon observes an actual lookup.
+      const n = totalRec[key];
+      const last = previous[key] ?? 0;
+      if (typeof n === 'number' && Number.isSafeInteger(n) && n > last) {
+        this.receiptOutcomes[key] += n - last;
+        previous[key] = n;
       }
     }
     if (!this.bridgeReceipts.has(source) && this.bridgeReceipts.size >= 256) {
       this.bridgeReceipts.delete(this.bridgeReceipts.keys().next().value!);
     }
-    this.bridgeReceipts.set(source,previous);
+    this.bridgeReceipts.set(source, previous);
   }
 
   _recordBridgeCorrelation(jobId: unknown, requestId: unknown): void {
@@ -699,22 +889,22 @@ export class MetricsTracker {
     }
   }
 
-  recordBridgeTiming(sourceOrTiming: any, maybeSamples?: any): void {
-    let defaultSource = null;
-    let timingObj = null;
-    let samples = null;
+  recordBridgeTiming(sourceOrTiming: unknown, maybeSamples?: unknown): void {
+    let defaultSource: string | null = null;
+    let timingObj: UnknownRecord | null = null;
+    let samples: unknown[] | null = null;
 
     if (typeof sourceOrTiming === 'string') {
       defaultSource = sourceOrTiming.length > 0 ? sourceOrTiming : null;
       if (Array.isArray(maybeSamples)) {
         samples = maybeSamples;
-      } else if (maybeSamples && typeof maybeSamples === 'object') {
+      } else if (isRecord(maybeSamples)) {
         timingObj = maybeSamples;
         samples = Array.isArray(maybeSamples.samples) ? maybeSamples.samples : [maybeSamples];
       }
     } else if (Array.isArray(sourceOrTiming)) {
       samples = sourceOrTiming;
-    } else if (sourceOrTiming && typeof sourceOrTiming === 'object') {
+    } else if (isRecord(sourceOrTiming)) {
       timingObj = sourceOrTiming;
       if (typeof sourceOrTiming.source === 'string' && sourceOrTiming.source.length > 0) {
         defaultSource = sourceOrTiming.source;
@@ -725,11 +915,12 @@ export class MetricsTracker {
     if (!samples || samples.length === 0) return;
 
     let acceptedCount = 0;
-    for (const item of samples) {
-      if (!item || typeof item !== 'object') continue;
+    for (const rawItem of samples) {
+      const item = asRecord(rawItem);
+      if (!item) continue;
       const sampleSource = typeof item.source === 'string' && item.source.length > 0 ? item.source : defaultSource;
       const seq = item.seq;
-      if (Number.isSafeInteger(seq)) {
+      if (typeof seq === 'number' && Number.isSafeInteger(seq)) {
         const srcKey = sampleSource ?? '__default__';
         const lastSeq = this.lastBridgeTimingSeqBySource.get(srcKey) ?? 0;
         if (seq <= lastSeq) continue;
@@ -758,7 +949,7 @@ export class MetricsTracker {
     }
   }
 
-  recordCompanionChat({ kind, latencyMs, duringJob = false }: Record<string, any> = {}): void {
+  recordCompanionChat({ kind, latencyMs, duringJob = false }: CompanionChatInput = {}): void {
     switch (kind) {
       case 'owner_query':
         this.companionChat.owner_queries++;
@@ -773,6 +964,9 @@ export class MetricsTracker {
       case 'ambient':
         this.companionChat.ambient_lines++;
         break;
+      case 'world_moment':
+        this.companionChat.world_moments++;
+        break;
       case 'playbook_narration':
         this.companionChat.playbook_narrations++;
         break;
@@ -784,14 +978,15 @@ export class MetricsTracker {
     }
   }
 
-  recordJobFinishedDelivery({ chars: length = 0, duplicate = false, autoAcked = false, savedChars = 0 }: Record<string, any> = {}): void {
+  recordJobFinishedDelivery({ chars: length = 0, duplicate = false, autoAcked = false, savedChars = 0 }: JobFinishedDeliveryInput = {}): void {
     this.delivery[duplicate ? 'job_finished_dup_chars' : 'job_finished_first_chars'] += chars(length);
     if (autoAcked) this.delivery.job_finished_auto_acked_chars += chars(length);
-    if (savedChars > 0) this.delivery.job_finished_dedup_saved_chars += chars(savedChars);
+    const saved = chars(savedChars);
+    if (saved > 0) this.delivery.job_finished_dedup_saved_chars += saved;
   }
 
   recordCapability({
-    id,
+    id = '',
     sub = null,
     kind = null,
     durationMs = 0,
@@ -812,13 +1007,13 @@ export class MetricsTracker {
     diagnosis = null,
     jobId = null,
     foregroundMode = null,
-  }: Record<string, any> = {}): void {
+  }: CapabilityMetricsInput = {}): void {
     const hasInterval = typeof startedAt === 'number' && typeof endedAt === 'number' &&
       Number.isFinite(startedAt) && Number.isFinite(endedAt) && endedAt >= startedAt;
     const effectiveDurationMs = nonnegative(durationMs)
       ? durationMs
       : (hasInterval ? endedAt - startedAt : 0);
-    if (foregroundMode) this.foreground[foregroundMode==='playbook' ? 'playbook' : 'inline'].action_ms+=effectiveDurationMs;
+    if (foregroundMode) this.foreground[foregroundMode === 'playbook' ? 'playbook' : 'inline'].action_ms += effectiveDurationMs;
     this._bucket(this.capStats, id).record(effectiveDurationMs, Boolean(errorCode));
     if (id) {
       this.timeBreakdown.cap_work_sum_ms += chars(effectiveDurationMs);
@@ -833,7 +1028,9 @@ export class MetricsTracker {
     if (diagnosis || (typeof reason === 'string' && (id === 'mc.move' || reason.startsWith('search_budget:') || INVALIDATION_CAUSES.has(reason)))) {
       this.recordNavigationDiagnostics({ diagnosis, reason });
     }
-    const flags = outcome && typeof outcome === 'string' ? { [outcome]: true } : outcome;
+    const flags: CapabilityOutcomeFlags | null = typeof outcome === 'string'
+      ? { [outcome]: true }
+      : (isRecord(outcome) ? outcome : null);
     const isWrite = kind === 'write' || (kind == null && !READ_CAPABILITIES.has(id));
     const isKnownRejected = isWrite && this._isKnownRejectedWrite({ dispatch, effects, errorCode, outcome: flags, confirmed });
     const isUnconfirmedOutcome = Boolean(flags?.unconfirmed && !isKnownRejected);
@@ -842,9 +1039,10 @@ export class MetricsTracker {
     }
     if (errorCode) {
       this.recordError(errorCode);
-      if (!this.capabilityErrors.has(id)) this.capabilityErrors.set(id, Object.create(null));
-      const row = this.capabilityErrors.get(id)!;
-      row[errorCode] = (row[errorCode] ?? 0) + 1;
+      const capErrKey = this.capabilityErrors.has(id) || this.capabilityErrors.size < MAX_REASON_KEYS - 1 ? id : '__other__';
+      if (!this.capabilityErrors.has(capErrKey)) this.capabilityErrors.set(capErrKey, Object.create(null));
+      const row = this.capabilityErrors.get(capErrKey)!;
+      this._incBounded(row, String(errorCode));
     } else if ((flags || isKnownRejected) && id) {
       if (flags?.blocked || flags?.partial || isUnconfirmedOutcome || isKnownRejected) {
         let row = this.capabilityOutcomes.get(id);
@@ -878,8 +1076,11 @@ export class MetricsTracker {
       if (cleanReason && (errorCode || flags?.blocked || isKnownRejected || isUnconfirmedOutcome || effects === 'unknown' || fenced || cursorUnknown)) {
         this._incBounded(this.v5BlockReasons, cleanReason);
       }
-      const cleanMissing = Array.isArray(missingEvidence)
-        ? missingEvidence.slice(0, 4).map((m) => sanitizeMetricTag(m, null)).filter(Boolean)
+      const cleanMissing: string[] = Array.isArray(missingEvidence)
+        ? missingEvidence
+            .slice(0, 4)
+            .map((m) => sanitizeMetricTag(m, null))
+            .filter((m): m is string => Boolean(m))
         : [];
       for (const m of cleanMissing) this._incBounded(this.v5MissingEvidence, m);
       if (errorCode || flags?.blocked || isKnownRejected || flags?.partial || isUnconfirmedOutcome || fenced || cursorUnknown || effects === 'unknown') {
@@ -900,13 +1101,20 @@ export class MetricsTracker {
     }
   }
 
-  recordReflex({ action, tier = null, silent = false, ok = true, threw = false, errorCode = null, outcome = null, durationMs = 0, preempted = false }: Record<string, any> = {}): void {
+  recordReflex({ action, tier = null, silent = false, ok = true, threw = false, errorCode = null, outcome = null, durationMs = 0, preempted = false }: ReflexMetricsInput = {}): void {
     const isPreempted = Boolean(preempted || outcome === 'preempted');
     const failed = !ok || Boolean(errorCode) || Boolean(threw);
-    const result = failed ? 'failed' : outcome==='PROGRESS' ? 'progressed' : outcome==='PARTIAL' ? 'partial' :
-      outcome==='NO_OP' ? 'no_op' : 'succeeded';
+    const result: 'failed' | 'progressed' | 'partial' | 'no_op' | 'succeeded' = failed
+      ? 'failed'
+      : outcome === 'PROGRESS'
+        ? 'progressed'
+        : outcome === 'PARTIAL'
+          ? 'partial'
+          : outcome === 'NO_OP'
+            ? 'no_op'
+            : 'succeeded';
     this.reflex.total++;
-    if(silent)this.reflex.silent++;
+    if (silent) this.reflex.silent++;
     if (threw) this.reflex.threw++;
     this.reflex[result]++;
     if (isPreempted) {
@@ -915,23 +1123,26 @@ export class MetricsTracker {
     }
     this.reflex.timing.record(durationMs, failed);
     if (action) {
-      const key = String(action);
-      const entry = this.reflex.actions[key] ?? (this.reflex.actions[key] = {
+      const rawKey = String(action);
+      const actionKey = Object.hasOwn(this.reflex.actions, rawKey) || Object.keys(this.reflex.actions).length < MAX_REASON_KEYS - 1
+        ? rawKey
+        : '__other__';
+      const entry = this.reflex.actions[actionKey] ?? (this.reflex.actions[actionKey] = {
         calls: 0,
         succeeded: 0,
         failed: 0,
         ...(tier !== null ? { last_tier: tier } : {}),
       });
       entry.calls++;
-      entry[result]=(entry[result] ?? 0)+1;
+      entry[result] = (entry[result] ?? 0) + 1;
       if (isPreempted) {
-        this.reflex.preempted_actions[key] = (this.reflex.preempted_actions[key] ?? 0) + 1;
+        this._incBounded(this.reflex.preempted_actions, rawKey);
       }
       if (tier !== null) entry.last_tier = tier;
     }
     if (failed) {
       const code = String(errorCode ?? outcome ?? 'FAILED');
-      this.reflex.failures[code] = (this.reflex.failures[code] ?? 0) + 1;
+      this._incBounded(this.reflex.failures, code);
       this._pushRing(this.recentIssues, MAX_RECENT_ISSUES, {
         at: new Date(this.clock()).toISOString(),
         job_id: null,
@@ -948,27 +1159,26 @@ export class MetricsTracker {
     }
   }
 
-  recordBackoffSuppression({ reason = 'unknown', count = 1 }: Record<string, any> = {}): void {
-    const n = Number.isFinite(count) && count > 0 ? Math.floor(count) : 1;
+  recordBackoffSuppression({ reason = 'unknown', count = 1 }: BackoffSuppressionInput = {}): void {
+    const n = typeof count === 'number' && Number.isFinite(count) && count > 0 ? Math.floor(count) : 1;
     this.reflex.backoff_suppressions += n;
     const key = String(reason || 'unknown');
-    this.reflex.backoff_reasons[key] = (this.reflex.backoff_reasons[key] ?? 0) + n;
+    this._incBounded(this.reflex.backoff_reasons, key, MAX_REASON_KEYS, n);
   }
 
-  recordReturnEvent({ event, reason = null }: Record<string, any> = {}): void {
+  recordReturnEvent({ event, reason = null }: ReturnEventInput = {}): void {
     if (event === 'triggered') this.reflex.leash_returns.triggered++;
     else if (event === 'completed') this.reflex.leash_returns.completed++;
     else if (event === 'cancelled') {
       this.reflex.leash_returns.cancelled++;
       if (reason) {
-        const key = String(reason);
-        this.reflex.leash_returns.cancel_reasons[key] = (this.reflex.leash_returns.cancel_reasons[key] ?? 0) + 1;
+        this._incBounded(this.reflex.leash_returns.cancel_reasons, String(reason));
       }
     }
   }
 
-  recordReflexOutcome({ kind, completed = false, cancelled = false, reason = null }: Record<string, any> = {}): void {
-    if (Object.hasOwn(this.reflex.outcomes_recorded, kind)) {
+  recordReflexOutcome({ kind, completed = false, cancelled = false, reason = null }: ReflexOutcomeInput = {}): void {
+    if (typeof kind === 'string' && Object.hasOwn(this.reflex.outcomes_recorded, kind)) {
       this.reflex.outcomes_recorded[kind]++;
     }
     if (kind === 'post_threat_return') {
@@ -977,17 +1187,16 @@ export class MetricsTracker {
     }
   }
 
-  recordProgressReport({ confirmedUnits = 0, firstBlockerCode = null, unconfirmedCount = 0 }: Record<string, any> = {}): void {
+  recordProgressReport({ confirmedUnits = 0, firstBlockerCode = null, unconfirmedCount = 0 }: ProgressReportInput = {}): void {
     this.progressReports.jobs_with_progress++;
-    if (Number.isFinite(confirmedUnits) && confirmedUnits > 0) {
+    if (typeof confirmedUnits === 'number' && Number.isFinite(confirmedUnits) && confirmedUnits > 0) {
       this.progressReports.confirmed_units_total += confirmedUnits;
     }
-    if (Number.isFinite(unconfirmedCount) && unconfirmedCount > 0) {
+    if (typeof unconfirmedCount === 'number' && Number.isFinite(unconfirmedCount) && unconfirmedCount > 0) {
       this.progressReports.unconfirmed_coord_reports += unconfirmedCount;
     }
     if (firstBlockerCode) {
-      const key = String(firstBlockerCode);
-      this.progressReports.first_blockers[key] = (this.progressReports.first_blockers[key] ?? 0) + 1;
+      this._incBounded(this.progressReports.first_blockers, String(firstBlockerCode));
     }
   }
 
@@ -997,9 +1206,11 @@ export class MetricsTracker {
     stderr_generated_chars, stderrGeneratedChars = stderr_generated_chars,
     stderr_emitted_chars, stderr_emitted_bytes, returned_chars_sent, returned_bytes_sent,
     stderrEmittedChars = stderr_emitted_chars, stderrEmittedBytes = stderr_emitted_bytes,
-    returnedCharsSent = returned_chars_sent, returnedBytesSent = returned_bytes_sent }: Record<string, any> = {}): void {
+    returnedCharsSent = returned_chars_sent, returnedBytesSent = returned_bytes_sent }: JobMetricsInput = {}): void {
     this.scripts.jobs_total++;
-    if (Object.hasOwn(this.prewarmOutcomes,prewarmOutcome)) this.prewarmOutcomes[prewarmOutcome]++;
+    if (typeof prewarmOutcome === 'string' && Object.hasOwn(this.prewarmOutcomes, prewarmOutcome)) {
+      this.prewarmOutcomes[prewarmOutcome]++;
+    }
     if (synced) this.scripts.sync_completed++;
     else this.scripts.async_overflow++;
     if (state === 'error' && countError) this.scripts.errored_calls++;
@@ -1008,9 +1219,10 @@ export class MetricsTracker {
     this.scripts.total_api_calls += apiCalls;
     this.scripts.timing.record(elapsedMs, state !== 'ok');
     this.timeBreakdown.script_wall_ms += chars(elapsedMs);
-    this.scriptTruncations.stdout_chars += truncated.stdout_chars ?? 0;
-    this.scriptTruncations.stderr_chars += truncated.stderr_chars ?? 0;
-    this.scriptTruncations.returned_chars += truncated.returned_chars ?? 0;
+    const truncRec = asRecord(truncated);
+    this.scriptTruncations.stdout_chars += chars(truncRec?.stdout_chars);
+    this.scriptTruncations.stderr_chars += chars(truncRec?.stderr_chars);
+    this.scriptTruncations.returned_chars += chars(truncRec?.returned_chars);
     this.delivery.stderr_generated_chars += chars(stderrGeneratedChars ?? stderrEmittedChars);
     if (stderrEmittedChars !== undefined) {
       this.delivery.stderr_emitted_chars += chars(stderrEmittedChars);
@@ -1038,7 +1250,7 @@ export class MetricsTracker {
     }
   }
 
-  snapshot({ bodyTelemetry = null, eventStats = null, connectionState = null, connectionEpoch = 0, includeDiagnosis = true }: Record<string, any> = {}): Record<string, any> {
+  snapshot({ bodyTelemetry = null, eventStats = null, connectionState = null, connectionEpoch = 0, includeDiagnosis = true }: MetricsSnapshotOptions = {}): UnknownRecord {
     const now = this.clock();
     const savedChars = Math.max(0, this.runtimeState.full_chars - this.runtimeState.emitted_chars);
     const savedPct =
@@ -1046,15 +1258,15 @@ export class MetricsTracker {
     const jobsTotal = this.scripts.jobs_total;
     const scriptTiming = this.scripts.timing.summary();
 
-    const tools: Record<string, any> = {};
+    const tools: Record<string, RollingStatsSummary> = {};
     for (const [name, stats] of this.toolStats) tools[name] = stats.summary();
-    const capabilities: Record<string, any> = {};
+    const capabilities: Record<string, RollingStatsSummary> = {};
     for (const [id, stats] of this.capStats) capabilities[id] = stats.summary();
     const capabilityOutcomes = Object.fromEntries(Array.from(this.capabilityOutcomes, ([id, row]) => [id, { ...row }]));
     const capabilityIssueCalls = Object.fromEntries(this.capabilityIssueCalls);
     const activeWallMs = this._activeWallMs();
     const activePlusGapMs = activeWallMs + this.timeBreakdown.handover_idle_gap_ms;
-    const subActions: Record<string, any> = {};
+    const subActions: Record<string, RollingStatsSummary & { blocked: number; partial: number; unconfirmed: number }> = {};
     for (const [k, entry] of this.v5SubStats) {
       subActions[k] = {
         ...entry.rolling.summary(),
@@ -1063,8 +1275,12 @@ export class MetricsTracker {
         unconfirmed: entry.unconfirmed,
       };
     }
+    const bodyTelemetryRec = asRecord(bodyTelemetry);
+    const activeFencedCells = typeof bodyTelemetryRec?.active_fenced_cells === 'number' && Number.isFinite(bodyTelemetryRec.active_fenced_cells)
+      ? bodyTelemetryRec.active_fenced_cells
+      : 0;
 
-    const out: Record<string, any> = {
+    const out: UnknownRecord = {
       uptime_ms: Math.max(0, now - this.startedAt),
       collected_at: new Date(now).toISOString(),
       connection: { state: connectionState, epoch: connectionEpoch },
@@ -1094,11 +1310,11 @@ export class MetricsTracker {
         receipt_outcomes: { ...this.receiptOutcomes },
         prewarm_outcomes: { ...this.prewarmOutcomes },
         worker_starts: { ...this.workerStarts },
-        foreground: Object.fromEntries(Object.entries(this.foreground).map(([mode,row])=>[mode,{ ...row,action_ms:round2(row.action_ms) }])),
+        foreground: Object.fromEntries(Object.entries(this.foreground).map(([mode, row]) => [mode, { ...row, action_ms: round2(row.action_ms) }])),
         loot_and_combat: { ...this.lootAndCombat },
         missions: { ...this.missions },
         body_timeline: {
-          ...Object.fromEntries(Array.from(this.bodyStats, ([name,stats]) => [name,stats.summary()])),
+          ...Object.fromEntries(Array.from(this.bodyStats, ([name, stats]) => [name, stats.summary()])),
           jobs_with_input: this.bodyTimelineJobs.jobs_with_input,
           no_input_jobs: this.bodyTimelineJobs.no_input_jobs,
           short_stalls: this.bodyFluency.short_stalls,
@@ -1132,6 +1348,7 @@ export class MetricsTracker {
           non_directive_no_interruptions: this.companionChat.non_directive_no_interruptions,
           tier1_factual: this.companionChat.tier1_factual,
           ambient_lines: this.companionChat.ambient_lines,
+          world_moments: this.companionChat.world_moments,
           playbook_narrations: this.companionChat.playbook_narrations,
           reply_latency_ms: this.companionChat.reply_latency_ms.summary(),
         },
@@ -1195,7 +1412,7 @@ export class MetricsTracker {
         signals: {
           ...this.v5Signals,
           fenced_events_total: this.v5Signals.fenced_count,
-          active_fenced_cells: Number.isFinite(bodyTelemetry?.active_fenced_cells) ? bodyTelemetry.active_fenced_cells : 0,
+          active_fenced_cells: activeFencedCells,
         },
         block_reasons: { ...this.v5BlockReasons },
         navigation_issues: { ...this.navigationIssues },
@@ -1210,10 +1427,10 @@ export class MetricsTracker {
     return out;
   }
 
-  scheduleFlush(snapshotBuilder: (opts?: Record<string, any>) => any): void {
+  scheduleFlush(snapshotBuilder: (opts?: MetricsSnapshotOptions) => unknown): void {
     if (!this.metricsPath) return;
     const elapsed = this.clock() - this._lastFlushAt;
-    if (elapsed >= this.flushIntervalMs && !this._flushing) {
+    if (elapsed >= this.flushIntervalMs && this._flushInFlight === 0) {
       this.flushNow(snapshotBuilder).catch(() => {});
       return;
     }
@@ -1227,17 +1444,15 @@ export class MetricsTracker {
     }
   }
 
-  async flushNow(snapshotBuilder: (opts?: Record<string, any>) => any): Promise<void> {
+  async flushNow(snapshotBuilder: (opts?: MetricsSnapshotOptions) => unknown): Promise<void> {
     if (this._flushTimer) {
       clearTimeout(this._flushTimer);
       this._flushTimer = null;
     }
     if (!this.metricsPath) return;
-    if (this._flushing) {
-      await this._flushing.catch(() => {});
-    }
-    const work = (async () => {
-      const target = this.metricsPath!;
+    const target = this.metricsPath;
+    this._flushInFlight++;
+    const run = this._flushChain.catch(() => {}).then(async () => {
       const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
       try {
         await mkdir(dirname(target), { recursive: true, mode: 0o700 });
@@ -1246,13 +1461,11 @@ export class MetricsTracker {
         this._lastFlushAt = this.clock();
       } catch {
         await unlink(tmp).catch(() => {});
+      } finally {
+        this._flushInFlight = Math.max(0, this._flushInFlight - 1);
       }
-    })();
-    this._flushing = work;
-    try {
-      await work;
-    } finally {
-      if (this._flushing === work) this._flushing = null;
-    }
+    });
+    this._flushChain = run;
+    await run;
   }
 }

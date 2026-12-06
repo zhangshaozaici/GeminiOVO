@@ -1,6 +1,97 @@
 import { EFFECT_CERTAINTY as FX, isWaterloggedState, normalizeBlockName } from '../../contracts/index.js';
 import { cell, distance, offset } from './terrain.js';
 
+export interface WaterVec3Like {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface WaterBlockLike {
+  name?: string;
+  loaded?: boolean;
+  fenced?: boolean;
+  isWaterVolume?: boolean;
+  isLava?: boolean;
+  shapes?: readonly unknown[];
+  properties?: Record<string, unknown> | null;
+}
+
+export interface WaterTerrainLike {
+  at?: (pos: WaterVec3Like) => WaterBlockLike | null | undefined;
+}
+
+export interface WaterEntityLike {
+  id?: number;
+  name?: string;
+  type?: string;
+  pos?: WaterVec3Like | null;
+}
+
+export interface BoatCrossingMcLike {
+  observe: (args: { what: string }) => Promise<{
+    pos: WaterVec3Like;
+    inventory?: Record<string, number>;
+    inVehicle?: boolean;
+    vehicle?: unknown;
+  }>;
+  find: (args: { kind: string; radius: number; limit: number }) => Promise<WaterEntityLike[] | null | undefined>;
+  equip: (args: { item: string; destination: string }) => Promise<{
+    status?: string;
+    equipped?: boolean;
+    effects?: string;
+    dispatch?: string;
+    reason?: string;
+  } | null | undefined>;
+  use: (args: Record<string, unknown>) => Promise<{
+    status?: string;
+    effects?: string;
+    dispatch?: string;
+    reason?: string;
+  } | null | undefined>;
+  look: (args: { yaw: number; pitch: number; instant: boolean }) => Promise<unknown>;
+  control: (args: { action: string; active: boolean; durationMs: number }) => Promise<unknown>;
+  attack: (args: { entityId: number | undefined; maxHits: number; radius: number; mode: string }) => Promise<{
+    effects?: string;
+  } | null | undefined>;
+  wait: (args: { durationMs: number; until: string }) => Promise<unknown>;
+}
+
+export interface BoatCrossingOptions {
+  to?: WaterVec3Like | null;
+  launchPos?: WaterVec3Like | null;
+  range?: number;
+  recoverBoat?: boolean;
+  maxRowSteps?: number;
+  stepMs?: number;
+}
+
+export interface StagedSwimOptions {
+  breathInterval?: number;
+  airSupply?: number;
+  surfaceY?: number | null;
+}
+
+export interface BreathStopInfo {
+  pos: WaterVec3Like;
+  source: string;
+  requiresSneak: boolean;
+  distance: number;
+}
+
+export interface SwimStageInfo {
+  phase: string;
+  to: WaterVec3Like;
+  sprint: boolean;
+  sneak: boolean;
+  breathSource: string | null;
+}
+
+export interface PlanBoatCrossingOptions {
+  inventory?: Record<string, number>;
+  nearbyEntities?: readonly WaterEntityLike[];
+}
+
 export const BOAT_ITEM_NAMES = Object.freeze([
   'oak_boat',
   'spruce_boat',
@@ -22,35 +113,36 @@ export const BOAT_ITEM_NAMES = Object.freeze([
   'bamboo_chest_raft',
 ]);
 
-const BOAT_ITEM_SET = new Set(BOAT_ITEM_NAMES);
+const BOAT_ITEM_SET = new Set<string>(BOAT_ITEM_NAMES);
 
-export function isBoatItem(name: any) {
+export function isBoatItem(name: unknown): boolean {
   if (typeof name !== 'string') return false;
   const bare = name.replace(/^minecraft:/, '');
   return BOAT_ITEM_SET.has(bare) || /_(chest_)?(boat|raft)$/.test(bare);
 }
 
-export function isBoatEntity(entity: any) {
+export function isBoatEntity(entity: unknown): entity is WaterEntityLike {
   if (!entity || typeof entity !== 'object') return false;
-  const name = String(entity.name ?? entity.type ?? '').replace(/^minecraft:/, '').toLowerCase();
+  const ent = entity as WaterEntityLike;
+  const name = String(ent.name ?? ent.type ?? '').replace(/^minecraft:/, '').toLowerCase();
   return name === 'boat' || name === 'chest_boat' || name.endsWith('_boat') || name.endsWith('_raft');
 }
 
-export function findInventoryBoat(inventory: Record<string, any> = {}) {
+export function findInventoryBoat(inventory: Record<string, number | undefined> = {}): string | null {
   if (!inventory || typeof inventory !== 'object') return null;
   for (const name of BOAT_ITEM_NAMES) {
     if ((inventory[name] ?? 0) > 0) return name;
   }
   for (const [name, count] of Object.entries(inventory)) {
-    if (count > 0 && isBoatItem(name)) return name;
+    if (typeof count === 'number' && count > 0 && isBoatItem(name)) return name;
   }
   return null;
 }
 
-export function countInventoryBoats(inventory: Record<string, any> = {}) {
+export function countInventoryBoats(inventory: Record<string, number | undefined> = {}): number {
   let total = 0;
   for (const [name, count] of Object.entries(inventory ?? {})) {
-    if (Number.isFinite(count) && count > 0 && isBoatItem(name)) total += count;
+    if (typeof count === 'number' && Number.isFinite(count) && count > 0 && isBoatItem(name)) total += count;
   }
   return total;
 }
@@ -59,7 +151,7 @@ export function countInventoryBoats(inventory: Record<string, any> = {}) {
  * Recognizes vanilla MC 1.20.1 Java underwater breathable pocket blocks:
  * bubble columns (soul_sand upward or magma_block downward) and non-waterlogged doors/signs/sugar_cane.
  */
-export function classifyUnderwaterBreathBlock(block: any) {
+export function classifyUnderwaterBreathBlock(block: WaterBlockLike | null | undefined) {
   if (!block || block.loaded === false || block.fenced) return null;
   const name = normalizeBlockName(block.name);
   if (!name) return null;
@@ -77,14 +169,14 @@ export function classifyUnderwaterBreathBlock(block: any) {
   return null;
 }
 
-export function isUnderwaterAirPocketBlock(block: any) {
+export function isUnderwaterAirPocketBlock(block: WaterBlockLike | null | undefined): boolean {
   return classifyUnderwaterBreathBlock(block) !== null;
 }
 
 /**
  * Checks whether standing/hovering at `pos` touches a magma_block (requiring sneak to prevent burn damage).
  */
-export function isMagmaColumnHazard(terrain: any, pos: any) {
+export function isMagmaColumnHazard(terrain: WaterTerrainLike | null | undefined, pos: WaterVec3Like | null | undefined): boolean {
   if (!terrain || !pos) return false;
   const p = cell(pos);
   const at = terrain.at?.(p);
@@ -97,9 +189,9 @@ export function isMagmaColumnHazard(terrain: any, pos: any) {
   return false;
 }
 
-function findNearbyBreathStop(terrain: any, centerPos: any, radius = 6) {
+function findNearbyBreathStop(terrain: WaterTerrainLike, centerPos: WaterVec3Like, radius = 6): BreathStopInfo | null {
   const origin = cell(centerPos);
-  let best = null;
+  let best: BreathStopInfo | null = null;
   let bestDist = Infinity;
   for (let dx = -radius; dx <= radius; dx++) {
     for (let dz = -radius; dz <= radius; dz++) {
@@ -137,19 +229,24 @@ function findNearbyBreathStop(terrain: any, centerPos: any, radius = 6) {
  * Plans a staged long-distance swim / underwater journey:
  * surface sprint -> intermediate breath stops (doors / bubble columns / surface) -> magma sneak -> final dive.
  */
-export function planUnderwaterStagedRoute(terrain: any, start: any, goal: any, {
-  breathInterval = 14,
-  airSupply = 300,
-  surfaceY = null,
-}: Record<string, any> = {}) {
+export function planUnderwaterStagedRoute(
+  terrain: WaterTerrainLike | null | undefined,
+  start: WaterVec3Like | null | undefined,
+  goal: WaterVec3Like | null | undefined,
+  {
+    breathInterval = 14,
+    airSupply = 300,
+    surfaceY = null,
+  }: StagedSwimOptions = {}
+) {
   if (!start || !goal) {
-    return { ok: false, mode: 'swim', reason: 'bad_target', stages: [], breathStops: [], requiresSneak: false, totalDistance: 0 };
+    return { ok: false, mode: 'swim', reason: 'bad_target', stages: [] as SwimStageInfo[], breathStops: [] as BreathStopInfo[], requiresSneak: false, totalDistance: 0 };
   }
   const horiz = Math.hypot(goal.x - start.x, goal.z - start.z);
   const totalDistance = distance(start, goal);
   const safeInterval = Math.max(6, Math.min(20, Math.round(breathInterval * Math.max(0.4, Math.min(1, airSupply / 300)))));
-  const stages = [];
-  const breathStops = [];
+  const stages: SwimStageInfo[] = [];
+  const breathStops: BreathStopInfo[] = [];
   let requiresSneak = isMagmaColumnHazard(terrain, start) || isMagmaColumnHazard(terrain, goal);
 
   // Detect water surface elevation if terrain available
@@ -254,21 +351,26 @@ export function planUnderwaterStagedRoute(terrain: any, start: any, goal: any, {
 /**
  * Evaluates whether a boat crossing is viable and locates launch/landing water cells.
  */
-export function planBoatCrossing(terrain: any, start: any, goal: any, { inventory = {}, nearbyEntities = [] }: Record<string, any> = {}) {
+export function planBoatCrossing(
+  terrain: WaterTerrainLike | null | undefined,
+  start: WaterVec3Like | null | undefined,
+  goal: WaterVec3Like | null | undefined,
+  { inventory = {}, nearbyEntities = [] }: PlanBoatCrossingOptions = {}
+) {
   if (!start || !goal) {
-    return { recommended: false, reason: 'bad_target', hasBoatItem: false, boatItem: null, nearbyBoat: null, waterSpan: 0 };
+    return { recommended: false, reason: 'bad_target', hasBoatItem: false, boatItem: null as string | null, nearbyBoat: null as WaterEntityLike | null, waterSpan: 0 };
   }
   const boatItem = findInventoryBoat(inventory);
   const nearbyBoat = (Array.isArray(nearbyEntities) ? nearbyEntities : [])
-    .filter((e) => isBoatEntity(e) && e.pos)
+    .filter((e): e is WaterEntityLike & { pos: WaterVec3Like } => isBoatEntity(e) && Boolean(e.pos))
     .sort((a, b) => distance(start, a.pos) - distance(start, b.pos))[0] ?? null;
 
   const horiz = Math.hypot(goal.x - start.x, goal.z - start.z);
   const samples = Math.max(2, Math.min(64, Math.ceil(horiz)));
   let waterCells = 0;
   let bubbleCells = 0;
-  let firstWater = null;
-  let lastWater = null;
+  let firstWater: WaterVec3Like | null = null;
+  let lastWater: WaterVec3Like | null = null;
 
   for (let i = 0; i <= samples; i++) {
     const t = i / samples;
@@ -312,26 +414,29 @@ export function planBoatCrossing(terrain: any, start: any, goal: any, { inventor
  * Verifies every critical transition (boat placement entity spawn, vehicle boarding,
  * rowing progress, shore dismount, and boat item recovery inventory gain).
  */
-export async function executeBoatCrossing(mc: any, {
-  to,
-  launchPos = null,
-  range = 3,
-  recoverBoat = true,
-  maxRowSteps = 40,
-  stepMs = 450,
-}: Record<string, any> = {}) {
+export async function executeBoatCrossing(
+  mc: BoatCrossingMcLike,
+  {
+    to,
+    launchPos = null,
+    range = 3,
+    recoverBoat = true,
+    maxRowSteps = 40,
+    stepMs = 450,
+  }: BoatCrossingOptions = {}
+) {
   if (!to || !Number.isFinite(to.x) || !Number.isFinite(to.z)) {
     return { status: 'blocked', dispatch: 'notSent', effects: FX.CONFIRMED, reason: 'bad_target', boatRecovered: false };
   }
   let snap = await mc.observe({ what: 'state' });
-  let boatEntity = null;
+  let boatEntity: WaterEntityLike | null = null;
   let placedBoat = false;
   let mutated = false;
   const boatsBefore = countInventoryBoats(snap.inventory);
 
   // 1. Check for nearby existing boat entity first
   const nearby = (await mc.find({ kind: 'entities', radius: 10, limit: 16 })) ?? [];
-  boatEntity = nearby.find((e: any) => isBoatEntity(e)) ?? null;
+  boatEntity = nearby.find((e) => isBoatEntity(e)) ?? null;
 
   // 2. Otherwise place boat from inventory on water surface and verify entity spawn
   if (!boatEntity) {
@@ -365,7 +470,7 @@ export async function executeBoatCrossing(mc: any, {
     }
     placedBoat = true;
     const afterPlaceEntities = (await mc.find({ kind: 'entities', radius: 8, limit: 16 })) ?? [];
-    boatEntity = afterPlaceEntities.find((e: any) => isBoatEntity(e)) ?? null;
+    boatEntity = afterPlaceEntities.find((e) => isBoatEntity(e)) ?? null;
     if (!boatEntity) {
       return { status: 'unconfirmed', dispatch: 'sent', effects: FX.UNKNOWN, reason: 'boat_entity_not_confirmed', boatRecovered: false };
     }

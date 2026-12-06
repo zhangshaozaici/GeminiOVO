@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import { Vec3 } from 'vec3';
 import {
@@ -12,9 +13,9 @@ import {
 } from '../../dist/body/world-query/index.js';
 import { isBlockFaceOccluding, isBlockFaceOpen } from '../../dist/body/world-query/exposure-filter.js';
 import { cachedScanColumns, scanAround } from '../../dist/body/scan-around.js';
-import { MineflayerAdapter, TripMemory } from '../../dist/body/index.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
-import { TerrainView } from '../../dist/body/navigation/terrain.js';
+import { MineflayerAdapter, TripMemory, createMineflayerDriver } from '../../dist/body/index.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
+import { SubchunkCache, TerrainView } from '../../dist/body/navigation/terrain.js';
 import { WorldGeometry } from '../../dist/body/navigation/work-geometry.js';
 import { TacticalContext } from '../../dist/body/world/tactical-context.js';
 import { ALL_BED_BLOCKS, ERROR_CODES as E } from '../../dist/contracts/index.js';
@@ -828,4 +829,57 @@ test('tool-snapshot: parseToolInfo, durability/NBT enchants, food safety ranking
   assert.deepEqual([snap.food.totalCount, snap.food.safeCount, snap.food.bestSafe, snap.food.items.map((f) => f.name), snap.helmetEffects], [9, 5, 'cooked_beef', ['cooked_beef', 'bread', 'rotten_flesh'], [{ name: 'respiration', lvl: 3 }]]);
   const snap2 = buildToolSnapshot({ totals: { oak_log: 16, dirt: 0 }, entityEffects: [{ id: 1, name: 'speed', amplifier: 0, duration: 100 }], helmetEffects: [{ name: 'minecraft:aqua_affinity', lvl: 1 }] });
   assert.deepEqual([{ ...snap2.materials }, snap2.helmetEffects], [{ oak_log: 16 }, [{ name: 'aqua_affinity', lvl: 1 }]]);
+});
+
+test('P3A: SectionIndex subchunkRevs vertical isolation, TerrainView colRevs fallback, and shared MineflayerDriver SubchunkCache', async (t) => {
+  const { bot, world, set, fillChunks } = createRealWorld([[0, 0]]);
+  fillChunks(0, 0, 0, 0, 63, 63, () => sidOf('stone'));
+  set(2, 64, 2, 'oak_log'); set(2, 80, 2, 'cobblestone');
+  const secIdx = new SectionIndex();
+  const tv = new TerrainView(bot, mcData, { sectionIndex: secIdx });
+  const s1 = tv.cached();
+  assert.deepEqual([s1.atXYZ(2, 64, 2).name, s1.atXYZ(2, 80, 2).name], ['oak_log', 'cobblestone']);
+  const [revSec4, revSec5] = [secIdx.getSubchunkRev(0, 4, 0), secIdx.getSubchunkRev(0, 5, 0)];
+  assert.ok(revSec4 > 0 && revSec5 > 0);
+  // Mutating secY=5 invalidates (0,5,0) ONLY — (0,4,0) stays cached with zero miss.
+  set(2, 80, 2, 'diamond_ore');
+  secIdx.patchPos(2, 80, 2, sidOf('diamond_ore'));
+  assert.ok(secIdx.getSubchunkRev(0, 4, 0) === revSec4 && secIdx.getSubchunkRev(0, 5, 0) > revSec5);
+  const [hitsBefore, missesBefore] = [tv.subchunkCache.hits, tv.subchunkCache.misses];
+  const s2 = tv.cached();
+  assert.equal(s2.atXYZ(2, 64, 2).name, 'oak_log');
+  assert.deepEqual([tv.subchunkCache.hits, tv.subchunkCache.misses], [hitsBefore + 1, missesBefore]);
+  assert.equal(s2.atXYZ(2, 80, 2).name, 'diamond_ore');
+  assert.equal(tv.subchunkCache.misses, missesBefore + 1);
+  // Column unload/retire invalidates all subchunks in that column.
+  world.unloadColumn(0, 0); secIdx.invalidateColumn(0, 0, { retire: true });
+  assert.deepEqual([secIdx.getSubchunkRev(0, 4, 0), tv.cached().atXYZ(2, 64, 2).loaded], [0, false]);
+  // Fallback to colRevs when custom SectionIndexLike omits getSubchunkRev/ensureSubchunkRev.
+  const { bot: fbBot, set: fbSet } = createRealWorld([[0, 0]]);
+  fbSet(1, 64, 1, 'stone');
+  let colRev = 1;
+  const legacyTv = new TerrainView(fbBot, mcData, { sectionIndex: { rev: 1, clearEpoch: 0, getColumnRev: () => colRev } });
+  assert.equal(legacyTv.cached().atXYZ(1, 64, 1).name, 'stone');
+  fbSet(1, 64, 1, 'gold_ore'); colRev = 2;
+  assert.equal(legacyTv.cached().atXYZ(1, 64, 1).name, 'gold_ore');
+  // Shared SubchunkCache across MineflayerDriver views with fence isolation.
+  const { bot: drvWorldBot, set: drvSet } = createRealWorld([[0, 0]]);
+  drvSet(3, 64, 3, 'stone');
+  const drvBot = Object.assign(drvWorldBot, {
+    _client: Object.assign(new EventEmitter(), { write: () => true }),
+    on() {}, off() {}, once() {}, emit() {}, end() {},
+    entities: {}, players: {}, inventory: { slots: Array(46).fill(null), emptySlotCount: () => 36 },
+  });
+  const driver = createMineflayerDriver(
+    { name: 'local', version: '1.20.1', host: '127.0.0.1', port: 25565, auth: 'offline', username: 'Bot' },
+    { createBotImpl: () => drvBot },
+  );
+  await driver.connect(1); t.after(() => driver.disconnect());
+  const pkt = { pos: { x: 3, y: 64, z: 3 }, epoch: 1 };
+  driver.prepared = { packet: pkt, cells: [pkt.pos] };
+  const [rawT, placeT, navT, navIgnoreT] = [driver._rawTerrain(), driver._placementTerrain(), driver._navigationTerrain(), driver._navigationTerrain({ ignorePreparedPacket: pkt })];
+  assert.ok(rawT.subchunkCache instanceof SubchunkCache && rawT.subchunkCache === placeT.subchunkCache && rawT.subchunkCache === navT.subchunkCache && rawT.subchunkCache === navIgnoreT.subchunkCache);
+  assert.equal(rawT.cached().atXYZ(3, 64, 3).name, 'stone');
+  const sharedHits = rawT.subchunkCache.hits;
+  assert.deepEqual([navT.cached().atXYZ(3, 64, 3).fenced, navIgnoreT.cached().atXYZ(3, 64, 3).name, rawT.subchunkCache.hits], [true, 'stone', sharedHits + 1]);
 });

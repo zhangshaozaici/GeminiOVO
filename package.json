@@ -3,6 +3,9 @@
   "version": "0.7.1",
   "private": true,
   "type": "module",
+  "imports": {
+    "#dist/*": "./dist/*"
+  },
   "description": "Local Antigravity MCP + Plugin embodied Minecraft 1.20.1 companion (no TTS, no external LLM key).",
   "engines": {
     "node": ">=22.13.0"
@@ -11,12 +14,12 @@
     "acorn": "8.15.0",
     "minecraft-data": "3.119.0",
     "mineflayer": "4.39.0",
-    "mineflayer-pathfinder": "2.4.5",
+    "prismarine-item": "1.18.0",
     "vec3": "0.1.10"
   },
   "scripts": {
-    "build": "tsc && node scripts/copy-playbooks.mjs",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.playbooks.json --noEmit",
+    "build": "tsc && tsc -p tsconfig.test.json && node scripts/copy-playbooks.mjs",
+    "typecheck": "tsc --emitDeclarationOnly && tsc -p tsconfig.test.json --noEmit && tsc -p tsconfig.playbooks.json --noEmit",
     "daemon": "node dist/daemon/cli.js",
     "bridge": "node dist/bridge/cli.js",
     "install:plugin": "node scripts/install-plugin.mjs",
@@ -31,7 +34,7 @@
     "ci": "node scripts/verify-static.mjs --ci-installed && node scripts/run-tests.mjs unit --skip-build --coverage && node scripts/run-tests.mjs integration --skip-build"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
-    "typescript": "^7.0.2"
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2"
   }
 }

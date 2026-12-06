@@ -1,4 +1,4 @@
-import { ERROR_CODES, ContractError } from '../contracts/index.js';
+import { ERROR_CODES, ContractError, isEntityBaby } from '../contracts/index.js';
 
 /**
  * Governs every physical block dig/place/replace decision per worldProfile + dimension.
@@ -45,6 +45,73 @@ export const PIGLIN_GUARDED_GOLD_BLOCKS = Object.freeze(new Set([
   'raw_gold_block',
 ]));
 
+export interface PolicyEntityLike {
+  id?: number;
+  name?: string;
+  isValid?: boolean;
+  isBaby?: boolean;
+  metadata?: readonly unknown[] | Record<number, unknown>;
+  position?: { x: number; y: number; z: number } | null;
+  pos?: { x: number; y: number; z: number } | null;
+}
+
+export interface RegionBoxInput {
+  id?: unknown;
+  worldProfile?: unknown;
+  dimension?: unknown;
+  min?: unknown;
+  max?: unknown;
+  label?: unknown;
+}
+
+export interface AuthorizedZoneInput extends RegionBoxInput {
+  allowDig?: unknown;
+  allowPlace?: unknown;
+}
+
+export interface ProtectionCheckRequest {
+  worldProfile?: unknown;
+  dimension?: unknown;
+  pos?: unknown;
+  bufferRadius?: unknown;
+}
+
+export interface UseCheckRequest {
+  worldProfile?: unknown;
+  dimension?: unknown;
+  pos?: unknown;
+  bufferRadius?: unknown;
+  requireAuthorized?: unknown;
+}
+
+export interface WriteCheckRequest {
+  action?: unknown;
+  worldProfile?: unknown;
+  dimension?: unknown;
+  pos?: unknown;
+  isTargetEmpty?: unknown;
+  isTargetReplaceable?: unknown;
+  allowOverwrite?: unknown;
+  allowReplaceable?: unknown;
+}
+
+interface RegionAndZonesCheckArgs {
+  worldProfile: unknown;
+  dimension: unknown;
+  pos: { x: number; y: number; z: number };
+  bufferRadius?: number;
+  requireAuthorized?: boolean;
+  zoneAllows: (zone: AuthorizedZone) => boolean;
+  outsideZoneMsg: string;
+  deniedZoneReason: (matched: AuthorizedZone[]) => string;
+}
+
+function isIntCoordPos(pos: unknown): pos is { x: number; y: number; z: number } {
+  if (!pos || typeof pos !== 'object') return false;
+  const p = pos as Record<string, unknown>;
+  return Number.isSafeInteger(p.x) && Number.isSafeInteger(p.y) && Number.isSafeInteger(p.z);
+}
+
 /**
  * Pure-data policy check for MC 1.20.1 Piglin sensitivity (16-block radius):
  * opening guarded containers or mining gold-related blocks near adult Piglins provokes pack aggro.
@@ -60,7 +127,7 @@ export function checkPiglinSensitivity({
   blockName: string | null | undefined;
   dimension?: string | null;
   pos: { x: number; y: number; z: number } | null | undefined;
-  nearbyEntities?: Array<Record<string, any>>;
+  nearbyEntities?: readonly (PolicyEntityLike | null | undefined)[];
   radius?: number;
 }): PolicyVerdict & { piglinId?: number } {
   const clean = typeof blockName === 'string' ? blockName.replace(/^minecraft:/, '') : '';
@@ -76,7 +143,7 @@ export function checkPiglinSensitivity({
     if (!e || e.isValid === false) continue;
     const eName = typeof e.name === 'string' ? e.name.replace(/^minecraft:/, '') : '';
     if (eName !== 'piglin') continue;
-    if (e.isBaby === true || e.metadata?.[16] === true) continue;
+    if (isEntityBaby(e)) continue;
     const ep = e.position ?? e.pos;
     if (!ep || !Number.isFinite(ep.x) || !Number.isFinite(ep.y) || !Number.isFinite(ep.z)) continue;
     const d = Math.hypot(ep.x - (pos.x + 0.5), ep.y - pos.y, ep.z - (pos.z + 0.5));
@@ -103,13 +170,13 @@ export class BlockWritePolicy {
     this._authorizedZones = [];
   }
 
-  addProtectedRegion({ id, worldProfile, dimension, min, max, label = '' }: Record<string, any> = {}): RegionBox {
+  addProtectedRegion({ id, worldProfile, dimension, min, max, label = '' }: RegionBoxInput = {}): RegionBox {
     const region = normalizeBox({ id, worldProfile, dimension, min, max, label });
     this._protectedRegions.push(region);
     return region;
   }
 
-  addAuthorizedZone({ id, worldProfile, dimension, min, max, allowDig = false, allowPlace = true }: Record<string, any> = {}): AuthorizedZone {
+  addAuthorizedZone({ id, worldProfile, dimension, min, max, allowDig = false, allowPlace = true }: AuthorizedZoneInput = {}): AuthorizedZone {
     if (typeof allowDig !== 'boolean' || typeof allowPlace !== 'boolean') {
       throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Authorized zone allowDig and allowPlace must be booleans.');
     }
@@ -122,17 +189,17 @@ export class BlockWritePolicy {
     return zone;
   }
 
-  isProtected({ worldProfile, dimension, pos, bufferRadius = 0 }: Record<string, any>): boolean {
-    if (!pos || !['x', 'y', 'z'].every((k) => Number.isSafeInteger(pos[k]))) {
+  isProtected({ worldProfile, dimension, pos, bufferRadius = 0 }: ProtectionCheckRequest): boolean {
+    if (!isIntCoordPos(pos)) {
       throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Protection checks require integer block coordinates.');
     }
-    if (!Number.isSafeInteger(bufferRadius) || bufferRadius < 0 || bufferRadius > 8) {
+    if (typeof bufferRadius !== 'number' || !Number.isSafeInteger(bufferRadius) || bufferRadius < 0 || bufferRadius > 8) {
       throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Protection bufferRadius must be an integer between 0 and 8.');
     }
     return this._protectedRegions.some((box) => containsWithBuffer(box, worldProfile, dimension, pos, bufferRadius));
   }
 
-  _checkRegionAndZones({ worldProfile, dimension, pos, bufferRadius = 0, requireAuthorized = false, zoneAllows, outsideZoneMsg, deniedZoneReason }: Record<string, any>): PolicyVerdict {
+  _checkRegionAndZones({ worldProfile, dimension, pos, bufferRadius = 0, requireAuthorized = false, zoneAllows, outsideZoneMsg, deniedZoneReason }: RegionAndZonesCheckArgs): PolicyVerdict {
     const hitCore = this._protectedRegions.find((r) => contains(r, worldProfile, dimension, pos));
     if (hitCore) {
       return {
@@ -161,7 +228,7 @@ export class BlockWritePolicy {
         code: ERROR_CODES.POLICY_DENIED,
         reason: this._authorizedZones.length === 0
           ? 'No authorized zones configured for this profile.'
-          : `No authorized zones configured for ${worldProfile}/${dimension}.`,
+          : `No authorized zones configured for ${String(worldProfile)}/${String(dimension)}.`,
       };
     }
     if (scopedZones.length > 0) {
@@ -180,11 +247,11 @@ export class BlockWritePolicy {
    * Authorizes a spatial player-input action (e.g. generic right-click / use)
    * outside protected regions (and their buffer band) and within authorized zones.
    */
-  checkUse({ worldProfile, dimension, pos, bufferRadius = 1, requireAuthorized = false }: Record<string, any> = {}): PolicyVerdict {
-    if (!pos || !['x', 'y', 'z'].every((k) => Number.isSafeInteger(pos[k]))) {
+  checkUse({ worldProfile, dimension, pos, bufferRadius = 1, requireAuthorized = false }: UseCheckRequest = {}): PolicyVerdict {
+    if (!isIntCoordPos(pos)) {
       throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Use target pos must have integer x, y, z.');
     }
-    if (!Number.isSafeInteger(bufferRadius) || bufferRadius < 0 || bufferRadius > 8) {
+    if (typeof bufferRadius !== 'number' || !Number.isSafeInteger(bufferRadius) || bufferRadius < 0 || bufferRadius > 8) {
       throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Use bufferRadius must be an integer between 0 and 8.');
     }
     return this._checkRegionAndZones({
@@ -192,30 +259,30 @@ export class BlockWritePolicy {
       dimension,
       pos,
       bufferRadius,
-      requireAuthorized: this.requireAuthorizedZones || requireAuthorized,
-      zoneAllows: (z: any) => z.allowPlace || z.allowDig,
+      requireAuthorized: this.requireAuthorizedZones || Boolean(requireAuthorized),
+      zoneAllows: (z) => z.allowPlace || z.allowDig,
       outsideZoneMsg: `Position (${pos.x},${pos.y},${pos.z}) is outside authorized zones for player use.`,
       deniedZoneReason: () => `Position (${pos.x},${pos.y},${pos.z}) is outside authorized zones for player use.`,
     });
   }
 
-  assertUse(request: Record<string, any>): void {
+  assertUse(request: UseCheckRequest): void {
     const verdict = this.checkUse(request);
     if (!verdict.allowed) {
       throw new ContractError(verdict.code!, verdict.reason!);
     }
   }
 
-  canEditForNavigation({ action, worldProfile, dimension, pos, isTargetEmpty = true, isTargetReplaceable = false, allowReplaceable }: Record<string, any>): PolicyVerdict {
+  canEditForNavigation({ action, worldProfile, dimension, pos, isTargetEmpty = true, isTargetReplaceable = false, allowReplaceable }: WriteCheckRequest): PolicyVerdict {
     const effectiveAllowReplaceable = allowReplaceable !== undefined ? Boolean(allowReplaceable) : Boolean(isTargetReplaceable);
     return this.checkWrite({ action, worldProfile, dimension, pos, isTargetEmpty, isTargetReplaceable, allowReplaceable: effectiveAllowReplaceable });
   }
 
-  checkWrite({ action, worldProfile, dimension, pos, isTargetEmpty = true, isTargetReplaceable = false, allowOverwrite = false, allowReplaceable = false }: Record<string, any>): PolicyVerdict {
-    if (!['dig', 'place', 'replace'].includes(action)) {
-      throw new ContractError(ERROR_CODES.BAD_ARGUMENT, `Invalid block write action "${action}".`);
+  checkWrite({ action, worldProfile, dimension, pos, isTargetEmpty = true, isTargetReplaceable = false, allowOverwrite = false, allowReplaceable = false }: WriteCheckRequest): PolicyVerdict {
+    if (action !== 'dig' && action !== 'place' && action !== 'replace') {
+      throw new ContractError(ERROR_CODES.BAD_ARGUMENT, `Invalid block write action "${String(action)}".`);
     }
-    if (!pos || !Number.isSafeInteger(pos.x) || !Number.isSafeInteger(pos.y) || !Number.isSafeInteger(pos.z)) {
+    if (!isIntCoordPos(pos)) {
       throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Block write pos must have integer x, y, z.');
     }
     const canReplace = Boolean(allowReplaceable && isTargetReplaceable);
@@ -226,7 +293,7 @@ export class BlockWritePolicy {
         reason: `Target cell (${pos.x},${pos.y},${pos.z}) is occupied and overwrite is forbidden.`,
       };
     }
-    const zoneAllows = (z: any) =>
+    const zoneAllows = (z: AuthorizedZone) =>
       action === 'dig' ? z.allowDig : action === 'place' ? z.allowPlace : z.allowDig && z.allowPlace;
     return this._checkRegionAndZones({
       worldProfile,
@@ -236,8 +303,8 @@ export class BlockWritePolicy {
       requireAuthorized: this.requireAuthorizedZones,
       zoneAllows,
       outsideZoneMsg: `Position (${pos.x},${pos.y},${pos.z}) is outside authorized zones.`,
-      deniedZoneReason: (matched: any) => {
-        const needsDig = (action === 'dig' || action === 'replace') && !matched.some((z: any) => z.allowDig);
+      deniedZoneReason: (matched) => {
+        const needsDig = (action === 'dig' || action === 'replace') && !matched.some((z) => z.allowDig);
         return needsDig
           ? `Authorized zone(s) at (${pos.x},${pos.y},${pos.z}) do not authorize digging.`
           : `Authorized zone(s) at (${pos.x},${pos.y},${pos.z}) do not authorize placing.`;
@@ -245,7 +312,7 @@ export class BlockWritePolicy {
     });
   }
 
-  assertWrite(request: Record<string, any>): void {
+  assertWrite(request: WriteCheckRequest): void {
     const verdict = this.checkWrite(request);
     if (!verdict.allowed) {
       throw new ContractError(verdict.code!, verdict.reason!);
@@ -253,14 +320,15 @@ export class BlockWritePolicy {
   }
 }
 
-function normalizeBox({ id, worldProfile, dimension, min, max, label = '' }: Record<string, any> = {}): RegionBox {
+function normalizeBox({ id, worldProfile, dimension, min, max, label = '' }: RegionBoxInput = {}): RegionBox {
   if (!id || !worldProfile || !dimension || !min || !max) {
     throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Box requires id, worldProfile, dimension, min, max.');
   }
-  for (const [cornerName, corner] of [['min', min], ['max', max]]) {
-    if (!corner || typeof corner !== 'object' || !['x', 'y', 'z'].every((k) => Number.isSafeInteger(corner[k]))) {
-      throw new ContractError(ERROR_CODES.BAD_ARGUMENT, `Box "${cornerName}" must have integer x, y, z.`);
-    }
+  if (!isIntCoordPos(min)) {
+    throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Box "min" must have integer x, y, z.');
+  }
+  if (!isIntCoordPos(max)) {
+    throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Box "max" must have integer x, y, z.');
   }
   return {
     id: String(id),
@@ -280,7 +348,7 @@ function normalizeBox({ id, worldProfile, dimension, min, max, label = '' }: Rec
   };
 }
 
-function containsWithBuffer(box: any, worldProfile: any, dimension: any, pos: any, buffer = 0) {
+function containsWithBuffer(box: RegionBox, worldProfile: unknown, dimension: unknown, pos: { x: number; y: number; z: number }, buffer = 0): boolean {
   return (
     box.worldProfile === worldProfile &&
     box.dimension === dimension &&
@@ -290,6 +358,6 @@ function containsWithBuffer(box: any, worldProfile: any, dimension: any, pos: an
   );
 }
 
-function contains(box: any, worldProfile: any, dimension: any, pos: any) {
+function contains(box: RegionBox, worldProfile: unknown, dimension: unknown, pos: { x: number; y: number; z: number }): boolean {
   return containsWithBuffer(box, worldProfile, dimension, pos, 0);
 }

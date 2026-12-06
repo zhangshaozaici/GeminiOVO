@@ -84,38 +84,61 @@ export interface CapabilityParamSpec {
   description: string;
 }
 
+export type CapabilityDomain = 'sense' | 'move' | 'act' | 'items';
+export type CapabilityDedupKey = 'none' | 'move' | 'entity_or_pos' | 'pos' | 'window' | 'item' | 'id';
+export type CapabilitySideEffects = 'none' | 'chat' | 'posture' | 'movement' | 'inventory' | 'world' | 'combat';
+
+export const CAPABILITY_DOMAINS: readonly CapabilityDomain[] = Object.freeze(['sense', 'move', 'act', 'items'] as const);
+
 export interface CapabilityDefinition {
   id: string;
   namespace: string;
   method: string;
   kind: 'read' | 'write';
+  domain: CapabilityDomain;
+  dedupKey: CapabilityDedupKey;
+  recoverable: boolean;
+  acquiresWriteLease: boolean;
+  sideEffects: CapabilitySideEffects;
+  rateLimited?: 'say';
   signature: string;
   summary: string;
   params: CapabilityParamSpec[];
   returns: string;
-  validate: (opts?: any) => Record<string, any>;
+  validate: (opts?: unknown) => Record<string, unknown>;
 }
 
-function defCap({ name, kind, signature, summary, params, returns, validate }: {
+function defCap({ name, kind, domain, dedupKey, recoverable, sideEffects, rateLimited, signature, summary, params, returns, validate }: {
   name: string;
   kind: 'read' | 'write';
+  domain: CapabilityDomain;
+  dedupKey: CapabilityDedupKey;
+  recoverable: boolean;
+  sideEffects: CapabilitySideEffects;
+  rateLimited?: 'say';
   signature: string;
   summary: string;
   params: CapabilityParamSpec[];
   returns: string;
-  validate: (opts?: any) => Record<string, any>;
+  validate: (opts?: unknown) => Record<string, unknown>;
 }): CapabilityDefinition {
-  return {
+  return Object.freeze({
     id: `mc.${name}`,
     namespace: name,
     method: name,
     kind,
+    domain,
+    dedupKey,
+    recoverable,
+    acquiresWriteLease: kind === 'write',
+    sideEffects,
+    ...(rateLimited !== undefined && { rateLimited }),
     signature,
     summary,
     params,
     returns,
     validate,
-  };
+  });
 }
 
 const DESTINATIONS = ['hand', 'off-hand', 'head', 'torso', 'legs', 'feet'];
@@ -129,6 +152,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'observe',
     kind: 'read',
+    domain: 'sense',
+    dedupKey: 'none',
+    recoverable: true,
+    sideEffects: 'none',
     signature: 'mc.observe(opts?: { what?: "state"|"blocks"|"scan"|"window"|"box"|"containers"; positions?: Pos[]; radius?: number; origin?: Point; min?: Pos; max?: Pos; includeProps?: boolean }): Promise<ObserveResult>',
     summary: 'Inspect own state, blocks, scan or containers. Window playerSlots use canonical slot numbers and expose windowSlot for clicks in the current window.',
     params: [
@@ -141,7 +168,7 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       { name: 'includeProps', type: 'boolean', required: false, default: false, description: 'Include raw block properties (blocks) or palette entries (box).' },
     ],
     returns: 'Snapshot | BlocksResult | BoxResult | ScanAroundResult | WindowSnapshot | ContainersResult',
-    validate: (opts: Record<string, any> = {}) => {
+    validate: (opts: unknown = {}) => {
       assertPlainObject(opts, 'opts');
       rejectUnknownKeys(opts, ['what', 'positions', 'radius', 'origin', 'min', 'max', 'includeProps']);
       const what = opts.what ?? 'state';
@@ -193,6 +220,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'find',
     kind: 'read',
+    domain: 'sense',
+    dedupKey: 'none',
+    recoverable: true,
+    sideEffects: 'none',
     signature: 'mc.find(opts: { kind: "blocks"|"entities"|"drops"|"recipes"; name?: string; names?: string[]; radius?: number; limit?: number; exposedOnly?: boolean|"open_face"; useTable?: boolean; yMin?: number; yMax?: number; origin?: Point; props?: Record<string, string|number|boolean>; cluster?: boolean; category?: "hostile"|"passive"|"player"; username?: string }): Promise<FindResult>',
     summary: 'Search loaded chunks for blocks (single, multi-name, #tags, property filter, or clustered veins), nearby entities, ground drops, or craftable recipes without moving.',
     params: [
@@ -212,10 +243,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       { name: 'username', type: 'string', required: false, description: 'Exact username (1..64 characters) when kind="entities". Filters tracked entities before the result limit.' },
     ],
     returns: 'Array<Match> | { recipes: Array<RecipeSummary> }',
-    validate: (opts: any) => {
+    validate: (opts: unknown) => {
       assertPlainObject(opts, 'opts');
       rejectUnknownKeys(opts, ['kind', 'name', 'names', 'radius', 'limit', 'exposedOnly', 'useTable', 'yMin', 'yMax', 'origin', 'props', 'cluster', 'category', 'username']);
-      assertEnum(opts.kind, ['blocks', 'entities', 'drops', 'recipes'], 'kind');
+      assertEnum(opts.kind, ['blocks', 'entities', 'drops', 'recipes'] as const, 'kind');
       if (opts.name !== undefined && opts.names !== undefined) bad('Provide either "name" or "names", not both.');
       if (opts.kind === 'blocks' && opts.name === undefined && opts.names === undefined) {
         bad('Param "name" or "names" is required when kind is "blocks".');
@@ -278,6 +309,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'wait',
     kind: 'read',
+    domain: 'sense',
+    dedupKey: 'none',
+    recoverable: true,
+    sideEffects: 'none',
     signature: 'mc.wait(opts?: { durationMs?: number; until?: "block"|"inventory"|"window"|"drop" }): Promise<WaitResult>',
     summary: 'Wait without sending game packets for a bounded duration or until the next server event.',
     params: [
@@ -285,18 +320,22 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       { name: 'until', type: '"block"|"inventory"|"window"|"drop"', required: false, default: undefined, description: 'Optional event type to wake early on.' },
     ],
     returns: '{ status, waitedMs, event, effects }',
-    validate: (opts: Record<string, any> = {}) => {
+    validate: (opts: unknown = {}) => {
       assertPlainObject(opts, 'opts');
       rejectUnknownKeys(opts, ['durationMs', 'until']);
       const durationMs = opts.durationMs ?? 500;
       assertIntRange(durationMs, 'durationMs', 0, 15_000);
-      if (opts.until !== undefined) assertEnum(opts.until, ['block', 'inventory', 'window', 'drop'], 'until');
+      if (opts.until !== undefined) assertEnum(opts.until, ['block', 'inventory', 'window', 'drop'] as const, 'until');
       return { durationMs, ...(opts.until !== undefined && { until: opts.until }) };
     },
   }),
   defCap({
     name: 'look',
     kind: 'write',
+    domain: 'move',
+    dedupKey: 'id',
+    recoverable: true,
+    sideEffects: 'posture',
     signature: 'mc.look(opts: { to?: Point; yaw?: number; pitch?: number; entityId?: number; instant?: boolean }): Promise<LookResult>',
     summary: 'Turn head/camera toward coordinates, angles, or a loaded entity without walking (instant work-aim by default).',
     params: [
@@ -307,7 +346,7 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       { name: 'instant', type: 'boolean', required: false, default: true, description: 'Use immediate wire aim (<5ms) vs smooth camera turn (false).' },
     ],
     returns: '{ status, yaw, pitch, effects }',
-    validate: (opts: any) => {
+    validate: (opts: unknown) => {
       assertPlainObject(opts, 'opts');
       rejectUnknownKeys(opts, ['to', 'yaw', 'pitch', 'entityId', 'instant']);
       if (opts.instant !== undefined) assertBoolean(opts.instant, 'instant');
@@ -331,6 +370,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'control',
     kind: 'write',
+    domain: 'move',
+    dedupKey: 'id',
+    recoverable: true,
+    sideEffects: 'posture',
     signature: 'mc.control(opts: { action: "forward"|"back"|"left"|"right"|"jump"|"sneak"|"sprint"|"dismount"|"wake"; active?: boolean; durationMs?: number }): Promise<ControlResult>',
     summary: 'Hold a movement/posture control, dismount a vehicle, or wake from bed.',
     params: [
@@ -339,10 +382,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       { name: 'durationMs', type: 'number', required: false, default: 250, description: 'Hold duration in ms (0..5000).' },
     ],
     returns: '{ status, action?, active?, dismounted?, woke?, effects }',
-    validate: (opts: any) => {
+    validate: (opts: unknown) => {
       assertPlainObject(opts, 'opts');
       rejectUnknownKeys(opts, ['action', 'active', 'durationMs']);
-      assertEnum(opts.action, ['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint', 'dismount', 'wake'], 'action');
+      assertEnum(opts.action, ['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint', 'dismount', 'wake'] as const, 'action');
       const active = opts.active ?? true;
       const durationMs = opts.durationMs ?? 250;
       assertBoolean(active, 'active');
@@ -353,6 +396,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'move',
     kind: 'write',
+    domain: 'move',
+    dedupKey: 'move',
+    recoverable: true,
+    sideEffects: 'movement',
     signature: `mc.move(opts: { to?: Point; near?: Pos; entityId?: number; awayFrom?: Point; work?: { op: "dig"|"use"|"place"; targets: Point[]; reach?: number }; surface?: ${JOURNEY_GOAL_TYPES.surface}; level?: ${JOURNEY_GOAL_TYPES.level}; overland?: ${JOURNEY_GOAL_TYPES.overland}; distance?: number; range?: number; route?: "safe"|"wilderness"; maxBreak?: number; maxPlace?: number; allowParkour?: boolean; allowLongParkour?: boolean; allowBridge?: boolean; allowPillar?: boolean; leash?: { pos: Point; radius: number }; timeoutMs?: number }): Promise<MoveResult>`,
     summary: 'Navigate to a point, reach band, work face or journey goal, or retreat. Safe allows natural clearance and a shore foothold; wilderness adds budgeted digs, bridges and pillars.',
     params: [
@@ -377,14 +424,14 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       { name: 'timeoutMs', type: 'number', required: false, default: undefined, description: 'Optional navigation timeout in ms (1000..120000); omit for distance-based estimate / 30s default.' },
     ],
     returns: '{ status, reached, pos, distance, edits, effects, reason?, diagnosis?, frontier?, retryOn?, selected?, coveredIds? }',
-    validate: (opts: any) => {
+    validate: (opts: unknown) => {
       assertPlainObject(opts, 'opts');
       const targetKeys = ['to', 'near', 'entityId', 'awayFrom', 'work', ...Object.keys(JOURNEY_GOAL_TYPES)];
       rejectUnknownKeys(opts, [...targetKeys, 'distance', 'range', 'route', 'maxBreak', 'maxPlace', 'allowParkour', 'allowLongParkour', 'allowBridge', 'allowPillar', 'leash', 'timeoutMs']);
       const targets = targetKeys.filter((k) => opts[k] !== undefined);
       if (targets.length !== 1) bad(`Provide exactly one move target: ${targetKeys.join(', ')}.`);
       const route = opts.route ?? 'wilderness';
-      assertEnum(route, ['safe', 'wilderness'], 'route');
+      assertEnum(route, ['safe', 'wilderness'] as const, 'route');
       const distance = opts.distance ?? 8;
       const range = opts.range ?? (opts.near !== undefined ? 3 : 1.5);
       const safe = route === 'safe';
@@ -401,7 +448,7 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       if (safe && (opts.allowBridge === true || opts.allowPillar === true)) {
         bad('Safe routes forbid allowBridge/allowPillar.');
       }
-      const out: Record<string, any> = { route, distance, range, maxBreak, maxPlace };
+      const out: Record<string, unknown> = { route, distance, range, maxBreak, maxPlace };
       if (opts.timeoutMs !== undefined) out.timeoutMs = opts.timeoutMs;
       for (const k of ['allowParkour', 'allowLongParkour', 'allowBridge', 'allowPillar']) {
         if (opts[k] !== undefined) out[k] = opts[k];
@@ -440,6 +487,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'equip',
     kind: 'write',
+    domain: 'items',
+    dedupKey: 'item',
+    recoverable: true,
+    sideEffects: 'inventory',
     signature: 'mc.equip(opts: { item?: string; slot?: number; itemRef?: ItemRef; destination?: "hand"|"off-hand"|"head"|"torso"|"legs"|"feet" }): Promise<EquipResult>',
     summary: 'Select a hotbar slot or move an item (or exact itemRef) into hand, off-hand, or armor slot with server confirmation.',
     params: [
@@ -449,13 +500,13 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       { name: 'destination', type: '"hand"|"off-hand"|"head"|"torso"|"legs"|"feet"', required: false, default: undefined, description: 'Target equipment slot ("offhand" alias accepted).' },
     ],
     returns: '{ status, item, destination, equipped, effects, dispatch?, reason? }',
-    validate: (opts: any) => {
+    validate: (opts: unknown) => {
       assertPlainObject(opts, 'opts');
       rejectUnknownKeys(opts, ['item', 'slot', 'itemRef', 'destination']);
       if (opts.item === undefined && opts.slot === undefined && opts.itemRef === undefined) {
         bad('Provide "item", "slot", or "itemRef".');
       }
-      const out: Record<string, any> = {};
+      const out: Record<string, unknown> = {};
       if (opts.item !== undefined) out.item = normalizeRegistryName(opts.item, 'item');
       if (opts.slot !== undefined) {
         assertIntRange(opts.slot, 'slot', 0, 45);
@@ -473,6 +524,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'use',
     kind: 'write',
+    domain: 'act',
+    dedupKey: 'entity_or_pos',
+    recoverable: false,
+    sideEffects: 'world',
     signature: 'mc.use(opts: { via: "held"|"block"|"entity"; hand?: "main"|"off"; held?: string; itemRef?: ItemRef; prep?: PrepStep[]; posture?: "stand"|"sneak"; gesture?: "tap"|"hold"|"release"|"cancel"|"fire"; holdMs?: number; aim?: object; want?: object; autoApproach?: boolean; timeoutMs?: number }): Promise<UseResult>',
     summary: 'Unified right-click / item-use across held items, blocks, and entities, with optional itemRef check and atomic prep.',
     params: [
@@ -490,33 +545,34 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       { name: 'timeoutMs', type: 'number', required: false, default: 1500, description: 'Server confirmation timeout in ms (100..15000).' },
     ],
     returns: '{ status, dispatch, effects, confirmed, observed, missingEvidence, fencedCells, window?, portal? }',
-    validate: (opts: any) => {
+    validate: (opts: unknown) => {
       assertPlainObject(opts, 'opts');
       rejectUnknownKeys(opts, ['via', 'hand', 'held', 'itemRef', 'prep', 'posture', 'gesture', 'holdMs', 'aim', 'want', 'autoApproach', 'timeoutMs']);
-      assertEnum(opts.via, ['held', 'block', 'entity'], 'via');
+      assertEnum(opts.via, ['held', 'block', 'entity'] as const, 'via');
       const hand = opts.hand ?? 'main';
       const gesture = opts.gesture ?? 'tap';
       const holdMs = opts.holdMs ?? 0;
       const timeoutMs = opts.timeoutMs ?? 1500;
-      assertEnum(hand, ['main', 'off'], 'hand');
-      if (opts.posture !== undefined) assertEnum(opts.posture, ['stand', 'sneak'], 'posture');
-      assertEnum(gesture, ['tap', 'hold', 'release', 'cancel', 'fire'], 'gesture');
+      assertEnum(hand, ['main', 'off'] as const, 'hand');
+      if (opts.posture !== undefined) assertEnum(opts.posture, ['stand', 'sneak'] as const, 'posture');
+      assertEnum(gesture, ['tap', 'hold', 'release', 'cancel', 'fire'] as const, 'gesture');
       assertIntRange(holdMs, 'holdMs', 0, 15_000);
       assertIntRange(timeoutMs, 'timeoutMs', 100, 15_000);
       if (opts.autoApproach !== undefined) assertBoolean(opts.autoApproach, 'autoApproach');
       if (opts.via !== 'held' && gesture !== 'tap') bad('Gestures hold/release/cancel/fire are only valid with via="held".');
 
-      const out: Record<string, any> = { via: opts.via, hand, gesture, holdMs, timeoutMs };
+      const out: Record<string, unknown> = { via: opts.via, hand, gesture, holdMs, timeoutMs };
       if (opts.posture !== undefined) out.posture = opts.posture;
       if (opts.autoApproach !== undefined) out.autoApproach = opts.autoApproach;
       if (opts.held !== undefined) out.held = normalizeRegistryName(opts.held, 'held');
       if (opts.itemRef !== undefined) out.itemRef = assertItemRef(opts.itemRef, 'itemRef');
       if (opts.prep !== undefined) out.prep = assertPrepSteps(opts.prep, 'prep');
 
+      let parsedAim: Record<string, unknown> | undefined;
       if (opts.aim !== undefined) {
         assertPlainObject(opts.aim, 'aim');
         rejectUnknownKeys(opts.aim, ['pos', 'point', 'normal', 'cursor', 'fluidSource', 'entityId', 'localPoint'], 'aim');
-        const aim: Record<string, any> = {};
+        const aim: Record<string, unknown> = {};
         if (opts.aim.pos !== undefined) aim.pos = assertIntPos(opts.aim.pos, 'aim.pos');
         if (opts.aim.fluidSource !== undefined) aim.fluidSource = assertIntPos(opts.aim.fluidSource, 'aim.fluidSource');
         if (opts.aim.normal !== undefined) aim.normal = assertIntPos(opts.aim.normal, 'aim.normal');
@@ -527,16 +583,17 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
           assertIntRange(opts.aim.entityId, 'aim.entityId', 1, 2147483647);
           aim.entityId = opts.aim.entityId;
         }
+        parsedAim = aim;
         out.aim = aim;
       }
 
-      if (opts.via === 'block' && !out.aim?.pos) bad('via="block" requires aim.pos.');
-      if (opts.via === 'entity' && out.aim?.entityId === undefined) bad('via="entity" requires aim.entityId.');
+      if (opts.via === 'block' && !parsedAim?.pos) bad('via="block" requires aim.pos.');
+      if (opts.via === 'entity' && parsedAim?.entityId === undefined) bad('via="entity" requires aim.entityId.');
 
       if (opts.want !== undefined) {
         assertPlainObject(opts.want, 'want');
         rejectUnknownKeys(opts.want, ['block', 'props', 'portalFrame', 'window', 'targetProps'], 'want');
-        const want: Record<string, any> = {};
+        const want: Record<string, unknown> = {};
         if (opts.want.block !== undefined) want.block = normalizeRegistryName(opts.want.block, 'want.block');
         if (opts.want.props !== undefined) {
           assertPlainObject(opts.want.props, 'want.props');
@@ -561,6 +618,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'dig',
     kind: 'write',
+    domain: 'act',
+    dedupKey: 'pos',
+    recoverable: false,
+    sideEffects: 'world',
     signature: 'mc.dig(opts: { pos: Pos; expectedBlock?: string; requireDrops?: boolean; collect?: boolean; autoApproach?: boolean; timeoutMs?: number }): Promise<DigResult>',
     summary: 'Break one authorized block within reach using the best server-backed tool and await server confirmation (opt-in drop pickup).',
     params: [
@@ -572,7 +633,7 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       { name: 'timeoutMs', type: 'number', required: false, default: 30_000, description: 'Dig timeout in ms (1000..60000).' },
     ],
     returns: '{ status, pos, block, dug, broken, obtained, effects, dispatch?, reason? }',
-    validate: (opts: any) => {
+    validate: (opts: unknown) => {
       assertPlainObject(opts, 'opts');
       rejectUnknownKeys(opts, ['pos', 'expectedBlock', 'requireDrops', 'collect', 'autoApproach', 'timeoutMs']);
       const pos = assertIntPos(opts.pos, 'pos');
@@ -595,6 +656,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'attack',
     kind: 'write',
+    domain: 'act',
+    dedupKey: 'entity_or_pos',
+    recoverable: true,
+    sideEffects: 'combat',
     signature: 'mc.attack(opts?: { entityId?: number; target?: string; radius?: number; maxHits?: number; timeoutMs?: number; mode?: "melee"|"ranged"|"auto"; itemRef?: ItemRef; prep?: PrepStep[] }): Promise<AttackResult>',
     summary: 'Approach/aim and attack a legal non-player entity via melee/ranged/auto with optional itemRef weapon and atomic prep.',
     params: [
@@ -608,21 +673,20 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       { name: 'prep', type: 'PrepStep[]', required: false, default: undefined, description: 'Single-lease checkpointed prep steps (equip/offhand/shield/aim) before attacking.' },
     ],
     returns: '{ status, target, hits, confirmedHits, killed, killCredit, effects }',
-    validate: (opts = {}) => {
+    validate: (opts: unknown = {}) => {
       assertPlainObject(opts, 'opts');
       rejectUnknownKeys(opts, ['entityId', 'target', 'radius', 'maxHits', 'timeoutMs', 'mode', 'itemRef', 'prep']);
       const target = opts.target !== undefined ? normalizeRegistryName(opts.target, 'target') : undefined;
       if (target === 'player') {
         throw new ContractError(ERROR_CODES.POLICY_DENIED, 'Players are never valid combat targets.');
       }
-      const out: Record<string, any> = {
-        radius: opts.radius ?? 12,
-        maxHits: opts.maxHits ?? 4,
-        timeoutMs: opts.timeoutMs ?? 15_000,
-      };
-      assertIntRange(out.radius, 'radius', 1, 32);
-      assertIntRange(out.maxHits, 'maxHits', 1, 12);
-      assertIntRange(out.timeoutMs, 'timeoutMs', 1000, 30_000);
+      const radius = opts.radius ?? 12;
+      const maxHits = opts.maxHits ?? 4;
+      const timeoutMs = opts.timeoutMs ?? 15_000;
+      assertIntRange(radius, 'radius', 1, 32);
+      assertIntRange(maxHits, 'maxHits', 1, 12);
+      assertIntRange(timeoutMs, 'timeoutMs', 1000, 30_000);
+      const out: Record<string, unknown> = { radius, maxHits, timeoutMs };
       if (opts.mode !== undefined) {
         assertEnum(opts.mode, ['melee', 'ranged', 'auto'], 'mode');
         out.mode = opts.mode;
@@ -640,6 +704,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'drop',
     kind: 'write',
+    domain: 'items',
+    dedupKey: 'item',
+    recoverable: false,
+    sideEffects: 'inventory',
     signature: 'mc.drop(opts: { slot?: number; item?: string; count?: number; toPlayer?: string; toEntityId?: number; auto?: boolean; stepAway?: boolean; allowKeepItem?: boolean; keepItems?: string[]; avoidHeading?: { x: number; z: number } }): Promise<DropResult>',
     summary: 'Drop items by slot/item (or auto=true drops a full non-keep junk stack to free a slot, optionally stepping away).',
     params: [
@@ -655,13 +723,13 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       { name: 'avoidHeading', type: '{ x: number, z: number }', required: false, default: undefined, description: 'Optional horizontal XZ direction to avoid tossing toward.' },
     ],
     returns: '{ status, slot, item, count, entityId, entityIds?, stepAwayPos?, steppedAway?, effects }',
-    validate: (opts: any) => {
+    validate: (opts: unknown) => {
       assertPlainObject(opts, 'opts');
       rejectUnknownKeys(opts, ['slot', 'item', 'count', 'toPlayer', 'toEntityId', 'auto', 'stepAway', 'allowKeepItem', 'keepItems', 'avoidHeading']);
       const auto = opts.auto ?? false;
       assertBoolean(auto, 'auto');
       if (!auto && opts.slot === undefined && opts.item === undefined) bad('Provide "slot" or "item".');
-      const out: Record<string, any> = {};
+      const out: Record<string, unknown> = {};
       if (opts.count !== undefined || !auto) {
         const count = opts.count ?? 1;
         assertIntRange(count, 'count', 1, 64);
@@ -727,6 +795,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'window',
     kind: 'write',
+    domain: 'items',
+    dedupKey: 'window',
+    recoverable: false,
+    sideEffects: 'inventory',
     signature: 'mc.window(opts: { action: "click"|"quickMove"|"move"|"craft"|"close"|"inspect_slots"|"slot_options"|"place_recipe"; slot?: number; from?: number; to?: number; count?: number; button?: "left"|"right"; item?: string; itemRef?: ItemRef; useTable?: boolean; recipe?: (string|null)[]; windowId?: number; generation?: number }): Promise<WindowResult>',
     summary: 'Cursor-safe slot ops, transfers, crafting/manual place_recipe, slot inspection, or closing on active window.',
     params: [
@@ -744,11 +816,11 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       { name: 'generation', type: 'number', required: false, default: undefined, description: 'Optional expected window generation fence.' },
     ],
     returns: '{ status, action?, changedSlots?, cursor?, closed?, crafted?, slots?, zones?, accepts?, effects, reason? }',
-    validate: (opts: any) => {
+    validate: (opts: unknown) => {
       assertPlainObject(opts, 'opts');
       rejectUnknownKeys(opts, ['action', 'slot', 'from', 'to', 'count', 'button', 'item', 'itemRef', 'useTable', 'recipe', 'windowId', 'generation']);
-      assertEnum(opts.action, ['click', 'quickMove', 'move', 'craft', 'close', 'inspect_slots', 'slot_options', 'place_recipe'], 'action');
-      const out: Record<string, any> = { action: opts.action };
+      assertEnum(opts.action, ['click', 'quickMove', 'move', 'craft', 'close', 'inspect_slots', 'slot_options', 'place_recipe'] as const, 'action');
+      const out: Record<string, unknown> = { action: opts.action };
       if (opts.windowId !== undefined) {
         assertIntRange(opts.windowId, 'windowId', 0, 2147483647);
         out.windowId = opts.windowId;
@@ -793,7 +865,7 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
             assertPlainObject(opts.recipe.cost, 'recipe.cost');
             const costEntries = Object.entries(opts.recipe.cost);
             if (!costEntries.length) bad('Param "recipe.cost" must be a non-empty ingredient map.');
-            const cost: Record<string, any> = {};
+            const cost: Record<string, number> = {};
             for (const [k, v] of costEntries) {
               const norm = normalizeRegistryName(k, 'recipe.cost');
               assertIntRange(v, `recipe.cost.${norm}`, 1, 64);
@@ -819,13 +891,18 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'say',
     kind: 'read',
+    domain: 'sense',
+    dedupKey: 'none',
+    recoverable: true,
+    sideEffects: 'chat',
+    rateLimited: 'say',
     signature: 'mc.say(opts: { text: string }): Promise<SayResult>',
     summary: 'Send a single-line plain chat message during a running script without acquiring the physical write lease (rate-limited, max 5/script, "/" disallowed).',
     params: [
       { name: 'text', type: 'string', required: true, description: 'Single-line plain text message (1..200 chars, no "/" prefix).' },
     ],
     returns: '{ status, sent, text, effects, reason? }',
-    validate: (opts: any) => {
+    validate: (opts: unknown) => {
       assertPlainObject(opts, 'opts');
       rejectUnknownKeys(opts, ['text']);
       if (typeof opts.text !== 'string') bad('Param "text" must be a non-empty string.');
@@ -839,6 +916,7 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
 ]);
 
 export const WRITE_CAPABILITY_IDS = Object.freeze(SCRIPT_CAPABILITIES.filter(c => c.kind === 'write').map(c => c.id));
+export const READ_CAPABILITY_IDS = Object.freeze(SCRIPT_CAPABILITIES.filter(c => c.kind === 'read').map(c => c.id));
 
 export const CAPABILITY_MAP = Object.freeze(
   Object.fromEntries(SCRIPT_CAPABILITIES.map((cap) => [cap.id, cap]))
@@ -848,7 +926,9 @@ export function getCapability(id: unknown): CapabilityDefinition | null {
   return typeof id === 'string' && Object.hasOwn(CAPABILITY_MAP, id) ? CAPABILITY_MAP[id] : null;
 }
 
-export function validateCapabilityArgs(id: unknown, rawArgs: unknown): Record<string, any> {
+export function validateCapabilityArgs(id: 'mc.observe', rawArgs: { what: 'scan'; radius?: unknown }): { what: 'scan'; radius: number };
+export function validateCapabilityArgs(id: unknown, rawArgs: unknown): Record<string, unknown>;
+export function validateCapabilityArgs(id: unknown, rawArgs: unknown): Record<string, unknown> {
   const cap = getCapability(id);
   if (!cap) {
     throw new ContractError(ERROR_CODES.API_UNKNOWN, `Unknown capability "${id}".`, {

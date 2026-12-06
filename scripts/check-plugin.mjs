@@ -1,13 +1,15 @@
 import { readFileSync, existsSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { API_DOC_FILES, renderApiDocFiles } from './gen-api-docs.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_PLUGIN_DIR = resolve(ROOT, 'plugin');
+const MIN_PORTABLE_NODE_VERSION = '22.13.0';
 
-export function verifyPluginDir({ dir = DEFAULT_PLUGIN_DIR, installed = false, docs = renderApiDocFiles() } = {}) {
+export function verifyPluginDir({ dir = DEFAULT_PLUGIN_DIR, installed = false, portable = false, docs = renderApiDocFiles() } = {}) {
   const pluginDir = resolve(dir);
+  const checkInstalled = Boolean(installed || portable);
   const errors = [];
 
   const checkExists = (relPath) => {
@@ -44,7 +46,27 @@ export function verifyPluginDir({ dir = DEFAULT_PLUGIN_DIR, installed = false, d
       const entry = mcp?.mcpServers?.['gemini-ovo'];
       if (!entry || typeof entry.command !== 'string' || !Array.isArray(entry.args) || entry.args.length === 0) {
         errors.push('mcp_config.json must define mcpServers["gemini-ovo"] with command and args.');
-      } else if (installed) {
+      } else if (checkInstalled && portable) {
+        if (entry.command !== 'node') {
+          errors.push(`Portable installed mcp_config.json command must be "node": ${entry.command}`);
+        }
+        const rawLauncher = entry.args[0];
+        if (typeof rawLauncher !== 'string' || !rawLauncher.trim() || isAbsolute(rawLauncher)) {
+          errors.push(`Portable installed mcp_config.json args[0] must be a relative launcher path inside the plugin directory: ${rawLauncher}`);
+        } else {
+          const launcherFull = resolve(pluginDir, rawLauncher);
+          const relFromPlugin = relative(pluginDir, launcherFull);
+          const insidePlugin = relFromPlugin !== '' && !relFromPlugin.startsWith('..') && !isAbsolute(relFromPlugin);
+          if (!insidePlugin || !existsSync(launcherFull) || !statSync(launcherFull).isFile()) {
+            errors.push(`Portable installed mcp_config.json args[0] must point to an existing launcher file inside the plugin directory: ${rawLauncher}`);
+          } else {
+            const launcherText = readFileSync(launcherFull, 'utf8');
+            if (!launcherText.includes('process.versions.node') || !launcherText.includes(MIN_PORTABLE_NODE_VERSION)) {
+              errors.push(`Portable launcher "${rawLauncher}" must enforce Node.js >= ${MIN_PORTABLE_NODE_VERSION} via process.versions.node.`);
+            }
+          }
+        }
+      } else if (checkInstalled) {
         if (!isAbsolute(entry.command) || !existsSync(entry.command)) {
           errors.push(`Installed mcp_config.json command must be an existing absolute path: ${entry.command}`);
         }
@@ -101,11 +123,16 @@ export function verifyPluginDir({ dir = DEFAULT_PLUGIN_DIR, installed = false, d
 function parseCliArgs(argv) {
   let dir = DEFAULT_PLUGIN_DIR;
   let installed = false;
+  let portable = false;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--dir' && argv[i + 1]) dir = argv[++i];
     else if (argv[i] === '--installed') installed = true;
+    else if (argv[i] === '--portable') {
+      portable = true;
+      installed = true;
+    }
   }
-  return { dir, installed };
+  return { dir, installed, portable };
 }
 
 const isMain = resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url);

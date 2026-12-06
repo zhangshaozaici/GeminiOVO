@@ -1,24 +1,125 @@
 import { validateCapabilityArgs } from '../contracts/index.js';
 import { TerrainView, isClimbableName } from './navigation/terrain.js';
+import type { McDataLike, TerrainCellDesc, TerrainSourceLike, Vec3Like } from './navigation/types.js';
 import { DEFAULT_MIN_Y, sectionCoord } from './world-query/sphere-aabb.js';
 import { getLoadedColumn } from './world-query/section-index.js';
 import { BLOCK_TAGS } from './world-query/index.js';
+import type { ChunkColumnLike, DirtyRangeResult, UncertainCellFn, WorldLike } from './world-query/types.js';
 
 export const legend = Object.freeze({
   '@': 'self', '.': 'level', '^': 'step up', ',': 'step down', v: 'drop',
   '#': 'blocked', '~': 'water', '!': 'hazard', x: 'hazard buffer', T: 'tree', '?': 'unloaded',
 });
 
-export const isSolid = (block: any) => block != null && !['air', 'water', 'lava', 'fire', 'soul_fire'].includes(block);
-const hazard = (block: any) => [
+type HazardKindName = 'lava' | 'fire' | 'other';
+type MarkerKind = 'stations' | 'ores' | 'climbables' | 'portals' | 'doors';
+type BlockName = string | null | undefined;
+
+/** Per-column terrain classification stored in grids and the cross-call cache. */
+interface WaterInfo {
+  surfaceY: number;
+  bedY: number | null;
+  depth: number | null;
+  overheadClearance: number | null;
+  breathableSurface: boolean;
+}
+
+interface ColumnResult {
+  baseCode: string;
+  surfaceY: number;
+  hazardKind: number;
+  hazardY: number;
+  hazardBlock: BlockName;
+  markerKind: MarkerKind | null;
+  markerBlock: string | null;
+  markerY: number;
+  depMask: number;
+  waterInfo: WaterInfo | null;
+}
+
+interface ColumnMarker {
+  markerKind: MarkerKind | null;
+  markerBlock: string | null;
+  markerY: number;
+}
+
+interface ColCacheEntry {
+  colRef: ChunkColumnLike;
+  colRev: number;
+  clearEpoch: number;
+  centerY: number;
+  minY: number;
+  computed: Uint8Array;
+  surfaceY: Float64Array;
+  baseCode: string[];
+  hazardKind: Uint8Array;
+  hazardY: Int16Array;
+  hazardBlock: BlockName[];
+  markerKind: (MarkerKind | null)[];
+  markerBlock: (string | null)[];
+  markerY: Int16Array;
+  depMask: Uint16Array;
+  waterInfo: (WaterInfo | null)[];
+}
+
+type SurfaceCacheMap = Map<string, ColCacheEntry>;
+
+export interface CachedScanColumn {
+  block: string | null;
+  pos: Vec3Like;
+  hazard: string | null;
+  water: boolean;
+}
+
+interface ScanSectionIndexLike {
+  clearEpoch?: number;
+  getColumnDirtySince?(cx: number, cz: number, sinceRev: number): DirtyRangeResult;
+}
+
+interface ScanWorldQueryLike {
+  sectionIndex?: ScanSectionIndexLike | null;
+  ensureColumnRev?(cx: number, cz: number): number;
+  getColumnRev?(cx: number, cz: number): number;
+  _isCellUncertain?: UncertainCellFn | null;
+}
+
+interface ScanBotLike {
+  world?: WorldLike | null;
+  registry?: McDataLike | null;
+  game?: { minY?: number } | null;
+}
+
+interface ScanVerifierLike {
+  uncertainCells?: { size?: number; has(key: string): boolean } | null;
+}
+
+/** Structural view of the body (BodyPort / MineflayerDriver) that scanAround probes. */
+export interface ScanBodyLike {
+  snapshot(): { pos: Vec3Like; dimension: string; yaw?: unknown };
+  worldQuery?: unknown;
+  terrain?: unknown;
+  verifier?: unknown;
+  driver?: unknown;
+  session?: unknown;
+  _bot?: unknown;
+  bot?: unknown;
+}
+
+export interface ScanAroundOpts {
+  radius?: unknown;
+  isCellUncertain?: unknown;
+}
+
+export const isSolid = (block: BlockName) => block != null && !['air', 'water', 'lava', 'fire', 'soul_fire'].includes(block);
+const hazard = (block: string) => [
   'lava', 'flowing_lava', 'fire', 'soul_fire', 'magma_block',
   'campfire', 'soul_campfire', 'cactus', 'sweet_berry_bush', 'powder_snow', 'pointed_dripstone',
   'wither_rose', 'cobweb', 'sculk_sensor', 'calibrated_sculk_sensor', 'sculk_shrieker',
 ].includes(block);
-const isWaterName = (block: any) => block === 'water' || block === 'flowing_water';
-const isTreeName = (name: any) => Boolean(name && (/^.*_(?:log|stem|leaves)$/.test(name) || name === 'bamboo_block' || name === 'stripped_bamboo_block'));
+const isWaterName = (block: unknown) => block === 'water' || block === 'flowing_water';
+const isTreeName = (name: BlockName) => Boolean(name && (/^.*_(?:log|stem|leaves)$/.test(name) || name === 'bamboo_block' || name === 'stripped_bamboo_block'));
 
-function classifyHazardKind(name: any) {
+function classifyHazardKind(name: BlockName): HazardKindName {
   if (!name) return 'other';
   if (name === 'lava' || name === 'flowing_lava') return 'lava';
   if (name === 'fire' || name === 'soul_fire' || name === 'magma_block' || name === 'campfire' || name === 'soul_campfire') {
@@ -37,7 +138,7 @@ const MAX_HAZARD_SAMPLES = 24;
 const STATION_NAMES = new Set(BLOCK_TAGS['#stations']);
 const PORTAL_NAMES = new Set(['nether_portal', 'end_portal', 'end_portal_frame', 'end_gateway']);
 
-function classifyMarkerKind(name: any) {
+function classifyMarkerKind(name: BlockName): MarkerKind | null {
   if (!name) return null;
   if (STATION_NAMES.has(name)) return 'stations';
   if (name.endsWith('_ore') || name === 'ancient_debris') return 'ores';
@@ -48,9 +149,9 @@ function classifyMarkerKind(name: any) {
 }
 
 // Per-world -> Map<"cx,cz", ColumnSurfaceCache> invalidated by column identity + WorldQuery colRev.
-const worldColumnSurfaceCaches = new WeakMap();
+const worldColumnSurfaceCaches = new WeakMap<object, SurfaceCacheMap>();
 
-function getWorldSurfaceMap(world: any) {
+function getWorldSurfaceMap(world: object): SurfaceCacheMap {
   let map = worldColumnSurfaceCaches.get(world);
   if (!map) {
     map = new Map();
@@ -59,25 +160,34 @@ function getWorldSurfaceMap(world: any) {
   return map;
 }
 
+function isWeakKey(value: unknown): value is object {
+  return (typeof value === 'object' && value !== null) || typeof value === 'function';
+}
+
+function prop(source: unknown, key: string): unknown {
+  return source === null || source === undefined ? undefined : (source as Record<string, unknown>)[key];
+}
+
 // Tactical consumers reuse only already classified, revision-matched columns.
-export function* cachedScanColumns(world: any, query: any, center: any, radius: any) {
-  const map=worldColumnSurfaceCaches.get(world);
+export function* cachedScanColumns(world: unknown, query: unknown, center: Vec3Like, radius: number): Generator<CachedScanColumn> {
+  const map = isWeakKey(world) ? worldColumnSurfaceCaches.get(world) : undefined;
   if (!map || !query) return;
+  const q = query as { getColumnRev(cx: number, cz: number): number; sectionIndex: { clearEpoch?: number } };
   for (let x=center.x-radius;x<=center.x+radius;x++) for(let z=center.z-radius;z<=center.z+radius;z++) {
     const cx=sectionCoord(x), cz=sectionCoord(z), entry=map.get(`${cx},${cz}`);
     const i=((z&15)<<4)|(x&15);
-    if (!entry?.computed[i] || entry.centerY!==center.y || entry.colRev!==query.getColumnRev(cx,cz) ||
-        entry.clearEpoch!==query.sectionIndex.clearEpoch) continue;
+    if (!entry?.computed[i] || entry.centerY!==center.y || entry.colRev!==q.getColumnRev(cx,cz) ||
+        entry.clearEpoch!==q.sectionIndex.clearEpoch) continue;
     yield {block:entry.markerBlock[i],pos:{x,y:entry.markerY[i],z},
       hazard:CODE_TO_KIND[entry.hazardKind[i]]??null,water:entry.baseCode[i]==='~'};
   }
 }
 
-function isTerrainHazard(b: any) {
+function isTerrainHazard(b: TerrainCellDesc) {
   return Boolean(b && !b.isPortal && (b.isHazard || b.isPointedDripstone || b.isSculkSensor));
 }
 
-function findColumnMarker(readNameAtDy: any, worldMinY: any, centerY: any) {
+function findColumnMarker(readNameAtDy: (dy: number) => BlockName, worldMinY: number, centerY: number): ColumnMarker {
   for (let i = 0; i < MARKER_DY_ORDER.length; i++) {
     const dy = MARKER_DY_ORDER[i];
     const wy = centerY + dy;
@@ -85,13 +195,13 @@ function findColumnMarker(readNameAtDy: any, worldMinY: any, centerY: any) {
     const name = readNameAtDy(dy);
     const kind = classifyMarkerKind(name);
     if (kind) {
-      return { markerKind: kind, markerBlock: name, markerY: wy };
+      return { markerKind: kind, markerBlock: name ?? null, markerY: wy };
     }
   }
   return { markerKind: null, markerBlock: null, markerY: centerY };
 }
 
-function inspectWaterColumn(terrain: any, x: any, waterStartY: any, z: any, worldMinY = -Infinity) {
+function inspectWaterColumn(terrain: TerrainView, x: number, waterStartY: number, z: number, worldMinY = -Infinity): WaterInfo {
   let topWaterY = waterStartY;
   const maxProbeY = waterStartY + 16;
   for (let y = waterStartY + 1; y <= maxProbeY; y++) {
@@ -102,7 +212,7 @@ function inspectWaterColumn(terrain: any, x: any, waterStartY: any, z: any, worl
   const surfaceRaw = terrain.waterSurface({ x, y: topWaterY, z });
   const above1 = terrain.at({ x, y: topWaterY + 1, z });
   let surfaceY = surfaceRaw ?? NaN;
-  let overheadClearance = null;
+  let overheadClearance: number | null = null;
   if (above1.loaded) {
     overheadClearance = 0;
     for (let oy = 1; oy <= 4; oy++) {
@@ -114,7 +224,7 @@ function inspectWaterColumn(terrain: any, x: any, waterStartY: any, z: any, worl
     surfaceY = NaN;
   }
 
-  let bedY = null;
+  let bedY: number | null = null;
   const minProbeY = Math.max(worldMinY, waterStartY - 16);
   for (let y = waterStartY; y >= minProbeY; y--) {
     const b = terrain.at({ x, y, z });
@@ -132,18 +242,18 @@ function inspectWaterColumn(terrain: any, x: any, waterStartY: any, z: any, worl
     }
   }
 
-  const depth = Number.isFinite(surfaceY) && Number.isFinite(bedY) ? Math.max(0, surfaceY - bedY) : null;
+  const depth = Number.isFinite(surfaceY) && Number.isFinite(bedY) ? Math.max(0, surfaceY - (bedY as number)) : null;
   const breathableSurface = Boolean(Number.isFinite(surfaceY) && overheadClearance != null && overheadClearance >= 1);
   return { surfaceY, bedY, depth, overheadClearance, breathableSurface };
 }
 
-function classifyColumnTerrain(terrain: any, x: any, centerY: any, z: any, worldMinY = -Infinity) {
-  const cellsByDy = new Array(11);
+function classifyColumnTerrain(terrain: TerrainView, x: number, centerY: number, z: number, worldMinY = -Infinity): ColumnResult {
+  const cellsByDy = new Array<TerrainCellDesc | undefined>(11);
   let depMask = 0;
-  const markDy = (dy: any) => {
+  const markDy = (dy: number) => {
     if (dy >= -6 && dy <= 4) depMask |= (1 << (dy + 6));
   };
-  const readDy = (dy: any, track = false) => {
+  const readDy = (dy: number, track = false): TerrainCellDesc => {
     if (track) markDy(dy);
     const idx = dy + 6;
     if (idx >= 0 && idx < 11) {
@@ -156,8 +266,8 @@ function classifyColumnTerrain(terrain: any, x: any, centerY: any, z: any, world
     }
     return terrain.at({ x, y: centerY + dy, z });
   };
-  const trackedTerrain = Object.create(terrain);
-  trackedTerrain.at = (p: any) => {
+  const trackedTerrain: TerrainView = Object.create(terrain);
+  trackedTerrain.at = (p: Vec3Like) => {
     const px = Math.floor(p.x);
     const py = Math.floor(p.y);
     const pz = Math.floor(p.z);
@@ -184,7 +294,7 @@ function classifyColumnTerrain(terrain: any, x: any, centerY: any, z: any, world
     };
   }
 
-  const marker = findColumnMarker((dy: any) => {
+  const marker = findColumnMarker((dy: number) => {
     const b = readDy(dy, false);
     return b && b.loaded ? b.name : null;
   }, worldMinY, centerY);
@@ -273,7 +383,7 @@ function classifyColumnTerrain(terrain: any, x: any, centerY: any, z: any, world
   return { baseCode: 'v', surfaceY: NaN, hazardKind: 0, hazardY: centerY, hazardBlock: null, ...marker, depMask, waterInfo: null };
 }
 
-function projectColumnChar(baseCode: any, surfaceY: any, fromY: any) {
+function projectColumnChar(baseCode: string, surfaceY: number, fromY: number) {
   if (baseCode !== 'S') return baseCode;
   if (surfaceY > fromY + 1.25) return '#';
   if (surfaceY > fromY + 0.6) return '^';
@@ -282,27 +392,37 @@ function projectColumnChar(baseCode: any, surfaceY: any, fromY: any) {
   return '.';
 }
 
-function allocColCacheEntry(col: any, colRev: any, clearEpoch: any, centerY: any) {
+function allocColCacheEntry(col: ChunkColumnLike, colRev: number, clearEpoch: number, centerY: number): ColCacheEntry {
   return {
     colRef: col,
     colRev,
     clearEpoch,
     centerY,
+    minY: DEFAULT_MIN_Y,
     computed: new Uint8Array(256),
     surfaceY: new Float64Array(256),
-    baseCode: new Array(256),
+    baseCode: new Array<string>(256),
     hazardKind: new Uint8Array(256),
     hazardY: new Int16Array(256),
-    hazardBlock: new Array(256),
-    markerKind: new Array(256),
-    markerBlock: new Array(256),
+    hazardBlock: new Array<BlockName>(256),
+    markerKind: new Array<MarkerKind | null>(256),
+    markerBlock: new Array<string | null>(256),
     markerY: new Int16Array(256),
     depMask: new Uint16Array(256),
-    waterInfo: new Array(256),
+    waterInfo: new Array<WaterInfo | null>(256),
   };
 }
 
-function getOrAllocColSurfaceCache(surfaceMap: any, cx: any, cz: any, col: any, colRev: any, clearEpoch: any, centerY: any, sectionIndex: any) {
+function getOrAllocColSurfaceCache(
+  surfaceMap: SurfaceCacheMap,
+  cx: number,
+  cz: number,
+  col: ChunkColumnLike,
+  colRev: number,
+  clearEpoch: number,
+  centerY: number,
+  sectionIndex: ScanSectionIndexLike | null | undefined,
+): ColCacheEntry {
   const ck = `${cx},${cz}`;
   let entry = surfaceMap.get(ck);
   if (
@@ -332,7 +452,7 @@ function getOrAllocColSurfaceCache(surfaceMap: any, cx: any, cz: any, col: any, 
   if (!entry) {
     if (surfaceMap.size >= 512) {
       const oldestKey = surfaceMap.keys().next().value;
-      surfaceMap.delete(oldestKey);
+      if (oldestKey !== undefined) surfaceMap.delete(oldestKey);
     }
     entry = allocColCacheEntry(col, colRev, clearEpoch, centerY);
     surfaceMap.set(ck, entry);
@@ -348,7 +468,7 @@ function getOrAllocColSurfaceCache(surfaceMap: any, cx: any, cz: any, col: any, 
   return entry;
 }
 
-function isColumnUncertain(isUncertain: any, wx: any, centerY: any, wz: any, depMask = 0x7ff) {
+function isColumnUncertain(isUncertain: UncertainCellFn, wx: number, centerY: number, wz: number, depMask = 0x7ff) {
   for (let dy = -6; dy <= 4; dy++) {
     if ((depMask & (1 << (dy + 6))) === 0) continue;
     const wy = centerY + dy;
@@ -359,7 +479,33 @@ function isColumnUncertain(isUncertain: any, wx: any, centerY: any, wz: any, dep
   return false;
 }
 
-export function scanAround(body: any, opts: any) {
+interface MarkerBucketEntry {
+  block: string;
+  pos: Vec3Like;
+  distance: number;
+  distSq: number;
+}
+
+export interface NearestHazard {
+  pos: Vec3Like;
+  block: string;
+  distance: number;
+}
+
+interface HazardCell {
+  pos: Vec3Like;
+  kind: string;
+  symbol: string;
+  block: string;
+  distSq: number;
+}
+
+interface WaterColumn extends WaterInfo {
+  x: number;
+  z: number;
+}
+
+export function scanAround(body: ScanBodyLike, opts?: ScanAroundOpts | null) {
   const { radius } = validateCapabilityArgs('mc.observe', {
     what: 'scan',
     ...(opts?.radius !== undefined && { radius: opts.radius }),
@@ -368,8 +514,8 @@ export function scanAround(body: any, opts: any) {
   const center = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
   const n = 2 * radius + 3;
 
-  const wq = typeof body?.worldQuery === 'function' ? body.worldQuery() : (body?.worldQuery ?? null);
-  const bot = body?.driver?.session?.bot ?? body?.session?.bot ?? body?._bot ?? body?.bot ?? null;
+  const wq = (typeof body?.worldQuery === 'function' ? body.worldQuery() : (body?.worldQuery ?? null)) as ScanWorldQueryLike | null;
+  const bot = (prop(prop(body?.driver, 'session'), 'bot') ?? prop(body?.session, 'bot') ?? body?._bot ?? body?.bot ?? null) as ScanBotLike | null;
   const world = bot?.world ?? null;
   const hasDirectWorld = Boolean(
     world &&
@@ -379,22 +525,24 @@ export function scanAround(body: any, opts: any) {
       world.columns)
   );
 
-  const baseTerrain = (typeof body?.terrain === 'function' ? body.terrain() : body?.terrain) ??
-    new TerrainView(body, bot?.registry);
-  let scanTerrain = baseTerrain;
+  const bodyTerrain = (): TerrainView | null | undefined =>
+    (typeof body?.terrain === 'function' ? body.terrain() : body?.terrain) as TerrainView | null | undefined;
+  const baseTerrain: TerrainView = bodyTerrain() ??
+    new TerrainView(body as TerrainSourceLike, bot?.registry);
+  let scanTerrain: TerrainView = baseTerrain;
   if (hasDirectWorld) {
     const colHint = { cx: null, cz: null, col: null };
     scanTerrain = Object.create(baseTerrain);
     scanTerrain.isCellUncertain = null;
     scanTerrain.at = typeof baseTerrain._atKnown === 'function'
-      ? (p: any) => baseTerrain._atKnown(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z), colHint)
-      : (p: any) => baseTerrain.at(p, colHint);
+      ? (p: Vec3Like) => baseTerrain._atKnown(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z), colHint)
+      : (p: Vec3Like) => baseTerrain.at(p, colHint);
   } else {
     if (baseTerrain.isCellUncertain) {
-      const cleanFb = Object.create(baseTerrain);
+      const cleanFb: TerrainView = Object.create(baseTerrain);
       cleanFb.isCellUncertain = null;
       cleanFb.at = typeof baseTerrain._atKnown === 'function'
-        ? (p: any) => baseTerrain._atKnown(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+        ? (p: Vec3Like) => baseTerrain._atKnown(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
         : baseTerrain.at;
       scanTerrain = cleanFb.cached();
     } else {
@@ -402,67 +550,71 @@ export function scanAround(body: any, opts: any) {
     }
   }
 
-  const terrainUncertain = (typeof body?.terrain === 'function' ? body.terrain() : body?.terrain)?.isCellUncertain ?? null;
-  const isUncertain =
-    opts?.isCellUncertain ??
+  const terrainUncertain = bodyTerrain()?.isCellUncertain ?? null;
+  const optUncertain = typeof opts?.isCellUncertain === 'function' ? (opts.isCellUncertain as UncertainCellFn) : null;
+  const verifier = body?.verifier as ScanVerifierLike | null | undefined;
+  const verifierCells = verifier?.uncertainCells;
+  const isUncertain: UncertainCellFn | null =
+    optUncertain ??
     wq?._isCellUncertain ??
     terrainUncertain ??
-    (body?.verifier?.uncertainCells?.size ? (k: any) => body.verifier.uncertainCells.has(k) : null);
+    (verifierCells?.size ? (k: string) => verifierCells.has(k) : null);
 
   // Only persist cross-call column surface cache when backed by a live WorldQuery revision tracker.
   const canPersistColumnCache = Boolean(
     hasDirectWorld && wq && (typeof wq.ensureColumnRev === 'function' || typeof wq.getColumnRev === 'function')
   );
-  const surfaceMap = canPersistColumnCache ? getWorldSurfaceMap(world) : null;
-  const clearEpoch = canPersistColumnCache ? (wq.sectionIndex?.clearEpoch ?? 0) : 0;
+  const surfaceMap = canPersistColumnCache && world ? getWorldSurfaceMap(world) : null;
+  const clearEpoch = canPersistColumnCache ? (wq?.sectionIndex?.clearEpoch ?? 0) : 0;
   const defaultMinY = bot?.game?.minY ?? DEFAULT_MIN_Y;
-  const localColEntries = new Map();
+  const localColEntries = new Map<string, ColCacheEntry | null>();
 
-  const resolveDirectColEntry = (cx: any, cz: any) => {
+  const resolveDirectColEntry = (cx: number, cz: number): ColCacheEntry | null => {
     const ck = `${cx},${cz}`;
-    if (localColEntries.has(ck)) return localColEntries.get(ck);
+    const known = localColEntries.get(ck);
+    if (known !== undefined) return known;
     const col = getLoadedColumn(world, cx, cz);
     if (!col) {
       localColEntries.set(ck, null);
       return null;
     }
-    const colRev = surfaceMap
-      ? (typeof wq.ensureColumnRev === 'function' ? wq.ensureColumnRev(cx, cz) : wq.getColumnRev(cx, cz))
+    const colRev = surfaceMap && wq
+      ? (typeof wq.ensureColumnRev === 'function' ? wq.ensureColumnRev(cx, cz) : (wq.getColumnRev?.(cx, cz) ?? 0))
       : 0;
     const entry = surfaceMap && colRev > 0
-      ? getOrAllocColSurfaceCache(surfaceMap, cx, cz, col, colRev, clearEpoch, center.y, wq.sectionIndex)
+      ? getOrAllocColSurfaceCache(surfaceMap, cx, cz, col, colRev, clearEpoch, center.y, wq?.sectionIndex)
       : allocColCacheEntry(col, colRev, clearEpoch, center.y);
     entry.minY = col.minY ?? defaultMinY;
     localColEntries.set(ck, entry);
     return entry;
   };
 
-  const cells = Array.from({ length: n }, () => new Array(n));
+  const cells = Array.from({ length: n }, () => new Array<string>(n));
   const surfaceYsGrid = Array.from({ length: n }, () => new Float64Array(n).fill(NaN));
   const uncertainGrid = Array.from({ length: n }, () => new Uint8Array(n));
   const hazardKindsGrid = Array.from({ length: n }, () => new Uint8Array(n));
   const hazardYsGrid = Array.from({ length: n }, () => new Int16Array(n));
-  const hazardBlocksGrid = Array.from({ length: n }, () => new Array(n));
-  const markerKindsGrid = Array.from({ length: n }, () => new Array(n));
-  const markerBlocksGrid = Array.from({ length: n }, () => new Array(n));
+  const hazardBlocksGrid = Array.from({ length: n }, () => new Array<BlockName>(n));
+  const markerKindsGrid = Array.from({ length: n }, () => new Array<MarkerKind | null>(n));
+  const markerBlocksGrid = Array.from({ length: n }, () => new Array<string | null>(n));
   const markerYsGrid = Array.from({ length: n }, () => new Int16Array(n));
-  const waterInfoGrid = Array.from({ length: n }, () => new Array(n));
+  const waterInfoGrid = Array.from({ length: n }, () => new Array<WaterInfo | null>(n));
 
   const storeResultToCell = (
-    gz: any,
-    gx: any,
-    baseCode: any,
-    surfaceY: any,
-    hazardKind: any,
-    hazardY: any,
-    hazardBlock: any,
-    markerKind: any,
-    markerBlock: any,
-    markerY: any,
-    depMask: any,
-    waterInfo: any,
-    wx: any,
-    wz: any
+    gz: number,
+    gx: number,
+    baseCode: string,
+    surfaceY: number,
+    hazardKind: number,
+    hazardY: number,
+    hazardBlock: BlockName,
+    markerKind: MarkerKind | null,
+    markerBlock: string | null,
+    markerY: number,
+    depMask: number,
+    waterInfo: WaterInfo | null,
+    wx: number,
+    wz: number
   ) => {
     if (isUncertain && isColumnUncertain(isUncertain, wx, center.y, wz, depMask)) {
       cells[gz][gx] = '?';
@@ -547,12 +699,12 @@ export function scanAround(body: any, opts: any) {
   }
 
   const hazardCounts: Record<string, number> = { lava: 0, fire: 0, water: 0, other: 0 };
-  const nearest: Record<string, any> = { lava: null, fire: null, other: null };
+  const nearest: Record<string, NearestHazard | null> = { lava: null, fire: null, other: null };
   const nearestDistSq: Record<string, number> = { lava: Infinity, fire: Infinity, other: Infinity };
-  const hazardCells = [];
-  const waterColumns = new Map();
+  const hazardCells: HazardCell[] = [];
+  const waterColumns = new Map<string, WaterColumn>();
 
-  const markerBuckets: Record<string, any[]> = {
+  const markerBuckets: Record<MarkerKind, MarkerBucketEntry[]> = {
     stations: [],
     ores: [],
     climbables: [],
@@ -566,7 +718,7 @@ export function scanAround(body: any, opts: any) {
   let minElevY = Infinity;
   let maxElevY = -Infinity;
 
-  const grid = new Array(2 * radius + 1);
+  const grid = new Array<string>(2 * radius + 1);
   for (let i = 0; i < grid.length; i++) {
     let rowStr = '';
     const gz = i + 1;
@@ -595,7 +747,7 @@ export function scanAround(body: any, opts: any) {
           const mdz = wz - center.z;
           const mDistSq = mdx * mdx + mdy * mdy + mdz * mdz;
           markerBuckets[mKind].push({
-            block: markerBlocksGrid[gz][gx],
+            block: markerBlocksGrid[gz][gx] as string,
             pos: { x: wx, y: my, z: wz },
             distance: Math.sqrt(mDistSq),
             distSq: mDistSq,
@@ -655,18 +807,18 @@ export function scanAround(body: any, opts: any) {
     ...(hazardCells.length > MAX_HAZARD_SAMPLES ? { truncated: true } : {}),
   };
 
-  const markers: Record<string, any> = {};
-  for (const cat of Object.keys(markerBuckets)) {
+  const markers: Record<string, { block: string; pos: Vec3Like; distance: number }[]> = {};
+  for (const cat of Object.keys(markerBuckets) as MarkerKind[]) {
     const list = markerBuckets[cat];
     list.sort(
-      (a: any, b: any) =>
+      (a, b) =>
         a.distSq - b.distSq ||
         a.pos.x - b.pos.x ||
         a.pos.y - b.pos.y ||
         a.pos.z - b.pos.z ||
         a.block.localeCompare(b.block)
     );
-    markers[cat] = list.slice(0, MAX_MARKERS_PER_CATEGORY).map(({ block, pos: mPos, distance }: any) => ({
+    markers[cat] = list.slice(0, MAX_MARKERS_PER_CATEGORY).map(({ block, pos: mPos, distance }) => ({
       block,
       pos: mPos,
       distance,
@@ -691,7 +843,7 @@ export function scanAround(body: any, opts: any) {
   Object.defineProperty(out, 'waterMeta', {
     value: {
       columns: waterColumns,
-      get: (x: any, z: any) => waterColumns.get(`${x},${z}`) ?? null,
+      get: (x: number, z: number) => waterColumns.get(`${x},${z}`) ?? null,
     },
     enumerable: false,
     configurable: true,

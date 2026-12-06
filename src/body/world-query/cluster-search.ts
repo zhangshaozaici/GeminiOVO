@@ -1,12 +1,20 @@
 import { setImmediate as yieldTurn } from 'node:timers/promises';
+import type {
+  BlockMatch,
+  ClusterAsyncOptions,
+  ClusterMatch,
+  ClusterOptions,
+  HeapMatchEntry,
+  Vec3Like,
+} from './types.js';
 
-const cellKey = (x: any, y: any, z: any) => `${x},${y},${z}`;
+const cellKey = (x: number, y: number, z: number): string => `${x},${y},${z}`;
 const PACK_BIAS = 65536;
 const PACK_STRIDE = 131072;
 const PACK_STRIDE_X = PACK_STRIDE * PACK_STRIDE;
 const PACK_MAX_OFFSET = 65000;
-const NEIGHBOR_DELTAS = Object.freeze((() => {
-  const deltas = [];
+const NEIGHBOR_DELTAS: readonly number[] = Object.freeze((() => {
+  const deltas: number[] = [];
   for (let dx = -1; dx <= 1; dx++) {
     for (let dy = -1; dy <= 1; dy++) {
       for (let dz = -1; dz <= 1; dz++) {
@@ -18,7 +26,27 @@ const NEIGHBOR_DELTAS = Object.freeze((() => {
   return deltas;
 })());
 
-function canPackClusterMatches(matches: any, ox: any, oy: any, oz: any) {
+interface ClusterBfsState<K extends number | string> {
+  queue: BlockMatch[];
+  qKeys: K[];
+  sumX: number;
+  sumY: number;
+  sumZ: number;
+  minY: number;
+  maxY: number;
+  maxDist: number;
+  sample: BlockMatch;
+}
+
+type ClusterKeyConfig =
+  | { packed: true; keyOf: (x: number, y: number, z: number) => number }
+  | { packed: false; keyOf: (x: number, y: number, z: number) => string };
+
+type ClusterScanInit =
+  | { packed: true; byKey: Map<number, BlockMatch>; keys: number[] }
+  | { packed: false; byKey: Map<string, BlockMatch>; keys: string[] };
+
+function canPackClusterMatches(matches: readonly BlockMatch[], ox: number, oy: number, oz: number): boolean {
   for (let i = 0; i < matches.length; i++) {
     const p = matches[i].pos;
     if (
@@ -32,27 +60,28 @@ function canPackClusterMatches(matches: any, ox: any, oy: any, oz: any) {
   return true;
 }
 
-function buildClusterKeyFn(matches: any, origin: any) {
+function buildClusterKeyFn(matches: readonly BlockMatch[], origin: Vec3Like | null | undefined): ClusterKeyConfig {
   const ox = Math.floor(origin?.x ?? 0);
   const oy = Math.floor(origin?.y ?? 0);
   const oz = Math.floor(origin?.z ?? 0);
   if (canPackClusterMatches(matches, ox, oy, oz)) {
     return {
       packed: true,
-      keyOf: (x: any, y: any, z: any) => ((x - ox + PACK_BIAS) * PACK_STRIDE + (y - oy + PACK_BIAS)) * PACK_STRIDE + (z - oz + PACK_BIAS),
+      keyOf: (x: number, y: number, z: number) =>
+        ((x - ox + PACK_BIAS) * PACK_STRIDE + (y - oy + PACK_BIAS)) * PACK_STRIDE + (z - oz + PACK_BIAS),
     };
   }
   return { packed: false, keyOf: cellKey };
 }
 
-function finalizeClusters(clusters: any, limit: any, truncated: any) {
+function finalizeClusters(clusters: ClusterMatch[], limit: number, truncated: boolean): ClusterMatch[] {
   clusters.sort(
-    (a: any, b: any) =>
+    (a, b) =>
       a.distance - b.distance ||
       a.samplePos.x - b.samplePos.x ||
       a.samplePos.y - b.samplePos.y ||
       a.samplePos.z - b.samplePos.z ||
-      a.block.localeCompare(b.block)
+      a.block.localeCompare(b.block),
   );
   const out = Number.isFinite(limit) ? clusters.slice(0, limit) : clusters;
   if (truncated) {
@@ -61,9 +90,13 @@ function finalizeClusters(clusters: any, limit: any, truncated: any) {
   return out;
 }
 
-function createClusterObject(st: any, truncated: any, includeMeta: any): Record<string, any> {
+function createClusterObject<K extends number | string>(
+  st: ClusterBfsState<K>,
+  truncated: boolean,
+  includeMeta: boolean,
+): ClusterMatch {
   const count = st.queue.length;
-  const item = {
+  const item: ClusterMatch = {
     center: {
       x: Number((st.sumX / count).toFixed(2)),
       y: Number((st.sumY / count).toFixed(2)),
@@ -83,22 +116,31 @@ function createClusterObject(st: any, truncated: any, includeMeta: any): Record<
   return item;
 }
 
-function initClusterScan(matches: any, origin: any) {
-  const { packed, keyOf } = buildClusterKeyFn(matches, origin);
-  const byKey = new Map();
-  const keys = new Array(matches.length);
+function initClusterScan(matches: readonly BlockMatch[], origin: Vec3Like | null | undefined): ClusterScanInit {
+  const cfg = buildClusterKeyFn(matches, origin);
+  if (cfg.packed) {
+    const byKey = new Map<number, BlockMatch>();
+    const keys = new Array<number>(matches.length);
+    for (let i = 0; i < matches.length; i++) {
+      const m = matches[i];
+      const k = cfg.keyOf(m.pos.x, m.pos.y, m.pos.z);
+      keys[i] = k;
+      byKey.set(k, m);
+    }
+    return { packed: true, byKey, keys };
+  }
+  const byKey = new Map<string, BlockMatch>();
+  const keys = new Array<string>(matches.length);
   for (let i = 0; i < matches.length; i++) {
     const m = matches[i];
-    const k = keyOf(m.pos.x, m.pos.y, m.pos.z);
+    const k = cfg.keyOf(m.pos.x, m.pos.y, m.pos.z);
     keys[i] = k;
     byKey.set(k, m);
   }
-  return { packed, byKey, keys };
+  return { packed: false, byKey, keys };
 }
 
-function stepClusterBfsNode(st: any, qi: any, byKey: any, packed: any) {
-  const cur = st.queue[qi];
-  const ck = st.qKeys[qi];
+function updateBfsStats<K extends number | string>(st: ClusterBfsState<K>, cur: BlockMatch): void {
   const { x, y, z } = cur.pos;
   st.sumX += x;
   st.sumY += y;
@@ -114,83 +156,149 @@ function stepClusterBfsNode(st: any, qi: any, byKey: any, packed: any) {
   ) {
     st.sample = cur;
   }
+}
 
-  if (packed) {
-    for (let d = 0; d < 26; d++) {
-      const nk = ck + NEIGHBOR_DELTAS[d];
-      const neighbor = byKey.get(nk);
-      if (!neighbor || neighbor.block !== cur.block) continue;
-      byKey.delete(nk);
-      st.queue.push(neighbor);
-      st.qKeys.push(nk);
-    }
-  } else {
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dz = -1; dz <= 1; dz++) {
-          if (dx === 0 && dy === 0 && dz === 0) continue;
-          const nk = cellKey(x + dx, y + dy, z + dz);
-          const neighbor = byKey.get(nk);
-          if (!neighbor || neighbor.block !== cur.block) continue;
-          byKey.delete(nk);
-          st.queue.push(neighbor);
-          st.qKeys.push(nk);
-        }
+function stepPackedBfsNode(st: ClusterBfsState<number>, qi: number, byKey: Map<number, BlockMatch>): void {
+  const cur = st.queue[qi];
+  const ck = st.qKeys[qi];
+  updateBfsStats(st, cur);
+  for (let d = 0; d < 26; d++) {
+    const nk = ck + NEIGHBOR_DELTAS[d];
+    const neighbor = byKey.get(nk);
+    if (!neighbor || neighbor.block !== cur.block) continue;
+    byKey.delete(nk);
+    st.queue.push(neighbor);
+    st.qKeys.push(nk);
+  }
+}
+
+function stepStringBfsNode(st: ClusterBfsState<string>, qi: number, byKey: Map<string, BlockMatch>): void {
+  const cur = st.queue[qi];
+  const { x, y, z } = cur.pos;
+  updateBfsStats(st, cur);
+  for (let dx = -1; dx <= 1; dx++) {
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        if (dx === 0 && dy === 0 && dz === 0) continue;
+        const nk = cellKey(x + dx, y + dy, z + dz);
+        const neighbor = byKey.get(nk);
+        if (!neighbor || neighbor.block !== cur.block) continue;
+        byKey.delete(nk);
+        st.queue.push(neighbor);
+        st.qKeys.push(nk);
       }
     }
   }
 }
 
-function* walkClusterMatches(matches: any, origin: any, limit: any, { truncated = false, includeMeta = false, yieldBudgetMs = Infinity }: Record<string, any> = {}) {
+function* walkClusterMatches(
+  matches: readonly BlockMatch[],
+  origin: Vec3Like | null | undefined,
+  limit: number,
+  { truncated = false, includeMeta = false, yieldBudgetMs = Infinity }: ClusterOptions = {},
+): Generator<void, ClusterMatch[], void> {
   if (!matches.length) return [];
-  const { packed, byKey, keys } = initClusterScan(matches, origin);
-  const clusters = [];
+  const scan = initClusterScan(matches, origin);
+  const clusters: ClusterMatch[] = [];
   const timed = Number.isFinite(yieldBudgetMs);
   let sliceStart = timed ? performance.now() : 0;
   let steps = 0;
-  for (let i = 0; i < matches.length; i++) {
-    const sk = keys[i];
-    if (!byKey.has(sk)) continue;
-    byKey.delete(sk);
-    const seed = matches[i];
-    const st = { queue: [seed], qKeys: [sk], sumX: 0, sumY: 0, sumZ: 0, minY: Infinity, maxY: -Infinity, maxDist: 0, sample: seed };
-    for (let qi = 0; qi < st.queue.length; qi++) {
-      stepClusterBfsNode(st, qi, byKey, packed);
-      if (timed && (++steps & 511) === 0 && performance.now() - sliceStart >= yieldBudgetMs) {
-        yield;
-        sliceStart = performance.now();
+  if (scan.packed) {
+    const { byKey, keys } = scan;
+    for (let i = 0; i < matches.length; i++) {
+      const sk = keys[i];
+      if (!byKey.has(sk)) continue;
+      byKey.delete(sk);
+      const seed = matches[i];
+      const st: ClusterBfsState<number> = {
+        queue: [seed],
+        qKeys: [sk],
+        sumX: 0,
+        sumY: 0,
+        sumZ: 0,
+        minY: Infinity,
+        maxY: -Infinity,
+        maxDist: 0,
+        sample: seed,
+      };
+      for (let qi = 0; qi < st.queue.length; qi++) {
+        stepPackedBfsNode(st, qi, byKey);
+        if (timed && (++steps & 511) === 0 && performance.now() - sliceStart >= yieldBudgetMs) {
+          yield;
+          sliceStart = performance.now();
+        }
       }
+      clusters.push(createClusterObject(st, truncated, includeMeta));
     }
-    clusters.push(createClusterObject(st, truncated, includeMeta));
+  } else {
+    const { byKey, keys } = scan;
+    for (let i = 0; i < matches.length; i++) {
+      const sk = keys[i];
+      if (!byKey.has(sk)) continue;
+      byKey.delete(sk);
+      const seed = matches[i];
+      const st: ClusterBfsState<string> = {
+        queue: [seed],
+        qKeys: [sk],
+        sumX: 0,
+        sumY: 0,
+        sumZ: 0,
+        minY: Infinity,
+        maxY: -Infinity,
+        maxDist: 0,
+        sample: seed,
+      };
+      for (let qi = 0; qi < st.queue.length; qi++) {
+        stepStringBfsNode(st, qi, byKey);
+        if (timed && (++steps & 511) === 0 && performance.now() - sliceStart >= yieldBudgetMs) {
+          yield;
+          sliceStart = performance.now();
+        }
+      }
+      clusters.push(createClusterObject(st, truncated, includeMeta));
+    }
   }
   return finalizeClusters(clusters, limit, truncated);
 }
 
-export function clusterMatches(matches: any, origin: any, limit: any, opts: Record<string, any> = {}) {
+export function clusterMatches(
+  matches: readonly BlockMatch[],
+  origin: Vec3Like | null | undefined,
+  limit: number,
+  opts: ClusterOptions = {},
+): ClusterMatch[] {
   const it = walkClusterMatches(matches, origin, limit, opts);
-  let res;
-  while (!(res = it.next()).done);
+  let res = it.next();
+  while (!res.done) {
+    res = it.next();
+  }
   return res.value;
 }
 
-export async function clusterMatchesAsync(matches: any, origin: any, limit: any, { checkCtx = null, yieldBudgetMs = 4, ...opts }: Record<string, any> = {}) {
+export async function clusterMatchesAsync(
+  matches: readonly BlockMatch[],
+  origin: Vec3Like | null | undefined,
+  limit: number,
+  { checkCtx = null, yieldBudgetMs = 4, ...opts }: ClusterAsyncOptions = {},
+): Promise<ClusterMatch[]> {
   const it = walkClusterMatches(matches, origin, limit, { ...opts, yieldBudgetMs });
-  let res;
-  while (!(res = it.next()).done) {
+  let res = it.next();
+  while (!res.done) {
     await yieldTurn();
     checkCtx?.();
+    res = it.next();
   }
   return res.value;
 }
 
 export class BoundedMatchHeap {
   declare limit: number;
-  declare items: any[];
+  declare items: HeapMatchEntry[];
   declare modCount: number;
   declare replacements: number;
   declare minDistSq: number;
 
-  constructor(limit: any) {
+  constructor(limit: number) {
     this.limit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : Infinity;
     this.items = [];
     this.modCount = 0;
@@ -198,20 +306,20 @@ export class BoundedMatchHeap {
     this.minDistSq = Infinity;
   }
 
-  get size() {
+  get size(): number {
     return this.items.length;
   }
 
-  isFull() {
+  isFull(): boolean {
     return this.items.length >= this.limit;
   }
 
-  worstDistSq() {
+  worstDistSq(): number {
     return this.items.length ? this.items[0].distSq : Infinity;
   }
 
   // Max-heap ordered so index 0 is the worst (largest distance, then tie-break) item.
-  _worse(a: any, b: any) {
+  _worse(a: HeapMatchEntry, b: HeapMatchEntry): boolean {
     if (a.distSq !== b.distSq) return a.distSq > b.distSq;
     if (a.x !== b.x) return a.x > b.x;
     if (a.y !== b.y) return a.y > b.y;
@@ -219,7 +327,7 @@ export class BoundedMatchHeap {
     return a.block > b.block;
   }
 
-  wouldBeatWorst(distSq: any, x: any, y: any, z: any, block: any) {
+  wouldBeatWorst(distSq: number, x: number, y: number, z: number, block: string): boolean {
     if (!this.isFull()) return true;
     const w = this.items[0];
     if (distSq !== w.distSq) return distSq < w.distSq;
@@ -229,7 +337,7 @@ export class BoundedMatchHeap {
     return block < w.block;
   }
 
-  push(entry: any) {
+  push(entry: HeapMatchEntry): void {
     if (this.limit === 0) return;
     if (this.items.length < this.limit) {
       this.items.push(entry);
@@ -247,7 +355,7 @@ export class BoundedMatchHeap {
     }
   }
 
-  _siftUp(idx: any) {
+  _siftUp(idx: number): void {
     const arr = this.items;
     while (idx > 0) {
       const parent = (idx - 1) >> 1;
@@ -259,7 +367,7 @@ export class BoundedMatchHeap {
     }
   }
 
-  _siftDown(idx: any) {
+  _siftDown(idx: number): void {
     const arr = this.items;
     const len = arr.length;
     for (;;) {
@@ -276,7 +384,7 @@ export class BoundedMatchHeap {
     }
   }
 
-  toSortedResults() {
+  toSortedResults(): BlockMatch[] {
     return this.items
       .slice()
       .sort(
@@ -285,7 +393,7 @@ export class BoundedMatchHeap {
           a.pos.x - b.pos.x ||
           a.pos.y - b.pos.y ||
           a.pos.z - b.pos.z ||
-          a.block.localeCompare(b.block)
+          a.block.localeCompare(b.block),
       )
       .map(({ block, pos, distance }) => ({ block, pos, distance }));
   }

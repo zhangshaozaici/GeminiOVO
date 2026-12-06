@@ -7,11 +7,16 @@ import { createRequire } from 'node:module';
 import {
   DEFAULT_ENCHANT_WEIGHTS,
   EFFECT_CERTAINTY as FX,
+  ENTITY_METADATA_1201,
+  getArrowPierceLevel,
+  getEntitySaddleState,
+  getWolfAngerTime,
+  isEntityBaby,
   maxStackSizeFor,
   resolveHarvestProducts,
   validateCapabilityArgs,
 } from '../../dist/contracts/index.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { decodeSlotStack } from '../../dist/body/inventory/window-transport.js';
 import { PlayerSlots, patchSmithingWindow1201 } from '../../dist/body/inventory/player-slots.js';
 import { inferCraftingResultSlot, inspectWindow } from '../../dist/body/v5/window-executor.js';
@@ -141,16 +146,21 @@ test('patchSmithingWindow1201 upgrades 39-slot smithing window to MC 1.20.1 40-s
 test('extractEntityMetaFields normalizes MC 1.20.1 entity metadata (#52, #54, B-1, B-2, #78)', () => {
   const babyPiglin = extractEntityMetaFields({
     name: 'piglin',
-    metadata: Object.assign([], { 15: 0x04, 16: true }),
+    metadata: Object.assign([], { 15: 0x04, 17: true }),
     equipment: [null, { name: 'gold_ingot' }],
   });
   assert.deepEqual(babyPiglin, { isBaby: true, aggressive: true, offhand: 'gold_ingot' });
+  // Piglin index 16 is immune_to_zombification, NOT baby
+  assert.equal(isEntityBaby({ name: 'piglin', metadata: { 16: true } }), false);
 
   const ghast = extractEntityMetaFields({ name: 'ghast', metadata: Object.assign([], { 16: true }) });
   assert.equal(ghast.ghastCharging, true);
 
-  const arrow = extractEntityMetaFields({ name: 'arrow', metadata: Object.assign([], { 10: 3 }) });
+  // Arrow pierce_level is index 9; index 10 is effect_color
+  const arrow = extractEntityMetaFields({ name: 'arrow', metadata: Object.assign([], { 9: 3 }) });
   assert.equal(arrow.pierceLevel, 3);
+  assert.equal(getArrowPierceLevel({ name: 'arrow', metadata: { 10: 0x385dc6 } }), 0);
+  assert.equal(getArrowPierceLevel({ name: 'spectral_arrow', metadata: { 9: 2 } }), 2);
 
   const pillager = extractEntityMetaFields({
     name: 'pillager',
@@ -158,13 +168,24 @@ test('extractEntityMetaFields normalizes MC 1.20.1 entity metadata (#52, #54, B-
   });
   assert.equal(pillager.pierceLevel, 2);
 
+  // Wolf remaining_anger_time is index 21; index 20 is collar_color
   const wolf = extractEntityMetaFields({
     name: 'wolf',
-    metadata: Object.assign([], { 17: 0x04, 18: 'owner-uuid-123', 20: 400 }),
+    metadata: Object.assign([], { 17: 0x04, 18: 'owner-uuid-123', 21: 400 }),
   });
   assert.equal(wolf.tamed, true);
   assert.equal(wolf.ownerUUID, 'owner-uuid-123');
   assert.equal(wolf.aggressive, true);
+  assert.equal(getWolfAngerTime({ name: 'wolf', metadata: { 20: 14 } }), 0);
+  assert.equal(extractEntityMetaFields({ name: 'wolf', metadata: Object.assign([], { 20: 14 }) }).aggressive, undefined);
+
+  // Pig saddle is index 17 (16 is baby); strider saddle is index 19 (18 is suffocating)
+  assert.equal(extractEntityMetaFields({ name: 'pig', metadata: Object.assign([], { 16: true }) }).saddled, undefined);
+  assert.equal(extractEntityMetaFields({ name: 'pig', metadata: Object.assign([], { 16: true }) }).isBaby, true);
+  assert.equal(extractEntityMetaFields({ name: 'pig', metadata: Object.assign([], { 17: true }) }).saddled, true);
+  assert.equal(extractEntityMetaFields({ name: 'strider', metadata: Object.assign([], { 18: true }) }).saddled, undefined);
+  assert.equal(extractEntityMetaFields({ name: 'strider', metadata: Object.assign([], { 19: true }) }).saddled, true);
+  assert.equal(getEntitySaddleState({ name: 'strider', metadata: { 19: false } }), false);
 
   const villager = extractEntityMetaFields({
     name: 'villager',
@@ -172,6 +193,57 @@ test('extractEntityMetaFields normalizes MC 1.20.1 entity metadata (#52, #54, B-
   });
   assert.equal(villager.villagerProfession, 0);
   assert.equal(villager.villagerLevel, 1);
+});
+
+test('ENTITY_METADATA_1201 matches minecraft-data 1.20.1 ground truth and stays zero-import', () => {
+  const metaSrc = readFileSync(new URL('../../dist/contracts/entity-metadata-1201.js', import.meta.url), 'utf8');
+  const foodSrc = readFileSync(new URL('../../dist/contracts/food-catalog.js', import.meta.url), 'utf8');
+  const itemCatSrc = readFileSync(new URL('../../dist/contracts/item-catalog.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(metaSrc, /\bimport\b|\brequire\s*\(/);
+  assert.doesNotMatch(foodSrc, /\bimport\b|\brequire\s*\(/);
+  assert.doesNotMatch(itemCatSrc, /\bimport\b|\brequire\s*\(/);
+
+  const entityEntries = [
+    ['pig', ENTITY_METADATA_1201.pig],
+    ['strider', ENTITY_METADATA_1201.strider],
+    ['arrow', ENTITY_METADATA_1201.arrow],
+    ['spectral_arrow', ENTITY_METADATA_1201.spectral_arrow],
+    ['wolf', ENTITY_METADATA_1201.wolf],
+    ['cat', ENTITY_METADATA_1201.cat],
+    ['parrot', ENTITY_METADATA_1201.parrot],
+    ['horse', ENTITY_METADATA_1201.horse],
+    ['donkey', ENTITY_METADATA_1201.donkey],
+    ['mule', ENTITY_METADATA_1201.mule],
+    ['llama', ENTITY_METADATA_1201.llama],
+    ['trader_llama', ENTITY_METADATA_1201.trader_llama],
+    ['camel', ENTITY_METADATA_1201.camel],
+    ['bee', ENTITY_METADATA_1201.bee],
+    ['ghast', ENTITY_METADATA_1201.ghast],
+    ['villager', ENTITY_METADATA_1201.villager],
+    ['area_effect_cloud', ENTITY_METADATA_1201.area_effect_cloud],
+    ['piglin', ENTITY_METADATA_1201.piglin],
+    ['creeper', ENTITY_METADATA_1201.creeper],
+    ['enderman', ENTITY_METADATA_1201.enderman],
+    ['pillager', ENTITY_METADATA_1201.pillager],
+    ['witch', ENTITY_METADATA_1201.witch],
+    ['slime', ENTITY_METADATA_1201.slime],
+    ['magma_cube', ENTITY_METADATA_1201.magma_cube],
+    ['fox', ENTITY_METADATA_1201.fox],
+    ['player', ENTITY_METADATA_1201.player],
+    ['item', ENTITY_METADATA_1201.item],
+  ];
+  for (const [entName, fields] of entityEntries) {
+    const keys = mcData.entitiesByName[entName]?.metadataKeys;
+    assert.ok(Array.isArray(keys), `missing mcData metadataKeys for ${entName}`);
+    for (const [field, idx] of Object.entries(fields)) {
+      assert.equal(keys[idx], field, `${entName}.metadata[${idx}] expected "${field}", got "${keys[idx]}"`);
+    }
+  }
+  assert.equal(maxStackSizeFor('writable_book'), 1);
+  assert.equal(maxStackSizeFor('written_book'), 16);
+  assert.equal(maxStackSizeFor('compass'), 64);
+  assert.equal(maxStackSizeFor('recovery_compass'), 64);
+  assert.equal(maxStackSizeFor('clock'), 64);
 });
 
 test('computeEffectiveSkyLight accounts for timeOfDay, weather, and dimension (#105)', () => {

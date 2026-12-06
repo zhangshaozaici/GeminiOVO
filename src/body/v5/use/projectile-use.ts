@@ -3,7 +3,6 @@ import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../.
 import { OFFHAND_SLOT } from '../../inventory/capacity.js';
 import { isPlayerEntity } from '../../../policy/index.js';
 import {
-  BOW_FULL_SPEED,
   CROSSBOW_FIREWORK_SPEED,
   CROSSBOW_SPEED,
   bowSpeedForChargeMs,
@@ -17,27 +16,78 @@ import {
   solveBallisticAim,
 } from '../../combat/projectile-763.js';
 import { cell } from '../../navigation/terrain.js';
-import { check as checkSignal, error, wholeNotSent } from '../../world/driver-helpers.js';
+import { error, wholeNotSent } from '../../world/driver-helpers.js';
 import { cancelHeldUse, sendUseItem } from '../../protocol/input-763.js';
+import type { EntityLike, SlotItemLike, Vec3Like } from '../../protocol/types.js';
 import {
   blocked,
+  deactivateBotItem,
   dispatchSyncOrAsync,
-  emptyObserved,
   eyePosOf,
   isFiniteIntPos,
   lookYawPitchSyncOrWire,
   normalizeUseResult,
   recordFiredShot,
-  resolveAimPointFromArgs,
   resolveHeldSnapshotItem,
-  txnToUseResult,
+  type UseActiveHold,
+  type UseAimArgs,
+  type UseDriverLike,
+  type UseOpLike,
+  type UseResult,
+  type UseState,
+  type UseTerrainView,
 } from './shared.js';
 
+interface BallisticPlanLike {
+  yaw: number;
+  pitch: number;
+  flightTicks: number;
+  impactPoint: Vec3Like | null;
+  obstructed: boolean;
+  blockedByPlayer: boolean;
+}
+
+type AimEvalResult =
+  | { playerError: Error; blockedRes?: undefined }
+  | { blockedRes: UseResult; playerError?: undefined }
+  | {
+      playerError?: undefined;
+      blockedRes?: undefined;
+      target: EntityLike | null;
+      plan: BallisticPlanLike;
+      multishot: boolean;
+      speed: number;
+      gravity: number;
+    };
+
+export interface ExecuteProjectileShotArgs {
+  heldName: string | null;
+  heldItem: SlotItemLike | null;
+  activeSlot: number | null;
+  handWire: 0 | 1;
+  aim: UseAimArgs;
+  holdMs: number;
+  timeoutMs: number;
+  terrain: UseTerrainView;
+  authUse: UseState['authUse'];
+  isTapLoadedCrossbow?: boolean;
+}
+
 export async function executeProjectileShot(
-  driver: any,
-  op: any,
-  { heldName, heldItem, activeSlot, handWire, aim, holdMs, timeoutMs, terrain, authUse, isTapLoadedCrossbow = false }: Record<string, any>
-) {
+  driver: UseDriverLike,
+  op: UseOpLike,
+  {
+    heldName,
+    heldItem,
+    activeSlot,
+    handWire,
+    aim,
+    holdMs,
+    terrain,
+    authUse,
+    isTapLoadedCrossbow = false,
+  }: ExecuteProjectileShotArgs
+): Promise<UseResult> {
   const { bot, guard, signal, epoch } = op;
   if (heldName !== 'bow' && heldName !== 'crossbow') {
     return blocked('fire_requires_bow_or_crossbow');
@@ -58,21 +108,21 @@ export async function executeProjectileShot(
     return blocked('missing_ammo');
   }
 
-  const readLatestItem = () => {
-    const lItem = activeSlot != null ? driver.ledger.item(activeSlot) : null;
+  const readLatestItem = (): SlotItemLike | null => {
+    const lItem = activeSlot != null ? driver.ledger?.item(activeSlot) ?? null : null;
     const bItem = handWire === 1 ? bot.inventory?.slots?.[OFFHAND_SLOT] : bot.heldItem;
     return resolveHeldSnapshotItem(heldName, lItem, bItem);
   };
 
-  const evaluateAimAndSafety = (chargeMs: any, currentItem: any): Record<string, any> => {
-    let target = null;
-    let targetPos = null;
-    let targetVelocity = null;
+  const evaluateAimAndSafety = (chargeMs: number, currentItem: SlotItemLike | null): AimEvalResult => {
+    let target: EntityLike | null = null;
+    let targetPos: Vec3Like | null = null;
+    let targetVelocity: Vec3Like | null = null;
     let targetWidth = 0.6;
     let targetHeight = 1.8;
     let targetOnGround = true;
 
-    if (Number.isSafeInteger(aim.entityId)) {
+    if (typeof aim.entityId === 'number' && Number.isSafeInteger(aim.entityId)) {
       target = bot.entities?.[aim.entityId] ?? null;
       if (!target || target.isValid === false || !target.position) {
         return { blockedRes: blocked('target_changed') };
@@ -82,8 +132,8 @@ export async function executeProjectileShot(
       }
       targetPos = target.position;
       targetVelocity = target.velocity ?? null;
-      targetWidth = Number.isFinite(target.width) && target.width > 0 ? target.width : 0.6;
-      targetHeight = Number.isFinite(target.height) && target.height > 0 ? target.height : 1.8;
+      targetWidth = typeof target.width === 'number' && Number.isFinite(target.width) && target.width > 0 ? target.width : 0.6;
+      targetHeight = typeof target.height === 'number' && Number.isFinite(target.height) && target.height > 0 ? target.height : 1.8;
       targetOnGround = target.onGround !== false;
     } else if (aim.point) {
       targetWidth = 0.4;
@@ -117,7 +167,7 @@ export async function executeProjectileShot(
         terrain,
         players,
         multishot,
-      });
+      }) as BallisticPlanLike;
       if (sol.blockedByPlayer) {
         return { playerError: new ContractError(E.POLICY_DENIED, 'Player in bow line of fire.') };
       }
@@ -127,8 +177,8 @@ export async function executeProjectileShot(
       return { target, plan: sol, multishot, speed, gravity };
     }
 
-    const yaw = Number.isFinite(bot.entity.yaw) ? bot.entity.yaw : 0;
-    const pitch = Number.isFinite(bot.entity.pitch) ? bot.entity.pitch : 0;
+    const yaw = typeof bot.entity.yaw === 'number' && Number.isFinite(bot.entity.yaw) ? bot.entity.yaw : 0;
+    const pitch = typeof bot.entity.pitch === 'number' && Number.isFinite(bot.entity.pitch) ? bot.entity.pitch : 0;
     const playerInArc = findPlayerInProjectileArc({
       bot,
       terrain,
@@ -194,7 +244,7 @@ export async function executeProjectileShot(
   await lookYawPitchSyncOrWire(driver, op, initEval.plan.yaw, initEval.plan.pitch);
   guard();
 
-  const holdState = {
+  const holdState: UseActiveHold = {
     epoch,
     hand: handWire,
     slot: activeSlot,
@@ -232,7 +282,7 @@ export async function executeProjectileShot(
           released = true;
         } else if (driver._activeHold === holdState) {
           driver._activeHold = null;
-          bot.deactivateItem?.();
+          deactivateBotItem(bot);
           released = true;
         }
         return stepEval.blockedRes;
@@ -260,7 +310,7 @@ export async function executeProjectileShot(
         released = true;
       } else if (driver._activeHold === holdState) {
         driver._activeHold = null;
-        bot.deactivateItem?.();
+        deactivateBotItem(bot);
         released = true;
       }
       return finalEval.blockedRes;
@@ -277,7 +327,7 @@ export async function executeProjectileShot(
       multishot: finalEval.multishot,
     });
     if (driver._activeHold === holdState) driver._activeHold = null;
-    bot.deactivateItem?.();
+    deactivateBotItem(bot);
     released = true;
 
     if (!isBow) {
@@ -301,8 +351,9 @@ export async function executeProjectileShot(
       ...(shot?.shotId != null ? { shotId: shot.shotId } : {}),
       effects: FX.CONFIRMED,
     });
-  } catch (err: any) {
-    if (err?.name === 'AbortError' || signal.aborted) {
+  } catch (err: unknown) {
+    const errName = err && typeof err === 'object' ? (err as { name?: unknown }).name : undefined;
+    if (errName === 'AbortError' || signal.aborted) {
       throw signal.reason instanceof ContractError ? signal.reason : error(E.INTERRUPTED, 'Held use interrupted.', undefined);
     }
     throw err;
@@ -316,7 +367,7 @@ export async function executeProjectileShot(
           currentQuickBarSlot: holdState.quickBarSlot ?? bot.quickBarSlot,
         });
       } else {
-        bot.deactivateItem?.();
+        deactivateBotItem(bot);
       }
     }
   }

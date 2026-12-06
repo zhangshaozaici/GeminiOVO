@@ -214,6 +214,8 @@ export function createCoreHelpers(mc, state = {}) {
   const pickSafeFood = (snap) => getSafeFoodsList().find((f) => (snap?.inventory?.[f] ?? 0) > 0) ?? null;
 
   const formatItemZh = (name) => {
+    const loc = globalThis.__LOCALE_ZH;
+    if (typeof loc?.formatItemZh === 'function') return loc.formatItemZh(name);
     const cat = getCatalog();
     return typeof cat.formatItemZh === 'function' ? cat.formatItemZh(name) : stripNs(name);
   };

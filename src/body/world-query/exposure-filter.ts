@@ -8,8 +8,22 @@ import {
   faceCoversUnitSquare,
   readColumnStateId,
 } from './section-index.js';
+import type {
+  BlockExposure,
+  BlockLike,
+  BotLike,
+  ColumnLookupHint,
+  ExposedCheckFn,
+  ExposedHookFn,
+  ExposedOnlyMode,
+  MatchingStateIdsFn,
+  McDataLike,
+  RegistryTables,
+  UncertainCellFn,
+  WorldLike,
+} from './types.js';
 
-export const FACE_OFFSETS = Object.freeze([
+export const FACE_OFFSETS: ReadonlyArray<readonly [number, number, number]> = Object.freeze([
   [1, 0, 0],
   [-1, 0, 0],
   [0, 1, 0],
@@ -18,9 +32,24 @@ export const FACE_OFFSETS = Object.freeze([
   [0, 0, -1],
 ]);
 
-const cellKey = (x: number, y: number, z: number) => `${x},${y},${z}`;
+const cellKey = (x: number, y: number, z: number): string => `${x},${y},${z}`;
 
-export function isBlockFaceOccluding(b: any, tables: any, mcData: any, matchingStateIdsForProps: (def: any, props: any) => any[] | null) {
+export interface ExposureFilterOptions {
+  mcData?: McDataLike | null;
+  uncertainFn?: UncertainCellFn | null;
+  matchingStateIdsForProps?: MatchingStateIdsFn;
+}
+
+export interface ExposureCheckerOptions extends ExposureFilterOptions {
+  isExposedHook?: ExposedHookFn | null;
+}
+
+export function isBlockFaceOccluding(
+  b: BlockLike | null | undefined,
+  tables: RegistryTables,
+  mcData: McDataLike | null | undefined,
+  matchingStateIdsForProps: MatchingStateIdsFn,
+): boolean {
   if (!b) return true;
   const occludes = tables.occludesFaceByStateId ?? tables.opaqueByStateId;
   if (b.stateId != null && b.stateId >= 0 && b.stateId < occludes.length) {
@@ -39,7 +68,7 @@ export function isBlockFaceOccluding(b: any, tables: any, mcData: any, matchingS
           return occludes[matched[0]] === 1;
         }
       }
-      if (Number.isInteger(def.defaultState) && def.defaultState < occludes.length) {
+      if (typeof def.defaultState === 'number' && Number.isInteger(def.defaultState) && def.defaultState < occludes.length) {
         return occludes[def.defaultState] === 1;
       }
     }
@@ -47,7 +76,13 @@ export function isBlockFaceOccluding(b: any, tables: any, mcData: any, matchingS
   return b.boundingBox === 'block' && b.transparent !== true;
 }
 
-export function isBlockFaceOpen(b: any, tables: any, oppFaceIdx: number, mcData: any, matchingStateIdsForProps: (def: any, props: any) => any[] | null) {
+export function isBlockFaceOpen(
+  b: BlockLike | null | undefined,
+  tables: RegistryTables,
+  oppFaceIdx: number,
+  mcData: McDataLike | null | undefined,
+  matchingStateIdsForProps: MatchingStateIdsFn,
+): boolean {
   if (!b) return false;
   const name = b.name ?? b.rawName ?? null;
   if (name) {
@@ -75,7 +110,7 @@ export function isBlockFaceOpen(b: any, tables: any, oppFaceIdx: number, mcData:
           return (solidMasks[matched[0]] & (1 << oppFaceIdx)) === 0;
         }
       }
-      if (Number.isInteger(def.defaultState) && solidMasks && def.defaultState < solidMasks.length) {
+      if (typeof def.defaultState === 'number' && Number.isInteger(def.defaultState) && solidMasks && def.defaultState < solidMasks.length) {
         if ((voxelFlags[def.defaultState] & VOXEL_FLAG_LAVA) !== 0) return false;
         return (solidMasks[def.defaultState] & (1 << oppFaceIdx)) === 0;
       }
@@ -84,7 +119,7 @@ export function isBlockFaceOpen(b: any, tables: any, oppFaceIdx: number, mcData:
   return b.boundingBox !== 'block';
 }
 
-function isWaterBlockObj(b: any, tables: any): boolean {
+function isWaterBlockObj(b: BlockLike | null | undefined, tables: RegistryTables | null | undefined): boolean {
   if (!b) return false;
   const name = b.name ?? b.rawName ?? null;
   if (name && WATER_VOLUME_BLOCKS.has(name)) return true;
@@ -92,7 +127,7 @@ function isWaterBlockObj(b: any, tables: any): boolean {
   if (props?.waterlogged === true) return true;
   if (b.stateId != null && tables?.blocksByStateId?.[b.stateId]) {
     const def = tables.blocksByStateId[b.stateId];
-    if (WATER_VOLUME_BLOCKS.has(def.name)) return true;
+    if (def && WATER_VOLUME_BLOCKS.has(def.name)) return true;
   }
   return false;
 }
@@ -102,9 +137,9 @@ function isWaterBlockObj(b: any, tables: any): boolean {
  * Separates dry cave exposed ores from aquifer/submerged ores without altering mc.find input schema.
  */
 export function classifyBlockExposure(
-  bot: any,
-  world: any,
-  tables: any,
+  bot: BotLike | null | undefined,
+  world: WorldLike | null | undefined,
+  tables: RegistryTables,
   minY: number,
   maxY: number,
   bx: number,
@@ -114,15 +149,15 @@ export function classifyBlockExposure(
     mcData = null,
     uncertainFn = null,
     matchingStateIdsForProps = () => [],
-  }: Record<string, any> = {}
-): 'open_air' | 'open_water' | 'buried' {
+  }: ExposureFilterOptions = {},
+): BlockExposure {
   const solidMasks = tables?.solidFaceMaskByStateId;
   const voxelFlags = tables?.voxelFlagsByStateId;
   const occludes = tables?.occludesFaceByStateId ?? tables?.opaqueByStateId;
   const hasCustomBlockAt = Boolean(bot && !world && typeof bot.blockAt === 'function');
   const useMock = hasCustomBlockAt || (!world && bot?.cells instanceof Map);
   let sawWater = false;
-  const colHint = { cx: null, cz: null, col: null };
+  const colHint: ColumnLookupHint = { cx: null, cz: null, col: null };
 
   for (let f = 0; f < 6; f++) {
     const nx = bx + FACE_OFFSETS[f][0];
@@ -135,7 +170,7 @@ export function classifyBlockExposure(
     if (uncertainFn && uncertainFn(cellKey(nx, ny, nz), { x: nx, y: ny, z: nz })) continue;
 
     if (useMock) {
-      let b: any = null;
+      let b: BlockLike | null | undefined = null;
       if (typeof bot?.blockAt === 'function') {
         b = bot.blockAt(new Vec3(nx, ny, nz), false);
       } else if (bot?.cells instanceof Map && bot.cells.has(cellKey(nx, ny, nz))) {
@@ -160,7 +195,7 @@ export function classifyBlockExposure(
         (bDef && WATER_VOLUME_BLOCKS.has(bDef.name)) ||
         (occludes && stateId >= 0 && stateId < occludes.length && occludes[stateId] === 1 &&
           solidMasks && stateId < solidMasks.length && (solidMasks[stateId] & (1 << (f ^ 1))) === 0 &&
-          voxelFlags && (voxelFlags[stateId] & VOXEL_FLAG_LAVA) === 0)
+          voxelFlags && (voxelFlags[stateId] & VOXEL_FLAG_LAVA) === 0),
       );
       if (isWaterState) {
         sawWater = true;
@@ -183,21 +218,21 @@ export function classifyBlockExposure(
 }
 
 export function makeExposureChecker(
-  bot: any,
-  world: any,
-  tables: any,
+  bot: BotLike | null | undefined,
+  world: WorldLike | null | undefined,
+  tables: RegistryTables,
   minY: number,
   maxY: number,
-  exposedOnly: any = true,
+  exposedOnly: ExposedOnlyMode = true,
   {
     mcData = null,
     uncertainFn = null,
     isExposedHook = null,
     matchingStateIdsForProps = () => [],
-  }: Record<string, any> = {}
-) {
+  }: ExposureCheckerOptions = {},
+): ExposedCheckFn {
   if (isExposedHook) {
-    return (bx: any, by: any, bz: any) => isExposedHook({ x: bx, y: by, z: bz }, exposedOnly);
+    return (bx: number, by: number, bz: number) => isExposedHook({ x: bx, y: by, z: bz }, exposedOnly);
   }
   const openFaceMode = exposedOnly === 'open_face';
   const occludes = tables.occludesFaceByStateId ?? tables.opaqueByStateId;
@@ -205,13 +240,13 @@ export function makeExposureChecker(
   const voxelFlags = tables.voxelFlagsByStateId;
   const hasCustomBlockAt = Boolean(bot && !world && typeof bot.blockAt === 'function');
   if (hasCustomBlockAt || (!world && bot?.cells instanceof Map)) {
-    return (bx: any, by: any, bz: any) => {
+    return (bx: number, by: number, bz: number) => {
       for (let f = 0; f < 6; f++) {
         const nx = bx + FACE_OFFSETS[f][0];
         const ny = by + FACE_OFFSETS[f][1];
         const nz = bz + FACE_OFFSETS[f][2];
         if (uncertainFn && uncertainFn(cellKey(nx, ny, nz), { x: nx, y: ny, z: nz })) continue;
-        let b = null;
+        let b: BlockLike | null | undefined = null;
         if (typeof bot?.blockAt === 'function') {
           b = bot.blockAt(new Vec3(nx, ny, nz), false);
         } else if (bot?.cells instanceof Map && bot.cells.has(cellKey(nx, ny, nz))) {
@@ -231,8 +266,8 @@ export function makeExposureChecker(
     };
   }
 
-  return (bx: any, by: any, bz: any) => {
-    const colHint = { cx: null, cz: null, col: null };
+  return (bx: number, by: number, bz: number) => {
+    const colHint: ColumnLookupHint = { cx: null, cz: null, col: null };
     for (let f = 0; f < 6; f++) {
       const nx = bx + FACE_OFFSETS[f][0];
       const ny = by + FACE_OFFSETS[f][1];

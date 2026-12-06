@@ -1,3 +1,30 @@
+export interface ReflexEatPolicyInput {
+  inWater?: boolean;
+  food?: number;
+  health?: number;
+  underThreat?: boolean;
+  takingUrgentDamage?: boolean;
+  foregroundActive?: boolean;
+  urgentMaintenanceReady?: boolean;
+  idleCheckpoint?: boolean;
+  inCombat?: boolean;
+  hasAlwaysEdibleFood?: boolean;
+}
+
+export interface ReflexEatPolicyResult {
+  urgentEat: boolean;
+  shouldProposeEat: boolean;
+  canEat: boolean;
+}
+
+export interface ForegroundEatProtectedInput {
+  ownerTier?: number | null;
+  isCognitiveActive?: boolean;
+  foregroundActive?: boolean;
+  candidateTier?: number | null;
+  foregroundEating?: boolean;
+}
+
 /**
  * Maintenance policy governing underwater eating hard-gate and foreground tier 50
  * eating window protection against tier 40 maintenance preemption.
@@ -13,7 +40,7 @@ export function shouldAllowReflexEat({
   idleCheckpoint = false,
   inCombat = false,
   hasAlwaysEdibleFood = false,
-}: Record<string, any> = {}) {
+}: ReflexEatPolicyInput = {}): ReflexEatPolicyResult {
   // Hard gate: never initiate eating while in water.
   if (inWater) {
     return { urgentEat: false, shouldProposeEat: false, canEat: false };
@@ -40,7 +67,7 @@ export function isForegroundEatProtected({
   foregroundActive = false,
   candidateTier = null,
   foregroundEating = false,
-}: Record<string, any> = {}): boolean {
+}: ForegroundEatProtectedInput = {}): boolean {
   // Tier 50 = COGNITIVE_TASK, Tier 40 = BODY_MAINTENANCE
   const isFg = ownerTier === 50 || isCognitiveActive || (ownerTier == null && foregroundActive);
   if (!isFg || candidateTier !== 40) return false;

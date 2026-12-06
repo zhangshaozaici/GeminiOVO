@@ -1,5 +1,25 @@
 import { AUTONOMY_TIERS } from './stop-latch.js';
 import { copyPoint, isValidPoint, pointDistance, toCellKey, toRegionKey } from './anchor-leash.js';
+import type {
+  AutonomyCandidate,
+  AutonomyObservation,
+  AutonomyObservationInput,
+  BackoffLedgerHost,
+  BreathRefugeEntry,
+  DropBackoffEntry,
+  DropBackoffOptions,
+  LastVitalProposal,
+  MaintenanceBackoffEntry,
+  MaintenanceBackoffQuery,
+  Point3D,
+  ResolveVitalExitOptions,
+  ResolveVitalExitResult,
+  RetreatBlockEntry,
+  RetreatOutcomeOptions,
+  SectionRevInput,
+  VitalExitBackoffEntry,
+  VitalExitBackoffQuery,
+} from './types.js';
 
 export const VITAL_BACKOFF_BASE_MS = 500;
 export const VITAL_BACKOFF_MAX_MS = 2000;
@@ -18,27 +38,36 @@ export function setBounded<K, V>(map: Map<K, V>, key: K, val: V, cap = MAX_BACKO
   map.set(key, val);
 }
 
-export function extractDestPoint(obj: any) {
+export function extractDestPoint(obj: unknown): Point3D | null {
   if (!obj || typeof obj !== 'object') return null;
-  if (isValidPoint(obj.to)) return obj.to;
-  if (isValidPoint(obj.pos)) return obj.pos;
+  if ('to' in obj && isValidPoint(obj.to)) return obj.to;
+  if ('pos' in obj && isValidPoint(obj.pos)) return obj.pos;
   if (isValidPoint(obj)) return obj;
   return null;
 }
 
-export function resolveExitKeyValue(explicitKey: any, destObj: any) {
+export function resolveExitKeyValue(explicitKey: string | null | undefined, destObj: unknown): string {
   if (typeof explicitKey === 'string' && explicitKey.length > 0) return explicitKey;
   const pt = extractDestPoint(destObj);
   return toCellKey(pt) ?? 'none';
 }
 
-export function resolveStateSigValue(explicitSig: any, obs: any, sectionRev: any) {
+export function resolveStateSigValue(
+  explicitSig: string | number | null | undefined,
+  obs: Partial<AutonomyObservation> | null | undefined,
+  sectionRev: number | null | undefined,
+): string {
   if (explicitSig !== undefined && explicitSig !== null && String(explicitSig).length > 0) {
     return String(explicitSig);
   }
   const flow = obs?.waterFlowSig ?? obs?.flowSig ?? obs?.waterFlowRev ?? null;
-  const rev = Number.isFinite(sectionRev) ? sectionRev : 0;
+  const rev = typeof sectionRev === 'number' && Number.isFinite(sectionRev) ? sectionRev : 0;
   return flow != null ? `rev:${rev}:flow:${flow}` : `rev:${rev}`;
+}
+
+function asObsFields(obs: AutonomyObservationInput | null | undefined): Partial<AutonomyObservation> | null {
+  if (!obs || typeof obs !== 'object') return null;
+  return obs as Partial<AutonomyObservation>;
 }
 
 /**
@@ -46,16 +75,16 @@ export function resolveStateSigValue(explicitSig: any, obs: any, sectionRev: any
  * body-maintenance backoffs, and threat retreat route suppression.
  */
 export class BackoffLedger {
-  declare _host: any;
-  declare retreatBlock: any;
-  declare _vitalExitBackoffs: Map<string, any>;
-  declare _breathRefuge: any;
-  declare _activeVitalHazard: any;
-  declare _lastVitalProposal: any;
-  declare _dropBackoffs: Map<any, any>;
-  declare _maintenanceBackoffs: Map<string, any>;
+  declare _host: BackoffLedgerHost;
+  declare retreatBlock: RetreatBlockEntry | null;
+  declare _vitalExitBackoffs: Map<string, VitalExitBackoffEntry>;
+  declare _breathRefuge: BreathRefugeEntry | null;
+  declare _activeVitalHazard: string | null;
+  declare _lastVitalProposal: LastVitalProposal | null;
+  declare _dropBackoffs: Map<number | string, DropBackoffEntry>;
+  declare _maintenanceBackoffs: Map<string, MaintenanceBackoffEntry>;
 
-  constructor(host: any) {
+  constructor(host: BackoffLedgerHost) {
     this._host = host;
     this.retreatBlock = null;
     this._vitalExitBackoffs = new Map();
@@ -66,7 +95,7 @@ export class BackoffLedger {
     this._maintenanceBackoffs = new Map();
   }
 
-  resetAll() {
+  resetAll(): void {
     this.retreatBlock = null;
     this._vitalExitBackoffs.clear();
     this._breathRefuge = null;
@@ -76,26 +105,30 @@ export class BackoffLedger {
     this._lastVitalProposal = null;
   }
 
-  clearMaintenanceBackoffs() {
+  clearMaintenanceBackoffs(): void {
     this._maintenanceBackoffs.clear();
   }
 
-  vitalBackoffKey(hazard: any, regionKey: any, exitKey: any) {
+  vitalBackoffKey(
+    hazard: string | null | undefined,
+    regionKey: string | null | undefined,
+    exitKey: string | null | undefined,
+  ): string {
     return `${hazard ?? 'unknown'}|${regionKey ?? 'unknown'}|${exitKey ?? 'none'}`;
   }
 
-  isVitalExitBackedOff({ hazard, regionKey, exitKey, stateSig, epoch, now }: Record<string, any>) {
+  isVitalExitBackedOff({ hazard, regionKey, exitKey, stateSig, epoch, now }: VitalExitBackoffQuery): boolean {
     const key = this.vitalBackoffKey(hazard, regionKey, exitKey);
     const entry = this._vitalExitBackoffs.get(key);
     if (!entry) return false;
-    if (entry.epoch !== epoch || entry.stateSig !== stateSig || (Number.isFinite(now) && now >= entry.until)) {
+    if (entry.epoch !== epoch || entry.stateSig !== stateSig || (typeof now === 'number' && Number.isFinite(now) && now >= entry.until)) {
       this._vitalExitBackoffs.delete(key);
       return false;
     }
     return true;
   }
 
-  clearOtherVitalHazardBackoffs(currentHazard: any) {
+  clearOtherVitalHazardBackoffs(currentHazard: string | null | undefined): void {
     if (!currentHazard) return;
     if (this._activeVitalHazard && this._activeVitalHazard !== currentHazard) {
       for (const [key, entry] of this._vitalExitBackoffs.entries()) {
@@ -107,38 +140,44 @@ export class BackoffLedger {
     this._activeVitalHazard = currentHazard;
   }
 
-  resolveVitalExitInternal(intent: any, { obs = null, pos = null, sectionRev = null, epoch = undefined, now = undefined }: Record<string, any> = {}) {
+  resolveVitalExitInternal(
+    intent: AutonomyCandidate | null | undefined,
+    { obs = null, pos = null, sectionRev = null, epoch = undefined, now = undefined }: ResolveVitalExitOptions = {},
+  ): ResolveVitalExitResult {
     if (!intent || intent.tier !== AUTONOMY_TIERS.VITAL_ESCAPE) {
       return { accepted: true, intent: intent ?? null };
     }
+    const obsFields = asObsFields(obs);
     const hazard = intent.hazard ?? null;
     if (hazard) this.clearOtherVitalHazardBackoffs(hazard);
 
-    const effPos = pos ?? intent.pos ?? obs?.pos ?? null;
+    const effPos = pos ?? intent.pos ?? obsFields?.pos ?? null;
     const effSectionRev =
       sectionRev ??
       intent.localSectionRev ??
       intent.sectionRev ??
-      obs?.localSectionRev ??
-      obs?.sectionRev ??
-      obs?.terrainRev ??
+      obsFields?.localSectionRev ??
+      obsFields?.sectionRev ??
+      obsFields?.terrainRev ??
       0;
     const effEpoch = epoch !== undefined ? epoch : (intent.epoch !== undefined ? intent.epoch : this._host.epoch);
-    const effNow = Number.isFinite(now) ? now : (Number.isFinite(intent.sampleAt) ? intent.sampleAt : Date.now());
+    const effNow = typeof now === 'number' && Number.isFinite(now)
+      ? now
+      : (typeof intent.sampleAt === 'number' && Number.isFinite(intent.sampleAt) ? intent.sampleAt : Date.now());
 
-    let regionKey = intent.regionKey ?? intent.waterRegionKey ?? obs?.regionKey ?? obs?.waterRegionKey ?? toRegionKey(effPos);
-    let exitKey = resolveExitKeyValue(intent.exitKey ?? obs?.exitKey, intent.args?.to ?? intent.args);
-    let stateSig = resolveStateSigValue(intent.stateSig ?? obs?.stateSig, obs, effSectionRev);
+    let regionKey = intent.regionKey ?? intent.waterRegionKey ?? obsFields?.regionKey ?? obsFields?.waterRegionKey ?? toRegionKey(effPos);
+    let exitKey = resolveExitKeyValue(intent.exitKey ?? obsFields?.exitKey, intent.args?.to ?? intent.args);
+    let stateSig = resolveStateSigValue(intent.stateSig ?? obsFields?.stateSig, obsFields, effSectionRev);
     let nextArgs = intent.args;
 
     const refuge = this._breathRefuge;
-    if (hazard === 'drowning' && !intent.critical && refuge?.epoch === effEpoch &&
+    if (hazard === 'drowning' && !intent.critical && refuge && refuge.epoch === effEpoch &&
         refuge.regionKey === regionKey && effNow < refuge.until) {
       return { accepted: false, intent: null, rejectedInfo: { hazard, regionKey, exitKey, stateSig } };
     }
 
     if (this.isVitalExitBackedOff({ hazard, regionKey, exitKey, stateSig, epoch: effEpoch, now: effNow })) {
-      const alternateExits = intent.alternateExits ?? obs?.alternateExits ?? obs?.vital?.alternateExits ?? null;
+      const alternateExits = intent.alternateExits ?? obsFields?.alternateExits ?? obsFields?.vital?.alternateExits ?? null;
       let switched = false;
       if (Array.isArray(alternateExits)) {
         for (const alt of alternateExits) {
@@ -148,7 +187,7 @@ export class BackoffLedger {
           const altStateSig =
             alt?.stateSig !== undefined && alt?.stateSig !== null && String(alt.stateSig).length > 0
               ? String(alt.stateSig)
-              : (obs ? resolveStateSigValue(null, obs, effSectionRev) : stateSig);
+              : (obsFields ? resolveStateSigValue(null, obsFields, effSectionRev) : stateSig);
           if (!this.isVitalExitBackedOff({ hazard, regionKey: altRegionKey, exitKey: altExitKey, stateSig: altStateSig, epoch: effEpoch, now: effNow })) {
             if (altDest) {
               if (intent.args && typeof intent.args === 'object' && 'to' in intent.args) {
@@ -209,7 +248,7 @@ export class BackoffLedger {
     epoch = this._host.epoch,
     stopGeneration = this._host.stopLatch.stopGeneration,
     now = Date.now(),
-  }: Record<string, any> = {}) {
+  }: DropBackoffOptions = {}): boolean {
     if (dropId == null) return false;
     const entry = this._dropBackoffs.get(dropId);
     if (!entry) return false;
@@ -220,9 +259,9 @@ export class BackoffLedger {
       (dimension != null && entry.dimension != null && dimension !== entry.dimension) ||
       (dropSpawnKey != null && entry.dropSpawnKey != null && dropSpawnKey !== entry.dropSpawnKey) ||
       (dropApproach != null && entry.dropApproach != null && dropApproach !== entry.dropApproach) ||
-      (Number.isFinite(dropCapacity) && Number.isFinite(entry.dropCapacity)
+      (typeof dropCapacity === 'number' && Number.isFinite(dropCapacity) && typeof entry.dropCapacity === 'number' && Number.isFinite(entry.dropCapacity)
         ? dropCapacity > entry.dropCapacity
-        : Number.isFinite(emptySlots) && Number.isFinite(entry.emptySlots) && emptySlots > entry.emptySlots) ||
+        : typeof emptySlots === 'number' && Number.isFinite(emptySlots) && typeof entry.emptySlots === 'number' && Number.isFinite(entry.emptySlots) && emptySlots > entry.emptySlots) ||
       (isValidPoint(dropPos) && isValidPoint(entry.dropPos) && pointDistance(dropPos, entry.dropPos) > DROP_MOVE_RESET_DIST)
     ) {
       this._dropBackoffs.delete(dropId);
@@ -231,7 +270,7 @@ export class BackoffLedger {
     return true;
   }
 
-  clearDropBackoff(dropId: any) {
+  clearDropBackoff(dropId: number | string | null | undefined): void {
     if (dropId != null) this._dropBackoffs.delete(dropId);
   }
 
@@ -247,12 +286,16 @@ export class BackoffLedger {
     stopGeneration = this._host.stopLatch.stopGeneration,
     now = Date.now(),
     reason = null,
-  }: Record<string, any> = {}) {
+  }: DropBackoffOptions = {}): DropBackoffEntry | null {
     if (dropId == null) return null;
-    const entry = {
-      dropId, dropSpawnKey, dropApproach, dropCapacity, dimension,
+    const entry: DropBackoffEntry = {
+      dropId,
+      dropSpawnKey,
+      dropApproach,
+      dropCapacity,
+      dimension,
       dropPos: isValidPoint(dropPos) ? copyPoint(dropPos) : null,
-      emptySlots: Number.isFinite(emptySlots) ? emptySlots : null,
+      emptySlots: typeof emptySlots === 'number' && Number.isFinite(emptySlots) ? emptySlots : null,
       epoch,
       stopGeneration,
       blockedAt: now,
@@ -263,15 +306,22 @@ export class BackoffLedger {
     return entry;
   }
 
-  recordVitalExitBackoff(key: string, entry: any): void {
+  recordVitalExitBackoff(key: string, entry: VitalExitBackoffEntry): void {
     setBounded(this._vitalExitBackoffs, key, entry);
   }
 
-  recordMaintenanceBackoff(key: string, entry: any): void {
+  recordMaintenanceBackoff(key: string, entry: MaintenanceBackoffEntry): void {
     setBounded(this._maintenanceBackoffs, key, entry);
   }
 
-  isMaintenanceBackedOff({ ruleId = 'reflex_eat', item = null, slot = null, foodLevel = null, epoch = this._host.epoch, now = Date.now() }: Record<string, any> = {}) {
+  isMaintenanceBackedOff({
+    ruleId = 'reflex_eat',
+    item = null,
+    slot = null,
+    foodLevel = null,
+    epoch = this._host.epoch,
+    now = Date.now(),
+  }: MaintenanceBackoffQuery = {}): boolean {
     const key = ruleId ?? 'reflex_eat';
     const entry = this._maintenanceBackoffs.get(key);
     if (!entry) return false;
@@ -279,7 +329,7 @@ export class BackoffLedger {
       entry.epoch !== epoch ||
       (entry.item != null && item != null && entry.item !== item) ||
       (entry.slot != null && slot != null && entry.slot !== slot) ||
-      (Number.isFinite(entry.foodLevel) && Number.isFinite(foodLevel) && entry.foodLevel !== foodLevel)
+      (typeof entry.foodLevel === 'number' && Number.isFinite(entry.foodLevel) && typeof foodLevel === 'number' && Number.isFinite(foodLevel) && entry.foodLevel !== foodLevel)
     ) {
       this._maintenanceBackoffs.delete(key);
       return false;
@@ -290,7 +340,15 @@ export class BackoffLedger {
     return true;
   }
 
-  recordRetreatOutcome({ route = 'safe', reached = true, pos = null, localSectionRev = null, sectionRev = 0, epoch = this._host.epoch, now = Date.now() }: Record<string, any> = {}) {
+  recordRetreatOutcome({
+    route = 'safe',
+    reached = true,
+    pos = null,
+    localSectionRev = null,
+    sectionRev = 0,
+    epoch = this._host.epoch,
+    now = Date.now(),
+  }: RetreatOutcomeOptions = {}): RetreatBlockEntry | null {
     if (reached === true) {
       this.retreatBlock = null;
       return null;
@@ -298,24 +356,31 @@ export class BackoffLedger {
     const effSectionRev = localSectionRev ?? sectionRev ?? 0;
     const cellKey = toCellKey(pos);
     const prev = this.retreatBlock;
-    const sameCell =
+    const sameCell = Boolean(
       prev &&
       prev.epoch === epoch &&
       prev.sectionRev === effSectionRev &&
-      prev.cellKey === cellKey;
+      prev.cellKey === cellKey
+    );
     this.retreatBlock = {
       epoch,
       sectionRev: effSectionRev,
       cellKey,
-      safeBlocked: (sameCell ? prev.safeBlocked : false) || route === 'safe',
-      wildernessBlocked: (sameCell ? prev.wildernessBlocked : false) || route === 'wilderness',
+      safeBlocked: (sameCell && prev ? prev.safeBlocked : false) || route === 'safe',
+      wildernessBlocked: (sameCell && prev ? prev.wildernessBlocked : false) || route === 'wilderness',
       blockedAt: now,
       until: now + 1500,
     };
     return this.retreatBlock;
   }
 
-  isRetreatSuppressed(pos: any, sectionRev: any = 0, epoch = this._host.epoch, now = Date.now(), localSectionRev = null) {
+  isRetreatSuppressed(
+    pos: unknown,
+    sectionRev: number | SectionRevInput | null | undefined = 0,
+    epoch: number | null = this._host.epoch,
+    now = Date.now(),
+    localSectionRev: number | null = null,
+  ): boolean {
     const prev = this.retreatBlock;
     if (!prev) return false;
     const effSectionRev =
@@ -334,7 +399,12 @@ export class BackoffLedger {
     return Boolean(prev.wildernessBlocked || this._host.stopLatch.halted);
   }
 
-  resolveRetreatRoute(pos: any, sectionRev: any, epoch: any, now: any) {
+  resolveRetreatRoute(
+    pos: unknown,
+    sectionRev: number,
+    epoch: number | null,
+    now: number,
+  ): { suppressed: boolean; route: 'safe' | 'wilderness' | null } {
     const cellKey = toCellKey(pos);
     const prev = this.retreatBlock;
     if (

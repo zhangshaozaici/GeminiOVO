@@ -1,8 +1,11 @@
 import * as itemCatalog from '../../contracts/item-catalog.js';
 import * as itemCatalogExtra from '../../contracts/item-catalog-extra.js';
+import * as smeltCatalog from '../../contracts/smelt-catalog.js';
+import * as localeZh from '../../contracts/locale/zh-CN.js';
 import * as survivalCatalogs from '../../contracts/survival-catalogs.js';
 import * as blockClasses from '../../contracts/block-classes.js';
 import { classifyReceipt } from '../../contracts/protocol.js';
+import * as acquireHelpersMod from './acquire-helpers.js';
 // @ts-expect-error zero-import sandbox playbook JS module
 import * as boxHelpersMod from './box-helpers.js';
 // @ts-expect-error zero-import sandbox playbook JS module
@@ -10,8 +13,9 @@ import * as containerHelpersMod from './container-helpers.js';
 // @ts-expect-error zero-import sandbox playbook JS module
 import * as craftHelpersMod from './craft-helpers.js';
 
-function defineGlobal(name: any, mod: any) {
-  if ((globalThis as any)[name] === undefined) {
+function defineGlobal(name: string, mod: Record<string, unknown>): void {
+  const g = globalThis as Record<string, unknown>;
+  if (g[name] === undefined) {
     Object.defineProperty(globalThis, name, {
       value: Object.freeze({ ...mod }),
       enumerable: false,
@@ -21,7 +25,14 @@ function defineGlobal(name: any, mod: any) {
   }
 }
 
-defineGlobal('__ITEM_CATALOG', { ...itemCatalog, ...itemCatalogExtra });
+defineGlobal('__LOCALE_ZH', localeZh);
+defineGlobal('__ITEM_CATALOG', {
+  ...itemCatalog,
+  ...itemCatalogExtra,
+  ...smeltCatalog,
+  ITEM_ZH_LABELS: localeZh.ITEM_ZH_LABELS,
+  formatItemZh: localeZh.formatItemZh,
+});
 defineGlobal('__SURVIVAL_CATALOGS', survivalCatalogs);
 defineGlobal('__PROTOCOL', { classifyReceipt });
 defineGlobal('__BOX_HELPERS', boxHelpersMod);
@@ -33,6 +44,7 @@ defineGlobal('__MINING_HELPERS', miningHelpersMod);
 defineGlobal('__CORE_HELPERS', await import('./core-helpers.js'));
 defineGlobal('__CONTAINER_HELPERS', containerHelpersMod);
 defineGlobal('__CRAFT_HELPERS', craftHelpersMod);
+defineGlobal('__ACQUIRE_HELPERS', acquireHelpersMod);
 
 const [
   helpersMod,

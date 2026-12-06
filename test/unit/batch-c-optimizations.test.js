@@ -21,15 +21,19 @@ import {
   AutonomyStack,
   BodyPort,
   TripMemory,
+  createMineflayerDriver,
 } from '../../dist/body/index.js';
 import { BackoffLedger, MAX_BACKOFF_ENTRIES } from '../../dist/body/autonomy/backoff-ledger.js';
-import { driverReflexObserverMethods } from '../../dist/body/reflex/driver-reflex-observer.js';
+import { DriverReflexObserver, driverReflexObserverMethods } from '../../dist/body/reflex/driver-reflex-observer.js';
+import { buildFullCombatKit } from '../../dist/body/combat/defense-adapter.js';
+import { TacticalContext } from '../../dist/body/world/tactical-context.js';
+import { TerrainView } from '../../dist/body/navigation/terrain.js';
 import {
   getAuthoritativeItems,
   isDriverProtectedCell,
   waitForDriverCondition,
 } from '../../dist/body/world/driver-helpers.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { EFFECT_CERTAINTY as FX, ERROR_CODES as E, LIMITS } from '../../dist/contracts/index.js';
 import {
   formatTraceLine,
@@ -526,4 +530,183 @@ test('C4: MemoryStore runs versioned world & character migrations cleanly while 
   assert.ok(storeFuture.warnings.some((w) => w.code === 'memory_invalid_schema'));
   const stillV2 = JSON.parse(readFileSync(store2._worldFilePath('w1'), 'utf8'));
   assert.equal(stillV2.schemaVersion, 2);
+});
+
+// --- Phase 3A: Runner IPC Single-Pass JSON, Budgets, Trace Hooks & physicsTick Optimizations ---
+
+test('P3A: Runner IPC uses single-pass argsJson/resJson, relaxes quiesce timeout (100/250ms), and emits runner trace events', async (t) => {
+  const defaultRunner = new ScriptRunner({ overrideDir: null });
+  const clampedRunner = new ScriptRunner({ quiesceTimeoutMs: 999, overrideDir: null });
+  t.after(() => Promise.all([defaultRunner.close(), clampedRunner.close()]));
+  assert.equal(defaultRunner.quiesceTimeoutMs, 100);
+  assert.equal(clampedRunner.quiesceTimeoutMs, 250);
+
+  const wireCalls = [];
+  const wireReplies = [];
+  const traces = [];
+  const engine = new ChildProcessEngine({ prewarm: false });
+  const origFresh = engine.fresh.bind(engine);
+  engine.fresh = () => {
+    const slot = origFresh();
+    const origSend = slot.send.bind(slot);
+    slot.send = (frame, cb) => {
+      if (frame?.type === 'reply') wireReplies.push(frame);
+      return origSend(frame, cb);
+    };
+    return slot;
+  };
+  const origStart = engine.start.bind(engine);
+  engine.start = (rx, opts) => origStart((frame) => {
+    if (frame?.type === 'call') wireCalls.push(frame);
+    rx(frame);
+  }, opts);
+
+  const runner = new ScriptRunner({
+    engine,
+    wallMs: 6000,
+    idleTimeoutMs: 200,
+    maxWorkerRssBytes: 1024,
+    overrideDir: null,
+    onTrace: (ev) => traces.push(ev),
+  });
+  t.after(() => runner.close());
+
+  const okRes = await runner.run(
+    'return await mc.observe({ what: "state" });',
+    (_id, args) => ({ echoed: args.what, ok: true }),
+  );
+  await runner.waitForHandoff();
+  assert.equal(okRes.state, 'ok', JSON.stringify(okRes.error));
+  assert.deepEqual(okRes.returned, { echoed: 'state', ok: true });
+  assert.equal(wireCalls.length, 1);
+  assert.equal(typeof wireCalls[0].argsJson, 'string');
+  assert.equal('args' in wireCalls[0], false);
+  assert.equal(wireReplies.length, 1);
+  assert.equal(typeof wireReplies[0].resJson, 'string');
+  assert.equal('value' in wireReplies[0], false);
+  assert.ok(traces.some((e) => e.cat === 'runner' && e.event === 'runner.cold_fork'));
+  assert.ok(traces.some((e) => e.cat === 'runner' && e.event === 'runner.rss_evict'));
+  assert.ok(traces.some((e) => e.cat === 'runner' && e.event === 'runner.kill'));
+
+  // Idle timeout emits runner.idle_timeout + runner.kill
+  const loopRes = await runner.run('while (true) {}', () => ({}), { wallMs: 5000, idleTimeoutMs: 120 });
+  assert.equal(loopRes.state, 'error');
+  assert.equal(loopRes.error?.code, E.TIMEOUT);
+  assert.ok(traces.some((e) => e.cat === 'runner' && e.event === 'runner.idle_timeout'));
+});
+
+test('P3A: steady water 120ms throttle, sync forceEval coalescing, _defenseCache kit reuse, and TacticalContext atXYZ + frozen read', async (t) => {
+  // 1. Steady isInWater throttled at 120ms; acute oxygenLevel < 20 bypasses immediately
+  let terrainCalls = 0;
+  const s = {
+    gate: { done: true },
+    lastReflexEvalAt: 1000,
+    lastReflexInWater: true,
+    lastReflexHealth: 20,
+    lastReflexFood: 20,
+    lastReflexOxygen: 20,
+    lastReflexSpawnSeq: 1,
+    lastReflexSectionRev: 5,
+    entitySpawnSeq: 1,
+    lastDamageEventAt: -Infinity,
+    lastNearWorldMutationAt: -Infinity,
+    gazeCandidate: null,
+    idleAloneSince: null,
+    lastGazeAt: null,
+    ambience: { weather: 'clear', weatherAt: 0, dayPhase: 'day', dayPhaseAt: 0, ownersInside: new Map() },
+    attackers: new Map(),
+    _seenHostiles: new Set(),
+    _seenCloseHostiles: new Set(),
+    _seenFusingCreepers: new Set(),
+    lastThreatSample: null,
+    tactical: { due: () => false },
+  };
+  const bot = {
+    health: 20, food: 20, oxygenLevel: 20, thunderState: 0, isRaining: false, rainState: 0,
+    time: { timeOfDay: 1000 },
+    entity: { position: { x: 0, y: 64, z: 0 }, velocity: { x: 0, y: 0, z: 0 }, isInLava: false, isInWater: true, isOnFire: false },
+    entities: {},
+  };
+  const host = {
+    data: { entitiesByName: {} },
+    worldQuery: { localSectionRev: () => 5 },
+    ownerRegistry: { isOwner: () => false },
+    terrain: () => { terrainCalls++; return { cached: () => ({ at: () => ({ loaded: false }) }) }; },
+    _tacticalRevision: () => 'rev-1',
+    _sampleTactical: () => {},
+  };
+  driverReflexObserverMethods.observeReflex.call(host, s, bot, 1050, () => {});
+  assert.equal(terrainCalls, 0);
+  driverReflexObserverMethods.observeReflex.call(host, s, bot, 1120, () => {});
+  assert.equal(terrainCalls, 1);
+  bot.oxygenLevel = 18;
+  driverReflexObserverMethods.observeReflex.call(host, s, bot, 1150, () => {});
+  assert.equal(terrainCalls, 2);
+
+  // 2. Synchronous forceEval burst in BotEventBridge coalesces to 1 immediate + 1 trailing microtask eval
+  const mockBot = Object.assign(new EventEmitter(), {
+    _client: Object.assign(new EventEmitter(), { write: () => true }),
+    username: 'Bot', version: '1.20.1', game: { dimension: 'overworld' },
+    time: { timeOfDay: 6000 }, health: 20, food: 20, oxygenLevel: 20, quickBarSlot: 0,
+    entities: {}, players: {},
+    entity: { id: 1, position: { x: 0.5, y: 64, z: 0.5 }, yaw: 0, pitch: 0, onGround: true, effects: {} },
+    inventory: { slots: Array(46).fill(null), emptySlotCount: () => 36 },
+    blockAt: () => ({ name: 'air', stateId: 0, boundingBox: 'empty' }),
+    end() {},
+  });
+  const driver = createMineflayerDriver(
+    { name: 'local', version: '1.20.1', host: '127.0.0.1', port: 25565, auth: 'offline', username: 'Bot' },
+    { createBotImpl: () => mockBot },
+  );
+  await driver.connect(1);
+  t.after(() => driver.disconnect());
+  let forceEvalCalls = 0;
+  driver.reflexObserver.observeReflex = (_s, _b, _now, _ev, opts) => { if (opts?.forceEval) forceEvalCalls++; };
+  mockBot._client.emit('damage_event', { entityId: 1, sourceTypeId: 0, sourceCauseId: 0, sourceDirectId: 0 });
+  mockBot._client.emit('entity_status', { entityId: 1, entityStatus: 30 });
+  mockBot._client.emit('set_cooldown', { itemID: driver.data.itemsByName.shield.id, cooldownTicks: 100 });
+  mockBot.emit('health');
+  assert.equal(forceEvalCalls, 1);
+  await Promise.resolve();
+  assert.equal(forceEvalCalls, 2);
+
+  // 3. planDefense caches kit in _defenseCache + buildFullCombatKit O(N) healthyPool parity
+  const enchSword = { slot: 36, name: 'iron_sword', count: 1, damage: 248, maxDurability: 250, enchants: [{ name: 'sharpness', lvl: 3 }] };
+  const backupSword = { slot: 37, name: 'iron_sword', count: 1, damage: 10, maxDurability: 250 };
+  const builtKit = buildFullCombatKit({ items: [enchSword, backupSword], equipment: { hand: enchSword } });
+  assert.equal(builtKit.bestWeapon?.slot, 37);
+
+  const obs = new DriverReflexObserver(driver);
+  const ds = driver.session;
+  const fakeThreat = { scope: { epoch: 1, dimension: 'overworld', sectionRev: 0, localSectionRev: 0 }, threats: [], projectiles: [], clouds: [], damageWindow: { totalLoss: 0, events: [] }, shield: { equipped: false, raised: false }, weapon: { name: null, slot: 36, cooldownMs: 250 } };
+  const first = obs.planDefense(ds, mockBot, 1000, [], new Set(), fakeThreat);
+  const second = obs.planDefense(ds, mockBot, 1050, [], new Set(), fakeThreat);
+  assert.equal(Object.is(first.kit, second.kit), true);
+  ds.shieldRaised = true;
+  const third = obs.planDefense(ds, mockBot, 1060, [], new Set(), fakeThreat);
+  assert.equal(Object.is(second.kit, third.kit), false);
+
+  // 4. TacticalContext.sample uses terrain.atXYZ (0 at() calls in 486-cell loop) & read() caches deeply-frozen snapshot
+  const baseTerrain = new TerrainView({ rawBlock: ({ y }) => (y <= 63 ? 'stone' : 'air') }).cached();
+  let atCalls = 0, atXyzCalls = 0;
+  const spyTerrain = Object.create(baseTerrain);
+  spyTerrain.at = (p) => { atCalls++; return baseTerrain.at(p); };
+  spyTerrain.atXYZ = (x, y, z) => { atXyzCalls++; return baseTerrain.atXYZ(x, y, z); };
+  const tc = new TacticalContext();
+  const sampleArgs = {
+    epoch: 1, dimension: 'overworld', now: 1000, revision: 'r1', terrain: spyTerrain, world: null, query: null,
+    entity: { position: { x: 0.5, y: 64, z: 0.5 }, yaw: 0, pitch: 0, onGround: true, width: 0.6, height: 1.8, eyeHeight: 1.62 },
+    ledger: { slots: new Map() }, data: { itemsByName: {} },
+  };
+  tc.sample(sampleArgs);
+  assert.ok(atXyzCalls >= 486, `expected >=486 atXYZ calls, got ${atXyzCalls}`);
+  assert.ok(atCalls < 10, `expected <10 at() calls, got ${atCalls}`);
+  const snap1 = tc.read(1, 'overworld');
+  const snap2 = tc.read(1, 'overworld');
+  assert.equal(Object.is(snap1, snap2), true);
+  assert.equal(Object.isFrozen(snap1) && Object.isFrozen(snap1.pose) && Object.isFrozen(snap1.terrain), true);
+  tc.sample({ ...sampleArgs, now: 2000, revision: 'r2' });
+  const snap3 = tc.read(1, 'overworld');
+  assert.equal(Object.is(snap2, snap3), false);
+  assert.equal(snap3.rev, snap1.rev + 1);
 });

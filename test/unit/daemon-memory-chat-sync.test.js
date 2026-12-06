@@ -9,8 +9,7 @@ import {
   WORLD_SCHEMA_MIGRATIONS,
   consolidateWorldContainers,
 } from '../../dist/daemon/memory-store.js';
-import { reflexOrchestratorMethods } from '../../dist/daemon/reflex-orchestrator.js';
-import { summarizeInventory } from '../../dist/daemon/chat/inventory-responder.js';
+import { ReflexOrchestrator } from '../../dist/daemon/reflex-orchestrator.js';
 import { OwnerChatController } from '../../dist/daemon/owner-chat.js';
 
 test('#83: Ender chest shared singleton, idempotent migration, and double-chest ghost half cleanup', () => {
@@ -60,22 +59,23 @@ test('#83: Ender chest shared singleton, idempotent migration, and double-chest 
 test('#110: _syncProfileAnchorsAndPolicy propagates MemoryStore home into autonomy base anchor and body policy', () => {
   let savedAnchor = null;
   let savedPolicy = null;
-  const host = {
-    _getProfileMeta: () => ({ autoDefend: true }),
-    _profileHints: () => ({ home: { x: 120, y: 65, z: -40, dimension: 'overworld' } }),
-    _safeBodyDimension: () => 'overworld',
-    _autonomyStacks: () => [{
-      setWorldProfile() {},
-      setDimension() {},
-      clearReturnIntent() {},
-      clearAnchor() {},
-      setAnchor(kind, entry) { if (kind === 'base') savedAnchor = entry; },
-    }],
-    body: {
-      setAutonomyPolicy(pol) { savedPolicy = pol; },
-    },
+  const stack = {
+    setWorldProfile() {},
+    setDimension() {},
+    clearReturnIntent() {},
+    clearAnchor() {},
+    setAnchor(kind, entry) { if (kind === 'base') savedAnchor = entry; },
   };
-  reflexOrchestratorMethods._syncProfileAnchorsAndPolicy.call(host, 'local');
+  const orchestrator = new ReflexOrchestrator({
+    getProfileMeta: () => ({ autoDefend: true }),
+    profileHints: () => ({ home: { x: 120, y: 65, z: -40, dimension: 'overworld' } }),
+    reflex: { stack },
+    getBody: () => ({
+      dimension: () => 'overworld',
+      setAutonomyPolicy(pol) { savedPolicy = pol; },
+    }),
+  });
+  orchestrator.syncProfileAnchorsAndPolicy('local');
   assert.deepEqual(savedAnchor.pos, { x: 120, y: 65, z: -40 });
   assert.equal(savedAnchor.source, 'memory');
   assert.deepEqual(savedPolicy.home, { x: 120, y: 65, z: -40, dimension: 'overworld' });
@@ -92,41 +92,14 @@ test('#115: owner-stop recognizes object-stop imperatives and ignores soft-dismi
   }
 });
 
-test('#116: inventory-responder prioritizes exact compound names (golden_apple vs apple) and counts worn armor', () => {
-  const pickLine = (a) => a;
-  // Bag has 5 plain apples and 0 golden apples -> asking "有多少金苹果" must NOT report plain apples!
-  const noGoldApple = summarizeInventory({
-    counts: new Map([['apple', 5]]),
-    emptySlots: 20,
-    stale: false,
-    queryText: '包里有多少金苹果',
-    pickLine,
-  });
-  assert.match(noGoldApple, /没有金苹果/);
-  assert.doesNotMatch(noGoldApple, /苹果 5/);
-
-  // Bag has both 5 plain apples and 2 golden apples -> asking "有多少金苹果" reports ONLY golden apples!
-  const withGoldApple = summarizeInventory({
-    counts: new Map([['apple', 5], ['golden_apple', 2]]),
-    emptySlots: 20,
-    stale: false,
-    queryText: '包里有多少金苹果',
-    pickLine,
-  });
-  assert.match(withGoldApple, /金苹果 2个/);
-  assert.doesNotMatch(withGoldApple, /(?<!金)苹果 5/);
-
-  // OwnerChat._readInventoryCounts includes worn armor slots 5..8 while only counting empty slots in 9..44
-  const slots = new Array(46).fill(null);
-  slots[5] = { name: 'golden_helmet', count: 1 };
-  slots[9] = { name: 'cobblestone', count: 32 };
+test('#116: OwnerChatController defers inventory questions to brain with zero local template output', () => {
+  const spoken = [];
   const chat = new OwnerChatController({
-    getBody: () => ({ slotSnapshot: () => ({ slots, stale: false }) }),
+    getBody: () => ({ chat: (line) => spoken.push(line) }),
   });
-  const inv = chat._readInventoryCounts();
-  assert.equal(inv.counts.get('golden_helmet'), 1);
-  assert.equal(inv.counts.get('cobblestone'), 32);
-  assert.equal(inv.emptySlots, 35);
-  const helmetReply = chat._summarizeInventory('身上有金头盔吗');
-  assert.match(helmetReply, /金头盔 1个/);
+  for (const text of ['包里有多少金苹果', '身上有金头盔吗', '包里有什么']) {
+    const prep = chat.prepareOwnerQuery({ name: 'Alex', text }, { epoch: 1 });
+    assert.deepEqual([prep.local_acked, prep.answered, prep.kind], [false, false, 'defer_to_brain'], text);
+  }
+  assert.deepEqual(spoken, []);
 });

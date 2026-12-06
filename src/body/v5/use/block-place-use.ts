@@ -5,6 +5,7 @@ import { WorldGeometry } from '../../navigation/work-geometry.js';
 import { compilePlacementSpec } from '../../world/placement-spec.js';
 import { isInteractiveBlock } from '../../world/driver-helpers.js';
 import { sendBlockPlace } from '../../protocol/input-763.js';
+import type { UnknownRecord, Vec3Like } from '../../protocol/types.js';
 import {
   blocked,
   buildApproachLeash,
@@ -18,12 +19,23 @@ import {
   sameCell,
   tryApproachUse,
   txnToUseResult,
+  type ActionTxnObserved,
+  type BlockUseSubContext,
+  type PlacementSpecLike,
+  type UseDriverLike,
+  type UseHit,
+  type UseOpLike,
+  type UseResult,
 } from './shared.js';
 
 /**
  * 4A. Explicit block placement (`want.block` without transform tool).
  */
-export async function executeExplicitBlockPlace(driver: any, op: any, ctx: any) {
+export async function executeExplicitBlockPlace(
+  driver: UseDriverLike,
+  op: UseOpLike,
+  ctx: BlockUseSubContext
+): Promise<UseResult> {
   const { bot, guard, signal, epoch } = op;
   const {
     state, targetPos, enableSneak, isSneaking,
@@ -37,25 +49,27 @@ export async function executeExplicitBlockPlace(driver: any, op: any, ctx: any) 
   if (hasExplicitNormal && !isUnitNormal(aim.normal)) {
     return blocked('aim_mismatch');
   }
+  const explicitNormal = hasExplicitNormal ? aim.normal : undefined;
+  const wantBlock = want.block ?? '';
   const liveTargetAtPos = terrain.at(targetPos);
   const isDoubleSlabMergeAttempt = Boolean(
-    want.block.endsWith('_slab') &&
+    wantBlock.endsWith('_slab') &&
     want.props?.type === 'double' &&
     liveTargetAtPos?.loaded &&
-    liveTargetAtPos.name === want.block &&
+    liveTargetAtPos.name === wantBlock &&
     (liveTargetAtPos.properties?.type === 'bottom' || liveTargetAtPos.properties?.type === 'top')
   );
-  const placePos = (hasExplicitNormal && !isDoubleSlabMergeAttempt)
-    ? offset(targetPos, aim.normal.x, aim.normal.y, aim.normal.z)
+  const placePos = (explicitNormal && !isDoubleSlabMergeAttempt)
+    ? offset(targetPos, explicitNormal.x, explicitNormal.y, explicitNormal.z)
     : targetPos;
-  const spec = compilePlacementSpec(terrain, { pos: placePos, block: want.block, props: want.props ?? {} });
-  const fpCells = spec.footprint.map((f: any) => f.pos);
+  const spec = compilePlacementSpec(terrain, { pos: placePos, block: wantBlock, props: want.props ?? {} }) as PlacementSpecLike;
+  const fpCells = spec.footprint.map((f) => f.pos);
   const fpDenied = authWrite(fpCells, {
     action: 'place',
     ...(spec.inPlaceMerge && { allowOverwrite: true }),
   });
   if (fpDenied) return fpDenied;
-  if (driver.authoritativeCount(spec.expectedItem) < 1) return blocked('missing_material');
+  if (!spec.expectedItem || driver.authoritativeCount(spec.expectedItem) < 1) return blocked('missing_material');
   if (heldName !== spec.expectedItem) return blocked('held_item_mismatch');
   const findOccupiedCell = () => findOccupiedFootprintCell(driver, spec.footprint);
   let preOcc = findOccupiedCell();
@@ -63,12 +77,23 @@ export async function executeExplicitBlockPlace(driver: any, op: any, ctx: any) 
 
   const FRAGILE_STURDY_KINDS = new Set(['torch', 'door', 'attachable', 'floor']);
   const FRAGILE_STURDY_BLOCKS = new Set(['ladder', 'rail', 'powered_rail', 'detector_rail', 'activator_rail', 'redstone_wire', 'repeater', 'comparator']);
-  const needsSturdySupport = FRAGILE_STURDY_KINDS.has(spec.kind) || FRAGILE_STURDY_BLOCKS.has(spec.block) ||
-    spec.block?.endsWith('_pressure_plate') || spec.block?.endsWith('_button');
-  const cannotPlaceInWater = spec.kind === 'torch' || spec.kind === 'crop' || spec.block === 'redstone_wire' ||
-    spec.block === 'repeater' || spec.block === 'comparator' || spec.block?.endsWith('_carpet') ||
-    spec.block === 'lever' || spec.block?.endsWith('_button');
-  if (cannotPlaceInWater && fpCells.some((c: any) => {
+  const needsSturdySupport = Boolean(
+    (spec.kind && FRAGILE_STURDY_KINDS.has(spec.kind)) ||
+    FRAGILE_STURDY_BLOCKS.has(spec.block) ||
+    spec.block?.endsWith('_pressure_plate') ||
+    spec.block?.endsWith('_button')
+  );
+  const cannotPlaceInWater = Boolean(
+    spec.kind === 'torch' ||
+    spec.kind === 'crop' ||
+    spec.block === 'redstone_wire' ||
+    spec.block === 'repeater' ||
+    spec.block === 'comparator' ||
+    spec.block?.endsWith('_carpet') ||
+    spec.block === 'lever' ||
+    spec.block?.endsWith('_button')
+  );
+  if (cannotPlaceInWater && fpCells.some((c) => {
     const b = terrain.at(c);
     return b.isWater || b.isLava;
   })) {
@@ -85,13 +110,13 @@ export async function executeExplicitBlockPlace(driver: any, op: any, ctx: any) 
     ].some(([dx, dy, dz]) => terrain.at(offset(placePos, dx, dy, dz)).name === spec.block)
   );
 
-  if (hasExplicitNormal && !spec.inPlaceMerge) {
+  if (explicitNormal && !spec.inPlaceMerge) {
     const supportBlock = terrain.at(targetPos);
     if (!spec.allowSupport(placePos, targetPos)) {
       return blocked('unsupported_face', { pos: targetPos });
     }
     if (needsSturdySupport) {
-      if (!hasSturdySupport(supportBlock, aim.normal)) {
+      if (!hasSturdySupport(supportBlock, explicitNormal)) {
         return blocked('unsupported_face', { pos: targetPos });
       }
     } else if (
@@ -105,24 +130,24 @@ export async function executeExplicitBlockPlace(driver: any, op: any, ctx: any) 
     }
   }
 
-  const effectiveAllowSupport = (target: any, support: any) => {
+  const effectiveAllowSupport = (target: Vec3Like, support: Vec3Like): boolean => {
     if (!spec.allowSupport(target, support)) return false;
     if (hasExplicitNormal && !spec.inPlaceMerge && !sameCell(support, targetPos)) return false;
     if (!needsSturdySupport) return true;
     const n = { x: target.x - support.x, y: target.y - support.y, z: target.z - support.z };
     return hasSturdySupport(terrain.at(support), n);
   };
-  const explicitAcceptHit = (hasExplicitNormal && !spec.inPlaceMerge)
-    ? (cand: any) => sameCell(cand.support, targetPos) && sameCell(cand.normal, aim.normal)
+  const explicitAcceptHit = (explicitNormal && !spec.inPlaceMerge)
+    ? (cand: UseHit) => sameCell(cand.support, targetPos) && sameCell(cand.normal, explicitNormal)
     : undefined;
-  const hitOpts = {
+  const hitOpts: UnknownRecord = {
     placementSpec: spec,
     clickHeight: spec.clickHeight,
     yawHint: spec.yawHint,
     pitchHint: spec.pitchHint,
     allowReplaceable: true,
     ...(spec.inPlaceMerge && { allowOverwrite: true }),
-    ...(hasExplicitNormal && aim.normal && { normal: aim.normal }),
+    ...(explicitNormal && { normal: explicitNormal }),
     ...(aim.cursor && { delta: aim.cursor }),
     ...(explicitAcceptHit && { acceptHit: explicitAcceptHit }),
   };
@@ -138,11 +163,11 @@ export async function executeExplicitBlockPlace(driver: any, op: any, ctx: any) 
     }
   }
 
-  const tryPlaceHit = (sneakFlag: any, jumpFlag: any) => {
-    const fromDriver = driver.placeHit(placePos, bot, effectiveAllowSupport, sneakFlag, undefined, {
+  const tryPlaceHit = (sneakFlag: boolean, jumpFlag: boolean): UseHit | null => {
+    const fromDriver = driver.placeHit?.(placePos, bot, effectiveAllowSupport, sneakFlag, undefined, {
       ...hitOpts,
       jump: jumpFlag,
-    });
+    }) ?? null;
     if (fromDriver || !jumpFlag) return fromDriver;
     const pose = bot?.entity?.position
       ? WorldGeometry.pose(bot.entity, { sneak: sneakFlag })
@@ -171,7 +196,7 @@ export async function executeExplicitBlockPlace(driver: any, op: any, ctx: any) 
       approachTimeoutMs,
       {
         targetPos: hasExplicitNormal && !spec.inPlaceMerge ? targetPos : placePos,
-        normal: hasExplicitNormal && !spec.inPlaceMerge ? aim.normal : null,
+        normal: explicitNormal && !spec.inPlaceMerge ? explicitNormal : null,
       }
     );
     if (op.softYieldSignal?.aborted) return blocked('yielded_to_owner');
@@ -180,15 +205,16 @@ export async function executeExplicitBlockPlace(driver: any, op: any, ctx: any) 
   if (!hit) {
     hit = tryPlaceHit(willSneak, true);
   }
-  if (hit && !explicitPosture && !willSneak && !spec.inPlaceMerge && isInteractiveBlock(terrain.at(hit.support)?.name)) {
+  if (hit && !explicitPosture && !willSneak && !spec.inPlaceMerge && hit.support && isInteractiveBlock(terrain.at(hit.support)?.name)) {
     willSneak = true;
-    const lockSameFace = (c: any) => sameCell(c.support, hit.support) && sameCell(c.normal, hit.normal);
+    const prevHit = hit;
+    const lockSameFace = (c: UseHit) => sameCell(c.support, prevHit.support) && sameCell(c.normal, prevHit.normal);
     let resampled =
-      driver.placeHit(placePos, bot, effectiveAllowSupport, true, undefined, {
+      driver.placeHit?.(placePos, bot, effectiveAllowSupport, true, undefined, {
         ...hitOpts,
-        jump: Boolean(hit.jumping),
+        jump: Boolean(prevHit.jumping),
         acceptHit: lockSameFace,
-      }) ?? tryPlaceHit(true, Boolean(hit.jumping));
+      }) ?? tryPlaceHit(true, Boolean(prevHit.jumping));
     if (!resampled && autoApproach) {
       if (op.softYieldSignal?.aborted) return blocked('yielded_to_owner');
       await tryApproachUse(
@@ -204,7 +230,7 @@ export async function executeExplicitBlockPlace(driver: any, op: any, ctx: any) 
         approachTimeoutMs,
         {
           targetPos: hasExplicitNormal && !spec.inPlaceMerge ? targetPos : placePos,
-          normal: hasExplicitNormal && !spec.inPlaceMerge ? aim.normal : null,
+          normal: explicitNormal && !spec.inPlaceMerge ? explicitNormal : null,
         }
       );
       if (op.softYieldSignal?.aborted) return blocked('yielded_to_owner');
@@ -215,14 +241,15 @@ export async function executeExplicitBlockPlace(driver: any, op: any, ctx: any) 
   if (!hit) return blocked('out_of_reach');
   preOcc = findOccupiedCell();
   if (preOcc) return blocked('occupied_by_entity', { pos: preOcc });
-  if (hit.support && !sameCell(hit.support, targetPos) && !fpCells.some((c: any) => sameCell(c, hit.support))) {
+  if (hit.support && !sameCell(hit.support, targetPos) && !fpCells.some((c) => sameCell(c, hit.support))) {
     const supportDenied = authUse([hit.support]);
     if (supportDenied) return supportDenied;
   }
 
   if (willSneak) enableSneak();
 
-  const orientationIndependent = !needsFacingCheck(driver.data, want.block, spec);
+  const orientationIndependent = !needsFacingCheck(driver.data, wantBlock, spec);
+  const lockedHit = hit;
   let activeHit = hit;
   const txn = await driver.actionTxn.run(
     {
@@ -241,23 +268,23 @@ export async function executeExplicitBlockPlace(driver: any, op: any, ctx: any) 
           ? explicitAcceptHit
           : orientationIndependent
             ? undefined
-            : (cand: any) => sameCell(cand.support, hit.support) && sameCell(cand.normal, hit.normal);
+            : (cand: UseHit) => sameCell(cand.support, lockedHit.support) && sameCell(cand.normal, lockedHit.normal);
         const useJump = Boolean(activeHit.jumping);
         const sneakingNow = isSneaking();
-        const verifyOpts = {
+        const verifyOpts: UnknownRecord = {
           ...hitOpts,
           jump: useJump,
           ...(acceptHit && { acceptHit }),
         };
         const verifyHit = useJump
-          ? (driver.placeHit(placePos, bot, effectiveAllowSupport, sneakingNow, undefined, verifyOpts) ??
+          ? (driver.placeHit?.(placePos, bot, effectiveAllowSupport, sneakingNow, undefined, verifyOpts) ??
               rawGeometryOf(driver).ready(
                 'place',
                 bot?.entity?.position ? WorldGeometry.pose(bot.entity, { sneak: sneakingNow }) : driver.workPose(),
                 placePos,
                 { ...verifyOpts, allowSupport: effectiveAllowSupport, sneak: sneakingNow }
               ))
-          : driver.placeHit(placePos, bot, effectiveAllowSupport, sneakingNow, undefined, verifyOpts);
+          : (driver.placeHit?.(placePos, bot, effectiveAllowSupport, sneakingNow, undefined, verifyOpts) ?? null);
         if (!verifyHit) throw new ContractError(E.OUT_OF_REACH, 'Placement face moved out of reach.');
         activeHit = verifyHit;
         if (activeHit.jumping && typeof driver.prepareJumpPlacement === 'function') {
@@ -268,7 +295,7 @@ export async function executeExplicitBlockPlace(driver: any, op: any, ctx: any) 
             allowSupport: effectiveAllowSupport,
             sneaking: sneakingNow,
           });
-          const isValidWitness = (cand: any) => Boolean(
+          const isValidWitness = (cand: UseHit | null | undefined): cand is UseHit => Boolean(
             cand &&
             cand.support &&
             cand.normal &&
@@ -285,8 +312,8 @@ export async function executeExplicitBlockPlace(driver: any, op: any, ctx: any) 
           } else {
             const cand =
               jumpRes && typeof jumpRes === 'object' && Object.hasOwn(jumpRes, 'hit') && !jumpRes.support
-                ? jumpRes.hit
-                : jumpRes;
+                ? (jumpRes as { hit?: UseHit }).hit
+                : (jumpRes as UseHit);
             if (!isValidWitness(cand)) {
               throw new ContractError(
                 E.OUT_OF_REACH,
@@ -303,16 +330,23 @@ export async function executeExplicitBlockPlace(driver: any, op: any, ctx: any) 
           });
         }
       },
-      match: (obs: any) => {
-        const allBlocks = spec.footprint.every((fp: any) =>
-          obs.changedBlocks.some(
-            (b: any) =>
+      match: (obs: ActionTxnObserved) => {
+        const allBlocks = spec.footprint.every((fp) => {
+          const allowedIds = fp.allowedStateIds;
+          const allowedList = Array.isArray(allowedIds)
+            ? allowedIds
+            : allowedIds instanceof Set
+              ? [...allowedIds]
+              : null;
+          return obs.changedBlocks.some(
+            (b) =>
               sameCell(b.pos, fp.pos) &&
+              typeof b.afterState === 'string' &&
               fp.expectedStates.includes(b.afterState) &&
-              (!fp.allowedStateIds?.length || fp.allowedStateIds.includes(b.afterStateId)) &&
+              (!allowedList?.length || (typeof b.afterStateId === 'number' && allowedList.includes(b.afterStateId))) &&
               matchesProps(fp.expectedProps, b.properties)
-          )
-        );
+          );
+        });
         if (allBlocks) return true;
         return { matched: false, missing: ['placement_block_receipt'] };
       },
@@ -323,5 +357,5 @@ export async function executeExplicitBlockPlace(driver: any, op: any, ctx: any) 
       )
   );
   await reconcilePlacementSlot(driver, op, txn, { activeSlot, heldName });
-  return txnToUseResult(txn, { pos: placePos, block: want.block });
+  return txnToUseResult(txn, { pos: placePos, block: wantBlock });
 }

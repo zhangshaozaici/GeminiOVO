@@ -1,22 +1,30 @@
 import { ATTENTION_EVENT_TYPES, LIMITS, CONNECTION_STATES as C, ERROR_CODES as E, ContractError } from '../contracts/index.js';
+import type { DaemonEventRecord, UnknownRecord } from './types.js';
 
 const attentionTypes = new Set<string>(ATTENTION_EVENT_TYPES);
-export function isAttentionEvent(event: Record<string, any>): boolean {
+export function isWorldMomentExpired(event: DaemonEventRecord | UnknownRecord, now = Date.now()): boolean {
+  return event.type === 'world_moment' && typeof event.expires_at === 'number' && now >= event.expires_at;
+}
+export function isAttentionEvent(event: DaemonEventRecord | UnknownRecord, now = Date.now()): boolean {
   if (event.type==='query') return !event.local_answered && !event.local_answer_pending;
+  if (event.type==='chat') return event.attention === true;
+  if (event.type==='world_moment') return !isWorldMomentExpired(event, now);
   if (event.type==='job_finished') return !event.plan_id;
   if (event.type==='connection') return event.state===C.OFFLINE;
-  return attentionTypes.has(event.type);
+  return typeof event.type === 'string' && attentionTypes.has(event.type);
 }
 
 export interface EventLogRow {
-  event: Record<string, any>;
+  event: DaemonEventRecord;
   noise: boolean;
   key: string | undefined;
   attentionOnly: boolean;
+  ephemeral: boolean;
+  supersedeKey: string | undefined;
 }
 
 export interface EventLogPage {
-  events: Record<string, any>[];
+  events: DaemonEventRecord[];
   next_cursor: number;
   gap: boolean;
   dropped: number;
@@ -48,41 +56,68 @@ export class EventLog {
     this.queryListeners=new Set();
     this._maxAttentionCursor=0;
   }
-  append(type: string, data: Record<string, any> = {}, { noise = false, foldKey, attentionOnly = false }: { noise?: boolean; foldKey?: string; attentionOnly?: boolean } = {}): Record<string, any> {
+  append(
+    type: string,
+    data: UnknownRecord = {},
+    {
+      noise = false,
+      foldKey,
+      attentionOnly = false,
+      ephemeral = false,
+      supersedeKey,
+      ttlMs,
+    }: { noise?: boolean; foldKey?: string; attentionOnly?: boolean; ephemeral?: boolean; supersedeKey?: string; ttlMs?: number } = {},
+  ): DaemonEventRecord {
     if (['query','death','job_finished'].includes(type)) foldKey=undefined;
     const at=this.clock();
     this.appended++;
+    if (supersedeKey !== undefined) {
+      for (let idx = this.rows.length - 1; idx >= 0; idx--) {
+        if (this.rows[idx].supersedeKey === supersedeKey) {
+          this.rows.splice(idx, 1);
+        }
+      }
+    }
     // Re-append a folded summary with a fresh cursor. A reader already past its old
     // position sees the update; important intervening messages stay in order.
     const i=foldKey === undefined ? -1 : this.rows.findIndex(r => r.key===foldKey && at-r.event.at<=this.foldMs);
     const old=i<0 ? null : this.rows.splice(i,1)[0].event;
     if (old) this.folded++;
     const count=(old?.count ?? 0)+1, seq=++this.seq;
-    const event: Record<string, any> = { ...structuredClone(data),type,at,seq,event_id:'e'+seq, ...(foldKey !== undefined && { count,
-      summary:count===1 ? (data.text??type) : (data.text??type)+' (x'+count+')' }) };
+    const clonedData = data && Object.keys(data).length > 0 ? structuredClone(data) : {};
+    const label = typeof data.text === 'string' ? data.text : type;
+    const event: DaemonEventRecord = { ...clonedData,type,at,seq,event_id:'e'+seq, ...(foldKey !== undefined && { count,
+      summary:count===1 ? label : label+' (x'+count+')' }) };
+    if (typeof ttlMs === 'number' && Number.isFinite(ttlMs) && ttlMs > 0) {
+      event.expires_at = at + ttlMs;
+    }
     if (type==='job_finished') event.final_event_seq=seq;
-    const newRow: EventLogRow = { event, noise, key: foldKey, attentionOnly };
+    Object.freeze(event);
+    const newRow: EventLogRow = { event, noise, key: foldKey, attentionOnly, ephemeral, supersedeKey };
     this.rows.push(newRow);
     let evictedSeq: number | null = null;
     let evictedOnly = false;
     let evictedAttention = false;
     if (this.rows.length>this.capacity) {
-      const n=this.rows.findIndex(r=>r.noise);
-      const [{event:lost,attentionOnly:only}]=this.rows.splice(Math.max(n,0),1);
-      evictedSeq = lost.seq;
-      evictedOnly = only;
-      if (!only) this.recordEviction(lost.seq);
-      this.dropped++;
-      if (isAttentionEvent(lost)) {
-        evictedAttention = true;
-        this.recordEviction(lost.seq,this.attentionEvictedRanges);
+      const expiredIdx = this.rows.findIndex((r) => r.ephemeral && isWorldMomentExpired(r.event, at));
+      const n = expiredIdx >= 0 ? expiredIdx : this.rows.findIndex(r=>r.noise || r.ephemeral);
+      const [{event:lost,attentionOnly:only,ephemeral:lostEphemeral}]=this.rows.splice(Math.max(n,0),1);
+      if (!lostEphemeral) {
+        evictedSeq = lost.seq;
+        evictedOnly = only;
+        if (!only) this.recordEviction(lost.seq);
+        this.dropped++;
+        if (isAttentionEvent(lost, at)) {
+          evictedAttention = true;
+          this.recordEviction(lost.seq,this.attentionEvictedRanges);
+        }
       }
     }
     for (const [wake, entry] of [...this.waiters.entries()]) {
       if (entry.matches(newRow, evictedSeq, evictedOnly, evictedAttention)) wake();
     }
     if (type==='query') for (const wake of this.queryListeners) wake();
-    return structuredClone(event);
+    return event;
   }
   onQuery(wake: () => void): () => boolean {
     this.queryListeners.add(wake);
@@ -91,10 +126,10 @@ export class EventLog {
   markQueryLocalAcked(seq: number, safeText?: string | null, { answered = false }: { answered?: boolean } = {}): boolean {
     const row=this.rows.find(r=>r.event.type==='query' && r.event.seq===seq);
     if (!row) return false;
-    row.event.local_acked=true;
-    row.event.local_answered=Boolean(answered);
-    delete row.event.local_answer_pending;
-    if (safeText) row.event.local_ack_text=safeText;
+    const updated: DaemonEventRecord = { ...row.event, local_acked: true, local_answered: Boolean(answered) };
+    delete updated.local_answer_pending;
+    if (safeText) updated.local_ack_text=safeText;
+    row.event=Object.freeze(updated);
     return true;
   }
   clearQueryLocalAcked(seq: number): boolean {
@@ -102,16 +137,18 @@ export class EventLog {
     if (idx<0) return false;
     const row=this.rows[idx];
     if (!row.event.local_answer_pending && !row.event.local_acked && !row.event.local_answered) return false;
-    row.event.local_acked=false;
-    row.event.local_answered=false;
-    delete row.event.local_answer_pending;
-    delete row.event.local_ack_text;
+    const updated: DaemonEventRecord = { ...row.event, local_acked: false, local_answered: false };
+    delete updated.local_answer_pending;
+    delete updated.local_ack_text;
     if (seq<=this._maxAttentionCursor) {
       this.rows.splice(idx,1);
       const nextSeq=++this.seq;
-      row.event.seq=nextSeq;
-      row.event.event_id='e'+nextSeq;
+      updated.seq=nextSeq;
+      updated.event_id='e'+nextSeq;
+      row.event=Object.freeze(updated);
       this.rows.push(row);
+    } else {
+      row.event=Object.freeze(updated);
     }
     for (const [wake, entry] of [...this.waiters.entries()]) {
       if (entry.matches(row, null, false, false)) wake();
@@ -144,8 +181,9 @@ export class EventLog {
       ranges.splice(0,2,[1,watermarkHi]);
     }
   }
-  read(after = 0, limit = 50, { attentionFilter }: { attentionFilter?: (event: Record<string, any>) => boolean } = {}): EventLogPage {
-    const rows=this.rows.filter(r=>attentionFilter ? attentionFilter(r.event) : !r.attentionOnly);
+  read(after = 0, limit = 50, { attentionFilter }: { attentionFilter?: (event: DaemonEventRecord) => boolean } = {}): EventLogPage {
+    const now = this.clock();
+    const rows=this.rows.filter(r => !isWorldMomentExpired(r.event, now) && (attentionFilter ? attentionFilter(r.event) : !r.attentionOnly));
     const earliestPendingSeq=attentionFilter
       ? this.rows.reduce<number | undefined>((min,r)=>{
           if (r.event.local_answer_pending!==true) return min;
@@ -176,9 +214,9 @@ export class EventLog {
     const gap=ranges.some(([lo,hi])=>hi>after && lo<=cursor);
     return { events,next_cursor:cursor,gap,dropped:this.dropped };
   }
-  waitForEvents({ after = 0, waitS = LIMITS.GET_EVENTS_DEFAULT_WAIT_S, limit = 50, signal, wakeFilter, attention = false }: { after?: number; waitS?: number; limit?: number; signal?: AbortSignal; wakeFilter?: (event: Record<string, any>) => boolean; attention?: boolean } = {}): Promise<EventLogPage> {
+  waitForEvents({ after = 0, waitS = LIMITS.GET_EVENTS_DEFAULT_WAIT_S, limit = 50, signal, wakeFilter, attention = false }: { after?: number; waitS?: number; limit?: number; signal?: AbortSignal; wakeFilter?: (event: DaemonEventRecord) => boolean; attention?: boolean } = {}): Promise<EventLogPage> {
     if (signal?.aborted) return Promise.reject(new ContractError(E.INTERRUPTED,'Event wait canceled.'));
-    const hasWake=(result: any)=>{
+    const hasWake=(result: EventLogPage)=>{
       if (result.gap) return true;
       if (attention || !wakeFilter) return result.events.length>0;
       if (result.events.some(wakeFilter)) return true;
@@ -190,7 +228,7 @@ export class EventLog {
     return new Promise((resolve,reject)=>{
       const clean=()=>{ clearTimeout(timer); this.waiters.delete(wake); signal?.removeEventListener('abort',abort); };
       const wake=()=>{ const result=read(); if(hasWake(result)) finish(result); };
-      const finish=(result: any)=>{ clean(); resolve(result); };
+      const finish=(result: EventLogPage)=>{ clean(); resolve(result); };
       const abort=()=>{ clean(); reject(new ContractError(E.INTERRUPTED,'Event wait canceled.')); };
       const matches=(row: EventLogRow, evictedSeq: number | null = null, evictedOnly = false, evictedAttention = false)=>{
         if (evictedSeq !== null && evictedSeq > after) {

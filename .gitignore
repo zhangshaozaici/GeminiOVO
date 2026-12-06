@@ -7,5 +7,6 @@ runtime-data/
 coverage/
 .agents/plugins/
 dist/
+dist-test/
 native/nav-core/target/
 *.node

@@ -13,12 +13,21 @@ import {
   sameCell,
   tryApproachUse,
   txnToUseResult,
+  type ActionTxnObserved,
+  type BlockUseSubContext,
+  type UseDriverLike,
+  type UseOpLike,
+  type UseResult,
 } from './shared.js';
 
 /**
  * 4B. Ignition & Nether Portal (`flint_and_steel` / `fire_charge`).
  */
-export async function executeBlockIgnition(driver: any, op: any, ctx: any) {
+export async function executeBlockIgnition(
+  driver: UseDriverLike,
+  op: UseOpLike,
+  ctx: BlockUseSubContext
+): Promise<UseResult> {
   const { bot, guard, signal, epoch } = op;
   const { state, targetPos, enableSneak, isSneaking } = ctx;
   const {
@@ -91,6 +100,7 @@ export async function executeBlockIgnition(driver: any, op: any, ctx: any) {
   if (expectPortal && /^(?:minecraft:)?the_end$/.test(String(dimension ?? ''))) {
     return blocked('portal_unsupported_dimension', { dimension });
   }
+  const initialHit = hit;
   let activeHit = hit;
   const txn = await driver.actionTxn.run(
     {
@@ -106,33 +116,33 @@ export async function executeBlockIgnition(driver: any, op: any, ctx: any) {
       timeoutMs,
       beforeSend: async () => {
         await driver.aimOnWire(activeHit.point, op);
-        const recheck = resolveBlockHit(driver, bot, targetPos, { ...aim, normal: aim.normal ?? hit.normal }, { sneak: isSneaking() });
+        const recheck = resolveBlockHit(driver, bot, targetPos, { ...aim, normal: aim.normal ?? initialHit.normal }, { sneak: isSneaking() });
         if (!recheck) throw new ContractError(E.OUT_OF_REACH, 'Ignition face moved out of reach.');
         activeHit = recheck;
       },
-      match: (obs: any) => {
+      match: (obs: ActionTxnObserved) => {
         const worldOk = expectPortal
-          ? portalCells.every((pc) => obs.changedBlocks.some((b: any) => sameCell(b.pos, pc) && b.afterState === 'nether_portal'))
+          ? portalCells.every((pc) => obs.changedBlocks.some((b) => sameCell(b.pos, pc) && b.afterState === 'nether_portal'))
           : isTntTarget
-            ? obs.changedBlocks.some((b: any) => sameCell(b.pos, targetPos) && (b.afterState === 'air' || b.afterState === 'cave_air'))
+            ? obs.changedBlocks.some((b) => sameCell(b.pos, targetPos) && (b.afterState === 'air' || b.afterState === 'cave_air'))
             : obs.changedBlocks.some(
-                (b: any) =>
+                (b) =>
                   (sameCell(b.pos, ignitePos) && (b.afterState === 'fire' || b.afterState === 'soul_fire' || b.afterState === 'nether_portal')) ||
                   (sameCell(b.pos, targetPos) && b.properties?.lit === true)
               );
         const itemOk =
           heldName === 'fire_charge'
-            ? obs.changedSlots.some((s: any) => s.slot === activeSlot && s.before?.name === 'fire_charge' && s.countDelta === -1)
+            ? obs.changedSlots.some((s) => s.slot === activeSlot && s.before?.name === 'fire_charge' && s.countDelta === -1)
             : unbreaking ||
               obs.changedSlots.some(
-                (s: any) =>
+                (s) =>
                   s.slot === activeSlot &&
                   s.before?.name === 'flint_and_steel' &&
                   ((s.after === null && s.countDelta === -1) ||
-                    (s.after?.name === 'flint_and_steel' && Number.isInteger(s.damageDelta) && s.damageDelta >= 1))
+                    (s.after?.name === 'flint_and_steel' && typeof s.damageDelta === 'number' && Number.isInteger(s.damageDelta) && s.damageDelta >= 1))
               );
         if (worldOk && itemOk) return true;
-        const missing = [];
+        const missing: string[] = [];
         if (!worldOk) missing.push(expectPortal ? 'portal_ignition_receipt' : 'fire_block_receipt');
         if (!itemOk) missing.push('ignition_item_receipt');
         return { matched: false, missing };

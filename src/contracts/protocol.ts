@@ -55,6 +55,7 @@ export const ATTENTION_EVENT_TYPES = Object.freeze([
   'decision_needed',
   'wait_triggered',
   'queue_paused',
+  'world_moment',
 ]);
 
 export const EFFECT_CERTAINTY = Object.freeze({

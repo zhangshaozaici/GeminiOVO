@@ -5,27 +5,23 @@ import {
   ERROR_CODES as E,
   JOB_STATES as J,
   LIMITS,
-  PLAYBOOK_CATALOG,
   buildRuntimeSurvivalPolicy,
   classifyReceipt,
   getCapability,
   isValidPoint,
+  journeyEditDefaults,
   mergeEffects,
   normalizeError,
-  toCellKey,
+  type NormalizedError,
 } from '../contracts/index.js';
-import { DiagnosticLedger, classifyDiagnosticRow, readDiagnosticRows } from '../runner/index.js';
-// @ts-expect-error zero-import sandbox playbook JS module
-import { journeyEditDefaults } from '../runner/playbooks/travel.js';
+import { DiagnosticLedger } from '../runner/index.js';
 import {
-  BENIGN_COMPLETION_REASONS,
   GENERIC_ITEM_CONFIRMED_KEYS,
   ITEM_OBJECTIVE_PLAYBOOKS,
   buildInventorySignature,
   buildSegmentLoopSignature,
   buildStallFingerprint,
   captureTransfer,
-  clipStr,
   cloneJsonSafe,
   computeWorldRevBucket,
   extractObjectiveConfirmed,
@@ -33,7 +29,6 @@ import {
   hasObjectiveCompletionEvidence,
   isObjectiveItemMatch,
   isZeroRemaining,
-  mergeConfirmedCounts,
   mergeObjectiveCheckpointConfirmed,
   objectiveInventory,
   planStockGoal,
@@ -41,10 +36,16 @@ import {
   resolveObjectiveRequirements,
   safeWorldRev,
   sumConfirmedNumbers,
+  toClassifiableReceipt,
+  type BookState,
+  type MissionBodyInput,
+  type MissionObjectiveState,
+  type MissionSpentEdits,
+  type MissionStockGoal,
+  type ObjectiveParams,
+  type PlaybookReturnObject,
 } from './mission-objective-accounting.js';
 import {
-  DEFAULT_FOOD_MIN_HEALTH,
-  DEFAULT_FOOD_MIN_LEVEL,
   DEFAULT_MAX_SEGMENTS,
   PHYSICAL_PLAYBOOKS,
   UNRECOVERABLE_REASONS,
@@ -52,15 +53,31 @@ import {
   appendSegmentDiagnostics,
   buildCompactEscalationReceipt,
   evaluateRecoveryRule,
-  hasAuthorizedFood,
   isMakeRoomAuthorized,
   isRoomAcquiringPlaybook,
-  requiresCrossDimension,
-  requiresUnauthorizedDiamonds,
   resolveAvoidHeading,
   sanitizeBookState,
   suggestEscalationDecision,
+  type EvaluateRecoveryRuleInput,
+  type MissionPolicyLike,
+  type MissionSegment,
+  type RecoveryRuleResult,
+  type ToolSnapshotLike,
 } from './mission-recovery-policy.js';
+import {
+  asNumber,
+  asRecord,
+  asString,
+  isRecord,
+  type DaemonRunnerLike,
+  type PlanBudget,
+  type PlanRecord,
+  type Point3,
+  type RunnerJobHandle,
+  type SnapshotLike,
+  type TacticalFrameLike,
+  type UnknownRecord,
+} from './types.js';
 
 export {
   computeWorldRevBucket,
@@ -71,22 +88,378 @@ export {
   suggestEscalationDecision,
 };
 
+export interface MissionRunnerLike {
+  start?: (opts: UnknownRecord, dispatchArg?: unknown) => unknown;
+  run?: (opts: UnknownRecord, dispatchArg?: unknown) => unknown;
+  waitForHandoff?: () => Promise<unknown> | unknown;
+}
+
+export type MissionRunnerInput = MissionRunnerLike | DaemonRunnerLike | null | undefined;
+
+export interface MissionStallRecord {
+  fingerprint: string;
+  targetKey: string;
+  inventorySig: string;
+  worldRevBucket: number;
+  count: number;
+  reason: string;
+  stalled: boolean;
+  deferredUntil: number;
+  [key: string]: unknown;
+}
+
+export interface MissionMemoryStoreLike {
+  recordStall?: (opts: {
+    worldKey?: string;
+    targetKey?: string;
+    inventorySig?: string;
+    worldRevBucket?: number;
+    reason?: string;
+    threshold?: number;
+    deferMs?: number;
+    now?: number;
+  }) => UnknownRecord;
+  isStallDeferred?: (opts: {
+    worldKey?: string;
+    targetKey?: string;
+    inventorySig?: string;
+    worldRevBucket?: number;
+    now?: number;
+  }) => UnknownRecord | null;
+  clearStall?: (opts: { worldKey?: string; targetKey?: string }) => unknown;
+}
+
+export type OverrideLoadedHandler = (details: Array<{ name: string; path: string; sha256: string }>) => void;
+
+export interface MissionSupervisorOptions {
+  getRunner?: (() => MissionRunnerInput) | MissionRunnerInput;
+  getBody?: (() => MissionBodyInput) | MissionBodyInput;
+  getPolicy?: (() => MissionPolicyLike | null | undefined) | MissionPolicyLike | null;
+  getOverrideDir?: (() => string | undefined) | string;
+  overrideDir?: string;
+  getMemoryStore?: (() => MissionMemoryStoreLike | null | undefined) | MissionMemoryStoreLike | null;
+  getWorldKey?: (() => string) | string | null;
+  onOverrideLoaded?: OverrideLoadedHandler | null;
+  stallThreshold?: number;
+  wallMs?: number;
+  maxWriteCalls?: number;
+  maxReadCalls?: number;
+  maxSegments?: number;
+}
+
+export interface MissionInvocation {
+  playbook: string;
+  params?: ObjectiveParams;
+  version?: number;
+  overrideDir?: string;
+  mode?: string;
+  [key: string]: unknown;
+}
+
+export type MissionReceiptCapture = (cap: string, args: UnknownRecord) => ((res: unknown) => void) | undefined;
+export type MissionDispatchFn = (cap: string, args: UnknownRecord, ctx?: UnknownRecord) => unknown;
+
+export interface SegmentProgress {
+  confirmed?: Record<string, number>;
+  remaining?: unknown;
+  first_blocker?: unknown;
+  unconfirmed?: unknown;
+  unconfirmed_count?: number;
+  recovered_blocked?: UnknownRecord;
+  diagnostic_reasons?: Record<string, number>;
+  [key: string]: unknown;
+}
+
+export interface SegmentPhases {
+  action_gaps_ms?: number[];
+  fork_to_ready_ms?: number;
+  first_rpc_ms?: number;
+  prewarm_outcome?: unknown;
+  [key: string]: unknown;
+}
+
+export interface SegmentTruncated {
+  stdout_chars?: number;
+  stdout_lines?: number;
+  stderr_chars?: number;
+  stderr_records?: number;
+  returned_chars?: number;
+  [key: string]: unknown;
+}
+
+export interface SegmentResult {
+  state: string;
+  error?: NormalizedError | null;
+  elapsed_ms?: number;
+  api_calls?: number;
+  effects: string;
+  stdout?: string;
+  stderr?: string;
+  returned?: unknown;
+  truncated?: SegmentTruncated;
+  phases?: SegmentPhases;
+  compactEligible?: boolean;
+  progress?: SegmentProgress | null;
+  stderrRows?: unknown[];
+  [key: string]: unknown;
+}
+
+export interface MissionRunnerHandle {
+  readonly pid: number | null;
+  done: Promise<SegmentResult>;
+  stop?: () => Promise<unknown> | unknown;
+  softYield?: (opts?: UnknownRecord) => Promise<unknown> | unknown;
+}
+
+export interface MissionHandle extends RunnerJobHandle {
+  readonly pid: number | null;
+  done: Promise<SegmentResult>;
+  softYield: (opts?: UnknownRecord) => Promise<SegmentResult>;
+  stop: () => Promise<SegmentResult>;
+}
+
+export interface MissionObjectiveSpec {
+  playbook: string;
+  params: ObjectiveParams;
+  version?: number;
+}
+
+export interface MissionPrimaryCheckpoint {
+  objective: MissionObjectiveSpec;
+  confirmed: Record<string, number>;
+  remaining: unknown;
+  bookState: BookState | undefined;
+  spentEdits: MissionSpentEdits;
+}
+
+export interface MissionCheckpoint {
+  objective: MissionObjectiveSpec;
+  book: string;
+  confirmed: Record<string, number>;
+  uncertain: unknown[];
+  remaining: unknown;
+  attempts: number;
+  budget: PlanBudget;
+}
+
+export interface ActiveMissionEntry {
+  invocation: MissionInvocation;
+  checkpoint: MissionCheckpoint;
+  primaryCheckpoint: MissionPrimaryCheckpoint;
+}
+
+export interface ActiveMissionProgress {
+  playbook: string | null;
+  item: string | null;
+  target: number;
+  confirmed: number;
+  remaining: number;
+}
+
+export interface MissionGate {
+  isStopping?: () => boolean;
+  isSoftYielded?: () => boolean;
+  isTimedOut?: () => boolean;
+  markTimedOut?: () => void;
+  deadlineMono?: number;
+}
+
+export interface LaunchSegmentOptions {
+  segment: MissionSegment;
+  checkpoint: MissionCheckpoint;
+  primaryCheckpoint?: MissionPrimaryCheckpoint;
+  overrideDir?: string;
+  dispatch: MissionDispatchFn;
+  policy: MissionPolicyLike;
+  snapshot: SnapshotLike | UnknownRecord | null;
+  wallMs?: number;
+  missionGate?: MissionGate;
+  onDispatchOutcome?: (cap: string, res: unknown) => void;
+  getTactical?: (() => TacticalFrameLike | UnknownRecord | null | undefined) | null;
+  captureReceipt?: MissionReceiptCapture | null;
+}
+
+export interface SegmentMergeStats {
+  segConfirmedGain: number;
+  segRemainingDropped: boolean;
+  unbackedZeroRemaining: boolean;
+}
+
+export interface SegmentDispatchObserverState {
+  lastDispatchPos: Point3 | null;
+  itemGain: boolean;
+  routeProgress: boolean;
+  unknown: boolean;
+}
+
+export interface MissionPlanContext {
+  budget?: PlanBudget | null;
+  deadlineMono?: number | null;
+}
+
+export interface MissionStartOptions {
+  dispatch?: MissionDispatchFn;
+  checkAdmission?: (() => void) | null;
+  waitForResume?: (() => Promise<unknown> | null | undefined) | null;
+  plan?: MissionPlanContext | Pick<PlanRecord, 'budget' | 'deadlineMono'> | null;
+  objectiveState?: MissionObjectiveState | null;
+  getTactical?: (() => TacticalFrameLike | UnknownRecord | null | undefined) | null;
+  onRunnerPhases?: ((phases: SegmentPhases | undefined) => void) | null;
+  onVerified?: (() => void) | null;
+}
+
+export interface MissionState {
+  invocation: MissionInvocation;
+  dispatch: MissionDispatchFn;
+  checkAdmission: (() => void) | null;
+  waitForResume: (() => Promise<unknown> | null | undefined) | null;
+  objectiveState: MissionObjectiveState | null;
+  getTactical: (() => TacticalFrameLike | UnknownRecord | null | undefined) | null;
+  onRunnerPhases: ((phases: SegmentPhases | undefined) => void) | null;
+  onVerified: (() => void) | null;
+  startMono: number;
+  missionDeadlineMono: number;
+  overrideDir: string | undefined;
+  stockGoal: MissionStockGoal | null;
+  captureReceipt: MissionReceiptCapture | null;
+  primaryCheckpoint: MissionPrimaryCheckpoint;
+  checkpoint: MissionCheckpoint;
+  stopping: boolean;
+  softYielded: boolean;
+  timedOut: boolean;
+  currentHandle: MissionRunnerHandle | null;
+  stopListeners: Set<() => void>;
+  softYieldListeners: Set<(opts: UnknownRecord) => void>;
+  aggApiCalls: number;
+  aggEffects: string;
+  aggStdout: string;
+  aggStdoutOmitted: number;
+  aggStdoutLines: number;
+  aggLedger: DiagnosticLedger;
+  hasAggregateDiagnostics: boolean;
+  aggDiagnosticReasons: Record<string, number>;
+  aggStderrCharsTruncated: number;
+  aggStderrRecordsTruncated: number;
+  aggReturnedCharsTruncated: number;
+  aggCompactEligible: boolean;
+  aggFirstBlocker: unknown;
+  lastSegProgress: SegmentProgress | null;
+  aggUnconfirmed: unknown[];
+  unconfirmedSeen: Set<string>;
+  aggPhases: {
+    action_gaps_ms: number[];
+    fork_to_ready_ms?: number;
+    first_rpc_ms?: number;
+    prewarm_outcome?: unknown;
+  };
+  firstForkRecorded: boolean;
+  attemptedStrategies: Set<string>;
+  failedStrategies: Set<string>;
+  sustainCraftCount: number;
+  primarySegments: number;
+  lastProgressScore: number;
+  lastRemaining: unknown;
+  prevZeroProgressPrimarySig: string | null;
+  lastSegRetObj: PlaybookReturnObject | null;
+  needsPreflight: boolean;
+  nextSegment: MissionSegment | null;
+  timeoutPromise: Promise<void>;
+}
+
+export type ScheduledRecoveryResult = RecoveryRuleResult & { scheduled: boolean };
+
+function isPromiseLike(v: unknown): v is PromiseLike<unknown> {
+  return Boolean(v) && (typeof v === 'object' || typeof v === 'function') && typeof (v as { then?: unknown }).then === 'function';
+}
+
+function isRunnerHandle(v: unknown): v is MissionRunnerHandle {
+  const rec = asRecord(v);
+  return Boolean(rec && isPromiseLike(rec.done));
+}
+
+function isStartRunner(v: unknown): v is { start: (opts: UnknownRecord, dispatchArg?: unknown) => unknown } {
+  return Boolean(v) && typeof v === 'object' && typeof (v as { start?: unknown }).start === 'function';
+}
+
+function isRunRunner(v: unknown): v is { run: (opts: UnknownRecord, dispatchArg?: unknown) => unknown } {
+  return Boolean(v) && typeof v === 'object' && typeof (v as { run?: unknown }).run === 'function';
+}
+
+function normalizeMissionInvocation(raw: MissionInvocation | UnknownRecord): MissionInvocation {
+  const params = asRecord(raw.params) ?? undefined;
+  const version = asNumber(raw.version);
+  const overrideDir = asString(raw.overrideDir);
+  const playbook = asString(raw.playbook) ?? '';
+  return {
+    ...raw,
+    playbook,
+    ...(params !== undefined ? { params } : {}),
+    ...(version !== undefined ? { version } : {}),
+    ...(overrideDir !== undefined ? { overrideDir } : {}),
+  };
+}
+
+function isPlanBudget(v: unknown): v is PlanBudget {
+  const rec = asRecord(v);
+  return Boolean(
+    rec &&
+      typeof rec.wallMs === 'number' &&
+      typeof rec.writeCalls === 'number' &&
+      typeof rec.readCalls === 'number' &&
+      typeof rec.usedWriteCalls === 'number' &&
+      typeof rec.usedReadCalls === 'number'
+  );
+}
+
+function normalizeMissionStartOptions(raw: MissionStartOptions | UnknownRecord): MissionStartOptions {
+  const rec = asRecord(raw);
+  if (!rec) return {};
+  const planRec = asRecord(rec.plan);
+  const plan: MissionPlanContext | null = planRec
+    ? {
+        ...(isPlanBudget(planRec.budget) ? { budget: planRec.budget } : {}),
+        deadlineMono: typeof planRec.deadlineMono === 'number' ? planRec.deadlineMono : null,
+      }
+    : null;
+  const objectiveStateRec = asRecord(rec.objectiveState);
+  return {
+    dispatch: typeof rec.dispatch === 'function' ? (rec.dispatch as MissionDispatchFn) : undefined,
+    checkAdmission: typeof rec.checkAdmission === 'function' ? (rec.checkAdmission as () => void) : null,
+    waitForResume:
+      typeof rec.waitForResume === 'function'
+        ? (rec.waitForResume as () => Promise<unknown> | null | undefined)
+        : null,
+    plan,
+    objectiveState: objectiveStateRec ? (objectiveStateRec as MissionObjectiveState) : null,
+    getTactical:
+      typeof rec.getTactical === 'function'
+        ? (rec.getTactical as () => TacticalFrameLike | UnknownRecord | null | undefined)
+        : null,
+    onRunnerPhases:
+      typeof rec.onRunnerPhases === 'function'
+        ? (rec.onRunnerPhases as (phases: SegmentPhases | undefined) => void)
+        : null,
+    onVerified: typeof rec.onVerified === 'function' ? (rec.onVerified as () => void) : null,
+  };
+}
+
 export class MissionSupervisor {
-  getRunner: () => any;
-  getBody: () => any;
-  getPolicy: () => any;
+  getRunner: () => MissionRunnerInput;
+  getBody: () => MissionBodyInput;
+  getPolicy: () => MissionPolicyLike | null | undefined;
   getOverrideDir: () => string | undefined;
-  getMemoryStore: () => any;
+  getMemoryStore: () => MissionMemoryStoreLike | null | undefined;
   getWorldKey: () => string;
+  onOverrideLoaded: OverrideLoadedHandler | null;
   stallThreshold: number;
   wallMs: number;
   maxWriteCalls: number | undefined;
   maxReadCalls: number | undefined;
   maxSegments: number;
-  _activeMission: any;
-  _localStalls: Map<string, any>;
+  _activeMission: ActiveMissionEntry | null;
+  _localStalls: Map<string, MissionStallRecord>;
   _failedClusters: Map<string, number>;
-  _failedClusterEpoch: any;
+  _failedClusterEpoch: number | null;
 
   constructor({
     getRunner,
@@ -96,25 +469,13 @@ export class MissionSupervisor {
     overrideDir,
     getMemoryStore = null,
     getWorldKey = null,
+    onOverrideLoaded = null,
     stallThreshold = 3,
     wallMs = LIMITS.RUN_SCRIPT_WALL_MS,
     maxWriteCalls,
     maxReadCalls,
     maxSegments = DEFAULT_MAX_SEGMENTS,
-  }: {
-    getRunner?: any;
-    getBody?: any;
-    getPolicy?: any;
-    getOverrideDir?: any;
-    overrideDir?: string;
-    getMemoryStore?: any;
-    getWorldKey?: any;
-    stallThreshold?: number;
-    wallMs?: number;
-    maxWriteCalls?: number;
-    maxReadCalls?: number;
-    maxSegments?: number;
-  } = {}) {
+  }: MissionSupervisorOptions = {}) {
     this.getRunner = typeof getRunner === 'function' ? getRunner : () => getRunner;
     this.getBody = typeof getBody === 'function' ? getBody : () => getBody;
     this.getPolicy = typeof getPolicy === 'function' ? getPolicy : () => (getPolicy ?? {});
@@ -123,6 +484,7 @@ export class MissionSupervisor {
       : () => (overrideDir ?? process.env.GEMINI_OVO_PLAYBOOK_OVERRIDE_DIR ?? undefined);
     this.getMemoryStore = typeof getMemoryStore === 'function' ? getMemoryStore : () => getMemoryStore;
     this.getWorldKey = typeof getWorldKey === 'function' ? getWorldKey : () => (getWorldKey ?? 'local');
+    this.onOverrideLoaded = typeof onOverrideLoaded === 'function' ? onOverrideLoaded : null;
     this.stallThreshold = Number.isSafeInteger(stallThreshold) && stallThreshold >= 2 ? stallThreshold : 3;
     this.wallMs = Math.min(wallMs, LIMITS.RUN_SCRIPT_WALL_MS);
     this.maxWriteCalls = maxWriteCalls;
@@ -134,7 +496,7 @@ export class MissionSupervisor {
     this._failedClusterEpoch = null;
   }
 
-  _getActiveFailedClusters(dimension: any, now = Date.now()): string[] {
+  _getActiveFailedClusters(dimension: unknown, now = Date.now()): string[] {
     const dim = String(dimension ?? 'overworld');
     const curEpoch = this.getBody?.()?.epoch ?? null;
     if (curEpoch != null && this._failedClusterEpoch != null && curEpoch !== this._failedClusterEpoch) {
@@ -149,7 +511,7 @@ export class MissionSupervisor {
     return out.slice(-32);
   }
 
-  _recordFailedClusters(dimension: any, keys: any, ttlMs = 90_000, now = Date.now()): void {
+  _recordFailedClusters(dimension: unknown, keys: unknown, ttlMs = 90_000, now = Date.now()): void {
     if (!Array.isArray(keys) || !keys.length) return;
     const dim = String(dimension ?? 'overworld');
     for (const ck of keys) {
@@ -164,21 +526,33 @@ export class MissionSupervisor {
     }
   }
 
-  _recordStall({ playbook, params, snapshot, worldRev, reason }: { playbook?: any; params?: any; snapshot?: any; worldRev?: any; reason?: any }): Record<string, any> {
+  _recordStall({
+    playbook,
+    params,
+    snapshot,
+    worldRev,
+    reason,
+  }: {
+    playbook?: string | null;
+    params?: ObjectiveParams | null;
+    snapshot?: SnapshotLike | UnknownRecord | null;
+    worldRev?: number | null;
+    reason?: unknown;
+  }): UnknownRecord {
     const fp = buildStallFingerprint({ playbook, params, snapshot, worldRev });
     const store = this.getMemoryStore?.();
     if (store?.recordStall) {
       return store.recordStall({
         worldKey: this.getWorldKey?.() || 'local',
         ...fp,
-        reason,
+        reason: typeof reason === 'string' ? reason : String(reason ?? 'blocked'),
         threshold: this.stallThreshold,
       });
     }
     const key = `${fp.targetKey}|${fp.inventorySig}|${fp.worldRevBucket}`;
     const prev = this._localStalls.get(key) ?? { count: 0 };
     const count = prev.count + 1;
-    const entry = {
+    const entry: MissionStallRecord = {
       fingerprint: key,
       ...fp,
       count,
@@ -191,7 +565,17 @@ export class MissionSupervisor {
     return entry;
   }
 
-  _checkStallDeferred({ playbook, params, snapshot, worldRev }: { playbook?: any; params?: any; snapshot?: any; worldRev?: any }): Record<string, any> | null {
+  _checkStallDeferred({
+    playbook,
+    params,
+    snapshot,
+    worldRev,
+  }: {
+    playbook?: string | null;
+    params?: ObjectiveParams | null;
+    snapshot?: SnapshotLike | UnknownRecord | null;
+    worldRev?: number | null;
+  }): UnknownRecord | null {
     const fp = buildStallFingerprint({ playbook, params, snapshot, worldRev });
     const store = this.getMemoryStore?.();
     if (store?.isStallDeferred) {
@@ -202,7 +586,17 @@ export class MissionSupervisor {
     return entry?.stalled && entry.deferredUntil > Date.now() ? entry : null;
   }
 
-  _clearStall({ playbook, params, snapshot, worldRev }: { playbook?: any; params?: any; snapshot?: any; worldRev?: any }): void {
+  _clearStall({
+    playbook,
+    params,
+    snapshot,
+    worldRev,
+  }: {
+    playbook?: string | null;
+    params?: ObjectiveParams | null;
+    snapshot?: SnapshotLike | UnknownRecord | null;
+    worldRev?: number | null;
+  }): void {
     const fp = buildStallFingerprint({ playbook, params, snapshot, worldRev });
     const store = this.getMemoryStore?.();
     if (store?.clearStall) {
@@ -213,16 +607,17 @@ export class MissionSupervisor {
     }
   }
 
-  getActiveMissionProgress() {
+  getActiveMissionProgress(): ActiveMissionProgress | null {
     const active = this._activeMission;
     if (!active) return null;
     const { invocation, checkpoint, primaryCheckpoint } = active;
     const params = invocation?.params ?? {};
     const target = [params.net_gain, params.count, params.target, params.amount, sumConfirmedNumbers(params.quotas)].find(
-      (v) => typeof v === 'number' && Number.isFinite(v) && v > 0
+      (v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
     );
     if (!target) return null;
-    const item = params.item ?? params.block ?? params.crop ?? params.material ?? params.target_item ?? null;
+    const rawItem = params.item ?? params.block ?? params.crop ?? params.material ?? params.target_item ?? null;
+    const item = typeof rawItem === 'string' ? rawItem : null;
     const confObj = primaryCheckpoint?.confirmed ?? checkpoint?.confirmed ?? {};
     let confirmedFromMap = 0;
     if (item && typeof confObj[item] === 'number' && Number.isFinite(confObj[item])) {
@@ -242,8 +637,8 @@ export class MissionSupervisor {
       }
     }
     const rawRem = primaryCheckpoint?.remaining ?? checkpoint?.remaining;
-    let confirmed;
-    let remaining;
+    let confirmed: number;
+    let remaining: number;
     if (typeof rawRem === 'number' && Number.isFinite(rawRem)) {
       remaining = Math.max(0, rawRem);
       confirmed = Math.max(0, Math.min(target, confirmedFromMap > 0 ? confirmedFromMap : target - remaining));
@@ -260,54 +655,65 @@ export class MissionSupervisor {
     };
   }
 
-  _resolvedWriteLimit() {
+  _resolvedWriteLimit(): number {
     return this.maxWriteCalls ?? LIMITS.RUN_SCRIPT_PLAYBOOK_MAX_WRITE_CALLS;
   }
 
-  _resolvedReadLimit() {
+  _resolvedReadLimit(): number {
     return this.maxReadCalls ?? LIMITS.RUN_SCRIPT_PLAYBOOK_MAX_READ_CALLS;
   }
 
-  _safeSnapshots() {
+  _safeSnapshots(): { snapshot: SnapshotLike | null; toolSnapshot: ToolSnapshotLike | null } {
     const body = this.getBody?.();
-    let snapshot = null;
-    let toolSnapshot = null;
-    try { snapshot = body?.snapshot?.() ?? null; } catch {}
-    try { toolSnapshot = body?.toolSnapshot?.() ?? null; } catch {}
+    let snapshot: SnapshotLike | null = null;
+    let toolSnapshot: ToolSnapshotLike | null = null;
+    try {
+      snapshot = body?.snapshot?.() ?? null;
+    } catch {}
+    try {
+      const toolFn = body && typeof (body as { toolSnapshot?: unknown }).toolSnapshot === 'function'
+        ? (body as { toolSnapshot: () => unknown }).toolSnapshot
+        : null;
+      toolSnapshot = asRecord(toolFn ? toolFn.call(body) : null) as ToolSnapshotLike | null;
+    } catch {}
     return { snapshot, toolSnapshot };
   }
 
-  _isMakeRoomAuthorized(policy: any, objectiveParams: any): boolean {
+  _isMakeRoomAuthorized(policy: MissionPolicyLike | null | undefined, objectiveParams: ObjectiveParams | null | undefined): boolean {
     return isMakeRoomAuthorized(policy, objectiveParams);
   }
 
-  _evaluateRecoveryRule(opts: any): Record<string, any> {
+  _evaluateRecoveryRule(opts: EvaluateRecoveryRuleInput): RecoveryRuleResult {
     return evaluateRecoveryRule(opts);
   }
 
-  _launchSegment({ segment, checkpoint, primaryCheckpoint, overrideDir, dispatch, policy, snapshot, wallMs, missionGate,
-    onDispatchOutcome, getTactical, captureReceipt }: {
-    segment: any;
-    checkpoint: any;
-    primaryCheckpoint?: any;
-    overrideDir?: string;
-    dispatch: any;
-    policy: any;
-    snapshot: any;
-    wallMs?: number;
-    missionGate?: any;
-    onDispatchOutcome?: any;
-    getTactical?: any;
-    captureReceipt?: any;
-  }) {
+  _launchSegment({
+    segment,
+    checkpoint,
+    primaryCheckpoint,
+    overrideDir,
+    dispatch,
+    policy,
+    snapshot,
+    wallMs,
+    missionGate,
+    onDispatchOutcome,
+    getTactical,
+    captureReceipt,
+  }: LaunchSegmentOptions): MissionRunnerHandle {
     const runner = this.getRunner();
     const remWrite = Math.max(0, checkpoint.budget.writeCalls - checkpoint.budget.usedWriteCalls);
     const remRead = Math.max(0, checkpoint.budget.readCalls - checkpoint.budget.usedReadCalls);
     const segmentWallMs = Math.max(1, Math.min(this.wallMs, wallMs ?? checkpoint.budget.wallMs));
     const cpRef = primaryCheckpoint ?? checkpoint;
-    const profileHints = { home: cloneJsonSafe(policy?.home ?? null),
+    const cpBookState = primaryCheckpoint ? primaryCheckpoint.bookState : undefined;
+    const profileHints = {
+      home: cloneJsonSafe(policy?.home ?? null),
       ...(!policy?.home && policy?.baseAnchor && { baseAnchor: cloneJsonSafe(policy.baseAnchor) }),
-      defensiveEditAllowance: policy?.defensiveEditAllowance ?? DEFAULT_DEFENSIVE_EDIT_ALLOWANCE };
+      defensiveEditAllowance: policy?.defensiveEditAllowance ?? DEFAULT_DEFENSIVE_EDIT_ALLOWANCE,
+    };
+    const snapRec = asRecord(snapshot);
+    const snapPos = asRecord(snapRec?.pos);
 
     const runtimeCtx = {
       playbook: segment.playbook,
@@ -324,7 +730,7 @@ export class MissionSupervisor {
         confirmed: cloneJsonSafe(cpRef.confirmed),
         ...(checkpoint.uncertain.length ? { uncertain: cloneJsonSafe(checkpoint.uncertain) } : {}),
         ...(cpRef.remaining !== undefined ? { remaining: cloneJsonSafe(cpRef.remaining) } : {}),
-        ...(!segment.isRecovery && cpRef.bookState ? { bookState: cloneJsonSafe(cpRef.bookState) } : {}),
+        ...(!segment.isRecovery && cpBookState ? { bookState: cloneJsonSafe(cpBookState) } : {}),
         attempts: checkpoint.attempts,
         budget: { ...checkpoint.budget },
       },
@@ -338,22 +744,22 @@ export class MissionSupervisor {
         ...(policy?.dimension ? { dimension: policy.dimension } : {}),
         allowDiamondCraft: Boolean(policy?.allowDiamondCraft),
         ...(Number.isFinite(policy?.regenMinFood) ? { regenMinFood: policy.regenMinFood } : {}),
-        ...(segment.playbook === 'gather' ? { failedClusters: this._getActiveFailedClusters(snapshot?.dimension ?? policy?.dimension) } : {}),
+        ...(segment.playbook === 'gather' ? { failedClusters: this._getActiveFailedClusters(snapRec?.dimension ?? policy?.dimension) } : {}),
       },
-      ...(snapshot ? {
+      ...(snapRec ? {
         snapshot: {
           ...profileHints,
-          ...(snapshot.lastDeathHint && { lastDeathHint: cloneJsonSafe(snapshot.lastDeathHint) }),
-          dimension: snapshot.dimension ?? null,
-          health: snapshot.health ?? null,
-          food: snapshot.food ?? null,
-          emptySlots: snapshot.emptySlots ?? null,
-          pos: snapshot.pos ? { ...snapshot.pos } : null,
+          ...(snapRec.lastDeathHint ? { lastDeathHint: cloneJsonSafe(snapRec.lastDeathHint) } : {}),
+          dimension: snapRec.dimension ?? null,
+          health: snapRec.health ?? null,
+          food: snapRec.food ?? null,
+          emptySlots: snapRec.emptySlots ?? null,
+          pos: snapPos ? { ...snapPos } : null,
         },
       } : {}),
     };
 
-    const segDispatch = (cap: string, args: any, ctx: Record<string, any> = {}) => {
+    const segDispatch = (cap: string, args: UnknownRecord, ctx: UnknownRecord = {}): unknown => {
       if (missionGate?.isStopping?.()) {
         throw new ContractError(E.INTERRUPTED, 'Mission stopped.');
       }
@@ -384,8 +790,8 @@ export class MissionSupervisor {
       if (captureReceipt && !segment.isRecovery) ctx.captureReceipt = captureReceipt;
       const res = dispatch(cap, args, ctx);
       if (typeof onDispatchOutcome === 'function') {
-        if (res && typeof res.then === 'function') {
-          return res.then((resolved: any) => {
+        if (isPromiseLike(res)) {
+          return res.then((resolved: unknown) => {
             onDispatchOutcome(cap, resolved);
             return resolved;
           });
@@ -395,11 +801,12 @@ export class MissionSupervisor {
       return res;
     };
 
-    const runOpts = {
+    const runOpts: UnknownRecord = {
       playbook: segment.playbook,
       params: cloneJsonSafe(segment.params ?? {}),
       ...(segment.version !== undefined && { version: segment.version }),
       ...(overrideDir !== undefined && { overrideDir }),
+      ...(this.onOverrideLoaded && { onOverrideLoaded: this.onOverrideLoaded }),
       maxWriteCalls: remWrite,
       maxReadCalls: remRead,
       wallMs: segmentWallMs,
@@ -409,29 +816,36 @@ export class MissionSupervisor {
     };
 
     // Support both M3-B ScriptRunner.start/run(sourceOrOpts, opts) conventions (function dispatch or { dispatch } opts).
-    const dispatchArg = Object.assign((cap: string, args: any, ctx?: any) => segDispatch(cap, args, ctx), {
+    const dispatchArg = Object.assign((cap: string, args: UnknownRecord, ctx?: UnknownRecord) => segDispatch(cap, args, ctx), {
       dispatch: segDispatch,
       ...(overrideDir !== undefined && { overrideDir }),
+      ...(this.onOverrideLoaded && { onOverrideLoaded: this.onOverrideLoaded }),
       maxWriteCalls: remWrite,
       maxReadCalls: remRead,
       wallMs: segmentWallMs,
       runtimeCtx,
     });
 
-    const normalizeHandle = (raw: any) => {
-      if (raw && typeof raw.done?.then === 'function') return raw;
-      return { pid: raw?.pid ?? null, done: Promise.resolve(raw), stop: () => Promise.resolve(raw) };
+    const normalizeHandle = (raw: unknown): MissionRunnerHandle => {
+      if (isRunnerHandle(raw)) return raw;
+      const rec = asRecord(raw);
+      const pid = typeof rec?.pid === 'number' ? rec.pid : null;
+      return {
+        pid,
+        done: Promise.resolve(raw) as Promise<SegmentResult>,
+        stop: () => Promise.resolve(raw),
+      };
     };
-    if (typeof runner?.start === 'function') {
+    if (isStartRunner(runner)) {
       return normalizeHandle(runner.start(runOpts, dispatchArg));
     }
-    if (typeof runner?.run === 'function') {
+    if (isRunRunner(runner)) {
       return normalizeHandle(runner.run(runOpts, dispatchArg));
     }
     throw new ContractError(E.API_UNKNOWN, 'Playbook execution requires ScriptRunner.start/run (M3-B).');
   }
 
-  _recordMissionUnconfirmed(ms: any, items: any) {
+  _recordMissionUnconfirmed(ms: MissionState, items: unknown): void {
     if (items === undefined || items === null) return;
     const list = Array.isArray(items) ? items : [items];
     for (const item of list) {
@@ -445,11 +859,21 @@ export class MissionSupervisor {
   }
 
   _buildMissionAggregatedResult(
-    ms: any,
-    { state, error, returned, clearSolvedBlocker = false }: { state?: any; error?: any; returned?: any; clearSolvedBlocker?: boolean } = {}
-  ): Record<string, any> {
+    ms: MissionState,
+    {
+      state,
+      error,
+      returned,
+      clearSolvedBlocker = false,
+    }: {
+      state?: string;
+      error?: NormalizedError | null;
+      returned?: unknown;
+      clearSolvedBlocker?: boolean;
+    } = {}
+  ): SegmentResult {
     const stderr = ms.aggLedger.render();
-    const truncated = {
+    const truncated: SegmentTruncated = {
       stdout_chars: ms.aggStdoutOmitted,
       stdout_lines: ms.aggStdoutLines,
       stderr_chars: ms.aggStderrCharsTruncated + ms.aggLedger.chars,
@@ -460,14 +884,14 @@ export class MissionSupervisor {
     const hasProgress =
       Object.keys(ms.checkpoint.confirmed).length > 0 ||
       ms.checkpoint.remaining !== undefined ||
-      (!clearSolvedBlocker && ms.aggFirstBlocker) ||
+      (!clearSolvedBlocker && Boolean(ms.aggFirstBlocker)) ||
       ms.aggUnconfirmed.length > 0 ||
       hasDiagnosticReasons;
-    const progressSummary = hasProgress
+    const progressSummary: SegmentProgress | null = hasProgress
       ? {
           ...(Object.keys(ms.checkpoint.confirmed).length && { confirmed: { ...ms.checkpoint.confirmed } }),
           ...(ms.checkpoint.remaining !== undefined && { remaining: ms.checkpoint.remaining }),
-          ...(!clearSolvedBlocker && ms.aggFirstBlocker && { first_blocker: ms.aggFirstBlocker }),
+          ...(!clearSolvedBlocker && ms.aggFirstBlocker ? { first_blocker: ms.aggFirstBlocker } : {}),
           ...(ms.aggUnconfirmed.length && {
             unconfirmed: [...ms.aggUnconfirmed],
             unconfirmed_count: ms.unconfirmedSeen.size,
@@ -479,8 +903,8 @@ export class MissionSupervisor {
         }
       : null;
 
-    const out = {
-      state,
+    const out: SegmentResult = {
+      state: state ?? J.ERROR,
       ...(error && { error }),
       elapsed_ms: Math.round(performance.now() - ms.startMono),
       api_calls: ms.aggApiCalls,
@@ -498,7 +922,7 @@ export class MissionSupervisor {
     });
   }
 
-  _resolveEscalationErrorCode(aggEffects: string, reason: any): string {
+  _resolveEscalationErrorCode(aggEffects: string, reason: unknown): string {
     if (aggEffects === FX.UNKNOWN || reason === 'unknown_effects' || reason === 'unconfirmed_effect' || reason === E.UNCONFIRMED_EFFECT) {
       return E.UNCONFIRMED_EFFECT;
     }
@@ -512,9 +936,27 @@ export class MissionSupervisor {
   }
 
   _escalateMissionResult(
-    ms: any,
-    { reason, state = J.ERROR, error = null, decision, stall = null, readiness, deficits, blocker }: { reason?: any; state?: string; error?: any; decision?: any; stall?: any; readiness?: any; deficits?: any; blocker?: any } = {}
-  ): Record<string, any> {
+    ms: MissionState,
+    {
+      reason,
+      state = J.ERROR,
+      error = null,
+      decision,
+      stall = null,
+      readiness,
+      deficits,
+      blocker,
+    }: {
+      reason?: string | null;
+      state?: string;
+      error?: NormalizedError | null;
+      decision?: unknown;
+      stall?: UnknownRecord | null;
+      readiness?: unknown;
+      deficits?: unknown;
+      blocker?: unknown;
+    } = {}
+  ): SegmentResult {
     ms.aggCompactEligible = false;
     const resolvedState = state === J.OK ? J.ERROR : state;
     const resolvedCode = error?.code && !(error.code === E.UNCONFIRMED_EFFECT && ms.aggEffects !== FX.UNKNOWN)
@@ -548,7 +990,7 @@ export class MissionSupervisor {
     });
   }
 
-  _buildMissionStoppedResult(ms: any, segRes: any = null) {
+  _buildMissionStoppedResult(ms: MissionState, segRes: SegmentResult | null = null): SegmentResult {
     return this._buildMissionAggregatedResult(ms, {
       state: J.STOPPED,
       returned:
@@ -564,7 +1006,10 @@ export class MissionSupervisor {
     });
   }
 
-  _checkMissionBoundaryGates(ms: any, check: any = ms.checkAdmission): { halt: boolean; result?: any } {
+  _checkMissionBoundaryGates(
+    ms: MissionState,
+    check: (() => void) | null = ms.checkAdmission
+  ): { halt: true; result: SegmentResult } | { halt: false; result?: undefined } {
     if (ms.stopping || ms.softYielded) {
       return { halt: true, result: this._buildMissionStoppedResult(ms) };
     }
@@ -588,28 +1033,29 @@ export class MissionSupervisor {
     return { halt: false };
   }
 
-  _refreshMissionStock(ms: any) {
-    if (!ms.stockGoal) return;
+  _refreshMissionStock(ms: MissionState): void {
+    if (!ms.stockGoal || !ms.objectiveState) return;
     const counts = objectiveInventory(this.getBody(), ms.invocation.playbook, ms.invocation.params);
     const confirmed = refreshPlanStock(ms.objectiveState, ms.stockGoal, counts);
     for (const key of Object.keys(ms.primaryCheckpoint.confirmed)) delete ms.primaryCheckpoint.confirmed[key];
     Object.assign(ms.primaryCheckpoint.confirmed, confirmed);
     ms.primaryCheckpoint.remaining = ms.objectiveState.remaining;
     if (ms.invocation.playbook === 'gather') {
-      const baseline = ms.objectiveState.inventoryBaseline;
+      const baseline = ms.objectiveState.inventoryBaseline ?? {};
+      const spentEdits = ms.objectiveState.spentEdits ?? { broken: 0, placed: 0 };
       ms.primaryCheckpoint.bookState = {
         ...ms.primaryCheckpoint.bookState,
-        blocksBrokenUsed: ms.objectiveState.spentEdits.broken,
-        blocksPlacedUsed: ms.objectiveState.spentEdits.placed,
+        blocksBrokenUsed: spentEdits.broken,
+        blocksPlacedUsed: spentEdits.placed,
         ...(ms.stockGoal.byItem
-          ? { quotaBaseline: Object.fromEntries(Object.keys(ms.stockGoal.byItem).map(item => [item, baseline[item] ?? 0])) }
+          ? { quotaBaseline: Object.fromEntries(Object.keys(ms.stockGoal.byItem).map((item) => [item, baseline[item] ?? 0])) }
           : { inventoryBaseline: sumConfirmedNumbers(baseline) }),
       };
     }
   }
 
-  _buildPrimaryMissionSegment(ms: any) {
-    const params = cloneJsonSafe(ms.invocation.params ?? {});
+  _buildPrimaryMissionSegment(ms: MissionState): MissionSegment {
+    const params: ObjectiveParams = cloneJsonSafe(ms.invocation.params ?? {});
     const origNetGain = ms.primaryCheckpoint.objective.params?.net_gain;
     const origCount = ms.primaryCheckpoint.objective.params?.count;
     if (
@@ -628,17 +1074,30 @@ export class MissionSupervisor {
     ) {
       params.count = ms.primaryCheckpoint.remaining;
     }
-    if (ms.stockGoal?.transferMode && !ms.stockGoal.absolute && ms.objectiveState.remaining > 0) {
+    if (
+      ms.stockGoal?.transferMode &&
+      !ms.stockGoal.absolute &&
+      (ms.objectiveState?.remaining ?? 0) > 0 &&
+      ms.objectiveState?.remainingByItem
+    ) {
       delete params.item;
       delete params.count;
       params.items = Object.entries(ms.objectiveState.remainingByItem)
-        .filter(([, count]) => (count as number) > 0).map(([item, count]) => ({ item, count }));
+        .filter(([, count]) => count > 0)
+        .map(([item, count]) => ({ item, count }));
     }
     if (ms.invocation.playbook === 'travel') {
-      const defaults = journeyEditDefaults(params.intent) as Record<string, any>;
-      for (const [limit, edit] of [['maxBreak', 'broken'], ['maxPlace', 'placed']]) {
+      const defaults = journeyEditDefaults(asString(params.intent));
+      const editPairs: ReadonlyArray<readonly ['maxBreak' | 'maxPlace', 'broken' | 'placed']> = [
+        ['maxBreak', 'broken'],
+        ['maxPlace', 'placed'],
+      ];
+      for (const [limit, edit] of editPairs) {
         const spent = ms.primaryCheckpoint.spentEdits[edit];
-        if (spent > 0) params[limit] = Math.max(0, (params[limit] ?? (params.route === 'safe' ? 0 : defaults[limit])) - spent);
+        if (spent > 0) {
+          const baseLimit = asNumber(params[limit]) ?? (params.route === 'safe' ? 0 : defaults[limit]);
+          params[limit] = Math.max(0, baseLimit - spent);
+        }
       }
     }
     const origMaxBreakBudget = ms.primaryCheckpoint.objective.params?.maxBreakBudget;
@@ -653,12 +1112,12 @@ export class MissionSupervisor {
     };
   }
 
-  _completeMissionStock(ms: any, retObj: Record<string, any> = {}) {
+  _completeMissionStock(ms: MissionState, retObj: PlaybookReturnObject = {}): SegmentResult {
     ms.onVerified?.();
     if (ms.aggEffects === FX.PARTIAL && ms.aggUnconfirmed.length === 0 && !ms.objectiveState?.unresolvedDispatch) {
       ms.aggEffects = FX.CONFIRMED;
     }
-    const { reason, decision, continue: more, escalation, ...fields } = retObj;
+    const { reason: _reason, decision: _decision, continue: _more, escalation: _escalation, ...fields } = retObj;
     const confirmedByItem = { ...ms.primaryCheckpoint.confirmed };
     const confirmed = typeof retObj.confirmed === 'object' && retObj.confirmed !== null
       ? confirmedByItem : sumConfirmedNumbers(confirmedByItem);
@@ -673,15 +1132,27 @@ export class MissionSupervisor {
         confirmed,
         confirmedByItem,
         attempts: ms.checkpoint.attempts,
-        ...(ms.objectiveState.remainingByItem && { remainingByItem: { ...ms.objectiveState.remainingByItem } }),
+        ...(ms.objectiveState?.remainingByItem && { remainingByItem: { ...ms.objectiveState.remainingByItem } }),
       },
     });
   }
 
   _tryScheduleMissionRecovery(
-    ms: any,
-    { ret = null, snapshot, toolSnapshot, policy, apply = true }: { ret?: any; snapshot?: any; toolSnapshot?: any; policy?: any; apply?: boolean } = {}
-  ): Record<string, any> {
+    ms: MissionState,
+    {
+      ret = null,
+      snapshot,
+      toolSnapshot,
+      policy,
+      apply = true,
+    }: {
+      ret?: PlaybookReturnObject | UnknownRecord | null;
+      snapshot?: SnapshotLike | UnknownRecord | null;
+      toolSnapshot?: ToolSnapshotLike | UnknownRecord | null;
+      policy?: MissionPolicyLike | null;
+      apply?: boolean;
+    } = {}
+  ): ScheduledRecoveryResult {
     const snaps = snapshot !== undefined || toolSnapshot !== undefined ? { snapshot, toolSnapshot } : this._safeSnapshots();
     const evalRes = this._evaluateRecoveryRule({
       objectivePlaybook: ms.invocation.playbook,
@@ -706,7 +1177,11 @@ export class MissionSupervisor {
   /**
    * Segment execution helper: launches a single bounded playbook segment and wires cancellation/yield hooks.
    */
-  async _runMissionSegment(ms: any, segment: any, { onDispatchOutcome }: { onDispatchOutcome?: any } = {}): Promise<any> {
+  async _runMissionSegment(
+    ms: MissionState,
+    segment: MissionSegment,
+    { onDispatchOutcome }: { onDispatchOutcome?: (cap: string, res: unknown) => void } = {}
+  ): Promise<SegmentResult> {
     const remainingWallMs = ms.missionDeadlineMono - performance.now();
     if (ms.stopping || ms.softYielded) {
       return {
@@ -736,7 +1211,7 @@ export class MissionSupervisor {
     ms.checkpoint.attempts += 1;
     const { snapshot } = this._safeSnapshots();
     const policy = this.getPolicy?.() ?? {};
-    let handle;
+    let handle: MissionRunnerHandle;
     try {
       handle = this._launchSegment({
         segment,
@@ -771,20 +1246,26 @@ export class MissionSupervisor {
       };
     }
     ms.currentHandle = handle;
-    const onStop = () => handle.stop?.();
-    const onSoftYield = (opts: any) => (typeof handle.softYield === 'function' ? handle.softYield(opts) : handle.stop?.());
+    const onStop = () => {
+      handle.stop?.();
+    };
+    const onSoftYield = (opts: UnknownRecord) => (typeof handle.softYield === 'function' ? handle.softYield(opts) : handle.stop?.());
     ms.stopListeners.add(onStop);
     ms.softYieldListeners.add(onSoftYield);
     if (ms.stopping || ms.timedOut) onStop();
     else if (ms.softYielded) onSoftYield({ reason: 'owner_query_yield' });
-    let segRes;
+    let segRes: SegmentResult;
     try {
-      segRes = await Promise.resolve(handle.done).catch((err) => ({
-        state: ms.stopping || ms.softYielded ? J.STOPPED : J.ERROR,
-        error: normalizeError(err),
-        effects: FX.UNKNOWN,
-        ...(err?.phases ? { phases: err.phases } : {}),
-      }));
+      segRes = await Promise.resolve(handle.done).catch((err: unknown): SegmentResult => {
+        const errRec = asRecord(err);
+        const errPhases = asRecord(errRec?.phases) as SegmentPhases | null;
+        return {
+          state: ms.stopping || ms.softYielded ? J.STOPPED : J.ERROR,
+          error: normalizeError(err),
+          effects: FX.UNKNOWN,
+          ...(errPhases ? { phases: errPhases } : {}),
+        };
+      });
     } finally {
       ms.stopListeners.delete(onStop);
       ms.softYieldListeners.delete(onSoftYield);
@@ -798,11 +1279,11 @@ export class MissionSupervisor {
    * Result aggregation helper: merges segment counters, diagnostics, effects, and confirmed checkpoint progress.
    */
   _mergeMissionSegmentOutput(
-    ms: any,
-    segment: any,
-    segRes: any,
-    { hostVerifiedProgress = false, postSnap = null }: { hostVerifiedProgress?: boolean; postSnap?: any } = {}
-  ) {
+    ms: MissionState,
+    segment: MissionSegment,
+    segRes: SegmentResult,
+    { hostVerifiedProgress = false, postSnap = null }: { hostVerifiedProgress?: boolean; postSnap?: SnapshotLike | null } = {}
+  ): SegmentMergeStats {
     ms.aggApiCalls += segRes.api_calls ?? 0;
     ms.aggEffects = mergeEffects(ms.aggEffects, segRes.effects);
 
@@ -858,7 +1339,7 @@ export class MissionSupervisor {
     }
 
     const ret = segRes.returned;
-    const retObj = ret && typeof ret === 'object' && !Array.isArray(ret) ? ret : null;
+    const retObj = asRecord(ret) as PlaybookReturnObject | null;
     let segConfirmedGain = 0;
     let segRemainingDropped = false;
     let unbackedZeroRemaining = false;
@@ -866,7 +1347,7 @@ export class MissionSupervisor {
     if (!segment.isRecovery) {
       ms.primarySegments += 1;
       const prevProgressScore = ms.lastProgressScore;
-      const objectiveParams = segment.params
+      const objectiveParams: ObjectiveParams = segment.params
         ? { ...(ms.primaryCheckpoint.objective.params ?? {}), ...segment.params }
         : ms.primaryCheckpoint.objective.params;
       if (!ms.stockGoal) {
@@ -880,6 +1361,8 @@ export class MissionSupervisor {
         ? resolveObjectiveRequirements(ms.primaryCheckpoint.objective.playbook, objectiveParams)
         : { totalCount: null, byItem: null };
       const reportedZeroRemaining = isZeroRemaining(retObj?.remaining) || isZeroRemaining(segRes.progress?.remaining);
+      const retCpInitialCount = asNumber(asRecord(retObj?.checkpoint)?.initialCount);
+      const paramTarget = asNumber(objectiveParams?.target);
       unbackedZeroRemaining = Boolean(
         reportedZeroRemaining &&
         !hostVerifiedProgress &&
@@ -889,29 +1372,31 @@ export class MissionSupervisor {
         !(
           retObj?.reason === 'already_satisfied' ||
           (ms.primaryCheckpoint.objective.playbook === 'gather' &&
-            typeof objectiveParams?.target === 'number' &&
-            Number.isFinite(retObj?.checkpoint?.initialCount) &&
-            retObj.checkpoint.initialCount >= objectiveParams.target)
+            paramTarget !== undefined &&
+            retCpInitialCount !== undefined &&
+            retCpInitialCount >= paramTarget)
         )
       );
 
       if (!ms.stockGoal && !unbackedZeroRemaining) {
+        const origNetGain = asNumber(ms.primaryCheckpoint.objective.params?.net_gain);
         if (retObj?.remaining !== undefined) {
           ms.primaryCheckpoint.remaining = retObj.remaining;
         } else if (segRes.progress?.remaining !== undefined) {
           ms.primaryCheckpoint.remaining = segRes.progress.remaining;
-        } else if (typeof ms.primaryCheckpoint.objective.params?.net_gain === 'number') {
-          ms.primaryCheckpoint.remaining = Math.max(0, ms.primaryCheckpoint.objective.params.net_gain - progressScore);
+        } else if (origNetGain !== undefined) {
+          ms.primaryCheckpoint.remaining = Math.max(0, origNetGain - progressScore);
         }
       }
 
-      const incomingBookState = retObj?.checkpoint?.bookState ?? retObj?.bookState;
-      if (incomingBookState && typeof incomingBookState === 'object' && !Array.isArray(incomingBookState)) {
+      const incomingBookState = asRecord(retObj?.checkpoint)?.bookState ?? retObj?.bookState;
+      if (isRecord(incomingBookState)) {
         const sanitized = sanitizeBookState(incomingBookState, ms.primaryCheckpoint.bookState);
         if (sanitized) ms.primaryCheckpoint.bookState = sanitized;
         if (ms.primaryCheckpoint.objective.playbook === 'gather' && Array.isArray(sanitized?.failedClusters) && sanitized.failedClusters.length) {
           const liveBody = this.getBody?.();
-          const dim = postSnap?.dimension ?? liveBody?.snapshot?.()?.dimension ?? liveBody?.dimension?.() ?? liveBody?.worldDimension ?? 'overworld';
+          const liveWorldDim = asString(asRecord(liveBody)?.worldDimension);
+          const dim = postSnap?.dimension ?? liveBody?.snapshot?.()?.dimension ?? liveBody?.dimension?.() ?? liveWorldDim ?? 'overworld';
           this._recordFailedClusters(dim, sanitized.failedClusters);
         }
       }
@@ -941,43 +1426,41 @@ export class MissionSupervisor {
   /**
    * Result aggregation helper for clean primary completion with item-objective confirmation filtering.
    */
-  _handleCleanPrimaryCompletion(ms: any, segRes: any, ret: any, retObj: any, segDispatchUnknown: boolean) {
+  _handleCleanPrimaryCompletion(
+    ms: MissionState,
+    segRes: SegmentResult,
+    ret: unknown,
+    retObj: PlaybookReturnObject | null,
+    segDispatchUnknown: boolean
+  ): SegmentResult {
     if (ms.aggEffects !== FX.UNKNOWN) ms.onVerified?.();
     if (ms.aggEffects === FX.PARTIAL && ms.aggUnconfirmed.length === 0 && !segDispatchUnknown && !ms.objectiveState?.unresolvedDispatch) {
       ms.aggEffects = FX.CONFIRMED;
     }
     const isItemObjective = Boolean(ms.invocation.playbook && ITEM_OBJECTIVE_PLAYBOOKS.has(ms.invocation.playbook));
+    const retConfirmedObj = isRecord(retObj?.confirmed) ? retObj.confirmed : null;
     const filteredRetConfirmed =
-      isItemObjective &&
-      retObj?.confirmed &&
-      typeof retObj.confirmed === 'object' &&
-      !Array.isArray(retObj.confirmed)
-        ? filterObjectiveConfirmed(retObj.confirmed, ms.invocation.playbook, ms.invocation.params)
+      isItemObjective && retConfirmedObj
+        ? filterObjectiveConfirmed(retConfirmedObj, ms.invocation.playbook, ms.invocation.params)
         : null;
-    const hasRetConfirmedByItem = Boolean(
-      (!retObj?.confirmed || typeof retObj.confirmed !== 'object' || Array.isArray(retObj.confirmed)) &&
-      retObj?.confirmedByItem &&
-      typeof retObj.confirmedByItem === 'object' &&
-      !Array.isArray(retObj.confirmedByItem)
-    );
+    const retConfirmedByItemObj = isRecord(retObj?.confirmedByItem) ? retObj.confirmedByItem : null;
+    const hasRetConfirmedByItem = Boolean(!retConfirmedObj && retConfirmedByItemObj);
     const filteredRetConfirmedByItem =
-      isItemObjective && hasRetConfirmedByItem
-        ? filterObjectiveConfirmed(retObj.confirmedByItem, ms.invocation.playbook, ms.invocation.params)
+      isItemObjective && hasRetConfirmedByItem && retConfirmedByItemObj
+        ? filterObjectiveConfirmed(retConfirmedByItemObj, ms.invocation.playbook, ms.invocation.params)
         : null;
+    const progressConfirmedObj = isRecord(segRes.progress?.confirmed) ? segRes.progress.confirmed : null;
     const filteredProgressConfirmed =
-      isItemObjective &&
-      segRes.progress?.confirmed &&
-      typeof segRes.progress.confirmed === 'object' &&
-      !Array.isArray(segRes.progress.confirmed)
-        ? filterObjectiveConfirmed(segRes.progress.confirmed, ms.invocation.playbook, ms.invocation.params)
+      isItemObjective && progressConfirmedObj
+        ? filterObjectiveConfirmed(progressConfirmedObj, ms.invocation.playbook, ms.invocation.params)
         : null;
     const hadFilteredOutKeys = Boolean(
-      (filteredRetConfirmed &&
-        Object.keys(retObj.confirmed).some((k) => !Object.hasOwn(filteredRetConfirmed, k))) ||
-      (filteredRetConfirmedByItem &&
-        Object.keys(retObj.confirmedByItem).some((k) => !Object.hasOwn(filteredRetConfirmedByItem, k))) ||
-      (filteredProgressConfirmed &&
-        Object.keys(segRes.progress.confirmed).some((k) => !Object.hasOwn(filteredProgressConfirmed, k)))
+      (filteredRetConfirmed && retConfirmedObj &&
+        Object.keys(retConfirmedObj).some((k) => !Object.hasOwn(filteredRetConfirmed, k))) ||
+      (filteredRetConfirmedByItem && retConfirmedByItemObj &&
+        Object.keys(retConfirmedByItemObj).some((k) => !Object.hasOwn(filteredRetConfirmedByItem, k))) ||
+      (filteredProgressConfirmed && progressConfirmedObj &&
+        Object.keys(progressConfirmedObj).some((k) => !Object.hasOwn(filteredProgressConfirmed, k)))
     );
     const scalarByItemMismatch = Boolean(
       filteredRetConfirmedByItem &&
@@ -1004,7 +1487,7 @@ export class MissionSupervisor {
     ) {
       return this._buildMissionAggregatedResult(ms, { state: J.OK, returned: ret, clearSolvedBlocker: true });
     }
-    let resolvedConfirmed;
+    let resolvedConfirmed: unknown;
     if (
       typeof retObj?.confirmed === 'number' &&
       Object.keys(ms.checkpoint.confirmed).length === 1 &&
@@ -1031,9 +1514,9 @@ export class MissionSupervisor {
     } else {
       resolvedConfirmed = retObj?.confirmed;
     }
-    let sanitizedConfirmedByItem;
+    let sanitizedConfirmedByItem: Record<string, number> | undefined;
     if (filteredRetConfirmedByItem) {
-      if (ms.primarySegments > 1 && resolvedConfirmed && typeof resolvedConfirmed === 'object') {
+      if (ms.primarySegments > 1 && isRecord(resolvedConfirmed)) {
         const mergedByItem: Record<string, number> = {};
         for (const [k, v] of Object.entries(resolvedConfirmed)) {
           if (!GENERIC_ITEM_CONFIRMED_KEYS.has(k) && typeof v === 'number' && Number.isFinite(v) && v > 0) {
@@ -1045,7 +1528,7 @@ export class MissionSupervisor {
         sanitizedConfirmedByItem = { ...filteredRetConfirmedByItem };
       }
     }
-    const finalReturned = retObj && typeof retObj === 'object'
+    const finalReturned = retObj
       ? {
           ...retObj,
           confirmed: resolvedConfirmed,
@@ -1060,14 +1543,14 @@ export class MissionSupervisor {
    * Failure recovery helper for recovery-segment outcomes. Returns `{ done: true, result }` or `{ done: false }`.
    */
   _handleRecoverySegmentOutcome(
-    ms: any,
-    segment: any,
-    segRes: any,
-    retObj: any,
+    ms: MissionState,
+    segment: MissionSegment,
+    segRes: SegmentResult,
+    retObj: PlaybookReturnObject | null,
     isResumableReflexPause: boolean,
-    snaps: { snapshot: any; toolSnapshot: any },
-    policy: any
-  ): { done: boolean; result?: any } {
+    snaps: { snapshot: SnapshotLike | null; toolSnapshot: ToolSnapshotLike | null },
+    policy: MissionPolicyLike
+  ): { done: true; result: SegmentResult } | { done: false; result?: undefined } {
     if (isResumableReflexPause) {
       ms.nextSegment = segment;
       return { done: false };
@@ -1089,14 +1572,15 @@ export class MissionSupervisor {
           })));
     if (!recoverySucceeded) {
       if (segment.strategyKey) ms.failedStrategies.add(segment.strategyKey);
+      const retReason = asString(retObj?.reason);
       const isDiamondApprovalBlock =
-        retObj?.reason === 'diamond_craft_requires_approval' ||
-        retObj?.reason === 'diamond_craft_requires_authorization' ||
+        retReason === 'diamond_craft_requires_approval' ||
+        retReason === 'diamond_craft_requires_authorization' ||
         (segment.strategyKey === 'sustain:tool' &&
           segment.needsUnauthorizedDiamonds === true &&
           !segment.toolCraftDisabled &&
           segRes.state !== J.ERROR &&
-          (!retObj?.reason || !UNRECOVERABLE_REASONS.has(retObj.reason)));
+          (!retReason || !UNRECOVERABLE_REASONS.has(retReason)));
       if (isDiamondApprovalBlock) {
         return { done: true, result: this._escalateMissionResult(ms, { reason: 'diamond_craft_requires_approval', state: J.OK }) };
       }
@@ -1104,7 +1588,7 @@ export class MissionSupervisor {
         return {
           done: true,
           result: this._escalateMissionResult(ms, {
-            reason: retObj?.reason ?? segRes.error?.code ?? (recoveryStatus === 'escalate' ? 'recovery_escalated' : 'recovery_failed'),
+            reason: retReason ?? segRes.error?.code ?? (recoveryStatus === 'escalate' ? 'recovery_escalated' : 'recovery_failed'),
             state: segRes.state === J.ERROR ? J.ERROR : J.OK,
             ...(segRes.state === J.ERROR && segRes.error ? { error: segRes.error } : {}),
             decision: retObj?.decision,
@@ -1115,7 +1599,7 @@ export class MissionSupervisor {
         return {
           done: true,
           result: this._escalateMissionResult(ms, {
-            reason: retObj?.reason ?? segRes.error?.code ?? 'recovery_failed',
+            reason: retReason ?? segRes.error?.code ?? 'recovery_failed',
             state: J.OK,
             decision: retObj?.decision,
           }),
@@ -1123,12 +1607,12 @@ export class MissionSupervisor {
       }
       const altRecovery = this._tryScheduleMissionRecovery(ms, { ret: retObj, snapshot: snaps.snapshot, toolSnapshot: snaps.toolSnapshot, policy });
       if (altRecovery.scheduled) return { done: false };
-      const altReason = altRecovery.reason ?? retObj?.reason ?? segRes.error?.code ?? 'recovery_failed';
+      const altReason = altRecovery.reason ?? retReason ?? segRes.error?.code ?? 'recovery_failed';
       return {
         done: true,
         result: this._escalateMissionResult(ms, {
           reason: altReason,
-          ...(altReason === retObj?.reason ? { decision: retObj?.decision } : {}),
+          ...(altReason === retReason ? { decision: retObj?.decision } : {}),
         }),
       };
     }
@@ -1148,18 +1632,18 @@ export class MissionSupervisor {
    * Failure recovery & stall backoff helper for incomplete primary segments.
    */
   _handlePrimaryRecoveryAndBackoff(
-    ms: any,
-    segment: any,
-    segRes: any,
-    retObj: any,
+    ms: MissionState,
+    segment: MissionSegment,
+    segRes: SegmentResult,
+    retObj: PlaybookReturnObject | null,
     retStatus: string | null,
-    segStats: any,
+    segStats: SegmentMergeStats,
     segHostVerified: boolean,
-    postSnap: any,
+    postSnap: SnapshotLike | null,
     postWorldRev: number,
-    snaps: { snapshot: any; toolSnapshot: any },
-    policy: any
-  ): { done: boolean; result?: any } {
+    snaps: { snapshot: SnapshotLike | null; toolSnapshot: ToolSnapshotLike | null },
+    policy: MissionPolicyLike
+  ): { done: true; result: SegmentResult } | { done: false; result?: undefined } {
     const curSegSig = buildSegmentLoopSignature({
       playbook: segment.playbook,
       params: segment.params,
@@ -1181,6 +1665,7 @@ export class MissionSupervisor {
         worldRev: postWorldRev,
       });
     }
+    const retReason = asString(retObj?.reason);
     const hasHardBlocker = Boolean(
       ms.aggEffects === FX.UNKNOWN ||
       segRes.effects === FX.UNKNOWN ||
@@ -1188,9 +1673,9 @@ export class MissionSupervisor {
       segRes.state !== J.OK ||
       Boolean(segRes.error) ||
       segStats.unbackedZeroRemaining ||
-      (typeof retObj?.reason === 'string' && UNRECOVERABLE_REASONS.has(retObj.reason))
+      (retReason !== undefined && UNRECOVERABLE_REASONS.has(retReason))
     );
-    const stallReason = retObj?.reason ?? segRes.error?.code ?? 'blocked';
+    const stallReason = retReason ?? segRes.error?.code ?? 'blocked';
     const stallEntry = !madeProgress
       ? this._recordStall({
           playbook: segment.playbook,
@@ -1201,15 +1686,16 @@ export class MissionSupervisor {
         })
       : null;
     if (stallEntry?.stalled) {
+      const stallCount = asNumber(stallEntry.count) ?? 0;
       return {
         done: true,
         result: this._escalateMissionResult(ms, {
           reason: 'stall_deferred',
-          decision: `Target stalled ${stallEntry.count}x (${stallReason}) with unchanged inventory/world; defer and switch strategy.`,
+          decision: `Target stalled ${stallCount}x (${stallReason}) with unchanged inventory/world; defer and switch strategy.`,
           stall: {
             fingerprint: stallEntry.fingerprint,
             targetKey: stallEntry.targetKey,
-            count: stallEntry.count,
+            count: stallCount,
             underlyingReason: stallReason,
             deferred: true,
             deferredUntil: stallEntry.deferredUntil,
@@ -1227,7 +1713,8 @@ export class MissionSupervisor {
 
     const requestedContinuation = retStatus === 'checkpoint' || retObj?.continue === true;
     const isContinuation = segRes.effects === FX.PARTIAL
-      ? segHostVerified || (ms.stockGoal && segStats.segConfirmedGain > 0) : requestedContinuation;
+      ? segHostVerified || Boolean(ms.stockGoal && segStats.segConfirmedGain > 0)
+      : requestedContinuation;
     if (isContinuation && !hasHardBlocker && evalRes.action === 'none') {
       if (isRepeatedZeroProgressLoop) {
         return { done: true, result: this._escalateMissionResult(ms, { reason: 'zero_progress_loop', decision: retObj?.decision }) };
@@ -1242,7 +1729,7 @@ export class MissionSupervisor {
       return {
         done: true,
         result: this._escalateMissionResult(ms, {
-          reason: retObj?.reason ?? segRes.error?.code ?? 'two_strategies_exhausted',
+          reason: retReason ?? segRes.error?.code ?? 'two_strategies_exhausted',
           decision: retObj?.decision,
         }),
       };
@@ -1257,7 +1744,7 @@ export class MissionSupervisor {
 
     if (evalRes.action === 'escalate') {
       const keepPlaybookDecision =
-        evalRes.reason === retObj?.reason ||
+        evalRes.reason === retReason ||
         evalRes.reason === 'playbook_escalated';
       return {
         done: true,
@@ -1271,53 +1758,70 @@ export class MissionSupervisor {
     return {
       done: true,
       result: this._escalateMissionResult(ms, {
-        reason: segRes.error?.code ?? (segRes.effects === FX.PARTIAL && (!retObj?.reason || retObj.reason === 'budget_slice')
-          ? 'partial_unresolved' : retObj?.reason) ?? (segRes.state === J.ERROR ? 'segment_error' : 'unrecoverable_blocker'),
+        reason: segRes.error?.code ?? (segRes.effects === FX.PARTIAL && (!retReason || retReason === 'budget_slice')
+          ? 'partial_unresolved' : retReason) ?? (segRes.state === J.ERROR ? 'segment_error' : 'unrecoverable_blocker'),
         state: segRes.state === J.ERROR ? J.ERROR : J.OK,
-        error: segRes.state === J.ERROR ? segRes.error : null,
+        error: segRes.state === J.ERROR ? (segRes.error ?? null) : null,
         decision: retObj?.decision,
       }),
     };
   }
 
-  start(invocation: any, { dispatch, checkAdmission, waitForResume, plan, objectiveState, getTactical, onRunnerPhases, onVerified }: {
-    dispatch?: any;
-    checkAdmission?: any;
-    waitForResume?: any;
-    plan?: any;
-    objectiveState?: any;
-    getTactical?: any;
-    onRunnerPhases?: any;
-    onVerified?: any;
-  } = {}) {
+  _initMissionState(
+    rawInvocation: MissionInvocation | UnknownRecord,
+    rawOpts: MissionStartOptions | UnknownRecord,
+  ): {
+    ms: MissionState;
+    activeEntry: ActiveMissionEntry;
+    missionTimer: ReturnType<typeof setTimeout>;
+    timeoutResolvers: PromiseWithResolvers<void>;
+  } {
+    const invocation = normalizeMissionInvocation(rawInvocation);
+    const {
+      dispatch,
+      checkAdmission = null,
+      waitForResume = null,
+      plan = null,
+      objectiveState = null,
+      getTactical = null,
+      onRunnerPhases = null,
+      onVerified = null,
+    } = normalizeMissionStartOptions(rawOpts);
     const startMono = performance.now();
     const missionDeadlineMono = Math.min(startMono + this.wallMs, plan?.deadlineMono ?? Infinity);
     const overrideDir = invocation.overrideDir ?? this.getOverrideDir?.();
-    const stockGoal = objectiveState && planStockGoal(invocation.playbook, invocation.params ?? {});
-    const captureReceipt = stockGoal?.transferMode && !stockGoal.absolute
-      ? (cap: string, args: any) => captureTransfer(this.getBody(), objectiveState, stockGoal, invocation.params, cap, args)
-      : null;
+    const stockGoal = objectiveState ? planStockGoal(invocation.playbook, invocation.params ?? {}) : null;
+    const captureReceipt: MissionReceiptCapture | null =
+      stockGoal?.transferMode && !stockGoal.absolute && objectiveState
+        ? (cap: string, args: UnknownRecord) => captureTransfer(this.getBody(), objectiveState, stockGoal, invocation.params, cap, args)
+        : null;
 
-    const primaryCheckpoint: Record<string, any> = {
+    const primaryCheckpoint: MissionPrimaryCheckpoint = {
       objective: {
         playbook: invocation.playbook,
         params: cloneJsonSafe(invocation.params ?? {}),
         ...(invocation.version !== undefined && { version: invocation.version }),
       },
       confirmed: Object.create(null),
-      remaining: invocation.params?.net_gain ?? invocation.params?.count ??
-        (invocation.params?.quotas && sumConfirmedNumbers(invocation.params.quotas)),
+      remaining:
+        invocation.params?.net_gain ??
+        invocation.params?.count ??
+        (invocation.params?.quotas ? sumConfirmedNumbers(invocation.params.quotas) : undefined),
       bookState: undefined,
       spentEdits: objectiveState?.spentEdits ?? { broken: 0, placed: 0 },
     };
 
-    const checkpoint: Record<string, any> = {
+    const checkpoint: MissionCheckpoint = {
       objective: primaryCheckpoint.objective,
       book: invocation.playbook,
       confirmed: primaryCheckpoint.confirmed,
-      uncertain: [] as any[],
-      get remaining() { return primaryCheckpoint.remaining; },
-      set remaining(v) { primaryCheckpoint.remaining = v; },
+      uncertain: [],
+      get remaining(): unknown {
+        return primaryCheckpoint.remaining;
+      },
+      set remaining(v: unknown) {
+        primaryCheckpoint.remaining = v;
+      },
       attempts: 0,
       budget: plan?.budget ?? {
         writeCalls: this._resolvedWriteLimit(),
@@ -1328,9 +1832,13 @@ export class MissionSupervisor {
       },
     };
 
-    const ms: Record<string, any> = {
+    const timeoutResolvers = Promise.withResolvers<void>();
+    const resolvedDispatch: MissionDispatchFn = dispatch ?? (() => {
+      throw new ContractError(E.API_UNKNOWN, 'Mission dispatch is required.');
+    });
+    const ms: MissionState = {
       invocation,
-      dispatch,
+      dispatch: resolvedDispatch,
       checkAdmission,
       waitForResume,
       objectiveState,
@@ -1347,11 +1855,11 @@ export class MissionSupervisor {
       stopping: false,
       softYielded: false,
       timedOut: false,
-      currentHandle: null as any,
+      currentHandle: null,
       stopListeners: new Set<() => void>(),
-      softYieldListeners: new Set<(opts: any) => void>(),
+      softYieldListeners: new Set<(opts: UnknownRecord) => void>(),
       aggApiCalls: 0,
-      aggEffects: FX.CONFIRMED as string,
+      aggEffects: FX.CONFIRMED,
       aggStdout: '',
       aggStdoutOmitted: 0,
       aggStdoutLines: 0,
@@ -1362,11 +1870,11 @@ export class MissionSupervisor {
       aggStderrRecordsTruncated: 0,
       aggReturnedCharsTruncated: 0,
       aggCompactEligible: true,
-      aggFirstBlocker: null as any,
-      lastSegProgress: null as any,
-      aggUnconfirmed: [] as any[],
+      aggFirstBlocker: null,
+      lastSegProgress: null,
+      aggUnconfirmed: [],
       unconfirmedSeen: new Set<string>(),
-      aggPhases: { action_gaps_ms: [] } as { action_gaps_ms: number[]; fork_to_ready_ms?: number; first_rpc_ms?: number; prewarm_outcome?: any },
+      aggPhases: { action_gaps_ms: [] },
       firstForkRecorded: false,
       attemptedStrategies: new Set<string>(),
       failedStrategies: new Set<string>(),
@@ -1374,265 +1882,360 @@ export class MissionSupervisor {
       primarySegments: 0,
       lastProgressScore: 0,
       lastRemaining: primaryCheckpoint.remaining,
-      prevZeroProgressPrimarySig: null as string | null,
-      lastSegRetObj: null as Record<string, any> | null,
+      prevZeroProgressPrimarySig: null,
+      lastSegRetObj: null,
       needsPreflight:
-        PHYSICAL_PLAYBOOKS.has(invocation.playbook) ||
-        isRoomAcquiringPlaybook(invocation.playbook, invocation.params),
-      nextSegment: null as any,
-      timeoutPromise: null as unknown as Promise<void>,
+        PHYSICAL_PLAYBOOKS.has(invocation.playbook) || isRoomAcquiringPlaybook(invocation.playbook, invocation.params),
+      nextSegment: null,
+      timeoutPromise: timeoutResolvers.promise,
     };
-    const timeoutResolvers = Promise.withResolvers<void>();
-    ms.timeoutPromise = timeoutResolvers.promise;
 
-    const activeEntry = { invocation, checkpoint, primaryCheckpoint };
+    const activeEntry: ActiveMissionEntry = { invocation, checkpoint, primaryCheckpoint };
     this._activeMission = activeEntry;
     const missionTimer = setTimeout(() => {
       if (ms.stopping || ms.timedOut) return;
       ms.timedOut = true;
       timeoutResolvers.resolve();
-      try { Promise.resolve(ms.currentHandle?.stop?.()).catch(() => {}); } catch {}
+      try {
+        Promise.resolve(ms.currentHandle?.stop?.()).catch(() => {});
+      } catch {}
     }, Math.max(0, missionDeadlineMono - startMono));
     missionTimer.unref?.();
 
-    const stockComplete = () => Boolean(ms.stockGoal && ms.primaryCheckpoint.remaining === 0);
+    return { ms, activeEntry, missionTimer, timeoutResolvers };
+  }
 
-    const done = (async () => {
-      try {
-        const admissionGate = this._checkMissionBoundaryGates(ms, () => { checkAdmission?.(); this._refreshMissionStock(ms); });
-        if (admissionGate.halt) return admissionGate.result;
-        if (stockComplete()) return this._completeMissionStock(ms, { reason: 'already_satisfied' });
-
-        ms.nextSegment = this._buildPrimaryMissionSegment(ms);
-        if (ms.needsPreflight) {
-          const preflight = this._tryScheduleMissionRecovery(ms);
-          if (preflight.action === 'escalate') {
-            return this._escalateMissionResult(ms, { reason: preflight.reason });
-          }
-        }
-
-        while (ms.checkpoint.attempts < this.maxSegments) {
-          if (ms.checkpoint.attempts > 0) {
-            const handoff = this.getRunner()?.waitForHandoff?.();
-            if (handoff) await handoff;
-          }
-          for (let pause; !ms.stopping && !ms.softYielded && !ms.timedOut && (pause = waitForResume?.());) {
-            await Promise.race([pause, ms.timeoutPromise]);
-          }
-          const gateBefore = this._checkMissionBoundaryGates(ms, () => {
-            checkAdmission?.();
-            if (ms.checkpoint.attempts > 0 && !ms.nextSegment.isRecovery && ms.stockGoal) {
-              this._refreshMissionStock(ms);
-              ms.nextSegment = this._buildPrimaryMissionSegment(ms);
-            }
-          });
-          if (gateBefore.halt) return gateBefore.result;
-          if (stockComplete()) return this._completeMissionStock(ms);
-
-          const segment = ms.nextSegment;
-          const preSnap = this._safeSnapshots().snapshot;
-          let lastDispatchPos = isValidPoint(preSnap?.pos) ? { ...preSnap.pos } : null;
-          let segDispatchItemGain = false;
-          let segDispatchRouteProgress = false;
-          let segDispatchUnknown = false;
-
-          const onDispatchOutcome = (cap: string, res: any) => {
-            if (!res || typeof res !== 'object') return;
-            if (classifyReceipt(res).isUnknown ||
-                (Array.isArray(res.unconfirmed) ? res.unconfirmed.length > 0 : res.unconfirmed != null)) {
-              segDispatchUnknown = true;
-              return;
-            }
-            if (!ms.objectiveState && invocation.playbook === 'travel' && !segment.isRecovery && cap === 'mc.move') {
-              for (const key of ['broken', 'placed']) {
-                const count = res.edits?.[key];
-                if (Number.isFinite(count) && count > 0) ms.primaryCheckpoint.spentEdits[key] += count;
-              }
-            }
-            for (const key of ['obtained', 'confirmed', 'crafted', 'placed', 'deposited', 'withdrawn', 'collected', 'harvested']) {
-              if (typeof res[key] === 'number' && Number.isFinite(res[key]) && res[key] > 0) {
-                segDispatchItemGain = true;
-                break;
-              }
-            }
-            if (cap === 'mc.move') {
-              if (res.reached === true || res.status === 'ok') {
-                segDispatchRouteProgress = true;
-              } else if (isValidPoint(res.pos)) {
-                if (lastDispatchPos) {
-                  const dist = Math.hypot(
-                    res.pos.x - lastDispatchPos.x,
-                    res.pos.y - lastDispatchPos.y,
-                    res.pos.z - lastDispatchPos.z
-                  );
-                  if (dist >= 0.25) segDispatchRouteProgress = true;
-                }
-                lastDispatchPos = { ...res.pos };
-              }
-            }
-          };
-
-          const segRes = await this._runMissionSegment(ms, segment, { onDispatchOutcome });
-          for (let pause; !ms.stopping && !ms.softYielded && !ms.timedOut && (pause = waitForResume?.());) {
-            await Promise.race([pause, ms.timeoutPromise]);
-          }
-          const postSnap = this._safeSnapshots().snapshot;
-          const postWorldRev = safeWorldRev(this.getBody?.(), postSnap);
-          const hostPoseMoved = Boolean(
-            isValidPoint(preSnap?.pos) &&
-            isValidPoint(postSnap?.pos) &&
-            Math.hypot(
-              postSnap.pos.x - preSnap.pos.x,
-              postSnap.pos.y - preSnap.pos.y,
-              postSnap.pos.z - preSnap.pos.z
-            ) >= 0.25
-          );
-          let hostInvGain = false;
-          if (
-            preSnap?.inventory &&
-            postSnap?.inventory &&
-            typeof preSnap.inventory === 'object' &&
-            typeof postSnap.inventory === 'object'
-          ) {
-            const isItemObj = Boolean(invocation.playbook && ITEM_OBJECTIVE_PLAYBOOKS.has(invocation.playbook));
-            for (const [k, rawAfter] of Object.entries(postSnap.inventory)) {
-              const after = typeof rawAfter === 'number' && Number.isFinite(rawAfter) ? rawAfter : 0;
-              const before = typeof preSnap.inventory[k] === 'number' && Number.isFinite(preSnap.inventory[k])
-                ? preSnap.inventory[k]
-                : 0;
-              if (after > before && (!isItemObj || isObjectiveItemMatch(k, invocation.playbook, invocation.params))) {
-                hostInvGain = true;
-                break;
-              }
-            }
-          }
-          const segHostVerified = Boolean(
-            !segDispatchUnknown &&
-            segRes.effects !== FX.UNKNOWN &&
-            ms.aggEffects !== FX.UNKNOWN &&
-            ms.aggUnconfirmed.length === 0 &&
-            (segDispatchItemGain || segDispatchRouteProgress || hostPoseMoved || hostInvGain)
-          );
-          let scopeError: any;
-          if (!ms.stopping && !ms.softYielded) {
-            try {
-              checkAdmission?.();
-              if (ms.stockGoal && !segDispatchUnknown && !ms.objectiveState.unresolvedDispatch && !classifyReceipt(segRes).isUnknown)
-                this._refreshMissionStock(ms);
-            } catch (err) { scopeError = err; }
-          }
-          const segStats = this._mergeMissionSegmentOutput(ms, segment, segRes, { hostVerifiedProgress: segHostVerified, postSnap });
-
-          // Rule 1: Stop / soft-yield / epoch / disconnect / wall-clock
-          if (ms.stopping || ms.softYielded) return this._buildMissionStoppedResult(ms, segRes);
-          if (segRes.error?.code === E.TIMEOUT && performance.now() >= missionDeadlineMono) ms.timedOut = true;
-          const gateAfter = this._checkMissionBoundaryGates(ms, () => { if (scopeError) throw scopeError; });
-          if (gateAfter.halt) return gateAfter.result;
-          if (segRes.state === J.STOPPED) return this._buildMissionStoppedResult(ms, segRes);
-
-          // Rule 2: Unknown effects, fence errors, or unconfirmed cells -> immediate stop & escalate!
-          if (
-            ms.aggEffects === FX.UNKNOWN || segDispatchUnknown || ms.objectiveState?.unresolvedDispatch ||
-            classifyReceipt(segRes).isUnknown || classifyReceipt(segRes.returned).isUnknown ||
-            ms.aggUnconfirmed.length > 0 ||
-            segRes.error?.code === E.UNCONFIRMED_EFFECT ||
-            (segRes.error?.code === 'WRITE_FENCE' && classifyReceipt({ ...segRes.error.details, reason: 'write_fence' }).isUnknown)
-          ) {
-            ms.aggEffects = FX.UNKNOWN;
-            const retUnknown = segRes.returned && typeof segRes.returned === 'object' && !Array.isArray(segRes.returned)
-              ? segRes.returned
-              : null;
-            const reason =
-              segRes.error?.code ??
-              (typeof retUnknown?.reason === 'string' ? retUnknown.reason : null) ??
-              'unknown_effects';
-            return this._escalateMissionResult(ms, {
-              reason,
-              state: segRes.state === J.ERROR ? J.ERROR : J.OK,
-              error: segRes.state === J.ERROR ? segRes.error : null,
-              ...(retUnknown?.reason === reason && retUnknown?.decision !== undefined ? { decision: retUnknown.decision } : {}),
-            });
-          }
-
-          const ret = segRes.returned;
-          const retObj = ret && typeof ret === 'object' && !Array.isArray(ret) ? ret : null;
-          if (retObj) ms.lastSegRetObj = retObj;
-          const retStatus = typeof retObj?.status === 'string' ? retObj.status : null;
-          const reason = retObj?.reason ?? segRes.error?.details?.reason;
-          const isResumableReflexPause = classifyReceipt({ ...retObj, effects: mergeEffects(segRes.effects, retObj?.effects), reason }).isReflexPause;
-
-          const needsRecoverySignal =
-            segRes.state === J.ERROR ||
-            isResumableReflexPause ||
-            retStatus === 'escalate' ||
-            retStatus === 'checkpoint' ||
-            retStatus === 'blocked' ||
-            retStatus === 'failed' ||
-            retStatus === 'partial' ||
-            retStatus === 'need_sustain' ||
-            retStatus === 'make_room' ||
-            retStatus === 'need_room' ||
-            retStatus === 'need_tool';
-
-          const isCleanPrimary = !segment.isRecovery && segRes.state === J.OK && !segRes.error && !needsRecoverySignal && retObj?.continue !== true;
-          if (stockComplete() && (isResumableReflexPause || (segRes.state === J.OK && !segRes.error))) {
-            return this._completeMissionStock(ms, segment.isRecovery ? undefined : retObj ?? undefined);
-          }
-          const hasObjectiveEvidence = !ms.stockGoal && (!invocation.playbook || hasObjectiveCompletionEvidence({
-            retObj,
-            segRes,
-            checkpoint: ms.checkpoint,
-            objectivePlaybook: invocation.playbook,
-            objectiveParams: invocation.params,
-          }));
-          const isConfirmedComplete = isCleanPrimary && segRes.effects === FX.CONFIRMED && (!invocation.playbook || hasObjectiveEvidence);
-          const isPartialComplete = isCleanPrimary && segRes.effects === FX.PARTIAL && retStatus === 'ok' && hasObjectiveEvidence;
-          if (isConfirmedComplete || isPartialComplete) {
-            return this._handleCleanPrimaryCompletion(ms, segRes, ret, retObj, segDispatchUnknown);
-          }
-          if (isCleanPrimary && segRes.effects === FX.CONFIRMED && !hasObjectiveEvidence) {
-            return this._escalateMissionResult(ms, {
-              reason: retObj?.reason ?? 'incomplete_objective',
-              decision: retObj?.decision,
-            });
-          }
-
-          const snaps = this._safeSnapshots();
-          const policy = this.getPolicy?.() ?? {};
-
-          if (segment.isRecovery) {
-            const rec = this._handleRecoverySegmentOutcome(ms, segment, segRes, retObj, isResumableReflexPause, snaps, policy);
-            if (rec.done) return rec.result;
-            continue;
-          }
-
-          if (isResumableReflexPause) {
-            if (ms.needsPreflight && this._tryScheduleMissionRecovery(ms).scheduled) continue;
-            ms.nextSegment = this._buildPrimaryMissionSegment(ms);
-            continue;
-          }
-
-          const primary = this._handlePrimaryRecoveryAndBackoff(
-            ms, segment, segRes, retObj, retStatus, segStats, segHostVerified, postSnap, postWorldRev, snaps, policy
-          );
-          if (primary.done) return primary.result;
-        }
-
-        return this._escalateMissionResult(ms, { reason: 'max_segments_reached' });
-      } finally {
-        clearTimeout(missionTimer);
-        timeoutResolvers.resolve();
-        if (this._activeMission === activeEntry) this._activeMission = null;
+  _createSegmentDispatchObserver(
+    ms: MissionState,
+    segment: MissionSegment,
+    preSnap: SnapshotLike | null
+  ): { state: SegmentDispatchObserverState; onDispatchOutcome: (cap: string, res: unknown) => void } {
+    const state: SegmentDispatchObserverState = {
+      lastDispatchPos: isValidPoint(preSnap?.pos) ? { ...preSnap.pos } : null,
+      itemGain: false,
+      routeProgress: false,
+      unknown: false,
+    };
+    const onDispatchOutcome = (cap: string, res: unknown) => {
+      const resRec = asRecord(res);
+      if (!resRec) return;
+      if (
+        classifyReceipt(toClassifiableReceipt(resRec)).isUnknown ||
+        (Array.isArray(resRec.unconfirmed) ? resRec.unconfirmed.length > 0 : resRec.unconfirmed != null)
+      ) {
+        state.unknown = true;
+        return;
       }
-    })();
+      if (!ms.objectiveState && ms.invocation.playbook === 'travel' && !segment.isRecovery && cap === 'mc.move') {
+        const edits = asRecord(resRec.edits);
+        for (const key of ['broken', 'placed'] as const) {
+          const count = asNumber(edits?.[key]);
+          if (count !== undefined && count > 0) ms.primaryCheckpoint.spentEdits[key] += count;
+        }
+      }
+      for (const key of ['obtained', 'confirmed', 'crafted', 'placed', 'deposited', 'withdrawn', 'collected', 'harvested']) {
+        const val = resRec[key];
+        if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+          state.itemGain = true;
+          break;
+        }
+      }
+      if (cap === 'mc.move') {
+        if (resRec.reached === true || resRec.status === 'ok') {
+          state.routeProgress = true;
+        } else if (isValidPoint(resRec.pos)) {
+          if (state.lastDispatchPos) {
+            const dist = Math.hypot(
+              resRec.pos.x - state.lastDispatchPos.x,
+              resRec.pos.y - state.lastDispatchPos.y,
+              resRec.pos.z - state.lastDispatchPos.z,
+            );
+            if (dist >= 0.25) state.routeProgress = true;
+          }
+          state.lastDispatchPos = { ...resRec.pos };
+        }
+      }
+    };
+    return { state, onDispatchOutcome };
+  }
 
+  _measureHostSegmentProgress(
+    ms: MissionState,
+    preSnap: SnapshotLike | null,
+    postSnap: SnapshotLike | null,
+    segRes: SegmentResult,
+    dispatchState: SegmentDispatchObserverState
+  ): boolean {
+    const hostPoseMoved = Boolean(
+      isValidPoint(preSnap?.pos) &&
+        isValidPoint(postSnap?.pos) &&
+        Math.hypot(postSnap.pos.x - preSnap.pos.x, postSnap.pos.y - preSnap.pos.y, postSnap.pos.z - preSnap.pos.z) >= 0.25,
+    );
+    let hostInvGain = false;
+    const preInv = asRecord(preSnap?.inventory);
+    const postInv = asRecord(postSnap?.inventory);
+    if (preInv && postInv) {
+      const isItemObj = Boolean(ms.invocation.playbook && ITEM_OBJECTIVE_PLAYBOOKS.has(ms.invocation.playbook));
+      for (const [k, rawAfter] of Object.entries(postInv)) {
+        const after = typeof rawAfter === 'number' && Number.isFinite(rawAfter) ? rawAfter : 0;
+        const rawBefore = preInv[k];
+        const before = typeof rawBefore === 'number' && Number.isFinite(rawBefore) ? rawBefore : 0;
+        if (after > before && (!isItemObj || isObjectiveItemMatch(k, ms.invocation.playbook, ms.invocation.params))) {
+          hostInvGain = true;
+          break;
+        }
+      }
+    }
+    return Boolean(
+      !dispatchState.unknown &&
+        segRes.effects !== FX.UNKNOWN &&
+        ms.aggEffects !== FX.UNKNOWN &&
+        ms.aggUnconfirmed.length === 0 &&
+        (dispatchState.itemGain || dispatchState.routeProgress || hostPoseMoved || hostInvGain),
+    );
+  }
+
+  _evaluateSegmentOutcome(
+    ms: MissionState,
+    segment: MissionSegment,
+    segRes: SegmentResult,
+    {
+      scopeError,
+      segStats,
+      segHostVerified,
+      segDispatchUnknown,
+      postSnap,
+      postWorldRev,
+      stockComplete,
+    }: {
+      scopeError: unknown;
+      segStats: SegmentMergeStats;
+      segHostVerified: boolean;
+      segDispatchUnknown: boolean;
+      postSnap: SnapshotLike | null;
+      postWorldRev: number;
+      stockComplete: () => boolean;
+    },
+  ): { done: true; result: SegmentResult } | { done: false; result?: undefined } {
+    // Rule 1: Stop / soft-yield / epoch / disconnect / wall-clock
+    if (ms.stopping || ms.softYielded) return { done: true, result: this._buildMissionStoppedResult(ms, segRes) };
+    if (segRes.error?.code === E.TIMEOUT && performance.now() >= ms.missionDeadlineMono) ms.timedOut = true;
+    const gateAfter = this._checkMissionBoundaryGates(ms, () => {
+      if (scopeError) throw scopeError;
+    });
+    if (gateAfter.halt) return { done: true, result: gateAfter.result };
+    if (segRes.state === J.STOPPED) return { done: true, result: this._buildMissionStoppedResult(ms, segRes) };
+
+    // Rule 2: Unknown effects, fence errors, or unconfirmed cells -> immediate stop & escalate!
+    const errDetails = asRecord(segRes.error?.details);
+    if (
+      ms.aggEffects === FX.UNKNOWN ||
+      segDispatchUnknown ||
+      ms.objectiveState?.unresolvedDispatch ||
+      classifyReceipt(toClassifiableReceipt(segRes)).isUnknown ||
+      classifyReceipt(toClassifiableReceipt(segRes.returned)).isUnknown ||
+      ms.aggUnconfirmed.length > 0 ||
+      segRes.error?.code === E.UNCONFIRMED_EFFECT ||
+      (segRes.error?.code === 'WRITE_FENCE' && classifyReceipt(toClassifiableReceipt({ ...(errDetails ?? {}), reason: 'write_fence' })).isUnknown)
+    ) {
+      ms.aggEffects = FX.UNKNOWN;
+      const retUnknown = asRecord(segRes.returned);
+      const reason = segRes.error?.code ?? asString(retUnknown?.reason) ?? 'unknown_effects';
+      return {
+        done: true,
+        result: this._escalateMissionResult(ms, {
+          reason,
+          state: segRes.state === J.ERROR ? J.ERROR : J.OK,
+          error: segRes.state === J.ERROR ? (segRes.error ?? null) : null,
+          ...(retUnknown?.reason === reason && retUnknown?.decision !== undefined ? { decision: retUnknown.decision } : {}),
+        }),
+      };
+    }
+
+    const ret = segRes.returned;
+    const retObj = asRecord(ret) as PlaybookReturnObject | null;
+    if (retObj) ms.lastSegRetObj = retObj;
+    const retStatus = typeof retObj?.status === 'string' ? retObj.status : null;
+    const reason = retObj?.reason ?? errDetails?.reason;
+    const isResumableReflexPause = classifyReceipt(
+      toClassifiableReceipt({
+        ...(retObj ?? {}),
+        effects: mergeEffects(segRes.effects, asString(retObj?.effects)),
+        reason,
+      })
+    ).isReflexPause;
+
+    const needsRecoverySignal =
+      segRes.state === J.ERROR ||
+      isResumableReflexPause ||
+      retStatus === 'escalate' ||
+      retStatus === 'checkpoint' ||
+      retStatus === 'blocked' ||
+      retStatus === 'failed' ||
+      retStatus === 'partial' ||
+      retStatus === 'need_sustain' ||
+      retStatus === 'make_room' ||
+      retStatus === 'need_room' ||
+      retStatus === 'need_tool';
+
+    const isCleanPrimary = !segment.isRecovery && segRes.state === J.OK && !segRes.error && !needsRecoverySignal && retObj?.continue !== true;
+    if (stockComplete() && (isResumableReflexPause || (segRes.state === J.OK && !segRes.error))) {
+      return { done: true, result: this._completeMissionStock(ms, segment.isRecovery ? undefined : retObj ?? undefined) };
+    }
+    const hasObjectiveEvidence =
+      !ms.stockGoal &&
+      (!ms.invocation.playbook ||
+        hasObjectiveCompletionEvidence({
+          retObj,
+          segRes,
+          checkpoint: ms.checkpoint,
+          objectivePlaybook: ms.invocation.playbook,
+          objectiveParams: ms.invocation.params,
+        }));
+    const isConfirmedComplete = isCleanPrimary && segRes.effects === FX.CONFIRMED && (!ms.invocation.playbook || hasObjectiveEvidence);
+    const isPartialComplete = isCleanPrimary && segRes.effects === FX.PARTIAL && retStatus === 'ok' && hasObjectiveEvidence;
+    if (isConfirmedComplete || isPartialComplete) {
+      return { done: true, result: this._handleCleanPrimaryCompletion(ms, segRes, ret, retObj, segDispatchUnknown) };
+    }
+    if (isCleanPrimary && segRes.effects === FX.CONFIRMED && !hasObjectiveEvidence) {
+      return {
+        done: true,
+        result: this._escalateMissionResult(ms, {
+          reason: asString(retObj?.reason) ?? 'incomplete_objective',
+          decision: retObj?.decision,
+        }),
+      };
+    }
+
+    const snaps = this._safeSnapshots();
+    const policy = this.getPolicy?.() ?? {};
+
+    if (segment.isRecovery) {
+      return this._handleRecoverySegmentOutcome(ms, segment, segRes, retObj, isResumableReflexPause, snaps, policy);
+    }
+
+    if (isResumableReflexPause) {
+      if (ms.needsPreflight && this._tryScheduleMissionRecovery(ms).scheduled) return { done: false };
+      ms.nextSegment = this._buildPrimaryMissionSegment(ms);
+      return { done: false };
+    }
+
+    return this._handlePrimaryRecoveryAndBackoff(
+      ms,
+      segment,
+      segRes,
+      retObj,
+      retStatus,
+      segStats,
+      segHostVerified,
+      postSnap,
+      postWorldRev,
+      snaps,
+      policy,
+    );
+  }
+
+  async _runMissionLoop(
+    ms: MissionState,
+    activeEntry: ActiveMissionEntry,
+    missionTimer: ReturnType<typeof setTimeout>,
+    timeoutResolvers: PromiseWithResolvers<void>,
+  ): Promise<SegmentResult> {
+    const stockComplete = () => Boolean(ms.stockGoal && ms.primaryCheckpoint.remaining === 0);
+    const waitWhilePaused = async () => {
+      for (let pause: Promise<unknown> | null | undefined; !ms.stopping && !ms.softYielded && !ms.timedOut && (pause = ms.waitForResume?.()); ) {
+        await Promise.race([pause, ms.timeoutPromise]);
+      }
+    };
+    try {
+      const admissionGate = this._checkMissionBoundaryGates(ms, () => {
+        ms.checkAdmission?.();
+        this._refreshMissionStock(ms);
+      });
+      if (admissionGate.halt) return admissionGate.result;
+      if (stockComplete()) return this._completeMissionStock(ms, { reason: 'already_satisfied' });
+
+      ms.nextSegment = this._buildPrimaryMissionSegment(ms);
+      if (ms.needsPreflight) {
+        const preflight = this._tryScheduleMissionRecovery(ms);
+        if (preflight.action === 'escalate') {
+          return this._escalateMissionResult(ms, { reason: preflight.reason });
+        }
+      }
+
+      while (ms.checkpoint.attempts < this.maxSegments) {
+        if (ms.checkpoint.attempts > 0) {
+          const handoff = this.getRunner()?.waitForHandoff?.();
+          if (handoff) await handoff;
+        }
+        await waitWhilePaused();
+        const gateBefore = this._checkMissionBoundaryGates(ms, () => {
+          ms.checkAdmission?.();
+          if (ms.checkpoint.attempts > 0 && ms.nextSegment && !ms.nextSegment.isRecovery && ms.stockGoal) {
+            this._refreshMissionStock(ms);
+            ms.nextSegment = this._buildPrimaryMissionSegment(ms);
+          }
+        });
+        if (gateBefore.halt) return gateBefore.result;
+        if (stockComplete()) return this._completeMissionStock(ms);
+
+        const segment = ms.nextSegment ?? this._buildPrimaryMissionSegment(ms);
+        const preSnap = this._safeSnapshots().snapshot;
+        const observer = this._createSegmentDispatchObserver(ms, segment, preSnap);
+        const segRes = await this._runMissionSegment(ms, segment, { onDispatchOutcome: observer.onDispatchOutcome });
+        await waitWhilePaused();
+
+        const postSnap = this._safeSnapshots().snapshot;
+        const postWorldRev = safeWorldRev(this.getBody?.(), postSnap);
+        const segHostVerified = this._measureHostSegmentProgress(ms, preSnap, postSnap, segRes, observer.state);
+        let scopeError: unknown;
+        if (!ms.stopping && !ms.softYielded) {
+          try {
+            ms.checkAdmission?.();
+            if (ms.stockGoal && !observer.state.unknown && !ms.objectiveState?.unresolvedDispatch && !classifyReceipt(toClassifiableReceipt(segRes)).isUnknown) {
+              this._refreshMissionStock(ms);
+            }
+          } catch (err) {
+            scopeError = err;
+          }
+        }
+        const segStats = this._mergeMissionSegmentOutput(ms, segment, segRes, { hostVerifiedProgress: segHostVerified, postSnap });
+        const outcome = this._evaluateSegmentOutcome(ms, segment, segRes, {
+          scopeError,
+          segStats,
+          segHostVerified,
+          segDispatchUnknown: observer.state.unknown,
+          postSnap,
+          postWorldRev,
+          stockComplete,
+        });
+        if (outcome.done) return outcome.result;
+      }
+
+      return this._escalateMissionResult(ms, { reason: 'max_segments_reached' });
+    } finally {
+      clearTimeout(missionTimer);
+      timeoutResolvers.resolve();
+      if (this._activeMission === activeEntry) this._activeMission = null;
+    }
+  }
+
+  _buildMissionHandle(
+    ms: MissionState,
+    done: Promise<SegmentResult>,
+    missionTimer: ReturnType<typeof setTimeout>,
+    wakePauseWaiters: () => void,
+  ): MissionHandle {
     return {
-      get pid() { return ms.currentHandle?.pid ?? null; },
+      get pid() {
+        return ms.currentHandle?.pid ?? null;
+      },
       done,
-      softYield: (opts: Record<string, any> = {}) => {
+      softYield: (opts: UnknownRecord = {}) => {
         if (!ms.stopping && !ms.softYielded) {
           ms.softYielded = true;
           clearTimeout(missionTimer);
+          wakePauseWaiters();
           for (const listener of [...ms.softYieldListeners]) listener(opts);
         }
         return done;
@@ -1641,12 +2244,22 @@ export class MissionSupervisor {
         if (!ms.stopping) {
           ms.stopping = true;
           clearTimeout(missionTimer);
+          wakePauseWaiters();
           for (const listener of [...ms.stopListeners]) listener();
           ms.currentHandle?.stop?.();
         }
         return done;
       },
     };
+  }
+
+  start(
+    invocation: MissionInvocation | UnknownRecord,
+    opts: MissionStartOptions | UnknownRecord = {},
+  ): MissionHandle {
+    const { ms, activeEntry, missionTimer, timeoutResolvers } = this._initMissionState(invocation, opts);
+    const done = this._runMissionLoop(ms, activeEntry, missionTimer, timeoutResolvers);
+    return this._buildMissionHandle(ms, done, missionTimer, () => timeoutResolvers.resolve());
   }
 }
 

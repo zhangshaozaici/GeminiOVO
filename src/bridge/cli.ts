@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
-import { mkdir, open } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { mkdir, open, readFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_LOG_PATH,
@@ -13,6 +13,30 @@ import { DaemonClient } from './daemon-client.js';
 import { StdioMcpBridge, lineTransport } from './stdio-mcp-bridge.js';
 
 const DEFAULT_DAEMON_ENTRY = resolve(dirname(fileURLToPath(import.meta.url)), '../daemon/cli.js');
+export type AutoStartResult = false | { pid: number | null; existing?: boolean };
+
+function isPidAlive(pid: unknown): boolean {
+  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: unknown) {
+    return (err as NodeJS.ErrnoException | null | undefined)?.code === 'EPERM';
+  }
+}
+
+async function readLiveLockPid(lockPath: string | null): Promise<number | null> {
+  if (!lockPath) return null;
+  try {
+    const parsed = JSON.parse(await readFile(lockPath, 'utf8')) as { pid?: unknown } | null;
+    if (parsed && typeof parsed === 'object' && isPidAlive(parsed.pid)) {
+      return parsed.pid as number;
+    }
+  } catch {
+    /* missing or unreadable lockfile */
+  }
+  return null;
+}
 
 export function createAutoStarter({
   daemonEntry = DEFAULT_DAEMON_ENTRY,
@@ -20,14 +44,33 @@ export function createAutoStarter({
   host = process.env.GEMINI_OVO_DAEMON_HOST ?? LIMITS.DEFAULT_DAEMON_HOST,
   port = Number(process.env.GEMINI_OVO_DAEMON_PORT ?? LIMITS.DEFAULT_DAEMON_PORT),
   logPath = process.env.GEMINI_OVO_LOG_PATH ?? DEFAULT_LOG_PATH,
+  lockPath,
   env = process.env,
   spawnImpl = spawn,
+}: {
+  daemonEntry?: string;
+  secretPath?: string;
+  host?: string;
+  port?: number;
+  logPath?: string;
+  lockPath?: string | null;
+  env?: NodeJS.ProcessEnv;
+  spawnImpl?: typeof spawn;
 } = {}) {
-  let pending: Promise<any> | null = null;
+  let pending: Promise<AutoStartResult> | null = null;
+  const resolvedLockPath =
+    lockPath !== undefined
+      ? lockPath
+      : env.GEMINI_OVO_LOCK_PATH?.trim() ||
+        (Number.isSafeInteger(port) && port > 0 ? join(dirname(secretPath), `daemon-${port}.lock`) : null);
   return () => {
     if (env.GEMINI_OVO_NO_AUTOSTART === '1') return Promise.resolve(false);
     if (pending) return pending;
     pending = (async () => {
+      const livePid = await readLiveLockPid(resolvedLockPath);
+      if (livePid !== null) {
+        return { pid: livePid, existing: true };
+      }
       await mkdir(dirname(logPath), { recursive: true, mode: 0o700 });
       try {
         await rotateLogIfNeeded(logPath, { maxBytes: 2 * 1024 * 1024, keepBackups: 2 });
@@ -53,7 +96,7 @@ export function createAutoStarter({
             child.on?.('error', () => {});
             resolve();
           };
-          const onError = (err: any) => {
+          const onError = (err: Error) => {
             child.off?.('spawn', onSpawn);
             reject(err);
           };

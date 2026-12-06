@@ -3,39 +3,37 @@
  * Zero external or workspace module dependencies so runner preloads can inline/serialize it directly.
  */
 
-function stripNamespace(name: any) {
+function stripNamespace(name: unknown): string {
   return typeof name === 'string' ? name.trim().replace(/^minecraft:/, '') : '';
 }
 
-function deepFreezeObj(obj: any) {
+function deepFreezeObj<T>(obj: T): T {
   if (obj && typeof obj === 'object' && !Object.isFrozen(obj)) {
     Object.freeze(obj);
-    for (const val of Object.values(obj)) deepFreezeObj(val);
+    for (const val of Object.values(obj as Record<string, unknown>)) deepFreezeObj(val);
   }
   return obj;
 }
 
-function freezeSet(values: any) {
+function freezeSet<T = string>(values: Iterable<T>): ReadonlySet<T> {
   const readOnly = () => { throw new TypeError('Catalog set is read-only.'); };
   return Object.freeze(Object.defineProperties(new Set(values), {
     add: { value: readOnly }, delete: { value: readOnly }, clear: { value: readOnly },
   }));
 }
 
-const w = (s: any): string[] => s.trim().split(/\s+/);
-const pairs = (s: any): string[][] => w(s).map((p: any) => p.split(':'));
-const kv = (s: any): Record<string, string> => Object.fromEntries(pairs(s));
+const w = (s: string): string[] => s.trim().split(/\s+/);
+const pairs = (s: string): string[][] => w(s).map((p) => p.split(':'));
 const hasOwn = Object.hasOwn;
 
-const DYE_COLORS = w('white orange magenta light_blue yellow lime pink gray light_gray cyan purple blue brown green red black');
-const WOOD_LOGS = w('oak_log spruce_log birch_log jungle_log acacia_log dark_oak_log mangrove_log cherry_log crimson_stem warped_stem bamboo_block');
-const ORE_SPECS: Array<[string, string, string, string, boolean, number]> = pairs('iron:raw_iron:1:2 gold:raw_gold:1:3 copper:raw_copper:1:2 coal:coal:0:1 diamond:diamond:0:3 emerald:emerald:0:3 lapis:lapis_lazuli:1:2 redstone:redstone:0:3')
+const BED_COLORS = w('white orange magenta light_blue yellow lime pink gray light_gray cyan purple blue brown green red black');
+const ORE_TIER_SPECS: Array<[string, string, string, string, boolean, number]> = pairs('iron:raw_iron:1:2 gold:raw_gold:1:3 copper:raw_copper:1:2 coal:coal:0:1 diamond:diamond:0:3 emerald:emerald:0:3 lapis:lapis_lazuli:1:2 redstone:redstone:0:3')
   .map(([f, d, r, t]) => [f, d, `${f}_ore`, `deepslate_${f}_ore`, r === '1', Number(t)]);
 
 /**
  * All 16 vanilla Minecraft 1.20.1 bed block registry names.
  */
-export const ALL_BED_BLOCKS = Object.freeze(DYE_COLORS.map((c: any) => `${c}_bed`));
+export const ALL_BED_BLOCKS: readonly string[] = Object.freeze(BED_COLORS.map((c) => `${c}_bed`));
 
 /**
  * Harvest tiers matching MC 1.20.1 pickaxe harvestability.
@@ -53,21 +51,21 @@ export const TIER_TO_PICKAXE: Readonly<Record<number, string>> = Object.freeze({
  * Minimum pickaxe tier required to harvest block drops in MC 1.20.1.
  */
 export const BLOCK_REQUIRED_TIER: Readonly<Record<string, number>> = Object.freeze(Object.fromEntries([
-  ...ORE_SPECS.flatMap(([, , o, de, , t]) => [[o, t], [de, t]]),
+  ...ORE_TIER_SPECS.flatMap(([, , o, de, , t]) => [[o, t], [de, t]]),
   ...([
     [1, w('stone cobblestone mossy_cobblestone deepslate cobbled_deepslate nether_quartz_ore nether_gold_ore netherrack basalt polished_basalt smooth_basalt blackstone polished_blackstone gilded_blackstone end_stone sandstone red_sandstone stone_bricks deepslate_bricks deepslate_tiles andesite diorite granite tuff calcite dripstone_block coal_block quartz_block redstone_block furnace blast_furnace smoker stonecutter anvil chipped_anvil damaged_anvil enchanting_table ender_chest')],
     [2, w('iron_block raw_iron_block copper_block raw_copper_block cut_copper exposed_copper weathered_copper oxidized_copper waxed_copper_block lightning_rod lapis_block')],
     [3, w('gold_block raw_gold_block diamond_block emerald_block')],
     [4, w('obsidian crying_obsidian ancient_debris netherite_block respawn_anchor')],
-  ] as Array<[number, string[]]>).flatMap(([tier, blocks]) => blocks.map((b: any) => [b, tier])),
+  ] as Array<[number, string[]]>).flatMap(([tier, blocks]) => blocks.map((b) => [b, tier])),
 ]));
 
-export function pickaxeTier(name: any) {
+export function pickaxeTier(name: unknown): number {
   const clean = stripNamespace(name);
   return hasOwn(PICKAXE_TIERS, clean) ? PICKAXE_TIERS[clean] : 0;
 }
 
-export function requiredPickaxeTier(blockName: any) {
+export function requiredPickaxeTier(blockName: unknown): number {
   const clean = stripNamespace(blockName);
   if (clean === '#ores') return 1;
   return hasOwn(BLOCK_REQUIRED_TIER, clean) ? BLOCK_REQUIRED_TIER[clean] : 0;
@@ -78,7 +76,7 @@ const ARMOR_RANKS = { leather: 1, golden: 2, chainmail: 3, iron: 4, diamond: 5, 
 /**
  * Per-slot armor ranking for MC 1.20.1 armor pieces.
  */
-export const ARMOR_SLOT_RANK = deepFreezeObj(
+export const ARMOR_SLOT_RANK: Readonly<Record<string, Readonly<Record<string, number>>>> = deepFreezeObj(
   Object.fromEntries(
     pairs('head:helmet torso:chestplate legs:leggings feet:boots').map(([slot, suf]) => {
       const entries = Object.entries(ARMOR_RANKS).map(([mat, rank]) => [`${mat}_${suf}`, rank]);
@@ -88,16 +86,16 @@ export const ARMOR_SLOT_RANK = deepFreezeObj(
   )
 );
 
-export function armorSlotFor(name: any) {
+export function armorSlotFor(name: unknown): 'head' | 'torso' | 'legs' | 'feet' | null {
   const clean = stripNamespace(name);
   if (!clean) return null;
-  for (const slot of ['head', 'torso', 'legs', 'feet']) {
+  for (const slot of ['head', 'torso', 'legs', 'feet'] as const) {
     if (hasOwn(ARMOR_SLOT_RANK[slot], clean)) return slot;
   }
   return null;
 }
 
-export function armorRank(name: any) {
+export function armorRank(name: unknown): number {
   const clean = stripNamespace(name);
   const slot = armorSlotFor(clean);
   return slot ? ARMOR_SLOT_RANK[slot][clean] : 0;
@@ -112,27 +110,27 @@ export const WEAPON_RANK: Readonly<Record<string, number>> = Object.freeze({
   golden_axe: 7, wooden_sword: 6.4, golden_sword: 6.4, wooden_axe: 5.6,
 });
 
-export function weaponRank(name: any) {
+export function weaponRank(name: unknown): number {
   const clean = stripNamespace(name);
   return hasOwn(WEAPON_RANK, clean) ? WEAPON_RANK[clean] : 0;
 }
 
 const NON_STACKABLE_EXACT = new Set([
   ...w('turtle_helmet elytra shield bow crossbow trident shears flint_and_steel fishing_rod carrot_on_a_stick warped_fungus_on_a_stick brush spyglass totem_of_undying potion splash_potion lingering_potion shulker_box enchanted_book writable_book mushroom_stew rabbit_stew beetroot_soup suspicious_stew cake saddle minecart goat_horn bundle knowledge_book debug_stick decorated_pot'),
-  ...w('water lava powder_snow milk cod salmon tropical_fish pufferfish axolotl tadpole').map((x: any) => `${x}_bucket`),
-  ...w('chest furnace tnt hopper command_block').map((x: any) => `${x}_minecart`),
+  ...w('water lava powder_snow milk cod salmon tropical_fish pufferfish axolotl tadpole').map((x) => `${x}_bucket`),
+  ...w('chest furnace tnt hopper command_block').map((x) => `${x}_minecart`),
 ]);
 const NON_STACKABLE_SUFFIX_RE = /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|bed|boat|chest_boat|raft|chest_raft|horse_armor|shulker_box|banner_pattern)$/;
 
-const STACK_16_EXACT = new Set(w('ender_pearl egg snowball bucket honey_bottle armor_stand writable_book written_book'));
+const STACK_16_EXACT = new Set(w('ender_pearl egg snowball bucket honey_bottle armor_stand written_book'));
 const STACK_16_SUFFIX_RE = /_(?:sign|hanging_sign|banner)$/;
 
-export function isNonStackableItem(name: any) {
+export function isNonStackableItem(name: unknown): boolean {
   const clean = stripNamespace(name);
   return Boolean(clean && (NON_STACKABLE_EXACT.has(clean) || NON_STACKABLE_SUFFIX_RE.test(clean) || clean.startsWith('music_disc_')));
 }
 
-export function maxStackSizeFor(name: any) {
+export function maxStackSizeFor(name: unknown): number {
   const clean = stripNamespace(name);
   if (!clean) return 64;
   if (isNonStackableItem(clean)) return 1;
@@ -190,7 +188,7 @@ export const SAFE_FOODS_RANKED = Object.freeze(w('cooked_beef cooked_porkchop co
  */
 export const KNOWN_SAFE_FOODS = freezeSet(SAFE_FOODS_RANKED);
 
-export function isSafeFood(name: any) {
+export function isSafeFood(name: unknown): boolean {
   const clean = stripNamespace(name);
   return Boolean(clean && KNOWN_SAFE_FOODS.has(clean));
 }
@@ -198,8 +196,8 @@ export function isSafeFood(name: any) {
 /**
  * Exact item sets per mineral resource category (never includes tools/armor/gear).
  */
-export const MINERAL_CATEGORY_ITEMS = deepFreezeObj(
-  Object.fromEntries(ORE_SPECS.map(([f, d, o, de, r]) => [
+export const MINERAL_CATEGORY_ITEMS: Readonly<Record<string, readonly string[]>> = deepFreezeObj(
+  Object.fromEntries(ORE_TIER_SPECS.map(([f, d, o, de, r]) => [
     f,
     f === 'gold' ? [d, 'gold_ingot', 'gold_nugget', o, de, 'nether_gold_ore', 'gold_block', 'raw_gold_block']
       : r && f !== 'lapis' ? [d, `${f}_ingot`, ...(f === 'iron' ? ['iron_nugget'] : []), o, de, `${f}_block`, `raw_${f}_block`]
@@ -207,15 +205,31 @@ export const MINERAL_CATEGORY_ITEMS = deepFreezeObj(
   ]))
 );
 
+const PROTECTED_GEAR_SUFFIX_RE = /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|shulker_box|bed|smithing_template|horse_armor)$/;
+
+/**
+ * Single-source set of high-value tools, gear, workstations, and rare items
+ * protected from automatic inventory discarding in MC 1.20.1.
+ */
+export const PROTECTED_GEAR_ITEMS: ReadonlySet<string> = freezeSet(w(
+  'shield bow crossbow trident shears flint_and_steel fishing_rod turtle_helmet elytra totem_of_undying spyglass compass recovery_compass clock shulker_box enchanted_book diamond diamond_block emerald emerald_block netherite_ingot netherite_scrap netherite_block ancient_debris ender_pearl ender_eye blaze_rod blaze_powder nether_star beacon dragon_egg ender_chest enchanting_table anvil crafting_table furnace blast_furnace smoker golden_apple enchanted_golden_apple saddle name_tag heart_of_the_sea nautilus_shell echo_shard'
+));
+
+export function isProtectedGearItem(name: unknown): boolean {
+  const clean = stripNamespace(name);
+  return Boolean(clean && (PROTECTED_GEAR_ITEMS.has(clean) || PROTECTED_GEAR_SUFFIX_RE.test(clean)));
+}
+
 const HIGH_VALUE_EXACT = new Set([
   ...SAFE_FOODS_RANKED,
   ...Object.values(MINERAL_CATEGORY_ITEMS).flat(),
-  ...w('turtle_helmet elytra shield bow crossbow trident shears flint_and_steel fishing_rod totem_of_undying enchanted_book spyglass saddle bucket ender_pearl ender_eye blaze_rod nether_star beacon heart_of_the_sea nautilus_shell shulker_box torch soul_torch arrow spectral_arrow tipped_arrow charcoal quartz quartz_block amethyst_shard ancient_debris netherite_scrap netherite_ingot netherite_block obsidian crying_obsidian flint bamboo_block stripped_bamboo_block crafting_table furnace blast_furnace smoker chest trapped_chest ender_chest barrel anvil chipped_anvil damaged_anvil enchanting_table smithing_table stonecutter grindstone loom cartography_table brewing_stand composter lectern cauldron hopper beef chicken cod mutton porkchop rabbit salmon'),
+  ...PROTECTED_GEAR_ITEMS,
+  ...w('bucket torch soul_torch arrow spectral_arrow tipped_arrow charcoal quartz quartz_block amethyst_shard obsidian crying_obsidian flint bamboo_block stripped_bamboo_block chest trapped_chest barrel chipped_anvil damaged_anvil smithing_table stonecutter grindstone loom cartography_table brewing_stand composter lectern cauldron hopper beef chicken cod mutton porkchop rabbit salmon'),
 ]);
 
-const HIGH_VALUE_SUFFIX_RE = /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|horse_armor|shulker_box|bed|ore|ingot|log|stem|planks|bucket)$/;
+const HIGH_VALUE_SUFFIX_RE = /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|horse_armor|shulker_box|smithing_template|bed|ore|ingot|log|stem|planks|bucket)$/;
 
-export function isHighValueDrop(name: any) {
+export function isHighValueDrop(name: unknown): boolean {
   const clean = stripNamespace(name);
   return Boolean(clean && (HIGH_VALUE_EXACT.has(clean) || HIGH_VALUE_SUFFIX_RE.test(clean)));
 }
@@ -226,13 +240,13 @@ export function isHighValueDrop(name: any) {
 export const FUEL_ITEMS_PER_UNIT: Readonly<Record<string, number>> = Object.freeze({
   lava_bucket: 100, coal_block: 80, dried_kelp_block: 20, blaze_rod: 12,
   coal: 8, charcoal: 8, stick: 0.5, scaffolding: 0.25, bamboo: 0.25, bowl: 0.5,
-  ...Object.fromEntries(w('crafting_table chest trapped_chest barrel lectern bookshelf chiseled_bookshelf jukebox note_block loom composter cartography_table fletching_table smithing_table daylight_detector ladder bow crossbow fishing_rod bamboo_block stripped_bamboo_block').map((x: any) => [x, 1.5])),
+  ...Object.fromEntries(w('crafting_table chest trapped_chest barrel lectern bookshelf chiseled_bookshelf jukebox note_block loom composter cartography_table fletching_table smithing_table daylight_detector ladder bow crossbow fishing_rod bamboo_block stripped_bamboo_block').map((x) => [x, 1.5])),
 });
 
 const WOOD_FUEL_1_5_RE = /^(?:wooden_|.*_(?:planks|log|wood|hyphae|boat|chest_boat|raft|chest_raft|fence|fence_gate|stairs|door|trapdoor|pressure_plate|sign|hanging_sign)$)/;
 const WOOD_FUEL_0_5_RE = /_(?:sapling|button)$/;
 
-export function fuelUnitsFor(name: any) {
+export function fuelUnitsFor(name: unknown): number {
   const clean = stripNamespace(name);
   if (!clean) return 0;
   if (hasOwn(FUEL_ITEMS_PER_UNIT, clean)) return FUEL_ITEMS_PER_UNIT[clean];
@@ -244,18 +258,18 @@ export function fuelUnitsFor(name: any) {
   return 0;
 }
 
-export function isFuelItem(name: any) {
+export function isFuelItem(name: unknown): boolean {
   return fuelUnitsFor(name) > 0;
 }
 
 const ORE_HARVEST_ITEMS = new Set(w('raw_iron raw_gold gold_nugget raw_copper diamond coal redstone lapis_lazuli emerald quartz ancient_debris netherite_scrap'));
 
-export function isLogItemName(name: any) {
+export function isLogItemName(name: unknown): boolean {
   const clean = stripNamespace(name);
   return Boolean(clean && (clean.endsWith('_log') || clean.endsWith('_stem') || clean === 'bamboo_block' || clean === 'stripped_bamboo_block'));
 }
 
-export function isWildTreeLogName(name: any) {
+export function isWildTreeLogName(name: unknown): boolean {
   const clean = stripNamespace(name);
   if (!clean || clean.startsWith('stripped_')) return false;
   return clean.endsWith('_log') || clean.endsWith('_stem') || clean === 'bamboo_block';
@@ -274,24 +288,24 @@ export const FORTUNE_BENEFIT_BLOCKS: ReadonlySet<string> = Object.freeze(new Set
   'diamond_ore deepslate_diamond_ore emerald_ore deepslate_emerald_ore coal_ore deepslate_coal_ore iron_ore deepslate_iron_ore gold_ore deepslate_gold_ore copper_ore deepslate_copper_ore lapis_ore deepslate_lapis_ore redstone_ore deepslate_redstone_ore nether_quartz_ore nether_gold_ore amethyst_cluster glowstone'
 )));
 
-export function requiresSilkTouchToPreserve(name: any) {
+export function requiresSilkTouchToPreserve(name: unknown): boolean {
   const clean = stripNamespace(name);
   if (!clean) return false;
   return SILK_TOUCH_REQUIRED_BLOCKS.has(clean) || clean.endsWith('_stained_glass') || clean.endsWith('_stained_glass_pane');
 }
 
-export function prefersSilkTouch(name: any) {
+export function prefersSilkTouch(name: unknown): boolean {
   const clean = stripNamespace(name);
   if (!clean) return false;
   return SILK_TOUCH_PREFERRED_BLOCKS.has(clean) || clean.endsWith('_stained_glass') || clean.endsWith('_stained_glass_pane');
 }
 
-export function benefitsFromFortune(name: any) {
+export function benefitsFromFortune(name: unknown): boolean {
   const clean = stripNamespace(name);
   return Boolean(clean && FORTUNE_BENEFIT_BLOCKS.has(clean));
 }
 
-export function isOreItemName(name: any) {
+export function isOreItemName(name: unknown): boolean {
   const clean = stripNamespace(name);
   return Boolean(clean && (ORE_HARVEST_ITEMS.has(clean) || clean.endsWith('_ore')));
 }

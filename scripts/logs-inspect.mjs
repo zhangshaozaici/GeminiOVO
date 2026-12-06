@@ -7,6 +7,8 @@
  *   -f, --follow              Stream new matching lines as they arrive (handles rotation)
  *   --errors                  Only warn/error/failed/unknown/timeout events
  *   --job <job_id>            Filter by job_id (exact or prefix match)
+ *   --request <request_id>    Filter by request_id (exact or prefix match)
+ *   --plan <plan_id>          Filter by plan_id (exact or prefix match)
  *   --since <10m|1h|30s|2d>   Only events within the given lookback window
  *   --file <path>             Trace NDJSON path (default: GEMINI_OVO_TRACE_PATH or ~/.gemini-ovo/trace.ndjson)
  *   --metrics <path>          Metrics JSON path for --export-incident
@@ -41,6 +43,8 @@ export function parseLogsArgs(argv) {
     follow: false,
     errors: false,
     job: null,
+    request: null,
+    plan: null,
     sinceMs: null,
     exportIncident: null,
     includeRotated: true,
@@ -62,6 +66,10 @@ export function parseLogsArgs(argv) {
       }
     } else if (arg === '--job' && argv[i + 1]) {
       opts.job = argv[++i];
+    } else if (arg === '--request' && argv[i + 1]) {
+      opts.request = argv[++i];
+    } else if (arg === '--plan' && argv[i + 1]) {
+      opts.plan = argv[++i];
     } else if (arg === '--since' && argv[i + 1]) {
       opts.sinceMs = parseDurationMs(argv[++i]);
     } else if (arg === '--file' && argv[i + 1]) {
@@ -106,9 +114,11 @@ export function isErrorLikeEvent(ev) {
   return false;
 }
 
-export function filterTraceEvents(events, { errors = false, job = null, sinceMs = null, nowMs = Date.now() } = {}) {
+export function filterTraceEvents(events, { errors = false, job = null, request = null, plan = null, sinceMs = null, nowMs = Date.now() } = {}) {
   const cutoff = sinceMs != null ? nowMs - sinceMs : null;
   const jobNeedle = typeof job === 'string' && job.trim() ? job.trim().toLowerCase() : null;
+  const reqNeedle = typeof request === 'string' && request.trim() ? request.trim().toLowerCase() : null;
+  const planNeedle = typeof plan === 'string' && plan.trim() ? plan.trim().toLowerCase() : null;
   return events.filter((ev) => {
     if (cutoff !== null) {
       const ts = Date.parse(ev.ts ?? '');
@@ -117,6 +127,14 @@ export function filterTraceEvents(events, { errors = false, job = null, sinceMs 
     if (jobNeedle !== null) {
       const id = typeof ev.job_id === 'string' ? ev.job_id.toLowerCase() : '';
       if (!id || (!id.startsWith(jobNeedle) && id !== jobNeedle)) return false;
+    }
+    if (reqNeedle !== null) {
+      const id = typeof ev.request_id === 'string' ? ev.request_id.toLowerCase() : '';
+      if (!id || (!id.startsWith(reqNeedle) && id !== reqNeedle)) return false;
+    }
+    if (planNeedle !== null) {
+      const id = typeof ev.plan_id === 'string' ? ev.plan_id.toLowerCase() : '';
+      if (!id || (!id.startsWith(planNeedle) && id !== planNeedle)) return false;
     }
     if (errors && !isErrorLikeEvent(ev)) return false;
     return true;
@@ -193,10 +211,10 @@ function redactSnapshot(value) {
   return value;
 }
 
-export function exportIncidentBundle({ traceFile, metricsFile, outPath, tail = 100, sinceMs = null, job = null, nowMs = Date.now(), includeRotated = true }) {
+export function exportIncidentBundle({ traceFile, metricsFile, outPath, tail = 100, sinceMs = null, job = null, request = null, plan = null, nowMs = Date.now(), includeRotated = true }) {
   const rawTrace = readTraceWithRotated(traceFile, { includeRotated });
   const allEvents = parseTraceLines(rawTrace);
-  const scoped = filterTraceEvents(allEvents, { job, sinceMs, nowMs });
+  const scoped = filterTraceEvents(allEvents, { job, request, plan, sinceMs, nowMs });
   const incidents = scoped.filter(isErrorLikeEvent).slice(-tail);
   const recentTimeline = scoped.slice(-tail);
 
@@ -255,7 +273,7 @@ function followFile(opts) {
     const lines = combined.split(/\r?\n/);
     carry = lines.pop() ?? '';
     const events = parseTraceLines(lines.join('\n'));
-    const matched = filterTraceEvents(events, { errors: opts.errors, job: opts.job, sinceMs: opts.sinceMs });
+    const matched = filterTraceEvents(events, { errors: opts.errors, job: opts.job, request: opts.request, plan: opts.plan, sinceMs: opts.sinceMs });
     for (const ev of matched) console.log(formatTraceLine(ev));
   };
   watchFile(opts.file, { interval: 250 }, onChange);
@@ -270,7 +288,7 @@ function followFile(opts) {
 function main() {
   const opts = parseLogsArgs(process.argv.slice(2));
   if (opts.help) {
-    console.log('Usage: npm run logs -- [--tail [N]] [-f|--follow] [--errors] [--job <id>] [--since <10m|1h>] [--file <path>] [--export-incident <out.json>]');
+    console.log('Usage: npm run logs -- [--tail [N]] [-f|--follow] [--errors] [--job <id>] [--request <id>] [--plan <id>] [--since <10m|1h>] [--file <path>] [--export-incident <out.json>]');
     return;
   }
   if (opts.exportIncident) {
@@ -281,6 +299,8 @@ function main() {
       tail: opts.tail,
       sinceMs: opts.sinceMs,
       job: opts.job,
+      request: opts.request,
+      plan: opts.plan,
       includeRotated: opts.includeRotated,
     });
     console.log(`[logs] Exported incident bundle to ${opts.exportIncident} (${bundle.incidentCount} incidents, ${bundle.recentTimeline.length} timeline events).`);
@@ -297,7 +317,7 @@ function main() {
     return;
   }
   const all = parseTraceLines(rawTrace);
-  const filtered = filterTraceEvents(all, { errors: opts.errors, job: opts.job, sinceMs: opts.sinceMs });
+  const filtered = filterTraceEvents(all, { errors: opts.errors, job: opts.job, request: opts.request, plan: opts.plan, sinceMs: opts.sinceMs });
   const shown = filtered.slice(-opts.tail);
   if (shown.length === 0 && !opts.follow) {
     console.log(`[logs] 0 matching events (scanned ${all.length} total from ${opts.file}).`);

@@ -37,7 +37,7 @@ import { digAndPlaceDriverMethods } from '../../dist/body/v5/dig-and-place-drive
 import { executeDrop } from '../../dist/body/v5/control-executor.js';
 import { executeWindow, inferCraftingResultSlot } from '../../dist/body/v5/window-executor.js';
 import { MineflayerAdapter } from '../../dist/body/mineflayer-adapter.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { DaemonCore, MemoryStore } from '../../dist/daemon/index.js';
 import { ScriptRunner } from '../../dist/runner/index.js';
 

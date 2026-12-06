@@ -1,17 +1,165 @@
+import {
+  ENTITY_METADATA_1201,
+  ENTITY_META_FLAGS_1201,
+  getBeeAngerTime,
+  getWolfAngerTime,
+  isEntityMobAggressiveFlag,
+  isGhastCharging,
+  readEntityMetadataByKey,
+} from '../../contracts/index.js';
 import { assertLegalCombatTarget, isHostileEntity, isNonCombatEntity, isPlayerEntity } from '../../policy/entity-policy.js';
 import { computeArmorAndToughness, isRangedThreatEntity, readEntityStatusEffects, sampleHazardClouds, sampleHostileProjectiles } from '../world-query/threat-sample.js';
+import type {
+  AttackProfile,
+  CombatContact,
+  CombatEntityLike,
+  CombatImpact,
+  CombatItemLike,
+  CombatKit,
+  CombatSnapshot,
+  CombatTerrainLike,
+  CreeperFuseContact,
+  CreeperFuseSignal,
+  CreeperFuseState,
+  DamageWindowLike,
+  EntitiesByNameLike,
+  EntityAttributeLike,
+  EntityCollectionLike,
+  EquipmentEntryLike,
+  EquipmentMapLike,
+  FuseTrackerLike,
+  HazardCloudLike,
+  HostileDpsProfile,
+  HostileProjectileLike,
+  ImpactPressure,
+  MetadataLookupLike,
+  RecentAttackersLike,
+  ReflexThreatAssessment,
+  ShieldStateLike,
+  SurvivalMargin,
+  ThreatSampleLike,
+  ThreatScopeLike,
+  UnreachableCacheLike,
+  UnreachableEntry,
+  UnreachableQueryOpts,
+  UnreachableRecordOpts,
+  Vec3Like,
+  WeaponSampleLike,
+} from './types.js';
 
 export { assertLegalCombatTarget, isRangedThreatEntity, sampleHostileProjectiles };
 
+export interface EligibleCombatTargetOptions {
+  explicit?: boolean;
+  defense?: boolean;
+  entitiesByName?: EntitiesByNameLike;
+  recentAttackers?: RecentAttackersLike;
+}
+
+export interface CreeperImminentOptions {
+  data?: MetadataLookupLike;
+  entitiesByName?: EntitiesByNameLike;
+  creeperRange?: number;
+  creeperEarlyRange?: number;
+}
+
+export interface RankContactsOptions {
+  pos?: Vec3Like | null;
+  entitiesByName?: EntitiesByNameLike;
+  recentAttackers?: RecentAttackersLike;
+  canSee?: ((entity: CombatEntityLike, from: Vec3Like | null) => boolean) | null;
+  now?: number;
+  fuseTracker?: FuseTrackerLike;
+  hunted?: ReadonlySet<number | string> | null;
+}
+
+export interface CombatSnapshotInput {
+  snapshot?: CombatSnapshot | null;
+  threatSample?: ThreatSampleLike | null;
+  hp?: number | null;
+  health?: number | null;
+  absorption?: number | null;
+  food?: number | null;
+  pos?: Vec3Like | null;
+  velocity?: Vec3Like | null;
+  weapon?: CombatItemLike | WeaponSampleLike | null;
+  hunted?: ReadonlySet<number | string> | null;
+  equipment?: EquipmentMapLike | Record<string, unknown> | null;
+  attributes?: Record<string, unknown> | null;
+  armor?: number | null;
+  toughness?: number | null;
+  offhandItem?: EquipmentEntryLike;
+  shield?: ShieldStateLike | null;
+  shieldEquipped?: boolean;
+  shieldRaised?: boolean;
+  hasShield?: boolean;
+  usingShield?: boolean;
+  blocking?: boolean;
+  damageWindow?: DamageWindowLike | null;
+  rawThreats?: EntityCollectionLike;
+  threats?: EntityCollectionLike;
+  entities?: EntityCollectionLike;
+  liveEntities?: EntityCollectionLike;
+  selfId?: number | string | null;
+  now?: number | null;
+  sampleAt?: number | null;
+  recentAttackers?: RecentAttackersLike;
+  entitiesByName?: EntitiesByNameLike;
+  canSee?: ((entity: CombatEntityLike, from: Vec3Like | null) => boolean) | null;
+  terrain?: CombatTerrainLike | null;
+  attackReach?: number | null;
+  lowHpThreshold?: number | null;
+  localSectionRev?: number | null;
+  sectionRev?: number | null;
+  terrainRev?: number | null;
+  scope?: ThreatScopeLike | null;
+  epoch?: number | null;
+  fuseTracker?: FuseTrackerLike | null;
+  projectiles?: readonly HostileProjectileLike[] | null;
+  clouds?: readonly HazardCloudLike[] | null;
+  effects?: unknown;
+  isOnFire?: boolean;
+}
+
+export interface SurvivalMarginInput extends CombatSnapshotInput {
+  target?: CombatEntityLike | null;
+  kit?: CombatKit | null;
+  unreachableCache?: UnreachableCacheLike | null;
+  unreachableTargetKeys?: ReadonlySet<string> | readonly string[] | null;
+  approachBlocked?: boolean;
+  primaryUnreachable?: boolean;
+  hasRangedWeapon?: boolean;
+  reactionMs?: number;
+  revokeMs?: number;
+  losBreakBlocks?: number;
+  losBreakMs?: number;
+  coverTimeMs?: number;
+  approachOrLosBreakMs?: number;
+  actionPrepMs?: number;
+  retreatEtaMs?: number;
+  safetyMarginMs?: number;
+  takingHits?: boolean;
+  escapeAvailable?: boolean | null;
+}
+
+export interface ReflexThreatInput extends SurvivalMarginInput {
+  survivalMargin?: SurvivalMargin | null;
+  impacts?: readonly CombatImpact[] | null;
+  responseMs?: number;
+}
+
 /** Selection permission is separate from the risk score. Explicit engage can hunt a passive mob; defense cannot. */
-export function eligibleCombatTarget(entity: any, {explicit = false, defense = false, entitiesByName, recentAttackers}: Record<string, any> = {}) {
+export function eligibleCombatTarget(
+  entity: CombatEntityLike | null | undefined,
+  { explicit = false, defense = false, entitiesByName, recentAttackers }: EligibleCombatTargetOptions = {},
+): boolean {
   if (!entity || entity.isValid === false || isPlayerEntity(entity) || isNonCombatEntity(entity)) return false;
   if (typeof entity.name !== 'string' && typeof entity.type !== 'string') return false;
   if (explicit && !defense) return true;
   return isHostileEntity(entity, entitiesByName) || isAggressive(entity, entitiesByName) || isInAttackerList(entity, recentAttackers);
 }
 
-const HOSTILE_DPS_PROFILES: Record<string, any> = Object.freeze({
+const HOSTILE_DPS_PROFILES: Readonly<Record<string, HostileDpsProfile>> = Object.freeze({
   zombie: { rawHit: 4.5, rate: 1.0 },
   zombie_villager: { rawHit: 4.5, rate: 1.0 },
   husk: { rawHit: 4.5, rate: 1.0 },
@@ -22,7 +170,6 @@ const HOSTILE_DPS_PROFILES: Record<string, any> = Object.freeze({
   cave_spider: { rawHit: 3.0, rate: 1.0, bypassDps: 0.75 },
   skeleton: { rawHit: 4.0, rate: 0.5, ranged: true },
   stray: { rawHit: 4.0, rate: 0.5, ranged: true },
-  bogged: { rawHit: 4.0, rate: 0.5, ranged: true },
   pillager: { rawHit: 4.0, rate: 0.5, ranged: true },
   witch: { rawHit: 6.0, rate: 0.4, ranged: true, ignoresArmor: true },
   blaze: { rawHit: 5.0, rate: 0.6, ranged: true },
@@ -49,36 +196,45 @@ const HOSTILE_DPS_PROFILES: Record<string, any> = Object.freeze({
   magma_cube: { rawHit: 4.5, rate: 1.0 },
   phantom: { rawHit: 6.0, rate: 0.5 },
 });
-const DEFAULT_HOSTILE_PROFILE: Record<string, any> = Object.freeze({ rawHit: 4.5, rate: 1.0 });
+const DEFAULT_HOSTILE_PROFILE: Readonly<HostileDpsProfile> = Object.freeze({ rawHit: 4.5, rate: 1.0 });
 
-export function normalizeList(items: any) {
+export function normalizeList(items: EntityCollectionLike): CombatEntityLike[] {
   if (!items) return [];
-  if (Array.isArray(items)) return items;
-  if (items instanceof Map) return [...items.values()];
-  if (typeof items === 'object') return Object.values(items);
-  return [];
+  const raw: unknown[] = Array.isArray(items)
+    ? [...items]
+    : items instanceof Map
+      ? [...items.values()]
+      : typeof items === 'object'
+        ? Object.values(items)
+        : [];
+  return raw.filter((e): e is CombatEntityLike => Boolean(e && typeof e === 'object'));
 }
 
-export function entityPos(entity: any) {
+export function entityPos(entity: CombatEntityLike | null | undefined): Vec3Like | null {
   const p = entity?.pos ?? entity?.position ?? null;
   if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) return null;
   return p;
 }
 
-export function dist3d(a: any, b: any) {
+export function dist3d(a: Vec3Like | null | undefined, b: Vec3Like | null | undefined): number {
   if (!a || !b) return Infinity;
   return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 }
 
-export function isRecentAttacker(entity: any, recentAttackers: any, now = null) {
+export function isRecentAttacker(
+  entity: CombatEntityLike | null | undefined,
+  recentAttackers: RecentAttackersLike,
+  now: number | null = null,
+): boolean {
   if (!entity) return false;
-  if (Number.isFinite(entity.lastDamageAt) && (now == null || (now >= entity.lastDamageAt && now - entity.lastDamageAt <= 4000))) {
+  if (typeof entity.lastDamageAt === 'number' && Number.isFinite(entity.lastDamageAt) &&
+      (now == null || (now >= entity.lastDamageAt && now - entity.lastDamageAt <= 4000))) {
     return true;
   }
   return isInAttackerList(entity, recentAttackers);
 }
 
-function isInAttackerList(entity: any, recentAttackers: any) {
+function isInAttackerList(entity: CombatEntityLike, recentAttackers: RecentAttackersLike): boolean {
   if (!recentAttackers) return false;
   const id = entity.id ?? entity.uuid ?? null;
   if (recentAttackers instanceof Set) {
@@ -103,51 +259,71 @@ const CREEPER_FUSE_TICKS = 30;
 const LATE_FUSE_TICKS = 18;
 const FUSE_MEMORY_MS = 3000;
 
-function metadata(entity: any, data: any, name: any, index: any) {
-  const keys = Array.isArray(data) ? data : (data?.entitiesByName ?? data)?.[entity.name]?.metadataKeys;
-  const namedIndex = keys?.indexOf(name) ?? -1;
-  return entity.metadata?.[namedIndex < 0 ? index : namedIndex];
+function metadata(entity: CombatEntityLike, data: MetadataLookupLike, name: string, index: number): unknown {
+  return readEntityMetadataByKey(entity, name, index, data);
 }
 
-function isAggressive(entity: any, data: any) {
+function isAggressive(entity: CombatEntityLike, data?: MetadataLookupLike): boolean {
   return entity.aggressive === true ||
-    entity.ghastCharging === true ||
-    (entity.name === 'ghast' && metadata(entity, data, 'charging', 16) === true) ||
-    (entity.name === 'enderman' && metadata(entity, data, 'creepy', 17) === true) ||
-    (entity.name === 'wolf' && Number(entity.metadata?.[20] ?? 0) > 0) ||
-    (entity.name === 'bee' && Number(entity.metadata?.[18] ?? 0) > 0) ||
-    (['piglin', 'zombified_piglin'].includes(entity.name) && (metadata(entity, data, 'mob_flags', 15) & 4) !== 0);
+    isGhastCharging(entity, data) ||
+    (entity.name === 'enderman' && metadata(entity, data, 'creepy', ENTITY_METADATA_1201.enderman.creepy) === true) ||
+    getWolfAngerTime(entity) > 0 ||
+    getBeeAngerTime(entity) > 0 ||
+    ((entity.name === 'piglin' || entity.name === 'zombified_piglin') && isEntityMobAggressiveFlag(entity, data));
 }
 
-function creeperSignal(entity: any, data: any) {
-  if ((entity?.name ?? entity?.kind) !== 'creeper') return null;
-  const ignited = entity.ignited === true || entity.is_ignited === true || metadata(entity, data, 'is_ignited', 18) === true;
-  const powered = entity.powered === true || entity.is_powered === true || metadata(entity, data, 'is_powered', 17) === true;
-  const direction = entity.swell_dir ?? metadata(entity, data, 'swell_dir', 16) ?? entity.creeperState;
+function creeperSignal(entity: CombatEntityLike | null | undefined, data?: MetadataLookupLike): CreeperFuseSignal | null {
+  if (!entity || (entity.name ?? entity.kind) !== 'creeper') return null;
+  const ignited = entity.ignited === true || entity.is_ignited === true || metadata(entity, data, 'is_ignited', ENTITY_METADATA_1201.creeper.is_ignited) === true;
+  const powered = entity.powered === true || entity.is_powered === true || metadata(entity, data, 'is_powered', ENTITY_METADATA_1201.creeper.is_powered) === true;
+  const rawDir = entity.swell_dir ?? metadata(entity, data, 'swell_dir', ENTITY_METADATA_1201.creeper.swell_dir) ?? entity.creeperState;
+  const direction = typeof rawDir === 'number' ? rawDir : null;
   const swells = direction == null
     ? Boolean(entity.fusing ?? entity.fuseActive ?? entity.swelling ?? ((entity.fuseProgress ?? entity.fuse ?? 0) > 0))
     : direction > 0;
   return { active: ignited || swells, ignited, powered, radius: powered ? 12 : 6 };
 }
 
-export function isCreeperFusing(entity: any, data = null) {
+export function isCreeperFusing(entity: CombatEntityLike | null | undefined, data: MetadataLookupLike = null): boolean {
   return creeperSignal(entity, data)?.active === true;
 }
 
-export function isCreeperImminent(entity: any, distOrOrigin?: any, rangeOrOpts?: any) {
-  const signal = creeperSignal(entity, rangeOrOpts?.data ?? rangeOrOpts?.entitiesByName);
+function resolveOriginVec(
+  origin: Vec3Like | { position?: Vec3Like | null; feet?: Vec3Like | null } | null | undefined,
+): Vec3Like | null {
+  if (!origin) return null;
+  if ('x' in origin && typeof origin.x === 'number') return origin;
+  if ('position' in origin && origin.position) return origin.position;
+  if ('feet' in origin && origin.feet) return origin.feet;
+  return null;
+}
+
+export function isCreeperImminent(
+  entity: CombatEntityLike | null | undefined,
+  distOrOrigin?: number | Vec3Like | { position?: Vec3Like | null; feet?: Vec3Like | null } | null,
+  rangeOrOpts?: number | CreeperImminentOptions | null,
+): boolean {
+  const opts = typeof rangeOrOpts === 'object' && rangeOrOpts !== null ? rangeOrOpts : null;
+  const signal = creeperSignal(entity, opts?.data ?? opts?.entitiesByName);
   if (!signal?.active) return false;
-  const d = typeof distOrOrigin === 'number' ? distOrOrigin
-    : dist3d(entityPos(entity), distOrOrigin?.position ?? distOrOrigin?.feet ?? distOrOrigin);
-  const radius = firstFinite(rangeOrOpts?.creeperRange, rangeOrOpts?.creeperEarlyRange, rangeOrOpts, signal.radius)!;
+  const d = typeof distOrOrigin === 'number'
+    ? distOrOrigin
+    : dist3d(entityPos(entity), resolveOriginVec(distOrOrigin));
+  const radius = firstFinite(
+    opts?.creeperRange,
+    opts?.creeperEarlyRange,
+    typeof rangeOrOpts === 'number' ? rangeOrOpts : null,
+    signal.radius,
+  )!;
   return distOrOrigin == null || d <= radius;
 }
 
 /** Packet metadata gives direction, not fuse progress. Integrate observed swell/decay in server tick units. */
-export class CreeperFuseTracker {
-  #observations = new Map();
+export class CreeperFuseTracker implements FuseTrackerLike {
+  #observations = new Map<string | null, { active: boolean; ticks: number; at: number }>();
 
-  observe(entity: any, now: any, data: any) {
+  observe(entity: CombatEntityLike | null | undefined, now: number, data?: MetadataLookupLike): CreeperFuseState | null {
+    if (!entity) return null;
     const signal = creeperSignal(entity, data);
     if (!signal) return null;
     const key = targetKeyOf(entity);
@@ -164,14 +340,14 @@ export class CreeperFuseTracker {
     return { ...signal, ticks, remainingMs: signal.active ? (CREEPER_FUSE_TICKS - ticks) * COMBAT_TICK_MS : Infinity };
   }
 
-  prune(now: any) {
+  prune(now: number): void {
     for (const [key, { at }] of this.#observations) {
       if (now - at > FUSE_MEMORY_MS) this.#observations.delete(key);
     }
   }
 }
 
-export function rangedMaxRangeFor(name: any) {
+export function rangedMaxRangeFor(name: string | null | undefined): number {
   switch (name) {
     case 'ghast': return 96;
     case 'ender_dragon': return 64;
@@ -185,13 +361,19 @@ export function rangedMaxRangeFor(name: any) {
   }
 }
 
-export function hasRangedLineOfSight(entity: any, dist: any, canSee: any, pos: any) {
+export function hasRangedLineOfSight(
+  entity: CombatEntityLike | null | undefined,
+  dist: number,
+  canSee?: ((entity: CombatEntityLike, pos: Vec3Like | null) => boolean) | null,
+  pos: Vec3Like | null = null,
+): boolean {
+  if (!entity) return false;
   const isRanged = isRangedThreatEntity(entity);
   if (!isRanged) return false;
-  const maxR = Math.max(24, rangedMaxRangeFor(entity?.name));
+  const maxR = Math.max(24, rangedMaxRangeFor(entity.name));
   if (dist > maxR) return false;
   // Warden sonic boom penetrates solid blocks within 20 blocks.
-  if (entity?.name === 'warden' && dist <= 20) return true;
+  if (entity.name === 'warden' && dist <= 20) return true;
   if (typeof canSee === 'function') return Boolean(canSee(entity, pos));
   if (entity.rangedLos !== undefined) return Boolean(entity.rangedLos);
   if (entity.hasLineOfSight !== undefined) return Boolean(entity.hasLineOfSight);
@@ -201,19 +383,19 @@ export function hasRangedLineOfSight(entity: any, dist: any, canSee: any, pos: a
   return true;
 }
 
-function firstFinite(...values: any[]) {
+function firstFinite(...values: unknown[]): number | null {
   for (const v of values) {
     if (typeof v === 'number' && Number.isFinite(v)) return v;
   }
   return null;
 }
 
-function cellKeyOf(pos: any) {
+function cellKeyOf(pos: Vec3Like | null | undefined): string | null {
   if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) return null;
   return `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
 }
 
-export function targetKeyOf(entity: any) {
+export function targetKeyOf(entity: CombatEntityLike | string | null | undefined): string | null {
   if (!entity) return null;
   if (typeof entity === 'string') return entity;
   if (typeof entity.spawnKey === 'string' && entity.spawnKey.length > 0) return entity.spawnKey;
@@ -225,20 +407,33 @@ export function targetKeyOf(entity: any) {
 }
 
 // Match the live WorldGeometry eye-to-AABB measurement for observations without a ray sample.
-export function eyeToHitboxDistance(eye: any, entity: any, feet = entityPos(entity)) {
-  if (!eye || !feet) return Infinity;
+export function eyeToHitboxDistance(
+  eyePt: Vec3Like | null | undefined,
+  entity: CombatEntityLike | null | undefined,
+  feet: Vec3Like | null | undefined = entityPos(entity),
+): number {
+  if (!eyePt || !feet || !entity) return Infinity;
   const half = (entity.width ?? 0.6) / 2, height = entity.height ?? 1.8;
-  const gap = (v: any, lo: any, hi: any) => Math.max(0, lo - v, v - hi);
-  return Math.hypot(gap(eye.x, feet.x - half, feet.x + half), gap(eye.y, feet.y, feet.y + height),
-    gap(eye.z, feet.z - half, feet.z + half));
+  const gap = (v: number, lo: number, hi: number) => Math.max(0, lo - v, v - hi);
+  return Math.hypot(gap(eyePt.x, feet.x - half, feet.x + half), gap(eyePt.y, feet.y, feet.y + height),
+    gap(eyePt.z, feet.z - half, feet.z + half));
 }
 
-export function targetReachDistance(entity: any, pos: any, ePos = entityPos(entity), eyeHeight = 1.62) {
+export function targetReachDistance(
+  entity: CombatEntityLike | null | undefined,
+  pos: Vec3Like | null | undefined,
+  ePos: Vec3Like | null | undefined = entityPos(entity),
+  eyeHeight = 1.62,
+): number {
   return firstFinite(entity?.reachDistance, entity?.geometry?.reachDistance,
-    pos && ePos ? eyeToHitboxDistance({x:pos.x, y:pos.y + eyeHeight, z:pos.z}, entity, ePos) : null) ?? Infinity;
+    pos && ePos ? eyeToHitboxDistance({ x: pos.x, y: pos.y + eyeHeight, z: pos.z }, entity, ePos) : null) ?? Infinity;
 }
 
-export function targetCenterDistance(entity: any, pos: any, ePos = entityPos(entity)) {
+export function targetCenterDistance(
+  entity: CombatEntityLike | null | undefined,
+  pos: Vec3Like | null | undefined,
+  ePos: Vec3Like | null | undefined = entityPos(entity),
+): number {
   return firstFinite(
     ePos && pos ? dist3d(pos, ePos) : null,
     entity?.geometry?.centerDistance,
@@ -253,26 +448,26 @@ export function targetCenterDistance(entity: any, pos: any, ePos = entityPos(ent
  * Bounded stance/terrain/target-cell versioned negative cache for unreachable attack targets.
  * Invalidates immediately when target moves/descends, defender moves stance, terrain rev changes, or TTL expires.
  */
-export class UnreachableTargetCache {
+export class UnreachableTargetCache implements UnreachableCacheLike {
   maxEntries: number;
   ttlMs: number;
-  _entries: Map<string, any>;
+  _entries: Map<string, UnreachableEntry>;
 
-  constructor({ maxEntries = 64, ttlMs = 5000 }: Record<string, any> = {}) {
+  constructor({ maxEntries = 64, ttlMs = 5000 }: { maxEntries?: number; ttlMs?: number } = {}) {
     this.maxEntries = maxEntries;
     this.ttlMs = ttlMs;
     this._entries = new Map();
   }
 
-  get size() {
+  get size(): number {
     return this._entries.size;
   }
 
-  clear() {
+  clear(): void {
     this._entries.clear();
   }
 
-  invalidate(target: any) {
+  invalidate(target: CombatEntityLike | string | null | undefined): boolean {
     const key = targetKeyOf(target);
     if (!key) return false;
     return this._entries.delete(key);
@@ -287,15 +482,15 @@ export class UnreachableTargetCache {
     epoch = 0,
     reason = 'unreachable',
     now = Date.now(),
-  }: Record<string, any> = {}) {
+  }: UnreachableRecordOpts = {}): boolean {
     const key = targetKeyOf(target);
     if (!key) return false;
-    const tPos = targetPos ?? entityPos(target);
-    const entry = {
+    const tPos = targetPos ?? (typeof target === 'string' ? null : entityPos(target));
+    const entry: UnreachableEntry = {
       key,
       defenderStanceCell: cellKeyOf(defenderPos),
       targetCell: cellKeyOf(tPos),
-      sectionRev: firstFinite(localSectionRev, sectionRev, 0),
+      sectionRev: firstFinite(localSectionRev, sectionRev, 0) ?? 0,
       epoch: epoch ?? 0,
       reason: reason ?? 'unreachable',
       recordedAt: Number.isFinite(now) ? now : Date.now(),
@@ -304,7 +499,7 @@ export class UnreachableTargetCache {
     this._entries.set(key, entry);
     while (this._entries.size > this.maxEntries) {
       const oldestKey = this._entries.keys().next().value;
-      this._entries.delete(oldestKey!);
+      if (oldestKey !== undefined) this._entries.delete(oldestKey);
     }
     return true;
   }
@@ -318,7 +513,7 @@ export class UnreachableTargetCache {
     epoch = 0,
     attackReach = 3.0,
     now = Date.now(),
-  }: Record<string, any> = {}) {
+  }: UnreachableQueryOpts = {}): UnreachableEntry | null {
     const key = targetKeyOf(target);
     if (!key) return null;
     const entry = this._entries.get(key);
@@ -332,7 +527,7 @@ export class UnreachableTargetCache {
       this._entries.delete(key);
       return null;
     }
-    const rev = firstFinite(localSectionRev, sectionRev, 0);
+    const rev = firstFinite(localSectionRev, sectionRev, 0) ?? 0;
     if (rev !== entry.sectionRev) {
       this._entries.delete(key);
       return null;
@@ -342,15 +537,16 @@ export class UnreachableTargetCache {
       this._entries.delete(key);
       return null;
     }
-    const tPos = targetPos ?? entityPos(target);
+    const targetObj = typeof target === 'string' ? null : target;
+    const tPos = targetPos ?? entityPos(targetObj);
     const tCell = cellKeyOf(tPos);
     if (entry.targetCell && tCell && tCell !== entry.targetCell) {
       this._entries.delete(key);
       return null;
     }
-    const reachDist = targetReachDistance(target, defenderPos, tPos);
+    const reachDist = targetReachDistance(targetObj, defenderPos, tPos);
     const dy = tPos && defenderPos ? tPos.y - defenderPos.y : 0;
-    const losOk = target?.hasLineOfSight !== false && target?.los !== false && target?.geometry?.visible !== false;
+    const losOk = targetObj?.hasLineOfSight !== false && targetObj?.los !== false && targetObj?.geometry?.visible !== false;
     if (Number.isFinite(reachDist) && reachDist <= attackReach && Math.abs(dy) <= 1.25 && losOk) {
       this._entries.delete(key);
       return null;
@@ -358,7 +554,7 @@ export class UnreachableTargetCache {
     return entry;
   }
 
-  isUnreachable(opts: Record<string, any> = {}) {
+  isUnreachable(opts: UnreachableQueryOpts = {}): boolean {
     return Boolean(this.getEntry(opts));
   }
 }
@@ -367,17 +563,18 @@ const DIVE = 'phantom';
 const CLIMBERS = new Set(['spider', 'cave_spider']);
 const JUMPERS = new Set(['slime', 'magma_cube']);
 
-function attackProfile(entity: any, data: any) {
-  const name = entity.name;
+function attackProfile(entity: CombatEntityLike, data?: MetadataLookupLike): AttackProfile {
+  const name = entity.name ?? '';
   const ranged = isRangedThreatEntity(entity);
   const base = HOSTILE_DPS_PROFILES[name] ?? DEFAULT_HOSTILE_PROFILE;
-  const hit = JUMPERS.has(name) ? (metadata(entity, data, 'size', 16) ?? Math.round((entity.width ?? 0.52) / 0.52)) : null;
+  const rawSize = JUMPERS.has(name) ? metadata(entity, data, 'size', ENTITY_METADATA_1201.slime.size) : null;
+  const hit = JUMPERS.has(name) ? (typeof rawSize === 'number' ? rawSize : Math.round((entity.width ?? 0.52) / 0.52)) : null;
   const rawHit = hit != null ? hit + (name === 'magma_cube' ? 2 : 0)
     : name === 'drowned' && ranged ? 8 : base.rawHit;
   const rangedRange = rangedMaxRangeFor(name);
   const unblockable = name === 'witch' || name === 'warden' || name === 'guardian' ||
     name === 'elder_guardian' || name === 'evoker' || name === 'ender_dragon' ||
-    Number(entity?.pierceLevel ?? 0) > 0;
+    Number(entity.pierceLevel ?? 0) > 0;
   return {
     ...base, rawHit, ranged,
     reach: hit != null ? 0.6 * hit : name === 'enderman' ? 2.45 : CLIMBERS.has(name) ? Math.sqrt(4.6)
@@ -391,11 +588,14 @@ function attackProfile(entity: any, data: any) {
 }
 
 // Snapshot contacts carry the same geometry/ranking into survival, footwork and arbitration.
-function rankContacts(threats: any, { pos, entitiesByName, recentAttackers, canSee, now, fuseTracker, hunted }: Record<string, any>) {
+function rankContacts(
+  threats: EntityCollectionLike,
+  { pos = null, entitiesByName, recentAttackers, canSee = null, now = 0, fuseTracker = new CreeperFuseTracker(), hunted }: RankContactsOptions,
+): CombatContact[] {
   return normalizeList(threats).filter(e => eligibleCombatTarget(e, { defense: true, entitiesByName, recentAttackers }) ||
-    (hunted?.has(e?.id) && eligibleCombatTarget(e, { explicit: true, entitiesByName })) ||
-    (e?.isValid !== false && !isPlayerEntity(e) && !isNonCombatEntity(e) && isRecentAttacker(e, recentAttackers, now)))
-    .map(entity => {
+    (e.id != null && hunted?.has(e.id) && eligibleCombatTarget(e, { explicit: true, entitiesByName })) ||
+    (e.isValid !== false && !isPlayerEntity(e) && !isNonCombatEntity(e) && isRecentAttacker(e, recentAttackers, now)))
+    .map((entity): CombatContact => {
       const point = entityPos(entity);
       const dist = targetCenterDistance(entity, pos);
       const los = entity.hasLineOfSight ?? entity.geometry?.visible ?? entity.los ?? true;
@@ -403,38 +603,43 @@ function rankContacts(threats: any, { pos, entitiesByName, recentAttackers, canS
       const fuse = fuseTracker.observe(entity, now, entitiesByName);
       const threatLos = canSee ? canSee(entity, pos) : los;
       const rangedLos = profile.ranged && hasRangedLineOfSight(entity, dist, canSee, pos);
+      const livingFlags = metadata(entity, entitiesByName, 'living_entity_flags', ENTITY_METADATA_1201.living.living_entity_flags);
       const drawing = entity.drawing === true || entity.chargingCrossbow === true ||
-        entity.ghastCharging === true ||
-        (entity.name === 'ghast' && metadata(entity, entitiesByName, 'charging', 16) === true) ||
-        (metadata(entity, entitiesByName, 'living_entity_flags', 8) & 1) !== 0 ||
+        isGhastCharging(entity, entitiesByName) ||
+        (typeof livingFlags === 'number' && (livingFlags & ENTITY_META_FLAGS_1201.LIVING_USING_ITEM) !== 0) ||
         ((entity.name === 'pillager' || entity.name === 'piglin') &&
-          metadata(entity, entitiesByName, 'is_charging_crossbow', entity.name === 'piglin' ? 18 : 17) === true);
-      const drinking = entity.name === 'witch' && (entity.drinking === true || metadata(entity, entitiesByName, 'using_item', 17) === true);
+          metadata(
+            entity,
+            entitiesByName,
+            'is_charging_crossbow',
+            entity.name === 'piglin' ? ENTITY_METADATA_1201.piglin.is_charging_crossbow : ENTITY_METADATA_1201.pillager.is_charging_crossbow,
+          ) === true);
+      const drinking = entity.name === 'witch' && (entity.drinking === true || metadata(entity, entitiesByName, 'using_item', ENTITY_METADATA_1201.witch.using_item) === true);
       const reach = targetReachDistance(entity, pos);
       const diving = entity.name === DIVE && (entity.diving === true || ((entity.velocity?.y ?? 0) < -0.08 && reach < 5));
       const tier = fuse?.active && dist < fuse.radius ? 4 : rangedLos ? 3 :
         isRecentAttacker(entity, recentAttackers, now) ? 2 : 1;
       return { entity, pos: point, dist, reach, los, threatLos, rangedLos, profile, fuse, drawing, drinking, diving, tier,
-        huntOnly: hunted?.has(entity.id) === true };
+        huntOnly: entity.id != null && hunted?.has(entity.id) === true };
     }).sort((a, b) => b.tier - a.tier || a.dist - b.dist);
 }
 
-export function rankThreats(threats: any, opts: Record<string, any> = {}) {
+export function rankThreats(threats: EntityCollectionLike, opts: RankContactsOptions = {}): CombatEntityLike[] {
   return rankContacts(threats, { now: 0, fuseTracker: new CreeperFuseTracker(), ...opts }).map(c => c.entity);
 }
 
-export function buildCombatSnapshot(input: Record<string, any> = {}) {
+export function buildCombatSnapshot(input: CombatSnapshotInput = {}): CombatSnapshot {
   if (input.snapshot) return input.snapshot;
   const ctx = normalizeThreatContext(input);
   const { liveEntities } = input;
-  const threats = normalizeList(ctx.rawThreats).filter(Boolean);
+  const threats = normalizeList(ctx.rawThreats);
   const liveList = normalizeList(liveEntities);
-  const liveById = new Map(liveList.filter(Boolean).map(e => [e.id, e]));
+  const liveById = new Map<number | string | null | undefined, CombatEntityLike>(liveList.map(e => [e.id, e]));
   if (liveList.length && ctx.pos) {
-    const seen = new Set();
+    const seen = new Set<number | string | null | undefined>();
     for (const t of threats) seen.add(t.id);
     for (const live of liveList) {
-      if (!live || live.id === input.selfId) continue;
+      if (live.id === input.selfId) continue;
       const pos = entityPos(live);
       const maxScan = Math.max(24, rangedMaxRangeFor(live.name));
       if (seen.has(live.id) || !pos || dist3d(pos, ctx.pos) > maxScan || !isAggressive(live, ctx.entitiesByName)) continue;
@@ -449,34 +654,57 @@ export function buildCombatSnapshot(input: Record<string, any> = {}) {
   const fuseTracker = input.fuseTracker ?? new CreeperFuseTracker();
   const contacts = rankContacts(observed, { ...ctx, fuseTracker });
   fuseTracker.prune(ctx.now);
-  const bodies = liveList.filter(e => e && e.id !== input.selfId && !e.isSelf && e.isValid !== false &&
-    (isPlayerEntity(e) || Number.isFinite(e.height) && !isNonCombatEntity(e)));
+  const bodies = liveList.filter(e => e.id !== input.selfId && !e.isSelf && e.isValid !== false &&
+    (isPlayerEntity(e) || (typeof e.height === 'number' && Number.isFinite(e.height)) && !isNonCombatEntity(e)));
   const clouds = input.clouds ?? ctx.ts?.clouds ?? (liveList.length && ctx.pos ? sampleHazardClouds(liveList, ctx.pos) : []);
   const effects = readEntityStatusEffects(input.effects ?? ctx.ts?.effects);
-  return { ...ctx, contacts, bodies, projectiles: input.projectiles ?? ctx.ts?.projectiles ?? [], clouds, effects };
+  return {
+    ...ctx,
+    contacts,
+    bodies,
+    projectiles: input.projectiles ?? ctx.ts?.projectiles ?? [],
+    clouds,
+    effects,
+    ...(input.isOnFire !== undefined ? { isOnFire: input.isOnFire } : {}),
+  };
 }
 
-export function canCancelFuse(contact: any, feet: any, terrain: any) {
+export function canCancelFuse(
+  contact: CreeperFuseContact | (CombatContact & { pos: Vec3Like; fuse: CreeperFuseState }),
+  feet: Vec3Like,
+  terrain?: CombatTerrainLike | null,
+): boolean {
   return !contact.fuse.ignited && (dist3d(feet, contact.pos) > CREEPER_CANCEL_RANGE ||
-    (terrain?.clearRay && !terrain.clearRay(eye(feet), eye(contact.pos, 1.45))));
+    Boolean(terrain?.clearRay && !terrain.clearRay(eye(feet), eye(contact.pos, 1.45))));
 }
 
-export const eye = (p: any, height = 1.62) => ({ x: p.x, y: p.y + height, z: p.z });
+export const eye = (p: Vec3Like, height = 1.62): Vec3Like => ({ x: p.x, y: p.y + height, z: p.z });
 
-export function creeperBlastDamage(contact: any, feet: any, terrain: any) {
+export function creeperBlastDamage(
+  contact: CreeperFuseContact | (CombatContact & { pos: Vec3Like; fuse: CreeperFuseState }),
+  feet: Vec3Like,
+  terrain?: CombatTerrainLike | null,
+): number {
   const distanceFactor = Math.max(0, 1 - dist3d(feet, contact.pos) / contact.fuse.radius);
   if (!distanceFactor) return 0;
   // Three body samples distinguish full cover from an exposed head/body behind a low block.
   const visible = terrain?.clearRay
-    ? [0.2, 0.9, 1.62].filter(h => terrain.clearRay(eye(contact.pos, 0.85), eye(feet, h))).length / 3
+    ? [0.2, 0.9, 1.62].filter(h => terrain.clearRay!(eye(contact.pos, 0.85), eye(feet, h))).length / 3
     : 1;
   const exposure = distanceFactor * visible;
   return exposure > 0 ? Math.floor((exposure * exposure + exposure) * 3.5 * contact.fuse.radius + 1) : 0;
 }
 
-export function projectileImpact(projectile: any, feet: any, terrain: any, from = feet, travelMs = 0, velocityAtFeet = null) {
+export function projectileImpact(
+  projectile: HostileProjectileLike,
+  feet: Vec3Like | null | undefined,
+  terrain?: CombatTerrainLike | null,
+  from: Vec3Like | null | undefined = feet,
+  travelMs = 0,
+  velocityAtFeet: Vec3Like | null | undefined = null,
+): { ms: number; pos: Vec3Like } | null {
   const { pos, velocity } = projectile;
-  if (!pos || !feet) return null;
+  if (!pos || !feet || !from) return null;
   const splash = projectile.name === 'fireball' ? 3.2
     : projectile.name === 'dragon_fireball' ? 3.5
     : projectile.name === 'wither_skull' ? 2.5
@@ -507,7 +735,7 @@ export function projectileImpact(projectile: any, feet: any, terrain: any, from 
       z: previous.z + velocity.z * 0.99 ** (tick - 1),
     };
     const f = travelMs ? Math.min(1, tick * COMBAT_TICK_MS / travelMs) : 1;
-    const offset = (axis: any) => {
+    const offset = (axis: 'x' | 'y' | 'z') => {
       const delta = feet[axis] - from[axis];
       if (!velocityAtFeet || f === 1 || axis === 'y') return delta * f;
       // Ground input accelerates from the current velocity; a two-tick reversal
@@ -521,8 +749,8 @@ export function projectileImpact(projectile: any, feet: any, terrain: any, from 
     const u = lengthSq ? Math.max(0, Math.min(1, ((body.x - previous.x) * dx +
       (body.y - previous.y) * dy + (body.z - previous.z) * dz) / lengthSq)) : 0;
     const closest = { x: previous.x + dx * u, y: previous.y + dy * u, z: previous.z + dz * u };
-    const collision = terrain?.clearRay && !terrain.clearRay(previous, next);
-    if (collision && (!splash || !terrain.clearRay(previous, body))) break;
+    const collision = Boolean(terrain?.clearRay && !terrain.clearRay(previous, next));
+    if (collision && (!splash || !terrain?.clearRay?.(previous, body))) break;
     const horizontal = Math.hypot(body.x - closest.x, body.z - closest.z);
     if (horizontal <= (collision ? splash : Math.max(0.5, splash)) && Math.abs(body.y - closest.y) <= (splash || 1.05)) {
       return { ms: (tick - 1 + u) * COMBAT_TICK_MS, pos: previous };
@@ -534,30 +762,36 @@ export function projectileImpact(projectile: any, feet: any, terrain: any, from 
 }
 
 /** Conditional impacts, not DPS: a cancelled fuse never produces a damage event. */
-export function imminentImpacts(snapshot: any, terrain?: any) {
+export function imminentImpacts(snapshot: CombatSnapshot, terrain?: CombatTerrainLike | null): CombatImpact[] {
   const { pos, contacts, projectiles, clouds = [], armor, toughness, now, effects = {} } = snapshot;
   if (!pos) return [];
   const resLvl = effects.resistance ? effects.resistance.amplifier + 1 : 0;
   const resMult = Math.max(0.2, 1 - 0.2 * resLvl);
-  const impacts: any[] = [];
-  const add = (kind: any, ms: any, raw: any, source: any, blockable = true, piercing = false) => {
+  const impacts: CombatImpact[] = [];
+  const computeDamage = (raw: number, piercing: boolean) => {
     const baseDmg = piercing ? raw : applyArmorDamageReduction(raw, armor, toughness);
-    const damage = baseDmg * (kind === 'sonic_boom' ? resMult : resMult);
-    if (damage > 0 || kind === 'creeper_fuse') impacts.push({ kind, ms, damage, source, blockable });
+    return baseDmg * resMult;
   };
   for (const contact of contacts) {
     const { entity, fuse, profile, dist, diving } = contact;
     if (!contact.pos || contact.huntOnly) continue;
+    const contactWithPos = { ...contact, pos: contact.pos };
     if (fuse) {
-      if (fuse.active && !canCancelFuse(contact, pos, terrain)) {
-        add('creeper_fuse', fuse.remainingMs, creeperBlastDamage(contact, pos, terrain), contact);
+      const fuseContact: CreeperFuseContact = { ...contactWithPos, fuse };
+      if (fuse.active && !canCancelFuse(fuseContact, pos, terrain)) {
+        const damage = computeDamage(creeperBlastDamage(fuseContact, pos, terrain), false);
+        impacts.push({ kind: 'creeper_fuse', ms: fuse.remainingMs, damage, source: fuseContact, blockable: true });
       }
     } else if (profile.sonicBoom && dist <= 15) {
-      add('sonic_boom', 900, profile.sonicHit ?? 10, contact, false, true);
+      const damage = computeDamage(profile.sonicHit ?? 10, true);
+      if (damage > 0) impacts.push({ kind: 'sonic_boom', ms: 900, damage, source: contactWithPos, blockable: false });
     } else if ((!profile.ranged || dist <= profile.reach) && contact.threatLos && (entity.name !== DIVE || diving)) {
       const gapMs = Math.max(0, dist - profile.reach) * 1000 / profile.closingSpeed;
       const cooldownMs = Math.max(0, (entity.nextAttackAt ?? now) - now);
-      add('melee', Math.max(gapMs, cooldownMs), profile.rawHit, contact, !profile.unblockable);
+      const damage = computeDamage(profile.rawHit, false);
+      if (damage > 0) {
+        impacts.push({ kind: 'melee', ms: Math.max(gapMs, cooldownMs), damage, source: contactWithPos, blockable: !profile.unblockable });
+      }
     }
   }
   for (const p of projectiles) {
@@ -570,13 +804,30 @@ export function imminentImpacts(snapshot: any, terrain?: any) {
         : p.name === 'shulker_bullet' ? 4
         : 5;
       const isPiercing = p.name === 'potion' || p.name === 'dragon_fireball';
-      add('projectile', hit.ms, rawDmg,
-        { entity: { id: p.shooterId }, pos: hit.pos, projectile: p }, p.blockable !== false, isPiercing);
+      const damage = computeDamage(rawDmg, isPiercing);
+      if (damage > 0) {
+        impacts.push({
+          kind: 'projectile',
+          ms: hit.ms,
+          damage,
+          source: { entity: { id: p.shooterId }, pos: hit.pos, projectile: p },
+          blockable: p.blockable !== false,
+        });
+      }
     }
   }
   for (const cloud of clouds) {
     if (cloud?.inside) {
-      add('hazard_cloud', 250, 6, { entity: { id: cloud.id }, pos: cloud.pos, cloud }, false, true);
+      const damage = computeDamage(6, true);
+      if (damage > 0) {
+        impacts.push({
+          kind: 'hazard_cloud',
+          ms: 250,
+          damage,
+          source: { entity: { id: cloud.id }, pos: cloud.pos, cloud },
+          blockable: false,
+        });
+      }
     }
   }
   return impacts.sort((a, b) => a.ms - b.ms);
@@ -585,19 +836,24 @@ export function imminentImpacts(snapshot: any, terrain?: any) {
 export const COMBAT_PRESSURE_MS = 1750;
 
 /** Near-term burst and sustained pressure are alternatives, not additive estimates of the same hits. */
-export function assessImpactPressure(snapshot: any, impacts = imminentImpacts(snapshot), horizonMs = COMBAT_PRESSURE_MS) {
+export function assessImpactPressure(
+  snapshot: CombatSnapshot,
+  impacts: readonly CombatImpact[] = imminentImpacts(snapshot),
+  horizonMs = COMBAT_PRESSURE_MS,
+): ImpactPressure {
   const nearby = impacts.filter(i => i.ms <= horizonMs && i.damage > 0);
   const hp = snapshot.hp + snapshot.absorption;
   let burstDamage = 0;
-  let lethalImpact = null;
-  const sources = new Set();
+  let lethalImpact: CombatImpact | null = null;
+  const sources = new Set<unknown>();
   for (const i of nearby) {
     burstDamage += i.damage;
     if (burstDamage >= hp && !lethalImpact) lethalImpact = i;
-    sources.add(i.source.entity.id ?? i.source.projectile ?? i.source.entity);
+    const proj = i.kind === 'projectile' ? i.source.projectile : null;
+    sources.add(i.source.entity.id ?? proj ?? i.source.entity);
   }
-  const ranged = snapshot.contacts.filter((c: any) => !c.huntOnly && c.rangedLos && c.dist <= c.profile.rangedRange);
-  const melee = snapshot.contacts.filter((c: any) => !c.huntOnly && !c.fuse && !c.profile.ranged && c.threatLos &&
+  const ranged = snapshot.contacts.filter(c => !c.huntOnly && c.rangedLos && c.dist <= c.profile.rangedRange);
+  const melee = snapshot.contacts.filter(c => !c.huntOnly && !c.fuse && !c.profile.ranged && c.threatLos &&
     c.dist <= c.profile.reach + c.profile.closingSpeed * horizonMs / 1000);
   for (const c of [...ranged, ...melee]) sources.add(c.entity.id ?? c.entity);
   const sustainedDamage = estimateConservativeDpsUpperBound({ snapshot }) * horizonMs / 1000;
@@ -608,7 +864,7 @@ export function assessImpactPressure(snapshot: any, impacts = imminentImpacts(sn
 /**
  * Vanilla 1.20.1 armor + toughness damage reduction for hypothetical incoming attacks.
  */
-export function applyArmorDamageReduction(rawDamage: any, armor = 0, toughness = 0) {
+export function applyArmorDamageReduction(rawDamage: number, armor = 0, toughness = 0): number {
   if (!Number.isFinite(rawDamage) || rawDamage <= 0) return 0;
   const a = Math.max(0, Number.isFinite(armor) ? armor : 0);
   const t = Math.max(0, Number.isFinite(toughness) ? toughness : 0);
@@ -616,35 +872,55 @@ export function applyArmorDamageReduction(rawDamage: any, armor = 0, toughness =
   return rawDamage * (1 - defensePoints / 25);
 }
 
-function normalizeThreatContext(input: Record<string, any> = {}) {
+function readEquipmentField(equipment: EquipmentMapLike | Record<string, unknown> | null | undefined, key: 'head' | 'torso' | 'legs' | 'feet' | 'offhand'): EquipmentEntryLike {
+  if (!equipment || typeof equipment !== 'object') return undefined;
+  const val = (equipment as Record<string, unknown>)[key];
+  if (typeof val === 'string') return val;
+  return val !== null && typeof val === 'object' ? (val as CombatItemLike) : undefined;
+}
+
+function readOffhandName(offhand: EquipmentEntryLike): string | null {
+  if (typeof offhand === 'string') return offhand;
+  return offhand?.name ?? null;
+}
+
+function normalizeThreatContext(input: CombatSnapshotInput = {}) {
   const ts = input?.threatSample && typeof input.threatSample === 'object' ? input.threatSample : null;
   const hp = Math.max(0, firstFinite(input?.hp, input?.health, ts?.hp, ts?.health, 20)!);
   const absorption = Math.max(0, firstFinite(input?.absorption, ts?.absorption, 0)!);
-  const food = firstFinite(input?.food, ts?.food, 20);
+  const food = firstFinite(input?.food, ts?.food, 20)!;
   const pos = input?.pos ?? ts?.pos ?? ts?.pose?.feet ?? null;
   const equipment = input?.equipment ?? ts?.equipment ?? null;
   const attributes = input?.attributes ?? ts?.attributes ?? null;
   let armor = firstFinite(input?.armor, ts?.armor);
   let toughness = firstFinite(input?.toughness, ts?.toughness);
   if (armor == null || toughness == null) {
-    const computed = computeArmorAndToughness(equipment ?? {}, attributes);
+    const eqForArmor = equipment
+      ? {
+          head: readEquipmentField(equipment, 'head'),
+          torso: readEquipmentField(equipment, 'torso'),
+          legs: readEquipmentField(equipment, 'legs'),
+          feet: readEquipmentField(equipment, 'feet'),
+        }
+      : {};
+    const computed = computeArmorAndToughness(eqForArmor, attributes);
     armor ??= computed.armor;
     toughness ??= computed.toughness;
   }
-  const offhand = input?.offhandItem ?? equipment?.offhand ?? null;
+  const offhand = input?.offhandItem ?? readEquipmentField(equipment, 'offhand') ?? null;
   const shieldEquipped = Boolean(
-    input?.shieldEquipped ?? input?.shield?.equipped ?? input?.hasShield ?? ts?.shield?.equipped ?? ((offhand?.name ?? offhand) === 'shield')
+    input?.shieldEquipped ?? input?.shield?.equipped ?? input?.hasShield ?? ts?.shield?.equipped ?? (readOffhandName(offhand) === 'shield')
   );
   const shieldRaised = Boolean(
     input?.shield?.raised ?? input?.shieldRaised ?? input?.usingShield ?? input?.blocking ?? ts?.shield?.raised
   );
-  const damageWindow = input?.damageWindow ?? ts?.damageWindow ?? { windowMs: 10_000, totalLoss: 0, lastDamageAt: null, events: [] };
-  const rawThreats = input?.rawThreats ?? input?.threats ?? ts?.threats ?? input?.entities ?? [];
-  const now = firstFinite(input?.now, input?.sampleAt, ts?.sampleAt, damageWindow?.lastDamageAt, 0);
+  const damageWindow: DamageWindowLike = input?.damageWindow ?? ts?.damageWindow ?? { windowMs: 10_000, totalLoss: 0, lastDamageAt: null, events: [] };
+  const rawThreats: EntityCollectionLike = input?.rawThreats ?? input?.threats ?? ts?.threats ?? input?.entities ?? [];
+  const now = firstFinite(input?.now, input?.sampleAt, ts?.sampleAt, damageWindow?.lastDamageAt, 0)!;
   const recentAttackers = input?.recentAttackers ?? ts?.recentAttackers ?? null;
   const entitiesByName = input?.entitiesByName;
-  const attackReach = firstFinite(input?.attackReach, 3.0);
-  const lowHpThreshold = firstFinite(input?.lowHpThreshold, 8);
+  const attackReach = firstFinite(input?.attackReach, 3.0)!;
+  const lowHpThreshold = firstFinite(input?.lowHpThreshold, 8)!;
   const sectionRev = firstFinite(
     input?.localSectionRev,
     ts?.localSectionRev,
@@ -655,8 +931,9 @@ function normalizeThreatContext(input: Record<string, any> = {}) {
     input?.scope?.sectionRev,
     ts?.scope?.sectionRev,
     0
-  );
+  )!;
   const epoch = input?.epoch ?? input?.scope?.epoch ?? ts?.scope?.epoch ?? 0;
+  const terrain = input.terrain;
 
   return {
     hp,
@@ -675,10 +952,10 @@ function normalizeThreatContext(input: Record<string, any> = {}) {
     now,
     recentAttackers,
     entitiesByName,
-    canSee: input.canSee ?? (input.terrain?.clearRay
-      ? (entity: any, from: any) => {
+    canSee: input.canSee ?? (terrain?.clearRay
+      ? (entity: CombatEntityLike, from: Vec3Like | null) => {
         const at = entityPos(entity);
-        return Boolean(from && at && input.terrain.clearRay(eye(at, (entity.height ?? 1.8) * 0.8), eye(from)));
+        return Boolean(from && at && terrain.clearRay!(eye(at, (entity.height ?? 1.8) * 0.8), eye(from)));
       } : null),
     attackReach,
     lowHpThreshold,
@@ -692,44 +969,48 @@ function normalizeThreatContext(input: Record<string, any> = {}) {
  * Computes net post-armor HP + absorption buffer (never inflated by armor multipliers so
  * post-armor observed damageWindow deltas are never double-reduced).
  */
-export function estimateEffectiveHp(input: Record<string, any> = {}) {
+export function estimateEffectiveHp(input: CombatSnapshotInput = {}): number {
   const ctx = normalizeThreatContext(input);
   return Number((ctx.hp + ctx.absorption).toFixed(4));
 }
 
-function estimateObservedNetDps(damageWindow: any, now: any) {
+function estimateObservedNetDps(damageWindow: DamageWindowLike | null | undefined, now: number): number {
   if (!damageWindow || typeof damageWindow !== 'object') return 0;
   const events = Array.isArray(damageWindow.events) ? damageWindow.events : [];
-  const totalLoss = Number.isFinite(damageWindow.totalLoss) ? Math.max(0, damageWindow.totalLoss) : 0;
-  const windowMs = Number.isFinite(damageWindow.windowMs) && damageWindow.windowMs > 0 ? damageWindow.windowMs : 10_000;
+  const totalLoss = typeof damageWindow.totalLoss === 'number' && Number.isFinite(damageWindow.totalLoss)
+    ? Math.max(0, damageWindow.totalLoss)
+    : 0;
+  const windowMs = typeof damageWindow.windowMs === 'number' && Number.isFinite(damageWindow.windowMs) && damageWindow.windowMs > 0
+    ? damageWindow.windowMs
+    : 10_000;
   const lastFiniteEventAt = [...events].reverse().find((e) => Number.isFinite(e?.at))?.at ?? null;
   const refNow = Number.isFinite(now) && now > 0
     ? now
-    : firstFinite(damageWindow.lastDamageAt, lastFiniteEventAt, 0);
+    : firstFinite(damageWindow.lastDamageAt, lastFiniteEventAt, 0)!;
 
   if (events.length > 0) {
     const recentCutoff = refNow - Math.min(windowMs, 4000);
     const recentEvents = events.filter(
-      (e: any) => Number.isFinite(e?.amount) && e.amount > 0 && Number.isFinite(e?.at) && e.at >= recentCutoff && e.at <= refNow + 50
+      (e) => Number.isFinite(e?.amount) && e.amount > 0 && Number.isFinite(e?.at) && e.at >= recentCutoff && e.at <= refNow + 50
     );
     if (recentEvents.length > 0) {
-      const recentLoss = recentEvents.reduce((sum: any, e: any) => sum + e.amount, 0);
+      const recentLoss = recentEvents.reduce((sum, e) => sum + e.amount, 0);
       const earliest = recentEvents[0].at;
       const spanMs = Math.max(1000, Math.min(4000, refNow - earliest));
       return recentLoss / (spanMs / 1000);
     }
-    const validEvents = events.filter((e: any) => Number.isFinite(e?.amount) && e.amount > 0);
+    const validEvents = events.filter((e) => Number.isFinite(e?.amount) && e.amount > 0);
     if (validEvents.length > 0) {
-      const sumLoss = validEvents.reduce((sum: any, e: any) => sum + e.amount, 0);
-      const earliestDatedAt = validEvents.find((e: any) => Number.isFinite(e?.at))?.at ?? null;
-      const rawSpan = Number.isFinite(earliestDatedAt) && Number.isFinite(refNow) ? refNow - earliestDatedAt : windowMs;
+      const sumLoss = validEvents.reduce((sum, e) => sum + e.amount, 0);
+      const earliestDatedAt = validEvents.find((e) => Number.isFinite(e?.at))?.at ?? null;
+      const rawSpan = earliestDatedAt != null && Number.isFinite(earliestDatedAt) && Number.isFinite(refNow) ? refNow - earliestDatedAt : windowMs;
       const spanMs = Number.isFinite(rawSpan) ? Math.max(1000, Math.min(windowMs, rawSpan)) : Math.max(1000, windowMs);
       return sumLoss / (spanMs / 1000);
     }
   }
 
   if (totalLoss <= 0) return 0;
-  if (Number.isFinite(damageWindow.lastDamageAt) && refNow >= damageWindow.lastDamageAt) {
+  if (typeof damageWindow.lastDamageAt === 'number' && Number.isFinite(damageWindow.lastDamageAt) && refNow >= damageWindow.lastDamageAt) {
     const age = refNow - damageWindow.lastDamageAt;
     if (age <= 4000) {
       return totalLoss / (Math.max(1000, age + 1000) / 1000);
@@ -744,7 +1025,7 @@ function estimateObservedNetDps(damageWindow: any, now: any) {
  * 2) Hypothetical incoming hostile attack DPS reduced by armor/toughness/shield per threat type,
  *    pack size, distance/elevation, and ranged line-of-sight.
  */
-export function estimateConservativeDpsUpperBound(input: Record<string, any> = {}) {
+export function estimateConservativeDpsUpperBound(input: CombatSnapshotInput = {}): number {
   const ctx = buildCombatSnapshot(input);
   const observed = estimateObservedNetDps(ctx.damageWindow, ctx.now);
   let hypothetical = 0;
@@ -777,8 +1058,8 @@ export function estimateConservativeDpsUpperBound(input: Record<string, any> = {
   return Number(Math.max(observed, hypothetical).toFixed(4));
 }
 
-function resolveUnreachableSet(input: any, ranked: any, ctx: any) {
-  const keys = new Set();
+function resolveUnreachableSet(input: SurvivalMarginInput, ranked: readonly CombatEntityLike[], ctx: CombatSnapshot): Set<string> {
+  const keys = new Set<string>();
   if (input?.unreachableTargetKeys instanceof Set) {
     for (const k of input.unreachableTargetKeys) keys.add(k);
   } else if (Array.isArray(input?.unreachableTargetKeys)) {
@@ -808,9 +1089,9 @@ function resolveUnreachableSet(input: any, ranked: any, ctx: any) {
 /**
  * Shared survival budget for combat tactics, reflex eligibility and respawn readiness.
  */
-export function assessSurvivalMargin(obsOrSample: Record<string, any> = {}) {
+export function assessSurvivalMargin(obsOrSample: SurvivalMarginInput = {}): SurvivalMargin {
   const ctx = buildCombatSnapshot(obsOrSample);
-  const ranked = ctx.contacts.filter((c: any) => !c.huntOnly).map((c: any) => c.entity);
+  const ranked = ctx.contacts.filter(c => !c.huntOnly).map(c => c.entity);
   const unreachableKeys = resolveUnreachableSet(obsOrSample, ranked, ctx);
 
   const effectiveHp = estimateEffectiveHp(ctx);
@@ -912,10 +1193,11 @@ export function assessSurvivalMargin(obsOrSample: Record<string, any> = {}) {
   const escapeBudgetMs = reactionMs + revokeMs + retreatEtaMs + safetyMarginMs;
 
   const recentDmgWindowMs = 6000;
+  const lastDamageAt = ctx.damageWindow?.lastDamageAt;
   const hasRecentDamage = Boolean(
     (ctx.damageWindow?.totalLoss ?? 0) > 0 ||
-    (Number.isFinite(ctx.damageWindow?.lastDamageAt) && ctx.now - ctx.damageWindow.lastDamageAt <= recentDmgWindowMs) ||
-    ranked.some((t: any) => isRecentAttacker(t, ctx.recentAttackers, ctx.now))
+    (typeof lastDamageAt === 'number' && Number.isFinite(lastDamageAt) && ctx.now - lastDamageAt <= recentDmgWindowMs) ||
+    ranked.some(t => isRecentAttacker(t, ctx.recentAttackers, ctx.now))
   );
   const imminentPack = nearbyHostileCount >= 2 && Number.isFinite(closestThreatDist) && closestThreatDist <= 5.5;
   const takingHitsOrImminent = hasRecentDamage || imminentPack || obsOrSample?.takingHits === true;
@@ -933,7 +1215,7 @@ export function assessSurvivalMargin(obsOrSample: Record<string, any> = {}) {
   );
   const shouldRetreat = Boolean(criticalLowHp || marginCritical || caveLedgeEscalation);
 
-  let reason = null;
+  let reason: string | null = null;
   if (caveLedgeEscalation) reason = 'unarmored_outnumbered_unreachable';
   else if (criticalLowHp) reason = 'low_hp';
   else if (marginCritical) reason = 'survival_margin_low';
@@ -976,14 +1258,18 @@ export function assessSurvivalMargin(obsOrSample: Record<string, any> = {}) {
 /**
  * Unified reflex escalation & unreachable-defense suppression assessment for AutonomyStack / observeReflex.
  */
-export function assessReflexThreat(input: Record<string, any> = {}) {
+export function assessReflexThreat(input: ReflexThreatInput = {}): ReflexThreatAssessment {
   const snapshot = buildCombatSnapshot(input);
   const margin = input.survivalMargin ?? assessSurvivalMargin({ ...input, snapshot });
   const impacts = input.impacts ?? imminentImpacts(snapshot, input.terrain);
-  const imminentCreeper = impacts.find((i: any) => i.kind === 'creeper_fuse' && i.ms <= (input.responseMs ?? 250));
+  const imminentCreeper = impacts.find(i => i.kind === 'creeper_fuse' && i.ms <= (input.responseMs ?? 250));
   const target = input.target ?? snapshot.contacts[0]?.entity ?? null;
-  const targetCachedUnreachable = margin.unreachableTargetKeys.has(targetKeyOf(target));
-  const hasReachableAlternative = snapshot.contacts.some((c: any) => !margin.unreachableTargetKeys.has(targetKeyOf(c.entity)));
+  const targetKey = targetKeyOf(target);
+  const targetCachedUnreachable = targetKey != null && margin.unreachableTargetKeys.has(targetKey);
+  const hasReachableAlternative = snapshot.contacts.some(c => {
+    const k = targetKeyOf(c.entity);
+    return k == null || !margin.unreachableTargetKeys.has(k);
+  });
   const suppressCombatDefense = targetCachedUnreachable && (input.target != null || !hasReachableAlternative);
   return {
     ...margin,

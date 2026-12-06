@@ -1,12 +1,136 @@
 import {
   KNOWN_SAFE_FOODS,
   LIMITS,
+  RISKY_FOODS,
   SURVIVAL_RULES_1201,
   tryNormalizeAvoidHeading,
 } from '../contracts/index.js';
 import { classifyDiagnosticRow, readDiagnosticRows } from '../runner/index.js';
-import { RISKY_FOODS } from '../body/survival/food-catalog.js';
-import { byteLen, clipStr, cloneJsonSafe, sumConfirmedNumbers } from './mission-objective-accounting.js';
+import {
+  byteLen,
+  clipStr,
+  cloneJsonSafe,
+  sumConfirmedNumbers,
+  type BookState,
+  type MissionCheckpointView,
+  type ObjectiveParams,
+  type PlaybookReturnObject,
+  type SegmentResultView,
+} from './mission-objective-accounting.js';
+import {
+  asNumber,
+  asRecord,
+  asString,
+  isRecord,
+  type Point3,
+  type SnapshotLike,
+  type UnknownRecord,
+} from './types.js';
+
+export interface DiagnosticLedgerLike {
+  add: (record: Record<string, unknown>, key?: string | null, opts?: { isClean?: boolean; classification?: 'clean' | 'diagnostic' | 'hard' | 'soft' }) => unknown;
+}
+
+export interface SegmentDiagnosticsSummary {
+  hasDiagnostic: boolean;
+  hasHardDiagnostic: boolean;
+  hasSoftDiagnostic: boolean;
+}
+
+export interface ToolSnapshotLike {
+  food?: { safeCount?: number; [key: string]: unknown } | null;
+  [key: string]: unknown;
+}
+
+export interface MissionPolicyLike {
+  allowFood?: boolean;
+  allowAutoDrop?: boolean;
+  allowDiamondCraft?: boolean;
+  allowDimensionTravel?: boolean;
+  regenMinFood?: number;
+  home?: Point3 | null;
+  baseAnchor?: Point3 | null;
+  defensiveEditAllowance?: number;
+  keepItems?: string[];
+  cheatShortcuts?: boolean;
+  worldProfile?: string;
+  dimension?: string;
+  [key: string]: unknown;
+}
+
+export interface CompactEscalationInput {
+  playbook?: string | null;
+  checkpoint?: MissionCheckpointView | null;
+  confirmed?: Record<string, number> | null;
+  remaining?: unknown;
+  reason?: string | null;
+  attempts?: number | null;
+  decision?: unknown;
+  readiness?: unknown;
+  deficits?: unknown;
+  blocker?: unknown;
+}
+
+export interface EscalationReceipt {
+  status: 'escalate';
+  playbook: string;
+  checkpoint: { book: string; step?: number };
+  confirmed: Record<string, number>;
+  remaining: number | boolean | string | UnknownRecord | null;
+  reason: string;
+  attempts: number;
+  decision: string | string[];
+  readiness?: UnknownRecord;
+  deficits?: unknown[] | UnknownRecord;
+  blocker?: unknown;
+  stall?: UnknownRecord;
+  [key: string]: unknown;
+}
+
+export interface MissionSegment {
+  playbook: string;
+  params: ObjectiveParams;
+  version?: number;
+  isRecovery: boolean;
+  strategyKey?: string;
+  toolCraftDisabled?: boolean;
+  needsUnauthorizedDiamonds?: boolean;
+}
+
+export interface EvaluateRecoveryRuleInput {
+  objectivePlaybook: string;
+  objectiveParams?: ObjectiveParams | null;
+  ret?: PlaybookReturnObject | UnknownRecord | null;
+  snapshot?: SnapshotLike | UnknownRecord | null;
+  toolSnapshot?: ToolSnapshotLike | UnknownRecord | null;
+  policy?: MissionPolicyLike | null;
+  attemptedStrategies: Set<string>;
+  failedStrategies: Set<string>;
+  sustainCraftCount: number;
+}
+
+export type RecoveryRuleResult =
+  | {
+      action: 'recover';
+      strategyKey: string;
+      isToolCraft?: boolean;
+      segment: MissionSegment;
+      reason?: undefined;
+    }
+  | {
+      action: 'escalate';
+      reason: string;
+      strategyKey?: undefined;
+      isToolCraft?: undefined;
+      segment?: undefined;
+    }
+  | {
+      action: 'none';
+      reason: string | null;
+      strategyKey?: undefined;
+      isToolCraft?: undefined;
+      segment?: undefined;
+    };
 
 export const DEFAULT_FOOD_MIN_HEALTH = 12;
 export const DEFAULT_FOOD_MIN_LEVEL = 12;
@@ -17,7 +141,7 @@ export const BOOK_STATE_MAX_BYTES = 1024;
 
 export const PHYSICAL_PLAYBOOKS = new Set(['gather', 'travel', 'produce', 'place', 'tend']);
 export const DIAMOND_TOOL_TARGETS = new Set(['obsidian', 'crying_obsidian', 'ancient_debris']);
-export const TOOL_TIER_NAMES = Object.freeze({
+export const TOOL_TIER_NAMES: Readonly<Record<string, number>> = Object.freeze({
   wood: 1,
   wooden: 1,
   gold: 1,
@@ -43,7 +167,7 @@ export const UNRECOVERABLE_REASONS = new Set([
   'owner_halt_unacknowledged',
 ]);
 
-export function appendBoundedStdout(acc: string, chunk: any, limit: number = LIMITS.STDOUT_MAX_CHARS): { stdout: string; omitted: number } {
+export function appendBoundedStdout(acc: string, chunk: unknown, limit: number = LIMITS.STDOUT_MAX_CHARS): { stdout: string; omitted: number } {
   if (typeof chunk !== 'string' || !chunk.length) return { stdout: acc, omitted: 0 };
   const room = Math.max(0, limit - acc.length);
   const added = chunk.slice(0, room);
@@ -53,51 +177,85 @@ export function appendBoundedStdout(acc: string, chunk: any, limit: number = LIM
   };
 }
 
-export function appendSegmentDiagnostics(ledger: any, segment: any, reasonCounts: Record<string, number>): { hasDiagnostic: boolean; hasHardDiagnostic: boolean; hasSoftDiagnostic: boolean } {
-  let hasDiagnostic=false, hasHardDiagnostic=false, hasSoftDiagnostic=false;
-  const counts=segment.progress?.diagnostic_reasons;
-  const addCount=(key: string, n: any)=>{ reasonCounts[key]=(reasonCounts[key] ?? 0)+n; };
-  if (counts) for (const [key,n] of Object.entries(counts)) addCount(key,n);
-  for (const row of readDiagnosticRows(segment)) {
-    const classification=classifyDiagnosticRow(row), isClean=classification==='clean';
+export function appendSegmentDiagnostics(
+  ledger: DiagnosticLedgerLike,
+  segment: SegmentResultView | UnknownRecord,
+  reasonCounts: Record<string, number>
+): SegmentDiagnosticsSummary {
+  let hasDiagnostic = false;
+  let hasHardDiagnostic = false;
+  let hasSoftDiagnostic = false;
+  const counts = asRecord(asRecord(segment.progress)?.diagnostic_reasons);
+  const addCount = (key: string, n: unknown) => {
+    if (typeof n === 'number' && Number.isFinite(n)) {
+      reasonCounts[key] = (reasonCounts[key] ?? 0) + n;
+    }
+  };
+  if (counts) {
+    for (const [key, n] of Object.entries(counts)) addCount(key, n);
+  }
+  const rows = readDiagnosticRows({
+    stderrRows: Array.isArray(segment.stderrRows) ? segment.stderrRows.filter(isRecord) : undefined,
+    stderr: segment.stderr,
+  });
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const classification = classifyDiagnosticRow(row);
+    const isClean = classification === 'clean';
     hasDiagnostic ||= !isClean;
-    hasHardDiagnostic ||= classification==='hard';
-    hasSoftDiagnostic ||= classification==='soft';
-    if (!counts && classification==='soft') {
-      if (row.reason) addCount(row.id+':'+row.reason,row.calls ?? 1);
-      for (const [reason,n] of Object.entries(row.recovered_blocked ?? {})) {
-        addCount(reason.includes(':') ? reason : row.id+':'+reason,n);
+    hasHardDiagnostic ||= classification === 'hard';
+    hasSoftDiagnostic ||= classification === 'soft';
+    if (!counts && classification === 'soft' && isRecord(row)) {
+      const rowId = asString(row.id) ?? '';
+      const rowReason = asString(row.reason);
+      if (rowReason) addCount(`${rowId}:${rowReason}`, asNumber(row.calls) ?? 1);
+      const recoveredBlocked = asRecord(row.recovered_blocked);
+      if (recoveredBlocked) {
+        for (const [reason, n] of Object.entries(recoveredBlocked)) {
+          addCount(reason.includes(':') ? reason : `${rowId}:${reason}`, n);
+        }
       }
     }
-    ledger.add(row,isClean ? JSON.stringify(row) : null,{isClean,classification});
+    const ledgerRecord: Record<string, unknown> = isRecord(row) ? row : { text: String(row) };
+    ledger.add(ledgerRecord, isClean ? JSON.stringify(ledgerRecord) : null, { isClean, classification });
   }
   return { hasDiagnostic, hasHardDiagnostic, hasSoftDiagnostic };
 }
 
-export function hasAuthorizedFood(snapshot: any, toolSnap: any, policy: any): boolean {
+export function hasAuthorizedFood(
+  snapshot: SnapshotLike | UnknownRecord | null | undefined,
+  toolSnap: ToolSnapshotLike | UnknownRecord | null | undefined,
+  policy: MissionPolicyLike | null | undefined
+): boolean {
   if (policy?.allowFood === false) return false;
-  if (toolSnap?.food && Number.isFinite(toolSnap.food.safeCount)) {
-    return toolSnap.food.safeCount > 0;
+  const safeCount = asNumber(asRecord(asRecord(toolSnap)?.food)?.safeCount);
+  if (safeCount !== undefined) {
+    return safeCount > 0;
   }
-  const inv = snapshot?.inventory;
+  const inv = asRecord(snapshot)?.inventory;
   if (!inv || typeof inv !== 'object') return false;
   for (const [name, count] of Object.entries(inv)) {
-    if (!Number.isFinite(count) || (count as number) <= 0) continue;
+    if (typeof count !== 'number' || !Number.isFinite(count) || count <= 0) continue;
     if (RISKY_FOODS.has(name)) continue;
     if (KNOWN_SAFE_FOODS.has(name)) return true;
   }
   return false;
 }
 
-export function resolveAvoidHeading(ret: any, snapshot: any): any {
-  const candidates: any[] = [];
-  if (ret && typeof ret === 'object') {
-    if (ret.avoidHeading !== undefined) candidates.push(ret.avoidHeading);
-    if (ret.workHeading !== undefined) candidates.push(ret.workHeading);
-    if (ret.checkpoint?.avoidHeading !== undefined) candidates.push(ret.checkpoint.avoidHeading);
+export function resolveAvoidHeading(
+  ret: unknown,
+  snapshot: SnapshotLike | UnknownRecord | null | undefined
+): { x: number; z: number } | undefined {
+  const candidates: unknown[] = [];
+  const retRec = asRecord(ret);
+  if (retRec) {
+    if (retRec.avoidHeading !== undefined) candidates.push(retRec.avoidHeading);
+    if (retRec.workHeading !== undefined) candidates.push(retRec.workHeading);
+    const retCp = asRecord(retRec.checkpoint);
+    if (retCp?.avoidHeading !== undefined) candidates.push(retCp.avoidHeading);
   }
-  if (Number.isFinite(snapshot?.yaw)) {
-    candidates.push(snapshot.yaw);
+  const yaw = asNumber(asRecord(snapshot)?.yaw);
+  if (yaw !== undefined) {
+    candidates.push(yaw);
   }
   for (const candidate of candidates) {
     const normalized = tryNormalizeAvoidHeading(candidate);
@@ -106,7 +264,7 @@ export function resolveAvoidHeading(ret: any, snapshot: any): any {
   return undefined;
 }
 
-export function isRoomAcquiringPlaybook(playbook: string, params: any): boolean {
+export function isRoomAcquiringPlaybook(playbook: string, params: ObjectiveParams | null | undefined): boolean {
   return (
     playbook === 'gather' ||
     playbook === 'tend' ||
@@ -115,13 +273,14 @@ export function isRoomAcquiringPlaybook(playbook: string, params: any): boolean 
   );
 }
 
-export function sanitizeBookState(raw: any, prev: any = null): Record<string, any> | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return prev ?? undefined;
-  const out: Record<string, any> = {};
+export function sanitizeBookState(raw: unknown, prev: BookState | null = null): BookState | undefined {
+  const rawRec = asRecord(raw);
+  if (!rawRec) return prev ?? undefined;
+  const out: BookState = {};
 
   const clusters: string[] = [];
   const clusterSeen = new Set<string>();
-  const addCluster = (v: any) => {
+  const addCluster = (v: unknown) => {
     if (typeof v !== 'string' && typeof v !== 'number') return;
     const s = clipStr(String(v), 32);
     if (!s || clusterSeen.has(s)) return;
@@ -129,12 +288,12 @@ export function sanitizeBookState(raw: any, prev: any = null): Record<string, an
     clusters.push(s);
   };
   if (Array.isArray(prev?.failedClusters)) prev.failedClusters.forEach(addCluster);
-  if (Array.isArray(raw.failedClusters)) raw.failedClusters.forEach(addCluster);
+  if (Array.isArray(rawRec.failedClusters)) rawRec.failedClusters.forEach(addCluster);
   if (clusters.length > 0) out.failedClusters = clusters.slice(-32);
 
   const dropIds: Array<number | string> = [];
   const dropSeen = new Set<string>();
-  const addDrop = (v: any) => {
+  const addDrop = (v: unknown) => {
     const val = typeof v === 'number' && Number.isSafeInteger(v)
       ? v
       : (typeof v === 'string' && v.length > 0 ? clipStr(v, 32) : null);
@@ -145,25 +304,35 @@ export function sanitizeBookState(raw: any, prev: any = null): Record<string, an
     dropIds.push(val);
   };
   if (Array.isArray(prev?.failedDropIds)) prev.failedDropIds.forEach(addDrop);
-  if (Array.isArray(raw.failedDropIds)) raw.failedDropIds.forEach(addDrop);
+  if (Array.isArray(rawRec.failedDropIds)) rawRec.failedDropIds.forEach(addDrop);
   if (dropIds.length > 0) out.failedDropIds = dropIds.slice(-32);
 
   const prevUsed = typeof prev?.blocksBrokenUsed === 'number' && Number.isFinite(prev.blocksBrokenUsed) && prev.blocksBrokenUsed >= 0
     ? Math.floor(prev.blocksBrokenUsed)
     : 0;
-  const rawUsedVal = raw.blocksBrokenUsed !== undefined ? raw.blocksBrokenUsed : raw.blocksBroken;
+  const rawUsedVal = rawRec.blocksBrokenUsed !== undefined ? rawRec.blocksBrokenUsed : rawRec.blocksBroken;
   const hasRawUsed = typeof rawUsedVal === 'number' && Number.isFinite(rawUsedVal) && rawUsedVal >= 0;
   if (hasRawUsed || prev?.blocksBrokenUsed !== undefined) {
     out.blocksBrokenUsed = Math.max(prevUsed, hasRawUsed ? Math.floor(rawUsedVal) : 0);
   }
-  const inventoryBaseline = prev?.inventoryBaseline ?? raw.inventoryBaseline;
-  if (Number.isSafeInteger(inventoryBaseline) && inventoryBaseline >= 0) out.inventoryBaseline = inventoryBaseline;
-  const placed = Math.max(prev?.blocksPlacedUsed ?? 0, raw.blocksPlacedUsed ?? 0);
+  const inventoryBaseline = prev?.inventoryBaseline ?? rawRec.inventoryBaseline;
+  if (typeof inventoryBaseline === 'number' && Number.isSafeInteger(inventoryBaseline) && inventoryBaseline >= 0) {
+    out.inventoryBaseline = inventoryBaseline;
+  }
+  const prevPlaced = typeof prev?.blocksPlacedUsed === 'number' ? prev.blocksPlacedUsed : 0;
+  const rawPlaced = typeof rawRec.blocksPlacedUsed === 'number' ? rawRec.blocksPlacedUsed : 0;
+  const placed = Math.max(prevPlaced, rawPlaced);
   if (Number.isSafeInteger(placed) && placed > 0) out.blocksPlacedUsed = placed;
-  const quotaBaseline = prev?.quotaBaseline ?? raw.quotaBaseline;
-  if (quotaBaseline && typeof quotaBaseline === 'object') {
-    out.quotaBaseline = Object.fromEntries(Object.entries(quotaBaseline)
-      .filter(([item,count])=>/^[a-z0-9_]{1,64}$/.test(item) && Number.isSafeInteger(count) && (count as number)>=0).slice(0,16));
+  const quotaBaseline = prev?.quotaBaseline ?? rawRec.quotaBaseline;
+  if (isRecord(quotaBaseline)) {
+    const cleanQuota: Record<string, number> = {};
+    for (const [item, count] of Object.entries(quotaBaseline)) {
+      if (/^[a-z0-9_]{1,64}$/.test(item) && typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) {
+        cleanQuota[item] = count;
+        if (Object.keys(cleanQuota).length >= 16) break;
+      }
+    }
+    out.quotaBaseline = cleanQuota;
   }
 
   if (Object.keys(out).length === 0) return prev ?? undefined;
@@ -171,10 +340,10 @@ export function sanitizeBookState(raw: any, prev: any = null): Record<string, an
   while (byteLen(out) > BOOK_STATE_MAX_BYTES) {
     const cLen = out.failedClusters?.length ?? 0;
     const dLen = out.failedDropIds?.length ?? 0;
-    if (cLen >= dLen && cLen > 0) {
+    if (cLen >= dLen && cLen > 0 && out.failedClusters) {
       out.failedClusters.shift();
       if (out.failedClusters.length === 0) delete out.failedClusters;
-    } else if (dLen > 0) {
+    } else if (dLen > 0 && out.failedDropIds) {
       out.failedDropIds.shift();
       if (out.failedDropIds.length === 0) delete out.failedDropIds;
     } else {
@@ -184,73 +353,91 @@ export function sanitizeBookState(raw: any, prev: any = null): Record<string, an
   return byteLen(out) <= BOOK_STATE_MAX_BYTES ? out : undefined;
 }
 
-export function extractMinToolTier(ret: any): number | undefined {
-  if (!ret || typeof ret !== 'object') return undefined;
-  const raw = ret.minToolTier;
+export function extractMinToolTier(ret: unknown): number | undefined {
+  const retRec = asRecord(ret);
+  if (!retRec) return undefined;
+  const raw = retRec.minToolTier;
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.floor(raw);
   if (typeof raw === 'string') {
     const key = raw.trim().toLowerCase();
-    if (Object.hasOwn(TOOL_TIER_NAMES, key)) return (TOOL_TIER_NAMES as Record<string, number>)[key];
+    if (Object.hasOwn(TOOL_TIER_NAMES, key)) return TOOL_TIER_NAMES[key];
     const parsed = Number(key);
     if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
   }
   return undefined;
 }
 
-export function extractRequestedTool(ret: any): string | undefined {
-  if (!ret || typeof ret !== 'object') return undefined;
-  for (const cand of [ret.needed_tool, ret.toolItem, ret.tool]) {
+export function extractRequestedTool(ret: unknown): string | undefined {
+  const retRec = asRecord(ret);
+  if (!retRec) return undefined;
+  for (const cand of [retRec.needed_tool, retRec.toolItem, retRec.tool]) {
     if (typeof cand === 'string' && cand.trim().length > 0) return cand.trim();
   }
   return undefined;
 }
 
-export function requiresUnauthorizedDiamonds(ret: any, objectiveParams: any, policy: any, { wantsTool = false }: { wantsTool?: boolean } = {}): boolean {
+export function requiresUnauthorizedDiamonds(
+  ret: unknown,
+  objectiveParams: ObjectiveParams | null | undefined,
+  policy: MissionPolicyLike | null | undefined,
+  { wantsTool = false }: { wantsTool?: boolean } = {}
+): boolean {
   const allowed = Boolean(objectiveParams?.allowDiamondCraft === true || policy?.allowDiamondCraft === true);
   if (allowed) return false;
-  const needed = extractRequestedTool(ret) ?? objectiveParams?.toolItem ?? objectiveParams?.tool ?? null;
+  const retRec = asRecord(ret);
+  const needed = extractRequestedTool(retRec) ?? objectiveParams?.toolItem ?? objectiveParams?.tool ?? null;
   if (typeof needed === 'string' && (needed.includes('diamond') || needed.includes('netherite'))) return true;
-  const tier = extractMinToolTier(ret);
+  const tier = extractMinToolTier(retRec);
   if (tier !== undefined && tier >= 4) return true;
-  if (ret?.requiresDiamond === true) return true;
-  if (Array.isArray(ret?.missing_materials) && ret.missing_materials.includes('diamond')) return true;
+  if (retRec?.requiresDiamond === true) return true;
+  if (Array.isArray(retRec?.missing_materials) && retRec.missing_materials.includes('diamond')) return true;
   if (wantsTool) {
     if (typeof objectiveParams?.item === 'string' && DIAMOND_TOOL_TARGETS.has(objectiveParams.item)) return true;
     if (
       Array.isArray(objectiveParams?.items) &&
       objectiveParams.items.length > 0 &&
-      objectiveParams.items.every((it: any) => typeof it === 'string' && DIAMOND_TOOL_TARGETS.has(it))
+      objectiveParams.items.every((it: unknown) => typeof it === 'string' && DIAMOND_TOOL_TARGETS.has(it))
     ) {
       return true;
     }
-    const decisions = Array.isArray(ret?.decision) ? ret.decision : (typeof ret?.decision === 'string' ? [ret.decision] : []);
-    if (decisions.some((d: any) => typeof d === 'string' && /(?:tier_[45]\b|diamond_pickaxe|diamond)/i.test(d))) {
+    const decisions = Array.isArray(retRec?.decision)
+      ? retRec.decision
+      : (typeof retRec?.decision === 'string' ? [retRec.decision] : []);
+    if (decisions.some((d: unknown) => typeof d === 'string' && /(?:tier_[45]\b|diamond_pickaxe|diamond)/i.test(d))) {
       return true;
     }
   }
   return false;
 }
 
-export function requiresCrossDimension(ret: any, objectiveParams: any, policy: any): boolean {
+export function requiresCrossDimension(
+  ret: unknown,
+  objectiveParams: ObjectiveParams | null | undefined,
+  policy: MissionPolicyLike | null | undefined
+): boolean {
   const allowed = Boolean(objectiveParams?.allowDimensionTravel === true || policy?.allowDimensionTravel === true);
   if (allowed) return false;
-  return Boolean(ret?.cross_dimension === true || ret?.requires_dimension_travel === true);
+  const retRec = asRecord(ret);
+  return Boolean(retRec?.cross_dimension === true || retRec?.requires_dimension_travel === true);
 }
 
-export function compactConfirmedForEscalation(confirmed: any): Record<string, number> {
-  if (!confirmed || typeof confirmed !== 'object') return {};
-  const entries = Object.entries(confirmed).filter(([, v]) => typeof v === 'number' && Number.isFinite(v) && v > 0);
-  if (entries.length <= 3) return Object.fromEntries(entries) as Record<string, number>;
-  const total = entries.reduce((sum, [, v]) => sum + (v as number), 0);
+export function compactConfirmedForEscalation(confirmed: unknown): Record<string, number> {
+  if (!isRecord(confirmed)) return {};
+  const entries: Array<[string, number]> = [];
+  for (const [k, v] of Object.entries(confirmed)) {
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) entries.push([k, v]);
+  }
+  if (entries.length <= 3) return Object.fromEntries(entries);
+  const total = entries.reduce((sum, [, v]) => sum + v, 0);
   return { total };
 }
 
-export function compactRemainingForEscalation(remaining: any): any {
+export function compactRemainingForEscalation(remaining: unknown): number | boolean | string | UnknownRecord | null {
   if (remaining === undefined) return null;
   if (remaining === null || typeof remaining === 'number' || typeof remaining === 'boolean') return remaining;
   if (typeof remaining === 'string') return clipStr(remaining, 48);
   if (Array.isArray(remaining)) return remaining.length;
-  if (typeof remaining === 'object') {
+  if (isRecord(remaining)) {
     if (typeof remaining.count === 'number') return remaining.count;
     const entries = Object.entries(remaining).slice(0, 2);
     return Object.fromEntries(entries);
@@ -258,13 +445,13 @@ export function compactRemainingForEscalation(remaining: any): any {
   return null;
 }
 
-export function formatEscalationDecision(decision: any, reason: any): string | string[] {
+export function formatEscalationDecision(decision: unknown, reason: unknown): string | string[] {
   if (typeof decision === 'string' && decision.trim().length > 0) {
     return clipStr(decision.trim(), 64);
   }
   if (Array.isArray(decision)) {
     const parts = decision
-      .filter((d) => typeof d === 'string' && d.trim().length > 0)
+      .filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
       .map((d) => clipStr(d.trim(), 48))
       .slice(0, 2);
     if (parts.length > 0) return parts;
@@ -283,33 +470,24 @@ export function buildCompactEscalationReceipt({
   readiness,
   deficits,
   blocker,
-}: {
-  playbook?: any;
-  checkpoint?: any;
-  confirmed?: any;
-  remaining?: any;
-  reason?: any;
-  attempts?: any;
-  decision?: any;
-  readiness?: any;
-  deficits?: any;
-  blocker?: any;
-} = {}): Record<string, any> {
-  const out: Record<string, any> = {
+}: CompactEscalationInput = {}): EscalationReceipt {
+  const cpAttempts = asNumber(checkpoint?.attempts);
+  const resolvedAttempts = asNumber(attempts) ?? cpAttempts ?? 1;
+  const out: EscalationReceipt = {
     status: 'escalate',
     playbook: String(playbook ?? 'unknown'),
     checkpoint: {
       book: String(checkpoint?.book ?? playbook ?? 'unknown'),
-      ...(Number.isFinite(checkpoint?.attempts) ? { step: checkpoint.attempts } : {}),
+      ...(cpAttempts !== undefined ? { step: cpAttempts } : {}),
     },
     confirmed: compactConfirmedForEscalation(confirmed ?? checkpoint?.confirmed),
     remaining: compactRemainingForEscalation(remaining ?? checkpoint?.remaining),
     reason: clipStr(String(reason ?? 'unrecoverable_blocker'), 64),
-    attempts: Number.isFinite(attempts) ? attempts : (checkpoint?.attempts ?? 1),
+    attempts: resolvedAttempts,
     decision: formatEscalationDecision(decision, reason),
   };
-  if (readiness && typeof readiness === 'object' && !Array.isArray(readiness)) {
-    const r: Record<string, any> = {};
+  if (isRecord(readiness)) {
+    const r: UnknownRecord = {};
     for (const [k, v] of Object.entries(readiness).slice(0, 8)) {
       r[k] = typeof v === 'string' ? clipStr(v, 32) : v;
     }
@@ -317,8 +495,8 @@ export function buildCompactEscalationReceipt({
   }
   if (Array.isArray(deficits) && deficits.length > 0) {
     out.deficits = deficits.slice(0, 8).map((d) => (typeof d === 'string' ? clipStr(d, 40) : cloneJsonSafe(d)));
-  } else if (deficits && typeof deficits === 'object' && !Array.isArray(deficits) && Object.keys(deficits).length > 0) {
-    const d: Record<string, any> = {};
+  } else if (isRecord(deficits) && Object.keys(deficits).length > 0) {
+    const d: UnknownRecord = {};
     for (const [k, v] of Object.entries(deficits).slice(0, 8)) d[k] = typeof v === 'string' ? clipStr(v, 32) : v;
     out.deficits = d;
   }
@@ -333,10 +511,11 @@ export function buildCompactEscalationReceipt({
   out.decision = Array.isArray(out.decision)
     ? clipStr(out.decision[0] ?? 'replan_or_abort', 32)
     : clipStr(out.decision, 32);
-  if (out.blocker && typeof out.blocker === 'object') {
+  const blockerRec = asRecord(out.blocker);
+  if (blockerRec) {
     out.blocker = {
-      ...(out.blocker.reason ? { reason: clipStr(String(out.blocker.reason), 32) } : {}),
-      ...(out.blocker.at ? { at: out.blocker.at } : {}),
+      ...(blockerRec.reason ? { reason: clipStr(String(blockerRec.reason), 32) } : {}),
+      ...(blockerRec.at !== undefined ? { at: blockerRec.at } : {}),
     };
   }
   if (byteLen(out) <= ESCALATION_MAX_BYTES) return out;
@@ -362,7 +541,7 @@ export function buildCompactEscalationReceipt({
   return out;
 }
 
-export function suggestEscalationDecision(reason: any): string {
+export function suggestEscalationDecision(reason: unknown): string {
   switch (reason) {
     case 'unknown_effects':
     case 'unconfirmed_effect':
@@ -417,7 +596,10 @@ export function suggestEscalationDecision(reason: any): string {
   }
 }
 
-export function isMakeRoomAuthorized(policy: any, objectiveParams: any): boolean {
+export function isMakeRoomAuthorized(
+  policy: MissionPolicyLike | null | undefined,
+  objectiveParams: ObjectiveParams | null | undefined
+): boolean {
   if (objectiveParams?.allowMakeRoom === false) return false;
   return policy?.allowAutoDrop !== false;
 }
@@ -432,147 +614,140 @@ export function evaluateRecoveryRule({
   attemptedStrategies,
   failedStrategies,
   sustainCraftCount,
-}: {
-  objectivePlaybook: string;
-  objectiveParams: any;
-  ret: any;
-  snapshot: any;
-  toolSnapshot: any;
-  policy: any;
-  attemptedStrategies: Set<string>;
-  failedStrategies: Set<string>;
-  sustainCraftCount: number;
-}): Record<string, any> {
-    const retObj = ret && typeof ret === 'object' ? ret : null;
-    const reason = typeof retObj?.reason === 'string' ? retObj.reason : null;
-    const status = typeof retObj?.status === 'string' ? retObj.status : null;
-    const needs = Array.isArray(retObj?.needs) ? retObj.needs : [];
+}: EvaluateRecoveryRuleInput): RecoveryRuleResult {
+  const retObj = asRecord(ret);
+  const reason = typeof retObj?.reason === 'string' ? retObj.reason : null;
+  const status = typeof retObj?.status === 'string' ? retObj.status : null;
+  const needs = Array.isArray(retObj?.needs) ? retObj.needs : [];
 
-    if (reason === 'diamond_craft_requires_authorization') {
-      return { action: 'escalate', reason: 'diamond_craft_requires_approval' };
-    }
-    if (reason && UNRECOVERABLE_REASONS.has(reason)) {
-      return { action: 'escalate', reason };
-    }
-    if (requiresCrossDimension(retObj, objectiveParams, policy)) {
-      return { action: 'escalate', reason: 'cross_dimension_forbidden' };
-    }
+  if (reason === 'diamond_craft_requires_authorization') {
+    return { action: 'escalate', reason: 'diamond_craft_requires_approval' };
+  }
+  if (reason && UNRECOVERABLE_REASONS.has(reason)) {
+    return { action: 'escalate', reason };
+  }
+  if (requiresCrossDimension(retObj, objectiveParams, policy)) {
+    return { action: 'escalate', reason: 'cross_dimension_forbidden' };
+  }
 
-    const wantsTool =
-      TOOL_BLOCK_REASONS.has(reason) ||
-      status === 'need_tool' ||
-      needs.includes('tool');
-    const needsUnauthorizedDiamonds =
-      wantsTool && requiresUnauthorizedDiamonds(retObj, objectiveParams, policy, { wantsTool: true });
+  const wantsTool =
+    Boolean(reason && TOOL_BLOCK_REASONS.has(reason)) ||
+    status === 'need_tool' ||
+    needs.includes('tool');
+  const needsUnauthorizedDiamonds =
+    wantsTool && requiresUnauthorizedDiamonds(retObj, objectiveParams, policy, { wantsTool: true });
 
-    const regenMinFood = Number.isFinite(policy?.regenMinFood)
-      ? policy.regenMinFood
-      : SURVIVAL_RULES_1201.REGEN_MIN_FOOD;
-    const wantsFood =
-      FOOD_BLOCK_REASONS.has(reason) ||
-      needs.includes('food') ||
-      (PHYSICAL_PLAYBOOKS.has(objectivePlaybook) &&
-        snapshot &&
-        (((Number.isFinite(snapshot.health) && snapshot.health <= DEFAULT_FOOD_MIN_HEALTH) &&
-          (snapshot.food ?? 20) < regenMinFood) ||
-         (Number.isFinite(snapshot.food) && snapshot.food <= DEFAULT_FOOD_MIN_LEVEL)));
+  const regenMinFood = asNumber(policy?.regenMinFood) ?? SURVIVAL_RULES_1201.REGEN_MIN_FOOD;
+  const snapRec = asRecord(snapshot);
+  const snapHealth = asNumber(snapRec?.health);
+  const snapFood = asNumber(snapRec?.food);
+  const wantsFood =
+    Boolean(reason && FOOD_BLOCK_REASONS.has(reason)) ||
+    needs.includes('food') ||
+    (PHYSICAL_PLAYBOOKS.has(objectivePlaybook) &&
+      snapRec !== null &&
+      (((snapHealth !== undefined && snapHealth <= DEFAULT_FOOD_MIN_HEALTH) &&
+        (snapFood ?? 20) < regenMinFood) ||
+        (snapFood !== undefined && snapFood <= DEFAULT_FOOD_MIN_LEVEL)));
 
-    if (wantsFood && !failedStrategies.has('sustain:food') && !attemptedStrategies.has('sustain:food')) {
-      if (hasAuthorizedFood(snapshot, toolSnapshot, policy)) {
-        return {
-          action: 'recover',
-          strategyKey: 'sustain:food',
-          segment: {
-            playbook: 'sustain',
-            params: { needs: ['food'] },
-            isRecovery: true,
-            strategyKey: 'sustain:food',
-          },
-        };
-      }
-      if (FOOD_BLOCK_REASONS.has(reason) || needs.includes('food')) {
-        return { action: 'escalate', reason: reason ?? 'low_food' };
-      }
-    }
-
-    const wantsRoom =
-      ROOM_BLOCK_REASONS.has(reason) ||
-      status === 'make_room' ||
-      status === 'need_room' ||
-      needs.includes('make_room') ||
-      needs.includes('room') ||
-      (objectiveParams?.recoverDrops !== true && isRoomAcquiringPlaybook(objectivePlaybook, objectiveParams) && snapshot?.emptySlots === 0);
-
-    if (wantsRoom && !failedStrategies.has('transfer:make_room') && !attemptedStrategies.has('transfer:make_room')) {
-      if (isMakeRoomAuthorized(policy, objectiveParams)) {
-        const avoidHeading = resolveAvoidHeading(retObj, snapshot);
-        return {
-          action: 'recover',
-          strategyKey: 'transfer:make_room',
-          segment: {
-            playbook: 'transfer',
-            params: {
-              mode: 'make_room',
-              ...(avoidHeading !== undefined && { avoidHeading }),
-            },
-            isRecovery: true,
-            strategyKey: 'transfer:make_room',
-          },
-        };
-      }
-      if (ROOM_BLOCK_REASONS.has(reason) || status === 'make_room' || status === 'need_room' || snapshot?.emptySlots === 0) {
-        return { action: 'escalate', reason: reason ?? 'inventory_full' };
-      }
-    }
-
-    if (wantsTool && !failedStrategies.has('sustain:tool') && !attemptedStrategies.has('sustain:tool')) {
-      const toolCraftDisabled = objectiveParams?.allowToolCraft === false;
-      if (!toolCraftDisabled && sustainCraftCount >= DEFAULT_MAX_SUSTAIN_TOOL_SEGMENTS) {
-        return { action: 'escalate', reason: reason ?? 'tool_craft_budget_exhausted' };
-      }
-      const toolNeeds = Array.isArray(retObj?.needs) && retObj.needs.length ? retObj.needs : ['tool'];
-      const requestedTool = extractRequestedTool(retObj);
-      const minToolTier = extractMinToolTier(retObj);
-      const minDurability = retObj?.minDurability ?? objectiveParams?.minDurability;
-      const diamondAuthorized = Boolean(
-        !toolCraftDisabled && (objectiveParams?.allowDiamondCraft === true || policy?.allowDiamondCraft === true)
-      );
-      const forwardedCraftBudget = Array.isArray(objectiveParams?.craftBudget)
-        ? (diamondAuthorized
-            ? [...objectiveParams.craftBudget]
-            : objectiveParams.craftBudget.filter((m: any) => m !== 'diamond'))
-        : null;
+  if (wantsFood && !failedStrategies.has('sustain:food') && !attemptedStrategies.has('sustain:food')) {
+    if (hasAuthorizedFood(snapshot, toolSnapshot, policy)) {
       return {
         action: 'recover',
-        strategyKey: 'sustain:tool',
-        isToolCraft: !toolCraftDisabled,
+        strategyKey: 'sustain:food',
         segment: {
           playbook: 'sustain',
-          params: {
-            needs: toolNeeds,
-            ...(requestedTool ? { toolItem: requestedTool } : {}),
-            ...(minToolTier !== undefined ? { minToolTier } : {}),
-            ...(Number.isFinite(minDurability) && minDurability > 0 && { minDurability }),
-            allowChestSearch: true,
-            ...(toolCraftDisabled ? { maxCrafts: 0 } : {}),
-            ...(forwardedCraftBudget ? { craftBudget: forwardedCraftBudget } : {}),
-            ...(diamondAuthorized ? { allowDiamondCraft: true } : {}),
-          },
+          params: { needs: ['food'] },
           isRecovery: true,
-          strategyKey: 'sustain:tool',
-          toolCraftDisabled,
-          needsUnauthorizedDiamonds,
+          strategyKey: 'sustain:food',
         },
       };
     }
-
-    if (needsUnauthorizedDiamonds && (failedStrategies.has('sustain:tool') || attemptedStrategies.has('sustain:tool'))) {
-      return { action: 'escalate', reason: 'diamond_craft_requires_approval' };
+    if ((reason && FOOD_BLOCK_REASONS.has(reason)) || needs.includes('food')) {
+      return { action: 'escalate', reason: reason ?? 'low_food' };
     }
+  }
 
-    if (status === 'escalate') {
-      return { action: 'escalate', reason: reason ?? 'playbook_escalated' };
+  const emptySlots = snapRec?.emptySlots;
+  const wantsRoom =
+    Boolean(reason && ROOM_BLOCK_REASONS.has(reason)) ||
+    status === 'make_room' ||
+    status === 'need_room' ||
+    needs.includes('make_room') ||
+    needs.includes('room') ||
+    (objectiveParams?.recoverDrops !== true && isRoomAcquiringPlaybook(objectivePlaybook, objectiveParams) && emptySlots === 0);
+
+  if (wantsRoom && !failedStrategies.has('transfer:make_room') && !attemptedStrategies.has('transfer:make_room')) {
+    if (isMakeRoomAuthorized(policy, objectiveParams)) {
+      const avoidHeading = resolveAvoidHeading(retObj, snapshot);
+      return {
+        action: 'recover',
+        strategyKey: 'transfer:make_room',
+        segment: {
+          playbook: 'transfer',
+          params: {
+            mode: 'make_room',
+            ...(avoidHeading !== undefined && { avoidHeading }),
+          },
+          isRecovery: true,
+          strategyKey: 'transfer:make_room',
+        },
+      };
     }
+    if ((reason && ROOM_BLOCK_REASONS.has(reason)) || status === 'make_room' || status === 'need_room' || emptySlots === 0) {
+      return { action: 'escalate', reason: reason ?? 'inventory_full' };
+    }
+  }
 
-    return { action: 'none', reason };
+  if (wantsTool && !failedStrategies.has('sustain:tool') && !attemptedStrategies.has('sustain:tool')) {
+    const toolCraftDisabled = objectiveParams?.allowToolCraft === false;
+    if (!toolCraftDisabled && sustainCraftCount >= DEFAULT_MAX_SUSTAIN_TOOL_SEGMENTS) {
+      return { action: 'escalate', reason: reason ?? 'tool_craft_budget_exhausted' };
+    }
+    const toolNeeds = needs.length ? needs : ['tool'];
+    const requestedTool = extractRequestedTool(retObj);
+    const minToolTier = extractMinToolTier(retObj);
+    const rawMinDurability = retObj?.minDurability ?? objectiveParams?.minDurability;
+    const minDurability = asNumber(rawMinDurability);
+    const diamondAuthorized = Boolean(
+      !toolCraftDisabled && (objectiveParams?.allowDiamondCraft === true || policy?.allowDiamondCraft === true)
+    );
+    const forwardedCraftBudget = Array.isArray(objectiveParams?.craftBudget)
+      ? (diamondAuthorized
+          ? [...objectiveParams.craftBudget]
+          : objectiveParams.craftBudget.filter((m: unknown) => m !== 'diamond'))
+      : null;
+    return {
+      action: 'recover',
+      strategyKey: 'sustain:tool',
+      isToolCraft: !toolCraftDisabled,
+      segment: {
+        playbook: 'sustain',
+        params: {
+          needs: toolNeeds,
+          ...(requestedTool ? { toolItem: requestedTool } : {}),
+          ...(minToolTier !== undefined ? { minToolTier } : {}),
+          ...(minDurability !== undefined && minDurability > 0 && { minDurability }),
+          allowChestSearch: true,
+          ...(toolCraftDisabled ? { maxCrafts: 0 } : {}),
+          ...(forwardedCraftBudget ? { craftBudget: forwardedCraftBudget } : {}),
+          ...(diamondAuthorized ? { allowDiamondCraft: true } : {}),
+        },
+        isRecovery: true,
+        strategyKey: 'sustain:tool',
+        toolCraftDisabled,
+        needsUnauthorizedDiamonds,
+      },
+    };
+  }
+
+  if (needsUnauthorizedDiamonds && (failedStrategies.has('sustain:tool') || attemptedStrategies.has('sustain:tool'))) {
+    return { action: 'escalate', reason: 'diamond_craft_requires_approval' };
+  }
+
+  if (status === 'escalate') {
+    return { action: 'escalate', reason: reason ?? 'playbook_escalated' };
+  }
+
+  return { action: 'none', reason };
 }

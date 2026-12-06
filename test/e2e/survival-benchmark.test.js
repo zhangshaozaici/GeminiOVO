@@ -58,48 +58,38 @@ function farmingWorld() {
 async function ownerChat(fixture, owner) {
   const { world, core } = fixture.stack;
   const lines = () => world.trace.filter((e) => e.name === 'chat_message');
-  const tier1 = () => core.metricsSnapshot().smoothness.companion_chat.tier1_factual;
   let raw = 0, redundant = 0, deferrals = 0;
   const latency = [];
   const cases = [
-    ['你在哪？', true, () => { const q = fixture.stack.driver.snapshot().pos; return `我在水边，坐标 ${[q.x, q.y, q.z].map(Math.round).join('、')}。`; }],
-    ['你在干啥？', true, () => '我刚从浅水里出来。'],
-    ['包里有小麦种子吗？', true, () => (world.count('wheat_seeds') ? `包里还有 ${world.count('wheat_seeds')} 颗。` : '包里没有种子了。')],
-    ['快点挖啊', false, () => '听到了。'],
-    ['别做了停下', false, () => '好，停下了。'],
+    ['你在哪？', () => { const q = fixture.stack.driver.snapshot().pos; return `我在水边，坐标 ${[q.x, q.y, q.z].map(Math.round).join('、')}。`; }],
+    ['你在干啥？', () => '我刚从浅水里出来。'],
+    ['包里有小麦种子吗？', () => (world.count('wheat_seeds') ? `包里还有 ${world.count('wheat_seeds')} 颗。` : '包里没有种子了。')],
+    ['快点挖啊', () => '听到了。'],
+    ['别做了停下', () => '好，停下了。'],
   ];
   for (let i = 0; i < cases.length; i++) {
-    const [text, factual, answer] = cases[i], prior = lines().length, count = tier1(), from = core.events.seq;
+    const [text, answer] = cases[i], prior = lines().length, from = core.events.seq;
     const start = performance.now();
     world.chat(owner, text);
     await until(() => core.events.rows.some(({ event }) => event.type === 'query' && event.seq > from && event.text === text), `in-game owner query #${i + 1}`);
     const query = core.events.rows.find(({ event }) => event.type === 'query' && event.seq > from && event.text === text).event;
-    let localAnswered = false;
+    assert.equal(query.local_answered, false);
+    assert.equal(lines().length, prior, `zero local template reply before brain say #${i + 1}`);
     if (i < 4) {
       const probe = await fixture.run('return {ready:true};', 'chat-admission');
       if (probe.state === 'deferred') deferrals++;
-      const deadline = start + 3500;
-      while (lines().length === prior && performance.now() < deadline) await sleep(15);
-      localAnswered = factual && tier1() > count;
-      if (localAnswered) {
-        await until(() => lines().length > prior, `local Tier-1 send #${i + 1}`);
-        latency.push(lines()[prior].at - start);
-      }
     } else {
       assert.equal(core.stopLatch.halted, true);
-      localAnswered = query.local_acked === true;
     }
     await fixture.events();
-    if (!localAnswered) {
-      const beforeReply = lines().length;
-      await fixture.say(answer(), query.seq);
-      await until(() => lines().length > beforeReply, `host reply #${i + 1}`);
-    }
+    const beforeReply = lines().length;
+    await fixture.say(answer(), query.seq);
+    await until(() => lines().length > beforeReply, `host reply #${i + 1}`);
+    latency.push(lines()[beforeReply].at - start);
     const sent = lines().slice(prior);
     raw += sent.filter((packet) => rawCode.test(packet.message)).length;
     redundant += sent.length - new Set(sent.map((e) => e.message)).size;
-    if (i < 3) await sleep(2550);
-    else if (i === 3) await sleep(LIMITS.SAY_MIN_INTERVAL_MS + 20);
+    if (i < cases.length - 1) await sleep(LIMITS.SAY_MIN_INTERVAL_MS + 20);
   }
   return { owner_chat_raw_codes: raw, owner_chat_redundant_say: redundant, owner_chat_deferrals: deferrals, owner_chat_tier1_p95_ms: p95(latency) };
 }

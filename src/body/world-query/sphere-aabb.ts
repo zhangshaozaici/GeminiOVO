@@ -1,16 +1,24 @@
+import type { EnumerateSectionsOptions, SectionCoordEntry, Vec3Like } from './types.js';
+
 export const SECTION_SIZE = 16;
 export const DEFAULT_MIN_Y = -64;
 export const DEFAULT_WORLD_HEIGHT = 384;
 
-export const sectionCoord = (v: any) => Math.floor(v / SECTION_SIZE);
-export const sectionKey = (sx: any, sy: any, sz: any) => `${sx},${sy},${sz}`;
-export const columnKey = (cx: any, cz: any) => `${cx},${cz}`;
+export const sectionCoord = (v: number): number => Math.floor(v / SECTION_SIZE);
+export const sectionKey = (sx: number, sy: number, sz: number): string => `${sx},${sy},${sz}`;
+export const columnKey = (cx: number, cz: number): string => `${cx},${cz}`;
 
 /**
  * Computes the squared Euclidean distance from `origin` to the integer-cell AABB
  * [sx*16 .. sx*16+15] x [sy*16 .. sy*16+15] x [sz*16 .. sz*16+15].
  */
-export function sectionMinDistSq(origin: any, sx: any, sy: any, sz: any, centerOffset = 0) {
+export function sectionMinDistSq(
+  origin: Vec3Like,
+  sx: number,
+  sy: number,
+  sz: number,
+  centerOffset = 0,
+): number {
   const minX = sx * SECTION_SIZE + centerOffset;
   const maxX = minX + 15;
   const minY = sy * SECTION_SIZE + centerOffset;
@@ -31,10 +39,10 @@ export function sectionMinDistSq(origin: any, sx: any, sy: any, sz: any, centerO
 const MAX_WORLD_COORD = 30_000_000;
 
 export function enumerateIntersectingSections(
-  origin: any,
-  radius: any,
-  { minY = DEFAULT_MIN_Y, maxY = DEFAULT_MIN_Y + DEFAULT_WORLD_HEIGHT, centerOffset = 0 } = {}
-) {
+  origin: Vec3Like | null | undefined,
+  radius: number,
+  { minY = DEFAULT_MIN_Y, maxY = DEFAULT_MIN_Y + DEFAULT_WORLD_HEIGHT, centerOffset = 0 }: EnumerateSectionsOptions = {},
+): SectionCoordEntry[] {
   if (!origin || !Number.isFinite(origin.x) || !Number.isFinite(origin.y) || !Number.isFinite(origin.z)) return [];
   if (Math.abs(origin.x) > MAX_WORLD_COORD || Math.abs(origin.y) > MAX_WORLD_COORD || Math.abs(origin.z) > MAX_WORLD_COORD) return [];
   if (!Number.isFinite(radius) || radius < 0 || radius > MAX_WORLD_COORD) return [];
@@ -50,7 +58,7 @@ export function enumerateIntersectingSections(
   const maxSz = Math.floor((origin.z - centerOffset + radius + tol) / SECTION_SIZE);
 
   const rSq = radius * radius + 1e-9;
-  const sections = [];
+  const sections: SectionCoordEntry[] = [];
   for (let sx = minSx; sx <= maxSx; sx++) {
     for (let sy = minSy; sy <= maxSy; sy++) {
       for (let sz = minSz; sz <= maxSz; sz++) {
@@ -62,7 +70,7 @@ export function enumerateIntersectingSections(
     }
   }
   sections.sort(
-    (a, b) => a.minDistSq - b.minDistSq || a.sx - b.sx || a.sy - b.sy || a.sz - b.sz
+    (a, b) => a.minDistSq - b.minDistSq || a.sx - b.sx || a.sy - b.sy || a.sz - b.sz,
   );
   return sections;
 }

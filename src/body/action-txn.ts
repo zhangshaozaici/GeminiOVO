@@ -2,25 +2,402 @@ import { isDeepStrictEqual } from 'node:util';
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../contracts/index.js';
 import { diffSlotSnapshots, extractItemDamage } from './inventory/player-slots.js';
 import { key as cellKey } from './navigation/terrain.js';
-import { notSent } from './placement-verifier.js';
+import {
+  notSent,
+  resolveBodyBot,
+  resolveBodyDimension,
+  type InvTokenEntry,
+  type LateMatchResult,
+  type PlacementVerifier,
+  type WriteFenceEntry,
+} from './placement-verifier.js';
+import type {
+  MineflayerBotLike,
+  UnknownRecord,
+  Vec3Like,
+  WindowLike,
+} from './protocol/types.js';
+import { asRecord, asString, errorMessage } from './protocol/types.js';
+import { offClientPacket, onClientPacket } from './protocol/protocol-adapter.js';
 
-export function createMutationRecord() {
-  const mutations: any[] = [];
-  let observedPose: any = null, edits = {};
+const MAX_WINDOW_TITLE_LEN = 128;
+const BED_ACTIONBAR_MAP: Record<string, { kind: 'reject' | 'confirm'; reason: string }> = {
+  'block.minecraft.bed.no_sleep': { kind: 'reject', reason: 'not_night_or_thunder' },
+  'block.minecraft.bed.not_safe': { kind: 'reject', reason: 'monsters_nearby' },
+  'block.minecraft.bed.too_far_away': { kind: 'reject', reason: 'bed_too_far' },
+  'block.minecraft.bed.occupied': { kind: 'reject', reason: 'bed_occupied' },
+  'block.minecraft.bed.obstructed': { kind: 'reject', reason: 'bed_obstructed' },
+  'sleep.players_sleeping': { kind: 'confirm', reason: 'waiting_other_players' },
+  'sleep.skipping_night': { kind: 'confirm', reason: 'skipping_night' },
+};
+
+export interface MutationHandle {
+  kind: string;
+  id: number;
+  status: 'pending' | 'confirmed' | 'rejected';
+  reason?: string;
+  cellKey?: string;
+  [key: string]: unknown;
+}
+
+export type MutationSummary = {
+  inputsSent: number;
+  pendingCount: number;
+  confirmedCount: number;
+  rejectedCount: number;
+  isDry: boolean;
+  hasPending: boolean;
+  hasConfirmed: boolean;
+  observedPose: Vec3Like | null;
+  edits: Record<string, number>;
+};
+
+export type MutationRecord = {
+  inputsSent: number;
+  markInput(): void;
+  beginMutation(meta?: UnknownRecord): MutationHandle;
+  confirmMutation(handle: MutationHandle): void;
+  rejectMutation(handle: MutationHandle, reason?: string): void;
+  recordObservedPose(pos: Vec3Like | null | undefined): void;
+  recordEdits(next: Record<string, number> | UnknownRecord): void;
+  hasPendingMutation(): boolean;
+  hasConfirmedMutation(): boolean;
+  isDry(): boolean;
+  summary(): MutationSummary;
+};
+
+interface OperationMutationTracker {
+  mutationRecord: MutationRecord | UnknownRecord | undefined;
+  dispatched: boolean;
+  mutated: boolean;
+}
+
+export interface DerivedOperationContext {
+  _dispatched: boolean;
+  _mutated: boolean;
+  mutationRecord?: MutationRecord | UnknownRecord;
+  derive(next?: UnknownRecord): UnknownRecord & DerivedOperationContext;
+  _onDispatched: () => void;
+  markDispatched: () => void;
+  markMutated: () => void;
+  [key: string]: unknown;
+}
+
+export interface BlockSnapshotEntry {
+  pos: Vec3Like;
+  state: string | null;
+  stateId: number | null;
+  properties: UnknownRecord;
+}
+
+export interface ObservedBlockChange {
+  pos: Vec3Like;
+  beforeState: string | null;
+  beforeStateId: number | null;
+  afterState: string | null;
+  afterStateId: number | null;
+  properties: UnknownRecord;
+}
+
+export interface SlotDiffEntry {
+  slot: number | null;
+  before: UnknownRecord | null;
+  after: UnknownRecord | null;
+  countDelta: number;
+  damageDelta: number | null;
+  transformed: boolean;
+  [key: string]: unknown;
+}
+
+export interface VitalsSnapshot {
+  health: number | null;
+  food: number | null;
+  saturation: number | null;
+}
+
+export interface WindowOpenedSnapshot {
+  id: number;
+  generation: number;
+  type: string | number | null;
+  title: string | null;
+  slotCount: number | null;
+}
+
+export interface VitalsDeltaSnapshot {
+  healthBefore: number | null;
+  healthAfter: number | null;
+  foodBefore: number | null;
+  foodAfter: number | null;
+}
+
+export interface EntityDeltaSnapshot {
+  mounted: boolean;
+  vehicleId: number | null;
+}
+
+export interface ActionTxnObserved {
+  changedBlocks: ObservedBlockChange[];
+  changedSlots: SlotDiffEntry[];
+  windowOpened: WindowOpenedSnapshot | null;
+  windowOpenPending: boolean;
+  vitalsDelta: VitalsDeltaSnapshot | null;
+  entityDelta: EntityDeltaSnapshot | null;
+  slept: boolean;
+  sleepNote: string | null;
+  truncated: boolean;
+}
+
+export interface ActionTxnReceipt {
+  status?: string;
+  dispatch: string;
+  effects: string;
+  goalMet: boolean | null;
+  confirmed?: boolean;
+  observed: ActionTxnObserved;
+  missingEvidence: string[];
+  fencedCells: Vec3Like[];
+  reason?: string;
+  [key: string]: unknown;
+}
+
+interface ExpectedBlockSpec {
+  states: string[] | null;
+  props: UnknownRecord | null;
+}
+
+interface BlockPacketLike {
+  pos?: Vec3Like;
+  epoch?: number;
+  dimension?: string | null;
+  rawName?: string | null;
+  state?: string | null;
+  stateId?: number | null;
+  properties?: UnknownRecord | null;
+  [key: string]: unknown;
+}
+
+interface MatchVerdict {
+  matched: boolean;
+  missing: string[];
+}
+
+interface ExternalInvCaptureLike {
+  startTokenSeq: number;
+  end(): void;
+}
+
+export interface ActionTxnPlacementVerifierLike {
+  setSlotSnapshotProvider?(fn: () => Map<number, UnknownRecord>): void;
+  reserveExternalWrite(opts: Parameters<PlacementVerifier['reserveExternalWrite']>[0]): WriteFenceEntry;
+  releaseExternalWrite(handle: WriteFenceEntry | null | undefined): void;
+  holdExternalWrite(handle: WriteFenceEntry | null | undefined): boolean;
+  beginExternalGeometry?(handle: WriteFenceEntry | null | undefined): boolean;
+  confirmGeometryCell?(key: string, packet: BlockPacketLike): boolean;
+  markGeometryUncertain?(key: string, opts: Parameters<PlacementVerifier['markGeometryUncertain']>[1]): string;
+  beginExternalInventoryCapture?(
+    epoch: number,
+    getSnapshot: () => Map<number, UnknownRecord>,
+    opts: { writeSeq: number | null; onTokens: ((ev: UnknownRecord, eventKind: string | null) => void) | null },
+  ): ExternalInvCaptureLike;
+  peekExternalInvTokens(opts: { sinceTokenId: number }): InvTokenEntry[];
+  claimExternalInvTokens(tokens: InvTokenEntry[] | null | undefined): void;
+  unclaimExternalInvTokens?(tokens: InvTokenEntry[] | null | undefined): void;
+  reconcileExternalInventory?(ev: UnknownRecord, getSnapshot: () => Map<number, UnknownRecord>): void;
+}
+
+interface ActionTxnLedgerLike {
+  seq: number;
+  craftingSeq?: number;
+  armorSeq?: number;
+  windowGeneration?: number;
+  current?: { id?: number; generation?: number } | null;
+  snapshotSlots?(opts?: { includeCrafting?: boolean; includeArmor?: boolean }): Map<number, UnknownRecord>;
+}
+
+export interface ActionTxnBodyLike {
+  epoch: number;
+  dimension?(): string | null | undefined;
+  session?: { bot?: MineflayerBotLike | null } | null;
+  _bot?: MineflayerBotLike | null;
+  bot?: MineflayerBotLike | null;
+  observedBlock?(pos: Vec3Like): UnknownRecord | null;
+  rawBlock?(pos: Vec3Like): unknown;
+  blockAt?(pos: Vec3Like): unknown;
+  slotSnapshot?(): unknown;
+  inventorySnapshot?(): unknown;
+  authoritativeInventorySeq?(): number;
+  on?(event: string, listener: (...args: unknown[]) => void): unknown;
+  off?(event: string, listener: (...args: unknown[]) => void): unknown;
+}
+
+export interface ActionTxnSpec {
+  kind?: string;
+  epoch?: number;
+  dimension?: string | null;
+  signal?: AbortSignal | null;
+  softYieldSignal?: AbortSignal | null;
+  mutationRecord?: MutationRecord | null;
+  guard?: () => void;
+  writeCells?: Vec3Like[];
+  watchCells?: Vec3Like[];
+  targetCells?: Array<Vec3Like | (UnknownRecord & { pos?: Vec3Like })>;
+  expectedAfter?: UnknownRecord | ((packet: BlockPacketLike, prev: BlockSnapshotEntry | null | undefined) => boolean);
+  detectServerRollback?: boolean;
+  allowSameStateBlock?: boolean;
+  trackAllBlocks?: boolean;
+  watchSlots?: number[] | Set<number>;
+  match?: (obs: ActionTxnObserved) => boolean | { matched?: boolean; missing?: string[] } | null | undefined;
+  missingEvidence?: string[];
+  timeoutMs?: number;
+  settleMs?: number;
+  graceMs?: number;
+  fenceTtlMs?: number;
+  trackVitals?: boolean;
+  trackSleep?: boolean;
+  beforeSend?: () => unknown;
+  onLateBlock?: (packet: BlockPacketLike, getCandidateTokens: () => InvTokenEntry[]) => boolean | LateMatchResult;
+  onLateInventory?: (ev: UnknownRecord, getCandidateTokens: () => InvTokenEntry[]) => boolean | LateMatchResult;
+  onLateRelease?: () => void;
+  onLateRollback?: (packet: BlockPacketLike) => boolean;
+  [key: string]: unknown;
+}
+
+export interface ActionTxnManagerOptions {
+  body?: ActionTxnBodyLike | null;
+  placementVerifier?: PlacementVerifier | ActionTxnPlacementVerifierLike | null;
+  ledger?: ActionTxnLedgerLike | null;
+  defaultTimeoutMs?: number;
+  settleMs?: number;
+  graceMs?: number;
+  maxObservedBlocks?: number;
+}
+
+interface ActionTxnContext {
+  spec: ActionTxnSpec;
+  body: ActionTxnBodyLike;
+  placementVerifier: ActionTxnPlacementVerifierLike | null;
+  ledger: ActionTxnLedgerLike | null;
+  mutationRecord: MutationRecord | null | undefined;
+  epoch: number;
+  signal: AbortSignal | null;
+  softYieldSignal: AbortSignal | null;
+  dimension: string | null | undefined;
+  writeCells: Vec3Like[];
+  watchCells: Vec3Like[];
+  writeKeys: string[];
+  watchKeys: string[];
+  rollbackTargets: Map<string, ExpectedBlockSpec | null>;
+  rollbackCells: Vec3Like[];
+  expectedAfterFn: ((packet: BlockPacketLike, prev: BlockSnapshotEntry | null | undefined) => boolean) | null;
+  trackedKeys: Set<string>;
+  trackAllBlocks: boolean;
+  watchSlotSet: Set<number> | null;
+  matchFn: ((obs: ActionTxnObserved) => boolean | { matched?: boolean; missing?: string[] } | null | undefined) | null;
+  missingDefault: string[];
+  rawBot: MineflayerBotLike | null;
+  sending: boolean;
+  sent: boolean;
+  mutation: MutationHandle | undefined;
+  beforeBlocks: Map<string, BlockSnapshotEntry | null>;
+  beforeSlots: Map<number, UnknownRecord>;
+  startInventorySeq: number;
+  startCraftingSeq: number;
+  startArmorSeq: number;
+  startWindowGen: number;
+  startCurrentWindow: WindowLike | null;
+  beforeVitals: VitalsSnapshot | null;
+  beforeVehicleId: number | null;
+  beforeMounted: boolean;
+  startInputsSent: number;
+  observedBlocksByKey: Map<string, ObservedBlockChange>;
+  everChangedKeys: Set<string>;
+  pendingNoOpKeys: Set<string>;
+  buildObserved: () => ActionTxnObserved;
+  observed: ActionTxnObserved;
+  invCapture: ExternalInvCaptureLike | null;
+  fenceHandle: WriteFenceEntry | null;
+  capturing: boolean;
+  settled: boolean;
+  waitEnded: boolean;
+  rejectedByServer: boolean;
+  rejectedReason: string;
+  invalidatedReason: string | null;
+  claimedMatch: boolean;
+  claimedTokens: InvTokenEntry[];
+  inventoryObserved: boolean;
+  reconcilingSelf: boolean;
+  latestWireWindow: { id: unknown; rawType: unknown; title: string | null } | null;
+  graceTimer: ReturnType<typeof setTimeout> | undefined;
+  mainTimer: ReturnType<typeof setTimeout> | undefined;
+  waitPromise: Promise<unknown>;
+  resolveWait: (reason: unknown) => void;
+  cleanupListeners: () => void;
+  onCaptureTokens: ((ev: UnknownRecord, eventKind: string | null) => void) | null;
+  refreshEntityDelta: () => boolean;
+  confirmed: (receipt: ActionTxnReceipt) => ActionTxnReceipt;
+  rejectMutation: (reason?: string) => void;
+  makeSoftYieldError: () => ContractError;
+  assertPreSend: () => void;
+  evaluateMatch: (obs: ActionTxnObserved) => MatchVerdict;
+  isNoOpBlock: (prev: BlockSnapshotEntry | null | undefined, packet: BlockPacketLike) => boolean;
+  isScopeValid: () => boolean;
+  invalidateScope: (reason: string) => void;
+  resolveRejectedByServer: () => void;
+  triggerCheck: () => void;
+}
+
+function sanitizeWindowTitle(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, '').trim();
+  return cleaned.length > MAX_WINDOW_TITLE_LEN ? cleaned.slice(0, MAX_WINDOW_TITLE_LEN) : cleaned;
+}
+
+function isReflexSuspensionReason(reason: unknown): boolean {
+  if (reason === 'paused_by_reflex') return true;
+  if (!reason || typeof reason !== 'object') return false;
+  const r = reason as { code?: unknown; message?: unknown; details?: { reason?: unknown } };
+  if (r.details?.reason === 'paused_by_reflex') return true;
+  if (r.code === E.INTERRUPTED && typeof r.message === 'string') {
+    return r.message === 'Paused by reflex.' || r.message === 'Body write interrupted by reflex.';
+  }
+  return false;
+}
+
+function isReflexSuspensionError(err: unknown, signal: AbortSignal | null | undefined): boolean {
+  if (isReflexSuspensionReason(err)) return true;
+  if (signal?.aborted && isReflexSuspensionReason(signal.reason)) {
+    if (err instanceof ContractError && err.code === E.INTERRUPTED) return true;
+    if (err === signal.reason) return true;
+  }
+  return false;
+}
+
+export function createMutationRecord(): MutationRecord {
+  const mutations: MutationHandle[] = [];
+  let observedPose: Vec3Like | null = null;
+  let edits: Record<string, number> = {};
   const hasPendingMutation = () => mutations.some(handle => handle.status === 'pending');
   const hasConfirmedMutation = () => mutations.some(handle => handle.status === 'confirmed');
   return {
     inputsSent: 0,
     markInput() { this.inputsSent++; },
-    beginMutation(meta: Record<string, any> = {}) {
-      const handle: Record<string, any> = { kind: 'write', ...meta, id: mutations.length + 1, status: 'pending' };
+    beginMutation(meta: UnknownRecord = {}) {
+      const handle: MutationHandle = { kind: 'write', ...meta, id: mutations.length + 1, status: 'pending' };
       mutations.push(handle);
       return handle;
     },
-    confirmMutation(handle: any) { handle.status = 'confirmed'; },
-    rejectMutation(handle: any, reason: any) { handle.status = 'rejected'; handle.reason = reason; },
-    recordObservedPose(pos: any) { observedPose = pos == null ? null : { ...pos }; },
-    recordEdits(next: any) { edits = { ...edits, ...next }; },
+    confirmMutation(handle: MutationHandle) { handle.status = 'confirmed'; },
+    rejectMutation(handle: MutationHandle, reason?: string) { handle.status = 'rejected'; handle.reason = reason; },
+    recordObservedPose(pos: Vec3Like | null | undefined) { observedPose = pos == null ? null : { ...pos }; },
+    recordEdits(next: Record<string, number> | UnknownRecord) {
+      const nextRec = asRecord(next);
+      if (!nextRec) return;
+      const merged: Record<string, number> = { ...edits };
+      for (const [k, v] of Object.entries(nextRec)) {
+        if (typeof v === 'number') merged[k] = v;
+      }
+      edits = merged;
+    },
     hasPendingMutation,
     hasConfirmedMutation,
     isDry: () => !hasPendingMutation() && !hasConfirmedMutation(),
@@ -31,9 +408,17 @@ export function createMutationRecord() {
         else if (handle.status === 'confirmed') confirmedCount++;
         else if (handle.status === 'rejected') rejectedCount++;
       }
-      return { inputsSent: this.inputsSent, pendingCount, confirmedCount, rejectedCount,
-        isDry: pendingCount === 0 && confirmedCount === 0, hasPending: pendingCount > 0, hasConfirmed: confirmedCount > 0,
-        observedPose: observedPose && { ...observedPose }, edits: { ...edits } };
+      return {
+        inputsSent: this.inputsSent,
+        pendingCount,
+        confirmedCount,
+        rejectedCount,
+        isDry: pendingCount === 0 && confirmedCount === 0,
+        hasPending: pendingCount > 0,
+        hasConfirmed: confirmedCount > 0,
+        observedPose: observedPose && { ...observedPose },
+        edits: { ...edits },
+      };
     },
   };
 }
@@ -43,111 +428,125 @@ export function createMutationRecord() {
  * (`mutationRecord`, `_dispatched`, `_mutated`) with its parent so nested helpers never drop
  * dispatch or mutation evidence via shallow `{ ...op }` cloning.
  */
-export function deriveOperationContext(op: any, overrides: Record<string, any> = {}): any {
-  const base = op && typeof op === 'object' ? op : {};
-  let tracker = base._mutationTracker;
+export function deriveOperationContext<T extends object = UnknownRecord>(
+  op: T | null | undefined,
+  overrides: UnknownRecord = {},
+): T & DerivedOperationContext {
+  const base: UnknownRecord = op && typeof op === 'object' ? (op as UnknownRecord) : {};
+  let tracker = base._mutationTracker as OperationMutationTracker | undefined;
   if (!tracker) {
     tracker = {
-      mutationRecord: base.mutationRecord,
+      mutationRecord: base.mutationRecord as MutationRecord | UnknownRecord | undefined,
       dispatched: Boolean(base._dispatched),
       mutated: Boolean(base._mutated),
     };
     if (op && typeof op === 'object' && Object.isExtensible(op)) {
-      Object.defineProperty(op, '_mutationTracker', { value: tracker, enumerable: false, configurable: true });
+      const targetOp = op as UnknownRecord;
+      Object.defineProperty(targetOp, '_mutationTracker', { value: tracker, enumerable: false, configurable: true });
       const origOnDispatched = typeof base._onDispatched === 'function' ? base._onDispatched : null;
-      Object.defineProperties(op, {
+      const t = tracker;
+      Object.defineProperties(targetOp, {
         _dispatched: {
-          get() { return tracker.dispatched; },
-          set(v) { tracker.dispatched = Boolean(v); },
+          get() { return t.dispatched; },
+          set(v: unknown) { t.dispatched = Boolean(v); },
           enumerable: true,
           configurable: true,
         },
         _mutated: {
-          get() { return tracker.mutated; },
-          set(v) { tracker.mutated = Boolean(v); },
+          get() { return t.mutated; },
+          set(v: unknown) { t.mutated = Boolean(v); },
           enumerable: true,
           configurable: true,
         },
         mutationRecord: {
-          get() { return tracker.mutationRecord; },
-          set(v) { tracker.mutationRecord = v; },
+          get() { return t.mutationRecord; },
+          set(v: unknown) { t.mutationRecord = v as MutationRecord | UnknownRecord | undefined; },
           enumerable: true,
           configurable: true,
         },
       });
-      if (typeof op.derive !== 'function') {
-        Object.defineProperty(op, 'derive', {
-          value: (next: Record<string, any> = {}) => deriveOperationContext(op, next),
+      if (typeof targetOp.derive !== 'function') {
+        Object.defineProperty(targetOp, 'derive', {
+          value: (next: UnknownRecord = {}) => deriveOperationContext(op, next),
           enumerable: false,
           configurable: true,
         });
       }
       if (!origOnDispatched) {
-        op._onDispatched = () => { tracker.dispatched = true; };
+        targetOp._onDispatched = () => { t.dispatched = true; };
       }
     }
   }
-  const derived: Record<string, any> = {};
+  const activeTracker = tracker;
+  const derived: UnknownRecord = {};
   for (const key of Object.keys(base)) {
     if (key === '_dispatched' || key === '_mutated' || key === 'mutationRecord') continue;
     derived[key] = base[key];
   }
   for (const key of Object.keys(overrides)) {
     if (key === 'mutationRecord') {
-      if (overrides.mutationRecord !== undefined) tracker.mutationRecord = overrides.mutationRecord;
+      if (overrides.mutationRecord !== undefined) {
+        activeTracker.mutationRecord = overrides.mutationRecord as MutationRecord | UnknownRecord;
+      }
       continue;
     }
     if (key === '_dispatched') {
-      if (overrides._dispatched) tracker.dispatched = true;
+      if (overrides._dispatched) activeTracker.dispatched = true;
       continue;
     }
     if (key === '_mutated') {
-      if (overrides._mutated) tracker.mutated = true;
+      if (overrides._mutated) activeTracker.mutated = true;
       continue;
     }
     derived[key] = overrides[key];
   }
-  Object.defineProperty(derived, '_mutationTracker', { value: tracker, enumerable: false, configurable: true });
+  Object.defineProperty(derived, '_mutationTracker', { value: activeTracker, enumerable: false, configurable: true });
   Object.defineProperties(derived, {
     _dispatched: {
-      get() { return tracker.dispatched; },
-      set(v) { tracker.dispatched = Boolean(v); },
+      get() { return activeTracker.dispatched; },
+      set(v: unknown) { activeTracker.dispatched = Boolean(v); },
       enumerable: true,
       configurable: true,
     },
     _mutated: {
-      get() { return tracker.mutated; },
-      set(v) { tracker.mutated = Boolean(v); },
+      get() { return activeTracker.mutated; },
+      set(v: unknown) { activeTracker.mutated = Boolean(v); },
       enumerable: true,
       configurable: true,
     },
     mutationRecord: {
-      get() { return tracker.mutationRecord; },
-      set(v) { tracker.mutationRecord = v; },
+      get() { return activeTracker.mutationRecord; },
+      set(v: unknown) { activeTracker.mutationRecord = v as MutationRecord | UnknownRecord | undefined; },
       enumerable: true,
       configurable: true,
     },
     derive: {
-      value: (next: Record<string, any> = {}) => deriveOperationContext(derived, next),
+      value: (next: UnknownRecord = {}) => deriveOperationContext(derived, next),
       enumerable: false,
       configurable: true,
     },
   });
-  const baseOnDispatched = typeof base._onDispatched === 'function' ? base._onDispatched : null;
+  const baseOnDispatched = typeof base._onDispatched === 'function' ? (base._onDispatched as () => void) : null;
   derived._onDispatched = () => {
-    tracker.dispatched = true;
+    activeTracker.dispatched = true;
     baseOnDispatched?.();
   };
-  derived.markDispatched = () => { tracker.dispatched = true; };
-  derived.markMutated = () => { tracker.mutated = true; };
-  return derived;
+  derived.markDispatched = () => { activeTracker.dispatched = true; };
+  derived.markMutated = () => { activeTracker.mutated = true; };
+  return derived as T & DerivedOperationContext;
 }
 
-function dedupeCells(cells: any) {
+function isIntegerCell(pos: unknown): pos is Vec3Like {
+  const rec = asRecord(pos);
+  if (!rec) return false;
+  return Number.isSafeInteger(rec.x) && Number.isSafeInteger(rec.y) && Number.isSafeInteger(rec.z);
+}
+
+function dedupeCells(cells: unknown): Vec3Like[] {
   if (!Array.isArray(cells) || cells.length === 0) return [];
-  const seen = new Map();
+  const seen = new Map<string, Vec3Like>();
   for (const pos of cells) {
-    if (!pos || !['x', 'y', 'z'].every((k) => Number.isSafeInteger(pos[k]))) {
+    if (!isIntegerCell(pos)) {
       throw new ContractError(E.BAD_ARGUMENT, 'Transaction cells must have integer x, y, z.');
     }
     const k = cellKey(pos);
@@ -156,36 +555,39 @@ function dedupeCells(cells: any) {
   return [...seen.values()];
 }
 
-function normalizeExpectedSpec(raw: any) {
-  if (!raw || typeof raw !== 'object') return null;
-  const states = Array.isArray(raw.expectedStates)
-    ? raw.expectedStates
-    : Array.isArray(raw.states)
-      ? raw.states
-      : typeof raw.expectedState === 'string'
-        ? [raw.expectedState]
-        : typeof raw.state === 'string'
-          ? [raw.state]
-          : typeof raw.block === 'string'
-            ? [raw.block]
+function normalizeExpectedSpec(raw: unknown): ExpectedBlockSpec | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const states = Array.isArray(rec.expectedStates)
+    ? (rec.expectedStates as string[])
+    : Array.isArray(rec.states)
+      ? (rec.states as string[])
+      : typeof rec.expectedState === 'string'
+        ? [rec.expectedState]
+        : typeof rec.state === 'string'
+          ? [rec.state]
+          : typeof rec.block === 'string'
+            ? [rec.block]
             : null;
-  const props = raw.expectedProps ?? raw.props ?? raw.properties ?? null;
+  const props = asRecord(rec.expectedProps ?? rec.props ?? rec.properties);
   if (!states && !props) return null;
   return { states, props };
 }
 
-function resolveRollbackTargets(spec: any, writeCells: any) {
-  const perCell = new Map();
-  const cells: any[] = [];
+function resolveRollbackTargets(spec: ActionTxnSpec, writeCells: Vec3Like[]) {
+  const perCell = new Map<string, ExpectedBlockSpec | null>();
+  const cells: Vec3Like[] = [];
   if (Array.isArray(spec.targetCells) && spec.targetCells.length > 0) {
+    const expectedMap = typeof spec.expectedAfter === 'function' ? null : asRecord(spec.expectedAfter);
     for (const item of spec.targetCells) {
-      const pos = item?.pos ?? item;
-      if (!pos || !['x', 'y', 'z'].every((k) => Number.isSafeInteger(pos[k]))) {
+      const itemRec = asRecord(item);
+      const pos = itemRec?.pos ?? item;
+      if (!isIntegerCell(pos)) {
         throw new ContractError(E.BAD_ARGUMENT, 'Transaction targetCells must have integer x, y, z.');
       }
-      const cellObj = { x: pos.x, y: pos.y, z: pos.z };
+      const cellObj: Vec3Like = { x: pos.x, y: pos.y, z: pos.z };
       const k = cellKey(cellObj);
-      const cellExpected = normalizeExpectedSpec(item) ?? normalizeExpectedSpec(spec.expectedAfter?.[k] ?? spec.expectedAfter);
+      const cellExpected = normalizeExpectedSpec(item) ?? normalizeExpectedSpec(expectedMap?.[k] ?? spec.expectedAfter);
       perCell.set(k, cellExpected);
       cells.push(cellObj);
     }
@@ -194,9 +596,10 @@ function resolveRollbackTargets(spec: any, writeCells: any) {
 
   if (spec.expectedAfter && writeCells.length > 0) {
     const shared = typeof spec.expectedAfter === 'function' ? null : normalizeExpectedSpec(spec.expectedAfter);
+    const expectedMap = typeof spec.expectedAfter === 'function' ? null : asRecord(spec.expectedAfter);
     for (const pos of writeCells) {
       const k = cellKey(pos);
-      const cellExpected = shared ?? normalizeExpectedSpec(spec.expectedAfter[k]);
+      const cellExpected = shared ?? normalizeExpectedSpec(expectedMap?.[k]);
       perCell.set(k, cellExpected);
       cells.push(pos);
     }
@@ -215,13 +618,18 @@ function resolveRollbackTargets(spec: any, writeCells: any) {
   return { perCell, cells: dedupeCells(cells) };
 }
 
-function packetMatchesExpected(expectedSpec: any, expectedAfterFn: any, packet: any, prev: any) {
+function packetMatchesExpected(
+  expectedSpec: ExpectedBlockSpec | null | undefined,
+  expectedAfterFn: ((packet: BlockPacketLike, prev: BlockSnapshotEntry | null | undefined) => boolean) | null,
+  packet: BlockPacketLike,
+  prev: BlockSnapshotEntry | null | undefined,
+): boolean {
   if (typeof expectedAfterFn === 'function') {
     return Boolean(expectedAfterFn(packet, prev));
   }
   if (!expectedSpec) return false;
   const afterState = packet.rawName ?? packet.state ?? null;
-  if (expectedSpec.states && !expectedSpec.states.includes(afterState)) return false;
+  if (expectedSpec.states && (afterState === null || !expectedSpec.states.includes(afterState))) return false;
   if (expectedSpec.props) {
     for (const [k, v] of Object.entries(expectedSpec.props)) {
       if (packet.properties?.[k] !== v) return false;
@@ -230,24 +638,35 @@ function packetMatchesExpected(expectedSpec: any, expectedAfterFn: any, packet: 
   return true;
 }
 
-function captureBlocks(body: any, cells: any) {
-  const map = new Map();
+function captureBlocks(body: ActionTxnBodyLike, cells: Vec3Like[]): Map<string, BlockSnapshotEntry | null> {
+  const map = new Map<string, BlockSnapshotEntry | null>();
   if (!cells.length) return map;
   for (const pos of cells) {
     const k = cellKey(pos);
-    const live = body.observedBlock?.(pos) ?? body.rawBlock?.(pos) ?? body.blockAt?.(pos) ?? null;
+    const liveRaw = body.observedBlock?.(pos) ?? body.rawBlock?.(pos) ?? body.blockAt?.(pos) ?? null;
+    if (liveRaw == null) {
+      map.set(k, null);
+      continue;
+    }
+    if (typeof liveRaw === 'string') {
+      map.set(k, { pos: { ...pos }, state: liveRaw, stateId: null, properties: {} });
+      continue;
+    }
+    const live = asRecord(liveRaw);
+    const getProps = typeof live?.getProperties === 'function' ? (live.getProperties as () => UnknownRecord) : null;
+    const rawProps = asRecord(live?.properties) ?? (getProps ? asRecord(getProps.call(live)) : null) ?? {};
     map.set(k, live ? {
       pos: { ...pos },
-      state: live.rawName ?? live.state ?? live.name ?? null,
-      stateId: live.stateId ?? null,
-      properties: live.properties ? { ...live.properties } : (live.getProperties?.() ?? {}),
+      state: asString(live.rawName) ?? asString(live.state) ?? asString(live.name) ?? null,
+      stateId: typeof live.stateId === 'number' ? live.stateId : null,
+      properties: { ...rawProps },
     } : null);
   }
   return map;
 }
 
-function captureVitals(body: any) {
-  const bot = body?.session?.bot ?? body?._bot ?? body?.bot;
+function captureVitals(body: ActionTxnBodyLike): VitalsSnapshot | null {
+  const bot = resolveBodyBot(body);
   if (!bot) return null;
   return {
     health: typeof bot.health === 'number' ? bot.health : null,
@@ -256,38 +675,36 @@ function captureVitals(body: any) {
   };
 }
 
-function resolveDimension(body: any) {
-  if (typeof body?.dimension === 'function') {
-    try {
-      const d = body.dimension();
-      if (d !== undefined) return d;
-    } catch { /* fall back to session bot dimension when unconnected */ }
-  }
-  return body?.session?.bot?.game?.dimension ?? null;
+function resolveDimension(body: ActionTxnBodyLike): string | null {
+  return resolveBodyDimension(body);
 }
 
-function normalizeBotSlotItem(item: any) {
-  if (item == null) return null;
-  if (item.count != null && item.count <= 0) return null;
+function normalizeBotSlotItem(item: unknown): UnknownRecord | null {
+  const rec = asRecord(item);
+  if (!rec) return null;
+  if (typeof rec.count === 'number' && rec.count <= 0) return null;
   return {
-    state: item.state ?? (item.name ? 'known' : 'present_unknown'),
-    itemId: item.itemId ?? item.type ?? null,
-    name: item.name ?? null,
-    count: item.count ?? 1,
-    nbt: item.nbt ?? null,
-    damage: item.damage ?? extractItemDamage(item.nbt),
+    state: rec.state ?? (rec.name ? 'known' : 'present_unknown'),
+    itemId: rec.itemId ?? rec.type ?? null,
+    name: rec.name ?? null,
+    count: rec.count ?? 1,
+    nbt: rec.nbt ?? null,
+    damage: rec.damage ?? extractItemDamage(rec.nbt),
   };
 }
 
-function normalizeRawSlots(raw: any, { normalizeMineflayer = false } = {}) {
-  const source = raw?.slots ?? raw;
+function normalizeRawSlots(raw: unknown, { normalizeMineflayer = false } = {}): Map<number, UnknownRecord> {
+  const rawRec = asRecord(raw);
+  const source = rawRec?.slots ?? raw;
   if (!source) return new Map();
-  const map = new Map();
-  const convert = normalizeMineflayer ? normalizeBotSlotItem : (v: any) => (v != null ? structuredClone(v) : null);
+  const map = new Map<number, UnknownRecord>();
+  const convert = normalizeMineflayer
+    ? normalizeBotSlotItem
+    : (v: unknown): UnknownRecord | null => (v != null ? (structuredClone(v) as UnknownRecord) : null);
   if (source instanceof Map) {
     for (const [k, v] of source) {
       const entry = convert(v);
-      if (entry != null) map.set(k, entry);
+      if (entry != null) map.set(Number(k), entry);
     }
   } else if (Array.isArray(source)) {
     for (let i = 0; i < source.length; i++) {
@@ -295,7 +712,7 @@ function normalizeRawSlots(raw: any, { normalizeMineflayer = false } = {}) {
       if (entry != null) map.set(i, entry);
     }
   } else if (typeof source === 'object') {
-    for (const [k, v] of Object.entries(source)) {
+    for (const [k, v] of Object.entries(source as UnknownRecord)) {
       const entry = convert(v);
       if (entry != null) map.set(Number(k), entry);
     }
@@ -303,7 +720,7 @@ function normalizeRawSlots(raw: any, { normalizeMineflayer = false } = {}) {
   return map;
 }
 
-function hasSlotSnapshotSource(body: any, ledger: any) {
+function hasSlotSnapshotSource(body: ActionTxnBodyLike | null | undefined, ledger: ActionTxnLedgerLike | null | undefined): boolean {
   if (typeof ledger?.snapshotSlots === 'function') return true;
   if (typeof body?.slotSnapshot === 'function') return true;
   if (typeof body?.inventorySnapshot === 'function') return true;
@@ -311,7 +728,7 @@ function hasSlotSnapshotSource(body: any, ledger: any) {
   return Boolean(botInv?.slots);
 }
 
-function snapshotSlots(body: any, ledger: any) {
+function snapshotSlots(body: ActionTxnBodyLike | null | undefined, ledger: ActionTxnLedgerLike | null | undefined): Map<number, UnknownRecord> {
   if (typeof ledger?.snapshotSlots === 'function') {
     return ledger.snapshotSlots({ includeCrafting: true, includeArmor: true });
   }
@@ -328,7 +745,7 @@ function snapshotSlots(body: any, ledger: any) {
   return new Map();
 }
 
-function cloneSlotDiff(t: any) {
+function cloneSlotDiff(t: SlotDiffEntry): SlotDiffEntry {
   return {
     slot: t.slot,
     before: t.before ? structuredClone(t.before) : null,
@@ -339,7 +756,7 @@ function cloneSlotDiff(t: any) {
   };
 }
 
-function selectMinimalTokens(candidates: any, evalSlotsFn: any) {
+function selectMinimalTokens<T>(candidates: T[], evalSlotsFn: (tokens: T[]) => boolean): { matched: boolean; consumedTokens: T[] } {
   if (evalSlotsFn([])) return { matched: true, consumedTokens: [] };
   if (!candidates.length) return { matched: false, consumedTokens: [] };
   if (!evalSlotsFn(candidates)) return { matched: false, consumedTokens: [] };
@@ -353,7 +770,10 @@ function selectMinimalTokens(candidates: any, evalSlotsFn: any) {
   return { matched: true, consumedTokens: required };
 }
 
-function hasRelevantObservedDiff(observed: any, { writeCells, watchSlotSet }: any) {
+function hasRelevantObservedDiff(
+  observed: ActionTxnObserved,
+  { writeCells, watchSlotSet }: { writeCells: Vec3Like[]; watchSlotSet: Set<number> | null },
+): boolean {
   if (
     observed.changedBlocks.length ||
     observed.windowOpened ||
@@ -367,7 +787,7 @@ function hasRelevantObservedDiff(observed: any, { writeCells, watchSlotSet }: an
     return false;
   }
   if (watchSlotSet) {
-    return observed.changedSlots.some((s: any) => watchSlotSet.has(s.slot));
+    return observed.changedSlots.some((s) => s.slot !== null && watchSlotSet.has(s.slot));
   }
   return observed.changedSlots.length > 0;
 }
@@ -378,10 +798,10 @@ function hasRelevantObservedDiff(observed: any, { writeCells, watchSlotSet }: an
  * block, inventory, window, and vitals receipts under strict epoch/dimension checks.
  */
 export class ActionTxnManager {
-  #placementVerifier: any = null;
-  #slotSnapshotProvider: any = null;
-  declare body: any;
-  declare ledger: any;
+  #placementVerifier: ActionTxnPlacementVerifierLike | null = null;
+  #slotSnapshotProvider: () => Map<number, UnknownRecord>;
+  declare body: ActionTxnBodyLike;
+  declare ledger: ActionTxnLedgerLike | null;
   declare defaultTimeoutMs: number;
   declare settleMs: number;
   declare graceMs: number;
@@ -395,8 +815,8 @@ export class ActionTxnManager {
     settleMs = 150,
     graceMs = 35,
     maxObservedBlocks = 128,
-  }: Record<string, any> = {}) {
-    this.body = body;
+  }: ActionTxnManagerOptions = {}) {
+    this.body = body ?? { epoch: 0 };
     this.ledger = ledger;
     this.defaultTimeoutMs = defaultTimeoutMs;
     this.settleMs = settleMs;
@@ -406,11 +826,11 @@ export class ActionTxnManager {
     this.placementVerifier = placementVerifier;
   }
 
-  get placementVerifier() {
+  get placementVerifier(): ActionTxnPlacementVerifierLike | null {
     return this.#placementVerifier;
   }
 
-  set placementVerifier(verifier) {
+  set placementVerifier(verifier: ActionTxnPlacementVerifierLike | null) {
     this.#placementVerifier = verifier ?? null;
     if (
       this.#placementVerifier &&
@@ -421,11 +841,26 @@ export class ActionTxnManager {
     }
   }
 
-  async run(spec: Record<string, any> = {}, send?: any) {
+  async run(spec: ActionTxnSpec = {}, send?: (input: unknown) => unknown): Promise<ActionTxnReceipt> {
     if (typeof send !== 'function') {
       throw notSent(new ContractError(E.BAD_ARGUMENT, 'ActionTxn requires a send callback.'));
     }
 
+    const tx = this._createTxnContext(spec);
+    tx.assertPreSend();
+    this._reserveFence(tx);
+
+    try {
+      const dispatchOutcome = await this._wireAndDispatch(tx, send);
+      if (dispatchOutcome.done) return dispatchOutcome.receipt;
+      return this._reconcileAndFence(tx);
+    } finally {
+      tx.invCapture?.end();
+      tx.cleanupListeners();
+    }
+  }
+
+  private _createTxnContext(spec: ActionTxnSpec): ActionTxnContext {
     const { body, placementVerifier, ledger } = this;
     const { mutationRecord } = spec;
     const epoch = spec.epoch ?? body.epoch;
@@ -440,70 +875,16 @@ export class ActionTxnManager {
     const expectedAfterFn = typeof spec.expectedAfter === 'function' ? spec.expectedAfter : null;
     const trackedKeys = new Set([...writeKeys, ...watchKeys, ...rollbackTargets.keys()]);
     const trackAllBlocks = spec.trackAllBlocks === true;
-    const watchSlotSet = Array.isArray(spec.watchSlots) || spec.watchSlots instanceof Set ? new Set(spec.watchSlots) : null;
+    const watchSlotSet = Array.isArray(spec.watchSlots) || spec.watchSlots instanceof Set ? new Set<number>(spec.watchSlots) : null;
     const matchFn = typeof spec.match === 'function' ? spec.match : null;
     const missingDefault = Array.isArray(spec.missingEvidence) && spec.missingEvidence.length
       ? [...spec.missingEvidence]
       : ['missing_server_receipt'];
 
-    let sending = false;
-    let sent = false;
-    let mutation: any;
-    const confirmed = (receipt: any) => {
-      if (mutation) mutationRecord.confirmMutation(mutation);
-      return receipt;
-    };
-    const rejectMutation = (reason: any) => { if (mutation) mutationRecord.rejectMutation(mutation, reason); };
-    const makeSoftYieldError = () =>
-      notSent(
-        new ContractError(E.INTERRUPTED, 'Transaction yielded to owner before dispatch.', {
-          details: {
-            reason: 'yielded_to_owner',
-            dispatch: 'notSent',
-            wholeCallNotSent: true,
-            effects: FX.CONFIRMED,
-          },
-        })
-      );
-
-    const assertPreSend = () => {
-      if (body.epoch !== epoch) {
-        throw notSent(new ContractError(E.EPOCH_STALE, 'Connection epoch changed before dispatch.'));
-      }
-      if (!sending && !sent && softYieldSignal?.aborted) {
-        throw makeSoftYieldError();
-      }
-      if (signal?.aborted) {
-        const err = signal.reason instanceof ContractError ? signal.reason : new ContractError(E.INTERRUPTED, 'Transaction aborted before dispatch.');
-        throw notSent(err);
-      }
-      if (dimension != null && resolveDimension(body) !== dimension) {
-        throw notSent(new ContractError(E.EPOCH_STALE, 'Dimension changed before dispatch.'));
-      }
-      try {
-        spec.guard?.();
-      } catch (err) {
-        throw notSent(err instanceof Error ? err : new ContractError(E.INTERRUPTED, String(err)));
-      }
-    };
-
-    assertPreSend();
-
-    let beforeBlocks = new Map();
-    let beforeSlots = new Map();
-    let startInventorySeq = 0;
-    let startCraftingSeq = 0;
-    let startArmorSeq = 0;
-    let startWindowGen = 0;
-    let startCurrentWindow = null;
-    let beforeVitals: any = null;
-    let beforeVehicleId: any = null;
-    let beforeMounted = false;
-
-    const observedBlocksByKey = new Map();
-    const everChangedKeys = new Set();
-    const pendingNoOpKeys = new Set();
-    const buildObserved = () => ({
+    const observedBlocksByKey = new Map<string, ObservedBlockChange>();
+    const everChangedKeys = new Set<string>();
+    const pendingNoOpKeys = new Set<string>();
+    const buildObserved = (): ActionTxnObserved => ({
       changedBlocks: [...observedBlocksByKey.values()].map((b) => ({ ...b, pos: { ...b.pos }, properties: { ...b.properties } })),
       changedSlots: [],
       windowOpened: null,
@@ -514,37 +895,216 @@ export class ActionTxnManager {
       sleepNote: null,
       truncated: false,
     });
-    const observed: Record<string, any> = buildObserved();
+    const observed: ActionTxnObserved = buildObserved();
 
-    const evaluateMatch = (obs: any) => {
-      if (!matchFn) return { matched: false, missing: [] };
-      const res = matchFn(obs);
-      if (typeof res === 'boolean') return { matched: res, missing: res ? [] : missingDefault };
-      return {
-        matched: Boolean(res?.matched),
-        missing: Array.isArray(res?.missing) && res.missing.length ? res.missing : (res?.matched ? [] : missingDefault),
-      };
+    let resolveWait: (reason: unknown) => void = () => {};
+    const waitPromise = new Promise<unknown>((resolve) => {
+      resolveWait = resolve;
+    });
+
+    const tx: ActionTxnContext = {
+      spec,
+      body,
+      placementVerifier,
+      ledger,
+      mutationRecord,
+      epoch,
+      signal,
+      softYieldSignal,
+      dimension,
+      writeCells,
+      watchCells,
+      writeKeys,
+      watchKeys,
+      rollbackTargets,
+      rollbackCells,
+      expectedAfterFn,
+      trackedKeys,
+      trackAllBlocks,
+      watchSlotSet,
+      matchFn,
+      missingDefault,
+      rawBot: body?.session?.bot ?? body?._bot ?? null,
+      sending: false,
+      sent: false,
+      mutation: undefined,
+      beforeBlocks: new Map(),
+      beforeSlots: new Map(),
+      startInventorySeq: 0,
+      startCraftingSeq: 0,
+      startArmorSeq: 0,
+      startWindowGen: 0,
+      startCurrentWindow: null,
+      beforeVitals: null,
+      beforeVehicleId: null,
+      beforeMounted: false,
+      startInputsSent: 0,
+      observedBlocksByKey,
+      everChangedKeys,
+      pendingNoOpKeys,
+      buildObserved,
+      observed,
+      invCapture: null,
+      fenceHandle: null,
+      capturing: false,
+      settled: false,
+      waitEnded: false,
+      rejectedByServer: false,
+      rejectedReason: 'rejected_by_server',
+      invalidatedReason: null,
+      claimedMatch: false,
+      claimedTokens: [],
+      inventoryObserved: false,
+      reconcilingSelf: false,
+      latestWireWindow: null,
+      graceTimer: undefined,
+      mainTimer: undefined,
+      waitPromise,
+      resolveWait,
+      cleanupListeners: () => {},
+      onCaptureTokens: null,
+      refreshEntityDelta: () => false,
+      confirmed: (receipt: ActionTxnReceipt) => {
+        if (tx.mutation) mutationRecord?.confirmMutation(tx.mutation);
+        return receipt;
+      },
+      rejectMutation: (reason?: string) => {
+        if (tx.mutation) mutationRecord?.rejectMutation(tx.mutation, reason);
+      },
+      makeSoftYieldError: () =>
+        notSent(
+          new ContractError(E.INTERRUPTED, 'Transaction yielded to owner before dispatch.', {
+            details: {
+              reason: 'yielded_to_owner',
+              dispatch: 'notSent',
+              wholeCallNotSent: true,
+              effects: FX.CONFIRMED,
+            },
+          }),
+        ),
+      assertPreSend: () => {
+        if (body.epoch !== epoch) {
+          throw notSent(new ContractError(E.EPOCH_STALE, 'Connection epoch changed before dispatch.'));
+        }
+        if (!tx.sending && !tx.sent && softYieldSignal?.aborted) {
+          throw tx.makeSoftYieldError();
+        }
+        if (signal?.aborted) {
+          const err = signal.reason instanceof ContractError ? signal.reason : new ContractError(E.INTERRUPTED, 'Transaction aborted before dispatch.');
+          throw notSent(err);
+        }
+        if (dimension != null && resolveDimension(body) !== dimension) {
+          throw notSent(new ContractError(E.EPOCH_STALE, 'Dimension changed before dispatch.'));
+        }
+        try {
+          spec.guard?.();
+        } catch (err) {
+          throw notSent(err instanceof Error ? err : new ContractError(E.INTERRUPTED, String(err)));
+        }
+      },
+      evaluateMatch: (obs: ActionTxnObserved): MatchVerdict => {
+        if (!matchFn) return { matched: false, missing: [] };
+        const res = matchFn(obs);
+        if (typeof res === 'boolean') return { matched: res, missing: res ? [] : missingDefault };
+        return {
+          matched: Boolean(res?.matched),
+          missing: Array.isArray(res?.missing) && res.missing.length ? res.missing : (res?.matched ? [] : missingDefault),
+        };
+      },
+      isNoOpBlock: (prev: BlockSnapshotEntry | null | undefined, packet: BlockPacketLike) =>
+        Boolean(
+          !spec.allowSameStateBlock &&
+          prev &&
+          prev.stateId === (packet.stateId ?? null) &&
+          prev.state === (packet.rawName ?? packet.state ?? null) &&
+          isDeepStrictEqual(prev.properties ?? {}, packet.properties ?? {}),
+        ),
+      isScopeValid: () =>
+        !tx.invalidatedReason &&
+        body.epoch === epoch &&
+        (dimension == null || resolveDimension(body) === dimension),
+      invalidateScope: (reason: string) => {
+        if (!tx.invalidatedReason) tx.invalidatedReason = reason;
+        tx.waitEnded = true;
+        if (!tx.settled) {
+          tx.settled = true;
+          clearTimeout(tx.graceTimer);
+          clearTimeout(tx.mainTimer);
+          resolveWait(reason);
+        }
+      },
+      resolveRejectedByServer: () => {
+        if (tx.settled) return;
+        tx.waitEnded = true;
+        tx.rejectedByServer = true;
+        tx.settled = true;
+        clearTimeout(tx.graceTimer);
+        clearTimeout(tx.mainTimer);
+        if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+        resolveWait('rejected_by_server');
+      },
+      triggerCheck: () => {
+        if (tx.waitEnded || tx.settled || !tx.capturing || !tx.isScopeValid()) return;
+        if (matchFn) {
+          if (tx.invCapture && placementVerifier) {
+            if (!tx.isScopeValid() || signal?.aborted) return;
+            const candidates = tx.inventoryObserved
+              ? placementVerifier.peekExternalInvTokens({ sinceTokenId: tx.invCapture.startTokenSeq })
+              : [];
+            observed.changedSlots = candidates.map(cloneSlotDiff);
+            const pick = selectMinimalTokens(candidates, (toks) =>
+              tx.evaluateMatch({ ...observed, changedSlots: toks.map(cloneSlotDiff) }).matched,
+            );
+            if (!pick.matched) return;
+            placementVerifier.claimExternalInvTokens(pick.consumedTokens);
+            tx.claimedTokens = pick.consumedTokens;
+            tx.claimedMatch = true;
+            tx.settled = true;
+            resolveWait('matched');
+            return;
+          }
+          if (tx.evaluateMatch(observed).matched) {
+            tx.claimedMatch = true;
+            tx.settled = true;
+            resolveWait('matched');
+          }
+          return;
+        }
+        if (hasRelevantObservedDiff(observed, { writeCells, watchSlotSet }) && spec.graceMs !== 0 && !tx.graceTimer) {
+          const g = Math.min(spec.graceMs ?? this.graceMs, Math.max(1, spec.settleMs ?? this.settleMs));
+          tx.graceTimer = setTimeout(() => {
+            tx.waitEnded = true;
+            if (!tx.settled) {
+              tx.settled = true;
+              resolveWait('settled');
+            }
+          }, g);
+          tx.graceTimer.unref?.();
+        }
+      },
     };
 
-    const isNoOpBlock = (prev: any, packet: any) =>
-      Boolean(
-        !spec.allowSameStateBlock &&
-        prev &&
-        prev.stateId === (packet.stateId ?? null) &&
-        prev.state === (packet.rawName ?? packet.state ?? null) &&
-        isDeepStrictEqual(prev.properties ?? {}, packet.properties ?? {})
-      );
+    return tx;
+  }
 
-    // Build automatic late-receipt fence release using the same matchFn or caller hook.
-    const lateBlocksByKey = new Map();
+  private _reserveFence(tx: ActionTxnContext) {
+    const {
+      spec, placementVerifier, body, ledger, mutationRecord,
+      epoch, dimension, writeCells, writeKeys, trackedKeys,
+      rollbackTargets, expectedAfterFn, matchFn, observedBlocksByKey,
+      everChangedKeys, buildObserved, observed,
+    } = tx;
+    if (!writeKeys.length || !placementVerifier) return;
+
+    const lateBlocksByKey = new Map<string, ObservedBlockChange>();
     let lateSeeded = false;
-    let lateOwnSlots: any = null;
+    let lateOwnSlots: SlotDiffEntry[] | null = null;
     const ensureLateBlocksSeeded = () => {
       if (lateSeeded) return;
       lateSeeded = true;
       for (const [bk, bv] of observedBlocksByKey) lateBlocksByKey.set(bk, { ...bv });
     };
-    const buildLateObserved = (changedSlotsOverride: any[] = []) => ({
+    const buildLateObserved = (changedSlotsOverride: SlotDiffEntry[] = []): ActionTxnObserved => ({
       ...buildObserved(),
       changedBlocks: [...lateBlocksByKey.values()].map((b) => ({
         ...b,
@@ -557,96 +1117,94 @@ export class ActionTxnManager {
       vitalsDelta: observed.vitalsDelta ? { ...observed.vitalsDelta } : null,
       entityDelta: observed.entityDelta ? structuredClone(observed.entityDelta) : null,
     });
-    let invCapture: any = null;
-    const evaluateLateWithTokens = (getCandidateTokens: any) => {
+    const evaluateLateWithTokens = (getCandidateTokens?: () => InvTokenEntry[]): boolean | LateMatchResult => {
       const candidates = typeof getCandidateTokens === 'function' ? getCandidateTokens() : [];
-      if (invCapture) {
-        const pick = selectMinimalTokens(candidates, (toks: any) =>
-          evaluateMatch(buildLateObserved(toks.map(cloneSlotDiff))).matched
+      if (tx.invCapture) {
+        const pick = selectMinimalTokens(candidates, (toks) =>
+          tx.evaluateMatch(buildLateObserved(toks.map(cloneSlotDiff))).matched,
         );
         if (!pick.matched) return false;
         spec.onLateRelease?.();
         return pick;
       }
       if (!lateOwnSlots) {
-        lateOwnSlots = observed.changedSlots.map((s: any) => structuredClone(s));
+        lateOwnSlots = observed.changedSlots.map((s) => structuredClone(s));
       }
-      const pick = selectMinimalTokens(candidates, (toks: any) =>
-        evaluateMatch(buildLateObserved([...lateOwnSlots, ...toks])).matched
+      const ownSlots = lateOwnSlots;
+      const pick = selectMinimalTokens(candidates, (toks) =>
+        tx.evaluateMatch(buildLateObserved([...ownSlots, ...toks])).matched,
       );
       if (!pick.matched) return false;
       spec.onLateRelease?.();
       return pick;
     };
-    const onLateBlock = writeKeys.length
-      ? (packet: any, getCandidateTokens: any) => {
-          if (typeof spec.onLateBlock === 'function') {
-            const res = spec.onLateBlock(packet, getCandidateTokens);
-            if (res === true || res?.matched === true) spec.onLateRelease?.();
-            return res;
-          }
-          if (!packet?.pos) return false;
-          if (packet.epoch != null && packet.epoch !== epoch) return false;
-          if (dimension != null && packet.dimension != null && packet.dimension !== dimension) return false;
-          const k = cellKey(packet.pos);
-          if (!matchFn) {
-            if (!trackedKeys.has(k)) return false;
-            if (!isNoOpBlock(beforeBlocks.get(k), packet)) {
-              fenceHandle?.confirmedGeoKeys?.add(k);
-              fenceHandle?.rolledBackGeoKeys?.delete(k);
+    const onLateBlock = (packet: BlockPacketLike, getCandidateTokens: () => InvTokenEntry[]) => {
+      if (typeof spec.onLateBlock === 'function') {
+        const res = spec.onLateBlock(packet, getCandidateTokens);
+        if (res === true || (typeof res === 'object' && res?.matched === true)) spec.onLateRelease?.();
+        return res;
+      }
+      if (!packet?.pos) return false;
+      if (packet.epoch != null && packet.epoch !== epoch) return false;
+      if (dimension != null && packet.dimension != null && packet.dimension !== dimension) return false;
+      const k = cellKey(packet.pos);
+      if (!matchFn) {
+        if (!trackedKeys.has(k)) return false;
+        if (!tx.isNoOpBlock(tx.beforeBlocks.get(k), packet)) {
+          tx.fenceHandle?.confirmedGeoKeys?.add(k);
+          tx.fenceHandle?.rolledBackGeoKeys?.delete(k);
+          placementVerifier?.confirmGeometryCell?.(k, packet);
+          spec.onLateRelease?.();
+          return true;
+        }
+        return false;
+      }
+      ensureLateBlocksSeeded();
+      const prev = tx.beforeBlocks.get(k);
+      if (tx.isNoOpBlock(prev, packet)) {
+        lateBlocksByKey.delete(k);
+        if (everChangedKeys.has(k)) {
+          tx.fenceHandle?.rolledBackGeoKeys?.add(k);
+          tx.fenceHandle?.confirmedGeoKeys?.delete(k);
+          placementVerifier?.markGeometryUncertain?.(k, {
+            entryRef: tx.fenceHandle,
+            active: false,
+            epoch,
+            dimension,
+            ...(spec.fenceTtlMs != null && { ttlMs: spec.fenceTtlMs }),
+          });
+        }
+      } else {
+        lateBlocksByKey.set(k, {
+          pos: { x: packet.pos.x, y: packet.pos.y, z: packet.pos.z },
+          beforeState: prev?.state ?? null,
+          beforeStateId: prev?.stateId ?? null,
+          afterState: packet.rawName ?? packet.state ?? null,
+          afterStateId: packet.stateId ?? null,
+          properties: packet.properties ? { ...packet.properties } : {},
+        });
+        if (writeKeys.includes(k)) {
+          const targetSpec = rollbackTargets.get(k);
+          if (targetSpec != null || expectedAfterFn != null) {
+            if (packetMatchesExpected(targetSpec, expectedAfterFn, packet, prev)) {
+              tx.fenceHandle?.confirmedGeoKeys?.add(k);
+              tx.fenceHandle?.rolledBackGeoKeys?.delete(k);
               placementVerifier?.confirmGeometryCell?.(k, packet);
-              spec.onLateRelease?.();
-              return true;
-            }
-            return false;
-          }
-          ensureLateBlocksSeeded();
-          const prev = beforeBlocks.get(k);
-          if (isNoOpBlock(prev, packet)) {
-            lateBlocksByKey.delete(k);
-            if (everChangedKeys.has(k)) {
-              fenceHandle?.rolledBackGeoKeys?.add(k);
-              fenceHandle?.confirmedGeoKeys?.delete(k);
-              placementVerifier?.markGeometryUncertain?.(k, {
-                entryRef: fenceHandle,
-                active: false,
-                epoch,
-                dimension,
-                ...(spec.fenceTtlMs != null && { ttlMs: spec.fenceTtlMs }),
-              });
             }
           } else {
-            lateBlocksByKey.set(k, {
-              pos: { x: packet.pos.x, y: packet.pos.y, z: packet.pos.z },
-              beforeState: prev?.state ?? null,
-              beforeStateId: prev?.stateId ?? null,
-              afterState: packet.rawName ?? packet.state ?? null,
-              afterStateId: packet.stateId ?? null,
-              properties: packet.properties ? { ...packet.properties } : {},
-            });
-            if (writeKeys.includes(k)) {
-              const targetSpec = rollbackTargets.get(k);
-              if (targetSpec != null || expectedAfterFn != null) {
-                if (packetMatchesExpected(targetSpec, expectedAfterFn, packet, prev)) {
-                  fenceHandle?.confirmedGeoKeys?.add(k);
-                  fenceHandle?.rolledBackGeoKeys?.delete(k);
-                  placementVerifier?.confirmGeometryCell?.(k, packet);
-                }
-              } else {
-                fenceHandle?.confirmedGeoKeys?.add(k);
-                fenceHandle?.rolledBackGeoKeys?.delete(k);
-                placementVerifier?.confirmGeometryCell?.(k, packet);
-              }
-            }
+            tx.fenceHandle?.confirmedGeoKeys?.add(k);
+            tx.fenceHandle?.rolledBackGeoKeys?.delete(k);
+            placementVerifier?.confirmGeometryCell?.(k, packet);
           }
-          return evaluateLateWithTokens(getCandidateTokens);
         }
-      : null;
-    const onLateInventory = writeKeys.length && (matchFn || typeof spec.onLateInventory === 'function')
-      ? (ev: any, getCandidateTokens: any) => {
+      }
+      return evaluateLateWithTokens(getCandidateTokens);
+    };
+    const onLateInventory = (matchFn || typeof spec.onLateInventory === 'function')
+      ? (ev: UnknownRecord, getCandidateTokens: () => InvTokenEntry[]) => {
           if (typeof spec.onLateInventory === 'function') {
             const res = spec.onLateInventory(ev, getCandidateTokens);
-            if (res === true || res?.matched === true) spec.onLateRelease?.();
+            if (res === true || (typeof res === 'object' && res?.matched === true)) spec.onLateRelease?.();
             return res;
           }
           if (!matchFn) return false;
@@ -657,127 +1215,87 @@ export class ActionTxnManager {
         }
       : null;
 
-    let fenceHandle: any = null;
-    if (writeKeys.length && placementVerifier) {
-      fenceHandle = placementVerifier.reserveExternalWrite({
-        epoch,
-        pos: writeCells[0],
-        keys: writeKeys,
-        onLateBlock,
-        onLateInventory,
-        mutationRecord,
-        getSlotSnapshot: () => snapshotSlots(body, ledger),
-        ...(spec.fenceTtlMs != null && { uncertainTtlMs: spec.fenceTtlMs }),
-        ...(typeof spec.onLateRollback === 'function' && { onLateRollback: spec.onLateRollback }),
-      });
-    }
-
-    let capturing = false;
-    let settled = false;
-    let waitEnded = false;
-    let rejectedByServer = false;
-    let rejectedReason = 'rejected_by_server';
-    let invalidatedReason: any = null;
-    let claimedMatch = false;
-    let claimedTokens: any[] = [];
-    let inventoryObserved = false;
-    let reconcilingSelf = false;
-    let resolveWait: any;
-    const waitPromise = new Promise((resolve) => {
-      resolveWait = resolve;
+    tx.fenceHandle = placementVerifier.reserveExternalWrite({
+      epoch,
+      pos: writeCells[0],
+      keys: writeKeys,
+      onLateBlock,
+      onLateInventory,
+      mutationRecord,
+      getSlotSnapshot: () => snapshotSlots(body, ledger),
+      ...(spec.fenceTtlMs != null && { uncertainTtlMs: spec.fenceTtlMs }),
+      ...(typeof spec.onLateRollback === 'function' && { onLateRollback: spec.onLateRollback }),
     });
-    let graceTimer: any = null;
-    let mainTimer: any = null;
+  }
 
-    const isScopeValid = () =>
-      !invalidatedReason &&
-      body.epoch === epoch &&
-      (dimension == null || resolveDimension(body) === dimension);
-
-    const invalidateScope = (reason: any) => {
-      if (!invalidatedReason) invalidatedReason = reason;
-      waitEnded = true;
-      if (!settled) {
-        settled = true;
-        clearTimeout(graceTimer);
-        clearTimeout(mainTimer);
-        resolveWait(reason);
+  private async _captureBaseline(tx: ActionTxnContext): Promise<unknown> {
+    const { spec, body, ledger, placementVerifier, epoch, writeCells, watchCells, rollbackCells, rawBot } = tx;
+    try {
+      const input = await spec.beforeSend?.();
+      tx.assertPreSend();
+      tx.beforeBlocks = captureBlocks(body, dedupeCells([...writeCells, ...watchCells, ...rollbackCells]));
+      tx.beforeSlots = snapshotSlots(body, ledger);
+      tx.startInventorySeq = ledger ? ledger.seq : (body.authoritativeInventorySeq?.() ?? 0);
+      tx.startCraftingSeq = ledger?.craftingSeq ?? 0;
+      tx.startArmorSeq = ledger?.armorSeq ?? 0;
+      tx.startWindowGen = ledger?.windowGeneration ?? 0;
+      tx.startCurrentWindow = rawBot?.currentWindow ?? null;
+      tx.beforeVitals = spec.trackVitals ? captureVitals(body) : null;
+      const botVehicle = rawBot?.vehicle as { id?: number } | null | undefined;
+      tx.beforeMounted = Boolean(botVehicle);
+      tx.beforeVehicleId = botVehicle?.id ?? null;
+      if (placementVerifier?.beginExternalInventoryCapture) {
+        tx.invCapture = placementVerifier.beginExternalInventoryCapture(
+          epoch,
+          () => snapshotSlots(body, ledger),
+          { writeSeq: tx.fenceHandle?.writeSeq ?? null, onTokens: tx.onCaptureTokens },
+        );
+        if (tx.fenceHandle) tx.fenceHandle.startTokenSeq = tx.invCapture.startTokenSeq;
       }
-    };
+      return input;
+    } catch (err) {
+      if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+      tx.cleanupListeners();
+      throw notSent(err instanceof Error ? err : new ContractError(E.INTERRUPTED, String(err)));
+    }
+  }
 
-    const resolveRejectedByServer = () => {
-      if (settled) return;
-      waitEnded = true;
-      rejectedByServer = true;
-      settled = true;
-      clearTimeout(graceTimer);
-      clearTimeout(mainTimer);
-      if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-      resolveWait('rejected_by_server');
-    };
+  private async _wireAndDispatch(
+    tx: ActionTxnContext,
+    send: (input: unknown) => unknown,
+  ): Promise<{ done: true; receipt: ActionTxnReceipt } | { done: false }> {
+    const {
+      spec, body, placementVerifier, ledger, mutationRecord,
+      epoch, signal, softYieldSignal, dimension, writeCells, writeKeys,
+      trackedKeys, trackAllBlocks, rollbackTargets, expectedAfterFn,
+      matchFn, missingDefault, observedBlocksByKey, everChangedKeys,
+      pendingNoOpKeys, observed, rawBot,
+    } = tx;
 
-    const triggerCheck = () => {
-      if (waitEnded || settled || !capturing || !isScopeValid()) return;
-      if (matchFn) {
-        if (invCapture) {
-          if (!isScopeValid() || signal?.aborted) return;
-          const candidates = inventoryObserved
-            ? placementVerifier.peekExternalInvTokens({ sinceTokenId: invCapture.startTokenSeq })
-            : [];
-          observed.changedSlots = candidates.map(cloneSlotDiff);
-          const pick = selectMinimalTokens(candidates, (toks: any) =>
-            evaluateMatch({ ...observed, changedSlots: toks.map(cloneSlotDiff) }).matched
-          );
-          if (!pick.matched) return;
-          placementVerifier.claimExternalInvTokens(pick.consumedTokens);
-          claimedTokens = pick.consumedTokens;
-          claimedMatch = true;
-          settled = true;
-          resolveWait('matched');
-          return;
-        }
-        if (evaluateMatch(observed).matched) {
-          claimedMatch = true;
-          settled = true;
-          resolveWait('matched');
-        }
-        return;
-      }
-      if (hasRelevantObservedDiff(observed, { writeCells, watchSlotSet }) && spec.graceMs !== 0 && !graceTimer) {
-        const g = Math.min(spec.graceMs ?? this.graceMs, Math.max(1, spec.settleMs ?? this.settleMs));
-        graceTimer = setTimeout(() => {
-          waitEnded = true;
-          if (!settled) {
-            settled = true;
-            resolveWait('settled');
-          }
-        }, g);
-      }
-    };
-
-    const onServerBlock = (packet: any) => {
-      if (waitEnded || !capturing || rejectedByServer || !packet?.pos) return;
-      if (!isScopeValid() || packet.epoch !== epoch) return;
+    const onServerBlock = (rawPacket: unknown) => {
+      const packet = asRecord(rawPacket) as BlockPacketLike | null;
+      if (tx.waitEnded || !tx.capturing || tx.rejectedByServer || !packet?.pos) return;
+      if (!tx.isScopeValid() || packet.epoch !== epoch) return;
       if (dimension != null && packet.dimension != null && packet.dimension !== dimension) return;
       const k = cellKey(packet.pos);
       if (!trackAllBlocks && !trackedKeys.has(k)) return;
-      const prev = beforeBlocks.get(k);
-      if (isNoOpBlock(prev, packet)) {
+      const prev = tx.beforeBlocks.get(k);
+      if (tx.isNoOpBlock(prev, packet)) {
         if (observedBlocksByKey.delete(k)) {
           observed.changedBlocks = [...observedBlocksByKey.values()];
         }
         if (everChangedKeys.has(k) && writeKeys.includes(k)) {
-          fenceHandle?.rolledBackGeoKeys?.add(k);
-          fenceHandle?.confirmedGeoKeys?.delete(k);
-          placementVerifier?.markGeometryUncertain?.(k, { entryRef: fenceHandle, active: true, epoch, dimension });
+          tx.fenceHandle?.rolledBackGeoKeys?.add(k);
+          tx.fenceHandle?.confirmedGeoKeys?.delete(k);
+          placementVerifier?.markGeometryUncertain?.(k, { entryRef: tx.fenceHandle, active: true, epoch, dimension });
         }
         if (
           rollbackTargets.has(k) &&
           !everChangedKeys.has(k) &&
           !packetMatchesExpected(rollbackTargets.get(k), expectedAfterFn, packet, prev)
         ) {
-          if (sent) {
-            resolveRejectedByServer();
+          if (tx.sent) {
+            tx.resolveRejectedByServer();
           } else {
             pendingNoOpKeys.add(k);
           }
@@ -803,229 +1321,241 @@ export class ActionTxnManager {
         const targetSpec = rollbackTargets.get(k);
         if (targetSpec != null || expectedAfterFn != null) {
           if (packetMatchesExpected(targetSpec, expectedAfterFn, packet, prev)) {
-            fenceHandle?.confirmedGeoKeys?.add(k);
-            fenceHandle?.rolledBackGeoKeys?.delete(k);
+            tx.fenceHandle?.confirmedGeoKeys?.add(k);
+            tx.fenceHandle?.rolledBackGeoKeys?.delete(k);
             placementVerifier?.confirmGeometryCell?.(k, packet);
           } else {
-            fenceHandle?.rolledBackGeoKeys?.add(k);
-            fenceHandle?.confirmedGeoKeys?.delete(k);
-            placementVerifier?.markGeometryUncertain?.(k, { entryRef: fenceHandle, active: true, epoch, dimension });
+            tx.fenceHandle?.rolledBackGeoKeys?.add(k);
+            tx.fenceHandle?.confirmedGeoKeys?.delete(k);
+            placementVerifier?.markGeometryUncertain?.(k, { entryRef: tx.fenceHandle, active: true, epoch, dimension });
           }
         } else {
-          fenceHandle?.confirmedGeoKeys?.add(k);
-          fenceHandle?.rolledBackGeoKeys?.delete(k);
+          tx.fenceHandle?.confirmedGeoKeys?.add(k);
+          tx.fenceHandle?.rolledBackGeoKeys?.delete(k);
           placementVerifier?.confirmGeometryCell?.(k, packet);
         }
       }
-      triggerCheck();
+      tx.triggerCheck();
     };
 
     const refreshInventoryDiff = () => {
-      if (settled || !isScopeValid()) return;
-      if (invCapture) {
-        const candidates = placementVerifier.peekExternalInvTokens({ sinceTokenId: invCapture.startTokenSeq });
+      if (tx.settled || !tx.isScopeValid()) return;
+      if (tx.invCapture && placementVerifier) {
+        const candidates = placementVerifier.peekExternalInvTokens({ sinceTokenId: tx.invCapture.startTokenSeq });
         observed.changedSlots = candidates.map(cloneSlotDiff);
       } else {
         const afterSlots = snapshotSlots(body, ledger);
-        observed.changedSlots = diffSlotSnapshots(beforeSlots, afterSlots);
+        observed.changedSlots = diffSlotSnapshots(tx.beforeSlots, afterSlots) as SlotDiffEntry[];
       }
-      triggerCheck();
+      tx.triggerCheck();
     };
 
-    const onCaptureTokens = matchFn
-      ? (ev: any, eventKind: any) => {
-          if (reconcilingSelf || !capturing || settled || claimedMatch || !isScopeValid()) return;
+    tx.onCaptureTokens = matchFn
+      ? (ev: UnknownRecord, eventKind: string | null) => {
+          if (tx.reconcilingSelf || !tx.capturing || tx.settled || tx.claimedMatch || !tx.isScopeValid()) return;
           if (ev?.epoch != null && ev.epoch !== epoch) return;
           if (dimension != null && ev?.dimension != null && ev.dimension !== dimension) return;
           if (ledger) {
             const seqOk =
               eventKind === 'serverInventory'
-                ? ledger.seq > startInventorySeq
-                : ledger.seq > startInventorySeq ||
-                  ledger.craftingSeq > startCraftingSeq ||
-                  ledger.armorSeq > startArmorSeq;
+                ? ledger.seq > tx.startInventorySeq
+                : ledger.seq > tx.startInventorySeq ||
+                  (ledger.craftingSeq ?? 0) > tx.startCraftingSeq ||
+                  (ledger.armorSeq ?? 0) > tx.startArmorSeq;
             if (!seqOk) return;
           }
-          inventoryObserved = true;
+          tx.inventoryObserved = true;
           refreshInventoryDiff();
         }
       : null;
 
-    const onInventoryReceipt = (ev: any) => {
-      if (!capturing || settled || claimedMatch || !isScopeValid()) return;
-      if (ev?.epoch != null && ev.epoch !== epoch) return;
-      if (dimension != null && ev?.dimension != null && ev.dimension !== dimension) return;
-      if (ledger && ledger.seq <= startInventorySeq && ledger.craftingSeq <= startCraftingSeq && ledger.armorSeq <= startArmorSeq) {
+    const onInventoryReceipt = (rawEv: unknown) => {
+      const ev = asRecord(rawEv) ?? {};
+      if (!tx.capturing || tx.settled || tx.claimedMatch || !tx.isScopeValid()) return;
+      if (ev.epoch != null && ev.epoch !== epoch) return;
+      if (dimension != null && ev.dimension != null && ev.dimension !== dimension) return;
+      if (ledger && ledger.seq <= tx.startInventorySeq && (ledger.craftingSeq ?? 0) <= tx.startCraftingSeq && (ledger.armorSeq ?? 0) <= tx.startArmorSeq) {
         return;
       }
-      reconcilingSelf = true;
+      tx.reconcilingSelf = true;
       try {
         placementVerifier?.reconcileExternalInventory?.(ev, () => snapshotSlots(body, ledger));
       } finally {
-        reconcilingSelf = false;
+        tx.reconcilingSelf = false;
       }
-      inventoryObserved = true;
+      tx.inventoryObserved = true;
       refreshInventoryDiff();
     };
 
-    const onServerInventory = (ev: any) => {
-      if (!capturing || settled || claimedMatch || !isScopeValid()) return;
-      if (ev?.epoch != null && ev.epoch !== epoch) return;
-      if (dimension != null && ev?.dimension != null && ev.dimension !== dimension) return;
-      if (ledger && ledger.seq <= startInventorySeq) return;
-      reconcilingSelf = true;
+    const onServerInventory = (rawEv: unknown) => {
+      const ev = asRecord(rawEv) ?? {};
+      if (!tx.capturing || tx.settled || tx.claimedMatch || !tx.isScopeValid()) return;
+      if (ev.epoch != null && ev.epoch !== epoch) return;
+      if (dimension != null && ev.dimension != null && ev.dimension !== dimension) return;
+      if (ledger && ledger.seq <= tx.startInventorySeq) return;
+      tx.reconcilingSelf = true;
       try {
         placementVerifier?.reconcileExternalInventory?.(ev, () => snapshotSlots(body, ledger));
       } finally {
-        reconcilingSelf = false;
+        tx.reconcilingSelf = false;
       }
-      inventoryObserved = true;
+      tx.inventoryObserved = true;
       refreshInventoryDiff();
     };
 
-    const rawBot = body?.session?.bot ?? body?._bot ?? null;
-    let latestWireWindow: any = null;
-    const onOpenWindowPacket = (p: any) => {
-      if (!capturing || !p) return;
+    const onOpenWindowPacket = (rawP: unknown) => {
+      const p = asRecord(rawP);
+      if (!tx.capturing || !p) return;
       observed.windowOpenPending = true;
-      latestWireWindow = {
+      const rawTitle = p.windowTitle;
+      const titleStr = typeof rawTitle === 'string'
+        ? rawTitle
+        : (rawTitle && typeof rawTitle === 'object' && typeof (rawTitle as { toString?: () => string }).toString === 'function'
+            ? (rawTitle as { toString: () => string }).toString()
+            : null);
+      tx.latestWireWindow = {
         id: p.windowId,
         rawType: p.inventoryType ?? p.windowType ?? null,
-        title: typeof p.windowTitle === 'string' ? p.windowTitle : (p.windowTitle?.toString?.() ?? null),
+        title: sanitizeWindowTitle(titleStr),
       };
     };
-    const onWindowOpen = (win: any) => {
-      if (!capturing || !win) return;
-      const generation = ledger?.current?.id === win.id ? ledger.current.generation : (ledger?.windowGeneration ?? startWindowGen + 1);
+    const onWindowOpen = (rawWin: unknown) => {
+      const win = asRecord(rawWin) as WindowLike | null;
+      if (!tx.capturing || !win) return;
+      const generation = ledger?.current?.id === win.id
+        ? (ledger.current.generation ?? tx.startWindowGen + 1)
+        : (ledger?.windowGeneration ?? tx.startWindowGen + 1);
       const type = typeof win.type === 'string' ? win.type.replace(/^minecraft:/, '') : (win.type ?? null);
       observed.windowOpened = {
         id: win.id,
         generation,
         type,
-        title: typeof win.title === 'string' ? win.title : (latestWireWindow?.title ?? null),
+        title: sanitizeWindowTitle(typeof win.title === 'string' ? win.title : (tx.latestWireWindow?.title ?? null)),
         slotCount: Array.isArray(win.slots) ? win.slots.length : null,
       };
       observed.windowOpenPending = false;
-      triggerCheck();
+      tx.triggerCheck();
     };
 
     const onVitals = () => {
-      if (!capturing || !beforeVitals) return;
+      if (!tx.capturing || !tx.beforeVitals) return;
       const nowVitals = captureVitals(body);
       if (!nowVitals) return;
-      if (nowVitals.health !== beforeVitals.health || nowVitals.food !== beforeVitals.food) {
+      if (nowVitals.health !== tx.beforeVitals.health || nowVitals.food !== tx.beforeVitals.food) {
         observed.vitalsDelta = {
-          healthBefore: beforeVitals.health,
+          healthBefore: tx.beforeVitals.health,
           healthAfter: nowVitals.health,
-          foodBefore: beforeVitals.food,
+          foodBefore: tx.beforeVitals.food,
           foodAfter: nowVitals.food,
         };
-        triggerCheck();
+        tx.triggerCheck();
       }
     };
 
-    const refreshEntityDelta = () => {
-      const vehicle = rawBot?.vehicle ?? null;
+    tx.refreshEntityDelta = () => {
+      const vehicle = (rawBot?.vehicle as { id?: number } | null | undefined) ?? null;
       const mounted = Boolean(vehicle);
       const vehicleId = vehicle?.id ?? null;
-      if (vehicleId !== beforeVehicleId || mounted !== beforeMounted) {
+      if (vehicleId !== tx.beforeVehicleId || mounted !== tx.beforeMounted) {
         observed.entityDelta = { mounted, vehicleId };
         return true;
       }
       return false;
     };
     const onVehicleChange = () => {
-      if (!capturing) return;
-      if (refreshEntityDelta()) triggerCheck();
+      if (!tx.capturing) return;
+      if (tx.refreshEntityDelta()) tx.triggerCheck();
     };
 
     const onAbort = () => {
-      waitEnded = true;
-      if (!settled) {
-        settled = true;
-        resolveWait('aborted');
+      tx.waitEnded = true;
+      if (!tx.settled) {
+        tx.settled = true;
+        clearTimeout(tx.graceTimer);
+        clearTimeout(tx.mainTimer);
+        tx.resolveWait('aborted');
       }
     };
-    const onEpoch = (nextEpoch: any) => {
-      if (nextEpoch !== epoch) invalidateScope('epoch_changed');
+    const onEpoch = (nextEpoch: unknown) => {
+      if (nextEpoch !== epoch) tx.invalidateScope('epoch_changed');
     };
-    const onDimension = (nextDim: any) => {
+    const onDimension = (nextDim: unknown) => {
       if (dimension != null && nextDim !== undefined && nextDim !== dimension) {
-        invalidateScope('dimension_changed');
+        tx.invalidateScope('dimension_changed');
       }
     };
-    const onDeath = () => invalidateScope('death');
-    const onLifecycle = (ev: any) => {
-      if (!ev || typeof ev !== 'object') return;
-      if (ev.type === 'death') invalidateScope('death');
+    const onDeath = () => tx.invalidateScope('death');
+    const onLifecycle = (rawEv: unknown) => {
+      const ev = asRecord(rawEv);
+      if (!ev) return;
+      if (ev.type === 'death') tx.invalidateScope('death');
       else if (ev.type === 'end' || ev.type === 'kicked' || ev.type === 'error') {
-        invalidateScope('disconnected');
+        tx.invalidateScope('disconnected');
       } else if (ev.type === 'dimension' || ev.type === 'respawn') {
         if (dimension == null || ev.dimension == null || ev.dimension !== dimension) {
-          invalidateScope(ev.type === 'dimension' ? 'dimension_changed' : 'respawn');
+          tx.invalidateScope(ev.type === 'dimension' ? 'dimension_changed' : 'respawn');
         }
       }
     };
-    const hasWriteCellInChunk = (cx: any, cz: any) =>
+    const hasWriteCellInChunk = (cx: number, cz: number) =>
       writeCells.some((p) => Math.floor(p.x / 16) === cx && Math.floor(p.z / 16) === cz);
-    const onBodyChunkUnload = (ev: any) => {
-      if (Number.isInteger(ev?.chunkX) && Number.isInteger(ev?.chunkZ) && hasWriteCellInChunk(ev.chunkX, ev.chunkZ)) {
-        invalidateScope('chunk_unloaded');
+    const onBodyChunkUnload = (rawEv: unknown) => {
+      const ev = asRecord(rawEv);
+      if (typeof ev?.chunkX === 'number' && Number.isInteger(ev.chunkX) &&
+          typeof ev?.chunkZ === 'number' && Number.isInteger(ev.chunkZ) &&
+          hasWriteCellInChunk(ev.chunkX, ev.chunkZ)) {
+        tx.invalidateScope('chunk_unloaded');
       }
     };
-    const onBotColUnload = (corner: any) => {
-      if (corner && Number.isFinite(corner.x) && Number.isFinite(corner.z) &&
+    const onBotColUnload = (rawCorner: unknown) => {
+      const corner = asRecord(rawCorner);
+      if (corner && typeof corner.x === 'number' && Number.isFinite(corner.x) &&
+          typeof corner.z === 'number' && Number.isFinite(corner.z) &&
           hasWriteCellInChunk(Math.floor(corner.x / 16), Math.floor(corner.z / 16))) {
-        invalidateScope('chunk_unloaded');
+        tx.invalidateScope('chunk_unloaded');
       }
-    };
-    const BED_ACTIONBAR_MAP: Record<string, { kind: 'reject' | 'confirm'; reason: string }> = {
-      'block.minecraft.bed.no_sleep': { kind: 'reject', reason: 'not_night_or_thunder' },
-      'block.minecraft.bed.not_safe': { kind: 'reject', reason: 'monsters_nearby' },
-      'block.minecraft.bed.too_far_away': { kind: 'reject', reason: 'bed_too_far' },
-      'block.minecraft.bed.occupied': { kind: 'reject', reason: 'bed_occupied' },
-      'block.minecraft.bed.obstructed': { kind: 'reject', reason: 'bed_obstructed' },
-      'sleep.players_sleeping': { kind: 'confirm', reason: 'waiting_other_players' },
-      'sleep.skipping_night': { kind: 'confirm', reason: 'skipping_night' },
     };
     const onSleep = () => {
-      if (waitEnded || !capturing || rejectedByServer || !isScopeValid()) return;
+      if (tx.waitEnded || !tx.capturing || tx.rejectedByServer || !tx.isScopeValid()) return;
       observed.slept = true;
-      if (matchFn) triggerCheck();
+      if (matchFn) tx.triggerCheck();
       else {
-        settled = true;
-        waitEnded = true;
-        clearTimeout(graceTimer);
-        clearTimeout(mainTimer);
-        resolveWait('sleep_confirmed');
+        tx.settled = true;
+        tx.waitEnded = true;
+        clearTimeout(tx.graceTimer);
+        clearTimeout(tx.mainTimer);
+        tx.resolveWait('sleep_confirmed');
       }
     };
-    const onActionBar = (msg: any) => {
-      if (waitEnded || !capturing || rejectedByServer || !isScopeValid()) return;
-      const key = typeof msg === 'string'
+    const onActionBar = (msg: unknown) => {
+      if (tx.waitEnded || !tx.capturing || tx.rejectedByServer || !tx.isScopeValid()) return;
+      const msgRec = asRecord(msg);
+      const jsonRec = asRecord(msgRec?.json);
+      const extraFirst = Array.isArray(msgRec?.extra) ? asRecord(msgRec.extra[0]) : null;
+      const k = typeof msg === 'string'
         ? msg
-        : (msg?.translate ?? msg?.json?.translate ?? msg?.extra?.[0]?.translate ?? null);
-      if (!key || !Object.hasOwn(BED_ACTIONBAR_MAP, key)) return;
-      const mapped = BED_ACTIONBAR_MAP[key];
+        : (asString(msgRec?.translate) ?? asString(jsonRec?.translate) ?? asString(extraFirst?.translate) ?? null);
+      if (!k || !Object.hasOwn(BED_ACTIONBAR_MAP, k)) return;
+      const mapped = BED_ACTIONBAR_MAP[k];
       if (mapped.kind === 'reject') {
-        rejectedReason = mapped.reason;
-        resolveRejectedByServer();
+        tx.rejectedReason = mapped.reason;
+        tx.resolveRejectedByServer();
       } else {
         observed.slept = true;
         observed.sleepNote = mapped.reason;
-        if (matchFn) triggerCheck();
+        if (matchFn) tx.triggerCheck();
         else {
-          settled = true;
-          waitEnded = true;
-          clearTimeout(graceTimer);
-          clearTimeout(mainTimer);
-          resolveWait('sleep_confirmed');
+          tx.settled = true;
+          tx.waitEnded = true;
+          clearTimeout(tx.graceTimer);
+          clearTimeout(tx.mainTimer);
+          tx.resolveWait('sleep_confirmed');
         }
       }
     };
     const onBotRespawn = () => {
       if (dimension == null || resolveDimension(body) !== dimension) {
-        invalidateScope('dimension_changed');
+        tx.invalidateScope('dimension_changed');
       }
     };
 
@@ -1038,9 +1568,9 @@ export class ActionTxnManager {
     body.on?.('death', onDeath);
     body.on?.('lifecycle', onLifecycle);
     body.on?.('chunkUnload', onBodyChunkUnload);
-    rawBot?._client?.on?.('open_window', onOpenWindowPacket);
-    rawBot?._client?.on?.('open_horse_window', onOpenWindowPacket);
-    rawBot?._client?.on?.('unload_chunk', onBodyChunkUnload);
+    onClientPacket(rawBot, 'open_window', onOpenWindowPacket);
+    onClientPacket(rawBot, 'open_horse_window', onOpenWindowPacket);
+    onClientPacket(rawBot, 'unload_chunk', onBodyChunkUnload);
     rawBot?.on?.('windowOpen', onWindowOpen);
     rawBot?.on?.('mount', onVehicleChange);
     rawBot?.on?.('dismount', onVehicleChange);
@@ -1056,9 +1586,9 @@ export class ActionTxnManager {
     }
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    const cleanupListeners = () => {
-      clearTimeout(graceTimer);
-      clearTimeout(mainTimer);
+    tx.cleanupListeners = () => {
+      clearTimeout(tx.graceTimer);
+      clearTimeout(tx.mainTimer);
       body.off?.('serverBlock', onServerBlock);
       body.off?.('inventoryReceipt', onInventoryReceipt);
       body.off?.('serverInventory', onServerInventory);
@@ -1068,9 +1598,9 @@ export class ActionTxnManager {
       body.off?.('death', onDeath);
       body.off?.('lifecycle', onLifecycle);
       body.off?.('chunkUnload', onBodyChunkUnload);
-      rawBot?._client?.off?.('open_window', onOpenWindowPacket);
-      rawBot?._client?.off?.('open_horse_window', onOpenWindowPacket);
-      rawBot?._client?.off?.('unload_chunk', onBodyChunkUnload);
+      offClientPacket(rawBot, 'open_window', onOpenWindowPacket);
+      offClientPacket(rawBot, 'open_horse_window', onOpenWindowPacket);
+      offClientPacket(rawBot, 'unload_chunk', onBodyChunkUnload);
       rawBot?.off?.('windowOpen', onWindowOpen);
       rawBot?.off?.('mount', onVehicleChange);
       rawBot?.off?.('dismount', onVehicleChange);
@@ -1087,116 +1617,120 @@ export class ActionTxnManager {
       signal?.removeEventListener('abort', onAbort);
     };
 
+    const input = await this._captureBaseline(tx);
+
+    if (!tx.sending && !tx.sent && softYieldSignal?.aborted) {
+      if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+      throw tx.makeSoftYieldError();
+    }
+    tx.capturing = true;
+    if (tx.fenceHandle) placementVerifier?.beginExternalGeometry?.(tx.fenceHandle);
+
+    let dispatchResult: unknown;
+    tx.startInputsSent = mutationRecord?.inputsSent ?? 0;
     try {
-      let input;
-      try {
-        input = await spec.beforeSend?.();
-        assertPreSend();
-        beforeBlocks = captureBlocks(body, dedupeCells([...writeCells, ...watchCells, ...rollbackCells]));
-        beforeSlots = snapshotSlots(body, ledger);
-        startInventorySeq = ledger ? ledger.seq : (body.authoritativeInventorySeq?.() ?? 0);
-        startCraftingSeq = ledger?.craftingSeq ?? 0;
-        startArmorSeq = ledger?.armorSeq ?? 0;
-        startWindowGen = ledger?.windowGeneration ?? 0;
-        startCurrentWindow = rawBot?.currentWindow ?? null;
-        beforeVitals = spec.trackVitals ? captureVitals(body) : null;
-        beforeMounted = Boolean(rawBot?.vehicle);
-        beforeVehicleId = rawBot?.vehicle?.id ?? null;
-        if (placementVerifier?.beginExternalInventoryCapture) {
-          invCapture = placementVerifier.beginExternalInventoryCapture(
-            epoch,
-            () => snapshotSlots(body, ledger),
-            { writeSeq: fenceHandle?.writeSeq ?? null, onTokens: onCaptureTokens }
-          );
-          if (fenceHandle) fenceHandle.startTokenSeq = invCapture.startTokenSeq;
-        }
-      } catch (err) {
-        if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-        cleanupListeners();
-        throw notSent(err instanceof Error ? err : new ContractError(E.INTERRUPTED, String(err)));
+      if (!tx.sending && !tx.sent && softYieldSignal?.aborted) {
+        throw tx.makeSoftYieldError();
       }
-
-      if (!sending && !sent && softYieldSignal?.aborted) {
-        if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-        throw makeSoftYieldError();
+      if (!tx.sending && !tx.sent && signal?.aborted) {
+        const abortErr = signal.reason instanceof ContractError
+          ? signal.reason
+          : new ContractError(E.INTERRUPTED, 'Transaction aborted before dispatch.');
+        throw notSent(abortErr);
       }
-      capturing = true;
-      if (fenceHandle) placementVerifier?.beginExternalGeometry?.(fenceHandle);
-
-      let dispatchResult;
-      try {
-        if (!sending && !sent && softYieldSignal?.aborted) {
-          throw makeSoftYieldError();
-        }
-        sending = true;
-        mutation = mutationRecord?.beginMutation({
-          kind: spec.kind ?? (writeKeys.length ? 'block' : 'inventory'),
-          ...(writeKeys.length && { cellKey: writeKeys[0] }),
-        });
-        if (fenceHandle) fenceHandle.mutation = mutation;
-        dispatchResult = await send(input);
-      } catch (err: any) {
-        if (err?.details?.dispatch === 'notSent') {
-          rejectMutation(err.details.reason ?? 'not_sent');
-          if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-          throw err;
-        }
-        sent = true;
-        const fenced = fenceHandle && body.epoch === epoch && placementVerifier?.holdExternalWrite(fenceHandle);
-        if (!fenced && fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-        return {
+      tx.sending = true;
+      tx.mutation = mutationRecord?.beginMutation({
+        kind: spec.kind ?? (writeKeys.length ? 'block' : 'inventory'),
+        ...(writeKeys.length && { cellKey: writeKeys[0] }),
+      });
+      if (tx.fenceHandle) tx.fenceHandle.mutation = tx.mutation;
+      dispatchResult = await send(input);
+    } catch (err: unknown) {
+      const errRec = asRecord(err);
+      const errDetails = asRecord(errRec?.details);
+      const hasObservedEffect =
+        observedBlocksByKey.size > 0 ||
+        observed.changedSlots.length > 0 ||
+        Boolean(observed.windowOpened || observed.windowOpenPending || observed.vitalsDelta || observed.entityDelta || observed.slept);
+      const reflexPreSend =
+        isReflexSuspensionError(err, signal) &&
+        (mutationRecord == null || (mutationRecord.inputsSent ?? 0) === tx.startInputsSent) &&
+        !hasObservedEffect;
+      const cleanPreSend =
+        errDetails?.dispatch === 'notSent' ||
+        (errDetails?.effects === FX.CONFIRMED &&
+          (errDetails?.reason === 'aborted_clean' || errDetails?.rejected === true)) ||
+        reflexPreSend;
+      if (cleanPreSend) {
+        tx.rejectMutation(asString(errDetails?.reason) ?? (reflexPreSend ? 'paused_by_reflex' : 'not_sent'));
+        if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+        throw errDetails?.dispatch === 'notSent' || errDetails?.effects === FX.CONFIRMED ? err : notSent(err);
+      }
+      tx.sent = true;
+      const fenced = Boolean(tx.fenceHandle && body.epoch === epoch && placementVerifier?.holdExternalWrite(tx.fenceHandle));
+      if (!fenced && tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+      return {
+        done: true,
+        receipt: {
           dispatch: 'sent',
           effects: FX.UNKNOWN,
           goalMet: false,
           observed: structuredClone(observed),
           missingEvidence: missingDefault,
           fencedCells: fenced ? writeCells.map((p) => ({ ...p })) : [],
-          reason: err?.message || 'send_interrupted',
-        };
-      }
-      if (dispatchResult === false) {
-        rejectMutation('send_declined');
-        if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-        return {
+          reason: errorMessage(err) || 'send_interrupted',
+        },
+      };
+    }
+
+    if (dispatchResult === false) {
+      tx.rejectMutation('send_declined');
+      if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+      return {
+        done: true,
+        receipt: {
           dispatch: 'notSent',
           effects: FX.CONFIRMED,
           goalMet: false,
-          observed: buildObserved(),
+          observed: tx.buildObserved(),
           missingEvidence: [],
           fencedCells: [],
           reason: 'send_declined',
-        };
-      }
-      sent = true;
+        },
+      };
+    }
+    tx.sent = true;
 
-      // Check once immediately after synchronous dispatch + await for early inbound packets or server rollback.
-      if (!settled && pendingNoOpKeys.size > 0) {
-        resolveRejectedByServer();
+    // Check once immediately after synchronous dispatch + await for early inbound packets or server rollback.
+    if (!tx.settled && pendingNoOpKeys.size > 0) {
+      tx.resolveRejectedByServer();
+    } else {
+      tx.triggerCheck();
+    }
+    if (!tx.settled) {
+      const waitLimit = matchFn
+        ? Math.max(1, spec.timeoutMs ?? this.defaultTimeoutMs)
+        : Math.max(0, spec.settleMs ?? this.settleMs);
+      if (waitLimit === 0) {
+        tx.settled = true;
       } else {
-        triggerCheck();
+        tx.mainTimer = setTimeout(() => {
+          tx.waitEnded = true;
+          if (!tx.settled) {
+            tx.settled = true;
+            tx.resolveWait('timeout');
+          }
+        }, waitLimit);
+        await tx.waitPromise;
       }
-      if (!settled) {
-        const waitLimit = matchFn
-          ? Math.max(1, spec.timeoutMs ?? this.defaultTimeoutMs)
-          : Math.max(0, spec.settleMs ?? this.settleMs);
-        if (waitLimit === 0) {
-          settled = true;
-        } else {
-          mainTimer = setTimeout(() => {
-            waitEnded = true;
-            if (!settled) {
-              settled = true;
-              resolveWait('timeout');
-            }
-          }, waitLimit);
-          await waitPromise;
-        }
-      }
+    }
 
-      if (rejectedByServer) {
-        rejectMutation(rejectedReason);
-        if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-        return {
+    if (tx.rejectedByServer) {
+      tx.rejectMutation(tx.rejectedReason);
+      if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+      return {
+        done: true,
+        receipt: {
           status: 'blocked',
           dispatch: 'sent',
           effects: FX.CONFIRMED,
@@ -1205,181 +1739,192 @@ export class ActionTxnManager {
           observed: structuredClone(observed),
           missingEvidence: [],
           fencedCells: [],
-          reason: rejectedReason,
-        };
-      }
+          reason: tx.rejectedReason,
+        },
+      };
+    }
 
-      // Refresh slot diff one final time on settle if ledger exists and scope is intact.
-      if (!claimedMatch && isScopeValid()) {
-        if (invCapture) {
-          if (
-            isScopeValid() &&
-            !signal?.aborted &&
-            (inventoryObserved ||
-              (ledger && (ledger.seq > startInventorySeq || ledger.craftingSeq > startCraftingSeq || ledger.armorSeq > startArmorSeq)))
-          ) {
-            reconcilingSelf = true;
-            try {
-              placementVerifier.reconcileExternalInventory?.({ epoch, dimension }, () => snapshotSlots(body, ledger));
-            } finally {
-              reconcilingSelf = false;
-            }
-            inventoryObserved = true;
-          }
-          const candidates = inventoryObserved
-            ? placementVerifier.peekExternalInvTokens({ sinceTokenId: invCapture.startTokenSeq })
-            : [];
-          observed.changedSlots = candidates.map(cloneSlotDiff);
-        } else if (
-          ledger &&
-          (ledger.seq > startInventorySeq || ledger.craftingSeq > startCraftingSeq || ledger.armorSeq > startArmorSeq)
+    return { done: false };
+  }
+
+  private _reconcileAndFence(tx: ActionTxnContext): ActionTxnReceipt {
+    const {
+      body, placementVerifier, ledger, mutationRecord, epoch, signal, dimension,
+      writeCells, watchSlotSet, matchFn, missingDefault, observed, rawBot,
+    } = tx;
+
+    const isReflexPause = Boolean(signal?.aborted && isReflexSuspensionReason(signal.reason));
+    const canConfirmOnSettle = !signal?.aborted || isReflexPause;
+
+    // Refresh slot diff one final time on settle if ledger exists and scope is intact.
+    if (!tx.claimedMatch && tx.isScopeValid()) {
+      if (tx.invCapture && placementVerifier) {
+        if (
+          tx.isScopeValid() &&
+          canConfirmOnSettle &&
+          (tx.inventoryObserved ||
+            (ledger && (ledger.seq > tx.startInventorySeq || (ledger.craftingSeq ?? 0) > tx.startCraftingSeq || (ledger.armorSeq ?? 0) > tx.startArmorSeq)))
         ) {
-          observed.changedSlots = diffSlotSnapshots(beforeSlots, snapshotSlots(body, ledger));
+          tx.reconcilingSelf = true;
+          try {
+            placementVerifier.reconcileExternalInventory?.({ epoch, dimension }, () => snapshotSlots(body, ledger));
+          } finally {
+            tx.reconcilingSelf = false;
+          }
+          tx.inventoryObserved = true;
         }
-      }
-
-      if (
-        !observed.windowOpened &&
-        (latestWireWindow != null ||
-          (rawBot?.currentWindow && rawBot.currentWindow !== startCurrentWindow) ||
-          (ledger?.windowGeneration ?? 0) > startWindowGen)
+        const candidates = tx.inventoryObserved
+          ? placementVerifier.peekExternalInvTokens({ sinceTokenId: tx.invCapture.startTokenSeq })
+          : [];
+        observed.changedSlots = candidates.map(cloneSlotDiff);
+      } else if (
+        ledger &&
+        (ledger.seq > tx.startInventorySeq || (ledger.craftingSeq ?? 0) > tx.startCraftingSeq || (ledger.armorSeq ?? 0) > tx.startArmorSeq)
       ) {
-        observed.windowOpenPending = true;
+        observed.changedSlots = diffSlotSnapshots(tx.beforeSlots, snapshotSlots(body, ledger)) as SlotDiffEntry[];
       }
-      refreshEntityDelta();
+    }
 
-      if (matchFn) {
-        if (claimedMatch) {
-          const verdict = evaluateMatch(observed);
-          if (verdict.matched && isScopeValid()) {
-            if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-            return confirmed({
-              dispatch: 'sent',
-              effects: FX.CONFIRMED,
-              goalMet: true,
-              observed: structuredClone(observed),
-              missingEvidence: [],
-              fencedCells: [],
-            });
-          }
-          if (claimedTokens.length) {
-            placementVerifier?.unclaimExternalInvTokens?.(claimedTokens);
-            claimedTokens = [];
-          }
-          claimedMatch = false;
-        } else if (invCapture) {
-          const candidates = inventoryObserved && isScopeValid()
-            ? placementVerifier.peekExternalInvTokens({ sinceTokenId: invCapture.startTokenSeq })
-            : [];
-          if (isScopeValid() && !signal?.aborted) {
-            const pick = selectMinimalTokens(candidates, (toks: any) =>
-              evaluateMatch({ ...observed, changedSlots: toks.map(cloneSlotDiff) }).matched
-            );
-            if (pick.matched) {
-              observed.changedSlots = candidates.map(cloneSlotDiff);
-              placementVerifier.claimExternalInvTokens(pick.consumedTokens);
-              claimedTokens = pick.consumedTokens;
-              claimedMatch = true;
-              if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-              return confirmed({
-                dispatch: 'sent',
-                effects: FX.CONFIRMED,
-                goalMet: true,
-                observed: structuredClone(observed),
-                missingEvidence: [],
-                fencedCells: [],
-              });
-            }
-          }
-        } else {
-          const verdict = evaluateMatch(observed);
-          if (verdict.matched && isScopeValid() && !signal?.aborted) {
-            if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-            return confirmed({
-              dispatch: 'sent',
-              effects: FX.CONFIRMED,
-              goalMet: true,
-              observed: structuredClone(observed),
-              missingEvidence: [],
-              fencedCells: [],
-            });
-          }
-        }
-        const verdict = evaluateMatch(observed);
-        const reason = invalidatedReason
-          ? invalidatedReason
-          : body.epoch !== epoch
-            ? 'epoch_changed'
-            : (dimension != null && resolveDimension(body) !== dimension)
-              ? 'dimension_changed'
-              : signal?.aborted
-                ? 'aborted'
-                : (verdict.missing[0] ?? 'missing_server_receipt');
-        const fenced = fenceHandle && isScopeValid() && placementVerifier?.holdExternalWrite(fenceHandle);
-        if (!fenced && fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-        const unknownRes: Record<string, any> = {
-          dispatch: 'sent',
-          effects: FX.UNKNOWN,
-          goalMet: false,
-          observed: structuredClone(observed),
-          missingEvidence: verdict.missing,
-          fencedCells: fenced ? writeCells.map((p) => ({ ...p })) : [],
-          reason,
-        };
-        if (mutation && writeCells.length === 0) {
-          Object.defineProperty(unknownRes, '_settleAbortedClean', {
-            value: () => { rejectMutation('aborted_clean'); },
-            enumerable: false,
-          });
-        }
-        return unknownRes;
-      }
+    if (
+      !observed.windowOpened &&
+      (tx.latestWireWindow != null ||
+        (rawBot?.currentWindow && rawBot.currentWindow !== tx.startCurrentWindow) ||
+        (ledger?.windowGeneration ?? 0) > tx.startWindowGen)
+    ) {
+      observed.windowOpenPending = true;
+    }
+    tx.refreshEntityDelta();
 
-      // Open (unmatched) action path: report whatever authoritative deltas arrived.
-      if (isScopeValid() && !signal?.aborted && hasRelevantObservedDiff(observed, { writeCells, watchSlotSet })) {
-        if (invCapture && writeCells.length === 0) {
-          const candidates = inventoryObserved
-            ? placementVerifier.peekExternalInvTokens({ sinceTokenId: invCapture.startTokenSeq })
-            : [];
-          const toClaim = watchSlotSet ? candidates.filter((t: any) => watchSlotSet.has(t.slot)) : candidates;
-          if (toClaim.length) {
-            placementVerifier.claimExternalInvTokens(toClaim);
-          }
-        }
-        if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-        return confirmed({
-          dispatch: 'sent',
+    const buildUnknownReceipt = (missingEvidence: string[], fallbackReason: string): ActionTxnReceipt => {
+      const hasObservedEffect =
+        observed.changedBlocks.length > 0 ||
+        observed.changedSlots.length > 0 ||
+        Boolean(observed.windowOpened || observed.windowOpenPending || observed.vitalsDelta || observed.entityDelta || observed.slept);
+      if (isReflexPause && tx.isScopeValid() && mutationRecord != null && (mutationRecord.inputsSent ?? 0) === tx.startInputsSent && !hasObservedEffect) {
+        tx.rejectMutation('paused_by_reflex');
+        if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+        return {
+          dispatch: 'notSent',
           effects: FX.CONFIRMED,
-          goalMet: null,
+          goalMet: false,
           observed: structuredClone(observed),
           missingEvidence: [],
           fencedCells: [],
-        });
+          reason: 'paused_by_reflex',
+        };
       }
-
-      const reason = invalidatedReason
-        ? invalidatedReason
+      const reason = tx.invalidatedReason
+        ? tx.invalidatedReason
         : body.epoch !== epoch
           ? 'epoch_changed'
           : (dimension != null && resolveDimension(body) !== dimension)
             ? 'dimension_changed'
             : signal?.aborted
               ? 'aborted'
-              : 'missing_server_receipt';
-      const fenced = fenceHandle && isScopeValid() && placementVerifier?.holdExternalWrite(fenceHandle);
-      if (!fenced && fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-      return {
+              : fallbackReason;
+      const fenced = Boolean(tx.fenceHandle && tx.isScopeValid() && placementVerifier?.holdExternalWrite(tx.fenceHandle));
+      if (!fenced && tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+      const unknownRes: ActionTxnReceipt = {
         dispatch: 'sent',
         effects: FX.UNKNOWN,
         goalMet: false,
         observed: structuredClone(observed),
-        missingEvidence: missingDefault,
+        missingEvidence,
         fencedCells: fenced ? writeCells.map((p) => ({ ...p })) : [],
         reason,
       };
-    } finally {
-      invCapture?.end();
-      cleanupListeners();
+      if (tx.mutation && writeCells.length === 0) {
+        Object.defineProperty(unknownRes, '_settleAbortedClean', {
+          value: () => { tx.rejectMutation('aborted_clean'); },
+          enumerable: false,
+        });
+      }
+      return unknownRes;
+    };
+
+    if (matchFn) {
+      if (tx.claimedMatch) {
+        const verdict = tx.evaluateMatch(observed);
+        if (verdict.matched && tx.isScopeValid()) {
+          if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+          return tx.confirmed({
+            dispatch: 'sent',
+            effects: FX.CONFIRMED,
+            goalMet: true,
+            observed: structuredClone(observed),
+            missingEvidence: [],
+            fencedCells: [],
+          });
+        }
+        if (tx.claimedTokens.length) {
+          placementVerifier?.unclaimExternalInvTokens?.(tx.claimedTokens);
+          tx.claimedTokens = [];
+        }
+        tx.claimedMatch = false;
+      } else if (tx.invCapture && placementVerifier) {
+        const candidates = tx.inventoryObserved && tx.isScopeValid()
+          ? placementVerifier.peekExternalInvTokens({ sinceTokenId: tx.invCapture.startTokenSeq })
+          : [];
+        if (tx.isScopeValid() && canConfirmOnSettle) {
+          const pick = selectMinimalTokens(candidates, (toks) =>
+            tx.evaluateMatch({ ...observed, changedSlots: toks.map(cloneSlotDiff) }).matched,
+          );
+          if (pick.matched) {
+            observed.changedSlots = candidates.map(cloneSlotDiff);
+            placementVerifier.claimExternalInvTokens(pick.consumedTokens);
+            tx.claimedTokens = pick.consumedTokens;
+            tx.claimedMatch = true;
+            if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+            return tx.confirmed({
+              dispatch: 'sent',
+              effects: FX.CONFIRMED,
+              goalMet: true,
+              observed: structuredClone(observed),
+              missingEvidence: [],
+              fencedCells: [],
+            });
+          }
+        }
+      } else {
+        const verdict = tx.evaluateMatch(observed);
+        if (verdict.matched && tx.isScopeValid() && canConfirmOnSettle) {
+          if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+          return tx.confirmed({
+            dispatch: 'sent',
+            effects: FX.CONFIRMED,
+            goalMet: true,
+            observed: structuredClone(observed),
+            missingEvidence: [],
+            fencedCells: [],
+          });
+        }
+      }
+      const verdict = tx.evaluateMatch(observed);
+      return buildUnknownReceipt(verdict.missing, verdict.missing[0] ?? 'missing_server_receipt');
     }
+
+    // Open (unmatched) action path: report whatever authoritative deltas arrived.
+    if (tx.isScopeValid() && canConfirmOnSettle && hasRelevantObservedDiff(observed, { writeCells, watchSlotSet })) {
+      if (tx.invCapture && placementVerifier && writeCells.length === 0) {
+        const candidates = tx.inventoryObserved
+          ? placementVerifier.peekExternalInvTokens({ sinceTokenId: tx.invCapture.startTokenSeq })
+          : [];
+        const toClaim = watchSlotSet ? candidates.filter((t) => t.slot !== null && watchSlotSet.has(t.slot)) : candidates;
+        if (toClaim.length) {
+          placementVerifier.claimExternalInvTokens(toClaim);
+        }
+      }
+      if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+      return tx.confirmed({
+        dispatch: 'sent',
+        effects: FX.CONFIRMED,
+        goalMet: null,
+        observed: structuredClone(observed),
+        missingEvidence: [],
+        fencedCells: [],
+      });
+    }
+
+    return buildUnknownReceipt(missingDefault, 'missing_server_receipt');
   }
 }

@@ -3,15 +3,120 @@ import { key, offset } from './terrain.js';
 import { STOP_XZ, STOP_Y } from './work-geometry.js';
 import { corridorBounds, eligibleContinuousWater, sweptBodyClear, waterCorridor } from './corridor.js';
 import { stanceCenter } from './stance-graph.js';
+import type { NavEdgeLike, StancePos, TerrainCellDesc, TerrainViewLike, Vec3Like } from './types.js';
+
+export type SwimVec3Like = Vec3Like;
+export type SwimBlockLike = TerrainCellDesc;
+export type SwimTerrainLike = TerrainViewLike;
+
+export interface SwimEdgeLike extends StancePos {
+  from?: StancePos | null;
+  motion?: string;
+  aim?: SwimVec3Like;
+  stopXz?: number;
+  toBreak?: readonly unknown[];
+  toPlace?: readonly unknown[];
+  toUse?: readonly unknown[];
+  bridge?: unknown;
+  parkour?: unknown;
+  occupied?: boolean;
+}
+
+export interface ComputeSwimControlsOptions {
+  width?: number;
+  height?: number;
+  eyeHeight?: number;
+  onGround?: boolean;
+  isInWater?: boolean;
+  shallow?: number | null;
+  swimPump?: boolean;
+  d: number;
+  horizontal?: boolean;
+  aquatic?: boolean;
+}
+
+export interface TreadMotionLike {
+  t: SwimTerrainLike;
+  entity: { velocity?: SwimVec3Like | null };
+  feet: SwimVec3Like;
+  bot: { jumpQueued?: boolean };
+  ex: {
+    now?: () => number;
+    ctx?: { deadlineMs?: number } | null;
+    guard?: () => void;
+    control: (name: string, active: boolean) => void;
+    tick: () => Promise<unknown>;
+    clear?: () => void;
+  };
+  waterCell: () => SwimVec3Like | null;
+  eye: () => SwimVec3Like;
+  oxygenLevel: () => number | undefined;
+  stance: () => SwimEdgeLike | null;
+  travel: (edge: SwimEdgeLike, from: SwimEdgeLike, opts: { emergency: boolean }) => Promise<unknown>;
+  drowningPaths: () => { air: Array<{ motion?: string; route?: SwimEdgeLike[] }> };
+}
+
+export interface TreadWaterSurfaceOptions {
+  requiresSneak?: boolean;
+  isStableWaterExit: (
+    t: SwimTerrainLike,
+    entity: TreadMotionLike['entity'],
+    motion: TreadMotionLike,
+    opts: { dryOnly: boolean }
+  ) => boolean;
+}
+
+export interface WaterFollowExecutorLike {
+  pendingWrite?: unknown;
+  t: SwimTerrainLike;
+  bot: {
+    entity: {
+      width?: number;
+      height?: number;
+      eyeHeight?: number;
+      onGround?: boolean;
+      isInWater?: boolean;
+      velocity?: SwimVec3Like | null;
+    };
+    jumpQueued?: boolean;
+  };
+  ctx: { signal?: AbortSignal };
+  corrections: number;
+  changeSeq: number;
+  spec: { allowWater?: boolean };
+  activeCorridor: { bounds: readonly number[]; hit: number } | null;
+  motion: { hazard: () => unknown };
+  watch: {
+    pause: () => void;
+    sample: (pos: SwimVec3Like, moving: boolean, waypoint: SwimVec3Like) => boolean;
+  };
+  now: () => number;
+  clear: () => void;
+  guard: () => void;
+  pose: () => SwimVec3Like | null;
+  stance: () => SwimEdgeLike | null;
+  occupied: (next: SwimEdgeLike, from: SwimEdgeLike) => boolean;
+  corridorChanged: (seq: number, bounds: readonly number[] | undefined) => boolean;
+  entities: () => { blocksSweep: (from: SwimVec3Like, to: SwimVec3Like, width: number, height: number) => boolean };
+  steer: (pos: Vec3) => Promise<unknown>;
+  control: (name: string, active: boolean) => void;
+  tick: () => Promise<unknown>;
+}
+
+export interface FollowWaterOptions {
+  takeContinuation?: (tail: SwimEdgeLike, accept: (next: SwimEdgeLike) => boolean) => readonly SwimEdgeLike[] | null | undefined;
+  clearAfter?: boolean;
+  onPendingWrite?: (reason: string) => void;
+}
 
 export function computeSwimControls(
-  t: any,
-  p: any,
-  vel: any,
-  aim: any,
-  edge: any,
-  startY: any,
-  { width = .6, height = 1.8, eyeHeight = 1.62, onGround = false, isInWater = false, shallow = null, swimPump = false, d, horizontal = true, aquatic = true }: Record<string, any> = {}
+  t: SwimTerrainLike,
+  p: SwimVec3Like,
+  vel: SwimVec3Like,
+  aim: SwimVec3Like,
+  edge: SwimEdgeLike,
+  startY: number,
+  { width = .6, height = 1.8, eyeHeight = 1.62, onGround = false, isInWater = false, shallow = null, swimPump = false, d, horizontal = true, aquatic = true }: ComputeSwimControlsOptions
 ) {
   const supported = shallow !== null, descend = edge.motion === 'swim_down' || edge.motion === 'dive';
   const wading = supported && Math.abs(edge.y - startY) < .09 && onGround === true;
@@ -45,7 +150,11 @@ export function computeSwimControls(
  * Shared water treading helper extracted from Locomotion.
  * Handles magma bubble-column sneaking and lateral escape toward nearby dry banks.
  */
-export async function treadWaterSurface(motion: any, endMs: any, { requiresSneak = false, isStableWaterExit }: Record<string, any> = {}) {
+export async function treadWaterSurface(
+  motion: TreadMotionLike,
+  endMs: number | undefined,
+  { requiresSneak = false, isStableWaterExit }: TreadWaterSurfaceOptions
+) {
   const now = () => (typeof motion.ex?.now === 'function' ? motion.ex.now() : performance.now());
   const deadline = endMs ?? (motion.ex?.ctx?.deadlineMs ?? now() + 4000);
   let breathableTicks = 0;
@@ -53,7 +162,7 @@ export async function treadWaterSurface(motion: any, endMs: any, { requiresSneak
     motion.ex.guard?.();
     while (now() < deadline && motion.waterCell() && !isStableWaterExit(motion.t, motion.entity, motion, { dryOnly: true })) {
       motion.ex.guard?.();
-      const dry = motion.drowningPaths().air.find((p: any) => p.motion === 'escape' || p.route?.at(-1)?.motion === 'escape');
+      const dry = motion.drowningPaths().air.find((p) => p.motion === 'escape' || p.route?.at(-1)?.motion === 'escape');
       if (dry?.route?.length) {
         for (const edge of dry.route) {
           const from = motion.stance();
@@ -87,7 +196,7 @@ export async function treadWaterSurface(motion: any, endMs: any, { requiresSneak
       if (eyeOk && vyAfter >= -0.02) breathableTicks++;
       else breathableTicks = 0;
       const ox = motion.oxygenLevel();
-      if (eyeOk && vyAfter >= -0.02 && (Number.isFinite(ox) ? ox >= 20 : breathableTicks >= 15)) {
+      if (eyeOk && vyAfter >= -0.02 && (typeof ox === 'number' && Number.isFinite(ox) ? ox >= 20 : breathableTicks >= 15)) {
         return { recovered: true, escapedDry: false };
       }
     }
@@ -101,11 +210,11 @@ export async function treadWaterSurface(motion: any, endMs: any, { requiresSneak
  * Continuous aquatic path follower extracted from Executor.
  */
 export async function followWater(
-  ex: any,
-  edges: any,
-  from: any,
-  { takeContinuation, clearAfter = true, onPendingWrite }: Record<string, any> = {}
-): Promise<{ reached?: boolean; reason?: any; index?: number }> {
+  ex: WaterFollowExecutorLike,
+  edges: readonly SwimEdgeLike[],
+  from: SwimEdgeLike,
+  { takeContinuation, clearAfter = true, onPendingWrite }: FollowWaterOptions = {}
+): Promise<{ reached?: boolean; reason?: string; index?: number }> {
   if (ex.pendingWrite) {
     if (onPendingWrite) onPendingWrite('unconfirmed_edit');
     else throw new Error('unconfirmed_edit');
@@ -113,13 +222,17 @@ export async function followWater(
   const t = ex.t, bot = ex.bot, { signal } = ex.ctx, revision = ex.corrections;
   const pose = { width: bot.entity.width ?? .6, height: bot.entity.height ?? 1.8 };
   const bodyPose = { ...pose, pad: 0 };
-  const chain = [...edges], aimAt = (e: any) => e.aim ?? stanceCenter(e);
-  const angle = (a: any, b: any) => Math.atan2(a.x - b.x, a.z - b.z);
-  const between = (a: any, b: any) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
-  const origin = (k: any) => k ? chain[k - 1] : from;
-  let i = 0, segment: any = null, tailCommitted = false, swimPump = false;
+  const chain = [...edges];
+  const aimAt = (e: SwimEdgeLike): SwimVec3Like => e.aim ?? stanceCenter(e);
+  const angle = (a: SwimVec3Like, b: SwimVec3Like) => Math.atan2(a.x - b.x, a.z - b.z);
+  const between = (a: number, b: number) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
+  const origin = (k: number): SwimEdgeLike => (k ? chain[k - 1] : from);
+  let i = 0;
+  let segment: { j: number; aim: SwimVec3Like; heading: number; seq: number } | null = null;
+  let tailCommitted = false;
+  let swimPump = false;
   let end = ex.now() + Math.max(4500, chain.length * 800);
-  const fail = (reason: any) => ({ reason, index: i });
+  const fail = (reason: string) => ({ reason, index: i });
   const abort = () => ex.clear();
   ex.watch.pause();
   signal?.addEventListener('abort', abort, { once: true });
@@ -133,17 +246,17 @@ export async function followWater(
       if (ex.spec.allowWater === false) return fail('changed');
       const p = ex.pose()!, vel = bot.entity.velocity ?? { x: 0, y: 0, z: 0 };
       const tail = chain.at(-1);
-      if (takeContinuation && !tailCommitted) {
+      if (takeContinuation && !tailCommitted && tail) {
         const prevOrigin = origin(chain.length - 1);
-        const more = takeContinuation(tail, (next: any) => {
-          if (!eligibleContinuousWater(next)) return false;
+        const more = takeContinuation(tail, (next) => {
+          if (!eligibleContinuousWater({ ...next })) return false;
           const turn = Math.abs(between(angle(aimAt(prevOrigin), aimAt(tail)), angle(aimAt(tail), aimAt(next))));
           return turn <= 1.15 && waterCorridor(t, aimAt(tail), aimAt(next), bodyPose) && !ex.occupied(next, tail);
         });
         if (more?.length) {
-          const waterMore = [];
+          const waterMore: SwimEdgeLike[] = [];
           for (const e of more) {
-            if (!eligibleContinuousWater(e)) break;
+            if (!eligibleContinuousWater({ ...e })) break;
             waterMore.push(e);
           }
           if (waterMore.length) {

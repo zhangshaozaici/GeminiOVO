@@ -53,51 +53,74 @@ export const FALLING_BLOCKS = Object.freeze(new Set([
   'dragon_egg',
 ]));
 
-export function normalizeBlockName(name: any) {
+export const TWO_TALL_PLANTS: ReadonlySet<string> = Object.freeze(new Set([
+  'sunflower',
+  'lilac',
+  'rose_bush',
+  'peony',
+  'tall_grass',
+  'large_fern',
+  'pitcher_plant',
+  'small_dripleaf',
+]));
+
+export function normalizeBlockName(name: unknown): string {
   if (typeof name !== 'string' || !name) return '';
   return name.startsWith('minecraft:') ? name.slice(10) : name;
 }
 
-export function isAirBlockName(name: any) {
+export function isAirBlockName(name: unknown): boolean {
   return AIR_BLOCKS.has(normalizeBlockName(name));
 }
 
-export function isWaterBlockName(name: any) {
+export function isWaterBlockName(name: unknown): boolean {
   return WATER_VOLUME_BLOCKS.has(normalizeBlockName(name));
 }
 
-export function isLavaBlockName(name: any) {
+export function isLavaBlockName(name: unknown): boolean {
   return LAVA_BLOCKS.has(normalizeBlockName(name));
 }
 
-export function isFireBlockName(name: any) {
+export function isFireBlockName(name: unknown): boolean {
   return FIRE_BLOCKS.has(normalizeBlockName(name));
 }
 
-export function isFluidBlockName(name: any) {
+export function isFluidBlockName(name: unknown): boolean {
   return FLUID_VOLUME_BLOCKS.has(normalizeBlockName(name));
 }
 
-export function isBrokenReplacementBlockName(name: any) {
+export function isBrokenReplacementBlockName(name: unknown): boolean {
   return BROKEN_REPLACEMENT_BLOCKS.has(normalizeBlockName(name));
 }
 
-export function isUnbreakableBlockName(name: any) {
+export function isUnbreakableBlockName(name: unknown): boolean {
   return UNBREAKABLE_BLOCKS.has(normalizeBlockName(name));
 }
 
-export function isFallingBlockName(name: any) {
+export function isFallingBlockName(name: unknown): boolean {
   const n = normalizeBlockName(name);
   return Boolean(n && (FALLING_BLOCKS.has(n) || n.endsWith('_concrete_powder')));
 }
 
-export function isWaterloggedState(blockOrProps: any) {
+export function isTwoTallPlantName(name: unknown): boolean {
+  return TWO_TALL_PLANTS.has(normalizeBlockName(name));
+}
+
+interface WaterloggedBlockLike {
+  name?: unknown;
+  properties?: Record<string, unknown>;
+  getProperties?: () => Record<string, unknown> | undefined;
+  waterlogged?: unknown;
+}
+
+export function isWaterloggedState(blockOrProps: unknown): boolean {
   if (!blockOrProps || typeof blockOrProps !== 'object') return false;
-  const props = blockOrProps.properties ?? blockOrProps.getProperties?.() ?? blockOrProps;
+  const candidate = blockOrProps as WaterloggedBlockLike;
+  const props = candidate.properties ?? candidate.getProperties?.() ?? (candidate as Record<string, unknown>);
   return props?.waterlogged === true || props?.waterlogged === 'true';
 }
 
-export function isWaterBlock(block: any) {
+export function isWaterBlock(block: unknown): boolean {
   if (!block || typeof block !== 'object') return false;
-  return isWaterBlockName(block.name) || isWaterloggedState(block);
+  return isWaterBlockName((block as WaterloggedBlockLike).name) || isWaterloggedState(block);
 }

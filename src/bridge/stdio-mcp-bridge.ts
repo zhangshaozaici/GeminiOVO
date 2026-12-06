@@ -1,8 +1,79 @@
 import { createInterface } from 'node:readline';
 import { API_VERSION, PROTOCOL_VERSION, LIMITS, PLAYBOOK_CATALOG, MCP_TOOLS, getMcpTool, normalizeError } from '../contracts/index.js';
+import type {
+  BridgeTimingInput,
+  CompactEnvelope,
+  DaemonCallOptions,
+  DaemonMetricsOptions,
+  DeliveredReceipt,
+  DiagnosticStream,
+  StateAckInput,
+  StateAckRecord,
+} from './daemon-client.js';
+
+export type JsonRpcId = string | number | null;
+
+export interface JsonRpcErrorReply {
+  jsonrpc: '2.0';
+  id: JsonRpcId;
+  error: { code: number; message: string };
+}
+
+export interface JsonRpcResultReply {
+  jsonrpc: '2.0';
+  id: JsonRpcId;
+  result: Record<string, unknown>;
+}
+
+export type JsonRpcReply = JsonRpcErrorReply | JsonRpcResultReply;
+
+export interface BridgeClientLike {
+  desktopCompact?: boolean;
+  daemonInstanceId?: string | null;
+  sessionGen?: number;
+  stateAck?: StateAckRecord | null;
+  call(name: string, args: Record<string, unknown>, options?: DaemonCallOptions): Promise<Record<string, unknown>>;
+  metrics(options?: DaemonMetricsOptions): Promise<Record<string, unknown>>;
+  close?: () => Promise<void>;
+  markDelivered?: (receipt: DeliveredReceipt, attachGen: number) => boolean;
+  markDeliveredQueries?: (seqs: Iterable<number>, attachGen: number) => void;
+  markStateAck?: (ack: StateAckInput, attachGen: number) => boolean;
+  cacheFullState?: (epoch: number, rev: number, runtimeState: string) => void;
+  getCachedFullState?: (epoch: number, rev: number) => string | null;
+  recordReceiptOutcome?: (outcome: string, instance?: string | null) => void;
+  recordStdioEmit?: (stats: { frames?: number; chars?: number; bytes?: number }) => void;
+  recordBridgeTiming?: (sample: BridgeTimingInput) => void;
+}
+
+export interface LineTransportLike {
+  listen(fn: (line: string) => void | Promise<void>): unknown;
+  send(line: string, onWritten?: (err: Error | null) => void): unknown;
+  onClose(fn: () => void): void;
+  close(): void;
+}
+
+interface PendingRequestState {
+  controller: AbortController;
+  canceled: boolean;
+  instance: string | null;
+}
+
+interface DispatchOutcome {
+  reply: JsonRpcReply | undefined;
+  value?: Record<string, unknown>;
+  toolName?: string;
+  toolArgs?: Record<string, unknown>;
+  attachGen?: number;
+  compactEnvelope?: CompactEnvelope | null;
+  reqState?: PendingRequestState;
+}
 
 const versions=['2025-11-25','2025-06-18','2025-03-26','2024-11-05'];
-const failure=(id: any,code: any,message: any)=>({ jsonrpc:'2.0',id:id??null,error:{ code,message } });
+const failure=(id: unknown, code: number, message: string): JsonRpcErrorReply => ({
+  jsonrpc:'2.0',
+  id: typeof id === 'string' || typeof id === 'number' ? id : null,
+  error:{ code,message },
+});
 export const METRICS_RESOURCE=Object.freeze({
   uri:'gemini-ovo://metrics',
   name:'GeminiOVO Diagnostics Metrics',
@@ -35,7 +106,7 @@ function buildPlaybooksPayload() {
   };
 }
 
-function parseRuntimeStateAttrs(text: any) {
+function parseRuntimeStateAttrs(text: unknown) {
   if (typeof text !== 'string') return null;
   const headEnd = text.indexOf('>');
   if (!text.startsWith('<runtime_state ') || headEnd < 0) return null;
@@ -51,29 +122,73 @@ function parseRuntimeStateAttrs(text: any) {
   };
 }
 
+const DEFAULT_MAX_IN_FLIGHT = 16;
+
 export class StdioMcpBridge {
-  client: any;
-  diagnostics: any;
+  client: BridgeClientLike | undefined;
+  diagnostics: DiagnosticStream | null;
   desktopCompact: boolean;
+  maxInFlight: number;
+  _inFlight: number;
+  _dispatchWaiters: Array<() => void>;
+  _queuedIds: Set<unknown>;
   phase: string;
   bridgeTimingSeq: number;
-  pending: Map<any, any>;
-  pendingWrites: Map<any, any>;
-  canceled: Set<any>;
-  transport: any;
+  pending: Map<unknown, PendingRequestState>;
+  pendingWrites: Map<unknown, PendingRequestState>;
+  canceled: Set<unknown>;
+  transport: LineTransportLike | undefined;
 
-  constructor({ client, diagnostics = process.stderr, desktopCompact }: { client?: any; diagnostics?: any; desktopCompact?: boolean } = {}) {
-    this.client=client; this.diagnostics=diagnostics;
+  constructor({ client, diagnostics = process.stderr, desktopCompact, maxInFlight = DEFAULT_MAX_IN_FLIGHT }: { client?: BridgeClientLike; diagnostics?: DiagnosticStream | null; desktopCompact?: boolean; maxInFlight?: number } = {}) {
+    this.client=client; this.diagnostics=diagnostics ?? null;
     this.desktopCompact=Boolean(desktopCompact ?? client?.desktopCompact);
+    this.maxInFlight=Number.isSafeInteger(maxInFlight) && maxInFlight >= 1 ? maxInFlight : DEFAULT_MAX_IN_FLIGHT;
+    this._inFlight=0;
+    this._dispatchWaiters=[];
+    this._queuedIds=new Set();
     this.phase='new';
     this.bridgeTimingSeq=0;
     this.pending=new Map(); this.pendingWrites=new Map(); this.canceled=new Set();
   }
+  async _waitForDispatchSlot(): Promise<boolean> {
+    if (this._isClosed()) return false;
+    await new Promise<void>((resolve) => {
+      this._dispatchWaiters.push(resolve);
+    });
+    return !this._isClosed();
+  }
+  _releaseDispatchSlot(): void {
+    const wake = !this._isClosed() ? this._dispatchWaiters.shift() : undefined;
+    if (wake) {
+      wake();
+      return;
+    }
+    this._inFlight = Math.max(0, this._inFlight - 1);
+  }
   _isClosed() { return this.phase === 'closed'; }
-  async _dispatch(msg: any): Promise<Record<string, any>> {
-    if (!msg || msg.jsonrpc!=='2.0' || typeof msg.method!=='string') return { reply:failure(msg?.id,-32600,'Invalid Request') };
-    const { id,method }=msg;
-    const params=msg.params && typeof msg.params==='object' && !Array.isArray(msg.params) ? msg.params : {};
+  _emitDiagnostic(event: string, fields: Record<string, unknown> = {}): void {
+    if (!this.diagnostics || typeof this.diagnostics.write !== 'function') return;
+    const payload = {
+      ts: new Date().toISOString(),
+      component: 'bridge',
+      event,
+      daemonInstanceId: this.client?.daemonInstanceId ?? null,
+      ...fields,
+    };
+    try {
+      this.diagnostics.write(JSON.stringify(payload) + '\n');
+    } catch {
+      // Never fail MCP framing on diagnostic stderr write errors.
+    }
+  }
+  async _dispatch(msg: unknown): Promise<DispatchOutcome> {
+    const rec = msg && typeof msg === 'object' ? (msg as Record<string, unknown>) : null;
+    if (!rec || rec.jsonrpc!=='2.0' || typeof rec.method!=='string') return { reply:failure(rec?.id,-32600,'Invalid Request') };
+    const id = rec.id;
+    const method = rec.method;
+    const params: Record<string, unknown> = rec.params && typeof rec.params==='object' && !Array.isArray(rec.params)
+      ? (rec.params as Record<string, unknown>)
+      : {};
     if (id===undefined) {
       if (method==='notifications/initialized' && this.phase==='initializing') this.phase='ready';
       if (method==='notifications/cancelled' && params.requestId!==undefined && params.requestId!==null) {
@@ -87,33 +202,37 @@ export class StdioMcpBridge {
         if (writeReq) {
           writeReq.canceled=true;
         }
-        if (!req && !writeReq) {
+        if (!req && !writeReq && !this._queuedIds.has(params.requestId)) {
           this.canceled.delete(params.requestId);
         }
       }
       return { reply:undefined };
     }
-    const result=(value: any)=>({ jsonrpc:'2.0',id,result:value });
+    const rpcId: JsonRpcId = typeof id === 'string' || typeof id === 'number' ? id : null;
+    const result=(value: Record<string, unknown>): JsonRpcResultReply => ({ jsonrpc:'2.0',id:rpcId,result:value });
     if (method==='ping') return { reply:result({}) };
     if (method==='initialize') {
       if (this.phase!=='new') return { reply:failure(id,-32600,'Already initialized.') };
       this.phase='initializing';
-      return { reply:result({ protocolVersion:versions.includes(params.protocolVersion)?params.protocolVersion:versions[0],
+      const reqVer = typeof params.protocolVersion === 'string' && versions.includes(params.protocolVersion)
+        ? params.protocolVersion
+        : versions[0];
+      return { reply:result({ protocolVersion:reqVer,
         capabilities:{ tools:{},resources:{} },serverInfo:{ name:'gemini-ovo',version:'0.7.1' } }) };
     }
     if (this.phase!=='ready') return { reply:failure(id,-32002,'Initialize the MCP session first.') };
     if (method==='tools/list') return { reply:result({ tools:MCP_TOOLS.map(({ name,description,inputSchema })=>({ name,description,inputSchema })) }) };
     if (method==='resources/list') return { reply:result({ resources:[METRICS_RESOURCE,METRICS_REPORT_RESOURCE,PLAYBOOKS_RESOURCE] }) };
     if (method==='resources/read') {
-      const resource=params?.uri===METRICS_RESOURCE.uri
+      const resource=params.uri===METRICS_RESOURCE.uri
         ? METRICS_RESOURCE
-        : params?.uri===METRICS_REPORT_RESOURCE.uri
+        : params.uri===METRICS_REPORT_RESOURCE.uri
           ? METRICS_REPORT_RESOURCE
-          : params?.uri===PLAYBOOKS_RESOURCE.uri
+          : params.uri===PLAYBOOKS_RESOURCE.uri
             ? PLAYBOOKS_RESOURCE
             : null;
       if (!resource || this.pending.has(id)) return { reply:failure(id,-32602,'Invalid resource URI or duplicate request id.') };
-      const controller=new AbortController(), reqState={ controller,canceled:false,instance:this.client?.daemonInstanceId ?? null };
+      const controller=new AbortController(), reqState: PendingRequestState = { controller,canceled:false,instance:this.client?.daemonInstanceId ?? null };
       this.pending.set(id,reqState);
       let keepCanceledForWrite=false;
       try {
@@ -122,7 +241,7 @@ export class StdioMcpBridge {
           keepCanceledForWrite=true;
           return { reply:result({ contents:[{ uri:resource.uri,mimeType:resource.mimeType,text:JSON.stringify(buildPlaybooksPayload()) }] }), reqState };
         }
-        const value=await this.client.metrics({
+        const value=await this.client!.metrics({
           signal:controller.signal,
           ...(resource===METRICS_REPORT_RESOURCE ? { format:'markdown' } : {}),
         });
@@ -138,26 +257,29 @@ export class StdioMcpBridge {
       } finally { this.pending.delete(id); if (!keepCanceledForWrite) this.canceled.delete(id); }
     }
     if (method!=='tools/call') return { reply:failure(id,-32601,'Method not found.') };
-    if (!getMcpTool(params?.name)) return { reply:failure(id,-32602,'Unknown tool. Reconnect MCP and check references/api-index.md.') };
+    const toolName = typeof params.name === 'string' ? params.name : '';
+    if (!getMcpTool(toolName)) return { reply:failure(id,-32602,'Unknown tool. Reconnect MCP and check references/api-index.md.') };
     if (this.pending.has(id)) return { reply:failure(id,-32602,'Duplicate request id.') };
-    const controller=new AbortController(), reqState={ controller,canceled:false,instance:this.client?.daemonInstanceId ?? null };
+    const controller=new AbortController(), reqState: PendingRequestState = { controller,canceled:false,instance:this.client?.daemonInstanceId ?? null };
     this.pending.set(id,reqState);
     let keepCanceledForWrite=false;
-    const toolArgs=params.arguments??{};
+    const toolArgs: Record<string, unknown> = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+      ? (params.arguments as Record<string, unknown>)
+      : {};
     try {
       let attachGen=this.client?.sessionGen;
-      let compactEnvelope=null;
-      const value=await this.client.call(params.name,toolArgs,{
+      let compactEnvelope: CompactEnvelope | null = null;
+      const value=await this.client!.call(toolName,toolArgs,{
         signal:controller.signal,
-        onAttachment:(gen: any,instance: any)=>{ attachGen=gen; reqState.instance=instance; },
-        onEnvelope:(env: any)=>{ compactEnvelope=env; },
+        onAttachment:(gen,instance)=>{ attachGen=gen; reqState.instance=instance; },
+        onEnvelope:(env)=>{ compactEnvelope=env; },
       });
       if (reqState.canceled || this.canceled.has(id) || this._isClosed()) return { reply:undefined,reqState };
       keepCanceledForWrite=true;
       return {
         reply:result({ content:[{ type:'text',text:JSON.stringify(value) }] }),
         value,
-        toolName:params.name,
+        toolName,
         toolArgs,
         attachGen,
         compactEnvelope,
@@ -165,39 +287,95 @@ export class StdioMcpBridge {
       };
     } catch(err) {
       if (reqState.canceled || this.canceled.has(id) || this._isClosed()) return { reply:undefined,reqState };
-      return { reply:result({ isError:true,content:[{ type:'text',text:JSON.stringify(normalizeError(err)) }] }), toolName:params.name, toolArgs, reqState };
+      return { reply:result({ isError:true,content:[{ type:'text',text:JSON.stringify(normalizeError(err)) }] }), toolName, toolArgs, reqState };
     } finally { this.pending.delete(id); if (!keepCanceledForWrite) this.canceled.delete(id); }
   }
-  async handle(msg: any) {
+  async handle(msg: unknown): Promise<JsonRpcReply | undefined> {
     const dispatched=await this._dispatch(msg);
-    if (msg?.id!==undefined) this.canceled.delete(msg.id);
+    const rec = msg && typeof msg === 'object' ? (msg as Record<string, unknown>) : null;
+    if (rec?.id!==undefined) this.canceled.delete(rec.id);
     return dispatched.reply;
   }
-  start(transport: any) {
+  start(transport: LineTransportLike) {
     this.transport=transport;
-    transport.listen(async (line: any)=>{
+    transport.listen(async (line: string)=>{
       const ingressAt=performance.now();
-      let frame;
-      try { frame=JSON.parse(line); }
-      catch { transport.send(JSON.stringify(failure(null,-32700,'Parse error'))); return; }
+      let frame: Record<string, unknown> | null = null;
       try {
-        const dispatched=this.handle===StdioMcpBridge.prototype.handle
+        const rawFrame: unknown = JSON.parse(line);
+        frame = rawFrame && typeof rawFrame === 'object' && !Array.isArray(rawFrame)
+          ? (rawFrame as Record<string, unknown>)
+          : null;
+      } catch {
+        this._emitDiagnostic('jsonrpc_parse_error', {
+          request_id: null,
+          line_length: typeof line === 'string' ? line.length : 0,
+        });
+        transport.send(JSON.stringify(failure(null,-32700,'Parse error')));
+        return;
+      }
+      const frameParams = frame?.params && typeof frame.params === 'object' && !Array.isArray(frame.params)
+        ? (frame.params as Record<string, unknown>)
+        : undefined;
+      const frameParamArgs = frameParams?.arguments && typeof frameParams.arguments === 'object' && !Array.isArray(frameParams.arguments)
+        ? (frameParams.arguments as Record<string, unknown>)
+        : undefined;
+      const isCancelNotification = Boolean(frame && frame.id === undefined && frame.method === 'notifications/cancelled');
+      let acquiredSlot = false;
+      if (!isCancelNotification) {
+        if (this._isClosed()) return;
+        if (this._inFlight < this.maxInFlight && this._dispatchWaiters.length === 0) {
+          this._inFlight++;
+          acquiredSlot = true;
+        } else {
+          if (frame?.id !== undefined) this._queuedIds.add(frame.id);
+          try {
+            acquiredSlot = await this._waitForDispatchSlot();
+          } finally {
+            if (frame?.id !== undefined) this._queuedIds.delete(frame.id);
+          }
+          if (!acquiredSlot) return;
+          if (frame?.id !== undefined && this.canceled.has(frame.id)) {
+            this.canceled.delete(frame.id);
+            this._releaseDispatchSlot();
+            return;
+          }
+        }
+      }
+      try {
+        const dispatched: DispatchOutcome = this.handle===StdioMcpBridge.prototype.handle
           ? await this._dispatch(frame)
-          : { reply:await this.handle(frame), toolName:frame?.params?.name, toolArgs:frame?.params?.arguments??{}, attachGen:this.client?.sessionGen };
+          : {
+              reply:await this.handle(frame),
+              toolName:typeof frameParams?.name === 'string' ? frameParams.name : undefined,
+              toolArgs:frameParamArgs ?? {},
+              attachGen:this.client?.sessionGen,
+            };
         const daemonDoneAt=performance.now();
         const { reply, toolName, toolArgs, attachGen, compactEnvelope, reqState }=dispatched;
         const frameId=frame?.id;
-        const resolvedTool=toolName??frame?.params?.name;
+        const resolvedTool=toolName??(typeof frameParams?.name === 'string' ? frameParams.name : undefined);
         const receiptCall=frame?.method==='tools/call' && (resolvedTool==='run_script' || resolvedTool==='get_events');
         if (!reply || this._isClosed()) {
-          if (receiptCall && reqState?.canceled) this.client.recordReceiptOutcome?.('canceled_before_flush',reqState.instance);
+          if (receiptCall && reqState?.canceled) this.client?.recordReceiptOutcome?.('canceled_before_flush',reqState.instance);
           if (frameId!==undefined) this.canceled.delete(frameId);
           return;
         }
-        let parsed=dispatched.value, stateAttrs=null;
-        if (frame?.method==='tools/call' && reply.result && !reply.result.isError) {
+        let parsed: Record<string, unknown> | null = dispatched.value ?? null;
+        let stateAttrs: { epoch: number; rev: number; baseRev: number | null } | null = null;
+        const replyResult = 'result' in reply ? reply.result : null;
+        if (frame?.method==='tools/call' && replyResult && !replyResult.isError) {
           if (!parsed || typeof parsed!=='object') {
-            try { parsed=JSON.parse(reply.result.content?.[0]?.text??'null'); } catch { parsed=null; }
+            try {
+              const contentArr = Array.isArray(replyResult.content) ? replyResult.content : [];
+              const firstText = contentArr[0] && typeof contentArr[0] === 'object'
+                ? (contentArr[0] as { text?: unknown }).text
+                : undefined;
+              const decoded: unknown = JSON.parse(typeof firstText === 'string' ? firstText : 'null');
+              parsed = decoded && typeof decoded === 'object' && !Array.isArray(decoded)
+                ? (decoded as Record<string, unknown>)
+                : null;
+            } catch { parsed=null; }
           }
           if (parsed && typeof parsed==='object') {
             let rewritten=false;
@@ -208,19 +386,24 @@ export class StdioMcpBridge {
             }
             if (receiptCall) {
               stateAttrs=parseRuntimeStateAttrs(parsed.runtime_state);
-              if (stateAttrs && stateAttrs.baseRev!==null && toolArgs?.state_rev===undefined && toolArgs?.full_state!==true &&
-                  compactEnvelope?.full_runtime_state) {
+              if (stateAttrs && stateAttrs.baseRev!==null && toolArgs?.state_rev===undefined && toolArgs?.full_state!==true) {
                 const curAck=this.client?.stateAck;
                 const curInstance=this.client?.daemonInstanceId;
                 if (!curAck || curAck.sessionGen!==attachGen || (curInstance && curAck.daemonInstanceId!==curInstance) ||
                     curAck.epoch!==stateAttrs.epoch || curAck.rev!==stateAttrs.baseRev) {
-                  parsed={ ...parsed, runtime_state:compactEnvelope.full_runtime_state };
-                  stateAttrs=parseRuntimeStateAttrs(parsed.runtime_state);
-                  rewritten=true;
+                  const fallbackFull = compactEnvelope?.full_runtime_state
+                    ?? this.client?.getCachedFullState?.(stateAttrs.epoch, stateAttrs.rev);
+                  if (fallbackFull) {
+                    parsed={ ...parsed, runtime_state:fallbackFull };
+                    stateAttrs=parseRuntimeStateAttrs(parsed.runtime_state);
+                    rewritten=true;
+                  }
                 }
               }
             }
-            if (rewritten) reply.result.content[0].text=JSON.stringify(parsed);
+            if (rewritten && Array.isArray(replyResult.content) && replyResult.content[0] && typeof replyResult.content[0] === 'object') {
+              (replyResult.content[0] as { text?: string }).text=JSON.stringify(parsed);
+            }
           }
         }
 
@@ -234,16 +417,16 @@ export class StdioMcpBridge {
            typeof this.client?.recordStdioEmit==='function' ||
            typeof this.client?.recordBridgeTiming==='function')
         );
-        let onWritten;
+        let onWritten: ((writeErr: Error | null) => void) | undefined;
         if (needsWriteHook) {
           const gen=attachGen;
-          const count=(key: any)=>this.client.recordReceiptOutcome?.(key,reqState?.instance);
+          const count=(key: string)=>this.client?.recordReceiptOutcome?.(key,reqState?.instance);
           if (frameId!==undefined && reqState) {
             this.pendingWrites.set(frameId,reqState);
             if (this.pendingWrites.size>512) this.pendingWrites.delete(this.pendingWrites.keys().next().value);
           }
           let handled=false;
-          onWritten=(writeErr: any)=>{
+          onWritten=(writeErr: Error | null)=>{
             if (handled) return;
             handled=true;
             const isCanceled=Boolean(reqState?.canceled || (frameId!==undefined && this.canceled.has(frameId)));
@@ -261,20 +444,21 @@ export class StdioMcpBridge {
               chars:wireLine.length+1,
               bytes:Buffer.byteLength(wireLine,'utf8')+1,
             });
-            if (frame?.method==='tools/call' && reply.result && typeof this.client?.recordBridgeTiming==='function') {
+            if (frame?.method==='tools/call' && replyResult && typeof this.client?.recordBridgeTiming==='function') {
               const nowAt=performance.now();
               const flushMs=Math.max(0,nowAt-daemonDoneAt);
               const e2eMs=Math.max(0,nowAt-ingressAt);
               const seq=++this.bridgeTimingSeq;
-              const isError=Boolean(reply.result.isError);
-              const resolvedArgs=toolArgs ?? (frame.params?.arguments && typeof frame.params.arguments==='object' ? frame.params.arguments : {});
-              let jobId=null;
+              const isError=Boolean(replyResult.isError);
+              const resolvedArgs=toolArgs ?? frameParamArgs ?? {};
+              let jobId: string | null = null;
               if (!isError && parsed && typeof parsed==='object') {
                 if (typeof parsed.job_id==='string' && parsed.job_id.length>0) {
                   jobId=parsed.job_id;
                 } else if (resolvedTool==='get_events' && Array.isArray(parsed.events)) {
                   for (let i=parsed.events.length-1; i>=0; i--) {
-                    const evJobId=parsed.events[i]?.job_id;
+                    const ev = parsed.events[i];
+                    const evJobId = ev && typeof ev === 'object' ? (ev as Record<string, unknown>).job_id : undefined;
                     if (typeof evJobId==='string' && evJobId.length>0) {
                       jobId=evJobId;
                       break;
@@ -282,41 +466,49 @@ export class StdioMcpBridge {
                   }
                 }
               }
-              if (!jobId && typeof resolvedArgs?.job_id==='string' && resolvedArgs.job_id.length>0) {
+              if (!jobId && typeof resolvedArgs.job_id==='string' && resolvedArgs.job_id.length>0) {
                 jobId=resolvedArgs.job_id;
               }
-              const requestId=typeof resolvedArgs?.request_id==='string' && resolvedArgs.request_id.length>0
+              const requestId=typeof resolvedArgs.request_id==='string' && resolvedArgs.request_id.length>0
                 ? resolvedArgs.request_id
                 : null;
               this.client.recordBridgeTiming({
                 seq,
                 flushMs,
                 e2eMs,
-                tool:resolvedTool,
+                tool:resolvedTool ?? null,
                 jobId,
                 requestId,
                 isError,
-                instance:reqState?.instance ?? this.client?.daemonInstanceId,
+                instance:reqState?.instance ?? this.client?.daemonInstanceId ?? null,
               });
             }
-            if (!receiptCall || reply.result?.isError || !parsed || typeof parsed!=='object') return;
+            if (!receiptCall || replyResult?.isError || !parsed || typeof parsed!=='object') return;
             const isRun=resolvedTool==='run_script';
-            const events=!isRun && Array.isArray(parsed.events) ? parsed.events : [];
-            const terminals=isRun ? (parsed.final_event_seq ? [parsed] : []) : events.filter((ev: any)=>ev?.type==='job_finished' && !ev.acked);
+            const events: Record<string, unknown>[] = !isRun && Array.isArray(parsed.events)
+              ? parsed.events.filter((ev): ev is Record<string, unknown> => Boolean(ev && typeof ev === 'object'))
+              : [];
+            const terminals=isRun
+              ? (parsed.final_event_seq ? [parsed] : [])
+              : events.filter((ev)=>ev.type==='job_finished' && !ev.acked);
             if (isRun && (parsed.state==='running' || parsed.state==='queued')) {
               count('running_delivered');
               if (parsed.owner_query_pending) count('owner_query_woken');
             } else for (const _ of terminals) count('terminal_delivered');
             // A flush is observable across reattachments; only the issuing attachment can ACK it.
-            if (gen!==this.client?.sessionGen) return;
-            const queries=isRun ? (Array.isArray(parsed.pending_queries) ? parsed.pending_queries : []) : events.filter((ev: any)=>ev?.type==='query');
-            const seqs=queries.map((q: any)=>q?.seq).filter((seq: any)=>Number.isSafeInteger(seq) && seq>=1);
-            if (seqs.length) this.client.markDeliveredQueries?.(seqs,gen);
+            if (gen === undefined || gen!==this.client?.sessionGen) return;
+            const queries: Record<string, unknown>[] = isRun
+              ? (Array.isArray(parsed.pending_queries)
+                  ? parsed.pending_queries.filter((q): q is Record<string, unknown> => Boolean(q && typeof q === 'object'))
+                  : [])
+              : events.filter((ev) => ev.type === 'query' || (ev.type === 'chat' && ev.attention === true));
+            const seqs=queries.map((q)=>q.seq).filter((seq): seq is number => typeof seq === 'number' && Number.isSafeInteger(seq) && seq>=1);
+            if (seqs.length) this.client?.markDeliveredQueries?.(seqs,gen);
             for (const ev of terminals) {
-              if (Number.isSafeInteger(ev.final_event_seq) && ev.final_event_seq>=1 &&
+              if (typeof ev.final_event_seq === 'number' && Number.isSafeInteger(ev.final_event_seq) && ev.final_event_seq>=1 &&
                   typeof ev.daemon_instance_id==='string' && ev.daemon_instance_id.length>0 &&
                   typeof ev.job_id==='string' && ev.job_id.length>0) {
-                this.client.markDelivered?.({
+                this.client?.markDelivered?.({
                   daemon_instance_id:ev.daemon_instance_id,
                   job_id:ev.job_id,
                   final_event_seq:ev.final_event_seq,
@@ -326,15 +518,17 @@ export class StdioMcpBridge {
             }
             if (stateAttrs && typeof this.client?.markStateAck==='function') {
               const attrs=stateAttrs;
-              const daemonInstanceId=parsed.daemon_instance_id ?? this.client?.daemonInstanceId;
+              const daemonInstanceId = typeof parsed.daemon_instance_id === 'string'
+                ? parsed.daemon_instance_id
+                : (this.client?.daemonInstanceId ?? null);
               if (daemonInstanceId) {
                 const isDelta=attrs.baseRev!==null;
                 const curAck=this.client?.stateAck;
                 const sameAckSession=curAck && curAck.sessionGen===gen &&
                   curAck.daemonInstanceId===daemonInstanceId && curAck.epoch===attrs.epoch;
-                let anchorRev=isDelta ? attrs.baseRev : attrs.rev;
+                let anchorRev=isDelta ? attrs.baseRev! : attrs.rev;
                 if (isDelta) {
-                  if (Number.isSafeInteger(compactEnvelope?.anchor_rev) && compactEnvelope.anchor_rev>=1) {
+                  if (typeof compactEnvelope?.anchor_rev === 'number' && Number.isSafeInteger(compactEnvelope.anchor_rev) && compactEnvelope.anchor_rev>=1) {
                     anchorRev=compactEnvelope.anchor_rev;
                   } else if (sameAckSession && Number.isSafeInteger(curAck.anchorRev) && curAck.anchorRev>=1) {
                     anchorRev=curAck.anchorRev;
@@ -346,8 +540,11 @@ export class StdioMcpBridge {
                   rev:attrs.rev,
                   anchorRev,
                   isDelta,
-                  source:resolvedTool,
+                  source:resolvedTool ?? null,
                 },gen);
+                if (!isDelta && typeof parsed.runtime_state === 'string') {
+                  this.client.cacheFullState?.(attrs.epoch, attrs.rev, parsed.runtime_state);
+                }
               }
             }
           };
@@ -358,36 +555,80 @@ export class StdioMcpBridge {
           if (onWritten) transport.send(wireLine,onWritten);
           else transport.send(wireLine);
         } catch (sendErr) {
-          if (onWritten) onWritten(sendErr);
+          if (onWritten) onWritten(sendErr instanceof Error ? sendErr : new Error(String(sendErr)));
           if (frameId!==undefined) {
             if (this.pendingWrites.get(frameId)===reqState) this.pendingWrites.delete(frameId);
             this.canceled.delete(frameId);
           }
           throw sendErr;
         }
-      } catch(err: any) {
-        this.diagnostics.write(err.message+'\n');
+      } catch(err: unknown) {
+        const reqId = typeof frameParamArgs?.request_id === 'string'
+          ? frameParamArgs.request_id
+          : frame?.id !== undefined ? String(frame.id) : null;
+        this._emitDiagnostic('internal_error', {
+          request_id: reqId,
+          method: typeof frame?.method === 'string' ? frame.method : null,
+          message: err instanceof Error ? err.message : String(err),
+        });
         if (this.phase !== 'closed') {
           try { transport.send(JSON.stringify(failure(frame?.id,-32603,'Internal error'))); } catch {}
         }
+      } finally {
+        if (acquiredSlot) this._releaseDispatchSlot();
       }
     });
     return this;
   }
   async close() {
     this.phase='closed';
+    const waiters = this._dispatchWaiters.splice(0);
+    this._queuedIds.clear();
+    for (const wake of waiters) wake();
     for (const req of this.pending.values()) req.controller.abort();
     this.pendingWrites.clear();
-    this.transport?.close?.(); await this.client.close?.();
+    this.transport?.close?.(); await this.client?.close?.();
   }
 }
 export function lineTransport(input=process.stdin,output=process.stdout) {
   const lines=createInterface({ input,crlfDelay:Infinity });
   let closed = false;
+  let waitingDrain = false;
+  const writeQueue: Array<{ chunk: string; onWritten?: (err: Error | null) => void }> = [];
   const closeListeners = new Set<() => void>();
+  const failQueuedWrites = (err: Error) => {
+    while (writeQueue.length > 0) {
+      const item = writeQueue.shift();
+      try { item?.onWritten?.(err); } catch {}
+    }
+  };
+  const flushQueue = () => {
+    if (closed || output.destroyed || output.writableEnded) {
+      waitingDrain = false;
+      failQueuedWrites(Object.assign(new Error('Output stream closed'), { code: 'EPIPE' }));
+      return;
+    }
+    waitingDrain = false;
+    while (writeQueue.length > 0) {
+      const next = writeQueue.shift()!;
+      const ok = typeof next.onWritten === 'function'
+        ? output.write(next.chunk, (err) => next.onWritten?.(err ?? null))
+        : output.write(next.chunk);
+      if (ok === false) {
+        waitingDrain = true;
+        lines.pause();
+        output.once?.('drain', flushQueue);
+        return;
+      }
+    }
+    lines.resume();
+  };
   const notifyClosed = () => {
     if (closed) return;
     closed = true;
+    waitingDrain = false;
+    output.off?.('drain', flushQueue);
+    failQueuedWrites(Object.assign(new Error('Output stream closed'), { code: 'EPIPE' }));
     for (const fn of [...closeListeners]) {
       try { fn(); } catch {}
     }
@@ -405,19 +646,29 @@ export function lineTransport(input=process.stdin,output=process.stdout) {
   output.on?.('error', onOutputError);
   lines.once('close', notifyClosed);
   return {
-    listen:(fn: any)=>lines.on('line',fn),
-    send:(line: any,onWritten: any)=>{
+    listen:(fn: (line: string) => void | Promise<void>)=>lines.on('line',fn),
+    send:(line: string,onWritten?: (err: Error | null) => void)=>{
       if (closed || output.destroyed || output.writableEnded) {
         const err = Object.assign(new Error('Output stream closed'), { code: 'EPIPE' });
         if (typeof onWritten === 'function') onWritten(err);
         return false;
       }
-      if (typeof onWritten==='function') {
-        return output.write(line+'\n',err=>onWritten(err ?? null));
+      const chunk = line + '\n';
+      if (waitingDrain) {
+        writeQueue.push({ chunk, onWritten: typeof onWritten === 'function' ? onWritten : undefined });
+        return false;
       }
-      return output.write(line+'\n');
+      const ok = typeof onWritten === 'function'
+        ? output.write(chunk, (err) => onWritten(err ?? null))
+        : output.write(chunk);
+      if (ok === false) {
+        waitingDrain = true;
+        lines.pause();
+        output.once?.('drain', flushQueue);
+      }
+      return ok;
     },
-    onClose:(fn: any)=>{
+    onClose:(fn: () => void)=>{
       if (typeof fn !== 'function') return;
       if (closed) { fn(); return; }
       closeListeners.add(fn);

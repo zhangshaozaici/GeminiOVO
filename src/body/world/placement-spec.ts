@@ -1,10 +1,38 @@
-import { CROP_CATALOG, ContractError, ERROR_CODES as E } from '../../contracts/index.js';
+import { CROP_CATALOG, ContractError, ERROR_CODES as E, TWO_TALL_PLANTS } from '../../contracts/index.js';
 import { blockProperties, key, offset } from '../navigation/terrain.js';
+import type { BlockDefLike, BlockStateDef, McDataLike, ShapeBox } from '../world-query/types.js';
+import type {
+  BlockPropertyValue,
+  IntVec3,
+  PlacementEntryInput,
+  PlacementSpec,
+  ToolTransformSpec,
+  Vec3Like,
+} from './types.js';
 
-const HORIZONTAL_FACINGS = Object.freeze(['north', 'south', 'east', 'west']);
-const ALL_FACINGS = Object.freeze(['down', 'up', 'north', 'south', 'east', 'west']);
-const AXIS_VALUES = Object.freeze(['x', 'y', 'z']);
-const STAIR_SHAPES = Object.freeze(['straight', 'inner_left', 'inner_right', 'outer_left', 'outer_right']);
+export interface PlacementTerrainCellLike {
+  loaded?: boolean;
+  name?: string;
+  isAir?: boolean;
+  isReplaceable?: boolean;
+  isHazard?: boolean;
+  isWater?: boolean;
+  isFullBlock?: boolean;
+  shapes?: readonly ShapeBox[];
+  properties?: Readonly<Record<string, unknown>>;
+}
+
+export interface PlacementTerrainLike {
+  data?: McDataLike;
+  at(pos: Vec3Like): PlacementTerrainCellLike;
+  describe(block: string): { isFullBlock?: boolean; shapes: readonly ShapeBox[] };
+  state?(def: BlockDefLike, id: number): { shapes: readonly ShapeBox[] };
+}
+
+const HORIZONTAL_FACINGS = Object.freeze(['north', 'south', 'east', 'west'] as const);
+const ALL_FACINGS = Object.freeze(['down', 'up', 'north', 'south', 'east', 'west'] as const);
+const AXIS_VALUES = Object.freeze(['x', 'y', 'z'] as const);
+const STAIR_SHAPES = Object.freeze(['straight', 'inner_left', 'inner_right', 'outer_left', 'outer_right'] as const);
 
 const DIR_VEC: Readonly<Record<string, Readonly<{ x: number; y: number; z: number }>>> = Object.freeze({
   down: Object.freeze({ x: 0, y: -1, z: 0 }),
@@ -56,14 +84,14 @@ const UNPLACEABLE_WORLD_ONLY_BLOCKS = new Set([
 ]);
 
 const IRREGULAR_CROP_ENTRIES = Object.entries(CROP_CATALOG).filter(
-  ([block, spec]: [string, any]) => spec.seed && spec.seed !== block
+  ([block, spec]) => Boolean(spec.seed) && spec.seed !== block,
 );
 
 const IRREGULAR_ITEM_TO_BLOCKS: Readonly<Record<string, string[]>> = Object.freeze({
   redstone: ['redstone_wire'],
   string: ['tripwire'],
   cocoa_beans: ['cocoa'],
-  ...Object.fromEntries(IRREGULAR_CROP_ENTRIES.map(([block, spec]: [string, any]) => [spec.seed, [block]])),
+  ...Object.fromEntries(IRREGULAR_CROP_ENTRIES.map(([block, spec]) => [spec.seed, [block]])),
   sweet_berries: ['sweet_berry_bush'],
   glow_berries: ['cave_vines'],
   bamboo: ['bamboo_sapling', 'bamboo'],
@@ -74,7 +102,7 @@ const BLOCK_TO_IRREGULAR_ITEM: Readonly<Record<string, string>> = Object.freeze(
   redstone_wire: 'redstone',
   tripwire: 'string',
   cocoa: 'cocoa_beans',
-  ...Object.fromEntries(IRREGULAR_CROP_ENTRIES.map(([block, spec]: [string, any]) => [block, spec.seed])),
+  ...Object.fromEntries(IRREGULAR_CROP_ENTRIES.map(([block, spec]) => [block, spec.seed])),
   sweet_berry_bush: 'sweet_berries',
   cave_vines: 'glow_berries',
   bamboo_sapling: 'bamboo',
@@ -84,9 +112,9 @@ const BLOCK_TO_IRREGULAR_ITEM: Readonly<Record<string, string>> = Object.freeze(
 const CROP_FAMILIES: Readonly<Record<string, Readonly<{ item: string; support: string }>>> = Object.freeze(
   Object.fromEntries(
     Object.entries(CROP_CATALOG)
-      .filter(([block, spec]: [string, any]) => block !== 'pitcher_crop' && (spec.support === 'farmland' || spec.support === 'soul_sand'))
-      .map(([block, spec]: [string, any]) => [block, Object.freeze({ item: spec.seed, support: spec.support })])
-  )
+      .filter(([block, spec]) => block !== 'pitcher_crop' && (spec.support === 'farmland' || spec.support === 'soul_sand'))
+      .map(([block, spec]) => [block, Object.freeze({ item: spec.seed, support: spec.support })]),
+  ),
 );
 
 const SUPPORT_NORMAL_ALIGNED = new Set([
@@ -114,11 +142,6 @@ const LOOK_SAME_4WAY = new Set([
 
 const ANVIL_90_CW = new Set(['anvil', 'chipped_anvil', 'damaged_anvil']);
 
-const TWO_TALL_PLANTS = new Set([
-  'sunflower', 'lilac', 'rose_bush', 'peony', 'tall_grass', 'large_fern',
-  'pitcher_plant', 'small_dripleaf',
-]);
-
 const CEILING_PLANTS = new Set([
   'spore_blossom', 'hanging_roots', 'weeping_vines', 'cave_vines',
 ]);
@@ -136,38 +159,47 @@ const FLOOR_ONLY_EXACT = new Set([
   'moss_carpet', 'sweet_berry_bush', 'pitcher_crop',
 ]);
 
-function badArg(message: any) {
+function badArg(message: string): never {
   throw new ContractError(E.BAD_ARGUMENT, message);
 }
 
-function isPlainObject(v: any) {
+function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
 
-function sameCell(a: any, b: any) {
+function sameCell(a: Vec3Like | null | undefined, b: Vec3Like | null | undefined): boolean {
   return Boolean(a && b && a.x === b.x && a.y === b.y && a.z === b.z);
 }
 
-function assertIntPos(pos: any, label = 'pos') {
+function assertIntPos(pos: unknown, label = 'pos'): IntVec3 {
   if (!isPlainObject(pos)) badArg(`${label} must be an integer coordinate object.`);
   for (const k of AXIS_VALUES) {
-    if (!Number.isSafeInteger(pos[k])) badArg(`${label}.${k} must be a safe integer.`);
+    if (typeof pos[k] !== 'number' || !Number.isSafeInteger(pos[k])) badArg(`${label}.${k} must be a safe integer.`);
   }
-  return { x: pos.x, y: pos.y, z: pos.z };
+  return { x: pos.x as number, y: pos.y as number, z: pos.z as number };
 }
 
-function matchesProps(expected: any, actual: any) {
+function matchesProps(
+  expected: Readonly<Record<string, unknown>>,
+  actual: Readonly<Record<string, unknown>> | null | undefined,
+): boolean {
   for (const [k, v] of Object.entries(expected)) {
     if (actual?.[k] !== v) return false;
   }
   return true;
 }
 
-function stateIdsMatching(terrain: any, stateNames: any, expectedProps: any) {
-  const ids = [];
+function stateIdsMatching(
+  terrain: PlacementTerrainLike,
+  stateNames: readonly string[],
+  expectedProps: Readonly<Record<string, BlockPropertyValue>>,
+): number[] {
+  const ids: number[] = [];
+  const blocksByName = terrain.data?.blocksByName;
+  if (!blocksByName) return ids;
   for (const name of stateNames) {
-    const def = terrain.data.blocksByName[name];
-    if (!def) continue;
+    const def = blocksByName[name];
+    if (!def || typeof def.minStateId !== 'number' || typeof def.maxStateId !== 'number') continue;
     for (let id = def.minStateId; id <= def.maxStateId; id++) {
       if (matchesProps(expectedProps, blockProperties(def, id))) ids.push(id);
     }
@@ -175,7 +207,7 @@ function stateIdsMatching(terrain: any, stateNames: any, expectedProps: any) {
   return ids;
 }
 
-function supportDirection(target: any, support: any) {
+function supportDirection(target: Vec3Like | null | undefined, support: Vec3Like | null | undefined): string | null {
   if (!target || !support) return null;
   const dx = support.x - target.x;
   const dy = support.y - target.y;
@@ -190,26 +222,29 @@ function supportDirection(target: any, support: any) {
   return null;
 }
 
-function makeAllowSupport(supportFaces: any, blockedPositions: any[] = []) {
+function makeAllowSupport(
+  supportFaces: readonly string[],
+  blockedPositions: readonly Vec3Like[] = [],
+): (target: Vec3Like, support: Vec3Like) => boolean {
   const allowed = new Set(supportFaces);
-  const blocked = new Set(blockedPositions.map(p => key(p)));
-  return (target: any, support: any) => {
+  const blocked = new Set(blockedPositions.map((p) => key(p)));
+  return (target: Vec3Like, support: Vec3Like) => {
     const dir = supportDirection(target, support);
     if (!dir || !allowed.has(dir)) return false;
     return !blocked.has(key(support));
   };
 }
 
-function isSameStair(terrain: any, pos: any, facing: any, half: any) {
+function isSameStair(terrain: PlacementTerrainLike, pos: Vec3Like, facing: string, half: string): boolean {
   const b = terrain.at(pos);
-  return b.loaded && b.name?.endsWith('_stairs') && b.properties?.facing === facing && b.properties?.half === half;
+  return Boolean(b.loaded && b.name?.endsWith('_stairs') && b.properties?.facing === facing && b.properties?.half === half);
 }
 
-function computeStairShape(terrain: any, anchor: any, facing: any, half: any) {
+function computeStairShape(terrain: PlacementTerrainLike, anchor: Vec3Like, facing: string, half: string): string {
   const fVec = DIR_VEC[facing];
   const front = terrain.at(offset(anchor, fVec.x, 0, fVec.z));
   if (front.loaded && front.name?.endsWith('_stairs') && front.properties?.half === half) {
-    const ff = front.properties?.facing;
+    const ff = typeof front.properties?.facing === 'string' ? front.properties.facing : null;
     if (ff && ff !== facing && ff !== OPPOSITE_DIR[facing]) {
       const oppVec = DIR_VEC[OPPOSITE_DIR[ff]];
       if (!isSameStair(terrain, offset(anchor, oppVec.x, 0, oppVec.z), facing, half)) {
@@ -220,7 +255,7 @@ function computeStairShape(terrain: any, anchor: any, facing: any, half: any) {
   }
   const back = terrain.at(offset(anchor, -fVec.x, 0, -fVec.z));
   if (back.loaded && back.name?.endsWith('_stairs') && back.properties?.half === half) {
-    const bf = back.properties?.facing;
+    const bf = typeof back.properties?.facing === 'string' ? back.properties.facing : null;
     if (bf && bf !== facing && bf !== OPPOSITE_DIR[facing]) {
       const sideVec = DIR_VEC[bf];
       if (!isSameStair(terrain, offset(anchor, sideVec.x, 0, sideVec.z), facing, half)) {
@@ -232,25 +267,31 @@ function computeStairShape(terrain: any, anchor: any, facing: any, half: any) {
   return 'straight';
 }
 
-function canRealizeStairShape(terrain: any, anchor: any, facing: any, half: any, requestedShape: any) {
+function canRealizeStairShape(
+  terrain: PlacementTerrainLike,
+  anchor: Vec3Like,
+  facing: string,
+  half: string | undefined,
+  requestedShape: string,
+): boolean {
   const candidateHalves = half ? [half] : ['bottom', 'top'];
-  return candidateHalves.some(h => computeStairShape(terrain, anchor, facing, h) === requestedShape);
+  return candidateHalves.some((h) => computeStairShape(terrain, anchor, facing, h) === requestedShape);
 }
 
-function shapesForSpec(terrain: any, stateName: any, stateIds: any) {
+function shapesForSpec(terrain: PlacementTerrainLike, stateName: string, stateIds: readonly number[]): number[][] {
   const id = stateIds[0];
-  const def = terrain.data.blocksByName[stateName];
-  if (def && Number.isInteger(id)) {
-    return terrain.state(def, id).shapes.map((s: any) => [...s]);
+  const def = terrain.data?.blocksByName?.[stateName];
+  if (def && typeof id === 'number' && Number.isInteger(id) && typeof terrain.state === 'function') {
+    return terrain.state(def, id).shapes.map((s) => [...s]);
   }
-  return terrain.describe(stateName).shapes.map((s: any) => [...s]);
+  return terrain.describe(stateName).shapes.map((s) => [...s]);
 }
 
-function isUnplaceableBlockName(name: any) {
+function isUnplaceableBlockName(name: string | null | undefined): boolean {
   return Boolean(!name || UNPLACEABLE_WORLD_ONLY_BLOCKS.has(name) || name.startsWith('potted_') || name.endsWith('_candle_cake'));
 }
 
-function deriveWallBlockName(standingName: any) {
+function deriveWallBlockName(standingName: string | null | undefined): string | null {
   if (!standingName) return null;
   if (standingName.endsWith('torch') && !standingName.endsWith('wall_torch')) {
     return standingName.slice(0, -'torch'.length) + 'wall_torch';
@@ -276,7 +317,7 @@ function deriveWallBlockName(standingName: any) {
   return null;
 }
 
-function deriveStandingNameFromWall(wallName: any) {
+function deriveStandingNameFromWall(wallName: string | null | undefined): string | null {
   if (!wallName) return null;
   if (wallName.endsWith('wall_torch')) return wallName.slice(0, -'wall_torch'.length) + 'torch';
   if (wallName.endsWith('_wall_hanging_sign')) return wallName.slice(0, -'_wall_hanging_sign'.length) + '_hanging_sign';
@@ -288,49 +329,69 @@ function deriveStandingNameFromWall(wallName: any) {
   return null;
 }
 
+function stringProp(props: Readonly<Record<string, BlockPropertyValue>>, keyName: string): string | undefined {
+  const val = props[keyName];
+  return typeof val === 'string' ? val : undefined;
+}
+
 /**
  * Validates `props` against MC 1.20.1 `def.states` (`bool`, `enum`, `int`),
  * returning `{ expectedProps, allowedStateIds }`. Throws `BAD_ARGUMENT` on invalid
  * property keys, out-of-range/wrong-type values, or empty state matches.
  */
-export function validatePropsAgainstDefs(defs: any, props: Record<string, any> = {}): { expectedProps: Record<string, any>; allowedStateIds: number[] } {
-  const isBlockDef = Boolean(defs && !Array.isArray(defs) && Array.isArray(defs.states));
-  const stateDefs = Array.isArray(defs) ? defs : (defs?.states ?? []);
-  const blockLabel = (!Array.isArray(defs) && defs?.name) ? defs.name : 'block';
+export function validatePropsAgainstDefs(
+  defs: BlockDefLike | readonly BlockStateDef[] | null | undefined,
+  props: Record<string, unknown> = {},
+): { expectedProps: Record<string, BlockPropertyValue>; allowedStateIds: number[] } {
+  const isBlockDef = Boolean(defs && !Array.isArray(defs) && Array.isArray((defs as BlockDefLike).states));
+  const stateDefs: readonly BlockStateDef[] = Array.isArray(defs)
+    ? defs
+    : ((defs as BlockDefLike | null | undefined)?.states ?? []);
+  const blockLabel = !Array.isArray(defs) && (defs as BlockDefLike | null | undefined)?.name
+    ? (defs as BlockDefLike).name
+    : 'block';
   if (!isPlainObject(props)) badArg(`props for "${blockLabel}" must be a plain object.`);
 
-  const byName = new Map<string, any>(stateDefs.map((s: any) => [s.name, s]));
-  const expectedProps: Record<string, any> = {};
+  const byName = new Map<string, BlockStateDef>(stateDefs.map((s) => [s.name, s]));
+  const expectedProps: Record<string, BlockPropertyValue> = {};
 
-  for (const [k, v] of Object.entries(props) as [string, any][]) {
+  for (const [k, v] of Object.entries(props)) {
     const sDef = byName.get(k);
     if (!sDef) badArg(`Unsupported property "${k}" for block "${blockLabel}".`);
     if (sDef.type === 'bool') {
       if (typeof v !== 'boolean') badArg(`props.${k} must be a boolean.`);
+      expectedProps[k] = v;
     } else if (sDef.type === 'int') {
-      if (!Number.isSafeInteger(v)) badArg(`props.${k} must be an integer.`);
+      if (typeof v !== 'number' || !Number.isSafeInteger(v)) badArg(`props.${k} must be an integer.`);
       const allowed = Array.isArray(sDef.values)
         ? sDef.values.includes(String(v))
         : (v >= 0 && v < sDef.num_values);
       if (!allowed) badArg(`props.${k} for "${blockLabel}" value ${v} is out of range.`);
+      expectedProps[k] = v;
     } else if (sDef.type === 'enum') {
       if (typeof v !== 'string' || !Array.isArray(sDef.values) || !sDef.values.includes(v)) {
         badArg(`props.${k} must be one of: ${(sDef.values ?? []).join(', ')}.`);
       }
+      expectedProps[k] = v;
     } else {
       badArg(`Unsupported state type "${sDef.type}" for "${k}".`);
     }
-    expectedProps[k] = v;
   }
 
-  let allowedStateIds;
-  if (isBlockDef && Number.isInteger(defs.minStateId) && Number.isInteger(defs.maxStateId)) {
+  let allowedStateIds: number[];
+  const blockDef = !Array.isArray(defs) ? (defs as BlockDefLike | null | undefined) : null;
+  if (
+    isBlockDef &&
+    blockDef &&
+    typeof blockDef.minStateId === 'number' && Number.isInteger(blockDef.minStateId) &&
+    typeof blockDef.maxStateId === 'number' && Number.isInteger(blockDef.maxStateId)
+  ) {
     allowedStateIds = [];
-    for (let id = defs.minStateId; id <= defs.maxStateId; id++) {
-      if (matchesProps(expectedProps, blockProperties(defs, id))) allowedStateIds.push(id);
+    for (let id = blockDef.minStateId; id <= blockDef.maxStateId; id++) {
+      if (matchesProps(expectedProps, blockProperties(blockDef, id))) allowedStateIds.push(id);
     }
   } else {
-    const total = stateDefs.reduce((acc: any, s: any) => acc * (s.num_values ?? 1), 1);
+    const total = stateDefs.reduce((acc, s) => acc * (s.num_values ?? 1), 1);
     allowedStateIds = [];
     for (let offsetId = 0; offsetId < total; offsetId++) {
       let rem = offsetId;
@@ -341,10 +402,13 @@ export function validatePropsAgainstDefs(defs: any, props: Record<string, any> =
         const valIdx = rem % nv;
         rem = (rem - valIdx) / nv;
         if (Object.hasOwn(expectedProps, s.name)) {
-          let decoded;
+          let decoded: BlockPropertyValue | undefined;
           if (s.type === 'bool') decoded = valIdx === 0;
           else if (s.type === 'int') decoded = s.values ? Number(s.values[valIdx]) : valIdx;
-          else decoded = s.values?.[valIdx];
+          else {
+            const rawVal = s.values?.[valIdx];
+            decoded = typeof rawVal === 'string' || typeof rawVal === 'number' || typeof rawVal === 'boolean' ? rawVal : undefined;
+          }
           if (decoded !== expectedProps[s.name]) { ok = false; break; }
         }
       }
@@ -362,10 +426,10 @@ export function validatePropsAgainstDefs(defs: any, props: Record<string, any> =
  * Resolves an inventory item name into the candidate MC 1.20.1 block state names
  * that right-click placement can legitimately produce.
  */
-export function resolveItemToPlacementBlocks(data: any, itemName: any) {
+export function resolveItemToPlacementBlocks(data: McDataLike | null | undefined, itemName: unknown): string[] {
   if (!data?.blocksByName || typeof itemName !== 'string' || !itemName) return [];
   if (Object.hasOwn(IRREGULAR_ITEM_TO_BLOCKS, itemName)) {
-    return IRREGULAR_ITEM_TO_BLOCKS[itemName].filter((b: any) => Boolean(data.blocksByName[b]));
+    return IRREGULAR_ITEM_TO_BLOCKS[itemName].filter((b) => Boolean(data.blocksByName?.[b]));
   }
   if (!data.blocksByName[itemName] || isUnplaceableBlockName(itemName)) return [];
   const wallName = deriveWallBlockName(itemName);
@@ -375,19 +439,19 @@ export function resolveItemToPlacementBlocks(data: any, itemName: any) {
   return [itemName];
 }
 
-export function isPlaceableBlockItem(data: any, itemName: any) {
+export function isPlaceableBlockItem(data: McDataLike | null | undefined, itemName: unknown): boolean {
   return resolveItemToPlacementBlocks(data, itemName).length > 0;
 }
 
-function resolveExpectedItem(terrain: any, blockName: any) {
+function resolveExpectedItem(terrain: PlacementTerrainLike, blockName: string): string {
   if (Object.hasOwn(BLOCK_TO_IRREGULAR_ITEM, blockName)) return BLOCK_TO_IRREGULAR_ITEM[blockName];
   const standing = deriveStandingNameFromWall(blockName);
-  if (standing && terrain.data.itemsByName?.[standing]) return standing;
-  if (terrain.data.itemsByName?.[blockName]) return blockName;
+  if (standing && terrain.data?.itemsByName?.[standing]) return standing;
+  if (terrain.data?.itemsByName?.[blockName]) return blockName;
   return blockName;
 }
 
-function isFloorOnlyBlock(blockName: any) {
+function isFloorOnlyBlock(blockName: string): boolean {
   return Boolean(
     FLOOR_ONLY_EXACT.has(blockName) ||
     blockName.endsWith('_rail') ||
@@ -396,28 +460,37 @@ function isFloorOnlyBlock(blockName: any) {
     blockName.endsWith('_sapling') ||
     blockName.endsWith('_tulip') ||
     blockName.endsWith('_roots') ||
-    blockName.endsWith('_fungus')
+    blockName.endsWith('_fungus'),
   );
 }
 
-function compileTorchOrWallVariant(terrain: any, block: any, props: any, standingName: any, wallName: any, item: any): Record<string, any> {
-  const standingDef = terrain.data.blocksByName[standingName];
-  const wallDef = terrain.data.blocksByName[wallName];
+function compileTorchOrWallVariant(
+  terrain: PlacementTerrainLike,
+  anchor: IntVec3,
+  block: string,
+  props: Record<string, unknown>,
+  standingName: string,
+  wallName: string,
+  item: string,
+): PlacementSpec {
+  const standingDef = terrain.data?.blocksByName?.[standingName];
+  const wallDef = terrain.data?.blocksByName?.[wallName];
   const isWallOnlyBlock = block === wallName;
 
   if (isWallOnlyBlock) {
     const { expectedProps } = validatePropsAgainstDefs(wallDef, props);
-    const supportFaces = expectedProps.facing ? [OPPOSITE_DIR[expectedProps.facing]] : [...HORIZONTAL_FACINGS];
+    const facing = stringProp(expectedProps, 'facing');
+    const supportFaces = facing ? [OPPOSITE_DIR[facing]] : [...HORIZONTAL_FACINGS];
     const allowedStateIds = stateIdsMatching(terrain, [wallName], expectedProps);
     const kind = standingName.endsWith('torch') ? 'torch' : 'wall_block';
     return {
       kind,
       block,
-      anchor: null, // assigned by caller
-      footprint: [{ pos: null, expectedStates: [wallName], expectedProps, allowedStateIds }],
+      anchor,
+      footprint: [{ pos: anchor, expectedStates: [wallName], expectedProps, allowedStateIds }],
       supportFaces,
       clickHeight: 0.5,
-      yawHint: expectedProps.facing ? YAW_FOR_DIR[OPPOSITE_DIR[expectedProps.facing]] : null,
+      yawHint: facing ? YAW_FOR_DIR[OPPOSITE_DIR[facing]] : null,
       pitchHint: null,
       isMultiCell: false,
       expectedItem: item,
@@ -431,16 +504,17 @@ function compileTorchOrWallVariant(terrain: any, block: any, props: any, standin
   // otherwise merge allowed keys from standing and wall defs cleanly.
   if (props.facing !== undefined) {
     const { expectedProps } = validatePropsAgainstDefs(wallDef, props);
-    const supportFaces = [OPPOSITE_DIR[expectedProps.facing]];
+    const facing = stringProp(expectedProps, 'facing') ?? 'north';
+    const supportFaces = [OPPOSITE_DIR[facing]];
     const allowedStateIds = stateIdsMatching(terrain, [wallName], expectedProps);
     return {
       kind: standingName.endsWith('torch') ? 'torch' : 'wall_attachable',
       block,
-      anchor: null,
-      footprint: [{ pos: null, expectedStates: [wallName], expectedProps, allowedStateIds }],
+      anchor,
+      footprint: [{ pos: anchor, expectedStates: [wallName], expectedProps, allowedStateIds }],
       supportFaces,
       clickHeight: 0.5,
-      yawHint: YAW_FOR_DIR[OPPOSITE_DIR[expectedProps.facing]],
+      yawHint: YAW_FOR_DIR[OPPOSITE_DIR[facing]],
       pitchHint: null,
       isMultiCell: false,
       expectedItem: item,
@@ -463,8 +537,8 @@ function compileTorchOrWallVariant(terrain: any, block: any, props: any, standin
   return {
     kind: standingName.endsWith('torch') ? 'torch' : 'standing_or_wall',
     block,
-    anchor: null,
-    footprint: [{ pos: null, expectedStates, expectedProps, allowedStateIds }],
+    anchor,
+    footprint: [{ pos: anchor, expectedStates, expectedProps, allowedStateIds }],
     supportFaces,
     clickHeight: 0.5,
     yawHint: null,
@@ -480,7 +554,10 @@ function compileTorchOrWallVariant(terrain: any, block: any, props: any, standin
 /**
  * Data-driven placement compiler over MC 1.20.1 `def.states` and block geometry.
  */
-export function compilePlacementSpec(terrain: any, entry: any) {
+export function compilePlacementSpec(
+  terrain: PlacementTerrainLike | null | undefined,
+  entry: PlacementEntryInput | Record<string, unknown>,
+): PlacementSpec {
   if (!terrain?.data?.blocksByName || typeof terrain.describe !== 'function' || typeof terrain.at !== 'function') {
     badArg('A valid TerrainView is required.');
   }
@@ -489,7 +566,7 @@ export function compilePlacementSpec(terrain: any, entry: any) {
   const anchor = assertIntPos(rawPos, 'entry.pos');
   const block = entry.block;
   if (typeof block !== 'string' || !terrain.data.blocksByName[block]) {
-    badArg(`Unknown block "${block}".`);
+    badArg(`Unknown block "${String(block)}".`);
   }
   if (isUnplaceableBlockName(block)) {
     badArg(`Block "${block}" cannot be directly placed.`);
@@ -498,9 +575,10 @@ export function compilePlacementSpec(terrain: any, entry: any) {
   if (!isPlainObject(props)) badArg('entry.props must be a plain object.');
 
   const def = terrain.data.blocksByName[block];
+  if (!def) badArg(`Unknown block "${block}".`);
   const desc = terrain.describe(block);
-  const stateNames = new Set((def.states ?? []).map((s: any) => s.name));
-  const facingState = (def.states ?? []).find((s: any) => s.name === 'facing');
+  const stateNames = new Set((def.states ?? []).map((s) => s.name));
+  const facingState = (def.states ?? []).find((s) => s.name === 'facing');
 
   // 1. Standing <-> Wall pair families (torches, signs, hanging signs, banners, heads/skulls, coral fans)
   const wallPair = deriveWallBlockName(block);
@@ -509,10 +587,7 @@ export function compilePlacementSpec(terrain: any, entry: any) {
     const sName = standingPair ?? block;
     const wName = wallPair ?? block;
     const expectedItem = resolveExpectedItem(terrain, sName);
-    const compiled = compileTorchOrWallVariant(terrain, block, props, sName, wName, expectedItem);
-    compiled.anchor = anchor;
-    compiled.footprint[0].pos = anchor;
-    return compiled;
+    return compileTorchOrWallVariant(terrain, anchor, block, props, sName, wName, expectedItem);
   }
 
   // 2. Crops planted strictly on farmland / soul_sand
@@ -533,7 +608,7 @@ export function compilePlacementSpec(terrain: any, entry: any) {
       expectedItem: cropFamily.item,
       isFullBlock: false,
       collisionBoxes: [],
-      allowSupport: (target: any, support: any) =>
+      allowSupport: (target, support) =>
         supportDirection(target, support) === 'down' &&
         terrain.at(support).name === cropFamily.support,
     };
@@ -562,7 +637,7 @@ export function compilePlacementSpec(terrain: any, entry: any) {
           expectedItem: resolveExpectedItem(terrain, block),
           isFullBlock: true,
           collisionBoxes: [[0, 0, 0, 1, 1, 1]],
-          allowSupport: (t: any, s: any) => sameCell(t, s),
+          allowSupport: (t, s) => sameCell(t, s),
         };
       }
       badArg('Double slab ("type": "double") cannot be placed in a single click; place "bottom" and "top" slabs in two steps.');
@@ -592,17 +667,20 @@ export function compilePlacementSpec(terrain: any, entry: any) {
   // 4. Stairs (*_stairs) with realizability check when props.shape specified
   if (block.endsWith('_stairs')) {
     const { expectedProps, allowedStateIds } = validatePropsAgainstDefs(def, props);
+    const facing = stringProp(expectedProps, 'facing');
+    const half = stringProp(expectedProps, 'half');
+    const shape = stringProp(expectedProps, 'shape');
     if (expectedProps.shape !== undefined) {
-      if (!STAIR_SHAPES.includes(expectedProps.shape) || !expectedProps.facing) {
+      if (!shape || !(STAIR_SHAPES as readonly string[]).includes(shape) || !facing) {
         badArg('Stair shape validation requires props.facing.');
       }
-      if (!canRealizeStairShape(terrain, anchor, expectedProps.facing, expectedProps.half, expectedProps.shape)) {
-        badArg(`Requested stair shape "${expectedProps.shape}" is not physically realizable at (${anchor.x},${anchor.y},${anchor.z}).`);
+      if (!canRealizeStairShape(terrain, anchor, facing, half, shape)) {
+        badArg(`Requested stair shape "${shape}" is not physically realizable at (${anchor.x},${anchor.y},${anchor.z}).`);
       }
     }
-    const supportFaces = expectedProps.half === 'bottom'
+    const supportFaces = half === 'bottom'
       ? ['down', ...HORIZONTAL_FACINGS]
-      : expectedProps.half === 'top'
+      : half === 'top'
         ? ['up', ...HORIZONTAL_FACINGS]
         : [...ALL_FACINGS];
     return {
@@ -611,8 +689,8 @@ export function compilePlacementSpec(terrain: any, entry: any) {
       anchor,
       footprint: [{ pos: anchor, expectedStates: [block], expectedProps, allowedStateIds }],
       supportFaces,
-      clickHeight: expectedProps.half === 'top' ? 0.75 : 0.25,
-      yawHint: expectedProps.facing ? YAW_FOR_DIR[expectedProps.facing] : null,
+      clickHeight: half === 'top' ? 0.75 : 0.25,
+      yawHint: facing ? YAW_FOR_DIR[facing] : null,
       pitchHint: null,
       isMultiCell: false,
       expectedItem: resolveExpectedItem(terrain, block),
@@ -646,11 +724,11 @@ export function compilePlacementSpec(terrain: any, entry: any) {
 
   // 6. Chest & Trapped Chest (auto-merge unless props.type === 'single' explicitly requested)
   if (block === 'chest' || block === 'trapped_chest') {
-    let effectiveProps = props;
+    let effectiveProps: Record<string, unknown> = props;
     if (props.type !== 'single' && !props.facing) {
-      for (const [dx, dz, axis] of [[1, 0, 'x'], [-1, 0, 'x'], [0, 1, 'z'], [0, -1, 'z']] as [number, number, string][]) {
+      for (const [dx, dz, axis] of [[1, 0, 'x'], [-1, 0, 'x'], [0, 1, 'z'], [0, -1, 'z']] as const) {
         const nb = terrain.at(offset(anchor, dx, 0, dz));
-        const nbFacing = nb?.properties?.facing;
+        const nbFacing = typeof nb?.properties?.facing === 'string' ? nb.properties.facing : null;
         const nbType = nb?.properties?.type;
         if (nb?.loaded && nb.name === block && (!nbType || nbType === 'single') && nbFacing) {
           const perp = axis === 'x'
@@ -664,6 +742,7 @@ export function compilePlacementSpec(terrain: any, entry: any) {
       }
     }
     const { expectedProps, allowedStateIds } = validatePropsAgainstDefs(def, effectiveProps);
+    const facing = stringProp(expectedProps, 'facing');
     const supportFaces = [...ALL_FACINGS];
     return {
       kind: 'chest',
@@ -672,7 +751,7 @@ export function compilePlacementSpec(terrain: any, entry: any) {
       footprint: [{ pos: anchor, expectedStates: [block], expectedProps, allowedStateIds }],
       supportFaces,
       clickHeight: 0.5,
-      yawHint: expectedProps.facing ? YAW_FOR_DIR[OPPOSITE_DIR[expectedProps.facing]] : null,
+      yawHint: facing ? YAW_FOR_DIR[OPPOSITE_DIR[facing]] : null,
       pitchHint: null,
       isMultiCell: false,
       ...(expectedProps.type === 'single' && { requireSneakIfAdjacentChest: true }),
@@ -686,8 +765,10 @@ export function compilePlacementSpec(terrain: any, entry: any) {
   // 7. Trapdoor (*_trapdoor)
   if (block.endsWith('_trapdoor')) {
     const { expectedProps, allowedStateIds } = validatePropsAgainstDefs(def, props);
-    const verticalFaces = expectedProps.half === 'bottom' ? ['down'] : expectedProps.half === 'top' ? ['up'] : ['down', 'up'];
-    const sideFaces = expectedProps.facing ? [OPPOSITE_DIR[expectedProps.facing]] : HORIZONTAL_FACINGS;
+    const facing = stringProp(expectedProps, 'facing');
+    const half = stringProp(expectedProps, 'half');
+    const verticalFaces = half === 'bottom' ? ['down'] : half === 'top' ? ['up'] : ['down', 'up'];
+    const sideFaces = facing ? [OPPOSITE_DIR[facing]] : [...HORIZONTAL_FACINGS];
     const supportFaces = [...verticalFaces, ...sideFaces];
     return {
       kind: 'trapdoor',
@@ -695,8 +776,8 @@ export function compilePlacementSpec(terrain: any, entry: any) {
       anchor,
       footprint: [{ pos: anchor, expectedStates: [block], expectedProps, allowedStateIds }],
       supportFaces,
-      clickHeight: expectedProps.half === 'top' ? 0.75 : 0.25,
-      yawHint: expectedProps.facing ? YAW_FOR_DIR[OPPOSITE_DIR[expectedProps.facing]] : null,
+      clickHeight: half === 'top' ? 0.75 : 0.25,
+      yawHint: facing ? YAW_FOR_DIR[OPPOSITE_DIR[facing]] : null,
       pitchHint: null,
       isMultiCell: false,
       expectedItem: resolveExpectedItem(terrain, block),
@@ -712,11 +793,12 @@ export function compilePlacementSpec(terrain: any, entry: any) {
     if (expectedProps.half !== undefined && expectedProps.half !== 'lower') {
       badArg('Door placement must be anchored at the lower cell (props.half cannot be "upper").');
     }
-    const baseProps = { ...expectedProps };
+    const baseProps: Record<string, BlockPropertyValue> = { ...expectedProps };
     delete baseProps.half;
-    const lowerProps = { ...baseProps, half: 'lower' };
-    const upperProps = { ...baseProps, half: 'upper' };
-    const upperPos = offset(anchor, 0, 1, 0);
+    const baseFacing = stringProp(baseProps, 'facing');
+    const lowerProps: Record<string, BlockPropertyValue> = { ...baseProps, half: 'lower' };
+    const upperProps: Record<string, BlockPropertyValue> = { ...baseProps, half: 'upper' };
+    const upperPos: IntVec3 = offset(anchor, 0, 1, 0);
     const lowerIds = stateIdsMatching(terrain, [block], lowerProps);
     const upperIds = stateIdsMatching(terrain, [block], upperProps);
     const supportFaces = ['down'];
@@ -730,7 +812,7 @@ export function compilePlacementSpec(terrain: any, entry: any) {
       ],
       supportFaces,
       clickHeight: 0.5,
-      yawHint: baseProps.facing ? YAW_FOR_DIR[baseProps.facing] : null,
+      yawHint: baseFacing ? YAW_FOR_DIR[baseFacing] : null,
       pitchHint: null,
       isMultiCell: true,
       expectedItem: resolveExpectedItem(terrain, block),
@@ -746,22 +828,22 @@ export function compilePlacementSpec(terrain: any, entry: any) {
     if (expectedProps.part !== undefined && expectedProps.part !== 'foot') {
       badArg('Bed placement must be anchored at the foot cell (props.part cannot be "head").');
     }
-    let facing = expectedProps.facing;
+    let facing = stringProp(expectedProps, 'facing');
     if (!facing) {
       facing = HORIZONTAL_FACINGS.find((dirName) => {
         const d = DIR_VEC[dirName];
         const hp = offset(anchor, d.x, 0, d.z);
         const hb = terrain?.at?.(hp);
-        return hb && hb.loaded && (hb.isAir || hb.isReplaceable) && !hb.isHazard && !hb.isWater;
+        return Boolean(hb && hb.loaded && (hb.isAir || hb.isReplaceable) && !hb.isHazard && !hb.isWater);
       }) ?? 'north';
     }
     const dir = DIR_VEC[facing];
-    const headPos = offset(anchor, dir.x, 0, dir.z);
-    const footProps = { ...expectedProps, facing, part: 'foot' };
-    const headProps = { ...expectedProps, facing, part: 'head' };
+    const headPos: IntVec3 = offset(anchor, dir.x, 0, dir.z);
+    const footProps: Record<string, BlockPropertyValue> = { ...expectedProps, facing, part: 'foot' };
+    const headProps: Record<string, BlockPropertyValue> = { ...expectedProps, facing, part: 'head' };
     const footIds = stateIdsMatching(terrain, [block], footProps);
     const headIds = stateIdsMatching(terrain, [block], headProps);
-    const supportFaces = ['down', 'north', 'south', 'east', 'west'].filter(f => f !== facing);
+    const supportFaces = ['down', 'north', 'south', 'east', 'west'].filter((f) => f !== facing);
     return {
       kind: 'bed',
       block,
@@ -788,11 +870,12 @@ export function compilePlacementSpec(terrain: any, entry: any) {
     if (expectedProps.half !== undefined && expectedProps.half !== 'lower') {
       badArg(`Two-tall plant "${block}" must be anchored at lower cell.`);
     }
-    const baseProps = { ...expectedProps };
+    const baseProps: Record<string, BlockPropertyValue> = { ...expectedProps };
     delete baseProps.half;
-    const lowerProps = { ...baseProps, half: 'lower' };
-    const upperProps = { ...baseProps, half: 'upper' };
-    const upperPos = offset(anchor, 0, 1, 0);
+    const baseFacing = stringProp(baseProps, 'facing');
+    const lowerProps: Record<string, BlockPropertyValue> = { ...baseProps, half: 'lower' };
+    const upperProps: Record<string, BlockPropertyValue> = { ...baseProps, half: 'upper' };
+    const upperPos: IntVec3 = offset(anchor, 0, 1, 0);
     const lowerIds = stateIdsMatching(terrain, [block], lowerProps);
     const upperIds = stateIdsMatching(terrain, [block], upperProps);
     const supportFaces = ['down'];
@@ -806,7 +889,7 @@ export function compilePlacementSpec(terrain: any, entry: any) {
       ],
       supportFaces,
       clickHeight: 0.5,
-      yawHint: baseProps.facing ? YAW_FOR_DIR[baseProps.facing] : null,
+      yawHint: baseFacing ? YAW_FOR_DIR[baseFacing] : null,
       pitchHint: null,
       isMultiCell: true,
       expectedItem: resolveExpectedItem(terrain, block),
@@ -818,27 +901,28 @@ export function compilePlacementSpec(terrain: any, entry: any) {
 
   // 11. All remaining MC 1.20.1 blocks compiled data-driven from def.states
   const { expectedProps, allowedStateIds } = validatePropsAgainstDefs(def, props);
+  const facing = stringProp(expectedProps, 'facing');
   const isFullBlock = Boolean(desc.isFullBlock);
   let kind = isFullBlock ? 'full' : 'non_full';
   let supportFaces: string[] = [...ALL_FACINGS];
   let yawHint: number | null = null;
   let pitchHint: number | null = null;
-  let allowSupport: any = null;
+  let allowSupport: ((target: Vec3Like, support: Vec3Like) => boolean) | null = null;
 
   if (block === 'hopper') {
     kind = 'hopper';
-    supportFaces = expectedProps.facing === 'down'
+    supportFaces = facing === 'down'
       ? ['down', 'up']
-      : expectedProps.facing
-        ? [expectedProps.facing]
+      : facing
+        ? [facing]
         : [...ALL_FACINGS];
   } else if (block === 'scaffolding') {
     kind = 'scaffolding';
     supportFaces = ['down', ...HORIZONTAL_FACINGS];
-    allowSupport = (target: any, support: any) => {
+    allowSupport = (target, support) => {
       const d = supportDirection(target, support);
       if (d === 'down') return true;
-      if (d && HORIZONTAL_FACINGS.includes(d)) return terrain.at(support).name === 'scaffolding';
+      if (d && (HORIZONTAL_FACINGS as readonly string[]).includes(d)) return terrain.at(support).name === 'scaffolding';
       return false;
     };
   } else if (block === 'bell') {
@@ -846,21 +930,21 @@ export function compilePlacementSpec(terrain: any, entry: any) {
     if (expectedProps.attachment === 'floor') supportFaces = ['down'];
     else if (expectedProps.attachment === 'ceiling') supportFaces = ['up'];
     else if (expectedProps.attachment === 'single_wall' || expectedProps.attachment === 'double_wall') {
-      supportFaces = expectedProps.facing ? [OPPOSITE_DIR[expectedProps.facing]] : [...HORIZONTAL_FACINGS];
-    } else if (expectedProps.facing) {
-      supportFaces = ['down', 'up', OPPOSITE_DIR[expectedProps.facing]];
+      supportFaces = facing ? [OPPOSITE_DIR[facing]] : [...HORIZONTAL_FACINGS];
+    } else if (facing) {
+      supportFaces = ['down', 'up', OPPOSITE_DIR[facing]];
     }
-    yawHint = expectedProps.facing ? YAW_FOR_DIR[expectedProps.facing] : null;
+    yawHint = facing ? YAW_FOR_DIR[facing] : null;
   } else if (stateNames.has('face')) {
     kind = 'attachable';
     if (expectedProps.face === 'floor') supportFaces = ['down'];
     else if (expectedProps.face === 'ceiling') supportFaces = ['up'];
     else if (expectedProps.face === 'wall') {
-      supportFaces = expectedProps.facing ? [OPPOSITE_DIR[expectedProps.facing]] : [...HORIZONTAL_FACINGS];
-    } else if (expectedProps.facing) {
-      supportFaces = ['down', 'up', OPPOSITE_DIR[expectedProps.facing]];
+      supportFaces = facing ? [OPPOSITE_DIR[facing]] : [...HORIZONTAL_FACINGS];
+    } else if (facing) {
+      supportFaces = ['down', 'up', OPPOSITE_DIR[facing]];
     }
-    yawHint = expectedProps.facing ? YAW_FOR_DIR[expectedProps.facing] : null;
+    yawHint = facing ? YAW_FOR_DIR[facing] : null;
   } else if (block === 'lantern' || block === 'soul_lantern') {
     kind = 'lantern';
     supportFaces = expectedProps.hanging === true ? ['up'] : expectedProps.hanging === false ? ['down'] : ['down', 'up'];
@@ -873,33 +957,33 @@ export function compilePlacementSpec(terrain: any, entry: any) {
     supportFaces = ['up'];
   } else if (SUPPORT_NORMAL_ALIGNED.has(block) || block.endsWith('_shulker_box')) {
     kind = block.endsWith('shulker_box') ? 'shulker_box' : 'support_aligned';
-    const allowedFacings = facingState?.values ?? ALL_FACINGS;
-    supportFaces = expectedProps.facing ? [OPPOSITE_DIR[expectedProps.facing]] : allowedFacings.map((f: any) => OPPOSITE_DIR[f]);
+    const allowedFacings = facingState?.values ? facingState.values.map(String) : ALL_FACINGS;
+    supportFaces = facing ? [OPPOSITE_DIR[facing]] : allowedFacings.map((f) => OPPOSITE_DIR[f]);
   } else if (LOOK_OPPOSITE_6WAY.has(block)) {
     kind = block === 'barrel' ? 'barrel' : 'directional_6way';
-    yawHint = expectedProps.facing && YAW_FOR_DIR[OPPOSITE_DIR[expectedProps.facing]] !== undefined
-      ? YAW_FOR_DIR[OPPOSITE_DIR[expectedProps.facing]] : null;
-    pitchHint = expectedProps.facing === 'up' ? -Math.PI / 2
-      : expectedProps.facing === 'down' ? Math.PI / 2
-      : expectedProps.facing ? 0 : null;
+    yawHint = facing && YAW_FOR_DIR[OPPOSITE_DIR[facing]] !== undefined
+      ? YAW_FOR_DIR[OPPOSITE_DIR[facing]] : null;
+    pitchHint = facing === 'up' ? -Math.PI / 2
+      : facing === 'down' ? Math.PI / 2
+      : facing ? 0 : null;
   } else if (LOOK_SAME_6WAY.has(block)) {
     kind = 'directional_6way';
-    yawHint = expectedProps.facing && YAW_FOR_DIR[expectedProps.facing] !== undefined
-      ? YAW_FOR_DIR[expectedProps.facing] : null;
-    pitchHint = expectedProps.facing === 'up' ? Math.PI / 2
-      : expectedProps.facing === 'down' ? -Math.PI / 2
-      : expectedProps.facing ? 0 : null;
+    yawHint = facing && YAW_FOR_DIR[facing] !== undefined
+      ? YAW_FOR_DIR[facing] : null;
+    pitchHint = facing === 'up' ? Math.PI / 2
+      : facing === 'down' ? -Math.PI / 2
+      : facing ? 0 : null;
   } else if (LOOK_OPPOSITE_4WAY.has(block) || block.endsWith('_glazed_terracotta')) {
     kind = 'directional_4way';
     if (block === 'repeater' || block === 'comparator') supportFaces = ['down'];
-    yawHint = expectedProps.facing ? YAW_FOR_DIR[OPPOSITE_DIR[expectedProps.facing]] : null;
+    yawHint = facing ? YAW_FOR_DIR[OPPOSITE_DIR[facing]] : null;
   } else if (LOOK_SAME_4WAY.has(block) || block.endsWith('_fence_gate')) {
     kind = 'directional_4way';
     if (block === 'pink_petals') supportFaces = ['down'];
-    yawHint = expectedProps.facing ? YAW_FOR_DIR[expectedProps.facing] : null;
+    yawHint = facing ? YAW_FOR_DIR[facing] : null;
   } else if (ANVIL_90_CW.has(block)) {
     kind = 'anvil';
-    yawHint = expectedProps.facing ? YAW_FOR_DIR[LEFT_OF[expectedProps.facing]] : null;
+    yawHint = facing ? YAW_FOR_DIR[LEFT_OF[facing]] : null;
   } else if (stateNames.has('axis')) {
     kind = 'pillar';
     supportFaces = expectedProps.axis === 'x' ? ['west', 'east']
@@ -911,21 +995,25 @@ export function compilePlacementSpec(terrain: any, entry: any) {
     supportFaces = ['down'];
     const SAPLING_SOIL = new Set(['grass_block', 'dirt', 'coarse_dirt', 'rooted_dirt', 'podzol', 'mycelium', 'moss_block', 'mud', 'muddy_mangrove_roots', 'farmland']);
     if (block === 'mangrove_propagule') SAPLING_SOIL.add('clay');
-    allowSupport = (target: any, support: any) =>
-      supportDirection(target, support) === 'down' && SAPLING_SOIL.has(terrain.at(support)?.name);
+    allowSupport = (target, support) => {
+      const supName = terrain.at(support)?.name;
+      return supportDirection(target, support) === 'down' && Boolean(supName && SAPLING_SOIL.has(supName));
+    };
   } else if (block === 'crimson_fungus' || block === 'warped_fungus') {
     kind = 'crop';
     supportFaces = ['down'];
     const FUNGUS_SOIL = new Set(['crimson_nylium', 'warped_nylium', 'mycelium', 'soul_soil', 'grass_block', 'dirt', 'coarse_dirt', 'rooted_dirt', 'podzol', 'moss_block', 'mud']);
-    allowSupport = (target: any, support: any) =>
-      supportDirection(target, support) === 'down' && FUNGUS_SOIL.has(terrain.at(support)?.name);
+    allowSupport = (target, support) => {
+      const supName = terrain.at(support)?.name;
+      return supportDirection(target, support) === 'down' && Boolean(supName && FUNGUS_SOIL.has(supName));
+    };
   } else if (isFloorOnlyBlock(block)) {
     kind = 'floor';
     supportFaces = ['down'];
   } else if (facingState) {
     kind = 'directional';
-    yawHint = expectedProps.facing && YAW_FOR_DIR[OPPOSITE_DIR[expectedProps.facing]] !== undefined
-      ? YAW_FOR_DIR[OPPOSITE_DIR[expectedProps.facing]] : null;
+    yawHint = facing && YAW_FOR_DIR[OPPOSITE_DIR[facing]] !== undefined
+      ? YAW_FOR_DIR[OPPOSITE_DIR[facing]] : null;
   }
 
   return {
@@ -970,7 +1058,7 @@ const SHOVEL_PATH_TARGETS = new Set([
 /**
  * Returns true if the held item name is a vanilla right-click block-transform tool.
  */
-export function isTransformToolItem(itemName: any) {
+export function isTransformToolItem(itemName: unknown): itemName is string {
   return typeof itemName === 'string' && /_(axe|shovel|hoe)$/.test(itemName);
 }
 
@@ -979,11 +1067,15 @@ export function isTransformToolItem(itemName: any) {
  * `targetBlockName` with `heldName`. When `wantBlock` is provided, returns `null`
  * unless the expected post-transform block matches `wantBlock`.
  */
-export function resolveToolTransformSpec(heldName: any, targetBlockName: any, wantBlock = null) {
+export function resolveToolTransformSpec(
+  heldName: unknown,
+  targetBlockName: unknown,
+  wantBlock: string | null = null,
+): ToolTransformSpec | null {
   if (!isTransformToolItem(heldName) || typeof targetBlockName !== 'string' || !targetBlockName) {
     return null;
   }
-  let base: any = null;
+  let base: { expectedBlock: string; requiresEmptyAbove: boolean; expectedProps?: Record<string, BlockPropertyValue> } | null = null;
   if (heldName.endsWith('_hoe')) {
     base = HOE_TRANSFORM_TARGETS[targetBlockName] ?? null;
   } else if (heldName.endsWith('_shovel')) {

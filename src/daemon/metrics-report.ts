@@ -1,6 +1,64 @@
+import { SCRIPT_CAPABILITIES } from '../contracts/index.js';
+import { asRecord, isRecord, type UnknownRecord } from './types.js';
+
+export interface DiagnosisAlert {
+  severity: string;
+  code: string;
+  summary: string;
+}
+
+export interface SlowCapabilityRow {
+  id: string;
+  calls: number;
+  errors: number;
+  avg_ms: number;
+  p95_ms: number;
+  max_ms: number;
+}
+
+export interface FailingCapabilityRow {
+  id: string;
+  calls: number;
+  errors: number;
+  blocked: number;
+  partial: number;
+  unconfirmed: number;
+  issue_calls: number;
+  issue_rate_pct: number;
+}
+
+export interface ReasonCountRow {
+  tag: string;
+  count: number;
+}
+
+export interface MetricsDiagnosis {
+  health: 'ok' | 'warn' | 'critical';
+  alerts: DiagnosisAlert[];
+  v5_confirmation_rate: number | null;
+  write_outcomes: {
+    known_rejected: number;
+    goal_not_met: number;
+    true_unknown: number;
+  };
+  token_efficiency: {
+    est_total_tokens: number;
+    est_tokens_per_job: number;
+    runtime_state_saved_pct: number;
+    dedup_saved_chars: number;
+  };
+  top_slow_caps: SlowCapabilityRow[];
+  top_failing_caps: FailingCapabilityRow[];
+  top_reasons: ReasonCountRow[];
+}
+
+const rec = (v: unknown): UnknownRecord => (isRecord(v) ? v : {});
+
 const SAFE_TAG_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,47}$/;
 const NUMERIC_ONLY_RE = /^[0-9.:-]+$/;
-const READ_CAPABILITIES = new Set(['mc.observe', 'mc.find', 'mc.wait', 'mc.say']);
+const READ_CAPABILITIES = new Set(
+  SCRIPT_CAPABILITIES.filter((cap) => cap.kind === 'read').map((cap) => cap.id),
+);
 const INVALIDATION_CAUSES = new Set(['changed', 'snapshot_changed', 'world_changed', 'corridor_changed', 'plan_invalidated']);
 
 const num = (v: unknown, fallback = 0): number => (typeof v === 'number' && Number.isFinite(v) ? v : fallback);
@@ -41,9 +99,9 @@ function bar(part: number, total: number, width = 10): string {
   return '█'.repeat(filled) + '░'.repeat(width - filled);
 }
 
-function collectWriteDispatchTotals(snap: any) {
-  const v5de = snap?.v5_breakdown?.dispatch_effects;
-  if (v5de && typeof v5de === 'object') {
+function collectWriteDispatchTotals(snap: UnknownRecord) {
+  const v5de = asRecord(rec(snap.v5_breakdown).dispatch_effects);
+  if (v5de) {
     const notSent = num(v5de.not_sent);
     const sentConfirmed = num(v5de.sent_confirmed);
     const sentPartial = num(v5de.sent_partial);
@@ -71,9 +129,10 @@ function collectWriteDispatchTotals(snap: any) {
   };
 }
 
-function collectTopSlowCaps(capabilities: Record<string, any> = {}, limit = 5) {
-  return (Object.entries(capabilities) as [string, any][])
-    .filter(([, s]) => num(s?.calls) > 0)
+function collectTopSlowCaps(capabilities: UnknownRecord = {}, limit = 5): SlowCapabilityRow[] {
+  return Object.entries(capabilities)
+    .map(([id, raw]) => [id, rec(raw)] as const)
+    .filter(([, s]) => num(s.calls) > 0)
     .map(([id, s]) => ({
       id,
       calls: num(s.calls),
@@ -86,16 +145,18 @@ function collectTopSlowCaps(capabilities: Record<string, any> = {}, limit = 5) {
     .slice(0, limit);
 }
 
-function collectTopFailingCaps(snap: any, limit = 5) {
-  const capabilities: Record<string, any> = snap?.smoothness?.capabilities ?? {};
-  const outcomes: Record<string, any> = snap?.smoothness?.capability_outcomes ?? {};
-  const uniqueIssueCalls: Record<string, any> = snap?.smoothness?.capability_issue_calls ?? {};
-  const rows: any[] = [];
-  for (const [id, s] of Object.entries(capabilities) as [string, any][]) {
-    const calls = num(s?.calls);
+function collectTopFailingCaps(snap: UnknownRecord, limit = 5): FailingCapabilityRow[] {
+  const sm = rec(snap.smoothness);
+  const capabilities = rec(sm.capabilities);
+  const outcomes = rec(sm.capability_outcomes);
+  const uniqueIssueCalls = rec(sm.capability_issue_calls);
+  const rows: FailingCapabilityRow[] = [];
+  for (const [id, raw] of Object.entries(capabilities)) {
+    const s = rec(raw);
+    const calls = num(s.calls);
     if (calls <= 0) continue;
-    const errors = num(s?.errors);
-    const out = outcomes[id] ?? {};
+    const errors = num(s.errors);
+    const out = rec(outcomes[id]);
     const blocked = num(out.blocked);
     const partial = num(out.partial);
     const unconfirmed = num(out.unconfirmed);
@@ -121,14 +182,14 @@ function collectTopFailingCaps(snap: any, limit = 5) {
     .slice(0, limit);
 }
 
-function collectTopReasons(snap: any, limit = 8) {
+function collectTopReasons(snap: UnknownRecord, limit = 8): ReasonCountRow[] {
   const combined = new Map<string, number>();
-  const blockReasons = snap?.v5_breakdown?.block_reasons ?? {};
+  const blockReasons = rec(rec(snap.v5_breakdown).block_reasons);
   for (const [k, v] of Object.entries(blockReasons)) {
     const n = num(v);
     if (n > 0) combined.set(k, (combined.get(k) ?? 0) + n);
   }
-  for (const [k, v] of Object.entries(snap?.error_codes ?? {})) {
+  for (const [k, v] of Object.entries(rec(snap.error_codes))) {
     const tag = sanitizeMetricTag(k, 'other_error');
     const n = num(v);
     if (n > 0 && !combined.has(tag)) combined.set(tag, n);
@@ -139,16 +200,17 @@ function collectTopReasons(snap: any, limit = 8) {
     .slice(0, limit);
 }
 
-function collectSearchBudgetSplit(snap: any): Array<[string, number]> {
+function collectSearchBudgetSplit(snap: UnknownRecord): Array<[string, number]> {
   const combined = new Map<string, number>();
-  for (const [k, v] of Object.entries(snap?.v5_breakdown?.search_budget_causes ?? {})) {
+  const v5 = rec(snap.v5_breakdown);
+  for (const [k, v] of Object.entries(rec(v5.search_budget_causes))) {
     const n = num(v);
     if (n > 0 && !INVALIDATION_CAUSES.has(k)) combined.set(k, (combined.get(k) ?? 0) + n);
   }
-  for (const [k, v] of Object.entries(snap?.v5_breakdown?.block_reasons ?? {})) {
+  for (const [k, v] of Object.entries(rec(v5.block_reasons))) {
     const n = num(v);
     if (n <= 0) continue;
-    let sub = null;
+    let sub: string | null = null;
     if (k.startsWith('search_budget:')) sub = k.slice('search_budget:'.length);
     else if (k.startsWith('search_budget_') && k !== 'search_budget') sub = k.slice('search_budget_'.length);
     if (sub && !INVALIDATION_CAUSES.has(sub) && !combined.has(sub)) combined.set(sub, n);
@@ -156,9 +218,9 @@ function collectSearchBudgetSplit(snap: any): Array<[string, number]> {
   return [...combined.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
 }
 
-function collectInvalidationCauses(snap: any): Array<[string, number]> {
+function collectInvalidationCauses(snap: UnknownRecord): Array<[string, number]> {
   const entries: Array<[string, number]> = [];
-  for (const [k, v] of Object.entries(snap?.v5_breakdown?.invalidation_causes ?? {})) {
+  for (const [k, v] of Object.entries(rec(rec(snap.v5_breakdown).invalidation_causes))) {
     const n = num(v);
     if (n > 0) entries.push([k, n]);
   }
@@ -168,17 +230,17 @@ function collectInvalidationCauses(snap: any): Array<[string, number]> {
 /**
  * Computes rule-based anomaly alerts, confirmation rates, and bottlenecks from a metrics snapshot.
  */
-export function computeDiagnosis(snapshot: any) {
-  const snap = snapshot && typeof snapshot === 'object' ? snapshot : {};
-  const tp = snap.tokens_and_payload ?? {};
-  const rs = tp.runtime_state ?? {};
-  const trunc = tp.script_truncations ?? {};
-  const sm = snap.smoothness ?? {};
-  const scripts = sm.scripts ?? {};
-  const receipt = sm.receipt_outcomes ?? {};
-  const body = sm.body ?? null;
-  const bodyTimeline = sm.body_timeline ?? {};
-  const signals = snap.v5_breakdown?.signals ?? {};
+export function computeDiagnosis(snapshot: unknown): MetricsDiagnosis {
+  const snap = rec(snapshot);
+  const tp = rec(snap.tokens_and_payload);
+  const rs = rec(tp.runtime_state);
+  const trunc = rec(tp.script_truncations);
+  const sm = rec(snap.smoothness);
+  const scripts = rec(sm.scripts);
+  const receipt = rec(sm.receipt_outcomes);
+  const body = asRecord(sm.body);
+  const bodyTimeline = rec(sm.body_timeline);
+  const signals = rec(rec(snap.v5_breakdown).signals);
   const dispatch = collectWriteDispatchTotals(snap);
 
   const v5ConfirmationRate =
@@ -193,7 +255,7 @@ export function computeDiagnosis(snapshot: any) {
   const estTotalTokens = num(tp.est_total_tokens);
   const estTokensPerJob = jobsTotal > 0 ? round1(estTotalTokens / jobsTotal) : 0;
 
-  const alerts: Array<{ severity: string; code: string; summary: string }> = [];
+  const alerts: DiagnosisAlert[] = [];
   const pushAlert = (severity: string, code: string, summary: string) => alerts.push({ severity, code, summary });
 
   if (dispatch.unknown_or_indoubt > 0) {
@@ -216,8 +278,9 @@ export function computeDiagnosis(snapshot: any) {
   if (num(rs.renders) >= 15 && num(rs.saved_pct) < 30) {
     pushAlert('warn', 'low_delta_savings', `runtime_state delta savings is ${num(rs.saved_pct)}% (< 30%)`);
   }
-  const stallP95 = num(bodyTimeline?.stall_with_move_intent_ms?.p95_ms);
-  if (num(bodyTimeline?.stall_with_move_intent_ms?.calls) > 0 && stallP95 >= 2000) {
+  const stallMove = rec(bodyTimeline.stall_with_move_intent_ms);
+  const stallP95 = num(stallMove.p95_ms);
+  if (num(stallMove.calls) > 0 && stallP95 >= 2000) {
     pushAlert('warn', 'move_stall_high', `move-intent stall P95 is ${stallP95}ms (>= 2000ms)`);
   }
   if (body && num(body.tick_p95_ms) >= 80) {
@@ -239,7 +302,7 @@ export function computeDiagnosis(snapshot: any) {
     pushAlert('warn', 'payload_truncated', `script payload truncated (${truncatedTotal} chars omitted)`);
   }
 
-  const health = alerts.some((a) => a.severity === 'critical')
+  const health: 'ok' | 'warn' | 'critical' = alerts.some((a) => a.severity === 'critical')
     ? 'critical'
     : alerts.length > 0
       ? 'warn'
@@ -260,39 +323,96 @@ export function computeDiagnosis(snapshot: any) {
       runtime_state_saved_pct: num(rs.saved_pct),
       dedup_saved_chars: num(tp.job_finished_dedup_saved_chars),
     },
-    top_slow_caps: collectTopSlowCaps(sm.capabilities, 5),
+    top_slow_caps: collectTopSlowCaps(rec(sm.capabilities), 5),
     top_failing_caps: topFailing,
     top_reasons: collectTopReasons(snap, 8),
   };
 }
 
-function summarizeSnapshotForCompare(snap: any) {
-  const tp = snap?.tokens_and_payload ?? {};
-  const rs = tp.runtime_state ?? {};
-  const scripts = snap?.smoothness?.scripts ?? {};
-  const diag = snap?.diagnosis ?? computeDiagnosis(snap);
+function resolveDiagnosis(snap: UnknownRecord): MetricsDiagnosis {
+  const existing = asRecord(snap.diagnosis);
+  if (!existing) return computeDiagnosis(snap);
+  const computed = computeDiagnosis(snap);
+  const healthVal = existing.health;
+  const health: 'ok' | 'warn' | 'critical' =
+    healthVal === 'critical' || healthVal === 'warn' || healthVal === 'ok' ? healthVal : computed.health;
+  const alerts: DiagnosisAlert[] = Array.isArray(existing.alerts)
+    ? existing.alerts
+        .map((a) => asRecord(a))
+        .filter((a): a is UnknownRecord => a !== null)
+        .map((a) => ({
+          severity: typeof a.severity === 'string' ? a.severity : 'warn',
+          code: typeof a.code === 'string' ? a.code : 'unknown',
+          summary: typeof a.summary === 'string' ? a.summary : '',
+        }))
+    : computed.alerts;
+  const te = asRecord(existing.token_efficiency);
+  const wo = asRecord(existing.write_outcomes);
+  const topReasons: ReasonCountRow[] = Array.isArray(existing.top_reasons)
+    ? existing.top_reasons
+        .map((r) => asRecord(r))
+        .filter((r): r is UnknownRecord => r !== null && typeof r.tag === 'string')
+        .map((r) => ({ tag: r.tag as string, count: num(r.count) }))
+    : computed.top_reasons;
+  return {
+    health,
+    alerts,
+    v5_confirmation_rate:
+      existing.v5_confirmation_rate === null
+        ? null
+        : typeof existing.v5_confirmation_rate === 'number'
+          ? existing.v5_confirmation_rate
+          : computed.v5_confirmation_rate,
+    write_outcomes: wo
+      ? {
+          known_rejected: num(wo.known_rejected),
+          goal_not_met: num(wo.goal_not_met),
+          true_unknown: num(wo.true_unknown),
+        }
+      : computed.write_outcomes,
+    token_efficiency: te
+      ? {
+          est_total_tokens: num(te.est_total_tokens),
+          est_tokens_per_job: num(te.est_tokens_per_job),
+          runtime_state_saved_pct: num(te.runtime_state_saved_pct),
+          dedup_saved_chars: num(te.dedup_saved_chars),
+        }
+      : computed.token_efficiency,
+    top_slow_caps: computed.top_slow_caps,
+    top_failing_caps: computed.top_failing_caps,
+    top_reasons: topReasons,
+  };
+}
+
+function summarizeSnapshotForCompare(snapshot: unknown) {
+  const snap = rec(snapshot);
+  const tp = rec(snap.tokens_and_payload);
+  const rs = rec(tp.runtime_state);
+  const sm = rec(snap.smoothness);
+  const scripts = rec(sm.scripts);
+  const diag = resolveDiagnosis(snap);
   const dispatch = collectWriteDispatchTotals(snap);
-  const totalErrors = (Object.values(snap?.error_codes ?? {}) as any[]).reduce<number>((a, v) => a + num(v), 0);
-  const totalBlocked = (Object.values(snap?.smoothness?.capability_outcomes ?? {}) as any[]).reduce<number>((a, r) => a + num(r?.blocked), 0);
+  const totalErrors = Object.values(rec(snap.error_codes)).reduce<number>((a, v) => a + num(v), 0);
+  const totalBlocked = Object.values(rec(sm.capability_outcomes)).reduce<number>((a, r) => a + num(rec(r).blocked), 0);
   return {
     jobs_total: num(scripts.jobs_total),
     sync_hit_rate: num(scripts.sync_hit_rate),
     script_p95_ms: num(scripts.p95_ms),
     est_total_tokens: num(tp.est_total_tokens),
-    est_tokens_per_job: num(diag?.token_efficiency?.est_tokens_per_job),
+    est_tokens_per_job: num(diag.token_efficiency.est_tokens_per_job),
     runtime_state_saved_pct: num(rs.saved_pct),
-    v5_confirmation_rate: diag?.v5_confirmation_rate ?? null,
+    v5_confirmation_rate: diag.v5_confirmation_rate ?? null,
     unknown_or_indoubt: dispatch.unknown_or_indoubt,
     total_errors: totalErrors,
     total_blocked: totalBlocked,
-    capabilities: snap?.smoothness?.capabilities ?? {},
+    capabilities: rec(sm.capabilities),
   };
 }
 
 /**
  * Compares two metrics snapshots (supports legacy snapshots lacking v5_breakdown/diagnosis).
  */
-export function compareMetricsSnapshots(before: any, after: any) {
+export function compareMetricsSnapshots(before: unknown, after: unknown) {
   const a = summarizeSnapshotForCompare(before);
   const b = summarizeSnapshotForCompare(after);
   const deltaOrNull = (x: number | null, y: number | null): number | null => (x === null || y === null ? null : round1(y - x));
@@ -300,8 +420,8 @@ export function compareMetricsSnapshots(before: any, after: any) {
   const capNames = new Set([...Object.keys(a.capabilities), ...Object.keys(b.capabilities)]);
   const capDeltas = [];
   for (const id of [...capNames].sort()) {
-    const ca = a.capabilities[id] ?? { calls: 0, errors: 0, p95_ms: 0 };
-    const cb = b.capabilities[id] ?? { calls: 0, errors: 0, p95_ms: 0 };
+    const ca = rec(a.capabilities[id]);
+    const cb = rec(b.capabilities[id]);
     const callsDelta = num(cb.calls) - num(ca.calls);
     const errDelta = num(cb.errors) - num(ca.errors);
     const p95Delta = round2(num(cb.p95_ms) - num(ca.p95_ms));
@@ -355,21 +475,21 @@ function fmtCell(v: unknown, suffix = ''): string {
 /**
  * Renders a concise, non-noisy Markdown diagnostic dashboard for Agent analysis.
  */
-export function renderMetricsReport(snapshot: any, { baseline = null, maxJobs = 12, maxIssues = 15 }: { baseline?: any; maxJobs?: number; maxIssues?: number } = {}): string {
-  const snap = snapshot && typeof snapshot === 'object' ? snapshot : {};
-  const diag = snap.diagnosis ?? computeDiagnosis(snap);
-  const tp = snap.tokens_and_payload ?? {};
-  const rs = tp.runtime_state ?? {};
-  const trunc = tp.script_truncations ?? {};
-  const sm = snap.smoothness ?? {};
-  const scripts = sm.scripts ?? {};
-  const conn = snap.connection ?? {};
-  const body = sm.body ?? null;
-  const events = sm.events ?? null;
-  const v5 = snap.v5_breakdown ?? {};
+export function renderMetricsReport(snapshot: unknown, { baseline = null, maxJobs = 12, maxIssues = 15 }: { baseline?: unknown; maxJobs?: number; maxIssues?: number } = {}): string {
+  const snap = rec(snapshot);
+  const diag = resolveDiagnosis(snap);
+  const tp = rec(snap.tokens_and_payload);
+  const rs = rec(tp.runtime_state);
+  const trunc = rec(tp.script_truncations);
+  const sm = rec(snap.smoothness);
+  const scripts = rec(sm.scripts);
+  const conn = rec(snap.connection);
+  const body = asRecord(sm.body);
+  const events = asRecord(sm.events);
+  const v5 = rec(snap.v5_breakdown);
   const dispatch = collectWriteDispatchTotals(snap);
 
-  const lines = [];
+  const lines: string[] = [];
   const healthBadge = diag.health === 'critical' ? 'CRITICAL' : diag.health === 'warn' ? 'WARN' : 'OK';
   lines.push(`# GeminiOVO Diagnostics Report [${healthBadge}]`);
   lines.push('');
@@ -410,7 +530,7 @@ export function renderMetricsReport(snapshot: any, { baseline = null, maxJobs = 
   }
   lines.push('');
 
-  if (baseline && typeof baseline === 'object') {
+  if (isRecord(baseline)) {
     const cmp = compareMetricsSnapshots(baseline, snap);
     lines.push('## Baseline Comparison');
     lines.push('| KPI | Baseline | Current | Delta |');
@@ -423,13 +543,15 @@ export function renderMetricsReport(snapshot: any, { baseline = null, maxJobs = 
   }
 
   lines.push('## V5 Capabilities & Sub-Actions');
-  const caps: Record<string, any> = sm.capabilities ?? {};
-  const outcomes: Record<string, any> = sm.capability_outcomes ?? {};
-  const capRows = (Object.entries(caps) as [string, any][])
-    .filter(([, s]) => num(s?.calls) > 0)
+  const caps = rec(sm.capabilities);
+  const outcomes = rec(sm.capability_outcomes);
+  const capRows = Object.entries(caps)
+    .map(([id, raw]) => [id, rec(raw)] as const)
+    .filter(([, s]) => num(s.calls) > 0)
     .sort((a, b) => num(b[1].calls) - num(a[1].calls) || num(b[1].p95_ms) - num(a[1].p95_ms));
-  const subRows = (Object.entries(v5.sub_actions ?? {}) as [string, any][])
-    .filter(([, s]) => num(s?.calls) > 0)
+  const subRows = Object.entries(rec(v5.sub_actions))
+    .map(([id, raw]) => [id, rec(raw)] as const)
+    .filter(([, s]) => num(s.calls) > 0)
     .sort((a, b) => num(b[1].calls) - num(a[1].calls));
 
   if (capRows.length === 0) {
@@ -438,7 +560,7 @@ export function renderMetricsReport(snapshot: any, { baseline = null, maxJobs = 
     lines.push('| Primitive / Sub | Calls | Blocked | Partial | Unknown | Errors | Avg / P95 / Max |');
     lines.push('| :--- | ---: | ---: | ---: | ---: | ---: | :--- |');
     for (const [id, s] of capRows) {
-      const out = outcomes[id] ?? {};
+      const out = rec(outcomes[id]);
       lines.push(
         `| \`${id}\` | ${num(s.calls)} | ${num(out.blocked)} | ${num(out.partial)} | ${num(out.unconfirmed)} | ${num(s.errors)} | ${num(s.avg_ms)} / ${num(s.p95_ms)} / ${num(s.max_ms)} ms |`
       );
@@ -454,16 +576,21 @@ export function renderMetricsReport(snapshot: any, { baseline = null, maxJobs = 
   lines.push('');
 
   const topReasons = diag.top_reasons ?? [];
-  const signals = v5.signals ?? {};
+  const signals = rec(v5.signals);
   const writeOutcomes = diag.write_outcomes ?? {
     known_rejected: num(signals.known_rejected_count),
     goal_not_met: num(signals.goal_not_met_count),
     true_unknown: signals.true_unknown_count !== undefined ? num(signals.true_unknown_count) : dispatch.unknown_or_indoubt,
   };
   const searchBudgetSplit = collectSearchBudgetSplit(snap);
-  const { move_timeout: moveTimeout=0, search_budget: searchBudget=0 } = v5.navigation_issues ?? {};
+  const navIssues = rec(v5.navigation_issues);
+  const moveTimeout = num(navIssues.move_timeout);
+  const searchBudget = num(navIssues.search_budget);
   const invalidationSplit = collectInvalidationCauses(snap);
-  const missingEv = (Object.entries(v5.missing_evidence ?? {}) as [string, any][]).filter(([, c]) => num(c) > 0).sort((a, b) => b[1] - a[1]);
+  const missingEv = Object.entries(rec(v5.missing_evidence))
+    .map(([k, c]): [string, number] => [k, num(c)])
+    .filter(([, c]) => c > 0)
+    .sort((a, b) => b[1] - a[1]);
   if (
     dispatch.sent_total + dispatch.not_sent > 0 ||
     writeOutcomes.known_rejected > 0 ||
@@ -494,7 +621,7 @@ export function renderMetricsReport(snapshot: any, { baseline = null, maxJobs = 
         lines.push(`- \`${r.tag}\`: ${r.count} ${bar(r.count, maxReason)}${r.tag === 'search_budget' ? splitSuffix : ''}`);
       }
     }
-    if (searchBudgetSplit.length > 0 && !topReasons.some((r: any) => r.tag === 'search_budget')) {
+    if (searchBudgetSplit.length > 0 && !topReasons.some((r) => r.tag === 'search_budget')) {
       lines.push(`- \`search_budget\` split: ${searchBudgetSplit.map(([k, v]) => `${k}=${v}`).join(', ')}`);
     }
     if (moveTimeout || searchBudget) lines.push(`- Navigation issues: move_timeout=${moveTimeout}, search_budget=${searchBudget}`);
@@ -508,7 +635,7 @@ export function renderMetricsReport(snapshot: any, { baseline = null, maxJobs = 
   }
 
   lines.push('## Token, Compression & Delivery');
-  const fullReasons = Object.entries(rs.full_render_reasons ?? {})
+  const fullReasons = Object.entries(rec(rs.full_render_reasons))
     .filter(([, v]) => num(v) > 0)
     .map(([k, v]) => `${k}:${v}`)
     .join(', ');
@@ -516,14 +643,14 @@ export function renderMetricsReport(snapshot: any, { baseline = null, maxJobs = 
     `- \`runtime_state\`: renders=${num(rs.renders)}, raw=${num(rs.raw_chars)}c, projected=${num(rs.projected_chars)}c, full=${num(rs.full_chars)}c, emitted=${num(rs.emitted_chars)}c, saved=${num(rs.saved_chars)}c (${num(rs.saved_pct)}%)` +
       (fullReasons ? ` | full_reasons(${fullReasons})` : '')
   );
-  const scriptSrc = tp.script_source ?? {};
+  const scriptSrc = rec(tp.script_source);
   const pipelineSrc = num(scriptSrc.pipeline_jobs)
     ? `, pipeline=${num(scriptSrc.pipeline_call_chars)}c/${num(scriptSrc.pipeline_jobs)}j` : '';
   lines.push(
     `- Delivery & Stdio: frames=${num(tp.stdio_emitted_frames)}, chars=${num(tp.stdio_emitted_chars)}, bytes=${num(tp.stdio_emitted_bytes)}, source=${num(scriptSrc.total_chars)}c (inline=${num(scriptSrc.inline_code_chars)}c/${num(scriptSrc.inline_jobs)}j, playbook=${num(scriptSrc.playbook_call_chars)}c/${num(scriptSrc.playbook_jobs)}j${pipelineSrc}), stderr_gen=${num(tp.stderr_generated_chars ?? tp.stderr_emitted_chars)}c, stderr_emitted=${num(tp.stderr_emitted_chars)}c/${num(tp.stderr_emitted_bytes ?? tp.stderr_emitted_chars)}B, returned=${num(tp.returned_chars_sent)}c/${num(tp.returned_bytes_sent ?? tp.returned_chars_sent)}B (emitted=${num(tp.returned_emitted_chars)}c/${num(tp.returned_emitted_bytes)}B), job_finished(1st=${num(tp.job_finished_first_chars)}c, dup=${num(tp.job_finished_dup_chars)}c, saved=${num(tp.job_finished_dedup_saved_chars)}c)`
   );
-  const lc = sm.loot_and_combat ?? {};
-  const missions = sm.missions ?? {};
+  const lc = rec(sm.loot_and_combat);
+  const missions = rec(sm.missions);
   if (num(lc.dig_obtained_items) || num(lc.dig_uncollected_drops) || num(lc.drop_collected_items) ||
       num(lc.discarded_items) || num(lc.recollected_junk_items) || num(lc.combat_weapon_swaps) || num(missions.total)) {
     lines.push(
@@ -531,7 +658,7 @@ export function renderMetricsReport(snapshot: any, { baseline = null, maxJobs = 
         (num(missions.total) ? ` | missions=${num(missions.total)} (ok=${num(missions.completed)}, escalate=${num(missions.escalated)}, segments=${num(missions.segments_total)})` : '')
     );
   }
-  const tb = sm.time_breakdown;
+  const tb = asRecord(sm.time_breakdown);
   const activeCapMs = num(tb?.active_wall_ms);
   const capWorkSumMs = num(tb?.cap_work_sum_ms);
   if (tb && (activeCapMs > 0 || num(tb.handover_idle_gap_ms) > 0)) {
@@ -541,10 +668,10 @@ export function renderMetricsReport(snapshot: any, { baseline = null, maxJobs = 
       `- Time Breakdown: active_cap=${formatDurationMs(activeCapMs)}, handover_gap=${formatDurationMs(tb.handover_idle_gap_ms)}, active_share=${num(tb.active_vs_handover_pct)}%${wallShare}, script_wall=${formatDurationMs(tb.script_wall_ms)}${workSum}`
     );
   }
-  const foreground = sm.foreground ?? {};
-  if (num(foreground.playbook?.steps) || num(foreground.inline?.steps)) {
-    const source = (mode: any) => {
-      const row = foreground[mode] ?? {};
+  const foreground = rec(sm.foreground);
+  if (num(rec(foreground.playbook).steps) || num(rec(foreground.inline).steps)) {
+    const source = (mode: 'playbook' | 'inline') => {
+      const row = rec(foreground[mode]);
       return `${mode}=${num(row.steps)} steps (${num(row.failed_steps)} failed), write work=${formatDurationMs(row.action_ms)}`;
     };
     lines.push(`- Foreground execution: ${source('playbook')} | ${source('inline')}`);
@@ -555,30 +682,33 @@ export function renderMetricsReport(snapshot: any, { baseline = null, maxJobs = 
   }
   lines.push('');
 
-  const timelineRows: Array<[string, any]> = [
-    ...(Object.entries(sm.phases ?? {}) as [string, any][]).map(([k, v]): [string, any] => [k, v]),
-    ...(Object.entries(sm.body_timeline ?? {}) as [string, any][])
-      .filter(([k, v]) => v && typeof v === 'object' && 'calls' in v)
-      .map(([k, v]): [string, any] => [k, v]),
-  ].filter(([, s]) => num(s?.calls) > 0);
-  const bridgeFlush = sm.bridge_timing?.flush_ms;
-  const bridgeE2e = sm.bridge_timing?.e2e_ms;
+  const bodyTimeline = rec(sm.body_timeline);
+  const timelineRows: Array<[string, UnknownRecord]> = [
+    ...Object.entries(rec(sm.phases)).map(([k, v]): [string, UnknownRecord] => [k, rec(v)]),
+    ...Object.entries(bodyTimeline)
+      .filter(([, v]) => isRecord(v) && 'calls' in v)
+      .map(([k, v]): [string, UnknownRecord] => [k, rec(v)]),
+  ].filter(([, s]) => num(s.calls) > 0);
+  const bridgeTiming = rec(sm.bridge_timing);
+  const bridgeFlush = asRecord(bridgeTiming.flush_ms);
+  const bridgeE2e = asRecord(bridgeTiming.e2e_ms);
   const bridgeFlushCalls = num(bridgeFlush?.calls);
   const bridgeE2eCalls = num(bridgeE2e?.calls);
   const bridgeCalls = Math.max(bridgeFlushCalls, bridgeE2eCalls);
-  const chat = sm.companion_chat ?? {};
+  const chat = rec(sm.companion_chat);
   const hasCompanionChat =
     num(chat.owner_queries) > 0 ||
     num(chat.tier1_factual) > 0 ||
     num(chat.ambient_lines) > 0 ||
+    num(chat.world_moments) > 0 ||
     num(chat.playbook_narrations) > 0 ||
-    num(chat.reply_latency_ms?.calls) > 0;
-  const reflex = sm.reflex ?? {};
-  const starts = sm.worker_starts ?? {};
+    num(rec(chat.reply_latency_ms).calls) > 0;
+  const reflex = rec(sm.reflex);
+  const starts = rec(sm.worker_starts);
   const workerStarts = num(starts.cold_forks) + num(starts.warm_reuses);
   const backoff = num(reflex.backoff_suppressions);
-  const shortStalls = num(sm.body_timeline?.short_stalls ?? signals.short_stalls);
-  const headingReversals = num(sm.body_timeline?.heading_reversals ?? signals.heading_reversals);
+  const shortStalls = num(bodyTimeline.short_stalls ?? signals.short_stalls);
+  const headingReversals = num(bodyTimeline.heading_reversals ?? signals.heading_reversals);
 
   if (timelineRows.length > 0 || bridgeCalls > 0 || num(reflex.total) > 0 || backoff > 0 || workerStarts || events || hasCompanionChat || shortStalls > 0 || headingReversals > 0) {
     lines.push('## Smoothness, Timelines & Reflex');
@@ -594,29 +724,30 @@ export function renderMetricsReport(snapshot: any, { baseline = null, maxJobs = 
       lines.push(`- Fluency diagnostics: short_stalls=${shortStalls}, heading_reversals=${headingReversals}`);
     }
     if (bridgeCalls > 0) {
-      if (bridgeFlushCalls > 0 && bridgeE2eCalls > 0) {
+      if (bridgeFlushCalls > 0 && bridgeE2eCalls > 0 && bridgeFlush && bridgeE2e) {
         lines.push(
-          `- Bridge flush: calls=${bridgeFlush.calls}, errors=${bridgeFlush.errors}, avg=${bridgeFlush.avg_ms}ms, p95=${bridgeFlush.p95_ms}ms | e2e: calls=${bridgeE2e.calls}, avg=${bridgeE2e.avg_ms}ms, p95=${bridgeE2e.p95_ms}ms, correlated_jobs=${num(sm.bridge_timing.correlated_jobs)}`
+          `- Bridge flush: calls=${bridgeFlush.calls}, errors=${bridgeFlush.errors}, avg=${bridgeFlush.avg_ms}ms, p95=${bridgeFlush.p95_ms}ms | e2e: calls=${bridgeE2e.calls}, avg=${bridgeE2e.avg_ms}ms, p95=${bridgeE2e.p95_ms}ms, correlated_jobs=${num(bridgeTiming.correlated_jobs)}`
         );
-      } else if (bridgeFlushCalls > 0) {
+      } else if (bridgeFlushCalls > 0 && bridgeFlush) {
         lines.push(
-          `- Bridge flush: calls=${bridgeFlush.calls}, errors=${bridgeFlush.errors}, avg=${bridgeFlush.avg_ms}ms, p95=${bridgeFlush.p95_ms}ms, correlated_jobs=${num(sm.bridge_timing.correlated_jobs)}`
+          `- Bridge flush: calls=${bridgeFlush.calls}, errors=${bridgeFlush.errors}, avg=${bridgeFlush.avg_ms}ms, p95=${bridgeFlush.p95_ms}ms, correlated_jobs=${num(bridgeTiming.correlated_jobs)}`
         );
-      } else {
+      } else if (bridgeE2e) {
         lines.push(
-          `- Bridge flush: calls=${bridgeE2e.calls}, errors=${bridgeE2e.errors}, avg=${bridgeE2e.avg_ms}ms, p95=${bridgeE2e.p95_ms}ms, correlated_jobs=${num(sm.bridge_timing.correlated_jobs)}`
+          `- Bridge flush: calls=${bridgeE2e.calls}, errors=${bridgeE2e.errors}, avg=${bridgeE2e.avg_ms}ms, p95=${bridgeE2e.p95_ms}ms, correlated_jobs=${num(bridgeTiming.correlated_jobs)}`
         );
       }
     }
     if (hasCompanionChat) {
-      const rl = chat.reply_latency_ms ?? {};
+      const rl = rec(chat.reply_latency_ms);
       const latencyPart = num(rl.calls) > 0
         ? `, reply_latency(calls=${num(rl.calls)}, avg=${num(rl.avg_ms)}ms, p95=${num(rl.p95_ms)}ms)`
         : '';
       const nonDirective = !num(chat.non_directive_queries) ? '' :
         `, non_directive=${num(chat.non_directive_queries)} (during_job_no_interrupt=${num(chat.non_directive_no_interruptions)})`;
+      const momentsPart = num(chat.world_moments) > 0 ? `, moments=${num(chat.world_moments)}` : '';
       lines.push(
-        `- Companion chat: queries=${num(chat.owner_queries)}, tier1=${num(chat.tier1_factual)}, ambient=${num(chat.ambient_lines)}, narrations=${num(chat.playbook_narrations)}${nonDirective}${latencyPart}`
+        `- Companion chat: queries=${num(chat.owner_queries)}, tier1=${num(chat.tier1_factual)}, ambient=${num(chat.ambient_lines)}${momentsPart}, narrations=${num(chat.playbook_narrations)}${nonDirective}${latencyPart}`
       );
     }
     if (num(reflex.total) > 0 || backoff > 0) {
@@ -628,8 +759,9 @@ export function renderMetricsReport(snapshot: any, { baseline = null, maxJobs = 
       const preemptPart = preempted > 0 || preemptedFailures > 0
         ? `, preempted=${preempted} (in_failed=${preemptedFailures}, physical_failed=${physicalFailures})`
         : '';
+      const backoffReasons = rec(reflex.backoff_reasons);
       lines.push(
-        `- Reflex: total=${num(reflex.total)}, ok=${num(reflex.succeeded)}, failed=${num(reflex.failed)}, threw=${num(reflex.threw)}, silent=${num(reflex.silent)}${preemptPart}, backoff_suppressed=${backoff} (vital_exit=${num(reflex.backoff_reasons?.vital_exit_backoff)}, idle_pickup=${num(reflex.backoff_reasons?.idle_pickup_backoff)})`
+        `- Reflex: total=${num(reflex.total)}, ok=${num(reflex.succeeded)}, failed=${num(reflex.failed)}, threw=${num(reflex.threw)}, silent=${num(reflex.silent)}${preemptPart}, backoff_suppressed=${backoff} (vital_exit=${num(backoffReasons.vital_exit_backoff)}, idle_pickup=${num(backoffReasons.idle_pickup_backoff)})`
       );
     }
     if (events) {
@@ -643,7 +775,8 @@ export function renderMetricsReport(snapshot: any, { baseline = null, maxJobs = 
     lines.push(`## Recent Jobs (latest ${recentJobs.length})`);
     lines.push('| At | Job | State | Effects | Sync | Time | APIs | Input | Top Cap | Issue |');
     lines.push('| :--- | :--- | :--- | :--- | :---: | ---: | ---: | :---: | :--- | :--- |');
-    for (const j of recentJobs) {
+    for (const rawJob of recentJobs) {
+      const j = rec(rawJob);
       const shortAt = typeof j.at === 'string' && j.at.length >= 19 ? j.at.slice(11, 19) : '-';
       const shortJob = typeof j.job_id === 'string' ? j.job_id.slice(0, 8) : '-';
       lines.push(
@@ -658,12 +791,15 @@ export function renderMetricsReport(snapshot: any, { baseline = null, maxJobs = 
     lines.push(`## Recent Issues (latest ${recentIssues.length})`);
     lines.push('| At | Source | Cap / Sub | Dispatch | Effects | Error / Reason | Missing | Duration |');
     lines.push('| :--- | :--- | :--- | :--- | :--- | :--- | :--- | ---: |');
-    for (const it of recentIssues) {
+    for (const rawIt of recentIssues) {
+      const it = rec(rawIt);
       const shortAt = typeof it.at === 'string' && it.at.length >= 19 ? it.at.slice(11, 19) : '-';
       const target = it.sub ? `${it.id}:${it.sub}` : (it.id ?? '-');
-      const errOrReason = it.error_code && it.reason && it.reason !== it.error_code.toLowerCase()
-        ? `${it.error_code}/${it.reason}`
-        : (it.error_code ?? it.reason ?? '-');
+      const errCode = typeof it.error_code === 'string' ? it.error_code : null;
+      const reason = typeof it.reason === 'string' ? it.reason : null;
+      const errOrReason = errCode && reason && reason !== errCode.toLowerCase()
+        ? `${errCode}/${reason}`
+        : (errCode ?? reason ?? '-');
       const missing = Array.isArray(it.missing_evidence) && it.missing_evidence.length ? it.missing_evidence.join(',') : '-';
       lines.push(
         `| ${shortAt} | ${it.kind ?? 'cap'} | \`${target}\` | ${it.dispatch ?? '-'} | ${it.effects ?? '-'} | ${errOrReason} | ${missing} | ${num(it.duration_ms)}ms |`

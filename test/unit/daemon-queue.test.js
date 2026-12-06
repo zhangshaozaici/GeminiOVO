@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 import { DaemonCore, EventLog, PrivateHttpServer, RuntimeStateTracker } from '../../dist/daemon/index.js';
 import { DaemonClient, StdioMcpBridge } from '../../dist/bridge/index.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { AUTONOMY_TIERS } from '../../dist/body/autonomy-stack.js';
 import { CommandPolicy, OwnerRegistry } from '../../dist/policy/index.js';
 import {
@@ -245,7 +245,7 @@ test('25s sync/async receipt boundary, request_id deduplication, pre-start retry
   const { body, core } = await makeQueueDaemon(t, { runner, syncWaitMs: 5000, commandPolicy: new CommandPolicy({ clock: () => chatClock }) });
   body.playerChat('Alex', '挖到哪了？');
   const factual = core.events.read().events.find((e) => e.type === 'query');
-  assert.equal(factual.local_answered, true);
+  assert.equal(factual.local_answered, false);
   const noDefer = core.call('run_script', { code: 'dig', request_id: 'fact-ok' });
   await nextTick();
   assert.equal(launched.length, 1);

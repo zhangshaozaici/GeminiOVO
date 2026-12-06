@@ -29,39 +29,159 @@ import {
   resolveExitKeyValue,
   resolveStateSigValue,
 } from './autonomy/backoff-ledger.js';
+import type {
+  ActiveEatWindow,
+  AnchorEntry,
+  AnchorInput,
+  AnchorKind,
+  ArmReturnIntentOptions,
+  AutonomyCandidate,
+  AutonomyEvaluateOptions,
+  AutonomyEvaluateResult,
+  AutonomyObservation,
+  AutonomyObservationBase,
+  AutonomyObservationInput,
+  AutonomyProposal,
+  AutonomyRejected,
+  AutonomyRuleEntry,
+  AutonomyRuleInput,
+  BeginActiveEatOptions,
+  ClearWorkStateOptions,
+  CombatContextLike,
+  CombatOwnerLike,
+  CombatRecoveryState,
+  DropBackoffEntry,
+  DropBackoffOptions,
+  KnockbackWaitHint,
+  LeashEntry,
+  LeashLike,
+  LeashScope,
+  MaintenanceBackoffEntry,
+  MaintenanceBackoffQuery,
+  Point3DLike,
+  PostThreatReturnProposal,
+  ReadinessState,
+  RecoveryAnchor,
+  ReflexOutcomeInput,
+  ResolveVitalExitOptions,
+  ResolveVitalExitResult,
+  RetreatBlockEntry,
+  RetreatOutcomeOptions,
+  ReturnIntent,
+  SectionRevInput,
+  SetEpochOptions,
+  SetReadinessOptions,
+  StopLatchSnapshot,
+  ThreatEntityLike,
+  ThreatSampleLike,
+  UnreachableTargetCacheLike,
+  VitalExitBackoffEntry,
+  VitalExitBackoffQuery,
+} from './autonomy/types.js';
+import type {
+  CombatContact,
+  CombatDecision,
+  CombatEntityLike,
+  CombatEpisodeStore,
+  CombatImpact,
+  CombatItemLike,
+  CombatKit,
+  CombatTerrainLike,
+  ReflexThreatAssessment,
+  ThreatSampleLike as CombatThreatSampleLike,
+  UnreachableRecordOpts,
+  Vec3Like,
+} from './combat/types.js';
 
 export { AUTONOMY_TIERS, FATAL_HAZARDS, StopLatch, snapshotActiveReflex, ANCHOR_KINDS, isWithinLeash };
 
-const isIdlePickup = (tier: any, ruleId: any, action: any, entityId: any) =>
+export interface AutonomyStackOptions {
+  stopLatch?: StopLatch;
+  epoch?: number | null;
+  worldProfile?: string | null;
+  dimension?: string | null;
+  unreachableCache?: UnreachableTargetCache;
+  fallWaterReflex?: boolean;
+}
+
+interface EvaluateContext {
+  obs: AutonomyObservationInput;
+  sampleAt: number | undefined;
+  epoch: number | null;
+  stopGeneration: number;
+  activeSlotNonPreemptible: boolean;
+  threatSample: ThreatSampleLike | null;
+  now: number;
+  dimension: string | null;
+  ownerTier: number | null;
+  effForegroundActive: boolean;
+  isCognitiveActive: boolean;
+  cache: UnreachableTargetCacheLike;
+  sectionRev: number;
+  obsPos: Point3DLike | null;
+  profile: string | null;
+  leashScope: LeashScope;
+  activeLeash: LeashEntry | null;
+  candidates: AutonomyCandidate[];
+  rejected: AutonomyRejected[];
+  assessment: ReflexThreatAssessment | null;
+  decision: CombatDecision | null;
+  combatKit: CombatKit | undefined;
+  combatContext: CombatContextLike | undefined;
+}
+
+const isIdlePickup = (
+  tier: number | null | undefined,
+  ruleId: string | null | undefined,
+  action: string | null | undefined,
+  entityId: unknown,
+): boolean =>
   (tier === AUTONOMY_TIERS.IDLE_AUTONOMY || tier == null) &&
   (ruleId === 'idle_pickup' || (action === 'mc.move' && entityId != null));
+
+function isCandidateObject(raw: unknown): raw is AutonomyCandidate {
+  return Boolean(raw && typeof raw === 'object');
+}
+
+function isObsMap(obs: AutonomyObservationInput): obs is ReadonlyMap<number, unknown> & AutonomyObservationBase {
+  return obs instanceof Map;
+}
+
+function isThreatSampleLike(obs: AutonomyObservationInput | null | undefined): obs is ThreatSampleLike {
+  return Boolean(
+    obs &&
+    !(obs instanceof Map) &&
+    Array.isArray(obs.threats) &&
+    obs.damageWindow
+  );
+}
 
 /**
  * Six-tier priority arbiter producing typed proposals for Daemon BodySlot.
  */
 export class AutonomyStack {
   declare stopLatch: StopLatch;
-  declare epoch: any;
+  declare epoch: number | null;
   declare _worldProfile: string | null;
   declare _dimension: string | null;
   declare unreachableCache: UnreachableTargetCache;
   declare fallWaterReflex: boolean;
-  declare _rules: any[];
+  declare _rules: AutonomyRuleEntry[];
   declare _seq: number;
   declare _anchorManager: AnchorLeashManager;
   declare _backoffs: BackoffLedger;
   declare reports: WeakSet<object>;
   declare _lastLifecycleSeq: number;
   declare _lastCommandSeq: number;
-  declare _readinessState: string;
+  declare _readinessState: ReadinessState;
   declare _recoveryReason: string | null;
-  declare _recoveryAnchor: any;
+  declare _recoveryAnchor: RecoveryAnchor | null;
   declare _recoveryEnteredAt: number | null;
-  declare _activeEat: any;
-  declare combatEpisodeStore: any;
-  declare _combatOwner: any;
-  declare _combatRecovery: any;
-  declare _lastKnockbackWaitHint: any;
+  declare _activeEat: ActiveEatWindow | null;
+  declare combatEpisodeStore: CombatEpisodeStore;
+  declare _combatOwner: CombatOwnerLike | null;
+  declare _combatRecovery: CombatRecoveryState | null;
+  declare _lastKnockbackWaitHint: KnockbackWaitHint | null;
 
   constructor({
     stopLatch = new StopLatch(),
@@ -70,7 +190,7 @@ export class AutonomyStack {
     dimension = null,
     unreachableCache = new UnreachableTargetCache(),
     fallWaterReflex = false,
-  }: Record<string, any> = {}) {
+  }: AutonomyStackOptions = {}) {
     this.stopLatch = stopLatch;
     this.epoch = epoch;
     this._worldProfile = worldProfile ?? null;
@@ -86,7 +206,7 @@ export class AutonomyStack {
       get dimension() { return self._dimension; },
       get stopLatch() { return self.stopLatch; },
       get readinessState() { return self._readinessState; },
-      syncExternalSignals: (obs: any) => this._syncExternalSignals(obs),
+      syncExternalSignals: (obs: AutonomyObservationInput | null | undefined) => this._syncExternalSignals(obs),
     });
     this._backoffs = new BackoffLedger({
       get epoch() { return self.epoch; },
@@ -106,54 +226,32 @@ export class AutonomyStack {
     this._lastKnockbackWaitHint = null;
   }
 
-  get _anchors() { return this._anchorManager._anchors; }
-  set _anchors(v) { this._anchorManager._anchors = v; }
-  get _anchorMeta() { return this._anchorManager._anchorMeta; }
-  set _anchorMeta(v) { this._anchorManager._anchorMeta = v; }
-  get _returnIntent() { return this._anchorManager._returnIntent; }
-  set _returnIntent(v) { this._anchorManager._returnIntent = v; }
-  get _blockedReturn() { return this._anchorManager._blockedReturn; }
-  set _blockedReturn(v) { this._anchorManager._blockedReturn = v; }
-  get _lastThreatAt() { return this._anchorManager._lastThreatAt; }
-  set _lastThreatAt(v) { this._anchorManager._lastThreatAt = v; }
-  get _lastDrowningVitalAt() { return this._anchorManager._lastDrowningVitalAt; }
-  set _lastDrowningVitalAt(v) { this._anchorManager._lastDrowningVitalAt = v; }
+  // Explicit state queries replacing legacy _-prefixed passthrough shims.
+  getReturnIntent(): ReturnIntent | null { return this._anchorManager._returnIntent; }
+  isReturnInProgress(): boolean { return this._anchorManager._returnIntent?.inProgress === true; }
+  hasRecentThreat(): boolean { return Number.isFinite(this._anchorManager._lastThreatAt); }
+  vitalExitBackoffCount(): number { return this._backoffs._vitalExitBackoffs.size; }
 
-  get retreatBlock() { return this._backoffs.retreatBlock; }
-  set retreatBlock(v) { this._backoffs.retreatBlock = v; }
-  get _vitalExitBackoffs() { return this._backoffs._vitalExitBackoffs; }
-  set _vitalExitBackoffs(v) { this._backoffs._vitalExitBackoffs = v; }
-  get _breathRefuge() { return this._backoffs._breathRefuge; }
-  set _breathRefuge(v) { this._backoffs._breathRefuge = v; }
-  get _activeVitalHazard() { return this._backoffs._activeVitalHazard; }
-  set _activeVitalHazard(v) { this._backoffs._activeVitalHazard = v; }
-  get _lastVitalProposal() { return this._backoffs._lastVitalProposal; }
-  set _lastVitalProposal(v) { this._backoffs._lastVitalProposal = v; }
-  get _dropBackoffs() { return this._backoffs._dropBackoffs; }
-  set _dropBackoffs(v) { this._backoffs._dropBackoffs = v; }
-  get _maintenanceBackoffs() { return this._backoffs._maintenanceBackoffs; }
-  set _maintenanceBackoffs(v) { this._backoffs._maintenanceBackoffs = v; }
-
-  attachCombat(owner: any) {
+  attachCombat(owner: CombatOwnerLike | null): () => void {
     this._combatOwner = owner;
     return () => { if (this._combatOwner === owner) this._combatOwner = null; };
   }
 
-  get combatFuses() { return this.combatEpisodeStore.fuseTracker; }
+  get combatFuses(): unknown { return this.combatEpisodeStore.fuseTracker; }
 
-  combatRecovering(epoch: any, generation: any) {
-    return this._combatRecovery?.epoch === epoch && this._combatRecovery.generation === generation;
+  combatRecovering(epoch: number | null, generation: number): boolean {
+    return this._combatRecovery !== null && this._combatRecovery.epoch === epoch && this._combatRecovery.generation === generation;
   }
 
-  recordCombatRecovery(recover: any, epoch: any, generation: any) {
+  recordCombatRecovery(recover: boolean, epoch: number | null, generation: number): void {
     this._combatRecovery = recover ? { epoch, generation } : null;
   }
 
-  readinessState() {
+  readinessState(): ReadinessState {
     return this._readinessState;
   }
 
-  setReadinessState(state: any, { reason = null, anchor = null, at = Date.now() }: Record<string, any> = {}) {
+  setReadinessState(state: ReadinessState | string, { reason = null, anchor = null, at = Date.now() }: SetReadinessOptions = {}): ReadinessState {
     if (state !== 'recovering' && state !== 'available') {
       throw new ContractError(E.BAD_ARGUMENT, `Invalid readiness state "${state}".`);
     }
@@ -167,14 +265,22 @@ export class AutonomyStack {
       this._recoveryAnchor = {
         kind: anchor.kind ?? 'respawn',
         pos: copyPoint(p),
-        radius: Number.isFinite(anchor.radius) && anchor.radius > 0 ? anchor.radius : DEFAULT_LEASH_RADII.work,
+        radius: typeof anchor.radius === 'number' && Number.isFinite(anchor.radius) && anchor.radius > 0
+          ? anchor.radius
+          : DEFAULT_LEASH_RADII.work,
         epoch: this.epoch,
       };
     }
     return this._readinessState;
   }
 
-  snapshot() {
+  snapshot(): {
+    readinessState: ReadinessState;
+    recoveryReason: string | null;
+    recoveryAnchor: RecoveryAnchor | null;
+    epoch: number | null;
+    stopLatch: StopLatchSnapshot;
+  } {
     return {
       readinessState: this._readinessState,
       recoveryReason: this._recoveryReason,
@@ -184,43 +290,47 @@ export class AutonomyStack {
     };
   }
 
-  setFallWaterReflex(enabled = false) {
+  setFallWaterReflex(enabled = false): void {
     this.fallWaterReflex = enabled === true;
   }
 
-  setDimension(dim: string | null) {
+  setDimension(dim: string | null): void {
     this._dimension = typeof dim === 'string' && dim.trim() ? dim.trim() : null;
   }
 
-  setWorldProfile(profile: string | null) {
+  setWorldProfile(profile: string | null): void {
     this._worldProfile = typeof profile === 'string' && profile.trim() ? profile.trim() : null;
   }
 
-  recordUnreachableTarget(entry: Record<string, any> = {}) {
+  recordUnreachableTarget(entry: UnreachableRecordOpts = {}): unknown {
     return this.unreachableCache.record({ epoch: this.epoch, ...entry });
   }
 
-  clearUnreachableCache() {
+  clearUnreachableCache(): void {
     this.unreachableCache.clear();
-    this.retreatBlock = null;
+    this._backoffs.retreatBlock = null;
   }
 
-  _clearWorkState(opts?: any) {
+  _clearWorkState(opts?: ClearWorkStateOptions): void {
     this._anchorManager.clearWorkState(opts);
   }
 
-  _assertAnchorKind(kind: any) {
+  _assertAnchorKind(kind: unknown): asserts kind is AnchorKind {
     this._anchorManager.assertAnchorKind(kind);
   }
 
-  _findMatchingThreat(threats: any, cand: any, { leash = null, margin = 0 }: Record<string, any> = {}) {
+  _findMatchingThreat(
+    threats: readonly ThreatEntityLike[] | null | undefined,
+    cand: AutonomyCandidate | null | undefined,
+    { leash = null, margin = 0 }: { leash?: LeashLike | null; margin?: number } = {},
+  ): ThreatEntityLike | null {
     const list = Array.isArray(threats) ? threats : [];
     if (!cand || list.length === 0) return null;
     const targetId = cand.targetId ?? cand.args?.entityId ?? cand.args?.targetId ?? null;
     const targetName = cand.target ?? cand.args?.target ?? null;
     if (targetId != null || targetName != null) {
       return list.find(
-        t => targetId != null ? t.id === targetId : t.name === targetName
+        (t) => (targetId != null ? t.id === targetId : t.name === targetName)
       ) ?? null;
     }
     if (!leash) return null;
@@ -230,16 +340,16 @@ export class AutonomyStack {
     }) ?? list[0] ?? null;
   }
 
-  setEpoch(epoch: any, lifecycleEvent?: any, opts: Record<string, any> = {}) {
+  setEpoch(epoch: number | null, lifecycleEvent?: string | null, opts: SetEpochOptions = {}): void {
     this.epoch = epoch;
-    this.retreatBlock = null;
+    this._backoffs.retreatBlock = null;
     this._clearWorkState();
-    this._vitalExitBackoffs.clear();
-    this._breathRefuge = null;
-    this._dropBackoffs.clear();
-    this._maintenanceBackoffs.clear();
-    this._activeVitalHazard = null;
-    this._lastVitalProposal = null;
+    this._backoffs._vitalExitBackoffs.clear();
+    this._backoffs._breathRefuge = null;
+    this._backoffs._dropBackoffs.clear();
+    this._backoffs._maintenanceBackoffs.clear();
+    this._backoffs._activeVitalHazard = null;
+    this._backoffs._lastVitalProposal = null;
     this._activeEat = null;
     this.combatEpisodeStore.reset(opts.now);
     this._combatOwner = null;
@@ -250,38 +360,38 @@ export class AutonomyStack {
     this._lastLifecycleSeq = this.stopLatch._lifecycleSeq ?? 0;
     if (lifecycleEvent === 'death' || lifecycleEvent === 'respawn') {
       const respawnPt = opts?.respawnPos ?? opts?.pos ?? null;
-      const baseValid = this._isAnchorValid(ANCHOR_KINDS.BASE, { epoch }) ? this._anchors.base : null;
-      const anchorPt = isValidPoint(respawnPt)
+      const baseValid = this._isAnchorValid(ANCHOR_KINDS.BASE, { epoch }) ? this._anchorManager._anchors.base : null;
+      const anchorPt: RecoveryAnchor | null = isValidPoint(respawnPt)
         ? { kind: 'respawn', pos: copyPoint(respawnPt), radius: opts?.radius ?? DEFAULT_LEASH_RADII.work, epoch }
         : baseValid
           ? { kind: 'base', pos: copyPoint(baseValid.pos), radius: baseValid.radius, epoch }
           : null;
       this._readinessState = 'recovering';
       this._recoveryReason = lifecycleEvent;
-      this._recoveryEnteredAt = Number.isFinite(opts?.now) ? opts.now : Date.now();
+      this._recoveryEnteredAt = typeof opts?.now === 'number' && Number.isFinite(opts.now) ? opts.now : Date.now();
       this._recoveryAnchor = anchorPt;
     }
   }
 
-  notifyNewCommand() {
+  notifyNewCommand(): void {
     this._clearWorkState();
   }
 
-  clearReturnIntent() {
+  clearReturnIntent(): void {
     this._clearWorkState({ clearAnchor: false, clearBlocked: false });
   }
 
-  _syncExternalSignals(obs: any) {
+  _syncExternalSignals(obs: AutonomyObservationInput | null | undefined): void {
     const lifecycleSeq = this.stopLatch._lifecycleSeq ?? 0;
     const commandSeq = this.stopLatch._commandSeq ?? 0;
     if (lifecycleSeq !== this._lastLifecycleSeq) {
       this._lastLifecycleSeq = lifecycleSeq;
       this._clearWorkState();
-      this._maintenanceBackoffs.clear();
+      this._backoffs._maintenanceBackoffs.clear();
     }
     if (commandSeq !== this._lastCommandSeq || obs?.newCommand === true || obs?.explicitTaskResume === true) {
       this._lastCommandSeq = commandSeq;
-      this._maintenanceBackoffs.clear();
+      this._backoffs._maintenanceBackoffs.clear();
       this.notifyNewCommand();
       if (this._readinessState === 'recovering') {
         this._readinessState = 'available';
@@ -307,7 +417,7 @@ export class AutonomyStack {
     }
 
     const hp = obs?.hp ?? obs?.health ?? obs?.threatSample?.hp ?? obs?.threatSample?.health;
-    const isDead = obs?.dead === true || (Number.isFinite(hp) && hp <= 0);
+    const isDead = obs?.dead === true || (typeof hp === 'number' && Number.isFinite(hp) && hp <= 0);
     if (isDead) {
       this._readinessState = 'recovering';
       this._recoveryReason = 'death';
@@ -321,34 +431,34 @@ export class AutonomyStack {
   /**
    * Sets a fixed `'work'` or `'base'` anchor for leash containment and post-threat return.
    */
-  setAnchor(kind: any, anchor: any) {
+  setAnchor(kind: AnchorKind | string, anchor: AnchorInput | null | undefined): AnchorEntry | null {
     return this._anchorManager.setAnchor(kind, anchor);
   }
 
-  getAnchor(kind: any) {
+  getAnchor(kind: AnchorKind | string): AnchorEntry | null {
     return this._anchorManager.getAnchor(kind);
   }
 
-  clearAnchor(kind: any) {
+  clearAnchor(kind: AnchorKind | string): boolean {
     return this._anchorManager.clearAnchor(kind);
   }
 
-  _isAnchorValid(kind: any, opts?: any) {
+  _isAnchorValid(kind: AnchorKind, opts?: LeashScope): boolean {
     return this._anchorManager.isAnchorValid(kind, opts);
   }
 
   /**
    * Resolves the currently active leash (`work` takes precedence over `base` when valid).
    */
-  resolveActiveLeash(opts?: any) {
+  resolveActiveLeash(opts?: LeashScope): LeashEntry | null {
     return this._anchorManager.resolveActiveLeash(opts);
   }
 
-  isWithinLeash(pos: any, leash: any, extraMargin = 0) {
+  isWithinLeash(pos: unknown, leash: LeashLike | null | undefined, extraMargin = 0): boolean {
     return isWithinLeash(pos, leash, extraMargin);
   }
 
-  _armReturnIntent(leash: any, opts: any) {
+  _armReturnIntent(leash: LeashEntry | null | undefined, opts: ArmReturnIntentOptions): void {
     this._anchorManager.armReturnIntent(leash, opts);
   }
 
@@ -356,23 +466,30 @@ export class AutonomyStack {
    * Evaluates whether a low-priority safe return (`IDLE_AUTONOMY` / `mc.move` with zero edits)
    * should be proposed after threats subside and a stability window elapses.
    */
-  evaluatePostThreatReturn(obs: Record<string, any> = {}) {
+  evaluatePostThreatReturn(obs: AutonomyObservation = {}): PostThreatReturnProposal | null {
     return this._anchorManager.evaluatePostThreatReturn(obs);
   }
 
-  _vitalBackoffKey(hazard: any, regionKey: any, exitKey: any) {
+  _vitalBackoffKey(
+    hazard: string | null | undefined,
+    regionKey: string | null | undefined,
+    exitKey: string | null | undefined,
+  ): string {
     return this._backoffs.vitalBackoffKey(hazard, regionKey, exitKey);
   }
 
-  _isVitalExitBackedOff(opts: any) {
+  _isVitalExitBackedOff(opts: VitalExitBackoffQuery): boolean {
     return this._backoffs.isVitalExitBackedOff(opts);
   }
 
-  _clearOtherVitalHazardBackoffs(currentHazard: any) {
+  _clearOtherVitalHazardBackoffs(currentHazard: string | null | undefined): void {
     this._backoffs.clearOtherVitalHazardBackoffs(currentHazard);
   }
 
-  _resolveVitalExitInternal(intent: any, opts: any) {
+  _resolveVitalExitInternal(
+    intent: AutonomyCandidate | null | undefined,
+    opts?: ResolveVitalExitOptions,
+  ): ResolveVitalExitResult {
     return this._backoffs.resolveVitalExitInternal(intent, opts);
   }
 
@@ -380,27 +497,30 @@ export class AutonomyStack {
    * Resolves a VITAL_ESCAPE intent against active exit backoffs, clearing stale backoffs
    * from other hazards and substituting a non-backed-off alternate exit when available.
    */
-  resolveVitalExit(intent: any, opts: Record<string, any> = {}) {
+  resolveVitalExit(
+    intent: AutonomyCandidate | null | undefined,
+    opts: ResolveVitalExitOptions = {},
+  ): AutonomyCandidate | null {
     return this._resolveVitalExitInternal(intent, opts).intent;
   }
 
-  isDropBackedOff(opts: any) {
+  isDropBackedOff(opts?: DropBackoffOptions): boolean {
     return this._backoffs.isDropBackedOff(opts);
   }
 
-  clearDropBackoff(dropId: any) {
+  clearDropBackoff(dropId: number | string | null | undefined): void {
     this._backoffs.clearDropBackoff(dropId);
   }
 
-  _recordDropBackoff(opts: any) {
+  _recordDropBackoff(opts?: DropBackoffOptions): DropBackoffEntry | null {
     return this._backoffs.recordDropBackoff(opts);
   }
 
-  isMaintenanceBackedOff(opts: any) {
+  isMaintenanceBackedOff(opts?: MaintenanceBackoffQuery): boolean {
     return this._backoffs.isMaintenanceBackedOff(opts);
   }
 
-  clearMaintenanceBackoffs() {
+  clearMaintenanceBackoffs(): void {
     this._backoffs.clearMaintenanceBackoffs();
   }
 
@@ -409,7 +529,7 @@ export class AutonomyStack {
     holdMs = 2100,
     epoch = this.epoch,
     stopGeneration = this.stopLatch.stopGeneration,
-  }: Record<string, any> = {}) {
+  }: BeginActiveEatOptions = {}): void {
     const eatHoldMs = Number.isFinite(holdMs) && holdMs > 0 ? holdMs : 2100;
     this._activeEat = {
       startedAt,
@@ -419,7 +539,7 @@ export class AutonomyStack {
     };
   }
 
-  clearActiveEat() {
+  clearActiveEat(): void {
     this._activeEat = null;
   }
 
@@ -459,22 +579,22 @@ export class AutonomyStack {
     dropSpawnKey, dropApproach, dropCapacity, dimension,
     preempted = false,
     knockbackWaitMs = null,
-  }: Record<string, any> = {}) {
+  }: ReflexOutcomeInput = {}): Record<string, unknown> {
     const effSectionRev = localSectionRev ?? sectionRev;
-    const effNow = Number.isFinite(now) ? now : (Number.isFinite(at) ? at : Date.now());
+    const effNow = Number.isFinite(now) ? now : (typeof at === 'number' && Number.isFinite(at) ? at : Date.now());
     const effAction = action ?? id ?? null;
     const effThrew = Boolean(threw || error || err);
     const effStatus = status ?? result?.status ?? (effThrew ? 'error' : null);
     const effReason = reason ?? result?.reason ?? error?.message ?? err?.message ?? null;
-    const lastVital = this._lastVitalProposal && this._lastVitalProposal.epoch === epoch ? this._lastVitalProposal : null;
+    const lastVital = this._backoffs._lastVitalProposal && this._backoffs._lastVitalProposal.epoch === epoch ? this._backoffs._lastVitalProposal : null;
     const effHazard = hazard ?? result?.hazard ?? (tier === AUTONOMY_TIERS.VITAL_ESCAPE ? lastVital?.hazard : null) ?? null;
 
     if (epoch !== this.epoch) {
       return { recorded: false, reason: 'epoch_stale' };
     }
-    if (stopGeneration !== this.stopLatch.stopGeneration) return { recorded:false, reason:'stale_scope' };
+    if (stopGeneration !== this.stopLatch.stopGeneration) return { recorded: false, reason: 'stale_scope' };
 
-    if (Number.isFinite(knockbackWaitMs) && knockbackWaitMs >= 0) {
+    if (typeof knockbackWaitMs === 'number' && Number.isFinite(knockbackWaitMs) && knockbackWaitMs >= 0) {
       this._lastKnockbackWaitHint = { knockbackWaitMs, at: effNow, epoch };
     }
 
@@ -488,7 +608,7 @@ export class AutonomyStack {
         reason: 'preempted',
         action: effAction,
         tier: tier ?? null,
-        ...(Number.isFinite(knockbackWaitMs) && knockbackWaitMs >= 0 ? { knockbackWaitMs } : {}),
+        ...(typeof knockbackWaitMs === 'number' && Number.isFinite(knockbackWaitMs) && knockbackWaitMs >= 0 ? { knockbackWaitMs } : {}),
       };
     }
 
@@ -497,7 +617,7 @@ export class AutonomyStack {
       const maintKey = ruleId ?? 'reflex_eat';
       const candItem = item ?? args?.held ?? args?.item ?? null;
       const candSlot = slot ?? null;
-      const candFood = Number.isFinite(foodLevel) ? foodLevel : null;
+      const candFood = typeof foodLevel === 'number' && Number.isFinite(foodLevel) ? foodLevel : null;
       const isSuccess = !effThrew && (effStatus === 'ok' || effStatus === 'confirmed');
       const isFailure = effThrew || (
         effStatus === 'blocked' ||
@@ -508,11 +628,11 @@ export class AutonomyStack {
         effStatus === 'timeout'
       );
       if (isSuccess) {
-        this._maintenanceBackoffs.delete(maintKey);
+        this._backoffs._maintenanceBackoffs.delete(maintKey);
         return { recorded: true, kind: 'body_maintenance', cleared: true, ruleId: maintKey };
       }
       if (isFailure) {
-        const prev = this._maintenanceBackoffs.get(maintKey);
+        const prev = this._backoffs._maintenanceBackoffs.get(maintKey);
         const sameSig = Boolean(
           prev &&
           prev.epoch === epoch &&
@@ -520,9 +640,9 @@ export class AutonomyStack {
           prev.slot === candSlot &&
           prev.foodLevel === candFood
         );
-        const failures = sameSig ? prev.failures + 1 : 1;
-        const backoffMs = MAINTENANCE_BACKOFF_MS[Math.min(failures - 1, MAINTENANCE_BACKOFF_MS.length - 1)];
-        const entry = {
+        const failures = sameSig && prev ? prev.failures + 1 : 1;
+        const backoffMs = MAINTENANCE_BACKOFF_MS[Math.min(failures - 1, MAINTENANCE_BACKOFF_MS.length - 1)] ?? MAINTENANCE_BACKOFF_MS[0];
+        const entry: MaintenanceBackoffEntry = {
           ruleId: maintKey,
           epoch,
           stopGeneration,
@@ -560,39 +680,47 @@ export class AutonomyStack {
 
     if (tier === AUTONOMY_TIERS.VITAL_ESCAPE || (effHazard && FATAL_HAZARDS.has(effHazard))) {
       if (!this.stopLatch.halted) {
-        if (effHazard !== 'drowning') this._lastThreatAt = effNow;
-        else if (Number.isFinite(effNow)) this._lastDrowningVitalAt = effNow;
+        if (effHazard !== 'drowning') this._anchorManager._lastThreatAt = effNow;
+        else if (Number.isFinite(effNow)) this._anchorManager._lastDrowningVitalAt = effNow;
       }
       const effRegionKey = regionKey ?? waterRegionKey ?? (pos ? toRegionKey(pos) : null) ?? lastVital?.regionKey ?? 'unknown';
-      const effExitKey = resolveExitKeyValue(exitKey, args?.to ?? args) !== 'none'
-        ? resolveExitKeyValue(exitKey, args?.to ?? args)
+      const resolvedExit = resolveExitKeyValue(exitKey, args?.to ?? args);
+      const effExitKey = resolvedExit !== 'none'
+        ? resolvedExit
         : (lastVital?.exitKey ?? 'none');
       const effStateSig = stateSig ?? (effSectionRev !== undefined ? `rev:${effSectionRev}` : null) ?? lastVital?.stateSig ?? 'rev:0';
       const key = this._vitalBackoffKey(effHazard, effRegionKey, effExitKey);
 
-      if (effHazard==='drowning' && !effThrew && (result?.vitalOutcome==='no_op' ||
-          result?.vitalOutcome==='progress' || result?.postBreakVerification?.breathRecovered===false)) {
-        if (result.breathable || result.vitalOutcome==='no_op') {
-          this._breathRefuge={ epoch, regionKey:effRegionKey, until:effNow+BREATH_REFUGE_COOLDOWN_MS };
+      if (effHazard === 'drowning' && !effThrew && (result?.vitalOutcome === 'no_op' ||
+          result?.vitalOutcome === 'progress' || result?.postBreakVerification?.breathRecovered === false)) {
+        if (result.breathable || result.vitalOutcome === 'no_op') {
+          this._backoffs._breathRefuge = { epoch, regionKey: effRegionKey, until: effNow + BREATH_REFUGE_COOLDOWN_MS };
         }
-        if (result.vitalOutcome==='no_op' || result.vitalOutcome==='progress') {
-          return { recorded:true, kind:'vital_escape', progress:result.vitalOutcome==='progress', hazard:effHazard,
-            regionKey:effRegionKey, exitKey:effExitKey, stateSig:effStateSig };
+        if (result.vitalOutcome === 'no_op' || result.vitalOutcome === 'progress') {
+          return {
+            recorded: true,
+            kind: 'vital_escape',
+            progress: result.vitalOutcome === 'progress',
+            hazard: effHazard,
+            regionKey: effRegionKey,
+            exitKey: effExitKey,
+            stateSig: effStateSig,
+          };
         }
       }
 
-      const failedBreach=result?.postBreakVerification?.breathRecovered===false;
+      const failedBreach = result?.postBreakVerification?.breathRecovered === false;
       if (succeeded && !failedBreach && effReason !== 'hazard_switched' && !result?.switchedHazard) {
-        this._vitalExitBackoffs.delete(key);
+        this._backoffs._vitalExitBackoffs.delete(key);
         return { recorded: true, kind: 'vital_escape', cleared: true, hazard: effHazard, regionKey: effRegionKey, exitKey: effExitKey, stateSig: effStateSig };
       }
 
       if (failed || failedBreach) {
-        const prev = this._vitalExitBackoffs.get(key);
+        const prev = this._backoffs._vitalExitBackoffs.get(key);
         const sameSig = Boolean(prev && prev.epoch === epoch && prev.stateSig === effStateSig);
-        const failures = sameSig ? prev.failures + 1 : 1;
+        const failures = sameSig && prev ? prev.failures + 1 : 1;
         const backoffMs = Math.min(VITAL_BACKOFF_MAX_MS, VITAL_BACKOFF_BASE_MS * (2 ** (failures - 1)));
-        const entry = {
+        const entry: VitalExitBackoffEntry = {
           hazard: effHazard,
           regionKey: effRegionKey,
           exitKey: effExitKey,
@@ -612,7 +740,7 @@ export class AutonomyStack {
     }
 
     if (effAction === 'mc.move' && (args?.awayFrom || args?.from || ruleId === 'threat_assessment_retreat' || tier === AUTONOMY_TIERS.THREAT_RESPONSE)) {
-      if (!this.stopLatch.halted) this._lastThreatAt = effNow;
+      if (!this.stopLatch.halted) this._anchorManager._lastThreatAt = effNow;
       const retreatEntry = this.recordRetreatOutcome({
         route: args?.route ?? 'safe',
         reached: succeeded && !effThrew,
@@ -647,15 +775,15 @@ export class AutonomyStack {
       return { recorded: false, reason: 'indeterminate_outcome' };
     }
 
-    if (effAction === 'mc.move' && (tier === AUTONOMY_TIERS.IDLE_AUTONOMY || ruleId === 'post_threat_return' || this._returnIntent?.inProgress)) {
-      const activeKind = this._returnIntent?.anchorKind ?? this.resolveActiveLeash({ epoch, stopGeneration })?.kind ?? null;
+    if (effAction === 'mc.move' && (tier === AUTONOMY_TIERS.IDLE_AUTONOMY || ruleId === 'post_threat_return' || this._anchorManager._returnIntent?.inProgress)) {
+      const activeKind = this._anchorManager._returnIntent?.anchorKind ?? this.resolveActiveLeash({ epoch, stopGeneration })?.kind ?? null;
       if (succeeded) {
         this._clearWorkState({ clearAnchor: false });
         return { recorded: true, kind: 'post_threat_return', completed: true };
       }
       if (failed) {
         this._clearWorkState({ clearAnchor: false, clearBlocked: false });
-        this._blockedReturn = {
+        this._anchorManager._blockedReturn = {
           anchorKind: activeKind,
           cellKey: toCellKey(pos),
           sectionRev: effSectionRev ?? 0,
@@ -667,40 +795,51 @@ export class AutonomyStack {
     }
 
     if (tier === AUTONOMY_TIERS.COMBAT_DEFENSE || tier === AUTONOMY_TIERS.THREAT_RESPONSE) {
-      if (!this.stopLatch.halted) this._lastThreatAt = effNow;
+      if (!this.stopLatch.halted) this._anchorManager._lastThreatAt = effNow;
     }
 
     return { recorded: false, reason: 'unhandled_outcome' };
   }
 
-  recordRetreatOutcome(opts: any) {
+  recordRetreatOutcome(opts?: RetreatOutcomeOptions): RetreatBlockEntry | null {
     return this._backoffs.recordRetreatOutcome(opts);
   }
 
-  isRetreatSuppressed(pos: any, sectionRev = 0, epoch = this.epoch, now = Date.now(), localSectionRev = null) {
+  isRetreatSuppressed(
+    pos: unknown,
+    sectionRev: number | SectionRevInput | null = 0,
+    epoch: number | null = this.epoch,
+    now = Date.now(),
+    localSectionRev: number | null = null,
+  ): boolean {
     return this._backoffs.isRetreatSuppressed(pos, sectionRev, epoch, now, localSectionRev);
   }
 
-  _resolveRetreatRoute(pos: any, sectionRev: any, epoch: any, now: any) {
+  _resolveRetreatRoute(
+    pos: unknown,
+    sectionRev: number,
+    epoch: number | null,
+    now: number,
+  ): { suppressed: boolean; route: 'safe' | 'wilderness' | null } {
     return this._backoffs.resolveRetreatRoute(pos, sectionRev, epoch, now);
   }
 
-  ensureSlotRules() {
+  ensureSlotRules(): this {
     for (const tier of Object.values(AUTONOMY_TIERS)) {
       const id = `slot_${tier}`;
       if (this._rules.some((r) => r.id === id)) continue;
       this.registerRule({
         id,
         tier,
-        evaluate: (obs: any) => obs instanceof Map
-          ? obs.get(tier) ?? (tier === AUTONOMY_TIERS.IDLE_AUTONOMY ? (obs as any).idleChoices : null)
+        evaluate: (obs: AutonomyObservationInput) => isObsMap(obs)
+          ? obs.get(tier) ?? (tier === AUTONOMY_TIERS.IDLE_AUTONOMY ? obs.idleChoices : null)
           : null,
       });
     }
     return this;
   }
 
-  registerRule({ id, tier, evaluate }: Record<string, any> = {}) {
+  registerRule({ id, tier, evaluate }: AutonomyRuleInput = {}): AutonomyRuleEntry {
     if (typeof id !== 'string' || id.trim().length === 0) {
       throw new ContractError(E.BAD_ARGUMENT, 'Autonomy rule requires a non-empty string id.');
     }
@@ -712,8 +851,8 @@ export class AutonomyStack {
     }
 
     const existingIdx = this._rules.findIndex((r) => r.id === id);
-    const seq = existingIdx >= 0 ? this._rules[existingIdx].seq : ++this._seq;
-    const entry = { id, tier, evaluate, seq };
+    const seq = existingIdx >= 0 ? this._rules[existingIdx]!.seq : ++this._seq;
+    const entry: AutonomyRuleEntry = { id, tier, evaluate, seq };
     if (existingIdx >= 0) this._rules[existingIdx] = entry;
     else this._rules.push(entry);
 
@@ -721,10 +860,10 @@ export class AutonomyStack {
     return entry;
   }
 
-  _collectEvaluateCandidates(ctx: any) {
+  _collectEvaluateCandidates(ctx: EvaluateContext): void {
     const { obs, threatSample, now, dimension, epoch, stopGeneration, effForegroundActive, isCognitiveActive, candidates, rejected } = ctx;
-    const consider = (raw: any, rule: any) => {
-      if (!raw || typeof raw !== 'object') return false;
+    const consider = (raw: unknown, rule: AutonomyRuleEntry): boolean => {
+      if (!isCandidateObject(raw)) return false;
       const tier = raw.tier ?? rule.tier;
       if (typeof tier !== 'number' || !Number.isFinite(tier)) {
         rejected.push({ ruleId: rule.id, reason: 'invalid_tier' });
@@ -734,6 +873,7 @@ export class AutonomyStack {
       if (this.stopLatch.halted) {
         const isVitalEscape =
           tier === AUTONOMY_TIERS.VITAL_ESCAPE &&
+          typeof raw.hazard === 'string' &&
           FATAL_HAZARDS.has(raw.hazard) &&
           raw.safeOnly === true;
         const isAllowedCognitive =
@@ -784,25 +924,25 @@ export class AutonomyStack {
     };
     for (const rule of this._rules) {
       const raw = rule.evaluate(obs);
-      if (raw && raw === obs?.idleChoices) {
-        for (const choice of raw) if (consider(choice, rule)) break;
+      if (raw && raw === obs?.idleChoices && obs.idleChoices) {
+        for (const choice of obs.idleChoices) if (consider(choice, rule)) break;
       } else {
         consider(raw, rule);
       }
     }
   }
 
-  _evaluateVitalStage(ctx: any) {
+  _evaluateVitalStage(ctx: EvaluateContext): void {
     const { obs, threatSample, obsPos, sectionRev, epoch, now, cache, candidates, rejected } = ctx;
     if (
       obs?.vital?.hazard === 'drowning' ||
-      candidates.some((c: any) => c.tier === AUTONOMY_TIERS.VITAL_ESCAPE && c.hazard === 'drowning')
+      candidates.some((c) => c.tier === AUTONOMY_TIERS.VITAL_ESCAPE && c.hazard === 'drowning')
     ) {
-      if (Number.isFinite(now)) this._lastDrowningVitalAt = now;
+      if (Number.isFinite(now)) this._anchorManager._lastDrowningVitalAt = now;
     }
 
     for (let i = candidates.length - 1; i >= 0; i--) {
-      const cand = candidates[i];
+      const cand = candidates[i]!;
       if (cand.tier !== AUTONOMY_TIERS.VITAL_ESCAPE) continue;
       const resolved = this._resolveVitalExitInternal(cand, { obs, pos: obsPos, sectionRev, epoch, now });
       if (!resolved.accepted) {
@@ -825,7 +965,7 @@ export class AutonomyStack {
           continue;
         }
       }
-      candidates[i] = resolved.accepted ? resolved.intent : cand;
+      candidates[i] = resolved.accepted && resolved.intent ? resolved.intent : cand;
     }
 
     if (obs?.unreachableTarget) {
@@ -852,56 +992,73 @@ export class AutonomyStack {
     }
   }
 
-  _evaluateCombatStage(ctx: any) {
+  _evaluateCombatStage(ctx: EvaluateContext): void {
     const {
-      obs, threatSample, obsPos, sectionRev, epoch, stopGeneration, now, sampleAt,
-      cache, activeLeash, leashScope, candidates, rejected,
+      obs, threatSample, obsPos, sectionRev, epoch, stopGeneration, now,
+      cache, activeLeash, candidates, rejected,
     } = ctx;
     const combatOwner = this._combatOwner;
-    const ownedDecision = !this.stopLatch.halted && combatOwner?.epoch === epoch &&
-      combatOwner.generation === stopGeneration ? combatOwner.preview() : null;
-    let assessment: any = null;
-    let decision = ownedDecision ?? decisionForObservation(threatSample);
-    let combatKit;
-    const combatContext = threatSample?.combatContext ?? obs?.combatContext;
+    const ownedDecision = (!this.stopLatch.halted && combatOwner && combatOwner.epoch === epoch &&
+      combatOwner.generation === stopGeneration ? combatOwner.preview() : null) as CombatDecision | null;
+    let assessment: ReflexThreatAssessment | null = null;
+    let decision: CombatDecision | null = ownedDecision ?? (decisionForObservation(threatSample) as CombatDecision | null);
+    let combatKit: CombatKit | undefined;
+    const combatContext = threatSample?.combatContext ?? obs?.combatContext ?? undefined;
     if (decision || threatSample || obs?.combatEscalation) {
-      const observedEpisode = episodeForDecision(decision);
+      const observedEpisode = episodeForDecision(decision) as CombatEpisodeStore | null;
       if (observedEpisode && observedEpisode !== this.combatEpisodeStore) {
         this.combatEpisodeStore = observedEpisode;
         bindEpisodeCache(observedEpisode, this.unreachableCache);
       }
-      const combatCand = candidates.find((c: any) => c.tier === AUTONOMY_TIERS.COMBAT_DEFENSE);
-      const sample = threatSample ?? obs;
-      combatKit = decision?.kit ?? combatContext?.kit;
+      const combatCand = candidates.find((c) => c.tier === AUTONOMY_TIERS.COMBAT_DEFENSE);
+      const sample: ThreatSampleLike | AutonomyObservationInput = threatSample ?? obs;
+      combatKit = decision?.kit ?? (combatContext?.kit as CombatKit | null | undefined) ?? undefined;
       if (!combatKit) {
         combatKit = buildFullCombatKit({
-          items: combatContext?.items,
-          equipment: { hand: sample.weapon?.name, ...sample.equipment },
+          items: combatContext?.items as readonly (CombatItemLike | null | undefined)[] | undefined,
+          equipment: { hand: sample.weapon?.name, ...(sample.equipment ?? {}) },
           shieldEquipped: sample.shield?.equipped, shieldRaised: sample.shield?.raised,
-        });
-        if (!sample.equipment && sample.armor > 0) {
+        }) as CombatKit;
+        if (!sample.equipment && typeof sample.armor === 'number' && sample.armor > 0) {
           Object.assign(combatKit, { equipped: true, armorPoints: sample.armor, toughness: sample.toughness ?? 0 });
         }
       }
       decision ??= evaluateDefenseIntent({
-        ...sample, ...combatContext, kit: combatKit, threatSample,
-        pos: obsPos, now, epoch, localSectionRev: sectionRev, episodeStore: this.combatEpisodeStore, unreachableCache: cache,
-        inside: (p: any) => this.isWithinLeash(p, activeLeash), recovering: this.combatRecovering(epoch, stopGeneration),
-        approachBlocked: obs?.approachBlocked, primaryUnreachable: obs?.primaryUnreachable,
+        ...(sample instanceof Map ? {} : sample),
+        ...combatContext,
+        kit: combatKit,
+        threatSample,
+        pos: isValidPoint(obsPos) ? obsPos : null,
+        now,
+        epoch,
+        localSectionRev: sectionRev,
+        episodeStore: this.combatEpisodeStore,
+        unreachableCache: cache instanceof UnreachableTargetCache ? cache : this.unreachableCache,
+        inside: (p: Vec3Like) => this.isWithinLeash(p, activeLeash),
+        recovering: this.combatRecovering(epoch, stopGeneration),
+        approachBlocked: obs?.approachBlocked,
+        primaryUnreachable: obs?.primaryUnreachable,
         unreachableTargetKeys: obs?.unreachableTargetKeys,
-      }).decision;
+      }).decision as CombatDecision;
       const { snapshot } = decision;
+      const matchedTarget = this._findMatchingThreat(snapshot.contacts.map((c: CombatContact) => c.entity), combatCand);
       assessment = assessReflexThreat({
-        snapshot, impacts: decision.impacts, target: this._findMatchingThreat(snapshot.contacts.map((c: any) => c.entity), combatCand),
-        epoch, localSectionRev: sectionRev, unreachableCache: cache, unreachableTargetKeys: obs?.unreachableTargetKeys,
-        approachBlocked: obs?.approachBlocked, primaryUnreachable: obs?.primaryUnreachable,
+        snapshot,
+        impacts: decision.impacts,
+        target: matchedTarget,
+        epoch,
+        localSectionRev: sectionRev,
+        unreachableCache: cache,
+        unreachableTargetKeys: obs?.unreachableTargetKeys,
+        approachBlocked: obs?.approachBlocked,
+        primaryUnreachable: obs?.primaryUnreachable,
         survivalMargin: decision.survivalMargin,
         escapeAvailable: decision.cornered == null ? null : !decision.cornered,
       });
-      const escape = isEscapeDisposition(decision.disposition) && decision.sawDanger;
+      const escape = Boolean(isEscapeDisposition(decision.disposition) && decision.sawDanger);
 
       for (let i = candidates.length - 1; i >= 0; i--) {
-        const c = candidates[i];
+        const c = candidates[i]!;
         if (c.tier !== AUTONOMY_TIERS.THREAT_RESPONSE) continue;
         if (c.reason === 'ranged_need_shield' && (c.id ?? c.action) === 'mc.equip') {
           c.urgent = true;
@@ -911,15 +1068,15 @@ export class AutonomyStack {
           c.urgent = true;
           c.lifeSaving = true;
         } else if (escape && decision.defensiveEditAllowed && !decision.cornerCounter && !decision.controlled &&
-            (c.id ?? c.action) === 'mc.move' && c.args?.route === 'wilderness' && c.args.maxPlace > 0) {
-          c.args = { ...c.args, maxBreak: 0, maxPlace: Math.min(2, combatKit.scaffoldBlocks, Math.floor(c.args.maxPlace)) };
+            (c.id ?? c.action) === 'mc.move' && c.args?.route === 'wilderness' && typeof c.args.maxPlace === 'number' && c.args.maxPlace > 0) {
+          c.args = { ...c.args, maxBreak: 0, maxPlace: Math.min(2, combatKit.scaffoldBlocks ?? 0, Math.floor(c.args.maxPlace)) };
           c.lifeSaving = true;
         } else {
           candidates.splice(i, 1);
         }
       }
 
-      const emergency = decision.emergency;
+      const emergency = decision.emergency ?? null;
       const sovereignty = evaluateCombatSovereignty({
         ownedDecision,
         combatPrepActive: Boolean(obs?.combatPrepActive),
@@ -928,16 +1085,18 @@ export class AutonomyStack {
       });
       const needsResponse = sovereignty.allowTier20Preempt;
       if (!this.stopLatch.halted && snapshot.hp > 0 && needsResponse) {
-        const shieldImpact = emergency?.canBlock ? emergency : decision.shield && decision.impacts.find((i: any) => i.kind === 'creeper_fuse');
-        const to = emergency?.escape?.pos ?? (!emergency || !shieldImpact ? decision.retreatTo : null);
-        const holdingCover = shieldImpact && snapshot.shieldRaised && decision.controlled;
-        const awayFrom = escape && !decision.cornerCounter && !holdingCover ? decision.awayFrom : null;
+        const shieldImpact = emergency?.canBlock ? emergency : (decision.shield ? decision.impacts.find((i: CombatImpact) => i.kind === 'creeper_fuse') ?? null : null);
+        const to = emergency?.escape?.pos ?? (!emergency || !shieldImpact ? decision.retreatTo ?? null : null);
+        const holdingCover = Boolean(shieldImpact && snapshot.shieldRaised && decision.controlled);
+        const awayFrom = escape && !decision.cornerCounter && !holdingCover ? decision.awayFrom ?? null : null;
         const reason = emergency?.kind ?? decision.reason ?? decision.disposition;
-        const targetId = (emergency?.kind !== 'projectile' ? emergency?.source.entity.id : null) ?? decision.target?.entity.id;
+        const targetId = (emergency?.kind !== 'projectile' ? emergency?.source?.entity?.id : null) ?? decision.target?.entity?.id;
         const rangedImpact = shieldImpact?.kind === 'projectile';
-        const useShield = shieldImpact && !snapshot.shieldRaised &&
-          (rangedImpact || (!emergency?.escape && (!to || shieldImpact.kind === 'creeper_fuse' && decision.shield)));
-        const response = useShield ? {
+        const useShield = Boolean(
+          shieldImpact && !snapshot.shieldRaised &&
+          (rangedImpact || (!emergency?.escape && (!to || (shieldImpact.kind === 'creeper_fuse' && decision.shield))))
+        );
+        const response: Partial<AutonomyCandidate> | null = useShield && shieldImpact ? {
           id: 'mc.use', args: { via: 'held', hand: 'off', gesture: 'hold', ...shieldBlockInput(shieldImpact) },
         } : to ? {
           id: 'mc.move', args: { to, route: 'safe', range: 0.25, maxBreak: 0, maxPlace: 0,
@@ -955,11 +1114,11 @@ export class AutonomyStack {
       }
 
       for (let i = candidates.length - 1; i >= 0; i--) {
-        const c = candidates[i];
+        const c = candidates[i]!;
         if (c.tier === AUTONOMY_TIERS.COMBAT_DEFENSE) {
           if (decision.cornerCounter) {
             const id = c.targetId ?? c.args?.entityId;
-            if (id === decision.target?.entity.id) c.lifeSaving = true;
+            if (id === decision.target?.entity?.id) c.lifeSaving = true;
           } else if (assessment.shouldRetreat || decision.pressure?.outmatched || decision.reason === 'undergeared' ||
               decision.reason === 'tactic_stalled') {
             candidates.splice(i, 1);
@@ -968,14 +1127,22 @@ export class AutonomyStack {
           }
           const id = c.targetId ?? c.args?.entityId ?? c.args?.targetId;
           const name = c.target ?? c.args?.target;
-          const matching = snapshot.contacts.filter(({ entity }: any) => id != null ? entity.id === id : name == null || entity.name === name);
+          const matching = snapshot.contacts.filter(({ entity }: CombatContact) => id != null ? entity.id === id : name == null || entity.name === name);
           const hasRangedFallback = c.args?.mode === 'ranged' || (c.args?.mode === 'auto' &&
             (c.rangedCapable === true || (obs.hasRangedWeapon && obs.hasAmmo &&
-              (!matching.length || matching.some((t: any) => t.los)))));
-          const unreachable = (t: any) => assessment.unreachableTargetKeys.has(targetKeyOf(t)) ||
-            cache.isUnreachable({ target: t, defenderPos: obsPos, localSectionRev: sectionRev, epoch, now });
-          const cannotReach = matching.length ? matching.every((t: any) => unreachable(t.entity))
-            : (id != null || name != null) && unreachable({ id, name, pos: c.targetPos ?? c.args?.targetPos });
+              (!matching.length || matching.some((t: CombatContact) => t.los)))));
+          const unreachable = (t: CombatEntityLike): boolean => {
+            const key = targetKeyOf(t);
+            return (key != null && assessment!.unreachableTargetKeys.has(key)) ||
+              cache.isUnreachable({ target: t, defenderPos: obsPos, localSectionRev: sectionRev, epoch, now });
+          };
+          const fallbackPos = c.targetPos ?? c.args?.targetPos;
+          const cannotReach = matching.length ? matching.every((t: CombatContact) => unreachable(t.entity))
+            : (id != null || name != null) && unreachable({
+                ...(id != null ? { id } : {}),
+                ...(name != null ? { name } : {}),
+                pos: isValidPoint(fallbackPos) ? fallbackPos : null,
+              });
           if (!hasRangedFallback && cannotReach) {
             candidates.splice(i, 1);
             rejected.push({ ruleId: c.ruleId, tier: c.tier, reason: 'target_cached_unreachable' });
@@ -983,8 +1150,8 @@ export class AutonomyStack {
         } else if (c.tier === AUTONOMY_TIERS.BODY_MAINTENANCE && (c.id ?? c.action) === 'mc.use') {
           const foodItem = c.args?.item ?? c.args?.held ?? c.item;
           if (c.args?.held === 'shield' || c.args?.hand === 'off') continue;
-          const full = snapshot.food >= 20 && !ALWAYS_EDIBLE_FOODS.has(foodItem);
-          const soon = decision.impacts.some((impact: any) => impact.ms <= (c.args?.holdMs ?? 1800));
+          const full = snapshot.food >= 20 && !(typeof foodItem === 'string' && ALWAYS_EDIBLE_FOODS.has(foodItem));
+          const soon = decision.impacts.some((impact: CombatImpact) => impact.ms <= (c.args?.holdMs ?? 1800));
           if (full || soon) {
             candidates.splice(i, 1);
             rejected.push({ ruleId: c.ruleId, tier: c.tier, reason: full ? 'food_full' : 'threat_too_close' });
@@ -1002,14 +1169,14 @@ export class AutonomyStack {
     this._filterRetreatAndLeash(ctx);
   }
 
-  _evaluateRecoveryGuardrails(ctx: any) {
+  _evaluateRecoveryGuardrails(ctx: EvaluateContext): void {
     const { obs, threatSample, obsPos, sectionRev, epoch, now, assessment, decision, combatKit, candidates, rejected } = ctx;
     if (this._readinessState === 'recovering') {
       if (isValidPoint(obsPos) && (!this._recoveryAnchor || (this._recoveryAnchor.kind === 'base' && !this.isWithinLeash(obsPos, this._recoveryAnchor)))) {
         this._recoveryAnchor = {
           kind: 'respawn',
           pos: copyPoint(obsPos),
-          radius: this._anchors.base?.radius ?? DEFAULT_LEASH_RADII.work,
+          radius: this._anchorManager._anchors.base?.radius ?? DEFAULT_LEASH_RADII.work,
           epoch,
         };
       }
@@ -1028,14 +1195,21 @@ export class AutonomyStack {
         const snapThreats = threatSample?.threats ?? obs?.threats ?? [];
         const snapDmg = threatSample?.damageWindow ?? obs?.damageWindow ?? null;
         const snapTotalLoss = snapDmg?.totalLoss ?? 0;
-        const snapVital = Boolean(obs?.vital || candidates.some((c: any) => c.tier === AUTONOMY_TIERS.VITAL_ESCAPE));
+        const snapVital = Boolean(obs?.vital || candidates.some((c) => c.tier === AUTONOMY_TIERS.VITAL_ESCAPE));
         const hasPendingEquip = candidates.some(
-          (c: any) => c.tier === AUTONOMY_TIERS.BODY_MAINTENANCE && (c.id === 'mc.equip' || c.action === 'mc.equip')
+          (c) => c.tier === AUTONOMY_TIERS.BODY_MAINTENANCE && (c.id === 'mc.equip' || c.action === 'mc.equip')
         );
-        const snapAssessment = assessment ?? assessReflexThreat({ ...obs, now, epoch, localSectionRev: sectionRev });
+        const snapAssessment: ReflexThreatAssessment = assessment ?? assessReflexThreat({
+          ...(obs instanceof Map ? {} : obs),
+          pos: isValidPoint(obs?.pos) ? obs.pos : null,
+          threatSample: (obs?.threatSample ?? null) as CombatThreatSampleLike | null,
+          now,
+          epoch,
+          localSectionRev: sectionRev,
+        });
         const isGeared = snapArmor > 0 || snapShieldEquipped;
         const hasWeapon = combatKit?.hasWeapon ?? false;
-        const activeLosThreats = snapThreats.filter((t: any) => t?.hasLineOfSight !== false && t?.los !== false && t?.geometry?.visible !== false);
+        const activeLosThreats = snapThreats.filter((t: ThreatEntityLike) => t?.hasLineOfSight !== false && t?.los !== false && t?.geometry?.visible !== false);
         const isUnderGeared = obs?.underGeared === true || (!isGeared && activeLosThreats.length > 0);
         const marginSurvivable =
           !snapAssessment.shouldRetreat &&
@@ -1043,8 +1217,8 @@ export class AutonomyStack {
           !snapAssessment.imminentCreeper &&
           (snapThreats.length === 0 || (isGeared && snapAssessment.survivalMarginMs > 1500) || (hasWeapon && snapAssessment.survivalMarginMs > 2500));
         const recoveryAgeMs =
-          Number.isFinite(now) && Number.isFinite(this._recoveryEnteredAt) && now >= this._recoveryEnteredAt!
-            ? now - this._recoveryEnteredAt!
+          Number.isFinite(now) && typeof this._recoveryEnteredAt === 'number' && Number.isFinite(this._recoveryEnteredAt) && now >= this._recoveryEnteredAt
+            ? now - this._recoveryEnteredAt
             : 0;
         const calmHealthy = snapThreats.length === 0 ? (snapHp >= 10 && snapFood >= 6) : (snapHp >= 16 && snapFood >= 12);
 
@@ -1065,11 +1239,11 @@ export class AutonomyStack {
     if (this._readinessState === 'recovering') {
       const threatsList = threatSample?.threats ?? obs?.threats ?? [];
       for (let i = candidates.length - 1; i >= 0; i--) {
-        const cand = candidates[i];
+        const cand = candidates[i]!;
         if (cand.tier === AUTONOMY_TIERS.COMBAT_DEFENSE) {
           if (cand.lifeSaving) continue;
           const cTargetId = cand.targetId ?? cand.args?.targetId ?? null;
-          const matchedThreat = cTargetId != null ? threatsList.find((t: any) => t.id === cTargetId) : null;
+          const matchedThreat = cTargetId != null ? threatsList.find((t: ThreatEntityLike) => t.id === cTargetId) : null;
           const targetPos = matchedThreat ? entityPos(matchedThreat) : (cand.targetPos ?? cand.args?.targetPos ?? null);
           const targetDist = targetPos && isValidPoint(obsPos) ? pointDistance(obsPos, targetPos) : Infinity;
           const isRangedRush = cand.reason === 'ranged_rush' || cand.args?.reason === 'ranged_rush';
@@ -1095,28 +1269,29 @@ export class AutonomyStack {
     }
   }
 
-  _filterRetreatAndLeash(ctx: any) {
+  _filterRetreatAndLeash(ctx: EvaluateContext): void {
     const { obs, threatSample, obsPos, sectionRev, epoch, sampleAt, activeLeash, leashScope, decision, candidates, rejected } = ctx;
     for (let i = candidates.length - 1; i >= 0; i--) {
-      const cand = candidates[i];
+      const cand = candidates[i]!;
       if (cand.tier !== AUTONOMY_TIERS.THREAT_RESPONSE || (cand.id ?? cand.action) !== 'mc.move') continue;
       if (cand.lifeSaving) continue;
       const retreatFrom = cand.args?.awayFrom ?? cand.args?.from ?? null;
-      const retreatDist = Number.isFinite(cand.args?.distance) ? cand.args.distance : null;
+      const retreatDist = typeof cand.args?.distance === 'number' && Number.isFinite(cand.args.distance) ? cand.args.distance : null;
       const origins = cand.rangedOrigins ?? cand.args?.rangedOrigins;
-      if (!origins?.length && isValidPoint(obsPos) && isValidPoint(retreatFrom) && Number.isFinite(retreatDist) &&
+      if (!origins?.length && isValidPoint(obsPos) && isValidPoint(retreatFrom) && retreatDist !== null &&
           pointDistance(obsPos, retreatFrom) >= retreatDist - 0.1) {
         candidates.splice(i, 1);
         rejected.push({ ruleId: cand.ruleId, tier: cand.tier, reason: 'retreat_already_satisfied' });
       }
     }
 
-    const baseLeash = this._isAnchorValid(ANCHOR_KINDS.BASE, leashScope)
-      ? { kind: ANCHOR_KINDS.BASE, ...this._anchors[ANCHOR_KINDS.BASE], pos: copyPoint(this._anchors[ANCHOR_KINDS.BASE].pos) }
+    const baseAnchor = this._anchorManager._anchors[ANCHOR_KINDS.BASE];
+    const baseLeash: LeashEntry | null = this._isAnchorValid(ANCHOR_KINDS.BASE, leashScope) && baseAnchor
+      ? { kind: ANCHOR_KINDS.BASE, ...baseAnchor, pos: copyPoint(baseAnchor.pos) }
       : null;
     if (activeLeash) {
       for (let i = candidates.length - 1; i >= 0; i--) {
-        const cand = candidates[i];
+        const cand = candidates[i]!;
         if (cand.lifeSaving) continue;
         if (cand.tier !== AUTONOMY_TIERS.COMBAT_DEFENSE && cand.tier !== AUTONOMY_TIERS.THREAT_RESPONSE) {
           continue;
@@ -1128,15 +1303,15 @@ export class AutonomyStack {
             ? baseLeash
             : activeLeash;
         if (!candLeash) continue;
-        const margin = Number.isFinite(cand.leashMargin)
+        const margin = typeof cand.leashMargin === 'number' && Number.isFinite(cand.leashMargin)
           ? cand.leashMargin
-          : (Number.isFinite(obs?.leashMargin) ? obs.leashMargin : 0);
+          : (typeof obs?.leashMargin === 'number' && Number.isFinite(obs.leashMargin) ? obs.leashMargin : 0);
         const pathRadius = obs?.projectedPathRadius ?? cand.projectedPathRadius;
-        const pathOutside = Number.isFinite(pathRadius) && pathRadius > candLeash.radius + margin;
+        const pathOutside = typeof pathRadius === 'number' && Number.isFinite(pathRadius) && pathRadius > candLeash.radius + margin;
         const selfOutside = isValidPoint(obsPos) ? !this.isWithinLeash(obsPos, candLeash, margin) : false;
 
         if (cand.tier === AUTONOMY_TIERS.COMBAT_DEFENSE) {
-          const threats = decision?.snapshot.contacts.map((c: any) => c.entity) ?? threatSample?.threats;
+          const threats = decision?.snapshot.contacts.map((c: CombatContact) => c.entity) ?? threatSample?.threats;
           const matchedThreat = this._findMatchingThreat(threats, cand, { leash: candLeash, margin });
           const targetPos = matchedThreat?.pos ?? matchedThreat?.position ?? cand.targetPos ?? cand.args?.targetPos ?? null;
           const targetOutside = isValidPoint(targetPos) ? !this.isWithinLeash(targetPos, candLeash, margin) : false;
@@ -1155,7 +1330,7 @@ export class AutonomyStack {
         }
 
         const retreatFrom = cand.args?.awayFrom ?? cand.args?.from ?? null;
-        const retreatDist = Number.isFinite(cand.args?.distance) ? cand.args.distance : 8;
+        const retreatDist = typeof cand.args?.distance === 'number' && Number.isFinite(cand.args.distance) ? cand.args.distance : 8;
         const destPos = extractDestPoint(cand.args) ?? (isValidPoint(cand.targetPos) ? cand.targetPos : null);
         let exceeds =
           Boolean(obs?.retreatPathExceedsLeash) ||
@@ -1197,7 +1372,7 @@ export class AutonomyStack {
     const retreatPos = threatSample?.pos ?? obs?.pos ?? null;
     const retreatNow = sampleAt ?? threatSample?.sampleAt ?? Date.now();
     for (let i = candidates.length - 1; i >= 0; i--) {
-      const cand = candidates[i];
+      const cand = candidates[i]!;
       if (cand.tier !== AUTONOMY_TIERS.THREAT_RESPONSE) continue;
       if ((cand.id ?? cand.action) !== 'mc.move' || cand.lifeSaving) continue;
       const resolved = this._resolveRetreatRoute(retreatPos, sectionRev, epoch, retreatNow);
@@ -1214,18 +1389,18 @@ export class AutonomyStack {
     }
   }
 
-  _evaluateIdleStage(ctx: any) {
+  _evaluateIdleStage(ctx: EvaluateContext): void {
     const {
       obs, threatSample, obsPos, now, epoch, stopGeneration, profile, dimension,
       sectionRev, ownerTier, effForegroundActive, isCognitiveActive, candidates,
     } = ctx;
-    const hasHigherReflexCandidate = candidates.some((c: any) => c.tier < AUTONOMY_TIERS.IDLE_AUTONOMY);
+    const hasHigherReflexCandidate = candidates.some((c) => (c.tier ?? Infinity) < AUTONOMY_TIERS.IDLE_AUTONOMY);
     if (
       this._readinessState !== 'recovering' &&
       !this.stopLatch.halted &&
       !effForegroundActive &&
       !hasHigherReflexCandidate &&
-      (!isCognitiveActive || this._returnIntent?.inProgress === true)
+      (!isCognitiveActive || this._anchorManager._returnIntent?.inProgress === true)
     ) {
       const returnProposal = this.evaluatePostThreatReturn({
         pos: obsPos,
@@ -1262,7 +1437,7 @@ export class AutonomyStack {
     }
   }
 
-  _arbitrateMaintenanceAndPreemption(ctx: any) {
+  _arbitrateMaintenanceAndPreemption(ctx: EvaluateContext): AutonomyEvaluateResult {
     const {
       obs, threatSample, now, sampleAt, epoch, stopGeneration, profile, dimension,
       ownerTier, effForegroundActive, isCognitiveActive, activeSlotNonPreemptible,
@@ -1283,8 +1458,9 @@ export class AutonomyStack {
       };
     }
 
-    candidates.sort((a: any, b: any) => a.tier - b.tier || Number(a.silent === true) - Number(b.silent === true));
-    const best = candidates[0];
+    candidates.sort((a, b) => (a.tier ?? Infinity) - (b.tier ?? Infinity) || Number(a.silent === true) - Number(b.silent === true));
+    const best = candidates[0]!;
+    const bestTier = best.tier ?? Infinity;
 
     if (ownerTier !== null && ownerTier !== undefined && activeSlotNonPreemptible) {
       return {
@@ -1297,10 +1473,10 @@ export class AutonomyStack {
       };
     }
 
-    if ((isCognitiveActive || (ownerTier == null && effForegroundActive)) && best.tier === AUTONOMY_TIERS.BODY_MAINTENANCE) {
+    if ((isCognitiveActive || (ownerTier == null && effForegroundActive)) && bestTier === AUTONOMY_TIERS.BODY_MAINTENANCE) {
       const vitalsFood = obs?.food ?? threatSample?.food;
       const vitalsHealth = obs?.health ?? obs?.hp ?? threatSample?.hp ?? threatSample?.health;
-      const hasVitals = Number.isFinite(vitalsFood) && Number.isFinite(vitalsHealth);
+      const hasVitals = typeof vitalsFood === 'number' && Number.isFinite(vitalsFood) && typeof vitalsHealth === 'number' && Number.isFinite(vitalsHealth);
       const healthyVitals = hasVitals && vitalsFood >= 12 && vitalsHealth > 12;
       const isNonUrgent = best.urgent === false || (best.urgent !== true && healthyVitals);
       if (isNonUrgent) {
@@ -1320,7 +1496,7 @@ export class AutonomyStack {
         ownerTier,
         isCognitiveActive,
         foregroundActive: effForegroundActive,
-        candidateTier: best.tier,
+        candidateTier: bestTier,
         foregroundEating: Boolean(obs?.foregroundEating),
       })
     ) {
@@ -1335,7 +1511,7 @@ export class AutonomyStack {
     }
 
     if (ownerTier !== null && ownerTier !== undefined) {
-      if (!(best.tier < ownerTier)) {
+      if (!(bestTier < ownerTier)) {
         return {
           accepted: false,
           proposal: null,
@@ -1347,17 +1523,22 @@ export class AutonomyStack {
       }
       if (
         ownerTier === AUTONOMY_TIERS.BODY_MAINTENANCE &&
-        best.tier > AUTONOMY_TIERS.VITAL_ESCAPE &&
-        best.tier < AUTONOMY_TIERS.BODY_MAINTENANCE &&
+        bestTier > AUTONOMY_TIERS.VITAL_ESCAPE &&
+        bestTier < AUTONOMY_TIERS.BODY_MAINTENANCE &&
         this._activeEat &&
         this._activeEat.epoch === epoch &&
         now <= this._activeEat.until
       ) {
         const eatDecision = evaluateCombatEatPreemption({
           activeEat: this._activeEat,
-          snapshot: decision?.snapshot ?? buildCombatSnapshot({ ...obs, now }),
+          snapshot: decision?.snapshot ?? buildCombatSnapshot({
+            ...(obs instanceof Map ? {} : obs),
+            pos: isValidPoint(obs?.pos) ? obs.pos : null,
+            threatSample: (obs?.threatSample ?? null) as CombatThreatSampleLike | null,
+            now,
+          }),
           impacts: decision?.impacts,
-          terrain: combatContext?.terrain,
+          terrain: (combatContext?.terrain ?? null) as CombatTerrainLike | null,
           hazard: obs?.vital?.hazard,
           now,
         });
@@ -1375,11 +1556,11 @@ export class AutonomyStack {
       }
     }
 
-    const proposal = {
+    const proposal: AutonomyProposal = {
       ...best,
       kind: 'autonomy_proposal',
-      ruleId: best.ruleId,
-      tier: best.tier,
+      ruleId: best.ruleId ?? 'unknown',
+      tier: bestTier,
       action: best.action ?? best.id ?? null,
       args: best.args ?? null,
       hazard: best.hazard ?? null,
@@ -1392,7 +1573,7 @@ export class AutonomyStack {
 
     if (proposal.tier === AUTONOMY_TIERS.VITAL_ESCAPE) {
       this._activeEat = null;
-      this._lastVitalProposal = {
+      this._backoffs._lastVitalProposal = {
         hazard: proposal.hazard,
         regionKey: proposal.regionKey ?? 'unknown',
         exitKey: proposal.exitKey ?? 'none',
@@ -1402,7 +1583,7 @@ export class AutonomyStack {
       };
     } else if (proposal.tier === AUTONOMY_TIERS.COGNITIVE_TASK) {
       this._activeEat = null;
-      this._maintenanceBackoffs.clear();
+      this._backoffs._maintenanceBackoffs.clear();
       this._clearWorkState({ clearAnchor: false, clearBlocked: false });
       if (this._readinessState === 'recovering') {
         this._readinessState = 'available';
@@ -1415,7 +1596,7 @@ export class AutonomyStack {
       proposal.tier === AUTONOMY_TIERS.THREAT_RESPONSE ||
       proposal.tier === AUTONOMY_TIERS.COMBAT_DEFENSE;
     if (isDisplacementReflex) {
-      this._lastThreatAt = now;
+      this._anchorManager._lastThreatAt = now;
       if (activeLeash && !this.stopLatch.halted) {
         this._armReturnIntent(activeLeash, { now, epoch, stopGeneration, profile, dimension });
       }
@@ -1441,7 +1622,7 @@ export class AutonomyStack {
     currentOwnerTier = null,
     activeSlotNonPreemptible = false,
     foregroundActive = false,
-  }: Record<string, any> = {}) {
+  }: AutonomyEvaluateOptions = {}): AutonomyEvaluateResult {
     if (epoch === undefined || epoch === null) {
       return { accepted: false, proposal: null, reason: 'missing_epoch' };
     }
@@ -1457,11 +1638,11 @@ export class AutonomyStack {
     if (sampleAt !== undefined && !Number.isFinite(sampleAt)) {
       return { accepted: false, proposal: null, reason: 'invalid_sample_timestamp' };
     }
-    if (Number.isFinite(sampleAt) && Number.isFinite(this.stopLatch.lastStopAt) && sampleAt < this.stopLatch.lastStopAt) {
+    if (typeof sampleAt === 'number' && Number.isFinite(sampleAt) && Number.isFinite(this.stopLatch.lastStopAt) && sampleAt < this.stopLatch.lastStopAt) {
       return { accepted: false, proposal: null, reason: 'pre_stop_sample' };
     }
     if (this.stopLatch.haltedAt !== null) {
-      if (!Number.isFinite(sampleAt)) {
+      if (typeof sampleAt !== 'number' || !Number.isFinite(sampleAt)) {
         return { accepted: false, proposal: null, reason: 'missing_sample_timestamp' };
       }
       if (sampleAt < this.stopLatch.haltedAt) {
@@ -1471,9 +1652,9 @@ export class AutonomyStack {
 
     this._syncExternalSignals(obs);
 
-    const threatSample =
+    const threatSample: ThreatSampleLike | null =
       obs?.threatSample ??
-      (obs && !(obs instanceof Map) && Array.isArray(obs.threats) && obs.damageWindow ? obs : null);
+      (isThreatSampleLike(obs) ? obs : null);
     const now = sampleAt ?? threatSample?.sampleAt ?? Date.now();
     const dimension = obs?.dimension ?? threatSample?.scope?.dimension ?? this._dimension;
     const ownerTier = activeSlotTier ?? currentOwnerTier ?? obs?.activeSlotTier ?? obs?.currentOwnerTier ?? null;
@@ -1489,10 +1670,10 @@ export class AutonomyStack {
       0;
     const obsPos = obs?.pos ?? threatSample?.pos ?? null;
     const profile = obs?.profile ?? obs?.worldProfile ?? threatSample?.scope?.profile ?? this._worldProfile;
-    const leashScope = { profile, dimension, epoch, stopGeneration };
+    const leashScope: LeashScope = { profile, dimension, epoch, stopGeneration };
     const activeLeash = this.resolveActiveLeash(leashScope);
 
-    const ctx: Record<string, any> = {
+    const ctx: EvaluateContext = {
       obs,
       sampleAt,
       epoch,

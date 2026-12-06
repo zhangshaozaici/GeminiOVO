@@ -26,7 +26,7 @@ import {
 import { DEFAULT_ADVISORY_MAX_BYTES, KnowledgeAdvisor } from '../../dist/daemon/knowledge-advisor.js';
 import { MAX_HABITS } from '../../dist/daemon/memory-store.js';
 import { StopLatch } from '../../dist/body/autonomy-stack.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { PLAYBOOK_MODULES, createHelpers } from '../../dist/runner/playbooks/index.js';
 
 async function withTempDir(t, prefix = 'gemini-ovo-mp-') {
