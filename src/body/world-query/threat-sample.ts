@@ -1,3 +1,5 @@
+import { getAreaEffectCloudRadius, getArrowPierceLevel } from '../../contracts/index.js';
+
 export const ARMOR_STATS: Readonly<Record<string, { armor: number; toughness: number; durability: number }>> = Object.freeze({
   leather_helmet: { armor: 1, toughness: 0, durability: 55 },
   leather_chestplate: { armor: 3, toughness: 0, durability: 80 },
@@ -38,7 +40,6 @@ export const RANGED_THREAT_NAMES = Object.freeze(new Set([
   'guardian',
   'elder_guardian',
   'shulker',
-  'bogged',
   'warden',
   'wither',
   'ender_dragon',
@@ -238,7 +239,7 @@ export function sampleHostileProjectiles(entities: any, botPos: any, { maxDist =
       if (botEntityId != null && shooterId === botEntityId) continue;
       if (dist > (isBlast ? 32 : 16)) continue;
     }
-    const rawPierce = Number(e.pierceLevel ?? e.metadata?.[10] ?? 0);
+    const rawPierce = getArrowPierceLevel(e);
     const shooter = shooterId != null ? byId.get(shooterId) : null;
     const shooterPierce = Number(shooter?.pierceLevel ?? 0);
     const isPiercing = (name === 'arrow' || name === 'spectral_arrow') &&
@@ -281,8 +282,7 @@ export function sampleHazardClouds(entities: any, botPos: any, { maxDist = 10 } 
     if (name !== 'area_effect_cloud') continue;
     const p = e.position ?? e.pos;
     if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) continue;
-    const radius = Number.isFinite(e.radius) ? e.radius
-      : (Array.isArray(e.metadata) && Number.isFinite(e.metadata[8]) ? Math.max(0.5, Number(e.metadata[8])) : 3.0);
+    const radius = getAreaEffectCloudRadius(e, 3.0);
     const horiz = Math.hypot(p.x - botPos.x, p.z - botPos.z);
     const dy = Math.abs(p.y - botPos.y);
     if (horiz > maxDist + radius || dy > 3.5) continue;

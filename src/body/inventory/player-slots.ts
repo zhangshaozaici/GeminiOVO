@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
+import { readEntityMetadata1201 } from '../../contracts/index.js';
 
 const require = createRequire(import.meta.url);
 const prismarineItem = require('prismarine-item');
@@ -14,7 +15,7 @@ export const handSlot = (bot: any) => {
 
 export const safeDroppedItem = (bot: any, e: any) => {
   const ix = bot?.registry?.supportFeature?.('metadataIxOfItem');
-  return ix != null && e?.metadata?.[ix] ? (e.getDroppedItem?.() ?? null) : null;
+  return ix != null && readEntityMetadata1201(e, ix) ? (e.getDroppedItem?.() ?? null) : null;
 };
 
 export function playerWindowSlot(slot: any, inventoryStart = 9, external = false) {
@@ -343,6 +344,7 @@ export class PlayerSlots {
     this.slots.clear();
     this.armorSlots.clear();
     this.slotRevisions.clear();
+    this.seenIds.clear();
     this.#resetFloor = ++this.#revSeq;
     this.#hydrated = false;
     this.craftingSeq = 0;

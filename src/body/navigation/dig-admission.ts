@@ -3,7 +3,14 @@ import { computeAirMarginMs, estimateTimeToNearestAirMs, isPoseSubmerged, quoteD
 import { MiningCache, checkAdjacentDigSafety } from './mining-cache.js';
 import { WorldGeometry } from './work-geometry.js';
 import { cell, key } from './terrain.js';
-import { isFallingBlockName, isFireBlockName, isLavaBlockName, isWaterBlockName, isWaterloggedState } from '../../contracts/index.js';
+import {
+  UNBREAKABLE_BLOCKS,
+  isFallingBlockName,
+  isFireBlockName,
+  isLavaBlockName,
+  isWaterBlockName,
+  isWaterloggedState,
+} from '../../contracts/index.js';
 
 export { MiningCache, checkAdjacentDigSafety };
 
@@ -23,13 +30,13 @@ const HORIZ_FOUR = Object.freeze([
 ]);
 
 const UNBREAKABLE_OR_UTILITY_NAMES = new Set([
-  'bedrock', 'barrier', 'command_block', 'chain_command_block', 'repeating_command_block',
-  'structure_block', 'jigsaw', 'light', 'spawner', 'trial_spawner', 'budding_amethyst',
-  'obsidian', 'crying_obsidian', 'reinforced_deepslate', 'ancient_debris', 'respawn_anchor',
+  ...UNBREAKABLE_BLOCKS,
+  'light', 'budding_amethyst',
+  'obsidian', 'crying_obsidian', 'ancient_debris', 'respawn_anchor',
   'dragon_egg', 'turtle_egg', 'sniffer_egg', 'bee_nest', 'beehive', 'farmland',
   'wheat', 'carrots', 'potatoes', 'beetroots', 'nether_wart', 'sugar_cane', 'cocoa', 'pumpkin_stem', 'melon_stem',
   'attached_pumpkin_stem', 'attached_melon_stem', 'torchflower_crop', 'pitcher_crop',
-  'nether_portal', 'end_portal', 'end_portal_frame', 'end_gateway',
+  'end_gateway',
   'piston', 'sticky_piston', 'piston_head', 'moving_piston', 'observer',
   'tnt', 'conduit', 'end_rod', 'sculk_shrieker', 'sculk_catalyst', 'sculk_sensor', 'calibrated_sculk_sensor',
   'anvil', 'chipped_anvil', 'damaged_anvil',

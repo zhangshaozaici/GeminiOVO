@@ -1,4 +1,11 @@
-import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, LIMITS, isAirBlockName } from '../../../contracts/index.js';
+import {
+  ContractError,
+  ERROR_CODES as E,
+  EFFECT_CERTAINTY as FX,
+  LIMITS,
+  TWO_TALL_PLANTS,
+  isAirBlockName,
+} from '../../../contracts/index.js';
 import { isNonCombatEntity } from '../../../policy/index.js';
 import { deriveOperationContext } from '../../action-txn.js';
 import { isCreeperFusing } from '../../combat/targeting.js';
@@ -229,13 +236,7 @@ export function dedupeCells(cells: any) {
 }
 
 export const TWO_TALL_PLACEABLES = new Set([
-  'tall_grass',
-  'large_fern',
-  'sunflower',
-  'lilac',
-  'rose_bush',
-  'peony',
-  'pitcher_plant',
+  ...TWO_TALL_PLANTS,
   'armor_stand',
 ]);
 

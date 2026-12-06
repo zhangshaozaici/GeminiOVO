@@ -1,3 +1,12 @@
+import {
+  ENTITY_METADATA_1201,
+  ENTITY_META_FLAGS_1201,
+  getBeeAngerTime,
+  getWolfAngerTime,
+  isEntityMobAggressiveFlag,
+  isGhastCharging,
+  readEntityMetadataByKey,
+} from '../../contracts/index.js';
 import { assertLegalCombatTarget, isHostileEntity, isNonCombatEntity, isPlayerEntity } from '../../policy/entity-policy.js';
 import { computeArmorAndToughness, isRangedThreatEntity, readEntityStatusEffects, sampleHazardClouds, sampleHostileProjectiles } from '../world-query/threat-sample.js';
 
@@ -22,7 +31,6 @@ const HOSTILE_DPS_PROFILES: Record<string, any> = Object.freeze({
   cave_spider: { rawHit: 3.0, rate: 1.0, bypassDps: 0.75 },
   skeleton: { rawHit: 4.0, rate: 0.5, ranged: true },
   stray: { rawHit: 4.0, rate: 0.5, ranged: true },
-  bogged: { rawHit: 4.0, rate: 0.5, ranged: true },
   pillager: { rawHit: 4.0, rate: 0.5, ranged: true },
   witch: { rawHit: 6.0, rate: 0.4, ranged: true, ignoresArmor: true },
   blaze: { rawHit: 5.0, rate: 0.6, ranged: true },
@@ -103,27 +111,25 @@ const CREEPER_FUSE_TICKS = 30;
 const LATE_FUSE_TICKS = 18;
 const FUSE_MEMORY_MS = 3000;
 
-function metadata(entity: any, data: any, name: any, index: any) {
-  const keys = Array.isArray(data) ? data : (data?.entitiesByName ?? data)?.[entity.name]?.metadataKeys;
-  const namedIndex = keys?.indexOf(name) ?? -1;
-  return entity.metadata?.[namedIndex < 0 ? index : namedIndex];
+function metadata(entity: any, data: any, name: string, index: number): unknown {
+  return readEntityMetadataByKey(entity, name, index, data);
 }
 
 function isAggressive(entity: any, data: any) {
   return entity.aggressive === true ||
-    entity.ghastCharging === true ||
-    (entity.name === 'ghast' && metadata(entity, data, 'charging', 16) === true) ||
-    (entity.name === 'enderman' && metadata(entity, data, 'creepy', 17) === true) ||
-    (entity.name === 'wolf' && Number(entity.metadata?.[20] ?? 0) > 0) ||
-    (entity.name === 'bee' && Number(entity.metadata?.[18] ?? 0) > 0) ||
-    (['piglin', 'zombified_piglin'].includes(entity.name) && (metadata(entity, data, 'mob_flags', 15) & 4) !== 0);
+    isGhastCharging(entity, data) ||
+    (entity.name === 'enderman' && metadata(entity, data, 'creepy', ENTITY_METADATA_1201.enderman.creepy) === true) ||
+    getWolfAngerTime(entity) > 0 ||
+    getBeeAngerTime(entity) > 0 ||
+    (['piglin', 'zombified_piglin'].includes(entity.name) && isEntityMobAggressiveFlag(entity, data));
 }
 
 function creeperSignal(entity: any, data: any) {
   if ((entity?.name ?? entity?.kind) !== 'creeper') return null;
-  const ignited = entity.ignited === true || entity.is_ignited === true || metadata(entity, data, 'is_ignited', 18) === true;
-  const powered = entity.powered === true || entity.is_powered === true || metadata(entity, data, 'is_powered', 17) === true;
-  const direction = entity.swell_dir ?? metadata(entity, data, 'swell_dir', 16) ?? entity.creeperState;
+  const ignited = entity.ignited === true || entity.is_ignited === true || metadata(entity, data, 'is_ignited', ENTITY_METADATA_1201.creeper.is_ignited) === true;
+  const powered = entity.powered === true || entity.is_powered === true || metadata(entity, data, 'is_powered', ENTITY_METADATA_1201.creeper.is_powered) === true;
+  const rawDir = entity.swell_dir ?? metadata(entity, data, 'swell_dir', ENTITY_METADATA_1201.creeper.swell_dir) ?? entity.creeperState;
+  const direction = typeof rawDir === 'number' ? rawDir : null;
   const swells = direction == null
     ? Boolean(entity.fusing ?? entity.fuseActive ?? entity.swelling ?? ((entity.fuseProgress ?? entity.fuse ?? 0) > 0))
     : direction > 0;
@@ -371,7 +377,8 @@ function attackProfile(entity: any, data: any) {
   const name = entity.name;
   const ranged = isRangedThreatEntity(entity);
   const base = HOSTILE_DPS_PROFILES[name] ?? DEFAULT_HOSTILE_PROFILE;
-  const hit = JUMPERS.has(name) ? (metadata(entity, data, 'size', 16) ?? Math.round((entity.width ?? 0.52) / 0.52)) : null;
+  const rawSize = JUMPERS.has(name) ? metadata(entity, data, 'size', ENTITY_METADATA_1201.slime.size) : null;
+  const hit = JUMPERS.has(name) ? (typeof rawSize === 'number' ? rawSize : Math.round((entity.width ?? 0.52) / 0.52)) : null;
   const rawHit = hit != null ? hit + (name === 'magma_cube' ? 2 : 0)
     : name === 'drowned' && ranged ? 8 : base.rawHit;
   const rangedRange = rangedMaxRangeFor(name);
@@ -403,13 +410,18 @@ function rankContacts(threats: any, { pos, entitiesByName, recentAttackers, canS
       const fuse = fuseTracker.observe(entity, now, entitiesByName);
       const threatLos = canSee ? canSee(entity, pos) : los;
       const rangedLos = profile.ranged && hasRangedLineOfSight(entity, dist, canSee, pos);
+      const livingFlags = metadata(entity, entitiesByName, 'living_entity_flags', ENTITY_METADATA_1201.living.living_entity_flags);
       const drawing = entity.drawing === true || entity.chargingCrossbow === true ||
-        entity.ghastCharging === true ||
-        (entity.name === 'ghast' && metadata(entity, entitiesByName, 'charging', 16) === true) ||
-        (metadata(entity, entitiesByName, 'living_entity_flags', 8) & 1) !== 0 ||
+        isGhastCharging(entity, entitiesByName) ||
+        (typeof livingFlags === 'number' && (livingFlags & ENTITY_META_FLAGS_1201.LIVING_USING_ITEM) !== 0) ||
         ((entity.name === 'pillager' || entity.name === 'piglin') &&
-          metadata(entity, entitiesByName, 'is_charging_crossbow', entity.name === 'piglin' ? 18 : 17) === true);
-      const drinking = entity.name === 'witch' && (entity.drinking === true || metadata(entity, entitiesByName, 'using_item', 17) === true);
+          metadata(
+            entity,
+            entitiesByName,
+            'is_charging_crossbow',
+            entity.name === 'piglin' ? ENTITY_METADATA_1201.piglin.is_charging_crossbow : ENTITY_METADATA_1201.pillager.is_charging_crossbow,
+          ) === true);
+      const drinking = entity.name === 'witch' && (entity.drinking === true || metadata(entity, entitiesByName, 'using_item', ENTITY_METADATA_1201.witch.using_item) === true);
       const reach = targetReachDistance(entity, pos);
       const diving = entity.name === DIVE && (entity.diving === true || ((entity.velocity?.y ?? 0) < -0.08 && reach < 5));
       const tier = fuse?.active && dist < fuse.radius ? 4 : rangedLos ? 3 :

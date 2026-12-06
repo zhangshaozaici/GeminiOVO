@@ -1,7 +1,25 @@
 import { EventEmitter } from 'node:events';
 import mineflayer from 'mineflayer';
 import minecraftData from 'minecraft-data';
-import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, TARGET_MC_VERSION } from '../contracts/index.js';
+import {
+  ContractError,
+  ERROR_CODES as E,
+  EFFECT_CERTAINTY as FX,
+  TARGET_MC_VERSION,
+  TAMEABLE_COMPANION_MOBS,
+  TAMEABLE_MOUNT_MOBS,
+  getArrowPierceLevel,
+  getBeeAngerTime,
+  getEntityHealth,
+  getEntityOwnerUuid,
+  getVillagerData,
+  getWolfAngerTime,
+  isEntityBaby,
+  isEntityMobAggressiveFlag,
+  isEntitySaddled,
+  isEntityTamed,
+  isGhastCharging,
+} from '../contracts/index.js';
 import { PlacementVerifier } from './placement-verifier.js';
 import { ActionTxnManager, deriveOperationContext } from './action-txn.js';
 import { cancelHeldUse, createSequenceCounter, sendArmSwing } from './protocol/input-763.js';
@@ -63,15 +81,6 @@ import type { DriverSession, DriverTelemetryData, MineflayerDriverHost } from '.
 
 export type { DriverSession, DriverTelemetryData, MineflayerDriverHost };
 
-const AGEABLE_BABY_META_16 = new Set([
-  'piglin', 'villager', 'zombie_villager', 'zombie', 'husk', 'drowned', 'zombified_piglin', 'zoglin', 'hoglin',
-  'cow', 'mooshroom', 'sheep', 'pig', 'chicken', 'rabbit', 'wolf', 'cat', 'ocelot', 'fox', 'panda',
-  'polar_bear', 'horse', 'donkey', 'mule', 'llama', 'trader_llama', 'camel', 'goat', 'axolotl', 'bee',
-  'strider', 'turtle', 'sniffer',
-]);
-const TAMABLE_PETS = new Set(['wolf', 'cat', 'parrot']);
-const TAMABLE_MOUNTS = new Set(['horse', 'donkey', 'mule', 'llama', 'trader_llama', 'camel']);
-
 export function computeEffectiveSkyLight(rawSkyLight: any, timeOfDay: any, weather: any, dimension: any) {
   if (!Number.isFinite(rawSkyLight)) return null;
   const dim = typeof dimension === 'string' ? dimension.replace(/^minecraft:/, '') : 'overworld';
@@ -90,43 +99,34 @@ export function computeEffectiveSkyLight(rawSkyLight: any, timeOfDay: any, weath
 
 export function extractEntityMetaFields(e: any) {
   if (!e || typeof e !== 'object') return {};
-  const meta = Array.isArray(e.metadata) ? e.metadata : [];
   const name = typeof e.name === 'string' ? e.name.replace(/^minecraft:/, '') : '';
   const out: Record<string, any> = {};
-  if (e.isBaby === true || (AGEABLE_BABY_META_16.has(name) && meta[16] === true)) {
+  if (isEntityBaby(e)) {
     out.isBaby = true;
   }
-  if (name === 'ghast' && meta[16] === true) {
+  if (isGhastCharging(e)) {
     out.ghastCharging = true;
   }
-  const mobFlags = typeof meta[15] === 'number' ? meta[15] : 0;
-  const angryWolf = name === 'wolf' && Number(meta[20] ?? 0) > 0;
-  const angryBee = name === 'bee' && Number(meta[18] ?? 0) > 0;
-  if ((mobFlags & 0x04) !== 0 || angryWolf || angryBee) {
+  if (isEntityMobAggressiveFlag(e) || getWolfAngerTime(e) > 0 || getBeeAngerTime(e) > 0) {
     out.aggressive = true;
   }
   const offhandName = e.equipment?.[1]?.name ?? null;
   if (offhandName) out.offhand = offhandName;
-  if (TAMABLE_PETS.has(name)) {
-    const flags = typeof meta[17] === 'number' ? meta[17] : 0;
-    const tamed = (flags & 0x04) !== 0;
-    const ownerUUID = typeof meta[18] === 'string' && meta[18] ? meta[18] : null;
-    if (tamed) out.tamed = true;
+  if (TAMEABLE_COMPANION_MOBS.has(name)) {
+    if (isEntityTamed(e)) out.tamed = true;
+    const ownerUUID = getEntityOwnerUuid(e);
     if (ownerUUID) out.ownerUUID = ownerUUID;
-  } else if (TAMABLE_MOUNTS.has(name)) {
-    const flags = typeof meta[17] === 'number' ? meta[17] : 0;
-    if ((flags & 0x02) !== 0) out.tamed = true;
-    if ((flags & 0x04) !== 0) out.saddled = true;
-    const ownerUUID = typeof meta[18] === 'string' && meta[18] ? meta[18] : null;
+  } else if (TAMEABLE_MOUNT_MOBS.has(name)) {
+    if (isEntityTamed(e)) out.tamed = true;
+    if (isEntitySaddled(e)) out.saddled = true;
+    const ownerUUID = getEntityOwnerUuid(e);
     if (ownerUUID) out.ownerUUID = ownerUUID;
-  } else if (name === 'pig' && meta[16] === true) {
-    out.saddled = true;
-  } else if (name === 'strider' && meta[18] === true) {
+  } else if ((name === 'pig' || name === 'strider') && isEntitySaddled(e)) {
     out.saddled = true;
   }
   if (name === 'arrow' || name === 'spectral_arrow') {
-    const pl = Number(meta[10] ?? 0);
-    if (Number.isFinite(pl) && pl > 0) out.pierceLevel = Math.floor(pl);
+    const pl = getArrowPierceLevel(e);
+    if (pl > 0) out.pierceLevel = pl;
   } else if (Array.isArray(e.equipment)) {
     for (const eq of [e.equipment[0], e.equipment[1]]) {
       if (eq?.name === 'crossbow') {
@@ -139,9 +139,10 @@ export function extractEntityMetaFields(e: any) {
       }
     }
   }
-  if (name === 'villager' && meta[18] && typeof meta[18] === 'object') {
-    const prof = meta[18].villagerProfession ?? meta[18].profession;
-    const lvl = meta[18].level;
+  const vData = getVillagerData(e);
+  if (vData) {
+    const prof = vData.villagerProfession ?? vData.profession;
+    const lvl = vData.level;
     if (prof !== undefined) out.villagerProfession = prof;
     if (Number.isFinite(lvl)) out.villagerLevel = Number(lvl);
   }
@@ -1110,7 +1111,7 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
       (username===undefined || e.username===username || e.name===username) && distance(e.position,base)<=radius).map(e=>{
       const dist=Number(distance(e.position,base).toFixed(2));
       const category=isPlayerEntity(e) ? 'player' : isHostileEntity(e,defs) ? 'hostile' : 'passive';
-      const health=Number.isFinite(e.health) ? e.health : (Number.isFinite(e.metadata?.[9]) ? e.metadata[9] : null);
+      const health=getEntityHealth(e);
       const metaFields=extractEntityMetaFields(e);
       return {id:e.id,uuid:e.uuid,name:e.name,username:e.username,type:e.type,category,distance:dist,
         ...(health!==null && {health}),...metaFields,pos:xyz(e.position),width:e.width,height:e.height};

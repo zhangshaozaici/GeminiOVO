@@ -15,7 +15,7 @@ function deepFreezeObj(obj: any) {
   return obj;
 }
 
-function freezeSet(values: any) {
+function freezeSet<T = string>(values: Iterable<T>): ReadonlySet<T> {
   const readOnly = () => { throw new TypeError('Catalog set is read-only.'); };
   return Object.freeze(Object.defineProperties(new Set(values), {
     add: { value: readOnly }, delete: { value: readOnly }, clear: { value: readOnly },
@@ -124,7 +124,7 @@ const NON_STACKABLE_EXACT = new Set([
 ]);
 const NON_STACKABLE_SUFFIX_RE = /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|bed|boat|chest_boat|raft|chest_raft|horse_armor|shulker_box|banner_pattern)$/;
 
-const STACK_16_EXACT = new Set(w('ender_pearl egg snowball bucket honey_bottle armor_stand writable_book written_book'));
+const STACK_16_EXACT = new Set(w('ender_pearl egg snowball bucket honey_bottle armor_stand written_book'));
 const STACK_16_SUFFIX_RE = /_(?:sign|hanging_sign|banner)$/;
 
 export function isNonStackableItem(name: any) {
@@ -207,13 +207,29 @@ export const MINERAL_CATEGORY_ITEMS = deepFreezeObj(
   ]))
 );
 
+const PROTECTED_GEAR_SUFFIX_RE = /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|shulker_box|bed|smithing_template|horse_armor)$/;
+
+/**
+ * Single-source set of high-value tools, gear, workstations, and rare items
+ * protected from automatic inventory discarding in MC 1.20.1.
+ */
+export const PROTECTED_GEAR_ITEMS: ReadonlySet<string> = freezeSet(w(
+  'shield bow crossbow trident shears flint_and_steel fishing_rod turtle_helmet elytra totem_of_undying spyglass compass recovery_compass clock shulker_box enchanted_book diamond diamond_block emerald emerald_block netherite_ingot netherite_scrap netherite_block ancient_debris ender_pearl ender_eye blaze_rod blaze_powder nether_star beacon dragon_egg ender_chest enchanting_table anvil crafting_table furnace blast_furnace smoker golden_apple enchanted_golden_apple saddle name_tag heart_of_the_sea nautilus_shell echo_shard'
+));
+
+export function isProtectedGearItem(name: unknown): boolean {
+  const clean = stripNamespace(name);
+  return Boolean(clean && (PROTECTED_GEAR_ITEMS.has(clean) || PROTECTED_GEAR_SUFFIX_RE.test(clean)));
+}
+
 const HIGH_VALUE_EXACT = new Set([
   ...SAFE_FOODS_RANKED,
   ...Object.values(MINERAL_CATEGORY_ITEMS).flat(),
-  ...w('turtle_helmet elytra shield bow crossbow trident shears flint_and_steel fishing_rod totem_of_undying enchanted_book spyglass saddle bucket ender_pearl ender_eye blaze_rod nether_star beacon heart_of_the_sea nautilus_shell shulker_box torch soul_torch arrow spectral_arrow tipped_arrow charcoal quartz quartz_block amethyst_shard ancient_debris netherite_scrap netherite_ingot netherite_block obsidian crying_obsidian flint bamboo_block stripped_bamboo_block crafting_table furnace blast_furnace smoker chest trapped_chest ender_chest barrel anvil chipped_anvil damaged_anvil enchanting_table smithing_table stonecutter grindstone loom cartography_table brewing_stand composter lectern cauldron hopper beef chicken cod mutton porkchop rabbit salmon'),
+  ...PROTECTED_GEAR_ITEMS,
+  ...w('bucket torch soul_torch arrow spectral_arrow tipped_arrow charcoal quartz quartz_block amethyst_shard obsidian crying_obsidian flint bamboo_block stripped_bamboo_block chest trapped_chest barrel chipped_anvil damaged_anvil smithing_table stonecutter grindstone loom cartography_table brewing_stand composter lectern cauldron hopper beef chicken cod mutton porkchop rabbit salmon'),
 ]);
 
-const HIGH_VALUE_SUFFIX_RE = /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|horse_armor|shulker_box|bed|ore|ingot|log|stem|planks|bucket)$/;
+const HIGH_VALUE_SUFFIX_RE = /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|horse_armor|shulker_box|smithing_template|bed|ore|ingot|log|stem|planks|bucket)$/;
 
 export function isHighValueDrop(name: any) {
   const clean = stripNamespace(name);

@@ -39,20 +39,22 @@ export class OwnerRegistry {
     }
   }
 
-  _bindInto(map: any, entry: any, label: any) {
+  _bindInto(map: Map<string, OwnerEntry>, entry: unknown, label: string) {
+    let name: string | null;
+    let uuid: string | null;
     if (typeof entry === 'string') {
-      const name = normalizeName(entry);
+      name = normalizeName(entry);
       if (!name) throw new ContractError(ERROR_CODES.BAD_ARGUMENT, `${label} name must be non-empty.`);
-      map.set(`name:${name.toLowerCase()}`, { name, uuid: null, trustedIdentity: this.authMode === 'microsoft' });
-      return;
-    }
-    if (!entry || typeof entry !== 'object') {
+      uuid = null;
+    } else if (entry && typeof entry === 'object') {
+      const rec = entry as { name?: unknown; uuid?: unknown };
+      name = normalizeName(rec.name);
+      uuid = normalizeUuid(rec.uuid);
+      if (!name && !uuid) {
+        throw new ContractError(ERROR_CODES.BAD_ARGUMENT, `${label} entry requires name or uuid.`);
+      }
+    } else {
       throw new ContractError(ERROR_CODES.BAD_ARGUMENT, `${label} entry must be a string or object.`);
-    }
-    const name = normalizeName(entry.name);
-    const uuid = normalizeUuid(entry.uuid);
-    if (!name && !uuid) {
-      throw new ContractError(ERROR_CODES.BAD_ARGUMENT, `${label} entry requires name or uuid.`);
     }
     const key = uuid ? `uuid:${uuid}` : `name:${name!.toLowerCase()}`;
     map.set(key, {

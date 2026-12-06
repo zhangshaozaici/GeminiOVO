@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { MineflayerDriverHost } from '../driver-types.js';
-import { isHighValueDrop } from '../../contracts/index.js';
+import { isGhastCharging, isHighValueDrop } from '../../contracts/index.js';
 import { dropApproachKey } from '../inventory/pickup.js';
 import { isEyeSubmerged } from '../world/work-quote.js';
 import { TacticalContext } from '../world/tactical-context.js';
@@ -882,7 +882,7 @@ export const driverReflexObserverMethods = {
             if (isCreeperFusing(e,this.data) && !s._seenFusingCreepers?.has(e.id)) {
               needsFullEval=true; break;
             }
-            if (e.name==='ghast' && e.metadata?.[16]===true) {
+            if (isGhastCharging(e)) {
               needsFullEval=true; break;
             }
           }
@@ -950,7 +950,7 @@ export const driverReflexObserverMethods = {
           currentFusingCreepers.add(e.id);
           if (!s._seenFusingCreepers?.has(e.id)) hasNewFusingCreeper=true;
         }
-        if (e.name==='ghast' && e.metadata?.[16]===true) {
+        if (isGhastCharging(e)) {
           hasNewCloseHostile=true;
         }
       } else if (e.name==='item' && d<=6 && !s.excludedDropIds.has(e.id)) {

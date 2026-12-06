@@ -29,7 +29,7 @@ const TEST_DIR = resolve(ROOT, 'test');
 
 // Ratchet ceiling for type-position `any` tokens in `src/**/*.ts` (excluding `.d.ts`).
 // Only lower this ceiling as `any` annotations are eliminated; never raise it.
-export const MAX_EXPLICIT_ANY = 7589;
+export const MAX_EXPLICIT_ANY = 7108;
 export const UNIT_TEST_SOFT_MAX_LINES = 900;
 export const UNIT_TEST_HARD_MAX_LINES = 1000;
 
@@ -48,7 +48,7 @@ const ALLOWED_LAYER_DEPS = Object.freeze({
 });
 
 const ALLOWED_EXTERNAL_DEPS = Object.freeze({
-  body: new Set(['mineflayer', 'mineflayer-pathfinder', 'minecraft-data', 'vec3']),
+  body: new Set(['mineflayer', 'prismarine-item', 'minecraft-data', 'vec3']),
   runner: new Set(['acorn']),
 });
 
@@ -418,6 +418,7 @@ function checkArchitectureBoundaries(SCRIPT_CAPABILITIES) {
   const unresolved = [];
   const layerViolations = [];
   const forbiddenHits = [];
+  const importedExternalPkgs = new Set();
 
   for (const [file, refs] of modules) {
     const rel = srcName(file);
@@ -436,9 +437,7 @@ function checkArchitectureBoundaries(SCRIPT_CAPABILITIES) {
       if (spec.startsWith('node:')) continue;
       if (!spec.startsWith('.')) {
         const pkgName = externalPackageName(spec);
-        if (kind === 'require' && (rel === 'body/inventory/player-slots.js' || rel === 'body/inventory/player-slots.ts') && spec === 'prismarine-item') {
-          continue;
-        }
+        importedExternalPkgs.add(pkgName);
         if (!ALLOWED_EXTERNAL_DEPS[layer]?.has(pkgName)) {
           layerViolations.push(`${rel}: external package "${spec}" disallowed in layer "${layer}"`);
         }
@@ -467,6 +466,22 @@ function checkArchitectureBoundaries(SCRIPT_CAPABILITIES) {
   assert.deepEqual(cyclicGroups(graph), [], 'Cyclic dependency groups under src/');
   assert.deepEqual(layerViolations, [], `Architecture boundary violations:\n${layerViolations.join('\n')}`);
   assert.deepEqual(forbiddenHits, [], `Forbidden TTS/LLM references found:\n${forbiddenHits.join('\n')}`);
+
+  // Production dependency parity between src/ imports and package.json dependencies
+  const pkgJson = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8'));
+  const declaredProdDeps = new Set(Object.keys(pkgJson.dependencies ?? {}));
+  const depParityViolations = [];
+  for (const pkg of [...importedExternalPkgs].sort()) {
+    if (!declaredProdDeps.has(pkg)) {
+      depParityViolations.push(`src/ imports external package "${pkg}" not declared in package.json dependencies`);
+    }
+  }
+  for (const pkg of [...declaredProdDeps].sort()) {
+    if (!importedExternalPkgs.has(pkg)) {
+      depParityViolations.push(`package.json declares unused production dependency "${pkg}" (not imported in src/)`);
+    }
+  }
+  assert.deepEqual(depParityViolations, [], `Dependency parity violations:\n${depParityViolations.join('\n')}`);
 
   // Legal mc.* accesses in playbooks
   const allowedMc = new Set(SCRIPT_CAPABILITIES.map((c) => c.id.replace(/^mc\./, '')));

@@ -10,6 +10,48 @@ export { BUILTIN_PLAYBOOK_IDS };
 export const PLAYBOOK_RUNTIME_VERSION = 1;
 export const DEFAULT_OVERRIDE_DIR = join(homedir(), '.gemini-ovo', 'playbooks');
 
+export interface PlaybookOverrideDetail {
+  name: string;
+  path: string;
+  sha256: string;
+}
+
+export function resolveEffectiveOverrideDir(
+  overrideDir?: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  if (overrideDir !== undefined) {
+    return typeof overrideDir === 'string' && overrideDir.length > 0 ? overrideDir : null;
+  }
+  return env.GEMINI_OVO_ENABLE_PLAYBOOK_OVERRIDES === '1' ? DEFAULT_OVERRIDE_DIR : null;
+}
+
+export function assertSafeOverrideStat(
+  st: { mode: number; uid: number },
+  moduleId: string,
+  {
+    platform = process.platform,
+    getuid = typeof process.getuid === 'function' ? () => process.getuid!() : null,
+  }: { platform?: string; getuid?: (() => number) | null } = {},
+): void {
+  if (platform === 'win32') return;
+  if ((st.mode & 0o022) !== 0) {
+    throw new ContractError(
+      E.BAD_ARGUMENT,
+      `Unsafe override permissions for "${moduleId}": file must not be group/world writable.`,
+    );
+  }
+  if (getuid) {
+    const currentUid = getuid();
+    if (st.uid !== currentUid && st.uid !== 0) {
+      throw new ContractError(
+        E.BAD_ARGUMENT,
+        `Unsafe override ownership for "${moduleId}": file uid ${st.uid} does not match current uid ${currentUid}.`,
+      );
+    }
+  }
+}
+
 const BUILTIN_DIR = fileURLToPath(new URL('./playbooks', import.meta.url));
 const ITEM_CATALOG_PATH = fileURLToPath(new URL('../contracts/item-catalog.js', import.meta.url));
 const ITEM_CATALOG_EXTRA_PATH = fileURLToPath(new URL('../contracts/item-catalog-extra.js', import.meta.url));
@@ -234,6 +276,7 @@ function resolveSafeOverrideStat(realOverrideDir: any, moduleId: any, expectedDi
     if (!st.isFile()) {
       throw new ContractError(E.BAD_ARGUMENT, `Override target for "${moduleId}" must be a regular file.`);
     }
+    assertSafeOverrideStat(st, moduleId);
     if (st.size > MAX_OVERRIDE_BYTES) {
       throw new ContractError(E.BAD_ARGUMENT, `Override "${moduleId}" exceeds max size of ${MAX_OVERRIDE_BYTES} bytes (${st.size} bytes).`);
     }
@@ -273,12 +316,12 @@ function resolveSafeOverrideStat(realOverrideDir: any, moduleId: any, expectedDi
 
 function loadOverrideModule(realOverrideDir: any, presentFiles: any, moduleId: any, dirStat: any = null) {
   if (!realOverrideDir) {
-    return { present: false, iife: null, err: null, sig: `${moduleId}:builtin` };
+    return { present: false, iife: null, err: null, sig: `${moduleId}:builtin`, path: null as string | null, sha256: null as string | null };
   }
   const cacheKey = `${realOverrideDir}\0${moduleId}`;
   if (!presentFiles?.has(`${moduleId}.js`)) {
     OVERRIDE_CACHE.delete(cacheKey);
-    return { present: false, iife: null, err: null, sig: `${moduleId}:builtin` };
+    return { present: false, iife: null, err: null, sig: `${moduleId}:builtin`, path: null as string | null, sha256: null as string | null };
   }
   let st;
   try {
@@ -289,14 +332,14 @@ function loadOverrideModule(realOverrideDir: any, presentFiles: any, moduleId: a
   }
   if (!st) {
     OVERRIDE_CACHE.delete(cacheKey);
-    return { present: false, iife: null, err: null, sig: `${moduleId}:builtin` };
+    return { present: false, iife: null, err: null, sig: `${moduleId}:builtin`, path: null as string | null, sha256: null as string | null };
   }
   const cached = OVERRIDE_CACHE.get(cacheKey);
   if (cached && cached.realpath === st.realpath && cached.mtimeMs === st.mtimeMs && cached.hash === st.hash) {
     const sig = cached.err
       ? `${moduleId}:err:${st.realpath}:${st.hash}`
       : `${moduleId}:ovr:${st.realpath}:${st.hash}`;
-    return { present: true, iife: cached.iife, err: cached.err, sig };
+    return { present: true, iife: cached.iife, err: cached.err, sig, path: st.realpath, sha256: st.hash };
   }
 
   const src = st.buf.toString('utf8');
@@ -304,7 +347,7 @@ function loadOverrideModule(realOverrideDir: any, presentFiles: any, moduleId: a
   let err = null;
   try {
     iife = compileSingleFileEsm(src, moduleId);
-    new Function('return ' + iife);
+    acorn.parse('(' + iife + ')', { ecmaVersion: 'latest', sourceType: 'script' });
   } catch (compileErr: any) {
     iife = null;
     const msg = compileErr?.message ?? String(compileErr);
@@ -331,7 +374,7 @@ function loadOverrideModule(realOverrideDir: any, presentFiles: any, moduleId: a
   const sig = err
     ? `${moduleId}:err:${st.realpath}:${st.hash}`
     : `${moduleId}:ovr:${st.realpath}:${st.hash}`;
-  return { present: true, iife, err, sig };
+  return { present: true, iife, err, sig, path: st.realpath, sha256: st.hash };
 }
 
 function walkAst(node: any, visitor: any, parent: any = null, key: any = null) {
@@ -591,11 +634,13 @@ export function compileSingleFileEsm(source: any, moduleLabel = 'playbook', { co
  * overrides from `overrideDir` so hotfixes in `~/.gemini-ovo/playbooks/<id>.js` take
  * effect immediately while unchanged modules hit O(1) caches.
  */
-export function loadPlaybookRuntime({ overrideDir = DEFAULT_OVERRIDE_DIR, playbook = null, mode = 'auto' }: { overrideDir?: any; playbook?: string | null; mode?: string } = {}) {
+export function loadPlaybookRuntime({ overrideDir, playbook = null, mode = 'auto' }: { overrideDir?: string | null; playbook?: string | null; mode?: string } = {}) {
   const requestedPlaybook = playbook != null ? validatePlaybookId(playbook) : null;
-  const { realDir: realOverrideDir, dirStat, presentFiles } = scanOverrideDir(overrideDir);
+  const effectiveOverrideDir = resolveEffectiveOverrideDir(overrideDir);
+  const { realDir: realOverrideDir, dirStat, presentFiles } = scanOverrideDir(effectiveOverrideDir);
 
-  const overridesApplied = [];
+  const overridesApplied: string[] = [];
+  const overrideDetails: PlaybookOverrideDetail[] = [];
   const overrideErrors = Object.create(null);
   const sigParts = [];
 
@@ -603,7 +648,12 @@ export function loadPlaybookRuntime({ overrideDir = DEFAULT_OVERRIDE_DIR, playbo
   if (helperMod.err) {
     throw helperMod.err;
   }
-  if (helperMod.present) overridesApplied.push('helpers');
+  if (helperMod.present) {
+    overridesApplied.push('helpers');
+    if (helperMod.path && helperMod.sha256) {
+      overrideDetails.push({ name: 'helpers', path: helperMod.path, sha256: helperMod.sha256 });
+    }
+  }
   sigParts.push(helperMod.sig);
 
   // The requested override (and overridden helpers) may compose other books.
@@ -624,7 +674,7 @@ export function loadPlaybookRuntime({ overrideDir = DEFAULT_OVERRIDE_DIR, playbo
       const overrideErr = err instanceof ContractError
         ? err
         : new ContractError(E.BAD_ARGUMENT, `Invalid playbook override "${id}": ${err?.message ?? err}`);
-      mod = { present: true, iife: null, err: overrideErr, sig: `${id}:patherr:${overrideErr.message}` };
+      mod = { present: true, iife: null, err: overrideErr, sig: `${id}:patherr:${overrideErr.message}`, path: null, sha256: null };
     }
 
     if (mod.err) {
@@ -634,6 +684,9 @@ export function loadPlaybookRuntime({ overrideDir = DEFAULT_OVERRIDE_DIR, playbo
       overrideErrors[id] = mod.err.message;
     } else if (mod.present && mod.iife !== null) {
       overridesApplied.push(id);
+      if (mod.path && mod.sha256) {
+        overrideDetails.push({ name: id, path: mod.path, sha256: mod.sha256 });
+      }
     }
 
     sigParts.push(mod.sig);
@@ -653,6 +706,7 @@ export function loadPlaybookRuntime({ overrideDir = DEFAULT_OVERRIDE_DIR, playbo
       preloadTrusted: cachedPreload.preloadTrusted,
       mode: cachedPreload.mode,
       overridesApplied: [...cachedPreload.overridesApplied],
+      overrideDetails: cachedPreload.overrideDetails.map((d: PlaybookOverrideDetail) => ({ ...d })),
       ...(cachedPreload.overrideErrors ? { overrideErrors: { ...cachedPreload.overrideErrors } } : {}),
       version: PLAYBOOK_RUNTIME_VERSION,
       playbooks: BUILTIN_PLAYBOOK_IDS,
@@ -840,6 +894,7 @@ export function loadPlaybookRuntime({ overrideDir = DEFAULT_OVERRIDE_DIR, playbo
     preloadTrusted,
     mode: resolvedMode,
     overridesApplied: Object.freeze([...overridesApplied]),
+    overrideDetails: Object.freeze(overrideDetails.map((d) => Object.freeze({ ...d }))),
     overrideErrors: hasErrors ? Object.freeze({ ...overrideErrors }) : null,
   });
 
@@ -849,6 +904,7 @@ export function loadPlaybookRuntime({ overrideDir = DEFAULT_OVERRIDE_DIR, playbo
     preloadTrusted,
     mode: resolvedMode,
     overridesApplied,
+    overrideDetails,
     ...(hasErrors ? { overrideErrors } : {}),
     version: PLAYBOOK_RUNTIME_VERSION,
     playbooks: BUILTIN_PLAYBOOK_IDS,

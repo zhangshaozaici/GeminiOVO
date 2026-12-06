@@ -1,33 +1,31 @@
-import { BULK_JUNK_ITEMS, ContractError, ERROR_CODES as E } from '../../contracts/index.js';
+import {
+  BULK_JUNK_ITEMS,
+  ContractError,
+  ERROR_CODES as E,
+  KNOWN_SAFE_FOODS,
+  RISKY_FOODS,
+  isProtectedGearItem,
+  maxStackSizeFor,
+} from '../../contracts/index.js';
 import { cell, pickupGap, withinPickupBox } from '../navigation/terrain.js';
 import { groundCorridor } from '../navigation/corridor.js';
-import { RISKY_FOODS } from '../survival/food-catalog.js';
 
 export const STORAGE_SLOTS_START = 9;
 export const STORAGE_SLOTS_END = 44;
 export const OFFHAND_SLOT = 45;
 export const STORAGE_SLOT_COUNT = STORAGE_SLOTS_END - STORAGE_SLOTS_START + 1; // 36
 
-const STACK_1_ITEMS = new Set([
-  'turtle_helmet', 'elytra', 'shield', 'bow', 'crossbow', 'trident',
-  'fishing_rod', 'flint_and_steel', 'shears', 'carrot_on_a_stick',
-  'warped_fungus_on_a_stick', 'brush', 'spyglass', 'totem_of_undying',
-  'water_bucket', 'lava_bucket', 'milk_bucket', 'powder_snow_bucket',
-  'cod_bucket', 'salmon_bucket', 'tropical_fish_bucket', 'pufferfish_bucket',
-  'axolotl_bucket', 'tadpole_bucket', 'potion', 'splash_potion', 'lingering_potion',
-  'enchanted_book', 'mushroom_stew', 'rabbit_stew', 'beetroot_soup', 'suspicious_stew',
-  'cake', 'saddle', 'minecart', 'chest_minecart', 'furnace_minecart',
-  'tnt_minecart', 'hopper_minecart', 'command_block_minecart',
-  'goat_horn', 'bundle', 'compass', 'recovery_compass', 'clock',
-]);
+const CUSTOM_NAME_CONTROL_RE = /[\x00-\x1f\x7f]+/g;
+const MAX_CUSTOM_NAME_LENGTH = 64;
 
-const STACK_16_ITEMS = new Set([
-  'ender_pearl', 'snowball', 'egg', 'bucket', 'honey_bottle', 'armor_stand',
-  'writable_book', 'written_book',
-]);
-
-const STACK_1_SUFFIXES = /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|bed|boat|chest_boat|raft|chest_raft|horse_armor|shulker_box)$/;
-const STACK_16_SUFFIXES = /_(?:sign|hanging_sign|banner)$/;
+/**
+ * Strips ASCII control characters (`\x00-\x1f`, `\x7f`), trims whitespace, and caps length at 64 chars.
+ */
+export function sanitizeCustomName(raw: unknown): string | null {
+  if (raw == null) return null;
+  const cleaned = String(raw).replace(CUSTOM_NAME_CONTROL_RE, '').trim().slice(0, MAX_CUSTOM_NAME_LENGTH);
+  return cleaned.length > 0 ? cleaned : null;
+}
 
 function canonicalizeValue(value: any): any {
   if (value === null || value === undefined) return undefined;
@@ -88,7 +86,8 @@ export function itemVariantKey(item: any) {
       variant.durability = item.durability;
     }
 
-    if (item.customName != null && item.customName !== '') variant.customName = String(item.customName);
+    const cleanCustomName = sanitizeCustomName(item.customName);
+    if (cleanCustomName != null) variant.customName = cleanCustomName;
   }
 
   if (item.potion != null && item.potion !== '') variant.potion = String(item.potion);
@@ -117,9 +116,7 @@ export function resolveMaxStackSize(itemOrSpec: any, registryData: any = null) {
     if (Number.isInteger(direct) && direct > 0) return direct;
   }
 
-  if (STACK_1_ITEMS.has(name) || STACK_1_SUFFIXES.test(name) || name === 'shulker_box') return 1;
-  if (STACK_16_ITEMS.has(name) || STACK_16_SUFFIXES.test(name)) return 16;
-  return 64;
+  return maxStackSizeFor(name);
 }
 
 function normalizeSlotItem(raw: any, slot: any, registryData: any) {
@@ -128,6 +125,7 @@ function normalizeSlotItem(raw: any, slot: any, registryData: any) {
   const count = Number(raw.count ?? 0);
   if (!name || !Number.isFinite(count) || count <= 0) return null;
 
+  const cleanCustomName = sanitizeCustomName(raw.customName);
   const item: Record<string, any> = {
     slot,
     name,
@@ -139,7 +137,7 @@ function normalizeSlotItem(raw: any, slot: any, registryData: any) {
     ...(Number.isFinite(raw.damage) ? { damage: raw.damage } : {}),
     ...(Number.isFinite(raw.durability) ? { durability: raw.durability } : {}),
     ...(raw.potion != null ? { potion: raw.potion } : {}),
-    ...(raw.customName != null ? { customName: raw.customName } : {}),
+    ...(cleanCustomName != null ? { customName: cleanCustomName } : {}),
     ...(raw.variant != null ? { variant: raw.variant } : {}),
     ...(Number.isInteger(raw.metadata) && raw.metadata !== 0 ? { metadata: raw.metadata } : {}),
   };
@@ -460,63 +458,7 @@ const DISCARD_DIRS = [
   [-1, -1],
 ];
 
-const PROTECTED_GEAR_SUFFIX = /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|shulker_box|bed|smithing_template|horse_armor)$/;
-const PROTECTED_GEAR_ITEMS = new Set([
-  'shield',
-  'bow',
-  'crossbow',
-  'trident',
-  'shears',
-  'flint_and_steel',
-  'fishing_rod',
-  'turtle_helmet',
-  'elytra',
-  'totem_of_undying',
-  'spyglass',
-  'compass',
-  'recovery_compass',
-  'clock',
-  'shulker_box',
-  'enchanted_book',
-  'diamond',
-  'diamond_block',
-  'emerald',
-  'emerald_block',
-  'netherite_ingot',
-  'netherite_scrap',
-  'netherite_block',
-  'ancient_debris',
-  'ender_pearl',
-  'ender_eye',
-  'blaze_rod',
-  'blaze_powder',
-  'nether_star',
-  'beacon',
-  'dragon_egg',
-  'ender_chest',
-  'enchanting_table',
-  'anvil',
-  'crafting_table',
-  'furnace',
-  'blast_furnace',
-  'smoker',
-  'golden_apple',
-  'enchanted_golden_apple',
-  'saddle',
-  'name_tag',
-  'heart_of_the_sea',
-  'nautilus_shell',
-  'echo_shard',
-]);
-
 const PROTECTED_TORCHES = new Set(['torch', 'soul_torch', 'redstone_torch']);
-const FALLBACK_SAFE_FOODS = new Set([
-  'apple', 'baked_potato', 'beef', 'beetroot', 'beetroot_soup', 'bread', 'carrot',
-  'cooked_beef', 'cooked_chicken', 'cooked_cod', 'cooked_mutton', 'cooked_porkchop',
-  'cooked_rabbit', 'cooked_salmon', 'cookie', 'dried_kelp', 'enchanted_golden_apple',
-  'glow_berries', 'golden_apple', 'golden_carrot', 'honey_bottle', 'melon_slice',
-  'mushroom_stew', 'potato', 'pumpkin_pie', 'rabbit_stew', 'sweet_berries',
-]);
 
 function isClearThrowVoxel(terrain: any, p: any) {
   const b = terrain.at(p);
@@ -800,9 +742,9 @@ export function planDiscardCorridor(terrain: any, pos: any, { avoidHeading, work
 
 function isProtectedToolOrGear(stack: any) {
   const name = stack.name;
-  if (PROTECTED_GEAR_ITEMS.has(name) || PROTECTED_GEAR_SUFFIX.test(name)) return true;
+  if (isProtectedGearItem(name)) return true;
   if (Array.isArray(stack.enchants) && stack.enchants.length > 0) return true;
-  if (stack.customName != null && stack.customName !== '') return true;
+  if (sanitizeCustomName(stack.customName) != null) return true;
   const vKey = stack.variantKey ?? itemVariantKey(stack);
   return Boolean(vKey && vKey !== name);
 }
@@ -810,7 +752,7 @@ function isProtectedToolOrGear(stack: any) {
 function isEssentialNonTool(name: any, data: any) {
   if (name === 'bucket' || name.endsWith('_bucket')) return true;
   if (PROTECTED_TORCHES.has(name)) return true;
-  const isFood = data?.foodsByName ? Boolean(data.foodsByName[name]) : FALLBACK_SAFE_FOODS.has(name);
+  const isFood = data?.foodsByName ? Boolean(data.foodsByName[name]) : KNOWN_SAFE_FOODS.has(name);
   return Boolean(isFood && !RISKY_FOODS.has(name));
 }
 

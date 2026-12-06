@@ -53,6 +53,17 @@ export const FALLING_BLOCKS = Object.freeze(new Set([
   'dragon_egg',
 ]));
 
+export const TWO_TALL_PLANTS: ReadonlySet<string> = Object.freeze(new Set([
+  'sunflower',
+  'lilac',
+  'rose_bush',
+  'peony',
+  'tall_grass',
+  'large_fern',
+  'pitcher_plant',
+  'small_dripleaf',
+]));
+
 export function normalizeBlockName(name: any) {
   if (typeof name !== 'string' || !name) return '';
   return name.startsWith('minecraft:') ? name.slice(10) : name;
@@ -89,6 +100,10 @@ export function isUnbreakableBlockName(name: any) {
 export function isFallingBlockName(name: any) {
   const n = normalizeBlockName(name);
   return Boolean(n && (FALLING_BLOCKS.has(n) || n.endsWith('_concrete_powder')));
+}
+
+export function isTwoTallPlantName(name: unknown): boolean {
+  return TWO_TALL_PLANTS.has(normalizeBlockName(name));
 }
 
 export function isWaterloggedState(blockOrProps: any) {

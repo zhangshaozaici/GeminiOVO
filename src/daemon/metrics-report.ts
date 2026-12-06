@@ -1,6 +1,10 @@
+import { SCRIPT_CAPABILITIES } from '../contracts/index.js';
+
 const SAFE_TAG_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,47}$/;
 const NUMERIC_ONLY_RE = /^[0-9.:-]+$/;
-const READ_CAPABILITIES = new Set(['mc.observe', 'mc.find', 'mc.wait', 'mc.say']);
+const READ_CAPABILITIES = new Set(
+  SCRIPT_CAPABILITIES.filter((cap) => cap.kind === 'read').map((cap) => cap.id),
+);
 const INVALIDATION_CAUSES = new Set(['changed', 'snapshot_changed', 'world_changed', 'corridor_changed', 'plan_invalidated']);
 
 const num = (v: unknown, fallback = 0): number => (typeof v === 'number' && Number.isFinite(v) ? v : fallback);

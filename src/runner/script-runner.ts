@@ -3,7 +3,7 @@ import {
   ERROR_CODES as E, ContractError, EFFECT_CERTAINTY as FX, JOB_STATES as J, classifyReceipt,
 } from '../contracts/index.js';
 import { ChildProcessEngine } from './engine-port.js';
-import { assertNoModuleImports, loadPlaybookRuntime, validatePlaybookId } from './playbook-loader.js';
+import { assertNoModuleImports, loadPlaybookRuntime, validatePlaybookId, type PlaybookOverrideDetail } from './playbook-loader.js';
 
 const kinds = new Map(SCRIPT_CAPABILITIES.map(c => [c.id,c.kind]));
 const position=(p: any)=>p && [p.x,p.y,p.z].every(Number.isFinite) ? {x:p.x,y:p.y,z:p.z} : undefined;
@@ -368,27 +368,35 @@ export class DiagnosticLedger {
 
 const DEFAULT_QUIESCE_TIMEOUT_MS = 18;
 const DEFAULT_MAX_WORKER_RSS_BYTES = 192 * 1024 * 1024;
+const DEFAULT_IDLE_TIMEOUT_MS = 25_000;
 
 export class ScriptRunner {
   engine: any;
   wallMs: number;
+  idleTimeoutMs: number | null;
   stderrMaxChars: number;
   returnedMaxChars: number;
   quiesceTimeoutMs: number;
   maxWorkerRssBytes: number;
-  overrideDir: string | undefined;
+  overrideDir: string | null | undefined;
+  onOverrideLoaded: ((details: PlaybookOverrideDetail[]) => void) | null;
   pendingHandoff: Promise<any> | null = null;
 
   constructor({
     engine=new ChildProcessEngine(),
     wallMs=LIMITS.RUN_SCRIPT_WALL_MS,
+    idleTimeoutMs=DEFAULT_IDLE_TIMEOUT_MS,
     stderrMaxChars=LIMITS.STDERR_MAX_CHARS,
     returnedMaxChars=LIMITS.RETURNED_MAX_CHARS,
     quiesceTimeoutMs=DEFAULT_QUIESCE_TIMEOUT_MS,
     maxWorkerRssBytes=DEFAULT_MAX_WORKER_RSS_BYTES,
     overrideDir,
+    onOverrideLoaded=null,
   }: Record<string, any>={}) {
     this.engine=engine; this.wallMs=Math.min(wallMs,LIMITS.RUN_SCRIPT_WALL_MS);
+    this.idleTimeoutMs=(idleTimeoutMs===null || idleTimeoutMs===0)
+      ? null
+      : (typeof idleTimeoutMs==='number' && Number.isFinite(idleTimeoutMs) && idleTimeoutMs>0 ? idleTimeoutMs : DEFAULT_IDLE_TIMEOUT_MS);
     this.stderrMaxChars=Math.max(0,Math.min(stderrMaxChars,LIMITS.STDERR_MAX_CHARS));
     this.returnedMaxChars=Number.isSafeInteger(returnedMaxChars) && returnedMaxChars>=16
       ? Math.min(returnedMaxChars,LIMITS.RETURNED_MAX_CHARS)
@@ -396,6 +404,7 @@ export class ScriptRunner {
     this.quiesceTimeoutMs=Number.isFinite(quiesceTimeoutMs) && quiesceTimeoutMs>0 ? Math.min(quiesceTimeoutMs,19) : DEFAULT_QUIESCE_TIMEOUT_MS;
     this.maxWorkerRssBytes=Number.isFinite(maxWorkerRssBytes) && maxWorkerRssBytes>0 ? maxWorkerRssBytes : DEFAULT_MAX_WORKER_RSS_BYTES;
     this.overrideDir=overrideDir;
+    this.onOverrideLoaded=typeof onOverrideLoaded==='function' ? onOverrideLoaded : null;
   }
   close() { return this.engine?.close?.(); }
   // Only a runnable local successor needs to wait for the spare; the receipt is already ready.
@@ -419,12 +428,19 @@ export class ScriptRunner {
         throw new ContractError(E.BAD_ARGUMENT, 'Script "wallMs" must be a non-negative finite number.');
       }
     }
+    if (inv.idleTimeoutMs !== undefined && inv.idleTimeoutMs !== null) {
+      if (typeof inv.idleTimeoutMs !== 'number' || !Number.isFinite(inv.idleTimeoutMs) || inv.idleTimeoutMs < 0) {
+        throw new ContractError(E.BAD_ARGUMENT, 'Script "idleTimeoutMs" must be a non-negative finite number or null.');
+      }
+    }
     if (inv.returnedMaxChars !== undefined && inv.returnedMaxChars !== null) {
       if (typeof inv.returnedMaxChars !== 'number' || !Number.isSafeInteger(inv.returnedMaxChars) || inv.returnedMaxChars < 16) {
         throw new ContractError(E.BAD_ARGUMENT, 'Script "returnedMaxChars" must be an integer >= 16.');
       }
     }
     const effectiveWallMs = inv.wallMs != null ? Math.min(this.wallMs, inv.wallMs) : this.wallMs;
+    const rawIdleTimeoutMs = inv.idleTimeoutMs !== undefined ? inv.idleTimeoutMs : this.idleTimeoutMs;
+    const effectiveIdleTimeoutMs = rawIdleTimeoutMs != null && rawIdleTimeoutMs > 0 ? rawIdleTimeoutMs : null;
     const effectiveReturnedMaxChars = inv.returnedMaxChars != null
       ? Math.min(this.returnedMaxChars, inv.returnedMaxChars)
       : this.returnedMaxChars;
@@ -433,7 +449,8 @@ export class ScriptRunner {
     let preloadCode = null;
     let preloadHash: string | null = null;
     let preloadTrusted = false;
-    let overridesApplied = [];
+    let overridesApplied: string[] = [];
+    let overrideDetails: PlaybookOverrideDetail[] = [];
     let splitBudgets = false;
     let maxWriteCalls = null;
     let maxReadCalls = null;
@@ -449,6 +466,7 @@ export class ScriptRunner {
       preloadHash = runtime.preloadHash ?? null;
       preloadTrusted = runtime.preloadTrusted === true;
       overridesApplied = runtime.overridesApplied;
+      overrideDetails = runtime.overrideDetails ?? [];
       splitBudgets = true;
       maxWriteCalls = inv.maxWriteCalls ?? (LIMITS.RUN_SCRIPT_PLAYBOOK_MAX_WRITE_CALLS ?? 400);
       maxReadCalls = inv.maxReadCalls ?? (LIMITS.RUN_SCRIPT_PLAYBOOK_MAX_READ_CALLS ?? 1600);
@@ -475,12 +493,17 @@ export class ScriptRunner {
         preloadHash = runtime.preloadHash ?? null;
         preloadTrusted = runtime.preloadTrusted === true;
         overridesApplied = runtime.overridesApplied;
+        overrideDetails = runtime.overrideDetails ?? [];
       }
       if (inv.maxWriteCalls != null || inv.maxReadCalls != null) {
         splitBudgets = true;
         maxWriteCalls = inv.maxWriteCalls ?? (LIMITS.RUN_SCRIPT_PLAYBOOK_MAX_WRITE_CALLS ?? 400);
         maxReadCalls = inv.maxReadCalls ?? (LIMITS.RUN_SCRIPT_PLAYBOOK_MAX_READ_CALLS ?? 1600);
       }
+    }
+    if (overrideDetails.length > 0) {
+      const onOverrideLoaded = typeof inv.onOverrideLoaded === 'function' ? inv.onOverrideLoaded : this.onOverrideLoaded;
+      if (onOverrideLoaded) onOverrideLoaded(overrideDetails.map((d) => ({ ...d })));
     }
 
     const ledger=new DiagnosticLedger(this.stderrMaxChars), start=performance.now();
@@ -549,7 +572,22 @@ export class ScriptRunner {
     const quiesced=Promise.withResolvers<any>(), receiptReady=Promise.withResolvers<void>();
     let quiesceFrame: any=null, hostPendingAtDone=0, finalizing=false, canceledDuringFinalize=false;
     let softYielded=false, softYieldPromise: any=null;
-    let child: any, wallTimer: any;
+    let child: any, wallTimer: any, idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let inFlightRpcs = 0;
+    const clearIdleTimer = () => {
+      if (idleTimer !== undefined) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
+    };
+    const armIdleTimer = () => {
+      clearIdleTimer();
+      if (effectiveIdleTimeoutMs === null || terminal || draining || inFlightRpcs > 0) return;
+      idleTimer = setTimeout(() => {
+        if (terminal || draining || inFlightRpcs > 0) return;
+        end(J.ERROR, new ContractError(E.TIMEOUT, `Runner IPC inactivity timeout (${effectiveIdleTimeoutMs}ms) reached.`));
+      }, effectiveIdleTimeoutMs);
+    };
     const finish=(state: any,error: any,logged=false)=>{
       if (terminal) return;
       flushPendingNotSent();
@@ -604,6 +642,7 @@ export class ScriptRunner {
       }
       if (terminal) return;
       clearTimeout(wallTimer);
+      clearIdleTimer();
       const mayPool=state===J.OK && !error && !inFlightWrite && hostPendingAtDone===0 && typeof child.release==='function';
       if (!mayPool) {
         finish(state,error,logged);
@@ -799,7 +838,11 @@ export class ScriptRunner {
         return;
       }
       if (terminal || draining) return;
+      if (frame?.type==='ready' || frame?.type==='heartbeat' || frame?.type==='progress') {
+        armIdleTimer(); return;
+      }
       if (frame.type==='stdout') {
+        armIdleTimer();
         stdout+=frame.text.slice(0,LIMITS.STDOUT_MAX_CHARS-stdout.length); return;
       }
       if (frame.type==='call') {
@@ -826,11 +869,20 @@ export class ScriptRunner {
           if (capKind==='write') write_calls++;
           else read_calls++;
         }
+        inFlightRpcs++;
+        clearIdleTimer();
         const task=capKind==='write' ? (queue=queue.then(()=>perform(frame))) : perform(frame);
-        tasks.add(task); task.finally(()=>tasks.delete(task)); return;
+        tasks.add(task);
+        task.finally(()=>{
+          tasks.delete(task);
+          inFlightRpcs=Math.max(0,inFlightRpcs-1);
+          if (inFlightRpcs===0) armIdleTimer();
+        });
+        return;
       }
       if (frame.type==='done') {
         draining=true;
+        clearIdleTimer();
         hostPendingAtDone=tasks.size;
         outOmitted=Math.max(0,(frame.logChars??stdout.length)-stdout.length); outLines=frame.omittedLines??0;
         retOmitted=Math.max(0,frame.length-frame.text.length);
@@ -862,6 +914,7 @@ export class ScriptRunner {
     }
     const done=Promise.race([receiptReady.promise,child.exited]).then(exit=>{
       clearTimeout(wallTimer);
+      clearIdleTimer();
       if (!terminal) finish(J.ERROR,new ContractError(E.INTERRUPTED,exit.error??'Runner exited unexpectedly.'));
       phases.fork_to_ready_ms=child.forkToReadyMs;
       phases.worker_reused=child.workerReused;
@@ -869,6 +922,7 @@ export class ScriptRunner {
       phases.write_calls=write_calls;
       phases.read_calls=read_calls;
       if (overridesApplied.length) phases.overrides_applied=overridesApplied;
+      if (overrideDetails.length) phases.override_details=overrideDetails;
       const truncated={stdout_chars:outOmitted,stdout_lines:outLines,stderr_chars:ledger.chars,stderr_records:ledger.omitted,returned_chars:retOmitted};
       const hasTruncation=outOmitted>0 || outLines>0 || ledger.chars>0 || ledger.omitted>0 || retOmitted>0;
       const recoverablePartialOnly=effects===FX.PARTIAL && Object.keys(recoveredBlocked).length>0;
@@ -891,6 +945,7 @@ export class ScriptRunner {
         compactEligible:{value:compactEligible},
         progress:{value:Object.keys(progressSummary).length?progressSummary:null},
         stderrRows:{value:ledger.records()},
+        overrideDetails:{value:overrideDetails},
       });
     });
     const startFrame={
@@ -915,12 +970,16 @@ export class ScriptRunner {
         end(J.ERROR, new ContractError(E.BAD_ARGUMENT, String(err?.message ?? err)));
       }
     }
-    if (!terminal) child.send(startFrame);
+    if (!terminal) {
+      child.send(startFrame);
+      armIdleTimer();
+    }
     const softYield=()=>{
       if (softYieldPromise) return softYieldPromise;
       if (terminal) return done;
       softYielded=true;
       draining=true;
+      clearIdleTimer();
       softYieldPromise=Promise.allSettled([...tasks]).then(()=>{
         if (!terminal) end(J.STOPPED,null,true);
         return done;

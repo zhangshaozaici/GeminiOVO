@@ -1,4 +1,10 @@
-import { ERROR_CODES as E, ContractError } from '../contracts/index.js';
+import {
+  ERROR_CODES as E,
+  ContractError,
+  TAMEABLE_ENTITY_NAMES,
+  hasEntityCustomName,
+  isEntityTamed,
+} from '../contracts/index.js';
 
 /**
  * Inanimate, projectile, vehicle, and non-combat entity registry names in MC 1.20.1.
@@ -75,8 +81,6 @@ export const NEUTRAL_MOB_NAMES = Object.freeze(new Set([
 
 const DEFAULT_HOSTILE_NAMES = Object.freeze(new Set([
   'blaze',
-  'bogged',
-  'breeze',
   'cave_spider',
   'creeper',
   'drowned',
@@ -132,19 +136,7 @@ export const PACK_AGGRO_NEUTRAL_NAMES = Object.freeze(new Set([
   'wolf',
 ]));
 
-export const TAMABLE_PET_NAMES = Object.freeze(new Set([
-  'wolf',
-  'cat',
-  'parrot',
-  'horse',
-  'donkey',
-  'mule',
-  'llama',
-  'trader_llama',
-  'camel',
-  'fox',
-  'allay',
-]));
+export const TAMABLE_PET_NAMES = TAMEABLE_ENTITY_NAMES;
 
 /**
  * Returns true if the entity is a deflectable hostile projectile (ghast fireball or shulker bullet).
@@ -156,31 +148,17 @@ export function isDeflectableProjectile(entity: any) {
 
 /**
  * Detects whether a Prismarine/normalized entity is tamed (reading both normalized fields
- * and MC 1.20.1 entity metadata index 17/18 directly).
+ * and MC 1.20.1 entity metadata via entity-metadata-1201).
  */
 export function isTamedEntity(entity: any) {
-  if (!entity || typeof entity !== 'object') return false;
-  if (entity.tamed === true || entity.owner != null || entity.ownerUUID != null || entity.ownerUuid != null) return true;
-  const name = typeof entity.name === 'string' ? entity.name.replace(/^minecraft:/, '') : '';
-  if (!TAMABLE_PET_NAMES.has(name)) return false;
-  const meta = entity.metadata && typeof entity.metadata === 'object' ? entity.metadata : {};
-  const flags = typeof meta[17] === 'number' ? meta[17] : 0;
-  if ((name === 'wolf' || name === 'cat' || name === 'parrot') && (flags & 0x04) !== 0) return true;
-  if ((name === 'horse' || name === 'donkey' || name === 'mule' || name === 'llama' || name === 'trader_llama' || name === 'camel') && (flags & 0x02) !== 0) return true;
-  if (typeof meta[18] === 'string' && meta[18].length > 0) return true;
-  return false;
+  return isEntityTamed(entity);
 }
 
 /**
  * Returns true if the entity has a player-applied custom name tag (metadata[2]).
  */
 export function hasCustomNameTag(entity: any) {
-  if (!entity || typeof entity !== 'object') return false;
-  if (typeof entity.customName === 'string' && entity.customName.trim().length > 0) return true;
-  const meta2 = entity.metadata && typeof entity.metadata === 'object' ? entity.metadata[2] : null;
-  if (typeof meta2 === 'string' && meta2.trim().length > 0) return true;
-  if (meta2 && typeof meta2 === 'object' && (meta2.text || meta2.translate || meta2.value)) return true;
-  return false;
+  return hasEntityCustomName(entity);
 }
 
 /**

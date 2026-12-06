@@ -4,7 +4,6 @@ import { EventEmitter, getEventListeners } from 'node:events';
 import { createRequire } from 'node:module';
 import { Vec3 } from 'vec3';
 import minecraftData from 'minecraft-data';
-import pathfinder from 'mineflayer-pathfinder';
 import { EFFECT_CERTAINTY as FX } from '../../dist/contracts/index.js';
 import { BlockWritePolicy } from '../../dist/policy/block-write-policy.js';
 import { PlacementVerifier } from '../../dist/body/placement-verifier.js';
@@ -44,7 +43,6 @@ const Block = require('prismarine-block')('1.20.1');
 const { Physics, PlayerState } = require('prismarine-physics');
 const ChunkColumn = require('prismarine-chunk')('1.20.1');
 const World = require('prismarine-world')('1.20.1');
-const pfProto = Object.getOwnPropertyDescriptors(pathfinder.Movements.prototype);
 const v = (x, y = 64, z = 0) => new Vec3(x, y, z);
 const p3 = (x, y = 64, z = 0) => ({ x, y, z });
 const key = ({ x, y, z }) => `${x},${y},${z}`;
@@ -801,7 +799,6 @@ test('Executor doors, dig receipts, pillar/DigAndPillar/PillarExit and BridgeAcr
 
 // 11. NavigationEngine lifecycle: probe, directAim, forcedMove, interruption, timeout, prefix splice, oscillation, onlySatisfyingCell, entities
 test('NavigationEngine probe, directAim, forcedMove, interruption, prefix continuation, oscillation, onlySatisfyingCell and entity avoidance', async (t) => {
-  assert.deepEqual(Object.getOwnPropertyDescriptors(pathfinder.Movements.prototype), pfProto);
   const pw = new NavWorld({ length: 14, width: 2, ceiling: 66 }); pw.put(v(5, 64, 1), 'oak_log'); pw.put(v(9, 64, 1), 'oak_log');
   const gs = new GoalSet({ kind: 'face', targets: [{ id: 'a', ref: v(5, 64, 1) }, { id: 'b', ref: v(9, 64, 1) }], route: 'safe', selection: 'work_local', constraints: { mode: 'dig' } });
   const pr = await pw.engine.probe(gs, {}, pw.ctx);

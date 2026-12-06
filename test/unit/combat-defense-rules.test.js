@@ -54,7 +54,7 @@ test('Ghast 60m fireball deflection, 5-tick shield warmup, piercing crossbow, an
 
   const farFb = { id: 201, name: 'fireball', type: 'projectile', position: pt(45, 65, 0), velocity: pt(-1.2, 0, 0), shooterId: 300 };
   const closeFb = { id: 202, name: 'fireball', type: 'projectile', position: pt(3.2, 65, 0), velocity: pt(-0.8, 0, 0), shooterId: 300 };
-  const piercingArrow = { id: 203, name: 'arrow', type: 'projectile', position: pt(10, 65, 0), velocity: pt(-1.2, 0, 0), metadata: { 10: 2 } };
+  const piercingArrow = { id: 203, name: 'arrow', type: 'projectile', position: pt(10, 65, 0), velocity: pt(-1.2, 0, 0), metadata: { 9: 2 } };
   const sampled = sampleHostileProjectiles([farFb, closeFb, piercingArrow], pt(0, 64, 0));
   assert.equal(sampled.length, 3);
   assert.equal(sampled.find((p) => p.id === 203).blockable, false);

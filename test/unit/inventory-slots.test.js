@@ -18,7 +18,7 @@ import {
 } from '../../dist/body/inventory/player-slots.js';
 import {
   canInventoryFitItem, cloneNormalizedSlots, freeStorageFor, itemVariantKey, normalizeSlots,
-  planDiscardCorridor, planRoomClear, resolveMaxStackSize, simulateCraft,
+  planDiscardCorridor, planRoomClear, resolveMaxStackSize, sanitizeCustomName, simulateCraft,
 } from '../../dist/body/inventory/capacity.js';
 import { planMinimalDropClicks, planMinimalMoveClicks } from '../../dist/body/inventory/window-clicks.js';
 import { ContainerMemory } from '../../dist/body/inventory/container-memory.js';
@@ -33,6 +33,7 @@ import { executeUse } from '../../dist/body/v5/use-executor.js';
 import { buildFullCombatKit } from '../../dist/body/combat/defense-adapter.js';
 import { runCombatEncounter } from '../../dist/body/combat/encounter.js';
 import { loadPlaybookRuntime } from '../../dist/runner/playbook-loader.js';
+import { TacticalContext } from '../../dist/body/world/tactical-context.js';
 
 const require = createRequire(import.meta.url);
 const mcData = require('minecraft-data')('1.20.1');
@@ -854,4 +855,31 @@ test('v5Window & v5Drop verify furnace ticks, hopper drain, result-slot fence, c
   bot.entities[42] = { id: 42, uuid: 'buddy-uuid', type: 'player', name: 'Buddy', username: 'Buddy', isValid: true, position: pos(-3.5, 64, 0.5), width: 0.6, height: 1.8, eyeHeight: 1.62 };
   const dropOk = await d.v5Drop({ slot: 9, item: 'stone', count: 2, toPlayer: 'Buddy' }, ctx());
   assert.deepEqual([dropOk.status, dropOk.effects, dropOk.count, dropClicks, d.session.excludedDropIds.has(601), d.avoidDropZones], ['ok', FX.CONFIRMED, 2, [[9, 0, 4], [9, 0, 4]], true, undefined]);
+});
+
+// 8. TacticalContext hasGoldArmor with real PlayerSlots armorSlots + PlayerSlots.reset() clears seenIds
+test('TacticalContext detects gold armor from real PlayerSlots armorSlots and mock slot maps', () => {
+  const realLedger = new PlayerSlots();
+  realLedger.apply({ registry: mcData }, { windowId: 0, slot: 8, item: stack('golden_boots', 1) }, false);
+  const ctxSample = (ledger) => {
+    const tc = new TacticalContext();
+    const terrain = createTerrain({}, 63);
+    tc.sample({
+      epoch: 1, dimension: 'the_nether', now: 1000, revision: 1, ultrawarm: true,
+      entity: { position: pos(0.5, 64, 0.5), yaw: 0, pitch: 0, width: 0.6, height: 1.8, eyeHeight: 1.62, onGround: true },
+      terrain, world: null, query: null, ledger, data: mcData, drops: [], threatSample: { threats: [] },
+    });
+    return tc.read(1, 'the_nether');
+  };
+  assert.equal(ctxSample(realLedger)?.hasGoldArmor, true);
+  assert.equal(ctxSample({ slots: new Map([[5, { name: 'golden_helmet', count: 1 }]]) })?.hasGoldArmor, true);
+  assert.equal(ctxSample(new PlayerSlots())?.hasGoldArmor, false);
+  realLedger.open(3); assert.equal(realLedger.seenIds.has(3), true);
+  realLedger.reset(); assert.equal(realLedger.seenIds.size, 0);
+  assert.deepEqual(['compass', 'recovery_compass', 'clock', 'writable_book', 'written_book'].map((n) => resolveMaxStackSize(n, null)), [64, 64, 64, 1, 16]);
+  assert.equal(sanitizeCustomName(`  \x00Hello\x1bWorld\x7f ${'a'.repeat(80)}`), `HelloWorld ${'a'.repeat(53)}`);
+  assert.equal(sanitizeCustomName('\x00\n\t  '), null);
+  assert.equal(normalizeSlots({ 9: { name: 'oak_planks', count: 1, customName: '\x07Safe\x1fName' } }).storage.get(9).customName, 'SafeName');
+  assert.equal(planRoomClear({ ledger: makeFullStorage({ name: 'beef', count: 4 }), terrain: createTerrain({}, 63), pos: pos(0.5, 64, 0.5) }).ok, true);
+  assert.equal(planRoomClear({ ledger: makeFullStorage({ name: 'cooked_beef', count: 4 }), terrain: createTerrain({}, 63), pos: pos(0.5, 64, 0.5) }).ok, false);
 });

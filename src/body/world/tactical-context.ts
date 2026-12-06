@@ -170,7 +170,7 @@ export class TacticalContext {
     const goldPrefix=SURVIVAL_RULES_1201.NETHER_PEACE_ARMOR_PREFIX;
     let hasGoldArmor=false;
     for (let slot=5;slot<=8;slot++) {
-      const armor=ledger?.slots?.get(slot);
+      const armor=ledger?.item?.(slot) ?? ledger?.armorSlots?.get(slot) ?? ledger?.slots?.get(slot);
       if (armor?.name && String(armor.name).replace(/^minecraft:/,'').startsWith(goldPrefix)) {
         hasGoldArmor=true;
         break;

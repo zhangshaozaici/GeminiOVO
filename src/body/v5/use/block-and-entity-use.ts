@@ -1,4 +1,11 @@
-import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../../contracts/index.js';
+import {
+  ContractError,
+  ERROR_CODES as E,
+  EFFECT_CERTAINTY as FX,
+  getEntitySaddleState,
+  getVillagerData,
+  isEntityBaby,
+} from '../../../contracts/index.js';
 import { checkPiglinSensitivity, isHostileEntity, isPlayerEntity, isTamedEntity } from '../../../policy/index.js';
 import { blockProperties, cell, distance, hasSturdySupport, key, offset } from '../../navigation/terrain.js';
 
@@ -162,8 +169,8 @@ export async function executeEntityUse(driver: any, op: any, state: any) {
 
       // #78: Guard against opening trade windows on baby, unemployed (0), or nitwit (11) villagers
       if (entity.name === 'villager' && want.window !== false) {
-        const isBaby = entity.isBaby === true || entity.metadata?.[16] === true;
-        const vData = entity.villagerData ?? entity.metadata?.[18];
+        const isBaby = isEntityBaby(entity);
+        const vData = getVillagerData(entity);
         const rawProf = vData?.villagerProfession ?? vData?.profession ?? entity.profession ?? null;
         const nonTradableProf = rawProf === 0 || rawProf === 11 || rawProf === 'none' || rawProf === 'nitwit' ||
           rawProf === 'minecraft:none' || rawProf === 'minecraft:nitwit';
@@ -176,9 +183,7 @@ export async function executeEntityUse(driver: any, op: any, state: any) {
         return blocked('mount_not_tamed', { entityId: entity.id });
       }
       if ((entity.name === 'pig' || entity.name === 'strider') && posture !== 'sneak') {
-        const saddleIdx = entity.name === 'strider' ? 19 : 17;
-        const hasSaddleFlag = entity.metadata?.[saddleIdx];
-        if (hasSaddleFlag === false || hasSaddleFlag === 0) {
+        if (getEntitySaddleState(entity) === false) {
           return blocked('mount_missing_saddle', { entityId: entity.id });
         }
       }

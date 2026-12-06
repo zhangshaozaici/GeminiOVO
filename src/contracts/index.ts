@@ -12,6 +12,8 @@ export * from './log-hygiene.js';
 export * from './seed-knowledge.js';
 export * from './survival-rules.js';
 export * from './block-classes.js';
+export * from './entity-metadata-1201.js';
+export * from './food-catalog.js';
 
 import type { Vec3Like } from './validators.js';
 

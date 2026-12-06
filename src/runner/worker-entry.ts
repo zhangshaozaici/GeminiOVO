@@ -111,8 +111,32 @@ const bootstrap = (rpc: any, output: any, finish: any, specJSON: any, preloadCod
   const SyncFunction = Object.getPrototypeOf(function(){}).constructor;
   const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
   // Import/require gating runs via Acorn AST in the host process before IPC dispatch.
+  // Cache primordials before preload or user code can mutate shared prototypes/globals.
   const encode = JSON.stringify.bind(JSON), decode = JSON.parse.bind(JSON);
   const freeze = Object.freeze.bind(Object), values = Object.values.bind(Object);
+  const objectKeys = Object.keys, objectAssign = Object.assign, objectCreate = Object.create;
+  const fnCallBind = SyncFunction.prototype.bind.bind(SyncFunction.prototype.call);
+  const mapGet = fnCallBind(Map.prototype.get);
+  const mapSet = fnCallBind(Map.prototype.set);
+  const mapDelete = fnCallBind(Map.prototype.delete);
+  const mapHas = fnCallBind(Map.prototype.has);
+  const mapValues = fnCallBind(Map.prototype.values);
+  const weakMapGet = fnCallBind(WeakMap.prototype.get);
+  const weakMapSet = fnCallBind(WeakMap.prototype.set);
+  const weakMapHas = fnCallBind(WeakMap.prototype.has);
+  const promiseThen = fnCallBind(Promise.prototype.then);
+  const promiseResolve = Promise.resolve.bind(Promise);
+  const PromiseCtor = Promise;
+  const ErrorCtor = Error;
+  const StringCtor = String;
+  const arrayIsArray = Array.isArray;
+  const arrayMap = fnCallBind(Array.prototype.map);
+  const arrayJoin = fnCallBind(Array.prototype.join);
+  const arraySlice = fnCallBind(Array.prototype.slice);
+  const arrayPush = fnCallBind(Array.prototype.push);
+  const stringSlice = fnCallBind(String.prototype.slice);
+  const mathMin = Math.min, mathMax = Math.max, mathCeil = Math.ceil, mathFloor = Math.floor;
+  void mapValues;
   let tacticalJSON = 'null', currentTactical: any = null;
   function freezeFrame(value: any) {
     if (value && typeof value === 'object') {
@@ -125,34 +149,34 @@ const bootstrap = (rpc: any, output: any, finish: any, specJSON: any, preloadCod
   const pending = new Map();
   const rejected = new WeakMap();
   let seq = 0;
-  const mc = Object.create(null);
+  const mc = objectCreate(null);
   function invoke(id: any, args: any) {
-    return new Promise((resolve, reject) => {
+    return new PromiseCtor((resolve, reject) => {
       const n = ++seq;
-      pending.set(n, { resolve, reject });
-      try { rpc(n, id, encode(args) ?? 'null'); } catch (err) { pending.delete(n); reject(err); }
+      mapSet(pending, n, { resolve, reject });
+      try { rpc(n, id, encode(args) ?? 'null'); } catch (err) { mapDelete(pending, n); reject(err); }
     });
   }
   for (const id of spec.ids) {
     const [, group, method] = id.split('.');
-    const container = method ? (mc[group] ??= Object.create(null)) : mc;
+    const container = method ? (mc[group] ??= objectCreate(null)) : mc;
     const key = method ?? group;
-    if (typeof container !== 'object' || Object.hasOwn(container, key)) throw new Error('Capability path collision: ' + id);
-    container[key] = Object.freeze((args: any) => invoke(id, args));
+    if (typeof container !== 'object' || Object.hasOwn(container, key)) throw new ErrorCtor('Capability path collision: ' + id);
+    container[key] = freeze((args: any) => invoke(id, args));
   }
-  for (const value of Object.values(mc)) Object.freeze(value);
+  for (const value of values(mc)) freeze(value);
   const formatLogArg = (a: any) => {
     if (typeof a === 'string') return a;
     try {
       const encoded = encode(a);
-      return encoded === undefined ? String(a) : encoded;
+      return encoded === undefined ? StringCtor(a) : encoded;
     } catch {
-      try { return String(a); } catch { return '[unserializable]'; }
+      try { return StringCtor(a); } catch { return '[unserializable]'; }
     }
   };
   Object.defineProperties(globalThis, {
-    mc: { value: Object.freeze(mc) },
-    console: { value: Object.freeze({ log: (...args: any[]) => output(args.map(formatLogArg).join(' ')) }) },
+    mc: { value: freeze(mc) },
+    console: { value: freeze({ log: (...args: any[]) => output(arrayJoin(arrayMap(args, formatLogArg), ' ')) }) },
     __GET_TACTICAL: { value: () => {
       const json = readTactical();
       if (json !== tacticalJSON) {
@@ -170,7 +194,7 @@ const bootstrap = (rpc: any, output: any, finish: any, specJSON: any, preloadCod
     preloadFn();
     if (Object.hasOwn(globalThis, 'lib')) {
       Object.defineProperty(globalThis, 'lib', {
-        value: Object.freeze((globalThis as any).lib),
+        value: freeze((globalThis as any).lib),
         enumerable: true,
         configurable: false,
         writable: false,
@@ -178,18 +202,22 @@ const bootstrap = (rpc: any, output: any, finish: any, specJSON: any, preloadCod
     }
   }
   const settle = (json: any) => {
-    const { n, value, error } = decode(json), call = pending.get(n);
-    if (!call) return;
-    pending.delete(n);
+    const { n, value, error } = decode(json);
+    if (!mapHas(pending, n)) return;
+    const call = mapGet(pending, n);
+    mapDelete(pending, n);
     if (error) {
-      const err = Object.assign(new Error(error.message), error);
-      rejected.set(err, n); call.reject(err);
+      const err = objectAssign(new ErrorCtor(error.message), error);
+      weakMapSet(rejected, err, n); call.reject(err);
     } else call.resolve(value);
   };
   const fail = (e: any) => {
     let stack = '';
-    try { stack = typeof e?.stack === 'string' ? e.stack.slice(0, 1500) : ''; } catch {}
-    finish(false, String(e?.message ?? e), rejected.get(e), undefined, undefined, stack);
+    try { stack = typeof e?.stack === 'string' ? stringSlice(e.stack, 0, 1500) : ''; } catch {}
+    const failedCall = e !== null && (typeof e === 'object' || typeof e === 'function') && weakMapHas(rejected, e)
+      ? weakMapGet(rejected, e)
+      : undefined;
+    finish(false, StringCtor(e?.message ?? e), failedCall, undefined, undefined, stack);
   };
   // Work from the JSON representation: user getters/toJSON run only during the
   // original serialization. Each child gets a byte-independent character budget.
@@ -197,36 +225,39 @@ const bootstrap = (rpc: any, output: any, finish: any, specJSON: any, preloadCod
     const full = encode(value);
     if (full.length <= limit) return value;
     if (typeof value === 'string') {
-      let keep = Math.min(value.length - 1, limit);
+      let keep = mathMin(value.length - 1, limit);
       while (keep >= 0) {
-        const head = Math.ceil(keep / 2), tail = keep - head;
-        const s = value.slice(0, head) + '... (+' + (value.length - keep) + ' chars omitted)' + (tail ? value.slice(-tail) : '');
+        const head = mathCeil(keep / 2), tail = keep - head;
+        const s = stringSlice(value, 0, head) + '... (+' + (value.length - keep) + ' chars omitted)' + (tail ? stringSlice(value, -tail) : '');
         if (encode(s).length <= limit) return s;
         if (!keep) break;
-        keep = Math.floor(keep * .75);
+        keep = mathFloor(keep * .75);
       }
       return '...';
     }
     if (!value || typeof value !== 'object') return null;
-    const array = Array.isArray(value), keys = Object.keys(value), n = keys.length;
+    const array = arrayIsArray(value), keys = objectKeys(value), n = keys.length;
     let triedFull = false;
     for (let edge = 3; edge >= 0; edge--) {
-      const headCount = Math.min(edge, n);
-      const tailStart = edge > 0 ? Math.max(headCount, n - edge) : n;
-      const head = keys.slice(0, headCount), tail = keys.slice(tailStart);
-      const omitted = Math.max(0, n - head.length - tail.length);
+      const headCount = mathMin(edge, n);
+      const tailStart = edge > 0 ? mathMax(headCount, n - edge) : n;
+      const head = arraySlice(keys, 0, headCount), tail = arraySlice(keys, tailStart);
+      const omitted = mathMax(0, n - head.length - tail.length);
       if (omitted === 0) {
         if (triedFull) continue;
         triedFull = true;
       }
-      const out = array ? [] : Object.create(null);
-      for (const k of head) { if (array) out.push(null); else out[k] = null; }
+      const out = array ? [] : objectCreate(null);
+      for (let i = 0; i < head.length; i++) { if (array) arrayPush(out, null); else out[head[i]] = null; }
       if (omitted > 0) {
-        if (array) out.push('... (+' + omitted + ' items omitted)');
+        if (array) arrayPush(out, '... (+' + omitted + ' items omitted)');
         else out.__omitted__ = '+' + omitted + ' keys omitted';
       }
-      for (const k of tail) { if (array) out.push(null); else out[k] = null; }
-      const selected = [...head, ...tail], budget = Math.floor((limit - encode(out).length) / Math.max(1, selected.length)) + 4;
+      for (let i = 0; i < tail.length; i++) { if (array) arrayPush(out, null); else out[tail[i]] = null; }
+      const selected: string[] = [];
+      for (let i = 0; i < head.length; i++) arrayPush(selected, head[i]);
+      for (let i = 0; i < tail.length; i++) arrayPush(selected, tail[i]);
+      const budget = mathFloor((limit - encode(out).length) / mathMax(1, selected.length)) + 4;
       if ((selected.length && budget < 5) || encode(out).length > limit) continue;
       for (let i = 0; i < selected.length; i++) {
         const k = selected[i], index = i + (omitted > 0 && i >= head.length ? 1 : 0);
@@ -246,12 +277,12 @@ const bootstrap = (rpc: any, output: any, finish: any, specJSON: any, preloadCod
     if (text.length > limit) {
       const fallback = typeof json === 'string'
         ? '...'
-        : Array.isArray(json)
+        : arrayIsArray(json)
           ? ['... (+' + json.length + ' items omitted)']
-          : { __omitted__: '+' + Object.keys(json).length + ' keys omitted' };
+          : { __omitted__: '+' + objectKeys(json).length + ' keys omitted' };
       text = encode(fallback);
       if (text.length > limit) {
-        text = encode(typeof json === 'string' ? '' : Array.isArray(json) ? [json.length] : { __omitted__: Object.keys(json).length });
+        text = encode(typeof json === 'string' ? '' : arrayIsArray(json) ? [json.length] : { __omitted__: objectKeys(json).length });
       }
     }
     return finish(true, text, undefined, full.length, true);
@@ -262,7 +293,17 @@ const bootstrap = (rpc: any, output: any, finish: any, specJSON: any, preloadCod
       try {
         const body = '"use strict";\n' + arg + '\n//# sourceURL=user-script.js';
         const program = new AsyncFunction(body);
-        Promise.resolve().then(program).then(complete, fail).catch(fail);
+        const safeComplete = (v: unknown) => {
+          try { complete(v); } catch (err) { fail(err); }
+        };
+        promiseThen(promiseResolve(), () => {
+          try {
+            const ret = program();
+            promiseThen(ret, safeComplete, fail);
+          } catch (err) {
+            fail(err);
+          }
+        });
       } catch (err) {
         fail(err);
       }

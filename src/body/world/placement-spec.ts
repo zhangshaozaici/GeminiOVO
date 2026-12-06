@@ -1,4 +1,4 @@
-import { CROP_CATALOG, ContractError, ERROR_CODES as E } from '../../contracts/index.js';
+import { CROP_CATALOG, ContractError, ERROR_CODES as E, TWO_TALL_PLANTS } from '../../contracts/index.js';
 import { blockProperties, key, offset } from '../navigation/terrain.js';
 
 const HORIZONTAL_FACINGS = Object.freeze(['north', 'south', 'east', 'west']);
@@ -113,11 +113,6 @@ const LOOK_SAME_4WAY = new Set([
 ]);
 
 const ANVIL_90_CW = new Set(['anvil', 'chipped_anvil', 'damaged_anvil']);
-
-const TWO_TALL_PLANTS = new Set([
-  'sunflower', 'lilac', 'rose_bush', 'peony', 'tall_grass', 'large_fern',
-  'pitcher_plant', 'small_dripleaf',
-]);
 
 const CEILING_PLANTS = new Set([
   'spore_blossom', 'hanging_roots', 'weeping_vines', 'cave_vines',
