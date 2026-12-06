@@ -24,6 +24,8 @@ jobs:
         include:
           - os: windows-latest
             node: '24'
+          - os: windows-latest
+            node: '22'
           - os: ubuntu-latest
             node: '24'
           - os: ubuntu-latest
@@ -68,6 +70,7 @@ jobs:
             const staticLines = lines.filter((l) => l.includes("[verify:static]"));
             const staticPassed = staticLines.some((l) => l.includes("ALL ") && l.includes("PASSED"));
             const covAll = lines.find((l) => /all files\s*\|/.test(l)) ?? null;
+            const covMerge = lines.find((l) => l.includes("[coverage-merge]")) ?? null;
             const testSummaries = [];
             for (let i = 0; i < lines.length; i++) {
               if (/^\s*ℹ tests \d+/.test(lines[i])) {
@@ -108,6 +111,7 @@ jobs:
               `- **Static gate**: ${staticPassed ? "PASS" : "FAIL / NOT RUN"}`,
               ...(testSummaries.length ? testSummaries.map((s, idx) => `- **Suite #${idx + 1}**: \`${s}\``) : ["- **Test suites**: no summary recorded"]),
               ...(covAll ? [`- **Unit coverage**: \`${covAll.replace(/^\s*ℹ\s*/, "").trim()}\``] : []),
+              ...(covMerge ? [`- **Child V8 coverage**: \`${covMerge.trim()}\``] : []),
               "",
             ];
             if (failingExcerpt) {

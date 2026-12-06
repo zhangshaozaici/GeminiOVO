@@ -224,12 +224,22 @@ export class PrivateHttpServer {
     return this.sessions.size < this.maxSessions;
   }
   async listen(): Promise<this> {
-    await new Promise<void>((resolve,reject)=>{
-      const fail=(err: Error)=>{ this.server.off('listening',ready); reject(err); };
-      const ready=()=>{ this.server.off('error',fail); resolve(); };
-      this.server.once('error',fail).once('listening',ready).listen({ host:this.host,port:this.port,exclusive:true });
-    });
-    this.port=(this.server.address() as { port: number }).port; return this;
+    const requestedEphemeral = this.port === 0;
+    const FETCH_BAD_PORTS = new Set([6000, 6665, 6666, 6667, 6668, 6669, 6697, 10080]);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await new Promise<void>((resolve,reject)=>{
+        const fail=(err: Error)=>{ this.server.off('listening',ready); reject(err); };
+        const ready=()=>{ this.server.off('error',fail); resolve(); };
+        this.server.once('error',fail).once('listening',ready).listen({ host:this.host,port:this.port,exclusive:true });
+      });
+      const assigned = (this.server.address() as { port: number }).port;
+      if (!requestedEphemeral || !FETCH_BAD_PORTS.has(assigned) || attempt === 7) {
+        this.port = assigned;
+        return this;
+      }
+      await new Promise<void>((resolve) => this.server.close(() => resolve()));
+    }
+    return this;
   }
   proof(role: string, c: string, s: string): string {
     return createHmac('sha256',this.secret).update([role,c,s,PROTOCOL_VERSION,API_VERSION].join(':')).digest('hex');
