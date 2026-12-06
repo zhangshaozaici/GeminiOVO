@@ -14,6 +14,7 @@ import {
 import { ActionTxnManager, createMutationRecord } from '../../dist/body/action-txn.js';
 import { PlacementVerifier } from '../../dist/body/placement-verifier.js';
 import { installDismountFix } from '../../dist/body/navigation/dismount-physics.js';
+import { Executor } from '../../dist/body/navigation/executor.js';
 import { NavigationMovements } from '../../dist/body/navigation/movements.js';
 import { TerrainView, key } from '../../dist/body/navigation/terrain.js';
 import { CombatEvidenceTracker, combatEpisodeEvidence, resetCombatEpisodeEvidence } from '../../dist/body/combat/evidence.js';
@@ -649,4 +650,74 @@ test('Phase 2 Body Composition: trace relay via BODY_RELAY_EVENTS, setFallWaterL
   s.combat = { tracker: {}, closed: new Set() };
   assert.equal(s.combatState.activeEncounter, s.combat);
   await driver.disconnect();
+});
+
+test('P3A: Body trace emissions for PlacementVerifier (cat: fence) and navigation Executor (cat: nav)', async (t) => {
+  // 1. PlacementVerifier emits fence.hold, fence.release, and fence.expire
+  let now = 5000;
+  const { body, ledger } = createTestBody({ withWorld: true });
+  body._loadedCols.add('0,0');
+  const fenceTraces = [];
+  body.on('trace', (ev) => { if (ev?.cat === 'fence') fenceTraces.push(ev); });
+  const verifier = new PlacementVerifier(body, { timeoutMs: 20, uncertainTtlMs: 100, clock: () => now });
+  t.after(() => verifier.dispose());
+  const txn = new ActionTxnManager({ body, placementVerifier: verifier, ledger, defaultTimeoutMs: 20, settleMs: 10 });
+
+  // Hold -> late confirm release
+  const posRel = p(2, 64, 2);
+  await txn.run(
+    { writeCells: [posRel], timeoutMs: 15, match: (obs) => obs.changedBlocks.some((b) => b.afterState === 'stone') },
+    () => {},
+  );
+  body.emit('serverBlock', { epoch: 1, dimension: 'overworld', pos: posRel, state: 'stone', stateId: 1, properties: {} });
+  assert.deepEqual(fenceTraces.map((e) => e.event), ['fence.hold', 'fence.release']);
+
+  // Hold -> TTL expire
+  fenceTraces.length = 0;
+  const posExp = p(4, 64, 4);
+  await txn.run(
+    { writeCells: [posExp], timeoutMs: 15, match: (obs) => obs.changedBlocks.some((b) => b.afterState === 'stone') },
+    () => {},
+  );
+  now += 150;
+  assert.equal(verifier.pruneExpired(now), 1);
+  assert.deepEqual(fenceTraces.map((e) => e.event), ['fence.hold', 'fence.expire']);
+
+  // 2. Navigation Executor emits nav.replan_trigger and nav.local_repair
+  const navTraces = [];
+  const navBody = Object.assign(new EventEmitter(), { epoch: 2 });
+  navBody.on('trace', (ev) => { if (ev?.cat === 'nav') navTraces.push(ev); });
+  const terrain = new TerrainView({
+    rawBlock: ({ y }) => (y <= 63 ? 'stone' : 'air'),
+  });
+  const navBot = {
+    entity: { position: { x: 0.5, y: 64, z: 0.5 }, yaw: 0, pitch: 0, onGround: true, velocity: { x: 0, y: 0, z: 0 } },
+    entities: {},
+    setControlState() {},
+    clearControlStates() {},
+    lookAt: async () => {},
+  };
+  const ex = new Executor(
+    { bot: navBot, body: navBody, terrain, sleep: async () => {} },
+    { mode: 'safe', maxBreak: 0, maxPlace: 0 },
+    { epoch: 2, guard() {} },
+    { broken: 0, placed: 0, opened: 0 },
+  );
+  ex.correct();
+  ex.activeCorridor = { bounds: [-1, 63, -1, 2, 66, 2], hit: 0, interrupt() {} };
+  ex.invalidate({ x: 1, y: 64, z: 0 });
+  const plan = { seq: 0, view: terrain.cached(), path: [{ x: 1, y: 64, z: 0, from: { x: 0, y: 64, z: 0 } }] };
+  assert.equal(ex.snapshotChanged(plan, 0), true);
+  assert.equal(ex.snapshotChanged(plan, 0), true); // deduped on same changeSeq
+  await ex.recover({ x: 0, y: 64, z: 0 }, { x: 1, y: 64, z: 0 });
+
+  assert.deepEqual(
+    navTraces.map((e) => `${e.event}:${e.reason}`),
+    [
+      'nav.replan_trigger:forced_move_correction',
+      'nav.replan_trigger:corridor_changed',
+      'nav.replan_trigger:snapshot_changed',
+      'nav.local_repair:recover_step',
+    ],
+  );
 });

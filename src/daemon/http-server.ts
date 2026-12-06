@@ -2,8 +2,10 @@ import http from 'node:http';
 import { randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
 import { PROTOCOL_VERSION,API_VERSION,LIMITS,ContractError,ERROR_CODES as E,normalizeError } from '../contracts/index.js';
 import { renderMetricsReport } from './metrics-report.js';
+import type { FlightTraceRecordInput } from './flight-recorder.js';
 
 const nonce = (): string => randomBytes(32).toString('hex');
+const mintRequestId = (): string => 'req_' + randomBytes(4).toString('hex');
 const valid = (n: unknown): n is string => typeof n === 'string' && /^[0-9a-f]{64}$/.test(n);
 function deny(): never { throw new ContractError(E.AUTH_FAILED, 'Private Daemon authentication failed.'); }
 
@@ -26,6 +28,10 @@ export interface HttpSession {
   onDrain?: () => void;
 }
 
+export interface HttpTraceSink {
+  record: (input: FlightTraceRecordInput) => unknown;
+}
+
 export interface PrivateHttpServerOptions {
   core?: any;
   secret: string;
@@ -36,6 +42,7 @@ export interface PrivateHttpServerOptions {
   maxMissedHeartbeats?: number;
   maxSessions?: number;
   controllerHeartbeatTtlMs?: number;
+  trace?: HttpTraceSink | null;
 }
 
 export class PrivateHttpServer {
@@ -48,6 +55,7 @@ export class PrivateHttpServer {
   maxMissedHeartbeats!: number;
   maxSessions!: number;
   controllerHeartbeatTtlMs!: number;
+  trace: HttpTraceSink | null;
   pending: Map<string, PendingChallenge>;
   sessions: Map<string, HttpSession>;
   requests: Set<AbortController>;
@@ -63,6 +71,7 @@ export class PrivateHttpServer {
     maxMissedHeartbeats = 3,
     maxSessions = DEFAULT_MAX_SESSIONS,
     controllerHeartbeatTtlMs = DEFAULT_CONTROLLER_HEARTBEAT_TTL_MS,
+    trace = null,
   }: PrivateHttpServerOptions) {
     if (host!=='127.0.0.1' || !secret) throw new TypeError('A loopback address and shared secret are required.');
     const resolvedMaxSessions = Number.isSafeInteger(maxSessions) && maxSessions >= 1 ? maxSessions : DEFAULT_MAX_SESSIONS;
@@ -74,6 +83,7 @@ export class PrivateHttpServer {
       maxSessions: resolvedMaxSessions,
       controllerHeartbeatTtlMs: resolvedTtlMs,
     });
+    this.trace = trace ?? null;
     this.pending=new Map(); this.sessions=new Map(); this.requests=new Set();
     this.server=http.createServer((req,res)=>this.serve(req,res));
     this.server.requestTimeout=0;
@@ -82,11 +92,33 @@ export class PrivateHttpServer {
   attachCore(core: unknown): void {
     this.core = core;
   }
-  _destroySession(token: string, session: HttpSession): void {
+  _recordTrace(ev: Omit<FlightTraceRecordInput, 'cat'>): void {
+    const sink: HttpTraceSink | null | undefined = this.trace ?? this.core?.trace;
+    sink?.record?.({ cat: 'http', ...ev });
+  }
+  _destroySession(token: string, session: HttpSession, reason?: string): void {
+    const wasController = this.core?.controller === session.client;
     if (session.timer) clearInterval(session.timer);
     if (session.onDrain) session.lease.off('drain', session.onDrain);
     this.sessions.delete(token);
     this.core?.detach?.(session.client);
+    if (reason === 'controller_heartbeat_expired') {
+      this._recordTrace({
+        event: 'controller_heartbeat_expired',
+        level: 'warn',
+        ok: false,
+        reason: 'heartbeat_expired',
+        detail: { client: session.client, ttlMs: this.controllerHeartbeatTtlMs },
+      });
+    } else if (reason) {
+      this._recordTrace({
+        event: 'session_evicted',
+        level: 'warn',
+        ok: true,
+        reason,
+        detail: { client: session.client, wasController },
+      });
+    }
     if (!session.lease.destroyed) session.lease.destroy();
   }
   _reapStaleController(now = Date.now()): void {
@@ -95,7 +127,7 @@ export class PrivateHttpServer {
     for (const [token, session] of this.sessions) {
       if (session.client === controllerId) {
         if (now - session.lastHeartbeatAt > this.controllerHeartbeatTtlMs) {
-          this._destroySession(token, session);
+          this._destroySession(token, session, 'controller_heartbeat_expired');
         }
         return;
       }
@@ -106,7 +138,8 @@ export class PrivateHttpServer {
     if (Number.isFinite(this.controllerHeartbeatTtlMs) && this.controllerHeartbeatTtlMs > 0) {
       for (const [token, session] of [...this.sessions.entries()]) {
         if (now - session.lastHeartbeatAt > this.controllerHeartbeatTtlMs) {
-          this._destroySession(token, session);
+          const isCtrl = this.core?.controller === session.client;
+          this._destroySession(token, session, isCtrl ? 'controller_heartbeat_expired' : 'heartbeat_expired');
         }
       }
     }
@@ -122,7 +155,7 @@ export class PrivateHttpServer {
       }
     }
     if (oldestToken && oldestSession) {
-      this._destroySession(oldestToken, oldestSession);
+      this._destroySession(oldestToken, oldestSession, 'capacity_eviction');
     }
     return this.sessions.size < this.maxSessions;
   }
@@ -140,7 +173,15 @@ export class PrivateHttpServer {
   async serve(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const controller=new AbortController(); this.requests.add(controller);
     res.on('close',()=>controller.abort());
-    const reply=(code: number, data: unknown)=>{ if (!res.destroyed) res.writeHead(code,{ 'Content-Type':'application/json','Cache-Control':'no-store' }).end(JSON.stringify(data)); };
+    const reply=(code: number, data: unknown): { bytes: number; chars: number }=>{
+      if (res.destroyed) return { bytes: 0, chars: 0 };
+      const serialized = JSON.stringify(data);
+      res.writeHead(code,{ 'Content-Type':'application/json','Cache-Control':'no-store' }).end(serialized);
+      return { bytes: Buffer.byteLength(serialized, 'utf8'), chars: serialized.length };
+    };
+    let requestId: string | null = null;
+    let bodyTimedOut = false;
+    const callMetricsHook: { finalize: ((resBytes: number, resChars?: number) => void) | null } = { finalize: null };
     try {
       if (req.socket.remoteAddress!=='127.0.0.1' || req.headers.host!=='127.0.0.1:'+this.port ||
           (req.headers.origin!==undefined && req.headers.origin!=='http://'+req.headers.host)) deny();
@@ -157,7 +198,6 @@ export class PrivateHttpServer {
       }
       if (req.method!=='POST' || req.headers['content-type']!=='application/json') deny();
       const chunks: Buffer[]=[]; let bytes=0;
-      let bodyTimedOut = false;
       const bodyTimer = Number.isFinite(this.bodyTimeoutMs) && this.bodyTimeoutMs > 0
         ? setTimeout(() => {
             bodyTimedOut = true;
@@ -176,8 +216,9 @@ export class PrivateHttpServer {
       } finally {
         if (bodyTimer) clearTimeout(bodyTimer);
       }
+      const rawBody = Buffer.concat(chunks).toString('utf8');
       let data: any;
-      try { data=JSON.parse(Buffer.concat(chunks).toString()); }
+      try { data=JSON.parse(rawBody); }
       catch { throw new ContractError(E.BAD_ARGUMENT,'Expected JSON.'); }
       if (!data || typeof data!=='object') throw new ContractError(E.BAD_ARGUMENT,'Expected object.');
       if (req.url==='/challenge') {
@@ -217,6 +258,13 @@ export class PrivateHttpServer {
             !timingSafeEqual(Buffer.from(this.proof('client',c,s)),Buffer.from(data.proof))) deny();
         this._reapStaleController(now);
         if (this.sessions.size>=this.maxSessions && !this._evictForCapacity(now)) {
+          this._recordTrace({
+            event: 'session_evicted',
+            level: 'warn',
+            ok: false,
+            reason: E.LIMIT_EXCEEDED,
+            detail: { status: 429, sessions: this.sessions.size, maxSessions: this.maxSessions },
+          });
           reply(429,{
             ok:false,
             error:{ code:E.LIMIT_EXCEEDED, message:'Maximum concurrent Daemon sessions reached.', retryable:true },
@@ -244,6 +292,13 @@ export class PrivateHttpServer {
           if (res.writableNeedDrain) {
             missedHeartbeats++;
             if (missedHeartbeats >= this.maxMissedHeartbeats) {
+              this._recordTrace({
+                event: 'session_evicted',
+                level: 'warn',
+                ok: false,
+                reason: 'missed_heartbeats',
+                detail: { client, missedHeartbeats, maxMissedHeartbeats: this.maxMissedHeartbeats },
+              });
               clearInterval(session.timer);
               res.off('drain', onDrain);
               res.destroy();
@@ -256,8 +311,19 @@ export class PrivateHttpServer {
         res.once('close',()=>{
           clearInterval(session.timer);
           res.off('drain', onDrain);
-          if (this.sessions.get(token)===session) this.sessions.delete(token);
+          const stillActive = this.sessions.get(token)===session;
+          if (stillActive) this.sessions.delete(token);
+          const wasController = this.core?.controller === client;
           this.core?.detach?.(client);
+          if (stillActive && wasController) {
+            this._recordTrace({
+              event: 'controller_detach',
+              level: 'warn',
+              ok: true,
+              reason: 'socket_closed',
+              detail: { client },
+            });
+          }
         });
         req.setTimeout?.(0); res.setTimeout?.(0); req.socket?.setKeepAlive?.(true,30_000);
         res.writeHead(200,{
@@ -278,10 +344,20 @@ export class PrivateHttpServer {
         return;
       }
       if (req.url==='/detach') {
+        const wasController = this.core?.controller === session.client;
         clearInterval(session.timer);
         if (session.onDrain) session.lease.off('drain', session.onDrain);
         this.sessions.delete(token!);
         this.core.detach(session.client);
+        if (wasController) {
+          this._recordTrace({
+            event: 'controller_detach',
+            level: 'info',
+            ok: true,
+            reason: 'explicit_detach',
+            detail: { client: session.client },
+          });
+        }
         session.lease.end();
         reply(200,{});
         return;
@@ -308,23 +384,72 @@ export class PrivateHttpServer {
       if (deliveredQuerySeqs!==undefined && (!Array.isArray(deliveredQuerySeqs) || deliveredQuerySeqs.length>512 ||
           !deliveredQuerySeqs.every(seq=>Number.isSafeInteger(seq) && seq>0)))
         throw new ContractError(E.BAD_ARGUMENT,'Invalid delivered query sequence list.');
-      let compactEnvelope: any = null;
+      const explicitReqId =
+        typeof data?.args?.request_id === 'string' && data.args.request_id.trim().length > 0
+          ? data.args.request_id.trim()
+          : null;
+      requestId = explicitReqId ?? mintRequestId();
+      let compactEnvelope: unknown = null;
       const result=await this.core.call(data.name,data.args,{
         client:session.client,
         signal:AbortSignal.any([controller.signal,session.signal]),
+        requestId,
+        reqBytes: bytes,
+        reqChars: rawBody.length,
+        registerResponseMetrics: (cb: (resBytes: number, resChars?: number) => void) => {
+          callMetricsHook.finalize = cb;
+        },
         ...(delivered?{ delivered }:{}),
         ...(deliveredQuerySeqs?{ deliveredQuerySeqs }:{}),
         ...(desktopCompact?{
           desktopCompact:true,
           stateAck:data._state_ack,
-          onEnvelope:(env: any)=>{ compactEnvelope=env; },
+          onEnvelope:(env: unknown)=>{ compactEnvelope=env; },
         }:{}),
       });
-      reply(200,compactEnvelope && result && typeof result==='object' ? { ...result, _compact_envelope:compactEnvelope } : result);
+      const sent = reply(200,compactEnvelope && result && typeof result==='object' ? { ...result, _compact_envelope:compactEnvelope } : result);
+      callMetricsHook.finalize?.(sent.bytes, sent.chars);
+      callMetricsHook.finalize = null;
     } catch(err) {
       const error=normalizeError(err);
-      reply(error.code===E.AUTH_FAILED?403:error.code===E.VERSION_MISMATCH?409:400,{ error });
-    } finally { this.requests.delete(controller); }
+      if (bodyTimedOut) {
+        this._recordTrace({
+          event: 'body_timeout',
+          level: 'warn',
+          request_id: requestId,
+          ok: false,
+          reason: E.TIMEOUT,
+          detail: { status: 408, method: req.method ?? null, path: req.url ?? null, timeoutMs: this.bodyTimeoutMs },
+        });
+      } else if (error.code === E.AUTH_FAILED) {
+        this._recordTrace({
+          event: 'auth_failed',
+          level: 'warn',
+          request_id: requestId,
+          ok: false,
+          reason: E.AUTH_FAILED,
+          detail: { status: 403, method: req.method ?? null, path: req.url ?? null },
+        });
+      } else if (error.code === E.VERSION_MISMATCH) {
+        this._recordTrace({
+          event: 'version_mismatch',
+          level: 'warn',
+          request_id: requestId,
+          ok: false,
+          reason: E.VERSION_MISMATCH,
+          detail: { status: 409, method: req.method ?? null, path: req.url ?? null },
+        });
+      }
+      const sent = reply(error.code===E.AUTH_FAILED?403:error.code===E.VERSION_MISMATCH?409:400,{ error });
+      callMetricsHook.finalize?.(sent.bytes, sent.chars);
+      callMetricsHook.finalize = null;
+    } finally {
+      if (callMetricsHook.finalize) {
+        callMetricsHook.finalize(0, 0);
+        callMetricsHook.finalize = null;
+      }
+      this.requests.delete(controller);
+    }
   }
   async close(): Promise<void> {
     for (const c of this.requests) c.abort();

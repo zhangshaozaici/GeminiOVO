@@ -1,7 +1,11 @@
 import { appendFileSync, mkdirSync, statSync } from 'node:fs';
 import { appendFile, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { rotateLogIfNeeded, rotateLogIfNeededSync, type TraceEvent, type TraceRecordInput } from '../contracts/index.js';
+import { rotateLogIfNeeded, rotateLogIfNeededSync, type TraceCategory, type TraceEvent, type TraceRecordInput } from '../contracts/index.js';
+
+export type FlightTraceCategory = TraceCategory | 'http' | 'runner' | 'fence';
+export type FlightTraceEvent = Omit<TraceEvent, 'cat'> & { cat: FlightTraceCategory };
+export type FlightTraceRecordInput = Omit<TraceRecordInput, 'cat'> & { cat: FlightTraceCategory };
 
 const DEFAULT_FLUSH_INTERVAL_MS = 200;
 const DEFAULT_BATCH_SIZE = 64;
@@ -86,7 +90,7 @@ export function sanitizeTraceDetail(
   return { _truncated: true, bytes, preview: json.slice(0, previewCap) };
 }
 
-function isUrgentEvent(input: TraceRecordInput): boolean {
+function isUrgentEvent(input: FlightTraceRecordInput): boolean {
   if (input.urgent === true) return true;
   if (URGENT_EVENTS.has(input.event)) return true;
   if (input.reason && URGENT_REASONS.has(input.reason)) return true;
@@ -103,7 +107,7 @@ export class FlightRecorder {
   private readonly recentCapacity: number;
   private readonly getEpoch: () => number;
   private pending: string[] = [];
-  private ring: TraceEvent[] = [];
+  private ring: FlightTraceEvent[] = [];
   private timer: ReturnType<typeof setTimeout> | null = null;
   private flushChain: Promise<void> = Promise.resolve();
   private estimatedBytes = 0;
@@ -136,8 +140,8 @@ export class FlightRecorder {
     }
   }
 
-  record(input: TraceRecordInput): TraceEvent {
-    const entry: TraceEvent = {
+  record(input: FlightTraceRecordInput): FlightTraceEvent {
+    const entry: FlightTraceEvent = {
       ts: new Date().toISOString(),
       level: input.level ?? 'info',
       epoch: typeof input.epoch === 'number' && Number.isFinite(input.epoch) ? input.epoch : this.getEpoch(),
@@ -177,7 +181,7 @@ export class FlightRecorder {
     return entry;
   }
 
-  recent(limit = 15): TraceEvent[] {
+  recent(limit = 15): FlightTraceEvent[] {
     const count = Math.max(0, Math.min(limit, this.ring.length));
     return count === 0 ? [] : this.ring.slice(-count);
   }

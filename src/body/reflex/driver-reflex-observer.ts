@@ -35,6 +35,8 @@ import {
   xyz,
 } from '../world/driver-helpers.js';
 
+const WATER_REFLEX_INTERVAL_MS = 120;
+
 export class DriverReflexObserver {
   readonly driver: MineflayerDriverHost;
 
@@ -559,7 +561,7 @@ export class DriverReflexObserver {
       };
       const bagItems = this.getItems(bot, 9, 45);
       const armorUpgrade = chooseBetterArmor(bagItems, equipment, { dimension: dim });
-      defCache = s._defenseCache = { key: cacheKey, equipment, bagItems, armorUpgrade };
+      defCache = s._defenseCache = { key: cacheKey, equipment, bagItems, armorUpgrade, kitStateKey: null, kit: null };
     }
     const { equipment, bagItems, armorUpgrade } = defCache;
     const episodeStore = s._combatEpisodeStore ??= createCombatEpisodeStore(this.driver.autonomy?.unreachableCache);
@@ -567,10 +569,16 @@ export class DriverReflexObserver {
     const itemCd = typeof this.driver.itemCooldownRemainingMs === 'function' ? this.driver.itemCooldownRemainingMs('shield', now) : 0;
     const shieldCooldownMs = Math.max(reblockCd, itemCd);
     const terrain = this.driver.terrain().cached(), leash = this.driver.activeLeash(bot);
-    const kit = buildFullCombatKit({
-      items: bagItems, equipment, foodsByName: this.driver.data.foodsByName,
-      shieldRaised: s.shieldRaised, shieldCooldownMs,
-    });
+    const kitStateKey = `${s.shieldRaised ? 1 : 0}|${shieldCooldownMs > 0 ? 1 : 0}`;
+    let kit = defCache.kitStateKey === kitStateKey ? defCache.kit : null;
+    if (!kit) {
+      kit = buildFullCombatKit({
+        items: bagItems, equipment, foodsByName: this.driver.data.foodsByName,
+        shieldRaised: s.shieldRaised, shieldCooldownMs,
+      });
+      defCache.kit = kit;
+      defCache.kitStateKey = kitStateKey;
+    }
     const plan = evaluateDefenseIntent({
       threatSample, pos, terrain, liveEntities: bot.entities, entitiesByName: defs,
       kit, episodeStore, armorUpgrade, defensiveEditAllowance: this.driver.profile?.defensiveEditAllowance ?? 0,
@@ -896,17 +904,19 @@ export class DriverReflexObserver {
     const sectionChanged = sectionRevNow !== s.lastReflexSectionRev;
     const playerGazePending = Boolean(s.gazeCandidate && !s.idleAloneSince && (now - s.gazeCandidate.since) >= 300 &&
       (now - (s.lastGazeAt ?? -Infinity)) >= 2000 && s.gazeCandidate.player?.id !== s._lastProposedGazeId);
+    const inWaterNow = Boolean(bot.entity.isInWater);
+    const waterEntered = inWaterNow && s.lastReflexInWater === false;
+    const effectiveIntervalMs = inWaterNow ? WATER_REFLEX_INTERVAL_MS : ROUTINE_REFLEX_INTERVAL_MS;
     const fastHazard = Boolean(
       bot.entity.isInLava ||
-      bot.entity.isInWater ||
       bot.entity.isOnFire ||
       (bot.oxygenLevel ?? 20) < 20 ||
       (bot.entity.velocity?.y ?? 0) < -0.55,
     );
     const defs = this.driver.data.entitiesByName;
-    if (!forceEval && !fastHazard && !vitalsChanged && !damageBypass && !nearMutationBypass &&
+    if (!forceEval && !fastHazard && !waterEntered && !vitalsChanged && !damageBypass && !nearMutationBypass &&
         !sectionChanged && !spawnChanged && !playerGazePending &&
-        sinceEval >= 0 && sinceEval < ROUTINE_REFLEX_INTERVAL_MS) {
+        sinceEval >= 0 && sinceEval < effectiveIntervalMs) {
       const amb = s.ambience;
       const weatherNow = (bot.thunderState > 0) ? 'thunder' : (bot.isRaining || bot.rainState > 0) ? 'rain' : 'clear';
       const dayPhaseNow = dayPhaseFromTime(bot.time?.timeOfDay);
@@ -1050,12 +1060,13 @@ export class DriverReflexObserver {
     s._seenCloseHostiles = currentCloseHostiles;
     s._seenFusingCreepers = currentFusingCreepers;
     const { hazard, breath } = this.sampleReflexMotion(motion);
-    if (!forceEval && !hazard && !vitalsChanged && !damageBypass && !nearMutationBypass && !sectionChanged &&
-        !spawnChanged && !hasNewCloseHostile && !hasNewFusingCreeper && !playerGazePending && sinceEval >= 0 && sinceEval < ROUTINE_REFLEX_INTERVAL_MS) {
+    if (!forceEval && !hazard && !waterEntered && !vitalsChanged && !damageBypass && !nearMutationBypass && !sectionChanged &&
+        !spawnChanged && !hasNewCloseHostile && !hasNewFusingCreeper && !playerGazePending && sinceEval >= 0 && sinceEval < effectiveIntervalMs) {
       this._sampleTactical(s, bot, t, now, s.lastThreatSample, dropsWithin6, sectionRevNow);
       return;
     }
     s.lastReflexEvalAt = now;
+    s.lastReflexInWater = inWaterNow;
     s.lastReflexHealth = bot.health;
     s.lastReflexFood = bot.food;
     s.lastReflexOxygen = bot.oxygenLevel ?? null;

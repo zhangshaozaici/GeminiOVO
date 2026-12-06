@@ -30,8 +30,8 @@ interface PrewarmSpec {
   globals: string[];
 }
 
-const MAX_PRELOAD_CACHE = 12;
-const MAX_STANDBY_RSS_BYTES = 256 * 1024 * 1024;
+const MAX_PRELOAD_CACHE = 6;
+const MAX_STANDBY_RSS_BYTES = 144 * 1024 * 1024;
 const MAX_STACK_CHARS = 1500;
 const REALM_GLOBALS = (
   'globalThis Infinity NaN undefined Object Array Number Boolean String Symbol BigInt Date Promise ' +
@@ -353,12 +353,12 @@ function scheduleStandbyPrewarm() {
 
 process.on('message', (frame: any) => {
   if (frame.type === 'reply') {
-    const { n, value, error, tactical } = frame;
+    const { n, resJson, value, error, tactical } = frame;
     pendingCalls.delete(n);
     const deliver = currentJob?.deliver;
     if (typeof deliver === 'function') {
       updateTactical(currentJob, tactical);
-      deliver(JSON.stringify({ n, value, error }));
+      deliver(typeof resJson === 'string' ? resJson : JSON.stringify({ n, value, error }));
     }
     return;
   }
@@ -415,7 +415,7 @@ process.on('message', (frame: any) => {
     }
     pendingCalls.add(n);
     if (json.length > MAX_FRAME) { send({ type: 'call', n, id, oversize: true }); return; }
-    send({ type: 'call', n, id, args: JSON.parse(json) });
+    send({ type: 'call', n, id, argsJson: json });
   }
   function log(line: any) {
     if (done || currentJob !== job) return;

@@ -12,6 +12,14 @@ const isTarget=(name: any)=>name?.endsWith('_ore') || name==='ancient_debris';
 const isFire=(b: any)=>['fire','soul_fire','campfire','soul_campfire','magma_block'].includes(b.name);
 const open=(b: any)=>b.loaded && !b.fenced && !b.isWater && !b.isHazard && !b.shapes.length;
 
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object') {
+    for (const v of Object.values(value as Record<string, unknown>)) deepFreeze(v);
+    Object.freeze(value);
+  }
+  return value;
+}
+
 export function journeyHints(lastDeathHint: any,home: any) {
   return {
     ...(lastDeathHint && {lastDeathHint}),
@@ -54,6 +62,8 @@ export class TacticalContext {
   declare targetCoverage: any;
   declare revision: any;
   declare frame: any;
+  private _cachedSnapshotRev = -1;
+  private _cachedSnapshot: unknown = null;
 
   constructor() {
     this.rev=0;
@@ -67,7 +77,12 @@ export class TacticalContext {
     return this.dirty || revision!==this.revision || now<this.frame.sampledAt || now-this.frame.sampledAt>=interval;
   }
   read(epoch: any,dimension: any) {
-    return !this.dirty && this.frame?.epoch===epoch && this.frame.dimension===dimension ? structuredClone(this.frame) : null;
+    if (this.dirty || this.frame?.epoch!==epoch || this.frame.dimension!==dimension) return null;
+    if (this._cachedSnapshotRev !== this.frame.rev || this._cachedSnapshot === null) {
+      this._cachedSnapshot = deepFreeze(structuredClone(this.frame));
+      this._cachedSnapshotRev = this.frame.rev;
+    }
+    return this._cachedSnapshot;
   }
   rememberTargets(matches: any,feet: any) {
     if (!feet || !matches?.length) return;
@@ -113,9 +128,13 @@ export class TacticalContext {
     this.dirty=true;
   }
   sample({epoch,dimension,now,entity,terrain:t,world,query,ledger,data,drops=[],threatSample,revision,lastDeathHint,home,ultrawarm=false}: Record<string, any>) {
+    const readXYZ = typeof t.atXYZ === 'function'
+      ? (x: number, y: number, z: number) => t.atXYZ(x, y, z)
+      : (x: number, y: number, z: number) => t.at({ x, y, z });
     const {feet,eyeHeight}=WorldGeometry.pose(entity);
-    const here=cell(feet), foot=t.at(here), eye=offset(feet,0,eyeHeight,0);
-    const below=t.at(offset(here,0,-1,0));
+    const here=cell(feet), hx=here.x, hy=here.y, hz=here.z;
+    const foot=readXYZ(hx,hy,hz), eye=offset(feet,0,eyeHeight,0);
+    const below=readXYZ(hx,hy-1,hz);
     const contact=foot.isHazard ? foot.name :
       feet.y-here.y<.05 && below.isHazard && below.maxY===1 ? below.name : null;
     const yaw=Number.isFinite(entity.yaw)?entity.yaw:0, pitch=Number.isFinite(entity.pitch)?entity.pitch:0;
@@ -124,33 +143,40 @@ export class TacticalContext {
     const add=(block: any,pos: any)=>known.set(key(pos),{block,pos});
     const loaded=new Set(), chunks=new Set();
     let loadedCells=0,cells=0,nearbyLava=false,nearbyWater=false,nearFire=false;
-    for (let dx=-RADIUS;dx<=RADIUS;dx++) for (let dz=-RADIUS;dz<=RADIUS;dz++) {
-      const col=offset(here,dx,0,dz), chunk=`${Math.floor(col.x/16)},${Math.floor(col.z/16)}`;
-      chunks.add(chunk);
-      for(let dy=-2;dy<=3;dy++){
-        const pos=offset(col,0,dy,0), b=t.at(pos);
-        cells++;
-        if (!b.loaded || b.fenced) continue;
-        loaded.add(chunk);loadedCells++;
-        nearbyLava||=b.isLava;nearbyWater||=b.isWater;nearFire||=isFire(b);
-        if (isTarget(b.name)) add(b.name,pos);
+    for (let dx=-RADIUS;dx<=RADIUS;dx++) {
+      const wx=hx+dx, cx=wx>>4;
+      for (let dz=-RADIUS;dz<=RADIUS;dz++) {
+        const wz=hz+dz, chunk=`${cx},${wz>>4}`;
+        chunks.add(chunk);
+        for(let dy=-2;dy<=3;dy++){
+          const wy=hy+dy, b=readXYZ(wx,wy,wz);
+          cells++;
+          if (!b.loaded || b.fenced) continue;
+          loaded.add(chunk);loadedCells++;
+          nearbyLava||=b.isLava;nearbyWater||=b.isWater;nearFire||=isFire(b);
+          if (isTarget(b.name)) add(b.name,{x:wx,y:wy,z:wz});
+        }
       }
     }
     for(const c of cachedScanColumns(world,query,here,RADIUS)){
       nearbyLava||=c.hazard==='lava';nearFire||=c.hazard==='fire';nearbyWater||=c.water;
-      if(c.block && t.at(c.pos).name===c.block) add(c.block,c.pos);
+      if(c.block && readXYZ(c.pos.x,c.pos.y,c.pos.z).name===c.block) add(c.block,c.pos);
     }
     const loadedRatio=loadedCells/cells;
     let headroom=0;
-    for(let y=1;y<=4 && open(t.at(offset(here,0,y,0)));y++) headroom++;
-    const openNeighbors=SIDES.filter(([x,z])=>open(t.at(offset(here,x,0,z))) && open(t.at(offset(here,x,1,z)))).length;
-    const fluidAhead=[1,2].map(n=>t.at(offset(feet,-n*Math.sin(yaw),0,-n*Math.cos(yaw))))
+    for(let y=1;y<=4 && open(readXYZ(hx,hy+y,hz));y++) headroom++;
+    const openNeighbors=SIDES.filter(([x,z])=>open(readXYZ(hx+x,hy,hz+z)) && open(readXYZ(hx+x,hy+1,hz+z))).length;
+    const fluidAhead=[1,2].map(n=>readXYZ(feet.x-n*Math.sin(yaw),feet.y,feet.z-n*Math.cos(yaw)))
       .find(b=>b.isWater || b.isLava);
     const geometry=new WorldGeometry(t), pose={feet,eyeHeight,width:entity.width,height:entity.height};
     const targets=[...known.values()].map(m=>({...m,dist:distance(feet,offset(m.pos,.5,.5,.5))}))
-      .filter(m=>m.dist<=10 && t.at(m.pos).name===m.block && !t.at(m.pos).fenced)
+      .filter(m=>{
+        if (m.dist>10) return false;
+        const b=readXYZ(m.pos.x,m.pos.y,m.pos.z);
+        return b.name===m.block && !b.fenced;
+      })
       .sort((a,b)=>a.dist-b.dist).slice(0,8).map(m=>{
-        const exposed=([...SIDES.map(([x,z])=>[x,0,z]),[0,1,0],[0,-1,0]] as [number,number,number][]).some(d=>open(t.at(offset(m.pos,...d))));
+        const exposed=([...SIDES.map(([x,z])=>[x,0,z]),[0,1,0],[0,-1,0]] as [number,number,number][]).some(d=>open(readXYZ(m.pos.x+d[0],m.pos.y+d[1],m.pos.z+d[2])));
         return {...m,dist:Number(m.dist.toFixed(2)),state:geometry.hit('dig',pose,m.pos)?'visible':exposed?'exposed':'indexed'};
       });
     const threats=threatSample?.threats??[];

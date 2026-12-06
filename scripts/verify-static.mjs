@@ -29,7 +29,7 @@ const TEST_DIR = resolve(ROOT, 'test');
 
 // Ratchet ceiling for type-position `any` tokens in `src/**/*.ts` (excluding `.d.ts`).
 // Only lower this ceiling as `any` annotations are eliminated; never raise it.
-export const MAX_EXPLICIT_ANY = 7042;
+export const MAX_EXPLICIT_ANY = 7037;
 export const UNIT_TEST_SOFT_MAX_LINES = 900;
 export const UNIT_TEST_HARD_MAX_LINES = 1000;
 

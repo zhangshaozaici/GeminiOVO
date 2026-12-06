@@ -366,7 +366,8 @@ export class DiagnosticLedger {
   }
 }
 
-const DEFAULT_QUIESCE_TIMEOUT_MS = 18;
+const DEFAULT_QUIESCE_TIMEOUT_MS = 100;
+const MAX_QUIESCE_TIMEOUT_MS = 250;
 const DEFAULT_MAX_WORKER_RSS_BYTES = 192 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT_MS = 25_000;
 
@@ -380,6 +381,7 @@ export class ScriptRunner {
   maxWorkerRssBytes: number;
   overrideDir: string | null | undefined;
   onOverrideLoaded: ((details: PlaybookOverrideDetail[]) => void) | null;
+  onTrace: ((event: Record<string, unknown>) => void) | null;
   pendingHandoff: Promise<any> | null = null;
 
   constructor({
@@ -392,6 +394,7 @@ export class ScriptRunner {
     maxWorkerRssBytes=DEFAULT_MAX_WORKER_RSS_BYTES,
     overrideDir,
     onOverrideLoaded=null,
+    onTrace=null,
   }: Record<string, any>={}) {
     this.engine=engine; this.wallMs=Math.min(wallMs,LIMITS.RUN_SCRIPT_WALL_MS);
     this.idleTimeoutMs=(idleTimeoutMs===null || idleTimeoutMs===0)
@@ -401,10 +404,13 @@ export class ScriptRunner {
     this.returnedMaxChars=Number.isSafeInteger(returnedMaxChars) && returnedMaxChars>=16
       ? Math.min(returnedMaxChars,LIMITS.RETURNED_MAX_CHARS)
       : LIMITS.RETURNED_MAX_CHARS;
-    this.quiesceTimeoutMs=Number.isFinite(quiesceTimeoutMs) && quiesceTimeoutMs>0 ? Math.min(quiesceTimeoutMs,19) : DEFAULT_QUIESCE_TIMEOUT_MS;
+    this.quiesceTimeoutMs=Number.isFinite(quiesceTimeoutMs) && quiesceTimeoutMs>0
+      ? Math.min(quiesceTimeoutMs,MAX_QUIESCE_TIMEOUT_MS)
+      : DEFAULT_QUIESCE_TIMEOUT_MS;
     this.maxWorkerRssBytes=Number.isFinite(maxWorkerRssBytes) && maxWorkerRssBytes>0 ? maxWorkerRssBytes : DEFAULT_MAX_WORKER_RSS_BYTES;
     this.overrideDir=overrideDir;
     this.onOverrideLoaded=typeof onOverrideLoaded==='function' ? onOverrideLoaded : null;
+    this.onTrace=typeof onTrace==='function' ? onTrace : null;
   }
   close() { return this.engine?.close?.(); }
   // Only a runnable local successor needs to wait for the spare; the receipt is already ready.
@@ -574,6 +580,18 @@ export class ScriptRunner {
     let softYielded=false, softYieldPromise: any=null;
     let child: any, wallTimer: any, idleTimer: ReturnType<typeof setTimeout> | undefined;
     let inFlightRpcs = 0;
+    const emitTrace = (event: Record<string, unknown>) => {
+      const primary = typeof inv.onTrace === 'function' ? inv.onTrace : this.onTrace;
+      const engineTrace = this.engine instanceof ChildProcessEngine && typeof this.engine.onTrace === 'function'
+        ? this.engine.onTrace
+        : null;
+      if (typeof primary === 'function') {
+        try { primary(event); } catch { /* ignore trace sink errors */ }
+      }
+      if (engineTrace && engineTrace !== primary) {
+        try { engineTrace(event); } catch { /* ignore trace sink errors */ }
+      }
+    };
     const clearIdleTimer = () => {
       if (idleTimer !== undefined) {
         clearTimeout(idleTimer);
@@ -585,6 +603,15 @@ export class ScriptRunner {
       if (effectiveIdleTimeoutMs === null || terminal || draining || inFlightRpcs > 0) return;
       idleTimer = setTimeout(() => {
         if (terminal || draining || inFlightRpcs > 0) return;
+        emitTrace({
+          cat: 'runner',
+          event: 'runner.idle_timeout',
+          level: 'warn',
+          ok: false,
+          reason: 'idle_timeout',
+          ms: effectiveIdleTimeoutMs,
+          detail: { pid: child?.pid ?? null, idleTimeoutMs: effectiveIdleTimeoutMs },
+        });
         end(J.ERROR, new ContractError(E.TIMEOUT, `Runner IPC inactivity timeout (${effectiveIdleTimeoutMs}ms) reached.`));
       }, effectiveIdleTimeoutMs);
     };
@@ -636,7 +663,15 @@ export class ScriptRunner {
       if (finalizing) {
         if (state!==J.OK || error) {
           canceledDuringFinalize=true;
-          child.kill();
+          emitTrace({
+            cat: 'runner',
+            event: 'runner.kill',
+            level: 'warn',
+            ok: false,
+            reason: error?.code ?? state,
+            detail: { pid: child?.pid ?? null, state, canceledDuringFinalize: true },
+          });
+          child.kill('__runner_traced__');
         }
         return;
       }
@@ -646,7 +681,15 @@ export class ScriptRunner {
       const mayPool=state===J.OK && !error && !inFlightWrite && hostPendingAtDone===0 && typeof child.release==='function';
       if (!mayPool) {
         finish(state,error,logged);
-        child.kill();
+        emitTrace({
+          cat: 'runner',
+          event: 'runner.kill',
+          level: 'warn',
+          ok: false,
+          reason: error?.code ?? state,
+          detail: { pid: child?.pid ?? null, state, hostPendingAtDone },
+        });
+        child.kill('__runner_traced__');
         return;
       }
       finalizing=true;
@@ -654,8 +697,38 @@ export class ScriptRunner {
       const handoff=waitForQuiesce().then(frame=>{
         finalizing=false;
         if (canceledDuringFinalize) return;
-        if (isQuiescentWorker(frame)) child.release();
-        else child.kill();
+        if (isQuiescentWorker(frame)) {
+          child.release();
+        } else {
+          const rssExceeded = Boolean(frame && Number.isFinite(frame.rssBytes) && frame.rssBytes > this.maxWorkerRssBytes);
+          if (rssExceeded) {
+            emitTrace({
+              cat: 'runner',
+              event: 'runner.rss_evict',
+              level: 'warn',
+              ok: false,
+              reason: 'rss_limit',
+              detail: { pid: child?.pid ?? null, rssBytes: frame.rssBytes, maxWorkerRssBytes: this.maxWorkerRssBytes },
+            });
+          }
+          const killReason = rssExceeded
+            ? 'rss_evict'
+            : (!frame ? 'quiesce_timeout' : frame.tainted ? 'tainted' : frame.pendingRpc > 0 ? 'pending_rpc' : 'unhealthy');
+          emitTrace({
+            cat: 'runner',
+            event: 'runner.kill',
+            level: 'warn',
+            ok: false,
+            reason: killReason,
+            detail: {
+              pid: child?.pid ?? null,
+              rssBytes: frame?.rssBytes ?? null,
+              pendingRpc: frame?.pendingRpc ?? null,
+              tainted: frame?.tainted ?? null,
+            },
+          });
+          child.kill('__runner_traced__');
+        }
       }).finally(()=>{
         if (this.pendingHandoff===handoff) this.pendingHandoff=null;
       });
@@ -672,12 +745,13 @@ export class ScriptRunner {
       if (!a || !b) return false;
       return a.epoch === b.epoch && a.dimension === b.dimension && a.rev === b.rev;
     };
-    const perform=async ({n,id,args,oversize}: any)=>{
+    const perform=async ({n,id,args,argsJson,oversize}: any)=>{
       if (terminal || draining) return;
       const write=kinds.get(id)==='write';
       const op={signal:controller.signal,...(inv.mutationRecord && { mutationRecord:inv.mutationRecord })};
       let started=false;
       let targetKey=null;
+      let resolvedArgs: unknown = args;
       const reply=(fields: any)=>{
         if (draining || terminal) return;
         const nextTac = inv.getTactical?.();
@@ -692,7 +766,14 @@ export class ScriptRunner {
       try {
         if (!kinds.has(id)) throw new ContractError(E.API_UNKNOWN,'Capability not allowed.');
         if (oversize) throw new ContractError(E.BAD_ARGUMENT,'RPC argument too large.');
-        const valid=validateCapabilityArgs(id,args??undefined);
+        if (resolvedArgs === undefined && typeof argsJson === 'string') {
+          try {
+            resolvedArgs = JSON.parse(argsJson);
+          } catch {
+            throw new ContractError(E.BAD_ARGUMENT, 'Malformed RPC argument JSON.');
+          }
+        }
+        const valid=validateCapabilityArgs(id,resolvedArgs??undefined);
         if (id==='mc.say' && say_calls>=LIMITS.SCRIPT_MAX_SAY_CALLS) {
           const blockedSay={ status:'blocked',sent:false,text:valid.text,effects:FX.CONFIRMED,reason:'say_limit' };
           reply({ value:blockedSay });
@@ -799,7 +880,7 @@ export class ScriptRunner {
         writeFenced ||= unresolved || (started && error.code===E.UNCONFIRMED_EFFECT);
         const certainty=unresolved ? FX.UNKNOWN : failureEffects(started,error,detail);
         failures.set(n,error); account(certainty);
-        const pos=posOf(args), at=detail.at??detail.pos??pos;
+        const pos=posOf(resolvedArgs), at=detail.at??detail.pos??pos;
         const row=summary(id,{},detail);
         row.error={code:error.code,message:error.message};
         Object.assign(row,{hint:error.hint,effects:certainty,firstPos:pos,lastPos:pos});
@@ -904,7 +985,24 @@ export class ScriptRunner {
         Promise.allSettled([...tasks]).then(()=>end(error?J.ERROR:J.OK,error,failures.has(frame.failedCall)));
       }
     };
-    child=this.engine.start(receive);
+    const runnerTrace = typeof inv.onTrace === 'function' ? inv.onTrace : this.onTrace;
+    if (this.engine instanceof ChildProcessEngine) {
+      child = this.engine.start(receive, runnerTrace ? { onTrace: runnerTrace } : undefined);
+    } else {
+      child = this.engine.start(receive);
+      if (runnerTrace && (child.prewarmOutcome === 'cold' || child.prewarmOutcome === 'fallback')) {
+        try {
+          runnerTrace({
+            cat: 'runner',
+            event: 'runner.cold_fork',
+            level: 'info',
+            ok: true,
+            reason: child.prewarmOutcome,
+            detail: { pid: child.pid ?? null, prewarmOutcome: child.prewarmOutcome },
+          });
+        } catch { /* ignore trace sink errors */ }
+      }
+    }
     if (!terminal) {
       if (effectiveWallMs<=0) {
         end(J.ERROR,new ContractError(E.TIMEOUT,'Runner wall-clock limit reached.'));

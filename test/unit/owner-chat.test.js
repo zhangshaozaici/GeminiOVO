@@ -258,7 +258,8 @@ test('async body.chat settlement/rejection, SPAWNING deferral, cancelPendingAcks
   assert.deepEqual([q1.local_acked, q1.local_answer_pending], [false, true]);
   rejGate.reject(new Error('send_fail'));
   await flush();
-  assert.deepEqual([q1.local_answer_pending, q1.local_answered], [undefined, false]);
+  const q1After = core.events.rows.at(-1).event;
+  assert.deepEqual([q1After.local_answer_pending, q1After.local_answered], [undefined, false]);
 
   const resGate = Promise.withResolvers();
   body.chat = (line) => resGate.promise.then(() => origChat(line));
@@ -266,7 +267,8 @@ test('async body.chat settlement/rejection, SPAWNING deferral, cancelPendingAcks
   const q2 = core.events.rows.at(-1).event;
   assert.equal(q2.local_acked, false);
   resGate.resolve(); await flush(); await flush();
-  assert.deepEqual([q2.local_acked, q2.local_answered, q2.local_ack_text.length > 0], [true, true, true]);
+  const q2After = core.events.rows.at(-1).event;
+  assert.deepEqual([q2After.local_acked, q2After.local_answered, q2After.local_ack_text.length > 0], [true, true, true]);
 
   // SPAWNING queues Tier-1 reply and flushes asynchronously on READY; cancelPendingAcks suppresses specific seq.
   tick(5000);
@@ -285,7 +287,7 @@ test('async body.chat settlement/rejection, SPAWNING deferral, cancelPendingAcks
   spawnGate.resolve(); await flush();
   assert.deepEqual([core.state, qSpawn.local_acked], ['ready', false]);
   defChatGate.resolve(); await flush(); await flush();
-  assert.equal(qSpawn.local_acked, true);
+  assert.equal(core.events.rows.find((r) => r.event.seq === qSpawn.seq).event.local_acked, true);
   assert.equal(core.events.rows.find((r) => r.event.seq === qCancel).event.local_acked, false);
 
   // EventLog.clearQueryLocalAcked idempotency after clearPendingLocalAnswers + brain read (Review MF-3).

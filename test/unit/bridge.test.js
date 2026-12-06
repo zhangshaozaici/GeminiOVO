@@ -75,9 +75,12 @@ test('in-memory line transport negotiates MCP, lists/forwards contract tools, ex
   assert.equal((await rig.rpc('resources/read', { uri: 'gemini-ovo://missing' })).error.code, -32602);
   await rig.raw({ jsonrpc: '1.0', id: 99, method: 'ping' });
   assert.equal(rig.sent.at(-1).error.code, -32600);
+  assert.deepEqual(diagnostics, []);
   await rig.raw('not JSON');
   assert.equal(rig.sent.at(-1).error.code, -32700);
-  assert.deepEqual(diagnostics, []);
+  assert.equal(diagnostics.length, 1);
+  const parseDiag = JSON.parse(diagnostics[0]);
+  assert.deepEqual([parseDiag.component, parseDiag.event, parseDiag.request_id], ['bridge', 'jsonrpc_parse_error', null]);
 });
 
 test('StdioMcpBridge coerces non-object params, answers ping regardless of state, and suppresses canceled replies', async (t) => {
@@ -782,4 +785,74 @@ test('createAutoStarter, ensureSharedSecret, runBridgeCli, desktopCompact env de
   for (const file of API_DOC_FILES) assert.equal(await readFile(join(target, 'skills/play-minecraft/references', file), 'utf8'), docs[file]);
   const installedMcp = JSON.parse(await readFile(join(target, 'mcp_config.json'), 'utf8'));
   assert.deepEqual([installedMcp.mcpServers['gemini-ovo'].command, installedMcp.mcpServers['gemini-ovo'].args[0]], [process.execPath, installed.bridgeEntry]);
+});
+
+test('desktopCompact delta omits _compact_envelope.full_runtime_state and Bridge/Client emit structured stderr diagnostics only', async (t) => {
+  const body = new FakeBodyAdapter({ inventory: { oak_planks: 8 } });
+  const core = new DaemonCore({ body, tracePath: null, desktopCompact: true, ownerAck: false });
+  const secret = 'diag-delta-secret';
+  const server = await new PrivateHttpServer({ core, secret, port: 0 }).listen();
+  t.after(async () => { await server.close(); await core.close(); });
+
+  const clientDiags = [];
+  const client = new DaemonClient({
+    port: server.port,
+    secret,
+    desktopCompact: true,
+    diagnostics: { write: (s) => clientDiags.push(JSON.parse(s)) },
+  });
+  const rawEnvelopes = [];
+  const origPost = client.post.bind(client);
+  client.post = async (path, data, signal) => {
+    const res = await origPost(path, data, signal);
+    if (path === '/call' && res && typeof res === 'object' && '_compact_envelope' in res) {
+      rawEnvelopes.push(structuredClone(res._compact_envelope));
+    }
+    return res;
+  };
+  const bridgeDiags = [];
+  const rig = startMockBridge(t, client, {
+    desktopCompact: true,
+    autoFlush: true,
+    diagnostics: { write: (s) => bridgeDiags.push(JSON.parse(s)) },
+  });
+  await rig.init();
+  await rig.callTool('connect', { profile: 'local' });
+
+  const initial = await rig.callTool('run_script', { request_id: 'delta-env-1', code: 'return 1;' });
+  assert.match(initial.runtime_state, /\brev="1"/);
+  body.pos.x += 2;
+  const delta = await rig.callTool('get_events', { after: 0, wait_s: 0 });
+  assert.match(delta.runtime_state, /\brev="2"\s+base_rev="1"/);
+  assert.equal(rawEnvelopes.length, 2);
+  assert.equal(rawEnvelopes[0].is_delta, false);
+  assert.equal(rawEnvelopes[1].is_delta, true);
+  assert.equal('full_runtime_state' in rawEnvelopes[1], false, 'delta HTTP response must omit full_runtime_state blob');
+
+  // Handshake failure emits structured handshake_failed diagnostic on stderr sink.
+  const badDiags = [];
+  const badClient = new DaemonClient({
+    port: server.port,
+    secret: 'wrong-secret',
+    diagnostics: { write: (s) => badDiags.push(JSON.parse(s)) },
+  });
+  t.after(() => badClient.close());
+  await assert.rejects(badClient.call('status'), { code: E.AUTH_FAILED });
+  assert.ok(badDiags.some((d) => d.event === 'handshake_failed' && d.code === E.AUTH_FAILED));
+
+  // Simulated transport drop triggers reconnect_retry + reconnected diagnostics with request_id & daemonInstanceId.
+  let droppedOnce = false;
+  client.post = async (path, data, signal) => {
+    if (path === '/call' && data.name === 'say' && !droppedOnce) {
+      droppedOnce = true;
+      await origPost('/detach', {});
+      throw new ContractError(E.NOT_CONNECTED, 'simulated drop');
+    }
+    return origPost(path, data, signal);
+  };
+  const sayRes = await rig.callTool('say', { text: 'reconnect ok', request_id: 'diag-reconn-1' });
+  assert.equal(sayRes.sent, true);
+  assert.ok(clientDiags.some((d) => d.event === 'reconnect_retry' && d.request_id === 'diag-reconn-1' && d.daemonInstanceId === core.instanceId));
+  assert.ok(clientDiags.some((d) => d.event === 'reconnected' && d.daemonInstanceId === core.instanceId));
+  assert.equal(bridgeDiags.length, 0);
 });

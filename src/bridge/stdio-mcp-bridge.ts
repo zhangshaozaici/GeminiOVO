@@ -95,6 +95,21 @@ export class StdioMcpBridge {
     this._inFlight = Math.max(0, this._inFlight - 1);
   }
   _isClosed() { return this.phase === 'closed'; }
+  _emitDiagnostic(event: string, fields: Record<string, unknown> = {}): void {
+    if (!this.diagnostics || typeof this.diagnostics.write !== 'function') return;
+    const payload = {
+      ts: new Date().toISOString(),
+      component: 'bridge',
+      event,
+      daemonInstanceId: this.client?.daemonInstanceId ?? null,
+      ...fields,
+    };
+    try {
+      this.diagnostics.write(JSON.stringify(payload) + '\n');
+    } catch {
+      // Never fail MCP framing on diagnostic stderr write errors.
+    }
+  }
   async _dispatch(msg: any): Promise<Record<string, any>> {
     if (!msg || msg.jsonrpc!=='2.0' || typeof msg.method!=='string') return { reply:failure(msg?.id,-32600,'Invalid Request') };
     const { id,method }=msg;
@@ -204,7 +219,14 @@ export class StdioMcpBridge {
       const ingressAt=performance.now();
       let frame;
       try { frame=JSON.parse(line); }
-      catch { transport.send(JSON.stringify(failure(null,-32700,'Parse error'))); return; }
+      catch {
+        this._emitDiagnostic('jsonrpc_parse_error', {
+          request_id: null,
+          line_length: typeof line === 'string' ? line.length : 0,
+        });
+        transport.send(JSON.stringify(failure(null,-32700,'Parse error')));
+        return;
+      }
       const isCancelNotification = frame && typeof frame === 'object' && frame.id === undefined && frame.method === 'notifications/cancelled';
       let acquiredSlot = false;
       if (!isCancelNotification) {
@@ -255,15 +277,18 @@ export class StdioMcpBridge {
             }
             if (receiptCall) {
               stateAttrs=parseRuntimeStateAttrs(parsed.runtime_state);
-              if (stateAttrs && stateAttrs.baseRev!==null && toolArgs?.state_rev===undefined && toolArgs?.full_state!==true &&
-                  compactEnvelope?.full_runtime_state) {
+              if (stateAttrs && stateAttrs.baseRev!==null && toolArgs?.state_rev===undefined && toolArgs?.full_state!==true) {
                 const curAck=this.client?.stateAck;
                 const curInstance=this.client?.daemonInstanceId;
                 if (!curAck || curAck.sessionGen!==attachGen || (curInstance && curAck.daemonInstanceId!==curInstance) ||
                     curAck.epoch!==stateAttrs.epoch || curAck.rev!==stateAttrs.baseRev) {
-                  parsed={ ...parsed, runtime_state:compactEnvelope.full_runtime_state };
-                  stateAttrs=parseRuntimeStateAttrs(parsed.runtime_state);
-                  rewritten=true;
+                  const fallbackFull = compactEnvelope?.full_runtime_state
+                    ?? this.client?.getCachedFullState?.(stateAttrs.epoch, stateAttrs.rev);
+                  if (fallbackFull) {
+                    parsed={ ...parsed, runtime_state:fallbackFull };
+                    stateAttrs=parseRuntimeStateAttrs(parsed.runtime_state);
+                    rewritten=true;
+                  }
                 }
               }
             }
@@ -395,6 +420,9 @@ export class StdioMcpBridge {
                   isDelta,
                   source:resolvedTool,
                 },gen);
+                if (!isDelta && typeof parsed.runtime_state === 'string') {
+                  this.client.cacheFullState?.(attrs.epoch, attrs.rev, parsed.runtime_state);
+                }
               }
             }
           };
@@ -413,7 +441,14 @@ export class StdioMcpBridge {
           throw sendErr;
         }
       } catch(err: any) {
-        this.diagnostics.write(err.message+'\n');
+        const reqId = typeof frame?.params?.arguments?.request_id === 'string'
+          ? frame.params.arguments.request_id
+          : frame?.id !== undefined ? String(frame.id) : null;
+        this._emitDiagnostic('internal_error', {
+          request_id: reqId,
+          method: typeof frame?.method === 'string' ? frame.method : null,
+          message: err?.message ?? String(err),
+        });
         if (this.phase !== 'closed') {
           try { transport.send(JSON.stringify(failure(frame?.id,-32603,'Internal error'))); } catch {}
         }

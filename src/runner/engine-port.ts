@@ -4,7 +4,7 @@ import type { TacticalFrame } from '../contracts/index.js';
 import { assertNoModuleImports } from './playbook-loader.js';
 
 const DEFAULT_MAX_JOBS_PER_WORKER = 24;
-const MAX_WORKER_PRELOAD_HASHES = 12;
+const MAX_WORKER_PRELOAD_HASHES = 6;
 
 export interface EngineReadyFrame {
   type: 'ready';
@@ -33,6 +33,7 @@ export interface EngineCallFrame {
   n: number;
   id: string;
   args?: any;
+  argsJson?: string;
   oversize?: boolean;
 }
 
@@ -41,6 +42,7 @@ export interface EngineReplyFrame {
   n: number;
   value?: any;
   error?: any;
+  resJson?: string;
   tactical?: TacticalFrame | null;
 }
 
@@ -94,7 +96,7 @@ export interface EngineHandle {
   readonly readyPromise?: Promise<number | null>;
   exited: Promise<EngineExitInfo>;
   send(frame: EngineFrame | Record<string, any>): void;
-  kill(): void;
+  kill(reason?: string): void;
   release?(): void;
 }
 
@@ -129,8 +131,17 @@ export class ChildProcessEngine extends JsEnginePort {
   pendingReplenishes: Set<NodeJS.Immediate>;
   spare: ChildSlot | null;
   failedSpare: boolean;
+  onTrace: ((event: Record<string, unknown>) => void) | null;
 
-  constructor({ prewarm = false, maxJobsPerWorker = DEFAULT_MAX_JOBS_PER_WORKER }: { prewarm?: boolean; maxJobsPerWorker?: number } = {}) {
+  constructor({
+    prewarm = false,
+    maxJobsPerWorker = DEFAULT_MAX_JOBS_PER_WORKER,
+    onTrace = null,
+  }: {
+    prewarm?: boolean;
+    maxJobsPerWorker?: number;
+    onTrace?: ((event: Record<string, unknown>) => void) | null;
+  } = {}) {
     super();
     this.prewarm = prewarm;
     this.maxJobsPerWorker = Number.isSafeInteger(maxJobsPerWorker) && maxJobsPerWorker >= 1
@@ -140,12 +151,23 @@ export class ChildProcessEngine extends JsEnginePort {
     this.children = new Set();
     this.pendingReplenishes = new Set();
     this.failedSpare = false;
+    this.onTrace = typeof onTrace === 'function' ? onTrace : null;
     this.spare = prewarm ? this.fresh() : null;
+  }
+  private emitTrace(event: Record<string, unknown>, extraTrace?: ((event: Record<string, unknown>) => void) | null): void {
+    const primary = typeof this.onTrace === 'function' ? this.onTrace : null;
+    const secondary = typeof extraTrace === 'function' && extraTrace !== primary ? extraTrace : null;
+    if (primary) {
+      try { primary(event); } catch { /* ignore trace sink errors */ }
+    }
+    if (secondary) {
+      try { secondary(event); } catch { /* ignore trace sink errors */ }
+    }
   }
   fresh(): ChildSlot {
     const started = performance.now(), ready = Promise.withResolvers<number | null>();
     const child = fork(fileURLToPath(new URL('./worker-entry.js', import.meta.url)), [], {
-      execArgv: ['--permission', '--experimental-shadow-realm', '--max-old-space-size=128', '--stack-size=512'],
+      execArgv: ['--permission', '--experimental-shadow-realm', '--max-old-space-size=160', '--stack-size=512'],
       env: {}, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'], serialization: 'json',
     });
     let closed = false;
@@ -224,9 +246,10 @@ export class ChildProcessEngine extends JsEnginePort {
       return null;
     }
   }
-  start(receive: any) {
+  start(receive: any, opts: { onTrace?: ((event: Record<string, unknown>) => void) | null } = {}) {
     if (this.closed) throw new Error('Runner engine closed.');
     const engine = this;
+    const extraTrace = typeof opts?.onTrace === 'function' ? opts.onTrace : null;
     const candidate = this.spare;
     this.spare = null;
     const claimed = candidate?.isAlive() ? candidate : null;
@@ -234,6 +257,16 @@ export class ChildProcessEngine extends JsEnginePort {
       (candidate || this.failedSpare ? 'fallback' : 'cold');
     this.failedSpare = false;
     let current = claimed ?? this.fresh();
+    if (!claimed) {
+      this.emitTrace({
+        cat: 'runner',
+        event: 'runner.cold_fork',
+        level: 'info',
+        ok: true,
+        reason: prewarmOutcome,
+        detail: { pid: current.pid ?? null, prewarmOutcome },
+      }, extraTrace);
+    }
     current.setIdle(false);
     let usedSpare = Boolean(claimed);
     let isReused = Boolean(claimed?.reused);
@@ -296,6 +329,18 @@ export class ChildProcessEngine extends JsEnginePort {
             addedHash = hash;
           }
         }
+      } else if (frame?.type === 'reply' && typeof frame.resJson !== 'string') {
+        try {
+          const { n, value, error, tactical } = frame;
+          wireFrame = {
+            type: 'reply',
+            n,
+            resJson: JSON.stringify({ n, value, error }),
+            ...(tactical !== undefined ? { tactical } : {}),
+          };
+        } catch {
+          wireFrame = frame;
+        }
       }
       slot.send(wireFrame, (err: any) => {
         if (!isStart) return;
@@ -344,6 +389,14 @@ export class ChildProcessEngine extends JsEnginePort {
           startFrame = null;
           try {
             current = engine.fresh();
+            engine.emitTrace({
+              cat: 'runner',
+              event: 'runner.cold_fork',
+              level: 'warn',
+              ok: true,
+              reason: 'fallback',
+              detail: { pid: current.pid ?? null, prewarmOutcome: 'fallback' },
+            }, extraTrace);
             attach(current);
             flushPending(current);
           } catch (err: any) {
@@ -419,11 +472,22 @@ export class ChildProcessEngine extends JsEnginePort {
         triggerReplenish();
         jobDone.resolve({ code: 0, signal: 'SIGKILL', reused: false });
       },
-      kill() {
+      kill(reason?: string) {
         if (killed || released) return;
         killed = true;
+        const pid = current.pid ?? null;
         current.receive = null;
         current.kill();
+        if (reason !== '__runner_traced__') {
+          engine.emitTrace({
+            cat: 'runner',
+            event: 'runner.kill',
+            level: 'warn',
+            ok: false,
+            reason: reason ?? 'killed',
+            detail: { pid },
+          }, extraTrace);
+        }
         triggerReplenish();
       },
     };

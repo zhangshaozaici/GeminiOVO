@@ -3,6 +3,14 @@ import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { SCRIPT_CAPABILITIES, renameWithRetry } from '../contracts/index.js';
 import { computeDiagnosis, sanitizeMetricTag } from './metrics-report.js';
+import {
+  RollingStats,
+  estimateTokens,
+  estimateTokensFromSizes,
+  incrementBoundedCounter,
+} from './metrics/rolling-stats.js';
+
+export { RollingStats, estimateTokens, estimateTokensFromSizes };
 
 export const TOKEN_ESTIMATION_NOTE =
   'Estimated from MCP JSON payloads (CJK=1, ASCII=0.25); Antigravity host billing tokens are not directly readable by MCP servers.';
@@ -36,57 +44,6 @@ const MAX_RECENT_JOBS = 20;
 const MAX_RECENT_ISSUES = 30;
 const MAX_ACTIVE_INTERVALS = 4096;
 const INVALIDATION_CAUSES = new Set(['changed', 'snapshot_changed', 'world_changed', 'corridor_changed', 'plan_invalidated']);
-
-export function estimateTokens(text: unknown): number {
-  const str = String(text ?? '');
-  if (!str.length) return 0;
-  let nonAscii = 0;
-  for (let i = 0; i < str.length; i++) {
-    if (str.charCodeAt(i) > 0x7f) nonAscii++;
-  }
-  const ascii = str.length - nonAscii;
-  return Math.ceil(nonAscii + ascii * 0.25);
-}
-
-export class RollingStats {
-  capacity: number;
-  samples: number[];
-  calls: number;
-  errors: number;
-
-  constructor(capacity = 100) {
-    this.capacity = capacity;
-    this.samples = [];
-    this.calls = 0;
-    this.errors = 0;
-  }
-
-  record(ms: unknown, isError = false): void {
-    this.calls++;
-    if (isError) this.errors++;
-    if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) {
-      this.samples.push(ms);
-      if (this.samples.length > this.capacity) this.samples.shift();
-    }
-  }
-
-  summary() {
-    const n = this.samples.length;
-    if (n === 0) {
-      return { calls: this.calls, errors: this.errors, avg_ms: 0, p50_ms: 0, p95_ms: 0, max_ms: 0 };
-    }
-    const sorted = [...this.samples].sort((a, b) => a - b);
-    const sum = sorted.reduce((acc, v) => acc + v, 0);
-    return {
-      calls: this.calls,
-      errors: this.errors,
-      avg_ms: round2(sum / n),
-      p50_ms: round2(sorted[Math.floor((n - 1) * 0.5)]),
-      p95_ms: round2(sorted[Math.max(0, Math.ceil(n * 0.95) - 1)]),
-      max_ms: round2(sorted[n - 1]),
-    };
-  }
-}
 
 export class MetricsTracker {
   metricsPath: string | null;
@@ -363,14 +320,7 @@ export class MetricsTracker {
   }
 
   _incBounded(obj: Record<string, number>, key: string | null | undefined, cap = MAX_REASON_KEYS, delta = 1): void {
-    if (!key || !Number.isFinite(delta) || delta <= 0) return;
-    if (Object.hasOwn(obj, key)) {
-      obj[key] += delta;
-    } else if (Object.keys(obj).length < cap - 1) {
-      obj[key] = delta;
-    } else {
-      obj.__other__ = (obj.__other__ ?? 0) + delta;
-    }
+    incrementBoundedCounter(obj, key, cap, delta);
   }
 
   _subBucket(id: string, sub: unknown) {

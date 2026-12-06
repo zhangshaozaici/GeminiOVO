@@ -325,6 +325,31 @@ export class PlacementVerifier {
     }
   }
 
+  #emitTrace(
+    event: string,
+    {
+      level = 'info',
+      ok = null,
+      reason = null,
+      detail = null,
+    }: {
+      level?: string;
+      ok?: boolean | null;
+      reason?: string | null;
+      detail?: Record<string, unknown> | null;
+    } = {},
+  ) {
+    this.body?.emit?.('trace', {
+      epoch: this.body?.epoch,
+      cat: 'fence',
+      event,
+      level,
+      ok,
+      reason,
+      detail,
+    });
+  }
+
   /**
    * Registers a live inventory slot-snapshot callback so placements and
    * ActionTxn writes reconcile against the same #unclaimedInvTokens ledger.
@@ -593,7 +618,18 @@ export class PlacementVerifier {
             entry.mutationRecord?.confirmMutation(entry.mutation);
           }
         }
-        this.#release(entry);
+        this.#emitTrace('fence.expire', {
+          level: 'warn',
+          ok: false,
+          reason: 'ttl_expired',
+          detail: {
+            key: entry.key,
+            keys: entry.keys?.length ?? 1,
+            kind: entry.external ? 'external' : entry.footprint ? 'place' : 'dig',
+            ageMs: Number.isFinite(entry.uncertainAt) ? Math.max(0, now - entry.uncertainAt) : null,
+          },
+        });
+        this.#release(entry, 'ttl_expired');
         released++;
       }
       const curDim = this.#safeBodyDimension();
@@ -1043,12 +1079,18 @@ export class PlacementVerifier {
         }
       }
     }
+    this.#emitTrace('fence.hold', {
+      level: 'warn',
+      ok: false,
+      reason: 'external_unconfirmed',
+      detail: { key: handle.key, keys: handle.keys?.length ?? 1, kind: 'external' },
+    });
     return true;
   }
 
   releaseExternalWrite(handle: any) {
     if (!handle || !handle.external) return;
-    this.#release(handle);
+    this.#release(handle, 'released');
   }
 
   #reserve(entry: any) {
@@ -1085,7 +1127,7 @@ export class PlacementVerifier {
     }
   }
 
-  #release(entry: any) {
+  #release(entry: any, releaseReason?: string) {
     this.#heldEntries.delete(entry);
     if (this.#heldEntries.size === 0) this.#stopPruneTimer();
     if (entry.external) {
@@ -1098,6 +1140,7 @@ export class PlacementVerifier {
       this.#maybeDetachExternalInvListeners();
     }
     if (this.#writes.get(entry.key)!==entry) return;
+    const wasUncertain = Boolean(entry.uncertain);
     for (const key of entry.keys) {
       this.#writes.delete(key);
       if (entry.uncertain) this.uncertainCells.delete(key);
@@ -1107,6 +1150,19 @@ export class PlacementVerifier {
       }
     }
     this.#syncBlockListener();
+    if (wasUncertain && releaseReason !== 'ttl_expired') {
+      const reason = entry.revokedReason ?? releaseReason ?? 'reconciled';
+      this.#emitTrace('fence.release', {
+        level: entry.revokedReason ? 'warn' : 'info',
+        ok: !entry.revokedReason,
+        reason,
+        detail: {
+          key: entry.key,
+          keys: entry.keys?.length ?? 1,
+          kind: entry.external ? 'external' : entry.footprint ? 'place' : 'dig',
+        },
+      });
+    }
     if (entry.external) return;
     if (entry.footprint) {
       this.#placements.delete(entry);
@@ -1126,6 +1182,17 @@ export class PlacementVerifier {
     entry.uncertainAt=this.#clock();
     this.#heldEntries.add(entry);
     this.#syncPruneTimer();
+    this.#emitTrace('fence.hold', {
+      level: 'warn',
+      ok: false,
+      reason: error?.code ?? 'unconfirmed',
+      detail: {
+        key: entry.key,
+        keys: entry.keys?.length ?? 1,
+        kind: entry.footprint ? 'place' : 'dig',
+        message: typeof error?.message === 'string' ? error.message.slice(0, 120) : null,
+      },
+    });
     entry.revoke=null;
     for (const key of entry.keys) this.uncertainCells.add(key);
     const ttl = entry.uncertainTtlMs ?? this.uncertainTtlMs;
@@ -1183,7 +1250,7 @@ export class PlacementVerifier {
       this.claimExternalInvTokens([proof]); // Claim exclusively from the shared pool so no other write can double-count it.
     }
     if (entry.mutation) entry.mutationRecord.confirmMutation(entry.mutation);
-    if (entry.uncertain) this.#release(entry); // Never revise the original rejected result.
+    if (entry.uncertain) this.#release(entry, 'late_confirmed'); // Never revise the original rejected result.
     else entry.finish();
     return true;
   }
@@ -1286,7 +1353,7 @@ export class PlacementVerifier {
     if (res !== true && res?.matched !== true) return false;
     if (res !== true) this.claimExternalInvTokens(res.consumedTokens);
     if (entry.mutation) entry.mutationRecord.confirmMutation(entry.mutation);
-    this.#release(entry);
+    this.#release(entry, 'late_confirmed');
     return true;
   }
 
@@ -1312,7 +1379,7 @@ export class PlacementVerifier {
         try {
           if (entry.onLateRollback(packet) === true) {
             if (entry.mutation) entry.mutationRecord.rejectMutation(entry.mutation,'rejected_by_server');
-            this.#release(entry);
+            this.#release(entry, 'rejected_by_server');
             return;
           }
         } catch { /* ignore rollback matcher errors */ }
@@ -1331,7 +1398,7 @@ export class PlacementVerifier {
       if (entry.uncertain) {
         if (brokenBy(packet,entry.prevStateId)) {
           if (entry.mutation) entry.mutationRecord.confirmMutation(entry.mutation);
-          this.#release(entry);
+          this.#release(entry, 'late_confirmed');
         }
       } else {
         entry.receipt=packet;

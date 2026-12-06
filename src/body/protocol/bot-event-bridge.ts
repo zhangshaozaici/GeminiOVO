@@ -487,6 +487,7 @@ export class BotEventBridge {
     reflex.idleAloneSince = null;
     reflex._lastProposedGazeId = null;
     reflex.lastReflexEvalAt = null;
+    delete (s as unknown as Record<string, unknown>).lastReflexInWater;
     reflex.lastReflexHealth = null;
     reflex.lastReflexFood = null;
     reflex.lastReflexOxygen = null;
@@ -724,7 +725,25 @@ export class BotEventBridge {
       this.driver.ledger.reset();
       event('lifecycle', { type, reason });
     });
-    const sendReflex = () => this.reflexObserver.observeReflex(s, bot, Date.now(), event, { forceEval: true });
+    let reflexForceActive = false;
+    let reflexForceDeferred = false;
+    const sendReflex = () => {
+      if (reflexForceActive) {
+        reflexForceDeferred = true;
+        return;
+      }
+      reflexForceActive = true;
+      reflexForceDeferred = false;
+      queueMicrotask(() => {
+        const runDeferred = reflexForceDeferred;
+        reflexForceActive = false;
+        reflexForceDeferred = false;
+        if (runDeferred && this.driver.session === s && !s.ended) {
+          this.reflexObserver.observeReflex(s, bot, Date.now(), event, { forceEval: true });
+        }
+      });
+      this.reflexObserver.observeReflex(s, bot, Date.now(), event, { forceEval: true });
+    };
     const readWorldName = (packet: any) => {
       const raw = packet?.worldState?.worldName ?? packet?.worldName ?? null;
       return typeof raw === 'string' && raw.length ? raw.replace(/^minecraft:/, '') : null;

@@ -33,9 +33,19 @@ export function buildFullCombatKit({
   items = [], equipment = {}, shieldEquipped = false, shieldRaised = false, shieldCooldownMs = 0, foodsByName = null,
 }: Record<string, any> = {}) {
   const bag = items.filter(Boolean);
+  const bagBySlot = new Map<number, Record<string, unknown>>();
+  for (let idx = 0; idx < bag.length; idx++) {
+    const it = bag[idx];
+    if (it && typeof it.slot === 'number' && !bagBySlot.has(it.slot)) {
+      bagBySlot.set(it.slot, it);
+    }
+  }
   const pinned = (raw: any, slot: any) => {
     const item = asItem(raw);
-    const existing = bag.find((i: any) => i.slot === slot && (!item || i.name === item.name));
+    const bySlot = typeof slot === 'number' ? bagBySlot.get(slot) : undefined;
+    const existing = bySlot && (!item || bySlot.name === item.name)
+      ? bySlot
+      : bag.find((i: any) => i.slot === slot && (!item || i.name === item.name));
     return item ? { ...existing, ...item, slot: item.slot ?? existing?.slot ?? slot } : existing;
   };
   const armor = Object.fromEntries((['head', 'torso', 'legs', 'feet'] as const).map(dest => [
@@ -60,11 +70,24 @@ export function buildFullCombatKit({
   const loaded = ranged.find(i => i.name === 'crossbow' && isCrossbowLoaded(i));
   const rangedReady = loaded ?? ranged.find(i => arrows || (i.name === 'crossbow' &&
     offhand?.name === 'firework_rocket' && functional(offhand)));
-  const healthyPool = available.filter(i => {
-    const dur = extractItemDurability(i, registry());
-    return !(dur?.remaining != null && dur.remaining <= 5 && enchantScore(i) > 0 &&
-      available.some(other => other !== i && other.name === i.name && (extractItemDurability(other, registry())?.remaining ?? 99) > 5));
-  });
+  const reg = registry();
+  const durRemaining = new Array<number | null>(available.length);
+  const healthyCountsByName = new Map<string, number>();
+  for (let idx = 0; idx < available.length; idx++) {
+    const it = available[idx];
+    const rem = extractItemDurability(it, reg)?.remaining ?? null;
+    durRemaining[idx] = rem;
+    if ((rem ?? 99) > 5) {
+      healthyCountsByName.set(it.name, (healthyCountsByName.get(it.name) ?? 0) + 1);
+    }
+  }
+  const healthyPool = [];
+  for (let idx = 0; idx < available.length; idx++) {
+    const it = available[idx];
+    const rem = durRemaining[idx];
+    const skipLowEnch = rem != null && rem <= 5 && enchantScore(it) > 0 && (healthyCountsByName.get(it.name) ?? 0) > 0;
+    if (!skipLowEnch) healthyPool.push(it);
+  }
   const melee = chooseMeleeWeapon(healthyPool, { held: hand });
   const hasWeapon = Boolean(melee?.isWeapon || rangedReady);
   const bestWeapon = melee?.isWeapon ? melee : rangedReady ? { item: rangedReady, name: rangedReady.name, slot: rangedReady.slot ?? null } : melee;

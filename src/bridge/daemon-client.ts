@@ -18,12 +18,18 @@ function extractSocketErrorCode(err: any) {
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 const DEFAULT_SERVER_HEARTBEAT_MS = 30_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
+const MAX_CACHED_FULL_STATES = 4;
+
+export interface DiagnosticStream {
+  write: (chunk: string) => unknown;
+}
 
 export class DaemonClient {
   base: string;
   secret: string;
   versions: { protocol_version: string; api_version: string };
   ensureDaemon: (() => Promise<any>) | undefined;
+  diagnostics: DiagnosticStream | null;
   _hasExplicitAttachRetryMs: boolean;
   attachRetryMs: number;
   handshakeTimeoutMs: number;
@@ -43,6 +49,7 @@ export class DaemonClient {
   deliveredReceipts: any[];
   deliveredQuerySeqs: Set<any>;
   stateAck: any;
+  cachedFullStates: Map<string, string>;
   pendingStdio: { frames: number; chars: number; bytes: number };
   receiptSource: string;
   receiptTotals: Record<string, any>;
@@ -61,6 +68,7 @@ export class DaemonClient {
     protocolVersion = PROTOCOL_VERSION,
     apiVersion = API_VERSION,
     ensureDaemon,
+    diagnostics = process.stderr,
     attachRetryMs,
     handshakeTimeoutMs = 5000,
     heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
@@ -74,6 +82,7 @@ export class DaemonClient {
     protocolVersion?: string;
     apiVersion?: string;
     ensureDaemon?: () => Promise<any>;
+    diagnostics?: DiagnosticStream | null;
     attachRetryMs?: number;
     handshakeTimeoutMs?: number;
     heartbeatIntervalMs?: number;
@@ -86,6 +95,7 @@ export class DaemonClient {
     this.secret = secret;
     this.versions = { protocol_version: protocolVersion, api_version: apiVersion };
     this.ensureDaemon = ensureDaemon;
+    this.diagnostics = diagnostics ?? null;
     this._hasExplicitAttachRetryMs = attachRetryMs !== undefined;
     this.attachRetryMs = attachRetryMs ?? 4000;
     this.handshakeTimeoutMs = handshakeTimeoutMs;
@@ -111,6 +121,7 @@ export class DaemonClient {
     this.deliveredReceipts = [];
     this.deliveredQuerySeqs = new Set();
     this.stateAck = null;
+    this.cachedFullStates = new Map();
     this.pendingStdio = { frames: 0, chars: 0, bytes: 0 };
     this.receiptSource = randomBytes(16).toString('hex');
     this.receiptTotals = {};
@@ -121,6 +132,50 @@ export class DaemonClient {
     this.lastBridgeRequestId = null;
     this.dispatchedKeys = new Map();
     this.closed = false;
+  }
+
+  _emitDiagnostic(event: string, fields: Record<string, unknown> = {}): void {
+    if (!this.diagnostics || typeof this.diagnostics.write !== 'function') return;
+    const payload = {
+      ts: new Date().toISOString(),
+      component: 'bridge_client',
+      event,
+      daemonInstanceId: this.daemonInstanceId ?? null,
+      sessionGen: this.sessionGen,
+      ...fields,
+    };
+    try {
+      this.diagnostics.write(JSON.stringify(payload) + '\n');
+    } catch {
+      // Never fail client requests on diagnostic stderr write errors.
+    }
+  }
+
+  cacheFullState(epoch: number, rev: number, runtimeState: string): void {
+    if (
+      this.closed ||
+      !Number.isSafeInteger(epoch) ||
+      epoch < 0 ||
+      !Number.isSafeInteger(rev) ||
+      rev < 1 ||
+      typeof runtimeState !== 'string' ||
+      !runtimeState.length
+    ) {
+      return;
+    }
+    const key = `${epoch}:${rev}`;
+    if (this.cachedFullStates.has(key)) this.cachedFullStates.delete(key);
+    this.cachedFullStates.set(key, runtimeState);
+    while (this.cachedFullStates.size > MAX_CACHED_FULL_STATES) {
+      const oldest = this.cachedFullStates.keys().next().value;
+      if (oldest === undefined) break;
+      this.cachedFullStates.delete(oldest);
+    }
+  }
+
+  getCachedFullState(epoch: number, rev: number): string | null {
+    if (!Number.isSafeInteger(epoch) || !Number.isSafeInteger(rev)) return null;
+    return this.cachedFullStates.get(`${epoch}:${rev}`) ?? null;
   }
 
   _stopHeartbeat(): void {
@@ -398,21 +453,41 @@ export class DaemonClient {
         throw new ContractError(E.VERSION_MISMATCH,
           'Attachment lacks a matching Daemon instance. Update the plugin and restart the Daemon.');
       }
-      if (this.daemonInstanceId && this.daemonInstanceId!==instance) {
+      const prevInstance = this.daemonInstanceId;
+      if (prevInstance && prevInstance!==instance) {
         this.receiptTotals={};
         this.receiptDirty=false;
         this.pendingBridgeTiming=[];
         this.lastBridgeJobId=null;
         this.lastBridgeRequestId=null;
+        this.cachedFullStates.clear();
       }
       this.daemonInstanceId = instance;
       this.attachment = attachment;
       this.token = token;
       this.deliveredReceipts = [];
       this.stateAck = null;
+      this.cachedFullStates.clear();
+      if (gen > 1) {
+        this._emitDiagnostic('reconnected', {
+          request_id: this.lastBridgeRequestId ?? null,
+          previousDaemonInstanceId: prevInstance,
+          daemonInstanceId: instance,
+          instanceChanged: Boolean(prevInstance && prevInstance !== instance),
+        });
+      }
       this._startHeartbeat(gen);
       void this.consume(attachment, gen);
     })().catch((err) => {
+      if (!this.closed) {
+        const errObj = err as { code?: unknown; details?: { reason?: unknown }; message?: unknown } | null;
+        this._emitDiagnostic('handshake_failed', {
+          request_id: this.lastBridgeRequestId ?? null,
+          code: typeof errObj?.code === 'string' ? errObj.code : 'UNKNOWN',
+          reason: typeof errObj?.details?.reason === 'string' ? errObj.details.reason : null,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
       this.invalidate(gen);
       throw err;
     }).finally(() => {
@@ -430,6 +505,7 @@ export class DaemonClient {
     this.deliveredReceipts=[];
     this.deliveredQuerySeqs.clear();
     this.stateAck=null;
+    this.cachedFullStates.clear();
   }
 
   markDelivered(receipt: any, attachGen: any) {
@@ -577,6 +653,7 @@ export class DaemonClient {
     }
     const idleTimeoutMs = this._resolveAttachIdleTimeoutMs(attachment);
     const iter = body[Symbol.asyncIterator]();
+    let lostReason: string | null = null;
     try {
       while (!this.closed && gen === this.sessionGen) {
         const nextPromise = iter.next();
@@ -606,11 +683,21 @@ export class DaemonClient {
         } else {
           step = await nextPromise;
         }
-        if (step.done) break;
+        if (step.done) {
+          lostReason = 'eof';
+          break;
+        }
       }
-    } catch {
+    } catch (err) {
+      lostReason = err instanceof Error ? err.message : 'stream_error';
       /* reset, idle timeout, and EOF all end this generation */
     } finally {
+      if (!this.closed && gen === this.sessionGen && lostReason !== null) {
+        this._emitDiagnostic('attach_stream_lost', {
+          request_id: this.lastBridgeRequestId ?? null,
+          reason: lostReason,
+        });
+      }
       this.invalidate(gen);
     }
   }
@@ -740,6 +827,13 @@ export class DaemonClient {
         if (attempt || (!read && ['say', 'run_script'].includes(name) && !args?.request_id)) {
           throw err;
         }
+        this._emitDiagnostic('reconnect_retry', {
+          request_id: typeof args?.request_id === 'string' ? args.request_id : null,
+          tool: typeof name === 'string' ? name : null,
+          path,
+          code: typeof err?.code === 'string' ? err.code : null,
+          daemonInstanceId: instance ?? null,
+        });
         if (targetlessStop) lastLostErr = err;
       }
     }

@@ -280,6 +280,7 @@ export class RuntimeStateTracker {
   anchorRev: number;
   autoDeltaCount: number;
   history: Map<number, Record<string, string>>;
+  private _revCharStats: Map<number, { rawChars: number; fullChars: number }>;
   distances: Map<string, any>;
   publishedPose: ReturnType<typeof extractPose>;
   publishedPosition: any;
@@ -297,6 +298,7 @@ export class RuntimeStateTracker {
     this.anchorRev = 0;
     this.autoDeltaCount = 0;
     this.history = new Map();
+    this._revCharStats = new Map();
     this.distances = new Map();
     this.publishedPose = null;
     this.publishedPosition = null;
@@ -315,6 +317,7 @@ export class RuntimeStateTracker {
     this._lastCompact=useCompact;
     if (reset) {
       this.history.clear();
+      this._revCharStats.clear();
       this.distances.clear();
       this.publishedPose = null;
       this.publishedPosition = null;
@@ -359,17 +362,27 @@ export class RuntimeStateTracker {
     );
 
     if (isSlimKeepaliveCandidate && !hasCriticalChange(baseline!, snapshot, projected, useCompact)) {
-      const fullObj: Record<string, any> = {};
-      for (const f of fields) {
-        const val = JSON.parse(baseline![f]);
-        if (!isEmptyCompactValue(f, val)) fullObj[COMPACT_KEYS[f]] = val;
-      }
-      const fullJson = JSON.stringify(fullObj);
-      const keepaliveFullHeader = '<runtime_state epoch="'+epoch+'" offline="'+!!offline+'" stale="'+!!stale+'" rev="'+baseRev+'"';
-      const end = '</runtime_state>';
-      const full = Object.keys(fullObj).length === 0 ? keepaliveFullHeader+'/>' : keepaliveFullHeader+'>'+xml(fullJson)+end;
-      const rawChars = (keepaliveFullHeader+'>'+fields.map(f=>tag(f,baseline![f])).join('')+end).length;
       const emitted = '<runtime_state epoch="'+epoch+'" offline="'+!!offline+'" stale="'+!!stale+'" rev="'+baseRev+'" base_rev="'+baseRev+'"/>';
+      const cached = this._revCharStats.get(baseRev!);
+      let fullChars = cached?.fullChars ?? 0;
+      let rawChars = cached?.rawChars ?? 0;
+      if (!cached) {
+        const keepaliveFullHeader = '<runtime_state epoch="'+epoch+'" offline="'+!!offline+'" stale="'+!!stale+'" rev="'+baseRev+'"';
+        const end = '</runtime_state>';
+        let bodyChars = 2;
+        let nonEmpty = 0;
+        let rawBodyChars = 0;
+        for (const f of fields) {
+          const valJson = baseline![f];
+          rawBodyChars += f.length * 2 + 5 + valJson.length;
+          if (valJson !== 'null' && valJson !== '{}' && valJson !== '[]') {
+            nonEmpty++;
+            bodyChars += COMPACT_KEYS[f].length + 3 + valJson.length + (nonEmpty > 1 ? 1 : 0);
+          }
+        }
+        fullChars = nonEmpty === 0 ? keepaliveFullHeader.length + 2 : keepaliveFullHeader.length + 1 + bodyChars + end.length;
+        rawChars = keepaliveFullHeader.length + 1 + rawBodyChars + end.length;
+      }
       this.epoch = epoch; this.offline = offline;
       this.lastRenderMeta = {
         epoch,
@@ -379,14 +392,13 @@ export class RuntimeStateTracker {
         isDelta: true,
         fullReason: null,
         keepalive: true,
-        fullText: full,
       };
       this.lastRenderStats = {
         rawChars,
-        projectedChars: full.length,
-        fullChars: full.length,
+        projectedChars: fullChars,
+        fullChars,
         emittedChars: emitted.length,
-        savedChars: Math.max(0, full.length - emitted.length),
+        savedChars: Math.max(0, fullChars - emitted.length),
         fullReason: null,
         keepalive: true,
       };
@@ -404,6 +416,7 @@ export class RuntimeStateTracker {
         for (const k of this.history.keys()) {
           if (k!==this.anchorRev) {
             this.history.delete(k);
+            this._revCharStats.delete(k);
             if (this.history.size<=16) break;
           }
         }
@@ -429,19 +442,21 @@ export class RuntimeStateTracker {
     const header='<runtime_state epoch="'+epoch+'" offline="'+!!offline+'" stale="'+!!stale+'" rev="'+this.rev+'"';
     const end='</runtime_state>';
     const legacyFields=fields.filter(f=>f!=='turn' || projected.turn!=null);
-    const rawChars=(header+'>'+legacyFields.map(f=>tag(f,stable(state[f]))).join('')+end).length;
-    let full: string, emitted: string;
+    let rawChars=header.length+1+end.length;
+    for (const f of legacyFields) {
+      rawChars += f.length * 2 + 5 + stable(state[f]).length;
+    }
+    let fullChars: number, emitted: string;
     if (useCompact) {
-      const fullObj: Record<string, any>={};
-      for (const f of fields) {
-        if (!isEmptyCompactValue(f,projected[f])) fullObj[COMPACT_KEYS[f]]=projected[f];
-      }
-      const fullJson=JSON.stringify(fullObj);
-      full=Object.keys(fullObj).length===0 ? header+'/>' : header+'>'+xml(fullJson)+end;
-      emitted=full;
       if (!fullReason) {
-        const diffObj: Record<string, any>={};
+        let fullBodyChars = 2;
+        let nonEmpty = 0;
+        const diffObj: Record<string, unknown>={};
         for (const f of fields) {
+          if (!isEmptyCompactValue(f,projected[f])) {
+            nonEmpty++;
+            fullBodyChars += COMPACT_KEYS[f].length + 3 + snapshot[f].length + (nonEmpty > 1 ? 1 : 0);
+          }
           if (snapshot[f]!==baseline![f]) {
             if (f==='position') {
               const basePos=JSON.parse(baseline![f]), nextPos=projected[f];
@@ -459,12 +474,22 @@ export class RuntimeStateTracker {
             }
           }
         }
+        fullChars = nonEmpty === 0 ? header.length + 2 : header.length + 1 + fullBodyChars + end.length;
         emitted=Object.keys(diffObj).length
           ? header+' base_rev="'+baseRev+'">'+xml(JSON.stringify(diffObj))+end
           : header+' base_rev="'+baseRev+'"/>';
+      } else {
+        const fullObj: Record<string, unknown>={};
+        for (const f of fields) {
+          if (!isEmptyCompactValue(f,projected[f])) fullObj[COMPACT_KEYS[f]]=projected[f];
+        }
+        const fullJson=JSON.stringify(fullObj);
+        emitted=Object.keys(fullObj).length===0 ? header+'/>' : header+'>'+xml(fullJson)+end;
+        fullChars=emitted.length;
       }
     } else {
-      full=header+'>'+legacyFields.map(f=>tag(LEGACY_TAGS[f],snapshot[f])).join('')+end;
+      const full=header+'>'+legacyFields.map(f=>tag(LEGACY_TAGS[f],snapshot[f])).join('')+end;
+      fullChars=full.length;
       emitted=full;
       if (!fullReason) {
         const changed: string[]=[];
@@ -478,6 +503,7 @@ export class RuntimeStateTracker {
           : header+' base_rev="'+baseRev+'"/>';
       }
     }
+    this._revCharStats.set(this.rev, { rawChars, fullChars });
     if (useAutoAnchor) {
       if (fullReason) {
         this.anchorRev=this.rev;
@@ -494,10 +520,9 @@ export class RuntimeStateTracker {
       isDelta:!fullReason,
       fullReason,
       ...(isCriticalKeepalive ? { keepalive:true } : {}),
-      fullText:full,
     };
-    this.lastRenderStats={rawChars,projectedChars:full.length,fullChars:full.length,emittedChars:emitted.length,
-      savedChars:Math.max(0,full.length-emitted.length),fullReason,...(isCriticalKeepalive ? { keepalive:true } : {})};
+    this.lastRenderStats={rawChars,projectedChars:fullChars,fullChars,emittedChars:emitted.length,
+      savedChars:Math.max(0,fullChars-emitted.length),fullReason,...(isCriticalKeepalive ? { keepalive:true } : {})};
     return emitted;
   }
 }

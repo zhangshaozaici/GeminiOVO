@@ -73,6 +73,7 @@ export class Executor {
   lastEntitySample: number | undefined;
   confirmedBridgeCells!: any[];
   confirmedBase: any;
+  _lastTracedPlanSeq: WeakMap<object, number>;
 
   constructor(host: any,spec: any,ctx: any,edits: any) {
     Object.assign(this,{host,spec,ctx,edits,bot:host.bot,t:host.terrain});
@@ -84,6 +85,31 @@ export class Executor {
     this.changeSeq=0;this.changedCells=[];this.index=new EntityIndex();this.controls=new Map();
     this.pendingWrite=null;
     this.latchedControls=Boolean(host.sleep || this.bot.physics);
+    this._lastTracedPlanSeq=new WeakMap();
+  }
+  emitTrace(
+    event: string,
+    {
+      level = 'info',
+      ok = null,
+      reason = null,
+      detail = null,
+    }: {
+      level?: string;
+      ok?: boolean | null;
+      reason?: string | null;
+      detail?: Record<string, unknown> | null;
+    } = {},
+  ) {
+    this.host?.body?.emit?.('trace', {
+      epoch: this.ctx?.epoch ?? this.host?.body?.epoch,
+      cat: 'nav',
+      event,
+      level,
+      ok,
+      reason,
+      detail,
+    });
   }
   guard() { if (this.bridgeInDoubt) stop('unconfirmed_edit');this.ctx.guard(); }
   async sleep(ms: any) {
@@ -201,7 +227,16 @@ export class Executor {
   }
   stance() {return this.motion.stance();}
   oxygenLevel() { return this.host.body.ownOxygenLevel?.() ?? this.bot.oxygenLevel; }
-  correct() {this.corrections++;this.clear();}
+  correct() {
+    this.corrections++;
+    this.clear();
+    this.emitTrace('nav.replan_trigger', {
+      level: 'warn',
+      ok: false,
+      reason: 'forced_move_correction',
+      detail: { corrections: this.corrections, pos: this.pose() },
+    });
+  }
   serverBlock(packet: any) {
     const k=packet.pos && key(packet.pos);
     // A door stays armed until both halves arrive. Repeat packets for a
@@ -220,6 +255,12 @@ export class Executor {
     if (this.activeCorridor && inCorridor(change,this.activeCorridor.bounds)) {
       this.activeCorridor.hit=change.seq;
       if (!change.pos || !this.activeCorridor.checkGeometry?.(change)) {
+        this.emitTrace('nav.replan_trigger', {
+          level: 'info',
+          ok: false,
+          reason: 'corridor_changed',
+          detail: { seq: change.seq, column: Boolean(column), pos: pos ? xyz(pos) : null },
+        });
         this.activeCorridor.interrupt?.('changed');
       }
     }
@@ -266,7 +307,7 @@ export class Executor {
           this.t.at(e).loaded && (!e.from || this.t.at(e.from).loaded));
       }
       const pathLoaded=plan._pathLoaded[fromIndex];
-      return this.changedCells.some(c=>{
+      const changed = this.changedCells.some(c=>{
         if (c.seq<=seq) return false;
         if (!c.pos) return true;
         if (c.column && c.load) {
@@ -275,6 +316,16 @@ export class Executor {
         }
         return boxes.some((b: any)=>inCorridor(c,b));
       });
+      if (changed && this._lastTracedPlanSeq.get(plan) !== this.changeSeq) {
+        this._lastTracedPlanSeq.set(plan, this.changeSeq);
+        this.emitTrace('nav.replan_trigger', {
+          level: 'info',
+          ok: false,
+          reason: 'snapshot_changed',
+          detail: { seq: this.changeSeq, fromIndex, pathLen: path.length },
+        });
+      }
+      return changed;
     }
     return this.changedCells.some(c=>{
       if (c.seq<=seq) return false;
@@ -861,6 +912,12 @@ export class Executor {
     const canSide=side && this.t.surfaceAt(side)===from.y &&
       this.t.canStepBetween(from,side) && !this.occupied(side);
     const dest=canSide ? side : c;
+    this.emitTrace('nav.local_repair', {
+      level: 'info',
+      ok: true,
+      reason: 'recover_step',
+      detail: { from: from ? xyz(from) : null, to: to ? xyz(to) : null, dest: xyz(dest), sideStep: Boolean(canSide) },
+    });
     await this.aim(targetPoint(dest,1.62));
     const fwd=Math.hypot(dest.x+.5-p.x,dest.z+.5-p.z)>.08;
     const jmp=this.t.hasBodyClearance(c,p.y+1.25);
@@ -884,6 +941,12 @@ export class Executor {
           this.host.advanceVoxel || !this.bot.physics?.simulatePlayer) stop('changed');
       const reason=await this.motion.crossParkour(edge.parkour);
       if (reason) {
+        this.emitTrace('nav.replan_trigger', {
+          level: 'info',
+          ok: false,
+          reason: `parkour_${reason}`,
+          detail: { from: from ? xyz(from) : null, edge: xyz(edge) },
+        });
         if (reason!=='interrupted') {
           await this.settleParkour();
         }
@@ -893,7 +956,15 @@ export class Executor {
     }
     if (this.occupied(edge,from)) {
       for (let i=0;i<6 && this.occupied(edge,from);i++) await this.tick();
-      if (this.occupied(edge,from)) stop('blocked_entity');
+      if (this.occupied(edge,from)) {
+        this.emitTrace('nav.replan_trigger', {
+          level: 'info',
+          ok: false,
+          reason: 'blocked_entity',
+          detail: { from: from ? xyz(from) : null, edge: xyz(edge) },
+        });
+        stop('blocked_entity');
+      }
     }
     if (edge.primitive==='diagonal' &&
         !groundCorridor(this.t,{...this.pose(),y:from.y},stanceCenter(edge))) stop('changed');
@@ -951,9 +1022,14 @@ export class Executor {
     try {
       const revision=this.corrections;
       if (!await this.travel(edge,from)) {
-        if (revision!==this.corrections) stop('correction');
-        if (this.motion.hazard()) stop('hazard_transition');
-        stop('stuck');
+        const failReason = revision!==this.corrections ? 'correction' : this.motion.hazard() ? 'hazard_transition' : 'stuck';
+        this.emitTrace('nav.replan_trigger', {
+          level: 'info',
+          ok: false,
+          reason: failReason,
+          detail: { from: from ? xyz(from) : null, edge: xyz(edge) },
+        });
+        stop(failReason);
       }
       succeeded=true;
     } finally { if (!succeeded || clearAfter) this.clear(); }

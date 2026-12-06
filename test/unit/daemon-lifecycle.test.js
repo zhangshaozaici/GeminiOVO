@@ -650,7 +650,17 @@ test('profile hints, anchor lifecycle, keepItems forwarding, lean status, and Ru
 
 test('EventLog cursors, eviction, wakeFilter, failed Tier-1 recovery (V7.1 #9), MF-3 idempotency, auto-dedup, and bounded retention', async (t) => {
   const log = new EventLog({ capacity: 4, clock: () => 1 });
-  const q1 = log.append('query', { text: 'a' });
+  const qData = { text: 'a', meta: { tag: 'orig' } };
+  const q1 = log.append('query', qData);
+  qData.text = 'mutated';
+  qData.meta.tag = 'mutated';
+  assert.equal(Object.isFrozen(q1), true);
+  assert.equal(q1.text, 'a');
+  assert.equal(q1.meta.tag, 'orig');
+  assert.equal(log.markQueryLocalAcked(q1.seq, 'ok', { answered: true }), true);
+  assert.equal(q1.local_acked, undefined, 'copy-on-write ack must not mutate previously returned event');
+  assert.equal(log.isQueryLocalAcked(q1.seq), true);
+  log.clearQueryLocalAcked(q1.seq);
   log.append('low_health', { text: 'h' }, { noise: true, foldKey: 'low' });
   log.append('low_health', { text: 'h' }, { noise: true, foldKey: 'low' });
   assert.equal(log.folded, 1);

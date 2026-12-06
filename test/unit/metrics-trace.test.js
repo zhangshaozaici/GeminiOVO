@@ -11,7 +11,8 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   DaemonCore, EventLog, FlightRecorder, MetricsTracker, PrivateHttpServer, RollingStats,
-  RuntimeStateTracker, compareMetricsSnapshots, computeDiagnosis, estimateTokens, renderMetricsReport, sanitizeTraceDetail,
+  RuntimeStateTracker, compareMetricsSnapshots, computeDiagnosis, estimateTokens, estimateTokensFromSizes,
+  renderMetricsReport, sanitizeTraceDetail,
 } from '../../dist/daemon/index.js';
 import { DaemonClient, StdioMcpBridge, lineTransport } from '../../dist/bridge/index.js';
 import { createMineflayerDriver } from '../../dist/body/index.js';
@@ -768,4 +769,82 @@ test('DaemonCore real wiring, async delivery timing, M3-C script_source/loot/mis
   const tlm = driver.telemetry();
   assert.deepEqual([tlm.connected, tlm.ping_ms, tlm.loaded_entities, tlm.block_packets, tlm.inventory_packets], [true, 12, 2, 1, 1]);
   assert.ok(typeof tlm.tick_avg_ms === 'number' && tlm.tick_avg_ms >= 0 && typeof tlm.est_tps === 'number' && tlm.est_tps > 0);
+});
+
+test('request_id correlation across HTTP/Arbiter/Body/Runner, single-pass HTTP metrics, and logs-inspect --request/--plan filters', async (t) => {
+  assert.deepEqual([estimateTokensFromSizes(0, 0), estimateTokensFromSizes(8, 8), estimateTokensFromSizes(4, 8)], [0, 2, 3]);
+
+  const dir = makeTempDir(t, 'gvo-corr-');
+  const tracePath = join(dir, 'trace.ndjson');
+  const body = new FakeBodyAdapter({ inventory: { oak_planks: 4 } });
+  const observedCtxReqIds = [];
+  const origExec = body.execute.bind(body);
+  body.execute = async (cap, args, ctx) => {
+    observedCtxReqIds.push({ cap, request_id: ctx?.request_id ?? null });
+    return origExec(cap, args, ctx);
+  };
+  const core = new DaemonCore({ body, tracePath, syncWaitMs: 4000, ownerAck: false, ambientChat: false });
+  const secret = 'corr-secret-key';
+  const server = await new PrivateHttpServer({ core, secret, port: 0 }).listen();
+  const client = new DaemonClient({ port: server.port, secret, heartbeatIntervalMs: 0 });
+  t.after(async () => { await client.close(); await server.close(); await core.close(); });
+
+  // Non-request_id tools over HTTP mint fallback req_* IDs and avoid duplicate JSON.stringify in DaemonCore.call().
+  await client.call('status', {});
+  await client.call('connect', { profile: 'local' });
+  await client.call('memory', { action: 'knowledge_search', query: 'blaze' });
+  const runRes = await client.call('run_script', {
+    request_id: 'req-e2e-corr-42',
+    code: 'await mc.observe({ what: "state" }); await mc.equip({ item: "oak_planks", destination: "hand" }); return { ok: true };',
+  });
+  assert.equal(runRes.state, 'ok');
+  assert.ok(observedCtxReqIds.length >= 2);
+  assert.ok(observedCtxReqIds.every((row) => row.request_id === 'req-e2e-corr-42'), JSON.stringify(observedCtxReqIds));
+
+  // Verify ScriptRunner onTrace wiring forwards runner.* events into FlightRecorder.
+  core.runner.onTrace?.({ event: 'runner.cold_fork', ms: 42, pid: 1234 });
+  core.runner.onTrace?.({ cat: 'runner', event: 'rss_evict', reason: 'rss_limit', rssBytes: 200_000_000 });
+  core.runner.onTrace?.({ event: 'runner.idle_timeout', reason: 'idle_timeout', idleTimeoutMs: 25000 });
+  core.runner.onTrace?.({ event: 'runner.kill', reason: 'wall_timeout' });
+
+  await client.call('stop', {});
+  const snap = core.metricsSnapshot();
+  assert.ok(snap.tokens_and_payload.request_chars > 0 && snap.tokens_and_payload.response_chars > 0);
+  assert.ok(snap.tokens_and_payload.est_total_tokens > 0);
+
+  await core.trace.flush();
+  const traceEvents = parseTraceLines(readFileSync(tracePath, 'utf8'));
+  const mcpEvents = traceEvents.filter((e) => e.cat === 'mcp');
+  for (const name of ['status', 'connect', 'memory', 'stop']) {
+    const ev = mcpEvents.find((e) => e.event === name);
+    assert.ok(ev && typeof ev.request_id === 'string' && ev.request_id.startsWith('req_'), `expected fallback req_* for ${name}`);
+  }
+  const leaseAcquire = traceEvents.find((e) => e.cat === 'lease' && e.event === 'acquire' && e.job_id === runRes.job_id);
+  assert.equal(leaseAcquire?.request_id, 'req-e2e-corr-42');
+  const runnerEvents = traceEvents.filter((e) => e.cat === 'runner').map((e) => e.event);
+  for (const evName of ['cold_fork', 'rss_evict', 'idle_timeout', 'kill']) {
+    assert.ok(runnerEvents.includes(evName), `expected runner.${evName} in ${runnerEvents.join(',')}`);
+  }
+
+  // logs-inspect --request and --plan filters (helper + CLI).
+  const parsed = parseLogsArgs(['--request', 'req-e2e', '--plan', 'plan-7']);
+  assert.deepEqual([parsed.request, parsed.plan], ['req-e2e', 'plan-7']);
+  const synthetic = [
+    { ts: '2026-12-06T00:00:01.000Z', level: 'info', epoch: 1, job_id: 'j1', plan_id: 'plan-alpha', request_id: 'req-e2e-corr-42', cat: 'mcp', event: 'run_script', ok: true },
+    { ts: '2026-12-06T00:00:02.000Z', level: 'info', epoch: 1, job_id: 'j2', plan_id: 'plan-beta', request_id: 'req-other-99', cat: 'mcp', event: 'status', ok: true },
+  ];
+  assert.equal(filterTraceEvents(synthetic, { request: 'req-e2e' }).length, 1);
+  assert.equal(filterTraceEvents(synthetic, { plan: 'plan-beta' }).length, 1);
+
+  const reqCli = spawnSync(process.execPath, [LOGS_SCRIPT, '--file', tracePath, '--request', 'req-e2e-corr'], { cwd: ROOT, encoding: 'utf8' });
+  assert.equal(reqCli.status, 0, reqCli.stderr);
+  assert.match(reqCli.stdout, /mcp\.run_script/);
+  assert.doesNotMatch(reqCli.stdout, /mcp\.status/);
+
+  const planTracePath = join(dir, 'plan-trace.ndjson');
+  writeFileSync(planTracePath, synthetic.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+  const planCli = spawnSync(process.execPath, [LOGS_SCRIPT, '--file', planTracePath, '--plan', 'plan-alpha'], { cwd: ROOT, encoding: 'utf8' });
+  assert.equal(planCli.status, 0, planCli.stderr);
+  assert.match(planCli.stdout, /plan=plan-alpha/);
+  assert.doesNotMatch(planCli.stdout, /plan-beta/);
 });

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   API_VERSION,
   AUTONOMY_TIERS,
@@ -21,7 +21,7 @@ import { ActionArbiter, REVOKE_REASONS } from './action-arbiter.js';
 import { safeBodyDimension, safeBodyPos, safeHandItem } from './body-accessors.js';
 import type { DaemonExecutionState } from './daemon-host.js';
 import { EventLog, isAttentionEvent } from './event-log.js';
-import { FlightRecorder } from './flight-recorder.js';
+import { FlightRecorder, type FlightTraceCategory } from './flight-recorder.js';
 import { JobQueueManager } from './job-queue-manager.js';
 import { KnowledgeAdvisor } from './knowledge-advisor.js';
 import { MemoryStore } from './memory-store.js';
@@ -34,7 +34,7 @@ import {
   syncLiveContainersToMemory,
   type MemoryToolContext,
 } from './memory-tool-handler.js';
-import { MetricsTracker, estimateTokens } from './metrics-tracker.js';
+import { MetricsTracker, estimateTokens, estimateTokensFromSizes } from './metrics-tracker.js';
 import { MissionSupervisor } from './mission-supervisor.js';
 import {
   OwnerChatController,
@@ -66,6 +66,15 @@ const PERMANENT_DISCONNECT_RE = /auth|ban|banned|duplicate|already logged|versio
 function sanitizeInboundChatText(raw: unknown): string {
   return String(raw ?? '').replace(/[\x00-\x1f\x7f]/g, '').slice(0, MAX_INBOUND_CHAT_CHARS);
 }
+
+function mintRequestId(): string {
+  return 'req_' + randomBytes(4).toString('hex');
+}
+
+const RUNNER_TRACE_KNOWN_KEYS = new Set([
+  'cat', 'event', 'type', 'level', 'epoch', 'job_id', 'plan_id',
+  'request_id', 'step_id', 'ms', 'ok', 'reason', 'urgent', 'detail',
+]);
 
 export interface DaemonCoreOptions {
   body?: any;
@@ -157,6 +166,7 @@ export class DaemonCore {
   readonly planRunner: PlanRunner;
   readonly jobQueueManager: JobQueueManager;
   private readonly _memoryCtx: MemoryToolContext;
+  private _pendingRequestId: string | null = null;
 
   onDrop: (pkt?: Record<string, any>) => void;
   onContainerObserved: (pkt?: Record<string, any>) => void;
@@ -169,6 +179,7 @@ export class DaemonCore {
   onNoise: (evt?: Record<string, any>) => void;
   onFallWater: (report?: Record<string, any>) => void;
   onBodyTrace: (ev?: Record<string, any>) => void;
+  onRunnerTrace: (ev?: Record<string, unknown>) => void;
   onReflex: (intents: any) => Promise<void>;
 
   constructor({
@@ -268,12 +279,75 @@ export class DaemonCore {
       };
     }
 
+    this.onRunnerTrace = (ev?: Record<string, unknown>) => {
+      if (!ev || typeof ev !== 'object') return;
+      const rawEvent =
+        typeof ev.event === 'string' && ev.event.trim()
+          ? ev.event.trim()
+          : typeof ev.type === 'string' && ev.type.trim()
+            ? ev.type.trim()
+            : null;
+      if (!rawEvent) return;
+      const eventName = rawEvent.startsWith('runner.') ? rawEvent.slice('runner.'.length) : rawEvent;
+      const cat = (typeof ev.cat === 'string' && ev.cat.trim() ? ev.cat.trim() : 'runner') as FlightTraceCategory;
+      const activeJob = this.execState.active;
+      let extraDetail: Record<string, unknown> | null = null;
+      for (const [k, v] of Object.entries(ev)) {
+        if (!RUNNER_TRACE_KNOWN_KEYS.has(k) && v !== undefined) {
+          extraDetail ??= {};
+          extraDetail[k] = v;
+        }
+      }
+      const baseDetail =
+        ev.detail && typeof ev.detail === 'object' && !Array.isArray(ev.detail)
+          ? (ev.detail as Record<string, unknown>)
+          : null;
+      const detail = baseDetail && extraDetail ? { ...baseDetail, ...extraDetail } : (baseDetail ?? extraDetail);
+      const level =
+        ev.level === 'error' || ev.level === 'warn' || ev.level === 'info'
+          ? ev.level
+          : eventName === 'kill' || eventName === 'rss_evict' || eventName === 'idle_timeout'
+            ? 'warn'
+            : 'info';
+      this.trace.record({
+        cat,
+        event: eventName,
+        level,
+        epoch: typeof ev.epoch === 'number' ? ev.epoch : undefined,
+        job_id: typeof ev.job_id === 'string' ? ev.job_id : (activeJob?.id ?? null),
+        plan_id: typeof ev.plan_id === 'string' ? ev.plan_id : (activeJob?.plan?.id ?? null),
+        request_id:
+          typeof ev.request_id === 'string'
+            ? ev.request_id
+            : (activeJob?.requestId ?? this.arbiter?.lease?.requestId ?? this._pendingRequestId ?? null),
+        step_id: typeof ev.step_id === 'string' ? ev.step_id : (activeJob?.plan?.current ?? null),
+        ms: typeof ev.ms === 'number' ? ev.ms : null,
+        ok: typeof ev.ok === 'boolean' ? ev.ok : eventName === 'cold_fork' ? true : null,
+        reason: typeof ev.reason === 'string' ? ev.reason : null,
+        urgent: ev.urgent === true,
+        detail,
+      });
+    };
+    if (this.runner && typeof this.runner === 'object') {
+      const prevOnTrace = typeof this.runner.onTrace === 'function' ? this.runner.onTrace : null;
+      this.runner.onTrace = (ev: Record<string, unknown>) => {
+        this.onRunnerTrace(ev);
+        prevOnTrace?.(ev);
+      };
+      if (this.runner.engine && typeof this.runner.engine === 'object' && !this.runner.engine.onTrace) {
+        this.runner.engine.onTrace = (ev: Record<string, unknown>) => {
+          this.onRunnerTrace(ev);
+        };
+      }
+    }
+
     this.recordPhase = (phase, ms) => this.metrics.recordPhaseTiming(phase, ms);
     this.recordBodyState = (state) => this.metrics.recordBodyState(state);
     this.arbiter = new ActionArbiter(body, {
       cleanupMs,
       onAvailable: () => this._wakeAdmissionWaiters(),
       onTrace: (ev) => this.trace.record(ev),
+      resolveRequestId: (jobId) => this.execState.jobs.get(jobId)?.requestId ?? this._pendingRequestId ?? null,
     });
     this.stopLatch = new StopLatch();
     this.reflex = new ReflexScheduler(0, { stopLatch: this.stopLatch });
@@ -804,15 +878,17 @@ export class DaemonCore {
     };
     this.onBodyTrace = (ev: Record<string, any> = {}) => {
       if (!ev || typeof ev.event !== 'string') return;
+      const activeJob = this.execState.active;
+      const activeLease = this.arbiter.lease;
       this.trace.record({
-        cat: ev.cat ?? 'reflex',
+        cat: (ev.cat ?? 'reflex') as FlightTraceCategory,
         event: ev.event,
         level: ev.level ?? 'info',
         epoch: typeof ev.epoch === 'number' ? ev.epoch : undefined,
-        job_id: ev.job_id ?? null,
-        plan_id: ev.plan_id ?? null,
-        request_id: ev.request_id ?? null,
-        step_id: ev.step_id ?? null,
+        job_id: ev.job_id ?? activeLease?.jobId ?? activeJob?.id ?? null,
+        plan_id: ev.plan_id ?? activeJob?.plan?.id ?? null,
+        request_id: ev.request_id ?? activeLease?.requestId ?? activeJob?.requestId ?? null,
+        step_id: ev.step_id ?? activeJob?.plan?.current ?? null,
         ms: typeof ev.ms === 'number' ? ev.ms : null,
         ok: typeof ev.ok === 'boolean' ? ev.ok : null,
         reason: typeof ev.reason === 'string' ? ev.reason : null,
@@ -1395,7 +1471,7 @@ export class DaemonCore {
     return out;
   }
 
-  connect(profile: string, { fromReconnect = false }: { fromReconnect?: boolean } = {}) {
+  connect(profile: string, { fromReconnect = false, requestId = null }: { fromReconnect?: boolean; requestId?: string | null } = {}) {
     if (!this.profiles.has(profile)) bad('Use a preconfigured local profile name.');
     if (this.disconnecting || (this.state !== C.OFFLINE && this.profile !== profile)) {
       throw new ContractError(E.BODY_BUSY, 'Disconnect before changing profiles.');
@@ -1463,7 +1539,13 @@ export class DaemonCore {
               throw new ContractError(E.BODY_DIRTY, 'Body quarantined; disconnect and establish a fresh connection.');
             }
             this.setPhase(C.READY);
-            this.trace.record({ cat: 'conn', event: 'connect', ok: true, detail: { profile, fromReconnect } });
+            this.trace.record({
+              cat: 'conn',
+              event: 'connect',
+              request_id: requestId ?? null,
+              ok: true,
+              detail: { profile, fromReconnect },
+            });
             return this.status();
           }
         }
@@ -1483,6 +1565,7 @@ export class DaemonCore {
           cat: 'conn',
           event: 'connect',
           level: 'error',
+          request_id: requestId ?? null,
           ok: false,
           reason: norm.code,
           detail: { profile, message: norm.message },
@@ -1502,7 +1585,7 @@ export class DaemonCore {
     return this.connecting;
   }
 
-  disconnect({ preserveReconnect = false }: { preserveReconnect?: boolean } = {}) {
+  disconnect({ preserveReconnect = false, requestId = null }: { preserveReconnect?: boolean; requestId?: string | null } = {}) {
     if (!preserveReconnect) {
       this._clearReconnectTimer();
       this._reconnectAttempts = 0;
@@ -1521,7 +1604,14 @@ export class DaemonCore {
     this.reflexOrchestrator.clearAllAnchors();
     this.bumpEpoch();
     this.setPhase(C.OFFLINE);
-    this.trace.record({ cat: 'conn', event: 'disconnect', ok: true, detail: { preserveReconnect }, urgent: true });
+    this.trace.record({
+      cat: 'conn',
+      event: 'disconnect',
+      request_id: requestId ?? null,
+      ok: true,
+      detail: { preserveReconnect },
+      urgent: true,
+    });
     const cleanup = this.execState.active
       ? Promise.all([this.jobQueueManager.cancel(this.execState.active, { reason: REVOKE_REASONS.STOPPED }), this.arbiter.waitUntilClear()])
       : Promise.all([
@@ -1721,12 +1811,35 @@ export class DaemonCore {
 
   async call(name: string, args: Record<string, any> = {}, opts: Record<string, any> = {}): Promise<any> {
     const startedAt = Date.now();
-    const reqText = JSON.stringify(args ?? {});
+    const explicitReqId =
+      typeof args?.request_id === 'string' && args.request_id.trim().length > 0
+        ? args.request_id.trim()
+        : null;
+    const requestId =
+      explicitReqId ??
+      (typeof opts?.requestId === 'string' && opts.requestId.trim().length > 0
+        ? opts.requestId.trim()
+        : mintRequestId());
+    const hasPreSerializedReq =
+      typeof opts?.reqBytes === 'number' && Number.isFinite(opts.reqBytes) && opts.reqBytes >= 0;
+    let reqChars: number;
+    let reqTokens: number;
+    if (hasPreSerializedReq) {
+      reqChars =
+        typeof opts.reqChars === 'number' && Number.isFinite(opts.reqChars) && opts.reqChars >= 0
+          ? opts.reqChars
+          : opts.reqBytes;
+      reqTokens = estimateTokensFromSizes(reqChars, opts.reqBytes);
+    } else {
+      const reqText = JSON.stringify(args ?? {});
+      reqChars = reqText.length;
+      reqTokens = estimateTokens(reqText);
+    }
     const callMeta = { countScriptError: true };
     let errorCode: string | null = null;
     let reply: any;
     try {
-      reply = await this._dispatchCall(name, args, { ...opts, _callMeta: callMeta });
+      reply = await this._dispatchCall(name, args, { ...opts, requestId, _callMeta: callMeta });
       return reply;
     } catch (err) {
       const normalized = normalizeError(err);
@@ -1734,18 +1847,36 @@ export class DaemonCore {
       reply = { error: normalized };
       throw err;
     } finally {
-      const resText = JSON.stringify(reply ?? {});
       const durationMs = Date.now() - startedAt;
-      this.metrics.recordToolCall({
-        name,
-        requestChars: reqText.length,
-        responseChars: resText.length,
-        requestTokens: estimateTokens(reqText),
-        responseTokens: estimateTokens(resText),
-        durationMs,
-        errorCode,
-        countScriptError: callMeta.countScriptError,
-      });
+      let metricsRecorded = false;
+      const recordCallMetrics = (responseChars: number, responseTokens: number) => {
+        if (metricsRecorded) return;
+        metricsRecorded = true;
+        this.metrics.recordToolCall({
+          name,
+          requestChars: reqChars,
+          responseChars,
+          requestTokens: reqTokens,
+          responseTokens,
+          durationMs,
+          errorCode,
+          countScriptError: callMeta.countScriptError,
+        });
+        this.metrics.scheduleFlush(() => this.metricsSnapshot({ includeDiagnosis: false }));
+      };
+      if (typeof opts?.registerResponseMetrics === 'function') {
+        opts.registerResponseMetrics((resBytes: number, resChars?: number) => {
+          const safeBytes = Number.isFinite(resBytes) && resBytes >= 0 ? resBytes : 0;
+          const safeChars =
+            typeof resChars === 'number' && Number.isFinite(resChars) && resChars >= 0
+              ? resChars
+              : safeBytes;
+          recordCallMetrics(safeChars, estimateTokensFromSizes(safeChars, safeBytes));
+        });
+      } else {
+        const resText = JSON.stringify(reply ?? {});
+        recordCallMetrics(resText.length, estimateTokens(resText));
+      }
       const quietKeepalive = name === 'get_events' && !errorCode && Array.isArray(reply?.events) && reply.events.length === 0;
       if (!quietKeepalive) {
         this.trace.record({
@@ -1754,7 +1885,7 @@ export class DaemonCore {
           level: errorCode ? 'error' : 'info',
           job_id: typeof reply?.job_id === 'string' ? reply.job_id : typeof args?.job_id === 'string' ? args.job_id : null,
           plan_id: typeof reply?.plan_id === 'string' ? reply.plan_id : typeof args?.plan_id === 'string' ? args.plan_id : null,
-          request_id: typeof args?.request_id === 'string' ? args.request_id : null,
+          request_id: requestId,
           step_id: typeof reply?.current_step === 'string' ? reply.current_step : null,
           ms: durationMs,
           ok: !errorCode,
@@ -1766,7 +1897,6 @@ export class DaemonCore {
           },
         });
       }
-      this.metrics.scheduleFlush(() => this.metricsSnapshot({ includeDiagnosis: false }));
     }
   }
 
@@ -1873,7 +2003,6 @@ export class DaemonCore {
             base_rev: meta.baseRev,
             anchor_rev: meta.anchorRev,
             is_delta: meta.isDelta,
-            ...(meta.isDelta ? { full_runtime_state: meta.fullText } : {}),
           });
         }
       }
@@ -1995,7 +2124,7 @@ export class DaemonCore {
     return { ...page, events, ...renderRuntime({ gap: page.gap, keepalive: slimKeepalive }) };
   }
 
-  private async _dispatchStop(args: Record<string, any>) {
+  private async _dispatchStop(args: Record<string, any>, requestId: string | null = null) {
     const plan = args.plan_id !== undefined ? this.planRunner.getPlan(args.plan_id) : null;
     if (plan && this.execState.active?.plan !== plan) {
       this.planRunner.cancelPlan(plan);
@@ -2034,6 +2163,7 @@ export class DaemonCore {
           event: 'cancel_error',
           level: 'warn',
           job_id: job?.id ?? null,
+          request_id: job?.requestId ?? requestId ?? null,
           ok: false,
           reason: normalizeError(err).code,
         });
@@ -2072,7 +2202,7 @@ export class DaemonCore {
         if (this.arbiter.dirty && !this.arbiter.lease) {
           return { state: J.STOPPED, body_dirty: true };
         }
-        const lease = this.arbiter.lease ?? this.arbiter.acquire('stop', this.epoch, AUTONOMY_TIERS.VITAL_ESCAPE);
+        const lease = this.arbiter.lease ?? this.arbiter.acquire('stop', this.epoch, AUTONOMY_TIERS.VITAL_ESCAPE, { requestId });
         await this.arbiter.revoke(lease, { reason: REVOKE_REASONS.STOPPED });
       }
       return { state: J.STOPPED };
@@ -2083,6 +2213,7 @@ export class DaemonCore {
         event: 'cancel_error',
         level: 'warn',
         job_id: job?.id ?? null,
+        request_id: job?.requestId ?? requestId ?? null,
         ok: false,
         reason: normalizeError(err).code,
       });
@@ -2250,7 +2381,13 @@ export class DaemonCore {
           reason: args.reason,
           requestId: args.request_id,
         };
-        return pipeline ? this.planRunner.startPlan(invocation, admission) : this.jobQueueManager.startJob(invocation, admission);
+        const prevPendingReqId = this._pendingRequestId;
+        this._pendingRequestId = args.request_id;
+        try {
+          return pipeline ? this.planRunner.startPlan(invocation, admission) : this.jobQueueManager.startJob(invocation, admission);
+        } finally {
+          this._pendingRequestId = prevPendingReqId;
+        }
       },
       () => this.metrics.recordRecoveryLookup(),
     );
@@ -2349,6 +2486,7 @@ export class DaemonCore {
       desktopCompact,
       stateAck,
       onEnvelope,
+      requestId = null,
       _callMeta,
     }: Record<string, any> = {},
   ): Promise<any> {
@@ -2377,7 +2515,7 @@ export class DaemonCore {
       throw new ContractError(E.BODY_BUSY, 'Another attached driver holds control.');
     }
     if (name === 'connect') {
-      const pending = this.connect(args.profile);
+      const pending = this.connect(args.profile, { requestId });
       this.controller = client;
       try {
         await pending;
@@ -2387,8 +2525,8 @@ export class DaemonCore {
         throw err;
       }
     }
-    if (name === 'disconnect') return this.disconnect();
-    if (name === 'stop') return this._dispatchStop(args);
+    if (name === 'disconnect') return this.disconnect({ requestId });
+    if (name === 'stop') return this._dispatchStop(args, requestId);
     if (name === 'say') return this._dispatchSay(client, args);
     return this._dispatchRunScript(client, name, args, parsedInvocation, { signal, deliveredQuerySeqs, isCompact, _callMeta }, renderRuntime);
   }

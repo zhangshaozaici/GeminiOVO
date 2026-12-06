@@ -550,3 +550,78 @@ test('FlightRecorder sync/async order & error counters, MetricsTracker serializa
   ka._markShown('card_new', 'overworld', 2, 2000);
   assert.equal(ka.seenSize, 1, 'Advancing epoch must prune stale entries from earlier epochs');
 });
+
+test('PrivateHttpServer emits cat:http FlightRecorder traces for 403 auth, 409 version mismatch, 408 body timeout, eviction, and controller detach/expiry', async (t) => {
+  const secret = 'e'.repeat(64);
+  const trace = new FlightRecorder({ recentCapacity: 64 });
+  const core = new DaemonCore({
+    body: new FakeBodyAdapter(),
+    trace,
+    metricsPath: null,
+    memoryDir: null,
+    ambientChat: false,
+  });
+  const server = await new PrivateHttpServer({
+    core,
+    secret,
+    port: 0,
+    trace,
+    bodyTimeoutMs: 40,
+    maxSessions: 2,
+    controllerHeartbeatTtlMs: 70,
+  }).listen();
+  t.after(async () => { await server.close(); await core.close(); });
+
+  // 1) 403 auth_failed
+  const authRes = await fetch(`http://127.0.0.1:${server.port}/call`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer invalid' },
+    body: JSON.stringify({ name: 'status', args: {} }),
+  });
+  assert.equal(authRes.status, 403);
+
+  // 2) 409 version_mismatch
+  const verRes = await fetch(`http://127.0.0.1:${server.port}/challenge`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ protocol_version: '0.0.0', api_version: API_VERSION, client_nonce: 'a'.repeat(64) }),
+  });
+  assert.equal(verRes.status, 409);
+
+  // 3) 408 body_timeout
+  await new Promise((resolveDone) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: server.port,
+      path: '/challenge',
+      method: 'POST',
+      headers: { host: `127.0.0.1:${server.port}`, 'content-type': 'application/json', 'content-length': '64' },
+    });
+    req.on('response', (res) => { res.resume(); res.on('end', resolveDone); });
+    req.on('error', () => resolveDone());
+    req.write('{"partial":');
+  });
+
+  // 4) capacity eviction + controller_heartbeat_expired + explicit controller_detach
+  const c1 = new DaemonClient({ port: server.port, secret, heartbeatIntervalMs: 0, diagnostics: null });
+  const c2 = new DaemonClient({ port: server.port, secret, heartbeatIntervalMs: 0, diagnostics: null });
+  const c3 = new DaemonClient({ port: server.port, secret, heartbeatIntervalMs: 0, diagnostics: null });
+  t.after(async () => { await c1.close(); await c2.close(); await c3.close(); });
+
+  await c1.call('connect', { profile: 'local' });
+  await c2.call('status');
+  await c3.call('status'); // Evicts c2 for capacity
+  await sleep(95);
+  await c3.call('say', { text: 'takeover', request_id: 'http-trace-takeover' }); // Reaps stale controller c1
+  await c3.close(); // Explicit /detach by controller c3
+
+  const httpTraces = trace.recent(64).filter((ev) => ev.cat === 'http');
+  const names = httpTraces.map((ev) => ev.event);
+  assert.ok(names.includes('auth_failed'), `missing auth_failed in ${names.join(',')}`);
+  assert.ok(names.includes('version_mismatch'), `missing version_mismatch in ${names.join(',')}`);
+  assert.ok(names.includes('body_timeout'), `missing body_timeout in ${names.join(',')}`);
+  assert.ok(names.includes('session_evicted'), `missing session_evicted in ${names.join(',')}`);
+  assert.ok(names.includes('controller_heartbeat_expired'), `missing controller_heartbeat_expired in ${names.join(',')}`);
+  assert.ok(names.includes('controller_detach'), `missing controller_detach in ${names.join(',')}`);
+  assert.equal(httpTraces.find((ev) => ev.event === 'body_timeout')?.detail?.status, 408);
+});

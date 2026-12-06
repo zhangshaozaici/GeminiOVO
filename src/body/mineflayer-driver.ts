@@ -33,7 +33,7 @@ import { scanAround } from './scan-around.js';
 import { BlockWritePolicy } from '../policy/block-write-policy.js';
 import { OwnerRegistry } from '../policy/owner-registry.js';
 import { Goals, Locomotion, NavigationEngine, TerrainView, TripMemory, WorldGeometry, createGuardedPhysicsPlugin, verifyNavigationStep } from './navigation/index.js';
-import { distance, key } from './navigation/terrain.js';
+import { SubchunkCache, distance, key } from './navigation/terrain.js';
 import { scoreThreat } from './policies.js';
 import { ANCHOR_KINDS, AutonomyStack, StopLatch, AUTONOMY_TIERS as T, snapshotActiveReflex } from './autonomy-stack.js';
 import { MineflayerFallWater } from './reflex/mineflayer-fall-water.js';
@@ -193,6 +193,7 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
   declare rawView: any;
   declare placementView: any;
   declare view: any;
+  readonly _sharedSubchunkCache: SubchunkCache;
   readonly windowTransport: WindowTransport;
   readonly reflexObserver: DriverReflexObserver;
   readonly equipExecutor: EquipExecutor;
@@ -265,6 +266,7 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
     this._inGenericPlaceDepth=0;
     this._wrappedGenericPlaceBots=new WeakSet();
     this.telemetryData={ lastTickAt:null, tickDeltas:[], blockPackets:0, inventoryPackets:0, lastWorldTime:null, serverTpsSamples:[] };
+    this._sharedSubchunkCache=new SubchunkCache(512);
     this.windowTransport=new WindowTransport(this);
     this.reflexObserver=new DriverReflexObserver(this);
     this.equipExecutor=new EquipExecutor(this,this.windowTransport);
@@ -384,6 +386,7 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
     if (this.profile.version !== TARGET_MC_VERSION) throw error(E.VERSION_MISMATCH,'This driver requires Java 1.20.1.');
     this.telemetryData={ lastTickAt:null, tickDeltas:[], blockPackets:0, inventoryPackets:0, lastWorldTime:null, serverTpsSamples:[] };
     this.worldQuery.clear();
+    this._sharedSubchunkCache.clear();
     this.setEpoch(epoch);
     const s=this.session=this.eventBridge.resetSessionState({
       controller:new AbortController(),bot:null,removers:[],warnings:new Map(),navigationMemory:new TripMemory(),
@@ -539,6 +542,7 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
     }
     if (!this._sharedAutonomyBound) this.stopLatch.onLifecycle('epoch');
     this.worldQuery.clear();
+    this._sharedSubchunkCache.clear();
     this.eventBridge.resetSessionState(this.session,'epoch');
     this.emit('epoch',epoch);
     this.ledger.reset();
@@ -611,6 +615,7 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
     this.controls.abort(interrupted()); this.controls=new AbortController();
     this.session=null;
     this.worldQuery.clear();
+    this._sharedSubchunkCache.clear();
     this.containerMemory?.clearEpoch?.();
     this.autonomy.clearUnreachableCache();
     for (const off of s.removers) off();
@@ -762,13 +767,14 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
   }
   chat(line: any) { this.bot.chat(line); }
   rawBlock(pos: any) { return this.bot.blockAt(vec(pos).floored(),false); }
-  _rawTerrain() { return this.rawView ??= new TerrainView(this,this.data,{ isCellUncertain:false,isNavBlocked:false,isWriteFenced:false }); }
+  _rawTerrain() { return this.rawView ??= new TerrainView(this,this.data,{ isCellUncertain:false,isNavBlocked:false,isWriteFenced:false,subchunkCache:this._sharedSubchunkCache }); }
   _placementTerrain() {
     return this.placementView ??= new TerrainView(this,this.data,{
       isNavBlocked:(k: any)=>this.isNavBlockedCell(k,{ includePrepared:false }),
       isWriteFenced:(k: any)=>this.isWriteFencedCell(k,{ includePrepared:false }),
       isCellUncertain:(k: any)=>this.isNavBlockedCell(k,{ includePrepared:false }),
       hasActiveNavFences:()=>this.hasActiveNavFences({ includePrepared:false }),
+      subchunkCache:this._sharedSubchunkCache,
     });
   }
   _navigationTerrain({ ignorePreparedPacket=null }={}) {
@@ -778,6 +784,7 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
         isWriteFenced:(k: any)=>this.isWriteFencedCell(k),
         isCellUncertain:(k: any)=>this.isNavBlockedCell(k),
         hasActiveNavFences:()=>this.hasActiveNavFences(),
+        subchunkCache:this._sharedSubchunkCache,
       });
     }
     return new TerrainView(this,this.data,{
@@ -785,6 +792,7 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
       isWriteFenced:(k: any)=>this.isWriteFencedCell(k,{ ignorePreparedPacket }),
       isCellUncertain:(k: any)=>this.isNavBlockedCell(k,{ ignorePreparedPacket }),
       hasActiveNavFences:()=>this.hasActiveNavFences({ ignorePreparedPacket }),
+      subchunkCache:this._sharedSubchunkCache,
     });
   }
   terrain() {

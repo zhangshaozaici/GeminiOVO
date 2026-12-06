@@ -146,6 +146,8 @@ export interface SectionIndexLike {
   clearEpoch: number;
   getColumnRev(cx: number, cz: number): number;
   ensureColumnRev?(cx: number, cz: number): number;
+  getSubchunkRev?(cx: number, secY: number, cz: number): number;
+  ensureSubchunkRev?(cx: number, secY: number, cz: number): number;
 }
 
 export interface SubchunkEntry {
@@ -379,6 +381,10 @@ export class TerrainView {
   subchunkCache: SubchunkCache | null;
   _maxSubchunks: number;
   _localColRevs: Map<string, number>;
+  _localSubchunkRevs: Map<number | string, number>;
+  _localColSubchunkKeys: Map<string, Set<number | string>>;
+  _localSubchunkSeq: number;
+  _localClearEpoch: number;
   _localRevVersion: number;
 
   constructor(source: any,mcData: any=minecraftData(TARGET_MC_VERSION),opts: Record<string, any>={}) {
@@ -403,6 +409,10 @@ export class TerrainView {
     this.sectionIndex=(opts?.sectionIndex ?? source?.worldQuery?.sectionIndex ?? source?.session?.worldQuery?.sectionIndex ?? null) as SectionIndexLike | null;
     this._maxSubchunks=typeof opts?.maxSubchunks==='number' && opts.maxSubchunks>0 ? Math.floor(opts.maxSubchunks) : 512;
     this._localColRevs=new Map();
+    this._localSubchunkRevs=new Map();
+    this._localColSubchunkKeys=new Map();
+    this._localSubchunkSeq=0;
+    this._localClearEpoch=0;
     this._localRevVersion=0;
     this.subchunkCache=(opts?.subchunkCache as SubchunkCache | undefined) ?? (this._getWorld()!==null ? new SubchunkCache(this._maxSubchunks) : null);
   }
@@ -412,12 +422,40 @@ export class TerrainView {
   localColRev(cx: number, cz: number): number {
     return this._localColRevs.get(`${cx},${cz}`) ?? 0;
   }
+  _peekLocalSubchunkRev(cx: number, secY: number, cz: number): number {
+    const rev = this._localSubchunkRevs.get(subchunkKey(cx, secY, cz)) ?? 0;
+    return this._localClearEpoch * 4294967296 + rev;
+  }
+  _ensureLocalSubchunkRev(cx: number, secY: number, cz: number): number {
+    const sk = subchunkKey(cx, secY, cz);
+    let rev = this._localSubchunkRevs.get(sk);
+    if (rev === undefined) {
+      rev = ++this._localSubchunkSeq;
+      this._localSubchunkRevs.set(sk, rev);
+      const ck = `${cx},${cz}`;
+      let set = this._localColSubchunkKeys.get(ck);
+      if (!set) {
+        set = new Set();
+        this._localColSubchunkKeys.set(ck, set);
+      }
+      set.add(sk);
+    }
+    return this._localClearEpoch * 4294967296 + rev;
+  }
   invalidatePos(pos: { x: number; y: number; z: number } | null | undefined): boolean {
     if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) return false;
     const fx=Math.floor(pos.x), fy=Math.floor(pos.y), fz=Math.floor(pos.z);
-    const cx=fx>>4, cz=fz>>4;
+    const cx=fx>>4, secY=fy>>4, cz=fz>>4;
     const ck=`${cx},${cz}`;
+    const sk=subchunkKey(cx, secY, cz);
     this._localColRevs.set(ck, (this._localColRevs.get(ck) ?? 0)+1);
+    this._localSubchunkRevs.set(sk, ++this._localSubchunkSeq);
+    let set=this._localColSubchunkKeys.get(ck);
+    if (!set) {
+      set=new Set();
+      this._localColSubchunkKeys.set(ck, set);
+    }
+    set.add(sk);
     this._localRevVersion++;
     return this.subchunkCache ? this.subchunkCache.invalidatePos(fx, fy, fz) : false;
   }
@@ -426,11 +464,20 @@ export class TerrainView {
     const icx=Math.floor(cx), icz=Math.floor(cz);
     const ck=`${icx},${icz}`;
     this._localColRevs.set(ck, (this._localColRevs.get(ck) ?? 0)+1);
+    const set=this._localColSubchunkKeys.get(ck);
+    if (set) {
+      for (const sk of set) this._localSubchunkRevs.delete(sk);
+      this._localColSubchunkKeys.delete(ck);
+    }
     this._localRevVersion++;
     return this.subchunkCache ? this.subchunkCache.invalidateColumn(icx, icz) : 0;
   }
   clearSubchunkCache(): void {
     this._localColRevs.clear();
+    this._localSubchunkRevs.clear();
+    this._localColSubchunkKeys.clear();
+    this._localSubchunkSeq=0;
+    this._localClearEpoch++;
     this._localRevVersion++;
     this.subchunkCache?.clear();
   }
@@ -635,17 +682,25 @@ export class TerrainView {
     const snapHeight=world ? (this.source?.game?.height ?? this.source?.session?.bot?.game?.height ?? DEFAULT_WORLD_HEIGHT) : DEFAULT_WORLD_HEIGHT;
     const states=this.states;
     const blocksByStateId=this.data?.blocksByStateId;
-    const persistent=hasCustomAt ? null : (this.subchunkCache ?? (world!==null ? (this.subchunkCache=new SubchunkCache(this._maxSubchunks)) : null));
+    const persistent=hasCustomAt || world===null ? null : (this.subchunkCache ?? (this.subchunkCache=new SubchunkCache(this._maxSubchunks)));
     const cache=persistent ?? new SubchunkCache(this._maxSubchunks);
     const isPersistent=Boolean(persistent);
     const secIdx=hasCustomAt ? null : this._getSectionIndex();
-    const getRev=secIdx
-      ? (cx: number,cz: number)=>(secIdx.clearEpoch ? secIdx.clearEpoch*4294967296 : 0)+(secIdx.ensureColumnRev ? secIdx.ensureColumnRev(cx,cz) : secIdx.getColumnRev(cx,cz))
-      : (cx: number,cz: number)=>this.localColRev(cx,cz);
+    const hasSubchunkRev=Boolean(secIdx && (typeof secIdx.ensureSubchunkRev==='function' || typeof secIdx.getSubchunkRev==='function'));
+    const getRev=hasSubchunkRev
+      ? (cx: number, secY: number, cz: number)=>(secIdx!.clearEpoch ? secIdx!.clearEpoch*4294967296 : 0)+(secIdx!.ensureSubchunkRev ? secIdx!.ensureSubchunkRev(cx,secY,cz) : secIdx!.getSubchunkRev!(cx,secY,cz))
+      : secIdx
+        ? (cx: number, _secY: number, cz: number)=>(secIdx.clearEpoch ? secIdx.clearEpoch*4294967296 : 0)+(secIdx.ensureColumnRev ? secIdx.ensureColumnRev(cx,cz) : secIdx.getColumnRev(cx,cz))
+        : (cx: number, secY: number, cz: number)=>this._ensureLocalSubchunkRev(cx,secY,cz);
+    const peekRev=hasSubchunkRev
+      ? (cx: number, secY: number, cz: number)=>(secIdx!.clearEpoch ? secIdx!.clearEpoch*4294967296 : 0)+(secIdx!.getSubchunkRev ? secIdx!.getSubchunkRev(cx,secY,cz) : secIdx!.ensureSubchunkRev!(cx,secY,cz))
+      : secIdx
+        ? (cx: number, _secY: number, cz: number)=>(secIdx.clearEpoch ? secIdx.clearEpoch*4294967296 : 0)+secIdx.getColumnRev(cx,cz)
+        : (cx: number, secY: number, cz: number)=>this._peekLocalSubchunkRev(cx,secY,cz);
     const columns=new Set<string>(), loadedColumns=new Set<string>(), unloadedColumns=new Set<string>();
     const readSubchunks=new Map<number | string, Uint8Array>();
     const colHint={ cx:null as number | null, cz:null as number | null, col:null as unknown };
-    let hot: { cx: number; secY: number; cz: number; ck: string; globalRev: number; entry: SubchunkEntry; readBits: Uint8Array } | null = null;
+    let hot: { cx: number; secY: number; cz: number; ck: string; entry: SubchunkEntry; readBits: Uint8Array } | null = null;
     const view=Object.create(this);
     const hasNavFence=Boolean(
       !hasCustomAt && (
@@ -663,11 +718,10 @@ export class TerrainView {
         : (x: number, y: number, z: number)=>this.at({x,y,z}) as Record<string, unknown>)
       : null;
     const getHot=(cx: number, secY: number, cz: number)=>{
-      const globalRev=secIdx ? (secIdx.clearEpoch*4294967296+secIdx.rev) : this._localRevVersion;
-      if (hot && hot.cx===cx && hot.secY===secY && hot.cz===cz && hot.globalRev===globalRev && hot.entry.rev>=0) {
+      if (hot && hot.cx===cx && hot.secY===secY && hot.cz===cz && hot.entry.rev>=0 && peekRev(cx,secY,cz)===hot.entry.rev) {
         return hot;
       }
-      const rev=getRev(cx,cz);
+      const rev=getRev(cx,secY,cz);
       const sk=subchunkKey(cx,secY,cz);
       const entry=cache.getOrCreate(cx,secY,cz,rev,sk);
       let readBits=readSubchunks.get(sk);
@@ -676,7 +730,7 @@ export class TerrainView {
         readSubchunks.set(sk,readBits);
       }
       const ck=(hot && hot.cx===cx && hot.cz===cz) ? hot.ck : `${cx},${cz}`;
-      hot={ cx, secY, cz, ck, globalRev, entry, readBits };
+      hot={ cx, secY, cz, ck, entry, readBits };
       return hot;
     };
     const markRead=(h: { cx: number; cz: number; ck: string; readBits: Uint8Array }, idx: number, v: Record<string, unknown>)=>{

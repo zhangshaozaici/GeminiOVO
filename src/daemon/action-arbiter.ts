@@ -56,6 +56,8 @@ export interface WriteAbortController extends AbortController {
 
 export interface BodyLease {
   jobId: string;
+  requestId: string | null;
+  request_id: string | null;
   epoch: number;
   tier: number;
   nonPreemptible: boolean;
@@ -89,16 +91,31 @@ export class ActionArbiter {
   cleanupMs: number;
   onAvailable: (() => void) | undefined;
   onTrace: ((input: TraceRecordInput) => void) | undefined;
+  resolveRequestId: ((jobId: string) => string | null) | undefined;
   dirty: boolean;
   lease: BodyLease | null;
   pausedLease: BodyLease | null;
   revoking: Promise<any> | null;
 
-  constructor(body: any, { cleanupMs = 2000, onAvailable, onTrace }: { cleanupMs?: number; onAvailable?: () => void; onTrace?: (input: TraceRecordInput) => void } = {}) {
+  constructor(
+    body: any,
+    {
+      cleanupMs = 2000,
+      onAvailable,
+      onTrace,
+      resolveRequestId,
+    }: {
+      cleanupMs?: number;
+      onAvailable?: () => void;
+      onTrace?: (input: TraceRecordInput) => void;
+      resolveRequestId?: (jobId: string) => string | null;
+    } = {},
+  ) {
     this.body = body;
     this.cleanupMs = cleanupMs;
     this.onAvailable = onAvailable;
     this.onTrace = onTrace;
+    this.resolveRequestId = resolveRequestId;
     this.dirty = false;
     this.lease = null;
     this.pausedLease = null;
@@ -115,6 +132,7 @@ export class ActionArbiter {
         level: 'error',
         epoch: lease?.epoch,
         job_id: lease?.jobId ?? null,
+        request_id: lease?.requestId ?? null,
         ok: false,
         reason,
         urgent: true,
@@ -134,16 +152,27 @@ export class ActionArbiter {
     return incomingTier < active.tier;
   }
 
-  acquire(jobId: string, epoch: number, tier: number = AUTONOMY_TIERS.COGNITIVE_TASK, { nonPreemptible = false, action = null }: { nonPreemptible?: boolean; action?: string | null } = {}): BodyLease {
+  acquire(
+    jobId: string,
+    epoch: number,
+    tier: number = AUTONOMY_TIERS.COGNITIVE_TASK,
+    { nonPreemptible = false, action = null, requestId = null }: { nonPreemptible?: boolean; action?: string | null; requestId?: string | null } = {},
+  ): BodyLease {
     if (this.dirty) throw new ContractError(E.BODY_DIRTY, 'Body quarantined; disconnect and establish a fresh connection.');
     if (this.lease || this.revoking) throw new ContractError(E.BODY_BUSY, 'Another job owns the body.');
     if (typeof tier !== 'number' || !Number.isFinite(tier)) {
       throw new ContractError(E.BAD_ARGUMENT, 'BodySlot lease tier must be a finite number.');
     }
+    const resolvedRequestId =
+      typeof requestId === 'string' && requestId.trim().length > 0
+        ? requestId.trim()
+        : (this.resolveRequestId?.(jobId) ?? null);
     const controller = new AbortController();
     const softYieldController = new AbortController();
     const lease = {
       jobId,
+      requestId: resolvedRequestId,
+      request_id: resolvedRequestId,
       epoch,
       tier,
       nonPreemptible: Boolean(nonPreemptible),
@@ -179,6 +208,7 @@ export class ActionArbiter {
       event: 'acquire',
       epoch,
       job_id: jobId,
+      request_id: resolvedRequestId,
       ok: true,
       detail: {
         owner: jobId,
@@ -340,6 +370,7 @@ export class ActionArbiter {
       event: 'suspend',
       epoch: lease.epoch,
       job_id: lease.jobId,
+      request_id: lease.requestId,
       ok: true,
       reason: suspendReason,
       detail: { owner: lease.jobId, tier: lease.tier },
@@ -435,6 +466,7 @@ export class ActionArbiter {
         event: 'resume',
         epoch: lease.epoch,
         job_id: lease.jobId,
+        request_id: lease.requestId,
         ok: true,
         detail: { owner: lease.jobId, tier: lease.tier },
       });
@@ -453,6 +485,7 @@ export class ActionArbiter {
       level: 'warn',
       epoch: lease.epoch,
       job_id: lease.jobId,
+      request_id: lease.requestId,
       ok: false,
       reason: lease.revokeReason,
       detail: { owner: lease.jobId, tier: lease.tier },
@@ -497,6 +530,7 @@ export class ActionArbiter {
       level: resolvedReason === REVOKE_REASONS.PHYSICAL_FAILURE ? 'warn' : 'info',
       epoch: lease.epoch,
       job_id: lease.jobId,
+      request_id: lease.requestId,
       ok: resolvedReason !== REVOKE_REASONS.PHYSICAL_FAILURE,
       reason: resolvedReason,
       detail: { owner: lease.jobId, tier: lease.tier, preserveOverlay },

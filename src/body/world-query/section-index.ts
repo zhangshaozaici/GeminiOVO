@@ -10,6 +10,24 @@ import { DEFAULT_MIN_Y, DEFAULT_WORLD_HEIGHT, columnKey, sectionCoord, sectionKe
 
 const SECTION_VOLUME = 4096;
 const DIRTY_RING_CAPACITY = 64;
+const SUBCHUNK_CHUNK_OFFSET = 2097152;
+const SUBCHUNK_CHUNK_SPAN = 4194304;
+const SUBCHUNK_SECY_OFFSET = 256;
+const SUBCHUNK_SECY_SPAN = 512;
+
+function subchunkRevKey(cx: number, secY: number, cz: number): number | string {
+  const ux = cx + SUBCHUNK_CHUNK_OFFSET;
+  const uz = cz + SUBCHUNK_CHUNK_OFFSET;
+  const uy = secY + SUBCHUNK_SECY_OFFSET;
+  if (
+    ux >= 0 && ux < SUBCHUNK_CHUNK_SPAN &&
+    uz >= 0 && uz < SUBCHUNK_CHUNK_SPAN &&
+    uy >= 0 && uy < SUBCHUNK_SECY_SPAN
+  ) {
+    return (uy * SUBCHUNK_CHUNK_SPAN + ux) * SUBCHUNK_CHUNK_SPAN + uz;
+  }
+  return `${cx},${secY},${cz}`;
+}
 export { WATER_VOLUME_BLOCKS, LAVA_BLOCKS, FLUID_VOLUME_BLOCKS };
 export const CARDINAL_FACES = Object.freeze([
   [0, 1],   // 0: +X
@@ -477,30 +495,105 @@ function ensureMutableBuckets(entry: any) {
 export class SectionIndex {
   declare maxSections: number;
   declare maxColRevs: number;
+  declare maxSubchunkRevs: number;
   declare cache: Map<string, any>;
   declare columnSections: Map<string, Set<string>>;
   declare colRevs: Map<string, number>;
   declare retiredColRevs: Map<string, number>;
   declare colDirtyRings: Map<string, any>;
+  declare subchunkRevs: Map<number | string, number>;
+  declare subchunkColKeyByKey: Map<number | string, string>;
+  declare columnSubchunkKeys: Map<string, Set<number | string>>;
   declare rev: number;
   declare colRevSeq: number;
+  declare subchunkRevSeq: number;
   declare clearEpoch: number;
   declare localRevBase: number;
   declare evictedFloor: number;
 
-  constructor({ maxSections = 2048, maxColRevs = Math.max(2048, maxSections) }: Record<string, any> = {}) {
+  constructor({
+    maxSections = 2048,
+    maxColRevs = Math.max(2048, maxSections),
+    maxSubchunkRevs = Math.max(4096, maxSections * 2),
+  }: Record<string, any> = {}) {
     this.maxSections = maxSections;
     this.maxColRevs = maxColRevs;
+    this.maxSubchunkRevs = maxSubchunkRevs;
     this.cache = new Map();
     this.columnSections = new Map();
     this.colRevs = new Map();
     this.retiredColRevs = new Map();
     this.colDirtyRings = new Map();
+    this.subchunkRevs = new Map();
+    this.subchunkColKeyByKey = new Map();
+    this.columnSubchunkKeys = new Map();
     this.rev = 0;
     this.colRevSeq = 0;
+    this.subchunkRevSeq = 0;
     this.clearEpoch = 0;
     this.localRevBase = 0;
     this.evictedFloor = 0;
+  }
+
+  getSubchunkRev(cx: number, secY: number, cz: number): number {
+    return this.subchunkRevs.get(subchunkRevKey(cx, secY, cz)) ?? 0;
+  }
+
+  _setSubchunkRev(cx: number, secY: number, cz: number, sk: number | string, rev: number): number {
+    if (this.subchunkRevs.has(sk)) {
+      this.subchunkRevs.delete(sk);
+    } else if (this.maxSubchunkRevs > 0 && this.subchunkRevs.size >= this.maxSubchunkRevs) {
+      const oldestKey = this.subchunkRevs.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.subchunkRevs.delete(oldestKey);
+        const oldCk = this.subchunkColKeyByKey.get(oldestKey);
+        if (oldCk !== undefined) {
+          this.subchunkColKeyByKey.delete(oldestKey);
+          const oldSet = this.columnSubchunkKeys.get(oldCk);
+          if (oldSet) {
+            oldSet.delete(oldestKey);
+            if (oldSet.size === 0) this.columnSubchunkKeys.delete(oldCk);
+          }
+        }
+      }
+    }
+    if (this.maxSubchunkRevs > 0) {
+      this.subchunkRevs.set(sk, rev);
+      const ck = columnKey(cx, cz);
+      this.subchunkColKeyByKey.set(sk, ck);
+      let set = this.columnSubchunkKeys.get(ck);
+      if (!set) {
+        set = new Set();
+        this.columnSubchunkKeys.set(ck, set);
+      }
+      set.add(sk);
+    }
+    return rev;
+  }
+
+  ensureSubchunkRev(cx: number, secY: number, cz: number): number {
+    const sk = subchunkRevKey(cx, secY, cz);
+    const rev = this.subchunkRevs.get(sk);
+    if (rev !== undefined) {
+      this.subchunkRevs.delete(sk);
+      this.subchunkRevs.set(sk, rev);
+      return rev;
+    }
+    return this._setSubchunkRev(cx, secY, cz, sk, ++this.subchunkRevSeq);
+  }
+
+  _bumpSubchunkRev(cx: number, secY: number, cz: number): number {
+    return this._setSubchunkRev(cx, secY, cz, subchunkRevKey(cx, secY, cz), ++this.subchunkRevSeq);
+  }
+
+  _invalidateColumnSubchunkRevs(ck: string): void {
+    const set = this.columnSubchunkKeys.get(ck);
+    if (!set) return;
+    for (const sk of set) {
+      this.subchunkRevs.delete(sk);
+      this.subchunkColKeyByKey.delete(sk);
+    }
+    this.columnSubchunkKeys.delete(ck);
   }
 
   getColumnRev(cx: any, cz: any) {
@@ -831,6 +924,7 @@ export class SectionIndex {
     if (!entry) {
       this.rev++;
       const colRev = this._bumpColumnRev(sx, sz);
+      this._bumpSubchunkRev(sx, sy, sz);
       this._recordDirtyCell(sx, sz, colRev, fx & 15, fz & 15);
       return false;
     }
@@ -877,6 +971,7 @@ export class SectionIndex {
 
     this.rev++;
     const colRev = this._bumpColumnRev(sx, sz);
+    this._bumpSubchunkRev(sx, sy, sz);
     this._recordDirtyCell(sx, sz, colRev, fx & 15, fz & 15);
     return true;
   }
@@ -969,6 +1064,7 @@ export class SectionIndex {
     if (!changed) return false;
     this.rev++;
     const colRev = this._bumpColumnRev(sx, sz);
+    this._bumpSubchunkRev(sx, sy, sz);
     this._recordDirtyBatch(sx, sz, colRev, dirtyCols);
     return true;
   }
@@ -976,6 +1072,7 @@ export class SectionIndex {
   invalidateSection(sx: any, sy: any, sz: any) {
     this.rev++;
     const colRev = this._bumpColumnRev(sx, sz);
+    this._bumpSubchunkRev(sx, sy, sz);
     this._resetDirtyRing(sx, sz, colRev);
     const sk = sectionKey(sx, sy, sz);
     const existing = this.cache.get(sk);
@@ -1007,6 +1104,7 @@ export class SectionIndex {
   invalidateColumn(cx: any, cz: any, { retire = false }: Record<string, any> = {}) {
     this.rev++;
     const ck = columnKey(cx, cz);
+    this._invalidateColumnSubchunkRevs(ck);
     if (retire) {
       this.colRevs.delete(ck);
       this.colDirtyRings.delete(ck);
@@ -1030,10 +1128,14 @@ export class SectionIndex {
     this.localRevBase += this.colRevSeq + 1;
     this.evictedFloor = 0;
     this.colRevSeq = 0;
+    this.subchunkRevSeq = 0;
     this.cache.clear();
     this.columnSections.clear();
     this.colRevs.clear();
     this.retiredColRevs.clear();
     this.colDirtyRings.clear();
+    this.subchunkRevs.clear();
+    this.subchunkColKeyByKey.clear();
+    this.columnSubchunkKeys.clear();
   }
 }

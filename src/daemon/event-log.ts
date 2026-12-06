@@ -58,9 +58,11 @@ export class EventLog {
     const old=i<0 ? null : this.rows.splice(i,1)[0].event;
     if (old) this.folded++;
     const count=(old?.count ?? 0)+1, seq=++this.seq;
-    const event: Record<string, any> = { ...structuredClone(data),type,at,seq,event_id:'e'+seq, ...(foldKey !== undefined && { count,
+    const clonedData = data && Object.keys(data).length > 0 ? structuredClone(data) : {};
+    const event: Record<string, any> = { ...clonedData,type,at,seq,event_id:'e'+seq, ...(foldKey !== undefined && { count,
       summary:count===1 ? (data.text??type) : (data.text??type)+' (x'+count+')' }) };
     if (type==='job_finished') event.final_event_seq=seq;
+    Object.freeze(event);
     const newRow: EventLogRow = { event, noise, key: foldKey, attentionOnly };
     this.rows.push(newRow);
     let evictedSeq: number | null = null;
@@ -82,7 +84,7 @@ export class EventLog {
       if (entry.matches(newRow, evictedSeq, evictedOnly, evictedAttention)) wake();
     }
     if (type==='query') for (const wake of this.queryListeners) wake();
-    return structuredClone(event);
+    return event;
   }
   onQuery(wake: () => void): () => boolean {
     this.queryListeners.add(wake);
@@ -91,10 +93,10 @@ export class EventLog {
   markQueryLocalAcked(seq: number, safeText?: string | null, { answered = false }: { answered?: boolean } = {}): boolean {
     const row=this.rows.find(r=>r.event.type==='query' && r.event.seq===seq);
     if (!row) return false;
-    row.event.local_acked=true;
-    row.event.local_answered=Boolean(answered);
-    delete row.event.local_answer_pending;
-    if (safeText) row.event.local_ack_text=safeText;
+    const updated: Record<string, unknown> = { ...row.event, local_acked: true, local_answered: Boolean(answered) };
+    delete updated.local_answer_pending;
+    if (safeText) updated.local_ack_text=safeText;
+    row.event=Object.freeze(updated);
     return true;
   }
   clearQueryLocalAcked(seq: number): boolean {
@@ -102,16 +104,18 @@ export class EventLog {
     if (idx<0) return false;
     const row=this.rows[idx];
     if (!row.event.local_answer_pending && !row.event.local_acked && !row.event.local_answered) return false;
-    row.event.local_acked=false;
-    row.event.local_answered=false;
-    delete row.event.local_answer_pending;
-    delete row.event.local_ack_text;
+    const updated: Record<string, unknown> = { ...row.event, local_acked: false, local_answered: false };
+    delete updated.local_answer_pending;
+    delete updated.local_ack_text;
     if (seq<=this._maxAttentionCursor) {
       this.rows.splice(idx,1);
       const nextSeq=++this.seq;
-      row.event.seq=nextSeq;
-      row.event.event_id='e'+nextSeq;
+      updated.seq=nextSeq;
+      updated.event_id='e'+nextSeq;
+      row.event=Object.freeze(updated);
       this.rows.push(row);
+    } else {
+      row.event=Object.freeze(updated);
     }
     for (const [wake, entry] of [...this.waiters.entries()]) {
       if (entry.matches(row, null, false, false)) wake();
