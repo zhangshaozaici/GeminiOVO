@@ -290,7 +290,7 @@ test('routeSpec, safeClearance, TerrainView descriptors/fences/skyCache, corrido
   assert.ok(Object.isFrozen(sSpec));
   assert.deepEqual([sSpec.allowParkour, sSpec.allowLongParkour, sSpec.allowBridge, sSpec.allowPillar], [true, true, false, false]);
   assert.deepEqual([wSpec.allowBridge, wSpec.allowPillar, wSpec.maxBreak, wSpec.maxPlace, wSpec.firstSegmentMs], [true, true, 16, 16, 65]);
-  assert.deepEqual([routeSpec({ mode: 'wilderness', maxBreak: 99, maxPlace: 99 }).maxBreak, routeSpec({ mode: 'safe', maxBreak: 5 }).maxBreak, routeSpec({ allowLongParkour: false }).allowLongParkour], [32, 2, false]);
+  assert.deepEqual([routeSpec({ mode: 'wilderness', maxBreak: 200, maxPlace: 200 }).maxBreak, routeSpec({ mode: 'wilderness', maxPlace: 200 }).maxPlace, routeSpec({ mode: 'safe', maxBreak: 5 }).maxBreak, routeSpec({ allowLongParkour: false }).allowLongParkour], [128, 64, 2, false]);
   const captured = [];
   const fakeDriver = {
     session: { combat: false, shieldRaised: false, ended: false, gate: { done: true } }, ledger: { item: () => null }, epoch: 1, profile: { name: 't' }, _activeHold: null, _releaseActiveHold() {},
@@ -602,7 +602,8 @@ test('watchdogs, TripMemory, JourneyExits, write grace and JourneyOrchestrator v
   pending = true; sw.pullback(); ms = 5000; assert.equal(sw.sample(v(0), true, v(1)), false);
   let fired = null, dNow = 0; const det = new StallDetector({ now: () => dNow, onStall: (t) => { fired = t; } });
   assert.equal(det.sample(p3(0.5, 64, 0.5), true, p3(5.5, 64, 0.5)), false); dNow = 440;
-  assert.ok(det.sample(p3(0.5, 64, 0.5), true, p3(5.5, 64, 0.5)) && fired <= 500);
+  assert.equal(det.sample(p3(0.5, 64, 0.5), true, p3(5.5, 64, 0.5)), false); dNow = 840;
+  assert.ok(det.sample(p3(0.5, 64, 0.5), true, p3(5.5, 64, 0.5)) && fired >= 800 && fired <= 900);
   const gow = new GlobalOscillationWatchdog({ maxStagnantRounds: 4 }), ga = { x: 0, y: 64, z: 0, medium: 'ground' }, gb = { x: 1, y: 64, z: 0, medium: 'ground' };
   gow.record(ga, 10, 0); gow.record(gb, 10.5, 0); gow.record(ga, 10, 0);
   assert.deepEqual([gow.record(gb, 10.5, 0).oscillating, gow.record(ga, 10, 1).oscillating], [true, false]);
@@ -617,7 +618,7 @@ test('watchdogs, TripMemory, JourneyExits, write grace and JourneyOrchestrator v
   tried.edited(p3(20)); assert.equal(tried.has(jb, ja, 'depth'), true);
   tried.edited(p3(0, 63)); assert.equal(tried.has(jb, ja, 'depth'), false);
   assert.deepEqual([MOVE_TIMEOUT_CONFIRM_GRACE_MS, resolvePendingWriteGraceMs({ pendingWrite: null, ctx: { deadlineMs: 1000 } }, 1000), resolvePendingWriteGraceMs({ pendingWrite: { action: 'dig' }, ctx: { deadlineMs: 1000 } }, 1250), resolvePendingWriteGraceMs({ pendingWrite: { action: 'dig', submerged: true }, ctx: { deadlineMs: 1000 } }, 1000) >= 900], [400, 0, 150, true]);
-  assert.deepEqual([estimateJourneyTimeoutMs(0, 12), estimateJourneyTimeoutMs(0, 0, 5000), shouldOrchestrateJourney({ to: p3(0, 80) }, p3(0)), shouldOrchestrateJourney({ level: { y: 40 } }, p3(0)), shouldOrchestrateJourney({ overland: { x: 50, z: 0 } }, p3(0)), shouldOrchestrateJourney({ surface: true }, p3(0, 40)), shouldOrchestrateJourney({ to: p3(5) }, p3(0)), shouldOrchestrateJourney({ to: p3(5) }, null)], [25_200, 5000, true, true, true, true, false, false]);
+  assert.deepEqual([estimateJourneyTimeoutMs(0, 12), estimateJourneyTimeoutMs(0, 0, 5000), shouldOrchestrateJourney({ to: p3(0, 80) }, p3(0)), shouldOrchestrateJourney({ level: { y: 40 } }, p3(0)), shouldOrchestrateJourney({ overland: { x: 80, z: 0 } }, p3(0)), shouldOrchestrateJourney({ surface: true }, p3(0, 40)), shouldOrchestrateJourney({ to: p3(5) }, p3(0)), shouldOrchestrateJourney({ to: p3(5) }, null)], [25_200, 5000, true, true, true, true, false, false]);
   let cur = p3(0.5, 18, 0.5); const legs = [];
   const orch = new JourneyOrchestrator({ getPos: () => ({ ...cur }), getEpoch: () => 1, runLeg: async (g) => { legs.push(g); if (g.to) cur = { ...g.to }; else if (g.level) cur = { x: g.level.near?.x ?? cur.x, y: g.level.y, z: g.level.near?.z ?? cur.z }; else if (g.overland) cur = { x: g.overland.x, y: cur.y, z: g.overland.z }; return { reached: true, pos: { ...cur }, edits: { broken: 1, placed: 1 }, effects: 'confirmed' }; } });
   const vRes = await orch.execute({ to: p3(0.5, 64, 0.5), range: 1.5, route: 'wilderness', timeoutMs: 60_000 }, { epoch: 1, signal: new AbortController().signal });

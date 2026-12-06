@@ -1,4 +1,5 @@
 import { key } from './terrain.js';
+import type { TerrainViewLike } from './types.js';
 
 export interface RegionPosLike {
   x: number;
@@ -68,14 +69,24 @@ const portalKind = (from: RegionPosLike, to: RegionEdgeLike) =>
 // a competing collision model. Each column can contribute multiple vertices.
 export class RegionGraph {
   sections: Map<string, Map<string, RegionNode>>;
+  indexedSurfaceCols: Map<string, RegionPosLike>;
   constructor() {
     this.sections = new Map();
+    this.indexedSurfaceCols = new Map();
   }
   clear() {
     this.sections.clear();
+    this.indexedSurfaceCols.clear();
   }
   invalidate(pos: { x: number; y?: number; z: number } | null | undefined) {
     if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.z)) return;
+    const baseCx = Math.floor(pos.x / 16);
+    const baseCz = Math.floor(pos.z / 16);
+    for (const dcx of [-1, 0, 1]) {
+      for (const dcz of [-1, 0, 1]) {
+        this.indexedSurfaceCols.delete(`${baseCx + dcx},${baseCz + dcz}`);
+      }
+    }
     // Portal sweeps can depend on a support or brake cell across the seam.
     if (typeof pos.y === 'number' && Number.isFinite(pos.y)) {
       for (const dx of [-1, 0, 1]) {
@@ -106,7 +117,7 @@ export class RegionGraph {
     const id = vertex(p);
     let nodes = this.sections.get(tile);
     if (!nodes && create) {
-      if (this.sections.size >= 128) this.sections.delete(this.sections.keys().next().value!);
+      if (this.sections.size >= 256) this.sections.delete(this.sections.keys().next().value!);
       nodes = new Map<string, RegionNode>();
       this.sections.set(tile, nodes);
     }
@@ -117,6 +128,95 @@ export class RegionGraph {
       nodes.set(id, n);
     }
     return n ?? null;
+  }
+  /**
+   * Opportunistically indexes coarse surface portals across loaded chunk columns
+   * along the start->target corridor using TerrainView's cached surface heightmap.
+   */
+  indexLoadedSurface(
+    terrain: TerrainViewLike,
+    start: RegionPosLike,
+    target: RegionPosLike,
+    now: () => number,
+    deadline: number,
+  ): number {
+    if (typeof terrain.columnTopSolidY !== 'function') return 0;
+    const atXYZ = typeof terrain.atXYZ === 'function'
+      ? (x: number, y: number, z: number) => terrain.atXYZ!(x, y, z)
+      : (x: number, y: number, z: number) => terrain.at({ x, y, z });
+    const game = terrain.source?.game ?? terrain.source?.session?.bot?.game;
+    const minY = game?.minY ?? -64;
+    const topLimit = minY + (game?.height ?? 384);
+    const drySurfaceAt = (wx: number, wz: number): RegionPosLike | null => {
+      const topY = terrain.columnTopSolidY!(wx, wz);
+      if (!Number.isFinite(topY) || topY < minY || topY >= topLimit - 2) return null;
+      const sup = atXYZ(wx, topY, wz);
+      if (!sup.loaded || sup.fenced || !sup.isSolidFloor || sup.isWater || sup.isHazard) return null;
+      const sy = topY + sup.maxY;
+      const f1 = atXYZ(wx, Math.floor(sy), wz);
+      const f2 = atXYZ(wx, Math.floor(sy) + 1, wz);
+      if (!f1.loaded || f1.fenced || f1.isWater || f1.isHazard || f1.shapes.length > 0) return null;
+      if (!f2.loaded || f2.fenced || f2.isWater || f2.isHazard || f2.shapes.length > 0) return null;
+      return { x: wx, y: sy, z: wz, medium: 'ground' };
+    };
+    const cMinX = Math.min(Math.floor(start.x / 16), Math.floor(target.x / 16)) - 1;
+    const cMaxX = Math.max(Math.floor(start.x / 16), Math.floor(target.x / 16)) + 1;
+    const cMinZ = Math.min(Math.floor(start.z / 16), Math.floor(target.z / 16)) - 1;
+    const cMaxZ = Math.max(Math.floor(start.z / 16), Math.floor(target.z / 16)) + 1;
+    let indexed = 0;
+    let scanned = 0;
+    const MAX_CHUNKS = 64;
+    const linkIfWalkable = (a: RegionPosLike, b: RegionPosLike) => {
+      const dy = b.y - a.y;
+      if (dy <= 2 && dy >= -3) this.observe(a, b);
+      if (-dy <= 2 && -dy >= -3) this.observe(b, a);
+    };
+    for (let cx = cMinX; cx <= cMaxX && scanned < MAX_CHUNKS; cx++) {
+      for (let cz = cMinZ; cz <= cMaxZ && scanned < MAX_CHUNKS; cz++) {
+        if (now() >= deadline) return indexed;
+        const ck = `${cx},${cz}`;
+        if (this.indexedSurfaceCols.has(ck)) continue;
+        scanned++;
+        const bx = cx * 16;
+        const bz = cz * 16;
+        const center = drySurfaceAt(bx + 8, bz + 8);
+        if (!center) continue;
+        const seams: Array<[number, number, number, number]> = [
+          [bx + 8, bz, 0, -1],
+          [bx + 8, bz + 15, 0, 1],
+          [bx, bz + 8, -1, 0],
+          [bx + 15, bz + 8, 1, 0],
+        ];
+        for (const [sx, sz, dcx, dcz] of seams) {
+          const seamPos = drySurfaceAt(sx, sz);
+          if (!seamPos) continue;
+          if (Math.abs(seamPos.y - center.y) <= 4) {
+            this.observe(center, seamPos);
+            this.observe(seamPos, center);
+          }
+          const nx = sx + dcx;
+          const nz = sz + dcz;
+          const across = drySurfaceAt(nx, nz);
+          if (across) linkIfWalkable(seamPos, across);
+        }
+        if (this.indexedSurfaceCols.size >= 256) {
+          const oldest = this.indexedSurfaceCols.keys().next().value;
+          if (oldest !== undefined) this.indexedSurfaceCols.delete(oldest);
+        }
+        this.indexedSurfaceCols.set(ck, center);
+        indexed++;
+      }
+    }
+    for (const anchor of [start, target]) {
+      if ((anchor.medium ?? 'ground') !== 'ground') continue;
+      const ck = `${Math.floor(anchor.x / 16)},${Math.floor(anchor.z / 16)}`;
+      const center = this.indexedSurfaceCols.get(ck);
+      if (center && Math.abs(center.y - anchor.y) <= 6) {
+        this.observe(anchor, center);
+        this.observe(center, anchor);
+      }
+    }
+    return indexed;
   }
   observe(from: RegionPosLike, edge: RegionEdgeLike) {
     const to: RegionPosLike = { x: edge.x, y: edge.y, z: edge.z, medium: edge.medium ?? 'ground' };

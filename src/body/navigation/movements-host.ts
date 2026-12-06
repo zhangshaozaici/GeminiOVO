@@ -114,7 +114,7 @@ export interface NavEdgeOptions {
 }
 
 export interface NavEdgeInstance extends InitializedMoveState {
-  hash: string;
+  hash: string | number;
   motion: string;
   kind: string;
   primitive: string;

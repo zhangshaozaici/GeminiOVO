@@ -410,7 +410,7 @@ export function admitDigExpansion({
       if (requireAirPocket && (!n.isWaterVolume || Number(n.properties?.level ?? 0) < 7)) {
         return { ok: false, reason: 'unsafe_edit' };
       }
-      if (allowWater === false && !submerged && !footInWater) {
+      if (!submerged && !footInWater) {
         const under = terrain.at({ x: tx, y: ty - 1, z: tz });
         const spreads = under?.loaded && (under.isSolidFloor || under.shapes?.length > 0);
         const cor = getCorridor();

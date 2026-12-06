@@ -8,7 +8,7 @@ import { StallDetector, StuckWatchdog, type Bounds6 } from './stuck-watchdog.js'
 import { STOP_XZ, STOP_Y, WorldGeometry } from './work-geometry.js';
 import { Locomotion, type LocoBotLike, type LocoStance, type LocoTerrainLike, type ParkourMacroLike } from './locomotion.js';
 import { followWater as followWaterPath, type FollowWaterOptions } from './water-locomotion.js';
-import { groundCorridor, jumpCorridor } from './corridor.js';
+import { elevationCorridor, groundCorridor, jumpCorridor } from './corridor.js';
 import { stanceCenter } from './stance-graph.js';
 import { verifyPlacement, type PlacementVerifier } from '../placement-verifier.js';
 import { isEyeSubmerged } from '../world/work-quote.js';
@@ -224,7 +224,53 @@ export interface SnapshotPlanLike {
   kind?: string;
   _pathBoxes?: Bounds6[][];
   _pathCols?: Set<string>[];
+  _pathEditCells?: Set<string>[];
   _pathLoaded?: boolean[];
+}
+
+function shapesEqual(a: readonly (readonly number[])[], b: readonly (readonly number[])[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const sa = a[i], sb = b[i];
+    if (sa === sb) continue;
+    if (sa.length !== sb.length) return false;
+    for (let j = 0; j < sa.length; j++) if (sa[j] !== sb[j]) return false;
+  }
+  return true;
+}
+
+function blocksNavEquivalent(a: TerrainCellDesc, b: TerrainCellDesc, checkDig = false): boolean {
+  if (a === b) return true;
+  if (a.stateId != null && b.stateId != null && a.stateId === b.stateId) return true;
+  if (
+    a.loaded !== b.loaded ||
+    a.fenced !== b.fenced ||
+    a.isSolidFloor !== b.isSolidFloor ||
+    a.isHazard !== b.isHazard ||
+    a.isWater !== b.isWater ||
+    a.isWaterVolume !== b.isWaterVolume ||
+    a.isPointedDripstone !== b.isPointedDripstone ||
+    a.isClimbable !== b.isClimbable ||
+    a.isIce !== b.isIce ||
+    Boolean(a.properties?.open) !== Boolean(b.properties?.open) ||
+    !shapesEqual(a.shapes, b.shapes)
+  ) {
+    return false;
+  }
+  if (checkDig) {
+    if (a.diggable !== b.diggable || a.hardness !== b.hardness) {
+      // Allow dirt <-> grass_block (both non-tool soft soil) without aborting planning
+      const soilPair = (a.name === 'dirt' && b.name === 'grass_block') || (a.name === 'grass_block' && b.name === 'dirt');
+      if (!soilPair) return false;
+    }
+    const at = a.harvestTools, bt = b.harvestTools;
+    if (at !== bt) {
+      if (!at || !bt || at.length !== bt.length) return false;
+      for (let i = 0; i < at.length; i++) if (at[i] !== bt[i]) return false;
+    }
+  }
+  return true;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -513,22 +559,87 @@ export class Executor {
     this.changedCells.push(change);
     if (this.changedCells.length > 4096) this.changedCells.shift();
   }
+  _resolveStateDesc(stateId: number): TerrainCellDesc | null {
+    const def = this.t.data?.blocksByStateId?.[stateId];
+    if (def && typeof this.t.state === 'function') return this.t.state(def, stateId);
+    return this.t.describe({ stateId });
+  }
+  _revalidateLookahead(path: readonly ExecutorEdgeLike[], fromIndex: number): boolean {
+    const endIdx = Math.min(path.length, fromIndex + 4);
+    for (let idx = fromIndex; idx < endIdx; idx++) {
+      const e = path[idx];
+      if (
+        e.toBreak?.length || e.toPlace?.length || e.toUse?.length ||
+        e.bridge || e.foothold || e.parkour || e.waterLanding ||
+        (e.medium ?? 'ground') !== 'ground' ||
+        (e.from && (e.from.medium ?? 'ground') !== 'ground')
+      ) {
+        return false;
+      }
+      if (!e.from) {
+        if (this.t.surfaceAt(e) !== e.y || !groundCorridor(this.t, stanceCenter(e), stanceCenter(e))) return false;
+      } else if (e.y === e.from.y) {
+        if (!groundCorridor(this.t, stanceCenter(e.from), stanceCenter(e))) return false;
+      } else {
+        if (!elevationCorridor(this.t, e.from, e, undefined, this.spec.maxDropDown)) return false;
+      }
+    }
+    return true;
+  }
   snapshotChanged(plan: SnapshotPlanLike, fromIndex = 0): boolean {
     const { seq, view, path } = plan;
     if (seq === this.changeSeq) return false;
-    if (this.changedCells[0]?.seq > seq + 1) return true;
+    if (this.changedCells[0]?.seq > seq + 1) {
+      if (path?.length) {
+        const stillValid = this._revalidateLookahead(path, fromIndex);
+        if (!stillValid && this._lastTracedPlanSeq.get(plan) !== this.changeSeq) {
+          this._lastTracedPlanSeq.set(plan, this.changeSeq);
+          this.emitTrace('nav.replan_trigger', {
+            level: 'info',
+            ok: false,
+            reason: 'snapshot_changed',
+            detail: { seq: this.changeSeq, fromIndex, pathLen: path.length, overflow: true },
+          });
+        }
+        return !stillValid;
+      }
+      return true;
+    }
     if (path?.length) {
       const LOOKAHEAD_EDGES = 4;
       const endIdx = Math.min(path.length, fromIndex + LOOKAHEAD_EDGES);
-      let boxes = plan._pathBoxes?.[fromIndex], pathCols = plan._pathCols?.[fromIndex];
+      let boxes = plan._pathBoxes?.[fromIndex], pathCols = plan._pathCols?.[fromIndex], editCells = plan._pathEditCells?.[fromIndex];
       if (!boxes || !pathCols) {
-        boxes = []; pathCols = new Set();
+        boxes = []; pathCols = new Set(); editCells = new Set();
         for (let idx = fromIndex; idx < endIdx; idx++) {
           const e = path[idx];
+          const editPts = e.affectedCells ?? [...(e.toBreak ?? []), ...(e.toPlace ?? []), ...(e.toUse ?? [])];
+          for (const ep of editPts) editCells.add(key(cell(ep)));
+          if (e.bridge?.cells) for (const bp of e.bridge.cells) editCells.add(key(cell(bp)));
+          const flatDry = !e.parkour && !e.bridge && !e.foothold && !e.waterLanding && !editPts.length &&
+            (e.medium ?? 'ground') === 'ground' && (!e.from || (e.from.medium ?? 'ground') === 'ground');
+          if (flatDry) {
+            const fx = Math.floor(e.x), fy = Math.floor(e.y), fz = Math.floor(e.z);
+            boxes.push([fx, fy - 1, fz, fx, fy + 2, fz]);
+            pathCols.add(`${Math.floor(fx / 16)},${Math.floor(fz / 16)}`);
+            if (e.from) {
+              const ffx = Math.floor(e.from.x), ffy = Math.floor(e.from.y), ffz = Math.floor(e.from.z);
+              boxes.push([ffx, ffy - 1, ffz, ffx, ffy + 2, ffz]);
+              pathCols.add(`${Math.floor(ffx / 16)},${Math.floor(ffz / 16)}`);
+              if (fx !== ffx && fz !== ffz) {
+                const loY = Math.min(fy, ffy) - 1, hiY = Math.max(fy, ffy) + 2;
+                boxes.push([fx, loY, ffz, fx, hiY, ffz]);
+                boxes.push([ffx, loY, fz, ffx, hiY, fz]);
+                pathCols.add(`${Math.floor(fx / 16)},${Math.floor(ffz / 16)}`);
+                pathCols.add(`${Math.floor(ffx / 16)},${Math.floor(fz / 16)}`);
+              }
+            }
+            continue;
+          }
           const pts: ExecutorVec3[] = [e];
           if (e.from) pts.push(e.from);
           if (e.outlet) pts.push(e.outlet);
-          pts.push(...(e.affectedCells ?? [...(e.toBreak ?? []), ...(e.toPlace ?? []), ...(e.toUse ?? [])]));
+          pts.push(...editPts);
           if (e.bridge?.cells) pts.push(...e.bridge.cells);
           if (e.parkour?.bounds) {
             const b = e.parkour.bounds;
@@ -546,6 +657,8 @@ export class Executor {
         plan._pathBoxes[fromIndex] = boxes;
         plan._pathCols ??= [];
         plan._pathCols[fromIndex] = pathCols;
+        plan._pathEditCells ??= [];
+        plan._pathEditCells[fromIndex] = editCells;
       }
       if (!Array.isArray(plan._pathLoaded)) plan._pathLoaded = [];
       if (plan._pathLoaded[fromIndex] === undefined) {
@@ -557,10 +670,25 @@ export class Executor {
         if (c.seq <= seq) return false;
         if (!c.pos) return true;
         if (c.column && c.load) {
+          if (pathLoaded) return false;
           if (view?.hasReadColumn && !view.hasReadColumn(c.pos)) return false;
-          if (pathLoaded && !pathCols!.has(`${Math.floor(c.pos.x / 16)},${Math.floor(c.pos.z / 16)}`)) return false;
+          if (!pathCols!.has(`${Math.floor(c.pos.x / 16)},${Math.floor(c.pos.z / 16)}`)) return false;
         }
-        return boxes!.some((b) => inCorridor(c, b));
+        if (!boxes!.some((b) => inCorridor(c, b))) return false;
+        if (!c.column && c.stateId !== undefined) {
+          const prevSid = view?.readStateId?.(c.pos);
+          if (prevSid != null && prevSid === c.stateId) return false;
+          const prev = prevSid != null ? this._resolveStateDesc(prevSid) : view?.at?.(c.pos);
+          if (prev) {
+            if (prev.stateId === c.stateId) return false;
+            const isEditCell = Boolean(editCells?.size && editCells.has(key(cell(c.pos))));
+            if (!isEditCell) {
+              const next = this._resolveStateDesc(c.stateId);
+              if (next && blocksNavEquivalent(prev, next)) return false;
+            }
+          }
+        }
+        return true;
       });
       if (changed && this._lastTracedPlanSeq.get(plan) !== this.changeSeq) {
         this._lastTracedPlanSeq.set(plan, this.changeSeq);
@@ -584,7 +712,20 @@ export class Executor {
         return Boolean(view?.hasReadColumn?.(c.pos));
       }
       if (!view?.hasRead?.(c.pos)) return false;
-      if (c.stateId !== undefined && view.at(c.pos)?.stateId === c.stateId) return false;
+      if (c.stateId !== undefined) {
+        const prevSid = view.readStateId?.(c.pos);
+        if (prevSid != null) {
+          if (prevSid === c.stateId) return false;
+          const prev = this._resolveStateDesc(prevSid);
+          const next = this._resolveStateDesc(c.stateId);
+          if (prev && next && blocksNavEquivalent(prev, next, true)) return false;
+          return true;
+        }
+        const prev = view.at(c.pos);
+        if (prev?.stateId === c.stateId) return false;
+        const next = this._resolveStateDesc(c.stateId);
+        if (prev && next && blocksNavEquivalent(prev, next, true)) return false;
+      }
       return true;
     });
   }

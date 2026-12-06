@@ -1,5 +1,6 @@
-import { cell, key } from './terrain.js';
+import { cell, colKey2D, key } from './terrain.js';
 import type {
+  BucketStateLike,
   RouteStateLike,
   StanceBucketSearchLike,
   StanceLabel,
@@ -11,9 +12,26 @@ import type {
 
 export type { RouteStateLike, StanceBucketSearchLike, StanceLabel, StancePos } from './types.js';
 
-export const stanceKey = (p: StancePos): string => key(p) + '|' + (p.medium ?? 'ground');
+const STANCE_XZ_OFFSET = 524288; // 2^19 -> covers x, z in [-524288, 524287]
+const STANCE_XZ_SPAN = 1048576;  // 2^20
+const STANCE_Y_OFFSET = 512;     // covers y in [-512, 1535]
+const STANCE_Y_SPAN = 2048;      // 2^11; 20 + 20 + 11 + 2 = 53 bits <= Number.MAX_SAFE_INTEGER
+
+export function stanceKey(p: StancePos): number | string {
+  const med = p.medium ?? 'ground';
+  const medCode = med === 'ground' ? 0 : med === 'water' ? 1 : med === 'climb' ? 2 : -1;
+  if (medCode >= 0 && Number.isInteger(p.x) && Number.isInteger(p.y) && Number.isInteger(p.z)) {
+    const ux = p.x + STANCE_XZ_OFFSET;
+    const uz = p.z + STANCE_XZ_OFFSET;
+    const uy = p.y + STANCE_Y_OFFSET;
+    if (ux >= 0 && ux < STANCE_XZ_SPAN && uz >= 0 && uz < STANCE_XZ_SPAN && uy >= 0 && uy < STANCE_Y_SPAN) {
+      return ((uy * 4 + medCode) * STANCE_XZ_SPAN + ux) * STANCE_XZ_SPAN + uz;
+    }
+  }
+  return key(p) + '|' + med;
+}
 export const stanceCenter = (p: Vec3Like): Vec3Like => ({ x: p.x + 0.5, y: p.y, z: p.z + 0.5 });
-export const stanceBucket = (p: StancePos): string => stanceKey(p);
+export const stanceBucket = (p: StancePos): number | string => stanceKey(p);
 
 const localTag = (b: TerrainCellDesc | string | null | undefined): string | number =>
   b == null ? 'U' : typeof b === 'string' ? b : (b.stateId ?? b.name ?? '?');
@@ -114,15 +132,15 @@ const mapSum = (m: Map<string | number | null, number> | null | undefined): numb
   return total;
 };
 
-export function budgetRank(p: RouteStateLike): number {
+export function budgetRank(p: BucketStateLike): number {
   return (p.remainingBreak ?? 0) + (p.remainingBlocks ?? 0) + (p.remainingDoors ?? 0) * 0.25;
 }
 
-function selectStanceBucketKeepers<T extends RouteStateLike>(
-  bucket: Set<StanceLabel<T>>,
-  dominates: (a: T, b: T) => boolean = routeDominates,
-): { bestG: StanceLabel<T> | null; bestBudget: StanceLabel<T> | null; bestScore: number; bestSub: number } {
-  let bestG: StanceLabel<T> | null = null;
+function selectStanceBucketKeepers<T extends BucketStateLike, TKey = string | number>(
+  bucket: Set<StanceLabel<T, TKey>>,
+  dominates: (a: T, b: T) => boolean,
+): { bestG: StanceLabel<T, TKey> | null; bestBudget: StanceLabel<T, TKey> | null; bestScore: number; bestSub: number } {
+  let bestG: StanceLabel<T, TKey> | null = null;
   for (const label of bucket) {
     if (!bestG || label.g < bestG.g - 1e-9 ||
         (Math.abs(label.g - bestG.g) <= 1e-9 && (budgetRank(label.data) > budgetRank(bestG.data) ||
@@ -130,7 +148,7 @@ function selectStanceBucketKeepers<T extends RouteStateLike>(
       bestG = label;
     }
   }
-  let bestBudget: StanceLabel<T> | null = null, bestScore = -Infinity, bestSub = -Infinity;
+  let bestBudget: StanceLabel<T, TKey> | null = null, bestScore = -Infinity, bestSub = -Infinity;
   for (const label of bucket) {
     if (label === bestG) continue;
     if (bestG && bestG.g <= label.g && dominates(bestG.data, label.data)) continue;
@@ -147,19 +165,29 @@ function selectStanceBucketKeepers<T extends RouteStateLike>(
   return { bestG, bestBudget, bestScore, bestSub };
 }
 
-export function canEnterStanceBucket<T extends RouteStateLike>(
-  bucket: Set<StanceLabel<T>> | null | undefined,
+function defaultDominates<T extends BucketStateLike>(a: T, b: T): boolean {
+  if ('x' in a && 'x' in b) {
+    return routeDominates(a as T & RouteStateLike, b as T & RouteStateLike);
+  }
+  return (a.remainingBreak ?? 0) >= (b.remainingBreak ?? 0) &&
+    (a.remainingBlocks ?? 0) >= (b.remainingBlocks ?? 0) &&
+    (a.remainingDoors ?? 0) >= (b.remainingDoors ?? 0);
+}
+
+export function canEnterStanceBucket<T extends BucketStateLike, TKey = string | number>(
+  bucket: Set<StanceLabel<T, TKey>> | null | undefined,
   data: T,
   g: number,
-  dominates: (a: T, b: T) => boolean = routeDominates,
+  dominates?: (a: T, b: T) => boolean,
   maxLabels = 4,
 ): boolean {
   if (!bucket || maxLabels <= 0 || bucket.size < maxLabels) return true;
-  const { bestG, bestBudget, bestScore, bestSub } = selectStanceBucketKeepers(bucket, dominates);
+  const dom = dominates ?? defaultDominates;
+  const { bestG, bestBudget, bestScore, bestSub } = selectStanceBucketKeepers(bucket, dom);
   if (!bestG) return true;
   const incomingRank = budgetRank(data);
   if (g < bestG.g - 1e-9 || (Math.abs(g - bestG.g) <= 1e-9 && incomingRank > budgetRank(bestG.data))) return true;
-  if (bestG.g <= g && dominates(bestG.data, data)) return false;
+  if (bestG.g <= g && dom(bestG.data, data)) return false;
   if (maxLabels === 1) return false;
   if (!bestBudget) return true;
   if (incomingRank > bestScore) return true;
@@ -168,7 +196,7 @@ export function canEnterStanceBucket<T extends RouteStateLike>(
     if (incomingSub > bestSub || (incomingSub === bestSub && g < bestBudget.g - 1e-9)) return true;
   }
   if (maxLabels <= 2) return false;
-  const keep = new Set<StanceLabel<T>>();
+  const keep = new Set<StanceLabel<T, TKey>>();
   keep.add(bestG);
   if (bestBudget && keep.size < maxLabels) keep.add(bestBudget);
   const extraSlots = maxLabels - keep.size;
@@ -183,17 +211,18 @@ export function canEnterStanceBucket<T extends RouteStateLike>(
 // 1. Cheapest arrival (minimum g),
 // 2. Budget-preserving arrival with highest remaining edit reserve, and
 // 3. Remaining slots filled by lowest g (tie-broken by budgetRank and order).
-export function pruneStanceBucket<T extends RouteStateLike>(
-  search: StanceBucketSearchLike<T>,
-  bucketKey: string,
-  offered: StanceLabel<T> | null = null,
+export function pruneStanceBucket<T extends BucketStateLike, TKey = string | number>(
+  search: StanceBucketSearchLike<T, TKey>,
+  bucketKey: TKey,
+  offered: StanceLabel<T, TKey | number> | null = null,
   maxLabels = 4,
-  dominates: (a: T, b: T) => boolean = routeDominates,
+  dominates?: (a: T, b: T) => boolean,
 ): boolean {
   const bucket = search.buckets?.get(bucketKey);
   if (!bucket || bucket.size <= maxLabels) return true;
-  const { bestG, bestBudget } = selectStanceBucketKeepers(bucket, dominates);
-  const keep = new Set<StanceLabel<T>>();
+  const dom = dominates ?? defaultDominates;
+  const { bestG, bestBudget } = selectStanceBucketKeepers(bucket, dom);
+  const keep = new Set<StanceLabel<T, TKey | number>>();
   if (bestG) keep.add(bestG);
   if (bestBudget && keep.size < maxLabels) keep.add(bestBudget);
   if (keep.size < maxLabels) {
@@ -227,18 +256,35 @@ export class StanceGraph {
   terrain: TerrainViewLike;
   parent: StanceGraph | null;
   changedCols: Set<string> | null;
-  columns: Map<string, Map<number, StanceLayerEntry>>;
+  _changedColKeys: Set<number | string> | null;
+  columns: Map<number | string, Map<number, StanceLayerEntry>>;
 
   constructor(terrain: TerrainViewLike, parent: StanceGraph | null = null, changedCols: Set<string> | null = null) {
     this.terrain = terrain;
     this.parent = parent;
     this.changedCols = changedCols;
+    if (changedCols?.size) {
+      const keys = new Set<number | string>();
+      for (const k of changedCols) {
+        const comma = k.indexOf(',');
+        if (comma > 0) {
+          const cx = Number(k.slice(0, comma));
+          const cz = Number(k.slice(comma + 1));
+          keys.add(Number.isFinite(cx) && Number.isFinite(cz) ? colKey2D(cx, cz) : k);
+        } else {
+          keys.add(k);
+        }
+      }
+      this._changedColKeys = keys;
+    } else {
+      this._changedColKeys = null;
+    }
     this.columns = new Map();
   }
 
   layer(x: number, y: number, z: number): StanceLayerEntry {
-    const id = `${x},${z}`;
-    if (this.parent && !this.changedCols?.has(id)) return this.parent.layer(x, y, z);
+    const id = colKey2D(x, z);
+    if (this.parent && !this._changedColKeys?.has(id)) return this.parent.layer(x, y, z);
     let column = this.columns.get(id);
     if (!column) { column = new Map(); this.columns.set(id, column); }
     let entry = column.get(y);
@@ -285,5 +331,8 @@ export class StanceGraph {
     return { ...p, medium };
   }
 
-  invalidate(pos: Vec3Like): void { this.columns.delete(cell(pos).x + ',' + cell(pos).z); }
+  invalidate(pos: Vec3Like): void {
+    const c = cell(pos);
+    this.columns.delete(colKey2D(c.x, c.z));
+  }
 }

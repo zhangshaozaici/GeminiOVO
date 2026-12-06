@@ -47,6 +47,9 @@ export interface EngineContextLike {
   deadlineMs?: number;
   signal?: AbortSignal;
   softYieldSignal?: AbortSignal;
+  getReflexPausedMs?: () => number;
+  reflexPausedMs?: number;
+  isReflexPaused?: () => boolean;
   stopGeneration?: number;
   shortStep?: boolean;
   walkSummary?: unknown;
@@ -400,13 +403,36 @@ export class NavigationEngine {
     const permittedEdge = (edge: EngineEdge, t: EngineTerrainLike) => (!flatArea || flatEdge(edge, t)) && (!goal.allowsEdge || goal.allowsEdge(edge));
     const host: EngineHostLike = { ...this.host, terrain, memory };
     const now = host.now ?? (() => performance.now()), started = now(), planningStarted = performance.now();
-    const end = Math.min(started + (ctx.timeoutMs ?? 30000), ctx.deadlineMs ?? Infinity);
+    const baseEnd = Math.min(started + (ctx.timeoutMs ?? 30000), ctx.deadlineMs ?? Infinity);
+    const initialExternalPaused = typeof ctx.getReflexPausedMs === 'function'
+      ? ctx.getReflexPausedMs()
+      : (typeof ctx.reflexPausedMs === 'number' && Number.isFinite(ctx.reflexPausedMs) ? Math.max(0, ctx.reflexPausedMs) : 0);
+    let localPausedMs = 0;
+    let pauseStartAt: number | null = null;
+    const onReflexPause = () => { if (pauseStartAt === null) pauseStartAt = now(); };
+    const onReflexResume = () => {
+      if (pauseStartAt !== null) {
+        localPausedMs += Math.max(0, now() - pauseStartAt);
+        pauseStartAt = null;
+      }
+    };
+    const totalReflexPausedMs = (): number => {
+      const ext = typeof ctx.getReflexPausedMs === 'function'
+        ? Math.max(0, ctx.getReflexPausedMs() - initialExternalPaused)
+        : (typeof ctx.reflexPausedMs === 'number' && Number.isFinite(ctx.reflexPausedMs)
+          ? Math.max(0, ctx.reflexPausedMs - initialExternalPaused)
+          : 0);
+      const active = pauseStartAt !== null ? Math.max(0, now() - pauseStartAt) : 0;
+      return localPausedMs + active + ext;
+    };
+    const effectiveEnd = () => (Number.isFinite(baseEnd) ? baseEnd + totalReflexPausedMs() : Infinity);
+    const end = baseEnd;
     const deadline = new AbortController();
     const signal = ctx.signal ? AbortSignal.any([ctx.signal, deadline.signal]) : deadline.signal;
     let ex: Executor | null = null;
     const expired = () => deadline.signal.aborted || (ex?.pendingWrite
       ? resolvePendingWriteGraceMs(ex, now(), MOVE_TIMEOUT_CONFIRM_GRACE_MS) <= 0
-      : now() >= end);
+      : !ctx.isReflexPaused?.() && now() >= effectiveEnd());
     const bodyStopGen = () => (body as { stopGeneration?: number }).stopGeneration;
     const guard = (deadlineReason = 'move_timeout') => {
       if (ctx.signal?.aborted || (ctx.softYieldSignal?.aborted && !ex?.pendingWrite) ||
@@ -453,7 +479,7 @@ export class NavigationEngine {
     let lastReason: string | null = null, exact = false, recovered = false;
     const triedExits = new JourneyExits((seq, bounds) => ex!.corridorChanged(seq, bounds));
     const correctedExits = new Map<string, number>();
-    let rejectedOrigin: { stance: string; seq: number; bounds: Bounds6; targets: ExecutorVec3[] | null } | null = null;
+    let rejectedOrigin: { stance: string | number; seq: number; bounds: Bounds6; targets: ExecutorVec3[] | null } | null = null;
     const live = (p: LocoStance) => goal.liveIds(bot.entity, p, terrain);
     const verifiedSegment = () => {
       if (timing.firstSegmentMs === undefined) timing.firstSegmentMs = performance.now() - planningStarted;
@@ -549,6 +575,8 @@ export class NavigationEngine {
     const entity = () => ex!.entityChanged();
     body.on?.('serverBlock', update);
     body.on?.('serverInventory', onInventory);
+    body.on?.('reflexPause', onReflexPause);
+    body.on?.('reflexResume', onReflexResume);
     bot.on('forcedMove', pull);
     bot.on('chunkColumnLoad', onChunkLoad); bot.on('chunkColumnUnload', onChunkUnload);
     for (const e of ['entityMoved', 'entitySpawn', 'entityGone']) bot.on(e, entity);
@@ -855,7 +883,18 @@ export class NavigationEngine {
             const chainStart = i;
             const chain = sliceRun(activePath, i, eligible);
             i += chain.length;
-            const r = await ex!.motion.followGround(chain, from, activePlan.kind === 'prefix' ? { takeContinuation: makeContinuation(eligible) } : {});
+            const r = await ex!.motion.followGround(chain, from, {
+              ...(activePlan.kind === 'prefix' && {
+                takeContinuation: makeContinuation(eligible),
+                hasPendingContinuation: () => Boolean(plan?.kind === 'prefix' && asyncState.background && !asyncState.background.stopped),
+              }),
+              shouldClearAfter: () => {
+                const nextEdge = plan?.path?.[i];
+                if (nextEdge && !edgeHasEdit(nextEdge) && !nextEdge.parkour && eligible(nextEdge)) return false;
+                if (plan?.kind === 'prefix' && asyncState.background && !asyncState.background.stopped) return false;
+                return true;
+              },
+            });
             if (!r.reached) {
               const failedEdge = chain[r.index ?? 0] ?? edge;
               const failedIdx = plan!.path?.[chainStart + (r.index ?? 0)] === failedEdge
@@ -1125,14 +1164,29 @@ export class NavigationEngine {
     };
 
     let graceTimer: ReturnType<typeof setTimeout> | null = null;
-    const timer = Number.isFinite(end) ? setTimeout(() => {
-      const grace = resolvePendingWriteGraceMs(ex, now(), MOVE_TIMEOUT_CONFIRM_GRACE_MS);
-      if (grace > 0) {
-        graceTimer = setTimeout(() => deadline.abort(), grace);
-      } else {
-        deadline.abort();
-      }
-    }, Math.max(0, end - now())) : null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let timerDisposed = false;
+    const scheduleDeadlineTimer = (delayMs: number) => {
+      if (timerDisposed || !Number.isFinite(baseEnd)) return;
+      timer = setTimeout(() => {
+        if (timerDisposed) return;
+        const curEnd = effectiveEnd();
+        const rem = curEnd - now();
+        if (ctx.isReflexPaused?.() || rem > 5) {
+          scheduleDeadlineTimer(Math.max(50, rem));
+          return;
+        }
+        const grace = resolvePendingWriteGraceMs(ex, now(), MOVE_TIMEOUT_CONFIRM_GRACE_MS);
+        if (grace > 0) {
+          graceTimer = setTimeout(() => deadline.abort(), grace);
+        } else {
+          deadline.abort();
+        }
+      }, Math.max(0, delayMs));
+    };
+    if (Number.isFinite(baseEnd)) {
+      scheduleDeadlineTimer(Math.max(0, effectiveEnd() - now()));
+    }
     try {
       guard();
       if (goal.escape) {
@@ -1407,13 +1461,16 @@ export class NavigationEngine {
       if (e.code === 'NO_PLACEMENT_POSE') return result(false, 'no_stance', 'no_pose');
       throw err;
     } finally {
+      timerDisposed = true;
       if (timer !== null) clearTimeout(timer);
       if (graceTimer !== null) clearTimeout(graceTimer);
       try { if (!probe) ex.clear(); } catch { /* Controls may already be disconnected. */ }
       try {
         await cancelBackground();
       } finally {
-        body.off?.('serverBlock', update); body.off?.('serverInventory', onInventory); bot.off('forcedMove', pull);
+        body.off?.('serverBlock', update); body.off?.('serverInventory', onInventory);
+        body.off?.('reflexPause', onReflexPause); body.off?.('reflexResume', onReflexResume);
+        bot.off('forcedMove', pull);
         bot.off('chunkColumnLoad', onChunkLoad); bot.off('chunkColumnUnload', onChunkUnload);
         for (const ev of ['entityMoved', 'entitySpawn', 'entityGone']) bot.off(ev, entity);
       }

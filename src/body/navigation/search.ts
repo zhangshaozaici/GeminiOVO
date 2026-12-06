@@ -1,4 +1,5 @@
 import { canEnterStanceBucket, pruneStanceBucket } from './stance-graph.js';
+import type { BucketStateLike } from './types.js';
 
 export interface HeapEntry<K = unknown> {
   key: K;
@@ -89,7 +90,7 @@ export class IndexedMinHeap<T extends { key: unknown } = HeapEntry<unknown>> {
   }
 }
 
-export interface SearchEdgeLike {
+export interface SearchEdgeLike extends BucketStateLike {
   hash?: string | number;
   cost?: number;
   changes?: { size: number } | null;
@@ -212,7 +213,7 @@ export class AStar<TData extends SearchEdgeLike = SearchEdgeLike, TKey = string 
           if (n.g <= g && this.dominates(n.data, data)) return undefined;
           if (g <= n.g && this.dominates(data, n.data)) dominatesAny = true;
         }
-        if (!dominatesAny && this.maxBucket > 0 && !Boolean(Reflect.apply(canEnterStanceBucket, undefined, [bucket, data, g, this.dominates, this.maxBucket]))) {
+        if (!dominatesAny && this.maxBucket > 0 && !canEnterStanceBucket(bucket, data, g, this.dominates, this.maxBucket)) {
           return undefined;
         }
       }
@@ -257,7 +258,7 @@ export class AStar<TData extends SearchEdgeLike = SearchEdgeLike, TKey = string 
     this.open.set(label);
     this.admitted++;
     if (this.dominates && this.maxBucket > 0 && bucket!.size > this.maxBucket) {
-      if (!Boolean(Reflect.apply(pruneStanceBucket, undefined, [this, bucketKey, label, this.maxBucket]))) return undefined;
+      if (!pruneStanceBucket(this, bucketKey, label, this.maxBucket, this.dominates)) return undefined;
     }
     return label;
   }

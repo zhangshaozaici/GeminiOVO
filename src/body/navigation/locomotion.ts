@@ -109,6 +109,7 @@ export interface LocoBotLike extends Omit<ParkourBotLike, 'entity' | 'physics' |
 export interface LocoEntityIndexLike {
   entries: { size: number };
   blocksSweep: (from: LocoVec3, to: LocoVec3, width?: number, height?: number) => boolean;
+  isBlockedOnlyByPassive?: (from: LocoVec3, to: LocoVec3, width?: number, height?: number) => boolean;
   occupies: (to: LocoVec3, from?: LocoVec3) => boolean;
   blocksParkour: (macro: ParkourMacroLike) => boolean;
 }
@@ -1139,10 +1140,14 @@ export class Locomotion {
     {
       direct = false,
       takeContinuation,
+      hasPendingContinuation,
+      shouldClearAfter,
       arrived,
     }: {
       direct?: boolean;
       takeContinuation?: (tail: LocoStance, accept: (next: LocoStance) => boolean) => readonly LocoStance[] | null | undefined;
+      hasPendingContinuation?: () => boolean;
+      shouldClearAfter?: () => boolean;
       arrived?: (stance: LocoStance) => boolean;
     } = {}
   ): Promise<{ reached?: boolean; reason?: string; index?: number }> {
@@ -1154,6 +1159,8 @@ export class Locomotion {
     const abort = () => ex.clear();
     let i = 0, segment: GroundSegmentState | null = null, airborne = false, lastJump = -Infinity, tailCommitted = false, jamTicks = 0;
     let jamStart: LocoVec3 | null = null;
+    let entityYieldTicks = 0;
+    let reachedOk = false;
     let end = ex.now() + Math.max(4500, edges.length * 700);
     const fail = (reason: string) => ({ reason, index: i });
     ex.watch.pause();
@@ -1167,11 +1174,12 @@ export class Locomotion {
         const p = this.feet, v = this.entity.velocity ?? { x: 0, y: 0, z: 0 }, speed = Math.hypot(v.x, v.z);
         if (direct && arrived && this.entity.onGround !== false) {
           const curSt = this.stance();
-          if (curSt && arrived(curSt)) return { reached: true };
+          if (curSt && arrived(curSt)) { reachedOk = true; return { reached: true }; }
         }
         const brake = offset(p, v.x * 2.5, 0, v.z * 2.5);
         const tail = edges.at(-1);
-        if (takeContinuation && !tailCommitted && tail) {
+        const remainingEdges = edges.length - i;
+        if (takeContinuation && !tailCommitted && tail && remainingEdges <= 6) {
           const prevOrigin = origin(edges.length - 1);
           const more = takeContinuation(tail, (next) => {
             const turn = Math.abs(between(angle(aimAt(prevOrigin), aimAt(tail)), angle(aimAt(tail), aimAt(next))));
@@ -1180,7 +1188,7 @@ export class Locomotion {
             return gentle && clearEdge(tail, next) && !ex.occupied(next, tail);
           });
           if (more?.length) {
-            if (segment?.elevated && segment.j === edges.length - 1) segment = null;
+            if (segment && segment.j === edges.length - 1) segment = null;
             edges.push(...more); end += more.length * 700;
           }
         }
@@ -1197,7 +1205,23 @@ export class Locomotion {
         }
         if (!segment) {
           const computed = this.groundSegment(edges, i, start, level, pose);
-          if ('reason' in computed && computed.reason) return fail(computed.reason);
+          if ('reason' in computed && computed.reason) {
+            if (
+              computed.reason === 'blocked_entity' &&
+              entityYieldTicks < 12 &&
+              ex.entities().isBlockedOnlyByPassive?.(level, aimAt(edge), pose.width, pose.height)
+            ) {
+              entityYieldTicks++;
+              end += 50;
+              ex.watch.pause();
+              ex.control('forward', false);
+              ex.control('sprint', false);
+              ex.control('jump', false);
+              await ex.tick();
+              continue;
+            }
+            return fail(computed.reason);
+          }
           segment = computed as GroundSegmentState;
         }
         const { aim, j, elevated } = segment, d = horizontal(p, aim), terminal = j === edges.length - 1;
@@ -1223,7 +1247,15 @@ export class Locomotion {
         }
         const sharpTurn = Boolean(next && (segment.shortLanding || corner.stopXz != null || ex.occupied(next, corner) ||
           !cornerClear || bend > 1.75 || (next.y < corner.y - 1.25 && bend > 0.85)));
-        const stop = terminal || sharpTurn, stopXz = corner.stopXz ?? STOP_XZ;
+        const suppressTerminalBrake = Boolean(
+          terminal &&
+          !sharpTurn &&
+          !elevated &&
+          d > 0.45 &&
+          hasPendingContinuation?.() &&
+          groundCorridor(t, level, { ...brake, y: floor }, pose),
+        );
+        const stop = (terminal && !suppressTerminalBrake) || sharpTurn, stopXz = corner.stopXz ?? STOP_XZ;
         const along = ((aim.x - p.x) * v.x + (aim.z - p.z) * v.z) / Math.max(d, 0.001);
         const coast = Math.max(0, along) * 2.25, grounded = this.entity.onGround !== false;
         const st = this.stance(), inCell = Boolean(st && key(st) === key(corner));
@@ -1299,7 +1331,37 @@ export class Locomotion {
           }
           const ahead = d > 1.6 ? offset(level, (aim.x - p.x) * 1.6 / d, 0, (aim.z - p.z) * 1.6 / d) : aim;
           if (!groundCorridor(t, level, ahead, pose)) return fail('changed');
-          if (ex.entities().blocksSweep(level, ahead, pose.width, pose.height)) return fail('blocked_entity');
+          const ents = ex.entities();
+          if (ents.blocksSweep(level, ahead, pose.width, pose.height)) {
+            const passiveOnly = ents.isBlockedOnlyByPassive?.(level, ahead, pose.width, pose.height) ?? false;
+            if (!passiveOnly || entityYieldTicks >= 12) return fail('blocked_entity');
+            entityYieldTicks++;
+            end += 50;
+            // After brief yield (300ms), try gentle lateral sidestep around passive animal/player if corridor is clear
+            let sidestepped = false;
+            if (entityYieldTicks >= 6 && d > 0.25) {
+              const ux = (aim.x - p.x) / d;
+              const uz = (aim.z - p.z) / d;
+              for (const side of [0.65, -0.65]) {
+                const cand = { x: p.x + ux * 0.7 - uz * side, y: floor, z: p.z + uz * 0.7 + ux * side };
+                if (groundCorridor(t, level, cand, pose) && !ents.blocksSweep(level, cand, pose.width, pose.height)) {
+                  steerAim = cand;
+                  sidestepped = true;
+                  break;
+                }
+              }
+            }
+            if (!sidestepped) {
+              ex.watch.pause();
+              ex.control('forward', false);
+              ex.control('sprint', false);
+              ex.control('jump', false);
+              await ex.tick();
+              continue;
+            }
+          } else {
+            entityYieldTicks = 0;
+          }
           if (airborne && !sweptBodyClear(t, p, offset(p, v.x, Math.max(floor - p.y, v.y), v.z), { ...pose, dry: true }))
             return fail('changed');
           let speedCap = Infinity;
@@ -1360,11 +1422,14 @@ export class Locomotion {
         if (!launch && this.bot.jumpQueued) this.bot.jumpQueued = false;
         await ex.tick();
       }
+      reachedOk = true;
       return { reached: true };
     } finally {
       ex.activeCorridor = null;
       signal?.removeEventListener('abort', abort);
-      ex.clear();
+      if (!reachedOk || (shouldClearAfter ? shouldClearAfter() : true)) {
+        ex.clear();
+      }
     }
   }
 }

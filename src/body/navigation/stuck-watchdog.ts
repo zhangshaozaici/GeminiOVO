@@ -274,12 +274,12 @@ export class StuckWatchdog {
 }
 
 /**
- * Unified fast stall detector (350-500ms trigger window) for ground, water,
+ * Unified stall detector (~800ms trigger window) for ground, water,
  * travel, and recenter movement loops, sharing StuckWatchdog's implementation.
  */
 export class StallDetector extends StuckWatchdog {
   constructor(opts: StuckWatchdogOptions = {}) {
-    super({ windowMs: 200, stallThreshold: 2, ...opts });
+    super({ windowMs: 400, stallThreshold: 2, ...opts });
   }
 }
 

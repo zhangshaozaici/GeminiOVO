@@ -180,7 +180,7 @@ export class NavEdge implements NavEdgeInstance {
   medium: string | undefined;
   support: Vec3Like | undefined;
   ice: boolean | undefined;
-  hash: string;
+  hash: string | number;
   motion: string;
   kind: string;
   primitive: string;
@@ -390,6 +390,8 @@ export class NavigationMovements implements NavigationMovementsHost {
   miningCache: MiningCache<DigPriceCacheEntry>;
   _airBlock: TerrainCellDesc | null;
   waterEntryPenalty: number;
+  preferOpenSky: boolean;
+  _worldTopLimit: number;
   _sigFrom: Vec3Like | undefined;
   _sigTerrain: TerrainViewLike | undefined;
   _fromSig = '';
@@ -478,11 +480,33 @@ export class NavigationMovements implements NavigationMovementsHost {
     const target = goal?.point ?? (goal?.kind !== 'retreat' ? goal?.directTarget?.() : null);
     this.waterEntryPenalty = ((target && terrain.at(target).isWaterVolume) ||
       (goal?.targets?.length && goal.targets.every((p) => terrain.at(p).isWaterVolume))) ? 0 : WATER_ENTRY_PENALTY_MS;
+    const game = terrain.source?.game ?? terrain.source?.session?.bot?.game;
+    this._worldTopLimit = (game?.minY ?? -64) + (game?.height ?? 384);
+    this.preferOpenSky = this._computePreferOpenSky();
+  }
+
+  _computePreferOpenSky(): boolean {
+    if (this.dimension === 'the_nether' || this.dimension === 'minecraft:the_nether') return false;
+    const gKind = this.goal?.kind;
+    if (gKind === 'overland' || gKind === 'surface') return true;
+    if (!this.startPos || typeof this.terrain.columnTopSolidY !== 'function') return false;
+    const startTop = this.terrain.columnTopSolidY(Math.floor(this.startPos.x), Math.floor(this.startPos.z));
+    if (!Number.isFinite(startTop) || startTop >= this._worldTopLimit || startTop >= Math.floor(this.startPos.y + 1.62)) {
+      return false;
+    }
+    const target = this.goal?.point ?? (gKind !== 'retreat' ? this.goal?.directTarget?.() : null) ?? this.goal?.targets?.[0] ?? null;
+    if (!target) return gKind !== 'level';
+    if (gKind === 'level' && target.y < this.startPos.y - 3) return false;
+    const targetCell = this.terrain.at(target);
+    if (!targetCell.loaded) return target.y >= this.startPos.y - 3;
+    const targetTop = this.terrain.columnTopSolidY(Math.floor(target.x), Math.floor(target.z));
+    return Number.isFinite(targetTop) && targetTop < this._worldTopLimit && targetTop < Math.floor(target.y + 1.62);
   }
 
   initial(start: RouteStateLike): InitializedMoveState {
     if (!this.startPos && Number.isFinite(start?.x) && Number.isFinite(start?.y) && Number.isFinite(start?.z)) {
       this.startPos = { x: start.x, y: start.y, z: start.z };
+      this.preferOpenSky = this._computePreferOpenSky();
     }
     if (start.scaffoldRemaining) {
       if (start instanceof NavEdge) return start;
@@ -746,7 +770,18 @@ export class NavigationMovements implements NavigationMovementsHost {
         }
       }
     }
-    const cost = Math.max(distance(from, to) / FASTEST_BLOCKS_PER_MS, ms) + (occupied ? 5760 : 0) + dropPenalty;
+    let surfacePenalty = 0;
+    if (this.preferOpenSky && (to.medium ?? 'ground') === 'ground' && typeof t.columnTopSolidY === 'function') {
+      const toTop = t.columnTopSolidY(Math.floor(to.x), Math.floor(to.z));
+      const toRoofed = Number.isFinite(toTop) && toTop < this._worldTopLimit && to.y < toTop;
+      if (toRoofed) {
+        surfacePenalty += 700;
+        const fromTop = t.columnTopSolidY(Math.floor(from.x), Math.floor(from.z));
+        const fromRoofed = Number.isFinite(fromTop) && fromTop < this._worldTopLimit && from.y < fromTop;
+        if (!fromRoofed) surfacePenalty += 600;
+      }
+    }
+    const cost = Math.max(distance(from, to) / FASTEST_BLOCKS_PER_MS, ms) + (occupied ? 5760 : 0) + dropPenalty + surfacePenalty;
     let changes: TrackedChangesMap | null | undefined = from.changes;
     if (updates?.size) {
       const nextChanges: TrackedChangesMap = new Map(changes ?? undefined);

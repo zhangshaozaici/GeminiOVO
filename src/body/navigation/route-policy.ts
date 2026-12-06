@@ -61,14 +61,14 @@ export function routeSpec(input: RouteSpecInput | string = {}): RouteSpec {
   const wild = (cfg.mode ?? cfg.route) === 'wilderness';
   return Object.freeze({
     mode: wild ? 'wilderness' : 'safe',
-    maxBreak: limit(cfg.maxBreak, wild ? 16 : 0, 0, wild ? 32 : 2),
-    maxPlace: limit(cfg.maxPlace, wild ? 16 : 0, 0, wild ? 32 : 1),
+    maxBreak: limit(cfg.maxBreak, wild ? 16 : 0, 0, wild ? 128 : 2),
+    maxPlace: limit(cfg.maxPlace, wild ? 16 : 0, 0, wild ? 64 : 1),
     allowOpenDoors: cfg.allowOpenDoors !== false,
     allowWater: cfg.allowWater === undefined || cfg.allowWater === true,
     maxDropDown: limit(cfg.maxDropDown, 3, 0, 3),
     waterDrop: limit(cfg.waterDrop, 6, 0, 6),
     firstSegmentMs: limit(cfg.firstSegmentMs, 65, 1, 200),
-    searchTimeoutMs: limit(cfg.searchTimeoutMs, 2500, 1, 5000),
+    searchTimeoutMs: limit(cfg.searchTimeoutMs, 4000, 1, 8000),
     allowSprint: cfg.allowSprint !== false,
     allowSprintJump: cfg.allowSprintJump !== false,
     allowParkour: cfg.allowParkour !== false,
@@ -88,7 +88,7 @@ export interface StartMoveState extends StancePos {
   toBreak: Vec3Like[];
   toPlace: Vec3Like[];
   localEditSig: string;
-  hash: string;
+  hash: string | number;
 }
 
 export function startMove(pos: StancePos, breaks: number, places: number, opened = 0): StartMoveState {
@@ -204,6 +204,7 @@ interface EntityIndexEntry {
   w: number;
   h: number;
   box: Aabb6;
+  passive: boolean;
   cells: string[];
 }
 
@@ -216,9 +217,10 @@ export interface ParkourSweepShape {
 }
 
 const entityTypes = new Set(['player', 'mob', 'animal', 'hostile', 'passive', 'water_creature', 'living', 'ambient']);
+const passiveEntityTypes = new Set(['player', 'animal', 'passive', 'water_creature', 'ambient']);
 
 export class EntityIndex {
-  columns: Map<string, Set<Aabb6>>;
+  columns: Map<string, Set<EntityIndexEntry>>;
   entries: Map<IndexableEntityLike, EntityIndexEntry>;
 
   constructor(entities?: Record<string, IndexableEntityLike> | null, self?: IndexableEntityLike | null) {
@@ -232,7 +234,7 @@ export class EntityIndex {
     for (const k of entry.cells) {
       const occupants = this.columns.get(k);
       if (occupants) {
-        occupants.delete(entry.box);
+        occupants.delete(entry);
         if (!occupants.size) this.columns.delete(k);
       }
     }
@@ -251,17 +253,19 @@ export class EntityIndex {
       if (previous && previous.x === x && previous.y === y && previous.z === z && previous.w === w && previous.h === h) continue;
       if (previous) this.remove(e, previous);
       const box: Aabb6 = [x - w / 2, y, z - w / 2, x + w / 2, y + h, z + w / 2];
+      const passive = Boolean(e.type && passiveEntityTypes.has(e.type) && !isPuffer && !(e.name && /(boat|minecart|shulker)$/.test(e.name)));
       const cells: string[] = [];
+      const entry: EntityIndexEntry = { x, y, z, w, h, box, passive, cells };
       for (let col = Math.floor(box[0]); col <= Math.floor(box[3]); col++) {
         for (let row = Math.floor(box[2]); row <= Math.floor(box[5]); row++) {
           const k = col + ',' + row;
           let occupants = this.columns.get(k);
           if (!occupants) { occupants = new Set(); this.columns.set(k, occupants); }
-          occupants.add(box);
+          occupants.add(entry);
           cells.push(k);
         }
       }
-      this.entries.set(e, { x, y, z, w, h, box, cells });
+      this.entries.set(e, entry);
     }
     for (const [e, entry] of this.entries) if (!seen.has(e)) this.remove(e, entry);
     return this;
@@ -287,13 +291,33 @@ export class EntityIndex {
     const half = width / 2;
     for (let x = Math.floor(Math.min(a.x, b.x) - half); x <= Math.floor(Math.max(a.x, b.x) + half); x++) {
       for (let z = Math.floor(Math.min(a.z, b.z) - half); z <= Math.floor(Math.max(a.z, b.z) + half); z++) {
-        for (const [x0, y0, z0, x1, y1, z1] of this.columns.get(x + ',' + z) ?? []) {
+        for (const entry of this.columns.get(x + ',' + z) ?? []) {
+          const [x0, y0, z0, x1, y1, z1] = entry.box;
           const box: Aabb6 = [x0 - half, y0 - height, z0 - half, x1 + half, y1, z1 + half];
           if (crossesBox(b, b, box) || (!crossesBox(a, a, box) && crossesBox(a, b, box))) return true;
         }
       }
     }
     return false;
+  }
+
+  isBlockedOnlyByPassive(a: Vec3Like, b: Vec3Like, width = 0.6, height = 1.8): boolean {
+    if (!this.entries.size) return false;
+    const half = width / 2;
+    let found = false;
+    for (let x = Math.floor(Math.min(a.x, b.x) - half); x <= Math.floor(Math.max(a.x, b.x) + half); x++) {
+      for (let z = Math.floor(Math.min(a.z, b.z) - half); z <= Math.floor(Math.max(a.z, b.z) + half); z++) {
+        for (const entry of this.columns.get(x + ',' + z) ?? []) {
+          const [x0, y0, z0, x1, y1, z1] = entry.box;
+          const box: Aabb6 = [x0 - half, y0 - height, z0 - half, x1 + half, y1, z1 + half];
+          if (crossesBox(b, b, box) || (!crossesBox(a, a, box) && crossesBox(a, b, box))) {
+            if (!entry.passive) return false;
+            found = true;
+          }
+        }
+      }
+    }
+    return found;
   }
 }
 
@@ -405,9 +429,9 @@ export function groundTime(from: Vec3Like, to: Vec3Like, motion: string, ice: bo
   const d = Math.hypot(to.x - from.x, to.z - from.z), dy = to.y - from.y;
   const walk = d * 1000 / (ice ? 3 : cruise ? 5.612 : 4.317);
   return motion === 'jump'
-    ? Math.max(400, walk) + 100
+    ? Math.max(320, walk + 90)
     : motion === 'drop'
-      ? Math.max(walk, 50 * Math.ceil(Math.sqrt(-dy) * 5)) + 100
+      ? Math.max(walk, 50 * Math.ceil(Math.sqrt(-dy) * 5)) + 160 + (-dy > 1 ? (-dy - 1) * 50 : 0)
       : walk + (ice ? 160 : cruise ? 10 : 35);
 }
 

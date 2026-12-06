@@ -53,12 +53,13 @@ export async function run(params = {}, ctx = {}) {
   });
   const editsUsed = { broken: 0, placed: 0 };
   let journeyAttempts = 0, journeyEffects = 'confirmed';
-  const deadline = Date.now() + timeoutMs;
+  let deadline = Date.now() + timeoutMs;
   const defaults = journeyEditDefaults(intent);
   const remainingEdits = () => ({
     maxBreak: Math.max(0, (maxBreak ?? defaults.maxBreak) - editsUsed.broken),
     maxPlace: Math.max(0, (maxPlace ?? defaults.maxPlace) - editsUsed.placed),
   });
+  const editCapsOf = (c) => (route === 'safe' ? { maxBreak: 0, maxPlace: 0 } : { maxBreak: Math.min(128, c.maxBreak), maxPlace: Math.min(64, c.maxPlace) });
   const journeyOptions = {
     route, ...(leashOpt && { leash: leashOpt }),
     ...(route === 'wilderness' && params.allowBridge !== undefined && { allowBridge: params.allowBridge }),
@@ -84,17 +85,19 @@ export async function run(params = {}, ctx = {}) {
       const before = snap?.pos, used = editsUsed.broken + editsUsed.placed;
       let caps;
       if (journeyAttempts > 0 && deadline - Date.now() < 1000) return { reason: 'timeout' };
+      const legT0 = Date.now();
       move = await helpers.retryOnReflexPause(async () => {
         if (budget?.remainingWrite?.() === 0) return { reason: 'budget_slice' };
         caps = remainingEdits(); journeyAttempts++;
         let r;
-        try { r = await mc.move({ ...goal, ...journeyOptions, range: Math.min(8, range), ...helpers.moveEditCaps(caps), timeoutMs: Math.max(1000, Math.min(120_000, deadline - Date.now())) }); }
+        try { r = await mc.move({ ...goal, ...journeyOptions, range: Math.min(8, range), ...editCapsOf(caps), timeoutMs: Math.max(1000, Math.min(120_000, deadline - Date.now())) }); }
         catch (err) { if (err instanceof TypeError) return { reason: 'unsupported_goal' }; throw err; }
         const proof = recordJourney(r);
         if (!proof.isUnknown && (!r || (r.reached && !isPoint(r.pos)))) return { reason: 'unsupported_goal' };
         return r;
       });
       const proof = helpers.classifyReceipt(move);
+      if (proof.isReflexPause) deadline += Math.max(0, Date.now() - legT0);
       if (proof.isUnknown || proof.isReflexPause || move.reached || move.reason === 'oscillation_loop' || move.diagnosis?.code === 'oscillation_loop' || !(helpers.canContinueEditLeg(move, caps) || RETRYABLE_ENTITY_REASONS.has(move.reason))) break;
       const edited = editsUsed.broken + editsUsed.placed > used, moved = before && snap?.pos ? helpers.dist3(before, snap.pos) : 0;
       if (destPt && isPoint(snap?.pos)) {
@@ -381,8 +384,8 @@ export async function run(params = {}, ctx = {}) {
           entityId: targetId,
           range: clampedMoveRange,
           route,
-          maxBreak: Math.min(32, Math.max(0, entityMaxBreak - edits.broken)),
-          maxPlace: Math.min(32, Math.max(0, entityMaxPlace - edits.placed)),
+          maxBreak: Math.min(128, Math.max(0, entityMaxBreak - edits.broken)),
+          maxPlace: Math.min(64, Math.max(0, entityMaxPlace - edits.placed)),
           ...(params.allowBridge !== undefined && route === 'wilderness' ? { allowBridge: params.allowBridge } : {}),
           ...(params.allowPillar !== undefined && route === 'wilderness' ? { allowPillar: params.allowPillar } : {}),
           timeoutMs: stepTimeoutMs,
@@ -516,7 +519,7 @@ export async function run(params = {}, ctx = {}) {
     const op = params.workOp ?? 'use', block = helpers.floorPos(target);
     const mv = await mc.move({
       work: { op, targets: [block], reach: Math.max(0.1, Math.min(op === 'dig' ? 4.5 : 4, range)) },
-      route, maxBreak: Math.min(32, maxBreak ?? 32), maxPlace: Math.min(32, maxPlace ?? 32),
+      route, maxBreak: Math.min(128, maxBreak ?? 32), maxPlace: Math.min(64, maxPlace ?? 32),
       ...(route === 'wilderness' && params.allowBridge !== undefined && { allowBridge: params.allowBridge }),
       ...(route === 'wilderness' && params.allowPillar !== undefined && { allowPillar: params.allowPillar }),
       ...(leashOpt && { leash: leashOpt }), timeoutMs: Math.min(120_000, timeoutMs),
@@ -566,14 +569,18 @@ export async function run(params = {}, ctx = {}) {
   }
 
   const retreat = intent === 'retreat_home';
-  if (retreat && snap?.pos && target.y >= 48 && target.y - snap.pos.y > 24 &&
-      (!snap.dimension || helpers.stripNs(snap.dimension) === 'overworld')) {
+  const overworld = !snap?.dimension || helpers.stripNs(snap.dimension) === 'overworld';
+  if (retreat && snap?.pos && target.y >= 48 && target.y - snap.pos.y > 24 && overworld) {
     const surface = await runGoalLeg({ surface: true });
     if (surface.reason !== 'unsupported_goal' && (helpers.classifyReceipt(surface).isUnknown || !surface.reached)) return journeyFailure(surface);
     if (surface.reached && horizontal(snap.pos, target) > (segmentDist ?? 48)) {
       const overland = await runGoalLeg({ overland: { x: target.x, z: target.z, range: 8 } });
       if (overland.reason !== 'unsupported_goal' && (helpers.classifyReceipt(overland).isUnknown || !overland.reached)) return journeyFailure(overland);
     }
+  } else if (!retreat && !near && !intent && overworld && snap?.pos && snap.pos.y >= 56 && target.y >= 56 &&
+      Math.abs(target.y - snap.pos.y) <= 16 && horizontal(snap.pos, target) > (segmentDist ?? 48)) {
+    const overland = await runGoalLeg({ overland: { x: target.x, z: target.z, range: Math.max(4, Math.min(8, range)) } });
+    if (overland.reason !== 'unsupported_goal' && helpers.classifyReceipt(overland).isUnknown) return journeyFailure(overland);
   }
   if (retreat && journeyAttempts > 0 && deadline - Date.now() < 1000 &&
       helpers.dist3(snap.pos, target) > range) return journeyFailure({ reason: 'timeout' });

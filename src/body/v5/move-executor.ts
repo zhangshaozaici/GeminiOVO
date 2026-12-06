@@ -332,6 +332,17 @@ export function executeMove(
         if (gArgs.near) return Goals.approach(gArgs.near as GoalVec3, asFiniteNumber(gArgs.range) ?? 3, driver.terrain());
         return goal;
       };
+      const ctxGetReflexPausedMs = typeof ctx.getReflexPausedMs === 'function'
+        ? (ctx.getReflexPausedMs as () => number)
+        : undefined;
+      const ctxIsReflexPaused = typeof ctx.isReflexPaused === 'function'
+        ? (ctx.isReflexPaused as () => boolean)
+        : undefined;
+      const getReflexPausedMs = () => {
+        if (ctxGetReflexPausedMs) return ctxGetReflexPausedMs();
+        const raw = asFiniteNumber(ctx.reflexPausedMs);
+        return raw ?? 0;
+      };
       const wrapLeash = (g: MoveGoal): MoveGoal => (leash && !goalLeash(g) ? Goals.withLeash(g, leash) : g);
       let r: NavResultLike;
       if (!hazard && !args.work && !args.entityId && !args.awayFrom && shouldOrchestrateJourney(args, startPos)) {
@@ -339,12 +350,17 @@ export function executeMove(
           getPos: () => (bot.entity?.position ? xyz(bot.entity.position) : null),
           getEpoch: () => driver.epoch,
           getTerrain: () => driver.terrain(),
+          getPausedMs: getReflexPausedMs,
           runLeg: async (legArgs: JourneyMoveArgs, legCtx: JourneyLegContext) => {
             const legMaxBreak = asFiniteNumber(legArgs.maxBreak);
             const legMaxPlace = asFiniteNumber(legArgs.maxPlace);
             const legSpec = { ...spec, maxBreak: Math.min(spec.maxBreak, legMaxBreak ?? spec.maxBreak), maxPlace: Math.min(spec.maxPlace, legMaxPlace ?? spec.maxPlace) };
             const legGoal = wrapLeash(buildGoal(legArgs));
-            return driver.runNavigation(legGoal, legSpec, deriveOperationContext(op, { timeoutMs: legCtx.timeoutMs }));
+            return driver.runNavigation(legGoal, legSpec, deriveOperationContext(op, {
+              timeoutMs: legCtx.timeoutMs,
+              getReflexPausedMs,
+              ...(ctxIsReflexPaused ? { isReflexPaused: ctxIsReflexPaused } : {}),
+            }));
           },
         });
         r = (await orch.execute({ ...args, route: routeMode, maxBreak: spec.maxBreak, maxPlace: spec.maxPlace }, { epoch: driver.epoch, signal: op.signal })) as NavResultLike;
@@ -359,7 +375,11 @@ export function executeMove(
         const dh = destRef && startPos ? Math.hypot(destX - startPos.x, destZ - startPos.z) : 0;
         const dv = destRef && destY !== null && startPos ? Math.abs(destY - startPos.y) : (levelY !== null && startPos ? Math.abs(levelY - startPos.y) : 0);
         const defaultTimeout = hazard ? 4000 : (args.to || args.level || args.surface || args.overland ? estimateJourneyTimeoutMs(dh, dv) : 30000);
-        r = (await driver.runNavigation(boundedGoal, spec, deriveOperationContext(op, { timeoutMs: asFiniteNumber(args.timeoutMs) ?? defaultTimeout }))) as NavResultLike;
+        r = (await driver.runNavigation(boundedGoal, spec, deriveOperationContext(op, {
+          timeoutMs: asFiniteNumber(args.timeoutMs) ?? defaultTimeout,
+          getReflexPausedMs,
+          ...(ctxIsReflexPaused ? { isReflexPaused: ctxIsReflexPaused } : {}),
+        }))) as NavResultLike;
       }
       const mutationRecord = asMutationRecord(op.mutationRecord);
       const pos = r.pos ?? xyz(bot.entity.position), edits = r.edits ?? { broken: 0, placed: 0 };

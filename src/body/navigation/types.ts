@@ -265,6 +265,7 @@ export interface TerrainViewLike {
   data?: McDataLike;
   at(pos: Vec3Like, colHint?: WorldColumnCacheHint | null): TerrainCellDesc;
   atXYZ?(x: number, y: number, z: number, colHint?: WorldColumnCacheHint | null): TerrainCellDesc;
+  state?(def: McBlockDef, id: number): TerrainCellDesc;
   describe(block: RawBlockInput | string | null | undefined): TerrainCellDesc;
   describeFenced(): TerrainCellDesc;
   isNavBlocked(pos: Vec3Like | null | undefined): boolean;
@@ -290,7 +291,11 @@ export interface TerrainViewLike {
   withoutWriteFences(excludedKeys: string | Set<string> | null | undefined): TerrainViewLike;
   hasCollisionOcclusion(from: Vec3Like, dir: SupportNormalInput): boolean;
   hasRead?(p: Vec3Like): boolean;
+  readStateId?(p: Vec3Like): number | null;
   hasReadColumn?(p: Vec2XZLike): boolean;
+  columnTopSolidY?(x: number, z: number): number;
+  surfaceY?(x: number, z: number): number | null;
+  isOpenSky?(pos: Vec3Like): boolean;
   loadedColumns?: Set<string>;
   unloadedColumns?: Set<string>;
   _changedCols?: Set<string>;
@@ -322,33 +327,36 @@ export interface TrackedChangesMap extends Map<string, TerrainCellDesc> {
   _aabb?: ChangesAabbLike | null;
 }
 
-export interface RouteStateLike extends StancePos {
+export interface BucketStateLike {
   remainingBreak?: number;
   remainingBlocks?: number;
   remainingDoors?: number;
-  changes?: TrackedChangesMap | Map<string, TerrainCellDesc> | null;
   scaffoldRemaining?: Map<number | string | null, number> | null;
   remainingTools?: Map<number | string, number> | null;
   localEditSig?: string;
+}
+
+export interface RouteStateLike extends StancePos, BucketStateLike {
+  changes?: TrackedChangesMap | Map<string, TerrainCellDesc> | null;
   hand?: string | null;
-  hash?: string;
+  hash?: string | number;
   cost?: number;
 }
 
-export interface StanceLabel<T extends RouteStateLike = RouteStateLike> {
-  key: string;
+export interface StanceLabel<T extends BucketStateLike = RouteStateLike, TKey = string | number> {
+  key: TKey;
   g: number;
   order: number;
   data: T;
 }
 
-export interface StanceBucketSearchLike<T extends RouteStateLike = RouteStateLike> {
-  buckets?: Map<string, Set<StanceLabel<T>>>;
-  best: Map<string, unknown>;
-  open: { delete(key: string): unknown };
-  closed: Set<string>;
+export interface StanceBucketSearchLike<T extends BucketStateLike = RouteStateLike, TKey = string | number> {
+  buckets?: Map<TKey, Set<StanceLabel<T, TKey | number>>>;
+  best: Map<TKey | number, unknown>;
+  open: { delete(key: TKey | number): unknown };
+  closed: { delete(key: TKey | number): unknown };
   evicted?: number;
-  onEvict?: (key: string) => void;
+  onEvict?: (key: TKey | number) => void;
 }
 
 export interface InventoryItemLike {

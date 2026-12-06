@@ -307,7 +307,7 @@ export function jumpCorridor(
   if (!sweptBodyClear(t, a, aboveA, dry) || !sweptBodyClear(t, aboveA, aboveB, dry) ||
       !sweptBodyClear(t, aboveB, b, dry)) return null;
   if (blocked && (blocked(a, aboveA) || blocked(aboveA, aboveB) || blocked(aboveB, b))) return null;
-  const ms = Math.max(450, Math.hypot(dx, dz) * 1000 / 4.317 + 150);
+  const ms = Math.max(320, Math.hypot(dx, dz) * 1000 / 4.317 + 90);
   return { ms, crest, clipped: false };
 }
 
