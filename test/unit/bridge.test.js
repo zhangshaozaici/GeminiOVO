@@ -293,6 +293,14 @@ test('desktopCompact wakes for owner query until flushed, then only for next que
   stale.flush();
   const recovered = await rig.callTool('run_script', args);
   assert.deepEqual([rig.client.deliveredQuerySeqs.size, recovered.job_id, recovered.owner_query_pending, (await rig.client.metrics()).smoothness.receipt_outcomes.recovery_lookups], [0, next.job_id, 51, 3]);
+
+  // Addressed social chat (chat with attention: true) is also tracked in deliveredQuerySeqs on flush.
+  const socialEv = rig.core.events.append('chat', { name: 'Alice', role: 'friend', text: '嗨 GeminiOVO', attention: true, untrusted: true });
+  const socialReply = await rig.rpc('tools/call', { name: 'get_events', arguments: { after: socialEv.seq - 1, wait_s: 0, wait_mode: 'attention' } });
+  const socialData = JSON.parse(socialReply.result.content[0].text);
+  assert.ok(socialData.events.some((e) => e.type === 'chat' && e.seq === socialEv.seq && e.attention === true));
+  rig.flushes.pop()();
+  assert.ok(rig.client.deliveredQuerySeqs.has(socialEv.seq));
   for (const invalid of [51, ['51'], [1.5], [0], [2 ** 53], Array(513).fill(51)]) {
     await assert.rejects(rig.client.post('/call', { name: 'run_script', args, _desktop_compact: true, _delivered_query_seqs: invalid }), { code: 'BAD_ARGUMENT' });
   }

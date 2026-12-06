@@ -823,21 +823,24 @@ test('MCP chaos: status questions never defer work; directives still defer and r
     const query = (seq) => core.events.rows.find(({ event }) => event.seq === seq)?.event;
     const failure = await f.run("return await mc.window({action:'craft',item:'stone_hoe',count:1,useTable:false});", 'bad-craft');
     assert.equal(failure.error?.code ?? failure.body_progress?.first_blocker?.code, 'BAD_ARGUMENT');
-    assert.match(query(ask('你在干啥？')).local_ack_text, /参数|条件/);
+    const qAfterFail = query(ask('你在干啥？'));
+    assert.equal(qAfterFail.local_answered, false);
+    assert.equal(body.chatLines.length, 0);
     await f.events();
     const unknown = await f.run('return await mc.dig({pos:{x:1,y:64,z:0}});', 'unknown-break');
     assert.equal(unknown.effects, 'unknown');
     assert.match(unknown.stderr ?? '', /UNCONFIRMED_EFFECT|unconfirmed_effect/i);
 
-    for (const [question, expected] of [['你在干啥？', /水|浮|喘|呼吸/], ['包里有小麦种子吗？', /小麦种子.*4|4.*小麦种子/]]) {
+    for (const question of ['你在干啥？', '包里有小麦种子吗？']) {
       const seq = ask(question), ev = query(seq);
-      assert.equal(ev.local_answered, true);
-      assert.match(ev.local_ack_text, expected);
-      const probe = await f.call('run_script', { code: 'return true;', request_id: `locally-answered-${seq}` });
+      assert.equal(ev.local_answered, false);
+      assert.equal(ev.local_ack_text, undefined);
+      const probe = await f.call('run_script', { code: 'return true;', request_id: `non-directive-${seq}` });
       assert.equal(assertOk(probe), true);
       assert.equal(probe.owner_query_pending, undefined);
       await f.events();
     }
+    assert.equal(body.chatLines.length, 0);
 
     const directive = ask('别挖了，去打怪');
     assert.equal(query(directive).owner_intent, 'directive');

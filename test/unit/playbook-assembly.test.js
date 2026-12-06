@@ -120,7 +120,7 @@ test('locale/zh-CN and zero-import contract/helper modules stay import-free and 
   assert.equal(produceRt.preloadCode.includes(defLocale), true);
 });
 
-test('per-playbook preload byte budgets hold across all 8 playbooks and manifest.json is deterministic', () => {
+test('per-playbook preload byte budgets hold across all 8 playbooks and manifest.json is deterministic', (t) => {
   const sizes = Object.create(null);
   for (const id of PLAYBOOK_IDS) {
     const rt = loadPlaybookRuntime({ overrideDir: null, playbook: id });
@@ -152,8 +152,9 @@ test('per-playbook preload byte budgets hold across all 8 playbooks and manifest
     assert.deepEqual(manifest.playbooks[id].helpers, [...PLAYBOOK_DESCRIPTORS[id].helpers]);
     assert.deepEqual(manifest.playbooks[id].catalogs, [...PLAYBOOK_DESCRIPTORS[id].catalogs]);
   }
-  assemblePlaybooks();
-  assert.equal(readFileSync(manifestUrl, 'utf8'), rawBefore);
+  const tmpDist = makeTempDir(t, 'gvo-pb-asm-');
+  assemblePlaybooks({ distDir: tmpDist });
+  assert.equal(readFileSync(join(tmpDist, 'manifest.json'), 'utf8'), rawBefore);
 });
 
 test('AST override composition eliminates 341KB all-fallback cliff and resolves static/transitive/dynamic lib.run', async (t) => {

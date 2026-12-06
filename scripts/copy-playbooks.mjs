@@ -41,15 +41,21 @@ function sha256File(filePath) {
   };
 }
 
-export function assemblePlaybooks() {
-  mkdirSync(DIST_DIR, { recursive: true });
+export function assemblePlaybooks({ distDir = DIST_DIR } = {}) {
+  mkdirSync(distDir, { recursive: true });
   const files = Object.create(null);
 
   for (const file of ZERO_IMPORT_PLAYBOOK_FILES) {
     const srcPath = resolve(SRC_DIR, file);
-    const distPath = resolve(DIST_DIR, file);
-    copyFileSync(srcPath, distPath);
-    files[file] = sha256File(distPath);
+    const distPath = resolve(distDir, file);
+    const srcBuf = readFileSync(srcPath);
+    if (!existsSync(distPath) || !readFileSync(distPath).equals(srcBuf)) {
+      copyFileSync(srcPath, distPath);
+    }
+    files[file] = {
+      sha256: createHash('sha256').update(srcBuf).digest('hex'),
+      bytes: srcBuf.length,
+    };
   }
 
   for (const helper of PLAYBOOK_HELPER_REGISTRY) {
@@ -109,8 +115,11 @@ export function assemblePlaybooks() {
     catalogs,
     playbooks,
   };
-  const manifestPath = resolve(DIST_DIR, 'manifest.json');
-  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  const manifestPath = resolve(distDir, 'manifest.json');
+  const rendered = `${JSON.stringify(manifest, null, 2)}\n`;
+  if (!existsSync(manifestPath) || readFileSync(manifestPath, 'utf8') !== rendered) {
+    writeFileSync(manifestPath, rendered, 'utf8');
+  }
   return manifest;
 }
 

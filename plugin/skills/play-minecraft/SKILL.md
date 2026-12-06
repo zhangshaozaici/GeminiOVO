@@ -34,6 +34,6 @@ Report recovery only when the bot picked up the tracked drop and its inventory i
 
 ## Wait for the body, not for another prompt
 
-- Connect if offline. For `running`/`queued` jobs or wakeups (`decision_needed` / `queue_paused` / `wait_triggered`), wait once with `get_events({ after, wait_s: 45, wait_mode: "attention" })` and read `turn` in `<runtime_state>`. Don't resubmit; queued work and dry reflex pauses advance locally.
-- Encouragement and remarks don't pause or defer work. Facts can be answered locally (`local_answered: true`); use `say` with `reply_to` for an answer the owner still needs. A new directive can hold work; an explicit stop halts it.
+- Connect if offline. For `running`/`queued` jobs or wakeups (`decision_needed` / `queue_paused` / `wait_triggered` / `world_moment` / addressed `chat`), wait once with `get_events({ after, wait_s: 45, wait_mode: "attention" })` and read `turn` in `<runtime_state>`. Don't resubmit; queued work and dry reflex pauses advance locally.
+- All game chat comes from you via `say` (no local templates). Encouragement, factual questions, addressed social chat, and `world_moment` cues don't pause or defer work; reply naturally using `say` with `reply_to` (or stay silent on `world_moment` when nothing is worth saying). A new directive can hold work; an explicit stop halts locally first.
 - On `needs_attention` or `stall_deferred`, repair the blocker or switch strategy. Reconcile unknown writes before resuming or revising the remaining steps. Don't replay unresolved writes.

@@ -532,7 +532,6 @@ export class DaemonCore {
       arbiter: this.arbiter,
       events: this.events,
       metrics: this.metrics,
-      ownerChat: this.ownerChat,
       memoryStore: this.memoryStore,
       missionSupervisor: this.missionSupervisor,
       activeWorldKey: (prof, explicit) => this._activeWorldKey(prof, explicit),
@@ -641,11 +640,12 @@ export class DaemonCore {
           this.state === C.READY
             ? this.ownerChat.handleSocialChat(safeMsg, { role, memoryStore: this.memoryStore, worldKey: this._activeWorldKey() })
             : null;
+        const needsAttention = social?.attention === true;
         this.trace.record({
           cat: 'chat',
           event: 'inbound',
           ok: true,
-          detail: { role, speaker: msg.name, decision: social?.decision ?? null },
+          detail: { role, speaker: msg.name, decision: social?.decision ?? null, attention: needsAttention },
         });
         this.events.append(
           'chat',
@@ -655,10 +655,13 @@ export class DaemonCore {
             role,
             untrusted: true,
             ...(msg.whisper ? { channel: 'whisper' } : {}),
+            ...(needsAttention ? { attention: true } : {}),
             ...(social?.decision ? { social_decision: social.decision } : {}),
             ...(social?.commitmentRequest ? { commitment_request: social.commitmentRequest } : {}),
           },
-          { noise: true, foldKey: JSON.stringify(['chat', msg.name, text]) },
+          needsAttention
+            ? { noise: false }
+            : { noise: true, foldKey: JSON.stringify(['chat', msg.name, text]) },
         );
         checkProjectWait(this._memoryCtx, { name: msg.name, text });
         return;
@@ -672,7 +675,7 @@ export class DaemonCore {
         detail: { speaker: msg.name, len: text.length },
       });
       if (order === 'stop') {
-        const event = this.events.append('query', { name: msg.name, text, untrusted: true, local_acked: false, owner_intent: order });
+        const event = this.events.append('query', { name: msg.name, text, untrusted: true, local_acked: false, local_answered: false, owner_intent: order });
         this._executeLocalOwnerHalt(event, safeMsg);
         return;
       }
@@ -684,16 +687,13 @@ export class DaemonCore {
       }
       this.ownerChat.handleOwnerOffer(safeMsg);
       const prep = this.ownerChat.prepareOwnerQuery(safeMsg, { epoch: asNumber(msg.epoch), isSpawning: this.state === C.SPAWNING, order });
-      const localAnswered = Boolean(prep.local_acked && (prep.answered ?? prep.local_answered ?? prep.kind === 'tier1'));
       const event = this.events.append('query', {
         name: msg.name,
         text,
         untrusted: true,
         ...(order ? { owner_intent: order } : {}),
-        local_acked: Boolean(prep.local_acked),
-        local_answered: localAnswered,
-        ...(prep.tier1Answered ? { local_answer_pending: true } : {}),
-        ...(prep.local_ack_text ? { local_ack_text: prep.local_ack_text } : {}),
+        local_acked: false,
+        local_answered: false,
       });
       this.ownerChat.afterQueryAppended(event, safeMsg, prep);
       if (!order) checkProjectWait(this._memoryCtx, { name: msg.name, text });
@@ -2112,11 +2112,18 @@ export class DaemonCore {
     };
     const wakeFilter = (event: DaemonEventRecord) => {
       if (!event || typeof event !== 'object') return false;
+      const now = this.events.clock();
       if (event.type === 'query') {
-        return (!attention || isAttentionEvent(event)) && !this._repliedQuerySeqs.has(event.seq) && !deliveredQuerySet?.has(event.seq);
+        return (!attention || isAttentionEvent(event, now)) && !this._repliedQuerySeqs.has(event.seq) && !deliveredQuerySet?.has(event.seq);
       }
-      if (event.type === 'job_finished') return !isJobFinishedAcked(event) && (!attention || isAttentionEvent(event));
-      if (attention) return isAttentionEvent(event);
+      if (event.type === 'chat' && event.attention === true) {
+        return !this._repliedQuerySeqs.has(event.seq) && !deliveredQuerySet?.has(event.seq);
+      }
+      if (event.type === 'world_moment') {
+        return isAttentionEvent(event, now);
+      }
+      if (event.type === 'job_finished') return !isJobFinishedAcked(event) && (!attention || isAttentionEvent(event, now));
+      if (attention) return isAttentionEvent(event, now);
       if (event.type === 'death' || event.type === 'respawn' || event.type === 'dimension' || event.type === 'disconnected') {
         return true;
       }

@@ -501,7 +501,7 @@ export class StdioMcpBridge {
               ? (Array.isArray(parsed.pending_queries)
                   ? parsed.pending_queries.filter((q): q is Record<string, unknown> => Boolean(q && typeof q === 'object'))
                   : [])
-              : events.filter((ev)=>ev.type==='query');
+              : events.filter((ev) => ev.type === 'query' || (ev.type === 'chat' && ev.attention === true));
             const seqs=queries.map((q)=>q.seq).filter((seq): seq is number => typeof seq === 'number' && Number.isSafeInteger(seq) && seq>=1);
             if (seqs.length) this.client?.markDeliveredQueries?.(seqs,gen);
             for (const ev of terminals) {

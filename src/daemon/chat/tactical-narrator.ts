@@ -9,7 +9,8 @@ import {
   type SnapshotLike,
   type UnknownRecord,
 } from '../types.js';
-import { bareName, getChatTemplates, separation } from './templates.js';
+const bareName = (name: unknown): string => (typeof name === 'string' ? name.replace(/^minecraft:/, '') : '');
+const separation = (a: Point3, b: Point3): number => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 
 export interface TacticalBlockLike {
   block?: unknown;
@@ -70,8 +71,8 @@ export const isFusingCreeper = (entity: TacticalEntityLike): boolean =>
   entity.type !== 'player' &&
   entity.category !== 'player';
 
-export function tacticalSightings(frame: TacticalNarratorFrame | null | undefined): Map<string, string> {
-  const sightings = new Map<string, string>();
+export function tacticalSightings(frame: TacticalNarratorFrame | null | undefined): Map<string, { name: string; pos?: Point3 }> {
+  const sightings = new Map<string, { name: string; pos?: Point3 }>();
   for (const block of frame?.targets ?? []) {
     if (block.state !== 'visible') continue;
     const name = rareBlockName(block);
@@ -79,20 +80,21 @@ export function tacticalSightings(frame: TacticalNarratorFrame | null | undefine
     if (!name || !isValidPoint(pos)) continue;
     // Group nearby ore samples into one vein rather than remarking on each exposed cell.
     const vein = toCellKey({ x: pos.x / 8, y: pos.y / 8, z: pos.z / 8 });
-    sightings.set(`${name}:${vein}`, name);
+    sightings.set(`${name}:${vein}`, { name, pos: { x: Math.round(pos.x), y: Math.round(pos.y), z: Math.round(pos.z) } });
   }
   const threatsRec = asRecord(frame?.threats);
   const fuse = asRecord(threatsRec?.visibleFusingCreeper);
   const id = fuse?.spawnKey ?? fuse?.uuid ?? fuse?.id;
   if (id != null && fuse?.state === 'visible' && fuse.fusing === true) {
-    sightings.set(`creeper:${String(id)}`, 'creeper');
+    const pos = isValidPoint(fuse.pos) ? { x: Math.round(fuse.pos.x), y: Math.round(fuse.pos.y), z: Math.round(fuse.pos.z) } : undefined;
+    sightings.set(`creeper:${String(id)}`, { name: 'creeper', ...(pos ? { pos } : {}) });
   }
   return sightings;
 }
 
 export interface TacticalSightingFact {
   name: string;
-  lines: readonly string[];
+  pos?: Point3;
   silent: unknown;
   significance: number;
   episode: string;
@@ -101,22 +103,18 @@ export interface TacticalSightingFact {
 export function collectTacticalTransitionSightings(
   prevFrame: TacticalNarratorFrame | null | undefined,
   nextFrame: TacticalNarratorFrame | null | undefined,
-  opts?: { locale?: string },
 ): TacticalSightingFact[] {
   if (!nextFrame) return [];
-  const sightLines = getChatTemplates(opts?.locale).sight;
   const sameScope = prevFrame?.epoch === nextFrame.epoch && prevFrame?.dimension === nextFrame.dimension;
   const previous = tacticalSightings(sameScope ? prevFrame : null);
   const out: TacticalSightingFact[] = [];
-  for (const [episode, name] of tacticalSightings(nextFrame)) {
+  for (const [episode, entry] of tacticalSightings(nextFrame)) {
     if (previous.has(episode)) continue;
-    const lines = sightLines[name];
-    if (!lines) continue;
     out.push({
-      name,
-      lines,
+      name: entry.name,
+      ...(entry.pos ? { pos: entry.pos } : {}),
       silent: nextFrame.silent,
-      significance: name === 'creeper' ? 7 : 3,
+      significance: entry.name === 'creeper' ? 7 : 3,
       episode: `${String(nextFrame.dimension ?? '')}:${episode}`,
     });
   }

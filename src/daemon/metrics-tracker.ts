@@ -337,6 +337,7 @@ export class MetricsTracker {
     non_directive_no_interruptions: number;
     tier1_factual: number;
     ambient_lines: number;
+    world_moments: number;
     playbook_narrations: number;
     reply_latency_ms: RollingStats;
   };
@@ -482,6 +483,7 @@ export class MetricsTracker {
       non_directive_no_interruptions: 0,
       tier1_factual: 0,
       ambient_lines: 0,
+      world_moments: 0,
       playbook_narrations: 0,
       reply_latency_ms: new RollingStats(100),
     };
@@ -962,6 +964,9 @@ export class MetricsTracker {
       case 'ambient':
         this.companionChat.ambient_lines++;
         break;
+      case 'world_moment':
+        this.companionChat.world_moments++;
+        break;
       case 'playbook_narration':
         this.companionChat.playbook_narrations++;
         break;
@@ -1343,6 +1348,7 @@ export class MetricsTracker {
           non_directive_no_interruptions: this.companionChat.non_directive_no_interruptions,
           tier1_factual: this.companionChat.tier1_factual,
           ambient_lines: this.companionChat.ambient_lines,
+          world_moments: this.companionChat.world_moments,
           playbook_narrations: this.companionChat.playbook_narrations,
           reply_latency_ms: this.companionChat.reply_latency_ms.summary(),
         },

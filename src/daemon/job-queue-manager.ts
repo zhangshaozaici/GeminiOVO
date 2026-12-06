@@ -60,7 +60,6 @@ export interface JobOwnerChatPort {
   handlePostCombat: (remark: UnknownRecord) => void;
   handleTacticalTransition?: (prev: TacticalFrameLike | null | undefined, next: TacticalFrameLike) => void;
   triggerMicroExpression?: (kind: string, opts?: UnknownRecord) => void;
-  handleMilestone: (opts: UnknownRecord) => void;
 }
 
 export interface JobMissionSupervisorPort {
@@ -1492,13 +1491,6 @@ export class JobQueueManager {
               ),
             };
           }
-        } else if (objectiveVerified && result.state === J.OK && result.effects !== FX.UNKNOWN) {
-          this.host.ownerChat.handleMilestone({
-            playbook: invocation.playbook,
-            episode: id,
-            phase: 'verified',
-            silent: invParams?.silent === true,
-          });
         }
         const postPlanErrObj = asRecord(result.error);
         const isCleanDeclarativeEscalation = Boolean(isCleanObjectiveBlocked && finalRetObj?.status === 'escalate');

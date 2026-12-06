@@ -245,7 +245,7 @@ test('25s sync/async receipt boundary, request_id deduplication, pre-start retry
   const { body, core } = await makeQueueDaemon(t, { runner, syncWaitMs: 5000, commandPolicy: new CommandPolicy({ clock: () => chatClock }) });
   body.playerChat('Alex', '挖到哪了？');
   const factual = core.events.read().events.find((e) => e.type === 'query');
-  assert.equal(factual.local_answered, true);
+  assert.equal(factual.local_answered, false);
   const noDefer = core.call('run_script', { code: 'dig', request_id: 'fact-ok' });
   await nextTick();
   assert.equal(launched.length, 1);

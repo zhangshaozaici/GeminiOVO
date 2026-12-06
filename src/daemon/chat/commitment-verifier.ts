@@ -1,4 +1,4 @@
-import { EFFECT_CERTAINTY as FX, formatItemZh, isValidPoint } from '../../contracts/index.js';
+import { EFFECT_CERTAINTY as FX, isValidPoint } from '../../contracts/index.js';
 import {
   asNumber,
   asRecord,
@@ -6,7 +6,6 @@ import {
   type Point3,
   type UnknownRecord,
 } from '../types.js';
-import { sanitizeChatLine } from './templates.js';
 
 const COMMITMENT_ITEM_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   [/铁锭|iron_ingot/i, 'iron_ingot'],
@@ -60,11 +59,21 @@ export interface CommitmentStoreLike {
   addCommitment?(worldKey?: string, input?: AddCommitmentInputLike): UnknownRecord;
 }
 
+export interface CommitmentFulfilledFact {
+  id: string;
+  player: string;
+  item: string;
+  count: number;
+  via: 'mc.drop' | 'container_write';
+  containerKey?: string;
+  now: number;
+}
+
 export interface CommitmentVerifierHost {
   getMemoryStore: () => CommitmentStoreLike | null | undefined;
   getWorldKey: () => string;
-  getActiveJob: () => unknown;
-  sendAmbient: (safeText: string, now: number) => void;
+  getActiveJob?: () => unknown;
+  onFulfilled?: (fact: CommitmentFulfilledFact) => void;
 }
 
 export class CommitmentVerifier {
@@ -136,8 +145,14 @@ export class CommitmentVerifier {
           observedAt: now,
         });
         fulfilled.push(done);
-        const safe = sanitizeChatLine(`${cPlayer}，${need}个${formatItemZh(cItem)}已经交给你核对完了。`);
-        if (safe && !this.host.getActiveJob()) this.host.sendAmbient(safe, now);
+        this.host.onFulfilled?.({
+          id: cId,
+          player: cPlayer,
+          item: cItem,
+          count: need,
+          via: 'mc.drop',
+          now,
+        });
       }
     }
     return fulfilled;
@@ -255,8 +270,15 @@ export class CommitmentVerifier {
           observedAt: now,
         });
         fulfilled.push(done);
-        const safe = sanitizeChatLine(`${String(c.player ?? '')}，${need}个${formatItemZh(cItem)}已经放进指定箱子核对好了。`);
-        if (safe && !this.host.getActiveJob()) this.host.sendAmbient(safe, now);
+        this.host.onFulfilled?.({
+          id: cId,
+          player: String(c.player ?? ''),
+          item: cItem,
+          count: need,
+          via: 'container_write',
+          containerKey: resolvedKey,
+          now,
+        });
       }
     }
     return fulfilled;

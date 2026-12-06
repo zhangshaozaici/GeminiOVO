@@ -76,10 +76,6 @@ export interface PlanExpect {
   [key: string]: unknown;
 }
 
-export interface PlanOwnerChatPort {
-  handleMilestone: (opts: UnknownRecord) => void;
-}
-
 export interface PlanMissionSupervisorPort {
   start: (invocation: UnknownRecord, opts: UnknownRecord) => RunnerJobHandle;
 }
@@ -89,7 +85,6 @@ export interface PlanRunnerHost extends DaemonRuntimeView {
   getPlaybookOverrideDir: () => string | undefined;
   arbiter: ActionArbiter;
   metrics: MetricsTracker;
-  ownerChat: PlanOwnerChatPort;
   memoryStore: MemoryStore;
   missionSupervisor: PlanMissionSupervisorPort;
   activeWorldKey: (profile?: unknown, explicit?: string | null) => string;
@@ -453,12 +448,6 @@ export class PlanRunner {
               });
         // Measure runnable-to-launch, including the bounded worker handoff but not reflex wait.
         if (runnableSince !== null) this.host.recordPhase('local_step_handoff_ms', performance.now() - runnableSince);
-        this.host.ownerChat.handleMilestone({
-          playbook: invocation.playbook,
-          episode: `${plan.id}:${step.id}`,
-          phase: 'committed',
-          silent: job.stepSilent,
-        });
         result = await job.stepHandle.done;
         if (invocation.mode === 'code') this.host.metrics.recordRunnerPhases(asRecord(result.phases) ?? undefined);
         if (!job.stopping && !job.yieldRequested) {
@@ -542,13 +531,6 @@ export class PlanRunner {
           { plan_id: plan.id, plan_rev: plan.rev, job_id: job.id, step_id: step.id },
           { noise: true, foldKey: `plan:${plan.id}` },
         );
-        this.host.ownerChat.handleMilestone({
-          playbook: invocation?.playbook,
-          episode: `${plan.id}:${step.id}`,
-          phase: 'verified',
-          silent: job.stepSilent,
-          fact,
-        });
         if (!job.yieldRequested) {
           advancing = true;
           continue;

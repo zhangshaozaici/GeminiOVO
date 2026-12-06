@@ -27,16 +27,6 @@ import {
   validateProfile,
 } from '../../dist/daemon/index.js';
 import { OwnerChatController } from '../../dist/daemon/owner-chat.js';
-import {
-  CHAT_TEMPLATES,
-  DEFAULT_CHAT_LOCALE,
-  formatDimLabel,
-  getChatTemplates,
-  hostileLabel,
-  humanizeIssueReason,
-  registerChatTemplates,
-  resolveLocale,
-} from '../../dist/daemon/chat/templates.js';
 import { collectTacticalTransitionSightings } from '../../dist/daemon/chat/tactical-narrator.js';
 import {
   DaemonClient,
@@ -397,86 +387,49 @@ test('profile-store accepts loopback auto-lan hosts cleanly and emits generic Mi
 });
 
 // ============================================================================
-// 4. Locale-keyed chat template registry & fallback
+// 4. Language-agnostic structured world_moment & social attention cues (zero local templates)
 // ============================================================================
 
-test('CHAT_TEMPLATES registry supports locale fallback and custom locale switching without editing business logic', async (t) => {
-  assert.equal(DEFAULT_CHAT_LOCALE, 'zh-CN');
-  assert.ok(CHAT_TEMPLATES['zh-CN']);
-  assert.equal(resolveLocale(undefined), 'zh-CN');
-  assert.equal(resolveLocale(''), 'zh-CN');
-  assert.equal(resolveLocale('zh_cn'), 'zh-CN');
-  assert.equal(resolveLocale('zh'), 'zh-CN');
-  assert.equal(resolveLocale('fr-FR'), 'zh-CN');
-  assert.equal(hostileLabel('zombie'), '僵尸');
-  assert.equal(formatDimLabel('the_nether'), '下界');
-
-  const testLocale = 'en-US-test';
-  t.after(() => { delete CHAT_TEMPLATES[testLocale]; });
-  registerChatTemplates(testLocale, {
-    ...CHAT_TEMPLATES['zh-CN'],
-    locale: testLocale,
-    weather: { ...CHAT_TEMPLATES['zh-CN'].weather, rain: ['It started raining outside.'] },
-    biomes: { ...CHAT_TEMPLATES['zh-CN'].biomes, forest: 'Forest' },
-    sight: { ...CHAT_TEMPLATES['zh-CN'].sight, diamond_ore: ['Spotted diamond ore!'] },
-    done: { ...CHAT_TEMPLATES['zh-CN'].done, gather: ['All gathered!'] },
-    hostiles: { ...CHAT_TEMPLATES['zh-CN'].hostiles, zombie: 'Zombie' },
-    issues: { ...CHAT_TEMPLATES['zh-CN'].issues, no_path: 'Cannot find a path there.' },
-    dimensions: { overworld: 'Overworld', the_nether: 'Nether', the_end: 'End' },
-    fallbackIssue: 'Hit a minor snag.',
-    fallbackHostile: 'hostile mob',
-    formatBiomeArrival: (label) => [`Arrived in ${label}.`],
-    formatCombatKillSelf: (label) => [`Defeated the ${label}.`],
-    social: {
-      ...CHAT_TEMPLATES['zh-CN'].social,
-      declineStranger: 'Sorry, only my owner or trusted friends can give orders.',
-    },
-  });
-
-  assert.equal(resolveLocale('en_US_test'), testLocale);
-  assert.equal(getChatTemplates(testLocale).locale, testLocale);
-  assert.equal(hostileLabel('zombie', testLocale), 'Zombie');
-  assert.equal(humanizeIssueReason('no_path', testLocale), 'Cannot find a path there.');
-  assert.equal(formatDimLabel('the_nether', testLocale), 'Nether');
-
+test('OwnerChatController emits structured language-agnostic world_moment facts and never sends local template chat', async () => {
   const sightings = collectTacticalTransitionSightings(
     null,
     { epoch: 1, dimension: 'overworld', targets: [{ name: 'diamond_ore', state: 'visible', pos: { x: 1, y: -54, z: 2 } }] },
-    { locale: testLocale },
   );
-  assert.deepEqual(sightings[0].lines, ['Spotted diamond ore!']);
+  assert.equal(sightings.length, 1);
+  assert.equal(sightings[0].name, 'diamond_ore');
+  assert.deepEqual(sightings[0].pos, { x: 1, y: -54, z: 2 });
 
   const spoken = [];
+  const moments = [];
   let now = 50_000;
   const ctrl = new OwnerChatController({
-    locale: testLocale,
     getBody: () => ({
       snapshot: () => ({ pos: { x: 0, y: 64, z: 0 }, dimension: 'the_nether', health: 20, food: 20, nearby: [] }),
       dimension: () => 'the_nether',
       chat: (line) => { spoken.push(line); },
     }),
+    emitWorldMoment: (m) => moments.push(m),
     getState: () => C.READY,
     getEpoch: () => 1,
     ambientCooldownMs: 0,
     clock: () => now,
   });
 
-  const social = ctrl.handleSocialChat({ name: 'Random', text: '给我铁锭' }, { role: 'stranger', allowReply: false });
-  assert.equal(social.replyText, 'Sorry, only my owner or trusted friends can give orders.');
+  const social = ctrl.handleSocialChat({ name: 'Random', text: '给我铁锭' }, { role: 'stranger' });
+  assert.deepEqual([social.decision, social.attention, social.sent, social.replyText], ['decline_stranger', true, false, null]);
 
   ctrl.handleEnvironment({ type: 'weather', weather: 'rain', prev: 'clear' });
   await new Promise(setImmediate);
-  assert.equal(spoken.at(-1), 'It started raining outside.');
-
-  now += 5_000;
-  ctrl.handleMilestone({ playbook: 'gather', phase: 'verified', episode: 'ep-1' });
-  await new Promise(setImmediate);
-  assert.equal(spoken.at(-1), 'All gathered!');
+  assert.equal(moments.at(-1).kind, 'weather');
+  assert.equal(moments.at(-1).subject, 'rain');
 
   now += 5_000;
   ctrl.handlePostCombat({ target: 'zombie', killed: true, killCredit: 'self', episode: 'ep-2' });
   await new Promise(setImmediate);
-  assert.equal(spoken.at(-1), 'Defeated the Zombie.');
+  assert.equal(moments.at(-1).kind, 'combat_kill');
+  assert.equal(moments.at(-1).subject, 'zombie');
+  assert.equal(moments.at(-1).kill_credit, 'self');
+  assert.deepEqual(spoken, []);
 });
 
 // ============================================================================

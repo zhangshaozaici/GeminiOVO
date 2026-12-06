@@ -2,8 +2,13 @@ import { ATTENTION_EVENT_TYPES, LIMITS, CONNECTION_STATES as C, ERROR_CODES as E
 import type { DaemonEventRecord, UnknownRecord } from './types.js';
 
 const attentionTypes = new Set<string>(ATTENTION_EVENT_TYPES);
-export function isAttentionEvent(event: DaemonEventRecord | UnknownRecord): boolean {
+export function isWorldMomentExpired(event: DaemonEventRecord | UnknownRecord, now = Date.now()): boolean {
+  return event.type === 'world_moment' && typeof event.expires_at === 'number' && now >= event.expires_at;
+}
+export function isAttentionEvent(event: DaemonEventRecord | UnknownRecord, now = Date.now()): boolean {
   if (event.type==='query') return !event.local_answered && !event.local_answer_pending;
+  if (event.type==='chat') return event.attention === true;
+  if (event.type==='world_moment') return !isWorldMomentExpired(event, now);
   if (event.type==='job_finished') return !event.plan_id;
   if (event.type==='connection') return event.state===C.OFFLINE;
   return typeof event.type === 'string' && attentionTypes.has(event.type);
@@ -14,6 +19,8 @@ export interface EventLogRow {
   noise: boolean;
   key: string | undefined;
   attentionOnly: boolean;
+  ephemeral: boolean;
+  supersedeKey: string | undefined;
 }
 
 export interface EventLogPage {
@@ -49,10 +56,28 @@ export class EventLog {
     this.queryListeners=new Set();
     this._maxAttentionCursor=0;
   }
-  append(type: string, data: UnknownRecord = {}, { noise = false, foldKey, attentionOnly = false }: { noise?: boolean; foldKey?: string; attentionOnly?: boolean } = {}): DaemonEventRecord {
+  append(
+    type: string,
+    data: UnknownRecord = {},
+    {
+      noise = false,
+      foldKey,
+      attentionOnly = false,
+      ephemeral = false,
+      supersedeKey,
+      ttlMs,
+    }: { noise?: boolean; foldKey?: string; attentionOnly?: boolean; ephemeral?: boolean; supersedeKey?: string; ttlMs?: number } = {},
+  ): DaemonEventRecord {
     if (['query','death','job_finished'].includes(type)) foldKey=undefined;
     const at=this.clock();
     this.appended++;
+    if (supersedeKey !== undefined) {
+      for (let idx = this.rows.length - 1; idx >= 0; idx--) {
+        if (this.rows[idx].supersedeKey === supersedeKey) {
+          this.rows.splice(idx, 1);
+        }
+      }
+    }
     // Re-append a folded summary with a fresh cursor. A reader already past its old
     // position sees the update; important intervening messages stay in order.
     const i=foldKey === undefined ? -1 : this.rows.findIndex(r => r.key===foldKey && at-r.event.at<=this.foldMs);
@@ -63,23 +88,29 @@ export class EventLog {
     const label = typeof data.text === 'string' ? data.text : type;
     const event: DaemonEventRecord = { ...clonedData,type,at,seq,event_id:'e'+seq, ...(foldKey !== undefined && { count,
       summary:count===1 ? label : label+' (x'+count+')' }) };
+    if (typeof ttlMs === 'number' && Number.isFinite(ttlMs) && ttlMs > 0) {
+      event.expires_at = at + ttlMs;
+    }
     if (type==='job_finished') event.final_event_seq=seq;
     Object.freeze(event);
-    const newRow: EventLogRow = { event, noise, key: foldKey, attentionOnly };
+    const newRow: EventLogRow = { event, noise, key: foldKey, attentionOnly, ephemeral, supersedeKey };
     this.rows.push(newRow);
     let evictedSeq: number | null = null;
     let evictedOnly = false;
     let evictedAttention = false;
     if (this.rows.length>this.capacity) {
-      const n=this.rows.findIndex(r=>r.noise);
-      const [{event:lost,attentionOnly:only}]=this.rows.splice(Math.max(n,0),1);
-      evictedSeq = lost.seq;
-      evictedOnly = only;
-      if (!only) this.recordEviction(lost.seq);
-      this.dropped++;
-      if (isAttentionEvent(lost)) {
-        evictedAttention = true;
-        this.recordEviction(lost.seq,this.attentionEvictedRanges);
+      const expiredIdx = this.rows.findIndex((r) => r.ephemeral && isWorldMomentExpired(r.event, at));
+      const n = expiredIdx >= 0 ? expiredIdx : this.rows.findIndex(r=>r.noise || r.ephemeral);
+      const [{event:lost,attentionOnly:only,ephemeral:lostEphemeral}]=this.rows.splice(Math.max(n,0),1);
+      if (!lostEphemeral) {
+        evictedSeq = lost.seq;
+        evictedOnly = only;
+        if (!only) this.recordEviction(lost.seq);
+        this.dropped++;
+        if (isAttentionEvent(lost, at)) {
+          evictedAttention = true;
+          this.recordEviction(lost.seq,this.attentionEvictedRanges);
+        }
       }
     }
     for (const [wake, entry] of [...this.waiters.entries()]) {
@@ -151,7 +182,8 @@ export class EventLog {
     }
   }
   read(after = 0, limit = 50, { attentionFilter }: { attentionFilter?: (event: DaemonEventRecord) => boolean } = {}): EventLogPage {
-    const rows=this.rows.filter(r=>attentionFilter ? attentionFilter(r.event) : !r.attentionOnly);
+    const now = this.clock();
+    const rows=this.rows.filter(r => !isWorldMomentExpired(r.event, now) && (attentionFilter ? attentionFilter(r.event) : !r.attentionOnly));
     const earliestPendingSeq=attentionFilter
       ? this.rows.reduce<number | undefined>((min,r)=>{
           if (r.event.local_answer_pending!==true) return min;

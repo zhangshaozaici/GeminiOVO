@@ -643,18 +643,18 @@ test('protected mc.use rejection, mc.window slot move, mc.drop toPlayer, auto-dr
     const ackLink = await ackStack.attach();
     await ackLink.call('connect', { profile: 'local' });
     const beforeAck = await ackLink.call('get_events', { after: 0, wait_s: 0 });
-    const waitAck = ackLink.call('get_events', { after: beforeAck.next_cursor, wait_s: 2 });
+    const waitAck = ackLink.call('get_events', { after: beforeAck.next_cursor, wait_s: 2, wait_mode: 'attention' });
     ackStack.body.playerChat('Alex', '你在哪？');
     const ackPage = await waitAck;
     await new Promise((r) => setImmediate(r));
+    assert.equal(ackPage.events[0].type, 'query');
+    assert.equal(ackPage.events[0].local_answered, false);
+    assert.equal(ackStack.body.chatLines.length, 0);
+    await ackLink.call('say', { text: '我在主世界矿洞边上。', request_id: 'brain-reply-1', reply_to: ackPage.events[0].seq });
     await assert.rejects(ackLink.call('say', { text: '这就过来。', request_id: 'before-wire-floor' }), /LIMIT_EXCEEDED/);
     now += 600;
-    await ackLink.call('say', { text: '这就过来。', request_id: 'after-auto-ack' });
-    assert.equal(ackPage.events[0].type, 'query');
-    assert.equal(ackStack.body.chatLines.length, 2);
-    assert.match(ackStack.body.chatLines[0], /我在主世界/);
-    assert.doesNotMatch(ackStack.body.chatLines[0], /转告大脑|收到|还在正在|目前目前/);
-    assert.equal(ackStack.body.chatLines[1], '这就过来。');
+    await ackLink.call('say', { text: '这就过来。', request_id: 'after-wire-floor' });
+    assert.deepEqual(ackStack.body.chatLines, ['我在主世界矿洞边上。', '这就过来。']);
   });
 });
 
@@ -752,9 +752,15 @@ test('live TacticalFrame reaches child, ambient cue follows manual say, and atte
       body.setBlock(wall, 'air');
       reveal.resolve();
 
-      const page = await poll;
-      assert.deepEqual(page.events.map((event) => event.type), ['job_finished']);
-      const [terminal] = page.events;
+      const collected = [];
+      let page = await poll;
+      collected.push(...page.events);
+      for (let i = 0; i < 3 && (!collected.some((e) => e.type === 'job_finished') || !collected.some((e) => e.type === 'world_moment')); i++) {
+        page = await link.call('get_events', { after: page.next_cursor, wait_s: 1, wait_mode: 'attention' });
+        collected.push(...page.events);
+      }
+      const terminal = collected.find((event) => event.type === 'job_finished');
+      assert.ok(terminal, JSON.stringify(collected));
       assert.equal(terminal.job_id, job.job_id);
       assert.equal(terminal.state, 'ok');
       const { before, fuse, revs, epoch, dimension, frozen } = terminal.returned;
@@ -765,8 +771,10 @@ test('live TacticalFrame reaches child, ambient cue follows manual say, and atte
       assert.equal(epoch, core.epoch);
       assert.equal(dimension, 'overworld');
       assert.equal(frozen, true);
-      assert.equal(body.chatLines.length, 2);
-      assert.match(body.chatLines[1], /苦力怕/);
+      // Fusing creeper emits structured world_moment cue without sending any local template chat.
+      const moment = collected.find((event) => event.type === 'world_moment');
+      assert.ok(moment && moment.kind === 'sighting' && moment.subject === 'creeper', JSON.stringify(collected));
+      assert.deepEqual(body.chatLines, ['Continuing the survey.']);
     } finally { reveal.resolve(); }
   });
 });

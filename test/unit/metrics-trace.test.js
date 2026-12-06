@@ -403,14 +403,15 @@ test('MetricsTracker script/job denominators, bridge_timing dedup & bounds, comp
   w.recordBridgeTiming({ source: srcB, samples: [{ seq: 1, tool: 'say', flush_ms: 0.5, e2e_ms: 14 }] });
   w.recordCompanionChat({ kind: 'owner_query' }); w.recordCompanionChat({ kind: 'owner_query' });
   w.recordCompanionChat({ kind: 'tier1_factual', latencyMs: 12 }); w.recordCompanionChat({ kind: 'ambient' });
+  w.recordCompanionChat({ kind: 'world_moment' });
   w.recordCompanionChat({ kind: 'playbook_narration' }); w.recordCompanionChat({ kind: 'reply_sent', latencyMs: 48 });
   const ws = w.snapshot();
   assert.deepEqual([ws.smoothness.bridge_timing.flush_ms.calls, ws.smoothness.bridge_timing.flush_ms.errors, ws.smoothness.bridge_timing.e2e_ms.max_ms], [4, 1, 45001]);
   assert.ok(ws.smoothness.bridge_timing.flush_ms.max_ms < 2);
-  assert.deepEqual([ws.smoothness.companion_chat.owner_queries, ws.smoothness.companion_chat.tier1_factual, ws.smoothness.companion_chat.ambient_lines, ws.smoothness.companion_chat.playbook_narrations, ws.smoothness.companion_chat.reply_latency_ms.avg_ms, ws.smoothness.companion_chat.reply_latency_ms.p95_ms], [2, 1, 1, 1, 30, 48]);
+  assert.deepEqual([ws.smoothness.companion_chat.owner_queries, ws.smoothness.companion_chat.tier1_factual, ws.smoothness.companion_chat.ambient_lines, ws.smoothness.companion_chat.world_moments, ws.smoothness.companion_chat.playbook_narrations, ws.smoothness.companion_chat.reply_latency_ms.avg_ms, ws.smoothness.companion_chat.reply_latency_ms.p95_ms], [2, 1, 1, 1, 1, 30, 48]);
   const wMd = renderMetricsReport(ws);
   assert.match(wMd, /- Bridge flush: calls=4, errors=1, avg=.* \| e2e: calls=4,/);
-  assert.match(wMd, /- Companion chat: queries=2, tier1=1, ambient=1, narrations=1, reply_latency\(calls=2, avg=30ms, p95=48ms\)/);
+  assert.match(wMd, /- Companion chat: queries=2, tier1=1, ambient=1, moments=1, narrations=1, reply_latency\(calls=2, avg=30ms, p95=48ms\)/);
   for (let i = 0; i < 270; i++) w.recordBridgeTiming(`src-${i}`, [{ seq: 1, flush_ms: 0.1, e2e_ms: 1 }]);
   assert.equal(w.lastBridgeTimingSeqBySource.size, 256);
 

@@ -365,6 +365,11 @@ export interface DaemonEventRecord {
   local_answered?: boolean;
   local_answer_pending?: boolean;
   local_ack_text?: string;
+  attention?: boolean;
+  kind?: string;
+  subject?: string;
+  significance?: number;
+  expires_at?: number;
   [key: string]: unknown;
 }
 
