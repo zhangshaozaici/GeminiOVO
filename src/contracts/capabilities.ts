@@ -84,11 +84,23 @@ export interface CapabilityParamSpec {
   description: string;
 }
 
+export type CapabilityDomain = 'sense' | 'move' | 'act' | 'items';
+export type CapabilityDedupKey = 'none' | 'move' | 'entity_or_pos' | 'pos' | 'window' | 'item' | 'id';
+export type CapabilitySideEffects = 'none' | 'chat' | 'posture' | 'movement' | 'inventory' | 'world' | 'combat';
+
+export const CAPABILITY_DOMAINS: readonly CapabilityDomain[] = Object.freeze(['sense', 'move', 'act', 'items'] as const);
+
 export interface CapabilityDefinition {
   id: string;
   namespace: string;
   method: string;
   kind: 'read' | 'write';
+  domain: CapabilityDomain;
+  dedupKey: CapabilityDedupKey;
+  recoverable: boolean;
+  acquiresWriteLease: boolean;
+  sideEffects: CapabilitySideEffects;
+  rateLimited?: 'say';
   signature: string;
   summary: string;
   params: CapabilityParamSpec[];
@@ -96,26 +108,37 @@ export interface CapabilityDefinition {
   validate: (opts?: unknown) => Record<string, unknown>;
 }
 
-function defCap({ name, kind, signature, summary, params, returns, validate }: {
+function defCap({ name, kind, domain, dedupKey, recoverable, sideEffects, rateLimited, signature, summary, params, returns, validate }: {
   name: string;
   kind: 'read' | 'write';
+  domain: CapabilityDomain;
+  dedupKey: CapabilityDedupKey;
+  recoverable: boolean;
+  sideEffects: CapabilitySideEffects;
+  rateLimited?: 'say';
   signature: string;
   summary: string;
   params: CapabilityParamSpec[];
   returns: string;
   validate: (opts?: unknown) => Record<string, unknown>;
 }): CapabilityDefinition {
-  return {
+  return Object.freeze({
     id: `mc.${name}`,
     namespace: name,
     method: name,
     kind,
+    domain,
+    dedupKey,
+    recoverable,
+    acquiresWriteLease: kind === 'write',
+    sideEffects,
+    ...(rateLimited !== undefined && { rateLimited }),
     signature,
     summary,
     params,
     returns,
     validate,
-  };
+  });
 }
 
 const DESTINATIONS = ['hand', 'off-hand', 'head', 'torso', 'legs', 'feet'];
@@ -129,6 +152,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'observe',
     kind: 'read',
+    domain: 'sense',
+    dedupKey: 'none',
+    recoverable: true,
+    sideEffects: 'none',
     signature: 'mc.observe(opts?: { what?: "state"|"blocks"|"scan"|"window"|"box"|"containers"; positions?: Pos[]; radius?: number; origin?: Point; min?: Pos; max?: Pos; includeProps?: boolean }): Promise<ObserveResult>',
     summary: 'Inspect own state, blocks, scan or containers. Window playerSlots use canonical slot numbers and expose windowSlot for clicks in the current window.',
     params: [
@@ -193,6 +220,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'find',
     kind: 'read',
+    domain: 'sense',
+    dedupKey: 'none',
+    recoverable: true,
+    sideEffects: 'none',
     signature: 'mc.find(opts: { kind: "blocks"|"entities"|"drops"|"recipes"; name?: string; names?: string[]; radius?: number; limit?: number; exposedOnly?: boolean|"open_face"; useTable?: boolean; yMin?: number; yMax?: number; origin?: Point; props?: Record<string, string|number|boolean>; cluster?: boolean; category?: "hostile"|"passive"|"player"; username?: string }): Promise<FindResult>',
     summary: 'Search loaded chunks for blocks (single, multi-name, #tags, property filter, or clustered veins), nearby entities, ground drops, or craftable recipes without moving.',
     params: [
@@ -278,6 +309,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'wait',
     kind: 'read',
+    domain: 'sense',
+    dedupKey: 'none',
+    recoverable: true,
+    sideEffects: 'none',
     signature: 'mc.wait(opts?: { durationMs?: number; until?: "block"|"inventory"|"window"|"drop" }): Promise<WaitResult>',
     summary: 'Wait without sending game packets for a bounded duration or until the next server event.',
     params: [
@@ -297,6 +332,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'look',
     kind: 'write',
+    domain: 'move',
+    dedupKey: 'id',
+    recoverable: true,
+    sideEffects: 'posture',
     signature: 'mc.look(opts: { to?: Point; yaw?: number; pitch?: number; entityId?: number; instant?: boolean }): Promise<LookResult>',
     summary: 'Turn head/camera toward coordinates, angles, or a loaded entity without walking (instant work-aim by default).',
     params: [
@@ -331,6 +370,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'control',
     kind: 'write',
+    domain: 'move',
+    dedupKey: 'id',
+    recoverable: true,
+    sideEffects: 'posture',
     signature: 'mc.control(opts: { action: "forward"|"back"|"left"|"right"|"jump"|"sneak"|"sprint"|"dismount"|"wake"; active?: boolean; durationMs?: number }): Promise<ControlResult>',
     summary: 'Hold a movement/posture control, dismount a vehicle, or wake from bed.',
     params: [
@@ -353,6 +396,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'move',
     kind: 'write',
+    domain: 'move',
+    dedupKey: 'move',
+    recoverable: true,
+    sideEffects: 'movement',
     signature: `mc.move(opts: { to?: Point; near?: Pos; entityId?: number; awayFrom?: Point; work?: { op: "dig"|"use"|"place"; targets: Point[]; reach?: number }; surface?: ${JOURNEY_GOAL_TYPES.surface}; level?: ${JOURNEY_GOAL_TYPES.level}; overland?: ${JOURNEY_GOAL_TYPES.overland}; distance?: number; range?: number; route?: "safe"|"wilderness"; maxBreak?: number; maxPlace?: number; allowParkour?: boolean; allowLongParkour?: boolean; allowBridge?: boolean; allowPillar?: boolean; leash?: { pos: Point; radius: number }; timeoutMs?: number }): Promise<MoveResult>`,
     summary: 'Navigate to a point, reach band, work face or journey goal, or retreat. Safe allows natural clearance and a shore foothold; wilderness adds budgeted digs, bridges and pillars.',
     params: [
@@ -440,6 +487,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'equip',
     kind: 'write',
+    domain: 'items',
+    dedupKey: 'item',
+    recoverable: true,
+    sideEffects: 'inventory',
     signature: 'mc.equip(opts: { item?: string; slot?: number; itemRef?: ItemRef; destination?: "hand"|"off-hand"|"head"|"torso"|"legs"|"feet" }): Promise<EquipResult>',
     summary: 'Select a hotbar slot or move an item (or exact itemRef) into hand, off-hand, or armor slot with server confirmation.',
     params: [
@@ -473,6 +524,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'use',
     kind: 'write',
+    domain: 'act',
+    dedupKey: 'entity_or_pos',
+    recoverable: false,
+    sideEffects: 'world',
     signature: 'mc.use(opts: { via: "held"|"block"|"entity"; hand?: "main"|"off"; held?: string; itemRef?: ItemRef; prep?: PrepStep[]; posture?: "stand"|"sneak"; gesture?: "tap"|"hold"|"release"|"cancel"|"fire"; holdMs?: number; aim?: object; want?: object; autoApproach?: boolean; timeoutMs?: number }): Promise<UseResult>',
     summary: 'Unified right-click / item-use across held items, blocks, and entities, with optional itemRef check and atomic prep.',
     params: [
@@ -563,6 +618,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'dig',
     kind: 'write',
+    domain: 'act',
+    dedupKey: 'pos',
+    recoverable: false,
+    sideEffects: 'world',
     signature: 'mc.dig(opts: { pos: Pos; expectedBlock?: string; requireDrops?: boolean; collect?: boolean; autoApproach?: boolean; timeoutMs?: number }): Promise<DigResult>',
     summary: 'Break one authorized block within reach using the best server-backed tool and await server confirmation (opt-in drop pickup).',
     params: [
@@ -597,6 +656,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'attack',
     kind: 'write',
+    domain: 'act',
+    dedupKey: 'entity_or_pos',
+    recoverable: true,
+    sideEffects: 'combat',
     signature: 'mc.attack(opts?: { entityId?: number; target?: string; radius?: number; maxHits?: number; timeoutMs?: number; mode?: "melee"|"ranged"|"auto"; itemRef?: ItemRef; prep?: PrepStep[] }): Promise<AttackResult>',
     summary: 'Approach/aim and attack a legal non-player entity via melee/ranged/auto with optional itemRef weapon and atomic prep.',
     params: [
@@ -641,6 +704,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'drop',
     kind: 'write',
+    domain: 'items',
+    dedupKey: 'item',
+    recoverable: false,
+    sideEffects: 'inventory',
     signature: 'mc.drop(opts: { slot?: number; item?: string; count?: number; toPlayer?: string; toEntityId?: number; auto?: boolean; stepAway?: boolean; allowKeepItem?: boolean; keepItems?: string[]; avoidHeading?: { x: number; z: number } }): Promise<DropResult>',
     summary: 'Drop items by slot/item (or auto=true drops a full non-keep junk stack to free a slot, optionally stepping away).',
     params: [
@@ -728,6 +795,10 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'window',
     kind: 'write',
+    domain: 'items',
+    dedupKey: 'window',
+    recoverable: false,
+    sideEffects: 'inventory',
     signature: 'mc.window(opts: { action: "click"|"quickMove"|"move"|"craft"|"close"|"inspect_slots"|"slot_options"|"place_recipe"; slot?: number; from?: number; to?: number; count?: number; button?: "left"|"right"; item?: string; itemRef?: ItemRef; useTable?: boolean; recipe?: (string|null)[]; windowId?: number; generation?: number }): Promise<WindowResult>',
     summary: 'Cursor-safe slot ops, transfers, crafting/manual place_recipe, slot inspection, or closing on active window.',
     params: [
@@ -820,6 +891,11 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
   defCap({
     name: 'say',
     kind: 'read',
+    domain: 'sense',
+    dedupKey: 'none',
+    recoverable: true,
+    sideEffects: 'chat',
+    rateLimited: 'say',
     signature: 'mc.say(opts: { text: string }): Promise<SayResult>',
     summary: 'Send a single-line plain chat message during a running script without acquiring the physical write lease (rate-limited, max 5/script, "/" disallowed).',
     params: [
@@ -840,6 +916,7 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
 ]);
 
 export const WRITE_CAPABILITY_IDS = Object.freeze(SCRIPT_CAPABILITIES.filter(c => c.kind === 'write').map(c => c.id));
+export const READ_CAPABILITY_IDS = Object.freeze(SCRIPT_CAPABILITIES.filter(c => c.kind === 'read').map(c => c.id));
 
 export const CAPABILITY_MAP = Object.freeze(
   Object.fromEntries(SCRIPT_CAPABILITIES.map((cap) => [cap.id, cap]))

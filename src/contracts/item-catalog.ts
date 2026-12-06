@@ -24,18 +24,16 @@ function freezeSet<T = string>(values: Iterable<T>): ReadonlySet<T> {
 
 const w = (s: string): string[] => s.trim().split(/\s+/);
 const pairs = (s: string): string[][] => w(s).map((p) => p.split(':'));
-const kv = (s: string): Record<string, string> => Object.fromEntries(pairs(s));
 const hasOwn = Object.hasOwn;
 
-const DYE_COLORS = w('white orange magenta light_blue yellow lime pink gray light_gray cyan purple blue brown green red black');
-const WOOD_LOGS = w('oak_log spruce_log birch_log jungle_log acacia_log dark_oak_log mangrove_log cherry_log crimson_stem warped_stem bamboo_block');
-const ORE_SPECS: Array<[string, string, string, string, boolean, number]> = pairs('iron:raw_iron:1:2 gold:raw_gold:1:3 copper:raw_copper:1:2 coal:coal:0:1 diamond:diamond:0:3 emerald:emerald:0:3 lapis:lapis_lazuli:1:2 redstone:redstone:0:3')
+const BED_COLORS = w('white orange magenta light_blue yellow lime pink gray light_gray cyan purple blue brown green red black');
+const ORE_TIER_SPECS: Array<[string, string, string, string, boolean, number]> = pairs('iron:raw_iron:1:2 gold:raw_gold:1:3 copper:raw_copper:1:2 coal:coal:0:1 diamond:diamond:0:3 emerald:emerald:0:3 lapis:lapis_lazuli:1:2 redstone:redstone:0:3')
   .map(([f, d, r, t]) => [f, d, `${f}_ore`, `deepslate_${f}_ore`, r === '1', Number(t)]);
 
 /**
  * All 16 vanilla Minecraft 1.20.1 bed block registry names.
  */
-export const ALL_BED_BLOCKS: readonly string[] = Object.freeze(DYE_COLORS.map((c) => `${c}_bed`));
+export const ALL_BED_BLOCKS: readonly string[] = Object.freeze(BED_COLORS.map((c) => `${c}_bed`));
 
 /**
  * Harvest tiers matching MC 1.20.1 pickaxe harvestability.
@@ -53,7 +51,7 @@ export const TIER_TO_PICKAXE: Readonly<Record<number, string>> = Object.freeze({
  * Minimum pickaxe tier required to harvest block drops in MC 1.20.1.
  */
 export const BLOCK_REQUIRED_TIER: Readonly<Record<string, number>> = Object.freeze(Object.fromEntries([
-  ...ORE_SPECS.flatMap(([, , o, de, , t]) => [[o, t], [de, t]]),
+  ...ORE_TIER_SPECS.flatMap(([, , o, de, , t]) => [[o, t], [de, t]]),
   ...([
     [1, w('stone cobblestone mossy_cobblestone deepslate cobbled_deepslate nether_quartz_ore nether_gold_ore netherrack basalt polished_basalt smooth_basalt blackstone polished_blackstone gilded_blackstone end_stone sandstone red_sandstone stone_bricks deepslate_bricks deepslate_tiles andesite diorite granite tuff calcite dripstone_block coal_block quartz_block redstone_block furnace blast_furnace smoker stonecutter anvil chipped_anvil damaged_anvil enchanting_table ender_chest')],
     [2, w('iron_block raw_iron_block copper_block raw_copper_block cut_copper exposed_copper weathered_copper oxidized_copper waxed_copper_block lightning_rod lapis_block')],
@@ -199,7 +197,7 @@ export function isSafeFood(name: unknown): boolean {
  * Exact item sets per mineral resource category (never includes tools/armor/gear).
  */
 export const MINERAL_CATEGORY_ITEMS: Readonly<Record<string, readonly string[]>> = deepFreezeObj(
-  Object.fromEntries(ORE_SPECS.map(([f, d, o, de, r]) => [
+  Object.fromEntries(ORE_TIER_SPECS.map(([f, d, o, de, r]) => [
     f,
     f === 'gold' ? [d, 'gold_ingot', 'gold_nugget', o, de, 'nether_gold_ore', 'gold_block', 'raw_gold_block']
       : r && f !== 'lapis' ? [d, `${f}_ingot`, ...(f === 'iron' ? ['iron_nugget'] : []), o, de, `${f}_block`, `raw_${f}_block`]

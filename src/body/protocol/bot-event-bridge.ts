@@ -1,14 +1,18 @@
 import mineflayer from 'mineflayer';
-import { ENTITY_METADATA_1201, ERROR_CODES as E } from '../../contracts/index.js';
+import { ENTITY_METADATA_1201, ERROR_CODES as E, readEntityMetadata1201 } from '../../contracts/index.js';
 import { createSequenceCounter } from './input-763.js';
 import { installDig763 } from './dig-763.js';
+import {
+  clientChannel,
+  getProtocolAdapter,
+  type UnpackedMultiBlockRecord,
+} from './protocol-adapter.js';
 import { TacticalContext } from '../world/tactical-context.js';
 import { ANCHOR_KINDS } from '../autonomy-stack.js';
-import { readDimensionTypes } from '../reflex/mineflayer-fall-water.js';
 import { resetCombatEpisodeEvidence } from '../combat/evidence.js';
 import { ProjectileShotTracker, RANGED_DAMAGE_TYPES } from '../combat/projectile-763.js';
 import { getRegistryTables, sectionCoord } from '../world-query/index.js';
-import { handSlot, mapPlayerSetSlot, patchSmithingWindow1201, safeDroppedItem, type SlotPacketLike } from '../inventory/player-slots.js';
+import { handSlot, mapPlayerSetSlot, safeDroppedItem, type SlotPacketLike } from '../inventory/player-slots.js';
 import { itemVariantKey } from '../inventory/capacity.js';
 import type { ContainerMemoryRecord } from '../inventory/container-memory.js';
 import type {
@@ -45,7 +49,6 @@ import {
   NEAR_CHUNK_MUTATION_RADIUS,
   NEAR_WORLD_MUTATION_RADIUS,
   computeAttributeValue,
-  damageKinds,
   deathHint,
   dimensionName,
   error,
@@ -267,13 +270,7 @@ interface DropRecord {
   [key: string]: unknown;
 }
 
-interface ParsedMultiBlockRecord {
-  lx: number;
-  ly: number;
-  lz: number;
-  pos: { x: number; y: number; z: number };
-  stateId: number;
-}
+type ParsedMultiBlockRecord = UnpackedMultiBlockRecord;
 
 interface CapturedCellBeforePatch {
   existing: ContainerMemoryRecord | null;
@@ -696,6 +693,8 @@ export class BotEventBridge {
   }
 
   bind(s: DriverSession, bot: MineflayerBotLike): void {
+    const proto = getProtocolAdapter(bot.version);
+    const channel = clientChannel(bot);
     const on = (
       emitter: EventSourceLike | null | undefined,
       type: string,
@@ -709,6 +708,21 @@ export class BotEventBridge {
       else emitter.on(type, handler);
       s.removers.push(() => emitter.off?.(type, handler));
     };
+    on(bot, 'protocol_drift', (rawDrift: unknown) => {
+      const drift = asRecord(rawDrift) ?? { message: String(rawDrift ?? 'protocol_drift') };
+      const reason = typeof drift.target === 'string'
+        ? drift.target
+        : (typeof drift.reason === 'string' ? drift.reason : 'protocol_drift');
+      this.driver.emit('trace', {
+        epoch: this.driver.epoch,
+        cat: 'protocol',
+        event: 'protocol_drift',
+        level: 'warn',
+        ok: false,
+        reason,
+        detail: drift,
+      });
+    });
     const disposeDismount = installDismountFix(bot);
     if (typeof disposeDismount === 'function') s.removers.push(disposeDismount);
     s.removers.push(() => {
@@ -748,8 +762,8 @@ export class BotEventBridge {
       bot.setControlState = trackedSetControlState;
       s.removers.push(() => { if (bot.setControlState === trackedSetControlState) bot.setControlState = rawSetControlState; });
     }
-    if (typeof bot._client?.write === 'function') {
-      const client = bot._client;
+    if (typeof channel?.write === 'function') {
+      const client = channel;
       const rawWrite = (client.write as (type: string, data?: UnknownRecord, ...rest: unknown[]) => unknown).bind(client);
       const gatedWrite = (type: string, data?: UnknownRecord, ...rest: unknown[]): unknown => {
         const fw = asFallWater(s.fallWater);
@@ -839,11 +853,11 @@ export class BotEventBridge {
       this.driver.emit('auth', { epoch: this.driver.epoch, state: 'authenticated' });
       this.driver.armSpawn(s);
     };
-    on(bot._client, 'session', completeAuth);
-    on(bot._client, 'connect', completeAuth);
+    on(channel, 'session', completeAuth);
+    on(channel, 'connect', completeAuth);
     on(bot, 'connect', completeAuth);
     on(bot, 'login', completeAuth);
-    on(bot._client, 'error', (err: unknown) => {
+    on(channel, 'error', (err: unknown) => {
       const raw = err instanceof Error ? err.message : String(err ?? 'client error');
       const errCd = errorCode(err);
       const code = errCd && errCd.length ? `${errCd}: ` : '';
@@ -886,17 +900,17 @@ export class BotEventBridge {
       const raw = worldState?.worldName ?? packet?.worldName ?? null;
       return typeof raw === 'string' && raw.length ? raw.replace(/^minecraft:/, '') : null;
     };
-    on(bot._client, 'login', (rawPacket: unknown) => {
+    on(channel, 'login', (rawPacket: unknown) => {
       const packet = asRecord(rawPacket);
       asFallWater(s.fallWater)?.reset?.('login');
       resetAir(s);
-      s.dimensionTypes = readDimensionTypes(packet?.dimensionCodec);
+      s.dimensionTypes = proto.decodeDimensionTypes(packet?.dimensionCodec);
       joinedDimension(packet);
-      if (packet?.dimensionCodec) s.damageKinds = damageKinds(packet.dimensionCodec);
+      if (packet?.dimensionCodec) s.damageKinds = proto.decodeDamageTypes(packet.dimensionCodec);
       const levelId = readWorldName(packet);
       if (levelId) s.levelId = levelId;
     }, true);
-    on(bot._client, 'respawn', (rawPacket: unknown) => {
+    on(channel, 'respawn', (rawPacket: unknown) => {
       const packet = asRecord(rawPacket);
       s.quickBarSynced = false;
       asFallWater(s.fallWater)?.reset?.('respawn');
@@ -930,12 +944,12 @@ export class BotEventBridge {
       const uw = meta?.ultrawarm;
       s.ultrawarm = typeof uw === 'boolean' ? uw : (asRecord(uw) as { ultrawarm?: boolean } | null);
     });
-    on(bot._client, 'player_info', (p: unknown) => asFallWater(s.fallWater)?.ping?.(p, Date.now()));
+    on(channel, 'player_info', (p: unknown) => asFallWater(s.fallWater)?.ping?.(p, Date.now()));
     on(bot, 'entityHurt', (victim: unknown, source: unknown) => {
       if (victim === bot.entity) this.reflexObserver.markRelated(source as EntityLike);
       else if (source === bot.entity) this.reflexObserver.markRelated(victim as EntityLike);
     });
-    on(bot._client, 'damage_event', (rawP: unknown) => {
+    on(channel, 'damage_event', (rawP: unknown) => {
       const p = asRecord(rawP);
       if (!p) return;
       const entityId = typeof p.entityId === 'number' ? p.entityId : null;
@@ -981,12 +995,12 @@ export class BotEventBridge {
       }
       if (entityId === own) sendReflex();
     });
-    on(bot._client, 'entity_status', (rawP: unknown) => {
+    on(channel, 'entity_status', (rawP: unknown) => {
       const p = asRecord(rawP);
       if (!p) return;
       const entityId = typeof p.entityId === 'number' ? p.entityId : null;
-      if (p.entityStatus === 3 && entityId != null) s.combat?.closed.add(entityId);
-      if (p.entityStatus === 30 && entityId === bot.entity?.id) {
+      if (p.entityStatus === proto.entityStatus.DEATH && entityId != null) s.combat?.closed.add(entityId);
+      if (p.entityStatus === proto.entityStatus.SHIELD_DISABLE && entityId === bot.entity?.id) {
         const now = Date.now(), until = now + 5000;
         s.shieldDisabledUntil = Math.max(s.shieldDisabledUntil ?? 0, until);
         setBoundedCooldown(s.itemCooldowns, 'shield', Math.max(s.itemCooldowns.get('shield') ?? 0, until), now);
@@ -998,7 +1012,7 @@ export class BotEventBridge {
         entityUuid: entityId != null ? bot.entities?.[entityId]?.uuid : undefined, status: p.entityStatus,
       });
     });
-    on(bot._client, 'set_cooldown', (rawP: unknown) => {
+    on(channel, 'set_cooldown', (rawP: unknown) => {
       const p = asRecord(rawP);
       const rawId = p?.itemID ?? p?.itemId;
       const itemEntry = typeof rawId === 'number' ? bot.registry?.items?.[rawId] : undefined;
@@ -1025,7 +1039,7 @@ export class BotEventBridge {
         ? (regRec.supportFeature as (name: string) => unknown)
         : null;
       const metaIx = supportFeature ? supportFeature.call(bot.registry, 'metadataIxOfItem') : null;
-      if (e.metadata && typeof metaIx === 'number' && !e.metadata[metaIx]) return null;
+      if (e.metadata && typeof metaIx === 'number' && !readEntityMetadata1201(e, metaIx)) return null;
       const getDroppedItem = typeof e.getDroppedItem === 'function'
         ? (e.getDroppedItem as () => { name?: string; count?: number; [key: string]: unknown } | null | undefined)
         : null;
@@ -1056,7 +1070,7 @@ export class BotEventBridge {
         event('drop', { type: 'move', drop, inventorySeq: this.driver.ledger.seq });
       }
     };
-    on(bot._client, 'entity_metadata', (rawP: unknown) => {
+    on(channel, 'entity_metadata', (rawP: unknown) => {
       const p = asRecord(rawP);
       if (!p || !Array.isArray(p.metadata)) return;
       const entityId = typeof p.entityId === 'number' ? p.entityId : null;
@@ -1112,8 +1126,8 @@ export class BotEventBridge {
         }
       }
     };
-    on(bot._client, 'entity_update_attributes', onAttributes);
-    on(bot._client, 'update_attributes', onAttributes);
+    on(channel, 'entity_update_attributes', onAttributes);
+    on(channel, 'update_attributes', onAttributes);
     const removed = (id: number, uuid: string | null | undefined) => {
       s.attackers.delete(id); s.relatedEntityIds.delete(id);
       if (s.entitySpawnKeys.delete(id)) s.entitySpawnSeq++;
@@ -1133,7 +1147,7 @@ export class BotEventBridge {
       const e = asRecord(rawE) as EntityLike | null;
       if (e && typeof e.id === 'number') removed(e.id, e.uuid);
     });
-    on(bot._client, 'entity_destroy', (rawP: unknown) => {
+    on(channel, 'entity_destroy', (rawP: unknown) => {
       const p = asRecord(rawP);
       if (!Array.isArray(p?.entityIds)) return;
       for (const id of p.entityIds) {
@@ -1158,7 +1172,7 @@ export class BotEventBridge {
     });
     on(bot, 'entityUpdate', syncDropEntity);
     on(bot, 'entityMoved', syncDropEntity);
-    on(bot._client, 'collect', (rawP: unknown) => {
+    on(channel, 'collect', (rawP: unknown) => {
       const p = asRecord(rawP);
       if (!p) return;
       const collectedEntityId = typeof p.collectedEntityId === 'number' ? p.collectedEntityId : null;
@@ -1226,8 +1240,8 @@ export class BotEventBridge {
       }
       this.driver.worldQuery.clear();
       this.resetSessionState(s, 'respawn', { dimension: dimension ?? null });
-      const clientListenerCount = typeof bot._client?.listenerCount === 'function'
-        ? (bot._client.listenerCount as (ev: string) => number)('position')
+      const clientListenerCount = typeof channel?.listenerCount === 'function'
+        ? channel.listenerCount('position')
         : 0;
       if (this.driver.createBotImpl === mineflayer.createBot || clientListenerCount > 0) {
         s.waitingPhysicsAfterRespawn = true;
@@ -1304,7 +1318,7 @@ export class BotEventBridge {
       }
       sendReflex();
     });
-    on(bot._client, 'update_time', (rawPacket: unknown) => {
+    on(channel, 'update_time', (rawPacket: unknown) => {
       const packet = asRecord(rawPacket);
       const age = toWorldAge(packet?.age);
       if (age == null) return;
@@ -1431,7 +1445,7 @@ export class BotEventBridge {
       this.reflexObserver.tickSmoothGaze(s, bot, now);
       this.reflexObserver.observeReflex(s, bot, now, event);
     });
-    on(bot._client, 'block_change', (rawP: unknown) => {
+    on(channel, 'block_change', (rawP: unknown) => {
       const p = asRecord(rawP);
       this.driver.telemetryData.blockPackets++;
       const loc = asRecord(p?.location) as Vec3Like | null;
@@ -1442,21 +1456,8 @@ export class BotEventBridge {
       if (k && !alreadyPatched) noteSyncPatch(k, typeId, 'packet');
       if (loc && typeId !== undefined) block(loc, typeId, { skipPatch: alreadyPatched });
     });
-    const parseMultiBlockRecords = (c: Vec3Like | null, records: unknown): ParsedMultiBlockRecord[] => {
-      const parsed: ParsedMultiBlockRecord[] = [];
-      if (c && Array.isArray(records)) {
-        for (const record of records) {
-          const r = BigInt(record as number | bigint | string);
-          const lx = Number((r >> 8n) & 15n), lz = Number((r >> 4n) & 15n), ly = Number(r & 15n);
-          parsed.push({
-            lx, ly, lz,
-            pos: { x: c.x * 16 + lx, y: c.y * 16 + ly, z: c.z * 16 + lz },
-            stateId: Number(r >> 12n),
-          });
-        }
-      }
-      return parsed;
-    };
+    const parseMultiBlockRecords = (c: Vec3Like | null, records: unknown): ParsedMultiBlockRecord[] =>
+      proto.unpackMultiBlockRecords(c, records);
     const patchMultiBlockPacket = (c: Vec3Like | null, parsed: ParsedMultiBlockRecord[]) => {
       if (!c) return;
       const unpatched = parsed.filter((r) => {
@@ -1479,7 +1480,7 @@ export class BotEventBridge {
     };
     const prePatchedMultiBlocks = new WeakMap<object, ParsedMultiBlockRecord[]>();
     const preMultiContainerSnapshots = new WeakMap<object, Array<{ r: ParsedMultiBlockRecord; before: CapturedCellBeforePatch }>>();
-    on(bot._client, 'multi_block_change', (rawPkt: unknown) => {
+    on(channel, 'multi_block_change', (rawPkt: unknown) => {
       const pkt = asRecord(rawPkt);
       const c = asRecord(pkt?.chunkCoordinates) as Vec3Like | null;
       const parsed = parseMultiBlockRecords(c, pkt?.records);
@@ -1490,7 +1491,7 @@ export class BotEventBridge {
       patchMultiBlockPacket(c, parsed);
       if (pkt) prePatchedMultiBlocks.set(pkt, parsed);
     }, { prepend: true });
-    on(bot._client, 'multi_block_change', (rawPkt: unknown) => {
+    on(channel, 'multi_block_change', (rawPkt: unknown) => {
       const pkt = asRecord(rawPkt);
       this.driver.telemetryData.blockPackets++;
       const c = asRecord(pkt?.chunkCoordinates) as Vec3Like | null;
@@ -1527,7 +1528,7 @@ export class BotEventBridge {
       }
       invalidateTactical({ x: cx * 16, z: cz * 16 }, true);
     };
-    on(bot._client, 'unload_chunk', (rawP: unknown) => {
+    on(channel, 'unload_chunk', (rawP: unknown) => {
       const p = asRecord(rawP);
       if (p && typeof p.chunkX === 'number' && Number.isFinite(p.chunkX) && typeof p.chunkZ === 'number' && Number.isFinite(p.chunkZ)) {
         s.chunkEventSeq = (s.chunkEventSeq ?? 0) + 1;
@@ -1569,7 +1570,7 @@ export class BotEventBridge {
     on(bot, 'blockUpdate', onBlockUpdate);
     on(bot, 'chunkColumnLoad', (corner: unknown) => onColEvent(corner, false));
     on(bot, 'chunkColumnUnload', (corner: unknown) => onColEvent(corner, true));
-    for (const type of ['open_window', 'open_horse_window']) on(bot._client, type, (rawP: unknown) => {
+    for (const type of ['open_window', 'open_horse_window']) on(channel, type, (rawP: unknown) => {
       const p = asRecord(rawP);
       const windowId = typeof p?.windowId === 'number' ? p.windowId : null;
       this.reflexObserver.cancelSmoothGaze(s);
@@ -1585,13 +1586,13 @@ export class BotEventBridge {
         }
       }
     }, true);
-    on(bot._client, 'open_window', (rawP: unknown) => {
+    on(channel, 'open_window', (rawP: unknown) => {
       const p = asRecord(rawP);
       if (bot.currentWindow && bot.currentWindow.id === p?.windowId) {
-        patchSmithingWindow1201(bot.currentWindow);
+        proto.patchSmithingWindow(bot.currentWindow);
       }
     });
-    on(bot._client, 'craft_progress_bar', (rawP: unknown) => {
+    on(channel, 'craft_progress_bar', (rawP: unknown) => {
       const p = asRecord(rawP);
       if (typeof p?.windowId === 'number' && typeof p.property === 'number' && typeof p.value === 'number' &&
           this.driver.ledger.setWindowProperty(p.windowId, p.property, p.value)) {
@@ -1601,7 +1602,7 @@ export class BotEventBridge {
     });
     on(bot, 'windowOpen', (rawWin: unknown) => {
       const win = asRecord(rawWin) as WindowLike | null;
-      patchSmithingWindow1201(win);
+      proto.patchSmithingWindow(win);
       if (win && win === bot.currentWindow) this.driver.ledger.bindWindow(win);
       if (!win || s.expectingWindowOpen) return;
       const now = Date.now();
@@ -1623,7 +1624,7 @@ export class BotEventBridge {
       }
     });
     on(bot, 'windowClose', (rawWin: unknown) => this.driver.ledger.close(asRecord(rawWin) as WindowLike | null));
-    on(bot._client, 'held_item_slot', (rawPacket: unknown) => {
+    on(channel, 'held_item_slot', (rawPacket: unknown) => {
       const packet = asRecord(rawPacket);
       const slot = packet?.slot ?? packet?.slotId;
       if (typeof slot === 'number' && Number.isInteger(slot) && slot >= 0 && slot <= 8) {
@@ -1632,7 +1633,7 @@ export class BotEventBridge {
       }
       s.quickBarSynced = true;
     });
-    for (const [type, bulk] of [['set_slot', false], ['window_items', true]] as const) on(bot._client, type, (rawPacket: unknown) => {
+    for (const [type, bulk] of [['set_slot', false], ['window_items', true]] as const) on(channel, type, (rawPacket: unknown) => {
       const packet = (asRecord(rawPacket) ?? {}) as SlotPacketLike;
       this.driver.telemetryData.inventoryPackets++;
       const { inventory, armor, crafting } = this.driver.ledger.apply(bot, packet, bulk);

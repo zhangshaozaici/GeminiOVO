@@ -28,6 +28,11 @@ import {
   type Vec3Like,
   type WindowLike,
 } from '../protocol/types.js';
+import {
+  ENTITY_ACTION_1201,
+  canWriteClientPacket,
+  writeClientPacket,
+} from '../protocol/protocol-adapter.js';
 
 const CONTROL_KEYS = new Set(['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint']);
 
@@ -386,8 +391,8 @@ export async function executeControl(
       let wakePromise: unknown = undefined;
       if (typeof bot.wake === 'function') {
         wakePromise = bot.wake();
-      } else if (typeof bot._client?.write === 'function' && bot.entity?.id != null) {
-        bot._client.write('entity_action', { entityId: bot.entity.id, actionId: 2, jumpBoost: 0 });
+      } else if (canWriteClientPacket(bot) && bot.entity?.id != null) {
+        writeClientPacket(bot, 'entity_action', { entityId: bot.entity.id, actionId: ENTITY_ACTION_1201.LEAVE_BED, jumpBoost: 0 });
       }
       op.markFirstInput?.();
       op.mutationRecord?.markInput?.();

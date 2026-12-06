@@ -792,7 +792,6 @@ export interface CombatBotView {
   jumpQueued?: boolean;
   controlState?: { sprint?: boolean; [key: string]: boolean | undefined };
   game?: { dimension?: string | null; gameMode?: string | null };
-  _client?: CombatClientLike;
   setControlState?(control: string, state: boolean): void;
   // Method syntax (bivariant parameters) keeps MineflayerBotLike assignable to this view.
   deactivateItem?(): boolean | void;

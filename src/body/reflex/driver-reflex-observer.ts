@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { DriverSession, MineflayerDriverHost } from '../driver-types.js';
 import { isGhastCharging, isHighValueDrop } from '../../contracts/index.js';
+import { canWriteClientPacket, writeClientPacket } from '../protocol/protocol-adapter.js';
 import { dropApproachKey } from '../inventory/pickup.js';
 import { isEyeSubmerged, resolveBlockDropNames } from '../world/work-quote.js';
 import { TacticalContext } from '../world/tactical-context.js';
@@ -1021,8 +1022,8 @@ export class DriverReflexObserver {
     if (bot.physicsEnabled !== false && bot.physics && typeof bot.look === 'function') {
       return true;
     }
-    if (typeof bot._client?.write === 'function') {
-      bot._client.write('look', { yaw: (Math.PI - yaw) * 180 / Math.PI, pitch: -pitch * 180 / Math.PI, onGround: !!bot.entity.onGround });
+    if (canWriteClientPacket(bot)) {
+      writeClientPacket(bot, 'look', { yaw: (Math.PI - yaw) * 180 / Math.PI, pitch: -pitch * 180 / Math.PI, onGround: !!bot.entity.onGround });
       return true;
     }
     if (typeof bot.look === 'function') {

@@ -22,6 +22,7 @@ import {
   type UnknownRecord,
   type Vec3Like,
 } from '../protocol/types.js';
+import { offClientPacket, onClientPacket } from '../protocol/protocol-adapter.js';
 
 interface MoveMutationRecordLike {
   hasConfirmedMutation?(): boolean;
@@ -215,7 +216,7 @@ export function executeMove(
               otherSelfCollectQty += Math.max(1, asFiniteNumber(pkt.pickupItemCount) ?? 1);
             }
           };
-          bot._client?.on?.('collect', trackCollect);
+          onClientPacket(bot, 'collect', trackCollect);
           let pickupRes: PickupResultLike;
           try {
             const dropLeash = args.leash ?? ctx?.leash ?? null;
@@ -232,7 +233,7 @@ export function executeMove(
               },
             }, op)) as PickupResultLike;
           } finally {
-            bot._client?.off?.('collect', trackCollect);
+            offClientPacket(bot, 'collect', trackCollect);
           }
           const dropDispatch = pickupRes.dispatch;
           const edits = pickupRes.edits ?? { broken: 0, placed: 0 };

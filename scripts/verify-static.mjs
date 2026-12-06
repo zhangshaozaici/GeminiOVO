@@ -15,6 +15,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { createRequire, stripTypeScriptTypes } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -297,12 +298,72 @@ function findBodyOpSpreads(code, sourceFile = 'body.ts') {
   return spreads;
 }
 
+function findClientChannelLeaks(code, sourceFile = 'file.ts') {
+  const isTs = sourceFile.endsWith('.ts') || sourceFile.endsWith('.mts') || sourceFile.endsWith('.cts');
+  const parseCode = isTs ? stripTypeScriptTypes(code, { mode: 'strip' }) : code;
+  const ast = parse(parseCode, { ecmaVersion: 'latest', sourceType: 'module', locations: true, sourceFile });
+  const hits = [];
+  walkAst(ast, (node) => {
+    if (
+      node.type === 'MemberExpression' &&
+      ((!node.computed && node.property?.type === 'Identifier' && node.property.name === '_client') ||
+        (node.computed && node.property?.type === 'Literal' && node.property.value === '_client'))
+    ) {
+      hits.push({ line: node.loc?.start?.line ?? 0 });
+    }
+  });
+  return hits;
+}
+
+function findRawMetadataIndexReads(code, sourceFile = 'file.ts') {
+  const isTs = sourceFile.endsWith('.ts') || sourceFile.endsWith('.mts') || sourceFile.endsWith('.cts');
+  const parseCode = isTs ? stripTypeScriptTypes(code, { mode: 'strip' }) : code;
+  const ast = parse(parseCode, { ecmaVersion: 'latest', sourceType: 'module', locations: true, sourceFile });
+  const hits = [];
+  walkAst(ast, (node) => {
+    if (
+      node.type === 'MemberExpression' &&
+      node.computed &&
+      node.property?.type === 'Literal' &&
+      typeof node.property.value === 'number' &&
+      Number.isInteger(node.property.value)
+    ) {
+      const obj = node.object?.type === 'ChainExpression' ? node.object.expression : node.object;
+      if (
+        obj?.type === 'MemberExpression' &&
+        !obj.computed &&
+        obj.property?.type === 'Identifier' &&
+        obj.property.name === 'metadata'
+      ) {
+        hits.push({ line: node.loc?.start?.line ?? 0, index: node.property.value });
+      }
+    }
+  });
+  return hits;
+}
+
+function extractStaticString(node) {
+  if (!node) return null;
+  if (node.type === 'Literal' && typeof node.value === 'string') return node.value;
+  if (node.type === 'TemplateLiteral' && node.expressions.length === 0) {
+    const cooked = node.quasis?.[0]?.value?.cooked;
+    return typeof cooked === 'string' ? cooked : null;
+  }
+  return null;
+}
+
 function analyzePlaybookAst(filePath) {
   const code = readFileSync(filePath, 'utf8');
   const ast = parse(code, { ecmaVersion: 'latest', sourceType: 'module', sourceFile: filePath });
   const accessedParamKeys = new Set();
   const stringLiterals = new Set();
+  const handledEnumValues = new Set();
   const forbiddenImports = [];
+
+  const recordHandled = (node) => {
+    const s = extractStaticString(node);
+    if (s !== null) handledEnumValues.add(s);
+  };
 
   walkAst(ast, (node) => {
     if (node.type === 'ImportDeclaration' || node.type === 'ImportExpression') {
@@ -331,15 +392,38 @@ function analyzePlaybookAst(filePath) {
         }
       }
     }
-    if (node.type === 'Literal' && typeof node.value === 'string') {
-      stringLiterals.add(node.value);
-    } else if (node.type === 'TemplateLiteral' && node.expressions.length === 0) {
-      const cooked = node.quasis?.[0]?.value?.cooked;
-      if (typeof cooked === 'string') stringLiterals.add(cooked);
+    // Enum branch / dispatch / lookup references (excludes bare log/error message strings)
+    if (node.type === 'SwitchCase') {
+      recordHandled(node.test);
+    } else if (node.type === 'BinaryExpression' && (node.operator === '===' || node.operator === '!==' || node.operator === '==' || node.operator === '!=')) {
+      recordHandled(node.left);
+      recordHandled(node.right);
+    } else if (node.type === 'Property') {
+      if (!node.computed && node.key?.type === 'Identifier') handledEnumValues.add(node.key.name);
+      else recordHandled(node.key);
+    } else if (node.type === 'ArrayExpression') {
+      for (const el of node.elements ?? []) recordHandled(el);
+    } else if (node.type === 'ConditionalExpression') {
+      recordHandled(node.consequent);
+      recordHandled(node.alternate);
+    } else if (node.type === 'LogicalExpression' && (node.operator === '??' || node.operator === '||')) {
+      recordHandled(node.right);
+    } else if (node.type === 'AssignmentPattern') {
+      recordHandled(node.right);
+    } else if (
+      node.type === 'CallExpression' &&
+      node.callee?.type === 'MemberExpression' &&
+      !node.callee.computed &&
+      node.callee.property?.type === 'Identifier' &&
+      (node.callee.property.name === 'has' || node.callee.property.name === 'includes' || node.callee.property.name === 'get')
+    ) {
+      for (const arg of node.arguments ?? []) recordHandled(arg);
     }
+    const lit = extractStaticString(node);
+    if (lit !== null) stringLiterals.add(lit);
   });
 
-  return { accessedParamKeys, stringLiterals, forbiddenImports };
+  return { accessedParamKeys, stringLiterals, handledEnumValues, forbiddenImports };
 }
 
 export function countExplicitAnyByLayer(srcDir = SRC) {
@@ -555,29 +639,70 @@ function checkArchitectureBoundaries(SCRIPT_CAPABILITIES) {
   }
   assert.deepEqual(opViolations, [], `Forbidden { ...op } spreads under src/body/:\n${opViolations.join('\n')}`);
 
+  // Protocol isolation guard: no direct `_client` outside src/body/protocol/ (and bridge/daemon-client.ts)
+  // and no raw `.metadata[N]` outside src/contracts/entity-metadata-1201.ts.
+  const clientLeaks = [];
+  const rawMetadataReads = [];
+  for (const file of walkSource(SRC)) {
+    if (!file.endsWith('.ts') || file.endsWith('.d.ts')) continue;
+    const rel = srcName(file);
+    const code = readFileSync(file, 'utf8');
+    if (!rel.startsWith('body/protocol/') && rel !== 'bridge/daemon-client.ts') {
+      for (const hit of findClientChannelLeaks(code, rel)) {
+        clientLeaks.push(`${rel}:${hit.line} references ._client outside src/body/protocol/`);
+      }
+    }
+    if (rel !== 'contracts/entity-metadata-1201.ts') {
+      for (const hit of findRawMetadataIndexReads(code, rel)) {
+        rawMetadataReads.push(`${rel}:${hit.line} reads raw .metadata[${hit.index}]; use entity-metadata-1201.ts helpers`);
+      }
+    }
+  }
+  assert.deepEqual(clientLeaks, [], `Direct ._client access outside src/body/protocol/:\n${clientLeaks.join('\n')}`);
+  assert.deepEqual(rawMetadataReads, [], `Raw .metadata[N] access outside src/contracts/entity-metadata-1201.ts:\n${rawMetadataReads.join('\n')}`);
+
   const edges = [...graph.values()].reduce((n, deps) => n + deps.size, 0);
   return `${graph.size} modules, ${edges} edges, 0 cycles`;
 }
 
-function checkPlaybookContractSync({ CONTRACT_PARAM_KEYS, PLAYBOOK_IDS, PLAYBOOK_SPECS, validatePlaybookParams, getCapability, validateCapabilityArgs, loadPlaybookRuntime }) {
-  const all14 = [
-    ...PLAYBOOK_IDS.map((id) => `${id}.js`),
-    'helpers.js',
-    'core-helpers.js',
-    'container-helpers.js',
-    'craft-helpers.js',
-    'box-helpers.js',
-    'mining-helpers.js',
-  ];
-  assert.equal(all14.length, 14);
+function checkPlaybookContractSync({
+  CONTRACT_PARAM_KEYS,
+  PLAYBOOK_IDS,
+  PLAYBOOK_SPECS,
+  PLAYBOOK_DESCRIPTORS,
+  PLAYBOOK_ALL_FILES,
+  validatePlaybookParams,
+  getCapability,
+  validateCapabilityArgs,
+  loadPlaybookRuntime,
+}) {
+  const allPlaybookFiles = [...PLAYBOOK_ALL_FILES];
+  assert.ok(allPlaybookFiles.length >= PLAYBOOK_IDS.length, `Expected >= ${PLAYBOOK_IDS.length} zero-import playbook files`);
 
-  // 1. Zero imports or require()
+  // 1. Zero imports or require() across all zero-import playbook JS files & compiled zero-import modules
   const importViolations = [];
-  for (const file of all14) {
+  for (const file of allPlaybookFiles) {
     const { forbiddenImports } = analyzePlaybookAst(resolve(PLAYBOOKS_DIR, file));
     if (forbiddenImports.length > 0) importViolations.push(`${file}: ${forbiddenImports.join(', ')}`);
   }
-  assert.deepEqual(importViolations, [], `ShadowRealm single-file playbooks must have zero imports:\n${importViolations.join('\n')}`);
+  const compiledZeroImportFiles = [
+    'dist/contracts/item-catalog.js',
+    'dist/contracts/item-catalog-extra.js',
+    'dist/contracts/smelt-catalog.js',
+    'dist/contracts/block-classes.js',
+    'dist/contracts/entity-metadata-1201.js',
+    'dist/contracts/food-catalog.js',
+    'dist/contracts/mission-defaults.js',
+    'dist/contracts/locale/zh-CN.js',
+    'dist/runner/playbooks/acquire-helpers.js',
+  ];
+  for (const relPath of compiledZeroImportFiles) {
+    const absPath = resolve(ROOT, relPath);
+    if (!existsSync(absPath)) continue;
+    const { forbiddenImports } = analyzePlaybookAst(absPath);
+    if (forbiddenImports.length > 0) importViolations.push(`${relPath}: ${forbiddenImports.join(', ')}`);
+  }
+  assert.deepEqual(importViolations, [], `ShadowRealm zero-import files must have zero imports:\n${importViolations.join('\n')}`);
 
   // 2. Every params.<key> declared in CONTRACT_PARAM_KEYS
   const undeclared = [];
@@ -590,7 +715,7 @@ function checkPlaybookContractSync({ CONTRACT_PARAM_KEYS, PLAYBOOK_IDS, PLAYBOOK
   }
   assert.deepEqual(undeclared, [], `Undeclared params accesses found:\n${undeclared.join('\n')}`);
 
-  // 3. Every declared enum discriminator handled
+  // 3. Every declared enum discriminator handled in AST branch/dispatch/lookup contexts
   const checkedEnums = [
     ['survey', 'kind'],
     ['place', 'mode'],
@@ -604,9 +729,9 @@ function checkPlaybookContractSync({ CONTRACT_PARAM_KEYS, PLAYBOOK_IDS, PLAYBOOK
   for (const [id, paramKey] of checkedEnums) {
     const specEnum = PLAYBOOK_SPECS[id]?.params?.[paramKey]?.enum;
     assert.ok(Array.isArray(specEnum) && specEnum.length > 0, `Expected enum array on ${id}.${paramKey}`);
-    const { stringLiterals } = analyzePlaybookAst(resolve(PLAYBOOKS_DIR, `${id}.js`));
+    const { handledEnumValues } = analyzePlaybookAst(resolve(PLAYBOOKS_DIR, `${id}.js`));
     for (const enumVal of specEnum) {
-      if (!stringLiterals.has(enumVal)) missingEnums.push(`${id}.js does not handle ${paramKey}="${enumVal}"`);
+      if (!handledEnumValues.has(enumVal)) missingEnums.push(`${id}.js does not branch/dispatch on ${paramKey}="${enumVal}"`);
     }
   }
   assert.deepEqual(missingEnums, [], `Unhandled contract enum values:\n${missingEnums.join('\n')}`);
@@ -705,7 +830,7 @@ function checkPlaybookContractSync({ CONTRACT_PARAM_KEYS, PLAYBOOK_IDS, PLAYBOOK
     }
   }
 
-  // 7. UTF-8 budgets & sustain preload budget
+  // 7. UTF-8 budgets & per-playbook preload byte budgets for ALL 8 playbooks
   const ref = 'plugin/skills/play-minecraft/references/';
   for (const [file, max] of [
     [ref + 'playbooks-index.md', 4096],
@@ -716,20 +841,36 @@ function checkPlaybookContractSync({ CONTRACT_PARAM_KEYS, PLAYBOOK_IDS, PLAYBOOK
     const bytes = statSync(resolve(ROOT, file)).size;
     assert.ok(bytes <= max, `${file}: ${bytes} > ${max}`);
   }
-  const runtime = loadPlaybookRuntime({ playbook: 'sustain' });
-  assert.equal(runtime.mode, 'single');
-  const sustainBytes = Buffer.byteLength(runtime.preloadCode);
+  const budgetSummary = [];
+  let sustainBytes = 0;
+  for (const id of PLAYBOOK_IDS) {
+    const desc = PLAYBOOK_DESCRIPTORS[id];
+    assert.ok(desc && Number.isInteger(desc.budgetBytes) && desc.budgetBytes > 0, `Missing budgetBytes on PLAYBOOK_DESCRIPTORS.${id}`);
+    const rt = loadPlaybookRuntime({ playbook: id });
+    assert.equal(rt.mode, 'single', `${id} builtin runtime must load in single mode`);
+    const bytes = Buffer.byteLength(rt.preloadCode, 'utf8');
+    assert.ok(bytes <= desc.budgetBytes, `${id} preload exceeded budget: ${bytes} > ${desc.budgetBytes} B`);
+    if (id === 'sustain') sustainBytes = bytes;
+    budgetSummary.push(`${id}=${bytes}/${desc.budgetBytes}`);
+  }
   assert.ok(sustainBytes <= 115_000, `sustain preload: ${sustainBytes} > 115000`);
 
-  // 8. src/dist byte parity for all 14 zero-import files
+  // 8. src/dist byte parity & manifest.json SHA-256 verification
   const distDir = resolve(ROOT, 'dist/runner/playbooks');
-  for (const file of all14) {
+  const manifestPath = resolve(distDir, 'manifest.json');
+  assert.ok(existsSync(manifestPath), 'Missing dist/runner/playbooks/manifest.json; run npm run build');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  for (const file of allPlaybookFiles) {
     const srcBuf = readFileSync(resolve(PLAYBOOKS_DIR, file));
     const distBuf = readFileSync(resolve(distDir, file));
     assert.ok(srcBuf.equals(distBuf), `dist/runner/playbooks/${file} diverged from src/runner/playbooks/${file}`);
+    const actualSha = createHash('sha256').update(distBuf).digest('hex');
+    const manifestEntry = manifest.files?.[file];
+    const expectedSha = typeof manifestEntry === 'string' ? manifestEntry : manifestEntry?.sha256;
+    assert.equal(expectedSha, actualSha, `manifest.json sha256 mismatch for ${file}`);
   }
 
-  return `14 playbooks synced, sustain=${sustainBytes}/115000 B`;
+  return `${allPlaybookFiles.length} playbooks synced, ${budgetSummary.slice(0, 3).join(' ')} (all 8 within budget)`;
 }
 
 function checkTestGovernance() {
@@ -862,14 +1003,19 @@ export async function runVerifyStatic({ ciInstalled = false, skipBuild = false }
 
     const { installPlugin } = await import(pathToFileURL(resolve(ROOT, 'scripts/install-plugin.mjs')).href);
     const tmpTarget = mkdtempSync(join(tmpdir(), 'gemini-ovo-plugin-ci-'));
+    const tmpPortable = mkdtempSync(join(tmpdir(), 'gemini-ovo-plugin-portable-ci-'));
     try {
       await installPlugin({ target: tmpTarget, createProfiles: false });
       const instRes = verifyPluginDir({ dir: tmpTarget, installed: true, docs });
       assert.ok(instRes.ok, `Installed plugin check failed:\n${instRes.errors.join('\n')}`);
+      await installPlugin({ target: tmpPortable, portable: true, createProfiles: false });
+      const portRes = verifyPluginDir({ dir: tmpPortable, installed: true, portable: true, docs });
+      assert.ok(portRes.ok, `Portable plugin check failed:\n${portRes.errors.join('\n')}`);
     } finally {
       rmSync(tmpTarget, { recursive: true, force: true });
+      rmSync(tmpPortable, { recursive: true, force: true });
     }
-    return 'source + temp-dir installed plugin verified';
+    return 'source + temp-dir installed (default + portable) plugin verified';
   });
 
   // 5. Contracts surface guard

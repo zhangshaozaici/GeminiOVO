@@ -3,6 +3,7 @@ import type { DriverOperationHandle, MineflayerDriverHost } from '../driver-type
 import type { WindowClickPin, WindowTransport } from '../inventory/window-transport.js';
 import { notSent } from '../placement-verifier.js';
 import { sendBlockPlace } from '../protocol/input-763.js';
+import { canWriteClientPacket, writeClientPacket } from '../protocol/protocol-adapter.js';
 import { key } from '../navigation/terrain.js';
 import { STORAGE_SLOTS_END, STORAGE_SLOTS_START, itemVariantKey, simulateCraft } from '../inventory/capacity.js';
 import { isHighValueEnchanted } from '../inventory/item-ref.js';
@@ -429,8 +430,8 @@ export class CraftExecutor {
         [1, 2, 3, 4].some(i => Boolean(bot.inventory?.slots?.[i]));
       const recoverGrid = async (beforeCraft = false) => {
         if (!getSyncWindowFn(bot) || !dirtyGrid()) return;
-        if (bot._client?.write) {
-          const close = () => bot._client?.write('close_window', { windowId: 0 });
+        if (canWriteClientPacket(bot)) {
+          const close = () => writeClientPacket(bot, 'close_window', { windowId: 0 });
           if (beforeCraft) dispatchInput(op, close); else close();
         }
         await this.windowTransport.syncWindowOnce(bot.inventory, op, this.windowTransport.inventoryWaitMs(op, 700));

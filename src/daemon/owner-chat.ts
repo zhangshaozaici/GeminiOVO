@@ -22,20 +22,16 @@ import {
   summarizeInventory,
 } from './chat/inventory-responder.js';
 import {
-  ACTION_ZH,
-  AMBIENT_LINES,
-  BIOME_ZH,
-  DONE_LINES,
-  NEXT_LINES,
-  PLAYBOOK_ZH,
-  WEATHER_LINES,
   bareName,
   formatCoords,
-  formatDimZh,
+  formatDimLabel,
+  getChatTemplates,
   hostileLabel,
   humanizeIssueReason,
+  resolveLocale,
   sanitizeChatLine,
   separation,
+  type ChatLocaleBundle,
 } from './chat/templates.js';
 import {
   CommitmentVerifier,
@@ -136,6 +132,7 @@ export interface OwnerChatProfileMetaLike {
   username?: string;
   ownerAck?: unknown;
   ambientChat?: unknown;
+  locale?: string;
 }
 
 export interface OwnerChatIssueLike {
@@ -266,7 +263,7 @@ interface MicroExpressionOpts {
 }
 
 interface FactEvidence {
-  lines: string[];
+  lines: readonly string[];
   silent?: unknown;
   prev?: unknown;
   expression?: MicroExpressionOpts;
@@ -330,6 +327,7 @@ export interface OwnerChatControllerOptions {
   ambientChat?: boolean;
   ambientCooldownMs?: number;
   ownerAwayThresholdMs?: number;
+  locale?: string;
   clock?: () => number;
 }
 
@@ -357,6 +355,8 @@ export class OwnerChatController {
   ambientChat: boolean;
   ambientCooldownMs: number;
   ownerAwayThresholdMs: number;
+  locale: string;
+  _explicitLocale: string | null;
   clock: () => number;
   deferredSpawnAcks: Map<number, DeferredSpawnAckEntry>;
   _lastOwnerAckAt: number;
@@ -403,6 +403,7 @@ export class OwnerChatController {
     ambientChat = true,
     ambientCooldownMs = DEFAULT_AMBIENT_COOLDOWN_MS,
     ownerAwayThresholdMs = DEFAULT_OWNER_AWAY_THRESHOLD_MS,
+    locale,
     clock = Date.now,
   }: OwnerChatControllerOptions = {}) {
     this.getBody = getBody;
@@ -428,6 +429,8 @@ export class OwnerChatController {
     this.ambientChat = ambientChat !== false;
     this.ambientCooldownMs = Number.isFinite(ambientCooldownMs) && ambientCooldownMs >= 0 ? ambientCooldownMs : DEFAULT_AMBIENT_COOLDOWN_MS;
     this.ownerAwayThresholdMs = Number.isFinite(ownerAwayThresholdMs) && ownerAwayThresholdMs >= 0 ? ownerAwayThresholdMs : DEFAULT_OWNER_AWAY_THRESHOLD_MS;
+    this._explicitLocale = typeof locale === 'string' && locale.trim() ? resolveLocale(locale) : null;
+    this.locale = this._explicitLocale ?? resolveLocale(undefined);
     this.clock = clock;
 
     this.deferredSpawnAcks = new Map();
@@ -542,7 +545,17 @@ export class OwnerChatController {
     this.getEvents?.()?.clearQueryLocalAcked?.(seq);
   }
 
+  _resolveLocale(): string {
+    return this._explicitLocale ?? resolveLocale(this.getProfileMeta?.()?.locale ?? this.locale);
+  }
+
+  _templates(): ChatLocaleBundle {
+    return getChatTemplates(this._resolveLocale());
+  }
+
   _snapshotContext(): SnapshotContext {
+    const locale = this._resolveLocale();
+    const tpl = getChatTemplates(locale);
     const body = this.getBody?.();
     let snap: SnapshotLike | null = null;
     try { snap = body?.snapshot?.() ?? null; } catch {}
@@ -553,15 +566,17 @@ export class OwnerChatController {
     if (!dimRaw) {
       try { dimRaw = body?.dimension?.() ?? null; } catch {}
     }
-    const dimLabel = formatDimZh(dimRaw);
+    const dimLabel = formatDimLabel(dimRaw, locale);
     const dimPrefix = dimLabel ? `${dimLabel} ` : '';
     const activeJob = this.getActiveJob?.() ?? null;
     const arbiter = this.getArbiter?.();
     const stopLatch = this.getStopLatch?.();
     const activeAction = arbiter?.lease?.action ?? null;
-    const actionLabel = activeAction ? (ACTION_ZH[activeAction] ?? null) : null;
+    const actionLabel = activeAction && Object.hasOwn(tpl.actions, activeAction) ? tpl.actions[activeAction] : null;
     const playbookId = asString(activeJob?.stepPlaybook) ?? asString(asRecord(activeJob?.inputSummary)?.playbook) ?? null;
-    const playbookLabel = playbookId ? (PLAYBOOK_ZH[playbookId] ?? `正在处理${playbookId}这摊事`) : null;
+    const playbookLabel = playbookId
+      ? (Object.hasOwn(tpl.playbooks, playbookId) ? tpl.playbooks[playbookId] : tpl.formatUnknownPlaybook(playbookId))
+      : null;
     const inWater = snap?.inWater === true;
     const breathState = typeof snapRec?.breathState === 'string' ? snapRec.breathState : null;
     const activeReflex = asRecord(snapRec?.activeReflex);
@@ -571,7 +586,7 @@ export class OwnerChatController {
     } else if (breathState === 'recovering') {
       bodySituation = '刚从水里喘过气来';
     } else if (activeReflex?.action === 'mc.attack') {
-      const targetZh = hostileLabel(activeReflex.target);
+      const targetZh = hostileLabel(activeReflex.target, locale);
       bodySituation = targetZh ? `正应对旁边的${targetZh}` : '正应对附近的敌怪';
     } else if (activeReflex) {
       bodySituation = '正先躲开眼前这点危险';
@@ -598,7 +613,7 @@ export class OwnerChatController {
     const nearbyHostiles = asArray(snapRec?.nearby).filter((e) => isHostileEntity(e, undefined));
     const issue = this.getLastIssue?.();
     const rawIssue = !activeJob && issue?.reason && this.clock() - (issue.at ?? 0) <= 30_000 ? issue.reason : null;
-    const recentIssue = humanizeIssueReason(rawIssue);
+    const recentIssue = humanizeIssueReason(rawIssue, locale);
     return {
       snap,
       pos,
@@ -735,7 +750,7 @@ export class OwnerChatController {
       const actionNote = ctx.bodySituation || ctx.activeJob || ctx.halted ? `，${ctx.activity}` : '';
       if (!hasHome || (anchorDim && !curDim)) return null;
       if (!sameDim) {
-        return `还没回来，我还在${ctx.dimLabel ?? curDim} ${ctx.posStr ?? '这边'}（家在${formatDimZh(anchorDim)}）${actionNote}。`;
+        return `还没回来，我还在${ctx.dimLabel ?? curDim} ${ctx.posStr ?? '这边'}（家在${formatDimLabel(anchorDim, this._resolveLocale())}）${actionNote}。`;
       }
       if (!ctx.pos) return null;
       if (inHome) {
@@ -1140,13 +1155,14 @@ export class OwnerChatController {
   handleEnvironment(evt: EnvironmentEventLike): void {
     if (evt.silent === true) return;
     const now = this.clock();
+    const tpl = this._templates();
     const evtType = asString(evt.type);
     if (evtType === 'weather') {
       const weather = asString(evt.weather);
-      if (weather && evt.prev !== weather && this._weather !== weather && Object.hasOwn(WEATHER_LINES, weather)) {
+      if (weather && evt.prev !== weather && this._weather !== weather && Object.hasOwn(tpl.weather, weather)) {
         this._weather = weather;
         if (weather !== 'clear' || evt.prev === 'rain' || evt.prev === 'thunder') {
-          this._offerFact('weather', weather, { lines: WEATHER_LINES[weather], prev: evt.prev }, 1, now);
+          this._offerFact('weather', weather, { lines: tpl.weather[weather], prev: evt.prev }, 1, now);
         }
       }
     } else if (evtType === 'dayPhase') {
@@ -1154,7 +1170,7 @@ export class OwnerChatController {
       if (dayPhase === 'dawn' || dayPhase === 'day') this._night = false;
       if (!this._night && (dayPhase === 'dusk' || dayPhase === 'night')) {
         this._night = true;
-        this._offerFact('night', 'sky', { lines: AMBIENT_LINES[dayPhase] }, 1, now);
+        this._offerFact('night', 'sky', { lines: tpl.ambient[dayPhase] }, 1, now);
       }
     } else if (evtType === 'owner_near') {
       const key = asString(evt.uuid) ?? asString(evt.player) ?? 'owner';
@@ -1165,7 +1181,7 @@ export class OwnerChatController {
         this._offerFact(
           'greeting',
           key,
-          { lines: AMBIENT_LINES.ownerNear, expression: { entityId, ownerName: asString(evt.player) ?? null } },
+          { lines: tpl.ambient.ownerNear, expression: { entityId, ownerName: asString(evt.player) ?? null } },
           3,
           now,
         );
@@ -1180,12 +1196,13 @@ export class OwnerChatController {
     if (!biomeStr || this._biome === biomeStr) return;
     const was = this._biome;
     this._biome = biomeStr;
-    const label = BIOME_ZH[biomeStr];
-    if (was && Object.hasOwn(BIOME_ZH, biomeStr)) {
+    const tpl = this._templates();
+    const label = tpl.biomes[biomeStr];
+    if (was && Object.hasOwn(tpl.biomes, biomeStr)) {
       this._offerFact(
         'biome',
         biomeStr,
-        { lines: [`到${label}这边啦。`, `换地方啦，这儿是${label}。`] },
+        { lines: tpl.formatBiomeArrival(label) },
         2,
         isValidPoint(pos) ? toCellKey({ x: pos.x / 16, y: 0, z: pos.z / 16 }) : null,
       );
@@ -1197,7 +1214,8 @@ export class OwnerChatController {
     nextFrame: TacticalNarratorFrame | null | undefined,
   ): void {
     if (!nextFrame || !this._isAmbientEnabled()) return;
-    for (const sighting of collectTacticalTransitionSightings(prevFrame, nextFrame)) {
+    const locale = this._resolveLocale();
+    for (const sighting of collectTacticalTransitionSightings(prevFrame, nextFrame, { locale })) {
       this._offerFact('sighting', sighting.name, { lines: sighting.lines, silent: sighting.silent }, sighting.significance, sighting.episode);
     }
   }
@@ -1409,24 +1427,25 @@ export class OwnerChatController {
     } | null = null;
     let replyText: string | null = null;
 
+    const tpl = this._templates();
     if (role === 'stranger') {
       if (req || isOrder) {
         decision = 'decline_stranger';
-        replyText = '不好意思，物资和操作只能听主人或白名单好友的安排，闲聊随时欢迎。';
+        replyText = tpl.social.declineStranger;
       } else if (resolvedChannel === 'whisper' || addressed) {
         decision = 'friendly_chat';
-        replyText = `嗨 ${sender}，我在这边忙生存呢，有空随时聊。`;
+        replyText = tpl.social.friendlyStranger(sender);
       }
     } else if (role === 'friend') {
       if (req) {
         commitmentRequest = { player: sender, role, kind: req.kind, item: req.item, count: req.count, note: req.note };
         decision = 'commitment_requested';
         if (resolvedChannel === 'whisper' || players <= 2 || addressed) {
-          replyText = `收到，${sender}，你的消息我记在对话里转告一下。`;
+          replyText = tpl.social.friendCommitmentRequest(sender);
         }
       } else if (resolvedChannel === 'whisper' || players <= 2 || addressed) {
         decision = 'friendly_chat';
-        replyText = resolvedChannel === 'whisper' ? `收到，${sender}，我在呢。` : `在呢 ${sender}，有需要帮忙随时叫我。`;
+        replyText = resolvedChannel === 'whisper' ? tpl.social.friendlyWhisper(sender) : tpl.social.friendlyPublic(sender);
       }
     } else if (role === 'owner') {
       if (req && store?.addCommitment) {
@@ -1439,11 +1458,11 @@ export class OwnerChatController {
           note: req.note,
         });
         decision = 'commitment_recorded';
-        const label = req.item ? `${req.count}个${formatItemZh(req.item)}` : '这批物资';
-        replyText = `记下了，备好${label}交给你后再跟你说。`;
+        const label = req.item ? `${req.count}个${formatItemZh(req.item)}` : tpl.social.fallbackSupplyLabel;
+        replyText = tpl.social.ownerCommitmentRecorded(label);
       } else if (resolvedChannel === 'whisper' || players <= 2 || addressed) {
         decision = 'friendly_chat';
-        replyText = resolvedChannel === 'whisper' ? `收到，${sender}，我在呢。` : `在呢 ${sender}，有需要帮忙随时叫我。`;
+        replyText = resolvedChannel === 'whisper' ? tpl.social.friendlyWhisper(sender) : tpl.social.friendlyPublic(sender);
       }
     }
 
@@ -1528,13 +1547,12 @@ export class OwnerChatController {
       );
       if (gift) this._offer = null;
       if (gift || isHighValueDrop(item)) {
+        const tpl = this._templates();
         this._offerFact(
           gift ? 'gift' : 'pickup',
           item,
           {
-            lines: gift
-              ? [`谢谢，收到你说的${label}啦！`, `你给的${label}进包啦，多谢！`]
-              : [`叮，捡到${label}啦。`, `${label}捡到啦，稳稳在包里。`],
+            lines: gift ? tpl.formatGiftPickup(label) : tpl.formatValuablePickup(label),
             count,
             entityId: id,
             inventorySeq: gain.seq,
@@ -1578,10 +1596,11 @@ export class OwnerChatController {
     const factRec = asRecord(fact);
     const verified = phaseStr === 'verified';
     const item = verified && factRec?.key === 'item' ? formatItemZh(factRec.value) : null;
-    const table = verified ? DONE_LINES : NEXT_LINES;
+    const tpl = this._templates();
+    const table = verified ? tpl.done : tpl.next;
     const lines =
       (playbookStr && Object.hasOwn(table, playbookStr) ? table[playbookStr] : null) ??
-      (item ? [`包里有${item}啦。`, `核过背包了，${item}在里头。`] : null);
+      (item ? tpl.formatMilestoneItem(item) : null);
     if (lines) this._offerFact(phaseStr, playbookStr ?? factRec?.value, { lines, silent }, verified ? 4 : 3, episode);
   }
 
@@ -1600,23 +1619,22 @@ export class OwnerChatController {
     episode?: unknown;
     silent?: unknown;
   }): void {
-    const label = hostileLabel(target) ?? '敌怪';
+    const locale = this._resolveLocale();
+    const tpl = getChatTemplates(locale);
+    const label = hostileLabel(target, locale) ?? tpl.fallbackHostile;
     if (killed === true) {
       this._offerFact(
         'combat',
         label,
         {
-          lines:
-            killCredit === 'self'
-              ? [`呼，刚解决那只${label}啦。`, `那只${label}让我打趴了。呼！`]
-              : [`刚才那只${label}倒下啦。`, `瞧，那只${label}已经倒下了。`],
+          lines: killCredit === 'self' ? tpl.formatCombatKillSelf(label) : tpl.formatCombatKillOther(label),
           silent,
         },
         5,
         episode,
       );
     } else if (escaped === true) {
-      this._offerFact('escape', target, { lines: target === 'drowning' ? AMBIENT_LINES.drowning : AMBIENT_LINES.escape, silent }, 6, episode);
+      this._offerFact('escape', target, { lines: target === 'drowning' ? tpl.ambient.drowning : tpl.ambient.escape, silent }, 6, episode);
     }
   }
 

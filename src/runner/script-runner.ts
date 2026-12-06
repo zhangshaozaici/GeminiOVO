@@ -1,5 +1,5 @@
 import {
-  LIMITS, SCRIPT_CAPABILITIES, WRITE_CAPABILITY_IDS, validateCapabilityArgs, normalizeError,
+  LIMITS, SCRIPT_CAPABILITIES, WRITE_CAPABILITY_IDS, getCapability, validateCapabilityArgs, normalizeError,
   ERROR_CODES as E, ContractError, EFFECT_CERTAINTY as FX, JOB_STATES as J, classifyReceipt,
   type NormalizedError, type TacticalFrame, type Vec3Like,
 } from '../contracts/index.js';
@@ -157,43 +157,49 @@ function notSentTargetKey(id: string, validArgs: unknown): string | null {
   const a = asRec(validArgs) ?? {};
   const aim = asRec(a.aim);
   const win = asRec(a.window);
-  if (id === 'mc.move') {
-    if (a.entityId != null) return JSON.stringify([id, 'entity', a.entityId, a.range, a.leash]);
-    if (a.awayFrom) return JSON.stringify([id, 'awayFrom', a.awayFrom, a.distance, a.leash]);
-    return JSON.stringify([id, a.near ? 'near' : 'to', a.near ?? a.to, a.range, a.leash]);
+  const dedupKey = getCapability(id)?.dedupKey ?? 'id';
+  switch (dedupKey) {
+    case 'move':
+      if (a.entityId != null) return JSON.stringify([id, 'entity', a.entityId, a.range, a.leash]);
+      if (a.awayFrom) return JSON.stringify([id, 'awayFrom', a.awayFrom, a.distance, a.leash]);
+      return JSON.stringify([id, a.near ? 'near' : 'to', a.near ?? a.to, a.range, a.leash]);
+    case 'entity_or_pos': {
+      const entityId = a.entityId ?? aim?.entityId;
+      if (entityId != null) return JSON.stringify([id, 'ent', entityId]);
+      if (id === 'mc.attack' && a.target != null) return JSON.stringify([id, 'ent', a.target]);
+      const p = posOf(a) ?? position(aim?.fluidSource) ?? position(aim?.point);
+      if (p) return JSON.stringify([id, 'pos', cellKeyOf(p)]);
+      return JSON.stringify([id]);
+    }
+    case 'pos': {
+      const p = posOf(a) ?? position(aim?.fluidSource) ?? position(aim?.point);
+      if (p) return JSON.stringify([id, 'pos', cellKeyOf(p)]);
+      return JSON.stringify([id]);
+    }
+    case 'window': {
+      const winId = a.windowId ?? win?.id ?? null;
+      const winGen = a.generation ?? win?.generation ?? null;
+      if (winId == null || winGen == null) return null;
+      return JSON.stringify([
+        id,
+        'win',
+        winId,
+        winGen,
+        a.action ?? '',
+        a.slot ?? null,
+        a.from ?? null,
+        a.to ?? a.dest ?? null,
+        a.count ?? null,
+        a.item ?? null,
+        a.button ?? null,
+        a.mode ?? null,
+      ]);
+    }
+    case 'item':
+      return JSON.stringify([id, 'item', a.item ?? a.slot ?? a.from ?? a.action ?? '']);
+    default:
+      return JSON.stringify([id]);
   }
-  if (id === 'mc.attack' || id === 'mc.use') {
-    const entityId = a.entityId ?? aim?.entityId;
-    if (entityId != null) return JSON.stringify([id, 'ent', entityId]);
-    if (id === 'mc.attack' && a.target != null) return JSON.stringify([id, 'ent', a.target]);
-  }
-  if (id === 'mc.dig' || id === 'mc.use') {
-    const p = posOf(a) ?? position(aim?.fluidSource) ?? position(aim?.point);
-    if (p) return JSON.stringify([id, 'pos', cellKeyOf(p)]);
-  }
-  if (id === 'mc.window') {
-    const winId = a.windowId ?? win?.id ?? null;
-    const winGen = a.generation ?? win?.generation ?? null;
-    if (winId == null || winGen == null) return null;
-    return JSON.stringify([
-      id,
-      'win',
-      winId,
-      winGen,
-      a.action ?? '',
-      a.slot ?? null,
-      a.from ?? null,
-      a.to ?? a.dest ?? null,
-      a.count ?? null,
-      a.item ?? null,
-      a.button ?? null,
-      a.mode ?? null,
-    ]);
-  }
-  if (id === 'mc.equip' || id === 'mc.drop') {
-    return JSON.stringify([id, 'item', a.item ?? a.slot ?? a.from ?? a.action ?? '']);
-  }
-  return JSON.stringify([id]);
 }
 const CONFIRMED_FIELDS=['obtained','broken','crafted','placed','confirmedHits'];
 const SUM_FIELDS=[...CONFIRMED_FIELDS,'hits'];

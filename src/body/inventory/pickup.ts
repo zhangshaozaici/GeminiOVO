@@ -15,6 +15,11 @@ import {
   type UnknownRecord,
   type Vec3Like,
 } from '../protocol/types.js';
+import {
+  clientChannel,
+  offClientPacket,
+  onClientPacket,
+} from '../protocol/protocol-adapter.js';
 
 const DEFAULT_RADIUS = 4.5;
 const DEFAULT_PICKUP_DELAY_MS = 500;
@@ -675,11 +680,11 @@ export class PickupController {
       woke = true;
     };
 
-    bot._client?.on?.('collect', onCollect);
-    bot._client?.on?.('entity_destroy', onEntityDestroy);
-    bot._client?.on?.('entity_metadata', onEntityMeta);
-    bot._client?.on?.('set_slot', onSlotMicrotask);
-    bot._client?.on?.('window_items', onSlotMicrotask);
+    onClientPacket(bot, 'collect', onCollect);
+    onClientPacket(bot, 'entity_destroy', onEntityDestroy);
+    onClientPacket(bot, 'entity_metadata', onEntityMeta);
+    onClientPacket(bot, 'set_slot', onSlotMicrotask);
+    onClientPacket(bot, 'window_items', onSlotMicrotask);
     bot.on?.('entitySpawn', onEntitySpawn);
     bot.on?.('entityMoved', onEntityMoved);
     bot.on?.('entityUpdate', onEntityMeta);
@@ -687,11 +692,11 @@ export class PickupController {
     eventEmitter?.on?.('serverInventory', onServerInventory);
 
     const cleanupListeners = () => {
-      bot._client?.off?.('collect', onCollect);
-      bot._client?.off?.('entity_destroy', onEntityDestroy);
-      bot._client?.off?.('entity_metadata', onEntityMeta);
-      bot._client?.off?.('set_slot', onSlotMicrotask);
-      bot._client?.off?.('window_items', onSlotMicrotask);
+      offClientPacket(bot, 'collect', onCollect);
+      offClientPacket(bot, 'entity_destroy', onEntityDestroy);
+      offClientPacket(bot, 'entity_metadata', onEntityMeta);
+      offClientPacket(bot, 'set_slot', onSlotMicrotask);
+      offClientPacket(bot, 'window_items', onSlotMicrotask);
       bot.off?.('entitySpawn', onEntitySpawn);
       bot.off?.('entityMoved', onEntityMoved);
       bot.off?.('entityUpdate', onEntityMeta);
@@ -812,12 +817,13 @@ export class PickupController {
       }
     };
 
+    const channel = clientChannel(bot);
     const evList: Array<[EventSourceLike | null | undefined, string]> = [
-      [bot._client, 'collect'],
-      [bot._client, 'entity_destroy'],
-      [bot._client, 'entity_metadata'],
-      [bot._client, 'set_slot'],
-      [bot._client, 'window_items'],
+      [channel, 'collect'],
+      [channel, 'entity_destroy'],
+      [channel, 'entity_metadata'],
+      [channel, 'set_slot'],
+      [channel, 'window_items'],
       [bot, 'entitySpawn'],
       [bot, 'entityMoved'],
       [bot, 'entityUpdate'],

@@ -1,4 +1,4 @@
-import { ERROR_CODES, ContractError } from '../contracts/index.js';
+import { ERROR_CODES, ContractError, isEntityBaby } from '../contracts/index.js';
 
 /**
  * Governs every physical block dig/place/replace decision per worldProfile + dimension.
@@ -143,8 +143,7 @@ export function checkPiglinSensitivity({
     if (!e || e.isValid === false) continue;
     const eName = typeof e.name === 'string' ? e.name.replace(/^minecraft:/, '') : '';
     if (eName !== 'piglin') continue;
-    const meta16 = Array.isArray(e.metadata) ? e.metadata[16] : e.metadata?.[16];
-    if (e.isBaby === true || meta16 === true) continue;
+    if (isEntityBaby(e)) continue;
     const ep = e.position ?? e.pos;
     if (!ep || !Number.isFinite(ep.x) || !Number.isFinite(ep.y) || !Number.isFinite(ep.z)) continue;
     const d = Math.hypot(ep.x - (pos.x + 0.5), ep.y - pos.y, ep.z - (pos.z + 0.5));

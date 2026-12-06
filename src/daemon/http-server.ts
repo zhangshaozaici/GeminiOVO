@@ -14,6 +14,62 @@ const DEFAULT_MAX_SESSIONS = 16;
 const DEFAULT_CONTROLLER_HEARTBEAT_TTL_MS = 45_000;
 const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 60_000;
 
+export type LoopbackBindHost = '127.0.0.1' | '::1' | 'localhost';
+
+export function normalizeLoopbackHost(host: unknown): LoopbackBindHost | null {
+  if (typeof host !== 'string') return null;
+  const normalized = host.trim().toLowerCase();
+  if (normalized === '127.0.0.1' || normalized === '::ffff:127.0.0.1' || normalized === '[::ffff:127.0.0.1]') {
+    return '127.0.0.1';
+  }
+  if (normalized === '::1' || normalized === '[::1]') {
+    return '::1';
+  }
+  if (normalized === 'localhost') {
+    return 'localhost';
+  }
+  return null;
+}
+
+export function isLoopbackHost(host: unknown): boolean {
+  return normalizeLoopbackHost(host) !== null;
+}
+
+export function isLoopbackRemoteAddress(addr: unknown): boolean {
+  if (typeof addr !== 'string') return false;
+  const normalized = addr.trim().toLowerCase();
+  return normalized === '127.0.0.1' || normalized === '::1' || normalized === '::ffff:127.0.0.1';
+}
+
+export function formatLoopbackHostPort(host: string, port: number): string {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]:${port}` : `${host}:${port}`;
+}
+
+export function formatLoopbackBaseUrl(host: string, port: number): string {
+  return `http://${formatLoopbackHostPort(host, port)}`;
+}
+
+export function isAllowedLoopbackHostHeader(hostHeader: unknown, port: number): boolean {
+  if (typeof hostHeader !== 'string') return false;
+  const normalized = hostHeader.trim().toLowerCase();
+  return (
+    normalized === `127.0.0.1:${port}` ||
+    normalized === `localhost:${port}` ||
+    normalized === `[::1]:${port}`
+  );
+}
+
+export function isAllowedLoopbackOriginHeader(originHeader: unknown, port: number): boolean {
+  if (originHeader === undefined) return true;
+  if (typeof originHeader !== 'string') return false;
+  const normalized = originHeader.trim().toLowerCase();
+  return (
+    normalized === `http://127.0.0.1:${port}` ||
+    normalized === `http://localhost:${port}` ||
+    normalized === `http://[::1]:${port}`
+  );
+}
+
 export interface PendingChallenge {
   c: string;
   until: number;
@@ -74,13 +130,14 @@ export class PrivateHttpServer {
     controllerHeartbeatTtlMs = DEFAULT_CONTROLLER_HEARTBEAT_TTL_MS,
     trace = null,
   }: PrivateHttpServerOptions) {
-    if (host!=='127.0.0.1' || !secret) throw new TypeError('A loopback address and shared secret are required.');
+    const normalizedHost = normalizeLoopbackHost(host);
+    if (!normalizedHost || !secret) throw new TypeError('A loopback address and shared secret are required.');
     const resolvedMaxSessions = Number.isSafeInteger(maxSessions) && maxSessions >= 1 ? maxSessions : DEFAULT_MAX_SESSIONS;
     const resolvedTtlMs = Number.isFinite(controllerHeartbeatTtlMs) && controllerHeartbeatTtlMs >= 0
       ? controllerHeartbeatTtlMs
       : DEFAULT_CONTROLLER_HEARTBEAT_TTL_MS;
     Object.assign(this,{
-      core,secret,host,port,heartbeatMs,bodyTimeoutMs,maxMissedHeartbeats,
+      core,secret,host:normalizedHost,port,heartbeatMs,bodyTimeoutMs,maxMissedHeartbeats,
       maxSessions: resolvedMaxSessions,
       controllerHeartbeatTtlMs: resolvedTtlMs,
     });
@@ -89,6 +146,12 @@ export class PrivateHttpServer {
     this.server=http.createServer((req,res)=>this.serve(req,res));
     this.server.requestTimeout=0;
     this.server.keepAliveTimeout=DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
+  }
+  get listenAddress(): string {
+    return formatLoopbackHostPort(this.host, this.port);
+  }
+  get url(): string {
+    return formatLoopbackBaseUrl(this.host, this.port);
   }
   attachCore(core: DaemonCoreHttpPort | null): void {
     this.core = core;
@@ -184,8 +247,11 @@ export class PrivateHttpServer {
     let bodyTimedOut = false;
     const callMetricsHook: { finalize: ((resBytes: number, resChars?: number) => void) | null } = { finalize: null };
     try {
-      if (req.socket.remoteAddress!=='127.0.0.1' || req.headers.host!=='127.0.0.1:'+this.port ||
-          (req.headers.origin!==undefined && req.headers.origin!=='http://'+req.headers.host)) deny();
+      if (
+        !isLoopbackRemoteAddress(req.socket.remoteAddress) ||
+        !isAllowedLoopbackHostHeader(req.headers.host, this.port) ||
+        !isAllowedLoopbackOriginHeader(req.headers.origin, this.port)
+      ) deny();
       if (req.url==='/health' && (req.method==='GET' || req.method==='POST')) {
         reply(200,{
           ok:true,

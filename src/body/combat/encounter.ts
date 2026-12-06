@@ -14,6 +14,7 @@ import {
   sendPositionLookSync,
   sendUseItem,
 } from '../protocol/input-763.js';
+import { canWriteClientPacket } from '../protocol/protocol-adapter.js';
 import { computeAttributeValue, error, interrupted, vec, wholeNotSent } from '../world/driver-helpers.js';
 import { notSent } from '../placement-verifier.js';
 import { COMBAT_EAT_MS, decideCombat, evaluateCombatEatPreemption, isEscapeDisposition, planRecoveryWalk, SHIELD_WARMUP_MS } from './defense-planner.js';
@@ -649,7 +650,7 @@ export class CombatEncounter {
       const pitch = face ? computeLookAngles(eye(pos, botWithEntity.entity.eyeHeight), face).pitch : (botWithEntity.entity.pitch ?? 0);
       const yawDiff = Math.atan2(Math.sin(step.yaw - (botWithEntity.entity.yaw ?? 0)), Math.cos(step.yaw - (botWithEntity.entity.yaw ?? 0)));
       if (force || Math.abs(yawDiff) > 0.025 || Math.abs(pitch - (botWithEntity.entity.pitch ?? 0)) > 0.035) {
-        if (typeof bot._client?.write === 'function') {
+        if (canWriteClientPacket(bot)) {
           sendPositionLookSync(bot, { position: pos, yaw: step.yaw, pitch });
         } else {
           botWithEntity.entity.yaw = step.yaw;
@@ -1117,7 +1118,7 @@ export class CombatEncounter {
     const dz = targetPt.z - bot.entity.position.z;
     const yaw = Math.atan2(-dx, -dz);
     const pitch = Math.atan2(dy, Math.hypot(dx, dz));
-    if (typeof bot._client?.write === 'function') {
+    if (canWriteClientPacket(bot)) {
       sendPositionLookSync(bot, { position: bot.entity.position, yaw, pitch, onGround: bot.entity.onGround === true });
     }
   }
@@ -1170,7 +1171,7 @@ export class CombatEncounter {
       return { fired: false, blockedReason: 'line_of_fire_blocked', canFallbackMelee: true };
     }
 
-    if (typeof bot._client?.write === 'function') {
+    if (canWriteClientPacket(bot)) {
       sendPositionLookSync(bot, { position: bot.entity.position, yaw: sol.yaw, pitch: sol.pitch, onGround: bot.entity.onGround === true });
     }
     guard();
@@ -1245,7 +1246,7 @@ export class CombatEncounter {
           multishot,
         });
         if (stepSol.blockedByPlayer) throw error(E.POLICY_DENIED, 'Player in bow line of fire.', undefined);
-        if (typeof bot._client?.write === 'function') {
+        if (canWriteClientPacket(bot)) {
           sendPositionLookSync(bot, { position: bot.entity.position, yaw: stepSol.yaw, pitch: stepSol.pitch, onGround: bot.entity.onGround === true });
         }
         await tick();
@@ -1274,7 +1275,7 @@ export class CombatEncounter {
       });
       if (finalSol.blockedByPlayer) throw error(E.POLICY_DENIED, 'Player in bow line of fire.', undefined);
       if (finalSol.obstructed) return { fired: false, blockedReason: 'line_of_fire_blocked', canFallbackMelee: true };
-      if (typeof bot._client?.write === 'function') {
+      if (canWriteClientPacket(bot)) {
         sendPositionLookSync(bot, { position: bot.entity.position, yaw: finalSol.yaw, pitch: finalSol.pitch, onGround: bot.entity.onGround === true });
       }
       const att = tracker.recordAttempt({

@@ -240,18 +240,32 @@ function validateHome(raw: unknown, name: string): HomeConfig | null {
   return { x: raw.x, y: raw.y, z: raw.z, ...(typeof dimension === 'string' && { dimension: dimension.trim() }) };
 }
 
+const LOOPBACK_AUTO_LAN_HOSTS: Readonly<Record<string, '127.0.0.1' | 'localhost' | '::1'>> = Object.freeze({
+  '127.0.0.1': '127.0.0.1',
+  '::ffff:127.0.0.1': '127.0.0.1',
+  '[::ffff:127.0.0.1]': '127.0.0.1',
+  localhost: 'localhost',
+  '::1': '::1',
+  '[::1]': '::1',
+});
+
 export function validateProfile(name: string, raw: unknown): ValidatedProfile {
   if (typeof name !== 'string' || !name.trim()) bad('Profile name must be a non-empty string.');
   if (!isRecord(raw)) bad(`Profile "${name}" must be a plain object.`);
 
-  const host = raw.host === undefined ? '127.0.0.1' : typeof raw.host === 'string' ? raw.host.trim() : '';
-  if (!host) bad(`Profile "${name}".host must be a non-empty string.`);
+  const rawHost = raw.host === undefined ? '127.0.0.1' : typeof raw.host === 'string' ? raw.host.trim() : '';
+  if (!rawHost) bad(`Profile "${name}".host must be a non-empty string.`);
+
+  const normalizedLoopback = Object.hasOwn(LOOPBACK_AUTO_LAN_HOSTS, rawHost.toLowerCase())
+    ? LOOPBACK_AUTO_LAN_HOSTS[rawHost.toLowerCase()]
+    : null;
+  const host = normalizedLoopback ?? rawHost;
 
   const rawPort = raw.port === undefined ? 'auto-lan' : raw.port;
   let port: 'auto-lan' | number;
   if (rawPort === 'auto-lan') {
-    if (host !== '127.0.0.1') {
-      bad(`Profile "${name}" uses auto-lan so host must be "127.0.0.1".`);
+    if (!normalizedLoopback) {
+      bad(`Profile "${name}" uses auto-lan so host must be a loopback address (127.0.0.1, localhost, or ::1).`);
     }
     port = 'auto-lan';
   } else if (typeof rawPort === 'number' && Number.isSafeInteger(rawPort) && rawPort >= 1 && rawPort <= 65535) {
@@ -735,13 +749,13 @@ export async function discoverLocalLanPort({
 
   if (matches.length === 0) {
     throw new ContractError(E.NOT_CONNECTED, '未检测到本机 Minecraft 1.20.1 局域网世界。', {
-      hint: '请在 PCL2 启动 1.20.1 进入存档并点击「对局域网开放」，或在 profiles.json 中指定固定 port。',
+      hint: '请先打开 Minecraft Java 1.20.1，进入单人存档并点击「对局域网开放」（Open to LAN），或在 profiles.json 中指定固定 port。',
     });
   }
   if (matches.length > 1) {
     const ports = matches.map((m) => m.port);
     throw new ContractError(E.BAD_ARGUMENT, '检测到多个本机 Minecraft 1.20.1 局域网端口: ' + ports.join(', '), {
-      hint: '请在 profiles.json 的 local.port 中填写 PCL2 游戏内显示的明确端口。',
+      hint: '请在 profiles.json 的对应配置 port 中填写 Minecraft 游戏内显示的明确局域网端口。',
       details: { ports },
     });
   }

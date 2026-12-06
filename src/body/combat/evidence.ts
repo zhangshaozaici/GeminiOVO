@@ -1,6 +1,7 @@
 import { ERROR_CODES as E, EFFECT_CERTAINTY as FX, ContractError } from '../../contracts/index.js';
 import { assertLegalCombatTarget } from '../../policy/entity-policy.js';
 import { sourceId } from '../world/driver-helpers.js';
+import { clientChannel } from '../protocol/protocol-adapter.js';
 import {
   ProjectileShotTracker,
   RANGED_DAMAGE_TYPES,
@@ -794,7 +795,8 @@ export function combatEpisodeEvidence(
     emitter.prependListener(name, callback);
     removals.push(() => emitter.removeListener?.(name, callback));
   };
-  watch(bot._client, 'damage_event', (raw) => {
+  const channel = clientChannel(bot);
+  watch(channel, 'damage_event', (raw) => {
     const p = asPacketRecord(raw);
     if (!p) return;
     const targetId = asEntityId(p.entityId);
@@ -814,7 +816,7 @@ export function combatEpisodeEvidence(
       validAttackTypes: MELEE_PACKET_TYPES,
     });
   });
-  watch(bot._client, 'entity_status', (raw) => {
+  watch(channel, 'entity_status', (raw) => {
     const p = asPacketRecord(raw);
     if (!p) return;
     const entityId = asEntityId(p.entityId);
@@ -825,7 +827,7 @@ export function combatEpisodeEvidence(
       status: typeof p.entityStatus === 'number' ? p.entityStatus : null,
     });
   });
-  watch(bot._client, 'entity_destroy', (raw) => {
+  watch(channel, 'entity_destroy', (raw) => {
     const p = asPacketRecord(raw);
     if (!p || !Array.isArray(p.entityIds)) return;
     for (const rawId of p.entityIds) {

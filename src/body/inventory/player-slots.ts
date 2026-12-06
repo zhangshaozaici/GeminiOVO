@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
 import { readEntityMetadata1201 } from '../../contracts/index.js';
+import { patchSmithingWindow1201 } from '../protocol/protocol-adapter.js';
 import {
   asRecord,
   type EnchantEntryLike,
@@ -379,27 +380,7 @@ export function toUpdateSlotItem(
   };
 }
 
-/**
- * In-place MC 1.20.1 (protocol 763) smithing table fix: prismarine-windows still constructs
- * the pre-1.20 39-slot (3+36) window, whereas 1.20.1 servers send 40 slots (4+36: template,
- * base, addition, result). Mutating the window instance before window_items / bindWindow
- * restores exact 40-slot alignment without importing prismarine-windows.
- */
-export function patchSmithingWindow1201(window: WindowLike | null | undefined): boolean {
-  if (!window || typeof window !== 'object') return false;
-  const rawType = String(window.type ?? '').replace(/^minecraft:/, '');
-  if (rawType !== 'smithing' && rawType !== 'smithing_table') return false;
-  if (!Array.isArray(window.slots)) return false;
-  if (window.slots.length === 39 && window.inventoryStart === 3) {
-    window.slots.push(null);
-    window.inventoryStart = 4;
-    window.inventoryEnd = 40;
-    window.hotbarStart = 31;
-    window.craftingResultSlot = 3;
-    return true;
-  }
-  return false;
-}
+export { patchSmithingWindow1201 };
 
 // Only packet payloads write these slots. An open container's player section
 // aliases 9..44; it is not a second copy of the player's inventory.

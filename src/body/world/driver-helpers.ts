@@ -1,5 +1,6 @@
 import { Vec3 } from 'vec3';
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
+import { decodeDamageTypes1201 } from '../protocol/protocol-adapter.js';
 import type {
   AbortOpLike,
   AirResetStateLike,
@@ -115,35 +116,8 @@ export function computeAttributeValue(prop: unknown): number | null {
   return (prop.value + add0) * (1 + add1) * mul2;
 }
 
-function readNestedProp(obj: unknown, key: string): unknown {
-  if (!obj || typeof obj !== 'object') return undefined;
-  return (obj as Record<string, unknown>)[key];
-}
-
 export function damageKinds(codec: unknown): Map<number, string> {
-  const list = readNestedProp(
-    readNestedProp(
-      readNestedProp(
-        readNestedProp(
-          readNestedProp(readNestedProp(codec, 'value'), 'minecraft:damage_type'),
-          'value',
-        ),
-        'value',
-      ),
-      'value',
-    ),
-    'value',
-  );
-  const out = new Map<number, string>();
-  if (!Array.isArray(list)) return out;
-  for (const entry of list) {
-    const id = readNestedProp(readNestedProp(entry, 'id'), 'value');
-    const rawName = readNestedProp(readNestedProp(entry, 'name'), 'value');
-    if (typeof id === 'number' && typeof rawName === 'string') {
-      out.set(id, rawName.replace(/^minecraft:/, ''));
-    }
-  }
-  return out;
+  return decodeDamageTypes1201(codec);
 }
 
 export const sourceId = (encoded: unknown): number | null =>

@@ -23,6 +23,31 @@ const DEFAULT_SERVER_HEARTBEAT_MS = 30_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
 const MAX_CACHED_FULL_STATES = 4;
 
+export type LoopbackClientHost = '127.0.0.1' | '::1' | 'localhost';
+
+export function normalizeLoopbackClientHost(host: unknown): LoopbackClientHost | null {
+  if (typeof host !== 'string') return null;
+  const normalized = host.trim().toLowerCase();
+  if (normalized === '127.0.0.1' || normalized === '::ffff:127.0.0.1' || normalized === '[::ffff:127.0.0.1]') {
+    return '127.0.0.1';
+  }
+  if (normalized === '::1' || normalized === '[::1]') {
+    return '::1';
+  }
+  if (normalized === 'localhost') {
+    return 'localhost';
+  }
+  return null;
+}
+
+export function formatLoopbackClientHostHeader(host: string, port: number): string {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]:${port}` : `${host}:${port}`;
+}
+
+export function formatLoopbackClientBaseUrl(host: string, port: number): string {
+  return `http://${formatLoopbackClientHostHeader(host, port)}`;
+}
+
 export interface DiagnosticStream {
   write: (chunk: string) => unknown;
 }
@@ -139,6 +164,9 @@ function asDaemonError(err: unknown): DaemonErrorLike {
 }
 
 export class DaemonClient {
+  host: LoopbackClientHost;
+  port: number;
+  hostHeader: string;
   base: string;
   secret: string;
   versions: { protocol_version: string; api_version: string };
@@ -204,8 +232,12 @@ export class DaemonClient {
     requestTimeoutMs?: number;
     desktopCompact?: boolean;
   } = {}) {
-    if (host !== '127.0.0.1' || !secret) throw new TypeError('A loopback address and shared secret are required.');
-    this.base = 'http://' + host + ':' + port;
+    const normalizedHost = normalizeLoopbackClientHost(host);
+    if (!normalizedHost || !secret) throw new TypeError('A loopback address and shared secret are required.');
+    this.host = normalizedHost;
+    this.port = port;
+    this.hostHeader = formatLoopbackClientHostHeader(normalizedHost, port);
+    this.base = formatLoopbackClientBaseUrl(normalizedHost, port);
     this.secret = secret;
     this.versions = { protocol_version: protocolVersion, api_version: apiVersion };
     this.ensureDaemon = ensureDaemon;
@@ -371,6 +403,7 @@ export class DaemonClient {
           signal: effectiveSignal,
           headers: {
             'Content-Type': 'application/json',
+            Host: this.hostHeader,
             ...(this.token && { Authorization: 'Bearer ' + this.token }),
           },
           body: JSON.stringify(data),

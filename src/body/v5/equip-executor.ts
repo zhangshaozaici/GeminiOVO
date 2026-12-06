@@ -20,6 +20,7 @@ import {
   type UnknownRecord,
   type Vec3Like,
 } from '../protocol/types.js';
+import { canWriteClientPacket, writeClientPacket } from '../protocol/protocol-adapter.js';
 
 interface EquipPinLike {
   blocked?: boolean;
@@ -108,8 +109,8 @@ export class EquipExecutor {
     await waitOp(op, sent);
     if (bot.quickBarSlot !== hb) {
       if (typeof bot.setQuickBarSlot === 'function') await waitOp(op, dispatchInput(op, () => bot.setQuickBarSlot?.(hb)));
-      else if (typeof bot._client?.write === 'function') {
-        const w = dispatchInput<unknown>(op, () => bot._client?.write('held_item_slot', { slotId: hb }));
+      else if (canWriteClientPacket(bot)) {
+        const w = dispatchInput<unknown>(op, () => writeClientPacket(bot, 'held_item_slot', { slotId: hb }));
         if (w !== false) bot.quickBarSlot = hb;
       }
     }
@@ -128,8 +129,8 @@ export class EquipExecutor {
         if (typeof bot.setQuickBarSlot === 'function') {
           await waitOp(op, dispatchInput(op, () => bot.setQuickBarSlot?.(targetQuickBar)));
           op._mutated = true;
-        } else if (typeof bot._client?.write === 'function') {
-          const sent = dispatchInput<unknown>(op, () => bot._client?.write('held_item_slot', { slotId: targetQuickBar }));
+        } else if (canWriteClientPacket(bot)) {
+          const sent = dispatchInput<unknown>(op, () => writeClientPacket(bot, 'held_item_slot', { slotId: targetQuickBar }));
           if (sent !== false) {
             op._mutated = true;
             bot.quickBarSlot = targetQuickBar;

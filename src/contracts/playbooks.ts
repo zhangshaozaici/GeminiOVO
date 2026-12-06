@@ -15,6 +15,7 @@ import {
   type Vec3Like,
 } from './validators.js';
 import { JOURNEY_GOAL_TYPES, validateJourneyGoal } from './capabilities.js';
+import { LIMITS } from './protocol.js';
 
 /**
  * Ordered list of M3 reusable survival playbook identifiers.
@@ -33,6 +34,198 @@ const PLAYBOOK_ID_TUPLE = [
 export type PlaybookId = (typeof PLAYBOOK_ID_TUPLE)[number];
 
 export const PLAYBOOK_IDS: readonly string[] = Object.freeze([...PLAYBOOK_ID_TUPLE]);
+
+export type PlaybookCategory =
+  | 'sense'
+  | 'resource'
+  | 'mobility'
+  | 'inventory'
+  | 'readiness'
+  | 'production'
+  | 'construction'
+  | 'stewardship';
+
+export type PlaybookHelperId =
+  | 'core-helpers'
+  | 'box-helpers'
+  | 'mining-helpers'
+  | 'container-helpers'
+  | 'craft-helpers'
+  | 'acquire-helpers';
+
+export type PlaybookCatalogId =
+  | 'item-catalog'
+  | 'item-catalog-extra'
+  | 'smelt-catalog'
+  | 'survival-catalogs'
+  | 'block-classes'
+  | 'protocol';
+
+export interface PlaybookAccountingSpec {
+  readonly maxWriteCalls: number;
+  readonly maxReadCalls: number;
+  readonly maxSayCalls: number;
+}
+
+export interface PlaybookDescriptor {
+  readonly id: PlaybookId;
+  readonly category: PlaybookCategory;
+  readonly helpers: readonly PlaybookHelperId[];
+  readonly catalogs: readonly PlaybookCatalogId[];
+  readonly locale: boolean;
+  readonly composes: readonly PlaybookId[];
+  readonly budgetBytes: number;
+  readonly accounting: PlaybookAccountingSpec;
+  readonly localeKeys: readonly string[];
+}
+
+export interface PlaybookHelperModuleMeta {
+  readonly id: PlaybookHelperId | 'helpers';
+  readonly file: string;
+  readonly globalKey: string | null;
+  readonly sourceKind: 'js' | 'ts';
+}
+
+export const PLAYBOOK_HELPER_REGISTRY: readonly PlaybookHelperModuleMeta[] = Object.freeze([
+  Object.freeze({ id: 'helpers', file: 'helpers.js', globalKey: null, sourceKind: 'js' }),
+  Object.freeze({ id: 'core-helpers', file: 'core-helpers.js', globalKey: '__CORE_HELPERS', sourceKind: 'js' }),
+  Object.freeze({ id: 'box-helpers', file: 'box-helpers.js', globalKey: '__BOX_HELPERS', sourceKind: 'js' }),
+  Object.freeze({ id: 'mining-helpers', file: 'mining-helpers.js', globalKey: '__MINING_HELPERS', sourceKind: 'js' }),
+  Object.freeze({ id: 'container-helpers', file: 'container-helpers.js', globalKey: '__CONTAINER_HELPERS', sourceKind: 'js' }),
+  Object.freeze({ id: 'craft-helpers', file: 'craft-helpers.js', globalKey: '__CRAFT_HELPERS', sourceKind: 'js' }),
+  Object.freeze({ id: 'acquire-helpers', file: 'acquire-helpers.js', globalKey: '__ACQUIRE_HELPERS', sourceKind: 'ts' }),
+]);
+
+const DEFAULT_PLAYBOOK_ACCOUNTING: PlaybookAccountingSpec = Object.freeze({
+  maxWriteCalls: LIMITS.RUN_SCRIPT_PLAYBOOK_MAX_WRITE_CALLS,
+  maxReadCalls: LIMITS.RUN_SCRIPT_PLAYBOOK_MAX_READ_CALLS,
+  maxSayCalls: LIMITS.SCRIPT_MAX_SAY_CALLS,
+});
+
+/**
+ * Declarative registry driving playbook assembly, helper/catalog slicing, locale inlining,
+ * override composition, and per-playbook UTF-8 preload byte budgets.
+ */
+export const PLAYBOOK_DESCRIPTORS: Readonly<Record<PlaybookId, PlaybookDescriptor>> = deepFreeze({
+  survey: {
+    id: 'survey',
+    category: 'sense',
+    helpers: ['core-helpers', 'box-helpers', 'mining-helpers', 'container-helpers'],
+    catalogs: ['item-catalog', 'item-catalog-extra', 'block-classes', 'protocol'],
+    locale: false,
+    composes: [],
+    budgetBytes: 102_000,
+    accounting: DEFAULT_PLAYBOOK_ACCOUNTING,
+    localeKeys: [],
+  },
+  gather: {
+    id: 'gather',
+    category: 'resource',
+    helpers: ['core-helpers', 'box-helpers', 'mining-helpers'],
+    catalogs: ['item-catalog', 'item-catalog-extra', 'survival-catalogs', 'block-classes', 'protocol'],
+    locale: true,
+    composes: [],
+    budgetBytes: 115_000,
+    accounting: DEFAULT_PLAYBOOK_ACCOUNTING,
+    localeKeys: ['formatItemZh', 'gather_flora', 'gather_start'],
+  },
+  travel: {
+    id: 'travel',
+    category: 'mobility',
+    helpers: ['core-helpers', 'box-helpers'],
+    catalogs: ['item-catalog', 'protocol'],
+    locale: false,
+    composes: [],
+    budgetBytes: 83_000,
+    accounting: DEFAULT_PLAYBOOK_ACCOUNTING,
+    localeKeys: [],
+  },
+  transfer: {
+    id: 'transfer',
+    category: 'inventory',
+    helpers: ['core-helpers', 'box-helpers', 'container-helpers'],
+    catalogs: ['item-catalog', 'survival-catalogs', 'protocol'],
+    locale: false,
+    composes: [],
+    budgetBytes: 105_000,
+    accounting: DEFAULT_PLAYBOOK_ACCOUNTING,
+    localeKeys: [],
+  },
+  sustain: {
+    id: 'sustain',
+    category: 'readiness',
+    helpers: ['core-helpers', 'container-helpers', 'craft-helpers', 'acquire-helpers'],
+    catalogs: ['item-catalog', 'protocol'],
+    locale: false,
+    composes: [],
+    budgetBytes: 115_000,
+    accounting: DEFAULT_PLAYBOOK_ACCOUNTING,
+    localeKeys: [],
+  },
+  produce: {
+    id: 'produce',
+    category: 'production',
+    helpers: ['core-helpers', 'container-helpers', 'craft-helpers'],
+    catalogs: ['item-catalog', 'smelt-catalog', 'survival-catalogs', 'protocol'],
+    locale: true,
+    composes: [],
+    budgetBytes: 120_000,
+    accounting: DEFAULT_PLAYBOOK_ACCOUNTING,
+    localeKeys: ['formatItemZh', 'produce_prep'],
+  },
+  place: {
+    id: 'place',
+    category: 'construction',
+    helpers: ['core-helpers', 'box-helpers'],
+    catalogs: ['item-catalog', 'protocol'],
+    locale: false,
+    composes: [],
+    budgetBytes: 80_000,
+    accounting: DEFAULT_PLAYBOOK_ACCOUNTING,
+    localeKeys: [],
+  },
+  tend: {
+    id: 'tend',
+    category: 'stewardship',
+    helpers: ['core-helpers'],
+    catalogs: ['item-catalog', 'survival-catalogs', 'protocol'],
+    locale: false,
+    composes: [],
+    budgetBytes: 89_000,
+    accounting: DEFAULT_PLAYBOOK_ACCOUNTING,
+    localeKeys: [],
+  },
+});
+
+const JS_HELPER_FILE_SET = new Set<string>(['helpers.js']);
+for (const desc of Object.values(PLAYBOOK_DESCRIPTORS)) {
+  for (const helperId of desc.helpers) {
+    const meta = PLAYBOOK_HELPER_REGISTRY.find((h) => h.id === helperId);
+    if (meta && meta.sourceKind === 'js') JS_HELPER_FILE_SET.add(meta.file);
+  }
+}
+
+/**
+ * Zero-import JS helper files under `src/runner/playbooks/`, dynamically derived from PLAYBOOK_DESCRIPTORS.
+ */
+export const PLAYBOOK_HELPER_FILES: readonly string[] = Object.freeze([...JS_HELPER_FILE_SET].sort());
+
+/**
+ * All zero-import JS files under `src/runner/playbooks/` (8 playbooks + declared JS helpers),
+ * dynamically derived with no hardcoded file count.
+ */
+export const PLAYBOOK_ALL_FILES: readonly string[] = Object.freeze(
+  [...PLAYBOOK_ID_TUPLE.map((id) => `${id}.js`), ...PLAYBOOK_HELPER_FILES].sort()
+);
+
+/**
+ * Safely look up a declarative playbook descriptor (prototype keys return null).
+ */
+export function getPlaybookDescriptor(id: unknown): PlaybookDescriptor | null {
+  return typeof id === 'string' && Object.hasOwn(PLAYBOOK_DESCRIPTORS, id)
+    ? PLAYBOOK_DESCRIPTORS[id as PlaybookId]
+    : null;
+}
 
 export interface BoxBounds {
   min: Vec3Like;

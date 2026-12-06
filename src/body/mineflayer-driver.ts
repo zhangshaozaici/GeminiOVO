@@ -23,6 +23,7 @@ import {
 import { PlacementVerifier } from './placement-verifier.js';
 import { ActionTxnManager, deriveOperationContext } from './action-txn.js';
 import { cancelHeldUse, sendArmSwing, sendBlockPlace } from './protocol/input-763.js';
+import { canWriteClientPacket, writeClientPacket } from './protocol/protocol-adapter.js';
 import { createDig763Plugin } from './protocol/dig-763.js';
 import { createPickupController, dropApproachKey } from './inventory/pickup.js';
 import { journeyHints } from './world/tactical-context.js';
@@ -516,7 +517,19 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
       if (this.createBotImpl === mineflayer.createBot) {
         opts.plugins = {
           ...this.plugins,
-          physics: createGuardedPhysicsPlugin(),
+          physics: createGuardedPhysicsPlugin({
+            onWarning: (drift) => {
+              this.emit('trace', {
+                epoch: this.epoch,
+                cat: 'protocol',
+                event: 'protocol_drift',
+                level: 'warn',
+                ok: false,
+                reason: drift.target,
+                detail: drift,
+              });
+            },
+          }),
           digging: createDig763Plugin({
             ledger: this.ledger,
             body: this,
@@ -605,11 +618,10 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
     if (!s || s.ended || s.quickBarSynced !== false) return;
     const rawSlot = bot?.quickBarSlot;
     const hb = typeof rawSlot === 'number' && Number.isInteger(rawSlot) && rawSlot >= 0 && rawSlot <= 8 ? rawSlot : 0;
-    const client = bot?._client;
-    if (bot && typeof client?.write === 'function') {
+    if (bot && canWriteClientPacket(bot)) {
       const w: unknown = op
-        ? dispatchOp(op, () => client.write('held_item_slot', { slotId: hb }))
-        : client.write('held_item_slot', { slotId: hb });
+        ? dispatchOp(op, () => writeClientPacket(bot, 'held_item_slot', { slotId: hb }))
+        : writeClientPacket(bot, 'held_item_slot', { slotId: hb });
       if (w !== false) {
         bot.quickBarSlot = hb;
         bot.updateHeldItem?.();

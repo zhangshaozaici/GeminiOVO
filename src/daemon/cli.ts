@@ -16,7 +16,12 @@ import { BlockWritePolicy, CommandPolicy, OwnerRegistry } from '../policy/index.
 import { createMineflayerDriver, MineflayerAdapter } from '../body/index.js';
 import { ChildProcessEngine, ScriptRunner } from '../runner/index.js';
 import { DaemonCore } from './daemon-core.js';
-import { PrivateHttpServer } from './http-server.js';
+import {
+  PrivateHttpServer,
+  formatLoopbackHostPort,
+  normalizeLoopbackHost,
+  type LoopbackBindHost,
+} from './http-server.js';
 import { loadProfiles, resolveProfileEndpoint } from './profile-store.js';
 
 const MAX_STDERR_LINE_CHARS = 4096;
@@ -141,6 +146,16 @@ export async function releaseDaemonLock(lockPath: string | null, ownerPid = proc
   }
 }
 
+export function resolveDaemonBindHost(env: NodeJS.ProcessEnv = process.env): LoopbackBindHost {
+  const raw = env.GEMINI_OVO_DAEMON_HOST?.trim();
+  const candidate = raw && raw.length > 0 ? raw : LIMITS.DEFAULT_DAEMON_HOST;
+  const normalized = normalizeLoopbackHost(candidate);
+  if (!normalized) {
+    throw new TypeError(`GEMINI_OVO_DAEMON_HOST must be a loopback address (got "${candidate}").`);
+  }
+  return normalized;
+}
+
 export function resolveDaemonReconnectConfig(env: NodeJS.ProcessEnv = process.env): false | { maxAttempts: number; baseDelayMs: number; maxDelayMs: number } {
   if (env.GEMINI_OVO_RECONNECT === '0') return false;
   const parsePosInt = (raw: string | undefined, fallback: number): number => {
@@ -202,8 +217,11 @@ if (process.env.GEMINI_OVO_DAEMON_LIB_ONLY !== '1') {
   };
 
   try {
-    const host = process.env.GEMINI_OVO_DAEMON_HOST;
+    const host = resolveDaemonBindHost(process.env);
     const port = Number(process.env.GEMINI_OVO_DAEMON_PORT ?? LIMITS.DEFAULT_DAEMON_PORT);
+    if (!Number.isSafeInteger(port) || port < 0 || port > 65535) {
+      throw new RangeError('GEMINI_OVO_DAEMON_PORT must be an integer in 0..65535.');
+    }
     const lockPath = resolveDaemonLockPath(port, process.env);
     if (lockPath) {
       const lockRes = await acquireDaemonLock({ lockPath, port });
@@ -290,7 +308,7 @@ if (process.env.GEMINI_OVO_DAEMON_LIB_ONLY !== '1') {
         memoryDir,
       });
       server.attachCore(core);
-      console.error(`GeminiOVO Daemon listening on 127.0.0.1:${server.port} (pid=${process.pid})`);
+      console.error(`GeminiOVO Daemon listening on ${formatLoopbackHostPort(server.host, server.port)} (pid=${process.pid})`);
     }
   } catch (err: unknown) {
     await server?.close().catch(() => {});

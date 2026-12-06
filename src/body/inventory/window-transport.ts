@@ -19,6 +19,11 @@ import {
   type WindowLike,
 } from '../protocol/types.js';
 import {
+  canWriteClientPacket,
+  clientChannel,
+  writeClientPacket,
+} from '../protocol/protocol-adapter.js';
+import {
   DIG_CLICK_TIMEOUT,
   DRAINING_CONTAINERS,
   PROCESSING_CONTAINERS,
@@ -140,12 +145,12 @@ export function closeAbandonedPacketWindow(
   bot: MineflayerBotLike | null | undefined,
   windowId: number | null | undefined,
 ): boolean {
-  if (windowId == null || typeof bot?._client?.write !== 'function') return false;
+  if (windowId == null || !canWriteClientPacket(bot)) return false;
   const winState = resolveWinState(s);
   const prev = winState ? (winState.closingWindowId ?? null) : null;
   if (winState) winState.closingWindowId = windowId;
   try {
-    const written: unknown = bot._client.write('close_window', { windowId });
+    const written: unknown = writeClientPacket(bot, 'close_window', { windowId });
     return written !== false;
   } catch {
     return false;
@@ -166,7 +171,7 @@ export function closeWindowSafely(
   const prev = winState ? (winState.closingWindowId ?? null) : null;
   const prevTracker = winState ? (winState.closingWindowTracker ?? null) : null;
   const tracker = { sawWrite: false, failed: false };
-  const client = bot?._client;
+  const client = clientChannel(bot);
   const currentWrite = typeof client?.write === 'function'
     ? (client.write as (this: unknown, type: string, data?: UnknownRecord, ...rest: unknown[]) => unknown)
     : null;

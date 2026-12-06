@@ -30,6 +30,7 @@ import type { DispatchContextLike } from '../world/types.js';
 import { handSlot, readAuthoritativeItems } from '../inventory/player-slots.js';
 import { itemVariantKey } from '../inventory/capacity.js';
 import { compilePlacementSpec } from '../world/placement-spec.js';
+import { canWriteClientPacket, clientChannel, writeClientPacket } from '../protocol/protocol-adapter.js';
 import {
   DIRT_CLASS_BLOCKS,
   HAZARDOUS_DIG_BLOCKS,
@@ -309,9 +310,9 @@ export class DigAndPlaceDriver {
   sendLookPacket(yaw: number, pitch: number, op: OperationContextLike): void {
     const bot = op.bot;
     op.guard?.();
-    if (!bot?.entity || typeof bot._client?.write !== 'function') return;
+    if (!bot?.entity || !canWriteClientPacket(bot)) return;
     bot.entity.yaw = yaw; bot.entity.pitch = pitch;
-    if (dispatchInput<unknown>(dispatchCtx(op), () => bot._client?.write('look', {
+    if (dispatchInput<unknown>(dispatchCtx(op), () => writeClientPacket(bot, 'look', {
       yaw: (Math.PI - yaw) * 180 / Math.PI,
       pitch: -pitch * 180 / Math.PI, onGround: !!bot.entity?.onGround,
     })) === false)
@@ -1210,7 +1211,7 @@ export class DigAndPlaceDriver {
             if (!breathRecovered) {
               const breathBudget = Math.min(450, Math.max(0, deadline - Date.now()));
               if (breathBudget > 0) {
-                await this.driver.waitForCondition(op, checkBreathOk, breathBudget, [[bot, 'physicsTick'], [bot._client, 'entity_metadata']]);
+                await this.driver.waitForCondition(op, checkBreathOk, breathBudget, [[bot, 'physicsTick'], [clientChannel(bot), 'entity_metadata']]);
                 breathRecovered = checkBreathOk();
               }
             }

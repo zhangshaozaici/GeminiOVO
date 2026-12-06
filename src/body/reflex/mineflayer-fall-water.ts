@@ -1,6 +1,12 @@
 import { isDeepStrictEqual } from 'node:util';
 import { handSlot } from '../inventory/player-slots.js';
 import { computeLookAngles, sendPositionLookSync, sendUseItem } from '../protocol/input-763.js';
+import {
+  EFFECT_IDS_1201,
+  clientChannel,
+  decodeDimensionTypes1201,
+  writeClientPacket,
+} from '../protocol/protocol-adapter.js';
 import { FallWaterReflex } from './fall-water.js';
 import {
   isRecord,
@@ -100,31 +106,7 @@ interface PacketCapture {
 // 1.20.1's registry keeps minY/height but discards ultrawarm. Retain the
 // server's dimension TYPE table, never infer it from a biome or level name.
 export function readDimensionTypes(codec: unknown): Map<string, DimensionTypeInfo> {
-  const rootVal = isRecord(codec) && isRecord(codec.value) ? codec.value : null;
-  const dimType = rootVal && isRecord(rootVal['minecraft:dimension_type']) ? rootVal['minecraft:dimension_type'] : null;
-  const v1 = dimType && isRecord(dimType.value) ? dimType.value : null;
-  const v2 = v1 && isRecord(v1.value) ? v1.value : null;
-  const v3 = v2 && isRecord(v2.value) ? v2.value : null;
-  const entries = v3 ? v3.value : null;
-  const types = new Map<string, DimensionTypeInfo>();
-  for (const entry of Array.isArray(entries) ? entries : []) {
-    if (!isRecord(entry) || !isRecord(entry.name) || typeof entry.name.value !== 'string') continue;
-    const dimName = entry.name.value.replace(/^minecraft:/, '');
-    const elem = isRecord(entry.element) && isRecord(entry.element.value) ? entry.element.value : {};
-    const ultraField = isRecord(elem.ultrawarm) ? elem.ultrawarm : null;
-    if (ultraField?.type !== 'byte' || (ultraField.value !== 0 && ultraField.value !== 1)) continue;
-    const ultrawarm = ultraField.value === 1;
-    const bedField = isRecord(elem.bed_works) ? elem.bed_works : null;
-    const bedWorks = bedField?.type === 'byte' && (bedField.value === 0 || bedField.value === 1)
-      ? bedField.value === 1
-      : (!ultrawarm && dimName !== 'the_end' && dimName !== 'the_nether');
-    const anchorField = isRecord(elem.respawn_anchor_works) ? elem.respawn_anchor_works : null;
-    const respawnAnchorWorks = anchorField?.type === 'byte' && (anchorField.value === 0 || anchorField.value === 1)
-      ? anchorField.value === 1
-      : (dimName === 'the_nether' || ultrawarm);
-    types.set(dimName, { ultrawarm, bedWorks, respawnAnchorWorks });
-  }
-  return types;
+  return decodeDimensionTypes1201(codec);
 }
 
 const resolveUltrawarm = (v: unknown): unknown => (isRecord(v) ? v.ultrawarm : v);
@@ -140,8 +122,8 @@ const hasFallPhysicsEffect = (bot: ReflexBotLike, e: ReflexEntityLike): boolean 
   const effMap = e?.effects;
   if (!isRecord(effMap)) return false;
   const reg = bot.registry?.effectsByName;
-  const levId = reg?.levitation?.id ?? 25;
-  const slowId = reg?.slow_falling?.id ?? 28;
+  const levId = reg?.levitation?.id ?? EFFECT_IDS_1201.LEVITATION;
+  const slowId = reg?.slow_falling?.id ?? EFFECT_IDS_1201.SLOW_FALLING;
   for (const [k, eff] of Object.entries(effMap)) {
     const effRec = isRecord(eff) ? eff : null;
     const id = effRec?.id ?? Number(k);
@@ -195,7 +177,7 @@ export class MineflayerFallWater {
   ping(packet: PlayerInfoLatencyPacket | null | undefined, now: number): void {
     const bot = this.session?.bot;
     if (!bot || !packet) return;
-    const uuid = bot.player?.uuid ?? bot._client?.uuid;
+    const uuid = bot.player?.uuid ?? clientChannel(bot)?.uuid;
     if (!uuid || !packet.action?.update_latency) return;
     const ms = packet.data?.find(p => p.uuid === uuid)?.latency;
     if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return;
@@ -344,7 +326,7 @@ export class MineflayerFallWater {
     this.swap = { src: slot, dst: selected, previous: ledger.item(selected), seq: ledger.seq };
     // One vanilla number-key swap. As in Mineflayer's _syncWindow, an obsolete
     // state ID requests full server reconciliation, without an optimistic edit.
-    const result = this.capture('window_click', () => bot._client?.write?.('window_click', {
+    const result = this.capture('window_click', () => writeClientPacket(bot, 'window_click', {
       windowId: 0, stateId: -1, slot, mouseButton: selected - 36, mode: 2, changedSlots: [], cursorItem: { present: false },
     }));
     if (result === 'notSent') this.swap = null;
@@ -391,7 +373,7 @@ export class MineflayerFallWater {
     const { yaw, pitch } = computeLookAngles({ x: p.x, y: p.y + (e.eyeHeight ?? 1.62), z: p.z }, aim);
     // Typed 1.20.1 bucket uses the server's ray, not block_place. TCP order:
     // pin selected hand, send this physics step's feet AND ray, then use once.
-    if (this.capture('held_item_slot', () => bot._client?.write?.('held_item_slot', { slotId: slot - 36 })) !== 'sent') return 'notSent';
+    if (this.capture('held_item_slot', () => writeClientPacket(bot, 'held_item_slot', { slotId: slot - 36 })) !== 'sent') return 'notSent';
     if (this.capture('position_look', () => sendPositionLookSync(bot, { position: p, yaw, pitch, onGround: e.onGround === true })) !== 'sent') return 'notSent';
     if (!held() || !poseUnchanged() || !this.valid()) return 'notSent';
     return this.capture('use_item', () => sendUseItem(bot, { hand: 0, instant: true }));

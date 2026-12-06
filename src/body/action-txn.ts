@@ -18,6 +18,7 @@ import type {
   WindowLike,
 } from './protocol/types.js';
 import { asRecord, asString, errorMessage } from './protocol/types.js';
+import { offClientPacket, onClientPacket } from './protocol/protocol-adapter.js';
 
 const MAX_WINDOW_TITLE_LEN = 128;
 const BED_ACTIONBAR_MAP: Record<string, { kind: 'reject' | 'confirm'; reason: string }> = {
@@ -1567,9 +1568,9 @@ export class ActionTxnManager {
     body.on?.('death', onDeath);
     body.on?.('lifecycle', onLifecycle);
     body.on?.('chunkUnload', onBodyChunkUnload);
-    rawBot?._client?.on?.('open_window', onOpenWindowPacket);
-    rawBot?._client?.on?.('open_horse_window', onOpenWindowPacket);
-    rawBot?._client?.on?.('unload_chunk', onBodyChunkUnload);
+    onClientPacket(rawBot, 'open_window', onOpenWindowPacket);
+    onClientPacket(rawBot, 'open_horse_window', onOpenWindowPacket);
+    onClientPacket(rawBot, 'unload_chunk', onBodyChunkUnload);
     rawBot?.on?.('windowOpen', onWindowOpen);
     rawBot?.on?.('mount', onVehicleChange);
     rawBot?.on?.('dismount', onVehicleChange);
@@ -1597,9 +1598,9 @@ export class ActionTxnManager {
       body.off?.('death', onDeath);
       body.off?.('lifecycle', onLifecycle);
       body.off?.('chunkUnload', onBodyChunkUnload);
-      rawBot?._client?.off?.('open_window', onOpenWindowPacket);
-      rawBot?._client?.off?.('open_horse_window', onOpenWindowPacket);
-      rawBot?._client?.off?.('unload_chunk', onBodyChunkUnload);
+      offClientPacket(rawBot, 'open_window', onOpenWindowPacket);
+      offClientPacket(rawBot, 'open_horse_window', onOpenWindowPacket);
+      offClientPacket(rawBot, 'unload_chunk', onBodyChunkUnload);
       rawBot?.off?.('windowOpen', onWindowOpen);
       rawBot?.off?.('mount', onVehicleChange);
       rawBot?.off?.('dismount', onVehicleChange);

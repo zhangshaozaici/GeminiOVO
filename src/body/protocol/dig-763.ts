@@ -23,6 +23,11 @@ import {
   type SequenceCounterInput,
 } from './input-763.js';
 import {
+  offClientPacket,
+  onClientPacket,
+  unpackMultiBlockChange1201,
+} from './protocol-adapter.js';
+import {
   asRecord,
   errorMessage,
   type BlockLike,
@@ -161,36 +166,7 @@ function normalToFace(digFace: Vec3Like | null | undefined): number {
 }
 
 function parseMultiBlockEntries(packet: unknown): Array<{ pos: { x: number; y: number; z: number }; stateId: number | null }> {
-  const pkt = asRecord(packet);
-  const c = asRecord(pkt?.chunkCoordinates);
-  const records = pkt?.records;
-  if (!c || typeof c.x !== 'number' || typeof c.y !== 'number' || typeof c.z !== 'number' || !Array.isArray(records)) return [];
-  const out: Array<{ pos: { x: number; y: number; z: number }; stateId: number | null }> = [];
-  for (const record of records) {
-    if (typeof record === 'bigint' || typeof record === 'number') {
-      const r = BigInt(record);
-      const lx = Number((r >> 8n) & 15n);
-      const lz = Number((r >> 4n) & 15n);
-      const ly = Number(r & 15n);
-      out.push({
-        pos: { x: c.x * 16 + lx, y: c.y * 16 + ly, z: c.z * 16 + lz },
-        stateId: Number(r >> 12n),
-      });
-    } else {
-      const rec = asRecord(record);
-      if (rec && typeof rec.horizontalPos === 'number' && typeof rec.y === 'number') {
-        const lx = (rec.horizontalPos >> 4) & 0x0f;
-        const lz = rec.horizontalPos & 0x0f;
-        const ly = rec.y;
-        const stateId = typeof rec.blockId === 'number' ? rec.blockId : (typeof rec.stateId === 'number' ? rec.stateId : null);
-        out.push({
-          pos: { x: c.x * 16 + lx, y: ly, z: c.z * 16 + lz },
-          stateId,
-        });
-      }
-    }
-  }
-  return out;
+  return unpackMultiBlockChange1201(packet);
 }
 
 function resolveBlockName(bot: MineflayerBotLike | null | undefined, stateId: number | null): string | null {
@@ -338,7 +314,7 @@ export function createDig763Controller(bot: MineflayerBotLike, options: Dig763Op
       ackWatermark = seqId;
     }
   };
-  bot._client?.on?.('acknowledge_player_digging', onAckPacket);
+  onClientPacket(bot, 'acknowledge_player_digging', onAckPacket);
 
   function computeDigTime(block: BlockLike | null | undefined): number {
     if (!block) return Infinity;
@@ -530,9 +506,9 @@ export function createDig763Controller(bot: MineflayerBotLike, options: Dig763Op
       if (toolWatcherCleaned) return;
       toolWatcherCleaned = true;
       bot.off?.('heldItemChanged', onHeldToolCheck);
-      bot._client?.off?.('held_item_slot', onHeldToolCheck);
-      bot._client?.off?.('set_slot', onSlotPacket);
-      bot._client?.off?.('window_items', onSlotPacket);
+      offClientPacket(bot, 'held_item_slot', onHeldToolCheck);
+      offClientPacket(bot, 'set_slot', onSlotPacket);
+      offClientPacket(bot, 'window_items', onSlotPacket);
       body?.off?.('serverInventory', onHeldToolCheck);
     };
 
@@ -665,9 +641,9 @@ export function createDig763Controller(bot: MineflayerBotLike, options: Dig763Op
       clearDigTimers();
       clearConfirmTimer();
       detachToolWatchers();
-      bot._client?.off?.('block_change', onBlockChange);
-      bot._client?.off?.('multi_block_change', onMultiBlockChange);
-      bot._client?.off?.('respawn', onRespawn);
+      offClientPacket(bot, 'block_change', onBlockChange);
+      offClientPacket(bot, 'multi_block_change', onMultiBlockChange);
+      offClientPacket(bot, 'respawn', onRespawn);
       bot.off?.('death', onDeath);
       bot.off?.('respawn', onRespawn);
       bot.off?.('end', onEnd);
@@ -816,9 +792,9 @@ export function createDig763Controller(bot: MineflayerBotLike, options: Dig763Op
       face = resolvedFace;
       initialTool = heldToolSnapshot(bot, ledger);
 
-      bot._client?.on?.('block_change', onBlockChange);
-      bot._client?.on?.('multi_block_change', onMultiBlockChange);
-      bot._client?.on?.('respawn', onRespawn);
+      onClientPacket(bot, 'block_change', onBlockChange);
+      onClientPacket(bot, 'multi_block_change', onMultiBlockChange);
+      onClientPacket(bot, 'respawn', onRespawn);
       bot.on?.('death', onDeath);
       bot.on?.('respawn', onRespawn);
       bot.on?.('end', onEnd);
@@ -829,9 +805,9 @@ export function createDig763Controller(bot: MineflayerBotLike, options: Dig763Op
       signal?.addEventListener?.('abort', onAbortSignal, { once: true });
 
       bot.on?.('heldItemChanged', onHeldToolCheck);
-      bot._client?.on?.('held_item_slot', onHeldToolCheck);
-      bot._client?.on?.('set_slot', onSlotPacket);
-      bot._client?.on?.('window_items', onSlotPacket);
+      onClientPacket(bot, 'held_item_slot', onHeldToolCheck);
+      onClientPacket(bot, 'set_slot', onSlotPacket);
+      onClientPacket(bot, 'window_items', onSlotPacket);
       body?.on?.('serverInventory', onHeldToolCheck);
 
       let sentStart: unknown;
@@ -1057,7 +1033,7 @@ export function createDig763Controller(bot: MineflayerBotLike, options: Dig763Op
     if (destroyed) return;
     destroyed = true;
     stopDigging();
-    bot._client?.off?.('acknowledge_player_digging', onAckPacket);
+    offClientPacket(bot, 'acknowledge_player_digging', onAckPacket);
   }
 
   return {

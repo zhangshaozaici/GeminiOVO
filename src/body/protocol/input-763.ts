@@ -1,5 +1,10 @@
 import { Vec3 } from 'vec3';
 import { ContractError, ERROR_CODES as E } from '../../contracts/index.js';
+import {
+  canWriteClientPacket,
+  clientChannel,
+  writeClientPacket,
+} from './protocol-adapter.js';
 import type { EntityLike, MineflayerBotLike, UnknownRecord, Vec3Like } from './types.js';
 
 export interface SequenceCounter {
@@ -187,11 +192,11 @@ export function sendPositionLookSync(
     entity.yaw = yaw;
     entity.pitch = pitch;
   }
-  if (typeof bot?._client?.write !== 'function') {
+  if (!canWriteClientPacket(bot)) {
     throw new ContractError(E.NOT_CONNECTED, 'Bot client writer is unavailable for position_look.');
   }
   const wire = toWireDegrees(yaw, pitch);
-  return bot._client.write('position_look', {
+  return writeClientPacket(bot, 'position_look', {
     x: pos.x,
     y: pos.y,
     z: pos.z,
@@ -208,7 +213,7 @@ export function sendBlockDig(
   bot: MineflayerBotLike | null | undefined,
   { status, pos = null, location = null, face = undefined, normal = null, sequence = undefined, counter = null }: SendBlockDigOptions = {},
 ): unknown {
-  if (typeof bot?._client?.write !== 'function') {
+  if (!canWriteClientPacket(bot)) {
     throw new ContractError(E.NOT_CONNECTED, 'Bot client writer is unavailable for block_dig.');
   }
   if (typeof status !== 'number' || !Number.isInteger(status)) {
@@ -225,7 +230,7 @@ export function sendBlockDig(
       ? faceNormalToDirection(normal)
       : 1;
   const seq = sequence !== undefined ? sequence : (status === 5 ? 0 : nextSequenceId(bot, counter));
-  return bot._client.write('block_dig', {
+  return writeClientPacket(bot, 'block_dig', {
     status,
     location: loc,
     face: resolvedFace,
@@ -240,7 +245,7 @@ export function sendBlockPlace(
   bot: MineflayerBotLike | null | undefined,
   { pos, normal, cursor = { x: 0.5, y: 0.5, z: 0.5 }, hand = 0, insideBlock = false, sequence = undefined, counter = null }: SendBlockPlaceOptions = {},
 ): unknown {
-  if (typeof bot?._client?.write !== 'function') {
+  if (!canWriteClientPacket(bot)) {
     throw new ContractError(E.NOT_CONNECTED, 'Bot client writer is unavailable for block_place.');
   }
   if (!pos) {
@@ -248,7 +253,7 @@ export function sendBlockPlace(
   }
   const direction = faceNormalToDirection(normal);
   const seq = sequence !== undefined ? sequence : nextSequenceId(bot, counter);
-  return bot._client.write('block_place', {
+  return writeClientPacket(bot, 'block_place', {
     location: new Vec3(pos.x, pos.y, pos.z),
     direction,
     hand: hand === 1 ? 1 : 0,
@@ -276,7 +281,7 @@ export function sendUseItem(
       ? (bot.activateItem as (offHand?: boolean) => unknown)
       : null;
     if (activateItem && bot) {
-      const client = bot._client;
+      const client = clientChannel(bot);
       if (typeof client?.write === 'function') {
         const desc = Object.getOwnPropertyDescriptor(client, 'write');
         const canWrap = !desc || desc.writable || desc.configurable;
@@ -303,8 +308,8 @@ export function sendUseItem(
       }
       return activateItem.call(bot, offHand);
     }
-    if (typeof bot?._client?.write === 'function') {
-      return bot._client.write('use_item', { hand: offHand ? 1 : 0, sequence: resolveSeq() });
+    if (canWriteClientPacket(bot)) {
+      return writeClientPacket(bot, 'use_item', { hand: offHand ? 1 : 0, sequence: resolveSeq() });
     }
     throw new ContractError(E.NOT_CONNECTED, 'Neither bot.activateItem nor _client.write is available.');
   } finally {
@@ -326,7 +331,7 @@ export function sendUseEntity(
     throw new ContractError(E.BAD_ARGUMENT, 'Valid target entity with integer id is required.');
   }
   const offHand = hand === 1 ? 1 : 0;
-  if (typeof bot?._client?.write === 'function') {
+  if (canWriteClientPacket(bot)) {
     const payload: UnknownRecord = {
       target: entity.id,
       mouse: localPoint ? 2 : 0,
@@ -334,7 +339,7 @@ export function sendUseEntity(
       hand: offHand,
       sneaking: Boolean(sneaking),
     };
-    return bot._client.write('use_entity', payload);
+    return writeClientPacket(bot, 'use_entity', payload);
   }
   if (typeof bot?.useOn === 'function') {
     return bot.useOn(entity as EntityLike);
@@ -371,9 +376,9 @@ export function cancelHeldUse(
       if ('usingHeldItem' in bot) bot.usingHeldItem = false;
       return true;
     }
-    if (typeof bot._client?.write === 'function') {
+    if (canWriteClientPacket(bot)) {
       bot.quickBarSlot = nextSlot;
-      bot._client.write('held_item_slot', { slotId: nextSlot });
+      writeClientPacket(bot, 'held_item_slot', { slotId: nextSlot });
       if ('usingHeldItem' in bot) bot.usingHeldItem = false;
       return true;
     }
@@ -391,8 +396,8 @@ export function cancelHeldUse(
  */
 export function sendArmSwing(bot: MineflayerBotLike | null | undefined, hand: number | string = 0): boolean {
   const handCode = hand === 1 || hand === 'offhand' || hand === 'left' ? 1 : 0;
-  if (typeof bot?._client?.write === 'function') {
-    bot._client.write('arm_animation', { hand: handCode });
+  if (canWriteClientPacket(bot)) {
+    writeClientPacket(bot, 'arm_animation', { hand: handCode });
     return true;
   }
   if (typeof bot?.swingArm === 'function') {

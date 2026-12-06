@@ -16,6 +16,7 @@ import type { TerrainCellDesc, TerrainViewLike as NavTerrainViewLike } from '../
 import { occupiedByEntity } from '../../placement-verifier.js';
 import { compilePlacementSpec, resolveItemToPlacementBlocks } from '../../world/placement-spec.js';
 import { computeLookAngles, sendPositionLookSync } from '../../protocol/input-763.js';
+import { canWriteClientPacket, clientChannel } from '../../protocol/protocol-adapter.js';
 import {
   asFiniteNumber,
   asRecord,
@@ -416,7 +417,7 @@ export async function reconcilePlacementSlot(
   if (alreadyObserved) return;
   const beforeItem = driver.ledger?.item?.(activeSlot) ?? null;
   if (!beforeItem || beforeItem.name !== heldName) return;
-  const client = bot?._client;
+  const client = clientChannel(bot);
   if (typeof client?.on !== 'function' || typeof client?.off !== 'function') return;
   const startSeq = driver.session?.slotReceipt ?? 0;
   const beforeCount = beforeItem.count ?? 0;
@@ -1156,7 +1157,7 @@ export function recordFiredShot(
 
 export async function lookAtSyncOrWire(driver: UseDriverLike, op: UseOpLike, point: Vec3Like): Promise<void> {
   const { bot } = op;
-  if (typeof bot?._client?.write === 'function') {
+  if (canWriteClientPacket(bot)) {
     const { yaw, pitch } = computeLookAngles(eyePosOf(bot), point);
     sendPositionLookSync(bot, {
       position: bot.entity.position,
@@ -1171,7 +1172,7 @@ export async function lookAtSyncOrWire(driver: UseDriverLike, op: UseOpLike, poi
 
 export async function lookYawPitchSyncOrWire(driver: UseDriverLike, op: UseOpLike, yaw: number, pitch: number): Promise<void> {
   const { bot } = op;
-  if (typeof bot?._client?.write === 'function') {
+  if (canWriteClientPacket(bot)) {
     sendPositionLookSync(bot, {
       position: bot.entity.position,
       yaw,

@@ -6,6 +6,7 @@ import { getLoadedColumn, readSectionStateId } from './world-query/section-index
 import { sectionCoord } from './world-query/sphere-aabb.js';
 import type { UnknownRecord, Vec3Like } from './protocol/types.js';
 import { asRecord, asString, errorMessage } from './protocol/types.js';
+import { offClientPacket, onClientPacket } from './protocol/protocol-adapter.js';
 
 export interface SlotEntrySnapshotLike {
   state?: string;
@@ -378,10 +379,6 @@ export interface BodyBotLike {
   foodSaturation?: number;
   on?: (ev: string, fn: (...args: unknown[]) => void) => unknown;
   off?: (ev: string, fn: (...args: unknown[]) => void) => unknown;
-  _client?: {
-    on?: (ev: string, fn: (...args: unknown[]) => void) => unknown;
-    off?: (ev: string, fn: (...args: unknown[]) => void) => unknown;
-  };
 }
 
 export function resolveBodyBot(body: unknown): BodyBotLike | null {
@@ -777,13 +774,13 @@ export class PlacementVerifier {
     bot.on?.('chunkColumnUnload', onColUnload);
     bot.on?.('death', onDeath);
     bot.on?.('respawn', onRespawn);
-    bot._client?.on?.('unload_chunk', onUnloadChunk);
+    onClientPacket(bot, 'unload_chunk', onUnloadChunk);
     this.#botLifecycleTarget = bot;
     this.#botLifecycleCleanup = () => {
       bot.off?.('chunkColumnUnload', onColUnload);
       bot.off?.('death', onDeath);
       bot.off?.('respawn', onRespawn);
-      bot._client?.off?.('unload_chunk', onUnloadChunk);
+      offClientPacket(bot, 'unload_chunk', onUnloadChunk);
     };
   }
 

@@ -9,7 +9,7 @@ import {
   type SnapshotLike,
   type UnknownRecord,
 } from '../types.js';
-import { SIGHT_LINES, bareName, separation } from './templates.js';
+import { bareName, getChatTemplates, separation } from './templates.js';
 
 export interface TacticalBlockLike {
   block?: unknown;
@@ -92,7 +92,7 @@ export function tacticalSightings(frame: TacticalNarratorFrame | null | undefine
 
 export interface TacticalSightingFact {
   name: string;
-  lines: string[];
+  lines: readonly string[];
   silent: unknown;
   significance: number;
   episode: string;
@@ -101,16 +101,20 @@ export interface TacticalSightingFact {
 export function collectTacticalTransitionSightings(
   prevFrame: TacticalNarratorFrame | null | undefined,
   nextFrame: TacticalNarratorFrame | null | undefined,
+  opts?: { locale?: string },
 ): TacticalSightingFact[] {
   if (!nextFrame) return [];
+  const sightLines = getChatTemplates(opts?.locale).sight;
   const sameScope = prevFrame?.epoch === nextFrame.epoch && prevFrame?.dimension === nextFrame.dimension;
   const previous = tacticalSightings(sameScope ? prevFrame : null);
   const out: TacticalSightingFact[] = [];
   for (const [episode, name] of tacticalSightings(nextFrame)) {
     if (previous.has(episode)) continue;
+    const lines = sightLines[name];
+    if (!lines) continue;
     out.push({
       name,
-      lines: SIGHT_LINES[name],
+      lines,
       silent: nextFrame.silent,
       significance: name === 'creeper' ? 7 : 3,
       episode: `${String(nextFrame.dimension ?? '')}:${episode}`,

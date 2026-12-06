@@ -1,4 +1,5 @@
 import { MINERAL_CATEGORY_ITEMS } from './item-catalog.js';
+import { RESOURCE_CATEGORY_LABELS_ZH } from './locale/zh-CN.js';
 
 function stripNamespace(name: unknown): string {
   return typeof name === 'string' ? name.trim().replace(/^minecraft:/, '') : '';
@@ -37,18 +38,18 @@ interface ResourceCategoryRule {
 }
 
 const RESOURCE_CATEGORY_RULES: readonly ResourceCategoryRule[] = [
-  { label: '绿宝石', re: /绿宝石|\bemerald\b/i, match: (n) => MINERAL_CATEGORY_SETS.emerald.has(n) },
-  { label: '青金石', re: /青金石|\blapis(?:_lazuli)?\b/i, match: (n) => MINERAL_CATEGORY_SETS.lapis.has(n) },
-  { label: '钻石', re: /钻石|\bdiamond\b/i, match: (n) => MINERAL_CATEGORY_SETS.diamond.has(n) },
-  { label: '红石', re: /红石|\bredstone\b/i, match: (n) => MINERAL_CATEGORY_SETS.redstone.has(n) },
-  { label: '木炭', re: /木炭|\bcharcoal\b/i, match: (n) => n === 'charcoal' },
-  { label: '煤炭', re: /煤炭|煤矿|\bcoal\b/i, match: (n) => MINERAL_CATEGORY_SETS.coal.has(n) },
-  { label: '铁矿/铁', re: /铁矿|粗铁|铁锭|铁块|\biron\b|(?<![a-z])铁(?![砧桶镐剑斧锹铲锄盔甲靴])/i, match: (n) => MINERAL_CATEGORY_SETS.iron.has(n) },
-  { label: '金矿/金', re: /金矿|黄金|粗金|金锭|金粒|金块|\bgold\b|(?<![青合])金(?![苹果胡萝卜镐剑斧锹铲锄盔甲靴])/i, match: (n) => MINERAL_CATEGORY_SETS.gold.has(n) },
-  { label: '铜矿/铜', re: /铜矿|粗铜|铜锭|铜块|\bcopper\b/i, match: (n) => MINERAL_CATEGORY_SETS.copper.has(n) },
-  { label: '石料', re: /圆石|石头|石料|\bcobblestone\b|\bstone\b/i, match: (n) => n === 'cobblestone' || n === 'stone' || n === 'cobbled_deepslate' || n === 'deepslate' },
-  { label: '木材', re: /原木|木头|木材|\blogs?\b|\bwood\b/i, match: (n) => /_(?:log|stem|planks|wood|hyphae)$/.test(n) || n === 'bamboo_block' || n === 'stripped_bamboo_block' },
-  { label: '火把', re: /火把|\btorch\b/i, match: (n) => n === 'torch' || n === 'soul_torch' },
+  { label: RESOURCE_CATEGORY_LABELS_ZH.emerald, re: /绿宝石|\bemerald\b/i, match: (n) => MINERAL_CATEGORY_SETS.emerald.has(n) },
+  { label: RESOURCE_CATEGORY_LABELS_ZH.lapis, re: /青金石|\blapis(?:_lazuli)?\b/i, match: (n) => MINERAL_CATEGORY_SETS.lapis.has(n) },
+  { label: RESOURCE_CATEGORY_LABELS_ZH.diamond, re: /钻石|\bdiamond\b/i, match: (n) => MINERAL_CATEGORY_SETS.diamond.has(n) },
+  { label: RESOURCE_CATEGORY_LABELS_ZH.redstone, re: /红石|\bredstone\b/i, match: (n) => MINERAL_CATEGORY_SETS.redstone.has(n) },
+  { label: RESOURCE_CATEGORY_LABELS_ZH.charcoal, re: /木炭|\bcharcoal\b/i, match: (n) => n === 'charcoal' },
+  { label: RESOURCE_CATEGORY_LABELS_ZH.coal, re: /煤炭|煤矿|\bcoal\b/i, match: (n) => MINERAL_CATEGORY_SETS.coal.has(n) },
+  { label: RESOURCE_CATEGORY_LABELS_ZH.iron, re: /铁矿|粗铁|铁锭|铁块|\biron\b|(?<![a-z])铁(?![砧桶镐剑斧锹铲锄盔甲靴])/i, match: (n) => MINERAL_CATEGORY_SETS.iron.has(n) },
+  { label: RESOURCE_CATEGORY_LABELS_ZH.gold, re: /金矿|黄金|粗金|金锭|金粒|金块|\bgold\b|(?<![青合])金(?![苹果胡萝卜镐剑斧锹铲锄盔甲靴])/i, match: (n) => MINERAL_CATEGORY_SETS.gold.has(n) },
+  { label: RESOURCE_CATEGORY_LABELS_ZH.copper, re: /铜矿|粗铜|铜锭|铜块|\bcopper\b/i, match: (n) => MINERAL_CATEGORY_SETS.copper.has(n) },
+  { label: RESOURCE_CATEGORY_LABELS_ZH.stone, re: /圆石|石头|石料|\bcobblestone\b|\bstone\b/i, match: (n) => n === 'cobblestone' || n === 'stone' || n === 'cobbled_deepslate' || n === 'deepslate' },
+  { label: RESOURCE_CATEGORY_LABELS_ZH.wood, re: /原木|木头|木材|\blogs?\b|\bwood\b/i, match: (n) => /_(?:log|stem|planks|wood|hyphae)$/.test(n) || n === 'bamboo_block' || n === 'stripped_bamboo_block' },
+  { label: RESOURCE_CATEGORY_LABELS_ZH.torch, re: /火把|\btorch\b/i, match: (n) => n === 'torch' || n === 'soul_torch' },
 ];
 
 function findResourceCategoryRule(queryText: unknown): ResourceCategoryRule | null {

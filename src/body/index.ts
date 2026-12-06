@@ -11,6 +11,7 @@ export {
 } from './body-port-base.js';
 export * from './placement-verifier.js';
 export * from './action-txn.js';
+export * from './protocol/protocol-adapter.js';
 export * from './protocol/input-763.js';
 export * from './protocol/dig-763.js';
 export * from './inventory/pickup.js';
