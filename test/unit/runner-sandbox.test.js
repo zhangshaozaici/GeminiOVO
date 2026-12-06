@@ -543,7 +543,11 @@ test('write_fence, mutationRecord stop certainty, softYield, and real abortable 
   const okDig = { status: 'ok', dispatch: 'sent', broken: true, effects: 'confirmed' };
   for (const [name, receipt] of [['dry', dry], ['pending', dry], ['inDoubt', { ...dry, dispatch: 'inDoubt' }], ['unknown', { ...dry, effects: 'unknown' }]]) {
     const calls = [];
-    const r = await launch(t, `const f = await mc.dig({pos:{x:1,y:64,z:0}}); try { return [f, await mc.dig({pos:{x:2,y:64,z:0}})]; } catch (e) { return [f, e.code]; }`,
+    const r = await launch(t, `const f = await mc.dig({pos:{x:1,y:64,z:0}});
+      let sameErr = null;
+      try { sameErr = await mc.dig({pos:{x:1,y:64,z:0}}); } catch (e) { sameErr = e.code; }
+      const other = await mc.dig({pos:{x:2,y:64,z:0}});
+      return [f, sameErr, other];`,
       (_id, { pos }, op) => {
         calls.push(pos.x);
         if (pos.x === 2) return okDig;
@@ -552,10 +556,11 @@ test('write_fence, mutationRecord stop certainty, softYield, and real abortable 
         op.hasActiveWriteFence = () => false;
         return receipt;
       }).done;
-    const canWrite = name === 'dry';
-    assert.deepEqual(calls, canWrite ? [1, 2] : [1], name);
-    assert.equal(r.effects, canWrite ? 'confirmed' : 'unknown', name);
-    assert.deepEqual(r.returned[1], canWrite ? okDig : E.UNCONFIRMED_EFFECT, name);
+    const isDry = name === 'dry';
+    assert.deepEqual(calls, isDry ? [1, 1, 2] : [1, 2], name);
+    assert.equal(r.effects, isDry ? 'confirmed' : 'unknown', name);
+    assert.deepEqual(r.returned[1], isDry ? dry : E.UNCONFIRMED_EFFECT, name);
+    assert.deepEqual(r.returned[2], okDig, name);
   }
 
   // Pending ammo fences later writes; uncredited melee does not count as confirmed hit; softYield drains cleanly.

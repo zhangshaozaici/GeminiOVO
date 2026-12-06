@@ -62,6 +62,7 @@ export type MutationRecord = {
   recordEdits(next: Record<string, number> | UnknownRecord): void;
   hasPendingMutation(): boolean;
   hasConfirmedMutation(): boolean;
+  pendingMutations?(): Array<{ kind: string; cellKey?: string }>;
   isDry(): boolean;
   summary(): MutationSummary;
 };
@@ -254,6 +255,8 @@ export interface ActionTxnSpec {
   fenceTtlMs?: number;
   trackVitals?: boolean;
   trackSleep?: boolean;
+  trackInventory?: boolean;
+  nonDestructive?: boolean;
   beforeSend?: () => unknown;
   onLateBlock?: (packet: BlockPacketLike, getCandidateTokens: () => InvTokenEntry[]) => boolean | LateMatchResult;
   onLateInventory?: (ev: UnknownRecord, getCandidateTokens: () => InvTokenEntry[]) => boolean | LateMatchResult;
@@ -291,6 +294,7 @@ interface ActionTxnContext {
   expectedAfterFn: ((packet: BlockPacketLike, prev: BlockSnapshotEntry | null | undefined) => boolean) | null;
   trackedKeys: Set<string>;
   trackAllBlocks: boolean;
+  trackInventory: boolean;
   watchSlotSet: Set<number> | null;
   matchFn: ((obs: ActionTxnObserved) => boolean | { matched?: boolean; missing?: string[] } | null | undefined) | null;
   missingDefault: string[];
@@ -400,6 +404,15 @@ export function createMutationRecord(): MutationRecord {
     },
     hasPendingMutation,
     hasConfirmedMutation,
+    pendingMutations() {
+      const out: Array<{ kind: string; cellKey?: string }> = [];
+      for (const handle of mutations) {
+        if (handle.status === 'pending') {
+          out.push({ kind: handle.kind, ...(handle.cellKey !== undefined ? { cellKey: handle.cellKey } : {}) });
+        }
+      }
+      return out;
+    },
     isDry: () => !hasPendingMutation() && !hasConfirmedMutation(),
     summary() {
       let pendingCount = 0, confirmedCount = 0, rejectedCount = 0;
@@ -875,6 +888,7 @@ export class ActionTxnManager {
     const expectedAfterFn = typeof spec.expectedAfter === 'function' ? spec.expectedAfter : null;
     const trackedKeys = new Set([...writeKeys, ...watchKeys, ...rollbackTargets.keys()]);
     const trackAllBlocks = spec.trackAllBlocks === true;
+    const trackInventory = spec.trackInventory !== false;
     const watchSlotSet = Array.isArray(spec.watchSlots) || spec.watchSlots instanceof Set ? new Set<number>(spec.watchSlots) : null;
     const matchFn = typeof spec.match === 'function' ? spec.match : null;
     const missingDefault = Array.isArray(spec.missingEvidence) && spec.missingEvidence.length
@@ -921,6 +935,7 @@ export class ActionTxnManager {
       expectedAfterFn,
       trackedKeys,
       trackAllBlocks,
+      trackInventory,
       watchSlotSet,
       matchFn,
       missingDefault,
@@ -1162,6 +1177,7 @@ export class ActionTxnManager {
       ensureLateBlocksSeeded();
       const prev = tx.beforeBlocks.get(k);
       if (tx.isNoOpBlock(prev, packet)) {
+        if (packet.liveProbe === true) return false;
         lateBlocksByKey.delete(k);
         if (everChangedKeys.has(k)) {
           tx.fenceHandle?.rolledBackGeoKeys?.add(k);
@@ -1200,7 +1216,7 @@ export class ActionTxnManager {
       }
       return evaluateLateWithTokens(getCandidateTokens);
     };
-    const onLateInventory = (matchFn || typeof spec.onLateInventory === 'function')
+    const onLateInventory = tx.trackInventory && (matchFn || typeof spec.onLateInventory === 'function')
       ? (ev: UnknownRecord, getCandidateTokens: () => InvTokenEntry[]) => {
           if (typeof spec.onLateInventory === 'function') {
             const res = spec.onLateInventory(ev, getCandidateTokens);
@@ -1222,7 +1238,7 @@ export class ActionTxnManager {
       onLateBlock,
       onLateInventory,
       mutationRecord,
-      getSlotSnapshot: () => snapshotSlots(body, ledger),
+      getSlotSnapshot: tx.trackInventory ? () => snapshotSlots(body, ledger) : null,
       ...(spec.fenceTtlMs != null && { uncertainTtlMs: spec.fenceTtlMs }),
       ...(typeof spec.onLateRollback === 'function' && { onLateRollback: spec.onLateRollback }),
     });
@@ -1234,17 +1250,17 @@ export class ActionTxnManager {
       const input = await spec.beforeSend?.();
       tx.assertPreSend();
       tx.beforeBlocks = captureBlocks(body, dedupeCells([...writeCells, ...watchCells, ...rollbackCells]));
-      tx.beforeSlots = snapshotSlots(body, ledger);
-      tx.startInventorySeq = ledger ? ledger.seq : (body.authoritativeInventorySeq?.() ?? 0);
-      tx.startCraftingSeq = ledger?.craftingSeq ?? 0;
-      tx.startArmorSeq = ledger?.armorSeq ?? 0;
+      tx.beforeSlots = tx.trackInventory ? snapshotSlots(body, ledger) : new Map();
+      tx.startInventorySeq = tx.trackInventory ? (ledger ? ledger.seq : (body.authoritativeInventorySeq?.() ?? 0)) : 0;
+      tx.startCraftingSeq = tx.trackInventory ? (ledger?.craftingSeq ?? 0) : 0;
+      tx.startArmorSeq = tx.trackInventory ? (ledger?.armorSeq ?? 0) : 0;
       tx.startWindowGen = ledger?.windowGeneration ?? 0;
       tx.startCurrentWindow = rawBot?.currentWindow ?? null;
       tx.beforeVitals = spec.trackVitals ? captureVitals(body) : null;
       const botVehicle = rawBot?.vehicle as { id?: number } | null | undefined;
       tx.beforeMounted = Boolean(botVehicle);
       tx.beforeVehicleId = botVehicle?.id ?? null;
-      if (placementVerifier?.beginExternalInventoryCapture) {
+      if (tx.trackInventory && placementVerifier?.beginExternalInventoryCapture) {
         tx.invCapture = placementVerifier.beginExternalInventoryCapture(
           epoch,
           () => snapshotSlots(body, ledger),
@@ -1560,9 +1576,11 @@ export class ActionTxnManager {
     };
 
     body.on?.('serverBlock', onServerBlock);
-    body.on?.('inventoryReceipt', onInventoryReceipt);
-    body.on?.('serverInventory', onServerInventory);
-    body.on?.('serverEquipment', onInventoryReceipt);
+    if (tx.trackInventory) {
+      body.on?.('inventoryReceipt', onInventoryReceipt);
+      body.on?.('serverInventory', onServerInventory);
+      body.on?.('serverEquipment', onInventoryReceipt);
+    }
     body.on?.('epoch', onEpoch);
     body.on?.('dimension', onDimension);
     body.on?.('death', onDeath);
@@ -1590,9 +1608,11 @@ export class ActionTxnManager {
       clearTimeout(tx.graceTimer);
       clearTimeout(tx.mainTimer);
       body.off?.('serverBlock', onServerBlock);
-      body.off?.('inventoryReceipt', onInventoryReceipt);
-      body.off?.('serverInventory', onServerInventory);
-      body.off?.('serverEquipment', onInventoryReceipt);
+      if (tx.trackInventory) {
+        body.off?.('inventoryReceipt', onInventoryReceipt);
+        body.off?.('serverInventory', onServerInventory);
+        body.off?.('serverEquipment', onInventoryReceipt);
+      }
       body.off?.('epoch', onEpoch);
       body.off?.('dimension', onDimension);
       body.off?.('death', onDeath);
@@ -1757,7 +1777,7 @@ export class ActionTxnManager {
     const canConfirmOnSettle = !signal?.aborted || isReflexPause;
 
     // Refresh slot diff one final time on settle if ledger exists and scope is intact.
-    if (!tx.claimedMatch && tx.isScopeValid()) {
+    if (tx.trackInventory && !tx.claimedMatch && tx.isScopeValid()) {
       if (tx.invCapture && placementVerifier) {
         if (
           tx.isScopeValid() &&
@@ -1811,6 +1831,21 @@ export class ActionTxnManager {
           missingEvidence: [],
           fencedCells: [],
           reason: 'paused_by_reflex',
+        };
+      }
+      if (tx.spec.nonDestructive === true && tx.isScopeValid() && !signal?.aborted && !hasObservedEffect) {
+        tx.rejectMutation('no_op');
+        if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+        return {
+          ...(tx.spec.kind === 'window_open' ? {} : { status: 'blocked' }),
+          dispatch: 'sent',
+          effects: FX.CONFIRMED,
+          goalMet: false,
+          confirmed: false,
+          observed: structuredClone(observed),
+          missingEvidence: [],
+          fencedCells: [],
+          reason: 'no_op',
         };
       }
       const reason = tx.invalidatedReason

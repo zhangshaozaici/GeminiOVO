@@ -46,6 +46,14 @@ import {
 } from './shared.js';
 import { executeProjectileShot } from './projectile-use.js';
 
+const EXTRA_ALWAYS_EDIBLE = new Set(['chorus_fruit', 'milk_bucket', 'potion']);
+
+function isAlwaysEdible(name: string | null | undefined): boolean {
+  if (!name) return false;
+  const clean = name.replace(/^minecraft:/, '');
+  return ALWAYS_EDIBLE_FOODS.has(clean) || DRINKABLE_CONSUMABLES.has(clean) || EXTRA_ALWAYS_EDIBLE.has(clean);
+}
+
 function isFinitePoint(pt: unknown): pt is Vec3Like {
   if (!pt || typeof pt !== 'object') return false;
   const p = pt as Record<string, unknown>;
@@ -181,7 +189,8 @@ export async function executeHeldUse(
     const isBow = heldName === 'bow';
     const isEdible = Boolean(heldName && driver.data?.foodsByName?.[heldName]);
     const isDrinkable = Boolean(heldName && DRINKABLE_CONSUMABLES.has(heldName));
-    const isConsumable = isEdible || isDrinkable;
+    const alwaysEdible = isAlwaysEdible(heldName);
+    const isConsumable = isEdible || isDrinkable || alwaysEdible;
     const holdState: UseActiveHold = {
       epoch,
       hand: handWire,
@@ -232,7 +241,7 @@ export async function executeHeldUse(
     }
 
     if (isConsumable) {
-      const requiresFoodGain = isEdible && Boolean(heldName && !ALWAYS_EDIBLE_FOODS.has(heldName)) && !isDrinkable;
+      const requiresFoodGain = isEdible && !alwaysEdible && !isDrinkable;
       if (requiresFoodGain && typeof bot.food === 'number' && Number.isFinite(bot.food) && bot.food >= 20) {
         return blocked('already_full_food');
       }
@@ -421,11 +430,11 @@ export async function executeHeldUse(
         : rawPoint
           ? cell(rawPoint)
           : null;
-  if (rawPoint && targetCell && !isPointInVoxel(rawPoint, targetCell)) {
-    return blocked('aim_mismatch');
-  }
   const isScoop = heldName === 'bucket' && targetCell != null;
   const isPour = (heldName === 'water_bucket' || heldName === 'lava_bucket' || heldName === 'powder_snow_bucket') && targetCell != null;
+  if (rawPoint && targetCell && !isPointInVoxel(rawPoint, targetCell, isScoop || isPour ? 0.25 : 1e-3)) {
+    return blocked('aim_mismatch');
+  }
   const isThrowableItem = heldName === 'ender_pearl' || heldName === 'snowball' || heldName === 'egg' ||
     heldName === 'splash_potion' || heldName === 'lingering_potion' || heldName === 'experience_bottle';
   if (heldName === 'ender_pearl') {
@@ -452,22 +461,40 @@ export async function executeHeldUse(
     let pourCell: Vec3Like | null = targetCell;
 
     if (isScoop && targetCell) {
-      aimPoint = rawPoint ?? { x: targetCell.x + 0.5, y: targetCell.y + 8 / 9, z: targetCell.z + 0.5 };
-      if (distance(eye, aimPoint) > WORK_REACH) {
-        return { ok: false, blocked: blocked('out_of_reach'), reason: 'out_of_reach' };
-      }
-      const hit = raycastFirstHit(terrain, eye, aimPoint, { stopAtFluid: true, maxDist: WORK_REACH }) as RaycastHitLike | null;
       const isFluidTarget = Boolean(
         targetBlock &&
           targetBlock.loaded &&
           (targetBlock.isWaterVolume || targetBlock.isWaterlogged || targetBlock.isLava || targetBlock.name === 'powder_snow')
       );
-      if (!hit) {
-        const reason = isFluidTarget ? 'out_of_reach' : 'aim_mismatch';
-        return { ok: false, blocked: blocked(reason), reason };
+      const scoopCandidates: Vec3Like[] = [
+        ...(rawPoint ? [rawPoint] : []),
+        { x: targetCell.x + 0.5, y: targetCell.y + 8 / 9, z: targetCell.z + 0.5 },
+        { x: targetCell.x + 0.5, y: targetCell.y + 0.5, z: targetCell.z + 0.5 },
+        { x: targetCell.x + 0.5, y: targetCell.y + 0.25, z: targetCell.z + 0.5 },
+        { x: targetCell.x + 0.25, y: targetCell.y + 0.5, z: targetCell.z + 0.5 },
+        { x: targetCell.x + 0.75, y: targetCell.y + 0.5, z: targetCell.z + 0.5 },
+        { x: targetCell.x + 0.5, y: targetCell.y + 0.5, z: targetCell.z + 0.25 },
+        { x: targetCell.x + 0.5, y: targetCell.y + 0.5, z: targetCell.z + 0.75 },
+      ];
+      let anyInReach = false;
+      let matchedHit: RaycastHitLike | null = null;
+      let matchedPoint: Vec3Like | null = null;
+      for (const cand of scoopCandidates) {
+        if (distance(eye, cand) > WORK_REACH) continue;
+        anyInReach = true;
+        const h = raycastFirstHit(terrain, eye, cand, { stopAtFluid: true, maxDist: WORK_REACH }) as RaycastHitLike | null;
+        if (h && sameCell(h.pos, targetCell)) {
+          matchedHit = h;
+          matchedPoint = cand;
+          break;
+        }
       }
-      if (!sameCell(hit.pos, targetCell) || (targetBlock?.loaded && !isFluidTarget)) {
-        return { ok: false, blocked: blocked('aim_mismatch'), reason: 'aim_mismatch' };
+      if (!anyInReach) {
+        return { ok: false, blocked: blocked('out_of_reach'), reason: 'out_of_reach' };
+      }
+      if (!matchedHit || (targetBlock?.loaded && !isFluidTarget)) {
+        const reason = !matchedHit && isFluidTarget ? 'out_of_reach' : 'aim_mismatch';
+        return { ok: false, blocked: blocked(reason), reason };
       }
       if (targetBlock?.loaded && !targetBlock.isWaterlogged && targetBlock.name !== 'powder_snow') {
         const lvl = Number(targetBlock.properties?.level ?? 0);
@@ -475,6 +502,7 @@ export async function executeHeldUse(
           return { ok: false, blocked: blocked('not_fluid_source'), reason: 'not_fluid_source' };
         }
       }
+      aimPoint = matchedHit.point ?? matchedPoint;
       pourCell = targetCell;
     } else if (isPour && targetCell) {
       const canWaterlogTarget = Boolean(
@@ -485,35 +513,56 @@ export async function executeHeldUse(
           targetBlock.properties?.waterlogged !== true
       );
       if (targetBlock && Array.isArray(targetBlock.shapes) && targetBlock.shapes.length > 0) {
-        let hitPoint: Vec3Like;
-        if (rawPoint) {
-          hitPoint = rawPoint;
-        } else if (aim.normal && isFiniteIntPos(aim.normal)) {
-          if (!isUnitNormal(aim.normal)) return { ok: false, blocked: blocked('aim_mismatch'), reason: 'aim_mismatch' };
-          const bounds = shapeUnionBounds(targetBlock.shapes);
-          hitPoint = {
-            x: targetCell.x + (aim.normal.x === 0 ? (bounds.minX + bounds.maxX) / 2 : aim.normal.x > 0 ? bounds.maxX : bounds.minX),
-            y: targetCell.y + (aim.normal.y === 0 ? (bounds.minY + bounds.maxY) / 2 : aim.normal.y > 0 ? bounds.maxY : bounds.minY),
-            z: targetCell.z + (aim.normal.z === 0 ? (bounds.minZ + bounds.maxZ) / 2 : aim.normal.z > 0 ? bounds.maxZ : bounds.minZ),
-          };
-        } else {
-          const bounds = shapeUnionBounds(targetBlock.shapes);
-          hitPoint = driver.workHit?.('use', targetCell, bot)?.point ?? {
-            x: targetCell.x + (bounds.minX + bounds.maxX) / 2,
-            y: targetCell.y + (bounds.minY + bounds.maxY) / 2,
-            z: targetCell.z + (bounds.minZ + bounds.maxZ) / 2,
-          };
+        const bounds = shapeUnionBounds(targetBlock.shapes);
+        const cx = targetCell.x + (bounds.minX + bounds.maxX) / 2;
+        const cy = targetCell.y + (bounds.minY + bounds.maxY) / 2;
+        const cz = targetCell.z + (bounds.minZ + bounds.maxZ) / 2;
+        const hasAimNormal = Boolean(aim.normal && isFiniteIntPos(aim.normal));
+        if (hasAimNormal && !isUnitNormal(aim.normal)) {
+          return { ok: false, blocked: blocked('aim_mismatch'), reason: 'aim_mismatch' };
         }
-        if (distance(eye, hitPoint) > WORK_REACH) {
+        const pourCandidates: Vec3Like[] = [];
+        if (rawPoint) pourCandidates.push(rawPoint);
+        if (hasAimNormal && aim.normal) {
+          const n = aim.normal;
+          const fx = targetCell.x + (n.x === 0 ? (bounds.minX + bounds.maxX) / 2 : n.x > 0 ? bounds.maxX : bounds.minX);
+          const fy = targetCell.y + (n.y === 0 ? (bounds.minY + bounds.maxY) / 2 : n.y > 0 ? bounds.maxY : bounds.minY);
+          const fz = targetCell.z + (n.z === 0 ? (bounds.minZ + bounds.maxZ) / 2 : n.z > 0 ? bounds.maxZ : bounds.minZ);
+          pourCandidates.push({ x: fx, y: fy, z: fz });
+          for (const [u, v] of [[0.25, 0.5], [0.75, 0.5], [0.5, 0.25], [0.5, 0.75]]) {
+            pourCandidates.push({
+              x: n.x !== 0 ? fx : targetCell.x + bounds.minX + (bounds.maxX - bounds.minX) * u,
+              y: n.y !== 0 ? fy : targetCell.y + bounds.minY + (bounds.maxY - bounds.minY) * (n.x !== 0 ? u : v),
+              z: n.z !== 0 ? fz : targetCell.z + bounds.minZ + (bounds.maxZ - bounds.minZ) * v,
+            });
+          }
+        } else {
+          const wh = driver.workHit?.('use', targetCell, bot)?.point;
+          if (wh) pourCandidates.push(wh);
+          pourCandidates.push(
+            { x: cx, y: cy, z: cz },
+            { x: cx, y: targetCell.y + bounds.maxY, z: cz },
+          );
+        }
+        let anyInReach = false;
+        let hit: RaycastHitLike | null = null;
+        let sawOtherHit = false;
+        for (const cand of pourCandidates) {
+          if (distance(eye, cand) > WORK_REACH) continue;
+          anyInReach = true;
+          const h = raycastFirstHit(terrain, eye, cand, { stopAtFluid: false, maxDist: WORK_REACH }) as RaycastHitLike | null;
+          if (!h) continue;
+          if (!sameCell(h.pos, targetCell)) { sawOtherHit = true; continue; }
+          if (hasAimNormal && aim.normal && !sameCell(h.normal, aim.normal)) { sawOtherHit = true; continue; }
+          hit = h;
+          break;
+        }
+        if (!anyInReach) {
           return { ok: false, blocked: blocked('out_of_reach'), reason: 'out_of_reach' };
         }
-        const hit = raycastFirstHit(terrain, eye, hitPoint, { stopAtFluid: false, maxDist: WORK_REACH }) as RaycastHitLike | null;
-        if (!hit || !sameCell(hit.pos, targetCell)) {
-          const reason = hit ? 'aim_mismatch' : 'out_of_reach';
+        if (!hit) {
+          const reason = sawOtherHit ? 'aim_mismatch' : 'out_of_reach';
           return { ok: false, blocked: blocked(reason), reason };
-        }
-        if (aim.normal && isFiniteIntPos(aim.normal) && !sameCell(hit.normal, aim.normal)) {
-          return { ok: false, blocked: blocked('aim_mismatch'), reason: 'aim_mismatch' };
         }
         aimPoint = hit.point;
         pourCell =
@@ -525,10 +574,8 @@ export async function executeHeldUse(
           const h = raycastFirstHit(terrain, eye, pt, { stopAtFluid: false, maxDist: WORK_REACH, extendToMaxDist: true }) as RaycastHitLike | null;
           return h && sameCell(offset(h.pos, h.normal.x, h.normal.y, h.normal.z), targetCell) ? h : null;
         };
-        let hit: RaycastHitLike | null = null;
-        if (rawPoint) {
-          hit = tryPourRay(rawPoint);
-        } else {
+        let hit: RaycastHitLike | null = rawPoint ? tryPourRay(rawPoint) : null;
+        if (!hit) {
           const candidates: Vec3Like[] = [{ x: targetCell.x + 0.5, y: targetCell.y + 0.5, z: targetCell.z + 0.5 }];
           const baseNormals: Array<[number, number, number]> = [
             [0, 1, 0],

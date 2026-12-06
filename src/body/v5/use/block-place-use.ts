@@ -1,4 +1,6 @@
 import { ContractError, ERROR_CODES as E } from '../../../contracts/index.js';
+import { handSlot } from '../../inventory/player-slots.js';
+import { OFFHAND_SLOT } from '../../inventory/capacity.js';
 import { hasSturdySupport, offset } from '../../navigation/terrain.js';
 import { Goals } from '../../navigation/goals.js';
 import { WorldGeometry } from '../../navigation/work-geometry.js';
@@ -70,7 +72,18 @@ export async function executeExplicitBlockPlace(
   });
   if (fpDenied) return fpDenied;
   if (!spec.expectedItem || driver.authoritativeCount(spec.expectedItem) < 1) return blocked('missing_material');
-  if (heldName !== spec.expectedItem) return blocked('held_item_mismatch');
+  let resolvedActiveSlot = activeSlot;
+  let resolvedHeldName = heldName;
+  if (resolvedHeldName !== spec.expectedItem) {
+    if (typeof driver.executePrepSteps === 'function') {
+      await driver.executePrepSteps(op, [{ op: handWire === 1 ? 'offhand' : 'equip', item: spec.expectedItem }]);
+      resolvedActiveSlot = handWire === 1 ? OFFHAND_SLOT : handSlot(bot);
+      const ledgerAfter = resolvedActiveSlot != null ? driver.ledger?.item(resolvedActiveSlot) ?? null : null;
+      const liveAfter = handWire === 1 ? bot.inventory?.slots?.[OFFHAND_SLOT] : bot.heldItem;
+      resolvedHeldName = ledgerAfter?.name ?? liveAfter?.name ?? null;
+    }
+  }
+  if (resolvedHeldName !== spec.expectedItem) return blocked('held_item_mismatch');
   const findOccupiedCell = () => findOccupiedFootprintCell(driver, spec.footprint);
   let preOcc = findOccupiedCell();
   if (preOcc) return blocked('occupied_by_entity', { pos: preOcc });
@@ -249,6 +262,7 @@ export async function executeExplicitBlockPlace(
   if (willSneak) enableSneak();
 
   const orientationIndependent = !needsFacingCheck(driver.data, wantBlock, spec);
+  const isDirectionalOrMultiCell = spec.footprint.length > 1 || !orientationIndependent;
   const lockedHit = hit;
   let activeHit = hit;
   const txn = await driver.actionTxn.run(
@@ -260,13 +274,13 @@ export async function executeExplicitBlockPlace(
       mutationRecord: op.mutationRecord,
       guard,
       writeCells: fpCells,
-      watchSlots: activeSlot != null ? [activeSlot] : [],
+      watchSlots: resolvedActiveSlot != null ? [resolvedActiveSlot] : [],
       timeoutMs,
       beforeSend: async () => {
         await driver.aimOnWire(activeHit.point, op, activeHit);
         const acceptHit = (hasExplicitNormal && !spec.inPlaceMerge)
           ? explicitAcceptHit
-          : orientationIndependent
+          : !isDirectionalOrMultiCell
             ? undefined
             : (cand: UseHit) => sameCell(cand.support, lockedHit.support) && sameCell(cand.normal, lockedHit.normal);
         const useJump = Boolean(activeHit.jumping);
@@ -276,15 +290,33 @@ export async function executeExplicitBlockPlace(
           jump: useJump,
           ...(acceptHit && { acceptHit }),
         };
-        const verifyHit = useJump
-          ? (driver.placeHit?.(placePos, bot, effectiveAllowSupport, sneakingNow, undefined, verifyOpts) ??
-              rawGeometryOf(driver).ready(
-                'place',
-                bot?.entity?.position ? WorldGeometry.pose(bot.entity, { sneak: sneakingNow }) : driver.workPose(),
-                placePos,
-                { ...verifyOpts, allowSupport: effectiveAllowSupport, sneak: sneakingNow }
-              ))
-          : (driver.placeHit?.(placePos, bot, effectiveAllowSupport, sneakingNow, undefined, verifyOpts) ?? null);
+        const runVerify = (opts: UnknownRecord, allowSup: (target: Vec3Like, support: Vec3Like) => boolean) =>
+          useJump
+            ? (driver.placeHit?.(placePos, bot, allowSup, sneakingNow, undefined, opts) ??
+                rawGeometryOf(driver).ready(
+                  'place',
+                  bot?.entity?.position ? WorldGeometry.pose(bot.entity, { sneak: sneakingNow }) : driver.workPose(),
+                  placePos,
+                  { ...opts, allowSupport: allowSup, sneak: sneakingNow }
+                ))
+            : (driver.placeHit?.(placePos, bot, allowSup, sneakingNow, undefined, opts) ?? null);
+        let verifyHit = runVerify(verifyOpts, effectiveAllowSupport);
+        if (!verifyHit && !isDirectionalOrMultiCell && !spec.inPlaceMerge) {
+          const relaxedAllowSupport = (target: Vec3Like, support: Vec3Like): boolean => {
+            if (!spec.allowSupport(target, support)) return false;
+            if (!needsSturdySupport) return true;
+            const n = { x: target.x - support.x, y: target.y - support.y, z: target.z - support.z };
+            return hasSturdySupport(terrain.at(support), n);
+          };
+          const relaxedOpts: UnknownRecord = {
+            ...hitOpts,
+            jump: useJump,
+            normal: undefined,
+            delta: undefined,
+            acceptHit: undefined,
+          };
+          verifyHit = runVerify(relaxedOpts, relaxedAllowSupport);
+        }
         if (!verifyHit) throw new ContractError(E.OUT_OF_REACH, 'Placement face moved out of reach.');
         activeHit = verifyHit;
         if (activeHit.jumping && typeof driver.prepareJumpPlacement === 'function') {
@@ -356,6 +388,6 @@ export async function executeExplicitBlockPlace(
         sendBlockPlace(bot, { pos: activeHit.support, normal: activeHit.normal, cursor: activeHit.delta, hand: handWire })
       )
   );
-  await reconcilePlacementSlot(driver, op, txn, { activeSlot, heldName });
+  await reconcilePlacementSlot(driver, op, txn, { activeSlot: resolvedActiveSlot, heldName: resolvedHeldName });
   return txnToUseResult(txn, { pos: placePos, block: wantBlock });
 }

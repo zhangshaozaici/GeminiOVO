@@ -47,6 +47,7 @@ import {
 } from './mission-objective-accounting.js';
 import {
   DEFAULT_MAX_SEGMENTS,
+  DEFAULT_MAX_TRANSIENT_RETRIES,
   PHYSICAL_PLAYBOOKS,
   UNRECOVERABLE_REASONS,
   appendBoundedStdout,
@@ -356,6 +357,7 @@ export interface MissionState {
   attemptedStrategies: Set<string>;
   failedStrategies: Set<string>;
   sustainCraftCount: number;
+  transientRetryCount: number;
   primarySegments: number;
   lastProgressScore: number;
   lastRemaining: unknown;
@@ -723,6 +725,7 @@ export class MissionSupervisor {
         params: cloneJsonSafe(cpRef.objective.params ?? {}),
         attempts: checkpoint.attempts + 1,
         isRecovery: Boolean(segment.isRecovery),
+        ...(segment.transientRetry ? { transientRetry: { ...segment.transientRetry } } : {}),
       },
       checkpoint: {
         objective: cloneJsonSafe(cpRef.objective),
@@ -1141,12 +1144,14 @@ export class MissionSupervisor {
     ms: MissionState,
     {
       ret = null,
+      errorReason = null,
       snapshot,
       toolSnapshot,
       policy,
       apply = true,
     }: {
       ret?: PlaybookReturnObject | UnknownRecord | null;
+      errorReason?: string | null;
       snapshot?: SnapshotLike | UnknownRecord | null;
       toolSnapshot?: ToolSnapshotLike | UnknownRecord | null;
       policy?: MissionPolicyLike | null;
@@ -1158,12 +1163,14 @@ export class MissionSupervisor {
       objectivePlaybook: ms.invocation.playbook,
       objectiveParams: ms.invocation.params,
       ret,
+      errorReason,
       snapshot: snaps.snapshot,
       toolSnapshot: snaps.toolSnapshot,
       policy: policy ?? (this.getPolicy?.() ?? {}),
       attemptedStrategies: ms.attemptedStrategies,
       failedStrategies: ms.failedStrategies,
       sustainCraftCount: ms.sustainCraftCount,
+      transientRetryCount: ms.transientRetryCount,
     });
     const canSchedule = apply && evalRes.action === 'recover';
     if (canSchedule) {
@@ -1411,6 +1418,7 @@ export class MissionSupervisor {
         ms.lastRemaining = ms.primaryCheckpoint.remaining;
         ms.attemptedStrategies.clear();
         ms.failedStrategies.clear();
+        ms.transientRetryCount = 0;
       }
       if (segRes.progress) ms.lastSegProgress = segRes.progress;
     }
@@ -1666,15 +1674,38 @@ export class MissionSupervisor {
       });
     }
     const retReason = asString(retObj?.reason);
-    const hasHardBlocker = Boolean(
+    const segErrReason = asString(asRecord(segRes.error?.details)?.reason);
+    const hasHardUnknown = Boolean(
       ms.aggEffects === FX.UNKNOWN ||
       segRes.effects === FX.UNKNOWN ||
       ms.aggUnconfirmed.length > 0 ||
-      segRes.state !== J.OK ||
-      Boolean(segRes.error) ||
       segStats.unbackedZeroRemaining ||
       (retReason !== undefined && UNRECOVERABLE_REASONS.has(retReason))
     );
+    const hasHardBlocker = Boolean(
+      hasHardUnknown ||
+      segRes.state !== J.OK ||
+      Boolean(segRes.error)
+    );
+    const evalRes = this._tryScheduleMissionRecovery(ms, {
+      ret: retObj,
+      errorReason: segErrReason,
+      snapshot: snaps.snapshot,
+      toolSnapshot: snaps.toolSnapshot,
+      policy,
+      apply: false,
+    });
+    if (evalRes.action === 'retry' && !hasHardUnknown) {
+      ms.transientRetryCount++;
+      const retrySeg = this._buildPrimaryMissionSegment(ms);
+      retrySeg.transientRetry = {
+        reason: evalRes.reason,
+        attempt: ms.transientRetryCount,
+        maxAttempts: DEFAULT_MAX_TRANSIENT_RETRIES,
+      };
+      ms.nextSegment = retrySeg;
+      return { done: false };
+    }
     const stallReason = retReason ?? segRes.error?.code ?? 'blocked';
     const stallEntry = !madeProgress
       ? this._recordStall({
@@ -1708,8 +1739,6 @@ export class MissionSupervisor {
       ms.prevZeroProgressPrimarySig !== null &&
       curSegSig === ms.prevZeroProgressPrimarySig
     );
-
-    const evalRes = this._tryScheduleMissionRecovery(ms, { ret: retObj, snapshot: snaps.snapshot, toolSnapshot: snaps.toolSnapshot, policy, apply: false });
 
     const requestedContinuation = retStatus === 'checkpoint' || retObj?.continue === true;
     const isContinuation = segRes.effects === FX.PARTIAL
@@ -1879,6 +1908,7 @@ export class MissionSupervisor {
       attemptedStrategies: new Set<string>(),
       failedStrategies: new Set<string>(),
       sustainCraftCount: 0,
+      transientRetryCount: 0,
       primarySegments: 0,
       lastProgressScore: 0,
       lastRemaining: primaryCheckpoint.remaining,

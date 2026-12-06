@@ -505,17 +505,15 @@ process.on('message', (rawFrame: unknown) => {
       ...(isJson !== undefined && { abbreviated: true, isJson }),
       ...(cleanedStack !== undefined && { stack: cleanedStack }),
     });
-    if (!ok) {
-      currentJob = null;
-      return;
+    if (!workerTainted && pendingCalls.size === 0) {
+      lastPrewarmSpec = {
+        key: realmKey,
+        preloadCode: resolvedPreload,
+        ids: idsList,
+        returnedLimit: effectiveReturnedLimit,
+        globals: REALM_GLOBALS,
+      };
     }
-    lastPrewarmSpec = {
-      key: realmKey,
-      preloadCode: resolvedPreload,
-      ids: idsList,
-      returnedLimit: effectiveReturnedLimit,
-      globals: REALM_GLOBALS,
-    };
     const quiesce = () => {
       const pendingRpc = pendingCalls.size;
       currentJob = null;

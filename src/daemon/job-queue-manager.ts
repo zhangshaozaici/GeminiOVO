@@ -753,12 +753,32 @@ export class JobQueueManager {
       const stoppedUnexpected = result?.state === J.STOPPED && !job.explicitStop;
       const stalled = Boolean(stall || retObj?.reason === 'stall_deferred' || plan?.blocker?.reason === 'stall_deferred');
       const fatalError = result?.state === J.ERROR;
+      const errCode = asString(errObj?.code);
+      const retReason = asString(retObj?.reason);
+      const isHardApprovalEscalation =
+        retReason === 'owner_halt_unacknowledged' ||
+        retReason === 'diamond_craft_requires_approval' ||
+        retReason === 'cross_dimension_forbidden';
+      const isSoftObjectiveBlocked = Boolean(
+        !unknownEffects &&
+          !stalled &&
+          !planBlocked &&
+          !yielded &&
+          !stoppedUnexpected &&
+          !this.host.arbiter.dirty &&
+          !isHardApprovalEscalation &&
+          (errCode === E.OBJECTIVE_BLOCKED || (escalated && (!errCode || errCode === E.OBJECTIVE_BLOCKED))),
+      );
+      const shouldPauseQueue = Boolean(
+        unknownEffects ||
+          stoppedUnexpected ||
+          planBlocked ||
+          yielded ||
+          stalled ||
+          ((fatalError || escalated) && !isSoftObjectiveBlocked),
+      );
       let pausedNow = false;
-      if (
-        this.exec.jobQueue.length > 0 &&
-        !this.exec.queuePaused &&
-        (unknownEffects || fatalError || stoppedUnexpected || escalated || planBlocked || yielded || stalled)
-      ) {
+      if (this.exec.jobQueue.length > 0 && !this.exec.queuePaused && shouldPauseQueue) {
         const pauseReason = yielded
           ? 'owner_query_yield'
           : unknownEffects
@@ -1361,13 +1381,34 @@ export class JobQueueManager {
           }
         }
         if (needRevoke) {
+          const resultErrCode = asString(resultErrObj?.code);
+          const isNonPhysicalError = Boolean(
+            result.effects !== FX.UNKNOWN &&
+              !this.host.arbiter.dirty &&
+              (resultErrCode === E.BAD_ARGUMENT ||
+                resultErrCode === E.OBJECTIVE_BLOCKED ||
+                resultErrCode === E.LIMIT_EXCEEDED ||
+                resultErrCode === E.POLICY_DENIED ||
+                resultErrCode === E.PROTECTED_REGION ||
+                resultErrCode === E.CHEAT_DISABLED ||
+                resultErrCode === E.API_UNKNOWN ||
+                resultErrCode === E.INTERRUPTED ||
+                resultErrCode === E.OUT_OF_REACH ||
+                resultErrCode === E.NO_PATH ||
+                resultErrCode === E.NO_PLACEMENT_POSE ||
+                resultRetObj?.status === 'escalate'),
+          );
           const revokeReason = job.stopping
             ? (job.revokeReason ?? REVOKE_REASONS.STOPPED)
             : yielded
               ? REVOKE_REASONS.STOPPED
-              : this.host.getEpoch() !== lease.epoch
+              : this.host.getEpoch() !== lease.epoch || resultErrCode === E.EPOCH_STALE
                 ? REVOKE_REASONS.STALE
-                : REVOKE_REASONS.PHYSICAL_FAILURE;
+                : resultErrCode === E.TIMEOUT
+                  ? REVOKE_REASONS.TIMEOUT
+                  : result.state === J.STOPPED || isNonPhysicalError
+                    ? REVOKE_REASONS.STOPPED
+                    : REVOKE_REASONS.PHYSICAL_FAILURE;
           const preserveOverlay = Boolean(
             job.preserveOverlay ||
               (!job.stopping && this.host.arbiter.pausedLease === lease && this.host.arbiter.lease && this.host.arbiter.lease !== lease),
