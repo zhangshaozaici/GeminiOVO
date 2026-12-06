@@ -20,7 +20,7 @@ import {
 import { createMineflayerDriver, MineflayerAdapter } from '../../dist/body/index.js';
 import { createMutationRecord } from '../../dist/body/action-txn.js';
 import { AUTONOMY_TIERS } from '../../dist/body/autonomy-stack.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import {
   DaemonCore,
   FlightRecorder,

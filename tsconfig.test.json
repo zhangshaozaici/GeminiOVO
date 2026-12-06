@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2024"],
+    "types": ["node"],
+    "useDefineForClassFields": false,
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "rootDir": "test/helpers",
+    "outDir": "dist-test",
+    "declaration": false,
+    "sourceMap": true,
+    "allowJs": false,
+    "checkJs": false,
+    "strict": true,
+    "strictNullChecks": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "forceConsistentCasingInFileNames": true,
+    "incremental": true,
+    "tsBuildInfoFile": "dist-test/.tsbuildinfo"
+  },
+  "references": [
+    { "path": "./tsconfig.json" }
+  ],
+  "include": [
+    "test/helpers/**/*.ts"
+  ]
+}

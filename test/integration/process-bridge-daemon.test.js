@@ -11,7 +11,7 @@ import { PassThrough } from 'node:stream';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { AUTONOMY_TIERS } from '../../dist/body/autonomy-stack.js';
 import { ScriptRunner } from '../../dist/runner/index.js';
 import { DaemonCore, PrivateHttpServer } from '../../dist/daemon/index.js';

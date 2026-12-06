@@ -13,7 +13,7 @@ import {
   mergeEffects,
   normalizeError,
 } from '../contracts/index.js';
-import { REVOKE_REASONS, withMutationEvidence, type ActionArbiter } from './action-arbiter.js';
+import { REVOKE_REASONS, withMutationEvidence, type ActionArbiter, type ArbiterOpContext, type BodyLease, type BodyWriteContext } from './action-arbiter.js';
 import { safeBodyDimension, safeBodyPos, safeHandItem } from './body-accessors.js';
 import type { DaemonExecutionState, DaemonRuntimeView } from './daemon-host.js';
 import type { FlightRecorder } from './flight-recorder.js';
@@ -30,14 +30,54 @@ import {
   projectCompactReceipt,
   recordPlanWrite,
   summarizeProgressMetrics,
+  type PlanCheckpoint,
 } from './receipt-projector.js';
+import {
+  asNumber,
+  asRecord,
+  asString,
+  type ActionReceipt,
+  type CombatTrack,
+  type CommandPolicyLike,
+  type DaemonEventRecord,
+  type DaemonRunnerLike,
+  type JobQueueEntry,
+  type JobRecord,
+  type PlanRecord,
+  type ProfileMetaLike,
+  type RunnerJobHandle,
+  type StopLatchLike,
+  type TacticalFrameLike,
+  type UnknownRecord,
+} from './types.js';
+
+export interface JobOwnerChatPort {
+  canSpeak?: (opts: { lane?: string; silent?: boolean }) => boolean;
+  canNarrate: () => boolean;
+  recordSpeech: (opts: { lane?: string }) => void;
+  verifyCommitmentsFromDropReceipt?: (opts: UnknownRecord) => void;
+  verifyCommitmentsFromContainerReceipt?: (opts: UnknownRecord) => void;
+  handlePostCombat: (remark: UnknownRecord) => void;
+  handleTacticalTransition?: (prev: TacticalFrameLike | null | undefined, next: TacticalFrameLike) => void;
+  triggerMicroExpression?: (kind: string, opts?: UnknownRecord) => void;
+  handleMilestone: (opts: UnknownRecord) => void;
+}
+
+export interface JobMissionSupervisorPort {
+  start: (invocation: UnknownRecord, opts: UnknownRecord) => RunnerJobHandle;
+}
+
+export interface DispatchOpContext extends ArbiterOpContext {
+  signal?: AbortSignal;
+  captureReceipt?: (cap: string, args: UnknownRecord) => ((receipt: ActionReceipt) => void) | void;
+}
 
 export interface JobQueueManagerHost extends DaemonRuntimeView {
-  getRunner: () => any;
-  getCommandPolicy: () => any;
+  getRunner: () => DaemonRunnerLike;
+  getCommandPolicy: () => CommandPolicyLike;
   getProfile: () => string | null | undefined;
-  getProfileMeta: (profile: string | null | undefined) => any;
-  profileHints: (meta?: any) => Record<string, any>;
+  getProfileMeta: (profile: string | null | undefined) => ProfileMetaLike | null | undefined;
+  profileHints: (meta?: ProfileMetaLike | null) => UnknownRecord;
   getPlaybookOverrideDir: () => string | undefined;
   getInstanceId: () => string;
   isClosed: () => boolean;
@@ -45,38 +85,38 @@ export interface JobQueueManagerHost extends DaemonRuntimeView {
   getBodyReservationMs: () => number;
   isReflexTransition: () => boolean;
   arbiter: ActionArbiter;
-  stopLatch: any;
+  stopLatch: StopLatchLike;
   metrics: MetricsTracker;
   trace: FlightRecorder;
-  ownerChat: any;
+  ownerChat: JobOwnerChatPort;
   projectManager: ProjectManager;
-  missionSupervisor: any;
+  missionSupervisor: JobMissionSupervisorPort;
   ready: () => void;
   assertOwnerHaltAcked: (clientAckSeq?: number) => void;
   activeWorldKey: (profile?: unknown, explicit?: string | null) => string;
   hasPendingOwnerDirective: (clientAckSeq?: number) => boolean;
   syncLiveContainersToMemory: (worldKey?: string) => void;
-  adviseForEvent: (eventType: string, extra?: Record<string, any>) => { id: string; tip: string; src?: string }[] | undefined;
+  adviseForEvent: (eventType: string, extra?: UnknownRecord) => { id: string; tip: string; src?: string }[] | undefined;
   recordPhase: (phase: string, ms: unknown) => void;
   recordBodyState: (state: string) => void;
   resumeAutonomy: () => void;
-  cancelPendingOwnerAcks: (opts?: Record<string, any>) => void;
+  cancelPendingOwnerAcks: (opts?: UnknownRecord) => void;
   clearWorkAndReturnIntent: (reason: unknown, opts?: { clearWork?: boolean; notifyCommand?: boolean }) => void;
   setWorkAnchor: (pos: unknown, opts?: { epoch?: number; stopGeneration?: number; dimension?: string | null }) => void;
   rememberDiscardedDrops: (ids: unknown, item?: unknown, count?: unknown) => void;
-  finalizeCombatTrack: (track: any, resOrErr?: any, opts?: { checkHand?: boolean }) => void;
-  tacticalFrame: () => any;
-  compactRuntimeSnapshot: () => any;
+  finalizeCombatTrack: (track: CombatTrack | null, resOrErr?: unknown, opts?: { checkHand?: boolean }) => void;
+  tacticalFrame: () => TacticalFrameLike | null;
+  compactRuntimeSnapshot: () => UnknownRecord | null;
   pruneJobs: () => void;
-  metricsSnapshot: (opts?: Record<string, any>) => any;
+  metricsSnapshot: (opts?: UnknownRecord) => UnknownRecord;
   wakeAdmissionWaiters: () => void;
   bodyNeedsAdmissionWait: (opts?: { yieldCombat?: boolean }) => boolean;
   waitReflexRecoveryStep: (maxMs: number, signal?: AbortSignal) => Promise<void>;
-  resumePlan: (command: any) => any;
-  createPlanRecord: (invocation: any, opts?: { queued?: boolean }) => { plan: any; retired: any };
-  publishPlan: (plan: any) => void;
-  chargePlan: (plan: any, kind: string) => void;
-  runPlan: (job: any, dispatch: any, getTactical: any, checkScope: () => void) => Promise<any>;
+  resumePlan: (command: { plan_id: string; expected_rev: number; [key: string]: unknown }) => PlanRecord;
+  createPlanRecord: (invocation: UnknownRecord, opts?: { queued?: boolean }) => { plan: PlanRecord; retired: PlanRecord | undefined };
+  publishPlan: (plan: PlanRecord) => void;
+  chargePlan: (plan: PlanRecord, kind: string) => void;
+  runPlan: (job: JobRecord, dispatch: unknown, getTactical: (initial?: boolean) => TacticalFrameLike | null, checkScope: () => void) => Promise<ActionReceipt>;
 }
 
 export class JobQueueManager {
@@ -88,33 +128,34 @@ export class JobQueueManager {
     this.host = host;
   }
 
-  buildJobMeta(invocation: any, plan: any): { inputSummary: Record<string, unknown>; scriptSourceChars: number } {
+  buildJobMeta(invocation: UnknownRecord | null | undefined, plan: PlanRecord | null | undefined): { inputSummary: UnknownRecord; scriptSourceChars: number } {
     const isPlaybook = invocation?.mode === 'playbook';
-    const inputSummary = plan
+    const invParams = asRecord(invocation?.params);
+    const inputSummary: UnknownRecord = plan
       ? { mode: 'pipeline', plan_id: plan.id, plan_rev: plan.rev }
       : isPlaybook
         ? {
             mode: 'playbook',
-            playbook: invocation.playbook,
-            ...(invocation.params && Object.keys(invocation.params).length
-              ? { params: JSON.parse(JSON.stringify(invocation.params)) }
+            playbook: invocation?.playbook,
+            ...(invParams && Object.keys(invParams).length
+              ? { params: JSON.parse(JSON.stringify(invParams)) }
               : {}),
-            ...(invocation.version !== undefined ? { version: invocation.version } : {}),
+            ...(invocation?.version !== undefined ? { version: invocation.version } : {}),
           }
         : { mode: 'code', code_chars: String(invocation?.code ?? '').length };
     const scriptSourceChars = plan
-      ? JSON.stringify(invocation.command).length
+      ? JSON.stringify(invocation?.command).length
       : isPlaybook
         ? JSON.stringify({
-            playbook: invocation.playbook,
-            ...(invocation.params && Object.keys(invocation.params).length ? { params: invocation.params } : {}),
-            ...(invocation.version !== undefined ? { version: invocation.version } : {}),
+            playbook: invocation?.playbook,
+            ...(invParams && Object.keys(invParams).length ? { params: invParams } : {}),
+            ...(invocation?.version !== undefined ? { version: invocation.version } : {}),
           }).length
         : String(invocation?.code ?? '').length;
     return { inputSummary, scriptSourceChars };
   }
 
-  removeQueuedAt(idx: number, reason = 'stopped'): any {
+  removeQueuedAt(idx: number, reason = 'stopped'): ActionReceipt | null {
     if (idx < 0 || idx >= this.exec.jobQueue.length) return null;
     const [entry] = this.exec.jobQueue.splice(idx, 1);
     const { job, doneDeferred } = entry;
@@ -128,7 +169,7 @@ export class JobQueueManager {
       plan.blocker = null;
       this.host.publishPlan(plan);
     }
-    const receipt = {
+    const receipt: ActionReceipt = {
       state: J.STOPPED,
       effects: FX.CONFIRMED,
       dispatch: 'notSent',
@@ -137,7 +178,7 @@ export class JobQueueManager {
       api_calls: 0,
       daemon_instance_id: this.host.getInstanceId(),
       job_id: job.id,
-      ...(plan && { plan_id: plan.id, plan_rev: plan.rev, plan_state: plan.state, blocker: null }),
+      ...(plan ? { plan_id: plan.id, plan_rev: plan.rev, plan_state: plan.state, blocker: null } : {}),
     };
     job.receipt = receipt;
     job.compactReceipt = projectCompactReceipt(receipt, undefined, undefined);
@@ -164,14 +205,27 @@ export class JobQueueManager {
 
   pauseQueue(
     reason: string,
-    { job = null, plan = null, querySeq = null, stall = null, result = null }: { job?: any; plan?: any; querySeq?: any; stall?: any; result?: any } = {},
+    {
+      job = null,
+      plan = null,
+      querySeq = null,
+      stall = null,
+      result = null,
+    }: {
+      job?: JobRecord | null;
+      plan?: PlanRecord | null;
+      querySeq?: number | null;
+      stall?: UnknownRecord | null;
+      result?: ActionReceipt | null;
+    } = {},
   ): boolean {
     if (!this.exec.jobQueue.length || this.exec.queuePaused) return false;
     this.exec.queuePaused = true;
     this.exec.queuePauseReason = reason;
+    const retObj = asRecord(result?.returned);
     const advisories = this.host.adviseForEvent('queue_paused', {
       failureReason: reason,
-      playbook: job?.inputSummary?.playbook ?? result?.returned?.playbook ?? null,
+      playbook: job?.inputSummary?.playbook ?? retObj?.playbook ?? null,
       params: job?.inputSummary?.params ?? null,
       result,
       stall,
@@ -180,11 +234,11 @@ export class JobQueueManager {
       reason,
       queue_len: this.exec.jobQueue.length,
       head_job_id: this.exec.jobQueue[0]?.job.id ?? null,
-      ...(job && { trigger_job_id: job.id }),
-      ...(plan && { plan_id: plan.id, plan_rev: plan.rev }),
-      ...(querySeq != null && { query_seq: querySeq }),
-      ...(stall && { stall }),
-      ...(advisories && { advisories }),
+      ...(job ? { trigger_job_id: job.id } : {}),
+      ...(plan ? { plan_id: plan.id, plan_rev: plan.rev } : {}),
+      ...(querySeq != null ? { query_seq: querySeq } : {}),
+      ...(stall ? { stall } : {}),
+      ...(advisories ? { advisories } : {}),
     });
     this.host.trace.record({
       cat: 'queue',
@@ -210,7 +264,7 @@ export class JobQueueManager {
   }
 
   enqueueJob(
-    invocation: any,
+    invocation: UnknownRecord,
     {
       client = 'local',
       clientAckSeq = 0,
@@ -218,26 +272,27 @@ export class JobQueueManager {
       reason = null,
       requestId = null,
     }: { client?: string; clientAckSeq?: number; intent?: string | null; reason?: string | null; requestId?: string | null } = {},
-  ): any {
+  ): JobRecord {
     this.host.ready();
     this.host.assertOwnerHaltAcked(clientAckSeq);
     if (this.exec.jobQueue.length >= this.exec.maxQueueDepth) {
       throw new ContractError(E.BODY_BUSY, 'Foreground script queue is full.');
     }
-    let plan = null;
-    let retired = null;
+    let plan: PlanRecord | null = null;
+    let retired: PlanRecord | undefined = undefined;
     if (invocation?.mode === 'pipeline') {
-      if (invocation.command.op === 'resume') {
-        plan = this.host.resumePlan(invocation.command);
+      const cmd = asRecord(invocation.command);
+      if (cmd?.op === 'resume') {
+        plan = this.host.resumePlan(cmd as { plan_id: string; expected_rev: number; [key: string]: unknown });
       } else {
         ({ plan, retired } = this.host.createPlanRecord(invocation, { queued: true }));
       }
     }
     const { inputSummary, scriptSourceChars } = this.buildJobMeta(invocation, plan);
     const id = randomUUID();
-    const doneDeferred = Promise.withResolvers<any>();
+    const doneDeferred = Promise.withResolvers<ActionReceipt>();
     doneDeferred.promise.catch(() => {});
-    const job = {
+    const job: JobRecord = {
       id,
       queued: true,
       stopping: false,
@@ -251,7 +306,7 @@ export class JobQueueManager {
       reason: reason ?? null,
       requestId: requestId ?? null,
       done: doneDeferred.promise,
-      ...(plan && { stepSilent: plan.silent }),
+      ...(plan ? { stepSilent: plan.silent } : {}),
     };
     if (plan) {
       plan.state = P.QUEUED;
@@ -261,7 +316,7 @@ export class JobQueueManager {
       if (retired) this.exec.plans.delete(retired.id);
       this.exec.plans.set(plan.id, plan);
     }
-    const entry = { job, invocation, scriptSourceChars, client, clientAckSeq, doneDeferred };
+    const entry: JobQueueEntry = { job, invocation, scriptSourceChars, client, clientAckSeq, doneDeferred };
     this.exec.jobQueue.push(entry);
     this.exec.jobs.set(id, job);
     this.host.trace.record({
@@ -283,7 +338,7 @@ export class JobQueueManager {
     return job;
   }
 
-  launchQueuedEntry(entry: any): void {
+  launchQueuedEntry(entry: JobQueueEntry): void {
     const { job, invocation, scriptSourceChars, doneDeferred } = entry;
     job.queued = false;
     job.startedAt = Date.now();
@@ -311,7 +366,7 @@ export class JobQueueManager {
     } catch {
       waitingForBody = true;
     }
-    let acquiredLease: any = null;
+    let acquiredLease: BodyLease | null = null;
     const launch = () => {
       if (job.stopping || job.yieldRequested || job.receipt) {
         const code = job.revokeReason === REVOKE_REASONS.STALE ? E.EPOCH_STALE : E.INTERRUPTED;
@@ -337,7 +392,8 @@ export class JobQueueManager {
       queuePaused: this.exec.queuePaused,
       persistIntent: Boolean(job.intent || job.reason),
     });
-    const runPromise = waitingForBody
+    const sourceMode = asString(invocation.mode) ?? 'code';
+    const runPromise: Promise<ActionReceipt> = waitingForBody
       ? (() => {
           job.reservation = {
             epoch: this.host.getEpoch(),
@@ -347,15 +403,15 @@ export class JobQueueManager {
           };
           this.host.wakeAdmissionWaiters();
           return Promise.resolve().then(() =>
-            this.runReservedJob(job, launch, invocation.mode, scriptSourceChars, admissionStarted),
+            this.runReservedJob(job, launch, sourceMode, scriptSourceChars, admissionStarted),
           );
         })()
-      : new Promise((resolve) => resolve(launch()));
+      : new Promise<ActionReceipt>((resolve) => resolve(launch()));
     runPromise.then(
-      (receipt: any) => doneDeferred.resolve(receipt),
-      async (err: any) => {
+      (receipt: ActionReceipt) => doneDeferred.resolve(receipt),
+      async (err: unknown) => {
         delete job.reservation;
-        const leaseToRelease = job.lease ?? acquiredLease;
+        const leaseToRelease = (job.lease as BodyLease | null | undefined) ?? acquiredLease;
         if (leaseToRelease && this.host.arbiter.lease === leaseToRelease) {
           await this.host.arbiter
             .revoke(leaseToRelease, {
@@ -369,15 +425,17 @@ export class JobQueueManager {
           doneDeferred.resolve(job.receipt);
           return;
         }
-        const yielded = job.yieldRequested && !job.stopping;
-        const stopped = yielded || job.stopping || [E.INTERRUPTED, E.EPOCH_STALE, E.NOT_CONNECTED].includes(err?.code);
-        const result: Record<string, any> = {
+        const errCode = asString(asRecord(err)?.code);
+        const yielded = Boolean(job.yieldRequested && !job.stopping);
+        const stopped = yielded || Boolean(job.stopping) || Boolean(errCode && ([E.INTERRUPTED, E.EPOCH_STALE, E.NOT_CONNECTED] as string[]).includes(errCode));
+        const normErr = yielded ? null : normalizeError(err);
+        const result: ActionReceipt = {
           state: stopped ? J.STOPPED : J.ERROR,
           effects: FX.CONFIRMED,
           dispatch: 'notSent',
-          elapsed_ms: Math.max(0, Date.now() - job.startedAt),
+          elapsed_ms: Math.max(0, Date.now() - (job.startedAt ?? Date.now())),
           api_calls: 0,
-          ...(yielded ? { reason: 'owner_query_yield' } : { error: normalizeError(err) }),
+          ...(yielded ? { reason: 'owner_query_yield' } : { error: normErr }),
         };
         if (plan) {
           plan.state = job.planCancelled ? P.CANCELLED : yielded ? P.OWNER_HOLD : P.NEEDS_ATTENTION;
@@ -386,8 +444,8 @@ export class JobQueueManager {
             : {
                 step_id: plan.current,
                 plan_rev: plan.rev,
-                ...(yielded && { query_seq: job.yieldQuerySeq }),
-                reason: result.reason ?? result.error.code,
+                ...(yielded ? { query_seq: job.yieldQuerySeq } : {}),
+                reason: asString(result.reason) ?? normErr?.code,
                 requires_revision: false,
               };
         }
@@ -395,13 +453,13 @@ export class JobQueueManager {
           jobId: job.id,
           effects: result.effects,
           state: result.state,
-          sourceMode: invocation.mode,
+          sourceMode,
           scriptSourceChars,
           synced: job.synced,
           elapsedMs: result.elapsed_ms,
           apiCalls: 0,
           hadInput: false,
-          issue: result.error?.code,
+          issue: normErr?.code,
           countError: result.state === J.ERROR && !job.callErrored,
         });
         const receipt = this.publishJobReceipt(job, result);
@@ -439,8 +497,8 @@ export class JobQueueManager {
 
   handleQueueControl(
     action: string,
-    { clientAckSeq = 0, renderRuntime }: { clientAckSeq?: number; renderRuntime?: () => Record<string, any> } = {},
-  ): any {
+    { clientAckSeq = 0, renderRuntime }: { clientAckSeq?: number; renderRuntime?: () => UnknownRecord } = {},
+  ): UnknownRecord {
     if (action === 'clear') {
       const clearedCount = this.clearJobQueue('queue_cleared');
       const turn = this.host.projectManager.updateTurnState({
@@ -472,14 +530,14 @@ export class JobQueueManager {
       queue: 'resumed',
       queue_len: this.exec.jobQueue.length,
       queue_paused: this.exec.queuePaused,
-      ...(this.exec.active && { active_job: this.exec.active.id }),
+      ...(this.exec.active ? { active_job: this.exec.active.id } : {}),
       turn,
       ...renderRuntime!(),
     };
   }
 
   startJob(
-    invocationOrCode: any,
+    invocationOrCode: UnknownRecord | string,
     {
       handoverSince = null,
       clientAckSeq = 0,
@@ -492,18 +550,18 @@ export class JobQueueManager {
     }: {
       handoverSince?: number | null;
       clientAckSeq?: number;
-      plan?: any;
+      plan?: PlanRecord | null;
       waitingForBody?: boolean;
       admissionStarted?: number;
       intent?: string | null;
       reason?: string | null;
       requestId?: string | null;
     } = {},
-  ): any {
+  ): JobRecord {
     this.host.ready();
     this.host.assertOwnerHaltAcked(clientAckSeq);
     if (this.exec.active) throw new ContractError(E.BODY_BUSY, 'Previous job has not released its Runner and body.');
-    const invocation =
+    const invocation: UnknownRecord =
       typeof invocationOrCode === 'string'
         ? { mode: 'code', code: invocationOrCode, keyParts: ['code', invocationOrCode] }
         : invocationOrCode;
@@ -520,7 +578,7 @@ export class JobQueueManager {
         : null);
     this.exec.handoverSince = null;
     const id = randomUUID();
-    const job: Record<string, any> = {
+    const job: JobRecord = {
       id,
       queued: false,
       stopping: false,
@@ -532,7 +590,7 @@ export class JobQueueManager {
       intent: intent ?? null,
       reason: reason ?? null,
       requestId: requestId ?? null,
-      ...(plan && { stepSilent: plan.silent }),
+      ...(plan ? { stepSilent: plan.silent } : {}),
     };
     if (plan) {
       if (plan.deadlineMono == null) plan.deadlineMono = performance.now() + plan.budget.wallMs;
@@ -549,6 +607,7 @@ export class JobQueueManager {
       this.host.recordPhase('admission_wait_ms', admissionElapsed);
       return done;
     };
+    const sourceMode = asString(invocation.mode) ?? 'code';
     if (waitingForBody) {
       job.reservation = {
         epoch: this.host.getEpoch(),
@@ -557,7 +616,7 @@ export class JobQueueManager {
         deadline: Math.min(performance.now() + this.host.getBodyReservationMs(), plan?.deadlineMono ?? Infinity),
       };
       job.done = Promise.resolve().then(() =>
-        this.runReservedJob(job, launch, invocation.mode, scriptSourceChars, admissionStarted),
+        this.runReservedJob(job, launch, sourceMode, scriptSourceChars, admissionStarted),
       );
     } else {
       job.done = launch();
@@ -579,13 +638,13 @@ export class JobQueueManager {
   }
 
   async runReservedJob(
-    job: any,
-    launch: () => any,
+    job: JobRecord,
+    launch: () => Promise<ActionReceipt>,
     sourceMode: string,
     scriptSourceChars: number,
     admissionStarted: number,
-  ): Promise<any> {
-    const { epoch, stopGeneration, controller, deadline } = job.reservation;
+  ): Promise<ActionReceipt> {
+    const { epoch, stopGeneration, controller, deadline } = job.reservation!;
     try {
       for (;;) {
         if (controller.signal.aborted) throw controller.signal.reason;
@@ -599,17 +658,19 @@ export class JobQueueManager {
         if (!this.host.bodyNeedsAdmissionWait({ yieldCombat: true })) return launch();
         await this.host.waitReflexRecoveryStep(remaining, controller.signal);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       delete job.reservation;
-      const yielded = job.yieldRequested && !job.stopping;
-      const stopped = yielded || job.stopping || [E.INTERRUPTED, E.EPOCH_STALE, E.NOT_CONNECTED].includes(err.code);
-      const result: Record<string, any> = {
+      const errCode = asString(asRecord(err)?.code);
+      const yielded = Boolean(job.yieldRequested && !job.stopping);
+      const stopped = yielded || Boolean(job.stopping) || Boolean(errCode && ([E.INTERRUPTED, E.EPOCH_STALE, E.NOT_CONNECTED] as string[]).includes(errCode));
+      const normErr = yielded ? null : normalizeError(err);
+      const result: ActionReceipt = {
         state: stopped ? J.STOPPED : J.ERROR,
         effects: FX.CONFIRMED,
         dispatch: 'notSent',
-        elapsed_ms: Date.now() - job.startedAt,
+        elapsed_ms: Date.now() - (job.startedAt ?? Date.now()),
         api_calls: 0,
-        ...(yielded ? { reason: 'owner_query_yield' } : { error: normalizeError(err) }),
+        ...(yielded ? { reason: 'owner_query_yield' } : { error: normErr }),
       };
       const { plan } = job;
       if (plan) {
@@ -619,8 +680,8 @@ export class JobQueueManager {
           : {
               step_id: plan.current,
               plan_rev: plan.rev,
-              ...(yielded && { query_seq: job.yieldQuerySeq }),
-              reason: result.reason ?? result.error.code,
+              ...(yielded ? { query_seq: job.yieldQuerySeq } : {}),
+              reason: asString(result.reason) ?? normErr?.code,
               requires_revision: false,
             };
       }
@@ -635,21 +696,26 @@ export class JobQueueManager {
         elapsedMs: result.elapsed_ms,
         apiCalls: 0,
         hadInput: false,
-        issue: result.error?.code,
+        issue: normErr?.code,
         countError: result.state === J.ERROR && !job.callErrored,
       });
       return this.publishJobReceipt(job, result);
     }
   }
 
-  publishJobReceipt(job: any, result: any, compactEligible?: any, diagnosticRows?: any): any {
+  publishJobReceipt(
+    job: JobRecord,
+    result: ActionReceipt,
+    compactEligible?: boolean,
+    diagnosticRows?: unknown[] | null,
+  ): ActionReceipt {
     const { id, plan } = job;
     if (plan) plan.finishing = false;
-    const receipt = {
+    const receipt: ActionReceipt = {
       ...result,
       daemon_instance_id: this.host.getInstanceId(),
       job_id: id,
-      ...(plan && { plan_id: plan.id, plan_rev: plan.rev, plan_state: plan.state, blocker: plan.blocker }),
+      ...(plan ? { plan_id: plan.id, plan_rev: plan.rev, plan_state: plan.state, blocker: plan.blocker } : {}),
     };
     const event = this.host.events.append('job_finished', receipt);
     this.host.trace.record({
@@ -672,19 +738,21 @@ export class JobQueueManager {
       const snapshot = isReady
         ? (() => {
             try {
-              return this.host.getBody()?.snapshot?.();
+              return this.host.getBody()?.snapshot?.() ?? null;
             } catch {
               return null;
             }
           })()
         : null;
-      const stall = result?.returned?.stall ?? plan?.blocker?.stall ?? null;
+      const retObj = asRecord(result?.returned);
+      const errObj = asRecord(result?.error);
+      const stall = asRecord(retObj?.stall ?? plan?.blocker?.stall);
       const unknownEffects = result?.effects === FX.UNKNOWN || classifyReceipt(result).isUnknown;
-      const escalated = result?.returned?.status === 'escalate' || result?.returned?.escalation != null || result?.escalation != null;
+      const escalated = retObj?.status === 'escalate' || retObj?.escalation != null || result?.escalation != null;
       const planBlocked = Boolean(plan && (plan.state === P.NEEDS_ATTENTION || plan.state === P.OWNER_HOLD));
       const yielded = result?.reason === 'owner_query_yield' || job.yieldRequested;
       const stoppedUnexpected = result?.state === J.STOPPED && !job.explicitStop;
-      const stalled = Boolean(stall || result?.returned?.reason === 'stall_deferred' || plan?.blocker?.reason === 'stall_deferred');
+      const stalled = Boolean(stall || retObj?.reason === 'stall_deferred' || plan?.blocker?.reason === 'stall_deferred');
       const fatalError = result?.state === J.ERROR;
       let pausedNow = false;
       if (
@@ -699,17 +767,16 @@ export class JobQueueManager {
             : stalled
               ? 'stall_deferred'
               : stoppedUnexpected
-                ? (result?.reason ?? 'job_stopped')
+                ? (asString(result?.reason) ?? 'job_stopped')
                 : planBlocked
-                  ? (plan.blocker?.reason ?? plan.state)
+                  ? (plan?.blocker?.reason ?? plan?.state ?? 'plan_blocked')
                   : escalated
-                    ? (result?.returned?.reason ?? 'escalated')
-                    : (result?.error?.code ?? 'job_error');
+                    ? (asString(retObj?.reason) ?? 'escalated')
+                    : (asString(errObj?.code) ?? 'job_error');
         pausedNow = this.pauseQueue(pauseReason, { job, plan, stall, result });
       }
-      const hasProjectMilestones = Boolean(
-        this.host.projectManager?.getStatus?.({ worldKey: this.host.activeWorldKey() })?.milestones?.length,
-      );
+      const projStatus = asRecord(this.host.projectManager?.getStatus?.({ worldKey: this.host.activeWorldKey() }));
+      const hasProjectMilestones = Array.isArray(projStatus?.milestones) && projStatus.milestones.length > 0;
       const emitEvent = Boolean(
         pausedNow || stalled || (!job.synced && this.exec.jobQueue.length === 0) || hasProjectMilestones,
       );
@@ -718,9 +785,9 @@ export class JobQueueManager {
             snapshot,
             result,
             stall,
-            playbook: job.inputSummary?.playbook ?? result?.returned?.playbook ?? null,
+            playbook: job.inputSummary?.playbook ?? retObj?.playbook ?? null,
             params: job.inputSummary?.params ?? null,
-            failureReason: stall?.reason ?? result?.returned?.reason ?? result?.error?.code ?? null,
+            failureReason: asString(stall?.reason) ?? asString(retObj?.reason) ?? asString(errObj?.code) ?? null,
           })
         : undefined;
       this.host.projectManager.onJobCompleted({
@@ -753,9 +820,16 @@ export class JobQueueManager {
     return job.receipt;
   }
 
-  runJob(job: any, invocation: any, lease: any, scriptSourceChars: number, pendingHandover: number | null): Promise<any> {
+  runJob(
+    job: JobRecord,
+    invocation: UnknownRecord,
+    lease: BodyLease,
+    scriptSourceChars: number,
+    pendingHandover: number | null,
+  ): Promise<ActionReceipt> {
     const { id, plan } = job;
     const isPlaybook = invocation.mode === 'playbook';
+    const invParams = asRecord(invocation.params);
     job.lease = lease;
     const acquiredAt = performance.now();
     let firstRpc = true;
@@ -776,7 +850,7 @@ export class JobQueueManager {
       );
     }
     this.host.resumeAutonomy();
-    this.host.stopLatch.allowCognitiveTask();
+    this.host.stopLatch.allowCognitiveTask?.();
     this.host.cancelPendingOwnerAcks({ clearAll: true });
     this.host.clearWorkAndReturnIntent('new_command', { clearWork: true, notifyCommand: true });
     const profile = this.host.getProfile();
@@ -795,19 +869,19 @@ export class JobQueueManager {
         throw new ContractError(E.INTERRUPTED, 'Foreground work has been halted.');
       }
     };
-    let tactical: any;
+    let tactical: TacticalFrameLike | null | undefined;
     const getTactical = (initial?: boolean) =>
       initial || tactical === undefined ? (tactical = this.host.tacticalFrame()) : tactical;
     const jobCapCounts = new Map<string, number>();
-    let jobTopIssue: any = null;
+    let jobTopIssue: string | null = null;
     let jobSayCalls = 0;
     let objectiveVerified = false;
 
     const dispatchCapability = (
       cap: string,
-      args: any,
-      op: { signal?: AbortSignal; captureReceipt?: any; mutationRecord?: any } = {},
-    ) => {
+      args: UnknownRecord = {},
+      op: DispatchOpContext = {},
+    ): ActionReceipt | Promise<ActionReceipt> => {
       const { signal, captureReceipt } = op;
       if (firstRpc) {
         firstRpc = false;
@@ -816,7 +890,7 @@ export class JobQueueManager {
       const spec = capabilities.get(cap);
       if (!spec) throw new ContractError(E.API_UNKNOWN, 'Unknown capability.');
       if (plan) {
-        if (job.stepCheckpoint.unresolvedDispatch) {
+        if (job.stepCheckpoint?.unresolvedDispatch) {
           throw new ContractError(E.UNCONFIRMED_EFFECT, 'Pipeline fenced after an unconfirmed write.', {
             details: { wholeCallNotSent: true },
           });
@@ -838,7 +912,7 @@ export class JobQueueManager {
         }
         jobCapCounts.set(cap, (jobCapCounts.get(cap) ?? 0) + 1);
         const capStartMono = performance.now();
-        const recordSay = (errorCode: any, reason: any) =>
+        const recordSay = (errorCode: string | null, reason: string | null) =>
           this.host.metrics.recordCapability({
             id: cap,
             sub: null,
@@ -857,11 +931,11 @@ export class JobQueueManager {
           !(
             this.host.ownerChat.canSpeak?.({
               lane: 'playbook',
-              silent: Boolean(job.stepSilent || invocation.params?.silent),
+              silent: Boolean(job.stepSilent || invParams?.silent),
             }) ?? this.host.ownerChat.canNarrate()
           )
         ) {
-          const reason = job.stepSilent || invocation.params?.silent ? 'silent' : 'companion_pacing';
+          const reason = job.stepSilent || invParams?.silent ? 'silent' : 'companion_pacing';
           recordSay(null, reason);
           return { status: 'blocked', sent: false, text: rawText, effects: FX.CONFIRMED, reason };
         }
@@ -869,9 +943,9 @@ export class JobQueueManager {
           recordSay(null, 'say_limit');
           return { status: 'blocked', sent: false, text: rawText, effects: FX.CONFIRMED, reason: 'say_limit' };
         }
-        let safeText;
+        let safeText: string;
         try {
-          safeText = this.host.getCommandPolicy().validatePlainChat(args?.text);
+          safeText = this.host.getCommandPolicy().validatePlainChat!(args?.text);
         } catch (err) {
           const norm = normalizeError(err);
           const sayReason =
@@ -893,9 +967,9 @@ export class JobQueueManager {
         this.host.cancelPendingOwnerAcks({ clearAll: true });
         this.host.ownerChat.recordSpeech({ lane: 'playbook' });
         return (async () => {
-          let sayErr = null;
+          let sayErr: string | null = null;
           try {
-            await Promise.resolve(this.host.getBody().chat(safeText));
+            await Promise.resolve(this.host.getBody().chat?.(safeText));
             this.host.metrics?.recordCompanionChat?.({ kind: 'playbook_narration' });
             return { status: 'ok', sent: true, text: safeText, effects: FX.CONFIRMED };
           } catch (err) {
@@ -910,18 +984,18 @@ export class JobQueueManager {
       let capStart = Date.now();
       let capStartMono = performance.now();
       let capEndMono = capStartMono;
-      let capErr = null;
-      let capOutcome = null;
-      let capDispatch = null;
-      let capEffects = null;
-      let capReason = null;
-      let capMissing = null;
+      let capErr: string | null = null;
+      let capOutcome: ReturnType<typeof classifyCapabilityOutcome> = null;
+      let capDispatch: string | null = null;
+      let capEffects: string | null = null;
+      let capReason: string | null = null;
+      let capMissing: unknown[] | null = null;
       let capFenced = false;
       let capCursorUnknown = false;
-      let capGoalMet = null;
-      let capConfirmed = null;
-      let capDiagnosis = null;
-      let capTiming = null;
+      let capGoalMet: boolean | null = null;
+      let capConfirmed: unknown = null;
+      let capDiagnosis: unknown = null;
+      let capTiming: unknown = null;
       const onRunnerAbort = () => {
         const preserveOverlay = Boolean(
           job.preserveOverlay ||
@@ -939,17 +1013,17 @@ export class JobQueueManager {
         else signal.addEventListener('abort', onRunnerAbort, { once: true });
       }
       return (async () => {
-        let combatTrack: any = null;
+        let combatTrack: CombatTrack | null = null;
         let bodyCalled = false;
         try {
-          const res = await this.host.arbiter.execute(
+          const rawRes = await this.host.arbiter.execute(
             lease,
             spec.kind === 'write',
-            async (ctx: any) => {
+            async (ctx: BodyWriteContext) => {
               if (plan) {
                 checkScope();
                 job.checkPlanFacts?.();
-                if (spec.kind === 'write' && job.stepCheckpoint.unresolvedDispatch) {
+                if (spec.kind === 'write' && job.stepCheckpoint?.unresolvedDispatch) {
                   throw new ContractError(E.UNCONFIRMED_EFFECT, 'Pipeline fenced after an unconfirmed write.', {
                     details: { wholeCallNotSent: true },
                   });
@@ -964,7 +1038,7 @@ export class JobQueueManager {
                 this.exec.combatTrack = combatTrack;
               }
               const curProfile = this.host.getProfile();
-              const execCtx = {
+              const execCtx: UnknownRecord = {
                 ...ctx,
                 ...profileHints,
                 stopGeneration,
@@ -972,26 +1046,28 @@ export class JobQueueManager {
                 markFirstInput,
                 allowAutoDrop,
                 keepItems,
-                ...(curProfile && { worldProfile: curProfile }),
-                ...(signal && { signal: AbortSignal.any([ctx.signal, signal]) }),
+                ...(curProfile ? { worldProfile: curProfile } : {}),
+                ...(signal ? { signal: AbortSignal.any([ctx.signal, signal]) } : {}),
               };
               try {
                 const observeReceipt = captureReceipt?.(cap, args);
                 bodyCalled = true;
-                let receipt = await body.execute(cap, args, { ...execCtx, recordPhase: this.host.recordPhase });
-                if (spec.kind === 'write') receipt = withMutationEvidence(receipt, ctx);
+                let receipt: ActionReceipt = await body.execute!(cap, args, { ...execCtx, recordPhase: this.host.recordPhase });
+                if (spec.kind === 'write') receipt = withMutationEvidence(receipt, ctx) as ActionReceipt;
                 if (cap === 'mc.observe' && args.what === 'state') receipt = { ...receipt, ...profileHints };
                 // Fence before a paused lease wakes any other queued write admissions.
-                if (plan && spec.kind === 'write') {
+                if (plan && spec.kind === 'write' && job.stepCheckpoint) {
                   job.stepCheckpoint.unresolvedDispatch ||= planWriteProof(receipt, undefined).isUnknown;
                 }
                 observeReceipt?.(receipt);
                 return receipt;
-              } catch (err: any) {
-                if (plan && spec.kind === 'write' && bodyCalled) {
+              } catch (err: unknown) {
+                if (plan && spec.kind === 'write' && bodyCalled && job.stepCheckpoint) {
                   const checkpoint = job.stepCheckpoint;
-                  const proof = planWriteProof(withMutationEvidence(err?.details, ctx), err?.code);
-                  checkpoint.unresolvedDispatch ||= proof.isUnknown || err?.code === E.UNCONFIRMED_EFFECT;
+                  const errRec = asRecord(err);
+                  const errCode = asString(errRec?.code);
+                  const proof = planWriteProof(withMutationEvidence(errRec?.details, ctx), errCode);
+                  checkpoint.unresolvedDispatch ||= proof.isUnknown || errCode === E.UNCONFIRMED_EFFECT;
                   checkpoint.dispatched ||= !proof.isNotSent;
                 }
                 throw err;
@@ -1003,19 +1079,20 @@ export class JobQueueManager {
             },
             op,
           );
+          const res = asRecord(rawRes) ?? {};
           if (capEndMono < capStartMono) capEndMono = performance.now();
-          if (cap === 'mc.dig' && res && typeof res === 'object') {
-            const obtained = Number.isFinite(res.obtained) && res.obtained > 0 ? res.obtained : 0;
+          if (cap === 'mc.dig' && rawRes && typeof rawRes === 'object') {
+            const obtained = typeof res.obtained === 'number' && Number.isFinite(res.obtained) && res.obtained > 0 ? res.obtained : 0;
             const uncollected = Array.isArray(res.uncollected)
               ? res.uncollected.length
-              : Number.isFinite(res.uncollected) && res.uncollected > 0
+              : typeof res.uncollected === 'number' && Number.isFinite(res.uncollected) && res.uncollected > 0
                 ? res.uncollected
                 : 0;
             if (obtained > 0 || uncollected > 0) {
               this.host.metrics.recordLootCollection({ digObtained: obtained, digUncollected: uncollected });
             }
-          } else if (cap === 'mc.drop' && res && typeof res === 'object' && (res.status === 'ok' || res.status === 'partial')) {
-            const droppedCount = Number.isFinite(res.count) && res.count > 0 ? res.count : 0;
+          } else if (cap === 'mc.drop' && (res.status === 'ok' || res.status === 'partial')) {
+            const droppedCount = typeof res.count === 'number' && Number.isFinite(res.count) && res.count > 0 ? res.count : 0;
             if (droppedCount > 0) this.host.metrics.recordDiscard({ count: droppedCount, stacks: 1 });
             const droppedIds = Array.isArray(res.entityIds) ? res.entityIds : res.entityId != null ? [res.entityId] : [];
             this.host.rememberDiscardedDrops(droppedIds, res.item, droppedCount || 1);
@@ -1028,7 +1105,7 @@ export class JobQueueManager {
                 effects: res.effects,
               });
             }
-          } else if (cap === 'mc.window' && res && typeof res === 'object' && res.status === 'ok' && res.effects === FX.CONFIRMED) {
+          } else if (cap === 'mc.window' && res.status === 'ok' && res.effects === FX.CONFIRMED) {
             if ((res.containerKey || res.containerPos) && (res.deltaByItem || res.containerDelta)) {
               this.host.ownerChat?.verifyCommitmentsFromContainerReceipt?.({
                 containerKey: res.containerKey,
@@ -1042,15 +1119,15 @@ export class JobQueueManager {
             this.host.finalizeCombatTrack(combatTrack, res, { checkHand: false });
           }
           capOutcome = classifyCapabilityOutcome(res);
-          if (plan && spec.kind === 'write') {
-            recordPlanWrite(job.stepCheckpoint, res, bodyCalled, null, op.mutationRecord);
+          if (plan && spec.kind === 'write' && job.stepCheckpoint) {
+            recordPlanWrite(job.stepCheckpoint as PlanCheckpoint, res, bodyCalled, null, op.mutationRecord);
           }
-          if (res && typeof res === 'object') {
-            capDispatch = res.dispatch ?? null;
-            capEffects = res.effects ?? null;
+          if (rawRes && typeof rawRes === 'object') {
+            capDispatch = asString(res.dispatch) ?? null;
+            capEffects = asString(res.effects) ?? null;
             capReason = typeof res.reason === 'string' ? res.reason : null;
             capMissing = Array.isArray(res.missingEvidence) ? res.missingEvidence : null;
-            capFenced = res.fenced === true || Boolean(res.fencedCells?.length);
+            capFenced = res.fenced === true || (Array.isArray(res.fencedCells) && res.fencedCells.length > 0);
             capCursorUnknown = res.cursorUnknown === true;
             capGoalMet = typeof res.goalMet === 'boolean' ? res.goalMet : null;
             capConfirmed = res.confirmed ?? null;
@@ -1076,8 +1153,8 @@ export class JobQueueManager {
           }
           if (
             spec.kind === 'write' &&
-            res &&
-            typeof res === 'object' &&
+            rawRes &&
+            typeof rawRes === 'object' &&
             this.host.getEpoch() === lease.epoch &&
             !this.host.stopLatch.halted &&
             !lease.signal.aborted &&
@@ -1089,14 +1166,15 @@ export class JobQueueManager {
           ) {
             const hasConfirmedWork =
               res.effects === FX.CONFIRMED ||
-              (res.confirmed ?? 0) > 0 ||
-              (res.confirmedBlocks ?? 0) > 0 ||
-              (res.placed ?? 0) > 0 ||
-              (res.broken ?? 0) > 0 ||
-              (res.obtained ?? 0) > 0 ||
+              (asNumber(res.confirmed) ?? 0) > 0 ||
+              (asNumber(res.confirmedBlocks) ?? 0) > 0 ||
+              (asNumber(res.placed) ?? 0) > 0 ||
+              (asNumber(res.broken) ?? 0) > 0 ||
+              (asNumber(res.obtained) ?? 0) > 0 ||
               res.reached === true;
             if (hasConfirmedWork) {
-              const candidatePos = res.workAnchor?.pos ?? res.workAnchor ?? safeBodyPos(this.host.getBody()) ?? res.anchorPos ?? res.pos;
+              const workAnchorObj = asRecord(res.workAnchor);
+              const candidatePos = workAnchorObj?.pos ?? res.workAnchor ?? safeBodyPos(this.host.getBody()) ?? res.anchorPos ?? res.pos;
               if (isValidPoint(candidatePos)) {
                 this.host.setWorkAnchor(candidatePos, {
                   epoch: lease.epoch,
@@ -1105,26 +1183,27 @@ export class JobQueueManager {
               }
             }
           }
-          return res;
-        } catch (err: any) {
+          return rawRes;
+        } catch (err: unknown) {
           capEndMono = Math.max(capEndMono, performance.now());
           this.host.finalizeCombatTrack(combatTrack, err, { checkHand: false });
           capErr = normalizeError(err).code;
-          capDispatch = err?.details?.dispatch ?? null;
-          capEffects = err?.details?.effects ?? null;
+          const errDetails = asRecord(asRecord(err)?.details);
+          capDispatch = asString(errDetails?.dispatch) ?? null;
+          capEffects = asString(errDetails?.effects) ?? null;
           capReason =
-            typeof err?.details?.reason === 'string'
-              ? err.details.reason
+            typeof errDetails?.reason === 'string'
+              ? errDetails.reason
               : cap === 'mc.move' && capErr === E.TIMEOUT
                 ? 'move_timeout'
                 : null;
-          capFenced = err?.details?.fenced === true || Boolean(err?.details?.fencedCells?.length);
-          capCursorUnknown = err?.details?.cursorUnknown === true;
-          capConfirmed = err?.details?.confirmed ?? null;
-          capDiagnosis = err?.details?.diagnosis ?? null;
-          capTiming = err?.details?.timing ?? null;
-          if (plan && spec.kind === 'write') {
-            recordPlanWrite(job.stepCheckpoint, err?.details, bodyCalled, capErr, op.mutationRecord);
+          capFenced = errDetails?.fenced === true || (Array.isArray(errDetails?.fencedCells) && errDetails.fencedCells.length > 0);
+          capCursorUnknown = errDetails?.cursorUnknown === true;
+          capConfirmed = errDetails?.confirmed ?? null;
+          capDiagnosis = errDetails?.diagnosis ?? null;
+          capTiming = errDetails?.timing ?? null;
+          if (plan && spec.kind === 'write' && job.stepCheckpoint) {
+            recordPlanWrite(job.stepCheckpoint as PlanCheckpoint, errDetails, bodyCalled, capErr, op.mutationRecord);
           }
           this.exec.lastIssueReason = capReason ?? capErr;
           this.exec.lastIssueAt = Date.now();
@@ -1188,7 +1267,7 @@ export class JobQueueManager {
       })();
     };
 
-    const dispatch = async (cap: string, args: any, ctx?: any) => {
+    const dispatch = async (cap: string, args: UnknownRecord, ctx?: DispatchOpContext): Promise<ActionReceipt> => {
       getTactical();
       try {
         return await dispatchCapability(cap, args, ctx);
@@ -1216,10 +1295,11 @@ export class JobQueueManager {
     const runtimeSnapshot = !isPlaybook && !plan ? this.host.compactRuntimeSnapshot() : null;
     const overrideDir = this.host.getPlaybookOverrideDir();
     try {
+      const codeStr = asString(invocation.code) ?? '';
       job.handle = plan
         ? {
             done: Promise.resolve().then(() => this.host.runPlan(job, dispatch, getTactical, checkScope)),
-            stop: () => job.stepHandle?.stop(),
+            stop: () => job.stepHandle?.stop?.(),
           }
         : isPlaybook
           ? this.host.missionSupervisor.start(invocation, {
@@ -1227,14 +1307,14 @@ export class JobQueueManager {
               getTactical,
               checkAdmission: checkScope,
               waitForResume: () => lease.pausePromise,
-              onRunnerPhases: (phases: any) => this.host.metrics.recordRunnerPhases(phases),
+              onRunnerPhases: (phases: UnknownRecord) => this.host.metrics.recordRunnerPhases(phases),
               onVerified: () => {
                 objectiveVerified = true;
               },
             })
-          : this.host.getRunner().start(invocation.code, dispatch, {
+          : this.host.getRunner().start!(codeStr, dispatch, {
               getTactical,
-              includePlaybooks: /\blib\b/.test(invocation.code),
+              includePlaybooks: /\blib\b/.test(codeStr),
               ...(overrideDir !== undefined ? { overrideDir } : {}),
               ...(runtimeSnapshot ? { runtimeCtx: { snapshot: runtimeSnapshot } } : {}),
             });
@@ -1244,32 +1324,38 @@ export class JobQueueManager {
     }
     if (pendingHandover !== null) this.host.recordPhase('handover_gap_ms', acquiredAt - pendingHandover);
     return job.handle.done
-      .catch((err: any) => ({
-        state: J.ERROR,
-        error: normalizeError(err),
-        effects: FX.UNKNOWN,
-        ...(err?.phases ? { phases: err.phases } : {}),
-        ...(err?.prewarm_outcome ? { prewarm_outcome: err.prewarm_outcome } : {}),
-      }))
-      .then(async (result: any) => {
-        const compactEligible = result?.compactEligible;
-        const diagnosticRows = result?.stderrRows;
-        const phases = result.phases ?? {};
+      .catch((err: unknown): ActionReceipt => {
+        const errRec = asRecord(err);
+        return {
+          state: J.ERROR,
+          error: normalizeError(err),
+          effects: FX.UNKNOWN,
+          ...(errRec?.phases ? { phases: errRec.phases } : {}),
+          ...(errRec?.prewarm_outcome ? { prewarm_outcome: errRec.prewarm_outcome } : {}),
+        };
+      })
+      .then(async (initialResult: ActionReceipt): Promise<ActionReceipt> => {
+        let result: ActionReceipt = initialResult;
+        const compactEligible = typeof result?.compactEligible === 'boolean' ? result.compactEligible : undefined;
+        const diagnosticRows = Array.isArray(result?.stderrRows) ? result.stderrRows : null;
+        const phases = asRecord(result.phases) ?? {};
         if (!plan && !isPlaybook) this.host.metrics.recordRunnerPhases(phases);
         let yielded = Boolean(job.yieldRequested && !job.stopping);
+        const resultErrObj = asRecord(result.error);
+        const resultRetObj = asRecord(result.returned);
         const isCleanObjectiveBlocked = Boolean(
           result.state === J.ERROR &&
             result.effects !== FX.UNKNOWN &&
             !lease.write &&
             !job.stopping &&
             !yielded &&
-            (result.error?.code === E.OBJECTIVE_BLOCKED || result.returned?.status === 'escalate'),
+            (resultErrObj?.code === E.OBJECTIVE_BLOCKED || resultRetObj?.status === 'escalate'),
         );
-        let needRevoke = (result.state !== J.OK && !yielded && !isCleanObjectiveBlocked) || job.stopping || Boolean(lease.write);
+        let needRevoke = (result.state !== J.OK && !yielded && !isCleanObjectiveBlocked) || Boolean(job.stopping) || Boolean(lease.write);
         if (!needRevoke && this.host.arbiter.lease === lease) {
           try {
-            let rel = this.host.getBody().releaseControlKeys?.();
-            if (rel && typeof rel.then === 'function') rel = await rel;
+            let rel: unknown = this.host.getBody().releaseControlKeys?.();
+            if (rel && typeof (rel as PromiseLike<unknown>).then === 'function') rel = await (rel as PromiseLike<unknown>);
             if (rel === false) needRevoke = true;
           } catch {
             needRevoke = true;
@@ -1297,7 +1383,7 @@ export class JobQueueManager {
         }
         yielded ||= Boolean(plan && job.yieldRequested && !job.stopping);
         if ((job.stopping || yielded) && !this.host.arbiter.dirty) {
-          result = { ...result, state: J.STOPPED, ...(yielded && { reason: 'owner_query_yield' }) };
+          result = { ...result, state: J.STOPPED, ...(yielded ? { reason: 'owner_query_yield' } : {}) };
         }
         if (
           lease.mutationRecord &&
@@ -1305,7 +1391,7 @@ export class JobQueueManager {
         ) {
           result = { ...result, effects: FX.UNKNOWN };
         }
-        const detail = lease.lastWriteError?.details;
+        const detail = asRecord(asRecord(lease.lastWriteError)?.details);
         const isCleanYieldDetail = Boolean(yielded && detail?.reason === 'yielded_to_owner' && detail?.dispatch === 'notSent');
         const detailMatters = Boolean(detail && !isCleanYieldDetail && (job.stopping || detail.effects === FX.UNKNOWN));
         const runnerProgress = result?.progress ?? null;
@@ -1316,8 +1402,8 @@ export class JobQueueManager {
         if (detailMatters) {
           result = {
             ...result,
-            effects: this.host.arbiter.dirty ? FX.UNKNOWN : mergeEffects(result.effects, detail.effects),
-            ...(bodyProgress && { body_progress: bodyProgress }),
+            effects: this.host.arbiter.dirty ? FX.UNKNOWN : mergeEffects(asString(result.effects), asString(detail?.effects)),
+            ...(bodyProgress ? { body_progress: bodyProgress } : {}),
           };
         } else if (bodyProgress) {
           result = { ...result, body_progress: bodyProgress };
@@ -1329,7 +1415,7 @@ export class JobQueueManager {
         if (
           yielded &&
           !job.stepSilent &&
-          invocation.params?.silent !== true &&
+          invParams?.silent !== true &&
           !this.host.stopLatch.halted &&
           this.host.getState() === C.READY &&
           !this.exec.active &&
@@ -1360,8 +1446,10 @@ export class JobQueueManager {
         // Receipt timing stays unchanged if a concurrent revoke is still releasing controls.
         if (lease.cleanup && this.host.arbiter.lease === lease) lease.cleanup.then(markHandover, () => {});
         else markHandover();
+        const finalErrObj = asRecord(result.error);
+        const finalRetObj = asRecord(result.returned);
         if (plan) {
-          plan.effects = mergeEffects(plan.effects, result.effects);
+          plan.effects = mergeEffects(plan.effects, asString(result.effects));
           plan.state = job.planCancelled
             ? P.CANCELLED
             : result.effects === FX.UNKNOWN
@@ -1376,14 +1464,14 @@ export class JobQueueManager {
               ? {
                   step_id: plan.current,
                   plan_rev: plan.rev,
-                  ...(yielded && { query_seq: job.yieldQuerySeq }),
+                  ...(yielded ? { query_seq: job.yieldQuerySeq } : {}),
                   reason:
                     result.effects === FX.UNKNOWN
                       ? 'unknown_effects'
                       : yielded
                         ? 'owner_query_yield'
-                        : job.planBlocker?.reason ?? result.error?.code ?? job.revokeReason ?? 'pipeline_interrupted',
-                  ...(job.planBlocker?.stall && { stall: job.planBlocker.stall }),
+                        : job.planBlocker?.reason ?? asString(finalErrObj?.code) ?? job.revokeReason ?? 'pipeline_interrupted',
+                  ...(job.planBlocker?.stall ? { stall: job.planBlocker.stall } : {}),
                   requires_revision: result.effects === FX.UNKNOWN || job.planBlocker?.requires_revision === true,
                 }
               : null;
@@ -1409,13 +1497,14 @@ export class JobQueueManager {
             playbook: invocation.playbook,
             episode: id,
             phase: 'verified',
-            silent: invocation.params?.silent === true,
+            silent: invParams?.silent === true,
           });
         }
-        const isCleanDeclarativeEscalation = Boolean(isCleanObjectiveBlocked && result.returned?.status === 'escalate');
+        const postPlanErrObj = asRecord(result.error);
+        const isCleanDeclarativeEscalation = Boolean(isCleanObjectiveBlocked && finalRetObj?.status === 'escalate');
         const countError = result.state === J.ERROR && !job.callErrored && !isCleanDeclarativeEscalation;
         if (countError) job.erroredCounted = true;
-        let topCap = null;
+        let topCap: string | null = null;
         let topCapCalls = 0;
         for (const [k, v] of jobCapCounts) {
           if (v > topCapCalls) {
@@ -1424,42 +1513,50 @@ export class JobQueueManager {
           }
         }
         const retJson = JSON.stringify(result.returned ?? null);
+        const stderrStr = asString(result.stderr) ?? '';
+        const modeStr = asString(invocation.mode) ?? 'code';
         this.host.metrics.recordJob({
           jobId: id,
           effects: result.effects ?? null,
           topCap,
-          issue: result.error?.code ?? jobTopIssue ?? null,
+          issue: asString(postPlanErrObj?.code) ?? jobTopIssue ?? null,
           prewarmOutcome: phases.prewarm_outcome ?? result.prewarm_outcome,
           phases: { fork_to_ready_ms: phases.fork_to_ready_ms, first_rpc_ms: phases.first_rpc_ms },
-          sourceMode: invocation.mode,
+          sourceMode: modeStr,
           scriptSourceChars,
-          stderrGeneratedChars: (result.stderr ?? '').length,
+          stderrGeneratedChars: stderrStr.length,
           returnedCharsSent: retJson.length,
           returnedBytesSent: Buffer.byteLength(retJson, 'utf8'),
           synced: job.synced,
-          elapsedMs: result.elapsed_ms ?? Date.now() - job.startedAt,
-          apiCalls: result.api_calls ?? 0,
+          elapsedMs: asNumber(result.elapsed_ms) ?? (Date.now() - (job.startedAt ?? Date.now())),
+          apiCalls: asNumber(result.api_calls) ?? 0,
           truncated: result.truncated,
           state: result.state,
           hadInput: !firstInput,
           countError,
         });
         if (isPlaybook) {
+          const attempts = asNumber(finalRetObj?.attempts);
           this.host.metrics.recordMission({
-            escalated: result.returned?.status === 'escalate',
-            segments: Number.isFinite(result.returned?.attempts) ? result.returned.attempts : 1,
-            completed: result.state === J.OK && result.returned?.status !== 'escalate',
+            escalated: finalRetObj?.status === 'escalate',
+            segments: attempts !== undefined ? attempts : 1,
+            completed: result.state === J.OK && finalRetObj?.status !== 'escalate',
           });
         }
         if (!plan) {
-          this.host.metrics.recordForegroundStep(invocation.mode, result.state !== J.OK || (isPlaybook && !objectiveVerified));
+          this.host.metrics.recordForegroundStep(modeStr, result.state !== J.OK || (isPlaybook && !objectiveVerified));
         }
-        for (const ms of phases.action_gaps_ms ?? []) this.host.recordPhase('action_gap_ms', ms);
+        const actionGaps = Array.isArray(phases.action_gaps_ms) ? phases.action_gaps_ms : [];
+        for (const ms of actionGaps) this.host.recordPhase('action_gap_ms', ms);
         return this.publishJobReceipt(job, result, compactEligible, diagnosticRows);
       });
   }
 
-  cancel(job: any, { preserveOverlay = false, reason = REVOKE_REASONS.STOPPED }: { preserveOverlay?: boolean; reason?: string } = {}): Promise<any> {
+  cancel(
+    job: JobRecord,
+    { preserveOverlay = false, reason = REVOKE_REASONS.STOPPED }: { preserveOverlay?: boolean; reason?: string } = {},
+  ): Promise<ActionReceipt> {
+    const jobLease = job.lease as BodyLease | null | undefined;
     if (!job.stopping && !job.receipt) {
       job.stopping = true;
       job.preserveOverlay = Boolean(preserveOverlay);
@@ -1472,37 +1569,38 @@ export class JobQueueManager {
           this.host.arbiter.revoke(this.host.arbiter.lease, { reason }).catch(() => {});
         }
       } else {
-        if (job.lease) this.host.arbiter.revoke(job.lease, { preserveOverlay: job.preserveOverlay, reason }).catch(() => {});
+        if (jobLease) this.host.arbiter.revoke(jobLease, { preserveOverlay: job.preserveOverlay, reason }).catch(() => {});
         else if (!preserveOverlay && this.host.arbiter.lease) {
           this.host.arbiter.revoke(this.host.arbiter.lease, { reason }).catch(() => {});
         }
         Promise.resolve(job.handle?.stop?.()).catch(() => {});
       }
-    } else if (!preserveOverlay && this.host.arbiter.lease && this.host.arbiter.lease !== job.lease) {
+    } else if (!preserveOverlay && this.host.arbiter.lease && this.host.arbiter.lease !== jobLease) {
       this.host.arbiter.revoke(this.host.arbiter.lease, { reason }).catch(() => {});
     }
-    return job.done;
+    return job.done!;
   }
 
-  requestOwnerSoftYield(job: any, event: any, msg: { name?: string | null } = {}): void {
+  requestOwnerSoftYield(job: JobRecord | null | undefined, event: DaemonEventRecord | UnknownRecord | null | undefined, msg: { name?: string | null } = {}): void {
     if (!job || job.stopping || job.receipt || job.yieldRequested) return;
     job.yieldRequested = true;
-    job.yieldQuerySeq = event?.seq ?? null;
+    job.yieldQuerySeq = asNumber(event?.seq) ?? null;
     job.yieldOwnerName = msg?.name ?? null;
     if (job.reservation) {
       job.reservation.controller.abort(new ContractError(E.INTERRUPTED, 'Body reservation yielded to owner order.'));
       return;
     }
     // Soft-yield NEVER engages persistent StopLatch.
-    if (job.lease) {
-      this.host.arbiter.requestSoftYield(job.lease, { reason: 'owner_query_yield', querySeq: job.yieldQuerySeq });
+    const jobLease = job.lease as BodyLease | null | undefined;
+    if (jobLease) {
+      this.host.arbiter.requestSoftYield(jobLease, { reason: 'owner_query_yield', querySeq: job.yieldQuerySeq });
     }
     const handle = job.plan ? job.stepHandle : job.handle;
     if (typeof handle?.softYield === 'function') {
       Promise.resolve(handle.softYield({ reason: 'owner_query_yield', querySeq: job.yieldQuerySeq })).catch(() => {});
       return;
     }
-    const pendingWrite = job.lease?.write;
+    const pendingWrite = jobLease?.write;
     if (!pendingWrite) {
       Promise.resolve(handle?.stop?.()).catch(() => {});
       return;

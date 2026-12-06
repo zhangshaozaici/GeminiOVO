@@ -164,8 +164,10 @@ if (process.env.GEMINI_OVO_DAEMON_LIB_ONLY !== '1') {
     encoding?: BufferEncoding | ((err?: Error | null) => void),
     cb?: (err?: Error | null) => void,
   ): boolean {
-    const enc = typeof encoding === 'string' ? encoding : undefined;
-    return origStderrWrite(clipStderrChunk(chunk, enc, MAX_STDERR_LINE_CHARS), encoding as any, cb);
+    if (typeof encoding === 'function') {
+      return origStderrWrite(clipStderrChunk(chunk, undefined, MAX_STDERR_LINE_CHARS), encoding);
+    }
+    return origStderrWrite(clipStderrChunk(chunk, encoding, MAX_STDERR_LINE_CHARS), encoding, cb);
   } as typeof process.stderr.write;
 
   let core: DaemonCore | undefined;
@@ -293,7 +295,7 @@ if (process.env.GEMINI_OVO_DAEMON_LIB_ONLY !== '1') {
   } catch (err: unknown) {
     await server?.close().catch(() => {});
     await core?.close().catch(() => {});
-    await (core?.runner ?? runner)?.close?.().catch(() => {});
+    await Promise.resolve((core?.runner ?? runner)?.close?.()).catch(() => {});
     await releaseDaemonLock(acquiredLockPath);
     acquiredLockPath = null;
     const msg = err instanceof Error ? err.message : String(err);

@@ -1,4 +1,11 @@
 import { EFFECT_CERTAINTY as FX, formatItemZh, isValidPoint } from '../../contracts/index.js';
+import {
+  asNumber,
+  asRecord,
+  asString,
+  type Point3,
+  type UnknownRecord,
+} from '../types.js';
 import { sanitizeChatLine } from './templates.js';
 
 const COMMITMENT_ITEM_PATTERNS: ReadonlyArray<[RegExp, string]> = [
@@ -34,10 +41,29 @@ export function detectCommitmentRequest(
   return { kind: 'deliver', item, count, note: raw.slice(0, 120) };
 }
 
+export interface AddCommitmentInputLike {
+  id?: string | null;
+  player?: string;
+  role?: string;
+  kind?: string;
+  item?: string | null;
+  count?: number;
+  note?: string;
+  targetPos?: Point3 | null;
+  dimension?: string | null;
+  containerKey?: string | null;
+}
+
+export interface CommitmentStoreLike {
+  listCommitments(worldKey?: string, opts?: { player?: string | null; status?: string | null }): readonly UnknownRecord[];
+  fulfillCommitment(worldKey?: string, id?: string, evidence?: UnknownRecord | null): UnknownRecord;
+  addCommitment?(worldKey?: string, input?: AddCommitmentInputLike): UnknownRecord;
+}
+
 export interface CommitmentVerifierHost {
-  getMemoryStore: () => any;
+  getMemoryStore: () => CommitmentStoreLike | null | undefined;
   getWorldKey: () => string;
-  getActiveJob: () => any;
+  getActiveJob: () => unknown;
   sendAmbient: (safeText: string, now: number) => void;
 }
 
@@ -78,7 +104,7 @@ export class CommitmentVerifier {
       effects?: string | null;
     } = {},
     now: number,
-  ): any[] {
+  ): UnknownRecord[] {
     const store = this.host.getMemoryStore();
     const cleanPlayer = typeof toPlayer === 'string' ? toPlayer.trim() : '';
     const cleanItem = typeof item === 'string' ? item.trim() : '';
@@ -88,25 +114,29 @@ export class CommitmentVerifier {
     const wKey = this.host.getWorldKey() ?? 'local';
     const targetLower = cleanPlayer.toLowerCase();
     const pending = store.listCommitments(wKey, { status: 'open' });
-    const fulfilled: any[] = [];
+    const fulfilled: UnknownRecord[] = [];
     let remaining = count;
     for (const c of pending) {
-      if (!c.item || c.item !== cleanItem) continue;
-      if (String(c.player ?? '').trim().toLowerCase() !== targetLower) continue;
-      const need = c.count ?? 1;
+      const cItem = asString(c.item);
+      if (!cItem || cItem !== cleanItem) continue;
+      const cPlayer = String(c.player ?? '');
+      if (cPlayer.trim().toLowerCase() !== targetLower) continue;
+      const cId = asString(c.id);
+      if (!cId) continue;
+      const need = asNumber(c.count) ?? 1;
       if (remaining >= need) {
         remaining -= need;
-        const done = store.fulfillCommitment(wKey, c.id, {
+        const done = store.fulfillCommitment(wKey, cId, {
           verified: true,
           via: 'mc.drop',
           toPlayer: cleanPlayer,
-          inventory_delta: { [c.item]: -need },
-          item: c.item,
+          inventory_delta: { [cItem]: -need },
+          item: cItem,
           delta: -need,
           observedAt: now,
         });
         fulfilled.push(done);
-        const safe = sanitizeChatLine(`${c.player}，${need}个${formatItemZh(c.item)}已经交给你核对完了。`);
+        const safe = sanitizeChatLine(`${cPlayer}，${need}个${formatItemZh(cItem)}已经交给你核对完了。`);
         if (safe && !this.host.getActiveJob()) this.host.sendAmbient(safe, now);
       }
     }
@@ -123,14 +153,14 @@ export class CommitmentVerifier {
       confirmedWrite = false,
     }: {
       containerKey?: string | null;
-      pos?: any;
+      pos?: unknown;
       dimension?: string | null;
-      items?: any[] | null;
+      items?: readonly unknown[] | null;
       deltaByItem?: Record<string, number> | Map<string, number> | null;
       confirmedWrite?: boolean;
     } = {},
     now: number,
-  ): any[] {
+  ): UnknownRecord[] {
     const store = this.host.getMemoryStore();
     if (!confirmedWrite || !store) return [];
 
@@ -167,9 +197,12 @@ export class CommitmentVerifier {
       }
     } else if (Array.isArray(items)) {
       const nextCounts = new Map<string, number>();
-      for (const it of items) {
-        if (it?.name && Number.isFinite(it.count) && it.count > 0) {
-          nextCounts.set(it.name, (nextCounts.get(it.name) ?? 0) + it.count);
+      for (const rawItem of items) {
+        const it = asRecord(rawItem);
+        const name = asString(it?.name);
+        const cnt = asNumber(it?.count);
+        if (name && cnt !== undefined && cnt > 0) {
+          nextCounts.set(name, (nextCounts.get(name) ?? 0) + cnt);
         }
       }
       const prevCounts = this.containerTotals.get(resolvedKey) ?? null;
@@ -184,41 +217,45 @@ export class CommitmentVerifier {
 
     const wKey = this.host.getWorldKey() ?? 'local';
     const pending = store.listCommitments(wKey, { status: 'open' });
-    const fulfilled: any[] = [];
+    const fulfilled: UnknownRecord[] = [];
     for (const c of pending) {
-      if (!c.item) continue;
+      const cItem = asString(c.item);
+      if (!cItem) continue;
       // Only fulfill commitments explicitly targeting this designated container.
-      const hasDesignatedPos = isValidPoint(c.targetPos);
-      const hasDesignatedKey = typeof c.containerKey === 'string' && c.containerKey.trim().length > 0;
-      if (!hasDesignatedPos && !hasDesignatedKey) continue;
+      const cTargetPos = isValidPoint(c.targetPos) ? c.targetPos : null;
+      const cContainerKey = typeof c.containerKey === 'string' && c.containerKey.trim().length > 0 ? c.containerKey.trim() : null;
+      if (!cTargetPos && !cContainerKey) continue;
       let targetMatches = false;
-      if (hasDesignatedKey) {
-        targetMatches = c.containerKey.trim() === resolvedKey;
-      } else if (hasDesignatedPos && resolvedPos) {
+      if (cContainerKey) {
+        targetMatches = cContainerKey === resolvedKey;
+      } else if (cTargetPos && resolvedPos) {
         const samePos =
-          Math.floor(Number(c.targetPos.x)) === resolvedPos.x &&
-          Math.floor(Number(c.targetPos.y)) === resolvedPos.y &&
-          Math.floor(Number(c.targetPos.z)) === resolvedPos.z;
-        const sameDim = !c.dimension || !resolvedDim || c.dimension === resolvedDim;
+          Math.floor(Number(cTargetPos.x)) === resolvedPos.x &&
+          Math.floor(Number(cTargetPos.y)) === resolvedPos.y &&
+          Math.floor(Number(cTargetPos.z)) === resolvedPos.z;
+        const cDim = asString(c.dimension);
+        const sameDim = !cDim || !resolvedDim || cDim === resolvedDim;
         targetMatches = samePos && sameDim;
       }
       if (!targetMatches) continue;
+      const cId = asString(c.id);
+      if (!cId) continue;
 
-      const gain = gains.get(c.item) ?? 0;
-      const need = c.count ?? 1;
+      const gain = gains.get(cItem) ?? 0;
+      const need = asNumber(c.count) ?? 1;
       if (gain >= need) {
-        gains.set(c.item, gain - need);
-        const done = store.fulfillCommitment(wKey, c.id, {
+        gains.set(cItem, gain - need);
+        const done = store.fulfillCommitment(wKey, cId, {
           verified: true,
           via: 'container_write',
-          container_delta: { [c.item]: need },
+          container_delta: { [cItem]: need },
           containerKey: resolvedKey,
-          item: c.item,
+          item: cItem,
           delta: need,
           observedAt: now,
         });
         fulfilled.push(done);
-        const safe = sanitizeChatLine(`${c.player}，${need}个${formatItemZh(c.item)}已经放进指定箱子核对好了。`);
+        const safe = sanitizeChatLine(`${String(c.player ?? '')}，${need}个${formatItemZh(cItem)}已经放进指定箱子核对好了。`);
         if (safe && !this.host.getActiveJob()) this.host.sendAmbient(safe, now);
       }
     }
@@ -234,13 +271,13 @@ export class CommitmentVerifier {
       dimension = null,
     }: {
       containerKey?: string;
-      items?: any[];
+      items?: readonly unknown[];
       confirmedWrite?: boolean;
-      pos?: any;
+      pos?: unknown;
       dimension?: string | null;
     } = {},
     now: number,
-  ): any[] {
+  ): UnknownRecord[] {
     if (!containerKey) return [];
     if (confirmedWrite) {
       return this.verifyFromContainerReceipt(
@@ -249,9 +286,12 @@ export class CommitmentVerifier {
       );
     }
     const nextCounts = new Map<string, number>();
-    for (const it of Array.isArray(items) ? items : []) {
-      if (it?.name && Number.isFinite(it.count) && it.count > 0) {
-        nextCounts.set(it.name, (nextCounts.get(it.name) ?? 0) + it.count);
+    for (const rawItem of Array.isArray(items) ? items : []) {
+      const it = asRecord(rawItem);
+      const name = asString(it?.name);
+      const cnt = asNumber(it?.count);
+      if (name && cnt !== undefined && cnt > 0) {
+        nextCounts.set(name, (nextCounts.get(name) ?? 0) + cnt);
       }
     }
     this.rememberContainerTotals(containerKey, nextCounts);

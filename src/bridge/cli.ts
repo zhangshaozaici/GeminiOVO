@@ -13,6 +13,7 @@ import { DaemonClient } from './daemon-client.js';
 import { StdioMcpBridge, lineTransport } from './stdio-mcp-bridge.js';
 
 const DEFAULT_DAEMON_ENTRY = resolve(dirname(fileURLToPath(import.meta.url)), '../daemon/cli.js');
+export type AutoStartResult = false | { pid: number | null; existing?: boolean };
 
 function isPidAlive(pid: unknown): boolean {
   if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return false;
@@ -56,7 +57,7 @@ export function createAutoStarter({
   env?: NodeJS.ProcessEnv;
   spawnImpl?: typeof spawn;
 } = {}) {
-  let pending: Promise<any> | null = null;
+  let pending: Promise<AutoStartResult> | null = null;
   const resolvedLockPath =
     lockPath !== undefined
       ? lockPath
@@ -95,7 +96,7 @@ export function createAutoStarter({
             child.on?.('error', () => {});
             resolve();
           };
-          const onError = (err: any) => {
+          const onError = (err: Error) => {
             child.off?.('spawn', onSpawn);
             reject(err);
           };

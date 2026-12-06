@@ -11,7 +11,7 @@ import { ProjectileShotTracker } from '../../dist/body/combat/projectile-763.js'
 import { NavigationEngine } from '../../dist/body/navigation/engine.js';
 import { TerrainView } from '../../dist/body/navigation/terrain.js';
 import { WorldGeometry } from '../../dist/body/navigation/work-geometry.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { computeArmorAndToughness, DamageWindowTracker } from '../../dist/body/world-query/threat-sample.js';
 import { ERROR_CODES } from '../../dist/contracts/index.js';
 import { CommandPolicy } from '../../dist/policy/index.js';

@@ -1,4 +1,44 @@
 import { matchKnowledgeTriggers } from '../contracts/index.js';
+import { asRecord, asString, isRecord, type UnknownRecord } from './types.js';
+
+export interface AdvisoryItem {
+  id: string;
+  tip: string;
+  src?: string;
+}
+
+export interface AdvisorHabitEntry {
+  shown?: number;
+  failures?: number;
+  lastAt?: number;
+  lastDim?: string | null;
+  [key: string]: unknown;
+}
+
+export interface AdvisorLessonEntry {
+  id?: string;
+  text?: string;
+  kind?: string;
+  tags?: unknown[];
+  [key: string]: unknown;
+}
+
+export interface AdviseOptions {
+  eventType?: string;
+  snapshot?: unknown;
+  tactical?: unknown;
+  result?: unknown;
+  stall?: unknown;
+  failureReason?: unknown;
+  playbook?: unknown;
+  params?: unknown;
+  hazard?: unknown;
+  mob?: unknown;
+  characterMemory?: unknown;
+  epoch?: number;
+  now?: number;
+  onHit?: ((ids: string[], meta: { eventType: string; dimension: string; isFailure: boolean; now: number }) => void) | null;
+}
 
 export const DEFAULT_ADVISORY_MAX_BYTES = 180;
 export const DEFAULT_ADVISORY_MAX_ITEMS = 2;
@@ -23,75 +63,86 @@ function clipToUtf8Bytes(str: string, maxBytes: number): string {
   return str.slice(0, lo).trimEnd();
 }
 
-function extractArmorNames(snapshot: any): string[] {
+function extractArmorNames(snapshot: unknown): string[] {
   const names: string[] = [];
-  const eq = snapshot?.equipment;
-  if (eq && typeof eq === 'object') {
-    for (const slot of ['head', 'torso', 'legs', 'feet']) {
+  const snapRec = asRecord(snapshot);
+  const eq = asRecord(snapRec?.equipment);
+  if (eq) {
+    for (const slot of ['head', 'torso', 'legs', 'feet'] as const) {
       const val = eq[slot];
-      const name = typeof val === 'string' ? val : (val?.name ?? null);
+      const name = typeof val === 'string' ? val : (asString(asRecord(val)?.name) ?? null);
       if (name) names.push(name);
     }
   }
   return names;
 }
 
-function extractInventoryStats(snapshot: any): { noTorchesWithLogs: boolean } {
+function extractInventoryStats(snapshot: unknown): { noTorchesWithLogs: boolean } {
   let hasLogs = false;
   let hasTorchOrCoal = false;
-  const inv = snapshot?.inventory;
-  const check = (name: any, count: any) => {
-    if (!name || !(count > 0)) return;
+  const inv = asRecord(snapshot)?.inventory;
+  const check = (name: unknown, count: unknown) => {
+    if (!name || !(typeof count === 'number' && count > 0)) return;
     const clean = String(name).replace(/^minecraft:/, '');
     if (clean.endsWith('_log') || clean.endsWith('_stem')) hasLogs = true;
     if (clean === 'torch' || clean === 'soul_torch' || clean === 'coal' || clean === 'charcoal') hasTorchOrCoal = true;
   };
   if (Array.isArray(inv)) {
-    for (const s of inv) check(s?.name ?? s?.item, s?.count ?? 1);
-  } else if (inv && typeof inv === 'object') {
+    for (const s of inv) {
+      const rec = asRecord(s);
+      check(rec?.name ?? rec?.item, rec?.count ?? 1);
+    }
+  } else if (isRecord(inv)) {
     for (const [k, v] of Object.entries(inv)) check(k, v);
   }
   return { noTorchesWithLogs: hasLogs && !hasTorchOrCoal };
 }
 
-function collectItems(params: any, result: any, stall: any): string[] {
+function collectItems(params: unknown, result: unknown, stall: unknown): string[] {
   const items: string[] = [];
-  const push = (v: any) => {
+  const push = (v: unknown) => {
     if (typeof v === 'string' && v.trim()) items.push(v.trim());
     else if (Array.isArray(v)) {
       for (const el of v) push(el);
-    } else if (v && typeof v === 'object') {
+    } else if (isRecord(v)) {
       for (const k of Object.keys(v)) items.push(k);
     }
   };
-  if (params && typeof params === 'object') {
-    push(params.target);
-    push(params.targets);
-    push(params.item);
-    push(params.items);
-    push(params.block);
-    push(params.blocks);
-    push(params.quotas);
-    push(params.needs);
+  const paramsRec = asRecord(params);
+  if (paramsRec) {
+    push(paramsRec.target);
+    push(paramsRec.targets);
+    push(paramsRec.item);
+    push(paramsRec.items);
+    push(paramsRec.block);
+    push(paramsRec.blocks);
+    push(paramsRec.quotas);
+    push(paramsRec.needs);
   }
-  if (result?.returned && typeof result.returned === 'object') {
-    push(result.returned.target);
-    push(result.returned.item);
-    push(result.returned.missing);
+  const returnedRec = asRecord(asRecord(result)?.returned);
+  if (returnedRec) {
+    push(returnedRec.target);
+    push(returnedRec.item);
+    push(returnedRec.missing);
   }
-  if (stall?.targetKey) push(stall.targetKey);
+  const stallTarget = asRecord(stall)?.targetKey;
+  if (stallTarget) push(stallTarget);
   return items;
 }
 
-function collectHazards({ eventType, tactical, result, failureReason, hazard }: { eventType?: string; tactical?: any; result?: any; failureReason?: any; hazard?: any }): string[] {
+function collectHazards({ eventType, tactical, result, failureReason, hazard }: { eventType?: string; tactical?: unknown; result?: unknown; failureReason?: unknown; hazard?: unknown }): string[] {
   const out: string[] = [];
   if (typeof hazard === 'string' && hazard) out.push(hazard);
-  if (tactical?.hazards?.feetHazard) out.push(tactical.hazards.feetHazard);
-  if (tactical?.hazards?.nearbyLava) out.push('lava');
-  if (tactical?.hazards?.nearFire) out.push('fire');
-  if (tactical?.pose?.submerged) out.push('drowning');
-  if (typeof result?.hazard === 'string') out.push(result.hazard);
-  if (typeof result?.cause === 'string') out.push(result.cause);
+  const tacticalRec = asRecord(tactical);
+  const hazardsRec = asRecord(tacticalRec?.hazards);
+  const poseRec = asRecord(tacticalRec?.pose);
+  const resultRec = asRecord(result);
+  if (typeof hazardsRec?.feetHazard === 'string' && hazardsRec.feetHazard) out.push(hazardsRec.feetHazard);
+  if (hazardsRec?.nearbyLava) out.push('lava');
+  if (hazardsRec?.nearFire) out.push('fire');
+  if (poseRec?.submerged) out.push('drowning');
+  if (typeof resultRec?.hazard === 'string') out.push(resultRec.hazard);
+  if (typeof resultRec?.cause === 'string') out.push(resultRec.cause);
   if (typeof failureReason === 'string' && /drown|air|lava|fire|fall|suffoc/i.test(failureReason)) {
     if (/drown|air/i.test(failureReason)) out.push('drowning');
     if (/lava/i.test(failureReason)) out.push('lava');
@@ -99,29 +150,36 @@ function collectHazards({ eventType, tactical, result, failureReason, hazard }: 
     if (/fall/i.test(failureReason)) out.push('fall');
     if (/suffoc/i.test(failureReason)) out.push('suffocation');
   }
-  if (eventType === 'death' && typeof result?.deathCause === 'string') out.push(result.deathCause);
+  if (eventType === 'death' && typeof resultRec?.deathCause === 'string') out.push(resultRec.deathCause);
   return out;
 }
 
-function collectMobs({ snapshot, tactical, result, mob }: { snapshot?: any; tactical?: any; result?: any; mob?: any }): string[] {
+function collectMobs({ snapshot, tactical, result, mob }: { snapshot?: unknown; tactical?: unknown; result?: unknown; mob?: unknown }): string[] {
   const out: string[] = [];
   if (typeof mob === 'string' && mob) out.push(mob);
-  if (tactical?.threats?.nearestName) out.push(tactical.threats.nearestName);
-  if (tactical?.shieldBreakThreat) out.push('vindicator');
-  if (typeof result?.target === 'string') out.push(result.target);
-  if (typeof result?.attacker === 'string') out.push(result.attacker);
-  if (Array.isArray(snapshot?.nearby)) {
-    for (const e of snapshot.nearby) {
-      if (e?.name && (e.hostile || e.type === 'mob' || e.category === 'hostile')) out.push(e.name);
+  const tacticalRec = asRecord(tactical);
+  const threatsRec = asRecord(tacticalRec?.threats);
+  const resultRec = asRecord(result);
+  const snapRec = asRecord(snapshot);
+  if (typeof threatsRec?.nearestName === 'string' && threatsRec.nearestName) out.push(threatsRec.nearestName);
+  if (tacticalRec?.shieldBreakThreat) out.push('vindicator');
+  if (typeof resultRec?.target === 'string') out.push(resultRec.target);
+  if (typeof resultRec?.attacker === 'string') out.push(resultRec.attacker);
+  if (Array.isArray(snapRec?.nearby)) {
+    for (const raw of snapRec.nearby) {
+      const e = asRecord(raw);
+      if (typeof e?.name === 'string' && e.name && (e.hostile || e.type === 'mob' || e.category === 'hostile')) {
+        out.push(e.name);
+      }
     }
   }
   return out;
 }
 
-function scoreLessonMatch(lesson: any, ctxTokens: Set<string>, { dimension, eventType, failureReason }: { dimension: string; eventType: string; failureReason: string | null }): number {
+function scoreLessonMatch(lesson: AdvisorLessonEntry | null | undefined, ctxTokens: Set<string>, { dimension, eventType, failureReason }: { dimension: string; eventType: string; failureReason: string | null }): number {
   if (!lesson || typeof lesson.text !== 'string' || !lesson.text.trim()) return 0;
   const textLower = lesson.text.toLowerCase();
-  const tagsLower = Array.isArray(lesson.tags) ? lesson.tags.map((t: any) => String(t).toLowerCase()) : [];
+  const tagsLower: string[] = Array.isArray(lesson.tags) ? lesson.tags.map((t: unknown) => String(t).toLowerCase()) : [];
   const kindLower = typeof lesson.kind === 'string' ? lesson.kind.toLowerCase() : '';
   let score = 0;
 
@@ -131,8 +189,8 @@ function scoreLessonMatch(lesson: any, ctxTokens: Set<string>, { dimension, even
 
   for (const tok of ctxTokens) {
     if (tok.length < 2) continue;
-    if (tagsLower.some((t: any) => t === tok)) score += 10;
-    else if (tagsLower.some((t: any) => t.includes(tok))) score += 5;
+    if (tagsLower.some((t: string) => t === tok)) score += 10;
+    else if (tagsLower.some((t: string) => t.includes(tok))) score += 5;
     if (textLower.includes(tok)) score += 6;
   }
   return score;
@@ -195,11 +253,11 @@ export class KnowledgeAdvisor {
     }
   }
 
-  _isAllowedByHistory(id: string, dim: string | null | undefined, epoch: number | null | undefined, cooldownMs: number, now: number, habit: any): boolean {
+  _isAllowedByHistory(id: string, dim: string | null | undefined, epoch: number | null | undefined, cooldownMs: number, now: number, habit: AdvisorHabitEntry | null | undefined): boolean {
     const key = `${id}|${dim ?? 'overworld'}|${epoch ?? 0}`;
     const entry = this.#seen.get(key);
-    const failures = Number.isFinite(habit?.failures) ? habit.failures : 0;
-    const shown = Number.isFinite(habit?.shown) ? habit.shown : 0;
+    const failures = typeof habit?.failures === 'number' && Number.isFinite(habit.failures) ? habit.failures : 0;
+    const shown = typeof habit?.shown === 'number' && Number.isFinite(habit.shown) ? habit.shown : 0;
     // Suppress mastered cards that have been shown repeatedly with zero failures
     if (shown >= 4 && failures === 0) return false;
     const effCap = failures >= 2 ? this.#maxPerSession + 2 : this.#maxPerSession;
@@ -272,57 +330,58 @@ export class KnowledgeAdvisor {
     epoch = 0,
     now = this.#clock(),
     onHit = null,
-  }: {
-    eventType?: string;
-    snapshot?: any;
-    tactical?: any;
-    result?: any;
-    stall?: any;
-    failureReason?: any;
-    playbook?: any;
-    params?: any;
-    hazard?: any;
-    mob?: any;
-    characterMemory?: any;
-    epoch?: number;
-    now?: number;
-    onHit?: ((ids: string[], meta: { eventType: string; dimension: string; isFailure: boolean; now: number }) => void) | null;
-  } = {}): Array<{ id: string; tip: string; src?: string }> | undefined {
+  }: AdviseOptions = {}): AdvisoryItem[] | undefined {
     if (!eventType || typeof eventType !== 'string') return undefined;
     if (typeof epoch === 'number' && Number.isFinite(epoch)) {
       this._pruneStaleEpochs(epoch);
     }
 
+    const snapRec = asRecord(snapshot);
+    const tacticalRec = asRecord(tactical);
+    const resultRec = asRecord(result);
+    const returnedRec = asRecord(resultRec?.returned);
+    const resultErrRec = asRecord(resultRec?.error);
+    const stallRec = asRecord(stall);
+    const charMemRec = asRecord(characterMemory);
+
     const dimension = String(
-      snapshot?.dimension ?? tactical?.dimension ?? 'overworld'
+      snapRec?.dimension ?? tacticalRec?.dimension ?? 'overworld'
     ).replace(/^minecraft:/, '').toLowerCase();
-    const pos = snapshot?.pos ?? tactical?.pose ?? null;
-    const y = Number.isFinite(pos?.y) ? Math.floor(pos.y) : null;
-    const hp = Number.isFinite(snapshot?.health) ? snapshot.health : null;
-    const food = Number.isFinite(snapshot?.food) ? snapshot.food : null;
+    const pos = asRecord(snapRec?.pos) ?? asRecord(tacticalRec?.pose);
+    const y = typeof pos?.y === 'number' && Number.isFinite(pos.y) ? Math.floor(pos.y) : null;
+    const hp = typeof snapRec?.health === 'number' && Number.isFinite(snapRec.health) ? snapRec.health : null;
+    const food = typeof snapRec?.food === 'number' && Number.isFinite(snapRec.food) ? snapRec.food : null;
     const effFailure =
       failureReason ??
-      stall?.reason ??
-      result?.returned?.reason ??
-      result?.error?.code ??
+      stallRec?.reason ??
+      returnedRec?.reason ??
+      resultErrRec?.code ??
       null;
-    const effPlaybook = playbook ?? result?.returned?.playbook ?? null;
+    const effPlaybook = playbook ?? returnedRec?.playbook ?? null;
     const items = collectItems(params, result, stall);
     const hazards = collectHazards({ eventType, tactical, result, failureReason: effFailure, hazard });
     const mobs = collectMobs({ snapshot, tactical, result, mob });
     const armorNames = extractArmorNames(snapshot);
-    const hasGoldArmor = typeof tactical?.hasGoldArmor === 'boolean'
-      ? tactical.hasGoldArmor
+    const hasGoldArmor = typeof tacticalRec?.hasGoldArmor === 'boolean'
+      ? tacticalRec.hasGoldArmor
       : armorNames.some((n) => n.replace(/^minecraft:/, '').startsWith('golden_'));
     const { noTorchesWithLogs } = extractInventoryStats(snapshot);
 
-    const forgotten = new Set<string>(Array.isArray(characterMemory?.forgottenIds) ? characterMemory.forgottenIds : []);
-    const habits = characterMemory?.habits && typeof characterMemory.habits === 'object' ? characterMemory.habits : {};
+    const forgotten = new Set<string>(
+      Array.isArray(charMemRec?.forgottenIds)
+        ? charMemRec.forgottenIds.filter((id): id is string => typeof id === 'string')
+        : []
+    );
+    const habits: UnknownRecord = isRecord(charMemRec?.habits) ? charMemRec.habits : {};
+    const getHabit = (id: string): AdvisorHabitEntry | null => {
+      const h = asRecord(habits[id]);
+      return h ? (h as AdvisorHabitEntry) : null;
+    };
 
     const candidates: Array<{ id: string; tip: string; source: 'lesson' | 'card'; score: number }> = [];
 
     // 1. Dynamic character.lessons (ranked strictly above generic static cards)
-    const lessons = Array.isArray(characterMemory?.lessons) ? characterMemory.lessons : [];
+    const lessons = Array.isArray(charMemRec?.lessons) ? charMemRec.lessons : [];
     if (lessons.length > 0) {
       const ctxTokens = new Set([
         ...items.map((s) => s.toLowerCase()),
@@ -330,17 +389,18 @@ export class KnowledgeAdvisor {
         ...mobs.map((s) => s.toLowerCase()),
         ...(effPlaybook ? [String(effPlaybook).toLowerCase()] : []),
       ]);
-      for (const lesson of lessons) {
-        if (!lesson?.id || forgotten.has(lesson.id)) continue;
+      for (const rawLesson of lessons) {
+        const lesson = asRecord(rawLesson) as AdvisorLessonEntry | null;
+        if (!lesson || typeof lesson.id !== 'string' || !lesson.id || typeof lesson.text !== 'string' || forgotten.has(lesson.id)) continue;
         const score = scoreLessonMatch(lesson, ctxTokens, {
           dimension,
           eventType,
           failureReason: effFailure ? String(effFailure).toLowerCase() : null,
         });
         if (score <= 0) continue;
-        const habit = habits[lesson.id];
+        const habit = getHabit(lesson.id);
         if (!this._isAllowedByHistory(lesson.id, dimension, epoch, DEFAULT_LESSON_COOLDOWN_MS, now, habit)) continue;
-        const failBoost = (habit?.failures ?? 0) >= 2 ? 10 : 0;
+        const failBoost = (typeof habit?.failures === 'number' ? habit.failures : 0) >= 2 ? 10 : 0;
         candidates.push({
           id: lesson.id,
           tip: lesson.text.trim(),
@@ -370,9 +430,9 @@ export class KnowledgeAdvisor {
       { forgottenIds: forgotten }
     );
     for (const m of staticMatches) {
-      const habit = habits[m.id];
+      const habit = getHabit(m.id);
       if (!this._isAllowedByHistory(m.id, dimension, epoch, m.cooldownMs, now, habit)) continue;
-      const failBoost = (habit?.failures ?? 0) >= 2 ? 15 : 0;
+      const failBoost = (typeof habit?.failures === 'number' ? habit.failures : 0) >= 2 ? 15 : 0;
       candidates.push({
         id: m.id,
         tip: m.tip,

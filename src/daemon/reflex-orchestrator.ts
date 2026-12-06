@@ -11,49 +11,106 @@ import {
   toRegionKey,
 } from '../contracts/index.js';
 import { BodyPort } from '../body/index.js';
-import { REVOKE_REASONS, type ActionArbiter } from './action-arbiter.js';
+import { REVOKE_REASONS, type ActionArbiter, type BodyLease, type BodyWriteContext } from './action-arbiter.js';
 import { safeBodyDimension, safeBodyPos, safeHandItem, safeSectionRev } from './body-accessors.js';
 import { capabilities, classifyCapabilityOutcome, navigationPhases } from './receipt-projector.js';
 import type { DaemonRuntimeView } from './daemon-host.js';
 import type { FlightRecorder } from './flight-recorder.js';
 import type { MetricsTracker } from './metrics-tracker.js';
+import {
+  asNumber,
+  asRecord,
+  asString,
+  type ActionReceipt,
+  type AutonomyStackLike,
+  type CombatTrack,
+  type JobRecord,
+  type Point3,
+  type ProfileMetaLike,
+  type StopLatchLike,
+  type UnknownRecord,
+} from './types.js';
+
+export interface ReflexIntent {
+  epoch: number;
+  stopGeneration: number;
+  sampleAt: number | null;
+  id: string;
+  args: UnknownRecord;
+  tier: number;
+  hazard: string | null;
+  safeOnlyRaw: unknown;
+  nonPreemptible: boolean;
+  isTyped: boolean;
+  critical?: boolean;
+  silent: boolean;
+  quiet: boolean;
+  urgent?: boolean;
+  bypassWorkLeash?: boolean;
+  urgentRetreat?: boolean;
+  rangedOrigins?: unknown[];
+  preferCover?: boolean;
+  hazardConfirmed?: unknown;
+  hazardActive?: unknown;
+  targetId?: number;
+  target?: string;
+  ruleId?: unknown;
+  regionKey?: string;
+  waterRegionKey?: string;
+  exitKey?: string;
+  stateSig?: string;
+  sectionRev?: number;
+  alternateExits?: unknown[];
+  pos?: Point3;
+  [key: string]: unknown;
+}
+
+export interface ReflexSchedulerPort {
+  stack?: AutonomyStackLike | null;
+  recordReflexOutcome(entry: UnknownRecord): UnknownRecord | null;
+}
+
+export interface ReflexOwnerChatPort {
+  handlePostCombat: (remark: UnknownRecord) => void;
+  observeCurrentBiome: () => void;
+}
 
 export interface ReflexOrchestratorHost extends DaemonRuntimeView {
   getProfile: () => string | null | undefined;
-  getProfileMeta: (profile: string | null | undefined) => any;
-  profileHints: (meta?: any) => Record<string, any>;
-  getActiveJob: () => any;
+  getProfileMeta: (profile: string | null | undefined) => ProfileMetaLike | null | undefined;
+  profileHints: (meta?: ProfileMetaLike | null) => UnknownRecord;
+  getActiveJob: () => JobRecord | null;
   isForegroundReserved: () => boolean;
   arbiter: ActionArbiter;
-  stopLatch: any;
-  reflex: any;
+  stopLatch: StopLatchLike;
+  reflex: ReflexSchedulerPort;
   metrics: MetricsTracker;
   trace: FlightRecorder;
-  ownerChat: any;
+  ownerChat: ReflexOwnerChatPort;
   recordPhase: (phase: string, ms: unknown) => void;
   setHandoverSince: (value: number | null) => void;
-  setCombatTrack: (track: { lastHand: unknown; swaps: number } | null) => void;
-  getCombatTrack: () => { lastHand: unknown; swaps: number } | null;
-  finalizeCombatTrack: (track: any, resOrErr?: any, opts?: { checkHand?: boolean }) => void;
-  adviseForEvent: (eventType: string, extra?: Record<string, any>) => { id: string; tip: string; src?: string }[] | undefined;
+  setCombatTrack: (track: CombatTrack | null) => void;
+  getCombatTrack: () => CombatTrack | null;
+  finalizeCombatTrack: (track: CombatTrack | null, resOrErr?: unknown, opts?: { checkHand?: boolean }) => void;
+  adviseForEvent: (eventType: string, extra?: UnknownRecord) => { id: string; tip: string; src?: string }[] | undefined;
   wakeAdmissionWaiters: () => void;
-  cancelJob: (job: any, opts?: { preserveOverlay?: boolean; reason?: string }) => any;
-  onReflexDispatch: (payload: any) => void;
+  cancelJob: (job: JobRecord, opts?: { preserveOverlay?: boolean; reason?: string }) => Promise<unknown> | unknown;
+  onReflexDispatch: (payload: UnknownRecord) => void;
 }
 
 export class ReflexOrchestrator {
   private readonly host: ReflexOrchestratorHost;
-  _activeReflex: { lease: any; settled: Promise<any>; silent: boolean } | null = null;
-  _queuedReflex: { intent: any; payload: any } | null = null;
+  _activeReflex: { lease: BodyLease; settled: Promise<void>; silent: boolean } | null = null;
+  _queuedReflex: { intent: ReflexIntent; payload: UnknownRecord } | null = null;
   _reflexTransition: { tier: number; source: string } | null = null;
 
   constructor(host: ReflexOrchestratorHost) {
     this.host = host;
   }
 
-  autonomyStacks(): any[] {
+  autonomyStacks(): AutonomyStackLike[] {
     const body = this.host.getBody();
-    const seen = new Set<any>();
+    const seen = new Set<AutonomyStackLike>();
     for (const candidate of [
       this.host.reflex?.stack,
       body?.autonomyAuthority?.stack,
@@ -89,7 +146,7 @@ export class ReflexOrchestrator {
     { clearWork = true, notifyCommand = false }: { clearWork?: boolean; notifyCommand?: boolean } = {},
   ): void {
     const stacks = this.autonomyStacks();
-    const wasInProgress = stacks.some((s: any) => s.isReturnInProgress?.() === true);
+    const wasInProgress = stacks.some((s) => s.isReturnInProgress?.() === true);
     if (wasInProgress) this.host.metrics?.recordReturnEvent?.({ event: 'cancelled', reason });
     for (const stack of stacks) {
       if (notifyCommand) stack.notifyNewCommand?.();
@@ -109,7 +166,7 @@ export class ReflexOrchestrator {
   syncProfileAnchorsAndPolicy(profile: string): void {
     const meta = this.host.getProfileMeta(profile);
     const hints = this.host.profileHints(meta);
-    const base = hints.home ?? meta?.baseAnchor ?? meta?.home;
+    const base = asRecord(hints.home ?? meta?.baseAnchor ?? meta?.home);
     const body = this.host.getBody();
     const dim = safeBodyDimension(body);
     for (const stack of this.autonomyStacks()) {
@@ -121,11 +178,11 @@ export class ReflexOrchestrator {
       }
       stack.clearReturnIntent?.();
       stack.clearAnchor?.('work');
-      if (base) {
+      if (base && isValidPoint(base)) {
         stack.setAnchor?.('base', {
           pos: { x: base.x, y: base.y, z: base.z },
-          radius: base.radius ?? 24,
-          dimension: base.dimension ?? 'overworld',
+          radius: asNumber(base.radius) ?? 24,
+          dimension: asString(base.dimension) ?? 'overworld',
           worldProfile: profile,
           source: meta?.home || meta?.baseAnchor ? 'profile' : 'memory',
         });
@@ -136,9 +193,9 @@ export class ReflexOrchestrator {
     body.setAutonomyPolicy?.({
       autoDefend: meta?.autoDefend ?? true,
       ...hints,
-      ...(meta?.fallWaterReflex === true && { fallWaterReflex: true }),
-      ...(meta?.allowAutoDrop !== undefined && { allowAutoDrop: meta.allowAutoDrop }),
-      ...(meta?.keepItems !== undefined && { keepItems: [...meta.keepItems] }),
+      ...(meta?.fallWaterReflex === true ? { fallWaterReflex: true } : {}),
+      ...(meta?.allowAutoDrop !== undefined ? { allowAutoDrop: meta.allowAutoDrop } : {}),
+      ...(meta?.keepItems !== undefined ? { keepItems: [...meta.keepItems] } : {}),
     });
   }
 
@@ -167,7 +224,7 @@ export class ReflexOrchestrator {
     }
   }
 
-  recordReflexOutcome(entry: any): any {
+  recordReflexOutcome(entry: UnknownRecord): UnknownRecord | null {
     const stack = this.host.reflex.stack;
     const body = this.host.getBody();
     // The live adapter can supply receipt-local context, but writes to the same
@@ -176,7 +233,7 @@ export class ReflexOrchestrator {
       body?.autonomyAuthority?.stack === stack ||
       body?.autonomy === stack ||
       body?.driver?.autonomy === stack;
-    let report;
+    let report: UnknownRecord | null;
     try {
       report = bound && body.recordReflexOutcome
         ? body.recordReflexOutcome(entry)
@@ -188,9 +245,9 @@ export class ReflexOrchestrator {
     return report;
   }
 
-  isHaltedEscapeAllowed(intent: any): boolean {
+  isHaltedEscapeAllowed(intent: ReflexIntent): boolean {
     if (intent.tier !== AUTONOMY_TIERS.VITAL_ESCAPE) return false;
-    if (!FATAL_HAZARDS.has(intent.hazard)) return false;
+    if (!intent.hazard || !FATAL_HAZARDS.has(intent.hazard)) return false;
     if (intent.hazardConfirmed === false || intent.hazardActive === false) return false;
     const body = this.host.getBody();
     if (typeof body?.hasActiveHazard === 'function' && !body.hasActiveHazard(intent.hazard)) return false;
@@ -205,30 +262,30 @@ export class ReflexOrchestrator {
     ) {
       return false;
     }
-    const maxBreak = intent.args?.maxBreak ?? 0;
-    const maxPlace = intent.args?.maxPlace ?? 0;
+    const maxBreak = asNumber(intent.args?.maxBreak) ?? 0;
+    const maxPlace = asNumber(intent.args?.maxPlace) ?? 0;
     if (maxBreak > 0 || maxPlace > 0) return false;
     if (intent.id === 'mc.move') return intent.args?.route === 'safe';
     return false;
   }
 
-  parseReflexProposal(payload: any): any {
-    if (!payload || typeof payload !== 'object') return null;
-    const unwrapped = payload.proposal && typeof payload.proposal === 'object' ? payload.proposal : payload;
-    const epoch = payload.epoch ?? unwrapped.epoch;
-    const stopGeneration = payload.stopGeneration ?? unwrapped.stopGeneration;
-    const sampleAt = payload.sampleAt !== undefined ? payload.sampleAt : unwrapped.sampleAt;
-    if (epoch !== this.host.getEpoch() || this.host.getState() !== C.READY || this.host.arbiter.dirty) return null;
-    if (stopGeneration === undefined || stopGeneration === null || stopGeneration !== this.host.stopLatch.stopGeneration) {
+  parseReflexProposal(rawPayload: unknown): ReflexIntent | null {
+    const payload = asRecord(rawPayload);
+    if (!payload) return null;
+    const unwrapped = asRecord(payload.proposal) ?? payload;
+    const epoch = asNumber(payload.epoch ?? unwrapped.epoch);
+    const stopGeneration = asNumber(payload.stopGeneration ?? unwrapped.stopGeneration);
+    const sampleAtRaw = payload.sampleAt !== undefined ? payload.sampleAt : unwrapped.sampleAt;
+    if (epoch === undefined || epoch !== this.host.getEpoch() || this.host.getState() !== C.READY || this.host.arbiter.dirty) return null;
+    if (stopGeneration === undefined || stopGeneration !== this.host.stopLatch.stopGeneration) {
       return null;
     }
-    if (sampleAt !== undefined && sampleAt !== null) {
-      if (typeof sampleAt !== 'number' || !Number.isFinite(sampleAt)) return null;
-      if (
-        this.host.stopLatch.haltedAt !== null &&
-        Number.isFinite(this.host.stopLatch.haltedAt) &&
-        sampleAt < this.host.stopLatch.haltedAt
-      ) {
+    let sampleAt: number | null = null;
+    if (sampleAtRaw !== undefined && sampleAtRaw !== null) {
+      if (typeof sampleAtRaw !== 'number' || !Number.isFinite(sampleAtRaw)) return null;
+      sampleAt = sampleAtRaw;
+      const haltedAt = this.host.stopLatch.haltedAt;
+      if (haltedAt !== null && haltedAt !== undefined && Number.isFinite(haltedAt) && sampleAt < haltedAt) {
         return null;
       }
     }
@@ -242,22 +299,23 @@ export class ReflexOrchestrator {
     if (
       isTyped &&
       this.host.stopLatch.halted &&
+      typeof this.host.stopLatch.haltedAt === 'number' &&
       Number.isFinite(this.host.stopLatch.haltedAt) &&
-      (sampleAt === undefined || sampleAt === null)
+      sampleAt === null
     ) {
       return null;
     }
-    const src = isTyped ? unwrapped : (payload.survival ?? (this.host.stopLatch.halted ? null : payload.idle));
-    if (!src || typeof src !== 'object') return null;
+    const src = asRecord(isTyped ? unwrapped : (payload.survival ?? (this.host.stopLatch.halted ? null : payload.idle)));
+    if (!src) return null;
 
     const id = src.id ?? src.action;
     const tier = isTyped
       ? src.tier
       : (src.tier ?? (payload.survival ? AUTONOMY_TIERS.VITAL_ESCAPE : AUTONOMY_TIERS.IDLE_AUTONOMY));
-    const args = src.args ?? {};
+    const args = asRecord(src.args ?? {});
     const pick = (key: string, fallback: unknown) =>
       src[key] !== undefined ? src[key] : (payload[key] !== undefined ? payload[key] : fallback);
-    const hazard = src.hazard ?? payload.hazard ?? null;
+    const hazard = asString(src.hazard ?? payload.hazard) ?? null;
     const safeOnlyRaw = pick('safeOnly', undefined);
     const nonPreemptible = Boolean(src.nonPreemptible ?? payload.nonPreemptible);
     const targetId = src.targetId ?? payload.targetId ?? null;
@@ -272,13 +330,20 @@ export class ReflexOrchestrator {
     const preferCoverRaw = pick('preferCover', undefined);
 
     if (typeof id !== 'string' || typeof tier !== 'number' || !Number.isFinite(tier)) return null;
-    if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
+    if (!args) return null;
     if (capabilities.get(id)?.kind !== 'write') return null;
 
-    const intent = {
+    const posCandidate = unwrapped.pos ?? payload.pos;
+    const regionKey = asString(unwrapped.regionKey ?? payload.regionKey);
+    const waterRegionKey = asString(unwrapped.waterRegionKey ?? payload.waterRegionKey);
+    const exitKey = asString(unwrapped.exitKey ?? payload.exitKey);
+    const stateSig = asString(unwrapped.stateSig ?? payload.stateSig);
+    const sectionRev = asNumber(unwrapped.sectionRev ?? payload.sectionRev);
+
+    const intent: ReflexIntent = {
       epoch,
       stopGeneration,
-      sampleAt: sampleAt ?? null,
+      sampleAt,
       id,
       args,
       tier,
@@ -286,7 +351,7 @@ export class ReflexOrchestrator {
       safeOnlyRaw,
       nonPreemptible,
       isTyped,
-      ...(src.critical === true && { critical: true }),
+      ...(src.critical === true ? { critical: true } : {}),
       silent: id === 'mc.look' && tier === AUTONOMY_TIERS.IDLE_AUTONOMY && silentRaw === true,
       quiet: silentRaw === true,
       ...(typeof urgentRaw === 'boolean' ? { urgent: urgentRaw } : {}),
@@ -296,56 +361,54 @@ export class ReflexOrchestrator {
       ...(preferCoverRaw !== undefined ? { preferCover: Boolean(preferCoverRaw) } : {}),
       ...(hazardConfirmed !== undefined ? { hazardConfirmed } : {}),
       ...(hazardActive !== undefined ? { hazardActive } : {}),
-      ...(Number.isSafeInteger(targetId) ? { targetId } : {}),
-      ...(typeof unwrapped.target === 'string' && { target: unwrapped.target }),
+      ...(typeof targetId === 'number' && Number.isSafeInteger(targetId) ? { targetId } : {}),
+      ...(typeof unwrapped.target === 'string' ? { target: unwrapped.target } : {}),
       ...((unwrapped.ruleId ?? payload.ruleId) ? { ruleId: unwrapped.ruleId ?? payload.ruleId } : {}),
-      ...((unwrapped.regionKey ?? payload.regionKey) ? { regionKey: unwrapped.regionKey ?? payload.regionKey } : {}),
-      ...((unwrapped.waterRegionKey ?? payload.waterRegionKey)
-        ? { waterRegionKey: unwrapped.waterRegionKey ?? payload.waterRegionKey }
-        : {}),
-      ...((unwrapped.exitKey ?? payload.exitKey) ? { exitKey: unwrapped.exitKey ?? payload.exitKey } : {}),
-      ...((unwrapped.stateSig ?? payload.stateSig) ? { stateSig: unwrapped.stateSig ?? payload.stateSig } : {}),
-      ...((unwrapped.sectionRev ?? payload.sectionRev) !== undefined
-        ? { sectionRev: unwrapped.sectionRev ?? payload.sectionRev }
-        : {}),
+      ...(regionKey ? { regionKey } : {}),
+      ...(waterRegionKey ? { waterRegionKey } : {}),
+      ...(exitKey ? { exitKey } : {}),
+      ...(stateSig ? { stateSig } : {}),
+      ...(sectionRev !== undefined ? { sectionRev } : {}),
       ...(Array.isArray(alternateExits) ? { alternateExits } : {}),
-      ...(isValidPoint(unwrapped.pos ?? payload.pos) ? { pos: { ...(unwrapped.pos ?? payload.pos) } } : {}),
+      ...(isValidPoint(posCandidate) ? { pos: { x: posCandidate.x, y: posCandidate.y, z: posCandidate.z } } : {}),
     };
     if (this.host.stopLatch.halted && !this.isHaltedEscapeAllowed(intent)) return null;
     return intent;
   }
 
-  resolveVitalExit(intent: any): any {
+  resolveVitalExit(intent: ReflexIntent | null): ReflexIntent | null {
     if (!intent || intent.tier !== AUTONOMY_TIERS.VITAL_ESCAPE) return intent;
     const stack = this.host.reflex?.stack;
     if (!stack?.resolveVitalExit) return intent;
     const body = this.host.getBody();
-    return stack.resolveVitalExit(intent, {
+    const resolved = stack.resolveVitalExit(intent, {
       pos: intent.pos ?? safeBodyPos(body),
       sectionRev: intent.sectionRev ?? safeSectionRev(body),
       now: intent.sampleAt ?? Date.now(),
     });
+    return resolved as ReflexIntent | null;
   }
 
   async verifyVitalEscape(
-    intent: any,
+    intent: ReflexIntent | null,
     { phase = 'post_handover', allowResample = true }: { phase?: string; allowResample?: boolean } = {},
-  ): Promise<any> {
+  ): Promise<ReflexIntent | null> {
     if (!intent || intent.tier !== AUTONOMY_TIERS.VITAL_ESCAPE) return intent;
     const body = this.host.getBody();
-    let current = intent;
-    if (allowResample && this.hasCustomResample()) {
+    let current: ReflexIntent = intent;
+    if (allowResample && this.hasCustomResample() && typeof body.resampleReflex === 'function') {
       const fresh = await body.resampleReflex(current, {
         epoch: this.host.getEpoch(),
         stopGeneration: this.host.stopLatch.stopGeneration,
         phase,
       });
       if (!fresh) return null;
-      if (typeof fresh === 'object') {
+      const freshObj = asRecord(fresh);
+      if (freshObj) {
         const parsed = this.parseReflexProposal({
-          ...fresh,
-          epoch: fresh.epoch ?? this.host.getEpoch(),
-          stopGeneration: fresh.stopGeneration ?? current.stopGeneration,
+          ...freshObj,
+          epoch: freshObj.epoch ?? this.host.getEpoch(),
+          stopGeneration: freshObj.stopGeneration ?? current.stopGeneration,
         });
         if (!parsed) return null;
         current = parsed;
@@ -359,7 +422,7 @@ export class ReflexOrchestrator {
     return current;
   }
 
-  async resampleThreatResponse(intent: any): Promise<any> {
+  async resampleThreatResponse(intent: ReflexIntent): Promise<ReflexIntent | null> {
     const body = this.host.getBody();
     if (typeof body?.resampleReflex === 'function') {
       const fresh = await body.resampleReflex(intent, {
@@ -367,18 +430,19 @@ export class ReflexOrchestrator {
         stopGeneration: this.host.stopLatch.stopGeneration,
       });
       if (!fresh) return null;
-      if (typeof fresh === 'object') {
+      const freshObj = asRecord(fresh);
+      if (freshObj) {
         return this.parseReflexProposal({
-          ...fresh,
-          epoch: fresh.epoch ?? this.host.getEpoch(),
-          stopGeneration: fresh.stopGeneration ?? intent.stopGeneration,
+          ...freshObj,
+          epoch: freshObj.epoch ?? this.host.getEpoch(),
+          stopGeneration: freshObj.stopGeneration ?? intent.stopGeneration,
         });
       }
     }
     if (intent.targetId != null && typeof body?.nearbyEntities === 'function') {
       const entities = body.nearbyEntities(32);
       if (Array.isArray(entities)) {
-        const liveTarget = entities.find((e: any) => e?.id === intent.targetId);
+        const liveTarget = entities.find((e) => e?.id === intent.targetId);
         if (!liveTarget) return null;
         if (liveTarget.pos) return { ...intent, args: { ...intent.args, awayFrom: { ...liveTarget.pos } } };
       }
@@ -386,7 +450,7 @@ export class ReflexOrchestrator {
     return intent;
   }
 
-  enqueueReflex(intent: any, payload: any): void {
+  enqueueReflex(intent: ReflexIntent, payload: UnknownRecord): void {
     const cur = this._queuedReflex;
     if (
       !cur ||
@@ -428,14 +492,14 @@ export class ReflexOrchestrator {
       !lease.nonPreemptible &&
       !lease.signal.aborted &&
       !lease.mutationRecord?.hasPendingMutation() &&
-      !arbiter.hasActiveWriteFence(lease.mutationRecord)
+      !arbiter.hasActiveWriteFence(lease.mutationRecord ?? null)
     ) {
       this.yieldReflexForJob(lease);
     }
     return true;
   }
 
-  yieldReflexForJob(lease: any): void {
+  yieldReflexForJob(lease: BodyLease): void {
     const priorReflex = this._activeReflex;
     const transition = { tier: AUTONOMY_TIERS.COGNITIVE_TASK, source: 'run_script' };
     this._reflexTransition = transition;
@@ -460,7 +524,7 @@ export class ReflexOrchestrator {
   }
 
   // Trusted adapter intents contain capability IDs and JSON, never arbitrary callbacks.
-  async runReflex(payload: any = {}): Promise<void> {
+  async runReflex(payload: UnknownRecord = {}): Promise<void> {
     const { arbiter, events, metrics, trace, ownerChat, stopLatch } = this.host;
     let intent = this.parseReflexProposal(payload);
     if (!intent) return;
@@ -551,7 +615,7 @@ export class ReflexOrchestrator {
     const transition = { tier: intent.tier, source: 'reflex' };
     this._reflexTransition = transition;
     this.host.setHandoverSince(null);
-    let own: any;
+    let own: BodyLease | undefined;
     try {
       if (lease) {
         const priorReflex = this._activeReflex;
@@ -628,7 +692,9 @@ export class ReflexOrchestrator {
         arbiter.lease ||
         arbiter.revoking ||
         (stopLatch.haltedAt !== null &&
+          stopLatch.haltedAt !== undefined &&
           Number.isFinite(stopLatch.haltedAt) &&
+          intent.sampleAt !== null &&
           Number.isFinite(intent.sampleAt) &&
           intent.sampleAt < stopLatch.haltedAt) ||
         (stopLatch.halted && !this.isHaltedEscapeAllowed(intent))
@@ -673,24 +739,26 @@ export class ReflexOrchestrator {
       }
       this.host.wakeAdmissionWaiters();
     }
+    if (!own || !intent) return;
+    const activeIntent = intent;
     own.priority =
-      intent.tier <= AUTONOMY_TIERS.THREAT_RESPONSE
+      activeIntent.tier <= AUTONOMY_TIERS.THREAT_RESPONSE
         ? 'survival'
-        : intent.tier < AUTONOMY_TIERS.COGNITIVE_TASK
+        : activeIntent.tier < AUTONOMY_TIERS.COGNITIVE_TASK
           ? 'autonomy'
           : 'idle';
     const startedAt = Date.now();
     const isReflexEat =
-      intent.tier === AUTONOMY_TIERS.BODY_MAINTENANCE &&
-      (intent.ruleId === 'reflex_eat' ||
-        (intent.id === 'mc.use' && intent.args?.via === 'held' && intent.args?.gesture === 'hold' && intent.args?.held !== 'shield'));
+      activeIntent.tier === AUTONOMY_TIERS.BODY_MAINTENANCE &&
+      (activeIntent.ruleId === 'reflex_eat' ||
+        (activeIntent.id === 'mc.use' && activeIntent.args?.via === 'held' && activeIntent.args?.gesture === 'hold' && activeIntent.args?.held !== 'shield'));
     if (isReflexEat) {
       for (const stack of this.autonomyStacks()) {
         stack.beginActiveEat?.({
           startedAt,
-          holdMs: intent.args?.holdMs ?? 2100,
-          epoch: intent.epoch,
-          stopGeneration: intent.stopGeneration,
+          holdMs: activeIntent.args?.holdMs ?? 2100,
+          epoch: activeIntent.epoch,
+          stopGeneration: activeIntent.stopGeneration,
         });
       }
     }
@@ -698,23 +766,28 @@ export class ReflexOrchestrator {
     const settled = new Promise<void>((resolve) => {
       resolveSettled = resolve;
     });
-    const entry = { lease: own, settled, silent: intent.silent };
+    const entry = { lease: own, settled, silent: activeIntent.silent };
     this._activeReflex = entry;
     const isReturnProposal =
-      intent.id === 'mc.move' &&
-      (intent.ruleId === 'post_threat_return' ||
-        (intent.tier === AUTONOMY_TIERS.IDLE_AUTONOMY && Boolean(this.host.reflex?.stack?.isReturnInProgress?.())));
+      activeIntent.id === 'mc.move' &&
+      (activeIntent.ruleId === 'post_threat_return' ||
+        (activeIntent.tier === AUTONOMY_TIERS.IDLE_AUTONOMY && Boolean(this.host.reflex?.stack?.isReturnInProgress?.())));
     if (isReturnProposal) metrics.recordReturnEvent({ event: 'triggered' });
     const buildOutcome = ({
       res,
       err,
       outcome,
       preempted = false,
-    }: { res?: any; err?: any; outcome?: any; preempted?: boolean } = {}) => {
+    }: {
+      res?: ActionReceipt | null;
+      err?: unknown;
+      outcome?: ReturnType<typeof classifyCapabilityOutcome>;
+      preempted?: boolean;
+    } = {}) => {
       const now = Date.now();
       const body = this.host.getBody();
-      const pos = res?.pos ?? intent.pos ?? safeBodyPos(body);
-      const sectionRev = res?.sectionRev ?? intent.sectionRev ?? safeSectionRev(body);
+      const pos = res?.pos ?? activeIntent.pos ?? safeBodyPos(body);
+      const sectionRev = asNumber(res?.sectionRev) ?? activeIntent.sectionRev ?? safeSectionRev(body);
       const normErr = err ? normalizeError(err) : null;
       const threw = Boolean(err);
       const status =
@@ -745,45 +818,45 @@ export class ReflexOrchestrator {
               : outcome?.knownRejected
                 ? 'rejected'
                 : null);
-      const exitKey = intent.exitKey ?? res?.exitKey ?? toCellKey(intent.args?.to ?? intent.args) ?? 'none';
+      const exitKey = activeIntent.exitKey ?? asString(res?.exitKey) ?? toCellKey(activeIntent.args?.to ?? activeIntent.args) ?? 'none';
       const regionKey =
-        intent.regionKey ??
-        intent.waterRegionKey ??
-        res?.regionKey ??
-        res?.waterRegionKey ??
+        activeIntent.regionKey ??
+        activeIntent.waterRegionKey ??
+        asString(res?.regionKey) ??
+        asString(res?.waterRegionKey) ??
         toRegionKey(pos) ??
         'unknown';
-      const stateSig = intent.stateSig ?? res?.stateSig ?? `rev:${sectionRev}`;
+      const stateSig = activeIntent.stateSig ?? asString(res?.stateSig) ?? `rev:${sectionRev}`;
       return {
-        action: intent.id,
-        id: intent.id,
-        tier: intent.tier,
+        action: activeIntent.id,
+        id: activeIntent.id,
+        tier: activeIntent.tier,
         status,
         reason,
-        hazard: intent.hazard ?? res?.hazard ?? null,
+        hazard: activeIntent.hazard ?? res?.hazard ?? null,
         exitKey,
         regionKey,
         stateSig,
         threw,
-        ...(preempted && { preempted: true }),
+        ...(preempted ? { preempted: true } : {}),
         now,
         at: now,
-        epoch: intent.epoch,
-        stopGeneration: intent.stopGeneration,
-        args: intent.args,
-        ...(intent.targetId != null && { targetId: intent.targetId }),
-        ...(intent.ruleId != null && { ruleId: intent.ruleId }),
-        ...(pos && { pos }),
+        epoch: activeIntent.epoch,
+        stopGeneration: activeIntent.stopGeneration,
+        args: activeIntent.args,
+        ...(activeIntent.targetId != null ? { targetId: activeIntent.targetId } : {}),
+        ...(activeIntent.ruleId != null ? { ruleId: activeIntent.ruleId } : {}),
+        ...(pos ? { pos } : {}),
         sectionRev,
-        ...(res !== undefined && { result: res }),
-        ...(normErr && { error: normErr }),
+        ...(res !== undefined ? { result: res } : {}),
+        ...(normErr ? { error: normErr } : {}),
       };
     };
-    const reflexHazard = intent.hazard ?? null;
-    const reflexTarget = intent.target ?? intent.args?.target ?? (intent.targetId != null ? intent.targetId : null);
-    const reflexCombatTrack = intent.id === 'mc.attack' ? { lastHand: safeHandItem(this.host.getBody()), swaps: 0 } : null;
+    const reflexHazard = activeIntent.hazard ?? null;
+    const reflexTarget = activeIntent.target ?? activeIntent.args?.target ?? (activeIntent.targetId != null ? activeIntent.targetId : null);
+    const reflexCombatTrack: CombatTrack | null = activeIntent.id === 'mc.attack' ? { lastHand: safeHandItem(this.host.getBody()), swaps: 0 } : null;
     if (reflexCombatTrack) this.host.setCombatTrack(reflexCombatTrack);
-    const fatal = intent.tier === AUTONOMY_TIERS.VITAL_ESCAPE && (intent.critical || FATAL_HAZARDS.has(reflexHazard));
+    const fatal = activeIntent.tier === AUTONOMY_TIERS.VITAL_ESCAPE && (Boolean(activeIntent.critical) || Boolean(reflexHazard && FATAL_HAZARDS.has(reflexHazard)));
     if (fatal) {
       const advisories = this.host.adviseForEvent('vital_emergency', {
         hazard: reflexHazard,
@@ -792,17 +865,18 @@ export class ReflexOrchestrator {
       events.append(
         'vital_emergency',
         {
-          action: intent.id,
+          action: activeIntent.id,
           hazard: reflexHazard,
           ...(advisories ? { advisories } : {}),
         },
         { attentionOnly: true },
       );
     }
-    let remark = null;
+    let remark: UnknownRecord | null = null;
+    const timeoutMsArg = asNumber(activeIntent.args?.timeoutMs);
     const hardCapMs =
-      intent.tier === AUTONOMY_TIERS.VITAL_ESCAPE
-        ? Math.max(2000, (Number.isFinite(intent.args?.timeoutMs) ? intent.args.timeoutMs : 4000) + 1500)
+      activeIntent.tier === AUTONOMY_TIERS.VITAL_ESCAPE
+        ? Math.max(2000, (timeoutMsArg !== undefined ? timeoutMsArg : 4000) + 1500)
         : null;
     const hardWatchdog =
       hardCapMs != null
@@ -813,33 +887,35 @@ export class ReflexOrchestrator {
           }, hardCapMs)
         : null;
     try {
-      const res = await arbiter.execute(own, true, (ctx: any) =>
-        this.host.getBody().execute(intent.id, intent.args, {
+      const rawRes = await arbiter.execute(own, true, (ctx: BodyWriteContext) =>
+        this.host.getBody().execute!(activeIntent.id, activeIntent.args, {
           ...ctx,
           ...this.host.profileHints(),
-          stopGeneration: intent.stopGeneration,
+          stopGeneration: activeIntent.stopGeneration,
           isReflex: true,
-          ...(intent.hazard ? { reflexHazard: intent.hazard } : {}),
-          ...(intent.exitKey ? { reflexExitKey: intent.exitKey } : {}),
-          ...(intent.targetId != null && { targetId: intent.targetId }),
-          ...(intent.bypassWorkLeash === true ? { bypassWorkLeash: true } : {}),
-          ...(intent.urgentRetreat === true ? { urgentRetreat: true } : {}),
-          ...(Array.isArray(intent.rangedOrigins) && intent.rangedOrigins.length ? { rangedOrigins: intent.rangedOrigins } : {}),
-          ...(intent.preferCover === true ? { preferCover: true } : {}),
+          ...(activeIntent.hazard ? { reflexHazard: activeIntent.hazard } : {}),
+          ...(activeIntent.exitKey ? { reflexExitKey: activeIntent.exitKey } : {}),
+          ...(activeIntent.targetId != null ? { targetId: activeIntent.targetId } : {}),
+          ...(activeIntent.bypassWorkLeash === true ? { bypassWorkLeash: true } : {}),
+          ...(activeIntent.urgentRetreat === true ? { urgentRetreat: true } : {}),
+          ...(Array.isArray(activeIntent.rangedOrigins) && activeIntent.rangedOrigins.length ? { rangedOrigins: activeIntent.rangedOrigins } : {}),
+          ...(activeIntent.preferCover === true ? { preferCover: true } : {}),
           recordPhase: this.host.recordPhase,
         }),
       );
+      const res = asRecord(rawRes);
       if (hardWatchdog) clearTimeout(hardWatchdog);
       this.host.finalizeCombatTrack(reflexCombatTrack, res);
       for (const [phase, ms] of Object.entries(navigationPhases(res?.timing))) this.host.recordPhase(phase, ms);
-      if (intent.id === 'mc.move') {
+      if (activeIntent.id === 'mc.move') {
         metrics.recordNavigationDiagnostics({ reason: res?.reason, diagnosis: res?.diagnosis });
       }
       const outcome = classifyCapabilityOutcome(res);
       const progress = res?.vitalOutcome === 'progress' || res?.status === 'progress' || res?.ascentProgress === true;
       const noOp = res?.vitalOutcome === 'no_op';
       const partial = Boolean(outcome?.partial && res?.status !== 'blocked');
-      const failedBreach = res?.postBreakVerification?.breathRecovered === false;
+      const postBreak = asRecord(res?.postBreakVerification);
+      const failedBreach = postBreak?.breathRecovered === false;
       const ok = !failedBreach && !outcome?.unconfirmed && !outcome?.knownRejected && (noOp || progress || partial || !outcome?.blocked);
       const wasPreempted = !ok && own.revokeReason === REVOKE_REASONS.PREEMPTED;
       this.recordReflexOutcome(buildOutcome({ res, outcome, preempted: wasPreempted }));
@@ -860,9 +936,9 @@ export class ReflexOrchestrator {
                     ? 'BLOCKED'
                     : null;
       metrics.recordReflex({
-        action: intent.id,
-        tier: intent.tier,
-        silent: intent.silent,
+        action: activeIntent.id,
+        tier: activeIntent.tier,
+        silent: activeIntent.silent,
         ok,
         threw: false,
         outcome: reflexOutcomeCode,
@@ -871,19 +947,19 @@ export class ReflexOrchestrator {
       });
       trace.record({
         cat: 'reflex',
-        event: intent.id,
+        event: activeIntent.id,
         level: outcome?.unconfirmed ? 'error' : !ok ? 'warn' : 'info',
         ms: reflexDurationMs,
         ok,
         reason: reflexOutcomeCode ?? (typeof res?.reason === 'string' ? res.reason : null),
         urgent: Boolean(outcome?.unconfirmed),
         detail: {
-          tier: intent.tier,
-          ...(intent.hazard ? { hazard: intent.hazard } : {}),
+          tier: activeIntent.tier,
+          ...(activeIntent.hazard ? { hazard: activeIntent.hazard } : {}),
           ...(wasPreempted ? { preempted: true } : {}),
         },
       });
-      if (!intent.silent) {
+      if (!activeIntent.silent) {
         const finalHazard = res?.hazard ?? reflexHazard;
         const finalTarget = typeof res?.target === 'string' ? res.target : reflexTarget;
         const outcomeLabel = outcome?.unconfirmed
@@ -904,16 +980,16 @@ export class ReflexOrchestrator {
                         ? 'blocked'
                         : 'ok';
         events.append('reflex', {
-          action: intent.id,
-          tier: intent.tier,
+          action: activeIntent.id,
+          tier: activeIntent.tier,
           ...(finalHazard ? { hazard: finalHazard } : {}),
           ...(finalTarget != null ? { target: finalTarget } : {}),
           outcome: outcomeLabel,
         });
-        if (ok && res?.effects === FX.CONFIRMED && !intent.quiet) {
-          if (intent.id === 'mc.attack' && res.killed === true) {
-            remark = { target: finalTarget, killed: true, killCredit: res.killCredit, episode: intent.targetId ?? startedAt };
-          } else if (fatal && (res.vitalOutcome === 'escaped' || res.postBreakVerification?.breathRecovered === true)) {
+        if (ok && res?.effects === FX.CONFIRMED && !activeIntent.quiet) {
+          if (activeIntent.id === 'mc.attack' && res.killed === true) {
+            remark = { target: finalTarget, killed: true, killCredit: res.killCredit, episode: activeIntent.targetId ?? startedAt };
+          } else if (fatal && (res.vitalOutcome === 'escaped' || postBreak?.breathRecovered === true)) {
             remark = { target: finalHazard, escaped: true, episode: startedAt };
           }
         }
@@ -922,12 +998,12 @@ export class ReflexOrchestrator {
       this.host.finalizeCombatTrack(reflexCombatTrack, err);
       const normErr = normalizeError(err);
       const wasPreempted = own.revokeReason === REVOKE_REASONS.PREEMPTED;
-      const preemptedSilent = Boolean(intent.silent && (own.signal.aborted || arbiter.lease !== own));
+      const preemptedSilent = Boolean(activeIntent.silent && (own.signal.aborted || arbiter.lease !== own));
       if (preemptedSilent || wasPreempted) {
         metrics.recordReflex({
-          action: intent.id,
-          tier: intent.tier,
-          silent: Boolean(intent.silent),
+          action: activeIntent.id,
+          tier: activeIntent.tier,
+          silent: Boolean(activeIntent.silent),
           ok: preemptedSilent,
           threw: false,
           ...(wasPreempted && !preemptedSilent ? { errorCode: normErr.code } : {}),
@@ -937,12 +1013,12 @@ export class ReflexOrchestrator {
         });
         trace.record({
           cat: 'reflex',
-          event: intent.id,
+          event: activeIntent.id,
           level: 'warn',
           ms: Date.now() - startedAt,
           ok: preemptedSilent,
           reason: 'preempted',
-          detail: { tier: intent.tier, preempted: true },
+          detail: { tier: activeIntent.tier, preempted: true },
         });
         if (!preemptedSilent) {
           this.recordReflexOutcome(buildOutcome({ err, preempted: true }));
@@ -950,9 +1026,9 @@ export class ReflexOrchestrator {
       } else {
         this.recordReflexOutcome(buildOutcome({ err, preempted: false }));
         metrics.recordReflex({
-          action: intent.id,
-          tier: intent.tier,
-          silent: intent.silent,
+          action: activeIntent.id,
+          tier: activeIntent.tier,
+          silent: activeIntent.silent,
           ok: false,
           threw: true,
           errorCode: normErr.code,
@@ -961,16 +1037,16 @@ export class ReflexOrchestrator {
         });
         trace.record({
           cat: 'reflex',
-          event: intent.id,
+          event: activeIntent.id,
           level: 'error',
           ms: Date.now() - startedAt,
           ok: false,
           reason: normErr.code,
-          detail: { tier: intent.tier, message: normErr.message },
+          detail: { tier: activeIntent.tier, message: normErr.message },
         });
       }
       const revokeOpts = own.revokeReason ? { reason: own.revokeReason } : undefined;
-      if (intent.silent) await arbiter.revoke(own, revokeOpts).catch(() => {}); // Quarantine still applies on failed cleanup.
+      if (activeIntent.silent) await arbiter.revoke(own, revokeOpts).catch(() => {}); // Quarantine still applies on failed cleanup.
       else {
         await arbiter.revoke(own, revokeOpts);
         throw err;
@@ -1000,8 +1076,8 @@ export class ReflexOrchestrator {
         });
       }
       this.resumePausedLeaseIfIdle();
-      if (remark && this.host.getEpoch() === intent.epoch) ownerChat.handlePostCombat(remark);
-      if (intent.id === 'mc.move' && this.host.getEpoch() === intent.epoch && this.host.getState() === C.READY) {
+      if (remark && this.host.getEpoch() === activeIntent.epoch) ownerChat.handlePostCombat(remark);
+      if (activeIntent.id === 'mc.move' && this.host.getEpoch() === activeIntent.epoch && this.host.getState() === C.READY) {
         try {
           ownerChat.observeCurrentBiome();
         } catch {}

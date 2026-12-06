@@ -92,7 +92,9 @@ export const SURVIVAL_RULES_1201 = Object.freeze({
   TORCH_SPACING: 10,
 });
 
-const ORE_ALIAS_MAP = new Map();
+export type OreYBand = (typeof ORE_Y_BANDS)[keyof typeof ORE_Y_BANDS];
+
+const ORE_ALIAS_MAP = new Map<string, OreYBand>();
 for (const band of Object.values(ORE_Y_BANDS)) {
   ORE_ALIAS_MAP.set(band.ore, band);
   for (const alias of band.aliases) {
@@ -100,7 +102,7 @@ for (const band of Object.values(ORE_Y_BANDS)) {
   }
 }
 
-export function resolveOreYBand(target: any) {
+export function resolveOreYBand(target: unknown): OreYBand | null {
   if (!target) return null;
   const list = Array.isArray(target) ? target : [target];
   for (const raw of list) {
@@ -112,8 +114,8 @@ export function resolveOreYBand(target: any) {
   return null;
 }
 
-export function isOreYDeviated(target: any, y: any, dimension = 'overworld') {
-  if (!Number.isFinite(y)) return null;
+export function isOreYDeviated(target: unknown, y: unknown, dimension = 'overworld') {
+  if (typeof y !== 'number' || !Number.isFinite(y)) return null;
   const band = resolveOreYBand(target);
   if (!band) return null;
   const cleanDim = typeof dimension === 'string' ? dimension.replace(/^minecraft:/, '') : 'overworld';

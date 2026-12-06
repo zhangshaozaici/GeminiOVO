@@ -33,7 +33,7 @@ import {
   isDriverProtectedCell,
   waitForDriverCondition,
 } from '../../dist/body/world/driver-helpers.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { EFFECT_CERTAINTY as FX, ERROR_CODES as E, LIMITS } from '../../dist/contracts/index.js';
 import {
   formatTraceLine,

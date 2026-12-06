@@ -1,12 +1,12 @@
 import { ERROR_CODES, ContractError } from '../contracts/index.js';
 
-function normalizeUuid(raw: any) {
+function normalizeUuid(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const normalized = raw.trim().replace(/-/g, '').toLowerCase();
   return normalized || null;
 }
 
-function normalizeName(raw: any) {
+function normalizeName(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   return trimmed || null;
@@ -64,7 +64,7 @@ export class OwnerRegistry {
     });
   }
 
-  _matchesMap(map: any, { name = null, uuid = null } = {}) {
+  _matchesMap(map: Map<string, OwnerEntry>, { name = null, uuid = null }: { name?: string | null; uuid?: string | null } = {}): boolean {
     const normUuid = normalizeUuid(uuid);
     const normName = normalizeName(name)?.toLowerCase() ?? null;
     if (this.authMode === 'microsoft') {
@@ -85,23 +85,23 @@ export class OwnerRegistry {
     return false;
   }
 
-  bindOwner(entry: any) {
+  bindOwner(entry: unknown): void {
     this._bindInto(this._owners, entry, 'Owner');
   }
 
-  bindFriend(entry: any) {
+  bindFriend(entry: unknown): void {
     this._bindInto(this._friends, entry, 'Friend');
   }
 
-  isOwner({ name = null, uuid = null } = {}) {
+  isOwner({ name = null, uuid = null }: { name?: string | null; uuid?: string | null } = {}): boolean {
     return this._matchesMap(this._owners, { name, uuid });
   }
 
-  isFriend({ name = null, uuid = null } = {}) {
+  isFriend({ name = null, uuid = null }: { name?: string | null; uuid?: string | null } = {}): boolean {
     return !this.isOwner({ name, uuid }) && this._matchesMap(this._friends, { name, uuid });
   }
 
-  getRole({ name = null, uuid = null } = {}) {
+  getRole({ name = null, uuid = null }: { name?: string | null; uuid?: string | null } = {}): 'owner' | 'friend' | 'stranger' {
     if (this.isOwner({ name, uuid })) return 'owner';
     if (this._matchesMap(this._friends, { name, uuid })) return 'friend';
     return 'stranger';

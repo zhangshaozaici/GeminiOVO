@@ -16,26 +16,86 @@ import {
   normalizePipelineExpect,
   normalizeRunScriptInvocation,
 } from '../contracts/index.js';
-import type { ActionArbiter } from './action-arbiter.js';
+import type { ActionArbiter, BodyLease } from './action-arbiter.js';
 import { safeBodyDimension, safeSectionRev } from './body-accessors.js';
 import type { DaemonExecutionState, DaemonRuntimeView } from './daemon-host.js';
 import type { MemoryStore } from './memory-store.js';
 import type { MetricsTracker } from './metrics-tracker.js';
 import { buildStallFingerprint } from './mission-supervisor.js';
 import { bad } from './receipt-projector.js';
+import {
+  asNumber,
+  asRecord,
+  asString,
+  type ActionReceipt,
+  type DaemonRunnerLike,
+  type JobRecord,
+  type PlanFact,
+  type PlanOutputEntry,
+  type PlanRecord,
+  type PlanStepCheckpoint,
+  type PlanStepRecord,
+  type Point3,
+  type RunnerJobHandle,
+  type UnknownRecord,
+} from './types.js';
+
+export interface PlanCommandBase {
+  plan_id: string;
+  expected_rev: number;
+  [key: string]: unknown;
+}
+
+export interface RevisePlanCommand extends PlanCommandBase {
+  tail: PlanStepRecord[];
+}
+
+export interface AppendPlanCommand extends PlanCommandBase {
+  steps: PlanStepRecord[];
+}
+
+export interface PlanInvocation {
+  mode: string;
+  command: {
+    op?: string;
+    steps?: PlanStepRecord[];
+    silent?: boolean;
+    plan_id?: string;
+    expected_rev?: number;
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
+}
+
+export interface PlanExpect {
+  item?: string;
+  min?: number;
+  pos?: Point3;
+  block?: string;
+  props?: UnknownRecord;
+  [key: string]: unknown;
+}
+
+export interface PlanOwnerChatPort {
+  handleMilestone: (opts: UnknownRecord) => void;
+}
+
+export interface PlanMissionSupervisorPort {
+  start: (invocation: UnknownRecord, opts: UnknownRecord) => RunnerJobHandle;
+}
 
 export interface PlanRunnerHost extends DaemonRuntimeView {
-  getRunner: () => any;
+  getRunner: () => DaemonRunnerLike;
   getPlaybookOverrideDir: () => string | undefined;
   arbiter: ActionArbiter;
   metrics: MetricsTracker;
-  ownerChat: any;
+  ownerChat: PlanOwnerChatPort;
   memoryStore: MemoryStore;
-  missionSupervisor: any;
+  missionSupervisor: PlanMissionSupervisorPort;
   activeWorldKey: (profile?: unknown, explicit?: string | null) => string;
   recordPhase: (phase: string, ms: unknown) => void;
-  startJob: (invocationOrCode: any, opts?: Record<string, any>) => any;
-  removeQueuedAt: (idx: number, reason?: string) => any;
+  startJob: (invocationOrCode: UnknownRecord | string, opts?: UnknownRecord) => JobRecord;
+  removeQueuedAt: (idx: number, reason?: string) => unknown;
 }
 
 export class PlanRunner {
@@ -47,13 +107,13 @@ export class PlanRunner {
     this.host = host;
   }
 
-  getPlan(id: string): any {
+  getPlan(id: string): PlanRecord {
     const plan = this.exec.plans.get(id);
     if (!plan) bad('Unknown plan_id.');
     return plan;
   }
 
-  planStatus(plan: any): any {
+  planStatus(plan: PlanRecord): UnknownRecord {
     const { budget } = plan;
     return structuredClone({
       plan_id: plan.id,
@@ -63,12 +123,12 @@ export class PlanRunner {
       effects: plan.effects,
       current_step: plan.current,
       confirmed_outputs: Object.fromEntries(
-        [...plan.outputs].map(([id, { fact, ...output }]: [string, any]) => [
+        [...plan.outputs].map(([id, { fact, ...output }]: [string, PlanOutputEntry]) => [
           id,
-          { ...output, ...(fact && { [fact.key]: fact.value }) },
+          { ...output, ...(fact ? { [fact.key]: fact.value } : {}) },
         ]),
       ),
-      remaining_tail: plan.steps.slice(plan.next).map(({ refs, mode, checkpoint, ...step }: any) => step),
+      remaining_tail: plan.steps.slice(plan.next).map(({ refs, mode, checkpoint, ...step }: PlanStepRecord) => step),
       blocker: plan.blocker,
       remaining_budget: {
         wall_ms: plan.deadlineMono == null ? budget.wallMs : Math.max(0, Math.floor(plan.deadlineMono - performance.now())),
@@ -78,7 +138,7 @@ export class PlanRunner {
     });
   }
 
-  planForCommand({ plan_id, expected_rev }: { plan_id: string; expected_rev: number }): any {
+  planForCommand({ plan_id, expected_rev }: { plan_id: string; expected_rev: number }): PlanRecord {
     const plan = this.getPlan(plan_id);
     if (plan.rev !== expected_rev) {
       throw new ContractError(E.REQUEST_CONFLICT, 'Pipeline revision changed.', { details: { plan_rev: plan.rev } });
@@ -94,7 +154,7 @@ export class PlanRunner {
     return plan;
   }
 
-  revisePlan(command: any): any {
+  revisePlan(command: RevisePlanCommand): UnknownRecord {
     const plan = this.planForCommand(command);
     const cutIndex = plan.activeIndex !== null && plan.activeIndex !== undefined ? plan.activeIndex + 1 : plan.next;
     const prefix = plan.steps.slice(0, cutIndex);
@@ -108,7 +168,7 @@ export class PlanRunner {
     return { plan_id: plan.id, plan_rev: plan.rev, job_id: plan.jobId, state: plan.state };
   }
 
-  appendPlan(command: any): any {
+  appendPlan(command: AppendPlanCommand): UnknownRecord {
     const plan = this.planForCommand(command);
     checkPipelineTail(plan.steps, command.steps);
     plan.steps = [...plan.steps, ...command.steps];
@@ -116,7 +176,7 @@ export class PlanRunner {
     return { plan_id: plan.id, plan_rev: plan.rev, job_id: plan.jobId, state: plan.state, total_steps: plan.steps.length };
   }
 
-  resumePlan(command: any): any {
+  resumePlan(command: PlanCommandBase): PlanRecord {
     const plan = this.planForCommand(command);
     if (plan.state !== P.NEEDS_ATTENTION && plan.state !== P.OWNER_HOLD) bad('Pipeline is not paused.');
     if (plan.epoch !== this.host.getEpoch() || plan.dimension !== safeBodyDimension(this.host.getBody())) {
@@ -129,8 +189,8 @@ export class PlanRunner {
     return plan;
   }
 
-  createPlanRecord(invocation: any, { queued = false }: { queued?: boolean } = {}): { plan: any; retired: any } {
-    let retired: any;
+  createPlanRecord(invocation: PlanInvocation, { queued = false }: { queued?: boolean } = {}): { plan: PlanRecord; retired: PlanRecord | undefined } {
+    let retired: PlanRecord | undefined;
     if (this.exec.plans.size >= LIMITS.SCRIPT_PIPELINE_MAX_PLANS) {
       retired = [...this.exec.plans.values()].find((p) => p.state === P.COMPLETED || p.state === P.CANCELLED);
       if (!retired) {
@@ -138,8 +198,8 @@ export class PlanRunner {
       }
     }
     const wallMs = LIMITS.RUN_SCRIPT_WALL_MS;
-    const { steps, silent } = invocation.command;
-    const plan = {
+    const { steps = [], silent } = invocation.command;
+    const plan: PlanRecord = {
       id: randomUUID(),
       rev: 1,
       state: queued ? P.QUEUED : P.READY,
@@ -167,9 +227,9 @@ export class PlanRunner {
     return { plan, retired };
   }
 
-  startPlan(invocation: any, admission: any): any {
+  startPlan(invocation: PlanInvocation, admission: UnknownRecord): JobRecord {
     if (invocation.command.op === 'resume') {
-      return this.host.startJob(invocation, { ...admission, plan: this.resumePlan(invocation.command) });
+      return this.host.startJob(invocation, { ...admission, plan: this.resumePlan(invocation.command as PlanCommandBase) });
     }
     const { plan, retired } = this.createPlanRecord(invocation, { queued: false });
     const job = this.host.startJob(invocation, { ...admission, plan });
@@ -178,7 +238,7 @@ export class PlanRunner {
     return job;
   }
 
-  planTime(plan: any): number {
+  planTime(plan: PlanRecord): number {
     if (plan.deadlineMono == null) return plan.budget.wallMs;
     const left = plan.deadlineMono - performance.now();
     if (left <= 0) {
@@ -187,10 +247,11 @@ export class PlanRunner {
     return left;
   }
 
-  chargePlan(plan: any, kind: string): void {
+  chargePlan(plan: PlanRecord, kind: string): void {
     this.planTime(plan);
     const budget = plan.budget;
-    const [used, limit] = kind === 'write' ? ['usedWriteCalls', 'writeCalls'] : ['usedReadCalls', 'readCalls'];
+    const [used, limit]: ['usedWriteCalls' | 'usedReadCalls', 'writeCalls' | 'readCalls'] =
+      kind === 'write' ? ['usedWriteCalls', 'writeCalls'] : ['usedReadCalls', 'readCalls'];
     if (budget[used] >= budget[limit]) {
       throw new ContractError(E.LIMIT_EXCEEDED, `Pipeline ${kind} budget exhausted.`, {
         details: { wholeCallNotSent: true },
@@ -199,18 +260,23 @@ export class PlanRunner {
     budget[used]++;
   }
 
-  observePlanFact(plan: any, expect: any): any {
+  observePlanFact(plan: PlanRecord, expect: PlanExpect): PlanFact | null {
     this.chargePlan(plan, 'read');
     const body = this.host.getBody();
     if (expect.item) {
-      const inv = body.slotSnapshot();
-      return inv.epoch === this.host.getEpoch() && !inv.stale && body.authoritativeCount(expect.item) >= expect.min
+      const inv = body.slotSnapshot?.();
+      const count = body.authoritativeCount?.(expect.item) ?? 0;
+      const min = expect.min ?? 1;
+      return inv && inv.epoch === this.host.getEpoch() && !inv.stale && count >= min
         ? { key: 'item', value: expect.item, expect }
         : null;
     }
     const { pos, block, props } = expect;
-    const world = props ? null : body.worldSnapshot();
-    let cell = props ? body.observeBlocks({ positions: [pos], includeProps: true }).blocks[0] : world.readCell(pos);
+    if (!pos) return null;
+    const world = props ? null : body.worldSnapshot?.();
+    let cell = props
+      ? body.observeBlocks?.({ positions: [pos], includeProps: true })?.blocks?.[0] ?? null
+      : world?.readCell(pos) ?? null;
     if (cell?.state !== 'known') return null;
     if (block === undefined) {
       // A site anchor can be one cell above its ground witness.
@@ -219,44 +285,56 @@ export class PlanRunner {
       if (fillable(cell.block)) {
         ground = { ...pos, y: pos.y - 1 };
         this.chargePlan(plan, 'read');
-        cell = world.readCell(ground);
+        cell = world?.readCell(ground) ?? null;
       }
       return cell?.state === 'known' && !fillable(cell.block)
         ? { key: 'anchor', value: pos, expect: { block: cell.block, pos: ground } }
         : null;
     }
-    return cell.block === block && (!props || Object.entries(props).every(([k, v]) => cell.properties?.[k] === v))
+    return cell.block === block && (!props || Object.entries(props).every(([k, v]) => cell?.properties?.[k] === v))
       ? { key: 'anchor', value: pos, expect }
       : null;
   }
 
-  observePlaybookAnchor(plan: any, playbook: string, ret: any): any {
-    if (playbook === 'survey' && ret?.kind === 'site' && isValidPoint(ret.site?.anchor)) {
-      return this.observePlanFact(plan, { pos: ret.site.anchor });
+  observePlaybookAnchor(plan: PlanRecord, playbook: string, ret: unknown): PlanFact | null {
+    const r = asRecord(ret);
+    if (!r) return null;
+    const site = asRecord(r.site);
+    if (playbook === 'survey' && r.kind === 'site' && isValidPoint(site?.anchor)) {
+      return this.observePlanFact(plan, { pos: site.anchor });
     }
-    if ((playbook === 'survey' || (playbook === 'place' && ret?.mode === 'fluid')) && isValidPoint(ret?.waterPos)) {
-      return this.observePlanFact(plan, normalizePipelineExpect({ block: 'water', pos: ret.waterPos, props: { level: 0 } }));
+    if ((playbook === 'survey' || (playbook === 'place' && r.mode === 'fluid')) && isValidPoint(r.waterPos)) {
+      return this.observePlanFact(plan, normalizePipelineExpect({ block: 'water', pos: r.waterPos, props: { level: 0 } }) as PlanExpect);
     }
-    if (playbook === 'survey' && ret?.kind === 'blocks') {
-      const top = ret.candidates?.[0];
+    if (playbook === 'survey' && r.kind === 'blocks') {
+      const candidates = Array.isArray(r.candidates) ? r.candidates : [];
+      const top = asRecord(candidates[0]);
       const pos = top?.pos ?? top?.samplePos;
-      const block = top?.block ?? top?.name;
-      if (isValidPoint(pos) && block) return this.observePlanFact(plan, normalizePipelineExpect({ block, pos }));
+      const block = asString(top?.block) ?? asString(top?.name);
+      if (isValidPoint(pos) && block) return this.observePlanFact(plan, normalizePipelineExpect({ block, pos }) as PlanExpect);
     }
     return null;
   }
 
-  resolvePlanStep(plan: any, step: any): any {
+  resolvePlanStep(plan: PlanRecord, step: PlanStepRecord): {
+    mode: string;
+    playbook?: string;
+    params?: UnknownRecord;
+    version?: number;
+    code?: string;
+    expect?: PlanExpect | null;
+    [key: string]: unknown;
+  } {
     const resolve = (id: string, key: string) => {
       const fact = plan.outputs.get(id)?.fact;
-      if (fact?.key !== key || !this.observePlanFact(plan, fact.expect)) {
+      if (fact?.key !== key || !this.observePlanFact(plan, fact.expect as PlanExpect)) {
         throw new ContractError(E.BAD_ARGUMENT, `Pipeline reference "${id}.${key}" is missing or no longer valid.`, {
           details: { reason: 'stale_reference', wholeCallNotSent: true },
         });
       }
       return fact.value;
     };
-    const expect = step.expect && normalizePipelineExpect(mapPipelineRefs(step.expect, resolve));
+    const expect = step.expect ? (normalizePipelineExpect(mapPipelineRefs(step.expect, resolve)) as PlanExpect) : null;
     if (step.mode === 'playbook') {
       return {
         ...normalizeRunScriptInvocation({
@@ -267,20 +345,26 @@ export class PlanRunner {
         expect,
       };
     }
-    const inputs = mapPipelineRefs(step.inputs, resolve);
+    const inputs = asRecord(mapPipelineRefs(step.inputs, resolve)) ?? {};
     // The AST-gated body receives only lexical JSON data. No reference is executable or shared.
     const binding = Object.keys(inputs).length
       ? `const planInputs = Object.freeze(JSON.parse(${JSON.stringify(JSON.stringify(inputs))}));\n`
       : '';
-    return { mode: 'code', code: binding + step.code, expect };
+    return { mode: 'code', code: binding + (step.code ?? ''), expect };
   }
 
-  async runPlan(job: any, dispatch: any, getTactical: any, checkScope: () => void): Promise<any> {
-    const { plan, lease } = job;
+  async runPlan(
+    job: JobRecord,
+    dispatch: unknown,
+    getTactical: unknown,
+    checkScope: () => void,
+  ): Promise<ActionReceipt> {
+    const plan = job.plan!;
+    const lease = job.lease as BodyLease;
     const { budget } = plan;
     const callsBefore = budget.usedReadCalls + budget.usedWriteCalls;
     let effects: ReturnType<typeof mergeEffects> = FX.CONFIRMED;
-    let result: Record<string, any> = { state: J.OK, effects };
+    let result: ActionReceipt = { state: J.OK, effects };
     let advancing = false;
     const checkAdmission = () => {
       checkScope();
@@ -291,14 +375,22 @@ export class PlanRunner {
       while (lease.pausePromise && !job.stopping && !job.yieldRequested) await lease.pausePromise;
       if (job.stopping || job.yieldRequested) break;
       let runnableSince = advancing ? performance.now() : null;
-      let invocation: any;
+      let invocation: {
+        mode: string;
+        playbook?: string;
+        params?: UnknownRecord;
+        version?: number;
+        code?: string;
+        expect?: PlanExpect | null;
+        [key: string]: unknown;
+      } | undefined;
       let verified = false;
       let launched = false;
-      let fact: any = null;
-      let reason: any;
-      let step: any = null;
+      let fact: PlanFact | null = null;
+      let reason: string | undefined;
+      let step: PlanStepRecord | null = null;
       let index: number | null = null;
-      let checkpoint: any = null;
+      let checkpoint: PlanStepCheckpoint | null = null;
       job.checkPlanFacts = null;
       result = { state: J.OK, effects: FX.CONFIRMED };
       try {
@@ -310,8 +402,8 @@ export class PlanRunner {
         }
         if (job.stopping || job.yieldRequested) break;
         index = plan.retry ?? plan.next;
-        if (index! >= plan.steps.length) break;
-        step = plan.steps[index!];
+        if (index >= plan.steps.length) break;
+        step = plan.steps[index];
         plan.activeIndex = index;
         plan.current = step.id;
         checkpoint = step.checkpoint ??= {
@@ -324,17 +416,18 @@ export class PlanRunner {
         checkAdmission();
         invocation = this.resolvePlanStep(plan, step);
         let validatedPauses = lease.pauses;
-        if (step.refs.length) {
+        if (Array.isArray(step.refs) && step.refs.length) {
+          const boundStep = step;
           job.checkPlanFacts = () => {
             if (lease.pausePromise || validatedPauses === lease.pauses) return;
-            this.resolvePlanStep(plan, step);
+            this.resolvePlanStep(plan, boundStep);
             validatedPauses = lease.pauses;
           };
         }
         job.stepPlaybook = invocation.playbook;
-        job.stepSilent = plan.silent || step.silent || invocation.params?.silent === true;
+        job.stepSilent = Boolean(plan.silent || step.silent || invocation.params?.silent === true);
         plan.retry = null;
-        plan.next = Math.max(plan.next, index! + 1);
+        plan.next = Math.max(plan.next, index + 1);
         launched = true;
         job.stepHandle =
           invocation.mode === 'playbook'
@@ -345,13 +438,13 @@ export class PlanRunner {
                 objectiveState: checkpoint,
                 waitForResume: () => lease.pausePromise,
                 getTactical,
-                onRunnerPhases: (phases: any) => this.host.metrics.recordRunnerPhases(phases),
+                onRunnerPhases: (phases: UnknownRecord) => this.host.metrics.recordRunnerPhases(phases),
                 onVerified: () => {
                   verified = true;
                 },
               })
-            : this.host.getRunner().start(invocation.code, dispatch, {
-                includePlaybooks: /\blib\b/.test(step.code),
+            : this.host.getRunner().start!(invocation.code ?? '', dispatch, {
+                includePlaybooks: /\blib\b/.test(step.code ?? ''),
                 overrideDir: this.host.getPlaybookOverrideDir(),
                 getTactical,
                 wallMs: this.planTime(plan),
@@ -367,13 +460,13 @@ export class PlanRunner {
           silent: job.stepSilent,
         });
         result = await job.stepHandle.done;
-        if (invocation.mode === 'code') this.host.metrics.recordRunnerPhases(result.phases);
+        if (invocation.mode === 'code') this.host.metrics.recordRunnerPhases(asRecord(result.phases) ?? undefined);
         if (!job.stopping && !job.yieldRequested) {
           if (lease.pausePromise) await this.host.arbiter.waitForResume(lease);
           checkScope();
           this.planTime(plan);
         }
-        const ret = result.returned;
+        const ret = asRecord(result.returned);
         const escalated = ret?.status === 'escalate' || ret?.escalation != null || result.escalation != null;
         const inline = invocation.mode === 'code';
         const pausedInline = inline && checkpoint.reflexPaused && !job.yieldRequested;
@@ -391,49 +484,66 @@ export class PlanRunner {
           const eligible = inline || verified;
           if (eligible && invocation.expect) fact = this.observePlanFact(plan, invocation.expect);
           verified = eligible && (!invocation.expect || fact !== null);
-          if (verified && invocation.mode === 'playbook' && !invocation.expect) {
+          if (verified && invocation.mode === 'playbook' && !invocation.expect && invocation.playbook) {
             fact = this.observePlaybookAnchor(plan, invocation.playbook, ret);
           }
         } else {
           verified = false;
         }
         if (!verified) {
+          const retEsc = asRecord(ret?.escalation);
+          const errObj = asRecord(result.error);
+          const errDetails = asRecord(errObj?.details);
           reason =
-            ret?.escalation?.reason ??
-            ret?.reason ??
-            result.error?.details?.reason ??
-            result.error?.code ??
+            asString(retEsc?.reason) ??
+            asString(ret?.reason) ??
+            asString(errDetails?.reason) ??
+            asString(errObj?.code) ??
             (pausedInline ? 'paused_by_reflex' : 'objective_unverified');
         }
-      } catch (err: any) {
-        result = { state: J.ERROR, effects: result.effects, error: normalizeError(err) };
+      } catch (err: unknown) {
+        const normErr = normalizeError(err);
+        result = { state: J.ERROR, effects: result.effects, error: normErr };
         verified = false;
-        reason = err?.details?.reason ?? result.error.code;
+        const errRec = asRecord(err);
+        const errDetails = asRecord(errRec?.details);
+        reason = asString(errDetails?.reason) ?? normErr.code;
       } finally {
         job.stepHandle = null;
         plan.activeIndex = null;
-        if (launched) this.host.metrics.recordForegroundStep(invocation.mode, !verified);
+        if (launched && invocation) this.host.metrics.recordForegroundStep(invocation.mode, !verified);
       }
       if (!step || !checkpoint) break;
       checkpoint.unresolvedDispatch ||= classifyReceipt(result).isUnknown;
-      effects = mergeEffects(effects, result.effects, checkpoint.effects, checkpoint.unresolvedDispatch ? FX.UNKNOWN : FX.CONFIRMED);
+      effects = mergeEffects(
+        effects,
+        asString(result.effects),
+        asString(checkpoint.effects),
+        checkpoint.unresolvedDispatch ? FX.UNKNOWN : FX.CONFIRMED,
+      );
       if (verified) {
         if (invocation?.mode === 'playbook') {
           const fp = buildStallFingerprint({ playbook: invocation.playbook, params: invocation.params });
           this.host.memoryStore.clearStall({ worldKey: this.host.activeWorldKey(), targetKey: fp.targetKey });
         }
+        const retObj = asRecord(result.returned);
+        const progObj = asRecord(result.progress);
         const confirmed =
-          invocation.mode === 'playbook'
-            ? result.returned?.confirmedByItem ?? result.returned?.confirmed ?? result.progress?.confirmed
-            : result.progress?.confirmed;
-        plan.outputs.set(step.id, { effects: result.effects, ...(confirmed !== undefined && { confirmed }), fact });
+          invocation?.mode === 'playbook'
+            ? retObj?.confirmedByItem ?? retObj?.confirmed ?? progObj?.confirmed
+            : progObj?.confirmed;
+        plan.outputs.set(step.id, {
+          effects: asString(result.effects),
+          ...(confirmed !== undefined ? { confirmed } : {}),
+          fact,
+        });
         this.host.events.append(
           'plan_progress',
           { plan_id: plan.id, plan_rev: plan.rev, job_id: job.id, step_id: step.id },
           { noise: true, foldKey: `plan:${plan.id}` },
         );
         this.host.ownerChat.handleMilestone({
-          playbook: invocation.playbook,
+          playbook: invocation?.playbook,
           episode: `${plan.id}:${step.id}`,
           phase: 'verified',
           silent: job.stepSilent,
@@ -444,7 +554,8 @@ export class PlanRunner {
           continue;
         }
       }
-      let stall = result.returned?.stall ?? null;
+      const retObj = asRecord(result.returned);
+      let stall: UnknownRecord | null = asRecord(retObj?.stall);
       if (!verified && !job.stopping && !job.yieldRequested && !stall && invocation?.mode === 'playbook') {
         const body = this.host.getBody();
         const snap = this.host.getState() === C.READY ? (() => { try { return body?.snapshot?.(); } catch { return null; } })() : null;
@@ -488,16 +599,17 @@ export class PlanRunner {
     plan.finishing = true;
     const allVerified = Boolean(!job.planBlocker && !job.stopping && !job.yieldRequested && !job.planCancelled && result.state === J.OK);
     const finalEffects = allVerified && effects === FX.PARTIAL ? FX.CONFIRMED : effects;
+    const startedAt = asNumber(job.startedAt) ?? Date.now();
     return {
       ...result,
       effects: finalEffects,
-      elapsed_ms: Date.now() - job.startedAt,
+      elapsed_ms: Date.now() - startedAt,
       api_calls: budget.usedReadCalls + budget.usedWriteCalls - callsBefore,
       state: job.yieldRequested || job.stopping ? J.STOPPED : result.state,
     };
   }
 
-  publishPlan(plan: any): void {
+  publishPlan(plan: PlanRecord): void {
     const type = (
       {
         [P.COMPLETED]: 'plan_finished',
@@ -513,14 +625,14 @@ export class PlanRunner {
       state: plan.state,
       effects: plan.effects,
       blocker: plan.blocker,
-      ...(plan.finalSeq && { final_event_seq: plan.finalSeq }),
+      ...(plan.finalSeq ? { final_event_seq: plan.finalSeq } : {}),
     });
   }
 
-  cancelPlan(plan: any): void {
+  cancelPlan(plan: PlanRecord): void {
     if (plan.state === P.COMPLETED || plan.state === P.CANCELLED) return;
     if (plan.state === P.QUEUED) {
-      const idx = this.exec.jobQueue.findIndex((e: any) => e.job.plan === plan);
+      const idx = this.exec.jobQueue.findIndex((e) => e.job.plan === plan);
       if (idx >= 0) {
         this.host.removeQueuedAt(idx, 'stopped');
         return;
@@ -528,7 +640,7 @@ export class PlanRunner {
     }
     plan.steps = plan.steps.slice(0, plan.next);
     plan.retry = null;
-    if (this.exec.active?.plan === plan) {
+    if (this.exec.active && this.exec.active.plan === plan) {
       this.exec.active.planCancelled = true;
     } else {
       plan.state = P.CANCELLED;

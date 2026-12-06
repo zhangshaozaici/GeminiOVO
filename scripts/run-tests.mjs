@@ -22,7 +22,6 @@ const LAYERS = new Set(['unit', 'integration', 'e2e']);
 const COVERAGE_FLAGS = [
   '--experimental-test-coverage',
   '--test-coverage-include=dist/**',
-  '--test-coverage-exclude=dist/body/testing/**',
   '--test-coverage-exclude=dist/runner/playbooks/**',
   '--test-coverage-exclude=dist/runner/worker-entry.js',
 ];

@@ -1,34 +1,179 @@
 import {
   LIMITS, SCRIPT_CAPABILITIES, WRITE_CAPABILITY_IDS, validateCapabilityArgs, normalizeError,
   ERROR_CODES as E, ContractError, EFFECT_CERTAINTY as FX, JOB_STATES as J, classifyReceipt,
+  type NormalizedError, type TacticalFrame, type Vec3Like,
 } from '../contracts/index.js';
-import { ChildProcessEngine } from './engine-port.js';
+import {
+  ChildProcessEngine,
+  type EngineCallFrame,
+  type EngineHandle,
+  type EngineQuiescedFrame,
+  type EngineWorkerToHostFrame,
+  type JsEnginePort,
+} from './engine-port.js';
 import { assertNoModuleImports, loadPlaybookRuntime, validatePlaybookId, type PlaybookOverrideDetail } from './playbook-loader.js';
 
+export interface DiagnosticRowRecord {
+  id?: string;
+  status?: string;
+  reason?: string;
+  calls?: number;
+  count?: number;
+  effects?: string;
+  recovered_blocked?: Record<string, number>;
+  error?: { code?: string; message?: string };
+  errors?: Record<string, number>;
+  code?: string;
+  omitted?: number;
+  dispatch?: string;
+  unconfirmed?: unknown;
+  ticket_id?: string;
+  tickets?: unknown[];
+  hits?: number;
+  reached?: boolean;
+  obtained?: number;
+  partial?: boolean;
+  confirmed?: boolean;
+  remaining?: unknown;
+  missing?: unknown;
+  at?: unknown;
+  blocker?: unknown;
+  retryOn?: unknown;
+  hint?: unknown;
+  firstPos?: unknown;
+  lastPos?: unknown;
+  pos?: unknown;
+  action?: unknown;
+  via?: unknown;
+  [key: string]: unknown;
+}
+
+export type PlainDiagnosticLine = string & {
+  readonly id?: undefined;
+  readonly status?: undefined;
+  readonly reason?: undefined;
+  readonly calls?: undefined;
+  readonly recovered_blocked?: undefined;
+};
+
+export type DiagnosticRow = PlainDiagnosticLine | DiagnosticRowRecord;
+
+export interface MutationRecordLike {
+  hasPendingMutation(): boolean;
+  summary(): { observedPose?: Vec3Like; edits: Record<string, unknown> };
+}
+
+export interface RunnerOpContext {
+  signal: AbortSignal;
+  mutationRecord?: MutationRecordLike;
+  hasActiveWriteFence?: () => boolean;
+}
+
+export type ScriptDispatchFn = (
+  id: string,
+  args: Record<string, unknown>,
+  op: RunnerOpContext,
+) => unknown | Promise<unknown>;
+
+export interface ScriptRunnerOptions {
+  engine?: JsEnginePort;
+  wallMs?: number;
+  idleTimeoutMs?: number | null;
+  stderrMaxChars?: number;
+  returnedMaxChars?: number;
+  quiesceTimeoutMs?: number;
+  maxWorkerRssBytes?: number;
+  overrideDir?: string | null;
+  onOverrideLoaded?: ((details: PlaybookOverrideDetail[]) => void) | null;
+  onTrace?: ((event: Record<string, unknown>) => void) | null;
+}
+
+export interface ScriptRunOptions {
+  code?: string;
+  playbook?: string | null;
+  params?: Record<string, unknown>;
+  includePlaybooks?: boolean | 'auto';
+  overrideDir?: string | null;
+  wallMs?: number | null;
+  idleTimeoutMs?: number | null;
+  returnedMaxChars?: number | null;
+  maxWriteCalls?: number | null;
+  maxReadCalls?: number | null;
+  runtimeCtx?: Record<string, unknown>;
+  mutationRecord?: MutationRecordLike;
+  getTactical?: (initial?: boolean) => TacticalFrame | null | undefined;
+  onOverrideLoaded?: ((details: PlaybookOverrideDetail[]) => void) | null;
+  onTrace?: ((event: Record<string, unknown>) => void) | null;
+  dispatch?: ScriptDispatchFn;
+}
+
+interface LedgerRow {
+  record: Record<string, unknown>;
+  value: DiagnosticRow | null;
+  key: string | null | undefined;
+  line: string;
+  priority: number;
+  isClean: boolean;
+}
+
+interface PendingNotSentEntry {
+  row: Record<string, unknown>;
+  key: string;
+  reason: string;
+  blocker: Record<string, unknown>;
+}
+
+interface InFlightWrite {
+  id: string;
+  args: Record<string, unknown>;
+  op: RunnerOpContext;
+}
+
+interface TerminalState {
+  state: string;
+  error?: NormalizedError;
+}
+
 const kinds = new Map(SCRIPT_CAPABILITIES.map(c => [c.id,c.kind]));
-const position=(p: any)=>p && [p.x,p.y,p.z].every(Number.isFinite) ? {x:p.x,y:p.y,z:p.z} : undefined;
-const posOf=(a: any)=>position(a)??position(a?.pos)??position(a?.aim?.pos)??position(a?.to)??position(a?.near)??position(a?.awayFrom)??position(a?.at)??
-  position(a?.origin)??position(a?.target)??(a?.cells?.length===1 ? position(a.cells[0]) : undefined);
-const cellKeyOf=(p: any)=>`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
-function notSentTargetKey(id: any, validArgs: any) {
-  const a = validArgs && typeof validArgs === 'object' ? validArgs : {};
+const asRec = (v: unknown): Record<string, unknown> | null =>
+  v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+const position=(p: unknown): Vec3Like | undefined => {
+  const r = asRec(p);
+  return r && typeof r.x === 'number' && typeof r.y === 'number' && typeof r.z === 'number' &&
+    Number.isFinite(r.x) && Number.isFinite(r.y) && Number.isFinite(r.z)
+    ? { x: r.x, y: r.y, z: r.z }
+    : undefined;
+};
+const posOf=(a: unknown): Vec3Like | undefined => {
+  const r = asRec(a);
+  if (!r) return undefined;
+  const aim = asRec(r.aim);
+  const cells = Array.isArray(r.cells) ? r.cells : null;
+  return position(r) ?? position(r.pos) ?? position(aim?.pos) ?? position(r.to) ?? position(r.near) ?? position(r.awayFrom) ?? position(r.at) ??
+    position(r.origin) ?? position(r.target) ?? (cells?.length === 1 ? position(cells[0]) : undefined);
+};
+const cellKeyOf=(p: Vec3Like)=>`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
+function notSentTargetKey(id: string, validArgs: unknown): string | null {
+  const a = asRec(validArgs) ?? {};
+  const aim = asRec(a.aim);
+  const win = asRec(a.window);
   if (id === 'mc.move') {
     if (a.entityId != null) return JSON.stringify([id, 'entity', a.entityId, a.range, a.leash]);
     if (a.awayFrom) return JSON.stringify([id, 'awayFrom', a.awayFrom, a.distance, a.leash]);
     return JSON.stringify([id, a.near ? 'near' : 'to', a.near ?? a.to, a.range, a.leash]);
   }
   if (id === 'mc.attack' || id === 'mc.use') {
-    const entityId = a.entityId ?? a.aim?.entityId;
+    const entityId = a.entityId ?? aim?.entityId;
     if (entityId != null) return JSON.stringify([id, 'ent', entityId]);
     if (id === 'mc.attack' && a.target != null) return JSON.stringify([id, 'ent', a.target]);
   }
   if (id === 'mc.dig' || id === 'mc.use') {
-    const p = posOf(a) ?? position(a.aim?.fluidSource) ?? position(a.aim?.point);
+    const p = posOf(a) ?? position(aim?.fluidSource) ?? position(aim?.point);
     if (p) return JSON.stringify([id, 'pos', cellKeyOf(p)]);
   }
   if (id === 'mc.window') {
-    const winId = a.windowId ?? a.window?.id ?? null;
-    const winGen = a.generation ?? a.window?.generation ?? null;
+    const winId = a.windowId ?? win?.id ?? null;
+    const winGen = a.generation ?? win?.generation ?? null;
     if (winId == null || winGen == null) return null;
     return JSON.stringify([
       id,
@@ -55,79 +200,95 @@ const SUM_FIELDS=[...CONFIRMED_FIELDS,'hits'];
 const NUMERIC_TOTALS=['confirmed'];
 const STATE_FIELDS=['status','reason','retryOn','remaining','missing','at','blocker'];
 const SPATIAL_ARG_KEYS=new Set(['pos','to','near','awayFrom','origin','target','cells','aim','entityId']);
-const hasUnresolvedMutation=(op: any, receipt?: any)=>Boolean(op.mutationRecord?.hasPendingMutation() ||
-  op.hasActiveWriteFence?.() || receipt?.hasPendingMutation || receipt?.cursorUnknown ||
-  receipt?.pendingWrite || receipt?.fenced || receipt?.fencedCells?.length || (receipt?.reason==='write_fence' && classifyReceipt(receipt).isUnknown) ||
-  ((receipt?.dispatch==='sent' || receipt?.dispatch==='inDoubt') && classifyReceipt(receipt).isUnknown));
-const hasValue=(v: any)=>v!=null && (typeof v==='object'?Object.keys(v).length>0:Boolean(v));
+const hasUnresolvedMutation=(op: RunnerOpContext, receipt?: unknown): boolean => {
+  const r = asRec(receipt);
+  const fencedCells = r && Array.isArray(r.fencedCells) ? r.fencedCells : null;
+  return Boolean(
+    op.mutationRecord?.hasPendingMutation() ||
+    op.hasActiveWriteFence?.() || r?.hasPendingMutation || r?.cursorUnknown ||
+    r?.pendingWrite || r?.fenced || fencedCells?.length || (r?.reason==='write_fence' && classifyReceipt(r).isUnknown) ||
+    ((r?.dispatch==='sent' || r?.dispatch==='inDoubt') && classifyReceipt(r).isUnknown)
+  );
+};
+const hasValue=(v: unknown)=>v!=null && (typeof v==='object'?Object.keys(v).length>0:Boolean(v));
 const DIAGNOSTIC_FIELDS=['retryOn','remaining','missing','at','blocker'];
-export function classifyDiagnosticRow(row: any) {
-  if (typeof row==='string' || row.error || row.errors || row.code || row.omitted != null ||
+export function classifyDiagnosticRow(row: DiagnosticRow): 'hard' | 'soft' | 'diagnostic' | 'clean' {
+  if (typeof row==='string') return 'hard';
+  const tickets = Array.isArray(row.tickets) ? row.tickets : null;
+  if (row.error || row.errors || row.code || row.omitted != null ||
       row.effects===FX.UNKNOWN || row.dispatch==='inDoubt' || row.status==='interrupted' ||
-      row.status==='unconfirmed' || row.unconfirmed != null || row.ticket_id || row.tickets?.length) return 'hard';
+      row.status==='unconfirmed' || row.unconfirmed != null || row.ticket_id || tickets?.length) return 'hard';
   const isBenignAttackNoTarget =
     row.id === 'mc.attack' &&
     (row.status === undefined || row.status === 'ok') &&
     row.reason === 'no_target' &&
     (!row.hits || row.hits === 0);
   const isSuccessfulPickup = row.id === 'mc.move' && row.status === 'ok' &&
-    row.reached === true && row.obtained > 0 && row.reason === 'collected';
+    row.reached === true && typeof row.obtained === 'number' && row.obtained > 0 && row.reason === 'collected';
+  const statusStr = typeof row.status === 'string' ? row.status : '';
   const diagnostic=Boolean(!isBenignAttackNoTarget && !isSuccessfulPickup && hasValue(row.reason) ||
     row.effects && row.effects!==FX.CONFIRMED || row.reached===false || row.partial===true ||
-    row.confirmed===false || row.recovered_blocked || ['blocked','partial','recovered'].includes(row.status) ||
+    row.confirmed===false || row.recovered_blocked || ['blocked','partial','recovered'].includes(statusStr) ||
     DIAGNOSTIC_FIELDS.some(k=>hasValue(row[k])));
   if (!diagnostic) return 'clean';
-  return kinds.has(row.id) && (row.reason || row.status) ? 'soft' : 'diagnostic';
+  return typeof row.id === 'string' && kinds.has(row.id) && (row.reason || row.status) ? 'soft' : 'diagnostic';
 }
-export const hasLedgerDiagnostic=(row: any)=>classifyDiagnosticRow(row)!=='clean';
-export const isHardLedgerDiagnostic=(row: any)=>classifyDiagnosticRow(row)==='hard';
-export const isSoftLedgerDiagnostic=(row: any)=>classifyDiagnosticRow(row)==='soft';
-export function readDiagnosticRows(receipt: any) {
+export const hasLedgerDiagnostic=(row: DiagnosticRow)=>classifyDiagnosticRow(row)!=='clean';
+export const isHardLedgerDiagnostic=(row: DiagnosticRow)=>classifyDiagnosticRow(row)==='hard';
+export const isSoftLedgerDiagnostic=(row: DiagnosticRow)=>classifyDiagnosticRow(row)==='soft';
+export function readDiagnosticRows(receipt: { stderrRows?: DiagnosticRow[]; stderr?: unknown }): DiagnosticRow[] {
   if (receipt.stderrRows) return receipt.stderrRows;
   if (typeof receipt.stderr!=='string') return [];
-  return receipt.stderr.split('\n').map((line: any)=>line.trim()).filter(Boolean).map((line: any)=>{
+  return receipt.stderr.split('\n').map((line)=>line.trim()).filter(Boolean).map((line): DiagnosticRow => {
     try {
-      const row=JSON.parse(line);
-      if (row && typeof row==='object' && !Array.isArray(row)) return row;
+      const row: unknown = JSON.parse(line);
+      if (row && typeof row==='object' && !Array.isArray(row)) return row as DiagnosticRowRecord;
     } catch { /* Older or custom runners can emit plain stderr. */ }
-    return line;
+    return line as PlainDiagnosticLine;
   });
 }
-export const renderDiagnosticRows=(rows: any)=>rows.map((row: any)=>typeof row==='string' ? row : JSON.stringify(row)).join('\n');
-const worseEffects=(a: any,b: any)=>a===FX.UNKNOWN||b===FX.UNKNOWN?FX.UNKNOWN:a===FX.PARTIAL||b===FX.PARTIAL?FX.PARTIAL:b??a;
-function compactArgs(a: Record<string, any> = {}) {
-  const out: Record<string, any> = {};
+export const renderDiagnosticRows=(rows: readonly DiagnosticRow[])=>rows.map((row)=>typeof row==='string' ? row : JSON.stringify(row)).join('\n');
+const worseEffects=(a: unknown, b: unknown): string => {
+  if (a===FX.UNKNOWN || b===FX.UNKNOWN) return FX.UNKNOWN;
+  if (a===FX.PARTIAL || b===FX.PARTIAL) return FX.PARTIAL;
+  return typeof b === 'string' ? b : (typeof a === 'string' ? a : FX.CONFIRMED);
+};
+function compactArgs(a: Record<string, unknown> = {}): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
   for (const k of ['action','via','block','item','input','ore','material','species','target','ticket','for','count','player'])
     if (typeof a[k]==='string' || typeof a[k]==='number') out[k]=a[k];
   if (a.want) out.want=a.want;
   if (posOf(a)) out.pos=posOf(a);
   return out;
 }
-function summary(id: any,args: any,v: any) {
-  const out={id,...args};
+function summary(id: string, args: Record<string, unknown>, v: unknown): Record<string, unknown> {
+  const rec = asRec(v);
+  const diag = asRec(rec?.diagnosis);
+  const out: Record<string, unknown> = { id, ...args };
   for (const k of ['obtained','broken','crafted','reached','equipped','hits','confirmedHits','killCredit','placed',
     'unconfirmed','partial','confirmedProgress','firstBlocker','ticket_id','tickets',...NUMERIC_TOTALS,...STATE_FIELDS])
-    if (v?.[k]!==undefined) out[k]=v[k];
-  if (v?.diagnosis?.blocker!=null) out.blocker??=v.diagnosis.blocker;
-  if (v?.diagnosis?.reason!=null) out.reason??=v.diagnosis.reason;
-  out.effects=classifyReceipt(v).isUnknown ? FX.UNKNOWN : (v?.effects??FX.CONFIRMED);
+    if (rec?.[k]!==undefined) out[k]=rec[k];
+  if (diag?.blocker!=null) out.blocker??=diag.blocker;
+  if (diag?.reason!=null) out.reason??=diag.reason;
+  out.effects=classifyReceipt(rec).isUnknown ? FX.UNKNOWN : (rec?.effects??FX.CONFIRMED);
   return out;
 }
-function cleanKeyArgs(args: any) {
-  if (!args || typeof args !== 'object') return args;
-  const out: Record<string, any> = {};
-  for (const [k, v] of Object.entries(args)) {
+function cleanKeyArgs(args: unknown): unknown {
+  const rec = asRec(args);
+  if (!rec) return args;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
     if (!SPATIAL_ARG_KEYS.has(k)) out[k] = v;
   }
   return out;
 }
-function okKey(args: any,row: any) {
+function okKey(args: unknown, row: Record<string, unknown>): string {
   const isCleanOk=!row.error && row.effects===FX.CONFIRMED && !hasLedgerDiagnostic(row);
   const keyArgs=isCleanOk ? cleanKeyArgs(args) : args;
   return JSON.stringify([row.id,keyArgs,typeof row.confirmed,row.status,row.reason,row.retryOn,row.missing,
     typeof row.remaining==='object'?row.remaining:null,row.at,row.blocker,row.reached,row.partial,row.effects,row.unconfirmed]);
 }
-function failureEffects(writeStarted: any,error: any,detail: any) {
+function failureEffects(writeStarted: boolean, error: NormalizedError, detail: Record<string, unknown>): string {
   if (!writeStarted) return FX.CONFIRMED;
   if (classifyReceipt(detail).isUnknown || error.code===E.UNCONFIRMED_EFFECT) return FX.UNKNOWN;
   if (detail.effects===FX.PARTIAL) return FX.PARTIAL;
@@ -135,37 +296,38 @@ function failureEffects(writeStarted: any,error: any,detail: any) {
   // notSent fences one physical step, not the earlier steps of a compound write.
   return detail.dispatch!=='notSent' && detail.effects===FX.CONFIRMED ? FX.CONFIRMED : FX.PARTIAL;
 }
-function addConfirmedTotals(totals: any,src: any) {
+function addConfirmedTotals(totals: Record<string, number>, src: Record<string, unknown>): void {
   for (const field of CONFIRMED_FIELDS) {
     const v=src[field], key=field==='confirmedHits' ? 'hits' : field;
-    const n=Number.isFinite(v) ? v : v===true ? 1 : 0;
+    const n=typeof v === 'number' && Number.isFinite(v) ? v : v===true ? 1 : 0;
     if (n>0) totals[key]=(totals[key]??0)+n;
   }
   for (const key of NUMERIC_TOTALS) {
-    if (Number.isFinite(src[key]) && src[key]>0) totals[key]=(totals[key]??0)+src[key];
+    const v = src[key];
+    if (typeof v === 'number' && Number.isFinite(v) && v>0) totals[key]=(totals[key]??0)+v;
   }
 }
-function mergeUnconfirmed(a: any,b: any) {
+function mergeUnconfirmed(a: unknown, b: unknown): unknown {
   if (a===undefined) return b;
   if (b===undefined) return a;
   const list=[...(Array.isArray(a)?a:[a]),...(Array.isArray(b)?b:[b])];
-  const seen=new Set(), unique=[];
+  const seen=new Set<string>(), unique: unknown[]=[];
   for (const item of list) {
     const k=JSON.stringify(item);
     if (!seen.has(k)) { seen.add(k); unique.push(item); }
   }
   return unique.length===1 ? unique[0] : unique;
 }
-function mergeRecords(tail: any,next: any) {
-  const merged={ ...tail,...next,effects:worseEffects(tail.effects,next.effects) };
+function mergeRecords(tail: Record<string, unknown>, next: Record<string, unknown>): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...tail, ...next, effects: worseEffects(tail.effects, next.effects) };
   if (next.error) {
     merged.error=tail.error??next.error;
-    merged.count=(tail.count??1)+1;
+    merged.count=(typeof tail.count === 'number' ? tail.count : 1)+1;
     merged.firstPos=tail.firstPos??next.firstPos;
     merged.lastPos=next.lastPos??tail.lastPos;
     merged.hint=next.hint??tail.hint;
   } else {
-    merged.calls=(tail.calls??1)+1;
+    merged.calls=(typeof tail.calls === 'number' ? tail.calls : 1)+1;
     const tPos=tail.firstPos??tail.pos;
     const nPos=next.lastPos??next.pos;
     if (tPos!==undefined || nPos!==undefined) {
@@ -175,8 +337,8 @@ function mergeRecords(tail: any,next: any) {
     }
   }
   if (tail.recovered_blocked || next.recovered_blocked) {
-    const combined=Object.create(null);
-    for (const src of [tail.recovered_blocked, next.recovered_blocked]) {
+    const combined: Record<string, number> = Object.create(null);
+    for (const src of [asRec(tail.recovered_blocked), asRec(next.recovered_blocked)]) {
       if (!src) continue;
       for (const [k, v] of Object.entries(src)) {
         if (typeof v === 'number' && Number.isFinite(v)) combined[k] = (combined[k] ?? 0) + v;
@@ -191,7 +353,8 @@ function mergeRecords(tail: any,next: any) {
     if (numA!==null || numB!==null) merged[k]=(numA??0)+(numB??0);
   }
   for (const k of NUMERIC_TOTALS) {
-    if (typeof tail[k]==='number' && typeof next[k]==='number') merged[k]=tail[k]+next[k];
+    const a = tail[k], b = next[k];
+    if (typeof a==='number' && typeof b==='number') merged[k]=a+b;
   }
   if (typeof tail.confirmed==='boolean' && typeof next.confirmed==='boolean') merged.confirmed=tail.confirmed && next.confirmed;
   for (const k of STATE_FIELDS) if (next[k]==null && tail[k]!=null) merged[k]=tail[k];
@@ -199,19 +362,20 @@ function mergeRecords(tail: any,next: any) {
   if (unconfirmed!==undefined) merged.unconfirmed=unconfirmed;
   return merged;
 }
-const clip=(s: any,n: any)=>typeof s==='string' && s.length>n ? s.slice(0,Math.max(0,n-3))+'...' : s;
-function fitRecord(record: any,cap: any) {
+const clip=(s: unknown, n: number): unknown => typeof s==='string' && s.length>n ? s.slice(0,Math.max(0,n-3))+'...' : s;
+function fitRecord(record: DiagnosticRow, cap: number): { value: DiagnosticRow | null; line: string; truncatedChars: number } {
   const full=typeof record==='string' ? record : JSON.stringify(record);
-  const fitted=(value: any,line: any)=>({value,line,truncatedChars:full.length-line.length});
+  const fitted=(value: DiagnosticRow | null, line: string)=>({value,line,truncatedChars:full.length-line.length});
   if (cap<2) return fitted(null,'');
   if (full.length<=cap) return fitted(record,full);
   if (typeof record==='string') {
-    const line=clip(record,cap);
+    const line=String(clip(record,cap));
     return fitted(line,line);
   }
-  const trim=(obj: any)=>JSON.stringify(obj);
-  const candidate={ ...record };
-  if (candidate.error) candidate.error={ code:candidate.error.code, message:clip(candidate.error.message,80) };
+  const trim=(obj: Record<string, unknown>)=>JSON.stringify(obj);
+  const candidate: Record<string, unknown> = { ...record };
+  const errRec = asRec(candidate.error);
+  if (errRec) candidate.error={ code:errRec.code, message:clip(errRec.message,80) };
   if (candidate.hint) candidate.hint=clip(candidate.hint,80);
   if (candidate.reason) candidate.reason=clip(candidate.reason,80);
   if (Array.isArray(candidate.unconfirmed) && candidate.unconfirmed.length>4) {
@@ -225,11 +389,13 @@ function fitRecord(record: any,cap: any) {
   let line=trim(candidate);
   if (line.length<=cap) return fitted(candidate,line);
   delete candidate.hint; delete candidate.firstPos; delete candidate.lastPos;
-  if (candidate.error) candidate.error={ code:candidate.error.code, message:clip(candidate.error.message,28) };
+  const errRec2 = asRec(candidate.error);
+  if (errRec2) candidate.error={ code:errRec2.code, message:clip(errRec2.message,28) };
   line=trim(candidate);
   if (line.length<=cap) return fitted(candidate,line);
-  const minimal: Record<string, any>={};
-  if (candidate.error) candidate.error={code:candidate.error.code};
+  const minimal: Record<string, unknown>={};
+  const errRec3 = asRec(candidate.error);
+  if (errRec3) candidate.error={code:errRec3.code};
   for (const k of ['error','code','effects','status','id','ticket_id','tickets','unconfirmed','at','retryOn','remaining','missing','blocker','firstBlocker',
     'reason',...NUMERIC_TOTALS,'count','calls','pos','omitted','errors','confirmedProgress','recovered_blocked']) {
     if (candidate[k]==null) continue;
@@ -237,7 +403,7 @@ function fitRecord(record: any,cap: any) {
     if (trim(minimal).length>cap) {
       // Keep an actual cell/item when a long list or deficit map cannot fit.
       if (Array.isArray(candidate[k]) && candidate[k].length) minimal[k]=candidate[k].slice(0,1);
-      else if (k==='missing' && typeof candidate[k]==='object') minimal[k]=Object.fromEntries(Object.entries(candidate[k]).slice(0,1));
+      else if (k==='missing' && typeof candidate[k]==='object') minimal[k]=Object.fromEntries(Object.entries(candidate[k] as Record<string, unknown>).slice(0,1));
       if (trim(minimal).length>cap) delete minimal[k];
     }
   }
@@ -246,12 +412,12 @@ function fitRecord(record: any,cap: any) {
 }
 export class DiagnosticLedger {
   limit: number;
-  rows: any[];
+  rows: LedgerRow[];
   size: number;
   omitted: number;
   chars: number;
   evictedProgress: Record<string, number>;
-  evictedUnconfirmed: any[];
+  evictedUnconfirmed: unknown[];
   evictedErrors: Record<string, number>;
   evictedEffects: string;
 
@@ -260,7 +426,7 @@ export class DiagnosticLedger {
     this.evictedProgress=Object.create(null); this.evictedUnconfirmed=[];
     this.evictedErrors=Object.create(null); this.evictedEffects=FX.CONFIRMED;
   }
-  _recordEvicted(record: Record<string, any>) {
+  _recordEvicted(record: Record<string, unknown>) {
     addConfirmedTotals(this.evictedProgress,record);
     if (record.unconfirmed!=null) {
       const items=Array.isArray(record.unconfirmed)?record.unconfirmed:[record.unconfirmed];
@@ -268,19 +434,20 @@ export class DiagnosticLedger {
         if (this.evictedUnconfirmed.length<6) this.evictedUnconfirmed.push(u);
       }
     }
-    if (record.error?.code) this.evictedErrors[record.error.code]=(this.evictedErrors[record.error.code]??0)+1;
+    const errRec = asRec(record.error);
+    if (typeof errRec?.code === 'string') this.evictedErrors[errRec.code]=(this.evictedErrors[errRec.code]??0)+1;
     this.evictedEffects=worseEffects(this.evictedEffects,record.effects);
   }
   _prefix() {
     if (!this.omitted) return null;
-    const obj: Record<string, any> = { omitted:this.omitted };
+    const obj: Record<string, unknown> = { omitted:this.omitted };
     if (Object.keys(this.evictedProgress).length) obj.confirmedProgress={ ...this.evictedProgress };
     if (this.evictedUnconfirmed.length) obj.unconfirmed=[...this.evictedUnconfirmed];
     if (Object.keys(this.evictedErrors).length) obj.errors={ ...this.evictedErrors };
     if (this.evictedEffects!==FX.CONFIRMED) obj.effects=this.evictedEffects;
     return fitRecord(obj,this.limit);
   }
-  add(record: any, key?: string | null, { isClean = false, classification = classifyDiagnosticRow(record) }: Record<string, any> = {}) {
+  add(record: Record<string, unknown>, key?: string | null, { isClean = false, classification = classifyDiagnosticRow(record) }: { isClean?: boolean; classification?: 'hard' | 'soft' | 'diagnostic' | 'clean' } = {}) {
     const soft=classification==='soft' && (record.status==='recovered' ||
       (record.status==='blocked' || record.reached===false) && !record.confirmed && !record.placed && !record.obtained && !record.broken);
     if (soft) {
@@ -293,7 +460,9 @@ export class DiagnosticLedger {
         // Preserve the first row (including its position and blocker) as evidence.
         const first=prev.record;
         const { recovered_blocked }=mergeRecords(first,record);
-        record={...first,calls:(first.calls ?? 1)+(record.calls ?? 1),...(recovered_blocked && {recovered_blocked})};
+        const prevCalls = typeof first.calls === 'number' ? first.calls : 1;
+        const nextCalls = typeof record.calls === 'number' ? record.calls : 1;
+        record={...first,calls:prevCalls+nextCalls,...(recovered_blocked ? {recovered_blocked} : {})};
       }
     } else if (isClean && key) {
       for (let i=this.rows.length-1;i>=0;i--) {
@@ -317,7 +486,7 @@ export class DiagnosticLedger {
     const { value, line, truncatedChars }=fitRecord(record,cap);
     this.chars+=truncatedChars;
     const priority=classification==='hard' ? 2 : classification==='clean' ? 0 : 1;
-    const row={ record,value,key,line,priority,isClean };
+    const row: LedgerRow = { record,value,key,line,priority,isClean };
     this.rows.push(row); this.size+=line.length+1;
     while (this.rows.length) {
       const prefix=this._prefix()?.line;
@@ -358,11 +527,11 @@ export class DiagnosticLedger {
     if (prefix && prefix.length+1+body.length<=this.limit) return prefix+'\n'+body;
     return body.slice(0,this.limit);
   }
-  records() {
+  records(): DiagnosticRow[] {
     const prefix=this._prefix();
     const rows=this.rows.map(({value})=>value);
     if (prefix?.line && prefix.line.length+this.size<=this.limit) rows.unshift(prefix.value);
-    return rows.filter(Boolean);
+    return rows.filter((v): v is DiagnosticRow => Boolean(v));
   }
 }
 
@@ -372,7 +541,7 @@ const DEFAULT_MAX_WORKER_RSS_BYTES = 192 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT_MS = 25_000;
 
 export class ScriptRunner {
-  engine: any;
+  engine: JsEnginePort;
   wallMs: number;
   idleTimeoutMs: number | null;
   stderrMaxChars: number;
@@ -382,7 +551,7 @@ export class ScriptRunner {
   overrideDir: string | null | undefined;
   onOverrideLoaded: ((details: PlaybookOverrideDetail[]) => void) | null;
   onTrace: ((event: Record<string, unknown>) => void) | null;
-  pendingHandoff: Promise<any> | null = null;
+  pendingHandoff: Promise<void> | null = null;
 
   constructor({
     engine=new ChildProcessEngine(),
@@ -395,7 +564,7 @@ export class ScriptRunner {
     overrideDir,
     onOverrideLoaded=null,
     onTrace=null,
-  }: Record<string, any>={}) {
+  }: ScriptRunnerOptions={}) {
     this.engine=engine; this.wallMs=Math.min(wallMs,LIMITS.RUN_SCRIPT_WALL_MS);
     this.idleTimeoutMs=(idleTimeoutMs===null || idleTimeoutMs===0)
       ? null
@@ -415,19 +584,19 @@ export class ScriptRunner {
   close() { return this.engine?.close?.(); }
   // Only a runnable local successor needs to wait for the spare; the receipt is already ready.
   waitForHandoff() { return this.pendingHandoff; }
-  run(sourceOrOpts: any, dispatchOrOpts: any, extraOpts = {}) {
-    const dispatch = typeof dispatchOrOpts === 'function' ? dispatchOrOpts : (dispatchOrOpts?.dispatch ?? (() => ({})));
+  run(sourceOrOpts: string | ScriptRunOptions, dispatchOrOpts?: ScriptDispatchFn | ScriptRunOptions, extraOpts: ScriptRunOptions = {}) {
+    const dispatch: ScriptDispatchFn = typeof dispatchOrOpts === 'function' ? dispatchOrOpts : (dispatchOrOpts?.dispatch ?? (() => ({})));
     const opts = typeof dispatchOrOpts === 'function' ? extraOpts : (dispatchOrOpts ?? {});
     return this.start(sourceOrOpts, dispatch, opts).done;
   }
-  start(sourceOrOpts: any, dispatchOrOpts: any, extraOpts = {}) {
-    const dispatch = typeof dispatchOrOpts === 'function' ? dispatchOrOpts : (dispatchOrOpts?.dispatch ?? (() => ({})));
-    const opts = typeof dispatchOrOpts === 'function'
+  start(sourceOrOpts: string | ScriptRunOptions, dispatchOrOpts?: ScriptDispatchFn | ScriptRunOptions, extraOpts: ScriptRunOptions = {}) {
+    const dispatch: ScriptDispatchFn = typeof dispatchOrOpts === 'function' ? dispatchOrOpts : (dispatchOrOpts?.dispatch ?? (() => ({})));
+    const opts: ScriptRunOptions = typeof dispatchOrOpts === 'function'
       ? extraOpts
       : { ...(dispatchOrOpts && typeof dispatchOrOpts === 'object' ? dispatchOrOpts : {}), ...extraOpts };
-    const inv = (sourceOrOpts && typeof sourceOrOpts === 'object' && !Array.isArray(sourceOrOpts))
-      ? { ...opts, ...sourceOrOpts }
-      : { ...opts, code: sourceOrOpts };
+    const inv: ScriptRunOptions = typeof sourceOrOpts === 'string'
+      ? { ...opts, code: sourceOrOpts }
+      : { ...opts, ...(sourceOrOpts && typeof sourceOrOpts === 'object' && !Array.isArray(sourceOrOpts) ? sourceOrOpts : {}) };
 
     if (inv.wallMs !== undefined && inv.wallMs !== null) {
       if (typeof inv.wallMs !== 'number' || !Number.isFinite(inv.wallMs) || inv.wallMs < 0) {
@@ -451,15 +620,15 @@ export class ScriptRunner {
       ? Math.min(this.returnedMaxChars, inv.returnedMaxChars)
       : this.returnedMaxChars;
 
-    let code;
-    let preloadCode = null;
+    let code: string;
+    let preloadCode: string | null = null;
     let preloadHash: string | null = null;
     let preloadTrusted = false;
     let overridesApplied: string[] = [];
     let overrideDetails: PlaybookOverrideDetail[] = [];
     let splitBudgets = false;
-    let maxWriteCalls = null;
-    let maxReadCalls = null;
+    let maxWriteCalls: number | null = null;
+    let maxReadCalls: number | null = null;
 
     if (inv.playbook !== undefined && inv.playbook !== null) {
       const playbookId = validatePlaybookId(inv.playbook);
@@ -513,24 +682,25 @@ export class ScriptRunner {
     }
 
     const ledger=new DiagnosticLedger(this.stderrMaxChars), start=performance.now();
-    const phases: Record<string, any> = { action_gaps_ms: [] };
+    const actionGapsMs: number[] = [];
+    const phases: Record<string, unknown> = { action_gaps_ms: actionGapsMs };
     const controller=new AbortController();
     let api_calls=0, write_calls=0, read_calls=0, say_calls=0;
-    let stdout='', returned: any=null, outOmitted=0, outLines=0, retOmitted=0;
-    let effects: string = FX.CONFIRMED, inFlightWrite: any=null, terminal: any=null, draining=false, queue=Promise.resolve(), lastFinish: number | undefined;
+    let stdout='', returned: unknown = null, outOmitted=0, outLines=0, retOmitted=0;
+    let effects: string = FX.CONFIRMED, inFlightWrite: InFlightWrite | null = null, terminal: TerminalState | null = null, draining=false, queue: Promise<void> = Promise.resolve(), lastFinish: number | undefined;
     let nonConfirmedWrites=0, writeFenced=false;
-    const confirmedTotals=Object.create(null);
-    const recoveredBlocked=Object.create(null);
-    const diagnosticReasons=Object.create(null);
-    const pendingNotSent=new Map();
-    let lastRemaining: any=undefined, firstBlocker: any=null;
-    const recordDiagReason=(id: any, reason: any)=>{
-      if (!id || !reason) return;
+    const confirmedTotals: Record<string, number> = Object.create(null);
+    const recoveredBlocked: Record<string, number> = Object.create(null);
+    const diagnosticReasons: Record<string, number> = Object.create(null);
+    const pendingNotSent = new Map<string, PendingNotSentEntry[]>();
+    let lastRemaining: unknown = undefined, firstBlocker: Record<string, unknown> | null = null;
+    const recordDiagReason=(id: string, reason: unknown)=>{
+      if (!id || typeof reason !== 'string' || !reason) return;
       const rk=`${id}:${reason}`;
       diagnosticReasons[rk]=(diagnosticReasons[rk]??0)+1;
     };
-    const unconfirmedSeen=new Set(), unconfirmedCoords: any[]=[];
-    const recordUnconfirmed=(item: any)=>{
+    const unconfirmedSeen=new Set<string>(), unconfirmedCoords: unknown[]=[];
+    const recordUnconfirmed=(item: unknown)=>{
       if (item===undefined || item===null) return;
       const items=Array.isArray(item)?item:[item];
       for (const entry of items) {
@@ -541,10 +711,10 @@ export class ScriptRunner {
         }
       }
     };
-    const recordConfirmedFields=(src: any)=>{
+    const recordConfirmedFields=(src: Record<string, unknown>)=>{
       addConfirmedTotals(confirmedTotals,src);
     };
-    const recordRemaining=(rem: any)=>{
+    const recordRemaining=(rem: unknown)=>{
       if (rem===undefined || rem===null) return;
       if (Array.isArray(rem)) {
         lastRemaining=rem.length>6?{ count:rem.length, sample:rem.slice(0,3) }:[...rem];
@@ -552,12 +722,12 @@ export class ScriptRunner {
         lastRemaining=rem;
       }
     };
-    const recordBlocker=(entry: any)=>{
+    const recordBlocker=(entry: Record<string, unknown> | null)=>{
       if (firstBlocker || !entry) return;
       firstBlocker=entry;
     };
-    const flushPendingNotSent=(targetKey: any=null)=>{
-      const flushList=(entries: any)=>{
+    const flushPendingNotSent=(targetKey: string | null = null)=>{
+      const flushList=(entries: PendingNotSentEntry[])=>{
         for (const item of entries) {
           nonConfirmedWrites++;
           recordBlocker(item.blocker);
@@ -574,11 +744,11 @@ export class ScriptRunner {
       for (const list of pendingNotSent.values()) flushList(list);
       pendingNotSent.clear();
     };
-    const tasks=new Set(), failures=new Map();
-    const quiesced=Promise.withResolvers<any>(), receiptReady=Promise.withResolvers<void>();
-    let quiesceFrame: any=null, hostPendingAtDone=0, finalizing=false, canceledDuringFinalize=false;
-    let softYielded=false, softYieldPromise: any=null;
-    let child: any, wallTimer: any, idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const tasks=new Set<Promise<void>>(), failures=new Map<number, NormalizedError>();
+    const quiesced=Promise.withResolvers<EngineQuiescedFrame>(), receiptReady=Promise.withResolvers<void>();
+    let quiesceFrame: EngineQuiescedFrame | null = null, hostPendingAtDone=0, finalizing=false, canceledDuringFinalize=false;
+    let softYielded=false, softYieldPromise: Promise<Record<string, unknown>> | null = null;
+    let child: EngineHandle, wallTimer: ReturnType<typeof setTimeout> | undefined, idleTimer: ReturnType<typeof setTimeout> | undefined;
     let inFlightRpcs = 0;
     const emitTrace = (event: Record<string, unknown>) => {
       const primary = typeof inv.onTrace === 'function' ? inv.onTrace : this.onTrace;
@@ -615,10 +785,10 @@ export class ScriptRunner {
         end(J.ERROR, new ContractError(E.TIMEOUT, `Runner IPC inactivity timeout (${effectiveIdleTimeoutMs}ms) reached.`));
       }, effectiveIdleTimeoutMs);
     };
-    const finish=(state: any,error: any,logged=false)=>{
+    const finish=(state: string, error: unknown, logged=false)=>{
       if (terminal) return;
       flushPendingNotSent();
-      terminal={state,...(error && {error:normalizeError(error)})};
+      terminal={state,...(error ? {error:normalizeError(error)} : {})};
       if (error && !logged) ledger.add({error:terminal.error});
       if (inFlightWrite) {
         const { id,args,op }=inFlightWrite;
@@ -633,12 +803,12 @@ export class ScriptRunner {
           recordUnconfirmed(args.pos??args);
         }
         recordBlocker({id,status:'interrupted',code:terminal.error?.code??E.INTERRUPTED,
-          ...(args.pos && {at:args.pos})});
+          ...(args.pos ? {at:args.pos} : {})});
         inFlightWrite=null;
       }
       controller.abort(error);
     };
-    const isQuiescentWorker=(frame: any)=>Boolean(
+    const isQuiescentWorker=(frame: EngineQuiescedFrame | null): boolean => Boolean(
       frame &&
       frame.ok===true &&
       frame.tainted!==true &&
@@ -646,20 +816,23 @@ export class ScriptRunner {
       Number.isFinite(frame.rssBytes) &&
       frame.rssBytes<=this.maxWorkerRssBytes
     );
-    const waitForQuiesce=async()=>{
+    const waitForQuiesce=async(): Promise<EngineQuiescedFrame | null> =>{
       if (quiesceFrame) return quiesceFrame;
-      let timer;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         return await Promise.race([
           quiesced.promise,
           child.exited.then(()=>null),
-          new Promise(resolve=>{ timer=setTimeout(()=>resolve(null),this.quiesceTimeoutMs); }),
+          new Promise<null>(resolve=>{ timer=setTimeout(()=>resolve(null),this.quiesceTimeoutMs); }),
         ]);
       } finally {
         clearTimeout(timer);
       }
     };
-    const end=(state: string, error?: any, logged?: boolean)=>{
+    const end=(state: string, error?: unknown, logged?: boolean)=>{
+      const errCode = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+        ? (error as { code: string }).code
+        : undefined;
       if (finalizing) {
         if (state!==J.OK || error) {
           canceledDuringFinalize=true;
@@ -668,7 +841,7 @@ export class ScriptRunner {
             event: 'runner.kill',
             level: 'warn',
             ok: false,
-            reason: error?.code ?? state,
+            reason: errCode ?? state,
             detail: { pid: child?.pid ?? null, state, canceledDuringFinalize: true },
           });
           child.kill('__runner_traced__');
@@ -686,7 +859,7 @@ export class ScriptRunner {
           event: 'runner.kill',
           level: 'warn',
           ok: false,
-          reason: error?.code ?? state,
+          reason: errCode ?? state,
           detail: { pid: child?.pid ?? null, state, hostPendingAtDone },
         });
         child.kill('__runner_traced__');
@@ -698,10 +871,10 @@ export class ScriptRunner {
         finalizing=false;
         if (canceledDuringFinalize) return;
         if (isQuiescentWorker(frame)) {
-          child.release();
+          child.release?.();
         } else {
           const rssExceeded = Boolean(frame && Number.isFinite(frame.rssBytes) && frame.rssBytes > this.maxWorkerRssBytes);
-          if (rssExceeded) {
+          if (rssExceeded && frame) {
             emitTrace({
               cat: 'runner',
               event: 'runner.rss_evict',
@@ -735,24 +908,24 @@ export class ScriptRunner {
       this.pendingHandoff=handoff;
       receiptReady.resolve();
     };
-    function account(certainty: any) {
-      if (certainty===FX.UNKNOWN || (effects===FX.CONFIRMED && certainty===FX.PARTIAL)) effects=certainty;
+    function account(certainty: unknown) {
+      if (certainty===FX.UNKNOWN || (effects===FX.CONFIRMED && certainty===FX.PARTIAL)) effects=certainty as string;
     }
     const initialTactical = inv.getTactical?.(true) ?? null;
-    let lastSentTactical: any = initialTactical;
-    const sameTacticalSig = (a: any, b: any) => {
+    let lastSentTactical: TacticalFrame | null = initialTactical;
+    const sameTacticalSig = (a: TacticalFrame | null, b: TacticalFrame | null) => {
       if (a === b) return true;
       if (!a || !b) return false;
       return a.epoch === b.epoch && a.dimension === b.dimension && a.rev === b.rev;
     };
-    const perform=async ({n,id,args,argsJson,oversize}: any)=>{
+    const perform=async ({n,id,args,argsJson,oversize}: EngineCallFrame)=>{
       if (terminal || draining) return;
       const write=kinds.get(id)==='write';
-      const op={signal:controller.signal,...(inv.mutationRecord && { mutationRecord:inv.mutationRecord })};
+      const op: RunnerOpContext = {signal:controller.signal,...(inv.mutationRecord && { mutationRecord:inv.mutationRecord })};
       let started=false;
-      let targetKey=null;
+      let targetKey: string | null = null;
       let resolvedArgs: unknown = args;
-      const reply=(fields: any)=>{
+      const reply=(fields: { value?: unknown; error?: unknown })=>{
         if (draining || terminal) return;
         const nextTac = inv.getTactical?.();
         const tacNorm = nextTac ?? null;
@@ -786,19 +959,23 @@ export class ScriptRunner {
         }
         if (write) { targetKey=notSentTargetKey(id,valid); inFlightWrite={id,args:compactArgs(valid),op}; started=true; }
         const now=performance.now();
-        if (lastFinish!==undefined) phases.action_gaps_ms.push(now-lastFinish);
-        let value=await dispatch(id,valid,op);
+        if (lastFinish!==undefined) actionGapsMs.push(now-lastFinish);
+        let value: unknown = await dispatch(id,valid,op);
         if (terminal) return;
-        if (started && hasUnresolvedMutation(op,value)) {
+        let valueRec = asRec(value);
+        if (started && hasUnresolvedMutation(op,valueRec)) {
           writeFenced=true;
-          if (value?.effects!==FX.UNKNOWN) value={...value,effects:FX.UNKNOWN};
+          if (valueRec?.effects!==FX.UNKNOWN) {
+            valueRec = { ...(valueRec ?? {}), effects: FX.UNKNOWN };
+            value = valueRec;
+          }
         }
-        if (softYielded && value?.dispatch==='notSent' && value?.reason==='yielded_to_owner') {
+        if (softYielded && valueRec?.dispatch==='notSent' && valueRec?.reason==='yielded_to_owner') {
           return;
         }
-        if (id==='mc.say' && value?.sent!==false && value?.status!=='blocked') say_calls++;
+        if (id==='mc.say' && valueRec?.sent!==false && valueRec?.status!=='blocked') say_calls++;
         if (write) {
-          const row=summary(id,inFlightWrite.args,value);
+          const row=summary(id,inFlightWrite!.args,valueRec);
           account(row.effects);
           recordConfirmedFields(row);
           if (row.remaining!==undefined) recordRemaining(row.remaining);
@@ -806,16 +983,16 @@ export class ScriptRunner {
           const isRecoverableMoveDiag=id==='mc.move' && !row.error && row.effects!==FX.UNKNOWN &&
             row.unconfirmed===undefined && (row.status==='blocked' || row.effects===FX.PARTIAL || row.reached===false);
           const isWholeNotSentBlock=row.status==='blocked' && row.effects===FX.CONFIRMED &&
-            (value?.dispatch==='notSent' || value?.wholeCallNotSent===true) &&
+            (valueRec?.dispatch==='notSent' || valueRec?.wholeCallNotSent===true) &&
             row.unconfirmed===undefined && row.partial!==true;
           if (!isHardLedgerDiagnostic(row) && (isRecoverableMoveDiag || isWholeNotSentBlock) && targetKey !== null) {
-            const reason=row.reason ?? (row.effects===FX.PARTIAL ? 'partial_move' : 'blocked');
+            const reason=typeof row.reason === 'string' ? row.reason : (row.effects===FX.PARTIAL ? 'partial_move' : 'blocked');
             recordDiagReason(id,reason);
-            const blocker={
+            const blocker: Record<string, unknown> = {
               id,
               status:row.status,
-              ...(row.reason && {reason:row.reason}),
-              ...(row.retryOn && {retryOn:row.retryOn}),
+              ...(row.reason ? {reason:row.reason} : {}),
+              ...(row.retryOn ? {retryOn:row.retryOn} : {}),
               ...(row.at!==undefined && {at:row.at}),
               ...(row.blocker!==undefined && {blocker:row.blocker}),
             };
@@ -826,9 +1003,9 @@ export class ScriptRunner {
             const resolved=id!=='mc.move' || row.reached===true;
             const buffered=targetKey !== null && resolved ? pendingNotSent.get(targetKey) : null;
             if (buffered?.length) {
-              pendingNotSent.delete(targetKey);
-              const reasonCounts=Object.create(null);
-              let previousEffects=FX.CONFIRMED;
+              pendingNotSent.delete(targetKey!);
+              const reasonCounts: Record<string, number> = Object.create(null);
+              let previousEffects: string = FX.CONFIRMED;
               for (const entry of buffered) {
                 const r=entry.reason;
                 reasonCounts[r]=(reasonCounts[r]??0)+1;
@@ -851,24 +1028,26 @@ export class ScriptRunner {
                 row.reached===false || row.confirmed===false || (row.effects && row.effects!==FX.CONFIRMED)) {
               recordBlocker({
                 id,
-                ...(row.status && {status:row.status}),
-                ...(row.reason && {reason:row.reason}),
-                ...(row.retryOn && {retryOn:row.retryOn}),
+                ...(row.status ? {status:row.status} : {}),
+                ...(row.reason ? {reason:row.reason} : {}),
+                ...(row.retryOn ? {retryOn:row.retryOn} : {}),
                 ...(row.at!==undefined && {at:row.at}),
                 ...(row.blocker!==undefined && {blocker:row.blocker}),
               });
             }
             ledger.add(row,okKey(valid,row));
           }
-        } else if (['blocked','partial','unconfirmed','interrupted'].includes(value?.status) || value?.effects===FX.UNKNOWN) {
-          const row=summary(id,compactArgs(valid),value);
+        } else if ((typeof valueRec?.status === 'string' && ['blocked','partial','unconfirmed','interrupted'].includes(valueRec.status)) || valueRec?.effects===FX.UNKNOWN) {
+          const row=summary(id,compactArgs(valid),valueRec);
           recordDiagReason(id,row.reason ?? row.status);
           ledger.add(row);
         }
         reply({ value });
-      } catch (err: any) {
+      } catch (err: unknown) {
         if (terminal) return;
-        const error=normalizeError(err), detail=err?.details??error.details??{};
+        const error=normalizeError(err);
+        const rawDetails = err && typeof err === 'object' && 'details' in err ? (err as { details?: unknown }).details : undefined;
+        const detail = asRec(rawDetails) ?? asRec(error.details) ?? {};
         if (
           softYielded &&
           detail.reason==='yielded_to_owner' &&
@@ -901,9 +1080,9 @@ export class ScriptRunner {
           recordBlocker({
             id,
             code:error.code,
-            ...(row.status && {status:row.status}),
-            ...(row.reason && {reason:row.reason}),
-            ...(row.retryOn && {retryOn:row.retryOn}),
+            ...(row.status ? {status:row.status} : {}),
+            ...(row.reason ? {reason:row.reason} : {}),
+            ...(row.retryOn ? {retryOn:row.retryOn} : {}),
             ...(at!==undefined && {at}),
             ...(row.blocker!==undefined && {blocker:row.blocker}),
           });
@@ -912,7 +1091,7 @@ export class ScriptRunner {
         reply({ error });
       } finally { lastFinish=performance.now(); if (started) inFlightWrite=null; }
     };
-    const receive=(frame: any)=>{
+    const receive=(frame: EngineWorkerToHostFrame)=>{
       if (frame?.type==='quiesced') {
         quiesceFrame=frame;
         quiesced.resolve(frame);
@@ -931,12 +1110,12 @@ export class ScriptRunner {
         const capKind=kinds.get(frame.id);
         if (splitBudgets) {
           if (capKind==='write') {
-            if (Number.isSafeInteger(maxWriteCalls) && write_calls>=maxWriteCalls) {
+            if (typeof maxWriteCalls === 'number' && Number.isSafeInteger(maxWriteCalls) && write_calls>=maxWriteCalls) {
               end(J.ERROR,new ContractError(E.LIMIT_EXCEEDED,`${maxWriteCalls}-write-call playbook budget exhausted.`)); return;
             }
             write_calls++;
           } else {
-            if (Number.isSafeInteger(maxReadCalls) && read_calls>=maxReadCalls) {
+            if (typeof maxReadCalls === 'number' && Number.isSafeInteger(maxReadCalls) && read_calls>=maxReadCalls) {
               end(J.ERROR,new ContractError(E.LIMIT_EXCEEDED,`${maxReadCalls}-read-call playbook budget exhausted.`)); return;
             }
             read_calls++;
@@ -967,11 +1146,11 @@ export class ScriptRunner {
         hostPendingAtDone=tasks.size;
         outOmitted=Math.max(0,(frame.logChars??stdout.length)-stdout.length); outLines=frame.omittedLines??0;
         retOmitted=Math.max(0,frame.length-frame.text.length);
-        let error: any;
+        let error: unknown;
         try {
           if (!frame.ok) {
             const stack = typeof frame.stack === 'string' && frame.stack.length > 0 ? frame.stack : undefined;
-            const known = failures.get(frame.failedCall);
+            const known = frame.failedCall !== undefined ? failures.get(frame.failedCall) : undefined;
             if (known) {
               if (stack && known instanceof ContractError) {
                 known.details = { ...(known.details && typeof known.details === 'object' ? known.details : {}), stack };
@@ -982,7 +1161,7 @@ export class ScriptRunner {
           }
           returned=frame.abbreviated&&!frame.isJson ? frame.text : JSON.parse(frame.text);
         } catch (err) { error=err; }
-        Promise.allSettled([...tasks]).then(()=>end(error?J.ERROR:J.OK,error,failures.has(frame.failedCall)));
+        Promise.allSettled([...tasks]).then(()=>end(error?J.ERROR:J.OK,error,frame.failedCall !== undefined && failures.has(frame.failedCall)));
       }
     };
     const runnerTrace = typeof inv.onTrace === 'function' ? inv.onTrace : this.onTrace;
@@ -1010,10 +1189,11 @@ export class ScriptRunner {
         wallTimer=setTimeout(()=>end(J.ERROR,new ContractError(E.TIMEOUT,'Runner wall-clock limit reached.')),effectiveWallMs);
       }
     }
-    const done=Promise.race([receiptReady.promise,child.exited]).then(exit=>{
+    const done: Promise<Record<string, unknown>> = Promise.race([receiptReady.promise,child.exited]).then(exit=>{
       clearTimeout(wallTimer);
       clearIdleTimer();
-      if (!terminal) finish(J.ERROR,new ContractError(E.INTERRUPTED,exit.error??'Runner exited unexpectedly.'));
+      if (!terminal) finish(J.ERROR,new ContractError(E.INTERRUPTED,(exit && typeof exit === 'object' && exit.error) ? exit.error : 'Runner exited unexpectedly.'));
+      const finalTerminal = terminal!;
       phases.fork_to_ready_ms=child.forkToReadyMs;
       phases.worker_reused=child.workerReused;
       phases.prewarm_outcome=child.prewarmOutcome;
@@ -1024,10 +1204,10 @@ export class ScriptRunner {
       const truncated={stdout_chars:outOmitted,stdout_lines:outLines,stderr_chars:ledger.chars,stderr_records:ledger.omitted,returned_chars:retOmitted};
       const hasTruncation=outOmitted>0 || outLines>0 || ledger.chars>0 || ledger.omitted>0 || retOmitted>0;
       const recoverablePartialOnly=effects===FX.PARTIAL && Object.keys(recoveredBlocked).length>0;
-      if (terminal.state===J.OK && recoverablePartialOnly && failures.size===0 && nonConfirmedWrites===0 && unconfirmedCoords.length===0 && !writeFenced) {
+      if (finalTerminal.state===J.OK && recoverablePartialOnly && failures.size===0 && nonConfirmedWrites===0 && unconfirmedCoords.length===0 && !writeFenced) {
         effects=FX.CONFIRMED;
       }
-      const compactEligible=terminal.state===J.OK && (effects===FX.CONFIRMED || recoverablePartialOnly) &&
+      const compactEligible=finalTerminal.state===J.OK && (effects===FX.CONFIRMED || recoverablePartialOnly) &&
         failures.size===0 && nonConfirmedWrites===0 && !hasTruncation;
       const progressSummary={
         ...(Object.keys(confirmedTotals).length && { confirmed:{ ...confirmedTotals } }),
@@ -1037,7 +1217,7 @@ export class ScriptRunner {
         ...(firstBlocker && { first_blocker:firstBlocker }),
         ...(unconfirmedCoords.length && { unconfirmed:[...unconfirmedCoords], unconfirmed_count:unconfirmedSeen.size }),
       };
-      const result={...terminal,elapsed_ms:Math.round(performance.now()-start),api_calls,effects,stdout,stderr:ledger.render(),returned,truncated};
+      const result: Record<string, unknown> = {...finalTerminal,elapsed_ms:Math.round(performance.now()-start),api_calls,effects,stdout,stderr:ledger.render(),returned,truncated};
       return Object.defineProperties(result,{
         phases:{value:phases},
         compactEligible:{value:compactEligible},
@@ -1047,7 +1227,7 @@ export class ScriptRunner {
       });
     });
     const startFrame={
-      type:'start',
+      type:'start' as const,
       code,
       ids:[...kinds.keys()],
       maxCalls:LIMITS.RUN_SCRIPT_MAX_API_CALLS,
@@ -1056,7 +1236,7 @@ export class ScriptRunner {
       wallMs:effectiveWallMs,
       tactical:initialTactical,
       ...(preloadCode ? { preloadCode, ...(preloadHash ? { preloadHash } : {}), ...(preloadTrusted ? { preloadTrusted:true } : {}) } : {}),
-      ...(splitBudgets ? { writeIds:WRITE_CAPABILITY_IDS, maxWriteCalls, maxReadCalls } : {}),
+      ...(splitBudgets ? { writeIds:[...WRITE_CAPABILITY_IDS], maxWriteCalls: maxWriteCalls ?? undefined, maxReadCalls: maxReadCalls ?? undefined } : {}),
     };
     if (!terminal && !(this.engine instanceof ChildProcessEngine)) {
       try {
@@ -1064,8 +1244,8 @@ export class ScriptRunner {
           assertNoModuleImports(startFrame.preloadCode, { isAsyncRoot: false });
         }
         assertNoModuleImports(startFrame.code, { isAsyncRoot: true });
-      } catch (err: any) {
-        end(J.ERROR, new ContractError(E.BAD_ARGUMENT, String(err?.message ?? err)));
+      } catch (err: unknown) {
+        end(J.ERROR, new ContractError(E.BAD_ARGUMENT, err instanceof Error ? err.message : String(err)));
       }
     }
     if (!terminal) {

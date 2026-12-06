@@ -12,13 +12,14 @@ import {
   assertPoint,
   assertPropsMap,
   rejectUnknownKeys,
+  type Vec3Like,
 } from './validators.js';
 import { JOURNEY_GOAL_TYPES, validateJourneyGoal } from './capabilities.js';
 
 /**
  * Ordered list of M3 reusable survival playbook identifiers.
  */
-export const PLAYBOOK_IDS = Object.freeze([
+const PLAYBOOK_ID_TUPLE = [
   'survey',
   'gather',
   'travel',
@@ -27,22 +28,83 @@ export const PLAYBOOK_IDS = Object.freeze([
   'produce',
   'place',
   'tend',
-]);
+] as const;
+
+export type PlaybookId = (typeof PLAYBOOK_ID_TUPLE)[number];
+
+export const PLAYBOOK_IDS: readonly string[] = Object.freeze([...PLAYBOOK_ID_TUPLE]);
+
+export interface BoxBounds {
+  min: Vec3Like;
+  max: Vec3Like;
+}
+
+export interface PlaybookParamSpec {
+  kind: string;
+  type: string;
+  required: boolean | 'conditional';
+  default?: unknown;
+  min?: number;
+  max?: number;
+  integer?: boolean;
+  enum?: readonly string[];
+  minItems?: number;
+  maxItems?: number;
+  aliasFor?: string;
+  description: string;
+}
+
+export interface PlaybookSpec {
+  id: PlaybookId;
+  version: number;
+  stage: string;
+  summary: string;
+  returns: string;
+  params: Record<string, PlaybookParamSpec>;
+  applyDefaults?: (out: Record<string, unknown>, raw: Record<string, unknown>) => void;
+  constraints?: (out: Record<string, unknown>, raw: Record<string, unknown>) => void;
+  example: { playbook: PlaybookId; params: Record<string, unknown> };
+}
+
+export interface PlaybookCatalogParamSchema {
+  type: string;
+  required: boolean;
+  default?: unknown;
+  min?: number;
+  max?: number;
+  enum?: string[];
+  description: string;
+}
+
+export interface PlaybookCatalogDescriptor {
+  id: PlaybookId;
+  version: number;
+  stage: string;
+  summary: string;
+  returns: string;
+  paramsSchema: Record<string, PlaybookCatalogParamSchema>;
+  defaults: Record<string, unknown>;
+  example: { playbook: PlaybookId; params: Record<string, unknown> };
+}
+
+export type RunScriptInvocation =
+  | { mode: 'code'; code: string; keyParts: unknown[] }
+  | { mode: 'playbook'; playbook: PlaybookId; version: 1; params: Record<string, unknown>; keyParts: unknown[] };
 
 const ENTITY_CATEGORIES = Object.freeze(['hostile', 'passive', 'player']);
 
-function deepFreeze(val: any) {
+function deepFreeze<T>(val: T): T {
   if (val && typeof val === 'object' && !Object.isFrozen(val)) {
     Object.freeze(val);
-    for (const v of Object.values(val)) deepFreeze(v);
+    for (const v of Object.values(val as Record<string, unknown>)) deepFreeze(v);
   }
   return val;
 }
 
-function canonicalize(val: any): any {
+function canonicalize(val: unknown): unknown {
   if (Array.isArray(val)) return val.map(canonicalize);
   if (isPlainObject(val)) {
-    const out: Record<string, any> = {};
+    const out: Record<string, unknown> = {};
     for (const key of Object.keys(val).sort()) {
       if (val[key] !== undefined) out[key] = canonicalize(val[key]);
     }
@@ -51,25 +113,25 @@ function canonicalize(val: any): any {
   return val === 0 ? 0 : val;
 }
 
-function canonicalJson(val: any) {
+function canonicalJson(val: unknown): string {
   return JSON.stringify(canonicalize(val));
 }
 
-function normalizePatternList(val: any, name: any, min = 1, max = 16, allowTags = true) {
+function normalizePatternList(val: unknown, name: string, min = 1, max = 16, allowTags = true): string[] {
   if (!Array.isArray(val) || val.length < min || val.length > max) {
     bad(`Param "${name}" must be an array of ${min}..${max} names.`);
   }
   return val.map((entry) => (allowTags ? normalizeBlockPattern(entry, `${name}[]`) : normalizeRegistryName(entry, `${name}[]`)));
 }
 
-function assertIntPosList(val: any, name: any, min = 1, max = 128) {
+function assertIntPosList(val: unknown, name: string, min = 1, max = 128): Vec3Like[] {
   if (!Array.isArray(val) || val.length < min || val.length > max) {
     bad(`Param "${name}" must contain ${min}..${max} positions.`);
   }
   return val.map((p) => assertIntPos(p, `${name}[]`));
 }
 
-function normalizeUsername(val: any, name: any) {
+function normalizeUsername(val: unknown, name: string): string {
   if (typeof val !== 'string' || !/^[A-Za-z0-9_]{1,16}$/.test(val)) {
     bad(`Invalid player username for "${name}".`);
   }
@@ -82,7 +144,7 @@ const AVOID_HEADING_KEYS = new Set(['yaw', 'x', 'z', 'dx', 'dz']);
  * Best-effort non-throwing normalization for avoidHeading (`yaw` or `{x,z}`/`{dx,dz}`),
  * returning `undefined` on malformed inputs.
  */
-export function tryNormalizeAvoidHeading(val: any) {
+export function tryNormalizeAvoidHeading(val: unknown): { x: number; z: number } | undefined {
   if (typeof val === 'number') {
     if (!Number.isFinite(val)) return undefined;
     return { x: -Math.sin(val) || 0, z: -Math.cos(val) || 0 };
@@ -107,7 +169,7 @@ export function tryNormalizeAvoidHeading(val: any) {
   return { x: x === 0 ? 0 : x, z: z === 0 ? 0 : z };
 }
 
-function normalizeAvoidHeading(val: any) {
+function normalizeAvoidHeading(val: unknown): { x: number; z: number } {
   if (typeof val === 'number') {
     const out = tryNormalizeAvoidHeading(val);
     if (out) return out;
@@ -130,10 +192,10 @@ function normalizeAvoidHeading(val: any) {
   bad('Param "avoidHeading" vector must have finite non-zero (x,z) or (dx,dz).');
 }
 
-function normalizeWant(val: any) {
+function normalizeWant(val: unknown): Record<string, unknown> {
   assertPlainObject(val, 'want');
   rejectUnknownKeys(val, ['block', 'props', 'portalFrame', 'window', 'targetProps'], 'want');
-  const want: Record<string, any> = {};
+  const want: Record<string, unknown> = {};
   if (val.block !== undefined) want.block = normalizeRegistryName(val.block, 'want.block');
   if (val.props !== undefined) {
     assertPlainObject(val.props, 'want.props');
@@ -153,7 +215,7 @@ function normalizeWant(val: any) {
   return want;
 }
 
-function normalizeTransferItems(val: any) {
+function normalizeTransferItems(val: unknown): Array<string | { item: string; count?: number }> {
   if (!Array.isArray(val) || val.length < 1 || val.length > 36) {
     bad('Param "items" must be an array of 1..36 entries.');
   }
@@ -161,7 +223,7 @@ function normalizeTransferItems(val: any) {
     if (typeof entry === 'string') return normalizeRegistryName(entry, 'items[]');
     assertPlainObject(entry, 'items[]');
     rejectUnknownKeys(entry, ['item', 'count'], 'items[]');
-    const out: Record<string, any> = { item: normalizeRegistryName(entry.item, 'items[].item') };
+    const out: { item: string; count?: number } = { item: normalizeRegistryName(entry.item, 'items[].item') };
     if (entry.count !== undefined) {
       assertIntRange(entry.count, 'items[].count', 1, 2304);
       out.count = entry.count;
@@ -170,7 +232,7 @@ function normalizeTransferItems(val: any) {
   });
 }
 
-function normalizePlaceCells(val: any) {
+function normalizePlaceCells(val: unknown): Array<Record<string, unknown>> {
   if (!Array.isArray(val) || val.length < 1 || val.length > 256) {
     bad('Param "cells" must be an array of 1..256 placement entries.');
   }
@@ -178,22 +240,22 @@ function normalizePlaceCells(val: any) {
     assertPlainObject(cell, 'cells[]');
     rejectUnknownKeys(cell, ['pos', 'normal', 'want', 'block', 'item', 'posture'], 'cells[]');
     if (cell.pos === undefined) bad('Each entry in "cells" requires "pos".');
-    const out: Record<string, any> = { pos: assertIntPos(cell.pos, 'cells[].pos') };
+    const out: Record<string, unknown> = { pos: assertIntPos(cell.pos, 'cells[].pos') };
     if (cell.normal !== undefined) out.normal = assertIntPos(cell.normal, 'cells[].normal');
     if (cell.want !== undefined) out.want = normalizeWant(cell.want);
     if (cell.block !== undefined) out.block = normalizeRegistryName(cell.block, 'cells[].block');
     if (cell.item !== undefined) out.item = normalizeRegistryName(cell.item, 'cells[].item');
     if (cell.posture !== undefined) {
-      assertEnum(cell.posture, ['stand', 'sneak'], 'cells[].posture');
+      assertEnum(cell.posture, ['stand', 'sneak'] as const, 'cells[].posture');
       out.posture = cell.posture;
     }
     return out;
   });
 }
 
-function normalizeDimensions(value: any, key: any, footprint = false) {
+function normalizeDimensions(value: unknown, key: string, footprint = false): Record<string, number> {
   let val = value;
-  if (footprint && Number.isInteger(val)) val = { x: val, z: val };
+  if (footprint && typeof val === 'number' && Number.isInteger(val)) val = { x: val, z: val };
   if (footprint && typeof val === 'string' && /^\d{1,2}x\d{1,2}$/i.test(val)) {
     const [x, z] = val.toLowerCase().split('x').map(Number);
     val = { x, z };
@@ -201,7 +263,7 @@ function normalizeDimensions(value: any, key: any, footprint = false) {
   assertPlainObject(val, key);
   const axes = footprint ? ['x', 'z'] : ['x', 'y', 'z'];
   rejectUnknownKeys(val, axes, key);
-  const size: Record<string, any> = {};
+  const size: Record<string, number> = {};
   for (const axis of axes) {
     const n = axis === 'y' && val.y === undefined ? 1 : val[axis];
     assertIntRange(n, `${key}.${axis}`, 1, footprint ? 16 : 32);
@@ -210,14 +272,14 @@ function normalizeDimensions(value: any, key: any, footprint = false) {
   return size;
 }
 
-function boundsFrom(origin: any, size: any) {
+function boundsFrom(origin: Vec3Like, size: Record<string, number>): BoxBounds {
   return {
     min: origin,
     max: { x: origin.x + size.x - 1, y: origin.y + size.y - 1, z: origin.z + size.z - 1 },
   };
 }
 
-function validateBounds({ min, max }: any, area = false, key = 'region') {
+function validateBounds({ min, max }: BoxBounds, area = false, key = 'region'): BoxBounds {
   assertIntPos(max, `${key}.max`);
   assertIntRange(min.y, `${key}.min.y`, -64, 319);
   assertIntRange(max.y, `${key}.max.y`, min.y, 319);
@@ -229,7 +291,7 @@ function validateBounds({ min, max }: any, area = false, key = 'region') {
   return { min, max };
 }
 
-function normalizeBounds(val: any, key: any, area = false) {
+function normalizeBounds(val: unknown, key: string, area = false): BoxBounds {
   assertPlainObject(val, key);
   if (area && val.origin !== undefined) {
     rejectUnknownKeys(val, ['origin', 'size'], key);
@@ -240,11 +302,11 @@ function normalizeBounds(val: any, key: any, area = false) {
 }
 
 const SORT_CATEGORIES = ['building', 'valuables', 'food', 'gear', 'organic'];
-function normalizeCategories(val: any) {
+function normalizeCategories(val: unknown): Record<string, Record<string, unknown>> {
   assertPlainObject(val, 'categories');
   rejectUnknownKeys(val, SORT_CATEGORIES, 'categories');
   return Object.fromEntries(Object.entries(val).map(([key, target]) => {
-    const label = (v: any) => {
+    const label = (v: unknown) => {
       if (typeof v !== 'string' || v.trim().length < 1 || v.length > 64) bad(`Category "${key}" label must be 1..64 characters.`);
       return v.trim();
     };
@@ -252,7 +314,7 @@ function normalizeCategories(val: any) {
     assertPlainObject(target, `categories.${key}`);
     if ('x' in target || 'y' in target || 'z' in target) return [key, { pos: assertIntPos(target, `categories.${key}`) }];
     rejectUnknownKeys(target, ['pos', 'label', 'items'], `categories.${key}`);
-    const out: Record<string, any> = {};
+    const out: Record<string, unknown> = {};
     if (target.pos !== undefined) out.pos = assertIntPos(target.pos, `categories.${key}.pos`);
     if (target.label !== undefined) out.label = label(target.label);
     if (target.items !== undefined) out.items = normalizePatternList(target.items, `categories.${key}.items`, 1, 36, false);
@@ -262,7 +324,7 @@ function normalizeCategories(val: any) {
 
 const TEND_ACTIONS = ['harvest', 'replant', 'interact', 'interact_entity', 'prepare', 'plant', 'maintain', 'breed', 'shear', 'milk', 'barter'];
 
-function validateParamValue(val: any, paramSpec: any, key: any, allRaw: any) {
+function validateParamValue(val: unknown, paramSpec: PlaybookParamSpec, key: string, allRaw: Record<string, unknown>): unknown {
   switch (paramSpec.kind) {
     case 'boolean':
       assertBoolean(val, key);
@@ -280,16 +342,17 @@ function validateParamValue(val: any, paramSpec: any, key: any, allRaw: any) {
       return val;
     }
     case 'enum':
-      assertEnum(val, paramSpec.enum, key);
+      assertEnum(val, paramSpec.enum ?? [], key);
       return val;
     case 'enumList': {
+      const allowed = paramSpec.enum ?? [];
       const minItems = paramSpec.minItems ?? 1;
-      const maxItems = paramSpec.maxItems ?? paramSpec.enum.length;
+      const maxItems = paramSpec.maxItems ?? allowed.length;
       if (!Array.isArray(val) || val.length < minItems || val.length > maxItems) {
         bad(`Param "${key}" must be an array of ${minItems}..${maxItems} items.`);
       }
       return val.map((entry) => {
-        assertEnum(entry, paramSpec.enum, `${key}[]`);
+        assertEnum(entry, allowed, `${key}[]`);
         return entry;
       });
     }
@@ -298,7 +361,7 @@ function validateParamValue(val: any, paramSpec: any, key: any, allRaw: any) {
     case 'blockPattern':
       return normalizeBlockPattern(val, key);
     case 'surveyName':
-      return allRaw.kind === undefined || ['blocks', 'ores', 'work_face'].includes(allRaw.kind)
+      return allRaw.kind === undefined || (typeof allRaw.kind === 'string' && ['blocks', 'ores', 'work_face'].includes(allRaw.kind))
         ? normalizeBlockPattern(val, key)
         : normalizeRegistryName(val, key);
     case 'registryNameList':
@@ -312,7 +375,7 @@ function validateParamValue(val: any, paramSpec: any, key: any, allRaw: any) {
     case 'point':
       return assertPoint(val, key);
     case 'journey':
-      return validateJourneyGoal(key, val);
+      return validateJourneyGoal(key as 'surface' | 'level' | 'overland', val);
     case 'username':
       return normalizeUsername(val, key);
     case 'propsMap':
@@ -323,7 +386,7 @@ function validateParamValue(val: any, paramSpec: any, key: any, allRaw: any) {
       assertPlainObject(val, key);
       const entries = Object.entries(val);
       if (entries.length < 1 || entries.length > 16) bad('Provide 1..16 item quotas.');
-      const out: Record<string, any> = {};
+      const out: Record<string, number> = {};
       for (const [item, count] of entries) {
         const itemName = normalizeRegistryName(item, key);
         if (Object.hasOwn(out, itemName)) bad(`Duplicate quota for "${itemName}".`);
@@ -370,7 +433,7 @@ function validateParamValue(val: any, paramSpec: any, key: any, allRaw: any) {
 /**
  * Single source of truth for all 8 M3 survival playbook specs, param validation, and doc schemas.
  */
-export const PLAYBOOK_SPECS = deepFreeze({
+export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFreeze({
   survey: {
     id: 'survey',
     version: 1,
@@ -402,12 +465,12 @@ export const PLAYBOOK_SPECS = deepFreeze({
       includeContainers: { kind: 'boolean', type: 'boolean', required: false, description: 'Add a compact nearby container summary.' },
       inspect: { kind: 'boolean', type: 'boolean', required: false, description: 'Open and close reachable containers to verify contents; never walk or move stacks.' },
     },
-    applyDefaults: (out: any) => { out.radius ??= out.deathPos ? 12 : 48; },
-    constraints: (out: any) => {
+    applyDefaults: (out) => { out.radius ??= out.deathPos ? 12 : 48; },
+    constraints: (out) => {
       if (out.siteSize && out.kind !== undefined && out.kind !== 'site') bad('Param "siteSize" requires kind="site".');
       if (out.deathPos && (out.kind !== 'drops' || out.origin)) bad('Use deathPos instead of origin with kind="drops".');
-      if (out.kind === 'fluids' && out.name !== undefined) assertEnum(out.name, ['water', 'lava'], 'name');
-      if (out.yMin !== undefined && out.yMax !== undefined && out.yMin > out.yMax) {
+      if (out.kind === 'fluids' && out.name !== undefined) assertEnum(out.name, ['water', 'lava'] as const, 'name');
+      if (typeof out.yMin === 'number' && typeof out.yMax === 'number' && out.yMin > out.yMax) {
         bad('Param "yMin" must be <= "yMax".');
       }
       if (out.category !== undefined && out.kind !== undefined && out.kind !== 'entities') {
@@ -459,7 +522,7 @@ export const PLAYBOOK_SPECS = deepFreeze({
       allowDiamondCraft: { kind: 'boolean', type: 'boolean', required: false, description: 'Authorize spending diamonds on tools.' },
       silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Suppress optional narration emits.' },
     },
-    applyDefaults: (out: any) => {
+    applyDefaults: (out) => {
       if (out.recoverDrops) {
         if (out.count === undefined && out.net_gain === undefined) out.count = 1;
         out.radius ??= 12;
@@ -472,14 +535,14 @@ export const PLAYBOOK_SPECS = deepFreeze({
       if (out.radius === undefined) out.radius = 48;
       if (out.collectDrops === undefined) out.collectDrops = true;
     },
-    constraints: (out: any, raw: any) => {
+    constraints: (out, raw) => {
       if (raw.item !== undefined && raw.items !== undefined) bad('Provide either "item" or "items", not both.');
       if (raw.block !== undefined && raw.blocks !== undefined) bad('Provide either "block" or "blocks", not both.');
       if (out.deathPos && !out.recoverDrops) bad('Param "deathPos" requires recoverDrops.');
       if (out.deathPos && out.anchor) bad('Provide either "deathPos" or "anchor" with recoverDrops, not both.');
       if (out.recoverDrops) {
-        const items = out.items ?? [out.item];
-        if (!items.every((item: any) => item && normalizeRegistryName(item, 'recovery item') === item) ||
+        const items = Array.isArray(out.items) ? out.items : [out.item];
+        if (!items.every((item) => typeof item === 'string' && normalizeRegistryName(item, 'recovery item') === item) ||
             out.block || out.blocks || out.quotas || out.target || out.entityName || out.entityId || out.workY !== undefined ||
             out.collectDrops === false || out.route === 'wilderness') bad('Drop recovery requires exact item names and uses only zero-edit pickup.');
       }
@@ -493,7 +556,7 @@ export const PLAYBOOK_SPECS = deepFreeze({
       if ((out.entityName || out.entityId) && (!(out.item || out.items || out.quotas) || out.block || out.blocks || out.workY !== undefined)) bad('Mob gathering requires item(s), without a block selector.');
       const goalKinds = [raw.target !== undefined, raw.net_gain !== undefined, raw.count !== undefined].filter(Boolean).length;
       if (goalKinds > 1) bad('Provide at most one of "target", "net_gain", or "count".');
-      if (out.yMin !== undefined && out.yMax !== undefined && out.yMin > out.yMax) {
+      if (typeof out.yMin === 'number' && typeof out.yMax === 'number' && out.yMin > out.yMax) {
         bad('Param "yMin" must be <= "yMax".');
       }
     },
@@ -542,26 +605,31 @@ export const PLAYBOOK_SPECS = deepFreeze({
       timeoutMs: { kind: 'number', type: 'integer', integer: true, required: false, min: 1_000, max: 1_200_000, description: 'Travel timeout in ms.' },
       silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Suppress optional narration emits.' },
     },
-    applyDefaults: (out: any) => {
-      out.route ??= ['dry_shore', 'retreat_home'].includes(out.intent) ? 'safe' : 'wilderness';
-      out.range ??= out.intent === 'exact' ? 0.75 : ['work_face', 'dry_shore'].includes(out.intent) ? 3 : 2;
+    applyDefaults: (out) => {
+      const intent = typeof out.intent === 'string' ? out.intent : '';
+      out.route ??= ['dry_shore', 'retreat_home'].includes(intent) ? 'safe' : 'wilderness';
+      out.range ??= intent === 'exact' ? 0.75 : ['work_face', 'dry_shore'].includes(intent) ? 3 : 2;
     },
-    constraints: (out: any) => {
+    constraints: (out) => {
+      const intent = typeof out.intent === 'string' ? out.intent : '';
+      const mode = typeof out.mode === 'string' ? out.mode : '';
       const primary = ['to', 'near', 'returnTo', 'entityId'].filter((k) => out[k] !== undefined);
       if (primary.length > 1) bad('Provide at most one of "to", "near", "returnTo", or "entityId".');
       const hasAnyTarget = ['to', 'near', 'returnTo', 'entityId', 'player', 'name', 'anchor'].some((k) => out[k] !== undefined);
       const journey = Object.keys(JOURNEY_GOAL_TYPES).filter((k) => out[k] !== undefined);
-      if (journey.some(k => k !== out.intent) || (journey.length && primary.length)) bad('Supply only the target for the matching journey intent.');
-      if (out.home && out.intent !== 'retreat_home') bad('Param "home" requires intent="retreat_home".');
-      if (['level', 'overland'].includes(out.intent) && !journey.length && !primary.length) bad(`${out.intent} requires a journey or coordinate target.`);
-      if (!hasAnyTarget && !journey.length && !['retreat_home', 'surface'].includes(out.intent)) bad('Provide a point, block, entity or journey target.');
-      const hasEntity = out.entityId !== undefined || out.player || out.name;
-      if (out.intent === 'escort' && (!hasEntity || (out.mode && out.mode !== 'follow'))) bad('Escort requires an entity target and follow mode.');
-      if (out.intent && out.intent !== 'escort' && (hasEntity || out.follow || ['entity', 'follow'].includes(out.mode))) bad('This travel intent requires a coordinate target.');
-      if (out.workOp && out.intent !== 'work_face') bad('Param "workOp" requires intent="work_face".');
-      if (out.intent === 'retreat_home' && out.near) bad('Use to, returnTo or anchor for retreat_home.');
-      if (out.intent === 'dry_shore' && out.route !== 'safe') bad('dry_shore requires a safe route.');
-      if (out.route === 'safe' && ((out.maxBreak ?? 0) > 0 || (out.maxPlace ?? 0) > 0 || out.allowBridge === true || out.allowPillar === true)) {
+      if (journey.some(k => k !== intent) || (journey.length && primary.length)) bad('Supply only the target for the matching journey intent.');
+      if (out.home && intent !== 'retreat_home') bad('Param "home" requires intent="retreat_home".');
+      if (['level', 'overland'].includes(intent) && !journey.length && !primary.length) bad(`${intent} requires a journey or coordinate target.`);
+      if (!hasAnyTarget && !journey.length && !['retreat_home', 'surface'].includes(intent)) bad('Provide a point, block, entity or journey target.');
+      const hasEntity = out.entityId !== undefined || Boolean(out.player) || Boolean(out.name);
+      if (intent === 'escort' && (!hasEntity || (mode && mode !== 'follow'))) bad('Escort requires an entity target and follow mode.');
+      if (intent && intent !== 'escort' && (hasEntity || Boolean(out.follow) || ['entity', 'follow'].includes(mode))) bad('This travel intent requires a coordinate target.');
+      if (out.workOp && intent !== 'work_face') bad('Param "workOp" requires intent="work_face".');
+      if (intent === 'retreat_home' && out.near) bad('Use to, returnTo or anchor for retreat_home.');
+      if (intent === 'dry_shore' && out.route !== 'safe') bad('dry_shore requires a safe route.');
+      const maxBreak = typeof out.maxBreak === 'number' ? out.maxBreak : 0;
+      const maxPlace = typeof out.maxPlace === 'number' ? out.maxPlace : 0;
+      if (out.route === 'safe' && (maxBreak > 0 || maxPlace > 0 || out.allowBridge === true || out.allowPillar === true)) {
         bad('Safe routes forbid maxBreak/maxPlace > 0 or allowBridge/allowPillar.');
       }
     },
@@ -598,7 +666,7 @@ export const PLAYBOOK_SPECS = deepFreeze({
       strictCount: { kind: 'boolean', type: 'boolean', required: false, description: 'Require exact count verification.' },
       silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Suppress optional narration emits.' },
     },
-    constraints: (out: any) => {
+    constraints: (out) => {
       if (out.item !== undefined && out.items !== undefined) {
         bad('Provide either "item" or "items", not both.');
       }
@@ -606,7 +674,7 @@ export const PLAYBOOK_SPECS = deepFreeze({
         bad('Param "toPlayer" is required when mode is "give".');
       }
       if (out.mode === 'restock' && !(out.item || out.items)) bad('Restock requires item(s) and uses their counts as inventory targets.');
-      if (out.categories && !['sort', 'stash', 'fetch', 'restock'].includes(out.mode)) bad('Category routing requires sort, stash, fetch or restock.');
+      if (out.categories && (typeof out.mode !== 'string' || !['sort', 'stash', 'fetch', 'restock'].includes(out.mode))) bad('Category routing requires sort, stash, fetch or restock.');
     },
     example: {
       playbook: 'transfer',
@@ -681,7 +749,7 @@ export const PLAYBOOK_SPECS = deepFreeze({
       pollMs: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 10_000, description: 'Poll wait interval in ms.' },
       silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Suppress optional narration emits.' },
     },
-    constraints: (out: any) => {
+    constraints: (out) => {
       if (out.item === undefined && !(out.method === 'smelt' && out.input !== undefined)) {
         bad('Param "item" is required.');
       }
@@ -726,18 +794,19 @@ export const PLAYBOOK_SPECS = deepFreeze({
       portalFrame: { kind: 'intPosList', type: 'Pos[]', minItems: 1, maxItems: 128, required: false, description: 'Expected Nether portal interior cells (not obsidian); use ignitePos for the clicked frame block.' },
       silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Suppress optional narration emits.' },
     },
-    constraints: (out: any) => {
+    constraints: (out) => {
       if (out.mode === 'fluid') {
         if (!out.pos && !out.origin) bad('Fluid transfer requires "pos" or "origin".');
         if (out.pos && out.origin) bad('Provide "pos" or "origin", not both, for fluid transfer.');
         if (out.action === 'infinite_water' && out.fluid === 'lava') bad('Infinite 2x2 pools require water.');
         return;
       }
-      if (['level', 'clear', 'fill'].includes(out.mode)) {
+      if (typeof out.mode === 'string' && ['level', 'clear', 'fill'].includes(out.mode)) {
         if (out.box ? (out.origin || out.size) : !(out.origin && out.size)) bad('Provide a box or origin + size.');
-        const { min, max } = out.box ?? validateBounds(boundsFrom(out.origin, out.size));
+        const { min, max } = (out.box as BoxBounds | undefined)
+          ?? validateBounds(boundsFrom(out.origin as Vec3Like, out.size as Record<string, number>));
         if (out.mode === 'level') {
-          const y = out.targetY ?? min.y;
+          const y = typeof out.targetY === 'number' ? out.targetY : min.y;
           assertIntRange(y, 'targetY', min.y, Math.min(max.y, 317));
           const volume = (max.x - min.x + 1) * (Math.max(max.y, y + 2) - Math.max(-64, min.y - 1) + 1) * (max.z - min.z + 1);
           if (volume > 4096) bad('Level volume including clearance and support exceeds 4096 cells.');
@@ -748,7 +817,7 @@ export const PLAYBOOK_SPECS = deepFreeze({
       if (modeBypass) return;
       const hasDefaultBlock = out.block !== undefined || out.item !== undefined;
       const cellsCoverBlock = Array.isArray(out.cells) && out.cells.length > 0 &&
-        out.cells.every((c: any) => c.block !== undefined || c.item !== undefined || c.want?.block !== undefined);
+        out.cells.every((c) => isPlainObject(c) && (c.block !== undefined || c.item !== undefined || (isPlainObject(c.want) && c.want.block !== undefined)));
       if (!hasDefaultBlock && !cellsCoverBlock) {
         bad('Param "block" (or "item" / per-cell block) is required unless mode is light/repair/ignite.');
       }
@@ -790,27 +859,30 @@ export const PLAYBOOK_SPECS = deepFreeze({
       crops: { kind: 'blockPatternList', type: 'string[]', minItems: 1, maxItems: 16, required: false, description: 'Crop list alias.' },
       silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Suppress optional narration emits.' },
     },
-    applyDefaults: (out: any) => {
+    applyDefaults: (out) => {
       out.action ??= 'harvest';
-      out.radius ??= ['prepare', 'plant', 'maintain'].includes(out.action) || out.waterCenter ? 4 : out.action === 'barter' ? 16 : 12;
+      const action = typeof out.action === 'string' ? out.action : 'harvest';
+      out.radius ??= ['prepare', 'plant', 'maintain'].includes(action) || out.waterCenter ? 4 : action === 'barter' ? 16 : 12;
     },
-    constraints: (out: any, raw: any) => {
+    constraints: (out, raw) => {
+      const action = typeof out.action === 'string' ? out.action : '';
       if (raw.target !== undefined && raw.targets !== undefined) bad('Provide either "target" or "targets", not both.');
       if (raw.crop !== undefined && raw.crops !== undefined) bad('Provide either "crop" or "crops", not both.');
       if (out.area ? (out.origin || out.size) : Boolean(out.origin) !== Boolean(out.size)) bad('Provide area or origin + size.');
-      const area = out.area ?? (out.origin && validateBounds(boundsFrom(out.origin, out.size), true, 'area'));
-      if (area || out.waterCenter || ['prepare', 'plant', 'maintain'].includes(out.action)) {
-        if (!['harvest', 'replant', 'prepare', 'plant', 'maintain'].includes(out.action)) bad('Area is only valid for crop actions.');
-        if ((out.crops?.length ?? 0) > 1 || (out.targets?.length ?? 0) > 1) bad('Choose one crop per farm area.');
-        const w = out.waterCenter;
+      const area = (out.area as BoxBounds | undefined)
+        ?? (out.origin ? validateBounds(boundsFrom(out.origin as Vec3Like, out.size as Record<string, number>), true, 'area') : undefined);
+      if (area || out.waterCenter || ['prepare', 'plant', 'maintain'].includes(action)) {
+        if (!['harvest', 'replant', 'prepare', 'plant', 'maintain'].includes(action)) bad('Area is only valid for crop actions.');
+        if ((Array.isArray(out.crops) ? out.crops.length : 0) > 1 || (Array.isArray(out.targets) ? out.targets.length : 0) > 1) bad('Choose one crop per farm area.');
+        const w = out.waterCenter as Vec3Like | undefined;
         if (w && area && (w.y !== area.min.y || w.x < area.min.x || w.x > area.max.x || w.z < area.min.z || w.z > area.max.z)) {
           bad('waterCenter must be within the ground area.');
         }
       }
-      if (out.pos && out.action !== 'interact') bad('pos requires action="interact".');
-      if (out.openWindow && !((out.action === 'interact' && out.pos) || out.action === 'interact_entity')) bad('openWindow requires a station position or entity interaction.');
+      if (out.pos && action !== 'interact') bad('pos requires action="interact".');
+      if (out.openWindow && !((action === 'interact' && out.pos) || action === 'interact_entity')) bad('openWindow requires a station position or entity interaction.');
       if (out.entityId && out.entityIds) bad('Provide "entityId" or "entityIds", not both.');
-      if ((out.entityIds || out.cooldowns) && !['breed', 'shear', 'milk'].includes(out.action)) bad('entityIds/cooldowns require an animal action.');
+      if ((out.entityIds || out.cooldowns) && !['breed', 'shear', 'milk'].includes(action)) bad('entityIds/cooldowns require an animal action.');
     },
     example: {
       playbook: 'tend',
@@ -822,14 +894,14 @@ export const PLAYBOOK_SPECS = deepFreeze({
 /**
  * Map of all accepted parameter keys per playbook (canonical keys and aliases).
  */
-export const CONTRACT_PARAM_KEYS = deepFreeze(
-  Object.fromEntries(PLAYBOOK_IDS.map((id) => [id, Object.keys(PLAYBOOK_SPECS[id].params)]))
+export const CONTRACT_PARAM_KEYS: Readonly<Record<string, readonly string[]>> = deepFreeze(
+  Object.fromEntries(PLAYBOOK_ID_TUPLE.map((id) => [id, Object.keys(PLAYBOOK_SPECS[id].params)]))
 );
 
-function buildCatalogDescriptor(spec: Record<string, any>) {
-  const paramsSchema: Record<string, any> = {};
-  const defaults: Record<string, any> = {};
-  for (const [key, pSpec] of Object.entries(spec.params) as Array<[string, Record<string, any>]>) {
+function buildCatalogDescriptor(spec: PlaybookSpec): PlaybookCatalogDescriptor {
+  const paramsSchema: Record<string, PlaybookCatalogParamSchema> = {};
+  const defaults: Record<string, unknown> = {};
+  for (const [key, pSpec] of Object.entries(spec.params)) {
     if (pSpec.aliasFor) continue;
     paramsSchema[key] = {
       type: pSpec.type,
@@ -857,23 +929,25 @@ function buildCatalogDescriptor(spec: Record<string, any>) {
 /**
  * Single source of truth for the 8 M3 survival playbook descriptors compiled from PLAYBOOK_SPECS.
  */
-export const PLAYBOOK_CATALOG = deepFreeze(PLAYBOOK_IDS.map((id) => buildCatalogDescriptor(PLAYBOOK_SPECS[id])));
+export const PLAYBOOK_CATALOG: readonly PlaybookCatalogDescriptor[] = deepFreeze(
+  PLAYBOOK_ID_TUPLE.map((id) => buildCatalogDescriptor(PLAYBOOK_SPECS[id]))
+);
 
-const PLAYBOOK_MAP = Object.freeze(
-  Object.fromEntries(PLAYBOOK_CATALOG.map((spec: any) => [spec.id, spec]))
+const PLAYBOOK_MAP: Readonly<Record<string, PlaybookCatalogDescriptor>> = Object.freeze(
+  Object.fromEntries(PLAYBOOK_CATALOG.map((spec) => [spec.id, spec]))
 );
 
 /**
  * Look up a playbook descriptor safely (prototype keys return null).
  */
-export function getPlaybookSpec(id: any) {
+export function getPlaybookSpec(id: unknown): PlaybookCatalogDescriptor | null {
   return typeof id === 'string' && Object.hasOwn(PLAYBOOK_MAP, id) ? PLAYBOOK_MAP[id] : null;
 }
 
 /**
  * Validate and canonically normalize parameters for a named playbook (`version === 1`).
  */
-export function validatePlaybookParams(id: any, rawParams = {}, version = 1) {
+export function validatePlaybookParams(id: unknown, rawParams: unknown = {}, version: unknown = 1): Record<string, unknown> {
   if (typeof id !== 'string' || !Object.hasOwn(PLAYBOOK_SPECS, id)) {
     bad(`Unknown playbook "${String(id)}". Allowed: ${PLAYBOOK_IDS.join(', ')}.`);
   }
@@ -882,12 +956,13 @@ export function validatePlaybookParams(id: any, rawParams = {}, version = 1) {
   }
   assertPlainObject(rawParams, 'params');
 
-  const spec = PLAYBOOK_SPECS[id];
-  const allowedKeys = CONTRACT_PARAM_KEYS[id];
+  const playbookId = id as PlaybookId;
+  const spec = PLAYBOOK_SPECS[playbookId];
+  const allowedKeys = CONTRACT_PARAM_KEYS[playbookId];
   rejectUnknownKeys(rawParams, allowedKeys, 'params');
 
-  const out: Record<string, any> = {};
-  const paramEntries = Object.entries(spec.params) as Array<[string, Record<string, any>]>;
+  const out: Record<string, unknown> = {};
+  const paramEntries = Object.entries(spec.params);
   // Validate canonical parameters first so alias conflicts compare normalized values accurately.
   for (const [key, pSpec] of paramEntries) {
     if (pSpec.aliasFor) continue;
@@ -930,15 +1005,15 @@ export function validatePlaybookParams(id: any, rawParams = {}, version = 1) {
   return out;
 }
 
-export const PLAYBOOK_VALIDATORS = Object.freeze(
-  Object.fromEntries(PLAYBOOK_IDS.map((id) => [id, (raw = {}) => validatePlaybookParams(id, raw, 1)]))
+export const PLAYBOOK_VALIDATORS: Readonly<Record<string, (raw?: unknown) => Record<string, unknown>>> = Object.freeze(
+  Object.fromEntries(PLAYBOOK_ID_TUPLE.map((id) => [id, (raw: unknown = {}) => validatePlaybookParams(id, raw, 1)]))
 );
 
 /**
  * Validate and canonically normalize a `run_script` invocation (`code` OR `playbook`).
  * Note: `version` is optional and defaults to `1`.
  */
-export function normalizeRunScriptInvocation(args: any) {
+export function normalizeRunScriptInvocation(args: unknown): RunScriptInvocation {
   if (!isPlainObject(args)) {
     bad('run_script arguments must be a plain object.');
   }
@@ -967,13 +1042,14 @@ export function normalizeRunScriptInvocation(args: any) {
   const version = args.version === undefined ? 1 : args.version;
   const rawParams = args.params === undefined ? {} : args.params;
   const validated = validatePlaybookParams(args.playbook, rawParams, version);
-  const normalizedParams = canonicalize(validated);
+  const normalizedParams = canonicalize(validated) as Record<string, unknown>;
+  const playbook = args.playbook as PlaybookId;
 
   return {
     mode: 'playbook',
-    playbook: args.playbook,
+    playbook,
     version: 1,
     params: normalizedParams,
-    keyParts: ['playbook', args.playbook, 1, canonicalJson(normalizedParams)],
+    keyParts: ['playbook', playbook, 1, canonicalJson(normalizedParams)],
   };
 }

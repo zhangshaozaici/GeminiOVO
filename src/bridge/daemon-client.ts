@@ -4,12 +4,15 @@ import { API_VERSION, PROTOCOL_VERSION, LIMITS, ContractError, ERROR_CODES as E,
 
 const apiHint='Reconnect the MCP session and check references/api-index.md.';
 const receiptOutcomes=new Set(['terminal_delivered','running_delivered','owner_query_woken','canceled_before_flush','write_error']);
-function extractSocketErrorCode(err: any) {
+function extractSocketErrorCode(err: unknown): string | null {
   if (!err || typeof err !== 'object') return null;
-  if (typeof err.code === 'string') return err.code;
-  if (typeof err.cause?.code === 'string') return err.cause.code;
-  if (Array.isArray(err.cause?.errors)) {
-    const inner = err.cause.errors.find((item: any) => typeof item?.code === 'string');
+  const e = err as { code?: unknown; cause?: { code?: unknown; errors?: unknown } };
+  if (typeof e.code === 'string') return e.code;
+  if (typeof e.cause?.code === 'string') return e.cause.code;
+  if (Array.isArray(e.cause?.errors)) {
+    const inner = e.cause.errors.find(
+      (item): item is { code: string } => Boolean(item && typeof item === 'object' && typeof (item as { code?: unknown }).code === 'string')
+    );
     if (inner) return inner.code;
   }
   return null;
@@ -24,11 +27,122 @@ export interface DiagnosticStream {
   write: (chunk: string) => unknown;
 }
 
+export interface DeliveredReceipt {
+  daemon_instance_id: string;
+  job_id: string;
+  final_event_seq: number;
+  detail?: { state?: unknown; effects?: unknown };
+}
+
+export interface StateAckRecord {
+  sessionGen: number;
+  daemonInstanceId: string;
+  epoch: number;
+  rev: number;
+  anchorRev: number;
+  source: string | null;
+}
+
+export interface StateAckInput {
+  daemonInstanceId: string;
+  epoch: number;
+  rev: number;
+  anchorRev: number;
+  isDelta?: boolean;
+  source?: string | null;
+}
+
+export interface BridgeTimingInput {
+  seq?: number;
+  flushMs?: number;
+  e2eMs?: number;
+  tool?: string | null;
+  jobId?: string | null;
+  requestId?: string | null;
+  isError?: boolean;
+  instance?: string | null;
+}
+
+export interface BridgeTimingSample {
+  seq: number;
+  flush_ms?: number;
+  e2e_ms?: number;
+  tool?: string;
+  job_id?: string;
+  request_id?: string;
+  is_error?: boolean;
+}
+
+export interface StdioMetricsBatch {
+  frames: number;
+  chars: number;
+  bytes: number;
+  receipt_source?: string;
+  receipt_outcomes?: Record<string, number>;
+  bridge_timing?: {
+    source: string;
+    samples: BridgeTimingSample[];
+    flush_ms?: number;
+    e2e_ms?: number;
+    last_job_id?: string;
+    last_request_id?: string;
+  };
+}
+
+export interface CompactEnvelope {
+  full_runtime_state?: string;
+  anchor_rev?: number;
+  [key: string]: unknown;
+}
+
+export interface DaemonCallOptions {
+  signal?: AbortSignal;
+  onAttachment?: (gen: number, instance: string | null) => void;
+  onEnvelope?: (envelope: CompactEnvelope) => void;
+}
+
+export interface DaemonMetricsOptions extends DaemonCallOptions {
+  format?: string;
+}
+
+interface AttachStreamResponse {
+  headers?: { get?: (name: string) => string | null };
+  body?: {
+    [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
+    cancel?: () => Promise<unknown>;
+  } | null;
+}
+
+interface AttachResult {
+  attachment: AttachStreamResponse;
+  token: string | null;
+  instance: string | null;
+}
+
+interface ChallengeResponse {
+  protocol_version?: unknown;
+  api_version?: unknown;
+  server_nonce?: unknown;
+  proof?: unknown;
+  daemon_instance_id?: unknown;
+}
+
+interface DaemonErrorLike {
+  code?: unknown;
+  message?: unknown;
+  details?: { reason?: unknown };
+  fromDaemon?: boolean;
+}
+
+function asDaemonError(err: unknown): DaemonErrorLike {
+  return err && typeof err === 'object' ? (err as DaemonErrorLike) : {};
+}
+
 export class DaemonClient {
   base: string;
   secret: string;
   versions: { protocol_version: string; api_version: string };
-  ensureDaemon: (() => Promise<any>) | undefined;
+  ensureDaemon: (() => Promise<unknown>) | undefined;
   diagnostics: DiagnosticStream | null;
   _hasExplicitAttachRetryMs: boolean;
   attachRetryMs: number;
@@ -43,22 +157,22 @@ export class DaemonClient {
   sessionGen: number;
   daemonInstanceId: string | null;
   lifetime: AbortController | null;
-  attachment: any;
+  attachment: AttachStreamResponse | null;
   _heartbeatTimer: ReturnType<typeof setInterval> | null;
   _heartbeatInFlight: boolean;
-  deliveredReceipts: any[];
-  deliveredQuerySeqs: Set<any>;
-  stateAck: any;
+  deliveredReceipts: DeliveredReceipt[];
+  deliveredQuerySeqs: Set<number>;
+  stateAck: StateAckRecord | null;
   cachedFullStates: Map<string, string>;
   pendingStdio: { frames: number; chars: number; bytes: number };
   receiptSource: string;
-  receiptTotals: Record<string, any>;
+  receiptTotals: Record<string, number>;
   receiptDirty: boolean;
   bridgeTimingSeq: number;
-  pendingBridgeTiming: any[];
+  pendingBridgeTiming: BridgeTimingSample[];
   lastBridgeJobId: string | null;
   lastBridgeRequestId: string | null;
-  dispatchedKeys: Map<string, any>;
+  dispatchedKeys: Map<string, string | null>;
   closed: boolean;
 
   constructor({
@@ -81,7 +195,7 @@ export class DaemonClient {
     secret?: string;
     protocolVersion?: string;
     apiVersion?: string;
-    ensureDaemon?: () => Promise<any>;
+    ensureDaemon?: () => Promise<unknown>;
     diagnostics?: DiagnosticStream | null;
     attachRetryMs?: number;
     handshakeTimeoutMs?: number;
@@ -231,7 +345,9 @@ export class DaemonClient {
     return Math.max(this.requestTimeoutMs, waitBudgetMs);
   }
 
-  async post(path: any, data: any, signal?: any): Promise<any> {
+  async post(path: '/attach', data: Record<string, unknown>, signal?: AbortSignal): Promise<AttachResult>;
+  async post(path: string, data: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  async post(path: string, data: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown> | AttachResult> {
     let effectiveSignal = signal;
     let reqTimer: ReturnType<typeof setTimeout> | undefined;
     const reqTimeoutMs = this._resolveRequestTimeoutMs(String(path), data);
@@ -247,7 +363,7 @@ export class DaemonClient {
     }
 
     try {
-      let response;
+      let response: Response;
       try {
         response = await fetch(this.base + path, {
           method: 'POST',
@@ -259,20 +375,25 @@ export class DaemonClient {
           },
           body: JSON.stringify(data),
         });
-      } catch (err: any) {
+      } catch (err: unknown) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const errName = err instanceof Error ? err.name : undefined;
+        const abortReasonName = effectiveSignal?.reason && typeof effectiveSignal.reason === 'object'
+          ? (effectiveSignal.reason as { name?: unknown }).name
+          : undefined;
         if (effectiveSignal?.aborted) {
-          const isTimeout = effectiveSignal.reason?.name === 'TimeoutError' || err?.name === 'TimeoutError';
+          const isTimeout = abortReasonName === 'TimeoutError' || errName === 'TimeoutError';
           throw new ContractError(
             isTimeout ? E.TIMEOUT : E.INTERRUPTED,
             isTimeout ? 'Daemon request timed out.' : 'Daemon request canceled.',
-            { hint: err.message }
+            { hint: errMsg }
           );
         }
         const reason = extractSocketErrorCode(err);
         throw new ContractError(
           E.NOT_CONNECTED,
           'Cannot reach the local GeminiOVO Daemon at ' + this.base,
-          { ...(reason ? { details: { reason } } : {}), hint: err.message }
+          { ...(reason ? { details: { reason } } : {}), hint: errMsg }
         );
       }
 
@@ -281,12 +402,16 @@ export class DaemonClient {
           instance:response.headers.get('X-Gemini-Instance') };
       }
 
-      let result: any;
+      let result: unknown;
       try {
         result = await response.json();
-      } catch (err: any) {
+      } catch (err: unknown) {
+        const errName = err instanceof Error ? err.name : undefined;
+        const abortReasonName = effectiveSignal?.reason && typeof effectiveSignal.reason === 'object'
+          ? (effectiveSignal.reason as { name?: unknown }).name
+          : undefined;
         if (effectiveSignal?.aborted) {
-          const isTimeout = effectiveSignal.reason?.name === 'TimeoutError' || err?.name === 'TimeoutError';
+          const isTimeout = abortReasonName === 'TimeoutError' || errName === 'TimeoutError';
           throw new ContractError(
             isTimeout ? E.TIMEOUT : E.INTERRUPTED,
             isTimeout ? 'Daemon request timed out.' : 'Daemon request canceled.'
@@ -300,8 +425,11 @@ export class DaemonClient {
         );
       }
 
+      const resultObj = result && typeof result === 'object' ? (result as Record<string, unknown>) : null;
       if (!response.ok) {
-        const e = result?.error;
+        const e = resultObj?.error && typeof resultObj.error === 'object'
+          ? (resultObj.error as Record<string, unknown>)
+          : null;
         if (!e || typeof e.code !== 'string') {
           throw new ContractError(
             E.AUTH_FAILED,
@@ -309,12 +437,21 @@ export class DaemonClient {
             { details: { status: response.status, reason: 'NON_DAEMON_JSON' } }
           );
         }
-        const error: any = new ContractError(e.code, e.message ?? 'Daemon rejected request.',
-          {...e, ...(result?.retryable === true ? { retryable: true } : {}), ...(e.code===E.API_UNKNOWN && {hint:apiHint})});
-        error.fromDaemon=true;
+        const error = Object.assign(
+          new ContractError(
+            e.code,
+            typeof e.message === 'string' ? e.message : 'Daemon rejected request.',
+            {
+              ...e,
+              ...(resultObj?.retryable === true ? { retryable: true } : {}),
+              ...(e.code === E.API_UNKNOWN ? { hint: apiHint } : {}),
+            }
+          ),
+          { fromDaemon: true }
+        );
         throw error;
       }
-      return result;
+      return (resultObj ?? {}) as Record<string, unknown>;
     } finally {
       if (reqTimer) clearTimeout(reqTimer);
     }
@@ -334,9 +471,9 @@ export class DaemonClient {
       let deadline = Date.now() + this.attachRetryMs;
       let ensured = false, retriedSocket = false;
       let c = '';
-      let res: any;
+      let res: ChallengeResponse;
 
-      let attached: { token: string | null; instance: string | null; attachment: any };
+      let attached: AttachResult;
       while (true) {
         while (true) {
           if (this.closed || handshake.signal.aborted) {
@@ -347,18 +484,20 @@ export class DaemonClient {
             const reqSignal = AbortSignal.any([handshake.signal, AbortSignal.timeout(this.handshakeTimeoutMs)]);
             res = await this.post('/challenge', { ...this.versions, client_nonce: c }, reqSignal);
             break;
-          } catch (err: any) {
+          } catch (err: unknown) {
             if (this.closed || handshake.signal.aborted) {
               throw new ContractError(E.NOT_CONNECTED, 'Bridge has detached.');
             }
+            const errObj = asDaemonError(err);
+            const errReason = typeof errObj.details?.reason === 'string' ? errObj.details.reason : '';
             // A restart can leave one pooled HTTP socket pointing at the old
             // listener. Only retry the nonce challenge, before any tool dispatch.
-            if (!retriedSocket && err.code === E.NOT_CONNECTED &&
-                ['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE'].includes(err.details?.reason)) {
+            if (!retriedSocket && errObj.code === E.NOT_CONNECTED &&
+                ['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE'].includes(errReason)) {
               retriedSocket = true;
               continue;
             }
-            if (err.code === E.NOT_CONNECTED && err.details?.reason === 'ECONNREFUSED') {
+            if (errObj.code === E.NOT_CONNECTED && errReason === 'ECONNREFUSED') {
               if (allowAutostart && !ensured && typeof this.ensureDaemon === 'function') {
                 ensured = true;
                 const started = await this.ensureDaemon();
@@ -393,15 +532,16 @@ export class DaemonClient {
         if (res.protocol_version !== this.versions.protocol_version || res.api_version !== this.versions.api_version) {
           throw new ContractError(E.VERSION_MISMATCH, 'Incompatible Daemon versions. Reinstall the plugin and restart the Daemon.');
         }
-        const s = res.server_nonce;
-        const proof = (role: any) =>
+        const s = typeof res.server_nonce === 'string' ? res.server_nonce : '';
+        const serverProof = typeof res.proof === 'string' ? res.proof : '';
+        const proof = (role: string) =>
           createHmac('sha256', this.secret)
-            .update([role, c, s, res.protocol_version, res.api_version].join(':'))
+            .update([role, c, s, String(res.protocol_version), String(res.api_version)].join(':'))
             .digest('hex');
         if (
           !/^[a-f0-9]{64}$/.test(s) ||
-          !/^[a-f0-9]{64}$/.test(res.proof) ||
-          !timingSafeEqual(Buffer.from(res.proof), Buffer.from(proof('server')))
+          !/^[a-f0-9]{64}$/.test(serverProof) ||
+          !timingSafeEqual(Buffer.from(serverProof), Buffer.from(proof('server')))
         ) {
           throw new ContractError(E.AUTH_FAILED, 'Local endpoint could not prove possession of the shared secret.');
         }
@@ -497,7 +637,7 @@ export class DaemonClient {
     return this.opening;
   }
 
-  invalidate(gen: any) {
+  invalidate(gen: number): void {
     if (gen!==this.sessionGen) return;
     this._stopHeartbeat();
     this.lifetime?.abort();
@@ -508,15 +648,15 @@ export class DaemonClient {
     this.cachedFullStates.clear();
   }
 
-  markDelivered(receipt: any, attachGen: any) {
+  markDelivered(receipt: DeliveredReceipt | Record<string, unknown> | null | undefined, attachGen: number): boolean {
     if (this.closed || !this.token || attachGen!==this.sessionGen) return false;
     if (!receipt || typeof receipt!=='object') return false;
-    const { daemon_instance_id, job_id, final_event_seq, detail }=receipt;
+    const { daemon_instance_id, job_id, final_event_seq, detail }=receipt as Record<string, unknown>;
     if (
       typeof daemon_instance_id!=='string' || !daemon_instance_id ||
       daemon_instance_id!==this.daemonInstanceId ||
       typeof job_id!=='string' || !job_id ||
-      !Number.isSafeInteger(final_event_seq) || final_event_seq<1
+      typeof final_event_seq!=='number' || !Number.isSafeInteger(final_event_seq) || final_event_seq<1
     ) {
       return false;
     }
@@ -528,32 +668,32 @@ export class DaemonClient {
         daemon_instance_id,
         job_id,
         final_event_seq,
-        ...(detail!==undefined ? { detail } : {}),
+        ...(detail && typeof detail === 'object' ? { detail: detail as { state?: unknown; effects?: unknown } } : {}),
       });
       if (this.deliveredReceipts.length>64) this.deliveredReceipts.shift();
     }
     return true;
   }
 
-  markDeliveredQueries(seqs: any, attachGen: any) {
+  markDeliveredQueries(seqs: Iterable<unknown>, attachGen: number): void {
     if (this.closed || !this.token || !this.daemonInstanceId || attachGen!==this.sessionGen) return;
     for (const seq of seqs) {
-      if (!Number.isSafeInteger(seq) || seq<1) continue;
+      if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq<1) continue;
       this.deliveredQuerySeqs.add(seq);
       if (this.deliveredQuerySeqs.size>512) this.deliveredQuerySeqs.delete(Math.min(...this.deliveredQuerySeqs));
     }
   }
 
-  markStateAck(ack: any, attachGen: any) {
+  markStateAck(ack: StateAckInput | Record<string, unknown> | null | undefined, attachGen: number): boolean {
     if (this.closed || !this.token || attachGen!==this.sessionGen) return false;
     if (!ack || typeof ack!=='object') return false;
-    const { daemonInstanceId, epoch, rev, anchorRev, isDelta=false, source=null }=ack;
+    const { daemonInstanceId, epoch, rev, anchorRev, isDelta=false, source=null }=ack as Record<string, unknown>;
     if (
       typeof daemonInstanceId!=='string' || !daemonInstanceId ||
       daemonInstanceId!==this.daemonInstanceId ||
-      !Number.isSafeInteger(epoch) || epoch<0 ||
-      !Number.isSafeInteger(rev) || rev<1 ||
-      !Number.isSafeInteger(anchorRev) || anchorRev<1
+      typeof epoch!=='number' || !Number.isSafeInteger(epoch) || epoch<0 ||
+      typeof rev!=='number' || !Number.isSafeInteger(rev) || rev<1 ||
+      typeof anchorRev!=='number' || !Number.isSafeInteger(anchorRev) || anchorRev<1
     ) {
       return false;
     }
@@ -569,19 +709,19 @@ export class DaemonClient {
       epoch,
       rev,
       anchorRev,
-      source,
+      source: typeof source === 'string' ? source : null,
     };
     return true;
   }
 
-  recordStdioEmit({ frames=1, chars=0, bytes=0 }={}) {
+  recordStdioEmit({ frames=1, chars=0, bytes=0 }={}): void {
     if (this.closed) return;
     if (Number.isFinite(frames) && frames>0) this.pendingStdio.frames+=frames;
     if (Number.isFinite(chars) && chars>0) this.pendingStdio.chars+=chars;
     if (Number.isFinite(bytes) && bytes>0) this.pendingStdio.bytes+=bytes;
   }
 
-  recordReceiptOutcome(outcome: any,instance=this.daemonInstanceId) {
+  recordReceiptOutcome(outcome: string, instance: string | null = this.daemonInstanceId): void {
     if (this.closed || !this.daemonInstanceId || instance!==this.daemonInstanceId || !receiptOutcomes.has(outcome)) return;
     this.receiptTotals[outcome]=(this.receiptTotals[outcome]??0)+1;
     this.receiptDirty=true;
@@ -596,15 +736,15 @@ export class DaemonClient {
     requestId = null,
     isError = false,
     instance = this.daemonInstanceId,
-  }: Record<string, any> = {}) {
+  }: BridgeTimingInput = {}): void {
     if (this.closed || !this.daemonInstanceId || instance !== this.daemonInstanceId) return;
     const resolvedE2e = typeof e2eMs === 'number' && Number.isFinite(e2eMs) && e2eMs >= 0 ? e2eMs : null;
     const resolvedFlush = typeof flushMs === 'number' && Number.isFinite(flushMs) && flushMs >= 0 ? flushMs : null;
     if (resolvedE2e === null && resolvedFlush === null) return;
-    const resolvedSeq = Number.isSafeInteger(seq) && seq >= 1
+    const resolvedSeq = typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 1
       ? (this.bridgeTimingSeq = Math.max(this.bridgeTimingSeq, seq))
       : ++this.bridgeTimingSeq;
-    const sample = {
+    const sample: BridgeTimingSample = {
       seq: resolvedSeq,
       ...(resolvedFlush !== null ? { flush_ms: Number(resolvedFlush.toFixed(3)) } : {}),
       ...(resolvedE2e !== null ? { e2e_ms: Number(resolvedE2e.toFixed(3)) } : {}),
@@ -619,8 +759,8 @@ export class DaemonClient {
     if (this.pendingBridgeTiming.length > 128) this.pendingBridgeTiming.shift();
   }
 
-  takeStdioMetrics() {
-    const batch: Record<string, any> = this.pendingStdio;
+  takeStdioMetrics(): StdioMetricsBatch | null {
+    const batch: StdioMetricsBatch = { ...this.pendingStdio };
     const hasTiming=this.pendingBridgeTiming.length>0;
     if (!batch.frames && !batch.chars && !batch.bytes && !this.receiptDirty && !hasTiming) return null;
     this.pendingStdio={frames:0,chars:0,bytes:0};
@@ -645,14 +785,14 @@ export class DaemonClient {
     return batch;
   }
 
-  async consume(attachment: any, gen: any) {
+  async consume(attachment: AttachStreamResponse | null, gen: number): Promise<void> {
     const body = attachment?.body;
     if (!body || typeof body[Symbol.asyncIterator] !== 'function') {
       this.invalidate(gen);
       return;
     }
     const idleTimeoutMs = this._resolveAttachIdleTimeoutMs(attachment);
-    const iter = body[Symbol.asyncIterator]();
+    const iter = body[Symbol.asyncIterator]!();
     let lostReason: string | null = null;
     try {
       while (!this.closed && gen === this.sessionGen) {
@@ -702,7 +842,7 @@ export class DaemonClient {
     }
   }
 
-  _rememberDispatchedKey(requestId: any, instanceId: any) {
+  _rememberDispatchedKey(requestId: string, instanceId: string | null): void {
     if (this.dispatchedKeys.has(requestId)) return;
     this.dispatchedKeys.set(requestId, instanceId);
     if (this.dispatchedKeys.size > 512) {
@@ -710,11 +850,13 @@ export class DaemonClient {
     }
   }
 
-  async _postAuthenticated(path: string, data: Record<string, any>, { signal, onAttachment, onEnvelope }: Record<string, any> = {}) {
-    const { name, args } = data;
+  async _postAuthenticated(path: string, data: Record<string, unknown>, { signal, onAttachment, onEnvelope }: DaemonCallOptions = {}): Promise<Record<string, unknown>> {
+    const name = typeof data.name === 'string' ? data.name : '';
+    const args = data.args && typeof data.args === 'object' ? (data.args as Record<string, unknown>) : undefined;
+    const action = typeof args?.action === 'string' ? args.action : '';
     const isReadOnlyMemory = name === 'memory' && (
-      ['recall', 'world_get', 'project_status', 'knowledge_search'].includes(args?.action) ||
-      (args?.action === 'commitments' && (!args?.op || args.op === 'list'))
+      ['recall', 'world_get', 'project_status', 'knowledge_search'].includes(action) ||
+      (action === 'commitments' && (!args?.op || args.op === 'list'))
     );
     const read = path === '/metrics' || name === 'status' || name === 'get_events' || isReadOnlyMemory;
     const targetlessStop = name === 'stop' && args?.job_id === undefined && args?.plan_id === undefined;
@@ -724,7 +866,7 @@ export class DaemonClient {
         ? args.request_id
         : null;
     let previous = this.daemonInstanceId;
-    let lastLostErr = null;
+    let lastLostErr: unknown = null;
     for (let attempt = 0; ; attempt++) {
       try {
         await this.attach({ allowAutostart: !lastLostErr });
@@ -748,7 +890,7 @@ export class DaemonClient {
       }
       if (lastLostErr && targetlessStop) throw lastLostErr;
       previous = instance;
-      let payload = data;
+      let payload: Record<string, unknown> = data;
       const useCompact = path === '/call' && this.desktopCompact && (name === 'run_script' || name === 'get_events' || name === 'status');
       const useStateAck = path === '/call' && this.desktopCompact && (name === 'run_script' || name === 'get_events');
       const includeDelivered = path === '/call' && name === 'get_events' && this.deliveredReceipts.length > 0;
@@ -788,13 +930,18 @@ export class DaemonClient {
         if (keyId) this.dispatchedKeys.delete(keyId);
         if (res && typeof res === 'object' && '_compact_envelope' in res) {
           const { _compact_envelope: envelope, ...cleanRes } = res;
-          onEnvelope?.(envelope);
+          if (envelope && typeof envelope === 'object') {
+            onEnvelope?.(envelope as CompactEnvelope);
+          }
           onAttachment?.(gen, instance);
           return cleanRes;
         }
         onAttachment?.(gen, instance);
         return res;
-      } catch (err: any) {
+      } catch (err: unknown) {
+        const errObj = asDaemonError(err);
+        const errCode = typeof errObj.code === 'string' ? errObj.code : '';
+        const errMsg = typeof errObj.message === 'string' ? errObj.message : '';
         if (stdioBatch) {
           if (stdioBatch.receipt_outcomes && this.daemonInstanceId===instance) this.receiptDirty=true;
           if (stdioBatch.bridge_timing?.samples?.length && this.daemonInstanceId===instance) {
@@ -806,8 +953,8 @@ export class DaemonClient {
         }
         if (keyId && recordedNow) {
           const preExecFailure =
-            (err.code === E.NOT_CONNECTED && err.details?.reason === 'ECONNREFUSED') ||
-            (err.fromDaemon === true && [
+            (errCode === E.NOT_CONNECTED && errObj.details?.reason === 'ECONNREFUSED') ||
+            (errObj.fromDaemon === true && ([
               E.AUTH_FAILED,
               E.BAD_ARGUMENT,
               E.API_UNKNOWN,
@@ -816,12 +963,12 @@ export class DaemonClient {
               E.BODY_BUSY,
               E.REQUEST_CONFLICT,
               E.NOT_CONNECTED,
-            ].includes(err.code));
+            ] as string[]).includes(errCode));
           if (preExecFailure) this.dispatchedKeys.delete(keyId);
         }
-        const lost = err.code === E.AUTH_FAILED || (!err.fromDaemon && err.code === E.NOT_CONNECTED) ||
-          (err.code === E.INTERRUPTED && (!this.token || gen !== this.sessionGen || this.lifetime?.signal.aborted ||
-            name === 'get_events' || err.message.startsWith('Receipt transport closed')));
+        const lost = errCode === E.AUTH_FAILED || (!errObj.fromDaemon && errCode === E.NOT_CONNECTED) ||
+          (errCode === E.INTERRUPTED && (!this.token || gen !== this.sessionGen || this.lifetime?.signal.aborted ||
+            name === 'get_events' || errMsg.startsWith('Receipt transport closed')));
         if (!lost || signal?.aborted || this.closed) throw err;
         this.invalidate(gen);
         if (attempt || (!read && ['say', 'run_script'].includes(name) && !args?.request_id)) {
@@ -829,9 +976,9 @@ export class DaemonClient {
         }
         this._emitDiagnostic('reconnect_retry', {
           request_id: typeof args?.request_id === 'string' ? args.request_id : null,
-          tool: typeof name === 'string' ? name : null,
+          tool: name || null,
           path,
-          code: typeof err?.code === 'string' ? err.code : null,
+          code: errCode || null,
           daemonInstanceId: instance ?? null,
         });
         if (targetlessStop) lastLostErr = err;
@@ -839,17 +986,17 @@ export class DaemonClient {
     }
   }
 
-  async call(name: any, args = {}, options = {}) {
+  async call(name: string, args: Record<string, unknown> = {}, options: DaemonCallOptions = {}): Promise<Record<string, unknown>> {
     if (!getMcpTool(name)) throw new ContractError(E.API_UNKNOWN, 'Unknown MCP tool.', {hint:apiHint});
     return this._postAuthenticated('/call', { name, args }, options);
   }
 
-  metrics(options: Record<string, any> = {}) {
+  metrics(options: DaemonMetricsOptions = {}): Promise<Record<string, unknown>> {
     const { format, ...reqOptions } = options ?? {};
     return this._postAuthenticated('/metrics', format ? { format } : {}, reqOptions);
   }
 
-  async close() {
+  async close(): Promise<void> {
     this.closed = true;
     this._stopHeartbeat();
     this.handshakeAbort?.abort();
@@ -861,8 +1008,9 @@ export class DaemonClient {
         }
         await this.post('/detach', {}, AbortSignal.timeout(2000));
       }
-    } catch (err: any) {
-      if (![E.NOT_CONNECTED, E.INTERRUPTED, E.AUTH_FAILED, E.TIMEOUT].includes(err?.code)) throw err;
+    } catch (err: unknown) {
+      const errCode = typeof asDaemonError(err).code === 'string' ? (asDaemonError(err).code as string) : '';
+      if (!([E.NOT_CONNECTED, E.INTERRUPTED, E.AUTH_FAILED, E.TIMEOUT] as string[]).includes(errCode)) throw err;
     } finally {
       this.invalidate(this.sessionGen);
     }

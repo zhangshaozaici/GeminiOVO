@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { AUTONOMY_TIERS } from '../../dist/body/autonomy-stack.js';
 import { CONNECTION_STATES as C, EFFECT_CERTAINTY as FX, ERROR_CODES as E, LIMITS } from '../../dist/contracts/index.js';
 import { DaemonCore, EventLog, MemoryStore, isAttentionEvent } from '../../dist/daemon/index.js';

@@ -1,5 +1,14 @@
 import { AUTONOMY_TIERS, classifyReceipt, ContractError, EFFECT_CERTAINTY as FX, ERROR_CODES as E, type TraceRecordInput } from '../contracts/index.js';
 import { createMutationRecord } from '../body/index.js';
+import {
+  asRecord,
+  asString,
+  getErrorMessage,
+  type ActionReceipt,
+  type DaemonBodyPortLike,
+  type MutationRecordLike,
+  type UnknownRecord,
+} from './types.js';
 
 export const REVOKE_REASONS = Object.freeze({
   PREEMPTED: 'preempted',
@@ -15,43 +24,55 @@ function normalizeRevokeReason(reason: unknown, fallback: RevokeReason = REVOKE_
   return VALID_REVOKE_REASONS.has(reason as string) ? (reason as RevokeReason) : fallback;
 }
 
-export function withMutationEvidence(receipt: any, op: any): any {
-  const pending = op.mutationRecord.hasPendingMutation();
-  const fenced = op.hasActiveWriteFence();
+export interface ArbiterOpContext {
+  mutationRecord?: MutationRecordLike | null;
+  hasActiveWriteFence?: () => boolean;
+}
+
+export function withMutationEvidence<T>(receipt: T, op: ArbiterOpContext): T | ActionReceipt {
+  const pending = op.mutationRecord?.hasPendingMutation() === true;
+  const fenced = op.hasActiveWriteFence?.() === true;
+  const rec = asRecord(receipt);
   if (!pending && !fenced) {
     // Missing target damage attribution alone is not an unsettled item or block write.
-    if (receipt?.reason === 'unconfirmed_hit' && receipt.shotsFired === 0 && receipt.effects === FX.UNKNOWN &&
-      !classifyReceipt({ ...receipt, effects: FX.CONFIRMED }).isUnknown) {
-      return { ...receipt, status: 'blocked', effects: FX.CONFIRMED };
+    if (rec?.reason === 'unconfirmed_hit' && rec.shotsFired === 0 && rec.effects === FX.UNKNOWN &&
+      !classifyReceipt({ ...rec, effects: FX.CONFIRMED }).isUnknown) {
+      return { ...rec, status: 'blocked', effects: FX.CONFIRMED };
     }
     return receipt;
   }
-  return { ...receipt, effects: FX.UNKNOWN, dispatch: receipt?.dispatch === 'sent' ? 'sent' : 'inDoubt',
-    ...(receipt?.wholeCallNotSent && { wholeCallNotSent: false }),
-    ...(pending && { hasPendingMutation: true }), ...(fenced && { fenced: true }) };
+  return { ...(rec ?? {}), effects: FX.UNKNOWN, dispatch: rec?.dispatch === 'sent' ? 'sent' : 'inDoubt',
+    ...(rec?.wholeCallNotSent ? { wholeCallNotSent: false } : {}),
+    ...(pending ? { hasPendingMutation: true } : {}), ...(fenced ? { fenced: true } : {}) };
 }
 
-function pausedReceipt(source: any, mutationRecord: any): any {
+function pausedReceipt(source: UnknownRecord, mutationRecord: MutationRecordLike): ActionReceipt {
   const { inputsSent, hasConfirmed, observedPose, edits } = mutationRecord.summary();
-  const didWrite = hasConfirmed || Object.values(source.edits ?? edits).some((count: any) => count > 0);
+  const sourceEdits = asRecord(source.edits) ?? edits;
+  const didWrite = hasConfirmed || Object.values(sourceEdits).some((count) => typeof count === 'number' && count > 0);
   const tracked = didWrite || inputsSent > 0 || observedPose !== null || source.basis === 'observed_pose';
-  const receipt = { ...source, status: source.status ?? 'blocked', reason: 'paused_by_reflex',
-    ...(source.reason === 'write_fence' && { fenced: true }) };
-  const unknown = classifyReceipt({ ...receipt, hasPendingMutation: receipt.hasPendingMutation ?? (tracked ? false : undefined) }).isUnknown;
+  const receipt: ActionReceipt = { ...source, status: source.status ?? 'blocked', reason: 'paused_by_reflex',
+    ...(source.reason === 'write_fence' ? { fenced: true } : {}) };
+  const hasPendingMut = typeof receipt.hasPendingMutation === 'boolean' ? receipt.hasPendingMutation : (tracked ? false : undefined);
+  const unknown = classifyReceipt({ ...receipt, hasPendingMutation: hasPendingMut }).isUnknown;
   return {
     ...receipt,
     effects: unknown ? FX.UNKNOWN : (!didWrite && tracked ? FX.CONFIRMED : source.effects ?? FX.CONFIRMED),
     dispatch: unknown ? (source.dispatch === 'sent' ? 'sent' : 'inDoubt')
       : (didWrite || (!tracked && source.dispatch === 'sent') ? 'sent' : 'notSent'),
-    ...(didWrite && source.wholeCallNotSent && { wholeCallNotSent: false }),
-    ...(observedPose && !source.pos && { pos: observedPose }),
-    ...(Object.keys(edits).length && { edits: { ...edits, ...source.edits } }),
+    ...(didWrite && source.wholeCallNotSent ? { wholeCallNotSent: false } : {}),
+    ...(observedPose && !source.pos ? { pos: observedPose } : {}),
+    ...(Object.keys(edits).length ? { edits: { ...edits, ...(asRecord(source.edits) ?? {}) } } : {}),
   };
 }
 
 export interface WriteAbortController extends AbortController {
   _pausedByReflex?: boolean;
   _revokeReason?: RevokeReason | null;
+}
+
+export interface BodyWriteContext extends BodyLease {
+  hasActiveWriteFence?: () => boolean;
 }
 
 export interface BodyLease {
@@ -69,25 +90,25 @@ export interface BodyLease {
   yieldRequested: boolean;
   yieldReason: string | null;
   yieldQuerySeq: number | null;
-  write: Promise<any> | null;
+  write: Promise<unknown> | null;
   writeController: WriteAbortController | null;
-  cleanup: Promise<any> | null;
+  cleanup: Promise<void> | null;
   pausePromise: Promise<void> | null;
   pauseResolve: (() => void) | null;
   pauses: number;
   revoked: boolean;
   revokeReason: RevokeReason | null;
   guard: () => void;
-  lastWriteError?: any;
-  mutationRecord?: any;
-  hazard?: any;
-  target?: any;
+  lastWriteError?: unknown;
+  mutationRecord?: MutationRecordLike | null;
+  hazard?: string | null;
+  target?: unknown;
   priority?: string;
 }
 
 // A lease fences both RPC entry and each subsequent physical step inside a compound action.
 export class ActionArbiter {
-  body: any;
+  body: DaemonBodyPortLike;
   cleanupMs: number;
   onAvailable: (() => void) | undefined;
   onTrace: ((input: TraceRecordInput) => void) | undefined;
@@ -95,10 +116,10 @@ export class ActionArbiter {
   dirty: boolean;
   lease: BodyLease | null;
   pausedLease: BodyLease | null;
-  revoking: Promise<any> | null;
+  revoking: Promise<unknown> | null;
 
   constructor(
-    body: any,
+    body: DaemonBodyPortLike,
     {
       cleanupMs = 2000,
       onAvailable,
@@ -243,15 +264,20 @@ export class ActionArbiter {
     return true;
   }
 
-  hasActiveWriteFence(mutationRecord: any): boolean {
+  hasActiveWriteFence(mutationRecord: MutationRecordLike | null): boolean {
     if (typeof this.body?.hasActiveWriteFence === 'function') {
       return this.body.hasActiveWriteFence(mutationRecord) === true;
     }
     return this.body.verifier?.hasActiveWriteFence?.(mutationRecord) === true;
   }
 
-  async execute(lease: BodyLease, write: boolean, operation: (ctx: any) => any, op: Record<string, any> = {}): Promise<any> {
-    const mutationRecord = write ? (op.mutationRecord ??= createMutationRecord()) : null;
+  async execute<T = ActionReceipt>(
+    lease: BodyLease,
+    write: boolean,
+    operation: (ctx: BodyWriteContext) => Promise<T> | T,
+    op: ArbiterOpContext = {},
+  ): Promise<T | ActionReceipt> {
+    const mutationRecord: MutationRecordLike | null = write ? (op.mutationRecord ??= createMutationRecord()) : null;
     if (write) op.hasActiveWriteFence = () => this.hasActiveWriteFence(mutationRecord);
     lease.guard();
     if (!write) return operation(lease);
@@ -272,7 +298,7 @@ export class ActionArbiter {
     lease.mutationRecord = mutationRecord;
     const writeController: WriteAbortController = new AbortController();
     const writeSignal = AbortSignal.any([lease.signal, writeController.signal]);
-    const writeCtx = {
+    const writeCtx: BodyWriteContext = {
       ...lease,
       hasActiveWriteFence: op.hasActiveWriteFence,
       signal: writeSignal,
@@ -288,22 +314,27 @@ export class ActionArbiter {
     const work = Promise.resolve().then(() => { writeCtx.guard(); return operation(writeCtx); });
     lease.write = work;
     lease.writeController = writeController;
-    let result: any;
-    let err: any = null;
+    let result: T | ActionReceipt | undefined;
+    let err: unknown = null;
     let hasError = false;
     try {
       result = withMutationEvidence(await work, op);
-    } catch (e) {
+    } catch (e: unknown) {
       err = e;
       hasError = true;
-      const details = withMutationEvidence(err?.details, op);
-      if (details !== err?.details && err instanceof Error) (err as any).details = details;
+      const errObj = err as Error & { details?: unknown };
+      const details = withMutationEvidence(errObj?.details, op);
+      if (details !== errObj?.details && err instanceof Error) {
+        (err as Error & { details?: unknown }).details = details;
+      }
     } finally {
       if (lease.write === work) {
         lease.write = null;
         lease.writeController = null;
       }
     }
+    const resultRec = asRecord(result);
+    const resultReason = asString(resultRec?.reason);
     if (writeController._pausedByReflex && !lease.signal.aborted) {
       while (lease.pausePromise) {
         await lease.pausePromise;
@@ -320,19 +351,21 @@ export class ActionArbiter {
       if (!hasError) {
         if (
           wasPreempted &&
-          result &&
-          typeof result === 'object' &&
-          ['interrupted', 'aborted', 'paused_by_reflex'].includes(result.reason)
+          resultRec &&
+          resultReason &&
+          ['interrupted', 'aborted', 'paused_by_reflex'].includes(resultReason) &&
+          mutationRecord
         ) {
-          return pausedReceipt(result, mutationRecord);
+          return pausedReceipt(resultRec, mutationRecord);
         }
-        return result;
+        return result as T | ActionReceipt;
       }
       if (!wasPreempted) {
         lease.lastWriteError = err;
         throw err;
       }
-      return pausedReceipt(err?.details ?? {}, mutationRecord);
+      const errDetails = asRecord((err as { details?: unknown } | null)?.details) ?? {};
+      return pausedReceipt(errDetails, mutationRecord!);
     }
     if (hasError) {
       lease.lastWriteError = err;
@@ -340,13 +373,13 @@ export class ActionArbiter {
     }
     if (
       lease.revokeReason === REVOKE_REASONS.PREEMPTED &&
-      result &&
-      typeof result === 'object' &&
-      (result.reason === 'interrupted' || result.reason === 'aborted')
+      resultRec &&
+      (resultReason === 'interrupted' || resultReason === 'aborted') &&
+      mutationRecord
     ) {
-      return pausedReceipt(result, mutationRecord);
+      return pausedReceipt(resultRec, mutationRecord);
     }
-    return result;
+    return result as T | ActionReceipt;
   }
   async waitForResume(lease: BodyLease): Promise<void> {
     while (lease.pausePromise) await lease.pausePromise;
@@ -391,7 +424,7 @@ export class ActionArbiter {
           let released = false;
           if (typeof this.body.releaseControlKeys === 'function') {
             try {
-              const rel = await Promise.resolve().then(() => this.body.releaseControlKeys({ abortDig: true }));
+              const rel = await Promise.resolve().then(() => this.body.releaseControlKeys?.({ abortDig: true }));
               released = rel !== false;
             } catch {
               released = false;
@@ -409,7 +442,7 @@ export class ActionArbiter {
             fastTimer = undefined;
             if (settled === true) {
               try {
-                const postRel = await Promise.resolve().then(() => this.body.releaseControlKeys({ abortDig: true }));
+                const postRel = await Promise.resolve().then(() => this.body.releaseControlKeys?.({ abortDig: true }));
                 if (postRel !== false) return true;
               } catch {
                 // Fall through to full stopControls()
@@ -417,21 +450,22 @@ export class ActionArbiter {
             }
           }
           const [clean] = await Promise.all([
-            Promise.resolve().then(() => this.body.stopControls()),
+            Promise.resolve().then(() => this.body.stopControls?.()),
             pending?.catch(() => {}),
           ]);
           return clean;
         };
         const clean = await Promise.race([
           fastCleanup(),
-          new Promise((_, reject) => {
+          new Promise<never>((_, reject) => {
             timer = setTimeout(() => reject(new Error('Body cleanup deadline expired.')), this.cleanupMs);
           }),
         ]);
         if (clean !== true) throw new Error('Body did not acknowledge stop.');
         return !lease.signal.aborted && lease.epoch === this.body.epoch;
-      } catch (err: any) {
-        this.markDirty(err?.message ?? 'suspend_cleanup_failed', lease);
+      } catch (err: unknown) {
+        const msg = getErrorMessage(err);
+        this.markDirty(msg || 'suspend_cleanup_failed', lease);
         lease.revoked = true;
         lease.revokeReason = REVOKE_REASONS.PHYSICAL_FAILURE;
         lease.controller.abort();
@@ -442,7 +476,7 @@ export class ActionArbiter {
           lease.pauseResolve = null;
           resolve?.();
         }
-        throw new ContractError(E.BODY_DIRTY, err.message, { details: { effects: 'unknown' } });
+        throw new ContractError(E.BODY_DIRTY, msg, { details: { effects: 'unknown' } });
       } finally {
         clearTimeout(fastTimer);
         clearTimeout(timer);
@@ -559,10 +593,11 @@ export class ActionArbiter {
                   timer = setTimeout(() => reject(new Error('Body cleanup deadline expired.')), this.cleanupMs);
                 }),
               ]);
-            } catch (err: any) {
-              this.markDirty(err?.message ?? 'revoke_overlay_cleanup_failed', lease);
+            } catch (err: unknown) {
+              const msg = getErrorMessage(err);
+              this.markDirty(msg || 'revoke_overlay_cleanup_failed', lease);
               lease.revokeReason = REVOKE_REASONS.PHYSICAL_FAILURE;
-              throw new ContractError(E.BODY_DIRTY, err.message, { details: { effects: 'unknown' } });
+              throw new ContractError(E.BODY_DIRTY, msg, { details: { effects: 'unknown' } });
             } finally {
               clearTimeout(timer);
             }
@@ -584,22 +619,23 @@ export class ActionArbiter {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         if (priorRevoking) await priorRevoking.catch(() => {});
-        const [clean] = await Promise.race<any>([
+        const [clean] = await Promise.race<[unknown, unknown, unknown]>([
           Promise.all([
-            Promise.resolve().then(() => this.body.stopControls()),
+            Promise.resolve().then(() => this.body.stopControls?.()),
             pending?.catch(() => {}),
             overlayPending?.catch(() => {}),
           ]),
-          new Promise((_, reject) => {
+          new Promise<never>((_, reject) => {
             timer = setTimeout(() => reject(new Error('Body cleanup deadline expired.')), this.cleanupMs);
           }),
         ]);
         if (clean !== true) throw new Error('Body did not acknowledge stop.');
-      } catch (err: any) {
-        this.markDirty(err?.message ?? 'revoke_cleanup_failed', lease);
+      } catch (err: unknown) {
+        const msg = getErrorMessage(err);
+        this.markDirty(msg || 'revoke_cleanup_failed', lease);
         lease.revokeReason = REVOKE_REASONS.PHYSICAL_FAILURE;
         if (overlay) overlay.revokeReason = REVOKE_REASONS.PHYSICAL_FAILURE;
-        throw new ContractError(E.BODY_DIRTY, err.message, { details: { effects: 'unknown' } });
+        throw new ContractError(E.BODY_DIRTY, msg, { details: { effects: 'unknown' } });
       } finally {
         clearTimeout(timer);
         if (overlay && this.lease === overlay) this.lease = null;

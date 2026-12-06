@@ -13,6 +13,7 @@ import {
   classifyOwnerOrder,
   classifyTier1Query,
   isOwnerDirectiveOrCorrection,
+  type MissionProgressLike,
 } from './chat/intent-classifier.js';
 import {
   mentionsItemOrResource,
@@ -36,8 +37,26 @@ import {
   sanitizeChatLine,
   separation,
 } from './chat/templates.js';
-import { CommitmentVerifier, detectCommitmentRequest } from './chat/commitment-verifier.js';
-import { collectTacticalTransitionSightings, resolveObservationFrame } from './chat/tactical-narrator.js';
+import {
+  CommitmentVerifier,
+  detectCommitmentRequest,
+  type CommitmentStoreLike,
+} from './chat/commitment-verifier.js';
+import {
+  collectTacticalTransitionSightings,
+  resolveObservationFrame,
+  type TacticalNarratorFrame,
+} from './chat/tactical-narrator.js';
+import {
+  asArray,
+  asNumber,
+  asRecord,
+  asString,
+  type CommandPolicyLike,
+  type Point3,
+  type SnapshotLike,
+  type UnknownRecord,
+} from './types.js';
 
 export { classifyOwnerOrder, isOwnerDirectiveOrCorrection };
 
@@ -50,24 +69,288 @@ const PICKUP_WINDOW_MS = 900;
 const OFFER_WINDOW_MS = 6000;
 const RECENT_LINES = 4;
 
+function getMethod(target: unknown, key: string): ((...args: unknown[]) => unknown) | null {
+  const rec = asRecord(target);
+  const fn = rec?.[key];
+  if (typeof fn !== 'function') return null;
+  return (...args: unknown[]): unknown => fn.apply(rec, args);
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === 'object' || typeof value === 'function') &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
+
+export interface OwnerChatBodyPort {
+  snapshot?: () => SnapshotLike | null | undefined;
+  dimension?: () => string | null | undefined;
+  slotSnapshot?: () => unknown;
+  chat?: (text: string) => unknown;
+  driver?: unknown;
+}
+
+export interface OwnerChatCommandPolicyPort {
+  dispatchPlainChat?(text: string, send: (line: string) => unknown): unknown;
+}
+
+export interface OwnerChatEventsPort {
+  markQueryLocalAcked?(seq: number, safeText?: string | null, opts?: { answered?: boolean }): boolean;
+  clearQueryLocalAcked?(seq: number): unknown;
+  clearPendingLocalAnswers?(): unknown;
+}
+
+export interface OwnerChatStopLatchPort {
+  halted?: boolean;
+}
+
+export interface OwnerChatLeaseLike {
+  action?: string | null;
+  tier?: number;
+}
+
+export interface OwnerChatArbiterPort {
+  lease?: OwnerChatLeaseLike | null;
+  pausedLease?: unknown;
+  revoking?: unknown;
+  dirty?: boolean;
+  acquire(
+    jobId: string,
+    epoch: number,
+    tier?: number,
+    opts?: { nonPreemptible?: boolean; action?: string | null; requestId?: string | null },
+  ): unknown;
+  release(lease: unknown): void;
+}
+
+export interface OwnerChatJobLike {
+  stepPlaybook?: unknown;
+  stepSilent?: boolean;
+  yieldRequested?: boolean;
+  inputSummary?: UnknownRecord | null;
+}
+
+export interface OwnerChatProfileMetaLike {
+  username?: string;
+  ownerAck?: unknown;
+  ambientChat?: unknown;
+}
+
+export interface OwnerChatIssueLike {
+  reason?: string | null;
+  at?: number | null;
+}
+
+export interface OwnerChatAnchorLike {
+  pos?: Point3 | null;
+  dimension?: string | null;
+  radius?: number;
+  x?: number;
+  y?: number;
+  z?: number;
+}
+
+export interface OwnerChatMetricsPort {
+  recordCompanionChat?(input?: { kind?: string; latencyMs?: number; duringJob?: boolean }): void;
+}
+
+export interface ChatMessageLike {
+  name?: unknown;
+  text?: unknown;
+  uuid?: unknown;
+  silent?: unknown;
+  whisper?: unknown;
+  channel?: unknown;
+  epoch?: unknown;
+}
+
+export interface OwnerQueryEventLike {
+  seq: number;
+}
+
+export interface PendingAckBox {
+  seq: number | null;
+  safeText: string;
+  epoch: number | undefined;
+}
+
+export interface DeferredSpawnAckPayload {
+  category: string;
+  queryText: string;
+  epoch: number | undefined;
+  createdAt: number;
+  chatKind: string;
+  ownerName: string | null;
+}
+
+export interface DeferredSpawnAckEntry extends DeferredSpawnAckPayload {
+  seq: number;
+}
+
+export interface OwnerQueryPrepResult {
+  local_acked: boolean;
+  answered: boolean;
+  kind: string;
+  local_answered?: boolean;
+  tier1Answered?: boolean;
+  local_ack_text?: string;
+  pendingAckBox?: PendingAckBox;
+  deferred?: DeferredSpawnAckPayload;
+  epoch?: number | undefined;
+  createdAt?: number;
+  ownerName?: string | null;
+}
+
+export interface EnvironmentEventLike {
+  type?: unknown;
+  silent?: unknown;
+  prev?: unknown;
+  weather?: unknown;
+  dayPhase?: unknown;
+  uuid?: unknown;
+  player?: unknown;
+  awayMs?: unknown;
+  entityId?: unknown;
+  biome?: unknown;
+  pos?: unknown;
+}
+
+export interface DropPacketLike {
+  type?: unknown;
+  entityId?: unknown;
+  drop?: unknown;
+  self?: unknown;
+  item?: unknown;
+  count?: unknown;
+  countKnown?: unknown;
+  inventorySeq?: unknown;
+}
+
+interface SocialBufferEntry {
+  name: string;
+  role: string;
+  text: string;
+  channel: string;
+  at: number;
+  dedupeKey: string;
+}
+
+interface TrackedDropEntry {
+  at: number;
+  [key: string]: unknown;
+}
+
+interface TrackedPickupEntry {
+  entityId: number | string;
+  item: string;
+  count?: number;
+  countKnown?: boolean;
+  inventorySeq: number;
+  spawn?: TrackedDropEntry;
+  at: number;
+  silent: boolean;
+}
+
+interface OwnerOfferState {
+  at: number;
+  pos: Point3;
+  label: string;
+  qty: number | null;
+}
+
+interface MicroExpressionOpts {
+  entityId?: number | string | null;
+  ownerName?: string | null;
+}
+
+interface FactEvidence {
+  lines: string[];
+  silent?: unknown;
+  prev?: unknown;
+  expression?: MicroExpressionOpts;
+  count?: number;
+  entityId?: number | string;
+  inventorySeq?: number;
+}
+
+interface FactCandidate {
+  kind: string;
+  subject: unknown;
+  evidence: FactEvidence;
+  significance: number;
+  expiresAt: number;
+}
+
+interface SnapshotContext {
+  snap: SnapshotLike | null;
+  pos: Point3 | null;
+  posStr: string | null;
+  dimRaw: string | null;
+  dimLabel: string | null;
+  dimPrefix: string;
+  activeJob: OwnerChatJobLike | null;
+  halted: boolean;
+  actionLabel: string | null;
+  playbookLabel: string | null;
+  activity: string;
+  inWater: boolean;
+  breathState: string | null;
+  activeReflex: UnknownRecord | null;
+  bodySituation: string | null;
+  hp: number | null;
+  food: number | null;
+  healthSummary: string | null;
+  nearbyHostiles: unknown[];
+  recentIssue: string | null;
+}
+
+export interface OwnerChatControllerOptions {
+  getBody?: () => OwnerChatBodyPort | null | undefined;
+  getCommandPolicy?: () => OwnerChatCommandPolicyPort | CommandPolicyLike | null | undefined;
+  getEvents?: () => OwnerChatEventsPort | null | undefined;
+  getStopLatch?: () => OwnerChatStopLatchPort | null | undefined;
+  getArbiter?: () => OwnerChatArbiterPort | null | undefined;
+  getActiveJob?: () => OwnerChatJobLike | null | undefined;
+  getActiveMissionProgress?: () => MissionProgressLike | null | undefined;
+  getProfileMeta?: () => OwnerChatProfileMetaLike | null | undefined;
+  getState?: () => string | null | undefined;
+  getEpoch?: () => number | null | undefined;
+  isClosed?: () => boolean;
+  isDisconnecting?: () => boolean;
+  isReflexTransition?: () => boolean;
+  getLastIssue?: () => OwnerChatIssueLike | null | undefined;
+  getBaseAnchor?: () => OwnerChatAnchorLike | Point3 | UnknownRecord | null | undefined;
+  getMetrics?: () => OwnerChatMetricsPort | null | undefined;
+  getMemoryStore?: () => CommitmentStoreLike | null | undefined;
+  getWorldKey?: () => string;
+  ownerAck?: boolean;
+  ownerAckCooldownMs?: number;
+  ambientChat?: boolean;
+  ambientCooldownMs?: number;
+  ownerAwayThresholdMs?: number;
+  clock?: () => number;
+}
+
 export class OwnerChatController {
-  getBody: (() => any) | undefined;
-  getCommandPolicy: (() => any) | undefined;
-  getEvents: (() => any) | undefined;
-  getStopLatch: (() => any) | undefined;
-  getArbiter: (() => any) | undefined;
-  getActiveJob: (() => any) | undefined;
-  getActiveMissionProgress: () => any;
-  getProfileMeta: (() => any) | undefined;
-  getState: (() => any) | undefined;
-  getEpoch: (() => any) | undefined;
+  getBody: (() => OwnerChatBodyPort | null | undefined) | undefined;
+  getCommandPolicy: (() => OwnerChatCommandPolicyPort | CommandPolicyLike | null | undefined) | undefined;
+  getEvents: (() => OwnerChatEventsPort | null | undefined) | undefined;
+  getStopLatch: (() => OwnerChatStopLatchPort | null | undefined) | undefined;
+  getArbiter: (() => OwnerChatArbiterPort | null | undefined) | undefined;
+  getActiveJob: (() => OwnerChatJobLike | null | undefined) | undefined;
+  getActiveMissionProgress: () => MissionProgressLike | null | undefined;
+  getProfileMeta: (() => OwnerChatProfileMetaLike | null | undefined) | undefined;
+  getState: (() => string | null | undefined) | undefined;
+  getEpoch: (() => number | null | undefined) | undefined;
   isClosed: () => boolean;
   isDisconnecting: () => boolean;
   isReflexTransition: () => boolean;
-  getLastIssue: () => any;
-  getBaseAnchor: () => any;
-  getMetrics: () => any;
-  getMemoryStore: () => any;
+  getLastIssue: () => OwnerChatIssueLike | null | undefined;
+  getBaseAnchor: () => OwnerChatAnchorLike | Point3 | UnknownRecord | null | undefined;
+  getMetrics: () => OwnerChatMetricsPort | null | undefined;
+  getMemoryStore: () => CommitmentStoreLike | null | undefined;
   getWorldKey: () => string;
   ownerAck: boolean;
   ownerAckCooldownMs: number;
@@ -75,26 +358,26 @@ export class OwnerChatController {
   ambientCooldownMs: number;
   ownerAwayThresholdMs: number;
   clock: () => number;
-  deferredSpawnAcks: Map<any, any>;
+  deferredSpawnAcks: Map<number, DeferredSpawnAckEntry>;
   _lastOwnerAckAt: number;
   _lastWireChatAt: number;
   _lastAmbientAt: number;
   _lastSocialAt: number;
   _recentLines: string[];
-  _socialBuffer: any[];
+  _socialBuffer: SocialBufferEntry[];
   readonly _commitmentVerifier: CommitmentVerifier;
   _containerTotals: Map<string, Map<string, number>>;
   _seen!: Set<string>;
   _ownerPresence!: Map<string, number>;
-  _drops!: Map<any, any>;
-  _pickups!: Map<any, any>;
+  _drops!: Map<number | string, TrackedDropEntry>;
+  _pickups!: Map<number | string, TrackedPickupEntry>;
   _weather!: string | null;
   _biome!: string | null;
   _night!: boolean;
-  _offer: any;
+  _offer!: OwnerOfferState | null;
   _inventory!: { seq: number; counts: Map<string, number> } | null;
   _gain!: { seq: number; before: number; at: number; counts: Map<string, number> } | null;
-  _candidate: any;
+  _candidate!: FactCandidate | null;
 
   constructor({
     getBody,
@@ -121,32 +404,7 @@ export class OwnerChatController {
     ambientCooldownMs = DEFAULT_AMBIENT_COOLDOWN_MS,
     ownerAwayThresholdMs = DEFAULT_OWNER_AWAY_THRESHOLD_MS,
     clock = Date.now,
-  }: {
-    getBody?: () => any;
-    getCommandPolicy?: () => any;
-    getEvents?: () => any;
-    getStopLatch?: () => any;
-    getArbiter?: () => any;
-    getActiveJob?: () => any;
-    getActiveMissionProgress?: () => any;
-    getProfileMeta?: () => any;
-    getState?: () => any;
-    getEpoch?: () => any;
-    isClosed?: () => boolean;
-    isDisconnecting?: () => boolean;
-    isReflexTransition?: () => boolean;
-    getLastIssue?: () => any;
-    getBaseAnchor?: () => any;
-    getMetrics?: () => any;
-    getMemoryStore?: () => any;
-    getWorldKey?: () => string;
-    ownerAck?: boolean;
-    ownerAckCooldownMs?: number;
-    ambientChat?: boolean;
-    ambientCooldownMs?: number;
-    ownerAwayThresholdMs?: number;
-    clock?: () => number;
-  } = {}) {
+  }: OwnerChatControllerOptions = {}) {
     this.getBody = getBody;
     this.getCommandPolicy = getCommandPolicy;
     this.getEvents = getEvents;
@@ -216,7 +474,7 @@ export class OwnerChatController {
     return mentionsItemOrResource(q);
   }
 
-  classifyTier1(queryText: any, { skipStopCheck = false }: { skipStopCheck?: boolean } = {}): string | null {
+  classifyTier1(queryText: unknown, { skipStopCheck = false }: { skipStopCheck?: boolean } = {}): string | null {
     return classifyTier1Query(queryText, {
       skipStopCheck,
       mentionsItemOrResource: (q) => this._mentionsItemOrResource(q),
@@ -240,14 +498,22 @@ export class OwnerChatController {
     if (!this.canSpeak({ lane, now })) return 'blocked';
     const body = this.getBody?.();
     if (typeof body?.chat !== 'function') return 'failed';
+    const chatFn = body.chat.bind(body);
     const previousWire = this._lastWireChatAt;
     const previousAmbient = this._lastAmbientAt;
     try {
       const policy = this.getCommandPolicy?.();
-      const dispatch = (line: any) => body.chat(line);
-      const res = policy ? policy.dispatchPlainChat(safeText, dispatch) : dispatch(safeText);
+      const dispatch = (line: string): unknown => chatFn(line);
+      let res: unknown;
+      if (policy) {
+        const dispatchPlainChat = getMethod(policy, 'dispatchPlainChat');
+        if (!dispatchPlainChat) return 'failed';
+        res = dispatchPlainChat(safeText, dispatch);
+      } else {
+        res = dispatch(safeText);
+      }
       this.recordSpeech({ lane, now });
-      if (res && typeof res.then === 'function') {
+      if (isThenable(res)) {
         Promise.resolve(res).then(
           () => {
             this._rememberLine(safeText);
@@ -268,18 +534,19 @@ export class OwnerChatController {
     }
   }
 
-  _markEventLocalAcked(seq: any, safeText: string, { answered = false }: { answered?: boolean } = {}): boolean {
+  _markEventLocalAcked(seq: number, safeText: string, { answered = false }: { answered?: boolean } = {}): boolean {
     return Boolean(this.getEvents?.()?.markQueryLocalAcked?.(seq, safeText, { answered: Boolean(answered) }));
   }
 
-  _clearEventLocalAcked(seq: any): void {
+  _clearEventLocalAcked(seq: number): void {
     this.getEvents?.()?.clearQueryLocalAcked?.(seq);
   }
 
-  _snapshotContext() {
+  _snapshotContext(): SnapshotContext {
     const body = this.getBody?.();
-    let snap = null;
+    let snap: SnapshotLike | null = null;
     try { snap = body?.snapshot?.() ?? null; } catch {}
+    const snapRec = asRecord(snap);
     const pos = isValidPoint(snap?.pos) ? snap.pos : null;
     const posStr = formatCoords(pos);
     let dimRaw = snap?.dimension ?? null;
@@ -293,12 +560,12 @@ export class OwnerChatController {
     const stopLatch = this.getStopLatch?.();
     const activeAction = arbiter?.lease?.action ?? null;
     const actionLabel = activeAction ? (ACTION_ZH[activeAction] ?? null) : null;
-    const playbookId = activeJob?.stepPlaybook ?? activeJob?.inputSummary?.playbook ?? null;
+    const playbookId = asString(activeJob?.stepPlaybook) ?? asString(asRecord(activeJob?.inputSummary)?.playbook) ?? null;
     const playbookLabel = playbookId ? (PLAYBOOK_ZH[playbookId] ?? `正在处理${playbookId}这摊事`) : null;
     const inWater = snap?.inWater === true;
-    const breathState = typeof snap?.breathState === 'string' ? snap.breathState : null;
-    const activeReflex = snap?.activeReflex && typeof snap.activeReflex === 'object' ? snap.activeReflex : null;
-    let bodySituation = null;
+    const breathState = typeof snapRec?.breathState === 'string' ? snapRec.breathState : null;
+    const activeReflex = asRecord(snapRec?.activeReflex);
+    let bodySituation: string | null = null;
     if (breathState === 'danger' || activeReflex?.hazard === 'drowning') {
       bodySituation = '正赶紧往水面上躲着喘气';
     } else if (breathState === 'recovering') {
@@ -316,8 +583,8 @@ export class OwnerChatController {
       bodySituation ??
       actionLabel ??
       (activeJob ? (playbookLabel ?? '正在忙手头的活') : halted ? '已经收手，在等你' : '手头空闲着');
-    const hp = Number.isFinite(snap?.health) ? Math.round(snap.health) : null;
-    const food = Number.isFinite(snap?.food) ? Math.round(snap.food) : null;
+    const hp = typeof snap?.health === 'number' && Number.isFinite(snap.health) ? Math.round(snap.health) : null;
+    const food = typeof snap?.food === 'number' && Number.isFinite(snap.food) ? Math.round(snap.food) : null;
     const healthSummary =
       hp === 20
         ? food !== null && food < 16
@@ -328,7 +595,7 @@ export class OwnerChatController {
           : hp !== null
             ? `血量 ${hp}/20`
             : null;
-    const nearbyHostiles = Array.isArray(snap?.nearby) ? snap.nearby.filter((e: any) => isHostileEntity(e, undefined)) : [];
+    const nearbyHostiles = asArray(snapRec?.nearby).filter((e) => isHostileEntity(e, undefined));
     const issue = this.getLastIssue?.();
     const rawIssue = !activeJob && issue?.reason && this.clock() - (issue.at ?? 0) <= 30_000 ? issue.reason : null;
     const recentIssue = humanizeIssueReason(rawIssue);
@@ -356,50 +623,61 @@ export class OwnerChatController {
     };
   }
 
-  _readInventoryCounts() {
+  _readInventoryCounts(): { counts: Map<string, number>; emptySlots: number | null; stale: boolean } | null {
     const body = this.getBody?.();
-    let raw = null;
+    let raw: unknown = null;
     try {
-      raw = typeof body?.slotSnapshot === 'function' ? body.slotSnapshot() : (body?.driver?.slotSnapshot?.() ?? null);
+      if (typeof body?.slotSnapshot === 'function') {
+        raw = body.slotSnapshot();
+      } else {
+        const driverSlotSnapshot = getMethod(body?.driver, 'slotSnapshot');
+        raw = driverSlotSnapshot ? driverSlotSnapshot() : null;
+      }
     } catch {}
-    const stale = Boolean(raw?.stale);
-    const slots = Array.isArray(raw) ? raw : Array.isArray(raw?.slots) ? raw.slots : null;
+    const rawRec = asRecord(raw);
+    const stale = Boolean(rawRec?.stale);
+    const slots = Array.isArray(raw) ? raw : Array.isArray(rawRec?.slots) ? rawRec.slots : null;
     if (slots) {
-      const counts = new Map();
+      const counts = new Map<string, number>();
       let emptySlots = 0;
       for (let slot = 5; slot <= 45; slot++) {
-        const stack = slots[slot];
-        if (!stack?.name) {
+        const stack = asRecord(slots[slot]);
+        const stackName = asString(stack?.name);
+        if (!stackName) {
           if (slot >= 9 && slot <= 44) emptySlots++;
           continue;
         }
-        const cleanName = String(stack.name).replace(/^minecraft:/, '');
-        counts.set(cleanName, (counts.get(cleanName) ?? 0) + (stack.count ?? 1));
+        const cleanName = stackName.replace(/^minecraft:/, '');
+        counts.set(cleanName, (counts.get(cleanName) ?? 0) + (asNumber(stack?.count) ?? 1));
       }
       return { counts, emptySlots, stale };
     }
-    let snap = null;
+    let snap: SnapshotLike | null = null;
     try { snap = body?.snapshot?.() ?? null; } catch {}
-    if (snap?.inventory && typeof snap.inventory === 'object') {
+    const snapRec = asRecord(snap);
+    const invRec = asRecord(snap?.inventory);
+    if (invRec) {
       const counts = new Map<string, number>();
-      for (const [name, cnt] of Object.entries(snap.inventory)) {
-        if ((cnt as number) > 0) counts.set(String(name).replace(/^minecraft:/, ''), cnt as number);
+      for (const [name, cnt] of Object.entries(invRec)) {
+        const num = asNumber(cnt);
+        if (num !== undefined && num > 0) counts.set(name.replace(/^minecraft:/, ''), num);
       }
-      if (snap.equipment && typeof snap.equipment === 'object') {
-        for (const armorKey of ['head', 'torso', 'legs', 'feet']) {
-          const worn = snap.equipment[armorKey];
+      const eqRec = asRecord(snap?.equipment);
+      if (eqRec) {
+        for (const armorKey of ['head', 'torso', 'legs', 'feet'] as const) {
+          const worn = eqRec[armorKey];
           if (typeof worn === 'string' && worn) {
             const cleanWorn = worn.replace(/^minecraft:/, '');
             counts.set(cleanWorn, (counts.get(cleanWorn) ?? 0) + 1);
           }
         }
       }
-      return { counts, emptySlots: Number.isFinite(snap.emptySlots) ? snap.emptySlots : null, stale: Boolean(snap.stale) };
+      return { counts, emptySlots: asNumber(snapRec?.emptySlots) ?? null, stale: Boolean(snapRec?.stale) };
     }
     return null;
   }
 
-  _summarizeInventory(queryText: any): string | null {
+  _summarizeInventory(queryText: unknown): string | null {
     const inv = this._readInventoryCounts();
     if (!inv) return null;
     return summarizeInventory({
@@ -411,7 +689,7 @@ export class OwnerChatController {
     });
   }
 
-  _summarizeGear(ctx: any, queryText: any): string | null {
+  _summarizeGear(ctx: SnapshotContext, queryText: unknown): string | null {
     return summarizeGear({
       snap: ctx.snap,
       queryText,
@@ -419,9 +697,12 @@ export class OwnerChatController {
     });
   }
 
-  _summarizeContainers(queryText: any): string | null {
-    let records;
-    try { records = this.getBody?.()?.knownContainers?.(32); } catch {}
+  _summarizeContainers(queryText: unknown): string | null {
+    let records: unknown;
+    try {
+      const knownContainers = getMethod(this.getBody?.(), 'knownContainers');
+      records = knownContainers ? knownContainers(32) : undefined;
+    } catch {}
     if (!Array.isArray(records)) return null;
     return summarizeContainers({
       records,
@@ -432,19 +713,22 @@ export class OwnerChatController {
     });
   }
 
-  _summarizeLocation(queryText: any, ctx: any): string | null {
+  _summarizeLocation(queryText: unknown, ctx: SnapshotContext): string | null {
     const q = String(queryText ?? '');
     const anchor = this.getBaseAnchor?.() ?? null;
-    const anchorPos = anchor ? (anchor.pos ?? anchor) : null;
-    const hasHome = Boolean(anchor && isValidPoint(anchorPos));
-    const anchorDim = hasHome && anchor.dimension ? String(anchor.dimension).replace(/^minecraft:/, '') : null;
+    const anchorRec = asRecord(anchor);
+    const rawAnchorPos = anchorRec ? (anchorRec.pos ?? anchorRec) : null;
+    const anchorPos = isValidPoint(rawAnchorPos) ? rawAnchorPos : null;
+    const hasHome = Boolean(anchorRec && anchorPos);
+    const anchorDimStr = asString(anchorRec?.dimension);
+    const anchorDim = hasHome && anchorDimStr ? anchorDimStr.replace(/^minecraft:/, '') : null;
     const curDim = ctx.dimRaw ? String(ctx.dimRaw).replace(/^minecraft:/, '') : null;
     const sameDim = !anchorDim || anchorDim === curDim;
     const dist =
-      hasHome && ctx.pos && sameDim
+      hasHome && anchorPos && ctx.pos && sameDim
         ? Math.round(Math.hypot(ctx.pos.x - anchorPos.x, ctx.pos.y - anchorPos.y, ctx.pos.z - anchorPos.z))
         : null;
-    const radius = Number.isFinite(anchor?.radius) ? anchor.radius : 24;
+    const radius = asNumber(anchorRec?.radius) ?? 24;
     const inHome = dist !== null && dist <= radius;
 
     if (HOME_CHECK_RE.test(q)) {
@@ -473,9 +757,10 @@ export class OwnerChatController {
     return this._pickLine(`我在${place}。`, `在这儿：${place}。`);
   }
 
-  buildTier1Outcome(category: string, queryText: any): { text: string | null; answered: boolean } {
+  buildTier1Outcome(category: string, queryText: unknown): { text: string | null; answered: boolean } {
+    const q = String(queryText ?? '');
     const ctx = this._snapshotContext();
-    let reply = null;
+    let reply: string | null = null;
     switch (category) {
       case 'containers':
         reply = this._summarizeContainers(queryText);
@@ -485,8 +770,8 @@ export class OwnerChatController {
         break;
       case 'vitals': {
         if (
-          (ctx.hp === null && /血|生命值|\b(?:hp|health)\b/i.test(queryText)) ||
-          (ctx.food === null && /饱食|饥饿|饿|\b(?:food|hunger)\b/i.test(queryText))
+          (ctx.hp === null && /血|生命值|\b(?:hp|health)\b/i.test(q)) ||
+          (ctx.food === null && /饱食|饥饿|饿|\b(?:food|hunger)\b/i.test(q))
         ) {
           break;
         }
@@ -508,12 +793,24 @@ export class OwnerChatController {
         break;
       case 'mission_quota': {
         const mp = this.getActiveMissionProgress?.();
-        if (!mp || !Number.isFinite(mp.target) || mp.target <= 0 || !Number.isFinite(mp.confirmed)) break;
+        if (
+          !mp ||
+          typeof mp.target !== 'number' ||
+          !Number.isFinite(mp.target) ||
+          mp.target <= 0 ||
+          typeof mp.confirmed !== 'number' ||
+          !Number.isFinite(mp.confirmed)
+        ) {
+          break;
+        }
         const item = mp.item ? formatItemZh(mp.item) : '';
         const unit = mp.item === 'diamond' ? '颗' : '个';
         const goal = `${item ? `${item} ` : ''}${mp.target} ${unit}`;
         const confirmed = Math.max(0, mp.confirmed);
-        const remaining = Number.isFinite(mp.remaining) ? Math.max(0, mp.remaining) : Math.max(0, mp.target - confirmed);
+        const remaining =
+          typeof mp.remaining === 'number' && Number.isFinite(mp.remaining)
+            ? Math.max(0, mp.remaining)
+            : Math.max(0, mp.target - confirmed);
         reply =
           remaining !== 0 || confirmed < mp.target
             ? this._pickLine(
@@ -560,11 +857,11 @@ export class OwnerChatController {
     return { text, answered: Boolean(text) };
   }
 
-  buildTier1Reply(category: string, queryText: any): string | null {
+  buildTier1Reply(category: string, queryText: unknown): string | null {
     return this.buildTier1Outcome(category, queryText).text;
   }
 
-  triggerMicroExpression(kind: string, { entityId = null, ownerName = null }: { entityId?: any; ownerName?: string | null } = {}): boolean {
+  triggerMicroExpression(kind: string, { entityId = null, ownerName = null }: MicroExpressionOpts = {}): boolean {
     if (kind !== 'turn' && kind !== 'wave' && kind !== 'nod') return false;
     if (this.isClosed() || this.isDisconnecting() || this.getState?.() !== C.READY) return false;
     const stopLatch = this.getStopLatch?.();
@@ -573,26 +870,30 @@ export class OwnerChatController {
     const arbiter = this.getArbiter?.();
     if (!arbiter || arbiter.lease || arbiter.pausedLease || arbiter.revoking || arbiter.dirty) return false;
     const body = this.getBody?.();
-    if (typeof body?.express !== 'function') return false;
+    const expressFn = getMethod(body, 'express');
+    if (!expressFn) return false;
 
-    let resolvedEntityId = entityId;
+    let resolvedEntityId: number | string | null = entityId;
     if (resolvedEntityId == null && ownerName) {
       try {
-        const list = body.nearbyEntities?.(16) ?? body.snapshot?.()?.nearby ?? [];
-        const target = Array.isArray(list)
-          ? list.find((e) => e && e.type === 'player' && (e.username ?? e.name) === ownerName)
-          : null;
-        if (target?.id != null) resolvedEntityId = target.id;
+        const nearbyEntitiesFn = getMethod(body, 'nearbyEntities');
+        const list = nearbyEntitiesFn ? nearbyEntitiesFn(16) : asRecord(body?.snapshot?.())?.nearby;
+        if (Array.isArray(list)) {
+          const target = list
+            .map((e) => asRecord(e))
+            .find((e) => e && e.type === 'player' && (e.username ?? e.name) === ownerName);
+          if (typeof target?.id === 'number' || typeof target?.id === 'string') resolvedEntityId = target.id;
+        }
       } catch {}
     }
 
-    let lease = null;
+    let lease: unknown = null;
     try {
       lease = arbiter.acquire('express', this.getEpoch?.() ?? 0, AUTONOMY_TIERS.IDLE_AUTONOMY, {
         nonPreemptible: false,
         action: 'express',
       });
-      return Boolean(body.express(kind, { ...(resolvedEntityId != null ? { entityId: resolvedEntityId } : {}) }));
+      return Boolean(expressFn(kind, { ...(resolvedEntityId != null ? { entityId: resolvedEntityId } : {}) }));
     } catch {
       return false;
     } finally {
@@ -602,7 +903,7 @@ export class OwnerChatController {
 
   _dispatchAckChat({
     safeText,
-    epoch = this.getEpoch?.(),
+    epoch = this.getEpoch?.() ?? undefined,
     now = this.clock(),
     seq = null,
     pendingAckBox = null,
@@ -612,18 +913,18 @@ export class OwnerChatController {
     withTurnExpression = false,
   }: {
     safeText: string;
-    epoch?: any;
+    epoch?: number | undefined;
     now?: number;
-    seq?: any;
-    pendingAckBox?: any;
+    seq?: number | null;
+    pendingAckBox?: PendingAckBox | null;
     chatKind?: string | null;
     metricStartAt?: number;
     ownerName?: string | null;
     withTurnExpression?: boolean;
-  }) {
+  }): 'blocked' | 'failed' | 'pending' | 'sent' {
     const prevOwnerAckAt = this._lastOwnerAckAt;
-    const getSeq = () => pendingAckBox?.seq ?? seq;
-    const finishSuccess = (at: any) => {
+    const getSeq = (): number | null => pendingAckBox?.seq ?? seq;
+    const finishSuccess = (at: number): void => {
       const targetSeq = getSeq();
       if (this.isClosed() || (epoch != null && this.getEpoch?.() !== epoch)) {
         if (!this.isClosed() && targetSeq != null) this._clearEventLocalAcked(targetSeq);
@@ -651,15 +952,17 @@ export class OwnerChatController {
   }
 
   prepareOwnerQuery(
-    msg: any,
+    msg: ChatMessageLike | null | undefined,
     {
       epoch,
       isSpawning = false,
       stopChecked = false,
       order = stopChecked ? null : classifyOwnerOrder(msg?.text),
-    }: { epoch?: any; isSpawning?: boolean; stopChecked?: boolean; order?: string | null } = {},
-  ) {
+    }: { epoch?: unknown; isSpawning?: boolean; stopChecked?: boolean; order?: string | null } = {},
+  ): OwnerQueryPrepResult {
     const now = this.clock();
+    const resolvedEpoch = asNumber(epoch);
+    const ownerName = asString(msg?.name) ?? null;
     this._candidate = null;
     this._recordMetric('owner_query');
     if (!this._isOwnerAckEnabled() || msg?.silent === true) {
@@ -679,20 +982,20 @@ export class OwnerChatController {
           local_acked: false,
           answered: false,
           kind: 'tier1_deferred_spawn',
-          deferred: { category: tier1Category, queryText: text, epoch, createdAt: now, chatKind: 'tier1_factual', ownerName: msg?.name ?? null },
+          deferred: { category: tier1Category, queryText: text, epoch: resolvedEpoch, createdAt: now, chatKind: 'tier1_factual', ownerName },
         };
       }
       const { text: safeText, answered } = this.buildTier1Outcome(tier1Category, text);
       if (!answered || !safeText) return { local_acked: false, answered: false, kind: 'tier1_empty' };
-      const targetEpoch = epoch ?? this.getEpoch?.();
-      const pendingAckBox = { seq: null, safeText, epoch: targetEpoch };
+      const targetEpoch = resolvedEpoch ?? this.getEpoch?.() ?? undefined;
+      const pendingAckBox: PendingAckBox = { seq: null, safeText, epoch: targetEpoch };
       const status = this._dispatchAckChat({
         safeText,
         epoch: targetEpoch,
         now,
         pendingAckBox,
         chatKind: 'tier1_factual',
-        ownerName: msg?.name ?? null,
+        ownerName,
         withTurnExpression: true,
       });
       if (status === 'failed') return { local_acked: false, answered: false, kind: 'tier1_send_failed' };
@@ -703,10 +1006,14 @@ export class OwnerChatController {
       return { local_acked: true, answered: true, local_ack_text: safeText, kind: 'tier1' };
     }
 
-    return { local_acked: false, answered: false, kind: 'defer_to_brain', epoch, createdAt: now, ownerName: msg?.name ?? null };
+    return { local_acked: false, answered: false, kind: 'defer_to_brain', epoch: resolvedEpoch, createdAt: now, ownerName };
   }
 
-  afterQueryAppended(event: any, msg: any, prep: any): void {
+  afterQueryAppended(
+    event: OwnerQueryEventLike | null | undefined,
+    msg: ChatMessageLike | null | undefined,
+    prep: OwnerQueryPrepResult | null | undefined,
+  ): void {
     if (!event || !prep) return;
     if (prep.pendingAckBox) {
       prep.pendingAckBox.seq = event.seq;
@@ -716,15 +1023,15 @@ export class OwnerChatController {
       return;
     }
     if (prep.kind === 'defer_to_brain') {
-      this.triggerMicroExpression('turn', { ownerName: msg?.name ?? null });
+      this.triggerMicroExpression('turn', { ownerName: asString(msg?.name) ?? null });
     }
   }
 
   flushDeferredSpawnAcks(): void {
     if (!this.deferredSpawnAcks.size) return;
     if (this.getState?.() !== C.READY || this.isClosed() || this.isDisconnecting()) return;
-    const curEpoch = this.getEpoch?.();
-    const byCategory = new Map();
+    const curEpoch = this.getEpoch?.() ?? undefined;
+    const byCategory = new Map<string | number, DeferredSpawnAckEntry>();
     for (const item of this.deferredSpawnAcks.values()) {
       if (item.epoch === curEpoch) byCategory.set(item.category ?? item.seq, item);
     }
@@ -752,21 +1059,23 @@ export class OwnerChatController {
     this.deferredSpawnAcks.clear();
   }
 
-  cancelPendingAcks({ replyTo = null, clearAll = false }: { replyTo?: any; clearAll?: boolean } = {}): void {
+  cancelPendingAcks({ replyTo = null, clearAll = false }: { replyTo?: unknown; clearAll?: unknown } = {}): void {
     if (clearAll) {
       this.deferredSpawnAcks.clear();
-    } else if (replyTo != null) {
+    } else if (typeof replyTo === 'number') {
       this.deferredSpawnAcks.delete(replyTo);
     }
   }
 
   _silent(): boolean {
     const job = this.getActiveJob?.();
-    return Boolean(job?.stepSilent || job?.inputSummary?.params?.silent === true || job?.yieldRequested);
+    const params = asRecord(asRecord(job?.inputSummary)?.params);
+    return Boolean(job?.stepSilent || params?.silent === true || job?.yieldRequested);
   }
 
   canSpeak({ lane = 'ambient', silent = false, now = this.clock() }: { lane?: string; silent?: boolean; now?: number } = {}): boolean {
     const arbiter = this.getArbiter?.();
+    const leaseTier = arbiter?.lease?.tier;
     if (
       silent ||
       this.getState?.() !== C.READY ||
@@ -776,7 +1085,7 @@ export class OwnerChatController {
       arbiter?.dirty ||
       arbiter?.revoking ||
       this.isReflexTransition() ||
-      arbiter?.lease?.tier <= AUTONOMY_TIERS.COMBAT_DEFENSE ||
+      (leaseTier !== undefined && leaseTier <= AUTONOMY_TIERS.COMBAT_DEFENSE) ||
       now - this._lastWireChatAt < LIMITS.SAY_MIN_INTERVAL_MS
     ) {
       return false;
@@ -796,7 +1105,7 @@ export class OwnerChatController {
     this._candidate = null;
   }
 
-  _offerFact(kind: string, subject: any, evidence: any, significance: number, episode: any): void {
+  _offerFact(kind: string, subject: unknown, evidence: FactEvidence, significance: number, episode: unknown): void {
     if (!this._isAmbientEnabled()) return;
     const key = JSON.stringify([kind, subject, episode]);
     if (this._seen.has(key)) return;
@@ -804,7 +1113,7 @@ export class OwnerChatController {
     if (this._seen.size > 128) this._seen.delete(this._seen.values().next().value!);
     if (this._silent() || evidence.silent) return;
     const now = this.clock();
-    if (this._candidate?.expiresAt <= now) this._candidate = null;
+    if (this._candidate && this._candidate.expiresAt <= now) this._candidate = null;
     if (!this._candidate) queueMicrotask(() => this._speakFact());
     if (!this._candidate || significance > this._candidate.significance) {
       this._candidate = { kind, subject, evidence, significance, expiresAt: now + FACT_LIFE_MS };
@@ -828,47 +1137,54 @@ export class OwnerChatController {
     if (expression && (status === 'sent' || status === 'pending')) this.triggerMicroExpression('wave', expression);
   }
 
-  handleEnvironment(evt: any): void {
+  handleEnvironment(evt: EnvironmentEventLike): void {
     if (evt.silent === true) return;
     const now = this.clock();
-    if (evt.type === 'weather' && evt.prev !== evt.weather && this._weather !== evt.weather && Object.hasOwn(WEATHER_LINES, evt.weather)) {
-      this._weather = evt.weather;
-      if (evt.weather !== 'clear' || evt.prev === 'rain' || evt.prev === 'thunder') {
-        this._offerFact('weather', evt.weather, { lines: WEATHER_LINES[evt.weather], prev: evt.prev }, 1, now);
+    const evtType = asString(evt.type);
+    if (evtType === 'weather') {
+      const weather = asString(evt.weather);
+      if (weather && evt.prev !== weather && this._weather !== weather && Object.hasOwn(WEATHER_LINES, weather)) {
+        this._weather = weather;
+        if (weather !== 'clear' || evt.prev === 'rain' || evt.prev === 'thunder') {
+          this._offerFact('weather', weather, { lines: WEATHER_LINES[weather], prev: evt.prev }, 1, now);
+        }
       }
-    } else if (evt.type === 'dayPhase') {
-      if (evt.dayPhase === 'dawn' || evt.dayPhase === 'day') this._night = false;
-      if (!this._night && (evt.dayPhase === 'dusk' || evt.dayPhase === 'night')) {
+    } else if (evtType === 'dayPhase') {
+      const dayPhase = asString(evt.dayPhase);
+      if (dayPhase === 'dawn' || dayPhase === 'day') this._night = false;
+      if (!this._night && (dayPhase === 'dusk' || dayPhase === 'night')) {
         this._night = true;
-        this._offerFact('night', 'sky', { lines: AMBIENT_LINES[evt.dayPhase] }, 1, now);
+        this._offerFact('night', 'sky', { lines: AMBIENT_LINES[dayPhase] }, 1, now);
       }
-    } else if (evt.type === 'owner_near') {
-      const key = evt.uuid ?? evt.player ?? 'owner';
-      const away = evt.awayMs ?? now - (this._ownerPresence.get(key) ?? -Infinity);
+    } else if (evtType === 'owner_near') {
+      const key = asString(evt.uuid) ?? asString(evt.player) ?? 'owner';
+      const away = asNumber(evt.awayMs) ?? now - (this._ownerPresence.get(key) ?? -Infinity);
       this._ownerPresence.set(key, now);
       if (away > this.ownerAwayThresholdMs) {
+        const entityId = typeof evt.entityId === 'number' || typeof evt.entityId === 'string' ? evt.entityId : null;
         this._offerFact(
           'greeting',
           key,
-          { lines: AMBIENT_LINES.ownerNear, expression: { entityId: evt.entityId, ownerName: evt.player } },
+          { lines: AMBIENT_LINES.ownerNear, expression: { entityId, ownerName: asString(evt.player) ?? null } },
           3,
           now,
         );
       }
-    } else if (evt.type === 'biome') {
+    } else if (evtType === 'biome') {
       this._observeBiome(evt.biome, evt.pos);
     }
   }
 
-  _observeBiome(biome: any, pos: any): void {
-    if (!biome || this._biome === biome) return;
+  _observeBiome(biome: unknown, pos: unknown): void {
+    const biomeStr = asString(biome);
+    if (!biomeStr || this._biome === biomeStr) return;
     const was = this._biome;
-    this._biome = biome;
-    const label = BIOME_ZH[biome];
-    if (was && Object.hasOwn(BIOME_ZH, biome)) {
+    this._biome = biomeStr;
+    const label = BIOME_ZH[biomeStr];
+    if (was && Object.hasOwn(BIOME_ZH, biomeStr)) {
       this._offerFact(
         'biome',
-        biome,
+        biomeStr,
         { lines: [`到${label}这边啦。`, `换地方啦，这儿是${label}。`] },
         2,
         isValidPoint(pos) ? toCellKey({ x: pos.x / 16, y: 0, z: pos.z / 16 }) : null,
@@ -876,14 +1192,17 @@ export class OwnerChatController {
     }
   }
 
-  handleTacticalTransition(prevFrame: any, nextFrame: any): void {
+  handleTacticalTransition(
+    prevFrame: TacticalNarratorFrame | null | undefined,
+    nextFrame: TacticalNarratorFrame | null | undefined,
+  ): void {
     if (!nextFrame || !this._isAmbientEnabled()) return;
     for (const sighting of collectTacticalTransitionSightings(prevFrame, nextFrame)) {
       this._offerFact('sighting', sighting.name, { lines: sighting.lines, silent: sighting.silent }, sighting.significance, sighting.episode);
     }
   }
 
-  handleObservation(cap: string, args: any, result: any): void {
+  handleObservation(cap: string, args: UnknownRecord | null | undefined, result: unknown): void {
     if (!this._isAmbientEnabled()) return;
     const frame = resolveObservationFrame(this.getBody?.(), cap, args, result, (biome, pos) => this._observeBiome(biome, pos));
     if (frame) this.handleTacticalTransition(null, frame);
@@ -891,18 +1210,21 @@ export class OwnerChatController {
 
   observeCurrentBiome(): void {
     if (!this._isAmbientEnabled()) return;
-    const snapshot = this.getBody!().snapshot();
-    this._observeBiome(snapshot.env?.biome, snapshot.pos);
+    const snapshot = this.getBody?.()?.snapshot?.();
+    const env = asRecord(asRecord(snapshot)?.env);
+    this._observeBiome(env?.biome, snapshot?.pos);
   }
 
-  handleOwnerOffer(msg: any): void {
+  handleOwnerOffer(msg: ChatMessageLike | null | undefined): void {
     if (!this._isAmbientEnabled()) return;
     const offer = /^(?:我)?(给你)?(?:丢|扔|放)了\s*(?:(\d+|一|两|二|三)\s*[个颗块根把份]\s*)?([\p{L}_:]+?)(给你)?[。！!]?$/u.exec(
-      String(msg.text).trim(),
+      String(msg?.text ?? '').trim(),
     );
     if (!offer || (!offer[1] && !offer[4])) return;
-    const player = this.getBody!().trackPlayer?.(msg.name)?.();
-    if (!isValidPoint(player?.pos) || (msg.uuid && player.uuid && msg.uuid !== player.uuid)) return;
+    const trackPlayerFn = getMethod(this.getBody?.(), 'trackPlayer');
+    const tracker = trackPlayerFn ? trackPlayerFn(msg?.name) : null;
+    const player = asRecord(typeof tracker === 'function' ? tracker() : null);
+    if (!isValidPoint(player?.pos) || (msg?.uuid && player?.uuid && msg.uuid !== player.uuid)) return;
     const [, , qty, label] = offer;
     this._offer = {
       at: this.clock(),
@@ -912,14 +1234,20 @@ export class OwnerChatController {
     };
   }
 
-  handleDrop(packet: any, { discarded = false }: { discarded?: boolean } = {}): void {
+  handleDrop(packet: DropPacketLike, { discarded = false }: { discarded?: boolean } = {}): void {
     if (!this._isAmbientEnabled()) return;
-    const { type, entityId = packet.drop?.id, drop } = packet;
+    const dropRec = asRecord(packet.drop);
+    const type = asString(packet.type);
+    const rawEntityId = packet.entityId ?? dropRec?.id;
+    const entityId = typeof rawEntityId === 'number' || typeof rawEntityId === 'string' ? rawEntityId : null;
     const now = this.clock();
     if (entityId == null) return;
     if (type === 'spawn') {
-      this._drops.set(entityId, { ...drop, at: now });
-      if (this._drops.size > 64) this._drops.delete(this._drops.keys().next().value);
+      this._drops.set(entityId, { ...(dropRec ?? {}), at: now });
+      if (this._drops.size > 64) {
+        const oldest = this._drops.keys().next().value;
+        if (oldest !== undefined) this._drops.delete(oldest);
+      }
       return;
     }
     if (type !== 'collect' && type !== 'despawn') return;
@@ -927,37 +1255,57 @@ export class OwnerChatController {
     this._drops.delete(entityId);
     this._pickups.delete(entityId);
     if (type !== 'collect') return;
+    const packetItem = asString(packet.item);
     if (packet.self !== true) {
-      if (this._matchesOffer(spawn, bareName(packet.item), now)) this._offer = null;
+      if (this._matchesOffer(spawn, bareName(packetItem), now)) this._offer = null;
       return;
     }
-    if (discarded || !packet.item || !Number.isSafeInteger(packet.inventorySeq)) return;
-    this._pickups.set(entityId, { ...packet, spawn, at: now, silent: this._silent() });
-    if (this._pickups.size > 16) this._pickups.delete(this._pickups.keys().next().value);
+    const inventorySeq = packet.inventorySeq;
+    if (discarded || !packetItem || typeof inventorySeq !== 'number' || !Number.isSafeInteger(inventorySeq)) return;
+    this._pickups.set(entityId, {
+      entityId,
+      item: packetItem,
+      count: asNumber(packet.count),
+      countKnown: typeof packet.countKnown === 'boolean' ? packet.countKnown : undefined,
+      inventorySeq,
+      spawn,
+      at: now,
+      silent: this._silent(),
+    });
+    if (this._pickups.size > 16) {
+      const oldest = this._pickups.keys().next().value;
+      if (oldest !== undefined) this._pickups.delete(oldest);
+    }
     this._matchPickups(now);
   }
 
   handleInventory(): void {
     const body = this.getBody?.();
     if (typeof body?.slotSnapshot !== 'function') return;
-    const frame = body.slotSnapshot();
-    if (frame.stale || frame.epoch !== this.getEpoch!()) {
+    const frame = asRecord(body.slotSnapshot());
+    if (!frame) return;
+    if (frame.stale || frame.epoch !== this.getEpoch?.()) {
       this._inventory = null;
       this._gain = null;
       this._pickups.clear();
       return;
     }
-    const seq = frame.inventorySeq;
+    const seq = asNumber(frame.inventorySeq);
+    if (seq === undefined) return;
     const prev = this._inventory;
     if (seq === prev?.seq) return;
-    const counts = new Map();
-    for (const slot of frame.slots.slice(9, 46)) {
-      if (slot) counts.set(slot.name, (counts.get(slot.name) ?? 0) + slot.count);
+    const counts = new Map<string, number>();
+    const slots = Array.isArray(frame.slots) ? frame.slots : [];
+    for (const rawSlot of slots.slice(9, 46)) {
+      const slot = asRecord(rawSlot);
+      const name = asString(slot?.name);
+      const count = asNumber(slot?.count);
+      if (name && count !== undefined) counts.set(name, (counts.get(name) ?? 0) + count);
     }
     this._inventory = { seq, counts };
     const now = this.clock();
     if (prev && seq > prev.seq) {
-      const deltas = new Map();
+      const deltas = new Map<string, number>();
       const allNames = new Set([...counts.keys(), ...prev.counts.keys()]);
       for (const name of allNames) {
         const d = (counts.get(name) ?? 0) - (prev.counts.get(name) ?? 0);
@@ -970,14 +1318,14 @@ export class OwnerChatController {
     if (this._isAmbientEnabled()) this._matchPickups(now);
   }
 
-  _detectCommitmentRequest(text: any): { kind: string; item: string | null; count: number; note: string } | null {
+  _detectCommitmentRequest(text: unknown): { kind: string; item: string | null; count: number; note: string } | null {
     return detectCommitmentRequest(text);
   }
 
   _estimateOnlinePlayers(fallback = 2): number {
     try {
-      const snap = this.getBody?.()?.snapshot?.();
-      const nearbyPlayers = (snap?.nearby ?? []).filter((e: any) => e.type === 'player').length;
+      const snap = asRecord(this.getBody?.()?.snapshot?.());
+      const nearbyPlayers = asArray(snap?.nearby).filter((e) => asRecord(e)?.type === 'player').length;
       return Math.max(fallback, nearbyPlayers + 1);
     } catch {
       return fallback;
@@ -989,7 +1337,7 @@ export class OwnerChatController {
    * 2-player / 3+-player / whisper turn-taking, and owner/friend/stranger trust tiers.
    */
   handleSocialChat(
-    msg: any,
+    msg: ChatMessageLike | null | undefined,
     {
       role = 'stranger',
       channel = null,
@@ -1001,7 +1349,7 @@ export class OwnerChatController {
       role?: string;
       channel?: string | null;
       onlinePlayers?: number | null;
-      memoryStore?: any;
+      memoryStore?: CommitmentStoreLike | null;
       worldKey?: string | null;
       allowReply?: boolean;
     } = {},
@@ -1013,7 +1361,7 @@ export class OwnerChatController {
     channel?: string;
     onlinePlayers?: number | null;
     decision?: string;
-    commitment?: any;
+    commitment?: UnknownRecord | null;
     commitmentRequest?: {
       player: string;
       role: string;
@@ -1036,7 +1384,7 @@ export class OwnerChatController {
     if (this._socialBuffer.some((e) => e.dedupeKey === dedupeKey && now - e.at <= 10_000)) {
       return { accepted: false, deduplicated: true, role, channel: resolvedChannel };
     }
-    const entry = { name: sender, role, text, channel: resolvedChannel, at: now, dedupeKey };
+    const entry: SocialBufferEntry = { name: sender, role, text, channel: resolvedChannel, at: now, dedupeKey };
     this._socialBuffer.push(entry);
     if (this._socialBuffer.length > 8) this._socialBuffer.shift();
 
@@ -1045,14 +1393,21 @@ export class OwnerChatController {
       resolvedChannel === 'whisper' || text.toLowerCase().includes(botName) || /^(嗨|你好|哈喽|hello|hi|hey|在吗)/i.test(text);
     const req = detectCommitmentRequest(text);
     const isOrder = classifyOwnerOrder(text) !== null;
-    const players = Number.isFinite(onlinePlayers) ? onlinePlayers : this._estimateOnlinePlayers(2);
+    const players = typeof onlinePlayers === 'number' && Number.isFinite(onlinePlayers) ? onlinePlayers : this._estimateOnlinePlayers(2);
     const store = memoryStore ?? this.getMemoryStore?.();
     const wKey = worldKey ?? this.getWorldKey?.() ?? 'local';
 
     let decision = 'observe_only';
-    let commitment = null;
-    let commitmentRequest = null;
-    let replyText = null;
+    let commitment: UnknownRecord | null = null;
+    let commitmentRequest: {
+      player: string;
+      role: string;
+      kind: string;
+      item: string | null;
+      count: number;
+      note: string;
+    } | null = null;
+    let replyText: string | null = null;
 
     if (role === 'stranger') {
       if (req || isOrder) {
@@ -1066,15 +1421,15 @@ export class OwnerChatController {
       if (req) {
         commitmentRequest = { player: sender, role, kind: req.kind, item: req.item, count: req.count, note: req.note };
         decision = 'commitment_requested';
-        if (resolvedChannel === 'whisper' || players! <= 2 || addressed) {
+        if (resolvedChannel === 'whisper' || players <= 2 || addressed) {
           replyText = `收到，${sender}，你的消息我记在对话里转告一下。`;
         }
-      } else if (resolvedChannel === 'whisper' || players! <= 2 || addressed) {
+      } else if (resolvedChannel === 'whisper' || players <= 2 || addressed) {
         decision = 'friendly_chat';
         replyText = resolvedChannel === 'whisper' ? `收到，${sender}，我在呢。` : `在呢 ${sender}，有需要帮忙随时叫我。`;
       }
     } else if (role === 'owner') {
-      if (req && store) {
+      if (req && store?.addCommitment) {
         commitment = store.addCommitment(wKey, {
           player: sender,
           role,
@@ -1086,7 +1441,7 @@ export class OwnerChatController {
         decision = 'commitment_recorded';
         const label = req.item ? `${req.count}个${formatItemZh(req.item)}` : '这批物资';
         replyText = `记下了，备好${label}交给你后再跟你说。`;
-      } else if (resolvedChannel === 'whisper' || players! <= 2 || addressed) {
+      } else if (resolvedChannel === 'whisper' || players <= 2 || addressed) {
         decision = 'friendly_chat';
         replyText = resolvedChannel === 'whisper' ? `收到，${sender}，我在呢。` : `在呢 ${sender}，有需要帮忙随时叫我。`;
       }
@@ -1119,25 +1474,25 @@ export class OwnerChatController {
     };
   }
 
-  getSocialBuffer() {
+  getSocialBuffer(): Array<{ name: string; role: string; text: string; channel: string; at: number }> {
     return this._socialBuffer.map(({ name, role, text, channel, at }) => ({ name, role, text, channel, at }));
   }
 
-  verifyCommitmentsFromDropReceipt(opts: Parameters<CommitmentVerifier['verifyFromDropReceipt']>[0] = {}, now = this.clock()): any[] {
+  verifyCommitmentsFromDropReceipt(opts: Parameters<CommitmentVerifier['verifyFromDropReceipt']>[0] = {}, now = this.clock()): UnknownRecord[] {
     return this._commitmentVerifier.verifyFromDropReceipt(opts, now);
   }
 
   verifyCommitmentsFromContainerReceipt(
     opts: Parameters<CommitmentVerifier['verifyFromContainerReceipt']>[0] = {},
     now = this.clock(),
-  ): any[] {
+  ): UnknownRecord[] {
     return this._commitmentVerifier.verifyFromContainerReceipt(opts, now);
   }
 
   verifyCommitmentsFromContainerSnapshot(
     opts: Parameters<CommitmentVerifier['verifyFromContainerSnapshot']>[0] = {},
     now = this.clock(),
-  ): any[] {
+  ): UnknownRecord[] {
     return this._commitmentVerifier.verifyFromContainerSnapshot(opts, now);
   }
 
@@ -1155,19 +1510,22 @@ export class OwnerChatController {
       if (!gain || now - gain.at > PICKUP_WINDOW_MS || pickup.inventorySeq < gain.before || pickup.inventorySeq > gain.seq) continue;
       const item = bareName(pickup.item);
       const delta = gain.counts.get(item) ?? 0;
-      const count = pickup.countKnown === false ? 1 : pickup.count;
+      const count = pickup.countKnown === false ? 1 : (pickup.count ?? 0);
       if (!(count > 0 && delta >= count)) continue;
       this._pickups.delete(id);
       gain.counts.set(item, delta - count);
       const { spawn } = pickup;
       const label = formatItemZh(item);
-      const gift =
+      const offer = this._offer;
+      const gift = Boolean(
+        offer &&
         pickup.countKnown !== false &&
         delta === count &&
         spawn?.count === count &&
         this._matchesOffer(spawn, item, now) &&
-        (this._offer.qty === null || this._offer.qty === count) &&
-        ![...this._drops.values()].some((drop) => this._matchesOffer(drop, item, now));
+        (offer.qty === null || offer.qty === count) &&
+        ![...this._drops.values()].some((drop) => this._matchesOffer(drop, item, now)),
+      );
       if (gift) this._offer = null;
       if (gift || isHighValueDrop(item)) {
         this._offerFact(
@@ -1189,28 +1547,59 @@ export class OwnerChatController {
     }
   }
 
-  _matchesOffer(drop: any, item: string, now: number): boolean {
+  _matchesOffer(drop: TrackedDropEntry | undefined, item: string, now: number): boolean {
     const offer = this._offer;
-    return (
+    return Boolean(
       offer &&
       now - offer.at <= OFFER_WINDOW_MS &&
       (offer.label === formatItemZh(item) || bareName(offer.label) === item) &&
       drop?.item === item &&
       isValidPoint(drop.pos) &&
       Math.abs(drop.at - offer.at) <= OFFER_WINDOW_MS &&
-      separation(drop.pos, offer.pos) <= 3
+      separation(drop.pos, offer.pos) <= 3,
     );
   }
 
-  handleMilestone({ playbook, episode, phase, silent, fact }: { playbook?: any; episode?: any; phase?: any; silent?: any; fact?: any }): void {
-    const verified = phase === 'verified';
-    const item = verified && fact?.key === 'item' ? formatItemZh(fact.value) : null;
+  handleMilestone({
+    playbook,
+    episode,
+    phase,
+    silent,
+    fact,
+  }: {
+    playbook?: unknown;
+    episode?: unknown;
+    phase?: unknown;
+    silent?: unknown;
+    fact?: unknown;
+  }): void {
+    const phaseStr = asString(phase) ?? '';
+    const playbookStr = asString(playbook);
+    const factRec = asRecord(fact);
+    const verified = phaseStr === 'verified';
+    const item = verified && factRec?.key === 'item' ? formatItemZh(factRec.value) : null;
+    const table = verified ? DONE_LINES : NEXT_LINES;
     const lines =
-      (verified ? DONE_LINES : NEXT_LINES)[playbook] ?? (item ? [`包里有${item}啦。`, `核过背包了，${item}在里头。`] : null);
-    if (lines) this._offerFact(phase, playbook ?? fact.value, { lines, silent }, verified ? 4 : 3, episode);
+      (playbookStr && Object.hasOwn(table, playbookStr) ? table[playbookStr] : null) ??
+      (item ? [`包里有${item}啦。`, `核过背包了，${item}在里头。`] : null);
+    if (lines) this._offerFact(phaseStr, playbookStr ?? factRec?.value, { lines, silent }, verified ? 4 : 3, episode);
   }
 
-  handlePostCombat({ target, killed, killCredit, escaped, episode, silent }: { target?: any; killed?: boolean; killCredit?: any; escaped?: boolean; episode?: any; silent?: any }): void {
+  handlePostCombat({
+    target,
+    killed,
+    killCredit,
+    escaped,
+    episode,
+    silent,
+  }: {
+    target?: unknown;
+    killed?: boolean;
+    killCredit?: unknown;
+    escaped?: boolean;
+    episode?: unknown;
+    silent?: unknown;
+  }): void {
     const label = hostileLabel(target) ?? '敌怪';
     if (killed === true) {
       this._offerFact(

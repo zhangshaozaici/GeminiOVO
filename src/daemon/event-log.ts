@@ -1,22 +1,23 @@
 import { ATTENTION_EVENT_TYPES, LIMITS, CONNECTION_STATES as C, ERROR_CODES as E, ContractError } from '../contracts/index.js';
+import type { DaemonEventRecord, UnknownRecord } from './types.js';
 
 const attentionTypes = new Set<string>(ATTENTION_EVENT_TYPES);
-export function isAttentionEvent(event: Record<string, any>): boolean {
+export function isAttentionEvent(event: DaemonEventRecord | UnknownRecord): boolean {
   if (event.type==='query') return !event.local_answered && !event.local_answer_pending;
   if (event.type==='job_finished') return !event.plan_id;
   if (event.type==='connection') return event.state===C.OFFLINE;
-  return attentionTypes.has(event.type);
+  return typeof event.type === 'string' && attentionTypes.has(event.type);
 }
 
 export interface EventLogRow {
-  event: Record<string, any>;
+  event: DaemonEventRecord;
   noise: boolean;
   key: string | undefined;
   attentionOnly: boolean;
 }
 
 export interface EventLogPage {
-  events: Record<string, any>[];
+  events: DaemonEventRecord[];
   next_cursor: number;
   gap: boolean;
   dropped: number;
@@ -48,7 +49,7 @@ export class EventLog {
     this.queryListeners=new Set();
     this._maxAttentionCursor=0;
   }
-  append(type: string, data: Record<string, any> = {}, { noise = false, foldKey, attentionOnly = false }: { noise?: boolean; foldKey?: string; attentionOnly?: boolean } = {}): Record<string, any> {
+  append(type: string, data: UnknownRecord = {}, { noise = false, foldKey, attentionOnly = false }: { noise?: boolean; foldKey?: string; attentionOnly?: boolean } = {}): DaemonEventRecord {
     if (['query','death','job_finished'].includes(type)) foldKey=undefined;
     const at=this.clock();
     this.appended++;
@@ -59,8 +60,9 @@ export class EventLog {
     if (old) this.folded++;
     const count=(old?.count ?? 0)+1, seq=++this.seq;
     const clonedData = data && Object.keys(data).length > 0 ? structuredClone(data) : {};
-    const event: Record<string, any> = { ...clonedData,type,at,seq,event_id:'e'+seq, ...(foldKey !== undefined && { count,
-      summary:count===1 ? (data.text??type) : (data.text??type)+' (x'+count+')' }) };
+    const label = typeof data.text === 'string' ? data.text : type;
+    const event: DaemonEventRecord = { ...clonedData,type,at,seq,event_id:'e'+seq, ...(foldKey !== undefined && { count,
+      summary:count===1 ? label : label+' (x'+count+')' }) };
     if (type==='job_finished') event.final_event_seq=seq;
     Object.freeze(event);
     const newRow: EventLogRow = { event, noise, key: foldKey, attentionOnly };
@@ -93,7 +95,7 @@ export class EventLog {
   markQueryLocalAcked(seq: number, safeText?: string | null, { answered = false }: { answered?: boolean } = {}): boolean {
     const row=this.rows.find(r=>r.event.type==='query' && r.event.seq===seq);
     if (!row) return false;
-    const updated: Record<string, unknown> = { ...row.event, local_acked: true, local_answered: Boolean(answered) };
+    const updated: DaemonEventRecord = { ...row.event, local_acked: true, local_answered: Boolean(answered) };
     delete updated.local_answer_pending;
     if (safeText) updated.local_ack_text=safeText;
     row.event=Object.freeze(updated);
@@ -104,7 +106,7 @@ export class EventLog {
     if (idx<0) return false;
     const row=this.rows[idx];
     if (!row.event.local_answer_pending && !row.event.local_acked && !row.event.local_answered) return false;
-    const updated: Record<string, unknown> = { ...row.event, local_acked: false, local_answered: false };
+    const updated: DaemonEventRecord = { ...row.event, local_acked: false, local_answered: false };
     delete updated.local_answer_pending;
     delete updated.local_ack_text;
     if (seq<=this._maxAttentionCursor) {
@@ -148,7 +150,7 @@ export class EventLog {
       ranges.splice(0,2,[1,watermarkHi]);
     }
   }
-  read(after = 0, limit = 50, { attentionFilter }: { attentionFilter?: (event: Record<string, any>) => boolean } = {}): EventLogPage {
+  read(after = 0, limit = 50, { attentionFilter }: { attentionFilter?: (event: DaemonEventRecord) => boolean } = {}): EventLogPage {
     const rows=this.rows.filter(r=>attentionFilter ? attentionFilter(r.event) : !r.attentionOnly);
     const earliestPendingSeq=attentionFilter
       ? this.rows.reduce<number | undefined>((min,r)=>{
@@ -180,9 +182,9 @@ export class EventLog {
     const gap=ranges.some(([lo,hi])=>hi>after && lo<=cursor);
     return { events,next_cursor:cursor,gap,dropped:this.dropped };
   }
-  waitForEvents({ after = 0, waitS = LIMITS.GET_EVENTS_DEFAULT_WAIT_S, limit = 50, signal, wakeFilter, attention = false }: { after?: number; waitS?: number; limit?: number; signal?: AbortSignal; wakeFilter?: (event: Record<string, any>) => boolean; attention?: boolean } = {}): Promise<EventLogPage> {
+  waitForEvents({ after = 0, waitS = LIMITS.GET_EVENTS_DEFAULT_WAIT_S, limit = 50, signal, wakeFilter, attention = false }: { after?: number; waitS?: number; limit?: number; signal?: AbortSignal; wakeFilter?: (event: DaemonEventRecord) => boolean; attention?: boolean } = {}): Promise<EventLogPage> {
     if (signal?.aborted) return Promise.reject(new ContractError(E.INTERRUPTED,'Event wait canceled.'));
-    const hasWake=(result: any)=>{
+    const hasWake=(result: EventLogPage)=>{
       if (result.gap) return true;
       if (attention || !wakeFilter) return result.events.length>0;
       if (result.events.some(wakeFilter)) return true;
@@ -194,7 +196,7 @@ export class EventLog {
     return new Promise((resolve,reject)=>{
       const clean=()=>{ clearTimeout(timer); this.waiters.delete(wake); signal?.removeEventListener('abort',abort); };
       const wake=()=>{ const result=read(); if(hasWake(result)) finish(result); };
-      const finish=(result: any)=>{ clean(); resolve(result); };
+      const finish=(result: EventLogPage)=>{ clean(); resolve(result); };
       const abort=()=>{ clean(); reject(new ContractError(E.INTERRUPTED,'Event wait canceled.')); };
       const matches=(row: EventLogRow, evictedSeq: number | null = null, evictedOnly = false, evictedAttention = false)=>{
         if (evictedSeq !== null && evictedSeq > after) {

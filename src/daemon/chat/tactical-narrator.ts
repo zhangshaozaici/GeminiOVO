@@ -1,21 +1,76 @@
 import { isValidPoint, toCellKey } from '../../contracts/index.js';
 import { raycastFirstHit } from '../../body/index.js';
+import {
+  asArray,
+  asNumber,
+  asRecord,
+  isRecord,
+  type Point3,
+  type SnapshotLike,
+  type UnknownRecord,
+} from '../types.js';
 import { SIGHT_LINES, bareName, separation } from './templates.js';
 
-export const blockPos = (block: any): any => block.samplePos ?? block.pos;
+export interface TacticalBlockLike {
+  block?: unknown;
+  name?: unknown;
+  samplePos?: unknown;
+  pos?: unknown;
+  state?: unknown;
+  [key: string]: unknown;
+}
 
-export const rareBlockName = (block: any): string | null => {
+export interface TacticalEntityLike {
+  id?: unknown;
+  uuid?: unknown;
+  spawnKey?: unknown;
+  name?: unknown;
+  type?: unknown;
+  category?: unknown;
+  fusing?: unknown;
+  state?: unknown;
+  pos?: unknown;
+  height?: unknown;
+  [key: string]: unknown;
+}
+
+export interface TacticalThreatsLike {
+  visibleFusingCreeper?: TacticalEntityLike | null;
+}
+
+export interface TacticalNarratorFrame {
+  epoch?: unknown;
+  dimension?: unknown;
+  silent?: unknown;
+  targets?: readonly TacticalBlockLike[] | null;
+  threats?: TacticalThreatsLike | readonly unknown[] | null;
+}
+
+export interface ObservationBodyLike {
+  snapshot?: () => SnapshotLike | null | undefined;
+  dimension?: () => string | null | undefined;
+}
+
+export interface ResolvedObservationFrame {
+  dimension: unknown;
+  targets: TacticalBlockLike[];
+  threats: { visibleFusingCreeper: TacticalEntityLike | undefined };
+}
+
+export const blockPos = (block: TacticalBlockLike): unknown => block.samplePos ?? block.pos;
+
+export const rareBlockName = (block: TacticalBlockLike): string | null => {
   const name = bareName(block.block ?? block.name).replace(/^deepslate_(?=diamond_ore$)/, '');
   return name === 'diamond_ore' || name === 'ancient_debris' ? name : null;
 };
 
-export const isFusingCreeper = (entity: any): boolean =>
+export const isFusingCreeper = (entity: TacticalEntityLike): boolean =>
   bareName(entity.name) === 'creeper' &&
   entity.fusing === true &&
   entity.type !== 'player' &&
   entity.category !== 'player';
 
-export function tacticalSightings(frame: any): Map<string, string> {
+export function tacticalSightings(frame: TacticalNarratorFrame | null | undefined): Map<string, string> {
   const sightings = new Map<string, string>();
   for (const block of frame?.targets ?? []) {
     if (block.state !== 'visible') continue;
@@ -26,10 +81,11 @@ export function tacticalSightings(frame: any): Map<string, string> {
     const vein = toCellKey({ x: pos.x / 8, y: pos.y / 8, z: pos.z / 8 });
     sightings.set(`${name}:${vein}`, name);
   }
-  const fuse = frame?.threats?.visibleFusingCreeper;
+  const threatsRec = asRecord(frame?.threats);
+  const fuse = asRecord(threatsRec?.visibleFusingCreeper);
   const id = fuse?.spawnKey ?? fuse?.uuid ?? fuse?.id;
-  if (id != null && fuse.state === 'visible' && fuse.fusing === true) {
-    sightings.set(`creeper:${id}`, 'creeper');
+  if (id != null && fuse?.state === 'visible' && fuse.fusing === true) {
+    sightings.set(`creeper:${String(id)}`, 'creeper');
   }
   return sightings;
 }
@@ -42,7 +98,10 @@ export interface TacticalSightingFact {
   episode: string;
 }
 
-export function collectTacticalTransitionSightings(prevFrame: any, nextFrame: any): TacticalSightingFact[] {
+export function collectTacticalTransitionSightings(
+  prevFrame: TacticalNarratorFrame | null | undefined,
+  nextFrame: TacticalNarratorFrame | null | undefined,
+): TacticalSightingFact[] {
   if (!nextFrame) return [];
   const sameScope = prevFrame?.epoch === nextFrame.epoch && prevFrame?.dimension === nextFrame.dimension;
   const previous = tacticalSightings(sameScope ? prevFrame : null);
@@ -54,60 +113,80 @@ export function collectTacticalTransitionSightings(prevFrame: any, nextFrame: an
       lines: SIGHT_LINES[name],
       silent: nextFrame.silent,
       significance: name === 'creeper' ? 7 : 3,
-      episode: `${nextFrame.dimension ?? ''}:${episode}`,
+      episode: `${String(nextFrame.dimension ?? '')}:${episode}`,
     });
   }
   return out;
 }
 
 export function resolveObservationFrame(
-  body: any,
+  body: ObservationBodyLike | null | undefined,
   cap: string,
-  args: any,
-  result: any,
+  args: UnknownRecord | null | undefined,
+  result: unknown,
   onBiome?: (biome: unknown, pos: unknown) => void,
-): { dimension: unknown; targets: any[]; threats: { visibleFusingCreeper: any } } | null {
-  let entities: any[] = [];
-  let blocks: any[] = [];
-  if ((cap === 'mc.observe' && args.what === 'state') || cap === 'mc.move') {
-    const snap = cap === 'mc.move' ? body?.snapshot?.() : result;
-    onBiome?.(snap?.env?.biome, snap?.pos);
-    entities = snap?.nearby ?? [];
+): ResolvedObservationFrame | null {
+  let entities: TacticalEntityLike[] = [];
+  let blocks: TacticalBlockLike[] = [];
+  const safeArgs = asRecord(args) ?? {};
+  if ((cap === 'mc.observe' && safeArgs.what === 'state') || cap === 'mc.move') {
+    const snap = asRecord(cap === 'mc.move' ? body?.snapshot?.() : result);
+    const env = asRecord(snap?.env);
+    onBiome?.(env?.biome, snap?.pos);
+    entities = asArray(snap?.nearby).filter(isRecord);
   } else if (cap === 'mc.find' && Array.isArray(result)) {
-    if (args.kind === 'entities') entities = result;
-    if (args.kind === 'blocks') blocks = result;
-  } else if (cap === 'mc.observe' && args.what === 'scan') {
-    blocks = [...(result?.hazards?.cells ?? []), ...Object.values(result?.markers ?? {}).flat()];
+    if (safeArgs.kind === 'entities') entities = result.filter(isRecord);
+    if (safeArgs.kind === 'blocks') blocks = result.filter(isRecord);
+  } else if (cap === 'mc.observe' && safeArgs.what === 'scan') {
+    const resRec = asRecord(result);
+    const hazards = asRecord(resRec?.hazards);
+    const markers = asRecord(resRec?.markers);
+    const markerValues = markers ? Object.values(markers).flatMap((v) => (Array.isArray(v) ? v : [v])) : [];
+    blocks = [...asArray(hazards?.cells), ...markerValues].filter(isRecord);
   }
-  const mayBeVisible = (e: any) => e.state == null || e.state === 'visible';
+  const mayBeVisible = (e: TacticalBlockLike | TacticalEntityLike): boolean => e.state == null || e.state === 'visible';
   blocks = blocks.filter((b) => rareBlockName(b) && isValidPoint(blockPos(b)) && mayBeVisible(b)).slice(0, 8);
-  entities = entities.filter((e: any) => isFusingCreeper(e) && isValidPoint(e.pos) && mayBeVisible(e)).slice(0, 8);
+  entities = entities.filter((e) => isFusingCreeper(e) && isValidPoint(e.pos) && mayBeVisible(e)).slice(0, 8);
   if (!entities.length && !blocks.length) return null;
 
-  const { feet, eyeHeight = 1.62 } = body?.workPose?.() ?? {};
-  const eye = feet && { x: feet.x, y: feet.y + eyeHeight, z: feet.z };
-  const terrain = eye && body.terrain();
+  const bodyRec = asRecord(body);
+  const workPoseFn = typeof bodyRec?.workPose === 'function' ? bodyRec.workPose : null;
+  const poseRec = asRecord(workPoseFn ? workPoseFn.call(bodyRec) : null);
+  const feet = isValidPoint(poseRec?.feet) ? poseRec.feet : null;
+  const eyeHeight = asNumber(poseRec?.eyeHeight) ?? 1.62;
+  const eye: Point3 | null = feet ? { x: feet.x, y: feet.y + eyeHeight, z: feet.z } : null;
+  const terrainFn = typeof bodyRec?.terrain === 'function' ? bodyRec.terrain : null;
+  const rawTerrain = eye && terrainFn ? asRecord(terrainFn.call(bodyRec)) : null;
+  const terrainAt = rawTerrain && typeof rawTerrain.at === 'function' ? rawTerrain.at : null;
+  const terrainClearRay = rawTerrain && typeof rawTerrain.clearRay === 'function' ? rawTerrain.clearRay : null;
+
   const visibleBlocks = blocks.filter((b) => {
     if (b.state === 'visible') return true;
     const name = bareName(b.block ?? b.name);
     const pos = blockPos(b);
-    if (!terrain || separation(eye, pos) > 10) return false;
-    const cell = terrain.at(pos);
-    const point = { x: pos.x + 0.5, y: pos.y + 0.5, z: pos.z + 0.5 };
-    if (cell.name !== name || cell.fenced) return false;
-    return cell.shapes?.length
-      ? toCellKey(raycastFirstHit(terrain, eye, point, { maxDist: 12 })?.pos) === toCellKey(pos)
-      : terrain.clearRay(eye, point);
+    if (!eye || !rawTerrain || !terrainAt || !isValidPoint(pos) || separation(eye, pos) > 10) {
+      return false;
+    }
+    const cell = asRecord(terrainAt.call(rawTerrain, pos));
+    const point: Point3 = { x: pos.x + 0.5, y: pos.y + 0.5, z: pos.z + 0.5 };
+    if (!cell || cell.name !== name || cell.fenced) return false;
+    const shapes = Array.isArray(cell.shapes) ? cell.shapes : null;
+    if (shapes && shapes.length > 0) {
+      const hit = asRecord(raycastFirstHit(rawTerrain, eye, point, { maxDist: 12 }));
+      return isValidPoint(hit?.pos) && toCellKey(hit.pos) === toCellKey(pos);
+    }
+    return Boolean(terrainClearRay && terrainClearRay.call(rawTerrain, eye, point));
   });
-  const fuse = entities.find(
-    (e: any) =>
-      e.state === 'visible' ||
-      (terrain && separation(eye, e.pos) <= 12 && terrain.clearRay(eye, { ...e.pos, y: e.pos.y + (e.height ?? 1) * 0.6 })),
-  );
-  const asVisible = (e: any) => ({ ...e, state: 'visible' });
+  const fuse = entities.find((e) => {
+    if (e.state === 'visible') return true;
+    if (!eye || !rawTerrain || !terrainClearRay || !isValidPoint(e.pos)) return false;
+    const height = asNumber(e.height) ?? 1;
+    return separation(eye, e.pos) <= 12 && Boolean(terrainClearRay.call(rawTerrain, eye, { ...e.pos, y: e.pos.y + height * 0.6 }));
+  });
+  const asVisible = <T extends UnknownRecord>(e: T): T & { state: 'visible' } => ({ ...e, state: 'visible' });
   return {
     dimension: body?.dimension?.(),
     targets: visibleBlocks.map(asVisible),
-    threats: { visibleFusingCreeper: fuse && asVisible(fuse) },
+    threats: { visibleFusingCreeper: fuse ? asVisible(fuse) : undefined },
   };
 }

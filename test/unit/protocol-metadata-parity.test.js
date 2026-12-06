@@ -16,7 +16,7 @@ import {
   resolveHarvestProducts,
   validateCapabilityArgs,
 } from '../../dist/contracts/index.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { decodeSlotStack } from '../../dist/body/inventory/window-transport.js';
 import { PlayerSlots, patchSmithingWindow1201 } from '../../dist/body/inventory/player-slots.js';
 import { inferCraftingResultSlot, inspectWindow } from '../../dist/body/v5/window-executor.js';

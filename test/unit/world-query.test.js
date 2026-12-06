@@ -14,7 +14,7 @@ import {
 import { isBlockFaceOccluding, isBlockFaceOpen } from '../../dist/body/world-query/exposure-filter.js';
 import { cachedScanColumns, scanAround } from '../../dist/body/scan-around.js';
 import { MineflayerAdapter, TripMemory, createMineflayerDriver } from '../../dist/body/index.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { SubchunkCache, TerrainView } from '../../dist/body/navigation/terrain.js';
 import { WorldGeometry } from '../../dist/body/navigation/work-geometry.js';
 import { TacticalContext } from '../../dist/body/world/tactical-context.js';

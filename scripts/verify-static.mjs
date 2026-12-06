@@ -28,8 +28,16 @@ const PLAYBOOKS_DIR = resolve(SRC, 'runner/playbooks');
 const TEST_DIR = resolve(ROOT, 'test');
 
 // Ratchet ceiling for type-position `any` tokens in `src/**/*.ts` (excluding `.d.ts`).
-// Only lower this ceiling as `any` annotations are eliminated; never raise it.
-export const MAX_EXPLICIT_ANY = 7037;
+// Only lower these ceilings as `any` annotations are eliminated; never raise them.
+export const MAX_EXPLICIT_ANY_BY_LAYER = Object.freeze({
+  contracts: 0,
+  policy: 0,
+  bridge: 0,
+  runner: 0,
+  daemon: 0,
+  body: 5145,
+});
+export const MAX_EXPLICIT_ANY = 5145;
 export const UNIT_TEST_SOFT_MAX_LINES = 900;
 export const UNIT_TEST_HARD_MAX_LINES = 1000;
 
@@ -334,19 +342,27 @@ function analyzePlaybookAst(filePath) {
   return { accessedParamKeys, stringLiterals, forbiddenImports };
 }
 
-export function countExplicitAnyInSrc(srcDir = SRC) {
-  let total = 0;
+export function countExplicitAnyByLayer(srcDir = SRC) {
+  const byLayer = { contracts: 0, policy: 0, bridge: 0, runner: 0, daemon: 0, body: 0 };
   for (const file of walkSource(srcDir)) {
     if (!file.endsWith('.ts')) continue;
+    const rel = relative(srcDir, file).replaceAll('\\', '/');
+    const layer = rel.split('/')[0];
     const code = readFileSync(file, 'utf8');
     const stripped = stripTypeScriptTypes(code, { mode: 'strip' });
+    let count = 0;
     for (const match of code.matchAll(/\bany\b/g)) {
       if (stripped.slice(match.index, match.index + 3) === '   ') {
-        total++;
+        count++;
       }
     }
+    byLayer[layer] = (byLayer[layer] ?? 0) + count;
   }
-  return total;
+  return byLayer;
+}
+
+export function countExplicitAnyInSrc(srcDir = SRC) {
+  return Object.values(countExplicitAnyByLayer(srcDir)).reduce((sum, n) => sum + n, 0);
 }
 
 function checkArchitectureBoundaries(SCRIPT_CAPABILITIES) {
@@ -714,8 +730,8 @@ function checkTestGovernance() {
       continue;
     }
 
-    if (!['unit', 'integration', 'e2e'].includes(topDir)) {
-      violations.push(`Unexpected top-level path under test/: test/${rel} (allowed: unit/, integration/, e2e/)`);
+    if (!['unit', 'integration', 'e2e', 'helpers'].includes(topDir)) {
+      violations.push(`Unexpected top-level path under test/: test/${rel} (allowed: unit/, integration/, e2e/, helpers/)`);
       continue;
     }
 
@@ -780,12 +796,12 @@ export async function runVerifyStatic({ ciInstalled = false, skipBuild = false }
   });
 
   // Dynamic imports after build
-  const { API_DOC_FILES, renderApiDocFiles } = await import(pathToFileURL(resolve(ROOT, 'scripts/gen-api-docs.mjs')).href);
+  const { API_DOC_FILES, PLAYBOOKS_GLOBALS_DTS_REL, renderApiDocFiles, renderPlaybooksGlobalsDts } = await import(pathToFileURL(resolve(ROOT, 'scripts/gen-api-docs.mjs')).href);
   const { verifyPluginDir } = await import(pathToFileURL(resolve(ROOT, 'scripts/check-plugin.mjs')).href);
   const contracts = await import(pathToFileURL(resolve(ROOT, 'dist/contracts/index.js')).href);
   const { loadPlaybookRuntime } = await import(pathToFileURL(resolve(ROOT, 'dist/runner/playbook-loader.js')).href);
 
-  // 3. API docs sync
+  // 3. API docs + playbooks globals.d.ts sync
   let renderedDocs = null;
   await runStep('api-docs-sync', () => {
     renderedDocs = renderApiDocFiles();
@@ -802,8 +818,18 @@ export async function runVerifyStatic({ ciInstalled = false, skipBuild = false }
       }
       if (actual !== renderedDocs[name]) drifted.push(name);
     }
+    const globalsFull = resolve(ROOT, PLAYBOOKS_GLOBALS_DTS_REL);
+    let actualGlobals;
+    try {
+      actualGlobals = readFileSync(globalsFull, 'utf8').replace(/\r\n/g, '\n');
+    } catch {
+      actualGlobals = null;
+    }
+    if (actualGlobals !== renderPlaybooksGlobalsDts()) {
+      drifted.push(PLAYBOOKS_GLOBALS_DTS_REL);
+    }
     assert.deepEqual(drifted, [], `API docs drifted (${drifted.join(', ')}); run npm run gen:api`);
-    return `${API_DOC_FILES.length} reference docs in sync`;
+    return `${API_DOC_FILES.length} reference docs + globals.d.ts in sync`;
   });
 
   // 4. Plugin package & optional --ci-installed temp-dir install check
@@ -857,14 +883,30 @@ export async function runVerifyStatic({ ciInstalled = false, skipBuild = false }
     checkPlaybookContractSync({ ...contracts, loadPlaybookRuntime })
   );
 
-  // 8. Explicit `any` ratchet
+  // 8. Explicit `any` ratchet (total + per-layer caps)
   await runStep('explicit-any-ratchet', () => {
-    const count = countExplicitAnyInSrc(SRC);
+    const byLayer = countExplicitAnyByLayer(SRC);
+    const count = Object.values(byLayer).reduce((sum, n) => sum + n, 0);
+    const violations = [];
+    for (const [layer, cap] of Object.entries(MAX_EXPLICIT_ANY_BY_LAYER)) {
+      const actual = byLayer[layer] ?? 0;
+      if (actual > cap) {
+        violations.push(`${layer}: ${actual} > cap ${cap}`);
+      }
+    }
+    assert.deepEqual(
+      violations,
+      [],
+      `Per-layer explicit type-position \`any\` cap exceeded:\n${violations.join('\n')}`
+    );
     assert.ok(
       count <= MAX_EXPLICIT_ANY,
       `Explicit type-position \`any\` count increased: ${count} > ceiling ${MAX_EXPLICIT_ANY}. Remove added \`any\` annotations.`
     );
-    return `${count} / ${MAX_EXPLICIT_ANY} max`;
+    const breakdown = Object.entries(MAX_EXPLICIT_ANY_BY_LAYER)
+      .map(([layer, cap]) => `${layer}=${byLayer[layer] ?? 0}/${cap}`)
+      .join(' ');
+    return `${count} / ${MAX_EXPLICIT_ANY} max (${breakdown})`;
   });
 
   // 9. Test directory naming & size governance

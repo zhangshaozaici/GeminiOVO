@@ -35,11 +35,11 @@ export function bad(message: string): never {
   throw new ContractError(ERROR_CODES.BAD_ARGUMENT, message);
 }
 
-export function isPlainObject(val: unknown): val is Record<string, any> {
+export function isPlainObject(val: unknown): val is Record<string, unknown> {
   return Boolean(val && typeof val === 'object' && !Array.isArray(val));
 }
 
-export function assertPlainObject(val: unknown, name: string): asserts val is Record<string, any> {
+export function assertPlainObject(val: unknown, name: string): asserts val is Record<string, unknown> {
   if (!isPlainObject(val)) bad(`Param "${name}" must be a plain object.`);
 }
 
@@ -111,16 +111,22 @@ export function assertPropsMap(val: unknown, name: string): Record<string, strin
 
 export function assertIntPos(p: unknown, name: string): Vec3Like {
   assertPlainObject(p, name);
-  for (const k of ['x', 'y', 'z'] as const) assertIntRange(p[k], `${name}.${k}`, -MAX_WORLD_COORD, MAX_WORLD_COORD);
+  const x = p.x, y = p.y, z = p.z;
+  assertIntRange(x, `${name}.x`, -MAX_WORLD_COORD, MAX_WORLD_COORD);
+  assertIntRange(y, `${name}.y`, -MAX_WORLD_COORD, MAX_WORLD_COORD);
+  assertIntRange(z, `${name}.z`, -MAX_WORLD_COORD, MAX_WORLD_COORD);
   for (const k of Object.keys(p)) if (!['x', 'y', 'z'].includes(k)) bad(`Unexpected field "${k}" on ${name}.`);
-  return { x: p.x, y: p.y, z: p.z };
+  return { x, y, z };
 }
 
 export function assertPoint(p: unknown, name: string): Vec3Like {
   assertPlainObject(p, name);
-  for (const k of ['x', 'y', 'z'] as const) assertNumberRange(p[k], `${name}.${k}`, -MAX_WORLD_COORD, MAX_WORLD_COORD);
+  const x = p.x, y = p.y, z = p.z;
+  assertNumberRange(x, `${name}.x`, -MAX_WORLD_COORD, MAX_WORLD_COORD);
+  assertNumberRange(y, `${name}.y`, -MAX_WORLD_COORD, MAX_WORLD_COORD);
+  assertNumberRange(z, `${name}.z`, -MAX_WORLD_COORD, MAX_WORLD_COORD);
   for (const k of Object.keys(p)) if (!['x', 'y', 'z'].includes(k)) bad(`Unexpected field "${k}" on ${name}.`);
-  return { x: p.x, y: p.y, z: p.z };
+  return { x, y, z };
 }
 
 export function assertEnum<T>(val: unknown, values: readonly T[], name: string): asserts val is T {
@@ -200,8 +206,9 @@ export function assertPrepSteps(val: unknown, name = 'prep'): PrepStep[] {
         step.destination = 'off-hand';
       }
     } else if (raw.op === 'shield') {
-      step.active = raw.active === undefined ? true : raw.active;
-      assertBoolean(step.active, `${label}.active`);
+      const active = raw.active === undefined ? true : raw.active;
+      assertBoolean(active, `${label}.active`);
+      step.active = active;
     } else if (raw.op === 'aim') {
       if (raw.point !== undefined) step.point = assertPoint(raw.point, `${label}.point`);
       if (raw.pos !== undefined) step.pos = assertIntPos(raw.pos, `${label}.pos`);

@@ -3,19 +3,27 @@
  * Zero external or workspace dependencies so runner preloads can inline it on demand.
  */
 
-function deepFreezeObj(obj: any) {
+function deepFreezeObj<T>(obj: T): T {
   if (obj && typeof obj === 'object' && !Object.isFrozen(obj)) {
     Object.freeze(obj);
-    for (const val of Object.values(obj)) deepFreezeObj(val);
+    for (const val of Object.values(obj as Record<string, unknown>)) deepFreezeObj(val);
   }
   return obj;
 }
 
-function freezeSet(values: any) {
+function freezeSet<T = string>(values: Iterable<T>): ReadonlySet<T> {
   const readOnly = () => { throw new TypeError('Catalog set is read-only.'); };
   return Object.freeze(Object.defineProperties(new Set(values), {
     add: { value: readOnly }, delete: { value: readOnly }, clear: { value: readOnly },
   }));
+}
+
+export interface CropCatalogEntry {
+  readonly matureAge?: number;
+  readonly seed: string;
+  readonly drops: readonly string[];
+  readonly support: string;
+  readonly fruit?: string;
 }
 
 const w = (s: string): string[] => s.trim().split(/\s+/);
@@ -34,7 +42,7 @@ export const PREFERRED_FUELS: readonly string[] = Object.freeze(w('coal charcoal
 /**
  * Single-source MC 1.20.1 crop catalog shared by placement-spec and tend/gather playbooks.
  */
-export const CROP_CATALOG = deepFreezeObj({
+export const CROP_CATALOG: Readonly<Record<string, CropCatalogEntry>> = deepFreezeObj({
   wheat: { matureAge: 7, seed: 'wheat_seeds', drops: ['wheat', 'wheat_seeds'], support: 'farmland' },
   carrots: { matureAge: 7, seed: 'carrot', drops: ['carrot'], support: 'farmland' },
   potatoes: { matureAge: 7, seed: 'potato', drops: ['potato', 'poisonous_potato'], support: 'farmland' },
@@ -56,8 +64,8 @@ export const SEED_TO_CROP: Readonly<Record<string, string>> = Object.freeze(
 export const LIVING_CROP_MATURE_AGE: Readonly<Record<string, number>> = Object.freeze(
   Object.fromEntries(
     Object.entries(CROP_CATALOG)
-      .filter(([, spec]: [string, any]) => typeof spec.matureAge === 'number')
-      .map(([block, spec]: [string, any]) => [block, spec.matureAge])
+      .filter((entry): entry is [string, CropCatalogEntry & { readonly matureAge: number }] => typeof entry[1].matureAge === 'number')
+      .map(([block, spec]) => [block, spec.matureAge])
   )
 );
 

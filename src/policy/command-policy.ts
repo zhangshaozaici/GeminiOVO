@@ -1,24 +1,26 @@
 import { ERROR_CODES, ContractError, LIMITS } from '../contracts/index.js';
 
-const TYPED_SHORTCUT_BUILDERS = Object.freeze(Object.assign(Object.create(null), {
-  locate_structure: ({ target }: any) => {
+type ShortcutBuilder = (params: Record<string, unknown>) => string;
+
+const TYPED_SHORTCUT_BUILDERS: Readonly<Record<string, ShortcutBuilder>> = Object.freeze(Object.assign(Object.create(null), {
+  locate_structure: ({ target }: Record<string, unknown>) => {
     assertSafeToken(target, 'target');
     return `/locate structure ${target}`;
   },
-  locate_biome: ({ target }: any) => {
+  locate_biome: ({ target }: Record<string, unknown>) => {
     assertSafeToken(target, 'target');
     return `/locate biome ${target}`;
   },
-  tp_coords: ({ x, y, z }: any) => {
-    for (const [k, v] of [['x', x], ['y', y], ['z', z]]) {
+  tp_coords: ({ x, y, z }: Record<string, unknown>) => {
+    for (const [k, v] of [['x', x], ['y', y], ['z', z]] as const) {
       if (typeof v !== 'number' || !Number.isFinite(v)) {
         throw new ContractError(ERROR_CODES.BAD_ARGUMENT, `tp_coords "${k}" must be finite.`);
       }
     }
     return `/tp @s ${x} ${y} ${z}`;
   },
-  blueprint_setblock: ({ x, y, z, blockState }: any) => {
-    for (const [k, v] of [['x', x], ['y', y], ['z', z]]) {
+  blueprint_setblock: ({ x, y, z, blockState }: Record<string, unknown>) => {
+    for (const [k, v] of [['x', x], ['y', y], ['z', z]] as const) {
       if (!Number.isSafeInteger(v)) {
         throw new ContractError(ERROR_CODES.BAD_ARGUMENT, `blueprint_setblock "${k}" must be an integer.`);
       }
@@ -26,9 +28,9 @@ const TYPED_SHORTCUT_BUILDERS = Object.freeze(Object.assign(Object.create(null),
     assertSafeBlockState(blockState);
     return `/setblock ${x} ${y} ${z} ${blockState}`;
   },
-  blueprint_clear: ({ item, count }: any) => {
+  blueprint_clear: ({ item, count }: Record<string, unknown>) => {
     assertSafeToken(item, 'item');
-    if (!Number.isSafeInteger(count) || count < 1 || count > 2304) {
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1 || count > 2304) {
       throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'blueprint_clear "count" must be an integer in [1, 2304].');
     }
     return `/clear @s ${item} ${count}`;
@@ -58,7 +60,7 @@ export class CommandPolicy {
     return this._cheatShortcuts;
   }
 
-  validatePlainChat(text: any, { recordRateLimit = true } = {}) {
+  validatePlainChat(text: unknown, { recordRateLimit = true } = {}): string {
     if (typeof text !== 'string') {
       throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Chat text must be a string.');
     }
@@ -98,27 +100,28 @@ export class CommandPolicy {
     return trimmed;
   }
 
-  dispatchPlainChat(text: any, send: any) {
+  dispatchPlainChat<T>(text: unknown, send: (line: string) => T): T {
     const previous = this._lastSayAt;
     const line = this.validatePlainChat(text);
     const at = this._lastSayAt;
-    const failed = (error: any) => {
+    const failed = (error: unknown): never => {
       if (this._lastSayAt === at) this._lastSayAt = previous;
       throw error;
     };
     try {
       const result = send(line);
-      return typeof result?.then === 'function' ? Promise.resolve(result).catch(failed) : result;
+      const maybeThenable = result as { then?: unknown } | null | undefined;
+      return typeof maybeThenable?.then === 'function' ? (Promise.resolve(result).catch(failed) as T) : result;
     } catch (error) {
       return failed(error);
     }
   }
 
-  authorizeTypedShortcut(kind: any, params: any) {
+  authorizeTypedShortcut(kind: unknown, params?: Record<string, unknown>): string {
     if (!this._cheatShortcuts) {
       throw new ContractError(
         ERROR_CODES.CHEAT_DISABLED,
-        `Typed shortcut "${kind}" is blocked while cheat_shortcuts is false.`,
+        `Typed shortcut "${String(kind)}" is blocked while cheat_shortcuts is false.`,
         { hint: 'Use pure survival physical actions or ask the local user to enable cheat_shortcuts in local config.' }
       );
     }
@@ -129,11 +132,11 @@ export class CommandPolicy {
     if (!builder) {
       throw new ContractError(
         ERROR_CODES.POLICY_DENIED,
-        `Unsupported shortcut kind "${kind}". Arbitrary slash command strings are forbidden.`
+        `Unsupported shortcut kind "${String(kind)}". Arbitrary slash command strings are forbidden.`
       );
     }
     const command = builder(params ?? {});
-    this._audit.push({ kind, command, at: this._clock() });
+    this._audit.push({ kind: kind as string, command, at: this._clock() });
     if (this._audit.length > 64) this._audit.shift();
     return command;
   }
@@ -143,13 +146,13 @@ export class CommandPolicy {
   }
 }
 
-function assertSafeToken(val: any, name: any) {
+function assertSafeToken(val: unknown, name: string): asserts val is string {
   if (typeof val !== 'string' || !/^[a-z0-9_:#.-]{1,128}$/i.test(val)) {
     throw new ContractError(ERROR_CODES.BAD_ARGUMENT, `Invalid "${name}" identifier.`);
   }
 }
 
-function assertSafeBlockState(val: any) {
+function assertSafeBlockState(val: unknown): asserts val is string {
   if (typeof val !== 'string' || !/^[a-z0-9_:.[\]=,-]{1,256}$/i.test(val)) {
     throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Invalid blockState string.');
   }

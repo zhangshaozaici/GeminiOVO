@@ -14,7 +14,7 @@ import {
   normalizeReconnectConfig, projectCompactReceipt, summarizeProgressMetrics,
 } from '../../dist/daemon/receipt-projector.js';
 import { DiagnosticLedger, ScriptRunner } from '../../dist/runner/index.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { AUTONOMY_TIERS } from '../../dist/body/autonomy-stack.js';
 import { createMutationRecord, deriveOperationContext } from '../../dist/body/action-txn.js';
 import { executeWindow } from '../../dist/body/v5/window-executor.js';

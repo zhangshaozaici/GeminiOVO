@@ -1,6 +1,6 @@
 import { LIMITS, MEMORY_ACTIONS } from './protocol.js';
 import { PLAYBOOK_IDS, normalizeRunScriptInvocation } from './playbooks.js';
-import { assertIntPos, assertIntRange, assertPlainObject, assertPropsMap, bad, normalizeRegistryName, rejectUnknownKeys } from './validators.js';
+import { assertIntPos, assertIntRange, assertPlainObject, assertPropsMap, bad, isPlainObject, normalizeRegistryName, rejectUnknownKeys } from './validators.js';
 
 const planId = { type: 'string' };
 const stepId = /^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/;
@@ -247,8 +247,10 @@ export function mapPipelineRefs<T = unknown>(value: T, resolve: (stepId: string,
 
 export function normalizePipelineExpect(expect: unknown, allowRefs = false) {
   assertPlainObject(expect, 'expect');
-  const field = <T>(key: string, check: (v: unknown, label: string) => T) =>
-    allowRefs && expect[key]?.$ref ? expect[key] : check(expect[key], `expect.${key}`);
+  const field = <T>(key: string, check: (v: unknown, label: string) => T) => {
+    const val = expect[key];
+    return allowRefs && isPlainObject(val) && Boolean(val.$ref) ? val : check(val, `expect.${key}`);
+  };
   if (Object.hasOwn(expect, 'block')) {
     rejectUnknownKeys(expect, ['block', 'pos', 'props'], 'expect');
     return { block: normalizeRegistryName(expect.block, 'expect.block'), pos: field('pos', assertIntPos),
@@ -271,57 +273,95 @@ export function checkPipelineTail(prefix: ReadonlyArray<{ id: string }>, tail: R
   }
 }
 
-export function normalizePipelineInvocation(args: any) {
+export interface NormalizedPipelineStep {
+  id: string;
+  mode: 'code' | 'playbook';
+  code?: string;
+  playbook?: string;
+  version?: number;
+  params?: Record<string, unknown>;
+  expect?: Record<string, unknown>;
+  inputs?: Record<string, unknown>;
+  silent: boolean;
+  refs: string[];
+}
+
+export interface NormalizedPipelineCommand {
+  op: 'start' | 'append' | 'revise' | 'resume';
+  silent?: boolean;
+  plan_id?: string;
+  expected_rev?: number;
+  steps?: NormalizedPipelineStep[];
+  tail?: NormalizedPipelineStep[];
+}
+
+export function normalizePipelineInvocation(args: Record<string, unknown>) {
   for (const key of ['code', 'playbook', 'params', 'version', 'queue']) {
     if (Object.hasOwn(args, key)) bad('pipeline is exclusive with code, playbook and queue arguments.');
   }
   const p = args.pipeline;
   assertPlainObject(p, 'pipeline');
-  const { op } = p;
-  if (!['start', 'append', 'revise', 'resume'].includes(op)) bad('Unknown pipeline op.');
+  const opRaw = p.op;
+  if (opRaw !== 'start' && opRaw !== 'append' && opRaw !== 'revise' && opRaw !== 'resume') bad('Unknown pipeline op.');
+  const op = opRaw;
   const start = op === 'start', append = op === 'append', listKey = (start || append) ? 'steps' : 'tail';
   rejectUnknownKeys(p, start ? ['op', 'steps', 'silent'] :
     ['op', 'plan_id', 'expected_rev', ...(append ? ['steps'] : op === 'revise' ? ['tail'] : [])], 'pipeline');
+  let command: NormalizedPipelineCommand;
   if (!start) {
     if (typeof p.plan_id !== 'string' || !p.plan_id) bad('Invalid plan_id.');
     assertIntRange(p.expected_rev, 'expected_rev', 1, Number.MAX_SAFE_INTEGER);
-  } else if (p.silent !== undefined && typeof p.silent !== 'boolean') bad('Invalid pipeline silent flag.');
-  const command: Record<string, any> = start ? { op, silent: p.silent === true } : { op, plan_id: p.plan_id, expected_rev: p.expected_rev };
+    command = { op, plan_id: p.plan_id, expected_rev: p.expected_rev };
+  } else {
+    if (p.silent !== undefined && typeof p.silent !== 'boolean') bad('Invalid pipeline silent flag.');
+    command = { op, silent: p.silent === true };
+  }
   if (op !== 'resume') {
     const list = p[listKey];
     if (!Array.isArray(list) || list.length < Number(start || append) || list.length > LIMITS.SCRIPT_PIPELINE_MAX_STEPS)
       bad(`Invalid pipeline ${listKey} length.`);
-    command[listKey] = list.map(raw => {
+    const normalizedSteps: NormalizedPipelineStep[] = list.map((raw): NormalizedPipelineStep => {
       assertPlainObject(raw, 'step');
       const { id, silent, code, playbook, version } = raw;
       if (typeof id !== 'string' || !stepId.test(id)) bad('Invalid pipeline step id.');
       if (silent !== undefined && typeof silent !== 'boolean') bad('Invalid step silent flag.');
       const isCode = Object.hasOwn(raw, 'code');
       rejectUnknownKeys(raw, ['id', 'silent', 'expect', ...(isCode ? ['code', 'inputs'] : ['playbook', 'params', 'version'])], 'step');
-      const refs = new Set();
+      const refs = new Set<string>();
       const canonical = <T>(value: T): T => mapPipelineRefs(value, (ref: string, key: string) => {
         refs.add(ref);
         return { $ref: `${ref}.${key}` };
       });
-      let invocation, inputs;
+      let invocationBody: Omit<NormalizedPipelineStep, 'id' | 'expect' | 'inputs' | 'silent' | 'refs'>;
+      let inputs: Record<string, unknown> | undefined;
       if (isCode) {
-        invocation = normalizeRunScriptInvocation({ code });
-        assertPlainObject(raw.inputs ?? {}, 'inputs');
-        inputs = canonical(raw.inputs ?? {});
+        const inv = normalizeRunScriptInvocation({ code });
+        const rawInputs = raw.inputs ?? {};
+        assertPlainObject(rawInputs, 'inputs');
+        inputs = canonical(rawInputs);
+        invocationBody = { mode: 'code', code: inv.mode === 'code' ? inv.code : undefined };
       } else {
-        if (!PLAYBOOK_IDS.includes(playbook)) bad('Unknown pipeline playbook.');
+        if (typeof playbook !== 'string' || !(PLAYBOOK_IDS as readonly string[]).includes(playbook)) bad('Unknown pipeline playbook.');
         if (version !== undefined && version !== 1) bad('Unsupported pipeline playbook version.');
-        assertPlainObject(raw.params ?? {}, 'params');
-        const params = canonical(raw.params ?? {});
-        invocation = refs.size ? { mode: 'playbook', playbook, version: 1, params } :
-          normalizeRunScriptInvocation({ playbook, params, version });
+        const rawParams = raw.params ?? {};
+        assertPlainObject(rawParams, 'params');
+        const params = canonical(rawParams);
+        if (refs.size) {
+          invocationBody = { mode: 'playbook', playbook, version: 1, params };
+        } else {
+          const inv = normalizeRunScriptInvocation({ playbook, params, version });
+          invocationBody = inv.mode === 'playbook'
+            ? { mode: 'playbook', playbook: inv.playbook, version: inv.version, params: inv.params }
+            : { mode: 'code', code: inv.code };
+        }
       }
       const expect = raw.expect !== undefined || isCode ? canonical(normalizePipelineExpect(raw.expect, true)) : undefined;
-      delete invocation.keyParts;
-      return { id, ...invocation, ...(expect && { expect }), ...(inputs && { inputs }),
+      return { id, ...invocationBody, ...(expect && { expect }), ...(inputs && { inputs }),
         silent: silent === true, refs: [...refs] };
     });
-    if (start) checkPipelineTail([], command.steps);
+    if (listKey === 'steps') command.steps = normalizedSteps;
+    else command.tail = normalizedSteps;
+    if (start && command.steps) checkPipelineTail([], command.steps);
   }
-  return { mode: 'pipeline', command, keyParts: ['pipeline', command] };
+  return { mode: 'pipeline' as const, command, keyParts: ['pipeline', command] };
 }

@@ -14,6 +14,13 @@ import {
   CONTAINER_POSITION_RE,
   CONTAINER_QUERY_RE,
 } from './intent-classifier.js';
+import {
+  asNumber,
+  asRecord,
+  asString,
+  type SnapshotLike,
+  type UnknownRecord,
+} from '../types.js';
 
 const ALL_MINERAL_ITEMS = new Set([
   ...Object.values(MINERAL_CATEGORY_ITEMS).flat(),
@@ -27,18 +34,18 @@ const ALL_MINERAL_ITEMS = new Set([
 export const SPECIFIC_ITEM_EXTRACT_RE = /(?:下界合金|钻石|深板岩|黄金|去皮)?(?:木|石|铁|金|钻石|下界合金|皮革|锁链)?(?:镐|剑|斧|锹|铲|锄|头盔|胸甲|护腿|靴子)|水桶|岩浆桶|铁桶|火把|盾牌|打火石|面包|牛排|熟猪排|附魔金苹果|金苹果|苹果|金胡萝卜|胡萝卜|烤马铃薯|马铃薯|土豆|甜菜根|小麦种子|甜菜种子|小麦|甘蔗|西瓜|南瓜|弓|弩|箭|床|工作台|高炉|烟熏炉|木炭|煤炭|铁矿石?|粗铁|铁锭|金矿石?|粗金|金锭|钻石矿?|绿宝石|青金石|红石|黑曜石|圆石|石头|原木|木板|木头|木棍|纸|书|皮革|羽毛|线|骨头|火药/;
 
 export const GENERIC_CLASS_RULES = Object.freeze([
-  { re: /工具/, match: (n: any) => isToolItem(n), label: '工具' },
-  { re: /武器/, match: (n: any) => isWeaponItem(n), label: '武器' },
-  { re: /熔炉|炉子/, match: (n: any) => isFurnaceItem(n), label: '熔炉' },
-  { re: /(?<![木石铁金钻合])镐/, match: (n: any) => n.endsWith('_pickaxe'), label: '镐' },
-  { re: /(?<![木石铁金钻合])剑/, match: (n: any) => n.endsWith('_sword'), label: '剑' },
-  { re: /(?<![木石铁金钻合])斧/, match: (n: any) => n.endsWith('_axe'), label: '斧' },
-  { re: /(?<![木石铁金钻合])(?:锹|铲)/, match: (n: any) => n.endsWith('_shovel'), label: '锹' },
-  { re: /(?<![木石铁金钻合])锄/, match: (n: any) => n.endsWith('_hoe'), label: '锄' },
-  { re: /(?<![小甜南西]瓜?|麦|菜)种子/, match: (n: any) => n.endsWith('_seeds'), label: '种子' },
-  { re: /食物|吃的|口粮/, match: (n: any) => isSafeFood(n), label: '食物' },
-  { re: /床/, match: (n: any) => n.endsWith('_bed'), label: '床' },
-  { re: /矿石?|矿产/, match: (n: any) => ALL_MINERAL_ITEMS.has(n) || n.endsWith('_ore') || n.startsWith('raw_'), label: '矿石' },
+  { re: /工具/, match: (n: string) => isToolItem(n), label: '工具' },
+  { re: /武器/, match: (n: string) => isWeaponItem(n), label: '武器' },
+  { re: /熔炉|炉子/, match: (n: string) => isFurnaceItem(n), label: '熔炉' },
+  { re: /(?<![木石铁金钻合])镐/, match: (n: string) => n.endsWith('_pickaxe'), label: '镐' },
+  { re: /(?<![木石铁金钻合])剑/, match: (n: string) => n.endsWith('_sword'), label: '剑' },
+  { re: /(?<![木石铁金钻合])斧/, match: (n: string) => n.endsWith('_axe'), label: '斧' },
+  { re: /(?<![木石铁金钻合])(?:锹|铲)/, match: (n: string) => n.endsWith('_shovel'), label: '锹' },
+  { re: /(?<![木石铁金钻合])锄/, match: (n: string) => n.endsWith('_hoe'), label: '锄' },
+  { re: /(?<![小甜南西]瓜?|麦|菜)种子/, match: (n: string) => n.endsWith('_seeds'), label: '种子' },
+  { re: /食物|吃的|口粮/, match: (n: string) => isSafeFood(n), label: '食物' },
+  { re: /床/, match: (n: string) => n.endsWith('_bed'), label: '床' },
+  { re: /矿石?|矿产/, match: (n: string) => ALL_MINERAL_ITEMS.has(n) || n.endsWith('_ore') || n.startsWith('raw_'), label: '矿石' },
 ]);
 
 const GENERAL_INVENTORY_OVERVIEW_RE = /(?:(?:包里|背包|身上|库存)(?:里)?(?:都有|有|还剩|装了|带了)?(?:什么|啥|哪些|多少东西|东西|情况|怎么样|咋样|空吗|满了吗|满没|还有几格|还有多少格|空几格)|(?:看看|查一下|列一下|报一下|清点一下)(?:你的?)?(?:背包|包里|库存)|^(?:你)?(?:背包|包里|库存)[？?。！!]*$|\binventory\b)/i;
@@ -61,16 +68,16 @@ export function summarizeInventory({
   counts: Map<string, number>;
   emptySlots: number | null;
   stale: boolean;
-  queryText: any;
+  queryText: unknown;
   pickLine: (...lines: string[]) => string;
 }): string | null {
   const q = String(queryText ?? '');
   const space = emptySlots !== null ? `，还空着 ${emptySlots} 格` : '';
   const age = stale ? '（背包数据可能滞后）' : '';
-  const present = (detail: any) => pickLine(
+  const present = (detail: string): string => pickLine(
     `我包里有${detail}${space}。${age}`, `数了下背包，有${detail}${space}。${age}`,
   );
-  const absent = (label: any) => pickLine(
+  const absent = (label: string): string => pickLine(
     `我包里暂时没有${label}${space}。${age}`, `翻了眼背包，还没有${label}${space}。${age}`,
   );
 
@@ -78,7 +85,7 @@ export function summarizeInventory({
   const catLabel = matchResourceCategoryLabel(q);
   if (catLabel) {
     let total = 0;
-    const parts = [];
+    const parts: string[] = [];
     for (const [name, cnt] of counts.entries()) {
       if (matchResourceCategory(q, name)) {
         total += cnt;
@@ -151,23 +158,24 @@ export function summarizeGear({
   queryText,
   pickLine,
 }: {
-  snap: any;
-  queryText: any;
+  snap: SnapshotLike | null | undefined;
+  queryText: unknown;
   pickLine: (...lines: string[]) => string;
 }): string | null {
-  const eq = snap?.equipment;
-  if (!eq || typeof eq !== 'object') return null;
-  const armorSlots = ['head', 'torso', 'legs', 'feet'];
+  const q = String(queryText ?? '');
+  const eq = asRecord(snap?.equipment);
+  if (!eq) return null;
+  const armorSlots = ['head', 'torso', 'legs', 'feet'] as const;
   const armorKnown = armorSlots.every((slot) => slot in eq);
   if (
-    (/副手/.test(queryText) && !('offhand' in eq)) ||
-    (/手里|手上|拿着什么|拿的什么|\bholding\b/i.test(queryText) && !('hand' in eq)) ||
-    (/穿|护甲|盔甲|防具|\barmou?r\b/i.test(queryText) && !armorKnown)
+    (/副手/.test(q) && !('offhand' in eq)) ||
+    (/手里|手上|拿着什么|拿的什么|\bholding\b/i.test(q) && !('hand' in eq)) ||
+    (/穿|护甲|盔甲|防具|\barmou?r\b/i.test(q) && !armorKnown)
   ) {
     return null;
   }
-  const armor = armorSlots.map((slot) => eq[slot]).filter(Boolean).map(formatItemZh);
-  const parts = [];
+  const armor = armorSlots.map((slot) => eq[slot]).filter(Boolean).map((item) => formatItemZh(item));
+  const parts: string[] = [];
   if ('hand' in eq) parts.push(eq.hand ? `主手拿着${formatItemZh(eq.hand)}` : '主手空着');
   if ('offhand' in eq) parts.push(eq.offhand ? `副手拿着${formatItemZh(eq.offhand)}` : '副手空着');
   if (armor.length) parts.push(`身上穿着${armor.join('、')}`);
@@ -182,11 +190,11 @@ export function summarizeContainers({
   formatCoords,
   bareName,
 }: {
-  records: any[];
-  queryText: any;
+  records: readonly unknown[];
+  queryText: unknown;
   pickLine: (...lines: string[]) => string;
-  formatCoords: (pos: any) => string | null;
-  bareName: (name: any) => string;
+  formatCoords: (pos: unknown) => string | null;
+  bareName: (name: unknown) => string;
 }): string | null {
   if (!Array.isArray(records)) return null;
   const q = String(queryText ?? '');
@@ -195,7 +203,18 @@ export function summarizeContainers({
     : /^(?:木桶|barrels?)$/i.test(noun) ? ['木桶', /^barrel$/]
       : /^(?:熔炉|furnaces?)$/i.test(noun) ? ['熔炉', /^(?:blast_)?furnace$/]
         : noun === '末影箱' ? ['末影箱', /^ender_chest$/] : ['容器', null];
-  const containers = records.filter((c) => Array.isArray(c?.items) && (!type || !c.containerType || type.test(bareName(c.containerType))));
+  const containers: Array<{ pos: unknown; items: UnknownRecord[] }> = [];
+  for (const raw of records) {
+    const rec = asRecord(raw);
+    if (!rec || !Array.isArray(rec.items)) continue;
+    if (type && rec.containerType && !type.test(bareName(rec.containerType))) continue;
+    const items: UnknownRecord[] = [];
+    for (const entry of rec.items) {
+      const itemRec = asRecord(entry);
+      if (itemRec) items.push(itemRec);
+    }
+    containers.push({ pos: rec.pos, items });
+  }
   if (!containers.length) return null;
 
   if (CONTAINER_POSITION_RE.test(q)) {
@@ -211,7 +230,7 @@ export function summarizeContainers({
     ? (GENERIC_CLASS_RULES.find((r) => r.re.test(q)) ?? null)
     : null;
 
-  const itemMatchesQuery = (itemName: any) => {
+  const itemMatchesQuery = (itemName: unknown): boolean => {
     const clean = String(itemName ?? '').replace(/^minecraft:/, '');
     if (!clean) return false;
     if (matchedCatLabel) return matchResourceCategory(q, clean);
@@ -220,22 +239,27 @@ export function summarizeContainers({
       return zh.includes(explicitMention);
     }
     if (genericRule) return genericRule.match(clean);
-    return (zh && zh.length >= 2 && q.includes(zh)) || q.toLowerCase().includes(clean.toLowerCase());
+    return Boolean((zh && zh.length >= 2 && q.includes(zh)) || q.toLowerCase().includes(clean.toLowerCase()));
   };
 
-  const isTargeted = matchedCatLabel || explicitMention || genericRule ||
-    containers.some((c) => c.items.some((it: any) => itemMatchesQuery(it?.name)));
+  const isTargeted = Boolean(
+    matchedCatLabel ||
+    explicitMention ||
+    genericRule ||
+    containers.some((c) => c.items.some((it) => itemMatchesQuery(it.name))),
+  );
   if (isTargeted) {
-    const hits = [];
+    const hits: string[] = [];
     let total = 0;
     for (const c of containers) {
       const posStr = formatCoords(c.pos);
       if (where && !posStr) continue;
-      const chestCounts = new Map();
+      const chestCounts = new Map<string, number>();
       for (const it of c.items) {
-        if (!it?.name || !itemMatchesQuery(it.name)) continue;
-        const clean = bareName(it.name);
-        const cnt = it.count ?? 1;
+        const itemName = asString(it.name);
+        if (!itemName || !itemMatchesQuery(itemName)) continue;
+        const clean = bareName(itemName);
+        const cnt = asNumber(it.count) ?? 1;
         chestCounts.set(clean, (chestCounts.get(clean) ?? 0) + cnt);
         total += cnt;
       }
@@ -263,12 +287,13 @@ export function summarizeContainers({
   }
 
   if (where || !CONTAINER_OVERVIEW_RE.test(q)) return null;
-  const totals = new Map();
+  const totals = new Map<string, number>();
   for (const c of containers) {
     for (const it of c.items) {
-      if (!it?.name) continue;
-      const clean = String(it.name).replace(/^minecraft:/, '');
-      totals.set(clean, (totals.get(clean) ?? 0) + (it.count ?? 1));
+      const itemName = asString(it.name);
+      if (!itemName) continue;
+      const clean = itemName.replace(/^minecraft:/, '');
+      totals.set(clean, (totals.get(clean) ?? 0) + (asNumber(it.count) ?? 1));
     }
   }
   if (totals.size === 0) {

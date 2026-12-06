@@ -12,7 +12,7 @@ import { DaemonClient, StdioMcpBridge, lineTransport } from '../../dist/bridge/i
 import { PLAYBOOKS_RESOURCE } from '../../dist/bridge/stdio-mcp-bridge.js';
 import { createAutoStarter, isDesktopCompactEnv, runBridgeCli } from '../../dist/bridge/cli.js';
 import { DaemonCore, PrivateHttpServer } from '../../dist/daemon/index.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { API_DOC_FILES, renderApiDocFiles } from '../../scripts/gen-api-docs.mjs';
 import { installPlugin } from '../../scripts/install-plugin.mjs';
 

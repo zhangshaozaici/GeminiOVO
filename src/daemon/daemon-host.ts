@@ -1,10 +1,11 @@
 import type { EventLog } from './event-log.js';
+import type { CombatTrack, DaemonBodyPortLike, JobQueueEntry, JobRecord, PlanRecord } from './types.js';
 
 export interface DaemonExecutionState {
-  jobs: Map<string, any>;
-  plans: Map<string, any>;
-  jobQueue: any[];
-  active: any;
+  jobs: Map<string, JobRecord>;
+  plans: Map<string, PlanRecord>;
+  jobQueue: JobQueueEntry[];
+  active: JobRecord | null;
   queuePaused: boolean;
   queuePauseReason: string | null;
   drainingQueue: boolean;
@@ -14,11 +15,11 @@ export interface DaemonExecutionState {
   bodyReadinessReason: string | null;
   lastIssueReason: string | null;
   lastIssueAt: number;
-  combatTrack: { lastHand: unknown; swaps: number } | null;
+  combatTrack: CombatTrack | null;
 }
 
 export interface DaemonRuntimeView {
-  getBody: () => any;
+  getBody: () => DaemonBodyPortLike;
   getEpoch: () => number;
   getState: () => string;
   events: EventLog;

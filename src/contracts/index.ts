@@ -16,7 +16,8 @@ export * from './entity-metadata-1201.js';
 export * from './food-catalog.js';
 export * from './mission-defaults.js';
 
-import type { Vec3Like } from './validators.js';
+import type { Vec3Like, ItemRef, PrepStep } from './validators.js';
+export type { Vec3Like, ItemRef, PrepStep };
 
 /**
  * Checks whether an arbitrary point-like value has finite numeric x, y, z fields.

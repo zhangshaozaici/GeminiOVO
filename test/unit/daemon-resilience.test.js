@@ -27,7 +27,7 @@ import {
 import { KnowledgeAdvisor } from '../../dist/daemon/knowledge-advisor.js';
 import { DaemonClient, StdioMcpBridge, lineTransport } from '../../dist/bridge/index.js';
 import { createAutoStarter } from '../../dist/bridge/cli.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { ScriptRunner } from '../../dist/runner/index.js';
 import { OwnerRegistry } from '../../dist/policy/index.js';
 

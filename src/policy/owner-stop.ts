@@ -63,7 +63,7 @@ const EN_STRICT_WAIT_IMPERATIVE_RE =
 
 const CLAUSE_SPLIT_RE = /[，,。！!；;\n]+/;
 
-function isStopClause(clause: any) {
+function isStopClause(clause: string): boolean {
   if (
     CN_NEGATED_STOP_RE.test(clause) ||
     EN_NEGATED_STOP_RE.test(clause) ||
@@ -107,7 +107,7 @@ function isStopClause(clause: any) {
 /**
  * Classifies whether an owner chat message is an emergency/stop imperative.
  */
-export function isOwnerStopPhrase(text: any) {
+export function isOwnerStopPhrase(text: unknown): boolean {
   if (typeof text !== 'string') return false;
   const trimmed = text.trim();
   if (!trimmed) return false;

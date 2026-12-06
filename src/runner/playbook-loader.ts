@@ -1,6 +1,6 @@
 import * as acorn from 'acorn';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, relative, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -70,19 +70,81 @@ export const NON_COMPOSING_BUILTIN_PLAYBOOKS = Object.freeze(
 );
 const VALID_MODULE_ID_RE = /^[a-z][a-z0-9_]{0,31}$/;
 
+interface OverrideDirCacheEntry {
+  realDir: string;
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  dev: number;
+  ino: number;
+  cachedAt: number;
+  dirStat: Stats;
+  presentFiles: Set<string>;
+}
+
+interface OverrideCacheEntry {
+  realpath: string;
+  mtimeMs: number;
+  size: number;
+  hash: string;
+  iife: string | null;
+  err: Error | null;
+}
+
+interface OverrideModuleResult {
+  present: boolean;
+  iife: string | null;
+  err: Error | null;
+  sig: string;
+  path: string | null;
+  sha256: string | null;
+}
+
+interface PreloadCacheEntry {
+  preloadCode: string;
+  preloadHash: string;
+  preloadTrusted: boolean;
+  mode: 'single' | 'all';
+  overridesApplied: readonly string[];
+  overrideDetails: readonly PlaybookOverrideDetail[];
+  overrideErrors: Readonly<Record<string, string>> | null;
+}
+
+interface AstNode {
+  type: string;
+  start?: number;
+  end?: number;
+  name?: string;
+  computed?: boolean;
+  operator?: string;
+  meta?: { name?: string };
+  properties?: AstNode[];
+  elements?: Array<AstNode | null>;
+  argument?: AstNode;
+  value?: unknown;
+  left?: AstNode;
+  [key: string]: unknown;
+}
+
+interface TextReplacement {
+  start: number;
+  end: number;
+  text: string;
+}
+
 const MAX_OVERRIDE_BYTES = 256 * 1024;
 const MAX_OVERRIDE_CACHE_ENTRIES = 256;
 const MAX_OVERRIDE_DIR_CACHE_ENTRIES = 16;
 const MAX_PRELOAD_CACHE_ENTRIES = 64;
-const BUILTIN_COMPILED_CACHE = new Map();
-const OVERRIDE_DIR_CACHE = new Map<string, { realDir: string; mtimeMs: number; ctimeMs: number; size: number; dev: number; ino: number; cachedAt: number; dirStat: any; presentFiles: Set<string> }>();
-const OVERRIDE_CACHE = new Map();
-const PRELOAD_CODE_CACHE = new Map();
+const BUILTIN_COMPILED_CACHE = new Map<string, string>();
+const OVERRIDE_DIR_CACHE = new Map<string, OverrideDirCacheEntry>();
+const OVERRIDE_CACHE = new Map<string, OverrideCacheEntry>();
+const PRELOAD_CODE_CACHE = new Map<string, PreloadCacheEntry>();
 const TOKEN_DELIMITERS = new Set(['(', ')', '[', ']', '{', '}', ',', ';', ':']);
 const WORD_TOKENS = new Set(['name', 'privateId', 'num']);
-const wordToken = ({ type }: any) => Boolean(type.keyword || WORD_TOKENS.has(type.label));
+const wordToken = ({ type }: acorn.Token) => Boolean(type.keyword || WORD_TOKENS.has(type.label));
 
-function canRemoveTokenSpace(left: any, right: any) {
+function canRemoveTokenSpace(left: acorn.Token, right: acorn.Token): boolean {
   const a = left.type.label, b = right.type.label;
   if (TOKEN_DELIMITERS.has(a) || TOKEN_DELIMITERS.has(b) || a === 'string' || b === 'string') return true;
   // Keep regex flags, numeric dots, and neighbouring operators distinct.
@@ -106,9 +168,10 @@ export function getPlaybookCacheStats() {
   };
 }
 
-function getBuiltinCompiled(id: any) {
-  if (BUILTIN_COMPILED_CACHE.has(id)) {
-    return BUILTIN_COMPILED_CACHE.get(id);
+function getBuiltinCompiled(id: string): string {
+  const cached = BUILTIN_COMPILED_CACHE.get(id);
+  if (cached !== undefined) {
+    return cached;
   }
   const src = id === 'protocol' ? `export ${classifyReceipt.toString()}`
     : readFileSync(
@@ -125,7 +188,7 @@ function getBuiltinCompiled(id: any) {
   return iife;
 }
 
-export function validatePlaybookId(id: any) {
+export function validatePlaybookId(id: unknown): string {
   if (typeof id !== 'string' || !VALID_MODULE_ID_RE.test(id) || !PLAYBOOK_ALLOWLIST.has(id)) {
     throw new ContractError(E.BAD_ARGUMENT, `Unknown or disallowed playbook "${String(id)}".`, {
       hint: `Allowed playbooks: ${BUILTIN_PLAYBOOK_IDS.join(', ')}`,
@@ -134,15 +197,22 @@ export function validatePlaybookId(id: any) {
   return id;
 }
 
-function scanOverrideDir(overrideDir: any) {
+function getErrnoCode(err: unknown): string | undefined {
+  return err && typeof err === 'object' && typeof (err as NodeJS.ErrnoException).code === 'string'
+    ? (err as NodeJS.ErrnoException).code
+    : undefined;
+}
+
+function scanOverrideDir(overrideDir: string | null): { realDir: string | null; dirStat: Stats | null; presentFiles: Set<string> | null } {
   if (!overrideDir || typeof overrideDir !== 'string') return { realDir: null, dirStat: null, presentFiles: null };
-  let realDir;
-  let dirStat;
+  let realDir: string;
+  let dirStat: Stats;
   try {
     realDir = realpathSync(overrideDir);
     dirStat = statSync(realDir);
-  } catch (err: any) {
-    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+  } catch (err: unknown) {
+    const code = getErrnoCode(err);
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
       OVERRIDE_DIR_CACHE.delete(overrideDir);
       return { realDir: null, dirStat: null, presentFiles: null };
     }
@@ -170,11 +240,12 @@ function scanOverrideDir(overrideDir: any) {
     OVERRIDE_DIR_CACHE.set(overrideDir, cachedDir);
     return { realDir: cachedDir.realDir, dirStat: cachedDir.dirStat, presentFiles: cachedDir.presentFiles };
   }
-  let names;
+  let names: string[];
   try {
     names = readdirSync(realDir);
-  } catch (err: any) {
-    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+  } catch (err: unknown) {
+    const code = getErrnoCode(err);
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
       OVERRIDE_DIR_CACHE.delete(overrideDir);
       return { realDir: null, dirStat: null, presentFiles: null };
     }
@@ -201,13 +272,13 @@ function scanOverrideDir(overrideDir: any) {
   return { realDir, dirStat, presentFiles };
 }
 
-function isContainedInDir(realDir: any, targetPath: any) {
+function isContainedInDir(realDir: string, targetPath: string): boolean {
   const rel = relative(realDir, targetPath);
   return Boolean(rel && !rel.startsWith('..') && !isAbsolute(rel));
 }
 
-function readBoundedFd(fd: any, maxBytes: any, moduleId: any) {
-  const chunks = [];
+function readBoundedFd(fd: number, maxBytes: number, moduleId: string): Buffer {
+  const chunks: Buffer[] = [];
   let totalBytes = 0;
   const chunkBuf = Buffer.allocUnsafe(16 * 1024);
   while (true) {
@@ -228,20 +299,21 @@ function readBoundedFd(fd: any, maxBytes: any, moduleId: any) {
   return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
 }
 
-function resolveSafeOverrideStat(realOverrideDir: any, moduleId: any, expectedDirStat: any = null) {
+function resolveSafeOverrideStat(realOverrideDir: string, moduleId: string, expectedDirStat: Stats | null = null) {
   if (typeof moduleId !== 'string' || !VALID_MODULE_ID_RE.test(moduleId)) {
     throw new ContractError(E.BAD_ARGUMENT, `Invalid playbook module name "${String(moduleId)}".`);
   }
   if (moduleId !== 'helpers' && !PLAYBOOK_ALLOWLIST.has(moduleId)) {
     throw new ContractError(E.BAD_ARGUMENT, `Disallowed playbook override "${moduleId}".`);
   }
-  let preRealDir;
-  let preDirStat;
+  let preRealDir: string;
+  let preDirStat: Stats;
   try {
     preRealDir = realpathSync(realOverrideDir);
     preDirStat = statSync(realOverrideDir);
-  } catch (err: any) {
-    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return null;
+  } catch (err: unknown) {
+    const code = getErrnoCode(err);
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
     throw err;
   }
   if (
@@ -256,19 +328,20 @@ function resolveSafeOverrideStat(realOverrideDir: any, moduleId: any, expectedDi
   if (!lexRel || lexRel.startsWith('..') || isAbsolute(lexRel) || lexRel !== `${moduleId}.js`) {
     throw new ContractError(E.BAD_ARGUMENT, `Unsafe override path for "${moduleId}".`);
   }
-  let realTarget;
+  let realTarget: string;
   try {
     realTarget = realpathSync(candidate);
-  } catch (err: any) {
-    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return null;
+  } catch (err: unknown) {
+    const code = getErrnoCode(err);
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
     throw err;
   }
   if (!isContainedInDir(realOverrideDir, realTarget)) {
     throw new ContractError(E.BAD_ARGUMENT, `Unsafe override symlink/path for "${moduleId}".`);
   }
   let fd = -1;
-  let st;
-  let buf;
+  let st: Stats;
+  let buf: Buffer;
   try {
     // Node node:fs lacks openat(dirfd); O_NOFOLLOW blocks symlink follow atomically on POSIX (0 on Windows).
     fd = openSync(candidate, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
@@ -299,9 +372,10 @@ function resolveSafeOverrideStat(realOverrideDir: any, moduleId: any, expectedDi
       throw new ContractError(E.BAD_ARGUMENT, `Unsafe override swap detected for "${moduleId}".`);
     }
     buf = readBoundedFd(fd, MAX_OVERRIDE_BYTES, moduleId);
-  } catch (err: any) {
-    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return null;
-    if (err?.code === 'ELOOP') {
+  } catch (err: unknown) {
+    const code = getErrnoCode(err);
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    if (code === 'ELOOP') {
       throw new ContractError(E.BAD_ARGUMENT, `Unsafe override symlink detected for "${moduleId}".`);
     }
     throw err;
@@ -314,14 +388,14 @@ function resolveSafeOverrideStat(realOverrideDir: any, moduleId: any, expectedDi
   return { realpath: realTarget, mtimeMs: st.mtimeMs, size: buf.length, hash, buf };
 }
 
-function loadOverrideModule(realOverrideDir: any, presentFiles: any, moduleId: any, dirStat: any = null) {
+function loadOverrideModule(realOverrideDir: string | null, presentFiles: Set<string> | null, moduleId: string, dirStat: Stats | null = null): OverrideModuleResult {
   if (!realOverrideDir) {
-    return { present: false, iife: null, err: null, sig: `${moduleId}:builtin`, path: null as string | null, sha256: null as string | null };
+    return { present: false, iife: null, err: null, sig: `${moduleId}:builtin`, path: null, sha256: null };
   }
   const cacheKey = `${realOverrideDir}\0${moduleId}`;
   if (!presentFiles?.has(`${moduleId}.js`)) {
     OVERRIDE_CACHE.delete(cacheKey);
-    return { present: false, iife: null, err: null, sig: `${moduleId}:builtin`, path: null as string | null, sha256: null as string | null };
+    return { present: false, iife: null, err: null, sig: `${moduleId}:builtin`, path: null, sha256: null };
   }
   let st;
   try {
@@ -332,7 +406,7 @@ function loadOverrideModule(realOverrideDir: any, presentFiles: any, moduleId: a
   }
   if (!st) {
     OVERRIDE_CACHE.delete(cacheKey);
-    return { present: false, iife: null, err: null, sig: `${moduleId}:builtin`, path: null as string | null, sha256: null as string | null };
+    return { present: false, iife: null, err: null, sig: `${moduleId}:builtin`, path: null, sha256: null };
   }
   const cached = OVERRIDE_CACHE.get(cacheKey);
   if (cached && cached.realpath === st.realpath && cached.mtimeMs === st.mtimeMs && cached.hash === st.hash) {
@@ -343,14 +417,14 @@ function loadOverrideModule(realOverrideDir: any, presentFiles: any, moduleId: a
   }
 
   const src = st.buf.toString('utf8');
-  let iife = null;
-  let err = null;
+  let iife: string | null = null;
+  let err: Error | null = null;
   try {
     iife = compileSingleFileEsm(src, moduleId);
     acorn.parse('(' + iife + ')', { ecmaVersion: 'latest', sourceType: 'script' });
-  } catch (compileErr: any) {
+  } catch (compileErr: unknown) {
     iife = null;
-    const msg = compileErr?.message ?? String(compileErr);
+    const msg = compileErr instanceof Error ? compileErr.message : String(compileErr);
     const detail = msg.startsWith(`Invalid playbook "${moduleId}": `)
       ? msg.slice(`Invalid playbook "${moduleId}": `.length)
       : msg;
@@ -377,22 +451,24 @@ function loadOverrideModule(realOverrideDir: any, presentFiles: any, moduleId: a
   return { present: true, iife, err, sig, path: st.realpath, sha256: st.hash };
 }
 
-function walkAst(node: any, visitor: any, parent: any = null, key: any = null) {
+function walkAst(node: unknown, visitor: (node: AstNode, parent: AstNode | null, key: string | null) => void, parent: AstNode | null = null, key: string | null = null): void {
   if (!node || typeof node !== 'object') return;
   if (Array.isArray(node)) {
     for (let i = 0; i < node.length; i++) walkAst(node[i], visitor, parent, key);
     return;
   }
-  if (typeof node.type !== 'string') return;
-  visitor(node, parent, key);
-  for (const k of Object.keys(node)) {
+  const astNode = node as AstNode;
+  if (typeof astNode.type !== 'string') return;
+  visitor(astNode, parent, key);
+  for (const k of Object.keys(astNode)) {
     if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'range') continue;
-    const child = node[k];
-    if (child && typeof child === 'object') walkAst(child, visitor, node, k);
+    const child = astNode[k];
+    if (child && typeof child === 'object') walkAst(child, visitor, astNode, k);
   }
 }
 
-function isNonComputedKeyOrMember(node: any, parent: any, key: any) {
+function isNonComputedKeyOrMember(node: AstNode, parent: AstNode | null, key: string | null): boolean {
+  void node;
   if (!parent) return false;
   if (parent.type === 'MemberExpression' && key === 'property' && !parent.computed) return true;
   if ((parent.type === 'Property' || parent.type === 'MethodDefinition' || parent.type === 'PropertyDefinition') && key === 'key' && !parent.computed) {
@@ -402,15 +478,15 @@ function isNonComputedKeyOrMember(node: any, parent: any, key: any) {
   return false;
 }
 
-function checkForbiddenImportOrRequire(ast: any, { allowTypeofRequire = true, onIdentifier = null }: { allowTypeofRequire?: boolean; onIdentifier?: ((name: string) => void) | null } = {}) {
-  walkAst(ast, (node: any, parent: any, key: any) => {
+function checkForbiddenImportOrRequire(ast: unknown, { allowTypeofRequire = true, onIdentifier = null }: { allowTypeofRequire?: boolean; onIdentifier?: ((name: string) => void) | null } = {}): void {
+  walkAst(ast, (node, parent, key) => {
     if (node.type === 'ImportDeclaration' || node.type === 'ImportExpression') {
       throw new SyntaxError('Module imports are not available to scripts.');
     }
     if (node.type === 'MetaProperty' && node.meta?.name === 'import') {
       throw new SyntaxError('Module imports are not available to scripts.');
     }
-    if (node.type !== 'Identifier') return;
+    if (node.type !== 'Identifier' || typeof node.name !== 'string') return;
     onIdentifier?.(node.name);
     if (node.name !== 'import' && node.name !== 'require') return;
     if (isNonComputedKeyOrMember(node, parent, key)) return;
@@ -430,28 +506,29 @@ function checkForbiddenImportOrRequire(ast: any, { allowTypeofRequire = true, on
   });
 }
 
-function collectPatternBindings(pattern: any, out: any[] = []) {
+function collectPatternBindings(pattern: unknown, out: string[] = []): string[] {
   if (!pattern || typeof pattern !== 'object') return out;
-  switch (pattern.type) {
+  const p = pattern as AstNode;
+  switch (p.type) {
     case 'Identifier':
-      out.push(pattern.name);
+      if (typeof p.name === 'string') out.push(p.name);
       break;
     case 'ObjectPattern':
-      for (const prop of pattern.properties) {
+      for (const prop of p.properties ?? []) {
         if (prop.type === 'RestElement') collectPatternBindings(prop.argument, out);
         else collectPatternBindings(prop.value, out);
       }
       break;
     case 'ArrayPattern':
-      for (const elem of pattern.elements) {
+      for (const elem of p.elements ?? []) {
         if (elem) collectPatternBindings(elem, out);
       }
       break;
     case 'RestElement':
-      collectPatternBindings(pattern.argument, out);
+      collectPatternBindings(p.argument, out);
       break;
     case 'AssignmentPattern':
-      collectPatternBindings(pattern.left, out);
+      collectPatternBindings(p.left, out);
       break;
   }
   return out;
@@ -460,12 +537,12 @@ function collectPatternBindings(pattern: any, out: any[] = []) {
 /**
  * Validates script/preload source via Acorn AST before entering the isolated worker.
  */
-export function assertNoModuleImports(source: any, { isAsyncRoot = true, allowTypeofRequire = true } = {}) {
+export function assertNoModuleImports(source: unknown, { isAsyncRoot = true, allowTypeofRequire = true } = {}): void {
   if (typeof source !== 'string') return;
   const wrapped = isAsyncRoot
     ? `(async function(){\n"use strict";\n${source}\n})`
     : `"use strict";\n${source}`;
-  let ast;
+  let ast: acorn.Program;
   try {
     ast = acorn.parse(wrapped, { ecmaVersion: 'latest', sourceType: 'script' });
   } catch (err) {
@@ -481,13 +558,13 @@ export function assertNoModuleImports(source: any, { isAsyncRoot = true, allowTy
  * Converts a single-file ESM playbook module (with zero cross-file imports)
  * into a pure-JS IIFE string returning a frozen exports object.
  */
-export function compileSingleFileEsm(source: any, moduleLabel = 'playbook', { compactLayout = false } = {}) {
+export function compileSingleFileEsm(source: unknown, moduleLabel = 'playbook', { compactLayout = false } = {}): string {
   if (typeof source !== 'string') {
     throw new ContractError(E.BAD_ARGUMENT, `Playbook "${moduleLabel}" source must be a string.`);
   }
-  const comments: any[] = [];
-  const tokens: any[] | null = compactLayout ? [] : null;
-  let ast;
+  const comments: acorn.Comment[] = [];
+  const tokens: acorn.Token[] | null = compactLayout ? [] : null;
+  let ast: acorn.Program;
   try {
     ast = acorn.parse(source, {
       ecmaVersion: 'latest',
@@ -496,18 +573,18 @@ export function compileSingleFileEsm(source: any, moduleLabel = 'playbook', { co
       onComment: comments,
       ...(tokens ? { onToken: tokens } : {}),
     });
-  } catch (err: any) {
-    throw new ContractError(E.BAD_ARGUMENT, `Invalid playbook "${moduleLabel}": ${err?.message ?? err}`);
+  } catch (err: unknown) {
+    throw new ContractError(E.BAD_ARGUMENT, `Invalid playbook "${moduleLabel}": ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  const usedIdents = new Set();
+  const usedIdents = new Set<string>();
   try {
     checkForbiddenImportOrRequire(ast, {
       allowTypeofRequire: false,
-      onIdentifier: (name: any) => usedIdents.add(name),
+      onIdentifier: (name: string) => usedIdents.add(name),
     });
-  } catch (err: any) {
-    throw new ContractError(E.BAD_ARGUMENT, `Playbook "${moduleLabel}": ${err?.message ?? err}`);
+  } catch (err: unknown) {
+    throw new ContractError(E.BAD_ARGUMENT, `Playbook "${moduleLabel}": ${err instanceof Error ? err.message : String(err)}`);
   }
 
   let defaultBinding = '__ovo_default__';
@@ -516,17 +593,18 @@ export function compileSingleFileEsm(source: any, moduleLabel = 'playbook', { co
     defaultBinding = `__ovo_default_${defaultSuffix++}__`;
   }
 
-  walkAst(ast, (node: any, parent: any) => {
+  const astRoot: unknown = ast;
+  walkAst(ast, (node, parent) => {
     if (
       (node.type === 'ExportNamedDeclaration' || node.type === 'ExportDefaultDeclaration' || node.type === 'ExportAllDeclaration') &&
-      parent !== ast
+      parent !== astRoot
     ) {
       throw new ContractError(E.BAD_ARGUMENT, `Unexpected nested export in "${moduleLabel}".`);
     }
   });
 
-  const replacements: any[] = [];
-  const exportedBindings = [];
+  const replacements: TextReplacement[] = [];
+  const exportedBindings: Array<{ local: string; exported: string }> = [];
 
   for (const node of ast.body) {
     if (node.type === 'ExportAllDeclaration') {
@@ -553,8 +631,10 @@ export function compileSingleFileEsm(source: any, moduleLabel = 'playbook', { co
       } else {
         replacements.push({ start: node.start, end: node.end, text: '' });
         for (const spec of node.specifiers) {
-          const exported = spec.exported.type === 'Literal' ? String(spec.exported.value) : (spec.exported as any).name;
-          exportedBindings.push({ local: (spec.local as any).name, exported });
+          const exported = spec.exported.type === 'Literal'
+            ? String(spec.exported.value)
+            : (spec.exported as acorn.Identifier).name;
+          exportedBindings.push({ local: (spec.local as acorn.Identifier).name, exported });
         }
       }
       continue;
@@ -575,7 +655,7 @@ export function compileSingleFileEsm(source: any, moduleLabel = 'playbook', { co
     }
   }
 
-  const overlapsExport = (start: any, end: any) => replacements.some(r => start < r.end && r.start < end);
+  const overlapsExport = (start: number, end: number) => replacements.some(r => start < r.end && r.start < end);
   const lineBreak = /[\r\n\u2028\u2029]/;
   const triviaEdits = [];
   if (tokens) {
@@ -641,8 +721,8 @@ export function loadPlaybookRuntime({ overrideDir, playbook = null, mode = 'auto
 
   const overridesApplied: string[] = [];
   const overrideDetails: PlaybookOverrideDetail[] = [];
-  const overrideErrors = Object.create(null);
-  const sigParts = [];
+  const overrideErrors: Record<string, string> = Object.create(null);
+  const sigParts: string[] = [];
 
   const helperMod = loadOverrideModule(realOverrideDir, presentFiles, 'helpers', dirStat);
   if (helperMod.err) {
@@ -664,16 +744,16 @@ export function loadPlaybookRuntime({ overrideDir, playbook = null, mode = 'auto
   ));
   const effectiveMode = useSingle ? `single:${requestedPlaybook}` : 'all';
   const targetIds = useSingle ? [requestedPlaybook] : BUILTIN_PLAYBOOK_IDS;
-  const resolvedPlaybooks = new Map();
+  const resolvedPlaybooks = new Map<string, OverrideModuleResult>();
   for (const id of targetIds) {
     validatePlaybookId(id);
-    let mod;
+    let mod: OverrideModuleResult;
     try {
       mod = loadOverrideModule(realOverrideDir, presentFiles, id, dirStat);
-    } catch (err: any) {
+    } catch (err: unknown) {
       const overrideErr = err instanceof ContractError
         ? err
-        : new ContractError(E.BAD_ARGUMENT, `Invalid playbook override "${id}": ${err?.message ?? err}`);
+        : new ContractError(E.BAD_ARGUMENT, `Invalid playbook override "${id}": ${err instanceof Error ? err.message : String(err)}`);
       mod = { present: true, iife: null, err: overrideErr, sig: `${id}:patherr:${overrideErr.message}`, path: null, sha256: null };
     }
 
@@ -730,9 +810,9 @@ export function loadPlaybookRuntime({ overrideDir, playbook = null, mode = 'auto
     ? helperMod.iife
     : getBuiltinCompiled('helpers');
 
-  const playbookEntries = [];
+  const playbookEntries: string[] = [];
   for (const id of targetIds) {
-    const mod = resolvedPlaybooks.get(id);
+    const mod = resolvedPlaybooks.get(id)!;
     if (mod.err) {
       const errMsg = JSON.stringify(mod.err.message);
       playbookEntries.push(

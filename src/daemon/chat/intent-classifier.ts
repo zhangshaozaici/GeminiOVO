@@ -31,7 +31,7 @@ export function isOrderClause(clause: string): boolean {
   return CN_ORDER.test(rest) || EN_ORDER.test(clause);
 }
 
-export function classifyOwnerOrder(text: any): 'stop' | 'directive' | null {
+export function classifyOwnerOrder(text: unknown): 'stop' | 'directive' | null {
   const full = String(text ?? '').trim();
   if (!full) return null;
   const clauses = full.split(ORDER_CLAUSES).map((clause) => clause.trim()).filter(Boolean);
@@ -46,7 +46,7 @@ export function classifyOwnerOrder(text: any): 'stop' | 'directive' | null {
   return replacement < 0 ? null : 'directive';
 }
 
-export function isOwnerDirectiveOrCorrection(text: any): boolean {
+export function isOwnerDirectiveOrCorrection(text: unknown): boolean {
   return classifyOwnerOrder(text) === 'directive';
 }
 
@@ -89,8 +89,16 @@ export const LOCATION_QUERY_RE = /(?:在哪|哪儿|哪里|到哪了|去哪了|�
 export const ACTIVITY_QUERY_RE = /^(?:你)?干(?:嘛|啥|什么)(?:呢)?[？?。！!]*$|(?:在干(?:嘛|啥|什么)|在做(?:啥|什么)|在忙什么|在忙啥|忙啥呢|忙什么|弄啥呢|进度|找到没|找到了吗|找着没|挖到没|挖到了吗|采到没|采到了吗|砍到没|砍到了吗|挖完没|挖完了吗|弄好没|弄好了吗|好了吗|搞定没|做完没|做完了吗|怎么样了|咋样了|\b(?:doing|progress|status)\b)/i;
 export const GREETING_QUERY_RE = /^(?:你?在吗|在不在|在么|还在吗|你好|您好|哈喽|嗨|早安|早上好|晚上好|hi|hello|hey|yo)(?:[\s？?。!！~～,，]*)$/i;
 
+export interface MissionProgressLike {
+  playbook?: string | null;
+  item?: string | null;
+  target?: number;
+  confirmed?: number;
+  remaining?: number;
+}
+
 export function classifyTier1Query(
-  queryText: any,
+  queryText: unknown,
   {
     skipStopCheck = false,
     mentionsItemOrResource,
@@ -98,7 +106,7 @@ export function classifyTier1Query(
   }: {
     skipStopCheck?: boolean;
     mentionsItemOrResource: (q: string) => boolean;
-    getActiveMissionProgress?: () => any;
+    getActiveMissionProgress?: () => MissionProgressLike | null | undefined;
   }
 ): string | null {
   const q = String(queryText ?? '').trim();
@@ -124,7 +132,7 @@ export function classifyTier1Query(
   if (VITALS_QUERY_RE.test(q)) return 'vitals';
   if (MISSION_QUOTA_QUERY_RE.test(q)) {
     const mp = getActiveMissionProgress?.();
-    return mp && Number.isFinite(mp.target) && mp.target > 0 ? 'mission_quota' : null;
+    return mp && typeof mp.target === 'number' && Number.isFinite(mp.target) && mp.target > 0 ? 'mission_quota' : null;
   }
   if (INVENTORY_QUERY_RE.test(q) || (RESOURCE_PROGRESS_QUERY_RE.test(q) && mentionsItemOrResource(q))) return 'inventory';
   if (LOCATION_QUERY_RE.test(q)) return 'location';

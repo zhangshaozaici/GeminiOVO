@@ -4,21 +4,21 @@
  * that need smelting/mining/survey labels without bloating lightweight preloads such as sustain.
  */
 
-function stripNamespace(name: any) {
+function stripNamespace(name: unknown): string {
   return typeof name === 'string' ? name.trim().replace(/^minecraft:/, '') : '';
 }
 
-function deepFreezeObj(obj: any) {
+function deepFreezeObj<T>(obj: T): T {
   if (obj && typeof obj === 'object' && !Object.isFrozen(obj)) {
     Object.freeze(obj);
-    for (const val of Object.values(obj)) deepFreezeObj(val);
+    for (const val of Object.values(obj as Record<string, unknown>)) deepFreezeObj(val);
   }
   return obj;
 }
 
-const w = (s: any): string[] => s.trim().split(/\s+/);
-const pairs = (s: any): string[][] => w(s).map((p: any) => p.split(':'));
-const kv = (s: any): Record<string, string> => Object.fromEntries(pairs(s));
+const w = (s: string): string[] => s.trim().split(/\s+/);
+const pairs = (s: string): string[][] => w(s).map((p) => p.split(':'));
+const kv = (s: string): Record<string, string> => Object.fromEntries(pairs(s));
 const hasOwn = Object.hasOwn;
 
 const DYE_COLORS = w('white orange magenta light_blue yellow lime pink gray light_gray cyan purple blue brown green red black');
@@ -51,7 +51,7 @@ const ORE_SMELT_ITEMS = new Set([
 const FOOD_SMELT_PAIRS = pairs('beef:cooked_beef porkchop:cooked_porkchop mutton:cooked_mutton chicken:cooked_chicken rabbit:cooked_rabbit cod:cooked_cod salmon:cooked_salmon potato:baked_potato kelp:dried_kelp');
 const FOOD_SMELT_ITEMS = new Set(FOOD_SMELT_PAIRS.flat());
 
-export function smeltCategoryFor(inputOrOutput: any) {
+export function smeltCategoryFor(inputOrOutput: unknown): 'ore' | 'food' | 'general' {
   const clean = stripNamespace(inputOrOutput);
   if (ORE_SMELT_ITEMS.has(clean) || clean.endsWith('_ore')) return 'ore';
   const out = hasOwn(SMELT_OUTPUT_FOR_INPUT, clean) ? SMELT_OUTPUT_FOR_INPUT[clean] : null;
@@ -60,20 +60,20 @@ export function smeltCategoryFor(inputOrOutput: any) {
   return 'general';
 }
 
-export function compatibleFurnacesFor(inputOrOutput: any) {
+export function compatibleFurnacesFor(inputOrOutput: unknown): readonly string[] {
   return SMELT_COMPATIBILITY[smeltCategoryFor(inputOrOutput)];
 }
 
 const CHARCOAL_SMELT_ENTRIES = Object.fromEntries(
-  w('oak spruce birch jungle acacia dark_oak mangrove cherry').flatMap((wood: any) => [
+  w('oak spruce birch jungle acacia dark_oak mangrove cherry').flatMap((wood) => [
     [`${wood}_log`, 'charcoal'], [`stripped_${wood}_log`, 'charcoal'],
     [`${wood}_wood`, 'charcoal'], [`stripped_${wood}_wood`, 'charcoal'],
   ])
 );
-const GLAZED_TERRACOTTA_SMELT_ENTRIES = Object.fromEntries(DYE_COLORS.map((c: any) => [`${c}_terracotta`, `${c}_glazed_terracotta`]));
+const GLAZED_TERRACOTTA_SMELT_ENTRIES = Object.fromEntries(DYE_COLORS.map((c) => [`${c}_terracotta`, `${c}_glazed_terracotta`]));
 const GEAR_SMELT_ENTRIES = Object.fromEntries([
-  ...w('sword pickaxe axe shovel hoe helmet chestplate leggings boots horse_armor').flatMap((t: any) => [[`iron_${t}`, 'iron_nugget'], [`golden_${t}`, 'gold_nugget']]),
-  ...w('helmet chestplate leggings boots').map((a: any) => [`chainmail_${a}`, 'iron_nugget']),
+  ...w('sword pickaxe axe shovel hoe helmet chestplate leggings boots horse_armor').flatMap((t) => [[`iron_${t}`, 'iron_nugget'], [`golden_${t}`, 'gold_nugget']]),
+  ...w('helmet chestplate leggings boots').map((a) => [`chainmail_${a}`, 'iron_nugget']),
 ]);
 const ORE_SMELT_ENTRIES = Object.fromEntries([
   ...ORE_SPECS.flatMap(([f, d, o, de, raw]) => {
@@ -103,7 +103,7 @@ export const SMELT_OUTPUT_FOR_INPUT: Readonly<Record<string, string>> = Object.f
  */
 export const KNOWN_SMELT_OUTPUTS = Object.freeze(new Set(Object.values(SMELT_OUTPUT_FOR_INPUT)));
 
-export function expectedSmeltOutputFor(inputName: any) {
+export function expectedSmeltOutputFor(inputName: unknown): string | null {
   const clean = stripNamespace(inputName);
   if (!clean) return null;
   if (hasOwn(SMELT_OUTPUT_FOR_INPUT, clean)) return SMELT_OUTPUT_FOR_INPUT[clean];
@@ -140,11 +140,11 @@ export const ITEM_ZH_LABELS: Readonly<Record<string, string>> = Object.freeze({
 const DYE_ZH = w('白色 橙色 品红色 淡蓝色 黄色 黄绿色 粉红色 灰色 淡灰色 青色 紫色 蓝色 棕色 绿色 红色 黑色');
 const PREFIX_ZH = [
   ...pairs('stripped_:去皮 deepslate_:深板岩 waxed_:涂蜡 wooden_:木 stone_:石 iron_:铁 golden_:金 diamond_:钻石 netherite_:下界合金 leather_:皮革 chainmail_:锁链 oak_:橡木 spruce_:云杉 birch_:白桦 jungle_:丛林 acacia_:金合欢 dark_oak_:深色橡木 mangrove_:红树 cherry_:樱花 crimson_:绯红 warped_:诡异 bamboo_:竹'),
-  ...DYE_COLORS.map((c: any, i: any) => [`${c}_`, DYE_ZH[i]]),
+  ...DYE_COLORS.map((c, i) => [`${c}_`, DYE_ZH[i]]),
 ];
 const SUFFIX_ZH = pairs('_pickaxe:镐 _axe:斧 _sword:剑 _shovel:锹 _hoe:锄 _helmet:头盔 _chestplate:胸甲 _leggings:护腿 _boots:靴子 _chest_boat:运输船 _chest_raft:运输竹筏 _boat:船 _raft:竹筏 _shulker_box:潜影盒 _hanging_sign:悬挂式告示牌 _sign:告示牌 _planks:木板 _log:原木 _stem:菌柄 _wood:木 _hyphae:菌核 _stairs:楼梯 _slab:台阶 _fence_gate:栅栏门 _fence:栅栏 _trapdoor:活板门 _door:门 _pressure_plate:压力板 _button:按钮 _sapling:树苗 _leaves:树叶 _bed:床 _wool:羊毛 _carpet:地毯 _concrete_powder:混凝土粉末 _concrete:混凝土 _terracotta:陶瓦 _ore:矿石 _ingot:锭 _nugget:粒 _block:块 _bucket:桶 _horse_armor:马铠');
 
-export function formatItemZh(name: any) {
+export function formatItemZh(name: unknown): string {
   const clean = stripNamespace(name);
   if (!clean) return '';
   if (hasOwn(ITEM_ZH_LABELS, clean)) return ITEM_ZH_LABELS[clean];
@@ -199,8 +199,8 @@ export const BLOCK_MATCH_GROUPS = deepFreezeObj((() => {
   return map;
 })());
 
-function resolveMapped(table: any, input: any, skipTags: any) {
-  const out: any[] = [], seen = new Set();
+function resolveMapped(table: Readonly<Record<string, readonly string[]>>, input: unknown, skipTags: boolean): string[] {
+  const out: string[] = [], seen = new Set<string>();
   for (const entry of (Array.isArray(input) ? input : [input])) {
     const clean = stripNamespace(entry);
     if (!clean || hasOwn(Object.prototype, clean)) continue;
@@ -212,7 +212,7 @@ function resolveMapped(table: any, input: any, skipTags: any) {
   return out;
 }
 
-export function resolveBlockMatchNames(name: any) {
+export function resolveBlockMatchNames(name: unknown): string[] {
   return resolveMapped(BLOCK_MATCH_GROUPS, name, false);
 }
 
@@ -242,7 +242,7 @@ export const HARVEST_PRODUCT_MAP = deepFreezeObj((() => {
   return map;
 })());
 
-export function resolveHarvestProducts(nameOrList: any) {
+export function resolveHarvestProducts(nameOrList: unknown): string[] {
   return resolveMapped(HARVEST_PRODUCT_MAP, nameOrList, true);
 }
 
@@ -259,7 +259,7 @@ export const DISPLAY_FAMILY_MAP = deepFreezeObj((() => {
   return map;
 })());
 
-export function resolveDisplayFamily(name: any) {
+export function resolveDisplayFamily(name: unknown): string | null {
   const clean = stripNamespace(name);
   return clean && hasOwn(DISPLAY_FAMILY_MAP, clean) ? DISPLAY_FAMILY_MAP[clean] : null;
 }

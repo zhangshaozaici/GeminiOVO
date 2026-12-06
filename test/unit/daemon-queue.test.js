@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 import { DaemonCore, EventLog, PrivateHttpServer, RuntimeStateTracker } from '../../dist/daemon/index.js';
 import { DaemonClient, StdioMcpBridge } from '../../dist/bridge/index.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { AUTONOMY_TIERS } from '../../dist/body/autonomy-stack.js';
 import { CommandPolicy, OwnerRegistry } from '../../dist/policy/index.js';
 import {

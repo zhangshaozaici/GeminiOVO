@@ -14,7 +14,7 @@ import {
 import { loadPlaybookRuntime } from '../../dist/runner/playbook-loader.js';
 import { ScriptRunner } from '../../dist/runner/index.js';
 import { PLAYBOOK_MODULES, createHelpers } from '../../dist/runner/playbooks/index.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { AUTONOMY_TIERS } from '../../dist/body/autonomy-stack.js';
 import { OwnerRegistry } from '../../dist/policy/index.js';
 

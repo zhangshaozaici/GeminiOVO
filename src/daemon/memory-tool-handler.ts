@@ -5,10 +5,19 @@ import { safeBodyDimension } from './body-accessors.js';
 import { bad } from './receipt-projector.js';
 import type { DaemonRuntimeView } from './daemon-host.js';
 import type { ProjectManager } from './project-manager.js';
+import {
+  asNumber,
+  asRecord,
+  asString,
+  getErrorMessage,
+  type DaemonEventRecord,
+  type ProfileMetaLike,
+  type UnknownRecord,
+} from './types.js';
 
 export interface MemoryToolContext extends DaemonRuntimeView {
   getProfile: () => string | null | undefined;
-  getProfileMeta: (profile: string | null | undefined) => any;
+  getProfileMeta: (profile: string | null | undefined) => ProfileMetaLike | null | undefined;
   isClosed: () => boolean;
   isDisconnecting: () => boolean;
   getController: () => string | null;
@@ -35,22 +44,22 @@ export function activeWorldKey(
   });
 }
 
-export function handleContainerObserved(ctx: MemoryToolContext, pkt: Record<string, any> = {}): void {
+export function handleContainerObserved(ctx: MemoryToolContext, pkt: UnknownRecord = {}): void {
   if (ctx.isClosed() || ctx.isDisconnecting()) return;
   if (pkt.epoch !== undefined && pkt.epoch !== ctx.getEpoch()) return;
   const pos = pkt.canonicalPos ?? pkt.pos;
   if (!pos) return;
   const worldKey = activeWorldKey(ctx);
-  const dimension = pkt.dimension ?? safeBodyDimension(ctx.getBody()) ?? 'overworld';
+  const dimension = asString(pkt.dimension) ?? safeBodyDimension(ctx.getBody()) ?? 'overworld';
   const snapshotArgs = {
     worldKey,
     dimension,
     pos,
     partnerPos: pkt.partnerPos ?? null,
-    title: pkt.title ?? null,
-    containerType: pkt.containerType ?? null,
+    title: asString(pkt.title) ?? null,
+    containerType: asString(pkt.containerType) ?? null,
     slots: Array.isArray(pkt.slots) ? pkt.slots : [],
-    updatedAt: pkt.updatedAt ?? Date.now(),
+    updatedAt: asNumber(pkt.updatedAt) ?? Date.now(),
     stale: Boolean(pkt.stale),
   };
   Promise.resolve(ctx.memoryStore.loadWorld(worldKey))
@@ -59,7 +68,7 @@ export function handleContainerObserved(ctx: MemoryToolContext, pkt: Record<stri
       ctx.memoryStore.syncContainerSnapshot(snapshotArgs);
     })
     .catch((err: unknown) => {
-      console.error('[memory] container_observed persistence failed:', (err as Error)?.message ?? err);
+      console.error('[memory] container_observed persistence failed:', getErrorMessage(err));
     });
 }
 
@@ -78,21 +87,23 @@ export function syncLiveContainersToMemory(
       records = cm.query({ radius: 1e6, includeStale: true });
     }
     const fallbackDim = safeBodyDimension(body) ?? 'overworld';
-    for (const rec of Array.isArray(records) ? records : []) {
+    for (const rawRec of Array.isArray(records) ? records : []) {
+      const rec = asRecord(rawRec);
+      if (!rec) continue;
       ctx.memoryStore.syncContainerSnapshot({
         worldKey,
-        dimension: rec.dimension ?? fallbackDim,
+        dimension: asString(rec.dimension) ?? fallbackDim,
         pos: rec.canonicalPos ?? rec.pos,
         partnerPos: rec.partnerPos ?? null,
-        title: rec.title ?? null,
-        containerType: rec.containerType ?? null,
-        slots: rec.slots ?? [],
-        updatedAt: rec.updatedAt,
+        title: asString(rec.title) ?? null,
+        containerType: asString(rec.containerType) ?? null,
+        slots: Array.isArray(rec.slots) ? rec.slots : [],
+        updatedAt: asNumber(rec.updatedAt),
         stale: Boolean(rec.stale),
       });
     }
   } catch (err: unknown) {
-    console.error('[memory] live container sync failed:', (err as Error)?.message ?? err);
+    console.error('[memory] live container sync failed:', getErrorMessage(err));
   }
 }
 
@@ -100,14 +111,14 @@ export function hasPendingOwnerDirective(ctx: MemoryToolContext, clientAckSeq = 
   const controller = ctx.getController();
   const controllerAck = controller ? (ctx.processedAfter?.get?.(controller) ?? 0) : 0;
   const ackSeq = Math.max(Number.isFinite(clientAckSeq) ? clientAckSeq : 0, controllerAck);
-  return ctx.events.rows.some(({ event }: { event: any }) => {
+  return ctx.events.rows.some(({ event }: { event: DaemonEventRecord }) => {
     if (event.type !== 'query' || event.seq <= ackSeq || ctx.repliedQuerySeqs.has(event.seq)) return false;
-    const order = event.owner_intent ?? classifyOwnerOrder(event.text);
+    const order = asString(event.owner_intent) ?? classifyOwnerOrder(asString(event.text) ?? '');
     return order === 'stop' || (order === 'directive' && event.local_answered !== true);
   });
 }
 
-export function checkProjectWait(ctx: MemoryToolContext, chatEvent: any = null): any {
+export function checkProjectWait(ctx: MemoryToolContext, chatEvent: DaemonEventRecord | UnknownRecord | null = null): unknown {
   if (ctx.isClosed() || ctx.isDisconnecting()) return null;
   let snapshot = null;
   if (ctx.getState() === C.READY) {
@@ -125,55 +136,57 @@ export function checkProjectWait(ctx: MemoryToolContext, chatEvent: any = null):
 
 export async function handleMemoryCall(
   ctx: MemoryToolContext,
-  args: Record<string, any> = {},
-): Promise<any> {
+  args: UnknownRecord = {},
+): Promise<unknown> {
   const currentProfile = ctx.getProfile();
   const profile =
     typeof args.profile === 'string' && args.profile.trim()
       ? args.profile.trim()
       : (currentProfile ?? 'local');
-  const worldKey = activeWorldKey(ctx, profile, args.world_key ?? null);
+  const worldKey = activeWorldKey(ctx, profile, asString(args.world_key) ?? null);
   const { action } = args;
 
   if (action === 'knowledge_search') {
     await ctx.memoryStore.loadCharacter(profile);
     const charMem = ctx.memoryStore.getCharacterSync(profile);
-    const forgotten = new Set<string>(charMem?.forgottenIds ?? []);
-    const limit = Math.max(1, Math.min(20, Number.isSafeInteger(args.limit) ? args.limit : 5));
+    const forgotten = new Set<string>(Array.isArray(charMem?.forgottenIds) ? (charMem.forgottenIds as string[]) : []);
+    const limit = Math.max(1, Math.min(20, typeof args.limit === 'number' && Number.isSafeInteger(args.limit) ? args.limit : 5));
     const cleanQuery = String(args.query ?? '').trim().toLowerCase();
     const tagSet = Array.isArray(args.tags)
       ? new Set<string>(args.tags.map((t: unknown) => String(t ?? '').trim().toLowerCase()).filter(Boolean))
       : null;
     const lessonHits: Array<Record<string, unknown> & { id: string; score: number }> = [];
-    for (const l of Array.isArray(charMem?.lessons) ? charMem.lessons : []) {
-      if (!l?.id || forgotten.has(l.id)) continue;
+    for (const rawL of Array.isArray(charMem?.lessons) ? charMem.lessons : []) {
+      const l = asRecord(rawL);
+      const lId = asString(l?.id);
+      if (!l || !lId || forgotten.has(lId)) continue;
       const textLower = String(l.text ?? '').toLowerCase();
       const tagsLower = Array.isArray(l.tags) ? l.tags.map((t: unknown) => String(t).toLowerCase()) : [];
       if (tagSet && tagSet.size > 0 && !tagsLower.some((t: string) => tagSet.has(t))) continue;
       let score = cleanQuery ? 0 : 1;
       if (cleanQuery) {
-        if (l.id.toLowerCase().includes(cleanQuery)) score += 12;
+        if (lId.toLowerCase().includes(cleanQuery)) score += 12;
         if (textLower.includes(cleanQuery)) score += 10;
         if (tagsLower.some((t: string) => t.includes(cleanQuery))) score += 8;
       }
       if (score > 0) {
         lessonHits.push({
-          id: l.id,
+          id: lId,
           category: 'lesson',
           source: 'character_lesson',
-          title: l.kind || 'lesson',
+          title: asString(l.kind) || 'lesson',
           summary: l.text,
           tips: [l.text],
-          tags: [...(l.tags ?? [])],
+          tags: Array.isArray(l.tags) ? [...l.tags] : [],
           score: score + 100,
         });
       }
     }
     lessonHits.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
     const base = searchSurvivalKnowledge({
-      query: args.query ?? '',
-      category: args.category ?? null,
-      tags: args.tags ?? null,
+      query: asString(args.query) ?? '',
+      category: asString(args.category) ?? null,
+      tags: Array.isArray(args.tags) ? args.tags.map(String) : null,
       limit: 20,
     });
     const filteredCards = base.results.filter((c) => !forgotten.has(c.id));
@@ -193,51 +206,51 @@ export async function handleMemoryCall(
 
   if (action === 'world_get') {
     if (isReady) syncLiveContainersToMemory(ctx, worldKey);
-    return ctx.memoryStore.worldGet({ worldKey, dimension: args.dimension ?? liveDim });
+    return ctx.memoryStore.worldGet({ worldKey, dimension: asString(args.dimension) ?? liveDim });
   }
   if (action === 'recall') {
     if (isReady) syncLiveContainersToMemory(ctx, worldKey);
     return ctx.memoryStore.recall({
       worldKey,
       profile,
-      scope: args.scope ?? 'all',
-      query: args.query ?? '',
-      kind: args.kind ?? null,
-      dimension: args.dimension ?? null,
-      limit: args.limit ?? 20,
+      scope: asString(args.scope) ?? 'all',
+      query: asString(args.query) ?? '',
+      kind: asString(args.kind) ?? null,
+      dimension: asString(args.dimension) ?? null,
+      limit: asNumber(args.limit) ?? 20,
     });
   }
   if (action === 'remember') {
     return ctx.memoryStore.remember({
       worldKey,
       profile,
-      scope: args.scope ?? 'character',
-      id: args.id ?? args.key ?? null,
-      kind: args.kind ?? 'note',
-      text: args.text,
-      tags: args.tags ?? [],
-      dimension: args.dimension ?? liveDim,
+      scope: asString(args.scope) ?? 'character',
+      id: asString(args.id) ?? asString(args.key) ?? null,
+      kind: asString(args.kind) ?? 'note',
+      text: asString(args.text) ?? '',
+      tags: Array.isArray(args.tags) ? args.tags.map(String) : [],
+      dimension: asString(args.dimension) ?? liveDim,
       pos: args.pos ?? null,
-      meta: args.meta ?? null,
+      meta: asRecord(args.meta) ?? null,
     });
   }
   if (action === 'forget') {
     return ctx.memoryStore.forget({
       worldKey,
       profile,
-      id: args.id ?? args.key,
-      scope: args.scope ?? 'all',
+      id: asString(args.id) ?? asString(args.key) ?? '',
+      scope: asString(args.scope) ?? 'all',
     });
   }
   if (action === 'mark_landmark') {
     const res = ctx.memoryStore.markLandmark({
       worldKey,
-      id: args.id ?? args.key,
-      label: args.label,
-      kind: args.kind ?? 'landmark',
+      id: asString(args.id) ?? asString(args.key),
+      label: asString(args.label),
+      kind: asString(args.kind) ?? 'landmark',
       pos: args.pos,
-      dimension: args.dimension ?? liveDim ?? 'overworld',
-      meta: args.meta ?? null,
+      dimension: asString(args.dimension) ?? liveDim ?? 'overworld',
+      meta: asRecord(args.meta) ?? null,
     });
     if (currentProfile && (args.kind === 'home' || args.id === 'home' || args.key === 'home')) {
       ctx.syncProfileAnchorsAndPolicy(currentProfile);
@@ -247,21 +260,21 @@ export async function handleMemoryCall(
   if (action === 'project_set') {
     return ctx.projectManager.setProject({
       worldKey,
-      intent: args.intent ?? '',
-      reason: args.reason ?? '',
-      milestones: args.milestones,
+      intent: asString(args.intent) ?? '',
+      reason: asString(args.reason) ?? '',
+      milestones: Array.isArray(args.milestones) ? args.milestones : undefined,
       clear: args.clear === true,
     });
   }
   if (action === 'project_status') {
-    const snapshot = isReady ? (() => { try { return body?.snapshot?.(); } catch { return null; } })() : null;
+    const snapshot = isReady ? (() => { try { return body?.snapshot?.() ?? null; } catch { return null; } })() : null;
     return ctx.projectManager.getStatus({ worldKey, snapshot });
   }
   if (action === 'set_wait') {
-    const snapshot = isReady ? (() => { try { return body?.snapshot?.(); } catch { return null; } })() : null;
+    const snapshot = isReady ? (() => { try { return body?.snapshot?.() ?? null; } catch { return null; } })() : null;
     const updated = ctx.projectManager.setWait({
       worldKey,
-      wait: args.wait ?? null,
+      wait: asRecord(args.wait) ?? null,
       clear: args.clear === true,
       snapshot,
     });
@@ -269,29 +282,29 @@ export async function handleMemoryCall(
     return updated;
   }
   if (action === 'commitments') {
-    const op = args.op ?? 'list';
+    const op = asString(args.op) ?? 'list';
     if (op === 'list') {
-      return { worldKey, commitments: ctx.memoryStore.listCommitments(worldKey, { player: args.player ?? null }) };
+      return { worldKey, commitments: ctx.memoryStore.listCommitments(worldKey, { player: asString(args.player) ?? null }) };
     }
     if (op === 'add') {
       return ctx.memoryStore.addCommitment(worldKey, {
-        id: args.id ?? null,
-        player: args.player,
-        role: args.role ?? 'owner',
-        kind: args.kind ?? 'deliver',
-        item: args.item ?? null,
-        count: args.count ?? 1,
-        note: args.text ?? args.reason ?? '',
+        id: asString(args.id) ?? null,
+        player: asString(args.player),
+        role: asString(args.role) ?? 'owner',
+        kind: asString(args.kind) ?? 'deliver',
+        item: asString(args.item) ?? null,
+        count: asNumber(args.count) ?? 1,
+        note: asString(args.text) ?? asString(args.reason) ?? '',
         targetPos: args.pos ?? null,
-        dimension: args.dimension ?? (args.pos ? (liveDim ?? 'overworld') : null),
-        containerKey: args.containerKey ?? null,
+        dimension: asString(args.dimension) ?? (args.pos ? (liveDim ?? 'overworld') : null),
+        containerKey: asString(args.containerKey) ?? null,
       });
     }
     if (op === 'fulfill') {
-      return ctx.memoryStore.fulfillCommitment(worldKey, args.id, args.evidence);
+      return ctx.memoryStore.fulfillCommitment(worldKey, asString(args.id) ?? '', args.evidence);
     }
     if (op === 'cancel') {
-      return ctx.memoryStore.cancelCommitment(worldKey, args.id, args.reason ?? 'cancelled');
+      return ctx.memoryStore.cancelCommitment(worldKey, asString(args.id) ?? '', asString(args.reason) ?? 'cancelled');
     }
     bad('Unknown commitments op.');
   }

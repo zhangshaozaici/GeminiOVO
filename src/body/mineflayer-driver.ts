@@ -998,7 +998,7 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
     }
     return out;
   }
-  _navigationHost(op: any,{readOnly=false}: Record<string, any>={}) {
+  _navigationHost(op: any,{readOnly=false}: Record<string, any>={}): Record<string, unknown> {
     const {bot}=op, port=this.navigationPort??this;
     if (!readOnly) this._wrapBotGenericPlace(bot);
     const denyWrite=()=>{ throw error(E.POLICY_DENIED,'Read-only navigation probe cannot perform physical writes.'); };

@@ -3,16 +3,163 @@ import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ContractError, ERROR_CODES as E, isValidPoint } from '../contracts/index.js';
+import {
+  asRecord,
+  getErrorMessage,
+  isRecord,
+  type ContainerPositionRef,
+  type Point3,
+  type UnknownRecord,
+} from './types.js';
 
 export const MEMORY_SCHEMA_VERSION = 1;
 export const ENDER_CHEST_GLOBAL_KEY = 'global:ender_chest';
 export type SchemaMigrator = (doc: Record<string, unknown>) => Record<string, unknown>;
 
-function isEnderChestContainerType(t: any): boolean {
+export interface HomeMemoryRecord extends Point3 {
+  dimension: string;
+  updatedAt: number;
+  source: string;
+}
+
+export interface LandmarkMemoryRecord {
+  id: string;
+  label: string;
+  kind: string;
+  pos: Point3;
+  dimension: string;
+  meta?: UnknownRecord;
+  updatedAt: number;
+}
+
+export interface ContainerItemCount {
+  name: string;
+  count: number;
+}
+
+export interface ContainerMemoryRecord {
+  key: string;
+  dimension: string;
+  pos: Point3;
+  partnerPos: Point3 | null;
+  positions?: ContainerPositionRef[];
+  title: string | null;
+  containerType: string | null;
+  items: ContainerItemCount[];
+  last_seen: number;
+  stale: boolean;
+  [key: string]: unknown;
+}
+
+export interface WorldNoteRecord {
+  id: string;
+  kind: string;
+  text: string;
+  tags: string[];
+  dimension?: string;
+  pos?: Point3;
+  meta?: UnknownRecord;
+  updatedAt: number;
+  [key: string]: unknown;
+}
+
+export interface CharacterLessonRecord {
+  id: string;
+  kind: string;
+  text: string;
+  tags: string[];
+  meta?: UnknownRecord;
+  updatedAt: number;
+  [key: string]: unknown;
+}
+
+export interface HabitEntryRecord {
+  shown: number;
+  failures: number;
+  lastAt: number;
+  lastDim: string | null;
+  [key: string]: unknown;
+}
+
+export interface StallRecord {
+  fingerprint: string;
+  targetKey: string;
+  inventorySig: string;
+  worldRevBucket: number;
+  count: number;
+  reason: string;
+  stalled: boolean;
+  deferredUntil: number;
+  updatedAt: number;
+  [key: string]: unknown;
+}
+
+export interface CommitmentRecord {
+  id: string;
+  player?: string;
+  role?: string;
+  kind?: string;
+  item?: string;
+  count?: number;
+  note?: string;
+  targetPos?: Point3;
+  dimension?: string;
+  containerKey?: string;
+  status?: string;
+  evidence?: UnknownRecord | null;
+  cancelReason?: string;
+  createdAt?: number;
+  updatedAt?: number;
+  [key: string]: unknown;
+}
+
+export interface WorldMemoryState {
+  schemaVersion: number;
+  worldKey: string;
+  updatedAt: number;
+  home: HomeMemoryRecord | null;
+  landmarks: Record<string, LandmarkMemoryRecord>;
+  containers: Record<string, ContainerMemoryRecord>;
+  notes: WorldNoteRecord[];
+  project: UnknownRecord | null;
+  stalls: Record<string, StallRecord>;
+  commitments: CommitmentRecord[];
+  forgottenIds: string[];
+}
+
+export interface CharacterMemoryState {
+  schemaVersion: number;
+  profile: string;
+  updatedAt: number;
+  lessons: CharacterLessonRecord[];
+  habits: Record<string, HabitEntryRecord>;
+  forgottenIds: string[];
+}
+
+export interface MemoryWarningEntry {
+  code: string;
+  message: string;
+  at: number;
+  [key: string]: unknown;
+}
+
+export interface PersistResult {
+  persisted: boolean;
+  reason?: string;
+  filePath?: string;
+  error?: string;
+  deferredMerge?: boolean;
+}
+
+function getErrorCode(err: unknown): string | undefined {
+  return isRecord(err) && typeof err.code === 'string' ? err.code : undefined;
+}
+
+function isEnderChestContainerType(t: unknown): boolean {
   return typeof t === 'string' && t.replace(/^minecraft:/, '').toLowerCase() === 'ender_chest';
 }
 
-function compareContainerPos(a: any, b: any): number {
+function compareContainerPos(a: Point3, b: Point3): number {
   if (a.y !== b.y) return a.y - b.y;
   if (a.x !== b.x) return a.x - b.x;
   return a.z - b.z;
@@ -23,22 +170,24 @@ function compareContainerPos(a: any, b: any): number {
  * global singleton (preventing item double-counting) and removes ghost single-half
  * entries shadowed by merged double chests.
  */
-export function consolidateWorldContainers(containers: Record<string, any>): Record<string, any> {
-  if (!isPlainObject(containers)) return {};
-  const out: Record<string, any> = {};
-  let bestEnder: any = null;
-  const enderPositions = new Map<string, { dimension: string; pos: { x: number; y: number; z: number } }>();
+export function consolidateWorldContainers(containers: Record<string, ContainerMemoryRecord>): Record<string, ContainerMemoryRecord>;
+export function consolidateWorldContainers(containers: UnknownRecord): Record<string, UnknownRecord>;
+export function consolidateWorldContainers(containers: UnknownRecord): Record<string, UnknownRecord> {
+  if (!isRecord(containers)) return {};
+  const out: Record<string, UnknownRecord> = {};
+  let bestEnder: UnknownRecord | null = null;
+  const enderPositions = new Map<string, ContainerPositionRef>();
   const partnerKeysToDrop = new Set<string>();
 
   for (const [k, raw] of Object.entries(containers)) {
-    if (!isPlainObject(raw) || !isValidPoint(raw.pos)) continue;
+    if (!isRecord(raw) || !isValidPoint(raw.pos)) continue;
     if (k === ENDER_CHEST_GLOBAL_KEY || isEnderChestContainerType(raw.containerType)) {
       const dim = typeof raw.dimension === 'string' && raw.dimension.trim() ? raw.dimension.trim() : 'overworld';
       const p = normalizePos(raw.pos)!;
       enderPositions.set(`${dim}|${p.x},${p.y},${p.z}`, { dimension: dim, pos: p });
       if (Array.isArray(raw.positions)) {
         for (const ep of raw.positions) {
-          if (isPlainObject(ep) && isValidPoint(ep.pos)) {
+          if (isRecord(ep) && isValidPoint(ep.pos)) {
             const ed = typeof ep.dimension === 'string' && ep.dimension.trim() ? ep.dimension.trim() : dim;
             const np = normalizePos(ep.pos)!;
             enderPositions.set(`${ed}|${np.x},${np.y},${np.z}`, { dimension: ed, pos: np });
@@ -78,7 +227,7 @@ export function consolidateWorldContainers(containers: Record<string, any>): Rec
 export const WORLD_SCHEMA_MIGRATIONS: Record<number, SchemaMigrator> = {
   1: (doc) => ({
     ...doc,
-    ...(isPlainObject(doc.containers) ? { containers: consolidateWorldContainers(doc.containers as Record<string, any>) } : {}),
+    ...(isRecord(doc.containers) ? { containers: consolidateWorldContainers(doc.containers) } : {}),
     schemaVersion: 2,
   }),
 };
@@ -95,11 +244,7 @@ const DEFAULT_WRITE_DEBOUNCE_MS = 500;
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
-function isPlainObject(v: unknown): v is Record<string, any> {
-  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
-}
-
-function sanitizeFileSlug(raw: any): string {
+function sanitizeFileSlug(raw: unknown): string {
   const str = String(raw ?? 'default').trim() || 'default';
   const safe = str.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
   if (safe === str && safe !== '.' && safe !== '..') return safe;
@@ -116,44 +261,45 @@ export function resolveWorldKey({ profile = 'local', host = '127.0.0.1', port = 
   return `${cleanProfile}@${cleanHost}:${portPart}`;
 }
 
-function emptyWorldState(worldKey: string, schemaVersion = MEMORY_SCHEMA_VERSION): Record<string, any> {
+function emptyWorldState(worldKey: string, schemaVersion = MEMORY_SCHEMA_VERSION): WorldMemoryState {
   return {
     schemaVersion,
     worldKey,
     updatedAt: 0,
     home: null,
-    landmarks: {} as Record<string, any>,
-    containers: {} as Record<string, any>,
-    notes: [] as any[],
+    landmarks: {},
+    containers: {},
+    notes: [],
     project: null,
-    stalls: {} as Record<string, any>,
-    commitments: [] as any[],
-    forgottenIds: [] as string[],
+    stalls: {},
+    commitments: [],
+    forgottenIds: [],
   };
 }
 
-function emptyCharacterState(profile: string, schemaVersion = MEMORY_SCHEMA_VERSION): Record<string, any> {
+function emptyCharacterState(profile: string, schemaVersion = MEMORY_SCHEMA_VERSION): CharacterMemoryState {
   return {
     schemaVersion,
     profile,
     updatedAt: 0,
-    lessons: [] as any[],
-    habits: {} as Record<string, any>,
-    forgottenIds: [] as string[],
+    lessons: [],
+    habits: {},
+    forgottenIds: [],
   };
 }
 
-function normalizePos(pos: any): { x: number; y: number; z: number } | null {
+function normalizePos(pos: unknown): Point3 | null {
   if (!isValidPoint(pos)) return null;
   return { x: Math.floor(Number(pos.x)), y: Math.floor(Number(pos.y)), z: Math.floor(Number(pos.z)) };
 }
 
-function summarizeSlots(slots: any): Array<{ name: string; count: number }> {
+function summarizeSlots(slots: unknown): ContainerItemCount[] {
   const counts = new Map<string, number>();
-  for (const s of Array.isArray(slots) ? slots : []) {
-    if (!s || typeof s !== 'object') continue;
+  for (const raw of Array.isArray(slots) ? slots : []) {
+    const s = asRecord(raw);
+    if (!s) continue;
     const name = typeof s.name === 'string' ? s.name.trim() : (typeof s.item === 'string' ? s.item.trim() : '');
-    const count = Number.isFinite(s.count) && s.count > 0 ? Math.floor(s.count) : 0;
+    const count = typeof s.count === 'number' && Number.isFinite(s.count) && s.count > 0 ? Math.floor(s.count) : 0;
     if (!name || count <= 0) continue;
     counts.set(name, (counts.get(name) ?? 0) + count);
   }
@@ -162,11 +308,11 @@ function summarizeSlots(slots: any): Array<{ name: string; count: number }> {
     .map(([name, count]) => ({ name, count }));
 }
 
-function containerKey(dimension: string | null | undefined, pos: { x: number; y: number; z: number }): string {
+function containerKey(dimension: string | null | undefined, pos: Point3): string {
   return `${dimension ?? 'overworld'}|${pos.x},${pos.y},${pos.z}`;
 }
 
-function stallKey(targetKey: any, inventorySig: any, worldRevBucket: any): string {
+function stallKey(targetKey: unknown, inventorySig: unknown, worldRevBucket: unknown): string {
   return createHash('sha256')
     .update(JSON.stringify([String(targetKey ?? ''), String(inventorySig ?? ''), Number(worldRevBucket ?? 0)]))
     .digest('hex')
@@ -177,19 +323,19 @@ export function migrateSchemaDocument(
   parsed: unknown,
   { targetVersion = MEMORY_SCHEMA_VERSION, migrations = {} }: { targetVersion?: number; migrations?: Record<number, SchemaMigrator> } = {},
 ): { doc: Record<string, unknown>; migrated: boolean } | null {
-  if (!isPlainObject(parsed)) return null;
+  if (!isRecord(parsed)) return null;
   const originalVersion = parsed.schemaVersion;
-  if (!Number.isSafeInteger(originalVersion) || originalVersion < 1 || originalVersion > targetVersion) {
+  if (typeof originalVersion !== 'number' || !Number.isSafeInteger(originalVersion) || originalVersion < 1 || originalVersion > targetVersion) {
     return null;
   }
-  let doc = structuredClone(parsed) as Record<string, unknown>;
-  let v = originalVersion as number;
+  let doc: UnknownRecord = structuredClone(parsed);
+  let v = originalVersion;
   while (v < targetVersion) {
     const migrator = migrations[v];
     if (typeof migrator !== 'function') return null;
     try {
       const next = migrator(doc);
-      if (!isPlainObject(next)) return null;
+      if (!isRecord(next)) return null;
       doc = next;
       v += 1;
       doc.schemaVersion = v;
@@ -200,90 +346,122 @@ export function migrateSchemaDocument(
   return { doc, migrated: v !== originalVersion };
 }
 
-function validateLoadedWorld(parsed: unknown, worldKey: string, expectedVersion = MEMORY_SCHEMA_VERSION): Record<string, any> | null {
-  if (!isPlainObject(parsed) || parsed.schemaVersion !== expectedVersion) return null;
+function validateLoadedWorld(parsed: unknown, worldKey: string, expectedVersion = MEMORY_SCHEMA_VERSION): WorldMemoryState | null {
+  if (!isRecord(parsed) || parsed.schemaVersion !== expectedVersion) return null;
   const base = emptyWorldState(worldKey, expectedVersion);
-  base.updatedAt = Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0;
-  if (parsed.home && isPlainObject(parsed.home) && isValidPoint(parsed.home)) {
+  base.updatedAt = typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0;
+  if (isRecord(parsed.home) && isValidPoint(parsed.home)) {
     base.home = {
       x: Math.floor(parsed.home.x),
       y: Math.floor(parsed.home.y),
       z: Math.floor(parsed.home.z),
       dimension: typeof parsed.home.dimension === 'string' && parsed.home.dimension.trim() ? parsed.home.dimension.trim() : 'overworld',
-      updatedAt: Number.isFinite(parsed.home.updatedAt) ? parsed.home.updatedAt : 0,
+      updatedAt: typeof parsed.home.updatedAt === 'number' && Number.isFinite(parsed.home.updatedAt) ? parsed.home.updatedAt : 0,
       source: typeof parsed.home.source === 'string' ? parsed.home.source : 'memory',
     };
   }
-  if (isPlainObject(parsed.landmarks)) {
+  if (isRecord(parsed.landmarks)) {
     for (const [k, v] of Object.entries(parsed.landmarks)) {
-      if (isPlainObject(v) && isValidPoint(v.pos)) {
+      if (isRecord(v) && isValidPoint(v.pos)) {
+        const cleanPos = normalizePos(v.pos);
+        if (!cleanPos) continue;
         base.landmarks[k] = {
           id: typeof v.id === 'string' && v.id.trim() ? v.id.trim() : k,
           label: typeof v.label === 'string' ? v.label : k,
           kind: typeof v.kind === 'string' ? v.kind : 'landmark',
-          pos: normalizePos(v.pos),
+          pos: cleanPos,
           dimension: typeof v.dimension === 'string' && v.dimension.trim() ? v.dimension.trim() : 'overworld',
-          ...(isPlainObject(v.meta) ? { meta: structuredClone(v.meta) } : {}),
-          updatedAt: Number.isFinite(v.updatedAt) ? v.updatedAt : 0,
+          ...(isRecord(v.meta) ? { meta: structuredClone(v.meta) } : {}),
+          updatedAt: typeof v.updatedAt === 'number' && Number.isFinite(v.updatedAt) ? v.updatedAt : 0,
         };
       }
     }
   }
-  if (isPlainObject(parsed.containers)) {
+  if (isRecord(parsed.containers)) {
     for (const [k, v] of Object.entries(parsed.containers)) {
-      if (isPlainObject(v) && isValidPoint(v.pos)) {
+      if (isRecord(v) && isValidPoint(v.pos)) {
+        const cleanPos = normalizePos(v.pos);
+        if (!cleanPos) continue;
+        const items: ContainerItemCount[] = Array.isArray(v.items)
+          ? v.items
+              .filter((it): it is UnknownRecord & { name: string; count: number } =>
+                isRecord(it) && typeof it.name === 'string' && typeof it.count === 'number' && Number.isFinite(it.count))
+              .map((it) => ({ name: it.name, count: it.count }))
+          : [];
+        const positions: ContainerPositionRef[] | undefined = Array.isArray(v.positions)
+          ? v.positions
+              .filter((ep): ep is UnknownRecord & { pos: Point3 } => isRecord(ep) && isValidPoint(ep.pos))
+              .map((ep) => ({
+                dimension: typeof ep.dimension === 'string' ? ep.dimension : 'overworld',
+                pos: normalizePos(ep.pos)!,
+              }))
+          : undefined;
         base.containers[k] = {
           key: k,
           dimension: typeof v.dimension === 'string' && v.dimension.trim() ? v.dimension.trim() : 'overworld',
-          pos: normalizePos(v.pos),
+          pos: cleanPos,
           partnerPos: isValidPoint(v.partnerPos) ? normalizePos(v.partnerPos) : null,
           title: typeof v.title === 'string' ? v.title : null,
           containerType: typeof v.containerType === 'string' ? v.containerType : null,
-          items: Array.isArray(v.items) ? v.items.filter((it) => isPlainObject(it) && typeof it.name === 'string' && Number.isFinite(it.count)).map((it) => ({ name: it.name, count: it.count })) : [],
-          last_seen: Number.isFinite(v.last_seen) ? v.last_seen : 0,
+          items,
+          last_seen: typeof v.last_seen === 'number' && Number.isFinite(v.last_seen) ? v.last_seen : 0,
           // Persisted container memory is always marked stale until re-verified by opening the window.
           stale: true,
-          ...(Array.isArray(v.positions) ? { positions: v.positions.filter((ep: any) => isPlainObject(ep) && isValidPoint(ep.pos)).map((ep: any) => ({ dimension: typeof ep.dimension === 'string' ? ep.dimension : 'overworld', pos: normalizePos(ep.pos) })) } : {}),
+          ...(positions ? { positions } : {}),
         };
       }
     }
     base.containers = consolidateWorldContainers(base.containers);
   }
   if (Array.isArray(parsed.notes)) {
-    base.notes = parsed.notes.filter((n) => isPlainObject(n) && typeof n.id === 'string' && typeof n.text === 'string').slice(-MAX_NOTES);
+    base.notes = parsed.notes
+      .filter((n): n is WorldNoteRecord => isRecord(n) && typeof n.id === 'string' && typeof n.text === 'string')
+      .slice(-MAX_NOTES);
   }
-  if (isPlainObject(parsed.project)) {
+  if (isRecord(parsed.project)) {
     base.project = structuredClone(parsed.project);
   }
-  if (isPlainObject(parsed.stalls)) {
-    base.stalls = structuredClone(parsed.stalls);
+  if (isRecord(parsed.stalls)) {
+    for (const [sk, sv] of Object.entries(parsed.stalls)) {
+      if (isRecord(sv)) {
+        base.stalls[sk] = structuredClone(sv) as StallRecord;
+      }
+    }
   }
   if (Array.isArray(parsed.commitments)) {
-    base.commitments = parsed.commitments.filter((c) => isPlainObject(c) && typeof c.id === 'string').slice(-MAX_COMMITMENTS);
+    base.commitments = parsed.commitments
+      .filter((c): c is CommitmentRecord => isRecord(c) && typeof c.id === 'string')
+      .slice(-MAX_COMMITMENTS);
   }
   if (Array.isArray(parsed.forgottenIds)) {
-    base.forgottenIds = [...new Set(parsed.forgottenIds.filter((id) => typeof id === 'string' && id.trim()))].slice(-MAX_FORGOTTEN);
+    base.forgottenIds = [...new Set(parsed.forgottenIds.filter((id): id is string => typeof id === 'string' && Boolean(id.trim())))].slice(-MAX_FORGOTTEN);
   }
   return base;
 }
 
-function validateLoadedCharacter(parsed: unknown, profile: string, expectedVersion = MEMORY_SCHEMA_VERSION): Record<string, any> | null {
-  if (!isPlainObject(parsed) || parsed.schemaVersion !== expectedVersion) return null;
+function validateLoadedCharacter(parsed: unknown, profile: string, expectedVersion = MEMORY_SCHEMA_VERSION): CharacterMemoryState | null {
+  if (!isRecord(parsed) || parsed.schemaVersion !== expectedVersion) return null;
   const base = emptyCharacterState(profile, expectedVersion);
-  base.updatedAt = Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0;
+  base.updatedAt = typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0;
   if (Array.isArray(parsed.lessons)) {
-    base.lessons = parsed.lessons.filter((l) => isPlainObject(l) && typeof l.id === 'string' && typeof l.text === 'string').slice(-MAX_LESSONS);
+    base.lessons = parsed.lessons
+      .filter((l): l is CharacterLessonRecord => isRecord(l) && typeof l.id === 'string' && typeof l.text === 'string')
+      .slice(-MAX_LESSONS);
   }
-  if (isPlainObject(parsed.habits)) {
-    base.habits = structuredClone(parsed.habits);
+  if (isRecord(parsed.habits)) {
+    for (const [hk, hv] of Object.entries(parsed.habits)) {
+      if (isRecord(hv)) {
+        base.habits[hk] = structuredClone(hv) as HabitEntryRecord;
+      }
+    }
   }
   if (Array.isArray(parsed.forgottenIds)) {
-    base.forgottenIds = [...new Set(parsed.forgottenIds.filter((id) => typeof id === 'string' && id.trim()))].slice(-MAX_FORGOTTEN);
+    base.forgottenIds = [...new Set(parsed.forgottenIds.filter((id): id is string => typeof id === 'string' && Boolean(id.trim())))].slice(-MAX_FORGOTTEN);
   }
   return base;
 }
 
-function addForgotten(state: any, id: string): void {
+function addForgotten(state: { forgottenIds: string[] }, id: string): void {
   if (!state.forgottenIds.includes(id)) {
     state.forgottenIds.push(id);
     if (state.forgottenIds.length > MAX_FORGOTTEN) {
@@ -296,10 +474,10 @@ const DEFAULT_STALL_THRESHOLD = 3;
 const DEFAULT_STALL_DEFER_MS = 5 * 60_000;
 
 function mergeWorldStates(
-  diskState: Record<string, any>,
-  memState: Record<string, any>,
+  diskState: WorldMemoryState,
+  memState: WorldMemoryState,
   { projectCleared = false }: { projectCleared?: boolean } = {},
-): Record<string, any> {
+): WorldMemoryState {
   const merged = structuredClone(diskState);
   const diskForgotten = Array.isArray(diskState.forgottenIds) ? diskState.forgottenIds : [];
   const memForgotten = Array.isArray(memState.forgottenIds) ? memState.forgottenIds : [];
@@ -326,7 +504,7 @@ function mergeWorldStates(
     while (cKeys.length > MAX_CONTAINERS) delete merged.containers[cKeys.shift()!];
   }
 
-  const notesById = new Map<string, any>();
+  const notesById = new Map<string, WorldNoteRecord>();
   for (const n of Array.isArray(diskState.notes) ? diskState.notes : []) {
     if (n?.id && !allForgottenSet.has(n.id)) notesById.set(n.id, structuredClone(n));
   }
@@ -341,11 +519,11 @@ function mergeWorldStates(
     merged.project = structuredClone(memState.project);
   }
 
-  const mergedStalls: Record<string, any> = {};
+  const mergedStalls: Record<string, StallRecord> = {};
   for (const [k, v] of Object.entries(diskState.stalls ?? {})) {
     mergedStalls[k] = structuredClone(v);
   }
-  for (const [k, v] of Object.entries(memState.stalls ?? {}) as Array<[string, any]>) {
+  for (const [k, v] of Object.entries(memState.stalls ?? {})) {
     const prev = mergedStalls[k];
     if (prev && v && typeof v === 'object') {
       const mergedCount = (Number(prev.count) || 0) + (Number(v.count) || 0);
@@ -377,7 +555,7 @@ function mergeWorldStates(
     while (sKeys.length > MAX_STALLS) delete merged.stalls[sKeys.shift()!];
   }
 
-  const commitsById = new Map<string, any>();
+  const commitsById = new Map<string, CommitmentRecord>();
   for (const cm of Array.isArray(diskState.commitments) ? diskState.commitments : []) {
     if (cm?.id && !allForgottenSet.has(cm.id)) commitsById.set(cm.id, structuredClone(cm));
   }
@@ -389,7 +567,7 @@ function mergeWorldStates(
   return merged;
 }
 
-function mergeCharacterStates(diskState: Record<string, any>, memState: Record<string, any>): Record<string, any> {
+function mergeCharacterStates(diskState: CharacterMemoryState, memState: CharacterMemoryState): CharacterMemoryState {
   const merged = structuredClone(diskState);
   const diskForgotten = Array.isArray(diskState.forgottenIds) ? diskState.forgottenIds : [];
   const memForgotten = Array.isArray(memState.forgottenIds) ? memState.forgottenIds : [];
@@ -397,7 +575,7 @@ function mergeCharacterStates(diskState: Record<string, any>, memState: Record<s
   merged.forgottenIds = [...allForgottenSet].slice(-MAX_FORGOTTEN);
   merged.updatedAt = Math.max(Number(diskState.updatedAt ?? 0), Number(memState.updatedAt ?? 0));
 
-  const lessonsById = new Map<string, any>();
+  const lessonsById = new Map<string, CharacterLessonRecord>();
   for (const l of Array.isArray(diskState.lessons) ? diskState.lessons : []) {
     if (l?.id && !allForgottenSet.has(l.id)) lessonsById.set(l.id, structuredClone(l));
   }
@@ -406,10 +584,10 @@ function mergeCharacterStates(diskState: Record<string, any>, memState: Record<s
   }
   merged.lessons = [...lessonsById.values()].slice(-MAX_LESSONS);
 
-  const habits: Record<string, any> = isPlainObject(diskState.habits) ? structuredClone(diskState.habits) : {};
-  for (const [k, v] of Object.entries(isPlainObject(memState.habits) ? memState.habits : {})) {
-    if (allForgottenSet.has(k) || !isPlainObject(v)) continue;
-    const prev = isPlainObject(habits[k]) ? habits[k] : null;
+  const habits: Record<string, HabitEntryRecord> = isRecord(diskState.habits) ? structuredClone(diskState.habits) : {};
+  for (const [k, v] of Object.entries(isRecord(memState.habits) ? memState.habits : {})) {
+    if (allForgottenSet.has(k) || !isRecord(v)) continue;
+    const prev = isRecord(habits[k]) ? habits[k] : null;
     habits[k] = prev
       ? {
           shown: (Number.isFinite(prev.shown) ? prev.shown : 0) + (Number.isFinite(v.shown) ? v.shown : 0),
@@ -433,20 +611,20 @@ function mergeCharacterStates(diskState: Record<string, any>, memState: Record<s
 export class MemoryStore {
   #dir: string | null;
   #clock: () => number;
-  #onWarning: ((entry: any) => void) | null;
+  #onWarning: ((entry: MemoryWarningEntry) => void) | null;
   #schemaVersion: number;
   #worldMigrations: Record<number, SchemaMigrator>;
   #characterMigrations: Record<number, SchemaMigrator>;
-  #worlds: Map<string, any> = new Map();
-  #characters: Map<string, any> = new Map();
+  #worlds: Map<string, WorldMemoryState> = new Map();
+  #characters: Map<string, CharacterMemoryState> = new Map();
   #loadedWorlds: Set<string> = new Set();
-  #loadingWorlds: Map<string, Promise<any>> = new Map();
+  #loadingWorlds: Map<string, Promise<WorldMemoryState>> = new Map();
   #dirtyWorlds: Set<string> = new Set();
   #clearedProjects: Set<string> = new Set();
   #loadedCharacters: Set<string> = new Set();
-  #loadingCharacters: Map<string, Promise<any>> = new Map();
+  #loadingCharacters: Map<string, Promise<CharacterMemoryState>> = new Map();
   #dirtyCharacters: Set<string> = new Set();
-  #writeQueues: Map<string, Promise<any>> = new Map();
+  #writeQueues: Map<string, Promise<PersistResult>> = new Map();
   #corruptFiles: Set<string> = new Set();
   #transientReadFailures: Set<string> = new Set();
   #lastHabitFlushAt: Map<string, number> = new Map();
@@ -458,7 +636,7 @@ export class MemoryStore {
   #dirtyWriteCharacters: Set<string> = new Set();
   #characterFlushTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   #seq = 0;
-  warnings: any[];
+  warnings: MemoryWarningEntry[];
 
   constructor({
     dir = null,
@@ -471,7 +649,7 @@ export class MemoryStore {
   }: {
     dir?: string | null;
     clock?: () => number;
-    onWarning?: ((entry: any) => void) | null;
+    onWarning?: ((entry: MemoryWarningEntry) => void) | null;
     schemaVersion?: number;
     worldMigrations?: Record<number, SchemaMigrator>;
     characterMigrations?: Record<number, SchemaMigrator>;
@@ -505,15 +683,15 @@ export class MemoryStore {
     return join(this.#dir, 'character', `${sanitizeFileSlug(profile)}.json`);
   }
 
-  _warn(code: string, message: string, meta: Record<string, any> = {}): Record<string, any> {
-    const entry = { code, message, at: this.#clock(), ...meta };
+  _warn(code: string, message: string, meta: UnknownRecord = {}): MemoryWarningEntry {
+    const entry: MemoryWarningEntry = { code, message, at: this.#clock(), ...meta };
     this.warnings.push(entry);
     if (this.warnings.length > 64) this.warnings.shift();
     this.#onWarning?.(entry);
     return entry;
   }
 
-  async _readJsonFile<T = any>(filePath: string | null, validator: (parsed: unknown) => T | null, label: string): Promise<T | null> {
+  async _readJsonFile<T = unknown>(filePath: string | null, validator: (parsed: unknown) => T | null, label: string): Promise<T | null> {
     if (!filePath) return null;
     this.#transientReadFailures.delete(filePath);
     let raw: string | undefined;
@@ -521,23 +699,24 @@ export class MemoryStore {
       try {
         raw = await readFile(filePath, 'utf8');
         break;
-      } catch (err: any) {
-        if (err?.code === 'ENOENT') return null;
-        if (['EBUSY', 'EPERM', 'EACCES', 'EAGAIN'].includes(err?.code) && attempt < 3) {
+      } catch (err: unknown) {
+        const code = getErrorCode(err);
+        if (code === 'ENOENT') return null;
+        if (code && ['EBUSY', 'EPERM', 'EACCES', 'EAGAIN'].includes(code) && attempt < 3) {
           await delay(15 * (attempt + 1));
           continue;
         }
-        this._warn('memory_read_error', `Failed to read ${label}: ${err.message}`, { filePath, errorCode: err?.code });
+        this._warn('memory_read_error', `Failed to read ${label}: ${getErrorMessage(err)}`, { filePath, errorCode: code });
         this.#transientReadFailures.add(filePath);
         return null;
       }
     }
     if (raw === undefined) return null;
-    let parsed;
+    let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
-    } catch (err: any) {
-      this._warn('memory_corrupt_json', `Corrupt JSON in ${label}; degrading to empty memory without overwriting file.`, { filePath, error: err.message });
+    } catch (err: unknown) {
+      this._warn('memory_corrupt_json', `Corrupt JSON in ${label}; degrading to empty memory without overwriting file.`, { filePath, error: getErrorMessage(err) });
       this.#corruptFiles.add(filePath);
       return null;
     }
@@ -550,38 +729,40 @@ export class MemoryStore {
     return valid;
   }
 
-  _enqueueWrite(filePath: string | null, payloadObj: any): Promise<any> {
+  _enqueueWrite(filePath: string | null, payloadObj: unknown): Promise<PersistResult> {
     if (!filePath) return Promise.resolve({ persisted: false, reason: 'in_memory' });
     if (this.#corruptFiles.has(filePath)) {
       return Promise.resolve({ persisted: false, reason: 'corrupt_file_preserved', filePath });
     }
     const serialized = JSON.stringify(payloadObj, null, 2) + '\n';
-    const prev = this.#writeQueues.get(filePath) ?? Promise.resolve();
+    const prev = this.#writeQueues.get(filePath) ?? Promise.resolve<PersistResult>({ persisted: false });
     const next = prev
       .catch(() => {})
-      .then(async () => {
+      .then(async (): Promise<PersistResult> => {
         await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
         const tmpPath = `${filePath}.${process.pid}.${++this.#seq}.tmp`;
         try {
           await writeFile(tmpPath, serialized, { mode: 0o600, flag: 'wx' });
-          let lastErr = null;
+          let lastErr: unknown = null;
           for (let attempt = 0; attempt < 4; attempt++) {
             try {
               await rename(tmpPath, filePath);
               lastErr = null;
               break;
-            } catch (err: any) {
+            } catch (err: unknown) {
               lastErr = err;
-              if (!['EPERM', 'EBUSY', 'EACCES'].includes(err.code) || attempt === 3) throw err;
+              const code = getErrorCode(err);
+              if (!code || !['EPERM', 'EBUSY', 'EACCES'].includes(code) || attempt === 3) throw err;
               await delay(15 * (attempt + 1));
             }
           }
           if (lastErr) throw lastErr;
           return { persisted: true, filePath };
-        } catch (err: any) {
+        } catch (err: unknown) {
           await unlink(tmpPath).catch(() => {});
-          this._warn('memory_write_error', `Failed to persist ${filePath}: ${err.message}`, { filePath });
-          return { persisted: false, reason: 'write_error', error: err.message };
+          const message = getErrorMessage(err);
+          this._warn('memory_write_error', `Failed to persist ${filePath}: ${message}`, { filePath });
+          return { persisted: false, reason: 'write_error', error: message };
         }
       });
     const tracked = next.finally(() => {
@@ -672,12 +853,12 @@ export class MemoryStore {
     }
   }
 
-  async loadWorld(worldKey: any): Promise<any> {
+  async loadWorld(worldKey: unknown): Promise<WorldMemoryState> {
     const key = String(worldKey ?? 'local').trim() || 'local';
-    if (this.#loadedWorlds.has(key)) return this.#worlds.get(key);
+    if (this.#loadedWorlds.has(key)) return this.#worlds.get(key)!;
     const inflight = this.#loadingWorlds.get(key);
     if (inflight) return inflight;
-    const promise = (async () => {
+    const promise = (async (): Promise<WorldMemoryState> => {
       const filePath = this._worldFilePath(key);
       let wasMigrated = false;
       const loaded = await this._readJsonFile(filePath, (p) => {
@@ -711,12 +892,12 @@ export class MemoryStore {
     return promise;
   }
 
-  async loadCharacter(profile: any): Promise<any> {
+  async loadCharacter(profile: unknown): Promise<CharacterMemoryState> {
     const key = String(profile ?? 'local').trim() || 'local';
-    if (this.#loadedCharacters.has(key)) return this.#characters.get(key);
+    if (this.#loadedCharacters.has(key)) return this.#characters.get(key)!;
     const inflight = this.#loadingCharacters.get(key);
     if (inflight) return inflight;
-    const promise = (async () => {
+    const promise = (async (): Promise<CharacterMemoryState> => {
       const filePath = this._characterFilePath(key);
       let wasMigrated = false;
       const loaded = await this._readJsonFile(filePath, (p) => {
@@ -749,12 +930,12 @@ export class MemoryStore {
     return promise;
   }
 
-  async load({ worldKey = 'local', profile = 'local' }: { worldKey?: string; profile?: string } = {}): Promise<{ world: any; character: any }> {
+  async load({ worldKey = 'local', profile = 'local' }: { worldKey?: string; profile?: string } = {}): Promise<{ world: WorldMemoryState; character: CharacterMemoryState }> {
     const [world, character] = await Promise.all([this.loadWorld(worldKey), this.loadCharacter(profile)]);
     return { world, character };
   }
 
-  _ensureWorldForWrite(worldKey: any): any {
+  _ensureWorldForWrite(worldKey: unknown): WorldMemoryState {
     const key = String(worldKey ?? 'local').trim() || 'local';
     let state = this.#worlds.get(key);
     if (!state) {
@@ -764,7 +945,7 @@ export class MemoryStore {
     return state;
   }
 
-  _ensureCharacterForWrite(profile: any): any {
+  _ensureCharacterForWrite(profile: unknown): CharacterMemoryState {
     const key = String(profile ?? 'local').trim() || 'local';
     let state = this.#characters.get(key);
     if (!state) {
@@ -774,17 +955,17 @@ export class MemoryStore {
     return state;
   }
 
-  getWorldSync(worldKey: any): any {
+  getWorldSync(worldKey: unknown): WorldMemoryState {
     const key = String(worldKey ?? 'local').trim() || 'local';
     return this.#worlds.get(key) ?? emptyWorldState(key, this.#schemaVersion);
   }
 
-  getCharacterSync(profile: any): any {
+  getCharacterSync(profile: unknown): CharacterMemoryState {
     const key = String(profile ?? 'local').trim() || 'local';
     return this.#characters.get(key) ?? emptyCharacterState(key, this.#schemaVersion);
   }
 
-  _persistWorld(worldKey: string): Promise<any> {
+  _persistWorld(worldKey: string): Promise<PersistResult> {
     const key = String(worldKey ?? 'local').trim() || 'local';
     const state = this._ensureWorldForWrite(key);
     state.updatedAt = this.#clock();
@@ -804,7 +985,7 @@ export class MemoryStore {
     return this._enqueueWrite(this._worldFilePath(key), state);
   }
 
-  _persistCharacter(profile: string): Promise<any> {
+  _persistCharacter(profile: string): Promise<PersistResult> {
     const key = String(profile ?? 'local').trim() || 'local';
     const state = this._ensureCharacterForWrite(key);
     state.updatedAt = this.#clock();
@@ -834,7 +1015,7 @@ export class MemoryStore {
     return Boolean(w?.forgottenIds?.includes(cleanId) || c?.forgottenIds?.includes(cleanId));
   }
 
-  getHome(worldKey: string, { dimension = null }: { dimension?: string | null } = {}): any {
+  getHome(worldKey: string, { dimension = null }: { dimension?: string | null } = {}): HomeMemoryRecord | null {
     const key = String(worldKey ?? 'local').trim() || 'local';
     const w = this.#worlds.get(key);
     if (!w?.home) return null;
@@ -842,18 +1023,18 @@ export class MemoryStore {
     return { ...w.home };
   }
 
-  worldGet({ worldKey = 'local', dimension = null }: { worldKey?: string; dimension?: string | null } = {}): Record<string, any> {
+  worldGet({ worldKey = 'local', dimension = null }: { worldKey?: string; dimension?: string | null } = {}): UnknownRecord {
     const w = this.getWorldSync(worldKey);
     const dim = typeof dimension === 'string' && dimension.trim() ? dimension.trim() : null;
     const landmarks = Object.values(w.landmarks)
-      .filter((lm: any) => !dim || lm.dimension === dim)
+      .filter((lm) => !dim || lm.dimension === dim)
       .map((lm) => structuredClone(lm));
     const containers = Object.values(w.containers)
-      .filter((c: any) => !dim || c.dimension === dim)
+      .filter((c) => !dim || c.dimension === dim)
       .map((c) => structuredClone(c));
     const notes = w.notes
-      .filter((n: any) => !dim || !n.dimension || n.dimension === dim)
-      .map((n: any) => structuredClone(n));
+      .filter((n) => !dim || !n.dimension || n.dimension === dim)
+      .map((n) => structuredClone(n));
     const home = w.home && (!dim || w.home.dimension === dim) ? { ...w.home } : null;
     return {
       worldKey: w.worldKey,
@@ -864,12 +1045,12 @@ export class MemoryStore {
       notes,
       project: w.project ? structuredClone(w.project) : null,
       stalls: structuredClone(w.stalls),
-      commitments: w.commitments.map((c: any) => structuredClone(c)),
+      commitments: w.commitments.map((c) => structuredClone(c)),
       updatedAt: w.updatedAt,
     };
   }
 
-  markLandmark({ worldKey = 'local', id, label, kind = 'landmark', pos, dimension = 'overworld', meta = null, source = 'manual' }: { worldKey?: string; id?: string; label?: string; kind?: string; pos?: any; dimension?: string; meta?: any; source?: string } = {}): Record<string, any> {
+  markLandmark({ worldKey = 'local', id, label, kind = 'landmark', pos, dimension = 'overworld', meta = null, source = 'manual' }: { worldKey?: string; id?: string; label?: string; kind?: string; pos?: unknown; dimension?: string; meta?: unknown; source?: string } = {}): UnknownRecord {
     const cleanPos = normalizePos(pos);
     if (!cleanPos) throw new ContractError(E.BAD_ARGUMENT, 'mark_landmark requires valid pos { x, y, z }.');
     const cleanDim = typeof dimension === 'string' && dimension.trim() ? dimension.trim() : 'overworld';
@@ -883,13 +1064,13 @@ export class MemoryStore {
       return { skipped: true, reason: 'tombstoned', id: cleanId };
     }
     const now = this.#clock();
-    const record = {
+    const record: LandmarkMemoryRecord = {
       id: cleanId,
       label: cleanLabel,
       kind: cleanKind,
       pos: cleanPos,
       dimension: cleanDim,
-      ...(isPlainObject(meta) ? { meta: structuredClone(meta) } : {}),
+      ...(isRecord(meta) ? { meta: structuredClone(meta) } : {}),
       updatedAt: now,
     };
     w.landmarks[cleanId] = record;
@@ -900,7 +1081,7 @@ export class MemoryStore {
     return { saved: true, landmark: structuredClone(record), home: w.home ? { ...w.home } : null };
   }
 
-  syncContainerSnapshot({ worldKey = 'local', dimension = 'overworld', pos, partnerPos = null, title = null, containerType = null, slots = [], updatedAt = this.#clock(), stale = false }: { worldKey?: string; dimension?: string; pos?: any; partnerPos?: any; title?: string | null; containerType?: string | null; slots?: any[]; updatedAt?: number; stale?: boolean } = {}): any {
+  syncContainerSnapshot({ worldKey = 'local', dimension = 'overworld', pos, partnerPos = null, title = null, containerType = null, slots = [], updatedAt = this.#clock(), stale = false }: { worldKey?: string; dimension?: string; pos?: unknown; partnerPos?: unknown; title?: string | null; containerType?: string | null; slots?: unknown[]; updatedAt?: number; stale?: boolean } = {}): ContainerMemoryRecord | { skipped: true; reason: string; key: string } | null {
     const cleanPos = normalizePos(pos);
     if (!cleanPos) return null;
     const cleanDim = typeof dimension === 'string' && dimension.trim() ? dimension.trim() : 'overworld';
@@ -916,18 +1097,18 @@ export class MemoryStore {
     if (isEnder) {
       // Consolidate all ender chests into a single shared entry; preserve physical coordinates list.
       const prev = w.containers[ENDER_CHEST_GLOBAL_KEY];
-      const posMap = new Map<string, { dimension: string; pos: { x: number; y: number; z: number } }>();
+      const posMap = new Map<string, ContainerPositionRef>();
       for (const existing of prev?.positions ?? []) {
         if (existing?.pos) posMap.set(`${existing.dimension ?? 'overworld'}|${existing.pos.x},${existing.pos.y},${existing.pos.z}`, existing);
       }
       posMap.set(`${cleanDim}|${cleanPos.x},${cleanPos.y},${cleanPos.z}`, { dimension: cleanDim, pos: cleanPos });
-      for (const [ck, cv] of Object.entries(w.containers) as Array<[string, any]>) {
+      for (const [ck, cv] of Object.entries(w.containers)) {
         if (ck !== ENDER_CHEST_GLOBAL_KEY && isEnderChestContainerType(cv?.containerType)) {
           if (cv?.pos) posMap.set(`${cv.dimension ?? 'overworld'}|${cv.pos.x},${cv.pos.y},${cv.pos.z}`, { dimension: cv.dimension ?? 'overworld', pos: cv.pos });
           delete w.containers[ck];
         }
       }
-      const record = {
+      const record: ContainerMemoryRecord = {
         key: ENDER_CHEST_GLOBAL_KEY,
         dimension: cleanDim,
         pos: cleanPos,
@@ -953,7 +1134,7 @@ export class MemoryStore {
       keys.sort((a, b) => (w.containers[a]?.last_seen ?? 0) - (w.containers[b]?.last_seen ?? 0));
       delete w.containers[keys[0]];
     }
-    const record = {
+    const record: ContainerMemoryRecord = {
       key,
       dimension: cleanDim,
       pos: canonicalPos,
@@ -969,7 +1150,7 @@ export class MemoryStore {
     return structuredClone(record);
   }
 
-  remember({ worldKey = 'local', profile = 'local', scope = 'character', id = null, kind = 'note', text, tags = [], dimension = null, pos = null, meta = null, source = 'manual' }: { worldKey?: string; profile?: string; scope?: string; id?: string | null; kind?: string; text?: string; tags?: any[]; dimension?: string | null; pos?: any; meta?: any; source?: string } = {}): Record<string, any> {
+  remember({ worldKey = 'local', profile = 'local', scope = 'character', id = null, kind = 'note', text, tags = [], dimension = null, pos = null, meta = null, source = 'manual' }: { worldKey?: string; profile?: string; scope?: string; id?: string | null; kind?: string; text?: string; tags?: unknown[]; dimension?: string | null; pos?: unknown; meta?: unknown; source?: string } = {}): UnknownRecord {
     if (typeof text !== 'string' || !text.trim()) {
       throw new ContractError(E.BAD_ARGUMENT, 'remember requires non-empty text.');
     }
@@ -986,17 +1167,18 @@ export class MemoryStore {
       if (w.forgottenIds.includes(cleanId)) {
         return { skipped: true, reason: 'tombstoned', id: cleanId, scope: 'world' };
       }
-      const entry = {
+      const cleanPos = isValidPoint(pos) ? normalizePos(pos) : null;
+      const entry: WorldNoteRecord = {
         id: cleanId,
         kind: cleanKind,
         text: cleanText,
         tags: cleanTags,
         ...(typeof dimension === 'string' && dimension.trim() ? { dimension: dimension.trim() } : {}),
-        ...(isValidPoint(pos) ? { pos: normalizePos(pos) } : {}),
-        ...(isPlainObject(meta) ? { meta: structuredClone(meta) } : {}),
+        ...(cleanPos ? { pos: cleanPos } : {}),
+        ...(isRecord(meta) ? { meta: structuredClone(meta) } : {}),
         updatedAt: now,
       };
-      const idx = w.notes.findIndex((n: any) => n.id === cleanId);
+      const idx = w.notes.findIndex((n) => n.id === cleanId);
       if (idx >= 0) w.notes[idx] = entry;
       else w.notes.push(entry);
       if (w.notes.length > MAX_NOTES) w.notes = w.notes.slice(-MAX_NOTES);
@@ -1012,15 +1194,15 @@ export class MemoryStore {
     if (c.forgottenIds.includes(cleanId)) {
       return { skipped: true, reason: 'tombstoned', id: cleanId, scope: 'character' };
     }
-    const entry = {
+    const entry: CharacterLessonRecord = {
       id: cleanId,
       kind: cleanKind,
       text: cleanText,
       tags: cleanTags,
-      ...(isPlainObject(meta) ? { meta: structuredClone(meta) } : {}),
+      ...(isRecord(meta) ? { meta: structuredClone(meta) } : {}),
       updatedAt: now,
     };
-    const idx = c.lessons.findIndex((l: any) => l.id === cleanId);
+    const idx = c.lessons.findIndex((l) => l.id === cleanId);
     if (idx >= 0) c.lessons[idx] = entry;
     else c.lessons.push(entry);
     if (c.lessons.length > MAX_LESSONS) c.lessons = c.lessons.slice(-MAX_LESSONS);
@@ -1028,7 +1210,7 @@ export class MemoryStore {
     return { saved: true, scope: 'character', entry: structuredClone(entry) };
   }
 
-  forget({ worldKey = 'local', profile = 'local', id, scope = 'all' }: { worldKey?: string; profile?: string; id?: string; scope?: string } = {}): Record<string, any> {
+  forget({ worldKey = 'local', profile = 'local', id, scope = 'all' }: { worldKey?: string; profile?: string; id?: string; scope?: string } = {}): UnknownRecord {
     if (typeof id !== 'string' || !id.trim()) {
       throw new ContractError(E.BAD_ARGUMENT, 'forget requires non-empty id.');
     }
@@ -1052,10 +1234,10 @@ export class MemoryStore {
         removedWorld++;
       }
       const prevNotes = w.notes.length;
-      w.notes = w.notes.filter((n: any) => n.id !== cleanId);
+      w.notes = w.notes.filter((n) => n.id !== cleanId);
       removedWorld += prevNotes - w.notes.length;
       const prevCommits = w.commitments.length;
-      w.commitments = w.commitments.filter((cm: any) => cm.id !== cleanId);
+      w.commitments = w.commitments.filter((cm) => cm.id !== cleanId);
       removedWorld += prevCommits - w.commitments.length;
       this._scheduleWorldPersist(worldKey);
     }
@@ -1064,7 +1246,7 @@ export class MemoryStore {
       const c = this._ensureCharacterForWrite(profile);
       addForgotten(c, cleanId);
       const prevLessons = c.lessons.length;
-      c.lessons = c.lessons.filter((l: any) => l.id !== cleanId);
+      c.lessons = c.lessons.filter((l) => l.id !== cleanId);
       removedCharacter += prevLessons - c.lessons.length;
       if (Object.hasOwn(c.habits, cleanId)) {
         delete c.habits[cleanId];
@@ -1081,47 +1263,47 @@ export class MemoryStore {
     };
   }
 
-  recall({ worldKey = 'local', profile = 'local', scope = 'all', query = '', kind = null, dimension = null, limit = 20 }: { worldKey?: string; profile?: string; scope?: string; query?: string; kind?: string | null; dimension?: string | null; limit?: number } = {}): Record<string, any> {
+  recall({ worldKey = 'local', profile = 'local', scope = 'all', query = '', kind = null, dimension = null, limit = 20 }: { worldKey?: string; profile?: string; scope?: string; query?: string; kind?: string | null; dimension?: string | null; limit?: number } = {}): UnknownRecord {
     const maxItems = Math.max(1, Math.min(50, Number.isSafeInteger(limit) ? limit : 20));
     const q = String(query ?? '').trim().toLowerCase();
     const k = typeof kind === 'string' && kind.trim() ? kind.trim().toLowerCase() : null;
     const dim = typeof dimension === 'string' && dimension.trim() ? dimension.trim() : null;
 
-    const matchesQuery = (...fields: any[]): boolean => {
+    const matchesQuery = (...fields: unknown[]): boolean => {
       if (!q) return true;
       return fields.some((f) => typeof f === 'string' && f.toLowerCase().includes(q));
     };
 
-    const result: Record<string, any> = { worldKey, profile, scope };
+    const result: UnknownRecord = { worldKey, profile, scope };
 
     if (scope === 'world' || scope === 'all') {
       const w = this.getWorldSync(worldKey);
       const forgotten = new Set(w.forgottenIds);
-      const landmarks = (Object.values(w.landmarks) as any[])
+      const landmarks = Object.values(w.landmarks)
         .filter((lm) => !forgotten.has(lm.id))
         .filter((lm) => !dim || lm.dimension === dim)
         .filter((lm) => !k || lm.kind.toLowerCase() === k)
         .filter((lm) => matchesQuery(lm.id, lm.label, lm.kind))
         .slice(0, maxItems)
         .map((lm) => structuredClone(lm));
-      const containers = (Object.values(w.containers) as any[])
+      const containers = Object.values(w.containers)
         .filter((c) => !forgotten.has(c.key))
         .filter((c) => !dim || c.dimension === dim)
-        .filter((c) => matchesQuery(c.title, c.containerType, ...c.items.map((it: any) => it.name)))
+        .filter((c) => matchesQuery(c.title, c.containerType, ...c.items.map((it) => it.name)))
         .slice(0, maxItems)
         .map((c) => ({ ...structuredClone(c), evidence_note: 'last_seen' }));
       const notes = w.notes
-        .filter((n: any) => !forgotten.has(n.id))
-        .filter((n: any) => !dim || !n.dimension || n.dimension === dim)
-        .filter((n: any) => !k || n.kind.toLowerCase() === k)
-        .filter((n: any) => matchesQuery(n.id, n.kind, n.text, ...(n.tags ?? [])))
+        .filter((n) => !forgotten.has(n.id))
+        .filter((n) => !dim || !n.dimension || n.dimension === dim)
+        .filter((n) => !k || n.kind.toLowerCase() === k)
+        .filter((n) => matchesQuery(n.id, n.kind, n.text, ...(n.tags ?? [])))
         .slice(-maxItems)
-        .map((n: any) => structuredClone(n));
+        .map((n) => structuredClone(n));
       const commitments = w.commitments
-        .filter((cm: any) => !forgotten.has(cm.id))
-        .filter((cm: any) => matchesQuery(cm.player, cm.item, cm.note, cm.status))
+        .filter((cm) => !forgotten.has(cm.id))
+        .filter((cm) => matchesQuery(cm.player, cm.item, cm.note, cm.status))
         .slice(-maxItems)
-        .map((cm: any) => structuredClone(cm));
+        .map((cm) => structuredClone(cm));
       result.world = {
         home: w.home && (!dim || w.home.dimension === dim) ? { ...w.home } : null,
         landmarks,
@@ -1136,11 +1318,11 @@ export class MemoryStore {
       const c = this.getCharacterSync(profile);
       const forgotten = new Set(c.forgottenIds);
       const lessons = c.lessons
-        .filter((l: any) => !forgotten.has(l.id))
-        .filter((l: any) => !k || l.kind.toLowerCase() === k)
-        .filter((l: any) => matchesQuery(l.id, l.kind, l.text, ...(l.tags ?? [])))
+        .filter((l) => !forgotten.has(l.id))
+        .filter((l) => !k || l.kind.toLowerCase() === k)
+        .filter((l) => matchesQuery(l.id, l.kind, l.text, ...(l.tags ?? [])))
         .slice(-maxItems)
-        .map((l: any) => structuredClone(l));
+        .map((l) => structuredClone(l));
       result.character = {
         lessons,
         habits: structuredClone(c.habits),
@@ -1150,16 +1332,16 @@ export class MemoryStore {
     return result;
   }
 
-  getProject(worldKey = 'local'): any {
+  getProject(worldKey = 'local'): UnknownRecord | null {
     const key = String(worldKey ?? 'local').trim() || 'local';
     const w = this.#worlds.get(key);
     return w?.project ? structuredClone(w.project) : null;
   }
 
-  setProject(worldKey = 'local', project?: any): any {
+  setProject(worldKey = 'local', project?: unknown): UnknownRecord | null {
     const key = String(worldKey ?? 'local').trim() || 'local';
     const w = this._ensureWorldForWrite(key);
-    w.project = project ? structuredClone(project) : null;
+    w.project = isRecord(project) ? structuredClone(project) : null;
     if (!this.#loadedWorlds.has(key)) {
       if (w.project === null) this.#clearedProjects.add(key);
       else this.#clearedProjects.delete(key);
@@ -1168,14 +1350,14 @@ export class MemoryStore {
     return w.project ? structuredClone(w.project) : null;
   }
 
-  recordStall({ worldKey = 'local', targetKey, inventorySig = '', worldRevBucket = 0, reason = 'blocked', threshold = DEFAULT_STALL_THRESHOLD, deferMs = DEFAULT_STALL_DEFER_MS, now = this.#clock() }: { worldKey?: string; targetKey?: any; inventorySig?: string; worldRevBucket?: number; reason?: string; threshold?: number; deferMs?: number; now?: number } = {}): Record<string, any> {
+  recordStall({ worldKey = 'local', targetKey, inventorySig = '', worldRevBucket = 0, reason = 'blocked', threshold = DEFAULT_STALL_THRESHOLD, deferMs = DEFAULT_STALL_DEFER_MS, now = this.#clock() }: { worldKey?: string; targetKey?: unknown; inventorySig?: string; worldRevBucket?: number; reason?: string; threshold?: number; deferMs?: number; now?: number } = {}): StallRecord {
     const w = this._ensureWorldForWrite(worldKey);
     const fp = stallKey(targetKey, inventorySig, worldRevBucket);
     const prev = w.stalls[fp];
     const count = (prev?.count ?? 0) + 1;
     const stalled = count >= threshold;
     const deferredUntil = stalled ? now + deferMs : (prev?.deferredUntil ?? 0);
-    const entry = {
+    const entry: StallRecord = {
       fingerprint: fp,
       targetKey: String(targetKey ?? ''),
       inventorySig: String(inventorySig ?? ''),
@@ -1196,7 +1378,7 @@ export class MemoryStore {
     return structuredClone(entry);
   }
 
-  isStallDeferred({ worldKey = 'local', targetKey, inventorySig = '', worldRevBucket = 0, now = this.#clock() }: { worldKey?: string; targetKey?: any; inventorySig?: string; worldRevBucket?: number; now?: number } = {}): Record<string, any> | null {
+  isStallDeferred({ worldKey = 'local', targetKey, inventorySig = '', worldRevBucket = 0, now = this.#clock() }: { worldKey?: string; targetKey?: unknown; inventorySig?: string; worldRevBucket?: number; now?: number } = {}): StallRecord | null {
     const key = String(worldKey ?? 'local').trim() || 'local';
     const w = this.#worlds.get(key);
     if (!w) return null;
@@ -1207,12 +1389,12 @@ export class MemoryStore {
     return null;
   }
 
-  clearStall({ worldKey = 'local', targetKey }: { worldKey?: string; targetKey?: any } = {}): number {
+  clearStall({ worldKey = 'local', targetKey }: { worldKey?: string; targetKey?: unknown } = {}): number {
     const key = String(worldKey ?? 'local').trim() || 'local';
     const w = this.#worlds.get(key);
     if (!w) return 0;
     let cleared = 0;
-    for (const [fp, entry] of Object.entries(w.stalls) as [string, any][]) {
+    for (const [fp, entry] of Object.entries(w.stalls)) {
       if (!targetKey || entry.targetKey === String(targetKey)) {
         delete w.stalls[fp];
         cleared++;
@@ -1222,18 +1404,18 @@ export class MemoryStore {
     return cleared;
   }
 
-  listCommitments(worldKey = 'local', { player = null, status = null }: { player?: string | null; status?: string | null } = {}): any[] {
+  listCommitments(worldKey = 'local', { player = null, status = null }: { player?: string | null; status?: string | null } = {}): CommitmentRecord[] {
     const key = String(worldKey ?? 'local').trim() || 'local';
     const w = this.#worlds.get(key);
     if (!w) return [];
     const pLower = typeof player === 'string' && player.trim() ? player.trim().toLowerCase() : null;
     return w.commitments
-      .filter((c: any) => !pLower || String(c.player ?? '').toLowerCase() === pLower)
-      .filter((c: any) => !status || c.status === status)
-      .map((c: any) => structuredClone(c));
+      .filter((c) => !pLower || String(c.player ?? '').toLowerCase() === pLower)
+      .filter((c) => !status || c.status === status)
+      .map((c) => structuredClone(c));
   }
 
-  addCommitment(worldKey = 'local', { id = null, player, role = 'owner', kind = 'deliver', item = null, count = 1, note = '', targetPos = null, dimension = null, containerKey = null }: { id?: string | null; player?: string; role?: string; kind?: string; item?: string | null; count?: number; note?: string; targetPos?: any; dimension?: string | null; containerKey?: string | null } = {}): Record<string, any> {
+  addCommitment(worldKey = 'local', { id = null, player, role = 'owner', kind = 'deliver', item = null, count = 1, note = '', targetPos = null, dimension = null, containerKey = null }: { id?: string | null; player?: string; role?: string; kind?: string; item?: string | null; count?: number; note?: string; targetPos?: unknown; dimension?: string | null; containerKey?: string | null } = {}): CommitmentRecord | { skipped: true; reason: string; id: string } {
     if (typeof player !== 'string' || !player.trim()) {
       throw new ContractError(E.BAD_ARGUMENT, 'Commitment requires non-empty player.');
     }
@@ -1248,7 +1430,8 @@ export class MemoryStore {
     }
     const cleanDim = typeof dimension === 'string' && dimension.trim() ? dimension.trim() : null;
     const cleanContainerKey = typeof containerKey === 'string' && containerKey.trim() ? containerKey.trim() : null;
-    const entry = {
+    const cleanTargetPos = isValidPoint(targetPos) ? normalizePos(targetPos) : null;
+    const entry: CommitmentRecord = {
       id: cleanId,
       player: player.trim(),
       role,
@@ -1256,7 +1439,7 @@ export class MemoryStore {
       ...(typeof item === 'string' && item.trim() ? { item: item.trim() } : {}),
       ...(Number.isSafeInteger(count) && count >= 1 ? { count } : {}),
       note: typeof note === 'string' ? note.trim().slice(0, 300) : '',
-      ...(isValidPoint(targetPos) ? { targetPos: normalizePos(targetPos) } : {}),
+      ...(cleanTargetPos ? { targetPos: cleanTargetPos } : {}),
       ...(cleanDim ? { dimension: cleanDim } : {}),
       ...(cleanContainerKey ? { containerKey: cleanContainerKey } : {}),
       status: 'open',
@@ -1270,15 +1453,15 @@ export class MemoryStore {
     return structuredClone(entry);
   }
 
-  fulfillCommitment(worldKey = 'local', id?: string, evidence: any = null): Record<string, any> {
+  fulfillCommitment(worldKey = 'local', id?: string, evidence: unknown = null): CommitmentRecord {
     if (typeof id !== 'string' || !id.trim()) {
       throw new ContractError(E.BAD_ARGUMENT, 'fulfillCommitment requires commitment id.');
     }
-    if (!isPlainObject(evidence) || (!evidence.inventory_delta && !evidence.container_delta && !evidence.verified)) {
+    if (!isRecord(evidence) || (!evidence.inventory_delta && !evidence.container_delta && !evidence.verified)) {
       throw new ContractError(E.BAD_ARGUMENT, 'Fulfilling a commitment requires verified inventory_delta or container_delta evidence.');
     }
     const w = this._ensureWorldForWrite(worldKey);
-    const entry = w.commitments.find((c: any) => c.id === id.trim());
+    const entry = w.commitments.find((c) => c.id === id.trim());
     if (!entry) throw new ContractError(E.BAD_ARGUMENT, `Unknown commitment id: ${id}`);
     entry.status = 'fulfilled';
     entry.evidence = structuredClone(evidence);
@@ -1287,12 +1470,12 @@ export class MemoryStore {
     return structuredClone(entry);
   }
 
-  cancelCommitment(worldKey = 'local', id?: string, reason = 'cancelled'): Record<string, any> {
+  cancelCommitment(worldKey = 'local', id?: string, reason = 'cancelled'): CommitmentRecord {
     if (typeof id !== 'string' || !id.trim()) {
       throw new ContractError(E.BAD_ARGUMENT, 'cancelCommitment requires commitment id.');
     }
     const w = this._ensureWorldForWrite(worldKey);
-    const entry = w.commitments.find((c: any) => c.id === id.trim());
+    const entry = w.commitments.find((c) => c.id === id.trim());
     if (!entry) throw new ContractError(E.BAD_ARGUMENT, `Unknown commitment id: ${id}`);
     entry.status = 'cancelled';
     entry.cancelReason = typeof reason === 'string' ? reason : 'cancelled';
@@ -1301,7 +1484,7 @@ export class MemoryStore {
     return structuredClone(entry);
   }
 
-  _flushDirtyHabit(prof: string): Promise<unknown> | void {
+  _flushDirtyHabit(prof: string): Promise<PersistResult> | void {
     const timer = this.#habitFlushTimers.get(prof);
     if (timer) {
       clearTimeout(timer);
@@ -1312,17 +1495,17 @@ export class MemoryStore {
     return this._persistCharacter(prof);
   }
 
-  recordHabitHit(profile = 'local', cardId?: string, { isFailure = false, dimension = null, now = this.#clock(), forceFlush = false }: { isFailure?: boolean; dimension?: string | null; now?: number; forceFlush?: boolean } = {}): Record<string, any> | null {
+  recordHabitHit(profile = 'local', cardId?: string, { isFailure = false, dimension = null, now = this.#clock(), forceFlush = false }: { isFailure?: boolean; dimension?: string | null; now?: number; forceFlush?: boolean } = {}): HabitEntryRecord | null {
     if (typeof cardId !== 'string' || !cardId.trim()) return null;
     const cleanId = cardId.trim();
     const prof = String(profile ?? 'local').trim() || 'local';
     const c = this._ensureCharacterForWrite(prof);
     if (c.forgottenIds.includes(cleanId)) return null;
-    if (!isPlainObject(c.habits)) c.habits = {};
-    const prev = isPlainObject(c.habits[cleanId]) ? c.habits[cleanId] : null;
-    const entry = {
-      shown: (Number.isFinite(prev?.shown) ? prev!.shown : 0) + 1,
-      failures: (Number.isFinite(prev?.failures) ? prev!.failures : 0) + (isFailure ? 1 : 0),
+    if (!isRecord(c.habits)) c.habits = {};
+    const prev = isRecord(c.habits[cleanId]) ? c.habits[cleanId] : null;
+    const entry: HabitEntryRecord = {
+      shown: (prev && Number.isFinite(prev.shown) ? prev.shown : 0) + 1,
+      failures: (prev && Number.isFinite(prev.failures) ? prev.failures : 0) + (isFailure ? 1 : 0),
       lastAt: now,
       lastDim: typeof dimension === 'string' && dimension.trim() ? dimension.trim() : (prev?.lastDim ?? null),
     };
@@ -1361,6 +1544,6 @@ export class MemoryStore {
   }
 }
 
-function wHasForgotten(worldState: any, id: string): boolean {
+function wHasForgotten(worldState: WorldMemoryState | undefined, id: string): boolean {
   return Boolean(worldState?.forgottenIds?.includes(id));
 }

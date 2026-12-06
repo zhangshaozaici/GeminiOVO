@@ -10,8 +10,9 @@ import * as containerHelpersMod from './container-helpers.js';
 // @ts-expect-error zero-import sandbox playbook JS module
 import * as craftHelpersMod from './craft-helpers.js';
 
-function defineGlobal(name: any, mod: any) {
-  if ((globalThis as any)[name] === undefined) {
+function defineGlobal(name: string, mod: Record<string, unknown>): void {
+  const g = globalThis as Record<string, unknown>;
+  if (g[name] === undefined) {
     Object.defineProperty(globalThis, name, {
       value: Object.freeze({ ...mod }),
       enumerable: false,

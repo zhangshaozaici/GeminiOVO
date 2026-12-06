@@ -3,6 +3,7 @@ import { randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
 import { PROTOCOL_VERSION,API_VERSION,LIMITS,ContractError,ERROR_CODES as E,normalizeError } from '../contracts/index.js';
 import { renderMetricsReport } from './metrics-report.js';
 import type { FlightTraceRecordInput } from './flight-recorder.js';
+import { asRecord, type DaemonCoreHttpPort, type UnknownRecord } from './types.js';
 
 const nonce = (): string => randomBytes(32).toString('hex');
 const mintRequestId = (): string => 'req_' + randomBytes(4).toString('hex');
@@ -33,7 +34,7 @@ export interface HttpTraceSink {
 }
 
 export interface PrivateHttpServerOptions {
-  core?: any;
+  core?: DaemonCoreHttpPort | null;
   secret: string;
   host?: string;
   port?: number;
@@ -46,7 +47,7 @@ export interface PrivateHttpServerOptions {
 }
 
 export class PrivateHttpServer {
-  core: any;
+  core!: DaemonCoreHttpPort | null;
   secret!: string;
   host!: string;
   port!: number;
@@ -89,7 +90,7 @@ export class PrivateHttpServer {
     this.server.requestTimeout=0;
     this.server.keepAliveTimeout=DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
   }
-  attachCore(core: unknown): void {
+  attachCore(core: DaemonCoreHttpPort | null): void {
     this.core = core;
   }
   _recordTrace(ev: Omit<FlightTraceRecordInput, 'cat'>): void {
@@ -217,10 +218,11 @@ export class PrivateHttpServer {
         if (bodyTimer) clearTimeout(bodyTimer);
       }
       const rawBody = Buffer.concat(chunks).toString('utf8');
-      let data: any;
-      try { data=JSON.parse(rawBody); }
+      let parsedBody: unknown;
+      try { parsedBody=JSON.parse(rawBody); }
       catch { throw new ContractError(E.BAD_ARGUMENT,'Expected JSON.'); }
-      if (!data || typeof data!=='object') throw new ContractError(E.BAD_ARGUMENT,'Expected object.');
+      const data = asRecord(parsedBody);
+      if (!data) throw new ContractError(E.BAD_ARGUMENT,'Expected object.');
       if (req.url==='/challenge') {
         if (data.protocol_version!==PROTOCOL_VERSION || data.api_version!==API_VERSION)
           throw new ContractError(E.VERSION_MISMATCH,'Update Bridge and Daemon to matching protocol and API versions.');
@@ -253,7 +255,8 @@ export class PrivateHttpServer {
         if (!valid(data.client_nonce)) deny();
         const c=data.client_nonce,now=Date.now();
         for (const [k,v] of this.pending) if (v.until<=now) this.pending.delete(k);
-        const s=data.server_nonce, challenge=this.pending.get(s); this.pending.delete(s);
+        const s=typeof data.server_nonce === 'string' ? data.server_nonce : '';
+        const challenge=this.pending.get(s); this.pending.delete(s);
         if (!challenge || challenge.c!==c || !valid(data.proof) ||
             !timingSafeEqual(Buffer.from(this.proof('client',c,s)),Buffer.from(data.proof))) deny();
         this._reapStaleController(now);
@@ -368,7 +371,8 @@ export class PrivateHttpServer {
         if (fmt!==undefined && fmt!=='json' && fmt!=='markdown') {
           throw new ContractError(E.BAD_ARGUMENT,'Metrics format must be "json" or "markdown".');
         }
-        if (data?._stdio_metrics && typeof data._stdio_metrics==='object') this.core.recordStdioMetrics?.(data._stdio_metrics);
+        const stdioMetrics = asRecord(data._stdio_metrics);
+        if (stdioMetrics) this.core.recordStdioMetrics?.(stdioMetrics);
         const snap=this.core.metricsSnapshot();
         reply(200,fmt==='markdown' ? { format:'markdown',markdown:renderMetricsReport(snap) } : snap);
         return;
@@ -377,16 +381,18 @@ export class PrivateHttpServer {
       const callNow=Date.now();
       session.lastHeartbeatAt=callNow;
       this._reapStaleController(callNow);
-      if (data?._stdio_metrics && typeof data._stdio_metrics==='object') this.core.recordStdioMetrics?.(data._stdio_metrics);
+      const callStdioMetrics = asRecord(data._stdio_metrics);
+      if (callStdioMetrics) this.core.recordStdioMetrics?.(callStdioMetrics);
       const delivered=Array.isArray(data._delivered)?data._delivered:undefined;
       const desktopCompact=data._desktop_compact===true;
       const deliveredQuerySeqs=data._delivered_query_seqs;
       if (deliveredQuerySeqs!==undefined && (!Array.isArray(deliveredQuerySeqs) || deliveredQuerySeqs.length>512 ||
-          !deliveredQuerySeqs.every(seq=>Number.isSafeInteger(seq) && seq>0)))
+          !deliveredQuerySeqs.every((seq): seq is number => Number.isSafeInteger(seq) && seq>0)))
         throw new ContractError(E.BAD_ARGUMENT,'Invalid delivered query sequence list.');
+      const argsObj = asRecord(data.args);
       const explicitReqId =
-        typeof data?.args?.request_id === 'string' && data.args.request_id.trim().length > 0
-          ? data.args.request_id.trim()
+        typeof argsObj?.request_id === 'string' && argsObj.request_id.trim().length > 0
+          ? argsObj.request_id.trim()
           : null;
       requestId = explicitReqId ?? mintRequestId();
       let compactEnvelope: unknown = null;
@@ -407,7 +413,8 @@ export class PrivateHttpServer {
           onEnvelope:(env: unknown)=>{ compactEnvelope=env; },
         }:{}),
       });
-      const sent = reply(200,compactEnvelope && result && typeof result==='object' ? { ...result, _compact_envelope:compactEnvelope } : result);
+      const resultObj = asRecord(result);
+      const sent = reply(200,compactEnvelope && resultObj ? { ...resultObj, _compact_envelope:compactEnvelope } : result);
       callMetricsHook.finalize?.(sent.bytes, sent.chars);
       callMetricsHook.finalize = null;
     } catch(err) {

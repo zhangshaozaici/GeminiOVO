@@ -9,7 +9,7 @@ import { NON_COMBAT_ENTITY_NAMES, isPlayerEntity, isNonCombatEntity, isHostileEn
 import { ActionArbiter, REVOKE_REASONS } from '../../dist/daemon/action-arbiter.js';
 import { DaemonCore } from '../../dist/daemon/daemon-core.js';
 import { BodyPort } from '../../dist/body/body-port-base.js';
-import { FakeBodyAdapter } from '../../dist/body/testing/fake-body-adapter.js';
+import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { MineflayerAdapter } from '../../dist/body/mineflayer-adapter.js';
 import { createMineflayerDriver } from '../../dist/body/mineflayer-driver.js';
 import { ReflexScheduler } from '../../dist/body/reflex-scheduler.js';

@@ -1,10 +1,11 @@
 import { ContractError, ERROR_CODES as E, isValidPoint } from '../contracts/index.js';
+import { asRecord, isRecord, type Point3, type StopLatchLike, type UnknownRecord } from './types.js';
 
 const MAX_MILESTONES = 4;
 const VALID_MILESTONE_KINDS = new Set(['inventory', 'explore', 'landmark', 'custom']);
 const VALID_WAIT_KINDS = new Set(['dawn', 'inventory_delta', 'player_near', 'player_chat', 'timer']);
 
-interface ProjectMilestone {
+export interface ProjectMilestone {
   id: string;
   title: string;
   kind: string;
@@ -12,14 +13,14 @@ interface ProjectMilestone {
   updatedAt: number;
   item?: string;
   target?: number;
-  pos?: { x: number; y: number; z: number };
+  pos?: Point3;
   radius?: number;
   dimension?: string;
   confirmed?: number;
   stallReason?: string;
 }
 
-interface ProjectWaitSpec {
+export interface ProjectWaitSpec {
   id: string;
   kind: string;
   createdAt: number;
@@ -33,54 +34,123 @@ interface ProjectWaitSpec {
   until?: number;
 }
 
-function isPlainObject(v: unknown): v is Record<string, any> {
-  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+export interface ProjectRecord {
+  rev: number;
+  intent: string;
+  reason: string;
+  milestones: ProjectMilestone[];
+  wait: ProjectWaitSpec | null;
+  updatedAt: number;
+  [key: string]: unknown;
 }
 
-function countInventoryItem(snapshot: any, itemName: string): number {
-  if (!snapshot || typeof itemName !== 'string' || !itemName.trim()) return 0;
+export interface TurnStateRecord {
+  phase: string;
+  intent: string | null;
+  reason: string | null;
+  trigger: string | null;
+  queue_len: number;
+  queue_paused: boolean;
+  active_job_id: string | null;
+  updated_at: number;
+}
+
+export interface ProjectMemoryStorePort {
+  getProject: (worldKey?: string) => UnknownRecord | null;
+  setProject: (worldKey?: string, project?: unknown) => UnknownRecord | null;
+  getWorldSync: (worldKey: unknown) => { stalls?: Record<string, UnknownRecord> } | null | undefined;
+}
+
+export interface ProjectEventLogPort {
+  append: (type: string, data?: UnknownRecord) => unknown;
+}
+
+function countInventoryItem(snapshot: unknown, itemName: string): number {
+  const snapRec = asRecord(snapshot);
+  if (!snapRec || typeof itemName !== 'string' || !itemName.trim()) return 0;
   const target = itemName.trim().replace(/^minecraft:/, '');
   let total = 0;
-  if (Array.isArray(snapshot.inventory)) {
-    for (const s of snapshot.inventory) {
+  if (Array.isArray(snapRec.inventory)) {
+    for (const raw of snapRec.inventory) {
+      const s = asRecord(raw);
       const name = String(s?.name ?? s?.item ?? '').replace(/^minecraft:/, '');
-      if (name === target && Number.isFinite(s?.count)) total += s.count;
+      if (name === target && typeof s?.count === 'number' && Number.isFinite(s.count)) total += s.count;
     }
-  } else if (isPlainObject(snapshot.inventory)) {
-    for (const [k, v] of Object.entries(snapshot.inventory)) {
-      if (k.replace(/^minecraft:/, '') === target && Number.isFinite(v)) total += v as number;
+  } else if (isRecord(snapRec.inventory)) {
+    for (const [k, v] of Object.entries(snapRec.inventory)) {
+      if (k.replace(/^minecraft:/, '') === target && typeof v === 'number' && Number.isFinite(v)) total += v;
     }
   }
   return total;
 }
 
-function horizontalDist(a: any, b: any): number {
+function horizontalDist(a: unknown, b: unknown): number {
   if (!isValidPoint(a) || !isValidPoint(b)) return Infinity;
   const dx = a.x - b.x;
   const dz = a.z - b.z;
   return Math.hypot(dx, dz);
 }
 
-function normalizeMilestone(raw: any, idx: number, now: number): ProjectMilestone {
-  if (!isPlainObject(raw)) {
+function normalizeMilestone(raw: unknown, idx: number, now: number): ProjectMilestone {
+  if (!isRecord(raw)) {
     throw new ContractError(E.BAD_ARGUMENT, `Milestone [${idx}] must be an object.`);
   }
   const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `m${idx + 1}`;
   const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim().slice(0, 120) : id;
   const kind = typeof raw.kind === 'string' && VALID_MILESTONE_KINDS.has(raw.kind) ? raw.kind : 'custom';
-  const status = ['pending', 'active', 'done', 'deferred'].includes(raw.status) ? raw.status : 'pending';
+  const status = typeof raw.status === 'string' && ['pending', 'active', 'done', 'deferred'].includes(raw.status) ? raw.status : 'pending';
   const out: ProjectMilestone = { id, title, kind, status, updatedAt: now };
   if (typeof raw.item === 'string' && raw.item.trim()) out.item = raw.item.trim().replace(/^minecraft:/, '');
-  if (Number.isSafeInteger(raw.target) && raw.target >= 1) out.target = raw.target;
+  if (typeof raw.target === 'number' && Number.isSafeInteger(raw.target) && raw.target >= 1) out.target = raw.target;
   if (isValidPoint(raw.pos)) out.pos = { x: Math.floor(raw.pos.x), y: Math.floor(raw.pos.y), z: Math.floor(raw.pos.z) };
-  if (Number.isFinite(raw.radius) && raw.radius > 0) out.radius = raw.radius;
+  if (typeof raw.radius === 'number' && Number.isFinite(raw.radius) && raw.radius > 0) out.radius = raw.radius;
   if (typeof raw.dimension === 'string' && raw.dimension.trim()) out.dimension = raw.dimension.trim();
-  if (Number.isFinite(raw.confirmed) && raw.confirmed >= 0) out.confirmed = raw.confirmed;
+  if (typeof raw.confirmed === 'number' && Number.isFinite(raw.confirmed) && raw.confirmed >= 0) out.confirmed = raw.confirmed;
   if (typeof raw.stallReason === 'string' && raw.stallReason.trim()) out.stallReason = raw.stallReason.trim();
   return out;
 }
 
-function defaultProject(now = 0): { rev: number; intent: string; reason: string; milestones: ProjectMilestone[]; wait: ProjectWaitSpec | null; updatedAt: number } {
+function normalizeLoadedMilestones(raw: unknown): ProjectMilestone[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ProjectMilestone[] = [];
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.id !== 'string') continue;
+    out.push({
+      id: item.id,
+      title: typeof item.title === 'string' ? item.title : item.id,
+      kind: typeof item.kind === 'string' ? item.kind : 'custom',
+      status: typeof item.status === 'string' ? item.status : 'pending',
+      updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : 0,
+      ...(typeof item.item === 'string' ? { item: item.item } : {}),
+      ...(typeof item.target === 'number' ? { target: item.target } : {}),
+      ...(isValidPoint(item.pos) ? { pos: { x: item.pos.x, y: item.pos.y, z: item.pos.z } } : {}),
+      ...(typeof item.radius === 'number' ? { radius: item.radius } : {}),
+      ...(typeof item.dimension === 'string' ? { dimension: item.dimension } : {}),
+      ...(typeof item.confirmed === 'number' ? { confirmed: item.confirmed } : {}),
+      ...(typeof item.stallReason === 'string' ? { stallReason: item.stallReason } : {}),
+    });
+  }
+  return out;
+}
+
+function normalizeLoadedWait(raw: unknown): ProjectWaitSpec | null {
+  if (!isRecord(raw) || typeof raw.id !== 'string' || typeof raw.kind !== 'string') return null;
+  return {
+    id: raw.id,
+    kind: raw.kind,
+    createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : 0,
+    triggeredAt: typeof raw.triggeredAt === 'number' ? raw.triggeredAt : null,
+    ...(typeof raw.item === 'string' ? { item: raw.item } : {}),
+    ...(typeof raw.minDelta === 'number' ? { minDelta: raw.minDelta } : {}),
+    ...(typeof raw.baselineCount === 'number' ? { baselineCount: raw.baselineCount } : {}),
+    ...(typeof raw.player === 'string' ? { player: raw.player } : {}),
+    ...(typeof raw.radius === 'number' ? { radius: raw.radius } : {}),
+    ...(typeof raw.textMatch === 'string' ? { textMatch: raw.textMatch } : {}),
+    ...(typeof raw.until === 'number' ? { until: raw.until } : {}),
+  };
+}
+
+function defaultProject(now = 0): ProjectRecord {
   return {
     rev: 0,
     intent: '',
@@ -97,15 +167,15 @@ function defaultProject(now = 0): { rev: number; intent: string; reason: string;
  * and strictly respects StopLatch and pending owner directives.
  */
 export class ProjectManager {
-  #memoryStore: any;
-  #events: any;
-  #getStopLatch: () => any;
+  #memoryStore: ProjectMemoryStorePort | null;
+  #events: ProjectEventLogPort | null;
+  #getStopLatch: () => StopLatchLike | null | undefined;
   #getWorldKey: () => string;
   #clock: () => number;
   #lastDecisionRev: Map<string, string | number> = new Map();     // worldKey -> last emitted decision_needed rev
   #lastWaitTriggerId: Map<string, string> = new Map();   // worldKey -> last emitted wait id
-  #turnStates: Map<string, any> = new Map();          // worldKey -> in-memory turn state
-  _localProjects: Map<string, any>;
+  #turnStates: Map<string, TurnStateRecord> = new Map();          // worldKey -> in-memory turn state
+  _localProjects: Map<string, ProjectRecord>;
 
   constructor({
     memoryStore = null,
@@ -114,9 +184,9 @@ export class ProjectManager {
     getWorldKey = () => 'local',
     clock = Date.now,
   }: {
-    memoryStore?: any;
-    events?: any;
-    getStopLatch?: () => any;
+    memoryStore?: ProjectMemoryStorePort | null;
+    events?: ProjectEventLogPort | null;
+    getStopLatch?: () => StopLatchLike | null | undefined;
     getWorldKey?: () => string;
     clock?: () => number;
   } = {}) {
@@ -134,16 +204,23 @@ export class ProjectManager {
       : (this.#getWorldKey?.() || 'local');
   }
 
-  _loadProject(worldKey?: string | null): any {
+  _loadProject(worldKey?: string | null): ProjectRecord {
     const key = this._worldKey(worldKey);
     if (this.#memoryStore) {
       const stored = this.#memoryStore.getProject(key);
-      if (stored) return stored;
+      if (stored) {
+        return {
+          ...defaultProject(0),
+          ...stored,
+          milestones: normalizeLoadedMilestones(stored.milestones),
+          wait: normalizeLoadedWait(stored.wait),
+        };
+      }
     }
     return this._localProjects.get(key) ?? defaultProject(0);
   }
 
-  _saveProject(worldKey: string | null | undefined, project: any): any {
+  _saveProject(worldKey: string | null | undefined, project: ProjectRecord): ProjectRecord {
     const key = this._worldKey(worldKey);
     this._localProjects.set(key, structuredClone(project));
     this.#memoryStore?.setProject(key, project);
@@ -159,31 +236,31 @@ export class ProjectManager {
     return Boolean(this.#getStopLatch?.()?.halted);
   }
 
-  setProject({ worldKey = null, intent = '', reason = '', milestones = undefined, clear = false }: { worldKey?: string | null; intent?: string; reason?: string; milestones?: any[]; clear?: boolean } = {}) {
+  setProject({ worldKey = null, intent = '', reason = '', milestones = undefined, clear = false }: { worldKey?: string | null; intent?: string; reason?: string; milestones?: unknown[]; clear?: boolean } = {}): ProjectRecord {
     const key = this._worldKey(worldKey);
     const now = this.#clock();
     const prev = this._loadProject(key);
     const nextRev = (Number.isSafeInteger(prev.rev) ? prev.rev : 0) + 1;
 
     if (clear) {
-      const cleared = { ...defaultProject(now), rev: nextRev };
+      const cleared: ProjectRecord = { ...defaultProject(now), rev: nextRev };
       return this._saveProject(key, cleared);
     }
 
-    let nextMilestones = prev.milestones ?? [];
+    let nextMilestones: ProjectMilestone[] = prev.milestones ?? [];
     if (milestones !== undefined) {
       if (!Array.isArray(milestones) || milestones.length > MAX_MILESTONES) {
         throw new ContractError(E.BAD_ARGUMENT, `milestones must be an array of at most ${MAX_MILESTONES} items.`);
       }
       nextMilestones = milestones.map((m, i) => normalizeMilestone(m, i, now));
-      const hasActive = nextMilestones.some((m: any) => m.status === 'active');
+      const hasActive = nextMilestones.some((m) => m.status === 'active');
       if (!hasActive) {
-        const firstPending = nextMilestones.find((m: any) => m.status === 'pending');
+        const firstPending = nextMilestones.find((m) => m.status === 'pending');
         if (firstPending) firstPending.status = 'active';
       }
     }
 
-    const next = {
+    const next: ProjectRecord = {
       rev: nextRev,
       intent: typeof intent === 'string' ? intent.trim().slice(0, 200) : (prev.intent ?? ''),
       reason: typeof reason === 'string' ? reason.trim().slice(0, 200) : (prev.reason ?? ''),
@@ -247,10 +324,10 @@ export class ProjectManager {
       }
     }
 
-    const effQueueLen = Number.isSafeInteger(queueLen) && queueLen! >= 0 ? queueLen : (prev?.queue_len ?? 0);
+    const effQueueLen = typeof queueLen === 'number' && Number.isSafeInteger(queueLen) && queueLen >= 0 ? queueLen : (prev?.queue_len ?? 0);
     const effQueuePaused = typeof queuePaused === 'boolean' ? queuePaused : Boolean(prev?.queue_paused);
     const effActiveJobId = activeJobId !== undefined ? activeJobId : (prev?.active_job_id ?? null);
-    const validPhase = ['idle', 'acting', 'needs_decision', 'waiting'].includes(phase as string)
+    const validPhase = typeof phase === 'string' && ['idle', 'acting', 'needs_decision', 'waiting'].includes(phase)
       ? phase
       : (effActiveJobId
           ? 'acting'
@@ -304,14 +381,15 @@ export class ProjectManager {
     };
   }
 
-  _syncMilestonesWithSnapshot(project: any, snapshot: any): boolean {
-    if (!snapshot || !Array.isArray(project.milestones) || !project.milestones.length) return false;
+  _syncMilestonesWithSnapshot(project: ProjectRecord, snapshot: unknown): boolean {
+    const snapRec = asRecord(snapshot);
+    if (!snapRec || !Array.isArray(project.milestones) || !project.milestones.length) return false;
     let changed = false;
     const now = this.#clock();
     for (const m of project.milestones) {
       if (m.status === 'done') continue;
-      if (m.kind === 'inventory' && m.item && Number.isSafeInteger(m.target)) {
-        const count = countInventoryItem(snapshot, m.item);
+      if (m.kind === 'inventory' && m.item && typeof m.target === 'number' && Number.isSafeInteger(m.target)) {
+        const count = countInventoryItem(snapRec, m.item);
         if (m.confirmed !== count) {
           m.confirmed = count;
           m.updatedAt = now;
@@ -323,23 +401,23 @@ export class ProjectManager {
           changed = true;
         }
       } else if (m.kind === 'explore' && m.pos) {
-        const sameDim = !m.dimension || !snapshot.dimension || snapshot.dimension === m.dimension;
+        const sameDim = !m.dimension || !snapRec.dimension || snapRec.dimension === m.dimension;
         const radius = m.radius ?? 8;
-        if (sameDim && horizontalDist(snapshot.pos, m.pos) <= radius) {
+        if (sameDim && horizontalDist(snapRec.pos, m.pos) <= radius) {
           m.status = 'done';
           m.updatedAt = now;
           changed = true;
         }
       }
     }
-    if (changed && !project.milestones.some((m: any) => m.status === 'active')) {
-      const nextPending = project.milestones.find((m: any) => m.status === 'pending');
+    if (changed && !project.milestones.some((m) => m.status === 'active')) {
+      const nextPending = project.milestones.find((m) => m.status === 'pending');
       if (nextPending) nextPending.status = 'active';
     }
     return changed;
   }
 
-  getStatus({ worldKey = null, snapshot = null }: { worldKey?: string | null; snapshot?: any } = {}) {
+  getStatus({ worldKey = null, snapshot = null }: { worldKey?: string | null; snapshot?: unknown } = {}) {
     const key = this._worldKey(worldKey);
     const project = this._loadProject(key);
     if (snapshot && this._syncMilestonesWithSnapshot(project, snapshot)) {
@@ -350,7 +428,7 @@ export class ProjectManager {
     const world = this.#memoryStore?.getWorldSync(key);
     const now = this.#clock();
     const activeStalls = world
-      ? Object.values(world.stalls ?? {}).filter((s: any) => s.stalled && s.deferredUntil > now)
+      ? Object.values(world.stalls ?? {}).filter((s) => Boolean(s.stalled) && typeof s.deferredUntil === 'number' && s.deferredUntil > now)
       : [];
     return {
       worldKey: key,
@@ -360,7 +438,7 @@ export class ProjectManager {
     };
   }
 
-  setWait({ worldKey = null, wait = null, clear = false, snapshot = null, now = this.#clock() }: { worldKey?: string | null; wait?: any; clear?: boolean; snapshot?: any; now?: number } = {}) {
+  setWait({ worldKey = null, wait = null, clear = false, snapshot = null, now = this.#clock() }: { worldKey?: string | null; wait?: unknown; clear?: boolean; snapshot?: unknown; now?: number } = {}): ProjectRecord {
     const key = this._worldKey(worldKey);
     const project = this._loadProject(key);
     project.rev = (project.rev ?? 0) + 1;
@@ -371,7 +449,7 @@ export class ProjectManager {
       return this._saveProject(key, project);
     }
 
-    if (!isPlainObject(wait) || !VALID_WAIT_KINDS.has(wait.kind)) {
+    if (!isRecord(wait) || typeof wait.kind !== 'string' || !VALID_WAIT_KINDS.has(wait.kind)) {
       throw new ContractError(E.BAD_ARGUMENT, `wait.kind must be one of: ${[...VALID_WAIT_KINDS].join(', ')}.`);
     }
 
@@ -391,21 +469,21 @@ export class ProjectManager {
         throw new ContractError(E.BAD_ARGUMENT, 'inventory_delta wait requires item.');
       }
       spec.item = wait.item.trim().replace(/^minecraft:/, '');
-      spec.minDelta = Number.isSafeInteger(wait.minDelta) && wait.minDelta >= 1 ? wait.minDelta : 1;
-      spec.baselineCount = Number.isSafeInteger(wait.baselineCount) && wait.baselineCount >= 0
+      spec.minDelta = typeof wait.minDelta === 'number' && Number.isSafeInteger(wait.minDelta) && wait.minDelta >= 1 ? wait.minDelta : 1;
+      spec.baselineCount = typeof wait.baselineCount === 'number' && Number.isSafeInteger(wait.baselineCount) && wait.baselineCount >= 0
         ? wait.baselineCount
         : countInventoryItem(snapshot, spec.item);
     } else if (wait.kind === 'player_near') {
       if (typeof wait.player === 'string' && wait.player.trim()) spec.player = wait.player.trim();
-      spec.radius = Number.isFinite(wait.radius) && wait.radius > 0 ? wait.radius : 12;
+      spec.radius = typeof wait.radius === 'number' && Number.isFinite(wait.radius) && wait.radius > 0 ? wait.radius : 12;
     } else if (wait.kind === 'player_chat') {
       if (typeof wait.player === 'string' && wait.player.trim()) spec.player = wait.player.trim();
       if (typeof wait.textMatch === 'string' && wait.textMatch.trim()) spec.textMatch = wait.textMatch.trim();
     } else if (wait.kind === 'timer') {
-      const durationMs = Number.isFinite(wait.durationMs) && wait.durationMs > 0
+      const durationMs = typeof wait.durationMs === 'number' && Number.isFinite(wait.durationMs) && wait.durationMs > 0
         ? wait.durationMs
-        : (Number.isFinite(wait.seconds) && wait.seconds > 0 ? wait.seconds * 1000 : null);
-      if (Number.isFinite(wait.until) && wait.until > 0) spec.until = wait.until;
+        : (typeof wait.seconds === 'number' && Number.isFinite(wait.seconds) && wait.seconds > 0 ? wait.seconds * 1000 : null);
+      if (typeof wait.until === 'number' && Number.isFinite(wait.until) && wait.until > 0) spec.until = wait.until;
       else if (durationMs !== null) spec.until = now + durationMs;
       else throw new ContractError(E.BAD_ARGUMENT, 'timer wait requires until, durationMs, or seconds.');
     }
@@ -414,11 +492,11 @@ export class ProjectManager {
     return this._saveProject(key, project);
   }
 
-  _buildRecommendedOptions(project: any, { stall = null, trigger = 'job_completed' }: { stall?: any; trigger?: string } = {}): string[] {
+  _buildRecommendedOptions(project: ProjectRecord, { stall = null, trigger = 'job_completed' }: { stall?: unknown; trigger?: string } = {}): string[] {
     const opts: string[] = [];
     if (stall) {
       opts.push('switch_to_alternate_milestone', 'adjust_location_or_equip', 'set_wait_for_conditions');
-    } else if (project.milestones.some((m: any) => m.status === 'active' || m.status === 'pending')) {
+    } else if (project.milestones.some((m) => m.status === 'active' || m.status === 'pending')) {
       opts.push('continue_next_milestone', 'revise_milestones', 'set_wait');
     } else {
       opts.push('set_next_project_goal', 'retreat_home_or_resupply', 'set_wait');
@@ -427,7 +505,7 @@ export class ProjectManager {
     return [...new Set(opts)].slice(0, 4);
   }
 
-  emitDecisionNeeded({ worldKey = null, trigger = 'job_completed', confirmedProgress = null, stall = null, advisories = null, hasPendingOwnerDirective = false, queueLen = 0, queuePaused = false, forceEdge = false }: { worldKey?: string | null; trigger?: string; confirmedProgress?: any; stall?: any; advisories?: any; hasPendingOwnerDirective?: boolean; queueLen?: number; queuePaused?: boolean; forceEdge?: boolean } = {}) {
+  emitDecisionNeeded({ worldKey = null, trigger = 'job_completed', confirmedProgress = null, stall = null, advisories = null, hasPendingOwnerDirective = false, queueLen = 0, queuePaused = false, forceEdge = false }: { worldKey?: string | null; trigger?: string; confirmedProgress?: unknown; stall?: unknown; advisories?: unknown; hasPendingOwnerDirective?: boolean; queueLen?: number; queuePaused?: boolean; forceEdge?: boolean } = {}) {
     if (this._isHalted() || hasPendingOwnerDirective || !this.#events) return null;
     const key = this._worldKey(worldKey);
     const project = this._loadProject(key);
@@ -444,6 +522,7 @@ export class ProjectManager {
       queuePaused,
       activeJobId: null,
     });
+    const stallRec = asRecord(stall);
     return this.#events.append('decision_needed', {
       worldKey: key,
       rev,
@@ -454,7 +533,7 @@ export class ProjectManager {
       queue_len: queueLen,
       queue_paused: Boolean(queuePaused),
       ...(confirmedProgress ? { confirmed_progress: confirmedProgress } : {}),
-      ...(stall ? { stall_fingerprint: stall.fingerprint ?? null, stall } : {}),
+      ...(stall ? { stall_fingerprint: stallRec?.fingerprint ?? null, stall } : {}),
       ...(Array.isArray(advisories) && advisories.length ? { advisories } : {}),
       recommended_options: this._buildRecommendedOptions(project, { stall, trigger }),
     });
@@ -474,13 +553,13 @@ export class ProjectManager {
     trigger: explicitTrigger = null,
   }: {
     worldKey?: string | null;
-    job?: any;
-    result?: any;
-    plan?: any;
-    snapshot?: any;
+    job?: unknown;
+    result?: unknown;
+    plan?: unknown;
+    snapshot?: unknown;
     hasPendingOwnerDirective?: boolean;
-    stall?: any;
-    advisories?: any;
+    stall?: unknown;
+    advisories?: unknown;
     emitEvent?: boolean;
     queueLen?: number;
     queuePaused?: boolean;
@@ -489,17 +568,22 @@ export class ProjectManager {
     const key = this._worldKey(worldKey);
     const project = this._loadProject(key);
     const now = this.#clock();
-    const beforeDone = project.milestones.filter((m: any) => m.status === 'done').length;
+    const beforeDone = project.milestones.filter((m) => m.status === 'done').length;
     const milestonesChanged = this._syncMilestonesWithSnapshot(project, snapshot);
-    const milestoneReached = project.milestones.filter((m: any) => m.status === 'done').length > beforeDone;
+    const milestoneReached = project.milestones.filter((m) => m.status === 'done').length > beforeDone;
+    const stallRec = asRecord(stall);
+    const resultRec = asRecord(result);
+    const returnedRec = asRecord(resultRec?.returned);
+    const progressRec = asRecord(resultRec?.progress);
+    const planRec = asRecord(plan);
 
     if (stall) {
-      const activeMs = project.milestones.find((m: any) => m.status === 'active' || m.status === 'pending');
+      const activeMs = project.milestones.find((m) => m.status === 'active' || m.status === 'pending');
       if (activeMs) {
         activeMs.status = 'deferred';
-        activeMs.stallReason = stall.reason ?? 'stall_deferred';
+        activeMs.stallReason = typeof stallRec?.reason === 'string' ? stallRec.reason : 'stall_deferred';
         activeMs.updatedAt = now;
-        const nextPending = project.milestones.find((m: any) => m.status === 'pending');
+        const nextPending = project.milestones.find((m) => m.status === 'pending');
         if (nextPending) nextPending.status = 'active';
       }
     }
@@ -509,9 +593,9 @@ export class ProjectManager {
       queuePaused ||
       stall ||
       milestoneReached ||
-      result?.returned?.status === 'escalate' ||
-      plan?.state === 'needs_attention' ||
-      plan?.state === 'owner_hold'
+      returnedRec?.status === 'escalate' ||
+      planRec?.state === 'needs_attention' ||
+      planRec?.state === 'owner_hold'
     );
     const trigger = explicitTrigger ?? (
       queuePaused ? 'queue_paused'
@@ -542,10 +626,10 @@ export class ProjectManager {
     if (!emitEvent && !milestoneReached && !queuePaused && !stall) return null;
     if (!active && !queuePaused && !emitEvent) return null;
     if (this._isHalted() || hasPendingOwnerDirective) return null;
-    if (result?.state === 'stopped' && !stall && !queuePaused) return null;
+    if (resultRec?.state === 'stopped' && !stall && !queuePaused) return null;
     if (project.wait && !stall && !queuePaused && !milestoneReached) return null;
 
-    const confirmedProgress = result?.returned?.confirmedByItem ?? result?.returned?.confirmed ?? result?.progress?.confirmed ?? null;
+    const confirmedProgress = returnedRec?.confirmedByItem ?? returnedRec?.confirmed ?? progressRec?.confirmed ?? null;
     return this.emitDecisionNeeded({
       worldKey: key,
       trigger,
@@ -559,7 +643,7 @@ export class ProjectManager {
     });
   }
 
-  evaluateWait({ worldKey = null, snapshot = null, chatEvent = null, now = this.#clock(), hasPendingOwnerDirective = false }: { worldKey?: string | null; snapshot?: any; chatEvent?: any; now?: number; hasPendingOwnerDirective?: boolean } = {}) {
+  evaluateWait({ worldKey = null, snapshot = null, chatEvent = null, now = this.#clock(), hasPendingOwnerDirective = false }: { worldKey?: string | null; snapshot?: unknown; chatEvent?: unknown; now?: number; hasPendingOwnerDirective?: boolean } = {}) {
     if (this._isHalted() || hasPendingOwnerDirective || !this.#events) return null;
     const key = this._worldKey(worldKey);
     const project = this._loadProject(key);
@@ -567,41 +651,51 @@ export class ProjectManager {
     if (!wait || wait.triggeredAt) return null;
     if (this.#lastWaitTriggerId.get(key) === wait.id) return null;
 
+    const snapRec = asRecord(snapshot);
+    const chatRec = asRecord(chatEvent);
     let matched = false;
-    let detail = null;
+    let detail: UnknownRecord | null = null;
 
-    if (wait.kind === 'dawn' && snapshot) {
-      const isDay = snapshot.time?.isDay === true ||
-        (Number.isFinite(snapshot.time?.timeOfDay) && snapshot.time.timeOfDay >= 0 && snapshot.time.timeOfDay < 12000) ||
-        snapshot.env?.dayPhase === 'day';
+    if (wait.kind === 'dawn' && snapRec) {
+      const timeRec = asRecord(snapRec.time);
+      const envRec = asRecord(snapRec.env);
+      const timeOfDay = typeof timeRec?.timeOfDay === 'number' && Number.isFinite(timeRec.timeOfDay) ? timeRec.timeOfDay : null;
+      const isDay = timeRec?.isDay === true ||
+        (timeOfDay !== null && timeOfDay >= 0 && timeOfDay < 12000) ||
+        envRec?.dayPhase === 'day';
       if (isDay) {
         matched = true;
-        detail = { timeOfDay: snapshot.time?.timeOfDay ?? null, dayPhase: snapshot.env?.dayPhase ?? 'day' };
+        detail = { timeOfDay, dayPhase: envRec?.dayPhase ?? 'day' };
       }
-    } else if (wait.kind === 'inventory_delta' && snapshot) {
-      const cur = countInventoryItem(snapshot, wait.item);
+    } else if (wait.kind === 'inventory_delta' && snapRec && wait.item) {
+      const cur = countInventoryItem(snapRec, wait.item);
       const delta = cur - (wait.baselineCount ?? 0);
       if (delta >= (wait.minDelta ?? 1)) {
         matched = true;
         detail = { item: wait.item, baseline: wait.baselineCount ?? 0, current: cur, delta };
       }
-    } else if (wait.kind === 'player_near' && snapshot && Array.isArray(snapshot.nearby)) {
+    } else if (wait.kind === 'player_near' && snapRec && Array.isArray(snapRec.nearby)) {
       const targetPlayer = wait.player ? wait.player.toLowerCase() : null;
       const radius = wait.radius ?? 12;
-      const hit = snapshot.nearby.find((e: any) => {
-        if (!e || (e.type !== 'player' && e.category !== 'player')) return false;
+      let hit: UnknownRecord | null = null;
+      for (const raw of snapRec.nearby) {
+        const e = asRecord(raw);
+        if (!e || (e.type !== 'player' && e.category !== 'player')) continue;
         const name = String(e.username ?? e.name ?? '');
-        if (targetPlayer && name.toLowerCase() !== targetPlayer) return false;
-        const dist = Number.isFinite(e.distance) ? e.distance : horizontalDist(snapshot.pos, e.pos);
-        return Number.isFinite(dist) && dist <= radius;
-      });
+        if (targetPlayer && name.toLowerCase() !== targetPlayer) continue;
+        const dist = typeof e.distance === 'number' && Number.isFinite(e.distance) ? e.distance : horizontalDist(snapRec.pos, e.pos);
+        if (Number.isFinite(dist) && dist <= radius) {
+          hit = e;
+          break;
+        }
+      }
       if (hit) {
         matched = true;
         detail = { player: hit.username ?? hit.name ?? null, distance: hit.distance ?? null };
       }
-    } else if (wait.kind === 'player_chat' && chatEvent) {
-      const sender = String(chatEvent.name ?? '');
-      const text = String(chatEvent.text ?? '');
+    } else if (wait.kind === 'player_chat' && chatRec) {
+      const sender = String(chatRec.name ?? '');
+      const text = String(chatRec.text ?? '');
       const playerOk = !wait.player || sender.toLowerCase() === wait.player.toLowerCase();
       const textOk = !wait.textMatch || text.toLowerCase().includes(wait.textMatch.toLowerCase());
       if (playerOk && textOk) {
@@ -609,7 +703,7 @@ export class ProjectManager {
         detail = { player: sender, text };
       }
     } else if (wait.kind === 'timer') {
-      if (now >= wait.until) {
+      if (typeof wait.until === 'number' && now >= wait.until) {
         matched = true;
         detail = { until: wait.until, now };
       }

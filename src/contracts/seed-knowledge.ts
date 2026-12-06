@@ -434,9 +434,59 @@ export const SURVIVAL_KNOWLEDGE_CARDS = Object.freeze([
   }),
 ]);
 
-const CARD_BY_ID: Map<string, any> = new Map(SURVIVAL_KNOWLEDGE_CARDS.map((card) => [card.id, card]));
+export interface KnowledgeCardTrigger {
+  readonly events?: readonly string[];
+  readonly dimensions?: readonly string[];
+  readonly yMin?: number;
+  readonly yMax?: number;
+  readonly playbooks?: readonly string[];
+  readonly failureReasons?: readonly string[];
+  readonly hazards?: readonly string[];
+  readonly mobs?: readonly string[];
+  readonly items?: readonly string[];
+  readonly hpMax?: number;
+  readonly foodMax?: number;
+  readonly missingArmorPrefix?: string;
+  readonly oreYDeviated?: boolean;
+  readonly noTorchesWithLogs?: boolean;
+}
 
-export function getSurvivalKnowledgeCard(id: string) {
+export interface SurvivalKnowledgeCard {
+  readonly id: string;
+  readonly category: string;
+  readonly title: string;
+  readonly tags: readonly string[];
+  readonly keywords: readonly string[];
+  readonly summary: string;
+  readonly tips: readonly string[];
+  readonly micro: string;
+  readonly priority: number;
+  readonly cooldownMs: number;
+  readonly triggers: KnowledgeCardTrigger;
+}
+
+export interface KnowledgeTriggerContext {
+  eventType?: unknown;
+  dimension?: unknown;
+  y?: unknown;
+  hp?: unknown;
+  food?: unknown;
+  playbook?: unknown;
+  failureReason?: unknown;
+  hazards?: unknown;
+  mobs?: unknown;
+  items?: unknown;
+  armorNames?: unknown;
+  hasGoldArmor?: unknown;
+  noTorchesWithLogs?: unknown;
+  [key: string]: unknown;
+}
+
+const CARD_BY_ID: Map<string, SurvivalKnowledgeCard> = new Map(
+  SURVIVAL_KNOWLEDGE_CARDS.map((card) => [card.id, card])
+);
+
+export function getSurvivalKnowledgeCard(id: string): SurvivalKnowledgeCard | null {
   if (typeof id !== 'string') return null;
   return CARD_BY_ID.get(id.trim()) ?? null;
 }
@@ -462,7 +512,7 @@ function tokenizeQuery(raw: unknown): string[] {
   return [...tokens];
 }
 
-function normalizeDim(dim: any) {
+function normalizeDim(dim: unknown): string | null {
   if (typeof dim !== 'string' || !dim.trim()) return null;
   return dim.trim().toLowerCase().replace(/^minecraft:/, '');
 }
@@ -480,15 +530,18 @@ function normalizeTokenList(list: unknown): Set<string> {
 /**
  * Pure synchronous declarative trigger matcher for the 20 built-in 1.20.1 cards.
  */
-export function matchKnowledgeTriggers(ctx: Record<string, any> = {}, { forgottenIds = null }: { forgottenIds?: Set<string> | string[] | null } = {}) {
+export function matchKnowledgeTriggers(
+  ctx: KnowledgeTriggerContext = {},
+  { forgottenIds = null }: { forgottenIds?: Set<string> | readonly string[] | null } = {}
+) {
   const forgotten = forgottenIds instanceof Set
     ? forgottenIds
     : new Set(Array.isArray(forgottenIds) ? forgottenIds : []);
   const eventType = typeof ctx.eventType === 'string' ? ctx.eventType.trim() : '';
   const dim = normalizeDim(ctx.dimension);
-  const y = Number.isFinite(ctx.y) ? Math.floor(ctx.y) : null;
-  const hp = Number.isFinite(ctx.hp) ? ctx.hp : null;
-  const food = Number.isFinite(ctx.food) ? ctx.food : null;
+  const y = typeof ctx.y === 'number' && Number.isFinite(ctx.y) ? Math.floor(ctx.y) : null;
+  const hp = typeof ctx.hp === 'number' && Number.isFinite(ctx.hp) ? ctx.hp : null;
+  const food = typeof ctx.food === 'number' && Number.isFinite(ctx.food) ? ctx.food : null;
   const playbook = typeof ctx.playbook === 'string' ? ctx.playbook.trim().toLowerCase() : null;
   const failureReason = typeof ctx.failureReason === 'string' ? ctx.failureReason.trim().toLowerCase() : null;
   const hazards = normalizeTokenList(ctx.hazards);
@@ -501,25 +554,26 @@ export function matchKnowledgeTriggers(ctx: Record<string, any> = {}, { forgotte
   const noTorchesWithLogs = ctx.noTorchesWithLogs === true;
 
   const matches = [];
-  for (const card of SURVIVAL_KNOWLEDGE_CARDS) {
+  for (const card of SURVIVAL_KNOWLEDGE_CARDS as readonly SurvivalKnowledgeCard[]) {
     if (forgotten.has(card.id)) continue;
-    const tr: Record<string, any> | undefined = card.triggers;
+    const tr: KnowledgeCardTrigger | undefined = card.triggers;
     if (!tr) continue;
 
     if (tr.events?.length && (!eventType || !tr.events.includes(eventType))) continue;
     if (tr.dimensions?.length && (!dim || !tr.dimensions.includes(dim))) continue;
-    if (Number.isFinite(tr.yMin) && (y === null || y < tr.yMin)) continue;
-    if (Number.isFinite(tr.yMax) && (y === null || y > tr.yMax)) continue;
+    if (typeof tr.yMin === 'number' && Number.isFinite(tr.yMin) && (y === null || y < tr.yMin)) continue;
+    if (typeof tr.yMax === 'number' && Number.isFinite(tr.yMax) && (y === null || y > tr.yMax)) continue;
     if (tr.playbooks?.length && (!playbook || !tr.playbooks.includes(playbook))) continue;
 
     let score = (card.priority ?? 1) * 10;
     let specificHits = 0;
-    let microOverride = null;
+    let microOverride: string | null = null;
 
     if (tr.missingArmorPrefix) {
-      const missing = tr.missingArmorPrefix === 'golden_'
+      const prefix = tr.missingArmorPrefix;
+      const missing = prefix === 'golden_'
         ? !hasGoldArmor
-        : ![...armorNames].some((n) => n.startsWith(tr.missingArmorPrefix));
+        : ![...armorNames].some((n) => n.startsWith(prefix));
       if (!missing) continue;
       score += 12;
       specificHits++;
@@ -541,23 +595,25 @@ export function matchKnowledgeTriggers(ctx: Record<string, any> = {}, { forgotte
       specificHits++;
     }
 
+    const hasHpMax = typeof tr.hpMax === 'number' && Number.isFinite(tr.hpMax);
+    const hasFoodMax = typeof tr.foodMax === 'number' && Number.isFinite(tr.foodMax);
     const hasConditionGroup = Boolean(
       tr.hazards?.length ||
       tr.mobs?.length ||
       tr.failureReasons?.length ||
       tr.items?.length ||
-      Number.isFinite(tr.hpMax) ||
-      Number.isFinite(tr.foodMax)
+      hasHpMax ||
+      hasFoodMax
     );
 
     if (hasConditionGroup) {
       let groupMatched = false;
-      if (tr.hazards?.length && tr.hazards.some((h: any) => hazards.has(h))) {
+      if (tr.hazards?.length && tr.hazards.some((h) => hazards.has(h))) {
         groupMatched = true;
         score += 14;
         specificHits++;
       }
-      if (tr.mobs?.length && tr.mobs.some((m: any) => mobs.has(m))) {
+      if (tr.mobs?.length && tr.mobs.some((m) => mobs.has(m))) {
         groupMatched = true;
         score += 14;
         specificHits++;
@@ -567,22 +623,22 @@ export function matchKnowledgeTriggers(ctx: Record<string, any> = {}, { forgotte
         score += 10;
         specificHits++;
       }
-      if (tr.items?.length && tr.items.some((it: any) => items.has(it))) {
+      if (tr.items?.length && tr.items.some((it) => items.has(it))) {
         groupMatched = true;
         score += 8;
         specificHits++;
       }
-      if (Number.isFinite(tr.hpMax) && Number.isFinite(tr.foodMax)) {
-        if (hp !== null && food !== null && hp <= tr.hpMax && food <= tr.foodMax) {
+      if (hasHpMax && hasFoodMax) {
+        if (hp !== null && food !== null && hp <= tr.hpMax! && food <= tr.foodMax!) {
           groupMatched = true;
           score += 10;
           specificHits++;
         }
-      } else if (Number.isFinite(tr.hpMax) && hp !== null && hp <= tr.hpMax) {
+      } else if (hasHpMax && hp !== null && hp <= tr.hpMax!) {
         groupMatched = true;
         score += 8;
         specificHits++;
-      } else if (Number.isFinite(tr.foodMax) && food !== null && food <= tr.foodMax) {
+      } else if (hasFoodMax && food !== null && food <= tr.foodMax!) {
         groupMatched = true;
         score += 8;
         specificHits++;
@@ -604,11 +660,11 @@ export function matchKnowledgeTriggers(ctx: Record<string, any> = {}, { forgotte
   return matches;
 }
 
-export function searchSurvivalKnowledge({ query = '', category = null, tags = null, limit = 5 }: { query?: any; category?: string | null; tags?: any[] | null; limit?: number } = {}) {
+export function searchSurvivalKnowledge({ query = '', category = null, tags = null, limit = 5 }: { query?: unknown; category?: string | null; tags?: readonly unknown[] | null; limit?: number } = {}) {
   const maxResults = Math.max(1, Math.min(20, Number.isSafeInteger(limit) ? limit : 5));
   const cleanCategory = typeof category === 'string' && category.trim() ? category.trim().toLowerCase() : null;
   const tagSet = Array.isArray(tags)
-    ? new Set<string>(tags.map((t: any) => String(t ?? '').trim().toLowerCase()).filter(Boolean))
+    ? new Set<string>(tags.map((t) => String(t ?? '').trim().toLowerCase()).filter(Boolean))
     : null;
   const cleanQuery = String(query ?? '').trim().toLowerCase();
   const tokens = tokenizeQuery(cleanQuery);
