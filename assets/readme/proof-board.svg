@@ -2,7 +2,7 @@
      width="1200" height="352" viewBox="0 0 1200 352"
      role="img" aria-labelledby="proof-title proof-desc">
   <title id="proof-title">GeminiOVO Verified Live Run History and v0.7.1 Offline Benchmark Proof</title>
-  <desc id="proof-desc">Side-by-side summary of Minecraft 1.20.1 LAN live runs including the 1h46m 12670 run (64 raw iron, 66 raw gold, 64 diamonds) and v0.7.1 automated gate (170 modules, 731 edges, 223 unit tests, 118 integration tests) and microbench throughput gains (buried cave expansion &gt;2x, warm replan P50 4.8ms).</desc>
+  <desc id="proof-desc">Side-by-side summary of Minecraft 1.20.1 LAN live runs including the 1h46m 12670 run (64 raw iron, 66 raw gold, 64 diamonds) and v0.7.1 automated gate (191 modules, 926 edges, 0 explicit any, 267 unit tests, 118 integration tests) and microbench throughput gains (buried cave expansion &gt;2x, warm replan P50 4.8ms).</desc>
 
   <rect width="1200" height="352" rx="20" fill="#0E1318"/>
   <rect x="1" y="1" width="1198" height="350" rx="19" fill="none" stroke="#24303E" stroke-width="2"/>
@@ -44,12 +44,12 @@
 
     <rect x="24" y="22" width="10" height="26" rx="3" fill="#38D39F"/>
     <text x="46" y="42" fill="#F0F4F8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="24" font-weight="700">v0.7.1 本机门禁与微基准实测</text>
-    <text x="46" y="70" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18">严格 TS 170 模块 / 731 边零环 · 同机实测</text>
+    <text x="46" y="70" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18">191 模块 / 926 边零环 · 0 any · 同机实测</text>
 
     <!-- Gate numbers -->
     <g transform="translate(24 94)">
       <rect x="0" y="0" width="156" height="62" rx="10" fill="#132922" stroke="#2B725A" stroke-width="1.5"/>
-      <text x="16" y="28" fill="#38D39F" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="800">223</text>
+      <text x="16" y="28" fill="#38D39F" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="800">267</text>
       <text x="16" y="50" fill="#A7F3D0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18">L1 单测全绿</text>
 
       <rect x="172" y="0" width="156" height="62" rx="10" fill="#132922" stroke="#2B725A" stroke-width="1.5"/>
