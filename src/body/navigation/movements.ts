@@ -380,6 +380,7 @@ export class NavigationMovements implements NavigationMovementsHost {
     let view = this.overlays.get(label.changes);
     if (!view) {
       view = Object.create(this);
+      view.denials = new Map(this.denials);
       const base = this.terrain, changes = label.changes;
       const overlay = Object.create(base);
       const baseHasAtXYZ = typeof base.atXYZ === 'function';

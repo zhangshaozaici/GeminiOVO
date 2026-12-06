@@ -55,6 +55,8 @@ function isEnderChestType(t: any) {
   return typeof t === 'string' && t.replace(/^minecraft:/, '').toLowerCase() === 'ender_chest';
 }
 
+const MAX_ENDER_EPOCHS = 4;
+
 export class ContainerMemory {
   #maxEntries;
   #entries = new Map();     // entryKey -> record (LRU insertion order)
@@ -101,6 +103,12 @@ export class ContainerMemory {
     const clonedSlots = cloneSlots(slots);
     const isEnder = isEnderChestType(containerType);
     if (isEnder) {
+      if (this.#enderContents.has(ep)) this.#enderContents.delete(ep);
+      while (this.#enderContents.size >= MAX_ENDER_EPOCHS) {
+        const oldestEpoch = this.#enderContents.keys().next().value;
+        if (oldestEpoch === undefined) break;
+        this.#enderContents.delete(oldestEpoch);
+      }
       this.#enderContents.set(ep, { slots: clonedSlots, updatedAt, title });
       for (const existing of this.#entries.values()) {
         if (existing.epoch === ep && isEnderChestType(existing.containerType)) {

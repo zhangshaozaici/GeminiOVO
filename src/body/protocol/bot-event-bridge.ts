@@ -1,10 +1,11 @@
 import mineflayer from 'mineflayer';
-import { ERROR_CODES as E, isHighValueDrop } from '../../contracts/index.js';
+import { ENTITY_METADATA_1201, ERROR_CODES as E, isHighValueDrop } from '../../contracts/index.js';
 import { createSequenceCounter } from './input-763.js';
 import { installDig763 } from './dig-763.js';
 import { TacticalContext } from '../world/tactical-context.js';
 import { ANCHOR_KINDS } from '../autonomy-stack.js';
 import { readDimensionTypes } from '../reflex/mineflayer-fall-water.js';
+import { resetCombatEpisodeEvidence } from '../combat/evidence.js';
 import { ProjectileShotTracker, RANGED_DAMAGE_TYPES } from '../combat/projectile-763.js';
 import { isHostileEntity, isPlayerEntity } from '../../policy/entity-policy.js';
 import { DamageWindowTracker, getRegistryTables, sectionCoord } from '../world-query/index.js';
@@ -31,6 +32,47 @@ import {
   toWorldAge,
   xyz,
 } from '../world/driver-helpers.js';
+
+const MAX_ITEM_COOLDOWNS = 128;
+const MAX_ENTITY_LAST_DAMAGE = 256;
+const ENTITY_DAMAGE_STALE_MS = 60_000;
+const MAX_SESSION_WARNINGS = 64;
+
+function setBoundedCooldown(map: Map<string, number>, itemName: string, until: number, now: number): void {
+  for (const [k, exp] of map) {
+    if (exp <= now) map.delete(k);
+  }
+  if (map.has(itemName)) map.delete(itemName);
+  while (map.size >= MAX_ITEM_COOLDOWNS) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(itemName, until);
+}
+
+function setBoundedEntityDamageAt(map: Map<number, number>, entityId: number, now: number): void {
+  for (const [id, at] of map) {
+    if (now - at > ENTITY_DAMAGE_STALE_MS) map.delete(id);
+  }
+  if (map.has(entityId)) map.delete(entityId);
+  while (map.size >= MAX_ENTITY_LAST_DAMAGE) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(entityId, now);
+}
+
+function setBoundedWarning(map: Map<string, number>, warnKey: string, value: number): void {
+  if (map.has(warnKey)) map.delete(warnKey);
+  while (map.size >= MAX_SESSION_WARNINGS) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(warnKey, value);
+}
 
 const GENERIC_WINDOW_MATCHERS: Record<string, (blockName: string) => boolean> = {
   generic_9x3: (n) => n === 'chest' || n === 'trapped_chest' || n === 'barrel' || n === 'ender_chest',
@@ -93,6 +135,7 @@ export const botEventBridgeMethods = {
       ensureMap('relatedEntityIds');
     }
     ensureGeo('projectedPlaces');
+    ensureMap('warnings');
     ensureMap('collectedBySelf');
     ensureMap('collectedByOther');
     ensureMap('entitySpawnKeys');
@@ -125,6 +168,7 @@ export const botEventBridgeMethods = {
     s.lastReflexSectionRev=null;
     s.loadedChunkRadiusCache=null;
     s._defenseCache=null;
+    if (s._combatEpisodeStore) resetCombatEpisodeEvidence(s._combatEpisodeStore);
     s._combatEpisodeStore=null;
     s.lastLosScanAt=-Infinity;
     s.lastPlayerLosScanAt=-Infinity;
@@ -211,7 +255,18 @@ export const botEventBridgeMethods = {
       else emitter.on(type,handler);
       s.removers.push(()=>emitter.off?.(type,handler));
     };
-    installDismountFix(bot);
+    const disposeDismount=installDismountFix(bot);
+    if (typeof disposeDismount==='function') s.removers.push(disposeDismount);
+    s.removers.push(()=>{
+      if (s._combatEpisodeStore) {
+        resetCombatEpisodeEvidence(s._combatEpisodeStore);
+        s._combatEpisodeStore=null;
+      }
+    });
+    const recordCatchWarning=(warnKey: string)=>{
+      if (!s.warnings) s.warnings=new Map();
+      setBoundedWarning(s.warnings,warnKey,(s.warnings.get(warnKey) ?? 0)+1);
+    };
     this._wrapBotGenericPlace(bot);
     if (!bot.dig763 && typeof bot.dig!=='function') {
       installDig763(bot,{
@@ -391,7 +446,7 @@ export const botEventBridgeMethods = {
     on(bot._client,'damage_event',(p: any)=>{
       const own=bot.entity?.id, cause=sourceId(p.sourceCauseId), direct=sourceId(p.sourceDirectId), type=s.damageKinds.get(p.sourceTypeId);
       const now=Date.now();
-      s.entityLastDamageAt.set(p.entityId,now);
+      if (p.entityId!=null) setBoundedEntityDamageAt(s.entityLastDamageAt,p.entityId,now);
       s.lastDamageEventAt=now;
       if(own!=null && p.entityId===own) {
         s.lastDamageSourceId=cause;
@@ -399,7 +454,7 @@ export const botEventBridgeMethods = {
         s.lastDamageType=type??null;
         s.lastDamageTypeAt=type ? now : null;
         if(cause!=null && cause!==own) {
-          s.entityLastDamageAt.set(cause,now);
+          setBoundedEntityDamageAt(s.entityLastDamageAt,cause,now);
           const attacker=bot.entities[cause];
           if(attacker){s.attackers.set(cause,{entity:attacker,at:now});this.markRelated(attacker);}
         }
@@ -430,9 +485,9 @@ export const botEventBridgeMethods = {
     on(bot._client,'entity_status',(p: any)=>{
       if(p.entityStatus===3)s.combat?.closed.add(p.entityId);
       if(p.entityStatus===30 && p.entityId===bot.entity?.id) {
-        const until=Date.now()+5000;
+        const now=Date.now(), until=now+5000;
         s.shieldDisabledUntil=Math.max(s.shieldDisabledUntil ?? 0,until);
-        s.itemCooldowns.set('shield',Math.max(s.itemCooldowns.get('shield') ?? 0,until));
+        setBoundedCooldown(s.itemCooldowns,'shield',Math.max(s.itemCooldowns.get('shield') ?? 0,until),now);
         sendReflex();
       }
       s.combat?.tracker.onEntityStatus({epoch:this.epoch,entityId:p.entityId,
@@ -444,8 +499,8 @@ export const botEventBridgeMethods = {
       if(!itemName)return;
       const ticks=Number(p?.cooldownTicks ?? p?.ticks ?? 0);
       if(ticks>0) {
-        const until=Date.now()+ticks*50;
-        s.itemCooldowns.set(itemName,until);
+        const now=Date.now(), until=now+ticks*50;
+        setBoundedCooldown(s.itemCooldowns,itemName,until,now);
         if(itemName==='shield') {
           s.shieldDisabledUntil=Math.max(s.shieldDisabledUntil ?? 0,until);
           sendReflex();
@@ -493,13 +548,13 @@ export const botEventBridgeMethods = {
       if(entity?.name==='item') queueMicrotask(()=>{ if(this.session===s && !s.ended) syncDropEntity(entity); });
       const mKeys=(entityName && (bot.registry?.entitiesByName?.[entityName]?.metadataKeys ?? this.data.entitiesByName[entityName]?.metadataKeys)) ?? null;
       if (isOwn) {
-        const absIdx=mKeys ? mKeys.indexOf('player_absorption') : 15;
+        const absIdx=mKeys ? mKeys.indexOf('player_absorption') : ENTITY_METADATA_1201.player.player_absorption;
         if (absIdx>=0) {
           const abs=p.metadata.find((m: any)=>m.key===absIdx);
           if (abs!=null && Number.isFinite(abs.value)) s.absorption=Math.max(0,abs.value);
         }
       }
-      const airIdx=mKeys ? mKeys.indexOf('air_supply') : 1;
+      const airIdx=mKeys ? mKeys.indexOf('air_supply') : ENTITY_METADATA_1201.entity.air_supply;
       if (airIdx<0) return;
       const air=p.metadata.find((m: any)=>m.key===airIdx);
       if (air==null || !Number.isFinite(air.value)) return;
@@ -601,6 +656,7 @@ export const botEventBridgeMethods = {
       resetAir(s);
       s.fallWater.interrupt('death');s.ultrawarm=null;s.dimensionMeta=null;
       s.tactical=new TacticalContext();s.tacticalInputs=null;
+      if (s._combatEpisodeStore) resetCombatEpisodeEvidence(s._combatEpisodeStore);
       s._combatEpisodeStore=null;
       this.autonomy.clearAnchor(ANCHOR_KINDS.WORK);this.autonomy.clearReturnIntent();
       this.autonomy.setEpoch?.(this.epoch,'death');
@@ -621,7 +677,9 @@ export const botEventBridgeMethods = {
       }
       this.ledger.reset();
       if (oldWin) {
-        try { bot.emit?.('windowClose',oldWin); } catch {}
+        try { bot.emit?.('windowClose',oldWin); } catch {
+          recordCatchWarning('respawn_window_close_err');
+        }
       }
       this.autonomy.setEpoch?.(this.epoch,type,{ respawnPos:bot.entity?.position ? xyz(bot.entity.position) : null });
       event('lifecycle',{ type,dimension,...(s.levelId && { levelId:s.levelId }),
@@ -668,9 +726,9 @@ export const botEventBridgeMethods = {
     on(bot,'health',()=>{
       const now=Date.now();
       this._recordDamageSample(s,bot,now);
-      for (const [type,value,threshold] of [['low_food',bot.food,14],['low_health',bot.health,12]]) {
+      for (const [type,value,threshold] of [['low_food',bot.food,14],['low_health',bot.health,12]] as const) {
         if (value<=threshold && now-(s.warnings.get(type) ?? -Infinity)>=10000) {
-          s.warnings.set(type,now); event('environment',{ type,text:`${type}: ${value}` });
+          setBoundedWarning(s.warnings,type,now); event('environment',{ type,text:`${type}: ${value}` });
         }
       }
       sendReflex();
@@ -727,9 +785,13 @@ export const botEventBridgeMethods = {
       try {
         const si=this.worldQuery?.sectionIndex as { getStateId?: (pos: any) => any } | undefined;
         if (si && typeof si.getStateId==='function') prevStateId=si.getStateId(pos);
-      } catch {}
+      } catch {
+        recordCatchWarning('container_invalidation_section_read_err');
+      }
       if (prevStateId==null) {
-        try { prevStateId=bot.blockAt?.(vec(pos))?.stateId ?? null; } catch {}
+        try { prevStateId=bot.blockAt?.(vec(pos))?.stateId ?? null; } catch {
+          recordCatchWarning('container_invalidation_block_read_err');
+        }
       }
       const prevDef=prevStateId!=null ? bot.registry?.blocksByStateId?.[prevStateId] : null;
       const prevName=prevDef?.name ? normalize(prevDef.name) : null;

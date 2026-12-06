@@ -15,6 +15,10 @@ function extractSocketErrorCode(err: any) {
   return null;
 }
 
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
+const DEFAULT_SERVER_HEARTBEAT_MS = 30_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
+
 export class DaemonClient {
   base: string;
   secret: string;
@@ -23,6 +27,9 @@ export class DaemonClient {
   _hasExplicitAttachRetryMs: boolean;
   attachRetryMs: number;
   handshakeTimeoutMs: number;
+  heartbeatIntervalMs: number;
+  attachIdleTimeoutMs: number | null;
+  requestTimeoutMs: number;
   desktopCompact: boolean;
   token: string | null;
   opening: Promise<void> | null;
@@ -31,6 +38,8 @@ export class DaemonClient {
   daemonInstanceId: string | null;
   lifetime: AbortController | null;
   attachment: any;
+  _heartbeatTimer: ReturnType<typeof setInterval> | null;
+  _heartbeatInFlight: boolean;
   deliveredReceipts: any[];
   deliveredQuerySeqs: Set<any>;
   stateAck: any;
@@ -54,6 +63,9 @@ export class DaemonClient {
     ensureDaemon,
     attachRetryMs,
     handshakeTimeoutMs = 5000,
+    heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
+    attachIdleTimeoutMs,
+    requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
     desktopCompact = false,
   }: {
     host?: string;
@@ -64,6 +76,9 @@ export class DaemonClient {
     ensureDaemon?: () => Promise<any>;
     attachRetryMs?: number;
     handshakeTimeoutMs?: number;
+    heartbeatIntervalMs?: number;
+    attachIdleTimeoutMs?: number;
+    requestTimeoutMs?: number;
     desktopCompact?: boolean;
   } = {}) {
     if (host !== '127.0.0.1' || !secret) throw new TypeError('A loopback address and shared secret are required.');
@@ -74,6 +89,16 @@ export class DaemonClient {
     this._hasExplicitAttachRetryMs = attachRetryMs !== undefined;
     this.attachRetryMs = attachRetryMs ?? 4000;
     this.handshakeTimeoutMs = handshakeTimeoutMs;
+    this.heartbeatIntervalMs = Number.isFinite(heartbeatIntervalMs) && heartbeatIntervalMs >= 0
+      ? heartbeatIntervalMs
+      : DEFAULT_HEARTBEAT_INTERVAL_MS;
+    this.attachIdleTimeoutMs =
+      typeof attachIdleTimeoutMs === 'number' && Number.isFinite(attachIdleTimeoutMs) && attachIdleTimeoutMs > 0
+        ? attachIdleTimeoutMs
+        : null;
+    this.requestTimeoutMs = Number.isFinite(requestTimeoutMs) && requestTimeoutMs >= 0
+      ? requestTimeoutMs
+      : DEFAULT_REQUEST_TIMEOUT_MS;
     this.desktopCompact = Boolean(desktopCompact);
     this.token = null;
     this.opening = null;
@@ -81,6 +106,8 @@ export class DaemonClient {
     this.sessionGen = 0;
     this.daemonInstanceId = null;
     this.lifetime = this.attachment = null;
+    this._heartbeatTimer = null;
+    this._heartbeatInFlight = false;
     this.deliveredReceipts = [];
     this.deliveredQuerySeqs = new Set();
     this.stateAck = null;
@@ -96,75 +123,146 @@ export class DaemonClient {
     this.closed = false;
   }
 
-  async post(path: any, data: any, signal: any): Promise<any> {
-    let response;
+  _stopHeartbeat(): void {
+    if (this._heartbeatTimer) {
+      clearInterval(this._heartbeatTimer);
+      this._heartbeatTimer = null;
+    }
+    this._heartbeatInFlight = false;
+  }
+
+  _startHeartbeat(gen: number): void {
+    this._stopHeartbeat();
+    if (this.closed || !Number.isFinite(this.heartbeatIntervalMs) || this.heartbeatIntervalMs <= 0) return;
+    this._heartbeatTimer = setInterval(() => {
+      if (this.closed || !this.token || gen !== this.sessionGen) {
+        this._stopHeartbeat();
+        return;
+      }
+      if (this._heartbeatInFlight) return;
+      this._heartbeatInFlight = true;
+      const hbAc = new AbortController();
+      const hbTimer = setTimeout(() => {
+        const err = new Error('Heartbeat request timed out');
+        err.name = 'TimeoutError';
+        hbAc.abort(err);
+      }, Math.min(5_000, this.handshakeTimeoutMs));
+      hbTimer.unref?.();
+      const hbSignal = this.lifetime ? AbortSignal.any([this.lifetime.signal, hbAc.signal]) : hbAc.signal;
+      void this.post('/heartbeat', {}, hbSignal)
+        .catch(() => {})
+        .finally(() => {
+          clearTimeout(hbTimer);
+          this._heartbeatInFlight = false;
+        });
+    }, this.heartbeatIntervalMs);
+    this._heartbeatTimer.unref?.();
+  }
+
+  _resolveAttachIdleTimeoutMs(attachment: { headers?: { get?: (name: string) => string | null } } | null): number {
+    if (this.attachIdleTimeoutMs !== null) return this.attachIdleTimeoutMs;
+    const rawHeader = attachment?.headers?.get?.('X-Gemini-Heartbeat-Ms');
+    const parsed = rawHeader != null ? Number(rawHeader) : NaN;
+    const serverHeartbeatMs = Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_SERVER_HEARTBEAT_MS;
+    return Math.max(5_000, Math.ceil(serverHeartbeatMs * 2.5));
+  }
+
+  _resolveRequestTimeoutMs(path: string, data: Record<string, unknown> | null | undefined): number {
+    if (path !== '/call' && path !== '/metrics') return 0;
+    const args = data?.args && typeof data.args === 'object' ? (data.args as Record<string, unknown>) : null;
+    const rawWaitS = args?.wait_s;
+    const waitS = typeof rawWaitS === 'number' && Number.isFinite(rawWaitS) && rawWaitS > 0 ? rawWaitS : 0;
+    const waitBudgetMs = waitS > 0 ? waitS * 1000 + 30_000 : 0;
+    return Math.max(this.requestTimeoutMs, waitBudgetMs);
+  }
+
+  async post(path: any, data: any, signal?: any): Promise<any> {
+    let effectiveSignal = signal;
+    let reqTimer: ReturnType<typeof setTimeout> | undefined;
+    const reqTimeoutMs = this._resolveRequestTimeoutMs(String(path), data);
+    if (Number.isFinite(reqTimeoutMs) && reqTimeoutMs > 0) {
+      const timeoutAc = new AbortController();
+      reqTimer = setTimeout(() => {
+        const err = new Error('The operation was aborted due to timeout');
+        err.name = 'TimeoutError';
+        timeoutAc.abort(err);
+      }, reqTimeoutMs);
+      reqTimer.unref?.();
+      effectiveSignal = signal ? AbortSignal.any([signal, timeoutAc.signal]) : timeoutAc.signal;
+    }
+
     try {
-      response = await fetch(this.base + path, {
-        method: 'POST',
-        redirect: 'error',
-        signal,
-        headers: {
-          'Content-Type': 'application/json',
-          ...(this.token && { Authorization: 'Bearer ' + this.token }),
-        },
-        body: JSON.stringify(data),
-      });
-    } catch (err: any) {
-      if (signal?.aborted) {
-        const isTimeout = signal.reason?.name === 'TimeoutError' || err?.name === 'TimeoutError';
+      let response;
+      try {
+        response = await fetch(this.base + path, {
+          method: 'POST',
+          redirect: 'error',
+          signal: effectiveSignal,
+          headers: {
+            'Content-Type': 'application/json',
+            ...(this.token && { Authorization: 'Bearer ' + this.token }),
+          },
+          body: JSON.stringify(data),
+        });
+      } catch (err: any) {
+        if (effectiveSignal?.aborted) {
+          const isTimeout = effectiveSignal.reason?.name === 'TimeoutError' || err?.name === 'TimeoutError';
+          throw new ContractError(
+            isTimeout ? E.TIMEOUT : E.INTERRUPTED,
+            isTimeout ? 'Daemon request timed out.' : 'Daemon request canceled.',
+            { hint: err.message }
+          );
+        }
+        const reason = extractSocketErrorCode(err);
         throw new ContractError(
-          isTimeout ? E.TIMEOUT : E.INTERRUPTED,
-          isTimeout ? 'Daemon request timed out.' : 'Daemon request canceled.',
-          { hint: err.message }
+          E.NOT_CONNECTED,
+          'Cannot reach the local GeminiOVO Daemon at ' + this.base,
+          { ...(reason ? { details: { reason } } : {}), hint: err.message }
         );
       }
-      const reason = extractSocketErrorCode(err);
-      throw new ContractError(
-        E.NOT_CONNECTED,
-        'Cannot reach the local GeminiOVO Daemon at ' + this.base,
-        { ...(reason ? { details: { reason } } : {}), hint: err.message }
-      );
-    }
 
-    if (path === '/attach' && response.ok) {
-      return { attachment:response, token:response.headers.get('X-Gemini-Session'),
-        instance:response.headers.get('X-Gemini-Instance') };
-    }
-
-    let result: any;
-    try {
-      result = await response.json();
-    } catch (err: any) {
-      if (signal?.aborted) {
-        const isTimeout = signal.reason?.name === 'TimeoutError' || err?.name === 'TimeoutError';
-        throw new ContractError(
-          isTimeout ? E.TIMEOUT : E.INTERRUPTED,
-          isTimeout ? 'Daemon request timed out.' : 'Daemon request canceled.'
-        );
+      if (path === '/attach' && response.ok) {
+        return { attachment:response, token:response.headers.get('X-Gemini-Session'),
+          instance:response.headers.get('X-Gemini-Instance') };
       }
-      if (!(err instanceof SyntaxError)) throw new ContractError(E.NOT_CONNECTED,'Lost the private Daemon response.');
-      throw new ContractError(
-        E.AUTH_FAILED,
-        'Unexpected non-GeminiOVO HTTP service on ' + this.base,
-        { details: { status: response.status, reason: 'NON_JSON_HTTP' } }
-      );
-    }
 
-    if (!response.ok) {
-      const e = result?.error;
-      if (!e || typeof e.code !== 'string') {
+      let result: any;
+      try {
+        result = await response.json();
+      } catch (err: any) {
+        if (effectiveSignal?.aborted) {
+          const isTimeout = effectiveSignal.reason?.name === 'TimeoutError' || err?.name === 'TimeoutError';
+          throw new ContractError(
+            isTimeout ? E.TIMEOUT : E.INTERRUPTED,
+            isTimeout ? 'Daemon request timed out.' : 'Daemon request canceled.'
+          );
+        }
+        if (!(err instanceof SyntaxError)) throw new ContractError(E.NOT_CONNECTED,'Lost the private Daemon response.');
         throw new ContractError(
           E.AUTH_FAILED,
-          'Unexpected HTTP response from ' + this.base,
-          { details: { status: response.status, reason: 'NON_DAEMON_JSON' } }
+          'Unexpected non-GeminiOVO HTTP service on ' + this.base,
+          { details: { status: response.status, reason: 'NON_JSON_HTTP' } }
         );
       }
-      const error: any = new ContractError(e.code, e.message ?? 'Daemon rejected request.',
-        {...e,...(e.code===E.API_UNKNOWN && {hint:apiHint})});
-      error.fromDaemon=true;
-      throw error;
+
+      if (!response.ok) {
+        const e = result?.error;
+        if (!e || typeof e.code !== 'string') {
+          throw new ContractError(
+            E.AUTH_FAILED,
+            'Unexpected HTTP response from ' + this.base,
+            { details: { status: response.status, reason: 'NON_DAEMON_JSON' } }
+          );
+        }
+        const error: any = new ContractError(e.code, e.message ?? 'Daemon rejected request.',
+          {...e, ...(result?.retryable === true ? { retryable: true } : {}), ...(e.code===E.API_UNKNOWN && {hint:apiHint})});
+        error.fromDaemon=true;
+        throw error;
+      }
+      return result;
+    } finally {
+      if (reqTimer) clearTimeout(reqTimer);
     }
-    return result;
   }
 
   attach({ allowAutostart = true } = {}) {
@@ -180,107 +278,118 @@ export class DaemonClient {
     this.opening = (async () => {
       let deadline = Date.now() + this.attachRetryMs;
       let ensured = false, retriedSocket = false;
-      let c;
+      let c = '';
       let res: any;
 
+      let attached: { token: string | null; instance: string | null; attachment: any };
       while (true) {
-        if (this.closed || handshake.signal.aborted) {
-          throw new ContractError(E.NOT_CONNECTED, 'Bridge has detached.');
-        }
-        c = randomBytes(32).toString('hex');
-        try {
-          const reqSignal = AbortSignal.any([handshake.signal, AbortSignal.timeout(this.handshakeTimeoutMs)]);
-          res = await this.post('/challenge', { ...this.versions, client_nonce: c }, reqSignal);
-          break;
-        } catch (err: any) {
+        while (true) {
           if (this.closed || handshake.signal.aborted) {
             throw new ContractError(E.NOT_CONNECTED, 'Bridge has detached.');
           }
-          // A restart can leave one pooled HTTP socket pointing at the old
-          // listener. Only retry the nonce challenge, before any tool dispatch.
-          if (!retriedSocket && err.code === E.NOT_CONNECTED &&
-              ['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE'].includes(err.details?.reason)) {
-            retriedSocket = true;
+          c = randomBytes(32).toString('hex');
+          try {
+            const reqSignal = AbortSignal.any([handshake.signal, AbortSignal.timeout(this.handshakeTimeoutMs)]);
+            res = await this.post('/challenge', { ...this.versions, client_nonce: c }, reqSignal);
+            break;
+          } catch (err: any) {
+            if (this.closed || handshake.signal.aborted) {
+              throw new ContractError(E.NOT_CONNECTED, 'Bridge has detached.');
+            }
+            // A restart can leave one pooled HTTP socket pointing at the old
+            // listener. Only retry the nonce challenge, before any tool dispatch.
+            if (!retriedSocket && err.code === E.NOT_CONNECTED &&
+                ['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE'].includes(err.details?.reason)) {
+              retriedSocket = true;
+              continue;
+            }
+            if (err.code === E.NOT_CONNECTED && err.details?.reason === 'ECONNREFUSED') {
+              if (allowAutostart && !ensured && typeof this.ensureDaemon === 'function') {
+                ensured = true;
+                const started = await this.ensureDaemon();
+                if (this.closed || handshake.signal.aborted) {
+                  throw new ContractError(E.NOT_CONNECTED, 'Bridge has detached.');
+                }
+                if (started === false) throw err;
+                const postSpawnRetryMs = this._hasExplicitAttachRetryMs
+                  ? this.attachRetryMs
+                  : Math.max(this.attachRetryMs, 8000);
+                deadline = Date.now() + postSpawnRetryMs;
+                const initialBackoffMs = this._hasExplicitAttachRetryMs
+                  ? Math.min(150, Math.max(0, this.attachRetryMs))
+                  : 150;
+                if (initialBackoffMs > 0) {
+                  await delay(initialBackoffMs, undefined, { signal: handshake.signal }).catch(() => {});
+                }
+                if (this.closed || handshake.signal.aborted) {
+                  throw new ContractError(E.NOT_CONNECTED, 'Bridge has detached.');
+                }
+                continue;
+              }
+              if (ensured && !this.closed && !handshake.signal.aborted && Date.now() < deadline) {
+                await delay(100, undefined, { signal: handshake.signal }).catch(() => {});
+                continue;
+              }
+            }
+            throw err;
+          }
+        }
+
+        if (res.protocol_version !== this.versions.protocol_version || res.api_version !== this.versions.api_version) {
+          throw new ContractError(E.VERSION_MISMATCH, 'Incompatible Daemon versions. Reinstall the plugin and restart the Daemon.');
+        }
+        const s = res.server_nonce;
+        const proof = (role: any) =>
+          createHmac('sha256', this.secret)
+            .update([role, c, s, res.protocol_version, res.api_version].join(':'))
+            .digest('hex');
+        if (
+          !/^[a-f0-9]{64}$/.test(s) ||
+          !/^[a-f0-9]{64}$/.test(res.proof) ||
+          !timingSafeEqual(Buffer.from(res.proof), Buffer.from(proof('server')))
+        ) {
+          throw new ContractError(E.AUTH_FAILED, 'Local endpoint could not prove possession of the shared secret.');
+        }
+        if (this.closed || handshake.signal.aborted) {
+          throw new ContractError(E.NOT_CONNECTED, 'Bridge has detached.');
+        }
+        this.lifetime = new AbortController();
+        const attachTimeout = new AbortController();
+        const attachTimer = setTimeout(() => {
+          const err = new Error('The operation was aborted due to timeout');
+          err.name = 'TimeoutError';
+          attachTimeout.abort(err);
+        }, this.handshakeTimeoutMs);
+        attachTimer.unref?.();
+        const attachSignal = AbortSignal.any([
+          this.lifetime.signal,
+          handshake.signal,
+          attachTimeout.signal,
+        ]);
+        try {
+          attached = await this.post(
+            '/attach',
+            { ...this.versions, client_nonce: c, server_nonce: s, proof: proof('client') },
+            attachSignal
+          );
+          break;
+        } catch (err: unknown) {
+          const errCode = (err as { code?: unknown } | null)?.code;
+          if (errCode === 'DAEMON_STARTING' && !this.closed && !handshake.signal.aborted && Date.now() < deadline) {
+            await delay(100, undefined, { signal: handshake.signal }).catch(() => {});
             continue;
           }
-          if (err.code === E.NOT_CONNECTED && err.details?.reason === 'ECONNREFUSED') {
-            if (allowAutostart && !ensured && typeof this.ensureDaemon === 'function') {
-              ensured = true;
-              const started = await this.ensureDaemon();
-              if (this.closed || handshake.signal.aborted) {
-                throw new ContractError(E.NOT_CONNECTED, 'Bridge has detached.');
-              }
-              if (started === false) throw err;
-              const postSpawnRetryMs = this._hasExplicitAttachRetryMs
-                ? this.attachRetryMs
-                : Math.max(this.attachRetryMs, 8000);
-              deadline = Date.now() + postSpawnRetryMs;
-              const initialBackoffMs = this._hasExplicitAttachRetryMs
-                ? Math.min(150, Math.max(0, this.attachRetryMs))
-                : 150;
-              if (initialBackoffMs > 0) {
-                await delay(initialBackoffMs, undefined, { signal: handshake.signal }).catch(() => {});
-              }
-              if (this.closed || handshake.signal.aborted) {
-                throw new ContractError(E.NOT_CONNECTED, 'Bridge has detached.');
-              }
-              continue;
-            }
-            if (ensured && !this.closed && !handshake.signal.aborted && Date.now() < deadline) {
-              await delay(100, undefined, { signal: handshake.signal }).catch(() => {});
-              continue;
-            }
-          }
           throw err;
+        } finally {
+          clearTimeout(attachTimer);
         }
-      }
-
-      if (res.protocol_version !== this.versions.protocol_version || res.api_version !== this.versions.api_version) {
-        throw new ContractError(E.VERSION_MISMATCH, 'Incompatible Daemon versions. Reinstall the plugin and restart the Daemon.');
-      }
-      const s = res.server_nonce;
-      const proof = (role: any) =>
-        createHmac('sha256', this.secret)
-          .update([role, c, s, res.protocol_version, res.api_version].join(':'))
-          .digest('hex');
-      if (
-        !/^[a-f0-9]{64}$/.test(s) ||
-        !/^[a-f0-9]{64}$/.test(res.proof) ||
-        !timingSafeEqual(Buffer.from(res.proof), Buffer.from(proof('server')))
-      ) {
-        throw new ContractError(E.AUTH_FAILED, 'Local endpoint could not prove possession of the shared secret.');
-      }
-      if (this.closed || handshake.signal.aborted) {
-        throw new ContractError(E.NOT_CONNECTED, 'Bridge has detached.');
-      }
-      this.lifetime = new AbortController();
-      const attachTimeout = new AbortController();
-      const attachTimer = setTimeout(() => {
-        const err = new Error('The operation was aborted due to timeout');
-        err.name = 'TimeoutError';
-        attachTimeout.abort(err);
-      }, this.handshakeTimeoutMs);
-      const attachSignal = AbortSignal.any([
-        this.lifetime.signal,
-        handshake.signal,
-        attachTimeout.signal,
-      ]);
-      let attached;
-      try {
-        attached = await this.post(
-          '/attach',
-          { ...this.versions, client_nonce: c, server_nonce: s, proof: proof('client') },
-          attachSignal
-        );
-      } finally {
-        clearTimeout(attachTimer);
       }
       const { token, instance, attachment } = attached;
       if (this.closed || handshake.signal.aborted || gen !== this.sessionGen) {
         attachment?.body?.cancel?.().catch(() => {});
         throw new ContractError(E.NOT_CONNECTED, 'Bridge has detached.');
       }
-      if (!/^[a-f0-9]{64}$/.test(token)) {
+      if (!token || !/^[a-f0-9]{64}$/.test(token)) {
         attachment?.body?.cancel?.().catch(() => {});
         throw new ContractError(E.AUTH_FAILED, 'Invalid attachment.');
       }
@@ -301,6 +410,7 @@ export class DaemonClient {
       this.token = token;
       this.deliveredReceipts = [];
       this.stateAck = null;
+      this._startHeartbeat(gen);
       void this.consume(attachment, gen);
     })().catch((err) => {
       this.invalidate(gen);
@@ -314,6 +424,7 @@ export class DaemonClient {
 
   invalidate(gen: any) {
     if (gen!==this.sessionGen) return;
+    this._stopHeartbeat();
     this.lifetime?.abort();
     this.lifetime=this.token=this.attachment=null;
     this.deliveredReceipts=[];
@@ -458,10 +569,50 @@ export class DaemonClient {
     return batch;
   }
 
-  async consume(attachment: any,gen: any) {
-    try { for await (const _heartbeat of attachment.body) { /* private liveness stream */ } }
-    catch { /* reset and EOF both end this generation */ }
-    finally { this.invalidate(gen); }
+  async consume(attachment: any, gen: any) {
+    const body = attachment?.body;
+    if (!body || typeof body[Symbol.asyncIterator] !== 'function') {
+      this.invalidate(gen);
+      return;
+    }
+    const idleTimeoutMs = this._resolveAttachIdleTimeoutMs(attachment);
+    const iter = body[Symbol.asyncIterator]();
+    try {
+      while (!this.closed && gen === this.sessionGen) {
+        const nextPromise = iter.next();
+        let step: IteratorResult<unknown>;
+        if (Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let timedOut = false;
+          const timeoutPromise = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              reject(new ContractError(E.TIMEOUT, 'Attachment heartbeat stream timed out.'));
+            }, idleTimeoutMs);
+            timer.unref?.();
+          });
+          try {
+            step = await Promise.race([nextPromise, timeoutPromise]);
+          } catch (err) {
+            if (timedOut) {
+              nextPromise.catch(() => {});
+              body.cancel?.().catch?.(() => {});
+              iter.return?.().catch?.(() => {});
+            }
+            throw err;
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        } else {
+          step = await nextPromise;
+        }
+        if (step.done) break;
+      }
+    } catch {
+      /* reset, idle timeout, and EOF all end this generation */
+    } finally {
+      this.invalidate(gen);
+    }
   }
 
   _rememberDispatchedKey(requestId: any, instanceId: any) {
@@ -606,6 +757,7 @@ export class DaemonClient {
 
   async close() {
     this.closed = true;
+    this._stopHeartbeat();
     this.handshakeAbort?.abort();
     await this.opening?.catch(() => {});
     try {

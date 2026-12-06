@@ -51,10 +51,16 @@ function parseRuntimeStateAttrs(text: any) {
   };
 }
 
+const DEFAULT_MAX_IN_FLIGHT = 16;
+
 export class StdioMcpBridge {
   client: any;
   diagnostics: any;
   desktopCompact: boolean;
+  maxInFlight: number;
+  _inFlight: number;
+  _dispatchWaiters: Array<() => void>;
+  _queuedIds: Set<unknown>;
   phase: string;
   bridgeTimingSeq: number;
   pending: Map<any, any>;
@@ -62,12 +68,31 @@ export class StdioMcpBridge {
   canceled: Set<any>;
   transport: any;
 
-  constructor({ client, diagnostics = process.stderr, desktopCompact }: { client?: any; diagnostics?: any; desktopCompact?: boolean } = {}) {
+  constructor({ client, diagnostics = process.stderr, desktopCompact, maxInFlight = DEFAULT_MAX_IN_FLIGHT }: { client?: any; diagnostics?: any; desktopCompact?: boolean; maxInFlight?: number } = {}) {
     this.client=client; this.diagnostics=diagnostics;
     this.desktopCompact=Boolean(desktopCompact ?? client?.desktopCompact);
+    this.maxInFlight=Number.isSafeInteger(maxInFlight) && maxInFlight >= 1 ? maxInFlight : DEFAULT_MAX_IN_FLIGHT;
+    this._inFlight=0;
+    this._dispatchWaiters=[];
+    this._queuedIds=new Set();
     this.phase='new';
     this.bridgeTimingSeq=0;
     this.pending=new Map(); this.pendingWrites=new Map(); this.canceled=new Set();
+  }
+  async _waitForDispatchSlot(): Promise<boolean> {
+    if (this._isClosed()) return false;
+    await new Promise<void>((resolve) => {
+      this._dispatchWaiters.push(resolve);
+    });
+    return !this._isClosed();
+  }
+  _releaseDispatchSlot(): void {
+    const wake = !this._isClosed() ? this._dispatchWaiters.shift() : undefined;
+    if (wake) {
+      wake();
+      return;
+    }
+    this._inFlight = Math.max(0, this._inFlight - 1);
   }
   _isClosed() { return this.phase === 'closed'; }
   async _dispatch(msg: any): Promise<Record<string, any>> {
@@ -87,7 +112,7 @@ export class StdioMcpBridge {
         if (writeReq) {
           writeReq.canceled=true;
         }
-        if (!req && !writeReq) {
+        if (!req && !writeReq && !this._queuedIds.has(params.requestId)) {
           this.canceled.delete(params.requestId);
         }
       }
@@ -180,6 +205,28 @@ export class StdioMcpBridge {
       let frame;
       try { frame=JSON.parse(line); }
       catch { transport.send(JSON.stringify(failure(null,-32700,'Parse error'))); return; }
+      const isCancelNotification = frame && typeof frame === 'object' && frame.id === undefined && frame.method === 'notifications/cancelled';
+      let acquiredSlot = false;
+      if (!isCancelNotification) {
+        if (this._isClosed()) return;
+        if (this._inFlight < this.maxInFlight && this._dispatchWaiters.length === 0) {
+          this._inFlight++;
+          acquiredSlot = true;
+        } else {
+          if (frame?.id !== undefined) this._queuedIds.add(frame.id);
+          try {
+            acquiredSlot = await this._waitForDispatchSlot();
+          } finally {
+            if (frame?.id !== undefined) this._queuedIds.delete(frame.id);
+          }
+          if (!acquiredSlot) return;
+          if (frame?.id !== undefined && this.canceled.has(frame.id)) {
+            this.canceled.delete(frame.id);
+            this._releaseDispatchSlot();
+            return;
+          }
+        }
+      }
       try {
         const dispatched=this.handle===StdioMcpBridge.prototype.handle
           ? await this._dispatch(frame)
@@ -370,12 +417,17 @@ export class StdioMcpBridge {
         if (this.phase !== 'closed') {
           try { transport.send(JSON.stringify(failure(frame?.id,-32603,'Internal error'))); } catch {}
         }
+      } finally {
+        if (acquiredSlot) this._releaseDispatchSlot();
       }
     });
     return this;
   }
   async close() {
     this.phase='closed';
+    const waiters = this._dispatchWaiters.splice(0);
+    this._queuedIds.clear();
+    for (const wake of waiters) wake();
     for (const req of this.pending.values()) req.controller.abort();
     this.pendingWrites.clear();
     this.transport?.close?.(); await this.client.close?.();
@@ -384,10 +436,42 @@ export class StdioMcpBridge {
 export function lineTransport(input=process.stdin,output=process.stdout) {
   const lines=createInterface({ input,crlfDelay:Infinity });
   let closed = false;
+  let waitingDrain = false;
+  const writeQueue: Array<{ chunk: string; onWritten?: (err: Error | null) => void }> = [];
   const closeListeners = new Set<() => void>();
+  const failQueuedWrites = (err: Error) => {
+    while (writeQueue.length > 0) {
+      const item = writeQueue.shift();
+      try { item?.onWritten?.(err); } catch {}
+    }
+  };
+  const flushQueue = () => {
+    if (closed || output.destroyed || output.writableEnded) {
+      waitingDrain = false;
+      failQueuedWrites(Object.assign(new Error('Output stream closed'), { code: 'EPIPE' }));
+      return;
+    }
+    waitingDrain = false;
+    while (writeQueue.length > 0) {
+      const next = writeQueue.shift()!;
+      const ok = typeof next.onWritten === 'function'
+        ? output.write(next.chunk, (err) => next.onWritten?.(err ?? null))
+        : output.write(next.chunk);
+      if (ok === false) {
+        waitingDrain = true;
+        lines.pause();
+        output.once?.('drain', flushQueue);
+        return;
+      }
+    }
+    lines.resume();
+  };
   const notifyClosed = () => {
     if (closed) return;
     closed = true;
+    waitingDrain = false;
+    output.off?.('drain', flushQueue);
+    failQueuedWrites(Object.assign(new Error('Output stream closed'), { code: 'EPIPE' }));
     for (const fn of [...closeListeners]) {
       try { fn(); } catch {}
     }
@@ -406,16 +490,26 @@ export function lineTransport(input=process.stdin,output=process.stdout) {
   lines.once('close', notifyClosed);
   return {
     listen:(fn: any)=>lines.on('line',fn),
-    send:(line: any,onWritten: any)=>{
+    send:(line: any,onWritten?: (err: Error | null) => void)=>{
       if (closed || output.destroyed || output.writableEnded) {
         const err = Object.assign(new Error('Output stream closed'), { code: 'EPIPE' });
         if (typeof onWritten === 'function') onWritten(err);
         return false;
       }
-      if (typeof onWritten==='function') {
-        return output.write(line+'\n',err=>onWritten(err ?? null));
+      const chunk = line + '\n';
+      if (waitingDrain) {
+        writeQueue.push({ chunk, onWritten: typeof onWritten === 'function' ? onWritten : undefined });
+        return false;
       }
-      return output.write(line+'\n');
+      const ok = typeof onWritten === 'function'
+        ? output.write(chunk, (err) => onWritten(err ?? null))
+        : output.write(chunk);
+      if (ok === false) {
+        waitingDrain = true;
+        lines.pause();
+        output.once?.('drain', flushQueue);
+      }
+      return ok;
     },
     onClose:(fn: any)=>{
       if (typeof fn !== 'function') return;

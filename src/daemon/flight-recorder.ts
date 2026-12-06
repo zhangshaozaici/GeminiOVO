@@ -14,6 +14,8 @@ const SENSITIVE_KEY_RE = /secret|token|authorization|password|daemon[_-]?key|api
 const OMIT_GRID_KEYS = new Set(['grid', 'blocks', 'rle', 'palette']);
 const BEARER_RE = /Bearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const HEX_SECRET_RE = /\b[0-9a-f]{64}\b/gi;
+const INTEGRITY_HASH_KEY_RE = /^(?:sha256|checksum)$/i;
+const INTEGRITY_HASH_VAL_RE = /^(?:sha256:)?[0-9a-f]{64}$/i;
 const URGENT_EVENTS = new Set([
   'death', 'disconnect', 'kicked', 'end', 'error', 'write_fence', 'uncaught_exception', 'unhandled_rejection',
 ]);
@@ -57,6 +59,8 @@ function sanitizeValue(value: unknown, depth: number): unknown {
       }
       if (SENSITIVE_KEY_RE.test(k)) {
         out[k] = '[REDACTED]';
+      } else if (INTEGRITY_HASH_KEY_RE.test(k) && typeof v === 'string' && INTEGRITY_HASH_VAL_RE.test(v)) {
+        out[k] = v.toLowerCase();
       } else if (OMIT_GRID_KEYS.has(k) && (Array.isArray(v) || typeof v === 'string')) {
         out[k] = `[OMITTED:${Array.isArray(v) ? v.length : v.length}]`;
       } else {
@@ -106,6 +110,9 @@ export class FlightRecorder {
   private dirEnsured = false;
   private closed = false;
   private flushingAsync = false;
+  private pendingAsyncFlushes = 0;
+  flushErrors = 0;
+  droppedEntries = 0;
   private readonly onBeforeExit: (() => void) | null = null;
 
   constructor(opts: FlightRecorderOptions = {}) {
@@ -181,14 +188,18 @@ export class FlightRecorder {
       this.timer = null;
     }
     if (!this.tracePath || this.pending.length === 0) return this.flushChain;
+    const batchCount = this.pending.length;
     const chunk = this.pending.join('');
     this.pending = [];
     const target = this.tracePath;
+    // Mark async flush in-flight synchronously BEFORE scheduling microtask so
+    // same-tick urgent record() calls cannot reorder ahead of this queued chunk.
+    this.pendingAsyncFlushes++;
+    this.flushingAsync = true;
     this.flushChain = this.flushChain.then(async () => {
-      this.flushingAsync = true;
       try {
         if (!this.dirEnsured) {
-          await mkdir(dirname(target), { recursive: true });
+          await mkdir(dirname(target), { recursive: true, mode: 0o700 });
           this.dirEnsured = true;
         }
         const chunkBytes = Buffer.byteLength(chunk, 'utf8');
@@ -196,16 +207,20 @@ export class FlightRecorder {
           const rot = await rotateLogIfNeeded(target, { maxBytes: this.maxBytes, keepBackups: this.keepBackups });
           if (rot.rotated) this.estimatedBytes = 0;
         }
-        await appendFile(target, chunk, 'utf8');
+        await appendFile(target, chunk, { encoding: 'utf8', mode: 0o600 });
         this.estimatedBytes += chunkBytes;
         if (this.estimatedBytes >= this.maxBytes) {
           const rot = await rotateLogIfNeeded(target, { maxBytes: this.maxBytes, keepBackups: this.keepBackups });
           if (rot.rotated) this.estimatedBytes = 0;
         }
+      } catch {
+        this.flushErrors++;
+        this.droppedEntries += batchCount;
       } finally {
-        this.flushingAsync = false;
+        this.pendingAsyncFlushes = Math.max(0, this.pendingAsyncFlushes - 1);
+        this.flushingAsync = this.pendingAsyncFlushes > 0;
       }
-    }).catch(() => {});
+    });
     return this.flushChain;
   }
 
@@ -220,7 +235,7 @@ export class FlightRecorder {
     const chunk = batch.join('');
     try {
       if (!this.dirEnsured) {
-        mkdirSync(dirname(this.tracePath), { recursive: true });
+        mkdirSync(dirname(this.tracePath), { recursive: true, mode: 0o700 });
         this.dirEnsured = true;
       }
       const chunkBytes = Buffer.byteLength(chunk, 'utf8');
@@ -228,20 +243,25 @@ export class FlightRecorder {
         const rot = rotateLogIfNeededSync(this.tracePath, { maxBytes: this.maxBytes, keepBackups: this.keepBackups });
         if (rot.rotated) this.estimatedBytes = 0;
       }
-      appendFileSync(this.tracePath, chunk, 'utf8');
+      appendFileSync(this.tracePath, chunk, { encoding: 'utf8', mode: 0o600 });
       this.estimatedBytes += chunkBytes;
       if (!this.flushingAsync && this.estimatedBytes >= this.maxBytes) {
         const rot = rotateLogIfNeededSync(this.tracePath, { maxBytes: this.maxBytes, keepBackups: this.keepBackups });
         if (rot.rotated) this.estimatedBytes = 0;
       }
     } catch (err: unknown) {
+      this.flushErrors++;
       const code = (err as NodeJS.ErrnoException | null | undefined)?.code;
       if ((code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') && !this.closed) {
         const room = Math.max(0, 512 - this.pending.length);
-        if (room > 0) {
-          this.pending = [...batch.slice(-room), ...this.pending];
+        const kept = Math.min(batch.length, room);
+        if (kept > 0) {
+          this.pending = [...batch.slice(-kept), ...this.pending];
         }
+        this.droppedEntries += batch.length - kept;
         void this.flush();
+      } else {
+        this.droppedEntries += batch.length;
       }
       // Never crash daemon main loop on diagnostic write failure.
     }

@@ -4,6 +4,14 @@ import { itemVariantKey, resolveMaxStackSize, STORAGE_SLOTS_END, STORAGE_SLOTS_S
 import { isHighValueEnchanted, makeItemRef, verifyItemRef } from '../inventory/item-ref.js';
 import { check as checkSignal, error, wholeNotSent } from '../world/driver-helpers.js';
 
+const MAX_WINDOW_TITLE_LEN = 128;
+
+export function sanitizeWindowTitle(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, '').trim();
+  return cleaned.length > MAX_WINDOW_TITLE_LEN ? cleaned.slice(0, MAX_WINDOW_TITLE_LEN) : cleaned;
+}
+
 function blocked(reason: any, extra: Record<string, any> = {}) {
   return { status: 'blocked', dispatch: 'notSent', effects: FX.CONFIRMED, reason, ...extra };
 }
@@ -246,7 +254,7 @@ function resolveWindowState(driver: any) {
     isPlayerInventory,
     id,
     type,
-    title: typeof win?.title === 'string' ? win.title : null,
+    title: sanitizeWindowTitle(win?.title),
     slotCount: win ? (win.slots?.length ?? 0) : 46,
     inventoryStart,
     inventoryStateStale: Boolean(driver.ledger.inventoryStateStale),

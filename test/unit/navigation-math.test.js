@@ -646,7 +646,7 @@ test('dismount physics guard/set_passengers/entityGone and water-and-boat breath
   const w = new NavWorld(), bot = new EventEmitter(), client = Object.assign(new EventEmitter(), { state: 'play', write() {} });
   const boat = { id: 42, passengers: [] }, raft = { id: 43, passengers: [] }, ent = { id: 1, position: v(0.5, 64, 0.5), velocity: v(0, 0, 0), effects: {}, yaw: 0, pitch: 0, vehicle: null };
   Object.assign(bot, { _client: client, registry: data, version: '1.20.1', inventory: { slots: [] }, blockAt: (p) => w.raw(p), supportFeature: data.supportFeature, entity: ent, entities: { 1: ent, 42: boat, 43: raft }, isAlive: true, vehicle: null });
-  createGuardedPhysicsPlugin()(bot, { physicsEnabled: true }); assert.equal(installDismountFix(bot), bot);
+  createGuardedPhysicsPlugin()(bot, { physicsEnabled: true }); assert.equal(typeof installDismountFix(bot), 'function');
   let ticks = 0; const dismounts = []; bot.on('physicsTick', () => ticks++); bot.on('dismount', (veh) => dismounts.push(veh));
   const pump = () => { const b = ticks; now += 55; tickFn(); return ticks - b; };
   bot.emit('login'); client.emit('position', { ...xyz(v(0.5, 64, 0.5)), flags: 0, yaw: 0, pitch: 0, teleportId: 1 }); assert.ok(pump() > 0);

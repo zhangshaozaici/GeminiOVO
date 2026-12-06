@@ -4,6 +4,7 @@ export const DEFAULT_ADVISORY_MAX_BYTES = 180;
 export const DEFAULT_ADVISORY_MAX_ITEMS = 2;
 const DEFAULT_LESSON_COOLDOWN_MS = 180_000;
 const DEFAULT_MAX_PER_SESSION = 3;
+const DEFAULT_MAX_SEEN_ENTRIES = 512;
 
 function utf8Bytes(str: string): number {
   return Buffer.byteLength(str, 'utf8');
@@ -145,31 +146,53 @@ export class KnowledgeAdvisor {
   #maxBytes: number;
   #maxItems: number;
   #maxPerSession: number;
-  #seen: Map<string, { lastAt: number; count: number }> = new Map(); // `${id}|${dim}|${epoch}` -> { lastAt, count }
+  #maxSeen: number;
+  #lastEpoch: number | null = null;
+  #seen: Map<string, { lastAt: number; count: number; epoch: number }> = new Map(); // `${id}|${dim}|${epoch}` -> { lastAt, count, epoch }
 
   constructor({
     clock = Date.now,
     maxBytes = DEFAULT_ADVISORY_MAX_BYTES,
     maxItems = DEFAULT_ADVISORY_MAX_ITEMS,
     maxPerSession = DEFAULT_MAX_PER_SESSION,
+    maxSeen = DEFAULT_MAX_SEEN_ENTRIES,
   }: {
     clock?: () => number;
     maxBytes?: number;
     maxItems?: number;
     maxPerSession?: number;
+    maxSeen?: number;
   } = {}) {
     this.#clock = clock;
     this.#maxBytes = maxBytes;
     this.#maxItems = maxItems;
     this.#maxPerSession = maxPerSession;
+    this.#maxSeen = Number.isSafeInteger(maxSeen) && maxSeen >= 1 ? maxSeen : DEFAULT_MAX_SEEN_ENTRIES;
+  }
+
+  get seenSize(): number {
+    return this.#seen.size;
   }
 
   reset() {
     this.#seen.clear();
+    this.#lastEpoch = null;
   }
 
   clear() {
     this.#seen.clear();
+    this.#lastEpoch = null;
+  }
+
+  _pruneStaleEpochs(epoch: number): void {
+    if (this.#lastEpoch !== null && epoch > this.#lastEpoch) {
+      for (const [key, entry] of this.#seen) {
+        if (entry.epoch < epoch) this.#seen.delete(key);
+      }
+    }
+    if (this.#lastEpoch === null || epoch > this.#lastEpoch) {
+      this.#lastEpoch = epoch;
+    }
   }
 
   _isAllowedByHistory(id: string, dim: string | null | undefined, epoch: number | null | undefined, cooldownMs: number, now: number, habit: any): boolean {
@@ -188,9 +211,17 @@ export class KnowledgeAdvisor {
   }
 
   _markShown(id: string, dim: string | null | undefined, epoch: number | null | undefined, now: number): void {
-    const key = `${id}|${dim ?? 'overworld'}|${epoch ?? 0}`;
+    const effEpoch = typeof epoch === 'number' && Number.isFinite(epoch) ? epoch : 0;
+    this._pruneStaleEpochs(effEpoch);
+    const key = `${id}|${dim ?? 'overworld'}|${effEpoch}`;
     const prev = this.#seen.get(key);
-    this.#seen.set(key, { lastAt: now, count: (prev?.count ?? 0) + 1 });
+    this.#seen.delete(key);
+    this.#seen.set(key, { lastAt: now, count: (prev?.count ?? 0) + 1, epoch: effEpoch });
+    while (this.#seen.size > this.#maxSeen) {
+      const oldest = this.#seen.keys().next().value;
+      if (oldest === undefined) break;
+      this.#seen.delete(oldest);
+    }
   }
 
   _packBounded(candidates: Array<{ id: string; tip: string; source: 'lesson' | 'card'; score: number }>): Array<{ id: string; tip: string; src?: string }> {
@@ -258,6 +289,9 @@ export class KnowledgeAdvisor {
     onHit?: ((ids: string[], meta: { eventType: string; dimension: string; isFailure: boolean; now: number }) => void) | null;
   } = {}): Array<{ id: string; tip: string; src?: string }> | undefined {
     if (!eventType || typeof eventType !== 'string') return undefined;
+    if (typeof epoch === 'number' && Number.isFinite(epoch)) {
+      this._pruneStaleEpochs(epoch);
+    }
 
     const dimension = String(
       snapshot?.dimension ?? tactical?.dimension ?? 'overworld'

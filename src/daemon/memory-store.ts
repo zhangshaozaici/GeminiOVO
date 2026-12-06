@@ -91,6 +91,7 @@ const MAX_COMMITMENTS = 100;
 const MAX_FORGOTTEN = 512;
 export const MAX_HABITS = 64;
 const HABIT_FLUSH_INTERVAL_MS = 10_000;
+const DEFAULT_WRITE_DEBOUNCE_MS = 500;
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
@@ -451,6 +452,11 @@ export class MemoryStore {
   #lastHabitFlushAt: Map<string, number> = new Map();
   #dirtyHabitProfiles: Set<string> = new Set();
   #habitFlushTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
+  #writeDebounceMs: number;
+  #dirtyWriteWorlds: Set<string> = new Set();
+  #worldFlushTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
+  #dirtyWriteCharacters: Set<string> = new Set();
+  #characterFlushTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   #seq = 0;
   warnings: any[];
 
@@ -461,6 +467,7 @@ export class MemoryStore {
     schemaVersion = MEMORY_SCHEMA_VERSION,
     worldMigrations = WORLD_SCHEMA_MIGRATIONS,
     characterMigrations = CHARACTER_SCHEMA_MIGRATIONS,
+    writeDebounceMs = DEFAULT_WRITE_DEBOUNCE_MS,
   }: {
     dir?: string | null;
     clock?: () => number;
@@ -468,6 +475,7 @@ export class MemoryStore {
     schemaVersion?: number;
     worldMigrations?: Record<number, SchemaMigrator>;
     characterMigrations?: Record<number, SchemaMigrator>;
+    writeDebounceMs?: number;
   } = {}) {
     this.#dir = typeof dir === 'string' && dir.trim() ? dir.trim() : null;
     this.#clock = clock;
@@ -475,11 +483,16 @@ export class MemoryStore {
     this.#schemaVersion = Number.isSafeInteger(schemaVersion) && schemaVersion >= 1 ? schemaVersion : MEMORY_SCHEMA_VERSION;
     this.#worldMigrations = worldMigrations ?? WORLD_SCHEMA_MIGRATIONS;
     this.#characterMigrations = characterMigrations ?? CHARACTER_SCHEMA_MIGRATIONS;
+    this.#writeDebounceMs = Number.isFinite(writeDebounceMs) && writeDebounceMs >= 0 ? writeDebounceMs : DEFAULT_WRITE_DEBOUNCE_MS;
     this.warnings = [];
   }
 
   get dir() {
     return this.#dir;
+  }
+
+  get writeQueueSize(): number {
+    return this.#writeQueues.size;
   }
 
   _worldFilePath(worldKey: string): string | null {
@@ -571,11 +584,70 @@ export class MemoryStore {
           return { persisted: false, reason: 'write_error', error: err.message };
         }
       });
-    this.#writeQueues.set(filePath, next);
-    return next;
+    const tracked = next.finally(() => {
+      if (this.#writeQueues.get(filePath) === tracked) {
+        this.#writeQueues.delete(filePath);
+      }
+    });
+    this.#writeQueues.set(filePath, tracked);
+    return tracked;
+  }
+
+  _scheduleWorldPersist(worldKey: string): void {
+    const key = String(worldKey ?? 'local').trim() || 'local';
+    if (!this.#dir || this.#writeDebounceMs <= 0) {
+      void this._persistWorld(key);
+      return;
+    }
+    this.#dirtyWriteWorlds.add(key);
+    const existing = this.#worldFlushTimers.get(key);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.#worldFlushTimers.delete(key);
+      if (this.#dirtyWriteWorlds.delete(key)) {
+        void this._persistWorld(key);
+      }
+    }, this.#writeDebounceMs);
+    timer.unref?.();
+    this.#worldFlushTimers.set(key, timer);
+  }
+
+  _scheduleCharacterPersist(profile: string): void {
+    const key = String(profile ?? 'local').trim() || 'local';
+    if (!this.#dir || this.#writeDebounceMs <= 0) {
+      void this._persistCharacter(key);
+      return;
+    }
+    this.#dirtyWriteCharacters.add(key);
+    const existing = this.#characterFlushTimers.get(key);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.#characterFlushTimers.delete(key);
+      if (this.#dirtyWriteCharacters.delete(key)) {
+        void this._persistCharacter(key);
+      }
+    }, this.#writeDebounceMs);
+    timer.unref?.();
+    this.#characterFlushTimers.set(key, timer);
   }
 
   async flush() {
+    for (const [key, timer] of this.#worldFlushTimers) {
+      clearTimeout(timer);
+      this.#worldFlushTimers.delete(key);
+    }
+    for (const key of [...this.#dirtyWriteWorlds]) {
+      this.#dirtyWriteWorlds.delete(key);
+      void this._persistWorld(key);
+    }
+    for (const [prof, timer] of this.#characterFlushTimers) {
+      clearTimeout(timer);
+      this.#characterFlushTimers.delete(prof);
+    }
+    for (const prof of [...this.#dirtyWriteCharacters]) {
+      this.#dirtyWriteCharacters.delete(prof);
+      void this._persistCharacter(prof);
+    }
     for (const [prof, timer] of this.#habitFlushTimers) {
       clearTimeout(timer);
       this.#habitFlushTimers.delete(prof);
@@ -588,7 +660,16 @@ export class MemoryStore {
     while (this.#loadingWorlds.size > 0 || this.#loadingCharacters.size > 0) {
       await Promise.allSettled([...this.#loadingWorlds.values(), ...this.#loadingCharacters.values()]);
     }
-    await Promise.allSettled([...this.#writeQueues.values()]);
+    while (this.#writeQueues.size > 0) {
+      await Promise.allSettled([...this.#writeQueues.values()]);
+    }
+    if (this.#transientReadFailures.size > 0) {
+      this._warn(
+        'memory_flush_transient_read_failures',
+        `Flush finished with ${this.#transientReadFailures.size} unresolved transient read failure(s).`,
+        { files: [...this.#transientReadFailures] },
+      );
+    }
   }
 
   async loadWorld(worldKey: any): Promise<any> {
@@ -815,7 +896,7 @@ export class MemoryStore {
     if (cleanKind === 'home' || cleanId === 'home') {
       w.home = { ...cleanPos, dimension: cleanDim, updatedAt: now, source };
     }
-    this._persistWorld(worldKey);
+    this._scheduleWorldPersist(worldKey);
     return { saved: true, landmark: structuredClone(record), home: w.home ? { ...w.home } : null };
   }
 
@@ -859,7 +940,7 @@ export class MemoryStore {
         stale: Boolean(stale),
       };
       w.containers[ENDER_CHEST_GLOBAL_KEY] = record;
-      this._persistWorld(worldKey);
+      this._scheduleWorldPersist(worldKey);
       return structuredClone(record);
     }
     // Remove ghost single-half entries when two chests merge into a double chest.
@@ -884,7 +965,7 @@ export class MemoryStore {
       stale: Boolean(stale),
     };
     w.containers[key] = record;
-    this._persistWorld(worldKey);
+    this._scheduleWorldPersist(worldKey);
     return structuredClone(record);
   }
 
@@ -919,7 +1000,7 @@ export class MemoryStore {
       if (idx >= 0) w.notes[idx] = entry;
       else w.notes.push(entry);
       if (w.notes.length > MAX_NOTES) w.notes = w.notes.slice(-MAX_NOTES);
-      this._persistWorld(worldKey);
+      this._scheduleWorldPersist(worldKey);
       return { saved: true, scope: 'world', entry: structuredClone(entry) };
     }
 
@@ -943,7 +1024,7 @@ export class MemoryStore {
     if (idx >= 0) c.lessons[idx] = entry;
     else c.lessons.push(entry);
     if (c.lessons.length > MAX_LESSONS) c.lessons = c.lessons.slice(-MAX_LESSONS);
-    this._persistCharacter(profile);
+    this._scheduleCharacterPersist(profile);
     return { saved: true, scope: 'character', entry: structuredClone(entry) };
   }
 
@@ -976,7 +1057,7 @@ export class MemoryStore {
       const prevCommits = w.commitments.length;
       w.commitments = w.commitments.filter((cm: any) => cm.id !== cleanId);
       removedWorld += prevCommits - w.commitments.length;
-      this._persistWorld(worldKey);
+      this._scheduleWorldPersist(worldKey);
     }
 
     if (scope === 'character' || scope === 'all') {
@@ -989,7 +1070,7 @@ export class MemoryStore {
         delete c.habits[cleanId];
         removedCharacter++;
       }
-      this._persistCharacter(profile);
+      this._scheduleCharacterPersist(profile);
     }
 
     return {
@@ -1083,7 +1164,7 @@ export class MemoryStore {
       if (w.project === null) this.#clearedProjects.add(key);
       else this.#clearedProjects.delete(key);
     }
-    this._persistWorld(key);
+    this._scheduleWorldPersist(key);
     return w.project ? structuredClone(w.project) : null;
   }
 
@@ -1111,7 +1192,7 @@ export class MemoryStore {
       delete w.stalls[keys[0]];
     }
     w.stalls[fp] = entry;
-    this._persistWorld(worldKey);
+    this._scheduleWorldPersist(worldKey);
     return structuredClone(entry);
   }
 
@@ -1137,7 +1218,7 @@ export class MemoryStore {
         cleared++;
       }
     }
-    if (cleared > 0) this._persistWorld(worldKey);
+    if (cleared > 0) this._scheduleWorldPersist(worldKey);
     return cleared;
   }
 
@@ -1185,7 +1266,7 @@ export class MemoryStore {
     };
     w.commitments.push(entry);
     if (w.commitments.length > MAX_COMMITMENTS) w.commitments = w.commitments.slice(-MAX_COMMITMENTS);
-    this._persistWorld(worldKey);
+    this._scheduleWorldPersist(worldKey);
     return structuredClone(entry);
   }
 
@@ -1202,7 +1283,7 @@ export class MemoryStore {
     entry.status = 'fulfilled';
     entry.evidence = structuredClone(evidence);
     entry.updatedAt = this.#clock();
-    this._persistWorld(worldKey);
+    this._scheduleWorldPersist(worldKey);
     return structuredClone(entry);
   }
 
@@ -1216,7 +1297,7 @@ export class MemoryStore {
     entry.status = 'cancelled';
     entry.cancelReason = typeof reason === 'string' ? reason : 'cancelled';
     entry.updatedAt = this.#clock();
-    this._persistWorld(worldKey);
+    this._scheduleWorldPersist(worldKey);
     return structuredClone(entry);
   }
 

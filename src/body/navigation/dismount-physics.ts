@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 const require=createRequire(import.meta.url);
-const installedBots=new WeakSet();
+const installedBots=new WeakMap<object, () => void>();
+const MAX_TRACKED_VEHICLES=256;
 let plugin: any;
 let climbablePhysicsMod: any;
 
@@ -64,9 +65,10 @@ function removePassenger(vehicle: any, passengerEntity: any) {
  * 1) `set_passengers` omitting the bot previously left `bot.vehicle` set without emitting `'dismount'`.
  * 2) `entityGone` is emitted on `bot`, whereas Mineflayer listened on `bot._client`.
  */
-export function installDismountFix(bot: any) {
-  if (!bot || installedBots.has(bot)) return bot;
-  installedBots.add(bot);
+export function installDismountFix(bot: any): () => void {
+  if (!bot || typeof bot !== 'object') return () => {};
+  const existingDispose = installedBots.get(bot);
+  if (existingDispose) return existingDispose;
   const passengersByVehicle=new Map<any, Set<any>>();
 
   const clearBotVehicle=(vehicle: any,entityId: any)=>{
@@ -80,7 +82,7 @@ export function installDismountFix(bot: any) {
     bot.emit?.('dismount',originalVehicle);
   };
 
-  bot._client?.on?.('set_passengers',({ entityId, passengers }: Record<string, any>={})=>{
+  const onSetPassengers=({ entityId, passengers }: Record<string, any>={})=>{
     const nextList=Array.isArray(passengers) ? passengers : [];
     const nextSet=new Set(nextList);
     const vehicle=entityId===-1 ? null : (bot.entities?.[entityId] ?? (bot.vehicle?.id===entityId ? bot.vehicle : null));
@@ -96,8 +98,17 @@ export function installDismountFix(bot: any) {
       prevIds.add(bot.entity.id);
     }
 
-    if (entityId!==-1 && nextList.length) passengersByVehicle.set(entityId,new Set(nextList));
-    else passengersByVehicle.delete(entityId);
+    if (entityId!==-1 && nextList.length) {
+      if (passengersByVehicle.has(entityId)) passengersByVehicle.delete(entityId);
+      while (passengersByVehicle.size>=MAX_TRACKED_VEHICLES) {
+        const oldest=passengersByVehicle.keys().next().value;
+        if (oldest===undefined) break;
+        passengersByVehicle.delete(oldest);
+      }
+      passengersByVehicle.set(entityId,new Set(nextList));
+    } else {
+      passengersByVehicle.delete(entityId);
+    }
 
     for (const id of prevIds) {
       if (nextSet.has(id)) continue;
@@ -112,9 +123,9 @@ export function installDismountFix(bot: any) {
     if (bot.entity && !nextSet.has(bot.entity.id)) {
       clearBotVehicle(vehicle,entityId);
     }
-  });
+  };
 
-  bot.on?.('entityGone',(entity: any)=>{
+  const onEntityGone=(entity: any)=>{
     if (!entity) return;
     passengersByVehicle.delete(entity.id);
     if (Array.isArray(entity.passengers)) {
@@ -128,13 +139,28 @@ export function installDismountFix(bot: any) {
       entity.vehicle=null;
     }
     clearBotVehicle(entity,entity.id);
-  });
+  };
 
-  for (const type of ['login','respawn']) {
-    bot.on?.(type,()=>{ passengersByVehicle.clear(); });
-  }
+  const onLifecycleReset=()=>{ passengersByVehicle.clear(); };
 
-  return bot;
+  bot._client?.on?.('set_passengers',onSetPassengers);
+  bot.on?.('entityGone',onEntityGone);
+  bot.on?.('login',onLifecycleReset);
+  bot.on?.('respawn',onLifecycleReset);
+
+  let disposed=false;
+  const dispose=()=>{
+    if (disposed) return;
+    disposed=true;
+    installedBots.delete(bot);
+    bot._client?.off?.('set_passengers',onSetPassengers);
+    bot.off?.('entityGone',onEntityGone);
+    bot.off?.('login',onLifecycleReset);
+    bot.off?.('respawn',onLifecycleReset);
+    passengersByVehicle.clear();
+  };
+  installedBots.set(bot,dispose);
+  return dispose;
 }
 
 export function createGuardedPhysicsPlugin() {

@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { renameWithRetry } from '../contracts/index.js';
+import { SCRIPT_CAPABILITIES, renameWithRetry } from '../contracts/index.js';
 import { computeDiagnosis, sanitizeMetricTag } from './metrics-report.js';
 
 export const TOKEN_ESTIMATION_NOTE =
@@ -15,7 +15,7 @@ const bodyPhases = ['lease_to_first_rpc_ms', 'lease_to_first_input_ms', 'stall_w
 const zeros = (names: readonly string[]): Record<string, number> => Object.fromEntries(names.map(name => [name, 0]));
 const nonnegative = (n: unknown): n is number => Number.isFinite(n) && (n as number) >= 0;
 const chars = (n: unknown): number => nonnegative(n) ? n : 0;
-const READ_CAPABILITIES = new Set(['mc.observe', 'mc.find', 'mc.wait', 'mc.say']);
+const READ_CAPABILITIES = new Set(SCRIPT_CAPABILITIES.filter((c) => c.kind === 'read').map((c) => c.id));
 const PRE_SEND_ERROR_CODES = new Set([
   'BAD_ARGUMENT',
   'POLICY_DENIED',
@@ -204,7 +204,8 @@ export class MetricsTracker {
   recentIssues: Array<Record<string, any>>;
   _lastFlushAt: number;
   _flushTimer: ReturnType<typeof setTimeout> | null;
-  _flushing: Promise<void> | null;
+  _flushChain: Promise<void>;
+  _flushInFlight: number;
 
   constructor({ metricsPath = null, flushIntervalMs = 5000, clock = Date.now }: { metricsPath?: string | null; flushIntervalMs?: number; clock?: () => number } = {}) {
     this.metricsPath = metricsPath;
@@ -348,7 +349,8 @@ export class MetricsTracker {
     this.recentIssues = [];
     this._lastFlushAt = 0;
     this._flushTimer = null;
-    this._flushing = null;
+    this._flushChain = Promise.resolve();
+    this._flushInFlight = 0;
   }
 
   _bucket(map: Map<string, RollingStats>, key: string): RollingStats {
@@ -360,14 +362,14 @@ export class MetricsTracker {
     return stats;
   }
 
-  _incBounded(obj: Record<string, number>, key: string | null | undefined, cap = MAX_REASON_KEYS): void {
-    if (!key) return;
+  _incBounded(obj: Record<string, number>, key: string | null | undefined, cap = MAX_REASON_KEYS, delta = 1): void {
+    if (!key || !Number.isFinite(delta) || delta <= 0) return;
     if (Object.hasOwn(obj, key)) {
-      obj[key]++;
+      obj[key] += delta;
     } else if (Object.keys(obj).length < cap - 1) {
-      obj[key] = 1;
+      obj[key] = delta;
     } else {
-      obj.__other__ = (obj.__other__ ?? 0) + 1;
+      obj.__other__ = (obj.__other__ ?? 0) + delta;
     }
   }
 
@@ -469,8 +471,7 @@ export class MetricsTracker {
 
   recordError(code: unknown): void {
     if (!code) return;
-    const key = String(code);
-    this.errorCodes[key] = (this.errorCodes[key] ?? 0) + 1;
+    this._incBounded(this.errorCodes, String(code));
   }
 
   recordToolCall({
@@ -501,7 +502,7 @@ export class MetricsTracker {
     this.runtimeState.raw_chars += chars(rawChars ?? fullChars);
     this.runtimeState.projected_chars += chars(projectedChars ?? fullChars);
     this.runtimeState.emitted_chars += chars(emittedChars);
-    if (fullReason) this.fullRenderReasons[fullReason] = (this.fullRenderReasons[fullReason] ?? 0) + 1;
+    if (fullReason) this._incBounded(this.fullRenderReasons, String(fullReason));
   }
 
   recordStdioEmit({ frames = 1, chars: emittedChars = 0, bytes = 0 }: Record<string, any> = {}): void {
@@ -842,9 +843,10 @@ export class MetricsTracker {
     }
     if (errorCode) {
       this.recordError(errorCode);
-      if (!this.capabilityErrors.has(id)) this.capabilityErrors.set(id, Object.create(null));
-      const row = this.capabilityErrors.get(id)!;
-      row[errorCode] = (row[errorCode] ?? 0) + 1;
+      const capErrKey = this.capabilityErrors.has(id) || this.capabilityErrors.size < MAX_REASON_KEYS - 1 ? id : '__other__';
+      if (!this.capabilityErrors.has(capErrKey)) this.capabilityErrors.set(capErrKey, Object.create(null));
+      const row = this.capabilityErrors.get(capErrKey)!;
+      this._incBounded(row, String(errorCode));
     } else if ((flags || isKnownRejected) && id) {
       if (flags?.blocked || flags?.partial || isUnconfirmedOutcome || isKnownRejected) {
         let row = this.capabilityOutcomes.get(id);
@@ -915,8 +917,11 @@ export class MetricsTracker {
     }
     this.reflex.timing.record(durationMs, failed);
     if (action) {
-      const key = String(action);
-      const entry = this.reflex.actions[key] ?? (this.reflex.actions[key] = {
+      const rawKey = String(action);
+      const actionKey = Object.hasOwn(this.reflex.actions, rawKey) || Object.keys(this.reflex.actions).length < MAX_REASON_KEYS - 1
+        ? rawKey
+        : '__other__';
+      const entry = this.reflex.actions[actionKey] ?? (this.reflex.actions[actionKey] = {
         calls: 0,
         succeeded: 0,
         failed: 0,
@@ -925,13 +930,13 @@ export class MetricsTracker {
       entry.calls++;
       entry[result]=(entry[result] ?? 0)+1;
       if (isPreempted) {
-        this.reflex.preempted_actions[key] = (this.reflex.preempted_actions[key] ?? 0) + 1;
+        this._incBounded(this.reflex.preempted_actions, rawKey);
       }
       if (tier !== null) entry.last_tier = tier;
     }
     if (failed) {
       const code = String(errorCode ?? outcome ?? 'FAILED');
-      this.reflex.failures[code] = (this.reflex.failures[code] ?? 0) + 1;
+      this._incBounded(this.reflex.failures, code);
       this._pushRing(this.recentIssues, MAX_RECENT_ISSUES, {
         at: new Date(this.clock()).toISOString(),
         job_id: null,
@@ -952,7 +957,7 @@ export class MetricsTracker {
     const n = Number.isFinite(count) && count > 0 ? Math.floor(count) : 1;
     this.reflex.backoff_suppressions += n;
     const key = String(reason || 'unknown');
-    this.reflex.backoff_reasons[key] = (this.reflex.backoff_reasons[key] ?? 0) + n;
+    this._incBounded(this.reflex.backoff_reasons, key, MAX_REASON_KEYS, n);
   }
 
   recordReturnEvent({ event, reason = null }: Record<string, any> = {}): void {
@@ -961,8 +966,7 @@ export class MetricsTracker {
     else if (event === 'cancelled') {
       this.reflex.leash_returns.cancelled++;
       if (reason) {
-        const key = String(reason);
-        this.reflex.leash_returns.cancel_reasons[key] = (this.reflex.leash_returns.cancel_reasons[key] ?? 0) + 1;
+        this._incBounded(this.reflex.leash_returns.cancel_reasons, String(reason));
       }
     }
   }
@@ -986,8 +990,7 @@ export class MetricsTracker {
       this.progressReports.unconfirmed_coord_reports += unconfirmedCount;
     }
     if (firstBlockerCode) {
-      const key = String(firstBlockerCode);
-      this.progressReports.first_blockers[key] = (this.progressReports.first_blockers[key] ?? 0) + 1;
+      this._incBounded(this.progressReports.first_blockers, String(firstBlockerCode));
     }
   }
 
@@ -1213,7 +1216,7 @@ export class MetricsTracker {
   scheduleFlush(snapshotBuilder: (opts?: Record<string, any>) => any): void {
     if (!this.metricsPath) return;
     const elapsed = this.clock() - this._lastFlushAt;
-    if (elapsed >= this.flushIntervalMs && !this._flushing) {
+    if (elapsed >= this.flushIntervalMs && this._flushInFlight === 0) {
       this.flushNow(snapshotBuilder).catch(() => {});
       return;
     }
@@ -1233,11 +1236,9 @@ export class MetricsTracker {
       this._flushTimer = null;
     }
     if (!this.metricsPath) return;
-    if (this._flushing) {
-      await this._flushing.catch(() => {});
-    }
-    const work = (async () => {
-      const target = this.metricsPath!;
+    const target = this.metricsPath;
+    this._flushInFlight++;
+    const run = this._flushChain.catch(() => {}).then(async () => {
       const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
       try {
         await mkdir(dirname(target), { recursive: true, mode: 0o700 });
@@ -1246,13 +1247,11 @@ export class MetricsTracker {
         this._lastFlushAt = this.clock();
       } catch {
         await unlink(tmp).catch(() => {});
+      } finally {
+        this._flushInFlight = Math.max(0, this._flushInFlight - 1);
       }
-    })();
-    this._flushing = work;
-    try {
-      await work;
-    } finally {
-      if (this._flushing === work) this._flushing = null;
-    }
+    });
+    this._flushChain = run;
+    await run;
   }
 }

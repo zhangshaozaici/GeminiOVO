@@ -4,6 +4,34 @@ import { diffSlotSnapshots, extractItemDamage } from './inventory/player-slots.j
 import { key as cellKey } from './navigation/terrain.js';
 import { notSent } from './placement-verifier.js';
 
+const MAX_WINDOW_TITLE_LEN = 128;
+
+function sanitizeWindowTitle(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, '').trim();
+  return cleaned.length > MAX_WINDOW_TITLE_LEN ? cleaned.slice(0, MAX_WINDOW_TITLE_LEN) : cleaned;
+}
+
+function isReflexSuspensionReason(reason: unknown): boolean {
+  if (reason === 'paused_by_reflex') return true;
+  if (!reason || typeof reason !== 'object') return false;
+  const r = reason as { code?: unknown; message?: unknown; details?: { reason?: unknown } };
+  if (r.details?.reason === 'paused_by_reflex') return true;
+  if (r.code === E.INTERRUPTED && typeof r.message === 'string') {
+    return r.message === 'Paused by reflex.' || r.message === 'Body write interrupted by reflex.';
+  }
+  return false;
+}
+
+function isReflexSuspensionError(err: unknown, signal: AbortSignal | null | undefined): boolean {
+  if (isReflexSuspensionReason(err)) return true;
+  if (signal?.aborted && isReflexSuspensionReason(signal.reason)) {
+    if (err instanceof ContractError && err.code === E.INTERRUPTED) return true;
+    if (err === signal.reason) return true;
+  }
+  return false;
+}
+
 export function createMutationRecord() {
   const mutations: any[] = [];
   let observedPose: any = null, edits = {};
@@ -752,6 +780,7 @@ export class ActionTxnManager {
             resolveWait('settled');
           }
         }, g);
+        graceTimer.unref?.();
       }
     };
 
@@ -891,7 +920,7 @@ export class ActionTxnManager {
       latestWireWindow = {
         id: p.windowId,
         rawType: p.inventoryType ?? p.windowType ?? null,
-        title: typeof p.windowTitle === 'string' ? p.windowTitle : (p.windowTitle?.toString?.() ?? null),
+        title: sanitizeWindowTitle(typeof p.windowTitle === 'string' ? p.windowTitle : (p.windowTitle?.toString?.() ?? null)),
       };
     };
     const onWindowOpen = (win: any) => {
@@ -902,7 +931,7 @@ export class ActionTxnManager {
         id: win.id,
         generation,
         type,
-        title: typeof win.title === 'string' ? win.title : (latestWireWindow?.title ?? null),
+        title: sanitizeWindowTitle(typeof win.title === 'string' ? win.title : (latestWireWindow?.title ?? null)),
         slotCount: Array.isArray(win.slots) ? win.slots.length : null,
       };
       observed.windowOpenPending = false;
@@ -943,6 +972,8 @@ export class ActionTxnManager {
       waitEnded = true;
       if (!settled) {
         settled = true;
+        clearTimeout(graceTimer);
+        clearTimeout(mainTimer);
         resolveWait('aborted');
       }
     };
@@ -1124,9 +1155,16 @@ export class ActionTxnManager {
       if (fenceHandle) placementVerifier?.beginExternalGeometry?.(fenceHandle);
 
       let dispatchResult;
+      const startInputsSent = mutationRecord?.inputsSent ?? 0;
       try {
         if (!sending && !sent && softYieldSignal?.aborted) {
           throw makeSoftYieldError();
+        }
+        if (!sending && !sent && signal?.aborted) {
+          const abortErr = signal.reason instanceof ContractError
+            ? signal.reason
+            : new ContractError(E.INTERRUPTED, 'Transaction aborted before dispatch.');
+          throw notSent(abortErr);
         }
         sending = true;
         mutation = mutationRecord?.beginMutation({
@@ -1136,10 +1174,23 @@ export class ActionTxnManager {
         if (fenceHandle) fenceHandle.mutation = mutation;
         dispatchResult = await send(input);
       } catch (err: any) {
-        if (err?.details?.dispatch === 'notSent') {
-          rejectMutation(err.details.reason ?? 'not_sent');
+        const hasObservedEffect =
+          observedBlocksByKey.size > 0 ||
+          observed.changedSlots.length > 0 ||
+          Boolean(observed.windowOpened || observed.windowOpenPending || observed.vitalsDelta || observed.entityDelta || observed.slept);
+        const reflexPreSend =
+          isReflexSuspensionError(err, signal) &&
+          (mutationRecord == null || (mutationRecord.inputsSent ?? 0) === startInputsSent) &&
+          !hasObservedEffect;
+        const cleanPreSend =
+          err?.details?.dispatch === 'notSent' ||
+          (err?.details?.effects === FX.CONFIRMED &&
+            (err?.details?.reason === 'aborted_clean' || err?.details?.rejected === true)) ||
+          reflexPreSend;
+        if (cleanPreSend) {
+          rejectMutation(err?.details?.reason ?? (reflexPreSend ? 'paused_by_reflex' : 'not_sent'));
           if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-          throw err;
+          throw err?.details?.dispatch === 'notSent' || err?.details?.effects === FX.CONFIRMED ? err : notSent(err);
         }
         sent = true;
         const fenced = fenceHandle && body.epoch === epoch && placementVerifier?.holdExternalWrite(fenceHandle);
@@ -1209,12 +1260,15 @@ export class ActionTxnManager {
         };
       }
 
+      const isReflexPause = Boolean(signal?.aborted && isReflexSuspensionReason(signal.reason));
+      const canConfirmOnSettle = !signal?.aborted || isReflexPause;
+
       // Refresh slot diff one final time on settle if ledger exists and scope is intact.
       if (!claimedMatch && isScopeValid()) {
         if (invCapture) {
           if (
             isScopeValid() &&
-            !signal?.aborted &&
+            canConfirmOnSettle &&
             (inventoryObserved ||
               (ledger && (ledger.seq > startInventorySeq || ledger.craftingSeq > startCraftingSeq || ledger.armorSeq > startArmorSeq)))
           ) {
@@ -1271,7 +1325,7 @@ export class ActionTxnManager {
           const candidates = inventoryObserved && isScopeValid()
             ? placementVerifier.peekExternalInvTokens({ sinceTokenId: invCapture.startTokenSeq })
             : [];
-          if (isScopeValid() && !signal?.aborted) {
+          if (isScopeValid() && canConfirmOnSettle) {
             const pick = selectMinimalTokens(candidates, (toks: any) =>
               evaluateMatch({ ...observed, changedSlots: toks.map(cloneSlotDiff) }).matched
             );
@@ -1293,7 +1347,7 @@ export class ActionTxnManager {
           }
         } else {
           const verdict = evaluateMatch(observed);
-          if (verdict.matched && isScopeValid() && !signal?.aborted) {
+          if (verdict.matched && isScopeValid() && canConfirmOnSettle) {
             if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
             return confirmed({
               dispatch: 'sent',
@@ -1304,6 +1358,23 @@ export class ActionTxnManager {
               fencedCells: [],
             });
           }
+        }
+        const hasObservedEffect =
+          observed.changedBlocks.length > 0 ||
+          observed.changedSlots.length > 0 ||
+          Boolean(observed.windowOpened || observed.windowOpenPending || observed.vitalsDelta || observed.entityDelta || observed.slept);
+        if (isReflexPause && isScopeValid() && mutationRecord != null && (mutationRecord.inputsSent ?? 0) === startInputsSent && !hasObservedEffect) {
+          rejectMutation('paused_by_reflex');
+          if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
+          return {
+            dispatch: 'notSent',
+            effects: FX.CONFIRMED,
+            goalMet: false,
+            observed: structuredClone(observed),
+            missingEvidence: [],
+            fencedCells: [],
+            reason: 'paused_by_reflex',
+          };
         }
         const verdict = evaluateMatch(observed);
         const reason = invalidatedReason
@@ -1336,7 +1407,7 @@ export class ActionTxnManager {
       }
 
       // Open (unmatched) action path: report whatever authoritative deltas arrived.
-      if (isScopeValid() && !signal?.aborted && hasRelevantObservedDiff(observed, { writeCells, watchSlotSet })) {
+      if (isScopeValid() && canConfirmOnSettle && hasRelevantObservedDiff(observed, { writeCells, watchSlotSet })) {
         if (invCapture && writeCells.length === 0) {
           const candidates = inventoryObserved
             ? placementVerifier.peekExternalInvTokens({ sinceTokenId: invCapture.startTokenSeq })
@@ -1357,6 +1428,24 @@ export class ActionTxnManager {
         });
       }
 
+      const hasObservedOpenEffect =
+        observed.changedBlocks.length > 0 ||
+        observed.changedSlots.length > 0 ||
+        Boolean(observed.windowOpened || observed.windowOpenPending || observed.vitalsDelta || observed.entityDelta || observed.slept);
+      if (isReflexPause && isScopeValid() && mutationRecord != null && (mutationRecord.inputsSent ?? 0) === startInputsSent && !hasObservedOpenEffect) {
+        rejectMutation('paused_by_reflex');
+        if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
+        return {
+          dispatch: 'notSent',
+          effects: FX.CONFIRMED,
+          goalMet: false,
+          observed: structuredClone(observed),
+          missingEvidence: [],
+          fencedCells: [],
+          reason: 'paused_by_reflex',
+        };
+      }
+
       const reason = invalidatedReason
         ? invalidatedReason
         : body.epoch !== epoch
@@ -1368,7 +1457,7 @@ export class ActionTxnManager {
               : 'missing_server_receipt';
       const fenced = fenceHandle && isScopeValid() && placementVerifier?.holdExternalWrite(fenceHandle);
       if (!fenced && fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-      return {
+      const openUnknownRes: Record<string, unknown> = {
         dispatch: 'sent',
         effects: FX.UNKNOWN,
         goalMet: false,
@@ -1377,6 +1466,13 @@ export class ActionTxnManager {
         fencedCells: fenced ? writeCells.map((p) => ({ ...p })) : [],
         reason,
       };
+      if (mutation && writeCells.length === 0) {
+        Object.defineProperty(openUnknownRes, '_settleAbortedClean', {
+          value: () => { rejectMutation('aborted_clean'); },
+          enumerable: false,
+        });
+      }
+      return openUnknownRes;
     } finally {
       invCapture?.end();
       cleanupListeners();

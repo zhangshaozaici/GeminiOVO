@@ -829,3 +829,40 @@ test('PlanRunner: combat/reflex pause, unknown fencing, owner_hold, shared budge
   }
   assert.deepEqual([lastTend.blocker.reason, lastTend.blocker.requires_revision], ['stall_deferred', true]);
 });
+
+test('MissionSupervisor softYield and stop wake reflex-pause Promise.race waiters immediately without hanging', async () => {
+  for (const mode of ['softYield', 'stop']) {
+    const pauseDeferred = Promise.withResolvers();
+    let pauseCalls = 0;
+    const sup = makeSup({
+      wallMs: 10_000,
+      run: async () => makeSeg({ status: 'ok', remaining: 0, confirmed: { coal: 1 } }),
+    });
+    const handle = sup.start(
+      { playbook: 'gather', params: { item: 'coal', net_gain: 1 } },
+      {
+        dispatch: async () => ({ status: 'ok', effects: FX.CONFIRMED }),
+        waitForResume: () => {
+          pauseCalls++;
+          return pauseDeferred.promise;
+        },
+      },
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(pauseCalls >= 1, `expected supervisor to enter reflex pause before ${mode}`);
+    const t0 = Date.now();
+    handle[mode]({ reason: 'owner_query_yield' });
+    let timer;
+    const outcome = await Promise.race([
+      handle.done.then((res) => ({ kind: 'done', res })),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ kind: 'hung' }), 250);
+      }),
+    ]);
+    clearTimeout(timer);
+    pauseDeferred.resolve();
+    assert.equal(outcome.kind, 'done', `${mode}() hung waiting on reflex pausePromise`);
+    assert.equal(outcome.res.state, 'stopped');
+    assert.ok(Date.now() - t0 < 250, `${mode}() did not wake promptly`);
+  }
+});

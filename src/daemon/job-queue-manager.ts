@@ -1024,7 +1024,7 @@ export const jobQueueManagerMethods = {
       } else {
         if (job.lease) this.arbiter.revoke(job.lease,{ preserveOverlay:job.preserveOverlay, reason }).catch(()=>{});
         else if (!preserveOverlay && this.arbiter.lease) this.arbiter.revoke(this.arbiter.lease,{ reason }).catch(()=>{});
-        job.handle?.stop?.();
+        Promise.resolve(job.handle?.stop?.()).catch(()=>{});
       }
     } else if (!preserveOverlay && this.arbiter.lease && this.arbiter.lease!==job.lease) {
       this.arbiter.revoke(this.arbiter.lease,{ reason }).catch(()=>{});
@@ -1046,17 +1046,17 @@ export const jobQueueManagerMethods = {
     }
     const handle=job.plan ? job.stepHandle : job.handle;
     if (typeof handle?.softYield==='function') {
-      handle.softYield({ reason:'owner_query_yield', querySeq:job.yieldQuerySeq });
+      Promise.resolve(handle.softYield({ reason:'owner_query_yield', querySeq:job.yieldQuerySeq })).catch(()=>{});
       return;
     }
     const pendingWrite=job.lease?.write;
     if (!pendingWrite) {
-      handle?.stop?.();
+      Promise.resolve(handle?.stop?.()).catch(()=>{});
       return;
     }
     const stopAfterWrite=()=>{
       if (!job.receipt && !job.stopping) {
-        handle?.stop?.();
+        Promise.resolve(handle?.stop?.()).catch(()=>{});
       }
     };
     pendingWrite.then(stopAfterWrite,stopAfterWrite);

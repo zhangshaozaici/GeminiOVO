@@ -54,9 +54,14 @@ const MAX_COMPLETED_JOBS = 200;
 const MAX_REQUESTS = 500;
 const MAX_DELIVERED_JOBS = 500;
 const MAX_REPLIED_QUERY_SEQS = 512;
+const MAX_INBOUND_CHAT_CHARS = 256;
 const REFLEX_FAST_SETTLE_MS = 250;
 const BODY_RESERVATION_MS = 30_000;
 const PERMANENT_DISCONNECT_RE = /auth|ban|banned|duplicate|already logged|version|mismatch|whitelist|kick/i;
+
+function sanitizeInboundChatText(raw: unknown): string {
+  return String(raw ?? '').replace(/[\x00-\x1f\x7f]/g, '').slice(0, MAX_INBOUND_CHAT_CHARS);
+}
 
 export interface DaemonCoreOptions {
   body?: any;
@@ -152,6 +157,7 @@ export class DaemonCore implements DaemonHost {
   processedAfter: Map<string, number>;
   _phaseWaiters: Set<() => void>;
   _admissionWaiters: Set<() => void>;
+  _cleanupChain: Promise<void>;
   _reconnectTimer: ReturnType<typeof setTimeout> | null;
   _reconnectAttempts: number;
   _closed: boolean;
@@ -210,6 +216,26 @@ export class DaemonCore implements DaemonHost {
     this.syncWaitMs=Math.min(syncWaitMs,LIMITS.RUN_SCRIPT_SYNC_WAIT_MS);
     this.metrics=metrics ?? new MetricsTracker({ metricsPath });
     this.trace=trace ?? new FlightRecorder({ tracePath, getEpoch:()=>this.epoch });
+    const recordOverrideLoaded = (details: Array<{ name: string; path: string; sha256: string }>) => {
+      if (!Array.isArray(details) || details.length === 0) return;
+      this.trace.record({
+        cat: 'queue',
+        event: 'playbook_override_loaded',
+        level: 'warn',
+        ok: true,
+        detail: {
+          count: details.length,
+          overrides: details.map((d) => ({ name: d.name, sha256: d.sha256 })),
+        },
+      });
+    };
+    if (this.runner && typeof this.runner === 'object' && 'onOverrideLoaded' in this.runner) {
+      const prevOnOverride = typeof this.runner.onOverrideLoaded === 'function' ? this.runner.onOverrideLoaded : null;
+      this.runner.onOverrideLoaded = (details: Array<{ name: string; path: string; sha256: string }>) => {
+        recordOverrideLoaded(details);
+        prevOnOverride?.(details);
+      };
+    }
     this.recordPhase=(phase,ms)=>this.metrics.recordPhaseTiming(phase,ms);
     this.recordBodyState=state=>this.metrics.recordBodyState(state);
     this.handoverSince=null;
@@ -279,12 +305,13 @@ export class DaemonCore implements DaemonHost {
         };
       },
       getOverrideDir:()=>this.playbookOverrideDir,
+      onOverrideLoaded: recordOverrideLoaded,
     });
     this.instanceId=randomUUID(); this.epoch=0; this.state=C.OFFLINE;
     this.deliveredJobs=new Set(); this.issuedSyncReceipts=new Map(); this.jobs=new Map(); this.requests=new Map(); this.trackers=new Map(); this.controller=null;
     this.plans=new Map();
     this.processedAfter=new Map();
-    this._phaseWaiters=new Set(); this._admissionWaiters=new Set(); this._reconnectTimer=null; this._reconnectAttempts=0; this._closed=false; this._boundBody=null;
+    this._phaseWaiters=new Set(); this._admissionWaiters=new Set(); this._cleanupChain=Promise.resolve(); this._reconnectTimer=null; this._reconnectAttempts=0; this._closed=false; this._boundBody=null;
     this._activeReflex=null; this._queuedReflex=null; this._reflexTransition=null;
     this._bodyReadiness=null; this._bodyReadinessReason=null;
     this.onDrop=(pkt: Record<string, any> = {})=>{
@@ -324,10 +351,11 @@ export class DaemonCore implements DaemonHost {
       const role=typeof this.owners.getRole==='function'
         ? this.owners.getRole(msg)
         : (this.owners.isOwner(msg) ? 'owner' : 'stranger');
-      const text=String(msg.text ?? '');
+      const text=sanitizeInboundChatText(msg.text);
+      const safeMsg=text===msg.text ? msg : { ...msg, text };
       if (role!=='owner') {
         const social=this.state===C.READY
-          ? this.ownerChat.handleSocialChat(msg,{ role,memoryStore:this.memoryStore,worldKey:this._activeWorldKey() })
+          ? this.ownerChat.handleSocialChat(safeMsg,{ role,memoryStore:this.memoryStore,worldKey:this._activeWorldKey() })
           : null;
         this.trace.record({
           cat:'chat', event:'inbound', ok:true,
@@ -337,10 +365,11 @@ export class DaemonCore implements DaemonHost {
           name:msg.name,
           text,
           role,
+          untrusted:true,
           ...(msg.whisper && { channel:'whisper' }),
           ...(social?.decision && { social_decision:social.decision }),
           ...(social?.commitmentRequest && { commitment_request:social.commitmentRequest }),
-        },{ noise:true,foldKey:JSON.stringify(['chat',msg.name,msg.text]) });
+        },{ noise:true,foldKey:JSON.stringify(['chat',msg.name,text]) });
         this._checkProjectWait({ name:msg.name,text });
         return;
       }
@@ -352,31 +381,32 @@ export class DaemonCore implements DaemonHost {
         detail:{ speaker:msg.name, len:text.length },
       });
       if (order==='stop') {
-        const event=this.events.append('query',{ name:msg.name,text,local_acked:false,owner_intent:order });
-        this._executeLocalOwnerHalt(event,msg);
+        const event=this.events.append('query',{ name:msg.name,text,untrusted:true,local_acked:false,owner_intent:order });
+        this._executeLocalOwnerHalt(event,safeMsg);
         return;
       }
       if (!order) this.metrics.recordCompanionChat({ kind:'non_directive',duringJob:Boolean(this.active && !this.active.stopping && !this.active.yieldRequested) });
-      this.ownerChat.handleOwnerOffer(msg);
-      const prep: any=this.ownerChat.prepareOwnerQuery(msg,{ epoch:msg.epoch, isSpawning:this.state===C.SPAWNING, order });
+      this.ownerChat.handleOwnerOffer(safeMsg);
+      const prep: any=this.ownerChat.prepareOwnerQuery(safeMsg,{ epoch:msg.epoch, isSpawning:this.state===C.SPAWNING, order });
       const localAnswered=Boolean(prep.local_acked && (prep.answered ?? prep.local_answered ?? (prep.kind==='tier1')));
       const event=this.events.append('query',{
         name:msg.name,
         text,
+        untrusted:true,
         ...(order && { owner_intent:order }),
         local_acked:Boolean(prep.local_acked),
         local_answered:localAnswered,
         ...(prep.tier1Answered && { local_answer_pending:true }),
         ...(prep.local_ack_text ? { local_ack_text:prep.local_ack_text } : {}),
       });
-      this.ownerChat.afterQueryAppended(event,msg,prep);
+      this.ownerChat.afterQueryAppended(event,safeMsg,prep);
       if (!order) this._checkProjectWait({ name:msg.name,text });
       if (order==='directive') {
         this._wakeAdmissionWaiters();
         if (this.jobQueue.length>0 && !this.queuePaused) {
           this._pauseQueue('owner_query_yield',{ querySeq:event?.seq ?? null });
         }
-        if (this.active) this._requestOwnerSoftYield(this.active,event,msg);
+        if (this.active) this._requestOwnerSoftYield(this.active,event,safeMsg);
       }
     };
     this.onVitalTrapped=(evt: Record<string, any> = {})=>{
@@ -469,13 +499,19 @@ export class DaemonCore implements DaemonHost {
           ...(deathAdvisories?{ advisories:deathAdvisories }:{}),
         },{ noise:false });
         const next=this.epoch;
+        const activeJob=this.active;
         const lease=this.arbiter.lease;
         const paused=this.arbiter.pausedLease;
-        const cleanup=Promise.all([
-          this.active && this.cancel(this.active,{ reason:REVOKE_REASONS.STALE }),
-          lease && this.arbiter.revoke(lease,{ reason:REVOKE_REASONS.STALE }),
-          paused && paused!==lease && this.arbiter.revoke(paused,{ reason:REVOKE_REASONS.STALE }),
-        ]);
+        if (lease && !lease.signal.aborted) lease.controller.abort();
+        if (paused && paused!==lease && !paused.signal.aborted) paused.controller.abort();
+        const cleanup=this._cleanupChain.catch(()=>{}).then(async ()=>{
+          await Promise.all([
+            activeJob && !activeJob.receipt && Promise.resolve(this.cancel(activeJob,{ reason:REVOKE_REASONS.STALE })).catch(()=>{}),
+            lease && this.arbiter.revoke(lease,{ reason:REVOKE_REASONS.STALE }),
+            paused && paused!==lease && this.arbiter.revoke(paused,{ reason:REVOKE_REASONS.STALE }),
+          ]);
+        });
+        this._cleanupChain=cleanup.catch(()=>{});
         if (type==='death') { cleanup.catch(()=>{}); return; }
         Promise.all([cleanup,Promise.resolve().then(()=>this.body.waitForSpawn(next))]).then(()=>{
           if (this.epoch!==next || this.state!==C.SPAWNING) return;
@@ -1454,7 +1490,9 @@ export class DaemonCore implements DaemonHost {
         if (!hasActiveOverlay) {
           this._syncStopLatch('cancelTask',now);
         }
-        this.cancel(job,{ preserveOverlay:true });
+        Promise.resolve(this.cancel(job,{ preserveOverlay:true })).catch((err: unknown)=>{
+          this.trace.record({ cat:'queue', event:'cancel_error', level:'warn', job_id:job?.id ?? null, ok:false, reason:normalizeError(err).code });
+        });
         return stopping;
       }
       this._cancelPendingOwnerAcks({ clearAll:true });
@@ -1492,7 +1530,10 @@ export class DaemonCore implements DaemonHost {
         }
         return { state:J.STOPPED };
       }
-      this.cancel(job,{ reason:REVOKE_REASONS.STOPPED }); return { state:'stopping',job_id:job.id };
+      Promise.resolve(this.cancel(job,{ reason:REVOKE_REASONS.STOPPED })).catch((err: unknown)=>{
+        this.trace.record({ cat:'queue', event:'cancel_error', level:'warn', job_id:job?.id ?? null, ok:false, reason:normalizeError(err).code });
+      });
+      return { state:'stopping',job_id:job.id };
     }
     if (name==='say') return this.once(args.request_id,JSON.stringify([name,args.text,args.reply_to ?? null]),()=>{
       this.ready(); this.controller??=client;

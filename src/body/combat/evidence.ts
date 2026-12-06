@@ -3,6 +3,8 @@ import { assertLegalCombatTarget } from '../../policy/entity-policy.js';
 import { sourceId } from '../world/driver-helpers.js';
 import { ProjectileShotTracker, RANGED_DAMAGE_TYPES } from './projectile-763.js';
 
+const MAX_RETIRED_IDS = 1024;
+
 const DEFAULT_MELEE_ATTACK_TYPES = Object.freeze(new Set([
   'player_attack',
   'melee',
@@ -475,7 +477,14 @@ export class CombatEvidenceTracker {
    */
   onEntityRemoved({ epoch, entityId, entityUuid = null, reason = 'entity_removed' }: Record<string, any> = {}) {
     if (epoch != null && entityId != null) {
-      this._retiredIds.set(this._idKey(epoch, entityId), { entityUuid });
+      const retiredKey = this._idKey(epoch, entityId);
+      if (this._retiredIds.has(retiredKey)) this._retiredIds.delete(retiredKey);
+      while (this._retiredIds.size >= MAX_RETIRED_IDS) {
+        const oldest = this._retiredIds.keys().next().value;
+        if (oldest === undefined) break;
+        this._retiredIds.delete(oldest);
+      }
+      this._retiredIds.set(retiredKey, { entityUuid });
     }
     const b = this._bound;
     if (!b || b.epoch !== epoch || b.entityId !== entityId) return { matched: false };
@@ -581,9 +590,25 @@ export function combatEpisodeEvidence(store: any, { driver, session, bot, epoch,
       return { confirmedHits: attempts.filter((attempt: any) => attempt.credited).length,
         killed: primary?.summary().killed ?? false, killCredit: primary?.killCreditFor(attempts) ?? null };
     },
+    dispose() {
+      state.detach();
+    },
   };
   const removals: Array<() => void> = [];
-  const state = { session, epoch, generation, clock, router, detach: () => removals.splice(0).forEach(fn => fn()) };
+  let detached = false;
+  const detach = () => {
+    if (detached) return;
+    detached = true;
+    if (episodes.get(store) === state) episodes.delete(store);
+    bindings.clear();
+    if (Array.isArray(session?.removers)) {
+      const idx = session.removers.indexOf(detach);
+      if (idx !== -1) session.removers.splice(idx, 1);
+    }
+    for (const fn of removals.splice(0)) fn();
+  };
+  const state = { session, epoch, generation, clock, router, detach };
+  if (Array.isArray(session?.removers)) session.removers.push(detach);
   episodes.set(store, state);
   const watch = (emitter: any, name: any, fn: any) => {
     if (!emitter?.prependListener || !emitter.removeListener) return;

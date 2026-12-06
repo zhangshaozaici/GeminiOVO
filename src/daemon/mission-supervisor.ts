@@ -78,6 +78,7 @@ export class MissionSupervisor {
   getOverrideDir: () => string | undefined;
   getMemoryStore: () => any;
   getWorldKey: () => string;
+  onOverrideLoaded: ((details: Array<{ name: string; path: string; sha256: string }>) => void) | null;
   stallThreshold: number;
   wallMs: number;
   maxWriteCalls: number | undefined;
@@ -96,6 +97,7 @@ export class MissionSupervisor {
     overrideDir,
     getMemoryStore = null,
     getWorldKey = null,
+    onOverrideLoaded = null,
     stallThreshold = 3,
     wallMs = LIMITS.RUN_SCRIPT_WALL_MS,
     maxWriteCalls,
@@ -109,6 +111,7 @@ export class MissionSupervisor {
     overrideDir?: string;
     getMemoryStore?: any;
     getWorldKey?: any;
+    onOverrideLoaded?: ((details: Array<{ name: string; path: string; sha256: string }>) => void) | null;
     stallThreshold?: number;
     wallMs?: number;
     maxWriteCalls?: number;
@@ -123,6 +126,7 @@ export class MissionSupervisor {
       : () => (overrideDir ?? process.env.GEMINI_OVO_PLAYBOOK_OVERRIDE_DIR ?? undefined);
     this.getMemoryStore = typeof getMemoryStore === 'function' ? getMemoryStore : () => getMemoryStore;
     this.getWorldKey = typeof getWorldKey === 'function' ? getWorldKey : () => (getWorldKey ?? 'local');
+    this.onOverrideLoaded = typeof onOverrideLoaded === 'function' ? onOverrideLoaded : null;
     this.stallThreshold = Number.isSafeInteger(stallThreshold) && stallThreshold >= 2 ? stallThreshold : 3;
     this.wallMs = Math.min(wallMs, LIMITS.RUN_SCRIPT_WALL_MS);
     this.maxWriteCalls = maxWriteCalls;
@@ -400,6 +404,7 @@ export class MissionSupervisor {
       params: cloneJsonSafe(segment.params ?? {}),
       ...(segment.version !== undefined && { version: segment.version }),
       ...(overrideDir !== undefined && { overrideDir }),
+      ...(this.onOverrideLoaded && { onOverrideLoaded: this.onOverrideLoaded }),
       maxWriteCalls: remWrite,
       maxReadCalls: remRead,
       wallMs: segmentWallMs,
@@ -412,6 +417,7 @@ export class MissionSupervisor {
     const dispatchArg = Object.assign((cap: string, args: any, ctx?: any) => segDispatch(cap, args, ctx), {
       dispatch: segDispatch,
       ...(overrideDir !== undefined && { overrideDir }),
+      ...(this.onOverrideLoaded && { onOverrideLoaded: this.onOverrideLoaded }),
       maxWriteCalls: remWrite,
       maxReadCalls: remRead,
       wallMs: segmentWallMs,
@@ -1384,6 +1390,9 @@ export class MissionSupervisor {
     };
     const timeoutResolvers = Promise.withResolvers<void>();
     ms.timeoutPromise = timeoutResolvers.promise;
+    const wakePauseWaiters = () => {
+      timeoutResolvers.resolve();
+    };
 
     const activeEntry = { invocation, checkpoint, primaryCheckpoint };
     this._activeMission = activeEntry;
@@ -1633,6 +1642,7 @@ export class MissionSupervisor {
         if (!ms.stopping && !ms.softYielded) {
           ms.softYielded = true;
           clearTimeout(missionTimer);
+          wakePauseWaiters();
           for (const listener of [...ms.softYieldListeners]) listener(opts);
         }
         return done;
@@ -1641,6 +1651,7 @@ export class MissionSupervisor {
         if (!ms.stopping) {
           ms.stopping = true;
           clearTimeout(missionTimer);
+          wakePauseWaiters();
           for (const listener of [...ms.stopListeners]) listener();
           ms.currentHandle?.stop?.();
         }

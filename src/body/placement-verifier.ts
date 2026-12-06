@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { BROKEN_REPLACEMENT_BLOCKS, ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, LIMITS } from '../contracts/index.js';
 import { diffSlotSnapshots } from './inventory/player-slots.js';
-import { entityBox, intersects } from './navigation/terrain.js';
+import { blockProperties, entityBox, intersects } from './navigation/terrain.js';
 import { getLoadedColumn, readSectionStateId } from './world-query/section-index.js';
 import { sectionCoord } from './world-query/sphere-aabb.js';
 
@@ -204,6 +204,8 @@ export class PlacementVerifier {
   #lastDimension: any = null;
   #externalCleanupSeq = 0;
   #pruning = false;
+  #pruneTimer: ReturnType<typeof setInterval> | null = null;
+  #pruneTimerIntervalMs = 0;
   #clock: () => number;
   #onEpoch: (epoch: unknown) => void;
   #onDimension: (nextDim: unknown) => void;
@@ -316,19 +318,20 @@ export class PlacementVerifier {
           col.getBlockStateId?.({ x: pos.x & 15, y: pos.y, z: pos.z & 15 }))
         : 0;
       const def = bot?.registry?.blocksByStateId?.[stateId] ?? null;
-      return { loaded: true, stateId, name: def?.name ?? null };
+      const properties = def?.states ? blockProperties(def, stateId) : {};
+      return { loaded: true, stateId, name: def?.name ?? null, properties };
     }
     if (typeof this.body?.observedBlock === 'function') {
       const obs = this.body.observedBlock(pos);
-      if (obs) return { loaded: true, stateId: obs.stateId ?? null, name: obs.state ?? obs.name ?? null };
+      if (obs) return { loaded: true, stateId: obs.stateId ?? null, name: obs.state ?? obs.name ?? null, properties: obs.properties ?? {} };
     }
     if (typeof this.body?.blockAt === 'function') {
       try {
         const b = this.body.blockAt(pos);
         if (b == null) return null;
         return typeof b === 'string'
-          ? { loaded: true, stateId: null, name: b }
-          : { loaded: true, stateId: b.stateId ?? null, name: b.name ?? b.state ?? null };
+          ? { loaded: true, stateId: null, name: b, properties: {} }
+          : { loaded: true, stateId: b.stateId ?? null, name: b.name ?? b.state ?? null, properties: b.properties ?? b.getProperties?.() ?? {} };
       } catch {
         return null;
       }
@@ -394,6 +397,39 @@ export class PlacementVerifier {
     }
   }
 
+  #stopPruneTimer() {
+    if (this.#pruneTimer !== null) {
+      clearInterval(this.#pruneTimer);
+      this.#pruneTimer = null;
+      this.#pruneTimerIntervalMs = 0;
+    }
+  }
+
+  #syncPruneTimer() {
+    if (this.#heldEntries.size === 0) {
+      this.#stopPruneTimer();
+      return;
+    }
+    let minTtl = Infinity;
+    for (const entry of this.#heldEntries) {
+      const ttl = entry.uncertainTtlMs ?? this.uncertainTtlMs;
+      if (Number.isFinite(ttl) && ttl >= 0 && ttl < minTtl) minTtl = ttl;
+    }
+    if (!Number.isFinite(minTtl)) {
+      this.#stopPruneTimer();
+      return;
+    }
+    const desiredMs = Math.max(10, Math.min(1000, Math.floor(minTtl / 2) || 10));
+    if (this.#pruneTimer !== null && this.#pruneTimerIntervalMs <= desiredMs) return;
+    this.#stopPruneTimer();
+    this.#pruneTimerIntervalMs = desiredMs;
+    this.#pruneTimer = setInterval(() => {
+      this.pruneExpired();
+      if (this.#heldEntries.size === 0) this.#stopPruneTimer();
+    }, desiredMs);
+    this.#pruneTimer.unref?.();
+  }
+
   #setGeometryEntry(k: any, { pos = null, epoch = this.body.epoch, dimension = undefined, entryRef = null, active = false, at = null, ttlMs = this.uncertainTtlMs, matcher = null }: Record<string, any> = {}) {
     const resolvedPos = pos ?? parseCellKey(k) ?? { x: 0, y: 0, z: 0 };
     const resolvedDim = dimension !== undefined ? dimension : this.#safeBodyDimension();
@@ -434,6 +470,10 @@ export class PlacementVerifier {
         // Perform lazy live-chunk re-check before releasing expired fence.
         if (entry.external) {
           const live = this.#readLiveBlockCell(entry.pos);
+          const hasLiveWorld = Boolean(this.#resolveBot()?.world);
+          const hadConflict = Boolean(entry.rolledBackGeoKeys?.size > 0);
+          let rollbackThrew = false;
+          let settledMutation = false;
           if (live?.loaded && typeof entry.onLateRollback === 'function') {
             try {
               if (
@@ -446,8 +486,47 @@ export class PlacementVerifier {
                 entry.mutation
               ) {
                 entry.mutationRecord?.rejectMutation(entry.mutation, 'ttl_reconciled_rollback');
+                settledMutation = true;
               }
-            } catch { /* keep mutation unsettled if rollback predicate throws */ }
+            } catch {
+              rollbackThrew = true;
+              /* keep mutation unsettled if rollback predicate throws */
+            }
+          }
+          if (
+            !settledMutation &&
+            !rollbackThrew &&
+            entry.mutation?.status === 'pending' &&
+            live?.loaded &&
+            typeof entry.onLateBlock === 'function'
+          ) {
+            try {
+              const res = entry.onLateBlock(
+                {
+                  epoch: entry.epoch,
+                  pos: entry.pos,
+                  state: live.name,
+                  rawName: live.name,
+                  stateId: live.stateId,
+                  properties: live.properties ?? {},
+                },
+                () => this.peekExternalInvTokens({ sinceTokenId: entry.startTokenSeq ?? 0 })
+              );
+              if (res === true || res?.matched === true) {
+                if (res !== true) this.claimExternalInvTokens(res.consumedTokens);
+                entry.mutationRecord?.confirmMutation(entry.mutation);
+                settledMutation = true;
+              }
+            } catch { /* ignore late block matcher errors during TTL reconciliation */ }
+          }
+          if (
+            !settledMutation &&
+            !rollbackThrew &&
+            !hadConflict &&
+            entry.mutation?.status === 'pending' &&
+            (!hasLiveWorld || live?.loaded)
+          ) {
+            entry.mutationRecord?.rejectMutation(entry.mutation, 'ttl_expired');
           }
         } else if (!entry.footprint) {
           const live = this.#readLiveBlockCell(entry.pos);
@@ -504,6 +583,7 @@ export class PlacementVerifier {
     } finally {
       this.#pruning = false;
       this.#syncBlockListener();
+      this.#syncPruneTimer();
     }
     return released;
   }
@@ -546,6 +626,7 @@ export class PlacementVerifier {
       this.#release(entry);
     }
     this.#heldEntries.clear();
+    this.#stopPruneTimer();
     this.#geometryUncertain.clear();
     this.#externalCleanupSeq++;
     this.#activeExternalCaptures.clear();
@@ -907,6 +988,7 @@ export class PlacementVerifier {
     handle.uncertain = true;
     handle.uncertainAt = this.#clock();
     this.#heldEntries.add(handle);
+    this.#syncPruneTimer();
     const ttl = handle.uncertainTtlMs ?? this.uncertainTtlMs;
     for (const key of handle.keys) {
       this.uncertainCells.add(key);
@@ -974,6 +1056,13 @@ export class PlacementVerifier {
 
   #release(entry: any) {
     this.#heldEntries.delete(entry);
+    if (this.#heldEntries.size === 0) this.#stopPruneTimer();
+    if (entry.external) {
+      entry.onLateBlock = null;
+      entry.onLateInventory = null;
+      entry.onLateRollback = null;
+      entry.getSlotSnapshot = null;
+    }
     if (this.#externalInvWrites.delete(entry)) {
       this.#maybeDetachExternalInvListeners();
     }
@@ -1005,6 +1094,7 @@ export class PlacementVerifier {
     entry.uncertain=true;
     entry.uncertainAt=this.#clock();
     this.#heldEntries.add(entry);
+    this.#syncPruneTimer();
     entry.revoke=null;
     for (const key of entry.keys) this.uncertainCells.add(key);
     const ttl = entry.uncertainTtlMs ?? this.uncertainTtlMs;
