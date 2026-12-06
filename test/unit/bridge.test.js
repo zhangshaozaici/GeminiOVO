@@ -768,7 +768,7 @@ test('createAutoStarter, ensureSharedSecret, runBridgeCli, desktopCompact env de
 
   let errAttempt = 0;
   const retryStarter = createAutoStarter({
-    logPath: join(dir, 'err.log'), env: {},
+    secretPath: keyPath, port: 39999, logPath: join(dir, 'err.log'), env: {},
     spawnImpl: () => { errAttempt++; const c = Object.assign(new EventEmitter(), { pid: 54321, unref() {} }); queueMicrotask(() => c.emit(errAttempt === 1 ? 'error' : 'spawn', errAttempt === 1 ? Object.assign(new Error('ENOENT'), { code: 'ENOENT' }) : undefined)); return c; },
   });
   await assert.rejects(retryStarter(), { code: 'ENOENT' });
@@ -863,4 +863,34 @@ test('desktopCompact delta omits _compact_envelope.full_runtime_state and Bridge
   assert.ok(clientDiags.some((d) => d.event === 'reconnect_retry' && d.request_id === 'diag-reconn-1' && d.daemonInstanceId === core.instanceId));
   assert.ok(clientDiags.some((d) => d.event === 'reconnected' && d.daemonInstanceId === core.instanceId));
   assert.equal(bridgeDiags.length, 0);
+});
+
+test('bridge tracks casual/social pending_queries on flush, counts owner_query_woken, and prevents re-wake on next run_script', async (t) => {
+  let task = Promise.withResolvers();
+  const rig = await createBridgeRig(t, {
+    secret: 'casual-wakeup-bridge', desktopCompact: true, syncWaitMs: 3_000,
+    runner: { start: () => ({ done: task.promise, stop: () => { task.resolve({ state: 'stopped' }); return task.promise; } }) },
+  });
+  t.after(() => task.resolve({ state: 'ok', effects: 'confirmed' }));
+  await rig.init();
+  await rig.callTool('connect', { profile: 'local' });
+  rig.flushes.splice(0);
+
+  const runP = rig.callTool('run_script', { code: 'mine', request_id: 'casual-b-1' });
+  await new Promise(setImmediate);
+  const qEv = rig.core.events.append('query', { name: 'Alex', text: '挖到哪了？', local_acked: false, local_answered: false });
+  const woken = await runP;
+  assert.deepEqual([woken.state, woken.owner_query_pending], ['running', undefined]);
+  assert.deepEqual(woken.pending_queries?.map((q) => [q.seq, q.owner_intent]), [[qEv.seq, 'chat']]);
+  rig.flushes.pop()();
+  assert.ok(rig.client.deliveredQuerySeqs.has(qEv.seq));
+  assert.equal((await rig.client.metrics()).smoothness.receipt_outcomes.owner_query_woken, 1);
+
+  task.resolve({ state: 'ok', effects: 'confirmed', returned: 1 });
+  await rig.core.jobs.get(woken.job_id).done;
+  task = Promise.withResolvers();
+  task.resolve({ state: 'ok', effects: 'confirmed', returned: 2 });
+  const nextRes = await rig.callTool('run_script', { code: 'mine2', request_id: 'casual-b-2' });
+  rig.flushes.pop()();
+  assert.deepEqual([nextRes.state, nextRes.pending_queries], ['ok', undefined]);
 });

@@ -493,7 +493,9 @@ export class StdioMcpBridge {
               : events.filter((ev)=>ev.type==='job_finished' && !ev.acked);
             if (isRun && (parsed.state==='running' || parsed.state==='queued')) {
               count('running_delivered');
-              if (parsed.owner_query_pending) count('owner_query_woken');
+              if (parsed.owner_query_pending || (Array.isArray(parsed.pending_queries) && parsed.pending_queries.length > 0)) {
+                count('owner_query_woken');
+              }
             } else for (const _ of terminals) count('terminal_delivered');
             // A flush is observable across reattachments; only the issuing attachment can ACK it.
             if (gen === undefined || gen!==this.client?.sessionGen) return;

@@ -5,6 +5,9 @@ const attentionTypes = new Set<string>(ATTENTION_EVENT_TYPES);
 export function isWorldMomentExpired(event: DaemonEventRecord | UnknownRecord, now = Date.now()): boolean {
   return event.type === 'world_moment' && typeof event.expires_at === 'number' && now >= event.expires_at;
 }
+function isAttentionChatEvent(event: DaemonEventRecord): boolean {
+  return (event.type === 'query' && event.local_answered !== true) || (event.type === 'chat' && event.attention === true);
+}
 export function isAttentionEvent(event: DaemonEventRecord | UnknownRecord, now = Date.now()): boolean {
   if (event.type==='query') return !event.local_answered && !event.local_answer_pending;
   if (event.type==='chat') return event.attention === true;
@@ -100,8 +103,11 @@ export class EventLog {
     let evictedAttention = false;
     if (this.rows.length>this.capacity) {
       const expiredIdx = this.rows.findIndex((r) => r.ephemeral && isWorldMomentExpired(r.event, at));
-      const n = expiredIdx >= 0 ? expiredIdx : this.rows.findIndex(r=>r.noise || r.ephemeral);
-      const [{event:lost,attentionOnly:only,ephemeral:lostEphemeral}]=this.rows.splice(Math.max(n,0),1);
+      const noiseIdx = expiredIdx >= 0 ? expiredIdx : this.rows.findIndex(r=>r.noise || r.ephemeral);
+      const nonChatIdx = noiseIdx >= 0 ? noiseIdx : this.rows.findIndex((r) => !isAttentionChatEvent(r.event));
+      const readChatIdx = nonChatIdx >= 0 ? nonChatIdx : this.rows.findIndex((r) => r.event.seq <= this._maxAttentionCursor);
+      const evictIdx = readChatIdx >= 0 ? readChatIdx : 0;
+      const [{event:lost,attentionOnly:only,ephemeral:lostEphemeral}]=this.rows.splice(evictIdx,1);
       if (!lostEphemeral) {
         evictedSeq = lost.seq;
         evictedOnly = only;
@@ -116,7 +122,7 @@ export class EventLog {
     for (const [wake, entry] of [...this.waiters.entries()]) {
       if (entry.matches(newRow, evictedSeq, evictedOnly, evictedAttention)) wake();
     }
-    if (type==='query') for (const wake of this.queryListeners) wake();
+    if (type==='query' || (type==='chat' && data.attention===true)) for (const wake of this.queryListeners) wake();
     return event;
   }
   onQuery(wake: () => void): () => boolean {

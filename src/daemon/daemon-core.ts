@@ -158,6 +158,7 @@ export class DaemonCore {
   bodyReservationMs: number;
   _discardedDropIds: Map<unknown, unknown>;
   _repliedQuerySeqs: Set<number>;
+  _chatReceivedAt: Map<number, number>;
   maxQueueDepth: number;
   reconnectConfig: ReconnectConfig | null;
   syncWaitMs: number;
@@ -267,6 +268,7 @@ export class DaemonCore {
       Number.isFinite(bodyReservationMs) && bodyReservationMs >= 0 ? bodyReservationMs : BODY_RESERVATION_MS;
     this._discardedDropIds = new Map();
     this._repliedQuerySeqs = new Set();
+    this._chatReceivedAt = new Map();
     this.maxQueueDepth = LIMITS.RUN_SCRIPT_MAX_QUEUE_DEPTH;
     this.reconnectConfig = normalizeReconnectConfig(reconnect);
     this.syncWaitMs = Math.min(syncWaitMs, LIMITS.RUN_SCRIPT_SYNC_WAIT_MS);
@@ -647,7 +649,7 @@ export class DaemonCore {
           ok: true,
           detail: { role, speaker: msg.name, decision: social?.decision ?? null, attention: needsAttention },
         });
-        this.events.append(
+        const chatEvent = this.events.append(
           'chat',
           {
             name: msg.name,
@@ -663,6 +665,7 @@ export class DaemonCore {
             ? { noise: false }
             : { noise: true, foldKey: JSON.stringify(['chat', msg.name, text]) },
         );
+        if (needsAttention) this._rememberChatReceivedAt(chatEvent.seq, chatEvent.at);
         checkProjectWait(this._memoryCtx, { name: msg.name, text });
         return;
       }
@@ -676,6 +679,7 @@ export class DaemonCore {
       });
       if (order === 'stop') {
         const event = this.events.append('query', { name: msg.name, text, untrusted: true, local_acked: false, local_answered: false, owner_intent: order });
+        this._rememberChatReceivedAt(event.seq, event.at);
         this._executeLocalOwnerHalt(event, safeMsg);
         return;
       }
@@ -695,6 +699,7 @@ export class DaemonCore {
         local_acked: false,
         local_answered: false,
       });
+      this._rememberChatReceivedAt(event.seq, event.at);
       this.ownerChat.afterQueryAppended(event, safeMsg, prep);
       if (!order) checkProjectWait(this._memoryCtx, { name: msg.name, text });
       if (order === 'directive') {
@@ -1044,6 +1049,15 @@ export class DaemonCore {
     this._repliedQuerySeqs.add(seq);
     while (this._repliedQuerySeqs.size > MAX_REPLIED_QUERY_SEQS) {
       this._repliedQuerySeqs.delete(this._repliedQuerySeqs.values().next().value!);
+    }
+  }
+
+  _rememberChatReceivedAt(seq: number, at: number): void {
+    if (!Number.isSafeInteger(seq) || seq < 1 || !Number.isFinite(at)) return;
+    this._chatReceivedAt.delete(seq);
+    this._chatReceivedAt.set(seq, at);
+    while (this._chatReceivedAt.size > MAX_REPLIED_QUERY_SEQS) {
+      this._chatReceivedAt.delete(this._chatReceivedAt.keys().next().value!);
     }
   }
 
@@ -1831,8 +1845,25 @@ export class DaemonCore {
       const haltSeq = this.stopLatch.haltQuerySeq;
       const acked = clientAckSeq >= haltSeq || this._repliedQuerySeqs.has(haltSeq);
       if (!acked) {
+        const haltRow =
+          this.events.rows.find((r) => r.event.seq === haltSeq)?.event ??
+          this.events.rows.find((r) => r.event.type === 'owner_halt' && r.event.query_seq === haltSeq)?.event;
+        const haltQuery = haltRow
+          ? {
+              seq: haltSeq,
+              name: haltRow.name ?? null,
+              text: asString(haltRow.text) ?? '',
+              at: haltRow.at,
+              local_acked: Boolean(haltRow.local_acked),
+              owner_intent: 'stop',
+            }
+          : null;
         throw new ContractError(E.INTERRUPTED, 'Owner halt in chat must be acknowledged before starting a new script.', {
-          details: { reason: 'owner_halt_unacknowledged', halt_query_seq: haltSeq },
+          details: {
+            reason: 'owner_halt_unacknowledged',
+            halt_query_seq: haltSeq,
+            ...(haltQuery ? { halt_query: haltQuery, pending_queries: [haltQuery] } : {}),
+          },
         });
       }
     }
@@ -2309,7 +2340,19 @@ export class DaemonCore {
       if (replyTo != null) this._cancelPendingOwnerAcks({ replyTo });
       this.ownerChat.recordSpeech({ lane: 'owner' });
       return Promise.resolve(this.body.chat?.(safeText)).then(() => {
-        if (replyTo != null) this._rememberRepliedQuery(replyTo);
+        if (replyTo != null) {
+          if (!this._repliedQuerySeqs.has(replyTo)) {
+            const receivedAt = this._chatReceivedAt.get(replyTo);
+            if (receivedAt !== undefined) {
+              this.metrics.recordCompanionChat({
+                kind: 'reply_sent',
+                latencyMs: Math.max(0, this.events.clock() - receivedAt),
+              });
+              this._chatReceivedAt.delete(replyTo);
+            }
+          }
+          this._rememberRepliedQuery(replyTo);
+        }
         return { sent: true };
       });
     });
@@ -2327,8 +2370,9 @@ export class DaemonCore {
     if (processedAfter !== undefined) this.advanceProcessedAfter(client, processedAfter);
     // Delivery proof from this attachment cannot cover a future arrival.
     const deliveredQueries = deliveredQuerySeqs && new Set([...deliveredQuerySeqs].filter((seq) => seq <= this.events.seq));
+    const callStartSeq = this.events.seq;
     const effectiveAckSeq = this.processedAfter.get(client) ?? 0;
-    const pendingOrder = (event: DaemonEventRecord, forAdmission = false) => {
+    const pendingOrder = (event: DaemonEventRecord, forAdmission = false): 'stop' | 'directive' | null => {
       if (
         event.type !== 'query' ||
         event.seq <= (this.processedAfter.get(client) ?? 0) ||
@@ -2340,10 +2384,29 @@ export class DaemonCore {
       const order = asString(event.owner_intent) ?? classifyOwnerOrder(asString(event.text) ?? '');
       return order === 'stop' || (order === 'directive' && event.local_answered !== true) ? order : null;
     };
+    const pendingAttentionChat = (event: DaemonEventRecord): 'stop' | 'directive' | 'chat' | 'social' | null => {
+      if (
+        event.seq <= (this.processedAfter.get(client) ?? 0) ||
+        this._repliedQuerySeqs.has(event.seq) ||
+        deliveredQueries?.has(event.seq)
+      ) {
+        return null;
+      }
+      if (event.type === 'query') {
+        const order = asString(event.owner_intent) ?? classifyOwnerOrder(asString(event.text) ?? '');
+        if (order === 'stop') return 'stop';
+        if (event.local_answered === true) return null;
+        return order === 'directive' ? 'directive' : 'chat';
+      }
+      if (event.type === 'chat' && event.attention === true) {
+        return 'social';
+      }
+      return null;
+    };
     const listPendingQueries = ({ forAdmission = false } = {}) =>
       this.events.rows.flatMap(({ event }) => {
-        const order = pendingOrder(event, forAdmission);
-        return order
+        const intent = forAdmission ? pendingOrder(event, true) : pendingAttentionChat(event);
+        return intent
           ? [
               {
                 seq: event.seq,
@@ -2351,13 +2414,16 @@ export class DaemonCore {
                 text: event.text ?? '',
                 at: event.at,
                 local_acked: Boolean(event.local_acked),
-                owner_intent: order,
+                owner_intent: intent,
                 ...(event.local_ack_text ? { local_ack_text: event.local_ack_text } : {}),
+                ...(event.type === 'chat' && event.role ? { role: event.role } : {}),
               },
             ]
           : [];
       });
-    const hasPendingOrder = () => this.events.rows.some(({ event }) => pendingOrder(event));
+    const hasPendingOrder = () => this.events.rows.some(({ event }) => pendingOrder(event) !== null);
+    const hasPendingAttentionChat = (afterSeq = 0) =>
+      this.events.rows.some(({ event }) => event.seq > afterSeq && pendingAttentionChat(event) !== null);
     const invocation: UnknownRecord = parsedInvocation ?? (normalizeRunScriptInvocation(args) as UnknownRecord);
     const keyParts = Array.isArray(invocation.keyParts) ? invocation.keyParts : [];
     const reqId = asString(args.request_id) ?? '';
@@ -2477,7 +2543,10 @@ export class DaemonCore {
     if (job.queued && !job.receipt) {
       const queuePos = this.execState.jobQueue.findIndex((e) => e.job === job) + 1;
       const pendingQueries = listPendingQueries();
-      const finalPendingSeq = pendingQueries[0]?.seq;
+      const blockingOrder =
+        pendingQueries.find((q) => q.owner_intent === 'stop') ??
+        pendingQueries.find((q) => q.owner_intent === 'directive');
+      const finalPendingSeq = blockingOrder?.seq;
       return {
         state: J.QUEUED,
         job_id: job.id,
@@ -2486,7 +2555,8 @@ export class DaemonCore {
         queue_len: this.execState.jobQueue.length,
         queue_paused: this.execState.queuePaused,
         ...(job.plan ? { plan_id: job.plan.id, plan_rev: job.plan.rev, plan_state: job.plan.state } : {}),
-        ...(finalPendingSeq != null ? { owner_query_pending: finalPendingSeq, pending_queries: pendingQueries } : {}),
+        ...(finalPendingSeq != null ? { owner_query_pending: finalPendingSeq } : {}),
+        ...(pendingQueries.length > 0 ? { pending_queries: pendingQueries } : {}),
         ...renderRuntime(),
       };
     }
@@ -2495,7 +2565,7 @@ export class DaemonCore {
     let offQuery: (() => boolean) | null | undefined;
     try {
       if (signal?.aborted) throw new ContractError(E.INTERRUPTED, 'Receipt transport closed; recover by request_id.');
-      if (!job.receipt && !job.reservation && !hasPendingOrder()) {
+      if (!job.receipt && !job.reservation && !hasPendingOrder() && !hasPendingAttentionChat(callStartSeq)) {
         const races: Array<Promise<unknown>> = [
           job.done!,
           new Promise<void>((resolve) => {
@@ -2513,7 +2583,7 @@ export class DaemonCore {
         do {
           const queryWake = new Promise<string>((resolve) => {
             offQuery = this.events.onQuery(() => {
-              if (hasPendingOrder()) resolve('query');
+              if (hasPendingOrder() || hasPendingAttentionChat(callStartSeq)) resolve('query');
             });
           });
           const winner = await Promise.race([...races, queryWake]);
@@ -2521,7 +2591,7 @@ export class DaemonCore {
           offQuery = null;
           // Eviction or a concurrent acknowledgment can make a query wake stale.
           if (winner !== 'query') break;
-        } while (!job.receipt && !hasPendingOrder());
+        } while (!job.receipt && !hasPendingOrder() && !hasPendingAttentionChat(callStartSeq));
       }
       if (signal?.aborted) throw new ContractError(E.INTERRUPTED, 'Receipt transport closed; recover by request_id.');
       const result: ActionReceipt = job.receipt ?? {
@@ -2538,10 +2608,14 @@ export class DaemonCore {
         this.recordSyncReceipt(client, result);
       }
       const pendingQueries = listPendingQueries();
-      const finalPendingSeq = pendingQueries[0]?.seq;
+      const blockingOrder =
+        pendingQueries.find((q) => q.owner_intent === 'stop') ??
+        pendingQueries.find((q) => q.owner_intent === 'directive');
+      const finalPendingSeq = blockingOrder?.seq;
       return {
         ...outResult,
-        ...(finalPendingSeq !== undefined ? { owner_query_pending: finalPendingSeq, pending_queries: pendingQueries } : {}),
+        ...(finalPendingSeq !== undefined ? { owner_query_pending: finalPendingSeq } : {}),
+        ...(pendingQueries.length > 0 ? { pending_queries: pendingQueries } : {}),
         ...renderRuntime(),
       };
     } catch (err) {

@@ -181,8 +181,13 @@ test('owner_query_yield, owner_hold, backlog deferral, non-directive persistence
     assert.deepEqual([yieldSpy.mock.callCount(), core.active === job, ctx.signal.aborted, core.stopLatch.halted, core.stopLatch.stopGeneration], [0, true, false, false, stopGen]);
     assert.equal(body.chatLines.length, 0);
     assert.ok(core.metricsSnapshot().smoothness.companion_chat.non_directive_no_interruptions >= 7);
+    const early = await work;
+    assert.equal(early.state, 'running');
+    assert.equal(early.owner_query_pending, undefined);
+    assert.ok(Array.isArray(early.pending_queries) && early.pending_queries.length >= 1);
+    assert.ok(early.pending_queries.every((q) => q.owner_intent === 'chat' || q.owner_intent === 'social'));
     finish.resolve();
-    assert.equal((await work).returned, 42);
+    assert.equal((await job.done).returned, 42);
   }
 
   // 2. Owner directive before submission defers cleanly (state:'deferred') and starts once processed_after acknowledges it.
@@ -555,4 +560,99 @@ test('multiplayer social chat attention routing, dedup buffer, commitment world_
 
   for (let i = 0; i < 12; i++) { now += 100; chat.handleSocialChat({ name: `Player${i}`, text: `hello ${i}` }, { role: 'stranger', onlinePlayers: 5 }); }
   assert.equal(chat.getSocialBuffer().length, 8);
+});
+
+test('chat-wakeup: 1ms early wakeup for casual/social chat, sync-chain delivery, reply_latency_ms, EventLog protection, and halt details', async (t) => {
+  // 1. Mid-run_script casual chat & addressed social chat wake in ~1ms without interrupting background job.
+  for (const kind of ['casual', 'social']) {
+    const task = Promise.withResolvers();
+    const { core, body } = await companion(t, {
+      ambientChat: false,
+      friends: ['Alice'],
+      syncWaitMs: 3_000,
+      runner: { start: () => ({ done: task.promise, stop: () => { task.resolve({ state: 'stopped', effects: FX.CONFIRMED }); return task.promise; } }) },
+    });
+    t.after(() => task.resolve({ state: 'ok', effects: FX.CONFIRMED, returned: 7 }));
+    const runP = core.call('run_script', { code: 'long_work', request_id: `wake-${kind}` });
+    await flush();
+    const t0 = performance.now();
+    if (kind === 'casual') body.playerChat('Alex', '今天挖到铁了吗？');
+    else body.playerChat('Alice', '嗨 GeminiOVO，在忙吗？');
+    const res = await runP;
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 500, `${kind} should wake immediately, took ${elapsedMs}ms`);
+    assert.equal(res.state, 'running');
+    assert.equal(res.owner_query_pending, undefined);
+    assert.equal(res.pending_queries?.length, 1);
+    assert.equal(res.pending_queries[0].owner_intent, kind === 'casual' ? 'chat' : 'social');
+    assert.ok(core.active && !core.active.stopping && !core.active.yieldRequested);
+    task.resolve({ state: 'ok', effects: FX.CONFIRMED, returned: 7 });
+    assert.equal((await core.jobs.get(res.job_id).done).returned, 7);
+  }
+
+  // 2. Consecutive sync run_script calls carry unread casual/social chat in pending_queries.
+  {
+    const { core, body } = await companion(t, { ambientChat: false, friends: ['Alice'] });
+    body.playerChat('Alex', '顺便问下包里满了吗');
+    const chatSeq = core.events.seq;
+    const syncRes = await core.call('run_script', { code: 'return 99;', request_id: 'sync-chain-1' });
+    assert.equal(syncRes.state, 'ok');
+    assert.equal(syncRes.returned, 99);
+    assert.equal(syncRes.owner_query_pending, undefined);
+    assert.ok(syncRes.pending_queries?.some((q) => q.seq === chatSeq && q.owner_intent === 'chat'));
+  }
+
+  // 3. reply_latency_ms records real latency once per reply_to (for both owner query and social chat).
+  {
+    const { core, body, tick } = await companion(t, { ambientChat: false, friends: ['Alice'] });
+    body.playerChat('Alex', '在吗？');
+    const qSeq = core.events.seq;
+    tick(250);
+    await core.call('say', { text: '在的，刚挖完。', request_id: 'lat-1', reply_to: qSeq });
+    tick(LIMITS.SAY_MIN_INTERVAL_MS + 10);
+    // Duplicate reply_to with new request_id must not double-record latency.
+    await core.call('say', { text: '还有啥事？', request_id: 'lat-2', reply_to: qSeq });
+    body.playerChat('Alice', '嗨 GeminiOVO');
+    const sSeq = core.events.seq;
+    tick(LIMITS.SAY_MIN_INTERVAL_MS + 100);
+    await core.call('say', { text: '嗨 Alice', request_id: 'lat-3', reply_to: sSeq });
+    const lat = core.metricsSnapshot().smoothness.companion_chat.reply_latency_ms;
+    assert.equal(lat.calls, 2);
+    assert.equal(lat.p50_ms, 250);
+    assert.equal(lat.max_ms, LIMITS.SAY_MIN_INTERVAL_MS + 100);
+  }
+
+  // 4. EventLog protects unread query and chat(attention: true) from eviction before non-chat rows.
+  {
+    const log = new EventLog({ capacity: 5 });
+    const q = log.append('query', { name: 'Alex', text: '在吗' });
+    const s = log.append('chat', { name: 'Alice', text: '嗨 GeminiOVO', attention: true });
+    for (let i = 0; i < 10; i++) {
+      log.append(i % 2 === 0 ? 'reflex' : 'job_finished', { step: i }, { noise: false });
+    }
+    const retainedSeqs = log.rows.map((r) => r.event.seq);
+    assert.ok(retainedSeqs.includes(q.seq), 'unread query must be protected from eviction');
+    assert.ok(retainedSeqs.includes(s.seq), 'unread attention chat must be protected from eviction');
+    assert.equal(log.rows.length, 5);
+  }
+
+  // 5. owner_halt_unacknowledged carries halt chat payload in ContractError.details.
+  {
+    const { core, body } = await companion(t, { ambientChat: false });
+    body.playerChat('Alex', '先停一下，别挖了');
+    const haltSeq = core.stopLatch.haltQuerySeq;
+    await assert.rejects(
+      core.call('run_script', { code: 'return 1;', request_id: 'halt-detail-1' }),
+      (err) => {
+        assert.equal(err?.code, E.INTERRUPTED);
+        assert.equal(err?.details?.reason, 'owner_halt_unacknowledged');
+        assert.equal(err?.details?.halt_query_seq, haltSeq);
+        assert.equal(err?.details?.halt_query?.text, '先停一下，别挖了');
+        assert.equal(err?.details?.halt_query?.name, 'Alex');
+        assert.equal(err?.details?.pending_queries?.[0]?.seq, haltSeq);
+        assert.equal(err?.details?.pending_queries?.[0]?.text, '先停一下，别挖了');
+        return true;
+      },
+    );
+  }
 });
