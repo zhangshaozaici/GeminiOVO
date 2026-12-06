@@ -226,7 +226,7 @@ test('25s sync/async receipt boundary, request_id deduplication, pre-start retry
     const call = core.call('run_script', input);
     const retry = core.call('run_script', input);
     await assert.rejects(core.call('run_script', { ...input, code: 'return 2' }), { code: E.REQUEST_CONFLICT });
-    t.mock.timers.tick(edge === 'inside' ? 24999 : 25000);
+    t.mock.timers.tick(edge === 'inside' ? LIMITS.RUN_SCRIPT_SYNC_WAIT_MS - 1 : LIMITS.RUN_SCRIPT_SYNC_WAIT_MS);
     if (edge === 'outside') assert.equal((await call).state, 'running');
     task.resolve({ state: 'ok', effects: FX.CONFIRMED, returned: 1 });
     const receipt = await core.active.done;

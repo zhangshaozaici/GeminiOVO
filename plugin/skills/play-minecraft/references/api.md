@@ -4,7 +4,7 @@
 
 - Protocol version: `1.0.0`
 - Script API version: `2.0.0`
-- Limits: max `400` API calls/script, `20` min wall clock, `25` s sync return window, `5` `mc.say`/script, `5000` ms server block confirm.
+- Limits: max `400` API calls/script, `20` min wall clock, `6` s sync return window, `5` `mc.say`/script, `5000` ms server block confirm.
 
 ## MCP Tools
 
@@ -33,7 +33,7 @@ Inspect own state, blocks, scan or containers. Window playerSlots use canonical 
 
 - `what` (`"state"|"blocks"|"scan"|"window"|"box"|"containers"`, optional, default="state"): Observation view to read.
 - `positions` (`Pos[]`, optional, default=undefined): Required when what is "blocks" (1..128 distinct integer coords within 48m).
-- `radius` (`number`, optional, default=8): Grid/container radius when what is "scan" (4..24) or "containers" (1..64).
+- `radius` (`number`, optional, default=16): Grid/container radius when what is "scan" (4..48) or "containers" (1..64).
 - `origin` (`Point`, optional, default=undefined): Optional search center for remembered containers.
 - `min` (`Pos`, optional, default=undefined): Minimum integer corner when what is "box".
 - `max` (`Pos`, optional, default=undefined): Maximum integer corner when what is "box" (volume <= 4096 cells).
@@ -123,8 +123,8 @@ Navigate to a point, reach band, work face or journey goal, or retreat. Safe all
 - `level` (`{ y: number; near?: { x: number; y?: number; z: number }; range?: number }`, optional, default=undefined): Reach dry footing at feet Y; near and range limit the horizontal search.
 - `overland` (`{ x: number; y?: number; z: number; range?: number }`, optional, default=undefined): Reach dry ground under open sky within a horizontal range of X/Z; optional Y constrains feet height.
 - `route` (`"safe"|"wilderness"`, optional, default="wilderness"): safe=natural clearance/shore foothold; wilderness=budgeted dig/bridge/pillar.
-- `maxBreak` (`number`, optional, default=undefined): Break budget: safe 0..2 (default 0); wilderness 0..32 (default 16).
-- `maxPlace` (`number`, optional, default=undefined): Place budget: safe 0..1 (default 0); wilderness 0..32 (default 16).
+- `maxBreak` (`number`, optional, default=undefined): Break budget: safe 0..2 (default 0); wilderness 0..128 (default 16).
+- `maxPlace` (`number`, optional, default=undefined): Place budget: safe 0..1 (default 0); wilderness 0..64 (default 16).
 - `allowParkour` (`boolean`, optional, default=true): Allow jumping 1-2 block gaps.
 - `allowLongParkour` (`boolean`, optional, default=true): Allow 3-block and vertical gap jumps.
 - `allowBridge` (`boolean`, optional, default=undefined): Allow sneak-bridging across air/water/lava gaps (wilderness only).

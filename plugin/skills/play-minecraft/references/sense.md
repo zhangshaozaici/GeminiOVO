@@ -14,7 +14,7 @@ Inspect own state, blocks, scan or containers. Window playerSlots use canonical 
 
 - `what` (`"state"|"blocks"|"scan"|"window"|"box"|"containers"`, optional, default="state"): Observation view to read.
 - `positions` (`Pos[]`, optional, default=undefined): Required when what is "blocks" (1..128 distinct integer coords within 48m).
-- `radius` (`number`, optional, default=8): Grid/container radius when what is "scan" (4..24) or "containers" (1..64).
+- `radius` (`number`, optional, default=16): Grid/container radius when what is "scan" (4..48) or "containers" (1..64).
 - `origin` (`Point`, optional, default=undefined): Optional search center for remembered containers.
 - `min` (`Pos`, optional, default=undefined): Minimum integer corner when what is "box".
 - `max` (`Pos`, optional, default=undefined): Maximum integer corner when what is "box" (volume <= 4096 cells).

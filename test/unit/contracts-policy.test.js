@@ -167,7 +167,7 @@ test('validateCapabilityArgs validates sense, movement, combat, interaction, inv
   assert.deepEqual(validateCapabilityArgs('mc.observe', { what: 'box', min: p0, max: { x: 7, y: 71, z: 7 }, includeProps: true }), {
     what: 'box', min: p0, max: { x: 7, y: 71, z: 7 }, includeProps: true,
   });
-  assert.equal(validateCapabilityArgs('mc.observe', { what: 'scan', radius: 24 }).radius, 24);
+  assert.equal(validateCapabilityArgs('mc.observe', { what: 'scan', radius: 48 }).radius, 48);
   for (const opts of [{ what: 'containers' }, { what: 'containers', radius: 1 }, { what: 'containers', radius: 64 }]) {
     assert.deepEqual(validateCapabilityArgs('mc.observe', opts), opts);
   }
@@ -178,7 +178,7 @@ test('validateCapabilityArgs validates sense, movement, combat, interaction, inv
     { what: 'blocks', positions: [{ ...p1, extra: 1 }] }, { what: 'blocks', positions: [p1], radius: 4 },
     { what: 'box' }, { what: 'box', min: { x: 2, y: 64, z: 0 }, max: p1 },
     { what: 'box', min: { x: 0, y: 0, z: 0 }, max: { x: 16, y: 16, z: 16 } },
-    { what: 'state', radius: 4 }, { what: 'state', includeProps: true }, { what: 'scan', radius: 25 },
+    { what: 'state', radius: 4 }, { what: 'state', includeProps: true }, { what: 'scan', radius: 49 },
     { what: 'containers', radius: 0 }, { what: 'containers', radius: 65 }, { what: 'containers', radius: 1.5 },
     { what: 'containers', includeProps: true },
   ]) {
@@ -217,15 +217,15 @@ test('validateCapabilityArgs validates sense, movement, combat, interaction, inv
     assert.deepEqual([m.maxBreak, m.maxPlace], [b, p]);
   }
   const wild = validateCapabilityArgs('mc.move', {
-    to: p1, maxBreak: 32, maxPlace: 32, allowParkour: true, allowLongParkour: true, allowBridge: true, allowPillar: true,
+    to: p1, maxBreak: 128, maxPlace: 64, allowParkour: true, allowLongParkour: true, allowBridge: true, allowPillar: true,
     leash: { pos: p0, radius: 256 },
   });
-  assert.deepEqual([wild.maxBreak, wild.allowBridge, wild.leash.radius], [32, true, 256]);
+  assert.deepEqual([wild.maxBreak, wild.allowBridge, wild.leash.radius], [128, true, 256]);
   assert.equal(validateCapabilityArgs('mc.move', { to: p1, leash: { pos: p0, radius: 0.5 } }).leash.radius, 0.5);
   for (const bad of [
     { to: p1, near: p0 }, { to: p1, route: 'safe', maxBreak: 3 }, { to: p1, route: 'safe', maxPlace: 2 },
     { to: p1, route: 'safe', allowBridge: true }, { to: p1, route: 'safe', allowPillar: true },
-    { to: p1, maxBreak: 33 }, { to: p1, maxPlace: 33 }, { to: p1, leash: null },
+    { to: p1, maxBreak: 129 }, { to: p1, maxPlace: 65 }, { to: p1, leash: null },
     { to: p1, leash: { pos: p0, radius: 0.4 } }, { to: p1, leash: { pos: p0, radius: 256.1 } },
     { to: p1, leash: { pos: p0, radius: 8, extra: true } },
   ]) {
