@@ -466,7 +466,7 @@ export class ReflexOrchestrator {
     }
   }
 
-  resumePausedLeaseIfIdle(): void {
+  resumePausedLeaseIfIdle({ skipCooldown = false }: { skipCooldown?: boolean } = {}): void {
     const { arbiter } = this.host;
     if (
       arbiter.pausedLease &&
@@ -475,9 +475,11 @@ export class ReflexOrchestrator {
       !arbiter.lease &&
       !arbiter.revoking
     ) {
-      this._lastNonFatalSuspendAt = Date.now();
-      this._lastNonFatalSuspendEpoch = arbiter.pausedLease.epoch;
-      this._lastNonFatalSuspendJobId = arbiter.pausedLease.jobId;
+      if (!skipCooldown) {
+        this._lastNonFatalSuspendAt = Date.now();
+        this._lastNonFatalSuspendEpoch = arbiter.pausedLease.epoch;
+        this._lastNonFatalSuspendJobId = arbiter.pausedLease.jobId;
+      }
       arbiter.resume(arbiter.pausedLease);
     }
   }
@@ -1135,7 +1137,12 @@ export class ReflexOrchestrator {
           }
         });
       }
-      this.resumePausedLeaseIfIdle();
+      const skipCooldown =
+        activeIntent.id === 'mc.equip' &&
+        (activeIntent.reason === 'ranged_need_shield' ||
+          activeIntent.reason === 'combat_need_shield' ||
+          activeIntent.reason === 'equip_shield');
+      this.resumePausedLeaseIfIdle({ skipCooldown });
       if (remark && this.host.getEpoch() === activeIntent.epoch) ownerChat.handlePostCombat(remark);
       if (activeIntent.id === 'mc.move' && this.host.getEpoch() === activeIntent.epoch && this.host.getState() === C.READY) {
         try {

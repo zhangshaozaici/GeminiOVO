@@ -156,7 +156,8 @@ export class ActionArbiter {
         Promise.resolve()
           .then(() => this.body.releaseControlKeys?.({ abortDig: true }))
           .catch(() => undefined)
-          .then(() => this.body.stopControls?.()),
+          .then(() => this.body.stopControls?.())
+          .catch(() => false),
         ...pendingWrites.filter((p): p is Promise<unknown> => Boolean(p)).map((p) => p.catch(() => {})),
       ]);
       const results = await Promise.race([

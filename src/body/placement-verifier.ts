@@ -1203,8 +1203,11 @@ export class PlacementVerifier {
 
   hasActiveWriteFence(mutationRecord?: unknown) {
     this.pruneExpired();
-    for (const entry of this.#writes.values()) {
-      if (entry.mutation && entry.mutationRecord === mutationRecord) return true;
+    for (const entry of [...this.#writes.values()]) {
+      if (entry.mutation && entry.mutationRecord === mutationRecord) {
+        if (entry.uncertain && this.#tryLiveReconcileEntry(entry)) continue;
+        if (this.#writes.has(entry.key)) return true;
+      }
     }
     return false;
   }

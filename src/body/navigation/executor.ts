@@ -620,14 +620,16 @@ export class Executor {
             (e.medium ?? 'ground') === 'ground' && (!e.from || (e.from.medium ?? 'ground') === 'ground');
           if (flatDry) {
             const fx = Math.floor(e.x), fy = Math.floor(e.y), fz = Math.floor(e.z);
-            boxes.push([fx, fy - 1, fz, fx, fy + 2, fz]);
+            const ffy = e.from ? Math.floor(e.from.y) : fy;
+            const hiY = Math.max(fy, ffy) + 1;
+            const loY = Math.min(fy, ffy) - 1;
+            boxes.push([fx, fy - 1, fz, fx, hiY, fz]);
             pathCols.add(`${Math.floor(fx / 16)},${Math.floor(fz / 16)}`);
             if (e.from) {
-              const ffx = Math.floor(e.from.x), ffy = Math.floor(e.from.y), ffz = Math.floor(e.from.z);
-              boxes.push([ffx, ffy - 1, ffz, ffx, ffy + 2, ffz]);
+              const ffx = Math.floor(e.from.x), ffz = Math.floor(e.from.z);
+              boxes.push([ffx, ffy - 1, ffz, ffx, hiY, ffz]);
               pathCols.add(`${Math.floor(ffx / 16)},${Math.floor(ffz / 16)}`);
               if (fx !== ffx && fz !== ffz) {
-                const loY = Math.min(fy, ffy) - 1, hiY = Math.max(fy, ffy) + 2;
                 boxes.push([fx, loY, ffz, fx, hiY, ffz]);
                 boxes.push([ffx, loY, fz, ffx, hiY, fz]);
                 pathCols.add(`${Math.floor(fx / 16)},${Math.floor(ffz / 16)}`);
@@ -676,9 +678,21 @@ export class Executor {
         }
         if (!boxes!.some((b) => inCorridor(c, b))) return false;
         if (!c.column && c.stateId !== undefined) {
-          const prevSid = view?.readStateId?.(c.pos);
-          if (prevSid != null && prevSid === c.stateId) return false;
-          const prev = prevSid != null ? this._resolveStateDesc(prevSid) : view?.at?.(c.pos);
+          if (typeof view?.readStateId === 'function') {
+            const prevSid = view.readStateId(c.pos);
+            if (prevSid == null) return true;
+            if (prevSid === c.stateId) return false;
+            const prev = this._resolveStateDesc(prevSid);
+            if (prev) {
+              const isEditCell = Boolean(editCells?.size && editCells.has(key(cell(c.pos))));
+              if (!isEditCell) {
+                const next = this._resolveStateDesc(c.stateId);
+                if (next && blocksNavEquivalent(prev, next)) return false;
+              }
+            }
+            return true;
+          }
+          const prev = view?.at?.(c.pos);
           if (prev) {
             if (prev.stateId === c.stateId) return false;
             const isEditCell = Boolean(editCells?.size && editCells.has(key(cell(c.pos))));
@@ -713,8 +727,9 @@ export class Executor {
       }
       if (!view?.hasRead?.(c.pos)) return false;
       if (c.stateId !== undefined) {
-        const prevSid = view.readStateId?.(c.pos);
-        if (prevSid != null) {
+        if (typeof view.readStateId === 'function') {
+          const prevSid = view.readStateId(c.pos);
+          if (prevSid == null) return true;
           if (prevSid === c.stateId) return false;
           const prev = this._resolveStateDesc(prevSid);
           const next = this._resolveStateDesc(c.stateId);

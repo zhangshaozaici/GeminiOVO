@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
+import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
 import { assertLegalCombatTarget } from '../../policy/entity-policy.js';
 import { deriveOperationContext } from '../action-txn.js';
 import { ANCHOR_KINDS, isWithinLeash } from '../autonomy-stack.js';
@@ -647,8 +647,17 @@ export class CombatEncounter {
         try {
           const shieldPrepRes = await driver.executePrepSteps(op, [{ op: 'offhand', item: 'shield' }], { defaultEntity: explicit });
           if (shieldPrepRes?.mutated) dispatched = true;
-        } catch {
+          if (shieldPrepRes?.effects === FX.UNKNOWN) {
+            throw new ContractError(E.UNCONFIRMED_EFFECT, 'Offhand shield equip left unconfirmed inventory state.', {
+              details: { dispatch: 'inDoubt', effects: FX.UNKNOWN },
+            });
+          }
+        } catch (err) {
           checkGuard();
+          const code = (err as { code?: string } | null)?.code;
+          if (code === E.BODY_DIRTY || code === E.UNCONFIRMED_EFFECT || code === E.INTERRUPTED || code === E.EPOCH_STALE) {
+            throw err;
+          }
         } finally {
           session.combatPrepActive = false;
         }

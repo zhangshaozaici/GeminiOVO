@@ -1018,8 +1018,8 @@ export class ScriptRunner {
             const prior = fencedBlockCells.get(targetCellKey)!;
             const settledByVerifier = Boolean(
               prior.trackedByVerifier &&
-              !prior.op.mutationRecord?.hasPendingMutation() &&
-              !prior.op.hasActiveWriteFence?.()
+              !prior.op.hasActiveWriteFence?.() &&
+              !prior.op.mutationRecord?.hasPendingMutation()
             );
             if (settledByVerifier) {
               fencedBlockCells.delete(targetCellKey);

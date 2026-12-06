@@ -634,6 +634,17 @@ test('chat-wakeup: 1ms early wakeup for casual/social chat, sync-chain delivery,
     assert.ok(retainedSeqs.includes(q.seq), 'unread query must be protected from eviction');
     assert.ok(retainedSeqs.includes(s.seq), 'unread attention chat must be protected from eviction');
     assert.equal(log.rows.length, 5);
+
+    // 4b. When capacity is filled with already-read chats, arriving non-chat events must NOT self-evict.
+    const fullChatLog = new EventLog({ capacity: 4 });
+    let lastChatSeq = 0;
+    for (let i = 0; i < 4; i++) {
+      lastChatSeq = fullChatLog.append('query', { name: 'Alex', text: `msg-${i}`, owner_intent: 'chat' }, { noise: false }).seq;
+    }
+    fullChatLog.read(lastChatSeq);
+    const fin = fullChatLog.append('job_finished', { job_id: 'j1', state: 'ok' }, { noise: false });
+    assert.ok(fullChatLog.rows.some((r) => r.event.seq === fin.seq), 'arriving job_finished must not be evicted by read chats');
+    assert.equal(fullChatLog.rows.length, 4);
   }
 
   // 5. owner_halt_unacknowledged carries halt chat payload in ContractError.details.

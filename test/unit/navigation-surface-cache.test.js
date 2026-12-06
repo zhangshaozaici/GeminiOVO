@@ -109,6 +109,9 @@ test('Executor.snapshotChanged ignores harmless leaf/grass/crop/water ticks, shr
   });
   const ex = new Executor({ bot, terrain: tv, body: {}, dimension: () => 'overworld', now: () => 0 }, routeSpec('safe'), { epoch: 1, guard() {} }, { broken: 0, placed: 0, opened: 0 });
   const snap = tv.cached();
+  for (let x = 0; x <= 6; x++) {
+    for (let y = 63; y <= 65; y++) snap.at(p3(x, y, 0));
+  }
   const path = Array.from({ length: 6 }, (_, idx) => ({
     x: idx + 1, y: 64, z: 0, medium: 'ground',
     from: { x: idx, y: 64, z: 0, medium: 'ground' },
@@ -119,9 +122,9 @@ test('Executor.snapshotChanged ignores harmless leaf/grass/crop/water ticks, shr
   ex.serverBlock({ pos: p3(1, 63, 0), stateId: sidOf('grass_block') });
   assert.equal(ex.snapshotChanged(plan, 0), false, 'grass spread under path must not trigger snapshot_changed');
 
-  // Harmless leaf distance tick above path: oak_leaves[distance=7] -> distance=6
+  // Harmless leaf distance tick 2 blocks above feet (outside flat dry [fy-1..fy+1] corridor)
   ex.serverBlock({ pos: p3(2, 66, 0), stateId: sidOf('oak_leaves', { distance: 6, persistent: false }) });
-  assert.equal(ex.snapshotChanged(plan, 0), false, 'leaf distance tick must not trigger snapshot_changed');
+  assert.equal(ex.snapshotChanged(plan, 0), false, 'leaf distance tick above flat corridor must not trigger snapshot_changed');
 
   // Harmless crop age tick on path: wheat[age=1] -> wheat[age=2]
   ex.serverBlock({ pos: p3(3, 64, 0), stateId: sidOf('wheat', { age: 2 }) });
@@ -235,16 +238,23 @@ test('SubchunkCache capacity 2048, single-cell invalidation preserves sibling ce
   const cache = new SubchunkCache();
   assert.equal(cache.maxSubchunks, 2048, 'SubchunkCache default capacity must be 2048');
 
-  const { bot, set, fillChunks } = createChunkWorld([[0, 0]]);
-  fillChunks(0, 0, 0, 0, 63, 63, () => sidOf('stone'));
+  const { bot, set, fillChunks } = createChunkWorld([[0, 0], [1, 0]]);
+  fillChunks(0, 1, 0, 0, 63, 63, () => sidOf('stone'));
   set(2, 64, 2, 'oak_log');
   set(5, 64, 5, 'cobblestone'); // sibling in SAME subchunk (0, 4, 0)!
+  set(18, 64, 2, 'oak_planks'); // separate chunk (1, 4, 0) to bump global SectionIndex revSeq
   const secIdx = new SectionIndex();
   const tv = new TerrainView(bot, mcData, { sectionIndex: secIdx });
 
   const s1 = tv.cached();
   assert.equal(s1.atXYZ(2, 64, 2).name, 'oak_log');
   assert.equal(s1.atXYZ(5, 64, 5).name, 'cobblestone');
+  assert.equal(s1.atXYZ(18, 64, 2).name, 'oak_planks');
+
+  // Bump another chunk's global rev first so chunk (0,0)'s next rev jumps by >1 (multi-chunk global counter)
+  set(18, 64, 2, 'birch_planks');
+  secIdx.patchPos(18, 64, 2, sidOf('birch_planks'));
+  tv.invalidatePos(p3(18, 64, 2));
 
   // Mutate (2, 64, 2) only; patch SectionIndex & invalidatePos on TerrainView
   set(2, 64, 2, 'diamond_ore');

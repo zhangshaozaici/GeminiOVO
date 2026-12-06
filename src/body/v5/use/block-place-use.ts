@@ -1,4 +1,4 @@
-import { ContractError, ERROR_CODES as E } from '../../../contracts/index.js';
+import { ContractError, EFFECT_CERTAINTY as FX, ERROR_CODES as E } from '../../../contracts/index.js';
 import { handSlot } from '../../inventory/player-slots.js';
 import { OFFHAND_SLOT } from '../../inventory/capacity.js';
 import { hasSturdySupport, offset } from '../../navigation/terrain.js';
@@ -74,19 +74,26 @@ export async function executeExplicitBlockPlace(
   if (!spec.expectedItem || driver.authoritativeCount(spec.expectedItem) < 1) return blocked('missing_material');
   let resolvedActiveSlot = activeSlot;
   let resolvedHeldName = heldName;
+  let prepMutated = false;
+  const blockedHere = (reason: string, extra: Record<string, unknown> = {}) =>
+    prepMutated ? { ...blocked(reason, extra), effects: FX.PARTIAL, dispatch: 'sent' as const, wholeCallNotSent: false } : blocked(reason, extra);
   if (resolvedHeldName !== spec.expectedItem) {
     if (typeof driver.executePrepSteps === 'function') {
-      await driver.executePrepSteps(op, [{ op: handWire === 1 ? 'offhand' : 'equip', item: spec.expectedItem }]);
+      const prepRes = await driver.executePrepSteps(op, [{ op: handWire === 1 ? 'offhand' : 'equip', item: spec.expectedItem }]);
+      if (prepRes?.effects === FX.UNKNOWN) {
+        return { ...blocked(prepRes.reason ?? 'held_item_mismatch'), status: 'unconfirmed', effects: FX.UNKNOWN, dispatch: 'inDoubt' as const, wholeCallNotSent: false };
+      }
+      if (prepRes?.mutated) prepMutated = true;
       resolvedActiveSlot = handWire === 1 ? OFFHAND_SLOT : handSlot(bot);
       const ledgerAfter = resolvedActiveSlot != null ? driver.ledger?.item(resolvedActiveSlot) ?? null : null;
       const liveAfter = handWire === 1 ? bot.inventory?.slots?.[OFFHAND_SLOT] : bot.heldItem;
       resolvedHeldName = ledgerAfter?.name ?? liveAfter?.name ?? null;
     }
   }
-  if (resolvedHeldName !== spec.expectedItem) return blocked('held_item_mismatch');
+  if (resolvedHeldName !== spec.expectedItem) return blockedHere('held_item_mismatch');
   const findOccupiedCell = () => findOccupiedFootprintCell(driver, spec.footprint);
   let preOcc = findOccupiedCell();
-  if (preOcc) return blocked('occupied_by_entity', { pos: preOcc });
+  if (preOcc) return blockedHere('occupied_by_entity', { pos: preOcc });
 
   const FRAGILE_STURDY_KINDS = new Set(['torch', 'door', 'attachable', 'floor']);
   const FRAGILE_STURDY_BLOCKS = new Set(['ladder', 'rail', 'powered_rail', 'detector_rail', 'activator_rail', 'redstone_wire', 'repeater', 'comparator']);
@@ -110,7 +117,7 @@ export async function executeExplicitBlockPlace(
     const b = terrain.at(c);
     return b.isWater || b.isLava;
   })) {
-    return blocked('unsupported_face', { pos: placePos });
+    return blockedHere('unsupported_face', { pos: placePos });
   }
 
   let willSneak = posture === 'sneak' || Boolean(
@@ -126,17 +133,17 @@ export async function executeExplicitBlockPlace(
   if (explicitNormal && !spec.inPlaceMerge) {
     const supportBlock = terrain.at(targetPos);
     if (!spec.allowSupport(placePos, targetPos)) {
-      return blocked('unsupported_face', { pos: targetPos });
+      return blockedHere('unsupported_face', { pos: targetPos });
     }
     if (needsSturdySupport) {
       if (!hasSturdySupport(supportBlock, explicitNormal)) {
-        return blocked('unsupported_face', { pos: targetPos });
+        return blockedHere('unsupported_face', { pos: targetPos });
       }
     } else if (
       supportBlock.loaded &&
       (supportBlock.isAir || supportBlock.isReplaceable || supportBlock.isSoftCover || !supportBlock.shapes?.length)
     ) {
-      return blocked('unsupported_face', { pos: targetPos });
+      return blockedHere('unsupported_face', { pos: targetPos });
     }
     if (!explicitPosture && isInteractiveBlock(supportBlock?.name)) {
       willSneak = true;

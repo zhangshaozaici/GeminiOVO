@@ -334,7 +334,7 @@ export class SubchunkCache {
     return existing;
   }
 
-  invalidatePos(x: number, y: number, z: number, prevRev?: number, nextRev?: number): boolean {
+  invalidatePos(x: number, y: number, z: number, prevRev?: number, nextRev?: number, sameEpochBase?: number): boolean {
     const fx = Math.floor(x);
     const fy = Math.floor(y);
     const fz = Math.floor(z);
@@ -347,8 +347,17 @@ export class SubchunkCache {
     const idx = ((fy & 15) << 8) | ((fz & 15) << 4) | (fx & 15);
     existing.flags[idx] &= ~SC_BIT_CACHED;
     existing.descs[idx] = undefined;
-    if (prevRev !== undefined && nextRev !== undefined && existing.rev === prevRev) {
-      existing.rev = nextRev;
+    if (nextRev !== undefined) {
+      if (prevRev !== undefined && existing.rev === prevRev) {
+        existing.rev = nextRev;
+      } else if (
+        sameEpochBase !== undefined &&
+        existing.rev >= sameEpochBase &&
+        existing.rev < sameEpochBase + 4294967296 &&
+        nextRev >= existing.rev
+      ) {
+        existing.rev = nextRev;
+      }
     }
     return true;
   }
@@ -653,8 +662,9 @@ export class TerrainView implements TerrainViewLike {
       if (hEntry) {
         hEntry.valid[((fz & 15) << 4) | (fx & 15)] = 0;
         if (secIdx) {
-          const curColRev = (secIdx.clearEpoch ? secIdx.clearEpoch * 4294967296 : 0) + secIdx.getColumnRev(cx, cz);
-          if (curColRev > 0 && (hEntry.rev === curColRev - 1 || hEntry.rev === curColRev)) {
+          const epochBase = secIdx.clearEpoch ? secIdx.clearEpoch * 4294967296 : 0;
+          const curColRev = epochBase + secIdx.getColumnRev(cx, cz);
+          if (curColRev > 0 && hEntry.rev >= epochBase && hEntry.rev < epochBase + 4294967296 && curColRev >= hEntry.rev) {
             hEntry.rev = curColRev;
           }
         } else if (hEntry.rev === prevLocalColRev) {
@@ -665,10 +675,16 @@ export class TerrainView implements TerrainViewLike {
     if (!this.subchunkCache) return false;
     if (secIdx) {
       const hasSubRev = typeof secIdx.getSubchunkRev === 'function' || typeof secIdx.ensureSubchunkRev === 'function';
-      const curRev = (secIdx.clearEpoch ? secIdx.clearEpoch * 4294967296 : 0) + (hasSubRev
+      const epochBase = secIdx.clearEpoch ? secIdx.clearEpoch * 4294967296 : 0;
+      const curRev = epochBase + (hasSubRev
         ? (secIdx.getSubchunkRev ? secIdx.getSubchunkRev(cx, secY, cz) : secIdx.ensureSubchunkRev!(cx, secY, cz))
         : secIdx.getColumnRev(cx, cz));
-      return this.subchunkCache.invalidatePos(fx, fy, fz, curRev > 0 ? curRev - 1 : undefined, curRev > 0 ? curRev : undefined);
+      return this.subchunkCache.invalidatePos(
+        fx, fy, fz,
+        curRev > 0 ? curRev - 1 : undefined,
+        curRev > 0 ? curRev : undefined,
+        curRev > 0 ? epochBase : undefined,
+      );
     }
     return this.subchunkCache.invalidatePos(fx, fy, fz, prevLocalRev, nextLocalRev);
   }

@@ -891,7 +891,7 @@ export class NavigationEngine {
               shouldClearAfter: () => {
                 const nextEdge = plan?.path?.[i];
                 if (nextEdge && !edgeHasEdit(nextEdge) && !nextEdge.parkour && eligible(nextEdge)) return false;
-                if (plan?.kind === 'prefix' && asyncState.background && !asyncState.background.stopped) return false;
+                if (plan?.kind === 'prefix' && asyncState.background && !asyncState.background.stopped && asyncState.background.result) return false;
                 return true;
               },
             });
@@ -1418,8 +1418,9 @@ export class NavigationEngine {
           return result(false, reason, fallback === 'stuck' ? 'stalled' : reason === 'no_stance' ? 'no_goal_stance' : reason, budgetDiag);
         }
         if (donePlan.kind === 'prefix') {
-          if (!asyncState.background) { plan = null; continue; }
+          if (!asyncState.background) { ex.clear(); plan = null; continue; }
           const job = asyncState.background;
+          if (!job.result) ex.clear();
           const { value: nextVal, error } = await awaitPlan(() => job.promise);
           asyncState.background = null;
           if (error) throw error;

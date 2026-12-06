@@ -102,11 +102,17 @@ export class EventLog {
     let evictedOnly = false;
     let evictedAttention = false;
     if (this.rows.length>this.capacity) {
-      const expiredIdx = this.rows.findIndex((r) => r.ephemeral && isWorldMomentExpired(r.event, at));
-      const noiseIdx = expiredIdx >= 0 ? expiredIdx : this.rows.findIndex(r=>r.noise || r.ephemeral);
-      const nonChatIdx = noiseIdx >= 0 ? noiseIdx : this.rows.findIndex((r) => !isAttentionChatEvent(r.event));
-      const readChatIdx = nonChatIdx >= 0 ? nonChatIdx : this.rows.findIndex((r) => r.event.seq <= this._maxAttentionCursor);
-      const evictIdx = readChatIdx >= 0 ? readChatIdx : 0;
+      const limit = this.rows.length - 1;
+      const findBefore = (pred: (r: EventLogRow) => boolean) => {
+        for (let i = 0; i < limit; i++) if (pred(this.rows[i])) return i;
+        return -1;
+      };
+      let evictIdx = findBefore((r) => r.ephemeral && isWorldMomentExpired(r.event, at));
+      if (evictIdx < 0) evictIdx = findBefore((r) => r.noise || r.ephemeral);
+      if (evictIdx < 0) evictIdx = findBefore((r) => !isAttentionChatEvent(r.event) && r.event.seq <= this._maxAttentionCursor);
+      if (evictIdx < 0) evictIdx = findBefore((r) => isAttentionChatEvent(r.event) && r.event.seq <= this._maxAttentionCursor);
+      if (evictIdx < 0) evictIdx = findBefore((r) => !isAttentionChatEvent(r.event));
+      if (evictIdx < 0) evictIdx = 0;
       const [{event:lost,attentionOnly:only,ephemeral:lostEphemeral}]=this.rows.splice(evictIdx,1);
       if (!lostEphemeral) {
         evictedSeq = lost.seq;
