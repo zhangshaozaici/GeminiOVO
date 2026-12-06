@@ -17,7 +17,10 @@ import {
 import { canWriteClientPacket } from '../protocol/protocol-adapter.js';
 import { computeAttributeValue, error, interrupted, vec, wholeNotSent } from '../world/driver-helpers.js';
 import { notSent } from '../placement-verifier.js';
-import { COMBAT_EAT_MS, decideCombat, evaluateCombatEatPreemption, isEscapeDisposition, planRecoveryWalk, SHIELD_WARMUP_MS } from './defense-planner.js';
+import {
+  canReplaceOffhandWithShield, COMBAT_EAT_MS, decideCombat, evaluateCombatEatPreemption,
+  isEscapeDisposition, planRecoveryWalk, RECOVERED_HP, SHIELD_WARMUP_MS,
+} from './defense-planner.js';
 import { bindEpisodeCache, buildFullCombatKit, createCombatEpisodeStore, observeEpisodeShield, unreachableForEpisode } from './defense-adapter.js';
 import { verifiedStep } from './footwork.js';
 import { combatEpisodeEvidence, type CombatEvidenceRouter, type CombatEvidenceSessionLike, type CombatEvidenceTracker } from './evidence.js';
@@ -43,7 +46,7 @@ import {
 } from './projectile-763.js';
 import {
   buildCombatSnapshot, COMBAT_TICK_MS, eligibleCombatTarget,
-  eye, isCreeperFusing, isRangedThreatEntity, sampleHostileProjectiles,
+  eye, isCreeperFusing, isRangedThreatEntity, isRecentAttacker, sampleHostileProjectiles,
   type UnreachableTargetCache,
 } from './targeting.js';
 import type {
@@ -238,6 +241,7 @@ export interface CombatEncounterOptions {
   itemRef?: unknown;
   enableCombatEat?: boolean;
   defensiveEditAllowance?: number;
+  recentAttackers?: RecentAttackersLike;
 }
 
 export interface CombatEncounterConstructorInput {
@@ -482,14 +486,17 @@ export class CombatEncounter {
     const botWithEntity = bot as CombatBotLike & { entity: CombatEntityLike & { position: Vec3Like } };
     if (session.combat) throw wholeNotSent(error(E.BODY_BUSY, 'Combat already owns this body.', undefined));
     const generation = op.stopGeneration ?? driver.stopGeneration ?? 0;
-    const radius = opts.radius ?? 12;
+    const seedId = opts.entityId ?? opts.targetId ?? (op.isReflex ? opts.reflexTargetId : null) ?? null;
+    const area = Boolean(op.isReflex || (seedId == null && !opts.target));
+    const explicit = seedId != null ? (bot.entities?.[seedId] ?? null) : null;
+    const explicitDist = explicit?.position ? distance(explicit.position, botWithEntity.entity.position) : 0;
+    const radius = op.isReflex
+      ? Math.max(12, opts.radius ?? 12, Math.ceil(explicitDist + 4))
+      : (opts.radius ?? 12);
     const maxHits = opts.maxHits ?? 4;
     const requestedMode = opts.mode ?? 'melee';
     const deadline = Math.min(op.deadline ?? Infinity, this.clock() + (opts.timeoutMs ?? 15_000));
     const defs = driver.data?.entitiesByName;
-    const seedId = opts.entityId ?? opts.targetId ?? (op.isReflex ? opts.reflexTargetId : null) ?? null;
-    const area = Boolean(op.isReflex || (seedId == null && !opts.target));
-    const explicit = seedId != null ? (bot.entities?.[seedId] ?? null) : null;
     if (opts.target === 'player') throw wholeNotSent(error(E.POLICY_DENIED, 'Players are never valid combat targets.', undefined));
     if (explicit) {
       try { assertLegalCombatTarget(explicit, { mode: requestedMode }); }
@@ -552,6 +559,8 @@ export class CombatEncounter {
     let awaiting: { tracker: CombatEvidenceTracker; attempt: CombatAttemptRecord; until: number } | null = null;
     let meleeFallback: CombatEntityLike | null = null;
     const interceptState: { current: { live: CombatEntityLike; pos: Vec3Like; expires: number } | null } = { current: null };
+    let retreatStall: { pos: Vec3Like; since: number } | null = null;
+    let footworkRetreatBlocked = false;
     let withdrew = false;
     let activeKeys: string[] = [];
     const previousHand = currentHeld();
@@ -620,12 +629,58 @@ export class CombatEncounter {
       }
     }
 
+    // Auto-equip offhand shield at encounter start via executePrepSteps (preserving totems and crossbow rockets).
+    const hasExplicitOffhandPrep = prepSteps.some(
+      (step) => step !== null && typeof step === 'object' && 'op' in step && (step as { op?: unknown }).op === 'offhand',
+    );
+    if (!hasExplicitOffhandPrep && typeof driver.executePrepSteps === 'function' && !bot.currentWindow && !offhandShield()) {
+      const offhandItem = driver.ledger?.item?.(OFFHAND_SLOT) ?? bot.inventory?.slots?.[OFFHAND_SLOT] ?? null;
+      const bagItems = getItems();
+      const hasCrossbow = bagItems.some((i) => i?.name === 'crossbow' && (i.count ?? 1) > 0);
+      const hasUsableShield = bagItems.some(
+        (i) => i?.name === 'shield' && (i.count ?? 1) > 0 &&
+          (i.remainingDurability == null || i.remainingDurability > 0) &&
+          (i.durability == null || i.durability > 0),
+      );
+      if (hasUsableShield && canReplaceOffhandWithShield(offhandItem, hasCrossbow)) {
+        session.combatPrepActive = true;
+        try {
+          const shieldPrepRes = await driver.executePrepSteps(op, [{ op: 'offhand', item: 'shield' }], { defaultEntity: explicit });
+          if (shieldPrepRes?.mutated) dispatched = true;
+        } catch {
+          checkGuard();
+        } finally {
+          session.combatPrepActive = false;
+        }
+        checkGuard();
+      }
+    }
+
+    const collectRecentAttackers = (now: number): Set<unknown> => {
+      const merged = new Set<unknown>();
+      const addFrom = (src: RecentAttackersLike) => {
+        if (!src) return;
+        if (src instanceof Set) { for (const k of src) merged.add(k); }
+        else if (src instanceof Map) { for (const k of src.keys()) merged.add(k); }
+        else if (Array.isArray(src)) { for (const k of src) merged.add(k); }
+        else if (typeof src === 'object') { for (const k of Object.keys(src)) merged.add(k); }
+      };
+      addFrom(driver.recentAttackers?.(session, bot, now));
+      addFrom(opts.recentAttackers);
+      if (session.attackers instanceof Map) {
+        for (const [id, hit] of session.attackers) {
+          if (now - hit.at <= 6000) merged.add(id);
+        }
+      }
+      return merged;
+    };
+
     const valid = (live: CombatEntityLike | null | undefined): live is CombatEntityLike & { position: Vec3Like } =>
       Boolean(live && live.isValid !== false && live.position &&
         (live.id == null || !fight.closed.has(live.id)) &&
         (!pinned || pinned === live) && distance(live.position, botWithEntity.entity.position) <= radius);
     const canHunt = (live: CombatEntityLike) => eligibleCombatTarget(live, { explicit: !area, defense: area, entitiesByName: defs,
-      recentAttackers: driver.recentAttackers?.(session, bot, this.clock()) });
+      recentAttackers: collectRecentAttackers(this.clock()) });
     const clearShield = () => {
       if (!session.shieldRaised && driver._activeHold?.itemName !== 'shield') return;
       if (driver._activeHold?.itemName === 'shield') driver._activeHold = null;
@@ -644,16 +699,17 @@ export class CombatEncounter {
       for (const k of keys) if (!activeKeys.includes(k)) bot.setControlState?.(k, true);
       activeKeys = keys;
     };
-    const aimStep = (step: FootworkStep | null | undefined, face: Vec3Like | null | undefined, force: boolean) => {
-      if (!step) return;
+    const aimStep = (step: FootworkStep | null | undefined, face: Vec3Like | null | undefined, force: boolean, shieldGuard = false) => {
       const pos = botWithEntity.entity.position;
+      if (!step && !(shieldGuard && face)) return;
+      const desiredYaw = step ? step.yaw : Math.atan2(pos.x - face!.x, pos.z - face!.z);
       const pitch = face ? computeLookAngles(eye(pos, botWithEntity.entity.eyeHeight), face).pitch : (botWithEntity.entity.pitch ?? 0);
-      const yawDiff = Math.atan2(Math.sin(step.yaw - (botWithEntity.entity.yaw ?? 0)), Math.cos(step.yaw - (botWithEntity.entity.yaw ?? 0)));
+      const yawDiff = Math.atan2(Math.sin(desiredYaw - (botWithEntity.entity.yaw ?? 0)), Math.cos(desiredYaw - (botWithEntity.entity.yaw ?? 0)));
       if (force || Math.abs(yawDiff) > 0.025 || Math.abs(pitch - (botWithEntity.entity.pitch ?? 0)) > 0.035) {
         if (canWriteClientPacket(bot)) {
-          sendPositionLookSync(bot, { position: pos, yaw: step.yaw, pitch });
+          sendPositionLookSync(bot, { position: pos, yaw: desiredYaw, pitch });
         } else {
-          botWithEntity.entity.yaw = step.yaw;
+          botWithEntity.entity.yaw = desiredYaw;
           botWithEntity.entity.pitch = pitch;
         }
       }
@@ -673,7 +729,7 @@ export class CombatEncounter {
     }) => {
       checkGuard();
       if (!shield) clearShield();
-      aimStep(step, face, Boolean(shield && !session.shieldRaised));
+      aimStep(step, face, Boolean(shield && !session.shieldRaised), Boolean(shield));
       const keys = step?.keys ?? [];
       setKeys(keys.length ? [...keys, ...(step?.jump ? ['jump'] : []), ...(sprint ? ['sprint'] : [])] : []);
       committed = keys.length && step ? step : null;
@@ -724,7 +780,7 @@ export class CombatEncounter {
       const shieldCooldownMs = driver.itemCooldownRemainingMs?.('shield', now) ?? 0;
       const kit = buildFullCombatKit({ items, equipment, shieldEquipped: offhandShield(), shieldRaised: Boolean(session.shieldRaised),
         shieldCooldownMs, foodsByName: driver.data?.foodsByName });
-      const recent = driver.recentAttackers?.(session, bot, now);
+      const recent = collectRecentAttackers(now);
       const localSectionRev = driver.worldQuery?.localSectionRev?.(pos, 1) ?? driver.worldQuery?.sectionRev ?? 0;
       const raw: CombatEntityLike[] = Object.values(bot.entities ?? {})
         .filter((e) => Boolean(e) && !tracker.isClosed(e));
@@ -760,9 +816,14 @@ export class CombatEncounter {
       }));
       const candidates = snapshot.contacts.filter((c) => {
         const live = c.entity.id != null ? bot.entities?.[c.entity.id] : undefined;
-        return valid(live) && inside(pos) && inside(live.position) &&
-          (area || (seedId == null || seedId === live.id) && (!opts.target || opts.target === live.name)) &&
-          (!area || !unreachable(c) || (requestedMode !== 'melee' && Boolean(rangedWeapon) && c.los));
+        if (!valid(live)) return false;
+        const recentThreat = isRecentAttacker(c.entity, recent, now);
+        const allowOutsideLeash = Boolean(op.isReflex && (recentThreat || c.fuse?.active));
+        if (!allowOutsideLeash && (!inside(pos) || !inside(live.position))) return false;
+        if (!area && !((seedId == null || seedId === live.id) && (!opts.target || opts.target === live.name))) return false;
+        if (!area) return true;
+        if (recentThreat && c.los && c.reach <= snapshot.attackReach + 1.5) return true;
+        return !unreachable(c) || (requestedMode !== 'melee' && Boolean(rangedWeapon) && c.los);
       });
       const target = area ? chooseFocus(candidates, focusId) : candidates[0] ?? null;
       const live = target?.entity.id != null ? (bot.entities?.[target.entity.id] ?? null) : null;
@@ -799,6 +860,8 @@ export class CombatEncounter {
         inWater, airSupply: driver.ownAirSupply?.(bot) ?? (session.lastThreatSample as ThreatSampleLike | null | undefined)?.airSupply,
         onGround: botWithEntity.entity.onGround === true,
         shieldAvailable: offhandShield() && kit.shieldAvailable, shieldWarmMs,
+        hasCombatLease: true,
+        retreatBlocked: footworkRetreatBlocked,
       });
       const previewDecision: EncounterPreviewDecision = Object.assign(decision, {
         live: decision.target?.entity.id != null ? (bot.entities?.[decision.target.entity.id] ?? null) : null,
@@ -830,7 +893,20 @@ export class CombatEncounter {
           }
         }
         if (mode?.mode === 'blocked' && !escaping) return result(mode.reason, 'blocked');
-        if (escaping && (!d.kit?.equipped || d.reason === 'undergeared' || (d.recover && !d.food) ||
+        if (escaping && !d.cornerCounter && snapshot.pos) {
+          if (d.cornered === true) {
+            footworkRetreatBlocked = true;
+          } else if (!retreatStall || !samePoint(retreatStall.pos, snapshot.pos)) {
+            retreatStall = { pos: { ...snapshot.pos }, since: snapshot.now };
+            footworkRetreatBlocked = false;
+          } else if (snapshot.now - retreatStall.since >= 450 && d.pressure.melee.length > 0) {
+            footworkRetreatBlocked = true;
+          }
+        } else if (!escaping) {
+          retreatStall = null;
+          footworkRetreatBlocked = false;
+        }
+        if (escaping && !d.cornerCounter && (!d.kit?.equipped || d.reason === 'undergeared' || (d.recover && !d.food) ||
             (!recovering && !d.recover && (d.reason === 'crossfire_or_swarm' || d.survivalMargin.shouldRetreat)))) withdrew = true;
         recovering = d.recover;
         driver.autonomy?.recordCombatRecovery?.(recovering, epoch, generation);
@@ -901,8 +977,12 @@ export class CombatEncounter {
           } else {
             interceptState.current = null;
           }
-          if (limit && !postStrike && !recovering && !escaping) setKeys([]);
-          else move(d);
+          if (limit && !postStrike && !recovering && !escaping) {
+            if (d.shield) move({ ...d, step: d.hold });
+            else setKeys([]);
+          } else {
+            move(d);
+          }
           await tick();
           continue;
         }
@@ -1061,9 +1141,13 @@ export class CombatEncounter {
         eating.controller.abort();
         await eating.work;
       }
-      if (driver.epoch === epoch && driver.session === session &&
-          !(op.isReflex && generation === driver.stopGeneration && !driver.stopLatch?.halted &&
+      if (driver.epoch === epoch && driver.session === session) {
+        if ((bot.health ?? 20) >= RECOVERED_HP || !cacheState.current?.decision?.sawDanger) {
+          driver.autonomy?.recordCombatRecovery?.(false, epoch, generation);
+        }
+        if (!(op.isReflex && generation === driver.stopGeneration && !driver.stopLatch?.halted &&
             offhandShield() && cacheState.current?.decision.shield && cacheState.current.decision.sawDanger)) clearShield();
+      }
       detach?.();
       if (session.combat === fight) session.combat = null;
       if (!op.isReflex && handChanged) await this._restoreHand(previousHand, session, generation, getItems, currentHeld);

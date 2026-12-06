@@ -1,6 +1,7 @@
 export interface CombatDecisionSovereigntyLike {
-  emergency?: unknown;
+  emergency?: { kind?: string | null; canBlock?: boolean } | null;
   controlled?: boolean;
+  cornerCounter?: boolean;
 }
 
 export interface CombatSovereigntyInput {
@@ -12,13 +13,14 @@ export interface CombatSovereigntyInput {
 
 export interface CombatSovereigntyResult {
   allowTier20Preempt: boolean;
+  routeToEncounter?: boolean;
   reason: 'encounter_controlled' | 'encounter_prep_protected' | 'tier20_required' | 'sovereign_tier30';
 }
 
 export interface ShieldOnMoveInput {
   inCombat?: boolean;
   isReflex?: boolean;
-  args?: { awayFrom?: unknown } | null;
+  args?: { awayFrom?: unknown; to?: unknown } | null;
   ctx?: {
     rangedOrigins?: readonly unknown[] | null;
     preferCover?: unknown;
@@ -42,11 +44,17 @@ export function evaluateCombatSovereignty({
   escape = false,
 }: CombatSovereigntyInput = {}): CombatSovereigntyResult {
   const emergency = decision?.emergency ?? null;
-  if (ownedDecision && decision?.controlled) {
+  if (ownedDecision && (decision?.controlled || emergency?.kind === 'creeper_fuse')) {
     return { allowTier20Preempt: false, reason: 'encounter_controlled' };
   }
   if (combatPrepActive && !emergency) {
     return { allowTier20Preempt: false, reason: 'encounter_prep_protected' };
+  }
+  if (decision?.cornerCounter) {
+    return { allowTier20Preempt: false, reason: 'sovereign_tier30' };
+  }
+  if (!ownedDecision && emergency?.kind === 'creeper_fuse' && decision?.controlled) {
+    return { allowTier20Preempt: false, routeToEncounter: true, reason: 'sovereign_tier30' };
   }
   const allowTier20Preempt = Boolean(
     emergency
@@ -70,7 +78,7 @@ export function shouldKeepShieldOnMove({
 }: ShieldOnMoveInput = {}): boolean {
   if (!hasOffhandShield || !shieldActive) return false;
   if (inCombat) return true;
-  if (isReflex && (args?.awayFrom || ctx?.rangedOrigins?.length || ctx?.preferCover || ctx?.reflexIntent?.rangedOrigins?.length || ctx?.reflexIntent?.ruleId === 'combat_emergency')) {
+  if (isReflex && (args?.awayFrom || ctx?.rangedOrigins?.length || ctx?.preferCover || ctx?.reflexIntent?.rangedOrigins?.length || ctx?.reflexIntent?.ruleId === 'combat_emergency' || ctx?.reflexIntent?.ruleId === 'shield_block')) {
     return true;
   }
   return false;

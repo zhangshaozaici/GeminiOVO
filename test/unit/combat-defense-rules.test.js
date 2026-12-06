@@ -33,9 +33,10 @@ import {
   hasBindingCurse,
   scoreArmorItem,
 } from '../../dist/body/combat/defense-planner.js';
-import { buildFullCombatKit, evaluateDefenseIntent } from '../../dist/body/combat/defense-adapter.js';
+import { buildFullCombatKit, createCombatEpisodeStore, evaluateDefenseIntent } from '../../dist/body/combat/defense-adapter.js';
 import { collectOtherPlayers } from '../../dist/body/combat/projectile-763.js';
-import { findBestRangedWeapon, selectCombatMode } from '../../dist/body/combat/encounter.js';
+import { CombatEncounter, findBestRangedWeapon, selectCombatMode } from '../../dist/body/combat/encounter.js';
+import { evaluateCombatSovereignty } from '../../dist/body/autonomy/combat-arbitration.js';
 import { PLAYBOOK_MODULES, createHelpers } from '../../dist/runner/playbooks/index.js';
 
 const mcData = minecraftData('1.20.1');
@@ -373,4 +374,327 @@ test('Tamed pets friendly-fire, multi-cell lava BFS exit, DaemonCore rangedOrigi
   assert.equal(equippedGold, true);
   assert.equal(sustainRes.nether.goldArmor, 'golden_boots');
   assert.ok(sustainRes.nether.missing.includes('flint_and_steel'));
+});
+
+test('v0.7.2 combat-reflex: healthy bot fights 2 zombies, tool/bare-hand retaliation vs avoidance, and observeTactic lease gate', () => {
+  const pos = pt(0.5, 64, 0.5);
+  const twoZombies = [
+    { id: 10, name: 'zombie', type: 'hostile', pos: pt(3.2, 64, 0.5), hasLineOfSight: true },
+    { id: 11, name: 'zombie', type: 'hostile', pos: pt(3.5, 64, 1.5), hasLineOfSight: true },
+  ];
+  const swordKit = buildFullCombatKit({ items: [{ slot: 36, name: 'stone_sword', count: 1 }] });
+
+  // Healthy bot (>8 HP, unarmored) vs 2 zombies (even after 1 single hit) fights back instead of retreating
+  const m20 = targeting.assessSurvivalMargin({ pos, hp: 20, armor: 0, threats: twoZombies });
+  assert.equal(m20.shouldRetreat, false, `20 HP vs 2 zombies should fight: ${JSON.stringify(m20)}`);
+  const m12OneHit = targeting.assessSurvivalMargin({
+    pos, hp: 12, armor: 0, now: 1000,
+    damageWindow: { windowMs: 10_000, totalLoss: 4.5, lastDamageAt: 950, events: [{ at: 950, amount: 4.5 }] },
+    threats: twoZombies,
+  });
+  assert.equal(m12OneHit.shouldRetreat, false, `12 HP after 1 hit vs 2 zombies should fight: ${JSON.stringify(m12OneHit)}`);
+  const fightPlan = evaluateDefenseIntent({
+    kit: swordKit,
+    threatSample: buildThreatSample({
+      pos, hp: 12, food: 20, sampleAt: 1000,
+      damageWindow: { windowMs: 10_000, totalLoss: 4.5, lastDamageAt: 950, lastNonDrowningDamageAt: 950, events: [{ at: 950, amount: 4.5 }] },
+      threats: twoZombies,
+    }),
+    stepEvaluator: ({ to }) => ({ pos: to }),
+  });
+  assert.equal(fightPlan.disposition, 'fight');
+  assert.equal(fightPlan.action, 'engage');
+
+  // Approved product rule: tool-only / bare-hand vs 1-2 regular mobs
+  const pickKit = buildFullCombatKit({ items: [{ slot: 36, name: 'iron_pickaxe', count: 1 }] });
+  const bareKit = buildFullCombatKit({ items: [] });
+  const closeZombie = [{ id: 12, name: 'zombie', type: 'hostile', pos: pt(2.6, 64, 0.5), hasLineOfSight: true }];
+
+  // Unhurt + no sword/axe -> clean avoidance instead of charging in
+  const unhurtPick = evaluateDefenseIntent({
+    kit: pickKit,
+    threatSample: buildThreatSample({ pos, hp: 20, food: 20, sampleAt: 1000, threats: closeZombie }),
+    stepEvaluator: ({ to }) => ({ pos: to }),
+  });
+  assert.ok(unhurtPick.disposition === 'break_contact' || unhurtPick.disposition === 'take_cover');
+
+  // Already hurt by nearby hostile -> immediately counter-attack with pickaxe or bare hands
+  const hurtPick = evaluateDefenseIntent({
+    kit: pickKit,
+    recentAttackers: new Set([12]),
+    threatSample: buildThreatSample({
+      pos, hp: 16, food: 20, sampleAt: 1000,
+      damageWindow: { windowMs: 10_000, totalLoss: 3, lastDamageAt: 900, lastNonDrowningDamageAt: 900, events: [{ at: 900, amount: 3 }] },
+      threats: closeZombie,
+    }),
+    stepEvaluator: ({ to }) => ({ pos: to }),
+  });
+  assert.equal(hurtPick.disposition, 'fight');
+  assert.equal(hurtPick.action, 'engage');
+
+  const hurtBare = evaluateDefenseIntent({
+    kit: bareKit,
+    recentAttackers: new Set([12]),
+    threatSample: buildThreatSample({
+      pos, hp: 16, food: 20, sampleAt: 1000,
+      damageWindow: { windowMs: 10_000, totalLoss: 3, lastDamageAt: 900, lastNonDrowningDamageAt: 900, events: [{ at: 900, amount: 3 }] },
+      threats: closeZombie,
+    }),
+    stepEvaluator: ({ to }) => ({ pos: to }),
+  });
+  assert.equal(hurtBare.disposition, 'fight');
+  assert.equal(hurtBare.action, 'engage');
+
+  // Cornered / retreatBlocked with pickaxe -> counter-attack instead of blocked retreat
+  const cornerPick = evaluateDefenseIntent({
+    kit: pickKit,
+    retreatBlocked: true,
+    threatSample: buildThreatSample({ pos, hp: 18, food: 20, sampleAt: 1000, threats: closeZombie }),
+    stepEvaluator: ({ from, to }) => (from === to ? { pos: to } : null),
+  });
+  assert.equal(cornerPick.disposition, 'fight');
+  assert.equal(cornerPick.action, 'engage');
+
+  // observeTactic 500ms stall timer MUST NOT fire before CombatEncounter holds the body lease
+  const ep = createCombatEpisodeStore();
+  evaluateDefenseIntent({ kit: swordKit, pos, threats: [{ id: 15, name: 'zombie', pos: pt(0.5, 64, -4.5) }], hp: 20, episodeStore: ep, now: 1000, stepEvaluator: ({ to }) => ({ pos: to }) });
+  const afterStall = evaluateDefenseIntent({ kit: swordKit, pos, threats: [{ id: 15, name: 'zombie', pos: pt(0.5, 64, -4.5) }], hp: 20, episodeStore: ep, now: 1600, stepEvaluator: ({ to }) => ({ pos: to }) });
+  assert.equal(ep.failedTactics.size, 0);
+  assert.equal(afterStall.disposition, 'fight');
+});
+
+test('v0.7.2 combat-reflex: shield during escape/melee-recharge/skeleton/melee-equip, CombatEncounter auto-offhand and seeded attacker', async () => {
+  const pos = pt(0.5, 64, 0.5);
+  // Shield stays UP during escaping when facing skeleton / close threat
+  const escSnap = targeting.buildCombatSnapshot({
+    pos, hp: 6, food: 20, shield: { equipped: true, raised: false },
+    threats: [{ id: 20, name: 'skeleton', pos: pt(8, 64, 0.5), hasLineOfSight: true, drawing: true }],
+    now: 1000,
+  });
+  const escDec = decideCombat({ snapshot: escSnap, shieldAvailable: true, stepEvaluator: ({ to }) => ({ pos: to }) });
+  assert.equal(escDec.shield, true);
+
+  // Shield raises during melee recharge cooldown when hostile is within strike range
+  const meleeSnap = targeting.buildCombatSnapshot({
+    pos, hp: 20, food: 20, shield: { equipped: true, raised: false }, weapon: { name: 'iron_sword' },
+    threats: [{ id: 21, name: 'zombie', pos: pt(2.4, 64, 0.5), hasLineOfSight: true }],
+    now: 1000,
+  });
+  const rechargeDec = decideCombat({ snapshot: meleeSnap, cooldownMs: 500, shieldAvailable: true, stepEvaluator: ({ to }) => ({ pos: to }) });
+  assert.equal(rechargeDec.shield, true);
+
+  // Offhand shield equip allowed during melee combat (even when offhand holds a torch), preserving totems
+  const meleeEquip = evaluateDefenseIntent({
+    pos, hp: 20, food: 20, now: 1000,
+    items: [{ slot: 36, name: 'iron_sword', count: 1 }, { slot: 12, name: 'shield', count: 1 }],
+    equipment: { hand: 'iron_sword', offhand: { name: 'torch', slot: 45, count: 4 } },
+    threats: [{ id: 22, name: 'zombie', pos: pt(4, 64, 0.5), hasLineOfSight: true }],
+    stepEvaluator: ({ to }) => ({ pos: to }),
+  });
+  assert.equal(meleeEquip.action, 'equip_shield');
+
+  const totemKeep = evaluateDefenseIntent({
+    pos, hp: 20, food: 20, now: 1000,
+    items: [{ slot: 36, name: 'iron_sword', count: 1 }, { slot: 12, name: 'shield', count: 1 }],
+    equipment: { hand: 'iron_sword', offhand: { name: 'totem_of_undying', slot: 45, count: 1 } },
+    threats: [{ id: 22, name: 'zombie', pos: pt(4, 64, 0.5), hasLineOfSight: true }],
+    stepEvaluator: ({ to }) => ({ pos: to }),
+  });
+  assert.notEqual(totemKeep.action, 'equip_shield');
+
+  // CombatEncounter auto-equips offhand shield via executePrepSteps, raises shield during recharge, and targets seeded recentAttacker
+  let now = 1000;
+  const prepCalls = [];
+  let shieldPackets = 0;
+  let attackCount = 0;
+  let shieldRaisedDuringRecharge = false;
+  const slots = Array(46).fill(null);
+  slots[36] = { name: 'iron_sword', count: 1, slot: 36 };
+  slots[12] = { name: 'shield', count: 1, slot: 12 };
+  slots[45] = { name: 'torch', count: 4, slot: 45 };
+  const zombie = { id: 77, uuid: 'z-77', name: 'zombie', type: 'hostile', position: v3(2.4, 64, 0.5), velocity: v3(0, 0, 0), width: 0.6, height: 1.8, isValid: true };
+  const bot = {
+    entity: { id: 1, position: v3(0.5, 64, 0.5), velocity: v3(0, 0, 0), yaw: 0, pitch: 0, onGround: true, isInWater: false, eyeHeight: 1.62, width: 0.6, height: 1.8, attributes: {} },
+    entities: { 77: zombie },
+    health: 20, food: 20, quickBarSlot: 0, heldItem: slots[36],
+    inventory: { slots },
+    controlState: {},
+    setControlState() {},
+    activateItem(offhand) { if (offhand) shieldPackets++; },
+    deactivateItem() {},
+    attack(e) {
+      attackCount++;
+      if (attackCount >= 2) {
+        session.combat?.tracker.onDamageEvent({ epoch: 1, targetId: e.id, targetUuid: e.uuid, causeId: 1, directId: 1, damageType: 'player_attack', at: now, fatal: true });
+        session.combat?.tracker.onEntityStatus({ epoch: 1, entityId: e.id, entityUuid: e.uuid, status: 3, at: now });
+        session.combat?.closed.add(e.id);
+        delete bot.entities[e.id];
+      } else {
+        session.combat?.tracker.onDamageEvent({ epoch: 1, targetId: e.id, targetUuid: e.uuid, causeId: 1, directId: 1, damageType: 'player_attack', at: now, fatal: false });
+      }
+      return true;
+    },
+    _client: { write(name, data) { if (name === 'use_item' && data?.hand === 1) shieldPackets++; return true; } },
+  };
+  const session = { bot, ended: false, shieldRaised: false, shieldRaisedAt: null, entitySpawnKeys: new Map(), attackers: new Map([[77, { at: 950, entity: zombie }]]), lastSwingAt: null, lastEquipAt: null };
+  const driver = {
+    epoch: 1, stopGeneration: 0, stopLatch: { halted: false }, session,
+    ledger: { seq: 1, item: (s) => slots[s] ?? null, slotRevision: () => 0 },
+    data: { entitiesByName: { zombie: { category: 'Hostile mobs' } }, foodsByName: {} },
+    worldQuery: { sectionRev: 1, localSectionRev: () => 1 },
+    terrain: () => ({ at: () => ({ isWater: false, solid: false, walkable: true }), clearRay: () => true }),
+    geometry: () => ({ entityDistance: () => ({ distance: 2.0, visible: true }) }),
+    workPose: () => ({ eye: pt(0.5, 65.62, 0.5), pos: pt(0.5, 64, 0.5) }),
+    authoritativeItems: () => slots.filter(Boolean),
+    recentAttackers: () => new Set([77]),
+    equip: async () => {},
+    executePrepSteps: async (_op, steps) => {
+      prepCalls.push(steps);
+      slots[45] = slots[12];
+      slots[12] = { name: 'torch', count: 4, slot: 12 };
+      return { ok: true, mutated: true, completed: [{ op: 'offhand' }], status: 'ok', effects: FX.CONFIRMED, dispatch: 'sent' };
+    },
+  };
+  const ac = new AbortController();
+  const res = await new CombatEncounter({
+    driver,
+    op: { bot, epoch: 1, stopGeneration: 0, signal: ac.signal, guard: () => ac.signal.throwIfAborted(), isReflex: true },
+    opts: { entityId: 77, radius: 1, maxHits: 2, timeoutMs: 3000, enableCombatEat: false, stepEvaluator: ({ to }) => ({ pos: to }) },
+    clock: () => now,
+    waitTick: async () => {
+      if (attackCount === 1 && session.shieldRaised) shieldRaisedDuringRecharge = true;
+      now += 50;
+    },
+  }).run();
+  assert.equal(prepCalls.length, 1);
+  assert.deepEqual(prepCalls[0], [{ op: 'offhand', item: 'shield' }]);
+  assert.equal(res.killed, true);
+  assert.ok(shieldPackets >= 1 && shieldRaisedDuringRecharge, `expected shield raised during melee recharge (packets=${shieldPackets})`);
+});
+
+test('v0.7.2 combat-reflex: _combatRecovery clears cleanly, blocked retreat switches to counter-attack, sovereignty & pre-suspend resample eliminate 6ms bounce', async () => {
+  // 1. _combatRecovery clears once HP >= 16 or threats clear
+  const rStack = new AutonomyStack({ epoch: 1 }).ensureSlotRules();
+  rStack.recordCombatRecovery(true, 1, 0);
+  assert.equal(rStack.combatRecovering(1, 0), true);
+  rStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1000, obs: { pos: pt(0.5, 64, 0.5), hp: 16, threats: [{ id: 1, name: 'zombie', pos: pt(4, 64, 0.5) }] } });
+  assert.equal(rStack.combatRecovering(1, 0), false);
+  rStack.recordCombatRecovery(true, 1, 0);
+  rStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1100, obs: { pos: pt(0.5, 64, 0.5), hp: 12, threats: [] } });
+  assert.equal(rStack.combatRecovering(1, 0), false);
+
+  // 2. Blocked retreat is NOT bypassed by lifeSaving and transitions to corner counter-attack
+  const bStack = new AutonomyStack({ epoch: 1 }).ensureSlotRules();
+  const pos = pt(0.5, 64, 0.5);
+  bStack.recordRetreatOutcome({ route: 'safe', reached: false, pos, localSectionRev: 1, epoch: 1, now: 1000 });
+  bStack.recordRetreatOutcome({ route: 'wilderness', reached: false, pos, localSectionRev: 1, epoch: 1, now: 1050 });
+  assert.equal(bStack.isRetreatSuppressed(pos, 1, 1, 1100), true);
+  const zombieClose = { id: 55, name: 'zombie', type: 'hostile', pos: pt(2.3, 64, 0.5), hasLineOfSight: true, reachDistance: 1.8 };
+  const blockedObs = Object.assign(
+    new Map([
+      [T.THREAT_RESPONSE, { id: 'mc.move', args: { awayFrom: zombieClose.pos, distance: 8, route: 'safe' }, lifeSaving: true }],
+      [T.COMBAT_DEFENSE, { id: 'mc.attack', targetId: 55, args: { entityId: 55 } }],
+    ]),
+    {
+      pos, localSectionRev: 1,
+      threatSample: buildThreatSample({
+        pos, hp: 7, food: 20, sampleAt: 1100,
+        equipment: { hand: 'iron_pickaxe' },
+        threats: [zombieClose],
+      }),
+      combatContext: { stepEvaluator: ({ from, to }) => (from === to ? { pos: to } : null) },
+    },
+  );
+  const blockedEval = bStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1100, obs: blockedObs });
+  assert.equal(blockedEval.accepted, true);
+  assert.equal(blockedEval.proposal.tier, T.COMBAT_DEFENSE);
+  assert.equal(blockedEval.proposal.id, 'mc.attack');
+
+  // 3. AutonomyStack preserves shield_block candidate and routes idle controlled creeper_fuse to CombatEncounter
+  const cSov = evaluateCombatSovereignty({ ownedDecision: false, decision: { emergency: { kind: 'creeper_fuse' }, controlled: true } });
+  assert.equal(cSov.allowTier20Preempt, false);
+
+  const shStack = new AutonomyStack({ epoch: 1 }).ensureSlotRules();
+  const shObs = Object.assign(
+    new Map([[T.THREAT_RESPONSE, { id: 'mc.use', reason: 'projectile', args: { via: 'held', hand: 'off', gesture: 'hold', holdMs: 600 }, targetId: 88 }]]),
+    {
+      threatSample: buildThreatSample({
+        pos, hp: 20, food: 20, sampleAt: 1000,
+        shield: { equipped: true, raised: false },
+        threats: [{ id: 88, name: 'skeleton', pos: pt(8, 64, 0.5), hasLineOfSight: true, drawing: true }],
+      }),
+      combatContext: { stepEvaluator: ({ to }) => ({ pos: to }) },
+    },
+  );
+  const shEval = shStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1000, obs: shObs });
+  assert.equal(shEval.accepted, true);
+  assert.equal(shEval.proposal.id, 'mc.use');
+
+  // 4. Pre-suspend resample eliminates 6ms bounce; Tier 20 -> Tier 30 executes cleanly; non-urgent Tier 40 never suspends mc.move
+  let suspendCount = 0;
+  const executedActions = [];
+  let resampleMode = 'null';
+  const body = Object.assign(new BodyPort(), {
+    epoch: 1,
+    async connect() { this.state = C.READY; },
+    async disconnect() {},
+    async stopControls() { return true; },
+    async resampleReflex(intent) {
+      if (resampleMode === 'null') return null;
+      if (resampleMode === 'downgrade_fight') {
+        return {
+          kind: 'autonomy_proposal', epoch: 1, stopGeneration: 0, sampleAt: Date.now(),
+          tier: T.COMBAT_DEFENSE, id: 'mc.attack', args: { entityId: 55, target: 'zombie', mode: 'auto' }, targetId: 55,
+        };
+      }
+      return intent;
+    },
+    async execute(id) {
+      executedActions.push(id);
+      return { status: 'ok', effects: FX.CONFIRMED };
+    },
+  });
+  const core = new DaemonCore({
+    body, owners: new OwnerRegistry({ owners: ['Alex'] }),
+    runner: { run: async () => ({ ok: true }) },
+    tracePath: null, metricsPath: null, memoryDir: null, ambientChat: false,
+  });
+  core.state = C.READY; core.epoch = 1;
+  const origSuspend = core.arbiter.suspend.bind(core.arbiter);
+  core.arbiter.suspend = async (...a) => { suspendCount++; return origSuspend(...a); };
+  const fg = core.arbiter.acquire('fg-move', 1, T.COGNITIVE_TASK, { action: 'mc.move' });
+  core.active = { id: 'fg-move', lease: fg, stopping: false, cancel: () => {} };
+
+  // Case A: resample returns null -> NEVER suspends foreground lease (0ms/0 bounces)
+  resampleMode = 'null';
+  await core.runReflex({
+    kind: 'autonomy_proposal', epoch: 1, stopGeneration: 0, sampleAt: Date.now(),
+    tier: T.THREAT_RESPONSE, id: 'mc.move', args: { awayFrom: pt(5, 64, 0), distance: 8, route: 'safe' },
+  });
+  assert.equal(suspendCount, 0, 'resample returning null must not suspend foreground lease');
+
+  // Case B: non-urgent Tier 40 BODY_MAINTENANCE (urgent omitted) -> NEVER suspends foreground lease
+  await core.runReflex({
+    kind: 'autonomy_proposal', epoch: 1, stopGeneration: 0, sampleAt: Date.now(),
+    tier: T.BODY_MAINTENANCE, id: 'mc.equip', args: { item: 'iron_chestplate', destination: 'torso' },
+  });
+  assert.equal(suspendCount, 0, 'non-urgent Tier 40 must not suspend foreground lease');
+
+  // Case C: Tier 20 resamples to Tier 30 fight -> suspends once and executes mc.attack
+  resampleMode = 'downgrade_fight';
+  await core.runReflex({
+    kind: 'autonomy_proposal', epoch: 1, stopGeneration: 0, sampleAt: Date.now(),
+    tier: T.THREAT_RESPONSE, id: 'mc.move', args: { awayFrom: pt(5, 64, 0), distance: 8, route: 'safe' },
+  });
+  assert.equal(suspendCount, 1);
+  assert.deepEqual(executedActions, ['mc.attack']);
+
+  // Case D: Immediate back-to-back non-fatal Tier 30 suspension within hysteresis cooldown -> suppressed
+  await core.runReflex({
+    kind: 'autonomy_proposal', epoch: 1, stopGeneration: 0, sampleAt: Date.now(),
+    tier: T.COMBAT_DEFENSE, id: 'mc.attack', args: { entityId: 56, target: 'zombie', mode: 'auto' },
+  });
+  assert.equal(suspendCount, 1, 'hysteresis cooldown should prevent immediate re-suspension');
+
+  core.close();
 });
