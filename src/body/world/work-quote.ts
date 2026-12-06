@@ -760,4 +760,17 @@ export function quoteDig(view: any, pose: any, target: any, toolContext: any = n
   return evalStance(normalizedPose, currentHit, intent.approachMs ?? 0, false);
 }
 
+export function resolveBlockDropNames(
+  blockLoot: Record<string, { drops?: Array<{ noSilkTouch?: boolean; silkTouch?: boolean; item: string }> }> | null | undefined,
+  name: string,
+  item: unknown,
+): Set<string> {
+  const silk = (item as { enchants?: Array<{ name?: string }> } | null | undefined)?.enchants?.some((e) => e.name === 'silk_touch');
+  return new Set<string>(
+    (blockLoot?.[name]?.drops ?? [])
+      .filter((d) => !(silk ? d.noSilkTouch : d.silkTouch))
+      .map((d) => d.item),
+  );
+}
+
 export { miningWear };

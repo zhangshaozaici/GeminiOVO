@@ -40,7 +40,7 @@ import {
 import { dryDrop, groundCandidates, parkourEdges, stableOutlet, terrainEdges } from './ground-moves.js';
 import { clearanceEdit, cutEdges, digPrice, lowerShaft } from './edit-moves.js';
 import { bridgeEdge, construction, finishMacro, shoreEdges, verticalAscentEdge } from './vertical-moves.js';
-import type { NavigationMovementsHost } from './movements-host.js';
+import type { NavEdgeOptions, NavigationMovementsHost } from './movements-host.js';
 
 export {
   MiningCache,
@@ -109,6 +109,41 @@ function computeEdgeSignature(
   return geometry + (occupied ? '#entity' : '') + ((dig.length || place.length) ? '#' + moves.stockRevision : '');
 }
 
+export interface NavEdgeSpec {
+  moves: NavigationMovements;
+  terrain: Record<string, any>;
+  from: Record<string, any>;
+  to: Record<string, any>;
+  kind: unknown;
+  motion: unknown;
+  primitive: unknown;
+  cost: number;
+  outlet: unknown;
+  occupied: unknown;
+  parkour: Record<string, unknown> | undefined;
+  stairJump: unknown;
+  waterLanding: unknown;
+  foothold: unknown;
+  material: unknown;
+  cutWitness: unknown;
+  digTools: Map<string, unknown> | undefined;
+  changes: Map<string, unknown> | undefined;
+  hand: unknown;
+  tools: unknown;
+  scaffoldRemaining: unknown;
+  dig: readonly unknown[];
+  place: readonly unknown[];
+  use: readonly unknown[];
+  expected: unknown;
+  affectedCells: unknown;
+  boxesInit: unknown;
+  eagerSignature: string | undefined;
+}
+
+export function createNavEdge(spec: NavEdgeSpec): NavEdge {
+  return new NavEdge(spec);
+}
+
 export class NavEdge {
   x: number;
   y: number;
@@ -153,36 +188,9 @@ export class NavEdge {
   _moves: NavigationMovements;
   _fromRaw: Record<string, unknown>;
 
-  constructor(
-    moves: NavigationMovements,
-    t: Record<string, any>,
-    from: Record<string, any>,
-    to: Record<string, any>,
-    kind: unknown,
-    motion: unknown,
-    primitive: unknown,
-    cost: number,
-    outlet: unknown,
-    occupied: unknown,
-    parkour: Record<string, unknown> | undefined,
-    stairJump: unknown,
-    waterLanding: unknown,
-    foothold: unknown,
-    material: unknown,
-    cutWitness: unknown,
-    digTools: Map<string, unknown> | undefined,
-    changes: Map<string, unknown> | undefined,
-    hand: unknown,
-    tools: unknown,
-    scaffoldRemaining: unknown,
-    dig: readonly unknown[],
-    place: readonly unknown[],
-    use: readonly unknown[],
-    expected: unknown,
-    affectedCells: unknown,
-    boxesInit: unknown,
-    eagerSignature: string | undefined
-  ) {
+  // Fixed-slot monomorphic property initialization order preserved for V8 hidden-class stability.
+  constructor(spec: NavEdgeSpec) {
+    const { from, to, dig, place, use, digTools, changes } = spec;
     this.x = to.x;
     this.y = to.y;
     this.z = to.z;
@@ -190,40 +198,40 @@ export class NavEdge {
     this.support = to.support;
     this.ice = to.ice;
     this.hash = stanceKey(to);
-    this.motion = motion;
-    this.kind = kind;
-    this.primitive = primitive;
-    this.cost = cost;
-    this.outlet = outlet;
+    this.motion = spec.motion;
+    this.kind = spec.kind;
+    this.primitive = spec.primitive;
+    this.cost = spec.cost;
+    this.outlet = spec.outlet;
     this.from = stance(from);
-    this.occupied = occupied;
-    this.parkour = parkour;
-    this.stairJump = stairJump;
-    this.waterLanding = waterLanding;
-    this.foothold = foothold;
-    this.material = material;
-    this.cutWitness = cutWitness;
+    this.occupied = spec.occupied;
+    this.parkour = spec.parkour;
+    this.stairJump = spec.stairJump;
+    this.waterLanding = spec.waterLanding;
+    this.foothold = spec.foothold;
+    this.material = spec.material;
+    this.cutWitness = spec.cutWitness;
     this.digTools = digTools?.size ? digTools : undefined;
     this.bridge = undefined;
     this.sequence = undefined;
     this.changes = changes;
     this.remainingDoors = from.remainingDoors - use.length;
-    this.hand = hand;
-    this.remainingTools = tools;
-    this.scaffoldRemaining = scaffoldRemaining;
+    this.hand = spec.hand;
+    this.remainingTools = spec.tools;
+    this.scaffoldRemaining = spec.scaffoldRemaining;
     this.remainingBlocks = from.remainingBlocks - place.length;
     this.remainingBreak = from.remainingBreak - dig.length;
     this.toBreak = dig;
     this.toPlace = place;
     this.toUse = use;
-    this.expected = expected;
-    this.affectedCells = affectedCells;
+    this.expected = spec.expected;
+    this.affectedCells = spec.affectedCells;
     this.completionCondition = to.medium ?? 'ground';
-    this._boxes = boxesInit;
-    this._signature = eagerSignature;
+    this._boxes = spec.boxesInit;
+    this._signature = spec.eagerSignature;
     this._localEditSig = changes?.size ? undefined : '';
-    this._terrain = t;
-    this._moves = moves;
+    this._terrain = spec.terrain;
+    this._moves = spec.moves;
     this._fromRaw = from;
   }
 
@@ -539,7 +547,7 @@ export class NavigationMovements implements NavigationMovementsHost {
 
   edge(
     from: any, to: any, kind: any, motion: any, ms: any,
-    opts: Record<string, any> = EMPTY_OPTS
+    opts: NavEdgeOptions = EMPTY_OPTS
   ) {
     const dig = opts.dig ?? EMPTY_ARR;
     const place = opts.place ?? EMPTY_ARR;
@@ -613,9 +621,9 @@ export class NavigationMovements implements NavigationMovementsHost {
     const scaffoldRemaining = place.length ? spend(from.scaffoldRemaining, stackSlot, place.length) : from.scaffoldRemaining;
     const affectedCells = dig.length || place.length || use.length ? [...dig, ...place, ...use] : NO_AFFECTED_CELLS;
     const boxesInit = boxes !== undefined ? boxes : (lazyBoxes ? null : EMPTY_ARR);
-    return new NavEdge(
-      this,
-      t,
+    return createNavEdge({
+      moves: this,
+      terrain: t,
       from,
       to,
       kind,
@@ -641,8 +649,8 @@ export class NavigationMovements implements NavigationMovementsHost {
       expected,
       affectedCells,
       boxesInit,
-      eagerSignature
-    );
+      eagerSignature,
+    });
   }
 
   *neighbors(label: any) {

@@ -29,7 +29,7 @@ const TEST_DIR = resolve(ROOT, 'test');
 
 // Ratchet ceiling for type-position `any` tokens in `src/**/*.ts` (excluding `.d.ts`).
 // Only lower this ceiling as `any` annotations are eliminated; never raise it.
-export const MAX_EXPLICIT_ANY = 7108;
+export const MAX_EXPLICIT_ANY = 7042;
 export const UNIT_TEST_SOFT_MAX_LINES = 900;
 export const UNIT_TEST_HARD_MAX_LINES = 1000;
 
@@ -458,6 +458,9 @@ function checkArchitectureBoundaries(SCRIPT_CAPABILITIES) {
       const targetLayer = targetRel.split('/')[0];
       if (!allowed.has(targetLayer)) {
         layerViolations.push(`${rel}: layer "${layer}" must not import layer "${targetLayer}" (${spec})`);
+      }
+      if (layer === 'daemon' && targetLayer === 'body' && targetRel !== 'body/index.ts') {
+        layerViolations.push(`${rel}: daemon must import body only via body/index.ts (${spec})`);
       }
     }
   }

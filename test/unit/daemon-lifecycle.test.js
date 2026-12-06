@@ -123,8 +123,8 @@ test('connection phase gating, single login, readiness sync, mid-login respawn, 
   // Multi-profile resolveProfileServices rebinds fall-water arbiter, switches services, unbinds old body.
   const bindings = [];
   const trackBody = (label) => {
-    const b = makeBodyStub(), orig = b.bindFallWaterArbiter.bind(b);
-    b.bindFallWaterArbiter = (arb, latch, hooks) => { bindings.push({ label, arbiter: arb, stopLatch: latch }); return orig(arb, latch, hooks); };
+    const b = makeBodyStub(), orig = b.setFallWaterLeaseHandler.bind(b);
+    b.setFallWaterLeaseHandler = (handler) => { if (handler) bindings.push({ label, handler }); return orig(handler); };
     return b;
   };
   const alphaBody = trackBody('alpha'), betaBody = trackBody('beta');

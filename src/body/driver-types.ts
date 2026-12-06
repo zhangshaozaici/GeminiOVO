@@ -24,76 +24,36 @@ export interface DriverSessionAmbience {
   tickCount: number;
 }
 
-export interface DriverSession {
+export interface DriverSessionLifecycle {
   controller: AbortController;
   bot: any;
   removers: Array<() => void>;
   warnings: Map<string, number>;
-  navigationMemory: any;
-  damageKinds: Map<any, any>;
-  damageTracker: any;
-  activeDigKeys: Map<string, number>;
-  attackers: Map<number, any>;
-  relatedEntityIds: Map<any, number>;
-  projectedPlaces: any;
-  collectedBySelf: Map<number, Record<string, unknown>> & { delete(key: number | undefined): boolean };
-  collectedByOther: Map<number, Record<string, unknown>> & { delete(key: number | undefined): boolean };
-  entitySpawnKeys: Map<number, string>;
-  entityLastDamageAt: Map<number, number>;
-  trackedDrops: Map<number, any>;
-  excludedDropIds: Set<number>;
-  attributedDrops: Map<number, any>;
-  cachedLosById: Map<number, any>;
-  lastSamples: Map<string, any>;
-  _seenHostiles: Set<number>;
-  _seenCloseHostiles: Set<number>;
-  _seenFusingCreepers: Set<number>;
-  collectEventSeq: number;
-  playerCursor: { epoch?: number; dimension?: string | null; generation?: number; pos?: Vec3Like } | null;
-  reflexProposals: any[];
-  foregroundAnchors: any[];
-  lastThreatSample: any;
-  tactical: any;
-  tacticalInputs: any;
-  gaze: any;
-  gazeCandidate: any;
-  lastGazeAt: number | null;
-  idleAloneSince: number | null;
-  _lastProposedGazeId: number | null;
-  lastReflexEvalAt: number | null;
-  lastReflexHealth: number | null;
-  lastReflexFood: number | null;
-  lastReflexOxygen: number | null;
-  lastReflexSpawnSeq: number | null;
-  lastReflexSectionRev: number | null;
-  loadedChunkRadiusCache: { world: unknown; bcx: number; bcz: number; seq: number; radius: number | null } | null;
-  _defenseCache: unknown;
-  _combatEpisodeStore: unknown;
-  lastLosScanAt: number;
-  lastPlayerLosScanAt: number;
-  lastNearWorldMutationAt: number;
-  lastDamageEventAt: number;
-  lastVitalTrappedAt: number;
-  lastShieldBlockEndAt: number;
-  shieldDisabledUntil: number;
-  itemCooldowns: Map<string, number>;
-  absorption: number;
-  lastDamageSourceId: any;
-  lastDamageSourceAt: number | null;
-  lastDamageType: any;
-  lastDamageTypeAt: number | null;
-  entitySpawnSeq: number;
-  slotReceipt: number;
-  writeGeneration: number;
-  chunkEventSeq: number;
-  ambience: DriverSessionAmbience;
+  gate?: any;
+  ended?: boolean;
+  authPending: boolean;
+  authTimer: ReturnType<typeof setTimeout> | null;
   levelId: string | number | null;
   respawnLevelChanged: boolean;
   waitingPhysicsAfterRespawn: boolean;
   quickBarSynced: boolean;
   sequenceCounter: { next: () => number } | null;
-  shotTracker: any;
-  attackSpeedAttr: any;
+  chunkEventSeq: number;
+  loadedChunkRadiusCache: { world: unknown; bcx: number; bcz: number; seq: number; radius: number | null } | null;
+  ultrawarm: boolean | { ultrawarm?: boolean } | null;
+  dimensionMeta: Record<string, any> | null;
+  dimensionType?: any;
+  dimensionTypes: Map<any, any>;
+  dimension?: string | null;
+  lastAlivePose?: any;
+  lastDeathHint?: any;
+  pendingDeathAt?: number | null;
+}
+
+export interface DriverSessionWindow {
+  slotReceipt: number;
+  windowPropertyReceipt?: number;
+  writeGeneration: number;
   activeWrite: { epoch: number; signal: AbortSignal; tier: number; generation: number } | null;
   activeWindowClick: any;
   activeSyncWindow: any;
@@ -104,31 +64,93 @@ export interface DriverSession {
   abandonedWindowOpen: { expiresAt: number; epoch: number } | null;
   closingOrphanWindow: { id: number; generation: number; epoch: number; expiresAt: number } | null;
   gatedWrite: any;
-  authPending: boolean;
-  authTimer: ReturnType<typeof setTimeout> | null;
-  shieldRaised: boolean;
-  shieldRaisedAt?: number | null;
+  playerCursor: { epoch?: number; dimension?: string | null; generation?: number; pos?: Vec3Like } | null;
   lastOpenedContainer: { block?: unknown; windowId?: unknown; epoch?: number; dimension?: string | null; generation?: number; pos?: Vec3Like } | null;
-  ultrawarm: boolean | { ultrawarm?: boolean } | null;
-  dimensionMeta: Record<string, any> | null;
-  dimensionType?: any;
-  dimensionTypes: Map<any, any>;
-  dimension?: string | null;
-  fallWater: any;
-  fallWaterLevel?: string | number | null;
-  gate?: any;
-  ended?: boolean;
-  combat?: { tracker: Record<string, any>; closed: Set<number>; [key: string]: unknown } | null;
-  combatPrepActive?: boolean;
+}
+
+export interface DriverSessionReflex {
+  navigationMemory: any;
+  activeDigKeys: Map<string, number>;
+  projectedPlaces: any;
+  collectedBySelf: Map<number, Record<string, unknown>> & { delete(key: number | undefined): boolean };
+  collectedByOther: Map<number, Record<string, unknown>> & { delete(key: number | undefined): boolean };
+  collectEventSeq: number;
+  entitySpawnKeys: Map<number, string>;
+  entitySpawnSeq: number;
+  trackedDrops: Map<number, any>;
+  excludedDropIds: Set<number>;
+  attributedDrops: Map<number, any>;
+  cachedLosById: Map<number, any>;
+  lastSamples: Map<string, any>;
+  _seenHostiles: Set<number>;
+  _seenCloseHostiles: Set<number>;
+  _seenFusingCreepers: Set<number>;
+  reflexProposals: any[];
+  foregroundAnchors: any[];
+  lastThreatSample: any;
+  tactical: any;
+  tacticalInputs: any;
+  gaze: any;
+  gazeCandidate: any;
+  lastGazeAt: number | null;
+  idleAloneSince: number | null;
+  _lastProposedGazeId: number | null;
   curiositySeq?: number;
   idleGaze?: boolean;
-  lastAlivePose?: any;
-  lastDeathHint?: any;
-  pendingDeathAt?: number | null;
+  lastReflexEvalAt: number | null;
+  lastReflexHealth: number | null;
+  lastReflexFood: number | null;
+  lastReflexOxygen: number | null;
+  lastReflexSpawnSeq: number | null;
+  lastReflexSectionRev: number | null;
+  lastLosScanAt: number;
+  lastPlayerLosScanAt: number;
+  lastNearWorldMutationAt: number;
+  lastVitalTrappedAt: number;
+  fallWater: any;
+  fallWaterLevel?: string | number | null;
   airSupply?: number | null;
   ownOxygenLevel?: number | null;
   suppressForeignBreath?: { prevOxygen: number | null } | null;
-  windowPropertyReceipt?: number;
+}
+
+export interface DriverSessionCombat {
+  damageKinds: Map<any, any>;
+  damageTracker: any;
+  attackers: Map<number, any>;
+  relatedEntityIds: Map<any, number>;
+  entityLastDamageAt: Map<number, number>;
+  _defenseCache: unknown;
+  _combatEpisodeStore: unknown;
+  lastDamageEventAt: number;
+  lastShieldBlockEndAt: number;
+  shieldDisabledUntil: number;
+  itemCooldowns: Map<string, number>;
+  absorption: number;
+  lastDamageSourceId: any;
+  lastDamageSourceAt: number | null;
+  lastDamageType: any;
+  lastDamageTypeAt: number | null;
+  shotTracker: any;
+  attackSpeedAttr: any;
+  shieldRaised: boolean;
+  shieldRaisedAt?: number | null;
+  activeEncounter: { tracker: Record<string, any>; closed: Set<number>; [key: string]: unknown } | null;
+  combatPrepActive?: boolean;
+}
+
+export interface DriverSession
+  extends DriverSessionLifecycle,
+    DriverSessionWindow,
+    DriverSessionReflex,
+    Omit<DriverSessionCombat, 'activeEncounter'> {
+  lifecycle: DriverSessionLifecycle;
+  window: DriverSessionWindow;
+  reflex: DriverSessionReflex;
+  combatState: DriverSessionCombat;
+  ambience: DriverSessionAmbience;
+  /** Nullable active combat encounter handle (kept top-level for encounter.ts / evidence.ts compatibility). */
+  combat?: { tracker: Record<string, any>; closed: Set<number>; [key: string]: unknown } | null;
 }
 
 export interface DriverTelemetryData {
@@ -168,7 +190,9 @@ export interface MineflayerDriverHost extends EventEmitter {
   _isForegroundActive: (() => boolean) | null;
   _fallWaterReflexEnabled: boolean;
   autonomy: AutonomyStack;
-  containerMemory: any;
+  containerMemory: Omit<ContainerMemory, 'markStaleByChunk'> & {
+    markStaleByChunk(chunkX: number, chunkZ: number, epoch?: number, dimension?: string): number;
+  };
   isNavBlocked: (k: string, opts?: Record<string, unknown>) => boolean;
   isWriteFenced: (k: string, opts?: Record<string, unknown>) => boolean;
   isCellUncertain: (k: string, opts?: Record<string, unknown>) => boolean;
@@ -189,197 +213,66 @@ export interface MineflayerDriverHost extends EventEmitter {
   readonly bot: any;
   readonly stopGeneration: number;
 
-  // Core MineflayerDriver methods
+  // Core driver methods shared with composed sub-controllers
   _wrapBotGenericPlace(bot: unknown): void;
-  _hasPendingDoorOrPrepared(k: string, opts?: Record<string, unknown>): boolean;
-  isNavBlockedCell(k: string, opts?: Record<string, unknown>): boolean;
-  isWriteFencedCell(k: string, opts?: Record<string, unknown>): boolean;
   _createGeometrySetFacade(): Record<string, unknown>;
-  connect(epoch: number): Promise<void>;
   armSpawn(s: DriverSession): void;
   checkSpawn(s: DriverSession): void;
   _ensureQuickBarSynced(s: DriverSession | null, bot: unknown, op?: unknown): void;
-  readinessState(): string;
   _emitReadinessIfChanged(reason?: any): void;
-  waitForSpawn(epoch: number): Promise<unknown>;
-  setEpoch(epoch: number): void;
-  setAutonomyStack(stack: unknown, stopLatch?: unknown, opts?: Record<string, unknown>): void;
-  setStopGeneration(gen: number, sampleAt?: number): void;
-  setAutonomyPolicy(opts?: Record<string, unknown>): void;
-  disconnect(): Promise<void>;
-  telemetry(): Record<string, unknown>;
   authoritativeCount(name: string, lastSlot?: number): number;
-  authoritativeInventorySeq(): number;
-  slotSnapshot(): any;
+  authoritativeItems(bot: unknown, start?: number, end?: number): any[];
+  dropNames(name: string, item: unknown): Set<string>;
   dimension(): string;
-  pos(): Vec3Like;
-  snapshot(): any;
-  express(kind: string, opts?: Record<string, unknown>): boolean;
-  chat(line: string): void;
   rawBlock(pos: Vec3Like): any;
-  _rawTerrain(): any;
   _placementTerrain(): any;
-  _navigationTerrain(opts?: Record<string, unknown>): any;
   terrain(): any;
-  scanAround(opts?: Record<string, unknown>): any;
-  bedWorks(): boolean;
-  isUltrawarm(): boolean | null;
-  knownContainers(radius?: number, origin?: Vec3Like | null): Array<Record<string, unknown>>;
   workPose(): any;
   geometry(terrain?: unknown): any;
-  bindNavigation(port: unknown): void;
-  _navigationTimingCtx(ctx?: Record<string, unknown>): Record<string, unknown>;
-  navigate(goal: unknown, spec: unknown, ctx?: Record<string, unknown>): Promise<any>;
-  navigateShortStep(goal: unknown, spec: unknown, ctx?: Record<string, unknown>): Promise<any>;
-  harvestToolPolicy(raw: unknown, bot?: unknown): { requireHarvestTool: boolean; harvestToolNames: Set<string> | null };
-  worldSnapshot(scope?: Record<string, unknown>): any;
-  toolSnapshot(scope?: Record<string, unknown>): any;
-  threatSample(): any;
-  _resolveExcludedDropPositions(): Array<Record<string, unknown>>;
-  _navigationHost(op: unknown, opts?: Record<string, unknown>): Record<string, unknown>;
   runNavigation(goal: unknown, spec: unknown, op: unknown): Promise<any>;
-  probeNavigation(goalSet: unknown, spec?: Record<string, unknown>, ctx?: Record<string, unknown>): any;
   blockAt(pos: Vec3Like): string | null;
-  observedBlock(pos: Vec3Like): Record<string, unknown> | null;
-  isPassable(pos: Vec3Like): boolean;
-  blocksSight(pos: Vec3Like): boolean;
-  isFullBlock(name: string): boolean;
-  nearbyEntities(radius: number, origin?: Vec3Like | null, username?: string): Array<Record<string, unknown>>;
-  trackPlayer(player: string): () => Record<string, unknown> | null;
-  lookAt(point: Vec3Like, ctx: unknown): Promise<boolean>;
   droppedItems(radius: number, origin?: Vec3Like | null): Array<Record<string, unknown>>;
-  observeBlocks(opts?: Record<string, unknown>, ctx?: unknown): Record<string, unknown>;
-  observeBox(opts?: Record<string, unknown>, ctx?: unknown): Record<string, unknown>;
   findBlocks(opts?: Record<string, unknown>): Array<Record<string, unknown>>;
   findBlocksAsync(opts?: Record<string, unknown>, ctx?: unknown): Promise<Array<Record<string, unknown>>>;
   track<T>(promise: Promise<T> | T): Promise<T>;
   operation<T = any>(ctx: unknown, fn: (op: any) => T, cap?: string | null, target?: unknown): Promise<Awaited<T>>;
-  attackEntity(opts?: Record<string, unknown>, ctx?: Record<string, unknown>): Promise<any>;
   _releaseActiveHold(session: DriverSession | null, bot: unknown, activeHold?: unknown, hadShield?: boolean): boolean;
-  _releaseControlKeysOnly(bot: unknown): void;
-  releaseControlKeys(opts?: Record<string, unknown>): boolean;
-  stopControls(): Promise<boolean>;
-  recordReflexOutcome(entry?: Record<string, unknown>): unknown;
-  v5Use(args: Record<string, unknown>, ctx: unknown): Promise<any>;
-  v5Window(args: Record<string, unknown>, ctx: unknown): Promise<any>;
-  v5InspectWindow(): any;
-  v5Look(args: Record<string, unknown>, ctx: unknown): Promise<any>;
-  v5Control(args: Record<string, unknown>, ctx: unknown): Promise<any>;
-  v5Wait(args: Record<string, unknown>, ctx: unknown): Promise<any>;
-  v5Drop(args: Record<string, unknown>, ctx: unknown): Promise<any>;
+  waitForCondition(op: any, checkFn: () => boolean, timeoutMs: number, events: any): Promise<boolean>;
+  isProtectedCell(pos: Vec3Like, dimension: string | null | undefined): boolean;
   itemCooldownRemainingMs(itemName: string, now?: number): number;
-  respawnAnchorWorks(): boolean;
+  useInput(bot: unknown, pos: Vec3Like, opts: Record<string, unknown>): unknown;
 
-  // bot-event-bridge
-  resetSessionState(s: Record<string, unknown> | DriverSession | null, mode?: string, opts?: { dimension?: string | null }): DriverSession;
-  bind(s: DriverSession, bot: unknown): void;
-
-  // driver-reflex-observer
-  markRelated(entity: { id?: number } | null | undefined): void;
+  // Cross-controller methods exposed on the driver facade
   ownOxygenLevel(): any;
   ownAirSupply(bot?: unknown): any;
-  _effectiveDamageSourceId(s: DriverSession | null, now?: number): any;
-  _inferDamageCause(s: DriverSession | null, bot: unknown, now?: number): string | null;
-  _recordDamageSample(s: DriverSession, bot: unknown, now?: number): number;
-  combatEntities(radius: number, bot?: unknown, checkSight?: boolean, sharedGeometry?: unknown, opts?: Record<string, unknown>): Array<Record<string, any>>;
-  computeThreatSample(s: DriverSession, bot: unknown, now?: number, opts?: Record<string, unknown>): any;
+  markRelated(entity: { id?: number } | null | undefined): void;
   recordForegroundAnchor(sessionOrOpts?: unknown, botArg?: unknown, optsArg?: Record<string, unknown>): void;
   foregroundAnchors(s: DriverSession, now: number): Array<Record<string, any>>;
   recentAttackers(s: DriverSession, bot: unknown, now: number): Set<any>;
   currentHazard(): any;
-  hasActiveHazard(hazard?: string | null): boolean;
   activeLeash(bot?: unknown): any;
-  activeReflexOwner(s: DriverSession): any;
-  returnPending(bot: unknown): boolean;
-  _planDrowningEscape(motion: unknown): any;
+  computeThreatSample(s: DriverSession, bot: unknown, now?: number, opts?: Record<string, unknown>): any;
   _sampleReflexMotion(motion: unknown): any;
   vitalExits(motion: unknown, hazard: string | null, breath?: unknown): any;
-  reflexObservation(candidates: unknown, s: DriverSession, bot: unknown, threatSample: unknown): any;
-  _canAuthorizeDigCell(pos: Vec3Like, bot?: unknown): boolean;
-  proposeVital(candidates: unknown, motion: unknown, hazard: string | null, breath?: unknown): any;
-  stampReflex(s: DriverSession, proposal: unknown, obs: unknown): any;
   reflexContext(id: unknown, args: unknown, ctx?: Record<string, unknown>): Record<string, any> | undefined;
-  _planDefense(s: DriverSession, bot: unknown, now: number, entities: unknown, recent: Set<any>, threatSample: unknown): any;
-  _applyDefensePlan(add: unknown, s: DriverSession, bot: unknown, plan: unknown, ctx: Record<string, unknown>): { id: string; args: Record<string, unknown>; extra: Record<string, unknown> } | null;
-  resampleReflex(intent: unknown, ctx?: Record<string, unknown>): unknown;
-  _canRunCosmeticGaze(s: DriverSession | null, bot: unknown, opts?: Record<string, unknown>): boolean;
   _cancelSmoothGaze(s?: DriverSession | null): void;
-  _stepCosmeticLook(bot: unknown, yaw: number, pitch: number): boolean;
-  _wouldLookAtEnderman(bot: unknown, yaw: number, pitch: number): boolean;
-  _startSmoothGaze(s: DriverSession, bot: unknown, opts?: Record<string, unknown>, now?: number): boolean;
   _tickSmoothGaze(s: DriverSession, bot: unknown, now?: number): void;
-  checkAmbienceEvents(s: DriverSession, bot: unknown, now: number, emit: (ev: string, data: unknown) => void, playerEntries?: unknown): void;
-  _tacticalRevision(s: DriverSession, bot: unknown, sectionRev?: number): string;
-  _sampleTactical(s: DriverSession, bot: unknown, t: unknown, now: number, threatSample: unknown, drops: unknown, sectionRev?: number): void;
-  tacticalFrame(): any;
+  _recordDamageSample(s: DriverSession, bot: unknown, now?: number): number;
+  prepareJumpPlacement?(op: unknown, hit: unknown, options?: Record<string, unknown>): Promise<{ hit?: unknown }>;
   observeReflex(s: DriverSession, bot: unknown, now: number, emit: (ev: string, data: unknown) => void, opts?: Record<string, unknown>): void;
-
-  // vital-exit-runner
-  runSelectedVitalExit(host: unknown, goal: unknown, spec: unknown, op: unknown): Promise<any>;
-
-  // window-transport
-  _recordOpenedContainerSnapshot(s: DriverSession, opened?: unknown, win?: unknown, active?: unknown): void;
   captureSlotPacket(s: DriverSession, bot: unknown, p: unknown, bulk: unknown, inventory: unknown, armor: unknown, crafting?: unknown): void;
+  _recordOpenedContainerSnapshot(s: DriverSession, opened?: unknown, win?: unknown, active?: unknown): void;
   inventoryWindow(window: unknown, op: unknown): any;
   withPinnedWindowClick(scope: unknown, fn: (pin: any) => unknown): Promise<any>;
   withDynamicWindowClick(opts: Record<string, unknown> | undefined, op: unknown, fn: (scope: any) => unknown): Promise<any>;
   inventoryWaitMs(op: unknown, maximum?: number): number;
-  inventoryEvidence(scope: unknown, check: () => boolean): Promise<boolean>;
-  inventoryReady(scope: unknown): Promise<any>;
-  _pinAndSendWindowClick(scope: unknown, index: number, button: number, mode: number, onDispatch?: (() => void) | null, onAccepted?: (() => void) | null): Promise<unknown>;
-  inventoryClick(scope: unknown, index: number, button: number, mode: number, after: () => boolean, cursor: () => unknown, onDispatch?: () => void): Promise<void>;
-  _dispatchRawWindowClick(scope: unknown, index: number, button: number, mode: number, onAccepted?: () => void): Promise<unknown>;
-  moveInventoryStack(scope: unknown, from: number, to: number, count: number, source: unknown, target: unknown): Promise<void>;
-
-  // move-executor
-  v5Move(args?: Record<string, unknown>, ctx?: Record<string, unknown>): Promise<any>;
-
-  // equip-executor
-  _atomicHandSwap(bot: unknown, source: unknown, op: unknown, onAccepted?: () => void): Promise<unknown>;
-  _unequipHand(op: unknown): Promise<boolean>;
-  equip(item: unknown, op: unknown): Promise<any>;
-  _equipWithinOp(op: unknown, args: Record<string, unknown>): Promise<any>;
-  equipItem(args: Record<string, unknown>, ctx: unknown): Promise<any>;
-  executePrepSteps(op: unknown, prep: unknown, opts?: Record<string, unknown>): Promise<unknown>;
-
-  // dig-and-place-driver
-  missingPick(name: string): Error;
-  placementOrientationMatches(bot: unknown, hit: unknown): boolean;
-  sendLookPacket(yaw: number, pitch: number, op: unknown): void;
-  authoritativeItems(bot: unknown, start?: number, end?: number): any[];
-  miningChoice(block: unknown, scope: Record<string, unknown>, opts?: Record<string, unknown>): any;
-  prepareMining(target: unknown, op: unknown, requirePick: boolean, requireDrops: boolean, requireHarvestTool?: boolean, harvestToolNames?: Set<string> | null): Promise<any>;
-  workHit(mode: string, pos: Vec3Like, bot: unknown, opts?: Record<string, unknown>): any;
-  aimOnWire(point: Vec3Like, op: unknown, hints?: Record<string, unknown>): Promise<void>;
-  placementGeometry(packet: Record<string, unknown>): any;
-  authorizePlacementCells(cells: unknown, dimension: string, _opts?: unknown): void;
-  placeHit(pos: Vec3Like, bot: unknown, allowSupport: boolean, sneaking: boolean, witness?: unknown, options?: Record<string, unknown>): any;
-  aimPlacement(hit: unknown, op: unknown): Promise<void>;
-  prepareJumpPlacement(op: unknown, hit: unknown, options?: Record<string, unknown>): Promise<any>;
-  preparePlacement(packet: Record<string, unknown>, ctx: unknown): Promise<any>;
-  placementInput(packet: Record<string, unknown>, ctx: unknown): any;
-  sendPlacement(packet: Record<string, unknown>, ctx: unknown): Promise<any>;
-  inDigReach(bot: unknown, b: Vec3Like): any;
-  workWitness(mode: string, pos: Vec3Like, bot: unknown, block: unknown, opts?: Record<string, unknown>): any;
-  approachBlock(pos: Vec3Like, name: string, op: unknown, opts?: Record<string, unknown>): Promise<any>;
-  pickup(opts?: Record<string, unknown>, op?: Record<string, unknown>): Promise<any>;
-  coupledDigCells(block: unknown, pos: Vec3Like): Vec3Like[];
-  compatibleDigTarget(target: unknown, live: unknown, op: unknown, opts?: Record<string, unknown>): any;
-  _quoteDigTarget(bot: unknown, pos: Vec3Like, op?: Record<string, unknown>, opts?: Record<string, unknown>): any;
-  cutBlock(target: unknown, pos: Vec3Like, op: unknown, authorize: unknown, verifier: unknown, opts?: Record<string, unknown>): Promise<any>;
-  dropNames(name: string, item: unknown): Set<string>;
-  digAt(pos: Vec3Like, ctx: unknown, authorizeCell: unknown, verifier?: unknown): Promise<any>;
-
-  // craft-executor
-  useInput(bot: unknown, pos: Vec3Like, opts: Record<string, unknown>): unknown;
-  closeAbandonedPacketWindow(s: DriverSession | null, bot: unknown, windowId: number): boolean;
-  closeWindowSafely(s: DriverSession | null, bot: unknown, win: unknown): boolean;
-  withStationInput(block: unknown, op: unknown, run: () => unknown, isAllowed?: () => boolean): Promise<any>;
-  craft(args: Record<string, unknown>, ctx: unknown): Promise<any>;
   syncWindowOnce(window: unknown, scope: Record<string, unknown>, timeoutMs?: number): Promise<{ timedOut: boolean; failed?: boolean }>;
   syncEvidence(window: unknown, op: unknown, timeoutMs?: number): Promise<void>;
-  waitForCondition(op: any, checkFn: () => boolean, timeoutMs: number, events: any): Promise<boolean>;
   syncPlayerInventory(op: unknown, ready?: (() => boolean) | null, timeoutMs?: number): Promise<void>;
-  isProtectedCell(pos: Vec3Like, dimension: string | null | undefined): boolean;
-  findRecipes(opts?: Record<string, unknown>): Array<Record<string, unknown>>;
+  closeAbandonedPacketWindow(s: DriverSession | null, bot: unknown, windowId: number): boolean;
+  closeWindowSafely(s: DriverSession | null, bot: unknown, win: unknown): boolean;
+  equip(item: unknown, op: unknown): Promise<any>;
+  _unequipHand(op: unknown): Promise<boolean>;
+  workHit(mode: string, pos: Vec3Like, bot: unknown, opts?: Record<string, unknown>): any;
+  sendLookPacket(yaw: number, pitch: number, op: unknown): void;
 }

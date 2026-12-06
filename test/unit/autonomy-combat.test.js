@@ -211,7 +211,7 @@ test('AnchorLeashManager work/base precedence, leash containment, and post-threa
   assert.equal(stack.evaluatePostThreatReturn({ ...scopeObs, pos: pt(20), sampleAt: 3300, threatClearedAt: 1000, localSectionRev: 3, sectionRev: 11, epoch: 1, stopGeneration: 0 }), null);
   assert.equal(stack.evaluatePostThreatReturn({ ...scopeObs, pos: pt(20), sampleAt: 3300, threatClearedAt: 1000, localSectionRev: 4, sectionRev: 11, epoch: 1, stopGeneration: 0 })?.id, 'mc.move');
   stack.recordReflexOutcome({ action: 'mc.move', tier: T.IDLE_AUTONOMY, status: 'ok', pos: pt(0), now: 3400, epoch: 1, stopGeneration: 0 });
-  assert.equal(stack._returnIntent, null); stack.clearReturnIntent();
+  assert.equal(stack.getReturnIntent(), null); stack.clearReturnIntent();
 
   const gen1 = latch.stop(3500);
   assert.deepEqual([stack.getAnchor('work'), stack.evaluatePostThreatReturn({ ...scopeObs, pos: pt(20), sampleAt: 6000, epoch: 1, stopGeneration: gen1 })], [null, null]);
@@ -232,11 +232,11 @@ test('AnchorLeashManager work/base precedence, leash containment, and post-threa
   s2.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1050, obs: { ...scopeObs, pos: pt(20, 62, 0), vital: { hazard: 'drowning', safeOnly: true }, threatSample: buildThreatSample({ scope: { epoch: 1, ...scopeObs }, sampleAt: 1050, pos: pt(20, 62, 0), hp: 18, damageWindow: dw.snapshot(1050), threats: [] }) } });
   s2.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1300, obs: { ...scopeObs, pos: pt(20), threatSample: buildThreatSample({ scope: { epoch: 1, ...scopeObs }, sampleAt: 1300, pos: pt(20), hp: 18, damageWindow: dw.snapshot(1300), threats: [{ id: 91, name: 'zombie', type: 'hostile', pos: pt(35), reachDistance: 15 }] }) } });
   s2.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1400, obs: { ...scopeObs, pos: pt(20), threats: [], damageWindow: { windowMs: 10_000, totalLoss: 2, lastDamageAt: 1350, events: [{ at: 1350, amount: 2, cause: 'drowning' }] } } });
-  assert.equal(s2._returnIntent, null);
+  assert.equal(s2.getReturnIntent(), null);
   dw.recordSample(14, 0, 2000, 77, null);
   assert.equal(dw.snapshot(2100).lastNonDrowningDamageAt, 2000);
   s2.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 2100, obs: { ...scopeObs, pos: pt(20), threatSample: buildThreatSample({ scope: { epoch: 1, ...scopeObs }, sampleAt: 2100, pos: pt(20), hp: 14, damageWindow: dw.snapshot(2100), threats: [] }) } });
-  assert.ok(s2._returnIntent);
+  assert.ok(s2.getReturnIntent());
 });
 
 test('Vital policy, drowning backoff/refuge, breath-plan, retreat/drop/maintenance backoffs, and eat protection', () => {
@@ -269,7 +269,7 @@ test('Vital policy, drowning backoff/refuge, breath-plan, retreat/drop/maintenan
   assert.equal(st.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1560, obs: new Map([[T.VITAL_ESCAPE, drown(0, { critical: true })]]) }).accepted, true);
   assert.equal(st.resolveVitalExit(drown(0, { hazard: 'lava' }), { now: 1570 })?.hazard, 'lava');
   const nonV = { tier: T.IDLE_AUTONOMY, id: 'mc.look' };
-  assert.deepEqual([st._vitalExitBackoffs.size, st.resolveVitalExit(nonV, { now: 1570 })], [0, nonV]);
+  assert.deepEqual([st.vitalExitBackoffCount(), st.resolveVitalExit(nonV, { now: 1570 })], [0, nonV]);
   assert.equal(st.recordReflexOutcome({ epoch: 1, stopGeneration: 0, tier: T.VITAL_ESCAPE, hazard: 'drowning', regionKey: 'w:1', exitKey: '0,64,0', stateSig: 's', now: 2000, status: 'progress', result: { vitalOutcome: 'progress', breathable: true } }).progress, true);
   assert.equal(st.resolveVitalExit(drown(1, { regionKey: 'w:1', exitKey: '1,64,0' }), { now: 2200 }), null);
   assert.ok(st.resolveVitalExit(drown(1, { regionKey: 'w:1', critical: true }), { now: 2200 }) && st.resolveVitalExit(drown(1, { regionKey: 'w:2' }), { now: 2200 }) && st.resolveVitalExit(drown(1, { regionKey: 'w:1' }), { now: 3600 }));

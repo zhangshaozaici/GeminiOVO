@@ -106,33 +106,11 @@ export class AutonomyStack {
     this._lastKnockbackWaitHint = null;
   }
 
-  get _anchors() { return this._anchorManager._anchors; }
-  set _anchors(v) { this._anchorManager._anchors = v; }
-  get _anchorMeta() { return this._anchorManager._anchorMeta; }
-  set _anchorMeta(v) { this._anchorManager._anchorMeta = v; }
-  get _returnIntent() { return this._anchorManager._returnIntent; }
-  set _returnIntent(v) { this._anchorManager._returnIntent = v; }
-  get _blockedReturn() { return this._anchorManager._blockedReturn; }
-  set _blockedReturn(v) { this._anchorManager._blockedReturn = v; }
-  get _lastThreatAt() { return this._anchorManager._lastThreatAt; }
-  set _lastThreatAt(v) { this._anchorManager._lastThreatAt = v; }
-  get _lastDrowningVitalAt() { return this._anchorManager._lastDrowningVitalAt; }
-  set _lastDrowningVitalAt(v) { this._anchorManager._lastDrowningVitalAt = v; }
-
-  get retreatBlock() { return this._backoffs.retreatBlock; }
-  set retreatBlock(v) { this._backoffs.retreatBlock = v; }
-  get _vitalExitBackoffs() { return this._backoffs._vitalExitBackoffs; }
-  set _vitalExitBackoffs(v) { this._backoffs._vitalExitBackoffs = v; }
-  get _breathRefuge() { return this._backoffs._breathRefuge; }
-  set _breathRefuge(v) { this._backoffs._breathRefuge = v; }
-  get _activeVitalHazard() { return this._backoffs._activeVitalHazard; }
-  set _activeVitalHazard(v) { this._backoffs._activeVitalHazard = v; }
-  get _lastVitalProposal() { return this._backoffs._lastVitalProposal; }
-  set _lastVitalProposal(v) { this._backoffs._lastVitalProposal = v; }
-  get _dropBackoffs() { return this._backoffs._dropBackoffs; }
-  set _dropBackoffs(v) { this._backoffs._dropBackoffs = v; }
-  get _maintenanceBackoffs() { return this._backoffs._maintenanceBackoffs; }
-  set _maintenanceBackoffs(v) { this._backoffs._maintenanceBackoffs = v; }
+  // Explicit state queries replacing legacy _-prefixed passthrough shims.
+  getReturnIntent() { return this._anchorManager._returnIntent; }
+  isReturnInProgress(): boolean { return this._anchorManager._returnIntent?.inProgress === true; }
+  hasRecentThreat(): boolean { return Number.isFinite(this._anchorManager._lastThreatAt); }
+  vitalExitBackoffCount(): number { return this._backoffs._vitalExitBackoffs.size; }
 
   attachCombat(owner: any) {
     this._combatOwner = owner;
@@ -202,7 +180,7 @@ export class AutonomyStack {
 
   clearUnreachableCache() {
     this.unreachableCache.clear();
-    this.retreatBlock = null;
+    this._backoffs.retreatBlock = null;
   }
 
   _clearWorkState(opts?: any) {
@@ -232,14 +210,14 @@ export class AutonomyStack {
 
   setEpoch(epoch: any, lifecycleEvent?: any, opts: Record<string, any> = {}) {
     this.epoch = epoch;
-    this.retreatBlock = null;
+    this._backoffs.retreatBlock = null;
     this._clearWorkState();
-    this._vitalExitBackoffs.clear();
-    this._breathRefuge = null;
-    this._dropBackoffs.clear();
-    this._maintenanceBackoffs.clear();
-    this._activeVitalHazard = null;
-    this._lastVitalProposal = null;
+    this._backoffs._vitalExitBackoffs.clear();
+    this._backoffs._breathRefuge = null;
+    this._backoffs._dropBackoffs.clear();
+    this._backoffs._maintenanceBackoffs.clear();
+    this._backoffs._activeVitalHazard = null;
+    this._backoffs._lastVitalProposal = null;
     this._activeEat = null;
     this.combatEpisodeStore.reset(opts.now);
     this._combatOwner = null;
@@ -250,7 +228,7 @@ export class AutonomyStack {
     this._lastLifecycleSeq = this.stopLatch._lifecycleSeq ?? 0;
     if (lifecycleEvent === 'death' || lifecycleEvent === 'respawn') {
       const respawnPt = opts?.respawnPos ?? opts?.pos ?? null;
-      const baseValid = this._isAnchorValid(ANCHOR_KINDS.BASE, { epoch }) ? this._anchors.base : null;
+      const baseValid = this._isAnchorValid(ANCHOR_KINDS.BASE, { epoch }) ? this._anchorManager._anchors.base : null;
       const anchorPt = isValidPoint(respawnPt)
         ? { kind: 'respawn', pos: copyPoint(respawnPt), radius: opts?.radius ?? DEFAULT_LEASH_RADII.work, epoch }
         : baseValid
@@ -277,11 +255,11 @@ export class AutonomyStack {
     if (lifecycleSeq !== this._lastLifecycleSeq) {
       this._lastLifecycleSeq = lifecycleSeq;
       this._clearWorkState();
-      this._maintenanceBackoffs.clear();
+      this._backoffs._maintenanceBackoffs.clear();
     }
     if (commandSeq !== this._lastCommandSeq || obs?.newCommand === true || obs?.explicitTaskResume === true) {
       this._lastCommandSeq = commandSeq;
-      this._maintenanceBackoffs.clear();
+      this._backoffs._maintenanceBackoffs.clear();
       this.notifyNewCommand();
       if (this._readinessState === 'recovering') {
         this._readinessState = 'available';
@@ -466,7 +444,7 @@ export class AutonomyStack {
     const effThrew = Boolean(threw || error || err);
     const effStatus = status ?? result?.status ?? (effThrew ? 'error' : null);
     const effReason = reason ?? result?.reason ?? error?.message ?? err?.message ?? null;
-    const lastVital = this._lastVitalProposal && this._lastVitalProposal.epoch === epoch ? this._lastVitalProposal : null;
+    const lastVital = this._backoffs._lastVitalProposal && this._backoffs._lastVitalProposal.epoch === epoch ? this._backoffs._lastVitalProposal : null;
     const effHazard = hazard ?? result?.hazard ?? (tier === AUTONOMY_TIERS.VITAL_ESCAPE ? lastVital?.hazard : null) ?? null;
 
     if (epoch !== this.epoch) {
@@ -508,11 +486,11 @@ export class AutonomyStack {
         effStatus === 'timeout'
       );
       if (isSuccess) {
-        this._maintenanceBackoffs.delete(maintKey);
+        this._backoffs._maintenanceBackoffs.delete(maintKey);
         return { recorded: true, kind: 'body_maintenance', cleared: true, ruleId: maintKey };
       }
       if (isFailure) {
-        const prev = this._maintenanceBackoffs.get(maintKey);
+        const prev = this._backoffs._maintenanceBackoffs.get(maintKey);
         const sameSig = Boolean(
           prev &&
           prev.epoch === epoch &&
@@ -560,8 +538,8 @@ export class AutonomyStack {
 
     if (tier === AUTONOMY_TIERS.VITAL_ESCAPE || (effHazard && FATAL_HAZARDS.has(effHazard))) {
       if (!this.stopLatch.halted) {
-        if (effHazard !== 'drowning') this._lastThreatAt = effNow;
-        else if (Number.isFinite(effNow)) this._lastDrowningVitalAt = effNow;
+        if (effHazard !== 'drowning') this._anchorManager._lastThreatAt = effNow;
+        else if (Number.isFinite(effNow)) this._anchorManager._lastDrowningVitalAt = effNow;
       }
       const effRegionKey = regionKey ?? waterRegionKey ?? (pos ? toRegionKey(pos) : null) ?? lastVital?.regionKey ?? 'unknown';
       const effExitKey = resolveExitKeyValue(exitKey, args?.to ?? args) !== 'none'
@@ -573,7 +551,7 @@ export class AutonomyStack {
       if (effHazard==='drowning' && !effThrew && (result?.vitalOutcome==='no_op' ||
           result?.vitalOutcome==='progress' || result?.postBreakVerification?.breathRecovered===false)) {
         if (result.breathable || result.vitalOutcome==='no_op') {
-          this._breathRefuge={ epoch, regionKey:effRegionKey, until:effNow+BREATH_REFUGE_COOLDOWN_MS };
+          this._backoffs._breathRefuge={ epoch, regionKey:effRegionKey, until:effNow+BREATH_REFUGE_COOLDOWN_MS };
         }
         if (result.vitalOutcome==='no_op' || result.vitalOutcome==='progress') {
           return { recorded:true, kind:'vital_escape', progress:result.vitalOutcome==='progress', hazard:effHazard,
@@ -583,12 +561,12 @@ export class AutonomyStack {
 
       const failedBreach=result?.postBreakVerification?.breathRecovered===false;
       if (succeeded && !failedBreach && effReason !== 'hazard_switched' && !result?.switchedHazard) {
-        this._vitalExitBackoffs.delete(key);
+        this._backoffs._vitalExitBackoffs.delete(key);
         return { recorded: true, kind: 'vital_escape', cleared: true, hazard: effHazard, regionKey: effRegionKey, exitKey: effExitKey, stateSig: effStateSig };
       }
 
       if (failed || failedBreach) {
-        const prev = this._vitalExitBackoffs.get(key);
+        const prev = this._backoffs._vitalExitBackoffs.get(key);
         const sameSig = Boolean(prev && prev.epoch === epoch && prev.stateSig === effStateSig);
         const failures = sameSig ? prev.failures + 1 : 1;
         const backoffMs = Math.min(VITAL_BACKOFF_MAX_MS, VITAL_BACKOFF_BASE_MS * (2 ** (failures - 1)));
@@ -612,7 +590,7 @@ export class AutonomyStack {
     }
 
     if (effAction === 'mc.move' && (args?.awayFrom || args?.from || ruleId === 'threat_assessment_retreat' || tier === AUTONOMY_TIERS.THREAT_RESPONSE)) {
-      if (!this.stopLatch.halted) this._lastThreatAt = effNow;
+      if (!this.stopLatch.halted) this._anchorManager._lastThreatAt = effNow;
       const retreatEntry = this.recordRetreatOutcome({
         route: args?.route ?? 'safe',
         reached: succeeded && !effThrew,
@@ -647,15 +625,15 @@ export class AutonomyStack {
       return { recorded: false, reason: 'indeterminate_outcome' };
     }
 
-    if (effAction === 'mc.move' && (tier === AUTONOMY_TIERS.IDLE_AUTONOMY || ruleId === 'post_threat_return' || this._returnIntent?.inProgress)) {
-      const activeKind = this._returnIntent?.anchorKind ?? this.resolveActiveLeash({ epoch, stopGeneration })?.kind ?? null;
+    if (effAction === 'mc.move' && (tier === AUTONOMY_TIERS.IDLE_AUTONOMY || ruleId === 'post_threat_return' || this._anchorManager._returnIntent?.inProgress)) {
+      const activeKind = this._anchorManager._returnIntent?.anchorKind ?? this.resolveActiveLeash({ epoch, stopGeneration })?.kind ?? null;
       if (succeeded) {
         this._clearWorkState({ clearAnchor: false });
         return { recorded: true, kind: 'post_threat_return', completed: true };
       }
       if (failed) {
         this._clearWorkState({ clearAnchor: false, clearBlocked: false });
-        this._blockedReturn = {
+        this._anchorManager._blockedReturn = {
           anchorKind: activeKind,
           cellKey: toCellKey(pos),
           sectionRev: effSectionRev ?? 0,
@@ -667,7 +645,7 @@ export class AutonomyStack {
     }
 
     if (tier === AUTONOMY_TIERS.COMBAT_DEFENSE || tier === AUTONOMY_TIERS.THREAT_RESPONSE) {
-      if (!this.stopLatch.halted) this._lastThreatAt = effNow;
+      if (!this.stopLatch.halted) this._anchorManager._lastThreatAt = effNow;
     }
 
     return { recorded: false, reason: 'unhandled_outcome' };
@@ -798,7 +776,7 @@ export class AutonomyStack {
       obs?.vital?.hazard === 'drowning' ||
       candidates.some((c: any) => c.tier === AUTONOMY_TIERS.VITAL_ESCAPE && c.hazard === 'drowning')
     ) {
-      if (Number.isFinite(now)) this._lastDrowningVitalAt = now;
+      if (Number.isFinite(now)) this._anchorManager._lastDrowningVitalAt = now;
     }
 
     for (let i = candidates.length - 1; i >= 0; i--) {
@@ -1009,7 +987,7 @@ export class AutonomyStack {
         this._recoveryAnchor = {
           kind: 'respawn',
           pos: copyPoint(obsPos),
-          radius: this._anchors.base?.radius ?? DEFAULT_LEASH_RADII.work,
+          radius: this._anchorManager._anchors.base?.radius ?? DEFAULT_LEASH_RADII.work,
           epoch,
         };
       }
@@ -1112,7 +1090,7 @@ export class AutonomyStack {
     }
 
     const baseLeash = this._isAnchorValid(ANCHOR_KINDS.BASE, leashScope)
-      ? { kind: ANCHOR_KINDS.BASE, ...this._anchors[ANCHOR_KINDS.BASE], pos: copyPoint(this._anchors[ANCHOR_KINDS.BASE].pos) }
+      ? { kind: ANCHOR_KINDS.BASE, ...this._anchorManager._anchors[ANCHOR_KINDS.BASE], pos: copyPoint(this._anchorManager._anchors[ANCHOR_KINDS.BASE].pos) }
       : null;
     if (activeLeash) {
       for (let i = candidates.length - 1; i >= 0; i--) {
@@ -1225,7 +1203,7 @@ export class AutonomyStack {
       !this.stopLatch.halted &&
       !effForegroundActive &&
       !hasHigherReflexCandidate &&
-      (!isCognitiveActive || this._returnIntent?.inProgress === true)
+      (!isCognitiveActive || this._anchorManager._returnIntent?.inProgress === true)
     ) {
       const returnProposal = this.evaluatePostThreatReturn({
         pos: obsPos,
@@ -1392,7 +1370,7 @@ export class AutonomyStack {
 
     if (proposal.tier === AUTONOMY_TIERS.VITAL_ESCAPE) {
       this._activeEat = null;
-      this._lastVitalProposal = {
+      this._backoffs._lastVitalProposal = {
         hazard: proposal.hazard,
         regionKey: proposal.regionKey ?? 'unknown',
         exitKey: proposal.exitKey ?? 'none',
@@ -1402,7 +1380,7 @@ export class AutonomyStack {
       };
     } else if (proposal.tier === AUTONOMY_TIERS.COGNITIVE_TASK) {
       this._activeEat = null;
-      this._maintenanceBackoffs.clear();
+      this._backoffs._maintenanceBackoffs.clear();
       this._clearWorkState({ clearAnchor: false, clearBlocked: false });
       if (this._readinessState === 'recovering') {
         this._readinessState = 'available';
@@ -1415,7 +1393,7 @@ export class AutonomyStack {
       proposal.tier === AUTONOMY_TIERS.THREAT_RESPONSE ||
       proposal.tier === AUTONOMY_TIERS.COMBAT_DEFENSE;
     if (isDisplacementReflex) {
-      this._lastThreatAt = now;
+      this._anchorManager._lastThreatAt = now;
       if (activeLeash && !this.stopLatch.halted) {
         this._armReturnIntent(activeLeash, { now, epoch, stopGeneration, profile, dimension });
       }

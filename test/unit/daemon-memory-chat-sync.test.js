@@ -9,7 +9,7 @@ import {
   WORLD_SCHEMA_MIGRATIONS,
   consolidateWorldContainers,
 } from '../../dist/daemon/memory-store.js';
-import { reflexOrchestratorMethods } from '../../dist/daemon/reflex-orchestrator.js';
+import { ReflexOrchestrator } from '../../dist/daemon/reflex-orchestrator.js';
 import { summarizeInventory } from '../../dist/daemon/chat/inventory-responder.js';
 import { OwnerChatController } from '../../dist/daemon/owner-chat.js';
 
@@ -60,22 +60,23 @@ test('#83: Ender chest shared singleton, idempotent migration, and double-chest 
 test('#110: _syncProfileAnchorsAndPolicy propagates MemoryStore home into autonomy base anchor and body policy', () => {
   let savedAnchor = null;
   let savedPolicy = null;
-  const host = {
-    _getProfileMeta: () => ({ autoDefend: true }),
-    _profileHints: () => ({ home: { x: 120, y: 65, z: -40, dimension: 'overworld' } }),
-    _safeBodyDimension: () => 'overworld',
-    _autonomyStacks: () => [{
-      setWorldProfile() {},
-      setDimension() {},
-      clearReturnIntent() {},
-      clearAnchor() {},
-      setAnchor(kind, entry) { if (kind === 'base') savedAnchor = entry; },
-    }],
-    body: {
-      setAutonomyPolicy(pol) { savedPolicy = pol; },
-    },
+  const stack = {
+    setWorldProfile() {},
+    setDimension() {},
+    clearReturnIntent() {},
+    clearAnchor() {},
+    setAnchor(kind, entry) { if (kind === 'base') savedAnchor = entry; },
   };
-  reflexOrchestratorMethods._syncProfileAnchorsAndPolicy.call(host, 'local');
+  const orchestrator = new ReflexOrchestrator({
+    getProfileMeta: () => ({ autoDefend: true }),
+    profileHints: () => ({ home: { x: 120, y: 65, z: -40, dimension: 'overworld' } }),
+    reflex: { stack },
+    getBody: () => ({
+      dimension: () => 'overworld',
+      setAutonomyPolicy(pol) { savedPolicy = pol; },
+    }),
+  });
+  orchestrator.syncProfileAnchorsAndPolicy('local');
   assert.deepEqual(savedAnchor.pos, { x: 120, y: 65, z: -40 });
   assert.equal(savedAnchor.source, 'memory');
   assert.deepEqual(savedPolicy.home, { x: 120, y: 65, z: -40, dimension: 'overworld' });

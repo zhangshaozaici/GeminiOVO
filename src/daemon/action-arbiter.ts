@@ -1,6 +1,5 @@
-import { classifyReceipt, ContractError, EFFECT_CERTAINTY as FX, ERROR_CODES as E, type TraceRecordInput } from '../contracts/index.js';
-import { createMutationRecord } from '../body/action-txn.js';
-import { AUTONOMY_TIERS } from '../body/autonomy-stack.js';
+import { AUTONOMY_TIERS, classifyReceipt, ContractError, EFFECT_CERTAINTY as FX, ERROR_CODES as E, type TraceRecordInput } from '../contracts/index.js';
+import { createMutationRecord } from '../body/index.js';
 
 export const REVOKE_REASONS = Object.freeze({
   PREEMPTED: 'preempted',
@@ -215,6 +214,9 @@ export class ActionArbiter {
   }
 
   hasActiveWriteFence(mutationRecord: any): boolean {
+    if (typeof this.body?.hasActiveWriteFence === 'function') {
+      return this.body.hasActiveWriteFence(mutationRecord) === true;
+    }
     return this.body.verifier?.hasActiveWriteFence?.(mutationRecord) === true;
   }
 

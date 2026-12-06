@@ -1,4 +1,4 @@
-import { BodyPort } from './body-port-base.js';
+import { BODY_RELAY_EVENTS, BodyPort } from './body-port-base.js';
 import { ContractError, ERROR_CODES as E } from '../contracts/index.js';
 
 // The factory binds a local profile to a driver. Raw bots never leave the driver.
@@ -20,13 +20,19 @@ export class MineflayerAdapter extends BodyPort {
     if(this.stopGeneration!=null)driver.setStopGeneration?.(this.stopGeneration,this.stopSampleAt);
     // The driver stamps packets at receipt, before dispatching async callbacks.
     this.listenersByType = new Map();
-    for (const type of ['auth','serverBlock','serverInventory','serverEquipment','inventoryReceipt','chunkUnload','lifecycle','chat','environment','reflex','drop','vital_trapped','readiness','container_observed']) {
-      const relay = (packet: any) => {
-        if (this.driver !== driver || packet.epoch !== this.epoch) return;
-        if (type==='serverInventory') this.invSeq=packet.seq ?? this.invSeq+1;
+    for (const type of BODY_RELAY_EVENTS) {
+      const relay = (packet: Record<string, any>) => {
+        if (this.driver !== driver) return;
+        if (type === 'trace') {
+          if (packet?.epoch != null && packet.epoch !== this.epoch) return;
+        } else if (packet?.epoch !== this.epoch) {
+          return;
+        }
+        if (type === 'serverInventory') this.invSeq = packet.seq ?? this.invSeq + 1;
         this.emit(type, packet);
       };
-      driver.on(type,relay); this.listenersByType.set(type,relay);
+      driver.on(type, relay);
+      this.listenersByType.set(type, relay);
     }
     await driver.connect(epoch);
   }

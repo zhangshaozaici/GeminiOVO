@@ -10,13 +10,12 @@ import {
   classifyReceipt,
   getCapability,
   isValidPoint,
+  journeyEditDefaults,
   mergeEffects,
   normalizeError,
   toCellKey,
 } from '../contracts/index.js';
 import { DiagnosticLedger, classifyDiagnosticRow, readDiagnosticRows } from '../runner/index.js';
-// @ts-expect-error zero-import sandbox playbook JS module
-import { journeyEditDefaults } from '../runner/playbooks/travel.js';
 import {
   BENIGN_COMPLETION_REASONS,
   GENERIC_ITEM_CONFIRMED_KEYS,
@@ -1286,23 +1285,36 @@ export class MissionSupervisor {
     };
   }
 
-  start(invocation: any, { dispatch, checkAdmission, waitForResume, plan, objectiveState, getTactical, onRunnerPhases, onVerified }: {
-    dispatch?: any;
-    checkAdmission?: any;
-    waitForResume?: any;
-    plan?: any;
-    objectiveState?: any;
-    getTactical?: any;
-    onRunnerPhases?: any;
-    onVerified?: any;
-  } = {}) {
+  _initMissionState(
+    invocation: any,
+    {
+      dispatch,
+      checkAdmission,
+      waitForResume,
+      plan,
+      objectiveState,
+      getTactical,
+      onRunnerPhases,
+      onVerified,
+    }: {
+      dispatch?: any;
+      checkAdmission?: any;
+      waitForResume?: any;
+      plan?: any;
+      objectiveState?: any;
+      getTactical?: any;
+      onRunnerPhases?: any;
+      onVerified?: any;
+    },
+  ) {
     const startMono = performance.now();
     const missionDeadlineMono = Math.min(startMono + this.wallMs, plan?.deadlineMono ?? Infinity);
     const overrideDir = invocation.overrideDir ?? this.getOverrideDir?.();
     const stockGoal = objectiveState && planStockGoal(invocation.playbook, invocation.params ?? {});
-    const captureReceipt = stockGoal?.transferMode && !stockGoal.absolute
-      ? (cap: string, args: any) => captureTransfer(this.getBody(), objectiveState, stockGoal, invocation.params, cap, args)
-      : null;
+    const captureReceipt =
+      stockGoal?.transferMode && !stockGoal.absolute
+        ? (cap: string, args: any) => captureTransfer(this.getBody(), objectiveState, stockGoal, invocation.params, cap, args)
+        : null;
 
     const primaryCheckpoint: Record<string, any> = {
       objective: {
@@ -1311,7 +1323,9 @@ export class MissionSupervisor {
         ...(invocation.version !== undefined && { version: invocation.version }),
       },
       confirmed: Object.create(null),
-      remaining: invocation.params?.net_gain ?? invocation.params?.count ??
+      remaining:
+        invocation.params?.net_gain ??
+        invocation.params?.count ??
         (invocation.params?.quotas && sumConfirmedNumbers(invocation.params.quotas)),
       bookState: undefined,
       spentEdits: objectiveState?.spentEdits ?? { broken: 0, placed: 0 },
@@ -1322,8 +1336,12 @@ export class MissionSupervisor {
       book: invocation.playbook,
       confirmed: primaryCheckpoint.confirmed,
       uncertain: [] as any[],
-      get remaining() { return primaryCheckpoint.remaining; },
-      set remaining(v) { primaryCheckpoint.remaining = v; },
+      get remaining() {
+        return primaryCheckpoint.remaining;
+      },
+      set remaining(v) {
+        primaryCheckpoint.remaining = v;
+      },
       attempts: 0,
       budget: plan?.budget ?? {
         writeCalls: this._resolvedWriteLimit(),
@@ -1334,6 +1352,7 @@ export class MissionSupervisor {
       },
     };
 
+    const timeoutResolvers = Promise.withResolvers<void>();
     const ms: Record<string, any> = {
       invocation,
       dispatch,
@@ -1372,7 +1391,12 @@ export class MissionSupervisor {
       lastSegProgress: null as any,
       aggUnconfirmed: [] as any[],
       unconfirmedSeen: new Set<string>(),
-      aggPhases: { action_gaps_ms: [] } as { action_gaps_ms: number[]; fork_to_ready_ms?: number; first_rpc_ms?: number; prewarm_outcome?: any },
+      aggPhases: { action_gaps_ms: [] } as {
+        action_gaps_ms: number[];
+        fork_to_ready_ms?: number;
+        first_rpc_ms?: number;
+        prewarm_outcome?: any;
+      },
       firstForkRecorded: false,
       attemptedStrategies: new Set<string>(),
       failedStrategies: new Set<string>(),
@@ -1383,15 +1407,9 @@ export class MissionSupervisor {
       prevZeroProgressPrimarySig: null as string | null,
       lastSegRetObj: null as Record<string, any> | null,
       needsPreflight:
-        PHYSICAL_PLAYBOOKS.has(invocation.playbook) ||
-        isRoomAcquiringPlaybook(invocation.playbook, invocation.params),
+        PHYSICAL_PLAYBOOKS.has(invocation.playbook) || isRoomAcquiringPlaybook(invocation.playbook, invocation.params),
       nextSegment: null as any,
-      timeoutPromise: null as unknown as Promise<void>,
-    };
-    const timeoutResolvers = Promise.withResolvers<void>();
-    ms.timeoutPromise = timeoutResolvers.promise;
-    const wakePauseWaiters = () => {
-      timeoutResolvers.resolve();
+      timeoutPromise: timeoutResolvers.promise,
     };
 
     const activeEntry = { invocation, checkpoint, primaryCheckpoint };
@@ -1400,243 +1418,323 @@ export class MissionSupervisor {
       if (ms.stopping || ms.timedOut) return;
       ms.timedOut = true;
       timeoutResolvers.resolve();
-      try { Promise.resolve(ms.currentHandle?.stop?.()).catch(() => {}); } catch {}
+      try {
+        Promise.resolve(ms.currentHandle?.stop?.()).catch(() => {});
+      } catch {}
     }, Math.max(0, missionDeadlineMono - startMono));
     missionTimer.unref?.();
 
-    const stockComplete = () => Boolean(ms.stockGoal && ms.primaryCheckpoint.remaining === 0);
+    return { ms, activeEntry, missionTimer, timeoutResolvers };
+  }
 
-    const done = (async () => {
-      try {
-        const admissionGate = this._checkMissionBoundaryGates(ms, () => { checkAdmission?.(); this._refreshMissionStock(ms); });
-        if (admissionGate.halt) return admissionGate.result;
-        if (stockComplete()) return this._completeMissionStock(ms, { reason: 'already_satisfied' });
-
-        ms.nextSegment = this._buildPrimaryMissionSegment(ms);
-        if (ms.needsPreflight) {
-          const preflight = this._tryScheduleMissionRecovery(ms);
-          if (preflight.action === 'escalate') {
-            return this._escalateMissionResult(ms, { reason: preflight.reason });
-          }
-        }
-
-        while (ms.checkpoint.attempts < this.maxSegments) {
-          if (ms.checkpoint.attempts > 0) {
-            const handoff = this.getRunner()?.waitForHandoff?.();
-            if (handoff) await handoff;
-          }
-          for (let pause; !ms.stopping && !ms.softYielded && !ms.timedOut && (pause = waitForResume?.());) {
-            await Promise.race([pause, ms.timeoutPromise]);
-          }
-          const gateBefore = this._checkMissionBoundaryGates(ms, () => {
-            checkAdmission?.();
-            if (ms.checkpoint.attempts > 0 && !ms.nextSegment.isRecovery && ms.stockGoal) {
-              this._refreshMissionStock(ms);
-              ms.nextSegment = this._buildPrimaryMissionSegment(ms);
-            }
-          });
-          if (gateBefore.halt) return gateBefore.result;
-          if (stockComplete()) return this._completeMissionStock(ms);
-
-          const segment = ms.nextSegment;
-          const preSnap = this._safeSnapshots().snapshot;
-          let lastDispatchPos = isValidPoint(preSnap?.pos) ? { ...preSnap.pos } : null;
-          let segDispatchItemGain = false;
-          let segDispatchRouteProgress = false;
-          let segDispatchUnknown = false;
-
-          const onDispatchOutcome = (cap: string, res: any) => {
-            if (!res || typeof res !== 'object') return;
-            if (classifyReceipt(res).isUnknown ||
-                (Array.isArray(res.unconfirmed) ? res.unconfirmed.length > 0 : res.unconfirmed != null)) {
-              segDispatchUnknown = true;
-              return;
-            }
-            if (!ms.objectiveState && invocation.playbook === 'travel' && !segment.isRecovery && cap === 'mc.move') {
-              for (const key of ['broken', 'placed']) {
-                const count = res.edits?.[key];
-                if (Number.isFinite(count) && count > 0) ms.primaryCheckpoint.spentEdits[key] += count;
-              }
-            }
-            for (const key of ['obtained', 'confirmed', 'crafted', 'placed', 'deposited', 'withdrawn', 'collected', 'harvested']) {
-              if (typeof res[key] === 'number' && Number.isFinite(res[key]) && res[key] > 0) {
-                segDispatchItemGain = true;
-                break;
-              }
-            }
-            if (cap === 'mc.move') {
-              if (res.reached === true || res.status === 'ok') {
-                segDispatchRouteProgress = true;
-              } else if (isValidPoint(res.pos)) {
-                if (lastDispatchPos) {
-                  const dist = Math.hypot(
-                    res.pos.x - lastDispatchPos.x,
-                    res.pos.y - lastDispatchPos.y,
-                    res.pos.z - lastDispatchPos.z
-                  );
-                  if (dist >= 0.25) segDispatchRouteProgress = true;
-                }
-                lastDispatchPos = { ...res.pos };
-              }
-            }
-          };
-
-          const segRes = await this._runMissionSegment(ms, segment, { onDispatchOutcome });
-          for (let pause; !ms.stopping && !ms.softYielded && !ms.timedOut && (pause = waitForResume?.());) {
-            await Promise.race([pause, ms.timeoutPromise]);
-          }
-          const postSnap = this._safeSnapshots().snapshot;
-          const postWorldRev = safeWorldRev(this.getBody?.(), postSnap);
-          const hostPoseMoved = Boolean(
-            isValidPoint(preSnap?.pos) &&
-            isValidPoint(postSnap?.pos) &&
-            Math.hypot(
-              postSnap.pos.x - preSnap.pos.x,
-              postSnap.pos.y - preSnap.pos.y,
-              postSnap.pos.z - preSnap.pos.z
-            ) >= 0.25
-          );
-          let hostInvGain = false;
-          if (
-            preSnap?.inventory &&
-            postSnap?.inventory &&
-            typeof preSnap.inventory === 'object' &&
-            typeof postSnap.inventory === 'object'
-          ) {
-            const isItemObj = Boolean(invocation.playbook && ITEM_OBJECTIVE_PLAYBOOKS.has(invocation.playbook));
-            for (const [k, rawAfter] of Object.entries(postSnap.inventory)) {
-              const after = typeof rawAfter === 'number' && Number.isFinite(rawAfter) ? rawAfter : 0;
-              const before = typeof preSnap.inventory[k] === 'number' && Number.isFinite(preSnap.inventory[k])
-                ? preSnap.inventory[k]
-                : 0;
-              if (after > before && (!isItemObj || isObjectiveItemMatch(k, invocation.playbook, invocation.params))) {
-                hostInvGain = true;
-                break;
-              }
-            }
-          }
-          const segHostVerified = Boolean(
-            !segDispatchUnknown &&
-            segRes.effects !== FX.UNKNOWN &&
-            ms.aggEffects !== FX.UNKNOWN &&
-            ms.aggUnconfirmed.length === 0 &&
-            (segDispatchItemGain || segDispatchRouteProgress || hostPoseMoved || hostInvGain)
-          );
-          let scopeError: any;
-          if (!ms.stopping && !ms.softYielded) {
-            try {
-              checkAdmission?.();
-              if (ms.stockGoal && !segDispatchUnknown && !ms.objectiveState.unresolvedDispatch && !classifyReceipt(segRes).isUnknown)
-                this._refreshMissionStock(ms);
-            } catch (err) { scopeError = err; }
-          }
-          const segStats = this._mergeMissionSegmentOutput(ms, segment, segRes, { hostVerifiedProgress: segHostVerified, postSnap });
-
-          // Rule 1: Stop / soft-yield / epoch / disconnect / wall-clock
-          if (ms.stopping || ms.softYielded) return this._buildMissionStoppedResult(ms, segRes);
-          if (segRes.error?.code === E.TIMEOUT && performance.now() >= missionDeadlineMono) ms.timedOut = true;
-          const gateAfter = this._checkMissionBoundaryGates(ms, () => { if (scopeError) throw scopeError; });
-          if (gateAfter.halt) return gateAfter.result;
-          if (segRes.state === J.STOPPED) return this._buildMissionStoppedResult(ms, segRes);
-
-          // Rule 2: Unknown effects, fence errors, or unconfirmed cells -> immediate stop & escalate!
-          if (
-            ms.aggEffects === FX.UNKNOWN || segDispatchUnknown || ms.objectiveState?.unresolvedDispatch ||
-            classifyReceipt(segRes).isUnknown || classifyReceipt(segRes.returned).isUnknown ||
-            ms.aggUnconfirmed.length > 0 ||
-            segRes.error?.code === E.UNCONFIRMED_EFFECT ||
-            (segRes.error?.code === 'WRITE_FENCE' && classifyReceipt({ ...segRes.error.details, reason: 'write_fence' }).isUnknown)
-          ) {
-            ms.aggEffects = FX.UNKNOWN;
-            const retUnknown = segRes.returned && typeof segRes.returned === 'object' && !Array.isArray(segRes.returned)
-              ? segRes.returned
-              : null;
-            const reason =
-              segRes.error?.code ??
-              (typeof retUnknown?.reason === 'string' ? retUnknown.reason : null) ??
-              'unknown_effects';
-            return this._escalateMissionResult(ms, {
-              reason,
-              state: segRes.state === J.ERROR ? J.ERROR : J.OK,
-              error: segRes.state === J.ERROR ? segRes.error : null,
-              ...(retUnknown?.reason === reason && retUnknown?.decision !== undefined ? { decision: retUnknown.decision } : {}),
-            });
-          }
-
-          const ret = segRes.returned;
-          const retObj = ret && typeof ret === 'object' && !Array.isArray(ret) ? ret : null;
-          if (retObj) ms.lastSegRetObj = retObj;
-          const retStatus = typeof retObj?.status === 'string' ? retObj.status : null;
-          const reason = retObj?.reason ?? segRes.error?.details?.reason;
-          const isResumableReflexPause = classifyReceipt({ ...retObj, effects: mergeEffects(segRes.effects, retObj?.effects), reason }).isReflexPause;
-
-          const needsRecoverySignal =
-            segRes.state === J.ERROR ||
-            isResumableReflexPause ||
-            retStatus === 'escalate' ||
-            retStatus === 'checkpoint' ||
-            retStatus === 'blocked' ||
-            retStatus === 'failed' ||
-            retStatus === 'partial' ||
-            retStatus === 'need_sustain' ||
-            retStatus === 'make_room' ||
-            retStatus === 'need_room' ||
-            retStatus === 'need_tool';
-
-          const isCleanPrimary = !segment.isRecovery && segRes.state === J.OK && !segRes.error && !needsRecoverySignal && retObj?.continue !== true;
-          if (stockComplete() && (isResumableReflexPause || (segRes.state === J.OK && !segRes.error))) {
-            return this._completeMissionStock(ms, segment.isRecovery ? undefined : retObj ?? undefined);
-          }
-          const hasObjectiveEvidence = !ms.stockGoal && (!invocation.playbook || hasObjectiveCompletionEvidence({
-            retObj,
-            segRes,
-            checkpoint: ms.checkpoint,
-            objectivePlaybook: invocation.playbook,
-            objectiveParams: invocation.params,
-          }));
-          const isConfirmedComplete = isCleanPrimary && segRes.effects === FX.CONFIRMED && (!invocation.playbook || hasObjectiveEvidence);
-          const isPartialComplete = isCleanPrimary && segRes.effects === FX.PARTIAL && retStatus === 'ok' && hasObjectiveEvidence;
-          if (isConfirmedComplete || isPartialComplete) {
-            return this._handleCleanPrimaryCompletion(ms, segRes, ret, retObj, segDispatchUnknown);
-          }
-          if (isCleanPrimary && segRes.effects === FX.CONFIRMED && !hasObjectiveEvidence) {
-            return this._escalateMissionResult(ms, {
-              reason: retObj?.reason ?? 'incomplete_objective',
-              decision: retObj?.decision,
-            });
-          }
-
-          const snaps = this._safeSnapshots();
-          const policy = this.getPolicy?.() ?? {};
-
-          if (segment.isRecovery) {
-            const rec = this._handleRecoverySegmentOutcome(ms, segment, segRes, retObj, isResumableReflexPause, snaps, policy);
-            if (rec.done) return rec.result;
-            continue;
-          }
-
-          if (isResumableReflexPause) {
-            if (ms.needsPreflight && this._tryScheduleMissionRecovery(ms).scheduled) continue;
-            ms.nextSegment = this._buildPrimaryMissionSegment(ms);
-            continue;
-          }
-
-          const primary = this._handlePrimaryRecoveryAndBackoff(
-            ms, segment, segRes, retObj, retStatus, segStats, segHostVerified, postSnap, postWorldRev, snaps, policy
-          );
-          if (primary.done) return primary.result;
-        }
-
-        return this._escalateMissionResult(ms, { reason: 'max_segments_reached' });
-      } finally {
-        clearTimeout(missionTimer);
-        timeoutResolvers.resolve();
-        if (this._activeMission === activeEntry) this._activeMission = null;
+  _createSegmentDispatchObserver(ms: Record<string, any>, segment: any, preSnap: any) {
+    const state = {
+      lastDispatchPos: isValidPoint(preSnap?.pos) ? { ...preSnap.pos } : null,
+      itemGain: false,
+      routeProgress: false,
+      unknown: false,
+    };
+    const onDispatchOutcome = (cap: string, res: any) => {
+      if (!res || typeof res !== 'object') return;
+      if (
+        classifyReceipt(res).isUnknown ||
+        (Array.isArray(res.unconfirmed) ? res.unconfirmed.length > 0 : res.unconfirmed != null)
+      ) {
+        state.unknown = true;
+        return;
       }
-    })();
+      if (!ms.objectiveState && ms.invocation.playbook === 'travel' && !segment.isRecovery && cap === 'mc.move') {
+        for (const key of ['broken', 'placed']) {
+          const count = res.edits?.[key];
+          if (Number.isFinite(count) && count > 0) ms.primaryCheckpoint.spentEdits[key] += count;
+        }
+      }
+      for (const key of ['obtained', 'confirmed', 'crafted', 'placed', 'deposited', 'withdrawn', 'collected', 'harvested']) {
+        if (typeof res[key] === 'number' && Number.isFinite(res[key]) && res[key] > 0) {
+          state.itemGain = true;
+          break;
+        }
+      }
+      if (cap === 'mc.move') {
+        if (res.reached === true || res.status === 'ok') {
+          state.routeProgress = true;
+        } else if (isValidPoint(res.pos)) {
+          if (state.lastDispatchPos) {
+            const dist = Math.hypot(
+              res.pos.x - state.lastDispatchPos.x,
+              res.pos.y - state.lastDispatchPos.y,
+              res.pos.z - state.lastDispatchPos.z,
+            );
+            if (dist >= 0.25) state.routeProgress = true;
+          }
+          state.lastDispatchPos = { ...res.pos };
+        }
+      }
+    };
+    return { state, onDispatchOutcome };
+  }
 
+  _measureHostSegmentProgress(ms: Record<string, any>, preSnap: any, postSnap: any, segRes: any, dispatchState: any): boolean {
+    const hostPoseMoved = Boolean(
+      isValidPoint(preSnap?.pos) &&
+        isValidPoint(postSnap?.pos) &&
+        Math.hypot(postSnap.pos.x - preSnap.pos.x, postSnap.pos.y - preSnap.pos.y, postSnap.pos.z - preSnap.pos.z) >= 0.25,
+    );
+    let hostInvGain = false;
+    if (
+      preSnap?.inventory &&
+      postSnap?.inventory &&
+      typeof preSnap.inventory === 'object' &&
+      typeof postSnap.inventory === 'object'
+    ) {
+      const isItemObj = Boolean(ms.invocation.playbook && ITEM_OBJECTIVE_PLAYBOOKS.has(ms.invocation.playbook));
+      for (const [k, rawAfter] of Object.entries(postSnap.inventory)) {
+        const after = typeof rawAfter === 'number' && Number.isFinite(rawAfter) ? rawAfter : 0;
+        const before = typeof preSnap.inventory[k] === 'number' && Number.isFinite(preSnap.inventory[k]) ? preSnap.inventory[k] : 0;
+        if (after > before && (!isItemObj || isObjectiveItemMatch(k, ms.invocation.playbook, ms.invocation.params))) {
+          hostInvGain = true;
+          break;
+        }
+      }
+    }
+    return Boolean(
+      !dispatchState.unknown &&
+        segRes.effects !== FX.UNKNOWN &&
+        ms.aggEffects !== FX.UNKNOWN &&
+        ms.aggUnconfirmed.length === 0 &&
+        (dispatchState.itemGain || dispatchState.routeProgress || hostPoseMoved || hostInvGain),
+    );
+  }
+
+  _evaluateSegmentOutcome(
+    ms: Record<string, any>,
+    segment: any,
+    segRes: any,
+    {
+      scopeError,
+      segStats,
+      segHostVerified,
+      segDispatchUnknown,
+      postSnap,
+      postWorldRev,
+      stockComplete,
+    }: {
+      scopeError: any;
+      segStats: any;
+      segHostVerified: boolean;
+      segDispatchUnknown: boolean;
+      postSnap: any;
+      postWorldRev: any;
+      stockComplete: () => boolean;
+    },
+  ): { done: boolean; result?: any } {
+    // Rule 1: Stop / soft-yield / epoch / disconnect / wall-clock
+    if (ms.stopping || ms.softYielded) return { done: true, result: this._buildMissionStoppedResult(ms, segRes) };
+    if (segRes.error?.code === E.TIMEOUT && performance.now() >= ms.missionDeadlineMono) ms.timedOut = true;
+    const gateAfter = this._checkMissionBoundaryGates(ms, () => {
+      if (scopeError) throw scopeError;
+    });
+    if (gateAfter.halt) return { done: true, result: gateAfter.result };
+    if (segRes.state === J.STOPPED) return { done: true, result: this._buildMissionStoppedResult(ms, segRes) };
+
+    // Rule 2: Unknown effects, fence errors, or unconfirmed cells -> immediate stop & escalate!
+    if (
+      ms.aggEffects === FX.UNKNOWN ||
+      segDispatchUnknown ||
+      ms.objectiveState?.unresolvedDispatch ||
+      classifyReceipt(segRes).isUnknown ||
+      classifyReceipt(segRes.returned).isUnknown ||
+      ms.aggUnconfirmed.length > 0 ||
+      segRes.error?.code === E.UNCONFIRMED_EFFECT ||
+      (segRes.error?.code === 'WRITE_FENCE' && classifyReceipt({ ...segRes.error.details, reason: 'write_fence' }).isUnknown)
+    ) {
+      ms.aggEffects = FX.UNKNOWN;
+      const retUnknown =
+        segRes.returned && typeof segRes.returned === 'object' && !Array.isArray(segRes.returned) ? segRes.returned : null;
+      const reason = segRes.error?.code ?? (typeof retUnknown?.reason === 'string' ? retUnknown.reason : null) ?? 'unknown_effects';
+      return {
+        done: true,
+        result: this._escalateMissionResult(ms, {
+          reason,
+          state: segRes.state === J.ERROR ? J.ERROR : J.OK,
+          error: segRes.state === J.ERROR ? segRes.error : null,
+          ...(retUnknown?.reason === reason && retUnknown?.decision !== undefined ? { decision: retUnknown.decision } : {}),
+        }),
+      };
+    }
+
+    const ret = segRes.returned;
+    const retObj = ret && typeof ret === 'object' && !Array.isArray(ret) ? ret : null;
+    if (retObj) ms.lastSegRetObj = retObj;
+    const retStatus = typeof retObj?.status === 'string' ? retObj.status : null;
+    const reason = retObj?.reason ?? segRes.error?.details?.reason;
+    const isResumableReflexPause = classifyReceipt({ ...retObj, effects: mergeEffects(segRes.effects, retObj?.effects), reason }).isReflexPause;
+
+    const needsRecoverySignal =
+      segRes.state === J.ERROR ||
+      isResumableReflexPause ||
+      retStatus === 'escalate' ||
+      retStatus === 'checkpoint' ||
+      retStatus === 'blocked' ||
+      retStatus === 'failed' ||
+      retStatus === 'partial' ||
+      retStatus === 'need_sustain' ||
+      retStatus === 'make_room' ||
+      retStatus === 'need_room' ||
+      retStatus === 'need_tool';
+
+    const isCleanPrimary = !segment.isRecovery && segRes.state === J.OK && !segRes.error && !needsRecoverySignal && retObj?.continue !== true;
+    if (stockComplete() && (isResumableReflexPause || (segRes.state === J.OK && !segRes.error))) {
+      return { done: true, result: this._completeMissionStock(ms, segment.isRecovery ? undefined : retObj ?? undefined) };
+    }
+    const hasObjectiveEvidence =
+      !ms.stockGoal &&
+      (!ms.invocation.playbook ||
+        hasObjectiveCompletionEvidence({
+          retObj,
+          segRes,
+          checkpoint: ms.checkpoint,
+          objectivePlaybook: ms.invocation.playbook,
+          objectiveParams: ms.invocation.params,
+        }));
+    const isConfirmedComplete = isCleanPrimary && segRes.effects === FX.CONFIRMED && (!ms.invocation.playbook || hasObjectiveEvidence);
+    const isPartialComplete = isCleanPrimary && segRes.effects === FX.PARTIAL && retStatus === 'ok' && hasObjectiveEvidence;
+    if (isConfirmedComplete || isPartialComplete) {
+      return { done: true, result: this._handleCleanPrimaryCompletion(ms, segRes, ret, retObj, segDispatchUnknown) };
+    }
+    if (isCleanPrimary && segRes.effects === FX.CONFIRMED && !hasObjectiveEvidence) {
+      return {
+        done: true,
+        result: this._escalateMissionResult(ms, {
+          reason: retObj?.reason ?? 'incomplete_objective',
+          decision: retObj?.decision,
+        }),
+      };
+    }
+
+    const snaps = this._safeSnapshots();
+    const policy = this.getPolicy?.() ?? {};
+
+    if (segment.isRecovery) {
+      return this._handleRecoverySegmentOutcome(ms, segment, segRes, retObj, isResumableReflexPause, snaps, policy);
+    }
+
+    if (isResumableReflexPause) {
+      if (ms.needsPreflight && this._tryScheduleMissionRecovery(ms).scheduled) return { done: false };
+      ms.nextSegment = this._buildPrimaryMissionSegment(ms);
+      return { done: false };
+    }
+
+    return this._handlePrimaryRecoveryAndBackoff(
+      ms,
+      segment,
+      segRes,
+      retObj,
+      retStatus,
+      segStats,
+      segHostVerified,
+      postSnap,
+      postWorldRev,
+      snaps,
+      policy,
+    );
+  }
+
+  async _runMissionLoop(
+    ms: Record<string, any>,
+    activeEntry: Record<string, any>,
+    missionTimer: ReturnType<typeof setTimeout>,
+    timeoutResolvers: PromiseWithResolvers<void>,
+  ) {
+    const stockComplete = () => Boolean(ms.stockGoal && ms.primaryCheckpoint.remaining === 0);
+    const waitWhilePaused = async () => {
+      for (let pause; !ms.stopping && !ms.softYielded && !ms.timedOut && (pause = ms.waitForResume?.()); ) {
+        await Promise.race([pause, ms.timeoutPromise]);
+      }
+    };
+    try {
+      const admissionGate = this._checkMissionBoundaryGates(ms, () => {
+        ms.checkAdmission?.();
+        this._refreshMissionStock(ms);
+      });
+      if (admissionGate.halt) return admissionGate.result;
+      if (stockComplete()) return this._completeMissionStock(ms, { reason: 'already_satisfied' });
+
+      ms.nextSegment = this._buildPrimaryMissionSegment(ms);
+      if (ms.needsPreflight) {
+        const preflight = this._tryScheduleMissionRecovery(ms);
+        if (preflight.action === 'escalate') {
+          return this._escalateMissionResult(ms, { reason: preflight.reason });
+        }
+      }
+
+      while (ms.checkpoint.attempts < this.maxSegments) {
+        if (ms.checkpoint.attempts > 0) {
+          const handoff = this.getRunner()?.waitForHandoff?.();
+          if (handoff) await handoff;
+        }
+        await waitWhilePaused();
+        const gateBefore = this._checkMissionBoundaryGates(ms, () => {
+          ms.checkAdmission?.();
+          if (ms.checkpoint.attempts > 0 && !ms.nextSegment.isRecovery && ms.stockGoal) {
+            this._refreshMissionStock(ms);
+            ms.nextSegment = this._buildPrimaryMissionSegment(ms);
+          }
+        });
+        if (gateBefore.halt) return gateBefore.result;
+        if (stockComplete()) return this._completeMissionStock(ms);
+
+        const segment = ms.nextSegment;
+        const preSnap = this._safeSnapshots().snapshot;
+        const observer = this._createSegmentDispatchObserver(ms, segment, preSnap);
+        const segRes = await this._runMissionSegment(ms, segment, { onDispatchOutcome: observer.onDispatchOutcome });
+        await waitWhilePaused();
+
+        const postSnap = this._safeSnapshots().snapshot;
+        const postWorldRev = safeWorldRev(this.getBody?.(), postSnap);
+        const segHostVerified = this._measureHostSegmentProgress(ms, preSnap, postSnap, segRes, observer.state);
+        let scopeError: any;
+        if (!ms.stopping && !ms.softYielded) {
+          try {
+            ms.checkAdmission?.();
+            if (ms.stockGoal && !observer.state.unknown && !ms.objectiveState.unresolvedDispatch && !classifyReceipt(segRes).isUnknown) {
+              this._refreshMissionStock(ms);
+            }
+          } catch (err) {
+            scopeError = err;
+          }
+        }
+        const segStats = this._mergeMissionSegmentOutput(ms, segment, segRes, { hostVerifiedProgress: segHostVerified, postSnap });
+        const outcome = this._evaluateSegmentOutcome(ms, segment, segRes, {
+          scopeError,
+          segStats,
+          segHostVerified,
+          segDispatchUnknown: observer.state.unknown,
+          postSnap,
+          postWorldRev,
+          stockComplete,
+        });
+        if (outcome.done) return outcome.result;
+      }
+
+      return this._escalateMissionResult(ms, { reason: 'max_segments_reached' });
+    } finally {
+      clearTimeout(missionTimer);
+      timeoutResolvers.resolve();
+      if (this._activeMission === activeEntry) this._activeMission = null;
+    }
+  }
+
+  _buildMissionHandle(
+    ms: Record<string, any>,
+    done: Promise<any>,
+    missionTimer: ReturnType<typeof setTimeout>,
+    wakePauseWaiters: () => void,
+  ) {
     return {
-      get pid() { return ms.currentHandle?.pid ?? null; },
+      get pid() {
+        return ms.currentHandle?.pid ?? null;
+      },
       done,
       softYield: (opts: Record<string, any> = {}) => {
         if (!ms.stopping && !ms.softYielded) {
@@ -1658,6 +1756,24 @@ export class MissionSupervisor {
         return done;
       },
     };
+  }
+
+  start(
+    invocation: any,
+    opts: {
+      dispatch?: any;
+      checkAdmission?: any;
+      waitForResume?: any;
+      plan?: any;
+      objectiveState?: any;
+      getTactical?: any;
+      onRunnerPhases?: any;
+      onVerified?: any;
+    } = {},
+  ) {
+    const { ms, activeEntry, missionTimer, timeoutResolvers } = this._initMissionState(invocation, opts);
+    const done = this._runMissionLoop(ms, activeEntry, missionTimer, timeoutResolvers);
+    return this._buildMissionHandle(ms, done, missionTimer, () => timeoutResolvers.resolve());
   }
 }
 

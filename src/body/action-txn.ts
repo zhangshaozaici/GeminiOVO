@@ -2,9 +2,18 @@ import { isDeepStrictEqual } from 'node:util';
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../contracts/index.js';
 import { diffSlotSnapshots, extractItemDamage } from './inventory/player-slots.js';
 import { key as cellKey } from './navigation/terrain.js';
-import { notSent } from './placement-verifier.js';
+import { notSent, resolveBodyBot, resolveBodyDimension } from './placement-verifier.js';
 
 const MAX_WINDOW_TITLE_LEN = 128;
+const BED_ACTIONBAR_MAP: Record<string, { kind: 'reject' | 'confirm'; reason: string }> = {
+  'block.minecraft.bed.no_sleep': { kind: 'reject', reason: 'not_night_or_thunder' },
+  'block.minecraft.bed.not_safe': { kind: 'reject', reason: 'monsters_nearby' },
+  'block.minecraft.bed.too_far_away': { kind: 'reject', reason: 'bed_too_far' },
+  'block.minecraft.bed.occupied': { kind: 'reject', reason: 'bed_occupied' },
+  'block.minecraft.bed.obstructed': { kind: 'reject', reason: 'bed_obstructed' },
+  'sleep.players_sleeping': { kind: 'confirm', reason: 'waiting_other_players' },
+  'sleep.skipping_night': { kind: 'confirm', reason: 'skipping_night' },
+};
 
 function sanitizeWindowTitle(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -275,7 +284,7 @@ function captureBlocks(body: any, cells: any) {
 }
 
 function captureVitals(body: any) {
-  const bot = body?.session?.bot ?? body?._bot ?? body?.bot;
+  const bot = resolveBodyBot(body);
   if (!bot) return null;
   return {
     health: typeof bot.health === 'number' ? bot.health : null,
@@ -285,13 +294,7 @@ function captureVitals(body: any) {
 }
 
 function resolveDimension(body: any) {
-  if (typeof body?.dimension === 'function') {
-    try {
-      const d = body.dimension();
-      if (d !== undefined) return d;
-    } catch { /* fall back to session bot dimension when unconnected */ }
-  }
-  return body?.session?.bot?.game?.dimension ?? null;
+  return resolveBodyDimension(body);
 }
 
 function normalizeBotSlotItem(item: any) {
@@ -454,6 +457,21 @@ export class ActionTxnManager {
       throw notSent(new ContractError(E.BAD_ARGUMENT, 'ActionTxn requires a send callback.'));
     }
 
+    const tx = this._createTxnContext(spec);
+    tx.assertPreSend();
+    this._reserveFence(tx);
+
+    try {
+      const dispatchOutcome = await this._wireAndDispatch(tx, send);
+      if (dispatchOutcome.done) return dispatchOutcome.receipt;
+      return this._reconcileAndFence(tx);
+    } finally {
+      tx.invCapture?.end();
+      tx.cleanupListeners();
+    }
+  }
+
+  private _createTxnContext(spec: Record<string, any>) {
     const { body, placementVerifier, ledger } = this;
     const { mutationRecord } = spec;
     const epoch = spec.epoch ?? body.epoch;
@@ -474,15 +492,99 @@ export class ActionTxnManager {
       ? [...spec.missingEvidence]
       : ['missing_server_receipt'];
 
-    let sending = false;
-    let sent = false;
-    let mutation: any;
-    const confirmed = (receipt: any) => {
-      if (mutation) mutationRecord.confirmMutation(mutation);
+    const observedBlocksByKey = new Map();
+    const everChangedKeys = new Set();
+    const pendingNoOpKeys = new Set();
+    const buildObserved = () => ({
+      changedBlocks: [...observedBlocksByKey.values()].map((b) => ({ ...b, pos: { ...b.pos }, properties: { ...b.properties } })),
+      changedSlots: [] as any[],
+      windowOpened: null as any,
+      windowOpenPending: false,
+      vitalsDelta: null as any,
+      entityDelta: null as any,
+      slept: false,
+      sleepNote: null as any,
+      truncated: false,
+    });
+    const observed: Record<string, any> = buildObserved();
+
+    let resolveWait: (reason: unknown) => void = () => {};
+    const waitPromise = new Promise((resolve) => {
+      resolveWait = resolve;
+    });
+
+    const tx: Record<string, any> = {
+      spec,
+      body,
+      placementVerifier,
+      ledger,
+      mutationRecord,
+      epoch,
+      signal,
+      softYieldSignal,
+      dimension,
+      writeCells,
+      watchCells,
+      writeKeys,
+      watchKeys,
+      rollbackTargets,
+      rollbackCells,
+      expectedAfterFn,
+      trackedKeys,
+      trackAllBlocks,
+      watchSlotSet,
+      matchFn,
+      missingDefault,
+      rawBot: body?.session?.bot ?? body?._bot ?? null,
+      sending: false,
+      sent: false,
+      mutation: undefined as any,
+      beforeBlocks: new Map(),
+      beforeSlots: new Map(),
+      startInventorySeq: 0,
+      startCraftingSeq: 0,
+      startArmorSeq: 0,
+      startWindowGen: 0,
+      startCurrentWindow: null as any,
+      beforeVitals: null as any,
+      beforeVehicleId: null as any,
+      beforeMounted: false,
+      startInputsSent: 0,
+      observedBlocksByKey,
+      everChangedKeys,
+      pendingNoOpKeys,
+      buildObserved,
+      observed,
+      invCapture: null as any,
+      fenceHandle: null as any,
+      capturing: false,
+      settled: false,
+      waitEnded: false,
+      rejectedByServer: false,
+      rejectedReason: 'rejected_by_server',
+      invalidatedReason: null as any,
+      claimedMatch: false,
+      claimedTokens: [] as any[],
+      inventoryObserved: false,
+      reconcilingSelf: false,
+      latestWireWindow: null as any,
+      graceTimer: null as any,
+      mainTimer: null as any,
+      waitPromise,
+      resolveWait,
+      cleanupListeners: () => {},
+      onCaptureTokens: null as any,
+      refreshEntityDelta: () => false,
+    };
+
+    tx.confirmed = (receipt: any) => {
+      if (tx.mutation) mutationRecord.confirmMutation(tx.mutation);
       return receipt;
     };
-    const rejectMutation = (reason: any) => { if (mutation) mutationRecord.rejectMutation(mutation, reason); };
-    const makeSoftYieldError = () =>
+    tx.rejectMutation = (reason: any) => {
+      if (tx.mutation) mutationRecord.rejectMutation(tx.mutation, reason);
+    };
+    tx.makeSoftYieldError = () =>
       notSent(
         new ContractError(E.INTERRUPTED, 'Transaction yielded to owner before dispatch.', {
           details: {
@@ -491,15 +593,14 @@ export class ActionTxnManager {
             wholeCallNotSent: true,
             effects: FX.CONFIRMED,
           },
-        })
+        }),
       );
-
-    const assertPreSend = () => {
+    tx.assertPreSend = () => {
       if (body.epoch !== epoch) {
         throw notSent(new ContractError(E.EPOCH_STALE, 'Connection epoch changed before dispatch.'));
       }
-      if (!sending && !sent && softYieldSignal?.aborted) {
-        throw makeSoftYieldError();
+      if (!tx.sending && !tx.sent && softYieldSignal?.aborted) {
+        throw tx.makeSoftYieldError();
       }
       if (signal?.aborted) {
         const err = signal.reason instanceof ContractError ? signal.reason : new ContractError(E.INTERRUPTED, 'Transaction aborted before dispatch.');
@@ -514,37 +615,7 @@ export class ActionTxnManager {
         throw notSent(err instanceof Error ? err : new ContractError(E.INTERRUPTED, String(err)));
       }
     };
-
-    assertPreSend();
-
-    let beforeBlocks = new Map();
-    let beforeSlots = new Map();
-    let startInventorySeq = 0;
-    let startCraftingSeq = 0;
-    let startArmorSeq = 0;
-    let startWindowGen = 0;
-    let startCurrentWindow = null;
-    let beforeVitals: any = null;
-    let beforeVehicleId: any = null;
-    let beforeMounted = false;
-
-    const observedBlocksByKey = new Map();
-    const everChangedKeys = new Set();
-    const pendingNoOpKeys = new Set();
-    const buildObserved = () => ({
-      changedBlocks: [...observedBlocksByKey.values()].map((b) => ({ ...b, pos: { ...b.pos }, properties: { ...b.properties } })),
-      changedSlots: [],
-      windowOpened: null,
-      windowOpenPending: false,
-      vitalsDelta: null,
-      entityDelta: null,
-      slept: false,
-      sleepNote: null,
-      truncated: false,
-    });
-    const observed: Record<string, any> = buildObserved();
-
-    const evaluateMatch = (obs: any) => {
+    tx.evaluateMatch = (obs: any) => {
       if (!matchFn) return { matched: false, missing: [] };
       const res = matchFn(obs);
       if (typeof res === 'boolean') return { matched: res, missing: res ? [] : missingDefault };
@@ -553,17 +624,90 @@ export class ActionTxnManager {
         missing: Array.isArray(res?.missing) && res.missing.length ? res.missing : (res?.matched ? [] : missingDefault),
       };
     };
-
-    const isNoOpBlock = (prev: any, packet: any) =>
+    tx.isNoOpBlock = (prev: any, packet: any) =>
       Boolean(
         !spec.allowSameStateBlock &&
         prev &&
         prev.stateId === (packet.stateId ?? null) &&
         prev.state === (packet.rawName ?? packet.state ?? null) &&
-        isDeepStrictEqual(prev.properties ?? {}, packet.properties ?? {})
+        isDeepStrictEqual(prev.properties ?? {}, packet.properties ?? {}),
       );
+    tx.isScopeValid = () =>
+      !tx.invalidatedReason &&
+      body.epoch === epoch &&
+      (dimension == null || resolveDimension(body) === dimension);
+    tx.invalidateScope = (reason: any) => {
+      if (!tx.invalidatedReason) tx.invalidatedReason = reason;
+      tx.waitEnded = true;
+      if (!tx.settled) {
+        tx.settled = true;
+        clearTimeout(tx.graceTimer);
+        clearTimeout(tx.mainTimer);
+        resolveWait(reason);
+      }
+    };
+    tx.resolveRejectedByServer = () => {
+      if (tx.settled) return;
+      tx.waitEnded = true;
+      tx.rejectedByServer = true;
+      tx.settled = true;
+      clearTimeout(tx.graceTimer);
+      clearTimeout(tx.mainTimer);
+      if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+      resolveWait('rejected_by_server');
+    };
+    tx.triggerCheck = () => {
+      if (tx.waitEnded || tx.settled || !tx.capturing || !tx.isScopeValid()) return;
+      if (matchFn) {
+        if (tx.invCapture) {
+          if (!tx.isScopeValid() || signal?.aborted) return;
+          const candidates = tx.inventoryObserved
+            ? placementVerifier.peekExternalInvTokens({ sinceTokenId: tx.invCapture.startTokenSeq })
+            : [];
+          observed.changedSlots = candidates.map(cloneSlotDiff);
+          const pick = selectMinimalTokens(candidates, (toks: any) =>
+            tx.evaluateMatch({ ...observed, changedSlots: toks.map(cloneSlotDiff) }).matched,
+          );
+          if (!pick.matched) return;
+          placementVerifier.claimExternalInvTokens(pick.consumedTokens);
+          tx.claimedTokens = pick.consumedTokens;
+          tx.claimedMatch = true;
+          tx.settled = true;
+          resolveWait('matched');
+          return;
+        }
+        if (tx.evaluateMatch(observed).matched) {
+          tx.claimedMatch = true;
+          tx.settled = true;
+          resolveWait('matched');
+        }
+        return;
+      }
+      if (hasRelevantObservedDiff(observed, { writeCells, watchSlotSet }) && spec.graceMs !== 0 && !tx.graceTimer) {
+        const g = Math.min(spec.graceMs ?? this.graceMs, Math.max(1, spec.settleMs ?? this.settleMs));
+        tx.graceTimer = setTimeout(() => {
+          tx.waitEnded = true;
+          if (!tx.settled) {
+            tx.settled = true;
+            resolveWait('settled');
+          }
+        }, g);
+        tx.graceTimer.unref?.();
+      }
+    };
 
-    // Build automatic late-receipt fence release using the same matchFn or caller hook.
+    return tx;
+  }
+
+  private _reserveFence(tx: Record<string, any>) {
+    const {
+      spec, placementVerifier, body, ledger, mutationRecord,
+      epoch, dimension, writeCells, writeKeys, trackedKeys,
+      rollbackTargets, expectedAfterFn, matchFn, observedBlocksByKey,
+      everChangedKeys, buildObserved, observed,
+    } = tx;
+    if (!writeKeys.length || !placementVerifier) return;
+
     const lateBlocksByKey = new Map();
     let lateSeeded = false;
     let lateOwnSlots: any = null;
@@ -585,12 +729,11 @@ export class ActionTxnManager {
       vitalsDelta: observed.vitalsDelta ? { ...observed.vitalsDelta } : null,
       entityDelta: observed.entityDelta ? structuredClone(observed.entityDelta) : null,
     });
-    let invCapture: any = null;
     const evaluateLateWithTokens = (getCandidateTokens: any) => {
       const candidates = typeof getCandidateTokens === 'function' ? getCandidateTokens() : [];
-      if (invCapture) {
+      if (tx.invCapture) {
         const pick = selectMinimalTokens(candidates, (toks: any) =>
-          evaluateMatch(buildLateObserved(toks.map(cloneSlotDiff))).matched
+          tx.evaluateMatch(buildLateObserved(toks.map(cloneSlotDiff))).matched,
         );
         if (!pick.matched) return false;
         spec.onLateRelease?.();
@@ -600,77 +743,75 @@ export class ActionTxnManager {
         lateOwnSlots = observed.changedSlots.map((s: any) => structuredClone(s));
       }
       const pick = selectMinimalTokens(candidates, (toks: any) =>
-        evaluateMatch(buildLateObserved([...lateOwnSlots, ...toks])).matched
+        tx.evaluateMatch(buildLateObserved([...lateOwnSlots, ...toks])).matched,
       );
       if (!pick.matched) return false;
       spec.onLateRelease?.();
       return pick;
     };
-    const onLateBlock = writeKeys.length
-      ? (packet: any, getCandidateTokens: any) => {
-          if (typeof spec.onLateBlock === 'function') {
-            const res = spec.onLateBlock(packet, getCandidateTokens);
-            if (res === true || res?.matched === true) spec.onLateRelease?.();
-            return res;
-          }
-          if (!packet?.pos) return false;
-          if (packet.epoch != null && packet.epoch !== epoch) return false;
-          if (dimension != null && packet.dimension != null && packet.dimension !== dimension) return false;
-          const k = cellKey(packet.pos);
-          if (!matchFn) {
-            if (!trackedKeys.has(k)) return false;
-            if (!isNoOpBlock(beforeBlocks.get(k), packet)) {
-              fenceHandle?.confirmedGeoKeys?.add(k);
-              fenceHandle?.rolledBackGeoKeys?.delete(k);
+    const onLateBlock = (packet: any, getCandidateTokens: any) => {
+      if (typeof spec.onLateBlock === 'function') {
+        const res = spec.onLateBlock(packet, getCandidateTokens);
+        if (res === true || res?.matched === true) spec.onLateRelease?.();
+        return res;
+      }
+      if (!packet?.pos) return false;
+      if (packet.epoch != null && packet.epoch !== epoch) return false;
+      if (dimension != null && packet.dimension != null && packet.dimension !== dimension) return false;
+      const k = cellKey(packet.pos);
+      if (!matchFn) {
+        if (!trackedKeys.has(k)) return false;
+        if (!tx.isNoOpBlock(tx.beforeBlocks.get(k), packet)) {
+          tx.fenceHandle?.confirmedGeoKeys?.add(k);
+          tx.fenceHandle?.rolledBackGeoKeys?.delete(k);
+          placementVerifier?.confirmGeometryCell?.(k, packet);
+          spec.onLateRelease?.();
+          return true;
+        }
+        return false;
+      }
+      ensureLateBlocksSeeded();
+      const prev = tx.beforeBlocks.get(k);
+      if (tx.isNoOpBlock(prev, packet)) {
+        lateBlocksByKey.delete(k);
+        if (everChangedKeys.has(k)) {
+          tx.fenceHandle?.rolledBackGeoKeys?.add(k);
+          tx.fenceHandle?.confirmedGeoKeys?.delete(k);
+          placementVerifier?.markGeometryUncertain?.(k, {
+            entryRef: tx.fenceHandle,
+            active: false,
+            epoch,
+            dimension,
+            ...(spec.fenceTtlMs != null && { ttlMs: spec.fenceTtlMs }),
+          });
+        }
+      } else {
+        lateBlocksByKey.set(k, {
+          pos: { x: packet.pos.x, y: packet.pos.y, z: packet.pos.z },
+          beforeState: prev?.state ?? null,
+          beforeStateId: prev?.stateId ?? null,
+          afterState: packet.rawName ?? packet.state ?? null,
+          afterStateId: packet.stateId ?? null,
+          properties: packet.properties ? { ...packet.properties } : {},
+        });
+        if (writeKeys.includes(k)) {
+          const targetSpec = rollbackTargets.get(k);
+          if (targetSpec != null || expectedAfterFn != null) {
+            if (packetMatchesExpected(targetSpec, expectedAfterFn, packet, prev)) {
+              tx.fenceHandle?.confirmedGeoKeys?.add(k);
+              tx.fenceHandle?.rolledBackGeoKeys?.delete(k);
               placementVerifier?.confirmGeometryCell?.(k, packet);
-              spec.onLateRelease?.();
-              return true;
-            }
-            return false;
-          }
-          ensureLateBlocksSeeded();
-          const prev = beforeBlocks.get(k);
-          if (isNoOpBlock(prev, packet)) {
-            lateBlocksByKey.delete(k);
-            if (everChangedKeys.has(k)) {
-              fenceHandle?.rolledBackGeoKeys?.add(k);
-              fenceHandle?.confirmedGeoKeys?.delete(k);
-              placementVerifier?.markGeometryUncertain?.(k, {
-                entryRef: fenceHandle,
-                active: false,
-                epoch,
-                dimension,
-                ...(spec.fenceTtlMs != null && { ttlMs: spec.fenceTtlMs }),
-              });
             }
           } else {
-            lateBlocksByKey.set(k, {
-              pos: { x: packet.pos.x, y: packet.pos.y, z: packet.pos.z },
-              beforeState: prev?.state ?? null,
-              beforeStateId: prev?.stateId ?? null,
-              afterState: packet.rawName ?? packet.state ?? null,
-              afterStateId: packet.stateId ?? null,
-              properties: packet.properties ? { ...packet.properties } : {},
-            });
-            if (writeKeys.includes(k)) {
-              const targetSpec = rollbackTargets.get(k);
-              if (targetSpec != null || expectedAfterFn != null) {
-                if (packetMatchesExpected(targetSpec, expectedAfterFn, packet, prev)) {
-                  fenceHandle?.confirmedGeoKeys?.add(k);
-                  fenceHandle?.rolledBackGeoKeys?.delete(k);
-                  placementVerifier?.confirmGeometryCell?.(k, packet);
-                }
-              } else {
-                fenceHandle?.confirmedGeoKeys?.add(k);
-                fenceHandle?.rolledBackGeoKeys?.delete(k);
-                placementVerifier?.confirmGeometryCell?.(k, packet);
-              }
-            }
+            tx.fenceHandle?.confirmedGeoKeys?.add(k);
+            tx.fenceHandle?.rolledBackGeoKeys?.delete(k);
+            placementVerifier?.confirmGeometryCell?.(k, packet);
           }
-          return evaluateLateWithTokens(getCandidateTokens);
         }
-      : null;
-    const onLateInventory = writeKeys.length && (matchFn || typeof spec.onLateInventory === 'function')
+      }
+      return evaluateLateWithTokens(getCandidateTokens);
+    };
+    const onLateInventory = (matchFn || typeof spec.onLateInventory === 'function')
       ? (ev: any, getCandidateTokens: any) => {
           if (typeof spec.onLateInventory === 'function') {
             const res = spec.onLateInventory(ev, getCandidateTokens);
@@ -685,128 +826,82 @@ export class ActionTxnManager {
         }
       : null;
 
-    let fenceHandle: any = null;
-    if (writeKeys.length && placementVerifier) {
-      fenceHandle = placementVerifier.reserveExternalWrite({
-        epoch,
-        pos: writeCells[0],
-        keys: writeKeys,
-        onLateBlock,
-        onLateInventory,
-        mutationRecord,
-        getSlotSnapshot: () => snapshotSlots(body, ledger),
-        ...(spec.fenceTtlMs != null && { uncertainTtlMs: spec.fenceTtlMs }),
-        ...(typeof spec.onLateRollback === 'function' && { onLateRollback: spec.onLateRollback }),
-      });
-    }
-
-    let capturing = false;
-    let settled = false;
-    let waitEnded = false;
-    let rejectedByServer = false;
-    let rejectedReason = 'rejected_by_server';
-    let invalidatedReason: any = null;
-    let claimedMatch = false;
-    let claimedTokens: any[] = [];
-    let inventoryObserved = false;
-    let reconcilingSelf = false;
-    let resolveWait: any;
-    const waitPromise = new Promise((resolve) => {
-      resolveWait = resolve;
+    tx.fenceHandle = placementVerifier.reserveExternalWrite({
+      epoch,
+      pos: writeCells[0],
+      keys: writeKeys,
+      onLateBlock,
+      onLateInventory,
+      mutationRecord,
+      getSlotSnapshot: () => snapshotSlots(body, ledger),
+      ...(spec.fenceTtlMs != null && { uncertainTtlMs: spec.fenceTtlMs }),
+      ...(typeof spec.onLateRollback === 'function' && { onLateRollback: spec.onLateRollback }),
     });
-    let graceTimer: any = null;
-    let mainTimer: any = null;
+  }
 
-    const isScopeValid = () =>
-      !invalidatedReason &&
-      body.epoch === epoch &&
-      (dimension == null || resolveDimension(body) === dimension);
-
-    const invalidateScope = (reason: any) => {
-      if (!invalidatedReason) invalidatedReason = reason;
-      waitEnded = true;
-      if (!settled) {
-        settled = true;
-        clearTimeout(graceTimer);
-        clearTimeout(mainTimer);
-        resolveWait(reason);
+  private async _captureBaseline(tx: Record<string, any>) {
+    const { spec, body, ledger, placementVerifier, epoch, writeCells, watchCells, rollbackCells, rawBot } = tx;
+    try {
+      const input = await spec.beforeSend?.();
+      tx.assertPreSend();
+      tx.beforeBlocks = captureBlocks(body, dedupeCells([...writeCells, ...watchCells, ...rollbackCells]));
+      tx.beforeSlots = snapshotSlots(body, ledger);
+      tx.startInventorySeq = ledger ? ledger.seq : (body.authoritativeInventorySeq?.() ?? 0);
+      tx.startCraftingSeq = ledger?.craftingSeq ?? 0;
+      tx.startArmorSeq = ledger?.armorSeq ?? 0;
+      tx.startWindowGen = ledger?.windowGeneration ?? 0;
+      tx.startCurrentWindow = rawBot?.currentWindow ?? null;
+      tx.beforeVitals = spec.trackVitals ? captureVitals(body) : null;
+      tx.beforeMounted = Boolean(rawBot?.vehicle);
+      tx.beforeVehicleId = rawBot?.vehicle?.id ?? null;
+      if (placementVerifier?.beginExternalInventoryCapture) {
+        tx.invCapture = placementVerifier.beginExternalInventoryCapture(
+          epoch,
+          () => snapshotSlots(body, ledger),
+          { writeSeq: tx.fenceHandle?.writeSeq ?? null, onTokens: tx.onCaptureTokens },
+        );
+        if (tx.fenceHandle) tx.fenceHandle.startTokenSeq = tx.invCapture.startTokenSeq;
       }
-    };
+      return input;
+    } catch (err) {
+      if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+      tx.cleanupListeners();
+      throw notSent(err instanceof Error ? err : new ContractError(E.INTERRUPTED, String(err)));
+    }
+  }
 
-    const resolveRejectedByServer = () => {
-      if (settled) return;
-      waitEnded = true;
-      rejectedByServer = true;
-      settled = true;
-      clearTimeout(graceTimer);
-      clearTimeout(mainTimer);
-      if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-      resolveWait('rejected_by_server');
-    };
-
-    const triggerCheck = () => {
-      if (waitEnded || settled || !capturing || !isScopeValid()) return;
-      if (matchFn) {
-        if (invCapture) {
-          if (!isScopeValid() || signal?.aborted) return;
-          const candidates = inventoryObserved
-            ? placementVerifier.peekExternalInvTokens({ sinceTokenId: invCapture.startTokenSeq })
-            : [];
-          observed.changedSlots = candidates.map(cloneSlotDiff);
-          const pick = selectMinimalTokens(candidates, (toks: any) =>
-            evaluateMatch({ ...observed, changedSlots: toks.map(cloneSlotDiff) }).matched
-          );
-          if (!pick.matched) return;
-          placementVerifier.claimExternalInvTokens(pick.consumedTokens);
-          claimedTokens = pick.consumedTokens;
-          claimedMatch = true;
-          settled = true;
-          resolveWait('matched');
-          return;
-        }
-        if (evaluateMatch(observed).matched) {
-          claimedMatch = true;
-          settled = true;
-          resolveWait('matched');
-        }
-        return;
-      }
-      if (hasRelevantObservedDiff(observed, { writeCells, watchSlotSet }) && spec.graceMs !== 0 && !graceTimer) {
-        const g = Math.min(spec.graceMs ?? this.graceMs, Math.max(1, spec.settleMs ?? this.settleMs));
-        graceTimer = setTimeout(() => {
-          waitEnded = true;
-          if (!settled) {
-            settled = true;
-            resolveWait('settled');
-          }
-        }, g);
-        graceTimer.unref?.();
-      }
-    };
+  private async _wireAndDispatch(tx: Record<string, any>, send: any): Promise<{ done: true; receipt: Record<string, any> } | { done: false }> {
+    const {
+      spec, body, placementVerifier, ledger, mutationRecord,
+      epoch, signal, softYieldSignal, dimension, writeCells, writeKeys,
+      trackedKeys, trackAllBlocks, rollbackTargets, expectedAfterFn,
+      matchFn, missingDefault, observedBlocksByKey, everChangedKeys,
+      pendingNoOpKeys, observed, rawBot,
+    } = tx;
 
     const onServerBlock = (packet: any) => {
-      if (waitEnded || !capturing || rejectedByServer || !packet?.pos) return;
-      if (!isScopeValid() || packet.epoch !== epoch) return;
+      if (tx.waitEnded || !tx.capturing || tx.rejectedByServer || !packet?.pos) return;
+      if (!tx.isScopeValid() || packet.epoch !== epoch) return;
       if (dimension != null && packet.dimension != null && packet.dimension !== dimension) return;
       const k = cellKey(packet.pos);
       if (!trackAllBlocks && !trackedKeys.has(k)) return;
-      const prev = beforeBlocks.get(k);
-      if (isNoOpBlock(prev, packet)) {
+      const prev = tx.beforeBlocks.get(k);
+      if (tx.isNoOpBlock(prev, packet)) {
         if (observedBlocksByKey.delete(k)) {
           observed.changedBlocks = [...observedBlocksByKey.values()];
         }
         if (everChangedKeys.has(k) && writeKeys.includes(k)) {
-          fenceHandle?.rolledBackGeoKeys?.add(k);
-          fenceHandle?.confirmedGeoKeys?.delete(k);
-          placementVerifier?.markGeometryUncertain?.(k, { entryRef: fenceHandle, active: true, epoch, dimension });
+          tx.fenceHandle?.rolledBackGeoKeys?.add(k);
+          tx.fenceHandle?.confirmedGeoKeys?.delete(k);
+          placementVerifier?.markGeometryUncertain?.(k, { entryRef: tx.fenceHandle, active: true, epoch, dimension });
         }
         if (
           rollbackTargets.has(k) &&
           !everChangedKeys.has(k) &&
           !packetMatchesExpected(rollbackTargets.get(k), expectedAfterFn, packet, prev)
         ) {
-          if (sent) {
-            resolveRejectedByServer();
+          if (tx.sent) {
+            tx.resolveRejectedByServer();
           } else {
             pendingNoOpKeys.add(k);
           }
@@ -832,231 +927,220 @@ export class ActionTxnManager {
         const targetSpec = rollbackTargets.get(k);
         if (targetSpec != null || expectedAfterFn != null) {
           if (packetMatchesExpected(targetSpec, expectedAfterFn, packet, prev)) {
-            fenceHandle?.confirmedGeoKeys?.add(k);
-            fenceHandle?.rolledBackGeoKeys?.delete(k);
+            tx.fenceHandle?.confirmedGeoKeys?.add(k);
+            tx.fenceHandle?.rolledBackGeoKeys?.delete(k);
             placementVerifier?.confirmGeometryCell?.(k, packet);
           } else {
-            fenceHandle?.rolledBackGeoKeys?.add(k);
-            fenceHandle?.confirmedGeoKeys?.delete(k);
-            placementVerifier?.markGeometryUncertain?.(k, { entryRef: fenceHandle, active: true, epoch, dimension });
+            tx.fenceHandle?.rolledBackGeoKeys?.add(k);
+            tx.fenceHandle?.confirmedGeoKeys?.delete(k);
+            placementVerifier?.markGeometryUncertain?.(k, { entryRef: tx.fenceHandle, active: true, epoch, dimension });
           }
         } else {
-          fenceHandle?.confirmedGeoKeys?.add(k);
-          fenceHandle?.rolledBackGeoKeys?.delete(k);
+          tx.fenceHandle?.confirmedGeoKeys?.add(k);
+          tx.fenceHandle?.rolledBackGeoKeys?.delete(k);
           placementVerifier?.confirmGeometryCell?.(k, packet);
         }
       }
-      triggerCheck();
+      tx.triggerCheck();
     };
 
     const refreshInventoryDiff = () => {
-      if (settled || !isScopeValid()) return;
-      if (invCapture) {
-        const candidates = placementVerifier.peekExternalInvTokens({ sinceTokenId: invCapture.startTokenSeq });
+      if (tx.settled || !tx.isScopeValid()) return;
+      if (tx.invCapture) {
+        const candidates = placementVerifier.peekExternalInvTokens({ sinceTokenId: tx.invCapture.startTokenSeq });
         observed.changedSlots = candidates.map(cloneSlotDiff);
       } else {
         const afterSlots = snapshotSlots(body, ledger);
-        observed.changedSlots = diffSlotSnapshots(beforeSlots, afterSlots);
+        observed.changedSlots = diffSlotSnapshots(tx.beforeSlots, afterSlots);
       }
-      triggerCheck();
+      tx.triggerCheck();
     };
 
-    const onCaptureTokens = matchFn
+    tx.onCaptureTokens = matchFn
       ? (ev: any, eventKind: any) => {
-          if (reconcilingSelf || !capturing || settled || claimedMatch || !isScopeValid()) return;
+          if (tx.reconcilingSelf || !tx.capturing || tx.settled || tx.claimedMatch || !tx.isScopeValid()) return;
           if (ev?.epoch != null && ev.epoch !== epoch) return;
           if (dimension != null && ev?.dimension != null && ev.dimension !== dimension) return;
           if (ledger) {
             const seqOk =
               eventKind === 'serverInventory'
-                ? ledger.seq > startInventorySeq
-                : ledger.seq > startInventorySeq ||
-                  ledger.craftingSeq > startCraftingSeq ||
-                  ledger.armorSeq > startArmorSeq;
+                ? ledger.seq > tx.startInventorySeq
+                : ledger.seq > tx.startInventorySeq ||
+                  ledger.craftingSeq > tx.startCraftingSeq ||
+                  ledger.armorSeq > tx.startArmorSeq;
             if (!seqOk) return;
           }
-          inventoryObserved = true;
+          tx.inventoryObserved = true;
           refreshInventoryDiff();
         }
       : null;
 
     const onInventoryReceipt = (ev: any) => {
-      if (!capturing || settled || claimedMatch || !isScopeValid()) return;
+      if (!tx.capturing || tx.settled || tx.claimedMatch || !tx.isScopeValid()) return;
       if (ev?.epoch != null && ev.epoch !== epoch) return;
       if (dimension != null && ev?.dimension != null && ev.dimension !== dimension) return;
-      if (ledger && ledger.seq <= startInventorySeq && ledger.craftingSeq <= startCraftingSeq && ledger.armorSeq <= startArmorSeq) {
+      if (ledger && ledger.seq <= tx.startInventorySeq && ledger.craftingSeq <= tx.startCraftingSeq && ledger.armorSeq <= tx.startArmorSeq) {
         return;
       }
-      reconcilingSelf = true;
+      tx.reconcilingSelf = true;
       try {
         placementVerifier?.reconcileExternalInventory?.(ev, () => snapshotSlots(body, ledger));
       } finally {
-        reconcilingSelf = false;
+        tx.reconcilingSelf = false;
       }
-      inventoryObserved = true;
+      tx.inventoryObserved = true;
       refreshInventoryDiff();
     };
 
     const onServerInventory = (ev: any) => {
-      if (!capturing || settled || claimedMatch || !isScopeValid()) return;
+      if (!tx.capturing || tx.settled || tx.claimedMatch || !tx.isScopeValid()) return;
       if (ev?.epoch != null && ev.epoch !== epoch) return;
       if (dimension != null && ev?.dimension != null && ev.dimension !== dimension) return;
-      if (ledger && ledger.seq <= startInventorySeq) return;
-      reconcilingSelf = true;
+      if (ledger && ledger.seq <= tx.startInventorySeq) return;
+      tx.reconcilingSelf = true;
       try {
         placementVerifier?.reconcileExternalInventory?.(ev, () => snapshotSlots(body, ledger));
       } finally {
-        reconcilingSelf = false;
+        tx.reconcilingSelf = false;
       }
-      inventoryObserved = true;
+      tx.inventoryObserved = true;
       refreshInventoryDiff();
     };
 
-    const rawBot = body?.session?.bot ?? body?._bot ?? null;
-    let latestWireWindow: any = null;
     const onOpenWindowPacket = (p: any) => {
-      if (!capturing || !p) return;
+      if (!tx.capturing || !p) return;
       observed.windowOpenPending = true;
-      latestWireWindow = {
+      tx.latestWireWindow = {
         id: p.windowId,
         rawType: p.inventoryType ?? p.windowType ?? null,
         title: sanitizeWindowTitle(typeof p.windowTitle === 'string' ? p.windowTitle : (p.windowTitle?.toString?.() ?? null)),
       };
     };
     const onWindowOpen = (win: any) => {
-      if (!capturing || !win) return;
-      const generation = ledger?.current?.id === win.id ? ledger.current.generation : (ledger?.windowGeneration ?? startWindowGen + 1);
+      if (!tx.capturing || !win) return;
+      const generation = ledger?.current?.id === win.id ? ledger.current.generation : (ledger?.windowGeneration ?? tx.startWindowGen + 1);
       const type = typeof win.type === 'string' ? win.type.replace(/^minecraft:/, '') : (win.type ?? null);
       observed.windowOpened = {
         id: win.id,
         generation,
         type,
-        title: sanitizeWindowTitle(typeof win.title === 'string' ? win.title : (latestWireWindow?.title ?? null)),
+        title: sanitizeWindowTitle(typeof win.title === 'string' ? win.title : (tx.latestWireWindow?.title ?? null)),
         slotCount: Array.isArray(win.slots) ? win.slots.length : null,
       };
       observed.windowOpenPending = false;
-      triggerCheck();
+      tx.triggerCheck();
     };
 
     const onVitals = () => {
-      if (!capturing || !beforeVitals) return;
+      if (!tx.capturing || !tx.beforeVitals) return;
       const nowVitals = captureVitals(body);
       if (!nowVitals) return;
-      if (nowVitals.health !== beforeVitals.health || nowVitals.food !== beforeVitals.food) {
+      if (nowVitals.health !== tx.beforeVitals.health || nowVitals.food !== tx.beforeVitals.food) {
         observed.vitalsDelta = {
-          healthBefore: beforeVitals.health,
+          healthBefore: tx.beforeVitals.health,
           healthAfter: nowVitals.health,
-          foodBefore: beforeVitals.food,
+          foodBefore: tx.beforeVitals.food,
           foodAfter: nowVitals.food,
         };
-        triggerCheck();
+        tx.triggerCheck();
       }
     };
 
-    const refreshEntityDelta = () => {
+    tx.refreshEntityDelta = () => {
       const vehicle = rawBot?.vehicle ?? null;
       const mounted = Boolean(vehicle);
       const vehicleId = vehicle?.id ?? null;
-      if (vehicleId !== beforeVehicleId || mounted !== beforeMounted) {
+      if (vehicleId !== tx.beforeVehicleId || mounted !== tx.beforeMounted) {
         observed.entityDelta = { mounted, vehicleId };
         return true;
       }
       return false;
     };
     const onVehicleChange = () => {
-      if (!capturing) return;
-      if (refreshEntityDelta()) triggerCheck();
+      if (!tx.capturing) return;
+      if (tx.refreshEntityDelta()) tx.triggerCheck();
     };
 
     const onAbort = () => {
-      waitEnded = true;
-      if (!settled) {
-        settled = true;
-        clearTimeout(graceTimer);
-        clearTimeout(mainTimer);
-        resolveWait('aborted');
+      tx.waitEnded = true;
+      if (!tx.settled) {
+        tx.settled = true;
+        clearTimeout(tx.graceTimer);
+        clearTimeout(tx.mainTimer);
+        tx.resolveWait('aborted');
       }
     };
     const onEpoch = (nextEpoch: any) => {
-      if (nextEpoch !== epoch) invalidateScope('epoch_changed');
+      if (nextEpoch !== epoch) tx.invalidateScope('epoch_changed');
     };
     const onDimension = (nextDim: any) => {
       if (dimension != null && nextDim !== undefined && nextDim !== dimension) {
-        invalidateScope('dimension_changed');
+        tx.invalidateScope('dimension_changed');
       }
     };
-    const onDeath = () => invalidateScope('death');
+    const onDeath = () => tx.invalidateScope('death');
     const onLifecycle = (ev: any) => {
       if (!ev || typeof ev !== 'object') return;
-      if (ev.type === 'death') invalidateScope('death');
+      if (ev.type === 'death') tx.invalidateScope('death');
       else if (ev.type === 'end' || ev.type === 'kicked' || ev.type === 'error') {
-        invalidateScope('disconnected');
+        tx.invalidateScope('disconnected');
       } else if (ev.type === 'dimension' || ev.type === 'respawn') {
         if (dimension == null || ev.dimension == null || ev.dimension !== dimension) {
-          invalidateScope(ev.type === 'dimension' ? 'dimension_changed' : 'respawn');
+          tx.invalidateScope(ev.type === 'dimension' ? 'dimension_changed' : 'respawn');
         }
       }
     };
     const hasWriteCellInChunk = (cx: any, cz: any) =>
-      writeCells.some((p) => Math.floor(p.x / 16) === cx && Math.floor(p.z / 16) === cz);
+      writeCells.some((p: any) => Math.floor(p.x / 16) === cx && Math.floor(p.z / 16) === cz);
     const onBodyChunkUnload = (ev: any) => {
       if (Number.isInteger(ev?.chunkX) && Number.isInteger(ev?.chunkZ) && hasWriteCellInChunk(ev.chunkX, ev.chunkZ)) {
-        invalidateScope('chunk_unloaded');
+        tx.invalidateScope('chunk_unloaded');
       }
     };
     const onBotColUnload = (corner: any) => {
       if (corner && Number.isFinite(corner.x) && Number.isFinite(corner.z) &&
           hasWriteCellInChunk(Math.floor(corner.x / 16), Math.floor(corner.z / 16))) {
-        invalidateScope('chunk_unloaded');
+        tx.invalidateScope('chunk_unloaded');
       }
     };
-    const BED_ACTIONBAR_MAP: Record<string, { kind: 'reject' | 'confirm'; reason: string }> = {
-      'block.minecraft.bed.no_sleep': { kind: 'reject', reason: 'not_night_or_thunder' },
-      'block.minecraft.bed.not_safe': { kind: 'reject', reason: 'monsters_nearby' },
-      'block.minecraft.bed.too_far_away': { kind: 'reject', reason: 'bed_too_far' },
-      'block.minecraft.bed.occupied': { kind: 'reject', reason: 'bed_occupied' },
-      'block.minecraft.bed.obstructed': { kind: 'reject', reason: 'bed_obstructed' },
-      'sleep.players_sleeping': { kind: 'confirm', reason: 'waiting_other_players' },
-      'sleep.skipping_night': { kind: 'confirm', reason: 'skipping_night' },
-    };
     const onSleep = () => {
-      if (waitEnded || !capturing || rejectedByServer || !isScopeValid()) return;
+      if (tx.waitEnded || !tx.capturing || tx.rejectedByServer || !tx.isScopeValid()) return;
       observed.slept = true;
-      if (matchFn) triggerCheck();
+      if (matchFn) tx.triggerCheck();
       else {
-        settled = true;
-        waitEnded = true;
-        clearTimeout(graceTimer);
-        clearTimeout(mainTimer);
-        resolveWait('sleep_confirmed');
+        tx.settled = true;
+        tx.waitEnded = true;
+        clearTimeout(tx.graceTimer);
+        clearTimeout(tx.mainTimer);
+        tx.resolveWait('sleep_confirmed');
       }
     };
     const onActionBar = (msg: any) => {
-      if (waitEnded || !capturing || rejectedByServer || !isScopeValid()) return;
-      const key = typeof msg === 'string'
+      if (tx.waitEnded || !tx.capturing || tx.rejectedByServer || !tx.isScopeValid()) return;
+      const k = typeof msg === 'string'
         ? msg
         : (msg?.translate ?? msg?.json?.translate ?? msg?.extra?.[0]?.translate ?? null);
-      if (!key || !Object.hasOwn(BED_ACTIONBAR_MAP, key)) return;
-      const mapped = BED_ACTIONBAR_MAP[key];
+      if (!k || !Object.hasOwn(BED_ACTIONBAR_MAP, k)) return;
+      const mapped = BED_ACTIONBAR_MAP[k];
       if (mapped.kind === 'reject') {
-        rejectedReason = mapped.reason;
-        resolveRejectedByServer();
+        tx.rejectedReason = mapped.reason;
+        tx.resolveRejectedByServer();
       } else {
         observed.slept = true;
         observed.sleepNote = mapped.reason;
-        if (matchFn) triggerCheck();
+        if (matchFn) tx.triggerCheck();
         else {
-          settled = true;
-          waitEnded = true;
-          clearTimeout(graceTimer);
-          clearTimeout(mainTimer);
-          resolveWait('sleep_confirmed');
+          tx.settled = true;
+          tx.waitEnded = true;
+          clearTimeout(tx.graceTimer);
+          clearTimeout(tx.mainTimer);
+          tx.resolveWait('sleep_confirmed');
         }
       }
     };
     const onBotRespawn = () => {
       if (dimension == null || resolveDimension(body) !== dimension) {
-        invalidateScope('dimension_changed');
+        tx.invalidateScope('dimension_changed');
       }
     };
 
@@ -1087,9 +1171,9 @@ export class ActionTxnManager {
     }
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    const cleanupListeners = () => {
-      clearTimeout(graceTimer);
-      clearTimeout(mainTimer);
+    tx.cleanupListeners = () => {
+      clearTimeout(tx.graceTimer);
+      clearTimeout(tx.mainTimer);
       body.off?.('serverBlock', onServerBlock);
       body.off?.('inventoryReceipt', onInventoryReceipt);
       body.off?.('serverInventory', onServerInventory);
@@ -1118,136 +1202,118 @@ export class ActionTxnManager {
       signal?.removeEventListener('abort', onAbort);
     };
 
+    const input = await this._captureBaseline(tx);
+
+    if (!tx.sending && !tx.sent && softYieldSignal?.aborted) {
+      if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+      throw tx.makeSoftYieldError();
+    }
+    tx.capturing = true;
+    if (tx.fenceHandle) placementVerifier?.beginExternalGeometry?.(tx.fenceHandle);
+
+    let dispatchResult;
+    tx.startInputsSent = mutationRecord?.inputsSent ?? 0;
     try {
-      let input;
-      try {
-        input = await spec.beforeSend?.();
-        assertPreSend();
-        beforeBlocks = captureBlocks(body, dedupeCells([...writeCells, ...watchCells, ...rollbackCells]));
-        beforeSlots = snapshotSlots(body, ledger);
-        startInventorySeq = ledger ? ledger.seq : (body.authoritativeInventorySeq?.() ?? 0);
-        startCraftingSeq = ledger?.craftingSeq ?? 0;
-        startArmorSeq = ledger?.armorSeq ?? 0;
-        startWindowGen = ledger?.windowGeneration ?? 0;
-        startCurrentWindow = rawBot?.currentWindow ?? null;
-        beforeVitals = spec.trackVitals ? captureVitals(body) : null;
-        beforeMounted = Boolean(rawBot?.vehicle);
-        beforeVehicleId = rawBot?.vehicle?.id ?? null;
-        if (placementVerifier?.beginExternalInventoryCapture) {
-          invCapture = placementVerifier.beginExternalInventoryCapture(
-            epoch,
-            () => snapshotSlots(body, ledger),
-            { writeSeq: fenceHandle?.writeSeq ?? null, onTokens: onCaptureTokens }
-          );
-          if (fenceHandle) fenceHandle.startTokenSeq = invCapture.startTokenSeq;
-        }
-      } catch (err) {
-        if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-        cleanupListeners();
-        throw notSent(err instanceof Error ? err : new ContractError(E.INTERRUPTED, String(err)));
+      if (!tx.sending && !tx.sent && softYieldSignal?.aborted) {
+        throw tx.makeSoftYieldError();
       }
-
-      if (!sending && !sent && softYieldSignal?.aborted) {
-        if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-        throw makeSoftYieldError();
+      if (!tx.sending && !tx.sent && signal?.aborted) {
+        const abortErr = signal.reason instanceof ContractError
+          ? signal.reason
+          : new ContractError(E.INTERRUPTED, 'Transaction aborted before dispatch.');
+        throw notSent(abortErr);
       }
-      capturing = true;
-      if (fenceHandle) placementVerifier?.beginExternalGeometry?.(fenceHandle);
-
-      let dispatchResult;
-      const startInputsSent = mutationRecord?.inputsSent ?? 0;
-      try {
-        if (!sending && !sent && softYieldSignal?.aborted) {
-          throw makeSoftYieldError();
-        }
-        if (!sending && !sent && signal?.aborted) {
-          const abortErr = signal.reason instanceof ContractError
-            ? signal.reason
-            : new ContractError(E.INTERRUPTED, 'Transaction aborted before dispatch.');
-          throw notSent(abortErr);
-        }
-        sending = true;
-        mutation = mutationRecord?.beginMutation({
-          kind: spec.kind ?? (writeKeys.length ? 'block' : 'inventory'),
-          ...(writeKeys.length && { cellKey: writeKeys[0] }),
-        });
-        if (fenceHandle) fenceHandle.mutation = mutation;
-        dispatchResult = await send(input);
-      } catch (err: any) {
-        const hasObservedEffect =
-          observedBlocksByKey.size > 0 ||
-          observed.changedSlots.length > 0 ||
-          Boolean(observed.windowOpened || observed.windowOpenPending || observed.vitalsDelta || observed.entityDelta || observed.slept);
-        const reflexPreSend =
-          isReflexSuspensionError(err, signal) &&
-          (mutationRecord == null || (mutationRecord.inputsSent ?? 0) === startInputsSent) &&
-          !hasObservedEffect;
-        const cleanPreSend =
-          err?.details?.dispatch === 'notSent' ||
-          (err?.details?.effects === FX.CONFIRMED &&
-            (err?.details?.reason === 'aborted_clean' || err?.details?.rejected === true)) ||
-          reflexPreSend;
-        if (cleanPreSend) {
-          rejectMutation(err?.details?.reason ?? (reflexPreSend ? 'paused_by_reflex' : 'not_sent'));
-          if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-          throw err?.details?.dispatch === 'notSent' || err?.details?.effects === FX.CONFIRMED ? err : notSent(err);
-        }
-        sent = true;
-        const fenced = fenceHandle && body.epoch === epoch && placementVerifier?.holdExternalWrite(fenceHandle);
-        if (!fenced && fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-        return {
+      tx.sending = true;
+      tx.mutation = mutationRecord?.beginMutation({
+        kind: spec.kind ?? (writeKeys.length ? 'block' : 'inventory'),
+        ...(writeKeys.length && { cellKey: writeKeys[0] }),
+      });
+      if (tx.fenceHandle) tx.fenceHandle.mutation = tx.mutation;
+      dispatchResult = await send(input);
+    } catch (err: any) {
+      const hasObservedEffect =
+        observedBlocksByKey.size > 0 ||
+        observed.changedSlots.length > 0 ||
+        Boolean(observed.windowOpened || observed.windowOpenPending || observed.vitalsDelta || observed.entityDelta || observed.slept);
+      const reflexPreSend =
+        isReflexSuspensionError(err, signal) &&
+        (mutationRecord == null || (mutationRecord.inputsSent ?? 0) === tx.startInputsSent) &&
+        !hasObservedEffect;
+      const cleanPreSend =
+        err?.details?.dispatch === 'notSent' ||
+        (err?.details?.effects === FX.CONFIRMED &&
+          (err?.details?.reason === 'aborted_clean' || err?.details?.rejected === true)) ||
+        reflexPreSend;
+      if (cleanPreSend) {
+        tx.rejectMutation(err?.details?.reason ?? (reflexPreSend ? 'paused_by_reflex' : 'not_sent'));
+        if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+        throw err?.details?.dispatch === 'notSent' || err?.details?.effects === FX.CONFIRMED ? err : notSent(err);
+      }
+      tx.sent = true;
+      const fenced = tx.fenceHandle && body.epoch === epoch && placementVerifier?.holdExternalWrite(tx.fenceHandle);
+      if (!fenced && tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+      return {
+        done: true,
+        receipt: {
           dispatch: 'sent',
           effects: FX.UNKNOWN,
           goalMet: false,
           observed: structuredClone(observed),
           missingEvidence: missingDefault,
-          fencedCells: fenced ? writeCells.map((p) => ({ ...p })) : [],
+          fencedCells: fenced ? writeCells.map((p: any) => ({ ...p })) : [],
           reason: err?.message || 'send_interrupted',
-        };
-      }
-      if (dispatchResult === false) {
-        rejectMutation('send_declined');
-        if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-        return {
+        },
+      };
+    }
+
+    if (dispatchResult === false) {
+      tx.rejectMutation('send_declined');
+      if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+      return {
+        done: true,
+        receipt: {
           dispatch: 'notSent',
           effects: FX.CONFIRMED,
           goalMet: false,
-          observed: buildObserved(),
+          observed: tx.buildObserved(),
           missingEvidence: [],
           fencedCells: [],
           reason: 'send_declined',
-        };
-      }
-      sent = true;
+        },
+      };
+    }
+    tx.sent = true;
 
-      // Check once immediately after synchronous dispatch + await for early inbound packets or server rollback.
-      if (!settled && pendingNoOpKeys.size > 0) {
-        resolveRejectedByServer();
+    // Check once immediately after synchronous dispatch + await for early inbound packets or server rollback.
+    if (!tx.settled && pendingNoOpKeys.size > 0) {
+      tx.resolveRejectedByServer();
+    } else {
+      tx.triggerCheck();
+    }
+    if (!tx.settled) {
+      const waitLimit = matchFn
+        ? Math.max(1, spec.timeoutMs ?? this.defaultTimeoutMs)
+        : Math.max(0, spec.settleMs ?? this.settleMs);
+      if (waitLimit === 0) {
+        tx.settled = true;
       } else {
-        triggerCheck();
+        tx.mainTimer = setTimeout(() => {
+          tx.waitEnded = true;
+          if (!tx.settled) {
+            tx.settled = true;
+            tx.resolveWait('timeout');
+          }
+        }, waitLimit);
+        await tx.waitPromise;
       }
-      if (!settled) {
-        const waitLimit = matchFn
-          ? Math.max(1, spec.timeoutMs ?? this.defaultTimeoutMs)
-          : Math.max(0, spec.settleMs ?? this.settleMs);
-        if (waitLimit === 0) {
-          settled = true;
-        } else {
-          mainTimer = setTimeout(() => {
-            waitEnded = true;
-            if (!settled) {
-              settled = true;
-              resolveWait('timeout');
-            }
-          }, waitLimit);
-          await waitPromise;
-        }
-      }
+    }
 
-      if (rejectedByServer) {
-        rejectMutation(rejectedReason);
-        if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-        return {
+    if (tx.rejectedByServer) {
+      tx.rejectMutation(tx.rejectedReason);
+      if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+      return {
+        done: true,
+        receipt: {
           status: 'blocked',
           dispatch: 'sent',
           effects: FX.CONFIRMED,
@@ -1256,185 +1322,70 @@ export class ActionTxnManager {
           observed: structuredClone(observed),
           missingEvidence: [],
           fencedCells: [],
-          reason: rejectedReason,
-        };
-      }
+          reason: tx.rejectedReason,
+        },
+      };
+    }
 
-      const isReflexPause = Boolean(signal?.aborted && isReflexSuspensionReason(signal.reason));
-      const canConfirmOnSettle = !signal?.aborted || isReflexPause;
+    return { done: false };
+  }
 
-      // Refresh slot diff one final time on settle if ledger exists and scope is intact.
-      if (!claimedMatch && isScopeValid()) {
-        if (invCapture) {
-          if (
-            isScopeValid() &&
-            canConfirmOnSettle &&
-            (inventoryObserved ||
-              (ledger && (ledger.seq > startInventorySeq || ledger.craftingSeq > startCraftingSeq || ledger.armorSeq > startArmorSeq)))
-          ) {
-            reconcilingSelf = true;
-            try {
-              placementVerifier.reconcileExternalInventory?.({ epoch, dimension }, () => snapshotSlots(body, ledger));
-            } finally {
-              reconcilingSelf = false;
-            }
-            inventoryObserved = true;
-          }
-          const candidates = inventoryObserved
-            ? placementVerifier.peekExternalInvTokens({ sinceTokenId: invCapture.startTokenSeq })
-            : [];
-          observed.changedSlots = candidates.map(cloneSlotDiff);
-        } else if (
-          ledger &&
-          (ledger.seq > startInventorySeq || ledger.craftingSeq > startCraftingSeq || ledger.armorSeq > startArmorSeq)
+  private _reconcileAndFence(tx: Record<string, any>) {
+    const {
+      body, placementVerifier, ledger, mutationRecord, epoch, signal, dimension,
+      writeCells, watchSlotSet, matchFn, missingDefault, observed, rawBot,
+    } = tx;
+
+    const isReflexPause = Boolean(signal?.aborted && isReflexSuspensionReason(signal.reason));
+    const canConfirmOnSettle = !signal?.aborted || isReflexPause;
+
+    // Refresh slot diff one final time on settle if ledger exists and scope is intact.
+    if (!tx.claimedMatch && tx.isScopeValid()) {
+      if (tx.invCapture) {
+        if (
+          tx.isScopeValid() &&
+          canConfirmOnSettle &&
+          (tx.inventoryObserved ||
+            (ledger && (ledger.seq > tx.startInventorySeq || ledger.craftingSeq > tx.startCraftingSeq || ledger.armorSeq > tx.startArmorSeq)))
         ) {
-          observed.changedSlots = diffSlotSnapshots(beforeSlots, snapshotSlots(body, ledger));
+          tx.reconcilingSelf = true;
+          try {
+            placementVerifier.reconcileExternalInventory?.({ epoch, dimension }, () => snapshotSlots(body, ledger));
+          } finally {
+            tx.reconcilingSelf = false;
+          }
+          tx.inventoryObserved = true;
         }
-      }
-
-      if (
-        !observed.windowOpened &&
-        (latestWireWindow != null ||
-          (rawBot?.currentWindow && rawBot.currentWindow !== startCurrentWindow) ||
-          (ledger?.windowGeneration ?? 0) > startWindowGen)
+        const candidates = tx.inventoryObserved
+          ? placementVerifier.peekExternalInvTokens({ sinceTokenId: tx.invCapture.startTokenSeq })
+          : [];
+        observed.changedSlots = candidates.map(cloneSlotDiff);
+      } else if (
+        ledger &&
+        (ledger.seq > tx.startInventorySeq || ledger.craftingSeq > tx.startCraftingSeq || ledger.armorSeq > tx.startArmorSeq)
       ) {
-        observed.windowOpenPending = true;
+        observed.changedSlots = diffSlotSnapshots(tx.beforeSlots, snapshotSlots(body, ledger));
       }
-      refreshEntityDelta();
+    }
 
-      if (matchFn) {
-        if (claimedMatch) {
-          const verdict = evaluateMatch(observed);
-          if (verdict.matched && isScopeValid()) {
-            if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-            return confirmed({
-              dispatch: 'sent',
-              effects: FX.CONFIRMED,
-              goalMet: true,
-              observed: structuredClone(observed),
-              missingEvidence: [],
-              fencedCells: [],
-            });
-          }
-          if (claimedTokens.length) {
-            placementVerifier?.unclaimExternalInvTokens?.(claimedTokens);
-            claimedTokens = [];
-          }
-          claimedMatch = false;
-        } else if (invCapture) {
-          const candidates = inventoryObserved && isScopeValid()
-            ? placementVerifier.peekExternalInvTokens({ sinceTokenId: invCapture.startTokenSeq })
-            : [];
-          if (isScopeValid() && canConfirmOnSettle) {
-            const pick = selectMinimalTokens(candidates, (toks: any) =>
-              evaluateMatch({ ...observed, changedSlots: toks.map(cloneSlotDiff) }).matched
-            );
-            if (pick.matched) {
-              observed.changedSlots = candidates.map(cloneSlotDiff);
-              placementVerifier.claimExternalInvTokens(pick.consumedTokens);
-              claimedTokens = pick.consumedTokens;
-              claimedMatch = true;
-              if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-              return confirmed({
-                dispatch: 'sent',
-                effects: FX.CONFIRMED,
-                goalMet: true,
-                observed: structuredClone(observed),
-                missingEvidence: [],
-                fencedCells: [],
-              });
-            }
-          }
-        } else {
-          const verdict = evaluateMatch(observed);
-          if (verdict.matched && isScopeValid() && canConfirmOnSettle) {
-            if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-            return confirmed({
-              dispatch: 'sent',
-              effects: FX.CONFIRMED,
-              goalMet: true,
-              observed: structuredClone(observed),
-              missingEvidence: [],
-              fencedCells: [],
-            });
-          }
-        }
-        const hasObservedEffect =
-          observed.changedBlocks.length > 0 ||
-          observed.changedSlots.length > 0 ||
-          Boolean(observed.windowOpened || observed.windowOpenPending || observed.vitalsDelta || observed.entityDelta || observed.slept);
-        if (isReflexPause && isScopeValid() && mutationRecord != null && (mutationRecord.inputsSent ?? 0) === startInputsSent && !hasObservedEffect) {
-          rejectMutation('paused_by_reflex');
-          if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-          return {
-            dispatch: 'notSent',
-            effects: FX.CONFIRMED,
-            goalMet: false,
-            observed: structuredClone(observed),
-            missingEvidence: [],
-            fencedCells: [],
-            reason: 'paused_by_reflex',
-          };
-        }
-        const verdict = evaluateMatch(observed);
-        const reason = invalidatedReason
-          ? invalidatedReason
-          : body.epoch !== epoch
-            ? 'epoch_changed'
-            : (dimension != null && resolveDimension(body) !== dimension)
-              ? 'dimension_changed'
-              : signal?.aborted
-                ? 'aborted'
-                : (verdict.missing[0] ?? 'missing_server_receipt');
-        const fenced = fenceHandle && isScopeValid() && placementVerifier?.holdExternalWrite(fenceHandle);
-        if (!fenced && fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-        const unknownRes: Record<string, any> = {
-          dispatch: 'sent',
-          effects: FX.UNKNOWN,
-          goalMet: false,
-          observed: structuredClone(observed),
-          missingEvidence: verdict.missing,
-          fencedCells: fenced ? writeCells.map((p) => ({ ...p })) : [],
-          reason,
-        };
-        if (mutation && writeCells.length === 0) {
-          Object.defineProperty(unknownRes, '_settleAbortedClean', {
-            value: () => { rejectMutation('aborted_clean'); },
-            enumerable: false,
-          });
-        }
-        return unknownRes;
-      }
+    if (
+      !observed.windowOpened &&
+      (tx.latestWireWindow != null ||
+        (rawBot?.currentWindow && rawBot.currentWindow !== tx.startCurrentWindow) ||
+        (ledger?.windowGeneration ?? 0) > tx.startWindowGen)
+    ) {
+      observed.windowOpenPending = true;
+    }
+    tx.refreshEntityDelta();
 
-      // Open (unmatched) action path: report whatever authoritative deltas arrived.
-      if (isScopeValid() && canConfirmOnSettle && hasRelevantObservedDiff(observed, { writeCells, watchSlotSet })) {
-        if (invCapture && writeCells.length === 0) {
-          const candidates = inventoryObserved
-            ? placementVerifier.peekExternalInvTokens({ sinceTokenId: invCapture.startTokenSeq })
-            : [];
-          const toClaim = watchSlotSet ? candidates.filter((t: any) => watchSlotSet.has(t.slot)) : candidates;
-          if (toClaim.length) {
-            placementVerifier.claimExternalInvTokens(toClaim);
-          }
-        }
-        if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-        return confirmed({
-          dispatch: 'sent',
-          effects: FX.CONFIRMED,
-          goalMet: null,
-          observed: structuredClone(observed),
-          missingEvidence: [],
-          fencedCells: [],
-        });
-      }
-
-      const hasObservedOpenEffect =
+    const buildUnknownReceipt = (missingEvidence: string[], fallbackReason: string) => {
+      const hasObservedEffect =
         observed.changedBlocks.length > 0 ||
         observed.changedSlots.length > 0 ||
         Boolean(observed.windowOpened || observed.windowOpenPending || observed.vitalsDelta || observed.entityDelta || observed.slept);
-      if (isReflexPause && isScopeValid() && mutationRecord != null && (mutationRecord.inputsSent ?? 0) === startInputsSent && !hasObservedOpenEffect) {
-        rejectMutation('paused_by_reflex');
-        if (fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
+      if (isReflexPause && tx.isScopeValid() && mutationRecord != null && (mutationRecord.inputsSent ?? 0) === tx.startInputsSent && !hasObservedEffect) {
+        tx.rejectMutation('paused_by_reflex');
+        if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
         return {
           dispatch: 'notSent',
           effects: FX.CONFIRMED,
@@ -1445,37 +1396,118 @@ export class ActionTxnManager {
           reason: 'paused_by_reflex',
         };
       }
-
-      const reason = invalidatedReason
-        ? invalidatedReason
+      const reason = tx.invalidatedReason
+        ? tx.invalidatedReason
         : body.epoch !== epoch
           ? 'epoch_changed'
           : (dimension != null && resolveDimension(body) !== dimension)
             ? 'dimension_changed'
             : signal?.aborted
               ? 'aborted'
-              : 'missing_server_receipt';
-      const fenced = fenceHandle && isScopeValid() && placementVerifier?.holdExternalWrite(fenceHandle);
-      if (!fenced && fenceHandle) placementVerifier?.releaseExternalWrite(fenceHandle);
-      const openUnknownRes: Record<string, unknown> = {
+              : fallbackReason;
+      const fenced = tx.fenceHandle && tx.isScopeValid() && placementVerifier?.holdExternalWrite(tx.fenceHandle);
+      if (!fenced && tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+      const unknownRes: Record<string, unknown> = {
         dispatch: 'sent',
         effects: FX.UNKNOWN,
         goalMet: false,
         observed: structuredClone(observed),
-        missingEvidence: missingDefault,
-        fencedCells: fenced ? writeCells.map((p) => ({ ...p })) : [],
+        missingEvidence,
+        fencedCells: fenced ? writeCells.map((p: any) => ({ ...p })) : [],
         reason,
       };
-      if (mutation && writeCells.length === 0) {
-        Object.defineProperty(openUnknownRes, '_settleAbortedClean', {
-          value: () => { rejectMutation('aborted_clean'); },
+      if (tx.mutation && writeCells.length === 0) {
+        Object.defineProperty(unknownRes, '_settleAbortedClean', {
+          value: () => { tx.rejectMutation('aborted_clean'); },
           enumerable: false,
         });
       }
-      return openUnknownRes;
-    } finally {
-      invCapture?.end();
-      cleanupListeners();
+      return unknownRes;
+    };
+
+    if (matchFn) {
+      if (tx.claimedMatch) {
+        const verdict = tx.evaluateMatch(observed);
+        if (verdict.matched && tx.isScopeValid()) {
+          if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+          return tx.confirmed({
+            dispatch: 'sent',
+            effects: FX.CONFIRMED,
+            goalMet: true,
+            observed: structuredClone(observed),
+            missingEvidence: [],
+            fencedCells: [],
+          });
+        }
+        if (tx.claimedTokens.length) {
+          placementVerifier?.unclaimExternalInvTokens?.(tx.claimedTokens);
+          tx.claimedTokens = [];
+        }
+        tx.claimedMatch = false;
+      } else if (tx.invCapture) {
+        const candidates = tx.inventoryObserved && tx.isScopeValid()
+          ? placementVerifier.peekExternalInvTokens({ sinceTokenId: tx.invCapture.startTokenSeq })
+          : [];
+        if (tx.isScopeValid() && canConfirmOnSettle) {
+          const pick = selectMinimalTokens(candidates, (toks: any) =>
+            tx.evaluateMatch({ ...observed, changedSlots: toks.map(cloneSlotDiff) }).matched,
+          );
+          if (pick.matched) {
+            observed.changedSlots = candidates.map(cloneSlotDiff);
+            placementVerifier.claimExternalInvTokens(pick.consumedTokens);
+            tx.claimedTokens = pick.consumedTokens;
+            tx.claimedMatch = true;
+            if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+            return tx.confirmed({
+              dispatch: 'sent',
+              effects: FX.CONFIRMED,
+              goalMet: true,
+              observed: structuredClone(observed),
+              missingEvidence: [],
+              fencedCells: [],
+            });
+          }
+        }
+      } else {
+        const verdict = tx.evaluateMatch(observed);
+        if (verdict.matched && tx.isScopeValid() && canConfirmOnSettle) {
+          if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+          return tx.confirmed({
+            dispatch: 'sent',
+            effects: FX.CONFIRMED,
+            goalMet: true,
+            observed: structuredClone(observed),
+            missingEvidence: [],
+            fencedCells: [],
+          });
+        }
+      }
+      const verdict = tx.evaluateMatch(observed);
+      return buildUnknownReceipt(verdict.missing, verdict.missing[0] ?? 'missing_server_receipt');
     }
+
+    // Open (unmatched) action path: report whatever authoritative deltas arrived.
+    if (tx.isScopeValid() && canConfirmOnSettle && hasRelevantObservedDiff(observed, { writeCells, watchSlotSet })) {
+      if (tx.invCapture && writeCells.length === 0) {
+        const candidates = tx.inventoryObserved
+          ? placementVerifier.peekExternalInvTokens({ sinceTokenId: tx.invCapture.startTokenSeq })
+          : [];
+        const toClaim = watchSlotSet ? candidates.filter((t: any) => watchSlotSet.has(t.slot)) : candidates;
+        if (toClaim.length) {
+          placementVerifier.claimExternalInvTokens(toClaim);
+        }
+      }
+      if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+      return tx.confirmed({
+        dispatch: 'sent',
+        effects: FX.CONFIRMED,
+        goalMet: null,
+        observed: structuredClone(observed),
+        missingEvidence: [],
+        fencedCells: [],
+      });
+    }
+
+    return buildUnknownReceipt(missingDefault, 'missing_server_receipt');
   }
 }

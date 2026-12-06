@@ -21,6 +21,14 @@ import { ContainerMemory } from '../../dist/body/inventory/container-memory.js';
 import { PlayerSlots } from '../../dist/body/inventory/player-slots.js';
 import { inspectWindow } from '../../dist/body/v5/window-executor.js';
 import { createMineflayerDriver } from '../../dist/body/mineflayer-driver.js';
+import {
+  BODY_RELAY_EVENTS,
+  BodyPort,
+  MineflayerAdapter,
+  ReflexScheduler,
+  deriveOperationContext,
+  raycastFirstHit,
+} from '../../dist/body/index.js';
 import { ActionArbiter } from '../../dist/daemon/action-arbiter.js';
 import { AUTONOMY_TIERS as T } from '../../dist/body/autonomy-stack.js';
 
@@ -561,4 +569,84 @@ test('window.title is sanitized against control chars and capped at 128 chars in
   });
   assert.ok(!/[\x00-\x1f\x7f]/.test(openRes.observed.windowOpened.title));
   assert.ok(openRes.observed.windowOpened.title.length <= 128);
+});
+
+test('Phase 2 Body Composition: trace relay via BODY_RELAY_EVENTS, setFallWaterLeaseHandler, facade exports, and 5-bucket DriverSession', async () => {
+  assert.ok(BODY_RELAY_EVENTS.includes('trace'));
+  assert.equal(typeof raycastFirstHit, 'function');
+  assert.equal(typeof deriveOperationContext, 'function');
+  assert.equal(typeof ReflexScheduler, 'function');
+
+  // 1. MineflayerAdapter relays driver 'trace' events (matching epoch & epochless) and drops stale epochs
+  const fakeDriver = Object.assign(new EventEmitter(), {
+    epoch: 5,
+    setEpoch(e) { this.epoch = e; },
+    connect: async () => {},
+    disconnect: async () => {},
+  });
+  const adapter = new MineflayerAdapter({ createDriver: () => fakeDriver });
+  await adapter.connect('local', 5);
+  const traces = [];
+  adapter.on('trace', (pkt) => traces.push(pkt));
+  fakeDriver.emit('trace', { epoch: 5, cat: 'body', event: 'probe_epoch' });
+  fakeDriver.emit('trace', { cat: 'body', event: 'probe_epochless' });
+  fakeDriver.emit('trace', { epoch: 4, cat: 'body', event: 'probe_stale' });
+  assert.deepEqual(traces.map((t) => t.event), ['probe_epoch', 'probe_epochless']);
+  await adapter.disconnect();
+
+  // 2. Inverted FallWaterLeaseHandler on BodyPort (no direct arbiter.dirty mutation)
+  const port = new BodyPort();
+  port.setEpoch(2);
+  port.setAutonomyPolicy({ fallWaterReflex: true });
+  let preemptCalls = 0, releasedReports = [];
+  port.setFallWaterLeaseHandler({
+    requestPreempt: (ctx) => { preemptCalls++; return ctx?.urgent === true; },
+    tryAcquire: ({ epoch, tier, isBodyAllowed }) => {
+      if (!isBodyAllowed()) return null;
+      const ac = new AbortController();
+      return {
+        signal: ac.signal,
+        guard: () => ac.signal.throwIfAborted(),
+        release: (report) => { releasedReports.push({ epoch, tier, report }); },
+      };
+    },
+  });
+  assert.deepEqual([port.requestFallWaterPreempt({ urgent: true }), preemptCalls], [true, 1]);
+  const lease = port.tryAcquireFallWaterLease({ epoch: 2, stopGeneration: 0 });
+  assert.ok(lease);
+  lease.guard();
+  let emittedReport = null;
+  port.on('fallWater', (r) => { emittedReport = r; });
+  lease.release({ effects: FX.CONFIRMED, saved: true });
+  assert.equal(releasedReports.length, 1);
+  assert.equal(releasedReports[0].tier, T.VITAL_ESCAPE);
+  assert.equal(emittedReport?.saved, true);
+
+  // 3. MineflayerDriver pure composition + 5-bucket DriverSession sync with top-level aliases
+  const stubBot = Object.assign(new EventEmitter(), {
+    _client: Object.assign(new EventEmitter(), { write: () => true }),
+    entity: { position: { x: 0.5, y: 64, z: 0.5 }, yaw: 0, pitch: 0, onGround: true },
+    entities: {},
+    inventory: { slots: Array(46).fill(null), emptySlotCount: () => 36 },
+    game: { dimension: 'overworld' },
+    players: {},
+    end() {},
+  });
+  const driver = createMineflayerDriver(
+    { name: 'local', version: '1.20.1', host: '127.0.0.1', port: 25565, auth: 'offline', username: 'Bot' },
+    { createBotImpl: () => stubBot },
+  );
+  assert.ok(driver.windowTransport && driver.reflexObserver && driver.equipExecutor && driver.digAndPlace && driver.craftExecutor && driver.eventBridge);
+  await driver.connect(1);
+  const s = driver.session;
+  assert.ok(s.lifecycle && s.window && s.reflex && s.combatState && s.ambience);
+  s.excludedDropIds.add(99);
+  assert.equal(s.reflex.excludedDropIds.has(99), true);
+  s.window.slotReceipt = 7;
+  assert.equal(s.slotReceipt, 7);
+  s.shieldRaised = true;
+  assert.equal(s.combatState.shieldRaised, true);
+  s.combat = { tracker: {}, closed: new Set() };
+  assert.equal(s.combatState.activeEncounter, s.combat);
+  await driver.disconnect();
 });

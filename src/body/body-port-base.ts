@@ -10,10 +10,76 @@ import { resolveAttackCooldownMs } from './combat/melee.js';
 import { buildThreatSample, buildToolSnapshot, isRangedThreatEntity } from './world-query/index.js';
 import { AUTONOMY_TIERS } from './autonomy-stack.js';
 
+export const BODY_RELAY_EVENTS = [
+  'auth',
+  'serverBlock',
+  'serverInventory',
+  'serverEquipment',
+  'inventoryReceipt',
+  'chunkUnload',
+  'lifecycle',
+  'chat',
+  'environment',
+  'reflex',
+  'drop',
+  'vital_trapped',
+  'readiness',
+  'container_observed',
+  'trace',
+] as const;
+
+export type BodyRelayEventName = (typeof BODY_RELAY_EVENTS)[number];
+
+export interface BodyEventMap {
+  auth: [packet: Record<string, unknown> & { epoch: number; state: string }];
+  serverBlock: [packet: Record<string, unknown> & { epoch: number }];
+  serverInventory: [packet: Record<string, unknown> & { epoch: number; seq?: number }];
+  serverEquipment: [packet: Record<string, unknown> & { epoch: number }];
+  inventoryReceipt: [packet: Record<string, unknown> & { epoch: number; seq: number; windowId?: number; inventory?: boolean; bulk?: boolean; generation?: number }];
+  chunkUnload: [packet: Record<string, unknown> & { epoch: number; chunkX?: number; chunkZ?: number }];
+  lifecycle: [packet: Record<string, unknown> & { epoch: number; type: string }];
+  chat: [packet: Record<string, unknown> & { epoch: number; name: string; text: string; uuid?: string | null }];
+  environment: [packet: Record<string, unknown> & { epoch: number; type: string; text?: string }];
+  reflex: [packet: Record<string, unknown> & { epoch: number }];
+  drop: [packet: Record<string, unknown> & { epoch: number; type: string }];
+  vital_trapped: [packet: Record<string, unknown> & { epoch: number; hazard: string }];
+  readiness: [packet: Record<string, unknown> & { epoch: number; state: string; reason?: string }];
+  container_observed: [packet: Record<string, unknown> & { epoch: number }];
+  trace: [packet: Record<string, unknown> & { epoch?: number }];
+  epoch: [epoch: number];
+  fallWater: [report: Record<string, unknown>];
+  windowProperty: [packet: Record<string, unknown> & { epoch: number; windowId: number; property: number; value: number }];
+}
+
 export interface Point3D {
   x: number;
   y: number;
   z: number;
+}
+
+export interface FallWaterLeaseRequest {
+  epoch?: number;
+  stopGeneration?: number;
+  targetCells?: Point3D[] | null;
+  cells?: Point3D[] | null;
+  cell?: Point3D | null;
+}
+
+export interface FallWaterLeaseHandle {
+  signal: AbortSignal;
+  guard: () => void;
+  release: (report?: Record<string, unknown> | null) => void;
+}
+
+export interface FallWaterLeaseHandler {
+  requestPreempt?: (context: Record<string, unknown>) => boolean | unknown;
+  tryAcquire: (
+    request: FallWaterLeaseRequest & {
+      tier: number;
+      isBodyAllowed: () => boolean;
+      emitReport: (report: Record<string, unknown>) => void;
+    },
+  ) => FallWaterLeaseHandle | null;
 }
 
 export interface FallWaterArbiterPort {
@@ -73,6 +139,7 @@ export class BodyPort extends EventEmitter {
   declare profile: string | undefined;
   declare view: TerrainView | undefined;
   declare fallWaterAuthority: FallWaterAuthority | undefined;
+  declare fallWaterLeaseHandler: FallWaterLeaseHandler | null | undefined;
   declare autonomyAuthority: { stack: unknown; stopLatch: unknown; arbiter: unknown; isForegroundActive: unknown } | null | undefined;
   declare lastFallWaterReport: Record<string, unknown> | undefined;
   declare navigationMemory: { pendingDoors?: Set<string>; epoch?: number | null; dimension?: string | null } | undefined;
@@ -105,7 +172,17 @@ export class BodyPort extends EventEmitter {
     this.autoDefend = autoDefend !== false;
     this.fallWaterReflex = fallWaterReflex === true;
   }
-  // Local host only. Share the actual BodySlot, never a second "idle" lock.
+  // Inverted lease callback hook: Daemon owns arbiter/stopLatch state transitions.
+  setFallWaterLeaseHandler(handler: FallWaterLeaseHandler | null) {
+    if (handler !== null && typeof handler?.tryAcquire !== 'function') {
+      throw new ContractError(E.BAD_ARGUMENT, 'Fall-water lease handler must provide tryAcquire(request).');
+    }
+    this.fallWaterLeaseHandler = handler;
+    if (!handler) {
+      this.fallWaterAuthority = undefined;
+    }
+  }
+  // Compatibility wrapper delegating to setFallWaterLeaseHandler until Daemon migrates.
   bindFallWaterArbiter(
     arbiter: FallWaterArbiterPort,
     stopLatch: { halted: boolean; stopGeneration: number },
@@ -130,40 +207,87 @@ export class BodyPort extends EventEmitter {
     if (onDirty !== undefined && onDirty !== null && typeof onDirty !== 'function') {
       throw new ContractError(E.BAD_ARGUMENT, 'Fall-water onDirty must be a function when provided.');
     }
-    this.fallWaterAuthority = {
+    const authority: FallWaterAuthority = {
       arbiter,
       stopLatch,
       onPreempt: onPreempt ?? null,
       onRelease: onRelease ?? null,
       onDirty: onDirty ?? null,
     };
+    this.fallWaterAuthority = authority;
+    this.setFallWaterLeaseHandler({
+      requestPreempt: (context) => {
+        if (
+          this.fallWaterAuthority !== authority ||
+          typeof authority.onPreempt !== 'function' ||
+          arbiter?.body !== this ||
+          stopLatch?.halted ||
+          arbiter?.dirty ||
+          !arbiter?.lease ||
+          !arbiter.canPreempt?.(AUTONOMY_TIERS.VITAL_ESCAPE)
+        ) {
+          return false;
+        }
+        const res = authority.onPreempt(context);
+        return res === undefined ? true : res;
+      },
+      tryAcquire: ({ epoch, stopGeneration, tier, isBodyAllowed, emitReport }) => {
+        const allowed = () =>
+          this.fallWaterAuthority === authority &&
+          arbiter.body === this &&
+          isBodyAllowed() &&
+          !stopLatch.halted &&
+          stopLatch.stopGeneration === stopGeneration &&
+          !arbiter.dirty;
+        if (
+          !allowed() ||
+          arbiter.lease ||
+          arbiter.revoking ||
+          (arbiter.pausedLease && !arbiter.canPreempt?.(tier))
+        ) {
+          return null;
+        }
+        const lease = arbiter.acquire('fall-water', epoch!, tier, { nonPreemptible: true, action: 'fall-water' });
+        let released = false;
+        return {
+          signal: lease.signal,
+          guard: () => {
+            lease.guard();
+            if (!allowed()) throw new ContractError(E.INTERRUPTED, 'Fall-water authority changed.');
+          },
+          release: (report) => {
+            if (released) return;
+            released = true;
+            if (report?.effects === FX.UNKNOWN && arbiter.body === this) {
+              if (typeof authority.onDirty === 'function') authority.onDirty();
+              else if (typeof arbiter.markDirty === 'function') arbiter.markDirty('fall_water_unknown');
+              else arbiter.dirty = true;
+            }
+            arbiter.release(lease);
+            if (report) emitReport(report);
+            if (typeof authority.onRelease === 'function') {
+              authority.onRelease(report);
+            } else if (arbiter.pausedLease && !arbiter.lease && !arbiter.revoking) {
+              arbiter.resume(arbiter.pausedLease);
+            }
+          },
+        };
+      },
+    });
   }
   requestFallWaterPreempt(context: Record<string, unknown> = {}) {
-    const authority = this.fallWaterAuthority;
-    if (!authority) return false;
-    const { arbiter, stopLatch, onPreempt } = authority;
-    if (
-      typeof onPreempt !== 'function' ||
-      arbiter?.body !== this ||
-      !this.fallWaterReflex ||
-      stopLatch?.halted ||
-      arbiter?.dirty ||
-      !arbiter?.lease ||
-      !arbiter.canPreempt?.(AUTONOMY_TIERS.VITAL_ESCAPE)
-    ) {
-      return false;
-    }
-    const res = onPreempt(context);
+    const handler = this.fallWaterLeaseHandler;
+    if (!handler || typeof handler.requestPreempt !== 'function' || !this.fallWaterReflex) return false;
+    const res = handler.requestPreempt(context);
     return res === undefined ? true : res;
   }
   bindAutonomyStack(stack: unknown, stopLatch: unknown = null, { arbiter = null, isForegroundActive = null }: Record<string, unknown> = {}) {
     this.autonomyAuthority = stack ? { stack, stopLatch, arbiter, isForegroundActive } : null;
     this.driver?.setAutonomyStack?.(stack, stopLatch, { arbiter, isForegroundActive });
   }
-  tryAcquireFallWaterLease({ epoch, stopGeneration, targetCells = null, cells = null, cell: targetCell = null }: { epoch?: number; stopGeneration?: number; targetCells?: Point3D[] | null; cells?: Point3D[] | null; cell?: Point3D | null } = {}) {
-    const authority = this.fallWaterAuthority;
-    if (!authority) return null;
-    const { arbiter, stopLatch } = authority;
+  tryAcquireFallWaterLease({ epoch, stopGeneration, targetCells = null, cells = null, cell: targetCell = null }: FallWaterLeaseRequest = {}) {
+    const handler = this.fallWaterLeaseHandler;
+    if (!handler) return null;
     const explicitCells = targetCells ?? cells ?? (targetCell ? [targetCell] : null);
     const hasUncertainBasin = () => {
       if (!this.verifier.uncertainCells.size) return false;
@@ -182,39 +306,43 @@ export class BodyPort extends EventEmitter {
       }
       return false;
     };
-    const allowed = () => this.fallWaterAuthority === authority && arbiter.body === this &&
-      this.fallWaterReflex && !hasUncertainBasin() &&
-      this.epoch === epoch && !stopLatch.halted && this.stopGeneration === stopGeneration &&
-      stopLatch.stopGeneration === stopGeneration && !arbiter.dirty;
-    if (!allowed() || arbiter.lease || arbiter.revoking ||
-        (arbiter.pausedLease && !arbiter.canPreempt?.(AUTONOMY_TIERS.VITAL_ESCAPE))) return null;
-    const lease = arbiter.acquire('fall-water', epoch!, AUTONOMY_TIERS.VITAL_ESCAPE,
-      { nonPreemptible: true, action: 'fall-water' });
+    const isBodyAllowed = () =>
+      this.fallWaterLeaseHandler === handler &&
+      this.fallWaterReflex &&
+      !hasUncertainBasin() &&
+      this.epoch === epoch &&
+      this.stopGeneration === stopGeneration;
+    if (!isBodyAllowed()) return null;
+    let emitted = false;
+    const emitReport = (report: Record<string, unknown>) => {
+      if (emitted) return;
+      emitted = true;
+      this.lastFallWaterReport = report;
+      this.emit('fallWater', report);
+    };
+    const handle = handler.tryAcquire({
+      epoch,
+      stopGeneration,
+      targetCells,
+      cells,
+      cell: targetCell,
+      tier: AUTONOMY_TIERS.VITAL_ESCAPE,
+      isBodyAllowed,
+      emitReport,
+    });
+    if (!handle) return null;
     let released = false;
     return {
-      signal: lease.signal,
+      signal: handle.signal,
       guard: () => {
-        lease.guard();
-        if (!allowed()) throw new ContractError(E.INTERRUPTED, 'Fall-water authority changed.');
+        handle.guard();
+        if (!isBodyAllowed()) throw new ContractError(E.INTERRUPTED, 'Fall-water authority changed.');
       },
-      release: (report: Record<string, unknown> | null | undefined) => {
+      release: (report?: Record<string, unknown> | null) => {
         if (released) return;
         released = true;
-        if (report?.effects === FX.UNKNOWN && arbiter.body === this) {
-          if (typeof authority.onDirty === 'function') authority.onDirty();
-          else if (typeof arbiter.markDirty === 'function') arbiter.markDirty('fall_water_unknown');
-          else arbiter.dirty = true;
-        }
-        arbiter.release(lease);
-        if (report) {
-          this.lastFallWaterReport = report;
-          this.emit('fallWater', report);
-        }
-        if (typeof authority.onRelease === 'function') {
-          authority.onRelease(report);
-        } else if (arbiter.pausedLease && !arbiter.lease && !arbiter.revoking) {
-          arbiter.resume(arbiter.pausedLease);
-        }
+        handle.release(report);
+        if (report && !emitted) emitReport(report);
       },
     };
   }

@@ -8,7 +8,7 @@ import { EFFECT_CERTAINTY as FX } from '../../dist/contracts/index.js';
 import { BlockWritePolicy } from '../../dist/policy/block-write-policy.js';
 import { PlacementVerifier } from '../../dist/body/placement-verifier.js';
 import { chooseMiningTool } from '../../dist/body/policies.js';
-import { moveExecutorMethods } from '../../dist/body/v5/move-executor.js';
+import { executeMove } from '../../dist/body/v5/move-executor.js';
 import { createMineflayerDriver } from '../../dist/body/mineflayer-driver.js';
 import {
   EntityIndex, Executor, Goals, GoalSet, JourneyOrchestrator, Locomotion, NavigationEngine, NavigationMovements,
@@ -298,8 +298,8 @@ test('routeSpec, safeClearance, TerrainView descriptors/fences/skyCache, corrido
     operation: (_c, fn) => fn({ bot: { entity: { position: p3(0.5, 64, 0.5), onGround: true }, inventory: { slots: [] }, game: { dimension: 'overworld' } }, guard() {}, signal: new AbortController().signal, isReflex: false }),
     runNavigation: async (_g, spec) => { captured.push(spec); return { reached: true, pos: p3(5.5, 64, 0.5), edits: { broken: 0, placed: 0, opened: 0 }, effects: 'confirmed' }; },
   };
-  await moveExecutorMethods.v5Move.call(fakeDriver, { to: p3(5), route: 'safe' });
-  await moveExecutorMethods.v5Move.call(fakeDriver, { to: p3(5), route: 'safe', maxBreak: 1, maxPlace: 1 });
+  await executeMove(fakeDriver, { to: p3(5), route: 'safe' });
+  await executeMove(fakeDriver, { to: p3(5), route: 'safe', maxBreak: 1, maxPlace: 1 });
   assert.deepEqual([captured[0].maxBreak, captured[0].maxPlace, captured[1].maxBreak, captured[1].maxPlace], [0, 0, 1, 1]);
   const c = course(({ y }) => (y < 64 ? 'stone' : 'air'));
   for (const n of ['sand', 'gravel', 'mud', 'deepslate', 'tuff']) assert.deepEqual([safeClearance(c.terrain.describe(n), { bank: true }), safeClearance(c.terrain.describe(n))], [true, false]);

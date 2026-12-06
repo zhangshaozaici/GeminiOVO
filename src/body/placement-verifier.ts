@@ -81,6 +81,37 @@ function placementCells(pos: any,expectedStates: any,expectedProps: any,footprin
   return cells;
 }
 
+export interface BodyBotLike {
+  world?: unknown;
+  game?: { dimension?: string | null; minY?: number; height?: number };
+  registry?: { blocksByStateId?: Record<number, { name?: string; states?: unknown[] }> };
+  health?: number;
+  food?: number;
+  foodSaturation?: number;
+  on?: (ev: string, fn: (...args: never[]) => void) => unknown;
+  off?: (ev: string, fn: (...args: never[]) => void) => unknown;
+  _client?: {
+    on?: (ev: string, fn: (...args: never[]) => void) => unknown;
+    off?: (ev: string, fn: (...args: never[]) => void) => unknown;
+  };
+}
+
+export function resolveBodyBot(body: unknown): BodyBotLike | null {
+  const b = body as { session?: { bot?: BodyBotLike }; driver?: { session?: { bot?: BodyBotLike } }; _bot?: BodyBotLike; bot?: BodyBotLike } | null | undefined;
+  return b?.session?.bot ?? b?.driver?.session?.bot ?? b?._bot ?? b?.bot ?? null;
+}
+
+export function resolveBodyDimension(body: unknown): string | null {
+  const b = body as { dimension?: () => string | null | undefined } | null | undefined;
+  if (typeof b?.dimension === 'function') {
+    try {
+      const d = b.dimension();
+      if (d !== undefined) return d ?? null;
+    } catch { /* fall back to session bot dimension when unconnected */ }
+  }
+  return resolveBodyBot(body)?.game?.dimension ?? null;
+}
+
 export function notSent<T>(err: T): T {
   if (err && typeof err === 'object') {
     const target = err as { details?: unknown };
@@ -282,7 +313,7 @@ export class PlacementVerifier {
   }
 
   #resolveBot() {
-    return this.body?.session?.bot ?? this.body?.driver?.session?.bot ?? this.body?._bot ?? this.body?.bot ?? null;
+    return resolveBodyBot(this.body);
   }
 
   #safeBodyDimension() {

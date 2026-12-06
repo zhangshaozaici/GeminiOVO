@@ -1,11 +1,11 @@
 import {
   KNOWN_SAFE_FOODS,
   LIMITS,
+  RISKY_FOODS,
   SURVIVAL_RULES_1201,
   tryNormalizeAvoidHeading,
 } from '../contracts/index.js';
 import { classifyDiagnosticRow, readDiagnosticRows } from '../runner/index.js';
-import { RISKY_FOODS } from '../body/survival/food-catalog.js';
 import { byteLen, clipStr, cloneJsonSafe, sumConfirmedNumbers } from './mission-objective-accounting.js';
 
 export const DEFAULT_FOOD_MIN_HEALTH = 12;

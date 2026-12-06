@@ -13,6 +13,15 @@ export const handSlot = (bot: any) => {
   return Number.isInteger(slot) && slot >= 36 && slot <= 44 ? slot : null;
 };
 
+export function readAuthoritativeItems<T extends { slot: number; name: string }>(
+  ledger: { item: (slot: number) => { name?: string } | null | undefined },
+  bot: { inventory: { slots: Array<T | null | undefined> } },
+  start = 9,
+  end = 46,
+): T[] {
+  return bot.inventory.slots.slice(start, end).filter((i): i is T => Boolean(i && ledger.item(i.slot)?.name === i.name));
+}
+
 export const safeDroppedItem = (bot: any, e: any) => {
   const ix = bot?.registry?.supportFeature?.('metadataIxOfItem');
   return ix != null && readEntityMetadata1201(e, ix) ? (e.getDroppedItem?.() ?? null) : null;

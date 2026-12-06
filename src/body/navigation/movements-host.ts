@@ -1,5 +1,26 @@
 import type { MiningCache } from './dig-admission.js';
 
+export interface NavEdgeOptions {
+  dig?: readonly unknown[];
+  place?: readonly unknown[];
+  use?: readonly unknown[];
+  boxes?: unknown;
+  lazyBoxes?: boolean;
+  primitive?: unknown;
+  outlet?: unknown;
+  parkour?: Record<string, unknown>;
+  stairJump?: unknown;
+  waterLanding?: unknown;
+  foothold?: unknown;
+  material?: unknown;
+  updates?: Map<string, unknown>;
+  stackSlot?: unknown;
+  tools?: unknown;
+  hand?: unknown;
+  digTools?: Map<string, unknown>;
+  cutWitness?: unknown;
+}
+
 export interface NavigationMovementsHost {
   terrain: any;
   spec: any;
@@ -45,7 +66,7 @@ export interface NavigationMovementsHost {
   denied(reason: any, pos: any, from?: any): void;
   allowed(action: any, pos: any, empty?: boolean, opts?: Record<string, any>): boolean;
   jumpWitness(t: any, from: any, to: any): any;
-  edge(from: any, to: any, kind: any, motion: any, ms: any, opts?: Record<string, any>): any;
+  edge(from: any, to: any, kind: any, motion: any, ms: any, opts?: NavEdgeOptions): any;
 
   groundCandidates(from: any): Generator<any>;
   dryDrop(t: any, from: any, to: any): boolean;

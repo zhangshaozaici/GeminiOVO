@@ -22,31 +22,29 @@ import {
 } from '../contracts/index.js';
 import { PlacementVerifier } from './placement-verifier.js';
 import { ActionTxnManager, deriveOperationContext } from './action-txn.js';
-import { cancelHeldUse, createSequenceCounter, sendArmSwing } from './protocol/input-763.js';
-import { createDig763Plugin, installDig763 } from './protocol/dig-763.js';
+import { cancelHeldUse, sendArmSwing, sendBlockPlace } from './protocol/input-763.js';
+import { createDig763Plugin } from './protocol/dig-763.js';
 import { createPickupController, dropApproachKey } from './inventory/pickup.js';
-import { journeyHints, TacticalContext } from './world/tactical-context.js';
+import { journeyHints } from './world/tactical-context.js';
 import { executeUse } from './v5/use-executor.js';
 import { executeWindow, inspectWindow } from './v5/window-executor.js';
 import { executeControl, executeDrop, executeLook, executeWait } from './v5/control-executor.js';
 import { scanAround } from './scan-around.js';
 import { BlockWritePolicy } from '../policy/block-write-policy.js';
 import { OwnerRegistry } from '../policy/owner-registry.js';
-import { Goals, Locomotion, NavigationEngine, TerrainView, TripMemory, WorldGeometry, createGuardedPhysicsPlugin, routeSpec, verifyNavigationStep } from './navigation/index.js';
-import { installDismountFix } from './navigation/dismount-physics.js';
-import { cell, distance, key } from './navigation/terrain.js';
-import { chooseMiningTool, scoreThreat } from './policies.js';
+import { Goals, Locomotion, NavigationEngine, TerrainView, TripMemory, WorldGeometry, createGuardedPhysicsPlugin, verifyNavigationStep } from './navigation/index.js';
+import { distance, key } from './navigation/terrain.js';
+import { scoreThreat } from './policies.js';
 import { ANCHOR_KINDS, AutonomyStack, StopLatch, AUTONOMY_TIERS as T, snapshotActiveReflex } from './autonomy-stack.js';
 import { MineflayerFallWater } from './reflex/mineflayer-fall-water.js';
-import { resolveAttackCooldownMs } from './combat/melee.js';
-import { createCombatEpisodeStore } from './combat/defense-adapter.js';
 import { runCombatEncounter } from './combat/encounter.js';
-import { assertLegalCombatTarget, isHostileEntity, isNonCombatEntity, isPlayerEntity } from '../policy/entity-policy.js';
+import { isHostileEntity, isPlayerEntity } from '../policy/entity-policy.js';
 import { DamageWindowTracker, WorldQuery, buildToolSnapshot } from './world-query/index.js';
-import { PlayerSlots, equipmentSlots, extractItemEnchants, handSlot, safeDroppedItem } from './inventory/player-slots.js';
+import { PlayerSlots, equipmentSlots, extractItemEnchants, handSlot, readAuthoritativeItems, safeDroppedItem } from './inventory/player-slots.js';
 import { OFFHAND_SLOT } from './inventory/capacity.js';
 import { makeItemRef } from './inventory/item-ref.js';
 import { ContainerMemory } from './inventory/container-memory.js';
+import { resolveBlockDropNames } from './world/work-quote.js';
 import {
   abortable,
   abortReason,
@@ -54,30 +52,27 @@ import {
   computeLoadedChunkRadius,
   damageKinds,
   dayPhaseFromTime,
-  dimensionName,
   dispatchInput,
   error,
   interrupted,
+  isDriverProtectedCell,
   lookAngles,
   normalize,
-  point,
   preserveOrAnnotateAbort,
-  resetAir,
-  samePoint,
   vec,
   viewCosine,
-  wholeNotSent,
+  waitForDriverCondition,
   xyz,
 } from './world/driver-helpers.js';
-import { botEventBridgeMethods } from './protocol/bot-event-bridge.js';
-import { driverReflexObserverMethods } from './reflex/driver-reflex-observer.js';
-import { vitalExitRunnerMethods } from './reflex/vital-exit-runner.js';
-import { windowTransportMethods } from './inventory/window-transport.js';
-import { moveExecutorMethods } from './v5/move-executor.js';
-import { equipExecutorMethods } from './v5/equip-executor.js';
-import { digAndPlaceDriverMethods } from './v5/dig-and-place-driver.js';
-import { craftExecutorMethods } from './v5/craft-executor.js';
-import type { DriverSession, DriverTelemetryData, MineflayerDriverHost } from './driver-types.js';
+import { BotEventBridge } from './protocol/bot-event-bridge.js';
+import { DriverReflexObserver } from './reflex/driver-reflex-observer.js';
+import { runSelectedVitalExit } from './reflex/vital-exit-runner.js';
+import { WindowTransport } from './inventory/window-transport.js';
+import { executeMove } from './v5/move-executor.js';
+import { EquipExecutor } from './v5/equip-executor.js';
+import { DigAndPlaceDriver } from './v5/dig-and-place-driver.js';
+import { CraftExecutor } from './v5/craft-executor.js';
+import type { DriverSession, DriverTelemetryData, MineflayerDriverHost, Vec3Like } from './driver-types.js';
 
 export type { DriverSession, DriverTelemetryData, MineflayerDriverHost };
 
@@ -153,26 +148,7 @@ export function createMineflayerDriver(profileConfig: any, options: Record<strin
   return new MineflayerDriver(profileConfig,options);
 }
 
-type BotEventBridgeMethods = typeof botEventBridgeMethods;
-type DriverReflexObserverMethods = typeof driverReflexObserverMethods;
-type VitalExitRunnerMethods = typeof vitalExitRunnerMethods;
-type WindowTransportMethods = typeof windowTransportMethods;
-type MoveExecutorMethods = typeof moveExecutorMethods;
-type EquipExecutorMethods = typeof equipExecutorMethods;
-type DigAndPlaceDriverMethods = typeof digAndPlaceDriverMethods;
-type CraftExecutorMethods = typeof craftExecutorMethods;
-
-interface MineflayerDriver
-  extends BotEventBridgeMethods,
-    DriverReflexObserverMethods,
-    VitalExitRunnerMethods,
-    WindowTransportMethods,
-    MoveExecutorMethods,
-    EquipExecutorMethods,
-    DigAndPlaceDriverMethods,
-    CraftExecutorMethods {}
-
-class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
+export class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
   declare profile: any;
   declare resolveEndpoint: any;
   declare createBotImpl: any;
@@ -217,6 +193,12 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
   declare rawView: any;
   declare placementView: any;
   declare view: any;
+  readonly windowTransport: WindowTransport;
+  readonly reflexObserver: DriverReflexObserver;
+  readonly equipExecutor: EquipExecutor;
+  readonly digAndPlace: DigAndPlaceDriver;
+  readonly craftExecutor: CraftExecutor;
+  readonly eventBridge: BotEventBridge;
 
   constructor(profile: any,{ resolveEndpoint, createBotImpl=mineflayer.createBot, digConfirmTimeoutMs, plugins, blockPolicy, loadPathfinder, tryAcquireFallWaterLease, getFallWaterTimingEnvelope }: Record<string, any> = {}) {
     super();
@@ -283,6 +265,12 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
     this._inGenericPlaceDepth=0;
     this._wrappedGenericPlaceBots=new WeakSet();
     this.telemetryData={ lastTickAt:null, tickDeltas:[], blockPackets:0, inventoryPackets:0, lastWorldTime:null, serverTpsSamples:[] };
+    this.windowTransport=new WindowTransport(this);
+    this.reflexObserver=new DriverReflexObserver(this);
+    this.equipExecutor=new EquipExecutor(this,this.windowTransport);
+    this.digAndPlace=new DigAndPlaceDriver(this,this.equipExecutor,this.reflexObserver);
+    this.craftExecutor=new CraftExecutor(this,this.windowTransport);
+    this.eventBridge=new BotEventBridge(this,this.windowTransport,this.reflexObserver);
   }
 
   _wrapBotGenericPlace(bot: any) {
@@ -397,32 +385,10 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
     this.telemetryData={ lastTickAt:null, tickDeltas:[], blockPackets:0, inventoryPackets:0, lastWorldTime:null, serverTpsSamples:[] };
     this.worldQuery.clear();
     this.setEpoch(epoch);
-    const s=this.session=this.resetSessionState({
+    const s=this.session=this.eventBridge.resetSessionState({
       controller:new AbortController(),bot:null,removers:[],warnings:new Map(),navigationMemory:new TripMemory(),
       damageKinds:damageKinds(this.data.loginPacket?.dimensionCodec),damageTracker:new DamageWindowTracker(),
     },'connect');
-    let shieldRaisedState=false;
-    Object.defineProperty(s,'shieldRaised',{
-      enumerable:true,
-      configurable:true,
-      get:()=>shieldRaisedState,
-      set:value=>{
-        const next=Boolean(value);
-        if (shieldRaisedState && !next) s.lastShieldBlockEndAt=Date.now();
-        if (shieldRaisedState!==next) s.lastThreatSample=null;
-        shieldRaisedState=next;
-      },
-    });
-    let openedContainerState: any=null;
-    Object.defineProperty(s,'lastOpenedContainer',{
-      enumerable:true,
-      configurable:true,
-      get:()=>openedContainerState,
-      set:value=>{
-        openedContainerState=value ?? null;
-        if (openedContainerState && this.session===s) this._recordOpenedContainerSnapshot(s,openedContainerState);
-      },
-    });
     s.ultrawarm=null;
     s.dimensionMeta=null;
     s.dimensionTypes=new Map();
@@ -471,7 +437,7 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
         this.emit('auth',{ epoch:this.epoch,state:'pending',auth:'microsoft' });
       }
       const bot=s.bot=this.createBotImpl(opts);
-      this.bind(s,bot);
+      this.eventBridge.bind(s,bot);
       if (!s.authPending) this.armSpawn(s);
       this.loadPathfinder?.(bot);
     } catch (err) {
@@ -573,7 +539,7 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
     }
     if (!this._sharedAutonomyBound) this.stopLatch.onLifecycle('epoch');
     this.worldQuery.clear();
-    this.resetSessionState(this.session,'epoch');
+    this.eventBridge.resetSessionState(this.session,'epoch');
     this.emit('epoch',epoch);
     this.ledger.reset();
     const s=this.session;
@@ -768,12 +734,12 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
   }
   express(kind: any,{ entityId=null,targetPos=null }={}) {
     const s=this.session, bot=s?.bot;
-    if (!this._canRunCosmeticGaze(s,bot,{ allowExpressLease:true })) return false;
+    if (!this.reflexObserver.canRunCosmeticGaze(s,bot,{ allowExpressLease:true })) return false;
     const ent=entityId!=null ? bot.entities?.[entityId] : null;
     const pt=ent?.position
       ? vec(ent.position).offset(0,ent.eyeHeight ?? (ent.height ?? 1)*0.85,0)
       : (targetPos ? vec(targetPos) : null);
-    const applyGaze=(yaw: any,pitch: any)=>this._startSmoothGaze(s,bot,{ targetId:ent?.position ? entityId : null,yaw,pitch,stepImmediately:true,allowExpressLease:true });
+    const applyGaze=(yaw: any,pitch: any)=>this.reflexObserver.startSmoothGaze(s,bot,{ targetId:ent?.position ? entityId : null,yaw,pitch,stepImmediately:true,allowExpressLease:true });
     if (kind==='wave') {
       if (pt) {
         const [yaw,pitch]=lookAngles(bot.entity,pt);
@@ -1041,18 +1007,18 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
       miningCost:(pos: any,medium: any)=>{
         const raw=this.rawBlock(pos);
         const policy=this.harvestToolPolicy(raw,bot);
-        return this.miningChoice(raw,op,{medium,...policy}).costMs;
+        return this.digAndPlace.miningChoice(raw,op,{medium,...policy}).costMs;
       },
       refreshScaffolds:readOnly?null:async (ctx: any)=>{
         if (!this.ledger.inventoryStateStale || !bot._syncWindow) return false;
-        await this.syncPlayerInventory(ctx,()=>!this.ledger.inventoryStateStale,this.inventoryWaitMs(ctx,800));
+        await this.windowTransport.syncPlayerInventory(ctx,()=>!this.ledger.inventoryStateStale,this.windowTransport.inventoryWaitMs(ctx,800));
         ctx.guard();
         return true;
       },
       aim:readOnly?denyWrite:(p: any)=>op.wait(bot.lookAt(p,true)),
       cut:readOnly?denyWrite:(block: any,pos: any,authorize: any,ctx: any)=>{
         const policy=this.harvestToolPolicy(block,bot);
-        return this.cutBlock(block,pos,deriveOperationContext(op,ctx),authorize,this.verifier,policy);
+        return this.digAndPlace.cutBlock(block,pos,deriveOperationContext(op,ctx),authorize,this.verifier,policy);
       },
       useDoor:readOnly?denyWrite:(pos: any,hit: any,ctx: any)=>{
         const sent=dispatchInput(deriveOperationContext(op,ctx),()=>this.useInput(bot,pos,hit));
@@ -1063,7 +1029,7 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
   }
   async runNavigation(goal: any,spec: any,op: any) {
     const host=this._navigationHost(op,{readOnly:false});
-    const result=await (goal.escape && goal.vitalPlan ? this.runSelectedVitalExit(host,goal,spec,op)
+    const result=await (goal.escape && goal.vitalPlan ? runSelectedVitalExit(this,host,goal,spec,op)
       : new NavigationEngine(host).run(goal,spec,op));
     op.recordNavigationTiming?.(result.timing);
     return result;
@@ -1384,23 +1350,90 @@ class MineflayerDriver extends EventEmitter implements MineflayerDriverHost {
     });
   }
 
-  v5Use(args: any,ctx: any) { return executeUse(this,args,ctx); }
-  v5Window(args: any,ctx: any) { return executeWindow(this,args,ctx); }
-  v5InspectWindow() { return inspectWindow(this); }
-  v5Look(args: any,ctx: any) { return executeLook(this,args,ctx); }
-  v5Control(args: any,ctx: any) { return executeControl(this,args,ctx); }
-  v5Wait(args: any,ctx: any) { return executeWait(this,args,ctx); }
-  v5Drop(args: any,ctx: any) { return executeDrop(this,args,ctx); }
-}
+  // Shared driver core helpers
+  authoritativeItems(bot: Parameters<typeof readAuthoritativeItems>[1], start = 9, end = 46) {
+    return readAuthoritativeItems(this.ledger, bot, start, end);
+  }
+  dropNames(name: string, item: unknown): Set<string> { return resolveBlockDropNames(this.data?.blockLoot, name, item); }
+  waitForCondition(op: Parameters<typeof waitForDriverCondition>[0], checkFn: () => boolean, timeoutMs: number, events: Parameters<typeof waitForDriverCondition>[3]) {
+    return waitForDriverCondition(op, checkFn, timeoutMs, events);
+  }
+  isProtectedCell(pos: Vec3Like, dimension: string | null | undefined) { return isDriverProtectedCell(this, pos, dimension); }
+  useInput(bot: Parameters<typeof sendBlockPlace>[0], pos: Vec3Like, { normal, delta }: Record<string, unknown>) {
+    return sendBlockPlace(bot, { pos, normal, cursor: delta });
+  }
 
-Object.assign(
-  MineflayerDriver.prototype,
-  botEventBridgeMethods,
-  driverReflexObserverMethods,
-  vitalExitRunnerMethods,
-  windowTransportMethods,
-  moveExecutorMethods,
-  equipExecutorMethods,
-  digAndPlaceDriverMethods,
-  craftExecutorMethods,
-);
+  // Thin forwarding facade to composed sub-controllers (external API surface)
+  v5Use(args: Parameters<typeof executeUse>[1], ctx: Parameters<typeof executeUse>[2]) { return executeUse(this, args, ctx); }
+  v5Window(args: Parameters<typeof executeWindow>[1], ctx: Parameters<typeof executeWindow>[2]) { return executeWindow(this, args, ctx); }
+  v5InspectWindow() { return inspectWindow(this); }
+  v5Look(args: Parameters<typeof executeLook>[1], ctx: Parameters<typeof executeLook>[2]) { return executeLook(this, args, ctx); }
+  v5Control(args: Parameters<typeof executeControl>[1], ctx: Parameters<typeof executeControl>[2]) { return executeControl(this, args, ctx); }
+  v5Wait(args: Parameters<typeof executeWait>[1], ctx: Parameters<typeof executeWait>[2]) { return executeWait(this, args, ctx); }
+  v5Drop(args: Parameters<typeof executeDrop>[1], ctx: Parameters<typeof executeDrop>[2]) { return executeDrop(this, args, ctx); }
+  v5Move(args: Record<string, unknown> = {}, ctx: Record<string, unknown> = {}) { return executeMove(this, args, ctx); }
+
+  // Reflex observer facade
+  markRelated(...args: Parameters<DriverReflexObserver['markRelated']>) { return this.reflexObserver.markRelated(...args); }
+  ownOxygenLevel() { return this.reflexObserver.ownOxygenLevel(); }
+  ownAirSupply(...args: Parameters<DriverReflexObserver['ownAirSupply']>) { return this.reflexObserver.ownAirSupply(...args); }
+  _recordDamageSample(...args: Parameters<DriverReflexObserver['recordDamageSample']>) { return this.reflexObserver.recordDamageSample(...args); }
+  computeThreatSample(...args: Parameters<DriverReflexObserver['computeThreatSample']>) { return this.reflexObserver.computeThreatSample(...args); }
+  recordForegroundAnchor(...args: Parameters<DriverReflexObserver['recordForegroundAnchor']>) { return this.reflexObserver.recordForegroundAnchor(...args); }
+  foregroundAnchors(...args: Parameters<DriverReflexObserver['foregroundAnchors']>) { return this.reflexObserver.foregroundAnchors(...args); }
+  recentAttackers(...args: Parameters<DriverReflexObserver['recentAttackers']>) { return this.reflexObserver.recentAttackers(...args); }
+  currentHazard() { return this.reflexObserver.currentHazard(); }
+  hasActiveHazard(...args: Parameters<DriverReflexObserver['hasActiveHazard']>) { return this.reflexObserver.hasActiveHazard(...args); }
+  activeLeash(...args: Parameters<DriverReflexObserver['activeLeash']>) { return this.reflexObserver.activeLeash(...args); }
+  _sampleReflexMotion(...args: Parameters<DriverReflexObserver['sampleReflexMotion']>) { return this.reflexObserver.sampleReflexMotion(...args); }
+  vitalExits(...args: Parameters<DriverReflexObserver['vitalExits']>) { return this.reflexObserver.vitalExits(...args); }
+  stampReflex(...args: Parameters<DriverReflexObserver['stampReflex']>) { return this.reflexObserver.stampReflex(...args); }
+  reflexContext(...args: Parameters<DriverReflexObserver['reflexContext']>) { return this.reflexObserver.reflexContext(...args); }
+  _planDefense(...args: Parameters<DriverReflexObserver['planDefense']>) { return this.reflexObserver.planDefense(...args); }
+  resampleReflex(...args: Parameters<DriverReflexObserver['resampleReflex']>) { return this.reflexObserver.resampleReflex(...args); }
+  _cancelSmoothGaze(...args: Parameters<DriverReflexObserver['cancelSmoothGaze']>) { return this.reflexObserver.cancelSmoothGaze(...args); }
+  _tickSmoothGaze(...args: Parameters<DriverReflexObserver['tickSmoothGaze']>) { return this.reflexObserver.tickSmoothGaze(...args); }
+  tacticalFrame() { return this.reflexObserver.tacticalFrame(); }
+  observeReflex(...args: Parameters<DriverReflexObserver['observeReflex']>) { return this.reflexObserver.observeReflex(...args); }
+
+  // Window transport facade
+  _recordOpenedContainerSnapshot(...args: Parameters<WindowTransport['recordOpenedContainerSnapshot']>) { return this.windowTransport.recordOpenedContainerSnapshot(...args); }
+  captureSlotPacket(...args: Parameters<WindowTransport['captureSlotPacket']>) { return this.windowTransport.captureSlotPacket(...args); }
+  inventoryWindow(...args: Parameters<WindowTransport['inventoryWindow']>) { return this.windowTransport.inventoryWindow(...args); }
+  withPinnedWindowClick(...args: Parameters<WindowTransport['withPinnedWindowClick']>) { return this.windowTransport.withPinnedWindowClick(...args); }
+  withDynamicWindowClick(...args: Parameters<WindowTransport['withDynamicWindowClick']>) { return this.windowTransport.withDynamicWindowClick(...args); }
+  inventoryWaitMs(...args: Parameters<WindowTransport['inventoryWaitMs']>) { return this.windowTransport.inventoryWaitMs(...args); }
+  inventoryEvidence(...args: Parameters<WindowTransport['inventoryEvidence']>) { return this.windowTransport.inventoryEvidence(...args); }
+  inventoryReady(...args: Parameters<WindowTransport['inventoryReady']>) { return this.windowTransport.inventoryReady(...args); }
+  inventoryClick(...args: Parameters<WindowTransport['inventoryClick']>) { return this.windowTransport.inventoryClick(...args); }
+  _dispatchRawWindowClick(...args: Parameters<WindowTransport['dispatchRawWindowClick']>) { return this.windowTransport.dispatchRawWindowClick(...args); }
+  moveInventoryStack(...args: Parameters<WindowTransport['moveInventoryStack']>) { return this.windowTransport.moveInventoryStack(...args); }
+  syncWindowOnce(...args: Parameters<WindowTransport['syncWindowOnce']>) { return this.windowTransport.syncWindowOnce(...args); }
+  syncEvidence(...args: Parameters<WindowTransport['syncEvidence']>) { return this.windowTransport.syncEvidence(...args); }
+  syncPlayerInventory(...args: Parameters<WindowTransport['syncPlayerInventory']>) { return this.windowTransport.syncPlayerInventory(...args); }
+  closeAbandonedPacketWindow(...args: Parameters<WindowTransport['closeAbandonedPacketWindow']>) { return this.windowTransport.closeAbandonedPacketWindow(...args); }
+  closeWindowSafely(...args: Parameters<WindowTransport['closeWindowSafely']>) { return this.windowTransport.closeWindowSafely(...args); }
+
+  // Equip facade
+  _unequipHand(...args: Parameters<EquipExecutor['unequipHand']>) { return this.equipExecutor.unequipHand(...args); }
+  equip(...args: Parameters<EquipExecutor['equip']>) { return this.equipExecutor.equip(...args); }
+  equipItem(...args: Parameters<EquipExecutor['equipItem']>) { return this.equipExecutor.equipItem(...args); }
+  executePrepSteps(...args: Parameters<EquipExecutor['executePrepSteps']>) { return this.equipExecutor.executePrepSteps(...args); }
+
+  // Dig & place facade
+  workHit(...args: Parameters<DigAndPlaceDriver['workHit']>) { return this.digAndPlace.workHit(...args); }
+  sendLookPacket(...args: Parameters<DigAndPlaceDriver['sendLookPacket']>) { return this.digAndPlace.sendLookPacket(...args); }
+  aimOnWire(...args: Parameters<DigAndPlaceDriver['aimOnWire']>) { return this.digAndPlace.aimOnWire(...args); }
+  placeHit(...args: Parameters<DigAndPlaceDriver['placeHit']>) { return this.digAndPlace.placeHit(...args); }
+  prepareJumpPlacement(...args: Parameters<DigAndPlaceDriver['prepareJumpPlacement']>) { return this.digAndPlace.prepareJumpPlacement(...args); }
+  preparePlacement(...args: Parameters<DigAndPlaceDriver['preparePlacement']>) { return this.digAndPlace.preparePlacement(...args); }
+  placementInput(...args: Parameters<DigAndPlaceDriver['placementInput']>) { return this.digAndPlace.placementInput(...args); }
+  sendPlacement(...args: Parameters<DigAndPlaceDriver['sendPlacement']>) { return this.digAndPlace.sendPlacement(...args); }
+  pickup(...args: Parameters<DigAndPlaceDriver['pickup']>) { return this.digAndPlace.pickup(...args); }
+  cutBlock(...args: Parameters<DigAndPlaceDriver['cutBlock']>) { return this.digAndPlace.cutBlock(...args); }
+  digAt(...args: Parameters<DigAndPlaceDriver['digAt']>) { return this.digAndPlace.digAt(...args); }
+
+  // Craft facade
+  craft(...args: Parameters<CraftExecutor['craft']>) { return this.craftExecutor.craft(...args); }
+  findRecipes(...args: Parameters<CraftExecutor['findRecipes']>) { return this.craftExecutor.findRecipes(...args); }
+}
