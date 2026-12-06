@@ -205,6 +205,7 @@ export interface TripPlannerOptions {
 export interface PlanCallOptions {
   prefix?: boolean;
   allowEditPrefix?: boolean;
+  skipRegionObserve?: boolean;
   invalid?: () => boolean;
   stopped?: () => boolean;
   triedExit?: (from: StancePos | null | undefined, to: StancePos) => boolean;
@@ -322,7 +323,7 @@ export class TripPlanner {
     start: PlannerEdgeLike,
     moves: PlannerMovesLike,
     goal: PlannerGoalLike,
-    { prefix = false, allowEditPrefix = true, invalid = () => false, stopped = () => false, triedExit = () => false }: PlanCallOptions = {}
+    { prefix = false, allowEditPrefix = true, skipRegionObserve = false, invalid = () => false, stopped = () => false, triedExit = () => false }: PlanCallOptions = {}
   ): Promise<PlannerResult> {
     const { timing, spec, clock, now } = this;
     const terrainEdit = spec.maxBreak > 0 || spec.maxPlace > 0;
@@ -351,8 +352,21 @@ export class TripPlanner {
         ? this.regions.routeHint(anchored, guideTarget, clock, clock() + portalBudgetMs)
         : this.regions.hint(anchored, guideTarget, clock, clock() + portalBudgetMs))
       : null;
-    const portalToGoal = portal?.to && gRef ? distance(portal.to, gRef) : 0;
-    const portalSpan = portal?.from && portal?.to ? distance(portal.from, portal.to) : 0;
+    const portalWaypoints: readonly RegionWaypoint[] = portal && 'waypoints' in portal && Array.isArray(portal.waypoints) && portal.waypoints.length
+      ? portal.waypoints
+      : portal?.from && portal?.to
+        ? [{ from: portal.from, to: portal.to, kind: portal.kind }]
+        : [];
+    const waypointSuffixDist: number[] = new Array(portalWaypoints.length).fill(0);
+    if (portalWaypoints.length && gRef) {
+      let acc = distance(portalWaypoints[portalWaypoints.length - 1].to, gRef);
+      for (let i = portalWaypoints.length - 1; i >= 0; i--) {
+        const wp = portalWaypoints[i];
+        const span = distance(wp.from, wp.to);
+        waypointSuffixDist[i] = span + acc;
+        if (i > 0) acc += span + distance(portalWaypoints[i - 1].to, wp.from);
+      }
+    }
     const pace = moves.sprintAvailable ? 1000 / 5.612 + 10 : 1000 / 4.317 + 35;
     const rock = spec.mode === 'wilderness' && (goal.selection === 'first' || goal.selection === 'work_local')
       ? estimateBuriedRockPace(moves, anchored, goal, gRef)
@@ -360,10 +374,19 @@ export class TripPlanner {
     const h = (p: PlannerEdgeLike): number => {
       const dy = gRef ? gRef.y - p.y : 0;
       let lb = Math.max(goal.lowerBound(p), goal.kind === 'surface' ? dy : 0);
-      if (portal?.from && portal?.to && gRef) {
+      if (portalWaypoints.length && gRef) {
         const dGoal = distance(p, gRef);
-        if (dGoal > portalToGoal + 1.5) {
-          const viaPortal = distance(p, portal.from) + portalSpan + portalToGoal;
+        // Pick the earliest waypoint along the chain whose remaining distance to goal is strictly less than dGoal.
+        let activeIdx = -1;
+        for (let i = 0; i < portalWaypoints.length; i++) {
+          if (waypointSuffixDist[i] + 1.5 < dGoal) {
+            activeIdx = i;
+            break;
+          }
+        }
+        if (activeIdx >= 0) {
+          const wp = portalWaypoints[activeIdx];
+          const viaPortal = distance(p, wp.from) + waypointSuffixDist[activeIdx];
           lb = Math.max(lb, Math.min(viaPortal, lb + Math.min(4, Math.max(0, viaPortal - dGoal) * 0.25)));
         }
       }
@@ -715,7 +738,7 @@ export class TripPlanner {
               const node = next.offered;
               if (node && search.best.get(node.key) === node) {
                 consider(node);
-                if (this.regions && !node.data.changes?.size && node.data.from && !node.data.occupied) {
+                if (this.regions && !skipRegionObserve && !node.data.changes?.size && node.data.from && !node.data.occupied) {
                   this.regions.observe(node.data.from, node.data);
                 }
                 if (passState.seekContinuation) {

@@ -15,6 +15,7 @@ import { isEyeSubmerged } from '../world/work-quote.js';
 import { miningDurability, miningWear, withMiningAdmission, type PolicyItemLike } from '../policies.js';
 import { parseToolInfo } from '../world-query/tool-snapshot.js';
 import { scaffoldSupply, checkBridge, bridgeAfterReceipt, edgeBrake, settledBridgeGround, type BridgeMacro } from './bridging.js';
+import { collectBridgeClearanceCells } from './edit-macros.js';
 import type {
   BlockPolicyLike,
   GeometryHitOpts,
@@ -131,6 +132,7 @@ export interface ExecutorBodyLike {
   ): { point: ExecutorVec3; support: ExecutorVec3; normal: ExecutorVec3; delta: ExecutorVec3 } | null;
   equip?(item: ExecutorItemLike, ctx: Record<string, unknown>): Promise<unknown>;
   equipItem?: (args: { item: string; destination: string }, ctx: ExecutorContextLike) => unknown;
+  coupledDigCells?: (block: unknown, pos: ExecutorVec3) => readonly ExecutorVec3[];
 }
 
 export type ExecutorVerifierLike = PlacementVerifier;
@@ -170,6 +172,7 @@ export interface ExecutorHostLike {
   sendDig?: (live: unknown, hit: unknown) => unknown;
   terrainForPrepared?: (packet: Record<string, unknown>) => ExecutorTerrainLike | null;
   advanceVoxel?: (edge: ExecutorEdgeLike) => void;
+  coupledDigCells?: (block: unknown, pos: ExecutorVec3) => readonly ExecutorVec3[];
 }
 
 export interface ServerBlockPacketLike {
@@ -179,7 +182,20 @@ export interface ServerBlockPacketLike {
   stateId?: number | null;
   properties?: Record<string, unknown> | null;
   dimension?: string | null;
+  epoch?: number | null;
 }
+
+interface SettledEditEntry {
+  epoch: number | undefined;
+  dimension: string | undefined;
+  predicate: (packet: ServerBlockPacketLike) => boolean;
+  expiresAt: number;
+  stateId?: number;
+  settledName?: string;
+}
+
+const SETTLED_EDIT_TTL_MS = 1500;
+const NEIGHBOR_REACTION_TTL_MS = 800;
 
 export interface ChangeRecord {
   seq: number;
@@ -350,7 +366,9 @@ export class Executor {
   onParkourTick: (() => void) | null = null;
   bridgeInDoubt = false;
   bridgeBrake = false;
+  bridgeCarry = false;
   expectedWrites: Map<string, (packet: ServerBlockPacketLike) => boolean> | null = null;
+  settledEdits: Map<string, SettledEditEntry> = new Map();
   activeCorridor: ExecutorCorridorHandle | null = null;
   lastEntitySample: number | undefined;
   confirmedBridgeCells?: ExecutorVec3[];
@@ -529,13 +547,97 @@ export class Executor {
       detail: { corrections: this.corrections, pos: this.pose() },
     });
   }
+  _pruneSettledEdits(now = this.now()): void {
+    if (this.settledEdits.size <= 32) return;
+    for (const [k, entry] of this.settledEdits) {
+      if (now > entry.expiresAt || entry.epoch !== this.ctx.epoch) this.settledEdits.delete(k);
+    }
+    while (this.settledEdits.size > 64) {
+      const oldest = this.settledEdits.keys().next().value;
+      if (oldest === undefined) break;
+      this.settledEdits.delete(oldest);
+    }
+  }
+  releaseBridgeCarry(): void {
+    if (!this.bridgeCarry) return;
+    this.bridgeCarry = false;
+    this.bridgeBrake = false;
+    this.clear();
+  }
+  _recordSettledEdit(
+    k: string,
+    predicate: (packet: ServerBlockPacketLike) => boolean,
+    {
+      ttlMs = SETTLED_EDIT_TTL_MS,
+      dimension = this.ctx.dimension,
+      stateId,
+      settledName,
+    }: { ttlMs?: number; dimension?: string; stateId?: number; settledName?: string } = {},
+  ): void {
+    const now = this.now();
+    this._pruneSettledEdits(now);
+    this.settledEdits.set(k, {
+      epoch: this.ctx.epoch,
+      dimension,
+      predicate,
+      expiresAt: now + ttlMs,
+      ...(typeof stateId === 'number' ? { stateId } : {}),
+      ...(settledName ? { settledName } : {}),
+    });
+  }
+  _isSettledChange(pos: ExecutorVec3, stateId: number | undefined): boolean {
+    if (stateId === undefined || !this.settledEdits.size) return false;
+    const entry = this.settledEdits.get(key(cell(pos)));
+    if (!entry) return false;
+    if (this.now() > entry.expiresAt || entry.epoch !== this.ctx.epoch) {
+      this.settledEdits.delete(key(cell(pos)));
+      return false;
+    }
+    return entry.stateId !== undefined && entry.stateId === stateId;
+  }
   serverBlock(packet: ServerBlockPacketLike): boolean {
     const k = packet.pos && key(packet.pos);
+    const now = this.now();
     // A door stays armed until both halves arrive. Repeat packets for a
     // matching half are still part of that write; rollbacks are changes.
-    if (k && this.expectedWrites?.get(k)?.(packet)) {
-      if (this.pendingWrite?.action !== 'use') this.expectedWrites.delete(k);
-      return true;
+    if (k && this.expectedWrites?.has(k)) {
+      const pred = this.expectedWrites.get(k)!;
+      if (pred(packet)) {
+        const name = blockName(packet);
+        this._recordSettledEdit(k, pred, {
+          ttlMs: SETTLED_EDIT_TTL_MS,
+          dimension: this.pendingWrite?.dimension ?? this.ctx.dimension,
+          ...(typeof packet.stateId === 'number' ? { stateId: packet.stateId } : {}),
+          ...(name ? { settledName: name } : {}),
+        });
+        if (this.pendingWrite?.action !== 'use') this.expectedWrites.delete(k);
+        return true;
+      }
+      this.settledEdits.delete(k);
+      this.invalidate(packet.pos, false, false, packet.stateId ?? undefined);
+      return false;
+    }
+    if (k && this.settledEdits.size) {
+      const settled = this.settledEdits.get(k);
+      if (settled) {
+        const epochOk = settled.epoch === this.ctx.epoch && (packet.epoch == null || packet.epoch === this.ctx.epoch);
+        const dimOk = packet.dimension == null || settled.dimension == null || packet.dimension === settled.dimension;
+        const pktName = blockName(packet);
+        // Once settled on a concrete post-edit state, only exact duplicates of that state are absorbed.
+        // Transitions such as air -> lava/water or rollback to stone never match and immediately invalidate.
+        const exactSameState = settled.stateId !== undefined && typeof packet.stateId === 'number'
+          ? packet.stateId === settled.stateId
+          : settled.settledName !== undefined
+            ? pktName === settled.settledName
+            : true;
+        if (now <= settled.expiresAt && epochOk && dimOk && exactSameState && settled.predicate(packet)) {
+          if (settled.stateId === undefined && typeof packet.stateId === 'number') settled.stateId = packet.stateId;
+          if (settled.settledName === undefined && pktName) settled.settledName = pktName;
+          return true;
+        }
+        // Any mismatch (rollback, ghost block revert, fluid inrush) or expiry invalidates immediately.
+        this.settledEdits.delete(k);
+      }
     }
     this.invalidate(packet.pos, false, false, packet.stateId ?? undefined);
     return false;
@@ -586,7 +688,7 @@ export class Executor {
     }
     return true;
   }
-  snapshotChanged(plan: SnapshotPlanLike, fromIndex = 0): boolean {
+  snapshotChanged(plan: SnapshotPlanLike, fromIndex = 0, ignoreCells?: ReadonlySet<string>): boolean {
     const { seq, view, path } = plan;
     if (seq === this.changeSeq) return false;
     if (this.changedCells[0]?.seq > seq + 1) {
@@ -671,6 +773,7 @@ export class Executor {
       const changed = this.changedCells.some((c) => {
         if (c.seq <= seq) return false;
         if (!c.pos) return true;
+        if (!c.column && ignoreCells?.size && ignoreCells.has(key(cell(c.pos)))) return false;
         if (c.column && c.load) {
           if (pathLoaded) return false;
           if (view?.hasReadColumn && !view.hasReadColumn(c.pos)) return false;
@@ -678,13 +781,14 @@ export class Executor {
         }
         if (!boxes!.some((b) => inCorridor(c, b))) return false;
         if (!c.column && c.stateId !== undefined) {
+          const isEditCell = Boolean(editCells?.size && editCells.has(key(cell(c.pos))));
+          if (!isEditCell && this._isSettledChange(c.pos, c.stateId)) return false;
           if (typeof view?.readStateId === 'function') {
             const prevSid = view.readStateId(c.pos);
             if (prevSid == null) return true;
             if (prevSid === c.stateId) return false;
             const prev = this._resolveStateDesc(prevSid);
             if (prev) {
-              const isEditCell = Boolean(editCells?.size && editCells.has(key(cell(c.pos))));
               if (!isEditCell) {
                 const next = this._resolveStateDesc(c.stateId);
                 if (next && blocksNavEquivalent(prev, next)) return false;
@@ -695,7 +799,6 @@ export class Executor {
           const prev = view?.at?.(c.pos);
           if (prev) {
             if (prev.stateId === c.stateId) return false;
-            const isEditCell = Boolean(editCells?.size && editCells.has(key(cell(c.pos))));
             if (!isEditCell) {
               const next = this._resolveStateDesc(c.stateId);
               if (next && blocksNavEquivalent(prev, next)) return false;
@@ -718,6 +821,7 @@ export class Executor {
     return this.changedCells.some((c) => {
       if (c.seq <= seq) return false;
       if (!c.pos) return true;
+      if (!c.column && ignoreCells?.size && ignoreCells.has(key(cell(c.pos)))) return false;
       if (c.column) {
         if (c.load && view?.unloadedColumns) {
           const ck = `${Math.floor(c.pos.x / 16)},${Math.floor(c.pos.z / 16)}`;
@@ -817,8 +921,22 @@ export class Executor {
     expected: Iterable<[string, (packet: ServerBlockPacketLike) => boolean]>,
     dimension?: string
   ) {
+    const resolvedDim = dimension ?? this.ctx.dimension;
     this.pendingWrite = { action, pos: xyz(pos), epoch: this.ctx.epoch, ...(dimension !== undefined && { dimension }) };
     this.expectedWrites = new Map(expected);
+    if (action === 'place') {
+      const belowPos = offset(cell(pos), 0, -1, 0);
+      const below = this.t.at(belowPos);
+      if (below.loaded && (below.name === 'grass_block' || below.name === 'mycelium')) {
+        const belowKey = key(belowPos);
+        if (!this.expectedWrites.has(belowKey)) {
+          this._recordSettledEdit(belowKey, (pkt) => blockName(pkt) === 'dirt', {
+            ttlMs: NEIGHBOR_REACTION_TTL_MS,
+            dimension: resolvedDim,
+          });
+        }
+      }
+    }
   }
   clearWrite() { this.pendingWrite = null; this.expectedWrites = null; }
   receiptScope(p: ServerBlockPacketLike) {
@@ -1028,8 +1146,19 @@ export class Executor {
     if (check(false, true) === 'already_cleared') return;
     const b = host.rawBlock(pos);
     if (!b) stop('changed');
-    const mark = () => this.markWrite('dig', pos, [[key(pos), (p) => BROKEN_REPLACEMENT_BLOCKS.has(blockName(p)) &&
-      (p.stateId == null || p.stateId !== b.stateId)]]);
+    const mark = () => {
+      const expectedPairs: Array<[string, (p: ServerBlockPacketLike) => boolean]> = [
+        [key(pos), (p) => BROKEN_REPLACEMENT_BLOCKS.has(blockName(p)) && (p.stateId == null || p.stateId !== b.stateId)],
+      ];
+      const coupled = this.host.coupledDigCells?.(b, pos) ?? this.host.body.coupledDigCells?.(b, pos) ?? [];
+      for (const cp of coupled) {
+        const ck = key(cp);
+        if (ck !== key(pos)) {
+          expectedPairs.push([ck, (p) => BROKEN_REPLACEMENT_BLOCKS.has(blockName(p))]);
+        }
+      }
+      this.markWrite('dig', pos, expectedPairs);
+    };
     try {
       if (host.cut) {
         const wasLocked = Boolean(this.host.verifier?.isWriteLocked?.(key(pos)));
@@ -1226,7 +1355,12 @@ export class Executor {
       };
     };
   }
-  async bridgeStep(edge: ExecutorEdgeLike, from: LocoStance, checkPlan: () => void) {
+  async bridgeStep(
+    edge: ExecutorEdgeLike,
+    from: LocoStance,
+    checkPlan: () => void,
+    { keepBridgeBrake = false }: { keepBridgeBrake?: boolean } = {},
+  ) {
     const { host, ctx, bot } = this, { body } = host, m = edge.bridge!, pos = m.cells[0], cap = m.stage === 'cap';
     const budget = () => this.spec.maxPlace - this.edits.placed;
     const native = typeof body.placeHit === 'function' && typeof bot._genericPlace === 'function';
@@ -1252,11 +1386,27 @@ export class Executor {
     if (cap && (!this.confirmedBase || key(this.confirmedBase.cells[0]) !== key(m.support))) stop('changed');
     const initial = validate(), p = this.pose()!;
     if (key(cell(p)) !== key(from) || bot.entity.onGround !== true) stop('no_pose');
+    const alreadyBraked = this.bridgeBrake;
+    this.bridgeCarry = false;
     this.bridgeBrake = true; this.clear();
+    if (!cap && this.spec.maxBreak > this.edits.broken) {
+      const clearCells = collectBridgeClearanceCells(this.t, from, edge);
+      const checkStandingSupport = () => {
+        checkPlan();
+        if (this.t.surfaceAt(from) !== from.y || bot.entity.onGround === false) stop('changed');
+      };
+      for (const clearPos of clearCells) {
+        if (this.edits.broken >= this.spec.maxBreak) break;
+        const b = this.t.at(clearPos);
+        if (b.loaded && !b.fenced && !b.isAir && !b.isWater && !b.isHazard) {
+          await this.dig(clearPos, { name: b.name }, checkStandingSupport);
+        }
+      }
+    }
     // A stationary spawn frame can have zero Y velocity before the first
     // gravity collision. Wait on the old bank, with no horizontal input.
     const v = bot.entity.velocity;
-    if (v?.y === 0 && v.x === 0 && v.z === 0 && Math.hypot(p.x - from.x - 0.5, p.z - from.z - 0.5) <= STOP_XZ) {
+    if (!alreadyBraked && v?.y === 0 && v.x === 0 && v.z === 0 && Math.hypot(p.x - from.x - 0.5, p.z - from.z - 0.5) <= STOP_XZ) {
       await this.tick();
       if (!bot.entity.onGround) await this.tick();
       const stCheck = this.stance();
@@ -1341,7 +1491,13 @@ export class Executor {
       for (let n = 0; n < 4 && Math.hypot(bot.entity.velocity?.x ?? 0, bot.entity.velocity?.z ?? 0) > 0.025; n++) await this.tick();
       const stAfter = this.stance();
       if (!stAfter || key(stAfter) !== key(edge)) stop('changed');
-      this.bridgeBrake = false; this.clear();
+      if (keepBridgeBrake && m.primitive === 'BridgeAcross') {
+        this.bridgeCarry = true;
+      } else {
+        this.bridgeCarry = false;
+        this.bridgeBrake = false;
+      }
+      this.clear();
     }
   }
   async travel(edge: ExecutorEdgeLike, from: LocoStance): Promise<boolean> {
@@ -1398,16 +1554,21 @@ export class Executor {
     from: LocoStance,
     material: string | undefined,
     checkPlan = () => {},
-    opts: { clearBefore?: boolean; clearAfter?: boolean } = {}
+    opts: { clearBefore?: boolean; clearAfter?: boolean; keepBridgeBrake?: boolean } = {}
   ) {
     if (this.pendingWrite) stop('unconfirmed_edit');
+    if (!edge.bridge && (this.bridgeBrake || this.bridgeCarry)) {
+      this.bridgeCarry = false;
+      this.bridgeBrake = false;
+      this.clear();
+    }
     const hasEdit = Boolean(edge.bridge || edge.toUse?.length || edge.toBreak?.length || edge.toPlace?.length);
     const clearBefore = opts.clearBefore !== false || hasEdit || Boolean(edge.parkour) || edge.medium !== from.medium;
     const clearAfter = opts.clearAfter !== false || hasEdit || Boolean(edge.parkour);
     if (clearBefore) this.clear();
     this.guard();
     checkPlan();
-    if (edge.bridge) return this.bridgeStep(edge, from, checkPlan);
+    if (edge.bridge) return this.bridgeStep(edge, from, checkPlan, { keepBridgeBrake: opts.keepBridgeBrake });
     if (edge.parkour) {
       if (!this.spec.allowParkour || (edge.parkour.kind === 'vault' && !this.spec.allowSprintJump) ||
           this.host.advanceVoxel || !this.bot.physics?.simulatePlayer) stop('changed');

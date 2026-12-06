@@ -1142,12 +1142,14 @@ export class Locomotion {
       takeContinuation,
       hasPendingContinuation,
       shouldClearAfter,
+      onApproachingEnd,
       arrived,
     }: {
       direct?: boolean;
       takeContinuation?: (tail: LocoStance, accept: (next: LocoStance) => boolean) => readonly LocoStance[] | null | undefined;
       hasPendingContinuation?: () => boolean;
       shouldClearAfter?: () => boolean;
+      onApproachingEnd?: () => void;
       arrived?: (stance: LocoStance) => boolean;
     } = {}
   ): Promise<{ reached?: boolean; reason?: string; index?: number }> {
@@ -1161,6 +1163,7 @@ export class Locomotion {
     let jamStart: LocoVec3 | null = null;
     let entityYieldTicks = 0;
     let reachedOk = false;
+    let approachedEnd = false;
     let end = ex.now() + Math.max(4500, edges.length * 700);
     const fail = (reason: string) => ({ reason, index: i });
     ex.watch.pause();
@@ -1190,7 +1193,12 @@ export class Locomotion {
           if (more?.length) {
             if (segment && segment.j === edges.length - 1) segment = null;
             edges.push(...more); end += more.length * 700;
+            approachedEnd = false;
           }
+        }
+        if (onApproachingEnd && !approachedEnd && edges.length - i <= 2 && this.entity.onGround !== false) {
+          approachedEnd = true;
+          try { onApproachingEnd(); } catch {}
         }
         const start = origin(i), edge = edges[i], floor = start.y;
         const level = { x: p.x, y: floor, z: p.z };

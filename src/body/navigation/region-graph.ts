@@ -70,38 +70,72 @@ const portalKind = (from: RegionPosLike, to: RegionEdgeLike) =>
 export class RegionGraph {
   sections: Map<string, Map<string, RegionNode>>;
   indexedSurfaceCols: Map<string, RegionPosLike>;
+  indexedUndergroundCols: Map<string, RegionPosLike>;
   constructor() {
     this.sections = new Map();
     this.indexedSurfaceCols = new Map();
+    this.indexedUndergroundCols = new Map();
   }
   clear() {
     this.sections.clear();
     this.indexedSurfaceCols.clear();
+    this.indexedUndergroundCols.clear();
   }
   invalidate(pos: { x: number; y?: number; z: number } | null | undefined) {
     if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.z)) return;
-    const baseCx = Math.floor(pos.x / 16);
-    const baseCz = Math.floor(pos.z / 16);
-    for (const dcx of [-1, 0, 1]) {
-      for (const dcz of [-1, 0, 1]) {
-        this.indexedSurfaceCols.delete(`${baseCx + dcx},${baseCz + dcz}`);
-      }
-    }
+    const fx = Math.floor(pos.x);
+    const fz = Math.floor(pos.z);
+    const baseCx = Math.floor(fx / 16);
+    const baseCz = Math.floor(fz / 16);
     // Portal sweeps can depend on a support or brake cell across the seam.
     if (typeof pos.y === 'number' && Number.isFinite(pos.y)) {
-      for (const dx of [-1, 0, 1]) {
-        for (const dy of [-1, 0, 1]) {
-          for (const dz of [-1, 0, 1]) {
-            this.sections.delete(section({ x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }));
+      const fy = Math.floor(pos.y);
+      const lx = ((fx % 16) + 16) % 16;
+      const lz = ((fz % 16) + 16) % 16;
+      const ly = ((fy % 16) + 16) % 16;
+      const cxs = lx === 0 ? [baseCx - 1, baseCx] : lx === 15 ? [baseCx, baseCx + 1] : [baseCx];
+      const czs = lz === 0 ? [baseCz - 1, baseCz] : lz === 15 ? [baseCz, baseCz + 1] : [baseCz];
+      for (const cx of cxs) {
+        for (const cz of czs) {
+          const ck = `${cx},${cz}`;
+          const cached = this.indexedSurfaceCols.get(ck);
+          // Deep underground edits do not invalidate open-sky surface columns far above.
+          if (cached && fy >= cached.y - 4) this.indexedSurfaceCols.delete(ck);
+          if (this.indexedUndergroundCols.size) {
+            const prefix = `${ck},`;
+            for (const uk of [...this.indexedUndergroundCols.keys()]) {
+              if (uk.startsWith(prefix)) this.indexedUndergroundCols.delete(uk);
+            }
+          }
+        }
+      }
+      const baseSy = Math.floor(fy / 16);
+      const sys = ly === 0 ? [baseSy - 1, baseSy] : ly === 15 ? [baseSy, baseSy + 1] : [baseSy];
+      for (const cx of cxs) {
+        for (const sy of sys) {
+          for (const cz of czs) {
+            this.sections.delete(`${cx},${sy},${cz}`);
           }
         }
       }
       return;
     }
+    for (const dcx of [-1, 0, 1]) {
+      for (const dcz of [-1, 0, 1]) {
+        const ck = `${baseCx + dcx},${baseCz + dcz}`;
+        this.indexedSurfaceCols.delete(ck);
+        if (this.indexedUndergroundCols.size) {
+          const prefix = `${ck},`;
+          for (const uk of [...this.indexedUndergroundCols.keys()]) {
+            if (uk.startsWith(prefix)) this.indexedUndergroundCols.delete(uk);
+          }
+        }
+      }
+    }
     const colTargets = new Set<string>();
     for (const dx of [-1, 0, 1]) {
       for (const dz of [-1, 0, 1]) {
-        colTargets.add(`${Math.floor((pos.x + dx) / 16)},${Math.floor((pos.z + dz) / 16)}`);
+        colTargets.add(`${Math.floor((fx + dx) / 16)},${Math.floor((fz + dz) / 16)}`);
       }
     }
     for (const sk of [...this.sections.keys()]) {
@@ -159,6 +193,34 @@ export class RegionGraph {
       if (!f2.loaded || f2.fenced || f2.isWater || f2.isHazard || f2.shapes.length > 0) return null;
       return { x: wx, y: sy, z: wz, medium: 'ground' };
     };
+    const walkableAtY = (wx: number, wy: number, wz: number): RegionPosLike | null => {
+      if (wy < minY + 1 || wy >= topLimit - 2) return null;
+      const sup = atXYZ(wx, wy - 1, wz);
+      if (!sup.loaded || sup.fenced || !sup.isSolidFloor || sup.isWater || sup.isHazard) return null;
+      const sy = wy - 1 + sup.maxY;
+      const f1 = atXYZ(wx, Math.floor(sy), wz);
+      const f2 = atXYZ(wx, Math.floor(sy) + 1, wz);
+      if (!f1.loaded || f1.fenced || f1.isWater || f1.isHazard || f1.shapes.length > 0) return null;
+      if (!f2.loaded || f2.fenced || f2.isWater || f2.isHazard || f2.shapes.length > 0) return null;
+      return { x: wx, y: sy, z: wz, medium: 'ground' };
+    };
+    const startTop = terrain.columnTopSolidY!(Math.floor(start.x), Math.floor(start.z));
+    const targetTop = terrain.columnTopSolidY!(Math.floor(target.x), Math.floor(target.z));
+    const undergroundBand = (Number.isFinite(startTop) && startTop > start.y + 4) ||
+      (Number.isFinite(targetTop) && targetTop > target.y + 4);
+    const bandMidY = Math.round((start.y + target.y) / 2);
+    const bandHalf = Math.min(10, Math.max(4, Math.ceil(Math.abs(target.y - start.y) / 2) + 3));
+    const bandFloorAt = (wx: number, wz: number): RegionPosLike | null => {
+      for (let dy = 0; dy <= bandHalf; dy++) {
+        const up = walkableAtY(wx, bandMidY + dy, wz);
+        if (up) return up;
+        if (dy > 0) {
+          const dn = walkableAtY(wx, bandMidY - dy, wz);
+          if (dn) return dn;
+        }
+      }
+      return null;
+    };
     const cMinX = Math.min(Math.floor(start.x / 16), Math.floor(target.x / 16)) - 1;
     const cMaxX = Math.max(Math.floor(start.x / 16), Math.floor(target.x / 16)) + 1;
     const cMinZ = Math.min(Math.floor(start.z / 16), Math.floor(target.z / 16)) - 1;
@@ -171,40 +233,61 @@ export class RegionGraph {
       if (dy <= 2 && dy >= -3) this.observe(a, b);
       if (-dy <= 2 && -dy >= -3) this.observe(b, a);
     };
-    for (let cx = cMinX; cx <= cMaxX && scanned < MAX_CHUNKS; cx++) {
+    const indexSample = (cx: number, cz: number, sampleFn: (wx: number, wz: number) => RegionPosLike | null): RegionPosLike | null => {
+      const bx = cx * 16;
+      const bz = cz * 16;
+      const center = sampleFn(bx + 8, bz + 8);
+      if (!center) return null;
+      const seams: Array<[number, number, number, number]> = [
+        [bx + 8, bz, 0, -1],
+        [bx + 8, bz + 15, 0, 1],
+        [bx, bz + 8, -1, 0],
+        [bx + 15, bz + 8, 1, 0],
+      ];
+      for (const [sx, sz, dcx, dcz] of seams) {
+        const seamPos = sampleFn(sx, sz);
+        if (!seamPos) continue;
+        if (Math.abs(seamPos.y - center.y) <= 4) {
+          this.observe(center, seamPos);
+          this.observe(seamPos, center);
+        }
+        const across = sampleFn(sx + dcx, sz + dcz);
+        if (across) linkIfWalkable(seamPos, across);
+      }
+      return center;
+    };
+    const bandBucket = Math.floor(bandMidY / 8);
+    outerScan: for (let cx = cMinX; cx <= cMaxX && scanned < MAX_CHUNKS; cx++) {
       for (let cz = cMinZ; cz <= cMaxZ && scanned < MAX_CHUNKS; cz++) {
-        if (now() >= deadline) return indexed;
+        if (now() >= deadline) break outerScan;
         const ck = `${cx},${cz}`;
-        if (this.indexedSurfaceCols.has(ck)) continue;
-        scanned++;
-        const bx = cx * 16;
-        const bz = cz * 16;
-        const center = drySurfaceAt(bx + 8, bz + 8);
-        if (!center) continue;
-        const seams: Array<[number, number, number, number]> = [
-          [bx + 8, bz, 0, -1],
-          [bx + 8, bz + 15, 0, 1],
-          [bx, bz + 8, -1, 0],
-          [bx + 15, bz + 8, 1, 0],
-        ];
-        for (const [sx, sz, dcx, dcz] of seams) {
-          const seamPos = drySurfaceAt(sx, sz);
-          if (!seamPos) continue;
-          if (Math.abs(seamPos.y - center.y) <= 4) {
-            this.observe(center, seamPos);
-            this.observe(seamPos, center);
+        if (!this.indexedSurfaceCols.has(ck)) {
+          scanned++;
+          const center = indexSample(cx, cz, drySurfaceAt);
+          if (center) {
+            if (this.indexedSurfaceCols.size >= 256) {
+              const oldest = this.indexedSurfaceCols.keys().next().value;
+              if (oldest !== undefined) this.indexedSurfaceCols.delete(oldest);
+            }
+            this.indexedSurfaceCols.set(ck, center);
+            indexed++;
           }
-          const nx = sx + dcx;
-          const nz = sz + dcz;
-          const across = drySurfaceAt(nx, nz);
-          if (across) linkIfWalkable(seamPos, across);
         }
-        if (this.indexedSurfaceCols.size >= 256) {
-          const oldest = this.indexedSurfaceCols.keys().next().value;
-          if (oldest !== undefined) this.indexedSurfaceCols.delete(oldest);
+        if (undergroundBand && scanned < MAX_CHUNKS && now() < deadline) {
+          const uk = `${ck},${bandBucket}`;
+          if (!this.indexedUndergroundCols.has(uk)) {
+            scanned++;
+            const uCenter = indexSample(cx, cz, bandFloorAt);
+            if (uCenter) {
+              if (this.indexedUndergroundCols.size >= 256) {
+                const oldest = this.indexedUndergroundCols.keys().next().value;
+                if (oldest !== undefined) this.indexedUndergroundCols.delete(oldest);
+              }
+              this.indexedUndergroundCols.set(uk, uCenter);
+              indexed++;
+            }
+          }
         }
-        this.indexedSurfaceCols.set(ck, center);
-        indexed++;
       }
     }
     for (const anchor of [start, target]) {
@@ -214,6 +297,11 @@ export class RegionGraph {
       if (center && Math.abs(center.y - anchor.y) <= 6) {
         this.observe(anchor, center);
         this.observe(center, anchor);
+      }
+      const uCenter = undergroundBand ? this.indexedUndergroundCols.get(`${ck},${bandBucket}`) : undefined;
+      if (uCenter && Math.abs(uCenter.y - anchor.y) <= 6) {
+        this.observe(anchor, uCenter);
+        this.observe(uCenter, anchor);
       }
     }
     return indexed;

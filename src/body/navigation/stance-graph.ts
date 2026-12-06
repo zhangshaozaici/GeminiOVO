@@ -40,6 +40,22 @@ export function computeLocalEditSignature(p: RouteStateLike | null | undefined):
   const changes = p?.changes;
   if (!changes?.size || !Number.isFinite(p?.x) || !Number.isFinite(p?.y) || !Number.isFinite(p?.z)) return '';
   const cx = Math.floor(p!.x), cy = Math.floor(p!.y), cz = Math.floor(p!.z);
+  if ('forEachLocal' in changes && typeof changes.forEachLocal === 'function') {
+    let single: [number, string] | null = null;
+    let hits: [number, string][] | null = null;
+    changes.forEachLocal(cx, cy, cz, (code, dx, dy, dz, b) => {
+      const token = `${dx},${dy},${dz}:${localTag(b)};`;
+      if (single === null) { single = [code, token]; return; }
+      if (!hits) hits = [single];
+      hits.push([code, token]);
+    });
+    if (!hits) return single ? (single as [number, string])[1] : '';
+    const list: [number, string][] = hits;
+    list.sort((a, b) => a[0] - b[0]);
+    let sig = '';
+    for (let i = 0; i < list.length; i++) sig += list[i][1];
+    return sig;
+  }
   if (changes.size <= 12) {
     let single: [number, string] | null = null, hits: [number, string][] | null = null;
     for (const [k, b] of changes) {
@@ -255,15 +271,22 @@ export interface StanceLayerEntry {
 export class StanceGraph {
   terrain: TerrainViewLike;
   parent: StanceGraph | null;
-  changedCols: Set<string> | null;
-  _changedColKeys: Set<number | string> | null;
+  changedCols: ReadonlySet<string> | null;
+  _changedColKeys: ReadonlySet<number | string> | null;
   columns: Map<number | string, Map<number, StanceLayerEntry>>;
 
-  constructor(terrain: TerrainViewLike, parent: StanceGraph | null = null, changedCols: Set<string> | null = null) {
+  constructor(
+    terrain: TerrainViewLike,
+    parent: StanceGraph | null = null,
+    changedCols: ReadonlySet<string> | null = null,
+    changedColKeys: ReadonlySet<number | string> | null = null,
+  ) {
     this.terrain = terrain;
     this.parent = parent;
     this.changedCols = changedCols;
-    if (changedCols?.size) {
+    if (changedColKeys?.size) {
+      this._changedColKeys = changedColKeys;
+    } else if (changedCols?.size) {
       const keys = new Set<number | string>();
       for (const k of changedCols) {
         const comma = k.indexOf(',');

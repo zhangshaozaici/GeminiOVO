@@ -322,10 +322,20 @@ export interface ChangesAabbLike {
   maxZ: number;
 }
 
-export interface TrackedChangesMap extends Map<string, TerrainCellDesc> {
-  _changedCols?: Set<string>;
-  _aabb?: ChangesAabbLike | null;
+export interface TrackedChangesLike {
+  readonly size: number;
+  get(key: string): TerrainCellDesc | undefined;
+  has(key: string): boolean;
+  keys(): IterableIterator<string>;
+  [Symbol.iterator](): IterableIterator<[string, TerrainCellDesc]>;
+  readonly _changedCols?: ReadonlySet<string>;
+  readonly _changedColKeys?: ReadonlySet<number | string>;
+  readonly _aabb?: ChangesAabbLike | null;
+  getXYZ?(x: number, y: number, z: number): TerrainCellDesc | undefined;
+  forEachLocal?(cx: number, cy: number, cz: number, cb: (code: number, dx: number, dy: number, dz: number, block: TerrainCellDesc) => void): void;
 }
+
+export type TrackedChangesMap = TrackedChangesLike;
 
 export interface BucketStateLike {
   remainingBreak?: number;

@@ -34,6 +34,7 @@ import type {
   TerrainCellDesc,
   TerrainSourceLike,
   TerrainViewLike,
+  TrackedChangesLike,
   Vec2XZLike,
   Vec3Like,
   WorldColumnCacheHint,
@@ -205,7 +206,7 @@ export interface ChangesAabb {
   maxZ: number;
 }
 
-export function computeChangesAabb(changes: Map<string, TerrainCellDesc> | null | undefined): ChangesAabb | null {
+export function computeChangesAabb(changes: TrackedChangesLike | null | undefined): ChangesAabb | null {
   if (!changes?.size) return null;
   let minX = Infinity, maxX = -Infinity;
   let minY = Infinity, maxY = -Infinity;
@@ -237,6 +238,205 @@ export function extendChangesAabb(prev: ChangesAabb | null | undefined, x: numbe
     minZ: z < prev.minZ ? z : prev.minZ,
     maxZ: z > prev.maxZ ? z : prev.maxZ,
   };
+}
+
+interface PersistentEditEntry {
+  readonly key: string;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly colInt: number | string;
+  readonly colStr: string;
+  readonly block: TerrainCellDesc;
+}
+
+const PERSISTENT_FLAT_DEPTH = 24;
+
+function parseCellCoords(k: string): { x: number; y: number; z: number } | null {
+  const first = k.indexOf(',');
+  const last = k.lastIndexOf(',');
+  if (first <= 0 || last <= first) return null;
+  const x = Number(k.slice(0, first));
+  const y = Number(k.slice(first + 1, last));
+  const z = Number(k.slice(last + 1));
+  return Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) ? { x, y, z } : null;
+}
+
+/**
+ * Immutable structural-sharing edit map for A* search states.
+ * Avoids cloning Map/Set per edit edge and supports allocation-free integer getXYZ().
+ */
+export class PersistentEditMap implements TrackedChangesLike {
+  readonly parent: PersistentEditMap | null;
+  readonly delta: readonly PersistentEditEntry[];
+  readonly size: number;
+  readonly depth: number;
+  readonly _aabb: ChangesAabb | null;
+  readonly _changedColKeys: ReadonlySet<number | string>;
+  private _changedColsCache: Set<string> | null = null;
+  private _flat: Map<string, TerrainCellDesc> | null = null;
+
+  private constructor(
+    parent: PersistentEditMap | null,
+    delta: readonly PersistentEditEntry[],
+    size: number,
+    depth: number,
+    aabb: ChangesAabb | null,
+    changedColKeys: ReadonlySet<number | string>,
+  ) {
+    this.parent = parent;
+    this.delta = delta;
+    this.size = size;
+    this.depth = depth;
+    this._aabb = aabb;
+    this._changedColKeys = changedColKeys;
+  }
+
+  get _changedCols(): ReadonlySet<string> {
+    if (!this._changedColsCache) {
+      const cols = new Set<string>();
+      for (let cur: PersistentEditMap | null = this; cur; cur = cur.parent) {
+        for (let i = 0; i < cur.delta.length; i++) cols.add(cur.delta[i].colStr);
+      }
+      this._changedColsCache = cols;
+    }
+    return this._changedColsCache;
+  }
+
+  static fromMap(map: TrackedChangesLike): PersistentEditMap {
+    if (map instanceof PersistentEditMap) return map;
+    const entries: PersistentEditEntry[] = [];
+    let aabb: ChangesAabb | null = null;
+    const colKeys = new Set<number | string>();
+    for (const [k, block] of map) {
+      const c = parseCellCoords(k);
+      if (!c) continue;
+      const colInt = colKey2D(c.x, c.z);
+      colKeys.add(colInt);
+      aabb = extendChangesAabb(aabb, c.x, c.y, c.z);
+      entries.push({ key: k, x: c.x, y: c.y, z: c.z, colInt, colStr: `${c.x},${c.z}`, block });
+    }
+    return new PersistentEditMap(null, entries, entries.length, 1, aabb, colKeys);
+  }
+
+  static extend(
+    base: TrackedChangesLike | null | undefined,
+    updates: ReadonlyMap<string, TerrainCellDesc>,
+  ): PersistentEditMap {
+    const parent = base?.size ? PersistentEditMap.fromMap(base) : null;
+    const entries: PersistentEditEntry[] = [];
+    let aabb: ChangesAabb | null = parent ? parent._aabb : null;
+    let addedUnique = 0;
+    let colSet: Set<number | string> | null = null;
+    const parentCols = parent?._changedColKeys ?? null;
+    for (const [k, block] of updates) {
+      const c = parseCellCoords(k);
+      if (!c) continue;
+      const colInt = colKey2D(c.x, c.z);
+      if (!parentCols || !parentCols.has(colInt)) {
+        if (!colSet) colSet = new Set<number | string>(parentCols ?? undefined);
+        colSet.add(colInt);
+      }
+      aabb = extendChangesAabb(aabb, c.x, c.y, c.z);
+      if (!parent || !parent.has(k)) addedUnique++;
+      entries.push({ key: k, x: c.x, y: c.y, z: c.z, colInt, colStr: `${c.x},${c.z}`, block });
+    }
+    const size = (parent?.size ?? 0) + addedUnique;
+    const depth = (parent?.depth ?? 0) + 1;
+    const changedColKeys: ReadonlySet<number | string> = colSet ?? parentCols ?? new Set<number | string>();
+    return new PersistentEditMap(parent, entries, size, depth, aabb, changedColKeys);
+  }
+
+  private materialize(): Map<string, TerrainCellDesc> {
+    if (!this._flat) {
+      const flat = new Map<string, TerrainCellDesc>();
+      const chain: PersistentEditMap[] = [];
+      for (let cur: PersistentEditMap | null = this; cur; cur = cur.parent) chain.push(cur);
+      for (let ci = chain.length - 1; ci >= 0; ci--) {
+        const d = chain[ci].delta;
+        for (let i = 0; i < d.length; i++) flat.set(d[i].key, d[i].block);
+      }
+      this._flat = flat;
+    }
+    return this._flat;
+  }
+
+  get(k: string): TerrainCellDesc | undefined {
+    if (this.depth > PERSISTENT_FLAT_DEPTH) return this.materialize().get(k);
+    for (let cur: PersistentEditMap | null = this; cur; cur = cur.parent) {
+      const d = cur.delta;
+      for (let i = d.length - 1; i >= 0; i--) {
+        if (d[i].key === k) return d[i].block;
+      }
+    }
+    return undefined;
+  }
+
+  has(k: string): boolean {
+    return this.get(k) !== undefined;
+  }
+
+  getXYZ(x: number, y: number, z: number): TerrainCellDesc | undefined {
+    const aabb = this._aabb;
+    if (aabb && (x < aabb.minX || x > aabb.maxX || y < aabb.minY || y > aabb.maxY || z < aabb.minZ || z > aabb.maxZ)) {
+      return undefined;
+    }
+    if (this.depth > PERSISTENT_FLAT_DEPTH) return this.materialize().get(`${x},${y},${z}`);
+    for (let cur: PersistentEditMap | null = this; cur; cur = cur.parent) {
+      const d = cur.delta;
+      for (let i = d.length - 1; i >= 0; i--) {
+        const e = d[i];
+        if (e.x === x && e.y === y && e.z === z) return e.block;
+      }
+    }
+    return undefined;
+  }
+
+  forEachLocal(
+    cx: number,
+    cy: number,
+    cz: number,
+    cb: (code: number, dx: number, dy: number, dz: number, block: TerrainCellDesc) => void,
+  ): void {
+    const aabb = this._aabb;
+    if (aabb && (aabb.maxX < cx - 1 || aabb.minX > cx + 1 || aabb.maxY < cy - 1 || aabb.minY > cy + 2 || aabb.maxZ < cz - 1 || aabb.minZ > cz + 1)) {
+      return;
+    }
+    // 3 * 4 * 3 = 36 possible cells around (cx, cy, cz): deduplicate overwrites using two 30-bit masks.
+    let seenLo = 0;
+    let seenHi = 0;
+    for (let cur: PersistentEditMap | null = this; cur; cur = cur.parent) {
+      const d = cur.delta;
+      for (let i = d.length - 1; i >= 0; i--) {
+        const e = d[i];
+        const dx = e.x - cx;
+        if (dx < -1 || dx > 1) continue;
+        const dy = e.y - cy;
+        if (dy < -1 || dy > 2) continue;
+        const dz = e.z - cz;
+        if (dz < -1 || dz > 1) continue;
+        const code = ((dx + 1) * 4 + (dy + 1)) * 3 + (dz + 1);
+        if (code < 30) {
+          const bit = 1 << code;
+          if (seenLo & bit) continue;
+          seenLo |= bit;
+        } else {
+          const bit = 1 << (code - 30);
+          if (seenHi & bit) continue;
+          seenHi |= bit;
+        }
+        cb(code, dx, dy, dz, e.block);
+      }
+    }
+  }
+
+  *keys(): IterableIterator<string> {
+    yield* this.materialize().keys();
+  }
+
+  *[Symbol.iterator](): IterableIterator<[string, TerrainCellDesc]> {
+    yield* this.materialize()[Symbol.iterator]();
+  }
 }
 
 export interface SubchunkEntry {
@@ -1263,27 +1463,32 @@ export class TerrainView implements TerrainViewLike {
     return view;
   }
 
-  withChanges(changes: Map<string, TerrainCellDesc> | null | undefined): TerrainView {
+  withChanges(changes: TrackedChangesLike | null | undefined): TerrainView {
     if (!changes?.size) return this;
     const view: TerrainView = Object.create(this);
     view._hasEdits = true;
     const changedCols = new Set<string>(this._changedCols ?? []);
-    for (const k of changes.keys()) {
-      const first = k.indexOf(','), last = k.lastIndexOf(',');
-      if (first > 0 && last > first) changedCols.add(`${k.slice(0, first)},${k.slice(last + 1)}`);
+    if (changes._changedCols) {
+      for (const ck of changes._changedCols) changedCols.add(ck);
+    } else {
+      for (const k of changes.keys()) {
+        const first = k.indexOf(','), last = k.lastIndexOf(',');
+        if (first > 0 && last > first) changedCols.add(`${k.slice(0, first)},${k.slice(last + 1)}`);
+      }
     }
     view._changedCols = changedCols;
     let trackedSize = changes.size;
-    let aabb: ChangesAabb | null = computeChangesAabb(changes);
+    let aabb: ChangesAabb | null = changes._aabb ?? computeChangesAabb(changes);
+    const hasGetXYZ = typeof changes.getXYZ === 'function';
     const base = this;
     const fastAtXYZ = (x: number, y: number, z: number): TerrainCellDesc => {
       const fx = Math.floor(x), fy = Math.floor(y), fz = Math.floor(z);
       if (changes.size !== trackedSize) {
         trackedSize = changes.size;
-        aabb = computeChangesAabb(changes);
+        aabb = changes._aabb ?? computeChangesAabb(changes);
       }
       if (!aabb || (fx >= aabb.minX && fx <= aabb.maxX && fy >= aabb.minY && fy <= aabb.maxY && fz >= aabb.minZ && fz <= aabb.maxZ)) {
-        const hit = changes.get(`${fx},${fy},${fz}`);
+        const hit = hasGetXYZ ? changes.getXYZ!(fx, fy, fz) : changes.get(`${fx},${fy},${fz}`);
         if (hit !== undefined) return hit;
       }
       return base.atXYZ(fx, fy, fz);
