@@ -139,11 +139,11 @@ export const PACK_AGGRO_NEUTRAL_NAMES = Object.freeze(new Set([
 export const TAMABLE_PET_NAMES = TAMEABLE_ENTITY_NAMES;
 
 export interface EntityPolicyTarget {
-  id?: number | string;
-  uuid?: string;
+  id?: number | string | null;
+  uuid?: string | null;
   username?: string;
   name?: string;
-  type?: string;
+  type?: string | null;
   kind?: string;
   isValid?: boolean;
   isSelf?: boolean;
@@ -151,9 +151,9 @@ export interface EntityPolicyTarget {
   aggressive?: boolean;
   pos?: { x: number; y: number; z: number } | null;
   position?: { x: number; y: number; z: number } | null;
-  width?: number;
-  height?: number;
-  metadata?: readonly unknown[] | Record<number, unknown>;
+  width?: number | null;
+  height?: number | null;
+  metadata?: readonly unknown[] | Record<number, unknown> | null;
 }
 
 interface Vec3Coords {

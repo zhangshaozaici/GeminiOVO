@@ -1,4 +1,57 @@
-function floorPos(pos: any) {
+import type { SlotItemLike, Vec3Like } from '../protocol/types.js';
+
+export interface ContainerPos {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface ContainerMemoryRecord {
+  key: string;
+  epoch: number;
+  dimension: string;
+  canonicalPos: ContainerPos;
+  partnerPos: ContainerPos | null;
+  title: unknown;
+  containerType: string | number | null;
+  slots: Array<SlotItemLike | null | undefined>;
+  updatedAt: number;
+  stale: boolean;
+  sharedEnderChest?: boolean;
+}
+
+export interface EnderChestRecord {
+  slots: Array<SlotItemLike | null | undefined>;
+  updatedAt: number;
+  title: unknown;
+}
+
+export interface ContainerSnapshotInput {
+  epoch?: number;
+  dimension?: string | null;
+  pos?: Vec3Like | null;
+  partnerPos?: Vec3Like | null;
+  title?: unknown;
+  containerType?: string | number | null;
+  slots?: Array<SlotItemLike | null | undefined>;
+  updatedAt?: number;
+}
+
+export interface ContainerLookupInput {
+  epoch?: number;
+  dimension?: string | null;
+  pos?: Vec3Like | null;
+}
+
+export interface ContainerQueryOptions {
+  radius?: number;
+  origin?: Vec3Like | null;
+  epoch?: number;
+  dimension?: string;
+  includeStale?: boolean;
+}
+
+function floorPos(pos: Vec3Like | null | undefined): ContainerPos | null {
   if (!pos || typeof pos !== 'object') return null;
   const x = Math.floor(Number(pos.x));
   const y = Math.floor(Number(pos.y));
@@ -7,21 +60,24 @@ function floorPos(pos: any) {
   return { x, y, z };
 }
 
-function posString(p: any) {
+function posString(p: ContainerPos): string {
   return `${p.x},${p.y},${p.z}`;
 }
 
-function comparePos(a: any, b: any) {
+function comparePos(a: ContainerPos, b: ContainerPos): number {
   if (a.y !== b.y) return a.y - b.y;
   if (a.x !== b.x) return a.x - b.x;
   return a.z - b.z;
 }
 
-function samePos(a: any, b: any) {
+function samePos(a: ContainerPos | null, b: ContainerPos | null): boolean {
   return Boolean(a && b && a.x === b.x && a.y === b.y && a.z === b.z);
 }
 
-function canonicalPositions(pos: any, partnerPos: any) {
+function canonicalPositions(
+  pos: Vec3Like | null | undefined,
+  partnerPos: Vec3Like | null | undefined,
+): { canonicalPos: ContainerPos | null; otherPos: ContainerPos | null } {
   const p1 = floorPos(pos);
   if (!p1) return { canonicalPos: null, otherPos: null };
   const p2 = floorPos(partnerPos);
@@ -31,16 +87,16 @@ function canonicalPositions(pos: any, partnerPos: any) {
     : { canonicalPos: p2, otherPos: p1 };
 }
 
-function lookupKey(epoch: any, dimension: any, pos: any) {
+function lookupKey(epoch: number | null | undefined, dimension: string | null | undefined, pos: ContainerPos): string {
   return `${epoch ?? 0}|${dimension ?? 'overworld'}|${posString(pos)}`;
 }
 
-function cloneSlots(slots: any) {
+function cloneSlots(slots: Array<SlotItemLike | null | undefined> | unknown): Array<SlotItemLike | null | undefined> {
   if (!Array.isArray(slots)) return [];
-  return slots.map((s) => (s && typeof s === 'object' ? { ...s } : s));
+  return slots.map((s) => (s && typeof s === 'object' ? { ...(s as SlotItemLike) } : (s as null | undefined)));
 }
 
-function distSq(a: any, b: any) {
+function distSq(a: ContainerPos, b: Vec3Like): number {
   const dx = (a.x + 0.5) - b.x;
   const dy = (a.y + 0.5) - b.y;
   const dz = (a.z + 0.5) - b.z;
@@ -51,23 +107,23 @@ function distSq(a: any, b: any) {
  * Pure LRU container memory store (cap 64) keyed by (epoch, dimension, canonicalPos)
  * with canonical double-chest keying, chunk/pos invalidation, and radius queries.
  */
-function isEnderChestType(t: any) {
+function isEnderChestType(t: unknown): boolean {
   return typeof t === 'string' && t.replace(/^minecraft:/, '').toLowerCase() === 'ender_chest';
 }
 
 const MAX_ENDER_EPOCHS = 4;
 
 export class ContainerMemory {
-  #maxEntries;
-  #entries = new Map();     // entryKey -> record (LRU insertion order)
-  #posIndex = new Map();    // lookupKey(epoch, dimension, halfPos) -> entryKey
-  #enderContents = new Map(); // epoch -> { slots, updatedAt, title }
+  #maxEntries: number;
+  #entries = new Map<string, ContainerMemoryRecord>();     // entryKey -> record (LRU insertion order)
+  #posIndex = new Map<string, string>();                   // lookupKey(epoch, dimension, halfPos) -> entryKey
+  #enderContents = new Map<number, EnderChestRecord>();    // epoch -> { slots, updatedAt, title }
 
-  constructor({ maxEntries = 64 }: Record<string, any> = {}) {
+  constructor({ maxEntries = 64 }: { maxEntries?: number } = {}) {
     this.#maxEntries = Math.max(1, Math.floor(maxEntries));
   }
 
-  get size() {
+  get size(): number {
     return this.#entries.size;
   }
 
@@ -80,7 +136,7 @@ export class ContainerMemory {
     containerType = null,
     slots = [],
     updatedAt = Date.now(),
-  }: Record<string, any> = {}) {
+  }: ContainerSnapshotInput = {}): ContainerMemoryRecord | null {
     const { canonicalPos, otherPos } = canonicalPositions(pos, partnerPos);
     if (!canonicalPos) return null;
 
@@ -118,7 +174,7 @@ export class ContainerMemory {
         }
       }
     }
-    const record = {
+    const record: ContainerMemoryRecord = {
       key: entryKey,
       epoch: ep,
       dimension: dim,
@@ -140,12 +196,12 @@ export class ContainerMemory {
     return record;
   }
 
-  getEnderChest(epoch: any = 0) {
+  getEnderChest(epoch = 0): EnderChestRecord | null {
     const shared = this.#enderContents.get(epoch ?? 0);
     return shared ? { ...shared, slots: cloneSlots(shared.slots) } : null;
   }
 
-  get({ epoch = 0, dimension = 'overworld', pos }: Record<string, any> = {}) {
+  get({ epoch = 0, dimension = 'overworld', pos }: ContainerLookupInput = {}): ContainerMemoryRecord | null {
     const p = floorPos(pos);
     if (!p) return null;
     const entryKey = this.#posIndex.get(lookupKey(epoch, dimension, p));
@@ -158,7 +214,7 @@ export class ContainerMemory {
     return record;
   }
 
-  markStaleByChunk(chunkX: any, chunkZ: any, epoch = undefined, dimension = undefined) {
+  markStaleByChunk(chunkX: number, chunkZ: number, epoch?: number, dimension?: string): number {
     let count = 0;
     for (const record of this.#entries.values()) {
       if (epoch !== undefined && record.epoch !== epoch) continue;
@@ -178,7 +234,7 @@ export class ContainerMemory {
     return count;
   }
 
-  invalidatePos({ epoch = 0, dimension = 'overworld', pos }: Record<string, any> = {}) {
+  invalidatePos({ epoch = 0, dimension = 'overworld', pos }: ContainerLookupInput = {}): boolean {
     const p = floorPos(pos);
     if (!p) return false;
     const lk = lookupKey(epoch, dimension, p);
@@ -187,7 +243,7 @@ export class ContainerMemory {
     return this.#deleteKey(entryKey);
   }
 
-  clearEpoch(epoch: any = undefined) {
+  clearEpoch(epoch?: number): void {
     if (epoch === undefined) {
       this.#entries.clear();
       this.#posIndex.clear();
@@ -200,10 +256,14 @@ export class ContainerMemory {
     }
   }
 
-  query(radiusOrOpts: any, originArg: any = null, optsArg: Record<string, any> = {}) {
-    let radius;
-    let origin;
-    let opts;
+  query(
+    radiusOrOpts?: number | ContainerQueryOptions,
+    originArg: Vec3Like | null = null,
+    optsArg: ContainerQueryOptions = {},
+  ): ContainerMemoryRecord[] {
+    let radius: number;
+    let origin: Vec3Like | null | undefined;
+    let opts: ContainerQueryOptions;
     if (radiusOrOpts && typeof radiusOrOpts === 'object') {
       opts = radiusOrOpts;
       radius = opts.radius ?? 32;
@@ -215,7 +275,7 @@ export class ContainerMemory {
     }
     const maxSq = radius * radius;
     const { epoch, dimension, includeStale = true } = opts;
-    const results = [];
+    const results: Array<{ record: ContainerMemoryRecord; distSq: number }> = [];
     for (const record of this.#entries.values()) {
       if (epoch !== undefined && record.epoch !== epoch) continue;
       if (dimension !== undefined && record.dimension !== dimension) continue;
@@ -232,7 +292,7 @@ export class ContainerMemory {
     return results.map((r) => r.record);
   }
 
-  #deleteKey(entryKey: any) {
+  #deleteKey(entryKey: string): boolean {
     const record = this.#entries.get(entryKey);
     if (!record) return false;
     this.#entries.delete(entryKey);

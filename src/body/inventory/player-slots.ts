@@ -1,38 +1,129 @@
 import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
 import { readEntityMetadata1201 } from '../../contracts/index.js';
+import {
+  asRecord,
+  type EnchantEntryLike,
+  type EntityLike,
+  type MineflayerBotLike,
+  type MinecraftDataLike,
+  type RawPacketSlotLike,
+  type SlotItemLike,
+  type UnknownRecord,
+  type WindowLike,
+} from '../protocol/types.js';
+
+interface PrismarineItemConstructor {
+  fromNotch(packetItem: RawPacketSlotLike): SlotItemLike | null;
+}
+
+type PrismarineItemFactory = (registry: MinecraftDataLike) => PrismarineItemConstructor;
 
 const require = createRequire(import.meta.url);
-const prismarineItem = require('prismarine-item');
-const itemClassCache = new WeakMap();
+const prismarineItem = require('prismarine-item') as PrismarineItemFactory;
+const itemClassCache = new WeakMap<object, PrismarineItemConstructor>();
+
+export interface PlayerSlotEntry extends SlotItemLike {
+  state?: 'known' | 'present_unknown';
+  count: number;
+  seq?: number;
+}
+
+export interface PlayerWindowOwner {
+  id: number;
+  generation: number;
+  needsContents: boolean;
+  properties: Map<number, number>;
+  window?: WindowLike;
+  containerSlots?: Array<SlotItemLike | null>;
+  cursor?: SlotItemLike | null;
+}
+
+export interface HeldToolSnapshot {
+  slot: number | null;
+  quickBarSlot: number | null;
+  slotRev: number;
+  inventorySeq: number;
+  source: 'ledger' | 'bot' | 'empty';
+  present: boolean;
+  state: string;
+  itemId: number | null;
+  type: number | null;
+  name: string | null;
+  count: number;
+  damage: number | null;
+  nbt: unknown;
+  enchants: Array<{ name: string; lvl: number }>;
+  staleBotMismatch: boolean;
+}
+
+export interface SlotDiffEntry {
+  slot: number;
+  before: SlotItemLike | null;
+  after: SlotItemLike | null;
+  countDelta: number;
+  damageDelta: number | null;
+  transformed: boolean;
+}
+
+export interface PlayerSlotsLedgerLike {
+  item?: (slot: number) => PlayerSlotEntry | SlotItemLike | null | undefined;
+  slotRevision?: (slot: number) => number;
+  hydrated?: boolean;
+  seq?: number;
+  armorSeq?: number;
+  slotRevisions?: Map<number, number>;
+}
+
+export interface SlotPacketLike {
+  windowId?: number;
+  slot?: number;
+  item?: RawPacketSlotLike | null;
+  items?: Array<RawPacketSlotLike | null | undefined>;
+  carriedItem?: RawPacketSlotLike | null;
+  [key: string]: unknown;
+}
 
 export const equipmentSlots: Record<string, number> = { head: 5, torso: 6, legs: 7, feet: 8, 'off-hand': 45 };
 
-export const handSlot = (bot: any) => {
-  const slot = bot.quickBarSlot == null ? bot.heldItem?.slot : 36 + bot.quickBarSlot;
-  return Number.isInteger(slot) && slot >= 36 && slot <= 44 ? slot : null;
+export const handSlot = (bot: MineflayerBotLike | null | undefined): number | null => {
+  const slot = bot?.quickBarSlot == null ? bot?.heldItem?.slot : 36 + bot.quickBarSlot;
+  return typeof slot === 'number' && Number.isInteger(slot) && slot >= 36 && slot <= 44 ? slot : null;
 };
 
-export function readAuthoritativeItems<T extends { slot: number; name: string }>(
-  ledger: { item: (slot: number) => { name?: string } | null | undefined },
-  bot: { inventory: { slots: Array<T | null | undefined> } },
+export function readAuthoritativeItems(
+  ledger: { item: (slot: number) => { name?: string | null } | null | undefined },
+  bot: MineflayerBotLike | null | undefined,
   start = 9,
   end = 46,
-): T[] {
-  return bot.inventory.slots.slice(start, end).filter((i): i is T => Boolean(i && ledger.item(i.slot)?.name === i.name));
+): SlotItemLike[] {
+  const slots = bot?.inventory?.slots;
+  if (!Array.isArray(slots)) return [];
+  return slots
+    .slice(start, end)
+    .filter((i): i is SlotItemLike => Boolean(i && typeof i.slot === 'number' && typeof i.name === 'string' && ledger.item(i.slot)?.name === i.name));
 }
 
-export const safeDroppedItem = (bot: any, e: any) => {
-  const ix = bot?.registry?.supportFeature?.('metadataIxOfItem');
-  return ix != null && readEntityMetadata1201(e, ix) ? (e.getDroppedItem?.() ?? null) : null;
+export const safeDroppedItem = (
+  bot: MineflayerBotLike | null | undefined,
+  e: EntityLike | UnknownRecord | null | undefined,
+): SlotItemLike | null => {
+  const regRec = asRecord(bot?.registry);
+  const supportFeature = regRec?.supportFeature;
+  const ix = typeof supportFeature === 'function' ? (supportFeature as (name: string) => unknown).call(bot?.registry, 'metadataIxOfItem') : null;
+  if (typeof ix !== 'number') return null;
+  const getDroppedItem = e && typeof e === 'object' ? (e as UnknownRecord).getDroppedItem : undefined;
+  return readEntityMetadata1201(e, ix) && typeof getDroppedItem === 'function'
+    ? ((getDroppedItem as () => SlotItemLike | null | undefined).call(e) ?? null)
+    : null;
 };
 
-export function playerWindowSlot(slot: any, inventoryStart = 9, external = false) {
+export function playerWindowSlot(slot: number, inventoryStart = 9, external = false): number | null {
   return external ? (slot >= 9 && slot <= 44 ? inventoryStart + slot - 9 : null) : slot;
 }
 
-export function mapPlayerSetSlot(slot: any) {
-  if (!Number.isInteger(slot)) return null;
+export function mapPlayerSetSlot(slot: unknown): number | null {
+  if (typeof slot !== 'number' || !Number.isInteger(slot)) return null;
   if (slot >= 0 && slot <= 8) return slot + 36;
   if (slot >= 9 && slot <= 35) return slot;
   if (slot >= 36 && slot <= 39) return 44 - slot;
@@ -40,34 +131,45 @@ export function mapPlayerSetSlot(slot: any) {
   return null;
 }
 
-export function extractItemDamage(nbt: any) {
-  if (!nbt || typeof nbt !== 'object') return null;
+export function extractItemDamage(nbt: unknown): number | null {
+  const rec = asRecord(nbt);
+  if (!rec) return null;
+  const val = asRecord(rec.value);
+  const dmgCompound = asRecord(val?.Damage);
   const raw =
-    nbt.value?.Damage?.value ??
-    (typeof nbt.value?.Damage === 'number' ? nbt.value.Damage : undefined) ??
-    nbt.Damage ??
-    nbt.damage;
-  return Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+    dmgCompound?.value ??
+    (typeof val?.Damage === 'number' ? val.Damage : undefined) ??
+    rec.Damage ??
+    rec.damage;
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
 }
 
-export function extractItemEnchants(nbt: any, fallback = null) {
+export function extractItemEnchants(
+  nbt: unknown,
+  fallback: readonly EnchantEntryLike[] | null | undefined = null,
+): Array<{ name: string; lvl: number }> {
+  const rec = asRecord(nbt);
+  const val = asRecord(rec?.value);
+  const enchListVal = asRecord(asRecord(val?.Enchantments)?.value)?.value;
+  const storedListVal = asRecord(asRecord(val?.StoredEnchantments)?.value)?.value;
   const rawList =
-    nbt?.value?.Enchantments?.value?.value ??
-    nbt?.value?.StoredEnchantments?.value?.value ??
-    nbt?.Enchantments ??
-    nbt?.StoredEnchantments ??
+    enchListVal ??
+    storedListVal ??
+    rec?.Enchantments ??
+    rec?.StoredEnchantments ??
     null;
-  let source = Array.isArray(rawList) ? rawList : null;
+  let source: unknown[] | null = Array.isArray(rawList) ? rawList : null;
   if (!source && Array.isArray(fallback)) source = fallback;
   if (!source || source.length === 0) return [];
-  const out = [];
+  const out: Array<{ name: string; lvl: number }> = [];
   for (const entry of source) {
-    if (!entry || typeof entry !== 'object') continue;
-    const rawName = entry.id?.value ?? entry.id ?? entry.name?.value ?? entry.name ?? null;
+    const entryRec = asRecord(entry);
+    if (!entryRec) continue;
+    const rawName = asRecord(entryRec.id)?.value ?? entryRec.id ?? asRecord(entryRec.name)?.value ?? entryRec.name ?? null;
     if (typeof rawName !== 'string' || !rawName) continue;
     const name = rawName.replace(/^minecraft:/, '');
-    const rawLvl = entry.lvl?.value ?? entry.lvl ?? entry.level ?? 1;
-    const lvl = Number.isInteger(rawLvl) ? rawLvl : 1;
+    const rawLvl = asRecord(entryRec.lvl)?.value ?? entryRec.lvl ?? entryRec.level ?? 1;
+    const lvl = typeof rawLvl === 'number' && Number.isInteger(rawLvl) ? rawLvl : 1;
     out.push({ name, lvl });
   }
   out.sort((a, b) => a.name.localeCompare(b.name) || a.lvl - b.lvl);
@@ -78,14 +180,18 @@ export function extractItemEnchants(nbt: any, fallback = null) {
  * Captures the authoritative held-tool slot identity and revision snapshot,
  * preferring PlayerSlots over stale `bot.heldItem` metadata after tool breaks.
  */
-export function heldToolSnapshot(bot: any, ledger: any = null, { hand = 0, slot = null }: { hand?: number | string; slot?: number | null } = {}) {
+export function heldToolSnapshot(
+  bot: MineflayerBotLike | null | undefined,
+  ledger: PlayerSlotsLedgerLike | null | undefined = null,
+  { hand = 0, slot = null }: { hand?: number | string; slot?: number | null } = {},
+): HeldToolSnapshot {
   const offHand = hand === 1 || hand === 'offhand' || hand === 'off-hand';
   const targetSlot = slot != null ? slot : (offHand ? 45 : handSlot(bot));
-  const quickBarSlot = Number.isInteger(bot?.quickBarSlot)
+  const quickBarSlot = typeof bot?.quickBarSlot === 'number' && Number.isInteger(bot.quickBarSlot)
     ? bot.quickBarSlot
     : (targetSlot != null && targetSlot >= 36 && targetSlot <= 44 ? targetSlot - 36 : null);
 
-  const botItem = targetSlot === 45
+  const botItem: SlotItemLike | null = targetSlot === 45
     ? (bot?.inventory?.slots?.[45] ?? null)
     : (bot?.heldItem ?? (targetSlot != null ? (bot?.inventory?.slots?.[targetSlot] ?? null) : null));
 
@@ -98,7 +204,7 @@ export function heldToolSnapshot(bot: any, ledger: any = null, { hand = 0, slot 
     typeof ledger.item === 'function' &&
     (ledger.hydrated || inventorySeq > 0 || (ledger.armorSeq ?? 0) > 0 || (ledger.slotRevisions?.size ?? 0) > 0)
   );
-  const ledgerItem = (ledger && targetSlot != null && typeof ledger.item === 'function')
+  const ledgerItem: SlotItemLike | null = (ledger && targetSlot != null && typeof ledger.item === 'function')
     ? (ledger.item(targetSlot) ?? null)
     : null;
 
@@ -111,7 +217,7 @@ export function heldToolSnapshot(bot: any, ledger: any = null, { hand = 0, slot 
     } else if (ledgerItem && botItem) {
       const botName = botItem.name ?? null;
       const botType = botItem.type ?? botItem.itemId ?? null;
-      const botDmg = extractItemDamage(botItem.nbt) ?? (Number.isInteger(botItem.durabilityUsed) ? botItem.durabilityUsed : null);
+      const botDmg = extractItemDamage(botItem.nbt) ?? (typeof botItem.durabilityUsed === 'number' && Number.isInteger(botItem.durabilityUsed) ? botItem.durabilityUsed : null);
       if (
         botName !== (ledgerItem.name ?? null) ||
         (botType != null && ledgerItem.itemId != null && botType !== ledgerItem.itemId) ||
@@ -124,11 +230,12 @@ export function heldToolSnapshot(bot: any, ledger: any = null, { hand = 0, slot 
 
   const effective = ledgerActive ? ledgerItem : botItem;
   const present = Boolean(effective && (effective.count == null || effective.count > 0));
-  const nbt = present && effective.nbt ? structuredClone(effective.nbt) : null;
+  const nbt = present && effective?.nbt ? structuredClone(effective.nbt) : null;
   const enchants = present
     ? extractItemEnchants(nbt, !staleBotMismatch ? botItem?.enchants : null)
     : [];
-  const itemId = present ? (effective.itemId ?? effective.type ?? null) : null;
+  const itemId = present && effective ? (effective.itemId ?? effective.type ?? null) : null;
+  const effectiveState = effective && typeof effective.state === 'string' ? effective.state : null;
 
   return {
     slot: targetSlot,
@@ -137,12 +244,14 @@ export function heldToolSnapshot(bot: any, ledger: any = null, { hand = 0, slot 
     inventorySeq,
     source: ledgerActive ? (present ? 'ledger' : 'empty') : (present ? 'bot' : 'empty'),
     present,
-    state: present ? (effective.state ?? (effective.name ? 'known' : 'present_unknown')) : 'empty',
+    state: present && effective ? (effectiveState ?? (effective.name ? 'known' : 'present_unknown')) : 'empty',
     itemId,
     type: itemId,
-    name: present ? (effective.name ?? null) : null,
-    count: present ? (effective.count ?? 1) : 0,
-    damage: present ? (effective.damage ?? extractItemDamage(nbt) ?? (Number.isInteger(effective.durabilityUsed) ? effective.durabilityUsed : null)) : null,
+    name: present && effective ? (effective.name ?? null) : null,
+    count: present && effective ? (effective.count ?? 1) : 0,
+    damage: present && effective
+      ? (effective.damage ?? extractItemDamage(nbt) ?? (typeof effective.durabilityUsed === 'number' && Number.isInteger(effective.durabilityUsed) ? effective.durabilityUsed : null))
+      : null,
     nbt,
     enchants,
     staleBotMismatch,
@@ -153,7 +262,10 @@ export function heldToolSnapshot(bot: any, ledger: any = null, { hand = 0, slot 
  * Checks whether two held-tool snapshots represent a compatible tool across a
  * single active dig (same slot, presence, item identity, and enchantments).
  */
-export function isCompatibleHeldTool(beforeSnap: any, afterSnap: any) {
+export function isCompatibleHeldTool(
+  beforeSnap: HeldToolSnapshot | null | undefined,
+  afterSnap: HeldToolSnapshot | null | undefined,
+): boolean {
   if (!beforeSnap || !afterSnap) return false;
   if (beforeSnap.slot !== afterSnap.slot) return false;
   if (Boolean(beforeSnap.present) !== Boolean(afterSnap.present)) return false;
@@ -163,24 +275,38 @@ export function isCompatibleHeldTool(beforeSnap: any, afterSnap: any) {
   return isDeepStrictEqual(beforeSnap.enchants ?? [], afterSnap.enchants ?? []);
 }
 
-function normalizeSlotMap(source: any) {
+type SlotSource =
+  | Map<number, SlotItemLike | null | undefined>
+  | Array<SlotItemLike | null | undefined>
+  | Record<string | number, SlotItemLike | null | undefined>
+  | null
+  | undefined;
+
+function normalizeSlotMap(source: SlotSource): Map<number, SlotItemLike> {
   if (!source) return new Map();
-  if (source instanceof Map) return source;
-  if (Array.isArray(source)) {
-    const out = new Map();
-    for (let i = 0; i < source.length; i++) {
-      if (source[i] != null) out.set(i, source[i]);
+  if (source instanceof Map) {
+    const out = new Map<number, SlotItemLike>();
+    for (const [k, v] of source) {
+      if (v != null) out.set(k, v);
     }
     return out;
   }
-  const out = new Map();
+  if (Array.isArray(source)) {
+    const out = new Map<number, SlotItemLike>();
+    for (let i = 0; i < source.length; i++) {
+      const entry = source[i];
+      if (entry != null) out.set(i, entry);
+    }
+    return out;
+  }
+  const out = new Map<number, SlotItemLike>();
   for (const [k, v] of Object.entries(source)) {
     if (v != null) out.set(Number(k), v);
   }
   return out;
 }
 
-function sameEntry(a: any, b: any) {
+function sameEntry(a: SlotItemLike | null | undefined, b: SlotItemLike | null | undefined): boolean {
   if (!a || !b) return a === b;
   return (
     (a.state ?? 'known') === (b.state ?? 'known') &&
@@ -192,11 +318,11 @@ function sameEntry(a: any, b: any) {
   );
 }
 
-export function diffSlotSnapshots(beforeSource: any, afterSource: any) {
+export function diffSlotSnapshots(beforeSource: SlotSource, afterSource: SlotSource): SlotDiffEntry[] {
   const beforeMap = normalizeSlotMap(beforeSource);
   const afterMap = normalizeSlotMap(afterSource);
   const keys = [...new Set([...beforeMap.keys(), ...afterMap.keys()])].sort((a, b) => a - b);
-  const diffs = [];
+  const diffs: SlotDiffEntry[] = [];
   for (const slot of keys) {
     const before = beforeMap.get(slot) ?? null;
     const after = afterMap.get(slot) ?? null;
@@ -219,7 +345,10 @@ export function diffSlotSnapshots(beforeSource: any, afterSource: any) {
   return diffs;
 }
 
-export function toUpdateSlotItem(bot: any, packetItem: any) {
+export function toUpdateSlotItem(
+  bot: MineflayerBotLike | null | undefined,
+  packetItem: RawPacketSlotLike | null | undefined,
+): SlotItemLike | null {
   if (
     !packetItem ||
     packetItem.present === false ||
@@ -228,22 +357,25 @@ export function toUpdateSlotItem(bot: any, packetItem: any) {
   ) {
     return null;
   }
-  if (typeof bot.registry?.supportFeature === 'function') {
-    let Item = itemClassCache.get(bot.registry);
+  const registry = bot?.registry;
+  const regRec = asRecord(registry);
+  if (registry && typeof regRec?.supportFeature === 'function') {
+    let Item = itemClassCache.get(registry);
     if (!Item) {
-      Item = prismarineItem(bot.registry);
-      itemClassCache.set(bot.registry, Item);
+      Item = prismarineItem(registry);
+      itemClassCache.set(registry, Item);
     }
     return Item.fromNotch(packetItem);
   }
-  const entry = bot.registry?.items?.[packetItem.itemId];
-  if (!entry) return null;
+  const entry = packetItem.itemId != null ? registry?.items?.[packetItem.itemId] : undefined;
+  const entryName = typeof entry?.name === 'string' ? entry.name : undefined;
+  if (!entryName) return null;
   return {
     type: packetItem.itemId,
     count: packetItem.itemCount ?? 1,
     metadata: 0,
     nbt: packetItem.nbtData ?? null,
-    name: entry.name,
+    name: entryName,
   };
 }
 
@@ -253,7 +385,7 @@ export function toUpdateSlotItem(bot: any, packetItem: any) {
  * base, addition, result). Mutating the window instance before window_items / bindWindow
  * restores exact 40-slot alignment without importing prismarine-windows.
  */
-export function patchSmithingWindow1201(window: any) {
+export function patchSmithingWindow1201(window: WindowLike | null | undefined): boolean {
   if (!window || typeof window !== 'object') return false;
   const rawType = String(window.type ?? '').replace(/^minecraft:/, '');
   if (rawType !== 'smithing' && rawType !== 'smithing_table') return false;
@@ -272,10 +404,10 @@ export function patchSmithingWindow1201(window: any) {
 // Only packet payloads write these slots. An open container's player section
 // aliases 9..44; it is not a second copy of the player's inventory.
 export class PlayerSlots {
-  craftingSlots = new Map();
-  slots = new Map();
-  armorSlots = new Map();
-  slotRevisions = new Map();
+  craftingSlots = new Map<number, PlayerSlotEntry>();
+  slots = new Map<number, PlayerSlotEntry>();
+  armorSlots = new Map<number, PlayerSlotEntry>();
+  slotRevisions = new Map<number, number>();
   #revSeq = 0;
   #resetFloor = 0;
   #hydrated = false;
@@ -283,56 +415,56 @@ export class PlayerSlots {
   seq = 0;
   armorSeq = 0;
   windowGeneration = 0;
-  current: any = null;
-  closed: any = null;
+  current: PlayerWindowOwner | null = null;
+  closed: Partial<PlayerWindowOwner> | null = null;
   inventoryStateStale = false;
-  windowOwners = new WeakMap();
-  seenIds = new Set();
+  windowOwners = new WeakMap<WindowLike, number>();
+  seenIds = new Set<number>();
 
-  get revision() { return this.#revSeq; }
+  get revision(): number { return this.#revSeq; }
 
-  get hydrated() {
+  get hydrated(): boolean {
     return this.#hydrated;
   }
 
-  slotRevision(slot: any) {
+  slotRevision(slot: number): number {
     if (!Number.isInteger(slot)) return this.#resetFloor;
     return this.slotRevisions.get(slot) ?? this.#resetFloor;
   }
 
-  heldToolSnapshot(bot: any, opts: Record<string, any> = {}) {
+  heldToolSnapshot(bot: MineflayerBotLike | null | undefined, opts: { hand?: number | string; slot?: number | null } = {}): HeldToolSnapshot {
     return heldToolSnapshot(bot, this, opts);
   }
 
-  open(id: any) {
+  open(id: number): void {
     this.current = {
       id,
       generation: ++this.windowGeneration,
       needsContents: this.seenIds.has(id),
-      properties: new Map(),
+      properties: new Map<number, number>(),
     };
     this.seenIds.add(id);
     this.closed = null;
   }
 
-  bindWindow(window: any) {
+  bindWindow(window: WindowLike | null | undefined): void {
     patchSmithingWindow1201(window);
     if (!window || this.windowOwners.has(window)) return;
     if (!this.current) this.open(window.id);
     const current = this.current;
-    if (current.id !== window.id || current.window) return;
+    if (!current || current.id !== window.id || current.window) return;
     current.window = window;
     this.windowOwners.set(window, current.generation);
   }
 
-  setWindowProperty(windowId: any, property: any, value: any) {
+  setWindowProperty(windowId: number, property: number, value: number): boolean {
     if (!this.current || this.current.id !== windowId || !Number.isInteger(property)) return false;
-    this.current.properties ??= new Map();
+    this.current.properties ??= new Map<number, number>();
     this.current.properties.set(property, value);
     return true;
   }
 
-  close(window: any) {
+  close(window: WindowLike | null | undefined): void {
     if (window?.id === 0 && !this.current) {
       this.windowGeneration++;
       this.closed = null;
@@ -345,7 +477,7 @@ export class PlayerSlots {
     this.current = null;
   }
 
-  reset() {
+  reset(): void {
     this.windowGeneration++;
     this.current = this.closed = null;
     this.inventoryStateStale = false;
@@ -359,13 +491,14 @@ export class PlayerSlots {
     this.craftingSeq = 0;
   }
 
-  item(slot: any) {
-    if (slot >= 0 && slot <= 4) return this.craftingSlots.get(slot);
-    return (slot >= 5 && slot <= 8 ? this.armorSlots : this.slots).get(slot);
+  item(slot: number | null | undefined): PlayerSlotEntry | null {
+    if (slot == null) return null;
+    if (slot >= 0 && slot <= 4) return this.craftingSlots.get(slot) ?? null;
+    return (slot >= 5 && slot <= 8 ? this.armorSlots : this.slots).get(slot) ?? null;
   }
 
-  snapshotSlots({ includeCrafting = false, includeArmor = true }: Record<string, any> = {}) {
-    const out = new Map();
+  snapshotSlots({ includeCrafting = false, includeArmor = true }: { includeCrafting?: boolean; includeArmor?: boolean } = {}): Map<number, PlayerSlotEntry> {
+    const out = new Map<number, PlayerSlotEntry>();
     if (includeCrafting) {
       for (const [slot, entry] of this.craftingSlots) out.set(slot, structuredClone(entry));
     }
@@ -376,7 +509,11 @@ export class PlayerSlots {
     return out;
   }
 
-  apply(bot: any, packet: any, bulk: any) {
+  apply(
+    bot: MineflayerBotLike,
+    packet: SlotPacketLike,
+    bulk: boolean,
+  ): { inventory?: boolean; armor?: boolean; crafting?: boolean } {
     let start = 0;
     let end = 46;
     const player = packet.windowId === 0;
@@ -390,35 +527,37 @@ export class PlayerSlots {
       if (!window || (this.current ? bot.currentWindow !== window : bot.currentWindow != null)) return {};
       // Container IDs are recycled. A full list of the right shape starts the
       // new inventory stream; an isolated slot cannot establish that boundary.
-      if (bulk && packet.items.length !== window.slots.length) return {};
+      if (bulk && (!Array.isArray(packet.items) || packet.items.length !== window.slots.length)) return {};
       if (owner.needsContents && (!bulk || !this.current)) return {};
       owner.needsContents = false;
-      start = window.inventoryStart;
-      end = Math.min(start + 36, window.inventoryEnd);
+      start = window.inventoryStart ?? 0;
+      end = Math.min(start + 36, window.inventoryEnd ?? window.slots.length);
     }
 
     let inventory = false;
     let armor = false;
     let crafting = false;
-    const writeSlot = (slot: any, item: any) => {
+    const writeSlot = (slot: number, item: RawPacketSlotLike | null | undefined) => {
       const isCraft = slot <= 4;
       const isArmor = !isCraft && slot < 9;
       const ledger = isCraft ? this.craftingSlots : isArmor ? this.armorSlots : this.slots;
       const baseSeq = isCraft ? this.craftingSeq : isArmor ? this.armorSeq : this.seq;
       const count = item?.itemCount ?? 1;
       const present = Boolean(item && item.present !== false && item.itemId !== -1 && count > 0);
-      const name = present ? bot.registry?.items?.[item.itemId]?.name ?? null : null;
+      const regItem = present && item?.itemId != null ? bot.registry?.items?.[item.itemId] : undefined;
+      const name = typeof regItem?.name === 'string' ? regItem.name : null;
       const prev = ledger.get(slot);
-      let nextEntry = null;
-      if (present && (name || item.itemId != null)) {
+      let nextEntry: PlayerSlotEntry | null = null;
+      if (present && item && (name || item.itemId != null)) {
         const nbt = item.nbtData ?? item.nbt ?? null;
+        const dmg = extractItemDamage(nbt);
         nextEntry = {
           state: name ? 'known' : 'present_unknown',
-          itemId: item.itemId,
-          name,
+          ...(item.itemId != null ? { itemId: item.itemId } : {}),
+          ...(name != null ? { name } : {}),
           count,
           nbt,
-          damage: extractItemDamage(nbt),
+          ...(dmg != null ? { damage: dmg } : {}),
           seq: baseSeq + 1,
         };
         ledger.set(slot, nextEntry);
@@ -437,8 +576,8 @@ export class PlayerSlots {
       }
     };
 
-    const update = (index: any, item: any) => {
-      if (!Number.isInteger(index) || index < start || index >= end) return;
+    const update = (index: unknown, item: RawPacketSlotLike | null | undefined) => {
+      if (typeof index !== 'number' || !Number.isInteger(index) || index < start || index >= end) return;
       const slot = player ? index : 9 + index - start;
       writeSlot(slot, item);
     };
@@ -449,7 +588,8 @@ export class PlayerSlots {
       writeSlot(mappedSlot, packet.item);
       bot.inventory?.updateSlot?.(mappedSlot, toUpdateSlotItem(bot, packet.item));
     } else if (bulk) {
-      for (let i = start; i < end && i < packet.items.length; i++) update(i, packet.items[i]);
+      const items = packet.items ?? [];
+      for (let i = start; i < end && i < items.length; i++) update(i, items[i]);
     } else {
       update(packet.slot, packet.item);
     }
@@ -461,8 +601,8 @@ export class PlayerSlots {
     return { inventory, armor, crafting };
   }
 
-  totals() {
-    const result = Object.create(null);
+  totals(): Record<string, number> {
+    const result: Record<string, number> = Object.create(null);
     for (const entry of this.slots.values()) {
       if (entry.state !== 'present_unknown' && entry.name) {
         result[entry.name] = (result[entry.name] ?? 0) + entry.count;
@@ -471,7 +611,7 @@ export class PlayerSlots {
     return result;
   }
 
-  count(name: any, lastSlot = 45) {
+  count(name: string, lastSlot = 45): number {
     let count = 0;
     for (const [slot, entry] of this.slots) {
       if (slot <= lastSlot && entry.state !== 'present_unknown' && entry.name === name) count += entry.count;

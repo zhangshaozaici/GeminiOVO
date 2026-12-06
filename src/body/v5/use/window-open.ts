@@ -1,7 +1,17 @@
 import { EFFECT_CERTAINTY as FX } from '../../../contracts/index.js';
-import { blocked, normalizeUseResult, txnToUseResult } from './shared.js';
+import type { ConnectedMineflayerBotLike, UnknownRecord, Vec3Like } from '../../protocol/types.js';
+import {
+  blocked,
+  normalizeUseResult,
+  txnToUseResult,
+  type AbandonedWindowOpenMeta,
+  type ActionTxnWindowOpened,
+  type UseDriverLike,
+  type UseOpLike,
+  type UseResult,
+} from './shared.js';
 
-export function blockWindowFamily(name: any) {
+export function blockWindowFamily(name: string | null | undefined): string | null {
   if (!name) return null;
   if (name === 'chest' || name === 'trapped_chest' || name === 'ender_chest' || name === 'barrel') {
     return 'chest_9x';
@@ -16,7 +26,7 @@ export function blockWindowFamily(name: any) {
   return name;
 }
 
-export function entityWindowFamily(name: any) {
+export function entityWindowFamily(name: string | null | undefined): string | null {
   if (!name) return null;
   if (name === 'villager' || name === 'wandering_trader') return 'villager';
   if (name === 'chest_boat' || name === 'chest_minecart') return 'chest_9x';
@@ -34,7 +44,11 @@ export function entityWindowFamily(name: any) {
   return name;
 }
 
-export function closeAmbiguousWindow(driver: any, bot: any, windowOpened: any) {
+export function closeAmbiguousWindow(
+  driver: UseDriverLike,
+  bot: ConnectedMineflayerBotLike,
+  windowOpened: ActionTxnWindowOpened | null | undefined
+): void {
   const targetWin =
     bot?.currentWindow && (!windowOpened || bot.currentWindow.id === windowOpened.id)
       ? bot.currentWindow
@@ -51,7 +65,19 @@ export function closeAmbiguousWindow(driver: any, bot: any, windowOpened: any) {
   }
 }
 
-export async function prepareWindowOpenSafety(driver: any, op: any, { targetFamily, isSameTarget, timeoutMs }: Record<string, any>) {
+export async function prepareWindowOpenSafety(
+  driver: UseDriverLike,
+  op: UseOpLike,
+  {
+    targetFamily,
+    isSameTarget,
+    timeoutMs,
+  }: {
+    targetFamily: string | null;
+    isSameTarget: (prior: AbandonedWindowOpenMeta) => boolean;
+    timeoutMs: number;
+  }
+): Promise<{ ambiguousSameFamily: boolean; blockedResult: UseResult | null }> {
   const s = driver.session;
   const { bot, epoch } = op;
   if (!s) return { ambiguousSameFamily: false, blockedResult: null };
@@ -77,7 +103,7 @@ export async function prepareWindowOpenSafety(driver: any, op: any, { targetFami
   // Different target of the same family while an earlier open is unresolved:
   // flush TCP order via _syncWindow before setting expectingWindowOpen = true.
   const syncBudget = Math.min(250, Math.max(0, timeoutMs));
-  if (typeof bot?._syncWindow === 'function' && bot.inventory && syncBudget > 0) {
+  if (typeof bot?._syncWindow === 'function' && bot.inventory && syncBudget > 0 && driver.syncWindowOnce) {
     const syncRes = await driver.syncWindowOnce(bot.inventory, op, syncBudget);
     if (bot.currentWindow) {
       return { ambiguousSameFamily: false, blockedResult: blocked('window_busy') };
@@ -91,7 +117,7 @@ export async function prepareWindowOpenSafety(driver: any, op: any, { targetFami
   return { ambiguousSameFamily: true, blockedResult: null };
 }
 
-export function windowMatchesBlock(blockName: any, rawWindowType: any) {
+export function windowMatchesBlock(blockName: string | null | undefined, rawWindowType: unknown): boolean {
   if (rawWindowType == null) return true;
   const winType = String(rawWindowType).replace(/^minecraft:/, '');
   if (!winType) return true;
@@ -110,7 +136,10 @@ export function windowMatchesBlock(blockName: any, rawWindowType: any) {
   return winType === family || winType === blockName;
 }
 
-export function inspectChestWindowCapacity(bot: any, winOpened: any) {
+export function inspectChestWindowCapacity(
+  bot: ConnectedMineflayerBotLike | null | undefined,
+  winOpened: ActionTxnWindowOpened | null | undefined
+): { isDouble: boolean; explicitlySingle: boolean } {
   if (!winOpened) return { isDouble: false, explicitlySingle: false };
   const winType = typeof winOpened.type === 'string' ? winOpened.type.replace(/^minecraft:/, '') : null;
   const liveWin =
@@ -121,18 +150,32 @@ export function inspectChestWindowCapacity(bot: any, winOpened: any) {
   const slotCount = winOpened.slotCount;
   const explicitlySingle =
     winType === 'generic_9x3' ||
-    (Number.isInteger(invStart) && invStart < 54) ||
-    (Number.isInteger(slotCount) && slotCount < 90);
+    (typeof invStart === 'number' && Number.isInteger(invStart) && invStart < 54) ||
+    (typeof slotCount === 'number' && Number.isInteger(slotCount) && slotCount < 90);
   const isDouble =
     winType === 'generic_9x6' ||
-    (Number.isInteger(invStart) && invStart >= 54) ||
-    (Number.isInteger(slotCount) && slotCount >= 90);
+    (typeof invStart === 'number' && Number.isInteger(invStart) && invStart >= 54) ||
+    (typeof slotCount === 'number' && Number.isInteger(slotCount) && slotCount >= 90);
   return { isDouble, explicitlySingle };
 }
 
+export interface RunWindowOpenTxnOptions {
+  isWindowOpen: boolean;
+  targetFamily: string | null;
+  isSameTarget: (prior: AbandonedWindowOpenMeta) => boolean;
+  abandonedMeta: UnknownRecord;
+  matchesExpectedWindow?: ((winOpened: ActionTxnWindowOpened) => boolean) | null;
+  timeoutMs: number;
+  txnOpts: UnknownRecord;
+  sendFn: () => unknown;
+  partnerPos?: Vec3Like | null;
+  resolvePartnerPos?: ((winOpened: ActionTxnWindowOpened) => Vec3Like | null) | null;
+  onConfirmedWindowOpen?: ((winOpened: ActionTxnWindowOpened, partnerPos: Vec3Like | null) => void) | null;
+}
+
 export async function runWindowOpenTxn(
-  driver: any,
-  op: any,
+  driver: UseDriverLike,
+  op: UseOpLike,
   {
     isWindowOpen,
     targetFamily,
@@ -145,8 +188,8 @@ export async function runWindowOpenTxn(
     partnerPos = null,
     resolvePartnerPos = null,
     onConfirmedWindowOpen = null,
-  }: Record<string, any>
-) {
+  }: RunWindowOpenTxnOptions
+): Promise<UseResult> {
   const { bot, epoch } = op;
   let ambiguousSameFamily = false;
   if (isWindowOpen) {

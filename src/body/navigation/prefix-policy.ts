@@ -1,22 +1,91 @@
 import { edit, eligibleContinuousDry } from './corridor.js';
 import { stanceBucket, stanceCenter } from './stance-graph.js';
-import { computeAirMarginMs, estimateTimeToNearestAirMs, isPoseSubmerged } from '../world/work-quote.js';
+import {
+  computeAirMarginMs,
+  estimateTimeToNearestAirMs,
+  isPoseSubmerged,
+  type AirEscapeViewLike,
+  type SubmergedViewLike,
+} from '../world/work-quote.js';
+import type { NavEdgeLike, StancePos } from './types.js';
 
 export const SEGMENT_EDGES = 32;
 export const SEGMENT_CUTS = 6;
 
-export function isPillarEdge(e: any): boolean {
+export type PrefixStanceLike = StancePos;
+
+export interface PrefixEdgeLike extends StancePos {
+  from?: StancePos | null;
+  cost?: number;
+  motion?: string;
+  primitive?: string;
+  parkour?: unknown;
+  bridge?: unknown;
+  foothold?: unknown;
+  occupied?: boolean;
+  ice?: boolean;
+  toBreak?: readonly unknown[];
+  toPlace?: readonly unknown[];
+  toUse?: readonly unknown[];
+  cutWitness?: unknown;
+}
+
+const asNavEdge = (e: PrefixEdgeLike): NavEdgeLike => ({ ...e });
+
+export interface PrefixSpecLike {
+  maxDropDown: number;
+}
+
+export interface PrefixWitness {
+  kind: string;
+  to?: { x: number; y: number; z: number; medium?: string };
+  airMarginMs?: number;
+  portal?: string;
+  coeff?: number;
+  complete?: boolean;
+  [key: string]: unknown;
+}
+
+export interface PrefixMovesLike {
+  terrain?: (SubmergedViewLike & AirEscapeViewLike) | null;
+  airSupply?: number | null;
+  oxygenLevel?: number | null;
+  brakingSafe?(edge: PrefixEdgeLike): boolean;
+  landingSafe?(edge: PrefixEdgeLike): boolean;
+}
+
+export interface PrefixNodeLike {
+  g?: number;
+  prefixable?: boolean;
+  parent?: PrefixNodeLike | null;
+}
+
+export interface PrefixPlanLike {
+  path?: readonly PrefixEdgeLike[];
+  progressWitness?: PrefixWitness | null;
+  safePlacePrefix?: boolean;
+  goalKey?: unknown;
+}
+
+export interface PrefixSegmentResult<TEdge extends PrefixEdgeLike = PrefixEdgeLike> {
+  path: TEdge[];
+  safePrefix: boolean;
+  safePlacePrefix?: true;
+  witness: PrefixWitness;
+}
+
+export function isPillarEdge(e: { primitive?: string } | null | undefined): boolean {
   return e?.primitive === 'PillarUp' || e?.primitive === 'DigAndPillar';
 }
 
-export function classifyPrefixEdge(p: any, spec: any) {
+export function classifyPrefixEdge(p: PrefixEdgeLike, spec: PrefixSpecLike) {
   const dy = p.y - (p.from?.y ?? p.y);
   const natural = p.medium === 'water'
-    ? /^(swim_|dive)/.test(p.motion)
+    ? /^(swim_|dive)/.test(p.motion ?? '')
     : p.medium === 'climb'
       ? p.motion === 'climb'
       : Boolean(p.parkour || (dy >= -spec.maxDropDown && dy <= 1.25));
-  const dry = !edit(p) && !p.bridge && !p.foothold && !p.occupied && !p.ice && natural;
+  const dry = !edit(asNavEdge(p)) && !p.bridge && !p.foothold && !p.occupied && !p.ice && natural;
   const safePlace = Boolean(
     (p.bridge || p.primitive === 'PillarUp') &&
     !p.occupied && !p.ice &&
@@ -38,8 +107,12 @@ export function classifyPrefixEdge(p: any, spec: any) {
   };
 }
 
-export function waterPrefixMargin(moves: any, path: any, node: any): number | null {
-  if (!path?.some((e: any) => e.medium === 'water')) return null;
+export function waterPrefixMargin(
+  moves: PrefixMovesLike | null | undefined,
+  path: readonly PrefixEdgeLike[] | null | undefined,
+  node: PrefixNodeLike | null | undefined
+): number | null {
+  if (!path?.some((e) => e.medium === 'water')) return null;
   const t = moves?.terrain;
   const airSupply = moves?.airSupply ?? null;
   const oxygenLevel = moves?.oxygenLevel ?? null;
@@ -51,9 +124,9 @@ export function waterPrefixMargin(moves: any, path: any, node: any): number | nu
       }
     }
     const tail = path.at(-1);
-    const tailSubmerged = isPoseSubmerged(t, { feet: stanceCenter(tail), eyeHeight: 1.62 });
+    const tailSubmerged = tail ? isPoseSubmerged(t, { feet: stanceCenter(tail), eyeHeight: 1.62 }) : false;
     if (!submergedMs && !tailSubmerged) return Infinity;
-    const timeToNearestAirMs = tailSubmerged
+    const timeToNearestAirMs = tailSubmerged && tail
       ? estimateTimeToNearestAirMs(t, stanceCenter(tail), { eyeHeight: 1.62 })
       : 0;
     return computeAirMarginMs({ airSupply, oxygenLevel, approachMs: submergedMs, expectedMs: 0, receiptTailMs: 0, timeToNearestAirMs });
@@ -61,28 +134,52 @@ export function waterPrefixMargin(moves: any, path: any, node: any): number | nu
   return computeAirMarginMs({ airSupply, oxygenLevel, approachMs: node?.g ?? 0, expectedMs: 0, receiptTailMs: 0, timeToNearestAirMs: 0 });
 }
 
-export function isAllowedPrefixEditWitness(plan: any): boolean {
+export function isAllowedPrefixEditWitness(plan: PrefixPlanLike | null | undefined): boolean {
   const kind = plan?.progressWitness?.kind;
   if (kind === 'witnessed_cut') return true;
   if (plan?.safePlacePrefix === true && (kind === 'witnessed_place' || kind === 'witnessed_cut_place')) return true;
   return false;
 }
 
-export function canAdvancePrefix(plan: any, triedExit: (from: any, to: any, goalKey?: any) => boolean, edgeHasEdit: (e: any) => boolean): boolean {
+export function canAdvancePrefix(
+  plan: PrefixPlanLike | null | undefined,
+  triedExit: (from: PrefixStanceLike | null | undefined, to: PrefixStanceLike, goalKey?: unknown) => boolean,
+  edgeHasEdit: (e: PrefixEdgeLike) => boolean
+): boolean {
   const tail = plan?.path?.at(-1);
   const witness = plan?.progressWitness;
   return Boolean(
     tail &&
     witness &&
-    !plan.path.some((e: any) => triedExit(e.from, e, plan.goalKey)) &&
-    (!plan.path.some(edgeHasEdit) || isAllowedPrefixEditWitness(plan)) &&
-    (!witness.to || !triedExit(tail, witness.to, plan.goalKey))
+    !plan?.path?.some((e) => triedExit(e.from, e, plan.goalKey)) &&
+    (!plan?.path?.some(edgeHasEdit) || isAllowedPrefixEditWitness(plan)) &&
+    (!witness.to || !triedExit(tail, witness.to, plan?.goalKey))
   );
 }
 
-export function evaluatePrefixSegment(
-  node: any,
-  witness: any,
+export interface EvaluatePrefixOptions<
+  TEdge extends PrefixEdgeLike = PrefixEdgeLike,
+  TNode extends PrefixNodeLike = PrefixNodeLike
+> {
+  anchored: PrefixStanceLike;
+  spec: PrefixSpecLike;
+  moves: PrefixMovesLike;
+  h: (edge: TEdge) => number;
+  startH: number;
+  next?: TEdge | null;
+  allowSafePlace?: boolean;
+  allowClosedCut?: boolean;
+  battle?: boolean;
+  triedExit?: (from: PrefixStanceLike | null | undefined, to: PrefixStanceLike) => boolean;
+  searchPath: (node: TNode) => TEdge[];
+}
+
+export function evaluatePrefixSegment<
+  TEdge extends PrefixEdgeLike = PrefixEdgeLike,
+  TNode extends PrefixNodeLike = PrefixNodeLike
+>(
+  node: TNode | null | undefined,
+  witness: PrefixWitness,
   {
     anchored,
     spec,
@@ -95,11 +192,11 @@ export function evaluatePrefixSegment(
     battle = false,
     triedExit = () => false,
     searchPath,
-  }: Record<string, any>
-) {
+  }: EvaluatePrefixOptions<TEdge, TNode>
+): PrefixSegmentResult<TEdge> | null {
   if (battle || !node?.prefixable || !node.parent) return null;
   const route = searchPath(node);
-  const path: any[] = [];
+  const path: TEdge[] = [];
   const visited = new Set([stanceBucket(anchored)]);
   let cuts = 0;
   for (const e of route) {
@@ -113,9 +210,9 @@ export function evaluatePrefixSegment(
   }
   while (
     path.length &&
-    eligibleContinuousDry(path.at(-1), spec.maxDropDown) &&
+    eligibleContinuousDry(asNavEdge(path.at(-1)!), spec.maxDropDown) &&
     moves.brakingSafe &&
-    !moves.brakingSafe(path.at(-1))
+    !moves.brakingSafe(path.at(-1)!)
   ) {
     path.pop();
   }
@@ -130,7 +227,7 @@ export function evaluatePrefixSegment(
   ) {
     return null;
   }
-  const to = onward && { x: onward.x, y: onward.y, z: onward.z, medium: onward.medium };
+  const to = onward ? { x: onward.x, y: onward.y, z: onward.z, medium: onward.medium } : undefined;
   const hasCuts = path.some((e) => e.cutWitness || (e.toBreak?.length ?? 0) > 0);
   const hasPlace = path.some((e) => (e.toPlace?.length ?? 0) > 0);
   const tailProgressed = startH <= 0.1 || h(tail) < startH - 0.1;
@@ -159,7 +256,7 @@ export function evaluatePrefixSegment(
   } else if (hasCuts) {
     // Allow closed-node bestSoFarCut (onward === null) when net progress is proven on safe ground.
     if (onward) {
-      if (onward.bridge || onward.foothold || (edit(onward) && !onward.cutWitness && onward.primitive !== 'DigAndPillar')) {
+      if (onward.bridge || onward.foothold || (edit(asNavEdge(onward)) && !onward.cutWitness && onward.primitive !== 'DigAndPillar')) {
         return null;
       }
       if (!tailProgressed && h(onward) >= startH) return null;
@@ -174,20 +271,20 @@ export function evaluatePrefixSegment(
 
   const air = waterPrefixMargin(moves, path, node);
   if (air !== null && air <= 0) return null;
-  const finalWitness = air !== null
+  const finalWitness: PrefixWitness = air !== null
     ? (!hasCuts && !hasPlace
         ? { ...witness, kind: 'water_oxygen', airMarginMs: air }
         : { ...witness, airMarginMs: air })
     : witness;
   return {
     path,
-    safePrefix: !hasPlace && !hasCuts && path.every((e) => eligibleContinuousDry(e, spec.maxDropDown)),
-    ...(safePlacePrefix && { safePlacePrefix: true }),
+    safePrefix: !hasPlace && !hasCuts && path.every((e) => eligibleContinuousDry(asNavEdge(e), spec.maxDropDown)),
+    ...(safePlacePrefix && { safePlacePrefix: true as const }),
     witness: finalWitness,
   };
 }
 
-interface FrontierNode {
+export interface FrontierNode {
   key: unknown;
   h: number;
   g: number;
@@ -204,11 +301,11 @@ interface FrontierNode {
 const compareFrontierNodes = (a: FrontierNode, b: FrontierNode) => a.h - b.h || a.g - b.g || a.order - b.order;
 const isDryFrontierNode = (node: FrontierNode | null) => Boolean(node?.parent?.unwritten ?? node?.unwritten);
 
-function insertSortedBounded(
-  items: FrontierNode[],
+function insertSortedBounded<T extends FrontierNode>(
+  items: T[],
   keys: Set<unknown>,
   allKeys: Set<unknown>,
-  node: FrontierNode,
+  node: T,
   capacity: number
 ) {
   const n = items.length;
@@ -237,7 +334,12 @@ function insertSortedBounded(
   }
 }
 
-function pruneBucket(items: FrontierNode[], keys: Set<unknown>, allKeys: Set<unknown>, isValid: (n: FrontierNode) => boolean) {
+function pruneBucket<T extends FrontierNode>(
+  items: T[],
+  keys: Set<unknown>,
+  allKeys: Set<unknown>,
+  isValid: (n: T) => boolean
+) {
   for (let i = 0; i < items.length;) {
     const node = items[i];
     if (!isValid(node)) {
@@ -250,10 +352,10 @@ function pruneBucket(items: FrontierNode[], keys: Set<unknown>, allKeys: Set<unk
   }
 }
 
-function mergeSortedBuckets(a: FrontierNode[], b: FrontierNode[]) {
+function mergeSortedBuckets<T extends FrontierNode>(a: T[], b: T[]): T[] {
   if (!a.length) return b.slice();
   if (!b.length) return a.slice();
-  const out = new Array<FrontierNode>(a.length + b.length);
+  const out = new Array<T>(a.length + b.length);
   let i = 0, j = 0, k = 0;
   while (i < a.length && j < b.length) {
     out[k++] = compareFrontierNodes(a[i], b[j]) <= 0 ? a[i++] : b[j++];
@@ -263,11 +365,11 @@ function mergeSortedBuckets(a: FrontierNode[], b: FrontierNode[]) {
   return out;
 }
 
-export class BoundedFrontierTracker {
+export class BoundedFrontierTracker<T extends FrontierNode = FrontierNode> {
   capacity: number;
-  dryItems: FrontierNode[];
+  dryItems: T[];
   dryKeys: Set<unknown>;
-  editItems: FrontierNode[];
+  editItems: T[];
   editKeys: Set<unknown>;
   keys: Set<unknown>;
 
@@ -280,11 +382,11 @@ export class BoundedFrontierTracker {
     this.keys = new Set();
   }
 
-  get items(): FrontierNode[] {
+  get items(): T[] {
     return mergeSortedBuckets(this.dryItems, this.editItems);
   }
 
-  offer(node: FrontierNode) {
+  offer(node: T) {
     if (!node || !node.prefixable || !node.parent) return;
     if (this.keys.has(node.key)) this.remove(node.key);
     if (isDryFrontierNode(node)) {
@@ -306,7 +408,7 @@ export class BoundedFrontierTracker {
     }
   }
 
-  candidates(isValid: (n: FrontierNode) => boolean, activeNode: FrontierNode | null = null, { dryOnly = false } = {}): FrontierNode[] {
+  candidates(isValid: (n: T) => boolean, activeNode: T | null = null, { dryOnly = false } = {}): T[] {
     pruneBucket(this.dryItems, this.dryKeys, this.keys, isValid);
     if (!dryOnly) pruneBucket(this.editItems, this.editKeys, this.keys, isValid);
     const out = dryOnly ? this.dryItems.slice() : mergeSortedBuckets(this.dryItems, this.editItems);

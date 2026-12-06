@@ -1,4 +1,11 @@
 import { ERROR_CODES as E, ContractError } from '../../contracts/index.js';
+import type {
+  ActiveReflexLeaseLike,
+  ActiveReflexSnapshot,
+  StopLatchOptions,
+  StopLatchSnapshot,
+  StopLatchStopOptions,
+} from './types.js';
 
 /**
  * Six-tier arbitration priority scale (lowest integer = highest priority).
@@ -17,8 +24,11 @@ export const AUTONOMY_TIERS = Object.freeze({
  */
 export const FATAL_HAZARDS = Object.freeze(new Set(['lava', 'fire', 'suffocation', 'drowning']));
 
-export function snapshotActiveReflex(lease: any, epoch: any) {
-  if (!lease || lease.epoch !== epoch || lease.signal?.aborted || !['reflex', 'fall-water'].includes(lease.jobId)) return null;
+export function snapshotActiveReflex(
+  lease: ActiveReflexLeaseLike | null | undefined,
+  epoch: unknown,
+): ActiveReflexSnapshot | null {
+  if (!lease || lease.epoch !== epoch || lease.signal?.aborted || !['reflex', 'fall-water'].includes(lease.jobId ?? '')) return null;
   return { tier: lease.tier, action: lease.action, hazard: lease.hazard ?? null, target: lease.target ?? null };
 }
 
@@ -32,16 +42,16 @@ export class StopLatch {
   declare _clock: () => number;
   declare autonomyMode: string;
   declare haltOrigin: string;
-  declare haltQuerySeq: any;
+  declare haltQuerySeq: number | null;
   declare stopGeneration: number;
   declare haltedAt: number | null;
   declare lastStopAt: number;
   declare cognitiveAllowed: boolean;
-  declare lastLifecycleEvent: any;
+  declare lastLifecycleEvent: string | null;
   declare _lifecycleSeq: number;
   declare _commandSeq: number;
 
-  constructor({ clock = Date.now, halted = false, autonomyMode = null, haltOrigin = 'none', haltQuerySeq = null }: Record<string, any> = {}) {
+  constructor({ clock = Date.now, halted = false, autonomyMode = null, haltOrigin = 'none', haltQuerySeq = null }: StopLatchOptions = {}) {
     this._clock = clock;
     const initialHalted = autonomyMode !== null ? autonomyMode === 'halted' : Boolean(halted);
     this.autonomyMode = initialHalted ? 'halted' : 'active';
@@ -58,15 +68,15 @@ export class StopLatch {
     });
   }
 
-  get halted() {
+  get halted(): boolean {
     return this.autonomyMode === 'halted';
   }
 
-  set halted(value) {
+  set halted(value: boolean) {
     this.autonomyMode = value ? 'halted' : 'active';
   }
 
-  stop(now = this._clock(), { origin = 'tool_stop', querySeq = null }: Record<string, any> = {}) {
+  stop(now = this._clock(), { origin = 'tool_stop', querySeq = null }: StopLatchStopOptions = {}): number {
     if (!Number.isFinite(now)) {
       throw new ContractError(E.BAD_ARGUMENT, 'StopLatch.stop(now) requires a finite timestamp.');
     }
@@ -91,7 +101,7 @@ export class StopLatch {
     return this.stopGeneration;
   }
 
-  cancelTask(now = this._clock()) {
+  cancelTask(now = this._clock()): number {
     if (!Number.isFinite(now)) {
       throw new ContractError(E.BAD_ARGUMENT, 'StopLatch.cancelTask(now) requires a finite timestamp.');
     }
@@ -103,7 +113,7 @@ export class StopLatch {
   /**
    * Lifecycle transitions (death/respawn/dimension) never silently unlock a halted StopLatch.
    */
-  onLifecycle(event: any, now?: any) {
+  onLifecycle(event: string | null | undefined, now?: number | null): StopLatchSnapshot {
     this.lastLifecycleEvent = event ?? null;
     this._lifecycleSeq += 1;
     if (now !== undefined && now !== null) {
@@ -118,7 +128,7 @@ export class StopLatch {
   /**
    * Permits an explicit new user command (COGNITIVE_TASK) while keeping background autonomy halted.
    */
-  allowCognitiveTask() {
+  allowCognitiveTask(): void {
     this.cognitiveAllowed = true;
     this._commandSeq += 1;
   }
@@ -126,7 +136,7 @@ export class StopLatch {
   /**
    * Explicitly resumes all autonomous tiers while preserving lastStopAt fencing.
    */
-  resumeAutonomy() {
+  resumeAutonomy(): void {
     this.autonomyMode = 'active';
     this.haltOrigin = 'none';
     this.haltQuerySeq = null;
@@ -134,7 +144,7 @@ export class StopLatch {
     this.cognitiveAllowed = true;
   }
 
-  snapshot() {
+  snapshot(): StopLatchSnapshot {
     return {
       autonomyMode: this.autonomyMode,
       haltOrigin: this.haltOrigin,

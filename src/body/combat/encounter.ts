@@ -5,7 +5,7 @@ import { deriveOperationContext } from '../action-txn.js';
 import { ANCHOR_KINDS, isWithinLeash } from '../autonomy-stack.js';
 import { OFFHAND_SLOT, itemVariantKey } from '../inventory/capacity.js';
 import { equipmentSlots, handSlot } from '../inventory/player-slots.js';
-import { chooseFood } from '../policies.js';
+import { chooseFood, type FoodDefLike } from '../policies.js';
 import { ALWAYS_EDIBLE_FOODS } from '../survival/food-catalog.js';
 import { distance } from '../navigation/terrain.js';
 import {
@@ -19,7 +19,7 @@ import { notSent } from '../placement-verifier.js';
 import { COMBAT_EAT_MS, decideCombat, evaluateCombatEatPreemption, isEscapeDisposition, planRecoveryWalk, SHIELD_WARMUP_MS } from './defense-planner.js';
 import { bindEpisodeCache, buildFullCombatKit, createCombatEpisodeStore, observeEpisodeShield, unreachableForEpisode } from './defense-adapter.js';
 import { verifiedStep } from './footwork.js';
-import { combatEpisodeEvidence } from './evidence.js';
+import { combatEpisodeEvidence, type CombatEvidenceRouter, type CombatEvidenceSessionLike, type CombatEvidenceTracker } from './evidence.js';
 import {
   AttackRechargeTracker,
   checkMeleeSweep,
@@ -43,9 +43,266 @@ import {
 import {
   buildCombatSnapshot, COMBAT_TICK_MS, eligibleCombatTarget,
   eye, isCreeperFusing, isRangedThreatEntity, sampleHostileProjectiles,
+  type UnreachableTargetCache,
 } from './targeting.js';
+import type {
+  ActiveEatState,
+  CombatAttemptRecord,
+  CombatBotLike,
+  CombatContact,
+  CombatDecision,
+  CombatEntityLike,
+  CombatEpisodeStore,
+  CombatItemLike,
+  CombatLedgerLike,
+  CombatTerrainLike,
+  DamageWindowLike,
+  EntitiesByNameLike,
+  EquipmentMapLike,
+  FootworkStep,
+  FunctionalCombatItem,
+  RangedWeaponChoice,
+  RecentAttackersLike,
+  StepEvaluator,
+  ThreatSampleLike,
+  UnreachableRecordOpts,
+  Vec3Like,
+} from './types.js';
 
 const RANGED_WEAPONS = new Set(['bow', 'crossbow']);
+
+export interface SelectCombatModeOptions {
+  mode?: string;
+  target?: CombatEntityLike | null;
+  dist?: number;
+  hasLos?: boolean;
+  hasRangedWeapon?: boolean;
+  hasAmmo?: boolean;
+  targetUnreachable?: boolean;
+}
+
+export interface CombatModeSelection {
+  mode: 'melee' | 'ranged' | 'blocked';
+  reason: string;
+}
+
+export interface FindBestRangedWeaponOptions {
+  bot?: CombatBotLike | null;
+  ledger?: CombatLedgerLike | null;
+  held?: CombatItemLike | null;
+}
+
+export interface CombatLeashLike {
+  pos?: Vec3Like | null;
+  radius?: number;
+  dimension?: string | null;
+  worldProfile?: string | null;
+  profile?: string | null;
+  kind?: string | null;
+  epoch?: number | null;
+  stopGeneration?: number | null;
+}
+
+export interface CombatPrepResultLike {
+  ok: boolean;
+  mutated?: boolean;
+  completed?: readonly { op?: string }[];
+  status?: string;
+  effects?: string;
+  dispatch?: string;
+  reason?: string;
+  prepFailedStep?: unknown;
+}
+
+export interface CombatActiveHoldLike {
+  epoch?: number;
+  hand?: number | string;
+  slot?: number | null;
+  itemName?: string | null;
+  isBow?: boolean;
+  quickBarSlot?: number | null;
+  release?: () => unknown;
+}
+
+export interface CombatEncounterSessionLike extends CombatEvidenceSessionLike {
+  attackers?: Map<number, { at: number; entity?: unknown }> | null;
+  attackSpeedAttr?: number | Record<string, unknown> | null;
+  lastSwingAt?: number | null;
+  lastEquipAt?: number | null;
+  _combatEpisodeStore?: unknown;
+  combatPrepActive?: boolean;
+  shieldRaised?: boolean;
+  shieldRaisedAt?: number | null;
+  shieldWarmupMs?: number;
+  entitySpawnKeys?: { get: (id: number) => string | undefined } | null;
+  absorption?: number;
+  damageTracker?: { snapshot: (now: number) => DamageWindowLike } | null;
+  lastThreatSample?: ThreatSampleLike | Record<string, unknown> | null;
+}
+
+export interface CombatEncounterAutonomyLike {
+  combatEpisodeStore?: CombatEpisodeStore;
+  unreachableCache?: UnreachableTargetCache;
+  combatRecovering?(epoch: number, generation: number): boolean;
+  attachCombat?(owner: EncounterFightHandle): (() => void) | void;
+  recordCombatRecovery?(recovering: boolean, epoch: number, generation: number): void;
+  recordUnreachableTarget?(opts: UnreachableRecordOpts): unknown;
+}
+
+export interface CombatEncounterDriverLike {
+  session?: CombatEncounterSessionLike | null;
+  epoch?: number;
+  stopGeneration?: number;
+  data?: {
+    entitiesByName?: EntitiesByNameLike;
+    foodsByName?: Record<string, FoodDefLike | undefined>;
+  } | null;
+  profile?: {
+    name?: string | null;
+    defensiveEditAllowance?: number;
+  } | null;
+  ledger?: CombatLedgerLike | null;
+  autonomy?: CombatEncounterAutonomyLike | null;
+  combatStepEvaluator?: StepEvaluator;
+  _activeHold?: CombatActiveHoldLike | null;
+  _hostArbiter?: {
+    revoking?: boolean;
+    lease?: { signal?: AbortSignal; epoch?: number } | null;
+  } | null;
+  controls?: { signal?: AbortSignal } | null;
+  stopLatch?: { halted?: boolean } | null;
+  worldQuery?: {
+    localSectionRev?(pos: Vec3Like, radius?: number): number;
+    sectionRev?: number;
+  } | null;
+  on?(event: string, listener: (packet: unknown) => void): unknown;
+  off?(event: string, listener: (packet: unknown) => void): unknown;
+  activeLeash?(bot: CombatBotLike): CombatLeashLike | null | undefined;
+  authoritativeItems?(bot: CombatBotLike): CombatItemLike[];
+  recentAttackers?(session: CombatEncounterSessionLike, bot: CombatBotLike, now: number): RecentAttackersLike;
+  executePrepSteps?(
+    op: CombatEncounterOpLike,
+    steps: readonly unknown[],
+    opts?: { defaultEntity?: CombatEntityLike | null },
+  ): Promise<CombatPrepResultLike>;
+  equip(item: CombatItemLike, op: CombatEncounterOpLike): Promise<unknown>;
+  _unequipHand?(op: CombatEncounterOpLike): Promise<unknown>;
+  terrain?(): CombatTerrainLike | null | undefined;
+  geometry(): {
+    entityDistance(pose: unknown, entity: CombatEntityLike): { distance: number; visible: boolean };
+  };
+  workPose(): unknown;
+  itemCooldownRemainingMs?(name: string, now: number): number;
+  ownAirSupply?(bot: CombatBotLike): number | null | undefined;
+  v5Use(args: Record<string, unknown>, op: CombatEncounterOpLike): Promise<unknown>;
+  markRelated?(entity: CombatEntityLike): void;
+  aimOnWire?(targetPt: Vec3Like, op: CombatEncounterOpLike): Promise<unknown>;
+}
+
+export interface CombatMutationRecordLike {
+  markInput(): void;
+  beginMutation(meta: { kind: string; slot: number | null }): unknown;
+  confirmMutation(token: unknown): void;
+  rejectMutation(token: unknown, reason: string): void;
+}
+
+export interface CombatEncounterOpLike {
+  bot: CombatBotLike;
+  guard: () => void;
+  signal: AbortSignal;
+  epoch: number;
+  stopGeneration?: number;
+  deadline?: number;
+  isReflex?: boolean;
+  mutationRecord?: CombatMutationRecordLike | null;
+  markFirstInput?: () => void;
+  _mutated?: boolean;
+  _dispatched?: boolean;
+  _onDispatched?: () => void;
+  [key: string]: unknown;
+}
+
+export interface CombatEncounterOptions {
+  radius?: number;
+  maxHits?: number;
+  mode?: string;
+  timeoutMs?: number;
+  entityId?: number | string | null;
+  targetId?: number | string | null;
+  reflexTargetId?: number | string | null;
+  target?: string | null;
+  leash?: CombatLeashLike | null;
+  stepEvaluator?: StepEvaluator;
+  prep?: readonly unknown[];
+  itemRef?: unknown;
+  enableCombatEat?: boolean;
+  defensiveEditAllowance?: number;
+}
+
+export interface CombatEncounterConstructorInput {
+  driver?: CombatEncounterDriverLike;
+  op?: CombatEncounterOpLike;
+  opts?: CombatEncounterOptions;
+  clock?: () => number;
+  waitTick?: (signal?: AbortSignal) => Promise<unknown>;
+}
+
+interface EncounterPreviewDecision extends CombatDecision {
+  live: CombatEntityLike | null;
+  mode: CombatModeSelection | null;
+  rangedWeapon: RangedWeaponChoice | null;
+  food: FunctionalCombatItem | null;
+  terrain: CombatTerrainLike | null | undefined;
+  localSectionRev: number;
+}
+
+interface EncounterFightHandle {
+  epoch: number;
+  generation: number;
+  tracker: CombatEvidenceRouter;
+  closed: Set<number | string>;
+  preview: () => EncounterPreviewDecision | null;
+}
+
+interface RangedDebitPool {
+  read: () => number | null;
+  count: number | null;
+  pending: unknown[];
+}
+
+interface RangedDebitTracker {
+  close: () => void;
+  dispatch: (weapon: CombatItemLike | null | undefined, loaded: boolean, send: () => unknown) => unknown;
+}
+
+interface ExecuteRangedCycleInput {
+  bot: CombatBotLike & { entity: CombatEntityLike & { position: Vec3Like } };
+  driver: CombatEncounterDriverLike;
+  guard: () => void;
+  deadline: number;
+  epoch: number;
+  live: CombatEntityLike & { id: number | string; position: Vec3Like };
+  weaponItem: CombatItemLike | null | undefined;
+  tracker: CombatEvidenceTracker;
+  tick: () => Promise<void>;
+  recordInput: () => void;
+  rangedDebits: RangedDebitTracker | null;
+  shouldYield: () => boolean;
+}
+
+type RangedCycleResult =
+  | { fired: true; attempt: CombatAttemptRecord; flightMs: number }
+  | { fired: false; retry?: boolean; blockedReason?: string; canFallbackMelee?: boolean };
+
+function isCombatEpisodeStore(value: unknown): value is CombatEpisodeStore {
+  return value !== null && typeof value === 'object' && 'fuseTracker' in value && 'failedTactics' in value;
+}
+
+function readErrorDetails(err: unknown): Record<string, unknown> | null {
+  if (err === null || typeof err !== 'object' || !('details' in err)) return null;
+  const d = (err as { details?: unknown }).details;
+  return d !== null && typeof d === 'object' ? (d as Record<string, unknown>) : null;
+}
 
 /**
  * Selects active combat mode (`melee` vs `ranged`) for `mode: 'melee' | 'ranged' | 'auto'`.
@@ -58,7 +315,7 @@ export function selectCombatMode({
   hasRangedWeapon = false,
   hasAmmo = false,
   targetUnreachable = false,
-}: Record<string, any> = {}) {
+}: SelectCombatModeOptions = {}): CombatModeSelection {
   if (mode === 'melee') return { mode: 'melee', reason: 'explicit_melee' };
   if (mode === 'ranged') {
     if (!hasRangedWeapon) return { mode: 'blocked', reason: 'missing_ranged_weapon' };
@@ -81,8 +338,11 @@ export function selectCombatMode({
   return { mode: 'melee', reason: 'auto_melee' };
 }
 
-export function findBestRangedWeapon(items: any[] = [], { bot = null, ledger = null, held = null }: Record<string, any> = {}) {
-  const candidates = [];
+export function findBestRangedWeapon(
+  items: readonly (CombatItemLike | null | undefined)[] = [],
+  { bot = null, ledger = null, held = null }: FindBestRangedWeaponOptions = {},
+): RangedWeaponChoice | null {
+  const candidates: RangedWeaponChoice[] = [];
   for (const item of items ?? []) {
     if (!item || typeof item.name !== 'string') continue;
     const clean = item.name.replace(/^minecraft:/, '').toLowerCase();
@@ -112,56 +372,63 @@ export function findBestRangedWeapon(items: any[] = [], { bot = null, ledger = n
       (clean === 'bow' ? 20 : 15) +
       (isHeld ? 5 : 0) +
       enchBonus;
-    candidates.push({ item, name: clean, loaded, isHeld, score });
+    candidates.push({ item: { ...item, name: item.name }, name: clean, loaded, isHeld, score });
   }
   candidates.sort((a, b) => b.score - a.score || (a.item.slot ?? 99) - (b.item.slot ?? 99));
   return candidates[0] ?? null;
 }
 
-const samePoint = (a: any, b: any) => a && b && Math.hypot(a.x - b.x, a.z - b.z) <= 0.18;
+const samePoint = (a: Vec3Like | null | undefined, b: Vec3Like | null | undefined): boolean =>
+  Boolean(a && b && Math.hypot(a.x - b.x, a.z - b.z) <= 0.18);
 
-function chooseFocus(candidates: any, previous: any) {
-  const score = (c: any) => c.reach + (c.los ? 0 : 4) - (c.diving ? 2 : 0) -
+function chooseFocus(candidates: readonly CombatContact[], previous: number | string | null | undefined): CombatContact | null {
+  const score = (c: CombatContact) => c.reach + (c.los ? 0 : 4) - (c.diving ? 2 : 0) -
     (c.fuse?.active && c.dist < c.fuse.radius ? 5 : 0) - (c.entity.id === previous ? 1.25 : 0);
-  return candidates.reduce((best: any, c: any) => !best || score(c) < score(best) ? c : best, null);
+  return candidates.reduce<CombatContact | null>((best, c) => !best || score(c) < score(best) ? c : best, null);
 }
 
 // Observe debit receipts through the flight window; don't stop moving to wait for inventory.
-function trackRangedDebits(driver: any, { mutationRecord, bot, epoch }: Record<string, any>) {
+function trackRangedDebits(driver: CombatEncounterDriverLike, { mutationRecord, bot, epoch }: CombatEncounterOpLike): RangedDebitTracker | null {
   if (!mutationRecord) return null;
-  const { ledger } = driver, dimension = bot.game?.dimension;
-  const pools = new Map();
-  const looseAmmo = () => [...ARROW_ITEM_NAMES, 'firework_rocket'].reduce((n, name) => n + ledger.count(name), 0);
-  const settle = (packet: any) => {
+  const ledger = driver.ledger;
+  if (!ledger) return null;
+  const dimension = bot.game?.dimension;
+  const pools = new Map<number | string | null, RangedDebitPool>();
+  const looseAmmo = () => [...ARROW_ITEM_NAMES, 'firework_rocket'].reduce((n, name) => n + (ledger.count?.(name) ?? 0), 0);
+  const settle = (rawPacket: unknown) => {
+    if (rawPacket === null || typeof rawPacket !== 'object') return;
+    const packet = rawPacket as { epoch?: unknown; dimension?: unknown };
     if (packet.epoch !== epoch || packet.dimension !== dimension) return;
     for (const [key, pool] of pools) {
       const count = pool.read();
       if (count == null) continue;
-      for (let debit = pool.count - count; debit > 0 && pool.pending.length; debit--) {
+      const prevCount = pool.count ?? count;
+      for (let debit = prevCount - count; debit > 0 && pool.pending.length; debit--) {
         mutationRecord.confirmMutation(pool.pending.shift());
       }
       pool.count = count;
       if (!pool.pending.length) pools.delete(key);
     }
   };
-  driver.on('serverInventory', settle);
+  driver.on?.('serverInventory', settle);
   return {
-    close: () => driver.off('serverInventory', settle),
-    dispatch(weapon: any, loaded: any, send: any) {
+    close: () => driver.off?.('serverInventory', settle),
+    dispatch(weapon, loaded, send) {
       if (!loaded && (bot.game?.gameMode === 'creative' ||
-        weapon?.name === 'bow' && getItemEnchantLevel(weapon, 'infinity') > 0 &&
-        !ledger.count('spectral_arrow') && !ledger.count('tipped_arrow'))) return send();
+        (weapon?.name === 'bow' && getItemEnchantLevel(weapon, 'infinity') > 0 &&
+          !(ledger.count?.('spectral_arrow') ?? 0) && !(ledger.count?.('tipped_arrow') ?? 0)))) return send();
 
-      const slot = handSlot(bot), key = loaded ? slot : 'loose';
+      const slot = handSlot(bot);
+      const key: number | string | null = loaded ? slot : 'loose';
       const read = loaded ? () => {
-        const item = ledger.item(slot);
+        const item = slot != null ? ledger.item?.(slot) : null;
         return item?.name === 'crossbow' ? Number(isCrossbowLoaded(item)) : null;
       } : looseAmmo;
       const pool = pools.get(key) ?? { read, count: read(), pending: [] };
       const token = mutationRecord.beginMutation({ kind: 'ranged_ammo', slot });
       pool.pending.push(token);
       pools.set(key, pool);
-      const reject = (reason: any) => {
+      const reject = (reason: string) => {
         const index = pool.pending.indexOf(token);
         if (index < 0) return;
         pool.pending.splice(index, 1);
@@ -172,8 +439,11 @@ function trackRangedDebits(driver: any, { mutationRecord, bot, epoch }: Record<s
         const sent = send();
         if (sent === false) reject('send_declined');
         return sent;
-      } catch (err: any) {
-        if (err?.details?.dispatch === 'notSent') reject(err.details.reason ?? 'not_sent');
+      } catch (err: unknown) {
+        const details = readErrorDetails(err);
+        if (details?.dispatch === 'notSent') {
+          reject(typeof details.reason === 'string' ? details.reason : 'not_sent');
+        }
         throw err;
       }
     },
@@ -181,14 +451,19 @@ function trackRangedDebits(driver: any, { mutationRecord, bot, epoch }: Record<s
 }
 
 export class CombatEncounter {
-  driver: any;
-  op: any;
-  opts: Record<string, any>;
+  driver: CombatEncounterDriverLike;
+  op: CombatEncounterOpLike;
+  opts: CombatEncounterOptions;
   clock: () => number;
-  waitTick: (signal?: AbortSignal) => Promise<any>;
+  waitTick: (signal?: AbortSignal) => Promise<unknown>;
 
-  constructor({ driver, op, opts = {}, clock,
-    waitTick = (signal?: AbortSignal) => delay(COMBAT_TICK_MS, undefined, { signal }) }: Record<string, any> = {}) {
+  constructor({
+    driver,
+    op,
+    opts = {},
+    clock,
+    waitTick = (signal?: AbortSignal) => delay(COMBAT_TICK_MS, undefined, { signal }),
+  }: CombatEncounterConstructorInput = {}) {
     if (!driver || !op) throw error(E.BAD_ARGUMENT, 'CombatEncounter requires { driver, op }.', undefined);
     this.driver = driver;
     this.op = op;
@@ -203,29 +478,30 @@ export class CombatEncounter {
     const { bot, guard, signal, epoch } = op;
     const session = driver?.session;
     if (!session || !bot?.entity?.position) throw wholeNotSent(error(E.NOT_CONNECTED, 'Bot session is unavailable for combat.', undefined));
+    const botWithEntity = bot as CombatBotLike & { entity: CombatEntityLike & { position: Vec3Like } };
     if (session.combat) throw wholeNotSent(error(E.BODY_BUSY, 'Combat already owns this body.', undefined));
-    const generation = op.stopGeneration ?? driver.stopGeneration;
+    const generation = op.stopGeneration ?? driver.stopGeneration ?? 0;
     const radius = opts.radius ?? 12;
     const maxHits = opts.maxHits ?? 4;
     const requestedMode = opts.mode ?? 'melee';
     const deadline = Math.min(op.deadline ?? Infinity, this.clock() + (opts.timeoutMs ?? 15_000));
     const defs = driver.data?.entitiesByName;
-    const seedId = opts.entityId ?? opts.targetId ?? (op.isReflex ? opts.reflexTargetId : null);
-    const area = op.isReflex || (seedId == null && !opts.target);
-    const explicit = seedId != null ? bot.entities?.[seedId] : null;
+    const seedId = opts.entityId ?? opts.targetId ?? (op.isReflex ? opts.reflexTargetId : null) ?? null;
+    const area = Boolean(op.isReflex || (seedId == null && !opts.target));
+    const explicit = seedId != null ? (bot.entities?.[seedId] ?? null) : null;
     if (opts.target === 'player') throw wholeNotSent(error(E.POLICY_DENIED, 'Players are never valid combat targets.', undefined));
     if (explicit) {
       try { assertLegalCombatTarget(explicit, { mode: requestedMode }); }
       catch (err) { throw wholeNotSent(err); }
     }
 
-    const leash = opts.leash ?? (op.isReflex ? driver.activeLeash?.(bot) : null);
-    const inside = (p: any) => !leash || (
+    const leash = opts.leash ?? (op.isReflex ? driver.activeLeash?.(bot) : null) ?? null;
+    const inside = (p: Vec3Like): boolean => !leash || (
       (leash.dimension == null || leash.dimension === bot.game?.dimension) &&
       ((leash.worldProfile ?? leash.profile) == null || (leash.worldProfile ?? leash.profile) === driver.profile?.name) &&
       (leash.kind === ANCHOR_KINDS.BASE ||
         ((leash.epoch == null || leash.epoch === driver.epoch) && (leash.stopGeneration == null || leash.stopGeneration === driver.stopGeneration))) &&
-      isWithinLeash(p, leash));
+      isWithinLeash(p, { pos: leash.pos, radius: leash.radius }));
     const checkGuard = () => {
       guard();
       if (generation !== driver.stopGeneration) throw interrupted();
@@ -234,28 +510,48 @@ export class CombatEncounter {
     const tick = async () => { await this.waitTick(signal); checkGuard(); };
     checkGuard();
 
-    const getItems = () => driver.authoritativeItems?.(bot) ?? [];
-    const currentHeld = () => getItems().find((i: any) => i.slot === handSlot(bot) && i.name === bot.heldItem?.name) ?? bot.heldItem ?? null;
-    const weaponName = () => driver.ledger?.item?.(handSlot(bot))?.name ?? bot.heldItem?.name ?? null;
-    const slotRev = () => driver.ledger?.slotRevision?.(handSlot(bot)) ?? 0;
-    const offhandShield = () => (driver.ledger?.item?.(OFFHAND_SLOT)?.name ?? bot.inventory?.slots?.[OFFHAND_SLOT]?.name) === 'shield';
-    const speedAttr = () => session.attackSpeedAttr ?? computeAttributeValue(
-      bot.entity.attributes?.['minecraft:generic.attack_speed'] ?? bot.entity.attributes?.['generic.attack_speed']);
+    const getItems = (): CombatItemLike[] => driver.authoritativeItems?.(bot) ?? [];
+    const currentHeld = (): CombatItemLike | null =>
+      getItems().find((i) => i.slot === handSlot(bot) && i.name === bot.heldItem?.name) ?? bot.heldItem ?? null;
+    const weaponName = (): string | null => {
+      const slot = handSlot(bot);
+      return (slot != null ? driver.ledger?.item?.(slot)?.name : null) ?? bot.heldItem?.name ?? null;
+    };
+    const slotRev = (): number => {
+      const slot = handSlot(bot);
+      return slot != null ? (driver.ledger?.slotRevision?.(slot) ?? 0) : 0;
+    };
+    const offhandShield = (): boolean =>
+      (driver.ledger?.item?.(OFFHAND_SLOT)?.name ?? bot.inventory?.slots?.[OFFHAND_SLOT]?.name) === 'shield';
+    const speedAttr = (): number | null => (typeof session.attackSpeedAttr === 'number' ? session.attackSpeedAttr : null) ?? computeAttributeValue(
+      botWithEntity.entity.attributes?.['minecraft:generic.attack_speed'] ?? botWithEntity.entity.attributes?.['generic.attack_speed']);
     const recharge = new AttackRechargeTracker({ clock: this.clock, lastSwingAt: session.lastSwingAt, lastEquipAt: session.lastEquipAt });
     const observeWeapon = () => recharge.observeHeld({ slot: handSlot(bot), slotRev: slotRev(), weaponName: weaponName(), now: this.clock() });
     observeWeapon();
 
-    const episodeStore = session._combatEpisodeStore ??= driver.autonomy?.combatEpisodeStore ?? createCombatEpisodeStore();
+    const existingStore = isCombatEpisodeStore(session._combatEpisodeStore) ? session._combatEpisodeStore : null;
+    const episodeStore: CombatEpisodeStore = existingStore ?? driver.autonomy?.combatEpisodeStore ?? createCombatEpisodeStore();
+    session._combatEpisodeStore = episodeStore;
     const unreachableCache = driver.autonomy?.unreachableCache ?? unreachableForEpisode(episodeStore);
-    bindEpisodeCache(episodeStore, unreachableCache);
+    if (unreachableCache) bindEpisodeCache(episodeStore, unreachableCache);
     const tracker = combatEpisodeEvidence(episodeStore, { driver, session, bot, epoch, generation, clock: this.clock });
-    const leaseAttempts: any[] = [];
+    const leaseAttempts: CombatAttemptRecord[] = [];
     const stepEvaluator = opts.stepEvaluator ?? driver.combatStepEvaluator;
-    let initial: any = null, focusId = seedId, pinned = area ? null : explicit, modeUsed = requestedMode;
+    let initial: CombatEntityLike | null = null;
+    let focusId: number | string | null = seedId;
+    let pinned: CombatEntityLike | null = area ? null : explicit;
+    let modeUsed = requestedMode;
     let swings = 0, shotsFired = 0, weaponSwapCount = 0, dispatched = false, handChanged = false;
-    let cached: any, committed: any = null, postStrike: any = null, eating: Record<string, any> | null = null, jumping = false;
+    const cacheState: { current: { interval: number; decision: EncounterPreviewDecision } | null } = { current: null };
+    let committed: FootworkStep | null = null;
+    let postStrike: { id: number | string; from: Vec3Like; exit: Vec3Like } | null = null;
+    let eating: (ActiveEatState & { controller: AbortController; work?: Promise<void> }) | null = null;
+    let jumping = false;
     let recovering = Boolean(driver.autonomy?.combatRecovering?.(epoch, generation));
-    let awaiting: any = null, meleeFallback: any = null, intercept: any = null, withdrew = false;
+    let awaiting: { tracker: CombatEvidenceTracker; attempt: CombatAttemptRecord; until: number } | null = null;
+    let meleeFallback: CombatEntityLike | null = null;
+    const interceptState: { current: { live: CombatEntityLike; pos: Vec3Like; expires: number } | null } = { current: null };
+    let withdrew = false;
     let activeKeys: string[] = [];
     const previousHand = currentHeld();
     const recordInput = () => {
@@ -266,7 +562,7 @@ export class CombatEncounter {
     };
 
     const swapMeta = () => ({ weaponSwapped: weaponSwapCount > 0, combatWeaponSwaps: weaponSwapCount });
-    const result = (reason?: any, status?: any) => {
+    const result = (reason?: string, status?: string) => {
       const { confirmedHits, killed, killCredit } = tracker.summary(initial?.id, leaseAttempts);
       const sent = swings + shotsFired;
       const effects = confirmedHits === sent || (killed && sent <= 1) ? FX.CONFIRMED
@@ -280,17 +576,17 @@ export class CombatEncounter {
       };
     };
 
-    if (!op.isReflex && (!inside(bot.entity.position) || (explicit && !inside(explicit.position)))) {
+    if (!op.isReflex && (!inside(botWithEntity.entity.position) || (explicit?.position && !inside(explicit.position)))) {
       return result('leash_exceeded', 'blocked');
     }
 
     // Single-lease checkpointed prep & exact itemRef weapon verification before attacking.
-    const prepSteps = [];
+    const prepSteps: unknown[] = [];
     if (Array.isArray(opts.prep) && opts.prep.length > 0) prepSteps.push(...opts.prep);
     if (opts.itemRef !== undefined) prepSteps.push({ op: 'equip', itemRef: opts.itemRef, destination: 'hand' });
     if (prepSteps.length > 0 && typeof driver.executePrepSteps === 'function') {
       session.combatPrepActive = true;
-      let prepRes;
+      let prepRes: CombatPrepResultLike;
       try {
         prepRes = await driver.executePrepSteps(op, prepSteps, { defaultEntity: explicit });
       } finally {
@@ -298,7 +594,7 @@ export class CombatEncounter {
       }
       if (prepRes.mutated) {
         dispatched = true;
-        if (prepRes.completed?.some((c: any) => c.op === 'equip' || c.op === 'offhand')) {
+        if (prepRes.completed?.some((c) => c.op === 'equip' || c.op === 'offhand')) {
           weaponSwapCount++;
           handChanged = true;
           observeWeapon();
@@ -323,9 +619,11 @@ export class CombatEncounter {
       }
     }
 
-    const valid = (live: any) => live?.isValid !== false && live?.position && !fight.closed.has(live.id) &&
-      (!pinned || pinned === live) && distance(live.position, bot.entity.position) <= radius;
-    const canHunt = (live: any) => eligibleCombatTarget(live, { explicit: !area, defense: area, entitiesByName: defs,
+    const valid = (live: CombatEntityLike | null | undefined): live is CombatEntityLike & { position: Vec3Like } =>
+      Boolean(live && live.isValid !== false && live.position &&
+        (live.id == null || !fight.closed.has(live.id)) &&
+        (!pinned || pinned === live) && distance(live.position, botWithEntity.entity.position) <= radius);
+    const canHunt = (live: CombatEntityLike) => eligibleCombatTarget(live, { explicit: !area, defense: area, entitiesByName: defs,
       recentAttackers: driver.recentAttackers?.(session, bot, this.clock()) });
     const clearShield = () => {
       if (!session.shieldRaised && driver._activeHold?.itemName !== 'shield') return;
@@ -335,7 +633,7 @@ export class CombatEncounter {
       session.shieldRaisedAt = null;
       observeEpisodeShield(episodeStore, false, this.clock());
     };
-    const setKeys = (keys: any) => {
+    const setKeys = (keys: string[]) => {
       // Drop back before lateral release; add lateral before back. A diagonal is never a straight-back input.
       if (activeKeys.includes('back') && activeKeys.some(k => (k === 'left' || k === 'right') && !keys.includes(k))) {
         bot.setControlState?.('back', false);
@@ -345,27 +643,39 @@ export class CombatEncounter {
       for (const k of keys) if (!activeKeys.includes(k)) bot.setControlState?.(k, true);
       activeKeys = keys;
     };
-    const aimStep = (step: any, face: any, force: any) => {
+    const aimStep = (step: FootworkStep | null | undefined, face: Vec3Like | null | undefined, force: boolean) => {
       if (!step) return;
-      const pos = bot.entity.position;
-      const pitch = face ? computeLookAngles(eye(pos, bot.entity.eyeHeight), face).pitch : bot.entity.pitch ?? 0;
-      const yawDiff = Math.atan2(Math.sin(step.yaw - (bot.entity.yaw ?? 0)), Math.cos(step.yaw - (bot.entity.yaw ?? 0)));
-      if (force || Math.abs(yawDiff) > 0.025 || Math.abs(pitch - (bot.entity.pitch ?? 0)) > 0.035) {
+      const pos = botWithEntity.entity.position;
+      const pitch = face ? computeLookAngles(eye(pos, botWithEntity.entity.eyeHeight), face).pitch : (botWithEntity.entity.pitch ?? 0);
+      const yawDiff = Math.atan2(Math.sin(step.yaw - (botWithEntity.entity.yaw ?? 0)), Math.cos(step.yaw - (botWithEntity.entity.yaw ?? 0)));
+      if (force || Math.abs(yawDiff) > 0.025 || Math.abs(pitch - (botWithEntity.entity.pitch ?? 0)) > 0.035) {
         if (typeof bot._client?.write === 'function') {
           sendPositionLookSync(bot, { position: pos, yaw: step.yaw, pitch });
         } else {
-          bot.entity.yaw = step.yaw;
-          bot.entity.pitch = pitch;
+          botWithEntity.entity.yaw = step.yaw;
+          botWithEntity.entity.pitch = pitch;
         }
       }
     };
-    const move = ({ step, shield, face, sprint, snapshot }: Record<string, any>) => {
+    const move = ({
+      step,
+      shield,
+      face,
+      sprint,
+      snapshot,
+    }: {
+      step?: FootworkStep | null;
+      shield?: boolean;
+      face?: Vec3Like | null;
+      sprint?: boolean;
+      snapshot: { now: number };
+    }) => {
       checkGuard();
       if (!shield) clearShield();
-      aimStep(step, face, shield && !session.shieldRaised);
+      aimStep(step, face, Boolean(shield && !session.shieldRaised));
       const keys = step?.keys ?? [];
-      setKeys(keys.length ? [...keys, ...(step.jump ? ['jump'] : []), ...(sprint ? ['sprint'] : [])] : []);
-      committed = keys.length ? step : null;
+      setKeys(keys.length ? [...keys, ...(step?.jump ? ['jump'] : []), ...(sprint ? ['sprint'] : [])] : []);
+      committed = keys.length && step ? step : null;
       if (shield && !session.shieldRaised && sendUseItem(bot, { hand: 1 }) !== false) {
         session.shieldRaised = true;
         session.shieldRaisedAt = snapshot.now;
@@ -375,7 +685,7 @@ export class CombatEncounter {
       }
       if (keys.length) recordInput();
     };
-    const equip = async (item: any, countSwap = true) => {
+    const equip = async (item: CombatItemLike | null | undefined, countSwap = true): Promise<boolean> => {
       if (!item || (item.slot === handSlot(bot) && item.name === weaponName())) return false;
       setKeys([]);
       clearShield();
@@ -390,97 +700,115 @@ export class CombatEncounter {
       return true;
     };
 
-    const fight = { epoch, generation, tracker, closed: new Set(), preview: () => {
+    const fight: EncounterFightHandle = { epoch, generation, tracker, closed: new Set(), preview: () => {
       if (signal.aborted || driver.epoch !== epoch || driver.stopGeneration !== generation) return null;
       const now = this.clock();
       const interval = Math.floor(now / COMBAT_TICK_MS);
-      if (cached?.interval === interval) return cached.decision;
+      if (cacheState.current?.interval === interval) return cacheState.current.decision;
       observeWeapon();
-      const pos = bot.entity.position;
+      const pos = botWithEntity.entity.position;
       const terrain = driver.terrain?.();
       const geometry = driver.geometry();
       const pose = driver.workPose();
       const items = getItems();
-      const equipment: Record<string, any> = Object.fromEntries(Object.entries(equipmentSlots).map(([dest, slot]) =>
-        [dest, driver.ledger?.item?.(slot) ?? bot.inventory?.slots?.[slot]]));
-      equipment.hand = currentHeld();
+      const readSlot = (slot: number) => driver.ledger?.item?.(slot) ?? bot.inventory?.slots?.[slot] ?? null;
+      const equipment: EquipmentMapLike = {
+        head: readSlot(equipmentSlots.head),
+        torso: readSlot(equipmentSlots.torso),
+        legs: readSlot(equipmentSlots.legs),
+        feet: readSlot(equipmentSlots.feet),
+        'off-hand': readSlot(equipmentSlots['off-hand']),
+        hand: currentHeld(),
+      };
       const shieldCooldownMs = driver.itemCooldownRemainingMs?.('shield', now) ?? 0;
-      const kit = buildFullCombatKit({ items, equipment, shieldEquipped: offhandShield(), shieldRaised: session.shieldRaised,
+      const kit = buildFullCombatKit({ items, equipment, shieldEquipped: offhandShield(), shieldRaised: Boolean(session.shieldRaised),
         shieldCooldownMs, foodsByName: driver.data?.foodsByName });
       const recent = driver.recentAttackers?.(session, bot, now);
       const localSectionRev = driver.worldQuery?.localSectionRev?.(pos, 1) ?? driver.worldQuery?.sectionRev ?? 0;
-      const raw: any[] = Object.values(bot.entities ?? {}).filter(e => !tracker.isClosed(e));
-      const threats = [], hunted = new Set();
+      const raw: CombatEntityLike[] = Object.values(bot.entities ?? {})
+        .filter((e) => Boolean(e) && !tracker.isClosed(e));
+      const threats: CombatEntityLike[] = [];
+      const hunted = new Set<number | string>();
       for (const live of raw) {
-        if (live === bot.entity || fight.closed.has(live?.id) || !live?.position ||
+        if (live === botWithEntity.entity || (live.id != null && fight.closed.has(live.id)) || !live.position ||
             distance(live.position, pos) > Math.max(radius, 18)) continue;
         if (!eligibleCombatTarget(live, { defense: true, entitiesByName: defs, recentAttackers: recent })) {
           if (area || !valid(live) || (seedId != null && live.id !== seedId) || (opts.target && live.name !== opts.target) ||
               !canHunt(live)) continue;
-          hunted.add(live.id);
+          if (live.id != null) hunted.add(live.id);
         }
         const g = geometry.entityDistance(pose, live);
-        threats.push({ ...live, spawnKey: session.entitySpawnKeys?.get(live.id) ?? live.spawnKey,
+        threats.push({ ...live, spawnKey: (typeof live.id === 'number' ? session.entitySpawnKeys?.get(live.id) : null) ?? live.spawnKey,
           geometry: { ...g, reachDistance: g.distance }, hasLineOfSight: g.visible });
       }
+      const projectileSampleOpts: { maxDist: number } = Object.assign({ maxDist: 24 }, { botEntityId: botWithEntity.entity.id });
       const snapshot = buildCombatSnapshot({
-        threats, hunted, pos, now, epoch, localSectionRev, entitiesByName: defs, recentAttackers: recent, velocity: bot.entity.velocity,
-        fuseTracker: episodeStore.fuseTracker, liveEntities: raw, selfId: bot.entity.id, terrain,
-        hp: bot.health, absorption: bot.entity.absorption ?? bot.absorption ?? session.absorption,
+        threats, hunted, pos, now, epoch, localSectionRev, entitiesByName: defs, recentAttackers: recent, velocity: botWithEntity.entity.velocity,
+        fuseTracker: episodeStore.fuseTracker, liveEntities: raw, selfId: botWithEntity.entity.id, terrain,
+        hp: bot.health, absorption: botWithEntity.entity.absorption ?? bot.absorption ?? session.absorption,
         food: bot.food, armor: kit.armorPoints, toughness: kit.toughness,
-        shield: { equipped: offhandShield(), raised: session.shieldRaised },
-        effects: bot.entity?.effects,
-        isOnFire: Boolean(bot.entity?.isOnFire),
-        projectiles: sampleHostileProjectiles(raw, pos, { botEntityId: bot.entity.id }),
-        damageWindow: session.damageTracker?.snapshot(now) ?? session.lastThreatSample?.damageWindow,
+        shield: { equipped: offhandShield(), raised: Boolean(session.shieldRaised) },
+        effects: botWithEntity.entity.effects,
+        isOnFire: Boolean(botWithEntity.entity.isOnFire),
+        projectiles: sampleHostileProjectiles(raw, pos, projectileSampleOpts),
+        damageWindow: session.damageTracker?.snapshot(now) ?? (session.lastThreatSample as ThreatSampleLike | null | undefined)?.damageWindow,
       });
       const rangedWeapon = findBestRangedWeapon(items, { bot, ledger: driver.ledger, held: currentHeld() });
-      const unreachable = (c: any) => unreachableCache?.isUnreachable({
+      const unreachable = (c: CombatContact) => Boolean(unreachableCache?.isUnreachable({
         target: c.entity, defenderPos: pos, localSectionRev, epoch, now,
-      });
-      const candidates = snapshot.contacts.filter((c: any) => {
-        const live = bot.entities?.[c.entity.id];
+      }));
+      const candidates = snapshot.contacts.filter((c) => {
+        const live = c.entity.id != null ? bot.entities?.[c.entity.id] : undefined;
         return valid(live) && inside(pos) && inside(live.position) &&
           (area || (seedId == null || seedId === live.id) && (!opts.target || opts.target === live.name)) &&
-          (!area || !unreachable(c) || (requestedMode !== 'melee' && rangedWeapon && c.los));
+          (!area || !unreachable(c) || (requestedMode !== 'melee' && Boolean(rangedWeapon) && c.los));
       });
       const target = area ? chooseFocus(candidates, focusId) : candidates[0] ?? null;
-      const live = target && bot.entities[target.entity.id];
-      const mode = target && selectCombatMode({
+      const live = target?.entity.id != null ? (bot.entities?.[target.entity.id] ?? null) : null;
+      const mode = target ? selectCombatMode({
         mode: meleeFallback === live ? 'melee' : requestedMode, target: target.entity,
         dist: target.reach, hasLos: target.los, targetUnreachable: unreachable(target),
         hasRangedWeapon: kit.hasRangedWeapon, hasAmmo: Boolean(rangedWeapon),
-      });
-      const alwaysEdiblePool = bot.health <= 10 && !bot.entity.absorption
-        ? items.filter((i: any) => ALWAYS_EDIBLE_FOODS.has(i.name))
+      }) : null;
+      const namedItems = items.filter((i): i is FunctionalCombatItem => typeof i?.name === 'string');
+      const hpNow = bot.health ?? 20;
+      const foodNow = bot.food ?? 20;
+      const alwaysEdiblePool = hpNow <= 10 && !botWithEntity.entity.absorption
+        ? namedItems.filter((i) => ALWAYS_EDIBLE_FOODS.has(i.name))
         : [];
-      const regularPool = items.filter((i: any) => !ALWAYS_EDIBLE_FOODS.has(i.name) || (bot.health <= 8 && !bot.entity.absorption));
-      const food = opts.enableCombatEat !== false && !bot.currentWindow && (
-        (bot.food >= 20 && alwaysEdiblePool.length
+      const regularPool = namedItems.filter((i) => !ALWAYS_EDIBLE_FOODS.has(i.name) || (hpNow <= 8 && !botWithEntity.entity.absorption));
+      const food = opts.enableCombatEat !== false && !bot.currentWindow ? (
+        (foodNow >= 20 && alwaysEdiblePool.length
           ? chooseFood(alwaysEdiblePool, driver.data?.foodsByName, { preferHealing: true })
           : null) ??
-        chooseFood(regularPool, driver.data?.foodsByName, { preferHealing: bot.health <= 10 })
-      );
-      const inWater = Boolean(bot.entity.isInWater || terrain?.at?.(pos)?.isWater);
-      const shieldWarmMs = observeEpisodeShield(episodeStore, session.shieldRaised, now,
+        chooseFood(regularPool, driver.data?.foodsByName, { preferHealing: hpNow <= 10 })
+      ) : null;
+      const inWater = Boolean(botWithEntity.entity.isInWater || terrain?.at?.(pos)?.isWater);
+      const shieldWarmMs = observeEpisodeShield(episodeStore, Boolean(session.shieldRaised), now,
         session.shieldRaisedAt ?? episodeStore.shieldRaisedAt);
       const decision = decideCombat({
-        snapshot, target, kit, terrain, stepEvaluator, inside, velocity: bot.entity.velocity, yaw: bot.entity.yaw ?? 0,
+        snapshot, target, kit, terrain, stepEvaluator, inside, velocity: botWithEntity.entity.velocity, yaw: botWithEntity.entity.yaw ?? 0,
         episodeStore, unreachableCache, focusLocked: !area,
         defensiveEditAllowance: opts.defensiveEditAllowance ?? driver.profile?.defensiveEditAllowance ?? 0,
         cooldownMs: recharge.remainingMs(weaponName(), speedAttr(), now), committed, recovering,
         postStrike: Boolean(postStrike && !fight.closed.has(postStrike.id) &&
           Math.hypot(pos.x - postStrike.from.x, pos.z - postStrike.from.z) < 0.8 && !samePoint(pos, postStrike.exit)),
-        ranged: mode?.mode === 'ranged', chargingRanged: RANGED_WEAPONS.has(driver._activeHold?.itemName),
-        canEat: Boolean(food && (bot.food < 20 || ALWAYS_EDIBLE_FOODS.has(food.name))),
-        inWater, airSupply: driver.ownAirSupply?.(bot) ?? session.lastThreatSample?.airSupply,
-        onGround: bot.entity.onGround === true,
+        ranged: mode?.mode === 'ranged', chargingRanged: typeof driver._activeHold?.itemName === 'string' && RANGED_WEAPONS.has(driver._activeHold.itemName),
+        canEat: Boolean(food && (foodNow < 20 || ALWAYS_EDIBLE_FOODS.has(food.name))),
+        inWater, airSupply: driver.ownAirSupply?.(bot) ?? (session.lastThreatSample as ThreatSampleLike | null | undefined)?.airSupply,
+        onGround: botWithEntity.entity.onGround === true,
         shieldAvailable: offhandShield() && kit.shieldAvailable, shieldWarmMs,
       });
-      Object.assign(decision, { live: decision.target ? bot.entities[decision.target.entity.id] : null,
-        mode, rangedWeapon, food, terrain, localSectionRev });
-      cached = { interval, decision };
-      return decision;
+      const previewDecision: EncounterPreviewDecision = Object.assign(decision, {
+        live: decision.target?.entity.id != null ? (bot.entities?.[decision.target.entity.id] ?? null) : null,
+        mode,
+        rangedWeapon,
+        food,
+        terrain,
+        localSectionRev,
+      });
+      cacheState.current = { interval, decision: previewDecision };
+      return previewDecision;
     } };
 
     session.combat = fight;
@@ -490,6 +818,7 @@ export class CombatEncounter {
       while (true) {
         checkGuard();
         const d = fight.preview();
+        if (!d) throw interrupted();
         const { live, mode, snapshot } = d;
         const escaping = isEscapeDisposition(d.disposition);
         if (!initial) {
@@ -500,15 +829,15 @@ export class CombatEncounter {
           }
         }
         if (mode?.mode === 'blocked' && !escaping) return result(mode.reason, 'blocked');
-        if (escaping && (!d.kit.equipped || d.reason === 'undergeared' || d.recover && !d.food ||
+        if (escaping && (!d.kit?.equipped || d.reason === 'undergeared' || (d.recover && !d.food) ||
             (!recovering && !d.recover && (d.reason === 'crossfire_or_swarm' || d.survivalMargin.shouldRetreat)))) withdrew = true;
         recovering = d.recover;
         driver.autonomy?.recordCombatRecovery?.(recovering, epoch, generation);
-        if (postStrike && (fight.closed.has(postStrike.id) || samePoint(bot.entity.position, postStrike.exit) ||
-            Math.hypot(snapshot.pos.x - postStrike.from.x, snapshot.pos.z - postStrike.from.z) >= 0.8)) postStrike = null;
-        const attempted = awaiting && awaiting.tracker.summary();
+        if (postStrike && (fight.closed.has(postStrike.id) || samePoint(botWithEntity.entity.position, postStrike.exit) ||
+            (snapshot.pos && Math.hypot(snapshot.pos.x - postStrike.from.x, snapshot.pos.z - postStrike.from.z) >= 0.8))) postStrike = null;
+        const attempted = awaiting ? awaiting.tracker.summary() : null;
         const limit = swings + shotsFired >= maxHits;
-        if (awaiting && (attempted.killed || awaiting.attempt.credited || this.clock() >= awaiting.until)) {
+        if (awaiting && (attempted?.killed || awaiting.attempt.credited || this.clock() >= awaiting.until)) {
           awaiting = null;
         }
         if (!d.sawDanger && withdrew && !awaiting && (!recovering || !d.food)) return result('contact_broken');
@@ -535,10 +864,15 @@ export class CombatEncounter {
             move({ ...d, sprint: false, shield: false });
             const controller = new AbortController();
             const eatHoldMs = Math.max(2100, COMBAT_EAT_MS + COMBAT_TICK_MS);
-            const meal: Record<string, any> = eating = { startedAt: snapshot.now, until: snapshot.now + eatHoldMs, controller };
+            const meal: ActiveEatState & { controller: AbortController; work?: Promise<void> } = {
+              startedAt: snapshot.now,
+              until: snapshot.now + eatHoldMs,
+              controller,
+            };
+            eating = meal;
             meal.work = driver.v5Use({ via: 'held', gesture: 'hold', held: d.food.name, holdMs: eatHoldMs }, deriveOperationContext(op, {
               signal: AbortSignal.any([signal, controller.signal]), guard: checkGuard,
-            })).catch((err: any) => { meal.error = err; }).finally(() => { meal.done = true; });
+            })).then(() => undefined, (err: unknown) => { meal.error = err; }).finally(() => { meal.done = true; });
             recordInput();
           }
           await tick();
@@ -546,34 +880,40 @@ export class CombatEncounter {
         }
 
         if (!live || limit || d.action === 'step' || d.action === 'hold') {
-          const chasing = !limit && live && d.disposition === 'fight' && !postStrike && !d.target.fuse?.active &&
-            !d.impacts.some((i: any) => i.kind !== 'melee') &&
-            (!d.target.los || d.target.reach > snapshot.attackReach);
-          if (chasing) {
-            const stallLimitMs = live.name === 'phantom' ? 2500 : Math.max(550, 2 * (d.step.travelMs || 400));
-            if (intercept?.live !== live || !samePoint(intercept.pos, snapshot.pos)) {
-              intercept = { live, pos: { ...snapshot.pos }, expires: snapshot.now + stallLimitMs };
-            } else if (snapshot.now >= intercept.expires) {
+          const chasing = Boolean(!limit && live && d.target && d.disposition === 'fight' && !postStrike && !d.target.fuse?.active &&
+            !d.impacts.some((i) => i.kind !== 'melee') &&
+            (!d.target.los || d.target.reach > snapshot.attackReach));
+          if (chasing && live && d.target && snapshot.pos) {
+            const stallLimitMs = live.name === 'phantom' ? 2500 : Math.max(550, 2 * (d.step?.travelMs || 400));
+            const currentIntercept = interceptState.current;
+            if (!currentIntercept || currentIntercept.live !== live || !samePoint(currentIntercept.pos, snapshot.pos)) {
+              interceptState.current = { live, pos: { ...snapshot.pos }, expires: snapshot.now + stallLimitMs };
+            } else if (snapshot.now >= currentIntercept.expires) {
               driver.autonomy?.recordUnreachableTarget?.({
                 target: d.target.entity, defenderPos: snapshot.pos, localSectionRev: d.localSectionRev,
                 reason: 'no_safe_intercept', epoch, now: snapshot.now,
               });
               if (!area) return result('out_of_reach', 'blocked');
               focusId = null;
-              intercept = null;
+              interceptState.current = null;
             }
           } else {
-            intercept = null;
+            interceptState.current = null;
           }
           if (limit && !postStrike && !recovering && !escaping) setKeys([]);
           else move(d);
           await tick();
           continue;
         }
-        focusId = live.id;
-        intercept = null;
-        const evidence = tracker.forTarget(live);
-        if (d.action === 'ranged') {
+        if (live.id == null || !live.position) {
+          await tick();
+          continue;
+        }
+        const liveTarget = live as CombatEntityLike & { id: number | string; position: Vec3Like };
+        focusId = liveTarget.id;
+        interceptState.current = null;
+        const evidence = tracker.forTarget(liveTarget);
+        if (d.action === 'ranged' && d.rangedWeapon) {
           if (awaiting && awaiting.tracker === evidence) {
             move(d);
             await tick();
@@ -584,20 +924,20 @@ export class CombatEncounter {
           clearShield();
           if (!d.rangedWeapon.isHeld && !bot.currentWindow) await equip(d.rangedWeapon.item);
           const shot = await this._executeRangedCycle({
-            bot, driver, guard: checkGuard, deadline, epoch, live,
+            bot: botWithEntity, driver, guard: checkGuard, deadline, epoch, live: liveTarget,
             weaponItem: currentHeld() ?? d.rangedWeapon.item, tracker: evidence,
             tick, recordInput, rangedDebits, shouldYield: () => {
               const fresh = fight.preview();
-              return fresh?.live !== live || fresh.disposition !== 'fight' || fresh.shield || fresh.impacts.some((i: any) =>
+              return !fresh || fresh.live !== liveTarget || fresh.disposition !== 'fight' || fresh.shield || fresh.impacts.some((i) =>
                 i.kind === 'creeper_fuse' || (i.kind === 'projectile' && i.ms <= SHIELD_WARMUP_MS));
             },
           });
           if (shot.fired) {
             shotsFired++;
             leaseAttempts.push(shot.attempt);
-            awaiting = { tracker: evidence, attempt: shot.attempt, until: this.clock() + shot.flightMs! + 2 * COMBAT_TICK_MS };
-          } else if (requestedMode === 'auto' && shot.canFallbackMelee && d.target.reach <= 5) {
-            meleeFallback = live;
+            awaiting = { tracker: evidence, attempt: shot.attempt, until: this.clock() + shot.flightMs + 2 * COMBAT_TICK_MS };
+          } else if (requestedMode === 'auto' && shot.canFallbackMelee && (d.target?.reach ?? Infinity) <= 5) {
+            meleeFallback = liveTarget;
           } else if (!shot.retry) {
             return result(shot.blockedReason, 'blocked');
           }
@@ -606,9 +946,9 @@ export class CombatEncounter {
         }
 
         modeUsed = 'melee';
-        const sweep = () => checkMeleeSweep({ attackerPos: bot.entity.position, targetPos: live.position, target: live,
-          entities: bot.entities, attacker: bot.entity, attackerId: bot.entity.id });
-        const choice: any = !bot.currentWindow && chooseMeleeWeapon(getItems(), { avoidSweep: !sweep().safe, held: currentHeld(), targetName: live?.name });
+        const sweep = () => checkMeleeSweep({ attackerPos: botWithEntity.entity.position, targetPos: liveTarget.position, target: liveTarget,
+          entities: bot.entities, attacker: botWithEntity.entity, attackerId: botWithEntity.entity.id });
+        const choice = !bot.currentWindow ? chooseMeleeWeapon(getItems(), { avoidSweep: !sweep().safe, held: currentHeld(), targetName: liveTarget.name }) : null;
         if (choice?.swap && await equip(choice.item)) {
           await tick();
           continue;
@@ -622,12 +962,12 @@ export class CombatEncounter {
           await tick();
           continue;
         }
-        if (jumping && (bot.entity.velocity?.y ?? 0) >= 0 && !bot.entity.onGround) {
+        if (jumping && (botWithEntity.entity.velocity?.y ?? 0) >= 0 && !botWithEntity.entity.onGround) {
           setKeys([]);
           await tick();
           continue;
         }
-        const wasSprinting = activeKeys.includes('sprint') || bot.controlState?.sprint;
+        const wasSprinting = activeKeys.includes('sprint') || Boolean(bot.controlState?.sprint);
         setKeys([]);
         if (wasSprinting) {
           bot.setControlState?.('sprint', false);
@@ -636,46 +976,46 @@ export class CombatEncounter {
             if (fight.preview()?.action !== 'strike') continue;
           }
         }
-        await this._lookAtEntity(live, deriveOperationContext(op, { guard: checkGuard }));
+        await this._lookAtEntity(liveTarget, deriveOperationContext(op, { guard: checkGuard }));
         checkGuard();
-        const current = driver.geometry().entityDistance(driver.workPose(), live);
-        if (bot.entities[live.id] !== live || !valid(live) || !current.visible || current.distance > snapshot.attackReach ||
-            isCreeperFusing(live, driver.data)) {
+        const current = driver.geometry().entityDistance(driver.workPose(), liveTarget);
+        if (bot.entities?.[liveTarget.id] !== liveTarget || !valid(liveTarget) || !current.visible || current.distance > snapshot.attackReach ||
+            isCreeperFusing(liveTarget, driver.data)) {
           await tick();
           continue;
         }
         if (weaponName()?.endsWith('_sword') && !sweep().safe) throw notSent(error(E.OUT_OF_REACH, 'Nearby player makes melee sweep unsafe.', undefined));
         const latest = fight.preview();
-        if (latest?.action !== 'strike' || latest.live !== live) {
-          cached = null;
+        if (latest?.action !== 'strike' || latest.live !== liveTarget) {
+          cacheState.current = null;
           await tick();
           continue;
         }
-        if (!latest.cornerCounter && (!inside(bot.entity.position) || !inside(live.position))) {
-          cached = null;
+        if (!latest.cornerCounter && (!inside(botWithEntity.entity.position) || !inside(liveTarget.position))) {
+          cacheState.current = null;
           await tick();
           continue;
         }
-        const stepContext = { from: bot.entity.position, terrain: d.terrain, inside: latest.cornerCounter ? undefined : inside,
-          stepEvaluator, velocity: bot.entity.velocity };
-        const exit = latest.exit && verifiedStep(stepContext, latest.exit.pos, latest.exit.side);
-        if (live.name === 'creeper' && !exit) {
+        const stepContext = { from: botWithEntity.entity.position, terrain: d.terrain, inside: latest.cornerCounter ? undefined : inside,
+          stepEvaluator, velocity: botWithEntity.entity.velocity };
+        const exit = latest.exit ? verifiedStep(stepContext, latest.exit.pos, latest.exit.side) : null;
+        if (liveTarget.name === 'creeper' && !exit) {
           await tick();
           continue;
         }
-        const sprintReset = latest.sprintReset && !jumping && (latest.cornerCounter ||
-          latest.verifiedAdvance && verifiedStep(stepContext, latest.verifiedAdvance.pos, 'advance'));
+        const sprintReset = Boolean(latest.sprintReset && !jumping && (latest.cornerCounter ||
+          (latest.verifiedAdvance && verifiedStep(stepContext, latest.verifiedAdvance.pos, 'advance'))));
         jumping = false;
         clearShield();
         if (sprintReset) bot.setControlState?.('sprint', true);
-        const attempt = evidence.recordAttempt({ epoch, entityId: live.id, entityUuid: live.uuid, entity: live, weaponName: weaponName() });
-        let sent;
+        const attempt = evidence.recordAttempt({ epoch, entityId: liveTarget.id, entityUuid: liveTarget.uuid ?? null, entity: liveTarget, weaponName: weaponName() });
+        let sent: boolean | void;
         try {
           op._dispatched = true;
           op._onDispatched?.();
-          sent = bot.attack(live);
-        } catch (err: any) {
-          if (err?.details?.dispatch === 'notSent') evidence.discardAttempt(attempt);
+          sent = bot.attack?.(liveTarget);
+        } catch (err: unknown) {
+          if (readErrorDetails(err)?.dispatch === 'notSent') evidence.discardAttempt(attempt);
           throw err;
         } finally {
           if (sprintReset) bot.setControlState?.('sprint', false);
@@ -688,21 +1028,29 @@ export class CombatEncounter {
         leaseAttempts.push(attempt);
         recordInput();
         session.lastSwingAt = recharge.recordSwing(this.clock());
-        driver.markRelated?.(live);
+        driver.markRelated?.(liveTarget);
         awaiting = { tracker: evidence, attempt, until: this.clock() + 5 * COMBAT_TICK_MS };
-        if ((live.name === 'creeper' || latest.pressure.melee.length >= 2) && !evidence.summary().killed && latest.exit) {
-          postStrike = { id: live.id, from: { ...snapshot.pos }, exit: latest.exit.pos };
+        if ((liveTarget.name === 'creeper' || latest.pressure.melee.length >= 2) && !evidence.summary().killed && latest.exit && snapshot.pos) {
+          postStrike = { id: liveTarget.id, from: { ...snapshot.pos }, exit: latest.exit.pos };
           committed = latest.exit;
         }
         await tick();
       }
       return result();
-    } catch (err: any) {
-      const timedOut = epoch === driver.epoch && (err.code === E.TIMEOUT || signal.reason?.name === 'TimeoutError');
-      if (timedOut || [E.OUT_OF_REACH, E.UNCONFIRMED_EFFECT].includes(err.code)) {
-        return result(err.message, err.code === E.UNCONFIRMED_EFFECT ? 'unconfirmed' : 'blocked');
+    } catch (err: unknown) {
+      const errObj = err !== null && typeof err === 'object'
+        ? (err as { code?: string; message?: string; details?: Record<string, unknown> })
+        : null;
+      const reasonName = signal.reason !== null && typeof signal.reason === 'object' && 'name' in signal.reason
+        ? (signal.reason as { name?: unknown }).name
+        : null;
+      const timedOut = epoch === driver.epoch && (errObj?.code === E.TIMEOUT || reasonName === 'TimeoutError');
+      if (timedOut || errObj?.code === E.OUT_OF_REACH || errObj?.code === E.UNCONFIRMED_EFFECT) {
+        return result(errObj?.message, errObj?.code === E.UNCONFIRMED_EFFECT ? 'unconfirmed' : 'blocked');
       }
-      err.details = { ...(err.details ?? {}), ...swapMeta() };
+      if (errObj) {
+        errObj.details = { ...(errObj.details ?? {}), ...swapMeta() };
+      }
       throw err;
     } finally {
       rangedDebits?.close();
@@ -714,14 +1062,20 @@ export class CombatEncounter {
       }
       if (driver.epoch === epoch && driver.session === session &&
           !(op.isReflex && generation === driver.stopGeneration && !driver.stopLatch?.halted &&
-            offhandShield() && cached?.decision.shield && cached.decision.sawDanger)) clearShield();
+            offhandShield() && cacheState.current?.decision.shield && cacheState.current.decision.sawDanger)) clearShield();
       detach?.();
       if (session.combat === fight) session.combat = null;
       if (!op.isReflex && handChanged) await this._restoreHand(previousHand, session, generation, getItems, currentHeld);
     }
   }
 
-  async _restoreHand(previous: any, session: any, generation: any, getItems: any, currentHeld: any) {
+  async _restoreHand(
+    previous: CombatItemLike | null,
+    session: CombatEncounterSessionLike,
+    generation: number,
+    getItems: () => CombatItemLike[],
+    currentHeld: () => CombatItemLike | null,
+  ): Promise<void> {
     const { driver, op } = this;
     const { bot, signal, epoch } = op;
     const guard = () => {
@@ -739,8 +1093,8 @@ export class CombatEncounter {
         return;
       }
       const items = getItems();
-      const match = (i: any) => itemVariantKey(i) === itemVariantKey(previous);
-      const item = items.find((i: any) => i.slot === previous.slot && match(i)) ?? items.find(match) ?? items.find((i: any) => i.name === previous.name);
+      const match = (i: CombatItemLike) => itemVariantKey(i) === itemVariantKey(previous);
+      const item = items.find((i) => i.slot === previous.slot && match(i)) ?? items.find(match) ?? items.find((i) => i.name === previous.name);
       if (item && (!current || item.slot !== current.slot || itemVariantKey(item) !== itemVariantKey(current))) {
         await driver.equip(item, restore);
       }
@@ -749,7 +1103,7 @@ export class CombatEncounter {
     }
   }
 
-  async _lookAtEntity(entity: any, op = this.op) {
+  async _lookAtEntity(entity: CombatEntityLike | null | undefined, op: CombatEncounterOpLike = this.op): Promise<void> {
     const { bot } = op;
     if (!entity?.position || !bot?.entity?.position) return;
     const targetPt = vec(entity.position).offset(0, (entity.height ?? 1.8) * 0.65, 0);
@@ -768,13 +1122,27 @@ export class CombatEncounter {
     }
   }
 
-  async _executeRangedCycle({ bot, driver, guard, deadline, epoch, live, weaponItem, tracker, tick, recordInput, rangedDebits, shouldYield }: Record<string, any>) {
+  async _executeRangedCycle({
+    bot,
+    driver,
+    guard,
+    deadline,
+    epoch,
+    live,
+    weaponItem,
+    tracker,
+    tick,
+    recordInput,
+    rangedDebits,
+    shouldYield,
+  }: ExecuteRangedCycleInput): Promise<RangedCycleResult> {
     const cleanWeapon = weaponItem?.name?.replace(/^minecraft:/, '').toLowerCase() ?? 'bow';
     const isBow = cleanWeapon === 'bow';
     const loadedCrossbow = cleanWeapon === 'crossbow' && isCrossbowLoaded(weaponItem);
     const multishot = hasMultishotEnchant(weaponItem);
     const terrain = driver.terrain?.();
-    const eyeHeight = Number.isFinite(bot.entity.eyeHeight) ? bot.entity.eyeHeight : 1.62;
+    const rawEyeHeight = bot.entity.eyeHeight;
+    const eyeHeight = typeof rawEyeHeight === 'number' && Number.isFinite(rawEyeHeight) ? rawEyeHeight : 1.62;
     const eyePos = { x: bot.entity.position.x, y: bot.entity.position.y + eyeHeight, z: bot.entity.position.z };
     const players = collectOtherPlayers(bot.entities, bot.entity, { includeFriendly: true, target: live });
     const projName = loadedCrossbow ? (readCrossbowProjectileName(weaponItem) ?? 'arrow') : 'arrow';
@@ -806,7 +1174,7 @@ export class CombatEncounter {
       sendPositionLookSync(bot, { position: bot.entity.position, yaw: sol.yaw, pitch: sol.pitch, onGround: bot.entity.onGround === true });
     }
     guard();
-    const dispatchAmmo = (loaded: any, send: any) => rangedDebits ? rangedDebits.dispatch(weaponItem, loaded, send) : send();
+    const dispatchAmmo = (loaded: boolean, send: () => unknown) => rangedDebits ? rangedDebits.dispatch(weaponItem, loaded, send) : send();
 
     if (loadedCrossbow) {
       const curLive = bot.entities?.[live.id];
@@ -842,7 +1210,13 @@ export class CombatEncounter {
       if (sent !== false) recordInput();
       return sent;
     };
-    const holdState: Record<string, any> = { epoch, hand: 0, slot: handSlot(bot), itemName: cleanWeapon, isBow, quickBarSlot: bot.quickBarSlot,
+    const holdState: CombatActiveHoldLike = {
+      epoch,
+      hand: 0,
+      slot: handSlot(bot),
+      itemName: cleanWeapon,
+      isBow,
+      quickBarSlot: bot.quickBarSlot,
       // Completing a crossbow charge can spend a round even when the shot is cancelled.
       ...(!isBow && { release: () => this.clock() - startAt >= holdMs ? releaseAmmo() : release() }),
     };
@@ -854,7 +1228,7 @@ export class CombatEncounter {
       while (this.clock() < targetDeadline) {
         guard();
         const curLive = bot.entities?.[live.id];
-        if (curLive !== live || curLive.isValid === false || shouldYield()) return { fired: false, retry: true };
+        if (curLive !== live || curLive.isValid === false || !curLive.position || shouldYield()) return { fired: false, retry: true };
         const curEye = { x: bot.entity.position.x, y: bot.entity.position.y + eyeHeight, z: bot.entity.position.z };
         const stepSol = solveBallisticAim({
           eyePos: curEye,
@@ -878,7 +1252,7 @@ export class CombatEncounter {
       }
       guard();
       const finalTarget = bot.entities?.[live.id];
-      if (finalTarget !== live || finalTarget.isValid === false || shouldYield()) return { fired: false, retry: true };
+      if (finalTarget !== live || finalTarget.isValid === false || !finalTarget.position || shouldYield()) return { fired: false, retry: true };
       if (!isBow && this.clock() - startAt < holdMs) {
         return { fired: false, blockedReason: 'timeout', canFallbackMelee: true };
       }
@@ -905,7 +1279,7 @@ export class CombatEncounter {
       }
       const att = tracker.recordAttempt({
         epoch,
-        entityId: finalTarget.id,
+        entityId: live.id,
         entityUuid: finalTarget.uuid ?? null,
         entity: finalTarget,
         weaponName: cleanWeapon,
@@ -931,12 +1305,16 @@ export class CombatEncounter {
       if (driver._activeHold === holdState) {
         driver._activeHold = null;
         if (isBow) cancelHeldUse(bot, { isBow: true, hand: 0, currentQuickBarSlot: holdState.quickBarSlot });
-        else holdState.release();
+        else holdState.release?.();
       }
     }
   }
 }
 
-export function runCombatEncounter(driver: any, op: any, opts: Record<string, any> = {}) {
+export function runCombatEncounter(
+  driver: CombatEncounterDriverLike,
+  op: CombatEncounterOpLike,
+  opts: CombatEncounterOptions = {},
+) {
   return new CombatEncounter({ driver, op, opts }).run();
 }

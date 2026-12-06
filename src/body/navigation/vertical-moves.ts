@@ -1,31 +1,42 @@
 import { cell, key, offset } from './terrain.js';
 import { stanceKey } from './stance-graph.js';
 import { bridgeCandidates, confirmationTail, scaffoldPrep, stairCap } from './bridging.js';
+import type { BridgeMacro, BridgeStackOption, ProvedBridgeMacro } from './bridging.js';
 import { admitDigExpansion, breakable } from './dig-admission.js';
 import { centeredPose, directions, goalWantsHigher, shoreFoothold, stance } from './route-policy.js';
+import type { InitializedMoveState, NavEdgeInstance, NavigationMovementsHost } from './movements-host.js';
+import type { RouteStateLike, StancePos, Vec3Like } from './types.js';
 
-import type { NavigationMovementsHost } from './movements-host.js';
-
-export function finishMacro(from: any, sequence: any, fields: any) {
-  const cost = sequence.reduce((n: any, e: any) => n + e.cost, 0), last = sequence.at(-1);
+export function finishMacro(
+  from: StancePos,
+  sequence: NavEdgeInstance[],
+  fields: Partial<NavEdgeInstance>,
+): NavEdgeInstance {
+  const cost = sequence.reduce((n, e) => n + e.cost, 0), last = sequence[sequence.length - 1];
   const proto = last ? Object.getPrototypeOf(last) : Object.prototype;
-  const out = Object.create(proto);
+  const out: NavEdgeInstance = Object.create(proto);
   Object.assign(out, last, {
     from: stance(from),
     kind: 'place',
     cost,
     sequence,
-    toPlace: sequence.flatMap((e: any) => e.toPlace),
-    affectedCells: sequence.flatMap((e: any) => e.affectedCells),
+    toPlace: sequence.flatMap((e) => e.toPlace),
+    affectedCells: sequence.flatMap((e) => e.affectedCells),
     ...fields,
   });
   return out;
 }
 
-export function bridgeEdge(host: NavigationMovementsHost, from: any, macro: any) {
-  let cursor = from;
-  const edges: any[] = [], firstSlot = macro.slot, block = host.terrain.describe(macro.material);
-  const place = (m: any, pos: any, to: any, ms: any) => {
+export function bridgeEdge(
+  host: NavigationMovementsHost,
+  from: InitializedMoveState,
+  macro: ProvedBridgeMacro,
+): NavEdgeInstance | null {
+  let cursor: InitializedMoveState = from;
+  const edges: NavEdgeInstance[] = [];
+  const firstSlot = macro.slot;
+  const block = host.terrain.describe(macro.material);
+  const place = (m: BridgeMacro & { material: string }, pos: Vec3Like, to: StancePos, ms: number): boolean => {
     const motion = m.stage === 'cap' ? 'jump' : 'walk';
     const next = host.edge(cursor, to, 'place', motion, ms, {
       place: [pos],
@@ -43,28 +54,28 @@ export function bridgeEdge(host: NavigationMovementsHost, from: any, macro: any)
     }
     next.bridge = m;
     cursor = next;
-    edges.push(cursor);
+    edges.push(next);
     return true;
   };
   if (macro.primitive === 'StairBridge') {
-    let cap = macro;
+    let cap: ProvedBridgeMacro | null = macro;
     if (macro.stage === 'side') {
       if (!place(macro, macro.cells[0], macro.to, macro.cost + 350)) return null;
       const after = host.stackView(cursor);
-      after.bridgeSupply = after.bridgeSupply.filter((s: any) => s.slot === firstSlot);
+      after.bridgeSupply = after.bridgeSupply.filter((s) => s.slot === firstSlot);
       cap = stairCap(after, macro, cursor.remainingBlocks);
       if (!cap) return null;
     }
     if (!place(cap, cap.cells[0], cap.to, cap.cost + 450)) return null;
   } else {
-    const prep = scaffoldPrep(host.stackView(from).bridgeSupply.find((s: any) => s.slot === firstSlot));
+    const prep = scaffoldPrep(host.stackView(from).bridgeSupply.find((s) => s.slot === firstSlot));
     const stepMs = macro.cost - prep + 235;
     for (const [i, pos] of macro.cells.entries()) {
       const step = {
         ...macro,
         from: stance(cursor),
         support: offset(pos, -macro.dx, 0, -macro.dz),
-        to: { ...offset(pos, 0, 1, 0), medium: 'ground' },
+        to: { ...offset(pos, 0, 1, 0), medium: 'ground' as const },
         cells: macro.cells.slice(i),
       };
       if (!place(step, pos, step.to, stepMs + (i === 0 ? prep : 0))) return null;
@@ -78,12 +89,15 @@ export function bridgeEdge(host: NavigationMovementsHost, from: any, macro: any)
   return host.finishMacro(from, edges, { bridge: edges[0].bridge, primitive: macro.primitive, outlet: macro.outlet });
 }
 
-export function* shoreEdges(host: NavigationMovementsHost, from: any) {
+export function* shoreEdges(host: NavigationMovementsHost, from: InitializedMoveState): Generator<NavEdgeInstance> {
   const t = host.terrainFor(from);
-  const natural = (material: any) => host.spec.mode !== 'safe' || !material.endsWith('_planks');
-  const stack = host.stackView(from).bridgeSupply.find((s: any) => natural(s.material)) ??
-    (host.scaffold && natural(host.scaffold) && from.scaffoldRemaining?.get(null) > 0
-      ? { material: host.scaffold, slot: null } : null);
+  const natural = (material: string): boolean => host.spec.mode !== 'safe' || !material.endsWith('_planks');
+  const genericCount = from.scaffoldRemaining?.get(null) ?? 0;
+  const stack: Pick<BridgeStackOption, 'material' | 'slot' | 'held'> | null =
+    host.stackView(from).bridgeSupply.find((s) => natural(s.material)) ??
+    (host.scaffold && natural(host.scaffold) && genericCount > 0
+      ? { material: host.scaffold, slot: null }
+      : null);
   if (!stack) return;
   for (const [dx, dz] of directions) {
     const pos = offset(cell(from), dx, 0, dz);
@@ -110,14 +124,21 @@ export function* shoreEdges(host: NavigationMovementsHost, from: any) {
   }
 }
 
-export function* construction(host: NavigationMovementsHost, from: any, canOutlet: (p: any) => boolean = () => true, { bridge = true, pillar = true }: Record<string, any> = {}) {
+export function* construction(
+  host: NavigationMovementsHost,
+  from: InitializedMoveState,
+  canOutlet: (p: StancePos) => boolean = () => true,
+  { bridge = true, pillar = true }: { bridge?: boolean; pillar?: boolean } = {},
+): Generator<NavEdgeInstance | null> {
   const view = host.stackView(from);
   if (bridge && host.spec.allowBridge !== false) {
     if (host.confirmedBase && stanceKey(from) === stanceKey(host.confirmedBase.from)) {
       const cap = stairCap(view, host.confirmedBase, from.remainingBlocks);
       if (cap && canOutlet(cap.outlet)) yield host.bridgeEdge(from, cap);
     }
-    for (const b of bridgeCandidates(view, from, canOutlet, { cooperative: true })) yield b && host.bridgeEdge(from, b);
+    for (const b of bridgeCandidates(view, from, canOutlet, { cooperative: true })) {
+      yield b ? host.bridgeEdge(from, b) : null;
+    }
   }
   if (pillar && host.spec.allowPillar !== false) {
     const ascent = host.verticalAscentEdge(from);
@@ -125,7 +146,7 @@ export function* construction(host: NavigationMovementsHost, from: any, canOutle
   }
 }
 
-export function verticalAscentEdge(host: NavigationMovementsHost, label: any) {
+export function verticalAscentEdge(host: NavigationMovementsHost, label: RouteStateLike): NavEdgeInstance | null {
   if (host.spec.mode !== 'wilderness' || host.spec.allowPillar === false) return null;
   const from = host.initial(label);
   if (from.medium !== 'ground' || !Number.isInteger(from.y) || !(from.remainingBlocks >= 1)) return null;
@@ -136,7 +157,7 @@ export function verticalAscentEdge(host: NavigationMovementsHost, label: any) {
   const cur = t.at(p);
   if (!cur.loaded || cur.fenced || cur.isHazard || cur.isWater || cur.isPointedDripstone ||
       !(cur.isAir || cur.isReplaceable)) return null;
-  const top = { x: p.x, y: p.y + 1, z: p.z, medium: 'ground' };
+  const top = { x: p.x, y: p.y + 1, z: p.z, medium: 'ground' as const };
   if (host.entities.occupies(p) || host.entities.occupies(top, p)) return null;
   if (!host.allowed('place', p, cur.isAir === true, { allowReplaceable: true, isTargetReplaceable: cur.isReplaceable === true })) return null;
   const wantHigher = goalWantsHigher(host.goal, from, t);
@@ -156,12 +177,12 @@ export function verticalAscentEdge(host: NavigationMovementsHost, label: any) {
   if (!b2.loaded) { host.denied('unloaded', above2, from); return null; }
   if (b2.fenced) { host.denied('write_fence', above2); return null; }
   const bodyHits = t.obstacles(t.bodyBox(p, p.y + 1.05));
-  if (bodyHits.some((h: any) => h.pos.y !== above2.y)) return null;
+  if (bodyHits.some((h) => h.pos.y !== above2.y)) return null;
   const view = host.stackView(from), candidates = view.bridgeSupply;
-  const fallback = host.scaffold && from.scaffoldRemaining?.has(null)
-    ? [{ material: host.scaffold, slot: null, count: from.scaffoldRemaining.get(null), held: from.hand === 'block:null' }]
+  const fallback: BridgeStackOption[] = host.scaffold && from.scaffoldRemaining?.has(null)
+    ? [{ material: host.scaffold, slot: null, count: from.scaffoldRemaining.get(null) ?? 0, held: from.hand === 'block:null' }]
     : [];
-  const stacks = [...candidates, ...fallback].filter((s: any) => s.count >= 1);
+  const stacks = [...candidates, ...fallback].filter((s) => s.count >= 1);
   if (!stacks.length) {
     const canClimbSomewhere = wantHigher || directions.some(([dx, dz]) => {
       const y = t.surfaceAt({ x: p.x + dx, y: p.y + 1, z: p.z + dz });
@@ -170,7 +191,7 @@ export function verticalAscentEdge(host: NavigationMovementsHost, label: any) {
     if (canClimbSomewhere) host.denied('missing_scaffold', top);
     return null;
   }
-  const stack = stacks.find((s: any) => s.held) ?? stacks.find((s: any) => s.slot >= 36) ?? stacks[0];
+  const stack = stacks.find((s) => s.held) ?? stacks.find((s) => s.slot != null && s.slot >= 36) ?? stacks[0];
   const block = t.describe(stack.material);
   if (!block.isSolidFloor || block.maxY !== 1 || block.isIce || block.isHazard || block.isWater) return null;
   const placeTail = Math.min(400, confirmationTail(host.placeConfirmTailMs, 250));
@@ -191,7 +212,7 @@ export function verticalAscentEdge(host: NavigationMovementsHost, label: any) {
   if (!breakable(b2)) { host.denied('no_path', above2); return null; }
   if (!host.allowed('dig', above2)) return null;
   const quote = host.digPrice(t, from, above2, b2, from.remainingTools, from.hand);
-  if (!quote || quote.reason) {
+  if (!quote || quote.reason !== undefined) {
     host.denied(quote?.reason === 'too_slow' ? 'unsafe_edit' : 'needs_tool', above2);
     return null;
   }

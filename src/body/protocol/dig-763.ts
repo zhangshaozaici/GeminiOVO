@@ -13,12 +13,24 @@ import {
 import {
   heldToolSnapshot,
   isCompatibleHeldTool,
+  type HeldToolSnapshot,
+  type PlayerSlotsLedgerLike,
 } from '../inventory/player-slots.js';
 import {
   faceNormalToDirection,
   nextSequenceId,
   sendBlockDig,
+  type SequenceCounterInput,
 } from './input-763.js';
+import {
+  asRecord,
+  errorMessage,
+  type BlockLike,
+  type EventSourceLike,
+  type MineflayerBotLike,
+  type UnknownRecord,
+  type Vec3Like,
+} from './types.js';
 
 export const DIG_STATES = Object.freeze({
   PREPARED: 'prepared',
@@ -31,23 +43,100 @@ export const DIG_STATES = Object.freeze({
   ABORTED: 'aborted',
 });
 
+export type DigState = (typeof DIG_STATES)[keyof typeof DIG_STATES];
+
 export const BROKEN_BLOCK_NAMES = BROKEN_REPLACEMENT_BLOCKS;
 
-const ALLOWED_TRANSITIONS: Readonly<Record<string, ReadonlySet<any>>> = Object.freeze({
-  [DIG_STATES.PREPARED]: new Set([DIG_STATES.STARTED, DIG_STATES.REJECTED, DIG_STATES.UNKNOWN, DIG_STATES.ABORTED]),
-  [DIG_STATES.STARTED]: new Set([DIG_STATES.FINISHED, DIG_STATES.CANCELLED]),
-  [DIG_STATES.FINISHED]: new Set([DIG_STATES.MATCHED, DIG_STATES.REJECTED, DIG_STATES.UNKNOWN]),
-  [DIG_STATES.MATCHED]: new Set(),
-  [DIG_STATES.REJECTED]: new Set(),
-  [DIG_STATES.UNKNOWN]: new Set(),
-  [DIG_STATES.CANCELLED]: new Set(),
-  [DIG_STATES.ABORTED]: new Set(),
+const ALLOWED_TRANSITIONS: Readonly<Record<DigState, ReadonlySet<DigState>>> = Object.freeze({
+  [DIG_STATES.PREPARED]: new Set<DigState>([DIG_STATES.STARTED, DIG_STATES.REJECTED, DIG_STATES.UNKNOWN, DIG_STATES.ABORTED]),
+  [DIG_STATES.STARTED]: new Set<DigState>([DIG_STATES.FINISHED, DIG_STATES.CANCELLED]),
+  [DIG_STATES.FINISHED]: new Set<DigState>([DIG_STATES.MATCHED, DIG_STATES.REJECTED, DIG_STATES.UNKNOWN]),
+  [DIG_STATES.MATCHED]: new Set<DigState>(),
+  [DIG_STATES.REJECTED]: new Set<DigState>(),
+  [DIG_STATES.UNKNOWN]: new Set<DigState>(),
+  [DIG_STATES.CANCELLED]: new Set<DigState>(),
+  [DIG_STATES.ABORTED]: new Set<DigState>(),
 });
 
 const DEFAULT_CONFIRM_TIMEOUT_MS = 1500;
 const DEFAULT_SWING_INTERVAL_MS = 350;
 
-function toCellPos(pos: any) {
+export type DigFaceInput = 'auto' | 'raycast' | Vec3Like | null | undefined;
+
+export interface DigBodyLike extends EventSourceLike {
+  epoch?: number;
+  telemetryData?: { serverTpsSamples?: number[] };
+}
+
+export interface Dig763Options {
+  ledger?: PlayerSlotsLedgerLike | null;
+  body?: DigBodyLike | null;
+  getEpoch?: () => number;
+  getDimension?: () => string | null | undefined;
+  sequenceCounter?: SequenceCounterInput;
+  confirmTimeoutMs?: number;
+  swingIntervalMs?: number;
+}
+
+export interface DigReceipt {
+  state: DigState | null;
+  transitions: DigState[];
+  pos: { x: number; y: number; z: number };
+  face: number;
+  startSeq: number | null;
+  finishSeq: number | null;
+  cancelSeq: number | null;
+  ackWatermark: number;
+  epoch: number;
+  dimension: string | null | undefined;
+  reason?: string | null;
+  rawReason?: string;
+  effects?: string;
+  dispatch?: string;
+  abortedClean?: boolean;
+  error?: ContractError;
+  blockChange?: { pos: { x: number; y: number; z: number }; stateId: number | null; state: string | null };
+  [key: string]: unknown;
+}
+
+export interface DigSessionHandle {
+  readonly state: DigState | null;
+  readonly transitions: DigState[];
+  readonly pos: { x: number; y: number; z: number };
+  readonly face: number;
+  readonly startSeq: number | null;
+  readonly finishSeq: number | null;
+  readonly cancelSeq: number | null;
+  readonly promise: Promise<DigReceipt>;
+  cancel(reason?: string): boolean;
+}
+
+export interface DigRunOptions {
+  signal?: AbortSignal | null;
+  softYieldSignal?: AbortSignal | null;
+  onTransition?: ((next: DigState, session: DigSessionHandle) => void) | null;
+  confirmTimeoutMs?: number | null;
+}
+
+export interface Dig763Controller {
+  readonly ackWatermark: number;
+  readonly activeSession: DigSessionHandle | null;
+  startDig(block: BlockLike | null | undefined, forceLook?: boolean | 'ignore', digFace?: DigFaceInput, runOpts?: DigRunOptions): DigSessionHandle;
+  dig(block: BlockLike | null | undefined, forceLook?: boolean | 'ignore', digFace?: DigFaceInput | ((...args: unknown[]) => void), runOpts?: DigRunOptions): Promise<DigReceipt>;
+  stopDigging(): void;
+  canDigBlock(block: BlockLike | null | undefined): boolean;
+  digTime(block: BlockLike | null | undefined): number;
+  getBlockAtEyeLevel(): BlockLike | null;
+  destroy(): void;
+}
+
+interface RaycastHitLike {
+  position: Vec3Like;
+  intersect: Vec3Like;
+  face: number;
+}
+
+function toCellPos(pos: Vec3Like): { x: number; y: number; z: number } {
   return {
     x: Math.floor(pos.x),
     y: Math.floor(pos.y),
@@ -55,14 +144,14 @@ function toCellPos(pos: any) {
   };
 }
 
-function sameBlockPos(a: any, b: any) {
+function sameBlockPos(a: Vec3Like | null | undefined, b: Vec3Like | null | undefined): boolean {
   return Boolean(a && b) &&
-    Math.floor(a.x) === Math.floor(b.x) &&
-    Math.floor(a.y) === Math.floor(b.y) &&
-    Math.floor(a.z) === Math.floor(b.z);
+    Math.floor(a!.x) === Math.floor(b!.x) &&
+    Math.floor(a!.y) === Math.floor(b!.y) &&
+    Math.floor(a!.z) === Math.floor(b!.z);
 }
 
-function normalToFace(digFace: any) {
+function normalToFace(digFace: Vec3Like | null | undefined): number {
   if (!digFace || typeof digFace !== 'object') return 1;
   const x = Number(digFace.x ?? 0);
   const y = Number(digFace.y ?? 0);
@@ -71,11 +160,12 @@ function normalToFace(digFace: any) {
   return faceNormalToDirection({ x, y, z });
 }
 
-function parseMultiBlockEntries(packet: any) {
-  const c = packet?.chunkCoordinates;
-  const records = packet?.records;
-  if (!c || !Array.isArray(records)) return [];
-  const out = [];
+function parseMultiBlockEntries(packet: unknown): Array<{ pos: { x: number; y: number; z: number }; stateId: number | null }> {
+  const pkt = asRecord(packet);
+  const c = asRecord(pkt?.chunkCoordinates);
+  const records = pkt?.records;
+  if (!c || typeof c.x !== 'number' || typeof c.y !== 'number' || typeof c.z !== 'number' || !Array.isArray(records)) return [];
+  const out: Array<{ pos: { x: number; y: number; z: number }; stateId: number | null }> = [];
   for (const record of records) {
     if (typeof record === 'bigint' || typeof record === 'number') {
       const r = BigInt(record);
@@ -86,25 +176,31 @@ function parseMultiBlockEntries(packet: any) {
         pos: { x: c.x * 16 + lx, y: c.y * 16 + ly, z: c.z * 16 + lz },
         stateId: Number(r >> 12n),
       });
-    } else if (record && typeof record === 'object') {
-      const lx = (record.horizontalPos >> 4) & 0x0f;
-      const lz = record.horizontalPos & 0x0f;
-      const ly = record.y;
-      out.push({
-        pos: { x: c.x * 16 + lx, y: ly, z: c.z * 16 + lz },
-        stateId: record.blockId ?? record.stateId ?? null,
-      });
+    } else {
+      const rec = asRecord(record);
+      if (rec && typeof rec.horizontalPos === 'number' && typeof rec.y === 'number') {
+        const lx = (rec.horizontalPos >> 4) & 0x0f;
+        const lz = rec.horizontalPos & 0x0f;
+        const ly = rec.y;
+        const stateId = typeof rec.blockId === 'number' ? rec.blockId : (typeof rec.stateId === 'number' ? rec.stateId : null);
+        out.push({
+          pos: { x: c.x * 16 + lx, y: ly, z: c.z * 16 + lz },
+          stateId,
+        });
+      }
     }
   }
   return out;
 }
 
-function resolveBlockName(bot: any, stateId: any) {
+function resolveBlockName(bot: MineflayerBotLike | null | undefined, stateId: number | null): string | null {
   if (stateId === 0) return 'air';
-  return bot?.registry?.blocksByStateId?.[stateId]?.name ?? null;
+  if (stateId == null) return null;
+  const entry = bot?.registry?.blocksByStateId?.[stateId];
+  return typeof entry?.name === 'string' ? entry.name : null;
 }
 
-function isBrokenState(bot: any, stateId: any, prevStateId: any) {
+function isBrokenState(bot: MineflayerBotLike | null | undefined, stateId: number | null, prevStateId: number | null): boolean {
   const name = resolveBlockName(bot, stateId);
   if (name != null) {
     if (!BROKEN_BLOCK_NAMES.has(name)) return false;
@@ -113,14 +209,19 @@ function isBrokenState(bot: any, stateId: any, prevStateId: any) {
   return stateId === 0;
 }
 
-function makeBlockPosVec(pos: any) {
+function makeBlockPosVec(pos: Vec3Like): Vec3 {
   return pos instanceof Vec3 ? pos : new Vec3(pos.x, pos.y, pos.z);
 }
 
 /**
  * Resolves the protocol block face (0..5) and performs lookAt when `forceLook !== 'ignore'`.
  */
-export async function resolveDigFace(bot: any, block: any, forceLook: boolean | 'ignore' = true, digFace: any = 'auto') {
+export async function resolveDigFace(
+  bot: MineflayerBotLike,
+  block: BlockLike,
+  forceLook: boolean | 'ignore' = true,
+  digFace: DigFaceInput = 'auto',
+): Promise<{ face: number }> {
   const bPos = makeBlockPosVec(block.position);
   let face = 1;
 
@@ -142,8 +243,11 @@ export async function resolveDigFace(bot: any, block: any, forceLook: boolean | 
     return { face };
   }
 
-  if (digFace === 'raycast' && bot?.entity?.position && typeof bot?.world?.raycast === 'function') {
-    const eyeHeight = bot.entity.eyeHeight ?? 1.62;
+  const raycastFn = typeof bot?.world?.raycast === 'function'
+    ? (bot.world.raycast as (origin: Vec3, dir: Vec3, range: number) => RaycastHitLike | null | undefined)
+    : null;
+  if (digFace === 'raycast' && bot?.entity?.position && raycastFn) {
+    const eyeHeight = typeof bot.entity.eyeHeight === 'number' ? bot.entity.eyeHeight : 1.62;
     const eyePos = new Vec3(bot.entity.position.x, bot.entity.position.y + eyeHeight, bot.entity.position.z);
     const dx = eyePos.x - (bPos.x + 0.5);
     const dy = eyePos.y - (bPos.y + 0.5);
@@ -153,8 +257,8 @@ export async function resolveDigFace(bot: any, block: any, forceLook: boolean | 
       x: Math.sign(Math.abs(dx) > 0.5 ? dx : 0),
       z: Math.sign(Math.abs(dz) > 0.5 ? dz : 0),
     };
-    const validFaces = [];
-    const closerBlocks = [];
+    const validFaces: Array<{ face: number; targetPos: Vec3 }> = [];
+    const closerBlocks: RaycastHitLike[] = [];
     for (const axis of ['y', 'x', 'z'] as const) {
       const sign = visibleAxes[axis];
       if (!sign) continue;
@@ -164,14 +268,15 @@ export async function resolveDigFace(bot: any, block: any, forceLook: boolean | 
         0.5 + (axis === 'z' ? sign * 0.5 : 0)
       );
       const dir = targetPos.minus(eyePos).normalize();
-      const rayBlock = bot.world.raycast(eyePos, dir, 5);
+      const rayBlock = raycastFn.call(bot.world, eyePos, dir, 5);
       if (!rayBlock) continue;
-      if (eyePos.distanceTo(rayBlock.intersect) < eyePos.distanceTo(targetPos)) {
+      const intersectVec = makeBlockPosVec(rayBlock.intersect);
+      if (eyePos.distanceTo(intersectVec) < eyePos.distanceTo(targetPos)) {
         closerBlocks.push(rayBlock);
         continue;
       }
       if (sameBlockPos(rayBlock.position, bPos)) {
-        validFaces.push({ face: rayBlock.face, targetPos: rayBlock.intersect });
+        validFaces.push({ face: rayBlock.face, targetPos: intersectVec });
       }
     }
     if (validFaces.length > 0) {
@@ -190,12 +295,12 @@ export async function resolveDigFace(bot: any, block: any, forceLook: boolean | 
   return { face: 1 };
 }
 
-function notSentError(err: any) {
+function notSentError(err: unknown): ContractError {
   if (err instanceof ContractError) {
-    err.details = { ...((err.details as Record<string, any>) ?? {}), dispatch: 'notSent' };
+    err.details = { ...(asRecord(err.details) ?? {}), dispatch: 'notSent' };
     return err;
   }
-  return new ContractError(E.INTERRUPTED, err?.message || 'Dig aborted before dispatch.', {
+  return new ContractError(E.INTERRUPTED, (err ? errorMessage(err) : '') || 'Dig aborted before dispatch.', {
     details: { dispatch: 'notSent' },
   });
 }
@@ -207,7 +312,7 @@ function notSentError(err: any) {
  * `acknowledge_player_digging` watermark tracking, zero fake local air writes, and
  * authoritative PlayerSlots tool-break/swap protection.
  */
-export function createDig763Controller(bot: any, options: Record<string, any> = {}) {
+export function createDig763Controller(bot: MineflayerBotLike, options: Dig763Options = {}): Dig763Controller {
   if (!bot || typeof bot !== 'object') {
     throw new ContractError(E.BAD_ARGUMENT, 'createDig763Controller requires a bot object.');
   }
@@ -223,37 +328,57 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
   } = options;
 
   let ackWatermark = 0;
-  let activeStartedSession: any = null;
+  let activeStartedSession: DigSessionHandle | null = null;
   let destroyed = false;
 
-  const onAckPacket = (pkt: any) => {
+  const onAckPacket = (rawPkt: unknown) => {
+    const pkt = asRecord(rawPkt);
     const seqId = pkt?.sequenceId ?? pkt?.sequence;
-    if (Number.isInteger(seqId) && seqId > ackWatermark) {
+    if (typeof seqId === 'number' && Number.isInteger(seqId) && seqId > ackWatermark) {
       ackWatermark = seqId;
     }
   };
   bot._client?.on?.('acknowledge_player_digging', onAckPacket);
 
-  function computeDigTime(block: any) {
+  function computeDigTime(block: BlockLike | null | undefined): number {
     if (!block) return Infinity;
     const tool = heldToolSnapshot(bot, ledger);
     const toolType = tool.type ?? tool.itemId ?? null;
     let enchantments = Array.isArray(tool.enchants) ? [...tool.enchants] : [];
 
-    const headSlotIdx = typeof bot.getEquipmentDestSlot === 'function' ? bot.getEquipmentDestSlot('head') : 5;
+    const getEquipDestSlot = typeof bot.getEquipmentDestSlot === 'function'
+      ? (bot.getEquipmentDestSlot as (dest: string) => number)
+      : null;
+    const headSlotIdx = getEquipDestSlot ? getEquipDestSlot.call(bot, 'head') : 5;
     const headLedger = ledger?.item?.(headSlotIdx);
     const headItem = headLedger ?? bot.inventory?.slots?.[headSlotIdx] ?? null;
     if (Array.isArray(headItem?.enchants)) {
-      enchantments = enchantments.concat(headItem.enchants);
+      enchantments = enchantments.concat(
+        headItem.enchants.map((e) => ({ name: String(e.name ?? e.id ?? ''), lvl: Number(e.lvl ?? e.level ?? 1) }))
+      );
     }
 
     const creative = bot.game?.gameMode === 'creative';
-    const eyeBlock = bot._getBlockAtEyeLevel?.();
+    const getEyeBlock = typeof bot._getBlockAtEyeLevel === 'function'
+      ? (bot._getBlockAtEyeLevel as () => BlockLike | null)
+      : null;
+    const eyeBlock = getEyeBlock ? getEyeBlock.call(bot) : undefined;
     const inWater = isWaterBlock(eyeBlock);
     const notOnGround = bot.entity?.onGround === false;
 
-    if (typeof block.digTime === 'function') {
-      return block.digTime(
+    const blockDigTime = typeof block.digTime === 'function'
+      ? (block.digTime as (
+          toolType: number | null,
+          creative: boolean,
+          inWater: boolean,
+          notOnGround: boolean,
+          enchantments: Array<{ name: string; lvl: number }>,
+          effects: UnknownRecord,
+        ) => number)
+      : null;
+    if (blockDigTime) {
+      return blockDigTime.call(
+        block,
         toolType,
         creative,
         inWater,
@@ -266,20 +391,25 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
     return 0;
   }
 
-  function canDigBlock(block: any) {
+  function canDigBlock(block: BlockLike | null | undefined): boolean {
     if (!block || !block.diggable || !block.position || !bot.entity?.position) return false;
     const eye = new Vec3(bot.entity.position.x, bot.entity.position.y + 1.65, bot.entity.position.z);
     const center = new Vec3(block.position.x + 0.5, block.position.y + 0.5, block.position.z + 0.5);
     return center.distanceTo(eye) <= 5.1;
   }
 
-  function getBlockAtEyeLevel() {
+  function getBlockAtEyeLevel(): BlockLike | null {
     if (!bot.entity?.position || typeof bot.blockAt !== 'function') return null;
-    const eyeHeight = bot.entity.eyeHeight ?? 1.62;
+    const eyeHeight = typeof bot.entity.eyeHeight === 'number' ? bot.entity.eyeHeight : 1.62;
     return bot.blockAt(new Vec3(bot.entity.position.x, bot.entity.position.y + eyeHeight, bot.entity.position.z));
   }
 
-  function startDig(block: any, forceLook: boolean | 'ignore' = true, digFace: any = 'auto', runOpts: Record<string, any> = {}) {
+  function startDig(
+    block: BlockLike | null | undefined,
+    forceLook: boolean | 'ignore' = true,
+    digFace: DigFaceInput = 'auto',
+    runOpts: DigRunOptions = {},
+  ): DigSessionHandle {
     if (destroyed) {
       throw notSentError(new ContractError(E.NOT_CONNECTED, 'Dig controller is destroyed.'));
     }
@@ -295,26 +425,26 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
     } = runOpts;
 
     const pos = toCellPos(block.position);
-    const prevStateId = Number.isInteger(block.stateId) ? block.stateId : null;
+    const prevStateId = typeof block.stateId === 'number' && Number.isInteger(block.stateId) ? block.stateId : null;
     const startEpoch = getEpoch();
     const startDimension = getDimension();
     const effectiveConfirmMs = Math.max(1, overrideConfirmMs ?? confirmTimeoutMs);
 
-    const { promise, resolve } = Promise.withResolvers<Record<string, any>>();
-    const transitions: any[] = [];
-    let state: any = null;
+    const { promise, resolve } = Promise.withResolvers<DigReceipt>();
+    const transitions: DigState[] = [];
+    let state: DigState | null = null;
     let face = 1;
-    let startSeq: any = null;
-    let finishSeq: any = null;
-    let cancelSeq: any = null;
-    let swingInterval: any = null;
-    let mediumCheckInterval: any = null;
-    let waitTimeout: any = null;
-    let confirmTimer: any = null;
+    let startSeq: number | null = null;
+    let finishSeq: number | null = null;
+    let cancelSeq: number | null = null;
+    let swingInterval: ReturnType<typeof setInterval> | null = null;
+    let mediumCheckInterval: ReturnType<typeof setInterval> | null = null;
+    let waitTimeout: ReturnType<typeof setTimeout> | null = null;
+    let confirmTimer: ReturnType<typeof setTimeout> | null = null;
     let listenersCleaned = false;
     let toolWatcherCleaned = false;
-    let initialTool: any = null;
-    let onPreStartSoftYield: any = null;
+    let initialTool: HeldToolSnapshot | null = null;
+    let onPreStartSoftYield: (() => void) | null = null;
     const detachSoftYield = () => {
       if (onPreStartSoftYield) {
         softYieldSignal?.removeEventListener?.('abort', onPreStartSoftYield);
@@ -322,7 +452,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       }
     };
 
-    const transition = (next: any) => {
+    const transition = (next: DigState) => {
       if (state !== null) {
         const allowed = ALLOWED_TRANSITIONS[state];
         if (!allowed?.has(next)) {
@@ -367,7 +497,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       bot.lastDigTime = performance.now();
     };
 
-    const makeReceipt = (extra = {}) => ({
+    const makeReceipt = (extra: Partial<DigReceipt> = {}): DigReceipt => ({
       state,
       transitions: [...transitions],
       pos,
@@ -406,7 +536,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       body?.off?.('serverInventory', onHeldToolCheck);
     };
 
-    const handleBlockState = (cellPos: any, stateId: any, pktMeta: any = null) => {
+    const handleBlockState = (cellPos: Vec3Like, stateId: number | null, pktMeta: UnknownRecord | null = null) => {
       if (state !== DIG_STATES.STARTED && state !== DIG_STATES.FINISHED) return;
       if (!sameBlockPos(cellPos, pos)) return;
       if (pktMeta?.epoch != null && pktMeta.epoch !== startEpoch) return;
@@ -448,13 +578,17 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       }
     };
 
-    const onBlockChange = (pkt: any) => {
-      if (!pkt?.location) return;
-      handleBlockState(pkt.location, pkt.type, pkt);
+    const onBlockChange = (rawPkt: unknown) => {
+      const pkt = asRecord(rawPkt);
+      const loc = asRecord(pkt?.location);
+      if (!loc || typeof loc.x !== 'number' || typeof loc.y !== 'number' || typeof loc.z !== 'number') return;
+      const stateId = typeof pkt?.type === 'number' ? pkt.type : null;
+      handleBlockState({ x: loc.x, y: loc.y, z: loc.z }, stateId, pkt);
     };
 
-    const onMultiBlockChange = (pkt: any) => {
-      for (const entry of parseMultiBlockEntries(pkt)) {
+    const onMultiBlockChange = (rawPkt: unknown) => {
+      const pkt = asRecord(rawPkt);
+      for (const entry of parseMultiBlockEntries(rawPkt)) {
         handleBlockState(entry.pos, entry.stateId, pkt);
         if (state !== DIG_STATES.STARTED && state !== DIG_STATES.FINISHED) break;
       }
@@ -479,7 +613,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       }
     };
 
-    const onEpochChanged = (nextEpoch: any) => {
+    const onEpochChanged = (nextEpoch: unknown) => {
       if (nextEpoch !== startEpoch) onScopeInvalidated('epoch_changed');
     };
     const onDeath = () => onScopeInvalidated('death');
@@ -488,13 +622,15 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       else onScopeInvalidated('respawn');
     };
     const onEnd = () => onScopeInvalidated('disconnected');
-    const onLifecycle = (ev: any) => {
+    const onLifecycle = (rawEv: unknown) => {
+      const ev = asRecord(rawEv);
       if (ev?.type === 'death') onScopeInvalidated('death');
       else if (ev?.type === 'dimension' || ev?.type === 'respawn') onScopeInvalidated(ev.type);
     };
     const onForcedMove = () => {
       if (state !== DIG_STATES.STARTED || !bot.entity?.position) return;
-      const eye = new Vec3(bot.entity.position.x, bot.entity.position.y + (bot.entity.eyeHeight ?? 1.62), bot.entity.position.z);
+      const eyeHeight = typeof bot.entity.eyeHeight === 'number' ? bot.entity.eyeHeight : 1.62;
+      const eye = new Vec3(bot.entity.position.x, bot.entity.position.y + eyeHeight, bot.entity.position.z);
       const center = new Vec3(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5);
       if (center.distanceTo(eye) > 6.0) {
         cancel('forced_move_out_of_reach');
@@ -503,7 +639,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
     const getEffectiveTps = () => {
       const samples = body?.telemetryData?.serverTpsSamples;
       if (!Array.isArray(samples) || samples.length === 0) return 20;
-      const recent = samples.slice(-5).filter((v: any) => Number.isFinite(v) && v > 0);
+      const recent = samples.slice(-5).filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
       if (recent.length === 0) return 20;
       const avg = recent.reduce((sum: number, v: number) => sum + v, 0) / recent.length;
       return Math.min(20, Math.max(5, avg));
@@ -542,7 +678,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       detachSoftYield();
     };
 
-    function settleTerminal(terminalState: any, extra: Record<string, any> = {}) {
+    function settleTerminal(terminalState: DigState, extra: Partial<DigReceipt> = {}) {
       if (state !== DIG_STATES.FINISHED && state !== DIG_STATES.PREPARED) return;
       clearDigTimers();
       clearConfirmTimer();
@@ -561,7 +697,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
     let stopSent = false;
     let wasInstantDig = false;
 
-    function cancel(reason = 'cancelled') {
+    function cancel(reason = 'cancelled'): boolean {
       if (state !== DIG_STATES.STARTED) return false;
       clearDigTimers();
       detachToolWatchers();
@@ -613,10 +749,10 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
           settleTerminal(DIG_STATES.UNKNOWN, { reason: 'send_declined' });
           return;
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         cleanupAllListeners();
         transition(DIG_STATES.FINISHED);
-        settleTerminal(DIG_STATES.UNKNOWN, { reason: err?.message || 'finish_send_failed' });
+        settleTerminal(DIG_STATES.UNKNOWN, { reason: (err ? errorMessage(err) : '') || 'finish_send_failed' });
         return;
       }
       transition(DIG_STATES.FINISHED);
@@ -655,7 +791,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       return true;
     };
 
-    const enterStarted = (waitTime: any, resolvedFace: any) => {
+    const enterStarted = (waitTime: number, resolvedFace: number) => {
       if (state !== DIG_STATES.PREPARED) return;
       if (softYieldSignal?.aborted) {
         abortPreStartYield();
@@ -698,7 +834,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       bot._client?.on?.('window_items', onSlotPacket);
       body?.on?.('serverInventory', onHeldToolCheck);
 
-      let sentStart;
+      let sentStart: unknown;
       try {
         startSeq = nextSequenceId(bot, sequenceCounter);
         sentStart = sendBlockDig(bot, {
@@ -733,7 +869,10 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       let plannedDelayMs = Math.max(0, Number.isFinite(waitTime) ? Math.ceil(waitTime * startTpsScale) : 0);
       wasInstantDig = !(Number.isFinite(waitTime) && waitTime > 0);
       let initialNotOnGround = bot.entity?.onGround === false;
-      let initialInWater = isWaterBlock(bot._getBlockAtEyeLevel?.());
+      const getEyeBlock = typeof bot._getBlockAtEyeLevel === 'function'
+        ? (bot._getBlockAtEyeLevel as () => BlockLike | null)
+        : null;
+      let initialInWater = isWaterBlock(getEyeBlock ? getEyeBlock.call(bot) : undefined);
 
       bot.swingArm?.();
       swingInterval = setInterval(() => {
@@ -747,7 +886,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
         mediumCheckInterval = setInterval(() => {
           if (state !== DIG_STATES.STARTED) return;
           const curNotOnGround = bot.entity?.onGround === false;
-          const curInWater = isWaterBlock(bot._getBlockAtEyeLevel?.());
+          const curInWater = isWaterBlock(getEyeBlock ? getEyeBlock.call(bot) : undefined);
           if ((curNotOnGround && !initialNotOnGround) || (curInWater && !initialInWater)) {
             initialNotOnGround = initialNotOnGround || curNotOnGround;
             initialInWater = initialInWater || curInWater;
@@ -766,7 +905,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
       waitTimeout = setTimeout(finishDigging, plannedDelayMs);
     };
 
-    const session = {
+    const session: DigSessionHandle = {
       get state() {
         return state;
       },
@@ -799,7 +938,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
 
     const waitTime = typeof bot.digTime === 'function' ? bot.digTime(block) : computeDigTime(block);
     if (waitTime === Infinity) {
-      const err = notSentError(new ContractError(E.BAD_ARGUMENT, `dig time for ${block?.name ?? block} is Infinity`));
+      const err = notSentError(new ContractError(E.BAD_ARGUMENT, `dig time for ${block?.name ?? String(block)} is Infinity`));
       transition(DIG_STATES.REJECTED);
       resolve(makeReceipt({ reason: 'unbreakable', error: err }));
       return session;
@@ -829,7 +968,7 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
           const updatedWait = typeof bot.digTime === 'function' ? bot.digTime(block) : computeDigTime(block);
           if (updatedWait === Infinity) {
             cleanupAllListeners();
-            const err = notSentError(new ContractError(E.BAD_ARGUMENT, `dig time for ${block?.name ?? block} is Infinity`));
+            const err = notSentError(new ContractError(E.BAD_ARGUMENT, `dig time for ${block?.name ?? String(block)} is Infinity`));
             transition(DIG_STATES.REJECTED);
             resolve(makeReceipt({ reason: 'unbreakable', error: err }));
             return;
@@ -848,11 +987,14 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
     return session;
   }
 
-  async function dig(block: any, forceLook: boolean | 'ignore' = true, digFace: any = 'auto', runOpts: Record<string, any> = {}) {
-    if (typeof digFace === 'function' || !digFace) {
-      digFace = 'auto';
-    }
-    const session = startDig(block, forceLook, digFace, runOpts);
+  async function dig(
+    block: BlockLike | null | undefined,
+    forceLook: boolean | 'ignore' = true,
+    digFace: DigFaceInput | ((...args: unknown[]) => void) = 'auto',
+    runOpts: DigRunOptions = {},
+  ): Promise<DigReceipt> {
+    const resolvedDigFace: DigFaceInput = typeof digFace === 'function' || !digFace ? 'auto' : digFace;
+    const session = startDig(block, forceLook, resolvedDigFace, runOpts);
     const receipt = await session.promise;
     if (receipt.state === DIG_STATES.MATCHED) {
       return receipt;
@@ -938,13 +1080,13 @@ export function createDig763Controller(bot: any, options: Record<string, any> = 
 /**
  * Installs the Protocol 763 dig state machine onto a Mineflayer `bot` instance.
  */
-export function installDig763(bot: any, options: Record<string, any> = {}) {
+export function installDig763(bot: MineflayerBotLike, options: Dig763Options = {}): Dig763Controller {
   const controller = createDig763Controller(bot, options);
   bot.targetDigBlock = null;
   bot.targetDigFace = null;
   bot.lastDigTime = null;
   bot._getBlockAtEyeLevel = controller.getBlockAtEyeLevel;
-  bot.dig = controller.dig;
+  Reflect.set(bot, 'dig', controller.dig);
   bot.stopDigging = controller.stopDigging;
   bot.canDigBlock = controller.canDigBlock;
   bot.digTime = controller.digTime;
@@ -955,8 +1097,8 @@ export function installDig763(bot: any, options: Record<string, any> = {}) {
 /**
  * Mineflayer plugin factory replacing the legacy string-patching plugin.
  */
-export function createDig763Plugin(options: Record<string, any> = {}) {
-  return function dig763Plugin(bot: any, pluginOptions: Record<string, any> = {}) {
+export function createDig763Plugin(options: Dig763Options = {}) {
+  return function dig763Plugin(bot: MineflayerBotLike, pluginOptions: Dig763Options = {}): Dig763Controller {
     return installDig763(bot, { ...options, ...pluginOptions });
   };
 }

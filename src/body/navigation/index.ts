@@ -10,6 +10,7 @@ export { canAdvancePrefix, isAllowedPrefixEditWitness } from './prefix-policy.js
 export { admitDigExpansion } from './dig-admission.js';
 export { Executor } from './executor.js';
 export { NavigationEngine } from './engine.js';
+export type { EngineTiming, EngineHostLike, EngineContextLike, EngineRouteInput } from './engine.js';
 export { createGuardedPhysicsPlugin, installDismountFix } from './dismount-physics.js';
 export { StanceGraph } from './stance-graph.js';
 export { parkourCandidates, verifyParkour, forecastParkour, forecastBankStep, forecastRunUpHop } from './parkour.js';

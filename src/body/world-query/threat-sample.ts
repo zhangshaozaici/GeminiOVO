@@ -1,4 +1,18 @@
 import { getAreaEffectCloudRadius, getArrowPierceLevel } from '../../contracts/index.js';
+import type {
+  BuildThreatSampleOptions,
+  DamageEvent,
+  DamageWindowSnapshot,
+  EntityHeldItemSource,
+  EquipmentMapLike,
+  HazardCloudSample,
+  HostileProjectileSample,
+  SampledEntitiesInput,
+  SampledEntitySource,
+  StatusEffectLike,
+  ThreatSample,
+  Vec3Like,
+} from './types.js';
 
 export const ARMOR_STATS: Readonly<Record<string, { armor: number; toughness: number; durability: number }>> = Object.freeze({
   leather_helmet: { armor: 1, toughness: 0, durability: 55 },
@@ -69,20 +83,26 @@ const MC_EFFECT_ID_MAP: Readonly<Record<number, string>> = Object.freeze({
 /**
  * Normalizes Mineflayer `bot.entity.effects` (numeric ID map or array) into amplifier lookup by effect name.
  */
-export function readEntityStatusEffects(effects: any): Record<string, { amplifier: number; duration: number }> {
+export function readEntityStatusEffects(effects: unknown): Record<string, { amplifier: number; duration: number }> {
   const out: Record<string, { amplifier: number; duration: number }> = {};
   if (!effects || typeof effects !== 'object') return out;
-  const entries = Array.isArray(effects) ? effects : Object.values(effects);
+  const entries: ReadonlyArray<StatusEffectLike | null | undefined> = Array.isArray(effects)
+    ? effects
+    : effects instanceof Map
+      ? [...effects.values()]
+      : Object.values(effects);
   for (const eff of entries) {
     if (!eff || typeof eff !== 'object') continue;
     const rawId = eff.id;
     const name = typeof eff.name === 'string'
       ? eff.name.replace(/^minecraft:/, '').toLowerCase()
-      : (Number.isInteger(rawId) ? MC_EFFECT_ID_MAP[rawId] : null);
+      : (typeof rawId === 'number' && Number.isInteger(rawId) ? MC_EFFECT_ID_MAP[rawId] : null);
     if (!name) continue;
-    const duration = Number.isFinite(eff.duration) ? eff.duration : 1;
+    const duration = typeof eff.duration === 'number' && Number.isFinite(eff.duration) ? eff.duration : 1;
     if (duration <= 0) continue;
-    const amplifier = Number.isFinite(eff.amplifier) ? Math.max(0, Math.floor(eff.amplifier)) : 0;
+    const amplifier = typeof eff.amplifier === 'number' && Number.isFinite(eff.amplifier)
+      ? Math.max(0, Math.floor(eff.amplifier))
+      : 0;
     out[name] = { amplifier, duration };
   }
   return out;
@@ -108,21 +128,29 @@ const UNBLOCKABLE_PROJECTILE_NAMES = Object.freeze(new Set([
   'evoker_fangs',
 ]));
 
-function cleanEntityOrItemName(raw: any) {
+function cleanEntityOrItemName(raw: unknown): string {
   if (typeof raw === 'string') return raw.replace(/^minecraft:/, '').toLowerCase();
-  if (raw && typeof raw === 'object' && typeof raw.name === 'string') {
+  if (raw && typeof raw === 'object' && 'name' in raw && typeof raw.name === 'string') {
     return raw.name.replace(/^minecraft:/, '').toLowerCase();
   }
   return '';
 }
 
+function toEntityList(entities: SampledEntitiesInput): ReadonlyArray<SampledEntitySource | null | undefined> {
+  if (!entities) return [];
+  if (Array.isArray(entities)) return entities;
+  if (entities instanceof Map) return [...entities.values()];
+  if (typeof entities === 'object') return Object.values(entities);
+  return [];
+}
+
 /**
  * Extracts normalized mainhand/offhand/equipped item names from a Mineflayer or normalized entity.
  */
-export function readEntityHeldItems(entity: any) {
+export function readEntityHeldItems(entity: EntityHeldItemSource | null | undefined): string[] {
   if (!entity || typeof entity !== 'object') return [];
-  const items: any[] = [];
-  const push = (raw: any) => {
+  const items: string[] = [];
+  const push = (raw: unknown) => {
     const n = cleanEntityOrItemName(raw);
     if (n) items.push(n);
   };
@@ -136,11 +164,12 @@ export function readEntityHeldItems(entity: any) {
     push(eq[0]);
     push(eq[1]);
   } else if (eq && typeof eq === 'object') {
-    push(eq.hand);
-    push(eq.mainhand);
-    push(eq.offhand);
-    push(eq[0]);
-    push(eq[1]);
+    const eqObj = eq as Readonly<Record<string | number, unknown>>;
+    push(eqObj.hand);
+    push(eqObj.mainhand);
+    push(eqObj.offhand);
+    push(eqObj[0]);
+    push(eqObj[1]);
   }
   return items;
 }
@@ -149,7 +178,7 @@ export function readEntityHeldItems(entity: any) {
  * Returns true if an entity is intrinsically ranged OR equipped with a ranged weapon
  * (e.g. a drowned holding a trident, or piglin holding a crossbow).
  */
-export function isRangedThreatEntity(entity: any) {
+export function isRangedThreatEntity(entity: EntityHeldItemSource | null | undefined): boolean {
   if (!entity || typeof entity !== 'object') return false;
   if (entity.isRanged === true || entity.ranged === true) return true;
   const name = cleanEntityOrItemName(entity.name ?? entity.kind);
@@ -169,20 +198,20 @@ export function isRangedThreatEntity(entity: any) {
 /**
  * Samples nearby active hostile projectiles heading toward or menacing `botPos` for shield/evasion decisions.
  */
-export function sampleHostileProjectiles(entities: any, botPos: any, { maxDist = 24, botEntityId = null } = {}) {
+export function sampleHostileProjectiles(
+  entities: SampledEntitiesInput,
+  botPos: Vec3Like | null | undefined,
+  { maxDist = 24, botEntityId = null }: { maxDist?: number; botEntityId?: number | null } = {},
+): HostileProjectileSample[] {
   if (!entities || !botPos || !Number.isFinite(botPos.x) || !Number.isFinite(botPos.y) || !Number.isFinite(botPos.z)) {
     return [];
   }
-  const list = Array.isArray(entities)
-    ? entities
-    : entities instanceof Map
-      ? [...entities.values()]
-      : typeof entities === 'object'
-        ? Object.values(entities)
-        : [];
-  const byId = new Map<any, any>();
-  for (const e of list) if (e?.id != null) byId.set(e.id, e);
-  const out = [];
+  const list = toEntityList(entities);
+  const byId = new Map<number | string, SampledEntitySource>();
+  for (const e of list) {
+    if (e?.id != null) byId.set(e.id, e);
+  }
+  const out: HostileProjectileSample[] = [];
   const targetCenterY = botPos.y + 0.9;
   for (const e of list) {
     if (!e || typeof e !== 'object' || e.isValid === false) continue;
@@ -197,11 +226,11 @@ export function sampleHostileProjectiles(entities: any, botPos: any, { maxDist =
     const shooterId = e.shooterId ?? e.ownerId ?? e.sourceId ?? null;
     const v = e.velocity;
     const hasVel = Boolean(v && Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z));
-    let etaMs = null;
+    let etaMs: number | null = null;
     let speed = 0;
     const isHoming = name === 'shulker_bullet';
     const isBlast = name === 'fireball' || name === 'dragon_fireball' || name === 'wither_skull';
-    if (hasVel) {
+    if (hasVel && v) {
       speed = Math.hypot(v.x, v.y, v.z);
       if (speed <= 0.05) {
         // Mineflayer's remote entities start onGround even for a projectile
@@ -248,7 +277,7 @@ export function sampleHostileProjectiles(entities: any, botPos: any, { maxDist =
       id: e.id ?? null,
       name,
       pos: { x: p.x, y: p.y, z: p.z },
-      velocity: hasVel ? { x: v.x, y: v.y, z: v.z } : null,
+      velocity: hasVel && v ? { x: v.x, y: v.y, z: v.z } : null,
       speed: Number(speed.toFixed(4)),
       dist: Number(dist.toFixed(4)),
       etaMs,
@@ -264,18 +293,16 @@ export function sampleHostileProjectiles(entities: any, botPos: any, { maxDist =
 /**
  * Samples nearby lingering potion / dragon breath `area_effect_cloud` hazards around `botPos`.
  */
-export function sampleHazardClouds(entities: any, botPos: any, { maxDist = 10 } = {}) {
+export function sampleHazardClouds(
+  entities: SampledEntitiesInput,
+  botPos: Vec3Like | null | undefined,
+  { maxDist = 10 }: { maxDist?: number } = {},
+): HazardCloudSample[] {
   if (!entities || !botPos || !Number.isFinite(botPos.x) || !Number.isFinite(botPos.y) || !Number.isFinite(botPos.z)) {
     return [];
   }
-  const list = Array.isArray(entities)
-    ? entities
-    : entities instanceof Map
-      ? [...entities.values()]
-      : typeof entities === 'object'
-        ? Object.values(entities)
-        : [];
-  const out = [];
+  const list = toEntityList(entities);
+  const out: HazardCloudSample[] = [];
   for (const e of list) {
     if (!e || typeof e !== 'object' || e.isValid === false) continue;
     const name = cleanEntityOrItemName(e.name ?? e.kind);
@@ -297,27 +324,41 @@ export function sampleHazardClouds(entities: any, botPos: any, { maxDist = 10 } 
   return out;
 }
 
-function readAttrValue(prop: any) {
+function readAttrValue(prop: unknown): number | null {
   if (typeof prop === 'number' && Number.isFinite(prop)) return prop;
-  if (typeof prop?.value !== 'number' || !Number.isFinite(prop.value)) return null;
-  const mods = Array.isArray(prop.modifiers) ? prop.modifiers : [];
-  return (
-    (prop.value + mods.filter((m: any) => m.operation === 0).reduce((n: any, m: any) => n + m.amount, 0)) *
-    (1 + mods.filter((m: any) => m.operation === 1).reduce((n: any, m: any) => n + m.amount, 0)) *
-    mods.filter((m: any) => m.operation === 2).reduce((n: any, m: any) => n * (1 + m.amount), 1)
-  );
+  if (!prop || typeof prop !== 'object' || !('value' in prop) || typeof prop.value !== 'number' || !Number.isFinite(prop.value)) return null;
+  const mods = 'modifiers' in prop && Array.isArray(prop.modifiers) ? prop.modifiers : [];
+  let add0 = 0;
+  let add1 = 0;
+  let mul2 = 1;
+  for (const m of mods) {
+    if (!m || typeof m.amount !== 'number') continue;
+    if (m.operation === 0) add0 += m.amount;
+    else if (m.operation === 1) add1 += m.amount;
+    else if (m.operation === 2) mul2 *= 1 + m.amount;
+  }
+  return (prop.value + add0) * (1 + add1) * mul2;
 }
 
 /**
  * Computes armor and toughness from authoritative equipment slots (head/torso/legs/feet),
  * falling back to entity armor attributes if slots contain custom modded armor.
  */
-export function computeArmorAndToughness(equipment: Record<string, any> = {}, attributes: any = null) {
+export function computeArmorAndToughness(
+  equipment: EquipmentMapLike = {},
+  attributes: Readonly<Record<string, unknown>> | null | undefined = null,
+): { armor: number; toughness: number } {
   let armor = 0;
   let toughness = 0;
   let hasKnownPieces = false;
+  const equip = equipment ?? {};
   for (const key of ['head', 'torso', 'legs', 'feet']) {
-    const name = typeof equipment[key] === 'string' ? equipment[key] : equipment[key]?.name ?? null;
+    const slot = equip[key];
+    const name = typeof slot === 'string'
+      ? slot
+      : (slot && typeof slot === 'object' && typeof (slot as { name?: unknown }).name === 'string'
+          ? (slot as { name: string }).name
+          : null);
     if (!name) continue;
     const stats = ARMOR_STATS[name];
     if (stats) {
@@ -344,9 +385,9 @@ export class DamageWindowTracker {
   declare maxEntries: number;
   declare lastHp: number | null;
   declare lastAbsorption: number | null;
-  declare entries: any[];
+  declare entries: DamageEvent[];
 
-  constructor({ windowMs = 10_000, maxEntries = 32 } = {}) {
+  constructor({ windowMs = 10_000, maxEntries = 32 }: { windowMs?: number; maxEntries?: number } = {}) {
     this.windowMs = windowMs;
     this.maxEntries = maxEntries;
     this.lastHp = null;
@@ -354,14 +395,20 @@ export class DamageWindowTracker {
     this.entries = [];
   }
 
-  reset(hp = null, absorption = 0) {
-    this.lastHp = Number.isFinite(hp) ? hp : null;
+  reset(hp: number | null = null, absorption = 0): void {
+    this.lastHp = typeof hp === 'number' && Number.isFinite(hp) ? hp : null;
     this.lastAbsorption = Number.isFinite(absorption) ? absorption : 0;
     this.entries = [];
   }
 
-  recordSample(hp: any, absorption = 0, now = Date.now(), sourceId = null, cause = null) {
-    const curHp = Number.isFinite(hp) ? hp : null;
+  recordSample(
+    hp: number | null | undefined,
+    absorption = 0,
+    now = Date.now(),
+    sourceId: number | null = null,
+    cause: string | null = null,
+  ): number {
+    const curHp = typeof hp === 'number' && Number.isFinite(hp) ? hp : null;
     const curAbs = Number.isFinite(absorption) ? Math.max(0, absorption) : 0;
     let netLoss = 0;
 
@@ -392,16 +439,16 @@ export class DamageWindowTracker {
     return netLoss;
   }
 
-  prune(now = Date.now()) {
+  prune(now = Date.now()): void {
     while (this.entries.length && now - this.entries[0].at > this.windowMs) {
       this.entries.shift();
     }
   }
 
-  snapshot(now = Date.now()) {
+  snapshot(now = Date.now()): DamageWindowSnapshot {
     this.prune(now);
     const totalLoss = Number(this.entries.reduce((s, e) => s + e.amount, 0).toFixed(4));
-    let lastNonDrowningDamageAt = null;
+    let lastNonDrowningDamageAt: number | null = null;
     for (const e of this.entries) {
       if (e.cause !== 'drowning' && (lastNonDrowningDamageAt === null || e.at > lastNonDrowningDamageAt)) {
         lastNonDrowningDamageAt = e.at;
@@ -437,19 +484,19 @@ export function buildThreatSample({
   rawEntities = null,
   botEntityId = null,
   effects = null,
-}: Record<string, any> = {}) {
+}: BuildThreatSampleOptions = {}): ThreatSample {
   const { armor, toughness } = computeArmorAndToughness(equipment, attributes);
   const normalizedThreats = Array.isArray(threats)
     ? threats.map((t) => (t && typeof t === 'object' && t.isRanged == null && isRangedThreatEntity(t) ? { ...t, isRanged: true } : t))
     : [];
   const sampledProjectiles = Array.isArray(projectiles)
-    ? projectiles
+    ? [...projectiles]
     : (rawEntities && pos ? sampleHostileProjectiles(rawEntities, pos, { botEntityId }) : []);
   const sampledClouds = Array.isArray(clouds)
-    ? clouds
+    ? [...clouds]
     : (rawEntities && pos ? sampleHazardClouds(rawEntities, pos) : []);
   return {
-    scope: { ...scope },
+    scope: { ...(scope ?? {}) },
     sampleAt,
     stopGeneration,
     pose,

@@ -7,6 +7,24 @@ import {
   WATER_VOLUME_BLOCKS,
 } from '../../contracts/index.js';
 import { DEFAULT_MIN_Y, DEFAULT_WORLD_HEIGHT, columnKey, sectionCoord, sectionKey } from './sphere-aabb.js';
+import type {
+  BlockDefLike,
+  BlockProperties,
+  ChunkColumnLike,
+  ChunkSectionLike,
+  CollisionShapesLike,
+  ColumnLookupHint,
+  DirtyRangeResult,
+  DirtyRing,
+  McDataLike,
+  RegistryTables,
+  SectionBatchRecord,
+  SectionIndexEntry,
+  SectionIndexOptions,
+  ShapeBox,
+  Vec3Like,
+  WorldLike,
+} from './types.js';
 
 const SECTION_VOLUME = 4096;
 const DIRTY_RING_CAPACITY = 64;
@@ -29,7 +47,7 @@ function subchunkRevKey(cx: number, secY: number, cz: number): number | string {
   return `${cx},${secY},${cz}`;
 }
 export { WATER_VOLUME_BLOCKS, LAVA_BLOCKS, FLUID_VOLUME_BLOCKS };
-export const CARDINAL_FACES = Object.freeze([
+export const CARDINAL_FACES: ReadonlyArray<readonly [number, number]> = Object.freeze([
   [0, 1],   // 0: +X
   [0, -1],  // 1: -X
   [1, 1],   // 2: +Y
@@ -43,15 +61,15 @@ export const VOXEL_FLAG_LAVA = 4;
 export const VOXEL_FLAG_AIR = 8;
 export const VOXEL_FLAG_FULL_COLLISION = 16;
 
-let defaultCollisionShapes: any = null;
-function getDefaultCollisionShapes() {
+let defaultCollisionShapes: CollisionShapesLike | null = null;
+function getDefaultCollisionShapes(): CollisionShapesLike | null {
   if (!defaultCollisionShapes) {
-    defaultCollisionShapes = minecraftData(TARGET_MC_VERSION)?.blockCollisionShapes ?? null;
+    defaultCollisionShapes = (minecraftData(TARGET_MC_VERSION)?.blockCollisionShapes as CollisionShapesLike | undefined) ?? null;
   }
   return defaultCollisionShapes;
 }
 
-function isFullCubeShape(shapes: any) {
+function isFullCubeShape(shapes: readonly ShapeBox[] | null | undefined): boolean {
   if (!Array.isArray(shapes) || shapes.length !== 1) return false;
   const s = shapes[0];
   return (
@@ -70,12 +88,12 @@ function isFullCubeShape(shapes: any) {
  * Returns true iff the union of collision AABBs in `shapes` completely covers
  * the unit face square on `axis` (0=x, 1=y, 2=z) at plane `sign > 0 ? 1 : 0`.
  */
-export function faceCoversUnitSquare(shapes: any, axis: any, sign: any) {
+export function faceCoversUnitSquare(shapes: readonly ShapeBox[] | null | undefined, axis: number, sign: number): boolean {
   if (!Array.isArray(shapes) || !shapes.length) return false;
   const plane = sign > 0 ? 1 : 0;
   const faceIdx = axis + (sign > 0 ? 3 : 0);
   const [a1, a2] = [0, 1, 2].filter((j) => j !== axis);
-  const rects = [];
+  const rects: Array<[number, number, number, number]> = [];
   for (let i = 0; i < shapes.length; i++) {
     const s = shapes[i];
     if (Math.abs(s[faceIdx] - plane) > 1e-6) continue;
@@ -95,7 +113,7 @@ export function faceCoversUnitSquare(shapes: any, axis: any, sign: any) {
     const uMid = (uA + uB) / 2;
     const spans = rects
       .filter(([u0, , u1]) => u0 <= uMid + 1e-6 && u1 >= uMid - 1e-6)
-      .map(([, v0, , v1]) => [v0, v1])
+      .map(([, v0, , v1]): [number, number] => [v0, v1])
       .sort((a, b) => a[0] - b[0]);
     let covered = 0;
     for (let j = 0; j < spans.length; j++) {
@@ -112,7 +130,7 @@ export function faceCoversUnitSquare(shapes: any, axis: any, sign: any) {
  * Computes a 6-bit mask over CARDINAL_FACES (+X,-X,+Y,-Y,+Z,-Z) indicating
  * which faces of a voxel are fully occluded by solid collision boxes.
  */
-export function computeSolidFaceMask(shapes: any) {
+export function computeSolidFaceMask(shapes: readonly ShapeBox[] | null | undefined): number {
   if (!Array.isArray(shapes) || !shapes.length) return 0;
   if (isFullCubeShape(shapes)) return 0x3f;
   let mask = 0;
@@ -123,47 +141,79 @@ export function computeSolidFaceMask(shapes: any) {
   return mask;
 }
 
-const registryTableCache = new WeakMap();
+const registryTableCache = new WeakMap<object, RegistryTables>();
 
 /**
  * Decodes block state properties from a minecraft-data block definition and stateId.
  */
-export function decodeBlockProperties(def: any, stateId: any) {
-  const properties: Record<string, any> = {};
-  if (!def || !Number.isInteger(def.minStateId) || !Array.isArray(def.states)) return properties;
+export function decodeBlockProperties(
+  def: BlockDefLike | { name?: string; minStateId?: number; states?: readonly unknown[] } | null | undefined,
+  stateId: number,
+): BlockProperties {
+  const properties: BlockProperties = {};
+  if (!def || typeof def.minStateId !== 'number' || !Number.isInteger(def.minStateId) || !Array.isArray(def.states)) {
+    return properties;
+  }
+  const states: readonly unknown[] = def.states;
   let n = stateId - def.minStateId;
-  for (let i = def.states.length - 1; i >= 0; i--) {
-    const { name, type, num_values, values } = def.states[i];
-    const digit = n % num_values;
-    properties[name] = type === 'bool' ? digit === 0 : type === 'int' ? Number(values?.[digit] ?? digit) : values[digit];
-    n = Math.floor(n / num_values);
+  for (let i = states.length - 1; i >= 0; i--) {
+    const rawState = states[i];
+    if (!rawState || typeof rawState !== 'object') continue;
+    const st = rawState as { name?: unknown; type?: unknown; num_values?: unknown; values?: readonly unknown[] };
+    if (typeof st.name !== 'string' || typeof st.num_values !== 'number' || st.num_values <= 0) continue;
+    const digit = n % st.num_values;
+    const rawVal = st.values?.[digit];
+    properties[st.name] = st.type === 'bool'
+      ? digit === 0
+      : st.type === 'int'
+        ? Number(rawVal ?? digit)
+        : (typeof rawVal === 'string' || typeof rawVal === 'number' || typeof rawVal === 'boolean' ? rawVal : digit);
+    n = Math.floor(n / st.num_values);
   }
   return properties;
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return Boolean(
+    value &&
+    typeof value === 'object' &&
+    'then' in value &&
+    typeof (value as { then?: unknown }).then === 'function',
+  );
+}
+
+function asChunkColumn(value: unknown): ChunkColumnLike | null {
+  if (!value || typeof value !== 'object' || isThenable(value)) return null;
+  return value as ChunkColumnLike;
 }
 
 /**
  * Resolves a loaded chunk column without triggering async chunk generation.
  */
-export function getLoadedColumn(world: any, cx: any, cz: any) {
+export function getLoadedColumn(world: WorldLike | null | undefined, cx: number, cz: number): ChunkColumnLike | null {
   if (!world) return null;
-  if (typeof world.getLoadedColumn === 'function') return world.getLoadedColumn(cx, cz) ?? null;
-  if (world.async && typeof world.async.getLoadedColumn === 'function') return world.async.getLoadedColumn(cx, cz) ?? null;
+  if (typeof world.getLoadedColumn === 'function') return asChunkColumn(world.getLoadedColumn(cx, cz));
+  if (world.async && typeof world.async.getLoadedColumn === 'function') return asChunkColumn(world.async.getLoadedColumn(cx, cz));
   if (typeof world.getColumn === 'function') {
-    const col = world.getColumn(cx, cz);
-    return col && typeof col.then !== 'function' ? col : null;
+    return asChunkColumn(world.getColumn(cx, cz));
   }
-  if (world.columns instanceof Map) return world.columns.get(`${cx},${cz}`) ?? null;
-  if (world.columns) return world.columns[`${cx},${cz}`] ?? null;
+  if (world.columns instanceof Map) return asChunkColumn(world.columns.get(`${cx},${cz}`));
+  if (world.columns) return asChunkColumn((world.columns as Readonly<Record<string, unknown>>)[`${cx},${cz}`]);
   return null;
 }
 
 /**
  * Reads a block stateId directly from a chunk section without Vec3/Block allocations.
  */
-export function readSectionStateId(section: any, lx: any, ly: any, lz: any) {
+export function readSectionStateId(
+  section: ChunkSectionLike | null | undefined,
+  lx: number,
+  ly: number,
+  lz: number,
+): number | null {
   if (!section) return null;
   if (section.data && !section.data.palette && Object.hasOwn(section.data, 'value')) {
-    return section.data.value;
+    return section.data.value ?? null;
   }
   const idx = ((ly & 15) << 8) | ((lz & 15) << 4) | (lx & 15);
   if (typeof section.data?.get === 'function') {
@@ -180,22 +230,22 @@ export function readSectionStateId(section: any, lx: any, ly: any, lz: any) {
  * and an optional single-entry `{ cx, cz, col }` hint to avoid repeated column lookups.
  */
 export function readColumnStateId(
-  world: any,
-  x: any,
-  y: any,
-  z: any,
+  world: WorldLike | null | undefined,
+  x: number,
+  y: number,
+  z: number,
   fallbackMinY = DEFAULT_MIN_Y,
   fallbackHeight = DEFAULT_WORLD_HEIGHT,
-  colHint: any = null
-) {
+  colHint: ColumnLookupHint | null = null,
+): number | null {
   const fx = Math.floor(x);
   const fy = Math.floor(y);
   const fz = Math.floor(z);
   const cx = sectionCoord(fx);
   const cz = sectionCoord(fz);
-  let col;
+  let col: ChunkColumnLike | null;
   if (colHint && colHint.cx === cx && colHint.cz === cz) {
-    col = colHint.col;
+    col = asChunkColumn(colHint.col);
   } else {
     col = getLoadedColumn(world, cx, cz);
     if (colHint) {
@@ -224,14 +274,22 @@ export function readColumnStateId(
 /**
  * Builds fast flat typed-array lookup tables for stateId -> blockId, MC 1.20.1 face occlusion, and lazy cached properties.
  */
-export function getRegistryTables(blocksByStateId: any, blocksByName: any, fallbackMcData: any = null) {
+export function getRegistryTables(
+  blocksByStateId: Readonly<Record<number, BlockDefLike | undefined>> | null | undefined,
+  blocksByName: Readonly<Record<string, BlockDefLike | undefined>> | null | undefined,
+  fallbackMcData: McDataLike | null = null,
+): RegistryTables {
   const cacheKey = blocksByStateId ?? fallbackMcData;
-  if (cacheKey && registryTableCache.has(cacheKey)) {
-    return registryTableCache.get(cacheKey);
+  if (cacheKey && typeof cacheKey === 'object') {
+    const hit = registryTableCache.get(cacheKey);
+    if (hit) return hit;
   }
-  const sourceStates = blocksByStateId ?? fallbackMcData?.blocksByStateId ?? {};
-  const fallbackStates = fallbackMcData?.blocksByStateId ?? {};
-  const sourceNames = blocksByName ?? fallbackMcData?.blocksByName ?? {};
+  const sourceStates: Readonly<Record<number, BlockDefLike | undefined>> =
+    blocksByStateId ?? fallbackMcData?.blocksByStateId ?? {};
+  const fallbackStates: Readonly<Record<number, BlockDefLike | undefined>> =
+    fallbackMcData?.blocksByStateId ?? {};
+  const sourceNames: Readonly<Record<string, BlockDefLike | undefined>> =
+    blocksByName ?? fallbackMcData?.blocksByName ?? {};
   const collisionShapes = fallbackMcData?.blockCollisionShapes ?? getDefaultCollisionShapes();
 
   let maxSid = 0;
@@ -250,7 +308,7 @@ export function getRegistryTables(blocksByStateId: any, blocksByName: any, fallb
   const occludesFaceByStateId = new Uint8Array(maxSid + 1);
   const solidFaceMaskByStateId = new Uint8Array(maxSid + 1);
   const voxelFlagsByStateId = new Uint8Array(maxSid + 1);
-  const blockIdToName = [];
+  const blockIdToName: Array<string | undefined> = [];
 
   for (const key of Object.keys(sourceStates)) {
     const sid = Number(key);
@@ -258,7 +316,7 @@ export function getRegistryTables(blocksByStateId: any, blocksByName: any, fallb
     const def = sourceStates[sid];
     if (!def) continue;
     const bid = def.id;
-    if (Number.isInteger(bid) && bid >= 0) {
+    if (typeof bid === 'number' && Number.isInteger(bid) && bid >= 0) {
       stateIdToBlockId[sid] = bid;
       if (blockIdToName[bid] === undefined && def.name) {
         blockIdToName[bid] = def.name;
@@ -273,18 +331,18 @@ export function getRegistryTables(blocksByStateId: any, blocksByName: any, fallb
     const isWaterVol = WATER_VOLUME_BLOCKS.has(name);
     const isAir = AIR_BLOCKS.has(name);
     const fullDef = def.states ? def : (baseDef?.states ? baseDef : null);
-    const hasWaterloggedState = Boolean(fullDef?.states?.some((s: any) => s.name === 'waterlogged'));
+    const hasWaterloggedState = Boolean(fullDef?.states?.some((s) => s.name === 'waterlogged'));
     const isWaterlogged = hasWaterloggedState && decodeBlockProperties(fullDef, sid).waterlogged === true;
 
     const shapeMap = collisionShapes?.blocks;
     const shapeEntry = shapeMap && name ? shapeMap[name] : undefined;
-    let shapes = null;
+    let shapes: readonly ShapeBox[] | null = null;
     if (!isWaterVol && !isLava && shapeEntry !== undefined) {
       const minSid = def.minStateId ?? baseDef?.minStateId;
       const shapeId = Array.isArray(shapeEntry)
-        ? shapeEntry[Number.isInteger(minSid) ? sid - minSid : 0]
+        ? shapeEntry[typeof minSid === 'number' && Number.isInteger(minSid) ? sid - minSid : 0]
         : shapeEntry;
-      shapes = collisionShapes?.shapes?.[shapeId] ?? null;
+      shapes = shapeId !== undefined ? (collisionShapes?.shapes?.[shapeId] ?? null) : null;
     }
 
     let solidMask = 0;
@@ -320,23 +378,26 @@ export function getRegistryTables(blocksByStateId: any, blocksByName: any, fallb
     occludesFaceByStateId[sid] = occludes;
   }
 
-  for (const [name, def] of Object.entries(sourceNames) as [string, any][]) {
-    if (Number.isInteger(def?.id) && def.id >= 0 && blockIdToName[def.id] === undefined) {
+  for (const [name, def] of Object.entries(sourceNames)) {
+    if (def && typeof def.id === 'number' && Number.isInteger(def.id) && def.id >= 0 && blockIdToName[def.id] === undefined) {
       blockIdToName[def.id] = name;
     }
   }
 
-  const propsByStateId = new Map();
-  const getProps = (stateId: any) => {
-    if (propsByStateId.has(stateId)) return propsByStateId.get(stateId);
+  const propsByStateId = new Map<number, Readonly<BlockProperties>>();
+  const getProps = (stateId: number): Readonly<BlockProperties> => {
+    const cached = propsByStateId.get(stateId);
+    if (cached) return cached;
     const def = sourceStates[stateId] ?? fallbackStates[stateId];
-    const fullDef = def?.states ? def : (def?.name ? (sourceNames[def.name] ?? fallbackMcData?.blocksByName?.[def.name] ?? def) : null);
+    const fullDef = def?.states
+      ? def
+      : (def?.name ? (sourceNames[def.name] ?? fallbackMcData?.blocksByName?.[def.name] ?? def) : null);
     const decoded = Object.freeze(decodeBlockProperties(fullDef, stateId));
     propsByStateId.set(stateId, decoded);
     return decoded;
   };
 
-  const tables = {
+  const tables: RegistryTables = {
     maxStateId: maxSid,
     stateIdToBlockId,
     opaqueByStateId,
@@ -356,15 +417,15 @@ export function getRegistryTables(blocksByStateId: any, blocksByName: any, fallb
   return tables;
 }
 
-function isSingleValueContainer(section: any) {
+function isSingleValueContainer(section: ChunkSectionLike | null | undefined): section is ChunkSectionLike & { data: { value: number } } {
   return Boolean(section?.data && !section.data.palette && Object.hasOwn(section.data, 'value'));
 }
 
-function allocStateIdArray(maxStateId: any) {
+function allocStateIdArray(maxStateId: number): Int32Array | Uint16Array {
   return maxStateId >= 65535 ? new Int32Array(SECTION_VOLUME) : new Uint16Array(SECTION_VOLUME);
 }
 
-function buildSectionIndexEntry(section: any, tables: any): Record<string, any> {
+function buildSectionIndexEntry(section: ChunkSectionLike, tables: RegistryTables): SectionIndexEntry {
   if (isSingleValueContainer(section)) {
     const stateId = section.data.value;
     const blockId = stateId >= 0 && stateId < tables.stateIdToBlockId.length
@@ -373,14 +434,14 @@ function buildSectionIndexEntry(section: any, tables: any): Record<string, any> 
     return { kind: 'single', stateId, blockId };
   }
 
-  const byBlockId = new Map();
+  const byBlockId = new Map<number, Uint16Array | number[]>();
   const stateIds = allocStateIdArray(tables.maxStateId);
   const pal = section.palette ?? section.data?.palette;
   const bitArr = section.data?.data;
 
   // Fast path for IndirectPaletteContainer backed by BitArrayNoSpan.
   if (Array.isArray(pal) && bitArr && typeof bitArr.get === 'function') {
-    const buckets = new Array(pal.length);
+    const buckets: number[][] = new Array(pal.length);
     for (let p = 0; p < pal.length; p++) buckets[p] = [];
     for (let i = 0; i < SECTION_VOLUME; i++) {
       const pIdx = bitArr.get(i);
@@ -389,7 +450,7 @@ function buildSectionIndexEntry(section: any, tables: any): Record<string, any> 
         stateIds[i] = pal[pIdx];
       }
     }
-    const grouped = new Map();
+    const grouped = new Map<number, number[][]>();
     for (let p = 0; p < pal.length; p++) {
       const list = buckets[p];
       if (!list.length) continue;
@@ -425,11 +486,11 @@ function buildSectionIndexEntry(section: any, tables: any): Record<string, any> 
   }
 
   // Fallback for DirectPaletteContainer or custom section objects.
-  const rawBuckets = new Map();
-  const dataGet = typeof section.data?.get === 'function' ? (idx: any) => section.data.get(idx) : null;
-  if (dataGet) {
+  const rawBuckets = new Map<number, number[]>();
+  const dataGetFn = typeof section.data?.get === 'function' ? section.data.get.bind(section.data) : null;
+  if (dataGetFn) {
     for (let i = 0; i < SECTION_VOLUME; i++) {
-      const stateId = dataGet(i);
+      const stateId = dataGetFn(i);
       stateIds[i] = stateId;
       const bid = stateId >= 0 && stateId < tables.stateIdToBlockId.length
         ? tables.stateIdToBlockId[stateId]
@@ -474,8 +535,8 @@ function buildSectionIndexEntry(section: any, tables: any): Record<string, any> 
   return { kind: 'indexed', byBlockId, stateIds, posInBucket: null };
 }
 
-function ensureMutableBuckets(entry: any) {
-  if (entry.posInBucket) return;
+function ensureMutableBuckets(entry: SectionIndexEntry): void {
+  if (entry.posInBucket || !entry.byBlockId) return;
   const posInBucket = new Int16Array(SECTION_VOLUME);
   posInBucket.fill(-1);
   for (const [bid, coords] of entry.byBlockId) {
@@ -496,11 +557,11 @@ export class SectionIndex {
   declare maxSections: number;
   declare maxColRevs: number;
   declare maxSubchunkRevs: number;
-  declare cache: Map<string, any>;
+  declare cache: Map<string, SectionIndexEntry>;
   declare columnSections: Map<string, Set<string>>;
   declare colRevs: Map<string, number>;
   declare retiredColRevs: Map<string, number>;
-  declare colDirtyRings: Map<string, any>;
+  declare colDirtyRings: Map<string, DirtyRing>;
   declare subchunkRevs: Map<number | string, number>;
   declare subchunkColKeyByKey: Map<number | string, string>;
   declare columnSubchunkKeys: Map<string, Set<number | string>>;
@@ -515,7 +576,7 @@ export class SectionIndex {
     maxSections = 2048,
     maxColRevs = Math.max(2048, maxSections),
     maxSubchunkRevs = Math.max(4096, maxSections * 2),
-  }: Record<string, any> = {}) {
+  }: SectionIndexOptions = {}) {
     this.maxSections = maxSections;
     this.maxColRevs = maxColRevs;
     this.maxSubchunkRevs = maxSubchunkRevs;
@@ -596,7 +657,7 @@ export class SectionIndex {
     this.columnSubchunkKeys.delete(ck);
   }
 
-  getColumnRev(cx: any, cz: any) {
+  getColumnRev(cx: number, cz: number): number {
     const ck = columnKey(cx, cz);
     const rev = this.colRevs.get(ck);
     if (rev === undefined) return 0;
@@ -605,7 +666,12 @@ export class SectionIndex {
     return rev;
   }
 
-  _upsertRevMap(map: any, ck: any, rev: any, onEvict: any = null) {
+  _upsertRevMap(
+    map: Map<string, number>,
+    ck: string,
+    rev: number,
+    onEvict: ((oldestKey: string) => void) | null = null,
+  ): number {
     if (map.has(ck)) {
       map.delete(ck);
     } else if (this.maxColRevs > 0 && map.size >= this.maxColRevs) {
@@ -625,15 +691,17 @@ export class SectionIndex {
     return rev;
   }
 
-  _setColumnRev(ck: any, rev: any) {
+  _setColumnRev(ck: string, rev: number): number {
     this.retiredColRevs.delete(ck);
-    return this._upsertRevMap(this.colRevs, ck, rev, (oldestKey: any) => this.colDirtyRings.delete(oldestKey));
+    return this._upsertRevMap(this.colRevs, ck, rev, (oldestKey: string) => {
+      this.colDirtyRings.delete(oldestKey);
+    });
   }
 
   /**
    * Computes a monotonic revision over the (2*chunkRadius+1)x(2*chunkRadius+1) chunk neighborhood centered on `pos`.
    */
-  getLocalRev(pos: any, chunkRadius = 1) {
+  getLocalRev(pos: Vec3Like | null | undefined, chunkRadius = 1): number {
     if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.z)) {
       return this.rev;
     }
@@ -651,7 +719,7 @@ export class SectionIndex {
     return this.localRevBase + maxRev;
   }
 
-  ensureColumnRev(cx: any, cz: any) {
+  ensureColumnRev(cx: number, cz: number): number {
     const ck = columnKey(cx, cz);
     const rev = this.colRevs.get(ck);
     if (rev !== undefined) {
@@ -662,11 +730,11 @@ export class SectionIndex {
     return this._setColumnRev(ck, ++this.colRevSeq);
   }
 
-  _bumpColumnRev(cx: any, cz: any) {
+  _bumpColumnRev(cx: number, cz: number): number {
     return this._setColumnRev(columnKey(cx, cz), ++this.colRevSeq);
   }
 
-  _getOrCreateDirtyRing(ck: any) {
+  _getOrCreateDirtyRing(ck: string): DirtyRing {
     let ring = this.colDirtyRings.get(ck);
     if (!ring) {
       ring = { baseRev: 0, entries: [] };
@@ -675,7 +743,7 @@ export class SectionIndex {
     return ring;
   }
 
-  _pushDirtyEntry(ring: any, rev: any, idx: any) {
+  _pushDirtyEntry(ring: DirtyRing, rev: number, idx: number): void {
     if (ring.entries.length >= DIRTY_RING_CAPACITY) {
       const evicted = ring.entries.shift();
       if (evicted && evicted.rev > ring.baseRev) {
@@ -685,13 +753,13 @@ export class SectionIndex {
     ring.entries.push({ rev, idx });
   }
 
-  _recordDirtyCell(cx: any, cz: any, rev: any, lx: any, lz: any) {
+  _recordDirtyCell(cx: number, cz: number, rev: number, lx: number, lz: number): void {
     if (this.maxColRevs <= 0) return;
     const ring = this._getOrCreateDirtyRing(columnKey(cx, cz));
     this._pushDirtyEntry(ring, rev, ((lz & 15) << 4) | (lx & 15));
   }
 
-  _recordDirtyBatch(cx: any, cz: any, rev: any, colIndices: any) {
+  _recordDirtyBatch(cx: number, cz: number, rev: number, colIndices: Iterable<number>): void {
     if (this.maxColRevs <= 0) return;
     const ring = this._getOrCreateDirtyRing(columnKey(cx, cz));
     for (const idx of colIndices) {
@@ -699,7 +767,7 @@ export class SectionIndex {
     }
   }
 
-  _resetDirtyRing(cx: any, cz: any, rev: any) {
+  _resetDirtyRing(cx: number, cz: number, rev: number): void {
     if (this.maxColRevs <= 0) return;
     const ck = columnKey(cx, cz);
     let ring = this.colDirtyRings.get(ck);
@@ -716,7 +784,7 @@ export class SectionIndex {
    * Returns column cell mutations `{ rev, idx }` (`idx = (lz << 4) | lx`) strictly newer than `sinceRev`,
    * or `{ ok: false }` when the column was retired, invalidated, or overflowed the 64-entry ring.
    */
-  getColumnDirtySince(cx: any, cz: any, sinceRev: any) {
+  getColumnDirtySince(cx: number, cz: number, sinceRev: number): DirtyRangeResult {
     const ck = columnKey(cx, cz);
     const curRev = this.colRevs.get(ck);
     if (curRev === undefined || !Number.isInteger(sinceRev) || sinceRev <= 0 || sinceRev > curRev) {
@@ -732,7 +800,7 @@ export class SectionIndex {
     if (sinceRev === curRev) {
       return { ok: true, entries: [] };
     }
-    const entries = [];
+    const entries: Array<{ rev: number; idx: number }> = [];
     for (let i = 0; i < ring.entries.length; i++) {
       const e = ring.entries[i];
       if (e.rev > sinceRev) {
@@ -745,13 +813,25 @@ export class SectionIndex {
   /**
    * Returns false when palette/empty metadata proves none of `wantedIds` / `wantedStateIds` exist in `section`.
    */
-  mightContain(sx: any, sy: any, sz: any, section: any, wantedIds: any, tables: any, wantedHasAir = false, wantedStateIds: any = null) {
+  mightContain(
+    sx: number,
+    sy: number,
+    sz: number,
+    section: ChunkSectionLike | null | undefined,
+    wantedIds: ReadonlySet<number>,
+    tables: RegistryTables,
+    wantedHasAir = false,
+    wantedStateIds: ReadonlySet<number> | null = null,
+  ): boolean {
     if (!section) return false;
     const cached = this.cache.get(sectionKey(sx, sy, sz));
     if (cached && cached.sectionRef === section) {
       if (cached.kind === 'single') {
-        return wantedStateIds ? wantedStateIds.has(cached.stateId) : wantedIds.has(cached.blockId);
+        return wantedStateIds
+          ? cached.stateId !== undefined && wantedStateIds.has(cached.stateId)
+          : cached.blockId !== undefined && wantedIds.has(cached.blockId);
       }
+      if (!cached.byBlockId) return false;
       for (const id of wantedIds) {
         if (cached.byBlockId.has(id)) return true;
       }
@@ -788,7 +868,13 @@ export class SectionIndex {
     return true;
   }
 
-  getOrBuild(sx: any, sy: any, sz: any, section: any, tables: any) {
+  getOrBuild(
+    sx: number,
+    sy: number,
+    sz: number,
+    section: ChunkSectionLike,
+    tables: RegistryTables,
+  ): SectionIndexEntry {
     const sk = sectionKey(sx, sy, sz);
     const existing = this.cache.get(sk);
     if (existing && existing.sectionRef === section) {
@@ -801,43 +887,46 @@ export class SectionIndex {
     const entry = buildSectionIndexEntry(section, tables);
     entry.sectionRef = section;
     entry.tables = tables;
-    entry.colKey = columnKey(sx, sz);
+    const ck = columnKey(sx, sz);
+    entry.colKey = ck;
 
     if (existing) {
       this.cache.delete(sk);
     } else if (this.cache.size >= this.maxSections) {
-      const oldestKey = this.cache.keys().next().value!;
-      const oldest = this.cache.get(oldestKey);
-      this.cache.delete(oldestKey);
-      if (oldest?.colKey) {
-        const set = this.columnSections.get(oldest.colKey);
-        if (set) {
-          set.delete(oldestKey);
-          if (set.size === 0) this.columnSections.delete(oldest.colKey);
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        const oldest = this.cache.get(oldestKey);
+        this.cache.delete(oldestKey);
+        if (oldest?.colKey) {
+          const set = this.columnSections.get(oldest.colKey);
+          if (set) {
+            set.delete(oldestKey);
+            if (set.size === 0) this.columnSections.delete(oldest.colKey);
+          }
         }
       }
     }
 
     this.cache.set(sk, entry);
-    let colSet = this.columnSections.get(entry.colKey);
+    let colSet = this.columnSections.get(ck);
     if (!colSet) {
       colSet = new Set();
-      this.columnSections.set(entry.colKey, colSet);
+      this.columnSections.set(ck, colSet);
     }
     colSet.add(sk);
     return entry;
   }
 
-  _convertSingleToIndexed(entry: any, tbl: any) {
-    const oldStateId = entry.stateId;
-    const oldBid = entry.blockId;
+  _convertSingleToIndexed(entry: SectionIndexEntry, tbl: RegistryTables): void {
+    const oldStateId = entry.stateId ?? 0;
+    const oldBid = entry.blockId ?? -1;
     const stateIds = allocStateIdArray(tbl.maxStateId);
     stateIds.fill(oldStateId);
-    const byBlockId = new Map();
+    const byBlockId = new Map<number, Uint16Array | number[]>();
     const posInBucket = new Int16Array(SECTION_VOLUME);
     posInBucket.fill(-1);
     if (oldBid >= 0) {
-      const arr = new Array(SECTION_VOLUME);
+      const arr = new Array<number>(SECTION_VOLUME);
       for (let i = 0; i < SECTION_VOLUME; i++) {
         arr[i] = i;
         posInBucket[i] = i;
@@ -852,33 +941,36 @@ export class SectionIndex {
     delete entry.blockId;
   }
 
-  _updateEntryBuckets(entry: any, packed: any, oldBid: any, newBid: any) {
+  _updateEntryBuckets(entry: SectionIndexEntry, packed: number, oldBid: number, newBid: number): void {
     ensureMutableBuckets(entry);
+    const byBlockId = entry.byBlockId;
+    const posInBucket = entry.posInBucket;
+    if (!byBlockId || !posInBucket) return;
     if (oldBid >= 0) {
-      const oldArr = entry.byBlockId.get(oldBid);
-      if (oldArr) {
-        const idx = entry.posInBucket[packed];
-        if (idx >= 0 && idx < oldArr.length && oldArr[idx] === packed) {
-          const lastIdx = oldArr.length - 1;
+      const oldCoords = byBlockId.get(oldBid);
+      if (Array.isArray(oldCoords)) {
+        const idx = posInBucket[packed];
+        if (idx >= 0 && idx < oldCoords.length && oldCoords[idx] === packed) {
+          const lastIdx = oldCoords.length - 1;
           if (idx !== lastIdx) {
-            const lastPacked = oldArr[lastIdx];
-            oldArr[idx] = lastPacked;
-            entry.posInBucket[lastPacked] = idx;
+            const lastPacked = oldCoords[lastIdx];
+            oldCoords[idx] = lastPacked;
+            posInBucket[lastPacked] = idx;
           }
-          oldArr.pop();
-          entry.posInBucket[packed] = -1;
-          if (oldArr.length === 0) entry.byBlockId.delete(oldBid);
+          oldCoords.pop();
+          posInBucket[packed] = -1;
+          if (oldCoords.length === 0) byBlockId.delete(oldBid);
         }
       }
     }
     if (newBid >= 0) {
-      let newArr = entry.byBlockId.get(newBid);
-      if (!newArr) {
-        newArr = [];
-        entry.byBlockId.set(newBid, newArr);
+      let newCoords = byBlockId.get(newBid);
+      if (!Array.isArray(newCoords)) {
+        newCoords = newCoords ? Array.from(newCoords) : [];
+        byBlockId.set(newBid, newCoords);
       }
-      entry.posInBucket[packed] = newArr.length;
-      newArr.push(packed);
+      posInBucket[packed] = newCoords.length;
+      newCoords.push(packed);
     }
   }
 
@@ -888,29 +980,37 @@ export class SectionIndex {
    * Accepts `(pos, stateId, tables)` or `(x, y, z, stateId, tables)`.
    * Idempotent on unchanged stateId; falls back to `invalidatePos` when `newStateId` is missing, null, or non-integer.
    */
-  patchPos(xOrPos: any, yOrStateId: any, z: any = undefined, newStateId: any = undefined, tables: any = null): any {
-    let x;
-    let y;
-    let pz;
-    let stateId;
-    let tblArg;
+  patchPos(pos: Vec3Like | null | undefined, newStateId: number | null | undefined, tables?: RegistryTables | null): boolean;
+  patchPos(x: number, y: number, z: number, newStateId: number | null | undefined, tables?: RegistryTables | null): boolean;
+  patchPos(
+    xOrPos: Vec3Like | number | null | undefined,
+    yOrStateId: number | null | undefined,
+    z: number | RegistryTables | null | undefined = undefined,
+    newStateId: number | null | undefined = undefined,
+    tables: RegistryTables | null = null,
+  ): boolean {
+    let x: number | undefined;
+    let y: number | undefined;
+    let pz: number | undefined;
+    let stateId: number | null | undefined;
+    let tblArg: RegistryTables | null;
     if (xOrPos && typeof xOrPos === 'object') {
       x = xOrPos.x;
       y = xOrPos.y;
       pz = xOrPos.z;
       stateId = yOrStateId;
-      tblArg = z ?? null;
+      tblArg = z && typeof z === 'object' ? z : null;
     } else {
-      x = xOrPos;
-      y = yOrStateId;
-      pz = z;
+      x = typeof xOrPos === 'number' ? xOrPos : undefined;
+      y = typeof yOrStateId === 'number' ? yOrStateId : undefined;
+      pz = typeof z === 'number' ? z : undefined;
       stateId = newStateId;
       tblArg = tables;
     }
-    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(pz)) {
+    if (typeof x !== 'number' || typeof y !== 'number' || typeof pz !== 'number' || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(pz)) {
       return false;
     }
-    if (!Number.isInteger(stateId) || stateId < 0) {
+    if (typeof stateId !== 'number' || !Number.isInteger(stateId) || stateId < 0) {
       return this.invalidatePos({ x, y, z: pz });
     }
     const fx = Math.floor(x);
@@ -955,11 +1055,13 @@ export class SectionIndex {
       }
     }
 
-    const oldStateId = entry.stateIds[packed];
+    const stateIds = entry.stateIds;
+    if (!stateIds) return this.invalidateSection(sx, sy, sz);
+    const oldStateId = stateIds[packed];
     if (oldStateId === stateId) {
       return false;
     }
-    entry.stateIds[packed] = stateId;
+    stateIds[packed] = stateId;
 
     const oldBid = oldStateId >= 0 && oldStateId < tbl.stateIdToBlockId.length
       ? tbl.stateIdToBlockId[oldStateId]
@@ -980,7 +1082,13 @@ export class SectionIndex {
    * Patches up to 256 changed blocks inside a cached section in O(k) while bumping revisions ONCE.
    * Falls back to `invalidateSection` when uncached, malformed, or `records.length > 256`.
    */
-  patchSectionBatch(sx: any, sy: any, sz: any, records: any, tables = null) {
+  patchSectionBatch(
+    sx: number,
+    sy: number,
+    sz: number,
+    records: ReadonlyArray<SectionBatchRecord | null | undefined> | unknown,
+    tables: RegistryTables | null = null,
+  ): boolean {
     if (!Number.isInteger(sx) || !Number.isInteger(sy) || !Number.isInteger(sz)) return false;
     if (!Array.isArray(records)) return this.invalidateSection(sx, sy, sz);
     if (records.length === 0) return false;
@@ -995,15 +1103,17 @@ export class SectionIndex {
 
     const isUint16 = entry.kind !== 'single' && entry.stateIds instanceof Uint16Array;
     const maxAllowedSid = isUint16 ? 65535 : Infinity;
-    const parsed = new Array(records.length);
+    const parsed = new Array<{ lx: number; lz: number; packed: number; stateId: number }>(records.length);
     for (let i = 0; i < records.length; i++) {
-      const rec = records[i];
-      if (!rec || typeof rec !== 'object') return this.invalidateSection(sx, sy, sz);
-      let lx;
-      let ly;
-      let lz;
+      const rawRec = records[i];
+      if (!rawRec || typeof rawRec !== 'object') return this.invalidateSection(sx, sy, sz);
+      const rec = rawRec as Partial<SectionBatchRecord>;
+      let lx: number;
+      let ly: number;
+      let lz: number;
       if (rec.lx !== undefined || rec.ly !== undefined || rec.lz !== undefined) {
         if (
+          typeof rec.lx !== 'number' || typeof rec.ly !== 'number' || typeof rec.lz !== 'number' ||
           !Number.isInteger(rec.lx) || !Number.isInteger(rec.ly) || !Number.isInteger(rec.lz) ||
           rec.lx < 0 || rec.lx >= 16 || rec.ly < 0 || rec.ly >= 16 || rec.lz < 0 || rec.lz >= 16
         ) {
@@ -1013,7 +1123,10 @@ export class SectionIndex {
         ly = rec.ly;
         lz = rec.lz;
       } else {
-        if (!Number.isFinite(rec.x) || !Number.isFinite(rec.y) || !Number.isFinite(rec.z)) {
+        if (
+          typeof rec.x !== 'number' || typeof rec.y !== 'number' || typeof rec.z !== 'number' ||
+          !Number.isFinite(rec.x) || !Number.isFinite(rec.y) || !Number.isFinite(rec.z)
+        ) {
           return this.invalidateSection(sx, sy, sz);
         }
         lx = Math.floor(rec.x) & 15;
@@ -1021,7 +1134,7 @@ export class SectionIndex {
         lz = Math.floor(rec.z) & 15;
       }
       const sid = rec.stateId;
-      if (!Number.isInteger(sid) || sid < 0 || sid > maxAllowedSid) {
+      if (typeof sid !== 'number' || !Number.isInteger(sid) || sid < 0 || sid > maxAllowedSid) {
         return this.invalidateSection(sx, sy, sz);
       }
       parsed[i] = { lx, lz, packed: (ly << 8) | (lz << 4) | lx, stateId: sid };
@@ -1044,14 +1157,17 @@ export class SectionIndex {
       }
     }
 
+    const stateIds = entry.stateIds;
+    if (!stateIds) return this.invalidateSection(sx, sy, sz);
+
     let changed = false;
-    const dirtyCols = new Set();
+    const dirtyCols = new Set<number>();
     const sidLen = tbl.stateIdToBlockId.length;
     for (let i = 0; i < parsed.length; i++) {
       const { lx, lz, packed, stateId } = parsed[i];
-      const oldStateId = entry.stateIds[packed];
+      const oldStateId = stateIds[packed];
       if (oldStateId === stateId) continue;
-      entry.stateIds[packed] = stateId;
+      stateIds[packed] = stateId;
       const oldBid = oldStateId >= 0 && oldStateId < sidLen ? tbl.stateIdToBlockId[oldStateId] : -1;
       const newBid = stateId >= 0 && stateId < sidLen ? tbl.stateIdToBlockId[stateId] : -1;
       if (oldBid !== newBid) {
@@ -1069,7 +1185,7 @@ export class SectionIndex {
     return true;
   }
 
-  invalidateSection(sx: any, sy: any, sz: any) {
+  invalidateSection(sx: number, sy: number, sz: number): boolean {
     this.rev++;
     const colRev = this._bumpColumnRev(sx, sz);
     this._bumpSubchunkRev(sx, sy, sz);
@@ -1078,15 +1194,21 @@ export class SectionIndex {
     const existing = this.cache.get(sk);
     if (!existing) return false;
     this.cache.delete(sk);
-    const colSet = this.columnSections.get(existing.colKey);
-    if (colSet) {
-      colSet.delete(sk);
-      if (colSet.size === 0) this.columnSections.delete(existing.colKey);
+    if (existing.colKey) {
+      const colSet = this.columnSections.get(existing.colKey);
+      if (colSet) {
+        colSet.delete(sk);
+        if (colSet.size === 0) this.columnSections.delete(existing.colKey);
+      }
     }
     return true;
   }
 
-  invalidatePos(pos: any, newStateId: any = undefined, tables: any = null): any {
+  invalidatePos(
+    pos: Vec3Like | null | undefined,
+    newStateId: number | null | undefined = undefined,
+    tables: RegistryTables | null = null,
+  ): boolean {
     if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) return false;
     const fx = Math.floor(pos.x);
     const fy = Math.floor(pos.y);
@@ -1097,11 +1219,11 @@ export class SectionIndex {
     return this.invalidateSection(
       sectionCoord(fx),
       sectionCoord(fy),
-      sectionCoord(fz)
+      sectionCoord(fz),
     );
   }
 
-  invalidateColumn(cx: any, cz: any, { retire = false }: Record<string, any> = {}) {
+  invalidateColumn(cx: number, cz: number, { retire = false }: { retire?: boolean } = {}): boolean {
     this.rev++;
     const ck = columnKey(cx, cz);
     this._invalidateColumnSubchunkRevs(ck);
@@ -1122,7 +1244,7 @@ export class SectionIndex {
     return true;
   }
 
-  clear() {
+  clear(): void {
     this.rev++;
     this.clearEpoch++;
     this.localRevBase += this.colRevSeq + 1;

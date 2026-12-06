@@ -13,7 +13,63 @@ export function estimateJourneyTimeoutMs(distHoriz: number, distVert: number, ex
   return Math.max(15_000, Math.min(120_000, est));
 }
 
-export function shouldOrchestrateJourney(args: Record<string, any>, startPos: any): boolean {
+export interface JourneyVec3Like {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface JourneyMoveArgs {
+  to?: JourneyVec3Like;
+  level?: { y: number; near?: { x: number; y?: number; z: number }; range?: number };
+  overland?: { x: number; z: number; range?: number };
+  surface?: boolean | { minY?: number };
+  range?: number;
+  timeoutMs?: number;
+  maxBreak?: number;
+  maxPlace?: number;
+  route?: string;
+  [key: string]: unknown;
+}
+
+export interface JourneyContextLike {
+  epoch?: number;
+  signal?: AbortSignal;
+  [key: string]: unknown;
+}
+
+export interface JourneyLegContext {
+  timeoutMs: number;
+  isFinalLeg: boolean;
+  legIndex: number;
+}
+
+export interface JourneyEdits {
+  broken: number;
+  placed: number;
+  opened: number;
+}
+
+export interface JourneyTiming {
+  searchMs: number;
+  execMs: number;
+  totalMs: number;
+  firstInputMs: number | null;
+}
+
+export interface JourneyLegResult {
+  reached?: boolean;
+  reason?: string;
+  pos?: JourneyVec3Like | null;
+  edits?: Partial<JourneyEdits>;
+  effects?: string;
+  pendingWrite?: unknown;
+  timing?: Partial<JourneyTiming>;
+  diagnosis?: { code?: string };
+  [key: string]: unknown;
+}
+
+export function shouldOrchestrateJourney(args: JourneyMoveArgs, startPos: JourneyVec3Like | null | undefined): boolean {
   if (!startPos || !Number.isFinite(startPos.x) || !Number.isFinite(startPos.y) || !Number.isFinite(startPos.z)) {
     return false;
   }
@@ -32,7 +88,7 @@ export function shouldOrchestrateJourney(args: Record<string, any>, startPos: an
     return dh > HORIZONTAL_SEGMENT_TRIGGER;
   }
   if (args.surface) {
-    const minY = typeof args.surface === 'object' && Number.isFinite(args.surface.minY) ? args.surface.minY : 56;
+    const minY = typeof args.surface === 'object' && typeof args.surface.minY === 'number' && Number.isFinite(args.surface.minY) ? args.surface.minY : 56;
     return minY - startPos.y > VERTICAL_SEGMENT_TRIGGER;
   }
   return false;
@@ -103,9 +159,9 @@ function snapRelayToStandable(
  * for `to`, `level`, `surface`, and `overland` without expanding mc.move schema.
  */
 export class JourneyOrchestrator {
-  getPos: () => any;
-  getEpoch: () => any;
-  runLeg: (legArgs: Record<string, any>, legCtx: Record<string, any>) => Promise<any>;
+  getPos: () => JourneyVec3Like | null | undefined;
+  getEpoch: () => number;
+  runLeg: (legArgs: JourneyMoveArgs, legCtx: JourneyLegContext) => Promise<JourneyLegResult>;
   now: () => number;
   getTerrain: () => TerrainLike | null;
 
@@ -116,9 +172,9 @@ export class JourneyOrchestrator {
     now = () => performance.now(),
     getTerrain,
   }: {
-    getPos: () => any;
-    getEpoch?: () => any;
-    runLeg: (legArgs: Record<string, any>, legCtx: Record<string, any>) => Promise<any>;
+    getPos: () => JourneyVec3Like | null | undefined;
+    getEpoch?: () => number;
+    runLeg: (legArgs: JourneyMoveArgs, legCtx: JourneyLegContext) => Promise<JourneyLegResult>;
     now?: () => number;
     getTerrain?: () => TerrainLike | null;
   }) {
@@ -129,35 +185,35 @@ export class JourneyOrchestrator {
     this.getTerrain = getTerrain ?? (() => null);
   }
 
-  async execute(args: Record<string, any>, ctx: Record<string, any> = {}) {
+  async execute(args: JourneyMoveArgs, ctx: JourneyContextLike = {}): Promise<JourneyLegResult> {
     const startPos = this.getPos();
     const expectedEpoch = ctx.epoch ?? this.getEpoch();
     const startedAt = this.now();
 
     const targetPos = args.to ?? args.level?.near ?? args.overland ?? null;
-    const targetY = Number.isFinite(args.to?.y)
+    const targetY = typeof args.to?.y === 'number' && Number.isFinite(args.to.y)
       ? args.to.y
-      : Number.isFinite(args.level?.y)
+      : typeof args.level?.y === 'number' && Number.isFinite(args.level.y)
         ? args.level.y
         : args.surface
-          ? (typeof args.surface === 'object' && Number.isFinite(args.surface.minY) ? args.surface.minY : 56)
+          ? (typeof args.surface === 'object' && typeof args.surface.minY === 'number' && Number.isFinite(args.surface.minY) ? args.surface.minY : 56)
           : startPos?.y ?? 64;
     const initHoriz = targetPos && startPos ? Math.hypot((targetPos.x ?? startPos.x) - startPos.x, (targetPos.z ?? startPos.z) - startPos.z) : 0;
     const initVert = startPos ? Math.abs(targetY - startPos.y) : 0;
     const totalTimeoutMs = estimateJourneyTimeoutMs(initHoriz, initVert, args.timeoutMs);
     const deadlineMs = startedAt + totalTimeoutMs;
 
-    const totalEdits = { broken: 0, placed: 0, opened: 0 };
-    const totalTiming = { searchMs: 0, execMs: 0, totalMs: 0, firstInputMs: null as number | null };
-    const maxBreakTotal = Number.isFinite(args.maxBreak) ? args.maxBreak : (args.route === 'safe' ? 0 : 16);
-    const maxPlaceTotal = Number.isFinite(args.maxPlace) ? args.maxPlace : (args.route === 'safe' ? 0 : 16);
+    const totalEdits: JourneyEdits = { broken: 0, placed: 0, opened: 0 };
+    const totalTiming: JourneyTiming = { searchMs: 0, execMs: 0, totalMs: 0, firstInputMs: null };
+    const maxBreakTotal = typeof args.maxBreak === 'number' && Number.isFinite(args.maxBreak) ? args.maxBreak : (args.route === 'safe' ? 0 : 16);
+    const maxPlaceTotal = typeof args.maxPlace === 'number' && Number.isFinite(args.maxPlace) ? args.maxPlace : (args.route === 'safe' ? 0 : 16);
 
-    let lastRes: any = null;
+    let lastRes: JourneyLegResult | null = null;
     let bestMetric = Infinity;
     let stagnantLegs = 0;
     const maxLegs = 16;
 
-    const metricFor = (pos: any): number => {
+    const metricFor = (pos: JourneyVec3Like | null | undefined): number => {
       if (!pos) return Infinity;
       if (args.to) return distance(pos, args.to);
       if (args.level) {
@@ -202,10 +258,10 @@ export class JourneyOrchestrator {
       const remBreak = Math.max(0, maxBreakTotal - totalEdits.broken);
       const remPlace = Math.max(0, maxPlaceTotal - totalEdits.placed);
 
-      let legArgs: Record<string, any> = { ...args, maxBreak: remBreak, maxPlace: remPlace };
+      let legArgs: JourneyMoveArgs = { ...args, maxBreak: remBreak, maxPlace: remPlace };
       let isFinalLeg = true;
 
-      if (args.to) {
+      if (args.to && cur) {
         const dx = args.to.x - cur.x;
         const dy = args.to.y - cur.y;
         const dz = args.to.z - cur.z;
@@ -223,7 +279,7 @@ export class JourneyOrchestrator {
           const relay = snapRelayToStandable(terrain, rawRelay, cur, args.to);
           legArgs = { ...legArgs, to: relay, range: Math.max(args.range ?? 1.5, 2.5) };
         }
-      } else if (args.level) {
+      } else if (args.level && cur) {
         const dy = args.level.y - cur.y;
         const near = args.level.near;
         const dh = near ? Math.hypot(near.x - cur.x, near.z - cur.z) : 0;
@@ -241,7 +297,7 @@ export class JourneyOrchestrator {
               }
             : undefined;
           const relayNear = rawRelayNear
-            ? snapRelayToStandable(terrain, rawRelayNear, cur, near)
+            ? snapRelayToStandable(terrain, rawRelayNear, cur, near ?? null)
             : undefined;
           legArgs = {
             ...legArgs,
@@ -253,7 +309,7 @@ export class JourneyOrchestrator {
             },
           };
         }
-      } else if (args.overland) {
+      } else if (args.overland && cur) {
         const dx = args.overland.x - cur.x;
         const dz = args.overland.z - cur.z;
         const dh = Math.hypot(dx, dz);
@@ -270,8 +326,8 @@ export class JourneyOrchestrator {
             },
           };
         }
-      } else if (args.surface) {
-        const minY = typeof args.surface === 'object' && Number.isFinite(args.surface.minY) ? args.surface.minY : 56;
+      } else if (args.surface && cur) {
+        const minY = typeof args.surface === 'object' && typeof args.surface.minY === 'number' && Number.isFinite(args.surface.minY) ? args.surface.minY : 56;
         const dy = minY - cur.y;
         if (dy > VERTICAL_SEGMENT_TRIGGER) {
           isFinalLeg = false;
@@ -318,7 +374,7 @@ export class JourneyOrchestrator {
       const afterPos = r?.pos ?? this.getPos() ?? cur;
       const curMetric = metricFor(afterPos);
       const madeEdits = (r?.edits?.broken ?? 0) + (r?.edits?.placed ?? 0) + (r?.edits?.opened ?? 0) > 0;
-      const progressed = curMetric < bestMetric - 0.5 || distance(cur, afterPos) >= 1.5;
+      const progressed = curMetric < bestMetric - 0.5 || Boolean(cur && afterPos && distance(cur, afterPos) >= 1.5);
 
       if (curMetric < bestMetric - 0.5) {
         bestMetric = curMetric;

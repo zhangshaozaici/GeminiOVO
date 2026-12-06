@@ -1,8 +1,18 @@
 import { ContractError, ERROR_CODES } from '../../contracts/index.js';
 
-function badArg(message: any, details?: any) {
-  throw new ContractError(ERROR_CODES.BAD_ARGUMENT, message, details);
+function badArg(message: string, details?: Record<string, unknown>): never {
+  throw new ContractError(ERROR_CODES.BAD_ARGUMENT, message, details ? { details } : undefined);
 }
+
+export interface MoveClickStep {
+  target: 'source' | 'target';
+  mode: number;
+  button: number;
+}
+
+export type DropClickStep =
+  | { target: 'source'; mode: number; button: number }
+  | { target: 'outside'; slot: -999; mode: number; button: number };
 
 /**
  * Computes the optimal 2-slot MC container click sequence via BFS to move
@@ -17,7 +27,12 @@ function badArg(message: any, details?: any) {
  *   - mode: 0, button: 0 -> left click
  *   - mode: 0, button: 1 -> right click
  */
-export function planMinimalMoveClicks(sourceCount: any, targetCount: any, moveCount: any, maxStack = 64) {
+export function planMinimalMoveClicks(
+  sourceCount: number,
+  targetCount: number,
+  moveCount: number,
+  maxStack = 64,
+): MoveClickStep[] {
   if (!Number.isInteger(sourceCount) || sourceCount < 0) badArg('sourceCount must be a non-negative integer');
   if (!Number.isInteger(targetCount) || targetCount < 0) badArg('targetCount must be a non-negative integer');
   if (!Number.isInteger(moveCount) || moveCount < 0) badArg('moveCount must be a non-negative integer');
@@ -57,7 +72,7 @@ export function planMinimalMoveClicks(sourceCount: any, targetCount: any, moveCo
   visited[startState] = 1;
   queue[tail++] = startState;
 
-  const tryPush = (from: any, nSrc: any, nCur: any, tgt: any, btn: any) => {
+  const tryPush = (from: number, nSrc: number, nCur: number, tgt: number, btn: number): boolean => {
     const nDst = total - nSrc - nCur;
     if (nSrc < 0 || nSrc > maxStack || nDst < targetCount || nDst > maxStack || nCur < 0 || nCur > maxStack) {
       return false;
@@ -112,7 +127,7 @@ export function planMinimalMoveClicks(sourceCount: any, targetCount: any, moveCo
     badArg('No valid click sequence found for moveCount', { sourceCount, targetCount, moveCount, maxStack });
   }
 
-  const steps = [];
+  const steps: MoveClickStep[] = [];
   for (let cur = goalState; cur !== startState; cur = parent[cur]) {
     steps.push({
       target: actTarget[cur] === 0 ? 'source' : 'target',
@@ -138,7 +153,11 @@ export function planMinimalMoveClicks(sourceCount: any, targetCount: any, moveCo
  *   - { target: 'source', mode: 0, button: 0|1 } -> left/right click source slot
  *   - { target: 'outside', slot: -999, mode: 0, button: 0|1 } -> left/right click outside
  */
-export function planMinimalDropClicks(sourceCount: any, dropCount: any, maxStack = 64) {
+export function planMinimalDropClicks(
+  sourceCount: number,
+  dropCount: number,
+  maxStack = 64,
+): DropClickStep[] {
   if (!Number.isInteger(sourceCount) || sourceCount < 0) badArg('sourceCount must be a non-negative integer');
   if (!Number.isInteger(dropCount) || dropCount < 0) badArg('dropCount must be a non-negative integer');
   if (!Number.isInteger(maxStack) || maxStack < 1 || maxStack > 64) badArg('maxStack must be in 1..64');
@@ -167,7 +186,7 @@ export function planMinimalDropClicks(sourceCount: any, dropCount: any, maxStack
   visited[startState] = 1;
   queue[tail++] = startState;
 
-  const tryPush = (from: any, nSrc: any, nCur: any, tgt: any, mode: any, btn: any) => {
+  const tryPush = (from: number, nSrc: number, nCur: number, tgt: number, mode: number, btn: number): boolean => {
     if (nSrc < 0 || nSrc > sourceCount || nCur < 0 || nCur > sourceCount || nSrc + nCur < wantSrc || nSrc + nCur > sourceCount) {
       return false;
     }
@@ -212,7 +231,7 @@ export function planMinimalDropClicks(sourceCount: any, dropCount: any, maxStack
     badArg('No valid drop click sequence found', { sourceCount, dropCount });
   }
 
-  const steps = [];
+  const steps: DropClickStep[] = [];
   for (let cur = goalState; cur !== startState; cur = parent[cur]) {
     const isOutside = actTarget[cur] === 1;
     steps.push(

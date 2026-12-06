@@ -2,7 +2,22 @@ import { isDeepStrictEqual } from 'node:util';
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../contracts/index.js';
 import { diffSlotSnapshots, extractItemDamage } from './inventory/player-slots.js';
 import { key as cellKey } from './navigation/terrain.js';
-import { notSent, resolveBodyBot, resolveBodyDimension } from './placement-verifier.js';
+import {
+  notSent,
+  resolveBodyBot,
+  resolveBodyDimension,
+  type InvTokenEntry,
+  type LateMatchResult,
+  type PlacementVerifier,
+  type WriteFenceEntry,
+} from './placement-verifier.js';
+import type {
+  MineflayerBotLike,
+  UnknownRecord,
+  Vec3Like,
+  WindowLike,
+} from './protocol/types.js';
+import { asRecord, asString, errorMessage } from './protocol/types.js';
 
 const MAX_WINDOW_TITLE_LEN = 128;
 const BED_ACTIONBAR_MAP: Record<string, { kind: 'reject' | 'confirm'; reason: string }> = {
@@ -14,6 +29,321 @@ const BED_ACTIONBAR_MAP: Record<string, { kind: 'reject' | 'confirm'; reason: st
   'sleep.players_sleeping': { kind: 'confirm', reason: 'waiting_other_players' },
   'sleep.skipping_night': { kind: 'confirm', reason: 'skipping_night' },
 };
+
+export interface MutationHandle {
+  kind: string;
+  id: number;
+  status: 'pending' | 'confirmed' | 'rejected';
+  reason?: string;
+  cellKey?: string;
+  [key: string]: unknown;
+}
+
+export type MutationSummary = {
+  inputsSent: number;
+  pendingCount: number;
+  confirmedCount: number;
+  rejectedCount: number;
+  isDry: boolean;
+  hasPending: boolean;
+  hasConfirmed: boolean;
+  observedPose: Vec3Like | null;
+  edits: Record<string, number>;
+};
+
+export type MutationRecord = {
+  inputsSent: number;
+  markInput(): void;
+  beginMutation(meta?: UnknownRecord): MutationHandle;
+  confirmMutation(handle: MutationHandle): void;
+  rejectMutation(handle: MutationHandle, reason?: string): void;
+  recordObservedPose(pos: Vec3Like | null | undefined): void;
+  recordEdits(next: Record<string, number> | UnknownRecord): void;
+  hasPendingMutation(): boolean;
+  hasConfirmedMutation(): boolean;
+  isDry(): boolean;
+  summary(): MutationSummary;
+};
+
+interface OperationMutationTracker {
+  mutationRecord: MutationRecord | UnknownRecord | undefined;
+  dispatched: boolean;
+  mutated: boolean;
+}
+
+export interface DerivedOperationContext {
+  _dispatched: boolean;
+  _mutated: boolean;
+  mutationRecord?: MutationRecord | UnknownRecord;
+  derive(next?: UnknownRecord): UnknownRecord & DerivedOperationContext;
+  _onDispatched: () => void;
+  markDispatched: () => void;
+  markMutated: () => void;
+  [key: string]: unknown;
+}
+
+export interface BlockSnapshotEntry {
+  pos: Vec3Like;
+  state: string | null;
+  stateId: number | null;
+  properties: UnknownRecord;
+}
+
+export interface ObservedBlockChange {
+  pos: Vec3Like;
+  beforeState: string | null;
+  beforeStateId: number | null;
+  afterState: string | null;
+  afterStateId: number | null;
+  properties: UnknownRecord;
+}
+
+export interface SlotDiffEntry {
+  slot: number | null;
+  before: UnknownRecord | null;
+  after: UnknownRecord | null;
+  countDelta: number;
+  damageDelta: number | null;
+  transformed: boolean;
+  [key: string]: unknown;
+}
+
+export interface VitalsSnapshot {
+  health: number | null;
+  food: number | null;
+  saturation: number | null;
+}
+
+export interface WindowOpenedSnapshot {
+  id: number;
+  generation: number;
+  type: string | number | null;
+  title: string | null;
+  slotCount: number | null;
+}
+
+export interface VitalsDeltaSnapshot {
+  healthBefore: number | null;
+  healthAfter: number | null;
+  foodBefore: number | null;
+  foodAfter: number | null;
+}
+
+export interface EntityDeltaSnapshot {
+  mounted: boolean;
+  vehicleId: number | null;
+}
+
+export interface ActionTxnObserved {
+  changedBlocks: ObservedBlockChange[];
+  changedSlots: SlotDiffEntry[];
+  windowOpened: WindowOpenedSnapshot | null;
+  windowOpenPending: boolean;
+  vitalsDelta: VitalsDeltaSnapshot | null;
+  entityDelta: EntityDeltaSnapshot | null;
+  slept: boolean;
+  sleepNote: string | null;
+  truncated: boolean;
+}
+
+export interface ActionTxnReceipt {
+  status?: string;
+  dispatch: string;
+  effects: string;
+  goalMet: boolean | null;
+  confirmed?: boolean;
+  observed: ActionTxnObserved;
+  missingEvidence: string[];
+  fencedCells: Vec3Like[];
+  reason?: string;
+  [key: string]: unknown;
+}
+
+interface ExpectedBlockSpec {
+  states: string[] | null;
+  props: UnknownRecord | null;
+}
+
+interface BlockPacketLike {
+  pos?: Vec3Like;
+  epoch?: number;
+  dimension?: string | null;
+  rawName?: string | null;
+  state?: string | null;
+  stateId?: number | null;
+  properties?: UnknownRecord | null;
+  [key: string]: unknown;
+}
+
+interface MatchVerdict {
+  matched: boolean;
+  missing: string[];
+}
+
+interface ExternalInvCaptureLike {
+  startTokenSeq: number;
+  end(): void;
+}
+
+export interface ActionTxnPlacementVerifierLike {
+  setSlotSnapshotProvider?(fn: () => Map<number, UnknownRecord>): void;
+  reserveExternalWrite(opts: Parameters<PlacementVerifier['reserveExternalWrite']>[0]): WriteFenceEntry;
+  releaseExternalWrite(handle: WriteFenceEntry | null | undefined): void;
+  holdExternalWrite(handle: WriteFenceEntry | null | undefined): boolean;
+  beginExternalGeometry?(handle: WriteFenceEntry | null | undefined): boolean;
+  confirmGeometryCell?(key: string, packet: BlockPacketLike): boolean;
+  markGeometryUncertain?(key: string, opts: Parameters<PlacementVerifier['markGeometryUncertain']>[1]): string;
+  beginExternalInventoryCapture?(
+    epoch: number,
+    getSnapshot: () => Map<number, UnknownRecord>,
+    opts: { writeSeq: number | null; onTokens: ((ev: UnknownRecord, eventKind: string | null) => void) | null },
+  ): ExternalInvCaptureLike;
+  peekExternalInvTokens(opts: { sinceTokenId: number }): InvTokenEntry[];
+  claimExternalInvTokens(tokens: InvTokenEntry[] | null | undefined): void;
+  unclaimExternalInvTokens?(tokens: InvTokenEntry[] | null | undefined): void;
+  reconcileExternalInventory?(ev: UnknownRecord, getSnapshot: () => Map<number, UnknownRecord>): void;
+}
+
+interface ActionTxnLedgerLike {
+  seq: number;
+  craftingSeq?: number;
+  armorSeq?: number;
+  windowGeneration?: number;
+  current?: { id?: number; generation?: number } | null;
+  snapshotSlots?(opts?: { includeCrafting?: boolean; includeArmor?: boolean }): Map<number, UnknownRecord>;
+}
+
+export interface ActionTxnBodyLike {
+  epoch: number;
+  dimension?(): string | null | undefined;
+  session?: { bot?: MineflayerBotLike | null } | null;
+  _bot?: MineflayerBotLike | null;
+  bot?: MineflayerBotLike | null;
+  observedBlock?(pos: Vec3Like): UnknownRecord | null;
+  rawBlock?(pos: Vec3Like): unknown;
+  blockAt?(pos: Vec3Like): unknown;
+  slotSnapshot?(): unknown;
+  inventorySnapshot?(): unknown;
+  authoritativeInventorySeq?(): number;
+  on?(event: string, listener: (...args: unknown[]) => void): unknown;
+  off?(event: string, listener: (...args: unknown[]) => void): unknown;
+}
+
+export interface ActionTxnSpec {
+  kind?: string;
+  epoch?: number;
+  dimension?: string | null;
+  signal?: AbortSignal | null;
+  softYieldSignal?: AbortSignal | null;
+  mutationRecord?: MutationRecord | null;
+  guard?: () => void;
+  writeCells?: Vec3Like[];
+  watchCells?: Vec3Like[];
+  targetCells?: Array<Vec3Like | (UnknownRecord & { pos?: Vec3Like })>;
+  expectedAfter?: UnknownRecord | ((packet: BlockPacketLike, prev: BlockSnapshotEntry | null | undefined) => boolean);
+  detectServerRollback?: boolean;
+  allowSameStateBlock?: boolean;
+  trackAllBlocks?: boolean;
+  watchSlots?: number[] | Set<number>;
+  match?: (obs: ActionTxnObserved) => boolean | { matched?: boolean; missing?: string[] } | null | undefined;
+  missingEvidence?: string[];
+  timeoutMs?: number;
+  settleMs?: number;
+  graceMs?: number;
+  fenceTtlMs?: number;
+  trackVitals?: boolean;
+  trackSleep?: boolean;
+  beforeSend?: () => unknown;
+  onLateBlock?: (packet: BlockPacketLike, getCandidateTokens: () => InvTokenEntry[]) => boolean | LateMatchResult;
+  onLateInventory?: (ev: UnknownRecord, getCandidateTokens: () => InvTokenEntry[]) => boolean | LateMatchResult;
+  onLateRelease?: () => void;
+  onLateRollback?: (packet: BlockPacketLike) => boolean;
+  [key: string]: unknown;
+}
+
+export interface ActionTxnManagerOptions {
+  body?: ActionTxnBodyLike | null;
+  placementVerifier?: PlacementVerifier | ActionTxnPlacementVerifierLike | null;
+  ledger?: ActionTxnLedgerLike | null;
+  defaultTimeoutMs?: number;
+  settleMs?: number;
+  graceMs?: number;
+  maxObservedBlocks?: number;
+}
+
+interface ActionTxnContext {
+  spec: ActionTxnSpec;
+  body: ActionTxnBodyLike;
+  placementVerifier: ActionTxnPlacementVerifierLike | null;
+  ledger: ActionTxnLedgerLike | null;
+  mutationRecord: MutationRecord | null | undefined;
+  epoch: number;
+  signal: AbortSignal | null;
+  softYieldSignal: AbortSignal | null;
+  dimension: string | null | undefined;
+  writeCells: Vec3Like[];
+  watchCells: Vec3Like[];
+  writeKeys: string[];
+  watchKeys: string[];
+  rollbackTargets: Map<string, ExpectedBlockSpec | null>;
+  rollbackCells: Vec3Like[];
+  expectedAfterFn: ((packet: BlockPacketLike, prev: BlockSnapshotEntry | null | undefined) => boolean) | null;
+  trackedKeys: Set<string>;
+  trackAllBlocks: boolean;
+  watchSlotSet: Set<number> | null;
+  matchFn: ((obs: ActionTxnObserved) => boolean | { matched?: boolean; missing?: string[] } | null | undefined) | null;
+  missingDefault: string[];
+  rawBot: MineflayerBotLike | null;
+  sending: boolean;
+  sent: boolean;
+  mutation: MutationHandle | undefined;
+  beforeBlocks: Map<string, BlockSnapshotEntry | null>;
+  beforeSlots: Map<number, UnknownRecord>;
+  startInventorySeq: number;
+  startCraftingSeq: number;
+  startArmorSeq: number;
+  startWindowGen: number;
+  startCurrentWindow: WindowLike | null;
+  beforeVitals: VitalsSnapshot | null;
+  beforeVehicleId: number | null;
+  beforeMounted: boolean;
+  startInputsSent: number;
+  observedBlocksByKey: Map<string, ObservedBlockChange>;
+  everChangedKeys: Set<string>;
+  pendingNoOpKeys: Set<string>;
+  buildObserved: () => ActionTxnObserved;
+  observed: ActionTxnObserved;
+  invCapture: ExternalInvCaptureLike | null;
+  fenceHandle: WriteFenceEntry | null;
+  capturing: boolean;
+  settled: boolean;
+  waitEnded: boolean;
+  rejectedByServer: boolean;
+  rejectedReason: string;
+  invalidatedReason: string | null;
+  claimedMatch: boolean;
+  claimedTokens: InvTokenEntry[];
+  inventoryObserved: boolean;
+  reconcilingSelf: boolean;
+  latestWireWindow: { id: unknown; rawType: unknown; title: string | null } | null;
+  graceTimer: ReturnType<typeof setTimeout> | undefined;
+  mainTimer: ReturnType<typeof setTimeout> | undefined;
+  waitPromise: Promise<unknown>;
+  resolveWait: (reason: unknown) => void;
+  cleanupListeners: () => void;
+  onCaptureTokens: ((ev: UnknownRecord, eventKind: string | null) => void) | null;
+  refreshEntityDelta: () => boolean;
+  confirmed: (receipt: ActionTxnReceipt) => ActionTxnReceipt;
+  rejectMutation: (reason?: string) => void;
+  makeSoftYieldError: () => ContractError;
+  assertPreSend: () => void;
+  evaluateMatch: (obs: ActionTxnObserved) => MatchVerdict;
+  isNoOpBlock: (prev: BlockSnapshotEntry | null | undefined, packet: BlockPacketLike) => boolean;
+  isScopeValid: () => boolean;
+  invalidateScope: (reason: string) => void;
+  resolveRejectedByServer: () => void;
+  triggerCheck: () => void;
+}
 
 function sanitizeWindowTitle(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -41,23 +371,32 @@ function isReflexSuspensionError(err: unknown, signal: AbortSignal | null | unde
   return false;
 }
 
-export function createMutationRecord() {
-  const mutations: any[] = [];
-  let observedPose: any = null, edits = {};
+export function createMutationRecord(): MutationRecord {
+  const mutations: MutationHandle[] = [];
+  let observedPose: Vec3Like | null = null;
+  let edits: Record<string, number> = {};
   const hasPendingMutation = () => mutations.some(handle => handle.status === 'pending');
   const hasConfirmedMutation = () => mutations.some(handle => handle.status === 'confirmed');
   return {
     inputsSent: 0,
     markInput() { this.inputsSent++; },
-    beginMutation(meta: Record<string, any> = {}) {
-      const handle: Record<string, any> = { kind: 'write', ...meta, id: mutations.length + 1, status: 'pending' };
+    beginMutation(meta: UnknownRecord = {}) {
+      const handle: MutationHandle = { kind: 'write', ...meta, id: mutations.length + 1, status: 'pending' };
       mutations.push(handle);
       return handle;
     },
-    confirmMutation(handle: any) { handle.status = 'confirmed'; },
-    rejectMutation(handle: any, reason: any) { handle.status = 'rejected'; handle.reason = reason; },
-    recordObservedPose(pos: any) { observedPose = pos == null ? null : { ...pos }; },
-    recordEdits(next: any) { edits = { ...edits, ...next }; },
+    confirmMutation(handle: MutationHandle) { handle.status = 'confirmed'; },
+    rejectMutation(handle: MutationHandle, reason?: string) { handle.status = 'rejected'; handle.reason = reason; },
+    recordObservedPose(pos: Vec3Like | null | undefined) { observedPose = pos == null ? null : { ...pos }; },
+    recordEdits(next: Record<string, number> | UnknownRecord) {
+      const nextRec = asRecord(next);
+      if (!nextRec) return;
+      const merged: Record<string, number> = { ...edits };
+      for (const [k, v] of Object.entries(nextRec)) {
+        if (typeof v === 'number') merged[k] = v;
+      }
+      edits = merged;
+    },
     hasPendingMutation,
     hasConfirmedMutation,
     isDry: () => !hasPendingMutation() && !hasConfirmedMutation(),
@@ -68,9 +407,17 @@ export function createMutationRecord() {
         else if (handle.status === 'confirmed') confirmedCount++;
         else if (handle.status === 'rejected') rejectedCount++;
       }
-      return { inputsSent: this.inputsSent, pendingCount, confirmedCount, rejectedCount,
-        isDry: pendingCount === 0 && confirmedCount === 0, hasPending: pendingCount > 0, hasConfirmed: confirmedCount > 0,
-        observedPose: observedPose && { ...observedPose }, edits: { ...edits } };
+      return {
+        inputsSent: this.inputsSent,
+        pendingCount,
+        confirmedCount,
+        rejectedCount,
+        isDry: pendingCount === 0 && confirmedCount === 0,
+        hasPending: pendingCount > 0,
+        hasConfirmed: confirmedCount > 0,
+        observedPose: observedPose && { ...observedPose },
+        edits: { ...edits },
+      };
     },
   };
 }
@@ -80,111 +427,125 @@ export function createMutationRecord() {
  * (`mutationRecord`, `_dispatched`, `_mutated`) with its parent so nested helpers never drop
  * dispatch or mutation evidence via shallow `{ ...op }` cloning.
  */
-export function deriveOperationContext(op: any, overrides: Record<string, any> = {}): any {
-  const base = op && typeof op === 'object' ? op : {};
-  let tracker = base._mutationTracker;
+export function deriveOperationContext<T extends object = UnknownRecord>(
+  op: T | null | undefined,
+  overrides: UnknownRecord = {},
+): T & DerivedOperationContext {
+  const base: UnknownRecord = op && typeof op === 'object' ? (op as UnknownRecord) : {};
+  let tracker = base._mutationTracker as OperationMutationTracker | undefined;
   if (!tracker) {
     tracker = {
-      mutationRecord: base.mutationRecord,
+      mutationRecord: base.mutationRecord as MutationRecord | UnknownRecord | undefined,
       dispatched: Boolean(base._dispatched),
       mutated: Boolean(base._mutated),
     };
     if (op && typeof op === 'object' && Object.isExtensible(op)) {
-      Object.defineProperty(op, '_mutationTracker', { value: tracker, enumerable: false, configurable: true });
+      const targetOp = op as UnknownRecord;
+      Object.defineProperty(targetOp, '_mutationTracker', { value: tracker, enumerable: false, configurable: true });
       const origOnDispatched = typeof base._onDispatched === 'function' ? base._onDispatched : null;
-      Object.defineProperties(op, {
+      const t = tracker;
+      Object.defineProperties(targetOp, {
         _dispatched: {
-          get() { return tracker.dispatched; },
-          set(v) { tracker.dispatched = Boolean(v); },
+          get() { return t.dispatched; },
+          set(v: unknown) { t.dispatched = Boolean(v); },
           enumerable: true,
           configurable: true,
         },
         _mutated: {
-          get() { return tracker.mutated; },
-          set(v) { tracker.mutated = Boolean(v); },
+          get() { return t.mutated; },
+          set(v: unknown) { t.mutated = Boolean(v); },
           enumerable: true,
           configurable: true,
         },
         mutationRecord: {
-          get() { return tracker.mutationRecord; },
-          set(v) { tracker.mutationRecord = v; },
+          get() { return t.mutationRecord; },
+          set(v: unknown) { t.mutationRecord = v as MutationRecord | UnknownRecord | undefined; },
           enumerable: true,
           configurable: true,
         },
       });
-      if (typeof op.derive !== 'function') {
-        Object.defineProperty(op, 'derive', {
-          value: (next: Record<string, any> = {}) => deriveOperationContext(op, next),
+      if (typeof targetOp.derive !== 'function') {
+        Object.defineProperty(targetOp, 'derive', {
+          value: (next: UnknownRecord = {}) => deriveOperationContext(op, next),
           enumerable: false,
           configurable: true,
         });
       }
       if (!origOnDispatched) {
-        op._onDispatched = () => { tracker.dispatched = true; };
+        targetOp._onDispatched = () => { t.dispatched = true; };
       }
     }
   }
-  const derived: Record<string, any> = {};
+  const activeTracker = tracker;
+  const derived: UnknownRecord = {};
   for (const key of Object.keys(base)) {
     if (key === '_dispatched' || key === '_mutated' || key === 'mutationRecord') continue;
     derived[key] = base[key];
   }
   for (const key of Object.keys(overrides)) {
     if (key === 'mutationRecord') {
-      if (overrides.mutationRecord !== undefined) tracker.mutationRecord = overrides.mutationRecord;
+      if (overrides.mutationRecord !== undefined) {
+        activeTracker.mutationRecord = overrides.mutationRecord as MutationRecord | UnknownRecord;
+      }
       continue;
     }
     if (key === '_dispatched') {
-      if (overrides._dispatched) tracker.dispatched = true;
+      if (overrides._dispatched) activeTracker.dispatched = true;
       continue;
     }
     if (key === '_mutated') {
-      if (overrides._mutated) tracker.mutated = true;
+      if (overrides._mutated) activeTracker.mutated = true;
       continue;
     }
     derived[key] = overrides[key];
   }
-  Object.defineProperty(derived, '_mutationTracker', { value: tracker, enumerable: false, configurable: true });
+  Object.defineProperty(derived, '_mutationTracker', { value: activeTracker, enumerable: false, configurable: true });
   Object.defineProperties(derived, {
     _dispatched: {
-      get() { return tracker.dispatched; },
-      set(v) { tracker.dispatched = Boolean(v); },
+      get() { return activeTracker.dispatched; },
+      set(v: unknown) { activeTracker.dispatched = Boolean(v); },
       enumerable: true,
       configurable: true,
     },
     _mutated: {
-      get() { return tracker.mutated; },
-      set(v) { tracker.mutated = Boolean(v); },
+      get() { return activeTracker.mutated; },
+      set(v: unknown) { activeTracker.mutated = Boolean(v); },
       enumerable: true,
       configurable: true,
     },
     mutationRecord: {
-      get() { return tracker.mutationRecord; },
-      set(v) { tracker.mutationRecord = v; },
+      get() { return activeTracker.mutationRecord; },
+      set(v: unknown) { activeTracker.mutationRecord = v as MutationRecord | UnknownRecord | undefined; },
       enumerable: true,
       configurable: true,
     },
     derive: {
-      value: (next: Record<string, any> = {}) => deriveOperationContext(derived, next),
+      value: (next: UnknownRecord = {}) => deriveOperationContext(derived, next),
       enumerable: false,
       configurable: true,
     },
   });
-  const baseOnDispatched = typeof base._onDispatched === 'function' ? base._onDispatched : null;
+  const baseOnDispatched = typeof base._onDispatched === 'function' ? (base._onDispatched as () => void) : null;
   derived._onDispatched = () => {
-    tracker.dispatched = true;
+    activeTracker.dispatched = true;
     baseOnDispatched?.();
   };
-  derived.markDispatched = () => { tracker.dispatched = true; };
-  derived.markMutated = () => { tracker.mutated = true; };
-  return derived;
+  derived.markDispatched = () => { activeTracker.dispatched = true; };
+  derived.markMutated = () => { activeTracker.mutated = true; };
+  return derived as T & DerivedOperationContext;
 }
 
-function dedupeCells(cells: any) {
+function isIntegerCell(pos: unknown): pos is Vec3Like {
+  const rec = asRecord(pos);
+  if (!rec) return false;
+  return Number.isSafeInteger(rec.x) && Number.isSafeInteger(rec.y) && Number.isSafeInteger(rec.z);
+}
+
+function dedupeCells(cells: unknown): Vec3Like[] {
   if (!Array.isArray(cells) || cells.length === 0) return [];
-  const seen = new Map();
+  const seen = new Map<string, Vec3Like>();
   for (const pos of cells) {
-    if (!pos || !['x', 'y', 'z'].every((k) => Number.isSafeInteger(pos[k]))) {
+    if (!isIntegerCell(pos)) {
       throw new ContractError(E.BAD_ARGUMENT, 'Transaction cells must have integer x, y, z.');
     }
     const k = cellKey(pos);
@@ -193,36 +554,39 @@ function dedupeCells(cells: any) {
   return [...seen.values()];
 }
 
-function normalizeExpectedSpec(raw: any) {
-  if (!raw || typeof raw !== 'object') return null;
-  const states = Array.isArray(raw.expectedStates)
-    ? raw.expectedStates
-    : Array.isArray(raw.states)
-      ? raw.states
-      : typeof raw.expectedState === 'string'
-        ? [raw.expectedState]
-        : typeof raw.state === 'string'
-          ? [raw.state]
-          : typeof raw.block === 'string'
-            ? [raw.block]
+function normalizeExpectedSpec(raw: unknown): ExpectedBlockSpec | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const states = Array.isArray(rec.expectedStates)
+    ? (rec.expectedStates as string[])
+    : Array.isArray(rec.states)
+      ? (rec.states as string[])
+      : typeof rec.expectedState === 'string'
+        ? [rec.expectedState]
+        : typeof rec.state === 'string'
+          ? [rec.state]
+          : typeof rec.block === 'string'
+            ? [rec.block]
             : null;
-  const props = raw.expectedProps ?? raw.props ?? raw.properties ?? null;
+  const props = asRecord(rec.expectedProps ?? rec.props ?? rec.properties);
   if (!states && !props) return null;
   return { states, props };
 }
 
-function resolveRollbackTargets(spec: any, writeCells: any) {
-  const perCell = new Map();
-  const cells: any[] = [];
+function resolveRollbackTargets(spec: ActionTxnSpec, writeCells: Vec3Like[]) {
+  const perCell = new Map<string, ExpectedBlockSpec | null>();
+  const cells: Vec3Like[] = [];
   if (Array.isArray(spec.targetCells) && spec.targetCells.length > 0) {
+    const expectedMap = typeof spec.expectedAfter === 'function' ? null : asRecord(spec.expectedAfter);
     for (const item of spec.targetCells) {
-      const pos = item?.pos ?? item;
-      if (!pos || !['x', 'y', 'z'].every((k) => Number.isSafeInteger(pos[k]))) {
+      const itemRec = asRecord(item);
+      const pos = itemRec?.pos ?? item;
+      if (!isIntegerCell(pos)) {
         throw new ContractError(E.BAD_ARGUMENT, 'Transaction targetCells must have integer x, y, z.');
       }
-      const cellObj = { x: pos.x, y: pos.y, z: pos.z };
+      const cellObj: Vec3Like = { x: pos.x, y: pos.y, z: pos.z };
       const k = cellKey(cellObj);
-      const cellExpected = normalizeExpectedSpec(item) ?? normalizeExpectedSpec(spec.expectedAfter?.[k] ?? spec.expectedAfter);
+      const cellExpected = normalizeExpectedSpec(item) ?? normalizeExpectedSpec(expectedMap?.[k] ?? spec.expectedAfter);
       perCell.set(k, cellExpected);
       cells.push(cellObj);
     }
@@ -231,9 +595,10 @@ function resolveRollbackTargets(spec: any, writeCells: any) {
 
   if (spec.expectedAfter && writeCells.length > 0) {
     const shared = typeof spec.expectedAfter === 'function' ? null : normalizeExpectedSpec(spec.expectedAfter);
+    const expectedMap = typeof spec.expectedAfter === 'function' ? null : asRecord(spec.expectedAfter);
     for (const pos of writeCells) {
       const k = cellKey(pos);
-      const cellExpected = shared ?? normalizeExpectedSpec(spec.expectedAfter[k]);
+      const cellExpected = shared ?? normalizeExpectedSpec(expectedMap?.[k]);
       perCell.set(k, cellExpected);
       cells.push(pos);
     }
@@ -252,13 +617,18 @@ function resolveRollbackTargets(spec: any, writeCells: any) {
   return { perCell, cells: dedupeCells(cells) };
 }
 
-function packetMatchesExpected(expectedSpec: any, expectedAfterFn: any, packet: any, prev: any) {
+function packetMatchesExpected(
+  expectedSpec: ExpectedBlockSpec | null | undefined,
+  expectedAfterFn: ((packet: BlockPacketLike, prev: BlockSnapshotEntry | null | undefined) => boolean) | null,
+  packet: BlockPacketLike,
+  prev: BlockSnapshotEntry | null | undefined,
+): boolean {
   if (typeof expectedAfterFn === 'function') {
     return Boolean(expectedAfterFn(packet, prev));
   }
   if (!expectedSpec) return false;
   const afterState = packet.rawName ?? packet.state ?? null;
-  if (expectedSpec.states && !expectedSpec.states.includes(afterState)) return false;
+  if (expectedSpec.states && (afterState === null || !expectedSpec.states.includes(afterState))) return false;
   if (expectedSpec.props) {
     for (const [k, v] of Object.entries(expectedSpec.props)) {
       if (packet.properties?.[k] !== v) return false;
@@ -267,23 +637,34 @@ function packetMatchesExpected(expectedSpec: any, expectedAfterFn: any, packet: 
   return true;
 }
 
-function captureBlocks(body: any, cells: any) {
-  const map = new Map();
+function captureBlocks(body: ActionTxnBodyLike, cells: Vec3Like[]): Map<string, BlockSnapshotEntry | null> {
+  const map = new Map<string, BlockSnapshotEntry | null>();
   if (!cells.length) return map;
   for (const pos of cells) {
     const k = cellKey(pos);
-    const live = body.observedBlock?.(pos) ?? body.rawBlock?.(pos) ?? body.blockAt?.(pos) ?? null;
+    const liveRaw = body.observedBlock?.(pos) ?? body.rawBlock?.(pos) ?? body.blockAt?.(pos) ?? null;
+    if (liveRaw == null) {
+      map.set(k, null);
+      continue;
+    }
+    if (typeof liveRaw === 'string') {
+      map.set(k, { pos: { ...pos }, state: liveRaw, stateId: null, properties: {} });
+      continue;
+    }
+    const live = asRecord(liveRaw);
+    const getProps = typeof live?.getProperties === 'function' ? (live.getProperties as () => UnknownRecord) : null;
+    const rawProps = asRecord(live?.properties) ?? (getProps ? asRecord(getProps.call(live)) : null) ?? {};
     map.set(k, live ? {
       pos: { ...pos },
-      state: live.rawName ?? live.state ?? live.name ?? null,
-      stateId: live.stateId ?? null,
-      properties: live.properties ? { ...live.properties } : (live.getProperties?.() ?? {}),
+      state: asString(live.rawName) ?? asString(live.state) ?? asString(live.name) ?? null,
+      stateId: typeof live.stateId === 'number' ? live.stateId : null,
+      properties: { ...rawProps },
     } : null);
   }
   return map;
 }
 
-function captureVitals(body: any) {
+function captureVitals(body: ActionTxnBodyLike): VitalsSnapshot | null {
   const bot = resolveBodyBot(body);
   if (!bot) return null;
   return {
@@ -293,32 +674,36 @@ function captureVitals(body: any) {
   };
 }
 
-function resolveDimension(body: any) {
+function resolveDimension(body: ActionTxnBodyLike): string | null {
   return resolveBodyDimension(body);
 }
 
-function normalizeBotSlotItem(item: any) {
-  if (item == null) return null;
-  if (item.count != null && item.count <= 0) return null;
+function normalizeBotSlotItem(item: unknown): UnknownRecord | null {
+  const rec = asRecord(item);
+  if (!rec) return null;
+  if (typeof rec.count === 'number' && rec.count <= 0) return null;
   return {
-    state: item.state ?? (item.name ? 'known' : 'present_unknown'),
-    itemId: item.itemId ?? item.type ?? null,
-    name: item.name ?? null,
-    count: item.count ?? 1,
-    nbt: item.nbt ?? null,
-    damage: item.damage ?? extractItemDamage(item.nbt),
+    state: rec.state ?? (rec.name ? 'known' : 'present_unknown'),
+    itemId: rec.itemId ?? rec.type ?? null,
+    name: rec.name ?? null,
+    count: rec.count ?? 1,
+    nbt: rec.nbt ?? null,
+    damage: rec.damage ?? extractItemDamage(rec.nbt),
   };
 }
 
-function normalizeRawSlots(raw: any, { normalizeMineflayer = false } = {}) {
-  const source = raw?.slots ?? raw;
+function normalizeRawSlots(raw: unknown, { normalizeMineflayer = false } = {}): Map<number, UnknownRecord> {
+  const rawRec = asRecord(raw);
+  const source = rawRec?.slots ?? raw;
   if (!source) return new Map();
-  const map = new Map();
-  const convert = normalizeMineflayer ? normalizeBotSlotItem : (v: any) => (v != null ? structuredClone(v) : null);
+  const map = new Map<number, UnknownRecord>();
+  const convert = normalizeMineflayer
+    ? normalizeBotSlotItem
+    : (v: unknown): UnknownRecord | null => (v != null ? (structuredClone(v) as UnknownRecord) : null);
   if (source instanceof Map) {
     for (const [k, v] of source) {
       const entry = convert(v);
-      if (entry != null) map.set(k, entry);
+      if (entry != null) map.set(Number(k), entry);
     }
   } else if (Array.isArray(source)) {
     for (let i = 0; i < source.length; i++) {
@@ -326,7 +711,7 @@ function normalizeRawSlots(raw: any, { normalizeMineflayer = false } = {}) {
       if (entry != null) map.set(i, entry);
     }
   } else if (typeof source === 'object') {
-    for (const [k, v] of Object.entries(source)) {
+    for (const [k, v] of Object.entries(source as UnknownRecord)) {
       const entry = convert(v);
       if (entry != null) map.set(Number(k), entry);
     }
@@ -334,7 +719,7 @@ function normalizeRawSlots(raw: any, { normalizeMineflayer = false } = {}) {
   return map;
 }
 
-function hasSlotSnapshotSource(body: any, ledger: any) {
+function hasSlotSnapshotSource(body: ActionTxnBodyLike | null | undefined, ledger: ActionTxnLedgerLike | null | undefined): boolean {
   if (typeof ledger?.snapshotSlots === 'function') return true;
   if (typeof body?.slotSnapshot === 'function') return true;
   if (typeof body?.inventorySnapshot === 'function') return true;
@@ -342,7 +727,7 @@ function hasSlotSnapshotSource(body: any, ledger: any) {
   return Boolean(botInv?.slots);
 }
 
-function snapshotSlots(body: any, ledger: any) {
+function snapshotSlots(body: ActionTxnBodyLike | null | undefined, ledger: ActionTxnLedgerLike | null | undefined): Map<number, UnknownRecord> {
   if (typeof ledger?.snapshotSlots === 'function') {
     return ledger.snapshotSlots({ includeCrafting: true, includeArmor: true });
   }
@@ -359,7 +744,7 @@ function snapshotSlots(body: any, ledger: any) {
   return new Map();
 }
 
-function cloneSlotDiff(t: any) {
+function cloneSlotDiff(t: SlotDiffEntry): SlotDiffEntry {
   return {
     slot: t.slot,
     before: t.before ? structuredClone(t.before) : null,
@@ -370,7 +755,7 @@ function cloneSlotDiff(t: any) {
   };
 }
 
-function selectMinimalTokens(candidates: any, evalSlotsFn: any) {
+function selectMinimalTokens<T>(candidates: T[], evalSlotsFn: (tokens: T[]) => boolean): { matched: boolean; consumedTokens: T[] } {
   if (evalSlotsFn([])) return { matched: true, consumedTokens: [] };
   if (!candidates.length) return { matched: false, consumedTokens: [] };
   if (!evalSlotsFn(candidates)) return { matched: false, consumedTokens: [] };
@@ -384,7 +769,10 @@ function selectMinimalTokens(candidates: any, evalSlotsFn: any) {
   return { matched: true, consumedTokens: required };
 }
 
-function hasRelevantObservedDiff(observed: any, { writeCells, watchSlotSet }: any) {
+function hasRelevantObservedDiff(
+  observed: ActionTxnObserved,
+  { writeCells, watchSlotSet }: { writeCells: Vec3Like[]; watchSlotSet: Set<number> | null },
+): boolean {
   if (
     observed.changedBlocks.length ||
     observed.windowOpened ||
@@ -398,7 +786,7 @@ function hasRelevantObservedDiff(observed: any, { writeCells, watchSlotSet }: an
     return false;
   }
   if (watchSlotSet) {
-    return observed.changedSlots.some((s: any) => watchSlotSet.has(s.slot));
+    return observed.changedSlots.some((s) => s.slot !== null && watchSlotSet.has(s.slot));
   }
   return observed.changedSlots.length > 0;
 }
@@ -409,10 +797,10 @@ function hasRelevantObservedDiff(observed: any, { writeCells, watchSlotSet }: an
  * block, inventory, window, and vitals receipts under strict epoch/dimension checks.
  */
 export class ActionTxnManager {
-  #placementVerifier: any = null;
-  #slotSnapshotProvider: any = null;
-  declare body: any;
-  declare ledger: any;
+  #placementVerifier: ActionTxnPlacementVerifierLike | null = null;
+  #slotSnapshotProvider: () => Map<number, UnknownRecord>;
+  declare body: ActionTxnBodyLike;
+  declare ledger: ActionTxnLedgerLike | null;
   declare defaultTimeoutMs: number;
   declare settleMs: number;
   declare graceMs: number;
@@ -426,8 +814,8 @@ export class ActionTxnManager {
     settleMs = 150,
     graceMs = 35,
     maxObservedBlocks = 128,
-  }: Record<string, any> = {}) {
-    this.body = body;
+  }: ActionTxnManagerOptions = {}) {
+    this.body = body ?? { epoch: 0 };
     this.ledger = ledger;
     this.defaultTimeoutMs = defaultTimeoutMs;
     this.settleMs = settleMs;
@@ -437,11 +825,11 @@ export class ActionTxnManager {
     this.placementVerifier = placementVerifier;
   }
 
-  get placementVerifier() {
+  get placementVerifier(): ActionTxnPlacementVerifierLike | null {
     return this.#placementVerifier;
   }
 
-  set placementVerifier(verifier) {
+  set placementVerifier(verifier: ActionTxnPlacementVerifierLike | null) {
     this.#placementVerifier = verifier ?? null;
     if (
       this.#placementVerifier &&
@@ -452,7 +840,7 @@ export class ActionTxnManager {
     }
   }
 
-  async run(spec: Record<string, any> = {}, send?: any) {
+  async run(spec: ActionTxnSpec = {}, send?: (input: unknown) => unknown): Promise<ActionTxnReceipt> {
     if (typeof send !== 'function') {
       throw notSent(new ContractError(E.BAD_ARGUMENT, 'ActionTxn requires a send callback.'));
     }
@@ -471,7 +859,7 @@ export class ActionTxnManager {
     }
   }
 
-  private _createTxnContext(spec: Record<string, any>) {
+  private _createTxnContext(spec: ActionTxnSpec): ActionTxnContext {
     const { body, placementVerifier, ledger } = this;
     const { mutationRecord } = spec;
     const epoch = spec.epoch ?? body.epoch;
@@ -486,34 +874,34 @@ export class ActionTxnManager {
     const expectedAfterFn = typeof spec.expectedAfter === 'function' ? spec.expectedAfter : null;
     const trackedKeys = new Set([...writeKeys, ...watchKeys, ...rollbackTargets.keys()]);
     const trackAllBlocks = spec.trackAllBlocks === true;
-    const watchSlotSet = Array.isArray(spec.watchSlots) || spec.watchSlots instanceof Set ? new Set(spec.watchSlots) : null;
+    const watchSlotSet = Array.isArray(spec.watchSlots) || spec.watchSlots instanceof Set ? new Set<number>(spec.watchSlots) : null;
     const matchFn = typeof spec.match === 'function' ? spec.match : null;
     const missingDefault = Array.isArray(spec.missingEvidence) && spec.missingEvidence.length
       ? [...spec.missingEvidence]
       : ['missing_server_receipt'];
 
-    const observedBlocksByKey = new Map();
-    const everChangedKeys = new Set();
-    const pendingNoOpKeys = new Set();
-    const buildObserved = () => ({
+    const observedBlocksByKey = new Map<string, ObservedBlockChange>();
+    const everChangedKeys = new Set<string>();
+    const pendingNoOpKeys = new Set<string>();
+    const buildObserved = (): ActionTxnObserved => ({
       changedBlocks: [...observedBlocksByKey.values()].map((b) => ({ ...b, pos: { ...b.pos }, properties: { ...b.properties } })),
-      changedSlots: [] as any[],
-      windowOpened: null as any,
+      changedSlots: [],
+      windowOpened: null,
       windowOpenPending: false,
-      vitalsDelta: null as any,
-      entityDelta: null as any,
+      vitalsDelta: null,
+      entityDelta: null,
       slept: false,
-      sleepNote: null as any,
+      sleepNote: null,
       truncated: false,
     });
-    const observed: Record<string, any> = buildObserved();
+    const observed: ActionTxnObserved = buildObserved();
 
     let resolveWait: (reason: unknown) => void = () => {};
-    const waitPromise = new Promise((resolve) => {
+    const waitPromise = new Promise<unknown>((resolve) => {
       resolveWait = resolve;
     });
 
-    const tx: Record<string, any> = {
+    const tx: ActionTxnContext = {
       spec,
       body,
       placementVerifier,
@@ -538,16 +926,16 @@ export class ActionTxnManager {
       rawBot: body?.session?.bot ?? body?._bot ?? null,
       sending: false,
       sent: false,
-      mutation: undefined as any,
+      mutation: undefined,
       beforeBlocks: new Map(),
       beforeSlots: new Map(),
       startInventorySeq: 0,
       startCraftingSeq: 0,
       startArmorSeq: 0,
       startWindowGen: 0,
-      startCurrentWindow: null as any,
-      beforeVitals: null as any,
-      beforeVehicleId: null as any,
+      startCurrentWindow: null,
+      beforeVitals: null,
+      beforeVehicleId: null,
       beforeMounted: false,
       startInputsSent: 0,
       observedBlocksByKey,
@@ -555,151 +943,150 @@ export class ActionTxnManager {
       pendingNoOpKeys,
       buildObserved,
       observed,
-      invCapture: null as any,
-      fenceHandle: null as any,
+      invCapture: null,
+      fenceHandle: null,
       capturing: false,
       settled: false,
       waitEnded: false,
       rejectedByServer: false,
       rejectedReason: 'rejected_by_server',
-      invalidatedReason: null as any,
+      invalidatedReason: null,
       claimedMatch: false,
-      claimedTokens: [] as any[],
+      claimedTokens: [],
       inventoryObserved: false,
       reconcilingSelf: false,
-      latestWireWindow: null as any,
-      graceTimer: null as any,
-      mainTimer: null as any,
+      latestWireWindow: null,
+      graceTimer: undefined,
+      mainTimer: undefined,
       waitPromise,
       resolveWait,
       cleanupListeners: () => {},
-      onCaptureTokens: null as any,
+      onCaptureTokens: null,
       refreshEntityDelta: () => false,
-    };
-
-    tx.confirmed = (receipt: any) => {
-      if (tx.mutation) mutationRecord.confirmMutation(tx.mutation);
-      return receipt;
-    };
-    tx.rejectMutation = (reason: any) => {
-      if (tx.mutation) mutationRecord.rejectMutation(tx.mutation, reason);
-    };
-    tx.makeSoftYieldError = () =>
-      notSent(
-        new ContractError(E.INTERRUPTED, 'Transaction yielded to owner before dispatch.', {
-          details: {
-            reason: 'yielded_to_owner',
-            dispatch: 'notSent',
-            wholeCallNotSent: true,
-            effects: FX.CONFIRMED,
-          },
-        }),
-      );
-    tx.assertPreSend = () => {
-      if (body.epoch !== epoch) {
-        throw notSent(new ContractError(E.EPOCH_STALE, 'Connection epoch changed before dispatch.'));
-      }
-      if (!tx.sending && !tx.sent && softYieldSignal?.aborted) {
-        throw tx.makeSoftYieldError();
-      }
-      if (signal?.aborted) {
-        const err = signal.reason instanceof ContractError ? signal.reason : new ContractError(E.INTERRUPTED, 'Transaction aborted before dispatch.');
-        throw notSent(err);
-      }
-      if (dimension != null && resolveDimension(body) !== dimension) {
-        throw notSent(new ContractError(E.EPOCH_STALE, 'Dimension changed before dispatch.'));
-      }
-      try {
-        spec.guard?.();
-      } catch (err) {
-        throw notSent(err instanceof Error ? err : new ContractError(E.INTERRUPTED, String(err)));
-      }
-    };
-    tx.evaluateMatch = (obs: any) => {
-      if (!matchFn) return { matched: false, missing: [] };
-      const res = matchFn(obs);
-      if (typeof res === 'boolean') return { matched: res, missing: res ? [] : missingDefault };
-      return {
-        matched: Boolean(res?.matched),
-        missing: Array.isArray(res?.missing) && res.missing.length ? res.missing : (res?.matched ? [] : missingDefault),
-      };
-    };
-    tx.isNoOpBlock = (prev: any, packet: any) =>
-      Boolean(
-        !spec.allowSameStateBlock &&
-        prev &&
-        prev.stateId === (packet.stateId ?? null) &&
-        prev.state === (packet.rawName ?? packet.state ?? null) &&
-        isDeepStrictEqual(prev.properties ?? {}, packet.properties ?? {}),
-      );
-    tx.isScopeValid = () =>
-      !tx.invalidatedReason &&
-      body.epoch === epoch &&
-      (dimension == null || resolveDimension(body) === dimension);
-    tx.invalidateScope = (reason: any) => {
-      if (!tx.invalidatedReason) tx.invalidatedReason = reason;
-      tx.waitEnded = true;
-      if (!tx.settled) {
+      confirmed: (receipt: ActionTxnReceipt) => {
+        if (tx.mutation) mutationRecord?.confirmMutation(tx.mutation);
+        return receipt;
+      },
+      rejectMutation: (reason?: string) => {
+        if (tx.mutation) mutationRecord?.rejectMutation(tx.mutation, reason);
+      },
+      makeSoftYieldError: () =>
+        notSent(
+          new ContractError(E.INTERRUPTED, 'Transaction yielded to owner before dispatch.', {
+            details: {
+              reason: 'yielded_to_owner',
+              dispatch: 'notSent',
+              wholeCallNotSent: true,
+              effects: FX.CONFIRMED,
+            },
+          }),
+        ),
+      assertPreSend: () => {
+        if (body.epoch !== epoch) {
+          throw notSent(new ContractError(E.EPOCH_STALE, 'Connection epoch changed before dispatch.'));
+        }
+        if (!tx.sending && !tx.sent && softYieldSignal?.aborted) {
+          throw tx.makeSoftYieldError();
+        }
+        if (signal?.aborted) {
+          const err = signal.reason instanceof ContractError ? signal.reason : new ContractError(E.INTERRUPTED, 'Transaction aborted before dispatch.');
+          throw notSent(err);
+        }
+        if (dimension != null && resolveDimension(body) !== dimension) {
+          throw notSent(new ContractError(E.EPOCH_STALE, 'Dimension changed before dispatch.'));
+        }
+        try {
+          spec.guard?.();
+        } catch (err) {
+          throw notSent(err instanceof Error ? err : new ContractError(E.INTERRUPTED, String(err)));
+        }
+      },
+      evaluateMatch: (obs: ActionTxnObserved): MatchVerdict => {
+        if (!matchFn) return { matched: false, missing: [] };
+        const res = matchFn(obs);
+        if (typeof res === 'boolean') return { matched: res, missing: res ? [] : missingDefault };
+        return {
+          matched: Boolean(res?.matched),
+          missing: Array.isArray(res?.missing) && res.missing.length ? res.missing : (res?.matched ? [] : missingDefault),
+        };
+      },
+      isNoOpBlock: (prev: BlockSnapshotEntry | null | undefined, packet: BlockPacketLike) =>
+        Boolean(
+          !spec.allowSameStateBlock &&
+          prev &&
+          prev.stateId === (packet.stateId ?? null) &&
+          prev.state === (packet.rawName ?? packet.state ?? null) &&
+          isDeepStrictEqual(prev.properties ?? {}, packet.properties ?? {}),
+        ),
+      isScopeValid: () =>
+        !tx.invalidatedReason &&
+        body.epoch === epoch &&
+        (dimension == null || resolveDimension(body) === dimension),
+      invalidateScope: (reason: string) => {
+        if (!tx.invalidatedReason) tx.invalidatedReason = reason;
+        tx.waitEnded = true;
+        if (!tx.settled) {
+          tx.settled = true;
+          clearTimeout(tx.graceTimer);
+          clearTimeout(tx.mainTimer);
+          resolveWait(reason);
+        }
+      },
+      resolveRejectedByServer: () => {
+        if (tx.settled) return;
+        tx.waitEnded = true;
+        tx.rejectedByServer = true;
         tx.settled = true;
         clearTimeout(tx.graceTimer);
         clearTimeout(tx.mainTimer);
-        resolveWait(reason);
-      }
-    };
-    tx.resolveRejectedByServer = () => {
-      if (tx.settled) return;
-      tx.waitEnded = true;
-      tx.rejectedByServer = true;
-      tx.settled = true;
-      clearTimeout(tx.graceTimer);
-      clearTimeout(tx.mainTimer);
-      if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
-      resolveWait('rejected_by_server');
-    };
-    tx.triggerCheck = () => {
-      if (tx.waitEnded || tx.settled || !tx.capturing || !tx.isScopeValid()) return;
-      if (matchFn) {
-        if (tx.invCapture) {
-          if (!tx.isScopeValid() || signal?.aborted) return;
-          const candidates = tx.inventoryObserved
-            ? placementVerifier.peekExternalInvTokens({ sinceTokenId: tx.invCapture.startTokenSeq })
-            : [];
-          observed.changedSlots = candidates.map(cloneSlotDiff);
-          const pick = selectMinimalTokens(candidates, (toks: any) =>
-            tx.evaluateMatch({ ...observed, changedSlots: toks.map(cloneSlotDiff) }).matched,
-          );
-          if (!pick.matched) return;
-          placementVerifier.claimExternalInvTokens(pick.consumedTokens);
-          tx.claimedTokens = pick.consumedTokens;
-          tx.claimedMatch = true;
-          tx.settled = true;
-          resolveWait('matched');
+        if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
+        resolveWait('rejected_by_server');
+      },
+      triggerCheck: () => {
+        if (tx.waitEnded || tx.settled || !tx.capturing || !tx.isScopeValid()) return;
+        if (matchFn) {
+          if (tx.invCapture && placementVerifier) {
+            if (!tx.isScopeValid() || signal?.aborted) return;
+            const candidates = tx.inventoryObserved
+              ? placementVerifier.peekExternalInvTokens({ sinceTokenId: tx.invCapture.startTokenSeq })
+              : [];
+            observed.changedSlots = candidates.map(cloneSlotDiff);
+            const pick = selectMinimalTokens(candidates, (toks) =>
+              tx.evaluateMatch({ ...observed, changedSlots: toks.map(cloneSlotDiff) }).matched,
+            );
+            if (!pick.matched) return;
+            placementVerifier.claimExternalInvTokens(pick.consumedTokens);
+            tx.claimedTokens = pick.consumedTokens;
+            tx.claimedMatch = true;
+            tx.settled = true;
+            resolveWait('matched');
+            return;
+          }
+          if (tx.evaluateMatch(observed).matched) {
+            tx.claimedMatch = true;
+            tx.settled = true;
+            resolveWait('matched');
+          }
           return;
         }
-        if (tx.evaluateMatch(observed).matched) {
-          tx.claimedMatch = true;
-          tx.settled = true;
-          resolveWait('matched');
+        if (hasRelevantObservedDiff(observed, { writeCells, watchSlotSet }) && spec.graceMs !== 0 && !tx.graceTimer) {
+          const g = Math.min(spec.graceMs ?? this.graceMs, Math.max(1, spec.settleMs ?? this.settleMs));
+          tx.graceTimer = setTimeout(() => {
+            tx.waitEnded = true;
+            if (!tx.settled) {
+              tx.settled = true;
+              resolveWait('settled');
+            }
+          }, g);
+          tx.graceTimer.unref?.();
         }
-        return;
-      }
-      if (hasRelevantObservedDiff(observed, { writeCells, watchSlotSet }) && spec.graceMs !== 0 && !tx.graceTimer) {
-        const g = Math.min(spec.graceMs ?? this.graceMs, Math.max(1, spec.settleMs ?? this.settleMs));
-        tx.graceTimer = setTimeout(() => {
-          tx.waitEnded = true;
-          if (!tx.settled) {
-            tx.settled = true;
-            resolveWait('settled');
-          }
-        }, g);
-        tx.graceTimer.unref?.();
-      }
+      },
     };
 
     return tx;
   }
 
-  private _reserveFence(tx: Record<string, any>) {
+  private _reserveFence(tx: ActionTxnContext) {
     const {
       spec, placementVerifier, body, ledger, mutationRecord,
       epoch, dimension, writeCells, writeKeys, trackedKeys,
@@ -708,15 +1095,15 @@ export class ActionTxnManager {
     } = tx;
     if (!writeKeys.length || !placementVerifier) return;
 
-    const lateBlocksByKey = new Map();
+    const lateBlocksByKey = new Map<string, ObservedBlockChange>();
     let lateSeeded = false;
-    let lateOwnSlots: any = null;
+    let lateOwnSlots: SlotDiffEntry[] | null = null;
     const ensureLateBlocksSeeded = () => {
       if (lateSeeded) return;
       lateSeeded = true;
       for (const [bk, bv] of observedBlocksByKey) lateBlocksByKey.set(bk, { ...bv });
     };
-    const buildLateObserved = (changedSlotsOverride: any[] = []) => ({
+    const buildLateObserved = (changedSlotsOverride: SlotDiffEntry[] = []): ActionTxnObserved => ({
       ...buildObserved(),
       changedBlocks: [...lateBlocksByKey.values()].map((b) => ({
         ...b,
@@ -729,10 +1116,10 @@ export class ActionTxnManager {
       vitalsDelta: observed.vitalsDelta ? { ...observed.vitalsDelta } : null,
       entityDelta: observed.entityDelta ? structuredClone(observed.entityDelta) : null,
     });
-    const evaluateLateWithTokens = (getCandidateTokens: any) => {
+    const evaluateLateWithTokens = (getCandidateTokens?: () => InvTokenEntry[]): boolean | LateMatchResult => {
       const candidates = typeof getCandidateTokens === 'function' ? getCandidateTokens() : [];
       if (tx.invCapture) {
-        const pick = selectMinimalTokens(candidates, (toks: any) =>
+        const pick = selectMinimalTokens(candidates, (toks) =>
           tx.evaluateMatch(buildLateObserved(toks.map(cloneSlotDiff))).matched,
         );
         if (!pick.matched) return false;
@@ -740,19 +1127,20 @@ export class ActionTxnManager {
         return pick;
       }
       if (!lateOwnSlots) {
-        lateOwnSlots = observed.changedSlots.map((s: any) => structuredClone(s));
+        lateOwnSlots = observed.changedSlots.map((s) => structuredClone(s));
       }
-      const pick = selectMinimalTokens(candidates, (toks: any) =>
-        tx.evaluateMatch(buildLateObserved([...lateOwnSlots, ...toks])).matched,
+      const ownSlots = lateOwnSlots;
+      const pick = selectMinimalTokens(candidates, (toks) =>
+        tx.evaluateMatch(buildLateObserved([...ownSlots, ...toks])).matched,
       );
       if (!pick.matched) return false;
       spec.onLateRelease?.();
       return pick;
     };
-    const onLateBlock = (packet: any, getCandidateTokens: any) => {
+    const onLateBlock = (packet: BlockPacketLike, getCandidateTokens: () => InvTokenEntry[]) => {
       if (typeof spec.onLateBlock === 'function') {
         const res = spec.onLateBlock(packet, getCandidateTokens);
-        if (res === true || res?.matched === true) spec.onLateRelease?.();
+        if (res === true || (typeof res === 'object' && res?.matched === true)) spec.onLateRelease?.();
         return res;
       }
       if (!packet?.pos) return false;
@@ -812,10 +1200,10 @@ export class ActionTxnManager {
       return evaluateLateWithTokens(getCandidateTokens);
     };
     const onLateInventory = (matchFn || typeof spec.onLateInventory === 'function')
-      ? (ev: any, getCandidateTokens: any) => {
+      ? (ev: UnknownRecord, getCandidateTokens: () => InvTokenEntry[]) => {
           if (typeof spec.onLateInventory === 'function') {
             const res = spec.onLateInventory(ev, getCandidateTokens);
-            if (res === true || res?.matched === true) spec.onLateRelease?.();
+            if (res === true || (typeof res === 'object' && res?.matched === true)) spec.onLateRelease?.();
             return res;
           }
           if (!matchFn) return false;
@@ -839,7 +1227,7 @@ export class ActionTxnManager {
     });
   }
 
-  private async _captureBaseline(tx: Record<string, any>) {
+  private async _captureBaseline(tx: ActionTxnContext): Promise<unknown> {
     const { spec, body, ledger, placementVerifier, epoch, writeCells, watchCells, rollbackCells, rawBot } = tx;
     try {
       const input = await spec.beforeSend?.();
@@ -852,8 +1240,9 @@ export class ActionTxnManager {
       tx.startWindowGen = ledger?.windowGeneration ?? 0;
       tx.startCurrentWindow = rawBot?.currentWindow ?? null;
       tx.beforeVitals = spec.trackVitals ? captureVitals(body) : null;
-      tx.beforeMounted = Boolean(rawBot?.vehicle);
-      tx.beforeVehicleId = rawBot?.vehicle?.id ?? null;
+      const botVehicle = rawBot?.vehicle as { id?: number } | null | undefined;
+      tx.beforeMounted = Boolean(botVehicle);
+      tx.beforeVehicleId = botVehicle?.id ?? null;
       if (placementVerifier?.beginExternalInventoryCapture) {
         tx.invCapture = placementVerifier.beginExternalInventoryCapture(
           epoch,
@@ -870,7 +1259,10 @@ export class ActionTxnManager {
     }
   }
 
-  private async _wireAndDispatch(tx: Record<string, any>, send: any): Promise<{ done: true; receipt: Record<string, any> } | { done: false }> {
+  private async _wireAndDispatch(
+    tx: ActionTxnContext,
+    send: (input: unknown) => unknown,
+  ): Promise<{ done: true; receipt: ActionTxnReceipt } | { done: false }> {
     const {
       spec, body, placementVerifier, ledger, mutationRecord,
       epoch, signal, softYieldSignal, dimension, writeCells, writeKeys,
@@ -879,7 +1271,8 @@ export class ActionTxnManager {
       pendingNoOpKeys, observed, rawBot,
     } = tx;
 
-    const onServerBlock = (packet: any) => {
+    const onServerBlock = (rawPacket: unknown) => {
+      const packet = asRecord(rawPacket) as BlockPacketLike | null;
       if (tx.waitEnded || !tx.capturing || tx.rejectedByServer || !packet?.pos) return;
       if (!tx.isScopeValid() || packet.epoch !== epoch) return;
       if (dimension != null && packet.dimension != null && packet.dimension !== dimension) return;
@@ -946,18 +1339,18 @@ export class ActionTxnManager {
 
     const refreshInventoryDiff = () => {
       if (tx.settled || !tx.isScopeValid()) return;
-      if (tx.invCapture) {
+      if (tx.invCapture && placementVerifier) {
         const candidates = placementVerifier.peekExternalInvTokens({ sinceTokenId: tx.invCapture.startTokenSeq });
         observed.changedSlots = candidates.map(cloneSlotDiff);
       } else {
         const afterSlots = snapshotSlots(body, ledger);
-        observed.changedSlots = diffSlotSnapshots(tx.beforeSlots, afterSlots);
+        observed.changedSlots = diffSlotSnapshots(tx.beforeSlots, afterSlots) as SlotDiffEntry[];
       }
       tx.triggerCheck();
     };
 
     tx.onCaptureTokens = matchFn
-      ? (ev: any, eventKind: any) => {
+      ? (ev: UnknownRecord, eventKind: string | null) => {
           if (tx.reconcilingSelf || !tx.capturing || tx.settled || tx.claimedMatch || !tx.isScopeValid()) return;
           if (ev?.epoch != null && ev.epoch !== epoch) return;
           if (dimension != null && ev?.dimension != null && ev.dimension !== dimension) return;
@@ -966,8 +1359,8 @@ export class ActionTxnManager {
               eventKind === 'serverInventory'
                 ? ledger.seq > tx.startInventorySeq
                 : ledger.seq > tx.startInventorySeq ||
-                  ledger.craftingSeq > tx.startCraftingSeq ||
-                  ledger.armorSeq > tx.startArmorSeq;
+                  (ledger.craftingSeq ?? 0) > tx.startCraftingSeq ||
+                  (ledger.armorSeq ?? 0) > tx.startArmorSeq;
             if (!seqOk) return;
           }
           tx.inventoryObserved = true;
@@ -975,11 +1368,12 @@ export class ActionTxnManager {
         }
       : null;
 
-    const onInventoryReceipt = (ev: any) => {
+    const onInventoryReceipt = (rawEv: unknown) => {
+      const ev = asRecord(rawEv) ?? {};
       if (!tx.capturing || tx.settled || tx.claimedMatch || !tx.isScopeValid()) return;
-      if (ev?.epoch != null && ev.epoch !== epoch) return;
-      if (dimension != null && ev?.dimension != null && ev.dimension !== dimension) return;
-      if (ledger && ledger.seq <= tx.startInventorySeq && ledger.craftingSeq <= tx.startCraftingSeq && ledger.armorSeq <= tx.startArmorSeq) {
+      if (ev.epoch != null && ev.epoch !== epoch) return;
+      if (dimension != null && ev.dimension != null && ev.dimension !== dimension) return;
+      if (ledger && ledger.seq <= tx.startInventorySeq && (ledger.craftingSeq ?? 0) <= tx.startCraftingSeq && (ledger.armorSeq ?? 0) <= tx.startArmorSeq) {
         return;
       }
       tx.reconcilingSelf = true;
@@ -992,10 +1386,11 @@ export class ActionTxnManager {
       refreshInventoryDiff();
     };
 
-    const onServerInventory = (ev: any) => {
+    const onServerInventory = (rawEv: unknown) => {
+      const ev = asRecord(rawEv) ?? {};
       if (!tx.capturing || tx.settled || tx.claimedMatch || !tx.isScopeValid()) return;
-      if (ev?.epoch != null && ev.epoch !== epoch) return;
-      if (dimension != null && ev?.dimension != null && ev.dimension !== dimension) return;
+      if (ev.epoch != null && ev.epoch !== epoch) return;
+      if (dimension != null && ev.dimension != null && ev.dimension !== dimension) return;
       if (ledger && ledger.seq <= tx.startInventorySeq) return;
       tx.reconcilingSelf = true;
       try {
@@ -1007,18 +1402,28 @@ export class ActionTxnManager {
       refreshInventoryDiff();
     };
 
-    const onOpenWindowPacket = (p: any) => {
+    const onOpenWindowPacket = (rawP: unknown) => {
+      const p = asRecord(rawP);
       if (!tx.capturing || !p) return;
       observed.windowOpenPending = true;
+      const rawTitle = p.windowTitle;
+      const titleStr = typeof rawTitle === 'string'
+        ? rawTitle
+        : (rawTitle && typeof rawTitle === 'object' && typeof (rawTitle as { toString?: () => string }).toString === 'function'
+            ? (rawTitle as { toString: () => string }).toString()
+            : null);
       tx.latestWireWindow = {
         id: p.windowId,
         rawType: p.inventoryType ?? p.windowType ?? null,
-        title: sanitizeWindowTitle(typeof p.windowTitle === 'string' ? p.windowTitle : (p.windowTitle?.toString?.() ?? null)),
+        title: sanitizeWindowTitle(titleStr),
       };
     };
-    const onWindowOpen = (win: any) => {
+    const onWindowOpen = (rawWin: unknown) => {
+      const win = asRecord(rawWin) as WindowLike | null;
       if (!tx.capturing || !win) return;
-      const generation = ledger?.current?.id === win.id ? ledger.current.generation : (ledger?.windowGeneration ?? tx.startWindowGen + 1);
+      const generation = ledger?.current?.id === win.id
+        ? (ledger.current.generation ?? tx.startWindowGen + 1)
+        : (ledger?.windowGeneration ?? tx.startWindowGen + 1);
       const type = typeof win.type === 'string' ? win.type.replace(/^minecraft:/, '') : (win.type ?? null);
       observed.windowOpened = {
         id: win.id,
@@ -1047,7 +1452,7 @@ export class ActionTxnManager {
     };
 
     tx.refreshEntityDelta = () => {
-      const vehicle = rawBot?.vehicle ?? null;
+      const vehicle = (rawBot?.vehicle as { id?: number } | null | undefined) ?? null;
       const mounted = Boolean(vehicle);
       const vehicleId = vehicle?.id ?? null;
       if (vehicleId !== tx.beforeVehicleId || mounted !== tx.beforeMounted) {
@@ -1070,17 +1475,18 @@ export class ActionTxnManager {
         tx.resolveWait('aborted');
       }
     };
-    const onEpoch = (nextEpoch: any) => {
+    const onEpoch = (nextEpoch: unknown) => {
       if (nextEpoch !== epoch) tx.invalidateScope('epoch_changed');
     };
-    const onDimension = (nextDim: any) => {
+    const onDimension = (nextDim: unknown) => {
       if (dimension != null && nextDim !== undefined && nextDim !== dimension) {
         tx.invalidateScope('dimension_changed');
       }
     };
     const onDeath = () => tx.invalidateScope('death');
-    const onLifecycle = (ev: any) => {
-      if (!ev || typeof ev !== 'object') return;
+    const onLifecycle = (rawEv: unknown) => {
+      const ev = asRecord(rawEv);
+      if (!ev) return;
       if (ev.type === 'death') tx.invalidateScope('death');
       else if (ev.type === 'end' || ev.type === 'kicked' || ev.type === 'error') {
         tx.invalidateScope('disconnected');
@@ -1090,15 +1496,20 @@ export class ActionTxnManager {
         }
       }
     };
-    const hasWriteCellInChunk = (cx: any, cz: any) =>
-      writeCells.some((p: any) => Math.floor(p.x / 16) === cx && Math.floor(p.z / 16) === cz);
-    const onBodyChunkUnload = (ev: any) => {
-      if (Number.isInteger(ev?.chunkX) && Number.isInteger(ev?.chunkZ) && hasWriteCellInChunk(ev.chunkX, ev.chunkZ)) {
+    const hasWriteCellInChunk = (cx: number, cz: number) =>
+      writeCells.some((p) => Math.floor(p.x / 16) === cx && Math.floor(p.z / 16) === cz);
+    const onBodyChunkUnload = (rawEv: unknown) => {
+      const ev = asRecord(rawEv);
+      if (typeof ev?.chunkX === 'number' && Number.isInteger(ev.chunkX) &&
+          typeof ev?.chunkZ === 'number' && Number.isInteger(ev.chunkZ) &&
+          hasWriteCellInChunk(ev.chunkX, ev.chunkZ)) {
         tx.invalidateScope('chunk_unloaded');
       }
     };
-    const onBotColUnload = (corner: any) => {
-      if (corner && Number.isFinite(corner.x) && Number.isFinite(corner.z) &&
+    const onBotColUnload = (rawCorner: unknown) => {
+      const corner = asRecord(rawCorner);
+      if (corner && typeof corner.x === 'number' && Number.isFinite(corner.x) &&
+          typeof corner.z === 'number' && Number.isFinite(corner.z) &&
           hasWriteCellInChunk(Math.floor(corner.x / 16), Math.floor(corner.z / 16))) {
         tx.invalidateScope('chunk_unloaded');
       }
@@ -1115,11 +1526,14 @@ export class ActionTxnManager {
         tx.resolveWait('sleep_confirmed');
       }
     };
-    const onActionBar = (msg: any) => {
+    const onActionBar = (msg: unknown) => {
       if (tx.waitEnded || !tx.capturing || tx.rejectedByServer || !tx.isScopeValid()) return;
+      const msgRec = asRecord(msg);
+      const jsonRec = asRecord(msgRec?.json);
+      const extraFirst = Array.isArray(msgRec?.extra) ? asRecord(msgRec.extra[0]) : null;
       const k = typeof msg === 'string'
         ? msg
-        : (msg?.translate ?? msg?.json?.translate ?? msg?.extra?.[0]?.translate ?? null);
+        : (asString(msgRec?.translate) ?? asString(jsonRec?.translate) ?? asString(extraFirst?.translate) ?? null);
       if (!k || !Object.hasOwn(BED_ACTIONBAR_MAP, k)) return;
       const mapped = BED_ACTIONBAR_MAP[k];
       if (mapped.kind === 'reject') {
@@ -1211,7 +1625,7 @@ export class ActionTxnManager {
     tx.capturing = true;
     if (tx.fenceHandle) placementVerifier?.beginExternalGeometry?.(tx.fenceHandle);
 
-    let dispatchResult;
+    let dispatchResult: unknown;
     tx.startInputsSent = mutationRecord?.inputsSent ?? 0;
     try {
       if (!tx.sending && !tx.sent && softYieldSignal?.aborted) {
@@ -1230,7 +1644,9 @@ export class ActionTxnManager {
       });
       if (tx.fenceHandle) tx.fenceHandle.mutation = tx.mutation;
       dispatchResult = await send(input);
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const errRec = asRecord(err);
+      const errDetails = asRecord(errRec?.details);
       const hasObservedEffect =
         observedBlocksByKey.size > 0 ||
         observed.changedSlots.length > 0 ||
@@ -1240,17 +1656,17 @@ export class ActionTxnManager {
         (mutationRecord == null || (mutationRecord.inputsSent ?? 0) === tx.startInputsSent) &&
         !hasObservedEffect;
       const cleanPreSend =
-        err?.details?.dispatch === 'notSent' ||
-        (err?.details?.effects === FX.CONFIRMED &&
-          (err?.details?.reason === 'aborted_clean' || err?.details?.rejected === true)) ||
+        errDetails?.dispatch === 'notSent' ||
+        (errDetails?.effects === FX.CONFIRMED &&
+          (errDetails?.reason === 'aborted_clean' || errDetails?.rejected === true)) ||
         reflexPreSend;
       if (cleanPreSend) {
-        tx.rejectMutation(err?.details?.reason ?? (reflexPreSend ? 'paused_by_reflex' : 'not_sent'));
+        tx.rejectMutation(asString(errDetails?.reason) ?? (reflexPreSend ? 'paused_by_reflex' : 'not_sent'));
         if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
-        throw err?.details?.dispatch === 'notSent' || err?.details?.effects === FX.CONFIRMED ? err : notSent(err);
+        throw errDetails?.dispatch === 'notSent' || errDetails?.effects === FX.CONFIRMED ? err : notSent(err);
       }
       tx.sent = true;
-      const fenced = tx.fenceHandle && body.epoch === epoch && placementVerifier?.holdExternalWrite(tx.fenceHandle);
+      const fenced = Boolean(tx.fenceHandle && body.epoch === epoch && placementVerifier?.holdExternalWrite(tx.fenceHandle));
       if (!fenced && tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
       return {
         done: true,
@@ -1260,8 +1676,8 @@ export class ActionTxnManager {
           goalMet: false,
           observed: structuredClone(observed),
           missingEvidence: missingDefault,
-          fencedCells: fenced ? writeCells.map((p: any) => ({ ...p })) : [],
-          reason: err?.message || 'send_interrupted',
+          fencedCells: fenced ? writeCells.map((p) => ({ ...p })) : [],
+          reason: errorMessage(err) || 'send_interrupted',
         },
       };
     }
@@ -1330,7 +1746,7 @@ export class ActionTxnManager {
     return { done: false };
   }
 
-  private _reconcileAndFence(tx: Record<string, any>) {
+  private _reconcileAndFence(tx: ActionTxnContext): ActionTxnReceipt {
     const {
       body, placementVerifier, ledger, mutationRecord, epoch, signal, dimension,
       writeCells, watchSlotSet, matchFn, missingDefault, observed, rawBot,
@@ -1341,12 +1757,12 @@ export class ActionTxnManager {
 
     // Refresh slot diff one final time on settle if ledger exists and scope is intact.
     if (!tx.claimedMatch && tx.isScopeValid()) {
-      if (tx.invCapture) {
+      if (tx.invCapture && placementVerifier) {
         if (
           tx.isScopeValid() &&
           canConfirmOnSettle &&
           (tx.inventoryObserved ||
-            (ledger && (ledger.seq > tx.startInventorySeq || ledger.craftingSeq > tx.startCraftingSeq || ledger.armorSeq > tx.startArmorSeq)))
+            (ledger && (ledger.seq > tx.startInventorySeq || (ledger.craftingSeq ?? 0) > tx.startCraftingSeq || (ledger.armorSeq ?? 0) > tx.startArmorSeq)))
         ) {
           tx.reconcilingSelf = true;
           try {
@@ -1362,9 +1778,9 @@ export class ActionTxnManager {
         observed.changedSlots = candidates.map(cloneSlotDiff);
       } else if (
         ledger &&
-        (ledger.seq > tx.startInventorySeq || ledger.craftingSeq > tx.startCraftingSeq || ledger.armorSeq > tx.startArmorSeq)
+        (ledger.seq > tx.startInventorySeq || (ledger.craftingSeq ?? 0) > tx.startCraftingSeq || (ledger.armorSeq ?? 0) > tx.startArmorSeq)
       ) {
-        observed.changedSlots = diffSlotSnapshots(tx.beforeSlots, snapshotSlots(body, ledger));
+        observed.changedSlots = diffSlotSnapshots(tx.beforeSlots, snapshotSlots(body, ledger)) as SlotDiffEntry[];
       }
     }
 
@@ -1378,7 +1794,7 @@ export class ActionTxnManager {
     }
     tx.refreshEntityDelta();
 
-    const buildUnknownReceipt = (missingEvidence: string[], fallbackReason: string) => {
+    const buildUnknownReceipt = (missingEvidence: string[], fallbackReason: string): ActionTxnReceipt => {
       const hasObservedEffect =
         observed.changedBlocks.length > 0 ||
         observed.changedSlots.length > 0 ||
@@ -1405,15 +1821,15 @@ export class ActionTxnManager {
             : signal?.aborted
               ? 'aborted'
               : fallbackReason;
-      const fenced = tx.fenceHandle && tx.isScopeValid() && placementVerifier?.holdExternalWrite(tx.fenceHandle);
+      const fenced = Boolean(tx.fenceHandle && tx.isScopeValid() && placementVerifier?.holdExternalWrite(tx.fenceHandle));
       if (!fenced && tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
-      const unknownRes: Record<string, unknown> = {
+      const unknownRes: ActionTxnReceipt = {
         dispatch: 'sent',
         effects: FX.UNKNOWN,
         goalMet: false,
         observed: structuredClone(observed),
         missingEvidence,
-        fencedCells: fenced ? writeCells.map((p: any) => ({ ...p })) : [],
+        fencedCells: fenced ? writeCells.map((p) => ({ ...p })) : [],
         reason,
       };
       if (tx.mutation && writeCells.length === 0) {
@@ -1444,12 +1860,12 @@ export class ActionTxnManager {
           tx.claimedTokens = [];
         }
         tx.claimedMatch = false;
-      } else if (tx.invCapture) {
+      } else if (tx.invCapture && placementVerifier) {
         const candidates = tx.inventoryObserved && tx.isScopeValid()
           ? placementVerifier.peekExternalInvTokens({ sinceTokenId: tx.invCapture.startTokenSeq })
           : [];
         if (tx.isScopeValid() && canConfirmOnSettle) {
-          const pick = selectMinimalTokens(candidates, (toks: any) =>
+          const pick = selectMinimalTokens(candidates, (toks) =>
             tx.evaluateMatch({ ...observed, changedSlots: toks.map(cloneSlotDiff) }).matched,
           );
           if (pick.matched) {
@@ -1488,11 +1904,11 @@ export class ActionTxnManager {
 
     // Open (unmatched) action path: report whatever authoritative deltas arrived.
     if (tx.isScopeValid() && canConfirmOnSettle && hasRelevantObservedDiff(observed, { writeCells, watchSlotSet })) {
-      if (tx.invCapture && writeCells.length === 0) {
+      if (tx.invCapture && placementVerifier && writeCells.length === 0) {
         const candidates = tx.inventoryObserved
           ? placementVerifier.peekExternalInvTokens({ sinceTokenId: tx.invCapture.startTokenSeq })
           : [];
-        const toClaim = watchSlotSet ? candidates.filter((t: any) => watchSlotSet.has(t.slot)) : candidates;
+        const toClaim = watchSlotSet ? candidates.filter((t) => t.slot !== null && watchSlotSet.has(t.slot)) : candidates;
         if (toClaim.length) {
           placementVerifier.claimExternalInvTokens(toClaim);
         }

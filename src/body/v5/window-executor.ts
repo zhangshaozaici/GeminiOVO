@@ -1,10 +1,152 @@
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, isFuelItem } from '../../contracts/index.js';
-import { diffSlotSnapshots, playerWindowSlot } from '../inventory/player-slots.js';
+import { diffSlotSnapshots, playerWindowSlot, type SlotDiffEntry } from '../inventory/player-slots.js';
 import { itemVariantKey, resolveMaxStackSize, STORAGE_SLOTS_END, STORAGE_SLOTS_START } from '../inventory/capacity.js';
 import { isHighValueEnchanted, makeItemRef, verifyItemRef } from '../inventory/item-ref.js';
 import { check as checkSignal, error, wholeNotSent } from '../world/driver-helpers.js';
+import {
+  asRecord,
+  type ConnectedMineflayerBotLike,
+  type MinecraftDataLike,
+  type OperationContextLike,
+  type SlotItemLike,
+  type UnknownRecord,
+  type Vec3Like,
+  type WindowLike,
+} from '../protocol/types.js';
 
 const MAX_WINDOW_TITLE_LEN = 128;
+
+interface WindowMutationRecordLike {
+  markInput?(): void;
+  beginMutation?(meta?: UnknownRecord): unknown;
+  confirmMutation?(handle: unknown): void;
+  rejectMutation?(handle: unknown, reason?: string): void;
+}
+
+interface WindowOpLike extends OperationContextLike {
+  bot: ConnectedMineflayerBotLike;
+  epoch: number;
+  signal: AbortSignal;
+  guard: () => void;
+  wait?<T>(p: Promise<T> | T): Promise<Awaited<T>>;
+  _dispatched?: boolean;
+  markDispatched?(): void;
+  markFirstInput?(): void;
+  mutationRecord?: WindowMutationRecordLike;
+}
+
+interface WindowPinLike {
+  blocked?: boolean;
+  sent?: boolean;
+  [key: string]: unknown;
+}
+
+interface WindowScopeLike {
+  slot(index: number): SlotItemLike | null;
+  cursor(): SlotItemLike | null;
+  valid(): boolean;
+  initialized(): boolean;
+  sent?: boolean;
+  [key: string]: unknown;
+}
+
+interface WindowLedgerCurrentLike {
+  id?: number;
+  window?: WindowLike | null;
+  generation?: number;
+  properties?: Iterable<[string | number, unknown]>;
+  containerSlots?: Array<SlotItemLike | null | undefined>;
+  cursor?: SlotItemLike | null;
+}
+
+interface WindowLedgerLike {
+  seq: number;
+  windowGeneration: number;
+  inventoryStateStale?: boolean;
+  current?: WindowLedgerCurrentLike | null;
+  slots: Map<number, SlotItemLike>;
+  craftingSlots: Map<number, SlotItemLike>;
+  armorSlots: Map<number, SlotItemLike>;
+}
+
+interface WindowSessionLike {
+  bot?: ConnectedMineflayerBotLike;
+  ended?: boolean;
+  slotReceipt: number;
+  playerCursor?: SlotItemLike | UnknownRecord | null;
+  activeWindowClick?: UnknownRecord | null;
+  activeSyncWindow?: WindowLike | UnknownRecord | null;
+  lastOpenedContainer?: {
+    epoch?: number;
+    windowId?: unknown;
+    generation?: number | null;
+    pos?: Vec3Like;
+    partnerPos?: Vec3Like | null;
+    dimension?: string | null;
+    block?: unknown;
+  } | null;
+}
+
+interface WindowDriverLike {
+  epoch: number;
+  data?: MinecraftDataLike;
+  ledger: WindowLedgerLike;
+  session?: WindowSessionLike | null;
+  operation<T = unknown>(
+    ctx: OperationContextLike | null | undefined,
+    fn: (op: WindowOpLike) => T,
+    cap?: string | null,
+    target?: unknown
+  ): Promise<Awaited<T>>;
+  _recordOpenedContainerSnapshot?(s: WindowSessionLike | null | undefined): unknown;
+  craft?(args: { item: string; count: number; useTable: boolean }, ctx: UnknownRecord): Promise<UnknownRecord & { partial?: boolean }>;
+  inventoryWindow(window: WindowLike | null | undefined, op: OperationContextLike): UnknownRecord;
+  inventoryReady?(scope: WindowScopeLike): Promise<boolean>;
+  inventoryEvidence?(scope: WindowScopeLike, check: () => boolean, timeoutMs?: number): Promise<boolean>;
+  inventoryWaitMs(op: OperationContextLike, maximum?: number): number;
+  moveInventoryStack?(
+    scope: WindowScopeLike,
+    from: number,
+    to: number,
+    count: number,
+    source: SlotItemLike | null,
+    target: SlotItemLike | null
+  ): Promise<unknown>;
+  withPinnedWindowClick?(scope: UnknownRecord, fn: (pin: UnknownRecord) => unknown): Promise<unknown>;
+  closeWindowSafely(s: WindowSessionLike | null | undefined, bot: ConnectedMineflayerBotLike, win: WindowLike | null | undefined): boolean;
+  syncPlayerInventory?(op: OperationContextLike, ready?: (() => boolean) | null, timeoutMs?: number): Promise<void>;
+}
+
+export interface ItemRefSnapshot {
+  slot: number;
+  itemId: string;
+  [key: string]: unknown;
+}
+
+export interface SnapshotSlotEntry {
+  slot: number;
+  windowSlot?: number | null;
+  name?: string;
+  count?: number;
+  stackSize: number;
+  itemRef: ItemRefSnapshot | null;
+  [key: string]: unknown;
+}
+
+interface RecipePlanResult {
+  error?: string;
+  cells?: Array<string | null>;
+  expectedYield?: number;
+  needed?: Map<string, number>;
+}
+
+function waitOp<T>(op: WindowOpLike, value: Promise<T> | T): Promise<Awaited<T>> {
+  return op.wait ? op.wait(value) : (Promise.resolve(value) as Promise<Awaited<T>>);
+}
+
+function runResolveMaxStackSize(itemOrName: SlotItemLike | string | undefined, data: MinecraftDataLike | null | undefined): number {
+  return Reflect.apply(resolveMaxStackSize, undefined, [itemOrName, data ?? null]) as number;
+}
 
 export function sanitizeWindowTitle(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -12,27 +154,32 @@ export function sanitizeWindowTitle(raw: unknown): string | null {
   return cleaned.length > MAX_WINDOW_TITLE_LEN ? cleaned.slice(0, MAX_WINDOW_TITLE_LEN) : cleaned;
 }
 
-function blocked(reason: any, extra: Record<string, any> = {}) {
+function blocked(reason: string, extra: UnknownRecord = {}) {
   return { status: 'blocked', dispatch: 'notSent', effects: FX.CONFIRMED, reason, ...extra };
 }
 
-function unknownCursor(reason = 'cursor_unknown', extra: Record<string, any> = {}) {
+function unknownCursor(reason = 'cursor_unknown', extra: UnknownRecord = {}) {
   return { status: 'unconfirmed', effects: FX.UNKNOWN, reason, cursorUnknown: true, ...extra };
 }
 
-function isShulkerWindow(win: any) {
+function isShulkerWindow(win: WindowLike | null | undefined): boolean {
   return /shulker/i.test(String(win?.type ?? ''));
 }
 
-function isShulkerBoxItem(item: any) {
+function isShulkerBoxItem(item: SlotItemLike | null | undefined): boolean {
   const name = item?.name;
   return typeof name === 'string' && (name === 'shulker_box' || name.endsWith('_shulker_box'));
 }
 
-function classifyWindowSlots(win: any, isPlayerInventory: any, totalSlots: any, inventoryStart: any) {
+function classifyWindowSlots(
+  win: WindowLike | null | undefined,
+  isPlayerInventory: boolean,
+  totalSlots: number,
+  inventoryStart: number
+) {
   const type = win?.type ? String(win.type).replace(/^minecraft:/, '').toLowerCase() : 'player';
   const resultSlot = inferCraftingResultSlot(win, isPlayerInventory);
-  const slots = [];
+  const slots: Array<{ slot: number; zone: string; writable: boolean; takeOnly: boolean; accepts: string[] }> = [];
   for (let i = 0; i < totalSlots; i++) {
     let zone = 'container';
     let writable = true;
@@ -86,7 +233,7 @@ function classifyWindowSlots(win: any, isPlayerInventory: any, totalSlots: any, 
   return slots;
 }
 
-function itemMatchesSlotAccepts(item: any, accepts: any) {
+function itemMatchesSlotAccepts(item: { name?: string } | null | undefined, accepts: string[]): boolean {
   if (!item?.name || !Array.isArray(accepts)) return false;
   if (accepts.includes('none')) return false;
   if (accepts.includes('any') || accepts.includes('smeltable')) return true;
@@ -104,45 +251,59 @@ function itemMatchesSlotAccepts(item: any, accepts: any) {
   return false;
 }
 
-function resolveRecipeGrid(driver: any, targetItem: any, gridDim: any, explicitRecipe: any, availableCounts: any) {
+function resolveRecipeGrid(
+  driver: WindowDriverLike,
+  targetItem: string,
+  gridDim: number,
+  explicitRecipe: unknown,
+  availableCounts: Map<string, number>
+): RecipePlanResult {
   const maxCells = gridDim * gridDim;
   if (Array.isArray(explicitRecipe)) {
     if (explicitRecipe.length === 9 && gridDim < 3) return { error: 'requires_crafting_table' };
-    const cells = new Array(maxCells).fill(null);
+    const cells: Array<string | null> = new Array<string | null>(maxCells).fill(null);
+    const asOptStr = (v: unknown): string | null => (typeof v === 'string' ? v : null);
     if (explicitRecipe.length === 4 && gridDim === 3) {
-      cells[0] = explicitRecipe[0] ?? null;
-      cells[1] = explicitRecipe[1] ?? null;
-      cells[3] = explicitRecipe[2] ?? null;
-      cells[4] = explicitRecipe[3] ?? null;
+      cells[0] = asOptStr(explicitRecipe[0]);
+      cells[1] = asOptStr(explicitRecipe[1]);
+      cells[3] = asOptStr(explicitRecipe[2]);
+      cells[4] = asOptStr(explicitRecipe[3]);
     } else {
-      for (let i = 0; i < Math.min(maxCells, explicitRecipe.length); i++) cells[i] = explicitRecipe[i] ?? null;
+      for (let i = 0; i < Math.min(maxCells, explicitRecipe.length); i++) cells[i] = asOptStr(explicitRecipe[i]);
     }
     return { cells, expectedYield: 1 };
   }
   const data = driver.data;
   const itemMeta = data?.itemsByName?.[targetItem];
-  if (!itemMeta) return { error: 'unknown_recipe' };
-  const recipes = data?.recipes?.[itemMeta.id];
+  const itemMetaId = itemMeta?.id;
+  if (!itemMeta || (typeof itemMetaId !== 'number' && typeof itemMetaId !== 'string')) return { error: 'unknown_recipe' };
+  const recipes = data?.recipes?.[itemMetaId];
   if (!Array.isArray(recipes) || !recipes.length) return { error: 'no_recipe' };
 
-  const resolveItemName = (raw: any) => {
+  const resolveItemName = (raw: unknown): string | null => {
     if (raw === null || raw === undefined) return null;
-    const id = typeof raw === 'object' ? raw.id : raw;
-    return data.items?.[id]?.name ?? null;
+    const rawRec = asRecord(raw);
+    const id = rawRec ? rawRec.id : raw;
+    if (typeof id !== 'number') return null;
+    const itemName = data.items?.[id]?.name;
+    return typeof itemName === 'string' ? itemName : null;
   };
 
   let needsTableOnly = false;
-  let bestCandidate: any = null;
-  for (const r of recipes) {
-    const cells = new Array(maxCells).fill(null);
+  let bestCandidate: { cells: Array<string | null>; expectedYield: number; needed: Map<string, number>; maxReps: number } | null = null;
+  for (const rawRecipe of recipes) {
+    const r = asRecord(rawRecipe);
+    if (!r) continue;
+    const cells: Array<string | null> = new Array<string | null>(maxCells).fill(null);
     if (Array.isArray(r.inShape)) {
       const h = r.inShape.length;
-      const w = Math.max(0, ...r.inShape.map((row: any) => (Array.isArray(row) ? row.length : 0)));
+      const w = Math.max(0, ...r.inShape.map((row) => (Array.isArray(row) ? row.length : 0)));
       if (h > gridDim || w > gridDim) { needsTableOnly = true; continue; }
       let invalid = false;
       for (let row = 0; row < h; row++) {
-        for (let col = 0; col < (r.inShape[row]?.length ?? 0); col++) {
-          const cellVal = r.inShape[row][col];
+        const rowArr = Array.isArray(r.inShape[row]) ? (r.inShape[row] as unknown[]) : [];
+        for (let col = 0; col < rowArr.length; col++) {
+          const cellVal = rowArr[col];
           if (cellVal === null || cellVal === undefined) continue;
           const name = resolveItemName(cellVal);
           if (!name) { invalid = true; break; }
@@ -163,7 +324,7 @@ function resolveRecipeGrid(driver: any, targetItem: any, gridDim: any, explicitR
     } else {
       continue;
     }
-    const needed = new Map();
+    const needed = new Map<string, number>();
     for (const c of cells) {
       if (c) needed.set(c, (needed.get(c) ?? 0) + 1);
     }
@@ -173,8 +334,10 @@ function resolveRecipeGrid(driver: any, targetItem: any, gridDim: any, explicitR
       const avail = availableCounts.get(name) ?? 0;
       maxReps = Math.min(maxReps, Math.floor(avail / qty));
     }
+    const resultRec = asRecord(r.result);
+    const resultCount = typeof resultRec?.count === 'number' ? resultRec.count : 1;
     if (maxReps >= 1 && (!bestCandidate || maxReps > bestCandidate.maxReps)) {
-      bestCandidate = { cells, expectedYield: r.result?.count ?? 1, needed, maxReps };
+      bestCandidate = { cells, expectedYield: resultCount, needed, maxReps };
     }
   }
   if (bestCandidate) {
@@ -183,7 +346,7 @@ function resolveRecipeGrid(driver: any, targetItem: any, gridDim: any, explicitR
   return { error: needsTableOnly ? 'requires_crafting_table' : 'missing_ingredients' };
 }
 
-function resolveWindowState(driver: any) {
+function resolveWindowState(driver: WindowDriverLike) {
   const bot = driver.session?.bot;
   const win = bot?.currentWindow ?? null;
   const current = driver.ledger.current;
@@ -193,22 +356,22 @@ function resolveWindowState(driver: any) {
   const epoch = driver.epoch ?? 0;
   const containerRev = driver.ledger.seq ?? 0;
   const properties = current?.properties ? Object.fromEntries(current.properties) : {};
-  const containerSlots = current?.containerSlots
+  const containerSlots: SnapshotSlotEntry[] = current?.containerSlots
     ? current.containerSlots
-        .map((s: any, slot: any) => (s ? {
-          slot,
+        .map((s, slot): SnapshotSlotEntry | null => (s ? {
           ...structuredClone(s),
-          stackSize: s.stackSize ?? resolveMaxStackSize(s.name, driver.data),
-          itemRef: makeItemRef(s, { epoch, containerRev, windowId: id, slot, registryData: driver.data }),
+          slot,
+          stackSize: s.stackSize ?? runResolveMaxStackSize(s.name, driver.data),
+          itemRef: makeItemRef(s, { epoch, containerRev, windowId: id, slot, registryData: driver.data }) as ItemRefSnapshot | null,
         } : null))
-        .filter(Boolean)
+        .filter((x): x is SnapshotSlotEntry => x !== null)
     : [];
   const inventoryStart = win?.inventoryStart ?? STORAGE_SLOTS_START;
-  const playerSlots = [...driver.ledger.slots.entries()].map(([slot, entry]) => {
+  const playerSlots: SnapshotSlotEntry[] = [...driver.ledger.slots.entries()].map(([slot, entry]) => {
     const windowSlot = playerWindowSlot(slot, inventoryStart, !isPlayerInventory);
     return {
       ...structuredClone(entry),
-      stackSize: entry.stackSize ?? resolveMaxStackSize(entry.name, driver.data),
+      stackSize: entry.stackSize ?? runResolveMaxStackSize(entry.name, driver.data),
       slot,
       windowSlot,
       itemRef: makeItemRef(entry, {
@@ -217,22 +380,22 @@ function resolveWindowState(driver: any) {
         windowId: isPlayerInventory ? 0 : id,
         slot: isPlayerInventory ? slot : windowSlot,
         registryData: driver.data,
-      }),
+      }) as ItemRefSnapshot | null,
     };
   });
-  const craftingSlots = isPlayerInventory
+  const craftingSlots: SnapshotSlotEntry[] = isPlayerInventory
     ? [...driver.ledger.craftingSlots.entries()].map(([slot, entry]) => ({
-        slot,
         ...structuredClone(entry),
-        stackSize: entry.stackSize ?? resolveMaxStackSize(entry.name, driver.data),
-        itemRef: makeItemRef(entry, { epoch, containerRev, windowId: 0, slot, registryData: driver.data }),
+        slot,
+        stackSize: entry.stackSize ?? runResolveMaxStackSize(entry.name, driver.data),
+        itemRef: makeItemRef(entry, { epoch, containerRev, windowId: 0, slot, registryData: driver.data }) as ItemRefSnapshot | null,
       }))
     : [];
-  const armorSlots = [...driver.ledger.armorSlots.entries()].map(([slot, entry]) => ({
-    slot,
+  const armorSlots: SnapshotSlotEntry[] = [...driver.ledger.armorSlots.entries()].map(([slot, entry]) => ({
     ...structuredClone(entry),
-    stackSize: entry.stackSize ?? resolveMaxStackSize(entry.name, driver.data),
-    itemRef: makeItemRef(entry, { epoch, containerRev, windowId: 0, slot, registryData: driver.data }),
+    slot,
+    stackSize: entry.stackSize ?? runResolveMaxStackSize(entry.name, driver.data),
+    itemRef: makeItemRef(entry, { epoch, containerRev, windowId: 0, slot, registryData: driver.data }) as ItemRefSnapshot | null,
   }));
   const cursor = (win ? current?.cursor : driver.session?.playerCursor) ?? null;
   const lastOpened = driver.session?.lastOpenedContainer ?? null;
@@ -268,7 +431,13 @@ function resolveWindowState(driver: any) {
   };
 }
 
-function buildContainerReceiptEvidence(driver: any, win: any, bot: any, windowId: number, changedSlots: any[] | null | undefined) {
+function buildContainerReceiptEvidence(
+  driver: WindowDriverLike,
+  win: WindowLike | null | undefined,
+  bot: ConnectedMineflayerBotLike,
+  windowId: number,
+  changedSlots: SlotDiffEntry[] | null | undefined
+) {
   if (!win || win === bot.inventory || !Array.isArray(changedSlots) || changedSlots.length === 0) return null;
   const lastOpened = driver.session?.lastOpenedContainer ?? null;
   if (
@@ -315,7 +484,7 @@ function buildContainerReceiptEvidence(driver: any, win: any, bot: any, windowId
 /**
  * Pure read-only snapshot of the current player or open container/workstation window.
  */
-export function inspectWindow(driver: any) {
+export function inspectWindow(driver: WindowDriverLike) {
   const state = resolveWindowState(driver);
   if (!state.isPlayerInventory && typeof driver._recordOpenedContainerSnapshot === 'function') {
     driver._recordOpenedContainerSnapshot(driver.session);
@@ -323,8 +492,8 @@ export function inspectWindow(driver: any) {
   return state;
 }
 
-function captureScopedSlots(scope: any, slots: any) {
-  const map = new Map();
+function captureScopedSlots(scope: WindowScopeLike, slots: Iterable<number>): Map<number, SlotItemLike> {
+  const map = new Map<number, SlotItemLike>();
   for (const i of slots) {
     const item = scope.slot(i);
     if (item) map.set(i, item);
@@ -332,33 +501,46 @@ function captureScopedSlots(scope: any, slots: any) {
   return map;
 }
 
-function stacksBalance(beforeSlot: any,beforeCursor: any,afterSlot: any,afterCursor: any) {
-  const before=[beforeSlot,beforeCursor], after=[afterSlot,afterCursor];
-  const count=(list: any,item: any)=>list.reduce((sum: any,s: any)=>sum+(sameItemType(s,item)?s.count:0),0);
-  return [...before,...after].every(item=>!item || count(before,item)===count(after,item));
+function stacksBalance(
+  beforeSlot: SlotItemLike | null | undefined,
+  beforeCursor: SlotItemLike | null | undefined,
+  afterSlot: SlotItemLike | null | undefined,
+  afterCursor: SlotItemLike | null | undefined
+): boolean {
+  const before = [beforeSlot, beforeCursor], after = [afterSlot, afterCursor];
+  const count = (list: Array<SlotItemLike | null | undefined>, item: SlotItemLike) =>
+    list.reduce((sum, s) => sum + (sameItemType(s, item) ? (s?.count ?? 0) : 0), 0);
+  return [...before, ...after].every(item => !item || count(before, item) === count(after, item));
 }
 
-function sameItemType(a: any, b: any) {
+function sameItemType(a: SlotItemLike | null | undefined, b: SlotItemLike | null | undefined): boolean {
   if (!a && !b) return true;
   if (!a || !b) return false;
   if (a.name && b.name) return itemVariantKey(a) === itemVariantKey(b);
   return (a.name ?? null) === (b.name ?? null) && (a.itemId ?? null) === (b.itemId ?? null) && (a.damage ?? null) === (b.damage ?? null);
 }
 
-function sameCursorOrNull(a: any, b: any) {
+function sameCursorOrNull(a: SlotItemLike | null | undefined, b: SlotItemLike | null | undefined): boolean {
   if (!a && !b) return true;
   if (!a || !b) return false;
   return a.count === b.count && sameItemType(a, b);
 }
 
-function tookCraftingOutput(beforeSlot: any, beforeCursor: any, afterSlot: any, cursor: any) {
-  return beforeSlot && sameItemType(cursor, beforeSlot) &&
+function tookCraftingOutput(
+  beforeSlot: SlotItemLike | null | undefined,
+  beforeCursor: SlotItemLike | null | undefined,
+  afterSlot: SlotItemLike | null | undefined,
+  cursor: SlotItemLike | null | undefined
+): boolean {
+  return Boolean(
+    beforeSlot && cursor && sameItemType(cursor, beforeSlot) &&
     (!beforeCursor || sameItemType(beforeCursor, beforeSlot)) &&
-    cursor.count === (beforeCursor?.count ?? 0) + beforeSlot.count &&
-    (!afterSlot || sameCursorOrNull(afterSlot, beforeSlot));
+    (cursor.count ?? 0) === (beforeCursor?.count ?? 0) + (beforeSlot.count ?? 0) &&
+    (!afterSlot || sameCursorOrNull(afterSlot, beforeSlot))
+  );
 }
 
-function assertWindowHandleMatches(driver: any, win: any, args: any) {
+function assertWindowHandleMatches(driver: WindowDriverLike, win: WindowLike | null | undefined, args: UnknownRecord): boolean {
   if (args.windowId !== undefined) {
     const actualId = win ? win.id : 0;
     if (args.windowId !== actualId) return false;
@@ -369,19 +551,19 @@ function assertWindowHandleMatches(driver: any, win: any, args: any) {
   return true;
 }
 
-export function inferCraftingResultSlot(win: any, isPlayerInv: any) {
-  if (Number.isInteger(win?.craftingResultSlot)) return win.craftingResultSlot;
+export function inferCraftingResultSlot(win: WindowLike | null | undefined, isPlayerInv: boolean): number {
+  if (typeof win?.craftingResultSlot === 'number' && Number.isInteger(win.craftingResultSlot)) return win.craftingResultSlot;
   if (isPlayerInv) return 0;
   const type = String(win?.type ?? '');
   if (/crafting/i.test(type)) return 0;
   if (/stonecutter/i.test(type)) return 1;
-  if (/smithing/i.test(type)) return Number.isInteger(win?.inventoryStart) && win.inventoryStart >= 4 ? 3 : 2;
+  if (/smithing/i.test(type)) return typeof win?.inventoryStart === 'number' && Number.isInteger(win.inventoryStart) && win.inventoryStart >= 4 ? 3 : 2;
   if (/(furnace|blast_furnace|smoker|anvil|grindstone|merchant|villager|cartography)/i.test(type)) return 2;
   if (/loom/i.test(type)) return 3;
   return -1;
 }
 
-function equippableArmorOrOffhandSlot(item: any) {
+function equippableArmorOrOffhandSlot(item: SlotItemLike | null | undefined): number | null {
   const name = item?.name;
   if (!name) return null;
   if (name === 'shield') return 45;
@@ -396,28 +578,34 @@ function equippableArmorOrOffhandSlot(item: any) {
  * Mirrors prismarine-windows `Window.prototype.shiftClick` transfer sections (with clean
  * main-inventory vs hotbar split and full external container bounds excluding output slots).
  */
-function eligibleQuickMoveDestSlots(win: any, isPlayerInventory: any, sourceSlot: any, totalSlots: any) {
+function eligibleQuickMoveDestSlots(
+  win: WindowLike | null | undefined,
+  isPlayerInventory: boolean,
+  sourceSlot: number,
+  totalSlots: number
+): Set<number> {
   const isPlayerInv = Boolean(isPlayerInventory || win?.type === 'minecraft:inventory');
-  const inventoryStart = Number.isInteger(win?.inventoryStart)
+  const inventoryStart = typeof win?.inventoryStart === 'number' && Number.isInteger(win.inventoryStart)
     ? win.inventoryStart
     : isPlayerInv
       ? STORAGE_SLOTS_START
       : Math.max(0, totalSlots - 36);
   const inventoryEnd = Math.min(
     totalSlots,
-    Number.isInteger(win?.inventoryEnd)
+    typeof win?.inventoryEnd === 'number' && Number.isInteger(win.inventoryEnd)
       ? win.inventoryEnd
       : isPlayerInv
         ? STORAGE_SLOTS_END + 1
         : inventoryStart + 36
   );
-  const hotbarStart = Number.isInteger(win?.hotbarStart)
-    ? win.hotbarStart
+  const rawHotbarStart = win?.hotbarStart;
+  const hotbarStart = typeof rawHotbarStart === 'number' && Number.isInteger(rawHotbarStart)
+    ? rawHotbarStart
     : Math.max(inventoryStart, inventoryEnd - 9);
   const craftingResultSlot = inferCraftingResultSlot(win, isPlayerInv);
 
   const dest = new Set<number>();
-  const addRange = (start: any, end: any, excludeSlot = -1) => {
+  const addRange = (start: number, end: number, excludeSlot = -1) => {
     const lo = Math.max(0, start);
     const hi = Math.min(totalSlots, end);
     for (let i = lo; i < hi; i++) {
@@ -444,9 +632,22 @@ function eligibleQuickMoveDestSlots(win: any, isPlayerInventory: any, sourceSlot
 /**
  * Cursor-safe, receipt-verified window operations (`click`, `quickMove`, `move`, `craft`, `close`).
  */
-export async function executeWindow(driver: any, args: Record<string, any> = {}, ctx: Record<string, any> = {}) {
+export async function executeWindow(
+  driver: WindowDriverLike,
+  args: UnknownRecord = {},
+  ctx: OperationContextLike = {}
+) {
   const action = args.action;
-  if (!['click', 'quickMove', 'move', 'craft', 'close', 'inspect_slots', 'slot_options', 'place_recipe'].includes(action)) {
+  if (
+    action !== 'click' &&
+    action !== 'quickMove' &&
+    action !== 'move' &&
+    action !== 'craft' &&
+    action !== 'close' &&
+    action !== 'inspect_slots' &&
+    action !== 'slot_options' &&
+    action !== 'place_recipe'
+  ) {
     throw wholeNotSent(error(E.BAD_ARGUMENT, 'Param "action" must be click, quickMove, move, craft, close, inspect_slots, slot_options, or place_recipe.', undefined));
   }
 
@@ -454,9 +655,10 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
     throw wholeNotSent(error(E.BAD_ARGUMENT, `Window ${action} action requires a non-empty item name.`, undefined));
   }
 
-  return driver.operation(ctx, async (op: any) => {
+  return driver.operation(ctx, async (op: WindowOpLike) => {
     const { bot, epoch } = op;
     const s = driver.session;
+    if (!s) throw error(E.NOT_CONNECTED, 'No connected bot.');
     const win = bot.currentWindow ?? bot.inventory;
     const isPlayerInv = !bot.currentWindow;
     const windowId = bot.currentWindow ? bot.currentWindow.id : 0;
@@ -465,17 +667,17 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
       return blocked('window_stale');
     }
 
-    const totalSlots = win === bot.inventory ? STORAGE_SLOTS_END + 2 : (win.slots?.length ?? STORAGE_SLOTS_START + 36);
+    const totalSlots = win === bot.inventory ? STORAGE_SLOTS_END + 2 : (win?.slots?.length ?? STORAGE_SLOTS_START + 36);
     const inventoryStart = win?.inventoryStart ?? STORAGE_SLOTS_START;
 
     if (action === 'inspect_slots' || action === 'slot_options') {
       const snap = resolveWindowState(driver);
       const classified = classifyWindowSlots(bot.currentWindow, isPlayerInv, totalSlots, inventoryStart);
-      const itemBySlot = new Map();
+      const itemBySlot = new Map<number, SnapshotSlotEntry>();
       for (const it of snap.containerSlots) itemBySlot.set(it.slot, it);
       for (const it of snap.craftingSlots) itemBySlot.set(it.slot, it);
       for (const it of snap.armorSlots) itemBySlot.set(it.slot, it);
-      for (const it of snap.playerSlots) itemBySlot.set(isPlayerInv ? it.slot : it.windowSlot, it);
+      for (const it of snap.playerSlots) itemBySlot.set(isPlayerInv ? it.slot : (it.windowSlot ?? it.slot), it);
 
       if (action === 'inspect_slots') {
         const zones: Record<string, number[]> = {};
@@ -507,27 +709,35 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
 
       // action === 'slot_options'
       const targetSlot = args.slot;
-      if (!Number.isSafeInteger(targetSlot) || targetSlot < 0 || targetSlot >= totalSlots) {
-        throw wholeNotSent(error(E.BAD_ARGUMENT, `Window slot ${targetSlot} out of bounds.`, undefined));
+      if (typeof targetSlot !== 'number' || !Number.isSafeInteger(targetSlot) || targetSlot < 0 || targetSlot >= totalSlots) {
+        throw wholeNotSent(error(E.BAD_ARGUMENT, `Window slot ${String(targetSlot)} out of bounds.`, undefined));
       }
       const meta = classified[targetSlot];
       const currentEntry = itemBySlot.get(targetSlot) ?? null;
-      if (args.itemRef) {
-        const refEntry = itemBySlot.get(args.itemRef.slot) ?? null;
-        const check = verifyItemRef(args.itemRef, refEntry, {
+      const argItemRef = asRecord(args.itemRef);
+      if (argItemRef) {
+        const refSlot = typeof argItemRef.slot === 'number' ? argItemRef.slot : undefined;
+        const refEntry = refSlot != null ? (itemBySlot.get(refSlot) ?? null) : null;
+        const check = verifyItemRef(argItemRef, refEntry, {
           epoch,
           containerRev: snap.containerRev,
           windowId,
-          slot: args.itemRef.slot,
+          slot: refSlot,
           registryData: driver.data,
-        } as any);
-        if (!check.ok) return blocked(check.reason);
+        });
+        if (!check.ok) return blocked(check.reason ?? 'item_ref_mismatch');
       }
-      const matchingPlayerSlots = [];
+      const matchingPlayerSlots: Array<{
+        slot: number;
+        windowSlot: number | null | undefined;
+        name: string | undefined;
+        count: number | undefined;
+        itemRef: ItemRefSnapshot | null;
+      }> = [];
       if (meta.writable && !meta.takeOnly) {
         for (const ps of snap.playerSlots) {
           if (args.item && ps.name !== args.item) continue;
-          if (args.itemRef && ps.itemRef?.slot !== args.itemRef.slot) continue;
+          if (argItemRef && ps.itemRef?.slot !== argItemRef.slot) continue;
           if (itemMatchesSlotAccepts(ps, meta.accepts)) {
             matchingPlayerSlots.push({
               slot: ps.slot,
@@ -555,13 +765,13 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
     }
 
     if (action === 'craft') {
-      const count = args.count ?? 1;
-      const useTable = args.useTable ?? true;
+      const count = typeof args.count === 'number' ? args.count : 1;
+      const useTable = args.useTable !== undefined ? Boolean(args.useTable) : true;
       if (bot.currentWindow && (!useTable || !/crafting/i.test(String(bot.currentWindow.type ?? '')))) {
         return blocked('window_busy');
       }
-      const res = await driver.craft(
-        { item: args.item.trim(), count, useTable },
+      const res = await driver.craft!(
+        { item: (args.item as string).trim(), count, useTable },
         {
           ...ctx,
           ...(args.recipe && !Array.isArray(args.recipe) ? { recipe: args.recipe } : {}),
@@ -586,21 +796,21 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
       if (cursorBeforeClose != null && typeof bot.clickWindow === 'function') {
         const invStart = win === bot.inventory
           ? STORAGE_SLOTS_START
-          : (Number.isInteger(win?.inventoryStart) ? win.inventoryStart : Math.max(0, totalSlots - 36));
+          : (typeof win?.inventoryStart === 'number' && Number.isInteger(win.inventoryStart) ? win.inventoryStart : Math.max(0, totalSlots - 36));
         const invEnd = Math.min(totalSlots, invStart + 36);
-        const scopeForClose = driver.inventoryWindow(win, op);
+        const scopeForClose = driver.inventoryWindow(win, op) as WindowScopeLike;
         let emptySlot = -1;
         for (let i = invStart; i < invEnd; i++) {
-          if (!(scopeForClose.slot(i) ?? win.slots?.[i] ?? null)) { emptySlot = i; break; }
+          if (!(scopeForClose.slot(i) ?? win?.slots?.[i] ?? null)) { emptySlot = i; break; }
         }
         if (emptySlot >= 0) {
           try {
-            const ret = bot.clickWindow(emptySlot, 0, 0);
+            const ret: unknown = bot.clickWindow(emptySlot, 0, 0);
             if (ret !== false) {
-              await op.wait(ret);
-              await driver.inventoryEvidence(
+              await waitOp(op, ret);
+              await driver.inventoryEvidence?.(
                 scopeForClose,
-                () => !scopeForClose.valid() || ((scopeForClose.cursor() ?? null) === null && (win.selectedItem ?? null) === null),
+                () => !scopeForClose.valid() || ((scopeForClose.cursor() ?? null) === null && (win?.selectedItem ?? null) === null),
                 driver.inventoryWaitMs(op, 250)
               ).catch(() => {});
             }
@@ -615,7 +825,7 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
       op.markDispatched?.();
       op.markFirstInput?.();
       op.mutationRecord?.markInput?.();
-      const mutation = hasActiveTransfer ? op.mutationRecord?.beginMutation?.({kind:'window_close'}) : null;
+      const mutation = hasActiveTransfer ? op.mutationRecord?.beginMutation?.({ kind: 'window_close' }) : null;
       const cursorCleanNow = () => (s.playerCursor ?? null) === null && !bot.inventory?.selectedItem;
       const settled = () =>
         driver.epoch === epoch &&
@@ -654,15 +864,15 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
     if (typeof bot.clickWindow !== 'function') {
       return blocked('window_unavailable');
     }
-    const scope = driver.inventoryWindow(win, op);
-    const ready = await driver.inventoryEvidence(scope, () => scope.initialized());
+    const scope = driver.inventoryWindow(win, op) as WindowScopeLike;
+    const ready = await driver.inventoryEvidence?.(scope, () => scope.initialized());
     if (!ready) {
       return blocked('window_contents_unconfirmed');
     }
 
     if (action === 'place_recipe') {
-      const targetItem = args.item.trim();
-      const repetitions = args.count ?? 1;
+      const targetItem = (args.item as string).trim();
+      const repetitions = typeof args.count === 'number' ? args.count : 1;
       const isCraftingTable = !isPlayerInv && /crafting/i.test(String(bot.currentWindow?.type ?? ''));
       if (args.useTable === true && !isCraftingTable) {
         return blocked('requires_crafting_table');
@@ -672,19 +882,19 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
       }
       const gridDim = isCraftingTable ? 3 : 2;
       const gridSize = gridDim * gridDim;
-      const invStart = isPlayerInv ? STORAGE_SLOTS_START : (win.inventoryStart ?? 10);
+      const invStart = isPlayerInv ? STORAGE_SLOTS_START : (win?.inventoryStart ?? 10);
       const invEnd = Math.min(totalSlots, invStart + 36);
 
       // Ensure crafting grid is clean before placing
       for (let g = 1; g <= gridSize; g++) {
         if (scope.slot(g)) return blocked('crafting_grid_not_empty', { occupiedSlot: g });
       }
-      if (!(await driver.inventoryReady(scope))) {
+      if (driver.inventoryReady && !(await driver.inventoryReady(scope))) {
         return unknownCursor('cursor_unknown');
       }
 
-      const countPlayerItems = () => {
-        const totals = new Map();
+      const countPlayerItems = (): Map<string, number> => {
+        const totals = new Map<string, number>();
         for (let i = invStart; i < invEnd; i++) {
           const it = scope.slot(i);
           if (it?.name) totals.set(it.name, (totals.get(it.name) ?? 0) + (it.count ?? 0));
@@ -695,8 +905,8 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
       const plan = resolveRecipeGrid(driver, targetItem, gridDim, args.recipe, beforeTotals);
       if (plan.error) return blocked(plan.error);
 
-      const requiredPerCraft = new Map();
-      for (const name of plan.cells!) {
+      const requiredPerCraft = new Map<string, number>();
+      for (const name of plan.cells ?? []) {
         if (name) requiredPerCraft.set(name, (requiredPerCraft.get(name) ?? 0) + 1);
       }
       for (const [name, qty] of requiredPerCraft) {
@@ -706,7 +916,7 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
       }
 
       let blockedByEnchanted = false;
-      const findSourceSlot = (name: any) => {
+      const findSourceSlot = (name: string): number => {
         for (let i = invStart; i < invEnd; i++) {
           const it = scope.slot(i);
           if (!it || it.name !== name || (it.count ?? 0) < 1) continue;
@@ -721,18 +931,18 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
 
       let totalCrafted = 0;
       let anyPlaced = false;
-      const consumedExpected = new Map();
+      const consumedExpected = new Map<string, number>();
 
       for (let rep = 0; rep < repetitions; rep++) {
         const repBeforeOut = countPlayerItems().get(targetItem) ?? 0;
-        const repBeforeIngs = new Map();
+        const repBeforeIngs = new Map<string, number>();
         for (const name of requiredPerCraft.keys()) {
           repBeforeIngs.set(name, countPlayerItems().get(name) ?? 0);
         }
 
         try {
           for (let idx = 0; idx < gridSize; idx++) {
-            const needName = plan.cells![idx];
+            const needName = plan.cells?.[idx];
             if (!needName) continue;
             const gridSlot = idx + 1;
             const srcSlot = findSourceSlot(needName);
@@ -747,7 +957,7 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
               };
             }
             const srcItem = scope.slot(srcSlot);
-            await driver.moveInventoryStack(scope, srcSlot, gridSlot, 1, srcItem, scope.slot(gridSlot));
+            await driver.moveInventoryStack?.(scope, srcSlot, gridSlot, 1, srcItem, scope.slot(gridSlot));
             anyPlaced = true;
           }
         } catch (err) {
@@ -760,7 +970,7 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
         }
 
         // Wait for server confirmation that output slot 0 holds the expected crafted item
-        const outReady = await driver.inventoryEvidence(
+        const outReady = await driver.inventoryEvidence?.(
           scope,
           () => scope.valid() && scope.initialized() && scope.slot(0)?.name === targetItem && (scope.slot(0)?.count ?? 0) >= 1,
           driver.inventoryWaitMs(op, 800)
@@ -779,32 +989,35 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
         const outBefore = scope.slot(0);
         const expectedYield = Math.max(1, outBefore?.count ?? plan.expectedYield ?? 1);
         const takeAt = s.slotReceipt;
-        let pin: any, dispatched: any, takeFailed = false;
-        let takeMutation: any = null;
-        const dispatchTake = async (pinned?: any) => {
-          pin = pinned;
+        const takeState: { pin?: WindowPinLike; dispatched?: unknown; failed: boolean; mutation: unknown } = {
+          failed: false,
+          mutation: null,
+        };
+        const dispatchTake = async (pinned?: UnknownRecord) => {
+          takeState.pin = pinned as WindowPinLike | undefined;
           op.guard();
           op.markDispatched?.();
           try {
-            dispatched = op.bot.clickWindow(0, 0, 1);
-            if (dispatched === false) return;
+            const ret: unknown = op.bot.clickWindow?.(0, 0, 1);
+            takeState.dispatched = ret;
+            if (ret === false) return;
             op.markFirstInput?.();
             op.mutationRecord?.markInput?.();
-            if (!pin?.blocked || pin?.sent) {
-              takeMutation = op.mutationRecord?.beginMutation?.({ kind: 'craft_take', slot: 0 }) ?? null;
+            if (!takeState.pin?.blocked || takeState.pin?.sent) {
+              takeState.mutation = op.mutationRecord?.beginMutation?.({ kind: 'craft_take', slot: 0 }) ?? null;
             }
-            await op.wait(dispatched);
+            await waitOp(op, ret);
           } catch (err) {
-            if (takeMutation && pin?.blocked && !pin?.sent) {
-              op.mutationRecord?.rejectMutation?.(takeMutation, 'window_stale');
-              takeMutation = null;
+            if (takeState.mutation && takeState.pin?.blocked && !takeState.pin?.sent) {
+              op.mutationRecord?.rejectMutation?.(takeState.mutation, 'window_stale');
+              takeState.mutation = null;
             }
             if (op.signal?.aborted) op.guard();
-            if (!pin?.blocked && !(pin?.sent ?? true)) {
-              if (takeMutation) op.mutationRecord?.rejectMutation?.(takeMutation, 'take_not_sent');
+            if (!takeState.pin?.blocked && !(takeState.pin?.sent ?? true)) {
+              if (takeState.mutation) op.mutationRecord?.rejectMutation?.(takeState.mutation, 'take_not_sent');
               throw err;
             }
-            takeFailed = true;
+            takeState.failed = true;
           }
         };
         if (typeof driver.withPinnedWindowClick === 'function') {
@@ -812,9 +1025,9 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
         } else {
           await dispatchTake();
         }
-        if (pin?.blocked || takeFailed || dispatched === false) {
-          if (pin?.blocked && !pin?.sent && takeMutation) {
-            op.mutationRecord?.rejectMutation?.(takeMutation, 'take_blocked');
+        if (takeState.pin?.blocked || takeState.failed || takeState.dispatched === false) {
+          if (takeState.pin?.blocked && !takeState.pin?.sent && takeState.mutation) {
+            op.mutationRecord?.rejectMutation?.(takeState.mutation, 'take_blocked');
           }
           return unknownCursor('recipe_take_unconfirmed', { action: 'place_recipe', crafted: totalCrafted, dispatch: 'sent' });
         }
@@ -822,7 +1035,7 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
 
         // Bilateral verification: output gained AND ingredients consumed
         let bilateralOk = false;
-        const verified = await driver.inventoryEvidence(scope, () => {
+        const verified = await driver.inventoryEvidence?.(scope, () => {
           if (!scope.valid() || !scope.initialized() || s.slotReceipt <= takeAt) return false;
           const afterMap = countPlayerItems();
           const gained = (afterMap.get(targetItem) ?? 0) - repBeforeOut;
@@ -845,7 +1058,7 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
             crafted: totalCrafted,
           };
         }
-        if (takeMutation) op.mutationRecord?.confirmMutation?.(takeMutation);
+        if (takeState.mutation) op.mutationRecord?.confirmMutation?.(takeState.mutation);
         totalCrafted += expectedYield;
         for (const [ing, reqQty] of requiredPerCraft) {
           consumedExpected.set(ing, (consumedExpected.get(ing) ?? 0) + reqQty);
@@ -857,10 +1070,10 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
             if (!remItem) continue;
             const beforeRem = s.slotReceipt;
             try {
-              const cleared = op.bot.clickWindow(g, 0, 1);
+              const cleared: unknown = op.bot.clickWindow?.(g, 0, 1);
               if (cleared !== false) {
-                await op.wait(cleared);
-                await driver.inventoryEvidence(scope, () => !scope.valid() || (s.slotReceipt > beforeRem && !scope.slot(g)), driver.inventoryWaitMs(op, 400)).catch(() => {});
+                await waitOp(op, cleared);
+                await driver.inventoryEvidence?.(scope, () => !scope.valid() || (s.slotReceipt > beforeRem && !scope.slot(g)), driver.inventoryWaitMs(op, 400)).catch(() => {});
               }
             } catch {
               op.guard();
@@ -882,17 +1095,17 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
 
     if (action === 'click' || action === 'quickMove') {
       const slot = args.slot;
-      if (!Number.isSafeInteger(slot) || slot < 0 || slot >= totalSlots) {
-        throw wholeNotSent(error(E.BAD_ARGUMENT, `Window slot ${slot} out of bounds.`, undefined));
+      if (typeof slot !== 'number' || !Number.isSafeInteger(slot) || slot < 0 || slot >= totalSlots) {
+        throw wholeNotSent(error(E.BAD_ARGUMENT, `Window slot ${String(slot)} out of bounds.`, undefined));
       }
-      const mode = action === 'quickMove' ? 1 : (args.mode ?? 0);
+      const mode = action === 'quickMove' ? 1 : (typeof args.mode === 'number' ? args.mode : 0);
       const button = action === 'quickMove' ? 0 : (args.button === 'right' ? 1 : 0);
-      const eligibleDestSlots = action==='quickMove'
-        ? eligibleQuickMoveDestSlots(win,win===bot.inventory,slot,totalSlots) : new Set<number>();
+      const eligibleDestSlots = action === 'quickMove'
+        ? eligibleQuickMoveDestSlots(win, win === bot.inventory, slot, totalSlots) : new Set<number>();
       const beforeCursor = scope.cursor();
       const beforeSlot = scope.slot(slot);
-      const predSlot = win.slots?.[slot] ?? null;
-      const predCursor = win.selectedItem ?? null;
+      const predSlot = win?.slots?.[slot] ?? null;
+      const predCursor = win?.selectedItem ?? null;
       if (!sameCursorOrNull(beforeSlot, predSlot) || !sameCursorOrNull(beforeCursor, predCursor)) {
         return blocked('inventory_changed');
       }
@@ -903,8 +1116,8 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
           windowId,
           slot,
           registryData: driver.data,
-        } as any);
-        if (!refCheck.ok) return blocked(refCheck.reason);
+        });
+        if (!refCheck.ok) return blocked(refCheck.reason ?? 'item_ref_mismatch');
       }
       if (action === 'quickMove' && !beforeSlot) {
         return blocked('empty_slot');
@@ -922,38 +1135,39 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
         }
       }
 
-      if (action==='quickMove' && win===bot.inventory && slot>=STORAGE_SLOTS_START && slot<=STORAGE_SLOTS_END) {
-        const equipSlot=equippableArmorOrOffhandSlot(beforeSlot);
-        if (equipSlot!=null && !scope.slot(equipSlot)) eligibleDestSlots.add(equipSlot);
+      if (action === 'quickMove' && win === bot.inventory && slot >= STORAGE_SLOTS_START && slot <= STORAGE_SLOTS_END) {
+        const equipSlot = equippableArmorOrOffhandSlot(beforeSlot);
+        if (equipSlot != null && !scope.slot(equipSlot)) eligibleDestSlots.add(equipSlot);
       }
-      const beforeSlots=captureScopedSlots(scope,[slot,...eligibleDestSlots]);
+      const beforeSlots = captureScopedSlots(scope, [slot, ...eligibleDestSlots]);
       const at = s.slotReceipt;
-      let pin: any, dispatched: any, mutation: any, clickFailed = false;
-      const dispatchClick = async (pinned?: any) => {
-        pin = pinned;
+      const clickState: { pin?: WindowPinLike; dispatched?: unknown; mutation?: unknown; failed: boolean } = { failed: false };
+      const dispatchClick = async (pinned?: UnknownRecord) => {
+        clickState.pin = pinned as WindowPinLike | undefined;
         op.guard();
         const wasDispatched = Boolean(op._dispatched);
         op.markDispatched?.();
         let accepted = false;
         try {
-          dispatched = op.bot.clickWindow(slot, button, mode);
-          if (dispatched === false) {
+          const ret: unknown = op.bot.clickWindow?.(slot, button, mode);
+          clickState.dispatched = ret;
+          if (ret === false) {
             if (!wasDispatched) op._dispatched = false;
             return;
           }
           accepted = true;
           op.markFirstInput?.();
           op.mutationRecord?.markInput?.();
-          mutation=op.mutationRecord?.beginMutation?.({kind:'window_click',slot});
-          await op.wait(dispatched);
+          clickState.mutation = op.mutationRecord?.beginMutation?.({ kind: 'window_click', slot });
+          await waitOp(op, ret);
         } catch (err) {
           // Cancellation keeps its typed error; the operation annotates the sent effect.
           if (op.signal?.aborted) op.guard();
-          if (!pin?.blocked && !(pin?.sent ?? accepted)) {
+          if (!clickState.pin?.blocked && !(clickState.pin?.sent ?? accepted)) {
             op.guard();
             throw err;
           }
-          clickFailed = true;
+          clickState.failed = true;
         }
       };
       if (typeof driver.withPinnedWindowClick === 'function') {
@@ -961,50 +1175,55 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
       } else {
         await dispatchClick();
       }
-      if (pin?.blocked) {
-        if (mutation && !pin.sent) op.mutationRecord?.rejectMutation?.(mutation,'window_stale');
-        return pin.sent ? unknownCursor('window_stale',{dispatch:'sent'}) : blocked('window_stale');
+      if (clickState.pin?.blocked) {
+        if (clickState.mutation && !clickState.pin.sent) op.mutationRecord?.rejectMutation?.(clickState.mutation, 'window_stale');
+        return clickState.pin.sent ? unknownCursor('window_stale', { dispatch: 'sent' }) : blocked('window_stale');
       }
-      if (clickFailed) return unknownCursor('cursor_unknown',{dispatch:'sent'});
-      if (dispatched === false) return blocked('window_click_declined');
+      if (clickState.failed) return unknownCursor('cursor_unknown', { dispatch: 'sent' });
+      if (clickState.dispatched === false) return blocked('window_click_declined');
       scope.sent = true;
       op.guard();
 
       const isCraftingResultSlot = resSlot >= 0 && slot === resSlot;
-      const receipt=()=>{
-        const afterSlot=scope.slot(slot), cursor=scope.cursor();
-        if (!sameCursorOrNull(cursor,win.selectedItem??null)) return null;
-        if (action==='click') {
+      const receipt = (): SlotDiffEntry[] | null => {
+        const afterSlot = scope.slot(slot), cursor = scope.cursor();
+        if (!sameCursorOrNull(cursor, win?.selectedItem ?? null)) return null;
+        if (action === 'click') {
           if (isCraftingResultSlot) {
-            if (!tookCraftingOutput(beforeSlot,beforeCursor,afterSlot,cursor)) return null;
-          } else if ((sameCursorOrNull(beforeSlot,afterSlot) && sameCursorOrNull(cursor,beforeCursor)) ||
-                     !stacksBalance(beforeSlot,beforeCursor,afterSlot,cursor)) return null;
-          return diffSlotSnapshots(beforeSlots,captureScopedSlots(scope,[slot]));
+            if (!tookCraftingOutput(beforeSlot, beforeCursor, afterSlot, cursor)) return null;
+          } else if ((sameCursorOrNull(beforeSlot, afterSlot) && sameCursorOrNull(cursor, beforeCursor)) ||
+                     !stacksBalance(beforeSlot, beforeCursor, afterSlot, cursor)) return null;
+          return diffSlotSnapshots(beforeSlots, captureScopedSlots(scope, [slot]));
         }
-        if (!sameCursorOrNull(cursor,beforeCursor) || afterSlot && !sameItemType(afterSlot,beforeSlot)) return null;
-        const moved=beforeSlot.count-(afterSlot?.count??0);
-        if (moved<=0) return null;
-        const gains=[];
-        let gained=0;
+        if (!beforeSlot) return null;
+        if (!sameCursorOrNull(cursor, beforeCursor) || (afterSlot && !sameItemType(afterSlot, beforeSlot))) return null;
+        const moved = (beforeSlot.count ?? 0) - (afterSlot?.count ?? 0);
+        if (moved <= 0) return null;
+        const gains: number[] = [];
+        let gained = 0;
         for (const i of eligibleDestSlots) {
-          const before=beforeSlots.get(i), after=scope.slot(i);
-          if (sameItemType(after,beforeSlot) && (!before || sameItemType(before,beforeSlot)) &&
-              after.count>(before?.count??0)) {
+          const before = beforeSlots.get(i), after = scope.slot(i);
+          if (after && sameItemType(after, beforeSlot) && (!before || sameItemType(before, beforeSlot)) &&
+              (after.count ?? 0) > (before?.count ?? 0)) {
             gains.push(i);
-            gained+=after.count-(before?.count??0);
+            gained += (after.count ?? 0) - (before?.count ?? 0);
           }
         }
-        if (isCraftingResultSlot ? gained<moved : gained!==moved) return null;
-        const matched=[slot,...gains];
-        return diffSlotSnapshots(new Map(matched.filter(i=>beforeSlots.has(i)).map(i=>[i,beforeSlots.get(i)])),
-          captureScopedSlots(scope,matched));
+        if (isCraftingResultSlot ? gained < moved : gained !== moved) return null;
+        const matched = [slot, ...gains];
+        const beforeMatched = new Map<number, SlotItemLike>();
+        for (const i of matched) {
+          const b = beforeSlots.get(i);
+          if (b) beforeMatched.set(i, b);
+        }
+        return diffSlotSnapshots(beforeMatched, captureScopedSlots(scope, matched));
       };
-      let changedSlots;
-      const gotReceipt=await driver.inventoryEvidence(scope,()=>
-        scope.valid() && scope.initialized() && s.slotReceipt>at && (changedSlots=receipt())!==null);
-      if (!gotReceipt || !scope.valid()) return unknownCursor('cursor_unknown',{dispatch:'sent'});
-      if (mutation) op.mutationRecord?.confirmMutation?.(mutation);
-      const afterCursor=scope.cursor();
+      let changedSlots: SlotDiffEntry[] | null = null;
+      const gotReceipt = await driver.inventoryEvidence?.(scope, () =>
+        scope.valid() && scope.initialized() && s.slotReceipt > at && (changedSlots = receipt()) !== null);
+      if (!gotReceipt || !scope.valid()) return unknownCursor('cursor_unknown', { dispatch: 'sent' });
+      if (clickState.mutation) op.mutationRecord?.confirmMutation?.(clickState.mutation);
+      const afterCursor = scope.cursor();
       const containerEvidence = buildContainerReceiptEvidence(driver, win, bot, windowId, changedSlots);
       return {
         status: 'ok',
@@ -1019,10 +1238,20 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
 
     // action === 'move'
     const { from, to } = args;
-    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from === to || from < 0 || to < 0 || from >= totalSlots || to >= totalSlots) {
+    if (
+      typeof from !== 'number' ||
+      typeof to !== 'number' ||
+      !Number.isSafeInteger(from) ||
+      !Number.isSafeInteger(to) ||
+      from === to ||
+      from < 0 ||
+      to < 0 ||
+      from >= totalSlots ||
+      to >= totalSlots
+    ) {
       throw wholeNotSent(error(E.BAD_ARGUMENT, 'Window move requires distinct valid from and to slot indices.', undefined));
     }
-    if (!(await driver.inventoryReady(scope))) {
+    if (driver.inventoryReady && !(await driver.inventoryReady(scope))) {
       return unknownCursor('cursor_unknown');
     }
     const source = scope.slot(from);
@@ -1042,25 +1271,26 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
         windowId,
         slot: from,
         registryData: driver.data,
-      } as any);
-      if (!refCheck.ok) return blocked(refCheck.reason);
+      });
+      if (!refCheck.ok) return blocked(refCheck.reason ?? 'item_ref_mismatch');
     }
-    const moveCount = args.count ?? source.count;
-    if (!Number.isSafeInteger(moveCount) || moveCount < 1 || moveCount > source.count) {
-      throw wholeNotSent(error(E.BAD_ARGUMENT, `Invalid move count ${moveCount}.`, undefined));
+    const sourceCount = source.count ?? 0;
+    const moveCount = args.count !== undefined ? args.count : sourceCount;
+    if (typeof moveCount !== 'number' || !Number.isSafeInteger(moveCount) || moveCount < 1 || moveCount > sourceCount) {
+      throw wholeNotSent(error(E.BAD_ARGUMENT, `Invalid move count ${String(moveCount)}.`, undefined));
     }
-    const maxStack = resolveMaxStackSize(target ?? source, driver.data);
-    if ((target && (itemVariantKey(target) !== itemVariantKey(source) || target.count + moveCount > maxStack)) || moveCount > maxStack) {
+    const maxStack = runResolveMaxStackSize(target ?? source, driver.data);
+    if ((target && (itemVariantKey(target) !== itemVariantKey(source) || (target.count ?? 0) + moveCount > maxStack)) || moveCount > maxStack) {
       return blocked('target_slot_full');
     }
 
-    const transferred=[from,to];
-    const beforeSlots=captureScopedSlots(scope,transferred);
-    const changes=()=>diffSlotSnapshots(beforeSlots,captureScopedSlots(scope,transferred));
+    const transferred = [from, to];
+    const beforeSlots = captureScopedSlots(scope, transferred);
+    const changes = () => diffSlotSnapshots(beforeSlots, captureScopedSlots(scope, transferred));
 
     try {
-      await driver.moveInventoryStack(scope, from, to, moveCount, source, target);
-      if (!scope.valid()) return unknownCursor('window_stale',{dispatch:'sent'});
+      await driver.moveInventoryStack?.(scope, from, to, moveCount, source, target);
+      if (!scope.valid()) return unknownCursor('window_stale', { dispatch: 'sent' });
       const changedSlots = changes();
       const containerEvidence = buildContainerReceiptEvidence(driver, win, bot, windowId, changedSlots);
       return {
@@ -1074,7 +1304,7 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
         cursor: null,
         ...(containerEvidence ?? {}),
       };
-    } catch (err: any) {
+    } catch (err: unknown) {
       checkSignal(op.signal);
       if (driver.epoch !== epoch || driver.session !== s || s.ended) {
         throw error(E.EPOCH_STALE, 'Body generation changed.', undefined);
@@ -1082,35 +1312,37 @@ export async function executeWindow(driver: any, args: Record<string, any> = {},
       if (err instanceof ContractError && (err.code === E.INTERRUPTED || err.code === E.EPOCH_STALE)) {
         throw err;
       }
-      if (err?.details?.reason === 'result_slot_atomic_take_only') {
+      const errRec = asRecord(err);
+      const details = asRecord(errRec?.details);
+      if (details?.reason === 'result_slot_atomic_take_only') {
         return blocked('result_slot_atomic_take_only');
       }
-      if (err?.details?.cursorRecovered) {
-        if (!scope.valid() || (scope.cursor() ?? null) !== null || (win.selectedItem ?? null) !== null) {
+      if (details?.cursorRecovered) {
+        if (!scope.valid() || (scope.cursor() ?? null) !== null || (win?.selectedItem ?? null) !== null) {
           return unknownCursor('cursor_unknown');
         }
-        const changedSlots=changes();
+        const changedSlots = changes();
         const cleanRollback = changedSlots.length === 0;
         return {
           status: cleanRollback ? 'blocked' : 'partial',
           dispatch: 'sent',
           effects: cleanRollback ? FX.CONFIRMED : FX.PARTIAL,
           ...(cleanRollback ? { confirmed: false } : {}),
-          reason: err.details.reason ?? 'window_move_failed',
+          reason: typeof details.reason === 'string' ? details.reason : 'window_move_failed',
           cursor: null,
           changedSlots,
         };
       }
-      if (err?.details?.cursorKnownEmpty) {
+      if (details?.cursorKnownEmpty) {
         return {
           status: 'unconfirmed',
           effects: FX.UNKNOWN,
-          reason: err.details.reason ?? 'window_move_unconfirmed',
+          reason: typeof details.reason === 'string' ? details.reason : 'window_move_unconfirmed',
           cursor: null,
           cursorUnknown: false,
         };
       }
       return scope.sent ? unknownCursor('cursor_unknown') : blocked('window_move_not_sent');
     }
-  },'mc.window');
+  }, 'mc.window');
 }

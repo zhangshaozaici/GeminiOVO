@@ -11,10 +11,11 @@ import {
   isWaterBlockName,
   isWaterloggedState,
 } from '../../contracts/index.js';
+import type { GeometryPoseInput, TerrainCellDesc, TerrainViewLike, Vec3Like } from './types.js';
 
 export { MiningCache, checkAdjacentDigSafety };
 
-const SIX_NEIGHBORS = Object.freeze([
+const SIX_NEIGHBORS: readonly (readonly [number, number, number])[] = Object.freeze([
   [0, 1, 0],
   [0, -1, 0],
   [1, 0, 0],
@@ -22,7 +23,7 @@ const SIX_NEIGHBORS = Object.freeze([
   [0, 0, 1],
   [0, 0, -1],
 ]);
-const HORIZ_FOUR = Object.freeze([
+const HORIZ_FOUR: readonly (readonly [number, number])[] = Object.freeze([
   [1, 0],
   [-1, 0],
   [0, 1],
@@ -43,12 +44,12 @@ const UNBREAKABLE_OR_UTILITY_NAMES = new Set([
 ]);
 const UNBREAKABLE_OR_UTILITY_PATTERN = /^(infested_.*|.*_(bed|door|trapdoor|rail|piston|command_block|portal|portal_frame|shulker_box|anvil|planks|fence|fence_gate|bricks|glass|wool|carpet))$/;
 
-export const breakable = (b: any) => {
+export const breakable = (b: TerrainCellDesc | null | undefined): boolean => {
   if (!b || !b.loaded || b.fenced || b.isAir || b.isHazard || b.isWater || b.isLava ||
       b.isIce || b.isPointedDripstone || b.isClimbable) return false;
   if (b.isSoftCover || b.isFoliageObstacle) return true;
   if (!b.diggable || typeof b.hardness !== 'number' || b.hardness < 0 || b.hardness > 10) return false;
-  if (isInteractiveBlock(b.name) || UNBREAKABLE_OR_UTILITY_NAMES.has(b.name) ||
+  if (!b.name || isInteractiveBlock(b.name) || UNBREAKABLE_OR_UTILITY_NAMES.has(b.name) ||
       UNBREAKABLE_OR_UTILITY_PATTERN.test(b.name)) return false;
   return true;
 };
@@ -80,6 +81,44 @@ export const QUOTE_DIG_REASON_MAP: Record<string, string> = Object.freeze({
   occluded: 'no_pose',
 });
 
+export interface DigAdmissionPose extends GeometryPoseInput {
+  feet: Vec3Like;
+  onGround?: boolean;
+  airSupply?: number | null;
+  oxygenLevel?: number | null;
+}
+
+export interface DigToolContextLike {
+  airSupply?: number | null;
+  oxygenLevel?: number | null;
+  [key: string]: unknown;
+}
+
+export interface AdmitDigWithQuoteArgs {
+  terrain: TerrainViewLike;
+  pose: DigAdmissionPose;
+  targetPos: Vec3Like;
+  rawBlock?: { name?: string; hardness?: number | null; harvestTools?: Record<string, boolean> | readonly number[] } | null;
+  toolContext?: DigToolContextLike | null;
+  mockedCostMs?: number | null;
+  worldProfile?: string;
+  dimension?: string;
+  allowWater?: boolean;
+  requireAirPocket?: boolean;
+  corridorCells?: readonly Vec3Like[];
+  approachMs?: number;
+  receiptTailMs?: number;
+  airSupply?: number | null;
+  oxygenLevel?: number | null;
+}
+
+export interface AdmitDigResult {
+  ok: boolean;
+  reason?: string;
+  quote?: ReturnType<typeof quoteDig>;
+  waterInrush?: boolean;
+}
+
 /**
  * Shared dig admission backed by Stream W's `quoteDig`, aligning planner
  * and executor checks for hazards, underwater breath margin, and reach.
@@ -100,7 +139,7 @@ export function admitDigWithQuote({
   receiptTailMs = 180,
   airSupply = null,
   oxygenLevel = null,
-}: Record<string, any> = {}) {
+}: AdmitDigWithQuoteArgs): AdmitDigResult {
   const b = terrain.at(targetPos);
   if (!b.loaded) return { ok: false, reason: 'unloaded' };
   if (b.fenced || terrain.isWriteFenced?.(targetPos)) return { ok: false, reason: 'write_fence' };
@@ -118,16 +157,18 @@ export function admitDigWithQuote({
     oxygenLevel,
     autoApproach: false,
     diagnose: false,
-    ...(mockedCostMs != null && {
-      block: {
-        name: rawBlock?.name ?? b.name,
-        hardness: rawBlock?.hardness ?? b.hardness ?? 1,
-        diggable: true,
-        harvestTools: !b.isSoftCover && !b.isFoliageObstacle ? (rawBlock?.harvestTools ?? b.harvestTools) : undefined,
-        canHarvest: () => true,
-        digTime: () => mockedCostMs,
-      },
-    }),
+    ...(mockedCostMs != null
+      ? {
+          block: {
+            name: rawBlock?.name ?? b.name,
+            hardness: rawBlock?.hardness ?? b.hardness ?? 1,
+            diggable: true,
+            harvestTools: !b.isSoftCover && !b.isFoliageObstacle ? (rawBlock?.harvestTools ?? b.harvestTools) : undefined,
+            canHarvest: () => true,
+            digTime: () => mockedCostMs,
+          },
+        }
+      : {}),
   };
   if (
     !isPoseSubmerged(terrain, pose) &&
@@ -136,24 +177,25 @@ export function admitDigWithQuote({
   ) {
     return { ok: false, reason: 'unsafe_edit' };
   }
-  const q = quoteDig(terrain, pose, targetPos, toolContext, intent);
+  const q = quoteDig(terrain, pose, targetPos, toolContext ?? undefined, intent);
   if (!q.ok) {
-    return { ok: false, reason: QUOTE_DIG_REASON_MAP[q.reason] ?? 'unsafe_edit', quote: q };
+    return { ok: false, reason: (q.reason ? QUOTE_DIG_REASON_MAP[q.reason] : undefined) ?? 'unsafe_edit', quote: q };
   }
   const airTracked = Number.isFinite(
-    airSupply ?? pose?.airSupply ?? toolContext?.airSupply ?? oxygenLevel ?? pose?.oxygenLevel ?? toolContext?.oxygenLevel
+    airSupply ?? pose?.airSupply ?? toolContext?.airSupply ?? oxygenLevel ?? pose?.oxygenLevel ?? toolContext?.oxygenLevel,
   );
-  if (isPoseSubmerged(terrain, q.stance ?? pose) && airTracked && q.airMarginMs <= 0) {
+  if (isPoseSubmerged(terrain, q.stance ?? pose) && airTracked && (q.airMarginMs ?? 0) <= 0) {
     return { ok: false, reason: 'unsafe_edit', quote: q };
   }
   if (q.needsSettle && Math.abs((q.stance?.y ?? pose.feet.y) - pose.feet.y) > 0.05 && isPoseSubmerged(terrain, pose)) {
     const timeToNearestAirMs = estimateTimeToNearestAirMs(terrain, pose.feet, { eyeHeight: pose.eyeHeight ?? 1.62 });
+    const baseExpected = q.expectedMs ?? 0;
     const expectedMs =
       mockedCostMs != null
         ? mockedCostMs
         : q.stance?.grounded && pose.onGround === false
-          ? q.expectedMs * 5
-          : q.expectedMs;
+          ? baseExpected * 5
+          : baseExpected;
     const floatMargin = computeAirMarginMs({
       airSupply: airSupply ?? pose.airSupply ?? toolContext?.airSupply ?? null,
       oxygenLevel: oxygenLevel ?? pose.oxygenLevel ?? toolContext?.oxygenLevel ?? null,
@@ -173,12 +215,35 @@ export function admitDigWithQuote({
  * Fast O(1) A* expansion pre-filter: checks 5-neighbor fluid/lava/falling-block safety
  * before ever invoking full 36-ray `quoteDig`.
  */
-export function admitDigFast(terrain: any, pose: any, targetPos: any, { allowWater = false, allowFalling = false }: Record<string, any> = {}) {
+export function admitDigFast(
+  terrain: Pick<TerrainViewLike, 'at'> | null | undefined,
+  _pose: DigAdmissionPose | null | undefined,
+  targetPos: Vec3Like | null | undefined,
+  { allowWater = false, allowFalling = false }: { allowWater?: boolean; allowFalling?: boolean } = {},
+): { ok: boolean; reason?: string } {
   const fast = checkAdjacentDigSafety(terrain, targetPos, { allowWater, allowFalling });
   if (!fast.ok) {
-    return { ok: false, reason: QUOTE_DIG_REASON_MAP[fast.reason as string] ?? 'unsafe_edit' };
+    return { ok: false, reason: (fast.reason ? QUOTE_DIG_REASON_MAP[fast.reason] : undefined) ?? 'unsafe_edit' };
   }
   return { ok: true };
+}
+
+export interface AdmitDigExpansionArgs {
+  terrain: TerrainViewLike | null | undefined;
+  pose: DigAdmissionPose | null | undefined;
+  targetPos: Vec3Like | null | undefined;
+  block?: TerrainCellDesc | null;
+  allowWater?: boolean;
+  requireAirPocket?: boolean;
+  corridorCells?: readonly Vec3Like[];
+  approachMs?: number;
+  costMs?: number;
+  receiptTailMs?: number;
+  airSupply?: number | null;
+  oxygenLevel?: number | null;
+  fastDigHit?: boolean | ((pos: Vec3Like) => boolean | null) | null;
+  geom?: WorldGeometry | null;
+  allowSelfDrop?: boolean;
 }
 
 /**
@@ -207,7 +272,7 @@ export function admitDigExpansion({
   fastDigHit = null,
   geom = null,
   allowSelfDrop = false,
-}: Record<string, any> = {}) {
+}: AdmitDigExpansionArgs): { ok: boolean; reason?: string; waterInrush?: boolean } {
   if (!terrain || !pose?.feet || !targetPos) return { ok: false, reason: 'unloaded' };
   const tx = Math.floor(targetPos.x);
   const ty = Math.floor(targetPos.y);
@@ -268,7 +333,7 @@ export function admitDigExpansion({
   }
 
   let corridorSet: Set<string> | null = null;
-  const getCorridor = () => {
+  const getCorridor = (): Set<string> => {
     if (!corridorSet) {
       corridorSet = new Set();
       for (const p of corridorCells) {

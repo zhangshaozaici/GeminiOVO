@@ -8,19 +8,37 @@ import { readDimensionTypes } from '../reflex/mineflayer-fall-water.js';
 import { resetCombatEpisodeEvidence } from '../combat/evidence.js';
 import { ProjectileShotTracker, RANGED_DAMAGE_TYPES } from '../combat/projectile-763.js';
 import { getRegistryTables, sectionCoord } from '../world-query/index.js';
-import { handSlot, mapPlayerSetSlot, patchSmithingWindow1201, safeDroppedItem } from '../inventory/player-slots.js';
+import { handSlot, mapPlayerSetSlot, patchSmithingWindow1201, safeDroppedItem, type SlotPacketLike } from '../inventory/player-slots.js';
 import { itemVariantKey } from '../inventory/capacity.js';
+import type { ContainerMemoryRecord } from '../inventory/container-memory.js';
 import type {
+  DriverForegroundAnchor,
   DriverSession,
   DriverSessionAmbience,
   DriverSessionCombat,
   DriverSessionLifecycle,
   DriverSessionReflex,
   DriverSessionWindow,
+  DriverTacticalContextLike,
   MineflayerDriverHost,
 } from '../driver-types.js';
 import type { WindowTransport } from '../inventory/window-transport.js';
 import type { DriverReflexObserver } from '../reflex/driver-reflex-observer.js';
+import {
+  asRecord,
+  errorCode,
+  errorMessage,
+  isVec3Like,
+  type BlockLike,
+  type ConnectedMineflayerBotLike,
+  type DamageWindowTrackerLike,
+  type EntityLike,
+  type EventSourceLike,
+  type MineflayerBotLike,
+  type UnknownRecord,
+  type Vec3Like,
+  type WindowLike,
+} from './types.js';
 import { installDismountFix } from '../navigation/dismount-physics.js';
 import { blockProperties, distance, key } from '../navigation/terrain.js';
 import {
@@ -205,6 +223,79 @@ const GENERIC_WINDOW_MATCHERS: Record<string, (blockName: string) => boolean> = 
   shulker_box: (n) => n === 'shulker_box' || n.endsWith('_shulker_box'),
 };
 
+interface FallWaterHostLike extends UnknownRecord {
+  sending?: boolean;
+  tpsAt?: number | null;
+  write?: (
+    rawWrite: (type: string, data?: UnknownRecord, ...rest: unknown[]) => unknown,
+    type: string,
+    data: UnknownRecord | undefined,
+    rest: unknown[],
+  ) => unknown;
+  interrupt?: (reason: string) => void;
+  reset?: (reason: string) => void;
+  ping?: (p: unknown, now: number) => void;
+  tick?: (now: number) => void;
+  controller?: {
+    serverBlock?: (ev: UnknownRecord) => void;
+    serverSlot?: (ev: UnknownRecord) => void;
+  };
+}
+
+interface CombatTrackerLike extends UnknownRecord {
+  onDamageEvent?: (ev: UnknownRecord) => void;
+  onEntityStatus?: (ev: UnknownRecord) => void;
+  onEntityRemoved?: (ev: UnknownRecord) => void;
+  onEntitySpawned?: (ev: UnknownRecord) => void;
+}
+
+interface ShotTrackerLike extends UnknownRecord {
+  setEpoch?: (epoch: number) => void;
+  matchDamageEvent?: (ev: UnknownRecord) => void;
+  onProjectileSpawned?: (ev: UnknownRecord) => void;
+}
+
+interface DropRecord {
+  id: number;
+  uuid: string | null;
+  item: string;
+  count: number;
+  variantKey: string | null;
+  countKnown?: boolean;
+  pos: { x: number; y: number; z: number };
+  spawnSeq?: number;
+  [key: string]: unknown;
+}
+
+interface ParsedMultiBlockRecord {
+  lx: number;
+  ly: number;
+  lz: number;
+  pos: { x: number; y: number; z: number };
+  stateId: number;
+}
+
+interface CapturedCellBeforePatch {
+  existing: ContainerMemoryRecord | null;
+  prevStateId: number | null;
+  prevName: string | null;
+  prevProps: UnknownRecord | null;
+  dim: string;
+}
+
+function asFallWater(raw: unknown): FallWaterHostLike | null {
+  return asRecord(raw) as FallWaterHostLike | null;
+}
+
+function asDriverSession(raw: unknown): DriverSession {
+  return raw as DriverSession;
+}
+
+function createTacticalContext(): DriverTacticalContextLike {
+  const inst: unknown = new TacticalContext();
+  return inst as DriverTacticalContextLike;
+}
+
 export function shouldInvalidateContainerMemory({
   prevName,
   prevProps,
@@ -214,11 +305,11 @@ export function shouldInvalidateContainerMemory({
   partnerPos,
 }: {
   prevName?: string | null;
-  prevProps?: Record<string, any> | null;
+  prevProps?: UnknownRecord | null;
   nextName?: string | null;
-  nextProps?: Record<string, any> | null;
+  nextProps?: UnknownRecord | null;
   knownType?: string | null;
-  partnerPos?: any;
+  partnerPos?: Vec3Like | null;
 }): boolean {
   if (!nextName) return true;
   if (prevName && prevName !== nextName) {
@@ -269,142 +360,144 @@ export class BotEventBridge {
     this.reflexObserver = reflexObserver;
   }
 
-  private ensureSessionBuckets(s: Record<string, any>): DriverSession {
+  private ensureSessionBuckets(raw: DriverSession | UnknownRecord): DriverSession {
+    const s = raw as UnknownRecord;
     if (s.lifecycle && s.window && s.reflex && s.combatState && s.ambience) {
-      return s as DriverSession;
+      return raw as DriverSession;
     }
     const lifecycle: DriverSessionLifecycle = {
-      controller: s.controller ?? new AbortController(),
-      bot: s.bot ?? null,
-      removers: s.removers ?? [],
-      warnings: s.warnings ?? new Map(),
-      gate: s.gate,
-      ended: s.ended,
+      controller: (s.controller as AbortController | undefined) ?? new AbortController(),
+      bot: (s.bot ?? null) as ConnectedMineflayerBotLike,
+      removers: (s.removers as Array<() => void> | undefined) ?? [],
+      warnings: (s.warnings as Map<string, number> | undefined) ?? new Map(),
+      gate: s.gate as DriverSessionLifecycle['gate'],
+      ended: s.ended as boolean | undefined,
       authPending: Boolean(s.authPending),
-      authTimer: s.authTimer ?? null,
-      levelId: s.levelId ?? null,
+      authTimer: (s.authTimer as ReturnType<typeof setTimeout> | null | undefined) ?? null,
+      levelId: (s.levelId as string | number | null | undefined) ?? null,
       respawnLevelChanged: Boolean(s.respawnLevelChanged),
       waitingPhysicsAfterRespawn: Boolean(s.waitingPhysicsAfterRespawn),
-      quickBarSynced: s.quickBarSynced ?? true,
-      sequenceCounter: s.sequenceCounter ?? null,
-      chunkEventSeq: s.chunkEventSeq ?? 0,
-      loadedChunkRadiusCache: s.loadedChunkRadiusCache ?? null,
-      ultrawarm: s.ultrawarm ?? null,
-      dimensionMeta: s.dimensionMeta ?? null,
-      dimensionType: s.dimensionType,
-      dimensionTypes: s.dimensionTypes ?? new Map(),
-      dimension: s.dimension,
-      lastAlivePose: s.lastAlivePose,
-      lastDeathHint: s.lastDeathHint,
-      pendingDeathAt: s.pendingDeathAt,
+      quickBarSynced: (s.quickBarSynced as boolean | undefined) ?? true,
+      sequenceCounter: (s.sequenceCounter as { next: () => number } | null | undefined) ?? null,
+      chunkEventSeq: (s.chunkEventSeq as number | undefined) ?? 0,
+      loadedChunkRadiusCache: (s.loadedChunkRadiusCache as DriverSessionLifecycle['loadedChunkRadiusCache'] | undefined) ?? null,
+      ultrawarm: (s.ultrawarm as DriverSessionLifecycle['ultrawarm'] | undefined) ?? null,
+      dimensionMeta: (s.dimensionMeta as UnknownRecord | null | undefined) ?? null,
+      dimensionType: s.dimensionType as DriverSessionLifecycle['dimensionType'],
+      dimensionTypes: (s.dimensionTypes as Map<string | number, UnknownRecord> | undefined) ?? new Map(),
+      dimension: s.dimension as string | null | undefined,
+      lastAlivePose: s.lastAlivePose as Vec3Like | null | undefined,
+      lastDeathHint: s.lastDeathHint as UnknownRecord | null | undefined,
+      pendingDeathAt: s.pendingDeathAt as number | null | undefined,
     };
 
-    let openedContainerState: any = s.lastOpenedContainer ?? null;
+    let openedContainerState: DriverSessionWindow['lastOpenedContainer'] =
+      (s.lastOpenedContainer as DriverSessionWindow['lastOpenedContainer'] | undefined) ?? null;
     const windowState: DriverSessionWindow = {
-      slotReceipt: s.slotReceipt ?? 0,
-      windowPropertyReceipt: s.windowPropertyReceipt,
-      writeGeneration: s.writeGeneration ?? 0,
-      activeWrite: s.activeWrite ?? null,
-      activeWindowClick: s.activeWindowClick ?? null,
-      activeSyncWindow: s.activeSyncWindow ?? null,
+      slotReceipt: (s.slotReceipt as number | undefined) ?? 0,
+      windowPropertyReceipt: s.windowPropertyReceipt as number | undefined,
+      writeGeneration: (s.writeGeneration as number | undefined) ?? 0,
+      activeWrite: (s.activeWrite as DriverSessionWindow['activeWrite'] | undefined) ?? null,
+      activeWindowClick: (s.activeWindowClick as UnknownRecord | null | undefined) ?? null,
+      activeSyncWindow: (s.activeSyncWindow as DriverSessionWindow['activeSyncWindow'] | undefined) ?? null,
       allowSpawnSync: Boolean(s.allowSpawnSync),
-      closingWindowId: s.closingWindowId ?? null,
-      closingWindowTracker: s.closingWindowTracker ?? null,
+      closingWindowId: (s.closingWindowId as number | null | undefined) ?? null,
+      closingWindowTracker: (s.closingWindowTracker as UnknownRecord | null | undefined) ?? null,
       expectingWindowOpen: Boolean(s.expectingWindowOpen),
-      abandonedWindowOpen: s.abandonedWindowOpen ?? null,
-      closingOrphanWindow: s.closingOrphanWindow ?? null,
-      gatedWrite: s.gatedWrite ?? null,
-      playerCursor: s.playerCursor ?? null,
+      abandonedWindowOpen: (s.abandonedWindowOpen as DriverSessionWindow['abandonedWindowOpen'] | undefined) ?? null,
+      closingOrphanWindow: (s.closingOrphanWindow as DriverSessionWindow['closingOrphanWindow'] | undefined) ?? null,
+      gatedWrite: (s.gatedWrite as UnknownRecord | null | undefined) ?? null,
+      playerCursor: (s.playerCursor as DriverSessionWindow['playerCursor'] | undefined) ?? null,
       lastOpenedContainer: null,
     };
     Object.defineProperty(windowState, 'lastOpenedContainer', {
       enumerable: true,
       configurable: true,
       get: () => openedContainerState,
-      set: (value) => {
+      set: (value: DriverSessionWindow['lastOpenedContainer']) => {
         openedContainerState = value ?? null;
-        if (openedContainerState && this.driver.session === (s as DriverSession)) {
-          this.windowTransport.recordOpenedContainerSnapshot(s, openedContainerState);
+        if (openedContainerState && this.driver.session === asDriverSession(s)) {
+          this.windowTransport.recordOpenedContainerSnapshot(asDriverSession(s), openedContainerState);
         }
       },
     });
 
     const reflex: DriverSessionReflex = {
-      navigationMemory: s.navigationMemory ?? null,
-      activeDigKeys: s.activeDigKeys ?? new Map(),
-      projectedPlaces: s.projectedPlaces ?? this.driver._createGeometrySetFacade(),
-      collectedBySelf: s.collectedBySelf ?? new Map(),
-      collectedByOther: s.collectedByOther ?? new Map(),
-      collectEventSeq: s.collectEventSeq ?? 0,
-      entitySpawnKeys: s.entitySpawnKeys ?? new Map(),
-      entitySpawnSeq: s.entitySpawnSeq ?? 0,
-      trackedDrops: s.trackedDrops ?? new Map(),
-      excludedDropIds: s.excludedDropIds ?? new Set(),
-      attributedDrops: s.attributedDrops ?? new Map(),
-      cachedLosById: s.cachedLosById ?? new Map(),
-      lastSamples: s.lastSamples ?? new Map(),
-      _seenHostiles: s._seenHostiles ?? new Set(),
-      _seenCloseHostiles: s._seenCloseHostiles ?? new Set(),
-      _seenFusingCreepers: s._seenFusingCreepers ?? new Set(),
-      reflexProposals: s.reflexProposals ?? [],
-      foregroundAnchors: s.foregroundAnchors ?? [],
-      lastThreatSample: s.lastThreatSample ?? null,
-      tactical: s.tactical ?? new TacticalContext(),
-      tacticalInputs: s.tacticalInputs ?? null,
-      gaze: s.gaze ?? null,
-      gazeCandidate: s.gazeCandidate ?? null,
-      lastGazeAt: s.lastGazeAt ?? null,
-      idleAloneSince: s.idleAloneSince ?? null,
-      _lastProposedGazeId: s._lastProposedGazeId ?? null,
-      curiositySeq: s.curiositySeq,
-      idleGaze: s.idleGaze,
-      lastReflexEvalAt: s.lastReflexEvalAt ?? null,
-      lastReflexHealth: s.lastReflexHealth ?? null,
-      lastReflexFood: s.lastReflexFood ?? null,
-      lastReflexOxygen: s.lastReflexOxygen ?? null,
-      lastReflexSpawnSeq: s.lastReflexSpawnSeq ?? null,
-      lastReflexSectionRev: s.lastReflexSectionRev ?? null,
-      lastLosScanAt: s.lastLosScanAt ?? -Infinity,
-      lastPlayerLosScanAt: s.lastPlayerLosScanAt ?? -Infinity,
-      lastNearWorldMutationAt: s.lastNearWorldMutationAt ?? -Infinity,
-      lastVitalTrappedAt: s.lastVitalTrappedAt ?? -Infinity,
-      fallWater: s.fallWater ?? null,
-      fallWaterLevel: s.fallWaterLevel,
-      airSupply: s.airSupply,
-      ownOxygenLevel: s.ownOxygenLevel,
-      suppressForeignBreath: s.suppressForeignBreath,
+      navigationMemory: (s.navigationMemory as DriverSessionReflex['navigationMemory'] | undefined) ?? null,
+      activeDigKeys: (s.activeDigKeys as Map<string, number> | undefined) ?? new Map(),
+      projectedPlaces: (s.projectedPlaces as DriverSessionReflex['projectedPlaces'] | undefined) ?? this.driver._createGeometrySetFacade(),
+      collectedBySelf: (s.collectedBySelf as DriverSessionReflex['collectedBySelf'] | undefined) ?? new Map(),
+      collectedByOther: (s.collectedByOther as DriverSessionReflex['collectedByOther'] | undefined) ?? new Map(),
+      collectEventSeq: (s.collectEventSeq as number | undefined) ?? 0,
+      entitySpawnKeys: (s.entitySpawnKeys as Map<number, string> | undefined) ?? new Map(),
+      entitySpawnSeq: (s.entitySpawnSeq as number | undefined) ?? 0,
+      trackedDrops: (s.trackedDrops as Map<number, UnknownRecord> | undefined) ?? new Map(),
+      excludedDropIds: (s.excludedDropIds as Set<number> | undefined) ?? new Set(),
+      attributedDrops: (s.attributedDrops as Map<number, UnknownRecord> | undefined) ?? new Map(),
+      cachedLosById: (s.cachedLosById as Map<number, UnknownRecord> | undefined) ?? new Map(),
+      lastSamples: (s.lastSamples as Map<string | number, UnknownRecord> | undefined) ?? new Map(),
+      _seenHostiles: (s._seenHostiles as Set<number> | undefined) ?? new Set(),
+      _seenCloseHostiles: (s._seenCloseHostiles as Set<number> | undefined) ?? new Set(),
+      _seenFusingCreepers: (s._seenFusingCreepers as Set<number> | undefined) ?? new Set(),
+      reflexProposals: (s.reflexProposals as DriverSessionReflex['reflexProposals'] | undefined) ?? [],
+      foregroundAnchors: (s.foregroundAnchors as DriverSessionReflex['foregroundAnchors'] | undefined) ?? [],
+      lastThreatSample: (s.lastThreatSample as UnknownRecord | null | undefined) ?? null,
+      tactical: (s.tactical as DriverSessionReflex['tactical'] | undefined) ?? createTacticalContext(),
+      tacticalInputs: (s.tacticalInputs as DriverSessionReflex['tacticalInputs'] | undefined) ?? null,
+      gaze: (s.gaze as UnknownRecord | null | undefined) ?? null,
+      gazeCandidate: (s.gazeCandidate as DriverSessionReflex['gazeCandidate'] | undefined) ?? null,
+      lastGazeAt: (s.lastGazeAt as number | null | undefined) ?? null,
+      idleAloneSince: (s.idleAloneSince as number | null | undefined) ?? null,
+      _lastProposedGazeId: (s._lastProposedGazeId as number | null | undefined) ?? null,
+      curiositySeq: s.curiositySeq as number | undefined,
+      idleGaze: s.idleGaze as boolean | undefined,
+      lastReflexEvalAt: (s.lastReflexEvalAt as number | null | undefined) ?? null,
+      lastReflexHealth: (s.lastReflexHealth as number | null | undefined) ?? null,
+      lastReflexFood: (s.lastReflexFood as number | null | undefined) ?? null,
+      lastReflexOxygen: (s.lastReflexOxygen as number | null | undefined) ?? null,
+      lastReflexSpawnSeq: (s.lastReflexSpawnSeq as number | null | undefined) ?? null,
+      lastReflexSectionRev: (s.lastReflexSectionRev as number | null | undefined) ?? null,
+      lastLosScanAt: (s.lastLosScanAt as number | undefined) ?? -Infinity,
+      lastPlayerLosScanAt: (s.lastPlayerLosScanAt as number | undefined) ?? -Infinity,
+      lastNearWorldMutationAt: (s.lastNearWorldMutationAt as number | undefined) ?? -Infinity,
+      lastVitalTrappedAt: (s.lastVitalTrappedAt as number | undefined) ?? -Infinity,
+      fallWater: (s.fallWater as UnknownRecord | null | undefined) ?? null,
+      fallWaterLevel: s.fallWaterLevel as string | number | null | undefined,
+      airSupply: s.airSupply as number | null | undefined,
+      ownOxygenLevel: s.ownOxygenLevel as number | null | undefined,
+      suppressForeignBreath: s.suppressForeignBreath as DriverSessionReflex['suppressForeignBreath'],
     };
 
     let shieldRaisedState = Boolean(s.shieldRaised);
     const combatState: DriverSessionCombat = {
-      damageKinds: s.damageKinds ?? new Map(),
-      damageTracker: s.damageTracker ?? null,
-      attackers: s.attackers ?? new Map(),
-      relatedEntityIds: s.relatedEntityIds ?? new Map(),
-      entityLastDamageAt: s.entityLastDamageAt ?? new Map(),
+      damageKinds: (s.damageKinds as DriverSessionCombat['damageKinds'] | undefined) ?? new Map(),
+      damageTracker: (s.damageTracker ?? null) as DamageWindowTrackerLike,
+      attackers: (s.attackers as DriverSessionCombat['attackers'] | undefined) ?? new Map(),
+      relatedEntityIds: (s.relatedEntityIds as DriverSessionCombat['relatedEntityIds'] | undefined) ?? new Map(),
+      entityLastDamageAt: (s.entityLastDamageAt as Map<number, number> | undefined) ?? new Map(),
       _defenseCache: s._defenseCache ?? null,
       _combatEpisodeStore: s._combatEpisodeStore ?? null,
-      lastDamageEventAt: s.lastDamageEventAt ?? -Infinity,
-      lastShieldBlockEndAt: s.lastShieldBlockEndAt ?? -Infinity,
-      shieldDisabledUntil: s.shieldDisabledUntil ?? 0,
-      itemCooldowns: s.itemCooldowns ?? new Map(),
-      absorption: s.absorption ?? 0,
-      lastDamageSourceId: s.lastDamageSourceId ?? null,
-      lastDamageSourceAt: s.lastDamageSourceAt ?? null,
-      lastDamageType: s.lastDamageType ?? null,
-      lastDamageTypeAt: s.lastDamageTypeAt ?? null,
-      shotTracker: s.shotTracker ?? null,
-      attackSpeedAttr: s.attackSpeedAttr ?? null,
+      lastDamageEventAt: (s.lastDamageEventAt as number | undefined) ?? -Infinity,
+      lastShieldBlockEndAt: (s.lastShieldBlockEndAt as number | undefined) ?? -Infinity,
+      shieldDisabledUntil: (s.shieldDisabledUntil as number | undefined) ?? 0,
+      itemCooldowns: (s.itemCooldowns as Map<string, number> | undefined) ?? new Map(),
+      absorption: (s.absorption as number | undefined) ?? 0,
+      lastDamageSourceId: (s.lastDamageSourceId as number | null | undefined) ?? null,
+      lastDamageSourceAt: (s.lastDamageSourceAt as number | null | undefined) ?? null,
+      lastDamageType: (s.lastDamageType as string | null | undefined) ?? null,
+      lastDamageTypeAt: (s.lastDamageTypeAt as number | null | undefined) ?? null,
+      shotTracker: (s.shotTracker as DriverSessionCombat['shotTracker'] | undefined) ?? null,
+      attackSpeedAttr: (s.attackSpeedAttr as number | UnknownRecord | null | undefined) ?? null,
       shieldRaised: false,
-      shieldRaisedAt: s.shieldRaisedAt,
-      activeEncounter: s.combat ?? null,
-      combatPrepActive: s.combatPrepActive,
+      shieldRaisedAt: s.shieldRaisedAt as number | null | undefined,
+      activeEncounter: (s.combat as DriverSessionCombat['activeEncounter'] | undefined) ?? null,
+      combatPrepActive: s.combatPrepActive as boolean | undefined,
     };
     Object.defineProperty(combatState, 'shieldRaised', {
       enumerable: true,
       configurable: true,
       get: () => shieldRaisedState,
-      set: (value) => {
+      set: (value: unknown) => {
         const next = Boolean(value);
         if (shieldRaisedState && !next) combatState.lastShieldBlockEndAt = Date.now();
         if (shieldRaisedState !== next) reflex.lastThreatSample = null;
@@ -412,15 +505,15 @@ export class BotEventBridge {
       },
     });
 
-    const ambience: DriverSessionAmbience = s.ambience ?? createFreshAmbience();
+    const ambience: DriverSessionAmbience = (s.ambience as DriverSessionAmbience | undefined) ?? createFreshAmbience();
 
-    const bindBucket = (bucket: Record<string, any>, keys: readonly string[]) => {
+    const bindBucket = (bucket: object, keys: readonly string[]) => {
       for (const k of keys) {
         Object.defineProperty(s, k, {
           enumerable: true,
           configurable: true,
-          get: () => bucket[k],
-          set: (v) => { bucket[k] = v; },
+          get: () => Reflect.get(bucket, k),
+          set: (v: unknown) => { Reflect.set(bucket, k, v); },
         });
       }
     };
@@ -439,20 +532,44 @@ export class BotEventBridge {
       enumerable: true,
       configurable: true,
       get: () => combatState.activeEncounter,
-      set: (v) => { combatState.activeEncounter = v ?? null; },
+      set: (v: DriverSessionCombat['activeEncounter']) => { combatState.activeEncounter = v ?? null; },
     });
 
-    return s as DriverSession;
+    return asDriverSession(s);
   }
 
-  resetSessionState(raw: Record<string, any> | DriverSession | null, mode = 'connect', { dimension = null }: { dimension?: any } = {}): DriverSession {
-    if (!raw) return raw as any;
+  resetSessionState(raw: null, mode?: string, opts?: { dimension?: string | null }): null;
+  resetSessionState(raw: DriverSession | UnknownRecord, mode?: string, opts?: { dimension?: string | null }): DriverSession;
+  resetSessionState(raw: DriverSession | UnknownRecord | null, mode?: string, opts?: { dimension?: string | null }): DriverSession | null;
+  resetSessionState(raw: DriverSession | UnknownRecord | null, mode = 'connect', { dimension = null }: { dimension?: string | null } = {}): DriverSession | null {
+    if (!raw) return null;
     const s = this.ensureSessionBuckets(raw);
     const { lifecycle, window: winState, reflex, combatState } = s;
 
-    const resetMap = (obj: Record<string, any>, k: string) => { if (obj[k]) obj[k].clear(); else obj[k] = new Map(); };
-    const resetSet = (obj: Record<string, any>, k: string) => { if (obj[k]) obj[k].clear(); else obj[k] = new Set(); };
-    const resetGeo = (obj: Record<string, any>, k: string) => { if (obj[k]) obj[k].clear(); else obj[k] = this.driver._createGeometrySetFacade(); };
+    const resetMap = (obj: object, k: string) => {
+      const existing: unknown = Reflect.get(obj, k);
+      if (existing && typeof (existing as { clear?: () => void }).clear === 'function') {
+        (existing as { clear: () => void }).clear();
+      } else {
+        Reflect.set(obj, k, new Map());
+      }
+    };
+    const resetSet = (obj: object, k: string) => {
+      const existing: unknown = Reflect.get(obj, k);
+      if (existing && typeof (existing as { clear?: () => void }).clear === 'function') {
+        (existing as { clear: () => void }).clear();
+      } else {
+        Reflect.set(obj, k, new Set());
+      }
+    };
+    const resetGeo = (obj: object, k: string) => {
+      const existing: unknown = Reflect.get(obj, k);
+      if (existing && typeof (existing as { clear?: () => void }).clear === 'function') {
+        (existing as { clear: () => void }).clear();
+      } else {
+        Reflect.set(obj, k, this.driver._createGeometrySetFacade());
+      }
+    };
 
     if (mode !== 'respawn') {
       resetMap(reflex, 'activeDigKeys');
@@ -475,11 +592,11 @@ export class BotEventBridge {
     resetSet(reflex, '_seenFusingCreepers');
 
     reflex.collectEventSeq = 0;
-    winState.playerCursor = undefined as any;
+    Reflect.set(winState, 'playerCursor', undefined);
     reflex.reflexProposals = [];
     reflex.foregroundAnchors = [];
     reflex.lastThreatSample = null;
-    reflex.tactical = new TacticalContext();
+    reflex.tactical = createTacticalContext();
     reflex.tacticalInputs = null;
     reflex.gaze = null;
     reflex.gazeCandidate = null;
@@ -487,7 +604,8 @@ export class BotEventBridge {
     reflex.idleAloneSince = null;
     reflex._lastProposedGazeId = null;
     reflex.lastReflexEvalAt = null;
-    delete (s as unknown as Record<string, unknown>).lastReflexInWater;
+    delete reflex.lastReflexInWater;
+    Reflect.deleteProperty(s, 'lastReflexInWater');
     reflex.lastReflexHealth = null;
     reflex.lastReflexFood = null;
     reflex.lastReflexOxygen = null;
@@ -523,7 +641,7 @@ export class BotEventBridge {
       lifecycle.waitingPhysicsAfterRespawn = false;
       lifecycle.quickBarSynced = true;
       lifecycle.sequenceCounter = createSequenceCounter(0);
-      combatState.shotTracker = new ProjectileShotTracker({ epoch: this.driver.epoch });
+      Reflect.set(combatState, 'shotTracker', new ProjectileShotTracker({ epoch: this.driver.epoch }));
       resetAir(s);
       combatState.attackSpeedAttr = null;
       winState.activeWrite = null;
@@ -545,8 +663,9 @@ export class BotEventBridge {
       winState.expectingWindowOpen = false;
       winState.abandonedWindowOpen = null;
       winState.closingOrphanWindow = null;
-      combatState.shotTracker?.setEpoch?.(this.driver.epoch);
-      combatState.damageTracker?.reset(lifecycle.bot?.health, 0);
+      (combatState.shotTracker as ShotTrackerLike | null)?.setEpoch?.(this.driver.epoch);
+      const resetTracker = combatState.damageTracker?.reset as ((hp?: number, abs?: number) => void) | undefined;
+      resetTracker?.call(combatState.damageTracker, lifecycle.bot?.health, 0);
     } else if (mode === 'respawn') {
       lifecycle.respawnLevelChanged = false;
       lifecycle.quickBarSynced = false;
@@ -566,8 +685,9 @@ export class BotEventBridge {
       winState.activeWindowClick = null;
       winState.activeSyncWindow = null;
       s.ambience = createFreshAmbience();
-      combatState.shotTracker?.setEpoch?.(this.driver.epoch);
-      combatState.damageTracker?.reset(lifecycle.bot?.health, 0);
+      (combatState.shotTracker as ShotTrackerLike | null)?.setEpoch?.(this.driver.epoch);
+      const resetTracker = combatState.damageTracker?.reset as ((hp?: number, abs?: number) => void) | undefined;
+      resetTracker?.call(combatState.damageTracker, lifecycle.bot?.health, 0);
       resetAir(s);
       combatState.attackSpeedAttr = null;
       this.driver.telemetryData.lastWorldTime = null;
@@ -575,11 +695,16 @@ export class BotEventBridge {
     return s;
   }
 
-  bind(s: DriverSession, bot: any) {
-    const on = (emitter: any, type: any, fn: any, prepend: any = false) => {
+  bind(s: DriverSession, bot: MineflayerBotLike): void {
+    const on = (
+      emitter: EventSourceLike | null | undefined,
+      type: string,
+      fn: (...args: unknown[]) => void,
+      prepend: boolean | { prepend?: boolean } = false,
+    ) => {
       if (!emitter || typeof emitter.on !== 'function') return;
-      const handler = (...args: any[]) => { if (this.driver.session === s && !s.ended) fn(...args); };
-      const shouldPrepend = prepend === true || prepend?.prepend === true;
+      const handler = (...args: unknown[]) => { if (this.driver.session === s && !s.ended) fn(...args); };
+      const shouldPrepend = prepend === true || (typeof prepend === 'object' && prepend?.prepend === true);
       if (shouldPrepend && typeof emitter.prependListener === 'function') emitter.prependListener(type, handler);
       else emitter.on(type, handler);
       s.removers.push(() => emitter.off?.(type, handler));
@@ -598,19 +723,24 @@ export class BotEventBridge {
     };
     this.driver._wrapBotGenericPlace(bot);
     if (!bot.dig763 && typeof bot.dig !== 'function') {
+      const confirmTimeoutMs = this.driver.verifier?.digConfirmTimeoutMs;
       installDig763(bot, {
         ledger: this.driver.ledger,
         body: this.driver,
         getEpoch: () => this.driver.epoch,
         getDimension: () => this.driver.dimension(),
         sequenceCounter: s.sequenceCounter,
-        ...(Number.isFinite(this.driver.verifier?.digConfirmTimeoutMs) && { confirmTimeoutMs: this.driver.verifier.digConfirmTimeoutMs }),
+        ...(typeof confirmTimeoutMs === 'number' && Number.isFinite(confirmTimeoutMs) ? { confirmTimeoutMs } : {}),
       });
     }
-    if (bot.dig763?.destroy) s.removers.push(() => bot.dig763?.destroy?.());
+    const dig763Rec = asRecord(bot.dig763);
+    if (typeof dig763Rec?.destroy === 'function') {
+      const destroyDig763 = dig763Rec.destroy as () => void;
+      s.removers.push(() => destroyDig763.call(dig763Rec));
+    }
     if (typeof bot.setControlState === 'function') {
       const rawSetControlState = bot.setControlState.bind(bot);
-      const trackedSetControlState = (keyName: any, state: any) => {
+      const trackedSetControlState = (keyName: string, state: boolean) => {
         if (state) this.driver._activeControlKeys.add(keyName);
         else this.driver._activeControlKeys.delete(keyName);
         return rawSetControlState(keyName, state);
@@ -619,9 +749,11 @@ export class BotEventBridge {
       s.removers.push(() => { if (bot.setControlState === trackedSetControlState) bot.setControlState = rawSetControlState; });
     }
     if (typeof bot._client?.write === 'function') {
-      const rawWrite = bot._client.write.bind(bot._client);
-      const gatedWrite = (type: any, data: any, ...rest: any[]) => {
-        if (s.fallWater.sending) return s.fallWater.write(rawWrite, type, data, rest);
+      const client = bot._client;
+      const rawWrite = (client.write as (type: string, data?: UnknownRecord, ...rest: unknown[]) => unknown).bind(client);
+      const gatedWrite = (type: string, data?: UnknownRecord, ...rest: unknown[]): unknown => {
+        const fw = asFallWater(s.fallWater);
+        if (fw?.sending && fw.write) return fw.write(rawWrite, type, data, rest);
         if (type === 'window_click') {
           const isSyncProbe = data?.slot === -999 && data?.mode === 5 && data?.stateId === -1;
           const expectedWindowId = bot.currentWindow?.id ?? 0;
@@ -648,16 +780,16 @@ export class BotEventBridge {
             }
             const hadSent = pin.sent;
             pin.sent = true;
-            if (data?.slot === 0) pin.armResult?.();
+            if (data?.slot === 0 && typeof pin.armResult === 'function') (pin.armResult as () => void)();
             const sent = rawWrite(type, data, ...rest);
             if (sent === false) { pin.sent = hadSent; pin.blocked = true; }
             return sent;
           } else if (s.activeSyncWindow) {
-            const syncPin = s.activeSyncWindow;
+            const syncPin = asRecord(s.activeSyncWindow);
             const liveWin = bot.currentWindow ?? bot.inventory;
-            const sameWindow = syncPin.isPlayer ? !bot.currentWindow : bot.currentWindow === syncPin.window;
-            const sameGen = this.driver.ledger.windowGeneration === syncPin.generation;
-            if (liveWin !== syncPin.window || !sameWindow || !sameGen || data?.windowId !== syncPin.windowId) {
+            const sameWindow = syncPin?.isPlayer ? !bot.currentWindow : bot.currentWindow === syncPin?.window;
+            const sameGen = this.driver.ledger.windowGeneration === syncPin?.generation;
+            if (liveWin !== syncPin?.window || !sameWindow || !sameGen || data?.windowId !== syncPin?.windowId) {
               return false;
             }
           }
@@ -676,7 +808,7 @@ export class BotEventBridge {
           if (pin && !pin.pendingOpen && !pin.blocked && !pin.isPlayer && data?.windowId === pin.windowId && bot.currentWindow === pin.window) {
             pin.clientClosed = true;
           }
-          let sent;
+          let sent: unknown;
           try { sent = rawWrite(type, data, ...rest); }
           catch (err) {
             if (tracker) { tracker.sawWrite = true; tracker.failed = true; }
@@ -690,11 +822,15 @@ export class BotEventBridge {
         }
         return rawWrite(type, data, ...rest);
       };
-      s.gatedWrite = gatedWrite;
-      bot._client.write = gatedWrite;
-      s.removers.push(() => { if (bot._client.write === gatedWrite) bot._client.write = rawWrite; if (s.gatedWrite === gatedWrite) s.gatedWrite = null; });
+      Reflect.set(s, 'gatedWrite', gatedWrite);
+      client.write = gatedWrite;
+      s.removers.push(() => {
+        if (client.write === gatedWrite) client.write = rawWrite;
+        const curGated: unknown = Reflect.get(s, 'gatedWrite');
+        if (curGated === gatedWrite) Reflect.set(s, 'gatedWrite', null);
+      });
     }
-    const event = (type: any, payload: any) => this.driver.emit(type, { epoch: this.driver.epoch, ...payload });
+    const event = (type: string, payload: UnknownRecord) => this.driver.emit(type, { epoch: this.driver.epoch, ...payload });
     const completeAuth = () => {
       if (!s.authPending) return;
       s.authPending = false;
@@ -707,21 +843,22 @@ export class BotEventBridge {
     on(bot._client, 'connect', completeAuth);
     on(bot, 'connect', completeAuth);
     on(bot, 'login', completeAuth);
-    on(bot._client, 'error', (err: any) => {
+    on(bot._client, 'error', (err: unknown) => {
       const raw = err instanceof Error ? err.message : String(err ?? 'client error');
-      const code = typeof err?.code === 'string' && err.code.length ? `${err.code}: ` : '';
+      const errCd = errorCode(err);
+      const code = errCd && errCd.length ? `${errCd}: ` : '';
       const clean = raw.replace(/\s+/g, ' ').trim() || 'client error';
       console.warn(`[mineflayer:_client] ${code}${clean}`.slice(0, 256));
     });
-    for (const type of ['error', 'kicked', 'end']) on(bot, type, (reason: any) => {
+    for (const type of ['error', 'kicked', 'end']) on(bot, type, (reason: unknown) => {
       const wasAuth = s.authPending;
       s.authPending = false;
       if (s.authTimer) clearTimeout(s.authTimer);
       s.authTimer = null;
       s.ended = true;
-      s.fallWater.interrupt(type);
-      if (wasAuth) s.gate?.reject(error(E.AUTH_FAILED, `Microsoft sign-in failed (${type}): ${reason instanceof Error ? reason.message : String(reason)}`));
-      else s.gate?.reject(error(E.NOT_CONNECTED, `Bot ${type}: ${String(reason)}`));
+      asFallWater(s.fallWater)?.interrupt?.(type);
+      if (wasAuth) s.gate?.reject?.(error(E.AUTH_FAILED, `Microsoft sign-in failed (${type}): ${errorMessage(reason)}`));
+      else s.gate?.reject?.(error(E.NOT_CONNECTED, `Bot ${type}: ${String(reason)}`));
       this.driver.ledger.reset();
       event('lifecycle', { type, reason });
     });
@@ -744,107 +881,128 @@ export class BotEventBridge {
       });
       this.reflexObserver.observeReflex(s, bot, Date.now(), event, { forceEval: true });
     };
-    const readWorldName = (packet: any) => {
-      const raw = packet?.worldState?.worldName ?? packet?.worldName ?? null;
+    const readWorldName = (packet: UnknownRecord | null) => {
+      const worldState = asRecord(packet?.worldState);
+      const raw = worldState?.worldName ?? packet?.worldName ?? null;
       return typeof raw === 'string' && raw.length ? raw.replace(/^minecraft:/, '') : null;
     };
-    on(bot._client, 'login', (packet: any) => {
-      s.fallWater.reset('login');
+    on(bot._client, 'login', (rawPacket: unknown) => {
+      const packet = asRecord(rawPacket);
+      asFallWater(s.fallWater)?.reset?.('login');
       resetAir(s);
-      s.dimensionTypes = readDimensionTypes(packet.dimensionCodec);
+      s.dimensionTypes = readDimensionTypes(packet?.dimensionCodec);
       joinedDimension(packet);
-      if (packet.dimensionCodec) s.damageKinds = damageKinds(packet.dimensionCodec);
+      if (packet?.dimensionCodec) s.damageKinds = damageKinds(packet.dimensionCodec);
       const levelId = readWorldName(packet);
       if (levelId) s.levelId = levelId;
     }, true);
-    on(bot._client, 'respawn', (packet: any) => {
+    on(bot._client, 'respawn', (rawPacket: unknown) => {
+      const packet = asRecord(rawPacket);
       s.quickBarSynced = false;
-      s.fallWater.reset('respawn');
+      asFallWater(s.fallWater)?.reset?.('respawn');
       joinedDimension(packet);
       const levelId = readWorldName(packet);
       if (s.levelId && levelId && levelId !== s.levelId) s.respawnLevelChanged = true;
       if (levelId) s.levelId = levelId;
-      const last = packet?.death, pos = point(last?.location), dimension = dimensionName(last?.dimensionName);
+      const last = asRecord(packet?.death), pos = point(last?.location), dimension = dimensionName(last?.dimensionName);
       if (pos && dimension) {
         const prior = s.lastDeathHint;
-        const at = s.pendingDeathAt ?? (prior?.dimension === dimension && samePoint(prior.pos, pos) ? prior.at : null);
+        const priorPos = asRecord(prior?.pos) as Partial<Vec3Like> | null;
+        const at = s.pendingDeathAt ?? (prior?.dimension === dimension && samePoint(priorPos, pos) ? (prior.at as number | null) : null);
         s.lastDeathHint = deathHint(pos, dimension, at, 'respawn_packet');
       }
       s.pendingDeathAt = null;
     }, true);
-    function joinedDimension(packet: any) {
-      const state = packet.worldState ?? packet, type = state.worldType ?? state.dimension;
+    function joinedDimension(packet: UnknownRecord | null) {
+      const state = asRecord(packet?.worldState) ?? packet;
+      const type = state?.worldType ?? state?.dimension;
       s.dimensionType = typeof type === 'string' ? type.replace(/^minecraft:/, '') : null;
       s.fallWaterLevel = readWorldName(packet);
-      const meta = s.dimensionTypes.get(s.dimensionType) ?? null;
+      const meta = s.dimensionType != null ? (s.dimensionTypes.get(s.dimensionType) ?? null) : null;
       s.dimensionMeta = meta;
-      s.ultrawarm = meta?.ultrawarm ?? null;
+      const uw = meta?.ultrawarm;
+      s.ultrawarm = typeof uw === 'boolean' ? uw : (asRecord(uw) as { ultrawarm?: boolean } | null);
     }
     on(bot, 'game', () => {
-      const meta = bot.game?.dimension === s.dimensionType ? (s.dimensionTypes.get(s.dimensionType) ?? null) : null;
+      const dimKey = typeof s.dimensionType === 'string' || typeof s.dimensionType === 'number' ? s.dimensionType : null;
+      const meta = bot.game?.dimension === s.dimensionType && dimKey != null ? (s.dimensionTypes.get(dimKey) ?? null) : null;
       s.dimensionMeta = meta;
-      s.ultrawarm = meta?.ultrawarm ?? null;
+      const uw = meta?.ultrawarm;
+      s.ultrawarm = typeof uw === 'boolean' ? uw : (asRecord(uw) as { ultrawarm?: boolean } | null);
     });
-    on(bot._client, 'player_info', (p: any) => s.fallWater.ping(p, Date.now()));
-    on(bot, 'entityHurt', (victim: any, source: any) => {
-      if (victim === bot.entity) this.reflexObserver.markRelated(source);
-      else if (source === bot.entity) this.reflexObserver.markRelated(victim);
+    on(bot._client, 'player_info', (p: unknown) => asFallWater(s.fallWater)?.ping?.(p, Date.now()));
+    on(bot, 'entityHurt', (victim: unknown, source: unknown) => {
+      if (victim === bot.entity) this.reflexObserver.markRelated(source as EntityLike);
+      else if (source === bot.entity) this.reflexObserver.markRelated(victim as EntityLike);
     });
-    on(bot._client, 'damage_event', (p: any) => {
-      const own = bot.entity?.id, cause = sourceId(p.sourceCauseId), direct = sourceId(p.sourceDirectId), type = s.damageKinds.get(p.sourceTypeId);
+    on(bot._client, 'damage_event', (rawP: unknown) => {
+      const p = asRecord(rawP);
+      if (!p) return;
+      const entityId = typeof p.entityId === 'number' ? p.entityId : null;
+      const own = bot.entity?.id, cause = sourceId(p.sourceCauseId), direct = sourceId(p.sourceDirectId);
+      const sourceTypeId = typeof p.sourceTypeId === 'string' || typeof p.sourceTypeId === 'number' ? p.sourceTypeId : null;
+      const rawType = sourceTypeId != null ? s.damageKinds.get(sourceTypeId) : undefined;
+      const type = typeof rawType === 'string' ? rawType : undefined;
       const now = Date.now();
-      if (p.entityId != null) setBoundedEntityDamageAt(s.entityLastDamageAt, p.entityId, now);
+      if (entityId != null) setBoundedEntityDamageAt(s.entityLastDamageAt, entityId, now);
       s.lastDamageEventAt = now;
-      if (own != null && p.entityId === own) {
+      if (own != null && entityId === own) {
         s.lastDamageSourceId = cause;
         s.lastDamageSourceAt = cause != null ? now : null;
         s.lastDamageType = type ?? null;
         s.lastDamageTypeAt = type ? now : null;
         if (cause != null && cause !== own) {
           setBoundedEntityDamageAt(s.entityLastDamageAt, cause, now);
-          const attacker = bot.entities[cause];
+          const attacker = bot.entities?.[cause];
           if (attacker) { s.attackers.set(cause, { entity: attacker, at: now }); this.reflexObserver.markRelated(attacker); }
         }
       }
       // For melee, both IDs must identify this bot. Animations without a
       // source are useful for display, never for attribution.
-      const rangedType = RANGED_DAMAGE_TYPES.has(type);
+      const rangedType = Boolean(type && RANGED_DAMAGE_TYPES.has(type));
       const attributable = own != null && cause === own && direct === own && type === 'player_attack';
       const effCause = rangedType ? cause : (attributable ? own : (cause === own ? null : cause));
       const effDirect = rangedType ? direct : (attributable ? own : (direct === own ? null : direct));
-      s.combat?.tracker.onDamageEvent({
-        epoch: this.driver.epoch, targetId: p.entityId, targetUuid: bot.entities[p.entityId]?.uuid,
+      const tracker = s.combat?.tracker as CombatTrackerLike | undefined;
+      tracker?.onDamageEvent?.({
+        epoch: this.driver.epoch, targetId: entityId, targetUuid: entityId != null ? bot.entities?.[entityId]?.uuid : undefined,
         causeId: effCause, directId: effDirect, damageType: type, validAttackTypes: meleeTypes,
       });
       if (rangedType && !s.combat) {
-        s.shotTracker?.matchDamageEvent?.({
+        (s.shotTracker as ShotTrackerLike | null)?.matchDamageEvent?.({
           epoch: this.driver.epoch,
-          targetId: p.entityId,
-          targetUuid: bot.entities[p.entityId]?.uuid,
+          targetId: entityId,
+          targetUuid: entityId != null ? bot.entities?.[entityId]?.uuid : undefined,
           causeId: effCause,
           directId: effDirect,
           damageType: type,
           shooterEntityId: own,
         });
       }
-      if (p.entityId === own) sendReflex();
+      if (entityId === own) sendReflex();
     });
-    on(bot._client, 'entity_status', (p: any) => {
-      if (p.entityStatus === 3) s.combat?.closed.add(p.entityId);
-      if (p.entityStatus === 30 && p.entityId === bot.entity?.id) {
+    on(bot._client, 'entity_status', (rawP: unknown) => {
+      const p = asRecord(rawP);
+      if (!p) return;
+      const entityId = typeof p.entityId === 'number' ? p.entityId : null;
+      if (p.entityStatus === 3 && entityId != null) s.combat?.closed.add(entityId);
+      if (p.entityStatus === 30 && entityId === bot.entity?.id) {
         const now = Date.now(), until = now + 5000;
         s.shieldDisabledUntil = Math.max(s.shieldDisabledUntil ?? 0, until);
         setBoundedCooldown(s.itemCooldowns, 'shield', Math.max(s.itemCooldowns.get('shield') ?? 0, until), now);
         sendReflex();
       }
-      s.combat?.tracker.onEntityStatus({
-        epoch: this.driver.epoch, entityId: p.entityId,
-        entityUuid: bot.entities[p.entityId]?.uuid, status: p.entityStatus,
+      const tracker = s.combat?.tracker as CombatTrackerLike | undefined;
+      tracker?.onEntityStatus?.({
+        epoch: this.driver.epoch, entityId,
+        entityUuid: entityId != null ? bot.entities?.[entityId]?.uuid : undefined, status: p.entityStatus,
       });
     });
-    on(bot._client, 'set_cooldown', (p: any) => {
+    on(bot._client, 'set_cooldown', (rawP: unknown) => {
+      const p = asRecord(rawP);
       const rawId = p?.itemID ?? p?.itemId;
-      const itemName = rawId != null ? (bot.registry?.items?.[rawId]?.name ?? String(rawId)) : null;
+      const itemEntry = typeof rawId === 'number' ? bot.registry?.items?.[rawId] : undefined;
+      const itemName = rawId != null ? (typeof itemEntry?.name === 'string' ? itemEntry.name : String(rawId)) : null;
       if (!itemName) return;
       const ticks = Number(p?.cooldownTicks ?? p?.ticks ?? 0);
       if (ticks > 0) {
@@ -859,26 +1017,34 @@ export class BotEventBridge {
         if (itemName === 'shield') s.shieldDisabledUntil = 0;
       }
     });
-    const readDropInfo = (e: any): Record<string, any> | null => {
+    const readDropInfo = (rawE: unknown): DropRecord | null => {
+      const e = asRecord(rawE) as EntityLike | null;
       if (!e || e.name !== 'item' || e.isValid === false || !e.position) return null;
-      const metaIx = typeof bot.registry?.supportFeature === 'function' ? bot.registry.supportFeature('metadataIxOfItem') : null;
-      if (e.metadata && metaIx != null && !e.metadata[metaIx]) return null;
-      const dropped = e.getDroppedItem?.();
+      const regRec = asRecord(bot.registry);
+      const supportFeature = typeof regRec?.supportFeature === 'function'
+        ? (regRec.supportFeature as (name: string) => unknown)
+        : null;
+      const metaIx = supportFeature ? supportFeature.call(bot.registry, 'metadataIxOfItem') : null;
+      if (e.metadata && typeof metaIx === 'number' && !e.metadata[metaIx]) return null;
+      const getDroppedItem = typeof e.getDroppedItem === 'function'
+        ? (e.getDroppedItem as () => { name?: string; count?: number; [key: string]: unknown } | null | undefined)
+        : null;
+      const dropped = getDroppedItem ? getDroppedItem.call(e) : null;
       if (!dropped?.name) return null;
       return {
         id: e.id, uuid: e.uuid ?? null, item: dropped.name, count: dropped.count ?? 1, variantKey: itemVariantKey(dropped),
         ...(dropped.count == null && { countKnown: false }), pos: xyz(e.position),
       };
     };
-    const maybeAttributeDrop = (drop: any) => {
-      const anchor = this.reflexObserver.foregroundAnchors(s, Date.now()).findLast((a: any) =>
+    const maybeAttributeDrop = (drop: DropRecord) => {
+      const anchor = this.reflexObserver.foregroundAnchors(s, Date.now()).findLast((a: DriverForegroundAnchor) =>
         (!a.itemNames || a.itemNames.has(drop.item)) && distance(drop.pos, a.targetPos) <= 4);
       if (anchor) s.attributedDrops.set(drop.id, anchor);
     };
-    const syncDropEntity = (e: any) => {
+    const syncDropEntity = (e: unknown) => {
       const drop = readDropInfo(e);
       if (!drop) return;
-      const prev = s.trackedDrops.get(drop.id);
+      const prev = s.trackedDrops.get(drop.id) as DropRecord | undefined;
       if (!prev) {
         drop.spawnSeq = ++s.entitySpawnSeq;
         s.trackedDrops.set(drop.id, drop);
@@ -890,44 +1056,56 @@ export class BotEventBridge {
         event('drop', { type: 'move', drop, inventorySeq: this.driver.ledger.seq });
       }
     };
-    on(bot._client, 'entity_metadata', (p: any) => {
+    on(bot._client, 'entity_metadata', (rawP: unknown) => {
+      const p = asRecord(rawP);
       if (!p || !Array.isArray(p.metadata)) return;
+      const entityId = typeof p.entityId === 'number' ? p.entityId : null;
       const ownId = bot.entity?.id;
-      const isOwn = ownId != null && p.entityId === ownId;
-      const entity = bot.entities?.[p.entityId] ?? (isOwn ? bot.entity : null);
+      const isOwn = ownId != null && entityId === ownId;
+      const entity = (entityId != null ? bot.entities?.[entityId] : null) ?? (isOwn ? bot.entity : null);
       const entityName = entity?.name ?? (isOwn ? 'player' : null);
       if (entity?.name === 'item') queueMicrotask(() => { if (this.driver.session === s && !s.ended) syncDropEntity(entity); });
-      const mKeys = (entityName && (bot.registry?.entitiesByName?.[entityName]?.metadataKeys ?? this.driver.data.entitiesByName[entityName]?.metadataKeys)) ?? null;
+      const botEntityMeta = entityName ? asRecord(bot.registry?.entitiesByName?.[entityName]) : null;
+      const dataEntityMeta = entityName ? asRecord(this.driver.data.entitiesByName?.[entityName]) : null;
+      const rawMKeys = botEntityMeta?.metadataKeys ?? dataEntityMeta?.metadataKeys ?? null;
+      const mKeys = Array.isArray(rawMKeys) ? (rawMKeys as string[]) : null;
       if (isOwn) {
         const absIdx = mKeys ? mKeys.indexOf('player_absorption') : ENTITY_METADATA_1201.player.player_absorption;
         if (absIdx >= 0) {
-          const abs = p.metadata.find((m: any) => m.key === absIdx);
-          if (abs != null && Number.isFinite(abs.value)) s.absorption = Math.max(0, abs.value);
+          const abs = p.metadata.find((m) => asRecord(m)?.key === absIdx);
+          const absVal = asRecord(abs)?.value;
+          if (typeof absVal === 'number' && Number.isFinite(absVal)) s.absorption = Math.max(0, absVal);
         }
       }
       const airIdx = mKeys ? mKeys.indexOf('air_supply') : ENTITY_METADATA_1201.entity.air_supply;
       if (airIdx < 0) return;
-      const air = p.metadata.find((m: any) => m.key === airIdx);
-      if (air == null || !Number.isFinite(air.value)) return;
+      const air = p.metadata.find((m) => asRecord(m)?.key === airIdx);
+      const airVal = asRecord(air)?.value;
+      if (typeof airVal !== 'number' || !Number.isFinite(airVal)) return;
       if (isOwn) {
-        s.airSupply = Math.max(0, Math.round(air.value));
+        s.airSupply = Math.max(0, Math.round(airVal));
         s.suppressForeignBreath = null;
-        bot.oxygenLevel = s.ownOxygenLevel = Math.round(s.airSupply / 15);
+        const ox = Math.round(s.airSupply / 15);
+        s.ownOxygenLevel = ox;
+        bot.oxygenLevel = ox;
       } else {
         // Mineflayer may emit breath for another entity and overwrite its global mirror.
         const foreign = { prevOxygen: this.reflexObserver.ownOxygenLevel() };
         s.suppressForeignBreath = foreign;
         queueMicrotask(() => {
           if (this.driver.session === s && s.suppressForeignBreath === foreign) {
-            bot.oxygenLevel = foreign.prevOxygen;
+            Reflect.set(bot, 'oxygenLevel', foreign.prevOxygen);
             s.suppressForeignBreath = null;
           }
         });
       }
     }, true);
-    const onAttributes = (p: any) => {
+    const onAttributes = (rawP: unknown) => {
+      const p = asRecord(rawP);
       if (bot.entity?.id == null || p?.entityId !== bot.entity.id) return;
-      for (const prop of p.properties ?? []) {
+      const props = Array.isArray(p.properties) ? p.properties : [];
+      for (const rawProp of props) {
+        const prop = asRecord(rawProp);
         const attrName = prop?.name ?? prop?.key;
         if (attrName === 'minecraft:generic.attack_speed' || attrName === 'generic.attack_speed') {
           s.attackSpeedAttr = computeAttributeValue(prop);
@@ -936,7 +1114,7 @@ export class BotEventBridge {
     };
     on(bot._client, 'entity_update_attributes', onAttributes);
     on(bot._client, 'update_attributes', onAttributes);
-    const removed = (id: any, uuid: any) => {
+    const removed = (id: number, uuid: string | null | undefined) => {
       s.attackers.delete(id); s.relatedEntityIds.delete(id);
       if (s.entitySpawnKeys.delete(id)) s.entitySpawnSeq++;
       s.cachedLosById.delete(id); s.entityLastDamageAt.delete(id);
@@ -949,40 +1127,60 @@ export class BotEventBridge {
         event('drop', { type: 'despawn', entityId: id, drop, inventorySeq: this.driver.ledger.seq });
       }
       s.combat?.closed.add(id);
-      s.combat?.tracker.onEntityRemoved({ epoch: this.driver.epoch, entityId: id, entityUuid: uuid });
+      (s.combat?.tracker as CombatTrackerLike | undefined)?.onEntityRemoved?.({ epoch: this.driver.epoch, entityId: id, entityUuid: uuid });
     };
-    on(bot, 'entityGone', (e: any) => removed(e.id, e.uuid));
-    on(bot._client, 'entity_destroy', (p: any) => { for (const id of p.entityIds) removed(id, bot.entities[id]?.uuid); }, true);
-    on(bot, 'entitySpawn', (e: any) => {
-      if (e?.id != null) {
+    on(bot, 'entityGone', (rawE: unknown) => {
+      const e = asRecord(rawE) as EntityLike | null;
+      if (e && typeof e.id === 'number') removed(e.id, e.uuid);
+    });
+    on(bot._client, 'entity_destroy', (rawP: unknown) => {
+      const p = asRecord(rawP);
+      if (!Array.isArray(p?.entityIds)) return;
+      for (const id of p.entityIds) {
+        if (typeof id === 'number') removed(id, bot.entities?.[id]?.uuid);
+      }
+    }, true);
+    on(bot, 'entitySpawn', (rawE: unknown) => {
+      const e = asRecord(rawE) as EntityLike | null;
+      if (!e) return;
+      if (typeof e.id === 'number') {
         const spawn = ++s.entitySpawnSeq;
         s.entitySpawnKeys.set(e.id, e.uuid ? `${e.id}:${e.uuid}` : `${e.id}:${spawn}`);
         s.cachedLosById.delete(e.id);
       }
-      s.combat?.tracker.onEntitySpawned({ epoch: this.driver.epoch, entityId: e.id, entityUuid: e.uuid });
-      if (e?.id != null && (e.type === 'projectile' || /arrow|trident|fireball|potion|firework/i.test(e.name ?? ''))) {
-        const shooterId = e.shooterId ?? e.ownerId ?? (Number.isInteger(e.objectData) && e.objectData > 0 ? e.objectData - 1 : null);
-        s.shotTracker?.onProjectileSpawned?.({ epoch: this.driver.epoch, projectileId: e.id, projectileName: e.name ?? 'arrow', shooterId });
+      (s.combat?.tracker as CombatTrackerLike | undefined)?.onEntitySpawned?.({ epoch: this.driver.epoch, entityId: e.id, entityUuid: e.uuid });
+      if (typeof e.id === 'number' && (e.type === 'projectile' || /arrow|trident|fireball|potion|firework/i.test(e.name ?? ''))) {
+        const objectData = e.objectData;
+        const shooterId = e.shooterId ?? e.ownerId ?? (typeof objectData === 'number' && Number.isInteger(objectData) && objectData > 0 ? objectData - 1 : null);
+        (s.shotTracker as ShotTrackerLike | null)?.onProjectileSpawned?.({ epoch: this.driver.epoch, projectileId: e.id, projectileName: e.name ?? 'arrow', shooterId });
       }
       syncDropEntity(e);
     });
     on(bot, 'entityUpdate', syncDropEntity);
     on(bot, 'entityMoved', syncDropEntity);
-    on(bot._client, 'collect', (p: any) => {
-      const tracked = s.trackedDrops.get(p.collectedEntityId) ?? null;
-      const e = bot.entities[p.collectedEntityId], name = safeDroppedItem(bot, e)?.name ?? tracked?.item ?? null;
-      const selfCollect = p.collectorEntityId === bot.entity?.id;
-      const now = Date.now(), count = Math.max(1, p.pickupItemCount ?? tracked?.count ?? 1);
-      if (p.collectedEntityId != null) {
+    on(bot._client, 'collect', (rawP: unknown) => {
+      const p = asRecord(rawP);
+      if (!p) return;
+      const collectedEntityId = typeof p.collectedEntityId === 'number' ? p.collectedEntityId : null;
+      const collectorEntityId = typeof p.collectorEntityId === 'number' ? p.collectorEntityId : null;
+      const tracked = collectedEntityId != null ? (s.trackedDrops.get(collectedEntityId) ?? null) : null;
+      const e = collectedEntityId != null ? bot.entities?.[collectedEntityId] : undefined;
+      const trackedItem = typeof tracked?.item === 'string' ? tracked.item : null;
+      const trackedCount = typeof tracked?.count === 'number' ? tracked.count : null;
+      const name = safeDroppedItem(bot, e)?.name ?? trackedItem ?? null;
+      const selfCollect = collectorEntityId === bot.entity?.id;
+      const pickupItemCount = typeof p.pickupItemCount === 'number' ? p.pickupItemCount : null;
+      const now = Date.now(), count = Math.max(1, pickupItemCount ?? trackedCount ?? 1);
+      if (collectedEntityId != null) {
         const eventSeq = (s.collectEventSeq = (s.collectEventSeq ?? 0) + 1);
         const destMap = selfCollect ? s.collectedBySelf : s.collectedByOther;
         const otherMap = selfCollect ? s.collectedByOther : s.collectedBySelf;
-        otherMap?.delete(p.collectedEntityId);
+        otherMap?.delete(collectedEntityId);
         if (destMap) {
           if (destMap.size >= 128) destMap.delete(destMap.keys().next().value);
-          destMap.set(p.collectedEntityId, {
-            collectedEntityId: p.collectedEntityId,
-            collectorEntityId: p.collectorEntityId,
+          destMap.set(collectedEntityId, {
+            collectedEntityId,
+            collectorEntityId,
             self: selfCollect,
             item: name,
             count,
@@ -991,14 +1189,14 @@ export class BotEventBridge {
           });
         }
       }
-      this.driver.autonomy?.clearDropBackoff?.(p.collectedEntityId);
-      if (tracked || e?.name === 'item') {
-        s.trackedDrops.delete(p.collectedEntityId);
-        s.attributedDrops.delete(p.collectedEntityId);
+      if (collectedEntityId != null) this.driver.autonomy?.clearDropBackoff?.(collectedEntityId);
+      if (collectedEntityId != null && (tracked || e?.name === 'item')) {
+        s.trackedDrops.delete(collectedEntityId);
+        s.attributedDrops.delete(collectedEntityId);
         event('drop', {
-          type: 'collect', entityId: p.collectedEntityId, collectorEntityId: p.collectorEntityId,
-          self: selfCollect, item: name, ...(p.pickupItemCount == null && { countKnown: false }),
-          count: p.pickupItemCount ?? tracked?.count ?? 1, drop: tracked, inventorySeq: this.driver.ledger.seq,
+          type: 'collect', entityId: collectedEntityId, collectorEntityId,
+          self: selfCollect, item: name, ...(pickupItemCount == null && { countKnown: false }),
+          count: pickupItemCount ?? trackedCount ?? 1, drop: tracked, inventorySeq: this.driver.ledger.seq,
         });
       }
     });
@@ -1007,8 +1205,8 @@ export class BotEventBridge {
       s.pendingDeathAt = Date.now();
       if (pos) s.lastDeathHint = deathHint(pos, dimensionName(bot.game?.dimension) ?? dimensionName(s.dimension), s.pendingDeathAt, 'observed_pose');
       resetAir(s);
-      s.fallWater.interrupt('death'); s.ultrawarm = null; s.dimensionMeta = null;
-      s.tactical = new TacticalContext(); s.tacticalInputs = null;
+      asFallWater(s.fallWater)?.interrupt?.('death'); s.ultrawarm = null; s.dimensionMeta = null;
+      s.tactical = createTacticalContext(); s.tacticalInputs = null;
       if (s._combatEpisodeStore) resetCombatEpisodeEvidence(s._combatEpisodeStore);
       s._combatEpisodeStore = null;
       this.driver.autonomy.clearAnchor(ANCHOR_KINDS.WORK); this.driver.autonomy.clearReturnIntent();
@@ -1022,10 +1220,16 @@ export class BotEventBridge {
       bot.currentWindow = null;
       const dimension = bot.game?.dimension;
       const type = (s.dimension && dimension !== s.dimension) || s.respawnLevelChanged ? 'dimension' : 'respawn';
-      if (type === 'dimension') s.navigationMemory.edges.clear();
+      if (type === 'dimension') {
+        const edges = asRecord(s.navigationMemory?.edges);
+        if (typeof edges?.clear === 'function') (edges.clear as () => void)();
+      }
       this.driver.worldQuery.clear();
-      this.resetSessionState(s, 'respawn', { dimension });
-      if (this.driver.createBotImpl === mineflayer.createBot || bot._client?.listenerCount?.('position') > 0) {
+      this.resetSessionState(s, 'respawn', { dimension: dimension ?? null });
+      const clientListenerCount = typeof bot._client?.listenerCount === 'function'
+        ? (bot._client.listenerCount as (ev: string) => number)('position')
+        : 0;
+      if (this.driver.createBotImpl === mineflayer.createBot || clientListenerCount > 0) {
         s.waitingPhysicsAfterRespawn = true;
       }
       this.driver.ledger.reset();
@@ -1046,42 +1250,45 @@ export class BotEventBridge {
       if (s.authPending) completeAuth();
       if (!s.gate) this.driver.armSpawn(s);
       // Keep self metadata received between respawn and the health/spawn packet.
-      bot.oxygenLevel = s.ownOxygenLevel;
-      s.dimension = bot.game.dimension;
+      Reflect.set(bot, 'oxygenLevel', s.ownOxygenLevel);
+      s.dimension = bot.game?.dimension;
       s.lastDamageSourceId = null;
       s.lastDamageSourceAt = null;
       s.lastDamageType = null;
       s.lastDamageTypeAt = null;
-      s.damageTracker.reset(bot.health, bot.entity?.absorption ?? bot.absorption ?? s.absorption ?? 0);
-      s.gate.spawned = true; s.gate.spawnedAt = Date.now(); this.driver.checkSpawn(s);
+      const resetTracker = s.damageTracker?.reset as ((hp?: number, abs?: number) => void) | undefined;
+      resetTracker?.call(s.damageTracker, bot.health, bot.entity?.absorption ?? bot.absorption ?? s.absorption ?? 0);
+      if (s.gate) { s.gate.spawned = true; s.gate.spawnedAt = Date.now(); }
+      this.driver.checkSpawn(s);
       if (s.gate?.done && !s.ended && s.quickBarSynced === false) this.driver._ensureQuickBarSynced(s, bot);
     });
     const onPhysicsReady = () => {
-      if (bot.health > 0) s.lastAlivePose = point(bot.entity?.position);
+      if ((bot.health ?? 0) > 0) s.lastAlivePose = point(bot.entity?.position);
       if (s.waitingPhysicsAfterRespawn) {
         s.waitingPhysicsAfterRespawn = false;
         this.driver.checkSpawn(s);
       }
     };
     on(bot, 'forcedMove', onPhysicsReady);
-    on(bot, 'forcedMove', () => s.fallWater.reset('position_corrected'));
+    on(bot, 'forcedMove', () => asFallWater(s.fallWater)?.reset?.('position_corrected'));
     on(bot, 'physicsTick', onPhysicsReady);
     // 4.39's legacy chat pattern also matches formatted system text. Keep
     // packet provenance by object identity; never extract a user from system text.
-    const playerMessages = new WeakMap();
-    on(bot, 'message', (message: any, position: any, sender: any) => {
+    const playerMessages = new WeakMap<object, unknown>();
+    on(bot, 'message', (message: unknown, position: unknown, sender: unknown) => {
       if (position === 'chat' && sender && message && typeof message === 'object') playerMessages.set(message, sender);
     });
-    on(bot, 'chat', (name: any, text: any, _translate: any, message: any) => {
-      const uuid = bot.players[name]?.uuid ?? null;
-      if (name === bot.username || (message && (!playerMessages.has(message) ||
+    on(bot, 'chat', (name: unknown, text: unknown, _translate: unknown, message: unknown) => {
+      const nameStr = typeof name === 'string' ? name : '';
+      const uuid = bot.players?.[nameStr]?.uuid ?? null;
+      if (nameStr === bot.username || (message && typeof message === 'object' && (!playerMessages.has(message) ||
           (uuid && playerMessages.get(message) !== uuid)))) return;
-      event('chat', { name, text, uuid });
+      event('chat', { name: nameStr, text, uuid });
     });
     on(bot, 'health', () => {
       const now = Date.now();
       this.reflexObserver.recordDamageSample(s, bot, now);
-      for (const [type, value, threshold] of [['low_food', bot.food, 14], ['low_health', bot.health, 12]] as const) {
+      for (const [type, value, threshold] of [['low_food', bot.food ?? 20, 14], ['low_health', bot.health ?? 20, 12]] as const) {
         if (value <= threshold && now - (s.warnings.get(type) ?? -Infinity) >= 10000) {
           setBoundedWarning(s.warnings, type, now); event('environment', { type, text: `${type}: ${value}` });
         }
@@ -1092,29 +1299,35 @@ export class BotEventBridge {
       if (s.suppressForeignBreath) {
         const { prevOxygen } = s.suppressForeignBreath;
         s.suppressForeignBreath = null;
-        bot.oxygenLevel = prevOxygen;
+        Reflect.set(bot, 'oxygenLevel', prevOxygen);
         return;
       }
       sendReflex();
     });
-    on(bot._client, 'update_time', (packet: any) => {
+    on(bot._client, 'update_time', (rawPacket: unknown) => {
+      const packet = asRecord(rawPacket);
       const age = toWorldAge(packet?.age);
       if (age == null) return;
       const now = Date.now(), prev = this.driver.telemetryData.lastWorldTime;
+      const fw = asFallWater(s.fallWater);
       if (prev && age > prev.age && now > prev.at) {
         const tps = Math.min(20, ((age - prev.age) * 1000) / (now - prev.at));
-        s.fallWater.tpsAt = now;
+        if (fw) fw.tpsAt = now;
         this.driver.telemetryData.serverTpsSamples.push(tps);
         if (this.driver.telemetryData.serverTpsSamples.length > 20) this.driver.telemetryData.serverTpsSamples.shift();
-      } else s.fallWater.tpsAt = null;
+      } else if (fw) fw.tpsAt = null;
       this.driver.telemetryData.lastWorldTime = { age, at: now };
     });
-    const markWorldMutation = (pos: any) => {
+    const invalidateTactical = (pos: unknown, isChunk?: boolean) => {
+      const fn = asRecord(s.tactical)?.invalidate;
+      if (typeof fn === 'function') (fn as (pos: unknown, isChunk?: boolean) => void).call(s.tactical, pos, isChunk);
+    };
+    const markWorldMutation = (pos: Vec3Like | null | undefined) => {
       const botPos = bot.entity?.position;
       if (botPos && pos && distance(pos, botPos) <= NEAR_WORLD_MUTATION_RADIUS) s.lastNearWorldMutationAt = Date.now();
-      s.tactical.invalidate(pos);
+      invalidateTactical(pos);
     };
-    const markChunkMutation = (cx: any, cz: any) => {
+    const markChunkMutation = (cx: number, cz: number) => {
       const botPos = bot.entity?.position;
       if (botPos) {
         const bcx = sectionCoord(botPos.x), bcz = sectionCoord(botPos.z);
@@ -1123,23 +1336,23 @@ export class BotEventBridge {
         }
       }
     };
-    const syncPatched = new Map();
+    const syncPatched = new Map<string, { stateId: number | undefined; source: string }>();
     let syncFlushScheduled = false;
-    const noteSyncPatch = (k: any, stateId: any, source: any) => {
+    const noteSyncPatch = (k: string, stateId: number | undefined, source: string) => {
       if (!syncFlushScheduled) {
         syncFlushScheduled = true;
         queueMicrotask(() => { syncPatched.clear(); syncFlushScheduled = false; });
       }
       syncPatched.set(k, { stateId, source });
     };
-    const captureCellBeforePatch = (pos: any) => {
+    const captureCellBeforePatch = (pos: Vec3Like): CapturedCellBeforePatch => {
       const dim = bot.game?.dimension ?? 'overworld';
       const existing = this.driver.containerMemory?.get?.({ epoch: this.driver.epoch, dimension: dim, pos }) ?? null;
       if (!existing) return { existing: null, prevStateId: null, prevName: null, prevProps: null, dim };
-      let prevStateId: any = null;
+      let prevStateId: number | null = null;
       try {
-        const si = this.driver.worldQuery?.sectionIndex as { getStateId?: (pos: any) => any } | undefined;
-        if (si && typeof si.getStateId === 'function') prevStateId = si.getStateId(pos);
+        const si = this.driver.worldQuery?.sectionIndex as { getStateId?: (pos: Vec3Like) => number | null | undefined } | undefined;
+        if (si && typeof si.getStateId === 'function') prevStateId = si.getStateId(pos) ?? null;
       } catch {
         recordCatchWarning('container_invalidation_section_read_err');
       }
@@ -1149,11 +1362,11 @@ export class BotEventBridge {
         }
       }
       const prevDef = prevStateId != null ? bot.registry?.blocksByStateId?.[prevStateId] : null;
-      const prevName = prevDef?.name ? normalize(prevDef.name) : null;
-      const prevProps = prevDef ? blockProperties(prevDef, prevStateId) : null;
+      const prevName = typeof prevDef?.name === 'string' ? normalize(prevDef.name) : null;
+      const prevProps = prevDef && prevStateId != null ? (blockProperties(prevDef, prevStateId) as UnknownRecord) : null;
       return { existing, prevStateId, prevName, prevProps, dim };
     };
-    const maybeInvalidateContainer = (pos: any, nextStateId: any, preCaptured: any) => {
+    const maybeInvalidateContainer = (pos: Vec3Like, nextStateId: number | undefined, preCaptured: CapturedCellBeforePatch | null) => {
       const dim = preCaptured?.dim ?? (bot.game?.dimension ?? 'overworld');
       if (!preCaptured?.existing) {
         this.driver.containerMemory?.invalidatePos?.({ epoch: this.driver.epoch, dimension: dim, pos });
@@ -1161,8 +1374,8 @@ export class BotEventBridge {
       }
       const { existing, prevName, prevProps } = preCaptured;
       const nextDef = nextStateId != null ? bot.registry?.blocksByStateId?.[nextStateId] : null;
-      const nextName = nextDef?.name ? normalize(nextDef.name) : null;
-      const nextProps = nextDef ? blockProperties(nextDef, nextStateId) : null;
+      const nextName = typeof nextDef?.name === 'string' ? normalize(nextDef.name) : null;
+      const nextProps = nextDef && nextStateId != null ? (blockProperties(nextDef, nextStateId) as UnknownRecord) : null;
       const knownType = typeof existing.containerType === 'string'
         ? normalize(existing.containerType.replace(/^minecraft:/, ''))
         : null;
@@ -1178,28 +1391,33 @@ export class BotEventBridge {
         this.driver.containerMemory?.invalidatePos?.({ epoch: this.driver.epoch, dimension: dim, pos });
       }
     };
-    const patchWorldCell = (pos: any, stateId: any = undefined, preCaptured: any = null) => {
+    const patchWorldCell = (pos: Vec3Like, stateId: number | undefined = undefined, preCaptured: CapturedCellBeforePatch | null = null) => {
       const before = preCaptured ?? captureCellBeforePatch(pos);
       markWorldMutation(pos);
       if (typeof this.driver.worldQuery.patchPos === 'function') this.driver.worldQuery.patchPos(pos, stateId);
       else this.driver.worldQuery.invalidatePos(pos, stateId);
       maybeInvalidateContainer(pos, stateId, before);
     };
-    const block = (pos: any, stateId: any, { skipPatch = false } = {}) => {
+    const block = (pos: Vec3Like, stateId: number, { skipPatch = false } = {}) => {
       if (!skipPatch) {
         patchWorldCell(pos, stateId);
       }
-      const def = bot.registry.blocksByStateId[stateId], name = def?.name;
+      const def = bot.registry?.blocksByStateId?.[stateId];
+      const name = typeof def?.name === 'string' ? def.name : null;
       if (name) {
-        const state = normalize(name), properties: Record<string, any> = blockProperties(def, stateId);
+        const state = normalize(name), properties: UnknownRecord = blockProperties(def, stateId);
         const k = key(pos);
-        s.fallWater.controller.serverBlock({ epoch: this.driver.epoch, dimension: bot.game.dimension, ...xyz(pos), name, level: properties.level });
+        asFallWater(s.fallWater)?.controller?.serverBlock?.({ epoch: this.driver.epoch, dimension: bot.game?.dimension, ...xyz(pos), name, level: properties.level });
         if (!this.driver.verifier?.isWriteLocked?.(k)) {
-          this.driver.verifier?.confirmGeometryCell?.(pos, { epoch: this.driver.epoch, dimension: bot.game.dimension });
+          this.driver.verifier?.confirmGeometryCell?.(pos, { epoch: this.driver.epoch, dimension: bot.game?.dimension });
         }
-        s.projectedPlaces?._manualKeys?.delete(k);
-        s.navigationMemory.serverBlock({ epoch: this.driver.epoch, pos, state, stateId, properties, dimension: bot.game.dimension });
-        event('serverBlock', { pos: xyz(pos), state, stateId, rawName: name, properties, dimension: bot.game.dimension });
+        const projected = asRecord(s.projectedPlaces);
+        const manualKeys = projected?._manualKeys;
+        if (manualKeys instanceof Set) manualKeys.delete(k);
+        if (typeof s.navigationMemory?.serverBlock === 'function') {
+          s.navigationMemory.serverBlock({ epoch: this.driver.epoch, pos, stateId, properties, dimension: bot.game?.dimension });
+        }
+        event('serverBlock', { pos: xyz(pos), state, stateId, rawName: name, properties, dimension: bot.game?.dimension });
       }
     };
     on(bot, 'physicsTick', () => {
@@ -1209,23 +1427,26 @@ export class BotEventBridge {
         if (this.driver.telemetryData.tickDeltas.length > 60) this.driver.telemetryData.tickDeltas.shift();
       }
       this.driver.telemetryData.lastTickAt = now;
-      s.fallWater.tick(now);
+      asFallWater(s.fallWater)?.tick?.(now);
       this.reflexObserver.tickSmoothGaze(s, bot, now);
       this.reflexObserver.observeReflex(s, bot, now, event);
     });
-    on(bot._client, 'block_change', (p: any) => {
+    on(bot._client, 'block_change', (rawP: unknown) => {
+      const p = asRecord(rawP);
       this.driver.telemetryData.blockPackets++;
-      const k = p?.location ? key(p.location) : null;
+      const loc = asRecord(p?.location) as Vec3Like | null;
+      const typeId = typeof p?.type === 'number' ? p.type : undefined;
+      const k = loc ? key(loc) : null;
       const seen = k ? syncPatched.get(k) : null;
-      const alreadyPatched = Boolean(seen && seen.source === 'update' && (seen.stateId === p.type || seen.stateId === undefined));
-      if (k && !alreadyPatched) noteSyncPatch(k, p.type, 'packet');
-      block(p.location, p.type, { skipPatch: alreadyPatched });
+      const alreadyPatched = Boolean(seen && seen.source === 'update' && (seen.stateId === typeId || seen.stateId === undefined));
+      if (k && !alreadyPatched) noteSyncPatch(k, typeId, 'packet');
+      if (loc && typeId !== undefined) block(loc, typeId, { skipPatch: alreadyPatched });
     });
-    const parseMultiBlockRecords = (c: any, records: any) => {
-      const parsed = [];
+    const parseMultiBlockRecords = (c: Vec3Like | null, records: unknown): ParsedMultiBlockRecord[] => {
+      const parsed: ParsedMultiBlockRecord[] = [];
       if (c && Array.isArray(records)) {
         for (const record of records) {
-          const r = BigInt(record);
+          const r = BigInt(record as number | bigint | string);
           const lx = Number((r >> 8n) & 15n), lz = Number((r >> 4n) & 15n), ly = Number(r & 15n);
           parsed.push({
             lx, ly, lz,
@@ -1236,9 +1457,9 @@ export class BotEventBridge {
       }
       return parsed;
     };
-    const patchMultiBlockPacket = (c: any, parsed: any) => {
+    const patchMultiBlockPacket = (c: Vec3Like | null, parsed: ParsedMultiBlockRecord[]) => {
       if (!c) return;
-      const unpatched = parsed.filter((r: any) => {
+      const unpatched = parsed.filter((r) => {
         const seen = syncPatched.get(key(r.pos));
         return !(seen && (seen.source === 'update' || seen.source === 'packet') && (seen.stateId === r.stateId || seen.stateId === undefined));
       });
@@ -1256,32 +1477,34 @@ export class BotEventBridge {
         this.driver.worldQuery.invalidateSection(c.x, c.y, c.z);
       }
     };
-    const prePatchedMultiBlocks = new WeakMap();
-    const preMultiContainerSnapshots = new WeakMap();
-    on(bot._client, 'multi_block_change', (pkt: any) => {
-      const c = pkt?.chunkCoordinates;
+    const prePatchedMultiBlocks = new WeakMap<object, ParsedMultiBlockRecord[]>();
+    const preMultiContainerSnapshots = new WeakMap<object, Array<{ r: ParsedMultiBlockRecord; before: CapturedCellBeforePatch }>>();
+    on(bot._client, 'multi_block_change', (rawPkt: unknown) => {
+      const pkt = asRecord(rawPkt);
+      const c = asRecord(pkt?.chunkCoordinates) as Vec3Like | null;
       const parsed = parseMultiBlockRecords(c, pkt?.records);
       if (c && parsed.length > 0) {
-        const captured = parsed.map((r: any) => ({ r, before: captureCellBeforePatch(r.pos) }));
-        if (pkt && typeof pkt === 'object') preMultiContainerSnapshots.set(pkt, captured);
+        const captured = parsed.map((r) => ({ r, before: captureCellBeforePatch(r.pos) }));
+        if (pkt) preMultiContainerSnapshots.set(pkt, captured);
       }
       patchMultiBlockPacket(c, parsed);
-      if (pkt && typeof pkt === 'object') prePatchedMultiBlocks.set(pkt, parsed);
+      if (pkt) prePatchedMultiBlocks.set(pkt, parsed);
     }, { prepend: true });
-    on(bot._client, 'multi_block_change', (pkt: any) => {
+    on(bot._client, 'multi_block_change', (rawPkt: unknown) => {
+      const pkt = asRecord(rawPkt);
       this.driver.telemetryData.blockPackets++;
-      const c = pkt?.chunkCoordinates;
-      const preParsed = pkt && typeof pkt === 'object' ? prePatchedMultiBlocks.get(pkt) : null;
-      if (preParsed) prePatchedMultiBlocks.delete(pkt);
-      const preSnapshots = pkt && typeof pkt === 'object' ? preMultiContainerSnapshots.get(pkt) : null;
-      if (preSnapshots) preMultiContainerSnapshots.delete(pkt);
+      const c = asRecord(pkt?.chunkCoordinates) as Vec3Like | null;
+      const preParsed = pkt ? prePatchedMultiBlocks.get(pkt) : null;
+      if (pkt && preParsed) prePatchedMultiBlocks.delete(pkt);
+      const preSnapshots = pkt ? preMultiContainerSnapshots.get(pkt) : null;
+      if (pkt && preSnapshots) preMultiContainerSnapshots.delete(pkt);
       const parsed = preParsed ?? parseMultiBlockRecords(c, pkt?.records);
       if (c) {
-        const snapshots = preSnapshots ?? parsed.map((r: any) => ({ r, before: captureCellBeforePatch(r.pos) }));
+        const snapshots = preSnapshots ?? parsed.map((r) => ({ r, before: captureCellBeforePatch(r.pos) }));
         if (!preParsed || parsed.length > 0) patchMultiBlockPacket(c, parsed);
         const now = Date.now();
         const botPos = bot.entity?.position;
-        if (botPos && parsed.some((r: any) => distance(r.pos, botPos) <= NEAR_WORLD_MUTATION_RADIUS)) {
+        if (botPos && parsed.some((r) => distance(r.pos, botPos) <= NEAR_WORLD_MUTATION_RADIUS)) {
           s.lastNearWorldMutationAt = now;
         }
         for (const { r, before } of snapshots) {
@@ -1289,20 +1512,24 @@ export class BotEventBridge {
         }
       }
       for (const r of parsed) {
-        if (c) s.tactical.invalidate(r.pos);
+        if (c) invalidateTactical(r.pos);
         block(r.pos, r.stateId, { skipPatch: Boolean(c) });
       }
     });
-    const purgeProjectedColumn = (cx: any, cz: any, unload = false) => {
+    const purgeProjectedColumn = (cx: number, cz: number, unload = false) => {
       if (unload) {
         this.driver.verifier?.clearChunk?.(cx, cz);
         this.driver.emit('chunkUnload', { epoch: this.driver.epoch, chunkX: cx, chunkZ: cz });
       }
-      s.projectedPlaces?.purgeColumn?.(cx, cz);
-      s.tactical.invalidate({ x: cx * 16, z: cz * 16 }, true);
+      const projected = asRecord(s.projectedPlaces);
+      if (typeof projected?.purgeColumn === 'function') {
+        (projected.purgeColumn as (x: number, z: number) => void).call(projected, cx, cz);
+      }
+      invalidateTactical({ x: cx * 16, z: cz * 16 }, true);
     };
-    on(bot._client, 'unload_chunk', (p: any) => {
-      if (p && Number.isFinite(p.chunkX) && Number.isFinite(p.chunkZ)) {
+    on(bot._client, 'unload_chunk', (rawP: unknown) => {
+      const p = asRecord(rawP);
+      if (p && typeof p.chunkX === 'number' && Number.isFinite(p.chunkX) && typeof p.chunkZ === 'number' && Number.isFinite(p.chunkZ)) {
         s.chunkEventSeq = (s.chunkEventSeq ?? 0) + 1;
         markChunkMutation(p.chunkX, p.chunkZ);
         this.driver.worldQuery.invalidateColumn(p.chunkX, p.chunkZ);
@@ -1310,24 +1537,27 @@ export class BotEventBridge {
         purgeProjectedColumn(p.chunkX, p.chunkZ, true);
       }
     });
-    const onBlockUpdate = (a: any, b: any) => {
-      const p = b?.position ?? a?.position ?? (a && Number.isFinite(a.x) ? a : null);
+    const onBlockUpdate = (rawA: unknown, rawB: unknown) => {
+      const a = asRecord(rawA) as BlockLike | null;
+      const b = asRecord(rawB) as BlockLike | null;
+      const p = b?.position ?? a?.position ?? (isVec3Like(a) ? a : null);
       if (!p) return;
-      const k = key(p), sid = b?.stateId;
+      const k = key(p), sid = typeof b?.stateId === 'number' ? b.stateId : undefined;
       const seen = syncPatched.get(k);
       if (seen && seen.source === 'packet' && (seen.stateId === sid || sid === undefined)) return;
-      const before = a?.name ? {
-        existing: this.driver.containerMemory?.get?.({ epoch: this.driver.epoch, dimension: bot.game?.dimension ?? 'overworld', pos: p }),
-        prevStateId: a.stateId ?? null,
+      const before: CapturedCellBeforePatch | null = a?.name ? {
+        existing: this.driver.containerMemory?.get?.({ epoch: this.driver.epoch, dimension: bot.game?.dimension ?? 'overworld', pos: p }) ?? null,
+        prevStateId: typeof a.stateId === 'number' ? a.stateId : null,
         prevName: normalize(a.name),
-        prevProps: a.getProperties?.() ?? (a.stateId != null && bot.registry?.blocksByStateId?.[a.stateId] ? blockProperties(bot.registry.blocksByStateId[a.stateId], a.stateId) : null),
+        prevProps: a.getProperties?.() ?? (a.stateId != null && bot.registry?.blocksByStateId?.[a.stateId] ? (blockProperties(bot.registry.blocksByStateId[a.stateId], a.stateId) as UnknownRecord) : null),
         dim: bot.game?.dimension ?? 'overworld',
       } : null;
       noteSyncPatch(k, sid, 'update');
       patchWorldCell(p, sid, before);
     };
-    const onColEvent = (corner: any, unload = false) => {
-      if (corner && Number.isFinite(corner.x) && Number.isFinite(corner.z)) {
+    const onColEvent = (rawCorner: unknown, unload = false) => {
+      const corner = asRecord(rawCorner);
+      if (corner && typeof corner.x === 'number' && Number.isFinite(corner.x) && typeof corner.z === 'number' && Number.isFinite(corner.z)) {
         s.chunkEventSeq = (s.chunkEventSeq ?? 0) + 1;
         const cx = Math.floor(corner.x / 16), cz = Math.floor(corner.z / 16);
         markChunkMutation(cx, cz);
@@ -1337,36 +1567,42 @@ export class BotEventBridge {
       }
     };
     on(bot, 'blockUpdate', onBlockUpdate);
-    on(bot, 'chunkColumnLoad', (corner: any) => onColEvent(corner, false));
-    on(bot, 'chunkColumnUnload', (corner: any) => onColEvent(corner, true));
-    for (const type of ['open_window', 'open_horse_window']) on(bot._client, type, (p: any) => {
+    on(bot, 'chunkColumnLoad', (corner: unknown) => onColEvent(corner, false));
+    on(bot, 'chunkColumnUnload', (corner: unknown) => onColEvent(corner, true));
+    for (const type of ['open_window', 'open_horse_window']) on(bot._client, type, (rawP: unknown) => {
+      const p = asRecord(rawP);
+      const windowId = typeof p?.windowId === 'number' ? p.windowId : null;
       this.reflexObserver.cancelSmoothGaze(s);
-      this.driver.ledger.open(p.windowId);
+      if (windowId != null) this.driver.ledger.open(windowId);
       const abandoned = s.abandonedWindowOpen;
-      if (abandoned && !s.expectingWindowOpen && Date.now() <= abandoned.expiresAt && abandoned.epoch === this.driver.epoch) {
+      if (windowId != null && abandoned && !s.expectingWindowOpen && Date.now() <= abandoned.expiresAt && abandoned.epoch === this.driver.epoch) {
         s.abandonedWindowOpen = null;
-        if (bot.currentWindow?.id === p.windowId) {
+        if (bot.currentWindow?.id === windowId) {
           this.windowTransport.closeWindowSafely(s, bot, bot.currentWindow);
         } else {
-          s.closingOrphanWindow = { id: p.windowId, generation: this.driver.ledger.windowGeneration, epoch: this.driver.epoch, expiresAt: abandoned.expiresAt };
-          this.windowTransport.closeAbandonedPacketWindow(s, bot, p.windowId);
+          s.closingOrphanWindow = { id: windowId, generation: this.driver.ledger.windowGeneration, epoch: this.driver.epoch, expiresAt: abandoned.expiresAt };
+          this.windowTransport.closeAbandonedPacketWindow(s, bot, windowId);
         }
       }
     }, true);
-    on(bot._client, 'open_window', (p: any) => {
+    on(bot._client, 'open_window', (rawP: unknown) => {
+      const p = asRecord(rawP);
       if (bot.currentWindow && bot.currentWindow.id === p?.windowId) {
         patchSmithingWindow1201(bot.currentWindow);
       }
     });
-    on(bot._client, 'craft_progress_bar', (p: any) => {
-      if (this.driver.ledger.setWindowProperty(p.windowId, p.property, p.value)) {
+    on(bot._client, 'craft_progress_bar', (rawP: unknown) => {
+      const p = asRecord(rawP);
+      if (typeof p?.windowId === 'number' && typeof p.property === 'number' && typeof p.value === 'number' &&
+          this.driver.ledger.setWindowProperty(p.windowId, p.property, p.value)) {
         s.windowPropertyReceipt = (s.windowPropertyReceipt ?? 0) + 1;
         this.driver.emit('windowProperty', { epoch: this.driver.epoch, windowId: p.windowId, property: p.property, value: p.value, seq: s.windowPropertyReceipt });
       }
     });
-    on(bot, 'windowOpen', (win: any) => {
+    on(bot, 'windowOpen', (rawWin: unknown) => {
+      const win = asRecord(rawWin) as WindowLike | null;
       patchSmithingWindow1201(win);
-      if (win === bot.currentWindow) this.driver.ledger.bindWindow(win);
+      if (win && win === bot.currentWindow) this.driver.ledger.bindWindow(win);
       if (!win || s.expectingWindowOpen) return;
       const now = Date.now();
       const abandonedMatch = Boolean(s.abandonedWindowOpen && now <= s.abandonedWindowOpen.expiresAt && s.abandonedWindowOpen.epoch === this.driver.epoch);
@@ -1386,27 +1622,29 @@ export class BotEventBridge {
         }
       }
     });
-    on(bot, 'windowClose', (win: any) => this.driver.ledger.close(win));
-    on(bot._client, 'held_item_slot', (packet: any) => {
+    on(bot, 'windowClose', (rawWin: unknown) => this.driver.ledger.close(asRecord(rawWin) as WindowLike | null));
+    on(bot._client, 'held_item_slot', (rawPacket: unknown) => {
+      const packet = asRecord(rawPacket);
       const slot = packet?.slot ?? packet?.slotId;
-      if (Number.isInteger(slot) && slot >= 0 && slot <= 8) {
+      if (typeof slot === 'number' && Number.isInteger(slot) && slot >= 0 && slot <= 8) {
         bot.quickBarSlot = slot;
-        bot.updateHeldItem?.();
+        if (typeof bot.updateHeldItem === 'function') (bot.updateHeldItem as () => void).call(bot);
       }
       s.quickBarSynced = true;
     });
-    for (const [type, bulk] of [['set_slot', false], ['window_items', true]]) on(bot._client, type, (packet: any) => {
+    for (const [type, bulk] of [['set_slot', false], ['window_items', true]] as const) on(bot._client, type, (rawPacket: unknown) => {
+      const packet = (asRecord(rawPacket) ?? {}) as SlotPacketLike;
       this.driver.telemetryData.inventoryPackets++;
       const { inventory, armor, crafting } = this.driver.ledger.apply(bot, packet, bulk);
-      this.windowTransport.captureSlotPacket(s, bot, packet, bulk, inventory, armor, crafting);
+      this.windowTransport.captureSlotPacket(s, bot, packet, bulk, Boolean(inventory), Boolean(armor), Boolean(crafting));
       if (inventory) {
         const selected = handSlot(bot), item = this.driver.ledger.item(selected);
         // Only a slot actually present in THIS inbound packet can witness a transform.
-        if (selected != null && (packet.windowId === 0 && (bulk ? packet.items.length > selected : packet.slot === selected) ||
+        if (selected != null && (packet.windowId === 0 && (bulk ? (packet.items?.length ?? 0) > selected : packet.slot === selected) ||
           !bulk && packet.windowId === -2 && mapPlayerSetSlot(packet.slot) === selected))
-          s.fallWater.controller.serverSlot({ epoch: this.driver.epoch, slot: selected, name: item?.name ?? null, count: item?.count ?? 0 });
+          asFallWater(s.fallWater)?.controller?.serverSlot?.({ epoch: this.driver.epoch, slot: selected, name: item?.name ?? null, count: item?.count ?? 0 });
       }
-      if (inventory) event('serverInventory', { seq: this.driver.ledger.seq, dimension: bot.game.dimension });
+      if (inventory) event('serverInventory', { seq: this.driver.ledger.seq, dimension: bot.game?.dimension });
       if (armor) event('serverEquipment', { seq: this.driver.ledger.armorSeq });
       if (bulk && packet.windowId === 0 && s.gate) { s.gate.inventory = true; this.driver.checkSpawn(s); }
     });

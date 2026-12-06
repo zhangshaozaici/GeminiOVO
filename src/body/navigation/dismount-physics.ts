@@ -2,11 +2,50 @@ import { createRequire, Module } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-const require=createRequire(import.meta.url);
-const installedBots=new WeakMap<object, () => void>();
-const MAX_TRACKED_VEHICLES=256;
-let plugin: any;
-let climbablePhysicsMod: any;
+export interface VehicleEntityLike {
+  id?: number;
+  passengers?: VehicleEntityLike[];
+  vehicle?: VehicleEntityLike | null;
+}
+
+export interface DismountBotLike {
+  vehicle?: VehicleEntityLike | null;
+  entity?: VehicleEntityLike | null;
+  entities?: Record<number, VehicleEntityLike | undefined>;
+  emit?(event: string, ...args: unknown[]): unknown;
+  on?(event: string, listener: (...args: unknown[]) => void): unknown;
+  off?(event: string, listener: (...args: unknown[]) => void): unknown;
+  _client?: {
+    on?(event: string, listener: (...args: unknown[]) => void): unknown;
+    off?(event: string, listener: (...args: unknown[]) => void): unknown;
+  } | null;
+}
+
+export type PhysicsPluginFn = (bot: DismountBotLike, options?: unknown) => unknown;
+
+interface CompilableModule extends Module {
+  _compile?: (code: string, filename: string) => void;
+}
+
+function getNodeModulePaths(from: string): string[] {
+  const fn: unknown = Reflect.get(Module, '_nodeModulePaths');
+  if (typeof fn !== 'function') throw new Error('Node Module._nodeModulePaths unavailable');
+  return (fn as (dir: string) => string[]).call(Module, from);
+}
+
+function isPhysicsPluginFn(v: unknown): v is PhysicsPluginFn {
+  return typeof v === 'function';
+}
+
+function asVehicleEntity(v: unknown): VehicleEntityLike | null {
+  return v && typeof v === 'object' ? (v as VehicleEntityLike) : null;
+}
+
+const require = createRequire(import.meta.url);
+const installedBots = new WeakMap<object, () => void>();
+const MAX_TRACKED_VEHICLES = 256;
+let plugin: PhysicsPluginFn | undefined;
+let climbablePhysicsMod: unknown;
 
 const EXTRA_CLIMBABLE_NAMES = [
   'twisting_vines',
@@ -21,11 +60,11 @@ const EXTRA_CLIMBABLE_NAMES = [
  * Returns a prismarine-physics module whose `isOnLadder` includes 1.20.1 Nether/cave vines
  * alongside `ladder`, `vine`, and `scaffolding`.
  */
-export function createClimbablePhysics() {
+export function createClimbablePhysics(): unknown {
   if (climbablePhysicsMod) return climbablePhysicsMod;
   const mfRequire = createRequire(require.resolve('mineflayer/package.json'));
   const path = mfRequire.resolve('prismarine-physics');
-  const original = mfRequire(path);
+  const original: unknown = mfRequire(path);
   try {
     const source = readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
     const declAnchor = '  const scaffoldingId = blocksByName.scaffolding ? blocksByName.scaffolding.id : -1 // 1.14+';
@@ -42,22 +81,26 @@ export function createClimbablePhysics() {
         checkAnchor,
         `${checkAnchor}\n    if (extraClimbableIds.has(block.type)) { return true }`
       );
-    const mod = new Module(path);
+    const mod: CompilableModule = new Module(path);
+    if (typeof mod._compile !== 'function') {
+      throw new Error('Node Module._compile unavailable');
+    }
     mod.filename = path;
-    mod.paths = (Module as any)._nodeModulePaths(dirname(path));
-    (mod as any)._compile(patched, path);
+    mod.paths = getNodeModulePaths(dirname(path));
+    mod._compile(patched, path);
     climbablePhysicsMod = mod.exports;
-  } catch (err: any) {
-    process.emitWarning('Using unmodified prismarine-physics: ' + err.message);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    process.emitWarning('Using unmodified prismarine-physics: ' + message);
     climbablePhysicsMod = original;
   }
   return climbablePhysicsMod;
 }
 
-function removePassenger(vehicle: any, passengerEntity: any) {
+function removePassenger(vehicle: VehicleEntityLike | null | undefined, passengerEntity: VehicleEntityLike) {
   if (!vehicle || !Array.isArray(vehicle.passengers)) return;
-  const idx=vehicle.passengers.indexOf(passengerEntity);
-  if (idx!==-1) vehicle.passengers.splice(idx,1);
+  const idx = vehicle.passengers.indexOf(passengerEntity);
+  if (idx !== -1) vehicle.passengers.splice(idx, 1);
 }
 
 /**
@@ -65,140 +108,177 @@ function removePassenger(vehicle: any, passengerEntity: any) {
  * 1) `set_passengers` omitting the bot previously left `bot.vehicle` set without emitting `'dismount'`.
  * 2) `entityGone` is emitted on `bot`, whereas Mineflayer listened on `bot._client`.
  */
-export function installDismountFix(bot: any): () => void {
+export function installDismountFix(bot: DismountBotLike | null | undefined): () => void {
   if (!bot || typeof bot !== 'object') return () => {};
   const existingDispose = installedBots.get(bot);
   if (existingDispose) return existingDispose;
-  const passengersByVehicle=new Map<any, Set<any>>();
+  const passengersByVehicle = new Map<number, Set<number>>();
 
-  const clearBotVehicle=(vehicle: any,entityId: any)=>{
-    const matches=bot.vehicle && (bot.vehicle===vehicle || (entityId!=null && bot.vehicle.id===entityId));
+  const clearBotVehicle = (vehicle: VehicleEntityLike | null | undefined, entityId: number | undefined) => {
+    const matches = bot.vehicle && (bot.vehicle === vehicle || (entityId != null && bot.vehicle.id === entityId));
     if (!matches) return;
-    const originalVehicle=bot.vehicle;
-    bot.vehicle=null;
-    if (bot.entity?.vehicle===originalVehicle || (vehicle && bot.entity?.vehicle===vehicle)) {
-      bot.entity.vehicle=null;
+    const originalVehicle = bot.vehicle;
+    bot.vehicle = null;
+    if (bot.entity && (bot.entity.vehicle === originalVehicle || (vehicle && bot.entity.vehicle === vehicle))) {
+      bot.entity.vehicle = null;
     }
-    bot.emit?.('dismount',originalVehicle);
+    bot.emit?.('dismount', originalVehicle);
   };
 
-  const onSetPassengers=({ entityId, passengers }: Record<string, any>={})=>{
-    const nextList=Array.isArray(passengers) ? passengers : [];
-    const nextSet=new Set(nextList);
-    const vehicle=entityId===-1 ? null : (bot.entities?.[entityId] ?? (bot.vehicle?.id===entityId ? bot.vehicle : null));
-    const prevIds=new Set(passengersByVehicle.get(entityId) ?? []);
+  const onSetPassengers = (pkt: unknown = {}) => {
+    const rec = pkt && typeof pkt === 'object' ? (pkt as { entityId?: unknown; passengers?: unknown }) : {};
+    const entityId = typeof rec.entityId === 'number' ? rec.entityId : undefined;
+    const nextList: number[] = Array.isArray(rec.passengers)
+      ? rec.passengers.filter((id): id is number => typeof id === 'number')
+      : [];
+    const nextSet = new Set<number>(nextList);
+    const vehicle =
+      entityId === -1 || entityId === undefined
+        ? null
+        : (bot.entities?.[entityId] ?? (bot.vehicle?.id === entityId ? bot.vehicle : null));
+    const prevIds = new Set<number>(entityId !== undefined ? (passengersByVehicle.get(entityId) ?? []) : []);
 
     if (Array.isArray(vehicle?.passengers)) {
-      for (const p of vehicle.passengers) if (p?.id!=null) prevIds.add(p.id);
+      for (const p of vehicle.passengers) if (p?.id != null) prevIds.add(p.id);
     }
-    if (bot.entity?.id!=null && (
-      (bot.vehicle && (bot.vehicle===vehicle || bot.vehicle.id===entityId)) ||
-      (bot.entity.vehicle && (bot.entity.vehicle===vehicle || bot.entity.vehicle.id===entityId))
-    )) {
+    if (
+      bot.entity?.id != null &&
+      ((bot.vehicle && (bot.vehicle === vehicle || bot.vehicle.id === entityId)) ||
+        (bot.entity.vehicle && (bot.entity.vehicle === vehicle || bot.entity.vehicle.id === entityId)))
+    ) {
       prevIds.add(bot.entity.id);
     }
 
-    if (entityId!==-1 && nextList.length) {
+    if (entityId !== undefined && entityId !== -1 && nextList.length) {
       if (passengersByVehicle.has(entityId)) passengersByVehicle.delete(entityId);
-      while (passengersByVehicle.size>=MAX_TRACKED_VEHICLES) {
-        const oldest=passengersByVehicle.keys().next().value;
-        if (oldest===undefined) break;
+      while (passengersByVehicle.size >= MAX_TRACKED_VEHICLES) {
+        const oldest = passengersByVehicle.keys().next().value;
+        if (oldest === undefined) break;
         passengersByVehicle.delete(oldest);
       }
-      passengersByVehicle.set(entityId,new Set(nextList));
-    } else {
+      passengersByVehicle.set(entityId, new Set(nextList));
+    } else if (entityId !== undefined) {
       passengersByVehicle.delete(entityId);
     }
 
     for (const id of prevIds) {
       if (nextSet.has(id)) continue;
-      const passengerEntity=bot.entities?.[id] ?? (id===bot.entity?.id ? bot.entity : null);
+      const passengerEntity = bot.entities?.[id] ?? (id === bot.entity?.id ? bot.entity : null);
       if (!passengerEntity) continue;
-      if (vehicle) removePassenger(vehicle,passengerEntity);
-      if (passengerEntity.vehicle && (passengerEntity.vehicle===vehicle || passengerEntity.vehicle.id===entityId)) {
-        passengerEntity.vehicle=null;
+      if (vehicle) removePassenger(vehicle, passengerEntity);
+      if (passengerEntity.vehicle && (passengerEntity.vehicle === vehicle || passengerEntity.vehicle.id === entityId)) {
+        passengerEntity.vehicle = null;
       }
     }
 
-    if (bot.entity && !nextSet.has(bot.entity.id)) {
-      clearBotVehicle(vehicle,entityId);
+    if (bot.entity && (bot.entity.id === undefined || !nextSet.has(bot.entity.id))) {
+      clearBotVehicle(vehicle, entityId);
     }
   };
 
-  const onEntityGone=(entity: any)=>{
+  const onEntityGone = (rawEntity: unknown) => {
+    const entity = asVehicleEntity(rawEntity);
     if (!entity) return;
-    passengersByVehicle.delete(entity.id);
+    if (entity.id !== undefined) passengersByVehicle.delete(entity.id);
     if (Array.isArray(entity.passengers)) {
       for (const passenger of entity.passengers) {
-        if (passenger && passenger.vehicle===entity) passenger.vehicle=null;
+        if (passenger && passenger.vehicle === entity) passenger.vehicle = null;
       }
-      entity.passengers.length=0;
+      entity.passengers.length = 0;
     }
     if (entity.vehicle) {
-      removePassenger(entity.vehicle,entity);
-      entity.vehicle=null;
+      removePassenger(entity.vehicle, entity);
+      entity.vehicle = null;
     }
-    clearBotVehicle(entity,entity.id);
+    clearBotVehicle(entity, entity.id);
   };
 
-  const onLifecycleReset=()=>{ passengersByVehicle.clear(); };
-
-  bot._client?.on?.('set_passengers',onSetPassengers);
-  bot.on?.('entityGone',onEntityGone);
-  bot.on?.('login',onLifecycleReset);
-  bot.on?.('respawn',onLifecycleReset);
-
-  let disposed=false;
-  const dispose=()=>{
-    if (disposed) return;
-    disposed=true;
-    installedBots.delete(bot);
-    bot._client?.off?.('set_passengers',onSetPassengers);
-    bot.off?.('entityGone',onEntityGone);
-    bot.off?.('login',onLifecycleReset);
-    bot.off?.('respawn',onLifecycleReset);
+  const onLifecycleReset = () => {
     passengersByVehicle.clear();
   };
-  installedBots.set(bot,dispose);
+
+  bot._client?.on?.('set_passengers', onSetPassengers);
+  bot.on?.('entityGone', onEntityGone);
+  bot.on?.('login', onLifecycleReset);
+  bot.on?.('respawn', onLifecycleReset);
+
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    installedBots.delete(bot);
+    bot._client?.off?.('set_passengers', onSetPassengers);
+    bot.off?.('entityGone', onEntityGone);
+    bot.off?.('login', onLifecycleReset);
+    bot.off?.('respawn', onLifecycleReset);
+    passengersByVehicle.clear();
+  };
+  installedBots.set(bot, dispose);
   return dispose;
 }
 
-export function createGuardedPhysicsPlugin() {
+export function createGuardedPhysicsPlugin(): PhysicsPluginFn {
   if (plugin) return plugin;
-  const path=require.resolve('mineflayer/lib/plugins/physics.js'), original=require(path);
-  let compiled;
+  const path = require.resolve('mineflayer/lib/plugins/physics.js');
+  const original: unknown = require(path);
+  let compiled: unknown;
   try {
-    const source=readFileSync(path,'utf8').replaceAll('\r\n','\n');
-    const mount="  bot.on('mount', () => { shouldUsePhysics = false })";
-    const anchors=[mount,'  let shouldUsePhysics = false',"bot.on('death', () => {","bot.on('respawn', () => {",
-      "bot.on('login', () => {","bot._client.on('start_configuration', () => {"];
-    if (require('mineflayer/package.json').version!=='4.39.0' || source.includes("bot.on('dismount'") ||
-      !anchors.every(a=>source.split(a).length===2)) throw new Error('unexpected Mineflayer physics version or lifecycle anchors');
+    const source = readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
+    const mount = "  bot.on('mount', () => { shouldUsePhysics = false })";
+    const anchors = [
+      mount,
+      '  let shouldUsePhysics = false',
+      "bot.on('death', () => {",
+      "bot.on('respawn', () => {",
+      "bot.on('login', () => {",
+      "bot._client.on('start_configuration', () => {",
+    ];
+    const pkg = require('mineflayer/package.json') as { version?: string };
+    if (
+      pkg.version !== '4.39.0' ||
+      source.includes("bot.on('dismount'") ||
+      !anchors.every((a) => source.split(a).length === 2)
+    ) {
+      throw new Error('unexpected Mineflayer physics version or lifecycle anchors');
+    }
     // Compile only the installed trusted module, with its own relative dependency resolution.
-    const guarded=source.replace(mount,[
-      '  let mountedState = false',
-      "  bot.on('mount', () => { mountedState = true; shouldUsePhysics = false })",
-      "  for (const type of ['death','respawn','login']) bot.on(type, () => { mountedState = false })",
-      "  bot._client.on('start_configuration', () => { mountedState = false })",
-      "  bot.on('dismount', () => {",
-      '    if (mountedState && bot.isAlive !== false && !bot.vehicle) shouldUsePhysics = true',
-      '    mountedState = false',
-      '  })'
-    ].join('\n'));
-    const mod=new Module(path);
-    mod.filename=path; mod.paths=(Module as any)._nodeModulePaths(dirname(path));
-    const origRequire=mod.require.bind(mod);
-    const climbablePhysics=createClimbablePhysics();
-    mod.require=id=>id==='prismarine-physics' ? climbablePhysics : origRequire(id);
-    (mod as any)._compile(guarded,path);
-    compiled=mod.exports;
-  } catch (err: any) {
-    process.emitWarning('Using unmodified Mineflayer physics: '+err.message);
-    compiled=original;
+    const guarded = source.replace(
+      mount,
+      [
+        '  let mountedState = false',
+        "  bot.on('mount', () => { mountedState = true; shouldUsePhysics = false })",
+        "  for (const type of ['death','respawn','login']) bot.on(type, () => { mountedState = false })",
+        "  bot._client.on('start_configuration', () => { mountedState = false })",
+        "  bot.on('dismount', () => {",
+        '    if (mountedState && bot.isAlive !== false && !bot.vehicle) shouldUsePhysics = true',
+        '    mountedState = false',
+        '  })',
+      ].join('\n')
+    );
+    const mod: CompilableModule = new Module(path);
+    if (typeof mod._compile !== 'function') {
+      throw new Error('Node Module._compile unavailable');
+    }
+    mod.filename = path;
+    mod.paths = getNodeModulePaths(dirname(path));
+    const origRequire = mod.require.bind(mod);
+    const climbablePhysics = createClimbablePhysics();
+    mod.require = ((id: string) => (id === 'prismarine-physics' ? climbablePhysics : origRequire(id))) as NodeRequire;
+    mod._compile(guarded, path);
+    compiled = mod.exports;
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    process.emitWarning('Using unmodified Mineflayer physics: ' + message);
+    compiled = original;
   }
-  plugin=(bot: any,options: any)=>{
+  const compiledFn: PhysicsPluginFn = isPhysicsPluginFn(compiled)
+    ? compiled
+    : isPhysicsPluginFn(original)
+      ? original
+      : () => undefined;
+  plugin = (bot: DismountBotLike, options?: unknown) => {
     installDismountFix(bot);
-    return compiled(bot,options);
+    return compiledFn(bot, options);
   };
   return plugin;
 }

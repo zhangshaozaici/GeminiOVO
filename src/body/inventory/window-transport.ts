@@ -1,11 +1,23 @@
-import type { DriverSession, MineflayerDriverHost } from '../driver-types.js';
+import type { DriverSession, DriverSessionWindow, MineflayerDriverHost } from '../driver-types.js';
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.js';
 import { deriveOperationContext } from '../action-txn.js';
 import { notSent, uncertain } from '../placement-verifier.js';
 import { inferCraftingResultSlot } from '../v5/window-executor.js';
-import { toUpdateSlotItem } from './player-slots.js';
+import { toUpdateSlotItem, type PlayerSlotEntry, type PlayerWindowOwner, type SlotPacketLike } from './player-slots.js';
 import { planMinimalMoveClicks } from './window-clicks.js';
 import { STORAGE_SLOTS_END, STORAGE_SLOTS_START, itemVariantKey, resolveMaxStackSize } from './capacity.js';
+import type { ContainerMemoryRecord } from './container-memory.js';
+import {
+  asRecord,
+  type EventSourceLike,
+  type MineflayerBotLike,
+  type OperationContextLike,
+  type RawPacketSlotLike,
+  type SlotItemLike,
+  type UnknownRecord,
+  type Vec3Like,
+  type WindowLike,
+} from '../protocol/types.js';
 import {
   DIG_CLICK_TIMEOUT,
   DRAINING_CONTAINERS,
@@ -18,38 +30,123 @@ import {
   withCount,
 } from '../world/driver-helpers.js';
 
-export const sameStack = (a: any, b: any) => {
+export interface WindowClickPin {
+  window: WindowLike | null;
+  isPlayer: boolean;
+  windowId?: number;
+  generation: number | null;
+  blocked: boolean;
+  sent: boolean;
+  pendingOpen?: boolean;
+  closed?: boolean;
+  clientClosed?: boolean;
+  armResult?: () => void;
+  [key: string]: unknown;
+}
+
+export interface InventoryWindowScope {
+  window: WindowLike;
+  valid: () => boolean;
+  owner: PlayerWindowOwner | null;
+  player: boolean;
+  top: number;
+  op: WindowOpLike;
+  s: DriverSession | null;
+  generation: number;
+  sent: boolean;
+  slot: (i: number) => SlotItemLike | null;
+  cursor: () => SlotItemLike | null;
+  initialized: () => boolean;
+  [key: string]: unknown;
+}
+
+interface MutationRecordLike {
+  beginMutation?: (info: UnknownRecord) => unknown;
+  confirmMutation?: (token: unknown) => void;
+  rejectMutation?: (token: unknown, reason?: string) => void;
+  markInput?: () => void;
+}
+
+interface WindowOpLike extends OperationContextLike {
+  bot?: MineflayerBotLike;
+  epoch?: number;
+  signal?: AbortSignal;
+  softYieldSignal?: AbortSignal;
+  deadlineMs?: number;
+  _mutated?: boolean;
+  wait?: <T>(promise: Promise<T> | T) => Promise<T>;
+  mutationRecord?: MutationRecordLike | null;
+}
+
+interface OpenedContainerInfo {
+  block?: string | null;
+  windowId?: number | null;
+  epoch?: number;
+  dimension?: string | null;
+  generation?: number | null;
+  pos?: Vec3Like;
+  partnerPos?: Vec3Like | null;
+  [key: string]: unknown;
+}
+
+function resolveWinState(s: DriverSession | Partial<DriverSessionWindow> | UnknownRecord | null | undefined): Partial<DriverSessionWindow> | null {
+  if (!s || typeof s !== 'object') return null;
+  if ('window' in s && s.window && typeof s.window === 'object') {
+    return s.window as Partial<DriverSessionWindow>;
+  }
+  return s as Partial<DriverSessionWindow>;
+}
+
+function readPlayerCursor(s: DriverSession | Partial<DriverSessionWindow> | null | undefined): SlotItemLike | null {
+  const winState = resolveWinState(s);
+  if (!winState) return null;
+  const raw: unknown = Reflect.get(winState, 'playerCursor');
+  return raw && typeof raw === 'object' ? (raw as SlotItemLike) : null;
+}
+
+function writePlayerCursor(winState: Partial<DriverSessionWindow>, value: SlotItemLike | null): void {
+  Reflect.set(winState, 'playerCursor', value);
+}
+
+export const sameStack = (a: SlotItemLike | null | undefined, b: SlotItemLike | null | undefined): boolean => {
   const left = a ?? null, right = b ?? null;
   return left == null || right == null ? left === right : left.count === right.count && itemVariantKey(left) === itemVariantKey(right);
 };
 
-export function decodeSlotStack(bot: any, wire: any) {
-  if (!wire || wire.present === false || wire.itemId == null || !(wire.itemCount > 0)) return null;
+export function decodeSlotStack(bot: MineflayerBotLike, wire: RawPacketSlotLike | null | undefined): SlotItemLike | null {
+  if (!wire || wire.present === false || wire.itemId == null || !(typeof wire.itemCount === 'number' && wire.itemCount > 0)) return null;
   const registry = bot.registry;
-  if (registry?.type === 'pc' && typeof registry.supportFeature === 'function') {
+  const regRec = asRecord(registry);
+  if (regRec?.type === 'pc' && typeof regRec.supportFeature === 'function') {
     const item = toUpdateSlotItem(bot, wire);
     if (!item?.name) return null;
     const { name, count, nbt, enchants, durabilityUsed, customName, metadata, stackSize } = item;
     return {
       name, count, nbt,
-      ...(enchants.length && { enchants }),
-      ...(durabilityUsed > 0 && { durabilityUsed }),
-      ...(customName != null && { customName }),
-      ...(metadata && { metadata }),
-      ...(stackSize && { stackSize }),
+      ...(Array.isArray(enchants) && enchants.length ? { enchants } : {}),
+      ...(typeof durabilityUsed === 'number' && durabilityUsed > 0 ? { durabilityUsed } : {}),
+      ...(customName != null ? { customName } : {}),
+      ...(metadata ? { metadata } : {}),
+      ...(stackSize ? { stackSize } : {}),
     };
   }
-  const name = registry.items[wire?.itemId]?.name;
-  return name && wire?.itemCount > 0 ? { name, count: wire.itemCount, nbt: wire.nbtData ?? null } : null;
+  const entry = registry?.items?.[wire.itemId];
+  const name = typeof entry?.name === 'string' ? entry.name : null;
+  return name && wire.itemCount > 0 ? { name, count: wire.itemCount, nbt: wire.nbtData ?? null } : null;
 }
 
-export function closeAbandonedPacketWindow(s: DriverSession | null | Record<string, any>, bot: any, windowId: number | null | undefined): boolean {
+export function closeAbandonedPacketWindow(
+  s: DriverSession | Partial<DriverSessionWindow> | UnknownRecord | null,
+  bot: MineflayerBotLike | null | undefined,
+  windowId: number | null | undefined,
+): boolean {
   if (windowId == null || typeof bot?._client?.write !== 'function') return false;
-  const winState = s ? ((s as DriverSession).window ?? s) : null;
-  const prev = winState ? winState.closingWindowId : null;
+  const winState = resolveWinState(s);
+  const prev = winState ? (winState.closingWindowId ?? null) : null;
   if (winState) winState.closingWindowId = windowId;
   try {
-    return bot._client.write('close_window', { windowId }) !== false;
+    const written: unknown = bot._client.write('close_window', { windowId });
+    return written !== false;
   } catch {
     return false;
   } finally {
@@ -57,19 +154,26 @@ export function closeAbandonedPacketWindow(s: DriverSession | null | Record<stri
   }
 }
 
-export function closeWindowSafely(s: DriverSession | null | Record<string, any>, bot: any, win: any): boolean {
+export function closeWindowSafely(
+  s: DriverSession | Partial<DriverSessionWindow> | UnknownRecord | null,
+  bot: MineflayerBotLike | null | undefined,
+  win: WindowLike | null | undefined,
+): boolean {
   if (!win) return true;
   if (bot?.currentWindow !== win) return false;
   if (typeof win.close !== 'function' && typeof bot?.closeWindow !== 'function') return false;
-  const winState = s ? ((s as DriverSession).window ?? s) : null;
-  const prev = winState ? winState.closingWindowId : null;
-  const prevTracker = winState ? winState.closingWindowTracker : null;
+  const winState = resolveWinState(s);
+  const prev = winState ? (winState.closingWindowId ?? null) : null;
+  const prevTracker = winState ? (winState.closingWindowTracker ?? null) : null;
   const tracker = { sawWrite: false, failed: false };
   const client = bot?._client;
-  const currentWrite = typeof client?.write === 'function' ? client.write : null;
-  const needsWriteSpy = Boolean(currentWrite && (!winState || currentWrite !== winState.gatedWrite));
-  const spyWrite = needsWriteSpy ? (type: any, data: any, ...rest: any[]) => {
-    let out;
+  const currentWrite = typeof client?.write === 'function'
+    ? (client.write as (this: unknown, type: string, data?: UnknownRecord, ...rest: unknown[]) => unknown)
+    : null;
+  const gatedWrite: unknown = winState ? Reflect.get(winState, 'gatedWrite') : null;
+  const needsWriteSpy = Boolean(currentWrite && (!winState || currentWrite !== gatedWrite));
+  const spyWrite = needsWriteSpy && currentWrite ? (type: string, data?: UnknownRecord, ...rest: unknown[]): unknown => {
+    let out: unknown;
     try { out = currentWrite.call(client, type, data, ...rest); }
     catch (err) {
       if (type === 'close_window') { tracker.sawWrite = true; tracker.failed = true; }
@@ -85,14 +189,14 @@ export function closeWindowSafely(s: DriverSession | null | Record<string, any>,
     winState.closingWindowId = win.id;
     winState.closingWindowTracker = tracker;
   }
-  if (spyWrite) client.write = spyWrite;
+  if (spyWrite && client) client.write = spyWrite;
   try {
-    const res = typeof win.close === 'function' ? win.close() : bot.closeWindow(win);
+    const res: unknown = typeof win.close === 'function' ? win.close() : bot.closeWindow?.(win);
     Promise.resolve(res).catch(() => {});
     return res !== false && !tracker.failed;
   } catch { return false; }
   finally {
-    if (spyWrite && client.write === spyWrite) client.write = currentWrite;
+    if (spyWrite && client && currentWrite && client.write === spyWrite) client.write = currentWrite;
     if (winState) {
       winState.closingWindowId = prev;
       winState.closingWindowTracker = prevTracker;
@@ -108,23 +212,30 @@ export class WindowTransport {
   }
 
   recordOpenedContainerSnapshot(
-    s: any,
-    opened = s?.lastOpenedContainer,
-    win = s?.bot?.currentWindow,
-    active = this.driver.ledger.current,
-  ): any {
-    if (!opened || opened.epoch !== this.driver.epoch) return null;
-    if (!win || !active || active.window !== win || active.generation !== this.driver.ledger.windowGeneration || !Array.isArray(active.containerSlots)) return null;
-    if (opened.windowId != null && active.id !== opened.windowId) return null;
-    if (opened.generation != null && active.generation != null && opened.generation !== active.generation) return null;
+    s: DriverSession | null | undefined,
+    opened: unknown = s?.lastOpenedContainer,
+    win: WindowLike | null | undefined = s?.bot?.currentWindow,
+    active: unknown = this.driver.ledger.current,
+  ): ContainerMemoryRecord | null {
+    const openedInfo = asRecord(opened) as OpenedContainerInfo | null;
+    const owner = asRecord(active) as PlayerWindowOwner | null;
+    if (!openedInfo || openedInfo.epoch !== this.driver.epoch) return null;
+    if (!win || !owner || owner.window !== win || owner.generation !== this.driver.ledger.windowGeneration || !Array.isArray(owner.containerSlots)) return null;
+    if (openedInfo.windowId != null && owner.id !== openedInfo.windowId) return null;
+    if (openedInfo.generation != null && owner.generation != null && openedInfo.generation !== owner.generation) return null;
+    const pos = openedInfo.pos;
+    const containerType = (typeof openedInfo.block === 'string' ? openedInfo.block : null)
+      ?? (pos ? this.driver.rawBlock?.(pos)?.name : null)
+      ?? win.type
+      ?? null;
     const rec = this.driver.containerMemory.recordSnapshot({
       epoch: this.driver.epoch,
-      dimension: opened.dimension ?? s?.bot?.game?.dimension ?? 'overworld',
-      pos: opened.pos,
-      partnerPos: opened.partnerPos ?? null,
+      dimension: openedInfo.dimension ?? s?.bot?.game?.dimension ?? 'overworld',
+      pos,
+      partnerPos: openedInfo.partnerPos ?? null,
       title: win.title ?? null,
-      containerType: opened.block ?? this.driver.rawBlock?.(opened.pos)?.name ?? win.type ?? null,
-      slots: active.containerSlots,
+      containerType,
+      slots: owner.containerSlots,
       updatedAt: Date.now(),
     });
     if (rec) {
@@ -143,43 +254,62 @@ export class WindowTransport {
     return rec;
   }
 
-  captureSlotPacket(s: any, bot: any, p: any, bulk: any, inventory: any, armor: any, crafting = false) {
+  captureSlotPacket(
+    s: DriverSession,
+    bot: MineflayerBotLike,
+    p: SlotPacketLike,
+    bulk: boolean,
+    inventory: boolean,
+    armor: boolean,
+    crafting = false,
+  ): void {
     const winState = s.window ?? s;
     const owner = this.driver.ledger.current, win = bot.currentWindow;
-    const active = owner?.window === win && win != null && owner.generation === this.driver.ledger.windowGeneration ? owner : null;
+    const active = owner && win != null && owner.window === win && owner.generation === this.driver.ledger.windowGeneration ? owner : null;
     // Decode from the packet, never from the Mineflayer window prediction.
-    const read = (i: any) => decodeSlotStack(bot, i);
-    const enrich = (slots: any, seq: any) => {
+    const read = (i: RawPacketSlotLike | null | undefined) => decodeSlotStack(bot, i);
+    const enrich = (slots: Map<number, PlayerSlotEntry>, seq: number) => {
       for (const [slot, row] of slots) {
         if (!row.name || row.seq !== seq) continue;
-        const itemId = bot.registry.itemsByName[row.name]?.id;
+        const itemIdRaw = bot.registry?.itemsByName?.[row.name]?.id;
+        const itemId = typeof itemIdRaw === 'number' ? itemIdRaw : undefined;
         const decoded = read({ present: true, itemId, itemCount: row.count, nbtData: row.nbt });
-        if (decoded) slots.set(slot, { ...row, ...decoded });
+        if (decoded) slots.set(slot, { ...row, ...decoded, count: decoded.count ?? row.count });
       }
     };
-    if (bot.registry.type === 'pc' && typeof bot.registry.supportFeature === 'function') {
+    const regRec = asRecord(bot.registry);
+    if (regRec?.type === 'pc' && typeof regRec.supportFeature === 'function') {
       if (inventory) enrich(this.driver.ledger.slots, this.driver.ledger.seq);
       if (armor) enrich(this.driver.ledger.armorSlots, this.driver.ledger.armorSeq);
     }
     let observed = inventory || crafting || armor;
     let containerUpdated = false;
     if (bulk) {
-      if (active && p.windowId === active.id && !active.needsContents && p.items.length === win.slots.length) {
-        active.containerSlots = p.items.slice(0, win.inventoryStart).map(read);
+      const invStart = win?.inventoryStart ?? 0;
+      if (active && win && p.windowId === active.id && !active.needsContents && Array.isArray(p.items) && p.items.length === win.slots.length) {
+        active.containerSlots = p.items.slice(0, invStart).map(read);
         if (p.carriedItem !== undefined) active.cursor = read(p.carriedItem);
         else if (active.cursor === undefined) active.cursor = null;
         observed = true;
         containerUpdated = true;
       } else if (!win && p.windowId === 0) {
-        if (p.carriedItem !== undefined) winState.playerCursor = read(p.carriedItem);
-        else if (winState.playerCursor === undefined) winState.playerCursor = null;
+        if (p.carriedItem !== undefined) writePlayerCursor(winState, read(p.carriedItem));
+        else if (Reflect.get(winState, 'playerCursor') === undefined) writePlayerCursor(winState, null);
         observed = true;
       }
     } else if (p.windowId === -1 && p.slot === -1) {
       if (active) active.cursor = read(p.item);
-      else if (!win) winState.playerCursor = read(p.item);
+      else if (!win) writePlayerCursor(winState, read(p.item));
       observed = true;
-    } else if (active && p.windowId === active.id && active.containerSlots && p.slot >= 0 && p.slot < win.inventoryStart) {
+    } else if (
+      active &&
+      win &&
+      p.windowId === active.id &&
+      active.containerSlots &&
+      typeof p.slot === 'number' &&
+      p.slot >= 0 &&
+      p.slot < (win.inventoryStart ?? 0)
+    ) {
       active.containerSlots[p.slot] = read(p.item);
       observed = true;
       containerUpdated = true;
@@ -191,38 +321,44 @@ export class WindowTransport {
     });
   }
 
-  inventoryWindow(window: any, op: any) {
-    const { bot, epoch } = op, s = this.driver.session, ledger = this.driver.ledger, player = window === bot.inventory;
+  inventoryWindow(window: WindowLike | null | undefined, op: WindowOpLike): InventoryWindowScope {
+    const { bot, epoch } = op, s = this.driver.session, ledger = this.driver.ledger;
+    const win = window!;
+    const player = Boolean(bot && win === bot.inventory);
     const owner = player ? null : ledger.current, generation = ledger.windowGeneration;
     const valid = () => this.driver.session === s && this.driver.epoch === epoch && ledger.windowGeneration === generation && (player
-      ? !bot.currentWindow : Boolean(owner && owner.window === window && ledger.current === owner && bot.currentWindow === window));
-    const top = player ? 0 : window.inventoryStart;
+      ? !bot?.currentWindow : Boolean(owner && owner.window === win && ledger.current === owner && bot?.currentWindow === win));
+    const top = player ? 0 : (win.inventoryStart ?? 0);
     const storageCount = STORAGE_SLOTS_END - STORAGE_SLOTS_START + 1;
     return {
-      window, valid, owner, player, top, op, s, generation, sent: false,
-      slot: (i: any) => player ? ledger.item(i) ?? null : i < top ? owner?.containerSlots?.[i] ?? null :
+      window: win, valid, owner, player, top, op, s, generation, sent: false,
+      slot: (i: number) => player ? ledger.item(i) ?? null : i < top ? owner?.containerSlots?.[i] ?? null :
         i < top + storageCount ? ledger.item(STORAGE_SLOTS_START + i - top) ?? null : null,
-      cursor: () => (player ? s?.playerCursor : owner?.cursor) ?? null,
+      cursor: () => (player ? readPlayerCursor(s) : owner?.cursor) ?? null,
       initialized: () => player ? !ledger.inventoryStateStale : Boolean(owner?.containerSlots),
     };
   }
 
-  async withPinnedWindowClick(scope: any, fn: any) {
-    const s = scope.s ?? this.driver.session, bot = scope.op?.bot ?? s?.bot;
-    const winState = s ? (s.window ?? s) : null;
-    const pin = {
-      window: scope.window,
-      isPlayer: scope.player,
-      windowId: scope.player ? 0 : scope.window.id,
-      generation: scope.generation ?? this.driver.ledger.windowGeneration,
+  async withPinnedWindowClick<T = unknown>(
+    scope: InventoryWindowScope | UnknownRecord,
+    fn: (pin: WindowClickPin) => T,
+  ): Promise<Awaited<T>> {
+    const sc = scope as InventoryWindowScope;
+    const s = sc.s ?? this.driver.session, bot = sc.op?.bot ?? s?.bot;
+    const winState = resolveWinState(s);
+    const pin: WindowClickPin = {
+      window: sc.window,
+      isPlayer: Boolean(sc.player),
+      windowId: sc.player ? 0 : sc.window.id,
+      generation: sc.generation ?? this.driver.ledger.windowGeneration,
       blocked: false,
       sent: false,
     };
-    const prev = winState ? winState.activeWindowClick : null;
+    const prev = winState ? (winState.activeWindowClick ?? null) : null;
     if (winState) winState.activeWindowClick = pin;
     const hadLastDigTime = Boolean(bot && Object.prototype.hasOwnProperty.call(bot, 'lastDigTime'));
     const prevLastDigTime = bot?.lastDigTime;
-    if (bot && prevLastDigTime != null && Number.isFinite(prevLastDigTime) && (Date.now() - prevLastDigTime) < DIG_CLICK_TIMEOUT) {
+    if (bot && typeof prevLastDigTime === 'number' && Number.isFinite(prevLastDigTime) && (Date.now() - prevLastDigTime) < DIG_CLICK_TIMEOUT) {
       bot.lastDigTime = 0;
     }
     try {
@@ -233,15 +369,19 @@ export class WindowTransport {
         else delete bot.lastDigTime;
       }
       if (pin.sent) {
-        scope.sent = true;
-        if (scope.op) scope.op._mutated = true;
+        sc.sent = true;
+        if (sc.op) sc.op._mutated = true;
       }
       if (winState && winState.activeWindowClick === pin) winState.activeWindowClick = prev;
     }
   }
 
-  async withDynamicWindowClick({ allowedType = null }: Record<string, any> = {}, op: any, fn: any) {
-    const { bot } = op;
+  async withDynamicWindowClick<T = unknown>(
+    { allowedType = null }: { allowedType?: RegExp | null; [key: string]: unknown } = {},
+    op: WindowOpLike,
+    fn: (pin: WindowClickPin) => T,
+  ): Promise<Awaited<T>> {
+    const bot = op.bot!;
     if (bot.currentWindow) {
       if (allowedType && !allowedType.test(String(bot.currentWindow.type ?? ''))) {
         throw notSent(error(E.BODY_BUSY, 'Unexpected window already open.'));
@@ -249,22 +389,11 @@ export class WindowTransport {
       return this.withPinnedWindowClick(this.inventoryWindow(bot.currentWindow, op), fn);
     }
     const s = this.driver.session;
-    const winState = s ? (s.window ?? s) : null;
-    const pin: {
-      window: any;
-      isPlayer: boolean;
-      windowId: any;
-      generation: number | null;
-      pendingOpen: boolean;
-      blocked: boolean;
-      closed: boolean;
-      clientClosed: boolean;
-      sent: boolean;
-      armResult?: any;
-    } = {
+    const winState = resolveWinState(s);
+    const pin: WindowClickPin = {
       window: null,
       isPlayer: false,
-      windowId: null,
+      windowId: undefined,
       generation: null,
       pendingOpen: true,
       blocked: false,
@@ -272,8 +401,9 @@ export class WindowTransport {
       clientClosed: false,
       sent: false,
     };
-    const onWinOpen = (win: any) => {
-      if (!pin.blocked && !pin.window && (!allowedType || allowedType.test(String(win?.type ?? '')))) {
+    const onWinOpen = (rawWin: unknown) => {
+      const win = asRecord(rawWin) as WindowLike | null;
+      if (!pin.blocked && !pin.window && win && (!allowedType || allowedType.test(String(win.type ?? '')))) {
         if (win === bot.currentWindow) this.driver.ledger.bindWindow(win);
         pin.window = win;
         pin.windowId = win.id;
@@ -283,13 +413,13 @@ export class WindowTransport {
         pin.blocked = true;
       }
     };
-    const onWinClose = (win: any) => {
-      if (pin.window && win === pin.window) {
+    const onWinClose = (rawWin: unknown) => {
+      if (pin.window && rawWin === pin.window) {
         pin.closed = true;
         if (!pin.clientClosed) pin.blocked = true;
       }
     };
-    const prev = winState ? winState.activeWindowClick : null;
+    const prev = winState ? (winState.activeWindowClick ?? null) : null;
     if (winState) winState.activeWindowClick = pin;
     if (typeof bot.on === 'function') {
       bot.on('windowOpen', onWinOpen);
@@ -298,7 +428,7 @@ export class WindowTransport {
     try {
       return await fn(pin);
     } finally {
-      const off = (ev: any, handler: any) => {
+      const off = (ev: string, handler: (...args: unknown[]) => void) => {
         if (typeof bot.off === 'function') bot.off(ev, handler);
         else bot.removeListener?.(ev, handler);
       };
@@ -309,39 +439,52 @@ export class WindowTransport {
     }
   }
 
-  inventoryWaitMs(op: any, maximum = 1100) {
+  inventoryWaitMs(op: WindowOpLike, maximum = 1100): number {
     return Math.max(0, Math.min(maximum, (op.deadlineMs ?? Infinity) - performance.now()));
   }
 
-  async syncWindowOnce(window: any, { bot, guard, signal }: Record<string, any>, timeoutMs = 1500) {
-    if (!bot._syncWindow || timeoutMs <= 0) return { timedOut: false };
+  async syncWindowOnce(
+    window: WindowLike | null | undefined,
+    scope: WindowOpLike | UnknownRecord,
+    timeoutMs = 1500,
+  ): Promise<{ timedOut: boolean; failed?: boolean }> {
+    const bot = scope.bot as MineflayerBotLike | undefined;
+    const guard = scope.guard as (() => void) | undefined;
+    const signal = scope.signal as AbortSignal | undefined;
+    const syncWindowFn = typeof bot?._syncWindow === 'function'
+      ? (bot._syncWindow as (win: WindowLike | null | undefined) => unknown)
+      : null;
+    if (!bot || !syncWindowFn || timeoutMs <= 0) return { timedOut: false };
     const s = this.driver.session;
-    const winState = s ? (s.window ?? s) : null;
+    const winState = resolveWinState(s);
     const isPlayer = Boolean(bot.inventory && window === bot.inventory);
-    const syncPin = {
+    const syncPin: UnknownRecord = {
       window,
       isPlayer,
       windowId: isPlayer ? (window?.id ?? 0) : window?.id,
       generation: this.driver.ledger.windowGeneration,
     };
-    const prevSync = winState ? winState.activeSyncWindow : null;
+    const prevSync = winState ? (winState.activeSyncWindow ?? null) : null;
     if (winState) winState.activeSyncWindow = syncPin;
-    const owned: any[] = [];
-    const prev = new Map();
+    const owned: Array<[string, (...args: unknown[]) => void]> = [];
+    const prev = new Map<string, PropertyDescriptor | undefined>();
     let depth = 0;
-    for (const m of ['once', 'on', 'addListener']) {
-      if (typeof bot[m] !== 'function') continue;
+    for (const m of ['once', 'on', 'addListener'] as const) {
+      const origRaw = bot[m];
+      if (typeof origRaw !== 'function') continue;
       prev.set(m, Object.getOwnPropertyDescriptor(bot, m));
-      const orig = bot[m];
-      bot[m] = function (this: any, ev: any, fn: any, ...rest: any[]) {
+      const orig = origRaw as (this: unknown, ev: string, fn: (...args: unknown[]) => void, ...rest: unknown[]) => unknown;
+      bot[m] = function (this: unknown, ev: string, fn: (...args: unknown[]) => void, ...rest: unknown[]) {
         if (depth === 0 && typeof fn === 'function') owned.push([ev, fn]);
         depth++;
         try { return orig.call(this, ev, fn, ...rest); }
         finally { depth--; }
       };
     }
-    let timer, timedOut = false, syncSettled = false, failed = false, sync;
-    try { sync = Promise.resolve(bot._syncWindow(window)); }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false, syncSettled = false, failed = false;
+    let sync: Promise<unknown>;
+    try { sync = Promise.resolve(syncWindowFn.call(bot, window)); }
     catch (err) { sync = Promise.reject(err); }
     finally {
       for (const [m, desc] of prev) {
@@ -351,16 +494,17 @@ export class WindowTransport {
     }
     sync.then(() => { syncSettled = true; }, () => { syncSettled = true; });
     try {
-      await abortable(Promise.race([
+      const race = Promise.race([
         sync,
         new Promise<void>(resolve => { timer = setTimeout(() => { timedOut = true; resolve(); }, timeoutMs); }),
-      ]), signal);
+      ]);
+      await (signal ? abortable(race, signal) : race);
     } catch (err) {
-      if (signal.aborted) throw err;
+      if (signal?.aborted) throw err;
       failed = true;
       /* Only inbound packets can supply missing evidence. */
     } finally {
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
       if (winState && winState.activeSyncWindow === syncPin) winState.activeSyncWindow = prevSync;
       const remove = bot.removeListener ?? bot.off;
       if (!syncSettled && typeof remove === 'function') {
@@ -368,20 +512,20 @@ export class WindowTransport {
       }
       sync.catch(() => {});
     }
-    guard();
+    guard?.();
     return failed ? { timedOut, failed: true } : { timedOut };
   }
 
-  async syncEvidence(window: any, op: any, timeoutMs = 1500) {
+  async syncEvidence(window: WindowLike | null | undefined, op: WindowOpLike, timeoutMs = 1500): Promise<void> {
     await this.syncWindowOnce(window, op, timeoutMs);
   }
 
-  async syncPlayerInventory(op: any, ready: any = null, timeoutMs = 1500) {
-    const { bot } = op;
-    if (!bot._syncWindow) return;
+  async syncPlayerInventory(op: WindowOpLike, ready: (() => boolean) | null = null, timeoutMs = 1500): Promise<void> {
+    const bot = op.bot;
+    if (!bot || typeof bot._syncWindow !== 'function') return;
     const deadline = Date.now() + timeoutMs;
     const isReady = () => !bot.inventory?.selectedItem && (!ready || ready());
-    const events = [
+    const events: Array<[EventSourceLike, string]> = [
       [this.driver, 'serverInventory'], [this.driver, 'serverEquipment'], [this.driver, 'epoch'],
       [bot, 'heldItemChanged'], [bot, 'setWindowItems:0'], [bot, 'windowOpen'], [bot, 'windowClose'],
     ];
@@ -403,21 +547,25 @@ export class WindowTransport {
     }
   }
 
-  closeAbandonedPacketWindow(s: DriverSession | null, bot: any, windowId: number) {
+  closeAbandonedPacketWindow(s: DriverSession | null, bot: MineflayerBotLike | null | undefined, windowId: number): boolean {
     return closeAbandonedPacketWindow(s, bot, windowId);
   }
 
-  closeWindowSafely(s: DriverSession | null, bot: any, win: any) {
+  closeWindowSafely(s: DriverSession | null, bot: MineflayerBotLike | null | undefined, win: WindowLike | null | undefined): boolean {
     return closeWindowSafely(s, bot, win);
   }
 
-  _waitForCondition(op: any, checkFn: () => boolean, timeoutMs: number, events: any) {
+  _waitForCondition(op: WindowOpLike, checkFn: () => boolean, timeoutMs: number, events: ReadonlyArray<readonly [unknown, string]>): Promise<boolean> {
+    const waitOp = {
+      guard: op.guard ?? (() => {}),
+      signal: op.signal ?? new AbortController().signal,
+    };
     return typeof this.driver.waitForCondition === 'function'
-      ? this.driver.waitForCondition(op, checkFn, timeoutMs, events)
-      : waitForDriverCondition(op, checkFn, timeoutMs, events);
+      ? this.driver.waitForCondition(waitOp, checkFn, timeoutMs, events)
+      : waitForDriverCondition(waitOp, checkFn, timeoutMs, events);
   }
 
-  async inventoryEvidence(scope: any, checkFn: any) {
+  async inventoryEvidence(scope: InventoryWindowScope, checkFn: () => boolean): Promise<boolean> {
     const { op, window, valid } = scope;
     if (valid() && checkFn()) return true;
     if (valid()) await this.syncEvidence(window, op, this.inventoryWaitMs(op, 700));
@@ -425,59 +573,90 @@ export class WindowTransport {
       [op.bot, 'windowOpen'], [op.bot, 'windowClose']]).then(() => valid() && checkFn());
   }
 
-  async inventoryReady(scope: any) {
+  async inventoryReady(scope: InventoryWindowScope): Promise<boolean> {
     const ready = () => scope.initialized() && (scope.cursor() ?? null) === null && !scope.window.selectedItem;
     return this.inventoryEvidence(scope, ready);
   }
 
-  async _pinAndSendWindowClick(scope: any, index: any, button: any, mode: any, onDispatch: any = null, onAccepted: any = null) {
+  async _pinAndSendWindowClick(
+    scope: InventoryWindowScope,
+    index: number,
+    button: number,
+    mode: number,
+    onDispatch: (() => void) | null = null,
+    onAccepted: (() => void) | null = null,
+  ): Promise<void> {
     const { op } = scope;
-    op.guard();
-    await this.withPinnedWindowClick(scope, async (pin: any) => {
-      const declined = (message: any) => pin.sent || scope.sent ? uncertain(null, message) : notSent(error(E.BODY_BUSY, message));
-      const sent = dispatchInput(op, () => {
+    op.guard?.();
+    await this.withPinnedWindowClick(scope, async (pin) => {
+      const declined = (message: string) => pin.sent || scope.sent ? uncertain(null, message) : notSent(error(E.BODY_BUSY, message));
+      const dispatchCtx = Object.assign(deriveOperationContext(op), {
+        guard: op.guard ?? (() => {}),
+      });
+      const sent: unknown = dispatchInput(dispatchCtx, () => {
         onDispatch?.();
-        return op.bot.clickWindow(index, button, mode);
+        return op.bot?.clickWindow?.(index, button, mode);
       });
       if (sent === false) throw declined('Inventory click was declined.');
       if (!pin.blocked || pin.sent) onAccepted?.();
       op._mutated = true;
       try {
         if (pin.blocked) this.driver.track(sent);
-        else await op.wait(sent);
+        else await op.wait?.(sent);
       } finally {
         if (pin.blocked) throw declined('Inventory window changed during the click.');
       }
     });
     scope.sent = true;
-    op.guard();
+    op.guard?.();
   }
 
-  async inventoryClick(scope: any, index: any, button: any, mode: any, after: any, cursor: any, onDispatch: any = null) {
+  async inventoryClick(
+    scope: InventoryWindowScope,
+    index: number,
+    button: number,
+    mode: number,
+    after: SlotItemLike | null,
+    cursor: SlotItemLike | null,
+    onDispatch: (() => void) | null = null,
+  ): Promise<void> {
     const { op, window, s, valid } = scope;
-    op.guard();
+    op.guard?.();
     if (!valid() || this.inventoryWaitMs(op) <= 0) throw notSent(error(E.BODY_BUSY, 'Inventory window changed before the click.'));
     if (index !== -999 && !sameStack(scope.slot(index), window.slots?.[index] ?? null) ||
        !sameStack(scope.cursor(), window.selectedItem ?? null))
       throw notSent(error(E.BODY_BUSY, 'Inventory prediction disagrees with the current receipt.'));
-    const at = s.slotReceipt;
-    let mutation;
+    const at = s?.slotReceipt ?? 0;
+    let mutation: unknown;
     await this._pinAndSendWindowClick(scope, index, button, mode, onDispatch, () => {
       mutation = op.mutationRecord?.beginMutation?.({ kind: 'window_click', slot: index });
     });
-    if (!await this.inventoryEvidence(scope, () => s.slotReceipt > at && sameStack(scope.cursor(), cursor) &&
+    if (!await this.inventoryEvidence(scope, () => (s?.slotReceipt ?? 0) > at && sameStack(scope.cursor(), cursor) &&
         (index === -999 || sameStack(scope.slot(index), after))))
       throw uncertain(null, 'Inventory click did not receive the expected slot and cursor state.');
     if (mutation) op.mutationRecord?.confirmMutation?.(mutation);
   }
 
-  async dispatchRawWindowClick(scope: any, index: any, button: any, mode: any, onAccepted: any = null) {
+  async dispatchRawWindowClick(
+    scope: InventoryWindowScope,
+    index: number,
+    button: number,
+    mode: number,
+    onAccepted: (() => void) | null = null,
+  ): Promise<void> {
     return this._pinAndSendWindowClick(scope, index, button, mode, null, onAccepted);
   }
 
-  async moveInventoryStack(scope: any, from: any, to: any, count: any, source: any, target: any) {
+  async moveInventoryStack(
+    scope: InventoryWindowScope,
+    from: number,
+    to: number,
+    count: number,
+    source: SlotItemLike & { count: number },
+    target: SlotItemLike | null | undefined,
+  ): Promise<void> {
     const { op, window, valid } = scope;
-    const { bot } = op;
+    const bot = op.bot!;
     const resultSlot = inferCraftingResultSlot(window, scope.player);
     if (resultSlot >= 0 && from === resultSlot && source && count < source.count) {
       throw notSent(new ContractError(E.BODY_BUSY, 'Result slot only supports full-stack atomic take.', {
@@ -497,7 +676,7 @@ export class WindowTransport {
     const totalSlots = scope.player ? STORAGE_SLOTS_END + 2 : (window.slots?.length ?? STORAGE_SLOTS_START + 36);
     const beforeTo = target?.count ?? 0;
     const beforeOutputCount = isProcessingDest && to === 0 ? (scope.slot(2)?.count ?? 0) : 0;
-    const beforeProps = new Map(scope.owner?.properties ?? []);
+    const beforeProps = new Map<number, number>(scope.owner?.properties ?? []);
     const sourceKey = itemVariantKey(source);
     let evidenceArmed = false, sawFullDestIncrease = false, sawFuelIgnition = false;
     const onEvidenceSlot = () => {
@@ -505,11 +684,14 @@ export class WindowTransport {
       const curTo = scope.slot(to);
       if (curTo && (curTo.count ?? 0) >= beforeTo + count && itemVariantKey(curTo) === sourceKey) sawFullDestIncrease = true;
     };
-    const onEvidenceProp = (ev: any) => {
+    const onEvidenceProp = (rawEv: unknown) => {
+      const ev = asRecord(rawEv);
       if (!evidenceArmed || sawFuelIgnition || to !== 1) return;
       if (ev?.epoch !== this.driver.epoch || ev?.windowId !== window.id) return;
       const prevBurn = beforeProps.get(0) ?? 0;
-      if ((ev.property === 0 && ev.value > prevBurn) || (prevBurn === 0 && ev.property === 1 && ev.value > 0)) {
+      const prop = typeof ev.property === 'number' ? ev.property : -1;
+      const val = typeof ev.value === 'number' ? ev.value : 0;
+      if ((prop === 0 && val > prevBurn) || (prevBurn === 0 && prop === 1 && val > 0)) {
         sawFuelIgnition = true;
       }
     };
@@ -535,8 +717,8 @@ export class WindowTransport {
 
     const maxStack = resolveMaxStackSize(target ?? source, this.driver.data);
     const steps = planMinimalMoveClicks(source.count, beforeTo, count, maxStack);
-    let mutation;
-    const click = (index: any, button: any, mode: any) => this.dispatchRawWindowClick(scope, index, button, mode, () => {
+    let mutation: unknown;
+    const click = (index: number, button: number, mode: number) => this.dispatchRawWindowClick(scope, index, button, mode, () => {
       mutation ??= op.mutationRecord?.beginMutation?.({ kind: 'window_move', from, to });
     });
     let ok = false;
@@ -566,15 +748,15 @@ export class WindowTransport {
       const verifyBudget = Math.min(250, Math.floor(totalBudget * 0.65));
       ok = valid() && moveVerified();
       if (!ok && valid() && verifyBudget > 0) {
-        const waitEvents = [[this.driver, 'inventoryReceipt'], ...(isProcessingDest ? [[this.driver, 'windowProperty']] : []), [op.bot, 'windowOpen'], [op.bot, 'windowClose']];
+        const waitEvents: Array<[unknown, string]> = [[this.driver, 'inventoryReceipt'], ...(isProcessingDest ? [[this.driver, 'windowProperty'] as [unknown, string]] : []), [op.bot, 'windowOpen'], [op.bot, 'windowClose']];
         const verifyAbort = new AbortController();
-        const verifySignal = AbortSignal.any([op.signal, verifyAbort.signal]);
+        const verifySignal = AbortSignal.any(op.signal ? [op.signal, verifyAbort.signal] : [verifyAbort.signal]);
         const verifyOp = deriveOperationContext(op, {
           signal: verifySignal,
-          wait: (p: any) => abortable(this.driver.track(p), verifySignal),
-          guard: () => { op.guard(); check(verifySignal); },
+          wait: <T>(p: Promise<T> | T) => abortable(this.driver.track(p), verifySignal),
+          guard: () => { op.guard?.(); check(verifySignal); },
         });
-        const syncPromise = bot._syncWindow
+        const syncPromise = typeof bot._syncWindow === 'function'
           ? this.syncEvidence(window, verifyOp, verifyBudget).catch(() => {})
           : Promise.resolve();
         try {
@@ -595,7 +777,7 @@ export class WindowTransport {
       return;
     }
 
-    let cursorCleanAtEnd = valid() && (scope.cursor() ?? null) === null && (window.selectedItem ?? null) === null;
+    const cursorCleanAtEnd = valid() && (scope.cursor() ?? null) === null && (window.selectedItem ?? null) === null;
     const cursorKnownEmpty = cursorCleanAtEnd;
     let cursorRecovered = false;
     if (!cursorCleanAtEnd && valid()) {
@@ -603,22 +785,22 @@ export class WindowTransport {
       const resSlot = inferCraftingResultSlot(window, scope.player);
       const isShulkerWin = /shulker/i.test(String(window?.type ?? ''));
       const heldIsShulker = Boolean(heldCursor?.name && (heldCursor.name === 'shulker_box' || String(heldCursor.name).endsWith('_shulker_box')));
-      const invStart = scope.player ? STORAGE_SLOTS_START : (Number.isInteger(window.inventoryStart) ? window.inventoryStart : Math.max(0, totalSlots - 36));
+      const invStart = scope.player ? STORAGE_SLOTS_START : (typeof window.inventoryStart === 'number' && Number.isInteger(window.inventoryStart) ? window.inventoryStart : Math.max(0, totalSlots - 36));
       const invEnd = scope.player ? Math.min(totalSlots, STORAGE_SLOTS_END + 1) : totalSlots;
-      const isWritableRecoverySlot = (idx: any) => {
+      const isWritableRecoverySlot = (idx: number) => {
         if (idx < 0 || idx >= totalSlots || idx === resSlot) return false;
         if (scope.player) return idx >= STORAGE_SLOTS_START && idx <= STORAGE_SLOTS_END;
         if (isShulkerWin && heldIsShulker && idx < invStart) return false;
         return true;
       };
-      const canStackSlot = (idx: any) => {
+      const canStackSlot = (idx: number) => {
         if (!isWritableRecoverySlot(idx)) return false;
         const cur = scope.slot(idx) ?? window.slots?.[idx] ?? null;
         if (!cur) return true;
-        return heldCursor && itemVariantKey(cur) === itemVariantKey(heldCursor) &&
-          cur.count + (heldCursor.count ?? 1) <= resolveMaxStackSize(cur, this.driver.data);
+        return Boolean(heldCursor && itemVariantKey(cur) === itemVariantKey(heldCursor) &&
+          (cur.count ?? 0) + (heldCursor.count ?? 1) <= resolveMaxStackSize(cur, this.driver.data));
       };
-      let recSlot = canStackSlot(from) ? from : null;
+      let recSlot: number | null = canStackSlot(from) ? from : null;
       if (recSlot == null) {
         for (let i = invStart; i < invEnd; i++) {
           if (isWritableRecoverySlot(i) && !(scope.slot(i) ?? window.slots?.[i] ?? null)) { recSlot = i; break; }
@@ -641,13 +823,13 @@ export class WindowTransport {
           const cursorClean = () => valid() && (scope.cursor() ?? null) === null && (window.selectedItem ?? null) === null;
           if (!cursorClean() && recBudget > 0) {
             const recAbort = new AbortController();
-            const recSignal = AbortSignal.any([op.signal, recAbort.signal]);
+            const recSignal = AbortSignal.any(op.signal ? [op.signal, recAbort.signal] : [recAbort.signal]);
             const recOp = deriveOperationContext(op, {
               signal: recSignal,
-              wait: (p: any) => abortable(this.driver.track(p), recSignal),
-              guard: () => { op.guard(); check(recSignal); },
+              wait: <T>(p: Promise<T> | T) => abortable(this.driver.track(p), recSignal),
+              guard: () => { op.guard?.(); check(recSignal); },
             });
-            const recSync = bot._syncWindow
+            const recSync = typeof bot._syncWindow === 'function'
               ? this.syncEvidence(window, recOp, recBudget).catch(() => {})
               : Promise.resolve();
             try {
@@ -660,7 +842,7 @@ export class WindowTransport {
           }
           cursorRecovered = cursorClean();
         } catch {
-          op.guard();
+          op.guard?.();
         }
       }
     }
@@ -675,7 +857,7 @@ export class WindowTransport {
       else op.mutationRecord?.confirmMutation?.(mutation);
     }
     const err = uncertain(null, 'Inventory move was not conserved.');
-    err.details = { ...((err.details as Record<string, any>) ?? {}), reason, cursorRecovered, cursorKnownEmpty };
+    err.details = { ...(asRecord(err.details) ?? {}), reason, cursorRecovered, cursorKnownEmpty };
     throw err;
   }
 }
@@ -683,8 +865,6 @@ export class WindowTransport {
 // Thin compatibility shim for standalone unit tests that spread windowTransportMethods onto mock hosts.
 function compatWindowTransport(host: MineflayerDriverHost): WindowTransport {
   const ctrl = new WindowTransport(host);
-  const hostMap = host as unknown as Record<string, unknown>;
-  const ctrlMap = ctrl as unknown as Record<string, unknown>;
   for (const k of [
     'withPinnedWindowClick',
     'inventoryWaitMs',
@@ -694,9 +874,9 @@ function compatWindowTransport(host: MineflayerDriverHost): WindowTransport {
     'syncEvidence',
     'syncPlayerInventory',
   ] as const) {
-    const fn = hostMap[k];
-    if (typeof fn === 'function' && fn !== (windowTransportMethods as Record<string, unknown>)[k]) {
-      ctrlMap[k] = fn.bind(host);
+    const fn: unknown = Reflect.get(host, k);
+    if (typeof fn === 'function' && fn !== Reflect.get(windowTransportMethods, k)) {
+      Reflect.set(ctrl, k, fn.bind(host));
     }
   }
   return ctrl;

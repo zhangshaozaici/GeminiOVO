@@ -270,7 +270,7 @@ export interface DaemonBodyPortLike {
   slotSnapshot?: (opts?: UnknownRecord) => { epoch?: number; stale?: boolean; [key: string]: unknown };
   authoritativeCount?: (item: string) => number;
   worldSnapshot?: (opts?: UnknownRecord) => {
-    readCell: (pos: Point3) => { state?: string; block?: string; properties?: UnknownRecord } | null;
+    readCell: (pos: Point3) => { state?: string; block?: string | null; properties?: UnknownRecord } | null;
     [key: string]: unknown;
   };
   observeBlocks?(

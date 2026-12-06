@@ -3,39 +3,111 @@ import { Vec3 } from 'vec3';
 import { ALL_BED_BLOCKS, ContractError, ERROR_CODES as E } from '../../contracts/index.js';
 import { DEFAULT_MIN_Y, DEFAULT_WORLD_HEIGHT, enumerateIntersectingSections, sectionCoord, sectionKey } from './sphere-aabb.js';
 import {
-  CARDINAL_FACES,
-  FLUID_VOLUME_BLOCKS,
-  LAVA_BLOCKS,
   SectionIndex,
-  VOXEL_FLAG_LAVA,
-  WATER_VOLUME_BLOCKS,
   decodeBlockProperties,
-  faceCoversUnitSquare,
   getLoadedColumn,
   getRegistryTables,
   readColumnStateId,
   readSectionStateId,
 } from './section-index.js';
-
 import {
-  FACE_OFFSETS,
   classifyBlockExposure,
   isBlockFaceOccluding,
   isBlockFaceOpen,
   makeExposureChecker,
 } from './exposure-filter.js';
 import { BoundedMatchHeap, clusterMatches, clusterMatchesAsync } from './cluster-search.js';
+import type {
+  BlockDefLike,
+  BlockLike,
+  BlockMatch,
+  BotLike,
+  BoxPaletteEntry,
+  ChunkColumnLike,
+  ClusterMatch,
+  ColumnLookupHint,
+  DirectObservedBlock,
+  ExposedCheckFn,
+  ExposedHookFn,
+  ExposedOnlyMode,
+  FindBlocksOptions,
+  IntVec3,
+  McDataLike,
+  MockCellValue,
+  ObserveBlocksOptions,
+  ObserveBlocksResult,
+  ObserveBoxOptions,
+  ObserveBoxResult,
+  OperationContextLike,
+  QueryCoverage,
+  RegistryTables,
+  ScanStats,
+  SectionCoordEntry,
+  SectionIndexEntry,
+  SnapshotCell,
+  SnapshotScopeInput,
+  UncertainCellFn,
+  Vec3Like,
+  WorldLike,
+  WorldQueryOptions,
+  WorldQuerySnapshot,
+} from './types.js';
 
 export * from './sphere-aabb.js';
 export * from './section-index.js';
 export * from './tool-snapshot.js';
 export * from './threat-sample.js';
+export type * from './types.js';
 export { classifyBlockExposure } from './exposure-filter.js';
 export { BoundedMatchHeap, clusterMatches, clusterMatchesAsync } from './cluster-search.js';
 
+export type WorldQueryResult = Array<BlockMatch | ClusterMatch> & {
+  coverage?: QueryCoverage;
+};
+
+type DirectCellResult =
+  | { state: 'unloaded' | 'uncertain' }
+  | { state: 'known'; block: string; properties?: Readonly<Record<string, unknown>> };
+
+interface QuerySpec {
+  origin: Vec3Like;
+  radius: number;
+  limit: number;
+  exposedOnly: ExposedOnlyMode;
+  cluster: boolean;
+  props: Readonly<Record<string, unknown>> | null;
+  yMin: number;
+  yMax: number;
+  worldMinY: number;
+  worldMaxY: number;
+  tables: RegistryTables;
+  wantedIds: Set<number>;
+  wantedNamesById: Map<number, string>;
+  wantedStateIds: Set<number> | null;
+  wantedHasAir: boolean;
+  names: string[];
+}
+
+interface ExposedCandidate {
+  block: string;
+  bx: number;
+  by: number;
+  bz: number;
+  distSq: number;
+  distance: number;
+}
+
+interface ClusterEarlyExitTracker {
+  lastModCount: number;
+  lastReplacements: number;
+  lastBestDistSq: number;
+  threshold: number;
+  scansSinceEval: number;
+}
+
 const aliases = new Map(Object.entries({ cave_air: 'air', void_air: 'air', flowing_water: 'water', flowing_lava: 'lava' }));
-const normalizeName = (name: any) => aliases.get(name) ?? name;
-const cellKey = (x: any, y: any, z: any) => `${x},${y},${z}`;
+const normalizeName = (name: string): string => aliases.get(name) ?? name;
+const cellKey = (x: number, y: number, z: number): string => `${x},${y},${z}`;
 const MAX_WORLD_COORD = 30_000_000;
 
 const DEFAULT_ORES = Object.freeze([
@@ -133,7 +205,7 @@ export const BLOCK_TAGS: Readonly<Record<string, readonly string[]>> = Object.fr
   '#beds': ALL_BED_BLOCKS,
 });
 
-function expandSingleTag(tag: any, blocksByName: any) {
+function expandSingleTag(tag: string, blocksByName: Readonly<Record<string, unknown>> | null): readonly string[] {
   if (tag === '#ores') {
     const names = blocksByName
       ? Object.keys(blocksByName).filter((n) => n.endsWith('_ore') || n === 'ancient_debris')
@@ -149,7 +221,7 @@ function expandSingleTag(tag: any, blocksByName: any) {
             n.endsWith('_hyphae') ||
             NETHER_STEM_LOGS.has(n) ||
             n === 'bamboo_block' ||
-            n === 'stripped_bamboo_block'
+            n === 'stripped_bamboo_block',
         )
       : [];
     return names.length ? names : DEFAULT_LOGS;
@@ -157,7 +229,7 @@ function expandSingleTag(tag: any, blocksByName: any) {
   if (tag === '#fluids') return DEFAULT_FLUIDS;
   if (tag === '#stations') {
     if (!blocksByName) return DEFAULT_STATIONS;
-    const seen = new Set(DEFAULT_STATIONS);
+    const seen = new Set<string>(DEFAULT_STATIONS);
     const out = [...DEFAULT_STATIONS];
     for (const n of Object.keys(blocksByName)) {
       if (n.endsWith('_shulker_box') && !seen.has(n)) {
@@ -174,9 +246,12 @@ function expandSingleTag(tag: any, blocksByName: any) {
 /**
  * Expands block names and #tag patterns (#ores, #logs, #fluids, #stations, #beds) into unique registry names.
  */
-export function expandBlockPatterns(patterns: Iterable<string>, blocksByName: Record<string, unknown> | null = null): string[] {
-  const out = [];
-  const seen = new Set();
+export function expandBlockPatterns(
+  patterns: Iterable<string>,
+  blocksByName: Readonly<Record<string, unknown>> | null = null,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
   for (const raw of patterns) {
     if (typeof raw !== 'string' || !raw.length) continue;
     const item = raw.trim().replace(/^minecraft:/, '');
@@ -195,19 +270,22 @@ export function expandBlockPatterns(patterns: Iterable<string>, blocksByName: Re
   return out;
 }
 
-function matchingStateIdsForProps(def: any, props: any) {
+function matchingStateIdsForProps(
+  def: BlockDefLike | null | undefined,
+  props: Readonly<Record<string, unknown>>,
+): number[] | null {
   const entries = Object.entries(props);
   if (!entries.length) return null;
-  if (!def || !Number.isInteger(def.minStateId)) return [];
+  if (!def || typeof def.minStateId !== 'number' || !Number.isInteger(def.minStateId)) return [];
   const states = Array.isArray(def.states) ? def.states : [];
   if (!states.length) return [];
 
-  const stateByName = new Map(states.map((s: any) => [s.name, s]));
+  const stateByName = new Map(states.map((s) => [s.name, s]));
   for (const [k] of entries) {
     if (!stateByName.has(k)) return [];
   }
 
-  const out = [];
+  const out: number[] = [];
   const minId = def.minStateId;
   const maxId = def.maxStateId ?? minId;
   for (let sid = minId; sid <= maxId; sid++) {
@@ -225,7 +303,10 @@ function matchingStateIdsForProps(def: any, props: any) {
   return out;
 }
 
-function matchesPropsMap(expected: any, actual: any) {
+function matchesPropsMap(
+  expected: Readonly<Record<string, unknown>> | null | undefined,
+  actual: Readonly<Record<string, unknown>> | null | undefined,
+): boolean {
   if (!expected) return true;
   if (!actual) return false;
   for (const [k, v] of Object.entries(expected)) {
@@ -234,11 +315,24 @@ function matchesPropsMap(expected: any, actual: any) {
   return true;
 }
 
-function resolveWorldBounds(bot: any, origin: any, radius: any) {
+function unwrapColumnEntry(entry: unknown): ChunkColumnLike | null {
+  if (!entry || typeof entry !== 'object') return null;
+  if ('column' in entry) {
+    const wrapped = (entry as { column?: unknown }).column;
+    if (wrapped && typeof wrapped === 'object') return wrapped as ChunkColumnLike;
+  }
+  return entry as ChunkColumnLike;
+}
+
+function resolveWorldBounds(
+  bot: BotLike | null | undefined,
+  origin: Vec3Like,
+  radius: number,
+): { worldMinY: number; worldMaxY: number } {
   const gameMinY = bot?.game?.minY;
   const gameHeight = bot?.game?.height;
-  let worldMinY = Number.isFinite(gameMinY) ? gameMinY : DEFAULT_MIN_Y;
-  let worldMaxY = worldMinY + (Number.isFinite(gameHeight) ? gameHeight : DEFAULT_WORLD_HEIGHT) - 1;
+  let worldMinY = typeof gameMinY === 'number' && Number.isFinite(gameMinY) ? gameMinY : DEFAULT_MIN_Y;
+  let worldMaxY = worldMinY + (typeof gameHeight === 'number' && Number.isFinite(gameHeight) ? gameHeight : DEFAULT_WORLD_HEIGHT) - 1;
 
   const world = bot?.world;
   if (!world || radius < 0) {
@@ -249,11 +343,12 @@ function resolveWorldBounds(bot: any, origin: any, radius: any) {
   let colMax = -Infinity;
   let inspectedAny = false;
   let hasNegativeSections = false;
-  const inspectColumn = (col: any) => {
-    if (!col || typeof col !== 'object') return;
+  const inspectColumn = (rawCol: unknown) => {
+    if (!rawCol || typeof rawCol !== 'object') return;
+    const col = rawCol as ChunkColumnLike;
     inspectedAny = true;
-    const cMinY = Number.isFinite(col.minY) ? col.minY : null;
-    const cHeight = Number.isFinite(col.worldHeight)
+    const cMinY = typeof col.minY === 'number' && Number.isFinite(col.minY) ? col.minY : null;
+    const cHeight = typeof col.worldHeight === 'number' && Number.isFinite(col.worldHeight)
       ? col.worldHeight
       : (Array.isArray(col.sections) && col.sections.length > 0 ? col.sections.length * 16 : null);
     if (cMinY === null && cHeight !== null && cHeight > 256) hasNegativeSections = true;
@@ -274,10 +369,12 @@ function resolveWorldBounds(bot: any, origin: any, radius: any) {
     typeof world.getLoadedColumn === 'function' ||
     typeof world.async?.getLoadedColumn === 'function' ||
     typeof world.getColumn === 'function';
-  const lookupColumn = (cx: any, cz: any) => {
+  const lookupColumn = (cx: number, cz: number): unknown => {
     if (hasColGetter) return getLoadedColumn(world, cx, cz);
     if (colMap instanceof Map) return colMap.get(`${cx},${cz}`) ?? null;
-    if (colMap && typeof colMap === 'object') return colMap[`${cx},${cz}`] ?? null;
+    if (colMap && typeof colMap === 'object') {
+      return (colMap as Readonly<Record<string, unknown>>)[`${cx},${cz}`] ?? null;
+    }
     return null;
   };
 
@@ -297,23 +394,24 @@ function resolveWorldBounds(bot: any, origin: any, radius: any) {
     } else {
       inspectColumn(lookupColumn(sectionCoord(origin.x), sectionCoord(origin.z)));
     }
-    const staleNoColMin = hasNegativeSections && (!Number.isFinite(gameMinY) || gameMinY === 0) && colMin === Infinity;
+    const staleNoColMin = hasNegativeSections && (!(typeof gameMinY === 'number' && Number.isFinite(gameMinY)) || gameMinY === 0) && colMin === Infinity;
     if (staleNoColMin || (chunkCount > 256 && !inspectedAny)) {
       if (colMap instanceof Map) {
         for (const col of colMap.values()) inspectColumn(col);
       } else if (colMap && typeof colMap === 'object') {
-        for (const key in colMap) {
-          if (Object.hasOwn(colMap, key)) inspectColumn(colMap[key]);
+        const recordMap = colMap as Readonly<Record<string, unknown>>;
+        for (const key in recordMap) {
+          if (Object.hasOwn(recordMap, key)) inspectColumn(recordMap[key]);
         }
       } else if (typeof world.getColumns === 'function') {
         for (const entry of world.getColumns()) {
-          inspectColumn(entry?.column ?? entry);
+          inspectColumn(unwrapColumnEntry(entry));
         }
       }
     }
   } else if (typeof world.getColumns === 'function') {
     for (const entry of world.getColumns()) {
-      inspectColumn(entry?.column ?? entry);
+      inspectColumn(unwrapColumnEntry(entry));
     }
   }
 
@@ -322,18 +420,31 @@ function resolveWorldBounds(bot: any, origin: any, radius: any) {
   return { worldMinY, worldMaxY };
 }
 
+function asVec3Like(val: unknown): Vec3Like | null {
+  if (!val || typeof val !== 'object') return null;
+  const v = val as Partial<Vec3Like>;
+  if (typeof v.x === 'number' && typeof v.y === 'number' && typeof v.z === 'number') {
+    return { x: v.x, y: v.y, z: v.z };
+  }
+  return null;
+}
+
+function isRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
 /**
  * Section-indexed, palette-skipping world query engine with incremental O(1) patching,
  * snapshot certainty ('known' | 'unloaded' | 'uncertain'), rich block/tag/props/cluster search,
  * direct section block/box observation, and cooperative yielding.
  */
 export class WorldQuery {
-  declare _bot: any;
-  declare _getBot: () => any;
-  declare mcData: any;
-  declare _rawBlock: any;
-  declare _isExposedHook: any;
-  declare _isCellUncertain: any;
+  declare _bot: BotLike | null;
+  declare _getBot: () => BotLike | null | undefined;
+  declare mcData: McDataLike | null;
+  declare _rawBlock: ((pos: IntVec3) => BlockLike | null | undefined) | null;
+  declare _isExposedHook: ExposedHookFn | null;
+  declare _isCellUncertain: UncertainCellFn | null;
   declare _getEpoch: () => number;
   declare _getDimension: () => string;
   declare sectionIndex: SectionIndex;
@@ -350,7 +461,7 @@ export class WorldQuery {
     getEpoch = () => 0,
     getDimension = () => 'overworld',
     maxCachedSections = 2048,
-  }: Record<string, any> = {}) {
+  }: WorldQueryOptions = {}) {
     this._bot = bot;
     this._getBot = getBot ?? (() => this._bot);
     this.mcData = mcData;
@@ -364,35 +475,35 @@ export class WorldQuery {
     this._boundEpoch = null;
   }
 
-  get sectionRev() {
+  get sectionRev(): number {
     this._syncScope();
     return this.sectionIndex.rev;
   }
 
-  getColumnRev(cx: number, cz: number) {
+  getColumnRev(cx: number, cz: number): number {
     this._syncScope();
     return this.sectionIndex.getColumnRev(cx, cz);
   }
 
-  ensureColumnRev(cx: any, cz: any) {
+  ensureColumnRev(cx: number, cz: number): number {
     this._syncScope();
     return this.sectionIndex.ensureColumnRev(cx, cz);
   }
 
-  localSectionRev(pos: any, chunkRadius = 1) {
+  localSectionRev(pos: Vec3Like | null | undefined, chunkRadius = 1): number {
     this._syncScope();
     return this.sectionIndex.getLocalRev(pos, chunkRadius);
   }
 
-  _tables(bot: any) {
+  _tables(bot: BotLike | null | undefined): RegistryTables {
     return getRegistryTables(
       bot?.registry?.blocksByStateId,
       bot?.registry?.blocksByName ?? this.mcData?.blocksByName,
-      this.mcData
+      this.mcData,
     );
   }
 
-  _syncScope() {
+  _syncScope(): { epoch: number; dimension: string } {
     const epoch = this._getEpoch();
     const dimension = this._getDimension();
     if (epoch !== this._boundEpoch || dimension !== this._boundDimension) {
@@ -408,17 +519,27 @@ export class WorldQuery {
    * Patches a single changed block inside the cached section index in O(1).
    * Accepts `(pos, stateId)` or `(x, y, z, stateId)`.
    */
-  patchPos(xOrPos: any, yOrStateId: any, z = undefined, newStateId = undefined) {
+  patchPos(pos: Vec3Like | null | undefined, newStateId: number | null | undefined): boolean;
+  patchPos(x: number, y: number, z: number, newStateId: number | null | undefined): boolean;
+  patchPos(
+    xOrPos: Vec3Like | number | null | undefined,
+    yOrStateId: number | null | undefined,
+    z: number | undefined = undefined,
+    newStateId: number | null | undefined = undefined,
+  ): boolean {
     this._syncScope();
     const bot = this._getBot();
     const tables = this._tables(bot);
     if (xOrPos && typeof xOrPos === 'object') {
       return this.sectionIndex.patchPos(xOrPos, yOrStateId, tables);
     }
+    if (typeof xOrPos !== 'number' || typeof yOrStateId !== 'number' || typeof z !== 'number') {
+      return false;
+    }
     return this.sectionIndex.patchPos(xOrPos, yOrStateId, z, newStateId, tables);
   }
 
-  invalidatePos(pos: any, newStateId: any = undefined) {
+  invalidatePos(pos: Vec3Like | null | undefined, newStateId: number | null | undefined = undefined): boolean {
     this._syncScope();
     if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) return false;
     const fx = Math.floor(pos.x);
@@ -458,12 +579,12 @@ export class WorldQuery {
     return this.sectionIndex.invalidateSection(sx, sy, sz);
   }
 
-  invalidateSection(sx: any, sy: any, sz: any) {
+  invalidateSection(sx: number, sy: number, sz: number): boolean {
     this._syncScope();
     return this.sectionIndex.invalidateSection(sx, sy, sz);
   }
 
-  invalidateColumn(cx: any, cz: any, opts: any = undefined) {
+  invalidateColumn(cx: number, cz: number, opts: { retire?: boolean } | undefined = undefined): boolean {
     this._syncScope();
     let retire = opts?.retire;
     if (retire === undefined) {
@@ -475,7 +596,7 @@ export class WorldQuery {
     return this.sectionIndex.invalidateColumn(cx, cz, { retire: Boolean(retire) });
   }
 
-  clear() {
+  clear(): void {
     this.sectionIndex.clear();
   }
 
@@ -483,18 +604,18 @@ export class WorldQuery {
    * Captures a scoped WorldQuery snapshot where readCell(pos) distinguishes:
    * 'known' | 'unloaded' | 'uncertain'.
    */
-  snapshot(scope: Record<string, any> = {}) {
+  snapshot(scope: SnapshotScopeInput = {}): WorldQuerySnapshot {
     const liveScope = this._syncScope();
     const snapEpoch = scope?.epoch ?? liveScope.epoch;
     const snapDimension = scope?.dimension ?? liveScope.dimension;
     const sectionRev = this.sectionIndex.rev;
     const resolvedScope = {
+      ...(scope && typeof scope === 'object' ? scope : {}),
       epoch: snapEpoch,
       dimension: snapDimension,
-      ...(scope && typeof scope === 'object' ? scope : {}),
     };
 
-    const emptyCell = (pos: any, reason: any = null) => ({
+    const emptyCell = (pos: IntVec3 | null, reason: string | null = null): SnapshotCell => ({
       state: reason ? 'uncertain' : 'unloaded',
       status: reason ? 'uncertain' : 'unloaded',
       loaded: false,
@@ -506,11 +627,11 @@ export class WorldQuery {
       pos,
     });
 
-    const readCell = (pos: any) => {
+    const readCell = (pos: Vec3Like | null | undefined): SnapshotCell => {
       if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) {
         return emptyCell(null);
       }
-      const floored = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
+      const floored: IntVec3 = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
       const cur = this._syncScope();
       if (cur.epoch !== snapEpoch || cur.dimension !== snapDimension) {
         return emptyCell(floored, 'scope_stale');
@@ -518,12 +639,12 @@ export class WorldQuery {
 
       const bot = this._getBot();
       const raw = this._rawBlock ? this._rawBlock(floored) : this._readRawBlock(bot, floored);
-      if (!raw) return emptyCell(floored);
+      if (!raw || !raw.name) return emptyCell(floored);
 
       const k = cellKey(floored.x, floored.y, floored.z);
       const uncertain = Boolean(this._isCellUncertain?.(k, floored));
       const blockName = normalizeName(raw.name);
-      const status = uncertain ? 'uncertain' : 'known';
+      const status: 'known' | 'uncertain' = uncertain ? 'uncertain' : 'known';
       return {
         state: status,
         status,
@@ -541,7 +662,7 @@ export class WorldQuery {
     return { scope: resolvedScope, readCell, sectionRev };
   }
 
-  _readRawBlock(bot: any, floored: any) {
+  _readRawBlock(bot: BotLike | null | undefined, floored: IntVec3): BlockLike | null {
     if (!bot) return null;
     if (bot.world) {
       const col = getLoadedColumn(bot.world, sectionCoord(floored.x), sectionCoord(floored.z));
@@ -550,7 +671,7 @@ export class WorldQuery {
       const height = col.worldHeight ?? bot.game?.height ?? DEFAULT_WORLD_HEIGHT;
       if (floored.y < minY || floored.y >= minY + height) return null;
       if (typeof bot.blockAt === 'function') {
-        return bot.blockAt(new Vec3(floored.x, floored.y, floored.z), false);
+        return bot.blockAt(new Vec3(floored.x, floored.y, floored.z), false) ?? null;
       }
       if (typeof col.getBlockStateId === 'function') {
         const stateId = col.getBlockStateId({ x: floored.x & 15, y: floored.y, z: floored.z & 15 });
@@ -560,12 +681,20 @@ export class WorldQuery {
       }
     }
     if (typeof bot.blockAt === 'function') {
-      return bot.blockAt(new Vec3(floored.x, floored.y, floored.z), false);
+      return bot.blockAt(new Vec3(floored.x, floored.y, floored.z), false) ?? null;
     }
     return null;
   }
 
-  _readDirectCell(bot: any, tables: any, x: any, y: any, z: any, includeProps: any, cachedColState: any = null) {
+  _readDirectCell(
+    bot: BotLike | null | undefined,
+    tables: RegistryTables,
+    x: number,
+    y: number,
+    z: number,
+    includeProps: boolean,
+    cachedColState: ColumnLookupHint | null = null,
+  ): DirectCellResult {
     const k = cellKey(x, y, z);
     const world = bot?.world ?? null;
     if (
@@ -582,7 +711,7 @@ export class WorldQuery {
         z,
         bot?.game?.minY ?? DEFAULT_MIN_Y,
         bot?.game?.height ?? DEFAULT_WORLD_HEIGHT,
-        cachedColState
+        cachedColState,
       );
       if (stateId == null) return { state: 'unloaded' };
       if (this._isCellUncertain?.(k, { x, y, z })) {
@@ -600,7 +729,7 @@ export class WorldQuery {
       return { state: 'known', block: normalizeName(def.name) };
     }
 
-    const pos = { x, y, z };
+    const pos: IntVec3 = { x, y, z };
     const raw = this._rawBlock
       ? this._rawBlock(pos)
       : (typeof bot?.blockAt === 'function' ? bot.blockAt(new Vec3(x, y, z), false) : null);
@@ -622,23 +751,32 @@ export class WorldQuery {
   /**
    * Direct section-reading batch observation for up to 128 positions within 48m.
    */
-  observeBlocks(opts: Record<string, any> = {}, ctx: any = null) {
+  observeBlocks(
+    opts: ObserveBlocksOptions | Record<string, unknown> = {},
+    ctx: OperationContextLike | null = null,
+  ): ObserveBlocksResult {
     ctx?.guard?.();
-    const positions = opts?.positions;
+    const rawOpts = opts as ObserveBlocksOptions;
+    const positions = rawOpts?.positions;
     if (!Array.isArray(positions) || positions.length < 1 || positions.length > 128) {
       throw new ContractError(E.BAD_ARGUMENT, 'Param "positions" must contain 1..128 positions.', {
         details: { wholeCallNotSent: true },
       });
     }
-    const maxDistance = opts?.maxDistance ?? 48;
-    const includeProps = Boolean(opts?.includeProps);
+    const maxDistance = typeof rawOpts?.maxDistance === 'number' ? rawOpts.maxDistance : 48;
+    const includeProps = Boolean(rawOpts?.includeProps);
     const scope = this._syncScope();
     const bot = this._getBot();
-    const originCell = this._requireOriginCell(opts, bot, 'observeBlocks');
-    const normalizedPositions = new Array(positions.length);
+    const originCell = this._requireOriginCell(rawOpts, bot, 'observeBlocks');
+    const normalizedPositions = new Array<IntVec3>(positions.length);
     for (let i = 0; i < positions.length; i++) {
       const p = positions[i];
-      if (!p || !Number.isSafeInteger(p.x) || !Number.isSafeInteger(p.y) || !Number.isSafeInteger(p.z)) {
+      if (
+        !p ||
+        typeof p.x !== 'number' || !Number.isSafeInteger(p.x) ||
+        typeof p.y !== 'number' || !Number.isSafeInteger(p.y) ||
+        typeof p.z !== 'number' || !Number.isSafeInteger(p.z)
+      ) {
         throw new ContractError(E.BAD_ARGUMENT, 'Each position must have integer x, y, z.', {
           details: { wholeCallNotSent: true },
         });
@@ -652,7 +790,7 @@ export class WorldQuery {
     }
 
     const tables = this._tables(bot);
-    const blocks = new Array(normalizedPositions.length);
+    const blocks = new Array<DirectObservedBlock>(normalizedPositions.length);
     for (let i = 0; i < normalizedPositions.length; i++) {
       const pos = normalizedPositions[i];
       const cell = this._readDirectCell(bot, tables, pos.x, pos.y, pos.z, includeProps);
@@ -664,7 +802,11 @@ export class WorldQuery {
     return { epoch: scope.epoch, dimension: scope.dimension, blocks };
   }
 
-  _requireOriginCell(opts: any, bot: any, methodName: any) {
+  _requireOriginCell(
+    opts: { origin?: Vec3Like | null } | null | undefined,
+    bot: BotLike | null | undefined,
+    methodName: string,
+  ): IntVec3 {
     const originRaw = opts?.origin ?? bot?.entity?.position;
     if (!originRaw || !Number.isFinite(originRaw.x) || !Number.isFinite(originRaw.y) || !Number.isFinite(originRaw.z)) {
       throw new ContractError(E.NOT_CONNECTED, `Bot position unavailable for ${methodName}.`, {
@@ -678,13 +820,22 @@ export class WorldQuery {
    * Direct section-reading 3D bounding box observation (<=4096 cells within 48m)
    * compressed as a deduplicated palette + y->z->x RLE runs.
    */
-  observeBox(opts: Record<string, any> = {}, ctx: any = null) {
+  observeBox(
+    opts: ObserveBoxOptions | Record<string, unknown> = {},
+    ctx: OperationContextLike | null = null,
+  ): ObserveBoxResult {
     ctx?.guard?.();
-    const min = opts?.min;
-    const max = opts?.max;
+    const rawOpts = opts as ObserveBoxOptions;
+    const min = rawOpts?.min;
+    const max = rawOpts?.max;
     if (
       !min || !max ||
-      !['x', 'y', 'z'].every((k) => Number.isSafeInteger(min[k]) && Number.isSafeInteger(max[k]))
+      typeof min.x !== 'number' || !Number.isSafeInteger(min.x) ||
+      typeof min.y !== 'number' || !Number.isSafeInteger(min.y) ||
+      typeof min.z !== 'number' || !Number.isSafeInteger(min.z) ||
+      typeof max.x !== 'number' || !Number.isSafeInteger(max.x) ||
+      typeof max.y !== 'number' || !Number.isSafeInteger(max.y) ||
+      typeof max.z !== 'number' || !Number.isSafeInteger(max.z)
     ) {
       throw new ContractError(E.BAD_ARGUMENT, 'Box "min" and "max" must have integer x, y, z.', {
         details: { wholeCallNotSent: true },
@@ -695,7 +846,7 @@ export class WorldQuery {
         details: { wholeCallNotSent: true },
       });
     }
-    const size = { x: max.x - min.x + 1, y: max.y - min.y + 1, z: max.z - min.z + 1 };
+    const size: IntVec3 = { x: max.x - min.x + 1, y: max.y - min.y + 1, z: max.z - min.z + 1 };
     const volume = size.x * size.y * size.z;
     if (volume < 1 || volume > 4096) {
       throw new ContractError(E.BAD_ARGUMENT, 'Box volume must be in 1..4096 cells.', {
@@ -703,27 +854,27 @@ export class WorldQuery {
       });
     }
 
-    const maxDistance = opts?.maxDistance ?? 48;
-    const includeProps = Boolean(opts?.includeProps);
+    const maxDistance = typeof rawOpts?.maxDistance === 'number' ? rawOpts.maxDistance : 48;
+    const includeProps = Boolean(rawOpts?.includeProps);
     const scope = this._syncScope();
     const bot = this._getBot();
-    const originCell = this._requireOriginCell(opts, bot, 'observeBox');
+    const originCell = this._requireOriginCell(rawOpts, bot, 'observeBox');
     const fx = Math.abs(min.x - originCell.x) >= Math.abs(max.x - originCell.x) ? min.x : max.x;
     const fy = Math.abs(min.y - originCell.y) >= Math.abs(max.y - originCell.y) ? min.y : max.y;
     const fz = Math.abs(min.z - originCell.z) >= Math.abs(max.z - originCell.z) ? min.z : max.z;
     if (Math.hypot(fx - originCell.x, fy - originCell.y, fz - originCell.z) > maxDistance) {
       throw new ContractError(E.BAD_ARGUMENT, `Requested box extends beyond ${maxDistance}-block observation range.`, {
-        details: { wholeCallNotSent: true, min: { ...min }, max: { ...max } },
+        details: { wholeCallNotSent: true, min: { x: min.x, y: min.y, z: min.z }, max: { x: max.x, y: max.y, z: max.z } },
       });
     }
 
     const tables = this._tables(bot);
-    const palette: any[] = [];
-    const paletteMap = new Map();
-    const rle = [];
+    const palette: BoxPaletteEntry[] = [];
+    const paletteMap = new Map<string, number>();
+    const rle: Array<[number, number]> = [];
     let complete = true;
-    const colCache = { cx: null, cz: null, col: null };
-    const internPalette = (key: any, entry: any) => {
+    const colCache: ColumnLookupHint = { cx: null, cz: null, col: null };
+    const internPalette = (key: string, entry: BoxPaletteEntry): number => {
       let idx = paletteMap.get(key);
       if (idx === undefined) {
         idx = palette.length;
@@ -733,18 +884,19 @@ export class WorldQuery {
       return idx;
     };
 
-    const getPaletteIdx = (cell: any) => {
+    const getPaletteIdx = (cell: DirectCellResult): number => {
       if (cell.state !== 'known') {
         complete = false;
         const sentinel = cell.state === 'uncertain' ? 'uncertain' : 'unloaded';
         return internPalette(`\0${sentinel}`, includeProps ? { block: sentinel, props: null } : sentinel);
       }
       if (!includeProps) return internPalette(cell.block, cell.block);
-      const propKeys = Object.keys(cell.properties).sort();
+      const cellProps = cell.properties ?? {};
+      const propKeys = Object.keys(cellProps).sort();
       const key = propKeys.length
-        ? `${cell.block}|${propKeys.map((k) => `${k}=${cell.properties[k]}`).join(',')}`
+        ? `${cell.block}|${propKeys.map((k) => `${k}=${cellProps[k]}`).join(',')}`
         : cell.block;
-      return internPalette(key, { block: cell.block, props: cell.properties });
+      return internPalette(key, { block: cell.block, props: cellProps });
     };
 
     let lastIdx = -1;
@@ -778,45 +930,46 @@ export class WorldQuery {
     };
   }
 
-  _resolveQuerySpec(opts: any, bot: any) {
-    const rawPatterns = [];
-    if (typeof opts?.name === 'string' && opts.name.length) rawPatterns.push(opts.name);
-    if (typeof opts?.block === 'string' && opts.block.length) rawPatterns.push(opts.block);
-    const list = opts?.names ?? opts?.blocks ?? opts?.types;
+  _resolveQuerySpec(opts: FindBlocksOptions | Record<string, unknown> | null | undefined, bot: BotLike | null | undefined): QuerySpec | null {
+    const rawOpts = (opts ?? {}) as FindBlocksOptions;
+    const rawPatterns: string[] = [];
+    if (typeof rawOpts.name === 'string' && rawOpts.name.length) rawPatterns.push(rawOpts.name);
+    if (typeof rawOpts.block === 'string' && rawOpts.block.length) rawPatterns.push(rawOpts.block);
+    const list = rawOpts.names ?? rawOpts.blocks ?? rawOpts.types;
     if (list && (Array.isArray(list) || list instanceof Set)) {
       for (const n of list) {
         if (typeof n === 'string' && n.length) rawPatterns.push(n);
       }
     }
 
-    const originRaw = opts?.origin ?? bot?.entity?.position;
+    const originRaw = asVec3Like(rawOpts.origin) ?? asVec3Like(bot?.entity?.position);
     if (!originRaw || !Number.isFinite(originRaw.x) || !Number.isFinite(originRaw.y) || !Number.isFinite(originRaw.z)) {
       return null;
     }
     const tables = this._tables(bot);
-    const names = expandBlockPatterns(rawPatterns, tables.blocksByName ?? this.mcData?.blocksByName);
-    const origin = { x: originRaw.x, y: originRaw.y, z: originRaw.z };
-    const radius = opts?.radius ?? 24;
+    const names = expandBlockPatterns(rawPatterns, tables.blocksByName ?? this.mcData?.blocksByName ?? null);
+    const origin: Vec3Like = { x: originRaw.x, y: originRaw.y, z: originRaw.z };
+    const radius = rawOpts.radius ?? 24;
     this._assertQueryBounds(origin, radius);
-    const limit = opts?.limit === undefined ? 16 : opts.limit === null ? Infinity : opts.limit;
-    const exposedOnly = opts?.exposedOnly === 'open_face' ? 'open_face' : Boolean(opts?.exposedOnly);
-    const cluster = Boolean(opts?.cluster);
-    const props = opts?.props && typeof opts.props === 'object' ? opts.props : null;
+    const limit = rawOpts.limit === undefined ? 16 : rawOpts.limit === null ? Infinity : rawOpts.limit;
+    const exposedOnly: ExposedOnlyMode = rawOpts.exposedOnly === 'open_face' ? 'open_face' : Boolean(rawOpts.exposedOnly);
+    const cluster = Boolean(rawOpts.cluster);
+    const props = isRecord(rawOpts.props) ? rawOpts.props : null;
 
     const { worldMinY, worldMaxY } = resolveWorldBounds(bot, origin, radius);
-    const yMin = opts?.yMin !== undefined ? Math.max(worldMinY, opts.yMin) : worldMinY;
-    const yMax = opts?.yMax !== undefined ? Math.min(worldMaxY, opts.yMax) : worldMaxY;
+    const yMin = rawOpts.yMin !== undefined ? Math.max(worldMinY, rawOpts.yMin) : worldMinY;
+    const yMax = rawOpts.yMax !== undefined ? Math.min(worldMaxY, rawOpts.yMax) : worldMaxY;
 
-    const wantedIds = new Set();
-    const wantedNamesById = new Map();
-    const wantedStateIds = props ? new Set() : null;
+    const wantedIds = new Set<number>();
+    const wantedNamesById = new Map<number, string>();
+    const wantedStateIds = props ? new Set<number>() : null;
     for (const name of names) {
       const def = tables.blocksByName[name] ?? this.mcData?.blocksByName?.[name];
       const id = def?.id;
-      if (Number.isInteger(id) && id >= 0) {
+      if (def && typeof id === 'number' && Number.isInteger(id) && id >= 0) {
         if (props) {
-          const matchingSids: any = matchingStateIdsForProps(def, props);
-          if (matchingSids.length === 0) continue;
+          const matchingSids = matchingStateIdsForProps(def, props);
+          if (!matchingSids || matchingSids.length === 0) continue;
           for (const sid of matchingSids) wantedStateIds!.add(sid);
         }
         wantedIds.add(id);
@@ -844,15 +997,22 @@ export class WorldQuery {
     };
   }
 
-  _isBlockFaceOccluding(b: any, tables: any) {
+  _isBlockFaceOccluding(b: BlockLike | null | undefined, tables: RegistryTables): boolean {
     return isBlockFaceOccluding(b, tables, this.mcData, matchingStateIdsForProps);
   }
 
-  _isBlockFaceOpen(b: any, tables: any, oppFaceIdx: any) {
+  _isBlockFaceOpen(b: BlockLike | null | undefined, tables: RegistryTables, oppFaceIdx: number): boolean {
     return isBlockFaceOpen(b, tables, oppFaceIdx, this.mcData, matchingStateIdsForProps);
   }
 
-  _makeExposureChecker(bot: any, world: any, tables: any, minY: any, maxY: any, exposedOnly: any = true) {
+  _makeExposureChecker(
+    bot: BotLike | null | undefined,
+    world: WorldLike | null | undefined,
+    tables: RegistryTables,
+    minY: number,
+    maxY: number,
+    exposedOnly: ExposedOnlyMode = true,
+  ): ExposedCheckFn {
     return makeExposureChecker(bot, world, tables, minY, maxY, exposedOnly, {
       mcData: this.mcData,
       uncertainFn: this._isCellUncertain,
@@ -861,11 +1021,16 @@ export class WorldQuery {
     });
   }
 
-  _tagExposure(matches: any[], bot: any, world: any, spec: any) {
+  _tagExposure<T extends BlockMatch | ClusterMatch>(
+    matches: T[],
+    bot: BotLike | null | undefined,
+    world: WorldLike | null | undefined,
+    spec: QuerySpec,
+  ): T[] {
     if (!Array.isArray(matches) || !matches.length) return matches;
     for (let i = 0; i < matches.length; i++) {
       const m = matches[i];
-      const p = m?.pos ?? m?.samplePos;
+      const p = 'pos' in m ? m.pos : m.samplePos;
       if (!p || !Number.isFinite(p.x)) continue;
       m.exposure = classifyBlockExposure(bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, p.x, p.y, p.z, {
         mcData: this.mcData,
@@ -876,7 +1041,15 @@ export class WorldQuery {
     return matches;
   }
 
-  _collectCandidate(candidates: any, heap: any, block: any, bx: any, by: any, bz: any, distSq: any) {
+  _collectCandidate(
+    candidates: ExposedCandidate[] | null,
+    heap: BoundedMatchHeap,
+    block: string,
+    bx: number,
+    by: number,
+    bz: number,
+    distSq: number,
+  ): void {
     if (!heap.wouldBeatWorst(distSq, bx, by, bz, block)) return;
     const distance = Math.sqrt(distSq);
     if (candidates) {
@@ -886,9 +1059,13 @@ export class WorldQuery {
     }
   }
 
-  _flushExposedCandidates(candidates: any, heap: any, isExposed: any) {
-    if (!candidates?.length) return;
-    candidates.sort((a: any, b: any) => a.distSq - b.distSq || a.bx - b.bx || a.by - b.by || a.bz - b.bz);
+  _flushExposedCandidates(
+    candidates: ExposedCandidate[] | null,
+    heap: BoundedMatchHeap,
+    isExposed: ExposedCheckFn | null,
+  ): void {
+    if (!candidates?.length || !isExposed) return;
+    candidates.sort((a, b) => a.distSq - b.distSq || a.bx - b.bx || a.by - b.by || a.bz - b.bz);
     for (let i = 0; i < candidates.length; i++) {
       const c = candidates[i];
       if (!heap.wouldBeatWorst(c.distSq, c.bx, c.by, c.bz, c.block)) break;
@@ -898,7 +1075,11 @@ export class WorldQuery {
     }
   }
 
-  _matchesMockProps(raw: any, props: any, wantedStateIds: any) {
+  _matchesMockProps(
+    raw: MockCellValue,
+    props: Readonly<Record<string, unknown>> | null,
+    wantedStateIds: ReadonlySet<number> | null,
+  ): boolean {
     if (!props) return true;
     if (!raw || typeof raw !== 'object') return false;
     const cellProps = raw.properties ?? raw.getProperties?.();
@@ -907,7 +1088,16 @@ export class WorldQuery {
     return false;
   }
 
-  _scanSectionCandidates(entry: any, sx: any, sy: any, sz: any, spec: any, heap: any, isExposed: any, stats: any = null) {
+  _scanSectionCandidates(
+    entry: SectionIndexEntry,
+    sx: number,
+    sy: number,
+    sz: number,
+    spec: QuerySpec,
+    heap: BoundedMatchHeap,
+    isExposed: ExposedCheckFn | null,
+    stats: ScanStats | null = null,
+  ): void {
     const { origin, radius, exposedOnly, tables, wantedIds, wantedNamesById, wantedStateIds, yMin, yMax } = spec;
     const uncertainFn = this._isCellUncertain;
     const rSq = radius * radius;
@@ -917,12 +1107,15 @@ export class WorldQuery {
     const ox = origin.x;
     const oy = origin.y;
     const oz = origin.z;
-    const candidates = exposedOnly ? [] : null;
+    const candidates: ExposedCandidate[] | null = exposedOnly ? [] : null;
 
     if (entry.kind === 'single') {
-      if (!wantedIds.has(entry.blockId)) return;
-      if (wantedStateIds && !wantedStateIds.has(entry.stateId)) return;
-      const block = wantedNamesById.get(entry.blockId) ?? tables.blockIdToName[entry.blockId];
+      const entryBid = entry.blockId ?? -1;
+      const entrySid = entry.stateId ?? -1;
+      if (!wantedIds.has(entryBid)) return;
+      if (wantedStateIds && !wantedStateIds.has(entrySid)) return;
+      const block = wantedNamesById.get(entryBid) ?? tables.blockIdToName[entryBid];
+      if (!block) return;
       const xStart = Math.max(0, Math.floor(ox - 0.5 - radius - 1e-9) - baseX);
       const xEnd = Math.min(15, Math.ceil(ox - 0.5 + radius + 1e-9) - baseX);
       const yStart = Math.max(0, Math.floor(oy - 0.5 - radius - 1e-9) - baseY, yMin - baseY);
@@ -956,13 +1149,17 @@ export class WorldQuery {
       return;
     }
 
+    const byBlockId = entry.byBlockId;
+    const stateIds = entry.stateIds;
+    if (!byBlockId || !stateIds) return;
     for (const bid of wantedIds) {
-      const coords = entry.byBlockId.get(bid);
+      const coords = byBlockId.get(bid);
       if (!coords || coords.length === 0) continue;
       const block = wantedNamesById.get(bid) ?? tables.blockIdToName[bid];
+      if (!block) continue;
       for (let i = 0; i < coords.length; i++) {
         const packed = coords[i];
-        if (wantedStateIds && !wantedStateIds.has(entry.stateIds[packed])) continue;
+        if (wantedStateIds && !wantedStateIds.has(stateIds[packed])) continue;
         const by = baseY + ((packed >> 8) & 15);
         if (by < yMin || by > yMax) continue;
         const bx = baseX + (packed & 15);
@@ -982,15 +1179,21 @@ export class WorldQuery {
     this._flushExposedCandidates(candidates, heap, isExposed);
   }
 
-  _scanMockCells(bot: any, spec: any, heap: any, isExposed: any, stats: any = null) {
+  _scanMockCells(
+    bot: BotLike & { cells: Map<string, MockCellValue> },
+    spec: QuerySpec,
+    heap: BoundedMatchHeap,
+    isExposed: ExposedCheckFn | null,
+    stats: ScanStats | null = null,
+  ): void {
     const { origin, radius, exposedOnly, names, yMin, yMax, props, wantedStateIds } = spec;
     const uncertainFn = this._isCellUncertain;
     const wanted = new Set(names);
     const rSq = radius * radius;
-    const candidates = exposedOnly ? [] : null;
+    const candidates: ExposedCandidate[] | null = exposedOnly ? [] : null;
     for (const [k, raw] of bot.cells) {
       const rawName = typeof raw === 'string' ? raw : raw?.name;
-      if (!wanted.has(rawName) || !this._matchesMockProps(raw, props, wantedStateIds)) continue;
+      if (!rawName || !wanted.has(rawName) || !this._matchesMockProps(raw, props, wantedStateIds)) continue;
       const parts = k.split(',');
       const bx = Number(parts[0]);
       const by = Number(parts[1]);
@@ -1010,12 +1213,19 @@ export class WorldQuery {
     this._flushExposedCandidates(candidates, heap, isExposed);
   }
 
-  _scanBlockAtFallback(bot: any, spec: any, sections: any, heap: any, isExposed: any, stats: any = null) {
+  _scanBlockAtFallback(
+    bot: BotLike & { blockAt: NonNullable<BotLike['blockAt']> },
+    spec: QuerySpec,
+    sections: readonly SectionCoordEntry[],
+    heap: BoundedMatchHeap,
+    isExposed: ExposedCheckFn | null,
+    stats: ScanStats | null = null,
+  ): void {
     const { origin, radius, exposedOnly, names, yMin, yMax, props, wantedStateIds } = spec;
     const uncertainFn = this._isCellUncertain;
     const wanted = new Set(names);
     const rSq = radius * radius;
-    const candidates = exposedOnly ? [] : null;
+    const candidates: ExposedCandidate[] | null = exposedOnly ? [] : null;
     for (let s = 0; s < sections.length; s++) {
       const sec = sections[s];
       if (heap.isFull() && sec.minDistSq > heap.worstDistSq() + 1e-9) break;
@@ -1039,7 +1249,7 @@ export class WorldQuery {
             const b = bot.blockAt(new Vec3(bx, by, bz), false);
             if (!b) continue;
             sawLoadedCell = true;
-            if (!wanted.has(b.name) || !this._matchesMockProps(b, props, wantedStateIds)) continue;
+            if (!b.name || !wanted.has(b.name) || !this._matchesMockProps(b, props, wantedStateIds)) continue;
             if (uncertainFn && uncertainFn(cellKey(bx, by, bz), { x: bx, y: by, z: bz })) {
               if (stats) stats.uncertainSkipped++;
               continue;
@@ -1056,7 +1266,7 @@ export class WorldQuery {
     this._flushExposedCandidates(candidates, heap, isExposed);
   }
 
-  _assertQueryBounds(origin: any, radius: any) {
+  _assertQueryBounds(origin: Vec3Like | null | undefined, radius: number): void {
     if (
       !origin ||
       !Number.isFinite(origin.x) || Math.abs(origin.x) > MAX_WORLD_COORD ||
@@ -1065,18 +1275,18 @@ export class WorldQuery {
     ) {
       throw new ContractError(
         E.BAD_ARGUMENT,
-        `WorldQuery origin coordinates must be in [${-MAX_WORLD_COORD}, ${MAX_WORLD_COORD}].`
+        `WorldQuery origin coordinates must be in [${-MAX_WORLD_COORD}, ${MAX_WORLD_COORD}].`,
       );
     }
     if (typeof radius !== 'number' || !Number.isFinite(radius) || radius > MAX_WORLD_COORD) {
       throw new ContractError(
         E.BAD_ARGUMENT,
-        `WorldQuery radius must be a finite number <= ${MAX_WORLD_COORD}.`
+        `WorldQuery radius must be a finite number <= ${MAX_WORLD_COORD}.`,
       );
     }
   }
 
-  _enumerateBoundedSections(spec: any, minY: any, maxY: any) {
+  _enumerateBoundedSections(spec: QuerySpec, minY: number, maxY: number): SectionCoordEntry[] {
     this._assertQueryBounds(spec.origin, spec.radius);
     if (spec.radius < 0) return [];
     const safeMinY = Math.max(-MAX_WORLD_COORD, Number.isFinite(minY) ? Math.floor(minY) : spec.worldMinY);
@@ -1085,7 +1295,7 @@ export class WorldQuery {
     return enumerateIntersectingSections(spec.origin, spec.radius, { minY: safeMinY, maxY: safeMaxY, centerOffset: 0.5 });
   }
 
-  _attachCoverage(out: any, stats: any) {
+  _attachCoverage<T extends BlockMatch | ClusterMatch>(out: T[], stats: ScanStats | null): T[] & { coverage?: QueryCoverage } {
     const sectionsLoaded = stats?.sectionsLoaded ?? 0;
     const sectionsUnloaded = stats?.sectionsUnloaded ?? 0;
     const sectionsTotal = sectionsLoaded + sectionsUnloaded;
@@ -1103,7 +1313,13 @@ export class WorldQuery {
     return out;
   }
 
-  _canEarlyExitClusters(heap: any, spec: any, secCoord: any, tracker: any, remainingSections = Infinity) {
+  _canEarlyExitClusters(
+    heap: BoundedMatchHeap,
+    spec: QuerySpec,
+    secCoord: SectionCoordEntry,
+    tracker: ClusterEarlyExitTracker,
+    remainingSections = Infinity,
+  ): boolean {
     if (!spec.cluster || !Number.isFinite(spec.limit) || heap.size < spec.limit || secCoord.minDistSq <= 4) {
       return false;
     }
@@ -1125,7 +1341,8 @@ export class WorldQuery {
       if (clusters.length >= spec.limit) {
         let topMaxDist = 0;
         for (let c = 0; c < spec.limit; c++) {
-          if (clusters[c]._maxDist > topMaxDist) topMaxDist = clusters[c]._maxDist;
+          const maxDist = clusters[c]._maxDist ?? 0;
+          if (maxDist > topMaxDist) topMaxDist = maxDist;
         }
         tracker.threshold = topMaxDist;
       } else {
@@ -1139,7 +1356,16 @@ export class WorldQuery {
     return safeMaxDist >= tracker.threshold;
   }
 
-  _scanWorldSection(world: any, secCoord: any, spec: any, heap: any, isExposed: any, stats: any, clusterTracker: any, remainingSections = Infinity) {
+  _scanWorldSection(
+    world: WorldLike,
+    secCoord: SectionCoordEntry,
+    spec: QuerySpec,
+    heap: BoundedMatchHeap,
+    isExposed: ExposedCheckFn | null,
+    stats: ScanStats,
+    clusterTracker: ClusterEarlyExitTracker,
+    remainingSections = Infinity,
+  ): 'break' | 'skip' | 'scanned' {
     if (heap.isFull() && secCoord.minDistSq > heap.worstDistSq() + 1e-9) return 'break';
     if (this._canEarlyExitClusters(heap, spec, secCoord, clusterTracker, remainingSections)) return 'break';
     const column = getLoadedColumn(world, secCoord.sx, secCoord.sz);
@@ -1151,10 +1377,10 @@ export class WorldQuery {
     const colMinY = column.minY ?? spec.worldMinY;
     const sectionIdx = secCoord.sy - Math.floor(colMinY / 16);
     if (sectionIdx < 0 || sectionIdx >= (column.sections?.length ?? 0)) return 'skip';
-    const section = column.sections[sectionIdx];
-    if (!this.sectionIndex.mightContain(
+    const section = column.sections?.[sectionIdx];
+    if (!section || !this.sectionIndex.mightContain(
       secCoord.sx, secCoord.sy, secCoord.sz, section,
-      spec.wantedIds, spec.tables, spec.wantedHasAir, spec.wantedStateIds
+      spec.wantedIds, spec.tables, spec.wantedHasAir, spec.wantedStateIds,
     )) {
       return 'skip';
     }
@@ -1164,19 +1390,38 @@ export class WorldQuery {
     return 'scanned';
   }
 
-  _prepareMatches(heap: any, spec: any, rawLimit: any) {
+  _prepareMatches(heap: BoundedMatchHeap, _spec: QuerySpec, rawLimit: number): { matches: BlockMatch[]; rawTruncated: boolean } {
     const matches = heap.toSortedResults();
     const rawTruncated = Number.isFinite(rawLimit) && matches.length >= rawLimit;
     return { matches, rawTruncated };
   }
 
-  _finalizeBlockResults(heap: any, spec: any, rawLimit: any, stats: any, bot: any = null, world: any = null) {
+  _finalizeBlockResults(
+    heap: BoundedMatchHeap,
+    spec: QuerySpec,
+    rawLimit: number,
+    stats: ScanStats,
+    bot: BotLike | null | undefined = null,
+    world: WorldLike | null = null,
+  ): WorldQueryResult {
     const { matches, rawTruncated } = this._prepareMatches(heap, spec, rawLimit);
     if (!spec.cluster) return this._attachCoverage(this._tagExposure(matches, bot, world, spec), stats);
-    return this._attachCoverage(this._tagExposure(clusterMatches(matches, spec.origin, spec.limit, { truncated: rawTruncated }), bot, world, spec), stats);
+    return this._attachCoverage(
+      this._tagExposure(clusterMatches(matches, spec.origin, spec.limit, { truncated: rawTruncated }), bot, world, spec),
+      stats,
+    );
   }
 
-  async _finalizeBlockResultsAsync(heap: any, spec: any, rawLimit: any, stats: any, checkCtx: any, yieldBudgetMs: any, bot: any = null, world: any = null) {
+  async _finalizeBlockResultsAsync(
+    heap: BoundedMatchHeap,
+    spec: QuerySpec,
+    rawLimit: number,
+    stats: ScanStats,
+    checkCtx: () => void,
+    yieldBudgetMs: number,
+    bot: BotLike | null | undefined = null,
+    world: WorldLike | null = null,
+  ): Promise<WorldQueryResult> {
     const { matches, rawTruncated } = this._prepareMatches(heap, spec, rawLimit);
     if (!spec.cluster) return this._attachCoverage(this._tagExposure(matches, bot, world, spec), stats);
     const clustered = await clusterMatchesAsync(matches, spec.origin, spec.limit, {
@@ -1187,45 +1432,57 @@ export class WorldQuery {
     return this._attachCoverage(this._tagExposure(clustered, bot, world, spec), stats);
   }
 
-  _initWorldScan(bot: any, spec: any, world: any) {
+  _initWorldScan(bot: BotLike | null | undefined, spec: QuerySpec, world: WorldLike | null): {
+    rawLimit: number;
+    heap: BoundedMatchHeap;
+    isExposed: ExposedCheckFn | null;
+    clusterTracker: ClusterEarlyExitTracker;
+  } {
     const rawLimit = spec.cluster ? 8192 : spec.limit;
     const heap = new BoundedMatchHeap(rawLimit);
     const isExposed = spec.exposedOnly
       ? this._makeExposureChecker(bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, spec.exposedOnly)
       : null;
-    const clusterTracker = { lastModCount: -1, lastReplacements: 0, lastBestDistSq: Infinity, threshold: Infinity, scansSinceEval: 0 };
+    const clusterTracker: ClusterEarlyExitTracker = {
+      lastModCount: -1,
+      lastReplacements: 0,
+      lastBestDistSq: Infinity,
+      threshold: Infinity,
+      scansSinceEval: 0,
+    };
     return { rawLimit, heap, isExposed, clusterTracker };
   }
 
   /**
    * Synchronous section-indexed block query for backwards-compatible callers.
    */
-  findBlocksSync(opts: Record<string, any> = {}) {
+  findBlocksSync(opts: FindBlocksOptions | Record<string, unknown> = {}): WorldQueryResult {
     this._syncScope();
+    const rawOpts = opts as FindBlocksOptions;
     const bot = this._getBot();
-    const spec = this._resolveQuerySpec(opts, bot);
-    const stats = { sectionsLoaded: 0, sectionsUnloaded: 0, uncertainSkipped: 0 };
+    const spec = this._resolveQuerySpec(rawOpts, bot);
+    const stats: ScanStats = { sectionsLoaded: 0, sectionsUnloaded: 0, uncertainSkipped: 0 };
     if (!spec || spec.wantedIds.size === 0 || spec.limit <= 0 || spec.radius < 0 || spec.yMin > spec.yMax) {
-      return this._attachCoverage([], stats);
+      return this._attachCoverage<BlockMatch>([], stats);
     }
 
     const world = bot?.world ?? null;
     const { rawLimit, heap, isExposed, clusterTracker } = this._initWorldScan(bot, spec, world);
     if (!world) {
-      if (bot?.cells instanceof Map) {
-        this._scanMockCells(bot, spec, heap, isExposed, stats);
+      if (bot && bot.cells instanceof Map) {
+        this._scanMockCells(bot as BotLike & { cells: Map<string, MockCellValue> }, spec, heap, isExposed, stats);
         return this._finalizeBlockResults(heap, spec, rawLimit, stats, bot, world);
       }
-      if (typeof bot?.blockAt === 'function') {
-        const boundMinY = opts?.yMin !== undefined ? spec.yMin : (bot?.game?.minY ?? Math.floor(spec.origin.y - 0.5 - spec.radius));
-        const boundMaxY = opts?.yMax !== undefined
+      if (bot && typeof bot.blockAt === 'function') {
+        const boundMinY = rawOpts?.yMin !== undefined ? spec.yMin : (bot?.game?.minY ?? Math.floor(spec.origin.y - 0.5 - spec.radius));
+        const boundMaxY = rawOpts?.yMax !== undefined
           ? spec.yMax + 1
           : (bot?.game?.height != null ? boundMinY + bot.game.height : Math.ceil(spec.origin.y - 0.5 + spec.radius) + 1);
         const sections = this._enumerateBoundedSections(spec, boundMinY, boundMaxY);
-        this._scanBlockAtFallback(bot, spec, sections, heap, isExposed, stats);
+        this._scanBlockAtFallback(bot as BotLike & { blockAt: NonNullable<BotLike['blockAt']> }, spec, sections, heap, isExposed, stats);
         return this._finalizeBlockResults(heap, spec, rawLimit, stats, bot, world);
       }
-      return this._attachCoverage([], stats);
+      return this._attachCoverage<BlockMatch>([], stats);
     }
 
     const sections = this._enumerateBoundedSections(spec, spec.yMin, spec.yMax + 1);
@@ -1239,7 +1496,11 @@ export class WorldQuery {
    * Cooperative async section-indexed block query yielding via `setImmediate`
    * on large scans so physics and reflex ticks are not starved.
    */
-  async findBlocks(opts: Record<string, any> = {}, ctx: any = null) {
+  async findBlocks(
+    opts: FindBlocksOptions | Record<string, unknown> = {},
+    ctx: OperationContextLike | null = null,
+  ): Promise<WorldQueryResult> {
+    const rawOpts = opts as FindBlocksOptions;
     const checkCtx = () => {
       if (ctx?.signal?.aborted) {
         throw ctx.signal.reason instanceof ContractError
@@ -1251,21 +1512,21 @@ export class WorldQuery {
     checkCtx();
     const startScope = this._syncScope();
     const bot = this._getBot();
-    const spec = this._resolveQuerySpec(opts, bot);
-    const stats = { sectionsLoaded: 0, sectionsUnloaded: 0, uncertainSkipped: 0 };
+    const spec = this._resolveQuerySpec(rawOpts, bot);
+    const stats: ScanStats = { sectionsLoaded: 0, sectionsUnloaded: 0, uncertainSkipped: 0 };
     if (!spec || spec.wantedIds.size === 0 || spec.limit <= 0 || spec.radius < 0 || spec.yMin > spec.yMax) {
-      return this._attachCoverage([], stats);
+      return this._attachCoverage<BlockMatch>([], stats);
     }
 
     const world = bot?.world ?? null;
     if (!world) {
-      return this.findBlocksSync(opts);
+      return this.findBlocksSync(rawOpts);
     }
 
     const { rawLimit, heap, isExposed, clusterTracker } = this._initWorldScan(bot, spec, world);
     const sections = this._enumerateBoundedSections(spec, spec.yMin, spec.yMax + 1);
-    const yieldBudgetMs = opts?.yieldBudgetMs ?? 4;
-    const yieldSections = opts?.yieldSections ?? 24;
+    const yieldBudgetMs = rawOpts?.yieldBudgetMs ?? 4;
+    const yieldSections = rawOpts?.yieldSections ?? 24;
     let sliceStart = performance.now();
     let scannedInSlice = 0;
 

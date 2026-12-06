@@ -1,72 +1,84 @@
 import { cell, key } from './terrain.js';
+import type {
+  RouteStateLike,
+  StanceBucketSearchLike,
+  StanceLabel,
+  StancePos,
+  TerrainCellDesc,
+  TerrainViewLike,
+  Vec3Like,
+} from './types.js';
 
-export const stanceKey=(p: any)=>key(p)+'|'+(p.medium ?? 'ground');
-export const stanceCenter=(p: any)=>({x:p.x+.5,y:p.y,z:p.z+.5});
-export const stanceBucket=(p: any)=>stanceKey(p);
+export type { RouteStateLike, StanceBucketSearchLike, StanceLabel, StancePos } from './types.js';
 
-const localTag=(b: any)=>b==null?'U':typeof b==='string'?b:(b.stateId??b.name??'?');
+export const stanceKey = (p: StancePos): string => key(p) + '|' + (p.medium ?? 'ground');
+export const stanceCenter = (p: Vec3Like): Vec3Like => ({ x: p.x + 0.5, y: p.y, z: p.z + 0.5 });
+export const stanceBucket = (p: StancePos): string => stanceKey(p);
 
-export function computeLocalEditSignature(p: any) {
-  const changes=p?.changes;
+const localTag = (b: TerrainCellDesc | string | null | undefined): string | number =>
+  b == null ? 'U' : typeof b === 'string' ? b : (b.stateId ?? b.name ?? '?');
+
+export function computeLocalEditSignature(p: RouteStateLike | null | undefined): string {
+  const changes = p?.changes;
   if (!changes?.size || !Number.isFinite(p?.x) || !Number.isFinite(p?.y) || !Number.isFinite(p?.z)) return '';
-  const cx=Math.floor(p.x), cy=Math.floor(p.y), cz=Math.floor(p.z);
-  if (changes.size<=12) {
+  const cx = Math.floor(p!.x), cy = Math.floor(p!.y), cz = Math.floor(p!.z);
+  if (changes.size <= 12) {
     let single: [number, string] | null = null, hits: [number, string][] | null = null;
-    for (const [k,b] of changes) {
-      const first=k.indexOf(','), last=k.lastIndexOf(',');
-      const dx=Number(k.slice(0,first))-cx;
-      if (dx<-1 || dx>1) continue;
-      const dy=Number(k.slice(first+1,last))-cy;
-      if (dy<-1 || dy>2) continue;
-      const dz=Number(k.slice(last+1))-cz;
-      if (dz<-1 || dz>1) continue;
-      const code=((dx+1)*4+(dy+1))*3+(dz+1);
-      const token=`${dx},${dy},${dz}:${localTag(b)};`;
-      if (single===null) { single=[code,token]; continue; }
-      if (!hits) hits=[single];
-      hits.push([code,token]);
+    for (const [k, b] of changes) {
+      const first = k.indexOf(','), last = k.lastIndexOf(',');
+      const dx = Number(k.slice(0, first)) - cx;
+      if (dx < -1 || dx > 1) continue;
+      const dy = Number(k.slice(first + 1, last)) - cy;
+      if (dy < -1 || dy > 2) continue;
+      const dz = Number(k.slice(last + 1)) - cz;
+      if (dz < -1 || dz > 1) continue;
+      const code = ((dx + 1) * 4 + (dy + 1)) * 3 + (dz + 1);
+      const token = `${dx},${dy},${dz}:${localTag(b)};`;
+      if (single === null) { single = [code, token]; continue; }
+      if (!hits) hits = [single];
+      hits.push([code, token]);
     }
-    if (!hits) return single?single[1]:'';
-    hits.sort((a,b)=>a[0]-b[0]);
-    let sig='';
-    for (let i=0;i<hits.length;i++) sig+=hits[i][1];
+    if (!hits) return single ? single[1] : '';
+    hits.sort((a, b) => a[0] - b[0]);
+    let sig = '';
+    for (let i = 0; i < hits.length; i++) sig += hits[i][1];
     return sig;
   }
-  let sig='';
-  for (let dx=-1;dx<=1;dx++) {
-    const x=cx+dx;
-    for (let dy=-1;dy<=2;dy++) {
-      const y=cy+dy, prefix=`${x},${y},`;
-      for (let dz=-1;dz<=1;dz++) {
-        const b=changes.get(prefix+(cz+dz));
-        if (b!==undefined) sig+=`${dx},${dy},${dz}:${localTag(b)};`;
+  let sig = '';
+  for (let dx = -1; dx <= 1; dx++) {
+    const x = cx + dx;
+    for (let dy = -1; dy <= 2; dy++) {
+      const y = cy + dy, prefix = `${x},${y},`;
+      for (let dz = -1; dz <= 1; dz++) {
+        const b = changes.get(prefix + (cz + dz));
+        if (b !== undefined) sig += `${dx},${dy},${dz}:${localTag(b)};`;
       }
     }
   }
   return sig;
 }
 
-export function localEditSignature(p: any) {
-  if (typeof p?.localEditSig==='string') return p.localEditSig;
+export function localEditSignature(p: RouteStateLike | null | undefined): string {
+  if (typeof p?.localEditSig === 'string') return p.localEditSig;
   return computeLocalEditSignature(p);
 }
 
-function noLess(a: any,b: any) {
-  if (a===b || !b?.size) return true;
+function noLess<K>(a: Map<K, number> | null | undefined, b: Map<K, number> | null | undefined): boolean {
+  if (a === b || !b?.size) return true;
   if (!a?.size) {
-    for (const n of b.values()) if (n>0) return false;
+    for (const n of b.values()) if (n > 0) return false;
     return true;
   }
-  for (const [id,n] of b) {
-    if ((a.get(id)??0)<n) return false;
+  for (const [id, n] of b) {
+    if ((a.get(id) ?? 0) < n) return false;
   }
   return true;
 }
 
 function toolsDominate(
-  aTools: Map<number, number> | null | undefined,
-  bTools: Map<number, number> | null | undefined,
-  maxBreakNeeded = 2
+  aTools: Map<number | string, number> | null | undefined,
+  bTools: Map<number | string, number> | null | undefined,
+  maxBreakNeeded = 2,
 ): boolean {
   if (aTools === bTools || !bTools?.size) return true;
   const threshold = Math.max(2, maxBreakNeeded) + 1;
@@ -79,97 +91,115 @@ function toolsDominate(
   return true;
 }
 
-export function routeDominates(a: any,b: any) {
-  if ((a.remainingBreak??0)<(b.remainingBreak??0) ||
-      (a.remainingBlocks??0)<(b.remainingBlocks??0) ||
-      (a.remainingDoors??0)<(b.remainingDoors??0)) return false;
-  const aNoChanges=!a.changes?.size, bNoChanges=!b.changes?.size;
+export function routeDominates(a: RouteStateLike, b: RouteStateLike): boolean {
+  if ((a.remainingBreak ?? 0) < (b.remainingBreak ?? 0) ||
+      (a.remainingBlocks ?? 0) < (b.remainingBlocks ?? 0) ||
+      (a.remainingDoors ?? 0) < (b.remainingDoors ?? 0)) return false;
+  const aNoChanges = !a.changes?.size, bNoChanges = !b.changes?.size;
   if (aNoChanges && bNoChanges &&
-      a.scaffoldRemaining===b.scaffoldRemaining &&
-      a.remainingTools===b.remainingTools &&
-      (a.localEditSig??'')==='' && (b.localEditSig??'')==='') {
+      a.scaffoldRemaining === b.scaffoldRemaining &&
+      a.remainingTools === b.remainingTools &&
+      (a.localEditSig ?? '') === '' && (b.localEditSig ?? '') === '') {
     return true;
   }
-  return noLess(a.scaffoldRemaining,b.scaffoldRemaining) &&
-    toolsDominate(a.remainingTools,b.remainingTools,Math.max(a.remainingBreak??0,b.remainingBreak??0,2)) &&
-    localEditSignature(a)===localEditSignature(b);
+  return noLess(a.scaffoldRemaining, b.scaffoldRemaining) &&
+    toolsDominate(a.remainingTools, b.remainingTools, Math.max(a.remainingBreak ?? 0, b.remainingBreak ?? 0, 2)) &&
+    localEditSignature(a) === localEditSignature(b);
 }
 
-const mapSum=(m: any)=>{
+const mapSum = (m: Map<string | number | null, number> | null | undefined): number => {
   if (!m?.size) return 0;
-  let total=0;
-  for (const n of m.values()) total+=n;
+  let total = 0;
+  for (const n of m.values()) total += n;
   return total;
 };
 
-export function budgetRank(p: any) {
-  return (p.remainingBreak??0)+(p.remainingBlocks??0)+(p.remainingDoors??0)*.25;
+export function budgetRank(p: RouteStateLike): number {
+  return (p.remainingBreak ?? 0) + (p.remainingBlocks ?? 0) + (p.remainingDoors ?? 0) * 0.25;
 }
 
-function selectStanceBucketKeepers(bucket: any,dominates=routeDominates) {
-  let bestG=null;
+function selectStanceBucketKeepers<T extends RouteStateLike>(
+  bucket: Set<StanceLabel<T>>,
+  dominates: (a: T, b: T) => boolean = routeDominates,
+): { bestG: StanceLabel<T> | null; bestBudget: StanceLabel<T> | null; bestScore: number; bestSub: number } {
+  let bestG: StanceLabel<T> | null = null;
   for (const label of bucket) {
-    if (!bestG || label.g<bestG.g-1e-9 ||
-        (Math.abs(label.g-bestG.g)<=1e-9 && (budgetRank(label.data)>budgetRank(bestG.data) ||
-          (budgetRank(label.data)===budgetRank(bestG.data) && label.order<bestG.order)))) {
-      bestG=label;
+    if (!bestG || label.g < bestG.g - 1e-9 ||
+        (Math.abs(label.g - bestG.g) <= 1e-9 && (budgetRank(label.data) > budgetRank(bestG.data) ||
+          (budgetRank(label.data) === budgetRank(bestG.data) && label.order < bestG.order)))) {
+      bestG = label;
     }
   }
-  let bestBudget=null, bestScore=-Infinity, bestSub=-Infinity;
+  let bestBudget: StanceLabel<T> | null = null, bestScore = -Infinity, bestSub = -Infinity;
   for (const label of bucket) {
-    if (label===bestG) continue;
-    if (bestG.g<=label.g && dominates(bestG.data,label.data)) continue;
-    const score=budgetRank(label.data);
-    const sub=mapSum(label.data.scaffoldRemaining)+mapSum(label.data.remainingTools);
-    if (!bestBudget || score>bestScore || (score===bestScore && (sub>bestSub ||
-        (sub===bestSub && (label.g<bestBudget.g-1e-9 ||
-          (Math.abs(label.g-bestBudget.g)<=1e-9 && label.order<bestBudget.order)))))) {
-      bestBudget=label; bestScore=score; bestSub=sub;
+    if (label === bestG) continue;
+    if (bestG && bestG.g <= label.g && dominates(bestG.data, label.data)) continue;
+    const score = budgetRank(label.data);
+    const sub = mapSum(label.data.scaffoldRemaining) + mapSum(label.data.remainingTools);
+    if (!bestBudget || score > bestScore || (score === bestScore && (sub > bestSub ||
+        (sub === bestSub && (label.g < bestBudget.g - 1e-9 ||
+          (Math.abs(label.g - bestBudget.g) <= 1e-9 && label.order < bestBudget.order)))))) {
+      bestBudget = label;
+      bestScore = score;
+      bestSub = sub;
     }
   }
   return { bestG, bestBudget, bestScore, bestSub };
 }
 
-export function canEnterStanceBucket(bucket: any,data: any,g: any,dominates: any,maxLabels=4) {
-  if (!bucket || maxLabels<=0 || bucket.size<maxLabels) return true;
+export function canEnterStanceBucket<T extends RouteStateLike>(
+  bucket: Set<StanceLabel<T>> | null | undefined,
+  data: T,
+  g: number,
+  dominates: (a: T, b: T) => boolean = routeDominates,
+  maxLabels = 4,
+): boolean {
+  if (!bucket || maxLabels <= 0 || bucket.size < maxLabels) return true;
   const { bestG, bestBudget, bestScore, bestSub } = selectStanceBucketKeepers(bucket, dominates);
-  const incomingRank=budgetRank(data);
-  if (g<bestG.g-1e-9 || (Math.abs(g-bestG.g)<=1e-9 && incomingRank>budgetRank(bestG.data))) return true;
-  if (bestG.g<=g && dominates(bestG.data,data)) return false;
-  if (maxLabels===1) return false;
+  if (!bestG) return true;
+  const incomingRank = budgetRank(data);
+  if (g < bestG.g - 1e-9 || (Math.abs(g - bestG.g) <= 1e-9 && incomingRank > budgetRank(bestG.data))) return true;
+  if (bestG.g <= g && dominates(bestG.data, data)) return false;
+  if (maxLabels === 1) return false;
   if (!bestBudget) return true;
-  if (incomingRank>bestScore) return true;
-  if (incomingRank===bestScore) {
-    const incomingSub=mapSum(data.scaffoldRemaining)+mapSum(data.remainingTools);
-    if (incomingSub>bestSub || (incomingSub===bestSub && g<bestBudget.g-1e-9)) return true;
+  if (incomingRank > bestScore) return true;
+  if (incomingRank === bestScore) {
+    const incomingSub = mapSum(data.scaffoldRemaining) + mapSum(data.remainingTools);
+    if (incomingSub > bestSub || (incomingSub === bestSub && g < bestBudget.g - 1e-9)) return true;
   }
-  if (maxLabels<=2) return false;
-  const keep=new Set<any>();
-  if (bestG) keep.add(bestG);
-  if (bestBudget && keep.size<maxLabels) keep.add(bestBudget);
-  const extraSlots=maxLabels-keep.size;
-  if (extraSlots<=0) return false;
-  const rest=[...bucket].filter(l=>!keep.has(l)).sort((a,b)=>a.g-b.g || budgetRank(b.data)-budgetRank(a.data) || a.order-b.order);
-  if (rest.length<extraSlots) return true;
-  const cutoff=rest[extraSlots-1];
-  return g<cutoff.g-1e-9 || (Math.abs(g-cutoff.g)<=1e-9 && incomingRank>budgetRank(cutoff.data));
+  if (maxLabels <= 2) return false;
+  const keep = new Set<StanceLabel<T>>();
+  keep.add(bestG);
+  if (bestBudget && keep.size < maxLabels) keep.add(bestBudget);
+  const extraSlots = maxLabels - keep.size;
+  if (extraSlots <= 0) return false;
+  const rest = [...bucket].filter((l) => !keep.has(l)).sort((a, b) => a.g - b.g || budgetRank(b.data) - budgetRank(a.data) || a.order - b.order);
+  if (rest.length < extraSlots) return true;
+  const cutoff = rest[extraSlots - 1];
+  return g < cutoff.g - 1e-9 || (Math.abs(g - cutoff.g) <= 1e-9 && incomingRank > budgetRank(cutoff.data));
 }
 
 // Keep at most maxLabels nondominated labels per stance bucket:
 // 1. Cheapest arrival (minimum g),
 // 2. Budget-preserving arrival with highest remaining edit reserve, and
 // 3. Remaining slots filled by lowest g (tie-broken by budgetRank and order).
-export function pruneStanceBucket(search: any,bucketKey: any,offered: any=null,maxLabels=4,dominates=routeDominates) {
-  const bucket=search.buckets?.get(bucketKey);
-  if (!bucket || bucket.size<=maxLabels) return true;
+export function pruneStanceBucket<T extends RouteStateLike>(
+  search: StanceBucketSearchLike<T>,
+  bucketKey: string,
+  offered: StanceLabel<T> | null = null,
+  maxLabels = 4,
+  dominates: (a: T, b: T) => boolean = routeDominates,
+): boolean {
+  const bucket = search.buckets?.get(bucketKey);
+  if (!bucket || bucket.size <= maxLabels) return true;
   const { bestG, bestBudget } = selectStanceBucketKeepers(bucket, dominates);
-  const keep=new Set();
+  const keep = new Set<StanceLabel<T>>();
   if (bestG) keep.add(bestG);
-  if (bestBudget && keep.size<maxLabels) keep.add(bestBudget);
-  if (keep.size<maxLabels) {
-    const rest=[...bucket].filter(l=>!keep.has(l)).sort((a,b)=>a.g-b.g || budgetRank(b.data)-budgetRank(a.data) || a.order-b.order);
+  if (bestBudget && keep.size < maxLabels) keep.add(bestBudget);
+  if (keep.size < maxLabels) {
+    const rest = [...bucket].filter((l) => !keep.has(l)).sort((a, b) => a.g - b.g || budgetRank(b.data) - budgetRank(a.data) || a.order - b.order);
     for (const label of rest) {
-      if (keep.size>=maxLabels) break;
+      if (keep.size >= maxLabels) break;
       keep.add(label);
     }
   }
@@ -179,58 +209,81 @@ export function pruneStanceBucket(search: any,bucketKey: any,offered: any=null,m
     search.best.delete(label.key);
     search.open.delete(label.key);
     search.closed.delete(label.key);
-    if (Number.isInteger(search.evicted)) search.evicted++;
+    if (typeof search.evicted === 'number' && Number.isInteger(search.evicted)) search.evicted++;
     search.onEvict?.(label.key);
   }
   return !offered || bucket.has(offered);
 }
 
+export interface StanceLayerEntry {
+  pos: Vec3Like;
+  block: TerrainCellDesc;
+  ground: (StancePos & { medium: 'ground'; support: Vec3Like; ice: boolean }) | null;
+}
+
 // This graph owns only a trip's column samples. Edges are generated for the
 // particular movement mode and direction; stepping off a ledge is not symmetric.
 export class StanceGraph {
-  terrain: any;
-  parent: any;
-  changedCols: any;
-  columns: Map<string, Map<number, any>>;
-  constructor(terrain: any,parent: any=null,changedCols: any=null) {
-    this.terrain=terrain; this.parent=parent; this.changedCols=changedCols; this.columns=new Map();
+  terrain: TerrainViewLike;
+  parent: StanceGraph | null;
+  changedCols: Set<string> | null;
+  columns: Map<string, Map<number, StanceLayerEntry>>;
+
+  constructor(terrain: TerrainViewLike, parent: StanceGraph | null = null, changedCols: Set<string> | null = null) {
+    this.terrain = terrain;
+    this.parent = parent;
+    this.changedCols = changedCols;
+    this.columns = new Map();
   }
-  layer(x: any,y: any,z: any) {
-    const id=`${x},${z}`;
-    if (this.parent && !this.changedCols?.has(id)) return this.parent.layer(x,y,z);
-    let column=this.columns.get(id);
-    if (!column) { column=new Map(); this.columns.set(id,column); }
-    let entry=column.get(y);
-    if (entry===undefined) {
-      const pos={x,y,z};
-      const block=typeof this.terrain.atXYZ==='function' ? this.terrain.atXYZ(x,y,z) : this.terrain.at(pos);
-      const ground=block.isSolidFloor ? {
-        x,y:y+block.maxY,z,medium:'ground',support:pos,ice:block.isIce,
-      } : null;
-      entry={pos,block,ground};
-      column.set(y,entry);
+
+  layer(x: number, y: number, z: number): StanceLayerEntry {
+    const id = `${x},${z}`;
+    if (this.parent && !this.changedCols?.has(id)) return this.parent.layer(x, y, z);
+    let column = this.columns.get(id);
+    if (!column) { column = new Map(); this.columns.set(id, column); }
+    let entry = column.get(y);
+    if (entry === undefined) {
+      const pos = { x, y, z };
+      const block = typeof this.terrain.atXYZ === 'function' ? this.terrain.atXYZ(x, y, z) : this.terrain.at(pos);
+      const ground = block.isSolidFloor
+        ? {
+            x,
+            y: y + block.maxY,
+            z,
+            medium: 'ground' as const,
+            support: pos,
+            ice: block.isIce,
+          }
+        : null;
+      entry = { pos, block, ground };
+      column.set(y, entry);
     }
     return entry;
   }
-  *layers(x: any,z: any,low: any,high: any) {
-    for (let y=Math.floor(high);y>=Math.floor(low);y--) yield this.layer(x,y,z);
+
+  *layers(x: number, z: number, low: number, high: number): Generator<StanceLayerEntry> {
+    for (let y = Math.floor(high); y >= Math.floor(low); y--) yield this.layer(x, y, z);
   }
-  column(x: any,z: any,low: any,high: any) {
-    const t=this.terrain, result=[];
-    for (const {pos,block,ground} of this.layers(x,z,low-1,high)) {
-      if (ground && ground.y>=low && ground.y<=high && !t.at(ground).isWater &&
+
+  column(x: number, z: number, low: number, high: number): StancePos[] {
+    const t = this.terrain;
+    const result: StancePos[] = [];
+    for (const { pos, block, ground } of this.layers(x, z, low - 1, high)) {
+      if (ground && ground.y >= low && ground.y <= high && !t.at(ground).isWater &&
           t.hasBodyClearance(ground)) result.push(ground);
-      if (pos.y>=low && block.isWaterVolume && t.hasBodyClearance(pos))
-        result.push({...pos,medium:'water'});
-      if (pos.y>=low && block.isClimbable && t.hasBodyClearance(pos) && t.surfaceAt(pos)!==pos.y)
-        result.push({...pos,medium:'climb'});
+      if (pos.y >= low && block.isWaterVolume && t.hasBodyClearance(pos))
+        result.push({ ...pos, medium: 'water' });
+      if (pos.y >= low && block.isClimbable && t.hasBodyClearance(pos) && t.surfaceAt(pos) !== pos.y)
+        result.push({ ...pos, medium: 'climb' });
     }
     return result;
   }
-  identify(p: any) {
-    const b=this.terrain.at(p);
-    const medium=b.isWaterVolume?'water':b.isClimbable && this.terrain.surfaceAt(p)!==p.y?'climb':'ground';
-    return {...p,medium};
+
+  identify<T extends Vec3Like>(p: T): T & { medium: 'ground' | 'water' | 'climb' } {
+    const b = this.terrain.at(p);
+    const medium = b.isWaterVolume ? 'water' : b.isClimbable && this.terrain.surfaceAt(p) !== p.y ? 'climb' : 'ground';
+    return { ...p, medium };
   }
-  invalidate(pos: any) { this.columns.delete(cell(pos).x+','+cell(pos).z); }
+
+  invalidate(pos: Vec3Like): void { this.columns.delete(cell(pos).x + ',' + cell(pos).z); }
 }

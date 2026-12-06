@@ -13,45 +13,191 @@ import {
   STORAGE_SLOTS_START,
 } from '../inventory/capacity.js';
 import { planMinimalDropClicks } from '../inventory/window-clicks.js';
-import { abortReason, check as checkSignal, error, vec, wholeNotSent } from '../world/driver-helpers.js';
+import { abortReason, check as checkSignal, error, wholeNotSent } from '../world/driver-helpers.js';
+import {
+  asFiniteNumber,
+  asRecord,
+  errorCode,
+  type ConnectedMineflayerBotLike,
+  type MinecraftDataLike,
+  type OperationContextLike,
+  type SlotItemLike,
+  type TerrainCellLike,
+  type TerrainViewLike,
+  type UnknownRecord,
+  type Vec3Like,
+  type WindowLike,
+} from '../protocol/types.js';
 
 const CONTROL_KEYS = new Set(['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint']);
 
-function blocked(reason: any, extra: Record<string, any> = {}) {
+interface ControlMutationRecordLike {
+  markInput?(): void;
+  beginMutation?(meta?: UnknownRecord): unknown;
+  confirmMutation?(handle: unknown): void;
+}
+
+interface ControlOpLike extends OperationContextLike {
+  bot: ConnectedMineflayerBotLike;
+  epoch: number;
+  signal: AbortSignal;
+  guard: () => void;
+  wait?<T>(p: Promise<T> | T): Promise<Awaited<T>>;
+  _dispatched?: boolean;
+  markDispatched?(): void;
+  markFirstInput?(): void;
+  mutationRecord?: ControlMutationRecordLike;
+}
+
+interface ControlTerrainCell extends TerrainCellLike {
+  isAir?: boolean;
+  isHazard?: boolean;
+  isWaterVolume?: boolean;
+  isSolidFloor?: boolean;
+}
+
+interface ControlTerrainView extends TerrainViewLike {
+  at(pos: Vec3Like): ControlTerrainCell;
+  clearRay?(a: Vec3Like, b: Vec3Like): boolean;
+}
+
+interface DropInventoryScope {
+  slot(index: number): SlotItemLike | null;
+  cursor(): SlotItemLike | null;
+  valid(): boolean;
+  sent?: boolean;
+  [key: string]: unknown;
+}
+
+export interface ObservedDropLike {
+  id: number;
+  item?: string;
+  variantKey?: string;
+  count?: number;
+  pos?: Vec3Like;
+  [key: string]: unknown;
+}
+
+interface ControlSessionLike {
+  bot?: ConnectedMineflayerBotLike;
+  ended?: boolean;
+  slotReceipt?: number;
+  excludedDropIds: Set<number>;
+}
+
+interface ControlDriverLike {
+  epoch: number;
+  data?: MinecraftDataLike;
+  ledger?: unknown;
+  session?: ControlSessionLike | null;
+  _activeControlKeys?: Set<string>;
+  on?(event: string, listener: (...args: unknown[]) => void): unknown;
+  off?(event: string, listener: (...args: unknown[]) => void): unknown;
+  operation<T = unknown>(
+    ctx: OperationContextLike | null | undefined,
+    fn: (op: ControlOpLike) => T,
+    cap?: string | null,
+    target?: unknown
+  ): Promise<Awaited<T>>;
+  terrain?(): ControlTerrainView;
+  lookAt?(target: Vec3Like, op: OperationContextLike): Promise<unknown>;
+  sendLookPacket?(yaw: number, pitch: number, op: OperationContextLike): void;
+  aimOnWire?(point: Vec3Like, op: OperationContextLike): Promise<unknown>;
+  trackPlayer?(name: string): unknown;
+  authoritativeCount(name: string, lastSlot?: number): number;
+  inventoryWindow(window: WindowLike | null | undefined, op: OperationContextLike): UnknownRecord;
+  inventoryReady?(scope: DropInventoryScope): Promise<boolean>;
+  inventoryWaitMs(op: OperationContextLike, maximum?: number): number;
+  inventoryClick?(
+    scope: DropInventoryScope,
+    slot: number,
+    button: number,
+    mode: number,
+    afterSlot: SlotItemLike | null,
+    afterCursor: SlotItemLike | null,
+    onSend?: () => void
+  ): Promise<unknown>;
+  _dispatchRawWindowClick?(
+    scope: DropInventoryScope,
+    slot: number,
+    button: number,
+    mode: number,
+    onSend?: () => void
+  ): Promise<unknown>;
+  inventoryEvidence?(scope: DropInventoryScope, check: () => boolean): Promise<boolean>;
+  waitForCondition(
+    op: { guard: () => void; signal: AbortSignal },
+    checkFn: () => boolean,
+    timeoutMs: number,
+    events: readonly (readonly [unknown, string])[]
+  ): Promise<boolean>;
+  runNavigation?(goal: unknown, spec: unknown, op: OperationContextLike): Promise<UnknownRecord>;
+}
+
+interface RoomClearPlanLike {
+  ok: boolean;
+  reason?: string;
+  slot?: number;
+  count?: number;
+  throwAim?: Vec3Like | null;
+  stepAwayPos?: Vec3Like | null;
+  selfClearingThrow?: boolean;
+}
+
+interface DiscardCorridorLike {
+  throwAim?: Vec3Like | null;
+  stepAwayPos?: Vec3Like | null;
+  selfClearingThrow?: boolean;
+}
+
+function blocked(reason: string, extra: UnknownRecord = {}) {
   return { status: 'blocked', dispatch: 'notSent', effects: FX.CONFIRMED, reason, ...extra };
+}
+
+function isSoftYieldError(value: unknown): boolean {
+  return Boolean(value && typeof value === 'object' && (value as { _softYield?: unknown })._softYield);
+}
+
+function runResolveMaxStackSize(stack: SlotItemLike, data: MinecraftDataLike | null | undefined): number {
+  return Reflect.apply(resolveMaxStackSize, undefined, [stack, data ?? null]) as number;
 }
 
 /**
  * Turns the player's camera toward a coordinate, yaw/pitch angles, or visible entity.
  */
-export async function executeLook(driver: any, args: Record<string, any> = {}, ctx: Record<string, any> = {}) {
-  const hasTo = args.to && typeof args.to === 'object';
-  const hasEntity = Number.isSafeInteger(args.entityId);
-  const hasYaw = Number.isFinite(args.yaw);
-  const hasPitch = Number.isFinite(args.pitch);
+export async function executeLook(
+  driver: ControlDriverLike,
+  args: UnknownRecord = {},
+  ctx: OperationContextLike = {}
+) {
+  const toRec = asRecord(args.to);
+  const hasTo = toRec !== null;
+  const hasEntity = typeof args.entityId === 'number' && Number.isSafeInteger(args.entityId);
+  const hasYaw = typeof args.yaw === 'number' && Number.isFinite(args.yaw);
+  const hasPitch = typeof args.pitch === 'number' && Number.isFinite(args.pitch);
   const hasAngles = hasYaw || hasPitch;
   if ([hasTo, hasEntity, hasAngles].filter(Boolean).length !== 1) {
     throw wholeNotSent(error(E.BAD_ARGUMENT, 'Look requires exactly one of { to }, { entityId }, or { yaw/pitch }.', undefined));
   }
 
-  return driver.operation(ctx, async (op: any) => {
+  return driver.operation(ctx, async (op: ControlOpLike) => {
     const { bot, guard, signal, wait } = op;
     const isIdleGaze = Boolean(ctx?.isReflex || op.isReflex);
     const instant = args.instant !== undefined ? args.instant !== false : !isIdleGaze;
     if (hasEntity) {
-      const entity = bot.entities?.[args.entityId];
+      const entity = bot.entities?.[args.entityId as number];
       if (!entity || entity.isValid === false || !entity.position) return blocked('target_changed');
-      const eyeTarget = offset(entity.position, 0, entity.eyeHeight ?? (entity.height ?? 1) * 0.5, 0);
-      await driver.lookAt(eyeTarget, deriveOperationContext(op, { instant }));
-    } else if (hasTo) {
-      if (!['x', 'y', 'z'].every((k) => Number.isFinite(args.to[k]))) {
+      const eyeTarget = offset(entity.position, 0, asFiniteNumber(entity.eyeHeight) ?? (entity.height ?? 1) * 0.5, 0);
+      await driver.lookAt?.(eyeTarget, deriveOperationContext(op, { instant }));
+    } else if (hasTo && toRec) {
+      if (!(['x', 'y', 'z'] as const).every((k) => typeof toRec[k] === 'number' && Number.isFinite(toRec[k]))) {
         throw wholeNotSent(error(E.BAD_ARGUMENT, 'Look { to } requires finite x, y, z.', undefined));
       }
-      await driver.lookAt(args.to, deriveOperationContext(op, { instant }));
+      await driver.lookAt?.({ x: toRec.x as number, y: toRec.y as number, z: toRec.z as number }, deriveOperationContext(op, { instant }));
     } else {
       guard();
-      const targetYaw = hasYaw ? args.yaw : (bot.entity?.yaw ?? 0);
-      const targetPitch = hasPitch ? args.pitch : (bot.entity?.pitch ?? 0);
+      const targetYaw = hasYaw ? (args.yaw as number) : (bot.entity?.yaw ?? 0);
+      const targetPitch = hasPitch ? (args.pitch as number) : (bot.entity?.pitch ?? 0);
       if (typeof bot.look === 'function') {
         const initial = bot.entity;
         const initYaw = initial?.yaw;
@@ -61,16 +207,16 @@ export async function executeLook(driver: any, args: Record<string, any> = {}, c
             const target = bot.entity;
             const cy = target === initial ? (target?.yaw ?? initYaw) : target?.yaw;
             const cp = target === initial ? (target?.pitch ?? initPitch) : target?.pitch;
-            if (Number.isFinite(cy) && Number.isFinite(cp)) {
+            if (typeof cy === 'number' && Number.isFinite(cy) && typeof cp === 'number' && Number.isFinite(cp)) {
               Promise.resolve(bot.look?.(cy, cp, true)).catch(() => {});
             }
           } catch {}
         };
         const wasDispatched = Boolean(op._dispatched);
         op.markDispatched?.();
-        let onAbort;
+        let onAbort: (() => void) | undefined;
         const aborted = signal
-          ? new Promise((_, reject) => {
+          ? new Promise<never>((_, reject) => {
               onAbort = () => {
                 try {
                   cancel();
@@ -83,7 +229,7 @@ export async function executeLook(driver: any, args: Record<string, any> = {}, c
           : null;
         aborted?.catch(() => {});
         try {
-          const res = bot.look(targetYaw, targetPitch, instant);
+          const res: unknown = bot.look(targetYaw, targetPitch, instant);
           if (res === false) {
             if (!wasDispatched) op._dispatched = false;
             guard();
@@ -117,21 +263,25 @@ export async function executeLook(driver: any, args: Record<string, any> = {}, c
 /**
  * Executes a bounded in-game movement/posture key press or vehicle dismount.
  */
-export async function executeControl(driver: any, args: Record<string, any> = {}, ctx: Record<string, any> = {}) {
+export async function executeControl(
+  driver: ControlDriverLike,
+  args: UnknownRecord = {},
+  ctx: OperationContextLike = {}
+) {
   const action = args.action;
-  if (action !== 'dismount' && action !== 'wake' && !CONTROL_KEYS.has(action)) {
-    throw wholeNotSent(error(E.BAD_ARGUMENT, `Unsupported control action "${action}".`, undefined));
+  if (typeof action !== 'string' || (action !== 'dismount' && action !== 'wake' && !CONTROL_KEYS.has(action))) {
+    throw wholeNotSent(error(E.BAD_ARGUMENT, `Unsupported control action "${String(action)}".`, undefined));
   }
   const active = args.active ?? true;
   if (typeof active !== 'boolean') {
     throw wholeNotSent(error(E.BAD_ARGUMENT, 'Param "active" must be boolean.', undefined));
   }
   const durationMs = args.durationMs ?? 250;
-  if (!Number.isSafeInteger(durationMs) || durationMs < 0 || durationMs > 5000) {
+  if (typeof durationMs !== 'number' || !Number.isSafeInteger(durationMs) || durationMs < 0 || durationMs > 5000) {
     throw wholeNotSent(error(E.BAD_ARGUMENT, 'Param "durationMs" must be integer 0..5000.', undefined));
   }
 
-  return driver.operation(ctx, async (op: any) => {
+  return driver.operation(ctx, async (op: ControlOpLike) => {
     const { bot, guard, signal } = op;
     if (action === 'dismount') {
       if (!bot.vehicle) {
@@ -173,14 +323,14 @@ export async function executeControl(driver: any, args: Record<string, any> = {}
         if (typeof bot.dismount === 'function') {
           const wasDispatched = Boolean(op._dispatched);
           op.markDispatched?.();
-          const dismountRes = bot.dismount();
+          const dismountRes: unknown = bot.dismount();
           if (dismountRes === false) {
             if (!wasDispatched) op._dispatched = false;
           } else {
             op.markFirstInput?.();
             op.mutationRecord?.markInput?.();
           }
-          if (dismountRes !== undefined) await op.wait(dismountRes);
+          if (dismountRes !== undefined && op.wait) await op.wait(dismountRes);
         } else if (typeof bot.setControlState === 'function') {
           op.markDispatched?.();
           bot.setControlState('sneak', true);
@@ -190,9 +340,9 @@ export async function executeControl(driver: any, args: Record<string, any> = {}
         }
         if (bot.vehicle) {
           const deadline = Math.max(500, Math.min(durationMs || 800, 1500));
-          let timer;
-          let onDismount;
-          let onAbort;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let onDismount: (() => void) | undefined;
+          let onAbort: (() => void) | undefined;
           try {
             await new Promise<void>((resolve, reject) => {
               onDismount = () => {
@@ -233,7 +383,7 @@ export async function executeControl(driver: any, args: Record<string, any> = {}
       }
       guard();
       op.markDispatched?.();
-      let wakePromise: any = undefined;
+      let wakePromise: unknown = undefined;
       if (typeof bot.wake === 'function') {
         wakePromise = bot.wake();
       } else if (typeof bot._client?.write === 'function' && bot.entity?.id != null) {
@@ -241,14 +391,17 @@ export async function executeControl(driver: any, args: Record<string, any> = {}
       }
       op.markFirstInput?.();
       op.mutationRecord?.markInput?.();
-      if (wakePromise && typeof wakePromise.then === 'function') {
-        try { await op.wait(wakePromise); } catch {}
+      if (wakePromise && typeof (wakePromise as PromiseLike<unknown>).then === 'function') {
+        try {
+          if (op.wait) await op.wait(wakePromise as Promise<unknown>);
+          else await (wakePromise as Promise<unknown>);
+        } catch {}
       }
       if (bot.isSleeping) {
         const deadline = Math.min(Math.max(durationMs || 800, 500), 1500);
-        let timer: any;
-        let onWake: any;
-        let onAbort: any;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let onWake: (() => void) | undefined;
+        let onAbort: (() => void) | undefined;
         try {
           await new Promise<void>((resolve, reject) => {
             onWake = () => {
@@ -301,19 +454,24 @@ export async function executeControl(driver: any, args: Record<string, any> = {}
 /**
  * Packet-free wait for a bounded duration or the next matching server event.
  */
-export async function executeWait(driver: any, args: Record<string, any> = {}, ctx: Record<string, any> = {}) {
+export async function executeWait(
+  driver: ControlDriverLike,
+  args: UnknownRecord = {},
+  ctx: OperationContextLike = {}
+) {
   const durationMs = args.durationMs ?? 500;
-  if (!Number.isSafeInteger(durationMs) || durationMs < 0 || durationMs > 15_000) {
+  if (typeof durationMs !== 'number' || !Number.isSafeInteger(durationMs) || durationMs < 0 || durationMs > 15_000) {
     throw wholeNotSent(error(E.BAD_ARGUMENT, 'Wait durationMs must be integer 0..15000.', undefined));
   }
   const until = args.until ?? null;
-  if (until !== null && !['block', 'inventory', 'window', 'drop'].includes(until)) {
+  if (until !== null && until !== 'block' && until !== 'inventory' && until !== 'window' && until !== 'drop') {
     throw wholeNotSent(error(E.BAD_ARGUMENT, 'Wait until must be block, inventory, window, or drop.', undefined));
   }
 
   ctx.guard?.();
   if (ctx.signal) checkSignal(ctx.signal);
-  if (ctx.softYieldSignal?.aborted) {
+  const softYieldSignal = ctx.softYieldSignal instanceof AbortSignal ? ctx.softYieldSignal : null;
+  if (softYieldSignal?.aborted) {
     return { status: 'blocked', dispatch: 'notSent', reason: 'yielded_to_owner', waitedMs: 0, event: null, effects: FX.CONFIRMED };
   }
   if (until === 'window' && !driver.session?.bot) {
@@ -331,13 +489,13 @@ export async function executeWait(driver: any, args: Record<string, any> = {}, c
   });
   const waitController = new AbortController();
   const signal = waitController.signal;
-  const onCtxAbort = () => waitController.abort(abortReason(ctx.signal));
+  const ctxSignal = ctx.signal;
+  const onCtxAbort = () => { if (ctxSignal) waitController.abort(abortReason(ctxSignal)); };
   const onSoftYield = () => {
-    const err: any = error(E.INTERRUPTED, 'Wait yielded to owner.', undefined);
-    err._softYield = true;
-    waitController.abort(err);
+    const softErr = Object.assign(error(E.INTERRUPTED, 'Wait yielded to owner.', undefined), { _softYield: true });
+    waitController.abort(softErr);
   };
-  const onEpoch = (nextEpoch: any) => {
+  const onEpoch = (nextEpoch: unknown) => {
     if (nextEpoch !== startEpoch) {
       waitController.abort(error(E.EPOCH_STALE, 'Body generation changed.', undefined));
     }
@@ -346,32 +504,33 @@ export async function executeWait(driver: any, args: Record<string, any> = {}, c
     if (ctx.signal.aborted) onCtxAbort();
     else ctx.signal.addEventListener('abort', onCtxAbort, { once: true });
   }
-  if (ctx.softYieldSignal) {
-    if (ctx.softYieldSignal.aborted) onSoftYield();
-    else ctx.softYieldSignal.addEventListener('abort', onSoftYield, { once: true });
+  if (softYieldSignal) {
+    if (softYieldSignal.aborted) onSoftYield();
+    else softYieldSignal.addEventListener('abort', onSoftYield, { once: true });
   }
   driver.on?.('epoch', onEpoch);
 
   try {
     if (driver.epoch !== startEpoch) throw error(E.EPOCH_STALE, 'Body generation changed.', undefined);
-    if (signal.reason?._softYield) return softYieldResult();
+    if (isSoftYieldError(signal.reason)) return softYieldResult();
     checkSignal(signal);
 
     if (!until || durationMs === 0) {
       if (durationMs > 0) {
         try {
           await delay(durationMs, undefined, { signal });
-        } catch (err: any) {
-          if (signal.reason?._softYield || err?._softYield) return softYieldResult();
+        } catch (err: unknown) {
+          if (isSoftYieldError(signal.reason) || isSoftYieldError(err)) return softYieldResult();
           if (err instanceof ContractError) throw err;
           if (signal.aborted) throw abortReason(signal);
-          if (err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+          const errName = err && typeof err === 'object' ? (err as { name?: unknown }).name : undefined;
+          if (errName === 'AbortError' || errorCode(err) === 'ABORT_ERR') {
             throw error(E.INTERRUPTED, 'Wait interrupted.', undefined);
           }
           throw err;
         }
       }
-      if (signal.reason?._softYield) return softYieldResult();
+      if (isSoftYieldError(signal.reason)) return softYieldResult();
       ctx.guard?.();
       if (driver.epoch !== startEpoch) throw error(E.EPOCH_STALE, 'Body generation changed.', undefined);
       return { status: 'ok', waitedMs: Date.now() - startedAt, event: null, effects: FX.CONFIRMED };
@@ -387,18 +546,19 @@ export async function executeWait(driver: any, args: Record<string, any> = {}, c
             ? 'windowOpen'
             : 'drop';
 
-    let timer: any;
-    let onEvent: any;
-    let onAbort: any;
-    let matched;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onEvent: ((payload: unknown) => void) | undefined;
+    let onAbort: (() => void) | undefined;
+    let matched: unknown;
     try {
-      matched = await new Promise((resolve, reject) => {
+      matched = await new Promise<unknown>((resolve, reject) => {
         const cleanup = () => {
           clearTimeout(timer);
           if (onEvent) eventSource?.off?.(eventName, onEvent);
           if (onAbort) signal.removeEventListener('abort', onAbort);
         };
-        onEvent = (payload: any) => {
+        onEvent = (rawPayload: unknown) => {
+          const payload = asRecord(rawPayload);
           if (payload?.epoch != null && payload.epoch !== startEpoch) return;
           if (driver.epoch !== startEpoch) {
             cleanup();
@@ -406,11 +566,11 @@ export async function executeWait(driver: any, args: Record<string, any> = {}, c
             return;
           }
           cleanup();
-          resolve(payload ?? { received: true });
+          resolve(rawPayload ?? { received: true });
         };
         onAbort = () => {
           cleanup();
-          reject(signal.reason?._softYield ? signal.reason : abortReason(signal));
+          reject(isSoftYieldError(signal.reason) ? signal.reason : abortReason(signal));
         };
         if (signal.aborted) {
           onAbort();
@@ -423,8 +583,8 @@ export async function executeWait(driver: any, args: Record<string, any> = {}, c
           resolve(null);
         }, durationMs);
       });
-    } catch (err: any) {
-      if (err?._softYield || signal.reason?._softYield) return softYieldResult();
+    } catch (err: unknown) {
+      if (isSoftYieldError(err) || isSoftYieldError(signal.reason)) return softYieldResult();
       throw err;
     } finally {
       clearTimeout(timer);
@@ -442,7 +602,7 @@ export async function executeWait(driver: any, args: Record<string, any> = {}, c
     };
   } finally {
     ctx.signal?.removeEventListener?.('abort', onCtxAbort);
-    ctx.softYieldSignal?.removeEventListener?.('abort', onSoftYield);
+    softYieldSignal?.removeEventListener?.('abort', onSoftYield);
     driver.off?.('epoch', onEpoch);
   }
 }
@@ -451,7 +611,11 @@ export async function executeWait(driver: any, args: Record<string, any> = {}, c
  * Throws a stack or item count and records only the spawned drop entity ID
  * in pickup exclusions, never creating spatial drop-zone deadlocks.
  */
-export async function executeDrop(driver: any, args: Record<string, any> = {}, ctx: Record<string, any> = {}) {
+export async function executeDrop(
+  driver: ControlDriverLike,
+  args: UnknownRecord = {},
+  ctx: OperationContextLike = {}
+) {
   const auto = args.auto === true;
   if ((args.toPlayer != null || args.toEntityId != null) && args.stepAway === true) {
     throw wholeNotSent(error(E.BAD_ARGUMENT, 'Params "toPlayer"/"toEntityId" and "stepAway: true" cannot be combined.', undefined));
@@ -459,12 +623,13 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
   if (args.toPlayer != null && args.toEntityId != null) {
     throw wholeNotSent(error(E.BAD_ARGUMENT, 'Params "toPlayer" and "toEntityId" cannot be combined.', undefined));
   }
-  let count = args.count;
-  if (count !== undefined || !auto) {
-    count = count ?? 1;
-    if (!Number.isSafeInteger(count) || count < 1 || count > 64) {
+  let count: number | undefined = typeof args.count === 'number' ? args.count : undefined;
+  if (args.count !== undefined || !auto) {
+    const rawCount = args.count ?? 1;
+    if (typeof rawCount !== 'number' || !Number.isSafeInteger(rawCount) || rawCount < 1 || rawCount > 64) {
       throw wholeNotSent(error(E.BAD_ARGUMENT, 'Drop count must be integer 1..64.', undefined));
     }
+    count = rawCount;
   }
   if (!auto && args.slot == null && typeof args.item !== 'string') {
     throw wholeNotSent(error(E.BAD_ARGUMENT, 'Drop requires slot or item name.', undefined));
@@ -475,90 +640,93 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
     }
   }
 
-  return driver.operation(ctx, async (op: any) => {
+  return driver.operation(ctx, async (op: ControlOpLike) => {
     const { bot, epoch } = op;
     const s = driver.session;
+    if (!s) throw error(E.NOT_CONNECTED, 'No connected bot.');
     const dimension = bot.game?.dimension ?? 'overworld';
     if (bot.currentWindow || typeof bot.clickWindow !== 'function') {
       return blocked('window_busy');
     }
 
-    const scope = driver.inventoryWindow(bot.inventory, op);
-    if (!(await driver.inventoryReady(scope))) {
+    const scope = driver.inventoryWindow(bot.inventory, op) as DropInventoryScope;
+    if (driver.inventoryReady && !(await driver.inventoryReady(scope))) {
       return blocked('inventory_unconfirmed');
     }
 
     const terrain = typeof driver.terrain === 'function' ? driver.terrain() : null;
-    const strictRetreat=auto && args.stepAway===true;
-    const yaw=bot.entity.yaw??0;
-    const avoidHeading=args.avoidHeading??args.workHeading??ctx?.avoidHeading??ctx?.workHeading??
-      (strictRetreat ? {x:-Math.sin(yaw),z:-Math.cos(yaw)} : null);
-    const normalizeKeepList = (list: any) =>
+    const strictRetreat = auto && args.stepAway === true;
+    const yaw = bot.entity.yaw ?? 0;
+    const avoidHeading = args.avoidHeading ?? args.workHeading ?? ctx?.avoidHeading ?? ctx?.workHeading ??
+      (strictRetreat ? { x: -Math.sin(yaw), z: -Math.cos(yaw) } : null);
+    const normalizeKeepList = (list: unknown): string[] =>
       Array.isArray(list)
         ? list
-            .filter((entry) => typeof entry === 'string' && entry.trim().length > 0)
+            .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
             .map((entry) => entry.trim().replace(/^minecraft:/, ''))
         : [];
     const effectiveKeepItems = [
       ...new Set([...normalizeKeepList(ctx?.keepItems), ...normalizeKeepList(args.keepItems)]),
     ];
-    let slot = args.slot;
-    let throwAim = null;
-    let stepAwayPos = null, selfClearingThrow=Boolean(args.selfClearingThrow);
-    let dropPlan: Array<{ slot: number; stack: any; count: number }> = [];
+    let slot = typeof args.slot === 'number' ? args.slot : undefined;
+    let resolvedCount = count ?? 1;
+    let throwAim: Vec3Like | null = null;
+    let stepAwayPos: Vec3Like | null = null, selfClearingThrow = Boolean(args.selfClearingThrow);
+    let dropPlan: Array<{ slot: number; stack: SlotItemLike; count: number }> = [];
 
     if (auto) {
       const plan = planRoomClear({
         ledger: driver.ledger,
         terrain,
         pos: bot.entity.position,
-        allowAutoDrop: ctx.allowAutoDrop,
+        allowAutoDrop: typeof ctx.allowAutoDrop === 'boolean' ? ctx.allowAutoDrop : undefined,
         keepItems: effectiveKeepItems,
         data: driver.data,
         requireCorridor: !args.toPlayer,
         requireStepAway: args.stepAway === true && !args.toPlayer,
         avoidHeading,
-      });
-      if (!plan.ok) {
-        return blocked(plan.reason);
+      }) as RoomClearPlanLike;
+      if (!plan.ok || plan.slot == null || plan.count == null) {
+        return blocked(plan.reason ?? 'no_droppable_item');
       }
       if (args.count !== undefined && args.count !== plan.count) {
         return blocked('auto_drop_must_free_slot');
       }
       slot = plan.slot;
-      count = plan.count;
+      resolvedCount = plan.count;
       throwAim = plan.throwAim ?? null;
       stepAwayPos = plan.stepAwayPos ?? null;
-      selfClearingThrow=Boolean(args.selfClearingThrow??plan.selfClearingThrow);
+      selfClearingThrow = Boolean(args.selfClearingThrow ?? plan.selfClearingThrow);
       const autoStack = scope.slot(slot);
-      if (!autoStack || (args.item && autoStack.name !== args.item) || autoStack.count < count) {
+      if (!autoStack || (args.item && autoStack.name !== args.item) || (autoStack.count ?? 0) < resolvedCount) {
         return blocked('missing_item');
       }
-      dropPlan = [{ slot, stack: autoStack, count }];
+      dropPlan = [{ slot, stack: autoStack, count: resolvedCount }];
     } else if (slot == null) {
-      const matching: Array<{ slot: number; stack: any }> = [];
+      const matching: Array<{ slot: number; stack: SlotItemLike; count: number }> = [];
       let total = 0;
       for (let i = STORAGE_SLOTS_START; i <= STORAGE_SLOTS_END; i++) {
         const st = scope.slot(i);
-        if (st && st.name === args.item && st.count > 0) {
-          matching.push({ slot: i, stack: st });
-          total += st.count;
+        const stCount = st?.count ?? 0;
+        if (st && st.name === args.item && stCount > 0) {
+          matching.push({ slot: i, stack: st, count: stCount });
+          total += stCount;
         }
       }
-      if (total < count || matching.length === 0) return blocked('missing_item');
+      if (total < resolvedCount || matching.length === 0) return blocked('missing_item');
       const exactOrLarger = matching
-        .filter((m) => m.stack.count >= count)
-        .sort((a, b) => a.stack.count - b.stack.count || a.slot - b.slot);
+        .filter((m) => m.count >= resolvedCount)
+        .sort((a, b) => a.count - b.count || a.slot - b.slot);
       if (exactOrLarger.length > 0) {
         const chosen = exactOrLarger[0];
         slot = chosen.slot;
-        dropPlan = [{ slot: chosen.slot, stack: chosen.stack, count }];
+        dropPlan = [{ slot: chosen.slot, stack: chosen.stack, count: resolvedCount }];
       } else {
-        let rem = count;
-        const sorted = [...matching].sort((a, b) => a.stack.count - b.stack.count || a.slot - b.slot);
+        let rem = resolvedCount;
+        const sorted = [...matching].sort((a, b) => a.count - b.count || a.slot - b.slot);
         for (const m of sorted) {
           if (rem <= 0) break;
-          const take = Math.min(m.stack.count, rem);
+          const take = Math.min(m.count, rem);
           dropPlan.push({ slot: m.slot, stack: m.stack, count: take });
           rem -= take;
         }
@@ -566,33 +734,35 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
       }
     } else {
       const explicitStack = scope.slot(slot);
-      if (!explicitStack || (args.item && explicitStack.name !== args.item) || explicitStack.count < count) {
+      if (!explicitStack || (args.item && explicitStack.name !== args.item) || (explicitStack.count ?? 0) < resolvedCount) {
         return blocked('missing_item');
       }
-      dropPlan = [{ slot, stack: explicitStack, count }];
+      dropPlan = [{ slot, stack: explicitStack, count: resolvedCount }];
     }
 
     const stack = dropPlan[0].stack;
-    const itemName = stack.name;
+    const itemName = stack.name ?? '';
     if (args.allowKeepItem !== true && effectiveKeepItems.includes(itemName)) {
       return blocked('keep_item_protected');
     }
 
-    if (args.toPlayer) {
+    if (typeof args.toPlayer === 'string' && args.toPlayer) {
       const track = driver.trackPlayer?.(args.toPlayer);
-      const target = typeof track === 'function' ? track() : track;
-      if (!target?.pos) return blocked('player_not_visible');
-      const playerDist = distance(bot.entity.position, target.pos);
+      const rawTarget = typeof track === 'function' ? (track as () => unknown)() : track;
+      const target = asRecord(rawTarget);
+      const targetPos = target?.pos && typeof target.pos === 'object' ? (target.pos as Vec3Like) : null;
+      if (!targetPos) return blocked('player_not_visible');
+      const playerDist = distance(bot.entity.position, targetPos);
       if (playerDist > 6.0) {
         return blocked('player_too_far', { distance: Number(playerDist.toFixed(2)) });
       }
-      const myEye = offset(bot.entity.position, 0, bot.entity.eyeHeight ?? 1.62, 0);
-      const targetEye = offset(target.pos, 0, target.eyeHeight ?? 1.5, 0);
+      const myEye = offset(bot.entity.position, 0, asFiniteNumber(bot.entity.eyeHeight) ?? 1.62, 0);
+      const targetEye = offset(targetPos, 0, asFiniteNumber(target?.eyeHeight) ?? 1.5, 0);
       if (terrain && typeof terrain.clearRay === 'function' && !terrain.clearRay(myEye, targetEye)) {
         return blocked('player_line_of_sight_blocked');
       }
       if (terrain && typeof terrain.at === 'function') {
-        const footCell = cell(target.pos);
+        const footCell = cell(targetPos);
         const atFoot = terrain.at(footCell);
         const belowFoot = terrain.at(offset(footCell, 0, -1, 0));
         let hasFloorBelow = false;
@@ -600,19 +770,19 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
           const b = terrain.at(offset(footCell, 0, -dy, 0));
           if (b?.loaded && !b.isAir && !b.isHazard && b.shapes?.length) { hasFloorBelow = true; break; }
         }
-        if (atFoot?.isHazard || belowFoot?.isHazard || target.pos.y < -62 || (!hasFloorBelow && atFoot?.loaded && belowFoot?.loaded)) {
+        if (atFoot?.isHazard || belowFoot?.isHazard || targetPos.y < -62 || (!hasFloorBelow && atFoot?.loaded && belowFoot?.loaded)) {
           return blocked('unsafe_drop_target');
         }
       }
-      await driver.aimOnWire(targetEye, op);
-    } else if (args.toEntityId != null) {
+      await driver.aimOnWire?.(targetEye, op);
+    } else if (typeof args.toEntityId === 'number') {
       const entity = bot.entities?.[args.toEntityId];
       if (!entity || entity.isValid === false || !entity.position) return blocked('target_changed');
       const entDist = distance(bot.entity.position, entity.position);
       if (entDist > 6.0) {
         return blocked('target_too_far', { distance: Number(entDist.toFixed(2)) });
       }
-      const myEye = offset(bot.entity.position, 0, bot.entity.eyeHeight ?? 1.62, 0);
+      const myEye = offset(bot.entity.position, 0, asFiniteNumber(bot.entity.eyeHeight) ?? 1.62, 0);
       const targetAim = offset(entity.position, 0, (entity.height ?? 1.8) * 0.55, 0);
       if (terrain && typeof terrain.clearRay === 'function' && !terrain.clearRay(myEye, targetAim)) {
         return blocked('target_line_of_sight_blocked');
@@ -630,13 +800,13 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
           return blocked('unsafe_drop_target');
         }
       }
-      await driver.aimOnWire(targetAim, op);
+      await driver.aimOnWire?.(targetAim, op);
     } else {
-      const needCorridor = !throwAim || !auto && args.selfClearingThrow==null;
+      const needCorridor = !throwAim || (!auto && args.selfClearingThrow == null);
       const corridor = needCorridor
-        ? planDiscardCorridor(terrain, bot.entity.position, { avoidHeading })
+        ? (planDiscardCorridor(terrain, bot.entity.position, { avoidHeading }) as DiscardCorridorLike | null)
         : null;
-      if (corridor && args.selfClearingThrow==null) selfClearingThrow=Boolean(corridor.selfClearingThrow);
+      if (corridor && args.selfClearingThrow == null) selfClearingThrow = Boolean(corridor.selfClearingThrow);
       if (!auto && args.stepAway === true && !corridor?.stepAwayPos && !selfClearingThrow) {
         return blocked('no_step_away_exit');
       }
@@ -649,15 +819,16 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
       }
     }
 
-    const observedDrops = new Map<number, any>();
+    const observedDrops = new Map<number, ObservedDropLike>();
     const observedGainById = new Map<number, number>();
     const existing = new Set<number>();
     const existingDropCounts = new Map<number, number>();
-    for (const e of Object.values(bot.entities ?? {}) as any[]) {
+    for (const e of Object.values(bot.entities ?? {})) {
       if (e?.id == null) continue;
       existing.add(e.id);
-      const di = typeof e.getDroppedItem === 'function' ? e.getDroppedItem() : null;
-      const prevCnt = Number.isFinite(di?.count) ? di.count : (Number.isFinite(e.count) ? e.count : 0);
+      const getDropped = typeof e.getDroppedItem === 'function' ? (e.getDroppedItem as () => unknown) : null;
+      const di = asRecord(getDropped ? getDropped.call(e) : null);
+      const prevCnt = asFiniteNumber(di?.count) ?? asFiniteNumber(e.count) ?? 0;
       existingDropCounts.set(e.id, prevCnt);
     }
     const origin = { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z };
@@ -671,10 +842,11 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
     const observedCount = () =>
       [...observedGainById.values()].reduce((sum, n) => sum + (Number.isFinite(n) ? n : 0), 0);
 
-    const onDrop = (p: any) => {
-      if (!issued || p.epoch !== epoch || driver.session !== s || bot.game?.dimension !== dimension) return;
-      const d = p.drop;
-      if (!d || d.id == null) return;
+    const onDrop = (rawP: unknown) => {
+      const p = asRecord(rawP);
+      if (!issued || !p || p.epoch !== epoch || driver.session !== s || bot.game?.dimension !== dimension) return;
+      const d = asRecord(p.drop) as ObservedDropLike | null;
+      if (!d || typeof d.id !== 'number') return;
       if (
         (p.type === 'spawn' || p.type === 'update' || p.type === 'move') &&
         d.item === itemName &&
@@ -682,17 +854,18 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
         d.pos &&
         distance(d.pos, offset(origin, 0, 1, 0)) <= (selfClearingThrow ? 8.0 : 4.5)
       ) {
+        const dCount = typeof d.count === 'number' && Number.isFinite(d.count) ? d.count : null;
         if (!existing.has(d.id)) {
-          if (d.count >= 1 && d.count <= count) {
+          if (dCount !== null && dCount >= 1 && dCount <= resolvedCount) {
             observedDrops.set(d.id, d);
-            observedGainById.set(d.id, Number.isFinite(d.count) ? d.count : 0);
+            observedGainById.set(d.id, dCount);
             s.excludedDropIds.add(d.id);
           }
-        } else if (Number.isFinite(d.count)) {
+        } else if (dCount !== null) {
           const prevCnt = existingDropCounts.get(d.id) ?? 0;
-          if (d.count > prevCnt) {
-            const delta = d.count - prevCnt;
-            existingDropCounts.set(d.id, d.count);
+          if (dCount > prevCnt) {
+            const delta = dCount - prevCnt;
+            existingDropCounts.set(d.id, dCount);
             observedDrops.set(d.id, d);
             observedGainById.set(d.id, (observedGainById.get(d.id) ?? 0) + delta);
             s.excludedDropIds.add(d.id);
@@ -700,7 +873,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
         }
       }
     };
-    driver.on('drop', onDrop);
+    driver.on?.('drop', onDrop);
     const arm = () => {
       issued = true;
     };
@@ -712,14 +885,15 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
       for (const entry of dropPlan) {
         const entrySlot = entry.slot;
         const entryStack = entry.stack;
+        const entryStackCount = entryStack.count ?? 0;
         const entryCount = entry.count;
-        const entrySingleClick = entryCount < entryStack.count && entryCount <= entryStack.count - entryCount;
-        if (useRawMinimal) {
+        const entrySingleClick = entryCount < entryStackCount && entryCount <= entryStackCount - entryCount;
+        if (useRawMinimal && driver._dispatchRawWindowClick && driver.inventoryEvidence) {
           const at = s.slotReceipt ?? 0;
-          let mutation;
-          const maxStack = resolveMaxStackSize(entryStack, driver.data);
-          const clicks = planMinimalDropClicks(entryStack.count, entryCount, maxStack);
-          const targetCount = entryStack.count - entryCount;
+          let mutation: unknown;
+          const maxStack = runResolveMaxStackSize(entryStack, driver.data);
+          const clicks = planMinimalDropClicks(entryStackCount, entryCount, maxStack);
+          const targetCount = entryStackCount - entryCount;
           for (const step of clicks) {
             const targetSlot = step.target === 'outside' ? -999 : entrySlot;
             arm();
@@ -743,7 +917,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
               item: itemName,
               count: confirmedDropped,
               confirmedCount: confirmedDropped,
-              remaining: count - confirmedDropped,
+              remaining: resolvedCount - confirmedDropped,
               failedSlot: entrySlot,
               entityId: dropHead?.id ?? null,
               entityIds: [...observedDrops.keys()],
@@ -754,31 +928,31 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
             confirmedDropped += entryCount;
             droppedSlots.push(entrySlot);
           }
-        } else if (entryCount === entryStack.count) {
-          await driver.inventoryClick(scope, entrySlot, 1, 4, null, null, arm);
+        } else if (entryCount === entryStackCount) {
+          await driver.inventoryClick?.(scope, entrySlot, 1, 4, null, null, arm);
           confirmedDropped += entryCount;
           droppedSlots.push(entrySlot);
         } else if (entrySingleClick) {
           for (let i = 1; i <= entryCount; i++) {
-            const remaining = entryStack.count - i;
+            const remaining = entryStackCount - i;
             const remainingAfter = remaining === 0 ? null : { ...entryStack, count: remaining };
-            await driver.inventoryClick(scope, entrySlot, 0, 4, remainingAfter, null, arm);
+            await driver.inventoryClick?.(scope, entrySlot, 0, 4, remainingAfter, null, arm);
           }
           confirmedDropped += entryCount;
           droppedSlots.push(entrySlot);
         } else {
-          await driver.inventoryClick(scope, entrySlot, 0, 0, null, entryStack);
-          for (let n = 1; n <= entryStack.count - entryCount; n++) {
-            await driver.inventoryClick(scope, entrySlot, 1, 0, { ...entryStack, count: n }, { ...entryStack, count: entryStack.count - n });
+          await driver.inventoryClick?.(scope, entrySlot, 0, 0, null, entryStack);
+          for (let n = 1; n <= entryStackCount - entryCount; n++) {
+            await driver.inventoryClick?.(scope, entrySlot, 1, 0, { ...entryStack, count: n }, { ...entryStack, count: entryStackCount - n });
           }
-          await driver.inventoryClick(scope, -999, 0, 0, null, null, arm);
+          await driver.inventoryClick?.(scope, -999, 0, 0, null, null, arm);
           confirmedDropped += entryCount;
           droppedSlots.push(entrySlot);
         }
       }
       slotReceiptConfirmed = Boolean(
         allSynced &&
-        confirmedDropped === count &&
+        confirmedDropped === resolvedCount &&
         (useRawMinimal ? (s.slotReceipt ?? 0) > startSlotReceipt : true)
       );
 
@@ -786,16 +960,16 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
       const shouldStepAway = wantStepAway && Boolean(stepAwayPos) && args.selfClearingThrow !== true;
       const isSelfClearing = !shouldStepAway && !args.toPlayer && selfClearingThrow &&
         (wantStepAway || args.selfClearingThrow === true);
-      const runStepNav = async (targetPos: any, radius = 0.35, maxBudgetMs = 4000) => {
+      const runStepNav = async (targetPos: Vec3Like, radius = 0.35, maxBudgetMs = 4000): Promise<{ reached?: boolean; pos?: Vec3Like }> => {
         if (typeof driver.runNavigation !== 'function') return { reached: false };
         const navTimeoutMs = driver.inventoryWaitMs(op, maxBudgetMs);
         if (navTimeoutMs <= 0) return { reached: false };
         try {
-          return await driver.runNavigation(
+          return (await driver.runNavigation(
             Goals.within(targetPos, radius),
             { mode: 'safe', maxBreak: 0, maxPlace: 0 },
             deriveOperationContext(op, { timeoutMs: navTimeoutMs })
-          );
+          )) as { reached?: boolean; pos?: Vec3Like };
         } catch (navErr) {
           if (navErr instanceof ContractError && (navErr.code === E.NO_PATH || navErr.code === E.TIMEOUT)) {
             return { reached: false };
@@ -804,7 +978,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
         }
       };
 
-      const isConfirmed = () => observedCount() >= count && driver.authoritativeCount(itemName) === beforeTotal - count;
+      const isConfirmed = () => observedCount() >= resolvedCount && driver.authoritativeCount(itemName) === beforeTotal - resolvedCount;
       const clearsSelfZone = () => observedDrops.size > 0 && [...observedDrops.values()].every((d) =>
         d.pos && (
           Math.max(Math.abs(d.pos.x - origin.x), Math.abs(d.pos.z - origin.z)) > 1.425 ||
@@ -814,7 +988,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
       );
       const dropWaitBudgetMs = slotReceiptConfirmed ? 350 : 1200;
       let steppedAway = false;
-      if (shouldStepAway) {
+      if (shouldStepAway && stepAwayPos) {
         // Initiate step-away navigation concurrently while drop spawn + debit settle so pickupDelay isn't wasted stationary.
         const confirmPromise = driver.waitForCondition(
           op,
@@ -833,15 +1007,15 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
 
         const navRes = navSettled.value;
         let navReached = Boolean(navRes?.reached);
-        const resolveFinalPos = (res: any, fallback: any) =>
+        const resolveFinalPos = (res: { pos?: Vec3Like } | null | undefined, fallback: Vec3Like): Vec3Like =>
           res?.pos ?? (distance(origin, bot.entity.position) > 0.1 ? bot.entity.position : fallback);
         let finalPos = navReached ? resolveFinalPos(navRes, stepAwayPos) : bot.entity.position;
-        const clearsObserved = (pose: any) =>
+        const clearsObserved = (pose: Vec3Like) =>
           [...observedDrops.values()].every((d) => !d.pos || isOutsidePickupZone(pose, d.pos));
 
         if (!strictRetreat && navReached && !clearsObserved(finalPos)) {
           // Observed drop bounced/landed closer than expected; seek one farther clear cell if reachable.
-          const altCorridor = planDiscardCorridor(terrain, finalPos, { avoidHeading });
+          const altCorridor = planDiscardCorridor(terrain, finalPos, { avoidHeading }) as DiscardCorridorLike | null;
           const altPos = altCorridor?.stepAwayPos ?? null;
           if (altPos && clearsObserved(altPos)) {
             const altNav = await runStepNav(altPos, 0.3, 1500);
@@ -875,10 +1049,10 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
         }
       }
 
-      const debited = driver.authoritativeCount(itemName) === beforeTotal - count;
+      const debited = driver.authoritativeCount(itemName) === beforeTotal - resolvedCount;
       const drop = observedDrops.values().next().value;
       const hasSlotPrimaryProof = Boolean(debited && slotReceiptConfirmed);
-      if (!debited || (observedCount() < count && !hasSlotPrimaryProof)) {
+      if (!debited || (observedCount() < resolvedCount && !hasSlotPrimaryProof)) {
         if (debited && shouldStepAway && !steppedAway) {
           return {
             status: 'partial',
@@ -888,7 +1062,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
             slot,
             ...(droppedSlots.length > 1 && { slots: droppedSlots }),
             item: itemName,
-            count,
+            count: resolvedCount,
             entityId: drop?.id ?? null,
             entityIds: [...observedDrops.keys()],
             ...(drop && { drop }),
@@ -919,7 +1093,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
               slot,
               ...(droppedSlots.length > 1 && { slots: droppedSlots }),
               item: itemName,
-              count,
+              count: resolvedCount,
               entityId: drop?.id ?? null,
               entityIds: [...observedDrops.keys()],
               ...(drop && { drop }),
@@ -936,7 +1110,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
           slot,
           ...(droppedSlots.length > 1 && { slots: droppedSlots }),
           item: itemName,
-          count,
+          count: resolvedCount,
           entityId: drop?.id ?? null,
           entityIds: [...observedDrops.keys()],
           ...(drop && { drop }),
@@ -954,7 +1128,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
           slot,
           ...(droppedSlots.length > 1 && { slots: droppedSlots }),
           item: itemName,
-          count,
+          count: resolvedCount,
           entityId: drop?.id ?? null,
           entityIds: [...observedDrops.keys()],
           ...(drop && { drop }),
@@ -968,7 +1142,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
         slot,
         ...(droppedSlots.length > 1 && { slots: droppedSlots }),
         item: itemName,
-        count,
+        count: resolvedCount,
         entityId: drop?.id ?? null,
         entityIds: [...observedDrops.keys()],
         ...(drop && { drop }),
@@ -987,7 +1161,7 @@ export async function executeDrop(driver: any, args: Record<string, any> = {}, c
         ? { status: 'unconfirmed', effects: FX.UNKNOWN, reason: 'discard_unconfirmed' }
         : blocked('discard_not_sent');
     } finally {
-      driver.off('drop', onDrop);
+      driver.off?.('drop', onDrop);
     }
-  },'mc.drop');
+  }, 'mc.drop');
 }

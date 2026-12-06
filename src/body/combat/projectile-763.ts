@@ -1,6 +1,17 @@
 import { isPlayerEntity, isProtectedFriendlyEntity } from '../../policy/entity-policy.js';
 import { extractItemEnchants } from '../inventory/player-slots.js';
 import { intersectRayBox, raycastFirstHit } from '../navigation/work-geometry.js';
+import type {
+  AabbBoxTuple,
+  CombatBotLike,
+  CombatEntityLike,
+  CombatItemLike,
+  CombatLedgerLike,
+  CombatTerrainLike,
+  EntityCollectionLike,
+  RecordedProjectileShot,
+  Vec3Like,
+} from './types.js';
 
 export const ARROW_ITEM_NAMES = Object.freeze(new Set(['arrow', 'spectral_arrow', 'tipped_arrow']));
 export const RANGED_DAMAGE_TYPES = Object.freeze(new Set(['arrow', 'trident', 'fireworks', 'thrown']));
@@ -13,26 +24,185 @@ export const PROJECTILE_DRAG = 0.99;
 export const MULTISHOT_SPREAD_RAD = (10 * Math.PI) / 180;
 export const DEFAULT_CROSSBOW_LOAD_TICKS = 25;
 
-function cleanItemName(raw: any) {
+export type InventoryItemsSource =
+  | readonly (CombatItemLike | null | undefined)[]
+  | CombatLedgerLike
+  | ReadonlyMap<unknown, CombatItemLike | null | undefined>
+  | Readonly<Record<string, CombatItemLike | null | undefined>>
+  | null
+  | undefined;
+
+export interface CollectOtherPlayersOptions {
+  includeFriendly?: boolean;
+  target?: CombatEntityLike | null;
+}
+
+export interface SimulateBallisticTrajectoryOptions {
+  origin?: Vec3Like | null;
+  yaw?: number;
+  pitch?: number;
+  speed?: number;
+  gravity?: number;
+  drag?: number;
+  terrain?: CombatTerrainLike | null;
+  targetBox?: AabbBoxTuple | null;
+  players?: readonly CombatEntityLike[] | null;
+  maxTicks?: number;
+}
+
+export interface BallisticTrajectoryResult {
+  hitTarget: boolean;
+  obstructed: boolean;
+  obstructedAt: Vec3Like | null;
+  blockedByPlayer: boolean;
+  blockedPlayerIds: Array<number | string>;
+  flightTicks: number;
+  impactPoint: Vec3Like | null;
+}
+
+export interface SolveBallisticAimOptions {
+  eyePos?: Vec3Like | null;
+  targetPos?: Vec3Like | null;
+  targetVelocity?: Vec3Like | null;
+  targetWidth?: number;
+  targetHeight?: number;
+  targetOnGround?: boolean;
+  weaponName?: string | null;
+  speed?: number | null;
+  gravity?: number;
+  drag?: number;
+  chargeTicks?: number;
+  terrain?: CombatTerrainLike | null;
+  players?: readonly CombatEntityLike[] | null;
+  multishot?: boolean;
+  maxTicks?: number;
+}
+
+export interface BallisticAimSolution {
+  yaw: number;
+  pitch: number;
+  speed: number;
+  flightTicks: number;
+  impactPoint: Vec3Like | null;
+  leadAimPoint?: Vec3Like;
+  obstructed: boolean;
+  obstructedAt: Vec3Like | null;
+  blockedByPlayer: boolean;
+  blockedPlayerIds: Array<number | string>;
+  canHitTarget: boolean;
+  trajectories: Array<BallisticTrajectoryResult & { yawOffset: number }>;
+}
+
+export interface FindPlayerInProjectileArcOptions {
+  bot?: CombatBotLike | null;
+  terrain?: CombatTerrainLike | null;
+  yaw?: number | null;
+  pitch?: number | null;
+  speed?: number;
+  gravity?: number;
+  drag?: number;
+  multishot?: boolean;
+  maxTicks?: number;
+}
+
+export interface ProjectileShotTrackerOptions {
+  epoch?: number | null;
+  shooterEntityId?: number | string | null;
+  defaultWindowMs?: number;
+  maxShots?: number;
+  clock?: () => number;
+}
+
+export interface RecordShotOptions {
+  epoch?: number | null;
+  shooterEntityId?: number | string | null;
+  targetId?: number | string | null;
+  targetUuid?: string | null;
+  projectileId?: number | string | null;
+  projectileName?: string | null;
+  weaponName?: string | null;
+  multishot?: boolean;
+  firedAt?: number;
+  windowMs?: number;
+}
+
+export interface MarkForeignProjectileOptions {
+  epoch?: number | null;
+  projectileId?: number | string | null;
+  shooterId?: number | string | null;
+  at?: number;
+}
+
+export interface OnProjectileSpawnedOptions {
+  epoch?: number | null;
+  projectileId?: number | string | null;
+  projectileName?: string | null;
+  shooterId?: number | string | null;
+  at?: number;
+}
+
+export interface MatchShotDamageOptions {
+  epoch?: number | null;
+  targetId?: number | string | null;
+  targetUuid?: string | null;
+  causeId?: number | string | null;
+  directId?: number | string | null;
+  damageType?: string | null;
+  shooterEntityId?: number | string | null;
+  at?: number;
+}
+
+interface ForeignProjectileRecord {
+  epoch: number;
+  projectileId: number | string;
+  shooterId: number | string | null;
+  at: number;
+}
+
+interface BoxEntityInput {
+  position?: Vec3Like | null;
+  pos?: Vec3Like | null;
+  width?: number | null;
+  height?: number | null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : null;
+}
+
+function cleanItemName(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   return raw.replace(/^minecraft:/, '').toLowerCase();
 }
 
-function readNbtTag(node: any) {
+function readNbtTag(node: unknown): unknown {
   if (node == null) return undefined;
-  if (typeof node === 'object' && 'value' in node) return node.value;
+  const rec = asRecord(node);
+  if (rec && 'value' in rec) return rec.value;
   return node;
 }
 
-function readItemEnchantsList(item: any) {
+function readItemEnchantsList(item: CombatItemLike | null | undefined): Array<{ name: string; lvl: number }> {
   if (!item || typeof item !== 'object') return [];
-  return extractItemEnchants(item.nbt ?? null, item.enchants ?? null);
+  const fromNbt = extractItemEnchants(item.nbt ?? null);
+  if (fromNbt.length > 0) return fromNbt;
+  if (!Array.isArray(item.enchants) || item.enchants.length === 0) return [];
+  const out: Array<{ name: string; lvl: number }> = [];
+  for (const entry of item.enchants) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rawName = entry.id ?? entry.name ?? null;
+    if (typeof rawName !== 'string' || !rawName) continue;
+    const rawLvl = entry.lvl ?? entry.level ?? 1;
+    const lvl = typeof rawLvl === 'number' && Number.isInteger(rawLvl) ? rawLvl : 1;
+    out.push({ name: rawName.replace(/^minecraft:/, ''), lvl });
+  }
+  return out;
 }
 
 /**
  * Returns the enchantment level (0 if absent) on an item for a given enchantment name.
  */
-export function getItemEnchantLevel(item: any, enchantName: any) {
+export function getItemEnchantLevel(item: CombatItemLike | null | undefined, enchantName: string | null | undefined): number {
   const clean = cleanItemName(enchantName);
   let maxLvl = 0;
   for (const e of readItemEnchantsList(item)) {
@@ -43,22 +213,22 @@ export function getItemEnchantLevel(item: any, enchantName: any) {
   return maxLvl;
 }
 
-export function hasMultishotEnchant(item: any) {
+export function hasMultishotEnchant(item: CombatItemLike | null | undefined): boolean {
   return getItemEnchantLevel(item, 'multishot') > 0;
 }
 
-export function hasPiercingEnchant(item: any) {
+export function hasPiercingEnchant(item: CombatItemLike | null | undefined): boolean {
   return getItemEnchantLevel(item, 'piercing') > 0;
 }
 
-export function getQuickChargeLevel(item: any) {
+export function getQuickChargeLevel(item: CombatItemLike | null | undefined): number {
   return getItemEnchantLevel(item, 'quick_charge');
 }
 
 /**
  * Computes vanilla MC 1.20.1 crossbow load duration in ms (25 ticks - 5 ticks/level of Quick Charge).
  */
-export function crossbowLoadTimeMs(item: any) {
+export function crossbowLoadTimeMs(item: CombatItemLike | null | undefined): number {
   const lvl = getQuickChargeLevel(item);
   const ticks = Math.max(5, DEFAULT_CROSSBOW_LOAD_TICKS - 5 * lvl);
   return ticks * 50;
@@ -67,7 +237,7 @@ export function crossbowLoadTimeMs(item: any) {
 /**
  * Computes vanilla MC 1.20.1 bow arrow release speed (up to 3.0 b/tick at 20+ ticks / 1000ms).
  */
-export function bowSpeedForChargeMs(chargeMs = 1000) {
+export function bowSpeedForChargeMs(chargeMs = 1000): number {
   const ticks = Math.max(0, Number.isFinite(chargeMs) ? chargeMs : 0) / 50;
   const f = ticks / 20;
   const power = Math.min(1, (f * f + f * 2) / 3);
@@ -77,26 +247,28 @@ export function bowSpeedForChargeMs(chargeMs = 1000) {
 /**
  * Extracts ChargedProjectiles list from prismarine-nbt or plain-object NBT.
  */
-function readChargedProjectilesRaw(nbt: any) {
-  if (!nbt || typeof nbt !== 'object') return [];
-  const root = readNbtTag(nbt);
-  const rawList = root?.ChargedProjectiles ?? nbt.ChargedProjectiles ?? null;
+function readChargedProjectilesRaw(nbt: unknown): unknown[] {
+  const nbtRec = asRecord(nbt);
+  if (!nbtRec) return [];
+  const root = asRecord(readNbtTag(nbtRec));
+  const rawList = root?.ChargedProjectiles ?? nbtRec.ChargedProjectiles ?? null;
   const inner = readNbtTag(rawList);
   if (Array.isArray(inner)) return inner;
-  if (inner && typeof inner === 'object' && Array.isArray(inner.value)) return inner.value;
+  const innerRec = asRecord(inner);
+  if (innerRec && Array.isArray(innerRec.value)) return innerRec.value;
   return [];
 }
 
 /**
  * Returns true if the held/inspected crossbow is already charged (`Charged: 1` or non-empty `ChargedProjectiles`).
  */
-export function isCrossbowLoaded(item: any) {
+export function isCrossbowLoaded(item: CombatItemLike | null | undefined): boolean {
   if (!item || typeof item !== 'object') return false;
   if (cleanItemName(item.name) !== 'crossbow') return false;
   if (item.charged === true) return true;
-  const nbt = item.nbt ?? null;
-  if (!nbt || typeof nbt !== 'object') return false;
-  const root = readNbtTag(nbt);
+  const nbt = asRecord(item.nbt ?? null);
+  if (!nbt) return false;
+  const root = asRecord(readNbtTag(nbt));
   const chargedTag = readNbtTag(root?.Charged ?? nbt.Charged);
   if (Number(chargedTag) === 1 || chargedTag === true) return true;
   const projectiles = readChargedProjectilesRaw(nbt);
@@ -106,31 +278,48 @@ export function isCrossbowLoaded(item: any) {
 /**
  * Reads the primary loaded projectile registry name on a charged crossbow, or null if unloaded.
  */
-export function readCrossbowProjectileName(item: any) {
-  if (!isCrossbowLoaded(item)) return null;
+export function readCrossbowProjectileName(item: CombatItemLike | null | undefined): string | null {
+  if (!isCrossbowLoaded(item) || !item) return null;
   const projectiles = readChargedProjectilesRaw(item.nbt);
-  const first = projectiles[0];
-  if (!first || typeof first !== 'object') return 'arrow';
-  const id = readNbtTag(first.id ?? readNbtTag(first)?.id);
+  const first = asRecord(projectiles[0]);
+  if (!first) return 'arrow';
+  const nested = asRecord(readNbtTag(first));
+  const id = readNbtTag(first.id ?? nested?.id);
   const clean = cleanItemName(id);
   return clean || 'arrow';
 }
 
-function collectInventoryItems(itemsOrLedger: any) {
+function isLedgerWithSnapshot(value: unknown): value is CombatLedgerLike & {
+  snapshotSlots: NonNullable<CombatLedgerLike['snapshotSlots']>;
+} {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    'snapshotSlots' in value &&
+    typeof (value as { snapshotSlots?: unknown }).snapshotSlots === 'function'
+  );
+}
+
+function collectInventoryItems(itemsOrLedger: InventoryItemsSource): Array<CombatItemLike | null | undefined> {
   if (!itemsOrLedger) return [];
-  if (Array.isArray(itemsOrLedger)) return itemsOrLedger;
-  if (typeof itemsOrLedger.snapshotSlots === 'function') {
+  if (Array.isArray(itemsOrLedger)) return [...itemsOrLedger];
+  if (isLedgerWithSnapshot(itemsOrLedger)) {
     return [...itemsOrLedger.snapshotSlots({ includeCrafting: false, includeArmor: false }).values()];
   }
   if (itemsOrLedger instanceof Map) return [...itemsOrLedger.values()];
-  if (typeof itemsOrLedger === 'object') return Object.values(itemsOrLedger);
+  if (typeof itemsOrLedger === 'object') {
+    return Object.values(itemsOrLedger as Readonly<Record<string, CombatItemLike | null | undefined>>);
+  }
   return [];
 }
 
 /**
  * Counts available arrow items (`arrow`, `spectral_arrow`, `tipped_arrow`) in inventory/ledger.
  */
-export function countAvailableArrows(itemsOrLedger: any, { includeFireworks = false }: Record<string, any> = {}) {
+export function countAvailableArrows(
+  itemsOrLedger: InventoryItemsSource,
+  { includeFireworks = false }: { includeFireworks?: boolean } = {},
+): number {
   let total = 0;
   for (const item of collectInventoryItems(itemsOrLedger)) {
     if (!item || typeof item !== 'object') continue;
@@ -150,7 +339,11 @@ export function countAvailableArrows(itemsOrLedger: any, { includeFireworks = fa
  * - Already-loaded crossbows (`Charged: 1` / `ChargedProjectiles`) fire with 0 loose arrows
  * - Drawing a bow or loading an empty crossbow requires at least 1 arrow in inventory/ledger.
  */
-export function hasAvailableAmmo(bot: any, ledger: any = null, { weaponName = null, item = null }: Record<string, any> = {}) {
+export function hasAvailableAmmo(
+  bot: CombatBotLike | null | undefined,
+  ledger: CombatLedgerLike | null | undefined = null,
+  { weaponName = null, item = null }: { weaponName?: string | null; item?: CombatItemLike | null } = {},
+): boolean {
   if (bot?.game?.gameMode === 'creative') return true;
   const cleanWeapon = cleanItemName(weaponName ?? item?.name);
   if (cleanWeapon === 'crossbow' && isCrossbowLoaded(item)) {
@@ -161,20 +354,22 @@ export function hasAvailableAmmo(bot: any, ledger: any = null, { weaponName = nu
     typeof ledger.snapshotSlots === 'function' &&
     (ledger.hydrated || (ledger.seq ?? 0) > 0 || (ledger.slotRevisions?.size ?? 0) > 0)
   );
-  const source = ledgerActive ? ledger : (bot?.inventory?.slots ?? []);
+  const source: InventoryItemsSource = ledgerActive ? ledger : (bot?.inventory?.slots ?? []);
   if (cleanWeapon === 'crossbow') {
     if (countAvailableArrows(source, { includeFireworks: false }) > 0) return true;
-    const offhand = ledgerActive ? ledger.item?.(45) : bot?.inventory?.slots?.[45];
+    const offhand = ledgerActive ? ledger?.item?.(45) : bot?.inventory?.slots?.[45];
     return cleanItemName(offhand?.name) === 'firework_rocket' && (offhand?.count ?? 1) > 0;
   }
   return countAvailableArrows(source, { includeFireworks: false }) > 0;
 }
 
-function buildEntityBox(entity: any, pad = 0.3) {
+function buildEntityBox(entity: BoxEntityInput | null | undefined, pad = 0.3): AabbBoxTuple | null {
   const p = entity?.position ?? entity?.pos;
   if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) return null;
-  const half = (Number.isFinite(entity.width) && entity.width > 0 ? entity.width : 0.6) / 2 + pad;
-  const height = Number.isFinite(entity.height) && entity.height > 0 ? entity.height : 1.8;
+  const rawW = entity?.width;
+  const rawH = entity?.height;
+  const half = (typeof rawW === 'number' && Number.isFinite(rawW) && rawW > 0 ? rawW : 0.6) / 2 + pad;
+  const height = typeof rawH === 'number' && Number.isFinite(rawH) && rawH > 0 ? rawH : 1.8;
   return [
     p.x - half,
     p.y - pad,
@@ -188,16 +383,20 @@ function buildEntityBox(entity: any, pad = 0.3) {
 /**
  * Collects non-self valid player entities from `entities`.
  */
-export function collectOtherPlayers(entities: any, botEntity: any = null, opts: Record<string, any> = {}) {
+export function collectOtherPlayers(
+  entities: EntityCollectionLike,
+  botEntity: CombatEntityLike | null | undefined = null,
+  opts: CollectOtherPlayersOptions = {},
+): CombatEntityLike[] {
   if (!entities) return [];
   const includeFriendly = opts?.includeFriendly === true;
   const target = opts?.target ?? null;
-  const list = entities instanceof Map
+  const list: Array<CombatEntityLike | null | undefined> = entities instanceof Map
     ? [...entities.values()]
     : Array.isArray(entities)
-      ? entities
-      : Object.values(entities);
-  const out = [];
+      ? [...entities]
+      : Object.values(entities as Readonly<Record<string, CombatEntityLike | null | undefined>>);
+  const out: CombatEntityLike[] = [];
   for (const e of list) {
     if (
       !e ||
@@ -219,7 +418,7 @@ export function collectOtherPlayers(entities: any, botEntity: any = null, opts: 
   return out;
 }
 
-function lookDir(yaw: any, pitch: any) {
+function lookDir(yaw: number, pitch: number): Vec3Like {
   const cosP = Math.cos(pitch);
   return {
     x: -Math.sin(yaw) * cosP,
@@ -234,8 +433,8 @@ function lookDir(yaw: any, pitch: any) {
  */
 export function simulateBallisticTrajectory({
   origin,
-  yaw,
-  pitch,
+  yaw = 0,
+  pitch = 0,
   speed = BOW_FULL_SPEED,
   gravity = PROJECTILE_GRAVITY,
   drag = PROJECTILE_DRAG,
@@ -243,7 +442,7 @@ export function simulateBallisticTrajectory({
   targetBox = null,
   players = [],
   maxTicks = 60,
-}: Record<string, any> = {}) {
+}: SimulateBallisticTrajectoryOptions = {}): BallisticTrajectoryResult {
   if (!origin || !Number.isFinite(origin.x) || !Number.isFinite(origin.y) || !Number.isFinite(origin.z)) {
     return {
       hitTarget: false,
@@ -258,19 +457,23 @@ export function simulateBallisticTrajectory({
   const dir0 = lookDir(yaw, pitch);
   const pos = { x: origin.x, y: origin.y, z: origin.z };
   const vel = { x: dir0.x * speed, y: dir0.y * speed, z: dir0.z * speed };
-  const playerBoxes = (players ?? [])
-    .map((p: any) => ({
-      id: p.id ?? p.uuid ?? p.username ?? p.name ?? 'player',
-      box: buildEntityBox(p, 0.3),
-    }))
-    .filter((entry: any) => entry.box !== null);
+  const playerBoxes: Array<{ id: number | string; box: AabbBoxTuple }> = [];
+  for (const p of players ?? []) {
+    const box = buildEntityBox(p, 0.3);
+    if (box !== null) {
+      playerBoxes.push({
+        id: p.id ?? p.uuid ?? p.username ?? p.name ?? 'player',
+        box,
+      });
+    }
+  }
 
-  let targetHit = null;
+  let targetHit: { tick: number; point: Vec3Like } | null = null;
   let obstructed = false;
-  let obstructedAt = null;
-  let impactPoint = null;
+  let obstructedAt: Vec3Like | null = null;
+  let impactPoint: Vec3Like | null = null;
   let flightTicks = 0;
-  const blockedPlayerSet = new Set();
+  const blockedPlayerSet = new Set<number | string>();
 
   for (let tick = 0; tick < maxTicks; tick++) {
     const next = { x: pos.x + vel.x, y: pos.y + vel.y, z: pos.z + vel.z };
@@ -278,7 +481,7 @@ export function simulateBallisticTrajectory({
     if (segLen > 1e-9) {
       const segDir = { x: vel.x / segLen, y: vel.y / segLen, z: vel.z / segLen };
       const blockHit = terrain
-        ? raycastFirstHit(terrain, pos, next, { stopAtFluid: false, maxDist: segLen as any, extendToMaxDist: false })
+        ? raycastFirstHit(terrain, pos, next, { stopAtFluid: false, maxDist: segLen, extendToMaxDist: false })
         : null;
       const blockT = blockHit ? blockHit.t : Infinity;
 
@@ -336,7 +539,23 @@ export function simulateBallisticTrajectory({
   };
 }
 
-function evalDiscreteVerticalAtHoriz({ origin, pitch, speed, gravity, drag, targetHoriz, maxTicks = 80 }: Record<string, any>) {
+function evalDiscreteVerticalAtHoriz({
+  origin,
+  pitch,
+  speed,
+  gravity,
+  drag,
+  targetHoriz,
+  maxTicks = 80,
+}: {
+  origin: Vec3Like;
+  pitch: number;
+  speed: number;
+  gravity: number;
+  drag: number;
+  targetHoriz: number;
+  maxTicks?: number;
+}) {
   const cosP = Math.cos(pitch);
   const sinP = Math.sin(pitch);
   let h = 0;
@@ -382,7 +601,7 @@ export function solveBallisticAim({
   players = [],
   multishot = false,
   maxTicks = 60,
-}: Record<string, any> = {}) {
+}: SolveBallisticAimOptions = {}): BallisticAimSolution {
   if (!eyePos || !targetPos) {
     return {
       yaw: 0,
@@ -399,7 +618,7 @@ export function solveBallisticAim({
     };
   }
   const cleanWeapon = cleanItemName(weaponName);
-  const resolvedSpeed = Number.isFinite(speed) && speed > 0
+  const resolvedSpeed = typeof speed === 'number' && Number.isFinite(speed) && speed > 0
     ? speed
     : cleanWeapon === 'crossbow'
       ? CROSSBOW_SPEED
@@ -407,11 +626,11 @@ export function solveBallisticAim({
 
   const origin = { x: eyePos.x, y: eyePos.y - 0.1, z: eyePos.z };
   const aimHeight = targetHeight * 0.55;
-  const vx = Number.isFinite(targetVelocity?.x) ? targetVelocity.x : 0;
-  const vy = Number.isFinite(targetVelocity?.y)
+  const vx = targetVelocity && Number.isFinite(targetVelocity.x) ? targetVelocity.x : 0;
+  const vy = targetVelocity && Number.isFinite(targetVelocity.y)
     ? (targetOnGround && Math.abs(targetVelocity.y) < 0.12 ? 0 : targetVelocity.y)
     : 0;
-  const vz = Number.isFinite(targetVelocity?.z) ? targetVelocity.z : 0;
+  const vz = targetVelocity && Number.isFinite(targetVelocity.z) ? targetVelocity.z : 0;
 
   let tEst = Math.hypot(targetPos.x - origin.x, targetPos.y + aimHeight - origin.y, targetPos.z - origin.z) /
     Math.max(0.5, resolvedSpeed);
@@ -527,18 +746,25 @@ export function findPlayerInProjectileArc({
   drag = PROJECTILE_DRAG,
   multishot = false,
   maxTicks = 45,
-}: Record<string, any> = {}) {
+}: FindPlayerInProjectileArcOptions = {}): CombatEntityLike | null {
   if (!bot?.entity?.position) return null;
   const players = collectOtherPlayers(bot.entities, bot.entity);
   if (players.length === 0) return null;
-  const eyeHeight = Number.isFinite(bot.entity.eyeHeight) ? bot.entity.eyeHeight : 1.62;
+  const rawEyeHeight = bot.entity.eyeHeight;
+  const eyeHeight = typeof rawEyeHeight === 'number' && Number.isFinite(rawEyeHeight) ? rawEyeHeight : 1.62;
   const origin = {
     x: bot.entity.position.x,
     y: bot.entity.position.y + eyeHeight - 0.1,
     z: bot.entity.position.z,
   };
-  const useYaw = Number.isFinite(yaw) ? yaw : (Number.isFinite(bot.entity.yaw) ? bot.entity.yaw : 0);
-  const usePitch = Number.isFinite(pitch) ? pitch : (Number.isFinite(bot.entity.pitch) ? bot.entity.pitch : 0);
+  const entityYaw = bot.entity.yaw;
+  const entityPitch = bot.entity.pitch;
+  const useYaw = typeof yaw === 'number' && Number.isFinite(yaw)
+    ? yaw
+    : (typeof entityYaw === 'number' && Number.isFinite(entityYaw) ? entityYaw : 0);
+  const usePitch = typeof pitch === 'number' && Number.isFinite(pitch)
+    ? pitch
+    : (typeof entityPitch === 'number' && Number.isFinite(entityPitch) ? entityPitch : 0);
   const yawOffsets = multishot ? [-MULTISHOT_SPREAD_RAD, 0, MULTISHOT_SPREAD_RAD] : [0];
   for (const offset of yawOffsets) {
     const sim = simulateBallisticTrajectory({
@@ -566,16 +792,22 @@ export function findPlayerInProjectileArc({
  * isolating foreign players'/mobs' projectiles.
  */
 export class ProjectileShotTracker {
-  epoch: any;
-  shooterEntityId: any;
+  epoch: number | null;
+  shooterEntityId: number | string | null;
   defaultWindowMs: number;
   maxShots: number;
   clock: () => number;
   _seq: number;
-  _shots: any[];
-  _foreignProjectiles: Map<string, any>;
+  _shots: RecordedProjectileShot[];
+  _foreignProjectiles: Map<string, ForeignProjectileRecord>;
 
-  constructor({ epoch = null, shooterEntityId = null, defaultWindowMs = 6000, maxShots = 64, clock = Date.now }: Record<string, any> = {}) {
+  constructor({
+    epoch = null,
+    shooterEntityId = null,
+    defaultWindowMs = 6000,
+    maxShots = 64,
+    clock = Date.now,
+  }: ProjectileShotTrackerOptions = {}) {
     this.epoch = epoch;
     this.shooterEntityId = shooterEntityId;
     this.defaultWindowMs = defaultWindowMs;
@@ -586,7 +818,7 @@ export class ProjectileShotTracker {
     this._foreignProjectiles = new Map();
   }
 
-  setEpoch(epoch: any) {
+  setEpoch(epoch: number | null) {
     this.epoch = epoch;
     this._shots.length = 0;
     this._foreignProjectiles.clear();
@@ -612,12 +844,12 @@ export class ProjectileShotTracker {
     multishot = false,
     firedAt = this.clock(),
     windowMs = this.defaultWindowMs,
-  }: Record<string, any> = {}) {
+  }: RecordShotOptions = {}): RecordedProjectileShot | null {
     if (epoch == null) return null;
     if (this.epoch == null) this.epoch = epoch;
     if (this.shooterEntityId == null && shooterEntityId != null) this.shooterEntityId = shooterEntityId;
     this.prune(firedAt);
-    const shot = {
+    const shot: RecordedProjectileShot = {
       shotId: ++this._seq,
       epoch,
       shooterEntityId: shooterEntityId ?? this.shooterEntityId,
@@ -639,13 +871,24 @@ export class ProjectileShotTracker {
     return shot;
   }
 
-  markForeignProjectile({ epoch = this.epoch, projectileId, shooterId = null, at = this.clock() }: Record<string, any> = {}) {
+  markForeignProjectile({
+    epoch = this.epoch,
+    projectileId,
+    shooterId = null,
+    at = this.clock(),
+  }: MarkForeignProjectileOptions = {}): boolean {
     if (epoch == null || projectileId == null) return false;
     this._foreignProjectiles.set(`${epoch}:${projectileId}`, { epoch, projectileId, shooterId, at });
     return true;
   }
 
-  onProjectileSpawned({ epoch = this.epoch, projectileId, projectileName = null, shooterId = null, at = this.clock() }: Record<string, any> = {}) {
+  onProjectileSpawned({
+    epoch = this.epoch,
+    projectileId,
+    projectileName = null,
+    shooterId = null,
+    at = this.clock(),
+  }: OnProjectileSpawnedOptions = {}): { bound: boolean; reason?: string; foreign?: boolean; shotId?: number } {
     if (epoch == null || projectileId == null) return { bound: false };
     if (this.epoch != null && epoch !== this.epoch) return { bound: false, reason: 'epoch_stale' };
     this.prune(at);
@@ -678,7 +921,7 @@ export class ProjectileShotTracker {
     damageType = null,
     shooterEntityId = this.shooterEntityId,
     at = this.clock(),
-  }: Record<string, any> = {}) {
+  }: MatchShotDamageOptions = {}): { matched: true; shot: RecordedProjectileShot } | { matched: false; reason: string } {
     if (epoch == null || (this.epoch != null && epoch !== this.epoch)) {
       return { matched: false, reason: 'epoch_mismatch' };
     }
@@ -737,7 +980,7 @@ export class ProjectileShotTracker {
     return { matched: true, shot };
   }
 
-  activeShots() {
+  activeShots(): RecordedProjectileShot[] {
     return this._shots.map((s) => ({ ...s }));
   }
 }

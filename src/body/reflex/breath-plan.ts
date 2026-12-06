@@ -1,72 +1,140 @@
 import { cell, distance, key, offset } from '../navigation/terrain.js';
 import { IndexedMinHeap } from '../navigation/search.js';
-import { WorldGeometry } from '../navigation/work-geometry.js';
 import { isEyeSubmerged, quoteDig, resolveRemainingAirMs } from '../world/work-quote.js';
 import { classifyUnderwaterBreathBlock, isMagmaColumnHazard } from '../navigation/water-and-boat.js';
+import type { ItemLike } from '../world-query/types.js';
+import {
+  isBotPoseInput,
+  isBreathToolBot,
+  isRecord,
+  type BreathAscentFallback,
+  type BreathCandidate,
+  type BreathDigQuoteLike,
+  type BreathEscapePlan,
+  type BreathPlanOptions,
+  type BreathPoseInput,
+  type BreathRouteEdge,
+  type BreathToolContext,
+  type NormalizedBreathPose,
+  type PostBreakVerification,
+  type TerrainBlockLike,
+  type TerrainViewLike,
+  type Vec3Like,
+} from './types.js';
+
+export type {
+  BreathAscentFallback,
+  BreathCandidate,
+  BreathEscapePlan,
+  BreathPlanOptions,
+  BreathPoseInput,
+  BreathRouteEdge,
+  PostBreakVerification,
+};
 
 export const DEFAULT_BREATH_TIME_BUDGET_MS = 45;
 export const DEFAULT_BREATH_MAX_DISTANCE = 48;
 export const DEFAULT_BREATH_MAX_NODES = 8192;
 
-const SIDES = Object.freeze([[1, 0], [-1, 0], [0, 1], [0, -1]]);
-const SWIM_STEPS = Object.freeze([[0, 1, 0], ...SIDES.map(([x, z]) => [x, 0, z]), [0, -1, 0]]);
-const center = (p: any) => ({ x: p.x + 0.5, y: p.y, z: p.z + 0.5 });
+const SIDES: ReadonlyArray<readonly [number, number]> = Object.freeze([[1, 0], [-1, 0], [0, 1], [0, -1]]);
+const SWIM_STEPS: ReadonlyArray<readonly [number, number, number]> = Object.freeze([
+  [0, 1, 0],
+  ...SIDES.map(([x, z]): readonly [number, number, number] => [x, 0, z]),
+  [0, -1, 0],
+]);
+const center = (p: Vec3Like): Vec3Like => ({ x: p.x + 0.5, y: p.y, z: p.z + 0.5 });
+
+interface BreathSearchNode {
+  key: string;
+  pos: Vec3Like;
+  ms: number;
+  motion: string;
+  parent: BreathSearchNode | null;
+  edge: BreathRouteEdge | null;
+  firstBreathMs: number | null;
+}
+
+interface BreachIntentExtra {
+  dx?: number;
+  dz?: number;
+}
 
 export { isEyeSubmerged };
 
-const isBreathBreakable = (b: any) => Boolean(
+const isBreathBreakable = (b: TerrainBlockLike | null | undefined): boolean => Boolean(
   b && b.loaded && !b.fenced && b.diggable !== false && (b.hardness == null || b.hardness >= 0) &&
   !b.isAir && !b.isWater && !b.isLava && !b.isHazard,
 );
 
-const isOpenAir = (b: any) => Boolean(
+const isOpenAir = (b: TerrainBlockLike | null | undefined): boolean => Boolean(
   b && b.loaded && !b.fenced && (!b.shapes || b.shapes.length === 0) && !b.isWater && !b.isLava && !b.isHazard,
 );
 
-function nodePath(node: any) {
-  const out = [];
+function nodePath(node: BreathSearchNode | null): BreathRouteEdge[] {
+  const out: BreathRouteEdge[] = [];
   let cur = node;
   while (cur && cur.parent) {
-    out.push(cur.edge);
+    if (cur.edge) out.push(cur.edge);
     cur = cur.parent;
   }
   out.reverse();
   return out;
 }
 
-function normalizeBotPose(view: any, botPose: any, opts: Record<string, any> = {}) {
+function normalizeBotPose(
+  _view: TerrainViewLike | null | undefined,
+  botPose: BreathPoseInput | null | undefined,
+  opts: BreathPlanOptions = {},
+): NormalizedBreathPose | null {
   const entity = botPose?.entity ?? botPose;
-  const feet = opts.feet ?? entity?.position ?? botPose?.feet ?? (typeof botPose?.x === 'number' ? botPose : null);
-  if (!feet || !Number.isFinite(feet.x) || !Number.isFinite(feet.y) || !Number.isFinite(feet.z)) return null;
+  const rawFeet = opts.feet ?? entity?.position ?? botPose?.feet ??
+    (typeof botPose?.x === 'number' && typeof botPose?.y === 'number' && typeof botPose?.z === 'number'
+      ? { x: botPose.x, y: botPose.y, z: botPose.z }
+      : null);
+  if (!rawFeet || !Number.isFinite(rawFeet.x) || !Number.isFinite(rawFeet.y) || !Number.isFinite(rawFeet.z)) return null;
   const eyeHeight = opts.eyeHeight ?? entity?.eyeHeight ?? botPose?.eyeHeight ?? 1.62;
   const width = opts.width ?? entity?.width ?? botPose?.width ?? 0.6;
   const height = opts.height ?? entity?.height ?? botPose?.height ?? 1.8;
-  const eye = opts.eye ? { ...opts.eye } : offset(feet, 0, eyeHeight, 0);
+  const eye: Vec3Like = opts.eye ? { ...opts.eye } : offset(rawFeet, 0, eyeHeight, 0);
   const oxygenLevel = opts.oxygenLevel ?? botPose?.oxygenLevel ?? entity?.oxygenLevel ?? null;
   const airSupply = opts.airSupply ?? botPose?.airSupply ?? entity?.airSupply ?? null;
   return {
-    feet: { x: feet.x, y: feet.y, z: feet.z },
+    feet: { x: rawFeet.x, y: rawFeet.y, z: rawFeet.z },
     eye,
     eyeHeight,
     width,
     height,
     onGround: opts.onGround ?? entity?.onGround,
     isInLava: Boolean(entity?.isInLava ?? botPose?.isInLava),
-    oxygenLevel: Number.isFinite(oxygenLevel) ? oxygenLevel : null,
-    airSupply: Number.isFinite(airSupply) ? airSupply : null,
-    bot: botPose?.entity ? botPose : (opts.bot ?? null),
+    oxygenLevel: typeof oxygenLevel === 'number' && Number.isFinite(oxygenLevel) ? oxygenLevel : null,
+    airSupply: typeof airSupply === 'number' && Number.isFinite(airSupply) ? airSupply : null,
+    bot: isBotPoseInput(botPose) ? botPose : (opts.bot ?? null),
   };
 }
 
-function resolveWaterCell(t: any, feet: any) {
-  const c = cell(feet);
-  const below = offset(c, 0, -1, 0);
+function resolveToolContext(pose: NormalizedBreathPose, opts: BreathPlanOptions): BreathToolContext {
+  if (opts.toolContext) return opts.toolContext;
+  if (pose.bot && isBreathToolBot(pose.bot)) return { bot: pose.bot };
+  return {
+    items: opts.items ?? [],
+    held: opts.held ?? null,
+    effects: opts.effects ?? {},
+    helmetEffects: opts.helmetEffects ?? [],
+    helmet: opts.helmet ?? null,
+    airSupply: pose.airSupply,
+    oxygenLevel: pose.oxygenLevel,
+  };
+}
+
+function resolveWaterCell(t: TerrainViewLike, feet: Vec3Like): Vec3Like | null {
+  const c: Vec3Like = cell(feet);
+  const below: Vec3Like = offset(c, 0, -1, 0);
   if (t.at(c).isWaterVolume) return c;
   if (feet.y - c.y < 0.25 && t.at(below).isWaterVolume) return below;
   return null;
 }
 
-function buildPostBreakVerification(targetPos: any) {
+function buildPostBreakVerification(targetPos: Vec3Like): PostBreakVerification {
   return {
     stages: ['block_change_confirmed', 'eye_breathable_or_oxygen_rising'],
     targetPos: { x: targetPos.x, y: targetPos.y, z: targetPos.z },
@@ -76,14 +144,14 @@ function buildPostBreakVerification(targetPos: any) {
   };
 }
 
-function hasOverheadTreadClearance(t: any, waterCell: any, width = 0.6, height = 1.8) {
+function hasOverheadTreadClearance(t: TerrainViewLike, waterCell: Vec3Like, width = 0.6, height = 1.8): boolean {
   const surfY = t.waterSurface?.(waterCell) ?? (waterCell.y + 8 / 9);
-  const treadBox = t.bodyBoxAt(
+  const treadBox = t.bodyBoxAt?.(
     { x: waterCell.x + 0.5, y: Math.max(waterCell.y, surfY - 0.5), z: waterCell.z + 0.5 },
     width,
     height,
   );
-  if (t.obstacles(treadBox).length > 0) return false;
+  if (treadBox !== undefined && t.obstacles(treadBox).length > 0) return false;
   const up1 = t.at(offset(waterCell, 0, 1, 0));
   const up2 = t.at(offset(waterCell, 0, 2, 0));
   return Boolean(
@@ -92,7 +160,7 @@ function hasOverheadTreadClearance(t: any, waterCell: any, width = 0.6, height =
   );
 }
 
-function hasAdjacentHazard(t: any, pos: any) {
+function hasAdjacentHazard(t: TerrainViewLike, pos: Vec3Like): boolean {
   for (const [dx, dz] of SIDES) {
     const n = t.at(offset(pos, dx, 0, dz));
     if (!n.loaded || n.fenced || n.isLava || n.isPointedDripstone) return true;
@@ -104,7 +172,7 @@ function hasAdjacentHazard(t: any, pos: any) {
   return false;
 }
 
-function opensUpward(t: any, pos: any) {
+function opensUpward(t: TerrainViewLike, pos: Vec3Like): boolean {
   const above = t.at(offset(pos, 0, 1, 0));
   if (isOpenAir(above)) return true;
   if (!above.loaded || above.fenced || above.shapes?.length || above.isLava || above.isHazard) return false;
@@ -112,7 +180,7 @@ function opensUpward(t: any, pos: any) {
   return isOpenAir(up2);
 }
 
-function canFormCeilingPocket(t: any, targetPos: any) {
+function canFormCeilingPocket(t: TerrainViewLike, targetPos: Vec3Like): boolean {
   const b = t.at(targetPos);
   if (!isBreathBreakable(b) || !b.shapes?.length) return false;
   if (hasAdjacentHazard(t, targetPos)) return false;
@@ -129,16 +197,26 @@ function canFormCeilingPocket(t: any, targetPos: any) {
   }
 
   // Must have at least ~2 vertical blocks total (water/air cell below + breached block) so player eye fits inside
-  const below1 = offset(targetPos, 0, -1, 0);
+  const below1: Vec3Like = offset(targetPos, 0, -1, 0);
   const b1 = t.at(below1);
   if (!b1.loaded || b1.fenced || b1.shapes?.length) return false;
-  const below2 = offset(targetPos, 0, -2, 0);
+  const below2: Vec3Like = offset(targetPos, 0, -2, 0);
   const b2 = t.at(below2);
   if (!b2.loaded || b2.fenced) return false;
   return !b2.shapes?.length || t.surfaceAt?.(below1) === below1.y;
 }
 
-function evaluateBreach(t: any, stancePose: any, targetPos: any, kind: any, route: any, approachMs: any, toolContext: any, opts: any, breachIntentExtra: Record<string, any> = {}) {
+function evaluateBreach(
+  t: TerrainViewLike,
+  stancePose: NormalizedBreathPose,
+  targetPos: Vec3Like,
+  kind: 'ceiling' | 'side',
+  route: BreathRouteEdge[],
+  approachMs: number,
+  toolContext: BreathToolContext,
+  opts: BreathPlanOptions,
+  breachIntentExtra: BreachIntentExtra = {},
+): BreathCandidate | null {
   const b = t.at(targetPos);
   if (!isBreathBreakable(b) || !b.shapes?.length) return null;
   if (opts.canAuthorizeDigCell && !opts.canAuthorizeDigCell(targetPos)) return null;
@@ -153,7 +231,7 @@ function evaluateBreach(t: any, stancePose: any, targetPos: any, kind: any, rout
     if (!isOpenAir(beyond) && !opensUpward(t, targetPos)) return null;
   }
 
-  const quote = quoteDig(
+  const quote: BreathDigQuoteLike | null | undefined = quoteDig(
     t,
     stancePose,
     targetPos,
@@ -173,7 +251,7 @@ function evaluateBreach(t: any, stancePose: any, targetPos: any, kind: any, rout
       oxygenLevel: stancePose.oxygenLevel,
     },
   );
-  if (!quote?.ok || !Number.isFinite(quote.expectedMs) || quote.expectedMs > (opts.maxBreachDigMs ?? 45000)) {
+  if (!quote?.ok || typeof quote.expectedMs !== 'number' || !Number.isFinite(quote.expectedMs) || quote.expectedMs > (opts.maxBreachDigMs ?? 45000)) {
     return null;
   }
 
@@ -209,11 +287,17 @@ function evaluateBreach(t: any, stancePose: any, targetPos: any, kind: any, rout
  * Returns authorized/hazard-checked 1-block ceiling or side-wall air-pocket breach candidates.
  * Replaces the legacy `opensUpward` filter that wrongly rejected thick stone ceilings.
  */
-export function findDrowningBreachCandidates(view: any, botPose: any, eyePosOrOpts: any = null, maybeOpts: Record<string, any> = {}) {
+export function findDrowningBreachCandidates(
+  view: TerrainViewLike | null | undefined,
+  botPose: BreathPoseInput | null | undefined,
+  eyePosOrOpts: Vec3Like | BreathPlanOptions | null = null,
+  maybeOpts: BreathPlanOptions = {},
+): BreathCandidate[] {
   if (!view || !botPose) return [];
-  const opts = (eyePosOrOpts && typeof eyePosOrOpts.x === 'number')
-    ? { ...maybeOpts, eye: eyePosOrOpts }
-    : (eyePosOrOpts ?? {});
+  const opts: BreathPlanOptions =
+    isRecord(eyePosOrOpts) && typeof eyePosOrOpts.x === 'number' && typeof eyePosOrOpts.y === 'number' && typeof eyePosOrOpts.z === 'number'
+      ? { ...maybeOpts, eye: { x: eyePosOrOpts.x, y: eyePosOrOpts.y, z: eyePosOrOpts.z } }
+      : (isRecord(eyePosOrOpts) ? (eyePosOrOpts as BreathPlanOptions) : {});
   const pose = normalizeBotPose(view, botPose, opts);
   if (!pose) return [];
   if (opts.safeOnly === true || opts.halted === true || opts.stopLatch?.halted === true || opts.allowBreach === false) {
@@ -221,21 +305,13 @@ export function findDrowningBreachCandidates(view: any, botPose: any, eyePosOrOp
   }
 
   const t = typeof view.cached === 'function' ? view.cached() : view;
-  const head = cell(pose.eye);
+  const head: Vec3Like = cell(pose.eye);
   const startWater = resolveWaterCell(t, pose.feet) ?? head;
-  const toolContext = opts.toolContext ?? (pose.bot ? { bot: pose.bot } : {
-    items: opts.items ?? [],
-    held: opts.held ?? null,
-    effects: opts.effects ?? {},
-    helmetEffects: opts.helmetEffects ?? [],
-    helmet: opts.helmet ?? null,
-    airSupply: pose.airSupply,
-    oxygenLevel: pose.oxygenLevel,
-  });
+  const toolContext = resolveToolContext(pose, opts);
 
-  const bestByKey = new Map();
-  const offerBreach = (cand: any) => {
-    if (!cand) return;
+  const bestByKey = new Map<string, BreathCandidate>();
+  const offerBreach = (cand: BreathCandidate | null): void => {
+    if (!cand || !cand.targetPos) return;
     const k = key(cand.targetPos);
     const prev = bestByKey.get(k);
     if (!prev || cand.recoveryMs < prev.recoveryMs) bestByKey.set(k, cand);
@@ -243,9 +319,9 @@ export function findDrowningBreachCandidates(view: any, botPose: any, eyePosOrOp
 
   // 1. Scan upward in the head column within reach (up to +4 blocks) to find chamber ceiling even in 3-high flooded rooms
   const groundedStart = pose.onGround !== false && t.surfaceAt?.(pose.feet) !== null;
-  const startQuotePose = { ...pose, onGround: groundedStart };
+  const startQuotePose: NormalizedBreathPose = { ...pose, onGround: groundedStart };
   for (let dy = 1; dy <= 4; dy++) {
-    const checkPos = offset(head, 0, dy, 0);
+    const checkPos: Vec3Like = offset(head, 0, dy, 0);
     const b = t.at(checkPos);
     if (!b.loaded) break;
     if (b.shapes?.length && !b.isAir) {
@@ -256,17 +332,17 @@ export function findDrowningBreachCandidates(view: any, botPose: any, eyePosOrOp
 
   // 2. Also check floating directly beneath ceiling (if startPose couldn't reach or if ceiling is above head)
   if (startWater.y !== head.y) {
-    const up = offset(startWater, 0, 1, 0);
+    const up: Vec3Like = offset(startWater, 0, 1, 0);
     const ub = t.at(up);
     if (ub.loaded && ub.shapes?.length) {
-      const floatPose = { ...pose, feet: center(startWater), onGround: false };
+      const floatPose: NormalizedBreathPose = { ...pose, feet: center(startWater), onGround: false };
       offerBreach(evaluateBreach(t, floatPose, up, 'ceiling', [], 0, toolContext, opts));
     }
   }
 
   // 3. Check 4 horizontal walls beside eye height
   for (const [dx, dz] of SIDES) {
-    const sidePos = offset(head, dx, 0, dz);
+    const sidePos: Vec3Like = offset(head, dx, 0, dz);
     offerBreach(evaluateBreach(t, startQuotePose, sidePos, 'side', [], 0, toolContext, opts, { dx, dz }));
   }
 
@@ -280,7 +356,11 @@ export function findDrowningBreachCandidates(view: any, botPose: any, eyePosOrOp
  * (a) horizontal cave exit / open air, (b) dry shore / shallow seabed,
  * (c) sustainable open-water surface, (d) authorized 1-block ceiling/side air-pocket breach.
  */
-export function planBreathEscape(view: any, botPose: any, opts: Record<string, any> = {}) {
+export function planBreathEscape(
+  view: TerrainViewLike | null | undefined,
+  botPose: BreathPoseInput | null | undefined,
+  opts: BreathPlanOptions = {},
+): BreathEscapePlan {
   const pose = normalizeBotPose(view, botPose, opts);
   if (!view || !pose) {
     return { hazard: 'none', reason: 'invalid_pose', candidates: [], best: null, ascentOnly: null };
@@ -292,14 +372,14 @@ export function planBreathEscape(view: any, botPose: any, opts: Record<string, a
   if (foot.isLava || head.isLava || pose.isInLava) {
     return { hazard: 'lava', reason: 'non_drowning_hazard', candidates: [], best: null, ascentOnly: null };
   }
-  if (['fire', 'soul_fire'].includes(foot.name) || ['fire', 'soul_fire'].includes(head.name)) {
+  if ((foot.name === 'fire' || foot.name === 'soul_fire') || (head.name === 'fire' || head.name === 'soul_fire')) {
     return { hazard: 'fire', reason: 'non_drowning_hazard', candidates: [], best: null, ascentOnly: null };
   }
   if (head.isFullBlock) {
     return { hazard: 'suffocation', reason: 'non_drowning_hazard', candidates: [], best: null, ascentOnly: null };
   }
 
-  const startWater = opts.start !== undefined
+  const startWater: Vec3Like | null = opts.start !== undefined
     ? (opts.start ? cell(opts.start) : null)
     : resolveWaterCell(t, pose.feet);
   if (!startWater) {
@@ -318,32 +398,33 @@ export function planBreathEscape(view: any, botPose: any, opts: Record<string, a
     : 2600;
   const maxBreachApproachMs = Number.isFinite(remainingAirMs) ? Math.max(1500, remainingAirMs) : 6000;
 
-  const toolContext = opts.toolContext ?? (pose.bot ? { bot: pose.bot } : {
-    items: opts.items ?? [],
-    held: opts.held ?? null,
-    effects: opts.effects ?? {},
-    helmetEffects: opts.helmetEffects ?? [],
-    helmet: opts.helmet ?? null,
-    airSupply: pose.airSupply,
-    oxygenLevel: pose.oxygenLevel,
-  });
+  const toolContext = resolveToolContext(pose, opts);
 
-  const queue = new IndexedMinHeap((a, b) => a.ms - b.ms || b.pos.y - a.pos.y);
-  const best = new Map();
-  const exitsByKey = new Map();
+  const queue = new IndexedMinHeap((a: BreathSearchNode, b: BreathSearchNode) => a.ms - b.ms || b.pos.y - a.pos.y);
+  const best = new Map<string, number>();
+  const exitsByKey = new Map<string, BreathCandidate>();
   let openWaterBestMs = Infinity;
   let fastDryOrCaveCount = 0;
-  let ascent = null;
+  let ascent: BreathAscentFallback | null = null;
   let timedOut = false;
 
-  const clear = (from: any, to: any) => t.transitionBoxes(from, to).every((box: any) => !t.obstacles(box).length);
-  const offer = (pos: any, ms: any, motion: any, parent: any, edge: any, firstBreathMs: any) => {
+  const clear = (from: Vec3Like, to: Vec3Like): boolean =>
+    t.transitionBoxes(from, to).every(box => !t.obstacles(box).length);
+  const offer = (
+    pos: Vec3Like,
+    ms: number,
+    motion: string,
+    parent: BreathSearchNode | null,
+    edge: BreathRouteEdge | null,
+    firstBreathMs: number | null,
+  ): void => {
     const k = key(pos);
     if ((best.get(k) ?? Infinity) <= ms) return;
     best.set(k, ms);
-    queue.set({ key: k, pos, ms, motion, parent, edge, firstBreathMs });
+    const entry: BreathSearchNode = { key: k, pos, ms, motion, parent, edge, firstBreathMs };
+    queue.set(entry);
   };
-  const recordCandidate = (cand: any) => {
+  const recordCandidate = (cand: BreathCandidate | null): void => {
     if (!cand) return;
     const k = `${cand.requiresDig ? 'dig' : cand.category}:${key(cell(cand.pos))}`;
     const prev = exitsByKey.get(k);
@@ -370,7 +451,8 @@ export function planBreathEscape(view: any, botPose: any, opts: Record<string, a
       break;
     }
 
-    const node = queue.pop();
+    const node: BreathSearchNode | undefined = queue.pop();
+    if (!node) break;
     expanded++;
     if (node.ms > (best.get(node.key) ?? Infinity)) continue;
 
@@ -385,13 +467,13 @@ export function planBreathEscape(view: any, botPose: any, opts: Record<string, a
 
     const p = node.pos;
     const isOrigin = node.key === startKey;
-    const eyeHere = offset(center(p), 0, pose.eyeHeight, 0);
+    const eyeHere: Vec3Like = offset(center(p), 0, pose.eyeHeight, 0);
     let firstBreathMs = node.firstBreathMs;
 
     // (b2) Shallow seabed standing inside shallow water
-    const bedY = t.surfaceAt(p);
+    const bedY = t.surfaceAt?.(p) ?? null;
     if (bedY !== null) {
-      const bedEye = offset(center(p), 0, bedY - p.y + pose.eyeHeight, 0);
+      const bedEye: Vec3Like = offset(center(p), 0, bedY - p.y + pose.eyeHeight, 0);
       if (t.breathable(bedEye) && t.hasBodyClearance(p, bedY)) {
         if (firstBreathMs == null) firstBreathMs = node.ms;
         const recMs = firstBreathMs;
@@ -439,16 +521,16 @@ export function planBreathEscape(view: any, botPose: any, opts: Record<string, a
 
     // (c3) Non-halted enclosed deep-water 2-step wooden door air-pocket placement
     if (!safeOnly && !opts.stopLatch?.halted && node.ms <= 1200) {
-      const invItems = toolContext?.items ?? opts.items ?? [];
-      const woodenDoor = invItems.find((it: any) => typeof it?.name === 'string' && it.name.endsWith('_door') && it.name !== 'iron_door' && (it.count ?? 1) > 0);
+      const invItems = toolContext.items ?? opts.items ?? [];
+      const woodenDoor = invItems.find((it): it is ItemLike & { name: string } => typeof it?.name === 'string' && it.name.endsWith('_door') && it.name !== 'iron_door' && (it.count ?? 1) > 0);
       if (woodenDoor && curBlock.isWaterVolume && t.at(offset(p, 0, 1, 0)).isWaterVolume) {
-        const supportPos = offset(p, 0, -1, 0);
+        const supportPos: Vec3Like = offset(p, 0, -1, 0);
         const sup = t.at(supportPos);
         if (sup.loaded && !sup.fenced && sup.isSolidFloor && !sup.isHazard) {
-          const upperPos = offset(p, 0, 1, 0);
+          const upperPos: Vec3Like = offset(p, 0, 1, 0);
           const dim = opts.dimension ?? 'overworld';
           const prof = opts.worldProfile ?? 'local';
-          const canPlaceCell = (cPos: any) => {
+          const canPlaceCell = (cPos: Vec3Like): boolean => {
             if (opts.isProtectedCell?.(cPos, dim)) return false;
             if (typeof opts.blockPolicy?.checkWrite === 'function') {
               return Boolean(opts.blockPolicy.checkWrite({ action: 'place', worldProfile: prof, dimension: dim, pos: cPos, isTargetEmpty: true })?.allowed);
@@ -513,17 +595,17 @@ export function planBreathEscape(view: any, botPose: any, opts: Record<string, a
     }
 
     // (a) Horizontal cave exits & (b1) dry shore banks adjacent to water cell p
-    const floatY = Math.max(p.y, t.waterSurface(p) ?? p.y, isOrigin ? pose.feet.y : p.y);
+    const floatY = Math.max(p.y, t.waterSurface?.(p) ?? p.y, isOrigin ? pose.feet.y : p.y);
     const maxDryY = Math.max(p.y + 1.25, floatY + 1.0);
     for (const [dx, dz] of SIDES) {
       for (const dy of [0, 1, -1]) {
-        const col = offset(p, dx, dy, dz);
+        const col: Vec3Like = offset(p, dx, dy, dz);
         if (distance(startWater, col) > maxDistance) continue;
         const colBlock = t.at(col);
         if (!colBlock.loaded || colBlock.fenced || colBlock.isWater || colBlock.isLava || colBlock.isHazard) continue;
-        const y = t.surfaceAt(col);
+        const y = t.surfaceAt?.(col) ?? null;
         if (y === null || y > maxDryY || p.y - y > 1.5) continue;
-        const next = { x: col.x, y, z: col.z };
+        const next: Vec3Like = { x: col.x, y, z: col.z };
         if (!t.breathable(offset(center(next), 0, pose.eyeHeight, 0)) || !clear(p, next)) continue;
 
         const stepMs = 550;
@@ -552,20 +634,20 @@ export function planBreathEscape(view: any, botPose: any, opts: Record<string, a
 
     // (d) Discover overhead/side 1-block air-pocket breaches at origin or reachable along short swim approach
     if (!safeOnly && node.ms <= maxBreachApproachMs) {
-      const nodePose = {
+      const nodePose: NormalizedBreathPose = {
         ...pose,
         feet: isOrigin ? pose.feet : center(p),
         eye: offset(isOrigin ? pose.feet : center(p), 0, pose.eyeHeight, 0),
         onGround: isOrigin ? pose.onGround !== false : (bedY === p.y),
       };
       const nodeRoute = nodePath(node);
-      const headCell = cell(nodePose.eye);
-      const aboveTarget = offset(headCell, 0, 1, 0);
+      const headCell: Vec3Like = cell(nodePose.eye);
+      const aboveTarget: Vec3Like = offset(headCell, 0, 1, 0);
       if (isBreathBreakable(t.at(aboveTarget))) {
         recordCandidate(evaluateBreach(t, nodePose, aboveTarget, 'ceiling', nodeRoute, node.ms, toolContext, opts));
       }
       for (const [dx, dz] of SIDES) {
-        const sideTarget = offset(headCell, dx, 0, dz);
+        const sideTarget: Vec3Like = offset(headCell, dx, 0, dz);
         if (isBreathBreakable(t.at(sideTarget))) {
           recordCandidate(evaluateBreach(t, nodePose, sideTarget, 'side', nodeRoute, node.ms, toolContext, opts, { dx, dz }));
         }
@@ -573,15 +655,15 @@ export function planBreathEscape(view: any, botPose: any, opts: Record<string, a
     }
 
     // Expand 6-neighbor swim volume steps
-    const curLevel = t.at(p).properties?.level ?? 0;
+    const curLevel = Number(t.at(p).properties?.level ?? 0);
     for (const [dx, dy, dz] of SWIM_STEPS) {
-      const next = offset(p, dx, dy, dz);
+      const next: Vec3Like = offset(p, dx, dy, dz);
       if (distance(startWater, next) > maxDistance) continue;
       if ((best.get(key(next)) ?? Infinity) <= node.ms) continue;
       const b = t.at(next);
       if (!b.loaded || b.fenced || !b.isWaterVolume) continue;
       if (!clear(p, next)) continue;
-      const level = b.properties?.level ?? 0;
+      const level = Number(b.properties?.level ?? 0);
       const stepMs = dy > 0 ? 300 + (level >= 8 ? 160 : 0) : dy < 0 ? 560 : 450 + Math.max(0, curLevel - level) * 35;
       const nextMotion = dy > 0 ? 'swim_up' : dy < 0 ? 'swim_down' : 'swim_horiz';
       offer(next, node.ms + stepMs, nextMotion, node, { ...next, motion: nextMotion }, firstBreathMs);
@@ -590,7 +672,7 @@ export function planBreathEscape(view: any, botPose: any, opts: Record<string, a
 
   const effectiveAirMs = Number.isFinite(remainingAirMs) ? remainingAirMs : Infinity;
   const lowAirBreachPriority = effectiveAirMs <= 7500;
-  const rankBucket = (c: any) => {
+  const rankBucket = (c: BreathCandidate): number => {
     if (!c.requiresDig) {
       if ((c.submergedMs ?? c.recoveryMs) <= effectiveAirMs) {
         if (c.groundGroup === 0) return c.ms <= 3500 ? 0 : (lowAirBreachPriority ? 2.8 : (c.ms <= 5000 ? 0 : 2));
@@ -601,7 +683,7 @@ export function planBreathEscape(view: any, botPose: any, opts: Record<string, a
       if (c.groundGroup === 0 && c.ms <= 6000) return 3.0;
       return 3.5;
     }
-    if (Number.isFinite(c.airMarginMs) && c.airMarginMs > 0) {
+    if (typeof c.airMarginMs === 'number' && Number.isFinite(c.airMarginMs) && c.airMarginMs > 0) {
       return (lowAirBreachPriority ? 1.8 : 2.5) + (c.kind === 'ceiling' ? 0 : 0.1);
     }
     return 4.5 + (c.kind === 'ceiling' ? 0 : 0.1);
@@ -615,7 +697,7 @@ export function planBreathEscape(view: any, botPose: any, opts: Record<string, a
     (a.subRank ?? 0) - (b.subRank ?? 0) ||
     b.pos.y - a.pos.y);
 
-  const nonDigCandidates = candidates.filter((c) => !c.requiresDig);
+  const nonDigCandidates = candidates.filter(c => !c.requiresDig);
   const fastestNonDigMs = nonDigCandidates[0]?.ms ?? null;
 
   // Ascent-only fallback is ONLY exposed when zero full exits/breaches exist.
@@ -623,11 +705,13 @@ export function planBreathEscape(view: any, botPose: any, opts: Record<string, a
 
   const ox = pose.oxygenLevel;
   const lowAir = Number.isFinite(remainingAirMs) && (
-    Number.isFinite(pose.airSupply) ? pose.airSupply <= 200 : ox <= 10
+    typeof pose.airSupply === 'number' && Number.isFinite(pose.airSupply)
+      ? pose.airSupply <= 200
+      : (ox != null && ox <= 10)
   );
   let hazard = 'none';
   if (isEyeSubmerged(t, pose.eye) && (lowAir || remainingAirMs <= 0)) {
-    if (nonDigCandidates.length === 0 || remainingAirMs <= 1500 || (Number.isFinite(ox) && ox <= 3)) {
+    if (nonDigCandidates.length === 0 || remainingAirMs <= 1500 || (ox != null && Number.isFinite(ox) && ox <= 3)) {
       hazard = 'drowning';
     } else if (fastestNonDigMs == null || fastestNonDigMs + 750 >= remainingAirMs) {
       hazard = 'drowning';

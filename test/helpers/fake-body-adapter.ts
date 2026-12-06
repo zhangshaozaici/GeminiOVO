@@ -830,8 +830,9 @@ export class FakeBodyAdapter extends BodyPort {
     };
   }
 
-  preparePlacement(_packet: any, ctx: any) {
+  preparePlacement(_packet: any, ctx: any): (() => void) | undefined {
     ctx?.guard?.();
+    return undefined;
   }
 
   #placementCells(packet: any) {
@@ -974,7 +975,7 @@ export class FakeBodyAdapter extends BodyPort {
       ?? null;
   }
 
-  #findProjectileAmmo(weaponName: any, weaponItem = null) {
+  #findProjectileAmmo(weaponName: any, weaponItem: any = null) {
     if (weaponName === 'crossbow' && isCrossbowLoaded(weaponItem)) return { loadedCrossbow: true, ammoName: null };
     for (const arrowName of ARROW_ITEM_NAMES) {
       if (this.count(arrowName) > 0) return { loadedCrossbow: false, ammoName: arrowName };
@@ -1408,12 +1409,13 @@ export class FakeBodyAdapter extends BodyPort {
     }
 
     if (args.action === 'close') {
-      const wasOpen = Boolean(this.slotLedger.current);
-      if (wasOpen) {
-        if (this.slotLedger.current.window) this.slotLedger.close(this.slotLedger.current.window);
+      const openWin = this.slotLedger.current;
+      const wasOpen = Boolean(openWin);
+      if (openWin) {
+        if (openWin.window) this.slotLedger.close(openWin.window);
         else {
           this.slotLedger.inventoryStateStale = true;
-          this.slotLedger.closed = { ...this.slotLedger.current, generation: ++this.slotLedger.windowGeneration };
+          this.slotLedger.closed = { ...openWin, generation: ++this.slotLedger.windowGeneration };
           this.slotLedger.current = null;
         }
       }
@@ -1661,7 +1663,7 @@ export class FakeBodyAdapter extends BodyPort {
       for (let slot = STORAGE_SLOTS_START; slot <= OFFHAND_SLOT; slot++) {
         const item = slots[slot];
         if (!item || item.count <= 0) continue;
-        const itemId = item.type ?? data?.itemsByName?.[item.name]?.id ?? null;
+        const itemId = item.type ?? (item.name ? data?.itemsByName?.[item.name]?.id : null) ?? null;
         candidateItems.push({ ...item, slot, itemId });
       }
       const heldTool = this.heldItem

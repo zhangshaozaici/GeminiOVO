@@ -35,9 +35,9 @@ export const MAX_EXPLICIT_ANY_BY_LAYER = Object.freeze({
   bridge: 0,
   runner: 0,
   daemon: 0,
-  body: 5145,
+  body: 0,
 });
-export const MAX_EXPLICIT_ANY = 5145;
+export const MAX_EXPLICIT_ANY = 0;
 export const UNIT_TEST_SOFT_MAX_LINES = 900;
 export const UNIT_TEST_HARD_MAX_LINES = 1000;
 
@@ -359,6 +359,27 @@ export function countExplicitAnyByLayer(srcDir = SRC) {
     byLayer[layer] = (byLayer[layer] ?? 0) + count;
   }
   return byLayer;
+}
+
+// Double assertions through `unknown` (`x as unknown as T`) defeat type checking.
+// A match only counts when `stripTypeScriptTypes` blanks it out (type position), so
+// occurrences inside comments or string/template literals are ignored.
+export function findUnknownDoubleAssertions(srcDir = SRC) {
+  const hits = [];
+  for (const file of walkSource(srcDir)) {
+    if (!file.endsWith('.ts') || file.endsWith('.d.ts')) continue;
+    const rel = relative(srcDir, file).replaceAll('\\', '/');
+    const code = readFileSync(file, 'utf8');
+    if (!/\bas\s+unknown\s+as\b/.test(code)) continue;
+    const stripped = stripTypeScriptTypes(code, { mode: 'strip' });
+    for (const match of code.matchAll(/\bas\s+unknown\s+as\b/g)) {
+      if (stripped.slice(match.index, match.index + match[0].length).trim() === '') {
+        const line = code.slice(0, match.index).split('\n').length;
+        hits.push(`${rel}:${line}`);
+      }
+    }
+  }
+  return hits;
 }
 
 export function countExplicitAnyInSrc(srcDir = SRC) {
@@ -903,10 +924,16 @@ export async function runVerifyStatic({ ciInstalled = false, skipBuild = false }
       count <= MAX_EXPLICIT_ANY,
       `Explicit type-position \`any\` count increased: ${count} > ceiling ${MAX_EXPLICIT_ANY}. Remove added \`any\` annotations.`
     );
+    const doubleAssertions = findUnknownDoubleAssertions(SRC);
+    assert.deepEqual(
+      doubleAssertions,
+      [],
+      `Forbidden \`as unknown as\` double assertion in src/**/*.ts:\n${doubleAssertions.join('\n')}`
+    );
     const breakdown = Object.entries(MAX_EXPLICIT_ANY_BY_LAYER)
       .map(([layer, cap]) => `${layer}=${byLayer[layer] ?? 0}/${cap}`)
       .join(' ');
-    return `${count} / ${MAX_EXPLICIT_ANY} max (${breakdown})`;
+    return `${count} / ${MAX_EXPLICIT_ANY} max (${breakdown}); as-unknown-as=${doubleAssertions.length}`;
   });
 
   // 9. Test directory naming & size governance
