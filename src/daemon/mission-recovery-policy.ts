@@ -95,18 +95,22 @@ export interface MissionSegment {
   strategyKey?: string;
   toolCraftDisabled?: boolean;
   needsUnauthorizedDiamonds?: boolean;
+  transientRetry?: { reason: string; attempt: number; maxAttempts: number };
 }
 
 export interface EvaluateRecoveryRuleInput {
   objectivePlaybook: string;
   objectiveParams?: ObjectiveParams | null;
   ret?: PlaybookReturnObject | UnknownRecord | null;
+  errorReason?: string | null;
   snapshot?: SnapshotLike | UnknownRecord | null;
   toolSnapshot?: ToolSnapshotLike | UnknownRecord | null;
   policy?: MissionPolicyLike | null;
   attemptedStrategies: Set<string>;
   failedStrategies: Set<string>;
   sustainCraftCount: number;
+  transientRetryCount?: number;
+  maxTransientRetries?: number;
 }
 
 export type RecoveryRuleResult =
@@ -116,6 +120,14 @@ export type RecoveryRuleResult =
       isToolCraft?: boolean;
       segment: MissionSegment;
       reason?: undefined;
+    }
+  | {
+      action: 'retry';
+      reason: string;
+      strategyKey: string;
+      attempt: number;
+      isToolCraft?: undefined;
+      segment?: undefined;
     }
   | {
       action: 'escalate';
@@ -136,10 +148,12 @@ export const DEFAULT_FOOD_MIN_HEALTH = 12;
 export const DEFAULT_FOOD_MIN_LEVEL = 12;
 export const DEFAULT_MAX_SEGMENTS = 12;
 export const DEFAULT_MAX_SUSTAIN_TOOL_SEGMENTS = 2;
+export const DEFAULT_MAX_TRANSIENT_RETRIES = 2;
 export const ESCALATION_MAX_BYTES = 1024;
 export const BOOK_STATE_MAX_BYTES = 1024;
 
 export const PHYSICAL_PLAYBOOKS = new Set(['gather', 'travel', 'produce', 'place', 'tend']);
+export const TRANSIENT_PHYSICAL_BLOCKERS = new Set(['search_budget', 'move_timeout', 'aim_mismatch', 'paused_by_reflex']);
 export const DIAMOND_TOOL_TARGETS = new Set(['obsidian', 'crying_obsidian', 'ancient_debris']);
 export const TOOL_TIER_NAMES: Readonly<Record<string, number>> = Object.freeze({
   wood: 1,
@@ -608,12 +622,15 @@ export function evaluateRecoveryRule({
   objectivePlaybook,
   objectiveParams,
   ret,
+  errorReason = null,
   snapshot,
   toolSnapshot,
   policy,
   attemptedStrategies,
   failedStrategies,
   sustainCraftCount,
+  transientRetryCount = 0,
+  maxTransientRetries = DEFAULT_MAX_TRANSIENT_RETRIES,
 }: EvaluateRecoveryRuleInput): RecoveryRuleResult {
   const retObj = asRecord(ret);
   const reason = typeof retObj?.reason === 'string' ? retObj.reason : null;
@@ -743,6 +760,20 @@ export function evaluateRecoveryRule({
 
   if (needsUnauthorizedDiamonds && (failedStrategies.has('sustain:tool') || attemptedStrategies.has('sustain:tool'))) {
     return { action: 'escalate', reason: 'diamond_craft_requires_approval' };
+  }
+
+  const blockerReason = asString(asRecord(retObj?.blocker)?.reason);
+  const transientReason = [reason, blockerReason, errorReason].find(
+    (r): r is string => typeof r === 'string' && TRANSIENT_PHYSICAL_BLOCKERS.has(r),
+  );
+  if (transientReason && status !== 'escalate' && transientRetryCount < maxTransientRetries) {
+    const attempt = transientRetryCount + 1;
+    return {
+      action: 'retry',
+      reason: transientReason,
+      strategyKey: `transient_retry:${transientReason}:${attempt}`,
+      attempt,
+    };
   }
 
   if (status === 'escalate') {

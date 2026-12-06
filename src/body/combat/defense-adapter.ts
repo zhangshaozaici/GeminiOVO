@@ -5,8 +5,8 @@ import { naturalScaffolds } from '../navigation/movements.js';
 import { computeArmorAndToughness } from '../world-query/threat-sample.js';
 import { itemDamageUsed } from '../world-query/tool-snapshot.js';
 import {
-  chooseBetterArmor, decideCombat, isEscapeDisposition, readEquippedForSlot, rememberCombatDecision,
-  SHIELD_WARMUP_MS, usableArmor,
+  canReplaceOffhandWithShield, chooseBetterArmor, decideCombat, isEscapeDisposition, readEquippedForSlot,
+  rememberCombatDecision, SHIELD_WARMUP_MS, usableArmor,
 } from './defense-planner.js';
 import { chooseMeleeWeapon } from './melee.js';
 import { resetCombatEpisodeEvidence } from './evidence.js';
@@ -68,6 +68,8 @@ export interface EvaluateDefenseIntentInput extends Omit<SurvivalMarginInput, 't
   inWater?: boolean;
   onGround?: boolean;
   airSupply?: number | null;
+  retreatBlocked?: boolean;
+  hasCombatLease?: boolean;
 }
 
 export interface DefenseIntent {
@@ -312,8 +314,7 @@ export function evaluateDefenseIntent(ctx: EvaluateDefenseIntentInput = {}): Def
       attackReach: snapshot.attackReach,
       now: snapshot.now,
     }) || (kit.hasRangedWeapon && kit.hasAmmo && c.los)));
-  const decision = rememberCombatDecision(threatSample, encounterDecision?.survivalMargin &&
-      (encounterDecision.disposition !== 'fight' || (kit.equipped && (kit.hasWeapon || kit.armorPoints))) ? encounterDecision :
+  const decision = rememberCombatDecision(threatSample, encounterDecision?.survivalMargin ? encounterDecision :
     decideCombat({
       ...ctx,
       terrain,
@@ -326,6 +327,8 @@ export function evaluateDefenseIntent(ctx: EvaluateDefenseIntentInput = {}): Def
       shieldAvailable: kit.shieldAvailable && snapshot.shieldEquipped,
       canEat: kit.hasFood,
       defensiveEditAllowance,
+      retreatBlocked: ctx.retreatBlocked,
+      hasCombatLease: ctx.hasCombatLease,
     }));
   episodeByDecision.set(decision, store);
   const { target, emergency, deflectTarget } = decision;
@@ -345,20 +348,25 @@ export function evaluateDefenseIntent(ctx: EvaluateDefenseIntentInput = {}): Def
     });
   }
   const fuse = decision.impacts.find((i) => i.kind === 'creeper_fuse');
-  const rangedImpact = emergency?.kind === 'projectile';
+  const blockableProjectile = decision.impacts.find((i) => i.kind === 'projectile' && i.blockable && i.ms >= shieldWarmMs);
   if (snapshot.shieldEquipped && kit.shieldAvailable && (
-      (emergency?.canBlock && (!emergency.escape || rangedImpact)) ||
-      (fuse && decision.shield)
+      (emergency?.canBlock && (emergency.kind !== 'creeper_fuse' || decision.shield)) ||
+      (fuse && decision.shield) ||
+      (blockableProjectile && decision.shield && decision.disposition !== 'fight')
   )) {
-    const impact = emergency?.canBlock ? emergency : fuse!;
+    const impact = emergency?.canBlock && (emergency.kind !== 'creeper_fuse' || decision.shield)
+      ? emergency
+      : (fuse && decision.shield ? fuse : blockableProjectile!);
     return result('take_cover', 'shield_block', impact.kind, {
       ...shieldBlockInput(impact), urgent: true,
     });
   }
   const hasRangedPressure = Boolean(decision.rangedOrigins?.length || target?.rangedLos);
-  if (!snapshot.shieldEquipped && kit.shieldAvailable && kit.shieldSlot != null && !details?.offhand &&
-      hasRangedPressure && (!emergency || emergency.ms > 250)) {
-    return result('equip_shield', 'equip_shield', 'ranged_need_shield',
+  const canSwapShieldOffhand = canReplaceOffhandWithShield(details?.offhand, kit.hasRangedWeapon);
+  const hasActiveHostile = snapshot.contacts.some((c) => !c.huntOnly);
+  if (!snapshot.shieldEquipped && kit.shieldAvailable && kit.shieldSlot != null && canSwapShieldOffhand &&
+      (hasRangedPressure || hasActiveHostile) && (!emergency || emergency.ms > 250)) {
+    return result('equip_shield', 'equip_shield', hasRangedPressure ? 'ranged_need_shield' : 'combat_need_shield',
       { slot: kit.shieldSlot, equipSlot: 'off-hand', itemName: 'shield' });
   }
   if (snapshot.shieldRaised && hasRangedPressure && kit.hasFood && snapshot.hp < 12 &&
@@ -380,8 +388,8 @@ export function evaluateDefenseIntent(ctx: EvaluateDefenseIntentInput = {}): Def
     return result(decision.cornerCounter ? 'fight' : decision.disposition, decision.cornerCounter ? 'engage' : 'retreat',
       decision.cornerCounter ? 'cornered_counter' : decision.reason ?? 'break_contact', escape);
   }
-  if (!snapshot.shieldEquipped && kit.shieldAvailable && kit.shieldSlot != null && !details?.offhand && (!target || target.rangedLos)) {
-    return result('equip_shield', 'equip_shield', target ? 'ranged_need_shield' : 'calm_equip_shield',
+  if (!snapshot.shieldEquipped && kit.shieldAvailable && kit.shieldSlot != null && canSwapShieldOffhand && (!target || target.rangedLos || hasActiveHostile)) {
+    return result('equip_shield', 'equip_shield', !target ? 'calm_equip_shield' : target.rangedLos ? 'ranged_need_shield' : 'combat_need_shield',
       { slot: kit.shieldSlot, equipSlot: 'off-hand', itemName: 'shield' });
   }
   if (decision.disposition === 'recover') return result('recover', decision.action, decision.reason ?? 'combat_recover');

@@ -4,7 +4,7 @@
 
 Submit `run_script({ playbook, params, request_id })` or one `pipeline: { op: "start", steps }` (`version=1`, `$ref`).
 
-- `400` writes + `1600` reads / 20 min, 25s first window; then `get_events`. Max 5 chat lines/job; custom JS: 400 calls.
+- `400` writes + `1600` reads / 20 min, 6s first window; then `get_events`. Max 5 chat lines/job; custom JS: 400 calls.
 
 ## 8 Reusable Playbooks (`*` required)
 

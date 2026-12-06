@@ -47,6 +47,9 @@ export interface EngineContextLike {
   deadlineMs?: number;
   signal?: AbortSignal;
   softYieldSignal?: AbortSignal;
+  getReflexPausedMs?: () => number;
+  reflexPausedMs?: number;
+  isReflexPaused?: () => boolean;
   stopGeneration?: number;
   shortStep?: boolean;
   walkSummary?: unknown;
@@ -160,6 +163,12 @@ interface SuffixJob {
   broken: number;
   placed: number;
   opened: number;
+  expectedBroken: number;
+  expectedPlaced: number;
+  expectedOpened: number;
+  miningProfileSig: string | null;
+  virtualEdits?: Map<string, ExecutorBlockLike> | null;
+  plannedCells?: Set<string> | null;
   targets: ExecutorVec3[] | null;
   promise: Promise<{ value?: EnginePlan; error?: unknown }>;
   result?: { value?: EnginePlan; error?: unknown };
@@ -185,8 +194,8 @@ function asEngineErr(err: unknown): EngineErrLike {
 
 const edgeHasEdit = (e: PrefixEdgeLike | EngineEdge | null | undefined) =>
   Boolean(e && (edit({ ...e } as NavEdgeLike) || e.bridge || e.foothold));
-const isPrefix = (plan: EnginePlan | null | undefined) =>
-  Boolean(plan?.kind === 'prefix' && plan.path?.length && !plan.path.some(edgeHasEdit));
+const isSuffixEligiblePrefix = (plan: EnginePlan | null | undefined) =>
+  Boolean(plan?.kind === 'prefix' && plan.path?.length && !plan.path.some((e) => Boolean(e.bridge)));
 const safeSubCause = (s: string | null | undefined): string | null => (s && s !== 'changed' ? s : null);
 function edgeCorridorBounds(from: ExecutorVec3, to: { x: number; y: number; z: number; parkour?: { bounds?: Bounds6 } }): Bounds6 {
   if (to.parkour?.bounds) return to.parkour.bounds;
@@ -400,13 +409,36 @@ export class NavigationEngine {
     const permittedEdge = (edge: EngineEdge, t: EngineTerrainLike) => (!flatArea || flatEdge(edge, t)) && (!goal.allowsEdge || goal.allowsEdge(edge));
     const host: EngineHostLike = { ...this.host, terrain, memory };
     const now = host.now ?? (() => performance.now()), started = now(), planningStarted = performance.now();
-    const end = Math.min(started + (ctx.timeoutMs ?? 30000), ctx.deadlineMs ?? Infinity);
+    const baseEnd = Math.min(started + (ctx.timeoutMs ?? 30000), ctx.deadlineMs ?? Infinity);
+    const initialExternalPaused = typeof ctx.getReflexPausedMs === 'function'
+      ? ctx.getReflexPausedMs()
+      : (typeof ctx.reflexPausedMs === 'number' && Number.isFinite(ctx.reflexPausedMs) ? Math.max(0, ctx.reflexPausedMs) : 0);
+    let localPausedMs = 0;
+    let pauseStartAt: number | null = null;
+    const onReflexPause = () => { if (pauseStartAt === null) pauseStartAt = now(); };
+    const onReflexResume = () => {
+      if (pauseStartAt !== null) {
+        localPausedMs += Math.max(0, now() - pauseStartAt);
+        pauseStartAt = null;
+      }
+    };
+    const totalReflexPausedMs = (): number => {
+      const ext = typeof ctx.getReflexPausedMs === 'function'
+        ? Math.max(0, ctx.getReflexPausedMs() - initialExternalPaused)
+        : (typeof ctx.reflexPausedMs === 'number' && Number.isFinite(ctx.reflexPausedMs)
+          ? Math.max(0, ctx.reflexPausedMs - initialExternalPaused)
+          : 0);
+      const active = pauseStartAt !== null ? Math.max(0, now() - pauseStartAt) : 0;
+      return localPausedMs + active + ext;
+    };
+    const effectiveEnd = () => (Number.isFinite(baseEnd) ? baseEnd + totalReflexPausedMs() : Infinity);
+    const end = baseEnd;
     const deadline = new AbortController();
     const signal = ctx.signal ? AbortSignal.any([ctx.signal, deadline.signal]) : deadline.signal;
     let ex: Executor | null = null;
     const expired = () => deadline.signal.aborted || (ex?.pendingWrite
       ? resolvePendingWriteGraceMs(ex, now(), MOVE_TIMEOUT_CONFIRM_GRACE_MS) <= 0
-      : now() >= end);
+      : !ctx.isReflexPaused?.() && now() >= effectiveEnd());
     const bodyStopGen = () => (body as { stopGeneration?: number }).stopGeneration;
     const guard = (deadlineReason = 'move_timeout') => {
       if (ctx.signal?.aborted || (ctx.softYieldSignal?.aborted && !ex?.pendingWrite) ||
@@ -453,7 +485,7 @@ export class NavigationEngine {
     let lastReason: string | null = null, exact = false, recovered = false;
     const triedExits = new JourneyExits((seq, bounds) => ex!.corridorChanged(seq, bounds));
     const correctedExits = new Map<string, number>();
-    let rejectedOrigin: { stance: string; seq: number; bounds: Bounds6; targets: ExecutorVec3[] | null } | null = null;
+    let rejectedOrigin: { stance: string | number; seq: number; bounds: Bounds6; targets: ExecutorVec3[] | null } | null = null;
     const live = (p: LocoStance) => goal.liveIds(bot.entity, p, terrain);
     const verifiedSegment = () => {
       if (timing.firstSegmentMs === undefined) timing.firstSegmentMs = performance.now() - planningStarted;
@@ -504,11 +536,60 @@ export class NavigationEngine {
       return true;
     };
     let invRevision = 0;
+    const computeMiningProfileSig = (): string | null => {
+      const snap = host.toolSnapshot?.() ?? body.toolSnapshot?.();
+      if (!snap || !Array.isArray(snap.usableTools)) return null;
+      const toolsSig = snap.usableTools
+        .map((u) => {
+          const rem = typeof u.remaining === 'number'
+            ? u.remaining
+            : (typeof u.maxDurability === 'number' && typeof u.durabilityUsed === 'number' ? u.maxDurability - u.durabilityUsed : null);
+          const bucket = rem == null ? 'u' : rem <= Math.max(2, spec.maxBreak) + 2 ? String(rem) : 'ok';
+          const ench = Array.isArray(u.enchants)
+            ? u.enchants.map((e) => `${e.name ?? e.id ?? ''}:${e.lvl ?? e.level ?? 0}`).join(',')
+            : '';
+          return `${u.slot ?? ''}:${u.name ?? u.itemId ?? ''}:${bucket}:${ench}`;
+        })
+        .join('|');
+      const helmet = bot.inventory?.slots?.[5] as { name?: string; enchants?: readonly { name?: string; id?: string | number; lvl?: number; level?: number }[] } | null | undefined;
+      const helmetEnch = Array.isArray(helmet?.enchants)
+        ? helmet.enchants.map((e) => `${e.name ?? e.id ?? ''}:${e.lvl ?? e.level ?? 0}`).join(',')
+        : '';
+      const helmetSig = helmet ? `${helmet.name ?? ''}:${helmetEnch}` : '';
+      const fx = (bot.entity?.effects ?? {}) as Record<number | string, { amplifier?: number } | number | boolean | null | undefined>;
+      const fxVal = (id: number) => {
+        const entry = fx[id];
+        if (!entry) return '';
+        if (typeof entry === 'object' && 'amplifier' in entry) return String(entry.amplifier ?? 0);
+        return '1';
+      };
+      const fxSig = `h${fxVal(3)}:f${fxVal(4)}`;
+      return `${toolsSig}#${helmetSig}#${fxSig}`;
+    };
+    const computeEditStockSig = (miningSig: string | null): string | null => {
+      if ((spec.maxBreak > 0 && miningSig === null) || (spec.maxPlace > 0 && typeof body.authoritativeCount !== 'function')) return null;
+      const scaffSig = spec.maxPlace > 0 && typeof body.authoritativeCount === 'function'
+        ? naturalScaffolds.map((n) => `${n}:${body.authoritativeCount!(n)}`).join(',')
+        : '';
+      return `${miningSig ?? ''}|${scaffSig}`;
+    };
+    let lastMiningProfileSig = computeMiningProfileSig();
+    let lastEditStockSig = computeEditStockSig(lastMiningProfileSig);
     const onInventory = (raw: unknown) => {
       const p = raw && typeof raw === 'object' ? (raw as { epoch?: number }) : null;
       if (p?.epoch != null && p.epoch !== epoch) return;
-      memory.invalidateMiningCache?.();
-      if (!ex!.pendingWrite) invRevision++;
+      const nextMiningSig = computeMiningProfileSig();
+      if (nextMiningSig === null || nextMiningSig !== lastMiningProfileSig) {
+        lastMiningProfileSig = nextMiningSig;
+        memory.invalidateMiningCache?.();
+      }
+      const nextStockSig = computeEditStockSig(nextMiningSig);
+      if (!ex!.pendingWrite && (nextStockSig === null || nextStockSig !== lastEditStockSig)) {
+        lastEditStockSig = nextStockSig;
+        invRevision++;
+      } else if (nextStockSig !== null) {
+        lastEditStockSig = nextStockSig;
+      }
     };
     const update = (raw: unknown) => {
       if (!raw || typeof raw !== 'object') return;
@@ -549,6 +630,8 @@ export class NavigationEngine {
     const entity = () => ex!.entityChanged();
     body.on?.('serverBlock', update);
     body.on?.('serverInventory', onInventory);
+    body.on?.('reflexPause', onReflexPause);
+    body.on?.('reflexResume', onReflexResume);
     bot.on('forcedMove', pull);
     bot.on('chunkColumnLoad', onChunkLoad); bot.on('chunkColumnUnload', onChunkUnload);
     for (const e of ['entityMoved', 'entitySpawn', 'entityGone']) bot.on(e, entity);
@@ -606,7 +689,14 @@ export class NavigationEngine {
       return { moves, material };
     };
     const makePlan = (stance: LocoStance, { prefix = false, job }: { prefix?: boolean; job?: SuffixJob } = {}): Promise<EnginePlan> => {
-      const view = terrain.cached() as EngineTerrainLike, seq = ex!.changeSeq, planInvRev = invRevision;
+      const baseView = terrain.cached() as EngineTerrainLike, seq = ex!.changeSeq, planInvRev = invRevision;
+      const hasVirtual = Boolean(job?.virtualEdits?.size);
+      const view = hasVirtual && typeof baseView.withChanges === 'function'
+        ? (baseView.withChanges(job!.virtualEdits!) as EngineTerrainLike)
+        : baseView;
+      const baseBroken = job?.expectedBroken ?? edits.broken;
+      const basePlaced = job?.expectedPlaced ?? edits.placed;
+      const baseOpened = job?.expectedOpened ?? edits.opened;
       const frozen = (goal.snapshot?.() ?? goal) as CompiledNavGoal;
       const goalKey = JSON.stringify([frozen.kind, frozen.intent, frozen.point, frozen.targets, frozen.journeySpec,
         frozen.directTargets?.(), frozen.revisionKey?.(), frozen.requireCover, frozen.radius, frozen.leash,
@@ -623,11 +713,12 @@ export class NavigationEngine {
           if (allowsMatch(p as PlannerEdgeLike, (t ?? view) as EngineTerrainLike)) yield* frozen.matchSteps!(p, t);
         },
       };
-      const { moves, material } = buildMoves(view, target, stance, spec, spec.maxBreak > edits.broken, spec.maxPlace > edits.placed, goalKey);
-      const start = startMove(moves.graph.identify(stance), spec.maxBreak - edits.broken, spec.maxPlace - edits.placed, edits.opened);
+      const { moves, material } = buildMoves(view, target, stance, spec, spec.maxBreak > baseBroken, spec.maxPlace > basePlaced, goalKey);
+      const start = startMove(moves.graph.identify(stance), spec.maxBreak - baseBroken, spec.maxPlace - basePlaced, baseOpened);
       return planner.plan(start, moves, target, {
-        prefix, allowEditPrefix: !job, triedExit: (from, to) => triedExit(from, to, goalKey),
-        stopped: () => job?.stopped === true, invalid: () => ex!.snapshotChanged({ seq, view }),
+        prefix, allowEditPrefix: !job || hasVirtual, skipRegionObserve: hasVirtual,
+        triedExit: (from, to) => triedExit(from, to, goalKey),
+        stopped: () => job?.stopped === true, invalid: () => ex!.snapshotChanged({ seq, view: baseView }, 0, job?.plannedCells ?? undefined),
       }).then((planned: PlannerResult): EnginePlan => {
         const enginePath = planned.path as EngineEdge[] | undefined;
         const reason = enginePath && checkPickupPath?.(enginePath, moves);
@@ -636,7 +727,7 @@ export class NavigationEngine {
           stage: planned.stage,
           path: enginePath,
           seq,
-          view,
+          view: hasVirtual ? baseView : view,
           ...('reason' in planned && { reason: planned.reason }),
           ...('subCause' in planned && { subCause: planned.subCause }),
           ...('blocker' in planned && { blocker: planned.blocker }),
@@ -708,10 +799,42 @@ export class NavigationEngine {
       guard();
       if (!job || !next || ['invalid', 'discarded'].includes(next.kind)) return false;
       if (ex!.pendingWrite || ex!.bridgeBrake || ex!.bridgeInDoubt) return false;
-      if (job.broken !== edits.broken || job.placed !== edits.placed || job.opened !== edits.opened) return false;
+      if (job.expectedBroken !== edits.broken || job.expectedPlaced !== edits.placed || job.expectedOpened !== edits.opened) return false;
       if (targetsShifted(job.targets)) return false;
-      if (ex!.snapshotChanged(next)) return false;
-      if (next.invRevision !== undefined && next.invRevision !== invRevision && next.path?.some(edgeHasEdit)) return false;
+      if (ex!.snapshotChanged(next, 0, job.plannedCells ?? undefined)) return false;
+      if (job.virtualEdits?.size) {
+        for (const [k, expectedDesc] of job.virtualEdits) {
+          const first = k.indexOf(','), last = k.lastIndexOf(',');
+          const liveCell = terrain.at({ x: Number(k.slice(0, first)), y: Number(k.slice(first + 1, last)), z: Number(k.slice(last + 1)) });
+          if (!liveCell.loaded || liveCell.fenced || liveCell.isHazard) return false;
+          if (expectedDesc.isAir) {
+            if (liveCell.isWater || (!liveCell.isAir && liveCell.shapes.length > 0)) return false;
+          } else if (!liveCell.isSolidFloor || (expectedDesc.name && liveCell.name !== expectedDesc.name)) {
+            return false;
+          }
+        }
+      }
+      const nextHasEdit = Boolean(next.path?.some(edgeHasEdit));
+      if (nextHasEdit) {
+        let nextBroken = 0, nextPlaced = 0;
+        const neededMats = new Map<string, number>();
+        for (const e of next.path ?? []) {
+          nextBroken += e.toBreak?.length ?? 0;
+          nextPlaced += e.toPlace?.length ?? 0;
+          if (e.toPlace?.length) {
+            const matName = e.material ?? next.material;
+            if (matName) neededMats.set(matName, (neededMats.get(matName) ?? 0) + e.toPlace.length);
+          }
+        }
+        if (edits.broken + nextBroken > spec.maxBreak || edits.placed + nextPlaced > spec.maxPlace) return false;
+        if (nextBroken > 0 && (job.miningProfileSig === null || job.miningProfileSig !== lastMiningProfileSig)) return false;
+        for (const [matName, count] of neededMats) {
+          if ((body.authoritativeCount?.(matName) ?? 0) < count) return false;
+        }
+        if (!job.virtualEdits?.size && next.invRevision !== undefined && next.invRevision !== invRevision) return false;
+        // Reconcile invRevision after authoritative live verification so execute() does not self-reject & blacklist.
+        if (job.virtualEdits?.size) next.invRevision = invRevision;
+      }
       const { anchor, anchorMedium } = job;
       const first = next.path?.[0];
       if (first && (key(first.from) !== key(anchor) || (first.from.medium ?? 'ground') !== anchorMedium)) return false;
@@ -759,16 +882,93 @@ export class NavigationEngine {
         ? groundCorridor(terrain, poseFeet, stanceCenter(edge))
         : Boolean(jumpCorridor(terrain, st, edge) && groundCorridor(terrain, poseFeet, stanceCenter(st)));
     };
+    const canEnterHorizontalDigDirectly = (st: LocoStance | null, nextEdge: EngineEdge | undefined): boolean => {
+      if (!st || !nextEdge || !nextEdge.toBreak?.length || nextEdge.toPlace?.length || nextEdge.bridge || nextEdge.foothold ||
+          nextEdge.motion === 'lower_shaft' || nextEdge.y !== st.y || key(nextEdge.from) !== key(st)) return false;
+      if (bot.entity.onGround === false) return false;
+      const p = ex!.pose();
+      const v = bot.entity.velocity ?? { x: 0, y: 0, z: 0 };
+      if (!p) return false;
+      return Math.hypot(p.x - (st.x + 0.5), p.z - (st.z + 0.5)) <= 0.35 && Math.hypot(v.x, v.z) <= 0.08;
+    };
+    const preEquipHotbarForEdge = (nextEdge: EngineEdge | undefined, fallbackMat: string | undefined): void => {
+      if (!nextEdge || ex!.pendingWrite || ex!.bridgeBrake || typeof (bot as { setQuickBarSlot?: (s: number) => void }).setQuickBarSlot !== 'function') return;
+      const slots = bot.inventory?.slots;
+      if (!Array.isArray(slots)) return;
+      let targetName: string | undefined;
+      let requireUsableTool = false;
+      if (nextEdge.toBreak?.length && nextEdge.digTools?.size) {
+        const firstDig = nextEdge.toBreak[0];
+        targetName = firstDig ? nextEdge.digTools.get(key(firstDig)) : undefined;
+        requireUsableTool = Boolean(targetName);
+      } else if (nextEdge.toPlace?.length || nextEdge.bridge || nextEdge.foothold) {
+        targetName = nextEdge.material ?? nextEdge.bridge?.material ?? fallbackMat;
+      }
+      if (!targetName || bot.heldItem?.name === targetName) return;
+      const usableSlots = requireUsableTool
+        ? new Set((host.toolSnapshot?.() ?? body.toolSnapshot?.())?.usableTools?.map((t) => t.slot).filter((s): s is number => typeof s === 'number') ?? [])
+        : null;
+      for (let slot = 36; slot <= 44; slot++) {
+        const item = slots[slot];
+        if (item?.name === targetName && (!usableSlots || usableSlots.size === 0 || usableSlots.has(slot))) {
+          (bot as { setQuickBarSlot?: (s: number) => void }).setQuickBarSlot!(slot - 36);
+          ex!.markInput();
+          return;
+        }
+      }
+    };
     const canAdvance = (p: EnginePlan | null | undefined) => canAdvancePrefix(p, triedExit, edgeHasEdit);
     const startSuffix = () => {
-      // Edit-leg background suffix planning stays disabled to avoid double-spending edit budgets on unconfirmed terrain.
-      if (probe || ctx.shortStep || ex!.pendingWrite || ex!.bridgeBrake || !isPrefix(plan) || plan!.path?.some(edgeHasEdit)) return;
-      const tail = plan!.path!.at(-1)!, anchorMedium = tail.medium ?? 'ground';
+      if (probe || ctx.shortStep || ex!.pendingWrite || ex!.bridgeBrake || ex!.bridgeInDoubt || !isSuffixEligiblePrefix(plan)) return;
+      const path = plan!.path!;
+      const tail = path.at(-1)!, anchorMedium = tail.medium ?? 'ground';
       if (!['ground', 'water'].includes(anchorMedium)) return;
+      let plannedBroken = 0, plannedPlaced = 0, plannedOpened = 0;
+      const hasEdits = path.some(edgeHasEdit);
+      let virtualEdits: Map<string, ExecutorBlockLike> | null = null;
+      let plannedCells: Set<string> | null = null;
+      if (hasEdits) {
+        if (typeof terrain.withChanges !== 'function') return;
+        // Skip edit-leg background suffix if door interaction is in the prefix (cannot verify door state via virtualEdits).
+        if (path.some((e) => Boolean(e.toUse?.length))) return;
+        virtualEdits = new Map();
+        plannedCells = new Set();
+        const airDesc = terrain.describe('air');
+        for (const e of path) {
+          for (const p of e.toBreak ?? []) {
+            plannedBroken++;
+            const k = key(p);
+            virtualEdits.set(k, airDesc);
+            plannedCells.add(k);
+          }
+          const placeMat = e.material ?? plan!.material;
+          if (e.foothold?.pos) {
+            if (!placeMat) return;
+            plannedPlaced++;
+            const k = key(e.foothold.pos);
+            virtualEdits.set(k, terrain.describe(placeMat));
+            plannedCells.add(k);
+          } else {
+            for (const p of e.toPlace ?? []) {
+              if (!placeMat) return;
+              plannedPlaced++;
+              const k = key(p);
+              virtualEdits.set(k, terrain.describe(placeMat));
+              plannedCells.add(k);
+            }
+          }
+        }
+        if (edits.broken + plannedBroken > spec.maxBreak || edits.placed + plannedPlaced > spec.maxPlace) return;
+      }
       const anchor: LocoStance = { ...position(tail), medium: anchorMedium };
       const job: SuffixJob = {
         stopped: false, anchor, anchorMedium,
-        broken: edits.broken, placed: edits.placed, opened: edits.opened, targets: snapshotTargets(),
+        broken: edits.broken, placed: edits.placed, opened: edits.opened,
+        expectedBroken: edits.broken + plannedBroken,
+        expectedPlaced: edits.placed + plannedPlaced,
+        expectedOpened: edits.opened + plannedOpened,
+        miningProfileSig: lastMiningProfileSig,
+        virtualEdits, plannedCells, targets: snapshotTargets(),
         promise: Promise.resolve({}),
       };
       job.promise = makePlan(anchor, { prefix: true, job })
@@ -806,7 +1006,7 @@ export class NavigationEngine {
         const edge = activePath[i], from = ex!.stance();
         departure = ex!.pose();
         if (!from || key(from) !== key(edge.from) || (from.medium ?? 'ground') !== (edge.requiredSupport?.medium ?? edge.from.medium ?? 'ground') ||
-            (from.recenter && goal.kind !== 'retreat' && !canEnterEdgeDirectly(from, edge)))
+            (from.recenter && goal.kind !== 'retreat' && !canEnterEdgeDirectly(from, edge) && !canEnterHorizontalDigDirectly(from, edge)))
           return reject('changed', edge, from, i);
         try {
           const checkPlan = () => {
@@ -846,16 +1046,32 @@ export class NavigationEngine {
             const more = sliceRun(next.path!, 0, pred);
             if (!more.length) return undefined;
             markPrefix(plan!);
-            asyncState.background = null; adopt(next); i = more.length;
+            asyncState.background = null; adopt(next); commitmentChecked = false; i = more.length;
             startSuffix();
             return more;
           };
           if (continuousDry) {
+            ex!.releaseBridgeCarry();
             steppedSinceLastOsc = true;
             const chainStart = i;
             const chain = sliceRun(activePath, i, eligible);
             i += chain.length;
-            const r = await ex!.motion.followGround(chain, from, activePlan.kind === 'prefix' ? { takeContinuation: makeContinuation(eligible) } : {});
+            const r = await ex!.motion.followGround(chain, from, {
+              ...(activePlan.kind === 'prefix' && {
+                takeContinuation: makeContinuation(eligible),
+                hasPendingContinuation: () => Boolean(plan?.kind === 'prefix' && asyncState.background && !asyncState.background.stopped),
+              }),
+              onApproachingEnd: () => {
+                const upcoming = plan?.path?.[i];
+                if (upcoming && edgeHasEdit(upcoming)) preEquipHotbarForEdge(upcoming, plan?.material);
+              },
+              shouldClearAfter: () => {
+                const nextEdge = plan?.path?.[i];
+                if (nextEdge && !edgeHasEdit(nextEdge) && !nextEdge.parkour && eligible(nextEdge)) return false;
+                if (plan?.kind === 'prefix' && asyncState.background && !asyncState.background.stopped && asyncState.background.result) return false;
+                return true;
+              },
+            });
             if (!r.reached) {
               const failedEdge = chain[r.index ?? 0] ?? edge;
               const failedIdx = plan!.path?.[chainStart + (r.index ?? 0)] === failedEdge
@@ -864,6 +1080,7 @@ export class NavigationEngine {
               return reject(r.reason ?? 'changed', failedEdge, ex!.stance() ?? from, failedIdx);
             }
           } else if (continuousWater) {
+            ex!.releaseBridgeCarry();
             steppedSinceLastOsc = true;
             const chainStart = i;
             const chain = sliceRun(activePath, i, eligibleWater);
@@ -885,11 +1102,16 @@ export class NavigationEngine {
             steppedSinceLastOsc = true;
             const prevEdge = i > 0 ? activePath[i - 1] : null, nextEdge = activePath[i + 1];
             const dryStep = !edgeHasEdit(edge) && !edge.parkour;
+            const keepBridgeBrake = Boolean(
+              edge.bridge && edge.bridge.primitive === 'BridgeAcross' && edge.bridge.stage !== 'cap' &&
+              nextEdge?.bridge && nextEdge.bridge.primitive === 'BridgeAcross' && nextEdge.bridge.stage !== 'cap' &&
+              key(nextEdge.from) === key(edge)
+            );
             const clearBefore = !dryStep || !prevEdge || edgeHasEdit(prevEdge) || Boolean(prevEdge.parkour) ||
               eligible(prevEdge) || prevEdge.medium !== edge.medium || occupied;
             const clearAfter = !dryStep || !nextEdge || edgeHasEdit(nextEdge) || Boolean(nextEdge.parkour) ||
               eligible(nextEdge) || nextEdge.medium !== edge.medium;
-            await ex!.step(edge, from, edge.material ?? activePlan.material, checkPlan, { clearBefore, clearAfter });
+            await ex!.step(edge, from, edge.material ?? activePlan.material, checkPlan, { clearBefore, clearAfter, keepBridgeBrake });
             i++;
           }
         } catch (err: unknown) {
@@ -903,7 +1125,9 @@ export class NavigationEngine {
         if (!okAtStance) return reject('changed', landed, from, i - 1);
         if (edgeHasEdit(edge)) regions?.observe(edge.from, edge);
         if (st.recenter && goal.kind !== 'retreat' &&
-            !(nextEdge ? canEnterEdgeDirectly(st, nextEdge) : plan!.kind === 'prefix' || stoppedAtLivePose(st))) {
+            !(nextEdge
+              ? (canEnterEdgeDirectly(st, nextEdge) || canEnterHorizontalDigDirectly(st, nextEdge))
+              : plan!.kind === 'prefix' || stoppedAtLivePose(st))) {
           if (!(await ex!.motion.recenter(st)) || (flatArea && !flatArea(ex!.pose()!)))
             return reject(flatArea ? 'no_stance' : 'recenter_failed', landed, st, i - 1);
         }
@@ -1125,14 +1349,29 @@ export class NavigationEngine {
     };
 
     let graceTimer: ReturnType<typeof setTimeout> | null = null;
-    const timer = Number.isFinite(end) ? setTimeout(() => {
-      const grace = resolvePendingWriteGraceMs(ex, now(), MOVE_TIMEOUT_CONFIRM_GRACE_MS);
-      if (grace > 0) {
-        graceTimer = setTimeout(() => deadline.abort(), grace);
-      } else {
-        deadline.abort();
-      }
-    }, Math.max(0, end - now())) : null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let timerDisposed = false;
+    const scheduleDeadlineTimer = (delayMs: number) => {
+      if (timerDisposed || !Number.isFinite(baseEnd)) return;
+      timer = setTimeout(() => {
+        if (timerDisposed) return;
+        const curEnd = effectiveEnd();
+        const rem = curEnd - now();
+        if (ctx.isReflexPaused?.() || rem > 5) {
+          scheduleDeadlineTimer(Math.max(50, rem));
+          return;
+        }
+        const grace = resolvePendingWriteGraceMs(ex, now(), MOVE_TIMEOUT_CONFIRM_GRACE_MS);
+        if (grace > 0) {
+          graceTimer = setTimeout(() => deadline.abort(), grace);
+        } else {
+          deadline.abort();
+        }
+      }, Math.max(0, delayMs));
+    };
+    if (Number.isFinite(baseEnd)) {
+      scheduleDeadlineTimer(Math.max(0, effectiveEnd() - now()));
+    }
     try {
       guard();
       if (goal.escape) {
@@ -1277,7 +1516,7 @@ export class NavigationEngine {
         }
         if (plan.kind === 'failure' && !canAdvance(plan)) plan = { ...plan, path: undefined };
         const firstEdge = plan.path?.[0];
-        if (firstEdge && stance.recenter && goal.kind !== 'retreat' && !canEnterEdgeDirectly(stance, firstEdge)) {
+        if (firstEdge && stance.recenter && goal.kind !== 'retreat' && !canEnterEdgeDirectly(stance, firstEdge) && !canEnterHorizontalDigDirectly(stance, firstEdge)) {
           if (ex.snapshotChanged(plan)) { plan = null; continue; }
           if (!(await ex.motion.recenter(stance)) || (flatArea && !flatArea(ex.pose()!))) {
             if (!flatArea && recenterFails < 1) {
@@ -1291,6 +1530,7 @@ export class NavigationEngine {
         startSuffix();
         const failed = await execute();
         if (failed) {
+          ex.releaseBridgeCarry();
           ex.clear();
           await cancelBackground();
           lastReason = failed.reason;
@@ -1303,7 +1543,7 @@ export class NavigationEngine {
             }
             return result(false, 'no_stance', 'start_unsettled');
           }
-          if ((failed.edge.bridge && ex.bridgeBrake) || !transient.has(failed.reason)) return result(false, failed.reason);
+          if ((failed.edge.bridge && ex.bridgeBrake && !ex.bridgeCarry) || !transient.has(failed.reason)) return result(false, failed.reason);
           const repaired = await tryLocalRepair(failed, plan!, failed.index ?? 0);
           if (repaired) {
             localRepairs++;
@@ -1364,8 +1604,9 @@ export class NavigationEngine {
           return result(false, reason, fallback === 'stuck' ? 'stalled' : reason === 'no_stance' ? 'no_goal_stance' : reason, budgetDiag);
         }
         if (donePlan.kind === 'prefix') {
-          if (!asyncState.background) { plan = null; continue; }
+          if (!asyncState.background) { ex.clear(); plan = null; continue; }
           const job = asyncState.background;
+          if (!job.result) ex.clear();
           const { value: nextVal, error } = await awaitPlan(() => job.promise);
           asyncState.background = null;
           if (error) throw error;
@@ -1407,13 +1648,16 @@ export class NavigationEngine {
       if (e.code === 'NO_PLACEMENT_POSE') return result(false, 'no_stance', 'no_pose');
       throw err;
     } finally {
+      timerDisposed = true;
       if (timer !== null) clearTimeout(timer);
       if (graceTimer !== null) clearTimeout(graceTimer);
-      try { if (!probe) ex.clear(); } catch { /* Controls may already be disconnected. */ }
+      try { if (!probe) { ex.releaseBridgeCarry(); ex.clear(); } } catch { /* Controls may already be disconnected. */ }
       try {
         await cancelBackground();
       } finally {
-        body.off?.('serverBlock', update); body.off?.('serverInventory', onInventory); bot.off('forcedMove', pull);
+        body.off?.('serverBlock', update); body.off?.('serverInventory', onInventory);
+        body.off?.('reflexPause', onReflexPause); body.off?.('reflexResume', onReflexResume);
+        bot.off('forcedMove', pull);
         bot.off('chunkColumnLoad', onChunkLoad); bot.off('chunkColumnUnload', onChunkUnload);
         for (const ev of ['entityMoved', 'entitySpawn', 'entityGone']) bot.off(ev, entity);
       }

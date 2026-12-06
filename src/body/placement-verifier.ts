@@ -550,6 +550,7 @@ export class PlacementVerifier {
   #lastDimension: string | null = null;
   #externalCleanupSeq = 0;
   #pruning = false;
+  #reconciling = false;
   #pruneTimer: ReturnType<typeof setInterval> | null = null;
   #pruneTimerIntervalMs = 0;
   #clock: () => number;
@@ -576,7 +577,7 @@ export class PlacementVerifier {
       digConfirmTimeoutMs = 1500,
       maxUncertainPlacements = 64,
       maxFencedCells = 128,
-      uncertainTtlMs = 2500,
+      uncertainTtlMs = 600,
       clock = () => Date.now(),
     }: PlacementVerifierOptions = {},
   ) {
@@ -1080,12 +1081,79 @@ export class PlacementVerifier {
   }
 
   /**
+   * Attempts fast live-chunk reconciliation for a held uncertain fence BEFORE TTL expiry
+   * so coalesced chunk/block updates clear stale fences without causing write_fence lockouts.
+   */
+  #tryLiveReconcileEntry(entry: WriteFenceEntry | null | undefined): boolean {
+    if (this.#pruning || this.#reconciling) return false;
+    if (!entry || !entry.uncertain || this.#writes.get(entry.key) !== entry || entry.epoch !== this.body.epoch) {
+      return false;
+    }
+    this.#reconciling = true;
+    try {
+      if (entry.external) {
+        const live = this.#readLiveBlockCell(entry.pos);
+        if (live?.loaded && typeof entry.onLateBlock === 'function') {
+          try {
+            const res = entry.onLateBlock(
+              {
+                epoch: entry.epoch,
+                pos: entry.pos,
+                state: live.name,
+                rawName: live.name,
+                stateId: live.stateId,
+                properties: live.properties ?? {},
+                liveProbe: true,
+              },
+              () => this.peekExternalInvTokens({ sinceTokenId: entry.startTokenSeq ?? 0 }),
+            );
+            if (this.#consumeMatchedResult(res, entry)) return true;
+          } catch { /* keep fence held if matcher throws */ }
+        }
+        return false;
+      }
+      if (!entry.footprint) {
+        const live = this.#readLiveBlockCell(entry.pos);
+        if (
+          live?.loaded &&
+          live.name != null &&
+          brokenStates.has(live.name) &&
+          (entry.prevStateId == null || live.stateId !== entry.prevStateId)
+        ) {
+          if (entry.mutation) entry.mutationRecord?.confirmMutation(entry.mutation);
+          this.#release(entry, 'live_reconciled');
+          return true;
+        }
+        return false;
+      }
+      if (entry.footprint.size === 0) return false;
+      for (const spec of entry.footprint.values()) {
+        const cellLive = this.#readLiveBlockCell(spec.pos);
+        if (
+          !cellLive?.loaded ||
+          cellLive.name == null ||
+          !spec.expectedStates.includes(cellLive.name) ||
+          (spec.allowedStateIds && (cellLive.stateId == null || !spec.allowedStateIds.has(cellLive.stateId))) ||
+          !Object.entries(spec.expectedProps ?? {}).every(([pk, pv]) => cellLive.properties?.[pk] === pv)
+        ) {
+          return false;
+        }
+      }
+      return this.#completePlacement(entry, true);
+    } finally {
+      this.#reconciling = false;
+    }
+  }
+
+  /**
    * Navigation passability uncertainty ONLY: cleared immediately on matching
    * block_change/multi_block_change even if write lock remains held during pickup.
    */
   isGeometryUncertain(cellOrKey: string | Vec3Like) {
     this.pruneExpired();
     const k = toCellKey(cellOrKey);
+    const held = this.#writes.get(k);
+    if (held?.uncertain) this.#tryLiveReconcileEntry(held);
     const geo = this.#geometryUncertain.get(k);
     if (!geo) return false;
     const curDim = this.#safeBodyDimension();
@@ -1093,6 +1161,31 @@ export class PlacementVerifier {
       this.#geometryUncertain.delete(k);
       this.#syncBlockListener();
       return false;
+    }
+    if (!geo.active && geo.matcher && !this.#pruning && !this.#reconciling) {
+      this.#reconciling = true;
+      let live: { loaded: boolean; stateId: number | null; name: string | null; properties: UnknownRecord } | null = null;
+      try {
+        live = this.#readLiveBlockCell(geo.pos);
+      } finally {
+        this.#reconciling = false;
+      }
+      if (
+        live?.loaded &&
+        geo.matcher({
+          epoch: geo.epoch,
+          dimension: geo.dimension,
+          pos: geo.pos,
+          state: live.name,
+          rawName: live.name,
+          stateId: live.stateId,
+          properties: live.properties,
+        })
+      ) {
+        this.#geometryUncertain.delete(k);
+        this.#syncBlockListener();
+        return false;
+      }
     }
     return true;
   }
@@ -1103,13 +1196,18 @@ export class PlacementVerifier {
   isWriteLocked(cellOrKey: string | Vec3Like) {
     this.pruneExpired();
     const k = toCellKey(cellOrKey);
+    const held = this.#writes.get(k);
+    if (held?.uncertain) this.#tryLiveReconcileEntry(held);
     return this.#writes.has(k) || this.uncertainCells.has(k);
   }
 
   hasActiveWriteFence(mutationRecord?: unknown) {
     this.pruneExpired();
-    for (const entry of this.#writes.values()) {
-      if (entry.mutation && entry.mutationRecord === mutationRecord) return true;
+    for (const entry of [...this.#writes.values()]) {
+      if (entry.mutation && entry.mutationRecord === mutationRecord) {
+        if (entry.uncertain && this.#tryLiveReconcileEntry(entry)) continue;
+        if (this.#writes.has(entry.key)) return true;
+      }
     }
     return false;
   }
@@ -1496,6 +1594,8 @@ export class PlacementVerifier {
       details: { pos: entry.pos, reason: 'write_fence' },
     }));
     for (const key of entry.keys) {
+      const existing = this.#writes.get(key);
+      if (existing?.uncertain) this.#tryLiveReconcileEntry(existing);
       if (this.uncertainCells.has(key)) {
         const err = uncertain(entry.footprint?.get(key)?.pos ?? entry.pos, 'Unreconciled write in this footprint.');
         const details = asRecord(err.details);
@@ -1645,13 +1745,21 @@ export class PlacementVerifier {
     if (tok.countDelta !== -1) return false;
     if (tok.transformed && tok.after !== null) return false;
     if (itemIdentity(tok.before) !== entry.expectedItem) return false;
-    if (tok.synthetic && tok.before?.count !== entry.before) return false;
     if (!inScope(entry, tok)) return false;
     const effectiveSeq = tok.source === 'inventoryReceipt' && tok.invSeq !== undefined
       ? tok.invSeq
       : tok.packetSeq;
     if (effectiveSeq !== undefined && entry.startSeq !== undefined && effectiveSeq <= entry.startSeq) return false;
     if (entry.receiptScope && !Number.isSafeInteger(effectiveSeq)) return false;
+    if (tok.synthetic && tok.before?.count !== entry.before) {
+      const coalescedPostSeq =
+        effectiveSeq !== undefined &&
+        entry.startSeq !== undefined &&
+        effectiveSeq > entry.startSeq &&
+        typeof tok.before?.count === 'number' &&
+        typeof entry.before === 'number';
+      if (!coalescedPostSeq) return false;
+    }
     return true;
   }
 
@@ -1881,26 +1989,31 @@ export class PlacementVerifier {
       const before = this.#debits.get(item);
       const count = body.authoritativeCount(item);
       this.#debits.set(item, count);
-      if (before !== undefined && count === before - 1) {
+      if (before !== undefined && count < before) {
         const packetSeq = typeof packet.seq === 'number' && Number.isSafeInteger(packet.seq) ? packet.seq : undefined;
-        this.#unclaimedInvTokens.push({
-          slot: null,
-          item,
-          before: { name: item, count: before },
-          after: count > 0 ? { name: item, count } : null,
-          countDelta: -1,
-          damageDelta: null,
-          transformed: count === 0,
-          epoch: packet.epoch,
-          ...(packet.dimension !== undefined ? { dimension: packet.dimension } : {}),
-          source: 'serverInventory',
-          invSeq: packetSeq,
-          packetSeq,
-          hasPacketSeq: packetSeq !== undefined,
-          synthetic: true,
-          _tokenId: ++this.#externalTokenSeq,
-          used: false,
-        });
+        const steps = before - count;
+        for (let i = 0; i < steps; i++) {
+          const beforeCount = before - i;
+          const afterCount = beforeCount - 1;
+          this.#unclaimedInvTokens.push({
+            slot: null,
+            item,
+            before: { name: item, count: beforeCount },
+            after: afterCount > 0 ? { name: item, count: afterCount } : null,
+            countDelta: -1,
+            damageDelta: null,
+            transformed: afterCount === 0,
+            epoch: packet.epoch,
+            ...(packet.dimension !== undefined ? { dimension: packet.dimension } : {}),
+            source: 'serverInventory',
+            invSeq: packetSeq,
+            packetSeq,
+            hasPacketSeq: packetSeq !== undefined,
+            synthetic: true,
+            _tokenId: ++this.#externalTokenSeq,
+            used: false,
+          });
+        }
       }
       group.sort((a, b) => a.writeSeq - b.writeSeq);
       for (const entry of group) this.#completePlacement(entry);

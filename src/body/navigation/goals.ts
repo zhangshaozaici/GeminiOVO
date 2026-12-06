@@ -1015,7 +1015,8 @@ function worldTop(t: GoalTerrainLike | undefined): number {
   return (game?.minY ?? DEFAULT_MIN_Y) + (game?.height ?? DEFAULT_WORLD_HEIGHT);
 }
 
-const skyPasses = (b: GoalBlockLike) => Boolean(b.loaded && !b.fenced && !b.isWater && !b.isHazard && !b.shapes?.length);
+const skyPasses = (b: GoalBlockLike) =>
+  Boolean(b.loaded && !b.fenced && !b.isWater && !b.isHazard && (!b.shapes?.length || b.isFoliageObstacle));
 function getSkyColumnMap(t: GoalTerrainLike | undefined, caches?: WeakMap<object, Map<string, number>>): Map<string, number> | null {
   if (!caches || !t || typeof t !== 'object' || t._isCachedSnapshot !== true || t._hasEdits) return null;
   let map = caches.get(t);
@@ -1035,6 +1036,7 @@ function hasFencePredicates(t: GoalTerrainLike): boolean {
   );
 }
 function columnTopSolidY(x: number, z: number, t: GoalTerrainLike, caches?: WeakMap<object, Map<string, number>>): number {
+  if (typeof t.columnTopSolidY === 'function') return t.columnTopSolidY(x, z);
   const k = `${x},${z}`;
   const cache = getSkyColumnMap(t, caches);
   if (cache?.has(k)) return cache.get(k)!;
@@ -1087,6 +1089,9 @@ function columnTopSolidY(x: number, z: number, t: GoalTerrainLike, caches?: Weak
 function openSky(p: GoalVec3, t: GoalTerrainLike | undefined, caches?: WeakMap<object, Map<string, number>>): boolean {
   if (!t) return false;
   const head = Math.floor(p.y + 1.62);
+  if (typeof t.columnTopSolidY === 'function') {
+    return t.columnTopSolidY(Math.floor(p.x), Math.floor(p.z)) < head;
+  }
   if (getSkyColumnMap(t, caches)) {
     const highest = columnTopSolidY(Math.floor(p.x), Math.floor(p.z), t, caches);
     return highest < head;

@@ -14,7 +14,7 @@ import { computeVitalExitTimeoutMs } from '../autonomy/vital-policy.js';
 import { shouldAllowReflexEat } from '../autonomy/maintenance-policy.js';
 import { ANCHOR_KINDS, AUTONOMY_TIERS as T } from '../autonomy-stack.js';
 import { resolveAttackCooldownMs } from '../combat/melee.js';
-import { chooseBetterArmor } from '../combat/defense-planner.js';
+import { chooseBetterArmor, RECOVERED_HP } from '../combat/defense-planner.js';
 import { buildFullCombatKit, createCombatEpisodeStore, evaluateDefenseIntent } from '../combat/defense-adapter.js';
 import type { CombatDecision, StepEvaluator } from '../combat/types.js';
 import { isCreeperFusing, rangedMaxRangeFor } from '../combat/targeting.js';
@@ -865,6 +865,12 @@ export class DriverReflexObserver {
     const rawEncounter: unknown = typeof previewFn === 'function' ? Reflect.apply(previewFn, s.combat, []) : undefined;
     const encounterDecision = isCombatDecision(rawEncounter) ? rawEncounter : undefined;
     const stepEvaluator = isStepEvaluator(this.driver.combatStepEvaluator) ? this.driver.combatStepEvaluator : undefined;
+    const hpNow = bot.health ?? 20;
+    if (hpNow >= RECOVERED_HP || (!s.combat && threatSample.threats.length === 0)) {
+      this.driver.autonomy.recordCombatRecovery?.(false, this.driver.epoch, this.driver.stopGeneration);
+    }
+    const localSectionRev = threatSample.scope?.localSectionRev ?? this.driver.worldQuery?.localSectionRev?.(pos, 1) ?? 0;
+    const retreatBlocked = this.driver.autonomy.isRetreatSuppressed?.(pos, localSectionRev, this.driver.epoch, now) ?? false;
     const plan: DefensePlanLike = evaluateDefenseIntent({
       threatSample, pos, terrain, liveEntities: bot.entities, entitiesByName: defs,
       kit, episodeStore, armorUpgrade, defensiveEditAllowance: this.driver.profile?.defensiveEditAllowance ?? 0,
@@ -875,6 +881,8 @@ export class DriverReflexObserver {
       velocity: bot.entity?.velocity, yaw: bot.entity?.yaw, onGround: bot.entity?.onGround,
       inWater: Boolean(bot.entity?.isInWater || terrain.at(pos).isWater), airSupply: threatSample?.airSupply,
       recovering: this.driver.autonomy.combatRecovering(this.driver.epoch, this.driver.stopGeneration),
+      retreatBlocked,
+      hasCombatLease: Boolean(s.combat),
     });
     const focus = plan.decision.target;
     if (focus?.los) {
@@ -896,13 +904,19 @@ export class DriverReflexObserver {
       if (!foregroundActive) return true;
       if (!e) return false;
       if (recent.has(e.id)) return true;
-      if (e.name === 'creeper' && (e.fusing || distance(e.pos, pos) <= 6)) return true;
+      if (e.name === 'creeper' && (e.fusing || distance(e.pos, pos) <= 4.5)) return true;
       const d = distance(e.pos, pos);
-      if (e.isRanged || isRangedThreatEntity(e)) return d <= Math.max(16, rangedMaxRangeFor(e.name)) && e.hasLineOfSight === true;
-      return d <= 6 && e.hasLineOfSight === true;
+      if (e.isRanged || isRangedThreatEntity(e)) {
+        return (d <= 12 || threatSample.projectiles.length > 0) && e.hasLineOfSight === true;
+      }
+      return d <= 4.0 && e.hasLineOfSight === true;
     };
     const idleMaintenance = Boolean(idleCheckpoint) && !foregroundActive && !returning && !this.driver.stopLatch.halted &&
       !s.activeWrite && !threatSample.damageWindow.totalLoss;
+    const fuseControlledForEncounter = Boolean(
+      !s.combat && this.driver.autoDefend && plan.decision.controlled &&
+      (plan.reason === 'creeper_fuse' || plan.decision.emergency?.kind === 'creeper_fuse')
+    );
     if (plan.action === 'equip_totem' && plan.slot != null && !bot.currentWindow && !this.driver.prepared) {
       add(T.THREAT_RESPONSE, 'mc.equip', {
         item: 'totem_of_undying', slot: plan.slot, destination: 'off-hand',
@@ -911,37 +925,53 @@ export class DriverReflexObserver {
       add(T.THREAT_RESPONSE, 'mc.attack', {
         entityId: plan.entityId, target: plan.targetName ?? 'fireball', mode: 'melee', radius: 5, maxHits: 1, timeoutMs: 1200,
       }, { urgent: true, safeOnly: true, reason: plan.reason ?? 'deflect_projectile', targetId: plan.entityId });
-    } else if (plan.action === 'shield_block') {
+    } else if (plan.action === 'shield_block' && !fuseControlledForEncounter) {
       add(T.THREAT_RESPONSE, 'mc.use', {
         via: 'held', hand: 'off', gesture: 'hold', holdMs: plan.holdMs ?? 500, aim: plan.aim,
       }, { urgent: true, safeOnly: true, reason: plan.reason ?? undefined, targetId: plan.targetId });
-    } else if ((plan.disposition === 'break_contact' || plan.disposition === 'take_cover') && (plan.retreatTo || plan.awayFrom)) {
-      add(T.THREAT_RESPONSE, 'mc.move', {
-        ...(plan.retreatTo ? { to: plan.retreatTo } : { awayFrom: plan.awayFrom, distance: 8 }),
-        route: plan.defensiveEditAllowed ? 'wilderness' : 'safe',
-        maxPlace: plan.defensiveEditAllowed ? (this.driver.profile?.defensiveEditAllowance ?? 0) : 0,
-        timeoutMs: 6000,
-      }, {
-        urgent: true, bypassWorkLeash: true, rangedOrigins: plan.rangedOrigins,
-        preferCover: Boolean(plan.rangedOrigins?.length || plan.disposition === 'take_cover'), reason: plan.reason ?? undefined, targetId: plan.targetId,
-      });
+    } else if ((plan.disposition === 'break_contact' || plan.disposition === 'take_cover') && !fuseControlledForEncounter && (plan.retreatTo || plan.awayFrom)) {
+      const distantUndergearedTravel = Boolean(
+        foregroundActive &&
+        plan.reason === 'undergeared' &&
+        !plan.decision.emergency &&
+        recent.size === 0 &&
+        threatSample.damageWindow.totalLoss === 0 &&
+        plan.decision.snapshot.contacts.every((c) => c.dist > (c.profile.ranged ? 12 : 6))
+      );
+      if (!distantUndergearedTravel) {
+        add(T.THREAT_RESPONSE, 'mc.move', {
+          ...(plan.retreatTo ? { to: plan.retreatTo } : { awayFrom: plan.awayFrom, distance: 8 }),
+          route: plan.defensiveEditAllowed ? 'wilderness' : 'safe',
+          maxPlace: plan.defensiveEditAllowed ? (this.driver.profile?.defensiveEditAllowance ?? 0) : 0,
+          timeoutMs: 6000,
+        }, {
+          urgent: true, bypassWorkLeash: true, rangedOrigins: plan.rangedOrigins,
+          preferCover: Boolean(plan.rangedOrigins?.length || plan.disposition === 'take_cover'), reason: plan.reason ?? undefined, targetId: plan.targetId,
+        });
+      }
     } else if (plan.disposition === 'equip_shield' && plan.slot != null && !bot.currentWindow && !this.driver.prepared && !s.combat) {
       const args: UnknownRecord = { slot: plan.slot, destination: 'off-hand' };
-      if (plan.reason === 'ranged_need_shield') {
-        add(T.THREAT_RESPONSE, 'mc.equip', args, { safeOnly: true, targetId: plan.targetId, reason: plan.reason });
-      } else if (idleMaintenance || plan.decision.snapshot.contacts.length) {
-        return { id: 'mc.equip', args, extra: { safeOnly: true, urgent: !idleMaintenance, reason: plan.reason ?? undefined, ruleId: 'reflex_equip_shield' } };
+      if (plan.reason === 'ranged_need_shield' || plan.reason === 'combat_need_shield') {
+        const target = entities.find(e => e.id === plan.targetId);
+        if (!foregroundActive || !target || foregroundCalmGate(target)) {
+          add(T.THREAT_RESPONSE, 'mc.equip', args, { safeOnly: true, urgent: true, targetId: plan.targetId, reason: plan.reason });
+        }
+      } else if (idleMaintenance || (!foregroundActive && plan.decision.snapshot.contacts.length)) {
+        return { id: 'mc.equip', args, extra: { safeOnly: true, urgent: false, reason: plan.reason ?? undefined, ruleId: 'reflex_equip_shield' } };
       }
     }
-    if (plan.disposition === 'fight' && this.driver.autoDefend && !s.combat) {
-      const target = entities.find(e => e.id === plan.targetId);
+    if ((plan.disposition === 'fight' || fuseControlledForEncounter) && this.driver.autoDefend && !s.combat) {
+      const target = entities.find(e => e.id === plan.targetId) ?? entities.find(e => e.fusing);
       if (target && !isPlayerEntity(target) && !isNonCombatEntity(target) &&
-          (target.hasLineOfSight === true || recent.has(target.id)) && foregroundCalmGate(target)) {
+          (target.hasLineOfSight === true || recent.has(target.id) || target.fusing) && foregroundCalmGate(target)) {
         const rangedCapable = Boolean(kit.hasRangedWeapon && kit.hasAmmo);
+        const recentIds = [...recent];
         add(T.COMBAT_DEFENSE, 'mc.attack',
           {
-            entityId: target.id, target: target.name, mode: 'auto', radius: Math.min(16, Math.max(3, Math.ceil(distance(pos, target.pos) + 1))),
+            entityId: target.id, target: target.name, mode: 'auto',
+            radius: Math.max(12, Math.ceil(distance(pos, target.pos) + 4)),
             maxHits: 12, timeoutMs: 8000,
+            ...(recentIds.length > 0 && { recentAttackers: recentIds }),
           },
           { targetId: target.id, target: target.name, reason: plan.reason ?? undefined, ...(rangedCapable && { rangedCapable: true }) });
       }
@@ -990,7 +1020,7 @@ export class DriverReflexObserver {
       this.applyDefensePlan(add, s, bot, plan, { entities, recent, threatSample, kit });
     }
     const { accepted, proposal } = this.driver.autonomy.evaluate({ obs: candidates, epoch, stopGeneration, sampleAt: now, ...this.activeReflexOwner(s) });
-    if (!accepted || !proposal || (proposal.tier !== T.THREAT_RESPONSE && proposal.tier !== T.VITAL_ESCAPE)) return null;
+    if (!accepted || !proposal || (proposal.tier !== T.THREAT_RESPONSE && proposal.tier !== T.VITAL_ESCAPE && proposal.tier !== T.COMBAT_DEFENSE)) return null;
     return this.stampReflex(s, proposal, candidates);
   }
 

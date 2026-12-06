@@ -250,17 +250,25 @@ export function* parkourEdges(
   const hasAtXYZ = typeof t.atXYZ === 'function';
   const hasSurfaceXYZ = typeof t.surfaceAtXYZ === 'function';
   const target = host.goal?.point ?? host.goal?.targets?.[0] ?? null;
-  const nearTarget = target ? Math.hypot(target.x - from.x, target.y - from.y, target.z - from.z) <= 6 : false;
+  const nearTarget = target ? Math.hypot(target.x - from.x, target.y - from.y, target.z - from.z) <= 8 : false;
+  const readSurf = (cx: number, cy: number, cz: number): number | null =>
+    hasSurfaceXYZ ? t.surfaceAtXYZ!(cx, cy, cz) : t.surfaceAt({ x: cx, y: cy, z: cz });
   const blockedDirections: Array<[number, number]> = [];
   for (const [dx, dz] of directions) {
-    const nx = from.x + dx, nz = from.z + dz;
+    const nx = Math.floor(from.x + dx), nz = Math.floor(from.z + dz);
     const b1 = hasAtXYZ ? t.atXYZ!(nx, fy + 1, nz) : t.at({ x: nx, y: fy + 1, z: nz });
     const b0 = hasAtXYZ ? t.atXYZ!(nx, fy, nz) : t.at({ x: nx, y: fy, z: nz });
     const blocked = b1.isFullBlock || (checkLow && b0.isFullBlock);
-    const y = blocked ? null : (hasSurfaceXYZ ? t.surfaceAtXYZ!(Math.floor(nx), fy, Math.floor(nz)) : t.surfaceAt({ x: nx, y: from.y, z: nz }));
-    if (y === null || Math.abs(y - from.y) > 0.25) {
-      blockedDirections.push([dx, dz]);
-    }
+    const y0 = blocked ? null : readSurf(nx, fy, nz);
+    if (y0 !== null && Math.abs(y0 - from.y) <= 0.25 && !b0.isWater) continue;
+    // Skip normal 1-block uphill/downhill slopes and 2-high solid walls; only trigger parkour on actual gaps/drops/hazards/vaults
+    const yUp = readSurf(nx, fy + 1, nz);
+    if (yUp !== null && yUp - from.y > 0.25 && yUp - from.y <= 1.25 && !b1.isWater) continue;
+    const bBelow = hasAtXYZ ? t.atXYZ!(nx, fy - 1, nz) : t.at({ x: nx, y: fy - 1, z: nz });
+    const yDn = readSurf(nx, fy - 1, nz);
+    if (yDn !== null && from.y - yDn > 0.25 && from.y - yDn <= 1.25 && !bBelow.isWater) continue;
+    if (b0.isFullBlock && b1.isFullBlock && (naturalYielded ?? 0) > 2) continue;
+    blockedDirections.push([dx, dz]);
   }
   if (naturalYielded !== 0 && blockedDirections.length === 0 && !nearTarget) return;
   if (blockedDirections.length > 0 && target && (naturalYielded ?? 0) > 1 && !nearTarget) {

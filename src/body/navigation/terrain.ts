@@ -34,6 +34,7 @@ import type {
   TerrainCellDesc,
   TerrainSourceLike,
   TerrainViewLike,
+  TrackedChangesLike,
   Vec2XZLike,
   Vec3Like,
   WorldColumnCacheHint,
@@ -170,6 +171,18 @@ const SC_CHUNK_SPAN = 4194304;   // 2^22
 const SC_SECY_OFFSET = 256;      // 2^8  -> covers secY in [-256, 255] (y in [-4096, 4095])
 const SC_SECY_SPAN = 512;        // 2^9  -> max key = 2^53 - 1 = Number.MAX_SAFE_INTEGER
 
+const COL2D_OFFSET = 33554432; // 2^25 -> covers x, z in [-33554432, 33554431] (> MC +-30M)
+const COL2D_SPAN = 67108864;   // 2^26 -> max key = 2^52 - 1 < Number.MAX_SAFE_INTEGER
+
+export function colKey2D(x: number, z: number): number | string {
+  const ux = x + COL2D_OFFSET;
+  const uz = z + COL2D_OFFSET;
+  if (ux >= 0 && ux < COL2D_SPAN && uz >= 0 && uz < COL2D_SPAN && Number.isInteger(x) && Number.isInteger(z)) {
+    return ux * COL2D_SPAN + uz;
+  }
+  return `${x},${z}`;
+}
+
 export function subchunkKey(cx: number, secY: number, cz: number): number | string {
   const ux = cx + SC_CHUNK_OFFSET;
   const uz = cz + SC_CHUNK_OFFSET;
@@ -193,7 +206,7 @@ export interface ChangesAabb {
   maxZ: number;
 }
 
-export function computeChangesAabb(changes: Map<string, TerrainCellDesc> | null | undefined): ChangesAabb | null {
+export function computeChangesAabb(changes: TrackedChangesLike | null | undefined): ChangesAabb | null {
   if (!changes?.size) return null;
   let minX = Infinity, maxX = -Infinity;
   let minY = Infinity, maxY = -Infinity;
@@ -227,6 +240,205 @@ export function extendChangesAabb(prev: ChangesAabb | null | undefined, x: numbe
   };
 }
 
+interface PersistentEditEntry {
+  readonly key: string;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly colInt: number | string;
+  readonly colStr: string;
+  readonly block: TerrainCellDesc;
+}
+
+const PERSISTENT_FLAT_DEPTH = 24;
+
+function parseCellCoords(k: string): { x: number; y: number; z: number } | null {
+  const first = k.indexOf(',');
+  const last = k.lastIndexOf(',');
+  if (first <= 0 || last <= first) return null;
+  const x = Number(k.slice(0, first));
+  const y = Number(k.slice(first + 1, last));
+  const z = Number(k.slice(last + 1));
+  return Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) ? { x, y, z } : null;
+}
+
+/**
+ * Immutable structural-sharing edit map for A* search states.
+ * Avoids cloning Map/Set per edit edge and supports allocation-free integer getXYZ().
+ */
+export class PersistentEditMap implements TrackedChangesLike {
+  readonly parent: PersistentEditMap | null;
+  readonly delta: readonly PersistentEditEntry[];
+  readonly size: number;
+  readonly depth: number;
+  readonly _aabb: ChangesAabb | null;
+  readonly _changedColKeys: ReadonlySet<number | string>;
+  private _changedColsCache: Set<string> | null = null;
+  private _flat: Map<string, TerrainCellDesc> | null = null;
+
+  private constructor(
+    parent: PersistentEditMap | null,
+    delta: readonly PersistentEditEntry[],
+    size: number,
+    depth: number,
+    aabb: ChangesAabb | null,
+    changedColKeys: ReadonlySet<number | string>,
+  ) {
+    this.parent = parent;
+    this.delta = delta;
+    this.size = size;
+    this.depth = depth;
+    this._aabb = aabb;
+    this._changedColKeys = changedColKeys;
+  }
+
+  get _changedCols(): ReadonlySet<string> {
+    if (!this._changedColsCache) {
+      const cols = new Set<string>();
+      for (let cur: PersistentEditMap | null = this; cur; cur = cur.parent) {
+        for (let i = 0; i < cur.delta.length; i++) cols.add(cur.delta[i].colStr);
+      }
+      this._changedColsCache = cols;
+    }
+    return this._changedColsCache;
+  }
+
+  static fromMap(map: TrackedChangesLike): PersistentEditMap {
+    if (map instanceof PersistentEditMap) return map;
+    const entries: PersistentEditEntry[] = [];
+    let aabb: ChangesAabb | null = null;
+    const colKeys = new Set<number | string>();
+    for (const [k, block] of map) {
+      const c = parseCellCoords(k);
+      if (!c) continue;
+      const colInt = colKey2D(c.x, c.z);
+      colKeys.add(colInt);
+      aabb = extendChangesAabb(aabb, c.x, c.y, c.z);
+      entries.push({ key: k, x: c.x, y: c.y, z: c.z, colInt, colStr: `${c.x},${c.z}`, block });
+    }
+    return new PersistentEditMap(null, entries, entries.length, 1, aabb, colKeys);
+  }
+
+  static extend(
+    base: TrackedChangesLike | null | undefined,
+    updates: ReadonlyMap<string, TerrainCellDesc>,
+  ): PersistentEditMap {
+    const parent = base?.size ? PersistentEditMap.fromMap(base) : null;
+    const entries: PersistentEditEntry[] = [];
+    let aabb: ChangesAabb | null = parent ? parent._aabb : null;
+    let addedUnique = 0;
+    let colSet: Set<number | string> | null = null;
+    const parentCols = parent?._changedColKeys ?? null;
+    for (const [k, block] of updates) {
+      const c = parseCellCoords(k);
+      if (!c) continue;
+      const colInt = colKey2D(c.x, c.z);
+      if (!parentCols || !parentCols.has(colInt)) {
+        if (!colSet) colSet = new Set<number | string>(parentCols ?? undefined);
+        colSet.add(colInt);
+      }
+      aabb = extendChangesAabb(aabb, c.x, c.y, c.z);
+      if (!parent || !parent.has(k)) addedUnique++;
+      entries.push({ key: k, x: c.x, y: c.y, z: c.z, colInt, colStr: `${c.x},${c.z}`, block });
+    }
+    const size = (parent?.size ?? 0) + addedUnique;
+    const depth = (parent?.depth ?? 0) + 1;
+    const changedColKeys: ReadonlySet<number | string> = colSet ?? parentCols ?? new Set<number | string>();
+    return new PersistentEditMap(parent, entries, size, depth, aabb, changedColKeys);
+  }
+
+  private materialize(): Map<string, TerrainCellDesc> {
+    if (!this._flat) {
+      const flat = new Map<string, TerrainCellDesc>();
+      const chain: PersistentEditMap[] = [];
+      for (let cur: PersistentEditMap | null = this; cur; cur = cur.parent) chain.push(cur);
+      for (let ci = chain.length - 1; ci >= 0; ci--) {
+        const d = chain[ci].delta;
+        for (let i = 0; i < d.length; i++) flat.set(d[i].key, d[i].block);
+      }
+      this._flat = flat;
+    }
+    return this._flat;
+  }
+
+  get(k: string): TerrainCellDesc | undefined {
+    if (this.depth > PERSISTENT_FLAT_DEPTH) return this.materialize().get(k);
+    for (let cur: PersistentEditMap | null = this; cur; cur = cur.parent) {
+      const d = cur.delta;
+      for (let i = d.length - 1; i >= 0; i--) {
+        if (d[i].key === k) return d[i].block;
+      }
+    }
+    return undefined;
+  }
+
+  has(k: string): boolean {
+    return this.get(k) !== undefined;
+  }
+
+  getXYZ(x: number, y: number, z: number): TerrainCellDesc | undefined {
+    const aabb = this._aabb;
+    if (aabb && (x < aabb.minX || x > aabb.maxX || y < aabb.minY || y > aabb.maxY || z < aabb.minZ || z > aabb.maxZ)) {
+      return undefined;
+    }
+    if (this.depth > PERSISTENT_FLAT_DEPTH) return this.materialize().get(`${x},${y},${z}`);
+    for (let cur: PersistentEditMap | null = this; cur; cur = cur.parent) {
+      const d = cur.delta;
+      for (let i = d.length - 1; i >= 0; i--) {
+        const e = d[i];
+        if (e.x === x && e.y === y && e.z === z) return e.block;
+      }
+    }
+    return undefined;
+  }
+
+  forEachLocal(
+    cx: number,
+    cy: number,
+    cz: number,
+    cb: (code: number, dx: number, dy: number, dz: number, block: TerrainCellDesc) => void,
+  ): void {
+    const aabb = this._aabb;
+    if (aabb && (aabb.maxX < cx - 1 || aabb.minX > cx + 1 || aabb.maxY < cy - 1 || aabb.minY > cy + 2 || aabb.maxZ < cz - 1 || aabb.minZ > cz + 1)) {
+      return;
+    }
+    // 3 * 4 * 3 = 36 possible cells around (cx, cy, cz): deduplicate overwrites using two 30-bit masks.
+    let seenLo = 0;
+    let seenHi = 0;
+    for (let cur: PersistentEditMap | null = this; cur; cur = cur.parent) {
+      const d = cur.delta;
+      for (let i = d.length - 1; i >= 0; i--) {
+        const e = d[i];
+        const dx = e.x - cx;
+        if (dx < -1 || dx > 1) continue;
+        const dy = e.y - cy;
+        if (dy < -1 || dy > 2) continue;
+        const dz = e.z - cz;
+        if (dz < -1 || dz > 1) continue;
+        const code = ((dx + 1) * 4 + (dy + 1)) * 3 + (dz + 1);
+        if (code < 30) {
+          const bit = 1 << code;
+          if (seenLo & bit) continue;
+          seenLo |= bit;
+        } else {
+          const bit = 1 << (code - 30);
+          if (seenHi & bit) continue;
+          seenHi |= bit;
+        }
+        cb(code, dx, dy, dz, e.block);
+      }
+    }
+  }
+
+  *keys(): IterableIterator<string> {
+    yield* this.materialize().keys();
+  }
+
+  *[Symbol.iterator](): IterableIterator<[string, TerrainCellDesc]> {
+    yield* this.materialize()[Symbol.iterator]();
+  }
+}
+
 export interface SubchunkEntry {
   cx: number;
   secY: number;
@@ -252,13 +464,27 @@ function computeSubchunkFlags(v: TerrainCellDesc | null | undefined): number {
   return f;
 }
 
+export interface SurfaceChunkEntry {
+  cx: number;
+  cz: number;
+  rev: number;
+  heights: Int16Array;
+  valid: Uint8Array;
+}
+
+const SURFACE_UNLOADED_SENTINEL = 32767;
+const SURFACE_NONE_SENTINEL = -32768;
+
+const skyPassesBlock = (b: TerrainCellDesc): boolean =>
+  Boolean(b.loaded && !b.fenced && !b.isWater && !b.isHazard && (!b.shapes?.length || b.isFoliageObstacle));
+
 export class SubchunkCache {
   maxSubchunks: number;
   entries: Map<number | string, SubchunkEntry>;
   hits: number;
   misses: number;
 
-  constructor(maxSubchunks = 512) {
+  constructor(maxSubchunks = 2048) {
     this.maxSubchunks = maxSubchunks;
     this.entries = new Map();
     this.hits = 0;
@@ -308,15 +534,31 @@ export class SubchunkCache {
     return existing;
   }
 
-  invalidatePos(x: number, y: number, z: number): boolean {
-    const cx = Math.floor(x) >> 4;
-    const secY = Math.floor(y) >> 4;
-    const cz = Math.floor(z) >> 4;
+  invalidatePos(x: number, y: number, z: number, prevRev?: number, nextRev?: number, sameEpochBase?: number): boolean {
+    const fx = Math.floor(x);
+    const fy = Math.floor(y);
+    const fz = Math.floor(z);
+    const cx = fx >> 4;
+    const secY = fy >> 4;
+    const cz = fz >> 4;
     const sk = subchunkKey(cx, secY, cz);
     const existing = this.entries.get(sk);
     if (!existing) return false;
-    existing.rev = -1;
-    this.entries.delete(sk);
+    const idx = ((fy & 15) << 8) | ((fz & 15) << 4) | (fx & 15);
+    existing.flags[idx] &= ~SC_BIT_CACHED;
+    existing.descs[idx] = undefined;
+    if (nextRev !== undefined) {
+      if (prevRev !== undefined && existing.rev === prevRev) {
+        existing.rev = nextRev;
+      } else if (
+        sameEpochBase !== undefined &&
+        existing.rev >= sameEpochBase &&
+        existing.rev < sameEpochBase + 4294967296 &&
+        nextRev >= existing.rev
+      ) {
+        existing.rev = nextRev;
+      }
+    }
     return true;
   }
 
@@ -491,6 +733,8 @@ export class TerrainView implements TerrainViewLike {
   states: Map<number, TerrainCellDesc>;
   sectionIndex: SectionIndexLike | null;
   subchunkCache: SubchunkCache | null;
+  _surfaceHeightCache: Map<number | string, SurfaceChunkEntry> | null;
+  _snapSurfaceCache?: Map<number | string, number>;
   _maxSubchunks: number;
   _localColRevs: Map<string, number>;
   _localSubchunkRevs: Map<number | string, number>;
@@ -504,6 +748,7 @@ export class TerrainView implements TerrainViewLike {
   _hasEdits?: boolean;
   _changedCols?: Set<string>;
   hasRead?: (p: Vec3Like) => boolean;
+  readStateId?: (p: Vec3Like) => number | null;
   hasReadColumn?: (p: Vec2XZLike) => boolean;
 
   constructor(
@@ -549,14 +794,16 @@ export class TerrainView implements TerrainViewLike {
     this.states = stateMap;
     const sourceWq = typeof source?.worldQuery === 'function' ? source.worldQuery() : source?.worldQuery;
     this.sectionIndex = opts?.sectionIndex ?? sourceWq?.sectionIndex ?? source?.session?.worldQuery?.sectionIndex ?? null;
-    this._maxSubchunks = typeof opts?.maxSubchunks === 'number' && opts.maxSubchunks > 0 ? Math.floor(opts.maxSubchunks) : 512;
+    this._maxSubchunks = typeof opts?.maxSubchunks === 'number' && opts.maxSubchunks > 0 ? Math.floor(opts.maxSubchunks) : 2048;
     this._localColRevs = new Map();
     this._localSubchunkRevs = new Map();
     this._localColSubchunkKeys = new Map();
     this._localSubchunkSeq = 0;
     this._localClearEpoch = 0;
     this._localRevVersion = 0;
-    this.subchunkCache = opts?.subchunkCache ?? (this._getWorld() !== null ? new SubchunkCache(this._maxSubchunks) : null);
+    const hasWorld = this._getWorld() !== null;
+    this.subchunkCache = opts?.subchunkCache ?? (hasWorld ? new SubchunkCache(this._maxSubchunks) : null);
+    this._surfaceHeightCache = hasWorld ? new Map() : null;
   }
 
   _getSectionIndex(): SectionIndexLike | null {
@@ -596,6 +843,8 @@ export class TerrainView implements TerrainViewLike {
     const cx = fx >> 4, secY = fy >> 4, cz = fz >> 4;
     const ck = `${cx},${cz}`;
     const sk = subchunkKey(cx, secY, cz);
+    const prevLocalRev = this._peekLocalSubchunkRev(cx, secY, cz);
+    const prevLocalColRev = this._localClearEpoch * 4294967296 + this.localColRev(cx, cz);
     this._localColRevs.set(ck, (this._localColRevs.get(ck) ?? 0) + 1);
     this._localSubchunkRevs.set(sk, ++this._localSubchunkSeq);
     let set = this._localColSubchunkKeys.get(ck);
@@ -605,7 +854,39 @@ export class TerrainView implements TerrainViewLike {
     }
     set.add(sk);
     this._localRevVersion++;
-    return this.subchunkCache ? this.subchunkCache.invalidatePos(fx, fy, fz) : false;
+    const nextLocalRev = this._peekLocalSubchunkRev(cx, secY, cz);
+    const nextLocalColRev = this._localClearEpoch * 4294967296 + this.localColRev(cx, cz);
+    const secIdx = this._getSectionIndex();
+    if (this._surfaceHeightCache) {
+      const hEntry = this._surfaceHeightCache.get(colKey2D(cx, cz));
+      if (hEntry) {
+        hEntry.valid[((fz & 15) << 4) | (fx & 15)] = 0;
+        if (secIdx) {
+          const epochBase = secIdx.clearEpoch ? secIdx.clearEpoch * 4294967296 : 0;
+          const curColRev = epochBase + secIdx.getColumnRev(cx, cz);
+          if (curColRev > 0 && hEntry.rev >= epochBase && hEntry.rev < epochBase + 4294967296 && curColRev >= hEntry.rev) {
+            hEntry.rev = curColRev;
+          }
+        } else if (hEntry.rev === prevLocalColRev) {
+          hEntry.rev = nextLocalColRev;
+        }
+      }
+    }
+    if (!this.subchunkCache) return false;
+    if (secIdx) {
+      const hasSubRev = typeof secIdx.getSubchunkRev === 'function' || typeof secIdx.ensureSubchunkRev === 'function';
+      const epochBase = secIdx.clearEpoch ? secIdx.clearEpoch * 4294967296 : 0;
+      const curRev = epochBase + (hasSubRev
+        ? (secIdx.getSubchunkRev ? secIdx.getSubchunkRev(cx, secY, cz) : secIdx.ensureSubchunkRev!(cx, secY, cz))
+        : secIdx.getColumnRev(cx, cz));
+      return this.subchunkCache.invalidatePos(
+        fx, fy, fz,
+        curRev > 0 ? curRev - 1 : undefined,
+        curRev > 0 ? curRev : undefined,
+        curRev > 0 ? epochBase : undefined,
+      );
+    }
+    return this.subchunkCache.invalidatePos(fx, fy, fz, prevLocalRev, nextLocalRev);
   }
 
   invalidateColumn(cx: number, cz: number): number {
@@ -619,6 +900,7 @@ export class TerrainView implements TerrainViewLike {
       this._localColSubchunkKeys.delete(ck);
     }
     this._localRevVersion++;
+    this._surfaceHeightCache?.delete(colKey2D(icx, icz));
     return this.subchunkCache ? this.subchunkCache.invalidateColumn(icx, icz) : 0;
   }
 
@@ -629,7 +911,140 @@ export class TerrainView implements TerrainViewLike {
     this._localSubchunkSeq = 0;
     this._localClearEpoch++;
     this._localRevVersion++;
+    this._surfaceHeightCache?.clear();
     this.subchunkCache?.clear();
+  }
+
+  _worldVerticalBounds(): { minY: number; top: number } {
+    const game = this.source?.game ?? this.source?.session?.bot?.game;
+    const minY = game?.minY ?? DEFAULT_MIN_Y;
+    const height = game?.height ?? DEFAULT_WORLD_HEIGHT;
+    return { minY, top: minY + height };
+  }
+
+  _hasActiveFencePredicates(): boolean {
+    const hasPred = Boolean(
+      this.isCellUncertain ||
+      this.isNavBlockedFn ||
+      this.isWriteFencedFn ||
+      this._isNavBlockedKeyFn ||
+      this.isNavBlocked !== TerrainView.prototype.isNavBlocked ||
+      this.isWriteFenced !== TerrainView.prototype.isWriteFenced,
+    );
+    if (!hasPred) return false;
+    return !this.hasActiveNavFencesFn || Boolean(this.hasActiveNavFencesFn());
+  }
+
+  columnTopSolidY(x: number, z: number): number {
+    const fx = Math.floor(x);
+    const fz = Math.floor(z);
+    const { minY, top } = this._worldVerticalBounds();
+    const hasCustomAt = this.at !== TerrainView.prototype.at && this.at !== this._fenceOverrideAt && !this._isCachedSnapshot;
+    const activeFences = this._hasActiveFencePredicates();
+    const canUseSnapCache = Boolean(this._snapSurfaceCache && !this._hasEdits && !activeFences && !hasCustomAt);
+    const col2d = canUseSnapCache ? colKey2D(fx, fz) : null;
+    if (canUseSnapCache && col2d !== null) {
+      const hit = this._snapSurfaceCache!.get(col2d);
+      if (hit !== undefined) return hit;
+    }
+
+    const world = (!this._hasEdits && !activeFences && !hasCustomAt) ? this._getWorld() : null;
+    const cx = fx >> 4;
+    const cz = fz >> 4;
+    const cellIdx = ((fz & 15) << 4) | (fx & 15);
+    let persistEntry: SurfaceChunkEntry | null = null;
+    if (world && this._surfaceHeightCache) {
+      const secIdx = this._getSectionIndex();
+      const colRev = secIdx
+        ? (secIdx.clearEpoch ? secIdx.clearEpoch * 4294967296 : 0) + (secIdx.ensureColumnRev ? secIdx.ensureColumnRev(cx, cz) : secIdx.getColumnRev(cx, cz))
+        : this._localClearEpoch * 4294967296 + this.localColRev(cx, cz);
+      const ck = colKey2D(cx, cz);
+      let entry = this._surfaceHeightCache.get(ck);
+      if (entry && entry.rev === colRev) {
+        if (entry.valid[cellIdx] === 1) {
+          const raw = entry.heights[cellIdx];
+          const val = raw === SURFACE_NONE_SENTINEL ? -Infinity : raw === SURFACE_UNLOADED_SENTINEL ? top : raw;
+          if (canUseSnapCache && col2d !== null) this._snapSurfaceCache!.set(col2d, val);
+          return val;
+        }
+        persistEntry = entry;
+      } else {
+        if (entry) this._surfaceHeightCache.delete(ck);
+        if (this._surfaceHeightCache.size >= 512) {
+          const oldest = this._surfaceHeightCache.keys().next().value;
+          if (oldest !== undefined) this._surfaceHeightCache.delete(oldest);
+        }
+        entry = { cx, cz, rev: colRev, heights: new Int16Array(256), valid: new Uint8Array(256) };
+        this._surfaceHeightCache.set(ck, entry);
+        persistEntry = entry;
+      }
+    }
+
+    let highest = -Infinity;
+    let cacheable = true;
+    const col = world ? getLoadedColumn(world, cx, cz) : null;
+    if (col && Array.isArray(col.sections)) {
+      const colMinY = col.minY ?? DEFAULT_MIN_Y;
+      const colTop = colMinY + (col.worldHeight ?? DEFAULT_WORLD_HEIGHT);
+      const minSec = Math.floor(colMinY / 16);
+      let y = top - 1;
+      while (y >= minY) {
+        if (y >= colMinY && y < colTop) {
+          const secBaseY = y & ~15;
+          const sec = col.sections[(y >> 4) - minSec];
+          if (
+            sec == null ||
+            (sec.data && !sec.data.palette && Object.hasOwn(sec.data, 'value') &&
+              (sec.data.value === 0 || (typeof sec.data.value === 'number' && this.describe({ stateId: sec.data.value }).isAir)))
+          ) {
+            y = secBaseY - 1;
+            continue;
+          }
+          const floorY = Math.max(minY, secBaseY);
+          for (; y >= floorY; y--) {
+            const b = this.atXYZ(fx, y, fz);
+            if (!b.loaded || b.fenced) { highest = top; cacheable = false; y = minY - 1; break; }
+            if (!skyPassesBlock(b)) { highest = y; y = minY - 1; break; }
+          }
+          continue;
+        }
+        const b = this.atXYZ(fx, y, fz);
+        if (!b.loaded || b.fenced) { highest = top; cacheable = false; break; }
+        if (!skyPassesBlock(b)) { highest = y; break; }
+        y--;
+      }
+    } else {
+      for (let y = top - 1; y >= minY; y--) {
+        const b = this.atXYZ(fx, y, fz);
+        if (!b.loaded || b.fenced) { highest = top; cacheable = false; break; }
+        if (!skyPassesBlock(b)) { highest = y; break; }
+      }
+    }
+
+    if (cacheable) {
+      if (canUseSnapCache && col2d !== null) this._snapSurfaceCache!.set(col2d, highest);
+      if (persistEntry) {
+        persistEntry.heights[cellIdx] = !Number.isFinite(highest)
+          ? SURFACE_NONE_SENTINEL
+          : highest >= top
+            ? SURFACE_UNLOADED_SENTINEL
+            : highest;
+        persistEntry.valid[cellIdx] = 1;
+      }
+    }
+    return highest;
+  }
+
+  surfaceY(x: number, z: number): number | null {
+    const { minY, top } = this._worldVerticalBounds();
+    const highest = this.columnTopSolidY(x, z);
+    if (!Number.isFinite(highest) || highest < minY || highest >= top) return null;
+    return highest + 1;
+  }
+
+  isOpenSky(pos: Vec3Like): boolean {
+    const head = Math.floor(pos.y + 1.62);
+    return this.columnTopSolidY(Math.floor(pos.x), Math.floor(pos.z)) < head;
   }
 
   state(def: McBlockDef, id: number): TerrainCellDesc {
@@ -909,9 +1324,9 @@ export class TerrainView implements TerrainViewLike {
         ? (cx: number, _secY: number, cz: number) => (secIdx.clearEpoch ? secIdx.clearEpoch * 4294967296 : 0) + secIdx.getColumnRev(cx, cz)
         : (cx: number, secY: number, cz: number) => this._peekLocalSubchunkRev(cx, secY, cz);
     const columns = new Set<string>(), loadedColumns = new Set<string>(), unloadedColumns = new Set<string>();
-    const readSubchunks = new Map<number | string, Uint8Array>();
+    const readStatesMap = new Map<number | string, Uint16Array>();
     const colHint: WorldColumnCacheHint = { cx: null, cz: null, col: null };
-    let hot: { cx: number; secY: number; cz: number; ck: string; entry: SubchunkEntry; readBits: Uint8Array } | null = null;
+    let hot: { cx: number; secY: number; cz: number; ck: string; entry: SubchunkEntry; readStates: Uint16Array } | null = null;
     const view: TerrainView = Object.create(this);
     const hasNavFence = Boolean(
       !hasCustomAt && (
@@ -935,20 +1350,20 @@ export class TerrainView implements TerrainViewLike {
       const rev = getRev(cx, secY, cz);
       const sk = subchunkKey(cx, secY, cz);
       const entry = cache.getOrCreate(cx, secY, cz, rev, sk);
-      let readBits = readSubchunks.get(sk);
-      if (!readBits) {
-        readBits = new Uint8Array(512);
-        readSubchunks.set(sk, readBits);
+      let readStates = readStatesMap.get(sk);
+      if (!readStates) {
+        readStates = new Uint16Array(4096);
+        readStatesMap.set(sk, readStates);
       }
       const ck = (hot && hot.cx === cx && hot.cz === cz) ? hot.ck : `${cx},${cz}`;
-      hot = { cx, secY, cz, ck, entry, readBits };
+      hot = { cx, secY, cz, ck, entry, readStates };
       return hot;
     };
-    const markRead = (h: { cx: number; cz: number; ck: string; readBits: Uint8Array }, idx: number, v: TerrainCellDesc) => {
-      const byteIdx = idx >> 3;
-      const bitMask = 1 << (idx & 7);
-      if ((h.readBits[byteIdx] & bitMask) === 0) {
-        h.readBits[byteIdx] |= bitMask;
+    const markRead = (h: { cx: number; cz: number; ck: string; readStates: Uint16Array }, idx: number, v: TerrainCellDesc) => {
+      if (h.readStates[idx] === 0) {
+        h.readStates[idx] = (v.loaded && !v.fenced && typeof v.stateId === 'number' && v.stateId >= 0 && v.stateId < 65534)
+          ? v.stateId + 1
+          : 65535;
         const ck = h.ck;
         columns.add(ck);
         if (v.loaded) {
@@ -988,6 +1403,14 @@ export class TerrainView implements TerrainViewLike {
           return fenced;
         }
       }
+      const prevState = h.readStates[idx];
+      if (prevState >= 1 && prevState < 65535) {
+        const snapDesc = states.get(prevState - 1);
+        if (snapDesc) {
+          cache.hits++;
+          return snapDesc;
+        }
+      }
       if ((h.entry.flags[idx] & SC_BIT_CACHED) !== 0) {
         cache.hits++;
         const cachedDesc = h.entry.descs[idx] ?? unloaded;
@@ -1015,41 +1438,57 @@ export class TerrainView implements TerrainViewLike {
     view.loadedColumns = loadedColumns;
     view.unloadedColumns = unloadedColumns;
     view._isCachedSnapshot = true;
+    view._snapSurfaceCache = new Map();
     view.subchunkCache = cache;
     view.hasRead = (p: Vec3Like) => {
       const x = Math.floor(p.x), y = Math.floor(p.y), z = Math.floor(p.z);
       const cx = x >> 4, secY = y >> 4, cz = z >> 4;
       const idx = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15);
-      const bits = (hot && hot.cx === cx && hot.secY === secY && hot.cz === cz)
-        ? hot.readBits
-        : readSubchunks.get(subchunkKey(cx, secY, cz));
-      return bits ? (bits[idx >> 3] & (1 << (idx & 7))) !== 0 : false;
+      const rs = (hot && hot.cx === cx && hot.secY === secY && hot.cz === cz)
+        ? hot.readStates
+        : readStatesMap.get(subchunkKey(cx, secY, cz));
+      return rs ? rs[idx] !== 0 : false;
+    };
+    view.readStateId = (p: Vec3Like): number | null => {
+      const x = Math.floor(p.x), y = Math.floor(p.y), z = Math.floor(p.z);
+      const cx = x >> 4, secY = y >> 4, cz = z >> 4;
+      const idx = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15);
+      const rs = (hot && hot.cx === cx && hot.secY === secY && hot.cz === cz)
+        ? hot.readStates
+        : readStatesMap.get(subchunkKey(cx, secY, cz));
+      const val = rs ? rs[idx] : 0;
+      return val >= 1 && val < 65535 ? val - 1 : null;
     };
     view.hasReadColumn = (p: Vec2XZLike) => columns.has(`${Math.floor(p.x) >> 4},${Math.floor(p.z) >> 4}`);
     return view;
   }
 
-  withChanges(changes: Map<string, TerrainCellDesc> | null | undefined): TerrainView {
+  withChanges(changes: TrackedChangesLike | null | undefined): TerrainView {
     if (!changes?.size) return this;
     const view: TerrainView = Object.create(this);
     view._hasEdits = true;
     const changedCols = new Set<string>(this._changedCols ?? []);
-    for (const k of changes.keys()) {
-      const first = k.indexOf(','), last = k.lastIndexOf(',');
-      if (first > 0 && last > first) changedCols.add(`${k.slice(0, first)},${k.slice(last + 1)}`);
+    if (changes._changedCols) {
+      for (const ck of changes._changedCols) changedCols.add(ck);
+    } else {
+      for (const k of changes.keys()) {
+        const first = k.indexOf(','), last = k.lastIndexOf(',');
+        if (first > 0 && last > first) changedCols.add(`${k.slice(0, first)},${k.slice(last + 1)}`);
+      }
     }
     view._changedCols = changedCols;
     let trackedSize = changes.size;
-    let aabb: ChangesAabb | null = computeChangesAabb(changes);
+    let aabb: ChangesAabb | null = changes._aabb ?? computeChangesAabb(changes);
+    const hasGetXYZ = typeof changes.getXYZ === 'function';
     const base = this;
     const fastAtXYZ = (x: number, y: number, z: number): TerrainCellDesc => {
       const fx = Math.floor(x), fy = Math.floor(y), fz = Math.floor(z);
       if (changes.size !== trackedSize) {
         trackedSize = changes.size;
-        aabb = computeChangesAabb(changes);
+        aabb = changes._aabb ?? computeChangesAabb(changes);
       }
       if (!aabb || (fx >= aabb.minX && fx <= aabb.maxX && fy >= aabb.minY && fy <= aabb.maxY && fz >= aabb.minZ && fz <= aabb.maxZ)) {
-        const hit = changes.get(`${fx},${fy},${fz}`);
+        const hit = hasGetXYZ ? changes.getXYZ!(fx, fy, fz) : changes.get(`${fx},${fy},${fz}`);
         if (hit !== undefined) return hit;
       }
       return base.atXYZ(fx, fy, fz);

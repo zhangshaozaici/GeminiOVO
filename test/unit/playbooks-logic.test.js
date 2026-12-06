@@ -372,7 +372,7 @@ test('travel: retreat_home, missing_home, journey budgets, swim linearity, timeo
     },
   };
   const lvlRes = await runPb('travel', { intent: 'level', level: { y: -36 }, maxBreak: 40, maxPlace: 0 }, lvlMc);
-  assert.deepEqual([lvlRes.reached, lvlRes.effects, caps, lvlRes.edits], [true, 'partial', [[32, 0], [8, 0]], { broken: 33, placed: 0 }]);
+  assert.deepEqual([lvlRes.reached, lvlRes.effects, caps, lvlRes.edits], [true, 'partial', [[40, 0], [8, 0]], { broken: 33, placed: 0 }]);
 
   const shortMc = { observe: async () => ({ pos: p(0, 64, 0) }), move: async () => ok({ reached: true, edits: { broken: 0, placed: 0 } }) };
   assert.equal((await runPb('travel', { to: p(3, 64, 0), range: 1.5 }, shortMc)).reason, 'out_of_reach');

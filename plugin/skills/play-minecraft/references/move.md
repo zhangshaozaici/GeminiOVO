@@ -51,8 +51,8 @@ Navigate to a point, reach band, work face or journey goal, or retreat. Safe all
 - `level` (`{ y: number; near?: { x: number; y?: number; z: number }; range?: number }`, optional, default=undefined): Reach dry footing at feet Y; near and range limit the horizontal search.
 - `overland` (`{ x: number; y?: number; z: number; range?: number }`, optional, default=undefined): Reach dry ground under open sky within a horizontal range of X/Z; optional Y constrains feet height.
 - `route` (`"safe"|"wilderness"`, optional, default="wilderness"): safe=natural clearance/shore foothold; wilderness=budgeted dig/bridge/pillar.
-- `maxBreak` (`number`, optional, default=undefined): Break budget: safe 0..2 (default 0); wilderness 0..32 (default 16).
-- `maxPlace` (`number`, optional, default=undefined): Place budget: safe 0..1 (default 0); wilderness 0..32 (default 16).
+- `maxBreak` (`number`, optional, default=undefined): Break budget: safe 0..2 (default 0); wilderness 0..128 (default 16).
+- `maxPlace` (`number`, optional, default=undefined): Place budget: safe 0..1 (default 0); wilderness 0..64 (default 16).
 - `allowParkour` (`boolean`, optional, default=true): Allow jumping 1-2 block gaps.
 - `allowLongParkour` (`boolean`, optional, default=true): Allow 3-block and vertical gap jumps.
 - `allowBridge` (`boolean`, optional, default=undefined): Allow sneak-bridging across air/water/lava gaps (wilderness only).

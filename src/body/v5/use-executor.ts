@@ -109,11 +109,76 @@ export async function executeUse(
       }
     }
 
-    const activeSlot = handWire === 1 ? OFFHAND_SLOT : handSlot(bot);
-    const ledgerHeld = activeSlot != null ? driver.ledger?.item(activeSlot) ?? null : null;
-    const liveHeld = handWire === 1 ? bot.inventory?.slots?.[OFFHAND_SLOT] : bot.heldItem;
-    const heldName = ledgerHeld?.name ?? liveHeld?.name ?? null;
-    const heldItemSnapshot = resolveHeldSnapshotItem(heldName, ledgerHeld, liveHeld);
+    const readHeldState = () => {
+      const slot = handWire === 1 ? OFFHAND_SLOT : handSlot(bot);
+      const ledgerItem = slot != null ? driver.ledger?.item(slot) ?? null : null;
+      const liveItem = handWire === 1 ? bot.inventory?.slots?.[OFFHAND_SLOT] : bot.heldItem;
+      const name = ledgerItem?.name ?? liveItem?.name ?? null;
+      const snap = resolveHeldSnapshotItem(name, ledgerItem, liveItem);
+      return { activeSlot: slot, ledgerHeld: ledgerItem, liveHeld: liveItem, heldName: name, heldItemSnapshot: snap };
+    };
+    let { activeSlot, ledgerHeld, liveHeld, heldName, heldItemSnapshot } = readHeldState();
+    if (
+      typeof args.held === 'string' &&
+      args.held.length > 0 &&
+      args.held !== heldName &&
+      gesture !== 'release' &&
+      gesture !== 'cancel'
+    ) {
+      const desiredHeld = args.held;
+      if ((liveHeld?.name === desiredHeld || ledgerHeld?.name === desiredHeld) && typeof driver.syncPlayerInventory === 'function') {
+        await driver
+          .syncPlayerInventory(
+            op,
+            () => {
+              const cur = readHeldState();
+              return cur.heldName === desiredHeld;
+            },
+            60,
+          )
+          .catch(() => {});
+        ({ activeSlot, ledgerHeld, liveHeld, heldName, heldItemSnapshot } = readHeldState());
+      }
+      if (heldName !== desiredHeld) {
+        let foundHotbarSlot: number | null = null;
+        let hasDesiredInInv = false;
+        for (let s = 36; s <= 44; s++) {
+          const item = driver.ledger?.item(s) ?? bot.inventory?.slots?.[s];
+          if (item?.name === desiredHeld) {
+            foundHotbarSlot = s;
+            hasDesiredInInv = true;
+            break;
+          }
+        }
+        if (!hasDesiredInInv) {
+          for (let s = 9; s <= 35; s++) {
+            const item = driver.ledger?.item(s) ?? bot.inventory?.slots?.[s];
+            if (item?.name === desiredHeld) {
+              hasDesiredInInv = true;
+              break;
+            }
+          }
+        }
+        if (!hasDesiredInInv && handWire === 1) {
+          const off = driver.ledger?.item(OFFHAND_SLOT) ?? bot.inventory?.slots?.[OFFHAND_SLOT];
+          if (off?.name === desiredHeld) hasDesiredInInv = true;
+        }
+        if (!hasDesiredInInv && typeof driver.authoritativeCount === 'function' && driver.authoritativeCount(desiredHeld) > 0) {
+          hasDesiredInInv = true;
+        }
+        if (hasDesiredInInv) {
+          if (typeof driver.executePrepSteps === 'function') {
+            const autoEq = await driver.executePrepSteps(op, [{ op: handWire === 1 ? 'offhand' : 'equip', item: desiredHeld }]);
+            if (autoEq.mutated) prepMutated = true;
+            ({ activeSlot, ledgerHeld, liveHeld, heldName, heldItemSnapshot } = readHeldState());
+          } else if (handWire === 0 && foundHotbarSlot != null && typeof bot.setQuickBarSlot === 'function') {
+            bot.setQuickBarSlot(foundHotbarSlot - 36);
+            prepMutated = true;
+            ({ activeSlot, ledgerHeld, liveHeld, heldName, heldItemSnapshot } = readHeldState());
+          }
+        }
+      }
+    }
     if (args.itemRef !== undefined) {
       const refCheck = verifyItemRef(args.itemRef, ledgerHeld ?? liveHeld, {
         epoch,

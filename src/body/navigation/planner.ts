@@ -117,6 +117,7 @@ export interface PlannerGoalLike {
 
 export interface PlannerRegionsLike {
   observe: (from: RegionPosLike, edge: PlannerEdgeLike) => void;
+  indexLoadedSurface?: (terrain: PlannerTerrainLike, start: RegionPosLike, target: RegionPosLike, now: () => number, deadline: number) => number;
   routeHint?: (start: RegionPosLike, target: RegionPosLike, now: () => number, deadline: number) => RegionRouteHint | null;
   hint: (start: RegionPosLike, target: RegionPosLike, now: () => number, deadline: number) => RegionWaypoint | null;
 }
@@ -204,6 +205,7 @@ export interface TripPlannerOptions {
 export interface PlanCallOptions {
   prefix?: boolean;
   allowEditPrefix?: boolean;
+  skipRegionObserve?: boolean;
   invalid?: () => boolean;
   stopped?: () => boolean;
   triedExit?: (from: StancePos | null | undefined, to: StancePos) => boolean;
@@ -321,13 +323,13 @@ export class TripPlanner {
     start: PlannerEdgeLike,
     moves: PlannerMovesLike,
     goal: PlannerGoalLike,
-    { prefix = false, allowEditPrefix = true, invalid = () => false, stopped = () => false, triedExit = () => false }: PlanCallOptions = {}
+    { prefix = false, allowEditPrefix = true, skipRegionObserve = false, invalid = () => false, stopped = () => false, triedExit = () => false }: PlanCallOptions = {}
   ): Promise<PlannerResult> {
     const { timing, spec, clock, now } = this;
     const terrainEdit = spec.maxBreak > 0 || spec.maxPlace > 0;
     const battle = goal.kind === 'engage' && goal.combat !== false;
     const wallStart = now(), cpuStart = timing.cpuMs;
-    const primaryTimeoutMs = battle ? 350 : Math.min(500, spec.searchTimeoutMs);
+    const primaryTimeoutMs = battle ? 350 : Math.min(800, spec.searchTimeoutMs);
     const wallEnd = Math.min(this.deadlineMs, wallStart + (battle ? 350 : spec.searchTimeoutMs));
     const cpuEnd = cpuStart + (battle ? 300 : spec.searchTimeoutMs);
     const anchored = moves.initial?.(start) ?? start;
@@ -341,14 +343,30 @@ export class TripPlanner {
           : { ...anchored, y: guideY })
         : null);
     const guideTarget = gRef ? moves.graph?.identify({ x: Math.floor(gRef.x), y: gRef.y, z: Math.floor(gRef.z) }) ?? null : null;
-    const portalBudgetMs = Math.max(0, Math.min(2, wallEnd - now()));
+    const portalBudgetMs = Math.max(0, Math.min(2.5, wallEnd - now()));
+    if (guideTarget && this.regions && typeof this.regions.indexLoadedSurface === 'function' && distance(anchored, guideTarget) >= 16) {
+      this.regions.indexLoadedSurface(moves.terrain, anchored, guideTarget, clock, clock() + Math.min(1.5, portalBudgetMs));
+    }
     const portal: RegionRouteHint | RegionWaypoint | null = guideTarget && this.regions
       ? (this.regions.routeHint
         ? this.regions.routeHint(anchored, guideTarget, clock, clock() + portalBudgetMs)
         : this.regions.hint(anchored, guideTarget, clock, clock() + portalBudgetMs))
       : null;
-    const portalToGoal = portal?.to && gRef ? distance(portal.to, gRef) : 0;
-    const portalSpan = portal?.from && portal?.to ? distance(portal.from, portal.to) : 0;
+    const portalWaypoints: readonly RegionWaypoint[] = portal && 'waypoints' in portal && Array.isArray(portal.waypoints) && portal.waypoints.length
+      ? portal.waypoints
+      : portal?.from && portal?.to
+        ? [{ from: portal.from, to: portal.to, kind: portal.kind }]
+        : [];
+    const waypointSuffixDist: number[] = new Array(portalWaypoints.length).fill(0);
+    if (portalWaypoints.length && gRef) {
+      let acc = distance(portalWaypoints[portalWaypoints.length - 1].to, gRef);
+      for (let i = portalWaypoints.length - 1; i >= 0; i--) {
+        const wp = portalWaypoints[i];
+        const span = distance(wp.from, wp.to);
+        waypointSuffixDist[i] = span + acc;
+        if (i > 0) acc += span + distance(portalWaypoints[i - 1].to, wp.from);
+      }
+    }
     const pace = moves.sprintAvailable ? 1000 / 5.612 + 10 : 1000 / 4.317 + 35;
     const rock = spec.mode === 'wilderness' && (goal.selection === 'first' || goal.selection === 'work_local')
       ? estimateBuriedRockPace(moves, anchored, goal, gRef)
@@ -356,10 +374,19 @@ export class TripPlanner {
     const h = (p: PlannerEdgeLike): number => {
       const dy = gRef ? gRef.y - p.y : 0;
       let lb = Math.max(goal.lowerBound(p), goal.kind === 'surface' ? dy : 0);
-      if (portal?.from && portal?.to && gRef) {
+      if (portalWaypoints.length && gRef) {
         const dGoal = distance(p, gRef);
-        if (dGoal > portalToGoal + 1.5) {
-          const viaPortal = distance(p, portal.from) + portalSpan + portalToGoal;
+        // Pick the earliest waypoint along the chain whose remaining distance to goal is strictly less than dGoal.
+        let activeIdx = -1;
+        for (let i = 0; i < portalWaypoints.length; i++) {
+          if (waypointSuffixDist[i] + 1.5 < dGoal) {
+            activeIdx = i;
+            break;
+          }
+        }
+        if (activeIdx >= 0) {
+          const wp = portalWaypoints[activeIdx];
+          const viaPortal = distance(p, wp.from) + waypointSuffixDist[activeIdx];
           lb = Math.max(lb, Math.min(viaPortal, lb + Math.min(4, Math.max(0, viaPortal - dGoal) * 0.25)));
         }
       }
@@ -489,7 +516,7 @@ export class TripPlanner {
       allowPrefixPass: boolean;
     }) => {
       const frontierTracker = new BoundedFrontierTracker<PlannerNode>(16);
-      const search = new AStar<PlannerEdgeLike, string>({
+      const search = new AStar<PlannerEdgeLike, string | number>({
         start: searchStart,
         neighbors: (p) => passMoves.neighbors(p),
         heuristic: h,
@@ -711,7 +738,7 @@ export class TripPlanner {
               const node = next.offered;
               if (node && search.best.get(node.key) === node) {
                 consider(node);
-                if (this.regions && !node.data.changes?.size && node.data.from && !node.data.occupied) {
+                if (this.regions && !skipRegionObserve && !node.data.changes?.size && node.data.from && !node.data.occupied) {
                   this.regions.observe(node.data.from, node.data);
                 }
                 if (passState.seekContinuation) {
@@ -789,12 +816,13 @@ export class TripPlanner {
     let totalOffered = 0, totalAdmitted = 0, totalEvicted = 0, totalExpanded = 0, passes = 0;
 
     if (useTwoPhase) {
-      const dryBudgetMs = Math.min(35, Math.floor(spec.searchTimeoutMs * 0.25));
+      const dryBudgetMs = Math.min(180, Math.floor(spec.searchTimeoutMs * 0.35));
       const dryWallEnd = Math.min(wallEnd, wallStart + dryBudgetMs);
       const dryCpuEnd = cpuStart + dryBudgetMs;
       const drySpec: PlannerSpecLike = Object.freeze({ ...spec, maxBreak: 0, maxPlace: 0, allowBridge: false, allowPillar: false });
       const dryMoves = moves.forkView!({ spec: drySpec }) as PlannerMovesLike;
       const dryStart: PlannerEdgeLike = { ...anchored, remainingBreak: 0, remainingBlocks: 0 };
+      const allowDryPrefix = Boolean(prefix && startH > 3500);
       passes++;
       const dryRes = await runPass({
         searchStart: dryStart,
@@ -803,7 +831,7 @@ export class TripPlanner {
         maxBucket: 4,
         passWallEnd: dryWallEnd,
         passCpuEnd: dryCpuEnd,
-        allowPrefixPass: false,
+        allowPrefixPass: allowDryPrefix,
       });
       totalOffered += dryRes.stats.offered;
       totalAdmitted += dryRes.stats.admitted;
@@ -817,9 +845,17 @@ export class TripPlanner {
           stats: { offered: totalOffered, admitted: totalAdmitted, evicted: totalEvicted, expanded: totalExpanded, passes },
         });
       }
+      if (dryRes.outcome.kind === 'prefix' && dryRes.outcome.path?.length >= 2) {
+        timing.prefixes++;
+        notify('prefix');
+        return withPlanMeta(dryRes.outcome, {
+          witness: dryRes.witness,
+          stats: { offered: totalOffered, admitted: totalAdmitted, evicted: totalEvicted, expanded: totalExpanded, passes },
+        });
+      }
       if (dryRes.outcome.kind === 'goal' && (goal.selection !== 'work_local' || dryRes.outcome.exact)) {
         const straightBaselineMs = Math.max(1000, startH / H_WEIGHT);
-        if (dryRes.outcome.cost <= straightBaselineMs * 1.8) {
+        if (dryRes.outcome.cost <= straightBaselineMs * 2.8) {
           let outcome: PlanOutcome = dryRes.outcome;
           let witness: PrefixWitness | null = dryRes.witness;
           const path = dryRes.outcome.path;

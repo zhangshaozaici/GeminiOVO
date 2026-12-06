@@ -245,7 +245,8 @@ export async function executeEntityUse(
         signal,
         guard,
         writeCells: [],
-        watchSlots: activeSlot != null ? [activeSlot] : [],
+        watchSlots: !isEntityWindowOpen && activeSlot != null ? [activeSlot] : [],
+        ...(isEntityWindowOpen && { trackInventory: false, nonDestructive: true, kind: 'window_open' }),
         match: want.window ? (obs: ActionTxnObserved) => Boolean(obs.windowOpened) : null,
         timeoutMs,
         beforeSend: async () => {
@@ -733,6 +734,8 @@ async function executeGenericBlockInteract(
     if (!verified) return { unverified: true, partner: null };
     return { unverified: false, partner: explicitlySingle ? null : receiptPartner };
   };
+  const isPureNoInvAction = isWindowOpen || isBedUse || isNonMutatingProbe || (isSimpleToggle && bName !== 'composter');
+  const isNonDestructiveUse = isWindowOpen || isBedUse || isNonMutatingProbe;
   const fenceTtlMs = isSimpleToggle ? 600 : undefined;
   const onLateRollback = isSimpleToggle && typeof liveBlock.stateId === 'number' && Number.isInteger(liveBlock.stateId)
     ? (pkt: UnknownRecord) => pkt.stateId === liveBlock.stateId
@@ -752,7 +755,10 @@ async function executeGenericBlockInteract(
       guard,
       writeCells,
       watchCells,
-      watchSlots: activeSlot != null ? [activeSlot] : [],
+      watchSlots: !isPureNoInvAction && activeSlot != null ? [activeSlot] : [],
+      ...(isPureNoInvAction && { trackInventory: false }),
+      ...(isNonDestructiveUse && { nonDestructive: true }),
+      ...(isWindowOpen && { kind: 'window_open' }),
       ...(isBedUse && { trackSleep: true, settleMs: 350 }),
       ...(fenceTtlMs != null && { fenceTtlMs }),
       ...(onLateRollback && { onLateRollback }),
@@ -773,7 +779,10 @@ async function executeGenericBlockInteract(
           placeCells.length > 0
             ? { ...aim, normal: aim.normal ?? initialHit.normal }
             : aim;
-        const recheckHit = resolveBlockHit(driver, bot, targetPos, recheckAim, { sneak: isSneaking() });
+        let recheckHit = resolveBlockHit(driver, bot, targetPos, recheckAim, { sneak: isSneaking() });
+        if (!recheckHit && placeCells.length === 0 && (aim.normal !== undefined || aim.cursor !== undefined)) {
+          recheckHit = resolveBlockHit(driver, bot, targetPos, { ...aim, normal: undefined, cursor: undefined }, { sneak: isSneaking() });
+        }
         if (!recheckHit) {
           throw new ContractError(E.OUT_OF_REACH, 'Target face moved out of reach.');
         }
@@ -803,10 +812,15 @@ async function executeGenericBlockInteract(
           authorizedChestPartner = { ...liveChestPartner };
         }
         if (placeCells.length > 0) {
+          const isDirectionalOrMultiCell = placeCells.length > 1 || !orientationIndependentPlace;
           if (!sameCell(recheckHit.normal, initialHit.normal)) {
-            abortPreSend(E.NO_PLACEMENT_POSE, 'Placement target face changed before dispatch.', blocked('aim_mismatch'));
+            const driftedAdj = offset(targetPos, recheckHit.normal.x, recheckHit.normal.y, recheckHit.normal.z);
+            const stillSamePlaceCell = Boolean(!isDirectionalOrMultiCell && adjPlacePos && sameCell(driftedAdj, adjPlacePos));
+            if (!stillSamePlaceCell) {
+              abortPreSend(E.NO_PLACEMENT_POSE, 'Placement target face changed before dispatch.', blocked('aim_mismatch'));
+            }
           }
-          if (!orientationIndependentPlace && plannedFacing !== null && adjPlacePos && heldName) {
+          if (isDirectionalOrMultiCell && plannedFacing !== null && adjPlacePos && heldName) {
             const postYaw = bot.entity?.yaw;
             if (typeof postYaw !== 'number' || !Number.isFinite(postYaw) || yawToHorizontalFacing(postYaw) !== plannedFacing) {
               abortPreSend(

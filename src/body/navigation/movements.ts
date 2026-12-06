@@ -1,10 +1,10 @@
 import {
   computeChangesAabb,
   distance,
-  extendChangesAabb,
   isHarmlessReplaceablePlant,
   key,
   offset,
+  PersistentEditMap,
   withinPickupBox,
 } from './terrain.js';
 import type { ChangesAabb } from './terrain.js';
@@ -180,7 +180,7 @@ export class NavEdge implements NavEdgeInstance {
   medium: string | undefined;
   support: Vec3Like | undefined;
   ice: boolean | undefined;
-  hash: string;
+  hash: string | number;
   motion: string;
   kind: string;
   primitive: string;
@@ -386,10 +386,12 @@ export class NavigationMovements implements NavigationMovementsHost {
   goalKey: string;
   stockRevision: string;
   denials: Map<string, DenialRecord>;
-  overlays: WeakMap<Map<string, TerrainCellDesc>, NavigationMovementsHost>;
+  overlays: WeakMap<TrackedChangesMap, NavigationMovementsHost>;
   miningCache: MiningCache<DigPriceCacheEntry>;
   _airBlock: TerrainCellDesc | null;
   waterEntryPenalty: number;
+  preferOpenSky: boolean;
+  _worldTopLimit: number;
   _sigFrom: Vec3Like | undefined;
   _sigTerrain: TerrainViewLike | undefined;
   _fromSig = '';
@@ -478,11 +480,33 @@ export class NavigationMovements implements NavigationMovementsHost {
     const target = goal?.point ?? (goal?.kind !== 'retreat' ? goal?.directTarget?.() : null);
     this.waterEntryPenalty = ((target && terrain.at(target).isWaterVolume) ||
       (goal?.targets?.length && goal.targets.every((p) => terrain.at(p).isWaterVolume))) ? 0 : WATER_ENTRY_PENALTY_MS;
+    const game = terrain.source?.game ?? terrain.source?.session?.bot?.game;
+    this._worldTopLimit = (game?.minY ?? -64) + (game?.height ?? 384);
+    this.preferOpenSky = this._computePreferOpenSky();
+  }
+
+  _computePreferOpenSky(): boolean {
+    if (this.dimension === 'the_nether' || this.dimension === 'minecraft:the_nether') return false;
+    const gKind = this.goal?.kind;
+    if (gKind === 'overland' || gKind === 'surface') return true;
+    if (!this.startPos || typeof this.terrain.columnTopSolidY !== 'function') return false;
+    const startTop = this.terrain.columnTopSolidY(Math.floor(this.startPos.x), Math.floor(this.startPos.z));
+    if (!Number.isFinite(startTop) || startTop >= this._worldTopLimit || startTop >= Math.floor(this.startPos.y + 1.62)) {
+      return false;
+    }
+    const target = this.goal?.point ?? (gKind !== 'retreat' ? this.goal?.directTarget?.() : null) ?? this.goal?.targets?.[0] ?? null;
+    if (!target) return gKind !== 'level';
+    if (gKind === 'level' && target.y < this.startPos.y - 3) return false;
+    const targetCell = this.terrain.at(target);
+    if (!targetCell.loaded) return target.y >= this.startPos.y - 3;
+    const targetTop = this.terrain.columnTopSolidY(Math.floor(target.x), Math.floor(target.z));
+    return Number.isFinite(targetTop) && targetTop < this._worldTopLimit && targetTop < Math.floor(target.y + 1.62);
   }
 
   initial(start: RouteStateLike): InitializedMoveState {
     if (!this.startPos && Number.isFinite(start?.x) && Number.isFinite(start?.y) && Number.isFinite(start?.z)) {
       this.startPos = { x: start.x, y: start.y, z: start.z };
+      this.preferOpenSky = this._computePreferOpenSky();
     }
     if (start.scaffoldRemaining) {
       if (start instanceof NavEdge) return start;
@@ -533,14 +557,15 @@ export class NavigationMovements implements NavigationMovementsHost {
       const baseHasAtXYZ = typeof base.atXYZ === 'function';
       let trackedSize = changes.size;
       let aabb: ChangesAabb | null = changes._aabb ?? computeChangesAabb(changes);
+      const hasGetXYZ = typeof changes.getXYZ === 'function';
       const fastAtXYZ = (x: number, y: number, z: number): TerrainCellDesc => {
         const fx = Math.floor(x), fy = Math.floor(y), fz = Math.floor(z);
         if (changes.size !== trackedSize) {
           trackedSize = changes.size;
-          aabb = computeChangesAabb(changes);
+          aabb = changes._aabb ?? computeChangesAabb(changes);
         }
         if (!aabb || (fx >= aabb.minX && fx <= aabb.maxX && fy >= aabb.minY && fy <= aabb.maxY && fz >= aabb.minZ && fz <= aabb.maxZ)) {
-          const hit = changes.get(`${fx},${fy},${fz}`);
+          const hit = hasGetXYZ ? changes.getXYZ!(fx, fy, fz) : changes.get(`${fx},${fy},${fz}`);
           if (hit !== undefined) return hit;
         }
         return baseHasAtXYZ ? base.atXYZ!(fx, fy, fz) : base.at({ x: fx, y: fy, z: fz });
@@ -555,15 +580,20 @@ export class NavigationMovements implements NavigationMovementsHost {
         return this.at({ x, y, z });
       };
       view.terrain = overlay;
-      let changedCols = changes._changedCols;
-      if (!changedCols) {
-        changedCols = new Set<string>();
-        for (const k of changes.keys()) {
-          const first = k.indexOf(','), last = k.lastIndexOf(',');
-          changedCols.add(k.slice(0, first) + k.slice(last));
+      if (changes._changedColKeys?.size) {
+        view.graph = new StanceGraph(overlay, this.graph, null, changes._changedColKeys);
+      } else {
+        let changedCols = changes._changedCols;
+        if (!changedCols) {
+          const built = new Set<string>();
+          for (const k of changes.keys()) {
+            const first = k.indexOf(','), last = k.lastIndexOf(',');
+            built.add(k.slice(0, first) + k.slice(last));
+          }
+          changedCols = built;
         }
+        view.graph = new StanceGraph(overlay, this.graph, changedCols);
       }
-      view.graph = new StanceGraph(overlay, this.graph, changedCols);
       this.overlays.set(changes, view);
     }
     return view;
@@ -746,32 +776,21 @@ export class NavigationMovements implements NavigationMovementsHost {
         }
       }
     }
-    const cost = Math.max(distance(from, to) / FASTEST_BLOCKS_PER_MS, ms) + (occupied ? 5760 : 0) + dropPenalty;
+    let surfacePenalty = 0;
+    if (this.preferOpenSky && (to.medium ?? 'ground') === 'ground' && typeof t.columnTopSolidY === 'function') {
+      const toTop = t.columnTopSolidY(Math.floor(to.x), Math.floor(to.z));
+      const toRoofed = Number.isFinite(toTop) && toTop < this._worldTopLimit && to.y < toTop;
+      if (toRoofed) {
+        surfacePenalty += 700;
+        const fromTop = t.columnTopSolidY(Math.floor(from.x), Math.floor(from.z));
+        const fromRoofed = Number.isFinite(fromTop) && fromTop < this._worldTopLimit && from.y < fromTop;
+        if (!fromRoofed) surfacePenalty += 600;
+      }
+    }
+    const cost = Math.max(distance(from, to) / FASTEST_BLOCKS_PER_MS, ms) + (occupied ? 5760 : 0) + dropPenalty + surfacePenalty;
     let changes: TrackedChangesMap | null | undefined = from.changes;
     if (updates?.size) {
-      const nextChanges: TrackedChangesMap = new Map(changes ?? undefined);
-      let changedCols = from.changes?._changedCols ? new Set(from.changes._changedCols) : null;
-      let aabb: ChangesAabb | null = from.changes?._aabb ?? (from.changes?.size ? computeChangesAabb(from.changes) : null);
-      if (!changedCols && from.changes?.size) {
-        changedCols = new Set();
-        for (const k of from.changes.keys()) {
-          const first = k.indexOf(','), last = k.lastIndexOf(',');
-          changedCols.add(k.slice(0, first) + k.slice(last));
-        }
-      }
-      changedCols ??= new Set();
-      for (const [k, b] of updates) {
-        nextChanges.set(k, b);
-        const first = k.indexOf(','), last = k.lastIndexOf(',');
-        changedCols.add(k.slice(0, first) + k.slice(last));
-        const kx = Number(k.slice(0, first)), ky = Number(k.slice(first + 1, last)), kz = Number(k.slice(last + 1));
-        if (Number.isFinite(kx) && Number.isFinite(ky) && Number.isFinite(kz)) {
-          aabb = extendChangesAabb(aabb, kx, ky, kz);
-        }
-      }
-      nextChanges._changedCols = changedCols;
-      nextChanges._aabb = aabb;
-      changes = nextChanges;
+      changes = PersistentEditMap.extend(changes, updates);
     }
     const expected = dig.length ? new Map(dig.map((p) => [key(p), t.at(p)])) : EMPTY_MAP;
     const scaffoldRemaining = (place.length && stackSlot !== undefined
@@ -831,7 +850,19 @@ export class NavigationMovements implements NavigationMovementsHost {
       yield edge;
     }
     const sources: Array<Generator<NavEdgeInstance | null>> = [];
-    if (blockedCands.length) sources.push(this.cutEdges(from, blockedCands));
+    if (blockedCands.length) {
+      const singleTarget = !this.goal?.targets || this.goal.targets.length <= 1;
+      const target = singleTarget ? (this.goal?.point ?? this.goal?.targets?.[0] ?? null) : null;
+      const tdx = target ? target.x - fx : 0;
+      const tdz = target ? target.z - fz : 0;
+      const tDist = target ? Math.hypot(tdx, tdz) : 0;
+      // Only in open terrain (6+ natural exits, never an enclosed 3x3 room wall) far from a single target,
+      // skip digging strictly backwards away from target.
+      const filteredCands = naturalYielded >= 6 && tDist > 8
+        ? blockedCands.filter((c) => tdx * (c.to.x - fx) + tdz * (c.to.z - fz) >= -0.5 * tDist)
+        : blockedCands;
+      if (filteredCands.length) sources.push(this.cutEdges(from, filteredCands));
+    }
     if (this.goal?.wantLowerFor?.(from, t)) yield this.lowerShaft(from, t);
     if (from.medium === 'water' && from.remainingBlocks > 0) sources.push(this.shoreEdges(from));
     if (this.spec.mode === 'wilderness' && from.remainingBlocks > 0) {

@@ -409,11 +409,11 @@ test('Fall-water policy, leases, core reflex math, dimension_type codec, and Dae
   const t20 = { kind: 'autonomy_proposal', epoch: 1, stopGeneration: 0, sampleAt: 1000, tier: T.THREAT_RESPONSE, id: 'mc.move', ruleId: 't20', args: { awayFrom: pt(3), distance: 6, route: 'safe' } };
   const t10 = { kind: 'autonomy_proposal', epoch: 1, stopGeneration: 0, sampleAt: 1010, tier: T.VITAL_ESCAPE, id: 'mc.move', hazard: 'lava', safeOnly: true, args: { route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 2000 } };
   const p20 = core.runReflex(t20); await new Promise((r) => setTimeout(r, 15));
-  assert.equal(core.arbiter.pausedLease, fg);
-  const origAcq = core.arbiter.acquire.bind(core.arbiter); let injected = false;
-  core.arbiter.acquire = (...a) => { const l = origAcq(...a); if (!injected && a[2] === T.THREAT_RESPONSE) { injected = true; core._queuedReflex = { intent: core._parseReflexProposal(t10), payload: t10 }; } return l; };
+  assert.equal(core.arbiter.pausedLease, null);
+  const origAcq = core.arbiter.acquire.bind(core.arbiter); let injected = false; let pausedAtAcquire = null;
+  core.arbiter.acquire = (...a) => { const l = origAcq(...a); if (!injected && a[2] === T.THREAT_RESPONSE) { injected = true; pausedAtAcquire = core.arbiter.pausedLease; core._queuedReflex = { intent: core._parseReflexProposal(t10), payload: t10 }; } return l; };
   gate.resolve(); await p20; await new Promise((r) => setTimeout(r, 25));
-  assert.deepEqual([core._queuedReflex, core.arbiter.pausedLease, executed.includes('lava')], [null, null, true]);
+  assert.deepEqual([pausedAtAcquire, core._queuedReflex, core.arbiter.pausedLease, executed.includes('lava')], [fg, null, null, true]);
   const tLease = core.arbiter.acquire('t-to', 1, T.VITAL_ESCAPE);
   await core.arbiter.revoke(tLease, { reason: REVOKE_REASONS.TIMEOUT });
   assert.equal(tLease.signal.reason?.code, E.TIMEOUT); core.close();
@@ -578,7 +578,7 @@ test('Defense planner, full combat kit, footwork, recovery walk, cornered counte
   let evals = 0;
   const pFuse = planTacticalDefense({ threatSample: sample, stepEvaluator: ({ from, to }) => { evals++; return from === to ? { pos: to } : null; } });
   const cCalls = evals;
-  assert.deepEqual([pFuse.action, pFuse.reason, pFuse.targetId, new AutonomyStack({ epoch: 1 }).ensureSlotRules().evaluate({ obs: Object.assign(new Map(), { threatSample: sample }), sampleAt: 1000, epoch: 1, stopGeneration: 0 }).proposal.tier, evals], ['shield_block', 'creeper_fuse', 102, T.THREAT_RESPONSE, cCalls]);
+  assert.deepEqual([pFuse.action, pFuse.reason, pFuse.targetId, new AutonomyStack({ epoch: 1 }).ensureSlotRules().evaluate({ obs: Object.assign(new Map(), { threatSample: sample }), sampleAt: 1000, epoch: 1, stopGeneration: 0 }).proposal.tier, evals], ['shield_block', 'creeper_fuse', 102, T.COMBAT_DEFENSE, cCalls]);
   const needSh = planTacticalDefense({ threats: [{ id: 1, name: 'skeleton', dist: 10, position: pt(10) }], health: 20, shieldEquipped: false, hasShieldInBag: true, shieldSlot: 15 });
   assert.deepEqual([planTacticalDefense({ pos: pt(0), weapon: { name: 'iron_sword' }, threats: [calmC, { ...fuseC, position: pt(12) }] }).action, needSh.action, needSh.reason, needSh.urgent], ['engage', 'equip_shield', 'ranged_need_shield', undefined]);
 
@@ -608,7 +608,7 @@ test('Defense planner, full combat kit, footwork, recovery walk, cornered counte
 
   for (const recov of [false, true]) {
     const ep = createCombatEpisodeStore();
-    const run = (now) => evaluateDefenseIntent({ kit: buildFullCombatKit({ items: [{ name: 'diamond_sword', slot: 36 }] }), pos, threats: [{ id: 9, name: 'zombie', position: pt(0.5, 64, -4.5) }], hp: recov ? 7 : 20, recovering: recov, episodeStore: ep, now, stepEvaluator: ({ to }) => ({ pos: to }) });
+    const run = (now) => evaluateDefenseIntent({ kit: buildFullCombatKit({ items: [{ name: 'diamond_sword', slot: 36 }] }), pos, threats: [{ id: 9, name: 'zombie', position: pt(0.5, 64, -4.5) }], hp: recov ? 7 : 20, recovering: recov, episodeStore: ep, hasCombatLease: true, now, stepEvaluator: ({ to }) => ({ pos: to }) });
     const b = run(1000); run(1450); assert.equal(ep.failedTactics.size, 0);
     const a = run(1500); assert.equal(ep.failedTactics.has(b.decision.disposition), true);
     if (!recov) assert.equal(a.disposition, 'break_contact'); else assert.notDeepEqual(a.decision.step.pos, b.decision.step.pos);

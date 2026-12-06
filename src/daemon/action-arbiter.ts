@@ -143,6 +143,52 @@ export class ActionArbiter {
     this.revoking = null;
   }
 
+  private async _attemptSoftReset(
+    lease: BodyLease,
+    pendingWrites: Array<Promise<unknown> | null | undefined>,
+    phase: 'suspend' | 'revoke',
+  ): Promise<boolean> {
+    if (lease.epoch !== this.body.epoch) return false;
+    const retryMs = Math.min(250, Math.max(20, Math.floor(this.cleanupMs / 2)));
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const resetAll: Promise<unknown[]> = Promise.all([
+        Promise.resolve()
+          .then(() => this.body.releaseControlKeys?.({ abortDig: true }))
+          .catch(() => undefined)
+          .then(() => this.body.stopControls?.())
+          .catch(() => false),
+        ...pendingWrites.filter((p): p is Promise<unknown> => Boolean(p)).map((p) => p.catch(() => {})),
+      ]);
+      const results = await Promise.race([
+        resetAll,
+        new Promise<never>((_, reject) => {
+          retryTimer = setTimeout(() => reject(new Error('Body soft-reset deadline expired.')), retryMs);
+        }),
+      ]);
+      const clean = results[0];
+      if (clean === true && lease.epoch === this.body.epoch) {
+        this.onTrace?.({
+          cat: 'lease',
+          event: 'soft_reset_recovered',
+          level: 'info',
+          epoch: lease.epoch,
+          job_id: lease.jobId,
+          request_id: lease.requestId,
+          ok: true,
+          reason: phase,
+          detail: { owner: lease.jobId, tier: lease.tier },
+        });
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(retryTimer);
+    }
+  }
+
   markDirty(reason = 'dirty', lease: BodyLease | null = this.lease ?? this.pausedLease): void {
     const wasDirty = this.dirty;
     this.dirty = true;
@@ -464,6 +510,9 @@ export class ActionArbiter {
         if (clean !== true) throw new Error('Body did not acknowledge stop.');
         return !lease.signal.aborted && lease.epoch === this.body.epoch;
       } catch (err: unknown) {
+        if (await this._attemptSoftReset(lease, [pending], 'suspend')) {
+          return !lease.signal.aborted && lease.epoch === this.body.epoch;
+        }
         const msg = getErrorMessage(err);
         this.markDirty(msg || 'suspend_cleanup_failed', lease);
         lease.revoked = true;
@@ -631,6 +680,9 @@ export class ActionArbiter {
         ]);
         if (clean !== true) throw new Error('Body did not acknowledge stop.');
       } catch (err: unknown) {
+        if (await this._attemptSoftReset(lease, [pending, overlayPending], 'revoke')) {
+          return;
+        }
         const msg = getErrorMessage(err);
         this.markDirty(msg || 'revoke_cleanup_failed', lease);
         lease.revokeReason = REVOKE_REASONS.PHYSICAL_FAILURE;

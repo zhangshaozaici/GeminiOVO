@@ -858,7 +858,8 @@ export function assessImpactPressure(
   for (const c of [...ranged, ...melee]) sources.add(c.entity.id ?? c.entity);
   const sustainedDamage = estimateConservativeDpsUpperBound({ snapshot }) * horizonMs / 1000;
   return { nearby, burstDamage, sustainedDamage, lethalImpact, ranged, melee,
-    sourceCount: sources.size, outmatched: burstDamage >= hp || (sources.size >= 2 && sustainedDamage >= hp) };
+    sourceCount: sources.size,
+    outmatched: burstDamage >= hp || (sources.size >= 3 && sustainedDamage >= hp) || (sources.size >= 2 && sustainedDamage >= hp * 1.65) };
 }
 
 /**
@@ -996,7 +997,8 @@ function estimateObservedNetDps(damageWindow: DamageWindowLike | null | undefine
     if (recentEvents.length > 0) {
       const recentLoss = recentEvents.reduce((sum, e) => sum + e.amount, 0);
       const earliest = recentEvents[0].at;
-      const spanMs = Math.max(1000, Math.min(4000, refNow - earliest));
+      const minSpanMs = recentEvents.length === 1 ? 2500 : 1000;
+      const spanMs = Math.max(minSpanMs, Math.min(4000, refNow - earliest));
       return recentLoss / (spanMs / 1000);
     }
     const validEvents = events.filter((e) => Number.isFinite(e?.amount) && e.amount > 0);
@@ -1004,7 +1006,8 @@ function estimateObservedNetDps(damageWindow: DamageWindowLike | null | undefine
       const sumLoss = validEvents.reduce((sum, e) => sum + e.amount, 0);
       const earliestDatedAt = validEvents.find((e) => Number.isFinite(e?.at))?.at ?? null;
       const rawSpan = earliestDatedAt != null && Number.isFinite(earliestDatedAt) && Number.isFinite(refNow) ? refNow - earliestDatedAt : windowMs;
-      const spanMs = Number.isFinite(rawSpan) ? Math.max(1000, Math.min(windowMs, rawSpan)) : Math.max(1000, windowMs);
+      const minSpanMs = validEvents.length === 1 ? 2500 : 1000;
+      const spanMs = Number.isFinite(rawSpan) ? Math.max(minSpanMs, Math.min(windowMs, rawSpan)) : Math.max(minSpanMs, windowMs);
       return sumLoss / (spanMs / 1000);
     }
   }
@@ -1013,7 +1016,8 @@ function estimateObservedNetDps(damageWindow: DamageWindowLike | null | undefine
   if (typeof damageWindow.lastDamageAt === 'number' && Number.isFinite(damageWindow.lastDamageAt) && refNow >= damageWindow.lastDamageAt) {
     const age = refNow - damageWindow.lastDamageAt;
     if (age <= 4000) {
-      return totalLoss / (Math.max(1000, age + 1000) / 1000);
+      const minSpanMs = totalLoss <= 5 ? 2500 : 1000;
+      return totalLoss / (Math.max(minSpanMs, age + 1000) / 1000);
     }
   }
   return totalLoss / Math.max(1, windowMs / 1000);
@@ -1146,16 +1150,16 @@ export function assessSurvivalMargin(obsOrSample: SurvivalMarginInput = {}): Sur
     heldWeaponName === 'bow' ||
     heldWeaponName === 'crossbow'
   );
-  const reactionMs = firstFinite(obsOrSample?.reactionMs, 250)!;
-  const revokeMs = firstFinite(obsOrSample?.revokeMs, 250)!;
-  const clearanceBlocks = Number.isFinite(closestThreatDist) ? Math.max(3, 6 - Math.min(4, closestThreatDist)) : 4;
-  const speedPenalty = ctx.food <= 6 ? 320 : 250;
-  const ledgePenaltyMs = (elevatedThreatCount > 0 || primaryLedgeUnreachable) ? 450 : 0;
-  const packPenaltyMs = (nearbyHostileCount >= 2 || rangedLosCount >= 2) ? 300 : 0;
-  const shieldBonusMs = ctx.shieldEquipped && ctx.shieldRaised ? 250 : 0;
+  const reactionMs = firstFinite(obsOrSample?.reactionMs, 150)!;
+  const revokeMs = firstFinite(obsOrSample?.revokeMs, 100)!;
+  const clearanceBlocks = Number.isFinite(closestThreatDist) ? Math.max(2, 4.5 - Math.min(3, closestThreatDist)) : 3;
+  const speedPenalty = ctx.food <= 6 ? 260 : 180;
+  const ledgePenaltyMs = (elevatedThreatCount > 0 || primaryLedgeUnreachable) ? 350 : 0;
+  const packPenaltyMs = (nearbyHostileCount >= 3 || rangedLosCount >= 2) ? 250 : 0;
+  const shieldBonusMs = ctx.shieldEquipped ? (ctx.shieldRaised ? 350 : 200) : 0;
   const losBreakBlocks = firstFinite(
     obsOrSample?.losBreakBlocks,
-    rangedLosCount > 0 ? 4 + Math.min(4, rangedLosCount - 1) + (unarmored ? 1 : 0) : 0
+    rangedLosCount > 0 ? 4 + Math.min(4, rangedLosCount - 1) + (unarmored && rangedLosCount >= 2 ? 1 : 0) : 0
   )!;
   const losBreakMs = rangedLosCount > 0
     ? firstFinite(obsOrSample?.losBreakMs, obsOrSample?.coverTimeMs, losBreakBlocks * speedPenalty)!
@@ -1167,29 +1171,28 @@ export function assessSurvivalMargin(obsOrSample: SurvivalMarginInput = {}): Sur
           losBreakMs,
           Number.isFinite(closestRangedDist)
             ? (hasRangedWeapon
-                ? Math.min(1000, Math.max(0, closestRangedDist - ctx.attackReach) * 120)
-                : Math.min(2500, Math.max(0, closestRangedDist - ctx.attackReach) * 220))
+                ? Math.min(900, Math.max(0, closestRangedDist - ctx.attackReach) * 120)
+                : Math.min(2500, Math.max(0, closestRangedDist - ctx.attackReach) * (rangedLosCount >= 3 ? 250 : 190)))
             : 0
         )
       : (Number.isFinite(closestThreatDist) && closestThreatDist > ctx.attackReach
-          ? Math.min(1500, (closestThreatDist - ctx.attackReach) * speedPenalty)
+          ? Math.min(900, (closestThreatDist - ctx.attackReach) * speedPenalty)
           : 0)
   )!;
   const actionPrepMs = firstFinite(
     obsOrSample?.actionPrepMs,
     reactionMs +
       revokeMs +
-      (unarmored ? 300 : 100) +
-      (ctx.shieldEquipped && !ctx.shieldRaised ? 250 : 0) +
-      (elevatedThreatCount > 0 ? 200 : 0)
+      (unarmored ? 150 : 50) +
+      (elevatedThreatCount > 0 ? 150 : 0)
   )!;
   const exposureBudgetMs = approachOrLosBreakMs + actionPrepMs;
-  const baseRetreatEtaMs = Math.max(500, clearanceBlocks * speedPenalty + ledgePenaltyMs + packPenaltyMs - shieldBonusMs);
+  const baseRetreatEtaMs = Math.max(400, clearanceBlocks * speedPenalty + ledgePenaltyMs + packPenaltyMs - shieldBonusMs);
   const retreatEtaMs = firstFinite(
     obsOrSample?.retreatEtaMs,
-    rangedLosCount > 0 ? Math.max(baseRetreatEtaMs, losBreakMs) : baseRetreatEtaMs
+    rangedLosCount > 0 ? Math.max(baseRetreatEtaMs, losBreakMs + packPenaltyMs) : baseRetreatEtaMs
   )!;
-  const safetyMarginMs = firstFinite(obsOrSample?.safetyMarginMs, ctx.shieldRaised ? 500 : 750)!;
+  const safetyMarginMs = firstFinite(obsOrSample?.safetyMarginMs, ctx.shieldRaised ? 250 : ctx.shieldEquipped ? 350 : 450)!;
   const escapeBudgetMs = reactionMs + revokeMs + retreatEtaMs + safetyMarginMs;
 
   const recentDmgWindowMs = 6000;

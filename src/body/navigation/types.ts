@@ -265,6 +265,7 @@ export interface TerrainViewLike {
   data?: McDataLike;
   at(pos: Vec3Like, colHint?: WorldColumnCacheHint | null): TerrainCellDesc;
   atXYZ?(x: number, y: number, z: number, colHint?: WorldColumnCacheHint | null): TerrainCellDesc;
+  state?(def: McBlockDef, id: number): TerrainCellDesc;
   describe(block: RawBlockInput | string | null | undefined): TerrainCellDesc;
   describeFenced(): TerrainCellDesc;
   isNavBlocked(pos: Vec3Like | null | undefined): boolean;
@@ -290,7 +291,11 @@ export interface TerrainViewLike {
   withoutWriteFences(excludedKeys: string | Set<string> | null | undefined): TerrainViewLike;
   hasCollisionOcclusion(from: Vec3Like, dir: SupportNormalInput): boolean;
   hasRead?(p: Vec3Like): boolean;
+  readStateId?(p: Vec3Like): number | null;
   hasReadColumn?(p: Vec2XZLike): boolean;
+  columnTopSolidY?(x: number, z: number): number;
+  surfaceY?(x: number, z: number): number | null;
+  isOpenSky?(pos: Vec3Like): boolean;
   loadedColumns?: Set<string>;
   unloadedColumns?: Set<string>;
   _changedCols?: Set<string>;
@@ -317,38 +322,51 @@ export interface ChangesAabbLike {
   maxZ: number;
 }
 
-export interface TrackedChangesMap extends Map<string, TerrainCellDesc> {
-  _changedCols?: Set<string>;
-  _aabb?: ChangesAabbLike | null;
+export interface TrackedChangesLike {
+  readonly size: number;
+  get(key: string): TerrainCellDesc | undefined;
+  has(key: string): boolean;
+  keys(): IterableIterator<string>;
+  [Symbol.iterator](): IterableIterator<[string, TerrainCellDesc]>;
+  readonly _changedCols?: ReadonlySet<string>;
+  readonly _changedColKeys?: ReadonlySet<number | string>;
+  readonly _aabb?: ChangesAabbLike | null;
+  getXYZ?(x: number, y: number, z: number): TerrainCellDesc | undefined;
+  forEachLocal?(cx: number, cy: number, cz: number, cb: (code: number, dx: number, dy: number, dz: number, block: TerrainCellDesc) => void): void;
 }
 
-export interface RouteStateLike extends StancePos {
+export type TrackedChangesMap = TrackedChangesLike;
+
+export interface BucketStateLike {
   remainingBreak?: number;
   remainingBlocks?: number;
   remainingDoors?: number;
-  changes?: TrackedChangesMap | Map<string, TerrainCellDesc> | null;
   scaffoldRemaining?: Map<number | string | null, number> | null;
   remainingTools?: Map<number | string, number> | null;
   localEditSig?: string;
+}
+
+export interface RouteStateLike extends StancePos, BucketStateLike {
+  changes?: TrackedChangesMap | Map<string, TerrainCellDesc> | null;
   hand?: string | null;
-  hash?: string;
+  hash?: string | number;
   cost?: number;
 }
 
-export interface StanceLabel<T extends RouteStateLike = RouteStateLike> {
-  key: string;
+export interface StanceLabel<T extends BucketStateLike = RouteStateLike, TKey = string | number> {
+  key: TKey;
   g: number;
   order: number;
   data: T;
 }
 
-export interface StanceBucketSearchLike<T extends RouteStateLike = RouteStateLike> {
-  buckets?: Map<string, Set<StanceLabel<T>>>;
-  best: Map<string, unknown>;
-  open: { delete(key: string): unknown };
-  closed: Set<string>;
+export interface StanceBucketSearchLike<T extends BucketStateLike = RouteStateLike, TKey = string | number> {
+  buckets?: Map<TKey, Set<StanceLabel<T, TKey | number>>>;
+  best: Map<TKey | number, unknown>;
+  open: { delete(key: TKey | number): unknown };
+  closed: { delete(key: TKey | number): unknown };
   evicted?: number;
-  onEvict?: (key: string) => void;
+  onEvict?: (key: TKey | number) => void;
 }
 
 export interface InventoryItemLike {

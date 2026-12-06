@@ -60,6 +60,7 @@ export type DiagnosticRow = PlainDiagnosticLine | DiagnosticRowRecord;
 
 export interface MutationRecordLike {
   hasPendingMutation(): boolean;
+  pendingMutations?(): Array<{ kind: string; cellKey?: string }>;
   summary(): { observedPose?: Vec3Like; edits: Record<string, unknown> };
 }
 
@@ -216,6 +217,43 @@ const hasUnresolvedMutation=(op: RunnerOpContext, receipt?: unknown): boolean =>
     ((r?.dispatch==='sent' || r?.dispatch==='inDoubt') && classifyReceipt(r).isUnknown)
   );
 };
+const classifyWriteFenceScope=(
+  id: string,
+  args: Record<string, unknown>,
+  op: RunnerOpContext,
+  receipt?: unknown,
+): { global: boolean; cells: string[] } => {
+  if (!hasUnresolvedMutation(op, receipt)) return { global: false, cells: [] };
+  const r = asRec(receipt);
+  if (r?.cursorUnknown === true) return { global: true, cells: [] };
+  const cells = new Set<string>();
+  if (op.mutationRecord?.hasPendingMutation()) {
+    const pending = op.mutationRecord.pendingMutations?.();
+    if (!pending || pending.length === 0) return { global: true, cells: [] };
+    for (const p of pending) {
+      if (p.kind !== 'block' || typeof p.cellKey !== 'string' || p.cellKey.length === 0) {
+        return { global: true, cells: [] };
+      }
+      cells.add(p.cellKey);
+    }
+  }
+  const fencedCells = r && Array.isArray(r.fencedCells) ? r.fencedCells : null;
+  if (fencedCells && fencedCells.length > 0) {
+    for (const c of fencedCells) {
+      const pt = position(c);
+      if (pt) cells.add(cellKeyOf(pt));
+      else if (typeof c === 'string' && c.length > 0) cells.add(c);
+    }
+  }
+  const isBlockCap = id === 'mc.dig' || (id === 'mc.use' && args.via === 'block');
+  if (cells.size === 0 && isBlockCap) {
+    const pt = posOf(args) ?? position(r?.pos) ?? position(r?.at);
+    if (pt) cells.add(cellKeyOf(pt));
+  }
+  if (cells.size > 0) return { global: false, cells: [...cells] };
+  return { global: true, cells: [] };
+};
+const NON_POOLABLE_ERROR_CODES = new Set<string>([E.TIMEOUT, E.LIMIT_EXCEEDED, E.INTERRUPTED, E.BODY_DIRTY]);
 const hasValue=(v: unknown)=>v!=null && (typeof v==='object'?Object.keys(v).length>0:Boolean(v));
 const DIAGNOSTIC_FIELDS=['retryOn','remaining','missing','at','blocker'];
 export function classifyDiagnosticRow(row: DiagnosticRow): 'hard' | 'soft' | 'diagnostic' | 'clean' {
@@ -695,6 +733,7 @@ export class ScriptRunner {
     let stdout='', returned: unknown = null, outOmitted=0, outLines=0, retOmitted=0;
     let effects: string = FX.CONFIRMED, inFlightWrite: InFlightWrite | null = null, terminal: TerminalState | null = null, draining=false, queue: Promise<void> = Promise.resolve(), lastFinish: number | undefined;
     let nonConfirmedWrites=0, writeFenced=false;
+    const fencedBlockCells = new Map<string, { op: RunnerOpContext; trackedByVerifier: boolean }>();
     const confirmedTotals: Record<string, number> = Object.create(null);
     const recoveredBlocked: Record<string, number> = Object.create(null);
     const diagnosticReasons: Record<string, number> = Object.create(null);
@@ -753,6 +792,7 @@ export class ScriptRunner {
     const tasks=new Set<Promise<void>>(), failures=new Map<number, NormalizedError>();
     const quiesced=Promise.withResolvers<EngineQuiescedFrame>(), receiptReady=Promise.withResolvers<void>();
     let quiesceFrame: EngineQuiescedFrame | null = null, hostPendingAtDone=0, finalizing=false, canceledDuringFinalize=false;
+    let workerFinishedCleanly=false, preStartRejected=false;
     let softYielded=false, softYieldPromise: Promise<Record<string, unknown>> | null = null;
     let child: EngineHandle, wallTimer: ReturnType<typeof setTimeout> | undefined, idleTimer: ReturnType<typeof setTimeout> | undefined;
     let inFlightRpcs = 0;
@@ -857,7 +897,9 @@ export class ScriptRunner {
       if (terminal) return;
       clearTimeout(wallTimer);
       clearIdleTimer();
-      const mayPool=state===J.OK && !error && !inFlightWrite && hostPendingAtDone===0 && typeof child.release==='function';
+      const cleanNonOk=state===J.ERROR && workerFinishedCleanly && (!errCode || !NON_POOLABLE_ERROR_CODES.has(errCode));
+      const cleanStopped=state===J.STOPPED && !error && (workerFinishedCleanly || isQuiescentWorker(quiesceFrame));
+      const mayPool=(state===J.OK && !error || cleanNonOk || cleanStopped) && !inFlightWrite && hostPendingAtDone===0 && typeof child.release==='function';
       if (!mayPool) {
         finish(state,error,logged);
         emitTrace({
@@ -869,6 +911,12 @@ export class ScriptRunner {
           detail: { pid: child?.pid ?? null, state, hostPendingAtDone },
         });
         child.kill('__runner_traced__');
+        return;
+      }
+      if (preStartRejected) {
+        finish(state,error,logged);
+        child.release?.();
+        receiptReady.resolve();
         return;
       }
       finalizing=true;
@@ -963,15 +1011,40 @@ export class ScriptRunner {
             details:{ dispatch:'notSent',wholeCallNotSent:true,effects:FX.CONFIRMED },
           });
         }
+        if (write && fencedBlockCells.size > 0) {
+          const targetPt = posOf(valid);
+          const targetCellKey = targetPt ? cellKeyOf(targetPt) : null;
+          if (targetCellKey && fencedBlockCells.has(targetCellKey)) {
+            const prior = fencedBlockCells.get(targetCellKey)!;
+            const settledByVerifier = Boolean(
+              prior.trackedByVerifier &&
+              !prior.op.hasActiveWriteFence?.() &&
+              !prior.op.mutationRecord?.hasPendingMutation()
+            );
+            if (settledByVerifier) {
+              fencedBlockCells.delete(targetCellKey);
+            } else {
+              throw new ContractError(E.UNCONFIRMED_EFFECT,'Earlier write to this cell is unconfirmed; inspect before retrying.',{
+                details:{ dispatch:'notSent',wholeCallNotSent:true,effects:FX.CONFIRMED,pos:targetPt },
+              });
+            }
+          }
+        }
         if (write) { targetKey=notSentTargetKey(id,valid); inFlightWrite={id,args:compactArgs(valid),op}; started=true; }
         const now=performance.now();
         if (lastFinish!==undefined) actionGapsMs.push(now-lastFinish);
         let value: unknown = await dispatch(id,valid,op);
         if (terminal) return;
         let valueRec = asRec(value);
-        if (started && hasUnresolvedMutation(op,valueRec)) {
-          writeFenced=true;
-          if (valueRec?.effects!==FX.UNKNOWN) {
+        if (started) {
+          const fenceScope = classifyWriteFenceScope(id, valid, op, valueRec);
+          if (fenceScope.global) {
+            writeFenced=true;
+          } else if (fenceScope.cells.length > 0) {
+            const trackedByVerifier = Boolean(op.mutationRecord?.hasPendingMutation() || op.hasActiveWriteFence?.());
+            for (const ck of fenceScope.cells) fencedBlockCells.set(ck, { op, trackedByVerifier });
+          }
+          if ((fenceScope.global || fenceScope.cells.length > 0) && valueRec?.effects!==FX.UNKNOWN) {
             valueRec = { ...(valueRec ?? {}), effects: FX.UNKNOWN };
             value = valueRec;
           }
@@ -1061,8 +1134,22 @@ export class ScriptRunner {
         ) {
           return;
         }
-        const unresolved=started && hasUnresolvedMutation(op,detail);
-        writeFenced ||= unresolved || (started && error.code===E.UNCONFIRMED_EFFECT);
+        const resolvedArgsRec = asRec(resolvedArgs) ?? {};
+        const fenceScope = started ? classifyWriteFenceScope(id, resolvedArgsRec, op, detail) : { global: false, cells: [] };
+        const unresolved = fenceScope.global || fenceScope.cells.length > 0;
+        const trackedByVerifier = Boolean(op.mutationRecord?.hasPendingMutation() || op.hasActiveWriteFence?.());
+        if (fenceScope.global) {
+          writeFenced = true;
+        } else if (fenceScope.cells.length > 0) {
+          for (const ck of fenceScope.cells) fencedBlockCells.set(ck, { op, trackedByVerifier });
+        } else if (started && error.code === E.UNCONFIRMED_EFFECT) {
+          const isBlockCap = id === 'mc.dig' || (id === 'mc.use' && resolvedArgsRec.via === 'block');
+          const pt = isBlockCap && detail.cursorUnknown !== true
+            ? (posOf(resolvedArgsRec) ?? position(detail.pos) ?? position(detail.at))
+            : undefined;
+          if (pt) fencedBlockCells.set(cellKeyOf(pt), { op, trackedByVerifier });
+          else writeFenced = true;
+        }
         const certainty=unresolved ? FX.UNKNOWN : failureEffects(started,error,detail);
         failures.set(n,error); account(certainty);
         const pos=posOf(resolvedArgs), at=detail.at??detail.pos??pos;
@@ -1150,6 +1237,10 @@ export class ScriptRunner {
         draining=true;
         clearIdleTimer();
         hostPendingAtDone=tasks.size;
+        if (hostPendingAtDone===0 && !inFlightWrite) workerFinishedCleanly=true;
+        if (!frame.ok && typeof frame.text==='string' && /Module imports|require/.test(frame.text) && api_calls===0 && !frame.stack) {
+          preStartRejected=true;
+        }
         outOmitted=Math.max(0,(frame.logChars??stdout.length)-stdout.length); outLines=frame.omittedLines??0;
         retOmitted=Math.max(0,frame.length-frame.text.length);
         let error: unknown;
@@ -1163,7 +1254,19 @@ export class ScriptRunner {
               }
               throw known;
             }
-            throw new ContractError(E.BAD_ARGUMENT, frame.text, stack ? { details: { stack } } : undefined);
+            const isSyntaxOrImportGate =
+              typeof frame.text === 'string' &&
+              (/Module imports|require/.test(frame.text) ||
+                /^Invalid or unexpected token|^Unexpected token|^Unexpected identifier|^Unexpected end of input|^Missing initializer|^Identifier .* has already been declared/i.test(frame.text) ||
+                (typeof stack === 'string' && /^SyntaxError:/m.test(stack)));
+            const code = isSyntaxOrImportGate ? E.BAD_ARGUMENT : E.INTERNAL_ERROR;
+            const kind = isSyntaxOrImportGate ? 'script_syntax_error' : 'script_runtime_error';
+            throw new ContractError(code, frame.text, {
+              details: {
+                kind,
+                ...(stack ? { stack } : {}),
+              },
+            });
           }
           returned=frame.abbreviated&&!frame.isJson ? frame.text : JSON.parse(frame.text);
         } catch (err) { error=err; }
@@ -1210,7 +1313,7 @@ export class ScriptRunner {
       const truncated={stdout_chars:outOmitted,stdout_lines:outLines,stderr_chars:ledger.chars,stderr_records:ledger.omitted,returned_chars:retOmitted};
       const hasTruncation=outOmitted>0 || outLines>0 || ledger.chars>0 || ledger.omitted>0 || retOmitted>0;
       const recoverablePartialOnly=effects===FX.PARTIAL && Object.keys(recoveredBlocked).length>0;
-      if (finalTerminal.state===J.OK && recoverablePartialOnly && failures.size===0 && nonConfirmedWrites===0 && unconfirmedCoords.length===0 && !writeFenced) {
+      if (finalTerminal.state===J.OK && recoverablePartialOnly && failures.size===0 && nonConfirmedWrites===0 && unconfirmedCoords.length===0 && !writeFenced && fencedBlockCells.size===0) {
         effects=FX.CONFIRMED;
       }
       const compactEligible=finalTerminal.state===J.OK && (effects===FX.CONFIRMED || recoverablePartialOnly) &&

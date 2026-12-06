@@ -5,6 +5,9 @@ const attentionTypes = new Set<string>(ATTENTION_EVENT_TYPES);
 export function isWorldMomentExpired(event: DaemonEventRecord | UnknownRecord, now = Date.now()): boolean {
   return event.type === 'world_moment' && typeof event.expires_at === 'number' && now >= event.expires_at;
 }
+function isAttentionChatEvent(event: DaemonEventRecord): boolean {
+  return (event.type === 'query' && event.local_answered !== true) || (event.type === 'chat' && event.attention === true);
+}
 export function isAttentionEvent(event: DaemonEventRecord | UnknownRecord, now = Date.now()): boolean {
   if (event.type==='query') return !event.local_answered && !event.local_answer_pending;
   if (event.type==='chat') return event.attention === true;
@@ -99,9 +102,18 @@ export class EventLog {
     let evictedOnly = false;
     let evictedAttention = false;
     if (this.rows.length>this.capacity) {
-      const expiredIdx = this.rows.findIndex((r) => r.ephemeral && isWorldMomentExpired(r.event, at));
-      const n = expiredIdx >= 0 ? expiredIdx : this.rows.findIndex(r=>r.noise || r.ephemeral);
-      const [{event:lost,attentionOnly:only,ephemeral:lostEphemeral}]=this.rows.splice(Math.max(n,0),1);
+      const limit = this.rows.length - 1;
+      const findBefore = (pred: (r: EventLogRow) => boolean) => {
+        for (let i = 0; i < limit; i++) if (pred(this.rows[i])) return i;
+        return -1;
+      };
+      let evictIdx = findBefore((r) => r.ephemeral && isWorldMomentExpired(r.event, at));
+      if (evictIdx < 0) evictIdx = findBefore((r) => r.noise || r.ephemeral);
+      if (evictIdx < 0) evictIdx = findBefore((r) => !isAttentionChatEvent(r.event) && r.event.seq <= this._maxAttentionCursor);
+      if (evictIdx < 0) evictIdx = findBefore((r) => isAttentionChatEvent(r.event) && r.event.seq <= this._maxAttentionCursor);
+      if (evictIdx < 0) evictIdx = findBefore((r) => !isAttentionChatEvent(r.event));
+      if (evictIdx < 0) evictIdx = 0;
+      const [{event:lost,attentionOnly:only,ephemeral:lostEphemeral}]=this.rows.splice(evictIdx,1);
       if (!lostEphemeral) {
         evictedSeq = lost.seq;
         evictedOnly = only;
@@ -116,7 +128,7 @@ export class EventLog {
     for (const [wake, entry] of [...this.waiters.entries()]) {
       if (entry.matches(newRow, evictedSeq, evictedOnly, evictedAttention)) wake();
     }
-    if (type==='query') for (const wake of this.queryListeners) wake();
+    if (type==='query' || (type==='chat' && data.attention===true)) for (const wake of this.queryListeners) wake();
     return event;
   }
   onQuery(wake: () => void): () => boolean {
