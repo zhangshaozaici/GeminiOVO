@@ -108,6 +108,7 @@ export class ReflexOrchestrator {
   _lastNonFatalSuspendAt = 0;
   _lastNonFatalSuspendEpoch: number | null = null;
   _lastNonFatalSuspendJobId: string | null = null;
+  _lastNonFatalSuspendTargetId: unknown = null;
 
   constructor(host: ReflexOrchestratorHost) {
     this.host = host;
@@ -466,7 +467,7 @@ export class ReflexOrchestrator {
     }
   }
 
-  resumePausedLeaseIfIdle({ skipCooldown = false }: { skipCooldown?: boolean } = {}): void {
+  resumePausedLeaseIfIdle({ skipCooldown = false, targetId = null }: { skipCooldown?: boolean; targetId?: unknown } = {}): void {
     const { arbiter } = this.host;
     if (
       arbiter.pausedLease &&
@@ -479,6 +480,7 @@ export class ReflexOrchestrator {
         this._lastNonFatalSuspendAt = Date.now();
         this._lastNonFatalSuspendEpoch = arbiter.pausedLease.epoch;
         this._lastNonFatalSuspendJobId = arbiter.pausedLease.jobId;
+        this._lastNonFatalSuspendTargetId = targetId;
       }
       arbiter.resume(arbiter.pausedLease);
     }
@@ -659,7 +661,13 @@ export class ReflexOrchestrator {
       intent.tier < AUTONOMY_TIERS.COGNITIVE_TASK;
     if (isPauseCandidate && lease) {
       const reasonStr = typeof intent.reason === 'string' ? intent.reason : '';
+      const resolvedTargetId = intent.targetId ?? (intent.args as { entityId?: unknown } | undefined)?.entityId ?? null;
+      const isNewCombatTarget =
+        intent.id === 'mc.attack' &&
+        resolvedTargetId != null &&
+        resolvedTargetId !== this._lastNonFatalSuspendTargetId;
       const isEmergencySuspend =
+        isNewCombatTarget ||
         (intent.tier === AUTONOMY_TIERS.THREAT_RESPONSE && (intent.urgent === true || intent.id === 'mc.use' ||
           reasonStr === 'totem_emergency_swap' || reasonStr.startsWith('deflect_'))) ||
         (intent.tier === AUTONOMY_TIERS.BODY_MAINTENANCE && intent.urgent === true) ||
@@ -1142,7 +1150,8 @@ export class ReflexOrchestrator {
         (activeIntent.reason === 'ranged_need_shield' ||
           activeIntent.reason === 'combat_need_shield' ||
           activeIntent.reason === 'equip_shield');
-      this.resumePausedLeaseIfIdle({ skipCooldown });
+      const activeTargetId = activeIntent.targetId ?? (activeIntent.args as { entityId?: unknown } | undefined)?.entityId ?? null;
+      this.resumePausedLeaseIfIdle({ skipCooldown, targetId: activeTargetId });
       if (remark && this.host.getEpoch() === activeIntent.epoch) ownerChat.handlePostCombat(remark);
       if (activeIntent.id === 'mc.move' && this.host.getEpoch() === activeIntent.epoch && this.host.getState() === C.READY) {
         try {

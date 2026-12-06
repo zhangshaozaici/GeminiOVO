@@ -689,12 +689,19 @@ test('v0.7.2 combat-reflex: _combatRecovery clears cleanly, blocked retreat swit
   assert.equal(suspendCount, 1);
   assert.deepEqual(executedActions, ['mc.attack']);
 
-  // Case D: Immediate back-to-back non-fatal Tier 30 suspension within hysteresis cooldown -> suppressed
+  // Case D: Immediate back-to-back non-fatal Tier 30 re-trigger on SAME target within cooldown -> suppressed
   await core.runReflex({
     kind: 'autonomy_proposal', epoch: 1, stopGeneration: 0, sampleAt: Date.now(),
-    tier: T.COMBAT_DEFENSE, id: 'mc.attack', args: { entityId: 56, target: 'zombie', mode: 'auto' },
+    tier: T.COMBAT_DEFENSE, id: 'mc.attack', args: { entityId: 55, target: 'zombie', mode: 'auto' }, targetId: 55,
   });
-  assert.equal(suspendCount, 1, 'hysteresis cooldown should prevent immediate re-suspension');
+  assert.equal(suspendCount, 1, 'hysteresis cooldown should prevent immediate re-suspension for same target');
+
+  // Case E: Distinct new hostile target within cooldown -> immediately preempts to fight back
+  await core.runReflex({
+    kind: 'autonomy_proposal', epoch: 1, stopGeneration: 0, sampleAt: Date.now(),
+    tier: T.COMBAT_DEFENSE, id: 'mc.attack', args: { entityId: 56, target: 'zombie', mode: 'auto' }, targetId: 56,
+  });
+  assert.equal(suspendCount, 2, 'new hostile target must immediately preempt without waiting for cooldown');
 
   core.close();
 });
