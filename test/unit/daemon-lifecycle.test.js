@@ -638,11 +638,11 @@ test('profile hints, anchor lifecycle, keepItems forwarding, lean status, and Ru
   const ct = new RuntimeStateTracker({ desktopCompact: true });
   let anchorRev = 0;
   const fullIdx = [];
-  for (let i = 0; i < 19; i++) {
+  for (let i = 0; i < 51; i++) {
     const r = ct.render({ position: { dimension: 'overworld', pos: { x: i * 2, y: 64, z: 0 }, yaw: 0, pitch: 0 }, vitals: { health: 20, food: 20 }, inventory: { dirt: i + 1 }, nearby: [] }, anchorRev ? { baseRev: anchorRev } : {});
     if (!/\bbase_rev=/.test(r)) { fullIdx.push(i); anchorRev = Number(r.match(/\brev="(\d+)"/)[1]); }
   }
-  assert.deepEqual(fullIdx, [0, 9, 18]);
+  assert.deepEqual(fullIdx, [0, 25, 50]);
   ct.render({ position: null, vitals: null }, { offline: true, baseRev: anchorRev });
   assert.equal(ct.lastRenderStats.fullReason, 'offline_change');
   ct.render({ position: null, vitals: null }, { epoch: 2, offline: true, baseRev: anchorRev });

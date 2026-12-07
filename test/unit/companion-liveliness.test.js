@@ -16,8 +16,8 @@ import { TacticalContext } from '../../dist/body/world/tactical-context.js';
 const flush = () => new Promise((r) => setImmediate(r));
 
 test('Track E1: OwnerChatController uses responsive cooldowns/TTL and owner replies do not silence moments for full cooldown', async () => {
-  assert.equal(DEFAULT_MOMENT_COOLDOWN_MS, 18_000);
-  assert.equal(URGENT_MOMENT_COOLDOWN_MS, 8_000);
+  assert.equal(DEFAULT_MOMENT_COOLDOWN_MS, 60_000);
+  assert.equal(URGENT_MOMENT_COOLDOWN_MS, 20_000);
   assert.equal(WORLD_MOMENT_TTL_MS, 90_000);
   assert.equal(DEFAULT_OWNER_AWAY_THRESHOLD_MS, 25_000);
 

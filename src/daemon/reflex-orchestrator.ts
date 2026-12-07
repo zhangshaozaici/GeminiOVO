@@ -356,8 +356,8 @@ export class ReflexOrchestrator {
     if (typeof id !== 'string' || typeof tier !== 'number' || !Number.isFinite(tier)) return null;
     if (!args) return null;
     if (capabilities.get(id)?.kind !== 'write') return null;
-    // Tier 10 VITAL_ESCAPE only permits the four true fatal hazards (lava/fire/suffocation/drowning).
-    if (tier === AUTONOMY_TIERS.VITAL_ESCAPE && (!hazard || !FATAL_HAZARDS.has(hazard))) return null;
+    // Tier 10 VITAL_ESCAPE only permits true fatal hazards (lava/fire/suffocation/drowning/fall).
+    if (tier === AUTONOMY_TIERS.VITAL_ESCAPE && (!hazard || (!FATAL_HAZARDS.has(hazard) && hazard !== 'fall'))) return null;
     // Tier 60 IDLE_AUTONOMY never initiates movement reflexes (idle_pickup / post_threat_return).
     const rawRuleId = unwrapped.ruleId ?? payload.ruleId;
     if (
