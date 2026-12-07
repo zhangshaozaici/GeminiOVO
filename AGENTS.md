@@ -11,9 +11,9 @@ GeminiOVO 是面向 **Antigravity 桌面端** 的本地 Minecraft Java 1.20.1 �
 | 任务类型 | 先读文档 | 覆盖内容 |
 | :--- | :--- | :--- |
 | 项目文档总入口与阅读协议 | [00. 顶层：项目文档索引与阅读协议](docs/00.%20顶层：项目文档索引与阅读协议.md) | 7 篇现行单源文档地图、三域分工、01 背景、02 边界与 90 全局复盘 |
-| `v0.7.1` 架构、目录分工与内核机制 | [11. 架构：系统拓扑与内核机制](docs/11.%20架构：系统拓扑与内核机制.md) | 进程拓扑、严格 TS 六层 191 模块依赖、显式组合架构、ProtocolAdapter、寻路/跑酷与记忆机制 |
+| `v0.7.x` 架构、目录分工与内核机制 | [11. 架构：系统拓扑与内核机制](docs/11.%20架构：系统拓扑与内核机制.md) | 进程拓扑、严格 TS 六层 191 模块依赖、显式组合架构、ProtocolAdapter、寻路/战斗/反射/落地水与记忆机制 |
 | 8 大生存 Playbook 索引 | [plugin/skills/play-minecraft/references/playbooks-index.md](plugin/skills/play-minecraft/references/playbooks-index.md) | 自动生成索引（400 写 / 1600 读配额、`boat`/`swim`/`barter` 与 `~/.gemini-ovo/playbooks/` 热修） |
-| Bridge / Daemon / Runner / 契约 | [12. Spec：MCP 工具与脚本契约](docs/12.%20Spec：MCP%20工具与脚本契约.md) | 8 MCP 工具（含 `memory`）、FIFO 排队、`pipeline.append`/`revise`、回合态与 21 错误码（含 `OBJECTIVE_BLOCKED`） |
+| Bridge / Daemon / Runner / 契约 | [12. Spec：MCP 工具与脚本契约](docs/12.%20Spec：MCP%20工具与脚本契约.md) | 8 MCP 工具（含 `memory`）、双缓冲 FIFO 排队与热改、`queue_low_water`、`pipeline.append`/`revise`、回合态与 21 错误码 |
 | 13 个 `mc.*` 原语签名索引 | [plugin/skills/play-minecraft/references/api-index.md](plugin/skills/play-minecraft/references/api-index.md) | 自动生成单页精简索引（`<= 12 KB`，含 `itemRef`、通用窗口与 `prep` 连招签名） |
 | 实测记录、问题单与离线基准 | [21. 报告：测试矩阵与历代真服对比](docs/21.%20报告：测试矩阵与历代真服对比.md) | 真服局域网对比（含 7556 / 9142 / 12670 问题单）、自动化测试矩阵与 `docs/assets/records/` 原始 JSON |
 | 游戏内驾驶与对话规范 | [plugin/skills/play-minecraft/SKILL.md](plugin/skills/play-minecraft/SKILL.md) | 三层渐进加载、Playbook/排队/记忆优先、语气参考（含 [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md)） |
@@ -28,7 +28,7 @@ GeminiOVO 是面向 **Antigravity 桌面端** 的本地 Minecraft Java 1.20.1 �
 
 ## 当前状态与常用入口
 
-`v0.7.1`（预发布版；未通过长期真服流畅验收前统一使用 `0.x` 版本号，稳定后再切 `1.x` 正式版）保持 **13 原语、8 MCP 工具、8 个通用 Playbook**，全仓严格 TypeScript（`allowJs: false`、`strict: true`、`strictNullChecks: true`，14 个零导入 Playbook/Helper 开启 `checkJs: true` 并与 `acquire-helpers.ts` 经 `manifest.json` 同步至 `dist/runner/playbooks/`），现有 **191 个模块、926 条内部依赖边、零环**，全六层显式 `any` 与 `as unknown as` 均已清零（**`0 / 0`**）。在 `v0.7.0`（12670 全量 28 项缺陷修复）、`v0.7.1` 寻路 4 波与 Wave 0–6 MC 1.20.1 生存逻辑全链路治理基础上，已完成 6 阶段系统架构重构与全自主外接大脑对话改造（详录见 [11. 架构](docs/11.%20架构：系统拓扑与内核机制.md) 与 [21. 报告](docs/21.%20报告：测试矩阵与历代真服对比.md)）：彻底消除 `DaemonCore` 与 `MineflayerDriver` 原型 Mixin 改为显式组合与 5 桶会话、通过 `ProtocolAdapter` 与 `entity-metadata-1201.ts` 隔离全部裸 `_client`/元数据访问、实现单通 IPC JSON/子区块修订缓存与全链路 `request_id` 追踪、借 TS Project References 隔离 `test/helpers/fake-body-adapter.ts` 并清零全仓 7,112 处显式 `any`、建立声明式 `PLAYBOOK_DESCRIPTORS` + 8 剧本预算 + AST 覆写组装 + 双端回环与 `--portable` 插件安装，并彻底移除本地机械模板回复改为实证 `world_moment` 与定向社交搭话唤醒大脑自由作答。统一 9 项静态门禁（`verify:static`，含默认与 `--portable` 双真装校验）、`FlightRecorder` 因果日志、2×2 CI 矩阵与覆盖率下限棘轮（含 `worker-entry.js` 与 Playbook V8 覆盖率合并）及标准三层测试（`unit` 31 文件 / 267 用例、`integration` 4 套件 / 118 用例、`e2e` 9/9 生存目标 + 6 项基线微基准）均已通过本机门禁，**`v0.7.1` MC 1.20.1 局域网真服复测待执行**。
+`v0.7.1` 预发布系列（当前含 `v0.7.2`–`v0.7.3` 增强；真服长期流畅验收前统一使用 `0.x`）保持 **13 原语、8 MCP 工具、8 个通用 Playbook**，全仓严格 TypeScript（`allowJs: false`、`strict: true`、14 个 Playbook/Helper 开启 `checkJs: true`），现有 **191 个模块、931 条内部依赖边、零环**，全六层显式 `any` 与 `as unknown as` 均归零（**`0 / 0`**）。在 `v0.7.0`–`v0.7.1` 六阶段架构重构与全自主对话改造基础上，已完成 `v0.7.2` 编辑流水线导航与 `v0.7.3` 六轨稳定性/活跃度治理（详录见 [11. 架构](docs/11.%20架构：系统拓扑与内核机制.md) 与 [21. 报告](docs/21.%20报告：测试矩阵与历代真服对比.md)）：战斗反逃跑与末影人/破盾冷却精准裁决、反射防抖动与 `arbiter.dirty` 零死锁退出、寻路防重规划抖动与拉弓/进食干净取消、MLG 落地水半空重装与世界格围栏闭环、14 类实证 `world_moment`（18s/8s 冷却、90s TTL、`visibleBoss`、残血脱险与非 ASCII 中文名注视），以及 `sync_wait_ms: 0` 双缓冲排队、`queue_low_water` 在途补货与 `queue_mode`/`replace_job_id`/`pipeline.revise` 实时队列改写。统一 9 项静态门禁（`verify:static --ci-installed`）、`FlightRecorder` 因果日志、覆盖率下限棘轮及标准三层测试（`unit` **41 文件 / 326 用例**、`integration` **4 套件 / 118 用例**、`e2e` **9/9 目标 + 6/6 微基准**）均已通过本机门禁，**MC 1.20.1 局域网真服复测待执行**。
 
 - 构建与校验：`npm run typecheck`、`npm run build`、`npm run install:plugin`（全局加 `-- --global`，便携加 `-- --portable`）、`npm run gen:api`、`npm run verify:static`
 - 服务与诊断：`npm run daemon`、`npm run bridge`、`npm run logs`（`--tail` / `--errors` / `--job` / `--request` / `--plan` / `--export-incident`）、`npm run metrics`、`npm run metrics -- -c <baseline.json>`
