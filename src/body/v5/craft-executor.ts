@@ -512,7 +512,7 @@ export class CraftExecutor {
     const registry = bot?.registry;
     if (!bot?.recipesFor || !registry) return [];
     const table: BlockLike | null = useTable
-      ? (this.driver.findBlocks({ block: 'crafting_table', radius: 5, limit: 8 })
+      ? (this.driver.findBlocks({ block: 'crafting_table', radius: 20, limit: 16 })
           .map((m) => (m.pos && typeof m.pos === 'object' ? this.driver.rawBlock(m.pos as Vec3Like) : null))
           .find((b): b is BlockLike => b?.name === 'crafting_table') ?? null)
       : null;

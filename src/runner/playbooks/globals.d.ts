@@ -369,9 +369,7 @@ declare global {
     readonly ITEM_ZH_LABELS: Readonly<Record<string, string>>;
     readonly RESOURCE_CATEGORY_LABELS_ZH: Readonly<Record<string, string>>;
     readonly SURVIVAL_ERROR_HINTS_ZH: Readonly<Record<string, string>>;
-    readonly PLAYBOOK_NARRATION_TEMPLATES_ZH: Readonly<Record<string, string>>;
     formatItemZh(name: unknown): string;
-    formatLocaleTemplate(templateKey: string, vars?: Readonly<Record<string, string | number>>): string;
   }
 
   interface PlaybookSurvivalCatalogs {
@@ -386,6 +384,7 @@ declare global {
 
   interface PlaybookBlockClasses {
     readonly TWO_TALL_PLANTS: ReadonlySet<string>;
+    readonly REPLACEABLE_BLOCKS: ReadonlySet<string>;
     normalizeBlockName(name: unknown): string;
     isAirBlockName(name: unknown): boolean;
     isWaterBlockName(name: unknown): boolean;
@@ -395,6 +394,7 @@ declare global {
     isFallingBlockName(name: unknown): boolean;
     isUnbreakableBlockName(name: unknown): boolean;
     isTwoTallPlantName(name: unknown): boolean;
+    isReplaceableBlockName(name: unknown): boolean;
     isWaterloggedState(props: unknown): boolean;
     isWaterBlock(name: unknown, props?: unknown): boolean;
     isBrokenReplacementBlockName(name: unknown): boolean;

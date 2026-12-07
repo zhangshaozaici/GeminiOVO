@@ -106,18 +106,18 @@ test('locale/zh-CN and zero-import contract/helper modules stay import-free and 
     assert.equal(/PCL2/i.test(hint), false, `hint ${k} must not hardcode PCL2`);
   }
   assert.equal(localeZh.formatItemZh('minecraft:diamond_pickaxe'), '钻石镐');
-  assert.equal(localeZh.formatLocaleTemplate('produce_prep', { item: '铁锭' }), '开工啦，先把铁锭的材料理一理。');
+  assert.equal('PLAYBOOK_NARRATION_TEMPLATES_ZH' in localeZh, false);
   assert.equal(matchResourceCategoryLabel('还有多少钻石'), localeZh.RESOURCE_CATEGORY_LABELS_ZH.diamond);
   assert.equal(matchResourceCategoryLabel('铁锭够吗'), localeZh.RESOURCE_CATEGORY_LABELS_ZH.iron);
 
-  // On-demand locale inlining: sustain omits __LOCALE_ZH definition while gather/produce define it.
+  // On-demand locale inlining: built-in playbooks omit __LOCALE_ZH unless an override references locale symbols.
   const sustainRt = loadPlaybookRuntime({ overrideDir: null, playbook: 'sustain' });
   const gatherRt = loadPlaybookRuntime({ overrideDir: null, playbook: 'gather' });
   const produceRt = loadPlaybookRuntime({ overrideDir: null, playbook: 'produce' });
   const defLocale = "Object.defineProperty(globalThis,'__LOCALE_ZH'";
   assert.equal(sustainRt.preloadCode.includes(defLocale), false);
-  assert.equal(gatherRt.preloadCode.includes(defLocale), true);
-  assert.equal(produceRt.preloadCode.includes(defLocale), true);
+  assert.equal(gatherRt.preloadCode.includes(defLocale), false);
+  assert.equal(produceRt.preloadCode.includes(defLocale), false);
 });
 
 test('per-playbook preload byte budgets hold across all 8 playbooks and manifest.json is deterministic', (t) => {

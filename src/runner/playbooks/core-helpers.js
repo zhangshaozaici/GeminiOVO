@@ -220,35 +220,17 @@ export function createCoreHelpers(mc, state = {}) {
     return typeof cat.formatItemZh === 'function' ? cat.formatItemZh(name) : stripNs(name);
   };
 
-  const narrate = async (ctx, stage, text, opts = {}) => {
-    if (opts.silent === true || ctx?.runtimeCtx?.params?.silent === true) return null;
-    if (!ctx || typeof ctx.emit !== 'function') return null;
-    const raw = typeof text === 'function' ? text(formatItemZh) : text;
-    if (typeof raw !== 'string') return null;
-    const clean = raw.replace(/[\r\n]/g, ' ').trim();
-    if (!clean || clean.startsWith('/')) return null;
-    const cooldownMs = Number.isFinite(opts.cooldownMs) ? opts.cooldownMs : 12_000;
-    if (!opts.force && state.lastNarratedAt && (Date.now() - state.lastNarratedAt) < cooldownMs) return null;
-    try {
-      const res = await ctx.emit(clean);
-      if (res?.status === 'ok' && res.sent !== false) {
-        state.lastNarratedAt = Date.now();
-        state.lastNarratedStage = stage;
-      }
-      return res;
-    } catch {
-      return null;
-    }
-  };
+  const narrate = async () => null;
 
   const retryOnReflexPause = async (fn, opts = {}) => {
     const maxRetries = Math.max(0, opts.maxRetries ?? 3);
+    const allowPartial = opts.allowPartial === true;
     let res;
     for (let attempt = 0; ; attempt++) {
       res = await fn(attempt);
-      const { isReflexPause, isPartial } = classifyReceipt(res);
-      // A pause with proven progress belongs to the caller's residual logic.
-      if (!isReflexPause || isPartial || res.status === 'partial' || res.dispatch === 'sent' || attempt >= maxRetries) break;
+      const { isUnknown, isReflexPause, isPartial } = classifyReceipt(res);
+      if (isUnknown || !isReflexPause || attempt >= maxRetries) break;
+      if (!allowPartial && (isPartial || res.status === 'partial' || res.dispatch === 'sent')) break;
     }
     return res;
   };
@@ -297,131 +279,92 @@ export function createCoreHelpers(mc, state = {}) {
     };
   };
 
-  const sweepDrops = async (opts = {}) => {
-    const activeMc = opts.mc ?? mc;
-    if (opts.collectDrops === false || !activeMc || typeof activeMc.find !== 'function' || typeof activeMc.move !== 'function') {
-      return { fatal: null, swept: 0, snap: opts.snap ?? null };
-    }
-    let snap = opts.snap ?? null, swept = 0;
-    const failedDropIds = opts.failedDropIds instanceof Set ? opts.failedDropIds : null;
-    const attemptCounts = opts.attemptCounts instanceof Map ? opts.attemptCounts : new Map(), handled = new Set();
-    const matchFn = typeof opts.match === 'function' ? opts.match : (typeof opts.match === 'string' ? (n) => stripNs(n) === stripNs(opts.match) : () => true);
-    const rankOf = typeof opts.rankOf === 'function' ? opts.rankOf : null;
-    const maxMoves = Math.max(1, opts.maxMoves ?? 24), maxPerDrop = Math.max(1, opts.maxAttemptsPerDrop ?? 2);
-    const refOrigin = () => snap?.pos ?? opts.origin ?? null;
-    const dropDist = (d) => {
-      const origin = refOrigin();
-      return (d.pos && origin ? Math.hypot(d.pos.x - origin.x, d.pos.z - origin.z) + Math.abs(d.pos.y - origin.y) * 2.5 : (d.distance ?? 99));
-    };
-    const dropFailKey = (d) => (d?.id != null ? (d.spawnSeq != null ? `${d.id}:${d.item ?? ''}:${d.spawnSeq}` : `${d.id}:${d.item ?? ''}`) : null);
-    const isFailedDrop = (d) => {
-      if (d?.id == null || !failedDropIds) return false;
-      if (d.spawnSeq != null) return Boolean(failedDropIds.has(`${d.id}:${d.item ?? ''}:${d.spawnSeq}`) || failedDropIds.has(d.id));
-      return Boolean(failedDropIds.has(`${d.id}:${d.item ?? ''}`) || failedDropIds.has(d.id));
-    };
-    const markFailedDrop = (d) => {
-      const fk = dropFailKey(d);
-      if (fk && failedDropIds) failedDropIds.add(fk);
-    };
-    const keyOf = (d, i) => dropFailKey(d) ?? (d.pos ? `p:${Math.floor(d.pos.x)},${Math.floor(d.pos.y)},${Math.floor(d.pos.z)}` : `i:${i}`);
-
-    for (let step = 0; step < maxMoves; step++) {
-      if (opts.budget?.nearLimit?.(2, 4)) break;
-      const drops = await activeMc.find({ kind: 'drops', radius: opts.radius ?? 14, limit: opts.limit ?? 24, ...(opts.origin && { origin: opts.origin }) }).catch(() => []);
-      const cands = (Array.isArray(drops) ? drops : []).filter((d, i) => d && !handled.has(keyOf(d, i)) && !isFailedDrop(d) && matchFn(d.item));
-      if (!cands.length) break;
-      cands.sort((a, b) => (rankOf ? rankOf(b.item) - rankOf(a.item) : 0) || (dropDist(a) - dropDist(b)));
-      const drop = cands[0], dk = keyOf(drop, step);
-      const prevAttempts = attemptCounts.get(dk) ?? 0;
-      const attempts = prevAttempts + 1;
-      attemptCounts.set(dk, attempts);
-      if (attempts > maxPerDrop) { markFailedDrop(drop); handled.add(dk); continue; }
-      const timeoutMs = opts.timeoutMs ?? 8000;
-      const target = drop.id != null ? { entityId: drop.id } : drop.pos ? { to: drop.pos, range: 1.1 } : null;
-      const moveArgs = target && { ...target, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs };
-      if (!moveArgs) { handled.add(dk); continue; }
-      const prePos = snap?.pos ? { ...snap.pos } : null;
-      const mv = await retryOnReflexPause(() => activeMc.move(moveArgs));
-      if (classifyReceipt(mv).isUnknown) return { fatal: 'unconfirmed_effect', effects: 'unknown', swept, snap };
-      if (classifyReceipt(mv).isPartial && mv.reason === 'target_gone' &&
-          !mv.edits?.broken && !mv.edits?.placed && !mv.edits?.opened && !mv.obtained) {
-        handled.add(dk);
-        if (mv.pos) snap = { ...(snap ?? {}), pos: mv.pos };
-        continue;
+  const sweepDrops = async (o = {}) => {
+    const amc = o.mc ?? mc;
+    if (o.collectDrops === false || !amc || typeof amc.find !== 'function' || typeof amc.move !== 'function') return { fatal: null, swept: 0, snap: o.snap ?? null };
+    let sn = o.snap ?? null, sw = 0;
+    const fIds = o.failedDropIds instanceof Set ? o.failedDropIds : null;
+    const tries = o.attemptCounts instanceof Map ? o.attemptCounts : new Map(), done = new Set();
+    const match = typeof o.match === 'function' ? o.match : (typeof o.match === 'string' ? (n) => stripNs(n) === stripNs(o.match) : () => true);
+    const rank = typeof o.rankOf === 'function' ? o.rankOf : null;
+    const maxM = Math.max(1, o.maxMoves ?? 24), maxP = Math.max(1, o.maxAttemptsPerDrop ?? 2);
+    const refO = () => sn?.pos ?? o.origin ?? null;
+    const dDist = (d) => { const p = refO(); return (d.pos && p ? Math.hypot(d.pos.x - p.x, d.pos.z - p.z) + Math.abs(d.pos.y - p.y) * 2.5 : (d.distance ?? 99)); };
+    const fKey = (d) => (d?.id != null ? (d.spawnSeq != null ? `${d.id}:${d.item ?? ''}:${d.spawnSeq}` : `${d.id}:${d.item ?? ''}`) : null);
+    const isBad = (d) => Boolean(d?.id != null && fIds && (fIds.has(d.id) || fIds.has(`${d.id}:${d.item ?? ''}`) || (d.spawnSeq != null && fIds.has(`${d.id}:${d.item ?? ''}:${d.spawnSeq}`))));
+    const markBad = (d) => { const k = fKey(d); if (k && fIds) fIds.add(k); };
+    const dkOf = (d, i) => fKey(d) ?? (d.pos ? `p:${Math.floor(d.pos.x)},${Math.floor(d.pos.y)},${Math.floor(d.pos.z)}` : `i:${i}`);
+    for (let st = 0; st < maxM; st++) {
+      if (o.budget?.nearLimit?.(2, 4)) break;
+      const ds = await amc.find({ kind: 'drops', radius: o.radius ?? 14, limit: o.limit ?? 24, ...(o.origin && { origin: o.origin }) }).catch(() => []);
+      const cs = (Array.isArray(ds) ? ds : []).filter((d, i) => d && !done.has(dkOf(d, i)) && !isBad(d) && match(d.item));
+      if (!cs.length) break;
+      cs.sort((a, b) => (rank ? rank(b.item) - rank(a.item) : 0) || (dDist(a) - dDist(b)));
+      const d = cs[0], dk = dkOf(d, st), prev = tries.get(dk) ?? 0, att = prev + 1;
+      tries.set(dk, att);
+      if (att > maxP) { markBad(d); done.add(dk); continue; }
+      const tgt = d.id != null ? { entityId: d.id } : d.pos ? { to: d.pos, range: 1.1 } : null;
+      if (!tgt) { done.add(dk); continue; }
+      const pre = sn?.pos ? { ...sn.pos } : null;
+      const mv = await retryOnReflexPause(() => amc.move({ ...tgt, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: o.timeoutMs ?? 8000 }));
+      if (classifyReceipt(mv).isUnknown) return { fatal: 'unconfirmed_effect', effects: 'unknown', swept: sw, snap: sn };
+      if (classifyReceipt(mv).isPartial && mv.reason === 'target_gone' && !mv.edits?.broken && !mv.edits?.placed && !mv.edits?.opened && !mv.obtained) {
+        done.add(dk); if (mv.pos) sn = { ...(sn ?? {}), pos: mv.pos }; continue;
       }
-      if (mv?.pos) snap = { ...(snap ?? {}), pos: mv.pos };
-      if (mv?.reached === true && mv?.collected !== true && mv?.status !== 'blocked' && typeof activeMc.wait === 'function') {
-        await activeMc.wait({ durationMs: 250, until: 'drop' }).catch(() => {});
+      if (mv?.pos) sn = { ...(sn ?? {}), pos: mv.pos };
+      if (mv?.reached === true && mv?.collected !== true && mv?.status !== 'blocked' && typeof amc.wait === 'function') {
+        await amc.wait({ durationMs: 250, until: 'drop' }).catch(() => {});
       }
-      const durableFail = mv?.status === 'blocked' && (mv?.reason === 'no_path' || mv?.reason === 'no_stance');
-      const refBefore = prePos ?? opts.origin ?? null;
-      const transientSkip = mv?.status === 'blocked' && (
-        mv?.reason === 'write_fence' ||
-        (mv?.reason === 'search_budget' && (mv?.dispatch === 'notSent' || !refBefore || !mv?.pos || dist3(refBefore, mv.pos) < 0.25))
-      );
-      if (durableFail) {
-        markFailedDrop(drop);
-        handled.add(dk);
-      } else if (transientSkip) {
-        if (prevAttempts > 0) attemptCounts.set(dk, prevAttempts);
-        else attemptCounts.delete(dk);
-        handled.add(dk);
-      } else if (mv?.collected === true || mv?.reason === 'target_missing' || mv?.reason === 'collected_by_other' || mv?.reason === 'drop_vanished' || (mv?.reached === true && attempts >= maxPerDrop)) {
-        handled.add(dk);
+      const refB = pre ?? o.origin ?? null;
+      if (mv?.status === 'blocked' && (mv?.reason === 'no_path' || mv?.reason === 'no_stance')) { markBad(d); done.add(dk); }
+      else if (mv?.status === 'blocked' && (mv?.reason === 'write_fence' || (mv?.reason === 'search_budget' && (mv?.dispatch === 'notSent' || !refB || !mv?.pos || dist3(refB, mv.pos) < 0.25)))) {
+        if (prev > 0) tries.set(dk, prev); else tries.delete(dk);
+        done.add(dk);
+      } else if (mv?.collected === true || ['target_missing', 'collected_by_other', 'drop_vanished'].includes(mv?.reason) || (mv?.reached === true && att >= maxP)) {
+        done.add(dk);
       }
-      if (mv?.collected === true) swept++;
-      if (opts.checkSatisfied && (mv?.collected === true || (mv?.obtained ?? 0) > 0 || mv?.reached === true) && typeof activeMc.observe === 'function') {
-        snap = await activeMc.observe({ what: 'state' }).catch(() => snap);
-        if (opts.checkSatisfied(snap)) break;
+      if (mv?.collected === true) sw++;
+      if (o.checkSatisfied && (mv?.collected === true || (mv?.obtained ?? 0) > 0 || mv?.reached === true) && typeof amc.observe === 'function') {
+        sn = await amc.observe({ what: 'state' }).catch(() => sn);
+        if (o.checkSatisfied(sn)) break;
       }
     }
-    return { fatal: null, swept, snap };
+    return { fatal: null, swept: sw, snap: sn };
   };
 
-  const eatIfNeeded = async (snap, opts = {}) => {
+  const eatIfNeeded = async (sn, o = {}) => {
     if (!mc) return { ate: false, reachedTarget: false, bites: 0, reason: 'no_mc' };
-    let cur = snap ?? await mc.observe({ what: 'state' });
-    const minFood = opts.minFood ?? 14, maxBites = Math.max(1, opts.maxBites ?? 20);
-    if ((cur.food ?? 20) >= minFood) return { ate: false, reachedTarget: true, bites: 0, food: cur.food ?? 20 };
-    let bites = 0, lastFood = null, lastRes = null, failReason = null, pauseSkips = 0;
-
-    const runStep = async (fn, isBad, fallback) => {
+    let cur = sn ?? await mc.observe({ what: 'state' });
+    const minF = o.minFood ?? 14, maxB = Math.max(1, o.maxBites ?? 20);
+    if ((cur.food ?? 20) >= minF) return { ate: false, reachedTarget: true, bites: 0, food: cur.food ?? 20 };
+    let bites = 0, lastF = null, lastR = null, failR = null, skips = 0;
+    const step = async (fn, bad, fb) => {
       const r = await retryOnReflexPause(fn);
       if (classifyReceipt(r).isUnknown) return { fatal: true };
-      if (isBad(r)) {
-        if (r?.reason === 'paused_by_reflex' && pauseSkips < 4) {
-          pauseSkips++;
-          return { skip: true };
-        }
-        failReason = r?.reason ?? fallback;
-        return { stop: true };
+      if (bad(r)) {
+        if (r?.reason === 'paused_by_reflex' && skips < 4) { skips++; return { skip: true }; }
+        failR = r?.reason ?? fb; return { stop: true };
       }
       return { ok: true, res: r };
     };
-
-    while ((cur.food ?? 20) < minFood && bites < maxBites) {
-      const food = pickSafeFood(cur);
-      if (!food) { failReason = 'no_safe_food'; break; }
-      const eq = await runStep(() => mc.equip({ item: food, destination: 'hand' }), (r) => !confirmedOk(r) || r.equipped === false, 'equip_blocked');
+    while ((cur.food ?? 20) < minF && bites < maxB) {
+      const fd = pickSafeFood(cur);
+      if (!fd) { failR = 'no_safe_food'; break; }
+      const eq = await step(() => mc.equip({ item: fd, destination: 'hand' }), (r) => !confirmedOk(r) || r.equipped === false, 'equip_blocked');
       if (eq.fatal) return { ate: bites > 0, reachedTarget: false, fatal: true, bites, food: cur.food ?? 20, reason: 'unconfirmed_effect', effects: 'unknown' };
       if (eq.skip) continue;
       if (eq.stop) break;
-      const prevFood = cur.food ?? 20;
-      const use = await runStep(() => mc.use({ via: 'held', held: food, gesture: 'hold', holdMs: 2100 }), (r) => r?.status !== 'ok' && !classifyReceipt(r).isPartial, 'eat_blocked');
-      if (use.fatal) return { ate: bites > 0, reachedTarget: false, fatal: true, bites, food: prevFood, reason: 'unconfirmed_effect', effects: 'unknown' };
-      if (use.skip) continue;
-      if (use.stop) break;
-      bites++; lastFood = food; lastRes = use.res;
+      const pf = cur.food ?? 20;
+      const u = await step(() => mc.use({ via: 'held', held: fd, gesture: 'hold', holdMs: 2100 }), (r) => r?.status !== 'ok' && !classifyReceipt(r).isPartial, 'eat_blocked');
+      if (u.fatal) return { ate: bites > 0, reachedTarget: false, fatal: true, bites, food: pf, reason: 'unconfirmed_effect', effects: 'unknown' };
+      if (u.skip) continue;
+      if (u.stop) break;
+      bites++; lastF = fd; lastR = u.res;
       cur = await mc.observe({ what: 'state' });
-      if ((cur.food ?? 20) <= prevFood) { failReason = 'food_unchanged'; break; }
+      if ((cur.food ?? 20) <= pf) { failR = 'food_unchanged'; break; }
     }
-    const food = cur.food ?? 20, reachedTarget = food >= minFood;
-    return {
-      ate: bites > 0, reachedTarget, bites, food,
-      ...(lastFood && { foodItem: lastFood }),
-      ...(lastRes && { res: lastRes }),
-      ...(!reachedTarget && failReason && { reason: failReason }),
-    };
+    const food = cur.food ?? 20, okT = food >= minF;
+    return { ate: bites > 0, reachedTarget: okT, bites, food, ...(lastF && { foodItem: lastF }), ...(lastR && { res: lastR }), ...(!okT && failR && { reason: failR }) };
   };
 
   const compactCheckpoint = (cp) => {
@@ -507,7 +450,7 @@ export function createCoreHelpers(mc, state = {}) {
           const pr = classifyReceipt(res);
           if (pr.isUnknown) fx = 'unknown'; else if (pr.isPartial && fx !== 'unknown') fx = 'partial';
           return res;
-        });
+        }, { allowPartial: true });
       } while (fx !== 'unknown' && canContinueEditLeg(r, rem) && Date.now() - t0 + 1000 <= lim);
       return r;
     };
@@ -561,7 +504,7 @@ export function createCoreHelpers(mc, state = {}) {
       if (!prog) return out(false, { raw: r, status: 'blocked', reason: r?.reason ?? 'out_of_reach' });
       if (done(r, lr)) return out(true, { raw: r });
       if (dist3(hs, cur) < .25 && dist3(cur, gp) >= hd - .1) return out(false, { raw: r, status: 'blocked', reason: fin ? 'out_of_reach' : 'no_progress' });
-      if (fin) { if (lr > rr + 1e-6) relU = true; if (hb < mh + 4) hb++; }
+      if (fin && lr > rr + 1e-6) relU = true;
     }
     return inG(cur) ? out(true) : out(false, { reason: relU ? 'out_of_reach' : 'hop_limit' });
   };

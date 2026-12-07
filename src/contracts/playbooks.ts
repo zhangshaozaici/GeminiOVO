@@ -123,11 +123,11 @@ export const PLAYBOOK_DESCRIPTORS: Readonly<Record<PlaybookId, PlaybookDescripto
     category: 'resource',
     helpers: ['core-helpers', 'box-helpers', 'mining-helpers'],
     catalogs: ['item-catalog', 'item-catalog-extra', 'survival-catalogs', 'block-classes', 'protocol'],
-    locale: true,
+    locale: false,
     composes: [],
     budgetBytes: 115_000,
     accounting: DEFAULT_PLAYBOOK_ACCOUNTING,
-    localeKeys: ['formatItemZh', 'gather_flora', 'gather_start'],
+    localeKeys: [],
   },
   travel: {
     id: 'travel',
@@ -155,7 +155,7 @@ export const PLAYBOOK_DESCRIPTORS: Readonly<Record<PlaybookId, PlaybookDescripto
     id: 'sustain',
     category: 'readiness',
     helpers: ['core-helpers', 'container-helpers', 'craft-helpers', 'acquire-helpers'],
-    catalogs: ['item-catalog', 'protocol'],
+    catalogs: ['item-catalog', 'block-classes', 'protocol'],
     locale: false,
     composes: [],
     budgetBytes: 115_000,
@@ -166,18 +166,18 @@ export const PLAYBOOK_DESCRIPTORS: Readonly<Record<PlaybookId, PlaybookDescripto
     id: 'produce',
     category: 'production',
     helpers: ['core-helpers', 'container-helpers', 'craft-helpers'],
-    catalogs: ['item-catalog', 'smelt-catalog', 'survival-catalogs', 'protocol'],
-    locale: true,
+    catalogs: ['item-catalog', 'smelt-catalog', 'survival-catalogs', 'block-classes', 'protocol'],
+    locale: false,
     composes: [],
     budgetBytes: 120_000,
     accounting: DEFAULT_PLAYBOOK_ACCOUNTING,
-    localeKeys: ['formatItemZh', 'produce_prep'],
+    localeKeys: [],
   },
   place: {
     id: 'place',
     category: 'construction',
     helpers: ['core-helpers', 'box-helpers'],
-    catalogs: ['item-catalog', 'protocol'],
+    catalogs: ['item-catalog', 'block-classes', 'protocol'],
     locale: false,
     composes: [],
     budgetBytes: 80_000,
@@ -446,6 +446,54 @@ function normalizePlaceCells(val: unknown): Array<Record<string, unknown>> {
   });
 }
 
+function normalizePlaceShapes(val: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(val) || val.length < 1 || val.length > 16) {
+    bad('Param "shapes" must be an array of 1..16 shape definitions.');
+  }
+  return val.map((shape) => {
+    assertPlainObject(shape, 'shapes[]');
+    rejectUnknownKeys(shape, ['type', 'origin', 'size', 'block', 'item', 'posture', 'openings'], 'shapes[]');
+    assertEnum(shape.type, ['box', 'hollow_box', 'wall', 'floor'] as const, 'shapes[].type');
+    if (shape.origin === undefined || shape.size === undefined) {
+      bad('Each entry in "shapes" requires "origin" and "size".');
+    }
+    const origin = assertIntPos(shape.origin, 'shapes[].origin');
+    const size = normalizeDimensions(shape.size, 'shapes[].size');
+    validateBounds(boundsFrom(origin, size), false, 'shapes[]');
+    const out: Record<string, unknown> = { type: shape.type, origin, size };
+    if (shape.block !== undefined) out.block = normalizeRegistryName(shape.block, 'shapes[].block');
+    if (shape.item !== undefined) out.item = normalizeRegistryName(shape.item, 'shapes[].item');
+    if (shape.posture !== undefined) {
+      assertEnum(shape.posture, ['stand', 'sneak'] as const, 'shapes[].posture');
+      out.posture = shape.posture;
+    }
+    if (shape.openings !== undefined) {
+      if (!Array.isArray(shape.openings) || shape.openings.length > 32) {
+        bad('Param "shapes[].openings" must be an array of up to 32 entries.');
+      }
+      out.openings = shape.openings.map((op) => {
+        assertPlainObject(op, 'shapes[].openings[]');
+        if (op.pos !== undefined) {
+          rejectUnknownKeys(op, ['pos'], 'shapes[].openings[]');
+          return { pos: assertIntPos(op.pos, 'shapes[].openings[].pos') };
+        }
+        if (op.origin !== undefined || op.size !== undefined) {
+          rejectUnknownKeys(op, ['origin', 'size'], 'shapes[].openings[]');
+          const opOrigin = assertIntPos(op.origin, 'shapes[].openings[].origin');
+          const opSize = normalizeDimensions(op.size, 'shapes[].openings[].size');
+          return boundsFrom(opOrigin, opSize);
+        }
+        rejectUnknownKeys(op, ['min', 'max'], 'shapes[].openings[]');
+        return validateBounds({
+          min: assertIntPos(op.min, 'shapes[].openings[].min'),
+          max: assertIntPos(op.max, 'shapes[].openings[].max'),
+        }, false, 'shapes[].openings[]');
+      });
+    }
+    return out;
+  });
+}
+
 function normalizeDimensions(value: unknown, key: string, footprint = false): Record<string, number> {
   let val = value;
   if (footprint && typeof val === 'number' && Number.isInteger(val)) val = { x: val, z: val };
@@ -590,8 +638,12 @@ function validateParamValue(val: unknown, paramSpec: PlaybookParamSpec, key: str
     }
     case 'transferItems':
       return normalizeTransferItems(val);
+    case 'want':
+      return normalizeWant(val);
     case 'placeCells':
       return normalizePlaceCells(val);
+    case 'placeShapes':
+      return normalizePlaceShapes(val);
     case 'footprint':
       return normalizeDimensions(val, key, true);
     case 'size':
@@ -713,7 +765,7 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       allowMakeRoom: { kind: 'boolean', type: 'boolean', required: false, description: 'Allow freeing inventory room if full.' },
       allowToolCraft: { kind: 'boolean', type: 'boolean', required: false, description: 'Allow crafting missing pickaxe tiers.' },
       allowDiamondCraft: { kind: 'boolean', type: 'boolean', required: false, description: 'Authorize spending diamonds on tools.' },
-      silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Suppress optional narration emits.' },
+      silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Reserved (no-op).' },
     },
     applyDefaults: (out) => {
       if (out.recoverDrops) {
@@ -796,7 +848,7 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       allowBridge: { kind: 'boolean', type: 'boolean', required: false, description: 'Allow bridging (wilderness only).' },
       allowPillar: { kind: 'boolean', type: 'boolean', required: false, description: 'Allow pillaring (wilderness only).' },
       timeoutMs: { kind: 'number', type: 'integer', integer: true, required: false, min: 1_000, max: 1_200_000, description: 'Travel timeout in ms.' },
-      silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Suppress optional narration emits.' },
+      silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Reserved (no-op).' },
     },
     applyDefaults: (out) => {
       const intent = typeof out.intent === 'string' ? out.intent : '';
@@ -857,7 +909,7 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       maxDrops: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 64, description: 'Max stacks dropped in make_room.' },
       allowKeepItem: { kind: 'boolean', type: 'boolean', required: false, description: 'Allow giving protected keepItems.' },
       strictCount: { kind: 'boolean', type: 'boolean', required: false, description: 'Require exact count verification.' },
-      silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Suppress optional narration emits.' },
+      silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Reserved (no-op).' },
     },
     constraints: (out) => {
       if (out.item !== undefined && out.items !== undefined) {
@@ -905,7 +957,7 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       allowChestSearch: { kind: 'boolean', type: 'boolean', required: false, description: 'Allow checking nearby chests.' },
       chestSearchRadius: { kind: 'number', type: 'integer', integer: true, required: false, default: 16, min: 1, max: 20, description: 'Chest search radius (1..20).' },
       maxChestPeeks: { kind: 'number', type: 'integer', integer: true, required: false, default: 3, min: 0, max: 3, description: 'Max blind chest peeks (0..3).' },
-      silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Suppress optional narration emits.' },
+      silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Reserved (no-op).' },
     },
     example: {
       playbook: 'sustain',
@@ -938,9 +990,11 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       radius: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 64, description: 'Station search radius (1..64).' },
       maxCraftBatch: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 64, description: 'Max craft reps per batch.' },
       autoPlaceTable: { kind: 'boolean', type: 'boolean', required: false, description: 'Auto-place owned crafting_table.' },
+      keepStation: { kind: 'boolean', type: 'boolean', required: false, description: 'Keep auto-placed station instead of reclaiming.' },
+      wait: { kind: 'boolean', type: 'boolean', required: false, description: 'If false in smelt mode, return after loading.' },
       maxPolls: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 120, description: 'Max furnace poll iterations.' },
       pollMs: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 10_000, description: 'Poll wait interval in ms.' },
-      silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Suppress optional narration emits.' },
+      silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Reserved (no-op).' },
     },
     constraints: (out) => {
       if (out.item === undefined && !(out.method === 'smelt' && out.input !== undefined)) {
@@ -967,7 +1021,9 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       item: { kind: 'registryName', type: 'string', required: false, description: 'Inventory item used for placement.' },
       pos: { kind: 'intPos', type: 'Pos', required: false, description: 'Single placement target coordinates.' },
       normal: { kind: 'intPos', type: 'Pos', required: false, description: 'Default placement face normal.' },
+      want: { kind: 'want', type: 'object', required: false, description: 'Single-cell placement want spec.' },
       cells: { kind: 'placeCells', type: 'Array<{pos,normal?,want?,block?,item?,posture?}>', required: false, description: 'Ordered targets; each entry requires pos:{x,y,z}.' },
+      shapes: { kind: 'placeShapes', type: 'Array<{type,origin,size,block?,openings?}>', required: false, description: 'Building primitives (box|hollow_box|wall|floor) with optional openings.' },
       mode: { kind: 'enum', type: 'string', enum: ['build', 'light', 'repair', 'ignite', 'level', 'clear', 'fill', 'fluid'], required: false, default: 'build', description: 'Placement behavior mode.' },
       box: { kind: 'box', type: '{min:Pos,max:Pos}', required: false, description: 'Inclusive terraform bounds; at most 4096 observed cells including level clearance/support.' },
       origin: { kind: 'intPos', type: 'Pos', required: false, description: 'Minimum corner for size, or northwest cell for an infinite pool.' },
@@ -985,7 +1041,7 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       ignitePos: { kind: 'intPos', type: 'Pos', required: false, description: 'Ignition target coordinates.' },
       igniteNormal: { kind: 'intPos', type: 'Pos', required: false, description: 'Ignition face normal.' },
       portalFrame: { kind: 'intPosList', type: 'Pos[]', minItems: 1, maxItems: 128, required: false, description: 'Expected Nether portal interior cells (not obsidian); use ignitePos for the clicked frame block.' },
-      silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Suppress optional narration emits.' },
+      silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Reserved (no-op).' },
     },
     constraints: (out) => {
       if (out.mode === 'fluid') {
@@ -1008,10 +1064,12 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       }
       const modeBypass = out.mode === 'light' || out.mode === 'repair' || out.mode === 'ignite' || out.ignite === true;
       if (modeBypass) return;
-      const hasDefaultBlock = out.block !== undefined || out.item !== undefined;
+      const hasDefaultBlock = out.block !== undefined || out.item !== undefined || (isPlainObject(out.want) && out.want.block !== undefined);
       const cellsCoverBlock = Array.isArray(out.cells) && out.cells.length > 0 &&
         out.cells.every((c) => isPlainObject(c) && (c.block !== undefined || c.item !== undefined || (isPlainObject(c.want) && c.want.block !== undefined)));
-      if (!hasDefaultBlock && !cellsCoverBlock) {
+      const shapesCoverBlock = Array.isArray(out.shapes) && out.shapes.length > 0 &&
+        out.shapes.every((s) => isPlainObject(s) && (s.block !== undefined || s.item !== undefined));
+      if (!hasDefaultBlock && !cellsCoverBlock && !shapesCoverBlock) {
         bad('Param "block" (or "item" / per-cell block) is required unless mode is light/repair/ignite.');
       }
     },
@@ -1050,7 +1108,7 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       item: { kind: 'registryName', type: 'string', required: false, description: 'Held item for entity interaction.' },
       crop: { kind: 'blockPattern', type: 'string', required: false, description: 'Single crop name alias.' },
       crops: { kind: 'blockPatternList', type: 'string[]', minItems: 1, maxItems: 16, required: false, description: 'Crop list alias.' },
-      silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Suppress optional narration emits.' },
+      silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Reserved (no-op).' },
     },
     applyDefaults: (out) => {
       out.action ??= 'harvest';

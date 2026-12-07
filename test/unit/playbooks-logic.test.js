@@ -247,11 +247,13 @@ test('core/box/mining/container helpers: decodeBox, peel safety, variant sigs, d
   assert.equal(calls, 1);
 
   let emits = 0;
-  const ctx = { emit: async () => (++emits === 1 ? blocked('rate_limit') : ok({ sent: true })) };
-  await helpers.narrate(ctx, 'k', '先探路。');
-  await helpers.narrate(ctx, 'k', '能走了。');
-  await helpers.narrate(ctx, 'k', '别刷屏。');
-  assert.equal(emits, 2);
+  const ctx = { emit: async () => (++emits, ok({ sent: true })) };
+  assert.equal(await helpers.narrate(ctx, 'k', '先探路。'), null);
+  assert.equal(emits, 0);
+  for (const id of ['gather', 'place', 'produce', 'sustain', 'tend', 'transfer', 'travel']) {
+    const src = readFileSync(resolve(`src/runner/playbooks/${id}.js`), 'utf8');
+    assert.equal(/\bnarrate\s*\(/.test(src), false, `${id}.js must emit zero template narrations`);
+  }
 
   const dirtyMc = {
     observe: async () => ({ id: 3, inventoryStart: 27, cursor: { name: 'coal', count: 1 } }),
@@ -850,4 +852,66 @@ test('place & tend: chest facing, reflex resume, fluid witnesses, 9x9 farm, Y-sh
   assert.equal((await runPb('tend', { action: 'shear', entityId: 4 }, animalMc)).sheared, 1);
   animalMc.use = async () => ({ status: 'ok', effects: 'unknown' });
   assert.equal((await runPb('tend', { action: 'shear', entityId: 4 }, animalMc)).confirmed, 0);
+});
+
+test('wave2a: shapes build, smelt wait:false, arch recipes, reclaimStation guardrails, bed fallback & reflex checkpoint', async () => {
+  const { REPLACEABLE_BLOCKS } = await import('../../dist/contracts/index.js');
+  assert.equal(REPLACEABLE_BLOCKS.has('grass') && !REPLACEABLE_BLOCKS.has('short_grass'), true);
+  const { dependencyRecipes } = globalThis.__CRAFT_HELPERS;
+  assert.deepEqual([dependencyRecipes('oak_stairs', {})[0]?.yield, dependencyRecipes('glass_pane', {})[0]?.yield, dependencyRecipes('ladder', {})[0]?.yield, dependencyRecipes('stone_brick_slab', {})[0]?.ingredients?.stone_bricks], [4, 16, 3, 3]);
+
+  // place({ shapes }) bottom-to-top with door opening cutout + single-cell want preservation
+  const built = [];
+  const shapeMc = {
+    observe: async ({ what, positions }) => what === 'state' ? { pos: p(0.5, 64, 0.5), inventory: { oak_planks: 64 } }
+      : { blocks: (positions ?? []).map((pos) => ({ pos, state: 'known', block: 'air' })) },
+    move: async ({ work }) => ok({ reached: true, pos: p(0.5, 64, 0.5), coveredIds: work?.targets?.map(posKey) ?? [] }),
+    equip: async () => ok({ equipped: true }),
+    use: async ({ aim, want }) => (built.push({ y: aim.pos.y, key: posKey(aim.pos), want }), ok({ confirmed: true })),
+  };
+  const sRes = await runPb('place', { shapes: [{ type: 'wall', origin: p(2, 64, 0), size: { x: 3, y: 2, z: 1 }, block: 'oak_planks', openings: [{ pos: p(3, 64, 0) }] }] }, shapeMc);
+  assert.deepEqual([sRes.status, built.length, built.some((b) => b.key === '3,64,0'), built[0].y <= built.at(-1).y], ['ok', 5, false, true]);
+  built.length = 0;
+  await runPb('place', { pos: p(2, 64, 0), block: 'chest', want: { block: 'chest', props: { facing: 'north' } } }, shapeMc);
+  assert.equal(built[0]?.want?.props?.facing, 'north');
+
+  // produce(smelt, wait:false) loads & returns without calling mc.wait
+  const smeltMc = {
+    observe: async ({ what, positions }) => what === 'state' ? { pos: p(0, 64, 0), inventory: { raw_iron: 4, coal: 2 } }
+      : what === 'window' ? { id: 9, windowGeneration: 1, type: 'minecraft:furnace', inventoryStart: 3, properties: { 0: 0, 2: 0, 3: 200 }, containerSlots: [], playerSlots: [{ slot: 9, name: 'raw_iron', count: 4 }, { slot: 10, name: 'coal', count: 2 }] }
+        : { blocks: (positions ?? []).map((pos) => ({ pos, state: 'known', block: pos.y === 63 ? 'stone' : 'furnace' })) },
+    find: async () => [{ pos: p(1, 64, 0), block: 'furnace' }],
+    use: async () => ok({ window: { id: 9, generation: 1 } }),
+    window: async ({ action }) => action === 'close' ? ok() : ok({ count: 2 }),
+    wait: async () => assert.fail('wait:false must not call mc.wait'),
+  };
+  const ldRes = await runPb('produce', { method: 'smelt', input: 'raw_iron', count: 4, wait: false }, smeltMc);
+  assert.deepEqual([ldRes.status, ldRes.reason, ldRes.loaded], ['ok', 'smelt_loaded', true]);
+
+  // reclaimStation guardrails: home / keepStation / next produce / no pickaxe / empty furnace with pickaxe
+  let digs = 0;
+  const recMc = { dig: async () => (++digs, ok({ broken: true })), observe: async () => ({ pos: p(100, 64, 0), inventory: { stone_pickaxe: 1 } }) };
+  const h = createHelpers(recMc, {});
+  const wildSnap = { pos: p(100, 64, 0), inventory: { stone_pickaxe: 1 } };
+  assert.equal((await h.reclaimStation(p(101, 64, 0), 'furnace', wildSnap, { home: p(95, 64, 0), furnaceEmpty: true })).reclaimed, false);
+  assert.equal((await h.reclaimStation(p(101, 64, 0), 'furnace', wildSnap, { keepStation: true, furnaceEmpty: true })).reclaimed, false);
+  assert.equal((await h.reclaimStation(p(101, 64, 0), 'furnace', wildSnap, { nextStepPlaybook: 'produce', furnaceEmpty: true })).reclaimed, false);
+  assert.equal((await h.reclaimStation(p(101, 64, 0), 'furnace', { pos: p(100, 64, 0), inventory: {} }, { furnaceEmpty: true })).reclaimed, false);
+  assert.equal((await h.reclaimStation(p(101, 64, 0), 'furnace', wildSnap, { furnaceEmpty: true })).reclaimed, true);
+  assert.equal(digs, 1);
+
+  // sustain rest falls back to beds[1] + travel paused_by_reflex checkpoints instead of hard escalating
+  let bedCalls = 0, sleeping = false;
+  const bedMc = {
+    observe: async () => ({ pos: p(0, 64, 0), health: 20, food: 20, isSleeping: sleeping, env: { dayPhase: 'night' }, inventory: {}, equipment: {} }),
+    find: async () => [{ pos: p(1, 64, 0), block: 'red_bed' }, { pos: p(3, 64, 0), block: 'red_bed' }],
+    use: async ({ aim }) => (++bedCalls === 1 ? blocked('out_of_reach') : (sleeping = true, assert.deepEqual(aim.pos, p(3, 64, 0)), ok())),
+    wait: async () => ok(),
+  };
+  assert.equal((await runPb('sustain', { needs: ['rest'], sleepWaitMs: 0 }, bedMc)).status, 'ok');
+  const reflexMc = {
+    observe: async () => ({ pos: p(0, 64, 0) }),
+    move: async () => ({ status: 'partial', effects: 'partial', dispatch: 'sent', reason: 'paused_by_reflex', pos: p(1, 64, 0) }),
+  };
+  assert.equal((await runPb('travel', { to: p(10, 64, 0) }, reflexMc)).status, 'checkpoint');
 });

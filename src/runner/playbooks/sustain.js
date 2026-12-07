@@ -35,10 +35,15 @@ export async function run(params = {}, ctx = {}) {
   const foodCount = (s) => helpers.countItem(s, (name) => helpers.catalog.isSafeFood(name));
   let nether, shelterNext, restMeta;
 
-  const blockedReceipt = (receipt) => helpers.failReceipt({
-    playbook: 'sustain', snap, confirmed: satisfied.length, remaining: Math.max(1, unresolved.length),
-    reason: receipt.reason ?? 'readiness_blocked', ...(receipt.effects && { effects: receipt.effects }),
-  });
+  const placedStations = [];
+  let fatalEncountered = false;
+  const blockedReceipt = (receipt) => {
+    if (helpers.classifyReceipt(receipt).isUnknown || receipt?.effects === 'unknown') fatalEncountered = true;
+    return helpers.failReceipt({
+      playbook: 'sustain', snap, confirmed: satisfied.length, remaining: Math.max(1, unresolved.length),
+      reason: receipt.reason ?? 'readiness_blocked', ...(receipt.effects && { effects: receipt.effects }),
+    });
+  };
   const checkFatal = (acq) => (helpers.classifyReceipt(acq).isUnknown || acq?.closeBlocked)
     ? blockedReceipt(acq) : null;
 
@@ -50,7 +55,7 @@ export async function run(params = {}, ctx = {}) {
     return { ok: true };
   };
 
-  const acquireOpts = { allowChestSearch: params.allowChestSearch !== false, chestSearchRadius: params.chestSearchRadius ?? 16, maxChestPeeks: params.maxChestPeeks ?? 3, checkedChests, allowDiamondCraft: diamondAuthorized, allowIronCraft: params.allowIronCraft !== false, craftBudget: allowedMaterials, maxCrafts, craftCounter, allowPlaceTable: params.allowPlaceTable !== false, prepWood: true, ensureTable: true, allowWoodConversion: true, minDurability };
+  const acquireOpts = { allowChestSearch: params.allowChestSearch !== false, chestSearchRadius: params.chestSearchRadius ?? 16, maxChestPeeks: params.maxChestPeeks ?? 3, checkedChests, allowDiamondCraft: diamondAuthorized, allowIronCraft: params.allowIronCraft !== false, craftBudget: allowedMaterials, maxCrafts, craftCounter, allowPlaceTable: params.allowPlaceTable !== false, prepWood: true, ensureTable: true, allowWoodConversion: true, minDurability, placedStations };
   const acquire = (req, extra, cat = req?.kind ?? 'item') => helpers.acquireItemOrGear(mc, snap, req, { ...acquireOpts, peeksUsed: peekFor(cat), ...extra });
 
   const expanded = [];
@@ -119,15 +124,13 @@ export async function run(params = {}, ctx = {}) {
     return null;
   };
 
+  try {
   for (let deficitIdx = 0; deficitIdx < expanded.length; deficitIdx++) {
     const deficit = expanded[deficitIdx];
     const remainingDeficits = expanded.slice(deficitIdx);
 
     if (deficit === 'food') {
       const effectiveMinFood = (snap.health ?? 20) < minHealth ? Math.max(minFood, 18) : minFood;
-      if ((snap.food ?? 20) < effectiveMinFood && helpers.pickSafeFood(snap)) {
-        await helpers.narrate(ctx, 'sustain', '先吃两口，填饱肚子才好继续跑。', { silent: params.silent });
-      }
       const eaten = await helpers.eatIfNeeded(snap, { minFood: effectiveMinFood });
       if (eaten.fatal) return blockedReceipt(eaten);
       if (eaten.ate) {
@@ -345,8 +348,12 @@ export async function run(params = {}, ctx = {}) {
         continue;
       }
       const beforeSnap = snap;
-      const useBed = await helpers.retryOnReflexPause(() => mc.use({ via: 'block', aim: { pos: beds[0].pos }, autoApproach: true }));
-      if (helpers.classifyReceipt(useBed).isUnknown) return blockedReceipt(helpers.mutationFailure(useBed));
+      let useBed = null;
+      for (const cand of beds.slice(0, 4)) {
+        useBed = await helpers.retryOnReflexPause(() => mc.use({ via: 'block', aim: { pos: cand.pos }, autoApproach: true }));
+        if (helpers.classifyReceipt(useBed).isUnknown) return blockedReceipt(helpers.mutationFailure(useBed));
+        if (useBed?.status === 'ok' || useBed?.bedStatus === 'monsters_nearby' || useBed?.bedStatus === 'not_possible_now' || useBed?.bedStatus === 'respawn_set_only') break;
+      }
       if (useBed?.status !== 'ok') { unresolved.push({ deficit: 'rest', reason: useBed?.reason ?? 'rest_failed' }); continue; }
       if (useBed?.bedStatus === 'monsters_nearby' || useBed?.bedStatus === 'not_possible_now') {
         unresolved.push({ deficit: 'rest', reason: useBed.bedStatus });
@@ -401,6 +408,14 @@ export async function run(params = {}, ctx = {}) {
           }
         }
         unresolved.push({ deficit: 'rest', reason: failReason });
+      }
+    }
+  }
+  } finally {
+    if (!fatalEncountered && placedStations.length > 0 && typeof helpers.reclaimStation === 'function') {
+      for (const st of placedStations.reverse()) {
+        const rec = await helpers.reclaimStation(st.pos, st.item, snap, { ctx, furnaceEmpty: true });
+        if (rec?.snap) snap = rec.snap;
       }
     }
   }

@@ -772,16 +772,16 @@ export class DigAndPlaceDriver {
     };
     const initial = observe();
     if (initial.ok || direct || !initial.reason || !['out_of_reach', 'occluded', 'no_approach_stance'].includes(initial.reason) ||
-        distance(bot.entity.position, offset(pos, 0.5, 0.5, 0.5)) > 8) return initial;
+        distance(bot.entity.position, offset(pos, 0.5, 0.5, 0.5)) > 24) return initial;
     if (mode !== 'place' && initial.reason === 'occluded' &&
         [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]].every(([dx, dy, dz]) => {
           const nb = view.at(offset(pos, dx, dy, dz));
           return nb.loaded && nb.isFullBlock;
         })) return initial;
     const rawGoal = Goals.reachFace([pos], mode, view, { accept: (_: GoalVec3, b: TerrainCellDesc) => accepted(b).ok, exclude });
-    const goal = Goals.withLeash(rawGoal, { pos: xyz(bot.entity.position), radius: 8 });
-    const result = await this.driver.runNavigation(goal, { mode: 'safe', maxBreak: 0, maxPlace: 0, allowOpenDoors: false }, deriveOperationContext(op, {
-      timeoutMs: Math.min(op.timeoutMs ?? 5000, 5000),
+    const goal = Goals.withLeash(rawGoal, { pos: xyz(bot.entity.position), radius: 24 });
+    const result = await this.driver.runNavigation(goal, { mode: 'safe', maxBreak: 0, maxPlace: 0, allowOpenDoors: true }, deriveOperationContext(op, {
+      timeoutMs: Math.min(op.timeoutMs ?? 8000, 8000),
     }));
     guard();
     const live = observe();

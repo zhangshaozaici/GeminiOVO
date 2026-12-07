@@ -1008,12 +1008,12 @@ export async function tryApproachUse(
   goal: unknown,
   approachTimeoutMs: number,
   { targetPos = null, normal = null }: { targetPos?: Vec3Like | null; normal?: Vec3Like | null } = {}
-): Promise<boolean> {
-  if (typeof driver.runNavigation !== 'function' || !goal) return false;
+): Promise<{ reached: boolean; reason?: string }> {
+  if (typeof driver.runNavigation !== 'function' || !goal) return { reached: false };
   if (targetPos && !hasExposedSurface(rawTerrainOf(driver), targetPos, { normal, eye: eyePosOf(op.bot) })) {
-    return false;
+    return { reached: false, reason: 'out_of_reach' };
   }
-  const searchTimeoutMs = Math.min(700, approachTimeoutMs);
+  const searchTimeoutMs = Math.min(1500, approachTimeoutMs);
   try {
     const nav = await driver.runNavigation(
       goal,
@@ -1021,13 +1021,16 @@ export async function tryApproachUse(
       deriveOperationContext(op, { timeoutMs: approachTimeoutMs })
     );
     op.guard();
-    return Boolean(nav?.reached);
+    if (nav?.reached) return { reached: true };
+    const rawReason = typeof nav?.reason === 'string' ? nav.reason : undefined;
+    const reason = rawReason === 'timeout' ? 'move_timeout' : rawReason;
+    return { reached: false, ...(reason ? { reason } : {}) };
   } catch (err: unknown) {
     op.guard();
     const code = errorCode(err);
-    if (code === E.NO_PATH || code === E.TIMEOUT || code === E.OUT_OF_REACH) {
-      return false;
-    }
+    if (code === E.NO_PATH) return { reached: false, reason: 'no_path' };
+    if (code === E.TIMEOUT) return { reached: false, reason: 'move_timeout' };
+    if (code === E.OUT_OF_REACH) return { reached: false, reason: 'out_of_reach' };
     throw err;
   }
 }

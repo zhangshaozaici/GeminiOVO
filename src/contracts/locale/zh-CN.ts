@@ -111,25 +111,3 @@ export const SURVIVAL_ERROR_HINTS_ZH: Readonly<Record<string, string>> = Object.
   PROTECTED_REGION: '目标位于受保护区域或地标内，禁止改动。',
   LAN_CONNECT_HINT: '请在 MC 1.20.1 开启“对局域网开放”并核对主机与端口。',
 });
-
-/**
- * Compact reusable Chinese narration templates for playbooks.
- */
-export const PLAYBOOK_NARRATION_TEMPLATES_ZH: Readonly<Record<string, string>> = Object.freeze({
-  gather_flora: '这片挺热闹，我来挑些{item}带走。',
-  gather_start: '发现{item}目标，开始采集。',
-  produce_prep: '开工啦，先把{item}的材料理一理。',
-});
-
-export function formatLocaleTemplate(
-  templateKey: string,
-  vars?: Readonly<Record<string, string | number>>,
-): string {
-  const tpl = hasOwn(PLAYBOOK_NARRATION_TEMPLATES_ZH, templateKey)
-    ? PLAYBOOK_NARRATION_TEMPLATES_ZH[templateKey]
-    : templateKey;
-  if (!vars) return tpl;
-  return tpl.replace(/\{([a-zA-Z0-9_]+)\}/g, (full, k: string) =>
-    hasOwn(vars, k) ? String(vars[k]) : full
-  );
-}

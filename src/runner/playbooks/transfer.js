@@ -147,7 +147,6 @@ export async function run(params = {}, ctx = {}) {
       if (await readCapacity() === null) return helpers.failReceipt({ playbook: 'transfer', reason: 'capacity_unobserved', effects: stashed.effects, snap });
       return finish(stashed.reason, stashed.effects);
     }
-    await helpers.narrate(ctx, 'transfer', '背包有点挤，我先把能腾的格子腾出来。', { silent: params.silent });
     const NATURAL_ROCK = new Set(['stone', 'deepslate', 'tuff', 'netherrack']);
     const UNSAFE_ADJ = new Set(['water', 'flowing_water', 'lava', 'flowing_lava', 'sand', 'red_sand', 'gravel']);
     const SEAL_BLOCKS = ['cobblestone', 'cobbled_deepslate', 'netherrack', 'dirt'];
@@ -518,7 +517,7 @@ export async function run(params = {}, ctx = {}) {
   const chestByCategory = {};
   const pinned = (pos) => {
     const p = helpers.floorPos(pos), key = helpers.keyOf(p);
-    return { pos: p, key, block: 'chest', partnerPos: null, canonicalKey: key };
+    return { pos: p, key, block: null, partnerPos: null, canonicalKey: key };
   };
 
   if (explicitChestPos && !routed) {
@@ -633,7 +632,7 @@ export async function run(params = {}, ctx = {}) {
           mc,
           cand.pos,
           invStart,
-          cand.block,
+          cand.block ?? opened?.window?.family ?? win.type ?? null,
           cand.partnerPos ?? null,
           opened,
           win
