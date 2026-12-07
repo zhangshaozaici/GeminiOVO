@@ -180,7 +180,7 @@ export const PLAYBOOK_DESCRIPTORS: Readonly<Record<PlaybookId, PlaybookDescripto
     catalogs: ['item-catalog', 'block-classes', 'protocol'],
     locale: false,
     composes: [],
-    budgetBytes: 80_000,
+    budgetBytes: 82_000,
     accounting: DEFAULT_PLAYBOOK_ACCOUNTING,
     localeKeys: [],
   },
@@ -619,6 +619,13 @@ function validateParamValue(val: unknown, paramSpec: PlaybookParamSpec, key: str
       return validateJourneyGoal(key as 'surface' | 'level' | 'overland', val);
     case 'username':
       return normalizeUsername(val, key);
+    case 'id': {
+      const reserved = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty']);
+      if (typeof val !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(val.trim()) || reserved.has(val.trim())) {
+        bad(`Param "${key}" must be a non-empty identifier (1..64 [a-zA-Z0-9_-], non-reserved).`);
+      }
+      return val.trim();
+    }
     case 'propsMap':
       return assertPropsMap(val, key);
     case 'avoidHeading':
@@ -1024,6 +1031,11 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       want: { kind: 'want', type: 'object', required: false, description: 'Single-cell placement want spec.' },
       cells: { kind: 'placeCells', type: 'Array<{pos,normal?,want?,block?,item?,posture?}>', required: false, description: 'Ordered targets; each entry requires pos:{x,y,z}.' },
       shapes: { kind: 'placeShapes', type: 'Array<{type,origin,size,block?,openings?}>', required: false, description: 'Building primitives (box|hollow_box|wall|floor) with optional openings.' },
+      blueprintId: { kind: 'id', type: 'string', required: false, description: 'Saved blueprint ID to build/resume slice by slice.' },
+      scaffold: { kind: 'boolean', type: 'boolean', required: false, description: 'Auto-build and reclaim stepped temporary scaffolds for high blueprint layers (default true).' },
+      scaffoldBlock: { kind: 'registryName', type: 'string', required: false, description: 'Preferred cheap solid block for temporary blueprint scaffolds.' },
+      maxCells: { kind: 'number', type: 'integer', integer: true, min: 1, max: 240, required: false, description: 'Max blueprint cells placed per slice (default 160).' },
+      collect: { kind: 'boolean', type: 'boolean', required: false, description: 'Collect broken blocks in clear mode (used for scaffold cleanup).' },
       mode: { kind: 'enum', type: 'string', enum: ['build', 'light', 'repair', 'ignite', 'level', 'clear', 'fill', 'fluid'], required: false, default: 'build', description: 'Placement behavior mode.' },
       box: { kind: 'box', type: '{min:Pos,max:Pos}', required: false, description: 'Inclusive terraform bounds; at most 4096 observed cells including level clearance/support.' },
       origin: { kind: 'intPos', type: 'Pos', required: false, description: 'Minimum corner for size, or northwest cell for an infinite pool.' },
@@ -1050,7 +1062,20 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
         if (out.action === 'infinite_water' && out.fluid === 'lava') bad('Infinite 2x2 pools require water.');
         return;
       }
+      if (out.blueprintId !== undefined) {
+        if (out.mode !== undefined && out.mode !== 'build' && out.mode !== 'clear') {
+          bad('Param "blueprintId" only supports mode "build" or "clear".');
+        }
+        if (out.cells || out.shapes || out.pos || out.box || out.origin || out.size) {
+          bad('Param "blueprintId" is exclusive with cells, shapes, pos, box, origin, and size.');
+        }
+        return;
+      }
       if (typeof out.mode === 'string' && ['level', 'clear', 'fill'].includes(out.mode)) {
+        if (out.mode === 'clear' && Array.isArray(out.cells) && out.cells.length > 0) {
+          if (out.box || out.origin || out.size) bad('Clear mode accepts either cells or box/origin+size, not both.');
+          return;
+        }
         if (out.box ? (out.origin || out.size) : !(out.origin && out.size)) bad('Provide a box or origin + size.');
         const { min, max } = (out.box as BoxBounds | undefined)
           ?? validateBounds(boundsFrom(out.origin as Vec3Like, out.size as Record<string, number>));

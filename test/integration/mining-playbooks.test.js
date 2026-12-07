@@ -835,3 +835,82 @@ test('wave 3A: real DaemonCore + ScriptRunner + MissionSupervisor queue drains p
     assert.equal(core.metricsSnapshot().smoothness.queue.paused, 0);
   });
 });
+
+test('blueprint tool + place({ blueprintId }) builds 5-layer windowed house with auto-scaffolds and cleans up scaffolds in 763 world', { timeout: ciScale(45_000) }, async (t) => {
+  const world = new ProtocolWorld({
+    inventory: {
+      cobblestone: 32,
+      oak_planks: 64,
+      glass_pane: 8,
+      oak_door: 2,
+      torch: 4,
+      dirt: 32,
+      iron_pickaxe: 1,
+      iron_shovel: 1,
+    },
+  });
+  const stack = await protocolStack(world);
+  t.after(() => stack.close());
+  await withFailureTimeline(t, stack, async () => {
+    assert.equal((await stack.core.call('connect', { profile: 'local' })).state, 'ready');
+
+    // 1. Create a 5-layer (y=64..68) windowed mini-house via compact palette+layers blueprint
+    const created = await stack.core.call('blueprint', {
+      action: 'create',
+      id: 'live_house',
+      origin: { x: 4, y: 64, z: 4 },
+      scaffoldBlock: 'dirt',
+      palette: {
+        C: 'cobblestone',
+        W: 'oak_planks',
+        G: 'glass_pane',
+        D: { block: 'oak_door', props: { facing: 'north' } },
+        T: 'torch',
+      },
+      layers: [
+        ['CCC', 'CCC', 'CCC'],
+        ['WWW', 'WTW', 'WDW'],
+        ['WGW', 'W.W', 'W.W'],
+        ['WWW', 'W.W', 'WWW'],
+        ['WWW', 'WWW', 'WWW'],
+      ],
+    });
+    assert.equal(created.id, 'live_house');
+    assert.equal(created.blueprint.totalBlocks, 42);
+    assert.deepEqual(created.blueprint.missingMaterials, {});
+    assert.ok(created.scaffoldCellsPlanned > 0, '5-layer house should plan stepped exterior scaffolds');
+
+    // 2. Build via tiny 80-byte place({ blueprintId }) call -> builds low layers, places dirt scaffolds, builds roof, digs back all scaffolds
+    const start = await stack.core.call('run_script', {
+      request_id: 'bp-763-build',
+      playbook: 'place',
+      params: { blueprintId: 'live_house', scaffold: true, scaffoldBlock: 'dirt' },
+    });
+    const done = start.state === 'running' ? await stack.core.jobs.get(start.job_id).done : start;
+    assert.equal(done.state, 'ok', JSON.stringify(done));
+    assert.equal(done.returned?.status, 'ok', JSON.stringify(done));
+    assert.equal(done.returned?.blueprintId, 'live_house');
+    assert.equal(done.returned?.blueprintRemaining, 0, JSON.stringify(done.returned));
+    assert.equal(done.returned?.scaffoldsRemaining, 0, JSON.stringify(done.returned));
+
+    // 3. Verify key blocks in real 763 world (foundation, door, window, torch, y=68 roof)
+    assert.equal(world.block(p(4, 64, 4)), 'cobblestone');
+    assert.equal(world.block(p(5, 65, 6)), 'oak_door');
+    assert.equal(world.block(p(5, 66, 6)), 'oak_door');
+    assert.equal(world.block(p(5, 66, 4)), 'glass_pane');
+    assert.ok(['torch', 'wall_torch'].includes(world.block(p(5, 65, 5))));
+    assert.equal(world.block(p(5, 68, 5)), 'oak_planks');
+
+    // 4. Verify zero temporary scaffolds left behind around the perimeter and inspect reports done
+    const inspected = await stack.core.call('blueprint', { action: 'inspect', id: 'live_house' });
+    assert.equal(inspected.doneBlocks, 42);
+    assert.equal(inspected.remainingBlocks, 0);
+    assert.equal(inspected.activeScaffoldsCount, 0);
+    assert.equal(inspected.nextPhase, 'done');
+    for (let x = 3; x <= 7; x++) {
+      assert.equal(world.block(p(x, 64, 3)), 'air', `north scaffold at (${x},64,3) must be cleared`);
+      assert.equal(world.block(p(x, 64, 7)), 'air', `south scaffold at (${x},64,7) must be cleared`);
+    }
+    assert.equal(world.trace.filter((e) => e.name === 'chat_message').length, 0);
+  });
+});

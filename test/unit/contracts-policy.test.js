@@ -39,10 +39,10 @@ function makeTempDir(t, prefix = 'gemini-ovo-cp-') {
   return dir;
 }
 
-test('MCP tools expose 8 resident schemas within budget, generated docs stay aligned, and installPlugin prunes stale V4 docs', async (t) => {
-  assert.deepEqual(MCP_TOOL_NAMES, ['status', 'connect', 'disconnect', 'say', 'get_events', 'run_script', 'stop', 'memory']);
-  assert.equal(MCP_TOOLS.length, 8);
-  assert.ok(Buffer.byteLength(JSON.stringify(MCP_TOOLS)) <= 5120);
+test('MCP tools expose 9 resident schemas within budget, generated docs stay aligned, and installPlugin prunes stale V4 docs', async (t) => {
+  assert.deepEqual(MCP_TOOL_NAMES, ['status', 'connect', 'disconnect', 'say', 'get_events', 'run_script', 'stop', 'memory', 'blueprint']);
+  assert.equal(MCP_TOOLS.length, 9);
+  assert.ok(Buffer.byteLength(JSON.stringify(MCP_TOOLS)) <= 6144);
   assert.equal(getMcpTool('run_script')?.name, 'run_script');
   for (const badName of ['missing', '__proto__', null, 42]) assert.equal(getMcpTool(badName), null);
 

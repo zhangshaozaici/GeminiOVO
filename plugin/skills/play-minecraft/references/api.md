@@ -18,6 +18,7 @@
 | `run_script` | no | Playbook/pipeline first. Await via get_events. |
 | `stop` | no | Stop a plan, a job, or globally. |
 | `memory` | no | Memory, milestones, waits & MC 1.20.1 guide. |
+| `blueprint` | no | Compile, inspect, BOM-check, clean up, or manage build blueprints. |
 
 ## Whitelisted `mc.*` Script Capabilities
 

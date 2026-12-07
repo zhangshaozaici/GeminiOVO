@@ -65,6 +65,41 @@ const recipes = [
   ['stone_hoe', 1, [['cobblestone','cobblestone'], ['stick',null], ['stick',null]]],
 ];
 
+function yawToCardinal(yaw) {
+  const dirs = ['south', 'west', 'north', 'east'];
+  const idx = Math.floor((((Number(yaw) || 0) * 4) / 360) + 0.5) & 3;
+  return dirs[idx];
+}
+
+function stateIdWithProps(name, props = {}) {
+  const def = data.blocksByName[name];
+  if (!def) return null;
+  if (!props || Object.keys(props).length === 0 || !Array.isArray(def.states) || def.states.length === 0) {
+    return def.defaultState;
+  }
+  let offset = 0;
+  let stride = 1;
+  for (let i = def.states.length - 1; i >= 0; i--) {
+    const st = def.states[i];
+    const vals = st.type === 'bool' ? ['true', 'false'] : (st.values ?? []);
+    const num = st.num_values || vals.length || 1;
+    let idx = 0;
+    if (Object.hasOwn(props, st.name)) {
+      const wantStr = String(props[st.name]);
+      const found = vals.findIndex((v) => String(v) === wantStr);
+      if (found >= 0) idx = found;
+    } else {
+      const defOffset = def.defaultState - def.minStateId;
+      idx = Math.floor(defOffset / stride) % num;
+    }
+    offset += idx * stride;
+    stride *= num;
+  }
+  return def.minStateId + offset;
+}
+
+const BUILD_PLACEABLE_RE = /^(?:crafting_table|furnace|dirt|cobblestone|stone_bricks|bricks|deepslate_bricks|glass_pane|torch|chest|.+_(?:planks|log|stairs|slab|door|fence|pane))$/;
+
 function wireItem(i) {
   if (!i) return { present: false };
   const base = { present: true, itemId: data.itemsByName[i.name].id, itemCount: i.count };
@@ -760,9 +795,13 @@ export class ProtocolWorld {
         ? 'wheat'
         : block === 'crafting_table'
           ? 'crafting_table'
-          : (block === 'furnace' && /_pickaxe$/.test(heldTool))
-            ? 'furnace'
-            : null;
+          : block === 'dirt'
+            ? 'dirt'
+            : block === 'cobblestone'
+              ? 'cobblestone'
+              : (block === 'furnace' && /_pickaxe$/.test(heldTool))
+                ? 'furnace'
+                : null;
     const drop = this.loot.get(key) ?? defaultDrop;
     if (drop) this.drop(center, drop);
     if (mature) this.drop(p(center.x + 0.05, center.y, center.z), 'wheat_seeds');
@@ -780,6 +819,30 @@ export class ProtocolWorld {
       this.open(support, at);
       return;
     }
+    if (support.endsWith('_door') && support !== 'iron_door') {
+      const def = data.blocksByName[support];
+      const curState = this.stateAt(at);
+      // Decode current facing & open from stateId via block properties helper
+      const props = {};
+      if (def?.states) {
+        let rem = curState - def.minStateId;
+        for (let i = def.states.length - 1; i >= 0; i--) {
+          const st = def.states[i];
+          const vals = st.type === 'bool' ? ['true', 'false'] : (st.values ?? []);
+          const num = st.num_values || vals.length || 1;
+          props[st.name] = vals[rem % num];
+          rem = Math.floor(rem / num);
+        }
+      }
+      const nextOpen = props.open !== 'true';
+      const lowerPos = props.half === 'upper' ? p(at.x, at.y - 1, at.z) : at;
+      const upperPos = p(lowerPos.x, lowerPos.y + 1, lowerPos.z);
+      this.setBlock(lowerPos, support, stateIdWithProps(support, { facing: props.facing ?? 'north', half: 'lower', open: nextOpen }));
+      if (this.block(upperPos) === support) {
+        this.setBlock(upperPos, support, stateIdWithProps(support, { facing: props.facing ?? 'north', half: 'upper', open: nextOpen }));
+      }
+      return;
+    }
     const face = faces[q.direction];
     if (!held || !face) return;
     const target = p(at.x + face[0], at.y + face[1], at.z + face[2]);
@@ -790,8 +853,51 @@ export class ProtocolWorld {
     const targetBlock = this.block(target);
     if (targetBlock !== 'air' && !(held.name === 'crafting_table' && targetBlock === 'grass')) return;
     const plant = held.name === 'wheat_seeds' && support === 'farmland' && q.direction === 1;
-    if (!plant && !['crafting_table', 'oak_planks', 'cobblestone', 'furnace'].includes(held.name)) return;
-    this.setBlock(target, plant ? 'wheat' : held.name);
+    if (!plant && !BUILD_PLACEABLE_RE.test(held.name)) return;
+    if (plant) {
+      this.setBlock(target, 'wheat');
+      this.setSlot(hand, held.name, held.count - 1);
+      return;
+    }
+    if (held.name.endsWith('_door')) {
+      const upper = p(target.x, target.y + 1, target.z);
+      if (this.block(upper) !== 'air') return;
+      const facing = yawToCardinal(this.look.yaw);
+      this.setBlock(target, held.name, stateIdWithProps(held.name, { facing, half: 'lower', open: false }));
+      this.setBlock(upper, held.name, stateIdWithProps(held.name, { facing, half: 'upper', open: false }));
+      this.setSlot(hand, held.name, held.count - 1);
+      return;
+    }
+    if (held.name === 'torch') {
+      const wallDirs = { 2: 'north', 3: 'south', 4: 'west', 5: 'east' };
+      if (wallDirs[q.direction]) {
+        this.setBlock(target, 'wall_torch', stateIdWithProps('wall_torch', { facing: wallDirs[q.direction] }));
+      } else {
+        this.setBlock(target, 'torch');
+      }
+      this.setSlot(hand, held.name, held.count - 1);
+      return;
+    }
+    if (held.name.endsWith('_stairs')) {
+      const facing = yawToCardinal(this.look.yaw);
+      const half = (q.direction === 0 || (q.direction >= 2 && (q.cursorY ?? 0.25) > 0.5)) ? 'top' : 'bottom';
+      this.setBlock(target, held.name, stateIdWithProps(held.name, { facing, half }));
+      this.setSlot(hand, held.name, held.count - 1);
+      return;
+    }
+    if (held.name.endsWith('_slab')) {
+      const type = (q.direction === 0 || (q.direction >= 2 && (q.cursorY ?? 0.25) > 0.5)) ? 'top' : 'bottom';
+      this.setBlock(target, held.name, stateIdWithProps(held.name, { type }));
+      this.setSlot(hand, held.name, held.count - 1);
+      return;
+    }
+    if (held.name.endsWith('_log')) {
+      const axis = q.direction === 4 || q.direction === 5 ? 'x' : q.direction === 2 || q.direction === 3 ? 'z' : 'y';
+      this.setBlock(target, held.name, stateIdWithProps(held.name, { axis }));
+      this.setSlot(hand, held.name, held.count - 1);
+      return;
+    }
+    this.setBlock(target, held.name);
     this.setSlot(hand, held.name, held.count - 1);
   }
 }
@@ -885,6 +991,7 @@ export async function protocolStack(world, opts = {}) {
   const body = new MineflayerAdapter({ createDriver: () => createMineflayerDriver(profile, { digConfirmTimeoutMs: 350 }) });
   const core = new DaemonCore({
     body,
+    memoryDir: null,
     runner: opts.runner ?? new ScriptRunner({ overrideDir: null }),
     owners: new OwnerRegistry({ owners: [OWNER] }),
     profileMeta: { local: { owners: [OWNER], autoDefend: true } },

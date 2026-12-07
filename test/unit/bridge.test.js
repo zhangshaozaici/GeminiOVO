@@ -60,7 +60,7 @@ test('in-memory line transport negotiates MCP, lists/forwards contract tools, ex
 
   const list = await rig.rpc('tools/list');
   assert.deepEqual(list.result.tools.map((tool) => tool.name), MCP_TOOL_NAMES);
-  assert.equal(list.result.tools.length, 8);
+  assert.equal(list.result.tools.length, 9);
   for (const name of MCP_TOOL_NAMES) assert.deepEqual(await rig.callTool(name, {}), {});
   assert.deepEqual(calls, MCP_TOOL_NAMES);
 

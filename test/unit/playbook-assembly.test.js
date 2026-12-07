@@ -33,7 +33,7 @@ function makeTempDir(t, prefix = 'gemini-ovo-p5b-') {
 }
 
 test('declarative contract registries, capability metadata, and domain subpath barrels stay aligned', () => {
-  assert.ok(Buffer.byteLength(JSON.stringify(MCP_TOOLS), 'utf8') <= 5120);
+  assert.ok(Buffer.byteLength(JSON.stringify(MCP_TOOLS), 'utf8') <= 6144);
   assert.equal(Object.keys(PLAYBOOK_DESCRIPTORS).length, PLAYBOOK_IDS.length);
   for (const id of PLAYBOOK_IDS) {
     const desc = getPlaybookDescriptor(id);

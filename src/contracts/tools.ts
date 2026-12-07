@@ -1,4 +1,5 @@
 import { LIMITS, MEMORY_ACTIONS } from './protocol.js';
+import { BLUEPRINT_ACTIONS, BLUEPRINT_FACINGS, BLUEPRINT_ROOFS, BLUEPRINT_STYLES, BLUEPRINT_TEMPLATES } from './blueprints.js';
 import { PLAYBOOK_IDS, normalizeRunScriptInvocation } from './playbooks.js';
 import { assertIntPos, assertIntRange, assertPlainObject, assertPropsMap, bad, isPlainObject, normalizeRegistryName, rejectUnknownKeys } from './validators.js';
 
@@ -22,7 +23,7 @@ const pipelineSchema = {
 
 /**
  * Single source of truth for GeminiOVO MCP tool definitions.
- * Exposes strictly 8 resident tools.
+ * Exposes strictly 9 resident tools.
  */
 export const MCP_TOOLS = Object.freeze([
   {
@@ -222,6 +223,34 @@ export const MCP_TOOLS = Object.freeze([
         evidence: { type: 'object' },
         world_key: { type: 'string' },
         profile: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'blueprint',
+    readOnly: false,
+    description:
+      'Compile, inspect, BOM-check, clean up, or manage build blueprints.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: BLUEPRINT_ACTIONS },
+        id: { type: 'string', minLength: 1, maxLength: 64 },
+        name: { type: 'string', minLength: 1, maxLength: 64 },
+        template: { type: 'string', enum: BLUEPRINT_TEMPLATES },
+        origin: { type: 'object' },
+        size: { type: 'object' },
+        floors: { type: 'integer', minimum: 1, maximum: 3 },
+        roof: { type: 'string', enum: BLUEPRINT_ROOFS },
+        facing: { type: 'string', enum: BLUEPRINT_FACINGS },
+        style: { type: 'string', enum: BLUEPRINT_STYLES },
+        materials: { type: 'object' },
+        palette: { type: 'object' },
+        layers: { type: 'array' },
+        scaffoldBlock: { type: 'string' },
+        world_key: { type: 'string' },
       },
     },
   },

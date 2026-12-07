@@ -903,7 +903,8 @@ export class DaemonClient {
       ['recall', 'world_get', 'project_status', 'knowledge_search'].includes(action) ||
       (action === 'commitments' && (!args?.op || args.op === 'list'))
     );
-    const read = path === '/metrics' || name === 'status' || name === 'get_events' || isReadOnlyMemory;
+    const isReadOnlyBlueprint = name === 'blueprint' && ['list', 'inspect', 'materials'].includes(action);
+    const read = path === '/metrics' || name === 'status' || name === 'get_events' || isReadOnlyMemory || isReadOnlyBlueprint;
     const targetlessStop = name === 'stop' && args?.job_id === undefined && args?.plan_id === undefined;
     const keyId =
       path === '/call' && (name === 'say' || name === 'run_script') &&

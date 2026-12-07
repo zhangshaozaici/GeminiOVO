@@ -656,7 +656,7 @@ test('MCP Bridge + PrivateHttpServer forward plan_id, attention wait_mode, and i
   await bridge.handle({ jsonrpc: '2.0', method: 'notifications/initialized' });
   const tools = (await rpc('tools/list')).result.tools;
   assert.deepEqual(tools.map((tool) => tool.name), MCP_TOOL_NAMES);
-  assert.ok(Buffer.byteLength(JSON.stringify(MCP_TOOLS)) <= 5120);
+  assert.ok(Buffer.byteLength(JSON.stringify(MCP_TOOLS)) <= 6144);
 
   const call = async (name, args) => {
     const { result } = await rpc('tools/call', { name, arguments: args });

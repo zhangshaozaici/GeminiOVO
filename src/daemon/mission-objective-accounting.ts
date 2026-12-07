@@ -282,6 +282,7 @@ export function buildStallFingerprint({ playbook, params, snapshot, worldRev }: 
     anchor: params?.anchor ?? null,
     entityId: params?.entityId ?? null,
     mode: params?.mode ?? null,
+    blueprintId: params?.blueprintId ?? null,
     intent: params?.intent ?? null,
   });
   const inventorySig = buildInventorySignature(snapshot);
@@ -306,6 +307,7 @@ export function buildSegmentLoopSignature({ playbook, params, snapshot, worldRev
     anchor: params?.anchor ?? null,
     entityId: params?.entityId ?? null,
     mode: params?.mode ?? null,
+    blueprintId: params?.blueprintId ?? null,
     cells: params?.cells ?? null,
     failedClusters: Array.isArray(bookState?.failedClusters) ? bookState.failedClusters : null,
   });

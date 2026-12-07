@@ -74,7 +74,7 @@ async function stack(t, opts = {}, syncWaitMs = 25000, coreOpts = {}) {
     clients.add(link);
     await request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
     input.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
-    assert.equal((await request('tools/list')).result.tools.length, 8);
+    assert.equal((await request('tools/list')).result.tools.length, 9);
     return link;
   }
   return { body, core, attach };
@@ -186,7 +186,7 @@ test('OS process autostart: Bridge #1 spawns isolated Daemon, Bridge #2 reattach
 
   session1 = await openChildBridgeSession(env);
   const list = await session1.request('tools/list', {});
-  assert.equal(list.result.tools.length, 8, 'Expected 8 MCP tools over real stdio child process');
+  assert.equal(list.result.tools.length, 9, 'Expected 9 MCP tools over real stdio child process');
 
   const status1 = await session1.callTool('status', {});
   assert.equal(status1.state, 'offline');

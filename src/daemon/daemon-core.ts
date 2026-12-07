@@ -18,6 +18,7 @@ import { CommandPolicy, OwnerRegistry } from '../policy/index.js';
 import { MineflayerAdapter, ReflexScheduler, StopLatch } from '../body/index.js';
 import { ScriptRunner } from '../runner/index.js';
 import { ActionArbiter, REVOKE_REASONS } from './action-arbiter.js';
+import { BlueprintManager, handleBlueprintCall } from './blueprint-manager.js';
 import { safeBodyDimension, safeBodyPos, safeHandItem } from './body-accessors.js';
 import type { DaemonExecutionState } from './daemon-host.js';
 import { EventLog, isAttentionEvent, isUrgentWorldMoment } from './event-log.js';
@@ -174,6 +175,7 @@ export class DaemonCore {
   reflex: ReflexScheduler;
   ownerChat: OwnerChatController;
   memoryStore: MemoryStore;
+  blueprintManager: BlueprintManager;
   knowledgeAdvisor: KnowledgeAdvisor;
   projectManager: ProjectManager;
   missionSupervisor: MissionSupervisor;
@@ -412,6 +414,7 @@ export class DaemonCore {
     }
 
     this.memoryStore = memoryStore ?? new MemoryStore({ dir: memoryDir });
+    this.blueprintManager = new BlueprintManager({ baseDir: this.memoryStore.dir });
     this.knowledgeAdvisor = new KnowledgeAdvisor();
     this.instanceId = randomUUID();
     this.epoch = 0;
@@ -473,6 +476,7 @@ export class DaemonCore {
       getRunner: () => this.runner,
       getBody: () => this.body,
       getMemoryStore: () => this.memoryStore,
+      getBlueprintManager: () => this.blueprintManager,
       getWorldKey: () => this._activeWorldKey(),
       getPolicy: () => {
         const meta = this.profile ? this._getProfileMeta(this.profile) : null;
@@ -2907,6 +2911,21 @@ export class DaemonCore {
         throw new ContractError(E.BODY_BUSY, 'Another attached driver holds control.');
       }
       return handleMemoryCall(this._memoryCtx, args);
+    }
+    if (name === 'blueprint') {
+      const action = asString(args.action) ?? '';
+      const isReadBlueprint = ['list', 'inspect', 'materials'].includes(action);
+      if (!isReadBlueprint && this.controller && this.controller !== client) {
+        throw new ContractError(E.BODY_BUSY, 'Another attached driver holds control.');
+      }
+      return handleBlueprintCall(
+        {
+          blueprintManager: this.blueprintManager,
+          getBody: () => this.body,
+          getWorldKey: () => this._activeWorldKey(),
+        },
+        args,
+      );
     }
     if (name === 'get_events') {
       return this._dispatchGetEvents(client, args, { signal, delivered, deliveredQuerySeqs, receiptSource, isCompact }, renderRuntime);

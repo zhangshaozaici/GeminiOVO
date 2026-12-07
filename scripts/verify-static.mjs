@@ -1087,8 +1087,8 @@ export async function runVerifyStatic({ ciInstalled = false, skipBuild = false }
         ['mc.say', 'read'],
       ]
     );
-    assert.deepEqual(contracts.MCP_TOOL_NAMES, ['status', 'connect', 'disconnect', 'say', 'get_events', 'run_script', 'stop', 'memory']);
-    return '13 primitives, 8 MCP tools';
+    assert.deepEqual(contracts.MCP_TOOL_NAMES, ['status', 'connect', 'disconnect', 'say', 'get_events', 'run_script', 'stop', 'memory', 'blueprint']);
+    return '13 primitives, 9 MCP tools';
   });
 
   // 6. Architecture boundaries & AST guards

@@ -15,6 +15,7 @@ import {
   type NormalizedError,
 } from '../contracts/index.js';
 import { DiagnosticLedger } from '../runner/index.js';
+import type { BlueprintManager, BlueprintSlicePlan } from './blueprint-manager.js';
 import {
   GENERIC_ITEM_CONFIRMED_KEYS,
   ITEM_OBJECTIVE_PLAYBOOKS,
@@ -70,6 +71,7 @@ import {
   asRecord,
   asString,
   isRecord,
+  type DaemonBodyPortLike,
   type DaemonRunnerLike,
   type PlanBudget,
   type PlanRecord,
@@ -139,6 +141,7 @@ export interface MissionSupervisorOptions {
   getOverrideDir?: (() => string | undefined) | string;
   overrideDir?: string;
   getMemoryStore?: (() => MissionMemoryStoreLike | null | undefined) | MissionMemoryStoreLike | null;
+  getBlueprintManager?: (() => BlueprintManager | null | undefined) | BlueprintManager | null;
   getWorldKey?: (() => string) | string | null;
   onOverrideLoaded?: OverrideLoadedHandler | null;
   stallThreshold?: number;
@@ -365,6 +368,7 @@ export interface MissionState {
   lastSegRetObj: PlaybookReturnObject | null;
   needsPreflight: boolean;
   nextSegment: MissionSegment | null;
+  activeBlueprintSlice: BlueprintSlicePlan | null;
   timeoutPromise: Promise<void>;
 }
 
@@ -451,6 +455,7 @@ export class MissionSupervisor {
   getPolicy: () => MissionPolicyLike | null | undefined;
   getOverrideDir: () => string | undefined;
   getMemoryStore: () => MissionMemoryStoreLike | null | undefined;
+  getBlueprintManager: () => BlueprintManager | null | undefined;
   getWorldKey: () => string;
   onOverrideLoaded: OverrideLoadedHandler | null;
   stallThreshold: number;
@@ -470,6 +475,7 @@ export class MissionSupervisor {
     getOverrideDir,
     overrideDir,
     getMemoryStore = null,
+    getBlueprintManager = null,
     getWorldKey = null,
     onOverrideLoaded = null,
     stallThreshold = 3,
@@ -485,6 +491,7 @@ export class MissionSupervisor {
       ? getOverrideDir
       : () => (overrideDir ?? process.env.GEMINI_OVO_PLAYBOOK_OVERRIDE_DIR ?? undefined);
     this.getMemoryStore = typeof getMemoryStore === 'function' ? getMemoryStore : () => getMemoryStore;
+    this.getBlueprintManager = typeof getBlueprintManager === 'function' ? getBlueprintManager : () => getBlueprintManager;
     this.getWorldKey = typeof getWorldKey === 'function' ? getWorldKey : () => (getWorldKey ?? 'local');
     this.onOverrideLoaded = typeof onOverrideLoaded === 'function' ? onOverrideLoaded : null;
     this.stallThreshold = Number.isSafeInteger(stallThreshold) && stallThreshold >= 2 ? stallThreshold : 3;
@@ -1917,6 +1924,7 @@ export class MissionSupervisor {
       needsPreflight:
         PHYSICAL_PLAYBOOKS.has(invocation.playbook) || isRoomAcquiringPlaybook(invocation.playbook, invocation.params),
       nextSegment: null,
+      activeBlueprintSlice: null,
       timeoutPromise: timeoutResolvers.promise,
     };
 
@@ -2211,8 +2219,82 @@ export class MissionSupervisor {
 
         const segment = ms.nextSegment ?? this._buildPrimaryMissionSegment(ms);
         const preSnap = this._safeSnapshots().snapshot;
-        const observer = this._createSegmentDispatchObserver(ms, segment, preSnap);
-        const segRes = await this._runMissionSegment(ms, segment, { onDispatchOutcome: observer.onDispatchOutcome });
+        ms.activeBlueprintSlice = null;
+        let activeSegment = segment;
+        const bpId = !segment.isRecovery && segment.playbook === 'place' ? asString(ms.invocation.params?.blueprintId) : undefined;
+        if (bpId) {
+          const bpManager = this.getBlueprintManager?.();
+          if (!bpManager) {
+            return this._escalateMissionResult(ms, { reason: 'blueprint_manager_unavailable', state: J.ERROR });
+          }
+          const worldKey = this.getWorldKey?.() ?? 'local';
+          const slicePlan = await bpManager.planNextSlice(worldKey, {
+            blueprintId: bpId,
+            mode: asString(ms.invocation.params?.mode),
+            scaffold: ms.invocation.params?.scaffold !== false,
+            scaffoldBlock: asString(ms.invocation.params?.scaffoldBlock),
+            maxCells: typeof ms.invocation.params?.maxCells === 'number' ? ms.invocation.params.maxCells : undefined,
+            body: (this.getBody?.() ?? null) as DaemonBodyPortLike | null,
+            snapshot: preSnap,
+          });
+          if (slicePlan.phase === 'done') {
+            return {
+              state: J.OK,
+              effects: ms.aggEffects,
+              api_calls: ms.aggApiCalls,
+              stdout: ms.aggStdout,
+              stderr: ms.aggLedger.render(),
+              returned: {
+                status: 'ok',
+                playbook: 'place',
+                blueprintId: bpId,
+                blueprintPhase: 'done',
+                confirmed: slicePlan.doneBlocks,
+                blueprintDone: slicePlan.doneBlocks,
+                blueprintTotal: slicePlan.totalBlocks,
+                blueprintRemaining: 0,
+                remaining: 0,
+                scaffoldsRemaining: 0,
+                effects: ms.aggEffects,
+                ...(ms.checkpoint.attempts === 0 ? { reason: 'already_satisfied' } : {}),
+              },
+              truncated: {},
+            };
+          }
+          if (slicePlan.phase === 'missing_material') {
+            return {
+              state: J.OK,
+              effects: ms.aggEffects,
+              api_calls: ms.aggApiCalls,
+              stdout: ms.aggStdout,
+              stderr: ms.aggLedger.render(),
+              returned: {
+                status: 'escalate',
+                playbook: 'place',
+                blueprintId: bpId,
+                blueprintPhase: 'missing_material',
+                reason: 'missing_material',
+                confirmed: slicePlan.doneBlocks,
+                blueprintDone: slicePlan.doneBlocks,
+                blueprintTotal: slicePlan.totalBlocks,
+                blueprintRemaining: slicePlan.remainingBlocks,
+                remaining: slicePlan.remainingBlocks,
+                scaffoldsRemaining: slicePlan.scaffoldsRemaining,
+                missingMaterials: slicePlan.missingMaterials,
+                effects: ms.aggEffects,
+              },
+              truncated: {},
+            };
+          }
+          ms.activeBlueprintSlice = slicePlan;
+          activeSegment = {
+            ...segment,
+            params: { ...(slicePlan.params ?? {}) },
+          };
+        }
+
+        const observer = this._createSegmentDispatchObserver(ms, activeSegment, preSnap);
+        const segRes = await this._runMissionSegment(ms, activeSegment, { onDispatchOutcome: observer.onDispatchOutcome });
         await waitWhilePaused();
 
         const postSnap = this._safeSnapshots().snapshot;
@@ -2229,8 +2311,99 @@ export class MissionSupervisor {
             scopeError = err;
           }
         }
-        const segStats = this._mergeMissionSegmentOutput(ms, segment, segRes, { hostVerifiedProgress: segHostVerified, postSnap });
-        const outcome = this._evaluateSegmentOutcome(ms, segment, segRes, {
+        const segStats = this._mergeMissionSegmentOutput(ms, activeSegment, segRes, { hostVerifiedProgress: segHostVerified, postSnap });
+
+        // Always sync persisted scaffolds even when unknown effects occurred so placed scaffolds are never orphaned.
+        let bpSync: Awaited<ReturnType<BlueprintManager['syncAfterSlice']>> | null = null;
+        if (ms.activeBlueprintSlice) {
+          const bpManager = this.getBlueprintManager?.();
+          if (bpManager) {
+            bpSync = await bpManager.syncAfterSlice(this.getWorldKey?.() ?? 'local', ms.activeBlueprintSlice, {
+              body: (this.getBody?.() ?? null) as DaemonBodyPortLike | null,
+              snapshot: postSnap,
+            });
+          }
+        }
+
+        // Strict Rule 1 & Rule 2 pre-check: NEVER bypass stop, soft-yield, timeout, scopeError, unknown effects, or reflex pauses.
+        const errDetailsPre = asRecord(segRes.error?.details);
+        const hasAnyUnknown =
+          ms.aggEffects === FX.UNKNOWN ||
+          observer.state.unknown ||
+          Boolean(ms.objectiveState?.unresolvedDispatch) ||
+          classifyReceipt(toClassifiableReceipt(segRes)).isUnknown ||
+          classifyReceipt(toClassifiableReceipt(segRes.returned)).isUnknown ||
+          ms.aggUnconfirmed.length > 0 ||
+          segRes.error?.code === E.UNCONFIRMED_EFFECT ||
+          (segRes.error?.code === 'WRITE_FENCE' &&
+            classifyReceipt(toClassifiableReceipt({ ...(errDetailsPre ?? {}), reason: 'write_fence' })).isUnknown);
+        const retObjPre = asRecord(segRes.returned);
+        const isReflexPausePre = classifyReceipt(
+          toClassifiableReceipt({
+            ...(retObjPre ?? {}),
+            effects: mergeEffects(segRes.effects, asString(retObjPre?.effects)),
+            reason: retObjPre?.reason ?? errDetailsPre?.reason,
+          })
+        ).isReflexPause;
+        const haltedOrFence = Boolean(
+          ms.stopping ||
+          ms.softYielded ||
+          ms.timedOut ||
+          scopeError ||
+          segRes.state === J.STOPPED ||
+          hasAnyUnknown ||
+          isReflexPausePre ||
+          performance.now() >= ms.missionDeadlineMono
+        );
+
+        if (ms.activeBlueprintSlice && bpSync && !haltedOrFence) {
+          const bpSlice = ms.activeBlueprintSlice;
+          const retStatus = asString(retObjPre?.status);
+          const sliceOk = segRes.state === J.OK && !segRes.error && (retStatus === 'ok' || retStatus === 'checkpoint');
+          const totalPending = bpSync.remainingBlocks + bpSync.scaffoldsRemaining;
+          const remWrite = ms.checkpoint.budget.writeCalls - ms.checkpoint.budget.usedWriteCalls;
+          const hasNextBudget = remWrite >= 12 && ms.checkpoint.attempts < this.maxSegments;
+          const madeSliceProgress =
+            bpSlice.phase === 'scaffold_place'
+              ? bpSync.scaffoldsRemaining > bpSlice.scaffoldsRemaining
+              : bpSlice.phase === 'scaffold_clear'
+                ? bpSync.scaffoldsRemaining < bpSlice.scaffoldsRemaining
+                : (bpSync.doneBlocks > bpSlice.doneBlocks || segHostVerified);
+          const enrichedRet: Record<string, unknown> = {
+            ...(retObjPre ?? {}),
+            playbook: 'place',
+            blueprintId: bpSlice.blueprintId,
+            blueprintPhase: totalPending === 0 ? 'done' : bpSlice.phase,
+            blueprintDone: bpSync.doneBlocks,
+            blueprintTotal: bpSync.totalBlocks,
+            blueprintRemaining: bpSync.remainingBlocks,
+            scaffoldsRemaining: bpSync.scaffoldsRemaining,
+            remaining: totalPending,
+            ...(Object.keys(bpSync.missingMaterials).length > 0 ? { missingMaterials: bpSync.missingMaterials } : {}),
+          };
+          if (sliceOk && totalPending > 0 && hasNextBudget && madeSliceProgress) {
+            ms.nextSegment = this._buildPrimaryMissionSegment(ms);
+            continue;
+          }
+          if (sliceOk && totalPending > 0) {
+            return {
+              ...segRes,
+              state: J.OK,
+              effects: ms.aggEffects,
+              api_calls: ms.aggApiCalls,
+              returned: {
+                ...enrichedRet,
+                status: 'checkpoint',
+                reason: !madeSliceProgress
+                  ? 'blueprint_slice_stalled'
+                  : (remWrite < 12 || ms.checkpoint.attempts >= this.maxSegments ? 'budget_slice' : (asString(retObjPre?.reason) ?? 'blueprint_slice_incomplete')),
+              },
+            };
+          }
+          segRes.returned = enrichedRet;
+        }
+
+        const outcome = this._evaluateSegmentOutcome(ms, activeSegment, segRes, {
           scopeError,
           segStats,
           segHostVerified,
