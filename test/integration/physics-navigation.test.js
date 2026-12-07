@@ -12,6 +12,8 @@ import { TerrainView } from '../../dist/body/navigation/terrain.js';
 import { createHelpers } from '../../dist/runner/playbooks/helpers.js';
 import { PLAYBOOK_MODULES } from '../../dist/runner/playbooks/index.js';
 import {
+  DeepWaterWorld,
+  ForestObstacleWorld,
   OWNER,
   ProtocolWorld,
   ciScale,
@@ -131,7 +133,8 @@ test('closed loop: equip and gather an ore drop; place a table, craft two hoes a
     assert.ok(world.trace.some((e) => e.name === 'collect' && e.collectorEntityId === world.selfId));
 
     const produce = await s.run({ playbook: 'produce', params: { item: 'stone_hoe', count: 2, silent: true } });
-    assert.equal(produce.returned?.confirmed, 2, JSON.stringify(produce));
+    assert.equal(produce.returned?.produced, 2, JSON.stringify(produce));
+    assert.deepEqual(produce.returned?.confirmedByItem, { stone_hoe: 2 }, JSON.stringify(produce));
     assert.equal(world.count('stone_hoe'), 2);
     assert.equal(world.count('cobblestone'), 12);
     assert.ok(world.trace.some((e) => e.name === 'window_click' && e.windowId > 0 && e.slot === 0));
@@ -156,7 +159,8 @@ test('closed loop: produce crafts two stone hoes from zero sticks with the owner
     const receipt = await s.run({ playbook: 'produce', params: { item: 'stone_hoe', count: 2, silent: true } });
     assert.equal(receipt.effects, 'confirmed', JSON.stringify(receipt));
     assert.equal(receipt.returned?.status, 'ok', JSON.stringify(receipt));
-    assert.equal(receipt.returned?.confirmed, 2, JSON.stringify(receipt));
+    assert.equal(receipt.returned?.produced, 2, JSON.stringify(receipt));
+    assert.deepEqual(receipt.returned?.confirmedByItem, { stone_hoe: 2 }, JSON.stringify(receipt));
     assert.equal(world.count('stone_hoe'), 2);
     assert.equal(world.count('cobblestone'), 12);
     assert.equal(world.block(east), 'air', 'must not place a crafting table inside the owner');
@@ -842,10 +846,9 @@ test('threat decisions: calm control vs attacker, ranged rush, pillager cover, l
       },
     });
     assert.equal(pillagerEval.accepted, true);
-    assert.equal(pillagerEval.proposal.tier, AUTONOMY_TIERS.THREAT_RESPONSE);
-    assert.equal(pillagerEval.proposal.action, 'mc.move');
+    assert.equal(pillagerEval.proposal.tier, AUTONOMY_TIERS.COMBAT_DEFENSE);
+    assert.equal(pillagerEval.proposal.action, 'mc.attack');
     assert.equal(pillagerEval.proposal.reason, 'undergeared');
-    assert.equal(pillagerEval.proposal.bypassWorkLeash, true);
 
     const stamped = s.driver.stampReflex(
       s.driver.session,
@@ -976,4 +979,76 @@ test('cliff flora suppression, same-bin sibling preservation, and drop sweep pre
     assert.equal(transientMoves, 3);
     assert.equal(sharedFailedTransient.size, 0);
   }
+});
+
+test('763 wave 3A: open deep water real buoyancy + Tier 10 drowning direct float stays breathable without resinking', { timeout: ciScale(25_000) }, async (t) => {
+  const world = new DeepWaterWorld({ seabedY: 51, surfaceY: 62, spawn: p(0.5, 60.5, 0.5) });
+  const s = await connectWorld(t, world);
+  await withFailureTimeline(t, s, async () => {
+    assert.equal(s.driver.bot.physicsEnabled, true, 'real physics must be enabled');
+    let drowningProposals = 0;
+    const onReflex = (ev) => {
+      const prop = ev?.survival ?? ev?.proposal ?? ev;
+      if (prop?.tier === AUTONOMY_TIERS.VITAL_ESCAPE && prop?.hazard === 'drowning') drowningProposals++;
+    };
+    s.body.on('reflex', onReflex);
+    try {
+      await replayPosition(s, p(0.5, 60.5, 0.5));
+      assert.equal(world.submerged(), true, 'spawn at y=60.5 in y=52..62 deep water must be submerged');
+      const startTick = world.clockTicks;
+      world.setAir(60);
+      await until(() => drowningProposals > 0, 'Tier 10 drowning escape proposal emitted', 4000);
+      const surfaced = await until(
+        () => world.path.find((q) => q.tick > startTick && !q.submerged),
+        'Tier 10 drowning direct float reached breathable water surface',
+        5000,
+      );
+      const ticksToSurface = surfaced.tick - startTick;
+      assert.ok(ticksToSurface <= 60, `must surface within 60 ticks, took ${ticksToSurface}`);
+
+      // Stay afloat after surfacing without resinking back underwater
+      const sustainTargetTick = world.clockTicks + 25;
+      await until(() => world.clockTicks >= sustainTargetTick, 'sustained surface buoyancy window', 4000);
+      const afterSurface = world.path.filter((q) => q.tick >= surfaced.tick + 10);
+      assert.ok(afterSurface.length > 0, 'oracle kept receiving movement ticks while floating');
+      assert.equal(afterSurface.some((q) => q.submerged), false, 'must stay breathable at surface without resinking');
+      assert.equal(world.health, 20, 'zero drowning damage taken');
+      const vitalTimeouts = s.core.events.rows
+        .map((r) => r.event)
+        .filter((e) => e.type === 'reflex' && e.hazard === 'drowning' && (e.outcome === 'timeout' || e.reason === 'timeout'));
+      assert.equal(vitalTimeouts.length, 0, `expected 0 vital timeouts, got ${JSON.stringify(vitalTimeouts)}`);
+    } finally {
+      s.body.off('reflex', onReflex);
+    }
+  });
+});
+
+test('763 wave 3A: 20m undulating woodland obstacles prevent circling and enforce reach constraints', { timeout: ciScale(35_000) }, async (t) => {
+  const world = new ForestObstacleWorld();
+  const s = await connectWorld(t, world);
+  await withFailureTimeline(t, s, async () => {
+    const startIdx = world.path.length;
+    const res = await s.move({
+      to: world.goal,
+      range: 1.5,
+      route: 'safe',
+      maxBreak: 0,
+      maxPlace: 0,
+      timeoutMs: ciScale(25_000),
+    });
+    assert.equal(res.reached, true, JSON.stringify(res));
+    const segs = world.path.slice(startIdx);
+    let traveled = 0;
+    for (let i = 1; i < segs.length; i++) {
+      traveled += Math.hypot(segs[i].x - segs[i - 1].x, segs[i].y - segs[i - 1].y, segs[i].z - segs[i - 1].z);
+    }
+    const straight = Math.hypot(world.goal.x - world.spawn.x, world.goal.y - world.spawn.y, world.goal.z - world.spawn.z);
+    assert.ok(straight >= 20, `expected >= 20m straight distance, got ${straight}`);
+    assert.ok(traveled >= straight * 0.85, `expected real path traversal >= ${straight * 0.85}, got ${traveled}`);
+    assert.ok(traveled / straight <= 2.5, `path ratio ${(traveled / straight).toFixed(2)} exceeded 2.5 (traveled=${traveled.toFixed(2)}, straight=${straight.toFixed(2)})`);
+    const snap = s.core.metricsSnapshot();
+    assert.equal(snap.v5_breakdown.block_reasons.stuck ?? 0, 0, JSON.stringify(snap.v5_breakdown.block_reasons));
+    assert.equal(snap.v5_breakdown.navigation_issues.move_timeout ?? 0, 0, JSON.stringify(snap.v5_breakdown.navigation_issues));
+    assert.ok((snap.v5_breakdown.block_reasons.out_of_reach ?? 0) <= 2, JSON.stringify(snap.v5_breakdown.block_reasons));
+  });
 });

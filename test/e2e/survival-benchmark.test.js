@@ -106,7 +106,7 @@ async function runSurvivalJourneys(t, onStage = () => {}) {
       assert.equal((await f.call('connect', { profile: 'local' })).state, 'ready');
       const { driver } = f.stack;
       assert.equal(world.pose.y, -56);
-      const noHome = await run('travel', { intent: 'retreat_home', silent: true }, 'no-home');
+      const noHome = await run('travel', { intent: 'retreat_home' }, 'no-home');
       assert.equal(reasonOf(noHome), 'missing_home', asJson(noHome));
 
       const travelBudget = { route: 'wilderness', maxBreak: 0, maxPlace: 0, timeoutMs: ciScale(30_000) };
@@ -178,7 +178,7 @@ async function runSurvivalJourneys(t, onStage = () => {}) {
         world.loot.set(`${at.x},${at.y},${at.z}`, 'wheat_seeds');
       }
       await until(() => driver.rawBlock(blade(17, 1))?.name === 'grass', 'budget targets loaded');
-      const short = await run('gather', { item: 'wheat_seeds', block: 'grass', count: 2, maxBreakBudget: 1, radius: 8, route: 'safe', silent: true }, 'break-budget');
+      const short = await run('gather', { item: 'wheat_seeds', block: 'grass', count: 2, maxBreakBudget: 1, radius: 8, route: 'safe' }, 'break-budget');
       assert.equal(reasonOf(short), 'break_budget_exhausted', asJson(short));
       assert.ok(world.count('wheat_seeds') <= 1);
       assert.equal([blade(17, 1), blade(18, 1)].filter((at) => world.block(at) === 'grass').length, 1);
@@ -192,6 +192,12 @@ async function runSurvivalJourneys(t, onStage = () => {}) {
         inline_jobs: sources.inline_jobs, inline_steps: inlineSteps, pipeline_jobs: sources.pipeline_jobs,
         smelted: world.smelted, recovered: lost, start_y: -56, recovery_epoch: core.epoch,
         actual_flushed_utf8_bytes: f.flushedBytes(),
+        playbook_narrations: metrics.smoothness.companion_chat.playbook_narrations,
+        chat_messages: world.trace.filter((e) => e.name === 'chat_message').length,
+        reflex_failed: metrics.smoothness.reflex.failed,
+        stuck: metrics.v5_breakdown.block_reasons.stuck ?? 0,
+        move_timeout: metrics.v5_breakdown.navigation_issues.move_timeout ?? 0,
+        out_of_reach: metrics.v5_breakdown.block_reasons.out_of_reach ?? 0,
         edges: { missing_home: reasonOf(noHome), chest: remembered.returned.candidates[0].contents, ...losses, budget: reasonOf(short) },
       };
     });
@@ -229,15 +235,15 @@ export async function runSurvivalBenchmark({ t = null, onStage = () => {} } = {}
       assert.equal((await f.call('connect', { profile: 'local' })).state, 'ready');
       await until(() => Object.values(f.stack.driver.bot.entities).filter((e) => e.type === 'player').length >= 18, 'owner plus 16 tracking decoys');
       assert.ok(Math.abs(distance(world.pose, owner.at) - 84.4) < 0.01);
-      await named('travel', { player: OWNER, silent: true }, () => distance(world.pose, owner.at) <= 2.5);
+      await named('travel', { player: OWNER }, () => distance(world.pose, owner.at) <= 2.5);
       completed('travel');
 
       assert.deepEqual(world.counts(), { oak_planks: 6, cobblestone: 16, crafting_table: 1 });
-      await named('produce', { item: 'stone_hoe', count: 2, silent: true }, () => world.count('stone_hoe') === 2);
+      await named('produce', { item: 'stone_hoe', count: 2 }, () => world.count('stone_hoe') === 2);
       completed('produce');
 
       const beforeDigs = cap('mc.dig'), startSeeds = world.count('wheat_seeds');
-      const gather_api_calls = await named('gather', { item: 'wheat_seeds', blocks: ['grass'], net_gain: 27, radius: 40, maxBreakBudget: 216, route: 'safe', silent: true },
+      const gather_api_calls = await named('gather', { item: 'wheat_seeds', blocks: ['grass'], net_gain: 27, radius: 40, maxBreakBudget: 216, route: 'safe' },
         () => world.count('wheat_seeds') - startSeeds === 27);
       const gather_digs = cap('mc.dig') - beforeDigs;
       completed('gather');
@@ -245,28 +251,33 @@ export async function runSurvivalBenchmark({ t = null, onStage = () => {} } = {}
       const start = await f.run(`return await mc.move({to:{x:87.5,y:64,z:-.5},range:1,route:'safe',timeoutMs:${ciScale(25000)}});`, 'farm-approach');
       assert.equal(start.returned?.reached, true, asJson(start));
       const immatureState = world.stateAt(immature);
-      await named('tend', { target: 'wheat', action: 'replant', limit: 12, radius: 10, silent: true }, () => crops.every((at) => world.stateAt(at) === wheatAgeZero), 'plant');
+      await named('tend', { target: 'wheat', action: 'replant', limit: 12, radius: 10 }, () => crops.every((at) => world.stateAt(at) === wheatAgeZero), 'plant');
       for (const at of crops) world.setWheat(at, 7);
       await until(() => f.stack.driver.rawBlock(crops.at(-1))?.metadata === 7, 'harvest inputs tracked');
       const harvestDigs = world.trace.length;
-      await named('tend', { target: 'wheat', action: 'harvest', limit: 12, radius: 10, silent: true }, () => crops.every((at) => world.stateAt(at) === wheatAgeZero), 'harvest-replant');
+      await named('tend', { target: 'wheat', action: 'harvest', limit: 12, radius: 10 }, () => crops.every((at) => world.stateAt(at) === wheatAgeZero), 'harvest-replant');
       assert.equal(world.stateAt(immature), immatureState);
       assert.equal(world.trace.slice(harvestDigs).filter((e) => e.name === 'block_change' && e.type === 0 && e.location.y === 64).length, 12);
       completed('farm');
 
+      const preReplayReflexFailed = core.metricsSnapshot().smoothness.reflex.failed;
       world.stopTicks();
       await drownAndRespawn(f.stack, pool, p(92.5, 64, 16.5));
       clock = replayClock();
       const wade = await replayWading(f.stack, pool, { withDrowned: true, clock, startJob: () => f.run('await mc.wait({durationMs:1400});return "finished";', 'post-respawn') });
       assert.equal(wade.ticks, 3600);
+      const postReplayReflexFailed = core.metricsSnapshot().smoothness.reflex.failed;
       completed('respawn-wade');
 
       await replayPosition(f.stack, p(92.5, 64, 16.5));
       const issue = await f.run(`return await mc.window({action:'craft',item:'stone_hoe',count:1,useTable:false});`, 'chat-context');
       assert.equal(issue.error?.code, 'BAD_ARGUMENT', asJson(issue));
+      const unexpected_playbook_chat = world.trace.filter((e) => e.name === 'chat_message').length;
       const chat = await ownerChat(f, owner);
       completed('owner-chat');
 
+      const preStressSnap = core.metricsSnapshot();
+      const non_stress_out_of_reach = preStressSnap.v5_breakdown.block_reasons.out_of_reach ?? 0;
       const far = Array.from({ length: 80 }, (_, i) => p(102 + (i % 10), 64, 18 + Math.floor(i / 10)));
       const air = Array.from({ length: 21 }, (_, i) => p(92 + i, 70, 16));
       await stderrStress(f, far, air, p(93, 64, 16));
@@ -280,6 +291,7 @@ export async function runSurvivalBenchmark({ t = null, onStage = () => {} } = {}
       return {
         est_total_tokens: payload.est_total_tokens,
         est_tokens_per_job: snapshot.diagnosis.token_efficiency.est_tokens_per_job,
+        request_chars: payload.request_chars,
         actual_flushed_utf8_bytes: f.flushedBytes(),
         mcp_calls: payload.mcp_calls_total,
         inline_jobs: payload.script_source.inline_jobs,
@@ -291,6 +303,13 @@ export async function runSurvivalBenchmark({ t = null, onStage = () => {} } = {}
         false_drowning_cancellations: wade.false_drowning_cancellations,
         false_tier30_preemptions: wade.false_tier30_preemptions,
         tier1_factual_count: smooth.companion_chat.tier1_factual,
+        playbook_narrations: smooth.companion_chat.playbook_narrations,
+        unexpected_playbook_chat,
+        reflex_failed: preReplayReflexFailed + (smooth.reflex.failed - postReplayReflexFailed),
+        replay_injected_reflex_failed: postReplayReflexFailed - preReplayReflexFailed,
+        stuck: snapshot.v5_breakdown.block_reasons.stuck ?? 0,
+        move_timeout: snapshot.v5_breakdown.navigation_issues.move_timeout ?? 0,
+        non_stress_out_of_reach,
         ...chat,
         local_admission_p95_ms: p95(f.admission),
         lease_to_first_input_p95_ms: smooth.body_timeline.lease_to_first_input_ms.p95_ms,
@@ -330,5 +349,21 @@ test('L3 E2E survival benchmark finishes all 9 objectives including two zero-inl
   assert.equal(result.false_drowning_cancellations, 0);
   assert.equal(result.false_tier30_preemptions, 0);
   assert.equal(result.owner_chat_raw_codes, 0);
+  // Wave 3A deterministic hard cap assertions
+  assert.equal(result.playbook_narrations, 0, 'zero playbook_narrations');
+  assert.equal(result.unexpected_playbook_chat, 0, 'zero unexpected template chat_message before ownerChat');
+  assert.equal(result.v53_journeys.playbook_narrations, 0, 'zero journeys playbook_narrations');
+  assert.equal(result.v53_journeys.chat_messages, 0, 'zero journeys chat_message');
+  assert.ok(result.est_total_tokens <= 25_000, `est_total_tokens=${result.est_total_tokens} exceeded 25000`);
+  assert.ok(result.request_chars <= 40_000, `request_chars=${result.request_chars} exceeded 40000`);
+  assert.equal(result.reflex_failed, 0, `non-replay smoothness.reflex.failed=${result.reflex_failed}`);
+  assert.ok(result.replay_injected_reflex_failed <= 2, `replay_injected_reflex_failed=${result.replay_injected_reflex_failed}`);
+  assert.equal(result.v53_journeys.reflex_failed, 0, `journeys reflex.failed=${result.v53_journeys.reflex_failed}`);
+  assert.equal(result.stuck, 0, `stuck=${result.stuck}`);
+  assert.equal(result.v53_journeys.stuck, 0, `journeys stuck=${result.v53_journeys.stuck}`);
+  assert.equal(result.move_timeout, 0, `move_timeout=${result.move_timeout}`);
+  assert.equal(result.v53_journeys.move_timeout, 0, `journeys move_timeout=${result.v53_journeys.move_timeout}`);
+  assert.ok(result.non_stress_out_of_reach <= 2, `non_stress_out_of_reach=${result.non_stress_out_of_reach} exceeded 2`);
+  assert.ok(result.v53_journeys.out_of_reach <= 2, `journeys out_of_reach=${result.v53_journeys.out_of_reach} exceeded 2`);
   t.diagnostic(JSON.stringify(result));
 });

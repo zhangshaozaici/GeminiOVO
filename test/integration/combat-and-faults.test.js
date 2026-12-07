@@ -563,7 +563,7 @@ test('763 chaos: respawn air storm spares foreground; submerged trident threat d
     const surface = await until(() => world.path.find((q) => q.tick > start && !q.submerged), 'real physics reached breathable head space', 4500);
     assert.ok(surface.tick - start < air);
     assert.equal(world.health, 20);
-    assert.equal(proposals.filter((e) => e.tier === T.COMBAT_DEFENSE && e.id === 'mc.attack').length, 0);
+    assert.equal(proposals.filter((e) => e.tier === T.COMBAT_DEFENSE && e.id === 'mc.attack' && e.reason !== 'undergeared').length, 0);
     assert.equal(world.trace.some((e) => e.name === 'use_entity' && e.target === drowned.id && e.mouse === 1), false);
   });
 });
@@ -676,11 +676,18 @@ test('763 chaos: zero-stick produce finds grass-covered alternate to owner-block
   await withFailureTimeline(t, f.stack, async () => {
     await until(() => f.stack.driver.bot.entities[owner.id]?.username === OWNER, 'blocked east');
     const job = await f.run({ playbook: 'produce', params: { item: 'stone_hoe', count: 2, silent: true } });
-    assert.equal(assertOk(job)?.confirmed, 2);
+    assert.equal(assertOk(job)?.produced, 2);
+    assert.deepEqual(job.returned?.confirmedByItem, { stone_hoe: 2 });
     assert.equal(job.effects, 'confirmed');
     assert.equal(world.count('stone_hoe'), 2);
     assert.equal(world.block(east), 'air');
-    assert.equal(grass.filter((at) => world.block(at) === 'crafting_table').length, 1);
+    assert.ok(
+      world.trace.some((e) => e.name === 'block_change' && e.type === wireData.blocksByName.crafting_table.defaultState &&
+        grass.some((at) => e.location?.x === at.x && e.location?.y === at.y && e.location?.z === at.z)),
+      'must place crafting_table on one of the grass alternate cells',
+    );
+    assert.equal(grass.filter((at) => world.block(at) === 'crafting_table').length, 0, 'wilderness crafting_table must be reclaimed after craft');
+    assert.equal(world.count('crafting_table'), 1, 'reclaimed crafting_table returns to inventory');
   });
 });
 
@@ -1145,5 +1152,88 @@ test('763 protocol: 40-slot MC 1.20.1 smithing table opens cleanly and mid-windo
     const afterDone = after.state === 'running' ? await stack.core.jobs.get(after.job_id).done : after;
     assert.equal(afterDone.state, 'ok');
     assert.equal(afterDone.returned?.isPlayerInventory, true);
+  });
+});
+
+test('763 wave 3A: full-chain DaemonCore + DriverReflexObserver + AutonomyStack + ActionArbiter reflex arbitration', { timeout: ciScale(25_000) }, async (t) => {
+  const world = new ProtocolWorld({
+    inventory: {
+      diamond_sword: 1,
+      iron_pickaxe: 1,
+      iron_helmet: 1,
+      iron_chestplate: 1,
+      iron_leggings: 1,
+      iron_boots: 1,
+    },
+  });
+  const oreA = p(1, 64, 0), oreB = p(2, 64, 0);
+  world.setBlock(oreA, 'coal_ore', undefined, false);
+  world.setBlock(oreB, 'coal_ore', undefined, false);
+  // High-value drop nearby verifies Tier 60 never emits movement reflexes.
+  world.drop(p(-3.5, 64, 0.5), 'diamond', 1, 999_999);
+  const stack = await readyStack(t, world, { syncWaitMs: 20_000 });
+  await withFailureTimeline(t, stack, async () => {
+    const { core, body, driver } = stack;
+    const proposals = [];
+    const onReflex = (ev) => proposals.push(ev?.survival ?? ev?.proposal ?? ev);
+    body.on('reflex', onReflex);
+    try {
+      // Foreground job waits briefly so we can ambush mid-task, then mines both coal_ore cleanly across paused_by_reflex.
+      const fgPromise = core.call('run_script', {
+        request_id: 'fg-reflex-arb',
+        code: `
+          const targets = [{ x: 1, y: 64, z: 0 }, { x: 2, y: 64, z: 0 }];
+          let pauses = 0, dug = 0;
+          await mc.wait({ durationMs: 350 });
+          for (const pos of targets) {
+            for (let attempt = 0; attempt < 5; attempt++) {
+              const r = await mc.dig({ pos, collect: true });
+              if (r.broken) { dug++; break; }
+              if (r.reason === 'paused_by_reflex') { pauses++; continue; }
+              if (r.reason === 'air') { dug++; break; }
+            }
+          }
+          return { dug, pauses };
+        `,
+      });
+      await until(() => core.arbiter.lease?.tier === T.COGNITIVE_TASK, 'foreground cognitive lease active');
+
+      // Ambush with close hostile zombie + damage so DriverReflexObserver triggers Tier 30 COMBAT_DEFENSE.
+      const zombie = world.mob('zombie', p(0.5, 64, 2.5));
+      await until(() => driver.bot.entities[zombie.id]?.name === 'zombie', 'zombie tracked');
+      world.setHealth(18);
+      const tier30Lease = await until(
+        () => core.arbiter.lease?.tier === T.COMBAT_DEFENSE && core.arbiter.lease,
+        'Tier 30 combat lease acquired via full observer chain',
+        5000,
+      );
+
+      // While Tier 30 combat is active, Tier 20 MUST NOT preempt it.
+      assert.equal(core.arbiter.canPreempt(T.THREAT_RESPONSE), false, 'Tier 20 must never preempt active Tier 30');
+      const tier20Attempt = await core.runReflex({
+        id: 'mc.move',
+        args: { awayFrom: p(0.5, 64, 2.5), distance: 6, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 1500 },
+        tier: T.THREAT_RESPONSE,
+        reason: 'creeper_fuse',
+        epoch: core.epoch,
+        stopGeneration: core.stopLatch.stopGeneration,
+        sampleAt: Date.now(),
+      }).catch((err) => ({ rejectedCode: err?.code ?? 'error' }));
+      assert.notEqual(tier30Lease.revokeReason, 'preempted', 'active Tier 30 combat lease must not be preempted by Tier 20');
+      assert.ok(tier20Attempt?.rejectedCode || tier20Attempt?.status !== 'ok', `Tier 20 should not supersede Tier 30: ${JSON.stringify(tier20Attempt)}`);
+
+      // Wait for Tier 30 to kill the zombie and foreground task to cleanly resume & complete.
+      const fgStart = await fgPromise;
+      const fgDone = fgStart.state === 'running' ? await core.jobs.get(fgStart.job_id).done : fgStart;
+      assert.equal(fgDone.state, 'ok', JSON.stringify(fgDone));
+      assert.equal(fgDone.effects, 'confirmed', JSON.stringify(fgDone));
+      assert.equal(fgDone.returned?.dug, 2, JSON.stringify(fgDone));
+      assert.equal(world.entities.has(zombie.id), false, 'Tier 30 combat must defeat ambushing zombie');
+      assert.equal(proposals.filter((q) => q?.tier === T.IDLE_AUTONOMY && q?.id === 'mc.move').length, 0, 'Tier 60 must emit zero movement reflexes');
+      const reflexSnap = core.metricsSnapshot().smoothness.reflex;
+      assert.ok((reflexSnap.actions?.['mc.move']?.failed ?? 0) <= 1, `reflex mc.move failures must be <= 1: ${JSON.stringify(reflexSnap)}`);
+    } finally {
+      body.off('reflex', onReflex);
+    }
   });
 });

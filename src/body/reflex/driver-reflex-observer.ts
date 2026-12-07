@@ -958,19 +958,19 @@ export class DriverReflexObserver {
     // Route both fight AND unarmed/low-HP/outmatched escape dispositions into unified Tier 30 CombatEncounter
     // (shield equip, kiting, and isEscapeDisposition withdrawal all execute inside one sovereign Tier 30 lease).
     const isEscapePlan = plan.disposition === 'break_contact' || plan.disposition === 'take_cover';
+    const hasActiveEscapeDanger = Boolean(
+      recent.size > 0 ||
+      tookRecentDamage ||
+      (bot.health ?? 20) <= 10 ||
+      plan.decision.impacts.some((imp) => imp.kind === 'projectile') ||
+      plan.decision.snapshot.contacts.some((c) => !c.huntOnly && c.profile.ranged && c.los && (c.drawing || threatSample.projectiles.length > 0)) ||
+      (plan.decision.pressure?.outmatched && plan.decision.snapshot.contacts.filter((c) => !c.huntOnly && c.los).length >= 2)
+    );
     const escapeNeedsEncounter = Boolean(
       isEscapePlan &&
       !isCreeperFuse &&
       plan.decision.sawDanger &&
-      (
-        recent.size > 0 ||
-        tookRecentDamage ||
-        plan.decision.impacts.some((imp) => imp.kind === 'projectile' || imp.ms <= 2000) ||
-        plan.decision.snapshot.contacts.some((c) => !c.huntOnly && (
-          (c.dist <= 6 && c.los) ||
-          (c.profile.ranged && c.los && (c.drawing || threatSample.projectiles.length > 0))
-        ))
-      ),
+      hasActiveEscapeDanger,
     );
     if ((plan.disposition === 'fight' || fuseControlledForEncounter || escapeNeedsEncounter) && this.driver.autoDefend && !inCombat) {
       const target =

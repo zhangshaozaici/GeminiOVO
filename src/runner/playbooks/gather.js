@@ -421,6 +421,7 @@ export async function run(params = {}, ctx = {}) {
       failedDropIds: failedDrops, attemptCounts: dropAttempts, checkSatisfied: (s) => remaining(s) === 0 });
     record(sw);
     if (sw.snap) snap = sw.snap;
+    if (!sw.fatal) await refresh();
     if (remaining() < before) progress();
     return sw.fatal;
   };
@@ -728,9 +729,20 @@ export async function run(params = {}, ctx = {}) {
     }
     const PEEL_ROCK = new Set(['stone', 'deepslate', 'tuff', 'andesite', 'granite', 'diorite', 'cobblestone', 'cobbled_deepslate', 'dirt', 'netherrack', 'calcite']);
     let batchDug = 0;
+    const batchDugByItem = Object.create(null);
+    const effectiveGap = () => {
+      const g = gap();
+      if (!quotas) return g;
+      const out = {};
+      for (const [k, v] of Object.entries(g)) {
+        const rem = Math.max(0, v - (batchDugByItem[k] ?? 0));
+        if (rem > 0) out[k] = rem;
+      }
+      return out;
+    };
     for (const entry of batch) {
       const { pos, block, key, tier } = entry;
-      if (!covered.has(key) || !useful(block, gap())) continue;
+      if (!covered.has(key) || !useful(block, effectiveGap())) continue;
       if (remaining() === 0) return finish();
       if (broken >= maxBreak || budget?.nearLimit?.(2, 4) || !(await hasRoom())) break;
       const stance = snap.pos;
@@ -829,11 +841,20 @@ export async function run(params = {}, ctx = {}) {
       if (result?.broken) {
         batchDug++;
         if (result.inventory) snap = { ...snap, inventory: result.inventory };
-        if (batchDug >= remaining() || result.obtained > 0) {
+        if (quotas && !(result.obtained > 0)) {
+          for (const k of Object.keys(quotas)) {
+            if (useful(block, { [k]: 1 })) batchDugByItem[k] = (batchDugByItem[k] ?? 0) + 1;
+          }
+        }
+        const batchDone = quotas
+          ? Object.keys(effectiveGap()).length === 0
+          : batchDug >= remaining();
+        if (batchDone || result.obtained > 0) {
           const beforeRem = remaining();
           await refresh();
           if (remaining() < beforeRem) progress();
           if (remaining() === 0) return finish();
+          if (batchDone) break;
         }
       } else if (STALE_DIG_REASONS.has(result?.reason)) {
         handled.add(key);

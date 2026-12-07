@@ -54,6 +54,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ci-logs"
           npm run ci 2>&1 | tee "$RUNNER_TEMP/ci-logs/ci-output.log"
 
+      - name: Run L3 E2E survival benchmark (ubuntu-latest / Node 24)
+        id: run_e2e
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        shell: bash
+        run: |
+          set -o pipefail
+          node scripts/run-tests.mjs e2e survival-benchmark --skip-build 2>&1 | tee -a "$RUNNER_TEMP/ci-logs/ci-output.log"
+
       - name: Publish CI summary & extract diagnostics
         if: always()
         shell: bash
@@ -89,7 +97,7 @@ jobs:
             const failSectionIdx = lines.findIndex((l) => l.includes("failing tests:"));
             const failingExcerpt = failSectionIdx >= 0 ? lines.slice(failSectionIdx, failSectionIdx + 80).join("\n") : "";
 
-            const hasFailure = process.env.CI_OUTCOME !== "success" || Boolean(failingExcerpt);
+            const hasFailure = process.env.CI_OUTCOME !== "success" || process.env.E2E_OUTCOME === "failure" || Boolean(failingExcerpt);
             if (hasFailure && (timelines.length > 0 || failingExcerpt)) {
               fs.writeFileSync(
                 path.join(logDir, "failure-diagnostics.txt"),
@@ -128,6 +136,7 @@ jobs:
           MATRIX_OS: ${{ matrix.os }}
           MATRIX_NODE: ${{ matrix.node }}
           CI_OUTCOME: ${{ steps.run_ci.outcome }}
+          E2E_OUTCOME: ${{ steps.run_e2e.outcome }}
 
       - name: Upload failure diagnostics & coverage artifact
         if: failure()

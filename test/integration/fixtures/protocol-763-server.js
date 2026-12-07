@@ -29,6 +29,22 @@ const p = (x, y, z) => ({ x, y, z });
 const cellKey = ({ x, y, z }) => `${Math.floor(x)},${Math.floor(y)},${Math.floor(z)}`;
 const pos = ({ x, y, z }) => ({ x, y, z });
 const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+export function clampToBlockAABB(eye, at) {
+  const bx = Math.floor(at.x), by = Math.floor(at.y), bz = Math.floor(at.z);
+  return p(clamp(eye.x, bx, bx + 1), clamp(eye.y, by, by + 1), clamp(eye.z, bz, bz + 1));
+}
+const blockReachDistance = (eye, at) => distance(eye, clampToBlockAABB(eye, at));
+const entityReachDistance = (eye, target) => {
+  const def = data.entitiesByName[target.kind];
+  const halfW = (def?.width ?? 0.6) / 2;
+  const h = def?.height ?? 1.8;
+  return distance(eye, p(
+    clamp(eye.x, target.at.x - halfW, target.at.x + halfW),
+    clamp(eye.y, target.at.y, target.at.y + h),
+    clamp(eye.z, target.at.z - halfW, target.at.z + halfW),
+  ));
+};
 const uuid = (id) => `10000000-0000-4000-8000-${id.toString(16).padStart(12, '0')}`;
 const item = (name, count = 1, damage = null) => ({ name, count, ...(damage != null ? { damage } : {}) });
 const sameItem = (a, b) => a?.name === b?.name && a?.count === b?.count && (a?.damage ?? null) === (b?.damage ?? null);
@@ -676,7 +692,7 @@ export class ProtocolWorld {
     if (name === 'use_item' && this.buckets) this._handleBucketUse(q);
     if (name === 'use_entity' && q.mouse === 1) {
       const target = this.entities.get(q.target);
-      if (target && target.kind !== 'player' && distance(target.at, this.pose) <= 3) {
+      if (target && target.kind !== 'player' && entityReachDistance(this.eye(), target) <= 3.05) {
         this.send('entity_status', { entityId: target.id, entityStatus: 2 });
         target.hits = (target.hits ?? 0) + 1;
         if (target.hits >= 3) this.removeEntity(target);
@@ -717,7 +733,7 @@ export class ProtocolWorld {
     if (q.status === 1) { this.dig = null; return; }
     const at = q.location, block = this.block(at);
     const center = p(at.x + 0.5, at.y + 0.5, at.z + 0.5);
-    if (!block || ['air', 'water'].includes(block) || distance(this.eye(), center) > 5) return;
+    if (!block || ['air', 'water'].includes(block) || blockReachDistance(this.eye(), at) > 4.5) return;
     if (this.enforceLineOfSight && this.isOccluded3D(at)) {
       this.rejectedOccluded++;
       return;
@@ -737,7 +753,17 @@ export class ProtocolWorld {
       this.drop(center, 'sugar_cane', count);
       return;
     }
-    const drop = this.loot.get(key) ?? (block === 'coal_ore' ? 'coal' : mature ? 'wheat' : null);
+    const heldTool = this.slots[36 + this.hotbar]?.name ?? '';
+    const defaultDrop = block === 'coal_ore'
+      ? 'coal'
+      : mature
+        ? 'wheat'
+        : block === 'crafting_table'
+          ? 'crafting_table'
+          : (block === 'furnace' && /_pickaxe$/.test(heldTool))
+            ? 'furnace'
+            : null;
+    const drop = this.loot.get(key) ?? defaultDrop;
     if (drop) this.drop(center, drop);
     if (mature) this.drop(p(center.x + 0.05, center.y, center.z), 'wheat_seeds');
   }
@@ -745,13 +771,12 @@ export class ProtocolWorld {
   onUse(q) {
     this.send('acknowledge_player_digging', { sequenceId: q.sequence });
     const at = q.location, support = this.block(at), hand = q.hand === 1 ? 45 : 36 + this.hotbar, held = this.slots[hand];
-    if (!support || support === 'air' || distance(this.eye(), p(at.x + 0.5, at.y + 0.5, at.z + 0.5)) > 5) return;
+    if (!support || support === 'air' || blockReachDistance(this.eye(), at) > 4.5) return;
     if (this.enforceLineOfSight && this.isOccluded3D(at)) {
       this.rejectedOccluded++;
       return;
     }
     if (support === 'crafting_table' || support === 'chest' || support === 'furnace' || support === 'smithing_table') {
-      if (support === 'furnace' && distance(this.eye(), p(at.x + 0.5, at.y + 0.5, at.z + 0.5)) > 4.5) return;
       this.open(support, at);
       return;
     }
@@ -787,6 +812,63 @@ export class CaveTripWorld extends ProtocolWorld {
     }
     this.station = p(16, -48, 2);
     this.setBlock(this.station, 'furnace', undefined, false);
+  }
+}
+
+export class DeepWaterWorld extends ProtocolWorld {
+  constructor({ seabedY = 51, surfaceY = 62, spawn = p(0.5, 60.5, 0.5), columns = [-1, 1, -1, 1], ...opts } = {}) {
+    super({ spawn, floor: seabedY, columns, ...opts });
+    this.seabedY = seabedY;
+    this.surfaceY = surfaceY;
+    const stoneState = data.blocksByName.stone.defaultState;
+    const waterState = data.blocksByName.water.minStateId;
+    for (const { chunk } of this.columns.values()) {
+      for (let dx = 0; dx < 16; dx++) {
+        for (let dz = 0; dz < 16; dz++) {
+          chunk.setBlockStateId(new Vec3(dx, seabedY, dz), stoneState);
+          for (let y = seabedY + 1; y <= surfaceY; y++) {
+            chunk.setBlockStateId(new Vec3(dx, y, dz), waterState);
+          }
+        }
+      }
+    }
+  }
+}
+
+export class ForestObstacleWorld extends ProtocolWorld {
+  constructor(opts = {}) {
+    super({ spawn: p(0.5, 64, 0.5), floor: 63, columns: [-1, 2, -1, 1], ...opts });
+    // Undulating 20m+ woodland with 1-block hills, oak trees (trunks + canopy) and low stone/dirt obstacles.
+    for (let x = 4; x <= 19; x++) {
+      for (let z = -5; z <= 5; z++) {
+        if ((x >= 5 && x <= 8 && z >= -3 && z <= 3) || (x >= 13 && x <= 18 && z >= -4 && z <= 4)) {
+          this.setBlock(p(x, 64, z), 'grass_block', undefined, false);
+        }
+      }
+    }
+    // Second ridge tier at x=15..17, z=-1..2 (climbable 1-block step up from y=64 to y=65)
+    for (let x = 15; x <= 17; x++) {
+      for (let z = -1; z <= 2; z++) {
+        this.setBlock(p(x, 65, z), 'grass_block', undefined, false);
+      }
+    }
+    const groundY = (x, z) => (this.block(p(x, 65, z)) === 'grass_block' ? 65 : this.block(p(x, 64, z)) === 'grass_block' ? 64 : 63);
+    // Low stone boulders forcing detours without sealing the corridor
+    for (const [bx, bz, h] of [[4, 0, 2], [9, 1, 2], [10, -1, 2], [12, 0, 2], [16, 0, 2], [18, 2, 2]]) {
+      const gy = groundY(bx, bz);
+      for (let dy = 1; dy <= h; dy++) this.setBlock(p(bx, gy + dy, bz), 'stone', undefined, false);
+    }
+    // Scattered oak trees with 3-block trunks and leaf canopy
+    for (const [tx, tz] of [[6, 0], [8, -2], [11, 2], [14, -2], [17, -2], [19, -1]]) {
+      const gy = groundY(tx, tz);
+      for (let dy = 1; dy <= 3; dy++) this.setBlock(p(tx, gy + dy, tz), 'oak_log', undefined, false);
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          this.setBlock(p(tx + dx, gy + 4, tz + dz), 'oak_leaves', undefined, false);
+        }
+      }
+    }
+    this.goal = p(21.5, 64, 0.5);
   }
 }
 

@@ -605,8 +605,17 @@ export class FakeBodyAdapter extends BodyPort {
     return matches.slice(0, limit);
   }
 
+  #hasReachableCraftingTable(): boolean {
+    const geom = new WorldGeometry(this.terrain());
+    const pose = this.workPose();
+    return this.findBlocks({ block: 'crafting_table', radius: 5, limit: 16 }).some(
+      (b) => geom.hit('use', pose, b.pos) != null ||
+        Math.hypot(b.pos.x + 0.5 - this.pos.x, b.pos.y + 0.5 - this.pos.y, b.pos.z + 0.5 - this.pos.z) <= 4.5,
+    );
+  }
+
   findRecipes({ name, limit = 16, useTable = true }: Record<string, any> = {}, _ctx?: any) {
-    const hasTable = useTable && this.findBlocks({ block: 'crafting_table', radius: 4, limit: 1 }).length > 0;
+    const hasTable = useTable && this.#hasReachableCraftingTable();
     const out = [];
     for (const [item, [cost, yieldCount, requiresTable]] of Object.entries(recipes)) {
       if (name && item !== name) continue;
@@ -1384,7 +1393,7 @@ export class FakeBodyAdapter extends BodyPort {
       const recipe = ctx.recipe ? [ctx.recipe.cost, ctx.recipe.yield, ctx.recipe.table] : Object.hasOwn(recipes, item) && recipes[item];
       if (!recipe) throw new ContractError(E.BAD_ARGUMENT, 'Unknown fixture recipe: ' + item);
       const [cost, yieldCount, table] = recipe;
-      if (table && (!useTable || !this.findBlocks({ block: 'crafting_table', radius: 4, limit: 1 }).length)) {
+      if (table && (!useTable || !this.#hasReachableCraftingTable())) {
         throw new ContractError(E.OUT_OF_REACH, 'Place a crafting table within reach.');
       }
       for (const [name, n] of Object.entries(cost as Record<string, number>)) {

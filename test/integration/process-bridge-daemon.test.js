@@ -466,7 +466,7 @@ test('lean status, transport-verified auto-dedup with sandwiched queries, reatta
   });
 });
 
-test('desktopCompact end-to-end: auto StateAck rev-chain + 8-delta refresh, structured return, async dedup, and stdio metrics', async (t) => {
+test('desktopCompact end-to-end: auto StateAck rev-chain + 24-delta refresh, structured return, async dedup, and stdio metrics', async (t) => {
   const s = await stack(t, { inventory: { oak_planks: 10 } }, 25000, { ownerAck: false });
   await withFailureTimeline(t, s, async () => {
     const { body, core, attach } = s;
@@ -496,7 +496,7 @@ test('desktopCompact end-to-end: auto StateAck rev-chain + 8-delta refresh, stru
 
     let cursor = core.events.seq;
     let lastRev = anchor1;
-    for (let i = 1; i <= 8; i++) {
+    for (let i = 1; i <= 24; i++) {
       body.pos.x += 1;
       const page = await first.call('get_events', { after: cursor, wait_s: 0 });
       cursor = page.next_cursor;
@@ -830,5 +830,40 @@ test('combat overlay pauses a pipeline objective without replaying confirmed wor
     const page = await link.call('get_events', { after, wait_s: 0, wait_mode: 'attention' });
     assert.ok(page.events.some((event) => event.type === 'plan_finished' && event.plan_id === result.plan_id));
     assert.ok(!page.events.some((event) => event.type === 'needs_attention'));
+  });
+});
+
+test('wave 3A: 30-turn desktopCompact session keeps request_chars linear (< 600 chars/call) and est_tokens_per_job < 800', { timeout: ciScale(25_000) }, async (t) => {
+  const s = await stack(t, { inventory: { oak_planks: 64 } }, 25_000, { ownerAck: false, ambientChat: false });
+  await withFailureTimeline(t, s, async () => {
+    const { body, core, attach } = s;
+    const link = await attach({ desktopCompact: true });
+    await link.call('connect', { profile: 'local' });
+    let cursor = core.events.seq;
+    let firstHalfReqChars = 0;
+
+    for (let turn = 1; turn <= 30; turn++) {
+      if (turn % 3 === 0) body.pos.x += 1;
+      const res = await link.call('run_script', {
+        request_id: `long-turn-${turn}`,
+        code: `return { turn: ${turn} };`,
+      });
+      assert.equal(res.state, 'ok', JSON.stringify(res));
+      assert.deepEqual(res.returned, { turn });
+      const page = await link.call('get_events', { after: cursor, wait_s: 0 });
+      cursor = page.next_cursor;
+      if (turn === 15) firstHalfReqChars = core.metricsSnapshot().tokens_and_payload.request_chars;
+    }
+
+    const snap = core.metricsSnapshot();
+    const { request_chars, mcp_calls_total } = snap.tokens_and_payload;
+    const avgReqChars = request_chars / mcp_calls_total;
+    const estTokensPerJob = snap.diagnosis.token_efficiency.est_tokens_per_job;
+    const secondHalfReqChars = request_chars - firstHalfReqChars;
+
+    assert.ok(mcp_calls_total >= 61, `expected >= 61 MCP calls, got ${mcp_calls_total}`);
+    assert.ok(avgReqChars < 600, `request_chars/mcp_calls=${avgReqChars.toFixed(1)} must stay < 600 (zero O(N^2) _delivered bloat)`);
+    assert.ok(estTokensPerJob < 800, `est_tokens_per_job=${estTokensPerJob} must stay < 800`);
+    assert.ok(secondHalfReqChars <= firstHalfReqChars * 1.5, `second-half request_chars (${secondHalfReqChars}) must grow linearly with first-half (${firstHalfReqChars})`);
   });
 });

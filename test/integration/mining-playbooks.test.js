@@ -162,7 +162,9 @@ test('adaptive mining pipeline reaches all three stocks through confirmed work, 
       }
       if (cap === 'mc.dig' && receipt.broken) {
         dug.push({ pos: args.pos, block: args.expectedBlock });
-        if (args.expectedBlock === ore.diamond && body.count('diamond') === 31) return pauseForCombat(cap, receipt, ctx.signal);
+        if (args.expectedBlock === ore.diamond && !pauses.includes(cap) && (body.count('diamond') === 31 || dug.filter((d) => d.block === ore.diamond).length === 7)) {
+          return pauseForCombat(cap, receipt, ctx.signal);
+        }
       }
       if (cap === 'mc.observe' && args.what === 'window') windowView = receipt;
       if (cap === 'mc.window' && args.action === 'craft') crafts.push({ args, receipt });
@@ -729,5 +731,107 @@ test('protocol 763 (12670): full-inventory drop steps away without re-pickup col
     assert.equal(done.returned?.dropRes?.status, 'ok', JSON.stringify(done));
     assert.equal(done.returned?.dirt, 0, 'discarded dirt must not be sucked back into inventory');
     assert.ok(done.returned?.emptySlots >= 1, 'discarding freed at least 1 inventory slot');
+  });
+});
+
+test('protocol 763 (wave 3A): default produce emits zero template chat and auto-reclaims wilderness crafting_table and empty furnace', { timeout: ciScale(35_000) }, async (t) => {
+  const world = new ProtocolWorld({
+    inventory: {
+      oak_planks: 6,
+      cobblestone: 16,
+      crafting_table: 1,
+      furnace: 1,
+      raw_iron: 2,
+      coal: 1,
+      iron_pickaxe: 1,
+    },
+  });
+  const stack = await protocolStack(world);
+  t.after(() => stack.close());
+  await withFailureTimeline(t, stack, async () => {
+    assert.equal((await stack.core.call('connect', { profile: 'local' })).state, 'ready');
+
+    // 1. Default params (NO silent: true) craft -> places crafting_table, crafts 2 stone_hoe, reclaims crafting_table back to bag
+    const craftStart = await stack.core.call('run_script', {
+      request_id: 'w3a-default-craft',
+      playbook: 'produce',
+      params: { item: 'stone_hoe', count: 2 },
+    });
+    const craftDone = craftStart.state === 'running' ? await stack.core.jobs.get(craftStart.job_id).done : craftStart;
+    assert.equal(craftDone.state, 'ok', JSON.stringify(craftDone));
+    assert.equal(craftDone.returned?.status, 'ok', JSON.stringify(craftDone));
+    assert.equal(world.count('stone_hoe'), 2);
+    const tablePos = craftDone.returned?.stationPos;
+    assert.ok(tablePos, 'stationPos must record where the temporary crafting_table was placed');
+    assert.equal(world.block(tablePos), 'air', 'reclaimed crafting_table cell must be restored to air');
+    assert.equal(world.count('crafting_table'), 1, 'reclaimed crafting_table must be back in inventory');
+
+    // 2. Default params (NO silent: true) smelt -> places furnace, smelts 2 iron_ingot, reclaims empty furnace with pickaxe
+    const smeltStart = await stack.core.call('run_script', {
+      request_id: 'w3a-default-smelt',
+      playbook: 'produce',
+      params: { method: 'smelt', item: 'iron_ingot', count: 2, pollMs: 150, maxPolls: 25, autoPlaceFurnace: true },
+    });
+    const smeltDone = smeltStart.state === 'running' ? await stack.core.jobs.get(smeltStart.job_id).done : smeltStart;
+    assert.equal(smeltDone.state, 'ok', JSON.stringify(smeltDone));
+    assert.equal(smeltDone.returned?.status, 'ok', JSON.stringify(smeltDone));
+    assert.equal(world.count('iron_ingot'), 2);
+    const furnacePos = smeltDone.returned?.stationPos;
+    assert.ok(furnacePos, 'stationPos must record where the temporary furnace was placed');
+    assert.equal(world.block(furnacePos), 'air', 'reclaimed empty furnace cell must be restored to air');
+    assert.equal(world.count('furnace'), 1, 'reclaimed furnace must be back in inventory');
+
+    // Zero template chat packets & zero playbook_narrations even without silent: true
+    assert.equal(world.trace.filter((e) => e.name === 'chat_message').length, 0);
+    assert.equal(stack.core.metricsSnapshot().smoothness.companion_chat.playbook_narrations, 0);
+  });
+});
+
+test('wave 3A: real DaemonCore + ScriptRunner + MissionSupervisor queue drains past soft-blocked playbook job without pausing', { timeout: ciScale(20_000) }, async (t) => {
+  const body = new FakeBodyAdapter({ position: p(0.5, 64, 0.5), inventory: { oak_log: 2, iron_pickaxe: 1 } });
+  const runner = new ScriptRunner({ overrideDir: null });
+  const core = new DaemonCore({ body, runner, ownerAck: false, ambientChat: false, syncWaitMs: 5 });
+  t.after(() => core.close());
+  await withFailureTimeline(t, { core }, async () => {
+    assert.equal((await core.call('connect', { profile: 'local' })).state, 'ready');
+    const afterSeq = core.events.seq;
+
+    // Job 1: gather diamond_ore when none exists -> soft blocker (no_targets_found), MUST NOT pause queue
+    const sub1 = await core.call('run_script', {
+      request_id: 'queue-soft-1',
+      playbook: 'gather',
+      params: { item: 'diamond', blocks: ['diamond_ore'], count: 1, radius: 8 },
+      sync_wait_ms: 0,
+    });
+    assert.equal(sub1.state, 'running', JSON.stringify(sub1));
+
+    // Job 2: independent craft oak_planks queued behind Job 1 -> must auto-drain and succeed
+    const sub2 = await core.call('run_script', {
+      request_id: 'queue-soft-2',
+      playbook: 'produce',
+      params: { item: 'oak_planks', count: 4, useTable: false },
+      sync_wait_ms: 0,
+    });
+    assert.equal(sub2.state, 'queued', JSON.stringify(sub2));
+
+    await until(
+      () => {
+        const evs = core.events.rows.map((r) => r.event).filter((e) => e.seq > afterSeq);
+        return evs.some((e) => e.type === 'job_finished' && e.job_id === sub1.job_id) &&
+          evs.some((e) => e.type === 'job_finished' && e.job_id === sub2.job_id);
+      },
+      'both queued playbook jobs reach terminal job_finished',
+      12_000,
+    );
+    const evs = core.events.rows.map((r) => r.event).filter((e) => e.seq > afterSeq);
+    const fin1 = evs.find((e) => e.type === 'job_finished' && e.job_id === sub1.job_id);
+    const fin2 = evs.find((e) => e.type === 'job_finished' && e.job_id === sub2.job_id);
+    assert.equal(evs.some((e) => e.type === 'queue_paused'), false, `soft blocker must not emit queue_paused: ${JSON.stringify(evs)}`);
+    assert.equal(fin1?.returned?.reason ?? fin1?.returned?.escalation?.reason, 'no_targets_found', JSON.stringify(fin1));
+    assert.equal(fin2?.state, 'ok', JSON.stringify(fin2));
+    assert.equal(body.count('oak_planks'), 4);
+    const st = await core.call('status');
+    assert.equal(st.queue_paused, false);
+    assert.equal(core.metricsSnapshot().smoothness.queue.paused, 0);
   });
 });

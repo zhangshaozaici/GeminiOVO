@@ -1265,10 +1265,12 @@ export class AutonomyStack {
           const tookDamage = (snapshot.damageWindow?.totalLoss ?? 0) > 0;
           const imminentDanger = Boolean(
             tookDamage ||
-            decision.impacts.some((imp: CombatImpact) => imp.kind === 'projectile' || imp.ms <= 2000) ||
-            escapeDist <= 6,
+            snapshot.hp <= 10 ||
+            decision.impacts.some((imp: CombatImpact) => imp.kind === 'projectile') ||
+            snapshot.contacts.some((c: CombatContact) => !c.huntOnly && c.profile.ranged && c.los && (c.drawing || (Array.isArray(threatSample?.projectiles) && threatSample.projectiles.length > 0))) ||
+            (decision.pressure?.outmatched && snapshot.contacts.filter((c: CombatContact) => !c.huntOnly && c.los).length >= 2),
           );
-          if (!ctx.effForegroundActive || imminentDanger) {
+          if (imminentDanger) {
             candidates.push({
               id: 'mc.attack',
               args: {

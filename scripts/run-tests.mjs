@@ -33,7 +33,7 @@ const UNIT_COVERAGE_FLOOR_FLAGS = [
   '--test-coverage-functions=80',
 ];
 const WORKER_ENTRY_V8_MIN_PCT = 35;
-const PLAYBOOKS_V8_MIN_PCT = 50;
+const PLAYBOOKS_V8_MIN_PCT = 62;
 
 async function runWorkerCoverageProbe(covDir) {
   const workerPath = resolve(ROOT, 'dist/runner/worker-entry.js');
