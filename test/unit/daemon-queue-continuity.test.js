@@ -470,3 +470,63 @@ test('Review Regression MF2.5 & SF2.2: queue_mode=replace preserves paused queue
   launched.at(-1).deferred.resolve({ state: 'ok', effects: FX.CONFIRMED });
   await core.jobs.get(replaced.job_id).done;
 });
+
+test('Wave 1C Track F: independent soft blocks, Tier 10 VITAL_ESCAPE preemption, say cursor alignment, and empty-queue sticky reset', async (t) => {
+  const { runner, launched } = makeControlledRunner();
+  const { body, core } = await makeQueueDaemon(t, { runner, syncWaitMs: 5 });
+
+  // 1. Soft block reasons do NOT freeze independent queued jobs.
+  for (const reason of ['no_targets_found', 'insufficient_mob_drops', 'insufficient_food_stock', 'raw_food_needs_smelt', 'move_timeout']) {
+    const j1 = await core.call('run_script', { code: `soft-${reason}`, request_id: `w1c-soft-1-${reason}`, sync_wait_ms: 0 });
+    const j2 = await core.call('run_script', { code: `after-${reason}`, request_id: `w1c-soft-2-${reason}` });
+    assert.equal(j2.state, 'queued');
+    const isTimeout = reason === 'move_timeout';
+    launched.at(-1).deferred.resolve(
+      isTimeout
+        ? { state: 'error', effects: FX.CONFIRMED, error: { code: E.TIMEOUT, message: 'move timeout', details: { reason } } }
+        : { state: 'ok', effects: FX.CONFIRMED, returned: { status: 'escalate', reason } },
+    );
+    await core.jobs.get(j1.job_id).done;
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(core.status().queue_paused, false, `${reason} must not pause independent queue`);
+    assert.equal(core.active?.id, j2.job_id, `${reason} should auto-drain next queued job`);
+    launched.at(-1).deferred.resolve({ state: 'ok', effects: FX.CONFIRMED });
+    await core.jobs.get(j2.job_id).done;
+  }
+
+  // 2. Tier 10 VITAL_ESCAPE preemption (reason === 'preempted') does NOT freeze the queue.
+  const vp1 = await core.call('run_script', { code: 'before-vital', request_id: 'w1c-vp-1', sync_wait_ms: 0 });
+  const vp2 = await core.call('run_script', { code: 'after-vital', request_id: 'w1c-vp-2' });
+  await core.cancel(core.jobs.get(vp1.job_id), { reason: 'preempted' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(core.status().queue_paused, false, 'Tier 10 preempted cancel must not freeze queue');
+  assert.equal(core.active?.id, vp2.job_id);
+  launched.at(-1).deferred.resolve({ state: 'ok', effects: FX.CONFIRMED });
+  await core.jobs.get(vp2.job_id).done;
+
+  // 3. Removing the last paused queued job via stop({ job_id }) clears sticky queuePaused.
+  const st1 = await core.call('run_script', { code: 'st-1', request_id: 'w1c-st-1', sync_wait_ms: 0 });
+  const st2 = await core.call('run_script', { code: 'st-2', request_id: 'w1c-st-2' });
+  launched.at(-1).deferred.resolve({ state: 'ok', effects: FX.UNKNOWN });
+  await core.jobs.get(st1.job_id).done;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(core.status().queue_paused, true);
+  await core.call('stop', { job_id: st2.job_id });
+  assert.equal(core.status().queue_len, 0);
+  assert.equal(core.status().queue_paused, false);
+
+  // 4. drainQueue() aligns cursor after say() without reply_to so it does not falsely trigger owner_query_yield.
+  const q1 = await core.call('run_script', { code: 'q-say-1', request_id: 'w1c-qsay-1', sync_wait_ms: 0 });
+  const q2 = await core.call('run_script', { code: 'q-say-2', request_id: 'w1c-qsay-2' });
+  // Append directive directly without triggering soft-yield on q1 (simulating already-handled directive before say).
+  core.events.append('query', { name: 'Alex', text: '先去挖铁', untrusted: true, local_acked: false, local_answered: false, owner_intent: 'directive' });
+  await core.call('say', { text: '好的这就去', request_id: 'w1c-say-norep' });
+  launched.at(-1).deferred.resolve({ state: 'ok', effects: FX.CONFIRMED });
+  await core.jobs.get(q1.job_id).done;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(core.status().queue_paused, false, 'say() without reply_to must align drainQueue ack cursor');
+  assert.equal(core.active?.id, q2.job_id);
+  launched.at(-1).deferred.resolve({ state: 'ok', effects: FX.CONFIRMED });
+  await core.jobs.get(q2.job_id).done;
+  assert.ok(body.chatLines.includes('好的这就去'));
+});

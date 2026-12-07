@@ -110,7 +110,7 @@ test('FIFO queue depth=6, BODY_BUSY on 7th, idempotent retry, targeted stop drai
   for (const item of queued.slice(2)) await core.call('stop', { job_id: item.job_id });
   assert.equal(core.status().queue_len, 1);
 
-  // Finishing job-0 auto-drains job-1, updates turn.intent, and emits decision_needed when queue drains.
+  // Finishing job-0 auto-drains job-1, updates turn.intent, and emits job_finished without redundant decision_needed on clean ok.
   launched[0].deferred.resolve({ state: 'ok', effects: FX.CONFIRMED, returned: { n: 0 } });
   await core.jobs.get(first.job_id).done;
   await new Promise((r) => setTimeout(r, 15));
@@ -122,8 +122,9 @@ test('FIFO queue depth=6, BODY_BUSY on 7th, idempotent retry, targeted stop drai
   launched[1].deferred.resolve({ state: 'ok', effects: FX.CONFIRMED, returned: { n: 1 } });
   await core.jobs.get(queued[0].job_id).done;
   const page = await core.call('get_events', { after: cursor, wait_s: 0, wait_mode: 'attention' });
-  assert.ok(page.events.some((e) => e.type === 'decision_needed'));
-  assert.equal(core.status().turn.phase, 'needs_decision');
+  assert.ok(page.events.some((e) => e.type === 'job_finished' && e.job_id === queued[0].job_id));
+  assert.equal(page.events.some((e) => e.type === 'decision_needed'), false);
+  assert.equal(core.status().turn.phase, 'idle');
 
   // V7.1 #10b: targeted stop({ job_id }) on active job marks explicitStop so queued follow-up drains.
   const jA = await core.call('run_script', { code: 'a', request_id: 'tstop-a' });
@@ -177,26 +178,37 @@ test('queue_paused on unknown effects and owner directive, diagnostic run while 
   assert.ok(ev.events.some((e) => e.type === 'queue_paused'));
   assert.ok(ev.events.some((e) => e.type === 'decision_needed'));
 
-  // Ad-hoc diagnostic run executes without unpausing frozen queue.
-  const diag = await core.call('run_script', { code: 'diag', request_id: 'p-diag' });
-  launched[1].deferred.resolve({ state: 'ok', effects: FX.CONFIRMED });
-  await core.jobs.get(diag.job_id).done;
-  await new Promise((r) => setTimeout(r, 15));
-  assert.equal(core.status().queue_paused, true);
-  assert.equal(core.status().queue_len, 2);
-
   // Explicit resume launches p1; explicit clear drops p2 while p1 stays running.
   const resumed = await core.call('run_script', { request_id: 'p-resume', queue: 'resume' });
   assert.equal(resumed.queue, 'resumed');
   assert.equal(resumed.queue_paused, false);
   await new Promise((r) => setTimeout(r, 15));
-  assert.equal(launched[2].code, 'q-1');
+  assert.equal(launched[1].code, 'q-1');
   const cleared = await core.call('run_script', { request_id: 'p-clear', queue: 'clear' });
   assert.equal(cleared.queue, 'cleared');
   assert.equal(cleared.cleared_count, 1);
   assert.equal(core.status().queue_len, 0);
-  launched[2].deferred.resolve({ state: 'ok', effects: FX.CONFIRMED });
+  launched[1].deferred.resolve({ state: 'ok', effects: FX.CONFIRMED });
   await core.jobs.get(p1.job_id).done;
+
+  // Submitting a new run_script while active === null and queuePaused === true clears stale paused queue (anti-sticky fix).
+  const s0 = await core.call('run_script', { code: 'sticky-0', request_id: 'sp-0' });
+  const s1 = await core.call('run_script', { code: 'sticky-1', request_id: 'sp-1' });
+  launched.at(-1).deferred.resolve({ state: 'ok', effects: FX.UNKNOWN });
+  await core.jobs.get(s0.job_id).done;
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(core.status().queue_paused, true);
+  assert.equal(core.status().queue_len, 1);
+
+  const freshRun = await core.call('run_script', { code: 'fresh-after-pause', request_id: 'sp-fresh' });
+  assert.equal(core.status().queue_paused, false);
+  assert.equal(core.status().queue_len, 0);
+  assert.equal((await core.jobs.get(s1.job_id).done).reason, 'superseded_by_new_script');
+  const seqBeforeFreshDone = core.events.seq;
+  launched.at(-1).deferred.resolve({ state: 'ok', effects: FX.CONFIRMED });
+  await core.jobs.get(freshRun.job_id).done;
+  const freshFin = core.events.read(seqBeforeFreshDone).events.find((e) => e.type === 'job_finished' && e.job_id === freshRun.job_id);
+  assert.equal(freshFin?.queue_paused, false);
 
   // V7.1 #8: owner directive pauses queue + soft-yields active job; resume with processed_after unblocks.
   const d0 = await core.call('run_script', { code: 'dir-0', request_id: 'd-0' });
@@ -607,12 +619,19 @@ test('turn / StateAck delta chaining, wait_triggered kinds, decision_needed Stop
   assert.ok(Array.isArray(know.results) && know.results.length >= 1);
   await core.close();
 
-  const { core: reloaded } = await makeQueueDaemon(t, { memoryDir: memDir, bodyOpts: { inventory: { oak_log: 4 } } });
+  const { body: reloadedBody, core: reloaded } = await makeQueueDaemon(t, { memoryDir: memDir, bodyOpts: { inventory: { oak_log: 4 } } });
   assert.equal((await reloaded.call('memory', { action: 'world_get' })).home?.x, 12);
+  const beforeQuietDone = reloaded.events.seq;
+  assert.equal((await reloaded.call('run_script', { code: 'return { ok: true }', request_id: 'dec-no-milestone' })).state, 'ok');
+  const noMsPage = await reloaded.call('get_events', { after: beforeQuietDone, wait_s: 0, wait_mode: 'attention' });
+  assert.equal(noMsPage.events.some((e) => e.type === 'decision_needed'), false);
+
+  // Reaching the project milestone emits decision_needed.
   const beforeDone = reloaded.events.seq;
+  reloadedBody.inventory.iron_ingot = 4;
   assert.equal((await reloaded.call('run_script', { code: 'return { ok: true }', request_id: 'dec-wake' })).state, 'ok');
   const decPage = await reloaded.call('get_events', { after: beforeDone, wait_s: 0, wait_mode: 'attention' });
-  assert.ok(decPage.events.some((e) => e.type === 'decision_needed'));
+  assert.ok(decPage.events.some((e) => e.type === 'decision_needed' && e.trigger === 'milestone_reached'));
 
   await reloaded.call('stop');
   const afterStop = reloaded.events.seq;

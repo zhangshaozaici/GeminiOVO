@@ -56,6 +56,34 @@ const hostile = new Set(('blaze cave_spider creeper drowned elder_guardian ender
   'hoglin husk magma_cube phantom piglin_brute pillager ravager shulker silverfish skeleton slime spider stray ' +
   'vex vindicator warden witch wither wither_skeleton zoglin zombie zombie_villager').split(' '));
 const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+function isAdjacentDir(a: string, b: string): boolean {
+  if (a === b) return true;
+  const ia = dirs.indexOf(a);
+  const ib = dirs.indexOf(b);
+  if (ia < 0 || ib < 0) return false;
+  const diff = Math.abs(ia - ib);
+  return diff <= 1 || diff === dirs.length - 1;
+}
+function stabilizeNearbyPose(
+  entryRank: number,
+  distance: number,
+  dir: string,
+  dy: number,
+  last: NearbyDistanceMemory | undefined,
+): NearbyDistanceMemory {
+  if (distance > 2 && last) {
+    const isHostileLike = entryRank <= 1;
+    const distTol = isHostileLike ? (distance > 6 ? 2.0 : 1.5) : (distance > 6 ? 3.0 : 2.0);
+    const dyOk = isHostileLike
+      ? (distance > 6 ? Math.abs(dy - last.dy) <= 1 : dy === last.dy)
+      : (distance > 4 ? Math.abs(dy - last.dy) <= 1 : dy === last.dy);
+    const dirOk = !isHostileLike && distance > 6 ? isAdjacentDir(dir, last.dir) : dir === last.dir;
+    if (dirOk && dyOk && Math.abs(distance - last.dist) < distTol) {
+      return { dir: last.dir, dist: last.dist, dy: last.dy };
+    }
+  }
+  return { dir, dist: Math.round(distance), dy };
+}
 const cleanDropItem = (e: UnknownRecord): string | null =>
   typeof e.item === 'string' && e.item.length > 0 ? e.item.replace(/^minecraft:/, '') : null;
 const rank = (e: UnknownRecord, dropItem: string | null): number =>
@@ -142,15 +170,14 @@ function nearbyProjection(
       }
       promotedDrops++;
       const label = dropCount > 1 ? `drop:${dropItem}×${dropCount}` : `drop:${dropItem}`;
-      const dir = dirs[(Math.round(Math.atan2(x, -z) * 4 / Math.PI) + 8) % 8];
-      const dy = Math.round(y) || 0;
+      const rawDir = dirs[(Math.round(Math.atan2(x, -z) * 4 / Math.PI) + 8) % 8];
+      const rawDy = Math.round(y) || 0;
       const ordinal = instances.get(label) ?? 0;
       instances.set(label, ordinal + 1);
       const key = JSON.stringify(e.id !== undefined ? [e.id] : [label, 'drop', ordinal]);
-      const last = previous.get(key);
-      const dist = distance > 2 && last && last.dir === dir && last.dy === dy && Math.abs(distance - last.dist) < 1.5
-        ? last.dist : Math.round(distance);
-      memory.set(key, { dir, dist, dy });
+      const stabilized = stabilizeNearbyPose(entryRank, distance, rawDir, rawDy, previous.get(key));
+      const { dir, dist, dy } = stabilized;
+      memory.set(key, stabilized);
       if (compact) {
         const tuple: Array<string | number> = [label, dir, dist];
         if (dy) tuple.push('dy:' + dy);
@@ -169,15 +196,14 @@ function nearbyProjection(
       }
       continue;
     }
-    const dir = dirs[(Math.round(Math.atan2(x, -z) * 4 / Math.PI) + 8) % 8];
-    const dy = Math.round(y) || 0;
+    const rawDir = dirs[(Math.round(Math.atan2(x, -z) * 4 / Math.PI) + 8) % 8];
+    const rawDy = Math.round(y) || 0;
     const ordinal = instances.get(name) ?? 0;
     instances.set(name, ordinal + 1);
     const key = JSON.stringify(e.id !== undefined ? [e.id] : [name, e.type, ordinal]);
-    const last = previous.get(key);
-    const dist = distance > 2 && last && last.dir === dir && last.dy === dy && Math.abs(distance - last.dist) < 1.5
-      ? last.dist : Math.round(distance);
-    memory.set(key, { dir, dist, dy });
+    const stabilized = stabilizeNearbyPose(entryRank, distance, rawDir, rawDy, previous.get(key));
+    const { dir, dist, dy } = stabilized;
+    memory.set(key, stabilized);
     if (compact) {
       const tuple: Array<string | number> = [name, dir, dist];
       if (typeof e.type === 'string' && e.type && e.type !== 'mob') tuple.push(e.type);
@@ -432,10 +458,10 @@ export class RuntimeStateTracker {
   epoch?: number;
   offline?: boolean;
 
-  constructor({ compact = false, autoAnchor = false, desktopCompact = false, anchorInterval = 8 }: { compact?: boolean; autoAnchor?: boolean; desktopCompact?: boolean; anchorInterval?: number } = {}) {
+  constructor({ compact = false, autoAnchor = false, desktopCompact = false, anchorInterval = 24 }: { compact?: boolean; autoAnchor?: boolean; desktopCompact?: boolean; anchorInterval?: number } = {}) {
     this.compact = Boolean(compact || desktopCompact);
     this.autoAnchor = Boolean(autoAnchor || desktopCompact);
-    this.anchorInterval = Number.isSafeInteger(anchorInterval) && anchorInterval >= 1 ? anchorInterval : 8;
+    this.anchorInterval = Number.isSafeInteger(anchorInterval) && anchorInterval >= 1 ? anchorInterval : 24;
     this.rev = 0;
     this.anchorRev = 0;
     this.autoDeltaCount = 0;

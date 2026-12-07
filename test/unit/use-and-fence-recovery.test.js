@@ -607,4 +607,30 @@ test('Area 4: Soft-recoverable BODY_DIRTY, accurate revoke reasons, non-freezing
     assert.equal(res.error?.code, E.OBJECTIVE_BLOCKED);
     assert.equal(res.returned?.reason, 'search_budget');
   }
+
+  // 4d. Wave 1C: transient paused_by_reflex retries even when playbook returns status === 'escalate'.
+  {
+    let attempts = 0;
+    const sup = new MissionSupervisor({
+      getRunner: () => ({
+        async run() {
+          attempts++;
+          if (attempts === 1) {
+            return { state: 'ok', effects: FX.CONFIRMED, api_calls: 1, returned: { status: 'escalate', reason: 'paused_by_reflex', remaining: 1 } };
+          }
+          return { state: 'ok', effects: FX.CONFIRMED, api_calls: 1, returned: { status: 'ok', confirmed: 1, remaining: 0 } };
+        },
+      }),
+      getBody: () => ({
+        epoch: 1,
+        snapshot: () => ({ health: 20, food: 20, emptySlots: 10, yaw: 0, pos: pt(0), dimension: 'overworld', inventory: {} }),
+        toolSnapshot: () => ({}),
+        worldQuery: () => ({ sectionRev: 1 }),
+      }),
+      getPolicy: () => ({}),
+    });
+    const res = await sup.start({ playbook: 'gather', params: { item: 'coal', net_gain: 1 } }, { dispatch: async () => ({}) }).done;
+    assert.equal(res.state, 'ok', 'paused_by_reflex with status=escalate must still retry and recover');
+    assert.equal(attempts, 2);
+  }
 });

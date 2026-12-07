@@ -51,6 +51,20 @@ import {
   type UnknownRecord,
 } from './types.js';
 
+const SOFT_BLOCK_REASONS = new Set([
+  'no_targets_found',
+  'insufficient_mob_drops',
+  'insufficient_food_stock',
+  'raw_food_needs_smelt',
+  'move_timeout',
+  'no_path',
+  'out_of_reach',
+  'search_budget',
+  'no_placement_pose',
+  'zero_progress_loop',
+  'break_budget_exhausted',
+]);
+
 export interface JobOwnerChatPort {
   canSpeak?: (opts: { lane?: string; silent?: boolean }) => boolean;
   canNarrate: () => boolean;
@@ -94,6 +108,7 @@ export interface JobQueueManagerHost extends DaemonRuntimeView {
   assertOwnerHaltAcked: (clientAckSeq?: number) => void;
   activeWorldKey: (profile?: unknown, explicit?: string | null) => string;
   hasPendingOwnerDirective: (clientAckSeq?: number) => boolean;
+  getLatestDrainAckSeq?: () => number;
   syncLiveContainersToMemory: (worldKey?: string) => void;
   adviseForEvent: (eventType: string, extra?: UnknownRecord) => { id: string; tip: string; src?: string }[] | undefined;
   recordPhase: (phase: string, ms: unknown) => void;
@@ -236,6 +251,10 @@ export class JobQueueManager {
     job.receipt = receipt;
     job.compactReceipt = projectCompactReceipt(receipt, undefined, undefined);
     doneDeferred.resolve(receipt);
+    if (this.exec.jobQueue.length === 0 && this.exec.queuePaused) {
+      this.exec.queuePaused = false;
+      this.exec.queuePauseReason = null;
+    }
     this.host.projectManager?.updateTurnState?.({
       worldKey: this.host.activeWorldKey(),
       queueLen: this.exec.jobQueue.length,
@@ -651,7 +670,14 @@ export class JobQueueManager {
     ) {
       return;
     }
-    if (this.host.hasPendingOwnerDirective(clientAckSeq)) {
+    const nextEntryAck = this.exec.jobQueue[0]?.clientAckSeq ?? 0;
+    const latestAck = this.host.getLatestDrainAckSeq?.() ?? 0;
+    const effectiveAckSeq = Math.max(
+      Number.isFinite(clientAckSeq) ? clientAckSeq : 0,
+      Number.isFinite(nextEntryAck) ? nextEntryAck : 0,
+      Number.isFinite(latestAck) ? latestAck : 0,
+    );
+    if (this.host.hasPendingOwnerDirective(effectiveAckSeq)) {
       this.pauseQueue('owner_query_yield');
       return;
     }
@@ -904,40 +930,90 @@ export class JobQueueManager {
     };
     const isAlive = !this.host.isClosed() && !this.host.isDisconnecting();
     const retObj = asRecord(result?.returned);
+    const retEsc = asRecord(retObj?.escalation);
     const errObj = asRecord(result?.error);
+    const errDetails = asRecord(errObj?.details);
     const stall = asRecord(retObj?.stall ?? plan?.blocker?.stall);
     const unknownEffects = result?.effects === FX.UNKNOWN || classifyReceipt(result).isUnknown;
+    const jobLease = job.lease as BodyLease | null | undefined;
+    const activeWriteFence = Boolean(this.host.arbiter.dirty || this.host.arbiter.hasActiveWriteFence?.(jobLease?.mutationRecord ?? null));
     const escalated = retObj?.status === 'escalate' || retObj?.escalation != null || result?.escalation != null;
     const planBlocked = Boolean(plan && (plan.state === P.NEEDS_ATTENTION || plan.state === P.OWNER_HOLD));
     const yielded = result?.reason === 'owner_query_yield' || job.yieldRequested;
-    const stoppedUnexpected = result?.state === J.STOPPED && !job.explicitStop;
+    const preemptedByVitalEscape = Boolean(
+      !unknownEffects &&
+      !activeWriteFence &&
+      !this.host.stopLatch.halted &&
+      (job.revokeReason === REVOKE_REASONS.PREEMPTED || asString(result?.reason) === REVOKE_REASONS.PREEMPTED),
+    );
+    const stoppedUnexpected = result?.state === J.STOPPED && !job.explicitStop && !preemptedByVitalEscape;
     const stalled = Boolean(stall || retObj?.reason === 'stall_deferred' || plan?.blocker?.reason === 'stall_deferred');
     const fatalError = result?.state === J.ERROR;
     const errCode = asString(errObj?.code);
-    const retReason = asString(retObj?.reason);
+    const retReason = asString(retEsc?.reason) ?? asString(retObj?.reason);
+    const blockReason =
+      retReason ??
+      asString(errDetails?.reason) ??
+      asString(plan?.blocker?.reason) ??
+      asString(result?.reason);
     const isHardApprovalEscalation =
       retReason === 'owner_halt_unacknowledged' ||
       retReason === 'diamond_craft_requires_approval' ||
-      retReason === 'cross_dimension_forbidden';
+      retReason === 'cross_dimension_forbidden' ||
+      retReason === 'protected_region' ||
+      retReason === 'policy_denied';
+    const isHardErrorCode =
+      errCode === E.NOT_CONNECTED ||
+      errCode === E.EPOCH_STALE ||
+      errCode === E.BODY_DIRTY ||
+      errCode === E.UNCONFIRMED_EFFECT;
+    const isSoftBlockReason = Boolean(
+      (blockReason && SOFT_BLOCK_REASONS.has(blockReason)) ||
+      (errCode === E.TIMEOUT && blockReason === 'move_timeout'),
+    );
     const isSoftObjectiveBlocked = Boolean(
       !unknownEffects &&
+        !activeWriteFence &&
         !stalled &&
-        !planBlocked &&
         !yielded &&
         !stoppedUnexpected &&
-        !this.host.arbiter.dirty &&
         !isHardApprovalEscalation &&
-        (errCode === E.OBJECTIVE_BLOCKED || (escalated && (!errCode || errCode === E.OBJECTIVE_BLOCKED))),
+        !isHardErrorCode &&
+        (isSoftBlockReason ||
+          errCode === E.OBJECTIVE_BLOCKED ||
+          (escalated && (!errCode || errCode === E.OBJECTIVE_BLOCKED))),
+    );
+    const nextQueued = this.exec.jobQueue[0];
+    const nextQueuedCmd = asRecord(nextQueued?.invocation?.command);
+    const nextDependsOnPlan = Boolean(plan && nextQueuedCmd?.op === 'resume' && nextQueuedCmd?.plan_id === plan.id);
+    const planOnBlock = asString(plan?.on_block);
+    const planHasUnfinishedChain = Boolean(
+      plan && (plan.steps.length > 1 || plan.next < plan.steps.length || plan.blocker?.requires_revision === true),
+    );
+    const planBlocksQueue = Boolean(
+      planBlocked &&
+        (plan?.state === P.OWNER_HOLD ||
+          nextDependsOnPlan ||
+          planOnBlock === 'pause' ||
+          (!isSoftObjectiveBlocked && planOnBlock !== 'continue') ||
+          (planOnBlock !== 'continue' && planHasUnfinishedChain)),
     );
     const shouldPauseQueue = Boolean(
       unknownEffects ||
+        activeWriteFence ||
         stoppedUnexpected ||
-        planBlocked ||
+        planBlocksQueue ||
         yielded ||
         stalled ||
         ((fatalError || escalated) && !isSoftObjectiveBlocked),
     );
-    const willPauseQueue = this.exec.queuePaused || (isAlive && this.exec.jobQueue.length > 0 && shouldPauseQueue);
+    if (this.exec.jobQueue.length === 0 && this.exec.queuePaused) {
+      this.exec.queuePaused = false;
+      this.exec.queuePauseReason = null;
+    }
+    const willPauseQueue =
+      this.exec.jobQueue.length > 0 &&
+      (this.exec.queuePaused || (isAlive && shouldPauseQueue));
     const event = this.host.events.append('job_finished', {
       ...receipt,
       queue_remaining: this.exec.jobQueue.length,
@@ -987,13 +1063,11 @@ export class JobQueueManager {
                     : (asString(errObj?.code) ?? 'job_error');
         pausedNow = this.pauseQueue(pauseReason, { job, plan, stall, result });
       }
-      const projStatus = asRecord(this.host.projectManager?.getStatus?.({ worldKey: this.host.activeWorldKey() }));
-      const hasProjectMilestones = Array.isArray(projStatus?.milestones) && projStatus.milestones.length > 0;
       const emitEvent = Boolean(
         pausedNow ||
           stalled ||
-          (!job.synced && this.exec.jobQueue.length === 0) ||
-          (hasProjectMilestones && this.exec.jobQueue.length === 0),
+          planBlocked ||
+          (escalated && this.exec.jobQueue.length === 0),
       );
       const decisionAdvisories = emitEvent
         ? this.host.adviseForEvent('decision_needed', {
@@ -1157,7 +1231,7 @@ export class JobQueueManager {
           (isPlaybook || plan) &&
           !(
             this.host.ownerChat.canSpeak?.({
-              lane: 'playbook',
+              lane: 'ambient',
               silent: Boolean(job.stepSilent || invParams?.silent),
             }) ?? this.host.ownerChat.canNarrate()
           )
@@ -1192,7 +1266,7 @@ export class JobQueueManager {
         }
         jobSayCalls++;
         this.host.cancelPendingOwnerAcks({ clearAll: true });
-        this.host.ownerChat.recordSpeech({ lane: 'playbook' });
+        this.host.ownerChat.recordSpeech({ lane: 'script' });
         return (async () => {
           let sayErr: string | null = null;
           try {

@@ -66,6 +66,7 @@ test('intent-classifier separates directives, avoidance/tactical corrections, ex
   for (const line of [
     '', '快点啊', '怎么又在绕圈圈', '什么情况', '怎么老是卡这个预算',
     '你好', '找到没', '回来了吗', 'go home?', '你在吗', '挖到铁矿了吗', '身上有工具吗', '包里有什么',
+    '吃饱了', '挖得真快！', '打得好！', '回来了！', '过来了', '出发啦', '修好了', '找不到', '打不过',
   ]) {
     assert.equal(classifyOwnerOrder(line), null, line);
   }
@@ -665,5 +666,64 @@ test('chat-wakeup: 1ms early wakeup for casual/social chat, sync-chain delivery,
         return true;
       },
     );
+  }
+});
+
+test('Wave 1C: 60s/20s moment cooldowns, world_moment piggybacks without waking attention wait, and playbook chat privilege removed', async (t) => {
+  assert.equal(DEFAULT_MOMENT_COOLDOWN_MS, 60_000);
+  assert.equal(URGENT_MOMENT_COOLDOWN_MS, 20_000);
+
+  // 1. Track A: playbook lane no longer bypasses cooldown; script speech does not clear pending world_moment candidate.
+  {
+    const { core, tick, environment, moments } = await companion(t);
+    assert.equal(core.ownerChat.canSpeak({ lane: 'playbook' }), false);
+    tick(DEFAULT_MOMENT_COOLDOWN_MS);
+    environment({ type: 'weather', weather: 'rain', prev: 'clear' });
+    core.ownerChat.recordSpeech({ lane: 'script' });
+    await flush();
+    assert.equal(moments().some((m) => m.kind === 'weather' && m.subject === 'rain'), true, 'script speech must not clear pending world_moment candidate');
+  }
+
+  // 2. Track B: normal world_moment does NOT wake blocking get_events(attention), but piggybacks on next wake; urgent boss_sighting wakes immediately.
+  {
+    const task = Promise.withResolvers();
+    const { core, tick, environment } = await companion(t, {
+      syncWaitMs: 5,
+      runner: { start: () => ({ done: task.promise, stop: () => { task.resolve({ state: 'stopped', effects: FX.CONFIRMED }); return task.promise; } }) },
+    });
+    t.after(() => task.resolve({ state: 'ok', effects: FX.CONFIRMED }));
+
+    const runRes = await core.call('run_script', { code: 'work', request_id: 'wm-piggy-1', sync_wait_ms: 0 });
+    assert.equal(runRes.state, 'running');
+    const afterStart = core.events.seq;
+
+    let woken = false;
+    const waitP = core.call('get_events', { after: afterStart, wait_s: 3, wait_mode: 'attention' }).then((page) => {
+      woken = true;
+      return page;
+    });
+
+    tick(DEFAULT_MOMENT_COOLDOWN_MS);
+    environment({ type: 'weather', weather: 'rain', prev: 'clear' });
+    await flush();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(woken, false, 'non-urgent world_moment must not wake attention wait early');
+
+    // Completing the job wakes attention wait and piggybacks the unexpired weather world_moment!
+    task.resolve({ state: 'ok', effects: FX.CONFIRMED, returned: { done: true } });
+    const page = await waitP;
+    assert.ok(page.events.some((e) => e.type === 'job_finished' && e.job_id === runRes.job_id));
+    assert.ok(page.events.some((e) => e.type === 'world_moment' && e.kind === 'weather' && e.subject === 'rain'));
+
+    // Urgent boss_sighting wakes attention wait immediately.
+    const afterBoss = core.events.seq;
+    const t0 = performance.now();
+    const bossWait = core.call('get_events', { after: afterBoss, wait_s: 3, wait_mode: 'attention' });
+    tick(URGENT_MOMENT_COOLDOWN_MS);
+    core.ownerChat.handleBossSighting({ name: 'warden', entityId: 99, pos: pos(5, 64, 5) });
+    await flush();
+    const bossPage = await bossWait;
+    assert.ok(performance.now() - t0 < 1000, 'urgent boss_sighting must wake immediately');
+    assert.ok(bossPage.events.some((e) => e.type === 'world_moment' && e.kind === 'boss_sighting' && e.subject === 'warden'));
   }
 });

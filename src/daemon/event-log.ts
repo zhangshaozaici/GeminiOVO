@@ -2,8 +2,19 @@ import { ATTENTION_EVENT_TYPES, LIMITS, CONNECTION_STATES as C, ERROR_CODES as E
 import type { DaemonEventRecord, UnknownRecord } from './types.js';
 
 const attentionTypes = new Set<string>(ATTENTION_EVENT_TYPES);
+const URGENT_WORLD_MOMENT_KINDS = new Set([
+  'boss_sighting',
+  'respawn_after_death',
+  'low_hp_clutch',
+  'dimension_enter',
+]);
 export function isWorldMomentExpired(event: DaemonEventRecord | UnknownRecord, now = Date.now()): boolean {
   return event.type === 'world_moment' && typeof event.expires_at === 'number' && now >= event.expires_at;
+}
+export function isUrgentWorldMoment(event: DaemonEventRecord | UnknownRecord): boolean {
+  if (event.type !== 'world_moment') return false;
+  if (typeof event.kind === 'string' && URGENT_WORLD_MOMENT_KINDS.has(event.kind)) return true;
+  return typeof event.significance === 'number' && Number.isFinite(event.significance) && event.significance >= 7;
 }
 function isAttentionChatEvent(event: DaemonEventRecord): boolean {
   return (event.type === 'query' && event.local_answered !== true) || (event.type === 'chat' && event.attention === true);

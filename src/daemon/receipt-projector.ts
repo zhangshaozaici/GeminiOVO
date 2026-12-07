@@ -67,6 +67,9 @@ export function hasExactEvidence(records: unknown[], evidence: unknown): boolean
 export function projectCompactReceipt(receipt: ActionReceipt, explicitFlag?: boolean, records?: unknown[] | null): ActionReceipt {
   const out: ActionReceipt = { ...receipt };
   delete out.compactEligible;
+  delete out.stderrRows;
+  delete out.phases;
+  delete out.prewarm_outcome;
   // Only legacy/injected runners or a pruned event still carry text alone.
   const legacy=records ? null : new DiagnosticLedger(LIMITS.STDERR_MAX_CHARS);
   const diagnostics: DiagnosticRow[] = [];
@@ -104,6 +107,12 @@ export function projectCompactReceipt(receipt: ActionReceipt, explicitFlag?: boo
   const partial=receipt.effects===FX.PARTIAL && (softOnly || explicitFlag===true);
   const bpUnconfirmed = bp?.unconfirmed;
   const hasBpUnconfirmed = Array.isArray(bpUnconfirmed) && bpUnconfirmed.length > 0;
+  if (receipt.effects !== FX.UNKNOWN && !hasHard && !receipt.unconfirmed) {
+    if (!out.stdout) delete out.stdout;
+    if (isZeroTruncated(out.truncated)) delete out.truncated;
+    if (out.blocker === null) delete out.blocker;
+    if (out.body_progress && out.progress) delete out.progress;
+  }
   if (receipt.state!==J.OK || receipt.error || receipt.unconfirmed || hasHard ||
       (receipt.truncated && !isZeroTruncated(receipt.truncated)) ||
       (explicitFlag===false && !softOnly) ||
@@ -113,6 +122,8 @@ export function projectCompactReceipt(receipt: ActionReceipt, explicitFlag?: boo
   }
   if (!out.stdout) delete out.stdout;
   if (isZeroTruncated(out.truncated)) delete out.truncated;
+  if (out.blocker === null) delete out.blocker;
+  if (out.body_progress && out.progress) delete out.progress;
   return out;
 }
 

@@ -766,7 +766,8 @@ export function evaluateRecoveryRule({
   const transientReason = [reason, blockerReason, errorReason].find(
     (r): r is string => typeof r === 'string' && TRANSIENT_PHYSICAL_BLOCKERS.has(r),
   );
-  if (transientReason && status !== 'escalate' && transientRetryCount < maxTransientRetries) {
+  const allowRetryOnEscalate = transientReason === 'paused_by_reflex';
+  if (transientReason && (status !== 'escalate' || allowRetryOnEscalate) && transientRetryCount < maxTransientRetries) {
     const attempt = transientRetryCount + 1;
     return {
       action: 'retry',

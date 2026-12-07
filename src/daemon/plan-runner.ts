@@ -636,6 +636,29 @@ export class PlanRunner {
           effects === FX.UNKNOWN ||
           reason === 'stale_reference' ||
           reason === 'stall_deferred');
+      const stepOnBlock = asString(step.on_block);
+      const downstreamRefsStep =
+        index !== null &&
+        plan.steps
+          .slice(index + 1)
+          .some((s) => Array.isArray(s.refs) && s.refs.includes(step.id));
+      if (
+        !verified &&
+        !job.stopping &&
+        !job.yieldRequested &&
+        !requiresRevision &&
+        !downstreamRefsStep &&
+        (stepOnBlock === 'continue' || stepOnBlock === 'skip')
+      ) {
+        plan.outputs.set(step.id, {
+          effects: asString(result.effects),
+          skipped: true,
+          reason: reason ?? 'blocked',
+          fact: null,
+        });
+        advancing = true;
+        continue;
+      }
       if (launched && !verified && !requiresRevision) plan.retry = index;
       job.planBlocker = { reason, requires_revision: requiresRevision, ...(stall ? { stall } : {}) };
       break;

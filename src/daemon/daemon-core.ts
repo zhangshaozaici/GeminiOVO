@@ -20,7 +20,7 @@ import { ScriptRunner } from '../runner/index.js';
 import { ActionArbiter, REVOKE_REASONS } from './action-arbiter.js';
 import { safeBodyDimension, safeBodyPos, safeHandItem } from './body-accessors.js';
 import type { DaemonExecutionState } from './daemon-host.js';
-import { EventLog, isAttentionEvent } from './event-log.js';
+import { EventLog, isAttentionEvent, isUrgentWorldMoment } from './event-log.js';
 import { FlightRecorder, type FlightTraceCategory } from './flight-recorder.js';
 import { JobQueueManager } from './job-queue-manager.js';
 import { KnowledgeAdvisor } from './knowledge-advisor.js';
@@ -86,12 +86,15 @@ export interface ProfileServiceBundle {
 export type ProfileMetaInput = Map<string, ProfileMetaLike> | Record<string, ProfileMetaLike> | ProfileMetaLike | null;
 
 export interface DaemonCallOptions extends McpCallMeta {
+  receiptSource?: string;
   _callMeta?: { countScriptError: boolean };
 }
 
 const MAX_COMPLETED_JOBS = 200;
 const MAX_REQUESTS = 500;
 const MAX_DELIVERED_JOBS = 500;
+const MAX_RECEIPT_SOURCES = 64;
+const MAX_ACKED_RECEIPTS_PER_SOURCE = 512;
 const MAX_REPLIED_QUERY_SEQS = 512;
 const MAX_INBOUND_CHAT_CHARS = 256;
 const REFLEX_FAST_SETTLE_MS = 250;
@@ -179,6 +182,8 @@ export class DaemonCore {
   state: string;
   deliveredJobs: Set<string>;
   issuedSyncReceipts: Map<string, Map<string, { instanceId: string; finalEventSeq: number }>>;
+  ackedReceiptsBySource: Map<string, Map<string, number>>;
+  ackedQueryWatermarkBySource: Map<string, { watermark: number; seqs: Set<number> }>;
   jobs: Map<string, JobRecord>;
   plans: Map<string, PlanRecord>;
   jobQueue: JobQueueEntry[];
@@ -205,6 +210,7 @@ export class DaemonCore {
   private _pendingRequestId: string | null = null;
   private _lastDeathMeta: { deathCause?: unknown; deathPos?: unknown; dimension?: unknown } | null = null;
   private _lastKnownDimension: string | null = null;
+  private _lastPlainSayQuerySeq = 0;
 
   onDrop: (pkt?: UnknownRecord) => void;
   onContainerObserved: (pkt?: UnknownRecord) => void;
@@ -396,12 +402,14 @@ export class DaemonCore {
     this.stopLatch = new StopLatch();
     this.reflex = new ReflexScheduler(0, { stopLatch: this.stopLatch });
     const stack = this.reflex.stack;
-    const isDropBackedOff = stack.isDropBackedOff.bind(stack);
-    stack.isDropBackedOff = (scope) => {
-      const suppressed = isDropBackedOff(scope);
-      if (suppressed) this.metrics.recordBackoffSuppression({ reason: 'idle_pickup_backoff' });
-      return suppressed;
-    };
+    if (stack && 'isDropBackedOff' in stack && typeof stack.isDropBackedOff === 'function') {
+      const isDropBackedOff = stack.isDropBackedOff.bind(stack);
+      stack.isDropBackedOff = (scope) => {
+        const suppressed = isDropBackedOff(scope);
+        if (suppressed) this.metrics.recordBackoffSuppression({ reason: 'idle_pickup_backoff' });
+        return suppressed;
+      };
+    }
 
     this.memoryStore = memoryStore ?? new MemoryStore({ dir: memoryDir });
     this.knowledgeAdvisor = new KnowledgeAdvisor();
@@ -410,6 +418,8 @@ export class DaemonCore {
     this.state = C.OFFLINE;
     this.deliveredJobs = new Set();
     this.issuedSyncReceipts = new Map();
+    this.ackedReceiptsBySource = new Map();
+    this.ackedQueryWatermarkBySource = new Map();
     this.requests = new Map();
     this.trackers = new Map();
     this.controller = null;
@@ -577,6 +587,7 @@ export class DaemonCore {
       assertOwnerHaltAcked: (ackSeq) => this._assertOwnerHaltAcked(ackSeq),
       activeWorldKey: (prof, explicit) => this._activeWorldKey(prof, explicit),
       hasPendingOwnerDirective: (ackSeq) => this._hasPendingOwnerDirective(ackSeq),
+      getLatestDrainAckSeq: () => this._getLatestDrainAckSeq(),
       syncLiveContainersToMemory: (wKey) => syncLiveContainersToMemory(this._memoryCtx, wKey),
       adviseForEvent: (eventType, extra) => this._adviseForEvent(eventType, extra),
       recordPhase: this.recordPhase,
@@ -1745,8 +1756,95 @@ export class DaemonCore {
   detach(client: string): void {
     this.trackers.delete(client);
     this.issuedSyncReceipts.delete(client);
+    this.ackedReceiptsBySource.delete(client);
+    this.ackedQueryWatermarkBySource.delete(client);
     this.processedAfter.delete(client);
     if (this.controller === client) this.controller = null;
+  }
+
+  clearReceiptSource(source: string): void {
+    if (!source) return;
+    this.issuedSyncReceipts.delete(source);
+    this.ackedReceiptsBySource.delete(source);
+    this.ackedQueryWatermarkBySource.delete(source);
+  }
+
+  private _getLatestDrainAckSeq(): number {
+    let maxSeq = this._lastPlainSayQuerySeq;
+    for (const seq of this._repliedQuerySeqs) {
+      if (seq > maxSeq) maxSeq = seq;
+    }
+    for (const entry of this.ackedQueryWatermarkBySource.values()) {
+      if (entry.watermark > maxSeq) maxSeq = entry.watermark;
+      for (const seq of entry.seqs) {
+        if (seq > maxSeq) maxSeq = seq;
+      }
+    }
+    return maxSeq;
+  }
+
+  private _recordAckedReceipts(sourceKey: string, delivered: unknown[] | undefined): void {
+    if (!sourceKey || !Array.isArray(delivered) || delivered.length === 0) return;
+    const issuedForSource = this.issuedSyncReceipts.get(sourceKey);
+    if (!issuedForSource) return;
+    let acked = this.ackedReceiptsBySource.get(sourceKey);
+    for (const raw of delivered) {
+      const rec = asRecord(raw);
+      if (!rec || rec.daemon_instance_id !== this.instanceId) continue;
+      const jobId = asString(rec.job_id);
+      const finalSeq = asNumber(rec.final_event_seq);
+      if (!jobId || finalSeq === undefined || !Number.isSafeInteger(finalSeq) || finalSeq < 1) continue;
+      const issued = issuedForSource.get(jobId);
+      if (!issued || issued.instanceId !== this.instanceId || issued.finalEventSeq !== finalSeq) continue;
+      if (!acked) {
+        acked = new Map();
+        if (this.ackedReceiptsBySource.size >= MAX_RECEIPT_SOURCES) {
+          this.ackedReceiptsBySource.delete(this.ackedReceiptsBySource.keys().next().value!);
+        }
+        this.ackedReceiptsBySource.set(sourceKey, acked);
+      }
+      acked.set(jobId, finalSeq);
+      if (acked.size > MAX_ACKED_RECEIPTS_PER_SOURCE) {
+        acked.delete(acked.keys().next().value!);
+      }
+    }
+  }
+
+  private _isReceiptAckedForSource(sourceKey: string, jobId: string, finalEventSeq: number): boolean {
+    if (!sourceKey || !jobId) return false;
+    return this.ackedReceiptsBySource.get(sourceKey)?.get(jobId) === finalEventSeq;
+  }
+
+  private _recordAckedQueries(sourceKey: string, seqs: number[] | undefined): void {
+    if (!sourceKey || !Array.isArray(seqs) || seqs.length === 0) return;
+    let entry = this.ackedQueryWatermarkBySource.get(sourceKey);
+    if (!entry) {
+      entry = { watermark: 0, seqs: new Set() };
+      if (this.ackedQueryWatermarkBySource.size >= MAX_RECEIPT_SOURCES) {
+        this.ackedQueryWatermarkBySource.delete(this.ackedQueryWatermarkBySource.keys().next().value!);
+      }
+      this.ackedQueryWatermarkBySource.set(sourceKey, entry);
+    }
+    const maxSeq = this.events.seq;
+    for (const seq of seqs) {
+      if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1 || seq > maxSeq) continue;
+      if (seq <= entry.watermark) continue;
+      entry.seqs.add(seq);
+      if (entry.seqs.size > MAX_REPLIED_QUERY_SEQS) {
+        let minSeq = Infinity;
+        for (const s of entry.seqs) if (s < minSeq) minSeq = s;
+        if (Number.isFinite(minSeq)) {
+          entry.seqs.delete(minSeq);
+          if (minSeq > entry.watermark) entry.watermark = minSeq;
+        }
+      }
+    }
+  }
+
+  private _isQueryAckedForSource(sourceKey: string, seq: number): boolean {
+    const entry = this.ackedQueryWatermarkBySource.get(sourceKey);
+    if (!entry) return false;
+    return seq <= entry.watermark || entry.seqs.has(seq);
   }
 
   advanceProcessedAfter(client: string, seq: number): void {
@@ -2036,20 +2134,23 @@ export class DaemonCore {
     }
   }
 
-  recordSyncReceipt(client: string, receipt: ActionReceipt | null | undefined): void {
+  recordSyncReceipt(sourceKey: string, receipt: ActionReceipt | null | undefined): void {
     const finalEventSeq = asNumber(receipt?.final_event_seq);
     const jobId = asString(receipt?.job_id);
-    if (!client || !finalEventSeq || !jobId) return;
-    let map = this.issuedSyncReceipts.get(client);
+    if (!sourceKey || !finalEventSeq || !jobId) return;
+    let map = this.issuedSyncReceipts.get(sourceKey);
     if (!map) {
       map = new Map();
-      this.issuedSyncReceipts.set(client, map);
+      if (this.issuedSyncReceipts.size >= MAX_RECEIPT_SOURCES) {
+        this.issuedSyncReceipts.delete(this.issuedSyncReceipts.keys().next().value!);
+      }
+      this.issuedSyncReceipts.set(sourceKey, map);
     }
     map.set(jobId, {
       instanceId: asString(receipt?.daemon_instance_id) ?? this.instanceId,
       finalEventSeq,
     });
-    if (map.size > 64) map.delete(map.keys().next().value!);
+    if (map.size > MAX_ACKED_RECEIPTS_PER_SOURCE) map.delete(map.keys().next().value!);
   }
 
   recordDelivery(receipt: ActionReceipt, { autoAcked = false, savedChars = 0 }: { autoAcked?: boolean; savedChars?: number } = {}): void {
@@ -2159,45 +2260,37 @@ export class DaemonCore {
   private async _dispatchGetEvents(
     client: string,
     args: UnknownRecord,
-    { signal, delivered, deliveredQuerySeqs, isCompact }: { signal?: AbortSignal; delivered?: unknown[]; deliveredQuerySeqs?: number[]; isCompact: boolean },
+    { signal, delivered, deliveredQuerySeqs, receiptSource, isCompact }: { signal?: AbortSignal; delivered?: unknown[]; deliveredQuerySeqs?: number[]; receiptSource?: string; isCompact: boolean },
     renderRuntime: (opts?: { gap?: boolean; keepalive?: boolean }) => UnknownRecord,
   ): Promise<UnknownRecord> {
     checkProjectWait(this._memoryCtx);
     const attention = args.wait_mode === 'attention';
     const after = asNumber(args.after) ?? 0;
     this.advanceProcessedAfter(client, after);
-    const issuedForClient = this.issuedSyncReceipts.get(client);
-    const deliveredList = Array.isArray(delivered) ? delivered.map(asRecord).filter((d): d is UnknownRecord => d !== null) : null;
-    const deliveredQuerySet = Array.isArray(deliveredQuerySeqs) && deliveredQuerySeqs.length ? new Set(deliveredQuerySeqs) : null;
+    const receiptKey = receiptSource ?? client;
+    this._recordAckedReceipts(receiptKey, delivered);
+    this._recordAckedQueries(receiptKey, deliveredQuerySeqs);
     const isJobFinishedAcked = (event: DaemonEventRecord) => {
       if (event?.type !== 'job_finished') return false;
       if (event.acked === true) return true;
       if (event.daemon_instance_id !== this.instanceId) return false;
       const jobId = asString(event.job_id);
+      if (!jobId) return false;
       if (args.ack_job_id === jobId && args.ack_final_seq === event.final_event_seq) return true;
-      const issued = jobId ? issuedForClient?.get(jobId) : undefined;
-      return Boolean(
-        issued?.instanceId === this.instanceId &&
-          issued?.finalEventSeq === event.final_event_seq &&
-          deliveredList?.some(
-            (d) =>
-              d.daemon_instance_id === this.instanceId &&
-              d.job_id === jobId &&
-              d.final_event_seq === event.final_event_seq,
-          ),
-      );
+      const finalSeq = asNumber(event.final_event_seq);
+      return finalSeq !== undefined && this._isReceiptAckedForSource(receiptKey, jobId, finalSeq);
     };
     const wakeFilter = (event: DaemonEventRecord) => {
       if (!event || typeof event !== 'object') return false;
       const now = this.events.clock();
       if (event.type === 'query') {
-        return (!attention || isAttentionEvent(event, now)) && !this._repliedQuerySeqs.has(event.seq) && !deliveredQuerySet?.has(event.seq);
+        return (!attention || isAttentionEvent(event, now)) && !this._repliedQuerySeqs.has(event.seq) && !this._isQueryAckedForSource(receiptKey, event.seq);
       }
       if (event.type === 'chat' && event.attention === true) {
-        return !this._repliedQuerySeqs.has(event.seq) && !deliveredQuerySet?.has(event.seq);
+        return !this._repliedQuerySeqs.has(event.seq) && !this._isQueryAckedForSource(receiptKey, event.seq);
       }
       if (event.type === 'world_moment') {
-        return isAttentionEvent(event, now);
+        return isAttentionEvent(event, now) && isUrgentWorldMoment(event);
       }
       if (event.type === 'queue_low_water') {
         if (!this.execState.active || this.execState.jobQueue.length > 0 || this.execState.queuePaused) return false;
@@ -2234,7 +2327,9 @@ export class DaemonCore {
     };
     const includeFilter = attention
       ? (event: DaemonEventRecord) => {
+          const now = this.events.clock();
           if (event.type === 'job_finished') return !event.plan_id && !isJobFinishedAcked(event);
+          if (event.type === 'world_moment') return isAttentionEvent(event, now);
           return wakeFilter(event);
         }
       : undefined;
@@ -2253,14 +2348,10 @@ export class DaemonCore {
       const jobIdStr = asString(job_id) ?? '';
       const sameInstance = daemon_instance_id === this.instanceId;
       const explicitAck = sameInstance && args.ack_job_id === jobIdStr && args.ack_final_seq === final_event_seq;
-      const issued = jobIdStr ? issuedForClient?.get(jobIdStr) : undefined;
       const autoAck =
         sameInstance &&
-        issued?.instanceId === this.instanceId &&
-        issued?.finalEventSeq === final_event_seq &&
-        !!deliveredList?.some(
-          (d) => d.daemon_instance_id === this.instanceId && d.job_id === jobIdStr && d.final_event_seq === final_event_seq,
-        );
+        typeof final_event_seq === 'number' &&
+        this._isReceiptAckedForSource(receiptKey, jobIdStr, final_event_seq);
       if (explicitAck || autoAck) {
         const errObj = asRecord(event.error);
         const compacted: ActionReceipt = {
@@ -2288,10 +2379,20 @@ export class DaemonCore {
           : projectCompactReceipt(event)
         : event;
       this.recordDelivery(outEvent);
-      if (sameInstance) this.recordSyncReceipt(client, event);
+      if (sameInstance) this.recordSyncReceipt(receiptKey, event);
       return outEvent;
     });
-    const slimKeepalive = Boolean(isCompact && !page.gap && args.full_state !== true && this.execState.active && events.length === 0);
+    const hasWakeworthyEvent = events.some((ev) => {
+      if (ev.type === 'plan_progress' || ev.type === 'readiness' || ev.type === 'environment' || ev.type === 'notice') return false;
+      if (ev.type === 'world_moment') return isUrgentWorldMoment(ev);
+      if (ev.type === 'job_finished' && ev.acked === true) return false;
+      if (ev.type === 'reflex') {
+        const tier = asNumber(ev.tier);
+        return tier !== undefined && tier <= AUTONOMY_TIERS.COMBAT_DEFENSE;
+      }
+      return true;
+    });
+    const slimKeepalive = Boolean(isCompact && !page.gap && args.full_state !== true && this.execState.active && !hasWakeworthyEvent);
     return { ...page, events, ...renderRuntime({ gap: page.gap, keepalive: slimKeepalive }) };
   }
 
@@ -2417,6 +2518,14 @@ export class DaemonCore {
           }
           this._rememberRepliedQuery(replyTo);
           this.ownerChat.triggerMicroExpression('nod');
+        } else {
+          for (let i = this.events.rows.length - 1; i >= 0; i--) {
+            const ev = this.events.rows[i].event;
+            if (ev.type === 'query') {
+              if (ev.seq > this._lastPlainSayQuerySeq) this._lastPlainSayQuerySeq = ev.seq;
+              break;
+            }
+          }
         }
         return { sent: true };
       });
@@ -2428,13 +2537,14 @@ export class DaemonCore {
     name: string,
     args: UnknownRecord,
     parsedInvocation: UnknownRecord | null,
-    { signal, deliveredQuerySeqs, isCompact, _callMeta }: { signal?: AbortSignal; deliveredQuerySeqs?: number[]; isCompact: boolean; _callMeta?: { countScriptError: boolean } },
+    { signal, deliveredQuerySeqs, receiptSource, isCompact, _callMeta }: { signal?: AbortSignal; deliveredQuerySeqs?: number[]; receiptSource?: string; isCompact: boolean; _callMeta?: { countScriptError: boolean } },
     renderRuntime: (opts?: { gap?: boolean; keepalive?: boolean }) => UnknownRecord,
   ): Promise<UnknownRecord> {
     const processedAfter = asNumber(args.processed_after);
     if (processedAfter !== undefined) this.advanceProcessedAfter(client, processedAfter);
+    const receiptKey = receiptSource ?? client;
     // Delivery proof from this attachment cannot cover a future arrival.
-    const deliveredQueries = deliveredQuerySeqs && new Set([...deliveredQuerySeqs].filter((seq) => seq <= this.events.seq));
+    this._recordAckedQueries(receiptKey, deliveredQuerySeqs);
     const callStartSeq = this.events.seq;
     const effectiveAckSeq = this.processedAfter.get(client) ?? 0;
     const pendingOrder = (event: DaemonEventRecord, forAdmission = false): 'stop' | 'directive' | null => {
@@ -2442,7 +2552,7 @@ export class DaemonCore {
         event.type !== 'query' ||
         event.seq <= (this.processedAfter.get(client) ?? 0) ||
         this._repliedQuerySeqs.has(event.seq) ||
-        (!forAdmission && deliveredQueries?.has(event.seq))
+        (!forAdmission && this._isQueryAckedForSource(receiptKey, event.seq))
       ) {
         return null;
       }
@@ -2453,7 +2563,7 @@ export class DaemonCore {
       if (
         event.seq <= (this.processedAfter.get(client) ?? 0) ||
         this._repliedQuerySeqs.has(event.seq) ||
-        deliveredQueries?.has(event.seq)
+        this._isQueryAckedForSource(receiptKey, event.seq)
       ) {
         return null;
       }
@@ -2620,8 +2730,11 @@ export class DaemonCore {
             queueMode,
           });
         }
+        const clearStalePausedQueue =
+          (queueMode === 'replace' && this.execState.jobQueue.length > 0) ||
+          this.execState.queuePaused;
         const reclaimablePlanIds =
-          queueMode === 'replace' && this.execState.jobQueue.length > 0
+          clearStalePausedQueue && this.execState.jobQueue.length > 0
             ? new Set(this.execState.jobQueue.map((e) => e.job.plan?.id).filter((id): id is string => Boolean(id)))
             : undefined;
         const admission: UnknownRecord = {
@@ -2639,9 +2752,23 @@ export class DaemonCore {
           const started = pipeline
             ? this.planRunner.startPlan(invocation as PlanInvocation, admission, { reclaimablePlanIds })
             : this.jobQueueManager.startJob(invocation, admission);
-          if (queueMode === 'replace' && this.execState.jobQueue.length > 0) {
-            const cleared = this.jobQueueManager.clearJobQueue('queue_replaced');
-            if (cleared > 0) this.metrics.recordQueueEvent('replace', { depth: 0 });
+          if (clearStalePausedQueue) {
+            if (this.execState.jobQueue.length > 0) {
+              const cleared = this.jobQueueManager.clearJobQueue(
+                queueMode === 'replace' ? 'queue_replaced' : 'superseded_by_new_script',
+              );
+              if (cleared > 0 && queueMode === 'replace') this.metrics.recordQueueEvent('replace', { depth: 0 });
+            } else {
+              this.execState.queuePaused = false;
+              this.execState.queuePauseReason = null;
+            }
+            this.projectManager?.updateTurnState?.({
+              worldKey: this._activeWorldKey(),
+              phase: 'acting',
+              queueLen: this.execState.jobQueue.length,
+              queuePaused: false,
+              activeJobId: started.id,
+            });
           }
           return started;
         } finally {
@@ -2716,7 +2843,7 @@ export class DaemonCore {
       if (result.final_event_seq) {
         outResult = (isCompact ? job.compactReceipt : result) ?? result;
         this.recordDelivery(outResult);
-        this.recordSyncReceipt(client, result);
+        this.recordSyncReceipt(receiptKey, result);
       }
       const pendingQueries = listPendingQueries();
       const blockingOrder =
@@ -2751,6 +2878,7 @@ export class DaemonCore {
       signal,
       delivered,
       deliveredQuerySeqs,
+      receiptSource,
       desktopCompact,
       stateAck,
       onEnvelope,
@@ -2781,7 +2909,7 @@ export class DaemonCore {
       return handleMemoryCall(this._memoryCtx, args);
     }
     if (name === 'get_events') {
-      return this._dispatchGetEvents(client, args, { signal, delivered, deliveredQuerySeqs, isCompact }, renderRuntime);
+      return this._dispatchGetEvents(client, args, { signal, delivered, deliveredQuerySeqs, receiptSource, isCompact }, renderRuntime);
     }
     if (this.controller && this.controller !== client && name !== 'stop') {
       throw new ContractError(E.BODY_BUSY, 'Another attached driver holds control.');
@@ -2800,7 +2928,7 @@ export class DaemonCore {
     if (name === 'disconnect') return this.disconnect({ requestId });
     if (name === 'stop') return this._dispatchStop(args, requestId);
     if (name === 'say') return this._dispatchSay(client, args);
-    return this._dispatchRunScript(client, name, args, parsedInvocation, { signal, deliveredQuerySeqs, isCompact, _callMeta }, renderRuntime);
+    return this._dispatchRunScript(client, name, args, parsedInvocation, { signal, deliveredQuerySeqs, receiptSource, isCompact, _callMeta }, renderRuntime);
   }
 
   async close(): Promise<void> {

@@ -37,9 +37,9 @@ import {
 export { classifyOwnerOrder, isOwnerDirectiveOrCorrection };
 
 export const DEFAULT_OWNER_ACK_COOLDOWN_MS = LIMITS.SAY_MIN_INTERVAL_MS;
-export const DEFAULT_MOMENT_COOLDOWN_MS = 18_000;
+export const DEFAULT_MOMENT_COOLDOWN_MS = 60_000;
 export const DEFAULT_AMBIENT_COOLDOWN_MS = DEFAULT_MOMENT_COOLDOWN_MS;
-export const URGENT_MOMENT_COOLDOWN_MS = 8_000;
+export const URGENT_MOMENT_COOLDOWN_MS = 20_000;
 export const WORLD_MOMENT_TTL_MS = 90_000;
 export const DEFAULT_OWNER_AWAY_THRESHOLD_MS = 25_000;
 
@@ -595,7 +595,7 @@ export class OwnerChatController {
     }
     if (lane === 'owner') return now - this._lastOwnerAckAt >= this.ownerAckCooldownMs;
     if (this._silent()) return false;
-    return lane === 'playbook' || (lane === 'ambient' && this._isAmbientEnabled() && now - this._lastAmbientAt >= this.ambientCooldownMs);
+    return lane === 'ambient' && this._isAmbientEnabled() && now - this._lastAmbientAt >= this.ambientCooldownMs;
   }
 
   canNarrate(now = this.clock()): boolean {
@@ -632,10 +632,11 @@ export class OwnerChatController {
     this._lastWireChatAt = now;
     if (lane === 'ambient') {
       this._lastAmbientAt = now;
-    } else if (lane === 'owner' || lane === 'playbook') {
+      this._candidate = null;
+    } else if (lane === 'owner') {
       this._lastOwnerSpeechAt = now;
+      this._candidate = null;
     }
-    this._candidate = null;
   }
 
   _offerFact(kind: WorldMomentKind, subject: string, evidence: FactEvidence, significance: number, episode: unknown): void {

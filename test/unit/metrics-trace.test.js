@@ -849,3 +849,48 @@ test('request_id correlation across HTTP/Arbiter/Body/Runner, single-pass HTTP m
   assert.match(planCli.stdout, /plan=plan-alpha/);
   assert.doesNotMatch(planCli.stdout, /plan-beta/);
 });
+
+test('Wave 1C: computeDiagnosis triggers token_bloat, reflex_storm, queue_pause_rate, and reach_thrash alerts', () => {
+  const bloated = {
+    uptime_ms: 60_000,
+    tokens_and_payload: {
+      mcp_calls_total: 20,
+      est_request_tokens: 15_000,
+      est_response_tokens: 20_000,
+      est_total_tokens: 35_000,
+      runtime_state: { renders: 5, saved_pct: 70 },
+    },
+    smoothness: {
+      scripts: { jobs_total: 6 },
+      reflex: { total: 24, succeeded: 20, failed: 4 },
+      queue: { enqueued: 10, drained: 3, paused: 7 },
+      capabilities: { 'mc.dig': { calls: 12, errors: 0 } },
+    },
+    v5_breakdown: {
+      block_reasons: { out_of_reach: 9 },
+    },
+    error_codes: { OUT_OF_REACH: 9 },
+  };
+  const diag = computeDiagnosis(bloated);
+  const codes = new Set(diag.alerts.map((a) => a.code));
+  assert.equal(diag.health, 'warn');
+  for (const expected of ['token_bloat', 'reflex_storm', 'queue_pause_rate', 'reach_thrash']) {
+    assert.ok(codes.has(expected), `expected alert ${expected} in ${[...codes].join(',')}`);
+  }
+
+  const healthy = {
+    uptime_ms: 300_000,
+    tokens_and_payload: { mcp_calls_total: 20, est_total_tokens: 4000, runtime_state: { renders: 5, saved_pct: 80 } },
+    smoothness: {
+      scripts: { jobs_total: 10 },
+      reflex: { total: 5, succeeded: 5, failed: 0 },
+      queue: { enqueued: 10, drained: 9, paused: 1 },
+      capabilities: { 'mc.dig': { calls: 20, errors: 0 } },
+    },
+    v5_breakdown: { block_reasons: { out_of_reach: 1 } },
+    error_codes: {},
+  };
+  const okDiag = computeDiagnosis(healthy);
+  assert.equal(okDiag.health, 'ok');
+  assert.deepEqual(okDiag.alerts, []);
+});
