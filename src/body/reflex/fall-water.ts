@@ -49,6 +49,26 @@ const props = (b: FallWaterBlock | null | undefined): UnknownRecord | undefined 
 const water = (b: { name?: string } | null | undefined): boolean => b?.name === 'water';
 const levelZero = (level: unknown): boolean => level === 0 || level === '0';
 const source = (b: FallWaterBlock | null | undefined): boolean => water(b) && levelZero(props(b)?.level);
+const NON_PASSTHROUGH_HAZARD_RE = /lava|fire|cobweb|powder_snow|sweet_berry_bush|bubble_column|flowing_water/;
+const WATER_REPLACEABLE_RE = /^(?:short_grass|grass|tall_grass|fern|large_fern|dead_bush|crimson_roots|warped_roots|nether_sprouts)$/;
+const passThrough = (b: FallWaterBlock | null | undefined): boolean => {
+  if (air(b)) return true;
+  if (!b || water(b) || props(b)?.waterlogged || NON_PASSTHROUGH_HAZARD_RE.test(b.name ?? '')) return false;
+  if (!Array.isArray(b.shapes) || b.shapes.length !== 0) return false;
+  const name = b.name ?? '';
+  if (WATER_REPLACEABLE_RE.test(name)) return true;
+  if (name === 'snow') {
+    const layers = Number(props(b)?.layers ?? 1);
+    return Number.isFinite(layers) && layers <= 1;
+  }
+  return false;
+};
+const hasCollisionShape = (b: FallWaterBlock | null | undefined): boolean =>
+  Boolean(b) &&
+  !air(b) &&
+  !water(b) &&
+  !NON_PASSTHROUGH_HAZARD_RE.test(b!.name ?? '') &&
+  (!Array.isArray(b!.shapes) || b!.shapes.length > 0);
 
 const UNSAFE_SURFACE_RE = /^(?:air|cave_air|void_air|flowing_water|flowing_lava|fire|soul_fire|cobweb|powder_snow|pointed_dripstone|barrier|structure_void)$|(?:leaves|slab|stairs|kelp|lava|water|ice|sand|gravel|powder|anvil|coral|scaffolding|magma(?:_block)?|cactus|sponge|piston|slime(?:_block)?|honey_block|dripleaf|farmland|dirt_path|campfire|tnt|dragon_egg|carpet|snow)$/;
 function solid(b: FallWaterBlock | null | undefined): boolean {
@@ -69,8 +89,8 @@ function supportAt(p: Vec3Like, io: FallWaterIo): boolean {
   return false;
 }
 
-// Conservative swept box (includes the width of the body). Reject a side
-// collision, a straddled lip or unknown chunk instead of forecasting through it.
+// Swept airborne trajectory (includes horizontal drift, side-wall clamping,
+// +-0.3 block-edge straddling, and pass-through non-hazard blocks).
 function forecast(
   f: FallWaterFrame & { position: Vec3Like; velocity: Vec3Like; dimension: string },
   io: FallWaterIo,
@@ -81,23 +101,152 @@ function forecast(
     const p = poses[n - 1];
     const trim = (v: number): number => (Math.abs(v) < 0.003 ? 0 : v);
     vx = trim(vx); vy = trim(vy); vz = trim(vz);
-    const q: Vec3Like = { x: p.x + vx, y: p.y + vy, z: p.z + vz };
     if (!(vy < 0)) return { reason: 'not_free_fall' };
-    const xmin = Math.floor(Math.min(p.x, q.x) - .3 + EPS), xmax = Math.floor(Math.max(p.x, q.x) + .3 - EPS);
-    const zmin = Math.floor(Math.min(p.z, q.z) - .3 + EPS), zmax = Math.floor(Math.max(p.z, q.z) + .3 - EPS);
-    if (xmax - xmin > 3 || zmax - zmin > 3 || vy < -5) return { reason: 'unsupported_motion' };
-    for (let y = Math.floor(p.y + 1.8 - EPS); y >= Math.floor(q.y - EPS); y--) {
-      for (let x = xmin; x <= xmax; x++) for (let z = zmin; z <= zmax; z++) {
-        const base: Vec3Like = { x, y, z }, b = io.blockAt(base);
-        if (air(b)) continue;
-        if (!b) return { reason: 'unloaded' };
-        if (x !== xmin || x !== xmax || z !== zmin || z !== zmax || y + 1 > p.y + EPS)
-          return { reason: 'obstructed_drift' };
-        if (water(b) && source(b) && source(io.blockAt({ x, y: y - 1, z })))
-          return { reason: 'existing_deep_water' };
-        if (!solid(b)) return { reason: 'unsafe_surface' };
-        return { poses, ticks: n, support: base, cell: { x, y: y + 1, z, epoch: f.epoch, dimension: f.dimension } };
+    if (Math.abs(vx) > 3 || Math.abs(vz) > 3 || vy < -5) return { reason: 'unsupported_motion' };
+
+    const yWallMin = Math.floor(p.y + EPS);
+    const yWallMax = Math.floor(p.y + 1.8 - EPS);
+
+    let nx = p.x + vx;
+    const zCurMin = Math.floor(p.z - 0.3 + EPS);
+    const zCurMax = Math.floor(p.z + 0.3 - EPS);
+    const xSweepMin = Math.floor(Math.min(p.x, nx) - 0.3 + EPS);
+    const xSweepMax = Math.floor(Math.max(p.x, nx) + 0.3 - EPS);
+    if (xSweepMax - xSweepMin > 4) return { reason: 'unsupported_motion' };
+    for (let y = yWallMin; y <= yWallMax; y++) {
+      for (let x = xSweepMin; x <= xSweepMax; x++) {
+        for (let z = zCurMin; z <= zCurMax; z++) {
+          const b = io.blockAt({ x, y, z });
+          if (!b) return { reason: 'unloaded' };
+          if (!hasCollisionShape(b)) continue;
+          if (vx > 0 && x >= p.x + 0.3 - 1e-5 && nx + 0.3 - EPS > x) {
+            nx = Math.max(p.x, x - 0.3 - EPS);
+            vx = 0;
+          } else if (vx < 0 && x + 1 <= p.x - 0.3 + 1e-5 && nx - 0.3 + EPS < x + 1) {
+            nx = Math.min(p.x, x + 1 + 0.3 + EPS);
+            vx = 0;
+          }
+        }
       }
+    }
+
+    let nz = p.z + vz;
+    const xAfterMin = Math.floor(nx - 0.3 + EPS);
+    const xAfterMax = Math.floor(nx + 0.3 - EPS);
+    const zSweepMin = Math.floor(Math.min(p.z, nz) - 0.3 + EPS);
+    const zSweepMax = Math.floor(Math.max(p.z, nz) + 0.3 - EPS);
+    if (zSweepMax - zSweepMin > 4) return { reason: 'unsupported_motion' };
+    for (let y = yWallMin; y <= yWallMax; y++) {
+      for (let x = xAfterMin; x <= xAfterMax; x++) {
+        for (let z = zSweepMin; z <= zSweepMax; z++) {
+          const b = io.blockAt({ x, y, z });
+          if (!b) return { reason: 'unloaded' };
+          if (!hasCollisionShape(b)) continue;
+          if (vz > 0 && z >= p.z + 0.3 - 1e-5 && nz + 0.3 - EPS > z) {
+            nz = Math.max(p.z, z - 0.3 - EPS);
+            vz = 0;
+          } else if (vz < 0 && z + 1 <= p.z - 0.3 + 1e-5 && nz - 0.3 + EPS < z + 1) {
+            nz = Math.min(p.z, z + 1 + 0.3 + EPS);
+            vz = 0;
+          }
+        }
+      }
+    }
+
+    const q: Vec3Like = { x: nx, y: p.y + vy, z: nz };
+
+    for (let y = Math.floor(p.y - EPS); y >= Math.floor(q.y - EPS); y--) {
+      if (p.y >= y + 1 - EPS && q.y < y + 1) {
+        const tCross = (p.y - q.y) > EPS ? Math.max(0, Math.min(1, (p.y - (y + 1)) / (p.y - q.y))) : 0;
+        const xCross = p.x + tCross * (q.x - p.x);
+        const zCross = p.z + tCross * (q.z - p.z);
+        const scanXMin = Math.floor(q.x - 0.3 + EPS);
+        const scanXMax = Math.floor(q.x + 0.3 - EPS);
+        const scanZMin = Math.floor(q.z - 0.3 + EPS);
+        const scanZMax = Math.floor(q.z + 0.3 - EPS);
+        for (let x = scanXMin; x <= scanXMax; x++) {
+          for (let z = scanZMin; z <= scanZMax; z++) {
+            const b = io.blockAt({ x, y, z });
+            if (!b) return { reason: 'unloaded' };
+            if (!hasCollisionShape(b)) continue;
+            const xOverCross = xCross + 0.3 - EPS > x && xCross - 0.3 + EPS < x + 1;
+            const zOverCross = zCross + 0.3 - EPS > z && zCross - 0.3 + EPS < z + 1;
+            if (xOverCross && zOverCross) continue;
+            if (!xOverCross) {
+              if (q.x > p.x && x >= xCross + 0.3 - 1e-5) {
+                q.x = Math.min(q.x, Math.max(p.x, x - 0.3 - EPS));
+                vx = 0;
+              } else if (q.x < p.x && x + 1 <= xCross - 0.3 + 1e-5) {
+                q.x = Math.max(q.x, Math.min(p.x, x + 1 + 0.3 + EPS));
+                vx = 0;
+              }
+            }
+            if (!zOverCross) {
+              if (q.z > p.z && z >= zCross + 0.3 - 1e-5) {
+                q.z = Math.min(q.z, Math.max(p.z, z - 0.3 - EPS));
+                vz = 0;
+              } else if (q.z < p.z && z + 1 <= zCross - 0.3 + 1e-5) {
+                q.z = Math.max(q.z, Math.min(p.z, z + 1 + 0.3 + EPS));
+                vz = 0;
+              }
+            }
+          }
+        }
+      }
+
+      const qxmin = Math.floor(q.x - 0.3 + EPS);
+      const qxmax = Math.floor(q.x + 0.3 - EPS);
+      const qzmin = Math.floor(q.z - 0.3 + EPS);
+      const qzmax = Math.floor(q.z + 0.3 - EPS);
+      const cx = Math.floor(q.x);
+      const cz = Math.floor(q.z);
+      const cols: Array<{ x: number; z: number; b: FallWaterBlock; isCenter: boolean }> = [];
+      let allPassThrough = true;
+      for (let x = qxmin; x <= qxmax; x++) {
+        for (let z = qzmin; z <= qzmax; z++) {
+          const b = io.blockAt({ x, y, z });
+          if (!b) return { reason: 'unloaded' };
+          const isCenter = x === cx && z === cz;
+          cols.push({ x, z, b, isCenter });
+          if (!passThrough(b)) allPassThrough = false;
+        }
+      }
+      if (allPassThrough) continue;
+
+      const center = cols.find(c => c.isCenter);
+      if (center && solid(center.b) && passThrough(io.blockAt({ x: center.x, y: y + 1, z: center.z }))) {
+        const support: Vec3Like = { x: center.x, y, z: center.z };
+        return { poses, ticks: n, support, cell: { ...support, y: y + 1, epoch: f.epoch, dimension: f.dimension } };
+      }
+
+      let bestCol: { x: number; z: number; dist: number } | null = null;
+      for (const c of cols) {
+        if (!solid(c.b)) continue;
+        if (!passThrough(io.blockAt({ x: c.x, y: y + 1, z: c.z }))) continue;
+        const dist = Math.hypot(c.x + 0.5 - q.x, c.z + 0.5 - q.z);
+        if (!bestCol || dist < bestCol.dist) bestCol = { x: c.x, z: c.z, dist };
+      }
+      if (bestCol) {
+        const support: Vec3Like = { x: bestCol.x, y, z: bestCol.z };
+        return { poses, ticks: n, support, cell: { ...support, y: y + 1, epoch: f.epoch, dimension: f.dimension } };
+      }
+
+      if (center && water(center.b)) {
+        if (source(center.b) && source(io.blockAt({ x: center.x, y: y - 1, z: center.z }))) {
+          return { reason: 'existing_deep_water' };
+        }
+        return { reason: 'existing_water' };
+      }
+      let hasWater = false;
+      for (const c of cols) {
+        if (!water(c.b)) continue;
+        hasWater = true;
+        if (source(c.b) && source(io.blockAt({ x: c.x, y: y - 1, z: c.z }))) {
+          return { reason: 'existing_deep_water' };
+        }
+      }
+      if (hasWater) return { reason: 'existing_water' };
+      return { reason: 'unsafe_surface' };
     }
     poses.push(q);
     vx *= .91; vz *= .91; vy = (vy - .08) * DRAG;
@@ -137,10 +286,10 @@ function basin(cell: ScopedCell, io: FallWaterIo, known?: Map<string, ScopedCell
 // *recorded source*; flowing water is never a valid substitute.
 function ray(p: Vec3Like, eyeHeight: number, cell: Vec3Like, io: FallWaterIo, scoop = false): Vec3Like | null {
   const eye: Vec3Like = { x: p.x, y: p.y + eyeHeight, z: p.z };
-  const inside = (v: number, i: number): number => Math.max(i + .01, Math.min(i + .99, v));
+  const inside = (v: number, i: number): number => Math.max(i + .15, Math.min(i + .85, v));
   const aim: Vec3Like = { x: inside(p.x, cell.x), y: cell.y + (scoop ? 8 / 9 : 0), z: inside(p.z, cell.z) };
   const d: Vec3Like = { x: aim.x - eye.x, y: aim.y - eye.y, z: aim.z - eye.z };
-  if (!(d.y < 0) || Math.hypot(d.x, d.y, d.z) > 4) return null;
+  if (!(d.y < 0) || Math.hypot(d.x, d.y, d.z) > 4.85) return null;
   const v: Vec3Like = { x: Math.floor(eye.x), y: Math.floor(eye.y), z: Math.floor(eye.z) };
   const axes = ['x', 'y', 'z'] as const;
   const step: Record<'x' | 'y' | 'z', number> = { x: 0, y: 0, z: 0 };
@@ -151,9 +300,9 @@ function ray(p: Vec3Like, eyeHeight: number, cell: Vec3Like, io: FallWaterIo, sc
     dt[a] = step[a] === 0 ? Infinity : 1 / Math.abs(d[a]);
     t[a] = step[a] === 0 ? Infinity : ((step[a] > 0 ? v[a] + 1 : v[a]) - eye[a]) / d[a];
   }
-  for (let i = 0; i < 16; i++) {
+  for (let i = 0; i < 20; i++) {
     const b = io.blockAt(v);
-    if (!air(b) && !(scoop && same(v, cell) && source(b))) return null;
+    if (!passThrough(b) && !(scoop && same(v, cell) && source(b))) return null;
     const next = Math.min(t.x, t.y, t.z);
     if (next >= 1 - EPS) return aim;
     for (const a of axes) if (t[a] === next) { v[a] += step[a]; t[a] += dt[a]; }
@@ -222,6 +371,7 @@ export class FallWaterReflex {
   spreadPossible: boolean;
   drainAfter: number;
   drainDeadline: number;
+  openSpill: boolean;
 
   constructor() {
     this.out = initial();
@@ -251,6 +401,13 @@ export class FallWaterReflex {
     this.spreadPossible = false;
     this.drainAfter = 0;
     this.drainDeadline = 0;
+    this.openSpill = false;
+  }
+
+  private transientVeto(reason: string): FallWaterReport {
+    this.out.action = 'observe';
+    this.out.reason = reason;
+    return this.report();
   }
 
   report(): FallWaterReport {
@@ -274,6 +431,17 @@ export class FallWaterReflex {
     this.peak = null;
     this.supportY = null;
     this.lastY = null;
+    if (!this.out.leftoverCell && (this.phase === 'prepared' || this.phase === 'idle') &&
+        reason !== 'death' && reason !== 'policy_disabled') {
+      this.phase = 'idle';
+      this.preparingSlot = null;
+      this.slot = null;
+      this.cell = null;
+      this.openSpill = false;
+      this.deadline = 0;
+      Object.assign(this.out, { action: 'observe', reason, pending: false });
+      return this.report();
+    }
     if (this.out.pending || this.phase === 'idle') return this.finish(reason, Boolean(this.out.leftoverCell));
     return this.report();
   }
@@ -345,11 +513,24 @@ export class FallWaterReflex {
     const eye = f.eyeHeight ?? 1.62;
     let dispatchAt = f.now;
     const recheck = (clock: number | (() => number) = f.now): boolean => {
-      if (this.phase !== kind + '_ack' || !same(origin, f.position) ||
-          !(scoop ? source : air)(io.blockAt(activeCell))) return false;
-      const area = basin(activeCell, io, scoop ? this.footprint : null);
-      if (!area || area.size !== this.footprint.size || [...area.keys()].some(k => !this.footprint.has(k)) ||
-          !same(aim, ray(f.position, eye, activeCell, io, scoop))) return false;
+      if (this.phase !== kind + '_ack' || !same(origin, f.position)) return false;
+      const cellBlock = io.blockAt(activeCell);
+      if (scoop ? !source(cellBlock) : !passThrough(cellBlock)) return false;
+      if (this.openSpill) {
+        if (scoop) {
+          if (io.canWrite?.(activeCell, 'scoop') !== true) return false;
+        } else {
+          if (!solid(io.blockAt({ ...activeCell, y: activeCell.y - 1 })) || io.canWrite?.(activeCell, 'pour') !== true) {
+            return false;
+          }
+        }
+      } else {
+        const area = basin(activeCell, io, scoop ? this.footprint : null);
+        if (!area || area.size !== this.footprint.size || [...area.keys()].some(k => !this.footprint.has(k))) {
+          return false;
+        }
+      }
+      if (!same(aim, ray(f.position, eye, activeCell, io, scoop))) return false;
       const now = typeof clock === 'function' ? clock() : clock;
       if (!Number.isFinite(now) || now < f.now || now > latest + EPS) return false;
       dispatchAt = now;
@@ -375,8 +556,15 @@ export class FallWaterReflex {
         : 'unknown';
     } catch { sent = 'unknown'; }
     if (sent === 'notSent' && kind === 'pour') {
-      this.out.effects = 'confirmed'; this.out.leftoverCell = null;
-      return this.finish('pour_not_sent');
+      // Reset to idle (not done) so subsequent mid-air ticks can re-arm and pour before landing.
+      this.phase = 'idle';
+      this.cell = null;
+      this.openSpill = false;
+      this.preparingSlot = null;
+      this.slot = null;
+      this.deadline = 0;
+      Object.assign(this.out, { action: 'abstain', reason: 'pour_not_sent', pending: false, effects: 'confirmed', leftoverCell: null });
+      return this.report();
     }
     if (sent !== 'sent') return this.finish(kind + '_unconfirmed', true);
     if (scoop) {
@@ -411,7 +599,14 @@ export class FallWaterReflex {
       this.interrupt('scope_changed');
       this.epoch = f.epoch; this.dimension = dim;
       this.stable = 0; this.grounded = false;
-      if (this.phase !== 'uncertain') { this.phase = 'idle'; this.out = initial(); this.cell = null; }
+      if (this.phase !== 'uncertain') {
+        this.phase = 'idle';
+        this.out = initial();
+        this.cell = null;
+        this.openSpill = false;
+        this.preparingSlot = null;
+        this.slot = null;
+      }
     }
     const alive = typeof f.health === 'number' && f.health > 0;
     const ground = f.onGround === true && supportAt(p, io);
@@ -442,6 +637,10 @@ export class FallWaterReflex {
         return this.report();
       }
       if (this.phase === 'scoop_ack') {
+        if (this.openSpill) {
+          this.out.cleanupConfirmed = true; this.out.leftoverCell = null; this.out.effects = 'confirmed';
+          return this.finish(null);
+        }
         if (f.now > this.drainDeadline) return this.finish('drainage_unverified', true);
         if (((this.spreadPossible || this.wetCells.size > 1) && f.now < this.drainAfter) ||
             this.drained.size !== this.wetCells.size || !allAir) return this.report();
@@ -456,9 +655,11 @@ export class FallWaterReflex {
       this.out.action = 'observe';
       if (f.now > this.deadline) return this.finish('landing_timeout', true);
       if (this.stable < 2) return this.report();
-      if (!this.cell || !source(io.blockAt(this.cell)) || !basin(this.cell, io, this.footprint) ||
-          f.heldName !== 'bucket' || f.heldSlot !== this.slot) return this.finish('cleanup_veto', true);
-      const aim = ray(p, eye, this.cell, io, true);
+      const canScoop = this.openSpill
+        ? Boolean(this.cell && source(io.blockAt(this.cell)) && io.canWrite?.(this.cell, 'scoop') === true)
+        : Boolean(this.cell && source(io.blockAt(this.cell)) && basin(this.cell, io, this.footprint));
+      if (!canScoop || f.heldName !== 'bucket' || f.heldSlot !== this.slot) return this.finish('cleanup_veto', true);
+      const aim = ray(p, eye, this.cell!, io, true);
       return aim ? this.dispatch('scoop', aim, framePos, io) : this.finish('source_not_visible', true);
     }
     if (ground) {
@@ -466,52 +667,139 @@ export class FallWaterReflex {
       if (this.phase === 'prepared') return this.finish('dry_landing');
       return this.report();
     }
-    if (wasGround && this.phase === 'done') { this.out = initial(); this.phase = 'idle'; this.cell = null; }
-    if (this.phase === 'done') return this.report();
-    if (this.peak !== null || (oldY !== null && p.y > oldY)) this.peak = Math.max(this.peak ?? p.y, p.y);
-    if (this.peak === null || !xyz(f.velocity) || f.velocity.y >= 0 ||
-        this.peak - p.y <= 4 || (this.supportY != null && p.y >= this.supportY - 3) ||
-        (typeof f.plannedMinY === 'number' && Number.isFinite(f.plannedMinY) && p.y >= f.plannedMinY))
+    if (this.phase === 'prepared' && this.deadline > 0 && f.now > this.deadline) {
+      // Reset to idle (not done) so prolonged falls / multi-knockback airtime can still re-arm and pour.
+      this.phase = 'idle';
+      this.preparingSlot = null;
+      this.slot = null;
+      this.cell = null;
+      this.openSpill = false;
+      this.deadline = 0;
+      Object.assign(this.out, { action: 'abstain', reason: 'prepare_timeout', pending: false });
       return this.report();
+    }
+    if (wasGround && (this.phase === 'done' || this.phase === 'idle')) {
+      this.out = initial();
+      this.phase = 'idle';
+      this.cell = null;
+      this.openSpill = false;
+      this.preparingSlot = null;
+      this.slot = null;
+    }
+    if (this.phase === 'done') return this.report();
+    if (!xyz(f.velocity)) {
+      if (this.phase === 'prepared') return this.transientVeto('not_free_fall');
+      return this.report();
+    }
+    if (this.peak !== null || (oldY !== null && p.y > oldY) || f.velocity.y < -0.55) {
+      this.peak = Math.max(this.peak ?? p.y, oldY ?? p.y, p.y);
+    }
+    const fastDrop = f.velocity.y < -0.55;
+    const peakFall = this.peak !== null && this.peak - p.y > 4 && f.velocity.y < 0;
+    if (!fastDrop && !peakFall) {
+      if (this.phase === 'prepared') { this.out.action = 'observe'; }
+      return this.report();
+    }
+    if (!fastDrop && (
+      (this.supportY != null && p.y >= this.supportY - 3) ||
+      (typeof f.plannedMinY === 'number' && Number.isFinite(f.plannedMinY) && p.y >= f.plannedMinY)
+    )) {
+      if (this.phase === 'prepared') { this.out.action = 'observe'; }
+      return this.report();
+    }
     this.out.armed = true;
     if (f.enabled !== true || f.owner == null || f.ultrawarm !== false ||
         !alive || typeof io.canWrite !== 'function' || typeof io.use !== 'function')
       return this.finish('policy_or_dimension');
-    if (f.allowed !== true) return this.report();
-    const time = budget(f);
-    if (!time) return this.finish('stale_or_missing_timing');
-    const path = forecast({ ...framePos, velocity: f.velocity }, io);
-    if ('reason' in path) return this.finish(path.reason);
-    const footprint = basin(path.cell, io);
-    if (!footprint) return this.finish('unsafe_basin');
-    if (this.phase === 'prepared' && !same(path.cell, this.cell)) return this.finish('drift_changed');
+    if (f.allowed !== true) return this.transientVeto('awaiting_authority');
     const held = f.heldName === 'water_bucket' && typeof f.heldSlot === 'number' && Number.isInteger(f.heldSlot) && f.heldSlot >= 36 && f.heldSlot <= 44;
     const slot = held ? f.heldSlot : (this.phase === 'prepared' ? this.preparingSlot : f.bucketSlot);
     if (typeof slot !== 'number' || !Number.isInteger(slot) || slot < 9 || slot > 44) return this.finish('missing_bucket');
-    const setup = held ? 0 : this.phase === 'prepared' ? time.fastTick : (slot >= 36 ? CLIENT_TICK : time.swap);
-    // Find one outbound pose that works for the ENTIRE latency/phase envelope,
-    // not different best-case poses at its two ends. Recompute from the live
-    // eye, support, slot and basin on the actual dispatch tick.
-    let window: { i: number; aim: Vec3Like } | undefined;
-    for (let i = 0; i < path.poses.length; i++) {
-      if (i * time.fastTick < setup || (path.ticks - i) * time.fastTick + EPS < time.install) continue;
-      const aim = ray(path.poses[i], eye, path.cell, io);
-      if (aim) { window = { i, aim }; break; }
+
+    const time = budget(f);
+    const path = time ? forecast({ ...framePos, velocity: f.velocity }, io) : null;
+    let footprint: Map<string, ScopedCell> | null = null;
+    let openSpill = false;
+    if (path && !('reason' in path)) {
+      const enclosed = basin(path.cell, io);
+      if (enclosed) {
+        footprint = enclosed;
+        openSpill = false;
+      } else {
+        const cellBlock = io.blockAt(path.cell);
+        const supportBlock = io.blockAt({ x: path.cell.x, y: path.cell.y - 1, z: path.cell.z });
+        if (passThrough(cellBlock) && solid(supportBlock) &&
+            io.canWrite?.(path.cell, 'pour') === true && io.canWrite?.(path.cell, 'scoop') === true) {
+          footprint = new Map([[key(path.cell), path.cell]]);
+          openSpill = true;
+        }
+      }
+      if (footprint) {
+        this.cell = path.cell;
+        this.footprint = footprint;
+        this.openSpill = openSpill;
+      }
     }
-    if (!window) return this.finish('no_common_dispatch_tick');
-    this.cell = path.cell; this.owner = f.owner; this.footprint = footprint;
-    if (!held && this.phase !== 'prepared') {
+
+    const enterPrepared = (): FallWaterReport => {
       this.phase = 'prepared';
       this.preparingSlot = slot;
-      this.out.pending = true; this.out.action = 'prepare';
+      this.deadline = f.now + 6000;
+      this.owner = f.owner;
+      this.out.pending = true;
+      this.out.action = 'prepare';
+      this.out.reason = null;
       try {
-        if (typeof io.prepare !== 'function' || io.prepare({ slot, cell: { ...this.cell } }) === 'notSent')
-          return this.finish('prepare_not_sent');
-      } catch { return this.finish('prepare_failed'); }
+        if (typeof io.prepare !== 'function' || io.prepare({ slot, cell: this.cell ? { ...this.cell } : null }) === 'notSent') {
+          this.phase = 'idle';
+          this.preparingSlot = null;
+          this.out.pending = false;
+          return this.transientVeto('prepare_not_sent');
+        }
+      } catch {
+        this.phase = 'idle';
+        this.preparingSlot = null;
+        this.out.pending = false;
+        return this.transientVeto('prepare_failed');
+      }
       return this.report();
+    };
+
+    if (!held && this.phase !== 'prepared') {
+      return enterPrepared();
     }
-    if (window.i > 0) { this.out.action = 'observe'; return this.report(); }
+
+    const computeWindow = (): { i: number; aim: Vec3Like; fastFallback: boolean } | undefined => {
+      if (!time || !path || 'reason' in path || !footprint) return undefined;
+      for (let i = 0; i < path.poses.length; i++) {
+        if ((path.ticks - i) * time.fastTick + EPS < time.install) continue;
+        const aim = ray(path.poses[i], eye, path.cell, io);
+        if (aim) return { i, aim, fastFallback: false };
+      }
+      if (path.ticks >= 1) {
+        const immediateAim = ray(path.poses[0], eye, path.cell, io);
+        if (immediateAim) return { i: 0, aim: immediateAim, fastFallback: true };
+      }
+      return undefined;
+    };
+
+    const window = held ? computeWindow() : undefined;
+    if (held && this.phase !== 'prepared' && (!window || window.i > 0) && typeof io.prepare === 'function') {
+      return enterPrepared();
+    }
+
+    if (!time) return this.transientVeto('stale_or_missing_timing');
+    if (!path) return this.transientVeto('no_loaded_landing');
+    if ('reason' in path) return this.transientVeto(path.reason);
+    if (!footprint) return this.transientVeto('unsafe_basin');
+    if (!held) return this.transientVeto('waiting_bucket_equip');
+    if (!window) return this.transientVeto('no_common_dispatch_tick');
+    this.owner = f.owner;
+    if (window.i > 0) { this.out.action = 'observe'; this.out.reason = null; return this.report(); }
     this.pourTiming = time;
-    return this.dispatch('pour', window.aim, framePos, io, f.now + path.ticks * time.fastTick - time.install);
+    const latest = window.fastFallback
+      ? f.now + Math.max(CLIENT_TICK, path.ticks * time.fastTick)
+      : f.now + path.ticks * time.fastTick - time.install;
+    return this.dispatch('pour', window.aim, framePos, io, latest);
   }
 }

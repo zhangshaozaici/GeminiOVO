@@ -91,6 +91,7 @@ export interface PlanRunnerHost extends DaemonRuntimeView {
   recordPhase: (phase: string, ms: unknown) => void;
   startJob: (invocationOrCode: UnknownRecord | string, opts?: UnknownRecord) => JobRecord;
   removeQueuedAt: (idx: number, reason?: string) => unknown;
+  emitQueueLowWater?: (job: JobRecord, extra?: UnknownRecord) => void;
 }
 
 export class PlanRunner {
@@ -124,6 +125,7 @@ export class PlanRunner {
         ]),
       ),
       remaining_tail: plan.steps.slice(plan.next).map(({ refs, mode, checkpoint, ...step }: PlanStepRecord) => step),
+      ...(plan.retry !== null && plan.retry !== undefined ? { retry_step: plan.steps[plan.retry]?.id ?? null } : {}),
       blocker: plan.blocker,
       remaining_budget: {
         wall_ms: plan.deadlineMono == null ? budget.wallMs : Math.max(0, Math.floor(plan.deadlineMono - performance.now())),
@@ -151,16 +153,45 @@ export class PlanRunner {
 
   revisePlan(command: RevisePlanCommand): UnknownRecord {
     const plan = this.planForCommand(command);
-    const cutIndex = plan.activeIndex !== null && plan.activeIndex !== undefined ? plan.activeIndex + 1 : plan.next;
+    if (plan.state === P.QUEUED && !command.tail.length) {
+      bad('Provide at least one step or cancel the queued pipeline with stop.');
+    }
+    const replacingRetry = plan.activeIndex == null && plan.retry != null;
+    const cutIndex =
+      plan.activeIndex !== null && plan.activeIndex !== undefined
+        ? plan.activeIndex + 1
+        : replacingRetry
+          ? plan.retry!
+          : plan.next;
     const prefix = plan.steps.slice(0, cutIndex);
     checkPipelineTail(prefix, command.tail);
+    const activeStepId = plan.activeIndex != null ? plan.steps[plan.activeIndex]?.id : null;
+    const tailIds = new Set(command.tail.map((s) => s.id));
+    for (const step of command.tail) {
+      for (const refId of step.refs ?? []) {
+        if (!tailIds.has(refId) && refId !== activeStepId && !plan.outputs.has(refId)) {
+          bad(`Step "${step.id}" cannot reference unverified step "${refId}".`);
+        }
+      }
+    }
     if (plan.blocker?.requires_revision && !command.tail.length) {
       bad('Provide a recovery step or cancel the pipeline.');
     }
     plan.steps = [...prefix, ...command.tail];
     plan.rev++;
-    if (plan.activeIndex == null) plan.retry = null;
-    return { plan_id: plan.id, plan_rev: plan.rev, job_id: plan.jobId, state: plan.state };
+    if (replacingRetry) {
+      plan.next = cutIndex;
+      plan.retry = null;
+    } else if (plan.activeIndex == null) {
+      plan.retry = null;
+    }
+    return {
+      plan_id: plan.id,
+      plan_rev: plan.rev,
+      job_id: plan.jobId,
+      state: plan.state,
+      remaining_steps: Math.max(0, plan.steps.length - plan.next),
+    };
   }
 
   appendPlan(command: AppendPlanCommand): UnknownRecord {
@@ -168,7 +199,14 @@ export class PlanRunner {
     checkPipelineTail(plan.steps, command.steps);
     plan.steps = [...plan.steps, ...command.steps];
     plan.rev++;
-    return { plan_id: plan.id, plan_rev: plan.rev, job_id: plan.jobId, state: plan.state, total_steps: plan.steps.length };
+    return {
+      plan_id: plan.id,
+      plan_rev: plan.rev,
+      job_id: plan.jobId,
+      state: plan.state,
+      total_steps: plan.steps.length,
+      remaining_steps: Math.max(0, plan.steps.length - plan.next),
+    };
   }
 
   resumePlan(command: PlanCommandBase): PlanRecord {
@@ -184,10 +222,18 @@ export class PlanRunner {
     return plan;
   }
 
-  createPlanRecord(invocation: PlanInvocation, { queued = false }: { queued?: boolean } = {}): { plan: PlanRecord; retired: PlanRecord | undefined } {
+  createPlanRecord(
+    invocation: PlanInvocation,
+    { queued = false, reclaimablePlanIds }: { queued?: boolean; reclaimablePlanIds?: ReadonlySet<string> } = {},
+  ): { plan: PlanRecord; retired: PlanRecord | undefined } {
     let retired: PlanRecord | undefined;
     if (this.exec.plans.size >= LIMITS.SCRIPT_PIPELINE_MAX_PLANS) {
-      retired = [...this.exec.plans.values()].find((p) => p.state === P.COMPLETED || p.state === P.CANCELLED);
+      retired = [...this.exec.plans.values()].find(
+        (p) =>
+          p.state === P.COMPLETED ||
+          p.state === P.CANCELLED ||
+          (p.state === P.QUEUED && Boolean(reclaimablePlanIds?.has(p.id))),
+      );
       if (!retired) {
         throw new ContractError(E.LIMIT_EXCEEDED, 'Too many retained pipelines; cancel a paused plan first.');
       }
@@ -222,11 +268,15 @@ export class PlanRunner {
     return { plan, retired };
   }
 
-  startPlan(invocation: PlanInvocation, admission: UnknownRecord): JobRecord {
+  startPlan(
+    invocation: PlanInvocation,
+    admission: UnknownRecord,
+    { reclaimablePlanIds }: { reclaimablePlanIds?: ReadonlySet<string> } = {},
+  ): JobRecord {
     if (invocation.command.op === 'resume') {
       return this.host.startJob(invocation, { ...admission, plan: this.resumePlan(invocation.command as PlanCommandBase) });
     }
-    const { plan, retired } = this.createPlanRecord(invocation, { queued: false });
+    const { plan, retired } = this.createPlanRecord(invocation, { queued: false, reclaimablePlanIds });
     const job = this.host.startJob(invocation, { ...admission, plan });
     if (retired) this.exec.plans.delete(retired.id);
     this.exec.plans.set(plan.id, plan);
@@ -448,6 +498,19 @@ export class PlanRunner {
               });
         // Measure runnable-to-launch, including the bounded worker handoff but not reflex wait.
         if (runnableSince !== null) this.host.recordPhase('local_step_handoff_ms', performance.now() - runnableSince);
+        if (
+          (plan.steps.length >= 2 || job.queuedAt != null) &&
+          plan.next >= plan.steps.length &&
+          this.exec.jobQueue.length === 0 &&
+          !this.exec.queuePaused
+        ) {
+          this.host.emitQueueLowWater?.(job, {
+            plan_id: plan.id,
+            plan_rev: plan.rev,
+            current_step: step.id,
+            remaining_steps: 0,
+          });
+        }
         result = await job.stepHandle.done;
         if (invocation.mode === 'code') this.host.metrics.recordRunnerPhases(asRecord(result.phases) ?? undefined);
         if (!job.stopping && !job.yieldRequested) {

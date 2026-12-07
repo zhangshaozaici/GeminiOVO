@@ -83,6 +83,7 @@ export class BackoffLedger {
   declare _lastVitalProposal: LastVitalProposal | null;
   declare _dropBackoffs: Map<number | string, DropBackoffEntry>;
   declare _maintenanceBackoffs: Map<string, MaintenanceBackoffEntry>;
+  declare _combatBackoffs: Map<string, { epoch: number | null; sectionRev: number; until: number; reason: string }>;
 
   constructor(host: BackoffLedgerHost) {
     this._host = host;
@@ -93,6 +94,7 @@ export class BackoffLedger {
     this._lastVitalProposal = null;
     this._dropBackoffs = new Map();
     this._maintenanceBackoffs = new Map();
+    this._combatBackoffs = new Map();
   }
 
   resetAll(): void {
@@ -101,6 +103,7 @@ export class BackoffLedger {
     this._breathRefuge = null;
     this._dropBackoffs.clear();
     this._maintenanceBackoffs.clear();
+    this._combatBackoffs.clear();
     this._activeVitalHazard = null;
     this._lastVitalProposal = null;
   }
@@ -340,6 +343,44 @@ export class BackoffLedger {
     return true;
   }
 
+  recordCombatBlocked({
+    targetKey,
+    sectionRev = 0,
+    epoch = this._host.epoch,
+    reason = 'blocked',
+    now = Date.now(),
+    ttlMs = 3000,
+  }: {
+    targetKey: string;
+    sectionRev?: number;
+    epoch?: number | null;
+    reason?: string;
+    now?: number;
+    ttlMs?: number;
+  }): void {
+    setBounded(this._combatBackoffs, targetKey, { epoch, sectionRev, until: now + ttlMs, reason });
+  }
+
+  isCombatBackedOff({
+    targetKey,
+    sectionRev = 0,
+    epoch = this._host.epoch,
+    now = Date.now(),
+  }: {
+    targetKey: string;
+    sectionRev?: number;
+    epoch?: number | null;
+    now?: number;
+  }): boolean {
+    const entry = this._combatBackoffs.get(targetKey);
+    if (!entry) return false;
+    if (now >= entry.until || entry.epoch !== epoch || entry.sectionRev !== sectionRev) {
+      this._combatBackoffs.delete(targetKey);
+      return false;
+    }
+    return true;
+  }
+
   recordRetreatOutcome({
     route = 'safe',
     reached = true,
@@ -355,19 +396,21 @@ export class BackoffLedger {
     }
     const effSectionRev = localSectionRev ?? sectionRev ?? 0;
     const cellKey = toCellKey(pos);
+    const validPos = isValidPoint(pos) ? copyPoint(pos) : null;
     const prev = this.retreatBlock;
-    const sameCell = Boolean(
+    const sameSpot = Boolean(
       prev &&
       prev.epoch === epoch &&
       prev.sectionRev === effSectionRev &&
-      prev.cellKey === cellKey
+      (prev.pos && validPos ? pointDistance(prev.pos, validPos) < 0.9 : prev.cellKey === cellKey),
     );
     this.retreatBlock = {
       epoch,
       sectionRev: effSectionRev,
       cellKey,
-      safeBlocked: (sameCell && prev ? prev.safeBlocked : false) || route === 'safe',
-      wildernessBlocked: (sameCell && prev ? prev.wildernessBlocked : false) || route === 'wilderness',
+      pos: sameSpot && prev?.pos ? prev.pos : validPos,
+      safeBlocked: (sameSpot && prev ? prev.safeBlocked : false) || route === 'safe',
+      wildernessBlocked: (sameSpot && prev ? prev.wildernessBlocked : false) || route === 'wilderness',
       blockedAt: now,
       until: now + 1500,
     };
@@ -388,11 +431,14 @@ export class BackoffLedger {
         ? (sectionRev.localSectionRev ?? sectionRev.sectionRev ?? 0)
         : (localSectionRev ?? sectionRev ?? 0);
     const cellKey = toCellKey(pos);
+    const sameSpot = prev.pos && isValidPoint(pos)
+      ? pointDistance(prev.pos, pos) < 0.9
+      : prev.cellKey === cellKey;
     if (
       (Number.isFinite(now) && now >= prev.until) ||
       prev.epoch !== epoch ||
       prev.sectionRev !== effSectionRev ||
-      prev.cellKey !== cellKey
+      !sameSpot
     ) {
       return false;
     }
@@ -407,12 +453,15 @@ export class BackoffLedger {
   ): { suppressed: boolean; route: 'safe' | 'wilderness' | null } {
     const cellKey = toCellKey(pos);
     const prev = this.retreatBlock;
+    const sameSpot = prev && (prev.pos && isValidPoint(pos)
+      ? pointDistance(prev.pos, pos) < 0.9
+      : prev.cellKey === cellKey);
     if (
       !prev ||
       now >= prev.until ||
       prev.epoch !== epoch ||
       prev.sectionRev !== sectionRev ||
-      prev.cellKey !== cellKey
+      !sameSpot
     ) {
       this.retreatBlock = null;
       return { suppressed: false, route: 'safe' };

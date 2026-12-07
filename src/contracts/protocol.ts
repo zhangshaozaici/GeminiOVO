@@ -55,6 +55,7 @@ export const ATTENTION_EVENT_TYPES = Object.freeze([
   'decision_needed',
   'wait_triggered',
   'queue_paused',
+  'queue_low_water',
   'world_moment',
 ]);
 

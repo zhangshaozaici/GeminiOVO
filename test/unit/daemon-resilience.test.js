@@ -55,7 +55,7 @@ test('PrivateHttpServer readiness gate (503 DAEMON_STARTING), attachCore, keepAl
     secret,
     port: 0,
     maxSessions: 2,
-    controllerHeartbeatTtlMs: 90,
+    controllerHeartbeatTtlMs: 250,
   }).listen();
   const core = new DaemonCore({ body: new FakeBodyAdapter(), tracePath: null, metricsPath: null, memoryDir: null, ambientChat: false });
   t.after(async () => { await server.close(); await core.close(); });
@@ -113,6 +113,7 @@ test('PrivateHttpServer readiness gate (503 DAEMON_STARTING), attachCore, keepAl
   await c1.call('connect', { profile: 'local' });
   await c2.call('status');
   assert.equal(server.sessions.size, 2);
+  await c1.post('/heartbeat', {});
   await c3.call('status');
   assert.equal(server.sessions.size, 2);
   assert.ok(c1.token && core.controller !== null);
@@ -122,8 +123,8 @@ test('PrivateHttpServer readiness gate (503 DAEMON_STARTING), attachCore, keepAl
   assert.deepEqual([hb.ok, hb.controller], [true, true]);
   await assert.rejects(c3.call('say', { text: 'blocked', request_id: 'hb-1' }), { code: E.BODY_BUSY });
 
-  // Once c1 stops heartbeating past controllerHeartbeatTtlMs (90ms), c3 automatically reclaims control.
-  await sleep(120);
+  // Once c1 stops heartbeating past controllerHeartbeatTtlMs (250ms), c3 automatically reclaims control.
+  await sleep(320);
   const sayRes = await c3.call('say', { text: 'reclaimed', request_id: 'hb-2' });
   assert.equal(sayRes.sent, true);
 

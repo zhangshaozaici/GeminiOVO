@@ -482,7 +482,11 @@ export class NavigationEngine {
     let coverTried = false;
     const startPos = bot.entity?.position ? ex.pose() : null;
     let observed = startPos ? { ...startPos } : null;
-    let lastReason: string | null = null, exact = false, recovered = false;
+    let lastReason: string | null = null, exact = false;
+    const recoveredCells = new Set<string>();
+    let noProgressBudgetRounds = 0;
+    let lastBudgetProgressPose = startPos ? { ...startPos } : null;
+    let lastBudgetProgressEdits = 0;
     const triedExits = new JourneyExits((seq, bounds) => ex!.corridorChanged(seq, bounds));
     const correctedExits = new Map<string, number>();
     let rejectedOrigin: { stance: string | number; seq: number; bounds: Bounds6; targets: ExecutorVec3[] | null } | null = null;
@@ -1161,6 +1165,7 @@ export class NavigationEngine {
       const failedEdge = currentPlan.path[failIndex];
       if (
         failed?.reason !== 'blocked_entity' &&
+        failed?.reason !== 'stuck' &&
         failedEdge?.from &&
         !ex!.corridorChanged(currentPlan.seq, edgeCorridorBounds(failedEdge.from, failedEdge)) &&
         failed?.departure &&
@@ -1553,8 +1558,9 @@ export class NavigationEngine {
             prevRoundSig = null;
             continue;
           }
-          if (!recovered && failed.reason === 'stuck' && failed.from && !failed.edge.parkour && !flatArea && !goal.allowsEdge) {
-            recovered = true;
+          const recCellKey = failed.from ? key(cell(failed.from)) : null;
+          if (recCellKey && !recoveredCells.has(recCellKey) && failed.reason === 'stuck' && failed.from && !failed.edge.parkour && !flatArea && !goal.allowsEdge) {
+            recoveredCells.add(recCellKey);
             const before = ex.pose()!;
             await ex.recover(failed.from, failed.edge);
             if (distance(ex.pose()!, before) > 0.08) { prevRoundSig = null; plan = null; continue; }
@@ -1567,7 +1573,7 @@ export class NavigationEngine {
               prevRoundSig = null; plan = null; continue;
             }
           }
-          if (failed.reason === 'changed' && failed.departure && distance(ex.pose()!, failed.departure) > 0.2) {
+          if (failed.reason === 'changed' && !failed.edge.parkour && failed.departure && distance(ex.pose()!, failed.departure) > 0.2) {
             prevRoundSig = null; plan = null; continue;
           }
           if (!failed.from?.recenter || failed.reason !== 'changed') rememberFailedExit(failed.edge, plan!);
@@ -1589,7 +1595,18 @@ export class NavigationEngine {
             frontier = ex.pose(); return result(true);
           }
           if (donePlan.reason === 'search_budget' && donePlan.subCause !== 'trip_deadline' && donePlan.path?.length && curAfter) {
-            plan = null; continue;
+            const totalEditsNow = edits.broken + edits.placed + edits.opened;
+            const movedSinceBudget = lastBudgetProgressPose ? distance(curAfter, lastBudgetProgressPose) : Infinity;
+            if (movedSinceBudget < 0.5 && totalEditsNow === lastBudgetProgressEdits) {
+              noProgressBudgetRounds++;
+            } else {
+              noProgressBudgetRounds = 0;
+              lastBudgetProgressPose = { ...curAfter };
+              lastBudgetProgressEdits = totalEditsNow;
+            }
+            if (noProgressBudgetRounds < 4) {
+              plan = null; continue;
+            }
           }
           const noRoute = donePlan.reason === 'no_stance' || donePlan.reason === 'no_path';
           const fallback = noRoute && lastReason !== 'changed' ? lastReason : null;

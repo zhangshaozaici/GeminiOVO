@@ -785,7 +785,15 @@ export class Executor {
           if (!isEditCell && this._isSettledChange(c.pos, c.stateId)) return false;
           if (typeof view?.readStateId === 'function') {
             const prevSid = view.readStateId(c.pos);
-            if (prevSid == null) return true;
+            if (prevSid == null) {
+              if (!isEditCell) {
+                const next = this._resolveStateDesc(c.stateId);
+                if (next && !next.isHazard && !next.isLava && !next.isWater && !next.isPortal && next.shapes.length === 0) {
+                  return false;
+                }
+              }
+              return true;
+            }
             if (prevSid === c.stateId) return false;
             const prev = this._resolveStateDesc(prevSid);
             if (prev) {

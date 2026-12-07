@@ -552,7 +552,9 @@ export class CombatEncounter {
     let swings = 0, shotsFired = 0, weaponSwapCount = 0, dispatched = false, handChanged = false;
     const cacheState: { current: { interval: number; decision: EncounterPreviewDecision } | null } = { current: null };
     let committed: FootworkStep | null = null;
-    let postStrike: { id: number | string; from: Vec3Like; exit: Vec3Like } | null = null;
+    let postStrike: { id: number | string; from: Vec3Like; exit: Vec3Like; since: number } | null = null;
+    let escapingSince: number | null = null;
+    let escapingOrigin: Vec3Like | null = null;
     let eating: (ActiveEatState & { controller: AbortController; work?: Promise<void> }) | null = null;
     let jumping = false;
     let recovering = Boolean(driver.autonomy?.combatRecovering?.(epoch, generation));
@@ -903,6 +905,10 @@ export class CombatEncounter {
         }
         if (mode?.mode === 'blocked' && !escaping) return result(mode.reason, 'blocked');
         if (escaping && !d.cornerCounter && snapshot.pos) {
+          if (escapingSince == null || !escapingOrigin || Math.hypot(snapshot.pos.x - escapingOrigin.x, snapshot.pos.z - escapingOrigin.z) >= 1.5) {
+            escapingSince = snapshot.now;
+            escapingOrigin = { ...snapshot.pos };
+          }
           if (d.cornered === true) {
             footworkRetreatBlocked = true;
           } else if (!retreatStall || !samePoint(retreatStall.pos, snapshot.pos)) {
@@ -911,7 +917,12 @@ export class CombatEncounter {
           } else if (snapshot.now - retreatStall.since >= 450 && d.pressure.melee.length > 0) {
             footworkRetreatBlocked = true;
           }
+          if (snapshot.now - escapingSince >= 4500 && !awaiting) {
+            return result(withdrew && !d.sawDanger ? 'contact_broken' : 'escape_stalled', withdrew && !d.sawDanger ? 'ok' : 'blocked');
+          }
         } else if (!escaping) {
+          escapingSince = null;
+          escapingOrigin = null;
           retreatStall = null;
           footworkRetreatBlocked = false;
         }
@@ -919,7 +930,8 @@ export class CombatEncounter {
             (!recovering && !d.recover && (d.reason === 'crossfire_or_swarm' || d.survivalMargin.shouldRetreat)))) withdrew = true;
         recovering = d.recover;
         driver.autonomy?.recordCombatRecovery?.(recovering, epoch, generation);
-        if (postStrike && (fight.closed.has(postStrike.id) || samePoint(botWithEntity.entity.position, postStrike.exit) ||
+        if (postStrike && (fight.closed.has(postStrike.id) || snapshot.now - postStrike.since >= 600 ||
+            samePoint(botWithEntity.entity.position, postStrike.exit) ||
             (snapshot.pos && Math.hypot(snapshot.pos.x - postStrike.from.x, snapshot.pos.z - postStrike.from.z) >= 0.8))) postStrike = null;
         const attempted = awaiting ? awaiting.tracker.summary() : null;
         const limit = swings + shotsFired >= maxHits;
@@ -966,7 +978,7 @@ export class CombatEncounter {
         }
 
         if (!live || limit || d.action === 'step' || d.action === 'hold') {
-          const chasing = Boolean(!limit && live && d.target && d.disposition === 'fight' && !postStrike && !d.target.fuse?.active &&
+          const chasing = Boolean(!limit && live && d.target && d.disposition === 'fight' && !d.shield && !postStrike && !d.target.fuse?.active &&
             !d.impacts.some((i) => i.kind !== 'melee') &&
             (!d.target.los || d.target.reach > snapshot.attackReach));
           if (chasing && live && d.target && snapshot.pos) {
@@ -983,7 +995,7 @@ export class CombatEncounter {
               focusId = null;
               interceptState.current = null;
             }
-          } else {
+          } else if (d.reason !== 'tactic_stalled') {
             interceptState.current = null;
           }
           if (limit && !postStrike && !recovering && !escaping) {
@@ -1026,7 +1038,7 @@ export class CombatEncounter {
             shotsFired++;
             leaseAttempts.push(shot.attempt);
             awaiting = { tracker: evidence, attempt: shot.attempt, until: this.clock() + shot.flightMs + 2 * COMBAT_TICK_MS };
-          } else if (requestedMode === 'auto' && shot.canFallbackMelee && (d.target?.reach ?? Infinity) <= 5) {
+          } else if (requestedMode === 'auto' && shot.canFallbackMelee && (d.target?.reach ?? Infinity) <= 10) {
             meleeFallback = liveTarget;
           } else if (!shot.retry) {
             return result(shot.blockedReason, 'blocked');
@@ -1121,7 +1133,7 @@ export class CombatEncounter {
         driver.markRelated?.(liveTarget);
         awaiting = { tracker: evidence, attempt, until: this.clock() + 5 * COMBAT_TICK_MS };
         if ((liveTarget.name === 'creeper' || latest.pressure.melee.length >= 2) && !evidence.summary().killed && latest.exit && snapshot.pos) {
-          postStrike = { id: liveTarget.id, from: { ...snapshot.pos }, exit: latest.exit.pos };
+          postStrike = { id: liveTarget.id, from: { ...snapshot.pos }, exit: latest.exit.pos, since: snapshot.now };
           committed = latest.exit;
         }
         await tick();

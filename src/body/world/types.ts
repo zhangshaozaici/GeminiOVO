@@ -206,6 +206,16 @@ export type TacticalVisibleCreeper = {
   state: 'visible';
 };
 
+export type TacticalVisibleBoss = {
+  id: number | null | undefined;
+  uuid?: string | null;
+  spawnKey?: string | null;
+  name: string;
+  pos: Vec3Like;
+  dist: number;
+  state: 'visible';
+};
+
 export type TacticalFrame = {
   epoch: number;
   dimension: string;
@@ -244,6 +254,7 @@ export type TacticalFrame = {
     nearestName: string | null;
     underAttack: boolean;
     visibleFusingCreeper: TacticalVisibleCreeper | null;
+    visibleBoss: TacticalVisibleBoss | null;
   };
   tools: {
     bestPickaxe: string | null;

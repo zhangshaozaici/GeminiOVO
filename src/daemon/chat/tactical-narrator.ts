@@ -37,6 +37,7 @@ export interface TacticalEntityLike {
 
 export interface TacticalThreatsLike {
   visibleFusingCreeper?: TacticalEntityLike | null;
+  visibleBoss?: TacticalEntityLike | null;
 }
 
 export interface TacticalNarratorFrame {
@@ -55,7 +56,7 @@ export interface ObservationBodyLike {
 export interface ResolvedObservationFrame {
   dimension: unknown;
   targets: TacticalBlockLike[];
-  threats: { visibleFusingCreeper: TacticalEntityLike | undefined };
+  threats: { visibleFusingCreeper: TacticalEntityLike | undefined; visibleBoss?: TacticalEntityLike | undefined };
 }
 
 export const blockPos = (block: TacticalBlockLike): unknown => block.samplePos ?? block.pos;
@@ -64,6 +65,11 @@ export const rareBlockName = (block: TacticalBlockLike): string | null => {
   const name = bareName(block.block ?? block.name).replace(/^deepslate_(?=diamond_ore$)/, '');
   return name === 'diamond_ore' || name === 'ancient_debris' ? name : null;
 };
+
+const BOSS_NAMES = new Set(['ender_dragon', 'wither', 'warden', 'elder_guardian']);
+
+export const isBossEntity = (entity: TacticalEntityLike): boolean =>
+  BOSS_NAMES.has(bareName(entity.name)) && entity.type !== 'player' && entity.category !== 'player';
 
 export const isFusingCreeper = (entity: TacticalEntityLike): boolean =>
   bareName(entity.name) === 'creeper' &&
@@ -88,6 +94,13 @@ export function tacticalSightings(frame: TacticalNarratorFrame | null | undefine
   if (id != null && fuse?.state === 'visible' && fuse.fusing === true) {
     const pos = isValidPoint(fuse.pos) ? { x: Math.round(fuse.pos.x), y: Math.round(fuse.pos.y), z: Math.round(fuse.pos.z) } : undefined;
     sightings.set(`creeper:${String(id)}`, { name: 'creeper', ...(pos ? { pos } : {}) });
+  }
+  const boss = asRecord(threatsRec?.visibleBoss);
+  const bossId = boss?.spawnKey ?? boss?.uuid ?? boss?.id;
+  const bossName = bareName(boss?.name);
+  if (bossId != null && boss?.state === 'visible' && BOSS_NAMES.has(bossName)) {
+    const pos = isValidPoint(boss.pos) ? { x: Math.round(boss.pos.x), y: Math.round(boss.pos.y), z: Math.round(boss.pos.z) } : undefined;
+    sightings.set(`boss:${bossName}:${String(bossId)}`, { name: bossName, ...(pos ? { pos } : {}) });
   }
   return sightings;
 }
@@ -114,7 +127,7 @@ export function collectTacticalTransitionSightings(
       name: entry.name,
       ...(entry.pos ? { pos: entry.pos } : {}),
       silent: nextFrame.silent,
-      significance: entry.name === 'creeper' ? 7 : 3,
+      significance: entry.name === 'creeper' ? 7 : BOSS_NAMES.has(entry.name) ? 6 : 3,
       episode: `${String(nextFrame.dimension ?? '')}:${episode}`,
     });
   }
@@ -147,9 +160,11 @@ export function resolveObservationFrame(
     blocks = [...asArray(hazards?.cells), ...markerValues].filter(isRecord);
   }
   const mayBeVisible = (e: TacticalBlockLike | TacticalEntityLike): boolean => e.state == null || e.state === 'visible';
+  const rawEntities = entities;
   blocks = blocks.filter((b) => rareBlockName(b) && isValidPoint(blockPos(b)) && mayBeVisible(b)).slice(0, 8);
-  entities = entities.filter((e) => isFusingCreeper(e) && isValidPoint(e.pos) && mayBeVisible(e)).slice(0, 8);
-  if (!entities.length && !blocks.length) return null;
+  entities = rawEntities.filter((e) => isFusingCreeper(e) && isValidPoint(e.pos) && mayBeVisible(e)).slice(0, 8);
+  const bossCandidate = rawEntities.find((e) => isBossEntity(e) && isValidPoint(e.pos) && mayBeVisible(e)) ?? null;
+  if (!entities.length && !blocks.length && !bossCandidate) return null;
 
   const bodyRec = asRecord(body);
   const workPoseFn = typeof bodyRec?.workPose === 'function' ? bodyRec.workPose : null;
@@ -186,9 +201,15 @@ export function resolveObservationFrame(
     return separation(eye, e.pos) <= 12 && Boolean(terrainClearRay.call(rawTerrain, eye, { ...e.pos, y: e.pos.y + height * 0.6 }));
   });
   const asVisible = <T extends UnknownRecord>(e: T): T & { state: 'visible' } => ({ ...e, state: 'visible' });
+  const visibleBoss = bossCandidate && (!eye || !isValidPoint(bossCandidate.pos) || separation(eye, bossCandidate.pos) <= 96)
+    ? asVisible(bossCandidate)
+    : undefined;
   return {
     dimension: body?.dimension?.(),
     targets: visibleBlocks.map(asVisible),
-    threats: { visibleFusingCreeper: fuse ? asVisible(fuse) : undefined },
+    threats: {
+      visibleFusingCreeper: fuse ? asVisible(fuse) : undefined,
+      ...(visibleBoss ? { visibleBoss } : {}),
+    },
   };
 }

@@ -14,6 +14,7 @@ import type {
   TacticalFrictionEntry,
   TacticalObservedTarget,
   TacticalTargetRecord,
+  TacticalVisibleBoss,
   TacticalVisibleCreeper,
 } from './types.js';
 
@@ -356,11 +357,31 @@ export class TacticalContext {
     let nearestDist = Infinity;
     let visibleFusingCreeper: TacticalVisibleCreeper | null = null;
     let fuseDist = Infinity;
+    let visibleBoss: TacticalVisibleBoss | null = null;
+    let bossDist = Infinity;
+    const bossNames = new Set(['ender_dragon', 'wither', 'warden', 'elder_guardian']);
     for (const e of threats) {
       if (!e.pos) continue;
       const d = distance(feet, e.pos);
       if (d < nearestDist) { nearest = e; nearestDist = d; }
-      if ((e.name !== 'creeper' && e.name !== 'minecraft:creeper') || e.fusing !== true) continue;
+      const cleanName = typeof e.name === 'string' ? e.name.replace(/^minecraft:/, '') : '';
+      if (bossNames.has(cleanName)) {
+        const fromEye = distance(eye, e.pos);
+        if (fromEye <= 48 && fromEye < bossDist && t.clearRay(eye, offset(e.pos, 0, (e.height ?? 2) * 0.5, 0))) {
+          bossDist = fromEye;
+          const { id, uuid, spawnKey, pos } = e;
+          visibleBoss = {
+            id,
+            ...(uuid && { uuid }),
+            ...(spawnKey && { spawnKey }),
+            name: cleanName,
+            pos,
+            dist: Number(d.toFixed(2)),
+            state: 'visible',
+          };
+        }
+      }
+      if (cleanName !== 'creeper' || e.fusing !== true) continue;
       const fromEye = distance(eye, e.pos);
       if (fromEye > 12 || fromEye >= fuseDist || !t.clearRay(eye, offset(e.pos, 0, (e.height ?? 1) * 0.6, 0))) continue;
       fuseDist = fromEye;
@@ -422,6 +443,7 @@ export class TacticalContext {
         nearestName: typeof nearest?.name === 'string' ? nearest.name : null,
         underAttack,
         visibleFusingCreeper,
+        visibleBoss,
       },
       ...inventorySummary(ledger, data, drops),
       ...journeyHints(lastDeathHint, home),

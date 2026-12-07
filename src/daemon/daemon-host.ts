@@ -11,6 +11,7 @@ export interface DaemonExecutionState {
   drainingQueue: boolean;
   maxQueueDepth: number;
   handoverSince: number | null;
+  lastQueueFinishMono: number | null;
   bodyReadiness: string | null;
   bodyReadinessReason: string | null;
   lastIssueReason: string | null;

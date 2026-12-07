@@ -811,6 +811,27 @@ export class AutonomyStack {
       if (!this.stopLatch.halted) this._anchorManager._lastThreatAt = effNow;
     }
 
+    if (
+      tier === AUTONOMY_TIERS.COMBAT_DEFENSE &&
+      !preempted &&
+      (effStatus === 'blocked' || effReason === 'line_of_fire_blocked' || effReason === 'out_of_reach')
+    ) {
+      const blockedTargetId = targetId ?? args?.entityId ?? null;
+      if (blockedTargetId != null) {
+        const targetKey = String(blockedTargetId);
+        const ttlMs = effReason === 'line_of_fire_blocked' ? 3000 : 1800;
+        this._backoffs.recordCombatBlocked({
+          targetKey,
+          sectionRev: effSectionRev ?? 0,
+          epoch,
+          reason: effReason ?? 'blocked',
+          now: effNow,
+          ttlMs,
+        });
+        return { recorded: true, kind: 'combat_defense', reason: effReason ?? 'blocked' };
+      }
+    }
+
     return { recorded: false, reason: 'unhandled_outcome' };
   }
 
@@ -874,7 +895,7 @@ export class AutonomyStack {
   }
 
   _collectEvaluateCandidates(ctx: EvaluateContext): void {
-    const { obs, threatSample, now, dimension, epoch, stopGeneration, effForegroundActive, isCognitiveActive, candidates, rejected } = ctx;
+    const { obs, threatSample, now, dimension, epoch, stopGeneration, sectionRev, effForegroundActive, isCognitiveActive, candidates, rejected } = ctx;
     const consider = (raw: unknown, rule: AutonomyRuleEntry): boolean => {
       if (!isCandidateObject(raw)) return false;
       const tier = raw.tier ?? rule.tier;
@@ -912,7 +933,11 @@ export class AutonomyStack {
       }
       if (
         tier === AUTONOMY_TIERS.BODY_MAINTENANCE &&
-        (ruleId === 'reflex_eat' || ((raw.id ?? raw.action) === 'mc.use' && raw.args?.held !== 'shield' && raw.args?.hand !== 'off'))
+        (ruleId === 'reflex_eat' ||
+          ruleId === 'reflex_equip_armor' ||
+          ruleId === 'reflex_equip_shield' ||
+          (raw.id ?? raw.action) === 'mc.equip' ||
+          ((raw.id ?? raw.action) === 'mc.use' && raw.args?.held !== 'shield' && raw.args?.hand !== 'off'))
       ) {
         const candItem = raw.item ?? raw.args?.held ?? raw.args?.item ?? null;
         const candSlot = raw.slot ?? null;
@@ -920,6 +945,30 @@ export class AutonomyStack {
         if (this.isMaintenanceBackedOff({ ruleId, item: candItem, slot: candSlot, foodLevel: candFood, epoch, now })) {
           rejected.push({ ruleId, tier, reason: 'maintenance_backoff' });
           return false;
+        }
+      }
+      if (tier === AUTONOMY_TIERS.COMBAT_DEFENSE && !raw.lifeSaving) {
+        const cTargetId = raw.targetId ?? raw.args?.entityId ?? null;
+        if (cTargetId != null) {
+          const threatsList = threatSample?.threats ?? obs?.threats ?? [];
+          const matchedThreat = threatsList.find((t: ThreatEntityLike) => t.id === cTargetId);
+          const tPos = matchedThreat ? entityPos(matchedThreat) : (raw.targetPos ?? raw.args?.targetPos ?? null);
+          const selfPos = obs?.pos ?? threatSample?.pos ?? null;
+          const meleeClose = Boolean(tPos && isValidPoint(selfPos) && pointDistance(selfPos, tPos) <= 4.0);
+          const recentSet = threatSample?.recentAttackers;
+          const isRecentTarget = Boolean(
+            (recentSet instanceof Set && recentSet.has(cTargetId)) ||
+            (Array.isArray(recentSet) && recentSet.includes(cTargetId)),
+          );
+          if (!meleeClose && !isRecentTarget && this._backoffs.isCombatBackedOff({
+            targetKey: String(cTargetId),
+            sectionRev,
+            epoch,
+            now,
+          })) {
+            rejected.push({ ruleId, tier, reason: 'combat_target_backed_off', targetId: cTargetId });
+            return false;
+          }
         }
       }
       if (isIdlePickup(tier, ruleId, raw.id ?? raw.action, raw.args?.entityId)) {
@@ -962,8 +1011,8 @@ export class AutonomyStack {
         const bypass = shouldBypassVitalBackoff({
           hazard: cand.hazard,
           critical: Boolean(cand.critical || obs?.vital?.critical),
-          oxygen: obs?.vital?.oxygen ?? obs?.oxygen ?? null,
-          airSupply: obs?.vital?.airSupply ?? obs?.airSupply ?? null,
+          oxygen: obs?.vital?.oxygen ?? obs?.oxygen ?? (typeof threatSample?.oxygenLevel === 'number' ? threatSample.oxygenLevel : null),
+          airSupply: obs?.vital?.airSupply ?? obs?.airSupply ?? (typeof threatSample?.airSupply === 'number' ? threatSample.airSupply : null),
           remainingCount: 0,
           totalCount: 1,
         });
@@ -1135,7 +1184,7 @@ export class AutonomyStack {
               entityId: fuseTarget.id,
               target: fuseTarget.name ?? 'creeper',
               mode: 'auto',
-              radius: Math.max(12, Math.ceil(fuseDist + 4)),
+              radius: Math.min(32, Math.max(12, Math.ceil(fuseDist + 4))),
               maxHits: 12,
               timeoutMs: 8000,
             },
@@ -1233,7 +1282,12 @@ export class AutonomyStack {
         } else if (c.tier === AUTONOMY_TIERS.BODY_MAINTENANCE && (c.id ?? c.action) === 'mc.use') {
           const foodItem = c.args?.item ?? c.args?.held ?? c.item;
           if (c.args?.held === 'shield' || c.args?.hand === 'off') continue;
-          const full = snapshot.food >= 20 && !(typeof foodItem === 'string' && ALWAYS_EDIBLE_FOODS.has(foodItem));
+          const isDrinkableMaintenance =
+          c.ruleId === 'reflex_drink_milk' ||
+          c.ruleId === 'reflex_drink_potion' ||
+          foodItem === 'milk_bucket' ||
+          foodItem === 'potion';
+        const full = !isDrinkableMaintenance && snapshot.food >= 20 && !(typeof foodItem === 'string' && ALWAYS_EDIBLE_FOODS.has(foodItem));
           const soon = decision.impacts.some((impact: CombatImpact) => impact.ms <= (c.args?.holdMs ?? 1800));
           if (full || soon) {
             candidates.splice(i, 1);
@@ -1325,13 +1379,29 @@ export class AutonomyStack {
         const cand = candidates[i]!;
         if (cand.tier === AUTONOMY_TIERS.COMBAT_DEFENSE) {
           if (cand.lifeSaving) continue;
-          const cTargetId = cand.targetId ?? cand.args?.targetId ?? null;
+          const cTargetId = cand.targetId ?? cand.args?.entityId ?? cand.args?.targetId ?? null;
           const matchedThreat = cTargetId != null ? threatsList.find((t: ThreatEntityLike) => t.id === cTargetId) : null;
           const targetPos = matchedThreat ? entityPos(matchedThreat) : (cand.targetPos ?? cand.args?.targetPos ?? null);
           const targetDist = targetPos && isValidPoint(obsPos) ? pointDistance(obsPos, targetPos) : Infinity;
           const isRangedRush = cand.reason === 'ranged_rush' || cand.args?.reason === 'ranged_rush';
-          const isLongChase = Number.isFinite(targetDist) ? targetDist > 3.5 : isRangedRush;
-          if (isRangedRush || isLongChase) {
+          const recentSet = threatSample?.recentAttackers;
+          const isRecentTarget = Boolean(
+            cTargetId != null && (
+              (recentSet instanceof Set && recentSet.has(cTargetId)) ||
+              (Array.isArray(recentSet) && recentSet.includes(cTargetId))
+            ),
+          );
+          const handEq = threatSample?.equipment?.hand;
+          const handName = typeof handEq === 'string'
+            ? handEq
+            : (handEq && typeof handEq === 'object' && 'name' in handEq && typeof (handEq as { name?: unknown }).name === 'string'
+              ? (handEq as { name: string }).name
+              : null);
+          const weaponName = threatSample?.weapon?.name ?? handName;
+          const hasWeapon = Boolean(weaponName && /(?:sword|axe|trident|bow|crossbow)$/.test(weaponName));
+          const maxChaseDist = hasWeapon && (isRecentTarget || !isRangedRush) ? 8.0 : 3.5;
+          const isLongChase = Number.isFinite(targetDist) ? targetDist > maxChaseDist : isRangedRush;
+          if ((isRangedRush && !hasWeapon) || isLongChase) {
             candidates.splice(i, 1);
             rejected.push({ ruleId: cand.ruleId, tier: cand.tier, reason: 'recovering_unguarded_chase' });
           }
@@ -1466,16 +1536,25 @@ export class AutonomyStack {
         retreatSuppressedInStage = true;
       } else if (resolved.route === 'wilderness') {
         const nextArgs = { ...(cand.args ?? {}), route: 'wilderness' };
-        delete nextArgs.maxBreak;
-        delete nextArgs.maxPlace;
+        const editsForbidden = nextArgs.maxBreak === 0 && nextArgs.maxPlace === 0;
         cand.args = nextArgs;
-        cand.safeOnly = false;
+        if (!editsForbidden) cand.safeOnly = false;
       }
     }
     if (retreatSuppressedInStage && !this.stopLatch.halted && decision && decision.snapshot.hp > 0) {
       const hasCombatCand = candidates.some((c) => c.tier === AUTONOMY_TIERS.COMBAT_DEFENSE);
       const blocker = decision.target?.entity ?? decision.snapshot.contacts.find((c: CombatContact) => !c.huntOnly)?.entity ?? null;
-      if (!hasCombatCand && blocker?.id != null) {
+      const blockerPos = blocker ? entityPos(blocker) : null;
+      const dragonSuppressed = Boolean(
+        blocker?.name === 'ender_dragon' &&
+        (ctx.effForegroundActive || (blockerPos && isValidPoint(obsPos) && pointDistance(obsPos, blockerPos) > 6)),
+      );
+      const canCounter = Boolean(
+        ctx.combatKit?.hasWeapon ||
+        (ctx.combatKit?.armorPoints ?? 0) > 0 ||
+        (threatSample?.damageWindow?.totalLoss ?? 0) > 0,
+      );
+      if (!hasCombatCand && blocker?.id != null && !dragonSuppressed && canCounter) {
         candidates.push({
           id: 'mc.attack',
           args: { entityId: blocker.id, target: blocker.name, mode: 'auto', radius: 12, maxHits: 12, timeoutMs: 8000 },

@@ -534,12 +534,12 @@ test('C4: MemoryStore runs versioned world & character migrations cleanly while 
 
 // --- Phase 3A: Runner IPC Single-Pass JSON, Budgets, Trace Hooks & physicsTick Optimizations ---
 
-test('P3A: Runner IPC uses single-pass argsJson/resJson, relaxes quiesce timeout (100/250ms), and emits runner trace events', async (t) => {
+test('P3A: Runner IPC uses single-pass argsJson/resJson, relaxes quiesce timeout (300/600ms), and emits runner trace events', async (t) => {
   const defaultRunner = new ScriptRunner({ overrideDir: null });
   const clampedRunner = new ScriptRunner({ quiesceTimeoutMs: 999, overrideDir: null });
   t.after(() => Promise.all([defaultRunner.close(), clampedRunner.close()]));
-  assert.equal(defaultRunner.quiesceTimeoutMs, 100);
-  assert.equal(clampedRunner.quiesceTimeoutMs, 250);
+  assert.equal(defaultRunner.quiesceTimeoutMs, 300);
+  assert.equal(clampedRunner.quiesceTimeoutMs, 600);
 
   const wireCalls = [];
   const wireReplies = [];
