@@ -1,4 +1,5 @@
 import { distance } from './terrain.js';
+import { GlobalOscillationWatchdog, TripMemory } from './stuck-watchdog.js';
 
 const VERTICAL_RELAY_STEP = 14;
 const HORIZONTAL_RELAY_STEP = 64;
@@ -42,6 +43,9 @@ export interface JourneyLegContext {
   timeoutMs: number;
   isFinalLeg: boolean;
   legIndex: number;
+  oscillation?: GlobalOscillationWatchdog;
+  recentVisits?: Map<string, number>;
+  memory?: TripMemory;
 }
 
 export interface JourneyEdits {
@@ -95,14 +99,16 @@ export function shouldOrchestrateJourney(args: JourneyMoveArgs, startPos: Journe
 }
 
 export interface TerrainLike {
-  at?: (pos: { x: number; y: number; z: number }) => { loaded?: boolean; fenced?: boolean; isHazard?: boolean; isWater?: boolean } | null | undefined;
+  at?: (pos: { x: number; y: number; z: number }) => { loaded?: boolean; fenced?: boolean; isHazard?: boolean; isWater?: boolean; isWaterVolume?: boolean } | null | undefined;
   surfaceAt?: (pos: { x: number; y: number; z: number }) => number | null;
   hasBodyClearance?: (pos: { x: number; y: number; z: number }, surfaceY?: number) => boolean;
+  breathable?: (pos: { x: number; y: number; z: number }) => boolean;
+  waterSurface?: (pos: { x: number; y: number; z: number }) => number | null;
   columnTopSolidY?: (x: number, z: number) => number;
   isOpenSky?: (pos: { x: number; y: number; z: number }) => boolean;
 }
 
-function snapRelayToStandable(
+export function snapRelayToStandable(
   terrain: TerrainLike | null,
   relay: { x: number; y: number; z: number },
   cur: { x: number; y: number; z: number },
@@ -118,13 +124,35 @@ function snapRelayToStandable(
 
   const isStandable = (c: { x: number; y: number; z: number }): boolean => {
     const b = terrain.at!(c);
-    if (!b || !b.loaded || b.fenced || b.isHazard || b.isWater) return false;
+    if (!b || !b.loaded || b.fenced || b.isHazard || b.isWater || b.isWaterVolume) return false;
     const sy = terrain.surfaceAt!(c);
     if (sy === null || Math.abs(sy - c.y) > 0.16) return false;
     const below = terrain.at!({ x: c.x, y: Math.floor(sy - 1e-6), z: c.z });
     if (below?.isHazard) return false;
     if (typeof terrain.hasBodyClearance === 'function' && !terrain.hasBodyClearance(c, sy)) return false;
     return true;
+  };
+
+  const isBreathableWaterSurface = (c: { x: number; y: number; z: number }): boolean => {
+    const b = terrain.at!(c);
+    if (!b || !b.loaded || b.fenced || b.isHazard || !(b.isWaterVolume || b.isWater)) return false;
+    const above = terrain.at!({ x: c.x, y: c.y + 1, z: c.z });
+    if (!above || !above.loaded || above.fenced || above.isHazard || above.isWater || above.isWaterVolume) return false;
+    if (typeof terrain.hasBodyClearance === 'function' && !terrain.hasBodyClearance(c, c.y)) return false;
+    if (typeof terrain.breathable === 'function' && !terrain.breathable({ x: c.x + 0.5, y: c.y + 1.62, z: c.z + 0.5 })) return false;
+    return true;
+  };
+
+  const findWaterSurfaceAt = (wx: number, wz: number, refY: number): { x: number; y: number; z: number } | null => {
+    for (let dy = 0; dy <= 10; dy++) {
+      const up = { x: wx, y: refY + dy, z: wz };
+      if (isBreathableWaterSurface(up)) return up;
+      if (dy > 0) {
+        const dn = { x: wx, y: refY - dy, z: wz };
+        if (isBreathableWaterSurface(dn)) return dn;
+      }
+    }
+    return null;
   };
 
   const openSkyTrip = preferOpenSky || Boolean(
@@ -140,8 +168,8 @@ function snapRelayToStandable(
     let bestSky: { x: number; y: number; z: number } | null = null;
     let bestSkyDist = Infinity;
     let bestSkyGoalDist = Infinity;
-    for (let dx = -3; dx <= 3; dx++) {
-      for (let dz = -3; dz <= 3; dz++) {
+    for (let dx = -4; dx <= 4; dx++) {
+      for (let dz = -4; dz <= 4; dz++) {
         const cx = relayCell.x + dx;
         const cz = relayCell.z + dz;
         const topY = terrain.columnTopSolidY(cx, cz);
@@ -161,15 +189,20 @@ function snapRelayToStandable(
       }
     }
     if (bestSky) return { x: bestSky.x + 0.5, y: bestSky.y, z: bestSky.z + 0.5 };
+    const topAtRelay = terrain.columnTopSolidY(relayCell.x, relayCell.z);
+    const waterRefY = Number.isFinite(topAtRelay) ? Math.max(relayCell.y, topAtRelay + 1) : relayCell.y;
+    const skyWater = findWaterSurfaceAt(relayCell.x, relayCell.z, waterRefY);
+    if (skyWater) return { x: skyWater.x + 0.5, y: skyWater.y, z: skyWater.z + 0.5 };
   }
 
   if (isStandable(relayCell)) return relay;
 
+  const searchRadius = (atRelay.isWater || atRelay.isWaterVolume) ? 4 : 3;
   let best: { x: number; y: number; z: number } | null = null;
   let bestScore = Infinity;
   let bestGoalDist = Infinity;
-  for (let dx = -3; dx <= 3; dx++) {
-    for (let dz = -3; dz <= 3; dz++) {
+  for (let dx = -searchRadius; dx <= searchRadius; dx++) {
+    for (let dz = -searchRadius; dz <= searchRadius; dz++) {
       for (let dy = -6; dy <= 6; dy++) {
         const cand = { x: relayCell.x + dx, y: relayCell.y + dy, z: relayCell.z + dz };
         if (!isStandable(cand)) continue;
@@ -189,7 +222,21 @@ function snapRelayToStandable(
       }
     }
   }
-  return best ? { x: best.x + 0.5, y: best.y, z: best.z + 0.5 } : relay;
+  if (best) return { x: best.x + 0.5, y: best.y, z: best.z + 0.5 };
+
+  // When relay lands in water with no nearby dry shore, snap to breathable water surface instead of riverbed/air.
+  const directWater = findWaterSurfaceAt(relayCell.x, relayCell.z, relayCell.y);
+  if (directWater) return { x: directWater.x + 0.5, y: directWater.y, z: directWater.z + 0.5 };
+  for (let r = 1; r <= 3; r++) {
+    for (let dx = -r; dx <= r; dx++) {
+      for (let dz = -r; dz <= r; dz++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+        const ws = findWaterSurfaceAt(relayCell.x + dx, relayCell.z + dz, relayCell.y);
+        if (ws) return { x: ws.x + 0.5, y: ws.y, z: ws.z + 0.5 };
+      }
+    }
+  }
+  return relay;
 }
 
 /**
@@ -204,6 +251,7 @@ export class JourneyOrchestrator {
   now: () => number;
   getTerrain: () => TerrainLike | null;
   getPausedMs: () => number;
+  memory?: TripMemory;
 
   constructor({
     getPos,
@@ -212,6 +260,7 @@ export class JourneyOrchestrator {
     now = () => performance.now(),
     getTerrain,
     getPausedMs,
+    memory,
   }: {
     getPos: () => JourneyVec3Like | null | undefined;
     getEpoch?: () => number;
@@ -219,6 +268,7 @@ export class JourneyOrchestrator {
     now?: () => number;
     getTerrain?: () => TerrainLike | null;
     getPausedMs?: () => number;
+    memory?: TripMemory;
   }) {
     this.getPos = getPos;
     this.getEpoch = getEpoch ?? (() => 0);
@@ -226,6 +276,7 @@ export class JourneyOrchestrator {
     this.now = now;
     this.getTerrain = getTerrain ?? (() => null);
     this.getPausedMs = getPausedMs ?? (() => 0);
+    this.memory = memory;
   }
 
   async execute(args: JourneyMoveArgs, ctx: JourneyContextLike = {}): Promise<JourneyLegResult> {
@@ -262,6 +313,9 @@ export class JourneyOrchestrator {
     let bestMetric = Infinity;
     let stagnantLegs = 0;
     const maxLegs = 16;
+    const journeyOscillation = new GlobalOscillationWatchdog({ maxStagnantRounds: 4 });
+    const journeyRecentVisits = new Map<string, number>();
+    const journeyMemory = this.memory ?? new TripMemory({ now: this.now });
 
     const metricFor = (pos: JourneyVec3Like | null | undefined): number => {
       if (!pos) return Infinity;
@@ -277,6 +331,7 @@ export class JourneyOrchestrator {
     };
 
     bestMetric = metricFor(startPos);
+    if (startPos) journeyOscillation.record(startPos, bestMetric, 0);
 
     for (let leg = 0; leg < maxLegs; leg++) {
       if (ctx.signal?.aborted || this.getEpoch() !== expectedEpoch) {
@@ -393,10 +448,20 @@ export class JourneyOrchestrator {
 
       const legStartedAt = this.now();
       const extPausedBefore = this.getPausedMs();
-      const r = await this.runLeg(legArgs, { timeoutMs: legTimeoutMs, isFinalLeg, legIndex: leg });
+      const r = await this.runLeg(legArgs, {
+        timeoutMs: legTimeoutMs,
+        isFinalLeg,
+        legIndex: leg,
+        oscillation: journeyOscillation,
+        recentVisits: journeyRecentVisits,
+        memory: journeyMemory,
+      });
       const legWallMs = Math.max(0, this.now() - legStartedAt);
       const extPausedDelta = Math.max(0, this.getPausedMs() - extPausedBefore);
-      if (r?.reason === 'paused_by_reflex') {
+      const trulyCancelled = Boolean(ctx.signal?.aborted || this.getEpoch() !== expectedEpoch);
+      const isTransientReflexPause = !r?.reached && !trulyCancelled &&
+        (r?.reason === 'paused_by_reflex' || r?.reason === 'interrupted');
+      if (isTransientReflexPause) {
         reflexPausedMs += Math.max(0, legWallMs - extPausedDelta);
       }
       lastRes = r;
@@ -428,7 +493,7 @@ export class JourneyOrchestrator {
         };
       }
 
-      if (!r?.reached && r?.reason === 'paused_by_reflex') {
+      if (isTransientReflexPause) {
         reflexPauseCount++;
         if (reflexPauseCount <= MAX_REFLEX_PAUSES) {
           leg--;
@@ -443,6 +508,19 @@ export class JourneyOrchestrator {
 
       const afterPos = r?.pos ?? this.getPos() ?? cur;
       const curMetric = metricFor(afterPos);
+      const totalEditCount = totalEdits.broken + totalEdits.placed + totalEdits.opened;
+      const crossLegOsc = journeyOscillation.record(afterPos, curMetric, totalEditCount);
+      if (crossLegOsc.oscillating) {
+        return {
+          ...r,
+          reached: false,
+          reason: 'oscillation_loop',
+          diagnosis: { ...(r?.diagnosis ?? {}), code: 'oscillation_loop' },
+          pos: afterPos,
+          edits: { ...totalEdits },
+          timing: { ...totalTiming, totalMs: Math.max(0, this.now() - startedAt) },
+        };
+      }
       const madeEdits = (r?.edits?.broken ?? 0) + (r?.edits?.placed ?? 0) + (r?.edits?.opened ?? 0) > 0;
       const progressed = curMetric < bestMetric - 0.5 || Boolean(cur && afterPos && distance(cur, afterPos) >= 1.5);
 

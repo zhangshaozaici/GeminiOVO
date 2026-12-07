@@ -233,6 +233,28 @@ export class RegionGraph {
       if (dy <= 2 && dy >= -3) this.observe(a, b);
       if (-dy <= 2 && -dy >= -3) this.observe(b, a);
     };
+    const midpointsWalkable = (
+      a: RegionPosLike,
+      b: RegionPosLike,
+      sampleFn: (wx: number, wz: number) => RegionPosLike | null,
+    ): boolean => {
+      const dx = b.x - a.x;
+      const dz = b.z - a.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist <= 1.5) return Math.abs(b.y - a.y) <= 3;
+      const steps = Math.max(2, Math.min(4, Math.ceil(dist / 2.5)));
+      let prevY = a.y;
+      for (let i = 1; i < steps; i++) {
+        const frac = i / steps;
+        const mx = Math.floor(a.x + dx * frac);
+        const mz = Math.floor(a.z + dz * frac);
+        const mid = sampleFn(mx, mz);
+        if (!mid) return false;
+        if (Math.abs(mid.y - prevY) > 3) return false;
+        prevY = mid.y;
+      }
+      return Math.abs(b.y - prevY) <= 3;
+    };
     const indexSample = (cx: number, cz: number, sampleFn: (wx: number, wz: number) => RegionPosLike | null): RegionPosLike | null => {
       const bx = cx * 16;
       const bz = cz * 16;
@@ -247,7 +269,7 @@ export class RegionGraph {
       for (const [sx, sz, dcx, dcz] of seams) {
         const seamPos = sampleFn(sx, sz);
         if (!seamPos) continue;
-        if (Math.abs(seamPos.y - center.y) <= 4) {
+        if (Math.abs(seamPos.y - center.y) <= 4 && midpointsWalkable(center, seamPos, sampleFn)) {
           this.observe(center, seamPos);
           this.observe(seamPos, center);
         }
@@ -294,12 +316,12 @@ export class RegionGraph {
       if ((anchor.medium ?? 'ground') !== 'ground') continue;
       const ck = `${Math.floor(anchor.x / 16)},${Math.floor(anchor.z / 16)}`;
       const center = this.indexedSurfaceCols.get(ck);
-      if (center && Math.abs(center.y - anchor.y) <= 6) {
+      if (center && Math.abs(center.y - anchor.y) <= 6 && midpointsWalkable(anchor, center, drySurfaceAt)) {
         this.observe(anchor, center);
         this.observe(center, anchor);
       }
       const uCenter = undergroundBand ? this.indexedUndergroundCols.get(`${ck},${bandBucket}`) : undefined;
-      if (uCenter && Math.abs(uCenter.y - anchor.y) <= 6) {
+      if (uCenter && Math.abs(uCenter.y - anchor.y) <= 6 && midpointsWalkable(anchor, uCenter, bandFloorAt)) {
         this.observe(anchor, uCenter);
         this.observe(uCenter, anchor);
       }

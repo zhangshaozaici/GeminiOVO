@@ -96,7 +96,10 @@ export function* groundCandidates(host: NavigationMovementsHost, from: Initializ
             blocked: (a, b2) => host.entities.occupies(b2, a),
           }) : null;
           if (deep ? landing : Math.abs(from.y - p.y) <= 1.25 && t.transitionBoxes(from, p).every((box) => !t.obstacles(box).length)) {
-            const motion = stepUpWater ? 'swim_up' : deep ? 'dive' : p.y < from.y - 0.6 ? 'swim_down' : 'swim_horiz';
+            const aboveP = atXYZ(p.x, p.y + 1, p.z);
+            const surfaceBreathable = !aboveP.isWaterVolume && t.breathable({ x: p.x + 0.5, y: p.y + 1.62, z: p.z + 0.5 });
+            const bankEntrySurface = !water && !deep && surfaceBreathable;
+            const motion = stepUpWater ? 'swim_up' : deep ? 'dive' : (p.y < from.y - 0.6 && !bankEntrySurface) ? 'swim_down' : 'swim_horiz';
             yield {
               to: { ...p, medium: 'water' },
               motion,
@@ -235,7 +238,10 @@ export function* terrainEdges(
         climbExitTop = dy > 0 && fromBlock.name === 'scaffolding' && topSurf === ty;
         if (b.isClimbable || (dy < 0 && topSurf === ty) || climbExitTop) motion = 'climb';
       }
-      if (motion) yield host.edge(from, { x: fxFloor, y: ty, z: fzFloor, medium: motion === 'climb' ? (climbExitTop ? 'ground' : 'climb') : 'water' }, motion, motion, 340);
+      if (motion) {
+        const stepMs = motion === 'swim_down' ? 680 : 340;
+        yield host.edge(from, { x: fxFloor, y: ty, z: fzFloor, medium: motion === 'climb' ? (climbExitTop ? 'ground' : 'climb') : 'water' }, motion, motion, stepMs);
+      }
     }
   }
 }

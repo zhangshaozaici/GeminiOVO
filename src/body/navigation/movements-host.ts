@@ -177,6 +177,7 @@ export interface NavigationMovementsHost {
   miningCache: MiningCache<DigPriceCacheEntry>;
   _airBlock: TerrainCellDesc | null;
   waterEntryPenalty: number;
+  recentVisits?: ReadonlyMap<string, number> | null;
 
   initial(start: RouteStateLike): InitializedMoveState;
   stateFor(label: RouteStateLike): NavigationMovementsHost;

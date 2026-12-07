@@ -343,6 +343,7 @@ export interface NavigationMovementsConfig {
   sprintAvailable?: boolean;
   goalKey?: string;
   stockRevision?: string;
+  recentVisits?: ReadonlyMap<string, number> | null;
 }
 
 function resolveDropPos(drop: AvoidDropLike | Vec3Like | null | undefined): Vec3Like | null {
@@ -390,6 +391,7 @@ export class NavigationMovements implements NavigationMovementsHost {
   miningCache: MiningCache<DigPriceCacheEntry>;
   _airBlock: TerrainCellDesc | null;
   waterEntryPenalty: number;
+  recentVisits: ReadonlyMap<string, number> | null;
   preferOpenSky: boolean;
   _worldTopLimit: number;
   _sigFrom: Vec3Like | undefined;
@@ -442,7 +444,7 @@ export class NavigationMovements implements NavigationMovementsHost {
     terrain, spec, blockPolicy, worldProfile, dimension, memory, entities = new EntityIndex(),
     scaffold, scaffoldCount = Infinity, bridgeSupply = [], avoidDrops = [], placeConfirmTailMs, digConfirmTailMs, confirmedBase, goal, miningCost,
     hasTool, toolBudget, oxygenLevel, airSupply = null, helmet = null, effects = null, lockedCells, startPos, graph = new StanceGraph(terrain),
-    parkourAvailable = true, sprintAvailable = false, goalKey = '', stockRevision = '',
+    parkourAvailable = true, sprintAvailable = false, goalKey = '', stockRevision = '', recentVisits = null,
   }: NavigationMovementsConfig) {
     this.terrain = terrain;
     this.spec = spec;
@@ -473,6 +475,7 @@ export class NavigationMovements implements NavigationMovementsHost {
     this.sprintAvailable = sprintAvailable;
     this.goalKey = goalKey;
     this.stockRevision = stockRevision;
+    this.recentVisits = recentVisits;
     this.denials = new Map();
     this.overlays = new WeakMap();
     this.miningCache = (memory?.miningCache as MiningCache<DigPriceCacheEntry> | undefined) ?? new MiningCache<DigPriceCacheEntry>();
@@ -787,7 +790,38 @@ export class NavigationMovements implements NavigationMovementsHost {
         if (!fromRoofed) surfacePenalty += 600;
       }
     }
-    const cost = Math.max(distance(from, to) / FASTEST_BLOCKS_PER_MS, ms) + (occupied ? 5760 : 0) + dropPenalty + surfacePenalty;
+    let waterDepthPenalty = 0;
+    if (to.medium === 'water' && motion !== 'swim_up') {
+      const tx = Math.floor(to.x), ty = Math.floor(to.y), tz = Math.floor(to.z);
+      const hasAtXYZ = typeof t.atXYZ === 'function';
+      const readBlock = (x: number, y: number, z: number) => (hasAtXYZ ? t.atXYZ!(x, y, z) : t.at({ x, y, z }));
+      const aboveTo = readBlock(tx, ty + 1, tz);
+      const eyeBreathable = typeof t.breathable === 'function'
+        ? t.breathable({ x: tx + 0.5, y: to.y + 1.62, z: tz + 0.5 })
+        : !aboveTo.isWaterVolume;
+      const submerged = Boolean(aboveTo.isWaterVolume || !eyeBreathable);
+      if (motion === 'swim_down') {
+        waterDepthPenalty = submerged ? 720 : 480;
+      } else if (submerged) {
+        let depth = 0;
+        for (let dy = 1; dy <= 4; dy++) {
+          if (readBlock(tx, ty + dy, tz).isWaterVolume) depth++;
+          else break;
+        }
+        waterDepthPenalty = 420 + depth * 120;
+      }
+    }
+    let recentVisitPenalty = 0;
+    if (this.recentVisits?.size) {
+      const vk = `${Math.floor(to.x)},${Math.floor(to.y)},${Math.floor(to.z)}`;
+      const visits = this.recentVisits.get(vk) ?? 0;
+      if (visits > 0) {
+        const targetPt = this.goal?.point;
+        const atGoal = Boolean(targetPt && distance(to, targetPt) <= 1.5);
+        if (!atGoal) recentVisitPenalty = Math.min(4, visits) * 350;
+      }
+    }
+    const cost = Math.max(distance(from, to) / FASTEST_BLOCKS_PER_MS, ms) + (occupied ? 5760 : 0) + dropPenalty + surfacePenalty + waterDepthPenalty + recentVisitPenalty;
     let changes: TrackedChangesMap | null | undefined = from.changes;
     if (updates?.size) {
       changes = PersistentEditMap.extend(changes, updates);

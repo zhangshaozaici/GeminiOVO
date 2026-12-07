@@ -2,6 +2,7 @@ import { ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../contracts/index.
 import { deriveOperationContext, type MutationRecord } from '../action-txn.js';
 import { Executor, routeSpec } from '../navigation/index.js';
 import { isStableWaterExit } from '../navigation/locomotion.js';
+import { hasClearWaterColumnToAir } from '../navigation/water-locomotion.js';
 import { cell } from '../navigation/terrain.js';
 import { hasHorizontalVitalProgress } from '../autonomy/vital-policy.js';
 import { error, interrupted, switchedHazard } from '../world/driver-helpers.js';
@@ -135,13 +136,17 @@ export async function runSelectedVitalExit(
     return { ...state, status: 'progress', vitalOutcome: 'progress', ascentProgress: true, breathable };
   };
   let tread: TreadSurfaceResult | null = null;
+  let directSurfaced = false;
   const finish = (): VitalExitResult => {
     const breathable = terrain.breathable(executor.motion.eye()), current = executor.motion.hazard({ checkAir: false });
     if (current && current !== hazard) throw switchedHazard(hazard, current);
     const stableDry = hazard !== 'drowning' || isStableWaterExit(terrain, locoEntity(), executor.motion, { dryOnly: true });
-    const stableWater = hazard === 'drowning' && plan.category != null &&
-      ['open_water_surface', 'shallow_seabed', 'bubble_column', 'underwater_door'].includes(plan.category) &&
-      (breathable || isStableWaterExit(terrain, locoEntity(), executor.motion));
+    const stableWater = hazard === 'drowning' && (
+      (plan.category != null &&
+        ['open_water_surface', 'shallow_seabed', 'bubble_column', 'underwater_door'].includes(plan.category) &&
+        (breathable || isStableWaterExit(terrain, locoEntity(), executor.motion))) ||
+      (directSurfaced && breathable && isStableWaterExit(terrain, locoEntity(), executor.motion))
+    );
     if (!current && (stableDry || stableWater) && (hazard !== 'drowning' || breathable)) {
       const air: number | null | undefined = executor.motion.airSupply();
       const ox: number | null | undefined = executor.motion.oxygenLevel();
@@ -176,11 +181,39 @@ export async function runSelectedVitalExit(
         dispatch: 'notSent', wholeCallNotSent: true, vitalOutcome: 'no_op', breathable: true,
       };
     }
-    for (const edge of plan.route ?? []) {
-      const pose = executor.pose();
-      const from = hazard === 'drowning' ? executor.stance() : (pose ? cell(pose) : null);
-      if (!from || hazard === 'drowning' && terrain.transitionBoxes(from, edge).some(box => terrain.obstacles(box).length) ||
-         !await executor.motion.travel(edge, from, { emergency: true })) return finish();
+    if (hazard === 'drowning' && !plan.requiresSneak && !terrain.breathable(executor.motion.eye())) {
+      const col = hasClearWaterColumnToAir(terrain, executor.pose(), {
+        width: bot.entity?.width ?? 0.6,
+        height: bot.entity?.height ?? 1.8,
+      });
+      if (col.clear) {
+        let bestY = executor.pose()?.y ?? startY;
+        let stallTicks = 0;
+        while (executor.now() < end && executor.motion.waterCell() && !terrain.breathable(executor.motion.eye())) {
+          guard();
+          for (const k of ['forward', 'back', 'left', 'right', 'sprint', 'sneak']) executor.control(k, false);
+          executor.control('jump', true);
+          await executor.tick();
+          const curY = executor.pose()?.y ?? bestY;
+          if (curY > bestY + 0.05) {
+            bestY = curY;
+            stallTicks = 0;
+          } else if (++stallTicks >= 16) {
+            break;
+          }
+        }
+        if (terrain.breathable(executor.motion.eye())) {
+          directSurfaced = true;
+        }
+      }
+    }
+    if (!directSurfaced) {
+      for (const edge of plan.route ?? []) {
+        const pose = executor.pose();
+        const from = hazard === 'drowning' ? executor.stance() : (pose ? cell(pose) : null);
+        if (!from || hazard === 'drowning' && terrain.transitionBoxes(from, edge).some(box => terrain.obstacles(box).length) ||
+           !await executor.motion.travel(edge, from, { emergency: true })) return finish();
+      }
     }
     guard();
     if (plan.requiresSneak) executor.control('sneak', true);
