@@ -216,6 +216,10 @@ export class ActionArbiter {
     const active = this.lease ?? this.pausedLease;
     if (!active) return true;
     if (active.nonPreemptible || (this.pausedLease && this.pausedLease.nonPreemptible)) return false;
+    // Hard Tier 30 combat sovereignty: ONLY Tier 10 fatal hazards may preempt an active Tier 30 combat lease.
+    if (active.tier === AUTONOMY_TIERS.COMBAT_DEFENSE && incomingTier > AUTONOMY_TIERS.VITAL_ESCAPE) {
+      return false;
+    }
     return incomingTier < active.tier;
   }
 
@@ -317,6 +321,13 @@ export class ActionArbiter {
     return this.body.verifier?.hasActiveWriteFence?.(mutationRecord) === true;
   }
 
+  private _hasNoSentWrite(mutationRecord: MutationRecordLike | null | undefined): boolean {
+    if (!mutationRecord) return true;
+    if (mutationRecord.hasPendingMutation() || this.hasActiveWriteFence(mutationRecord)) return false;
+    const summary = mutationRecord.summary();
+    return summary.inputsSent <= 0 && !summary.hasConfirmed;
+  }
+
   async execute<T = ActionReceipt>(
     lease: BodyLease,
     write: boolean,
@@ -352,7 +363,13 @@ export class ActionArbiter {
       guard: () => {
         lease.guard();
         if (writeController.signal.aborted) {
-          throw new ContractError(E.INTERRUPTED, 'Body write interrupted by reflex.');
+          const notSent = this._hasNoSentWrite(mutationRecord);
+          throw new ContractError(E.INTERRUPTED, 'Body write interrupted by reflex.', {
+            details: {
+              reason: writeController._pausedByReflex ? 'paused_by_reflex' : 'interrupted',
+              ...(notSent ? { dispatch: 'notSent', wholeCallNotSent: true } : {}),
+            },
+          });
         }
       },
     };
@@ -458,8 +475,12 @@ export class ActionArbiter {
     if (pending && lease.writeController) {
       lease.writeController._pausedByReflex = true;
       lease.writeController._revokeReason = suspendReason;
+      const notSent = this._hasNoSentWrite(lease.mutationRecord);
       lease.writeController.abort(new ContractError(E.INTERRUPTED, 'Paused by reflex.', {
-        details: { reason: 'paused_by_reflex' },
+        details: {
+          reason: 'paused_by_reflex',
+          ...(notSent ? { dispatch: 'notSent', wholeCallNotSent: true } : {}),
+        },
       }));
     }
     let work!: Promise<boolean>;

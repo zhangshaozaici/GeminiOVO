@@ -1,3 +1,5 @@
+import { AUTONOMY_TIERS } from './stop-latch.js';
+
 export interface CombatDecisionSovereigntyLike {
   emergency?: { kind?: string | null; canBlock?: boolean } | null;
   controlled?: boolean;
@@ -7,6 +9,7 @@ export interface CombatDecisionSovereigntyLike {
 export interface CombatSovereigntyInput {
   ownedDecision?: unknown;
   combatPrepActive?: boolean;
+  activeSlotTier?: number | null;
   decision?: CombatDecisionSovereigntyLike | null;
   escape?: boolean;
 }
@@ -36,34 +39,37 @@ export interface ShieldOnMoveInput {
 }
 
 /**
- * Single-sovereignty combat arbitration between active tier 30 CombatEncounter
- * (including its sword-swap executePrepSteps window) and stateless tier 20 ThreatResponse.
+ * Single-sovereignty combat arbitration between active Tier 30 CombatEncounter
+ * (including its startup/prep window) and Tier 20 ThreatResponse.
+ *
+ * Hard invariant:
+ * - Tier 20 NEVER preempts an active or starting Tier 30 combat lease (only Tier 10 fatal hazards may preempt Tier 30).
+ * - Outside active combat, Tier 20 only handles uncontrolled `creeper_fuse` emergencies (plus totem/deflect via observer);
+ *   general escape (`break_contact` / `take_cover`) is routed into Tier 30 CombatEncounter instead of Tier 20 `mc.move`.
  */
 export function evaluateCombatSovereignty({
   ownedDecision = false,
   combatPrepActive = false,
+  activeSlotTier = null,
   decision = null,
-  escape = false,
 }: CombatSovereigntyInput = {}): CombatSovereigntyResult {
   const emergency = decision?.emergency ?? null;
-  if (ownedDecision && (decision?.controlled || emergency?.kind === 'creeper_fuse')) {
+  if (ownedDecision || activeSlotTier === AUTONOMY_TIERS.COMBAT_DEFENSE) {
     return { allowTier20Preempt: false, reason: 'encounter_controlled' };
   }
-  if (combatPrepActive && !emergency) {
+  if (combatPrepActive) {
     return { allowTier20Preempt: false, reason: 'encounter_prep_protected' };
   }
   if (decision?.cornerCounter) {
     return { allowTier20Preempt: false, reason: 'sovereign_tier30' };
   }
-  if (!ownedDecision && emergency?.kind === 'creeper_fuse' && decision?.controlled) {
-    return { allowTier20Preempt: false, routeToEncounter: true, reason: 'sovereign_tier30' };
+  if (emergency?.kind === 'creeper_fuse') {
+    if (decision?.controlled) {
+      return { allowTier20Preempt: false, routeToEncounter: true, reason: 'sovereign_tier30' };
+    }
+    return { allowTier20Preempt: true, reason: 'tier20_required' };
   }
-  const allowTier20Preempt = Boolean(
-    emergency
-      ? !(ownedDecision && decision?.controlled)
-      : (escape && !ownedDecision && !combatPrepActive)
-  );
-  return { allowTier20Preempt, reason: allowTier20Preempt ? 'tier20_required' : 'sovereign_tier30' };
+  return { allowTier20Preempt: false, reason: 'sovereign_tier30' };
 }
 
 /**

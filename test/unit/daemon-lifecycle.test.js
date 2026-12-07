@@ -201,7 +201,7 @@ test('death/dimension lease revocation, StopLatch 2-axis owner halt persistence,
   body.execute = (_id, _args, ctx) => { started.resolve(); return onAbortPromise(ctx, (_r, rej) => rej(new Error('revoked'))); };
   body.stopControls = () => clean.promise;
   body.waitForSpawn = () => spawn.promise;
-  const rejected = assert.rejects(core.runReflex({ epoch: core.epoch, stopGeneration: core.stopLatch.stopGeneration, idle: { id: 'mc.move', args: { to: { x: 0, y: 64, z: 0 } } } }), /revoked/);
+  const rejected = assert.rejects(core.runReflex({ epoch: core.epoch, stopGeneration: core.stopLatch.stopGeneration, tier: AUTONOMY_TIERS.BODY_MAINTENANCE, id: 'mc.use', args: { via: 'held' }, urgent: true }), /revoked/);
   await started.promise;
   const lease = core.arbiter.lease;
   body.emit('lifecycle', { epoch: core.epoch, type: 'death' });
@@ -425,18 +425,20 @@ test('ReflexOrchestrator: StopLatch gates, preemption, resampling, exit backoff,
   assert.deepEqual(resampled.args.awayFrom, { x: 5, y: 64, z: 2 });
   assert.equal('from' in resampled.args, false);
 
-  const idleStarted = Promise.withResolvers();
+  const maintStarted = Promise.withResolvers();
   const order = [];
-  body.execute = (id, args, ctx) => {
+  body.execute = (id, _args, ctx) => {
     order.push(id);
-    if (id === 'mc.move' && args?.to?.x === 1) { idleStarted.resolve(); return onAbortPromise(ctx, (_r, rej) => rej(new Error('preempted'))); }
+    if (id === 'mc.use') { maintStarted.resolve(); return onAbortPromise(ctx, (_r, rej) => rej(new Error('preempted'))); }
     return { effects: FX.CONFIRMED };
   };
+  // Tier 60 mc.move is dropped at parseReflexProposal; Tier 40 maintenance -> Tier 30 combat preempts cleanly.
   body.emit('reflex', proposal(core, { tier: AUTONOMY_TIERS.IDLE_AUTONOMY, id: 'mc.move', args: { to: { x: 1, y: 64, z: 0 }, range: 1 } }));
-  await idleStarted.promise;
+  body.emit('reflex', proposal(core, { tier: AUTONOMY_TIERS.BODY_MAINTENANCE, id: 'mc.use', args: { via: 'held' }, urgent: true }));
+  await maintStarted.promise;
   body.emit('reflex', proposal(core, { tier: AUTONOMY_TIERS.COMBAT_DEFENSE, id: 'mc.attack', args: { target: 'zombie', maxHits: 1 } }));
   await new Promise((r) => setTimeout(r, 25));
-  assert.deepEqual(order, ['mc.move', 'mc.attack']);
+  assert.deepEqual(order, ['mc.use', 'mc.attack']);
 
   // 2. Backed-off VITAL_ESCAPE suppresses without revoking foreground; viable alternate switches & runs.
   const { runner: rV, launched: lV } = makeControlledRunner();
@@ -611,9 +613,9 @@ test('profile hints, anchor lifecycle, keepItems forwarding, lean status, and Ru
   const tArm = Date.now();
   const baseArgs = { pos: { x: 50, y: 64, z: 10 }, epoch: core.epoch, stopGeneration: core.stopLatch.stopGeneration, profile: 'alpha', dimension: 'overworld' };
   core.reflex.stack.evaluatePostThreatReturn({ ...baseArgs, sampleAt: tArm, inThreat: true });
-  assert.equal(core.reflex.stack.evaluatePostThreatReturn({ ...baseArgs, sampleAt: tArm + 2000, inThreat: false, threatClearedAt: tArm })?.ruleId, 'post_threat_return');
+  assert.equal(core.reflex.stack.evaluatePostThreatReturn({ ...baseArgs, sampleAt: tArm + 2000, inThreat: false, threatClearedAt: tArm }), null);
   await core.call('stop');
-  assert.equal(core.metricsSnapshot().smoothness.reflex.leash_returns.cancelled, 1);
+  assert.equal(core.metricsSnapshot().smoothness.reflex.leash_returns.cancelled, 0);
 
   assert.equal((await core.call('disconnect')).lastDeathHint, undefined);
   hasDeathHint = false;

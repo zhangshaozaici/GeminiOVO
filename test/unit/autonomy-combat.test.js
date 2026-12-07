@@ -203,14 +203,10 @@ test('AnchorLeashManager work/base precedence, leash containment, and post-threa
   assert.equal(stack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1090, obs: { ...scopeObs, pos: pt(20), retreat: { id: 'mc.move', args: { awayFrom: pt(16), distance: 10, route: 'safe' }, bypassWorkLeash: true } } }).reason, 'leash_exceeded');
   assert.equal(stack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1150, obs: { ...scopeObs, pos: pt(20), vital: { hazard: 'lava', safeOnly: true } } }).proposal.tier, T.VITAL_ESCAPE);
 
+  // Tier 60 post_threat_return movement reflex is disabled (compatible null return while keeping anchor validity & external signal sync).
   assert.equal(stack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1500, obs: { ...scopeObs, pos: pt(20), threats: [] } }).accepted, false);
-  const ret = stack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 3100, obs: { ...scopeObs, pos: pt(20), threats: [] } });
-  assert.deepEqual([ret.proposal.ruleId, ret.proposal.args.route, ret.proposal.args.maxBreak, ret.proposal.args.maxPlace, ret.proposal.allowEdit], ['post_threat_return', 'safe', 0, 0, false]);
-  assert.equal(stack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 3150, activeSlotTier: T.COGNITIVE_TASK, obs: { ...scopeObs, pos: pt(20), threats: [] } }).reason, 'insufficient_priority');
-  stack.recordReflexOutcome({ action: 'mc.move', tier: T.IDLE_AUTONOMY, status: 'blocked', pos: pt(20), localSectionRev: 3, sectionRev: 10, now: 3200, epoch: 1, stopGeneration: 0 });
-  assert.equal(stack.evaluatePostThreatReturn({ ...scopeObs, pos: pt(20), sampleAt: 3300, threatClearedAt: 1000, localSectionRev: 3, sectionRev: 11, epoch: 1, stopGeneration: 0 }), null);
-  assert.equal(stack.evaluatePostThreatReturn({ ...scopeObs, pos: pt(20), sampleAt: 3300, threatClearedAt: 1000, localSectionRev: 4, sectionRev: 11, epoch: 1, stopGeneration: 0 })?.id, 'mc.move');
-  stack.recordReflexOutcome({ action: 'mc.move', tier: T.IDLE_AUTONOMY, status: 'ok', pos: pt(0), now: 3400, epoch: 1, stopGeneration: 0 });
+  assert.equal(stack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 3100, obs: { ...scopeObs, pos: pt(20), threats: [] } }).accepted, false);
+  assert.equal(stack.evaluatePostThreatReturn({ ...scopeObs, pos: pt(20), sampleAt: 3300, threatClearedAt: 1000, localSectionRev: 4, sectionRev: 11, epoch: 1, stopGeneration: 0 }), null);
   assert.equal(stack.getReturnIntent(), null); stack.clearReturnIntent();
 
   const gen1 = latch.stop(3500);
@@ -223,7 +219,7 @@ test('AnchorLeashManager work/base precedence, leash containment, and post-threa
   assert.equal(stack.evaluatePostThreatReturn({ pos: pt(20), hp: 0, sampleAt: 8000, epoch: 1, stopGeneration: gen1, dimension: 'the_nether', profile: 'local' }), null);
   assert.equal(stack.getAnchor('work'), null);
 
-  // Peaceful walk, drowning vital, passive sighting, and drowning-only DamageWindow never arm return; combat damage does
+  // DamageWindow tracks drowning vs non-drowning damage; post_threat_return remains disabled (getReturnIntent() stays null).
   const { stack: s2 } = makeConfiguredStack({ worldProfile: 'local', dimension: 'overworld' });
   s2.setAnchor('base', { pos: pt(0), radius: 10, dimension: 'overworld', worldProfile: 'local' });
   const dw = new DamageWindowTracker({ windowMs: 10_000 });
@@ -236,7 +232,7 @@ test('AnchorLeashManager work/base precedence, leash containment, and post-threa
   dw.recordSample(14, 0, 2000, 77, null);
   assert.equal(dw.snapshot(2100).lastNonDrowningDamageAt, 2000);
   s2.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 2100, obs: { ...scopeObs, pos: pt(20), threatSample: buildThreatSample({ scope: { epoch: 1, ...scopeObs }, sampleAt: 2100, pos: pt(20), hp: 14, damageWindow: dw.snapshot(2100), threats: [] }) } });
-  assert.ok(s2.getReturnIntent());
+  assert.equal(s2.getReturnIntent(), null);
 });
 
 test('Vital policy, drowning backoff/refuge, breath-plan, retreat/drop/maintenance backoffs, and eat protection', () => {
@@ -275,17 +271,17 @@ test('Vital policy, drowning backoff/refuge, breath-plan, retreat/drop/maintenan
   assert.ok(st.resolveVitalExit(drown(1, { regionKey: 'w:1', critical: true }), { now: 2200 }) && st.resolveVitalExit(drown(1, { regionKey: 'w:2' }), { now: 2200 }) && st.resolveVitalExit(drown(1, { regionKey: 'w:1' }), { now: 3600 }));
   st._backoffs.resetAll();
 
-  // Retreat route escalation (safe -> wilderness -> suppressed) + cell/localSectionRev unlock
+  // Retreat route escalation: safeOnly/0-edit suppresses immediately on safe failure; explicit edit allowance escalates safe -> wilderness -> suppressed; 0.9m knockback stays suppressed, 2.6m/localSectionRev unlocks
   const rStack = new AutonomyStack({ epoch: 1 });
-  rStack.registerRule({ id: 'ret', tier: T.THREAT_RESPONSE, evaluate: () => ({ id: 'mc.move', args: { awayFrom: pt(5, -56, 5), distance: 12, route: 'safe' }, safeOnly: true }) });
+  rStack.registerRule({ id: 'ret', tier: T.THREAT_RESPONSE, evaluate: () => ({ id: 'mc.move', args: { awayFrom: pt(5, -56, 5), distance: 12, route: 'safe', maxPlace: 2 }, safeOnly: false }) });
   assert.equal(rStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1000, obs: { pos: pt(0.4, -56, 0.4), localSectionRev: 1 } }).proposal.args.route, 'safe');
   rStack.recordRetreatOutcome({ route: 'safe', reached: false, pos: pt(0.4, -56, 0.4), localSectionRev: 1, epoch: 1, now: 1050 });
   assert.equal(rStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1200, obs: { pos: pt(0.6, -56, 0.6), localSectionRev: 1 } }).proposal.args.route, 'wilderness');
   rStack.recordRetreatOutcome({ route: 'wilderness', reached: false, pos: pt(0.6, -56, 0.6), localSectionRev: 1, epoch: 1, now: 1250 });
-  assert.deepEqual([rStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1300, obs: { pos: pt(0.5, -56, 0.5), localSectionRev: 1, sectionRev: 99 } }).reason, rStack.isRetreatSuppressed(pt(0.5, -56, 0.5), 1, 1, 1300), rStack.isRetreatSuppressed(pt(1.5, -56, 0.5), 1, 1, 1300)], ['retreat_blocked_backoff', true, false]);
+  assert.deepEqual([rStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1300, obs: { pos: pt(0.5, -56, 0.5), localSectionRev: 1, sectionRev: 99 } }).reason, rStack.isRetreatSuppressed(pt(0.5, -56, 0.5), 1, 1, 1300), rStack.isRetreatSuppressed(pt(1.4, -56, 0.5), 1, 1, 1300), rStack.isRetreatSuppressed(pt(3.1, -56, 0.5), 1, 1, 1300)], ['retreat_blocked_backoff', true, true, false]);
   assert.equal(rStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1400, obs: { pos: pt(0.5, -56, 0.5), localSectionRev: 2 } }).proposal.args.route, 'safe');
 
-  // Drop backoff scope/spawn/approach/capacity/move/expiry + mc.look & COGNITIVE_TASK isolation + preempted immunity
+  // Drop backoff scope/spawn/approach/capacity/move/expiry + Tier 60 mc.move disabled + mc.look & COGNITIVE_TASK isolation + preempted immunity
   const dStack = new AutonomyStack({ epoch: 1 }).ensureSlotRules();
   const dropOut = { ruleId: 'idle_pickup', id: 'mc.move', tier: T.IDLE_AUTONOMY, targetId: 99, dropSpawnKey: '99:7', dropPos: pt(2.5, 64, 0.5), dropApproach: 'a', dropCapacity: 4, dimension: 'overworld', now: 10000, result: { status: 'blocked', reached: true, collected: false, reason: 'not_collected' } };
   assert.deepEqual([dStack.recordReflexOutcome({ ...dropOut, preempted: true }).preempted, dStack.isDropBackedOff({ dropId: 99, now: 10100 })], [true, false]);
@@ -301,7 +297,7 @@ test('Vital policy, drowning backoff/refuge, breath-plan, retreat/drop/maintenan
     dStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 10100, obs: new Map([[T.IDLE_AUTONOMY, { id: 'mc.look', args: { entityId: 99 }, silent: true }]]) }).proposal.id,
     dStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 10100, obs: new Map([[T.COGNITIVE_TASK, { id: 'mc.move', args: { entityId: 99 } }]]) }).proposal.action,
     dStack.recordReflexOutcome({ ...dropOut, result: { collected: true } }).cleared, dStack.isDropBackedOff(dq),
-  ], ['drop_backed_off', 'mc.look', 'mc.move', true, false]);
+  ], ['idle_move_disabled', 'mc.look', 'mc.move', true, false]);
 
   // Maintenance policy: !inWater gate, foreground eat protection, _activeEat purity, mid-eat burst preemption, maintenance backoff
   assert.deepEqual(shouldAllowReflexEat({ inWater: true, food: 4, health: 8, takingUrgentDamage: true, foregroundActive: true, urgentMaintenanceReady: true }), { urgentEat: false, shouldProposeEat: false, canEat: false });
@@ -325,7 +321,7 @@ test('Vital policy, drowning backoff/refuge, breath-plan, retreat/drop/maintenan
   const midEat = Object.assign(new Map([[T.THREAT_RESPONSE, { id: 'mc.use', args: { via: 'held', hand: 'off', gesture: 'hold', holdMs: 700 }, targetId: 88 }]]), { threatSample: buildThreatSample({ sampleAt: 1600, pos: pt(0.5, 64, 0.5), hp: 10, food: 10, threats: [skel] }) });
   assert.equal(mStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1600, obs: midEat, activeSlotTier: T.BODY_MAINTENANCE }).accepted, false);
   const burstEat = Object.assign(new Map(), { threatSample: buildThreatSample({ sampleAt: 1700, pos: pt(0.5, 64, 0.5), hp: 6, food: 10, shield: { equipped: true }, projectiles: [{ name: 'trident', pos: pt(6.5, 64.9, 0.5), velocity: pt(-1, 0, 0), shooterId: 88, blockable: true }], damageWindow: { windowMs: 10_000, totalLoss: 4, lastDamageAt: 1650, lastNonDrowningDamageAt: 1650, events: [{ at: 1650, amount: 4 }] }, threats: [skel] }) });
-  assert.equal(mStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1700, obs: burstEat, activeSlotTier: T.BODY_MAINTENANCE }).proposal.args.hand, 'off');
+  assert.equal(mStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1700, obs: burstEat, activeSlotTier: T.BODY_MAINTENANCE }).proposal.tier, T.COMBAT_DEFENSE);
   mStack.clearActiveEat();
   mStack.recordReflexOutcome({ epoch: 1, stopGeneration: 0, tier: T.BODY_MAINTENANCE, ruleId: 'reflex_eat', status: 'blocked', item: 'bread', foodLevel: 10, now: 2000 });
   assert.deepEqual([mStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 2100, obs: eatMap({ food: 10 }) }).reason, mStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 11000, obs: eatMap({ food: 10 }) }).accepted], ['maintenance_backoff', true]);
@@ -421,7 +417,8 @@ test('Fall-water policy, leases, core reflex math, dimension_type codec, and Dae
 
 test('Combat arbitration, respawn readiness, unarmored cave-pack withdrawal, and crossfire escape', () => {
   assert.deepEqual(evaluateCombatSovereignty({ ownedDecision: true, decision: { emergency: { kind: 'melee' }, controlled: true } }), { allowTier20Preempt: false, reason: 'encounter_controlled' });
-  assert.deepEqual(evaluateCombatSovereignty({ ownedDecision: false, combatPrepActive: true, decision: { emergency: null } }), { allowTier20Preempt: false, reason: 'encounter_prep_protected' });
+  assert.deepEqual(evaluateCombatSovereignty({ ownedDecision: true, decision: { emergency: { kind: 'creeper_fuse' }, controlled: false } }), { allowTier20Preempt: false, reason: 'encounter_controlled' });
+  assert.deepEqual(evaluateCombatSovereignty({ ownedDecision: false, combatPrepActive: true, decision: { emergency: { kind: 'creeper_fuse' } } }), { allowTier20Preempt: false, reason: 'encounter_prep_protected' });
   assert.deepEqual([
     evaluateCombatSovereignty({ ownedDecision: false, decision: { emergency: { kind: 'creeper_fuse' }, controlled: false } }).allowTier20Preempt,
     evaluateCombatSovereignty({ ownedDecision: false, escape: true }).allowTier20Preempt,
@@ -430,7 +427,7 @@ test('Combat arbitration, respawn readiness, unarmored cave-pack withdrawal, and
     shouldKeepShieldOnMove({ hasOffhandShield: true, shieldActive: true, inCombat: true }),
     shouldKeepShieldOnMove({ hasOffhandShield: true, shieldActive: true, isReflex: true, args: { awayFrom: pt(5) } }),
     shouldKeepShieldOnMove({ hasOffhandShield: true, shieldActive: true, isReflex: false }),
-  ], [true, true, false, false, true, true, false]);
+  ], [true, false, false, false, true, true, false]);
 
   const stack = new AutonomyStack({ epoch: 1 }).ensureSlotRules();
   const z1 = { id: 41, spawnKey: '41:z1', name: 'zombie', type: 'hostile', pos: pt(3.5, 112, 0.5), reachDistance: 3.4, hasLineOfSight: true, lastDamageAt: 950 };
@@ -439,8 +436,9 @@ test('Combat arbitration, respawn readiness, unarmored cave-pack withdrawal, and
     new Map([[T.COMBAT_DEFENSE, { id: 'mc.attack', args: { target: 'zombie' }, targetId: threats[0].id, target: 'zombie' }]]),
     { threatSample: buildThreatSample({ scope: { epoch: 1, dimension: 'overworld', sectionRev: 3 }, sampleAt: 1000, pos: pt(0.5, 110, 0.5), hp: 18, food: 16, threats, ...extraSample }), ...extraObs },
   );
+  // Unarmed cave-pack withdrawal now routes into sovereign Tier 30 CombatEncounter instead of Tier 20 mc.move
   const cave = stack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1000, obs: mkObs([z1, z2], { equipment: {}, damageWindow: { windowMs: 10_000, totalLoss: 4, lastDamageAt: 950, events: [{ at: 950, amount: 4 }] } }, { combatContext: { stepEvaluator: ({ to }) => ({ pos: to }) } }) });
-  assert.deepEqual([cave.proposal.tier, cave.proposal.id, cave.proposal.threatAssessment.reason], [T.THREAT_RESPONSE, 'mc.move', 'unarmored_outnumbered_unreachable']);
+  assert.deepEqual([cave.proposal.tier, cave.proposal.id, cave.proposal.threatAssessment.reason], [T.COMBAT_DEFENSE, 'mc.attack', 'unarmored_outnumbered_unreachable']);
   assert.equal(stack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1100, obs: mkObs([{ ...z1, id: 43, spawnKey: '43:z3', pos: pt(2.0, 110, 0.5), reachDistance: 1.8, lastDamageAt: null }], { hp: 20, equipment: { head: 'iron_helmet', torso: 'iron_chestplate', legs: 'iron_leggings', feet: 'iron_boots' } }) }).proposal.tier, T.COMBAT_DEFENSE);
   assert.equal(stack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1200, obs: mkObs([{ ...z1, lastDamageAt: null }], { hp: 20, weapon: { name: 'iron_sword' } }, { sectionRev: 3, approachResult: { reached: false, reason: 'no_stance', target: z1, targetPos: z1.pos } }) }).reason, 'target_cached_unreachable');
   assert.equal(stack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1400, obs: mkObs([{ ...z1, pos: pt(2.0, 110, 0.5), reachDistance: 1.8, lastDamageAt: null }], { hp: 20, weapon: { name: 'iron_sword' } }, { sectionRev: 3 }) }).proposal.tier, T.COMBAT_DEFENSE);
@@ -453,14 +451,15 @@ test('Combat arbitration, respawn readiness, unarmored cave-pack withdrawal, and
   const skelSample = buildThreatSample({ scope: { epoch: 2, dimension: 'overworld', profile: 'local' }, sampleAt: 2000, pos: pt(0.5), hp: 20, equipment: {}, threats: [{ id: 10, name: 'skeleton', type: 'hostile', pos: pt(12), hasLineOfSight: true }] });
   assert.deepEqual([
     rStack.readinessState(),
-    rStack.evaluate({ epoch: 2, stopGeneration: 0, sampleAt: 2000, obs: Object.assign(new Map([[T.COMBAT_DEFENSE, { id: 'mc.attack', targetId: 10, reason: 'ranged_rush', targetPos: pt(12), args: { entityId: 10 } }]]), { threatSample: skelSample }) }).proposal.reason,
+    rStack.evaluate({ epoch: 2, stopGeneration: 0, sampleAt: 2000, obs: Object.assign(new Map([[T.COMBAT_DEFENSE, { id: 'mc.attack', targetId: 10, reason: 'ranged_rush', targetPos: pt(12), args: { entityId: 10 } }]]), { threatSample: skelSample }) }).proposal.tier,
     rStack.evaluate({ epoch: 2, stopGeneration: 0, sampleAt: 2020, obs: Object.assign(new Map([[T.IDLE_AUTONOMY, { id: 'mc.move', ruleId: 'idle_pickup', targetId: 91, dropPos: pt(10), args: { entityId: 91 } }]]), { pos: pt(0.5) }) }).accepted,
     rStack.evaluatePostThreatReturn({ pos: pt(20), sampleAt: 5000, threatClearedAt: 1000, epoch: 2, stopGeneration: 0, dimension: 'overworld', profile: 'local' }),
     rStack.evaluate({ epoch: 2, stopGeneration: 0, sampleAt: 2050, obs: Object.assign(new Map([[T.BODY_MAINTENANCE, { id: 'mc.equip', args: { item: 'iron_chestplate' } }]]), { threatSample: { ...skelSample, threats: [] } }) }).proposal.id,
-  ], ['recovering', 'undergeared', false, null, 'mc.equip']);
+  ], ['recovering', T.COMBAT_DEFENSE, false, null, 'mc.equip']);
   rStack.evaluate({ epoch: 2, stopGeneration: 0, sampleAt: 2200, obs: { pos: pt(0.5), dimension: 'overworld', profile: 'local', threatSample: buildThreatSample({ scope: { epoch: 2, dimension: 'overworld', profile: 'local' }, sampleAt: 2200, pos: pt(0.5), hp: 20, equipment: { torso: 'iron_chestplate', offhand: 'shield' }, shield: { equipped: true }, threats: [] }) } });
+  // Standalone Tier 20 ranged_need_shield is removed (shield prep unified inside Tier 30 CombatEncounter)
   const shObs = Object.assign(new Map([[T.THREAT_RESPONSE, { id: 'mc.equip', reason: 'ranged_need_shield', args: { item: 'shield', destination: 'off-hand' } }]]), { threatSample: buildThreatSample({ sampleAt: 2300, pos: pt(0.5), hp: 20, equipment: { head: 'iron_helmet', torso: 'iron_chestplate', legs: 'iron_leggings', feet: 'iron_boots', hand: 'iron_sword' }, threats: [{ id: 10, name: 'skeleton', type: 'hostile', pos: pt(12), hasLineOfSight: true }] }) });
-  assert.deepEqual([rStack.readinessState(), rStack.evaluate({ epoch: 2, stopGeneration: 0, sampleAt: 2300, obs: shObs }).proposal.tier], ['available', T.THREAT_RESPONSE]);
+  assert.deepEqual([rStack.readinessState(), rStack.evaluate({ epoch: 2, stopGeneration: 0, sampleAt: 2300, obs: shObs }).accepted], ['available', false]);
 
   const cStack = new AutonomyStack({ epoch: 1, dimension: 'overworld', worldProfile: 'local' }).ensureSlotRules();
   cStack.setAnchor('work', { pos: pt(0.5, 64, 0.5), radius: 1, dimension: 'overworld', worldProfile: 'local' });
@@ -468,9 +467,8 @@ test('Combat arbitration, respawn readiness, unarmored cave-pack withdrawal, and
   const cSample = buildThreatSample({ scope: { epoch: 1, dimension: 'overworld', profile: 'local' }, pos: pt(0.5, 64, 0.5), threats: [pt(0.5, 64, -7), pt(6, 64, -4), pt(-6, 64, -4)].map((p, i) => ({ pos: p, name: 'skeleton', type: 'hostile', id: i + 1 })), hp: 7, food: 15, weapon: { name: 'stone_sword' }, sampleAt: 1050 });
   const cPlan = evaluateDefenseIntent({ kit: buildFullCombatKit({ equipment: { hand: 'stone_sword' } }), threatSample: cSample, episodeStore: cStack.combatEpisodeStore, inside: (p) => cStack.isWithinLeash(p, cStack.getAnchor('work')), terrain: { clearRay: (a, b) => Math.max(a.z, b.z) < 4 }, stepEvaluator: ({ to }) => ({ pos: to }) });
   const cObs = Object.assign(new Map([[T.COMBAT_DEFENSE, { id: 'mc.attack', args: { entityId: 1 }, reason: 'ranged_rush' }]]), { threatSample: cSample, projectedPathRadius: 9, retreatPathExceedsLeash: true });
-  const esc = cStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1050, obs: cObs, activeSlotTier: T.COMBAT_DEFENSE });
-  assert.deepEqual([esc.preempts, esc.proposal.tier, esc.proposal.args.maxBreak, esc.proposal.args.maxPlace], [true, T.THREAT_RESPONSE, 0, 0]);
-  assert.ok(validateCapabilityArgs(esc.proposal.action, esc.proposal.args).to.z >= 4);
+  // Hard Tier 30 sovereignty: Tier 20 NEVER preempts active Tier 30 even before attachCombat completes!
+  assert.notEqual(cStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1050, obs: cObs, activeSlotTier: T.COMBAT_DEFENSE }).preempts, true);
   const detach = cStack.attachCombat({ epoch: 1, generation: 0, preview: () => cPlan.decision });
   assert.notEqual(cStack.evaluate({ epoch: 1, stopGeneration: 0, sampleAt: 1050, obs: cObs, activeSlotTier: T.COMBAT_DEFENSE }).preempts, true);
   cObs.set(T.VITAL_ESCAPE, { id: 'mc.move', hazard: 'lava', safeOnly: true, args: { to: pt(5, 64, 0.5) } });

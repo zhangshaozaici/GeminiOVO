@@ -363,12 +363,6 @@ export function evaluateDefenseIntent(ctx: EvaluateDefenseIntentInput = {}): Def
   }
   const hasRangedPressure = Boolean(decision.rangedOrigins?.length || target?.rangedLos);
   const canSwapShieldOffhand = canReplaceOffhandWithShield(details?.offhand, kit.hasRangedWeapon);
-  const hasActiveHostile = snapshot.contacts.some((c) => !c.huntOnly);
-  if (!snapshot.shieldEquipped && kit.shieldAvailable && kit.shieldSlot != null && canSwapShieldOffhand &&
-      (hasRangedPressure || hasActiveHostile) && (!emergency || emergency.ms > 250)) {
-    return result('equip_shield', 'equip_shield', hasRangedPressure ? 'ranged_need_shield' : 'combat_need_shield',
-      { slot: kit.shieldSlot, equipSlot: 'off-hand', itemName: 'shield' });
-  }
   if (snapshot.shieldRaised && hasRangedPressure && kit.hasFood && snapshot.hp < 12 &&
       !emergency && decision.disposition === 'recover') {
     return result('recover', decision.action ?? 'eat', 'ranged_cover_heal');
@@ -388,8 +382,8 @@ export function evaluateDefenseIntent(ctx: EvaluateDefenseIntentInput = {}): Def
     return result(decision.cornerCounter ? 'fight' : decision.disposition, decision.cornerCounter ? 'engage' : 'retreat',
       decision.cornerCounter ? 'cornered_counter' : decision.reason ?? 'break_contact', escape);
   }
-  if (!snapshot.shieldEquipped && kit.shieldAvailable && kit.shieldSlot != null && canSwapShieldOffhand && (!target || target.rangedLos || hasActiveHostile)) {
-    return result('equip_shield', 'equip_shield', !target ? 'calm_equip_shield' : target.rangedLos ? 'ranged_need_shield' : 'combat_need_shield',
+  if (!snapshot.shieldEquipped && kit.shieldAvailable && kit.shieldSlot != null && canSwapShieldOffhand && !snapshot.contacts.length) {
+    return result('equip_shield', 'equip_shield', 'calm_equip_shield',
       { slot: kit.shieldSlot, equipSlot: 'off-hand', itemName: 'shield' });
   }
   if (decision.disposition === 'recover') return result('recover', decision.action, decision.reason ?? 'combat_recover');

@@ -4,7 +4,7 @@ import { decisionForObservation, evaluateCombatEatPreemption, isEscapeDispositio
 import { bindEpisodeCache, buildFullCombatKit, createCombatEpisodeStore, episodeForDecision, evaluateDefenseIntent, shieldBlockInput } from './combat/defense-adapter.js';
 import { UnreachableTargetCache, assessReflexThreat, buildCombatSnapshot, entityPos, targetKeyOf } from './combat/targeting.js';
 import { AUTONOMY_TIERS, FATAL_HAZARDS, StopLatch, snapshotActiveReflex } from './autonomy/stop-latch.js';
-import { shouldBypassVitalBackoff } from './autonomy/vital-policy.js';
+import { shouldBypassVitalBackoff, isTier10VitalHazard } from './autonomy/vital-policy.js';
 import { evaluateCombatSovereignty } from './autonomy/combat-arbitration.js';
 import { isForegroundEatProtected } from './autonomy/maintenance-policy.js';
 import {
@@ -854,8 +854,9 @@ export class AutonomyStack {
     sectionRev: number,
     epoch: number | null,
     now: number,
+    opts?: { allowEdit?: boolean },
   ): { suppressed: boolean; route: 'safe' | 'wilderness' | null } {
-    return this._backoffs.resolveRetreatRoute(pos, sectionRev, epoch, now);
+    return this._backoffs.resolveRetreatRoute(pos, sectionRev, epoch, now, opts);
   }
 
   ensureSlotRules(): this {
@@ -927,6 +928,18 @@ export class AutonomyStack {
       }
 
       const ruleId = raw.ruleId ?? rule.id;
+      const candAction = raw.id ?? raw.action;
+      if (tier === AUTONOMY_TIERS.VITAL_ESCAPE && !isTier10VitalHazard(raw.hazard)) {
+        rejected.push({ ruleId, tier, reason: 'non_fatal_vital_hazard', hazard: raw.hazard ?? null });
+        return false;
+      }
+      if (
+        tier === AUTONOMY_TIERS.IDLE_AUTONOMY &&
+        (candAction === 'mc.move' || ruleId === 'idle_pickup' || ruleId === 'post_threat_return')
+      ) {
+        rejected.push({ ruleId, tier, reason: 'idle_move_disabled' });
+        return false;
+      }
       if (tier === AUTONOMY_TIERS.IDLE_AUTONOMY && effForegroundActive && !isCognitiveActive) {
         rejected.push({ ruleId, tier, reason: 'foreground_reserved' });
         return false;
@@ -1134,9 +1147,11 @@ export class AutonomyStack {
       });
       const escape = Boolean(isEscapeDisposition(decision.disposition) && decision.sawDanger && !decision.cornerCounter);
       const emergency = decision.emergency ?? null;
+      const inCombat = Boolean(ownedDecision || obs?.combatPrepActive || ctx.ownerTier === AUTONOMY_TIERS.COMBAT_DEFENSE);
       const sovereignty = evaluateCombatSovereignty({
         ownedDecision,
         combatPrepActive: Boolean(obs?.combatPrepActive),
+        activeSlotTier: ctx.ownerTier,
         decision,
         escape,
       });
@@ -1145,27 +1160,40 @@ export class AutonomyStack {
       for (let i = candidates.length - 1; i >= 0; i--) {
         const c = candidates[i]!;
         if (c.tier !== AUTONOMY_TIERS.THREAT_RESPONSE) continue;
+        if (inCombat) {
+          candidates.splice(i, 1);
+          rejected.push({ ruleId: c.ruleId, tier: c.tier, reason: sovereignty.reason });
+          continue;
+        }
         const cid = c.id ?? c.action;
         const isShieldEquip = (c.reason === 'ranged_need_shield' || c.reason === 'combat_need_shield') && cid === 'mc.equip';
         const isEmergencyAction = (c.reason === 'totem_emergency_swap' && cid === 'mc.equip') ||
           (String(c.reason ?? '').startsWith('deflect_') && cid === 'mc.attack');
         const isOffhandShieldUse = cid === 'mc.use' && (c.args?.hand === 'off' || c.args?.held === 'shield');
-        if (isShieldEquip || isEmergencyAction) {
+        const isCreeperFuseMove = cid === 'mc.move' && (c.reason === 'creeper_fuse' || emergency?.kind === 'creeper_fuse');
+        if (isShieldEquip) {
+          candidates.splice(i, 1);
+          rejected.push({ ruleId: c.ruleId, tier: c.tier, reason: 'shield_equip_in_encounter' });
+        } else if (isEmergencyAction) {
           c.urgent = true;
           c.lifeSaving = true;
         } else if (isOffhandShieldUse) {
-          // Preserve driver-reflex-observer's shield_block unless CombatEncounter already owns or is taking over the encounter.
-          if (ownedDecision || sovereignty.routeToEncounter) {
+          if (sovereignty.routeToEncounter) {
             candidates.splice(i, 1);
           } else {
             c.urgent = true;
           }
         } else if (cid === 'mc.move') {
-          if (!needsResponse || decision.cornerCounter) {
+          if (!needsResponse || !isCreeperFuseMove || decision.cornerCounter) {
             candidates.splice(i, 1);
-          } else if (escape && decision.defensiveEditAllowed && !decision.controlled &&
-              c.args?.route === 'wilderness' && typeof c.args.maxPlace === 'number' && c.args.maxPlace > 0) {
-            c.args = { ...c.args, maxBreak: 0, maxPlace: Math.min(2, combatKit.scaffoldBlocks ?? 0, Math.floor(c.args.maxPlace)) };
+          } else if (c.args?.to) {
+            c.args = {
+              ...c.args,
+              range: typeof c.args.range === 'number' && Number.isFinite(c.args.range) && c.args.range <= 0.25 ? c.args.range : 0.25,
+              route: 'safe',
+              maxBreak: 0,
+              maxPlace: 0,
+            };
           }
         } else if (!needsResponse) {
           candidates.splice(i, 1);
@@ -1173,7 +1201,7 @@ export class AutonomyStack {
       }
 
       // Route controlled idle creeper-fuse encounters directly into unified CombatEncounter (first-tick shield raise).
-      if (!this.stopLatch.halted && snapshot.hp > 0 && sovereignty.routeToEncounter) {
+      if (!this.stopLatch.halted && snapshot.hp > 0 && !inCombat && sovereignty.routeToEncounter) {
         const hasCombatCand = candidates.some((c) => c.tier === AUTONOMY_TIERS.COMBAT_DEFENSE);
         const fuseTarget = (emergency?.kind === 'creeper_fuse' ? emergency.source?.entity : null) ?? decision.target?.entity ?? snapshot.contacts[0]?.entity ?? null;
         if (!hasCombatCand && fuseTarget?.id != null) {
@@ -1199,25 +1227,25 @@ export class AutonomyStack {
         }
       }
 
-      // Synthesize Tier 20 response only when no Tier 20 candidate was already supplied by observer rules.
+      // Synthesize Tier 20 ONLY for non-combat uncontrolled creeper_fuse emergency (shield or range:0.25 evade).
       const hasTier20Cand = candidates.some((c) => c.tier === AUTONOMY_TIERS.THREAT_RESPONSE);
-      if (!this.stopLatch.halted && snapshot.hp > 0 && needsResponse && !hasTier20Cand) {
-        const shieldImpact = emergency?.canBlock ? emergency : (decision.shield ? decision.impacts.find((i: CombatImpact) => i.blockable) ?? null : null);
-        const to = emergency?.escape?.pos ?? (!emergency || !shieldImpact ? decision.retreatTo ?? null : null);
+      if (!this.stopLatch.halted && snapshot.hp > 0 && !inCombat && needsResponse && !hasTier20Cand && emergency?.kind === 'creeper_fuse') {
+        const shieldImpact = emergency.canBlock ? emergency : null;
+        const to = emergency.escape?.pos ?? (!shieldImpact ? decision.retreatTo ?? null : null);
         const holdingCover = Boolean(shieldImpact && snapshot.shieldRaised && decision.controlled);
-        const awayFrom = escape && !decision.cornerCounter && !holdingCover ? decision.awayFrom ?? null : null;
-        const reason = emergency?.kind ?? decision.reason ?? decision.disposition;
-        const targetId = (emergency?.kind !== 'projectile' ? emergency?.source?.entity?.id : null) ?? decision.target?.entity?.id;
-        const useShield = Boolean(shieldImpact && !snapshot.shieldRaised && (emergency?.canBlock || decision.shield));
+        const awayFrom = !decision.cornerCounter && !holdingCover ? decision.awayFrom ?? null : null;
+        const reason = 'creeper_fuse';
+        const targetId = emergency.source?.entity?.id ?? decision.target?.entity?.id;
+        const useShield = Boolean(shieldImpact && !snapshot.shieldRaised);
         const response: Partial<AutonomyCandidate> | null = useShield && shieldImpact ? {
           id: 'mc.use', args: { via: 'held', hand: 'off', gesture: 'hold', ...shieldBlockInput(shieldImpact) },
         } : to ? {
           id: 'mc.move', args: { to, route: 'safe', range: 0.25, maxBreak: 0, maxPlace: 0,
-            allowParkour: false, allowLongParkour: false, timeoutMs: emergency ? 1000 : 3000 },
-          rangedOrigins: decision.rangedOrigins, bypassWorkLeash: true,
+            allowParkour: false, allowLongParkour: false, timeoutMs: 1500 },
+          bypassWorkLeash: true,
         } : awayFrom ? {
-          id: 'mc.move', args: { awayFrom, distance: 8, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 3000 },
-          rangedOrigins: decision.rangedOrigins, bypassWorkLeash: true,
+          id: 'mc.move', args: { awayFrom, distance: 8, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 1500 },
+          bypassWorkLeash: true,
         } : null;
         if (response) candidates.push({
           ...response, tier: AUTONOMY_TIERS.THREAT_RESPONSE, ruleId: 'combat_emergency', safeOnly: true,
@@ -1225,6 +1253,43 @@ export class AutonomyStack {
           ...(response.id === 'mc.use' ? { lifeSaving: true } : {}),
           threatAssessment: assessment,
         });
+      }
+
+      // Route unarmed/low-HP/outmatched danger into Tier 30 CombatEncounter when no Tier 20 lifesaver applies.
+      const hasTier20AfterSynth = candidates.some((c) => c.tier === AUTONOMY_TIERS.THREAT_RESPONSE);
+      if (!this.stopLatch.halted && snapshot.hp > 0 && !inCombat && escape && !hasTier20AfterSynth) {
+        const hasCombatCand = candidates.some((c) => c.tier === AUTONOMY_TIERS.COMBAT_DEFENSE);
+        const escapeTarget = decision.target?.entity ?? snapshot.contacts.find((c: CombatContact) => !c.huntOnly)?.entity ?? null;
+        if (!hasCombatCand && escapeTarget?.id != null) {
+          const escapeDist = decision.target?.dist ?? snapshot.contacts[0]?.dist ?? 6;
+          const tookDamage = (snapshot.damageWindow?.totalLoss ?? 0) > 0;
+          const imminentDanger = Boolean(
+            tookDamage ||
+            decision.impacts.some((imp: CombatImpact) => imp.kind === 'projectile' || imp.ms <= 2000) ||
+            escapeDist <= 6,
+          );
+          if (!ctx.effForegroundActive || imminentDanger) {
+            candidates.push({
+              id: 'mc.attack',
+              args: {
+                entityId: escapeTarget.id,
+                target: escapeTarget.name ?? 'hostile',
+                mode: 'auto',
+                radius: Math.min(32, Math.max(12, Math.ceil(escapeDist + 4))),
+                maxHits: 12,
+                timeoutMs: 8000,
+              },
+              tier: AUTONOMY_TIERS.COMBAT_DEFENSE,
+              ruleId: 'combat_escape_encounter',
+              reason: decision.reason ?? decision.disposition,
+              targetId: escapeTarget.id,
+              target: escapeTarget.name ?? 'hostile',
+              urgent: true,
+              lifeSaving: true,
+              threatAssessment: assessment,
+            });
+          }
+        }
       }
 
       if (!this.stopLatch.halted && snapshot.hp > 0 && decision.cornerCounter) {
@@ -1251,10 +1316,11 @@ export class AutonomyStack {
           if (decision.cornerCounter || sovereignty.routeToEncounter) {
             const id = c.targetId ?? c.args?.entityId;
             if (decision.cornerCounter && (id === decision.target?.entity?.id || decision.target == null)) c.lifeSaving = true;
-          } else if (decision.disposition !== 'fight' && (assessment.shouldRetreat || decision.pressure?.outmatched || decision.reason === 'undergeared' ||
-              decision.reason === 'tactic_stalled')) {
-            candidates.splice(i, 1);
-            rejected.push({ ruleId: c.ruleId, tier: c.tier, reason: decision.reason ?? assessment.reason ?? 'break_contact' });
+          } else if (escape) {
+            // Unarmed / low-HP / outmatched escape routes into Tier 30 CombatEncounter instead of being dropped.
+            c.lifeSaving = true;
+            c.reason = decision.reason ?? c.reason ?? decision.disposition;
+            c.threatAssessment = assessment;
             continue;
           }
           const id = c.targetId ?? c.args?.entityId ?? c.args?.targetId;
@@ -1529,16 +1595,18 @@ export class AutonomyStack {
       const cand = candidates[i]!;
       if (cand.tier !== AUTONOMY_TIERS.THREAT_RESPONSE) continue;
       if ((cand.id ?? cand.action) !== 'mc.move') continue;
-      const resolved = this._resolveRetreatRoute(retreatPos, sectionRev, epoch, retreatNow);
+      const allowEdit =
+        cand.safeOnly !== true &&
+        ((typeof cand.args?.maxBreak === 'number' && cand.args.maxBreak > 0) ||
+          (typeof cand.args?.maxPlace === 'number' && cand.args.maxPlace > 0));
+      const resolved = this._resolveRetreatRoute(retreatPos, sectionRev, epoch, retreatNow, { allowEdit });
       if (resolved.suppressed) {
         candidates.splice(i, 1);
         rejected.push({ ruleId: cand.ruleId, tier: cand.tier, reason: 'retreat_blocked_backoff' });
         retreatSuppressedInStage = true;
-      } else if (resolved.route === 'wilderness') {
-        const nextArgs = { ...(cand.args ?? {}), route: 'wilderness' };
-        const editsForbidden = nextArgs.maxBreak === 0 && nextArgs.maxPlace === 0;
-        cand.args = nextArgs;
-        if (!editsForbidden) cand.safeOnly = false;
+      } else if (resolved.route === 'wilderness' && allowEdit) {
+        cand.args = { ...(cand.args ?? {}), route: 'wilderness' };
+        cand.safeOnly = false;
       }
     }
     if (retreatSuppressedInStage && !this.stopLatch.halted && decision && decision.snapshot.hp > 0) {
@@ -1570,52 +1638,8 @@ export class AutonomyStack {
     }
   }
 
-  _evaluateIdleStage(ctx: EvaluateContext): void {
-    const {
-      obs, threatSample, obsPos, now, epoch, stopGeneration, profile, dimension,
-      sectionRev, ownerTier, effForegroundActive, isCognitiveActive, candidates,
-    } = ctx;
-    const hasHigherReflexCandidate = candidates.some((c) => (c.tier ?? Infinity) < AUTONOMY_TIERS.IDLE_AUTONOMY);
-    if (
-      this._readinessState !== 'recovering' &&
-      !this.stopLatch.halted &&
-      !effForegroundActive &&
-      !hasHigherReflexCandidate &&
-      (!isCognitiveActive || this._anchorManager._returnIntent?.inProgress === true)
-    ) {
-      const returnProposal = this.evaluatePostThreatReturn({
-        pos: obsPos,
-        threatSample,
-        threats: obs?.threats ?? threatSample?.threats,
-        damageWindow: obs?.damageWindow ?? threatSample?.damageWindow,
-        inThreat: isCognitiveActive ? false : (obs?.inThreat === true),
-        vital: obs?.vital,
-        hp: obs?.hp ?? obs?.health ?? threatSample?.hp ?? threatSample?.health,
-        dead: obs?.dead,
-        sampleAt: now,
-        epoch,
-        stopGeneration,
-        profile,
-        dimension,
-        localSectionRev: sectionRev,
-        sectionRev,
-        activeSlotTier: ownerTier,
-        foregroundActive: effForegroundActive,
-        _allowExistingInProgress: isCognitiveActive,
-        stableWindowMs: obs?.stableWindowMs,
-        returnRange: obs?.returnRange,
-        forceReturn: obs?.forceReturn,
-        threatClearedAt: obs?.threatClearedAt,
-        lastThreatAt: obs?.lastThreatAt,
-        returnBlocked: obs?.returnBlocked,
-        returnRouteSafe: obs?.returnRouteSafe,
-        safeRouteAvailable: obs?.safeRouteAvailable,
-        routeSafe: obs?.routeSafe,
-      });
-      if (returnProposal) {
-        candidates.push(returnProposal);
-      }
-    }
+  _evaluateIdleStage(_ctx: EvaluateContext): void {
+    // Tier 60 keeps only zero-lease silent gaze; post_threat_return and idle_pickup movement reflexes are removed.
   }
 
   _arbitrateMaintenanceAndPreemption(ctx: EvaluateContext): AutonomyEvaluateResult {
@@ -1692,7 +1716,10 @@ export class AutonomyStack {
     }
 
     if (ownerTier !== null && ownerTier !== undefined) {
-      if (!(bestTier < ownerTier)) {
+      if (
+        !(bestTier < ownerTier) ||
+        (ownerTier === AUTONOMY_TIERS.COMBAT_DEFENSE && bestTier > AUTONOMY_TIERS.VITAL_ESCAPE)
+      ) {
         return {
           accepted: false,
           proposal: null,

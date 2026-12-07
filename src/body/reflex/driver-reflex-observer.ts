@@ -1,16 +1,15 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { DriverSession, MineflayerDriverHost } from '../driver-types.js';
-import { isGhastCharging, isHighValueDrop } from '../../contracts/index.js';
+import { isGhastCharging } from '../../contracts/index.js';
 import { canWriteClientPacket, writeClientPacket } from '../protocol/protocol-adapter.js';
-import { dropApproachKey } from '../inventory/pickup.js';
 import { isEyeSubmerged, resolveBlockDropNames } from '../world/work-quote.js';
 import { TacticalContext } from '../world/tactical-context.js';
 import { planBreathEscape } from './breath-plan.js';
 import { createLocomotion, enchantsOf, geometryPoseOf, isItemLike, navTerrainOf } from './type-adapters.js';
 import { Locomotion, WorldGeometry } from '../navigation/index.js';
-import { cell, distance, key, offset, withinPickupBox } from '../navigation/terrain.js';
+import { cell, distance, key, offset } from '../navigation/terrain.js';
 import { chooseFood } from '../policies.js';
-import { computeVitalExitTimeoutMs } from '../autonomy/vital-policy.js';
+import { computeVitalExitTimeoutMs, isTier10VitalHazard } from '../autonomy/vital-policy.js';
 import { shouldAllowReflexEat } from '../autonomy/maintenance-policy.js';
 import { ANCHOR_KINDS, AUTONOMY_TIERS as T } from '../autonomy-stack.js';
 import { resolveAttackCooldownMs } from '../combat/melee.js';
@@ -21,7 +20,6 @@ import { isAggressiveEntity, isCreeperFusing, rangedMaxRangeFor } from '../comba
 import { isDeflectableProjectile, isHostileEntity, isNonCombatEntity, isPlayerEntity } from '../../policy/entity-policy.js';
 import { buildThreatSample, isRangedThreatEntity, readEntityStatusEffects, sampleHazardClouds, sampleHostileProjectiles } from '../world-query/index.js';
 import { equipmentSlots, handSlot, readAuthoritativeItems, safeDroppedItem } from '../inventory/player-slots.js';
-import { freeStorageFor } from '../inventory/capacity.js';
 import {
   COSMETIC_GAZE_MAX_STEP_RAD,
   COSMETIC_GAZE_TTL_MS,
@@ -509,30 +507,9 @@ export class DriverReflexObserver {
     };
   }
 
-  private returnPending(bot: ReflexBotLike): boolean {
-    if (this.driver.stopLatch.halted) return false;
-    const botPos = bot.entity?.position;
-    if (!botPos) return false;
-    const leash = this.activeLeash(bot);
-    if (!leash) return false;
-    const intentVal: unknown = typeof this.driver.autonomy.getReturnIntent === 'function'
-      ? this.driver.autonomy.getReturnIntent()
-      : Reflect.get(this.driver.autonomy, '_returnIntent');
-    const intent = isRecord(intentVal) ? intentVal : null;
-    const sameIntent = intent?.anchorKind === leash.kind && intent?.epoch === this.driver.epoch &&
-      intent?.stopGeneration === this.driver.stopGeneration && intent?.dimension === bot.game?.dimension;
-    const outsideLeash = typeof this.driver.autonomy.isWithinLeash === 'function'
-      ? !this.driver.autonomy.isWithinLeash(botPos, leash)
-      : distance(botPos, leash.pos) > (leash.radius ?? 0);
-    if (outsideLeash) {
-      const lastThreatRaw: unknown = Reflect.get(this.driver.autonomy, '_lastThreatAt');
-      const hasRecentThreat = typeof this.driver.autonomy.hasRecentThreat === 'function'
-        ? this.driver.autonomy.hasRecentThreat()
-        : typeof lastThreatRaw === 'number' && Number.isFinite(lastThreatRaw);
-      return Boolean(sameIntent || hasRecentThreat);
-    }
-    const range = Math.min(4, Math.max(1, Math.floor((leash.radius ?? 0) * 0.25) || 1));
-    return Boolean(sameIntent && intent?.inProgress && distance(botPos, leash.pos) > range);
+  private returnPending(_bot: ReflexBotLike): boolean {
+    // Tier 60 post_threat_return movement reflex is disabled.
+    return false;
   }
 
   private planDrowningEscape(motion: ReflexLocomotionLike): BreathEscapePlan {
@@ -904,71 +881,106 @@ export class DriverReflexObserver {
     { entities, recent, threatSample, idleCheckpoint, foregroundActive, returning, kit }: ApplyDefensePlanContext,
   ): CalmMaintenanceProposal | null {
     const pos = bot.entity?.position ?? { x: 0, y: 0, z: 0 };
+    const contactsById = new Map(plan.decision.snapshot.contacts.map((c) => [c.entity.id, c]));
+    const lastNonDrown = threatSample.damageWindow.lastNonDrowningDamageAt ?? threatSample.damageWindow.lastDamageAt ?? null;
+    const tookRecentDamage = Boolean(
+      threatSample.damageWindow.totalLoss > 0 &&
+      lastNonDrown != null &&
+      Number.isFinite(lastNonDrown) &&
+      threatSample.sampleAt - lastNonDrown <= 2500,
+    );
     const foregroundCalmGate = (e: CombatEntitySnapshot | null | undefined): boolean => {
       if (!foregroundActive) return true;
       if (!e) return false;
       if (recent.has(e.id)) return true;
-      if (e.name === 'creeper' && (e.fusing || distance(e.pos, pos) <= 4.5)) return true;
       const d = distance(e.pos, pos);
+      if (tookRecentDamage && d <= 8 && e.hasLineOfSight === true) return true;
+      if (e.name === 'creeper' && e.fusing && d <= 5.0) return true;
+      if (d <= 4.0 && e.hasLineOfSight === true) return true;
       if (e.isRanged || isRangedThreatEntity(e)) {
-        return (d <= 12 || threatSample.projectiles.length > 0) && e.hasLineOfSight === true;
+        const contact = contactsById.get(e.id);
+        const activelyShooting = Boolean(
+          contact?.drawing ||
+          threatSample.projectiles.some((p) => p.shooterId === e.id) ||
+          plan.decision.impacts.some((imp) => imp.kind === 'projectile'),
+        );
+        return activelyShooting && d <= 16 && e.hasLineOfSight === true;
       }
-      return d <= 4.0 && e.hasLineOfSight === true;
+      return false;
     };
+    const inCombat = Boolean(s.combat || s.combatPrepActive);
     const idleMaintenance = Boolean(idleCheckpoint) && !foregroundActive && !returning && !this.driver.stopLatch.halted &&
-      !s.activeWrite && !threatSample.damageWindow.totalLoss;
+      !s.activeWrite && !inCombat && !threatSample.damageWindow.totalLoss;
+    const isCreeperFuse = plan.reason === 'creeper_fuse' || plan.decision.emergency?.kind === 'creeper_fuse';
     const fuseControlledForEncounter = Boolean(
-      !s.combat && this.driver.autoDefend && plan.decision.controlled &&
-      (plan.reason === 'creeper_fuse' || plan.decision.emergency?.kind === 'creeper_fuse')
+      !inCombat && this.driver.autoDefend && plan.decision.controlled && isCreeperFuse,
     );
-    if (plan.action === 'equip_totem' && plan.slot != null && !bot.currentWindow && !this.driver.prepared) {
-      add(T.THREAT_RESPONSE, 'mc.equip', {
-        item: 'totem_of_undying', slot: plan.slot, destination: 'off-hand',
-      }, { urgent: true, safeOnly: true, reason: plan.reason ?? 'totem_emergency_swap' });
-    } else if (plan.action === 'deflect' && plan.entityId != null) {
-      add(T.THREAT_RESPONSE, 'mc.attack', {
-        entityId: plan.entityId, target: plan.targetName ?? 'fireball', mode: 'melee', radius: 5, maxHits: 1, timeoutMs: 1200,
-      }, { urgent: true, safeOnly: true, reason: plan.reason ?? 'deflect_projectile', targetId: plan.entityId });
-    } else if (plan.action === 'shield_block' && !fuseControlledForEncounter) {
-      add(T.THREAT_RESPONSE, 'mc.use', {
-        via: 'held', hand: 'off', gesture: 'hold', holdMs: plan.holdMs ?? 500, aim: plan.aim,
-      }, { urgent: true, safeOnly: true, reason: plan.reason ?? undefined, targetId: plan.targetId });
-    } else if ((plan.disposition === 'break_contact' || plan.disposition === 'take_cover') && !fuseControlledForEncounter && (plan.retreatTo || plan.awayFrom)) {
-      const distantUndergearedTravel = Boolean(
-        foregroundActive &&
-        plan.reason === 'undergeared' &&
-        !plan.decision.emergency &&
-        recent.size === 0 &&
-        threatSample.damageWindow.totalLoss === 0 &&
-        plan.decision.snapshot.contacts.every((c) => c.dist > (c.profile.ranged ? 12 : 6))
-      );
-      if (!distantUndergearedTravel) {
-        add(T.THREAT_RESPONSE, 'mc.move', {
-          ...(plan.retreatTo ? { to: plan.retreatTo } : { awayFrom: plan.awayFrom, distance: 8 }),
-          route: plan.defensiveEditAllowed ? 'wilderness' : 'safe',
-          maxPlace: plan.defensiveEditAllowed ? (this.driver.profile?.defensiveEditAllowance ?? 0) : 0,
-          timeoutMs: 6000,
-        }, {
-          urgent: true, bypassWorkLeash: true, rangedOrigins: plan.rangedOrigins,
-          preferCover: Boolean(plan.rangedOrigins?.length || plan.disposition === 'take_cover'), reason: plan.reason ?? undefined, targetId: plan.targetId,
-        });
-      }
-    } else if (plan.disposition === 'equip_shield' && plan.slot != null && !bot.currentWindow && !this.driver.prepared && !s.combat) {
-      const args: UnknownRecord = { slot: plan.slot, destination: 'off-hand' };
-      if (plan.reason === 'ranged_need_shield' || plan.reason === 'combat_need_shield') {
-        const target = entities.find(e => e.id === plan.targetId);
-        if (!foregroundActive || !target || foregroundCalmGate(target)) {
-          add(T.THREAT_RESPONSE, 'mc.equip', args, { safeOnly: true, urgent: true, targetId: plan.targetId, reason: plan.reason });
+    // Tier 20 keeps ONLY 3 instant lifesavers (never preempting active Tier 30 combat):
+    // 1) totem_emergency_swap, 2) deflect_* (ghast fireball), 3) non-combat creeper_fuse shield/evade (range: 0.25).
+    if (!inCombat) {
+      if (plan.action === 'equip_totem' && plan.slot != null && !bot.currentWindow && !this.driver.prepared) {
+        add(T.THREAT_RESPONSE, 'mc.equip', {
+          item: 'totem_of_undying', slot: plan.slot, destination: 'off-hand',
+        }, { urgent: true, safeOnly: true, reason: plan.reason ?? 'totem_emergency_swap' });
+      } else if (plan.action === 'deflect' && plan.entityId != null) {
+        add(T.THREAT_RESPONSE, 'mc.attack', {
+          entityId: plan.entityId, target: plan.targetName ?? 'fireball', mode: 'melee', radius: 5, maxHits: 1, timeoutMs: 1200,
+        }, { urgent: true, safeOnly: true, reason: plan.reason ?? 'deflect_projectile', targetId: plan.entityId });
+      } else if (isCreeperFuse && !fuseControlledForEncounter) {
+        const fuseTarget = entities.find(e => e.id === plan.targetId) ?? entities.find(e => e.fusing);
+        if (!foregroundActive || !fuseTarget || foregroundCalmGate(fuseTarget)) {
+          if (plan.action === 'shield_block') {
+            add(T.THREAT_RESPONSE, 'mc.use', {
+              via: 'held', hand: 'off', gesture: 'hold', holdMs: plan.holdMs ?? 500, aim: plan.aim,
+            }, { urgent: true, safeOnly: true, reason: 'creeper_fuse', targetId: plan.targetId });
+          } else if (plan.retreatTo || plan.awayFrom) {
+            add(T.THREAT_RESPONSE, 'mc.move', {
+              ...(plan.retreatTo ? { to: plan.retreatTo, range: 0.25 } : { awayFrom: plan.awayFrom, distance: 8 }),
+              route: 'safe',
+              maxBreak: 0,
+              maxPlace: 0,
+              allowParkour: false,
+              allowLongParkour: false,
+              timeoutMs: 1500,
+            }, {
+              urgent: true, safeOnly: true, bypassWorkLeash: true, reason: 'creeper_fuse', targetId: plan.targetId,
+            });
+          }
         }
-      } else if (idleMaintenance || (!foregroundActive && plan.decision.snapshot.contacts.length)) {
-        return { id: 'mc.equip', args, extra: { safeOnly: true, urgent: false, reason: plan.reason ?? undefined, ruleId: 'reflex_equip_shield' } };
+      } else if (plan.disposition === 'equip_shield' && plan.slot != null && !bot.currentWindow && !this.driver.prepared && idleMaintenance && !plan.decision.snapshot.contacts.length) {
+        return {
+          id: 'mc.equip',
+          args: { slot: plan.slot, destination: 'off-hand' },
+          extra: { safeOnly: true, urgent: false, reason: plan.reason ?? 'calm_equip_shield', ruleId: 'reflex_equip_shield' },
+        };
       }
     }
-    if ((plan.disposition === 'fight' || fuseControlledForEncounter) && this.driver.autoDefend && !s.combat) {
-      const target = entities.find(e => e.id === plan.targetId) ?? entities.find(e => e.fusing);
+    // Route both fight AND unarmed/low-HP/outmatched escape dispositions into unified Tier 30 CombatEncounter
+    // (shield equip, kiting, and isEscapeDisposition withdrawal all execute inside one sovereign Tier 30 lease).
+    const isEscapePlan = plan.disposition === 'break_contact' || plan.disposition === 'take_cover';
+    const escapeNeedsEncounter = Boolean(
+      isEscapePlan &&
+      !isCreeperFuse &&
+      plan.decision.sawDanger &&
+      (
+        recent.size > 0 ||
+        tookRecentDamage ||
+        plan.decision.impacts.some((imp) => imp.kind === 'projectile' || imp.ms <= 2000) ||
+        plan.decision.snapshot.contacts.some((c) => !c.huntOnly && (
+          (c.dist <= 6 && c.los) ||
+          (c.profile.ranged && c.los && (c.drawing || threatSample.projectiles.length > 0))
+        ))
+      ),
+    );
+    if ((plan.disposition === 'fight' || fuseControlledForEncounter || escapeNeedsEncounter) && this.driver.autoDefend && !inCombat) {
+      const target =
+        entities.find(e => e.id === plan.targetId) ??
+        entities.find(e => e.fusing) ??
+        entities.find(e => recent.has(e.id)) ??
+        entities.find(e => !isPlayerEntity(e) && !isNonCombatEntity(e) && (e.hasLineOfSight === true || distance(pos, e.pos) <= 6));
       if (target && !isPlayerEntity(target) && !isNonCombatEntity(target) &&
           !(target.name === 'ender_dragon' && (foregroundActive || distance(pos, target.pos) > 6)) &&
-          (target.hasLineOfSight === true || recent.has(target.id) || target.fusing) && foregroundCalmGate(target)) {
+          (target.hasLineOfSight === true || recent.has(target.id) || target.fusing || escapeNeedsEncounter) && foregroundCalmGate(target)) {
         const rangedCapable = Boolean(kit.hasRangedWeapon && kit.hasAmmo);
         add(T.COMBAT_DEFENSE, 'mc.attack',
           {
@@ -976,9 +988,15 @@ export class DriverReflexObserver {
             radius: Math.min(32, Math.max(12, Math.ceil(distance(pos, target.pos) + 4))),
             maxHits: 12, timeoutMs: 8000,
           },
-          { targetId: target.id, target: target.name, reason: plan.reason ?? undefined, ...(rangedCapable && { rangedCapable: true }) });
+          {
+            targetId: target.id,
+            target: target.name,
+            reason: plan.reason ?? undefined,
+            ...(rangedCapable && { rangedCapable: true }),
+            ...((escapeNeedsEncounter || fuseControlledForEncounter) && { lifeSaving: true }),
+          });
       }
-    } else if (plan.disposition === 'equip_armor' && plan.slot != null && idleMaintenance && !s.combat) {
+    } else if (plan.disposition === 'equip_armor' && plan.slot != null && idleMaintenance && !inCombat) {
       const dest = plan.equipSlot === 'chest' ? 'torso' : plan.equipSlot;
       const fallbackName: unknown = Reflect.get(plan, 'name');
       const armorItem = plan.itemName ?? (typeof fallbackName === 'string' ? fallbackName : undefined);
@@ -1015,17 +1033,11 @@ export class DriverReflexObserver {
     const owner = this.activeReflexOwner(s);
     const foregroundActive = Boolean(owner.foregroundActive);
     const { hazard, breath } = this.sampleReflexMotion(motion);
-    const isPortalBlock = (b: { name?: string; isPortal?: boolean } | null | undefined) =>
-      Boolean(b?.isPortal || b?.name === 'end_portal' || b?.name === 'nether_portal' || b?.name === 'end_gateway');
-    const intentionalPortal = Boolean(
-      foregroundActive &&
-      (hazard === 'portal' || hazard === 'hazard_block') &&
-      (isPortalBlock(t.at(feet)) || isPortalBlock(t.at(cell(motion.eye()))) || isPortalBlock(t.at({ x: feet.x, y: feet.y - 1, z: feet.z }))),
-    );
-    if (hazard && !intentionalPortal) {
-      this.proposeVital(candidates, motion, hazard, breath);
+    const fatalHazard = isTier10VitalHazard(hazard) ? hazard : null;
+    if (fatalHazard) {
+      this.proposeVital(candidates, motion, fatalHazard, breath);
       if (!candidates.size) return null;
-    } else if (!hazard) {
+    } else {
       const pinnedTarget = intent?.targetId != null ? entities.find(e => e.id === intent.targetId) : null;
       if (intent?.targetId != null && !pinnedTarget) return null;
       const { plan, kit } = this.planDefense(s, bot, now, entities, recent, threatSample);
@@ -1450,7 +1462,8 @@ export class DriverReflexObserver {
     s._seenCloseHostiles = currentCloseHostiles;
     s._seenFusingCreepers = currentFusingCreepers;
     const { hazard, breath } = this.sampleReflexMotion(motion);
-    if (!forceEval && !hazard && !waterEntered && !vitalsChanged && !damageBypass && !nearMutationBypass && !sectionChanged &&
+    const fatalHazard = isTier10VitalHazard(hazard) ? hazard : null;
+    if (!forceEval && !fatalHazard && !waterEntered && !vitalsChanged && !damageBypass && !nearMutationBypass && !sectionChanged &&
         !spawnChanged && !hasNewCloseHostile && !hasNewFusingCreeper && !playerGazePending && sinceEval >= 0 && sinceEval < effectiveIntervalMs) {
       this._sampleTactical(s, bot, t, now, s.lastThreatSample, dropsWithin6, sectionRevNow);
       return;
@@ -1527,19 +1540,9 @@ export class DriverReflexObserver {
     const owner = this.activeReflexOwner(s);
     const foregroundActive = Boolean(owner.foregroundActive);
     const returning = !foregroundActive && owner.activeSlotTier !== T.COGNITIVE_TASK && this.returnPending(bot);
-    const feetCell = cell(motion.feet);
-    const isPortalBlock = (b: { name?: string; isPortal?: boolean } | null | undefined) =>
-      Boolean(b?.isPortal || b?.name === 'end_portal' || b?.name === 'nether_portal' || b?.name === 'end_gateway');
-    const intentionalPortal = Boolean(
-      foregroundActive &&
-      (hazard === 'portal' || hazard === 'hazard_block') &&
-      (isPortalBlock(t.at(feetCell)) ||
-        isPortalBlock(t.at(cell(motion.eye()))) ||
-        isPortalBlock(t.at({ x: feetCell.x, y: feetCell.y - 1, z: feetCell.z }))),
-    );
-    if (hazard && !intentionalPortal) {
+    if (fatalHazard) {
       this.cancelSmoothGaze(s);
-      this.proposeVital(candidates, motion, hazard, breath);
+      this.proposeVital(candidates, motion, fatalHazard, breath);
     }
     if (!candidates.has(T.VITAL_ESCAPE)) {
       const pos = botPos;
@@ -1623,31 +1626,7 @@ export class DriverReflexObserver {
         !threatSample.threats.some((th) => Boolean(th.hasLineOfSight) || (typeof th.reachDistance === 'number' && th.reachDistance <= 8)) && !threatSample.damageWindow.totalLoss;
       const self = this;
       if (idleReady) candidates.idleChoices = (function* (): Generator<ReflexProposalLike, void, unknown> {
-        const anchors = self.foregroundAnchors(s, now);
-        const priority = (drop: TrackedDropCandidate): number => (isHighValueDrop(drop.item) ? 0 : 1);
-        dropsWithin6.sort((a, b) => priority(a) - priority(b) || a.distance - b.distance || a.id - b.id);
-        for (const drop of dropsWithin6) {
-          if (withinPickupBox(pos, drop.pos, botEntity.width, botEntity.height)) continue;
-          const attributed = drop.distance <= 3 && anchors.some(anchor =>
-            (s.attributedDrops.get(drop.id) === anchor || (anchor.itemNames?.has(drop.item) && distance(drop.pos, anchor.targetPos) <= 2.5)) &&
-            distance(pos, anchor.pos ?? anchor.targetPos) <= 3 && distance(drop.pos, anchor.targetPos) <= 3);
-          if (!isHighValueDrop(drop.item) && !attributed) continue;
-          const dropCapacity = freeStorageFor(self.driver.ledger, { ...drop, name: drop.item }, self.driver.data);
-          if (dropCapacity < drop.count) continue;
-          const dropSpawnKey = s.entitySpawnKeys.get(drop.id) ?? (drop.spawnSeq != null ? String(drop.spawnSeq) : String(drop.id));
-          const dropApproach = dropApproachKey(t, pos, drop.pos);
-          yield {
-            id: 'mc.move',
-            args: { entityId: drop.id, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 3000 },
-            targetId: drop.id,
-            dropPos: drop.pos,
-            dropSpawnKey, dropApproach: typeof dropApproach === 'string' ? dropApproach : null, dropCapacity,
-            item: drop.item,
-            radius: attributed ? 3 : 6,
-            safeOnly: true,
-            ruleId: 'idle_pickup',
-          };
-        }
+        // Tier 60 keeps ONLY zero-lease, non-blocking silent gaze (startSmoothGaze); idle_pickup and post_threat_return moves are removed.
         const pose = geometryPoseOf(self.driver);
         playersWithin12.sort((a, b) => a.d - b.d);
         const sincePlayerLos = now - (s.lastPlayerLosScanAt ?? -Infinity);

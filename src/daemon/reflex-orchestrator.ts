@@ -102,6 +102,21 @@ export interface ReflexOrchestratorHost extends DaemonRuntimeView {
 
 const NON_FATAL_SUSPEND_COOLDOWN_MS = 1500;
 
+/** Strict unidirectional priority: Tier 30 combat may ONLY be preempted by Tier 10 fatal hazards. */
+function canPreemptTier(incomingTier: number, activeTier: number): boolean {
+  if (activeTier === AUTONOMY_TIERS.COMBAT_DEFENSE && incomingTier > AUTONOMY_TIERS.VITAL_ESCAPE) {
+    return false;
+  }
+  return incomingTier < activeTier;
+}
+
+function canQueueOverTransition(incomingTier: number, transitionTier: number): boolean {
+  if (transitionTier === AUTONOMY_TIERS.COMBAT_DEFENSE && incomingTier > AUTONOMY_TIERS.VITAL_ESCAPE) {
+    return false;
+  }
+  return incomingTier <= transitionTier;
+}
+
 export class ReflexOrchestrator {
   private readonly host: ReflexOrchestratorHost;
   _activeReflex: { lease: BodyLease; settled: Promise<void>; silent: boolean; urgent?: boolean } | null = null;
@@ -341,6 +356,16 @@ export class ReflexOrchestrator {
     if (typeof id !== 'string' || typeof tier !== 'number' || !Number.isFinite(tier)) return null;
     if (!args) return null;
     if (capabilities.get(id)?.kind !== 'write') return null;
+    // Tier 10 VITAL_ESCAPE only permits the four true fatal hazards (lava/fire/suffocation/drowning).
+    if (tier === AUTONOMY_TIERS.VITAL_ESCAPE && (!hazard || !FATAL_HAZARDS.has(hazard))) return null;
+    // Tier 60 IDLE_AUTONOMY never initiates movement reflexes (idle_pickup / post_threat_return).
+    const rawRuleId = unwrapped.ruleId ?? payload.ruleId;
+    if (
+      tier === AUTONOMY_TIERS.IDLE_AUTONOMY &&
+      (id === 'mc.move' || rawRuleId === 'idle_pickup' || rawRuleId === 'post_threat_return')
+    ) {
+      return null;
+    }
 
     const posCandidate = unwrapped.pos ?? payload.pos;
     const reason = asString(unwrapped.reason ?? payload.reason);
@@ -593,7 +618,7 @@ export class ReflexOrchestrator {
       ) {
         return;
       }
-      if (intent.tier <= activeTransition.tier) {
+      if (canQueueOverTransition(intent.tier, activeTransition.tier)) {
         this.enqueueReflex(intent, payload);
       }
       return;
@@ -621,7 +646,7 @@ export class ReflexOrchestrator {
         if (!intent) return;
         const nowTransition = this._reflexTransition;
         if (nowTransition) {
-          if (intent.tier <= nowTransition.tier) this.enqueueReflex(intent, { ...payload, ...intent });
+          if (canQueueOverTransition(intent.tier, nowTransition.tier)) this.enqueueReflex(intent, { ...payload, ...intent });
           return;
         }
         const currentLease = arbiter.lease;
@@ -651,7 +676,7 @@ export class ReflexOrchestrator {
         resampledThreatPreSuspend = true;
         const nowTransition = this._reflexTransition;
         if (nowTransition) {
-          if (intent.tier <= nowTransition.tier) this.enqueueReflex(intent, { ...payload, ...intent });
+          if (canQueueOverTransition(intent.tier, nowTransition.tier)) this.enqueueReflex(intent, { ...payload, ...intent });
           return;
         }
         const currentLease = arbiter.lease;
@@ -709,9 +734,6 @@ export class ReflexOrchestrator {
         reasonStr === 'cornered_counter' ||
         reasonStr === 'totem_emergency_swap' ||
         reasonStr === 'projectile' ||
-        reasonStr === 'ranged_need_shield' ||
-        reasonStr === 'combat_need_shield' ||
-        reasonStr === 'equip_shield' ||
         reasonStr.startsWith('deflect_') ||
         (intent.tier === AUTONOMY_TIERS.THREAT_RESPONSE && intent.id === 'mc.use') ||
         (intent.tier === AUTONOMY_TIERS.BODY_MAINTENANCE && intent.urgent === true && reasonStr !== 'calm_eat');
@@ -757,7 +779,7 @@ export class ReflexOrchestrator {
         if (!freshQueued) return false;
         if (
           !intent ||
-          freshQueued.tier < intent.tier ||
+          canPreemptTier(freshQueued.tier, intent.tier) ||
           (freshQueued.tier === intent.tier && (freshQueued.sampleAt ?? 0) >= (intent.sampleAt ?? 0))
         ) {
           intent = freshQueued;
@@ -814,7 +836,7 @@ export class ReflexOrchestrator {
       ) {
         return;
       }
-      if (!intent.nonPreemptible && this._queuedReflex && this._queuedReflex.intent.tier < intent.tier) {
+      if (!intent.nonPreemptible && this._queuedReflex && canPreemptTier(this._queuedReflex.intent.tier, intent.tier)) {
         return;
       }
       own = arbiter.acquire('reflex', intent.epoch, intent.tier, {
@@ -827,10 +849,10 @@ export class ReflexOrchestrator {
     } finally {
       const queuedAfter = !own ? this._queuedReflex : null;
       const preemptWithHigher =
-        own && !own.nonPreemptible && this._queuedReflex && this._queuedReflex.intent.tier < own.tier
+        own && !own.nonPreemptible && this._queuedReflex && canPreemptTier(this._queuedReflex.intent.tier, own.tier)
           ? this._queuedReflex
           : null;
-      if (!own || preemptWithHigher || (this._queuedReflex && this._queuedReflex.intent.tier >= own.tier)) {
+      if (!own || preemptWithHigher || (this._queuedReflex && !canPreemptTier(this._queuedReflex.intent.tier, own.tier))) {
         this._queuedReflex = null;
       }
       if (this._reflexTransition === transition) this._reflexTransition = null;
@@ -1188,11 +1210,7 @@ export class ReflexOrchestrator {
           }
         });
       }
-      const skipCooldown =
-        activeIntent.id === 'mc.equip' &&
-        (activeIntent.reason === 'ranged_need_shield' ||
-          activeIntent.reason === 'combat_need_shield' ||
-          activeIntent.reason === 'equip_shield');
+      const skipCooldown = false;
       const activeTargetId = activeIntent.targetId ?? (activeIntent.args as { entityId?: unknown } | undefined)?.entityId ?? null;
       this.resumePausedLeaseIfIdle({ skipCooldown, targetId: activeTargetId });
       if (remark && this.host.getEpoch() === activeIntent.epoch) {

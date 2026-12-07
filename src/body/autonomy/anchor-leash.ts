@@ -1,5 +1,4 @@
 import { ERROR_CODES as E, ContractError } from '../../contracts/index.js';
-import { AUTONOMY_TIERS } from './stop-latch.js';
 import type {
   AnchorEntry,
   AnchorInput,
@@ -10,7 +9,6 @@ import type {
   AutonomyObservation,
   BlockedReturn,
   ClearWorkStateOptions,
-  DamageEventLike,
   LeashEntry,
   LeashLike,
   LeashScope,
@@ -235,226 +233,15 @@ export class AnchorLeashManager {
     return null;
   }
 
-  armReturnIntent(leash: LeashEntry | null | undefined, { now, epoch, stopGeneration, profile, dimension }: ArmReturnIntentOptions = {}): void {
-    if (!leash || this._host.stopLatch.halted) return;
-    this._returnIntent = {
-      anchorKind: leash.kind,
-      anchorPos: copyPoint(leash.pos),
-      radius: leash.radius,
-      epoch,
-      stopGeneration,
-      profile: profile ?? null,
-      dimension: dimension ?? null,
-      lifecycleSeq: this._host.stopLatch._lifecycleSeq ?? 0,
-      commandSeq: this._host.stopLatch._commandSeq ?? 0,
-      armedAt: now,
-      threatClearedAt: null,
-      inProgress: this._returnIntent?.anchorKind === leash.kind ? Boolean(this._returnIntent.inProgress) : false,
-    };
+  armReturnIntent(_leash: LeashEntry | null | undefined, _opts: ArmReturnIntentOptions = {}): void {
+    // Tier 60 post_threat_return movement reflex is disabled; retain no-op signature for external compatibility.
+    this._returnIntent = null;
   }
 
   evaluatePostThreatReturn(obs: AutonomyObservation = {}): PostThreatReturnProposal | null {
+    // Tier 60 only permits zero-lease silent gaze; keep signal sync & null return for compatibility with daemon-core / tests.
     this._host.syncExternalSignals(obs);
-    if (this._host.stopLatch.halted || this._host.readinessState === 'recovering') {
-      this._returnIntent = null;
-      return null;
-    }
-    const threatSample = obs?.threatSample ?? null;
-    const epoch = obs?.epoch !== undefined ? obs.epoch : this._host.epoch;
-    const stopGeneration = obs?.stopGeneration !== undefined ? obs.stopGeneration : this._host.stopLatch.stopGeneration;
-    if (epoch !== this._host.epoch || stopGeneration !== this._host.stopLatch.stopGeneration) {
-      this._returnIntent = null;
-      return null;
-    }
-    const hp = obs?.hp ?? obs?.health ?? threatSample?.hp ?? threatSample?.health;
-    if (obs?.dead === true || (typeof hp === 'number' && Number.isFinite(hp) && hp <= 0)) {
-      this._returnIntent = null;
-      return null;
-    }
-    if (obs?.returnBlocked === true || obs?.returnRouteSafe === false || obs?.safeRouteAvailable === false || obs?.routeSafe === false) {
-      this._returnIntent = null;
-      return null;
-    }
-    const ownerTier = obs?.activeSlotTier ?? obs?.currentOwnerTier ?? null;
-    const foregroundActive = Boolean(obs?.foregroundActive);
-    const allowExistingInProgress = Boolean(obs?._allowExistingInProgress && this._returnIntent?.inProgress === true && !foregroundActive);
-    if ((foregroundActive || ownerTier === AUTONOMY_TIERS.COGNITIVE_TASK) && !allowExistingInProgress) {
-      return null;
-    }
-
-    const now = obs?.sampleAt ?? obs?.now ?? threatSample?.sampleAt ?? Date.now();
-    const profile = obs?.profile ?? obs?.worldProfile ?? threatSample?.scope?.profile ?? this._host.worldProfile;
-    const dimension = obs?.dimension ?? threatSample?.scope?.dimension ?? this._host.dimension;
-    const leash = this.resolveActiveLeash({ profile, dimension, epoch, stopGeneration });
-    if (!leash) {
-      this._returnIntent = null;
-      return null;
-    }
-
-    const pos = obs?.pos ?? threatSample?.pos ?? null;
-    if (!isValidPoint(pos)) return null;
-
-    const threats = obs?.threats ?? threatSample?.threats ?? [];
-    const dw = obs?.damageWindow ?? threatSample?.damageWindow ?? null;
-    const hasExplicitNonDrowning = Boolean(dw && Object.hasOwn(dw, 'lastNonDrowningDamageAt'));
-    const recentDamageAt = hasExplicitNonDrowning
-      ? (dw?.lastNonDrowningDamageAt ?? null)
-      : (dw?.lastDamageAt ?? null);
-    const stableWindowMs = typeof obs?.stableWindowMs === 'number' && Number.isFinite(obs.stableWindowMs) && obs.stableWindowMs >= 0
-      ? obs.stableWindowMs
-      : RETURN_STABLE_WINDOW_MS;
-    const isDrowningVital = obs?.vital?.hazard === 'drowning';
-    if (isDrowningVital && Number.isFinite(now)) {
-      this._lastDrowningVitalAt = now;
-    }
-    const dwEntries = Array.isArray(dw?.events) ? dw.events : (Array.isArray(dw?.entries) ? dw.entries : null);
-    const recentEntries = !hasExplicitNonDrowning && dwEntries && Number.isFinite(now)
-      ? dwEntries.filter((e: DamageEventLike) => typeof e?.at === 'number' && Number.isFinite(e.at) && now >= e.at && now - e.at < stableWindowMs)
-      : null;
-    const allRecentEntriesDrowning = Boolean(
-      recentEntries &&
-      recentEntries.length > 0 &&
-      recentEntries.every((e: DamageEventLike) => e.cause === 'drowning')
-    );
-    const suppressedLegacyDrowningDamage = Boolean(
-      !hasExplicitNonDrowning &&
-      (
-        allRecentEntriesDrowning ||
-        (typeof this._lastDrowningVitalAt === 'number' &&
-          Number.isFinite(this._lastDrowningVitalAt) &&
-          typeof recentDamageAt === 'number' &&
-          Number.isFinite(recentDamageAt) &&
-          recentDamageAt <= this._lastDrowningVitalAt + 250 &&
-          (threats?.length ?? 0) === 0)
-      )
-    );
-    const hasRecentDamage =
-      !isDrowningVital &&
-      !suppressedLegacyDrowningDamage &&
-      typeof recentDamageAt === 'number' &&
-      Number.isFinite(recentDamageAt) &&
-      Number.isFinite(now) &&
-      now >= recentDamageAt &&
-      now - recentDamageAt < stableWindowMs;
-    const shouldArmThreat =
-      obs?.inThreat === true ||
-      Boolean(obs?.vital && !isDrowningVital) ||
-      hasRecentDamage;
-    const hasOngoingThreat =
-      shouldArmThreat ||
-      isDrowningVital ||
-      (Array.isArray(threats) && threats.length > 0);
-
-    if (shouldArmThreat) {
-      this._lastThreatAt = now;
-      this.armReturnIntent(leash, { now, epoch, stopGeneration, profile, dimension });
-      return null;
-    }
-    if (hasOngoingThreat) {
-      if (
-        this._returnIntent &&
-        this._returnIntent.anchorKind === leash.kind &&
-        this._returnIntent.epoch === epoch &&
-        this._returnIntent.stopGeneration === stopGeneration
-      ) {
-        this._returnIntent.threatClearedAt = null;
-      }
-      return null;
-    }
-
-    const returnRange = typeof obs?.returnRange === 'number' && Number.isFinite(obs.returnRange) && obs.returnRange >= 0
-      ? obs.returnRange
-      : Math.min(4, Math.max(1, Math.floor(leash.radius * 0.25) || 1));
-    const distToAnchor = pointDistance(pos, leash.pos);
-    const outsideLeash = !isWithinLeash(pos, leash);
-    const inProgress = Boolean(
-      this._returnIntent?.inProgress &&
-      this._returnIntent.anchorKind === leash.kind &&
-      this._returnIntent.epoch === epoch &&
-      this._returnIntent.stopGeneration === stopGeneration
-    );
-
-    if (distToAnchor <= returnRange || (!outsideLeash && !inProgress && obs?.forceReturn !== true)) {
-      if (distToAnchor <= returnRange || !outsideLeash) {
-        this._returnIntent = null;
-      }
-      return null;
-    }
-
-    const sectionRev =
-      obs?.localSectionRev ??
-      threatSample?.scope?.localSectionRev ??
-      obs?.sectionRev ??
-      obs?.terrainRev ??
-      threatSample?.scope?.sectionRev ??
-      0;
-    const cellKey = toCellKey(pos);
-    if (
-      this._blockedReturn &&
-      now < this._blockedReturn.until &&
-      this._blockedReturn.epoch === epoch &&
-      this._blockedReturn.sectionRev === sectionRev &&
-      this._blockedReturn.cellKey === cellKey &&
-      this._blockedReturn.anchorKind === leash.kind
-    ) {
-      return null;
-    }
-    this._blockedReturn = null;
-
-    const explicitClearedAt = typeof obs?.threatClearedAt === 'number' && Number.isFinite(obs.threatClearedAt)
-      ? obs.threatClearedAt
-      : (typeof obs?.lastThreatAt === 'number' && Number.isFinite(obs.lastThreatAt) ? obs.lastThreatAt : null);
-    const hasMatchingReturnIntent = Boolean(
-      this._returnIntent &&
-      this._returnIntent.anchorKind === leash.kind &&
-      this._returnIntent.epoch === epoch &&
-      this._returnIntent.stopGeneration === stopGeneration
-    );
-    const hasThreatHistory = Boolean(
-      hasMatchingReturnIntent ||
-      explicitClearedAt !== null ||
-      (typeof this._lastThreatAt === 'number' && Number.isFinite(this._lastThreatAt)) ||
-      obs?.hasThreatHistory === true
-    );
-    if (!hasThreatHistory) {
-      return null;
-    }
-    if (!hasMatchingReturnIntent) {
-      this.armReturnIntent(leash, { now, epoch, stopGeneration, profile, dimension });
-    }
-    const intent = this._returnIntent;
-    if (!intent) return null;
-    if (intent.threatClearedAt === null) {
-      intent.threatClearedAt = explicitClearedAt ?? now;
-    }
-    const refClearedAt = explicitClearedAt ?? intent.threatClearedAt;
-    if (Number.isFinite(now) && typeof refClearedAt === 'number' && Number.isFinite(refClearedAt) && now - refClearedAt < stableWindowMs) {
-      return null;
-    }
-
-    intent.inProgress = true;
-    return {
-      kind: 'autonomy_proposal',
-      ruleId: 'post_threat_return',
-      tier: AUTONOMY_TIERS.IDLE_AUTONOMY,
-      id: 'mc.move',
-      action: 'mc.move',
-      args: {
-        to: copyPoint(leash.pos),
-        range: returnRange,
-        route: 'safe',
-        maxBreak: 0,
-        maxPlace: 0,
-        timeoutMs: 6000,
-      },
-      safeOnly: true,
-      allowEdit: false,
-      anchorKind: leash.kind,
-      anchorPos: copyPoint(leash.pos),
-      leashRadius: leash.radius,
-      epoch,
-      stopGeneration,
-      sampleAt: Number.isFinite(now) ? now : null,
-    };
+    this._returnIntent = null;
+    return null;
   }
 }
