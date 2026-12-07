@@ -446,38 +446,45 @@ test('MLG (c): Real-wrapper DaemonCore + MineflayerAdapter + MineflayerDriver pr
   core.execState.active = { id: 'fg-job', lease: fgLease, stopping: false, done: Promise.resolve({}), cancel: () => core.arbiter.revoke(fgLease, { reason: 'preempted' }) };
 
   // Start falling with forward control still held; verify mid-air forcedMove without lease preserves ping/tpsAt telemetry
-  const fw = driver.session.fallWater;
   const t0 = Date.now();
-  fw.pings = [{ at: t0, ms: 15 }];
-  fw.tpsAt = t0;
-  bot.emit('forcedMove');
-  assert.equal(fw.pings.length, 1, 'forcedMove without lease must not wipe pings');
-  assert.equal(fw.tpsAt, t0, 'forcedMove without lease must not wipe tpsAt');
-  fw.tick(t0);
-  bot.entity.position = v3(0.5, 72, 0.5);
-  bot.entity.velocity = v3(0, -0.7, 0);
+  t.mock.timers.enable({ apis: ['Date'], now: t0 });
+  try {
+    const fw = driver.session.fallWater;
+    fw.pings = [{ at: t0, ms: 15 }];
+    fw.tpsAt = t0;
+    bot.emit('forcedMove');
+    assert.equal(fw.pings.length, 1, 'forcedMove without lease must not wipe pings');
+    assert.equal(fw.tpsAt, t0, 'forcedMove without lease must not wipe tpsAt');
+    fw.tick(Date.now());
+    bot.entity.position = v3(0.5, 72, 0.5);
+    bot.entity.velocity = v3(0, -0.7, 0);
 
-  // First falling tick requests preempt on DaemonCore (which calls stopControls())
-  fw.tick(t0 + 50);
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(fgAborted, true, 'foreground job must be preempted');
-  assert.equal(keys.size, 0, 'stopControls must clear held control keys');
-  assert.notEqual(fw.controller.phase, 'done', 'stopControls must NOT kill armed FallWaterReflex');
+    // First falling tick requests preempt on DaemonCore (which calls stopControls())
+    t.mock.timers.setTime(t0 + 50);
+    fw.tick(Date.now());
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fgAborted, true, 'foreground job must be preempted');
+    assert.equal(keys.size, 0, 'stopControls must clear held control keys');
+    assert.notEqual(fw.controller.phase, 'done', 'stopControls must NOT kill armed FallWaterReflex');
 
-  // Next falling tick acquires real FallWaterLease and proactively equips water_bucket from slot 38
-  const tPrep = Date.now();
-  const prepReport = fw.tick(tPrep);
-  assert.equal(prepReport.action, 'prepare');
-  assert.ok(fw.lease, 'FallWaterReflex must acquire real FallWaterLease');
-  assert.equal(bot.quickBarSlot, 2);
-  assert.ok(writes.some(w => w.type === 'held_item_slot' && w.data.slotId === 2));
+    // Next falling tick acquires real FallWaterLease and proactively equips water_bucket from slot 38
+    t.mock.timers.setTime(t0 + 100);
+    const prepReport = fw.tick(Date.now());
+    assert.equal(prepReport.action, 'prepare');
+    assert.ok(fw.lease, 'FallWaterReflex must acquire real FallWaterLease');
+    assert.equal(bot.quickBarSlot, 2);
+    assert.ok(writes.some(w => w.type === 'held_item_slot' && w.data.slotId === 2));
 
-  // Fall into 4m reach above y=64 -> pours water via real use_item packet
-  bot.entity.position = v3(0.5, 65.8, 0.5);
-  bot.entity.velocity = v3(0, -0.7, 0);
-  const pourReport = fw.tick(Date.now());
-  assert.equal(pourReport.action, 'pour');
-  assert.ok(writes.some(w => w.type === 'use_item'));
+    // Fall into 4m reach above y=64 -> pours water via real use_item packet
+    bot.entity.position = v3(0.5, 65.8, 0.5);
+    bot.entity.velocity = v3(0, -0.7, 0);
+    t.mock.timers.setTime(t0 + 150);
+    const pourReport = fw.tick(Date.now());
+    assert.equal(pourReport.action, 'pour');
+    assert.ok(writes.some(w => w.type === 'use_item'));
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('MLG (d): LAN missing player_info fallback timing, dropped fallWaterLevel mismatch, and mid-air forcedMove recovery', () => {

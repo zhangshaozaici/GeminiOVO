@@ -266,78 +266,83 @@ export async function run(params = {}, ctx = {}) {
     let smeltStation = null;
     const placedStations = [];
     let smeltFurnaceEmpty = false;
-    try {
-      for (const step of plan) {
-        if (budget?.nearLimit?.(4, 6)) return finish('budget_slice');
-        if (step.place) {
-          const placed = await helpers.placeStation(step.place, snap);
-          if (!placed.ok) return finish(placed.reason, placed.effects ?? effects);
-          if (placed.placed && placed.pos) placedStations.push({ pos: placed.pos, item: step.place });
-          if (step.place === 'crafting_table') tablePos = placed.pos;
-          else smeltStation = placed.pos;
-          snap = placed.snap;
-          continue;
-        }
-        if (step.smelt) {
-          const smelt = await run({ method: 'smelt', item: step.item, input: step.smelt.input, fuelItem: step.smelt.fuel, count: step.count,
-            ...(smeltStation && { stationPos: smeltStation }), autoPlaceFurnace: false, keepStation: true, useTable,
-            ...(params.maxPolls && { maxPolls: params.maxPolls }), ...(params.pollMs && { pollMs: params.pollMs }) }, ctx);
-          if (helpers.classifyReceipt(smelt).isUnknown) return finish(smelt.reason ?? 'unconfirmed_effect', 'unknown');
-          if (helpers.classifyReceipt(smelt).isPartial) effects = 'partial';
-          if (smelt.furnaceEmpty === true) smeltFurnaceEmpty = true;
-          if (smelt.status !== 'ok') return finish(smelt.reason ?? 'smelt_dependency_incomplete');
-          snap = await mc.observe({ what: 'state' });
-          intermediate++;
-          continue;
-        }
-        const perCraft = step.yield ?? 1;
-        const batchTarget = step.item === item ? Math.min(step.count * perCraft, requestedCount - gained) : step.count * perCraft;
-        for (let completed = 0; completed < batchTarget;) {
-          if (budget?.nearLimit?.(4, 6)) return finish('budget_slice');
-          const prior = helpers.countItem(snap, step.item);
-          const count = Math.min(maxCraftBatch, Math.ceil((batchTarget - completed) / perCraft));
-          let used;
-          try {
-            used = await mc.window({
-              action: 'craft',
-              item: step.item,
-              count,
-              useTable: step.useTable,
-              ...(step.recipe && { recipe: step.recipe }),
-            });
-          } catch (err) {
-            if (helpers.classifyReceipt(err?.details).isUnknown) return finish('unconfirmed_effect', 'unknown');
-            if (helpers.classifyReceipt(err?.details).isNotSent) return finish(err.details.reason ?? 'craft_rejected');
-            throw err;
-          }
-          let proof = helpers.classifyReceipt(used);
-          if (proof.isNotSent && (used?.reason === 'no_recipe' || used?.reason === 'missing_recipe' || used?.reason === 'recipe_unavailable')) {
-            used = await mc.window({ action: 'place_recipe', item: step.item, count, useTable: step.useTable });
-            proof = helpers.classifyReceipt(used);
-          }
-          if (proof.isUnknown) return finish('unconfirmed_effect', 'unknown');
-          if (proof.isPartial) effects = 'partial';
-          if (proof.isNotSent || (used?.status !== 'ok' && used?.status !== 'partial')) return finish(used?.reason ?? 'craft_incomplete');
-          snap = await mc.observe({ what: 'state' });
-          const gain = helpers.countItem(snap, step.item) - prior;
-          if (gain <= 0) return finish(used.reason ?? 'craft_incomplete');
-          completed += gain;
-          if (step.item === item) gained = Math.max(0, helpers.countItem(snap, item) - before);
-          else intermediate++;
-        }
-      }
-      if (gained < requestedCount) return finish('craft_incomplete');
-      return { ...finish(), ...(intermediate && { dependencySteps: intermediate }) };
-    } finally {
-      if (effects !== 'unknown' && placedStations.length > 0 && typeof helpers.reclaimStation === 'function') {
-        for (const st of placedStations.reverse()) {
+    const done = async (reason = null, eff = effects, extra = null) => {
+      let outReason = reason;
+      let outEff = eff;
+      if (outReason !== 'budget_slice' && outEff !== 'unknown' && effects !== 'unknown' && placedStations.length > 0 && typeof helpers.reclaimStation === 'function') {
+        for (const st of placedStations.splice(0).reverse()) {
           const rec = await helpers.reclaimStation(st.pos, st.item, snap, {
-            ctx, keepStation: params.keepStation, furnaceEmpty: st.item === 'crafting_table' ? true : smeltFurnaceEmpty,
+            ctx, budget, keepStation: params.keepStation, furnaceEmpty: st.item === 'crafting_table' ? true : smeltFurnaceEmpty,
           });
           if (rec?.snap) snap = rec.snap;
+          if (rec?.effects === 'unknown') { outEff = 'unknown'; outReason = rec.reason ?? 'unconfirmed_effect'; break; }
+          if (rec?.effects === 'partial' && outEff === 'confirmed') outEff = 'partial';
         }
       }
+      const res = finish(outReason, outEff);
+      return extra && outEff !== 'unknown' ? { ...res, ...extra } : res;
+    };
+    for (const step of plan) {
+      if (budget?.nearLimit?.(4, 6)) return done('budget_slice');
+      if (step.place) {
+        const placed = await helpers.placeStation(step.place, snap);
+        if (!placed.ok) return done(placed.reason, placed.effects ?? effects);
+        if (placed.placed && placed.pos) placedStations.push({ pos: placed.pos, item: step.place });
+        if (step.place === 'crafting_table') tablePos = placed.pos;
+        else smeltStation = placed.pos;
+        snap = placed.snap;
+        continue;
+      }
+      if (step.smelt) {
+        const smelt = await run({ method: 'smelt', item: step.item, input: step.smelt.input, fuelItem: step.smelt.fuel, count: step.count,
+          ...(smeltStation && { stationPos: smeltStation }), autoPlaceFurnace: false, keepStation: true, useTable,
+          ...(params.maxPolls && { maxPolls: params.maxPolls }), ...(params.pollMs && { pollMs: params.pollMs }) }, ctx);
+        if (helpers.classifyReceipt(smelt).isUnknown) return done(smelt.reason ?? 'unconfirmed_effect', 'unknown');
+        if (helpers.classifyReceipt(smelt).isPartial) effects = 'partial';
+        smeltFurnaceEmpty = smelt.furnaceEmpty === true;
+        if (smelt.status !== 'ok') return done(smelt.reason ?? 'smelt_dependency_incomplete');
+        snap = await mc.observe({ what: 'state' });
+        intermediate++;
+        continue;
+      }
+      const perCraft = step.yield ?? 1;
+      const batchTarget = step.item === item ? Math.min(step.count * perCraft, requestedCount - gained) : step.count * perCraft;
+      for (let completed = 0; completed < batchTarget;) {
+        if (budget?.nearLimit?.(4, 6)) return done('budget_slice');
+        const prior = helpers.countItem(snap, step.item);
+        const count = Math.min(maxCraftBatch, Math.ceil((batchTarget - completed) / perCraft));
+        let used;
+        try {
+          used = await mc.window({
+            action: 'craft',
+            item: step.item,
+            count,
+            useTable: step.useTable,
+            ...(step.recipe && { recipe: step.recipe }),
+          });
+        } catch (err) {
+          if (helpers.classifyReceipt(err?.details).isUnknown) return done('unconfirmed_effect', 'unknown');
+          if (helpers.classifyReceipt(err?.details).isNotSent) return done(err.details.reason ?? 'craft_rejected');
+          throw err;
+        }
+        let proof = helpers.classifyReceipt(used);
+        if (proof.isNotSent && (used?.reason === 'no_recipe' || used?.reason === 'missing_recipe' || used?.reason === 'recipe_unavailable')) {
+          used = await mc.window({ action: 'place_recipe', item: step.item, count, useTable: step.useTable });
+          proof = helpers.classifyReceipt(used);
+        }
+        if (proof.isUnknown) return done('unconfirmed_effect', 'unknown');
+        if (proof.isPartial) effects = 'partial';
+        if (proof.isNotSent || (used?.status !== 'ok' && used?.status !== 'partial')) return done(used?.reason ?? 'craft_incomplete');
+        snap = await mc.observe({ what: 'state' });
+        const gain = helpers.countItem(snap, step.item) - prior;
+        if (gain <= 0) return done(used.reason ?? 'craft_incomplete');
+        completed += gain;
+        if (step.item === item) gained = Math.max(0, helpers.countItem(snap, item) - before);
+        else intermediate++;
+      }
     }
+    if (gained < requestedCount) return done('craft_incomplete');
+    return done(null, effects, intermediate ? { dependencySteps: intermediate } : null);
   }
 
   // Smelting mode (method === 'smelt')
@@ -854,9 +859,13 @@ export async function run(params = {}, ctx = {}) {
   snap = await mc.observe({ what: 'state' });
   if (placedFurnaceItem && !unconfirmed && effects !== 'unknown' && typeof helpers.reclaimStation === 'function') {
     const rec = await helpers.reclaimStation(furnacePos, placedFurnaceItem, snap, {
-      ctx, keepStation: params.keepStation, wait: params.wait, furnaceEmpty,
+      ctx, budget, keepStation: params.keepStation, wait: params.wait, furnaceEmpty,
     });
     if (rec?.snap) snap = rec.snap;
+    if (rec?.effects === 'unknown') {
+      return { ...await fail({ reason: rec.reason ?? 'unconfirmed_effect', effects: 'unknown', confirmed: collected, remaining: Math.max(0, targetCount - collected), snap }), ...smeltFields() };
+    }
+    if (rec?.effects === 'partial' && effects === 'confirmed') effects = 'partial';
   }
   if (windowMismatch) {
     return fail({ reason: 'window_mismatch', confirmed: collected, remaining: Math.max(0, targetCount - collected), decision: ['reopen_furnace_window'], snap });

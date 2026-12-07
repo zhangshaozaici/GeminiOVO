@@ -13,7 +13,7 @@
  */
 import { fork, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -263,6 +263,9 @@ async function runNodeTest(files, { layer, coverage, reporterArgs, filters }) {
   const nodeArgs = ['--test'];
   if (layer === 'integration' && process.env.CI === 'true') {
     nodeArgs.push('--test-concurrency=2');
+  } else if (coverage && layer === 'unit') {
+    const maxWorkers = Math.min(8, Math.max(2, Math.floor(availableParallelism() / 2)));
+    nodeArgs.push(`--test-concurrency=${maxWorkers}`);
   }
   const enforceFloors = coverage && layer === 'unit' && filters.length === 0;
   if (coverage) {

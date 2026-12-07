@@ -839,7 +839,7 @@ export async function run(params = {}, ctx = {}) {
         return finish('paused_by_reflex');
       }
       if (result?.broken) {
-        batchDug++;
+        if (!(result.obtained > 0)) batchDug++;
         if (result.inventory) snap = { ...snap, inventory: result.inventory };
         if (quotas && !(result.obtained > 0)) {
           for (const k of Object.keys(quotas)) {

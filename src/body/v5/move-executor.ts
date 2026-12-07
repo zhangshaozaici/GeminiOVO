@@ -360,6 +360,7 @@ export function executeMove(
               return driver.runNavigation(legGoal, legSpec, deriveOperationContext(op, {
                 timeoutMs: legCtx.timeoutMs,
                 getReflexPausedMs,
+                ...(legCtx.recentVisits ? { recentVisits: legCtx.recentVisits } : {}),
                 ...(ctxIsReflexPaused ? { isReflexPaused: ctxIsReflexPaused } : {}),
               }));
             },

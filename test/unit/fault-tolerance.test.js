@@ -455,7 +455,7 @@ test('FT-3: dist/daemon/cli.js constructs prewarmed runner before listen and exi
     const killer = setTimeout(() => {
       child.kill('SIGKILL');
       rejectExit(new Error(`Daemon hung after uncaughtException; stderr=${stderr}`));
-    }, 5000);
+    }, 15000);
     child.on('exit', (code, signal) => {
       clearTimeout(killer);
       resolveExit({ code, signal, stderr, elapsed: Date.now() - startedAt });

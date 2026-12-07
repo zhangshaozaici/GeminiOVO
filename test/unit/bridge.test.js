@@ -128,7 +128,7 @@ test('DaemonClient refuses protocol/API mismatch, wrong secret, and foreign HTTP
     (res) => res.writeHead(200, { 'Content-Type': 'text/html' }).end('<html>not daemon</html>'),
     (res) => res.writeHead(404, { 'Content-Type': 'application/json' }).end('{"error":"not found"}'),
   ]) {
-    const foreign = http.createServer((_req, res) => reply(res));
+    const foreign = http.createServer((req, res) => { req.resume(); reply(res); });
     await new Promise((r) => foreign.listen(0, '127.0.0.1', r));
     t.after(() => new Promise((r) => foreign.close(r)));
     let ensureCalls = 0;

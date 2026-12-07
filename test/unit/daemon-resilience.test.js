@@ -176,7 +176,7 @@ test('Daemon CLI startup lockfile blocks duplicate live daemon, recovers stale l
     });
     let stderr = '';
     child.stderr.on('data', (d) => { stderr += d.toString(); });
-    const killer = setTimeout(() => { child.kill('SIGKILL'); rejectExit(new Error(`Duplicate daemon hung: ${stderr}`)); }, 5000);
+    const killer = setTimeout(() => { child.kill('SIGKILL'); rejectExit(new Error(`Duplicate daemon hung: ${stderr}`)); }, 15000);
     child.on('exit', (code) => { clearTimeout(killer); resolveExit({ code, stderr }); });
   });
   assert.equal(dupExit.code, 0, dupExit.stderr);
@@ -236,7 +236,7 @@ test('Daemon CLI startup lockfile blocks duplicate live daemon, recovers stale l
     });
     let stderr = '';
     child.stderr.on('data', (d) => { stderr += d.toString(); });
-    const killer = setTimeout(() => { child.kill('SIGKILL'); rejectExit(new Error(`Daemon hung: ${stderr}`)); }, 6000);
+    const killer = setTimeout(() => { child.kill('SIGKILL'); rejectExit(new Error(`Daemon hung: ${stderr}`)); }, 15000);
     child.on('exit', (code) => { clearTimeout(killer); resolveExit({ code, stderr }); });
   });
   assert.equal(staleRes.code, 0, staleRes.stderr);

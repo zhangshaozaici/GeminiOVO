@@ -1,17 +1,11 @@
-export const META = Object.freeze({
-  id: 'sustain',
-  version: 1,
-  description: 'Maintain readiness (food, health, tools, armor, weapon, shield, torches, rest) via inventory, drops, chests, and budgeted craft.',
-});
+export const META = Object.freeze({ id: 'sustain', version: 1, description: 'Maintain survival readiness (food, health, gear, torches, rest).' });
 
-const OVERWORLD_DIMENSIONS = new Set(['overworld', 'minecraft:overworld', 'overworld_caves', 'minecraft:overworld_caves']);
+const OVERWORLD_DIMS = new Set(['overworld', 'minecraft:overworld', 'overworld_caves', 'minecraft:overworld_caves']);
 const TIER_TO_SWORD = Object.freeze({ 1: 'wooden_sword', 2: 'stone_sword', 3: 'iron_sword', 4: 'diamond_sword', 5: 'netherite_sword' });
 const NETHER_BUILDING_STOCK = /^(?:stone|cobblestone|mossy_cobblestone|granite|diorite|andesite|tuff|deepslate|cobbled_deepslate|blackstone|netherrack|basalt|end_stone|obsidian|dirt|(?:polished_)?blackstone_bricks|stone_bricks|deepslate_bricks|nether_bricks)$/;
 const RAW_MEATS = new Set(['mutton', 'beef', 'porkchop', 'chicken', 'rabbit', 'cod', 'salmon']);
 
-function isBedUnsafeDimension(snap) {
-  return snap?.bedWorks === false || (typeof snap?.dimension === 'string' && snap.dimension.length > 0 && !OVERWORLD_DIMENSIONS.has(snap.dimension));
-}
+const isBedUnsafeDimension = (s) => s?.bedWorks === false || (typeof s?.dimension === 'string' && s.dimension.length > 0 && !OVERWORLD_DIMS.has(s.dimension));
 
 export async function run(params = {}, ctx = {}) {
   const { mc, helpers } = ctx;
@@ -36,16 +30,11 @@ export async function run(params = {}, ctx = {}) {
   let nether, shelterNext, restMeta;
 
   const placedStations = [];
-  let fatalEncountered = false;
-  const blockedReceipt = (receipt) => {
-    if (helpers.classifyReceipt(receipt).isUnknown || receipt?.effects === 'unknown') fatalEncountered = true;
-    return helpers.failReceipt({
-      playbook: 'sustain', snap, confirmed: satisfied.length, remaining: Math.max(1, unresolved.length),
-      reason: receipt.reason ?? 'readiness_blocked', ...(receipt.effects && { effects: receipt.effects }),
-    });
-  };
-  const checkFatal = (acq) => (helpers.classifyReceipt(acq).isUnknown || acq?.closeBlocked)
-    ? blockedReceipt(acq) : null;
+  const blockedReceipt = (r) => helpers.failReceipt({
+    playbook: 'sustain', snap, confirmed: satisfied.length, remaining: Math.max(1, unresolved.length),
+    reason: r.reason ?? 'readiness_blocked', ...(r.effects && { effects: r.effects }),
+  });
+  const checkFatal = (a) => (helpers.classifyReceipt(a).isUnknown || a?.closeBlocked) ? blockedReceipt(a) : null;
 
   const equipVerified = async (itemName, destination, slot, itemRef) => {
     const eq = await mc.equip({ item: itemName, destination, ...(slot !== undefined && { slot }), ...(itemRef && { itemRef }) });
@@ -124,7 +113,6 @@ export async function run(params = {}, ctx = {}) {
     return null;
   };
 
-  try {
   for (let deficitIdx = 0; deficitIdx < expanded.length; deficitIdx++) {
     const deficit = expanded[deficitIdx];
     const remainingDeficits = expanded.slice(deficitIdx);
@@ -411,13 +399,10 @@ export async function run(params = {}, ctx = {}) {
       }
     }
   }
-  } finally {
-    if (!fatalEncountered && placedStations.length > 0 && typeof helpers.reclaimStation === 'function') {
-      for (const st of placedStations.reverse()) {
-        const rec = await helpers.reclaimStation(st.pos, st.item, snap, { ctx, furnaceEmpty: true });
-        if (rec?.snap) snap = rec.snap;
-      }
-    }
+  if (helpers.reclaimStation) for (const st of placedStations.splice(0).reverse()) {
+    const rec = await helpers.reclaimStation(st.pos, st.item, snap, { ctx, budget: ctx?.budget, furnaceEmpty: true });
+    if (rec?.snap) snap = rec.snap;
+    if (rec?.effects === 'unknown') return blockedReceipt(rec);
   }
 
   if (didMutate) snap = await mc.observe({ what: 'state' });

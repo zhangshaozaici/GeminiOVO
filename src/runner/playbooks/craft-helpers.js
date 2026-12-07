@@ -176,20 +176,27 @@ export function createCraftHelpers(mc, _state, core) {
   };
 
   const reclaimStation = async (pos, item, snapArg, o = {}) => {
-    let snap = snapArg ?? null;
+    let snap = snapArg ?? null, eff = 'confirmed';
     const amc = o.mc ?? mc, rc = o.ctx?.runtimeCtx;
     const next = o.nextStepPlaybook ?? rc?.nextStepPlaybook ?? rc?.nextStep?.playbook ?? rc?.pipeline?.nextStep?.playbook ?? o.ctx?.nextStepPlaybook;
-    if (!pos || !item || o.keepStation === true || next === 'produce' || !amc || typeof amc.dig !== 'function') return { reclaimed: false, snap };
+    const skip = () => ({ reclaimed: false, effects: 'confirmed', snap });
+    if (!pos || !item || o.keepStation === true || next === 'produce' || o.budget?.nearLimit?.(2, 4) || !amc?.dig) return skip();
     const home = o.home ?? core.runtimePoint?.(o.ctx ?? {}, snap, 'home', 'baseAnchor', 'homeHint');
-    if (home && ((snap?.pos && core.dist3(snap.pos, home) <= 24) || core.dist3(pos, home) <= 24)) return { reclaimed: false, snap };
+    if (home && ((snap?.pos && core.dist3(snap.pos, home) <= 24) || core.dist3(pos, home) <= 24)) return skip();
     const isF = item === 'furnace' || item === 'blast_furnace' || item === 'smoker';
-    if (isF && (o.wait === false || o.furnaceEmpty !== true || core.bestPickaxeTier(snap) < 1)) return { reclaimed: false, snap };
-    const dug = await core.retryOnReflexPause(() => amc.dig({ pos, expectedBlock: item, requireDrops: isF, collect: true, autoApproach: true })).catch(() => null);
-    if (!dug?.broken) return { reclaimed: false, snap };
-    const sw = typeof core.sweepDrops === 'function' ? await core.sweepDrops({ mc: amc, snap, origin: pos, radius: 6, match: item, maxMoves: 4 }).catch(() => null) : null;
+    if (isF && (o.wait === false || o.furnaceEmpty !== true || core.bestPickaxeTier(snap) < 1)) return skip();
+    const dug = await core.retryOnReflexPause(() => amc.dig({ pos, expectedBlock: item, requireDrops: isF, collect: true, autoApproach: true }));
+    const dp = classifyReceipt(dug);
+    if (dp.isUnknown) return { reclaimed: false, effects: 'unknown', reason: dug?.reason ?? 'unconfirmed_effect', snap };
+    if (dp.isPartial) eff = 'partial';
+    if (!dug?.broken) return { reclaimed: false, effects: eff, snap };
+    const sw = core.sweepDrops ? await core.sweepDrops({ mc: amc, snap, origin: pos, radius: 6, match: item, maxMoves: 4 }) : null;
     if (sw?.snap) snap = sw.snap;
-    if (typeof amc.observe === 'function') snap = await amc.observe({ what: 'state' }).catch(() => snap);
-    return { reclaimed: true, snap };
+    const sp = classifyReceipt(sw);
+    if (sp.isUnknown) return { reclaimed: false, effects: 'unknown', reason: sw?.reason ?? 'unconfirmed_effect', snap };
+    if (sp.isPartial) eff = 'partial';
+    if (amc.observe) snap = await amc.observe({ what: 'state' });
+    return { reclaimed: true, effects: eff, snap };
   };
 
   return {
