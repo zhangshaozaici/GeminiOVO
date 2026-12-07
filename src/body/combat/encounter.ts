@@ -592,81 +592,6 @@ export class CombatEncounter {
       return result('leash_exceeded', 'blocked');
     }
 
-    // Single-lease checkpointed prep & exact itemRef weapon verification before attacking.
-    const prepSteps: unknown[] = [];
-    if (Array.isArray(opts.prep) && opts.prep.length > 0) prepSteps.push(...opts.prep);
-    if (opts.itemRef !== undefined) prepSteps.push({ op: 'equip', itemRef: opts.itemRef, destination: 'hand' });
-    if (prepSteps.length > 0 && typeof driver.executePrepSteps === 'function') {
-      session.combatPrepActive = true;
-      let prepRes: CombatPrepResultLike;
-      try {
-        prepRes = await driver.executePrepSteps(op, prepSteps, { defaultEntity: explicit });
-      } finally {
-        session.combatPrepActive = false;
-      }
-      if (prepRes.mutated) {
-        dispatched = true;
-        if (prepRes.completed?.some((c) => c.op === 'equip' || c.op === 'offhand')) {
-          weaponSwapCount++;
-          handChanged = true;
-          observeWeapon();
-        }
-      }
-      if (!prepRes.ok) {
-        return {
-          target: opts.target && !area ? opts.target : explicit?.name ?? null,
-          status: prepRes.status,
-          hits: 0,
-          shotsFired: 0,
-          confirmedHits: 0,
-          killed: false,
-          killCredit: false,
-          modeUsed,
-          ...swapMeta(),
-          effects: prepRes.effects,
-          dispatch: prepRes.dispatch,
-          reason: prepRes.reason,
-          prepFailedStep: prepRes.prepFailedStep,
-        };
-      }
-    }
-
-    // Auto-equip offhand shield at encounter start via executePrepSteps (preserving totems and crossbow rockets).
-    const hasExplicitOffhandPrep = prepSteps.some(
-      (step) => step !== null && typeof step === 'object' && 'op' in step && (step as { op?: unknown }).op === 'offhand',
-    );
-    if (!hasExplicitOffhandPrep && typeof driver.executePrepSteps === 'function' && !bot.currentWindow && !offhandShield()) {
-      const offhandItem = driver.ledger?.item?.(OFFHAND_SLOT) ?? bot.inventory?.slots?.[OFFHAND_SLOT] ?? null;
-      const bagItems = getItems();
-      const hasCrossbow = bagItems.some((i) => i?.name === 'crossbow' && (i.count ?? 1) > 0);
-      const hasUsableShield = bagItems.some(
-        (i) => i?.name === 'shield' && (i.count ?? 1) > 0 &&
-          (i.remainingDurability == null || i.remainingDurability > 0) &&
-          (i.durability == null || i.durability > 0),
-      );
-      if (hasUsableShield && canReplaceOffhandWithShield(offhandItem, hasCrossbow)) {
-        session.combatPrepActive = true;
-        try {
-          const shieldPrepRes = await driver.executePrepSteps(op, [{ op: 'offhand', item: 'shield' }], { defaultEntity: explicit });
-          if (shieldPrepRes?.mutated) dispatched = true;
-          if (shieldPrepRes?.effects === FX.UNKNOWN) {
-            throw new ContractError(E.UNCONFIRMED_EFFECT, 'Offhand shield equip left unconfirmed inventory state.', {
-              details: { dispatch: 'inDoubt', effects: FX.UNKNOWN },
-            });
-          }
-        } catch (err) {
-          checkGuard();
-          const code = (err as { code?: string } | null)?.code;
-          if (code === E.BODY_DIRTY || code === E.UNCONFIRMED_EFFECT || code === E.INTERRUPTED || code === E.EPOCH_STALE) {
-            throw err;
-          }
-        } finally {
-          session.combatPrepActive = false;
-        }
-        checkGuard();
-      }
-    }
-
     const collectRecentAttackers = (now: number): Set<unknown> => {
       const merged = new Set<unknown>();
       const addFrom = (src: RecentAttackersLike) => {
@@ -886,10 +811,87 @@ export class CombatEncounter {
       return previewDecision;
     } };
 
+    // Lock Tier 30 combat sovereignty BEFORE any async prep steps to seal the ~32ms startup window.
     session.combat = fight;
     const detach = driver.autonomy?.attachCombat?.(fight);
-    const rangedDebits = requestedMode === 'melee' ? null : trackRangedDebits(driver, op);
+    let rangedDebits: RangedDebitTracker | null = null;
     try {
+      // Single-lease checkpointed prep & exact itemRef weapon verification before attacking.
+      const prepSteps: unknown[] = [];
+      if (Array.isArray(opts.prep) && opts.prep.length > 0) prepSteps.push(...opts.prep);
+      if (opts.itemRef !== undefined) prepSteps.push({ op: 'equip', itemRef: opts.itemRef, destination: 'hand' });
+      if (prepSteps.length > 0 && typeof driver.executePrepSteps === 'function') {
+        session.combatPrepActive = true;
+        let prepRes: CombatPrepResultLike;
+        try {
+          prepRes = await driver.executePrepSteps(op, prepSteps, { defaultEntity: explicit });
+        } finally {
+          session.combatPrepActive = false;
+        }
+        if (prepRes.mutated) {
+          dispatched = true;
+          if (prepRes.completed?.some((c) => c.op === 'equip' || c.op === 'offhand')) {
+            weaponSwapCount++;
+            handChanged = true;
+            observeWeapon();
+          }
+        }
+        if (!prepRes.ok) {
+          return {
+            target: opts.target && !area ? opts.target : explicit?.name ?? null,
+            status: prepRes.status,
+            hits: 0,
+            shotsFired: 0,
+            confirmedHits: 0,
+            killed: false,
+            killCredit: false,
+            modeUsed,
+            ...swapMeta(),
+            effects: prepRes.effects,
+            dispatch: prepRes.dispatch,
+            reason: prepRes.reason,
+            prepFailedStep: prepRes.prepFailedStep,
+          };
+        }
+      }
+
+      // Auto-equip offhand shield at encounter start via executePrepSteps (preserving totems and crossbow rockets).
+      const hasExplicitOffhandPrep = prepSteps.some(
+        (step) => step !== null && typeof step === 'object' && 'op' in step && (step as { op?: unknown }).op === 'offhand',
+      );
+      if (!hasExplicitOffhandPrep && typeof driver.executePrepSteps === 'function' && !bot.currentWindow && !offhandShield()) {
+        const offhandItem = driver.ledger?.item?.(OFFHAND_SLOT) ?? bot.inventory?.slots?.[OFFHAND_SLOT] ?? null;
+        const bagItems = getItems();
+        const hasCrossbow = bagItems.some((i) => i?.name === 'crossbow' && (i.count ?? 1) > 0);
+        const hasUsableShield = bagItems.some(
+          (i) => i?.name === 'shield' && (i.count ?? 1) > 0 &&
+            (i.remainingDurability == null || i.remainingDurability > 0) &&
+            (i.durability == null || i.durability > 0),
+        );
+        if (hasUsableShield && canReplaceOffhandWithShield(offhandItem, hasCrossbow)) {
+          session.combatPrepActive = true;
+          try {
+            const shieldPrepRes = await driver.executePrepSteps(op, [{ op: 'offhand', item: 'shield' }], { defaultEntity: explicit });
+            if (shieldPrepRes?.mutated) dispatched = true;
+            if (shieldPrepRes?.effects === FX.UNKNOWN) {
+              throw new ContractError(E.UNCONFIRMED_EFFECT, 'Offhand shield equip left unconfirmed inventory state.', {
+                details: { dispatch: 'inDoubt', effects: FX.UNKNOWN },
+              });
+            }
+          } catch (err) {
+            checkGuard();
+            const code = (err as { code?: string } | null)?.code;
+            if (code === E.BODY_DIRTY || code === E.UNCONFIRMED_EFFECT || code === E.INTERRUPTED || code === E.EPOCH_STALE) {
+              throw err;
+            }
+          } finally {
+            session.combatPrepActive = false;
+          }
+          checkGuard();
+        }
+      }
+
+      rangedDebits = requestedMode === 'melee' ? null : trackRangedDebits(driver, op);
       while (true) {
         checkGuard();
         const d = fight.preview();
@@ -1155,6 +1157,7 @@ export class CombatEncounter {
       }
       throw err;
     } finally {
+      session.combatPrepActive = false;
       rangedDebits?.close();
       setKeys([]);
       if (jumping && bot.jumpQueued) bot.jumpQueued = false;

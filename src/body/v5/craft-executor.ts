@@ -482,8 +482,15 @@ export class CraftExecutor {
         primaryErr = err;
         const errRec = asRecord(err);
         const errDetails = asRecord(errRec?.details);
-        if (errorCode(err) !== E.UNCONFIRMED_EFFECT && (batchState.pin?.sent || ctx.recipe && errDetails?.dispatch !== 'notSent'))
-          throw unconfirmed(errorMessage(err), batchState.pin?.sent ? 'sent' : 'inDoubt');
+        const mutRecord = asRecord(op.mutationRecord);
+        const hasPendingMut = typeof mutRecord?.hasPendingMutation === 'function'
+          ? (mutRecord.hasPendingMutation as () => boolean)() === true
+          : false;
+        const packetSent = Boolean(batchState.pin?.sent === true || repetition?.resultSent === true || hasPendingMut);
+        const isReflexPause = errDetails?.reason === 'paused_by_reflex' || errDetails?.dispatch === 'notSent';
+        if (errorCode(err) !== E.UNCONFIRMED_EFFECT && (packetSent || (!isReflexPause && ctx.recipe && errDetails?.dispatch === 'sent'))) {
+          throw unconfirmed(errorMessage(err), batchState.pin?.sent || repetition?.resultSent ? 'sent' : 'inDoubt');
+        }
         throw err;
       } finally {
         for (const off of cleanups) off();

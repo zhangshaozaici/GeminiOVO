@@ -28,6 +28,8 @@ export const DROP_BACKOFF_MS = 5000;
 export const DROP_MOVE_RESET_DIST = 0.35;
 export const MAINTENANCE_BACKOFF_MS = Object.freeze([8_000, 20_000, 45_000]);
 export const MAX_BACKOFF_ENTRIES = 128;
+/** Minimum displacement required to unlock retreat backoff so a single ~0.9-1.8m melee knockback never resets it. */
+export const RETREAT_SAME_SPOT_RADIUS = 2.5;
 
 export function setBounded<K, V>(map: Map<K, V>, key: K, val: V, cap = MAX_BACKOFF_ENTRIES): void {
   if (map.has(key)) map.delete(key);
@@ -402,7 +404,7 @@ export class BackoffLedger {
       prev &&
       prev.epoch === epoch &&
       prev.sectionRev === effSectionRev &&
-      (prev.pos && validPos ? pointDistance(prev.pos, validPos) < 0.9 : prev.cellKey === cellKey),
+      (prev.pos && validPos ? pointDistance(prev.pos, validPos) < RETREAT_SAME_SPOT_RADIUS : prev.cellKey === cellKey),
     );
     this.retreatBlock = {
       epoch,
@@ -423,6 +425,7 @@ export class BackoffLedger {
     epoch: number | null = this._host.epoch,
     now = Date.now(),
     localSectionRev: number | null = null,
+    allowEdit = false,
   ): boolean {
     const prev = this.retreatBlock;
     if (!prev) return false;
@@ -432,7 +435,7 @@ export class BackoffLedger {
         : (localSectionRev ?? sectionRev ?? 0);
     const cellKey = toCellKey(pos);
     const sameSpot = prev.pos && isValidPoint(pos)
-      ? pointDistance(prev.pos, pos) < 0.9
+      ? pointDistance(prev.pos, pos) < RETREAT_SAME_SPOT_RADIUS
       : prev.cellKey === cellKey;
     if (
       (Number.isFinite(now) && now >= prev.until) ||
@@ -442,7 +445,7 @@ export class BackoffLedger {
     ) {
       return false;
     }
-    return Boolean(prev.wildernessBlocked || this._host.stopLatch.halted);
+    return Boolean(prev.wildernessBlocked || (!allowEdit && prev.safeBlocked) || this._host.stopLatch.halted);
   }
 
   resolveRetreatRoute(
@@ -450,11 +453,12 @@ export class BackoffLedger {
     sectionRev: number,
     epoch: number | null,
     now: number,
+    { allowEdit = false }: { allowEdit?: boolean } = {},
   ): { suppressed: boolean; route: 'safe' | 'wilderness' | null } {
     const cellKey = toCellKey(pos);
     const prev = this.retreatBlock;
     const sameSpot = prev && (prev.pos && isValidPoint(pos)
-      ? pointDistance(prev.pos, pos) < 0.9
+      ? pointDistance(prev.pos, pos) < RETREAT_SAME_SPOT_RADIUS
       : prev.cellKey === cellKey);
     if (
       !prev ||
@@ -470,6 +474,9 @@ export class BackoffLedger {
       return { suppressed: true, route: null };
     }
     if (prev.safeBlocked && !this._host.stopLatch.halted) {
+      if (!allowEdit) {
+        return { suppressed: true, route: null };
+      }
       return { suppressed: false, route: 'wilderness' };
     }
     return { suppressed: false, route: 'safe' };

@@ -483,21 +483,33 @@ test('v0.7.2 combat-reflex: shield during escape/melee-recharge/skeleton/melee-e
   const rechargeDec = decideCombat({ snapshot: meleeSnap, cooldownMs: 500, shieldAvailable: true, stepEvaluator: ({ to }) => ({ pos: to }) });
   assert.equal(rechargeDec.shield, true);
 
-  // Offhand shield equip allowed during melee combat (even when offhand holds a torch), preserving totems
-  const meleeEquip = evaluateDefenseIntent({
+  // Combat shield equip is unified inside CombatEncounter entry (no standalone Tier 20 combat_need_shield/ranged_need_shield);
+  // calm idle state still allows calm_equip_shield while preserving totems.
+  const meleeEngage = evaluateDefenseIntent({
     pos, hp: 20, food: 20, now: 1000,
     items: [{ slot: 36, name: 'iron_sword', count: 1 }, { slot: 12, name: 'shield', count: 1 }],
     equipment: { hand: 'iron_sword', offhand: { name: 'torch', slot: 45, count: 4 } },
     threats: [{ id: 22, name: 'zombie', pos: pt(4, 64, 0.5), hasLineOfSight: true }],
     stepEvaluator: ({ to }) => ({ pos: to }),
   });
-  assert.equal(meleeEquip.action, 'equip_shield');
+  assert.equal(meleeEngage.action, 'engage');
+  assert.equal(meleeEngage.disposition, 'fight');
+
+  const calmEquip = evaluateDefenseIntent({
+    pos, hp: 20, food: 20, now: 1000,
+    items: [{ slot: 36, name: 'iron_sword', count: 1 }, { slot: 12, name: 'shield', count: 1 }],
+    equipment: { hand: 'iron_sword', offhand: { name: 'torch', slot: 45, count: 4 } },
+    threats: [],
+    stepEvaluator: ({ to }) => ({ pos: to }),
+  });
+  assert.equal(calmEquip.action, 'equip_shield');
+  assert.equal(calmEquip.reason, 'calm_equip_shield');
 
   const totemKeep = evaluateDefenseIntent({
     pos, hp: 20, food: 20, now: 1000,
     items: [{ slot: 36, name: 'iron_sword', count: 1 }, { slot: 12, name: 'shield', count: 1 }],
     equipment: { hand: 'iron_sword', offhand: { name: 'totem_of_undying', slot: 45, count: 1 } },
-    threats: [{ id: 22, name: 'zombie', pos: pt(4, 64, 0.5), hasLineOfSight: true }],
+    threats: [],
     stepEvaluator: ({ to }) => ({ pos: to }),
   });
   assert.notEqual(totemKeep.action, 'equip_shield');

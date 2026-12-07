@@ -324,8 +324,7 @@ function needsRecovery(snapshot: CombatSnapshot, recovering: boolean, canEat = t
     : LOW_HP;
   if (snapshot.hp <= lowThreshold) return true;
   if (recovering && snapshot.hp < RECOVERED_HP && (canEat || snapshot.food >= 18)) return true;
-  if (!canEat) return false;
-  return snapshot.food < SPRINT_FOOD;
+  return false;
 }
 
 const PASSIVE_DOT_CAUSES = new Set(['drowning', 'fire', 'on_fire', 'in_fire', 'poison', 'magic', 'wither']);
