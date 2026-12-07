@@ -60,6 +60,8 @@ export interface EngineContextLike {
   recordPhase?: (name: string, ms: number) => void;
   onSearch?: (event: { stage: string; status: string; expanded: number; searches: number }) => void;
   onPlanningSlice?: (elapsedMs: number) => void;
+  oscillation?: GlobalOscillationWatchdog;
+  recentVisits?: Map<string, number>;
   [key: string]: unknown;
 }
 
@@ -489,6 +491,18 @@ export class NavigationEngine {
     let lastBudgetProgressEdits = 0;
     const triedExits = new JourneyExits((seq, bounds) => ex!.corridorChanged(seq, bounds));
     const correctedExits = new Map<string, number>();
+    const recentVisits = ctx.recentVisits ?? new Map<string, number>();
+    const noteVisit = (pos: ExecutorVec3 | null | undefined) => {
+      if (probe || !pos) return;
+      const vk = `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
+      const prev = recentVisits.get(vk) ?? 0;
+      if (prev > 0) recentVisits.delete(vk);
+      else if (recentVisits.size >= 48) {
+        const oldest = recentVisits.keys().next().value;
+        if (oldest !== undefined) recentVisits.delete(oldest);
+      }
+      recentVisits.set(vk, Math.min(6, prev + 1));
+    };
     let rejectedOrigin: { stance: string | number; seq: number; bounds: Bounds6; targets: ExecutorVec3[] | null } | null = null;
     const live = (p: LocoStance) => goal.liveIds(bot.entity, p, terrain);
     const verifiedSegment = () => {
@@ -681,6 +695,7 @@ export class NavigationEngine {
         oxygenLevel: ex!.oxygenLevel(), airSupply: ex!.motion.airSupply?.(),
         helmet: bot.inventory?.slots?.[5] ?? null, effects: bot.entity?.effects ?? null,
         lockedCells: writeFences, startPos: stance,
+        recentVisits: recentVisits.size ? recentVisits : null,
         toolBudget: hasBreakBudget ? navigationMiningTools(toolHost, { liveCheck: false }) : undefined,
         hasTool: (b: ExecutorBlockLike) => toolAdmits(toolHost, b, { liveCheck: false }),
       });
@@ -792,12 +807,17 @@ export class NavigationEngine {
       const liveTargets = goal.directTargets?.() ?? [];
       return liveTargets.length !== saved.length || liveTargets.some((p, idx) => distance(p, saved[idx]) > 0.5);
     };
-    const rememberFailedExit = (edge: EngineEdge | undefined, failedPlan: EnginePlan, scope = failedPlan.goalKey) => {
+    const rememberFailedExit = (
+      edge: EngineEdge | undefined,
+      failedPlan: EnginePlan,
+      scope = failedPlan.goalKey,
+      reason?: string
+    ) => {
       const from = edge?.from;
       if (!from || !edge) return;
       const bounds = edgeCorridorBounds(from, edge);
       if (!ex!.corridorChanged(failedPlan.seq, bounds) && !memory.has(from, edge, edge.signature ?? 0, scope ?? '', terrain))
-        memory.remember(from, edge, edge.signature ?? 0, bounds, scope ?? '', terrain);
+        memory.remember(from, edge, edge.signature ?? 0, bounds, scope ?? '', terrain, reason);
     };
     const canSpliceSuffix = (job: SuffixJob | null, next: EnginePlan | null | undefined, anchorStance: LocoStance | null = null) => {
       guard();
@@ -989,7 +1009,8 @@ export class NavigationEngine {
     async function execute(): Promise<ExecutionFailure | null> {
       let departure: ExecutorVec3 | null = null;
       const reject = (reason: string, edge: EngineEdge, from: LocoStance | null, index = 0): ExecutionFailure => {
-        ex!.clear();
+        const isDescend = edge.motion === 'swim_down' || edge.motion === 'dive';
+        ex!.clear(transient.has(reason) && !isDescend ? { keepWaterBuoyancy: true, descend: false } : undefined);
         return { reason, edge, from, departure, index };
       };
       let commitmentChecked = false;
@@ -1094,6 +1115,7 @@ export class NavigationEngine {
             const r = await ex!.followWater(chain, from, {
               ...(activePlan.kind === 'prefix' && { takeContinuation: makeContinuation(eligibleWater) }),
               clearAfter,
+              keepWaterBuoyancy: true,
             });
             if (!r.reached) {
               const failedEdge = chain[r.index ?? 0] ?? edge;
@@ -1115,16 +1137,25 @@ export class NavigationEngine {
               eligible(prevEdge) || prevEdge.medium !== edge.medium || occupied;
             const clearAfter = !dryStep || !nextEdge || edgeHasEdit(nextEdge) || Boolean(nextEdge.parkour) ||
               eligible(nextEdge) || nextEdge.medium !== edge.medium;
-            await ex!.step(edge, from, edge.material ?? activePlan.material, checkPlan, { clearBefore, clearAfter, keepBridgeBrake });
+            const keepWaterBuoyancy = Boolean(
+              dryStep &&
+              edge.motion !== 'swim_down' &&
+              edge.motion !== 'dive' &&
+              (from.medium === 'water' || edge.medium === 'water')
+            );
+            await ex!.step(edge, from, edge.material ?? activePlan.material, checkPlan, { clearBefore, clearAfter, keepBridgeBrake, keepWaterBuoyancy });
             i++;
           }
         } catch (err: unknown) {
-          ex!.clear();
+          const isDescend = edge.motion === 'swim_down' || edge.motion === 'dive';
           const e = asEngineErr(err);
+          ex!.clear(e.reason && transient.has(e.reason) && !isDescend && !ex!.pendingWrite ? { keepWaterBuoyancy: true, descend: false } : undefined);
           if (!e.reason || !transient.has(e.reason) || ex!.pendingWrite) throw err;
           return { reason: e.reason, edge, from, departure, index: stepStart };
         }
         const st = ex!.stance(), nextEdge = plan!.path?.[i], landed = plan!.path![i - 1];
+        noteVisit(from);
+        if (st) noteVisit(st);
         const okAtStance = st && key(st) === key(landed) && (st.medium ?? 'ground') === (landed.completionCondition ?? landed.medium ?? 'ground');
         if (!okAtStance) return reject('changed', landed, from, i - 1);
         if (edgeHasEdit(edge)) regions?.observe(edge.from, edge);
@@ -1395,7 +1426,7 @@ export class NavigationEngine {
       let directTried = false, prevRoundSig: string | null = null, scaffoldSyncTried = false, recenterFails = 0;
       let prevRoundTargets = snapshotTargets();
       let oscBaselineRecorded = false;
-      const oscillation = new GlobalOscillationWatchdog({ maxStagnantRounds: 4 });
+      const oscillation = ctx.oscillation ?? new GlobalOscillationWatchdog({ maxStagnantRounds: 4 });
       const directArrived = (!flatArea && (goal.selection !== 'max_coverage' || goal.maxCoverage === 1))
         ? (st: LocoStance) => Boolean(st && stoppedAtLivePose(st) && (!goal.prefersCover?.() || goal.isOccluded?.(st, terrain)) && live(st).length)
         : undefined;
@@ -1536,9 +1567,11 @@ export class NavigationEngine {
         const failed = await execute();
         if (failed) {
           ex.releaseBridgeCarry();
-          ex.clear();
+          const isDescend = failed.edge.motion === 'swim_down' || failed.edge.motion === 'dive';
+          ex.clear(!isDescend && transient.has(failed.reason) ? { keepWaterBuoyancy: true, descend: false } : undefined);
           await cancelBackground();
           lastReason = failed.reason;
+          noteVisit(failed.from ?? stance);
           if (failed.reason === 'no_stance') return result(false, 'no_stance', 'start_unsettled');
           if (failed.reason === 'recenter_failed') {
             if (recenterFails < 2) {
@@ -1563,6 +1596,7 @@ export class NavigationEngine {
             recoveredCells.add(recCellKey);
             const before = ex.pose()!;
             await ex.recover(failed.from, failed.edge);
+            rememberFailedExit(failed.edge, plan!, plan!.goalKey, failed.reason);
             if (distance(ex.pose()!, before) > 0.08) { prevRoundSig = null; plan = null; continue; }
           }
           if (failed.reason === 'correction' && !failed.edge.parkour) {
@@ -1576,7 +1610,7 @@ export class NavigationEngine {
           if (failed.reason === 'changed' && !failed.edge.parkour && failed.departure && distance(ex.pose()!, failed.departure) > 0.2) {
             prevRoundSig = null; plan = null; continue;
           }
-          if (!failed.from?.recenter || failed.reason !== 'changed') rememberFailedExit(failed.edge, plan!);
+          if (!failed.from?.recenter || failed.reason !== 'changed') rememberFailedExit(failed.edge, plan!, plan!.goalKey, failed.reason);
           isRepairedPlan = false;
           plan = null; continue;
         }
@@ -1621,9 +1655,18 @@ export class NavigationEngine {
           return result(false, reason, fallback === 'stuck' ? 'stalled' : reason === 'no_stance' ? 'no_goal_stance' : reason, budgetDiag);
         }
         if (donePlan.kind === 'prefix') {
-          if (!asyncState.background) { ex.clear(); plan = null; continue; }
+          const lastEdge = donePlan.path?.at(-1);
+          const keepWaterBuoyancy = Boolean(
+            lastEdge?.medium === 'water' &&
+            lastEdge.motion !== 'swim_down' &&
+            lastEdge.motion !== 'dive'
+          );
+          if (!asyncState.background) {
+            ex.clear(keepWaterBuoyancy ? { keepWaterBuoyancy: true, descend: false } : undefined);
+            plan = null; continue;
+          }
           const job = asyncState.background;
-          if (!job.result) ex.clear();
+          if (!job.result) ex.clear(keepWaterBuoyancy ? { keepWaterBuoyancy: true, descend: false } : undefined);
           const { value: nextVal, error } = await awaitPlan(() => job.promise);
           asyncState.background = null;
           if (error) throw error;

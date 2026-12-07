@@ -265,8 +265,9 @@ export function evaluatePrefixSegment<
     }
     if (tail.medium !== 'ground' || (moves.landingSafe && !moves.landingSafe(tail))) return null;
     witness = { kind: 'witnessed_cut', ...(to && { to }) };
-  } else if (to) {
-    witness = { ...witness, to };
+  } else {
+    if (witness.kind !== 'portal' && !tailProgressed) return null;
+    if (to) witness = { ...witness, to };
   }
 
   const air = waterPrefixMargin(moves, path, node);

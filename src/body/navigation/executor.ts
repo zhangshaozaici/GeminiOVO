@@ -8,6 +8,7 @@ import { StallDetector, StuckWatchdog, type Bounds6 } from './stuck-watchdog.js'
 import { STOP_XZ, STOP_Y, WorldGeometry } from './work-geometry.js';
 import { Locomotion, type LocoBotLike, type LocoStance, type LocoTerrainLike, type ParkourMacroLike } from './locomotion.js';
 import { followWater as followWaterPath, type FollowWaterOptions } from './water-locomotion.js';
+import { isMagmaColumnHazard } from './water-and-boat.js';
 import { elevationCorridor, groundCorridor, jumpCorridor } from './corridor.js';
 import { stanceCenter } from './stance-graph.js';
 import { verifyPlacement, type PlacementVerifier } from '../placement-verifier.js';
@@ -520,15 +521,51 @@ export class Executor {
     this.ctx.markFirstInput?.();
     this.ctx.mutationRecord?.markInput?.();
   }
-  clear() {
+  canKeepWaterBuoyancy(descend = false): boolean {
+    if (
+      descend ||
+      this.bridgeBrake ||
+      this.pendingWrite ||
+      this.ctx.signal?.aborted ||
+      this.ctx.softYieldSignal?.aborted ||
+      this.host.body?.stopLatch?.halted ||
+      this.bot.vehicle
+    ) {
+      return false;
+    }
+    const p = this.pose();
+    if (!p) return false;
+    const wc = this.motion.waterCell(p);
+    if (!wc || !this.t.at(wc).isWaterVolume) return false;
+    const above = this.t.at(offset(wc, 0, 1, 0));
+    if (above.isWaterVolume) return false;
+    if (isMagmaColumnHazard(this.t, wc)) return false;
+    const width = this.bot.entity.width ?? 0.6;
+    const height = this.bot.entity.height ?? 1.8;
+    return this.t.obstacles(this.t.bodyBoxAt(offset(p, 0, 0.251, 0), width, height)).length === 0;
+  }
+  clear(opts?: { keepWaterBuoyancy?: boolean; descend?: boolean }) {
     if (this.bridgeBrake) {
       // Do not pulse sneak off at the lip, even during forced-move/abort cleanup.
       for (const k of ['forward', 'back', 'left', 'right', 'sprint', 'jump']) this.bot.setControlState(k, false);
       this.bot.setControlState('sneak', true);
-    } else this.bot.clearControlStates();
+      if (this.bot.jumpQueued) this.bot.jumpQueued = false;
+      this.controls.clear();
+      this.controls.set('sneak', true);
+      this.watch.pause();
+      return;
+    }
+    if (opts?.keepWaterBuoyancy && this.canKeepWaterBuoyancy(Boolean(opts.descend))) {
+      for (const k of ['forward', 'back', 'left', 'right', 'sprint', 'sneak']) this.bot.setControlState(k, false);
+      this.bot.setControlState('jump', true);
+      this.controls.clear();
+      this.controls.set('jump', true);
+      this.watch.pause();
+      return;
+    }
+    this.bot.clearControlStates();
     if (this.bot.jumpQueued) this.bot.jumpQueued = false;
     this.controls.clear();
-    if (this.bridgeBrake) this.controls.set('sneak', true);
     this.watch.pause();
   }
   pose(): ExecutorVec3 | null {
@@ -1562,7 +1599,7 @@ export class Executor {
     from: LocoStance,
     material: string | undefined,
     checkPlan = () => {},
-    opts: { clearBefore?: boolean; clearAfter?: boolean; keepBridgeBrake?: boolean } = {}
+    opts: { clearBefore?: boolean; clearAfter?: boolean; keepBridgeBrake?: boolean; keepWaterBuoyancy?: boolean } = {}
   ) {
     if (this.pendingWrite) stop('unconfirmed_edit');
     if (!edge.bridge && (this.bridgeBrake || this.bridgeCarry)) {
@@ -1571,9 +1608,11 @@ export class Executor {
       this.clear();
     }
     const hasEdit = Boolean(edge.bridge || edge.toUse?.length || edge.toBreak?.length || edge.toPlace?.length);
+    const isDescend = edge.motion === 'swim_down' || edge.motion === 'dive';
+    const keepBuoy = Boolean(opts.keepWaterBuoyancy && !hasEdit && !edge.parkour && !isDescend);
     const clearBefore = opts.clearBefore !== false || hasEdit || Boolean(edge.parkour) || edge.medium !== from.medium;
     const clearAfter = opts.clearAfter !== false || hasEdit || Boolean(edge.parkour);
-    if (clearBefore) this.clear();
+    if (clearBefore) this.clear(keepBuoy ? { keepWaterBuoyancy: true, descend: false } : undefined);
     this.guard();
     checkPlan();
     if (edge.bridge) return this.bridgeStep(edge, from, checkPlan, { keepBridgeBrake: opts.keepBridgeBrake });
@@ -1674,6 +1713,10 @@ export class Executor {
         stop(failReason);
       }
       succeeded = true;
-    } finally { if (!succeeded || clearAfter) this.clear(); }
+    } finally {
+      if (!succeeded || clearAfter) {
+        this.clear(keepBuoy && (!succeeded || edge.medium === 'water') ? { keepWaterBuoyancy: true, descend: false } : undefined);
+      }
+    }
   }
 }

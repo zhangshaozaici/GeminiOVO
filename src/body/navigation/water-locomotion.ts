@@ -1,8 +1,9 @@
 import { Vec3 } from 'vec3';
-import { key, offset } from './terrain.js';
+import { cell, key, offset } from './terrain.js';
 import { STOP_XZ, STOP_Y } from './work-geometry.js';
 import { corridorBounds, eligibleContinuousWater, sweptBodyClear, waterCorridor } from './corridor.js';
 import { stanceCenter } from './stance-graph.js';
+import { isMagmaColumnHazard } from './water-and-boat.js';
 import type { NavEdgeLike, StancePos, TerrainCellDesc, TerrainViewLike, Vec3Like } from './types.js';
 
 export type SwimVec3Like = Vec3Like;
@@ -91,7 +92,7 @@ export interface WaterFollowExecutorLike {
     sample: (pos: SwimVec3Like, moving: boolean, waypoint: SwimVec3Like) => boolean;
   };
   now: () => number;
-  clear: () => void;
+  clear: (opts?: { keepWaterBuoyancy?: boolean; descend?: boolean }) => void;
   guard: () => void;
   pose: () => SwimVec3Like | null;
   stance: () => SwimEdgeLike | null;
@@ -106,7 +107,48 @@ export interface WaterFollowExecutorLike {
 export interface FollowWaterOptions {
   takeContinuation?: (tail: SwimEdgeLike, accept: (next: SwimEdgeLike) => boolean) => readonly SwimEdgeLike[] | null | undefined;
   clearAfter?: boolean;
+  keepWaterBuoyancy?: boolean;
   onPendingWrite?: (reason: string) => void;
+}
+
+export function hasClearWaterColumnToAir(
+  t: Pick<SwimTerrainLike, 'at' | 'breathable'> & Partial<Pick<SwimTerrainLike, 'obstacles' | 'bodyBoxAt'>>,
+  feet: SwimVec3Like | null | undefined,
+  { width = 0.6, height = 1.8, maxHeight = 16 }: { width?: number; height?: number; maxHeight?: number } = {},
+): { clear: boolean; surfaceY: number | null } {
+  if (!feet) return { clear: false, surfaceY: null };
+  const c = cell(feet);
+  const below = offset(c, 0, -1, 0);
+  const startCell = t.at(c).isWaterVolume
+    ? c
+    : (feet.y - c.y < 0.25 && t.at(below).isWaterVolume ? below : null);
+  if (!startCell) return { clear: false, surfaceY: null };
+  if (isMagmaColumnHazard(t, startCell)) return { clear: false, surfaceY: null };
+  const hasBoxCheck = typeof t.obstacles === 'function' && typeof t.bodyBoxAt === 'function';
+  for (let dy = 1; dy <= maxHeight; dy++) {
+    const cy = startCell.y + dy;
+    const p = { x: startCell.x, y: cy, z: startCell.z };
+    const b = t.at(p);
+    if (!b || !b.loaded || b.fenced || b.isLava || b.isHazard) return { clear: false, surfaceY: null };
+    if (b.isWaterVolume) {
+      if (b.name === 'bubble_column' && (b.properties?.drag === true || b.properties?.drag === 'true')) {
+        return { clear: false, surfaceY: null };
+      }
+      if (b.shapes && b.shapes.length > 0) return { clear: false, surfaceY: null };
+      if (hasBoxCheck && t.obstacles!(t.bodyBoxAt!({ x: feet.x, y: cy, z: feet.z }, width, height)).length > 0) {
+        return { clear: false, surfaceY: null };
+      }
+      continue;
+    }
+    if (b.shapes && b.shapes.length > 0) return { clear: false, surfaceY: null };
+    if (!t.breathable({ x: feet.x, y: cy + 0.5, z: feet.z })) return { clear: false, surfaceY: null };
+    const surfaceY = cy - 1;
+    if (hasBoxCheck && t.obstacles!(t.bodyBoxAt!({ x: feet.x, y: surfaceY + 0.25, z: feet.z }, width, height)).length > 0) {
+      return { clear: false, surfaceY: null };
+    }
+    return { clear: true, surfaceY };
+  }
+  return { clear: false, surfaceY: null };
 }
 
 export function computeSwimControls(
@@ -127,11 +169,14 @@ export function computeSwimControls(
   const nextPump = ceilingTight ? (p.y <= edge.y - .55 ? true : (p.y >= edge.y || !ceilingClear ? false : swimPump)) : false;
   const horizCeilingClear = !aquatic || edge.motion !== 'swim_horiz' || supported ||
     !t.obstacles(t.bodyBoxAt(offset(aim, 0, Math.max(p.y, edge.y) - aim.y + ceilingPad, 0), width, height)).length;
+  const aboveEdge = t.at({ x: Math.floor(edge.x), y: Math.floor(edge.y) + 1, z: Math.floor(edge.z) });
+  const surfaceTarget = !aboveEdge.isWaterVolume;
+  const floatBias = surfaceTarget ? 0.35 : 0.18;
   const rising = aquatic && !wading && ceilingClear && (
-    edge.motion === 'swim_up' ? p.y < edge.y + (supported && d < STOP_XZ ? -.08 : .18) :
+    edge.motion === 'swim_up' ? p.y < edge.y + (supported && onGround && d < STOP_XZ ? -.08 : floatBias) :
     edge.motion === 'swim_horiz' && (ceilingTight
       ? nextPump
-      : p.y < edge.y + (supported && d < STOP_XZ ? -.08 : (horizCeilingClear ? .18 : -.06)) && (horizCeilingClear || p.y < edge.y - .06)));
+      : p.y < edge.y + (supported && onGround && d < STOP_XZ ? -.08 : (horizCeilingClear ? floatBias : -.06)) && (horizCeilingClear || p.y < edge.y - .06)));
   const targetWaterY = shallow ?? edge.y;
   const inWaterNow = Boolean(isInWater || t.at(p).isWaterVolume);
   const sink = descend && inWaterNow && (!supported || p.y > targetWaterY + .05) && p.y > targetWaterY + .08 &&
@@ -213,7 +258,7 @@ export async function followWater(
   ex: WaterFollowExecutorLike,
   edges: readonly SwimEdgeLike[],
   from: SwimEdgeLike,
-  { takeContinuation, clearAfter = true, onPendingWrite }: FollowWaterOptions = {}
+  { takeContinuation, clearAfter = true, keepWaterBuoyancy = false, onPendingWrite }: FollowWaterOptions = {}
 ): Promise<{ reached?: boolean; reason?: string; index?: number }> {
   if (ex.pendingWrite) {
     if (onPendingWrite) onPendingWrite('unconfirmed_edit');
@@ -237,6 +282,7 @@ export async function followWater(
   ex.watch.pause();
   signal?.addEventListener('abort', abort, { once: true });
   let succeeded = false;
+  let lastDescend = false;
   try {
     while (i < chain.length) {
       if (signal?.aborted) return fail('interrupted');
@@ -309,9 +355,13 @@ export async function followWater(
       }
       const st = ex.stance(), shallow = t.surfaceAt(cellEdge), supported = shallow !== null;
       const descend = corner.motion === 'swim_down';
+      lastDescend = descend;
       const stopXz = corner.stopXz ?? STOP_XZ;
-      const atHeight = supported ? Math.abs(shallow - p.y) < STOP_Y && bot.entity.onGround !== false
-        : (st?.y === Math.floor(corner.y) || !descend && p.y >= corner.y && p.y < corner.y + 1);
+      const atHeight = supported
+        ? (descend
+            ? Math.abs(shallow - p.y) < STOP_Y && bot.entity.onGround !== false
+            : (st?.y === Math.floor(corner.y) || (p.y >= shallow - STOP_Y && p.y < shallow + 1)))
+        : (st?.y === Math.floor(corner.y) || (!descend && p.y >= corner.y && p.y < corner.y + 1));
       const next = chain[j + 1];
       if (!terminal && next) {
         const nextAim = aimAt(next);
@@ -366,6 +416,8 @@ export async function followWater(
   } finally {
     ex.activeCorridor = null;
     signal?.removeEventListener('abort', abort);
-    if (!succeeded || clearAfter) ex.clear();
+    if (!succeeded || clearAfter) {
+      ex.clear(keepWaterBuoyancy && !signal?.aborted && !lastDescend ? { keepWaterBuoyancy: true, descend: false } : undefined);
+    }
   }
 }

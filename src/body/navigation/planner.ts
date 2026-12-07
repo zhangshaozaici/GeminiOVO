@@ -64,6 +64,42 @@ export interface PlannerTimingLike {
 
 const edgeHasEdit = (e: PlannerEdgeLike): boolean => Boolean(edit({ ...e }));
 
+const DEAD_END_DIRS: ReadonlyArray<readonly [number, number]> = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+
+function isDeadEndLeaf(
+  t: PlannerTerrainLike | null | undefined,
+  pos: PlannerVec3,
+  parentPos: PlannerVec3 | null | undefined,
+  spec: PlannerSpecLike,
+): boolean {
+  if (!t || typeof t.at !== 'function' || typeof t.surfaceAt !== 'function') return false;
+  const cx = Math.floor(pos.x);
+  const cy = Math.floor(pos.y);
+  const cz = Math.floor(pos.z);
+  const px = parentPos ? Math.floor(parentPos.x) : null;
+  const pz = parentPos ? Math.floor(parentPos.z) : null;
+  for (const [dx, dz] of DEAD_END_DIRS) {
+    const nx = cx + dx;
+    const nz = cz + dz;
+    if (px !== null && pz !== null && nx === px && nz === pz) continue;
+    const atSame = t.at({ x: nx, y: cy, z: nz });
+    if (!atSame || !atSame.loaded) return false; // Unloaded boundary is an open frontier, not a dead end
+    for (let dy = 1; dy >= -spec.maxDropDown; dy--) {
+      const cand = { x: nx, y: cy + dy, z: nz };
+      const b = t.at(cand);
+      if (!b || !b.loaded) return false;
+      if (b.fenced || b.isHazard) continue;
+      if (spec.allowWater && b.isWaterVolume && t.hasBodyClearance(cand, cand.y)) return false;
+      if (b.isClimbable && !b.isWaterVolume && t.hasBodyClearance(cand, cand.y)) return false;
+      const sy = t.surfaceAt(cand);
+      if (sy !== null && sy - pos.y <= 1.25 && pos.y - sy <= spec.maxDropDown && !t.at({ x: nx, y: Math.floor(sy), z: nz }).isWater && t.hasBodyClearance(cand, sy)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 export interface PlannerMovesLike {
   spec?: PlannerSpecLike;
   terrain: PlannerTerrainLike;
@@ -628,6 +664,8 @@ export class TripPlanner {
           const cand = bestSoFar[idx];
           if (!cand || search.best.get(cand.key) !== cand) continue;
           const isClosed = search.closed.has(cand.key);
+          // Reject already-expanded dry/safe closed nodes (cul-de-sac dead ends with small straight-line h).
+          if (isClosed && (dryOnly || !terrainEdit || cand.unwritten)) continue;
           const targetNode = isClosed ? cand : (cand.parent?.parent ? cand.parent : cand);
           const nextEdge = targetNode === cand ? null : cand.data;
           if (!targetNode?.parent) continue;
@@ -651,6 +689,10 @@ export class TripPlanner {
           allowClosedCut: onBudget || targetNode === next,
         });
         if (!cut) return null;
+        const hasEdits = cut.path.some(edgeHasEdit);
+        if (!hasEdits && nextEdge && isDeadEndLeaf(passMoves.terrain, nextEdge, targetNode.data, passMoves.spec ?? spec)) {
+          return null;
+        }
         if (!onBudget && rock > 0 && h(next.data) >= startH) return null;
         return (cut.witness.kind === 'witnessed_cut' ||
           cut.witness.kind === 'witnessed_place' ||

@@ -8,7 +8,7 @@ import { corridorBounds, elevationCorridor, footprintCorridor, footprintSupports
 import { forecastBankApproach, forecastBankStep, forecastParkour, forecastRunUpHop, verifyParkour, type ParkourBotLike, type ParkourControlState, type ParkourFrame, type ParkourMacro, type ParkourSimContext, type ParkourSpecLike } from './parkour.js';
 import { planBreathEscape } from '../reflex/breath-plan.js';
 import { isEyeSubmerged, resolveRemainingAirMs } from '../world/work-quote.js';
-import { computeSwimControls, treadWaterSurface } from './water-locomotion.js';
+import { computeSwimControls, hasClearWaterColumnToAir, treadWaterSurface } from './water-locomotion.js';
 import { readEntityStatusEffects } from '../world-query/threat-sample.js';
 import type { NavObstacleHit, RouteSpec, StancePos, TerrainCellDesc, TerrainSourceLike, TerrainViewLike, Vec3Like } from './types.js';
 import type { IndexableEntityLike } from './route-policy.js';
@@ -149,11 +149,11 @@ export interface LocoExecutorLike extends LocoMinimalExecutorLike {
   onParkourTick: (() => void) | null;
   watch: {
     pause: () => void;
-    sample: (pos: LocoVec3, moving: boolean, waypoint: LocoVec3) => boolean;
+    sample: (pos: LocoVec3, moving: boolean, waypoint: LocoVec3, opts?: { stallThreshold?: number }) => boolean;
   };
   now: () => number;
   guard: () => void;
-  clear: () => void;
+  clear: (opts?: { keepWaterBuoyancy?: boolean; descend?: boolean }) => void;
   tick: () => Promise<unknown>;
   control: (name: string, active: boolean) => void;
   steer: (pos: Vec3) => Promise<unknown>;
@@ -541,6 +541,33 @@ export class Locomotion {
     const { ex, t } = this;
     if (hazard === 'drowning') {
       try {
+        if (!t.breathable(this.eye())) {
+          const col = hasClearWaterColumnToAir(t, this.feet, {
+            width: this.entity.width ?? 0.6,
+            height: this.entity.height ?? 1.8,
+          });
+          if (col.clear) {
+            const floatDeadline = Math.min(ex.ctx.deadlineMs ?? Infinity, ex.now() + 3500);
+            let bestY = this.feet.y;
+            let stallTicks = 0;
+            while (ex.now() < floatDeadline && this.waterCell() && !t.breathable(this.eye())) {
+              ex.guard();
+              const current = this.hazard({ checkAir: false });
+              if (current && current !== hazard) return false;
+              for (const k of ['forward', 'back', 'left', 'right', 'sprint', 'sneak']) ex.control(k, false);
+              ex.control('jump', true);
+              await ex.tick();
+              const curY = this.feet.y;
+              if (curY > bestY + 0.05) {
+                bestY = curY;
+                stallTicks = 0;
+              } else if (++stallTicks >= 16) {
+                break;
+              }
+            }
+            if (isStableWaterExit(t, this.entity, this)) return true;
+          }
+        }
         for (let attempt = 0; attempt < 4; attempt++) {
           const { air, ascent } = this.drowningPaths();
           const route = (air[0] ?? ascent)?.route;
@@ -600,7 +627,6 @@ export class Locomotion {
     const aquatic = wetMotion(edge.motion), escape = edge.motion === 'escape', climb = edge.motion === 'climb';
     const shallow = aquatic ? t.surfaceAt(cellEdge) : null, supported = shallow !== null;
     const descend = edge.motion === 'swim_down' || edge.motion === 'dive';
-    const asGround = (!aquatic && !climb) || supported;
     ex.watch.pause(); const revision = ex.corrections;
     let swimPump = false;
     for (;;) {
@@ -609,11 +635,16 @@ export class Locomotion {
       const p = this.feet, vel = this.entity.velocity ?? { x: 0, y: 0, z: 0 };
       if (!escape && !emergency && this.hazard()) return false;
       const d = Math.hypot(aim.x - p.x, aim.z - p.z), st = this.stance();
-      const atHeight = asGround ? Math.abs((shallow ?? edge.y) - p.y) < STOP_Y && this.entity.onGround !== false :
-        climb && edge.y < from.y
-          ? p.y <= edge.y + (t.surfaceAt(cellEdge) === edge.y ? STOP_Y : 0.25) &&
-            (t.surfaceAt(cellEdge) !== edge.y || this.entity.onGround !== false)
-          : (st?.y === Math.floor(edge.y) || (!descend && p.y >= edge.y && p.y < edge.y + 1));
+      const atHeight = !aquatic && !climb
+        ? Math.abs(edge.y - p.y) < STOP_Y && this.entity.onGround !== false
+        : aquatic && supported
+          ? (descend
+              ? Math.abs(shallow - p.y) < STOP_Y && this.entity.onGround !== false
+              : (st?.y === Math.floor(edge.y) || (p.y >= shallow - STOP_Y && p.y < shallow + 1)))
+          : climb && edge.y < from.y
+            ? p.y <= edge.y + (t.surfaceAt(cellEdge) === edge.y ? STOP_Y : 0.25) &&
+              (t.surfaceAt(cellEdge) !== edge.y || this.entity.onGround !== false)
+            : (st?.y === Math.floor(edge.y) || (!descend && p.y >= edge.y && p.y < edge.y + 1));
       if (ex.now() >= end || ex.occupied(cellEdge, from) || !t.hasBodyClearance(cellEdge, edge.y) ||
         (aquatic ? !t.at(cellEdge).isWaterVolume : (!climb || !t.at(cellEdge).isClimbable) && t.surfaceAt(cellEdge) !== edge.y)) return false;
       const glide = edge.ice ? Math.hypot(vel.x, vel.z) : 0;
@@ -623,10 +654,12 @@ export class Locomotion {
       }
       const dx = aim.x - p.x, dz = aim.z - p.z, along = d > 0 ? (dx * vel.x + dz * vel.z) / d : 0;
       const coast = edge.ice ? Math.max(0, along) * 10 : 0;
+      const inWaterExit = !aquatic && !descend && !climb &&
+        (from.medium === 'water' || this.entity.isInWater === true || t.at(p).isWaterVolume);
       let horizontalMove = edge.motion !== 'settle' && (edge.ice ?
         d > stopXz * 0.45 && (d > coast + 0.025 || glide < 0.016) :
-        d > Math.min(aquatic ? 0.10 : 0.12, stopXz * 0.6) &&
-        (aquatic || escape || climb || edge.motion === 'jump' || d > Math.max(0, along) * 1.5 + 0.02 || Math.hypot(vel.x, vel.z) < 0.018));
+        d > Math.min(aquatic || inWaterExit ? 0.10 : 0.12, stopXz * 0.6) &&
+        (aquatic || inWaterExit || escape || climb || edge.motion === 'jump' || d > Math.max(0, along) * 1.5 + 0.02 || Math.hypot(vel.x, vel.z) < 0.018));
       if (edge.ice && edge.motion === 'walk' && from.y === edge.y) {
         const foot = { ...p, y: edge.y }, brake = offset(foot, vel.x * 10, 0, vel.z * 10);
         const towards = offset(foot, (aim.x - p.x) * 0.35 / Math.max(d, 0.35), 0, (aim.z - p.z) * 0.35 / Math.max(d, 0.35));
@@ -646,16 +679,14 @@ export class Locomotion {
         aquatic,
       });
       swimPump = sw.swimPump;
-      const climbOutOfWater = !aquatic && !descend && !climb && this.entity.onGround === false &&
-        (from.medium === 'water' || this.entity.isInWater || t.at(p).isWaterVolume) &&
-        p.y < edge.y + 0.05 && sw.ceilingClear;
+      const climbOutOfWater = inWaterExit && p.y < edge.y + 0.08 && sw.ceilingClear;
       const jump = !descend && (sw.rising || climbOutOfWater || (climb && edge.y > p.y) ||
         (edge.motion === 'jump' && p.y < edge.y - 0.1) || (escape && (this.hazard() === 'lava' || p.y < edge.y - 0.08)));
       const sneak = climb && edge.y < p.y && (t.at(cellEdge).name === 'scaffolding' || t.at(cell(p)).name === 'scaffolding');
       const moving = horizontalMove || jump || descend || (aquatic && supported && !atHeight) || edge.motion === 'drop' || (climb && edge.y < p.y);
       const waypoint = aquatic ? { ...aim, y: shallow ?? edge.y + (descend ? 0.2 : 0.15) } : aim;
       const viscousEmergency = (emergency || escape) && (this.entity.isInLava || this.t.at(p).isLava || this.t.at(p).isWaterVolume);
-      if (!viscousEmergency && ex.watch.sample(p, moving, waypoint)) return false;
+      if (!viscousEmergency && ex.watch.sample(p, moving, waypoint, inWaterExit ? { stallThreshold: 4 } : undefined)) return false;
       if (horizontalMove) await ex.steer(new Vec3(aim.x - sw.leadX, sw.lookY, aim.z - sw.leadZ));
       if (revision !== ex.corrections) return false;
       ex.control('forward', horizontalMove); ex.control('jump', jump);
