@@ -344,15 +344,34 @@ export function checkArgs(name: string, rawArgs: unknown): UnknownRecord | null 
         if (typeof v!=='string' || v.length>160) bad('Invalid argument: reason');
       } else if (k==='queue') {
         if (v!=='resume' && v!=='clear') bad('Invalid argument: queue');
+      } else if (k==='queue_mode') {
+        if (v!=='append' && v!=='front' && v!=='replace') bad('Invalid argument: queue_mode');
+      } else if (k==='replace_job_id') {
+        if (typeof v!=='string' || v.length<1) bad('Invalid argument: replace_job_id');
+      } else if (k==='sync_wait_ms') {
+        if (typeof v !== 'number' || !Number.isSafeInteger(v) || v<0 || v>LIMITS.RUN_SCRIPT_SYNC_WAIT_MS) {
+          bad('Invalid argument: sync_wait_ms');
+        }
       }
     }
+    if (Object.hasOwn(args,'replace_job_id') && Object.hasOwn(args,'queue_mode')) {
+      bad('replace_job_id is exclusive with queue_mode.');
+    }
     if (Object.hasOwn(args,'queue')) {
-      for (const k of ['code','playbook','params','version','pipeline']) {
-        if (Object.hasOwn(args,k)) bad('queue is exclusive with code, playbook and pipeline arguments.');
+      for (const k of ['code','playbook','params','version','pipeline','queue_mode','replace_job_id','sync_wait_ms']) {
+        if (Object.hasOwn(args,k)) bad('queue is exclusive with code, playbook, pipeline and queueing options.');
       }
       return { mode:'queue', action:args.queue, keyParts:['queue',args.queue] };
     }
-    return Object.hasOwn(args,'pipeline') ? normalizePipelineInvocation(args) : normalizeRunScriptInvocation(args);
+    if (Object.hasOwn(args,'pipeline')) {
+      const parsed = normalizePipelineInvocation(args);
+      const op = parsed.command.op;
+      if ((op === 'append' || op === 'revise') && (Object.hasOwn(args,'queue_mode') || Object.hasOwn(args,'replace_job_id') || Object.hasOwn(args,'sync_wait_ms'))) {
+        bad(`pipeline ${op} is exclusive with queue_mode, replace_job_id and sync_wait_ms.`);
+      }
+      return parsed;
+    }
+    return normalizeRunScriptInvocation(args);
   }
   const props = schema.properties ?? {};
   for (const k of schema.required??[]) if (!Object.hasOwn(args,k)) bad('Missing argument: '+k);

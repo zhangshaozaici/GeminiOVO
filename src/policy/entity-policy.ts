@@ -1,9 +1,14 @@
 import {
+  ENTITY_METADATA_1201,
   ERROR_CODES as E,
   ContractError,
   TAMEABLE_ENTITY_NAMES,
+  getBeeAngerTime,
+  getWolfAngerTime,
   hasEntityCustomName,
+  isEntityMobAggressiveFlag,
   isEntityTamed,
+  readEntityMetadataByKey,
 } from '../contracts/index.js';
 
 /**
@@ -211,7 +216,16 @@ export function isProtectedFriendlyEntity(entity: unknown, { includeNeutralPack 
   const name = typeof e.name === 'string' ? e.name.replace(/^minecraft:/, '') : '';
   if (PROTECTED_FRIENDLY_NAMES.has(name)) return true;
   if (includeNeutralPack && PACK_AGGRO_NEUTRAL_NAMES.has(name) && e.aggressive !== true && e.hostile !== true) {
-    return true;
+    const isEndermanAngry = name === 'enderman' && (
+      readEntityMetadataByKey(e, 'creepy', ENTITY_METADATA_1201.enderman.creepy) === true ||
+      readEntityMetadataByKey(e, 'stared_at', ENTITY_METADATA_1201.enderman.stared_at) === true
+    );
+    const isAngryNeutral =
+      isEndermanAngry ||
+      getWolfAngerTime(e) > 0 ||
+      getBeeAngerTime(e) > 0 ||
+      ((name === 'piglin' || name === 'zombified_piglin') && isEntityMobAggressiveFlag(e));
+    if (!isAngryNeutral) return true;
   }
   return false;
 }

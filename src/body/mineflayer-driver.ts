@@ -717,7 +717,7 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
       stack.setEpoch?.(this.epoch);
       stack.clearUnreachableCache?.();
     }
-    if (this._fallWaterReflexEnabled) stack.setFallWaterReflex?.(true);
+    stack.setFallWaterReflex?.(this._fallWaterReflexEnabled);
     stack.ensureSlotRules?.();
   }
 
@@ -742,11 +742,13 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
     }
   }
 
-  setAutonomyPolicy({ autoDefend, fallWaterReflex = false }: { autoDefend?: boolean; fallWaterReflex?: boolean } = {}) {
-    this.autoDefend = autoDefend !== false;
-    this._fallWaterReflexEnabled = fallWaterReflex === true;
-    this.autonomy.setFallWaterReflex(fallWaterReflex);
-    if (!this.autonomy.fallWaterReflex) this.session?.fallWater?.interrupt?.('policy_disabled');
+  setAutonomyPolicy({ autoDefend, fallWaterReflex }: { autoDefend?: boolean; fallWaterReflex?: boolean } = {}) {
+    if (autoDefend !== undefined) this.autoDefend = autoDefend !== false;
+    if (fallWaterReflex !== undefined) {
+      this._fallWaterReflexEnabled = fallWaterReflex === true;
+      this.autonomy.setFallWaterReflex(fallWaterReflex);
+      if (!this.autonomy.fallWaterReflex) this.session?.fallWater?.interrupt?.('policy_disabled');
+    }
   }
 
   async disconnect() {
@@ -1576,7 +1578,12 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
     const writeLease = { epoch, signal, tier, generation: ++s.writeGeneration };
     s.activeWrite = writeLease;
     this._cancelSmoothGaze(s);
-    const wait = <W>(promise: Promise<W> | W) => abortable(this.track(promise), signal);
+    const wait = <W>(promise: Promise<W> | W) => {
+      if (promise && typeof (promise as PromiseLike<W>).then === 'function') {
+        void Promise.resolve(promise).catch(() => {});
+      }
+      return this.track(abortable(promise, signal));
+    };
     const timing = this._navigationTimingCtx(ctx ?? {});
     const op = deriveOperationContext({
       ...timing,
@@ -1701,7 +1708,9 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
       session.writeGeneration++;
       session.activeWrite = null;
     }
-    session?.fallWater?.interrupt?.('controls_stopped');
+    if (session?.fallWater?.lease || this.stopLatch?.halted) {
+      session?.fallWater?.interrupt?.('controls_stopped');
+    }
     controller.abort(interrupted());
     let timer: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;

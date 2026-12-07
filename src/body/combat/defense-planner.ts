@@ -318,11 +318,14 @@ export const rememberCombatDecision = <T extends CombatDecision>(sample: object 
 };
 export const isEscapeDisposition = (d: string | null | undefined): boolean => d === 'take_cover' || d === 'break_contact';
 
-function needsRecovery(snapshot: CombatSnapshot, recovering: boolean): boolean {
+function needsRecovery(snapshot: CombatSnapshot, recovering: boolean, canEat = true): boolean {
   const lowThreshold = typeof snapshot.lowHpThreshold === 'number' && Number.isFinite(snapshot.lowHpThreshold)
     ? snapshot.lowHpThreshold
     : LOW_HP;
-  return snapshot.hp <= lowThreshold || snapshot.food < SPRINT_FOOD || (recovering && snapshot.hp < RECOVERED_HP);
+  if (snapshot.hp <= lowThreshold) return true;
+  if (recovering && snapshot.hp < RECOVERED_HP && (canEat || snapshot.food >= 18)) return true;
+  if (!canEat) return false;
+  return snapshot.food < SPRINT_FOOD;
 }
 
 const PASSIVE_DOT_CAUSES = new Set(['drowning', 'fire', 'on_fire', 'in_fire', 'poison', 'magic', 'wither']);
@@ -513,14 +516,14 @@ function decideCombatTick({
   retreatBlocked = false,
 }: DecideCombatInput): CombatDecision {
   const impacts = imminentImpacts(snapshot, terrain);
-  const pressure = assessImpactPressure(snapshot, impacts);
+  const pressure = assessImpactPressure(snapshot, impacts, undefined, shieldAvailable);
   const survivalMargin = assessSurvivalMargin({ snapshot, kit, target: target?.entity, unreachableCache,
     approachBlocked, primaryUnreachable, unreachableTargetKeys });
   const fuse = impacts.find((i): i is Extract<CombatImpact, { kind: 'creeper_fuse' }> => i.kind === 'creeper_fuse');
   const projectile = impacts.find((i): i is Extract<CombatImpact, { kind: 'projectile' }> => i.kind === 'projectile');
   const urgentMelee = impacts.find((i): i is Extract<CombatImpact, { kind: 'melee' }> => i.kind === 'melee' && i.ms <= SHIELD_WARMUP_MS + COMBAT_TICK_MS);
   const swarm = pressure.melee.filter((c) => c.dist - c.profile.reach <= 0.85 * c.profile.closingSpeed).length >= 2;
-  const recover = needsRecovery(snapshot, recovering);
+  const recover = needsRecovery(snapshot, recovering, canEat);
   const sawDanger = Boolean(pressure.nearby.length || pressure.ranged.length || pressure.melee.length ||
     snapshot.contacts.some((c) => c.threatLos && c.fuse && c.dist <= 6));
   const hostileContacts = snapshot.contacts.filter((c) => !c.huntOnly);
@@ -529,21 +532,44 @@ function decideCombatTick({
   const failedRoute = episodeStore?.lastDisposition != null ? episodeStore.failedTactics.get(episodeStore.lastDisposition) : undefined;
   const retreatReason = episodeStore?.tacticStartExposure?.reason ?? failedRoute?.reason ?? null;
   const priorThreats = episodeStore?.tacticStartExposure?.threats ?? failedRoute?.threats;
-  const stillWithdrawing = isEscapeDisposition(episodeStore?.lastDisposition) && retreatReason != null && SURVIVAL_REASONS.has(retreatReason) &&
-    Boolean(priorThreats?.some((key) => threats.includes(key)));
   const rawUnarmed = !(target?.huntOnly && !sawDanger) && (!equipped || Boolean(kit && !kit.hasWeapon && !kit.armorPoints));
-  // Approved product rule: when unarmed/tool-only vs 1-2 regular mobs, immediately counter-attack if already taking hits
-  // or cornered/retreat-blocked; when unhurt and not blocked, prefer clean avoidance instead of charging in.
+  // Approved product rule: when unarmed/tool-only vs 1-2 regular mobs or fast/teleporting chasers,
+  // counter-attack when already taking hits or cornered/retreat-blocked; when unhurt and not blocked,
+  // prefer clean avoidance instead of charging in.
   const regularMobPack = hostileContacts.length > 0 && hostileContacts.length <= 2 &&
-    !hostileContacts.some((c) => Boolean(c.fuse?.active) || c.profile.axeBreaker || c.profile.sonicBoom || c.profile.rawHit >= 7);
+    !hostileContacts.some((c) => Boolean(c.fuse?.active) || c.profile.axeBreaker || c.profile.sonicBoom || (c.profile.rawHit >= 7 && c.entity.name !== 'enderman' && c.profile.closingSpeed < 4.0));
   const closeAttacker = hostileContacts.some((c) => c.dist <= 5.5 && (c.los || isRecentAttacker(c.entity, snapshot.recentAttackers, snapshot.now)));
   const hurtByHostile = isHurtByRecentHostile(snapshot, hostileContacts);
-  const canSelfDefendUnarmed = rawUnarmed && regularMobPack && !survivalMargin.primaryUnreachable && !survivalMargin.shouldRetreat &&
+  const hasEnderman = hostileContacts.some((c) => c.entity.name === 'enderman' && c.dist <= 5.5);
+  const hasFastChaser = hostileContacts.length > 0 && hostileContacts.length <= 2 &&
+    !hostileContacts.some((c) => Boolean(c.fuse?.active) || c.profile.axeBreaker || c.profile.sonicBoom || (c.profile.rawHit >= 10 && c.entity.name !== 'enderman')) &&
+    hostileContacts.some((c) => (c.entity.name === 'enderman' || c.profile.closingSpeed >= 4.0) && c.dist <= 5.5);
+  const standAndFightChaser = Boolean(
+    hasFastChaser &&
+    !recover &&
+    !pressure.outmatched &&
+    !swarm &&
+    !survivalMargin.primaryUnreachable &&
+    !snapshot.effects?.poison &&
+    !snapshot.effects?.wither &&
+    (snapshot.hp >= 14 || (snapshot.hp > LOW_HP && hasEnderman)) &&
+    (equipped || hurtByHostile) &&
+    (kit ? (kit.armorPoints > 0 || hasEnderman) : true),
+  );
+  const stillWithdrawing = !standAndFightChaser &&
+    isEscapeDisposition(episodeStore?.lastDisposition) &&
+    retreatReason != null &&
+    SURVIVAL_REASONS.has(retreatReason) &&
+    Boolean(priorThreats?.some((key) => threats.includes(key))) &&
+    !(equipped && (kit?.armorPoints ?? 0) >= 8 && snapshot.hp >= RECOVERED_HP && !recover && !pressure.outmatched && !survivalMargin.shouldRetreat);
+  const canSelfDefendUnarmed = rawUnarmed && regularMobPack && !survivalMargin.primaryUnreachable &&
+    (!survivalMargin.shouldRetreat || standAndFightChaser) &&
     !pressure.outmatched && !recover && (retreatBlocked || (hurtByHostile && closeAttacker &&
       (!stillWithdrawing || hostileContacts.some((c) => c.dist <= 4.0))));
   const unarmed = rawUnarmed && !canSelfDefendUnarmed;
   const activeWithdrawing = stillWithdrawing && (retreatReason !== 'undergeared' || unarmed);
-  const abandon = unarmed || recover || survivalMargin.shouldRetreat || pressure.outmatched ||
+  const effectiveMarginRetreat = survivalMargin.shouldRetreat && !standAndFightChaser;
+  const abandon = unarmed || recover || effectiveMarginRetreat || pressure.outmatched ||
     activeWithdrawing || Boolean(failedFight && failedFight.until > snapshot.now);
   const escaping = (abandon && sawDanger) || (inWater && (airSupply ?? 300) <= 80);
   const spacing = escaping || Boolean(fuse) || postStrike || projectile?.blockable === false || recover ||
@@ -575,7 +601,7 @@ function decideCombatTick({
   const meleeRechargeGuard = Boolean(
     !swarm &&
     !postStrike &&
-    cooldownMs > 0 &&
+    cooldownMs > 200 &&
     (cooldownMs > SHIELD_WARMUP_MS || snapshot.shieldRaised) &&
     meleeInStrikeRange &&
     (!target || target.entity.name !== 'creeper')
@@ -621,7 +647,7 @@ function decideCombatTick({
     sawDanger,
     threats,
     tacticDistance: rangedStandoff && target ? Math.max(0, 10.5 - target.dist, target.dist - 12) : target?.reach,
-    recharging: cooldownMs > 0 && target != null && target.reach <= snapshot.attackReach,
+    recharging: cooldownMs > 0 && target != null && target.reach <= snapshot.attackReach + 1.5,
     chargingRanged,
   };
   if (!snapshot.pos) {
@@ -744,7 +770,8 @@ function decideCombatTick({
   if (ranged && !shield && target.los) return { ...base, action: 'ranged' };
   if (ranged) return { ...base, action: footwork.step === hold ? 'hold' : 'step' };
   if (target.los && target.reach <= snapshot.attackReach && cooldownMs === 0 &&
-      (!target.fuse || (!target.fuse.active && supported && Boolean(exit))) && !(hold.ledge && !footwork.step.ledge)) {
+      (!target.fuse || (!target.fuse.active && supported && Boolean(exit))) &&
+      (!supported || !(hold.ledge && !footwork.step.ledge))) {
     const meleeGap = !target.fuse && !target.profile.ranged &&
       target.dist - target.profile.reach > target.profile.closingSpeed * 0.4;
     const jumpCrit = sprint && !effects.blindness && onGround && Boolean(hold.jumpClear) && !shield && !hold.ledge &&
@@ -773,7 +800,7 @@ function observeTactic(store: CombatEpisodeStore, d: CombatDecision): boolean {
   store.lastDisposition = disposition;
   for (const [key, failure] of store.failedTactics) if (failure.until <= now) store.failedTactics.delete(key);
   if (!sawDanger || !hold || !pos || !['step', 'hold'].includes(d.action) ||
-      (disposition === 'fight' && (d.recharging || d.chargingRanged)) || (d.shield && d.controlled)) {
+      (disposition === 'fight' && (d.recharging || d.chargingRanged || d.shield)) || (d.shield && d.controlled)) {
     store.tactic = disposition;
     store.tacticStartedAt = now;
     store.tacticStartExposure = null;

@@ -263,13 +263,21 @@ function metadata(entity: CombatEntityLike, data: MetadataLookupLike, name: stri
   return readEntityMetadataByKey(entity, name, index, data);
 }
 
-function isAggressive(entity: CombatEntityLike, data?: MetadataLookupLike): boolean {
+export function isAggressiveEntity(entity: CombatEntityLike | null | undefined, data?: MetadataLookupLike): boolean {
+  if (!entity) return false;
   return entity.aggressive === true ||
     isGhastCharging(entity, data) ||
-    (entity.name === 'enderman' && metadata(entity, data, 'creepy', ENTITY_METADATA_1201.enderman.creepy) === true) ||
+    (entity.name === 'enderman' && (
+      metadata(entity, data, 'creepy', ENTITY_METADATA_1201.enderman.creepy) === true ||
+      metadata(entity, data, 'stared_at', ENTITY_METADATA_1201.enderman.stared_at) === true
+    )) ||
     getWolfAngerTime(entity) > 0 ||
     getBeeAngerTime(entity) > 0 ||
     ((entity.name === 'piglin' || entity.name === 'zombified_piglin') && isEntityMobAggressiveFlag(entity, data));
+}
+
+function isAggressive(entity: CombatEntityLike, data?: MetadataLookupLike): boolean {
+  return isAggressiveEntity(entity, data);
 }
 
 function creeperSignal(entity: CombatEntityLike | null | undefined, data?: MetadataLookupLike): CreeperFuseSignal | null {
@@ -643,7 +651,11 @@ export function buildCombatSnapshot(input: CombatSnapshotInput = {}): CombatSnap
       const pos = entityPos(live);
       const maxScan = Math.max(24, rangedMaxRangeFor(live.name));
       if (seen.has(live.id) || !pos || dist3d(pos, ctx.pos) > maxScan || !isAggressive(live, ctx.entitiesByName)) continue;
-      const visible = input.terrain?.clearRay?.(eye(ctx.pos), eye(pos, (live.height ?? 1.8) * 0.8));
+      const h = live.height ?? 1.8;
+      const visible = input.terrain?.clearRay
+        ? (input.terrain.clearRay(eye(ctx.pos), eye(pos, h * 0.8)) ||
+            (h > 2.0 && input.terrain.clearRay(eye(ctx.pos), eye(pos, h * 0.5))))
+        : undefined;
       threats.push({ ...live, hasLineOfSight: visible });
     }
   }
@@ -840,6 +852,7 @@ export function assessImpactPressure(
   snapshot: CombatSnapshot,
   impacts: readonly CombatImpact[] = imminentImpacts(snapshot),
   horizonMs = COMBAT_PRESSURE_MS,
+  shieldAvailable = snapshot.shieldEquipped,
 ): ImpactPressure {
   const nearby = impacts.filter(i => i.ms <= horizonMs && i.damage > 0);
   const hp = snapshot.hp + snapshot.absorption;
@@ -852,6 +865,25 @@ export function assessImpactPressure(
     const proj = i.kind === 'projectile' ? i.source.projectile : null;
     sources.add(i.source.entity.id ?? proj ?? i.source.entity);
   }
+  const shieldWarmReady = Boolean(snapshot.shieldEquipped && shieldAvailable);
+  const primaryOrigin = nearby[0]?.source?.pos ?? null;
+  let unblockedBurstDamage = 0;
+  let shieldBrokenByAxe = false;
+  for (const i of nearby) {
+    const canBlockSameArc = Boolean(
+      shieldWarmReady &&
+      !shieldBrokenByAxe &&
+      i.blockable &&
+      i.ms >= (snapshot.shieldRaised ? 0 : 250) &&
+      primaryOrigin && snapshot.pos && i.source.pos &&
+      ((i.source.pos.x - snapshot.pos.x) * (primaryOrigin.x - snapshot.pos.x) +
+        (i.source.pos.z - snapshot.pos.z) * (primaryOrigin.z - snapshot.pos.z)) > 0,
+    );
+    if (!canBlockSameArc) unblockedBurstDamage += i.damage;
+    if (canBlockSameArc && i.kind === 'melee' && i.source.profile?.axeBreaker) {
+      shieldBrokenByAxe = true;
+    }
+  }
   const ranged = snapshot.contacts.filter(c => !c.huntOnly && c.rangedLos && c.dist <= c.profile.rangedRange);
   const melee = snapshot.contacts.filter(c => !c.huntOnly && !c.fuse && !c.profile.ranged && c.threatLos &&
     c.dist <= c.profile.reach + c.profile.closingSpeed * horizonMs / 1000);
@@ -859,7 +891,7 @@ export function assessImpactPressure(
   const sustainedDamage = estimateConservativeDpsUpperBound({ snapshot }) * horizonMs / 1000;
   return { nearby, burstDamage, sustainedDamage, lethalImpact, ranged, melee,
     sourceCount: sources.size,
-    outmatched: burstDamage >= hp || (sources.size >= 3 && sustainedDamage >= hp) || (sources.size >= 2 && sustainedDamage >= hp * 1.65) };
+    outmatched: (shieldWarmReady ? unblockedBurstDamage : burstDamage) >= hp || (sources.size >= 3 && sustainedDamage >= hp) || (sources.size >= 2 && sustainedDamage >= hp * 1.65) };
 }
 
 /**
@@ -956,7 +988,12 @@ function normalizeThreatContext(input: CombatSnapshotInput = {}) {
     canSee: input.canSee ?? (terrain?.clearRay
       ? (entity: CombatEntityLike, from: Vec3Like | null) => {
         const at = entityPos(entity);
-        return Boolean(from && at && terrain.clearRay!(eye(at, (entity.height ?? 1.8) * 0.8), eye(from)));
+        if (!from || !at) return false;
+        const h = entity.height ?? 1.8;
+        return Boolean(
+          terrain.clearRay!(eye(at, h * 0.8), eye(from)) ||
+          (h > 2.0 && terrain.clearRay!(eye(at, h * 0.5), eye(from))),
+        );
       } : null),
     attackReach,
     lowHpThreshold,
@@ -975,12 +1012,20 @@ export function estimateEffectiveHp(input: CombatSnapshotInput = {}): number {
   return Number((ctx.hp + ctx.absorption).toFixed(4));
 }
 
+const NON_COMBAT_DAMAGE_CAUSES = new Set([
+  'fall', 'fire', 'on_fire', 'in_fire', 'lava', 'drowning', 'starve',
+  'suffocate', 'cactus', 'sweet_berry_bush', 'freeze', 'magma', 'hot_floor', 'in_wall', 'cramming',
+]);
+
 function estimateObservedNetDps(damageWindow: DamageWindowLike | null | undefined, now: number): number {
   if (!damageWindow || typeof damageWindow !== 'object') return 0;
-  const events = Array.isArray(damageWindow.events) ? damageWindow.events : [];
-  const totalLoss = typeof damageWindow.totalLoss === 'number' && Number.isFinite(damageWindow.totalLoss)
-    ? Math.max(0, damageWindow.totalLoss)
-    : 0;
+  const rawEvents = Array.isArray(damageWindow.events) ? damageWindow.events : [];
+  const events = rawEvents.filter((e) => !e?.cause || !NON_COMBAT_DAMAGE_CAUSES.has(e.cause));
+  const totalLoss = rawEvents.length > 0
+    ? events.reduce((sum, e) => sum + (Number.isFinite(e?.amount) && e.amount > 0 ? e.amount : 0), 0)
+    : (typeof damageWindow.totalLoss === 'number' && Number.isFinite(damageWindow.totalLoss)
+      ? Math.max(0, damageWindow.totalLoss)
+      : 0);
   const windowMs = typeof damageWindow.windowMs === 'number' && Number.isFinite(damageWindow.windowMs) && damageWindow.windowMs > 0
     ? damageWindow.windowMs
     : 10_000;
@@ -1040,12 +1085,18 @@ export function estimateConservativeDpsUpperBound(input: CombatSnapshotInput = {
     const dy = pos && ctx.pos ? pos.y - ctx.pos.y : 0;
     const close = reach <= 3 || dist <= 3.2;
     const nearby = dist <= 5.5 || (dy >= 1.5 && dist <= 6.5);
+    const circlingDragon = contact.entity.name === 'ender_dragon' && (dist > 14 || dy > 8);
+    const meleeExposure = contact.threatLos
+      ? (close ? 1 : nearby ? 0.75 : dist <= 10 ? 0.35 : dist <= 16 ? 0.1 : 0)
+      : (close || nearby ? 0.15 : 0);
     const exposure = profile.sonicBoom && dist <= 15
       ? 1
-      : profile.ranged
-        ? (rangedLos ? (dist <= profile.rangedRange ? (dist <= 16 ? 1 : 0.75) : 0.35) : (dist <= 6 ? 0.15 : 0))
-        : (close ? 1 : nearby ? 0.75 : dist <= 10 ? 0.35 : dist <= 16 ? 0.1 : 0);
-    if (!profile.ranged && (close || nearby)) meleeCount++;
+      : circlingDragon
+        ? 0.15
+        : profile.ranged
+          ? (rangedLos ? (dist <= profile.rangedRange ? (dist <= 16 ? 1 : 0.75) : 0.35) : (dist <= 6 ? 0.15 : 0))
+          : meleeExposure;
+    if (!profile.ranged && contact.threatLos && (close || nearby)) meleeCount++;
     const hitRaw = profile.sonicBoom && dist > profile.reach ? (profile.sonicHit ?? 10) : profile.rawHit;
     const hitRate = profile.sonicBoom && dist > profile.reach ? (profile.sonicRate ?? 0.35) : profile.rate;
     const hit = profile.ignoresArmor ? hitRaw : applyArmorDamageReduction(hitRaw, ctx.armor, ctx.toughness);
@@ -1115,9 +1166,11 @@ export function assessSurvivalMargin(obsOrSample: SurvivalMarginInput = {}): Sur
   for (const threat of ranked) {
     const ePos = entityPos(threat);
     const d = targetCenterDistance(threat, ctx.pos, ePos);
-    if (d <= 10) nearbyHostileCount++;
-    if (ePos && ctx.pos && ePos.y - ctx.pos.y >= 1.8 && d <= 8) elevatedThreatCount++;
-    if (hasRangedLineOfSight(threat, d, ctx.canSee, ctx.pos) && d <= Math.max(24, rangedMaxRangeFor(threat?.name))) {
+    const dy = ePos && ctx.pos ? ePos.y - ctx.pos.y : 0;
+    const circlingDragon = threat?.name === 'ender_dragon' && (d > 14 || dy > 8);
+    if (d <= 10 && !circlingDragon) nearbyHostileCount++;
+    if (dy >= 1.8 && d <= 8 && !circlingDragon) elevatedThreatCount++;
+    if (!circlingDragon && hasRangedLineOfSight(threat, d, ctx.canSee, ctx.pos) && d <= Math.max(24, rangedMaxRangeFor(threat?.name))) {
       rangedLosCount++;
       if (d < closestRangedDist) closestRangedDist = d;
     }
@@ -1161,8 +1214,9 @@ export function assessSurvivalMargin(obsOrSample: SurvivalMarginInput = {}): Sur
     obsOrSample?.losBreakBlocks,
     rangedLosCount > 0 ? 4 + Math.min(4, rangedLosCount - 1) + (unarmored && rangedLosCount >= 2 ? 1 : 0) : 0
   )!;
+  const rangedShieldScale = ctx.shieldEquipped ? 0.65 : 1;
   const losBreakMs = rangedLosCount > 0
-    ? firstFinite(obsOrSample?.losBreakMs, obsOrSample?.coverTimeMs, losBreakBlocks * speedPenalty)!
+    ? firstFinite(obsOrSample?.losBreakMs, obsOrSample?.coverTimeMs, losBreakBlocks * speedPenalty * rangedShieldScale)!
     : 0;
   const approachOrLosBreakMs = firstFinite(
     obsOrSample?.approachOrLosBreakMs,
@@ -1172,7 +1226,7 @@ export function assessSurvivalMargin(obsOrSample: SurvivalMarginInput = {}): Sur
           Number.isFinite(closestRangedDist)
             ? (hasRangedWeapon
                 ? Math.min(900, Math.max(0, closestRangedDist - ctx.attackReach) * 120)
-                : Math.min(2500, Math.max(0, closestRangedDist - ctx.attackReach) * (rangedLosCount >= 3 ? 250 : 190)))
+                : Math.min(2500, Math.max(0, closestRangedDist - ctx.attackReach) * (rangedLosCount >= 3 ? 250 : 190) * rangedShieldScale))
             : 0
         )
       : (Number.isFinite(closestThreatDist) && closestThreatDist > ctx.attackReach

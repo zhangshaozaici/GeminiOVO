@@ -12,7 +12,7 @@ import { Goals } from '../../navigation/goals.js';
 import { raycastFirstHit } from '../../navigation/work-geometry.js';
 import { error } from '../../world/driver-helpers.js';
 import { cancelHeldUse, sendUseItem } from '../../protocol/input-763.js';
-import { asFiniteNumber, type Vec3Like } from '../../protocol/types.js';
+import { asFiniteNumber, asRecord, type Vec3Like } from '../../protocol/types.js';
 import {
   DRINKABLE_CONSUMABLES,
   SHIELD_WARMUP_MS,
@@ -247,7 +247,8 @@ export async function executeHeldUse(
       }
       driver._activeHold = holdState;
       const eatStartedAt = Date.now();
-      const eatWindowMs = Math.max(holdMs, 1600);
+      // Vanilla MC 1.20.1 consume durations: dried_kelp = 16 ticks (800ms), honey_bottle = 40 ticks (2000ms), others = 32 ticks (1600ms).
+      const eatWindowMs = heldName === 'dried_kelp' ? 800 : heldName === 'honey_bottle' ? 2000 : 1600;
       const beforeSlotEntry = activeSlot != null ? driver.ledger?.item(activeSlot) ?? null : null;
       const beforeSlotCount = beforeSlotEntry?.count ?? null;
       const beforeFood = typeof bot.food === 'number' && Number.isFinite(bot.food) ? bot.food : null;
@@ -300,19 +301,27 @@ export async function executeHeldUse(
           }
           const elapsedMs = Date.now() - eatStartedAt;
           let unchangedAfterSettle = elapsedMs < Math.max(0, eatWindowMs - 250);
-          if (!unchangedAfterSettle) {
-            let settledDelay = true;
-            try {
-              await delay(100, undefined, driver.controls?.signal ? { signal: driver.controls.signal } : undefined);
-            } catch {
-              settledDelay = false;
-            }
-            if (settledDelay && !driver.controls?.signal?.aborted) {
+          const rawAbortReason = signal.reason;
+          const isUrgentPreempt = Boolean(
+            driver.epoch !== epoch ||
+            asRecord(asRecord(driver.session)?.fallWater)?.lease ||
+            asRecord(asRecord(driver.session)?.fallWater)?.fallPreempted ||
+            (rawAbortReason && typeof rawAbortReason === 'object' && (
+              (rawAbortReason as { reason?: unknown }).reason === 'paused_by_reflex' ||
+              ((rawAbortReason as { details?: { reason?: unknown } | null }).details?.reason === 'paused_by_reflex')
+            )),
+          );
+          if (!unchangedAfterSettle && !isUrgentPreempt) {
+            const pingRaw = asRecord(asRecord(bot)?.player)?.ping;
+            const pingMs = typeof pingRaw === 'number' && Number.isFinite(pingRaw) ? pingRaw : 50;
+            const settleMs = Math.min(120, Math.max(60, pingMs + 40));
+            await delay(settleMs);
+            const sessionRec = asRecord(driver.session);
+            if (driver.epoch === epoch && sessionRec?.ended !== true) {
               const afterSlotEntry = activeSlot != null ? driver.ledger?.item(activeSlot) ?? null : null;
               const afterSlotCount = afterSlotEntry?.count ?? null;
               const afterFood = typeof bot.food === 'number' && Number.isFinite(bot.food) ? bot.food : null;
               if (
-                driver.epoch === epoch &&
                 beforeSlotCount !== null &&
                 afterSlotCount === beforeSlotCount &&
                 afterSlotEntry?.name === beforeSlotEntry?.name &&

@@ -55,7 +55,7 @@ test('MCP tools expose 8 resident schemas within budget, generated docs stay ali
   const rs = getMcpTool('run_script').inputSchema;
   assert.deepEqual(rs.required, ['request_id']);
   assert.deepEqual(Object.keys(rs.properties).sort(), [
-    'code', 'full_state', 'intent', 'params', 'pipeline', 'playbook', 'processed_after', 'queue', 'reason', 'request_id', 'state_rev', 'version',
+    'code', 'full_state', 'intent', 'params', 'pipeline', 'playbook', 'processed_after', 'queue', 'queue_mode', 'reason', 'replace_job_id', 'request_id', 'state_rev', 'sync_wait_ms', 'version',
   ]);
   assert.deepEqual(rs.oneOf.map(({ required }) => required), [['playbook'], ['code'], ['pipeline'], ['queue']]);
   assert.deepEqual(rs.properties.pipeline.properties.op.enum, ['start', 'append', 'revise', 'resume']);

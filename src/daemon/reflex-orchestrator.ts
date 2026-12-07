@@ -73,6 +73,8 @@ export interface ReflexSchedulerPort {
 export interface ReflexOwnerChatPort {
   handlePostCombat: (remark: UnknownRecord) => void;
   observeCurrentBiome: () => void;
+  handleLowHpClutch?: (input?: { health?: unknown; source?: unknown }) => void;
+  flushDeferredMoment?: () => void;
 }
 
 export interface ReflexOrchestratorHost extends DaemonRuntimeView {
@@ -102,13 +104,14 @@ const NON_FATAL_SUSPEND_COOLDOWN_MS = 1500;
 
 export class ReflexOrchestrator {
   private readonly host: ReflexOrchestratorHost;
-  _activeReflex: { lease: BodyLease; settled: Promise<void>; silent: boolean } | null = null;
+  _activeReflex: { lease: BodyLease; settled: Promise<void>; silent: boolean; urgent?: boolean } | null = null;
   _queuedReflex: { intent: ReflexIntent; payload: UnknownRecord } | null = null;
   _reflexTransition: { tier: number; source: string } | null = null;
   _lastNonFatalSuspendAt = 0;
   _lastNonFatalSuspendEpoch: number | null = null;
   _lastNonFatalSuspendJobId: string | null = null;
   _lastNonFatalSuspendTargetId: unknown = null;
+  _recentSuspendTargetIds = new Set<unknown>();
 
   constructor(host: ReflexOrchestratorHost) {
     this.host = host;
@@ -199,7 +202,7 @@ export class ReflexOrchestrator {
     body.setAutonomyPolicy?.({
       autoDefend: meta?.autoDefend ?? true,
       ...hints,
-      ...(meta?.fallWaterReflex === true ? { fallWaterReflex: true } : {}),
+      fallWaterReflex: meta?.fallWaterReflex ?? true,
       ...(meta?.allowAutoDrop !== undefined ? { allowAutoDrop: meta.allowAutoDrop } : {}),
       ...(meta?.keepItems !== undefined ? { keepItems: [...meta.keepItems] } : {}),
     });
@@ -340,6 +343,7 @@ export class ReflexOrchestrator {
     if (capabilities.get(id)?.kind !== 'write') return null;
 
     const posCandidate = unwrapped.pos ?? payload.pos;
+    const reason = asString(unwrapped.reason ?? payload.reason);
     const regionKey = asString(unwrapped.regionKey ?? payload.regionKey);
     const waterRegionKey = asString(unwrapped.waterRegionKey ?? payload.waterRegionKey);
     const exitKey = asString(unwrapped.exitKey ?? payload.exitKey);
@@ -369,6 +373,7 @@ export class ReflexOrchestrator {
       ...(hazardActive !== undefined ? { hazardActive } : {}),
       ...(typeof targetId === 'number' && Number.isSafeInteger(targetId) ? { targetId } : {}),
       ...(typeof unwrapped.target === 'string' ? { target: unwrapped.target } : {}),
+      ...(reason ? { reason } : {}),
       ...((unwrapped.ruleId ?? payload.ruleId) ? { ruleId: unwrapped.ruleId ?? payload.ruleId } : {}),
       ...(regionKey ? { regionKey } : {}),
       ...(waterRegionKey ? { waterRegionKey } : {}),
@@ -469,6 +474,11 @@ export class ReflexOrchestrator {
 
   resumePausedLeaseIfIdle({ skipCooldown = false, targetId = null }: { skipCooldown?: boolean; targetId?: unknown } = {}): void {
     const { arbiter } = this.host;
+    if (arbiter.dirty && arbiter.pausedLease && !arbiter.lease && !arbiter.revoking) {
+      this._queuedReflex = null;
+      arbiter.resume(arbiter.pausedLease);
+      return;
+    }
     if (
       arbiter.pausedLease &&
       !this._reflexTransition &&
@@ -481,6 +491,7 @@ export class ReflexOrchestrator {
         this._lastNonFatalSuspendEpoch = arbiter.pausedLease.epoch;
         this._lastNonFatalSuspendJobId = arbiter.pausedLease.jobId;
         this._lastNonFatalSuspendTargetId = targetId;
+        if (targetId != null) this._recentSuspendTargetIds.add(targetId);
       }
       arbiter.resume(arbiter.pausedLease);
     }
@@ -497,6 +508,7 @@ export class ReflexOrchestrator {
     const canYield =
       arbiter.canPreempt(AUTONOMY_TIERS.COGNITIVE_TASK) ||
       lease.priority === 'idle' ||
+      (lease.tier === AUTONOMY_TIERS.BODY_MAINTENANCE && this._activeReflex?.lease === lease && this._activeReflex.urgent !== true) ||
       (yieldCombat && lease.tier === AUTONOMY_TIERS.COMBAT_DEFENSE && this._activeReflex?.lease === lease);
     if (
       lease === arbiter.lease &&
@@ -511,6 +523,24 @@ export class ReflexOrchestrator {
     return true;
   }
 
+  drainOrphanedQueuedReflex(): void {
+    const { arbiter } = this.host;
+    if (arbiter.dirty) {
+      this._queuedReflex = null;
+      this.resumePausedLeaseIfIdle({ skipCooldown: true });
+      return;
+    }
+    if (this._reflexTransition || this._activeReflex || arbiter.lease || arbiter.revoking) return;
+    if (this.host.getState() !== C.READY) return;
+    const queued = this._queuedReflex;
+    if (!queued) {
+      this.resumePausedLeaseIfIdle();
+      return;
+    }
+    this._queuedReflex = null;
+    void this.runReflex(queued.payload).catch(() => {});
+  }
+
   yieldReflexForJob(lease: BodyLease): void {
     const priorReflex = this._activeReflex;
     const transition = { tier: AUTONOMY_TIERS.COGNITIVE_TASK, source: 'run_script' };
@@ -521,10 +551,12 @@ export class ReflexOrchestrator {
         if (priorReflex && priorReflex.lease === lease) await priorReflex.settled;
         const queued = this._queuedReflex;
         this._queuedReflex = null;
+        if (this._reflexTransition === transition) this._reflexTransition = null;
         const intent = queued && this.parseReflexProposal(queued.payload);
-        if (intent && !(intent.tier === AUTONOMY_TIERS.BODY_MAINTENANCE && intent.urgent !== true)) {
-          this._reflexTransition = null;
+        if (intent && intent.tier <= AUTONOMY_TIERS.THREAT_RESPONSE) {
           this.host.onReflexDispatch(queued.payload);
+        } else {
+          this.host.wakeAdmissionWaiters();
         }
       } catch {
         // The arbiter quarantines failed cleanup; admission checks report BODY_DIRTY.
@@ -662,22 +694,32 @@ export class ReflexOrchestrator {
     if (isPauseCandidate && lease) {
       const reasonStr = typeof intent.reason === 'string' ? intent.reason : '';
       const resolvedTargetId = intent.targetId ?? (intent.args as { entityId?: unknown } | undefined)?.entityId ?? null;
+      const sinceLastSuspend = Date.now() - this._lastNonFatalSuspendAt;
+      if (sinceLastSuspend >= NON_FATAL_SUSPEND_COOLDOWN_MS || this._lastNonFatalSuspendJobId !== lease.jobId || this._lastNonFatalSuspendEpoch !== intent.epoch) {
+        this._recentSuspendTargetIds.clear();
+      }
       const isNewCombatTarget =
         intent.id === 'mc.attack' &&
         resolvedTargetId != null &&
-        resolvedTargetId !== this._lastNonFatalSuspendTargetId;
+        resolvedTargetId !== this._lastNonFatalSuspendTargetId &&
+        !this._recentSuspendTargetIds.has(resolvedTargetId);
       const isEmergencySuspend =
         isNewCombatTarget ||
-        (intent.tier === AUTONOMY_TIERS.THREAT_RESPONSE && (intent.urgent === true || intent.id === 'mc.use' ||
-          reasonStr === 'totem_emergency_swap' || reasonStr.startsWith('deflect_'))) ||
-        (intent.tier === AUTONOMY_TIERS.BODY_MAINTENANCE && intent.urgent === true) ||
         reasonStr === 'creeper_fuse' ||
-        reasonStr === 'cornered_counter';
+        reasonStr === 'cornered_counter' ||
+        reasonStr === 'totem_emergency_swap' ||
+        reasonStr === 'projectile' ||
+        reasonStr === 'ranged_need_shield' ||
+        reasonStr === 'combat_need_shield' ||
+        reasonStr === 'equip_shield' ||
+        reasonStr.startsWith('deflect_') ||
+        (intent.tier === AUTONOMY_TIERS.THREAT_RESPONSE && intent.id === 'mc.use') ||
+        (intent.tier === AUTONOMY_TIERS.BODY_MAINTENANCE && intent.urgent === true && reasonStr !== 'calm_eat');
       if (
         !isEmergencySuspend &&
         this._lastNonFatalSuspendEpoch === intent.epoch &&
         this._lastNonFatalSuspendJobId === lease.jobId &&
-        Date.now() - this._lastNonFatalSuspendAt < NON_FATAL_SUSPEND_COOLDOWN_MS
+        sinceLastSuspend < NON_FATAL_SUSPEND_COOLDOWN_MS
       ) {
         return;
       }
@@ -690,7 +732,8 @@ export class ReflexOrchestrator {
       if (lease) {
         const priorReflex = this._activeReflex;
         if (isPauseCandidate && lease) {
-          await arbiter.suspend(lease, { reason: REVOKE_REASONS.PREEMPTED });
+          const suspended = await arbiter.suspend(lease, { reason: REVOKE_REASONS.PREEMPTED });
+          if (!suspended) return;
         } else {
           const curActive = this.host.getActiveJob();
           const cancelsPaused =
@@ -836,7 +879,7 @@ export class ReflexOrchestrator {
     const settled = new Promise<void>((resolve) => {
       resolveSettled = resolve;
     });
-    const entry = { lease: own, settled, silent: activeIntent.silent };
+    const entry = { lease: own, settled, silent: activeIntent.silent, urgent: activeIntent.urgent === true };
     this._activeReflex = entry;
     const isReturnProposal =
       activeIntent.id === 'mc.move' &&
@@ -1152,7 +1195,19 @@ export class ReflexOrchestrator {
           activeIntent.reason === 'equip_shield');
       const activeTargetId = activeIntent.targetId ?? (activeIntent.args as { entityId?: unknown } | undefined)?.entityId ?? null;
       this.resumePausedLeaseIfIdle({ skipCooldown, targetId: activeTargetId });
-      if (remark && this.host.getEpoch() === activeIntent.epoch) ownerChat.handlePostCombat(remark);
+      if (remark && this.host.getEpoch() === activeIntent.epoch) {
+        ownerChat.handlePostCombat(remark);
+        if (remark.escaped === true || remark.killed === true) {
+          try {
+            const snap = this.host.getBody()?.snapshot?.();
+            const hp = typeof snap?.health === 'number' ? snap.health : undefined;
+            if (hp !== undefined && hp > 0 && hp <= 6) {
+              ownerChat.handleLowHpClutch?.({ health: hp, source: remark.target ?? activeIntent.hazard });
+            }
+          } catch {}
+        }
+      }
+      queueMicrotask(() => ownerChat.flushDeferredMoment?.());
       if (activeIntent.id === 'mc.move' && this.host.getEpoch() === activeIntent.epoch && this.host.getState() === C.READY) {
         try {
           ownerChat.observeCurrentBiome();

@@ -247,6 +247,8 @@ export class JourneyOrchestrator {
     const deadlineMs = startedAt + totalTimeoutMs;
     const baseExternalPaused = this.getPausedMs();
     let reflexPausedMs = 0;
+    let reflexPauseCount = 0;
+    const MAX_REFLEX_PAUSES = 8;
     const effectiveNow = () => this.now() - reflexPausedMs - Math.max(0, this.getPausedMs() - baseExternalPaused);
 
     const totalEdits: JourneyEdits = { broken: 0, placed: 0, opened: 0 };
@@ -390,10 +392,12 @@ export class JourneyOrchestrator {
         : Math.min(remFloor, 25_000);
 
       const legStartedAt = this.now();
+      const extPausedBefore = this.getPausedMs();
       const r = await this.runLeg(legArgs, { timeoutMs: legTimeoutMs, isFinalLeg, legIndex: leg });
       const legWallMs = Math.max(0, this.now() - legStartedAt);
+      const extPausedDelta = Math.max(0, this.getPausedMs() - extPausedBefore);
       if (r?.reason === 'paused_by_reflex') {
-        reflexPausedMs += legWallMs;
+        reflexPausedMs += Math.max(0, legWallMs - extPausedDelta);
       }
       lastRes = r;
       totalEdits.broken += r?.edits?.broken ?? 0;
@@ -424,6 +428,19 @@ export class JourneyOrchestrator {
         };
       }
 
+      if (!r?.reached && r?.reason === 'paused_by_reflex') {
+        reflexPauseCount++;
+        if (reflexPauseCount <= MAX_REFLEX_PAUSES) {
+          leg--;
+          continue;
+        }
+        return {
+          ...r,
+          edits: { ...totalEdits },
+          timing: { ...totalTiming, totalMs: Math.max(0, this.now() - startedAt) },
+        };
+      }
+
       const afterPos = r?.pos ?? this.getPos() ?? cur;
       const curMetric = metricFor(afterPos);
       const madeEdits = (r?.edits?.broken ?? 0) + (r?.edits?.placed ?? 0) + (r?.edits?.opened ?? 0) > 0;
@@ -437,9 +454,6 @@ export class JourneyOrchestrator {
       }
 
       if (!r?.reached) {
-        if (r?.reason === 'paused_by_reflex') {
-          continue;
-        }
         const oscillationBlocked = r?.reason === 'oscillation_loop' || r?.diagnosis?.code === 'oscillation_loop';
         const retryable = !oscillationBlocked && (
           r?.reason === 'search_budget' ||

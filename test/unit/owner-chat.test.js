@@ -439,14 +439,14 @@ test('tactical sightings, biome/weather/dayPhase/owner_near, priority coalescing
   assert.deepEqual(pBody.chatLines, []);
 });
 
-test('moment cooldowns (45s default / 15s urgent), EventLog TTL expiry, per-kind superseding, and ephemeral eviction', async (t) => {
+test('moment cooldowns (18s default / 8s urgent), EventLog TTL expiry, per-kind superseding, and ephemeral eviction', async (t) => {
   const { core, body, tick, environment, moments } = await companion(t);
   const { ownerChat } = core;
   const sight = (id) => ({ threats: { visibleFusingCreeper: { id, fusing: true, state: 'visible' } } });
 
-  // Manual say resets low-priority (<6) moment cooldown but does NOT delay urgent (>=6) cues.
+  // Manual say applies a brief 5s anti-spam floor on low-priority (<6) cues but does NOT delay urgent (>=6) cues.
   assert.deepEqual(await core.call('say', { text: '刚聊了一句。', request_id: 'say-reset-1' }), { sent: true });
-  tick(10_000);
+  tick(3_000);
   environment({ type: 'weather', weather: 'rain', prev: 'clear' }); await flush();
   assert.equal(moments().length, 0);
 
@@ -454,8 +454,8 @@ test('moment cooldowns (45s default / 15s urgent), EventLog TTL expiry, per-kind
   ownerChat.handleTacticalTransition(null, sight(1)); await flush();
   assert.equal(moments().at(-1).subject, 'creeper');
 
-  // Low-priority weather requires full 45s cooldown after last moment.
-  tick(20_000);
+  // Low-priority weather requires full 18s cooldown after last moment.
+  tick(10_000);
   environment({ type: 'weather', weather: 'thunder', prev: 'rain' }); await flush();
   assert.equal(moments().some((m) => m.kind === 'weather'), false);
   tick(DEFAULT_MOMENT_COOLDOWN_MS);

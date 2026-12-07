@@ -203,6 +203,8 @@ export class DaemonCore {
   readonly jobQueueManager: JobQueueManager;
   private readonly _memoryCtx: MemoryToolContext;
   private _pendingRequestId: string | null = null;
+  private _lastDeathMeta: { deathCause?: unknown; deathPos?: unknown; dimension?: unknown } | null = null;
+  private _lastKnownDimension: string | null = null;
 
   onDrop: (pkt?: UnknownRecord) => void;
   onContainerObserved: (pkt?: UnknownRecord) => void;
@@ -285,6 +287,7 @@ export class DaemonCore {
       drainingQueue: false,
       maxQueueDepth: this.maxQueueDepth,
       handoverSince: null,
+      lastQueueFinishMono: null,
       bodyReadiness: null,
       bodyReadinessReason: null,
       lastIssueReason: null,
@@ -382,7 +385,11 @@ export class DaemonCore {
     this.recordBodyState = (state) => this.metrics.recordBodyState(state);
     this.arbiter = new ActionArbiter(body, {
       cleanupMs,
-      onAvailable: () => this._wakeAdmissionWaiters(),
+      onAvailable: () => {
+        this._wakeAdmissionWaiters();
+        queueMicrotask(() => this.reflexOrchestrator?.drainOrphanedQueuedReflex?.());
+        queueMicrotask(() => this.ownerChat?.flushDeferredMoment?.());
+      },
       onTrace: (ev) => this.trace.record(ev),
       resolveRequestId: (jobId) => this.execState.jobs.get(jobId)?.requestId ?? this._pendingRequestId ?? null,
     });
@@ -540,6 +547,7 @@ export class DaemonCore {
       recordPhase: this.recordPhase,
       startJob: (invocationOrCode, opts) => this.jobQueueManager.startJob(invocationOrCode, opts),
       removeQueuedAt: (idx, reason) => this.jobQueueManager.removeQueuedAt(idx, reason),
+      emitQueueLowWater: (job, extra) => this.jobQueueManager.emitQueueLowWater(job, extra),
     });
 
     this.jobQueueManager = new JobQueueManager(this.execState, {
@@ -863,14 +871,21 @@ export class DaemonCore {
           });
         this._cleanupChain = cleanup.catch(() => {});
         if (type === 'death') {
+          this._lastDeathMeta = { deathCause, deathPos, dimension: deathDimension };
           cleanup.catch(() => {});
           return;
         }
+        const prevDimForEnter = this._lastKnownDimension;
         Promise.all([cleanup, Promise.resolve().then(() => this.body.waitForSpawn?.(next))])
           .then(() => {
             if (this.epoch !== next || this.state !== C.SPAWNING) return;
             if (this.arbiter.dirty) return this.disconnect();
             this.setPhase(C.READY);
+            if (type === 'respawn' && this._lastDeathMeta) {
+              const meta = this._lastDeathMeta;
+              this._lastDeathMeta = null;
+              this.ownerChat?.handleRespawnAfterDeath?.(meta);
+            }
             if (type === 'dimension') {
               const snap = (() => {
                 try {
@@ -879,6 +894,14 @@ export class DaemonCore {
                   return null;
                 }
               })();
+              const curDim = safeBodyDimension(this.body) ?? asString(e.dimension);
+              if (curDim) {
+                this.ownerChat?.handleDimensionEnter?.({
+                  dimension: curDim,
+                  prevDimension: prevDimForEnter,
+                  pos: snap?.pos,
+                });
+              }
               const tac = this._tacticalFrame();
               const dimAdvisories = this._adviseForEvent('dimension', { snapshot: snap, tactical: tac });
               if (dimAdvisories?.length) {
@@ -1026,8 +1049,8 @@ export class DaemonCore {
   _isForegroundReserved(): boolean {
     return Boolean(
       this.execState.active ||
-        (this.arbiter.lease && this.arbiter.lease.tier <= AUTONOMY_TIERS.COGNITIVE_TASK) ||
-        (this.arbiter.pausedLease && this.arbiter.pausedLease.tier <= AUTONOMY_TIERS.COGNITIVE_TASK) ||
+        (this.arbiter.lease && this.arbiter.lease.tier === AUTONOMY_TIERS.COGNITIVE_TASK && this.arbiter.lease.jobId !== 'reflex') ||
+        (this.arbiter.pausedLease && this.arbiter.pausedLease.tier === AUTONOMY_TIERS.COGNITIVE_TASK && this.arbiter.pausedLease.jobId !== 'reflex') ||
         this.reflexOrchestrator._reflexTransition?.source === 'run_script',
     );
   }
@@ -1206,7 +1229,24 @@ export class DaemonCore {
             if (released) return;
             released = true;
             if (report?.effects === FX.UNKNOWN && this.arbiter.body === body) {
-              this.arbiter.markDirty('fall_water_unknown');
+              const lc = report.leftoverCell as { x?: unknown; y?: unknown; z?: unknown } | null | undefined;
+              const reason = typeof report.reason === 'string' ? report.reason : '';
+              const worldCellOnlyReason =
+                reason === 'cleanup_veto' ||
+                reason === 'landing_timeout' ||
+                reason === 'source_not_visible' ||
+                reason === 'source_replaced' ||
+                reason === 'drainage_unverified';
+              const isWorldCellOnly = Boolean(
+                worldCellOnlyReason &&
+                report.pourConfirmed === true &&
+                lc && typeof lc.x === 'number' && Number.isFinite(lc.x) &&
+                typeof lc.y === 'number' && Number.isFinite(lc.y) &&
+                typeof lc.z === 'number' && Number.isFinite(lc.z),
+              );
+              if (!isWorldCellOnly) {
+                this.arbiter.markDirty('fall_water_unknown');
+              }
             }
             this.arbiter.release(lease);
             if (report) emitReport(report);
@@ -1374,7 +1414,10 @@ export class DaemonCore {
     if (state === C.READY) {
       this._reconnectAttempts = 0;
       const dim = safeBodyDimension(this.body);
-      if (dim) this.reflexOrchestrator.syncDimension(dim);
+      if (dim) {
+        this._lastKnownDimension = dim;
+        this.reflexOrchestrator.syncDimension(dim);
+      }
       this.recordBodyState(this.stopLatch.halted ? 'stopped' : 'no_intent');
       this.ownerChat?.flushDeferredSpawnAcks?.();
       try {
@@ -1525,6 +1568,7 @@ export class DaemonCore {
       active_job: this.execState.active?.id ?? null,
       queue_len: this.execState.jobQueue.length,
       queue_paused: this.execState.queuePaused,
+      queued_jobs: this.jobQueueManager.listQueuedJobs(),
       turn: this._turnSummary(),
       active_action: this.arbiter.lease?.action ?? null,
       body_dirty: this.arbiter.dirty,
@@ -1687,6 +1731,8 @@ export class DaemonCore {
         await this.body.disconnect?.();
         await login?.catch(() => {});
         this.arbiter.dirty = false;
+        this._lastDeathMeta = null;
+        this._lastKnownDimension = null;
         if (!preserveReconnect) this.controller = null;
         return this.status();
       })
@@ -2153,6 +2199,17 @@ export class DaemonCore {
       if (event.type === 'world_moment') {
         return isAttentionEvent(event, now);
       }
+      if (event.type === 'queue_low_water') {
+        if (!this.execState.active || this.execState.jobQueue.length > 0 || this.execState.queuePaused) return false;
+        const evJobId = asString(event.active_job_id);
+        if (evJobId && this.execState.active.id !== evJobId) return false;
+        const evPlanId = asString(event.plan_id);
+        if (evPlanId) {
+          const activePlan = this.execState.active.plan;
+          if (!activePlan || activePlan.id !== evPlanId || activePlan.next < activePlan.steps.length) return false;
+        }
+        return true;
+      }
       if (event.type === 'job_finished') return !isJobFinishedAcked(event) && (!attention || isAttentionEvent(event, now));
       if (attention) return isAttentionEvent(event, now);
       if (event.type === 'death' || event.type === 'respawn' || event.type === 'dimension' || event.type === 'disconnected') {
@@ -2175,6 +2232,12 @@ export class DaemonCore {
       }
       return false;
     };
+    const includeFilter = attention
+      ? (event: DaemonEventRecord) => {
+          if (event.type === 'job_finished') return !event.plan_id && !isJobFinishedAcked(event);
+          return wakeFilter(event);
+        }
+      : undefined;
     const page = await this.events.waitForEvents({
       after,
       waitS: asNumber(args.wait_s),
@@ -2182,6 +2245,7 @@ export class DaemonCore {
       signal,
       attention,
       wakeFilter,
+      includeFilter,
     });
     const events = page.events.map((event) => {
       if (event.type !== 'job_finished') return event;
@@ -2352,6 +2416,7 @@ export class DaemonCore {
             }
           }
           this._rememberRepliedQuery(replyTo);
+          this.ownerChat.triggerMicroExpression('nod');
         }
         return { sent: true };
       });
@@ -2427,7 +2492,18 @@ export class DaemonCore {
     const invocation: UnknownRecord = parsedInvocation ?? (normalizeRunScriptInvocation(args) as UnknownRecord);
     const keyParts = Array.isArray(invocation.keyParts) ? invocation.keyParts : [];
     const reqId = asString(args.request_id) ?? '';
-    const dedupSig = JSON.stringify([name, ...keyParts, args.intent ?? null, args.reason ?? null]);
+    const queueMode = (asString(args.queue_mode) as 'append' | 'front' | 'replace' | undefined) ?? 'append';
+    const replaceJobId = asString(args.replace_job_id);
+    const rawSyncWait = asNumber(args.sync_wait_ms);
+    const effectiveSyncWaitMs = rawSyncWait !== undefined ? Math.min(rawSyncWait, this.syncWaitMs) : this.syncWaitMs;
+    const dedupSig = JSON.stringify([
+      name,
+      ...keyParts,
+      args.intent ?? null,
+      args.reason ?? null,
+      queueMode === 'append' ? null : queueMode,
+      replaceJobId ?? null,
+    ]);
     if (invocation.mode === 'queue') {
       return this.once(
         reqId,
@@ -2440,20 +2516,31 @@ export class DaemonCore {
       );
     }
     const pipeline = asRecord(invocation.command);
-    if (pipeline?.op === 'revise') return this.once(reqId, dedupSig, () => this.planRunner.revisePlan(pipeline as RevisePlanCommand));
-    if (pipeline?.op === 'append') return this.once(reqId, dedupSig, () => this.planRunner.appendPlan(pipeline as AppendPlanCommand));
+    if (pipeline?.op === 'revise') {
+      return this.once(reqId, dedupSig, () => ({
+        ...this.planRunner.revisePlan(pipeline as RevisePlanCommand),
+        ...renderRuntime(),
+      }));
+    }
+    if (pipeline?.op === 'append') {
+      return this.once(reqId, dedupSig, () => ({
+        ...this.planRunner.appendPlan(pipeline as AppendPlanCommand),
+        ...renderRuntime(),
+      }));
+    }
     const admissionStarted = performance.now();
     let handoverSince: number | null = null;
     let waitingForBody = false;
     let shouldQueue = false;
+    const allowQueueFull = queueMode === 'replace' || replaceJobId !== undefined;
     if (!this.requests.has(reqId)) {
-      if (pipeline?.op === 'resume') this.planRunner.resumePlan(pipeline as PlanCommandBase);
-      const checkPrePending = ({ allowBusyQueue = false } = {}) => {
+      if (pipeline?.op === 'resume' && replaceJobId === undefined) this.planRunner.resumePlan(pipeline as PlanCommandBase);
+      const checkPrePending = ({ allowBusyQueue = false, allowFull = false } = {}) => {
         this.ready();
         this._assertOwnerHaltAcked(effectiveAckSeq);
         if (this.execState.active) {
           if (!allowBusyQueue) throw new ContractError(E.BODY_BUSY, 'Previous job has not released its Runner and body.');
-          if (this.execState.jobQueue.length >= this.maxQueueDepth) {
+          if (!allowFull && this.execState.jobQueue.length >= this.maxQueueDepth) {
             throw new ContractError(E.BODY_BUSY, 'Foreground script queue is full.');
           }
         }
@@ -2471,16 +2558,18 @@ export class DaemonCore {
         };
       };
 
-      const preReply = checkPrePending({ allowBusyQueue: true });
+      const preReply = checkPrePending({ allowBusyQueue: true, allowFull: allowQueueFull });
       if (preReply) return preReply;
-      if (this.execState.active) {
+      if (replaceJobId !== undefined) {
+        shouldQueue = true;
+      } else if (this.execState.active) {
         shouldQueue = true;
       } else {
         const stopGeneration = this.stopLatch.stopGeneration;
         const epoch = this.epoch;
         const candidateHandover = this.stopLatch.halted ? null : this.execState.handoverSince;
         this.execState.handoverSince = null;
-        const deadline = performance.now() + this.reflexAdmissionWaitMs;
+        const deadline = performance.now() + Math.min(this.reflexAdmissionWaitMs, effectiveSyncWaitMs);
         let waited = false;
         while (this.reflexOrchestrator.bodyNeedsAdmissionWait()) {
           const remaining = deadline - performance.now();
@@ -2494,7 +2583,7 @@ export class DaemonCore {
           if (signal?.aborted || this.stopLatch.stopGeneration !== stopGeneration || this.epoch !== epoch) {
             throw new ContractError(E.INTERRUPTED, 'Aborted while waiting for the body.');
           }
-          const midReply = checkPrePending({ allowBusyQueue: true });
+          const midReply = checkPrePending({ allowBusyQueue: true, allowFull: allowQueueFull });
           if (midReply) return midReply;
           if (this.execState.active) {
             shouldQueue = true;
@@ -2512,8 +2601,8 @@ export class DaemonCore {
       dedupSig,
       () => {
         this.controller ??= client;
-        if (shouldQueue || this.execState.active) {
-          return this.jobQueueManager.enqueueJob(invocation, {
+        if (replaceJobId !== undefined) {
+          return this.jobQueueManager.replaceQueuedJob(replaceJobId, invocation, {
             client,
             clientAckSeq: effectiveAckSeq,
             intent: asString(args.intent) ?? null,
@@ -2521,6 +2610,20 @@ export class DaemonCore {
             requestId: reqId,
           });
         }
+        if (shouldQueue || this.execState.active) {
+          return this.jobQueueManager.enqueueJob(invocation, {
+            client,
+            clientAckSeq: effectiveAckSeq,
+            intent: asString(args.intent) ?? null,
+            reason: asString(args.reason) ?? null,
+            requestId: reqId,
+            queueMode,
+          });
+        }
+        const reclaimablePlanIds =
+          queueMode === 'replace' && this.execState.jobQueue.length > 0
+            ? new Set(this.execState.jobQueue.map((e) => e.job.plan?.id).filter((id): id is string => Boolean(id)))
+            : undefined;
         const admission: UnknownRecord = {
           handoverSince,
           clientAckSeq: effectiveAckSeq,
@@ -2533,7 +2636,14 @@ export class DaemonCore {
         const prevPendingReqId = this._pendingRequestId;
         this._pendingRequestId = reqId;
         try {
-          return pipeline ? this.planRunner.startPlan(invocation as PlanInvocation, admission) : this.jobQueueManager.startJob(invocation, admission);
+          const started = pipeline
+            ? this.planRunner.startPlan(invocation as PlanInvocation, admission, { reclaimablePlanIds })
+            : this.jobQueueManager.startJob(invocation, admission);
+          if (queueMode === 'replace' && this.execState.jobQueue.length > 0) {
+            const cleared = this.jobQueueManager.clearJobQueue('queue_replaced');
+            if (cleared > 0) this.metrics.recordQueueEvent('replace', { depth: 0 });
+          }
+          return started;
         } finally {
           this._pendingRequestId = prevPendingReqId;
         }
@@ -2554,6 +2664,7 @@ export class DaemonCore {
         queue_pos: queuePos,
         queue_len: this.execState.jobQueue.length,
         queue_paused: this.execState.queuePaused,
+        ...(replaceJobId ? { replaced_job_id: replaceJobId } : {}),
         ...(job.plan ? { plan_id: job.plan.id, plan_rev: job.plan.rev, plan_state: job.plan.state } : {}),
         ...(finalPendingSeq != null ? { owner_query_pending: finalPendingSeq } : {}),
         ...(pendingQueries.length > 0 ? { pending_queries: pendingQueries } : {}),
@@ -2565,11 +2676,11 @@ export class DaemonCore {
     let offQuery: (() => boolean) | null | undefined;
     try {
       if (signal?.aborted) throw new ContractError(E.INTERRUPTED, 'Receipt transport closed; recover by request_id.');
-      if (!job.receipt && !job.reservation && !hasPendingOrder() && !hasPendingAttentionChat(callStartSeq)) {
+      if (effectiveSyncWaitMs > 0 && !job.receipt && !job.reservation && !hasPendingOrder() && !hasPendingAttentionChat(callStartSeq)) {
         const races: Array<Promise<unknown>> = [
           job.done!,
           new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, this.syncWaitMs);
+            timer = setTimeout(resolve, effectiveSyncWaitMs);
           }),
         ];
         if (signal) {

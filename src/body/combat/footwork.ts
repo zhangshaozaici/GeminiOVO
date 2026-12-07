@@ -425,7 +425,8 @@ export function planFootwork({
     const gap = target?.pos ? eyeToHitboxDistance(eye(c.pos), target.entity, targetAt({ entity: target.entity, pos: target.pos, fuse: target.fuse }, c.travelMs)) : 0;
     const lateral = c.keys.includes('left') || c.keys.includes('right');
     const turn = Math.abs(wrap(c.yaw - yaw)) * 0.25;
-    const risk = stepRisk(e) + (shield ? 1 : 3) * e.ranged - 0.15 * e.cover + (c.ledge ? 20 : 0);
+    const engageRisk = phase === 'engage' && target && !target.fuse && snapshot.contacts.length <= 2 && e.melee <= 1 ? stepRisk(e) * 0.55 : stepRisk(e);
+    const risk = engageRisk + (shield ? 1 : 3) * e.ranged - 0.15 * e.cover + (c.ledge ? 20 : 0);
     if (rangedStandoff && phase === 'engage' && target?.pos) {
       const dist = dist3d(c.pos, target.pos);
       const hidden = terrain?.clearRay && !terrain.clearRay(eye(c.pos), eye(target.pos));
@@ -436,7 +437,10 @@ export function planFootwork({
       (flank && c.keys.includes('back') && lateral ? -1.25 : c === evaluatedHold ? 0.2 : 0);
     const interest = Math.max(0, gap - reach) * (cooldownMs > c.travelMs ? 4 : 10) +
       Math.max(0, reach - gap) * (cooldownMs ? 3 : 1);
-    const visible = Boolean(target?.pos && (!terrain?.clearRay || terrain.clearRay(eye(c.pos), eye(target.pos, (target.entity.height ?? 1.8) * 0.8))));
+    const th = target?.entity.height ?? 1.8;
+    const visible = Boolean(target?.pos && (!terrain?.clearRay ||
+      terrain.clearRay(eye(c.pos), eye(target.pos, th * 0.8)) ||
+      (th > 2.0 && terrain.clearRay(eye(c.pos), eye(target.pos, th * 0.5)))));
     const strafe = target?.rangedLos && !shield
       ? lateral && c.keys.includes('forward') ? 4.5 : c.keys.includes('forward') ? -1 : 0 : 0;
     const canReturn = c !== evaluatedHold && !evaluatedHold.ledge && pressure(c).clearance < standing.clearance && pressure(c).blast >= standing.blast &&

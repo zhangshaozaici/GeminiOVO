@@ -342,6 +342,15 @@ export class MetricsTracker {
     reply_latency_ms: RollingStats;
   };
   placementConfirm: RollingStats;
+  queue: {
+    enqueued: number;
+    drained: number;
+    paused: number;
+    replaced: number;
+    low_water_emitted: number;
+    max_depth: number;
+    handoff_ms: RollingStats;
+  };
   scripts: {
     jobs_total: number;
     sync_completed: number;
@@ -488,6 +497,15 @@ export class MetricsTracker {
       reply_latency_ms: new RollingStats(100),
     };
     this.placementConfirm = new RollingStats(100);
+    this.queue = {
+      enqueued: 0,
+      drained: 0,
+      paused: 0,
+      replaced: 0,
+      low_water_emitted: 0,
+      max_depth: 0,
+      handoff_ms: new RollingStats(100),
+    };
     this.scripts = {
       jobs_total: 0,
       sync_completed: 0,
@@ -773,8 +791,27 @@ export class MetricsTracker {
     if (phase === 'handover_gap_ms') {
       this.handoverGap.record(ms);
       this.timeBreakdown.handover_idle_gap_ms += ms;
+    } else if (phase === 'queue_handoff_ms') {
+      this.queue.handoff_ms.record(ms);
     } else {
       (this.phaseStats.get(phase) ?? this.bodyStats.get(phase))?.record(ms);
+    }
+  }
+
+  recordQueueEvent(
+    kind: 'enqueue' | 'drain' | 'pause' | 'replace' | 'low_water',
+    { depth, handoffMs }: { depth?: number; handoffMs?: number } = {},
+  ): void {
+    if (kind === 'enqueue') this.queue.enqueued++;
+    else if (kind === 'drain') this.queue.drained++;
+    else if (kind === 'pause') this.queue.paused++;
+    else if (kind === 'replace') this.queue.replaced++;
+    else if (kind === 'low_water') this.queue.low_water_emitted++;
+    if (typeof depth === 'number' && Number.isFinite(depth) && depth > this.queue.max_depth) {
+      this.queue.max_depth = depth;
+    }
+    if (nonnegative(handoffMs)) {
+      this.recordPhaseTiming('queue_handoff_ms', handoffMs);
     }
   }
 
@@ -1322,6 +1359,15 @@ export class MetricsTracker {
           state_counts: { ...this.bodyStates },
         },
         handover_gap_ms: this.handoverGap.summary(),
+        queue: {
+          enqueued: this.queue.enqueued,
+          drained: this.queue.drained,
+          paused: this.queue.paused,
+          replaced: this.queue.replaced,
+          low_water_emitted: this.queue.low_water_emitted,
+          max_depth: this.queue.max_depth,
+          handoff_ms: this.queue.handoff_ms.summary(),
+        },
         time_breakdown: {
           active_wall_ms: round2(activeWallMs),
           active_wall_exact: this._retiredActiveWallMs === 0,

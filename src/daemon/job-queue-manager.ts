@@ -112,7 +112,10 @@ export interface JobQueueManagerHost extends DaemonRuntimeView {
   bodyNeedsAdmissionWait: (opts?: { yieldCombat?: boolean }) => boolean;
   waitReflexRecoveryStep: (maxMs: number, signal?: AbortSignal) => Promise<void>;
   resumePlan: (command: { plan_id: string; expected_rev: number; [key: string]: unknown }) => PlanRecord;
-  createPlanRecord: (invocation: UnknownRecord, opts?: { queued?: boolean }) => { plan: PlanRecord; retired: PlanRecord | undefined };
+  createPlanRecord: (
+    invocation: UnknownRecord,
+    opts?: { queued?: boolean; reclaimablePlanIds?: ReadonlySet<string> },
+  ) => { plan: PlanRecord; retired: PlanRecord | undefined };
   publishPlan: (plan: PlanRecord) => void;
   chargePlan: (plan: PlanRecord, kind: string) => void;
   runPlan: (job: JobRecord, dispatch: unknown, getTactical: (initial?: boolean) => TacticalFrameLike | null, checkScope: () => void) => Promise<ActionReceipt>;
@@ -152,6 +155,57 @@ export class JobQueueManager {
           }).length
         : String(invocation?.code ?? '').length;
     return { inputSummary, scriptSourceChars };
+  }
+
+  listQueuedJobs(): UnknownRecord[] {
+    return this.exec.jobQueue.map((entry, idx) => {
+      const { job } = entry;
+      const summary = job.inputSummary;
+      return {
+        pos: idx + 1,
+        job_id: job.id,
+        ...(job.requestId ? { request_id: job.requestId } : {}),
+        mode: summary?.mode ?? 'code',
+        ...(summary?.playbook ? { playbook: summary.playbook } : {}),
+        ...(job.intent ? { intent: job.intent } : {}),
+        ...(job.reason ? { reason: job.reason } : {}),
+        ...(job.plan ? { plan_id: job.plan.id, plan_rev: job.plan.rev, steps: job.plan.steps.length } : {}),
+      };
+    });
+  }
+
+  emitQueueLowWater(job: JobRecord, extra: UnknownRecord = {}): void {
+    if (this.exec.jobQueue.length > 0 || this.exec.queuePaused) return;
+    this.host.metrics.recordQueueEvent('low_water', { depth: 0 });
+    this.host.events.append(
+      'queue_low_water',
+      {
+        active_job_id: job.id,
+        ...(job.intent ? { active_intent: job.intent } : {}),
+        ...(job.reason ? { active_reason: job.reason } : {}),
+        ...(job.plan
+          ? {
+              plan_id: job.plan.id,
+              plan_rev: job.plan.rev,
+              current_step: job.plan.current,
+              remaining_steps: Math.max(0, job.plan.steps.length - job.plan.next),
+            }
+          : {}),
+        queue_len: 0,
+        ...extra,
+      },
+      { attentionOnly: true, supersedeKey: 'queue_low_water' },
+    );
+    this.host.trace.record({
+      cat: 'queue',
+      event: 'queue_low_water',
+      job_id: job.id,
+      plan_id: job.plan?.id ?? null,
+      request_id: job.requestId ?? null,
+      step_id: job.plan?.current ?? null,
+      ok: true,
+      detail: { queueLen: 0, ...extra },
+    });
   }
 
   removeQueuedAt(idx: number, reason = 'stopped'): ActionReceipt | null {
@@ -229,10 +283,12 @@ export class JobQueueManager {
       result,
       stall,
     });
+    this.host.metrics.recordQueueEvent('pause', { depth: this.exec.jobQueue.length });
     this.host.events.append('queue_paused', {
       reason,
       queue_len: this.exec.jobQueue.length,
       head_job_id: this.exec.jobQueue[0]?.job.id ?? null,
+      queued_jobs: this.listQueuedJobs(),
       ...(job ? { trigger_job_id: job.id } : {}),
       ...(plan ? { plan_id: plan.id, plan_rev: plan.rev } : {}),
       ...(querySeq != null ? { query_seq: querySeq } : {}),
@@ -270,22 +326,38 @@ export class JobQueueManager {
       intent = null,
       reason = null,
       requestId = null,
-    }: { client?: string; clientAckSeq?: number; intent?: string | null; reason?: string | null; requestId?: string | null } = {},
+      queueMode = 'append',
+    }: {
+      client?: string;
+      clientAckSeq?: number;
+      intent?: string | null;
+      reason?: string | null;
+      requestId?: string | null;
+      queueMode?: 'append' | 'front' | 'replace';
+    } = {},
   ): JobRecord {
     this.host.ready();
     this.host.assertOwnerHaltAcked(clientAckSeq);
-    if (this.exec.jobQueue.length >= this.exec.maxQueueDepth) {
+    if (queueMode !== 'replace' && this.exec.jobQueue.length >= this.exec.maxQueueDepth) {
       throw new ContractError(E.BODY_BUSY, 'Foreground script queue is full.');
     }
     let plan: PlanRecord | null = null;
     let retired: PlanRecord | undefined = undefined;
+    const reclaimablePlanIds =
+      queueMode === 'replace'
+        ? new Set(this.exec.jobQueue.map((e) => e.job.plan?.id).filter((id): id is string => Boolean(id)))
+        : undefined;
     if (invocation?.mode === 'pipeline') {
       const cmd = asRecord(invocation.command);
       if (cmd?.op === 'resume') {
         plan = this.host.resumePlan(cmd as { plan_id: string; expected_rev: number; [key: string]: unknown });
       } else {
-        ({ plan, retired } = this.host.createPlanRecord(invocation, { queued: true }));
+        ({ plan, retired } = this.host.createPlanRecord(invocation, { queued: true, reclaimablePlanIds }));
       }
+    }
+    if (queueMode === 'replace') {
+      const cleared = this.clearJobQueue('queue_replaced');
+      if (cleared > 0) this.host.metrics.recordQueueEvent('replace', { depth: 0 });
     }
     const { inputSummary, scriptSourceChars } = this.buildJobMeta(invocation, plan);
     const id = randomUUID();
@@ -316,8 +388,10 @@ export class JobQueueManager {
       this.exec.plans.set(plan.id, plan);
     }
     const entry: JobQueueEntry = { job, invocation, scriptSourceChars, client, clientAckSeq, doneDeferred };
-    this.exec.jobQueue.push(entry);
+    if (queueMode === 'front') this.exec.jobQueue.unshift(entry);
+    else this.exec.jobQueue.push(entry);
     this.exec.jobs.set(id, job);
+    this.host.metrics.recordQueueEvent('enqueue', { depth: this.exec.jobQueue.length });
     this.host.trace.record({
       cat: 'queue',
       event: 'enqueue',
@@ -326,7 +400,97 @@ export class JobQueueManager {
       request_id: requestId ?? null,
       step_id: plan?.current ?? null,
       ok: true,
-      detail: { mode: invocation?.mode ?? null, playbook: invocation?.playbook ?? null, queueLen: this.exec.jobQueue.length },
+      detail: { mode: invocation?.mode ?? null, playbook: invocation?.playbook ?? null, queueMode, queueLen: this.exec.jobQueue.length },
+    });
+    this.host.projectManager?.updateTurnState?.({
+      worldKey: this.host.activeWorldKey(),
+      queueLen: this.exec.jobQueue.length,
+      queuePaused: this.exec.queuePaused,
+      activeJobId: this.exec.active?.id ?? null,
+    });
+    return job;
+  }
+
+  replaceQueuedJob(
+    replaceJobId: string,
+    invocation: UnknownRecord,
+    {
+      client = 'local',
+      clientAckSeq = 0,
+      intent = null,
+      reason = null,
+      requestId = null,
+    }: { client?: string; clientAckSeq?: number; intent?: string | null; reason?: string | null; requestId?: string | null } = {},
+  ): JobRecord {
+    this.host.ready();
+    this.host.assertOwnerHaltAcked(clientAckSeq);
+    const idx = this.exec.jobQueue.findIndex((e) => e.job.id === replaceJobId);
+    if (idx < 0) {
+      const existing = this.exec.jobs.get(replaceJobId);
+      if (existing) {
+        throw new ContractError(E.REQUEST_CONFLICT, 'Target job is no longer queued.', {
+          details: {
+            job_id: replaceJobId,
+            state: existing.receipt?.state ?? (existing.stopping ? 'stopping' : J.RUNNING),
+          },
+        });
+      }
+      throw new ContractError(E.BAD_ARGUMENT, 'Unknown queued job_id.');
+    }
+    let plan: PlanRecord | null = null;
+    let retired: PlanRecord | undefined = undefined;
+    const targetPlanId = this.exec.jobQueue[idx]?.job.plan?.id;
+    const reclaimablePlanIds = targetPlanId ? new Set([targetPlanId]) : undefined;
+    if (invocation?.mode === 'pipeline') {
+      const cmd = asRecord(invocation.command);
+      if (cmd?.op === 'resume') {
+        plan = this.host.resumePlan(cmd as { plan_id: string; expected_rev: number; [key: string]: unknown });
+      } else {
+        ({ plan, retired } = this.host.createPlanRecord(invocation, { queued: true, reclaimablePlanIds }));
+      }
+    }
+    const { inputSummary, scriptSourceChars } = this.buildJobMeta(invocation, plan);
+    const id = randomUUID();
+    const doneDeferred = Promise.withResolvers<ActionReceipt>();
+    doneDeferred.promise.catch(() => {});
+    const job: JobRecord = {
+      id,
+      queued: true,
+      stopping: false,
+      receipt: null,
+      synced: false,
+      startedAt: null,
+      queuedAt: Date.now(),
+      inputSummary,
+      plan,
+      intent: intent ?? null,
+      reason: reason ?? null,
+      requestId: requestId ?? null,
+      done: doneDeferred.promise,
+      ...(plan ? { stepSilent: plan.silent } : {}),
+    };
+    if (plan) {
+      plan.state = P.QUEUED;
+      plan.jobId = id;
+      plan.finalSeq = null;
+      plan.blocker = null;
+      if (retired) this.exec.plans.delete(retired.id);
+      this.exec.plans.set(plan.id, plan);
+    }
+    this.removeQueuedAt(idx, 'queue_replaced');
+    const entry: JobQueueEntry = { job, invocation, scriptSourceChars, client, clientAckSeq, doneDeferred };
+    this.exec.jobQueue.splice(idx, 0, entry);
+    this.exec.jobs.set(id, job);
+    this.host.metrics.recordQueueEvent('replace', { depth: this.exec.jobQueue.length });
+    this.host.trace.record({
+      cat: 'queue',
+      event: 'replace',
+      job_id: id,
+      plan_id: plan?.id ?? null,
+      request_id: requestId ?? null,
+      step_id: plan?.current ?? null,
+      ok: true,
+      detail: { replacedJobId: replaceJobId, pos: idx + 1, mode: invocation?.mode ?? null, playbook: invocation?.playbook ?? null, queueLen: this.exec.jobQueue.length },
     });
     this.host.projectManager?.updateTurnState?.({
       worldKey: this.host.activeWorldKey(),
@@ -376,6 +540,12 @@ export class JobQueueManager {
       job.lease = lease;
       delete job.reservation;
       const admissionElapsed = performance.now() - admissionStarted;
+      const queueHandoffMs =
+        this.exec.lastQueueFinishMono !== null
+          ? Math.max(0, performance.now() - this.exec.lastQueueFinishMono)
+          : undefined;
+      this.exec.lastQueueFinishMono = null;
+      this.host.metrics.recordQueueEvent('drain', { depth: this.exec.jobQueue.length, handoffMs: queueHandoffMs });
       const done = this.runJob(job, invocation, lease, scriptSourceChars, null);
       this.host.recordPhase('admission_wait_ms', admissionElapsed);
       return done;
@@ -486,11 +656,23 @@ export class JobQueueManager {
       return;
     }
     this.exec.drainingQueue = true;
+    let launchedEntry: JobQueueEntry | undefined;
     try {
       const entry = this.exec.jobQueue.shift();
+      launchedEntry = entry;
       if (entry) this.launchQueuedEntry(entry);
     } finally {
       this.exec.drainingQueue = false;
+    }
+    if (
+      launchedEntry &&
+      Object.is(this.exec.active, launchedEntry.job) &&
+      !launchedEntry.job.receipt &&
+      !launchedEntry.job.plan &&
+      this.exec.jobQueue.length === 0 &&
+      !this.exec.queuePaused
+    ) {
+      this.emitQueueLowWater(launchedEntry.job);
     }
   }
 
@@ -512,6 +694,10 @@ export class JobQueueManager {
     }
     this.host.ready();
     this.host.assertOwnerHaltAcked(clientAckSeq);
+    if (this.host.stopLatch.halted) {
+      this.host.resumeAutonomy();
+      this.host.stopLatch.allowCognitiveTask?.();
+    }
     this.exec.queuePaused = false;
     this.exec.queuePauseReason = null;
     if (!this.exec.active && this.exec.jobQueue.length > 0) {
@@ -716,7 +902,48 @@ export class JobQueueManager {
       job_id: id,
       ...(plan ? { plan_id: plan.id, plan_rev: plan.rev, plan_state: plan.state, blocker: plan.blocker } : {}),
     };
-    const event = this.host.events.append('job_finished', receipt);
+    const isAlive = !this.host.isClosed() && !this.host.isDisconnecting();
+    const retObj = asRecord(result?.returned);
+    const errObj = asRecord(result?.error);
+    const stall = asRecord(retObj?.stall ?? plan?.blocker?.stall);
+    const unknownEffects = result?.effects === FX.UNKNOWN || classifyReceipt(result).isUnknown;
+    const escalated = retObj?.status === 'escalate' || retObj?.escalation != null || result?.escalation != null;
+    const planBlocked = Boolean(plan && (plan.state === P.NEEDS_ATTENTION || plan.state === P.OWNER_HOLD));
+    const yielded = result?.reason === 'owner_query_yield' || job.yieldRequested;
+    const stoppedUnexpected = result?.state === J.STOPPED && !job.explicitStop;
+    const stalled = Boolean(stall || retObj?.reason === 'stall_deferred' || plan?.blocker?.reason === 'stall_deferred');
+    const fatalError = result?.state === J.ERROR;
+    const errCode = asString(errObj?.code);
+    const retReason = asString(retObj?.reason);
+    const isHardApprovalEscalation =
+      retReason === 'owner_halt_unacknowledged' ||
+      retReason === 'diamond_craft_requires_approval' ||
+      retReason === 'cross_dimension_forbidden';
+    const isSoftObjectiveBlocked = Boolean(
+      !unknownEffects &&
+        !stalled &&
+        !planBlocked &&
+        !yielded &&
+        !stoppedUnexpected &&
+        !this.host.arbiter.dirty &&
+        !isHardApprovalEscalation &&
+        (errCode === E.OBJECTIVE_BLOCKED || (escalated && (!errCode || errCode === E.OBJECTIVE_BLOCKED))),
+    );
+    const shouldPauseQueue = Boolean(
+      unknownEffects ||
+        stoppedUnexpected ||
+        planBlocked ||
+        yielded ||
+        stalled ||
+        ((fatalError || escalated) && !isSoftObjectiveBlocked),
+    );
+    const willPauseQueue = this.exec.queuePaused || (isAlive && this.exec.jobQueue.length > 0 && shouldPauseQueue);
+    const event = this.host.events.append('job_finished', {
+      ...receipt,
+      queue_remaining: this.exec.jobQueue.length,
+      queue_paused: willPauseQueue,
+      ...(escalated ? { escalated: true } : {}),
+    });
     this.host.trace.record({
       ...buildJobReceiptTrace(id, plan?.id ?? null, result),
       request_id: job.requestId ?? null,
@@ -731,7 +958,7 @@ export class JobQueueManager {
     delete job.handle;
     delete job.lease;
     if (this.exec.active === job) this.exec.active = null;
-    if (!this.host.isClosed() && !this.host.isDisconnecting()) {
+    if (isAlive) {
       const isReady = this.host.getState() === C.READY;
       if (isReady) this.host.syncLiveContainersToMemory();
       const snapshot = isReady
@@ -743,40 +970,6 @@ export class JobQueueManager {
             }
           })()
         : null;
-      const retObj = asRecord(result?.returned);
-      const errObj = asRecord(result?.error);
-      const stall = asRecord(retObj?.stall ?? plan?.blocker?.stall);
-      const unknownEffects = result?.effects === FX.UNKNOWN || classifyReceipt(result).isUnknown;
-      const escalated = retObj?.status === 'escalate' || retObj?.escalation != null || result?.escalation != null;
-      const planBlocked = Boolean(plan && (plan.state === P.NEEDS_ATTENTION || plan.state === P.OWNER_HOLD));
-      const yielded = result?.reason === 'owner_query_yield' || job.yieldRequested;
-      const stoppedUnexpected = result?.state === J.STOPPED && !job.explicitStop;
-      const stalled = Boolean(stall || retObj?.reason === 'stall_deferred' || plan?.blocker?.reason === 'stall_deferred');
-      const fatalError = result?.state === J.ERROR;
-      const errCode = asString(errObj?.code);
-      const retReason = asString(retObj?.reason);
-      const isHardApprovalEscalation =
-        retReason === 'owner_halt_unacknowledged' ||
-        retReason === 'diamond_craft_requires_approval' ||
-        retReason === 'cross_dimension_forbidden';
-      const isSoftObjectiveBlocked = Boolean(
-        !unknownEffects &&
-          !stalled &&
-          !planBlocked &&
-          !yielded &&
-          !stoppedUnexpected &&
-          !this.host.arbiter.dirty &&
-          !isHardApprovalEscalation &&
-          (errCode === E.OBJECTIVE_BLOCKED || (escalated && (!errCode || errCode === E.OBJECTIVE_BLOCKED))),
-      );
-      const shouldPauseQueue = Boolean(
-        unknownEffects ||
-          stoppedUnexpected ||
-          planBlocked ||
-          yielded ||
-          stalled ||
-          ((fatalError || escalated) && !isSoftObjectiveBlocked),
-      );
       let pausedNow = false;
       if (this.exec.jobQueue.length > 0 && !this.exec.queuePaused && shouldPauseQueue) {
         const pauseReason = yielded
@@ -797,7 +990,10 @@ export class JobQueueManager {
       const projStatus = asRecord(this.host.projectManager?.getStatus?.({ worldKey: this.host.activeWorldKey() }));
       const hasProjectMilestones = Array.isArray(projStatus?.milestones) && projStatus.milestones.length > 0;
       const emitEvent = Boolean(
-        pausedNow || stalled || (!job.synced && this.exec.jobQueue.length === 0) || hasProjectMilestones,
+        pausedNow ||
+          stalled ||
+          (!job.synced && this.exec.jobQueue.length === 0) ||
+          (hasProjectMilestones && this.exec.jobQueue.length === 0),
       );
       const decisionAdvisories = emitEvent
         ? this.host.adviseForEvent('decision_needed', {
@@ -831,7 +1027,19 @@ export class JobQueueManager {
         !this.host.stopLatch.halted &&
         !this.host.arbiter.dirty
       ) {
-        queueMicrotask(() => this.drainQueue());
+        this.exec.lastQueueFinishMono = performance.now();
+        const handoff = this.host.getRunner()?.waitForHandoff?.();
+        if (handoff) {
+          void Promise.race([
+            handoff.catch(() => {}),
+            new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, 120);
+              t.unref?.();
+            }),
+          ]).then(() => this.drainQueue());
+        } else {
+          queueMicrotask(() => this.drainQueue());
+        }
       }
     }
     this.host.pruneJobs();

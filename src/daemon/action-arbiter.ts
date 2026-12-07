@@ -458,7 +458,9 @@ export class ActionArbiter {
     if (pending && lease.writeController) {
       lease.writeController._pausedByReflex = true;
       lease.writeController._revokeReason = suspendReason;
-      lease.writeController.abort(new ContractError(E.INTERRUPTED, 'Paused by reflex.'));
+      lease.writeController.abort(new ContractError(E.INTERRUPTED, 'Paused by reflex.', {
+        details: { reason: 'paused_by_reflex' },
+      }));
     }
     let work!: Promise<boolean>;
     work = (async () => {
@@ -537,6 +539,11 @@ export class ActionArbiter {
   }
   resume(lease: BodyLease | null = this.pausedLease): boolean {
     if (!lease || this.pausedLease !== lease) return false;
+    // If another lease or revoke is transiently active, keep pausedLease intact and decline cleanly
+    // rather than permanently aborting the paused foreground job.
+    if (!this.dirty && !lease.signal.aborted && lease.epoch === this.body.epoch && (this.lease || this.revoking)) {
+      return false;
+    }
     this.pausedLease = null;
     const resolve = lease.pauseResolve;
     lease.pausePromise = null;

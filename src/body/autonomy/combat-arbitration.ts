@@ -22,9 +22,11 @@ export interface ShieldOnMoveInput {
   isReflex?: boolean;
   args?: { awayFrom?: unknown; to?: unknown } | null;
   ctx?: {
+    tier?: number | null;
     rangedOrigins?: readonly unknown[] | null;
     preferCover?: unknown;
     reflexIntent?: {
+      tier?: number | null;
       rangedOrigins?: readonly unknown[] | null;
       ruleId?: string | null;
     } | null;
@@ -78,7 +80,7 @@ export function shouldKeepShieldOnMove({
 }: ShieldOnMoveInput = {}): boolean {
   if (!hasOffhandShield || !shieldActive) return false;
   if (inCombat) return true;
-  if (isReflex && (args?.awayFrom || ctx?.rangedOrigins?.length || ctx?.preferCover || ctx?.reflexIntent?.rangedOrigins?.length || ctx?.reflexIntent?.ruleId === 'combat_emergency' || ctx?.reflexIntent?.ruleId === 'shield_block')) {
+  if (isReflex && (args?.awayFrom || ctx?.rangedOrigins?.length || ctx?.preferCover || ctx?.reflexIntent?.rangedOrigins?.length || ctx?.reflexIntent?.tier === 20 || ctx?.tier === 20 || ctx?.reflexIntent?.ruleId === 'combat_emergency' || ctx?.reflexIntent?.ruleId === 'shield_block')) {
     return true;
   }
   return false;

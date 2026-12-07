@@ -12,7 +12,20 @@ export function isAttentionEvent(event: DaemonEventRecord | UnknownRecord, now =
   if (event.type==='query') return !event.local_answered && !event.local_answer_pending;
   if (event.type==='chat') return event.attention === true;
   if (event.type==='world_moment') return !isWorldMomentExpired(event, now);
-  if (event.type==='job_finished') return !event.plan_id;
+  if (event.type==='job_finished') {
+    if (event.plan_id) return false;
+    const queueRemaining = typeof event.queue_remaining === 'number' ? event.queue_remaining : 0;
+    if (
+      queueRemaining > 0 &&
+      event.queue_paused !== true &&
+      event.state === 'ok' &&
+      event.effects !== 'unknown' &&
+      event.escalated !== true
+    ) {
+      return false;
+    }
+    return true;
+  }
   if (event.type==='connection') return event.state===C.OFFLINE;
   return typeof event.type === 'string' && attentionTypes.has(event.type);
 }
@@ -193,7 +206,7 @@ export class EventLog {
       ranges.splice(0,2,[1,watermarkHi]);
     }
   }
-  read(after = 0, limit = 50, { attentionFilter }: { attentionFilter?: (event: DaemonEventRecord) => boolean } = {}): EventLogPage {
+  read(after = 0, limit = 50, { attentionFilter, peek = false }: { attentionFilter?: (event: DaemonEventRecord) => boolean; peek?: boolean } = {}): EventLogPage {
     const now = this.clock();
     const rows=this.rows.filter(r => !isWorldMomentExpired(r.event, now) && (attentionFilter ? attentionFilter(r.event) : !r.attentionOnly));
     const earliestPendingSeq=attentionFilter
@@ -210,7 +223,7 @@ export class EventLog {
       if (earliestPendingSeq!==undefined && lastReturnedSeq<earliestPendingSeq) {
         next_cursor=Math.max(0,Math.min(next_cursor,earliestPendingSeq-1));
       }
-      if (attentionFilter && next_cursor>this._maxAttentionCursor) this._maxAttentionCursor=next_cursor;
+      if (!peek && attentionFilter && next_cursor>this._maxAttentionCursor) this._maxAttentionCursor=next_cursor;
       return { events,next_cursor,gap:true,dropped:this.dropped };
     }
     const available=rows.filter(r=>r.event.seq>after);
@@ -221,26 +234,37 @@ export class EventLog {
     if (earliestPendingSeq!==undefined && lastReturnedSeq<earliestPendingSeq) {
       cursor=Math.max(after,Math.min(cursor,earliestPendingSeq-1));
     }
-    if (attentionFilter && cursor>this._maxAttentionCursor) this._maxAttentionCursor=cursor;
+    if (!peek && attentionFilter && cursor>this._maxAttentionCursor) this._maxAttentionCursor=cursor;
     const ranges=attentionFilter ? this.attentionEvictedRanges : this.evictedRanges;
     const gap=ranges.some(([lo,hi])=>hi>after && lo<=cursor);
     return { events,next_cursor:cursor,gap,dropped:this.dropped };
   }
-  waitForEvents({ after = 0, waitS = LIMITS.GET_EVENTS_DEFAULT_WAIT_S, limit = 50, signal, wakeFilter, attention = false }: { after?: number; waitS?: number; limit?: number; signal?: AbortSignal; wakeFilter?: (event: DaemonEventRecord) => boolean; attention?: boolean } = {}): Promise<EventLogPage> {
+  waitForEvents({ after = 0, waitS = LIMITS.GET_EVENTS_DEFAULT_WAIT_S, limit = 50, signal, wakeFilter, includeFilter, attention = false }: { after?: number; waitS?: number; limit?: number; signal?: AbortSignal; wakeFilter?: (event: DaemonEventRecord) => boolean; includeFilter?: (event: DaemonEventRecord) => boolean; attention?: boolean } = {}): Promise<EventLogPage> {
     if (signal?.aborted) return Promise.reject(new ContractError(E.INTERRUPTED,'Event wait canceled.'));
+    const readFilter = attention ? (includeFilter ?? wakeFilter) : undefined;
     const hasWake=(result: EventLogPage)=>{
       if (result.gap) return true;
-      if (attention || !wakeFilter) return result.events.length>0;
+      if (!wakeFilter) return result.events.length>0;
       if (result.events.some(wakeFilter)) return true;
-      return this.rows.some(r=>!r.attentionOnly && r.event.seq>after && wakeFilter(r.event));
+      if (!attention) {
+        return this.rows.some(r=>!r.attentionOnly && r.event.seq>after && wakeFilter(r.event));
+      }
+      if (result.events.length>=limit) {
+        return this.rows.some(r=>r.event.seq>after && wakeFilter(r.event));
+      }
+      return false;
     };
-    const read=()=>this.read(after,limit,{attentionFilter:attention ? wakeFilter : undefined});
-    const page=read();
-    if (!waitS || hasWake(page)) return Promise.resolve(page);
+    const read=(peek = false)=>this.read(after,limit,{attentionFilter:readFilter,peek});
+    const commitCursor=(result: EventLogPage)=>{
+      if (attention && result.next_cursor>this._maxAttentionCursor) this._maxAttentionCursor=result.next_cursor;
+      return result;
+    };
+    const page=read(Boolean(waitS));
+    if (!waitS || hasWake(page)) return Promise.resolve(commitCursor(page));
     return new Promise((resolve,reject)=>{
       const clean=()=>{ clearTimeout(timer); this.waiters.delete(wake); signal?.removeEventListener('abort',abort); };
-      const wake=()=>{ const result=read(); if(hasWake(result)) finish(result); };
-      const finish=(result: EventLogPage)=>{ clean(); resolve(result); };
+      const wake=()=>{ const result=read(true); if(hasWake(result)) finish(result); };
+      const finish=(result: EventLogPage)=>{ clean(); resolve(commitCursor(result)); };
       const abort=()=>{ clean(); reject(new ContractError(E.INTERRUPTED,'Event wait canceled.')); };
       const matches=(row: EventLogRow, evictedSeq: number | null = null, evictedOnly = false, evictedAttention = false)=>{
         if (evictedSeq !== null && evictedSeq > after) {
@@ -250,7 +274,7 @@ export class EventLog {
         if (attention) return wakeFilter ? wakeFilter(row.event) : true;
         return !row.attentionOnly && (!wakeFilter || wakeFilter(row.event));
       };
-      const timer=setTimeout(()=>finish(read()),waitS*1000);
+      const timer=setTimeout(()=>finish(read(false)),waitS*1000);
       this.waiters.set(wake,{ cancel: abort, matches }); signal?.addEventListener('abort',abort,{ once:true });
     });
   }

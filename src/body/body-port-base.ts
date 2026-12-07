@@ -361,9 +361,9 @@ export class BodyPort extends EventEmitter {
     this.stopGeneration = gen;
     this.stopSampleAt = sampleAt;
   }
-  setAutonomyPolicy({ autoDefend, fallWaterReflex = false }: { autoDefend?: boolean; fallWaterReflex?: boolean } = {}) {
-    this.autoDefend = autoDefend !== false;
-    this.fallWaterReflex = fallWaterReflex === true;
+  setAutonomyPolicy({ autoDefend, fallWaterReflex }: { autoDefend?: boolean; fallWaterReflex?: boolean } = {}) {
+    if (autoDefend !== undefined) this.autoDefend = autoDefend !== false;
+    if (fallWaterReflex !== undefined) this.fallWaterReflex = fallWaterReflex === true;
   }
   // Inverted lease callback hook: Daemon owns arbiter/stopLatch state transitions.
   setFallWaterLeaseHandler(handler: FallWaterLeaseHandler | null) {
@@ -452,7 +452,24 @@ export class BodyPort extends EventEmitter {
             if (released) return;
             released = true;
             if (report?.effects === FX.UNKNOWN && arbiter.body === this) {
-              if (typeof authority.onDirty === 'function') authority.onDirty();
+              const lc = report.leftoverCell as { x?: unknown; y?: unknown; z?: unknown } | null | undefined;
+              const reason = typeof report.reason === 'string' ? report.reason : '';
+              const worldCellOnlyReason =
+                reason === 'cleanup_veto' ||
+                reason === 'landing_timeout' ||
+                reason === 'source_not_visible' ||
+                reason === 'source_replaced' ||
+                reason === 'drainage_unverified';
+              const hasWorldCell = Boolean(
+                worldCellOnlyReason &&
+                report.pourConfirmed === true &&
+                lc && typeof lc.x === 'number' && Number.isFinite(lc.x) &&
+                typeof lc.y === 'number' && Number.isFinite(lc.y) &&
+                typeof lc.z === 'number' && Number.isFinite(lc.z),
+              );
+              if (hasWorldCell && lc) {
+                this.verifier.uncertainCells.add(`${Math.floor(lc.x as number)},${Math.floor(lc.y as number)},${Math.floor(lc.z as number)}`);
+              } else if (typeof authority.onDirty === 'function') authority.onDirty();
               else if (typeof arbiter.markDirty === 'function') arbiter.markDirty('fall_water_unknown');
               else arbiter.dirty = true;
             }
@@ -534,6 +551,14 @@ export class BodyPort extends EventEmitter {
       release: (report?: Record<string, unknown> | null) => {
         if (released) return;
         released = true;
+        if (report?.effects === FX.UNKNOWN && report.reason !== 'bucket_swap_unconfirmed') {
+          const lc = report.leftoverCell as { x?: unknown; y?: unknown; z?: unknown } | null | undefined;
+          if (lc && typeof lc.x === 'number' && Number.isFinite(lc.x) &&
+              typeof lc.y === 'number' && Number.isFinite(lc.y) &&
+              typeof lc.z === 'number' && Number.isFinite(lc.z)) {
+            this.verifier.uncertainCells.add(`${Math.floor(lc.x)},${Math.floor(lc.y)},${Math.floor(lc.z)}`);
+          }
+        }
         handle.release(report);
         if (report && !emitted) emitReport(report);
       },

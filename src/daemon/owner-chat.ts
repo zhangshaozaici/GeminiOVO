@@ -37,13 +37,15 @@ import {
 export { classifyOwnerOrder, isOwnerDirectiveOrCorrection };
 
 export const DEFAULT_OWNER_ACK_COOLDOWN_MS = LIMITS.SAY_MIN_INTERVAL_MS;
-export const DEFAULT_MOMENT_COOLDOWN_MS = 45_000;
+export const DEFAULT_MOMENT_COOLDOWN_MS = 18_000;
 export const DEFAULT_AMBIENT_COOLDOWN_MS = DEFAULT_MOMENT_COOLDOWN_MS;
-export const URGENT_MOMENT_COOLDOWN_MS = 15_000;
-export const WORLD_MOMENT_TTL_MS = 25_000;
-export const DEFAULT_OWNER_AWAY_THRESHOLD_MS = 60_000;
+export const URGENT_MOMENT_COOLDOWN_MS = 8_000;
+export const WORLD_MOMENT_TTL_MS = 90_000;
+export const DEFAULT_OWNER_AWAY_THRESHOLD_MS = 25_000;
 
 const FACT_LIFE_MS = 3000;
+const DEFERRED_FACT_LIFE_MS = 20_000;
+const BOSS_SIGHTING_NAMES = new Set(['ender_dragon', 'wither', 'warden', 'elder_guardian']);
 const PICKUP_WINDOW_MS = 900;
 const OFFER_WINDOW_MS = 6000;
 
@@ -63,6 +65,16 @@ const NOTABLE_BIOMES = new Set([
   'lush_caves',
   'dripstone_caves',
   'deep_dark',
+  'the_end',
+  'end_highlands',
+  'end_midlands',
+  'end_barrens',
+  'small_end_islands',
+  'nether_wastes',
+  'crimson_forest',
+  'warped_forest',
+  'soul_sand_valley',
+  'basalt_deltas',
 ]);
 
 const bareName = (name: unknown): string => (typeof name === 'string' ? name.replace(/^minecraft:/, '') : '');
@@ -212,7 +224,11 @@ export type WorldMomentKind =
   | 'pickup'
   | 'combat_kill'
   | 'escape'
-  | 'commitment_fulfilled';
+  | 'commitment_fulfilled'
+  | 'dimension_enter'
+  | 'respawn_after_death'
+  | 'boss_sighting'
+  | 'low_hp_clutch';
 
 export interface WorldMomentPayload {
   kind: WorldMomentKind;
@@ -360,6 +376,7 @@ export class OwnerChatController {
   _inventory!: { seq: number; counts: Map<string, number> } | null;
   _gain!: { seq: number; before: number; at: number; counts: Map<string, number> } | null;
   _candidate!: FactCandidate | null;
+  _deferredFact!: FactCandidate | null;
 
   constructor({
     getBody,
@@ -607,8 +624,8 @@ export class OwnerChatController {
       const urgentCooldown = Math.min(this.ambientCooldownMs, this.urgentMomentCooldownMs);
       return now - this._lastAmbientAt >= urgentCooldown;
     }
-    const lastQuietAt = Math.max(this._lastAmbientAt, this._lastOwnerSpeechAt);
-    return now - lastQuietAt >= this.ambientCooldownMs;
+    const ownerFloor = Math.min(5_000, this.ambientCooldownMs);
+    return now - this._lastAmbientAt >= this.ambientCooldownMs && now - this._lastOwnerSpeechAt >= ownerFloor;
   }
 
   recordSpeech({ lane = 'ambient', now = this.clock() }: { lane?: string; now?: number } = {}): void {
@@ -641,7 +658,25 @@ export class OwnerChatController {
     const now = this.clock();
     this._candidate = null;
     if (!fact || now >= fact.expiresAt) return;
-    if (!this.canEmitMoment(fact.significance, { silent: Boolean(fact.evidence.silent), now })) return;
+    if (!this.canEmitMoment(fact.significance, { silent: Boolean(fact.evidence.silent), now })) {
+      const arbiter = this.getArbiter?.();
+      const leaseTier = arbiter?.lease?.tier;
+      const busyInCombat =
+        (leaseTier !== undefined && leaseTier <= AUTONOMY_TIERS.COMBAT_DEFENSE) ||
+        this.isReflexTransition() ||
+        Boolean(arbiter?.revoking);
+      if (busyInCombat && fact.significance >= 4 && !fact.evidence.silent && !this._silent()) {
+        const deferredExpiry = now + DEFERRED_FACT_LIFE_MS;
+        if (
+          !this._deferredFact ||
+          this._deferredFact.expiresAt <= now ||
+          fact.significance >= this._deferredFact.significance
+        ) {
+          this._deferredFact = { ...fact, expiresAt: deferredExpiry };
+        }
+      }
+      return;
+    }
     const payload: WorldMomentPayload = {
       kind: fact.kind,
       subject: fact.subject,
@@ -662,6 +697,23 @@ export class OwnerChatController {
     }
     this._recordMetric('world_moment');
     if (fact.evidence.expression) this.triggerMicroExpression('wave', fact.evidence.expression);
+  }
+
+  flushDeferredMoment(): void {
+    const deferred = this._deferredFact;
+    if (!deferred) return;
+    const now = this.clock();
+    if (now >= deferred.expiresAt) {
+      this._deferredFact = null;
+      return;
+    }
+    if (!this.canEmitMoment(deferred.significance, { silent: Boolean(deferred.evidence.silent), now })) return;
+    this._deferredFact = null;
+    if (!this._candidate || deferred.significance > this._candidate.significance) {
+      const needsSchedule = !this._candidate;
+      this._candidate = deferred;
+      if (needsSchedule) queueMicrotask(() => this._emitFact());
+    }
   }
 
   handleEnvironment(evt: EnvironmentEventLike): void {
@@ -734,8 +786,9 @@ export class OwnerChatController {
   ): void {
     if (!nextFrame || !this._isAmbientEnabled()) return;
     for (const sighting of collectTacticalTransitionSightings(prevFrame, nextFrame)) {
+      const kind: WorldMomentKind = BOSS_SIGHTING_NAMES.has(sighting.name) ? 'boss_sighting' : 'sighting';
       this._offerFact(
-        'sighting',
+        kind,
         sighting.name,
         {
           silent: sighting.silent,
@@ -1118,6 +1171,111 @@ export class OwnerChatController {
     }
   }
 
+  handleDimensionEnter({
+    dimension,
+    prevDimension,
+    pos,
+  }: {
+    dimension?: unknown;
+    prevDimension?: unknown;
+    pos?: unknown;
+  } = {}): void {
+    const dim = bareName(asString(dimension));
+    const prev = bareName(asString(prevDimension));
+    if (!dim || (prev && prev === dim)) return;
+    const cleanPos = isValidPoint(pos) ? { x: Math.round(pos.x), y: Math.round(pos.y), z: Math.round(pos.z) } : undefined;
+    this._offerFact(
+      'dimension_enter',
+      dim,
+      {
+        payload: {
+          ...(prev ? { prev } : {}),
+          ...(cleanPos ? { pos: cleanPos } : {}),
+        },
+      },
+      6,
+      `${prev}->${dim}:${this.clock()}`,
+    );
+  }
+
+  handleRespawnAfterDeath({
+    deathCause,
+    deathPos,
+    dimension,
+  }: {
+    deathCause?: unknown;
+    deathPos?: unknown;
+    dimension?: unknown;
+  } = {}): void {
+    const subject = bareName(asString(deathCause)) || 'death';
+    const cleanPos = isValidPoint(deathPos)
+      ? { x: Math.round(deathPos.x), y: Math.round(deathPos.y), z: Math.round(deathPos.z) }
+      : undefined;
+    const dim = bareName(asString(dimension));
+    this._offerFact(
+      'respawn_after_death',
+      subject,
+      {
+        payload: {
+          ...(cleanPos ? { pos: cleanPos } : {}),
+          ...(dim ? { dimension: dim } : {}),
+        },
+      },
+      6,
+      `respawn:${subject}:${this.clock()}`,
+    );
+  }
+
+  handleBossSighting({
+    name,
+    entityId,
+    pos,
+  }: {
+    name?: unknown;
+    entityId?: unknown;
+    pos?: unknown;
+  } = {}): void {
+    const subject = bareName(asString(name));
+    if (!subject || !BOSS_SIGHTING_NAMES.has(subject)) return;
+    const cleanPos = isValidPoint(pos) ? { x: Math.round(pos.x), y: Math.round(pos.y), z: Math.round(pos.z) } : undefined;
+    const eid = typeof entityId === 'number' || typeof entityId === 'string' ? entityId : undefined;
+    this._offerFact(
+      'boss_sighting',
+      subject,
+      {
+        payload: {
+          ...(eid !== undefined ? { entity_id: eid } : {}),
+          ...(cleanPos ? { pos: cleanPos } : {}),
+        },
+      },
+      6,
+      `boss:${subject}:${eid ?? 'any'}`,
+    );
+  }
+
+  handleLowHpClutch({
+    health,
+    source,
+  }: {
+    health?: unknown;
+    source?: unknown;
+  } = {}): void {
+    const hp = asNumber(health);
+    if (hp === undefined || hp <= 0 || hp > 6) return;
+    const subject = bareName(asString(source)) || 'hazard';
+    this._offerFact(
+      'low_hp_clutch',
+      subject,
+      {
+        payload: {
+          health: Math.round(hp * 10) / 10,
+        },
+      },
+      7,
+      `clutch:${subject}:${Math.floor(this.clock() / 15_000)}`,
+    );
+  }
+
   resetFacts(): void {
     this._seen = new Set();
     this._ownerPresence = new Map();
@@ -1131,6 +1289,7 @@ export class OwnerChatController {
     this._inventory = null;
     this._gain = null;
     this._candidate = null;
+    this._deferredFact = null;
   }
 
   resetForEpoch(): void {

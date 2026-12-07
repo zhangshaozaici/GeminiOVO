@@ -227,6 +227,8 @@ const GENERIC_WINDOW_MATCHERS: Record<string, (blockName: string) => boolean> = 
 };
 
 interface FallWaterHostLike extends UnknownRecord {
+  lease?: unknown;
+  fallPeakY?: number | null;
   sending?: boolean;
   tpsAt?: number | null;
   write?: (
@@ -1284,7 +1286,11 @@ export class BotEventBridge {
       }
     };
     on(bot, 'forcedMove', onPhysicsReady);
-    on(bot, 'forcedMove', () => asFallWater(s.fallWater)?.reset?.('position_corrected'));
+    on(bot, 'forcedMove', () => {
+      const fw = asFallWater(s.fallWater);
+      if (fw?.lease) fw.interrupt?.('position_corrected');
+      else if (fw) fw.fallPeakY = null;
+    });
     on(bot, 'physicsTick', onPhysicsReady);
     // 4.39's legacy chat pattern also matches formatted system text. Keep
     // packet provenance by object identity; never extract a user from system text.

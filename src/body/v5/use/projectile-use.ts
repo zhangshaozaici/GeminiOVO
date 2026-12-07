@@ -354,7 +354,36 @@ export async function executeProjectileShot(
   } catch (err: unknown) {
     const errName = err && typeof err === 'object' ? (err as { name?: unknown }).name : undefined;
     if (errName === 'AbortError' || signal.aborted) {
-      throw signal.reason instanceof ContractError ? signal.reason : error(E.INTERRUPTED, 'Held use interrupted.', undefined);
+      const reasonObj = signal.reason instanceof ContractError ? signal.reason : null;
+      const rawReason = signal.reason;
+      const isReflexPause = rawReason === 'paused_by_reflex' ||
+        (rawReason && typeof rawReason === 'object' && (
+          (rawReason as { reason?: unknown }).reason === 'paused_by_reflex' ||
+          ((rawReason as { details?: { reason?: unknown } | null }).details?.reason === 'paused_by_reflex')
+        ));
+      if (isBow && handWire === 0 && !released) {
+        let cancelled = true;
+        if (driver._activeHold === holdState) {
+          cancelled = cancelHeldUse(bot, {
+            isBow: true,
+            hand: handWire,
+            currentQuickBarSlot: holdState.quickBarSlot ?? bot.quickBarSlot,
+          }) === true;
+          driver._activeHold = null;
+        }
+        released = true;
+        if (cancelled && isReflexPause) {
+          op._dispatched = false;
+          return normalizeUseResult({
+            status: 'cancelled',
+            dispatch: 'notSent',
+            confirmed: true,
+            effects: FX.CONFIRMED,
+            reason: 'paused_by_reflex',
+          });
+        }
+      }
+      throw reasonObj ?? error(E.INTERRUPTED, 'Held use interrupted.', undefined);
     }
     throw err;
   } finally {

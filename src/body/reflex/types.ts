@@ -140,7 +140,7 @@ export interface FallWaterFrame {
 
 export interface FallWaterPrepareRequest {
   slot: number;
-  cell: ScopedCell;
+  cell?: ScopedCell | null;
 }
 
 export interface FallWaterUseRequest {
@@ -454,6 +454,7 @@ export interface CombatEntitySnapshot {
   width?: number;
   height?: number;
   isValid: boolean;
+  aggressive?: boolean;
   fusing: boolean;
   lastDamageAt: number | null;
   isRanged: boolean;

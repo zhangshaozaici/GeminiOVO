@@ -17,7 +17,7 @@ import { resolveAttackCooldownMs } from '../combat/melee.js';
 import { chooseBetterArmor, RECOVERED_HP } from '../combat/defense-planner.js';
 import { buildFullCombatKit, createCombatEpisodeStore, evaluateDefenseIntent } from '../combat/defense-adapter.js';
 import type { CombatDecision, StepEvaluator } from '../combat/types.js';
-import { isCreeperFusing, rangedMaxRangeFor } from '../combat/targeting.js';
+import { isAggressiveEntity, isCreeperFusing, rangedMaxRangeFor } from '../combat/targeting.js';
 import { isDeflectableProjectile, isHostileEntity, isNonCombatEntity, isPlayerEntity } from '../../policy/entity-policy.js';
 import { buildThreatSample, isRangedThreatEntity, readEntityStatusEffects, sampleHazardClouds, sampleHostileProjectiles } from '../world-query/index.js';
 import { equipmentSlots, handSlot, readAuthoritativeItems, safeDroppedItem } from '../inventory/player-slots.js';
@@ -334,12 +334,14 @@ export class DriverReflexObserver {
       const fusing = isCreeperFusing(e, this.driver.data);
       const geom = g && (!sightFilter || sightFilter(e, centerDistance)) ? g.entityDistance(pose, e) : null;
       const spawnKey = s?.entitySpawnKeys.get(e.id) ?? (e.uuid ? `${e.id}:${e.uuid}` : `${e.id}:${e.name ?? 'entity'}`);
-      const lastDamageAt: number | null = s?.attackers.get(e.id)?.at ?? s?.entityLastDamageAt.get(e.id) ?? null;
+      const lastDamageAt: number | null = s?.attackers.get(e.id)?.at ?? null;
       const ranged = isRangedThreatEntity(e);
       const rangedLos = Boolean(geom && ranged && centerDistance <= Math.max(24, rangedMaxRangeFor(e.name)) && geom.visible);
+      const aggressive = isAggressiveEntity(e, this.driver.data.entitiesByName);
       out.push({
         id: e.id, spawnKey, uuid: e.uuid, name: e.name, type: e.type, pos: xyz(e.position), width: e.width, height: e.height,
         isValid: true, fusing, lastDamageAt, isRanged: ranged, rangedLos,
+        ...(aggressive && { aggressive: true }),
         ...(e.equipment !== undefined && { equipment: e.equipment }),
         ...(e.heldItem !== undefined && { heldItem: e.heldItem }),
         geometry: geom ? { distance: geom.distance, centerDistance, visible: geom.visible, reachDistance: geom.distance } : { distance: centerDistance, centerDistance, visible: null, reachDistance: null },
@@ -373,15 +375,16 @@ export class DriverReflexObserver {
     const defs = this.driver.data.entitiesByName;
     const recent = this.recentAttackers(s, bot, now);
     const allEntities = threatsOverride ?? this.combatEntities(radius, bot, checkSight, g, {
-      sightFilter: (e: ReflexEntityLike) => !isPlayerEntity(e) && !isNonCombatEntity(e) && (isHostileEntity(e, defs) || (e.id != null && recent.has(e.id))),
+      sightFilter: (e: ReflexEntityLike) => !isPlayerEntity(e) && !isNonCombatEntity(e) && (isHostileEntity(e, defs) || isAggressiveEntity(e, defs) || (e.id != null && recent.has(e.id))),
     });
     const threats = allEntities
-      .filter(e => e && e.isValid !== false && !isPlayerEntity(e) && !isNonCombatEntity(e) && (isHostileEntity(e, defs) || recent.has(e.id)))
+      .filter(e => e && e.isValid !== false && !isPlayerEntity(e) && !isNonCombatEntity(e) && (isHostileEntity(e, defs) || e.aggressive === true || recent.has(e.id)))
       .map(e => ({
         id: e.id, spawnKey: e.spawnKey ?? (e.uuid ? `${e.id}:${e.uuid}` : `${e.id}:${e.name ?? 'entity'}`),
         uuid: e.uuid ?? null, name: e.name, type: e.type, pos: e.pos, width: e.width, height: e.height,
         isValid: true, geometry: e.geometry ?? null, reachDistance: e.reachDistance, hasLineOfSight: e.hasLineOfSight,
-        lastDamageAt: e.lastDamageAt ?? s.attackers.get(e.id)?.at ?? s.entityLastDamageAt.get(e.id) ?? null,
+        ...(e.aggressive === true && { aggressive: true }),
+        lastDamageAt: e.lastDamageAt ?? s.attackers.get(e.id)?.at ?? null,
         fusing: Boolean(e.fusing), isRanged: Boolean(e.isRanged ?? isRangedThreatEntity(e)), rangedLos: Boolean(e.rangedLos),
       }));
     const botPos = bot.entity?.position ?? { x: 0, y: 0, z: 0 };
@@ -494,15 +497,15 @@ export class DriverReflexObserver {
       return {
         activeSlotTier: lease.tier,
         activeSlotNonPreemptible: lease.nonPreemptible,
-        foregroundActive: hostFg || lease.tier <= T.COGNITIVE_TASK,
+        foregroundActive: hostFg || (lease.tier === T.COGNITIVE_TASK && lease.jobId !== 'reflex'),
       };
     }
     const input = s.activeWrite;
     const writeTier = input?.epoch === this.driver.epoch && !input.signal.aborted ? input.tier ?? T.COGNITIVE_TASK : null;
-    const pausedFg = Boolean(pausedLease?.epoch === this.driver.epoch && !pausedLease.signal?.aborted && pausedLease.tier <= T.COGNITIVE_TASK);
+    const pausedFg = Boolean(pausedLease?.epoch === this.driver.epoch && !pausedLease.signal?.aborted && pausedLease.tier === T.COGNITIVE_TASK && pausedLease.jobId !== 'reflex');
     return {
       activeSlotTier: writeTier,
-      foregroundActive: hostFg || pausedFg || (writeTier != null && writeTier <= T.COGNITIVE_TASK),
+      foregroundActive: hostFg || pausedFg || writeTier === T.COGNITIVE_TASK,
     };
   }
 
@@ -819,6 +822,7 @@ export class DriverReflexObserver {
     entities: CombatEntitySnapshot[],
     recent: Set<number>,
     threatSample: ThreatSampleOutput,
+    cachedTerrain?: TerrainViewLike,
   ): { plan: DefensePlanLike; kit: FullCombatKit; threats: ReadonlyArray<DefenseContactLike> } {
     const pos = bot.entity?.position ?? { x: 0, y: 0, z: 0 }, defs = this.driver.data.entitiesByName;
     const qb = bot.quickBarSlot ?? 0;
@@ -850,7 +854,7 @@ export class DriverReflexObserver {
     const reblockCd = Math.max(0, SHIELD_REBLOCK_COOLDOWN_MS - (now - (s.lastShieldBlockEndAt ?? -Infinity)));
     const itemCd = typeof this.driver.itemCooldownRemainingMs === 'function' ? this.driver.itemCooldownRemainingMs('shield', now) : 0;
     const shieldCooldownMs = Math.max(reblockCd, itemCd);
-    const terrain = this.driver.terrain().cached(), leash = this.driver.activeLeash(bot);
+    const terrain = cachedTerrain ?? this.driver.terrain().cached(), leash = this.driver.activeLeash(bot);
     const kitStateKey = `${s.shieldRaised ? 1 : 0}|${shieldCooldownMs > 0 ? 1 : 0}`;
     let kit = defCache.kitStateKey === kitStateKey ? defCache.kit : null;
     if (!kit) {
@@ -963,15 +967,14 @@ export class DriverReflexObserver {
     if ((plan.disposition === 'fight' || fuseControlledForEncounter) && this.driver.autoDefend && !s.combat) {
       const target = entities.find(e => e.id === plan.targetId) ?? entities.find(e => e.fusing);
       if (target && !isPlayerEntity(target) && !isNonCombatEntity(target) &&
+          !(target.name === 'ender_dragon' && (foregroundActive || distance(pos, target.pos) > 6)) &&
           (target.hasLineOfSight === true || recent.has(target.id) || target.fusing) && foregroundCalmGate(target)) {
         const rangedCapable = Boolean(kit.hasRangedWeapon && kit.hasAmmo);
-        const recentIds = [...recent];
         add(T.COMBAT_DEFENSE, 'mc.attack',
           {
             entityId: target.id, target: target.name, mode: 'auto',
-            radius: Math.max(12, Math.ceil(distance(pos, target.pos) + 4)),
+            radius: Math.min(32, Math.max(12, Math.ceil(distance(pos, target.pos) + 4))),
             maxHits: 12, timeoutMs: 8000,
-            ...(recentIds.length > 0 && { recentAttackers: recentIds }),
           },
           { targetId: target.id, target: target.name, reason: plan.reason ?? undefined, ...(rangedCapable && { rangedCapable: true }) });
       }
@@ -1003,21 +1006,30 @@ export class DriverReflexObserver {
     const geometry = new WorldGeometry(t.cached());
     const defs = this.driver.data.entitiesByName, recent = this.recentAttackers(s, bot, now);
     const entities = this.combatEntities(24, bot, true, geometry, {
-      sightFilter: (e: ReflexEntityLike) => e.id === intent?.targetId || (!isPlayerEntity(e) && !isNonCombatEntity(e) && (isHostileEntity(e, defs) || (e.id != null && recent.has(e.id)))),
+      sightFilter: (e: ReflexEntityLike) => e.id === intent?.targetId || (!isPlayerEntity(e) && !isNonCombatEntity(e) && (isHostileEntity(e, defs) || isAggressiveEntity(e, defs) || (e.id != null && recent.has(e.id)))),
     });
     const threatSample = this.computeThreatSample(s, bot, now, { radius: 24, geometry, threatsOverride: entities, checkSight: true });
     const candidates = createObservationMap();
     const add: AddCandidateFn = (tier, id, args, extra = {}) => candidates.set(tier, { id, args, ...extra });
     this.reflexObservation(candidates, s, bot, threatSample);
+    const owner = this.activeReflexOwner(s);
+    const foregroundActive = Boolean(owner.foregroundActive);
     const { hazard, breath } = this.sampleReflexMotion(motion);
-    if (hazard) {
+    const isPortalBlock = (b: { name?: string; isPortal?: boolean } | null | undefined) =>
+      Boolean(b?.isPortal || b?.name === 'end_portal' || b?.name === 'nether_portal' || b?.name === 'end_gateway');
+    const intentionalPortal = Boolean(
+      foregroundActive &&
+      (hazard === 'portal' || hazard === 'hazard_block') &&
+      (isPortalBlock(t.at(feet)) || isPortalBlock(t.at(cell(motion.eye()))) || isPortalBlock(t.at({ x: feet.x, y: feet.y - 1, z: feet.z }))),
+    );
+    if (hazard && !intentionalPortal) {
       this.proposeVital(candidates, motion, hazard, breath);
       if (!candidates.size) return null;
-    } else {
+    } else if (!hazard) {
       const pinnedTarget = intent?.targetId != null ? entities.find(e => e.id === intent.targetId) : null;
       if (intent?.targetId != null && !pinnedTarget) return null;
       const { plan, kit } = this.planDefense(s, bot, now, entities, recent, threatSample);
-      this.applyDefensePlan(add, s, bot, plan, { entities, recent, threatSample, kit });
+      this.applyDefensePlan(add, s, bot, plan, { entities, recent, threatSample, foregroundActive, kit });
     }
     const { accepted, proposal } = this.driver.autonomy.evaluate({ obs: candidates, epoch, stopGeneration, sampleAt: now, ...this.activeReflexOwner(s) });
     if (!accepted || !proposal || (proposal.tier !== T.THREAT_RESPONSE && proposal.tier !== T.VITAL_ESCAPE && proposal.tier !== T.COMBAT_DEFENSE)) return null;
@@ -1144,6 +1156,10 @@ export class DriverReflexObserver {
     const stepPitch = Math.max(-COSMETIC_GAZE_MAX_STEP_RAD, Math.min(COSMETIC_GAZE_MAX_STEP_RAD, dPitch));
     const nextYaw = Math.atan2(Math.sin(curYaw + stepYaw), Math.cos(curYaw + stepYaw));
     const nextPitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, curPitch + stepPitch));
+    if (this.wouldLookAtEnderman(bot, nextYaw, nextPitch)) {
+      s.gaze = null;
+      return;
+    }
     this.stepCosmeticLook(bot, nextYaw, nextPitch);
   }
 
@@ -1330,12 +1346,18 @@ export class DriverReflexObserver {
           const isAnyProj = isBlastProj || e.name === 'arrow' || e.name === 'spectral_arrow' || e.name === 'trident' || e.name === 'llama_spit';
           const maxScan = isBlastProj ? 64 : isAnyProj ? 24 : e.name === 'area_effect_cloud' ? 10 : Math.max(24, rangedMaxRangeFor(e.name));
           if (d > maxScan) continue;
-          if (isAnyProj || e.name === 'area_effect_cloud') {
+          const isMovingProj = isAnyProj && (
+            isBlastProj ||
+            (e.onGround !== true && (
+              Math.abs(e.velocity?.x ?? 0) + Math.abs(e.velocity?.y ?? 0) + Math.abs(e.velocity?.z ?? 0)
+            ) > 0.05)
+          );
+          if (isMovingProj || (e.name === 'area_effect_cloud' && d <= 5)) {
             needsFullEval = true; break;
           }
           const att = attackers?.get(e.id);
           const isRecentAttacker = Boolean(att && now - att.at < 15000);
-          if (!isNonCombatEntity(e) && (isHostileEntity(e, defs) || isRecentAttacker)) {
+          if (!isNonCombatEntity(e) && (isHostileEntity(e, defs) || isAggressiveEntity(e, defs) || isRecentAttacker)) {
             if (!s._seenHostiles?.has(e.id) || (d <= 8 && !s._seenCloseHostiles?.has(e.id))) {
               needsFullEval = true; break;
             }
@@ -1398,7 +1420,7 @@ export class DriverReflexObserver {
       if (isAnyProj || e.name === 'area_effect_cloud') {
         hasNearbyThreats = true;
         hasNewCloseHostile = true;
-      } else if (!isPlayer && !isNonCombatEntity(e) && (isHostileEntity(e, defs) || recent.has(e.id))) {
+      } else if (!isPlayer && !isNonCombatEntity(e) && (isHostileEntity(e, defs) || isAggressiveEntity(e, defs) || recent.has(e.id))) {
         hasNearbyThreats = true;
         currentHostiles.add(e.id);
         if (!s._seenHostiles?.has(e.id)) hasNewCloseHostile = true;
@@ -1458,7 +1480,7 @@ export class DriverReflexObserver {
       const geometry = getGeometry();
       entities = this.combatEntities(24, bot, true, geometry, {
         rawEntities: rawWithin24,
-        sightFilter: (e: ReflexEntityLike) => !isPlayerEntity(e) && !isNonCombatEntity(e) && (isHostileEntity(e, defs) || (e.id != null && recent.has(e.id))),
+        sightFilter: (e: ReflexEntityLike) => !isPlayerEntity(e) && !isNonCombatEntity(e) && (isHostileEntity(e, defs) || isAggressiveEntity(e, defs) || (e.id != null && recent.has(e.id))),
       });
       s.lastLosScanAt = now;
       s.cachedLosById.clear();
@@ -1482,7 +1504,7 @@ export class DriverReflexObserver {
         }
         const liveEnt = bot.entities?.[ent.id];
         if (hasNearbyThreats && liveEnt && !isPlayerEntity(ent) && !isNonCombatEntity(ent) &&
-            (isHostileEntity(ent, defs) || recent.has(ent.id)) && distance(ent.pos, botPos) <= 16) {
+            (isHostileEntity(ent, defs) || ent.aggressive === true || isAggressiveEntity(liveEnt, defs) || recent.has(ent.id)) && distance(ent.pos, botPos) <= 16) {
           const los = getGeometry().entityDistance(pose, liveEnt);
           const rangedLos = isRangedThreatEntity(liveEnt) ? los.visible : undefined;
           s.cachedLosById.set(ent.id, { visible: los.visible, reachDistance: los.distance, rangedLos });
@@ -1503,9 +1525,19 @@ export class DriverReflexObserver {
     const add: AddCandidateFn = (tier, id, args, extra = {}) => candidates.set(tier, { id, args, ...extra });
     this.reflexObservation(candidates, s, bot, threatSample);
     const owner = this.activeReflexOwner(s);
-    const foregroundActive = Boolean(owner.foregroundActive || (owner.activeSlotTier != null && owner.activeSlotTier <= T.COGNITIVE_TASK));
+    const foregroundActive = Boolean(owner.foregroundActive);
     const returning = !foregroundActive && owner.activeSlotTier !== T.COGNITIVE_TASK && this.returnPending(bot);
-    if (hazard) {
+    const feetCell = cell(motion.feet);
+    const isPortalBlock = (b: { name?: string; isPortal?: boolean } | null | undefined) =>
+      Boolean(b?.isPortal || b?.name === 'end_portal' || b?.name === 'nether_portal' || b?.name === 'end_gateway');
+    const intentionalPortal = Boolean(
+      foregroundActive &&
+      (hazard === 'portal' || hazard === 'hazard_block') &&
+      (isPortalBlock(t.at(feetCell)) ||
+        isPortalBlock(t.at(cell(motion.eye()))) ||
+        isPortalBlock(t.at({ x: feetCell.x, y: feetCell.y - 1, z: feetCell.z }))),
+    );
+    if (hazard && !intentionalPortal) {
       this.cancelSmoothGaze(s);
       this.proposeVital(candidates, motion, hazard, breath);
     }
@@ -1514,8 +1546,10 @@ export class DriverReflexObserver {
       const inWater = Boolean(botEntity.isInWater || motion.waterCell());
       if (inWater) this.cancelSmoothGaze(s);
       const urgentMaintenanceReady = !bot.currentWindow && !this.driver.prepared && !s.combat;
-      const { plan, kit, threats } = this.planDefense(s, bot, now, entities, recent, threatSample);
-      const underThreat = plan.decision.impacts.length > 0 || threats.some(c => c.los || c.fuse?.active || (typeof c.entity.id === 'number' && recent.has(c.entity.id)));
+      const { plan, kit, threats } = this.planDefense(s, bot, now, entities, recent, threatSample, t);
+      const underThreat =
+        plan.decision.impacts.some((imp) => imp.kind !== 'melee' || imp.ms <= 2500 || Boolean(imp.source?.los)) ||
+        threats.some(c => c.los || c.fuse?.active || (typeof c.entity.id === 'number' && recent.has(c.entity.id)));
       const hasActiveLease = Boolean(this.driver._hostArbiter?.lease || this.driver._hostArbiter?.revoking || s.fallWater?.lease);
       if (s.shieldRaised && !s.combat && !s.activeWrite && !underThreat && !hasActiveLease) {
         this.driver._releaseActiveHold(s, bot);
@@ -1563,7 +1597,7 @@ export class DriverReflexObserver {
       }
       if (!eatProposed && urgentMaintenanceReady && motion.stance() && !candidates.has(T.BODY_MAINTENANCE)) {
         const fx = readEntityStatusEffects(botEntity.effects);
-        const hasMilkBucket = isRecord(kit) && Boolean(kit.hasMilkBucket);
+        const hasMilkBucket = isRecord(kit) && (kit.milkSlot != null || Boolean(kit.hasMilkBucket));
         if ((fx.wither || (fx.poison && (bot.health ?? 20) <= 12)) && hasMilkBucket) {
           add(T.BODY_MAINTENANCE, 'mc.use', {
             via: 'held', gesture: 'hold', holdMs: 1800, held: 'milk_bucket',
@@ -1586,7 +1620,7 @@ export class DriverReflexObserver {
       }
       const idleReady = idleCheckpoint && !foregroundActive && !returning && !underThreat && !inWater && motion.stance() &&
         !s.activeWrite && !s.combat && !this.driver.stopLatch.halted && !candidates.size &&
-        !threatSample.threats.length && !threatSample.damageWindow.totalLoss;
+        !threatSample.threats.some((th) => Boolean(th.hasLineOfSight) || (typeof th.reachDistance === 'number' && th.reachDistance <= 8)) && !threatSample.damageWindow.totalLoss;
       const self = this;
       if (idleReady) candidates.idleChoices = (function* (): Generator<ReflexProposalLike, void, unknown> {
         const anchors = self.foregroundAnchors(s, now);
@@ -1641,7 +1675,7 @@ export class DriverReflexObserver {
         if (!player || !player.position || !self.driver.rawBlock(player.position)) {
           s.gazeCandidate = null;
           s.idleAloneSince ??= now;
-          if (now - s.idleAloneSince >= 8000 && now - (s.lastGazeAt ?? -Infinity) >= 8000) {
+          if (now - s.idleAloneSince >= 4000 && now - (s.lastGazeAt ?? -Infinity) >= 4500) {
             const dir = ((s.curiositySeq = (s.curiositySeq ?? 0) + 1) % 2 === 0 ? 1 : -1) * 0.45;
             const yaw = (botEntity.yaw ?? 0) + dir;
             const pitch = Math.max(-0.3, Math.min(0.3, (botEntity.pitch ?? 0) * 0.5 + 0.05));
@@ -1659,7 +1693,7 @@ export class DriverReflexObserver {
             const [targetYaw] = lookAngles(botEntity, eyePt);
             const yawDiff = Math.abs(Math.atan2(Math.sin(targetYaw - (botEntity.yaw ?? 0)), Math.cos(targetYaw - (botEntity.yaw ?? 0))));
             if (now - prev.since >= 300 && now - (s.lastGazeAt ?? -Infinity) >= 2000 && typeof name === 'string' &&
-                /^[A-Za-z0-9_]{1,16}$/.test(name) && yawDiff > (Math.PI / 15))
+                name.trim().length > 0 && name.length <= 32 && yawDiff > (Math.PI / 15))
               yield { id: 'mc.look', args: { entityId: player.id, instant: false }, targetId: player.id, safeOnly: true, silent: true };
           }
         }

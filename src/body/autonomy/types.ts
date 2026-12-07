@@ -527,6 +527,7 @@ export interface RetreatBlockEntry {
   epoch: number | null;
   sectionRev: number;
   cellKey: string | null;
+  pos?: Point3D | null;
   safeBlocked: boolean;
   wildernessBlocked: boolean;
   blockedAt: number;

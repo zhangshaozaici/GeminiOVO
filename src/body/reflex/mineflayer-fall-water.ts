@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { handSlot } from '../inventory/player-slots.js';
-import { computeLookAngles, sendPositionLookSync, sendUseItem } from '../protocol/input-763.js';
+import { cancelHeldUse, computeLookAngles, sendPositionLookSync, sendUseItem } from '../protocol/input-763.js';
 import {
   EFFECT_IDS_1201,
   clientChannel,
@@ -63,6 +63,7 @@ export interface FallWaterDriverLike {
   halted?: boolean;
   profile?: { name: string };
   autonomy?: { fallWaterReflex?: boolean };
+  releaseControlKeys?: (opts?: { abortDig?: boolean }) => boolean;
   stopLatch?: StopLatchLike;
   controls?: { signal: { aborted: boolean } };
   pending?: { size: number };
@@ -143,6 +144,7 @@ export class MineflayerFallWater {
   pings: Array<{ at: number; ms: number }>;
   fallPeakY: number | null;
   fallPreempted: boolean;
+  lastPreemptAt: number | null;
   tpsAt: number | null;
   onAbort: (() => void) | null;
   watchdog: ReturnType<typeof setTimeout> | null;
@@ -158,6 +160,7 @@ export class MineflayerFallWater {
     this.pings = [];
     this.fallPeakY = null;
     this.fallPreempted = false;
+    this.lastPreemptAt = null;
     this.tpsAt = null;
     this.onAbort = null;
     this.watchdog = null;
@@ -172,6 +175,7 @@ export class MineflayerFallWater {
     this.tpsAt = null;
     this.fallPeakY = null;
     this.fallPreempted = false;
+    this.lastPreemptAt = null;
   }
 
   ping(packet: PlayerInfoLatencyPacket | null | undefined, now: number): void {
@@ -190,41 +194,70 @@ export class MineflayerFallWater {
     const t = d.telemetryData;
     const p = this.pings.at(-1);
     const dim = this.session?.bot.game?.dimension;
-    // player_info latency updates may be 30 seconds apart. Neither an
-    // unrefreshed player.ping nor client Hz is a server timing sample.
-    if (!p || !t || !dim || now < p.at || now - p.at > 35000 || this.tpsAt == null || now < this.tpsAt || now - this.tpsAt > 2500 ||
-      !t.serverTpsSamples.length || t.tickDeltas.length < 5) return null;
-    const deltas = t.tickDeltas.slice(-20).sort((a, b) => a - b);
-    const minDelta = deltas[0];
-    const maxDelta = deltas[deltas.length - 1];
-    if (minDelta < 20 || maxDelta > 120) return null; // stalled/catching-up simulation
-    const tps = Math.min(...t.serverTpsSamples.slice(-3));
-    if (!(tps > 0 && tps <= 20)) return null;
-    const rtt = Math.max(...this.pings.filter(sample => now - sample.at <= 35000).map(sample => sample.ms));
-    const scope = { epoch: d.epoch, dimension: dim };
-    let bound: unknown = null;
-    try { bound = d.getFallWaterTimingEnvelope?.({ ...scope, now, server_tps: tps, ping_ms: rtt }); }
-    catch { /* An unavailable host clock cannot tighten the measured fallback. */ }
-    // A local host with synchronized server timing may supply an upper bound
-    // for the candidate ticks, never a predicted average or a previous epoch.
-    const boundRec = isRecord(bound) ? bound : null;
-    const boundSampleAt = typeof boundRec?.sampleAt === 'number' ? boundRec.sampleAt : NaN;
-    const boundJitter = typeof boundRec?.jitterMs === 'number' ? boundRec.jitterMs : NaN;
-    const boundPhase = typeof boundRec?.phaseMs === 'number' ? boundRec.phaseMs : NaN;
-    const calibrated = boundRec?.epoch === scope.epoch && boundRec?.dimension === scope.dimension &&
-      Number.isFinite(boundSampleAt) && now >= boundSampleAt && now - boundSampleAt <= 2000 &&
-      Number.isFinite(boundJitter) && boundJitter >= 0 &&
-      Number.isFinite(boundPhase) && boundPhase >= 0;
+    if (!dim) return null;
+
+    const deltas = t && t.tickDeltas.length >= 5
+      ? t.tickDeltas.slice(-20).sort((a, b) => a - b)
+      : null;
+    const minDelta = deltas ? deltas[0] : 50;
+    const maxDelta = deltas ? deltas[deltas.length - 1] : 50;
+    if (deltas && (minDelta < 20 || maxDelta > 120)) return null; // stalled/catching-up simulation
+
+    const hasFreshPing = Boolean(p && now >= p.at && now - p.at <= 35000);
+    const hasFreshTps = Boolean(
+      t && this.tpsAt != null && now >= this.tpsAt && now - this.tpsAt <= 2500 && t.serverTpsSamples.length > 0,
+    );
+
+    if (hasFreshPing && hasFreshTps && deltas && t) {
+      const tps = Math.min(...t.serverTpsSamples.slice(-3));
+      if (tps > 0 && tps <= 20) {
+        const rtt = Math.max(...this.pings.filter(sample => now - sample.at <= 35000).map(sample => sample.ms));
+        const scope = { epoch: d.epoch, dimension: dim };
+        let bound: unknown = null;
+        try { bound = d.getFallWaterTimingEnvelope?.({ ...scope, now, server_tps: tps, ping_ms: rtt }); }
+        catch { /* An unavailable host clock cannot tighten the measured fallback. */ }
+        // A local host with synchronized server timing may supply an upper bound
+        // for the candidate ticks, never a predicted average or a previous epoch.
+        const boundRec = isRecord(bound) ? bound : null;
+        const boundSampleAt = typeof boundRec?.sampleAt === 'number' ? boundRec.sampleAt : NaN;
+        const boundJitter = typeof boundRec?.jitterMs === 'number' ? boundRec.jitterMs : NaN;
+        const boundPhase = typeof boundRec?.phaseMs === 'number' ? boundRec.phaseMs : NaN;
+        const calibrated = boundRec?.epoch === scope.epoch && boundRec?.dimension === scope.dimension &&
+          Number.isFinite(boundSampleAt) && now >= boundSampleAt && now - boundSampleAt <= 2000 &&
+          Number.isFinite(boundJitter) && boundJitter >= 0 &&
+          Number.isFinite(boundPhase) && boundPhase >= 0;
+        return {
+          ...scope,
+          sampleAt: now,
+          server_tps: tps,
+          ping_ms: rtt,
+          clientTickP95Ms: deltas[Math.ceil(deltas.length * .95) - 1],
+          // With no synchronized server clock, budget the entire unknown tick phase.
+          // No assumption of a symmetric link: uplink may consume the whole RTT.
+          jitterMs: (calibrated ? boundJitter : rtt / 2) + Math.max(50 - minDelta, maxDelta - 50),
+          phaseMs: calibrated ? boundPhase : 1000 / tps,
+        };
+      }
+    }
+
+    // Fallback when player_info latency updates or telemetry samples are missing/stale
+    // (common on local LAN worlds).
+    const rawPing = this.session?.bot.player?.ping;
+    const rtt = typeof rawPing === 'number' && Number.isFinite(rawPing) && rawPing >= 0 ? rawPing : 50;
+    const latestTps = t?.serverTpsSamples.length ? t.serverTpsSamples.at(-1) : undefined;
+    const tps = typeof latestTps === 'number' && Number.isFinite(latestTps) && latestTps > 0 && latestTps <= 20
+      ? latestTps
+      : 20;
+    const clientTickP95Ms = deltas ? deltas[Math.ceil(deltas.length * .95) - 1] : 50;
     return {
-      ...scope,
+      epoch: d.epoch,
+      dimension: dim,
       sampleAt: now,
       server_tps: tps,
       ping_ms: rtt,
-      clientTickP95Ms: deltas[Math.ceil(deltas.length * .95) - 1],
-      // With no synchronized server clock, budget the entire unknown tick phase.
-      // No assumption of a symmetric link: uplink may consume the whole RTT.
-      jitterMs: (calibrated ? boundJitter : rtt / 2) + Math.max(50 - minDelta, maxDelta - 50),
-      phaseMs: calibrated ? boundPhase : 1000 / tps,
+      clientTickP95Ms,
+      jitterMs: Math.max(25, rtt / 2),
+      phaseMs: 1000 / tps,
     };
   }
 
@@ -234,14 +267,15 @@ export class MineflayerFallWater {
     const b = s.bot, e = b.entity;
     if (!e) return false;
     const ultrawarm = resolveUltrawarm(s.ultrawarm);
+    const prePour = this.controller.phase === 'idle' || this.controller.phase === 'prepared';
     return Boolean(
       d.session === s && !s.ended && s.gate?.done && d.autonomy?.fallWaterReflex === true &&
       !d.stopLatch?.halted && !d.controls?.signal.aborted && ultrawarm === false &&
-      s.dimensionType === b.game?.dimension && s.fallWaterLevel === s.dimensionType && b.game?.gameMode === 'survival' &&
+      s.dimensionType === b.game?.dimension && b.game?.gameMode === 'survival' &&
       !s.activeWrite && !(d.pending?.size) && !d.prepared && !s.combat && !s.shieldRaised &&
       !b.currentWindow && !b.inventory?.selectedItem && !d.ledger?.inventoryStateStale &&
       !b.targetDigBlock && (!b.usingHeldItem || duringUse) && !b.vehicle && !e.elytraFlying &&
-      !e.isInLava && !e.isInWeb && !hasFallPhysicsEffect(b, e) &&
+      (!prePour || !e.isInWater) && !e.isInLava && !e.isInWeb && !hasFallPhysicsEffect(b, e) &&
       !hasControls(b) && !b.jumpQueued,
     );
   }
@@ -276,12 +310,18 @@ export class MineflayerFallWater {
     if (this.onAbort) lease.signal.removeEventListener('abort', this.onAbort);
     this.lease = null;
     let finalReport = report;
-    if (this.swap && !this.swapConfirmed()) {
+    const swapUnconfirmed = Boolean(this.swap && !this.swapConfirmed());
+    if (swapUnconfirmed) {
       // An unanswered inventory swap may still execute on the server.
       finalReport = { ...report, action: 'incomplete', effects: 'unknown', reason: 'bucket_swap_unconfirmed' };
     }
     this.swap = null;
     this.driver.lastFallWaterReport = finalReport;
+    if (finalReport.effects === 'unknown' && finalReport.leftoverCell && !swapUnconfirmed &&
+        finalReport.reason !== 'bucket_swap_unconfirmed') {
+      // World-cell uncertainty is fenced in verifier.uncertainCells; reset controller so future falls still work.
+      this.controller = new FallWaterReflex();
+    }
     lease.release(finalReport);
   }
 
@@ -369,7 +409,7 @@ export class MineflayerFallWater {
     const poseUnchanged = (): boolean =>
       p.x === frame.position.x && p.y === frame.position.y && p.z === frame.position.z &&
       (e.eyeHeight ?? 1.62) === frame.eyeHeight && (e.onGround === true) === frame.onGround;
-    if (!poseUnchanged() || !(dy < 0) || Math.hypot(dx, dy, dz) > 4) return 'notSent';
+    if (!poseUnchanged() || !(dy < 0) || Math.hypot(dx, dy, dz) > 4.85) return 'notSent';
     const { yaw, pitch } = computeLookAngles({ x: p.x, y: p.y + (e.eyeHeight ?? 1.62), z: p.z }, aim);
     // Typed 1.20.1 bucket uses the server's ray, not block_place. TCP order:
     // pin selected hand, send this physics step's feet AND ray, then use once.
@@ -387,6 +427,7 @@ export class MineflayerFallWater {
       if (this.lease) this.interrupt('physics_unavailable');
       this.fallPeakY = null;
       this.fallPreempted = false;
+      this.lastPreemptAt = null;
       return undefined;
     }
     const enabled = d.autonomy?.fallWaterReflex;
@@ -441,13 +482,17 @@ export class MineflayerFallWater {
     if (e.onGround === true || e.isInWater || e.isInLava || e.elytraFlying) {
       this.fallPeakY = e.position.y;
       this.fallPreempted = false;
+      this.lastPreemptAt = null;
     } else {
       if (this.fallPeakY == null || e.position.y > this.fallPeakY) this.fallPeakY = e.position.y;
       const fallDistance = this.fallPeakY - e.position.y;
-      if (fallDistance > 3.0 && e.velocity.y < -0.35 && enabled !== false && !halted && !this.lease &&
-          !e.isInWater && !e.isInLava && !this.fallPreempted && getUltrawarm() === false &&
-          findWaterBucketSlot() !== undefined) {
+      const isFallingDangerously = (fallDistance > 3.0 && e.velocity.y < -0.35) || e.velocity.y < -0.55;
+      const throttleElapsed = this.lastPreemptAt == null || now < this.lastPreemptAt || now - this.lastPreemptAt >= 150;
+      if (isFallingDangerously && enabled === true && !halted && !this.lease &&
+          !e.isInWater && !e.isInLava && !hasFallPhysicsEffect(b, e) && throttleElapsed &&
+          getUltrawarm() === false && findWaterBucketSlot() !== undefined) {
         this.fallPreempted = true;
+        this.lastPreemptAt = now;
         d.navigationPort?.requestFallWaterPreempt?.({
           epoch: d.epoch ?? 0,
           fallDistance,
@@ -456,6 +501,25 @@ export class MineflayerFallWater {
           controlsHeld: hasControls(b),
           now,
         });
+        if (!s.activeWrite && !(d.pending?.size) && !d.prepared && !s.combat) {
+          if (typeof d.releaseControlKeys === 'function') {
+            try { d.releaseControlKeys({ abortDig: false }); } catch { /* ignore */ }
+          } else {
+            if (hasControls(b) || b.jumpQueued) {
+              b.clearControlStates?.();
+              if (b.jumpQueued) b.jumpQueued = false;
+            }
+            if (s.shieldRaised || b.usingHeldItem) {
+              if (b.usingHeldItem && !s.shieldRaised && b.heldItem?.name === 'bow') {
+                try { cancelHeldUse(b as Parameters<typeof cancelHeldUse>[0], { isBow: true, currentQuickBarSlot: b.quickBarSlot }); } catch { /* ignore */ }
+              } else {
+                try { b.deactivateItem?.(); } catch { /* ignore */ }
+              }
+              s.shieldRaised = false;
+              b.usingHeldItem = false;
+            }
+          }
+        }
       }
     }
     if (!s.gate?.done) {
