@@ -418,8 +418,9 @@ export async function reconcileUncertainDigFence(
       };
       signal?.addEventListener('abort', finish, { once: true });
       host.body.on?.('serverBlock', onServerBlock);
+      // Keep the bounded <=200ms awaited deadline timer ref'd so Node 22 does not
+      // resolve the event loop early while a caller is awaiting reconciliation.
       timer = setTimeout(finish, waitMs);
-      timer.unref?.();
       scheduleCheck();
     });
   }
