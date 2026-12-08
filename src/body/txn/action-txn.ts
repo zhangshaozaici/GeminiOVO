@@ -338,6 +338,7 @@ export class ActionTxnManager {
       body, placementVerifier, ledger, mutationRecord, epoch, signal, dimension,
       writeCells, watchSlotSet, matchFn, missingDefault, observed, rawBot,
     } = tx;
+    mutationRecord?.clearCommitAwaitingAck?.();
 
     const isReflexPause = Boolean(signal?.aborted && isReflexSuspensionReason(signal.reason));
     const canConfirmOnSettle = !signal?.aborted || isReflexPause;

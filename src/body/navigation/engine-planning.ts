@@ -31,9 +31,14 @@ export function buildEngineRouteSpec(
   mergedRoute: EngineRouteInput,
   pickupSafe: boolean,
   flatArea: ((p: ExecutorVec3) => boolean) | undefined,
+  pickupDist?: number,
 ): RouteSpec {
+  const pickupSearchBudget = pickupSafe && mergedRoute.searchTimeoutMs === undefined
+    ? { searchTimeoutMs: typeof pickupDist === 'number' && Number.isFinite(pickupDist) ? Math.min(2500, Math.max(900, Math.round(pickupDist * 140))) : 1500 }
+    : {};
   return routeSpec({
     ...mergedRoute,
+    ...pickupSearchBudget,
     ...(pickupSafe && { mode: 'safe', maxBreak: 0, maxPlace: 0, allowOpenDoors: false }),
     ...(flatArea && { allowWater: false, maxDropDown: 0, allowSprintJump: false }),
     allowParkour: false,

@@ -73,6 +73,9 @@ export interface MutationRecordLike {
   confirmMutation(handle: MutationHandleLike): void;
   rejectMutation(handle: MutationHandleLike, reason?: string): void;
   markInput?(): void;
+  hasCommitAwaitingAck?(): boolean;
+  markCommitAwaitingAck?(): void;
+  clearCommitAwaitingAck?(): void;
 }
 
 export interface LateMatchResult {

@@ -342,8 +342,15 @@ export class DigAndPlaceDriver {
             activeSession.activeDigKeys.set(digKey, (activeSession.activeDigKeys.get(digKey) ?? 0) + 1);
           }
           if (!bot.dig) return undefined;
+          const mr = op.mutationRecord as MutationRecordLike | null | undefined;
+          const onTransition = (next: string) => {
+            if (next === 'finished') mr?.markCommitAwaitingAck?.();
+            else if (next === 'matched' || next === 'rejected' || next === 'unknown' || next === 'cancelled') {
+              mr?.clearCommitAwaitingAck?.();
+            }
+          };
           return bot.dig763
-            ? bot.dig(live, 'ignore', vec(hit.normal), { signal, ...(softYieldSignal && { softYieldSignal }) })
+            ? bot.dig(live, 'ignore', vec(hit.normal), { signal, ...(softYieldSignal && { softYieldSignal }), onTransition })
             : bot.dig(live, 'ignore', vec(hit.normal));
         });
         return bot.dig763 ? (typeof this.driver.track === 'function' ? this.driver.track(run) : run) : waitOp(op, run);
@@ -436,10 +443,17 @@ export class DigAndPlaceDriver {
       const exclude = new Set<string>();
       const ctxDeadline = asFiniteNumber(ctx.deadline) ?? Infinity;
       const deadline = Math.min(ctxDeadline, Date.now() + (ctx.timeoutMs ?? 30000));
+      const reflexCtx = op.isReflex ? this.driver.reflexContext('mc.dig', { pos }, op) : undefined;
+      const allowDrowningHazard = Boolean(
+        op.isReflex && (op.reflexHazard === 'drowning' || ctx.reflexHazard === 'drowning' || reflexCtx?.hazard === 'drowning'),
+      );
       for (let attempt = 0; attempt < 2; attempt++) {
         const timeoutMs = deadline - Date.now();
         if (timeoutMs <= 0) throw error(E.TIMEOUT, 'Dig approach deadline expired.', undefined);
-        const reach = await this.approachBlock(pos, name, deriveOperationContext(op, { timeoutMs }), {
+        const reach = await this.approachBlock(pos, name, deriveOperationContext(op, {
+          timeoutMs,
+          ...(allowDrowningHazard && { allowDrowningHazard: true }),
+        }), {
           exclude, direct: Boolean(ctx.direct) || !autoApproach,
           accept: (b) => {
             const reason = changedDigTarget(b, expectedBlock);

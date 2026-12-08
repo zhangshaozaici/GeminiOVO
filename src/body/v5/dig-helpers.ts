@@ -206,6 +206,7 @@ export async function approachBlock(
   const goal = Goals.withLeash(rawGoal, { pos: xyz(bot.entity.position), radius: 24 });
   const result = await driver.runNavigation(goal, { mode: 'safe', maxBreak: 0, maxPlace: 0, allowOpenDoors: true }, deriveOperationContext(op, {
     timeoutMs: Math.min(op.timeoutMs ?? 8000, 8000),
+    ...(op.allowDrowningHazard ? { allowDrowningHazard: true } : {}),
   }));
   guard();
   const live = observe();

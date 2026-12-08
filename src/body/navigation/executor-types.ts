@@ -239,6 +239,7 @@ export interface ExecutorErrLike {
   details?: {
     dispatch?: string;
     reason?: string;
+    effects?: string;
     jumpDispatched?: boolean;
   };
 }

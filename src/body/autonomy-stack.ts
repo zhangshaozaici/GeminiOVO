@@ -7,6 +7,7 @@ import { AUTONOMY_TIERS, FATAL_HAZARDS, StopLatch, snapshotActiveReflex } from '
 import { shouldBypassVitalBackoff, isTier10VitalHazard } from './autonomy/vital-policy.js';
 import { evaluateCombatSovereignty } from './autonomy/combat-arbitration.js';
 import { isForegroundEatProtected } from './autonomy/maintenance-policy.js';
+import { classifyThreatPreemption, hasRecentHostileDamage } from './autonomy/threat-preemption-policy.js';
 import {
   ANCHOR_KINDS,
   AnchorLeashManager,
@@ -573,6 +574,8 @@ export class AutonomyStack {
     dropSpawnKey, dropApproach, dropCapacity, dimension,
     preempted = false,
     knockbackWaitMs = null,
+    hitsDealt = 0,
+    shotsFired = 0,
   }: ReflexOutcomeInput = {}): Record<string, unknown> {
     const effSectionRev = localSectionRev ?? sectionRev;
     const effNow = Number.isFinite(now) ? now : (typeof at === 'number' && Number.isFinite(at) ? at : Date.now());
@@ -687,7 +690,10 @@ export class AutonomyStack {
 
       if (effHazard === 'drowning' && !effThrew && (result?.vitalOutcome === 'no_op' ||
           result?.vitalOutcome === 'progress' || result?.postBreakVerification?.breathRecovered === false)) {
-        if (result.breathable || result.vitalOutcome === 'no_op') {
+        const airOk = (typeof result.airSupply === 'number' && Number.isFinite(result.airSupply) && result.airSupply >= 200) ||
+          (typeof result.oxygenLevel === 'number' && Number.isFinite(result.oxygenLevel) && result.oxygenLevel >= 14) ||
+          result.inWater === false || (result.vitalOutcome === 'no_op' && result.airSupply == null && result.oxygenLevel == null);
+        if (result.breathable && airOk) {
           this._backoffs._breathRefuge = { epoch, regionKey: effRegionKey, until: effNow + BREATH_REFUGE_COOLDOWN_MS };
         }
         if (result.vitalOutcome === 'no_op' || result.vitalOutcome === 'progress') {
@@ -736,33 +742,18 @@ export class AutonomyStack {
     if (effAction === 'mc.move' && (args?.awayFrom || args?.from || ruleId === 'threat_assessment_retreat' || tier === AUTONOMY_TIERS.THREAT_RESPONSE)) {
       if (!this.stopLatch.halted) this._anchorManager._lastThreatAt = effNow;
       const retreatEntry = this.recordRetreatOutcome({
-        route: args?.route ?? 'safe',
-        reached: succeeded && !effThrew,
-        pos: pos ?? null,
-        sectionRev: effSectionRev ?? 0,
-        epoch,
-        now: effNow,
+        route: args?.route ?? 'safe', reached: succeeded && !effThrew, pos: pos ?? null, sectionRev: effSectionRev ?? 0, epoch, now: effNow,
       });
       return { recorded: true, kind: 'retreat', retreatBlock: retreatEntry };
     }
-
     const pickupTargetId = targetId ?? args?.entityId ?? result?.targetId ?? null;
     if (isIdlePickup(tier, ruleId, effAction, pickupTargetId)) {
       const collected = result?.collected === true || effReason === 'collected';
-      if (collected) {
-        this.clearDropBackoff(pickupTargetId);
-        return { recorded: true, kind: 'idle_pickup', cleared: true, targetId: pickupTargetId };
-      }
+      if (collected) { this.clearDropBackoff(pickupTargetId); return { recorded: true, kind: 'idle_pickup', cleared: true, targetId: pickupTargetId }; }
       if (failed || succeeded || result?.collected === false) {
         const backoff = this._recordDropBackoff({
-          dropId: pickupTargetId,
-          dropPos: dropPos ?? result?.dropPos ?? args?.dropPos ?? null,
-          emptySlots: emptySlots ?? result?.emptySlots ?? null,
-          dropSpawnKey, dropApproach, dropCapacity, dimension,
-          epoch,
-          stopGeneration,
-          now: effNow,
-          reason: effReason ?? (effThrew ? 'threw' : 'failed'),
+          dropId: pickupTargetId, dropPos: dropPos ?? result?.dropPos ?? args?.dropPos ?? null, emptySlots: emptySlots ?? result?.emptySlots ?? null,
+          dropSpawnKey, dropApproach, dropCapacity, dimension, epoch, stopGeneration, now: effNow, reason: effReason ?? (effThrew ? 'threw' : 'failed'),
         });
         return { recorded: true, kind: 'idle_pickup', backoff, targetId: pickupTargetId, reason: effReason };
       }
@@ -773,22 +764,17 @@ export class AutonomyStack {
       if (!this.stopLatch.halted) this._anchorManager._lastThreatAt = effNow;
     }
 
-    if (
-      tier === AUTONOMY_TIERS.COMBAT_DEFENSE &&
-      !preempted &&
-      (effStatus === 'blocked' || effReason === 'line_of_fire_blocked' || effReason === 'out_of_reach')
-    ) {
+    const dealtHits = Number(result?.hitsDealt ?? hitsDealt ?? 0);
+    const firedShots = Number(result?.shotsFired ?? shotsFired ?? 0);
+    const isZeroOutputAbort = (effReason === 'no_target' || effReason === 'contact_broken') && !(dealtHits > 0) && !(firedShots > 0);
+    if (tier === AUTONOMY_TIERS.COMBAT_DEFENSE && !preempted &&
+        (effStatus === 'blocked' || effReason === 'line_of_fire_blocked' || effReason === 'out_of_reach' || isZeroOutputAbort)) {
       const blockedTargetId = targetId ?? args?.entityId ?? null;
       if (blockedTargetId != null) {
         const targetKey = String(blockedTargetId);
-        const ttlMs = effReason === 'line_of_fire_blocked' ? 3000 : 1800;
+        const ttlMs = isZeroOutputAbort || effReason === 'line_of_fire_blocked' ? 3000 : 1800;
         this._backoffs.recordCombatBlocked({
-          targetKey,
-          sectionRev: effSectionRev ?? 0,
-          epoch,
-          reason: effReason ?? 'blocked',
-          now: effNow,
-          ttlMs,
+          targetKey, sectionRev: effSectionRev ?? 0, epoch, reason: effReason ?? 'blocked', now: effNow, ttlMs,
         });
         return { recorded: true, kind: 'combat_defense', reason: effReason ?? 'blocked' };
       }
@@ -801,6 +787,9 @@ export class AutonomyStack {
     return this._backoffs.recordRetreatOutcome(opts);
   }
 
+  isCombatBackedOff(opts: { targetKey: string; sectionRev?: number; epoch?: number | null; now?: number }): boolean {
+    return this._backoffs.isCombatBackedOff(opts);
+  }
   isRetreatSuppressed(
     pos: unknown,
     sectionRev: number | SectionRevInput | null = 0,
@@ -931,16 +920,8 @@ export class AutonomyStack {
           const selfPos = obs?.pos ?? threatSample?.pos ?? null;
           const meleeClose = Boolean(tPos && isValidPoint(selfPos) && pointDistance(selfPos, tPos) <= 4.0);
           const recentSet = threatSample?.recentAttackers;
-          const isRecentTarget = Boolean(
-            (recentSet instanceof Set && recentSet.has(cTargetId)) ||
-            (Array.isArray(recentSet) && recentSet.includes(cTargetId)),
-          );
-          if (!meleeClose && !isRecentTarget && this._backoffs.isCombatBackedOff({
-            targetKey: String(cTargetId),
-            sectionRev,
-            epoch,
-            now,
-          })) {
+          const isRecentTarget = Boolean((recentSet instanceof Set && recentSet.has(cTargetId)) || (Array.isArray(recentSet) && recentSet.includes(cTargetId)));
+          if (!meleeClose && !isRecentTarget && this._backoffs.isCombatBackedOff({ targetKey: String(cTargetId), sectionRev, epoch, now })) {
             rejected.push({ ruleId, tier, reason: 'combat_target_backed_off', targetId: cTargetId });
             return false;
           }
@@ -1222,34 +1203,30 @@ export class AutonomyStack {
         const hasCombatCand = candidates.some((c) => c.tier === AUTONOMY_TIERS.COMBAT_DEFENSE);
         const escapeTarget = decision.target?.entity ?? snapshot.contacts.find((c: CombatContact) => !c.huntOnly)?.entity ?? null;
         if (!hasCombatCand && escapeTarget?.id != null) {
+          const escapeContact = decision.target ?? snapshot.contacts.find((c: CombatContact) => c.entity.id === escapeTarget.id) ?? null;
+          const escapePreempt = ctx.effForegroundActive ? classifyThreatPreemption({
+            entity: escapeTarget, contact: escapeContact, botPos: obsPos,
+            recentAttackers: snapshot.recentAttackers, damageWindow: snapshot.damageWindow,
+            impacts: decision.impacts, projectiles: threatSample?.projectiles,
+            withinLeash: this.isWithinLeash(entityPos(escapeTarget), activeLeash), now,
+          }) : { level: 'ACTIVE_ENGAGEMENT' as const, allowForegroundPreempt: true, reason: 'idle' };
           const escapeDist = decision.target?.dist ?? snapshot.contacts[0]?.dist ?? 6;
-          const tookDamage = (snapshot.damageWindow?.totalLoss ?? 0) > 0;
+          const tookDamage = hasRecentHostileDamage(snapshot.damageWindow, now, 6000);
           const imminentDanger = Boolean(
-            tookDamage ||
-            snapshot.hp <= 10 ||
-            decision.impacts.some((imp: CombatImpact) => imp.kind === 'projectile') ||
-            snapshot.contacts.some((c: CombatContact) => !c.huntOnly && c.profile.ranged && c.los && (c.drawing || (Array.isArray(threatSample?.projectiles) && threatSample.projectiles.length > 0))) ||
-            (decision.pressure?.outmatched && snapshot.contacts.filter((c: CombatContact) => !c.huntOnly && c.los).length >= 2),
+            escapePreempt.allowForegroundPreempt && (
+              tookDamage || snapshot.hp <= 10 ||
+              decision.impacts.some((imp: CombatImpact) => imp.kind === 'projectile') ||
+              snapshot.contacts.some((c: CombatContact) => !c.huntOnly && c.profile.ranged && (c.losConfirmed ?? c.los) && (c.drawing || (Array.isArray(threatSample?.projectiles) && threatSample.projectiles.some((p) => p.shooterId === c.entity.id)))) ||
+              (decision.pressure?.outmatched && snapshot.contacts.filter((c: CombatContact) => !c.huntOnly && (c.losConfirmed ?? c.los)).length >= 2)
+            ),
           );
           if (imminentDanger) {
             candidates.push({
               id: 'mc.attack',
-              args: {
-                entityId: escapeTarget.id,
-                target: escapeTarget.name ?? 'hostile',
-                mode: 'auto',
-                radius: Math.min(32, Math.max(12, Math.ceil(escapeDist + 4))),
-                maxHits: 12,
-                timeoutMs: 8000,
-              },
-              tier: AUTONOMY_TIERS.COMBAT_DEFENSE,
-              ruleId: 'combat_escape_encounter',
-              reason: decision.reason ?? decision.disposition,
-              targetId: escapeTarget.id,
-              target: escapeTarget.name ?? 'hostile',
-              urgent: true,
-              lifeSaving: true,
-              threatAssessment: assessment,
+              args: { entityId: escapeTarget.id, target: escapeTarget.name ?? 'hostile', mode: 'auto', radius: Math.min(32, Math.max(12, Math.ceil(escapeDist + 4))), maxHits: 12, timeoutMs: 8000 },
+              tier: AUTONOMY_TIERS.COMBAT_DEFENSE, ruleId: 'combat_escape_encounter', reason: decision.reason ?? decision.disposition,
+              targetId: escapeTarget.id, target: escapeTarget.name ?? 'hostile', urgent: true, lifeSaving: true,
+              threatLevel: escapePreempt.level, threatAssessment: assessment,
             });
           }
         }
@@ -1276,6 +1253,20 @@ export class AutonomyStack {
       for (let i = candidates.length - 1; i >= 0; i--) {
         const c = candidates[i]!;
         if (c.tier === AUTONOMY_TIERS.COMBAT_DEFENSE) {
+          if (ctx.effForegroundActive && c.ruleId !== 'cornered_counter' && !c.threatLevel) {
+            const tid = c.targetId ?? c.args?.entityId;
+            const mc = snapshot.contacts.find((t: CombatContact) => t.entity.id === tid) ?? null;
+            const ent = mc?.entity ?? (threatSample?.threats?.find((t: ThreatEntityLike) => t.id === tid) as CombatEntityLike | undefined) ?? null;
+            if (ent) {
+              const p = classifyThreatPreemption({
+                entity: ent, contact: mc, botPos: obsPos, recentAttackers: snapshot.recentAttackers,
+                damageWindow: snapshot.damageWindow, impacts: decision.impacts, projectiles: threatSample?.projectiles,
+                withinLeash: this.isWithinLeash(entityPos(ent), activeLeash), now,
+              });
+              c.threatLevel = p.level;
+              if (!p.allowForegroundPreempt) { candidates.splice(i, 1); rejected.push({ ruleId: c.ruleId, tier: c.tier, reason: p.reason }); continue; }
+            }
+          }
           if (decision.cornerCounter || sovereignty.routeToEncounter) {
             const id = c.targetId ?? c.args?.entityId;
             if (decision.cornerCounter && (id === decision.target?.entity?.id || decision.target == null)) c.lifeSaving = true;

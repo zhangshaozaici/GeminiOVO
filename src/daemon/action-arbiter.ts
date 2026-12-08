@@ -101,6 +101,7 @@ export interface BodyLease {
   guard: () => void;
   lastWriteError?: unknown;
   mutationRecord?: MutationRecordLike | null;
+  drainAbortController?: AbortController | null;
   hazard?: string | null;
   target?: unknown;
   priority?: string;
@@ -381,29 +382,25 @@ export class ActionArbiter {
     let err: unknown = null;
     let hasError = false;
     try {
-      result = withMutationEvidence(await work, op);
+      result = await work;
     } catch (e: unknown) {
       err = e;
       hasError = true;
-      const errObj = err as Error & { details?: unknown };
-      const details = withMutationEvidence(errObj?.details, op);
-      if (details !== errObj?.details && err instanceof Error) {
-        (err as Error & { details?: unknown }).details = details;
-      }
     } finally {
       if (lease.write === work) {
         lease.write = null;
         lease.writeController = null;
       }
     }
-    const resultRec = asRecord(result);
-    const resultReason = asString(resultRec?.reason);
     if (writeController._pausedByReflex && !lease.signal.aborted) {
       while (lease.pausePromise) {
         await lease.pausePromise;
       }
       if (lease.signal.aborted || lease !== this.lease || lease.revoked) {
         if (hasError) {
+          const errObj = err as Error & { details?: unknown };
+          const details = withMutationEvidence(errObj?.details, op);
+          if (details !== errObj?.details && err instanceof Error) errObj.details = details;
           lease.lastWriteError = err;
           throw err;
         }
@@ -411,7 +408,31 @@ export class ActionArbiter {
         throw new ContractError(E.INTERRUPTED, 'Body lease revoked.');
       }
       const wasPreempted = (writeController._revokeReason ?? lease.revokeReason) === REVOKE_REASONS.PREEMPTED;
+      const fencedNow = op.hasActiveWriteFence?.() === true;
+      const pendingNow = mutationRecord?.hasPendingMutation() === true;
+      const recomputeEvidence = (src: UnknownRecord): UnknownRecord => {
+        const cleaned: UnknownRecord = { ...src };
+        delete cleaned.fenced;
+        delete cleaned.hasPendingMutation;
+        if (pendingNow || fencedNow) {
+          return {
+            ...cleaned,
+            effects: FX.UNKNOWN,
+            dispatch: cleaned.dispatch === 'sent' ? 'sent' : 'inDoubt',
+            ...(cleaned.wholeCallNotSent ? { wholeCallNotSent: false } : {}),
+            ...(pendingNow ? { hasPendingMutation: true } : {}),
+            ...(fencedNow ? { fenced: true } : {}),
+          };
+        }
+        return {
+          ...cleaned,
+          hasPendingMutation: false,
+          ...(cleaned.effects === FX.UNKNOWN ? { effects: FX.CONFIRMED } : {}),
+        };
+      };
       if (!hasError) {
+        const resultRec = asRecord(result);
+        const resultReason = asString(resultRec?.reason);
         if (
           wasPreempted &&
           resultRec &&
@@ -419,21 +440,30 @@ export class ActionArbiter {
           ['interrupted', 'aborted', 'paused_by_reflex'].includes(resultReason) &&
           mutationRecord
         ) {
-          return pausedReceipt(resultRec, mutationRecord);
+          return pausedReceipt(recomputeEvidence(resultRec), mutationRecord);
         }
-        return result as T | ActionReceipt;
+        return withMutationEvidence(result, op) as T | ActionReceipt;
       }
       if (!wasPreempted) {
+        const errObj = err as Error & { details?: unknown };
+        const details = withMutationEvidence(errObj?.details, op);
+        if (details !== errObj?.details && err instanceof Error) errObj.details = details;
         lease.lastWriteError = err;
         throw err;
       }
-      const errDetails = asRecord((err as { details?: unknown } | null)?.details) ?? {};
-      return pausedReceipt(errDetails, mutationRecord!);
+      const rawErrDetails = asRecord((err as { details?: unknown } | null)?.details) ?? {};
+      return pausedReceipt(recomputeEvidence(rawErrDetails), mutationRecord!);
     }
     if (hasError) {
+      const errObj = err as Error & { details?: unknown };
+      const details = withMutationEvidence(errObj?.details, op);
+      if (details !== errObj?.details && err instanceof Error) errObj.details = details;
       lease.lastWriteError = err;
       throw err;
     }
+    result = withMutationEvidence(result, op);
+    const resultRec = asRecord(result);
+    const resultReason = asString(resultRec?.reason);
     if (
       lease.revokeReason === REVOKE_REASONS.PREEMPTED &&
       resultRec &&
@@ -472,22 +502,51 @@ export class ActionArbiter {
       detail: { owner: lease.jobId, tier: lease.tier },
     });
     const pending = lease.write;
-    if (pending && lease.writeController) {
-      lease.writeController._pausedByReflex = true;
-      lease.writeController._revokeReason = suspendReason;
-      const notSent = this._hasNoSentWrite(lease.mutationRecord);
-      lease.writeController.abort(new ContractError(E.INTERRUPTED, 'Paused by reflex.', {
-        details: {
-          reason: 'paused_by_reflex',
-          ...(notSent ? { dispatch: 'notSent', wholeCallNotSent: true } : {}),
-        },
-      }));
-    }
+    const awaitingAck = Boolean(pending && lease.writeController && lease.mutationRecord?.hasCommitAwaitingAck?.() === true);
+    const abortWriteNow = () => {
+      if (pending && lease.writeController && !lease.writeController.signal.aborted) {
+        lease.writeController._pausedByReflex = true;
+        lease.writeController._revokeReason = suspendReason;
+        const notSent = this._hasNoSentWrite(lease.mutationRecord);
+        lease.writeController.abort(new ContractError(E.INTERRUPTED, 'Paused by reflex.', {
+          details: {
+            reason: 'paused_by_reflex',
+            ...(notSent ? { dispatch: 'notSent', wholeCallNotSent: true } : {}),
+          },
+        }));
+      }
+    };
+    const drainAc = awaitingAck ? new AbortController() : null;
+    if (drainAc) lease.drainAbortController = drainAc;
+    if (!awaitingAck) abortWriteNow();
     let work!: Promise<boolean>;
     work = (async () => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let fastTimer: ReturnType<typeof setTimeout> | undefined;
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
       try {
+        if (awaitingAck && pending && drainAc) {
+          if (typeof this.body.releaseControlKeys === 'function') {
+            try { await Promise.resolve().then(() => this.body.releaseControlKeys?.({ abortDig: false })); } catch { /* fall through */ }
+          }
+          const drainOutcome = await Promise.race([
+            pending.then(() => 'settled' as const, () => 'settled' as const),
+            new Promise<'timeout'>((resolve) => { drainTimer = setTimeout(() => resolve('timeout'), 200); }),
+            new Promise<'aborted'>((resolve) => {
+              if (drainAc.signal.aborted) resolve('aborted');
+              else drainAc.signal.addEventListener('abort', () => resolve('aborted'), { once: true });
+            }),
+          ]);
+          clearTimeout(drainTimer);
+          drainTimer = undefined;
+          if (drainOutcome === 'settled' && !drainAc.signal.aborted && !lease.signal.aborted && lease.epoch === this.body.epoch) {
+            if (typeof this.body.releaseControlKeys === 'function') {
+              try { await Promise.resolve().then(() => this.body.releaseControlKeys?.({ abortDig: true })); } catch { /* ignore */ }
+            }
+            return true;
+          }
+          abortWriteNow();
+        }
         const fastSettleMs = 150;
         const fastCleanup = async () => {
           let released = false;
@@ -550,8 +609,10 @@ export class ActionArbiter {
         }
         throw new ContractError(E.BODY_DIRTY, msg, { details: { effects: 'unknown' } });
       } finally {
+        clearTimeout(drainTimer);
         clearTimeout(fastTimer);
         clearTimeout(timer);
+        if (drainAc && lease.drainAbortController === drainAc) lease.drainAbortController = null;
         if (this.revoking === work) this.revoking = null;
       }
     })();
@@ -622,12 +683,24 @@ export class ActionArbiter {
       resolve?.();
     }
   }
+  private _abortActiveDrain(): void {
+    for (const l of [this.lease, this.pausedLease]) {
+      if (l?.drainAbortController && !l.drainAbortController.signal.aborted) {
+        l.drainAbortController.abort();
+      }
+      if (l?.writeController && !l.writeController.signal.aborted) {
+        l.writeController._revokeReason ??= l.revokeReason ?? REVOKE_REASONS.PREEMPTED;
+        l.writeController.abort(new ContractError(E.INTERRUPTED, 'Body lease revoked.'));
+      }
+    }
+  }
   revoke(lease: BodyLease | null = this.lease, { preserveOverlay = false, reason }: { preserveOverlay?: boolean; reason?: string } = {}): Promise<void> {
     if (!lease) return Promise.resolve();
     if (lease.cleanup) return lease.cleanup;
     const isActive = lease === this.lease;
     const isPaused = lease === this.pausedLease;
     if (!isActive && !isPaused) return Promise.resolve();
+    this._abortActiveDrain();
     const resolvedReason: RevokeReason = VALID_REVOKE_REASONS.has(reason as string)
       ? (reason as RevokeReason)
       : (lease.epoch !== this.body?.epoch

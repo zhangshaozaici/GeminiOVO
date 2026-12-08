@@ -4,6 +4,7 @@ import {
   EFFECT_CERTAINTY as FX,
   ERROR_CODES as E,
   JOB_STATES as J,
+  PLAN_STATES as P,
   PROTOCOL_VERSION,
   ContractError,
   isValidPoint,
@@ -297,6 +298,10 @@ export class StateSyncController {
       return (desktopCompact ? job.compactReceipt : job.receipt) ?? job.receipt;
     }
     const lastDeathHint = this.host.getState() !== C.OFFLINE ? this.compactRuntimeSnapshot()?.lastDeathHint : null;
+    let retainedPaused = 0;
+    for (const p of execState.plans.values()) {
+      if (p.state === P.NEEDS_ATTENTION || p.state === P.OWNER_HOLD) retainedPaused++;
+    }
     const out: UnknownRecord = {
       daemon_instance_id: this.host.instanceId,
       protocol_version: PROTOCOL_VERSION,
@@ -312,6 +317,8 @@ export class StateSyncController {
       queue_len: execState.jobQueue.length,
       queue_paused: execState.queuePaused,
       queued_jobs: this.host.listQueuedJobs(),
+      ...(retainedPaused > 0 ? { retained_paused_plans: retainedPaused } : {}),
+      ...(retainedPaused >= 16 ? { paused_plan_warning: `${retainedPaused} paused plans retained; call stop({ plan_id }) to clear stale plans.` } : {}),
       turn: this.turnSummary(),
       active_action: services.arbiter.lease?.action ?? null,
       body_dirty: services.arbiter.dirty,

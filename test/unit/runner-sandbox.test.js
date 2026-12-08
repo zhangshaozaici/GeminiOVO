@@ -842,13 +842,17 @@ test('ChildProcessEngine warm-pool lifecycle, quiescence, handoff, fallback, rep
   // Direct worker-entry.js idle fault & pendingRpc taint exits.
   for (const fault of ['unhandledRejection', 'uncaughtException']) {
     const { child, closed, next } = workerEntryChild(t, `process.on('message', ({ type, fault }) => { if (type !== 'test-fault') return; const e = new Error('idle'); if (fault === 'unhandledRejection') Promise.reject(e); else queueMicrotask(() => { throw e; }); });`);
-    assert.deepEqual(await next(), { type: 'ready' });
+    const { workerInitMs, ...readyFrame } = await next();
+    assert.deepEqual(readyFrame, { type: 'ready' });
+    assert.ok(typeof workerInitMs === 'number' && workerInitMs >= 0);
     child.send({ type: 'test-fault', fault });
     assert.equal(await next(), undefined);
     assert.deepEqual(await closed, [1, null]);
   }
   const { closed: pClosed, next: pNext, start: pStart } = workerEntryChild(t);
-  assert.deepEqual(await pNext(), { type: 'ready' });
+  const { workerInitMs: pInitMs, ...pReady } = await pNext();
+  assert.deepEqual(pReady, { type: 'ready' });
+  assert.ok(typeof pInitMs === 'number' && pInitMs >= 0);
   pStart('mc.observe({}); return 1;');
   assert.deepEqual([(await pNext()).type, (await pNext()).type], ['call', 'done']);
   const { rssBytes, ...qFrame } = await pNext();

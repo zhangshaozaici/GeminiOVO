@@ -4,7 +4,8 @@ import { Executor, routeSpec } from '../navigation/index.js';
 import { isStableWaterExit } from '../navigation/locomotion.js';
 import { hasClearWaterColumnToAir } from '../navigation/water-locomotion.js';
 import { cell } from '../navigation/terrain.js';
-import { hasHorizontalVitalProgress } from '../autonomy/vital-policy.js';
+import { hasHorizontalVitalProgress, isTier10VitalHazard } from '../autonomy/vital-policy.js';
+import { planBreathEscape } from './breath-plan.js';
 import { error, interrupted, switchedHazard } from '../world/driver-helpers.js';
 import type { MineflayerDriverHost } from '../driver-types.js';
 import type { ExecutorHostLike } from '../navigation/executor.js';
@@ -112,7 +113,7 @@ export async function runSelectedVitalExit(
     if (driver.epoch !== op.epoch || bot.game?.dimension !== dimension ||
        op.stopGeneration != null && driver.stopGeneration !== op.stopGeneration) throw interrupted();
     const current = ex?.motion.hazard({ checkAir: hazard !== 'drowning' });
-    if (current && current !== hazard) throw switchedHazard(hazard, current);
+    if (current && current !== hazard && isTier10VitalHazard(current)) throw switchedHazard(hazard, current);
     if (performance.now() >= end) throw error(E.TIMEOUT, 'Vital exit deadline expired.', undefined);
   };
   const edits: VitalExitEdits = { broken: 0, placed: 0, opened: 0 };
@@ -125,11 +126,14 @@ export async function runSelectedVitalExit(
   ex = executor;
   const startOx: number | null | undefined = executor.motion.oxygenLevel();
   const startAir: number | null | undefined = executor.motion.airSupply();
-  const forced = (): void => { executor.correct(); };
+  let forcedMoves = 0;
+  const forced = (): void => { forcedMoves++; executor.correct(); };
   bot.on?.('forcedMove', forced);
+  let activePlan = plan;
   const result = (reached: boolean, reason: string | null = null): VitalExitResult => ({
     reached, partial: !reached, basis: 'observed_pose', pos: executor.pose(), edits, reason,
-    exitKey: plan.exitKey, regionKey: plan.regionKey, stateSig: plan.stateSig, effects: reached ? FX.CONFIRMED : FX.PARTIAL,
+    exitKey: activePlan.exitKey, regionKey: activePlan.regionKey, stateSig: activePlan.stateSig, effects: reached ? FX.CONFIRMED : FX.PARTIAL,
+    airSupply: executor.motion.airSupply(), oxygenLevel: executor.motion.oxygenLevel(), inWater: Boolean(executor.motion.waterCell()),
   });
   const progress = (breathable: boolean): VitalExitResult => {
     const { reached: _r, ...state } = result(false, 'ascent_progress');
@@ -138,7 +142,9 @@ export async function runSelectedVitalExit(
   let tread: TreadSurfaceResult | null = null;
   let directSurfaced = false;
   const finish = (): VitalExitResult => {
-    const breathable = terrain.breathable(executor.motion.eye()), current = executor.motion.hazard({ checkAir: false });
+    const breathable = terrain.breathable(executor.motion.eye());
+    const rawCurrent = executor.motion.hazard({ checkAir: false });
+    const current = rawCurrent && isTier10VitalHazard(rawCurrent) ? rawCurrent : null;
     if (current && current !== hazard) throw switchedHazard(hazard, current);
     const stableDry = hazard !== 'drowning' || isStableWaterExit(terrain, locoEntity(), executor.motion, { dryOnly: true });
     const stableWater = hazard === 'drowning' && (
@@ -181,11 +187,26 @@ export async function runSelectedVitalExit(
         dispatch: 'notSent', wholeCallNotSent: true, vitalOutcome: 'no_op', breathable: true,
       };
     }
-    if (hazard === 'drowning' && !plan.requiresSneak && !terrain.breathable(executor.motion.eye())) {
-      const col = hasClearWaterColumnToAir(terrain, executor.pose(), {
-        width: bot.entity?.width ?? 0.6,
-        height: bot.entity?.height ?? 1.8,
-      });
+    if (hazard === 'drowning' && !activePlan.requiresSneak && !terrain.breathable(executor.motion.eye())) {
+      const boxDims = { width: bot.entity?.width ?? 0.6, height: bot.entity?.height ?? 1.8 };
+      let col = hasClearWaterColumnToAir(terrain, executor.pose(), boxDims);
+      if (!col.clear) {
+        const wc = executor.motion.waterCell();
+        const curPose = executor.pose();
+        if (wc && curPose && hasClearWaterColumnToAir(terrain, { x: wc.x + 0.5, y: curPose.y, z: wc.z + 0.5 }, boxDims).clear) {
+          const dx = (wc.x + 0.5) - curPose.x, dz = (wc.z + 0.5) - curPose.z;
+          if (Math.hypot(dx, dz) <= 0.48) {
+            for (let t = 0; t < 8 && executor.now() < end && !col.clear; t++) {
+              guard();
+              await executor.steer({ x: wc.x + 0.5, y: curPose.y, z: wc.z + 0.5 } as never);
+              executor.control('forward', true);
+              await executor.tick();
+              col = hasClearWaterColumnToAir(terrain, executor.pose(), boxDims);
+            }
+            executor.control('forward', false);
+          }
+        }
+      }
       if (col.clear) {
         let bestY = executor.pose()?.y ?? startY;
         let stallTicks = 0;
@@ -208,11 +229,29 @@ export async function runSelectedVitalExit(
       }
     }
     if (!directSurfaced) {
-      for (const edge of plan.route ?? []) {
-        const pose = executor.pose();
-        const from = hazard === 'drowning' ? executor.stance() : (pose ? cell(pose) : null);
-        if (!from || hazard === 'drowning' && terrain.transitionBoxes(from, edge).some(box => terrain.obstacles(box).length) ||
-           !await executor.motion.travel(edge, from, { emergency: true })) return finish();
+      for (let attempt = 0; attempt <= 2; attempt++) {
+        let reroute = false;
+        for (const edge of activePlan.route ?? []) {
+          const pose = executor.pose();
+          const from = (hazard === 'drowning' ? executor.stance() : null) ?? (pose ? cell(pose) : null);
+          const blocked = !from || (hazard === 'drowning' && terrain.transitionBoxes(from, edge).some(box => terrain.obstacles(box).length));
+          if (blocked || !await executor.motion.travel(edge, from, { emergency: true })) {
+            if (hazard === 'drowning' && attempt < 2 && forcedMoves > 0 && executor.now() < end - 250 && pose) {
+              forcedMoves = 0;
+              const replanned = planBreathEscape(terrain, {
+                feet: pose, eye: executor.motion.eye(), onGround: bot.entity?.onGround !== false,
+                airSupply: executor.motion.airSupply(), oxygenLevel: executor.motion.oxygenLevel(),
+              }, { safeOnly: true, timeBudgetMs: 120, maxNodes: 600 });
+              if (replanned.best?.route?.length) {
+                activePlan = replanned.best as VitalExitPlan;
+                reroute = true;
+                break;
+              }
+            }
+            return finish();
+          }
+        }
+        if (!reroute) break;
       }
     }
     guard();

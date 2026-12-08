@@ -171,13 +171,13 @@ export function executeMove(
           if (intent?.exitKey || hazard === 'drowning') {
             const rawPlans = driver.vitalExits(motion, hazard, sample.breath);
             const plans: readonly VitalExitPlan[] = Array.isArray(rawPlans) ? rawPlans : [];
-            const vitalPlan = intent?.exitKey
-              ? plans.find((x) => x.exitKey === intent.exitKey)
-              : (plans.find((x) => !x.requiresDig) ?? plans[0]);
-            if (!vitalPlan && intent?.exitKey) {
+            const vitalPlan = (intent?.exitKey ? plans.find((x) => x.exitKey === intent.exitKey) : null)
+              ?? plans.find((x) => !x.requiresDig)
+              ?? plans[0];
+            if (!vitalPlan) {
               throw new ContractError(E.NO_PATH, 'The selected vital exit is no longer traversable.', { details: { reason: 'exit_changed', hazard } });
             }
-            if (vitalPlan) goal = { ...goal, vitalPlan };
+            goal = { ...goal, vitalPlan };
           }
         }
       } else if (args.work) {
@@ -460,6 +460,7 @@ export function executeMove(
       }
       const meta = {
         ...(r.vitalOutcome !== undefined && { vitalOutcome: r.vitalOutcome }),
+        ...(r.exitKey !== undefined && { exitKey: r.exitKey }),
         ...(r.diagnosis !== undefined && { diagnosis: r.diagnosis }),
         ...(r.frontier !== undefined && { frontier: r.frontier }),
         ...(r.retryOn !== undefined && { retryOn: r.retryOn }),

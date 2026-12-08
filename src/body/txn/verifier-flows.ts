@@ -235,6 +235,7 @@ export async function runVerifyDigFlow(
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onExpired);
+    mutationRecord?.clearCommitAwaitingAck?.();
     if (broken && entry.mutation) mutationRecord?.confirmMutation(entry.mutation);
     if (!entry.uncertain) host.release(entry);
   }
@@ -320,6 +321,7 @@ export function runVerifyPlaceFlow(
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', expired);
+      mutationRecord?.clearCommitAwaitingAck?.();
       if (error && entry.sent && epoch === body.epoch && !entry.revokedReason) host.hold(entry, error);
       else host.release(entry);
       if (error) reject(error);
@@ -388,6 +390,7 @@ export function runVerifyPlaceFlow(
         });
       }
       entry.mutation = mutationRecord?.beginMutation({ kind: 'block', cellKey: key });
+      mutationRecord?.markCommitAwaitingAck?.();
       Promise.resolve(send(input)).then(sent => {
         if (sent === false) failSend(notSent(new ContractError(E.INTERRUPTED, 'Placement input was declined.')));
       }, failSend);

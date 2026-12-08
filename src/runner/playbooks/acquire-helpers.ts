@@ -240,6 +240,9 @@ interface CraftOpts {
   radius?: number;
   allowPlaceTable?: boolean;
   allowCraftTable?: boolean;
+  ctx?: { policy?: { home?: Pos & { dimension?: string } } };
+  maxBreak?: number;
+  route?: string;
   isIngredientAllowed?: ((ing: string) => boolean) | Set<string> | string[];
   craftBudget?: ((ing: string) => boolean) | Set<string> | string[];
   craftCounter?: { left: number } | null;
@@ -461,6 +464,9 @@ export function createAcquireHelpers(
         craftCounter: counter,
         tolerateMissingFloor: opts.tolerateMissingFloor ?? true,
         placedStations: opts.placedStations,
+        ctx: opts.ctx,
+        ...(opts.maxBreak !== undefined && { maxBreak: opts.maxBreak }),
+        ...(opts.route !== undefined && { route: opts.route }),
       });
       if (tbl.snap) snap = tbl.snap;
       if (tbl.fatal || (!tbl.ok && (!recipe || recipe.requiresTable))) {

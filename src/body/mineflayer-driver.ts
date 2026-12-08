@@ -290,6 +290,7 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
   setAutonomyPolicy(opts: { autoDefend?: boolean; fallWaterReflex?: boolean } = {}) { setDriverAutonomyPolicy(this, opts); }
   disconnect() { return disconnectDriver(this); }
   telemetry(): UnknownRecord { return computeDriverTelemetry(this); }
+  getWorldFingerprint(): string | null { return this.session?.hashedSeed ?? null; }
   get bot(): ConnectedMineflayerBotLike { return getConnectedBot(this); }
   authoritativeCount(name: string, lastSlot = 45) { return this.ledger.count(name, lastSlot); }
   authoritativeInventorySeq() { return this.ledger.seq; }
@@ -418,6 +419,7 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
   recentAttackers(...args: Parameters<DriverReflexObserver['recentAttackers']>) { return this.reflexObserver.recentAttackers(...args); }
   currentHazard() { return this.reflexObserver.currentHazard(); }
   hasActiveHazard(...args: Parameters<DriverReflexObserver['hasActiveHazard']>) { return this.reflexObserver.hasActiveHazard(...args); }
+  canPreemptCombatTarget(...args: Parameters<DriverReflexObserver['canPreemptCombatTarget']>) { return this.reflexObserver.canPreemptCombatTarget(...args); }
   activeLeash(...args: Parameters<DriverReflexObserver['activeLeash']>) { return this.reflexObserver.activeLeash(...args); }
   _sampleReflexMotion(...args: Parameters<DriverReflexObserver['sampleReflexMotion']>) { return this.reflexObserver.sampleReflexMotion(...args); }
   vitalExits(...args: Parameters<DriverReflexObserver['vitalExits']>) { return this.reflexObserver.vitalExits(...args); }

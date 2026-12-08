@@ -82,7 +82,13 @@ export class NavigationEngine {
       ? (goal.constraints.checkPickupPath as (path: readonly EngineEdge[], moves: unknown) => string | null | undefined)
       : undefined;
     const mergedRoute: EngineRouteInput = { ...route, ...opts };
-    const spec = buildEngineRouteSpec(mergedRoute, goal.kind === 'pickup' && mergedRoute.mode !== 'wilderness', flatArea);
+    const pickupSafe = goal.kind === 'pickup' && mergedRoute.mode !== 'wilderness';
+    const botPosNow = this.host.bot?.entity?.position;
+    const pickupTargets = pickupSafe ? (goal.directTargets?.() ?? []) : [];
+    const pickupDist = pickupSafe && botPosNow && pickupTargets.length
+      ? Math.min(...pickupTargets.map((t) => Math.hypot(t.x - botPosNow.x, t.y - botPosNow.y, t.z - botPosNow.z)))
+      : undefined;
+    const spec = buildEngineRouteSpec(mergedRoute, pickupSafe, flatArea, pickupDist);
     const { eligible, eligibleWater, permittedEdge } = makeEdgePredicates(spec, flatArea, goal);
     const host: EngineHostLike = { ...this.host, terrain, memory };
     const now = host.now ?? (() => performance.now()), started = now(), planningStarted = performance.now();
@@ -358,7 +364,10 @@ export class NavigationEngine {
         guard();
         if (edits.broken + edits.placed + edits.opened > 0 || ex.changeSeq > 0) goal.invalidatePreScreen?.();
         const hazard = ex.motion.hazard();
-        if (hazard && (flatArea || probe || !(await ex.motion.escape(hazard)))) return result(false, 'hazard');
+        const allowDrowning = Boolean((ctx as { allowDrowningHazard?: boolean }).allowDrowningHazard);
+        if (hazard && !(hazard === 'drowning' && allowDrowning) && (flatArea || probe || !(await ex.motion.escape(hazard)))) {
+          return result(false, 'hazard');
+        }
         if (flatArea && !flatArea(ex.pose()!)) return result(false, 'no_stance');
         let stance = ex.stance();
         if (!probe && !stance) {
@@ -511,7 +520,7 @@ export class NavigationEngine {
             const totalEditsNow = edits.broken + edits.placed + edits.opened;
             if ((lastBudgetProgressPose ? distance(curAfter, lastBudgetProgressPose) : Infinity) < 0.5 && totalEditsNow === lastBudgetProgressEdits) noProgressBudgetRounds++;
             else { noProgressBudgetRounds = 0; lastBudgetProgressPose = { ...curAfter }; lastBudgetProgressEdits = totalEditsNow; }
-            if (noProgressBudgetRounds < (spec.mode === 'safe' ? 2 : 3)) { plan = null; continue; }
+            if (noProgressBudgetRounds < (goal.kind === 'pickup' ? 1 : spec.mode === 'safe' ? 2 : 3)) { plan = null; continue; }
           }
           const noRoute = donePlan.reason === 'no_stance' || donePlan.reason === 'no_path';
           const fallback = noRoute && lastReason !== 'changed' ? lastReason : null;

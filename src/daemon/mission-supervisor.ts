@@ -671,7 +671,7 @@ export class MissionSupervisor {
       while (ms.checkpoint.attempts < this.maxSegments) {
         if (ms.checkpoint.attempts > 0) {
           const handoff = this.getRunner()?.waitForHandoff?.();
-          if (handoff) await handoff;
+          if (handoff) await Promise.race([Promise.resolve(handoff).catch(() => {}), new Promise<void>((r) => setTimeout(r, 120))]);
         }
         await waitWhilePaused();
         const gateBefore = this._checkMissionBoundaryGates(ms, () => {

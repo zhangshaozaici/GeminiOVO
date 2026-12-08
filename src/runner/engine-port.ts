@@ -8,6 +8,7 @@ const MAX_WORKER_PRELOAD_HASHES = 6;
 
 export interface EngineReadyFrame {
   type: 'ready';
+  workerInitMs?: number;
 }
 
 export interface EngineStartFrame {
@@ -99,6 +100,7 @@ export interface EngineHandle {
   readonly prewarmOutcome?: string;
   readonly workerReused?: boolean;
   readonly forkToReadyMs?: number | null;
+  readonly workerInitMs?: number | null;
   readonly readyPromise?: Promise<number | null>;
   exited: Promise<EngineExitInfo>;
   send(frame: EngineFrame | Record<string, unknown>): void;
@@ -116,6 +118,7 @@ interface ChildSlot {
   exited: Promise<EngineExitInfo>;
   readyPromise: Promise<number | null>;
   forkToReadyMs: number | null;
+  workerInitMs: number | null;
   killed: boolean;
   reused: boolean;
   jobsUsed: number;
@@ -198,6 +201,7 @@ export class ChildProcessEngine extends JsEnginePort {
       exited,
       readyPromise: ready.promise,
       forkToReadyMs: null,
+      workerInitMs: null,
       killed: false,
       reused: false,
       jobsUsed: 0,
@@ -238,6 +242,7 @@ export class ChildProcessEngine extends JsEnginePort {
       const frame = rawFrame as EngineWorkerToHostFrame;
       if (frame.type === 'ready') {
         handle.forkToReadyMs = performance.now() - started;
+        handle.workerInitMs = typeof frame.workerInitMs === 'number' && Number.isFinite(frame.workerInitMs) ? frame.workerInitMs : null;
         ready.resolve(handle.forkToReadyMs);
         if (this.spare === handle) handle.setIdle(true);
       }
@@ -432,6 +437,7 @@ export class ChildProcessEngine extends JsEnginePort {
       get prewarmOutcome() { return prewarmOutcome; },
       get workerReused() { return isReused; },
       get forkToReadyMs() { return isReused ? 0 : current.forkToReadyMs; },
+      get workerInitMs() { return isReused ? 0 : current.workerInitMs; },
       get readyPromise() { return current.readyPromise; },
       exited,
       send(frame: EngineFrame | Record<string, unknown>) {

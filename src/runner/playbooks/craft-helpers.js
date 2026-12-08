@@ -139,34 +139,49 @@ export function createCraftHelpers(mc, _state, core) {
   const placeStation = async (item, snap, opts = {}) => {
     const amc = opts.mc ?? mc, b = floorPos(snap.pos), below = (c) => atY(c, c.y - 1);
     const overlaps = (c) => Boolean(snap.pos && c.y === b.y && Math.abs(snap.pos.x - (c.x + 0.5)) < 0.78 && Math.abs(snap.pos.z - (c.z + 0.5)) < 0.78);
-    const adj = (c) => CARDINAL.map(([dx, dz]) => ({ x: c.x + dx, y: c.y, z: c.z + dz }));
+    const card = (c, dy = 0, d = 1) => CARDINAL.map(([x, z]) => ({ x: c.x + x * d, y: c.y + dy, z: c.z + z * d }));
+    const bmOf = async (ps) => new Map(((await amc.observe({ what: 'blocks', positions: ps.slice(0, 128) }))?.blocks ?? []).map((k) => [keyOf(k.pos), k]));
     const probe = async (cells) => {
-      const uniq = [...new Map([...cells, ...cells.map(below), ...cells.flatMap(adj)].map((p) => [keyOf(p), p])).values()];
-      const obs = await amc.observe({ what: 'blocks', positions: uniq.slice(0, 128) });
-      const bm = new Map((obs?.blocks ?? []).map((blk) => [keyOf(blk.pos), blk]));
+      const bm = await bmOf([...new Map([...cells, ...cells.map(below), ...cells.flatMap((c) => card(c))].map((p) => [keyOf(p), p])).values()]);
       return cells
         .filter((c) => {
           const cl = bm.get(keyOf(c)), fl = bm.get(keyOf(below(c)));
           const flOk = fl ? (fl.state === 'known' && safeFloor(fl.block)) : (opts.tolerateMissingFloor === true && c.y <= b.y);
-          return cl?.state === 'known' && replaceableCell(cl.block, core.isAir) && flOk
-            && !adj(c).some((n) => DOOR_RE.test(bm.get(keyOf(n))?.block ?? ''));
+          return cl?.state === 'known' && replaceableCell(cl.block, core.isAir) && flOk && !card(c).some((n) => DOOR_RE.test(bm.get(keyOf(n))?.block ?? ''));
         })
         .sort((a, d) => Number(core.isAir(bm.get(keyOf(d))?.block)) - Number(core.isAir(bm.get(keyOf(a))?.block)) || Number(overlaps(a)) - Number(overlaps(d)));
     };
-    let spots = await probe(CARDINAL.map(([x, z]) => ({ x: b.x + x, y: b.y, z: b.z + z })));
-    if (!spots.length) {
-      spots = await probe([
-        ...CARDINAL.map(([x, z]) => ({ x: b.x + x, y: b.y + 1, z: b.z + z })),
-        ...[[1, 1], [1, -1], [-1, 1], [-1, -1]].map(([x, z]) => ({ x: b.x + x, y: b.y, z: b.z + z })),
-        ...CARDINAL.flatMap(([x, z]) => [2, 3].map((d) => ({ x: b.x + x * d, y: b.y, z: b.z + z * d }))),
-      ]);
+    let spots = await probe(card(b));
+    if (!spots.length) spots = await probe([...card(b, 1), ...card(b, -1), ...[[1, 1], [1, -1], [-1, 1], [-1, -1]].map(([x, z]) => ({ x: b.x + x, y: b.y, z: b.z + z })), ...card(b, 0, 2), ...card(b, 0, 3)]);
+    if (!spots.length && opts.maxBreak !== 0 && opts.route !== 'safe' && core.bestPickaxeTier(snap) >= 1) {
+      const hm = opts.ctx?.runtimeCtx?.policy?.home ?? opts.ctx?.runtimeCtx?.home ?? opts.home;
+      if (!(hm && (!hm.dimension || !snap.dimension || hm.dimension === snap.dimension) && Math.hypot(b.x - hm.x, b.y - hm.y, b.z - hm.z) <= 24)) {
+        const walls = card(b), bm = await bmOf([...new Map(walls.flatMap((w) => [w, below(w), atY(w, w.y + 1), ...card(w)]).map((p) => [keyOf(p), p])).values()]);
+        for (const w of walls) {
+          const cl = bm.get(keyOf(w)), fl = bm.get(keyOf(below(w))), up = bm.get(keyOf(atY(w, w.y + 1)));
+          if (cl?.state !== 'known' || core.isAir(cl.block) || !safeFloor(cl.block) || /bedrock|obsidian|spawner|portal|sand|gravel|furnace|dispenser|dropper/.test(cl.block)) continue;
+          if (fl?.state !== 'known' || !safeFloor(fl.block) || up?.state !== 'known' || /water|lava|sand|gravel|anvil/.test(up.block)) continue;
+          if (card(w).some((n) => { const nb = bm.get(keyOf(n)); return nb?.state !== 'known' || /water|lava|chest|barrel|shulker|door|sign|portal/.test(nb.block); })) continue;
+          const pk = core.bestPickaxeName(snap);
+          if (pk) await amc.equip({ item: pk, destination: 'hand' }).catch(() => {});
+          const dg = await amc.dig({ pos: w, expectedBlock: cl.block, requireDrops: false, autoApproach: true });
+          if (classifyReceipt(dg).isUnknown) return { ok: false, ...mutationFailure(dg), fatal: true, snap };
+          if (confirmedOk(dg)) { spots = [w]; break; }
+        }
+      }
     }
     if (!spots.length) return { ok: false, reason: item === 'crafting_table' ? 'no_table_spot' : 'no_station_spot', snap };
     const eq = await amc.equip({ item, destination: 'hand' });
     if (!confirmedOk(eq) || eq.equipped === false) return { ok: false, fatal: classifyReceipt(eq).isUnknown, ...mutationFailure(eq, 'equip_failed'), snap };
     let last = null;
     for (const spot of spots) {
-      const p = await amc.use({ via: 'block', held: item, aim: { pos: below(spot), normal: core.UP }, want: { block: item }, autoApproach: true });
+      const placeAt = () => amc.use({ via: 'block', held: item, aim: { pos: below(spot), normal: core.UP }, want: { block: item }, autoApproach: true });
+      let p = await placeAt();
+      if (p?.reason === 'occupied_by_entity' && typeof amc.move === 'function') {
+        const alt = spots.find((s) => keyOf(s) !== keyOf(spot) && !overlaps(s)) ?? { x: b.x * 2 - spot.x, y: b.y, z: b.z * 2 - spot.z };
+        await amc.move({ pos: { x: alt.x + 0.5, y: alt.y, z: alt.z + 0.5 }, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 2000 }).catch(() => {});
+        p = await placeAt();
+      }
       if (classifyReceipt(p).isUnknown) return { ok: false, ...mutationFailure(p), fatal: true, snap };
       if (confirmedOk(p)) return { ok: true, pos: spot, placed: true, snap: await amc.observe({ what: 'state' }) };
       last = p?.reason ?? 'table_place_failed';

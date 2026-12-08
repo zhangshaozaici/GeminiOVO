@@ -275,9 +275,9 @@ export async function executeDig(
     }
   } catch (err: unknown) {
     const e = asExecutorErr(err);
-    if (e.details?.dispatch === 'notSent') {
+    if (e.details?.dispatch === 'notSent' || (e.details?.reason === 'aborted_clean' && e.details?.effects === FX.CONFIRMED)) {
       ex.clearWrite();
-      if (e.code === 'OUT_OF_REACH') stop('no_pose');
+      if (e.details?.dispatch === 'notSent' && e.code === 'OUT_OF_REACH') stop('no_pose');
     }
     if (!ex.pendingWrite && e.details?.reason === 'pickaxe_tier') stop('needs_tool');
     throw err;

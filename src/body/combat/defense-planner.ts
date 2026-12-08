@@ -1,5 +1,6 @@
 import { armorRank, armorSlotFor, COMBAT_THRESHOLDS, DEFAULT_ENCHANT_WEIGHTS } from '../../contracts/index.js';
 import { isDeflectableProjectile } from '../../policy/entity-policy.js';
+import { hasRecentHostileDamage, isHostileDamageEvent, PASSIVE_DOT_CAUSES } from '../autonomy/threat-preemption-policy.js';
 import { ARMOR_STATS } from '../world-query/threat-sample.js';
 import { itemDamageUsed } from '../world-query/tool-snapshot.js';
 import { escapeHeading, escapeRisk, laneObstruction, planFootwork, verifiedStep } from './footwork.js';
@@ -278,20 +279,11 @@ function needsRecovery(snapshot: CombatSnapshot, recovering: boolean, canEat = t
   return false;
 }
 
-const PASSIVE_DOT_CAUSES = new Set(['drowning', 'fire', 'on_fire', 'in_fire', 'poison', 'magic', 'wither']);
-
 function isHurtByRecentHostile(snapshot: CombatSnapshot, hostileContacts: readonly CombatContact[]): boolean {
   if (hostileContacts.some((c) => c.dist <= 12 && isRecentAttacker(c.entity, snapshot.recentAttackers, snapshot.now))) {
     return true;
   }
-  const dw = snapshot.damageWindow;
-  if (!dw || (dw.totalLoss ?? 0) <= 0) return false;
-  const lastAt = dw.lastNonDrowningDamageAt ?? dw.lastDamageAt ?? null;
-  if (lastAt == null || !Number.isFinite(lastAt) || snapshot.now - lastAt > 6000) return false;
-  if (Array.isArray(dw.events) && dw.events.length > 0) {
-    return dw.events.some((e) => snapshot.now - e.at <= 6000 && (!e.cause || !PASSIVE_DOT_CAUSES.has(e.cause)));
-  }
-  return true;
+  return hasRecentHostileDamage(snapshot.damageWindow, snapshot.now, 6000);
 }
 
 export function canReplaceOffhandWithShield(
@@ -322,6 +314,7 @@ export function evaluateCombatEatPreemption({
   const hasPassiveDotEffect = Boolean(effects.poison || effects.wither || snapshot.isOnFire);
   const recent = snapshot.damageWindow.events?.some((e) => {
     if (e.at <= activeEat.startedAt) return false;
+    if (!isHostileDamageEvent(e)) return false;
     if (e.cause && PASSIVE_DOT_CAUSES.has(e.cause)) return false;
     if (e.sourceId == null && hasPassiveDotEffect && (e.amount ?? 0) <= 2.5) return false;
     return true;

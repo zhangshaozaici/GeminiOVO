@@ -3,6 +3,7 @@ import { deriveOperationContext } from '../action-txn.js';
 import { Goals } from '../navigation/goals.js';
 import { cell, distance, key, offset, withinPickupBox } from '../navigation/terrain.js';
 import { canInventoryFitItem, itemVariantKey, type RegistryDataInput } from './capacity.js';
+import { computePickupStepTimeoutMs, canRetryPickupSearchBudget } from './pickup-budget.js';
 import { safeDroppedItem, type PlayerSlotEntry } from './player-slots.js';
 import {
   asRecord,
@@ -711,6 +712,7 @@ export class PickupController {
     const blockedUntil = new Map<number, number>();
     const failedNavIds = new Set<number>();
     const driftResetCount = new Map<number, number>();
+    const searchBudgetRetries = new Map<number, number>();
     const MAX_DRIFT_RESETS = 3;
     const lastPosById = new Map<number, { x: number; y: number; z: number }>();
     const prevDistById = new Map<number, number>();
@@ -1002,10 +1004,9 @@ export class PickupController {
                 return isLiveSameTarget(eid, live) ? projectDropTarget(live, terrain) : null;
               });
           try {
-            const explicitStepCap = opts.navStepTimeoutMs ?? this.deps.navStepTimeoutMs;
-            const stepTimeoutMs = (opts.entityId != null && explicitStepCap == null)
-              ? rem
-              : Math.min(navStepTimeoutMs, rem);
+            const stepTimeoutMs = computePickupStepTimeoutMs({
+              isSingleEntity: opts.entityId != null, explicitStepCap: opts.navStepTimeoutMs ?? this.deps.navStepTimeoutMs, navStepTimeoutMs, remMs: rem,
+            });
             const allowLipBreak = Boolean(
               !idle &&
               !opts.recoverDrops &&
@@ -1054,14 +1055,9 @@ export class PickupController {
               : curDist;
             if ((!navRes?.reached && navRes?.reason !== 'target_gone') || (isLiveSameTarget(eid, liveAfter) && !nowInBox)) {
               lastNavReason = navRes?.reason ?? (nowInBox ? 'no_path' : 'unreachable');
-              if (
-                !navRes?.reached &&
-                navRes?.reason === 'search_budget' &&
-                isLiveSameTarget(eid, liveAfter) &&
-                !nowInBox &&
-                distAfter < curDist - 0.5 &&
-                (outerDeadline - clock()) > 300
-              ) {
+              const retriesUsed = searchBudgetRetries.get(eid) ?? 0;
+              if (canRetryPickupSearchBudget({ reason: navRes?.reason, reached: Boolean(navRes?.reached), sameTargetLive: isLiveSameTarget(eid, liveAfter), nowInBox, distAfter, curDist, remMs: outerDeadline - clock(), retriesUsed })) {
+                searchBudgetRetries.set(eid, retriesUsed + 1);
                 continue;
               }
               blockedUntil.set(eid, clock() + blockedCooldownMs);

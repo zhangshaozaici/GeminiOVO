@@ -196,6 +196,7 @@ export interface DriverSessionLifecycle {
   authPending: boolean;
   authTimer: ReturnType<typeof setTimeout> | null;
   levelId: string | number | null;
+  hashedSeed?: string | null;
   respawnLevelChanged: boolean;
   waitingPhysicsAfterRespawn: boolean;
   quickBarSynced: boolean;

@@ -11,6 +11,7 @@ import {
   incrementBoundedCounter,
 } from './metrics/rolling-stats.js';
 import { asRecord, isRecord, type UnknownRecord } from './types.js';
+import { WORKER_EXTRA_LOCAL_PHASES, recordWorkerRunnerPhases, type WorkerPhaseInput } from './metrics-worker-phases.js';
 
 export { RollingStats, estimateTokens, estimateTokensFromSizes };
 
@@ -105,10 +106,7 @@ export interface ScriptSourceMetricsInput {
   chars?: unknown;
 }
 
-export interface RunnerPhasesInput {
-  worker_reused?: unknown;
-  fork_to_ready_ms?: unknown;
-}
+export type RunnerPhasesInput = WorkerPhaseInput;
 
 export interface LootCollectionInput {
   digObtained?: unknown;
@@ -252,7 +250,7 @@ export const TOKEN_ESTIMATION_NOTE =
 const round2 = (n: number): number => Number(n.toFixed(2));
 const round1 = (n: number): number => Number(n.toFixed(1));
 const phaseNames = ['fork_to_ready_ms', 'first_rpc_ms', 'action_gap_ms', 'place_pose_ms', 'place_walk_ms', 'place_confirm_ms'];
-const localPhases = ['cold_fork_to_ready_ms', 'local_step_handoff_ms', 'admission_wait_ms', 'search_ms', 'exec_ms'];
+const localPhases = ['cold_fork_to_ready_ms', 'local_step_handoff_ms', 'admission_wait_ms', 'search_ms', 'exec_ms', ...WORKER_EXTRA_LOCAL_PHASES];
 const bodyPhases = ['lease_to_first_rpc_ms', 'lease_to_first_input_ms', 'stall_with_move_intent_ms'];
 const zeros = (names: readonly string[]): Record<string, number> => Object.fromEntries(names.map(name => [name, 0]));
 const nonnegative = (n: unknown): n is number => Number.isFinite(n) && (n as number) >= 0;
@@ -858,12 +856,7 @@ export class MetricsTracker {
   }
 
   recordRunnerPhases(input: RunnerPhasesInput | null | undefined = {}): void {
-    const { worker_reused, fork_to_ready_ms } = input ?? {};
-    if (worker_reused === true) this.workerStarts.warm_reuses++;
-    else if (worker_reused === false) {
-      this.workerStarts.cold_forks++;
-      this.recordPhaseTiming('cold_fork_to_ready_ms', fork_to_ready_ms);
-    }
+    recordWorkerRunnerPhases(input, this.workerStarts, (phase, ms) => this.recordPhaseTiming(phase, ms));
   }
 
   recordLootCollection({ digObtained = 0, digUncollected = 0, dropCollected = 0, dropEvents = 0 }: LootCollectionInput = {}): void {

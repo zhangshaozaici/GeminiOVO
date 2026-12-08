@@ -512,14 +512,14 @@ export class Locomotion {
     const airSupply = this.airSupply();
     const hasAir = typeof airSupply === 'number' && Number.isFinite(airSupply);
     const hasOx = typeof ox === 'number' && Number.isFinite(ox);
-    if (isEyeSubmerged(this.t, eye) && (hasAir ? airSupply <= 150 : hasOx && ox <= 10)) {
+    if (isEyeSubmerged(this.t, eye) && (hasAir ? airSupply <= 180 : hasOx && ox <= 12)) {
       if (!checkAir) return (hasAir ? airSupply <= 120 : hasOx && ox <= 8) ? 'drowning' : null;
       if (hasAir ? airSupply <= 45 : hasOx && ox <= 3) return 'drowning';
       const exit = breathPlan ? breathPlan().candidates.find((c) => !c.requiresDig) : this.drowningPaths().air[0];
-      if (!exit) return 'drowning';
-      if (hasAir ? airSupply <= 120 : hasOx && ox <= 8) {
+      if (!exit || exit.requiresDig) return (hasAir ? airSupply <= 165 : hasOx && ox <= 11) ? 'drowning' : null;
+      if (hasAir ? airSupply <= 150 : hasOx && ox <= 10) {
         const remMs = resolveRemainingAirMs({ airSupply, oxygenLevel: ox });
-        if (exit.ms + 750 >= remMs) return 'drowning';
+        if (exit.ms + 900 >= remMs) return 'drowning';
       }
     }
     return null;

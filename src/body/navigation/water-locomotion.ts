@@ -100,6 +100,7 @@ export interface TreadMotionLike {
   waterCell: () => SwimVec3Like | null;
   eye: () => SwimVec3Like;
   oxygenLevel: () => number | undefined;
+  airSupply?: () => number | null | undefined;
   stance: () => SwimEdgeLike | null;
   travel: (edge: SwimEdgeLike, from: SwimEdgeLike, opts: { emergency: boolean }) => Promise<unknown>;
   drowningPaths: () => { air: Array<{ motion?: string; route?: SwimEdgeLike[] }> };
@@ -255,7 +256,11 @@ export async function treadWaterSurface(
     motion.ex.guard?.();
     while (now() < deadline && motion.waterCell() && !isStableWaterExit(motion.t, motion.entity, motion, { dryOnly: true })) {
       motion.ex.guard?.();
-      const dry = motion.drowningPaths().air.find((p) => p.motion === 'escape' || p.route?.at(-1)?.motion === 'escape');
+      const eyeBreathablePre = motion.t.breathable(motion.eye());
+      const oxPre = motion.oxygenLevel();
+      const airPre = motion.airSupply?.() ?? (typeof oxPre === 'number' && Number.isFinite(oxPre) ? oxPre * 15 : null);
+      const airLowAtSurface = eyeBreathablePre && (airPre != null ? airPre < 280 : (oxPre == null || oxPre < 19));
+      const dry = airLowAtSurface ? undefined : motion.drowningPaths().air.find((p) => p.motion === 'escape' || p.route?.at(-1)?.motion === 'escape');
       if (dry?.route?.length) {
         for (const edge of dry.route) {
           const from = motion.stance();

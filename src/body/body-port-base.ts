@@ -16,21 +16,9 @@ import type { UnknownRecord, Vec3Like } from './protocol/types.js';
 import { asArray, asBoolean, asNumber, asRecord, asString, isVec3Like } from './protocol/types.js';
 
 export const BODY_RELAY_EVENTS = [
-  'auth',
-  'serverBlock',
-  'serverInventory',
-  'serverEquipment',
-  'inventoryReceipt',
-  'chunkUnload',
-  'lifecycle',
-  'chat',
-  'environment',
-  'reflex',
-  'drop',
-  'vital_trapped',
-  'readiness',
-  'container_observed',
-  'trace',
+  'auth', 'serverBlock', 'serverInventory', 'serverEquipment', 'inventoryReceipt',
+  'chunkUnload', 'lifecycle', 'chat', 'environment', 'reflex', 'drop', 'vital_trapped',
+  'readiness', 'container_observed', 'trace',
 ] as const;
 
 export type BodyRelayEventName = (typeof BODY_RELAY_EVENTS)[number];
@@ -250,6 +238,7 @@ export type BodyDriverLike = {
   stopControls(): unknown;
   releaseControlKeys?(opts?: unknown): unknown;
   telemetry?(): UnknownRecord | null;
+  getWorldFingerprint?(): string | null;
   tacticalFrame?(): UnknownRecord | null;
   readinessState?(): string;
   snapshot(): BodySnapshotLike;
@@ -257,6 +246,7 @@ export type BodyDriverLike = {
   terrain?(): TerrainView;
   workPose?(): { feet: Point3D; eye?: Point3D; width?: number; height?: number; eyeHeight?: number };
   hasActiveHazard?(hazard?: unknown): boolean;
+  canPreemptCombatTarget?(intent: UnknownRecord): { allowed: boolean; threatLevel?: string; reason?: string } | null;
   resampleReflex?(intent?: BodyReflexIntentLike, ctx?: UnknownRecord): unknown;
   reflexContext?(id: string, args: unknown, ctx?: UnknownRecord): UnknownRecord | undefined;
   recordReflexOutcome?(entry: UnknownRecord): UnknownRecord | null;
@@ -565,6 +555,7 @@ export class BodyPort extends EventEmitter {
     };
   }
   hasActiveHazard(_hazard?: unknown) { return false; }
+  canPreemptCombatTarget(_intent: UnknownRecord) { return { allowed: true }; }
   resampleReflex(intent?: BodyReflexIntentLike, _ctx?: UnknownRecord): unknown {
     if (intent?.targetId != null && typeof this.nearbyEntities === 'function') {
       let entities: BodyEntityLike[] | null;
@@ -592,6 +583,7 @@ export class BodyPort extends EventEmitter {
   stopControls(): unknown { return unavailable('stopControls'); } // Return true only after all controls and callbacks are quiescent.
   releaseControlKeys(_opts?: unknown): unknown { return undefined; }
   telemetry(): Record<string, unknown> | null { return null; }
+  getWorldFingerprint(): string | null { return null; }
   tacticalFrame(): Record<string, unknown> | null { return null; }
   snapshot(): BodySnapshotLike { return unavailable('snapshot'); }
   dimension(): string { return this.snapshot().dimension; }

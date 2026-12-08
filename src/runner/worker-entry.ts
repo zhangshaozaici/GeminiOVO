@@ -513,4 +513,4 @@ process.on('message', (rawFrame: unknown) => {
   }
 });
 process.on('disconnect', () => process.exit(0));
-send({ type: 'ready' });
+send({ type: 'ready', workerInitMs: Math.round(process.uptime() * 1000) });

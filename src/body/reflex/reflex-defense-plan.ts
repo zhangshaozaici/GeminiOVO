@@ -2,6 +2,7 @@ import type { DriverSession, MineflayerDriverHost } from '../driver-types.js';
 import { distance } from '../navigation/terrain.js';
 import { chooseFood } from '../policies.js';
 import { shouldAllowReflexEat } from '../autonomy/maintenance-policy.js';
+import { classifyThreatPreemption, hasRecentHostileDamage } from '../autonomy/threat-preemption-policy.js';
 import { AUTONOMY_TIERS as T } from '../autonomy-stack.js';
 import { chooseBetterArmor, RECOVERED_HP } from '../combat/defense-planner.js';
 import { buildFullCombatKit, createCombatEpisodeStore, evaluateDefenseIntent } from '../combat/defense-adapter.js';
@@ -205,31 +206,35 @@ export function applyReflexDefensePlan(
 ): CalmMaintenanceProposal | null {
   const pos = bot.entity?.position ?? { x: 0, y: 0, z: 0 };
   const contactsById = new Map(plan.decision.snapshot.contacts.map((c) => [c.entity.id, c]));
-  const lastNonDrown = threatSample.damageWindow.lastNonDrowningDamageAt ?? threatSample.damageWindow.lastDamageAt ?? null;
-  const tookRecentDamage = Boolean(
-    threatSample.damageWindow.totalLoss > 0 &&
-    lastNonDrown != null &&
-    Number.isFinite(lastNonDrown) &&
-    threatSample.sampleAt - lastNonDrown <= 2500,
-  );
+  const tookRecentDamage = hasRecentHostileDamage(threatSample.damageWindow, threatSample.sampleAt, 2500);
+  const leash = driver.activeLeash(bot);
   const foregroundCalmGate = (e: CombatEntitySnapshot | null | undefined): boolean => {
     if (!foregroundActive) return true;
     if (!e) return false;
     if (recent.has(e.id)) return true;
-    const d = distance(e.pos, pos);
-    if (tookRecentDamage && d <= 8 && e.hasLineOfSight === true) return true;
-    if (e.name === 'creeper' && e.fusing && d <= 5.0) return true;
-    if (d <= 4.0 && e.hasLineOfSight === true) return true;
+    const contact = contactsById.get(e.id);
+    const preemption = classifyThreatPreemption({
+      entity: e,
+      contact,
+      botPos: pos,
+      recentAttackers: recent,
+      damageWindow: threatSample.damageWindow,
+      impacts: plan.decision.impacts,
+      projectiles: threatSample.projectiles,
+      withinLeash: driver.autonomy.isWithinLeash(e.pos, leash),
+      now: threatSample.sampleAt,
+    });
+    if (preemption.level === 'IMMEDIATE_LETHAL') return true;
+    if (preemption.level === 'AMBIENT_PRESENCE') return false;
     if (e.isRanged || isRangedThreatEntity(e)) {
-      const contact = contactsById.get(e.id);
       const activelyShooting = Boolean(
         contact?.drawing ||
         threatSample.projectiles.some((p) => p.shooterId === e.id) ||
-        plan.decision.impacts.some((imp) => imp.kind === 'projectile'),
+        plan.decision.impacts.some((imp) => imp.kind === 'projectile' && imp.source?.projectile?.shooterId === e.id),
       );
-      return activelyShooting && d <= 16 && e.hasLineOfSight === true;
+      return activelyShooting && distance(e.pos, pos) <= 12 && e.hasLineOfSight === true;
     }
-    return false;
+    return preemption.allowForegroundPreempt;
   };
   const inCombat = Boolean(s.combat || s.combatPrepActive);
   const idleMaintenance = Boolean(idleCheckpoint) && !foregroundActive && !returning && !driver.stopLatch.halted &&
@@ -286,8 +291,8 @@ export function applyReflexDefensePlan(
     tookRecentDamage ||
     (bot.health ?? 20) <= 10 ||
     plan.decision.impacts.some((imp) => imp.kind === 'projectile') ||
-    plan.decision.snapshot.contacts.some((c) => !c.huntOnly && c.profile.ranged && c.los && (c.drawing || threatSample.projectiles.length > 0)) ||
-    (plan.decision.pressure?.outmatched && plan.decision.snapshot.contacts.filter((c) => !c.huntOnly && c.los).length >= 2)
+    plan.decision.snapshot.contacts.some((c) => !c.huntOnly && c.profile.ranged && (c.losConfirmed ?? c.los) && (c.drawing || threatSample.projectiles.some((p) => p.shooterId === c.entity.id))) ||
+    (plan.decision.pressure?.outmatched && plan.decision.snapshot.contacts.filter((c) => !c.huntOnly && (c.losConfirmed ?? c.los)).length >= 2)
   );
   const escapeNeedsEncounter = Boolean(
     isEscapePlan &&

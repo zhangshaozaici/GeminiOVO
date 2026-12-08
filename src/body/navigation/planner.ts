@@ -4,6 +4,7 @@ import { breakable, EDIT_HORIZON } from './movements.js';
 import { distance } from './terrain.js';
 import { routeDominates, stanceBucket } from './stance-graph.js';
 import { edit } from './corridor.js';
+import { hasViablePickupStance } from './pickup-prescreen.js';
 import {
   BoundedFrontierTracker,
   SEGMENT_EDGES,
@@ -422,16 +423,13 @@ export class TripPlanner {
       }
     }
 
+    if (!battle && goal.kind === 'pickup' && !terrainEdit && !hasViablePickupStance(moves.terrain, spec, goal, anchored)) {
+      notify('failure');
+      return withPlanMeta(failure('no_path'), { stats: { offered: 0, admitted: 0, evicted: 0, expanded: 0, passes: 1 } });
+    }
     // Conservative Unreachable Early-Exit for fully loaded sealed point targets.
-    if (
-      !battle &&
-      goal.kind === 'point' &&
-      goal.point &&
-      (goal.radius ?? 0) <= 1.5 &&
-      moves.terrain &&
-      typeof moves.terrain.at === 'function' &&
-      typeof moves.terrain.surfaceAt === 'function'
-    ) {
+    if (!battle && goal.kind === 'point' && goal.point && (goal.radius ?? 0) <= 1.5 &&
+        moves.terrain && typeof moves.terrain.at === 'function' && typeof moves.terrain.surfaceAt === 'function') {
       const px = Math.floor(goal.point.x);
       const py = Math.floor(goal.point.y);
       const pz = Math.floor(goal.point.z);

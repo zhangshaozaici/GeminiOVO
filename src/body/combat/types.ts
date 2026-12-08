@@ -177,8 +177,10 @@ export interface DamageWindowEventLike {
 export interface DamageWindowLike {
   windowMs?: number;
   totalLoss?: number;
+  hostileLoss?: number;
   lastDamageAt?: number | null;
   lastNonDrowningDamageAt?: number | null;
+  lastHostileDamageAt?: number | null;
   events?: readonly DamageWindowEventLike[];
 }
 
@@ -311,6 +313,8 @@ export interface CombatContact {
   dist: number;
   reach: number;
   los: boolean;
+  losKnown?: boolean;
+  losConfirmed?: boolean;
   threatLos: boolean;
   rangedLos: boolean;
   profile: AttackProfile;

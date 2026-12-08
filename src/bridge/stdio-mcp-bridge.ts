@@ -218,7 +218,7 @@ export class StdioMcpBridge {
         ? params.protocolVersion
         : versions[0];
       return { reply:result({ protocolVersion:reqVer,
-        capabilities:{ tools:{},resources:{} },serverInfo:{ name:'gemini-ovo',version:'0.7.1' } }) };
+        capabilities:{ tools:{},resources:{} },serverInfo:{ name:'gemini-ovo',version:'1.0.0' } }) };
     }
     if (this.phase!=='ready') return { reply:failure(id,-32002,'Initialize the MCP session first.') };
     if (method==='tools/list') return { reply:result({ tools:MCP_TOOLS.map(({ name,description,inputSchema })=>({ name,description,inputSchema })) }) };
