@@ -1,4 +1,4 @@
-import { isValidPoint, type TraceCategory, type TraceRecordInput } from '../contracts/index.js';
+import type { TraceCategory, TraceRecordInput } from '../contracts/index.js';
 import type { FallWaterArbiterPort, FallWaterLeaseHandler } from '../body/index.js';
 
 export type UnknownRecord = Record<string, unknown>;
@@ -23,24 +23,12 @@ export function asString(v: unknown): string | undefined {
   return typeof v === 'string' ? v : undefined;
 }
 
-export function asNonEmptyString(v: unknown): string | undefined {
-  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined;
-}
-
 export function asNumber(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
-export function asBoolean(v: unknown): boolean | undefined {
-  return typeof v === 'boolean' ? v : undefined;
-}
-
 export function asArray(v: unknown): unknown[] {
   return Array.isArray(v) ? v : [];
-}
-
-export function asPoint3(v: unknown): Point3 | null {
-  return isValidPoint(v) ? { x: v.x, y: v.y, z: v.z } : null;
 }
 
 export function getErrorMessage(err: unknown): string {
@@ -361,10 +349,7 @@ export interface DaemonEventRecord {
   plan_id?: string | null;
   job_id?: string | null;
   final_event_seq?: number;
-  local_acked?: boolean;
   local_answered?: boolean;
-  local_answer_pending?: boolean;
-  local_ack_text?: string;
   attention?: boolean;
   kind?: string;
   subject?: string;

@@ -391,8 +391,7 @@ export class StdioMcpBridge {
                 const curInstance=this.client?.daemonInstanceId;
                 if (!curAck || curAck.sessionGen!==attachGen || (curInstance && curAck.daemonInstanceId!==curInstance) ||
                     curAck.epoch!==stateAttrs.epoch || curAck.rev!==stateAttrs.baseRev) {
-                  const fallbackFull = compactEnvelope?.full_runtime_state
-                    ?? this.client?.getCachedFullState?.(stateAttrs.epoch, stateAttrs.rev);
+                  const fallbackFull = this.client?.getCachedFullState?.(stateAttrs.epoch, stateAttrs.rev);
                   if (fallbackFull) {
                     parsed={ ...parsed, runtime_state:fallbackFull };
                     stateAttrs=parseRuntimeStateAttrs(parsed.runtime_state);
@@ -574,7 +573,7 @@ export class StdioMcpBridge {
           message: err instanceof Error ? err.message : String(err),
         });
         if (this.phase !== 'closed') {
-          try { transport.send(JSON.stringify(failure(frame?.id,-32603,'Internal error'))); } catch {}
+          try { transport.send(JSON.stringify(failure(frame?.id,-32603,'Internal error'))); } catch { /* ignore: stdio transport already closed during error reply */ }
         }
       } finally {
         if (acquiredSlot) this._releaseDispatchSlot();
@@ -601,7 +600,7 @@ export function lineTransport(input=process.stdin,output=process.stdout) {
   const failQueuedWrites = (err: Error) => {
     while (writeQueue.length > 0) {
       const item = writeQueue.shift();
-      try { item?.onWritten?.(err); } catch {}
+      try { item?.onWritten?.(err); } catch { /* ignore: callback threw while failing queued write on close */ }
     }
   };
   const flushQueue = () => {
@@ -632,7 +631,7 @@ export function lineTransport(input=process.stdin,output=process.stdout) {
     output.off?.('drain', flushQueue);
     failQueuedWrites(Object.assign(new Error('Output stream closed'), { code: 'EPIPE' }));
     for (const fn of [...closeListeners]) {
-      try { fn(); } catch {}
+      try { fn(); } catch { /* ignore: close listener error must not abort remaining teardown */ }
     }
     closeListeners.clear();
     output.off?.('error', onOutputError);

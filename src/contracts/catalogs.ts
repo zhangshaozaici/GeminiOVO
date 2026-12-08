@@ -7,7 +7,6 @@ export * from './item-catalog-extra.js';
 export * from './smelt-catalog.js';
 export * from './survival-catalogs.js';
 export * from './item-nlp.js';
-export * from './seed-knowledge.js';
 export * from './survival-rules.js';
 export * from './block-classes.js';
 export * from './entity-metadata-1201.js';

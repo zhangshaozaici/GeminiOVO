@@ -145,10 +145,10 @@ function waitOp<T>(op: WindowOpLike, value: Promise<T> | T): Promise<Awaited<T>>
 }
 
 function runResolveMaxStackSize(itemOrName: SlotItemLike | string | undefined, data: MinecraftDataLike | null | undefined): number {
-  return Reflect.apply(resolveMaxStackSize, undefined, [itemOrName, data ?? null]) as number;
+  return resolveMaxStackSize(itemOrName ?? null, data ?? null);
 }
 
-export function sanitizeWindowTitle(raw: unknown): string | null {
+function sanitizeWindowTitle(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, '').trim();
   return cleaned.length > MAX_WINDOW_TITLE_LEN ? cleaned.slice(0, MAX_WINDOW_TITLE_LEN) : cleaned;

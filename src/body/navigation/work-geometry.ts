@@ -183,46 +183,75 @@ export function raycastFirstHit(
   if (len < 1e-6) return null;
   const dir = { x: d.x / len, y: d.y / len, z: d.z / len };
   const limit = extendToMaxDist ? maxDist : Math.min(maxDist, len + 0.05);
-  const end = { x: eye.x + dir.x * limit, y: eye.y + dir.y * limit, z: eye.z + dir.z * limit };
-  const minX = Math.floor(Math.min(eye.x, end.x)) - 1;
-  const maxX = Math.floor(Math.max(eye.x, end.x)) + 1;
-  const minY = Math.floor(Math.min(eye.y, end.y)) - 1;
-  const maxY = Math.floor(Math.max(eye.y, end.y)) + 1;
-  const minZ = Math.floor(Math.min(eye.z, end.z)) - 1;
-  const maxZ = Math.floor(Math.max(eye.z, end.z)) + 1;
 
-  let best: RaycastHit | null = null;
-  for (let vx = minX; vx <= maxX; vx++) {
-    for (let vy = minY; vy <= maxY; vy++) {
-      for (let vz = minZ; vz <= maxZ; vz++) {
-        const b = view.at({ x: vx, y: vy, z: vz });
-        let boxes: ShapeBox[];
-        if (!b.loaded) {
-          boxes = [box];
-        } else {
-          boxes = b.shapes?.length ? [...b.shapes] : [];
-          if (stopAtFluid && (b.isWaterVolume || b.isWaterlogged || b.isLava || b.name === 'powder_snow')) {
-            boxes.push([0, 0, 0, 1, 8 / 9, 1]);
-          }
-        }
-        if (!boxes.length) continue;
-        for (const s of boxes) {
-          const hit = intersectRayBox(eye, dir, limit, [vx + s[0], vy + s[1], vz + s[2], vx + s[3], vy + s[4], vz + s[5]]);
-          if (!hit) continue;
-          if (!best || hit.t < best.t) {
-            best = {
-              pos: { x: vx, y: vy, z: vz },
-              normal: hit.normal,
-              point: { x: eye.x + dir.x * hit.t, y: eye.y + dir.y * hit.t, z: eye.z + dir.z * hit.t },
-              t: hit.t,
-              block: b,
-            };
-          }
-        }
+  const state: { best: RaycastHit | null } = { best: null };
+  const testBlock = (vx: number, vy: number, vz: number, b: TerrainCellDesc): void => {
+    let boxes: ShapeBox[];
+    if (!b.loaded) {
+      boxes = [box];
+    } else {
+      boxes = b.shapes?.length ? [...b.shapes] : [];
+      if (stopAtFluid && (b.isWaterVolume || b.isWaterlogged || b.isLava || b.name === 'powder_snow')) {
+        boxes.push([0, 0, 0, 1, 8 / 9, 1]);
       }
     }
+    if (!boxes.length) return;
+    for (const s of boxes) {
+      const hit = intersectRayBox(eye, dir, limit, [vx + s[0], vy + s[1], vz + s[2], vx + s[3], vy + s[4], vz + s[5]]);
+      if (!hit) continue;
+      if (!state.best || hit.t < state.best.t) {
+        state.best = {
+          pos: { x: vx, y: vy, z: vz },
+          normal: hit.normal,
+          point: { x: eye.x + dir.x * hit.t, y: eye.y + dir.y * hit.t, z: eye.z + dir.z * hit.t },
+          t: hit.t,
+          block: b,
+        };
+      }
+    }
+  };
+
+  // O(N) 3D Amanatides-Woo DDA voxel traversal.
+  let vx = Math.floor(eye.x);
+  let vy = Math.floor(eye.y);
+  let vz = Math.floor(eye.z);
+  const stepX = dir.x > 0 ? 1 : dir.x < 0 ? -1 : 0;
+  const stepY = dir.y > 0 ? 1 : dir.y < 0 ? -1 : 0;
+  const stepZ = dir.z > 0 ? 1 : dir.z < 0 ? -1 : 0;
+  const tDeltaX = stepX !== 0 ? Math.abs(1 / dir.x) : Infinity;
+  const tDeltaY = stepY !== 0 ? Math.abs(1 / dir.y) : Infinity;
+  const tDeltaZ = stepZ !== 0 ? Math.abs(1 / dir.z) : Infinity;
+  let tMaxX = stepX > 0 ? (vx + 1 - eye.x) * tDeltaX : stepX < 0 ? (eye.x - vx) * tDeltaX : Infinity;
+  let tMaxY = stepY > 0 ? (vy + 1 - eye.y) * tDeltaY : stepY < 0 ? (eye.y - vy) * tDeltaY : Infinity;
+  let tMaxZ = stepZ > 0 ? (vz + 1 - eye.z) * tDeltaZ : stepZ < 0 ? (eye.z - vz) * tDeltaZ : Infinity;
+
+  let tVoxel = 0;
+  const maxSteps = Math.ceil(limit * 3) + 8;
+  for (let step = 0; step < maxSteps; step++) {
+    testBlock(vx, vy, vz, view.at({ x: vx, y: vy, z: vz }));
+    // Account for tall protruding blocks (e.g. 1.5-tall fences/walls) rooted in (vx, vy - 1, vz).
+    const below = view.at({ x: vx, y: vy - 1, z: vz });
+    if (below.loaded && below.maxY > 1) testBlock(vx, vy - 1, vz, below);
+
+    const nextT = Math.min(tMaxX, tMaxY, tMaxZ);
+    if (nextT > limit + 1e-6 || (state.best && nextT >= state.best.t - 1e-7)) break;
+
+    if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+      tVoxel = tMaxX;
+      vx += stepX;
+      tMaxX += tDeltaX;
+    } else if (tMaxY <= tMaxZ) {
+      tVoxel = tMaxY;
+      vy += stepY;
+      tMaxY += tDeltaY;
+    } else {
+      tVoxel = tMaxZ;
+      vz += stepZ;
+      tMaxZ += tDeltaZ;
+    }
+    if (tVoxel > limit + 1e-6 || (state.best && tVoxel >= state.best.t - 1e-7)) break;
   }
-  return best;
+  return state.best;
 }
 
 export interface ExposedSurfaceOpts {

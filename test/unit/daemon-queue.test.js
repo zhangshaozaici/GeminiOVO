@@ -615,6 +615,7 @@ test('turn / StateAck delta chaining, wait_triggered kinds, decision_needed Stop
   // 3. Memory persistence across DaemonCore reload + decision_needed suppressed when StopLatch halted.
   await core.call('memory', { action: 'mark_landmark', id: 'home', label: 'home', kind: 'home', pos: pos(12, 64, -8), dimension: 'overworld' });
   await core.call('memory', { action: 'project_set', intent: '备好铁装', milestones: [{ id: 'm1', title: '挖铁', kind: 'inventory', item: 'iron_ingot', target: 4 }] });
+  await core.call('memory', { action: 'remember', scope: 'character', id: 'lesson_diamond_y', kind: 'lesson', text: '钻石最佳挖矿层在 Y=-59', tags: ['钻石'] });
   const know = await core.call('memory', { action: 'knowledge_search', query: '钻石' });
   assert.ok(Array.isArray(know.results) && know.results.length >= 1);
   await core.close();

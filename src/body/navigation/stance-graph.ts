@@ -148,7 +148,7 @@ const mapSum = (m: Map<string | number | null, number> | null | undefined): numb
   return total;
 };
 
-export function budgetRank(p: BucketStateLike): number {
+function budgetRank(p: BucketStateLike): number {
   return (p.remainingBreak ?? 0) + (p.remainingBlocks ?? 0) + (p.remainingDoors ?? 0) * 0.25;
 }
 

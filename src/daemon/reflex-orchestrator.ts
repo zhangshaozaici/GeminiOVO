@@ -94,7 +94,6 @@ export interface ReflexOrchestratorHost extends DaemonRuntimeView {
   setCombatTrack: (track: CombatTrack | null) => void;
   getCombatTrack: () => CombatTrack | null;
   finalizeCombatTrack: (track: CombatTrack | null, resOrErr?: unknown, opts?: { checkHand?: boolean }) => void;
-  adviseForEvent: (eventType: string, extra?: UnknownRecord) => { id: string; tip: string; src?: string }[] | undefined;
   wakeAdmissionWaiters: () => void;
   cancelJob: (job: JobRecord, opts?: { preserveOverlay?: boolean; reason?: string }) => Promise<unknown> | unknown;
   onReflexDispatch: (payload: UnknownRecord) => void;
@@ -166,12 +165,10 @@ export class ReflexOrchestrator {
   }
 
   clearWorkAndReturnIntent(
-    reason: unknown,
+    _reason: unknown,
     { clearWork = true, notifyCommand = false }: { clearWork?: boolean; notifyCommand?: boolean } = {},
   ): void {
     const stacks = this.autonomyStacks();
-    const wasInProgress = stacks.some((s) => s.isReturnInProgress?.() === true);
-    if (wasInProgress) this.host.metrics?.recordReturnEvent?.({ event: 'cancelled', reason });
     for (const stack of stacks) {
       if (notifyCommand) stack.notifyNewCommand?.();
       stack.clearReturnIntent?.();
@@ -903,11 +900,6 @@ export class ReflexOrchestrator {
     });
     const entry = { lease: own, settled, silent: activeIntent.silent, urgent: activeIntent.urgent === true };
     this._activeReflex = entry;
-    const isReturnProposal =
-      activeIntent.id === 'mc.move' &&
-      (activeIntent.ruleId === 'post_threat_return' ||
-        (activeIntent.tier === AUTONOMY_TIERS.IDLE_AUTONOMY && Boolean(this.host.reflex?.stack?.isReturnInProgress?.())));
-    if (isReturnProposal) metrics.recordReturnEvent({ event: 'triggered' });
     const buildOutcome = ({
       res,
       err,
@@ -993,16 +985,11 @@ export class ReflexOrchestrator {
     if (reflexCombatTrack) this.host.setCombatTrack(reflexCombatTrack);
     const fatal = activeIntent.tier === AUTONOMY_TIERS.VITAL_ESCAPE && (Boolean(activeIntent.critical) || Boolean(reflexHazard && FATAL_HAZARDS.has(reflexHazard)));
     if (fatal) {
-      const advisories = this.host.adviseForEvent('vital_emergency', {
-        hazard: reflexHazard,
-        mob: typeof reflexTarget === 'string' ? reflexTarget : null,
-      });
       events.append(
         'vital_emergency',
         {
           action: activeIntent.id,
           hazard: reflexHazard,
-          ...(advisories ? { advisories } : {}),
         },
         { attentionOnly: true },
       );
@@ -1222,14 +1209,14 @@ export class ReflexOrchestrator {
             if (hp !== undefined && hp > 0 && hp <= 6) {
               ownerChat.handleLowHpClutch?.({ health: hp, source: remark.target ?? activeIntent.hazard });
             }
-          } catch {}
+          } catch { /* ignore: non-fatal low-hp clutch telemetry */ }
         }
       }
       queueMicrotask(() => ownerChat.flushDeferredMoment?.());
       if (activeIntent.id === 'mc.move' && this.host.getEpoch() === activeIntent.epoch && this.host.getState() === C.READY) {
         try {
           ownerChat.observeCurrentBiome();
-        } catch {}
+        } catch { /* ignore: non-fatal biome observation */ }
       }
     }
   }

@@ -123,20 +123,24 @@ async function recoverDrops(params, ctx) {
   const { mc, helpers: h, budget } = ctx;
   let snap = await mc.observe({ what: 'state' });
   const deathHint = ctx?.runtimeCtx?.lastDeathHint ?? snap?.lastDeathHint ?? null;
+  const explicitGoal = params.net_gain ?? params.count ?? null;
+  const sweepAll = explicitGoal == null;
   if (!params.deathPos && !params.anchor && deathHint?.dimension && snap?.dimension && deathHint.dimension !== snap.dimension) {
     return {
-      status: 'escalate', playbook: 'gather', confirmed: 0, confirmedByItem: {}, remaining: params.net_gain ?? params.count ?? 1,
+      status: 'escalate', playbook: 'gather', confirmed: 0, confirmedByItem: {}, remaining: explicitGoal ?? 0,
       drops: { recovered: 0, vanished: 0, foreign: 0 }, effects: 'confirmed', reason: 'death_in_other_dimension',
     };
   }
   const origin = params.deathPos ?? params.anchor ?? h.runtimePoint(ctx, snap, 'lastDeathHint', 'deathPos') ?? (finitePos(snap?.pos) ? snap.pos : null);
-  const radius = params.radius ?? 12, wanted = params.net_gain ?? params.count ?? 1;
-  const items = new Set(params.items ?? [params.item]);
+  const radius = params.radius ?? 12, wanted = sweepAll ? Infinity : explicitGoal;
+  const rawItems = Array.isArray(params.items) ? params.items.filter(Boolean) : (params.item ? [params.item] : []);
+  const items = rawItems.length > 0 ? new Set(rawItems) : null;
   const quantities = new Map(), drops = { recovered: 0, vanished: 0, foreign: 0 };
-  let confirmed = 0, effects = 'confirmed', lastReason;
+  let confirmed = 0, totalSeen = 0, effects = 'confirmed', lastReason;
   const finish = (reason) => ({
     status: !reason ? 'ok' : ['budget_slice', 'paused_by_reflex'].includes(reason) ? 'checkpoint' : 'escalate',
-    playbook: 'gather', confirmed, confirmedByItem: Object.fromEntries(quantities), remaining: Math.max(0, wanted - confirmed),
+    playbook: 'gather', confirmed, confirmedByItem: Object.fromEntries(quantities),
+    remaining: sweepAll ? Math.max(0, totalSeen - confirmed) : Math.max(0, wanted - confirmed),
     drops, effects, ...(reason && { reason }),
   });
   if (!origin) return finish('missing_death_pos');
@@ -144,11 +148,12 @@ async function recoverDrops(params, ctx) {
   if (!snap.inventory) return finish('inventory_unobserved');
 
   const find = async () => (await mc.find({ kind: 'drops', origin, radius, limit: 24,
-    ...(items.size === 1 && { name: items.values().next().value }) })).filter(d =>
-    Number.isSafeInteger(d?.id) && Number.isSafeInteger(d.count) && d.count > 0 && items.has(d.item) &&
+    ...(items && items.size === 1 && { name: items.values().next().value }) })).filter(d =>
+    Number.isSafeInteger(d?.id) && Number.isSafeInteger(d.count) && d.count > 0 && (!items || items.has(d.item)) &&
     finitePos(d.pos) && h.dist3(d.pos, origin) <= radius);
   const sightings = await find();
   if (!sightings.length) return finish('no_recovery_drops');
+  totalSeen = sightings.reduce((sum, d) => sum + d.count, 0);
   for (const [index, drop] of sightings.entries()) {
     // The initial sighting has a baseline; subsequent drops need two extra reads.
     if (budget?.nearLimit?.(1, index > 0 ? 2 : 0)) return finish('budget_slice');
@@ -166,7 +171,7 @@ async function recoverDrops(params, ctx) {
           quantities.set(drop.item, (quantities.get(drop.item) ?? 0) + credit);
           confirmed += credit;
           drops.recovered++;
-          if (confirmed >= wanted) return finish();
+          if (!sweepAll && confirmed >= wanted) return finish();
         } else {
           drops.vanished++;
         }
@@ -194,15 +199,16 @@ async function recoverDrops(params, ctx) {
         effects = 'unknown';
         return finish('pickup_unverified');
       }
+      snap = after;
       quantities.set(drop.item, (quantities.get(drop.item) ?? 0) + credit);
       confirmed += credit;
       drops.recovered++;
-      if (confirmed >= wanted) return finish();
+      if (!sweepAll && confirmed >= wanted) return finish();
     } else if (['target_missing', 'target_gone', 'target_changed', 'drop_vanished'].includes(move?.reason)) drops.vanished++;
     else lastReason = move?.reason ?? 'pickup_not_collected';
     if (proof.isReflexPause) return finish('paused_by_reflex');
   }
-  return finish(lastReason ?? (drops.foreign ? 'collected_by_other' : drops.vanished ? 'drop_vanished' : 'insufficient_recovery_drops'));
+  return finish(lastReason ?? (drops.foreign ? 'collected_by_other' : drops.vanished ? 'drop_vanished' : (sweepAll && confirmed > 0 ? undefined : 'insufficient_recovery_drops')));
 }
 
 export async function run(params = {}, ctx = {}) {

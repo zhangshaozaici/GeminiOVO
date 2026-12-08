@@ -5,17 +5,12 @@ import type {
   AnchorKind,
   AnchorLeashHost,
   AnchorMeta,
-  ArmReturnIntentOptions,
-  AutonomyObservation,
-  BlockedReturn,
   ClearWorkStateOptions,
   LeashEntry,
   LeashLike,
   LeashScope,
   Point3D,
   Point3DLike,
-  PostThreatReturnProposal,
-  ReturnIntent,
 } from './types.js';
 
 export const ANCHOR_KINDS = Object.freeze({
@@ -27,9 +22,6 @@ export const DEFAULT_LEASH_RADII: Readonly<Record<AnchorKind, number>> = Object.
   work: 12,
   base: 24,
 });
-
-export const RETURN_STABLE_WINDOW_MS = 1500;
-export const RETURN_BLOCKED_COOLDOWN_MS = 3000;
 
 export function isValidPoint(pos: unknown): pos is Point3D {
   return (
@@ -85,8 +77,6 @@ export class AnchorLeashManager {
   declare _host: AnchorLeashHost;
   declare _anchors: Record<AnchorKind, AnchorEntry | null>;
   declare _anchorMeta: Record<AnchorKind, AnchorMeta | null>;
-  declare _returnIntent: ReturnIntent | null;
-  declare _blockedReturn: BlockedReturn | null;
   declare _lastThreatAt: number | null;
   declare _lastDrowningVitalAt: number | null;
 
@@ -94,8 +84,6 @@ export class AnchorLeashManager {
     this._host = host;
     this._anchors = { work: null, base: null };
     this._anchorMeta = { work: null, base: null };
-    this._returnIntent = null;
-    this._blockedReturn = null;
     this._lastThreatAt = null;
     this._lastDrowningVitalAt = null;
   }
@@ -106,17 +94,13 @@ export class AnchorLeashManager {
     }
   }
 
-  clearWorkState({ clearAnchor = true, clearBlocked = true }: ClearWorkStateOptions = {}): void {
+  clearWorkState({ clearAnchor = true }: ClearWorkStateOptions = {}): void {
     if (clearAnchor) {
       this._anchors.work = null;
       this._anchorMeta.work = null;
     }
-    this._returnIntent = null;
     this._lastThreatAt = null;
     this._lastDrowningVitalAt = null;
-    if (clearBlocked) {
-      this._blockedReturn = null;
-    }
   }
 
   setAnchor(kind: AnchorKind | string, anchor: AnchorInput | null | undefined): AnchorEntry | null {
@@ -185,12 +169,6 @@ export class AnchorLeashManager {
     const existed = Boolean(this._anchors[kind]);
     this._anchors[kind] = null;
     this._anchorMeta[kind] = null;
-    if (this._returnIntent?.anchorKind === kind) {
-      this.clearWorkState({ clearAnchor: false, clearBlocked: false });
-    }
-    if (this._blockedReturn?.anchorKind === kind) {
-      this._blockedReturn = null;
-    }
     return existed;
   }
 
@@ -230,18 +208,6 @@ export class AnchorLeashManager {
         if (entry) return { kind, ...entry, pos: copyPoint(entry.pos) };
       }
     }
-    return null;
-  }
-
-  armReturnIntent(_leash: LeashEntry | null | undefined, _opts: ArmReturnIntentOptions = {}): void {
-    // Tier 60 post_threat_return movement reflex is disabled; retain no-op signature for external compatibility.
-    this._returnIntent = null;
-  }
-
-  evaluatePostThreatReturn(obs: AutonomyObservation = {}): PostThreatReturnProposal | null {
-    // Tier 60 only permits zero-lease silent gaze; keep signal sync & null return for compatibility with daemon-core / tests.
-    this._host.syncExternalSignals(obs);
-    this._returnIntent = null;
     return null;
   }
 }

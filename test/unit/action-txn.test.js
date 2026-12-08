@@ -11,13 +11,13 @@ import * as contracts from '../../dist/contracts/index.js';
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, classifyReceipt } from '../../dist/contracts/index.js';
 import { BlockWritePolicy } from '../../dist/policy/block-write-policy.js';
 import * as BodyIndex from '../../dist/body/index.js';
-import * as BodyPortMod from '../../dist/body/body-port.js';
-import { BodyPort } from '../../dist/body/body-port.js';
+import * as BodyPortMod from '../../dist/body/body-port-base.js';
+import { BodyPort } from '../../dist/body/body-port-base.js';
 import { ActionTxnManager, createMutationRecord, deriveOperationContext } from '../../dist/body/action-txn.js';
 import { PlacementVerifier, occupiedByEntity, verifyPlacement } from '../../dist/body/placement-verifier.js';
 import { PlayerSlots, diffSlotSnapshots, extractItemDamage } from '../../dist/body/inventory/player-slots.js';
 import { ContainerMemory } from '../../dist/body/inventory/container-memory.js';
-import { windowTransportMethods } from '../../dist/body/inventory/window-transport.js';
+import { WindowTransport } from '../../dist/body/inventory/window-transport.js';
 import {
   compilePlacementSpec, isPlaceableBlockItem, isTransformToolItem,
   resolveItemToPlacementBlocks, resolveToolTransformSpec, validatePropsAgainstDefs,
@@ -33,7 +33,7 @@ import {
 import { shouldInvalidateContainerMemory } from '../../dist/body/protocol/bot-event-bridge.js';
 import { executeUse } from '../../dist/body/v5/use-executor.js';
 import { executeBlockUse } from '../../dist/body/v5/use/block-and-entity-use.js';
-import { digAndPlaceDriverMethods } from '../../dist/body/v5/dig-and-place-driver.js';
+import { DigAndPlaceDriver } from '../../dist/body/v5/dig-and-place-driver.js';
 import { executeDrop } from '../../dist/body/v5/control-executor.js';
 import { executeWindow, inferCraftingResultSlot } from '../../dist/body/v5/window-executor.js';
 import { MineflayerAdapter } from '../../dist/body/mineflayer-adapter.js';
@@ -364,28 +364,14 @@ test('PlacementVerifier: verifyPlacement/occupiedByEntity, verifyDig split geome
     await assert.rejects(verifier.place({ epoch: 1, pos: p(12, 64, 10), expectedState: 'stone', softYieldSignal: softAc.signal }, () => true), (e) => e instanceof ContractError && e.code === E.INTERRUPTED && e.details?.dispatch === 'notSent' && e.details?.reason === 'yielded_to_owner');
   }
 
-  // Fallback scalar debit mode, invalid footprint, chunkUnload & epoch cleanup
+  // Invalid footprint, chunkUnload & epoch cleanup
   const bareBody = Object.assign(new EventEmitter(), { epoch: 1, inv: { oak_planks: 2 }, seq: 0, dimension: () => 'overworld', authoritativeCount: (n) => bareBody.inv[n] ?? 0, authoritativeInventorySeq: () => bareBody.seq });
   const bareV = new PlacementVerifier(bareBody, { timeoutMs: 35 });
   await assert.rejects(bareV.place({ epoch: 1, pos: p(1, 64, 0), expectedState: 'oak_planks', footprint: [] }, () => {}), { code: E.BAD_ARGUMENT });
-  await assert.rejects(bareV.place({ epoch: 1, pos: p(1, 64, 0), expectedState: 'oak_planks', before: 2, startSeq: 0 }, () => { bareBody.inv.oak_planks--; bareBody.emit('serverInventory', { epoch: 1, seq: 0 }); bareBody.emit('serverBlock', { epoch: 1, pos: p(1, 64, 0), state: 'oak_planks' }); }), { code: E.UNCONFIRMED_EFFECT });
+  await assert.rejects(bareV.place({ epoch: 1, pos: p(1, 64, 0), expectedState: 'oak_planks' }, () => {}), { code: E.UNCONFIRMED_EFFECT });
   bareBody.emit('chunkUnload', { chunkX: 0, chunkZ: 0 }); assert.equal(bareV.isWriteLocked(p(1, 64, 0)), false);
   const heldP = bareV.place({ epoch: 1, pos: p(2, 64, 0), expectedState: 'oak_planks' }, () => {});
   bareBody.epoch = 2; bareBody.emit('epoch', 2); await assert.rejects(heldP, { code: E.UNCONFIRMED_EFFECT });
-  // Multi-cell footprint placement + debit confirmation + rollback invalidation
-  bareBody.inv.oak_door = 2; bareBody.seq = 1;
-  const fp = [
-    { pos: p(3, 64, 0), expectedStates: ['oak_door'], expectedProps: { half: 'lower' }, allowedStateIds: [10] },
-    { pos: p(3, 65, 0), expectedStates: ['oak_door'], expectedProps: { half: 'upper' }, allowedStateIds: [11] },
-  ];
-  const fpDone = bareV.place({ epoch: 2, pos: p(3, 64, 0), expectedState: 'oak_door', expectedItem: 'oak_door', before: 2, startSeq: 1, footprint: fp, receiptScope: () => true }, () => {
-    bareBody.inv.oak_door = 1; bareBody.seq = 2;
-    bareBody.emit('serverInventory', { epoch: 2, seq: 2 });
-    bareBody.emit('serverBlock', { epoch: 2, pos: p(3, 64, 0), state: 'oak_door', stateId: 10, properties: { half: 'lower' } });
-    bareBody.emit('serverBlock', { epoch: 2, pos: p(3, 65, 0), state: 'oak_door', stateId: 11, properties: { half: 'upper' } });
-  });
-  assert.equal((await fpDone).confirmed, true);
-  assert.equal(bareV.activeFencedCount(), 0);
 });
 
 test('BodyPort contract, fall-water arbitration, worldSnapshot/observeBox/threatSample, execute() routing, and FakeBodyAdapter dig/find/use', async () => {
@@ -687,7 +673,7 @@ test('dig-763, input-763, real cutBlock + abortable + installDig763 (Review MF-1
     installDig763(bot, { getEpoch: () => 1, getDimension: () => 'overworld', confirmTimeoutMs: 400 });
     const { terrain, setBlock } = createTerrainFixture(63); setBlock(pos, 'stone');
     const host = {
-      ...digAndPlaceDriverMethods, epoch: 1, profile: { name: 'survival' }, session: { bot, activeDigKeys: new Map(), foregroundAnchors: [] },
+      epoch: 1, profile: { name: 'survival' }, session: { bot, activeDigKeys: new Map(), foregroundAnchors: [] },
       data: { blockLoot: { stone: { drops: [{ item: 'cobblestone' }] } } }, ledger: { item: (s) => (s === 36 ? bot.heldItem : null) },
       terrain: () => terrain, ownAirSupply: () => 300, ownOxygenLevel: () => 20, track: (pr) => Promise.resolve(pr), rawBlock: () => blk,
       workWitness: () => ({ ok: true, witness: { hit: { pos, normal: { x: -1, y: 0, z: 0 }, point: { x: 4, y: 64.5, z: 4.5 } } } }),
@@ -699,7 +685,13 @@ test('dig-763, input-763, real cutBlock + abortable + installDig763 (Review MF-1
     const pv = new PlacementVerifier(Object.assign(new EventEmitter(), { epoch: 1, dimension: () => 'overworld', authoritativeInventorySeq: () => 0, authoritativeCount: () => 0 }), { timeoutMs: 400, digConfirmTimeoutMs: 400 });
     const origW = bot._client.write;
     bot._client.write = (name, data) => { origW(name, data); if (name === 'block_dig' && data.status === 0) queueMicrotask(() => ac.abort(new ContractError(E.INTERRUPTED, 'reflex_preempt'))); };
-    await assert.rejects(host.cutBlock(blk, pos, op, () => {}, pv, {}), (e) => e.details?.effects === FX.CONFIRMED && e.details?.reason === 'aborted_clean');
+    const dnpCut = Object.assign(new DigAndPlaceDriver(host), {
+      workWitness: host.workWitness,
+      miningChoice: host.miningChoice,
+      aimOnWire: host.aimOnWire,
+      coupledDigCells: host.coupledDigCells,
+    });
+    await assert.rejects(dnpCut.cutBlock(blk, pos, op, () => {}, pv, {}), (e) => e.details?.effects === FX.CONFIRMED && e.details?.reason === 'aborted_clean');
     assert.deepEqual([pv.isWriteLocked('4,64,4'), op.mutationRecord.hasPendingMutation(), writes.some((w) => w.type === 'block_dig' && w.data.status === 1)], [false, false, true]);
   }
 
@@ -707,13 +699,17 @@ test('dig-763, input-763, real cutBlock + abortable + installDig763 (Review MF-1
   let added = 0, removed = 0;
   const fakeSig = { aborted: false, addEventListener: (ev) => { if (ev === 'abort') added++; }, removeEventListener: (ev) => { if (ev === 'abort') removed++; } };
   const digHost = {
-    ...digAndPlaceDriverMethods, epoch: 1, data: { blockLoot: { stone: { drops: [{ item: 'cobblestone' }] } } }, rawBlock: () => ({ name: 'stone', stateId: 10, diggable: true }),
+    epoch: 1, data: { blockLoot: { stone: { drops: [{ item: 'cobblestone' }] } } }, rawBlock: () => ({ name: 'stone', stateId: 10, diggable: true }),
     terrain: () => ({ at: () => ({ name: 'stone', stateId: 10, loaded: true, fenced: false, isHazard: false, isWater: false }), isWriteFenced: () => false, surfaceAt: () => 64 }),
     miningChoice: () => ({ ok: true }), approachBlock: async () => ({ ok: true, witness: {} }), ownAirSupply: () => 300, ownOxygenLevel: () => 1, authoritativeCount: () => 0,
-    cutBlock: async (_t, _p, _o, _a, _v, opts) => { const f = opts.afterBreak?.(); if (f) await f(); },
     operation: async (_c, fn) => fn({ bot: { entity: { position: { x: 0.5, y: 64, z: 0.5 } }, heldItem: { name: 'iron_pickaxe' }, entities: {}, registry: { blocksByName: { stone: { diggable: true } } } }, signal: fakeSig, guard: () => {} }),
   };
-  assert.equal((await digHost.digAt(p(1, 64, 0), { collect: false }, () => {}, {})).status, 'ok');
+  const dnpDig = Object.assign(new DigAndPlaceDriver(digHost), {
+    miningChoice: digHost.miningChoice,
+    approachBlock: digHost.approachBlock,
+    cutBlock: async (_t, _p, _o, _a, _v, opts) => { const f = opts.afterBreak?.(); if (f) await f(); },
+  });
+  assert.equal((await dnpDig.digAt(p(1, 64, 0), { collect: false }, () => {}, {})).status, 'ok');
   assert.equal(added, removed);
 });
 
@@ -809,13 +805,18 @@ test('Real wrapper regressions: executeUse/executeBlockUse (#14, W2A-3), execute
   const parentOp = deriveOperationContext({ bot: { _syncWindow: async () => {}, clickWindow: async () => {}, currentWindow: null, inventory: { id: 0, slots: Array(46).fill(null) } }, epoch: 1, signal: new AbortController().signal, guard: () => {}, wait: (pr) => pr, mutationRecord: createMutationRecord() });
   const moveSlots = new Map([[9, srcStack]]);
   const moveHost = {
-    ...windowTransportMethods, epoch: 1, data: { itemsByName: { stone: { stackSize: 64 } } }, session: { bot: parentOp.bot, slotReceipt: 1 }, ledger: { windowGeneration: 1, inventoryStateStale: false },
+    epoch: 1, data: { itemsByName: { stone: { stackSize: 64 } } }, session: { bot: parentOp.bot, slotReceipt: 1 }, ledger: { windowGeneration: 1, inventoryStateStale: false },
     withPinnedWindowClick: async (_s, fn) => fn({ blocked: false, sent: true }), inventoryWaitMs: () => 50,
     syncEvidence: async (_w, childOp) => { syncedOp = childOp; childOp._dispatched = true; },
     waitForCondition: async () => { if (++waits >= 2) { moveSlots.set(10, srcStack); moveSlots.delete(9); } return true; },
     track: (pr) => pr, on: () => {}, off: () => {},
   };
-  await moveHost.moveInventoryStack({ op: parentOp, player: true, window: { id: 0, slots: Object.assign(Array(46).fill(null), { 9: srcStack }), selectedItem: null }, s: moveHost.session, valid: () => true, initialized: () => true, cursor: () => null, slot: (i) => moveSlots.get(i) ?? null }, 9, 10, 4, srcStack, null);
+  const wt = Object.assign(new WindowTransport(moveHost), {
+    withPinnedWindowClick: moveHost.withPinnedWindowClick,
+    inventoryWaitMs: moveHost.inventoryWaitMs,
+    syncEvidence: moveHost.syncEvidence,
+  });
+  await wt.moveInventoryStack({ op: parentOp, player: true, window: { id: 0, slots: Object.assign(Array(46).fill(null), { 9: srcStack }), selectedItem: null }, s: moveHost.session, valid: () => true, initialized: () => true, cursor: () => null, slot: (i) => moveSlots.get(i) ?? null }, 9, 10, 4, srcStack, null);
   assert.ok(syncedOp && parentOp._dispatched === true);
 
   // Review MF-2 + V7-A4 + V7-A6: executeWindow containerDelta + DaemonCore commitment & container_observed persistence (isolated tmpdir, tracePath: null)
@@ -848,7 +849,7 @@ test('Real wrapper regressions: executeUse/executeBlockUse (#14, W2A-3), execute
     epoch: 1, data: { itemsByName: { iron_ingot: { stackSize: 64 } } },
     ledger: { seq: 1, windowGeneration: 7, inventoryStateStale: false, current: { id: 3, window: cWin, containerSlots: cSlots, cursor: null }, item: (i) => pSlots.get(i) ?? null },
     session: { bot: { currentWindow: cWin, inventory: { id: 0 }, game: { dimension: 'overworld' }, clickWindow: async () => {} }, ended: false, slotReceipt: 1, lastOpenedContainer: { epoch: 1, dimension: 'overworld', pos: p(10, 64, 10), windowId: 3, generation: 7 } },
-    inventoryWindow: windowTransportMethods.inventoryWindow, inventoryEvidence: async (_s, pred) => Boolean(pred()), inventoryReady: async () => true,
+    inventoryWindow(...args) { return new WindowTransport(this).inventoryWindow(...args); }, inventoryEvidence: async (_s, pred) => Boolean(pred()), inventoryReady: async () => true,
     operation: async (_c, fn) => fn(deriveOperationContext({ bot: wDrv.session.bot, epoch: 1, signal: new AbortController().signal, guard: () => {}, wait: (pr) => pr, mutationRecord: createMutationRecord() })),
     moveInventoryStack: async (_s, from, to, count, src) => {
       const rem = src.count - count;

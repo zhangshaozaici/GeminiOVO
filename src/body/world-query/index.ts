@@ -58,8 +58,6 @@ export * from './section-index.js';
 export * from './tool-snapshot.js';
 export * from './threat-sample.js';
 export type * from './types.js';
-export { classifyBlockExposure } from './exposure-filter.js';
-export { BoundedMatchHeap, clusterMatches, clusterMatchesAsync } from './cluster-search.js';
 
 export type WorldQueryResult = Array<BlockMatch | ClusterMatch> & {
   coverage?: QueryCoverage;
@@ -246,7 +244,7 @@ function expandSingleTag(tag: string, blocksByName: Readonly<Record<string, unkn
 /**
  * Expands block names and #tag patterns (#ores, #logs, #fluids, #stations, #beds) into unique registry names.
  */
-export function expandBlockPatterns(
+function expandBlockPatterns(
   patterns: Iterable<string>,
   blocksByName: Readonly<Record<string, unknown>> | null = null,
 ): string[] {

@@ -115,8 +115,3 @@ export const DISPLAY_FAMILY_MAP: Readonly<Record<string, string>> = deepFreezeOb
   }
   return map;
 })());
-
-export function resolveDisplayFamily(name: unknown): string | null {
-  const clean = stripNamespace(name);
-  return clean && hasOwn(DISPLAY_FAMILY_MAP, clean) ? DISPLAY_FAMILY_MAP[clean] : null;
-}

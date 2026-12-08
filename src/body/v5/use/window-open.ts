@@ -44,7 +44,7 @@ export function entityWindowFamily(name: string | null | undefined): string | nu
   return name;
 }
 
-export function closeAmbiguousWindow(
+function closeAmbiguousWindow(
   driver: UseDriverLike,
   bot: ConnectedMineflayerBotLike,
   windowOpened: ActionTxnWindowOpened | null | undefined
@@ -65,7 +65,7 @@ export function closeAmbiguousWindow(
   }
 }
 
-export async function prepareWindowOpenSafety(
+async function prepareWindowOpenSafety(
   driver: UseDriverLike,
   op: UseOpLike,
   {

@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ERROR_CODES as E, SURVIVAL_KNOWLEDGE_CARDS, SURVIVAL_RULES_1201, isOreYDeviated, resolveOreYBand } from '../../dist/contracts/index.js';
+import { ERROR_CODES as E, SURVIVAL_RULES_1201, isOreYDeviated, resolveOreYBand } from '../../dist/contracts/index.js';
 import {
   DEFAULT_LOCAL_PROFILE,
   DaemonCore,
@@ -23,8 +23,6 @@ import {
   startDefaultUdpLanListener,
   validateProfile,
 } from '../../dist/daemon/index.js';
-import { DEFAULT_ADVISORY_MAX_BYTES, KnowledgeAdvisor } from '../../dist/daemon/knowledge-advisor.js';
-import { MAX_HABITS } from '../../dist/daemon/memory-store.js';
 import { StopLatch } from '../../dist/body/autonomy-stack.js';
 import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { PLAYBOOK_MODULES, createHelpers } from '../../dist/runner/playbooks/index.js';
@@ -154,18 +152,6 @@ test('resolveWorldKey binds loopback LAN stably and MemoryStore persists layers,
   assert.equal(cm.status, 'open');
   assert.throws(() => st.fulfillCommitment('w1', cm.id, {}), /verified inventory_delta/i);
   assert.equal(st.fulfillCommitment('w1', cm.id, { inventory_delta: { wheat: -8 } }).status, 'fulfilled');
-
-  for (let i = 0; i < MAX_HABITS + 10; i++) {
-    hNow += 100;
-    st.recordHabitHit('p1', `card_${i}`, { isFailure: i % 2 === 0, dimension: 'overworld', now: hNow });
-  }
-  const charMem = st.getCharacterSync('p1');
-  assert.equal(Object.keys(charMem.habits).length, MAX_HABITS);
-  const targetCard = `card_${MAX_HABITS + 5}`;
-  assert.ok(charMem.habits[targetCard]);
-  assert.equal(st.forget({ profile: 'p1', id: targetCard, scope: 'character' }).forgotten, true);
-  assert.equal(Object.hasOwn(st.getCharacterSync('p1').habits, targetCard), false);
-  assert.equal(st.recordHabitHit('p1', targetCard, { isFailure: true, now: hNow + 1000 }), null);
   await st.flush();
 });
 
@@ -399,48 +385,12 @@ test('ProjectManager enforces milestone caps, edge-triggered decision_needed/wai
   assert.equal(pm.evaluateWait({ now })?.kind, 'timer');
 });
 
-test('KnowledgeAdvisor enforces <=180B budget, cooldown, lesson priority, DaemonCore dimension delivery, and gather regenMinFood', async (t) => {
-  assert.equal(SURVIVAL_KNOWLEDGE_CARDS.length, 20);
+test('SURVIVAL_RULES_1201, character lesson knowledge_search, and gather regenMinFood', async (t) => {
   assert.equal(SURVIVAL_RULES_1201.REGEN_MIN_FOOD, 18);
   assert.equal(resolveOreYBand('deepslate_diamond_ore')?.bestY, -59);
   assert.deepEqual([isOreYDeviated('diamond', 12, 'overworld')?.deviated, isOreYDeviated('diamond', -58, 'overworld')?.deviated], [true, false]);
 
-  let now = 1_000_000;
-  const advisor = new KnowledgeAdvisor({ clock: () => now });
-  const deathAdv = advisor.advise({ eventType: 'death', snapshot: { dimension: 'overworld', pos: { x: 0, y: 64, z: 0 }, health: 0, food: 10 }, epoch: 1, now });
-  assert.ok(deathAdv?.some((a) => a.id === 'starter_death_recovery'));
-  assert.ok(Buffer.byteLength(JSON.stringify(deathAdv), 'utf8') <= DEFAULT_ADVISORY_MAX_BYTES);
-  assert.equal(advisor.advise({ eventType: 'death', snapshot: { dimension: 'overworld', pos: { x: 0, y: 64, z: 0 }, health: 0, food: 10 }, epoch: 1, now: now + 5_000 }), undefined);
-
-  const lavaAdv = advisor.advise({ eventType: 'vital_emergency', hazard: 'lava', snapshot: { dimension: 'overworld', pos: { x: 0, y: -50, z: 0 }, health: 8, food: 18 }, epoch: 1, now });
-  assert.ok(lavaAdv?.some((a) => a.id === 'mining_lava_safety'));
-  assert.ok(Buffer.byteLength(JSON.stringify(lavaAdv), 'utf8') <= DEFAULT_ADVISORY_MAX_BYTES);
-
-  const oreAdv = advisor.advise({
-    eventType: 'decision_needed', playbook: 'gather', params: { target: 'diamond_ore' }, failureReason: 'no_targets_found',
-    snapshot: { dimension: 'overworld', pos: { x: 10, y: 12, z: 10 }, health: 20, food: 20 }, epoch: 1, now,
-  });
-  assert.ok(oreAdv?.some((a) => a.id === 'mining_y_distribution_1201') && oreAdv[0].tip.includes('-59'));
-  assert.ok(Buffer.byteLength(JSON.stringify(oreAdv), 'utf8') <= DEFAULT_ADVISORY_MAX_BYTES);
-
-  const toolAdv = advisor.advise({ eventType: 'queue_paused', failureReason: 'needs_tool', snapshot: { dimension: 'overworld', pos: { x: 0, y: 64, z: 0 }, health: 20, food: 20 }, epoch: 1, now });
-  assert.ok(toolAdv?.some((a) => a.id === 'starter_tools_progression'));
-
-  const lessonAdv = new KnowledgeAdvisor().advise({
-    eventType: 'dimension',
-    snapshot: { dimension: 'the_nether', pos: { x: 0, y: 64, z: 0 }, equipment: {} },
-    tactical: { dimension: 'the_nether', hasGoldArmor: false },
-    characterMemory: {
-      lessons: [{ id: 'lesson_nether_lava', kind: 'lesson', text: '进下界先带抗火药水与圆石护门', tags: ['the_nether', 'dimension'] }],
-      habits: {},
-      forgottenIds: ['nether_portal_survival'],
-    },
-    epoch: 2,
-    now: 5000,
-  });
-  assert.deepEqual(lessonAdv.map((a) => [a.id, a.src]), [['lesson_nether_lava', 'lesson']]);
-
-  // Isolated DaemonCore dimension advisory & knowledge_search fusion
+  // Isolated DaemonCore character.lessons knowledge_search
   const memDir = await withTempDir(t, 'gemini-ovo-ka-');
   const body = new FakeBodyAdapter({ dimension: 'overworld', pos: { x: 0, y: 64, z: 0 } });
   const core = new DaemonCore({ body, profiles: ['local'], memoryDir: memDir, tracePath: null });
@@ -451,20 +401,14 @@ test('KnowledgeAdvisor enforces <=180B budget, cooldown, lesson priority, Daemon
     action: 'remember', scope: 'character', id: 'lesson_diamond_branch', kind: 'lesson',
     text: '钻石鱼骨矿道优先留备用铁镐', tags: ['diamond', '钻石'],
   });
-  await core.call('memory', { action: 'forget', scope: 'character', id: 'mining_y_distribution_1201' });
+  await core.call('memory', {
+    action: 'remember', scope: 'character', id: 'lesson_old', kind: 'lesson',
+    text: '过时钻石提示', tags: ['diamond', '钻石'],
+  });
+  await core.call('memory', { action: 'forget', scope: 'character', id: 'lesson_old' });
   const search = await core.call('memory', { action: 'knowledge_search', query: '钻石', limit: 5 });
-  assert.deepEqual([search.results[0].id, search.results[0].source], ['lesson_diamond_branch', 'character_lesson']);
-  assert.equal(search.results.some((r) => r.id === 'mining_y_distribution_1201'), false);
-
-  const beforeSeq = core.events.rows.at(-1)?.event?.seq ?? 0;
-  body.worldDimension = 'the_nether';
-  body.emit('lifecycle', { epoch: core.epoch, type: 'dimension', dimension: 'the_nether' });
-  await new Promise((r) => setTimeout(r, 30));
-  const decision = core.events.rows.filter((r) => r.event.seq > beforeSeq).map((r) => r.event)
-    .find((e) => e.type === 'decision_needed' && e.trigger === 'dimension');
-  assert.ok(decision?.advisories?.some((a) => a.id === 'nether_portal_survival'));
-  assert.ok(Buffer.byteLength(JSON.stringify(decision.advisories), 'utf8') <= DEFAULT_ADVISORY_MAX_BYTES);
-  assert.ok(core.memoryStore.getCharacterSync('local').habits.nether_portal_survival?.shown >= 1);
+  assert.deepEqual([search.results[0].id, search.results[0].source, search.total_cards], ['lesson_diamond_branch', 'character_lesson', 0]);
+  assert.equal(search.results.some((r) => r.id === 'lesson_old'), false);
 
   // gather playbook respects regenMinFood (18) when injured and safe
   let eaten = false;

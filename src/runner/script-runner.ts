@@ -730,7 +730,7 @@ export class ScriptRunner {
     const phases: Record<string, unknown> = { action_gaps_ms: actionGapsMs };
     const controller=new AbortController();
     let api_calls=0, write_calls=0, read_calls=0, say_calls=0;
-    let stdout='', returned: unknown = null, outOmitted=0, outLines=0, retOmitted=0;
+    let stdout='', returned: unknown = null, lastCheckpoint: unknown = undefined, outOmitted=0, outLines=0, retOmitted=0;
     let effects: string = FX.CONFIRMED, inFlightWrite: InFlightWrite | null = null, terminal: TerminalState | null = null, draining=false, queue: Promise<void> = Promise.resolve(), lastFinish: number | undefined;
     let nonConfirmedWrites=0, writeFenced=false;
     const fencedBlockCells = new Map<string, { op: RunnerOpContext; trackedByVerifier: boolean }>();
@@ -1191,12 +1191,19 @@ export class ScriptRunner {
         return;
       }
       if (terminal || draining) return;
-      if (frame?.type==='ready' || frame?.type==='heartbeat' || frame?.type==='progress') {
+      if (frame?.type==='ready') {
         armIdleTimer(); return;
       }
       if (frame.type==='stdout') {
         armIdleTimer();
         stdout+=frame.text.slice(0,LIMITS.STDOUT_MAX_CHARS-stdout.length); return;
+      }
+      if (frame.type==='checkpoint') {
+        armIdleTimer();
+        if (typeof frame.dataJson==='string' && frame.dataJson.length<=65536) {
+          try { lastCheckpoint=JSON.parse(frame.dataJson); } catch { /* ignore: malformed checkpoint JSON frame */ }
+        }
+        return;
       }
       if (frame.type==='call') {
         phases.first_rpc_ms??=performance.now()-start;
@@ -1326,7 +1333,7 @@ export class ScriptRunner {
         ...(firstBlocker && { first_blocker:firstBlocker }),
         ...(unconfirmedCoords.length && { unconfirmed:[...unconfirmedCoords], unconfirmed_count:unconfirmedSeen.size }),
       };
-      const result: Record<string, unknown> = {...finalTerminal,elapsed_ms:Math.round(performance.now()-start),api_calls,effects,stdout,stderr:ledger.render(),returned,truncated};
+      const result: Record<string, unknown> = {...finalTerminal,elapsed_ms:Math.round(performance.now()-start),api_calls,effects,stdout,stderr:ledger.render(),returned,truncated,...(lastCheckpoint!==undefined&&{lastCheckpoint})};
       return Object.defineProperties(result,{
         phases:{value:phases},
         compactEligible:{value:compactEligible},

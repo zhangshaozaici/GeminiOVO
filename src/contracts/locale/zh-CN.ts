@@ -95,19 +95,3 @@ export const RESOURCE_CATEGORY_LABELS_ZH: Readonly<Record<string, string>> = Obj
   wood: '木材',
   torch: '火把',
 });
-
-/**
- * Structured Chinese survival and LAN connection hints (launcher-agnostic, MC Java 1.20.1).
- */
-export const SURVIVAL_ERROR_HINTS_ZH: Readonly<Record<string, string>> = Object.freeze({
-  NOT_CONNECTED: '未连接 MC 1.20.1 服务器或局域网世界，请先调用 connect。',
-  AUTH_FAILED: '认证失败：请确认离线模式或账号配置匹配。',
-  TIMEOUT: '操作超时：请检查本地服务/局域网端口及区块加载。',
-  OUT_OF_REACH: '目标超出交互距离，请先靠近工作面。',
-  NO_PATH: '当前地形无法安全寻路，可调整预算或先清障。',
-  OBJECTIVE_BLOCKED: '生存目标受阻，请按回执补足工具/材料或解除障碍。',
-  UNCONFIRMED_EFFECT: '写操作未获服务端确认，请先 observe 核对现场。',
-  BODY_BUSY: '身体正在执行其他写操作或保护反射，请稍后重试。',
-  PROTECTED_REGION: '目标位于受保护区域或地标内，禁止改动。',
-  LAN_CONNECT_HINT: '请在 MC 1.20.1 开启“对局域网开放”并核对主机与端口。',
-});

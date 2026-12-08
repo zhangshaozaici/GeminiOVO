@@ -51,8 +51,9 @@ export interface EngineStdoutFrame {
   text: string;
 }
 
-export interface EngineHeartbeatFrame {
-  type: 'heartbeat' | 'progress';
+export interface EngineCheckpointFrame {
+  type: 'checkpoint';
+  dataJson: string;
 }
 
 export interface EngineDoneFrame {
@@ -79,9 +80,9 @@ export interface EngineQuiescedFrame {
 export type EngineHostToWorkerFrame = EngineStartFrame | EngineReplyFrame;
 export type EngineWorkerToHostFrame =
   | EngineReadyFrame
-  | EngineHeartbeatFrame
   | EngineCallFrame
   | EngineStdoutFrame
+  | EngineCheckpointFrame
   | EngineDoneFrame
   | EngineQuiescedFrame;
 export type EngineFrame = EngineHostToWorkerFrame | EngineWorkerToHostFrame;

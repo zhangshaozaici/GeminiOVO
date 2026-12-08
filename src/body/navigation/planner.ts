@@ -13,7 +13,6 @@ import {
   type PrefixEdgeLike,
   type PrefixWitness,
 } from './prefix-policy.js';
-import type { RegionPosLike, RegionRouteHint, RegionWaypoint } from './region-graph.js';
 import type { NavEdgeLike, RouteSpec, RouteStateLike, StancePos, TerrainCellDesc, TerrainViewLike } from './types.js';
 import type { DenialRecord, DigPriceResult, InitializedMoveState, NavEdgeInstance } from './movements-host.js';
 import type { StartMoveState } from './route-policy.js';
@@ -23,7 +22,7 @@ const SLICE_MS = 3;
 const MAX_LABELS = 24000;
 const H_WEIGHT = 1.35;
 const STAGE = 'unified';
-export const BARITONE_COEFFICIENTS = Object.freeze([1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 10.0]);
+const BARITONE_COEFFICIENTS = Object.freeze([1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 10.0]);
 
 export interface PlannerVec3 {
   x: number;
@@ -35,7 +34,6 @@ export interface PlannerEdgeLike extends RouteStateLike {
   from?: StancePos | null;
   motion?: string;
   primitive?: string;
-  parkour?: unknown;
   bridge?: unknown;
   foothold?: unknown;
   occupied?: boolean;
@@ -107,7 +105,6 @@ export interface PlannerMovesLike {
   digConfirmTailMs?: number | null;
   airSupply?: number | null;
   oxygenLevel?: number | null;
-  graph?: { identify: (pos: PlannerVec3) => RegionPosLike | null };
   initial?: (start: StartMoveState | PlannerEdgeLike) => InitializedMoveState;
   neighbors: (p: InitializedMoveState | PlannerEdgeLike) => Iterable<NavEdgeInstance | PlannerEdgeLike | null | undefined>;
   terrainFor?: (p: PlannerEdgeLike) => PlannerTerrainLike;
@@ -136,6 +133,7 @@ export interface PlannerGoalLike {
   kind?: string;
   combat?: boolean;
   selection?: string;
+  preScreenedCount?: () => number | null;
   point?: PlannerVec3;
   targets?: readonly PlannerVec3[];
   radius?: number;
@@ -149,13 +147,6 @@ export interface PlannerGoalLike {
   isEnd?: (p: PlannerVec3, t: PlannerTerrainLike) => boolean;
   match: (p: PlannerEdgeLike, t: PlannerTerrainLike) => PlannerMatch;
   matchSteps?: ((p: PlannerEdgeLike, t: PlannerTerrainLike) => Iterator<{ id: string } | null | undefined>) | null;
-}
-
-export interface PlannerRegionsLike {
-  observe: (from: RegionPosLike, edge: PlannerEdgeLike) => void;
-  indexLoadedSurface?: (terrain: PlannerTerrainLike, start: RegionPosLike, target: RegionPosLike, now: () => number, deadline: number) => number;
-  routeHint?: (start: RegionPosLike, target: RegionPosLike, now: () => number, deadline: number) => RegionRouteHint | null;
-  hint: (start: RegionPosLike, target: RegionPosLike, now: () => number, deadline: number) => RegionWaypoint | null;
 }
 
 export interface PlanEdits {
@@ -235,13 +226,12 @@ export interface TripPlannerOptions {
   onSearch?: (event: { stage: string; status: string; expanded: number; searches: number }) => void;
   onSlice?: (elapsedMs: number) => void;
   deadlineMs?: number;
-  regions?: PlannerRegionsLike | null;
+  getDeadlineMs?: () => number;
 }
 
 export interface PlanCallOptions {
   prefix?: boolean;
   allowEditPrefix?: boolean;
-  skipRegionObserve?: boolean;
   invalid?: () => boolean;
   stopped?: () => boolean;
   triedExit?: (from: StancePos | null | undefined, to: StancePos) => boolean;
@@ -340,10 +330,10 @@ export class TripPlanner {
   onSearch?: (event: { stage: string; status: string; expanded: number; searches: number }) => void;
   onSlice?: (elapsedMs: number) => void;
   deadlineMs: number;
-  regions?: PlannerRegionsLike | null;
+  getDeadlineMs?: () => number;
   clock: () => number;
 
-  constructor({ spec, timing, now, guard, onSearch, onSlice, deadlineMs = Infinity, regions }: TripPlannerOptions) {
+  constructor({ spec, timing, now, guard, onSearch, onSlice, deadlineMs = Infinity, getDeadlineMs }: TripPlannerOptions) {
     this.spec = spec;
     this.timing = timing;
     this.now = now;
@@ -351,7 +341,7 @@ export class TripPlanner {
     this.onSearch = onSearch;
     this.onSlice = onSlice;
     this.deadlineMs = deadlineMs;
-    this.regions = regions;
+    this.getDeadlineMs = getDeadlineMs;
     this.clock = () => performance.now();
   }
 
@@ -359,14 +349,15 @@ export class TripPlanner {
     start: PlannerEdgeLike,
     moves: PlannerMovesLike,
     goal: PlannerGoalLike,
-    { prefix = false, allowEditPrefix = true, skipRegionObserve = false, invalid = () => false, stopped = () => false, triedExit = () => false }: PlanCallOptions = {}
+    { prefix = false, allowEditPrefix = true, invalid = () => false, stopped = () => false, triedExit = () => false }: PlanCallOptions = {}
   ): Promise<PlannerResult> {
     const { timing, spec, clock, now } = this;
     const terrainEdit = spec.maxBreak > 0 || spec.maxPlace > 0;
     const battle = goal.kind === 'engage' && goal.combat !== false;
     const wallStart = now(), cpuStart = timing.cpuMs;
     const primaryTimeoutMs = battle ? 350 : Math.min(800, spec.searchTimeoutMs);
-    const wallEnd = Math.min(this.deadlineMs, wallStart + (battle ? 350 : spec.searchTimeoutMs));
+    const effectiveDeadline = () => (typeof this.getDeadlineMs === 'function' ? this.getDeadlineMs() : this.deadlineMs);
+    const wallEnd = Math.min(effectiveDeadline(), wallStart + (battle ? 350 : spec.searchTimeoutMs));
     const cpuEnd = cpuStart + (battle ? 300 : spec.searchTimeoutMs);
     const anchored = moves.initial?.(start) ?? start;
     const upper = Math.max(1, goal.upperBound(moves.terrain), terrainEdit ? goal.maxCoverage ?? 1 : 0);
@@ -378,54 +369,13 @@ export class TripPlanner {
           ? { x: nearRef.x, y: guideY, z: nearRef.z }
           : { ...anchored, y: guideY })
         : null);
-    const guideTarget = gRef ? moves.graph?.identify({ x: Math.floor(gRef.x), y: gRef.y, z: Math.floor(gRef.z) }) ?? null : null;
-    const portalBudgetMs = Math.max(0, Math.min(2.5, wallEnd - now()));
-    if (guideTarget && this.regions && typeof this.regions.indexLoadedSurface === 'function' && distance(anchored, guideTarget) >= 16) {
-      this.regions.indexLoadedSurface(moves.terrain, anchored, guideTarget, clock, clock() + Math.min(1.5, portalBudgetMs));
-    }
-    const portal: RegionRouteHint | RegionWaypoint | null = guideTarget && this.regions
-      ? (this.regions.routeHint
-        ? this.regions.routeHint(anchored, guideTarget, clock, clock() + portalBudgetMs)
-        : this.regions.hint(anchored, guideTarget, clock, clock() + portalBudgetMs))
-      : null;
-    const portalWaypoints: readonly RegionWaypoint[] = portal && 'waypoints' in portal && Array.isArray(portal.waypoints) && portal.waypoints.length
-      ? portal.waypoints
-      : portal?.from && portal?.to
-        ? [{ from: portal.from, to: portal.to, kind: portal.kind }]
-        : [];
-    const waypointSuffixDist: number[] = new Array(portalWaypoints.length).fill(0);
-    if (portalWaypoints.length && gRef) {
-      let acc = distance(portalWaypoints[portalWaypoints.length - 1].to, gRef);
-      for (let i = portalWaypoints.length - 1; i >= 0; i--) {
-        const wp = portalWaypoints[i];
-        const span = distance(wp.from, wp.to);
-        waypointSuffixDist[i] = span + acc;
-        if (i > 0) acc += span + distance(portalWaypoints[i - 1].to, wp.from);
-      }
-    }
     const pace = moves.sprintAvailable ? 1000 / 5.612 + 10 : 1000 / 4.317 + 35;
     const rock = spec.mode === 'wilderness' && (goal.selection === 'first' || goal.selection === 'work_local')
       ? estimateBuriedRockPace(moves, anchored, goal, gRef)
       : 0;
     const h = (p: PlannerEdgeLike): number => {
       const dy = gRef ? gRef.y - p.y : 0;
-      let lb = Math.max(goal.lowerBound(p), goal.kind === 'surface' ? dy : 0);
-      if (portalWaypoints.length && gRef) {
-        const dGoal = distance(p, gRef);
-        // Pick the earliest waypoint along the chain whose remaining distance to goal is strictly less than dGoal.
-        let activeIdx = -1;
-        for (let i = 0; i < portalWaypoints.length; i++) {
-          if (waypointSuffixDist[i] + 1.5 < dGoal) {
-            activeIdx = i;
-            break;
-          }
-        }
-        if (activeIdx >= 0) {
-          const wp = portalWaypoints[activeIdx];
-          const viaPortal = distance(p, wp.from) + waypointSuffixDist[activeIdx];
-          lb = Math.max(lb, Math.min(viaPortal, lb + Math.min(4, Math.max(0, viaPortal - dGoal) * 0.25)));
-        }
-      }
+      const lb = Math.max(goal.lowerBound(p), goal.kind === 'surface' ? dy : 0);
       const grade = (dy > 0 ? 160 : 120) + rock;
       return (lb * (pace + rock) + Math.min(lb, Math.abs(dy)) * grade) * H_WEIGHT;
     };
@@ -437,6 +387,40 @@ export class TripPlanner {
       const info = moves.failureInfo?.();
       return { kind: 'failure', reason, ...(subCause && { subCause }), ...(info?.[0] === reason && info[1]?.pos && { blocker: info[1].pos }) };
     };
+
+    // Fast-fail for read-only work face goals when preScreenWorkStances proved 0 grounded/climbable stances exist
+    // and the target neighborhood contains no swimmable water fallback.
+    if (
+      !battle &&
+      !terrainEdit &&
+      spec.maxBreak === 0 &&
+      spec.maxPlace === 0 &&
+      goal.kind === 'face' &&
+      !moves.terrain?._hasEdits &&
+      typeof goal.preScreenedCount === 'function' &&
+      goal.preScreenedCount() === 0
+    ) {
+      const targetList = Array.isArray(goal.targets) ? goal.targets : [];
+      let hasWaterNear = false;
+      if (spec.allowWater && moves.terrain && typeof moves.terrain.at === 'function') {
+        outerWater: for (const ref of targetList) {
+          const rx = Math.floor(ref.x), ry = Math.floor(ref.y), rz = Math.floor(ref.z);
+          for (let dx = -3; dx <= 3; dx++) {
+            for (let dz = -3; dz <= 3; dz++) {
+              for (let dy = -3; dy <= 2; dy++) {
+                const b = moves.terrain.at({ x: rx + dx, y: ry + dy, z: rz + dz });
+                if (b?.isWater || b?.isWaterVolume) { hasWaterNear = true; break outerWater; }
+              }
+            }
+          }
+        }
+      }
+      if (!hasWaterNear) {
+        const out = failure('no_path');
+        notify('failure');
+        return withPlanMeta(out, { stats: { offered: 0, admitted: 0, evicted: 0, expanded: 0, passes: 1 } });
+      }
+    }
 
     // Conservative Unreachable Early-Exit for fully loaded sealed point targets.
     if (
@@ -560,14 +544,12 @@ export class TripPlanner {
         dominates,
         maxBucket,
         onEvict: (k) => frontierTracker.remove(k),
-        ...(portal && { tieBreak: (p) => distance(p, portal.from) }),
       });
 
       const passState: {
         best: { node: PlannerNode; match: PlannerMatch } | null;
         first: { at: number; cpu: number; g: number } | null;
         checking: { node: PlannerNode; ids: string[]; iter: Iterator<{ id: string } | null | undefined> } | null;
-        portalNode: PlannerNode | null;
         outcome: PlanOutcome | null;
         witness: PrefixWitness | null;
         seekContinuation: boolean;
@@ -575,7 +557,6 @@ export class TripPlanner {
         best: null,
         first: null,
         checking: null,
-        portalNode: null,
         outcome: null,
         witness: null,
         seekContinuation: false,
@@ -623,8 +604,6 @@ export class TripPlanner {
         const cls = classifyPrefixEdge(p, passMoves.spec ?? spec);
         node.unwritten = (parent.unwritten ?? !parent.parent) && cls.dry;
         node.prefixable = (parent.prefixable ?? !parent.parent) && cls.prefixable;
-        if (node.unwritten && portal && p.from && stanceBucket(p.from) === stanceBucket(portal.from) &&
-            stanceBucket(p) === stanceBucket(portal.to)) passState.portalNode = node;
         recordBestSoFar(node);
         if (node.prefixable) frontierTracker.offer(node);
         else frontierTracker.remove(node.key);
@@ -656,9 +635,6 @@ export class TripPlanner {
         (search.open.indices.has(node.key) || search.active === node) &&
         !triedExit(node.data.from, node.data)
       );
-      const portalCut = () => portal && passState.portalNode && search.best.get(passState.portalNode.key) === passState.portalNode
-        ? segment(passState.portalNode, { kind: 'portal', portal: portal.kind })
-        : null;
       const bestSoFarCut = ({ allowSafePlace = true, allowClosedCut = true, dryOnly = false }: { allowSafePlace?: boolean; allowClosedCut?: boolean; dryOnly?: boolean } = {}) => {
         for (let idx = 0; idx < BARITONE_COEFFICIENTS.length; idx++) {
           const cand = bestSoFar[idx];
@@ -702,8 +678,6 @@ export class TripPlanner {
           h(cut.path[0]) <= startH) ? cut : null;
       };
       const liveEntrance = (onBudget = false, allowCut = true) => {
-        const directed = portalCut();
-        if (directed) return directed;
         let options = frontierTracker.candidates(checked, search.active, { dryOnly: !onBudget && !allowCut });
         if (onBudget && options.length === 0 && search.open.items.length > 0) {
           let bestOpen: PlannerNode | null = null;
@@ -764,7 +738,7 @@ export class TripPlanner {
           if (curNow >= passWallEnd || cpu >= passCpuEnd || search.order >= MAX_LABELS) {
             passState.outcome = passState.best ? select(false) : passFailure(
               'search_budget',
-              curNow >= this.deadlineMs ? 'trip_deadline' : curNow >= passWallEnd ? 'plan_wall' : cpu >= passCpuEnd ? 'plan_work' : 'label_limit'
+              curNow >= effectiveDeadline() ? 'trip_deadline' : curNow >= passWallEnd ? 'plan_wall' : cpu >= passCpuEnd ? 'plan_work' : 'label_limit'
             );
             break;
           }
@@ -780,15 +754,11 @@ export class TripPlanner {
               const node = next.offered;
               if (node && search.best.get(node.key) === node) {
                 consider(node);
-                if (this.regions && !skipRegionObserve && !node.data.changes?.size && node.data.from && !node.data.occupied) {
-                  this.regions.observe(node.data.from, node.data);
-                }
                 if (passState.seekContinuation) {
                   const canCutNow = allowEditPrefix && (curNow - wallStart) >= primaryTimeoutMs;
-                  const shouldBreak = (passState.portalNode === node && Boolean(portalCut())) ||
-                    (checked(node) && (canCutNow
-                      ? Boolean(entranceCut(node))
-                      : Boolean(node.parent?.parent && node.parent.unwritten && (() => { const c = entranceCut(node, false); return Boolean(c && !c.path.some(edgeHasEdit)); })())));
+                  const shouldBreak = checked(node) && (canCutNow
+                    ? Boolean(entranceCut(node))
+                    : Boolean(node.parent?.parent && node.parent.unwritten && (() => { const c = entranceCut(node, false); return Boolean(c && !c.path.some(edgeHasEdit)); })()));
                   if (shouldBreak) { forceClock = true; break; }
                 }
               }

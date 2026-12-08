@@ -192,21 +192,14 @@ function makeBlockPosVec(pos: Vec3Like): Vec3 {
 /**
  * Resolves the protocol block face (0..5) and performs lookAt when `forceLook !== 'ignore'`.
  */
-export async function resolveDigFace(
+async function resolveDigFace(
   bot: MineflayerBotLike,
   block: BlockLike,
-  forceLook: boolean | 'ignore' = true,
+  forceLook = true,
   digFace: DigFaceInput = 'auto',
 ): Promise<{ face: number }> {
   const bPos = makeBlockPosVec(block.position);
   let face = 1;
-
-  if (forceLook === 'ignore') {
-    if (typeof digFace === 'object' && digFace !== null) {
-      face = normalToFace(digFace);
-    }
-    return { face };
-  }
 
   if (typeof digFace === 'object' && digFace !== null && (digFace.x || digFace.y || digFace.z)) {
     face = normalToFace(digFace);
@@ -413,8 +406,8 @@ export function createDig763Controller(bot: MineflayerBotLike, options: Dig763Op
     let startSeq: number | null = null;
     let finishSeq: number | null = null;
     let cancelSeq: number | null = null;
-    let swingInterval: ReturnType<typeof setInterval> | null = null;
-    let mediumCheckInterval: ReturnType<typeof setInterval> | null = null;
+    let swingTimer: ReturnType<typeof setTimeout> | null = null;
+    let mediumCheckTimer: ReturnType<typeof setTimeout> | null = null;
     let waitTimeout: ReturnType<typeof setTimeout> | null = null;
     let confirmTimer: ReturnType<typeof setTimeout> | null = null;
     let listenersCleaned = false;
@@ -441,13 +434,13 @@ export function createDig763Controller(bot: MineflayerBotLike, options: Dig763Op
     };
 
     const clearDigTimers = () => {
-      if (swingInterval) {
-        clearInterval(swingInterval);
-        swingInterval = null;
+      if (swingTimer) {
+        clearTimeout(swingTimer);
+        swingTimer = null;
       }
-      if (mediumCheckInterval) {
-        clearInterval(mediumCheckInterval);
-        mediumCheckInterval = null;
+      if (mediumCheckTimer) {
+        clearTimeout(mediumCheckTimer);
+        mediumCheckTimer = null;
       }
       if (waitTimeout) {
         clearTimeout(waitTimeout);
@@ -851,31 +844,43 @@ export function createDig763Controller(bot: MineflayerBotLike, options: Dig763Op
       let initialInWater = isWaterBlock(getEyeBlock ? getEyeBlock.call(bot) : undefined);
 
       bot.swingArm?.();
-      swingInterval = setInterval(() => {
+      const scheduleSwing = () => {
         if (state !== DIG_STATES.STARTED) return;
-        bot.swingArm?.();
-      }, swingIntervalMs);
-      swingInterval.unref?.();
+        swingTimer = setTimeout(() => {
+          swingTimer = null;
+          if (state !== DIG_STATES.STARTED) return;
+          bot.swingArm?.();
+          scheduleSwing();
+        }, swingIntervalMs);
+        swingTimer.unref?.();
+      };
+      scheduleSwing();
 
       // Sample onGround / underwater eye state every tick (50ms), decoupled from 350ms arm swing.
       if (plannedDelayMs > 0) {
-        mediumCheckInterval = setInterval(() => {
+        const scheduleMediumCheck = () => {
           if (state !== DIG_STATES.STARTED) return;
-          const curNotOnGround = bot.entity?.onGround === false;
-          const curInWater = isWaterBlock(getEyeBlock ? getEyeBlock.call(bot) : undefined);
-          if ((curNotOnGround && !initialNotOnGround) || (curInWater && !initialInWater)) {
-            initialNotOnGround = initialNotOnGround || curNotOnGround;
-            initialInWater = initialInWater || curInWater;
-            const recomputed = typeof bot.digTime === 'function' ? bot.digTime(block) : computeDigTime(block);
-            if (Number.isFinite(recomputed) && recomputed > plannedDelayMs) {
-              plannedDelayMs = Math.min(recomputed, plannedDelayMs * 5 + 200);
-              const rem = Math.max(50, plannedDelayMs - (performance.now() - startedAtMono));
-              if (waitTimeout) clearTimeout(waitTimeout);
-              waitTimeout = setTimeout(finishDigging, rem);
+          mediumCheckTimer = setTimeout(() => {
+            mediumCheckTimer = null;
+            if (state !== DIG_STATES.STARTED) return;
+            const curNotOnGround = bot.entity?.onGround === false;
+            const curInWater = isWaterBlock(getEyeBlock ? getEyeBlock.call(bot) : undefined);
+            if ((curNotOnGround && !initialNotOnGround) || (curInWater && !initialInWater)) {
+              initialNotOnGround = initialNotOnGround || curNotOnGround;
+              initialInWater = initialInWater || curInWater;
+              const recomputed = typeof bot.digTime === 'function' ? bot.digTime(block) : computeDigTime(block);
+              if (Number.isFinite(recomputed) && recomputed > plannedDelayMs) {
+                plannedDelayMs = Math.min(recomputed, plannedDelayMs * 5 + 200);
+                const rem = Math.max(50, plannedDelayMs - (performance.now() - startedAtMono));
+                if (waitTimeout) clearTimeout(waitTimeout);
+                waitTimeout = setTimeout(finishDigging, rem);
+              }
             }
-          }
-        }, 50);
-        mediumCheckInterval.unref?.();
+            scheduleMediumCheck();
+          }, 50);
+          mediumCheckTimer.unref?.();
+        };
+        scheduleMediumCheck();
       }
 
       waitTimeout = setTimeout(finishDigging, plannedDelayMs);
@@ -1062,7 +1067,7 @@ export function installDig763(bot: MineflayerBotLike, options: Dig763Options = {
   bot.targetDigFace = null;
   bot.lastDigTime = null;
   bot._getBlockAtEyeLevel = controller.getBlockAtEyeLevel;
-  Reflect.set(bot, 'dig', controller.dig);
+  bot.dig = controller.dig;
   bot.stopDigging = controller.stopDigging;
   bot.canDigBlock = controller.canDigBlock;
   bot.digTime = controller.digTime;

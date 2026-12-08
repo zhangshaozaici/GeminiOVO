@@ -1,5 +1,5 @@
 export const MOVE_TIMEOUT_CONFIRM_GRACE_MS = 400;
-export const UNDERWATER_CONFIRM_GRACE_MS = 1200;
+const UNDERWATER_CONFIRM_GRACE_MS = 1200;
 
 export interface PendingWriteLike {
   submerged?: boolean;

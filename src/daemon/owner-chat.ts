@@ -9,8 +9,6 @@ import {
 } from '../contracts/index.js';
 import {
   classifyOwnerOrder,
-  isOwnerDirectiveOrCorrection,
-  type MissionProgressLike,
 } from './chat/intent-classifier.js';
 import {
   CommitmentVerifier,
@@ -20,7 +18,6 @@ import {
 } from './chat/commitment-verifier.js';
 import {
   collectTacticalTransitionSightings,
-  resolveObservationFrame,
   type TacticalNarratorFrame,
 } from './chat/tactical-narrator.js';
 import {
@@ -34,14 +31,12 @@ import {
   type UnknownRecord,
 } from './types.js';
 
-export { classifyOwnerOrder, isOwnerDirectiveOrCorrection };
+export { classifyOwnerOrder };
 
-export const DEFAULT_OWNER_ACK_COOLDOWN_MS = LIMITS.SAY_MIN_INTERVAL_MS;
-export const DEFAULT_MOMENT_COOLDOWN_MS = 60_000;
-export const DEFAULT_AMBIENT_COOLDOWN_MS = DEFAULT_MOMENT_COOLDOWN_MS;
-export const URGENT_MOMENT_COOLDOWN_MS = 20_000;
-export const WORLD_MOMENT_TTL_MS = 90_000;
-export const DEFAULT_OWNER_AWAY_THRESHOLD_MS = 25_000;
+const DEFAULT_MOMENT_COOLDOWN_MS = 60_000;
+const URGENT_MOMENT_COOLDOWN_MS = 20_000;
+const WORLD_MOMENT_TTL_MS = 90_000;
+const DEFAULT_OWNER_AWAY_THRESHOLD_MS = 25_000;
 
 const FACT_LIFE_MS = 3000;
 const DEFERRED_FACT_LIFE_MS = 20_000;
@@ -105,9 +100,6 @@ export interface OwnerChatEventsPort {
     data?: UnknownRecord,
     opts?: { noise?: boolean; foldKey?: string; attentionOnly?: boolean; ephemeral?: boolean; supersedeKey?: string; ttlMs?: number },
   ): unknown;
-  markQueryLocalAcked?(seq: number, safeText?: string | null, opts?: { answered?: boolean }): boolean;
-  clearQueryLocalAcked?(seq: number): unknown;
-  clearPendingLocalAnswers?(): unknown;
 }
 
 export interface OwnerChatStopLatchPort {
@@ -142,7 +134,6 @@ export interface OwnerChatJobLike {
 
 export interface OwnerChatProfileMetaLike {
   username?: string;
-  ownerAck?: unknown;
   ambientChat?: unknown;
   locale?: string;
 }
@@ -180,7 +171,6 @@ export interface OwnerQueryEventLike {
 }
 
 export interface OwnerQueryPrepResult {
-  local_acked: boolean;
   answered: boolean;
   kind: string;
   local_answered?: boolean;
@@ -305,7 +295,6 @@ export interface OwnerChatControllerOptions {
   getStopLatch?: () => OwnerChatStopLatchPort | null | undefined;
   getArbiter?: () => OwnerChatArbiterPort | null | undefined;
   getActiveJob?: () => OwnerChatJobLike | null | undefined;
-  getActiveMissionProgress?: () => MissionProgressLike | null | undefined;
   getProfileMeta?: () => OwnerChatProfileMetaLike | null | undefined;
   getState?: () => string | null | undefined;
   getEpoch?: () => number | null | undefined;
@@ -318,8 +307,6 @@ export interface OwnerChatControllerOptions {
   getMemoryStore?: () => CommitmentStoreLike | null | undefined;
   getWorldKey?: () => string;
   emitWorldMoment?: (moment: WorldMomentPayload) => void;
-  ownerAck?: boolean;
-  ownerAckCooldownMs?: number;
   ambientChat?: boolean;
   ambientCooldownMs?: number;
   momentCooldownMs?: number;
@@ -337,7 +324,6 @@ export class OwnerChatController {
   getStopLatch: (() => OwnerChatStopLatchPort | null | undefined) | undefined;
   getArbiter: (() => OwnerChatArbiterPort | null | undefined) | undefined;
   getActiveJob: (() => OwnerChatJobLike | null | undefined) | undefined;
-  getActiveMissionProgress: () => MissionProgressLike | null | undefined;
   getProfileMeta: (() => OwnerChatProfileMetaLike | null | undefined) | undefined;
   getState: (() => string | null | undefined) | undefined;
   getEpoch: (() => number | null | undefined) | undefined;
@@ -350,21 +336,17 @@ export class OwnerChatController {
   getMemoryStore: () => CommitmentStoreLike | null | undefined;
   getWorldKey: () => string;
   emitWorldMoment: ((moment: WorldMomentPayload) => void) | undefined;
-  ownerAck: boolean;
-  ownerAckCooldownMs: number;
   ambientChat: boolean;
   ambientCooldownMs: number;
   urgentMomentCooldownMs: number;
   momentTtlMs: number;
   ownerAwayThresholdMs: number;
   clock: () => number;
-  _lastOwnerAckAt: number;
   _lastWireChatAt: number;
   _lastAmbientAt: number;
   _lastOwnerSpeechAt: number;
   _socialBuffer: SocialBufferEntry[];
   readonly _commitmentVerifier: CommitmentVerifier;
-  _containerTotals: Map<string, Map<string, number>>;
   _seen!: Set<string>;
   _ownerPresence!: Map<string, number>;
   _drops!: Map<number | string, TrackedDropEntry>;
@@ -385,7 +367,6 @@ export class OwnerChatController {
     getStopLatch,
     getArbiter,
     getActiveJob,
-    getActiveMissionProgress,
     getProfileMeta,
     getState,
     getEpoch,
@@ -398,8 +379,6 @@ export class OwnerChatController {
     getMemoryStore,
     getWorldKey,
     emitWorldMoment,
-    ownerAck = false,
-    ownerAckCooldownMs = DEFAULT_OWNER_ACK_COOLDOWN_MS,
     ambientChat = true,
     ambientCooldownMs,
     momentCooldownMs,
@@ -414,7 +393,6 @@ export class OwnerChatController {
     this.getStopLatch = getStopLatch;
     this.getArbiter = getArbiter;
     this.getActiveJob = getActiveJob;
-    this.getActiveMissionProgress = getActiveMissionProgress ?? (() => null);
     this.getProfileMeta = getProfileMeta;
     this.getState = getState;
     this.getEpoch = getEpoch;
@@ -427,9 +405,6 @@ export class OwnerChatController {
     this.getMemoryStore = getMemoryStore ?? (() => null);
     this.getWorldKey = getWorldKey ?? (() => 'local');
     this.emitWorldMoment = emitWorldMoment;
-    // Retained for profile/option backward compatibility; local template replies are disabled.
-    this.ownerAck = ownerAck !== false;
-    this.ownerAckCooldownMs = Number.isFinite(ownerAckCooldownMs) && ownerAckCooldownMs >= 0 ? ownerAckCooldownMs : DEFAULT_OWNER_ACK_COOLDOWN_MS;
     this.ambientChat = ambientChat !== false;
     const rawCooldown = momentCooldownMs ?? ambientCooldownMs;
     this.ambientCooldownMs =
@@ -443,7 +418,6 @@ export class OwnerChatController {
       Number.isFinite(ownerAwayThresholdMs) && ownerAwayThresholdMs >= 0 ? ownerAwayThresholdMs : DEFAULT_OWNER_AWAY_THRESHOLD_MS;
     this.clock = clock;
 
-    this._lastOwnerAckAt = -Infinity;
     this._lastWireChatAt = -Infinity;
     this._lastAmbientAt = -Infinity;
     this._lastOwnerSpeechAt = -Infinity;
@@ -469,7 +443,6 @@ export class OwnerChatController {
         );
       },
     });
-    this._containerTotals = this._commitmentVerifier.containerTotals;
     this.resetFacts();
   }
 
@@ -479,7 +452,7 @@ export class OwnerChatController {
         kind,
         ...(Number.isFinite(latencyMs) ? { latencyMs } : {}),
       });
-    } catch {}
+    } catch { /* ignore: companion chat metric recording is best-effort */ }
   }
 
   _isAmbientEnabled(): boolean {
@@ -511,7 +484,7 @@ export class OwnerChatController {
             .find((e) => e && e.type === 'player' && (e.username ?? e.name) === ownerName);
           if (typeof target?.id === 'number' || typeof target?.id === 'string') resolvedEntityId = target.id;
         }
-      } catch {}
+      } catch { /* ignore: optional owner entity lookup for gesture target */ }
     }
 
     let lease: unknown = null;
@@ -542,9 +515,9 @@ export class OwnerChatController {
     this._candidate = null;
     this._recordMetric('owner_query');
     if (order === 'stop') {
-      return { local_acked: false, answered: false, kind: 'stop', epoch: resolvedEpoch, createdAt: now, ownerName };
+      return { answered: false, kind: 'stop', epoch: resolvedEpoch, createdAt: now, ownerName };
     }
-    return { local_acked: false, answered: false, kind: 'defer_to_brain', epoch: resolvedEpoch, createdAt: now, ownerName };
+    return { answered: false, kind: 'defer_to_brain', epoch: resolvedEpoch, createdAt: now, ownerName };
   }
 
   afterQueryAppended(
@@ -556,18 +529,6 @@ export class OwnerChatController {
     if (prep.kind === 'defer_to_brain') {
       this.triggerMicroExpression('turn', { ownerName: asString(msg?.name) ?? null });
     }
-  }
-
-  flushDeferredSpawnAcks(): void {
-    // No-op: local template replies are removed; owner queries always defer to the brain.
-  }
-
-  clearDeferredSpawnAcks(): void {
-    // No-op: retained for lifecycle caller compatibility.
-  }
-
-  cancelPendingAcks(_opts?: { replyTo?: unknown; clearAll?: unknown }): void {
-    // No-op: retained for lifecycle caller compatibility.
   }
 
   _silent(): boolean {
@@ -593,13 +554,8 @@ export class OwnerChatController {
     ) {
       return false;
     }
-    if (lane === 'owner') return now - this._lastOwnerAckAt >= this.ownerAckCooldownMs;
     if (this._silent()) return false;
     return lane === 'ambient' && this._isAmbientEnabled() && now - this._lastAmbientAt >= this.ambientCooldownMs;
-  }
-
-  canNarrate(now = this.clock()): boolean {
-    return this.canSpeak({ lane: 'ambient', now });
   }
 
   canEmitMoment(significance = 1, { silent = false, now = this.clock() }: { silent?: boolean; now?: number } = {}): boolean {
@@ -799,12 +755,6 @@ export class OwnerChatController {
         sighting.episode,
       );
     }
-  }
-
-  handleObservation(cap: string, args: UnknownRecord | null | undefined, result: unknown): void {
-    if (!this._isAmbientEnabled()) return;
-    const frame = resolveObservationFrame(this.getBody?.(), cap, args, result, (biome, pos) => this._observeBiome(biome, pos));
-    if (frame) this.handleTacticalTransition(null, frame);
   }
 
   observeCurrentBiome(): void {
@@ -1073,17 +1023,6 @@ export class OwnerChatController {
     return this._commitmentVerifier.verifyFromContainerReceipt(opts, now);
   }
 
-  verifyCommitmentsFromContainerSnapshot(
-    opts: Parameters<CommitmentVerifier['verifyFromContainerSnapshot']>[0] = {},
-    now = this.clock(),
-  ): UnknownRecord[] {
-    return this._commitmentVerifier.verifyFromContainerSnapshot(opts, now);
-  }
-
-  _rememberContainerTotals(containerKey: string, counts: Map<string, number>): void {
-    this._commitmentVerifier.rememberContainerTotals(containerKey, counts);
-  }
-
   _matchPickups(now: number): void {
     const gain = this._gain;
     for (const [id, pickup] of this._pickups) {
@@ -1227,33 +1166,6 @@ export class OwnerChatController {
     );
   }
 
-  handleBossSighting({
-    name,
-    entityId,
-    pos,
-  }: {
-    name?: unknown;
-    entityId?: unknown;
-    pos?: unknown;
-  } = {}): void {
-    const subject = bareName(asString(name));
-    if (!subject || !BOSS_SIGHTING_NAMES.has(subject)) return;
-    const cleanPos = isValidPoint(pos) ? { x: Math.round(pos.x), y: Math.round(pos.y), z: Math.round(pos.z) } : undefined;
-    const eid = typeof entityId === 'number' || typeof entityId === 'string' ? entityId : undefined;
-    this._offerFact(
-      'boss_sighting',
-      subject,
-      {
-        payload: {
-          ...(eid !== undefined ? { entity_id: eid } : {}),
-          ...(cleanPos ? { pos: cleanPos } : {}),
-        },
-      },
-      6,
-      `boss:${subject}:${eid ?? 'any'}`,
-    );
-  }
-
   handleLowHpClutch({
     health,
     source,
@@ -1294,7 +1206,6 @@ export class OwnerChatController {
   }
 
   resetForEpoch(): void {
-    this.getEvents?.()?.clearPendingLocalAnswers?.();
     this.resetFacts();
   }
 }

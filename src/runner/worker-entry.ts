@@ -19,21 +19,9 @@ interface WorkerJob {
 interface RealmHandlers {
   rpc: (n: number, id: string, json: string) => void;
   output: (line: string) => void;
+  checkpoint: (json: string) => void;
   finish: (ok: boolean, text: string, failedCall?: number, length?: number, isJson?: boolean, stack?: string) => void;
   readTactical: () => string;
-}
-interface StandbyRealmEntry {
-  key: string;
-  realm: ShadowRealm;
-  dispatch: (op: string, arg: string) => void;
-  handlers: RealmHandlers;
-}
-interface PrewarmSpec {
-  key: string;
-  preloadCode: string;
-  ids: string[];
-  returnedLimit: number;
-  globals: string[];
 }
 interface WorkerInboundReply {
   type: 'reply';
@@ -63,6 +51,7 @@ type WorkerInboundFrame = WorkerInboundReply | WorkerInboundStart;
 type BootstrapFn = (
   rpc: (n: number, id: string, json: string) => void,
   output: (line: string) => void,
+  reportCheckpoint: (json: string) => void,
   finish: (ok: boolean, text: string, failedCall?: number, length?: number, isJson?: boolean, stack?: string) => void,
   specJSON: string,
   preloadCode: string,
@@ -70,7 +59,6 @@ type BootstrapFn = (
 ) => (op: string, arg: string) => void;
 
 const MAX_PRELOAD_CACHE = 6;
-const MAX_STANDBY_RSS_BYTES = 144 * 1024 * 1024;
 const MAX_STACK_CHARS = 1500;
 const REALM_GLOBALS = (
   'globalThis Infinity NaN undefined Object Array Number Boolean String Symbol BigInt Date Promise ' +
@@ -83,9 +71,6 @@ const REALM_GLOBALS = (
 
 let currentJob: WorkerJob | null = null;
 let workerTainted = false;
-let standbyRealm: StandbyRealmEntry | null = null;
-let standbyTimer: ReturnType<typeof setImmediate> | null = null;
-let lastPrewarmSpec: PrewarmSpec | null = null;
 const pendingCalls = new Set<number>();
 const preloadCache = new Map<string, string>();
 const send = (frame: Record<string, unknown>) => { if (process.connected) process.send!(frame); };
@@ -117,17 +102,8 @@ function scrubStack(raw: unknown): string | undefined {
   return cleaned.length > MAX_STACK_CHARS ? cleaned.slice(0, MAX_STACK_CHARS) : cleaned;
 }
 
-function clearStandbyTimer() {
-  if (standbyTimer) {
-    clearImmediate(standbyTimer);
-    standbyTimer = null;
-  }
-}
-
 function taintWorker() {
   workerTainted = true;
-  clearStandbyTimer();
-  standbyRealm = null;
   if (!currentJob) process.exit(1);
 }
 process.on('unhandledRejection', taintWorker);
@@ -144,6 +120,7 @@ function updateTactical(job: WorkerJob, frame: TacticalLike | null | undefined):
 const bootstrap = (
   rpc: (n: number, id: string, json: string) => void,
   output: (line: string) => void,
+  reportCheckpoint: (json: string) => void,
   finish: (ok: boolean, text: string, failedCall?: number, length?: number, isJson?: boolean, stack?: string) => void,
   specJSON: string,
   preloadCode: string,
@@ -231,6 +208,12 @@ const bootstrap = (
       }
       return currentTactical;
     } },
+    __REPORT_CHECKPOINT: { value: (data: unknown) => {
+      try {
+        const encoded = encode(data);
+        if (typeof encoded === 'string') reportCheckpoint(encoded);
+      } catch { /* ignore: unserializable checkpoint payload */ }
+    } },
   });
   for (const sample of [function(){}, async function(){}, function*(){}, async function*(){}]) {
     Object.defineProperty(Object.getPrototypeOf(sample), 'constructor', { value: undefined, configurable: false, writable: false });
@@ -261,7 +244,7 @@ const bootstrap = (
   const fail = (e: unknown) => {
     const errObj = e && (typeof e === 'object' || typeof e === 'function') ? (e as { stack?: unknown; message?: unknown }) : null;
     let stack = '';
-    try { stack = typeof errObj?.stack === 'string' ? stringSlice(errObj.stack, 0, 1500) : ''; } catch {}
+    try { stack = typeof errObj?.stack === 'string' ? stringSlice(errObj.stack, 0, 1500) : ''; } catch { /* ignore: hostile error.stack getter in sandbox */ }
     const failedCall = errObj !== null && weakMapHas(rejected, errObj)
       ? weakMapGet(rejected, errObj)
       : undefined;
@@ -366,6 +349,7 @@ const bootstrap = (
 const NOOP_HANDLERS: RealmHandlers = {
   rpc: () => {},
   output: () => {},
+  checkpoint: () => {},
   finish: () => {},
   readTactical: () => 'null',
 };
@@ -376,6 +360,7 @@ function buildFreshRealm(spec: { preloadCode: string; ids: string[]; returnedLim
   const dispatch = factory(
     (n: number, id: string, json: string) => handlers.rpc(n, id, json),
     (line: string) => handlers.output(line),
+    (json: string) => handlers.checkpoint(json),
     (ok: boolean, text: string, failedCall?: number, length?: number, isJson?: boolean, stack?: string) =>
       handlers.finish(ok, text, failedCall, length, isJson, stack),
     JSON.stringify({ globals: spec.globals, ids: spec.ids, returnedLimit: spec.returnedLimit }),
@@ -383,25 +368,6 @@ function buildFreshRealm(spec: { preloadCode: string; ids: string[]; returnedLim
     () => handlers.readTactical(),
   );
   return { realm, dispatch };
-}
-
-function scheduleStandbyPrewarm() {
-  clearStandbyTimer();
-  if (workerTainted || currentJob || pendingCalls.size > 0 || standbyRealm || !lastPrewarmSpec) return;
-  const spec = lastPrewarmSpec;
-  standbyTimer = setImmediate(() => {
-    standbyTimer = null;
-    if (workerTainted || currentJob || pendingCalls.size > 0 || standbyRealm) return;
-    if (process.memoryUsage().rss > MAX_STANDBY_RSS_BYTES) return;
-    try {
-      const handlers: RealmHandlers = { ...NOOP_HANDLERS };
-      const { realm, dispatch } = buildFreshRealm(spec, handlers);
-      standbyRealm = { key: spec.key, realm, dispatch, handlers };
-    } catch {
-      standbyRealm = null;
-    }
-  });
-  standbyTimer.unref?.();
 }
 
 process.on('message', (rawFrame: unknown) => {
@@ -419,7 +385,6 @@ process.on('message', (rawFrame: unknown) => {
   }
   if (frame.type !== 'start' || currentJob) return;
   if (workerTainted || pendingCalls.size > 0) process.exit(1);
-  clearStandbyTimer();
   const { code, preloadCode, preloadHash, ids, writeIds, stdoutLimit, returnedLimit, returnedMaxChars, maxCalls, maxWriteCalls, maxReadCalls, wallMs } = frame;
   const rawReturnedLimit = returnedLimit ?? returnedMaxChars ?? DEFAULT_RETURNED_MAX_CHARS;
   const effectiveReturnedLimit = Number.isSafeInteger(rawReturnedLimit) && rawReturnedLimit >= 16
@@ -452,8 +417,6 @@ process.on('message', (rawFrame: unknown) => {
   }
 
   const idsList: string[] = Array.isArray(ids) ? ids : [];
-  const idsKey = idsList.join('\0');
-  const realmKey = `${resolvedPreloadHash}\0${idsKey}\0${effectiveReturnedLimit}`;
 
   function rpc(n: number, id: string, json: string) {
     if (done || currentJob !== job) throw new Error('Job already finished.');
@@ -481,6 +444,10 @@ process.on('message', (rawFrame: unknown) => {
     sent += chunk.length;
     if (chunk.length) send({ type: 'stdout', text: chunk });
   }
+  function reportCheckpoint(json: string) {
+    if (done || currentJob !== job) return;
+    if (json.length <= MAX_FRAME) send({ type: 'checkpoint', dataJson: json });
+  }
 
   let realmRef: ShadowRealm | null = null;
   let realmHandlers: RealmHandlers | null = null;
@@ -505,15 +472,6 @@ process.on('message', (rawFrame: unknown) => {
       ...(isJson !== undefined && { abbreviated: true, isJson }),
       ...(cleanedStack !== undefined && { stack: cleanedStack }),
     });
-    if (!workerTainted && pendingCalls.size === 0) {
-      lastPrewarmSpec = {
-        key: realmKey,
-        preloadCode: resolvedPreload,
-        ids: idsList,
-        returnedLimit: effectiveReturnedLimit,
-        globals: REALM_GLOBALS,
-      };
-    }
     const quiesce = () => {
       const pendingRpc = pendingCalls.size;
       currentJob = null;
@@ -524,9 +482,6 @@ process.on('message', (rawFrame: unknown) => {
         tainted: workerTainted,
         rssBytes: process.memoryUsage().rss,
       });
-      if (!workerTainted && pendingRpc === 0) {
-        scheduleStandbyPrewarm();
-      }
     };
     // Keep the job active until the rejection checkpoint unless already tainted.
     if (workerTainted) quiesce();
@@ -537,27 +492,17 @@ process.on('message', (rawFrame: unknown) => {
     const jobHandlers: RealmHandlers = {
       rpc,
       output: log,
+      checkpoint: reportCheckpoint,
       finish,
       readTactical: () => job.tacticalJSON ?? 'null',
     };
-    let dispatch: (op: string, arg: string) => void;
-    if (standbyRealm && standbyRealm.key === realmKey) {
-      const ready = standbyRealm;
-      standbyRealm = null;
-      Object.assign(ready.handlers, jobHandlers);
-      realmHandlers = ready.handlers;
-      realmRef = ready.realm;
-      dispatch = ready.dispatch;
-    } else {
-      standbyRealm = null;
-      realmHandlers = jobHandlers;
-      const fresh = buildFreshRealm(
-        { preloadCode: resolvedPreload, ids: idsList, returnedLimit: effectiveReturnedLimit, globals: REALM_GLOBALS },
-        jobHandlers,
-      );
-      realmRef = fresh.realm;
-      dispatch = fresh.dispatch;
-    }
+    realmHandlers = jobHandlers;
+    const fresh = buildFreshRealm(
+      { preloadCode: resolvedPreload, ids: idsList, returnedLimit: effectiveReturnedLimit, globals: REALM_GLOBALS },
+      jobHandlers,
+    );
+    realmRef = fresh.realm;
+    const dispatch = fresh.dispatch;
     void realmRef;
     job.deliver = (json: string) => dispatch('settle', json);
     dispatch('run', code);

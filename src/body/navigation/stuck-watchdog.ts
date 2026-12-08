@@ -1,5 +1,4 @@
 import { distance, key } from './terrain.js';
-import { RegionGraph } from './region-graph.js';
 import { MiningCache } from './mining-cache.js';
 
 const MAX_PENDING_DOORS = 64;
@@ -15,15 +14,6 @@ export interface WatchdogVec3 {
 
 export interface WatchdogStanceLike extends WatchdogVec3 {
   medium?: string;
-  parkour?: { bounds?: Bounds6 } | unknown;
-}
-
-function getParkourBounds(parkour: unknown): Bounds6 | undefined {
-  if (!parkour || typeof parkour !== 'object' || !('bounds' in parkour)) return undefined;
-  const b = (parkour as { bounds?: unknown }).bounds;
-  if (!Array.isArray(b) || b.length !== 6) return undefined;
-  if (!b.every((v): v is number => typeof v === 'number')) return undefined;
-  return [b[0], b[1], b[2], b[3], b[4], b[5]];
 }
 
 export interface WatchdogTerrainLike {
@@ -110,7 +100,6 @@ export class TripMemory {
   edges: Map<string, RememberedEdge>;
   pendingDoors: Map<string, string>;
   placeConfirmSamples: number[];
-  regions: RegionGraph;
   miningCache: MiningCache;
   epoch: number | undefined;
   dimension: string | undefined;
@@ -120,7 +109,6 @@ export class TripMemory {
     this.edges = new Map();
     this.pendingDoors = new Map();
     this.placeConfirmSamples = [];
-    this.regions = new RegionGraph();
     this.miningCache = new MiningCache();
   }
   scope(epoch: number | undefined, dimension: string | undefined) {
@@ -128,7 +116,6 @@ export class TripMemory {
       this.edges.clear();
       this.pendingDoors.clear();
       this.placeConfirmSamples.length = 0;
-      this.regions.clear();
       this.miningCache.clear();
     }
     this.epoch = epoch;
@@ -144,7 +131,7 @@ export class TripMemory {
     from: WatchdogStanceLike,
     to: WatchdogStanceLike,
     revision: string | number,
-    bounds: Bounds6 | undefined = getParkourBounds(to.parkour),
+    bounds: Bounds6 | undefined = undefined,
     goalKey = '',
     terrain: WatchdogTerrainLike | null = null,
     reasonOrOpts?: string | { reason?: string; ttlMs?: number }
@@ -216,7 +203,6 @@ export class TripMemory {
   serverBlock({ epoch, pos, stateId, properties, dimension = this.dimension }: ServerBlockUpdate) {
     if (epoch !== this.epoch || dimension !== this.dimension) return;
     if (properties?.open === true) this.resolveDoor(pos);
-    this.regions.invalidate(pos);
     for (const [k, { from, to, bounds, states }] of this.edges) {
       if (
         AXES.every(

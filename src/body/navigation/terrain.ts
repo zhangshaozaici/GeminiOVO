@@ -48,7 +48,7 @@ export const key = (p: Vec3Like): string => `${p.x},${p.y},${p.z}`;
 export const offset = (p: Vec3Like, x: number, y: number, z: number): Vec3Like => ({ x: p.x + x, y: p.y + y, z: p.z + z });
 export const distance = (a: Vec3Like | null | undefined, b: Vec3Like | null | undefined): number =>
   a && b ? Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z) : NaN;
-export const CLIMBABLE_BLOCKS = Object.freeze(new Set([
+const CLIMBABLE_BLOCKS = Object.freeze(new Set([
   'ladder', 'vine',
   'weeping_vines', 'weeping_vines_plant',
   'twisting_vines', 'twisting_vines_plant',
@@ -140,7 +140,7 @@ const REPLACEABLE_BLOCKS = Object.freeze(new Set([
   'hanging_roots', 'crimson_roots', 'warped_roots', 'nether_sprouts',
   'structure_void',
 ]));
-export const HARMLESS_REPLACEABLE_PLANTS = Object.freeze(new Set([
+const HARMLESS_REPLACEABLE_PLANTS = Object.freeze(new Set([
   'grass', 'tall_grass', 'fern', 'large_fern', 'dead_bush',
   'glow_lichen', 'hanging_roots', 'crimson_roots', 'warped_roots', 'nether_sprouts',
 ]));
@@ -157,14 +157,14 @@ const SUPPORT_DIR_NORMALS: Record<string, readonly [number, number, number]> = O
 });
 const registryStates = new WeakMap<object, Map<number, TerrainCellDesc>>();
 
-export const SC_BIT_LOADED = 1;
-export const SC_BIT_AIR = 2;
-export const SC_BIT_SOLID_FLOOR = 4;
-export const SC_BIT_FULL_BLOCK = 8;
-export const SC_BIT_WATER = 16;
-export const SC_BIT_HAZARD = 32;
-export const SC_BIT_PASSABLE = 64;
-export const SC_BIT_CACHED = 128;
+const SC_BIT_LOADED = 1;
+const SC_BIT_AIR = 2;
+const SC_BIT_SOLID_FLOOR = 4;
+const SC_BIT_FULL_BLOCK = 8;
+const SC_BIT_WATER = 16;
+const SC_BIT_HAZARD = 32;
+const SC_BIT_PASSABLE = 64;
+const SC_BIT_CACHED = 128;
 
 const SC_CHUNK_OFFSET = 2097152; // 2^21 -> covers cx, cz in [-2097152, 2097151] (> MC +-1,875,000)
 const SC_CHUNK_SPAN = 4194304;   // 2^22
@@ -183,7 +183,7 @@ export function colKey2D(x: number, z: number): number | string {
   return `${x},${z}`;
 }
 
-export function subchunkKey(cx: number, secY: number, cz: number): number | string {
+function subchunkKey(cx: number, secY: number, cz: number): number | string {
   const ux = cx + SC_CHUNK_OFFSET;
   const uz = cz + SC_CHUNK_OFFSET;
   const uy = secY + SC_SECY_OFFSET;
@@ -228,7 +228,7 @@ export function computeChangesAabb(changes: TrackedChangesLike | null | undefine
   return minX <= maxX ? { minX, maxX, minY, maxY, minZ, maxZ } : null;
 }
 
-export function extendChangesAabb(prev: ChangesAabb | null | undefined, x: number, y: number, z: number): ChangesAabb {
+function extendChangesAabb(prev: ChangesAabb | null | undefined, x: number, y: number, z: number): ChangesAabb {
   if (!prev) return { minX: x, maxX: x, minY: y, maxY: y, minZ: z, maxZ: z };
   return {
     minX: x < prev.minX ? x : prev.minX,

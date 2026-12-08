@@ -6,13 +6,11 @@ import { error, wholeNotSent } from '../world/driver-helpers.js';
 import { asRecord, type OperationContextLike, type UnknownRecord } from '../protocol/types.js';
 import {
   MAX_HOLD_MS,
-  SHIELD_WARMUP_MS,
   authorizeCells,
   authorizeWriteCells,
   blocked,
   deactivateBotItem,
   emptyObserved,
-  isShieldBlocking,
   rawTerrainOf,
   resolveHeldSnapshotItem,
   setSessionShieldState,
@@ -26,8 +24,6 @@ import {
 } from './use/shared.js';
 import { executeHeldUse } from './use/held-use.js';
 import { executeBlockUse, executeEntityUse } from './use/block-and-entity-use.js';
-
-export { SHIELD_WARMUP_MS, isShieldBlocking };
 
 /**
  * Executes `mc.use` across held, entity, and block interactions with server confirmation.

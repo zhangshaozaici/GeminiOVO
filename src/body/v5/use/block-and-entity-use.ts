@@ -78,7 +78,7 @@ const BED_FACING_OFFSETS: Record<string, { x: number; z: number }> = {
 /**
  * Resolve the true MC 1.20.1 bed head voxel (`part === 'head'`) from either half of a bed.
  */
-export function resolveBedHeadPos(terrain: UseTerrainView | null | undefined, pos: Vec3Like): Vec3Like {
+function resolveBedHeadPos(terrain: UseTerrainView | null | undefined, pos: Vec3Like): Vec3Like {
   const b = terrain?.at?.(pos);
   if (!b?.name?.endsWith('_bed')) return pos;
   const props = b.properties ?? {};
@@ -135,7 +135,7 @@ function lookupToolTransformSpec(
   targetBlockName: string | null | undefined,
   wantBlock: string | null | undefined
 ): ToolTransformSpecLike | null {
-  return (Reflect.apply(resolveToolTransformSpec, undefined, [heldName, targetBlockName, wantBlock ?? null]) as ToolTransformSpecLike | null) ?? null;
+  return (resolveToolTransformSpec(heldName, targetBlockName, wantBlock ?? null) as ToolTransformSpecLike | null) ?? null;
 }
 
 function extractBlockedDetails(err: unknown): { dispatch?: unknown; blockedResult?: UseResult } | null {

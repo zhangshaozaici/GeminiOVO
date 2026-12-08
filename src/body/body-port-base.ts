@@ -882,7 +882,7 @@ export class BodyPort extends EventEmitter {
       if (typeof dim === 'string' && dim.length > 0) {
         return dim === 'overworld' || dim === 'minecraft:overworld';
       }
-    } catch {}
+    } catch { /* ignore: dimension probe fallback */ }
     return true;
   }
   express(_kind: string, _opts: Record<string, unknown> = {}) { return false; }

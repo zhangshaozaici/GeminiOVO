@@ -125,7 +125,7 @@ export const PLAYBOOK_DESCRIPTORS: Readonly<Record<PlaybookId, PlaybookDescripto
     catalogs: ['item-catalog', 'item-catalog-extra', 'survival-catalogs', 'block-classes', 'protocol'],
     locale: false,
     composes: [],
-    budgetBytes: 115_000,
+    budgetBytes: 116_500,
     accounting: DEFAULT_PLAYBOOK_ACCOUNTING,
     localeKeys: [],
   },
@@ -158,7 +158,7 @@ export const PLAYBOOK_DESCRIPTORS: Readonly<Record<PlaybookId, PlaybookDescripto
     catalogs: ['item-catalog', 'block-classes', 'protocol'],
     locale: false,
     composes: [],
-    budgetBytes: 115_000,
+    budgetBytes: 116_500,
     accounting: DEFAULT_PLAYBOOK_ACCOUNTING,
     localeKeys: [],
   },
@@ -180,7 +180,7 @@ export const PLAYBOOK_DESCRIPTORS: Readonly<Record<PlaybookId, PlaybookDescripto
     catalogs: ['item-catalog', 'block-classes', 'protocol'],
     locale: false,
     composes: [],
-    budgetBytes: 82_000,
+    budgetBytes: 85_500,
     accounting: DEFAULT_PLAYBOOK_ACCOUNTING,
     localeKeys: [],
   },
@@ -716,6 +716,8 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       includeScan: { kind: 'boolean', type: 'boolean', required: false, description: 'Include egocentric hazard scan.' },
       includeContainers: { kind: 'boolean', type: 'boolean', required: false, description: 'Add a compact nearby container summary.' },
       inspect: { kind: 'boolean', type: 'boolean', required: false, description: 'Open and close reachable containers to verify contents; never walk or move stacks.' },
+      roam: { kind: 'boolean', type: 'boolean', required: false, description: 'Move across unvisited sectors when local scan finds nothing.' },
+      maxHops: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 6, description: 'Max frontier moves when roam=true (1..6, default 3).' },
     },
     applyDefaults: (out) => { out.radius ??= out.deathPos ? 12 : 48; },
     constraints: (out) => {
@@ -750,6 +752,7 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       basis: { kind: 'enum', type: 'string', enum: ['stock', 'net_gain'], required: false, description: 'Count carried stock or additional items for each quota (default stock).' },
       workY: { kind: 'number', type: 'integer', integer: true, required: false, min: -64, max: 319, description: 'Preferred working feet Y, independent of yMin/yMax search bounds.' },
       route: { kind: 'enum', type: 'string', enum: ['safe', 'wilderness'], required: false, description: 'Use zero-edit approaches with safe, or budgeted approach edits with wilderness.' },
+      roam: { kind: 'boolean', type: 'boolean', required: false, description: 'Move to unvisited frontier when radius>=24 scan is depleted.' },
       maxPlaceBudget: { kind: 'number', type: 'integer', integer: true, required: false, min: 0, max: 2000, description: 'Total authorized navigation and lighting placements for the expedition (default 0 for quota/workY jobs).' },
       minEmptySlots: { kind: 'number', type: 'integer', integer: true, required: false, min: 0, max: 36, description: 'Request room recovery below this many empty inventory slots.' },
       target: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 4096, description: 'Target total inventory count.' },
@@ -776,12 +779,12 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
     },
     applyDefaults: (out) => {
       if (out.recoverDrops) {
-        if (out.count === undefined && out.net_gain === undefined) out.count = 1;
+        if (out.item !== undefined && out.count === undefined && out.net_gain === undefined) out.count = 1;
         out.radius ??= 12;
         out.allowMakeRoom ??= false;
       }
       if (out.quotas) out.basis ??= 'stock';
-      if (!out.quotas && out.target === undefined && out.net_gain === undefined && out.count === undefined) {
+      if (!out.recoverDrops && !out.quotas && out.target === undefined && out.net_gain === undefined && out.count === undefined) {
         out.net_gain = 16;
       }
       if (out.radius === undefined) out.radius = 48;
@@ -793,7 +796,7 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       if (out.deathPos && !out.recoverDrops) bad('Param "deathPos" requires recoverDrops.');
       if (out.deathPos && out.anchor) bad('Provide either "deathPos" or "anchor" with recoverDrops, not both.');
       if (out.recoverDrops) {
-        const items = Array.isArray(out.items) ? out.items : [out.item];
+        const items = Array.isArray(out.items) ? out.items : (out.item !== undefined ? [out.item] : []);
         if (!items.every((item) => typeof item === 'string' && normalizeRegistryName(item, 'recovery item') === item) ||
             out.block || out.blocks || out.quotas || out.target || out.entityName || out.entityId || out.workY !== undefined ||
             out.collectDrops === false || out.route === 'wilderness') bad('Drop recovery requires exact item names and uses only zero-edit pickup.');
@@ -802,7 +805,7 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
         bad('Quotas replace item(s) and scalar count/target/net_gain.');
       }
       if (!out.quotas && out.basis !== undefined) bad('Param "basis" requires quotas.');
-      if (!out.quotas && out.item === undefined && out.items === undefined && out.block === undefined && out.blocks === undefined) {
+      if (!out.recoverDrops && !out.quotas && out.item === undefined && out.items === undefined && out.block === undefined && out.blocks === undefined) {
         bad('Param "item" or "items" (or "block"/"blocks") is required.');
       }
       if ((out.entityName || out.entityId) && (!(out.item || out.items || out.quotas) || out.block || out.blocks || out.workY !== undefined)) bad('Mob gathering requires item(s), without a block selector.');

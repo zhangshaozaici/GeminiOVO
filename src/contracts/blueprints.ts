@@ -51,7 +51,6 @@ export interface BlueprintMaterialPalette {
   door: string;
   stairs: string;
   light: string;
-  accent: string;
 }
 
 const STYLE_PRESETS: Readonly<Record<BlueprintStyle, BlueprintMaterialPalette>> = Object.freeze({
@@ -66,7 +65,6 @@ const STYLE_PRESETS: Readonly<Record<BlueprintStyle, BlueprintMaterialPalette>> 
     door: 'oak_door',
     stairs: 'oak_stairs',
     light: 'torch',
-    accent: 'oak_fence',
   }),
   spruce_stone: Object.freeze({
     foundation: 'stone_bricks',
@@ -79,7 +77,6 @@ const STYLE_PRESETS: Readonly<Record<BlueprintStyle, BlueprintMaterialPalette>> 
     door: 'spruce_door',
     stairs: 'spruce_stairs',
     light: 'torch',
-    accent: 'spruce_fence',
   }),
   birch_brick: Object.freeze({
     foundation: 'bricks',
@@ -92,7 +89,6 @@ const STYLE_PRESETS: Readonly<Record<BlueprintStyle, BlueprintMaterialPalette>> 
     door: 'birch_door',
     stairs: 'birch_stairs',
     light: 'torch',
-    accent: 'birch_fence',
   }),
   dark_oak_deepslate: Object.freeze({
     foundation: 'deepslate_bricks',
@@ -105,7 +101,6 @@ const STYLE_PRESETS: Readonly<Record<BlueprintStyle, BlueprintMaterialPalette>> 
     door: 'dark_oak_door',
     stairs: 'dark_oak_stairs',
     light: 'torch',
-    accent: 'dark_oak_fence',
   }),
 });
 
@@ -345,7 +340,9 @@ function sortCellsTopologically(cells: BlueprintCell[]): BlueprintCell[] {
       return false;
     };
 
-    // Wave-based connectivity expansion within the layer, preserving priority tiers.
+    // Wave-based connectivity expansion within the layer, preserving priority tiers
+    // while walking nearest-neighbor inside each ready wave to eliminate opposite-wall ping-ponging.
+    let cursorPos: Vec3Like | null = ordered.length > 0 ? ordered[ordered.length - 1].pos : null;
     while (pending.size > 0) {
       let progressed = false;
       for (const tier of [0, 1, 2]) {
@@ -355,23 +352,48 @@ function sortCellsTopologically(cells: BlueprintCell[]): BlueprintCell[] {
           if (y === ys[0] || hasSupport(c)) ready.push(c);
         }
         if (ready.length > 0) {
-          for (const c of ready) {
+          const remainingReady = [...ready];
+          while (remainingReady.length > 0) {
+            let bestIdx = 0;
+            if (cursorPos) {
+              let bestDist = Infinity;
+              for (let idx = 0; idx < remainingReady.length; idx++) {
+                const p = remainingReady[idx].pos;
+                const d = Math.hypot(p.x - cursorPos.x, p.z - cursorPos.z) + Math.abs(p.y - cursorPos.y) * 2;
+                if (d < bestDist) {
+                  bestDist = d;
+                  bestIdx = idx;
+                }
+              }
+            }
+            const c = remainingReady.splice(bestIdx, 1)[0];
             const k = cellKey(c.pos.x, c.pos.y, c.pos.z);
             pending.delete(k);
             placed.add(k);
             ordered.push(c);
+            cursorPos = c.pos;
           }
           progressed = true;
           break;
         }
       }
       if (!progressed) {
-        // Fallback: emit lowest-priority remaining cell so disconnected overhangs still complete.
-        const first = pending.values().next().value as BlueprintCell;
+        // Fallback: pick nearest remaining cell so disconnected overhangs still complete cleanly.
+        let bestCell: BlueprintCell | null = null;
+        let bestDist = Infinity;
+        for (const c of pending.values()) {
+          const d = cursorPos ? Math.hypot(c.pos.x - cursorPos.x, c.pos.z - cursorPos.z) : 0;
+          if (!bestCell || d < bestDist) {
+            bestDist = d;
+            bestCell = c;
+          }
+        }
+        const first = bestCell as BlueprintCell;
         const k = cellKey(first.pos.x, first.pos.y, first.pos.z);
         pending.delete(k);
         placed.add(k);
         ordered.push(first);
+        cursorPos = first.pos;
       }
     }
   }
@@ -423,13 +445,14 @@ function computeScaffoldPlan(
   const westCol: Array<{ x: number; z: number }> = [];
   for (let z = bounds.max.z + extraRun; z >= bounds.min.z; z--) westCol.push({ x: bounds.min.x - 1, z });
 
-  // Prefer door-free sides (longest first), picking up to 2 sides for full roof coverage.
+  // Prefer door-free sides (longest first); use up to 3-4 sides on wider/taller buildings so upper walls and gable ridges stay reachable.
   const orderedSides = (xSpan >= zSpan
     ? [makeRow('north', northRow), makeRow('south', southRow), makeRow('west', westCol), makeRow('east', eastCol)]
     : [makeRow('east', eastCol), makeRow('west', westCol), makeRow('north', northRow), makeRow('south', southRow)]
   ).sort((a, b) => Number(doorSides.has(a.name)) - Number(doorSides.has(b.name)));
 
-  const sideCandidates = orderedSides.slice(0, 2).map((s) => s.cols);
+  const maxSides = Math.max(xSpan, zSpan) >= 7 || height >= 8 ? 4 : 2;
+  const sideCandidates = orderedSides.slice(0, maxSides).map((s) => s.cols);
 
   const out: BlueprintScaffoldStep[] = [];
   const usedScaffold = new Set<string>();
@@ -495,7 +518,6 @@ function resolveMaterialPalette(
     'door',
     'stairs',
     'light',
-    'accent',
   ];
   rejectUnknownKeys(overrides as Record<string, unknown>, allowed, 'materials');
   const next: BlueprintMaterialPalette = { ...base };
@@ -538,9 +560,9 @@ function generateGableRoof(
           setCell(x, y, lo, mat.roofSlab, { type: 'bottom' });
         }
       } else {
-        // Place solid support strip under upper slope steps so stairs always have sturdy support.
+        // Place solid support strip under upper slope steps (including gable ends x=0 and x=width-1) so stairs always have sturdy support.
         if (lvl > 0) {
-          for (let x = 1; x < width - 1; x++) {
+          for (let x = 0; x < width; x++) {
             setCell(x, y - 1, lo, mat.wall);
             setCell(x, y - 1, hi, mat.wall);
           }
@@ -561,7 +583,7 @@ function generateGableRoof(
         }
       } else {
         if (lvl > 0) {
-          for (let z = 1; z < depth - 1; z++) {
+          for (let z = 0; z < depth; z++) {
             setCell(lo, y - 1, z, mat.wall);
             setCell(hi, y - 1, z, mat.wall);
           }
@@ -601,7 +623,7 @@ function generateTemplateCells(
     grid.delete(cellKey(x, y, z));
   };
 
-  const floorHeight = template === 'warehouse' ? 4 : 4;
+  const floorHeight = 4;
   const doorX = Math.floor(width / 2);
   const doubleDoor = template === 'warehouse' && width >= 7;
 

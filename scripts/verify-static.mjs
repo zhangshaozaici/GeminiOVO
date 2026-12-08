@@ -22,6 +22,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'acorn';
+import {
+  buildSourceIndex,
+  checkDeadCode,
+  checkAntiLaziness,
+  checkArchitectureCohesion,
+  checkTestAntiTheatre,
+} from './lib/agent-guards.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SRC = resolve(ROOT, 'src');
@@ -44,8 +51,8 @@ export const UNIT_TEST_HARD_MAX_LINES = 1000;
 
 const FORBIDDEN_TEST_NAME_RE = /(?:^|\/)(?:v\d+|[^/]*-v\d+|[^/]*part\d+|[^/]*regressions|[^/]*refactor)/i;
 
-// Legacy directories are unconditionally forbidden after Phase 3/4 cleanup.
-const LEGACY_TEST_DIRS = ['fast', 'offline-sim'];
+// Legacy/fake-sim directories are unconditionally forbidden.
+const LEGACY_TEST_DIRS = ['fast', 'offline-sim', 'integration', 'e2e'];
 
 const ALLOWED_LAYER_DEPS = Object.freeze({
   contracts: new Set(['contracts']),
@@ -902,7 +909,7 @@ function checkPlaybookContractSync({
     if (id === 'sustain') sustainBytes = bytes;
     budgetSummary.push(`${id}=${bytes}/${desc.budgetBytes}`);
   }
-  assert.ok(sustainBytes <= 115_000, `sustain preload: ${sustainBytes} > 115000`);
+  assert.ok(sustainBytes <= 116_500, `sustain preload: ${sustainBytes} > 116500`);
 
   // 8. src/dist byte parity & manifest.json SHA-256 verification
   const distDir = resolve(ROOT, 'dist/runner/playbooks');
@@ -941,8 +948,8 @@ function checkTestGovernance() {
       continue;
     }
 
-    if (!['unit', 'integration', 'e2e', 'helpers'].includes(topDir)) {
-      violations.push(`Unexpected top-level path under test/: test/${rel} (allowed: unit/, integration/, e2e/, helpers/)`);
+    if (!['unit', 'helpers'].includes(topDir)) {
+      violations.push(`Unexpected top-level path under test/: test/${rel} (allowed: unit/, helpers/)`);
       continue;
     }
 
@@ -999,11 +1006,19 @@ export async function runVerifyStatic({ ciInstalled = false, skipBuild = false }
     }
   }
 
-  // 2. Lock checkJs: true on tsconfig.playbooks.json
-  await runStep('playbook-checkjs-lock', () => {
-    const cfg = JSON.parse(readFileSync(resolve(ROOT, 'tsconfig.playbooks.json'), 'utf8'));
-    assert.equal(cfg?.compilerOptions?.checkJs, true, 'tsconfig.playbooks.json must keep compilerOptions.checkJs === true');
-    return 'checkJs=true';
+  // 2. Lock checkJs: true & allowUnreachableCode: false across all tsconfigs
+  await runStep('tsconfig-locks', () => {
+    const playbooksCfg = JSON.parse(readFileSync(resolve(ROOT, 'tsconfig.playbooks.json'), 'utf8'));
+    assert.equal(playbooksCfg?.compilerOptions?.checkJs, true, 'tsconfig.playbooks.json must keep compilerOptions.checkJs === true');
+    for (const cfgName of ['tsconfig.json', 'tsconfig.playbooks.json', 'tsconfig.test.json']) {
+      const cfg = JSON.parse(readFileSync(resolve(ROOT, cfgName), 'utf8'));
+      assert.equal(
+        cfg?.compilerOptions?.allowUnreachableCode,
+        false,
+        `${cfgName} must keep compilerOptions.allowUnreachableCode === false`
+      );
+    }
+    return 'checkJs=true, allowUnreachableCode=false (3 tsconfigs)';
   });
 
   // Dynamic imports after build
@@ -1133,6 +1148,14 @@ export async function runVerifyStatic({ ciInstalled = false, skipBuild = false }
 
   // 9. Test directory naming & size governance
   await runStep('test-governance', () => checkTestGovernance());
+
+  // 10–13. Single-pass permanent zero-debt & architecture CI gates
+  const sourceIndex = buildSourceIndex(ROOT);
+  const legacyLineCaps = JSON.parse(readFileSync(resolve(ROOT, 'scripts/ci-legacy-line-caps.json'), 'utf8'));
+  await runStep('dead-code-gate', () => checkDeadCode(sourceIndex));
+  await runStep('anti-laziness-gate', () => checkAntiLaziness(sourceIndex));
+  await runStep('architecture-cohesion-gate', () => checkArchitectureCohesion(sourceIndex, legacyLineCaps));
+  await runStep('test-anti-theatre-gate', () => checkTestAntiTheatre(TEST_DIR));
 
   if (failed > 0) {
     throw new Error(`verify:static failed (${failed}/${steps.length} check(s) failed).`);

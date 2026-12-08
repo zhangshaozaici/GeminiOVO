@@ -23,7 +23,7 @@ import type {
   WorldLike,
 } from './types.js';
 
-export const FACE_OFFSETS: ReadonlyArray<readonly [number, number, number]> = Object.freeze([
+const FACE_OFFSETS: ReadonlyArray<readonly [number, number, number]> = Object.freeze([
   [1, 0, 0],
   [-1, 0, 0],
   [0, 1, 0],

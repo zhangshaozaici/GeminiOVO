@@ -283,40 +283,4 @@ export class CommitmentVerifier {
     }
     return fulfilled;
   }
-
-  verifyFromContainerSnapshot(
-    {
-      containerKey,
-      items = [],
-      confirmedWrite = false,
-      pos = null,
-      dimension = null,
-    }: {
-      containerKey?: string;
-      items?: readonly unknown[];
-      confirmedWrite?: boolean;
-      pos?: unknown;
-      dimension?: string | null;
-    } = {},
-    now: number,
-  ): UnknownRecord[] {
-    if (!containerKey) return [];
-    if (confirmedWrite) {
-      return this.verifyFromContainerReceipt(
-        { containerKey, pos, dimension, items, confirmedWrite: true },
-        now,
-      );
-    }
-    const nextCounts = new Map<string, number>();
-    for (const rawItem of Array.isArray(items) ? items : []) {
-      const it = asRecord(rawItem);
-      const name = asString(it?.name);
-      const cnt = asNumber(it?.count);
-      if (name && cnt !== undefined && cnt > 0) {
-        nextCounts.set(name, (nextCounts.get(name) ?? 0) + cnt);
-      }
-    }
-    this.rememberContainerTotals(containerKey, nextCounts);
-    return [];
-  }
 }

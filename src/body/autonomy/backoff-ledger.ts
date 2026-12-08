@@ -24,14 +24,14 @@ import type {
 export const VITAL_BACKOFF_BASE_MS = 500;
 export const VITAL_BACKOFF_MAX_MS = 2000;
 export const BREATH_REFUGE_COOLDOWN_MS = 1500;
-export const DROP_BACKOFF_MS = 5000;
-export const DROP_MOVE_RESET_DIST = 0.35;
+const DROP_BACKOFF_MS = 5000;
+const DROP_MOVE_RESET_DIST = 0.35;
 export const MAINTENANCE_BACKOFF_MS = Object.freeze([8_000, 20_000, 45_000]);
-export const MAX_BACKOFF_ENTRIES = 128;
+const MAX_BACKOFF_ENTRIES = 128;
 /** Minimum displacement required to unlock retreat backoff so a single ~0.9-1.8m melee knockback never resets it. */
-export const RETREAT_SAME_SPOT_RADIUS = 2.5;
+const RETREAT_SAME_SPOT_RADIUS = 2.5;
 
-export function setBounded<K, V>(map: Map<K, V>, key: K, val: V, cap = MAX_BACKOFF_ENTRIES): void {
+function setBounded<K, V>(map: Map<K, V>, key: K, val: V, cap = MAX_BACKOFF_ENTRIES): void {
   if (map.has(key)) map.delete(key);
   else if (map.size >= cap) {
     const oldest = map.keys().next().value;

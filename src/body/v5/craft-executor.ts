@@ -5,7 +5,13 @@ import { notSent } from '../placement-verifier.js';
 import { sendBlockPlace } from '../protocol/input-763.js';
 import { canWriteClientPacket, writeClientPacket } from '../protocol/protocol-adapter.js';
 import { key } from '../navigation/terrain.js';
-import { STORAGE_SLOTS_END, STORAGE_SLOTS_START, itemVariantKey, simulateCraft } from '../inventory/capacity.js';
+import {
+  STORAGE_SLOTS_END,
+  STORAGE_SLOTS_START,
+  itemVariantKey,
+  simulateCraft,
+  type SimulateCraftOptions,
+} from '../inventory/capacity.js';
 import { isHighValueEnchanted } from '../inventory/item-ref.js';
 import {
   abortable,
@@ -100,8 +106,8 @@ function asRecipe(value: unknown): RecipeLike | null {
   return value as RecipeLike;
 }
 
-function runSimulateCraft(ledger: unknown, recipeSpec: unknown, data: MinecraftDataLike | null | undefined): SimulateCraftResult {
-  return Reflect.apply(simulateCraft, undefined, [ledger, recipeSpec, data ?? null]) as SimulateCraftResult;
+function runSimulateCraft(ledger: unknown, recipeSpec: SimulateCraftOptions, data: MinecraftDataLike | null | undefined): SimulateCraftResult {
+  return simulateCraft(ledger, recipeSpec, data ?? null) as SimulateCraftResult;
 }
 
 function getSyncWindowFn(bot: ConnectedMineflayerBotLike): ((win: WindowLike) => unknown) | null {

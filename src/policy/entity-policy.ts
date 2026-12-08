@@ -69,7 +69,7 @@ export const NON_COMBAT_ENTITY_TYPES = Object.freeze(new Set([
   'global',
 ]));
 
-export const NEUTRAL_MOB_NAMES = Object.freeze(new Set([
+const NEUTRAL_MOB_NAMES = Object.freeze(new Set([
   'zombified_piglin',
   'enderman',
   'piglin',

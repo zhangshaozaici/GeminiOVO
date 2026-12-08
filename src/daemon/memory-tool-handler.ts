@@ -1,4 +1,4 @@
-import { CONNECTION_STATES as C, searchSurvivalKnowledge } from '../contracts/index.js';
+import { CONNECTION_STATES as C } from '../contracts/index.js';
 import { resolveWorldKey, type MemoryStore } from './memory-store.js';
 import { classifyOwnerOrder } from './chat/intent-classifier.js';
 import { safeBodyDimension } from './body-accessors.js';
@@ -124,7 +124,7 @@ export function checkProjectWait(ctx: MemoryToolContext, chatEvent: DaemonEventR
   if (ctx.getState() === C.READY) {
     try {
       snapshot = ctx.getBody()?.snapshot?.() ?? null;
-    } catch {}
+    } catch { /* ignore: body may be mid-disconnect while evaluating project wait */ }
   }
   return ctx.projectManager.evaluateWait({
     worldKey: activeWorldKey(ctx),
@@ -183,19 +183,17 @@ export async function handleMemoryCall(
       }
     }
     lessonHits.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
-    const base = searchSurvivalKnowledge({
-      query: asString(args.query) ?? '',
-      category: asString(args.category) ?? null,
-      tags: Array.isArray(args.tags) ? args.tags.map(String) : null,
-      limit: 20,
-    });
-    const filteredCards = base.results.filter((c) => !forgotten.has(c.id));
-    const merged = [...lessonHits, ...filteredCards].slice(0, limit);
+    const category = asString(args.category)?.trim().toLowerCase() || null;
+    const filtered = category
+      ? lessonHits.filter((l) => String(l.category ?? '').toLowerCase() === category)
+      : lessonHits;
     return {
-      ...base,
-      matched: lessonHits.length + filteredCards.length,
-      lessons_matched: lessonHits.length,
-      results: merged,
+      query: cleanQuery,
+      category,
+      total_cards: 0,
+      matched: filtered.length,
+      lessons_matched: filtered.length,
+      results: filtered.slice(0, limit),
     };
   }
 

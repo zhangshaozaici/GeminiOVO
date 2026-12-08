@@ -400,7 +400,7 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
     dedupKey: 'move',
     recoverable: true,
     sideEffects: 'movement',
-    signature: `mc.move(opts: { to?: Point; near?: Pos; entityId?: number; awayFrom?: Point; work?: { op: "dig"|"use"|"place"; targets: Point[]; reach?: number }; surface?: ${JOURNEY_GOAL_TYPES.surface}; level?: ${JOURNEY_GOAL_TYPES.level}; overland?: ${JOURNEY_GOAL_TYPES.overland}; distance?: number; range?: number; route?: "safe"|"wilderness"; maxBreak?: number; maxPlace?: number; allowParkour?: boolean; allowLongParkour?: boolean; allowBridge?: boolean; allowPillar?: boolean; leash?: { pos: Point; radius: number }; timeoutMs?: number }): Promise<MoveResult>`,
+    signature: `mc.move(opts: { to?: Point; near?: Pos; entityId?: number; awayFrom?: Point; work?: { op: "dig"|"use"|"place"; targets: Point[]; reach?: number; specs?: ({ block?: string; props?: object }|null)[]; jump?: boolean }; surface?: ${JOURNEY_GOAL_TYPES.surface}; level?: ${JOURNEY_GOAL_TYPES.level}; overland?: ${JOURNEY_GOAL_TYPES.overland}; distance?: number; range?: number; route?: "safe"|"wilderness"; maxBreak?: number; maxPlace?: number; allowParkour?: boolean; allowLongParkour?: boolean; allowBridge?: boolean; allowPillar?: boolean; leash?: { pos: Point; radius: number }; timeoutMs?: number }): Promise<MoveResult>`,
     summary: 'Navigate to a point, reach band, work face or journey goal, or retreat. Safe allows natural clearance and a shore foothold; wilderness adds budgeted digs, bridges and pillars.',
     params: [
       { name: 'to', type: 'Point', required: false, default: undefined, description: 'Destination coordinates.' },
@@ -462,8 +462,8 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       }
       if (opts.work !== undefined) {
         assertPlainObject(opts.work, 'work');
-        const { op, targets, reach } = opts.work;
-        rejectUnknownKeys(opts.work, ['op', 'targets', 'reach'], 'work');
+        const { op, targets, reach, specs, jump } = opts.work;
+        rejectUnknownKeys(opts.work, ['op', 'targets', 'reach', 'specs', 'jump'], 'work');
         assertEnum(op, ['dig', 'use', 'place'], 'work.op');
         if (!Array.isArray(targets) || targets.length < 1 || targets.length > 32) bad('Param "work.targets" must contain 1..32 points.');
         const points = targets.map(p => assertPoint(p, 'work.targets'));
@@ -471,7 +471,40 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
           bad('Param "work.targets" must reference distinct block cells.');
         }
         if (reach !== undefined) assertNumberRange(reach, 'work.reach', .1, op === 'dig' ? 4.5 : 4);
-        out.work = { op, targets: points, ...(reach !== undefined && { reach }) };
+        if (jump !== undefined && typeof jump !== 'boolean') bad('Param "work.jump" must be a boolean.');
+        let validatedSpecs: Array<{ block?: string; props?: Record<string, string | number | boolean> } | null> | undefined;
+        if (specs !== undefined) {
+          if (!Array.isArray(specs) || specs.length !== points.length) bad('Param "work.specs" must match work.targets length.');
+          validatedSpecs = specs.map((entry) => {
+            if (entry === null || entry === undefined) return null;
+            assertPlainObject(entry, 'work.specs[]');
+            rejectUnknownKeys(entry, ['block', 'props'], 'work.specs[]');
+            const clean: { block?: string; props?: Record<string, string | number | boolean> } = {};
+            if (entry.block !== undefined) {
+              if (typeof entry.block !== 'string' || !entry.block) bad('Param "work.specs[].block" must be a non-empty string.');
+              clean.block = entry.block;
+            }
+            if (entry.props !== undefined) {
+              assertPlainObject(entry.props, 'work.specs[].props');
+              const propsClean: Record<string, string | number | boolean> = {};
+              for (const [k, v] of Object.entries(entry.props)) {
+                if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') {
+                  bad(`Param "work.specs[].props.${k}" must be string, number, or boolean.`);
+                }
+                propsClean[k] = v;
+              }
+              clean.props = propsClean;
+            }
+            return clean;
+          });
+        }
+        out.work = {
+          op,
+          targets: points,
+          ...(reach !== undefined && { reach }),
+          ...(validatedSpecs !== undefined && { specs: validatedSpecs }),
+          ...(jump !== undefined && { jump }),
+        };
       }
       if (opts.to !== undefined) out.to = assertPoint(opts.to, 'to');
       if (opts.near !== undefined) out.near = assertIntPos(opts.near, 'near');

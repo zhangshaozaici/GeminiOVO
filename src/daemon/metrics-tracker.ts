@@ -314,6 +314,7 @@ export class MetricsTracker {
   capabilityIssueCalls: Map<string, number>;
   timeBreakdown: { active_wall_ms: number; cap_work_sum_ms: number; handover_idle_gap_ms: number; script_wall_ms: number };
   _activeIntervals: Array<[number, number]>;
+  _openActiveWallMs: number;
   _retiredActiveWallMs: number;
   _retiredWatermark: number;
   _untimedActiveWallMs: number;
@@ -323,7 +324,6 @@ export class MetricsTracker {
   prewarmOutcomes: Record<string, number>;
   bodyStats: Map<string, RollingStats>;
   bodyTimelineJobs: { jobs_with_input: number; no_input_jobs: number };
-  bodyStates: Record<string, number>;
   handoverGap: RollingStats;
   bridgeTiming: RollingStats;
   bridgeFlushTiming: RollingStats;
@@ -335,8 +335,6 @@ export class MetricsTracker {
     owner_queries: number;
     non_directive_queries: number;
     non_directive_no_interruptions: number;
-    tier1_factual: number;
-    ambient_lines: number;
     world_moments: number;
     playbook_narrations: number;
     reply_latency_ms: RollingStats;
@@ -469,6 +467,7 @@ export class MetricsTracker {
     this.capabilityIssueCalls = new Map();
     this.timeBreakdown = { active_wall_ms: 0, cap_work_sum_ms: 0, handover_idle_gap_ms: 0, script_wall_ms: 0 };
     this._activeIntervals = [];
+    this._openActiveWallMs = 0;
     this._retiredActiveWallMs = 0;
     this._retiredWatermark = -Infinity;
     this._untimedActiveWallMs = 0;
@@ -478,7 +477,6 @@ export class MetricsTracker {
     this.prewarmOutcomes = zeros(['ready_hit','claimed_not_ready','cold','fallback']);
     this.bodyStats = new Map(bodyPhases.map(name => [name, new RollingStats()]));
     this.bodyTimelineJobs = { jobs_with_input: 0, no_input_jobs: 0 };
-    this.bodyStates = zeros(['no_intent','planning','entity_wait','digging','awaiting_confirm','handover','stopped']);
     this.handoverGap = new RollingStats();
     this.bridgeTiming = new RollingStats(100);
     this.bridgeFlushTiming = new RollingStats(100);
@@ -490,8 +488,6 @@ export class MetricsTracker {
       owner_queries: 0,
       non_directive_queries: 0,
       non_directive_no_interruptions: 0,
-      tier1_factual: 0,
-      ambient_lines: 0,
       world_moments: 0,
       playbook_narrations: 0,
       reply_latency_ms: new RollingStats(100),
@@ -607,32 +603,47 @@ export class MetricsTracker {
     let s = Math.max(start, this._retiredWatermark);
     let e = end;
     if (e <= s) return;
-    let insertIdx = intervals.length;
-    let removeCount = 0;
-    for (let i = 0; i < intervals.length; i++) {
-      const [is, ie] = intervals[i];
-      if (ie < s) continue;
-      if (is > e) {
-        if (removeCount === 0) insertIdx = i;
-        break;
+    // O(1) monotonic tail fast-path (covers >99% of RPC intervals).
+    const last = intervals.length > 0 ? intervals[intervals.length - 1] : null;
+    if (!last || s > last[1]) {
+      intervals.push([s, e]);
+      this._openActiveWallMs += (e - s);
+    } else if (s >= last[0]) {
+      if (e > last[1]) {
+        this._openActiveWallMs += (e - last[1]);
+        last[1] = e;
       }
-      if (removeCount === 0) insertIdx = i;
-      removeCount++;
-      if (is < s) s = is;
-      if (ie > e) e = ie;
+    } else {
+      let insertIdx = intervals.length;
+      let removeCount = 0;
+      let removedSpan = 0;
+      for (let i = 0; i < intervals.length; i++) {
+        const [is, ie] = intervals[i];
+        if (ie < s) continue;
+        if (is > e) {
+          if (removeCount === 0) insertIdx = i;
+          break;
+        }
+        if (removeCount === 0) insertIdx = i;
+        removeCount++;
+        removedSpan += (ie - is);
+        if (is < s) s = is;
+        if (ie > e) e = ie;
+      }
+      intervals.splice(insertIdx, removeCount, [s, e]);
+      this._openActiveWallMs += (e - s) - removedSpan;
     }
-    intervals.splice(insertIdx, removeCount, [s, e]);
     while (intervals.length > MAX_ACTIVE_INTERVALS) {
       const [rs, re] = intervals.shift()!;
-      this._retiredActiveWallMs += (re - rs);
+      const span = re - rs;
+      this._openActiveWallMs = Math.max(0, this._openActiveWallMs - span);
+      this._retiredActiveWallMs += span;
       if (re > this._retiredWatermark) this._retiredWatermark = re;
     }
   }
 
   _activeWallMs() {
-    let openSum = 0;
-    for (const [s, e] of this._activeIntervals) openSum += (e - s);
-    return this._retiredActiveWallMs + openSum + this._untimedActiveWallMs;
+    return this._retiredActiveWallMs + this._openActiveWallMs + this._untimedActiveWallMs;
   }
 
   _isKnownRejectedWrite({ dispatch, effects, errorCode, outcome, confirmed }: WriteDispatchContext = {}): boolean {
@@ -885,10 +896,6 @@ export class MetricsTracker {
     this.missions.segments_total += chars(segments);
   }
 
-  recordBodyState(state: string): void {
-    if (Object.hasOwn(this.bodyStates, state)) this.bodyStates[state]++;
-  }
-
   recordRecoveryLookup(): void { this.receiptOutcomes.recovery_lookups++; }
 
   recordReceiptTotals(source: unknown, totals: unknown): void {
@@ -994,12 +1001,6 @@ export class MetricsTracker {
       case 'non_directive':
         this.companionChat.non_directive_queries++;
         if (duringJob) this.companionChat.non_directive_no_interruptions++;
-        break;
-      case 'tier1_factual':
-        this.companionChat.tier1_factual++;
-        break;
-      case 'ambient':
-        this.companionChat.ambient_lines++;
         break;
       case 'world_moment':
         this.companionChat.world_moments++;
@@ -1356,7 +1357,6 @@ export class MetricsTracker {
           no_input_jobs: this.bodyTimelineJobs.no_input_jobs,
           short_stalls: this.bodyFluency.short_stalls,
           heading_reversals: this.bodyFluency.heading_reversals,
-          state_counts: { ...this.bodyStates },
         },
         handover_gap_ms: this.handoverGap.summary(),
         queue: {
@@ -1392,8 +1392,6 @@ export class MetricsTracker {
           owner_queries: this.companionChat.owner_queries,
           non_directive_queries: this.companionChat.non_directive_queries,
           non_directive_no_interruptions: this.companionChat.non_directive_no_interruptions,
-          tier1_factual: this.companionChat.tier1_factual,
-          ambient_lines: this.companionChat.ambient_lines,
           world_moments: this.companionChat.world_moments,
           playbook_narrations: this.companionChat.playbook_narrations,
           reply_latency_ms: this.companionChat.reply_latency_ms.summary(),

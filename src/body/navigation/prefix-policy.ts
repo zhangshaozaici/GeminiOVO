@@ -10,7 +10,7 @@ import {
 import type { NavEdgeLike, StancePos } from './types.js';
 
 export const SEGMENT_EDGES = 32;
-export const SEGMENT_CUTS = 6;
+const SEGMENT_CUTS = 6;
 
 export type PrefixStanceLike = StancePos;
 
@@ -107,7 +107,7 @@ export function classifyPrefixEdge(p: PrefixEdgeLike, spec: PrefixSpecLike) {
   };
 }
 
-export function waterPrefixMargin(
+function waterPrefixMargin(
   moves: PrefixMovesLike | null | undefined,
   path: readonly PrefixEdgeLike[] | null | undefined,
   node: PrefixNodeLike | null | undefined

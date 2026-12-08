@@ -110,13 +110,6 @@ export interface ScanAroundOpts {
   isCellUncertain?: unknown;
 }
 
-export const isSolid = (block: BlockName) => block != null && !['air', 'water', 'lava', 'fire', 'soul_fire'].includes(block);
-const hazard = (block: string) => [
-  'lava', 'flowing_lava', 'fire', 'soul_fire', 'magma_block',
-  'campfire', 'soul_campfire', 'cactus', 'sweet_berry_bush', 'powder_snow', 'pointed_dripstone',
-  'wither_rose', 'cobweb', 'sculk_sensor', 'calibrated_sculk_sensor', 'sculk_shrieker',
-].includes(block);
-const isWaterName = (block: unknown) => block === 'water' || block === 'flowing_water';
 const isTreeName = (name: BlockName) => Boolean(name && (/^.*_(?:log|stem|leaves)$/.test(name) || name === 'bamboo_block' || name === 'stripped_bamboo_block'));
 
 function classifyHazardKind(name: BlockName): HazardKindName {

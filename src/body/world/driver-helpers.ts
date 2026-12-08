@@ -62,7 +62,7 @@ export const check = (signal: AbortSignal): void => {
   if (signal.aborted) throw abortReason(signal);
 };
 
-export const WINDOW_BLOCKS = new Set([
+const WINDOW_BLOCKS = new Set([
   'crafting_table', 'furnace', 'blast_furnace', 'smoker',
   'chest', 'trapped_chest', 'ender_chest', 'barrel', 'shulker_box',
   'hopper', 'dropper', 'dispenser',
@@ -179,7 +179,6 @@ export const PROCESSING_CONTAINERS = new Set(['furnace', 'blast_furnace', 'smoke
 export const DRAINING_CONTAINERS = new Set(['hopper']);
 export const NEAR_WORLD_MUTATION_RADIUS = 26;
 export const NEAR_CHUNK_MUTATION_RADIUS = 2;
-export const SHIELD_REBLOCK_COOLDOWN_MS = 600;
 export const VITAL_TRAPPED_THROTTLE_MS = 2000;
 export const DIG_CLICK_TIMEOUT = 500;
 export const ROUTINE_REFLEX_INTERVAL_MS = 220;
@@ -355,15 +354,6 @@ export function isDriverProtectedCell(
   const portPolicy = host.navigationPort?.blockPolicy;
   const portProfile = host.navigationPort?.profile ?? host.profile?.name;
   return Boolean(portPolicy?.isProtected?.({ worldProfile: portProfile, dimension, pos: c }));
-}
-
-export function getAuthoritativeItems<T extends { slot: number; name: string }>(
-  ledger: { item: (slot: number) => { name?: string } | null | undefined },
-  bot: { inventory: { slots: Array<T | null | undefined> } },
-  start = 9,
-  end = 46,
-): T[] {
-  return bot.inventory.slots.slice(start, end).filter((i): i is T => Boolean(i && ledger.item(i.slot)?.name === i.name));
 }
 
 export function preserveOrAnnotateAbort(

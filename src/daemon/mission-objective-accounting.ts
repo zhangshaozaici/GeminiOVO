@@ -203,7 +203,7 @@ function hasNonEmptyLength(v: unknown): boolean {
   return false;
 }
 
-export const BENIGN_COMPLETION_REASONS = new Set(['already_satisfied', 'no_crops_found', 'completed', 'ok']);
+const BENIGN_COMPLETION_REASONS = new Set(['already_satisfied', 'no_crops_found', 'completed', 'ok']);
 
 export function cloneJsonSafe<T = unknown>(value: T): T {
   if (value === undefined) return undefined as T;
@@ -221,13 +221,13 @@ export function byteLen(obj: unknown): number {
   return Buffer.byteLength(JSON.stringify(obj), 'utf8');
 }
 
-export const ACTION_LEDGER_KEYS = new Set(['broken', 'placed', 'opened', 'hits']);
-export const NON_PLACE_ACTION_LEDGER_KEYS = new Set(['broken', 'opened', 'hits']);
+const ACTION_LEDGER_KEYS = new Set(['broken', 'placed', 'opened', 'hits']);
+const NON_PLACE_ACTION_LEDGER_KEYS = new Set(['broken', 'opened', 'hits']);
 export const ITEM_OBJECTIVE_PLAYBOOKS = new Set(['gather', 'produce', 'transfer']);
-export const GENERIC_ITEM_CONFIRMED_PRECEDENCE = ['obtained', 'confirmed', 'crafted'];
+const GENERIC_ITEM_CONFIRMED_PRECEDENCE = ['obtained', 'confirmed', 'crafted'];
 export const GENERIC_ITEM_CONFIRMED_KEYS = new Set(GENERIC_ITEM_CONFIRMED_PRECEDENCE);
 
-export function stripMcPrefix(name: unknown): string {
+function stripMcPrefix(name: unknown): string {
   return typeof name === 'string' ? name.trim().replace(/^minecraft:/, '') : '';
 }
 
@@ -236,7 +236,7 @@ export function safeWorldRev(body: MissionBodyInput, snapshot?: SnapshotLike | U
     const wqRaw = typeof body?.worldQuery === 'function' ? body.worldQuery() : body?.worldQuery;
     const wq = asRecord(wqRaw);
     if (wq && typeof wq.sectionRev === 'number' && Number.isFinite(wq.sectionRev)) return wq.sectionRev;
-  } catch {}
+  } catch { /* ignore: worldQuery unavailable on disconnected body; fall back to snapshot */ }
   const snap = asRecord(snapshot);
   if (snap && typeof snap.sectionRev === 'number' && Number.isFinite(snap.sectionRev)) return snap.sectionRev;
   return 0;
@@ -314,7 +314,7 @@ export function buildSegmentLoopSignature({ playbook, params, snapshot, worldRev
   return JSON.stringify([poseKey, exitKey, targetKey, worldRev ?? 0]);
 }
 
-export function extractObjectiveTargets(objectivePlaybook: string, objectiveParams: ObjectiveParams | null | undefined): { hasTargets: boolean; targets: string[] } {
+function extractObjectiveTargets(objectivePlaybook: string, objectiveParams: ObjectiveParams | null | undefined): { hasTargets: boolean; targets: string[] } {
   const targets: string[] = [];
   const addTarget = (raw: unknown) => {
     const clean = stripMcPrefix(raw);
@@ -387,7 +387,7 @@ export function isObjectiveItemMatch(key: unknown, objectivePlaybook: string, ob
   return false;
 }
 
-export function deduplicateItemConfirmedKeys(out: Record<string, number>): Record<string, number> {
+function deduplicateItemConfirmedKeys(out: Record<string, number>): Record<string, number> {
   const keys = Object.keys(out);
   const hasSpecificKey = keys.some((k) => !GENERIC_ITEM_CONFIRMED_KEYS.has(k));
   if (hasSpecificKey) {
@@ -435,7 +435,7 @@ export function sumConfirmedNumbers(confirmed: unknown, excludeKeys: Set<string>
   return sum;
 }
 
-export function mergeConfirmedCounts(target: Record<string, number>, src: unknown, excludeKeys: Set<string> | null = null): void {
+function mergeConfirmedCounts(target: Record<string, number>, src: unknown, excludeKeys: Set<string> | null = null): void {
   if (!isRecord(src)) return;
   for (const [k, v] of Object.entries(src)) {
     if (excludeKeys && excludeKeys.has(k)) continue;

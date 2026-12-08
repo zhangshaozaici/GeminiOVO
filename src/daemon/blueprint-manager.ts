@@ -133,7 +133,7 @@ function readInventoryCounts(body: DaemonBodyPortLike | null | undefined, snapsh
         add(rec?.name ?? rec?.item, rec?.count);
       }
       if (counts.size > 0) return counts;
-    } catch {}
+    } catch { /* ignore: slotSnapshot unavailable; fall back to snapshot inventory */ }
   }
 
   const snapInv = snapshot?.inventory;
@@ -158,7 +158,7 @@ function lookupOwnedCount(
     try {
       const n = body.authoritativeCount(item);
       if (typeof n === 'number' && Number.isFinite(n) && n >= 0) return Math.floor(n);
-    } catch {}
+    } catch { /* ignore: authoritativeCount unavailable on disconnected body */ }
   }
   return 0;
 }
@@ -313,7 +313,7 @@ function toSafeBlueprintMap(raw: unknown): Record<string, StoredBlueprintRecord>
     try {
       const clean = normalizeBlueprintId(k, 'id');
       if (isStoredBlueprintRecord(v)) map[clean] = v;
-    } catch {}
+    } catch { /* ignore: skip malformed blueprint entry from persisted store */ }
   }
   return map;
 }
@@ -902,7 +902,11 @@ export class BlueprintManager {
   async syncAfterSlice(
     worldKey: string,
     slice: BlueprintSlicePlan,
-    ctx: { body?: DaemonBodyPortLike | null; snapshot?: SnapshotLike | null } = {}
+    ctx: {
+      body?: DaemonBodyPortLike | null;
+      snapshot?: SnapshotLike | null;
+      dynamicScaffolds?: ReadonlyArray<{ pos: Point3; block?: string }>;
+    } = {}
   ): Promise<{ doneBlocks: number; totalBlocks: number; remainingBlocks: number; scaffoldsRemaining: number; missingMaterials: Record<string, number> }> {
     const store = await this._loadStore(worldKey);
     const bp = Object.hasOwn(store.blueprints, slice.blueprintId) ? store.blueprints[slice.blueprintId] : undefined;
@@ -918,6 +922,7 @@ export class BlueprintManager {
 
     const playerPos = isValidPoint(ctx.snapshot?.pos) ? ctx.snapshot.pos : null;
     let mutated = false;
+    const blueprintCellKeys = new Set(bp.spec.cells.map((c) => posKey(c.pos)));
 
     if (slice.phase === 'scaffold_place' && Array.isArray(slice.sliceCells) && slice.sliceCells.length > 0) {
       const obs = observeCellsBatched(ctx.body, playerPos, slice.sliceCells.map((c) => c.pos));
@@ -944,6 +949,26 @@ export class BlueprintManager {
       if (remainingScaffolds.length !== bp.activeScaffolds.length) {
         bp.activeScaffolds = remainingScaffolds;
         mutated = true;
+      }
+    }
+
+    // Reconcile any ad-hoc dynamic scaffolds placed by place.js during build slices via live server observation.
+    if (Array.isArray(ctx.dynamicScaffolds) && ctx.dynamicScaffolds.length > 0) {
+      const validDyn = ctx.dynamicScaffolds.filter((s) => isValidPoint(s?.pos) && !blueprintCellKeys.has(posKey(s.pos)));
+      if (validDyn.length > 0) {
+        const dynObs = observeCellsBatched(ctx.body, playerPos, validDyn.map((s) => s.pos));
+        const existing = new Set(bp.activeScaffolds.map((s) => posKey(s.pos)));
+        for (const s of validDyn) {
+          const k = posKey(s.pos);
+          if (existing.has(k)) continue;
+          const live = dynObs.get(k);
+          if (live?.state === 'known' && live.block && !isAirBlockName(live.block) &&
+              (!s.block || matchesBlockName(s.block, live.block))) {
+            bp.activeScaffolds.push({ pos: { x: Math.floor(s.pos.x), y: Math.floor(s.pos.y), z: Math.floor(s.pos.z) }, block: live.block });
+            existing.add(k);
+            mutated = true;
+          }
+        }
       }
     }
 
@@ -976,7 +1001,7 @@ export async function handleBlueprintCall(ctx: BlueprintToolContext, rawArgs: Un
   let snapshot: SnapshotLike | null = null;
   try {
     snapshot = body?.snapshot?.() ?? null;
-  } catch {}
+  } catch { /* ignore: body snapshot unavailable while handling blueprint call */ }
 
   switch (action) {
     case 'create':

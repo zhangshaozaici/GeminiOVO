@@ -106,7 +106,7 @@ interface PacketCapture {
 
 // 1.20.1's registry keeps minY/height but discards ultrawarm. Retain the
 // server's dimension TYPE table, never infer it from a biome or level name.
-export function readDimensionTypes(codec: unknown): Map<string, DimensionTypeInfo> {
+function readDimensionTypes(codec: unknown): Map<string, DimensionTypeInfo> {
   return decodeDimensionTypes1201(codec);
 }
 
@@ -149,6 +149,7 @@ export class MineflayerFallWater {
   onAbort: (() => void) | null;
   watchdog: ReturnType<typeof setTimeout> | null;
   sending: PacketCapture | null;
+  lastPending: boolean;
 
   constructor(driver: FallWaterDriverLike, session?: FallWaterSessionLike | null) {
     this.driver = driver;
@@ -161,10 +162,12 @@ export class MineflayerFallWater {
     this.fallPeakY = null;
     this.fallPreempted = false;
     this.lastPreemptAt = null;
+    this.lastPending = false;
     this.tpsAt = null;
     this.onAbort = null;
     this.watchdog = null;
     this.sending = null;
+    this.lastPending = false;
   }
 
   reset(reason?: string): void {
@@ -176,6 +179,7 @@ export class MineflayerFallWater {
     this.fallPeakY = null;
     this.fallPreempted = false;
     this.lastPreemptAt = null;
+    this.lastPending = false;
   }
 
   ping(packet: PlayerInfoLatencyPacket | null | undefined, now: number): void {
@@ -526,6 +530,13 @@ export class MineflayerFallWater {
       if (this.lease) this.interrupt('physics_unavailable');
       return undefined;
     }
+    const vy = Number.isFinite(e.velocity?.y) ? e.velocity.y : 0;
+    const groundedIdle = e.onGround === true && vy >= -0.08;
+    // Fast-path: when no fall-water recovery is active and the bot is disabled, grounded, or already in water,
+    // skip snapshot creation and per-tick blockAt probes completely.
+    if (!this.lease && !this.lastPending && (!enabled || groundedIdle || Boolean(e.isInWater))) {
+      return undefined;
+    }
     const rawUltra = getUltrawarm();
     const ultrawarm = typeof rawUltra === 'boolean' ? rawUltra : null;
     const heldSlot = enabled ? handSlot(b) : null;
@@ -561,6 +572,7 @@ export class MineflayerFallWater {
       prepare: (p: FallWaterPrepareRequest) => this.prepare(p),
       use: (p: FallWaterUseRequest) => this.use(p, frame),
     });
+    this.lastPending = Boolean(report.pending);
     if (!report.pending) this.finish(report);
     else if (this.lease) {
       if (this.watchdog) this.watchdog.refresh();

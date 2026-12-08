@@ -626,8 +626,12 @@ export class PickupController {
       const w = watchedTargets.get(e.id);
       if (w && !w.reused && e.position) {
         w.lastPos = xyz(e.position);
+        woke = true;
+        return;
       }
-      woke = true;
+      if (e.name === 'item' || e.objectType === 'Item' || e.type === 'object') {
+        woke = true;
+      }
     };
 
     const onCollect = (rawPkt: unknown) => {

@@ -230,7 +230,10 @@ function classifyMeleeWeapon(cleanName: string): WeaponClassification | null {
     return { kind: 'trident', isWeapon: true, baseDamage: 9, periodS: WEAPON_COOLDOWN_TICKS.trident * 0.05 };
   }
   if (Object.hasOwn(TOOL_DAMAGE, cleanName)) {
-    return { kind: 'tool', isWeapon: false, baseDamage: TOOL_DAMAGE[cleanName], periodS: WEAPON_COOLDOWN_TABLE[cleanName] * 0.05 };
+    const baseDamage = TOOL_DAMAGE[cleanName];
+    // Stone/iron/diamond/netherite pickaxes & shovels (damage >= 3) serve as emergency melee weapons
+    // so a miner holding a pickaxe is never misclassified as helpless/unarmed.
+    return { kind: 'tool', isWeapon: baseDamage >= 3, baseDamage, periodS: WEAPON_COOLDOWN_TABLE[cleanName] * 0.05 };
   }
   return null;
 }
@@ -258,6 +261,9 @@ function meleeEnchantDamageBonus(item: CombatItemLike | null | undefined, target
 function isBetterWeaponCandidate(cand: WeaponCandidate, best: WeaponCandidate | null): boolean {
   if (!best) return true;
   if (cand.isWeapon !== best.isWeapon) return cand.isWeapon;
+  const candPrimary = cand.kind !== 'tool';
+  const bestPrimary = best.kind !== 'tool';
+  if (candPrimary !== bestPrimary) return candPrimary;
   if (Math.abs(cand.score - best.score) > 1e-9) return cand.score > best.score;
   if (cand.isHeld !== best.isHeld) return cand.isHeld;
   if (cand.isHotbar !== best.isHotbar) return cand.isHotbar;

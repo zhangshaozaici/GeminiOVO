@@ -1,7 +1,7 @@
 import { cell, distance, key, offset } from '../navigation/terrain.js';
 import { IndexedMinHeap } from '../navigation/search.js';
 import { isEyeSubmerged, quoteDig, resolveRemainingAirMs } from '../world/work-quote.js';
-import { classifyUnderwaterBreathBlock, isMagmaColumnHazard } from '../navigation/water-and-boat.js';
+import { classifyUnderwaterBreathBlock, isMagmaColumnHazard } from '../navigation/water-locomotion.js';
 import type { ItemLike } from '../world-query/types.js';
 import {
   isBotPoseInput,

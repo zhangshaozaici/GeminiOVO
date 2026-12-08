@@ -164,7 +164,7 @@ function isSoftYieldError(value: unknown): boolean {
 }
 
 function runResolveMaxStackSize(stack: SlotItemLike, data: MinecraftDataLike | null | undefined): number {
-  return Reflect.apply(resolveMaxStackSize, undefined, [stack, data ?? null]) as number;
+  return resolveMaxStackSize(stack, data ?? null);
 }
 
 /**
@@ -215,7 +215,7 @@ export async function executeLook(
             if (typeof cy === 'number' && Number.isFinite(cy) && typeof cp === 'number' && Number.isFinite(cp)) {
               Promise.resolve(bot.look?.(cy, cp, true)).catch(() => {});
             }
-          } catch {}
+          } catch { /* ignore: best-effort look restore on abort */ }
         };
         const wasDispatched = Boolean(op._dispatched);
         op.markDispatched?.();
@@ -400,7 +400,7 @@ export async function executeControl(
         try {
           if (op.wait) await op.wait(wakePromise as Promise<unknown>);
           else await (wakePromise as Promise<unknown>);
-        } catch {}
+        } catch { /* ignore: wake wait falls through to sleeping state check */ }
       }
       if (bot.isSleeping) {
         const deadline = Math.min(Math.max(durationMs || 800, 500), 1500);

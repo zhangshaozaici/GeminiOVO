@@ -1,10 +1,59 @@
 import { Vec3 } from 'vec3';
+import { isWaterloggedState, normalizeBlockName } from '../../contracts/index.js';
 import { cell, key, offset } from './terrain.js';
 import { STOP_XZ, STOP_Y } from './work-geometry.js';
 import { corridorBounds, eligibleContinuousWater, sweptBodyClear, waterCorridor } from './corridor.js';
 import { stanceCenter } from './stance-graph.js';
-import { isMagmaColumnHazard } from './water-and-boat.js';
 import type { NavEdgeLike, StancePos, TerrainCellDesc, TerrainViewLike, Vec3Like } from './types.js';
+
+export interface UnderwaterBreathBlockLike {
+  name?: string;
+  loaded?: boolean;
+  fenced?: boolean;
+  properties?: Record<string, unknown> | null;
+}
+
+export interface MagmaHazardTerrainLike {
+  at?: (pos: Vec3Like) => UnderwaterBreathBlockLike | null | undefined;
+}
+
+/**
+ * Recognizes vanilla MC 1.20.1 Java underwater breathable pocket blocks:
+ * bubble columns (soul_sand upward or magma_block downward) and non-waterlogged doors/signs/sugar_cane.
+ */
+export function classifyUnderwaterBreathBlock(block: UnderwaterBreathBlockLike | null | undefined) {
+  if (!block || block.loaded === false || block.fenced) return null;
+  const name = normalizeBlockName(block.name);
+  if (!name) return null;
+  if (name === 'bubble_column') {
+    const drag = block.properties?.drag === true || block.properties?.drag === 'true';
+    return { kind: 'bubble_column', dragDown: drag, requiresSneak: drag };
+  }
+  if (isWaterloggedState(block)) return null;
+  if (name.endsWith('_door') || name === 'iron_door') {
+    return { kind: 'underwater_door', dragDown: false, requiresSneak: false };
+  }
+  if (name === 'sugar_cane') {
+    return { kind: 'underwater_pocket', dragDown: false, requiresSneak: false };
+  }
+  return null;
+}
+
+/**
+ * Checks whether standing/hovering at `pos` touches a magma_block (requiring sneak to prevent burn damage).
+ */
+export function isMagmaColumnHazard(terrain: MagmaHazardTerrainLike | null | undefined, pos: Vec3Like | null | undefined): boolean {
+  if (!terrain || !pos) return false;
+  const p = cell(pos);
+  const at = terrain.at?.(p);
+  const below = terrain.at?.(offset(p, 0, -1, 0));
+  const below2 = terrain.at?.(offset(p, 0, -2, 0));
+  if (at?.name === 'magma_block' || below?.name === 'magma_block') return true;
+  if (at?.name === 'bubble_column' && (at.properties?.drag === true || at.properties?.drag === 'true' || below?.name === 'magma_block' || below2?.name === 'magma_block')) {
+    return true;
+  }
+  return false;
+}
 
 export type SwimVec3Like = Vec3Like;
 export type SwimBlockLike = TerrainCellDesc;
@@ -19,7 +68,6 @@ export interface SwimEdgeLike extends StancePos {
   toPlace?: readonly unknown[];
   toUse?: readonly unknown[];
   bridge?: unknown;
-  parkour?: unknown;
   occupied?: boolean;
 }
 

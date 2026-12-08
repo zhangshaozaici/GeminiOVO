@@ -1,7 +1,6 @@
 import { key } from './terrain.js';
 import { stanceCenter } from './stance-graph.js';
 import { groundCorridor, sweptBodyClear } from './corridor.js';
-import { parkourCandidates } from './parkour.js';
 import {
   SAFE_WATER_DEPTH,
   diagonals,
@@ -243,61 +242,6 @@ export function* terrainEdges(
         yield host.edge(from, { x: fxFloor, y: ty, z: fzFloor, medium: motion === 'climb' ? (climbExitTop ? 'ground' : 'climb') : 'water' }, motion, motion, stepMs);
       }
     }
-  }
-}
-
-export function* parkourEdges(
-  host: NavigationMovementsHost,
-  from: InitializedMoveState,
-  t: TerrainViewLike,
-  { naturalYielded = null }: { naturalYielded?: number | null } = {},
-): Generator<NavEdgeInstance | null> {
-  const fy = Math.floor(from.y), checkLow = from.y - fy <= 0.5;
-  const hasAtXYZ = typeof t.atXYZ === 'function';
-  const hasSurfaceXYZ = typeof t.surfaceAtXYZ === 'function';
-  const target = host.goal?.point ?? host.goal?.targets?.[0] ?? null;
-  const nearTarget = target ? Math.hypot(target.x - from.x, target.y - from.y, target.z - from.z) <= 8 : false;
-  const readSurf = (cx: number, cy: number, cz: number): number | null =>
-    hasSurfaceXYZ ? t.surfaceAtXYZ!(cx, cy, cz) : t.surfaceAt({ x: cx, y: cy, z: cz });
-  const blockedDirections: Array<[number, number]> = [];
-  for (const [dx, dz] of directions) {
-    const nx = Math.floor(from.x + dx), nz = Math.floor(from.z + dz);
-    const b1 = hasAtXYZ ? t.atXYZ!(nx, fy + 1, nz) : t.at({ x: nx, y: fy + 1, z: nz });
-    const b0 = hasAtXYZ ? t.atXYZ!(nx, fy, nz) : t.at({ x: nx, y: fy, z: nz });
-    const blocked = b1.isFullBlock || (checkLow && b0.isFullBlock);
-    const y0 = blocked ? null : readSurf(nx, fy, nz);
-    if (y0 !== null && Math.abs(y0 - from.y) <= 0.25 && !b0.isWater) continue;
-    // Skip normal 1-block uphill/downhill slopes and 2-high solid walls; only trigger parkour on actual gaps/drops/hazards/vaults
-    const yUp = readSurf(nx, fy + 1, nz);
-    if (yUp !== null && yUp - from.y > 0.25 && yUp - from.y <= 1.25 && !b1.isWater) continue;
-    const bBelow = hasAtXYZ ? t.atXYZ!(nx, fy - 1, nz) : t.at({ x: nx, y: fy - 1, z: nz });
-    const yDn = readSurf(nx, fy - 1, nz);
-    if (yDn !== null && from.y - yDn > 0.25 && from.y - yDn <= 1.25 && !bBelow.isWater) continue;
-    if (b0.isFullBlock && b1.isFullBlock && (naturalYielded ?? 0) > 2) continue;
-    blockedDirections.push([dx, dz]);
-  }
-  if (naturalYielded !== 0 && blockedDirections.length === 0 && !nearTarget) return;
-  if (blockedDirections.length > 0 && target && (naturalYielded ?? 0) > 1 && !nearTarget) {
-    const tdx = target.x - from.x, tdz = target.z - from.z;
-    if (!blockedDirections.some(([dx, dz]) => tdx * dx + tdz * dz >= 0)) return;
-  }
-  const head2 = hasAtXYZ ? t.atXYZ!(from.x, fy + 2, from.z) : t.at({ x: from.x, y: fy + 2, z: from.z });
-  const head3 = hasAtXYZ ? t.atXYZ!(from.x, fy + 3, from.z) : t.at({ x: from.x, y: fy + 3, z: from.z });
-  if (head2.shapes.length > 0 || head3.shapes.length > 0) {
-    let hasRunway = blockedDirections.length < directions.length;
-    if (!hasRunway) {
-      for (const [dx, dz] of diagonals) {
-        const nx = from.x + dx, nz = from.z + dz;
-        if ((hasAtXYZ ? t.atXYZ!(nx, fy + 1, nz) : t.at({ x: nx, y: fy + 1, z: nz })).isFullBlock) continue;
-        if (checkLow && (hasAtXYZ ? t.atXYZ!(nx, fy, nz) : t.at({ x: nx, y: fy, z: nz })).isFullBlock) continue;
-        const y = hasSurfaceXYZ ? t.surfaceAtXYZ!(Math.floor(nx), fy, Math.floor(nz)) : t.surfaceAt({ x: nx, y: from.y, z: nz });
-        if (y !== null && Math.abs(y - from.y) <= 0.25) { hasRunway = true; break; }
-      }
-    }
-    if (!hasRunway) return;
-  }
-  for (const macro of parkourCandidates(t, from, host.spec, host.goal)) {
-    yield macro ? host.edge(from, { ...macro.landing, medium: 'ground' }, 'parkour', 'parkour', macro.cost, { parkour: macro }) : null;
   }
 }
 

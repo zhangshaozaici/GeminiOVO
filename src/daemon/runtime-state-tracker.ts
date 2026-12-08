@@ -448,6 +448,7 @@ export class RuntimeStateTracker {
   anchorRev: number;
   autoDeltaCount: number;
   history: Map<number, Record<string, string>>;
+  projectedHistory: Map<number, Record<string, unknown>>;
   private _revCharStats: Map<number, { rawChars: number; fullChars: number }>;
   distances: Map<string, NearbyDistanceMemory>;
   publishedPose: ExtractedPose | null;
@@ -466,6 +467,7 @@ export class RuntimeStateTracker {
     this.anchorRev = 0;
     this.autoDeltaCount = 0;
     this.history = new Map();
+    this.projectedHistory = new Map();
     this._revCharStats = new Map();
     this.distances = new Map();
     this.publishedPose = null;
@@ -485,6 +487,7 @@ export class RuntimeStateTracker {
     this._lastCompact = useCompact;
     if (reset) {
       this.history.clear();
+      this.projectedHistory.clear();
       this._revCharStats.clear();
       this.distances.clear();
       this.publishedPose = null;
@@ -495,6 +498,7 @@ export class RuntimeStateTracker {
     const validBaseRev = typeof baseRev === 'number' && Number.isSafeInteger(baseRev) && baseRev >= 1 ? baseRev : null;
     const hasBaseRev = validBaseRev !== null;
     const baseline = !reset && !gap && !forceFull && validBaseRev !== null ? this.history.get(validBaseRev) : undefined;
+    const baselineProjected = baseline && validBaseRev !== null ? this.projectedHistory.get(validBaseRev) : undefined;
     const last = this.history.get(this.rev);
 
     const nextPose = extractPose(state.position);
@@ -583,10 +587,12 @@ export class RuntimeStateTracker {
     this.distances = nearby.memory;
     if (!last || fields.some((f) => snapshot[f] !== last[f])) {
       this.history.set(++this.rev, snapshot);
+      this.projectedHistory.set(this.rev, projected);
       if (this.history.size > 16) {
         for (const k of this.history.keys()) {
           if (k !== this.anchorRev) {
             this.history.delete(k);
+            this.projectedHistory.delete(k);
             this._revCharStats.delete(k);
             if (this.history.size <= 16) break;
           }
@@ -631,7 +637,7 @@ export class RuntimeStateTracker {
           }
           if (snapshot[f] !== baseline[f]) {
             if (f === 'position') {
-              const basePos: unknown = JSON.parse(baseline[f]);
+              const basePos: unknown = baselineProjected ? baselineProjected[f] : JSON.parse(baseline[f]);
               const nextPos = projected[f];
               if (Array.isArray(basePos) && Array.isArray(nextPos) &&
                   typeof basePos[0] === 'string' && basePos[0] === nextPos[0]) {
@@ -641,9 +647,10 @@ export class RuntimeStateTracker {
               }
             } else if (f === 'equipment' || f === 'vitals') {
               diffObj[COMPACT_KEYS[f]] = objectSlotDelta(baseline[f], snapshot[f]);
+            } else if (f === 'inventory' || f === 'effects') {
+              diffObj[COMPACT_KEYS[f]] = JSON.parse(itemDelta(f, baseline[f], snapshot[f], f === 'inventory'));
             } else {
-              const valJson = f === 'inventory' || f === 'effects' ? itemDelta(f, baseline[f], snapshot[f], f === 'inventory') : snapshot[f];
-              diffObj[COMPACT_KEYS[f]] = JSON.parse(valJson);
+              diffObj[COMPACT_KEYS[f]] = projected[f];
             }
           }
         }

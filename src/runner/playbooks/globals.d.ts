@@ -270,7 +270,7 @@ declare global {
     wait(opts?: { durationMs?: number; until?: "block"|"inventory"|"window"|"drop" }): Promise<WaitResult>;
     look(opts: { to?: Point; yaw?: number; pitch?: number; entityId?: number; instant?: boolean }): Promise<LookResult>;
     control(opts: { action: "forward"|"back"|"left"|"right"|"jump"|"sneak"|"sprint"|"dismount"|"wake"; active?: boolean; durationMs?: number }): Promise<ControlResult>;
-    move(opts: { to?: Point; near?: Pos; entityId?: number; awayFrom?: Point; work?: { op: "dig"|"use"|"place"; targets: Point[]; reach?: number }; surface?: boolean|{ minY?: number; skyClearance?: number }; level?: { y: number; near?: { x: number; y?: number; z: number }; range?: number }; overland?: { x: number; y?: number; z: number; range?: number }; distance?: number; range?: number; route?: "safe"|"wilderness"; maxBreak?: number; maxPlace?: number; allowParkour?: boolean; allowLongParkour?: boolean; allowBridge?: boolean; allowPillar?: boolean; leash?: { pos: Point; radius: number }; timeoutMs?: number }): Promise<MoveResult>;
+    move(opts: { to?: Point; near?: Pos; entityId?: number; awayFrom?: Point; work?: { op: "dig"|"use"|"place"; targets: Point[]; reach?: number; specs?: ({ block?: string; props?: object }|null)[]; jump?: boolean }; surface?: boolean|{ minY?: number; skyClearance?: number }; level?: { y: number; near?: { x: number; y?: number; z: number }; range?: number }; overland?: { x: number; y?: number; z: number; range?: number }; distance?: number; range?: number; route?: "safe"|"wilderness"; maxBreak?: number; maxPlace?: number; allowParkour?: boolean; allowLongParkour?: boolean; allowBridge?: boolean; allowPillar?: boolean; leash?: { pos: Point; radius: number }; timeoutMs?: number }): Promise<MoveResult>;
     equip(opts: { item?: string; slot?: number; itemRef?: ItemRef; destination?: "hand"|"off-hand"|"offhand"|"head"|"torso"|"legs"|"feet" }): Promise<EquipResult>;
     use(opts: { via: "held"|"block"|"entity"; hand?: "main"|"off"; held?: string; itemRef?: ItemRef; prep?: PrepStep[]; posture?: "stand"|"sneak"; gesture?: "tap"|"hold"|"release"|"cancel"|"fire"; holdMs?: number; aim?: object; want?: object; autoApproach?: boolean; timeoutMs?: number }): Promise<UseResult>;
     dig(opts: { pos: Pos; expectedBlock?: string; requireDrops?: boolean; collect?: boolean; autoApproach?: boolean; timeoutMs?: number }): Promise<DigResult>;
@@ -340,6 +340,9 @@ declare global {
     readonly ITEM_ZH_LABELS?: Readonly<Record<string, string>>;
     pickaxeTier(name: unknown): number;
     requiredPickaxeTier(blockName: unknown): number;
+    preferredToolKind(blockName: unknown): 'pickaxe' | 'axe' | 'shovel' | null;
+    toolKindTier(name: unknown, kind: 'pickaxe' | 'axe' | 'shovel'): number;
+    tierToTool(tier: number, kind?: 'pickaxe' | 'axe' | 'shovel'): string;
     armorSlotFor(name: unknown): "head" | "torso" | "legs" | "feet" | null;
     armorRank(name: unknown): number;
     weaponRank(name: unknown): number;
@@ -352,7 +355,6 @@ declare global {
     isFuelItem(name: unknown): boolean;
     isLogItemName(name: unknown): boolean;
     isWildTreeLogName(name: unknown): boolean;
-    requiresSilkTouchToPreserve(name: unknown): boolean;
     prefersSilkTouch(name: unknown): boolean;
     benefitsFromFortune(name: unknown): boolean;
     isOreItemName(name: unknown): boolean;
@@ -361,14 +363,12 @@ declare global {
     expectedSmeltOutputFor?(inputName: unknown): string | null;
     resolveBlockMatchNames?(name: unknown): string[];
     resolveHarvestProducts?(nameOrList: unknown): string[];
-    resolveDisplayFamily?(name: unknown): string | null;
     formatItemZh?(name: unknown): string;
   }
 
   interface PlaybookLocaleZh {
     readonly ITEM_ZH_LABELS: Readonly<Record<string, string>>;
     readonly RESOURCE_CATEGORY_LABELS_ZH: Readonly<Record<string, string>>;
-    readonly SURVIVAL_ERROR_HINTS_ZH: Readonly<Record<string, string>>;
     formatItemZh(name: unknown): string;
   }
 

@@ -267,6 +267,7 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
   let confirmed = 0;
   let alreadySatisfied = 0;
   const remaining = [];
+  const dynamicScaffolds = [];
   let lastReason = null, effects = 'confirmed';
 
   const blockToItemName = (blk) => {
@@ -329,43 +330,94 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
       propsMatch(cell.want?.props, block.properties ?? block.props);
     const observed = await helpers.readBlocks(normalized.filter((cell) => helpers.dist3(snap.pos, cell.pos) <= 46).map((cell) => cell.pos));
     const hand = helpers.handUse(snap.equipment?.hand);
+    const targetCellKeys = new Set(normalized.map((c) => keyOf(c.pos)));
     let covered = new Set();
-    const track = (result) => {
-      const proof = helpers.classifyReceipt(result);
-      if (proof.isPartial) effects = 'partial';
-      return proof;
-    };
-    const failed = (result) => fail({ ...helpers.mutationFailure(result), confirmed, remaining: normalized.length - confirmed, snap });
-    const goToWork = async (list, i, one = false) => {
-      const first = list[i].pos;
-      const targets = one ? [first] : [...new Map(list.slice(i, i + 32)
-        .filter((c) => !isSatisfied(c, observed.get(keyOf(c.pos))) && helpers.dist3(c.pos, first) <= 6)
-        .map((c) => [keyOf(c.pos), c.pos])).values()];
-      let result = await mc.move({ work: { op: 'place', targets }, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 8000 });
-      if (!result?.reached && result?.reason === 'no_path' && typeof helpers.moveSafeOrThroughDoor === 'function') {
-        const approach = await helpers.moveSafeOrThroughDoor(first, { near: first, range: 3.5, snap });
-        if (track(approach).isUnknown) return approach;
-        if (approach?.pos) snap = { ...snap, pos: approach.pos };
-        if (approach?.reached) result = await mc.move({ work: { op: 'place', targets }, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 8000 });
+    const track = (r) => { const p = helpers.classifyReceipt(r); if (p.isPartial) effects = 'partial'; return p; };
+    const withDyn = (o) => (dynamicScaffolds.length ? { ...o, dynamicScaffolds } : o);
+    const failed = (r) => fail(withDyn({ ...helpers.mutationFailure(r), confirmed, remaining: normalized.length - confirmed, snap }));
+    const goToWork = async (list, idx, one = false) => {
+      const first = list[idx].pos, picked = one ? [list[idx]] : [];
+      if (!one) {
+        const seen = new Set();
+        for (const c of list) {
+          if (picked.length >= 32) break;
+          const k = keyOf(c.pos);
+          if (seen.has(k) || isSatisfied(c, observed.get(k)) || helpers.dist3(c.pos, first) > 6) continue;
+          seen.add(k); picked.push(c);
+        }
       }
-      covered = result?.reached ? helpers.workCoverage(result, result.coveredIds ? [] : targets) : new Set();
-      if (result?.pos) snap = { ...snap, pos: result.pos };
-      return result;
+      const targets = picked.map((c) => c.pos);
+      const specs = picked.map((c) => (c.block ? { block: c.block, ...(c.want?.props ? { props: c.want.props } : {}) } : null));
+      const workArg = { op: 'place', targets, specs };
+      let res = await mc.move({ work: workArg, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 8000 });
+      if (!res?.reached && res?.reason === 'no_path' && typeof helpers.moveSafeOrThroughDoor === 'function') {
+        const ap = await helpers.moveSafeOrThroughDoor(first, { near: first, range: 3.5, snap });
+        if (track(ap).isUnknown) return ap;
+        if (ap?.pos) snap = { ...snap, pos: ap.pos };
+        if (ap?.reached) res = await mc.move({ work: workArg, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 8000 });
+      }
+      covered = res?.reached ? helpers.workCoverage(res, res.coveredIds ? [] : targets) : new Set();
+      if (res?.pos) snap = { ...snap, pos: res.pos };
+      return res;
     };
+    const tryTempStep = async (tp) => {
+      if (mode !== 'build' || !autoApproach || !snap?.pos || tp.y < snap.pos.y + 3) return { ok: false };
+      const inv = snap.inventory, mat = Array.isArray(inv)
+        ? NATURAL_FILL.find((m) => inv.some((it) => it?.name === m && (it.count ?? 1) > 0))
+        : (inv && typeof inv === 'object' ? NATURAL_FILL.find((m) => (inv[m] ?? 0) > 0) : null);
+      if (!mat) return { ok: false };
+      const fx = Math.floor(snap.pos.x), fy = Math.floor(snap.pos.y), fz = Math.floor(snap.pos.z);
+      const sp = { x: fx + Math.sign(tp.x - fx), y: fy, z: fz + Math.sign(tp.z - fz) }, sk = keyOf(sp);
+      if (targetCellKeys.has(sk) || (sp.x === fx && sp.z === fz)) return { ok: false };
+      const sup = { x: sp.x, y: sp.y - 1, z: sp.z }, obs = await helpers.readBlocks([sp, sup]);
+      const lv = obs.get(sk), sb = obs.get(keyOf(sup));
+      if (lv?.state !== 'known' || !AIR_OR_FLUID_BLOCKS.has(lv.block) || sb?.state !== 'known' || AIR_OR_FLUID_BLOCKS.has(sb.block)) return { ok: false };
+      const r = await hand.use({ via: 'block', held: mat, aim: { pos: sp }, want: { block: mat }, autoApproach: false });
+      const rp = track(r);
+      if (rp.isUnknown) return { ok: false, unknown: r };
+      if (rp.isReflexPause) return { ok: false, reflex: r };
+      if (!helpers.confirmedOk(r)) return { ok: false };
+      if (!Array.isArray(inv) && inv && typeof inv === 'object' && typeof inv[mat] === 'number') inv[mat] = Math.max(0, inv[mat] - 1);
+      dynamicScaffolds.push({ pos: sp, block: mat });
+      return { ok: true };
+    };
+    const belowKey = (p) => keyOf({ x: p.x, y: p.y - 1, z: p.z });
+    const pushRest = (list, head) => remaining.push(...(head ? [head] : []), ...list.filter((c) => !isSatisfied(c, observed.get(keyOf(c.pos)))).map((c) => c.pos));
 
     let queue = normalized;
     const maxRounds = mode === 'build' ? 3 : 1;
     for (let round = 0; round < maxRounds && queue.length > 0; round++) {
-      const nextQueue = [];
+      const nextQueue = [], pending = [...queue].sort((a, b) => a.pos.y - b.pos.y), failedCells = new Set();
       let roundPlaced = 0, stopRetries = false;
       remaining.length = 0;
-      for (let i = 0; i < queue.length; i++) {
-        const cell = queue[i], key = keyOf(cell.pos);
+      while (pending.length > 0) {
+        let pickIdx = -1;
+        if (covered.size > 0) {
+          for (let j = 0; j < pending.length; j++) {
+            const c = pending[j];
+            if (covered.has(keyOf(c.pos)) && !failedCells.has(belowKey(c.pos))) { pickIdx = j; break; }
+          }
+        }
+        if (pickIdx < 0) {
+          let bestDist = Infinity;
+          const minY = pending[0].pos.y;
+          for (let j = 0; j < pending.length; j++) {
+            const c = pending[j];
+            if (c.pos.y > minY) break;
+            if (failedCells.has(belowKey(c.pos))) continue;
+            if (!autoApproach) { pickIdx = j; break; }
+            const d = snap?.pos ? helpers.dist3(snap.pos, c.pos) : 0;
+            if (d < bestDist) { bestDist = d; pickIdx = j; }
+          }
+          if (pickIdx < 0) pickIdx = 0;
+        }
+        const cell = pending.splice(pickIdx, 1)[0], key = keyOf(cell.pos);
         let live = observed.get(key);
         if (isSatisfied(cell, live)) { alreadySatisfied++; confirmed++; continue; }
+        if (failedCells.has(belowKey(cell.pos))) { failedCells.add(key); remaining.push(cell.pos); nextQueue.push(cell); continue; }
         if (budget?.nearLimit?.(6, 12)) {
           lastReason = 'budget_slice';
-          remaining.push(...queue.slice(i).filter((c) => !isSatisfied(c, observed.get(keyOf(c.pos)))).map((c) => c.pos));
+          pushRest(pending, cell.pos);
           stopRetries = true;
           break;
         }
@@ -373,7 +425,7 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
           const mv = await helpers.moveSegmented(cell.pos, { near: cell.pos, range: 3.8, route: 'wilderness', snap });
           if (track(mv).isUnknown) return failed(mv);
           if (mv?.pos) snap = { ...snap, pos: mv.pos };
-          if (helpers.dist3(snap.pos, cell.pos) > 46) { remaining.push(cell.pos); nextQueue.push(cell); lastReason = mv?.reason ?? 'out_of_reach'; continue; }
+          if (helpers.dist3(snap.pos, cell.pos) > 46) { remaining.push(cell.pos); nextQueue.push(cell); failedCells.add(key); lastReason = mv?.reason ?? 'out_of_reach'; continue; }
           live = (await helpers.readBlocks([cell.pos])).get(key);
           if (isSatisfied(cell, live)) { alreadySatisfied++; confirmed++; continue; }
         }
@@ -393,7 +445,7 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
           const dug = await helpers.retryOnReflexPause(() =>
             mc.dig({ pos: cell.pos, expectedBlock: liveName, collect: false, autoApproach }));
           if (track(dug).isUnknown) return failed(dug);
-          if (!dug?.broken && dug?.reason !== 'air') { remaining.push(cell.pos); nextQueue.push(cell); lastReason = dug?.reason ?? 'clear_failed'; continue; }
+          if (!dug?.broken && dug?.reason !== 'air') { remaining.push(cell.pos); nextQueue.push(cell); failedCells.add(key); lastReason = dug?.reason ?? 'clear_failed'; continue; }
           if (dug.playerPos) snap = { ...snap, pos: dug.playerPos };
           covered.clear();
           hand.reset();
@@ -403,7 +455,7 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
           if (ul?.state === 'known' && isReplaceable(ul.block)) {
             const du = await helpers.retryOnReflexPause(() => mc.dig({ pos: up, expectedBlock: ul.block, collect: false, autoApproach }));
             if (track(du).isUnknown) return failed(du);
-            if (!du?.broken && du?.reason !== 'air') { remaining.push(cell.pos); nextQueue.push(cell); lastReason = du?.reason ?? 'clear_failed'; continue; }
+            if (!du?.broken && du?.reason !== 'air') { remaining.push(cell.pos); nextQueue.push(cell); failedCells.add(key); lastReason = du?.reason ?? 'clear_failed'; continue; }
             covered.clear(); hand.reset();
           }
         }
@@ -417,37 +469,61 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
             aim, ...(want && { want }), autoApproach: allowApproach };
           return cell.item ? hand.use(args) : helpers.retryOnReflexPause(() => mc.use(args));
         };
-        const needsMove = autoApproach && typeof mc.move === 'function' && !covered.has(key) && (helpers.dist3(snap.pos, cell.pos) > 4.2 || (ctx.tactical && i + 1 < queue.length));
+        const workList = [cell, ...pending];
+        const needsMove = autoApproach && typeof mc.move === 'function' && !covered.has(key) && (helpers.dist3(snap.pos, cell.pos) > 4.2 || (ctx.tactical && pending.length > 0));
         if (needsMove) {
-          const mv = await goToWork(queue, i);
-          const proof = track(mv);
+          let mv = await goToWork(workList, 0);
+          let proof = track(mv);
           if (proof.isUnknown) return failed(mv);
           if (proof.isReflexPause) {
             lastReason = 'paused_by_reflex';
-            remaining.push(...queue.slice(i).filter((c) => !isSatisfied(c, observed.get(keyOf(c.pos)))).map((c) => c.pos));
+            pushRest(pending, cell.pos);
             stopRetries = true;
             break;
+          }
+          if (!covered.has(key)) {
+            const ts = await tryTempStep(cell.pos);
+            if (ts.unknown) return failed(ts.unknown);
+            if (ts.reflex) { lastReason = 'paused_by_reflex'; pushRest(pending, cell.pos); stopRetries = true; break; }
+            if (ts.ok) {
+              mv = await goToWork(workList, 0, true);
+              proof = track(mv);
+              if (proof.isUnknown) return failed(mv);
+              if (proof.isReflexPause) { lastReason = 'paused_by_reflex'; pushRest(pending, cell.pos); stopRetries = true; break; }
+            }
           }
           if (!covered.has(key)) {
             lastReason = mv?.reason ?? 'no_stance';
             remaining.push(cell.pos);
             nextQueue.push(cell);
+            failedCells.add(key);
             continue;
           }
         }
         let res = await use(autoApproach && !covered.has(key)), proof = track(res);
         if (proof.isUnknown) return failed(res);
+        if (res?.playerPos) snap = { ...snap, pos: res.playerPos };
         const occupiedByEntity = res?.reason === 'occupied_by_entity';
         const reachMiss = ['out_of_reach', 'no_stance'].includes(res?.reason);
         if (reachMiss) covered.delete(key);
         if (autoApproach && proof.isNotSent && !proof.isReflexPause && typeof mc.move === 'function' &&
             (occupiedByEntity || (reachMiss && !needsMove))) {
           if (reachMiss) covered.clear();
-          const mv = occupiedByEntity
+          let mv = occupiedByEntity
             ? await mc.move({ awayFrom: cell.pos, distance: 2, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 5000 })
-            : await goToWork(queue, i, true);
-          const moveProof = track(mv);
+            : await goToWork(workList, 0, true);
+          let moveProof = track(mv);
           if (moveProof.isUnknown) return failed(mv);
+          if (!occupiedByEntity && !covered.has(key)) {
+            const ts = await tryTempStep(cell.pos);
+            if (ts.unknown) return failed(ts.unknown);
+            if (ts.reflex) { res = ts.reflex; proof = track(res); }
+            else if (ts.ok) {
+              mv = await goToWork(workList, 0, true);
+              moveProof = track(mv);
+              if (moveProof.isUnknown) return failed(mv);
+            }
+          }
           if (moveProof.isReflexPause) { res = mv; proof = moveProof; }
           else if (mv?.reached && (occupiedByEntity || covered.has(key))) {
             if (mv.pos) snap = { ...snap, pos: mv.pos };
@@ -465,13 +541,14 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
           if (cell.block) observed.set(key, { state: 'known', block: cell.block, properties: cell.want?.props });
         } else {
           remaining.push(cell.pos);
+          failedCells.add(key);
           if (res?.reason !== 'missing_material') nextQueue.push(cell);
           lastReason = res?.reason ?? 'place_failed';
           if (res?.reason === 'missing_material') stopRetries = true;
         }
         if (proof.isReflexPause) {
           lastReason = 'paused_by_reflex';
-          remaining.push(...queue.slice(i + 1).filter((c) => !isSatisfied(c, observed.get(keyOf(c.pos)))).map((c) => c.pos));
+          pushRest(pending);
           stopRetries = true;
           break;
         }
@@ -484,7 +561,8 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
 
   if (remaining.length > 0) {
     return fail({ status: ['budget_slice', 'paused_by_reflex'].includes(lastReason) ? 'checkpoint' : 'escalate',
-      confirmed, remaining: remaining.length + (willIgnite ? 1 : 0), reason: lastReason ?? 'partial_placement', effects, snap });
+      confirmed, remaining: remaining.length + (willIgnite ? 1 : 0), reason: lastReason ?? 'partial_placement', effects, snap,
+      ...(dynamicScaffolds.length && { dynamicScaffolds }) });
   }
 
   // Optional Nether portal ignition after frame placement or when mode === 'ignite'.
@@ -501,7 +579,7 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
       const live = await helpers.readBlocks(interiorCells);
       if (interiorCells.every((pos) => live.get(helpers.keyOf(pos))?.block === 'nether_portal')) {
         return { status: 'ok', playbook: 'place', confirmed: confirmed + 1, placed: confirmed - alreadySatisfied, remaining: 0,
-          portalIgnited: true, effects, ...(confirmed === alreadySatisfied && { reason: 'already_satisfied' }) };
+          portalIgnited: true, effects, ...(dynamicScaffolds.length && { dynamicScaffolds }), ...(confirmed === alreadySatisfied && { reason: 'already_satisfied' }) };
       }
     }
     const eq = await mc.equip({ item: 'flint_and_steel', destination: 'hand' });
@@ -516,5 +594,5 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
 
   snap = await mc.observe({ what: 'state' });
   const newlyPlaced = confirmed - alreadySatisfied;
-  return { ...helpers.buildReceipt({ status: 'ok', playbook: 'place', confirmed, remaining: 0, ...(alreadySatisfied > 0 && newlyPlaced === 0 && !portalIgnited && { reason: 'already_satisfied' }), ...(portalIgnited && { checkpoint: { portalIgnited: true } }), stateSummary: helpers.summarizeState(snap) }), placed: newlyPlaced - (portalIgnited ? 1 : 0), ...(portalIgnited && { portalIgnited }), effects };
+  return { ...helpers.buildReceipt({ status: 'ok', playbook: 'place', confirmed, remaining: 0, ...(alreadySatisfied > 0 && newlyPlaced === 0 && !portalIgnited && { reason: 'already_satisfied' }), ...(portalIgnited && { checkpoint: { portalIgnited: true } }), stateSummary: helpers.summarizeState(snap) }), placed: newlyPlaced - (portalIgnited ? 1 : 0), ...(portalIgnited && { portalIgnited }), ...(dynamicScaffolds.length && { dynamicScaffolds }), effects };
 }

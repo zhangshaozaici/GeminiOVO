@@ -411,7 +411,7 @@ function resolveSafeOverrideStat(realOverrideDir: string, moduleId: string, expe
     throw err;
   } finally {
     if (fd !== -1) {
-      try { closeSync(fd); } catch {}
+      try { closeSync(fd); } catch { /* ignore: best-effort fd cleanup in finally */ }
     }
   }
   const hash = createHash('sha256').update(buf).digest('hex');
@@ -420,7 +420,7 @@ function resolveSafeOverrideStat(realOverrideDir: string, moduleId: string, expe
 
 const LOCALE_SYMBOLS = new Set(['__LOCALE_ZH', 'formatItemZh', 'ITEM_ZH_LABELS']);
 const SMELT_SYMBOLS = new Set(['SMELT_COMPATIBILITY', 'SMELT_OUTPUT_FOR_INPUT', 'KNOWN_SMELT_OUTPUTS', 'smeltCategoryFor', 'compatibleFurnacesFor', 'expectedSmeltOutputFor']);
-const EXTRA_CATALOG_SYMBOLS = new Set(['BLOCK_MATCH_GROUPS', 'resolveBlockMatchNames', 'HARVEST_PRODUCT_MAP', 'resolveHarvestProducts', 'DISPLAY_FAMILY_MAP', 'resolveDisplayFamily']);
+const EXTRA_CATALOG_SYMBOLS = new Set(['BLOCK_MATCH_GROUPS', 'resolveBlockMatchNames', 'HARVEST_PRODUCT_MAP', 'resolveHarvestProducts', 'DISPLAY_FAMILY_MAP']);
 const SURVIVAL_CATALOG_SYMBOLS = new Set(['__SURVIVAL_CATALOGS', 'BULK_JUNK_ITEMS', 'PREFERRED_FUELS', 'CROP_CATALOG', 'SEED_TO_CROP', 'LIVING_CROP_MATURE_AGE', 'CROP_HARVEST_SOURCES', 'CROP_HARVEST_RESULTS']);
 const BOX_HELPER_SYMBOLS = new Set(['__BOX_HELPERS', 'decodeBox', 'dryStances', 'padColumn', 'probeTerrainWaypoint']);
 const MINING_HELPER_SYMBOLS = new Set(['__MINING_HELPERS', 'isSafeToBreak', 'findReachableAir', 'findPeelChain', 'quoteWorkSteps']);
@@ -1157,7 +1157,7 @@ export function loadPlaybookRuntime({ overrideDir, playbook = null, mode = 'auto
     'const s={playbook:id,startedAt:Date.now(),writeUsed:0,readUsed:0,sayUsed:0,maxWriteCalls:opts?.maxWriteCalls??400,maxReadCalls:opts?.maxReadCalls??1600,maxSayCalls:opts?.maxSayCalls??5,wallMs:Number.isFinite(opts?.wallMs)?opts.wallMs:null,lastCheckpoint:null};',
     'const cm=__wrapMc(opts?.mc??__mcRef,s),rh=__mod_helpers.createHelpers(cm,s);',
     'const budget=Object.freeze({get writeUsed(){return s.writeUsed;},get readUsed(){return s.readUsed;},get maxWriteCalls(){return s.maxWriteCalls;},get maxReadCalls(){return s.maxReadCalls;},get wallMs(){return s.wallMs;},remainingWrite:()=>Math.max(0,s.maxWriteCalls-s.writeUsed),remainingRead:()=>Math.max(0,s.maxReadCalls-s.readUsed),elapsedMs:()=>Date.now()-s.startedAt,remainingWallMs:()=>(s.wallMs==null?Infinity:Math.max(0,s.wallMs-(Date.now()-s.startedAt))),nearLimit:(rw=10,rr=20)=>(s.maxWriteCalls-s.writeUsed<=rw)||(s.maxReadCalls-s.readUsed<=rr)});',
-    'const checkpoint=d=>{s.lastCheckpoint=d;return d;};',
+    'const checkpoint=d=>{s.lastCheckpoint=d;if(typeof globalThis.__REPORT_CHECKPOINT===\'function\')globalThis.__REPORT_CHECKPOINT(d);return d;};',
     "const log=(...a)=>{if(typeof console!=='undefined'&&typeof console.log==='function')console.log(...a);};",
     "const ctx=Object.freeze({get tactical(){return typeof globalThis.__GET_TACTICAL==='function'?globalThis.__GET_TACTICAL():null;},mc:cm,helpers:rh,checkpoint,budget,log,runtimeCtx:opts?.runtimeCtx??opts??{}});",
     'return await fn(params??{},ctx);',

@@ -220,8 +220,6 @@ export function createCoreHelpers(mc, state = {}) {
     return typeof cat.formatItemZh === 'function' ? cat.formatItemZh(name) : stripNs(name);
   };
 
-  const narrate = async () => null;
-
   const retryOnReflexPause = async (fn, opts = {}) => {
     const maxRetries = Math.max(0, opts.maxRetries ?? 3);
     const allowPartial = opts.allowPartial === true;
@@ -517,5 +515,5 @@ export function createCoreHelpers(mc, state = {}) {
     }
     return first;
   };
-  return { get catalog() { return getCatalog(); }, getCatalog, stripNs, countItem, countFreeSlots, toolTier, tierToPickaxe, bestPickaxeTier, bestPickaxeName, requiredPickaxeTier, hasPickaxeFor, pickSafeFood, eatIfNeeded, sweepDrops, moveSafeOrThroughDoor, itemVariantSig, matchesItemVariant, retryOnReflexPause, withReflexSafeHand, moveEditCaps, canContinueEditLeg, handUse, moveSegmented, narrate, formatItemZh, buildReceipt, failReceipt, summarizeState, isProtectedKeepItem, isLogItemName, isOreItemName, isHighValueDrop, get SAFE_FOODS() { return Object.freeze([...getSafeFoodsList()]); }, dist3, runtimePoint, floorPos, cellKey, UP, CARDINAL, atY, keyOf, isAir, isSource, confirmedOk, classifyReceipt, mutationFailure, mutationReason, workCoverage, playerWindowSlot, boxFrom, boxWithin, columns, readBlocks, durabilityLeft };
+  return { get catalog() { return getCatalog(); }, getCatalog, stripNs, countItem, countFreeSlots, toolTier, tierToPickaxe, bestPickaxeTier, bestPickaxeName, requiredPickaxeTier, hasPickaxeFor, pickSafeFood, eatIfNeeded, sweepDrops, moveSafeOrThroughDoor, itemVariantSig, matchesItemVariant, retryOnReflexPause, withReflexSafeHand, moveEditCaps, canContinueEditLeg, handUse, moveSegmented, formatItemZh, buildReceipt, failReceipt, summarizeState, isProtectedKeepItem, isLogItemName, isOreItemName, isHighValueDrop, get SAFE_FOODS() { return Object.freeze([...getSafeFoodsList()]); }, dist3, runtimePoint, floorPos, cellKey, UP, CARDINAL, atY, keyOf, isAir, isSource, confirmedOk, classifyReceipt, mutationFailure, mutationReason, workCoverage, playerWindowSlot, boxFrom, boxWithin, columns, readBlocks, durabilityLeft };
 }

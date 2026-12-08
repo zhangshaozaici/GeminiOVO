@@ -49,15 +49,15 @@ interface JsonSchemaObject {
   required?: readonly string[];
 }
 
-export function isZeroTruncated(truncated: unknown): boolean {
+function isZeroTruncated(truncated: unknown): boolean {
   return Boolean(
     isRecord(truncated) &&
       Object.values(truncated).every((v) => v === 0)
   );
 }
 
-export const isEvidenceRecord = (value: unknown): value is UnknownRecord => isRecord(value);
-export function hasExactEvidence(records: unknown[], evidence: unknown): boolean {
+const isEvidenceRecord = (value: unknown): value is UnknownRecord => isRecord(value);
+function hasExactEvidence(records: unknown[], evidence: unknown): boolean {
   if (!isEvidenceRecord(evidence)) return false;
   const fields=Object.entries(evidence);
   return fields.length>0 && records.some(record=>isEvidenceRecord(record) &&
@@ -127,9 +127,9 @@ export function projectCompactReceipt(receipt: ActionReceipt, explicitFlag?: boo
   return out;
 }
 
-export function compactBoundedArray<T>(list: T[], maxItems?: number): T[] | { count: number; sample: T[] };
-export function compactBoundedArray(list: unknown, maxItems?: number): unknown;
-export function compactBoundedArray(list: unknown, maxItems = 8): unknown {
+function compactBoundedArray<T>(list: T[], maxItems?: number): T[] | { count: number; sample: T[] };
+function compactBoundedArray(list: unknown, maxItems?: number): unknown;
+function compactBoundedArray(list: unknown, maxItems = 8): unknown {
   if (!Array.isArray(list) || list.length <= maxItems) return list;
   return { count: list.length, sample: list.slice(0, Math.min(4, maxItems)) };
 }

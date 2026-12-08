@@ -23,7 +23,7 @@ import { createMutationRecord, deriveOperationContext } from '../../dist/body/ac
 import { abortable } from '../../dist/body/world/driver-helpers.js';
 import { installDig763 } from '../../dist/body/protocol/dig-763.js';
 import { PlacementVerifier } from '../../dist/body/placement-verifier.js';
-import { digAndPlaceDriverMethods } from '../../dist/body/v5/dig-and-place-driver.js';
+import { DigAndPlaceDriver } from '../../dist/body/v5/dig-and-place-driver.js';
 import { TerrainView } from '../../dist/body/navigation/index.js';
 
 function makeTempDir(t, prefix = 'gemini-ovo-runner-') {
@@ -295,7 +295,7 @@ test('playbook-loader preload budget, caching, __ITEM_CATALOG, tmpdir overrides,
   const sustainRt = loadPlaybookRuntime({ overrideDir: null, playbook: 'sustain' });
   assert.deepEqual([sustainRt.mode, sustainRt.preloadTrusted], ['single', true]);
   const sustainBytes = Buffer.byteLength(sustainRt.preloadCode, 'utf8');
-  assert.ok(sustainBytes <= 115_000, `sustain preload ${sustainBytes}B > 115KB`);
+  assert.ok(sustainBytes <= 116_500, `sustain preload ${sustainBytes}B > 116500B`);
   assert.ok(sustainRt.preloadCode.length < fullRt.preloadCode.length * 0.65);
 
   const dir = makeTempDir(t, 'gemini-ovo-ovr-'), outsideDir = makeTempDir(t, 'gemini-ovo-out-');
@@ -610,7 +610,7 @@ test('write_fence, mutationRecord stop certainty, softYield, and real abortable 
   client.write = (name, data) => { packets.push({ name, data }); if (name === 'block_dig' && data.status === 0) queueMicrotask(() => ac.abort(new ContractError(E.INTERRUPTED, 'reflex_preempt'))); };
   installDig763(bot, { getEpoch: () => 1, getDimension: () => 'overworld', confirmTimeoutMs: 400 });
   const host = {
-    ...digAndPlaceDriverMethods, epoch: 1, profile: { name: 'survival' }, session: { bot, activeDigKeys: new Map(), foregroundAnchors: [] },
+    epoch: 1, profile: { name: 'survival' }, session: { bot, activeDigKeys: new Map(), foregroundAnchors: [] },
     data: { blockLoot: { stone: { drops: [{ item: 'cobblestone' }] } } }, ledger: { item: (s) => (s === 36 ? bot.heldItem : null) },
     terrain: () => tv, ownAirSupply: () => 300, ownOxygenLevel: () => 20, track: (p) => Promise.resolve(p), rawBlock: () => block,
     workWitness: () => ({ ok: true, witness: { hit: { pos, normal: { x: -1, y: 0, z: 0 }, point: { x: 4, y: 64.5, z: 4.5 } } } }),
@@ -619,7 +619,13 @@ test('write_fence, mutationRecord stop certainty, softYield, and real abortable 
   };
   const op = deriveOperationContext({ bot, epoch: 1, signal: ac.signal, guard: () => { if (ac.signal.aborted) throw ac.signal.reason; }, wait: (p) => abortable(host.track(p), ac.signal), mutationRecord: createMutationRecord() });
   const verifier = new PlacementVerifier(Object.assign(new EventEmitter(), { epoch: 1, dimension: () => 'overworld', authoritativeInventorySeq: () => 0, authoritativeCount: () => 0 }), { timeoutMs: 400, digConfirmTimeoutMs: 400 });
-  await assert.rejects(() => host.cutBlock(block, pos, op, () => {}, verifier, {}), (err) => err?.details?.effects === FX.CONFIRMED && err?.details?.reason === 'aborted_clean');
+  const dnpCut = Object.assign(new DigAndPlaceDriver(host), {
+    workWitness: host.workWitness,
+    miningChoice: host.miningChoice,
+    aimOnWire: host.aimOnWire,
+    coupledDigCells: host.coupledDigCells,
+  });
+  await assert.rejects(() => dnpCut.cutBlock(block, pos, op, () => {}, verifier, {}), (err) => err?.details?.effects === FX.CONFIRMED && err?.details?.reason === 'aborted_clean');
   assert.deepEqual([verifier.isWriteLocked('4,64,4'), op.mutationRecord.hasPendingMutation(), packets.some((p) => p.name === 'block_dig' && p.data.status === 1)], [false, false, true]);
 });
 

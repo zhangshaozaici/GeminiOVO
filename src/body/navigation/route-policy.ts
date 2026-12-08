@@ -23,7 +23,6 @@ export type { RouteSpec, RouteSpecInput } from './types.js';
 
 export const directions: readonly (readonly [number, number])[] = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 export const diagonals: readonly (readonly [number, number])[] = [[1, 1], [1, -1], [-1, 1], [-1, -1]];
-export const adjacent: readonly (readonly [number, number, number])[] = [[0, 1, 0], [0, -1, 0], ...directions.map(([x, z]): [number, number, number] => [x, 0, z])];
 export const naturalScaffolds = [
   'cobblestone', 'cobbled_deepslate', 'dirt', 'coarse_dirt', 'rooted_dirt', 'netherrack', 'stone', 'deepslate', 'tuff', 'sandstone', 'red_sandstone',
   'oak_planks', 'spruce_planks', 'birch_planks', 'jungle_planks', 'acacia_planks', 'dark_oak_planks',
@@ -40,7 +39,7 @@ export const FASTEST_BLOCKS_PER_MS = 0.018;
 export const SAFE_WATER_DEPTH = 1;
 export const WATER_ENTRY_PENALTY_MS = 1200;
 
-export const BANK_MATERIALS = new Set([
+const BANK_MATERIALS = new Set([
   'grass_block', 'dirt', 'coarse_dirt', 'rooted_dirt', 'clay', 'stone', 'sandstone', 'red_sandstone',
   'sand', 'red_sand', 'gravel', 'mud', 'packed_mud', 'podzol', 'mycelium', 'snow_block', 'terracotta',
   'andesite', 'granite', 'diorite', 'deepslate', 'cobbled_deepslate', 'cobblestone', 'tuff', 'calcite',
@@ -68,7 +67,7 @@ export function routeSpec(input: RouteSpecInput | string = {}): RouteSpec {
     maxDropDown: limit(cfg.maxDropDown, 3, 0, 3),
     waterDrop: limit(cfg.waterDrop, 6, 0, 6),
     firstSegmentMs: limit(cfg.firstSegmentMs, 65, 1, 200),
-    searchTimeoutMs: limit(cfg.searchTimeoutMs, 4000, 1, 8000),
+    searchTimeoutMs: limit(cfg.searchTimeoutMs, wild ? 4000 : 1500, 1, 8000),
     allowSprint: cfg.allowSprint !== false,
     allowSprintJump: cfg.allowSprintJump !== false,
     allowParkour: cfg.allowParkour !== false,
@@ -208,14 +207,6 @@ interface EntityIndexEntry {
   cells: string[];
 }
 
-export interface ParkourSweepShape {
-  from: Vec3Like;
-  takeoff: Vec3Like;
-  landing: Vec3Like;
-  runOutCells: readonly Vec3Like[];
-  kind?: string;
-}
-
 const entityTypes = new Set(['player', 'mob', 'animal', 'hostile', 'passive', 'water_creature', 'living', 'ambient']);
 const passiveEntityTypes = new Set(['player', 'animal', 'passive', 'water_creature', 'ambient']);
 
@@ -274,16 +265,6 @@ export class EntityIndex {
   occupies(to: Vec3Like, from: Vec3Like = to): boolean {
     if (!this.entries.size) return false;
     return this.blocksSweep(stanceCenter(from), stanceCenter(to));
-  }
-
-  blocksParkour(m: ParkourSweepShape, width = 0.6, height = 1.8): boolean {
-    if (!this.entries.size) return false;
-    const a = stanceCenter(m.takeoff), b = stanceCenter(m.landing);
-    const low = Math.min(a.y, b.y), high = a.y + 1.252;
-    const lastRunOut = m.runOutCells[m.runOutCells.length - 1];
-    return this.blocksSweep(stanceCenter(m.from), a, width, height + (m.kind === 'vault' ? 1.252 : 0)) ||
-      this.blocksSweep({ ...a, y: low }, { ...b, y: low }, width, height + high - low) ||
-      (lastRunOut ? this.blocksSweep(b, stanceCenter(lastRunOut), width, height) : false);
   }
 
   blocksSweep(a: Vec3Like, b: Vec3Like, width = 0.6, height = 1.8): boolean {

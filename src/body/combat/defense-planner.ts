@@ -1,4 +1,4 @@
-import { armorRank, armorSlotFor, DEFAULT_ENCHANT_WEIGHTS } from '../../contracts/index.js';
+import { armorRank, armorSlotFor, COMBAT_THRESHOLDS, DEFAULT_ENCHANT_WEIGHTS } from '../../contracts/index.js';
 import { isDeflectableProjectile } from '../../policy/entity-policy.js';
 import { ARMOR_STATS } from '../world-query/threat-sample.js';
 import { itemDamageUsed } from '../world-query/tool-snapshot.js';
@@ -85,55 +85,6 @@ export interface DecideCombatInput {
   shieldWarmMs?: number;
   retreatBlocked?: boolean;
   hasCombatLease?: boolean;
-}
-
-export interface PlanTacticalDefenseInput extends CombatSnapshotInput {
-  encounterDecision?: CombatDecision | null;
-  shieldCooldownMs?: number;
-  hasShieldInBag?: boolean;
-  shieldSlot?: number | null;
-  items?: readonly (CombatItemLike | null | undefined)[];
-  dimension?: string | null;
-  stepEvaluator?: StepEvaluator;
-  inside?: (pos: Vec3Like) => boolean;
-  yaw?: number;
-  cooldownMs?: number;
-  committed?: FootworkStep | null;
-  recovering?: boolean;
-  postStrike?: boolean;
-  ranged?: boolean;
-  kit?: CombatKit | null;
-  equipped?: boolean;
-  canEat?: boolean;
-  inWater?: boolean;
-  onGround?: boolean;
-  airSupply?: number | null;
-  escapeInside?: (pos: Vec3Like) => boolean;
-  episodeStore?: CombatEpisodeStore | null;
-  unreachableCache?: UnreachableCacheLike | null;
-  focusLocked?: boolean;
-  defensiveEditAllowance?: number;
-  chargingRanged?: boolean;
-  retreatBlocked?: boolean;
-  hasCombatLease?: boolean;
-}
-
-export interface TacticalDefensePlan {
-  action: string;
-  reason: string | null | undefined;
-  targetId: number | string | null;
-  decision: CombatDecision;
-  holdMs?: number;
-  urgent?: boolean;
-  to?: Vec3Like | null;
-  awayFrom?: Vec3Like | null;
-  slot?: number | null;
-  equipSlot?: ArmorSlotName;
-  name?: string;
-  item?: CombatItemLike;
-  score?: number;
-  currentScore?: number;
-  delta?: number;
 }
 
 interface ArmorStatEntry {
@@ -298,9 +249,9 @@ export function chooseBetterArmor(
   return best;
 }
 
-const LOW_HP = 8;
+const LOW_HP = COMBAT_THRESHOLDS.LOW_HP;
 const HEAVY_IMPACT_DAMAGE = 10;
-export const RECOVERED_HP = 16;
+export const RECOVERED_HP = COMBAT_THRESHOLDS.RECOVERED_HP;
 const SPRINT_FOOD = 7;
 const ITEM_USE_SPEED = 0.2 * 4.3;
 export const COMBAT_EAT_MS = 1600;
@@ -561,14 +512,22 @@ function decideCombatTick({
     SURVIVAL_REASONS.has(retreatReason) &&
     Boolean(priorThreats?.some((key) => threats.includes(key))) &&
     !(equipped && (kit?.armorPoints ?? 0) >= 8 && snapshot.hp >= RECOVERED_HP && !recover && !pressure.outmatched && !survivalMargin.shouldRetreat);
+  const corneredSelfDefense = Boolean(
+    regularMobPack &&
+    !survivalMargin.primaryUnreachable &&
+    !fuse &&
+    !pressure.outmatched &&
+    (retreatBlocked || (hurtByHostile && closeAttacker && !canEat)),
+  );
   const canSelfDefendUnarmed = rawUnarmed && regularMobPack && !survivalMargin.primaryUnreachable &&
-    (!survivalMargin.shouldRetreat || standAndFightChaser) &&
-    !pressure.outmatched && !recover && (retreatBlocked || (hurtByHostile && closeAttacker &&
+    (!survivalMargin.shouldRetreat || standAndFightChaser || corneredSelfDefense) &&
+    !pressure.outmatched && (!recover || corneredSelfDefense) && (retreatBlocked || (hurtByHostile && closeAttacker &&
       (!stillWithdrawing || hostileContacts.some((c) => c.dist <= 4.0))));
   const unarmed = rawUnarmed && !canSelfDefendUnarmed;
-  const activeWithdrawing = stillWithdrawing && (retreatReason !== 'undergeared' || unarmed);
-  const effectiveMarginRetreat = survivalMargin.shouldRetreat && !standAndFightChaser;
-  const abandon = unarmed || recover || effectiveMarginRetreat || pressure.outmatched ||
+  const activeWithdrawing = stillWithdrawing && !corneredSelfDefense && (retreatReason !== 'undergeared' || unarmed);
+  const effectiveMarginRetreat = survivalMargin.shouldRetreat && !standAndFightChaser && !corneredSelfDefense;
+  const effectiveRecover = recover && !corneredSelfDefense;
+  const abandon = unarmed || effectiveRecover || effectiveMarginRetreat || pressure.outmatched ||
     activeWithdrawing || Boolean(failedFight && failedFight.until > snapshot.now);
   const escaping = (abandon && sawDanger) || (inWater && (airSupply ?? 300) <= 80);
   const spacing = escaping || Boolean(fuse) || postStrike || projectile?.blockable === false || recover ||
@@ -720,7 +679,7 @@ function decideCombatTick({
   const underCover = rangedOrigins.length > 0 && (footwork.escapeRoute?.exposure.cover ?? 0) > 0 &&
     footwork.escapeRoute!.exposure.ranged < hold.exposure.ranged;
   const disposition = retreat ? (underCover ? 'take_cover' : 'break_contact') :
-    recover ? 'recover' : target && !unarmed ? 'fight' : 'none';
+    effectiveRecover ? 'recover' : target && !unarmed ? 'fight' : 'none';
   const base: CombatDecision = {
     ...core,
     target,
@@ -732,12 +691,12 @@ function decideCombatTick({
     rangedOrigins,
     retreatTo: retreat ? escapeGoal : null,
     awayFrom: retreat ? (face ?? snapshot.contacts[0]?.pos ?? null) : null,
-    reason: unarmed && sawDanger ? 'undergeared' : survivalMargin.reason ?? (recover ? 'combat_recover' : fuse ? 'creeper_fuse' :
+    reason: unarmed && sawDanger ? 'undergeared' : survivalMargin.reason ?? (effectiveRecover ? 'combat_recover' : fuse ? 'creeper_fuse' :
       pressure.outmatched ? 'crossfire_or_swarm' : activeWithdrawing && sawDanger ? retreatReason :
         failedFight && failedFight.until > snapshot.now ? 'tactic_stalled' : null),
     action: 'hold',
   };
-  if (recover && !fuse && safeToEat(footwork, impacts)) {
+  if (effectiveRecover && !fuse && safeToEat(footwork, impacts)) {
     const walk = planRecoveryWalk(base, terrain);
     return { ...base, disposition: 'recover', step: walk ?? hold, action: canEat ? 'eat' : 'hold', shield: false };
   }
@@ -847,38 +806,4 @@ export function decideCombat(ctx: DecideCombatInput): CombatDecision {
   const alternate = decideCombatTick(ctx);
   observeTactic(ctx.episodeStore, alternate);
   return alternate;
-}
-
-/** Driver adapter: equipment and lease intents; the Encounter executes the local decision. */
-export function planTacticalDefense(ctx: PlanTacticalDefenseInput = {}): TacticalDefensePlan {
-  const snapshot = ctx.encounterDecision?.snapshot ?? buildCombatSnapshot({
-    ...ctx, rawThreats: ctx.threatSample?.threats ?? ctx.threats,
-  });
-  const shieldAvailable = snapshot.shieldEquipped && !((ctx.shieldCooldownMs ?? 0) > 0);
-  const focus = snapshot.contacts.find((c) => c.los) ??
-    snapshot.contacts.find((c) => c.dist <= 12 && isRecentAttacker(c.entity, snapshot.recentAttackers, snapshot.now));
-  const decision = ctx.encounterDecision ?? decideCombat({ ...ctx, snapshot, target: focus, shieldAvailable });
-  rememberCombatDecision(ctx.threatSample, decision);
-  const { target, emergency, face } = decision;
-  const targetId = emergency?.source.entity.id ?? target?.entity.id ?? null;
-  const defend = (action: string, reason: string | null | undefined, fields: Partial<TacticalDefensePlan> = {}): TacticalDefensePlan => ({
-    action, reason, targetId, decision, ...fields,
-  });
-  if (emergency?.canBlock && !snapshot.shieldRaised) {
-    return defend('shield_block', emergency.kind, { holdMs: SHIELD_WARMUP_MS + Math.ceil(emergency.ms), urgent: true });
-  }
-  if (emergency?.escape) return defend('retreat', emergency.kind, { to: emergency.escape.pos, awayFrom: face, urgent: true });
-  if (!snapshot.shieldEquipped && ctx.hasShieldInBag && canReplaceOffhandWithShield(ctx.equipment?.offhand) &&
-      (!target || target.rangedLos || !target.huntOnly)) {
-    const shieldReason = !target ? 'calm_equip_shield' : target.rangedLos ? 'ranged_need_shield' : 'combat_need_shield';
-    return defend('equip_shield', shieldReason, { slot: ctx.shieldSlot });
-  }
-  if (isEscapeDisposition(decision.disposition) && !decision.cornerCounter) {
-    return defend('retreat', decision.reason, { to: decision.retreatTo, awayFrom: decision.awayFrom, urgent: true });
-  }
-  if (target) return defend('engage', decision.recover ? 'combat_recover'
-    : target.rangedLos ? (target.dist <= 3.5 ? 'ranged_close_counter' : 'ranged_rush') : 'fight_first');
-  const upgrade = snapshot.contacts.length === 0 ? chooseBetterArmor(ctx.items, ctx.equipment, { dimension: ctx.dimension ?? ctx.threatSample?.scope?.dimension }) : null;
-  return upgrade ? defend('equip_armor', 'calm_armor_upgrade', upgrade)
-    : defend('none', snapshot.contacts.length ? 'no_visible_target' : 'calm');
 }

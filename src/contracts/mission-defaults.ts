@@ -27,6 +27,5 @@ export const FATAL_HAZARDS: Readonly<Set<string>> = Object.freeze(
  */
 export function journeyEditDefaults(intent?: string | null): { maxBreak: number; maxPlace: number } {
   if (intent === 'surface' || intent === 'level') return { maxBreak: 128, maxPlace: 64 };
-  if (intent === 'overland') return { maxBreak: 32, maxPlace: 32 };
   return { maxBreak: 32, maxPlace: 32 };
 }

@@ -377,7 +377,7 @@ export interface BlockUseSubContext {
 export const DRINKABLE_CONSUMABLES = new Set(['potion', 'milk_bucket', 'honey_bottle']);
 export const MAX_HOLD_MS = 15_000;
 export const WORK_REACH = LIMITS.BUILD_SMALL_MAX_REACH;
-export const PORTAL_SCAN_LIMIT = 441;
+const PORTAL_SCAN_LIMIT = 441;
 export const SHIELD_WARMUP_MS = 250;
 
 export function deactivateBotItem(bot: MineflayerBotLike | null | undefined): void {
@@ -447,14 +447,7 @@ export async function reconcilePlacementSlot(
   });
 }
 
-export function isShieldBlocking(session: ShieldSessionLike | null | undefined, now = Date.now()): boolean {
-  if (!session?.shieldRaised) return false;
-  if (!Number.isFinite(session.shieldRaisedAt)) return true;
-  const warmupMs = Number.isFinite(session.shieldWarmupMs) ? (session.shieldWarmupMs as number) : SHIELD_WARMUP_MS;
-  return now - (session.shieldRaisedAt as number) >= warmupMs;
-}
-
-export const INTERACTABLE_OBJECT_NAMES = new Set([
+const INTERACTABLE_OBJECT_NAMES = new Set([
   'boat',
   'chest_boat',
   'minecart',
@@ -681,7 +674,7 @@ export function isCellOccupiedByEntity(
   pos: Vec3Like,
   state: { stateId?: number; name?: string; properties?: UnknownRecord }
 ): boolean {
-  return Boolean(Reflect.apply(occupiedByEntity, undefined, [driver, pos, state]));
+  return occupiedByEntity(driver, pos, state);
 }
 
 export function findOccupiedFootprintCell(driver: UseDriverLike, footprint: PlacementFootprintEntry[]): Vec3Like | null {
@@ -940,7 +933,7 @@ export function authorizeWriteCells(
   return null;
 }
 
-export const CHEST_PARTNER_OFFSETS = Object.freeze({
+const CHEST_PARTNER_OFFSETS = Object.freeze({
   north: Object.freeze({ left: [1, 0, 0], right: [-1, 0, 0] }),
   south: Object.freeze({ left: [-1, 0, 0], right: [1, 0, 0] }),
   west: Object.freeze({ left: [0, 0, -1], right: [0, 0, 1] }),
@@ -1043,7 +1036,7 @@ export function setSessionShieldState(driver: UseDriverLike | null | undefined, 
 }
 
 export function checkCreeperFusing(entity: EntityLike, data: MinecraftDataLike | null | undefined): boolean {
-  return Boolean(Reflect.apply(isCreeperFusing, undefined, [entity, data ?? null]));
+  return isCreeperFusing(entity, data ?? null);
 }
 
 export function resolveAimPointFromArgs(

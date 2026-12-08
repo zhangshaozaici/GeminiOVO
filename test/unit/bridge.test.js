@@ -403,10 +403,12 @@ test('desktopCompact StateAck registers on flush, rejects cancel/writeErr/isErro
 });
 
 test('StateAck race safety: out-of-order fallback, explicit state_rev anchor preservation, keepalive parity, and pending_queries SF1', async (t) => {
+  const cached = new Map([['1:2', '<runtime_state epoch="1" offline="false" stale="false" rev="2">{"v":{"hp":20}}</runtime_state>']]);
   const mockClient = {
     sessionGen: 1, daemonInstanceId: 'inst-1', token: 't', closed: false,
     stateAck: { sessionGen: 1, daemonInstanceId: 'inst-1', epoch: 1, rev: 1, anchorRev: 1, source: 'run_script' },
     markStateAck(ack, gen) { return DaemonClient.prototype.markStateAck.call(this, ack, gen); },
+    getCachedFullState(epoch, rev) { return cached.get(`${epoch}:${rev}`) ?? null; },
     markDelivered() { return true; },
     recordStdioEmit() {},
     async call(name, args, { onEnvelope }) {
@@ -415,7 +417,7 @@ test('StateAck race safety: out-of-order fallback, explicit state_rev anchor pre
         return { events: [], next_cursor: 0, gap: false, dropped: 0, runtime_state: '<runtime_state epoch="1" offline="false" stale="false" rev="11" base_rev="2">{"v":{"hp":19}}</runtime_state>' };
       }
       if (name === 'get_events') {
-        onEnvelope?.({ epoch: 1, rev: 2, base_rev: 1, anchor_rev: 1, is_delta: true, full_runtime_state: '<runtime_state epoch="1" offline="false" stale="false" rev="2">{"v":{"hp":20}}</runtime_state>' });
+        onEnvelope?.({ epoch: 1, rev: 2, base_rev: 1, anchor_rev: 1, is_delta: true });
         return { events: [], next_cursor: 0, gap: false, dropped: 0, runtime_state: '<runtime_state epoch="1" offline="false" stale="false" rev="2" base_rev="1"/>', _compact_envelope: { leaked: true } };
       }
       onEnvelope?.({ epoch: 1, rev: 10, base_rev: null, anchor_rev: 10, is_delta: false });
@@ -603,6 +605,7 @@ test('desktopCompact receipt compaction parity on recoverable partial vs unknown
   const unkRes = await rig.callTool('run_script', { playbook: 'gather', params: { item: 'coal', net_gain: 4 }, request_id: 'w2m-compact-unknown' });
   assert.ok(unkRes.effects === 'unknown' && unkRes.stdout === 'trace' && unkRes.truncated && /unconfirmed/.test(unkRes.stderr));
 
+  await rig.callTool('memory', { action: 'remember', scope: 'character', id: 'lesson_blaze', kind: 'lesson', text: 'blaze rods drop in nether fortress', tags: ['blaze'] });
   assert.ok((await rig.callTool('memory', { action: 'knowledge_search', query: 'blaze' })).results.length >= 1);
   assert.equal((await rig.callTool('memory', { action: 'project_set', intent: 'prepare_nether', milestones: [{ id: 'm1', title: 'mine obsidian' }] })).intent, 'prepare_nether');
 });
@@ -797,7 +800,7 @@ test('createAutoStarter, ensureSharedSecret, runBridgeCli, desktopCompact env de
 
 test('desktopCompact delta omits _compact_envelope.full_runtime_state and Bridge/Client emit structured stderr diagnostics only', async (t) => {
   const body = new FakeBodyAdapter({ inventory: { oak_planks: 8 } });
-  const core = new DaemonCore({ body, tracePath: null, desktopCompact: true, ownerAck: false });
+  const core = new DaemonCore({ body, tracePath: null, desktopCompact: true });
   const secret = 'diag-delta-secret';
   const server = await new PrivateHttpServer({ core, secret, port: 0 }).listen();
   t.after(async () => { await server.close(); await core.close(); });

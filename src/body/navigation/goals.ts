@@ -1,5 +1,6 @@
 import { TerrainView, cell, key, offset, distance, hasCollisionOcclusion, pickupGap, withinPickupBox } from './terrain.js';
 import { placementCells, STOP_XZ, STOP_Y, WorldGeometry } from './work-geometry.js';
+import { compilePlacementSpec } from '../world/placement-spec.js';
 import { footprintCorridor } from './corridor.js';
 import { isWithinLeash } from '../autonomy-stack.js';
 import { DEFAULT_MIN_Y, DEFAULT_WORLD_HEIGHT } from '../world-query/sphere-aabb.js';
@@ -80,12 +81,6 @@ export interface GoalEdgeLike extends GoalStance {
   aim?: GoalVec3;
   motion?: string;
   sequence?: readonly GoalEdgeLike[];
-  parkour?: {
-    takeoff: GoalVec3;
-    landing: GoalVec3;
-    runUpCells?: readonly GoalVec3[];
-    runOutCells?: readonly GoalVec3[];
-  } | null;
   waterLanding?: { outlet?: GoalVec3 | null } | null | unknown;
   outlet?: GoalVec3 | null;
   stairJump?: { brake?: GoalVec3 | null } | null | unknown;
@@ -218,6 +213,7 @@ export interface NavGoal {
   coverScore?: (poseOrStance: GoalLivePose | GoalStance, t?: GoalTerrainLike) => number;
   isOccluded?: (poseOrStance: GoalLivePose | GoalStance, t?: GoalTerrainLike) => boolean;
   invalidatePreScreen?: () => void;
+  preScreenedCount?: () => number | null;
   snapshot?: () => NavGoal;
 }
 
@@ -275,10 +271,6 @@ function edgeInside(edge: GoalEdgeLike, within: (p: GoalVec3, margin?: number) =
   if (edge.sequence?.length) return edge.sequence.every((e) => edgeInside(e, within));
   if (!edge.from) return false;
   const points: GoalVec3[] = [center(edge.from), edge.aim ?? center(edge)];
-  if (edge.parkour) {
-    const { takeoff, landing, runUpCells = [], runOutCells = [] } = edge.parkour;
-    points.push(...[takeoff, landing, ...runUpCells, ...runOutCells].map(center));
-  }
   const wlOutlet = edge.waterLanding && typeof edge.waterLanding === 'object' && 'outlet' in edge.waterLanding
     ? (edge.waterLanding as { outlet?: GoalVec3 | null }).outlet
     : null;
@@ -290,8 +282,8 @@ function edgeInside(edge: GoalEdgeLike, within: (p: GoalVec3, margin?: number) =
   if (sjBrake) points.push(sjBrake);
   const bounds = (k: 'x' | 'y' | 'z'): [number, number] => [Math.min(...points.map((p) => p[k])), Math.max(...points.map((p) => p[k]))];
   const xs = bounds('x'), ys = bounds('y'), zs = bounds('z');
-  if (edge.parkour || edge.motion === 'jump' || edge.motion === 'settle') {
-    ys[1] = Math.max(ys[1], (edge.parkour?.takeoff.y ?? edge.from.y) + 1.252);
+  if (edge.motion === 'jump' || edge.motion === 'settle') {
+    ys[1] = Math.max(ys[1], edge.from.y + 1.252);
   }
   // A fall or step can reach one axis before the others. Bound the entire
   // swept path and brake, not just the graph's from/to labels.
@@ -418,7 +410,7 @@ export function preScreenWorkStances(
   targets: Array<{ x: number; y: number; z: number }>,
   mode: string,
   terrain: {
-    at: (p: { x: number; y: number; z: number }) => { isWater?: boolean; isHazard?: boolean };
+    at: (p: { x: number; y: number; z: number }) => { isWater?: boolean; isHazard?: boolean; isClimbable?: boolean; isWaterVolume?: boolean };
     surfaceAt?: (p: { x: number; y: number; z: number }) => number | null | undefined;
     hasBodyClearance?: (p: { x: number; y: number; z: number }, sy: number) => boolean;
   } | null,
@@ -446,11 +438,12 @@ export function preScreenWorkStances(
           seen.add(k);
           const p = { x: sx, y: sy, z: sz };
           if (opts.exclude?.has(k)) continue;
-          const surf = terrain.surfaceAt?.(p);
-          if (surf !== sy) continue;
           const bAt = terrain.at(p);
           if (bAt.isWater || bAt.isHazard) continue;
-          if (!terrain.hasBodyClearance?.(p, sy)) continue;
+          const surf = terrain.surfaceAt?.(p);
+          const standY = surf ?? sy;
+          if ((surf == null || Math.abs(surf - sy) > 0.55) && !bAt.isClimbable) continue;
+          if (!terrain.hasBodyClearance?.(p, standY)) continue;
           map.set(k, p);
         }
       }
@@ -483,11 +476,12 @@ function reachFace(
   };
   let preScreened: Map<string, GoalVec3> | null = opts.preScreened instanceof Map
     ? opts.preScreened
-    : targets.length > 1 && mode === 'dig' && opts.preScreen !== false && terrain && typeof terrain.surfaceAt === 'function'
+    : targets.length >= 1 && (mode === 'dig' || mode === 'place' || mode === 'use') && opts.preScreen !== false && terrain && typeof terrain.surfaceAt === 'function'
       ? preScreenWorkStances([...targets], mode, terrain, opts)
       : null;
   const preScreenRev = terrain?.worldQuery?.sectionRev ?? null;
   const invalidatePreScreen = () => { preScreened = null; };
+  const preScreenedCount = (): number | null => (preScreened ? preScreened.size : null);
   function* matchSteps(p: GoalStance, t: GoalTerrainLike = terrain) {
     if (!possible(p, t)) return;
     const revChanged = preScreenRev != null && t?.worldQuery?.sectionRev != null && t.worldQuery.sectionRev !== preScreenRev;
@@ -657,6 +651,7 @@ function reachFace(
     matches,
     editExcluded,
     invalidatePreScreen,
+    preScreenedCount,
     ...(opts.forbidsEdit && { forbidsEdit: opts.forbidsEdit }),
     heuristic: lowerBound,
     lowerBound,
@@ -985,20 +980,41 @@ function trackedPickup(
   };
 }
 
-function work({ op, targets, reach }: { op: string; targets?: readonly GoalVec3[]; reach?: number }, route?: unknown): GoalSet {
-  const validTargets = (Array.isArray(targets) ? targets : [])
-    .filter((p): p is GoalVec3 => isGoalVec3(p));
+export interface WorkTargetSpecLike {
+  block?: string;
+  props?: Record<string, string | number | boolean>;
+}
+
+function work(
+  { op, targets, reach, specs, jump }: {
+    op: string;
+    targets?: readonly GoalVec3[];
+    reach?: number;
+    specs?: ReadonlyArray<WorkTargetSpecLike | null | undefined>;
+    jump?: boolean;
+  },
+  route?: unknown,
+): GoalSet {
+  const validTargets: Array<{ ref: GoalVec3; spec?: WorkTargetSpecLike | null }> = [];
+  const rawTargets = Array.isArray(targets) ? targets : [];
+  for (let i = 0; i < rawTargets.length; i++) {
+    const p = rawTargets[i];
+    if (!isGoalVec3(p)) continue;
+    validTargets.push({ ref: cell(p), spec: specs?.[i] ?? null });
+  }
   return new GoalSet({
     kind: 'face',
     selection: 'work_local',
     route,
-    targets: validTargets.map((p) => {
-      const ref = cell(p);
-      return { id: key(ref), ref };
-    }),
+    targets: validTargets.map(({ ref, spec }) => ({
+      id: key(ref),
+      ref,
+      ...(spec?.block ? { geometry: { placementSpecInput: spec } } : {}),
+    })),
     constraints: {
       mode: op,
       reach,
+      ...(jump !== undefined ? { jump } : {}),
       accept: (_p: GoalVec3, b: GoalBlockLike) =>
         Boolean(b.loaded && !b.fenced && (op !== 'dig' || (b.diggable && !b.isHazard && !b.isWater))),
     },
@@ -1230,7 +1246,8 @@ function compileSet(value: GoalSet | GoalSetSpec, terrain: GoalTerrainLike): Com
   const set = value instanceof GoalSet ? value : new GoalSet(value);
   // Batch preScreenWorkStances once across all face targets before building per-target goals.
   let batchPreScreened: Map<string, GoalVec3> | null = null;
-  if (set.kind === 'face' && set.targets.length > 1 && (set.constraints?.mode ?? 'dig') === 'dig' &&
+  if (set.kind === 'face' && set.targets.length >= 1 &&
+    ['dig', 'place', 'use'].includes(String(set.constraints?.mode ?? 'dig')) &&
     set.constraints?.preScreen !== false && terrain && typeof terrain.surfaceAt === 'function') {
     const allRefs = set.targets
       .map(({ ref }) => {
@@ -1238,7 +1255,7 @@ function compileSet(value: GoalSet | GoalSetSpec, terrain: GoalTerrainLike): Com
         return entityPosition(v) ?? (isGoalVec3(v) ? v : null);
       })
       .filter((p): p is GoalVec3 => p !== null);
-    batchPreScreened = preScreenWorkStances(allRefs, 'dig', terrain, set.constraints as { reach?: number; exclude?: Set<string> });
+    batchPreScreened = preScreenWorkStances(allRefs, String(set.constraints?.mode ?? 'dig'), terrain, set.constraints as { reach?: number; exclude?: Set<string> });
   }
   const entries = set.targets.map(({ id, ref, geometry = {} }) => {
     const opts: Record<string, unknown> = { ...set.constraints, ...geometry };
@@ -1247,8 +1264,29 @@ function compileSet(value: GoalSet | GoalSetSpec, terrain: GoalTerrainLike): Com
     let goal: NavGoal;
     if (set.kind === 'face') {
       const modeVal: GeometryMode = opts.mode === 'place' || opts.mode === 'use' || opts.mode === 'dig' ? opts.mode : 'dig';
-      goal = reachFace([pos(at())], modeVal, terrain, {
+      const targetPos = pos(at());
+      const specInput = opts.placementSpecInput as WorkTargetSpecLike | undefined;
+      let compiledSpecOpts: Partial<ReachFaceOptions> = {};
+      if (modeVal === 'place' && specInput?.block && terrain instanceof TerrainView) {
+        try {
+          const compiled = compilePlacementSpec(terrain, {
+            pos: targetPos,
+            block: specInput.block,
+            ...(specInput.props ? { props: specInput.props } : {}),
+          });
+          compiledSpecOpts = {
+            placementSpec: compiled,
+            ...(compiled.allowSupport ? { allowSupport: compiled.allowSupport } : {}),
+            ...(compiled.clickHeight !== undefined ? { clickHeight: compiled.clickHeight } : {}),
+            ...(compiled.yawHint ? { yawHint: compiled.yawHint } : {}),
+          };
+        } catch {
+          // Non-standard or mock block definitions fall back cleanly to generic place geometry.
+        }
+      }
+      goal = reachFace([targetPos], modeVal, terrain, {
         ...(opts as ReachFaceOptions),
+        ...compiledSpecOpts,
         ids: [id],
         ...(batchPreScreened && { preScreened: batchPreScreened }),
       });
@@ -1328,7 +1366,15 @@ function compileSet(value: GoalSet | GoalSetSpec, terrain: GoalTerrainLike): Com
       wantHigherFor: (from: GoalVec3, view: GoalTerrainLike = terrain) => list.some(({ goal: g }) => g.wantHigherFor?.(from, view)),
       wantLowerFor: (from: GoalVec3, view: GoalTerrainLike = terrain) => list.some(({ goal: g }) => g.wantLowerFor?.(from, view)),
       editExcluded: (p: GoalVec3 | null | undefined) => list.some(({ goal: g }) => g.editExcluded?.(p)),
-      invalidatePreScreen: () => { for (const { goal: g } of list) g.invalidatePreScreen?.(); },
+      invalidatePreScreen: () => {
+        batchPreScreened = null;
+        for (const { goal: g } of list) g.invalidatePreScreen?.();
+      },
+      preScreenedCount: () => {
+        if (batchPreScreened) return batchPreScreened.size;
+        const counts = list.map(({ goal: g }) => g.preScreenedCount?.()).filter((n): n is number => typeof n === 'number');
+        return counts.length ? counts.reduce((sum, n) => sum + n, 0) : null;
+      },
       directTargets: () => list.map(({ goal: g }) => g.directTarget?.()).filter((p): p is GoalVec3 => Boolean(p)),
       valid: () => list.some(({ goal: g }) => !g.valid || g.valid()),
       point: list.length === 1 ? list[0].goal.point : undefined,

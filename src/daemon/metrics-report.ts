@@ -743,8 +743,6 @@ export function renderMetricsReport(snapshot: unknown, { baseline = null, maxJob
   const chat = rec(sm.companion_chat);
   const hasCompanionChat =
     num(chat.owner_queries) > 0 ||
-    num(chat.tier1_factual) > 0 ||
-    num(chat.ambient_lines) > 0 ||
     num(chat.world_moments) > 0 ||
     num(chat.playbook_narrations) > 0 ||
     num(rec(chat.reply_latency_ms).calls) > 0;
@@ -792,7 +790,7 @@ export function renderMetricsReport(snapshot: unknown, { baseline = null, maxJob
         `, non_directive=${num(chat.non_directive_queries)} (during_job_no_interrupt=${num(chat.non_directive_no_interruptions)})`;
       const momentsPart = num(chat.world_moments) > 0 ? `, moments=${num(chat.world_moments)}` : '';
       lines.push(
-        `- Companion chat: queries=${num(chat.owner_queries)}, tier1=${num(chat.tier1_factual)}, ambient=${num(chat.ambient_lines)}${momentsPart}, narrations=${num(chat.playbook_narrations)}${nonDirective}${latencyPart}`
+        `- Companion chat: queries=${num(chat.owner_queries)}${momentsPart}, narrations=${num(chat.playbook_narrations)}${nonDirective}${latencyPart}`
       );
     }
     if (num(reflex.total) > 0 || backoff > 0) {

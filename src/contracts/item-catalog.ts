@@ -71,6 +71,27 @@ export function requiredPickaxeTier(blockName: unknown): number {
   return hasOwn(BLOCK_REQUIRED_TIER, clean) ? BLOCK_REQUIRED_TIER[clean] : 0;
 }
 
+const TOOL_MAT_TIERS: Readonly<Record<string, number>> = Object.freeze({ wooden: 1, golden: 1, stone: 2, iron: 3, diamond: 4, netherite: 5 });
+const TIER_MAT = ['', 'wooden', 'stone', 'iron', 'diamond', 'netherite'];
+const SHOVEL_EXACT = new Set(w('dirt grass_block coarse_dirt rooted_dirt podzol mycelium mud sand red_sand gravel clay soul_sand soul_soil snow snow_block dirt_path farmland'));
+const AXE_EXACT = new Set(w('bamboo_block crafting_table chest trapped_chest barrel bookshelf melon pumpkin carved_pumpkin jack_o_lantern composter lectern loom cartography_table fletching_table smithing_table'));
+export function preferredToolKind(blockName: unknown): 'pickaxe' | 'axe' | 'shovel' | null {
+  const c = stripNamespace(blockName);
+  if (!c) return null;
+  if (requiredPickaxeTier(c) > 0 || c.endsWith('_ore')) return 'pickaxe';
+  if (c === '#logs' || AXE_EXACT.has(c) || /_(?:log|wood|stem|hyphae|planks|fence|fence_gate)$/.test(c)) return 'axe';
+  return SHOVEL_EXACT.has(c) || c.endsWith('_concrete_powder') ? 'shovel' : null;
+}
+export function toolKindTier(name: unknown, kind: 'pickaxe' | 'axe' | 'shovel'): number {
+  const c = stripNamespace(name), suf = `_${kind}`;
+  if (!c.endsWith(suf)) return 0;
+  const mat = c.slice(0, -suf.length);
+  return hasOwn(TOOL_MAT_TIERS, mat) ? TOOL_MAT_TIERS[mat] : 0;
+}
+export function tierToTool(tier: number, kind: 'pickaxe' | 'axe' | 'shovel' = 'pickaxe'): string {
+  return `${TIER_MAT[Math.max(1, Math.min(5, Math.floor(Number(tier) || 1)))]}_${kind}`;
+}
+
 const ARMOR_RANKS = { leather: 1, golden: 2, chainmail: 3, iron: 4, diamond: 5, netherite: 6 };
 
 /**
@@ -138,64 +159,12 @@ export function maxStackSizeFor(name: unknown): number {
   return 64;
 }
 
-/**
- * Single-source enchantment value weights shared across itemRef, armor/weapon scoring, and playbooks.
- */
-export const DEFAULT_ENCHANT_WEIGHTS: Readonly<Record<string, number>> = Object.freeze({
-  mending: 30,
-  silk_touch: 28,
-  fortune: 26,
-  looting: 24,
-  infinity: 24,
-  sharpness: 14,
-  smite: 10,
-  bane_of_arthropods: 6,
-  power: 14,
-  efficiency: 12,
-  protection: 12,
-  blast_protection: 8,
-  fire_protection: 8,
-  projectile_protection: 8,
-  unbreaking: 10,
-  feather_falling: 10,
-  respiration: 10,
-  aqua_affinity: 10,
-  depth_strider: 10,
-  frost_walker: 6,
-  soul_speed: 6,
-  swift_sneak: 8,
-  fire_aspect: 8,
-  flame: 8,
-  punch: 6,
-  knockback: 4,
-  quick_charge: 12,
-  multishot: 16,
-  piercing: 10,
-  sweeping: 10,
-  thorns: 6,
-  binding_curse: -40,
-  vanishing_curse: -20,
-});
-
-/**
- * Ranked safe survival foods for MC 1.20.1 (preferred everyday staples first,
- * rare emergency golden apples last; excludes raw meats/fish and risky foods).
- */
+export const DEFAULT_ENCHANT_WEIGHTS: Readonly<Record<string, number>> = Object.freeze(Object.fromEntries(
+  pairs('mending:30 silk_touch:28 fortune:26 looting:24 infinity:24 sharpness:14 smite:10 bane_of_arthropods:6 power:14 efficiency:12 protection:12 blast_protection:8 fire_protection:8 projectile_protection:8 unbreaking:10 feather_falling:10 respiration:10 aqua_affinity:10 depth_strider:10 frost_walker:6 soul_speed:6 swift_sneak:8 fire_aspect:8 flame:8 punch:6 knockback:4 quick_charge:12 multishot:16 piercing:10 sweeping:10 thorns:6 binding_curse:-40 vanishing_curse:-20').map(([k, v]) => [k, Number(v)])
+));
 export const SAFE_FOODS_RANKED = Object.freeze(w('cooked_beef cooked_porkchop cooked_mutton cooked_salmon cooked_cod cooked_chicken cooked_rabbit bread baked_potato golden_carrot pumpkin_pie rabbit_stew mushroom_stew beetroot_soup honey_bottle apple carrot melon_slice sweet_berries glow_berries beetroot dried_kelp cookie potato golden_apple enchanted_golden_apple'));
-
-/**
- * Read-only canonical set of safe MC 1.20.1 survival food registry names.
- */
 export const KNOWN_SAFE_FOODS = freezeSet(SAFE_FOODS_RANKED);
-
-export function isSafeFood(name: unknown): boolean {
-  const clean = stripNamespace(name);
-  return Boolean(clean && KNOWN_SAFE_FOODS.has(clean));
-}
-
-/**
- * Exact item sets per mineral resource category (never includes tools/armor/gear).
- */
+export function isSafeFood(name: unknown): boolean { const c = stripNamespace(name); return Boolean(c && KNOWN_SAFE_FOODS.has(c)); }
 export const MINERAL_CATEGORY_ITEMS: Readonly<Record<string, readonly string[]>> = deepFreezeObj(
   Object.fromEntries(ORE_TIER_SPECS.map(([f, d, o, de, r]) => [
     f,
@@ -204,21 +173,11 @@ export const MINERAL_CATEGORY_ITEMS: Readonly<Record<string, readonly string[]>>
       : [d, o, de, `${f}_block`],
   ]))
 );
-
 const PROTECTED_GEAR_SUFFIX_RE = /_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|shulker_box|bed|smithing_template|horse_armor)$/;
-
-/**
- * Single-source set of high-value tools, gear, workstations, and rare items
- * protected from automatic inventory discarding in MC 1.20.1.
- */
 export const PROTECTED_GEAR_ITEMS: ReadonlySet<string> = freezeSet(w(
   'shield bow crossbow trident shears flint_and_steel fishing_rod turtle_helmet elytra totem_of_undying spyglass compass recovery_compass clock shulker_box enchanted_book diamond diamond_block emerald emerald_block netherite_ingot netherite_scrap netherite_block ancient_debris ender_pearl ender_eye blaze_rod blaze_powder nether_star beacon dragon_egg ender_chest enchanting_table anvil crafting_table furnace blast_furnace smoker golden_apple enchanted_golden_apple saddle name_tag heart_of_the_sea nautilus_shell echo_shard'
 ));
-
-export function isProtectedGearItem(name: unknown): boolean {
-  const clean = stripNamespace(name);
-  return Boolean(clean && (PROTECTED_GEAR_ITEMS.has(clean) || PROTECTED_GEAR_SUFFIX_RE.test(clean)));
-}
+export function isProtectedGearItem(name: unknown): boolean { const c = stripNamespace(name); return Boolean(c && (PROTECTED_GEAR_ITEMS.has(c) || PROTECTED_GEAR_SUFFIX_RE.test(c))); }
 
 const HIGH_VALUE_EXACT = new Set([
   ...SAFE_FOODS_RANKED,
@@ -284,15 +243,10 @@ export const SILK_TOUCH_PREFERRED_BLOCKS: ReadonlySet<string> = Object.freeze(ne
   ...w('sculk_sensor calibrated_sculk_sensor sculk_shrieker sculk_catalyst bookshelf chiseled_bookshelf gilded_blackstone sea_lantern glowstone melon grass_block mycelium podzol'),
 ]));
 
-export const FORTUNE_BENEFIT_BLOCKS: ReadonlySet<string> = Object.freeze(new Set(w(
-  'diamond_ore deepslate_diamond_ore emerald_ore deepslate_emerald_ore coal_ore deepslate_coal_ore iron_ore deepslate_iron_ore gold_ore deepslate_gold_ore copper_ore deepslate_copper_ore lapis_ore deepslate_lapis_ore redstone_ore deepslate_redstone_ore nether_quartz_ore nether_gold_ore amethyst_cluster glowstone'
-)));
-
-export function requiresSilkTouchToPreserve(name: unknown): boolean {
-  const clean = stripNamespace(name);
-  if (!clean) return false;
-  return SILK_TOUCH_REQUIRED_BLOCKS.has(clean) || clean.endsWith('_stained_glass') || clean.endsWith('_stained_glass_pane');
-}
+export const FORTUNE_BENEFIT_BLOCKS: ReadonlySet<string> = Object.freeze(new Set([
+  ...ORE_TIER_SPECS.flatMap(([, , o, de]) => [o, de]),
+  ...w('nether_quartz_ore nether_gold_ore amethyst_cluster glowstone'),
+]));
 
 export function prefersSilkTouch(name: unknown): boolean {
   const clean = stripNamespace(name);

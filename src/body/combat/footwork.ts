@@ -18,8 +18,6 @@ import type {
   VerifiedStepResult,
 } from './types.js';
 
-export { verifyNavigationStep as verifyCombatStep };
-
 /**
  * Boundary guard: the combat terrain view is the loose shape of the navigation terrain that the
  * default evaluator receives. Presence is the only check verifyNavigationStep itself performs.
@@ -135,7 +133,7 @@ function targetAt(contact: PositionedContact, ms: number): Vec3Like {
   return { x: contact.pos.x + v.x * ticks, y: contact.pos.y + v.y * ticks, z: contact.pos.z + v.z * ticks };
 }
 
-export function footworkExposure(
+function footworkExposure(
   snapshot: CombatSnapshot,
   pos: Vec3Like,
   terrain?: CombatTerrainLike | null,

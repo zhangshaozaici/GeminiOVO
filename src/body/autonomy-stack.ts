@@ -11,7 +11,6 @@ import {
   ANCHOR_KINDS,
   AnchorLeashManager,
   DEFAULT_LEASH_RADII,
-  RETURN_BLOCKED_COOLDOWN_MS,
   copyPoint,
   isValidPoint,
   isWithinLeash,
@@ -34,7 +33,6 @@ import type {
   AnchorEntry,
   AnchorInput,
   AnchorKind,
-  ArmReturnIntentOptions,
   AutonomyCandidate,
   AutonomyEvaluateOptions,
   AutonomyEvaluateResult,
@@ -59,7 +57,6 @@ import type {
   MaintenanceBackoffEntry,
   MaintenanceBackoffQuery,
   Point3DLike,
-  PostThreatReturnProposal,
   ReadinessState,
   RecoveryAnchor,
   ReflexOutcomeInput,
@@ -67,7 +64,6 @@ import type {
   ResolveVitalExitResult,
   RetreatBlockEntry,
   RetreatOutcomeOptions,
-  ReturnIntent,
   SectionRevInput,
   SetEpochOptions,
   SetReadinessOptions,
@@ -226,9 +222,6 @@ export class AutonomyStack {
     this._lastKnockbackWaitHint = null;
   }
 
-  // Explicit state queries replacing legacy _-prefixed passthrough shims.
-  getReturnIntent(): ReturnIntent | null { return this._anchorManager._returnIntent; }
-  isReturnInProgress(): boolean { return this._anchorManager._returnIntent?.inProgress === true; }
   hasRecentThreat(): boolean { return Number.isFinite(this._anchorManager._lastThreatAt); }
   vitalExitBackoffCount(): number { return this._backoffs._vitalExitBackoffs.size; }
 
@@ -469,18 +462,6 @@ export class AutonomyStack {
 
   isWithinLeash(pos: unknown, leash: LeashLike | null | undefined, extraMargin = 0): boolean {
     return isWithinLeash(pos, leash, extraMargin);
-  }
-
-  _armReturnIntent(leash: LeashEntry | null | undefined, opts: ArmReturnIntentOptions): void {
-    this._anchorManager.armReturnIntent(leash, opts);
-  }
-
-  /**
-   * Evaluates whether a low-priority safe return (`IDLE_AUTONOMY` / `mc.move` with zero edits)
-   * should be proposed after threats subside and a stability window elapses.
-   */
-  evaluatePostThreatReturn(obs: AutonomyObservation = {}): PostThreatReturnProposal | null {
-    return this._anchorManager.evaluatePostThreatReturn(obs);
   }
 
   _vitalBackoffKey(
@@ -788,25 +769,6 @@ export class AutonomyStack {
       return { recorded: false, reason: 'indeterminate_outcome' };
     }
 
-    if (effAction === 'mc.move' && (tier === AUTONOMY_TIERS.IDLE_AUTONOMY || ruleId === 'post_threat_return' || this._anchorManager._returnIntent?.inProgress)) {
-      const activeKind = this._anchorManager._returnIntent?.anchorKind ?? this.resolveActiveLeash({ epoch, stopGeneration })?.kind ?? null;
-      if (succeeded) {
-        this._clearWorkState({ clearAnchor: false });
-        return { recorded: true, kind: 'post_threat_return', completed: true };
-      }
-      if (failed) {
-        this._clearWorkState({ clearAnchor: false, clearBlocked: false });
-        this._anchorManager._blockedReturn = {
-          anchorKind: activeKind,
-          cellKey: toCellKey(pos),
-          sectionRev: effSectionRev ?? 0,
-          epoch,
-          until: effNow + RETURN_BLOCKED_COOLDOWN_MS,
-        };
-        return { recorded: true, kind: 'post_threat_return', cancelled: true, reason: effReason };
-      }
-    }
-
     if (tier === AUTONOMY_TIERS.COMBAT_DEFENSE || tier === AUTONOMY_TIERS.THREAT_RESPONSE) {
       if (!this.stopLatch.halted) this._anchorManager._lastThreatAt = effNow;
     }
@@ -935,7 +897,7 @@ export class AutonomyStack {
       }
       if (
         tier === AUTONOMY_TIERS.IDLE_AUTONOMY &&
-        (candAction === 'mc.move' || ruleId === 'idle_pickup' || ruleId === 'post_threat_return')
+        (candAction === 'mc.move' || ruleId === 'idle_pickup')
       ) {
         rejected.push({ ruleId, tier, reason: 'idle_move_disabled' });
         return false;
@@ -993,8 +955,7 @@ export class AutonomyStack {
           return false;
         }
       }
-      const { lifeSaving: _ignored, ...candidate } = raw;
-      candidates.push({ ...candidate, ruleId, tier });
+      candidates.push({ ...raw, ruleId, tier });
       return true;
     };
     for (const rule of this._rules) {
@@ -1481,9 +1442,6 @@ export class AutonomyStack {
               candidates.splice(i, 1);
               rejected.push({ ruleId: cand.ruleId, tier: cand.tier, reason: 'recovering_unguarded_pickup' });
             }
-          } else if (cand.ruleId === 'post_threat_return') {
-            candidates.splice(i, 1);
-            rejected.push({ ruleId: cand.ruleId, tier: cand.tier, reason: 'recovering_unguarded_return' });
           }
         }
       }
@@ -1807,9 +1765,6 @@ export class AutonomyStack {
       proposal.tier === AUTONOMY_TIERS.COMBAT_DEFENSE;
     if (isDisplacementReflex) {
       this._anchorManager._lastThreatAt = now;
-      if (activeLeash && !this.stopLatch.halted) {
-        this._armReturnIntent(activeLeash, { now, epoch, stopGeneration, profile, dimension });
-      }
     }
 
     return {

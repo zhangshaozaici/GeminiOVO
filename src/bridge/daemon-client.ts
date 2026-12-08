@@ -115,7 +115,6 @@ export interface StdioMetricsBatch {
 }
 
 export interface CompactEnvelope {
-  full_runtime_state?: string;
   anchor_rev?: number;
   [key: string]: unknown;
 }

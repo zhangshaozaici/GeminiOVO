@@ -1,6 +1,6 @@
 import { isInteractiveBlock } from '../world/driver-helpers.js';
 import { computeAirMarginMs, estimateTimeToNearestAirMs, isPoseSubmerged, quoteDig } from '../world/work-quote.js';
-import { MiningCache, checkAdjacentDigSafety } from './mining-cache.js';
+import { MiningCache } from './mining-cache.js';
 import { WorldGeometry } from './work-geometry.js';
 import { cell, key } from './terrain.js';
 import {
@@ -13,7 +13,7 @@ import {
 } from '../../contracts/index.js';
 import type { GeometryPoseInput, TerrainCellDesc, TerrainViewLike, Vec3Like } from './types.js';
 
-export { MiningCache, checkAdjacentDigSafety };
+export { MiningCache };
 
 const SIX_NEIGHBORS: readonly (readonly [number, number, number])[] = Object.freeze([
   [0, 1, 0],
@@ -54,7 +54,7 @@ export const breakable = (b: TerrainCellDesc | null | undefined): boolean => {
   return true;
 };
 
-export const QUOTE_DIG_REASON_MAP: Record<string, string> = Object.freeze({
+const QUOTE_DIG_REASON_MAP: Record<string, string> = Object.freeze({
   policy_denied: 'zone_denied',
   protected_region: 'zone_denied',
   fenced: 'write_fence',
@@ -209,23 +209,6 @@ export function admitDigWithQuote({
     }
   }
   return { ok: true, quote: q };
-}
-
-/**
- * Fast O(1) A* expansion pre-filter: checks 5-neighbor fluid/lava/falling-block safety
- * before ever invoking full 36-ray `quoteDig`.
- */
-export function admitDigFast(
-  terrain: Pick<TerrainViewLike, 'at'> | null | undefined,
-  _pose: DigAdmissionPose | null | undefined,
-  targetPos: Vec3Like | null | undefined,
-  { allowWater = false, allowFalling = false }: { allowWater?: boolean; allowFalling?: boolean } = {},
-): { ok: boolean; reason?: string } {
-  const fast = checkAdjacentDigSafety(terrain, targetPos, { allowWater, allowFalling });
-  if (!fast.ok) {
-    return { ok: false, reason: (fast.reason ? QUOTE_DIG_REASON_MAP[fast.reason] : undefined) ?? 'unsafe_edit' };
-  }
-  return { ok: true };
 }
 
 export interface AdmitDigExpansionArgs {
