@@ -11,6 +11,7 @@ const POCKET_GROUND = /^(?:grass_block|dirt|coarse_dirt|rooted_dirt|dirt_path|fa
 const BLOCK_TO_ITEM = { wall_torch: 'torch', soul_wall_torch: 'soul_torch', redstone_wall_torch: 'redstone_torch', redstone_wire: 'redstone', wheat: 'wheat_seeds', carrots: 'carrot', potatoes: 'potato', beetroots: 'beetroot_seeds', tripwire: 'string' };
 const WALL_RE = /^(.+)_wall_(sign|hanging_sign|banner|head|skull|fan)$/;
 const WALL_TORCH_RE = /^(.+)_wall_(torch|sign|hanging_sign|banner|head|skull|fan)$/;
+const mvSafe = (mc, h, a) => h.retryOnReflexPause(() => mc.move({ route: 'safe', ...a }), { allowPartial: true });
 
 function expandShapes(shapes, keyOf) {
   const seen = new Set(), out = [];
@@ -48,7 +49,7 @@ async function terraform(params, { mc, helpers, budget }, mode) {
   let cleared = 0, filled = 0, remaining = 1, certainty = 'confirmed';
   const track = (r) => { const s = classifyReceipt(r); if (s.isPartial) certainty = 'partial'; return s; };
   const finish = (reason = null, blockedCell = null, effects = certainty) => ({
-    status: reason ? (reason === 'budget_slice' ? 'checkpoint' : 'escalate') : 'ok', playbook: 'place', mode,
+    status: reason ? (['budget_slice', 'paused_by_reflex'].includes(reason) ? 'checkpoint' : 'escalate') : 'ok', playbook: 'place', mode,
     ...(!clearList && { box: bounds }), ...(mode === 'level' && { targetY }), cleared, filled, placed: filled, confirmed: cleared + filled, remaining, effects,
     ...(reason ? { reason, ...(blockedCell && { blockedCell }) } : (!cleared && !filled && { reason: 'already_satisfied' })),
   });
@@ -57,7 +58,7 @@ async function terraform(params, { mc, helpers, budget }, mode) {
   const clear = [], fill = [], clearExp = new Map();
   if (clearList) {
     if (autoApproach && helpers.dist3(snap.pos, clearList[0].pos) > 44) {
-      const mv = await mc.move({ near: clearList[0].pos, range: 4, route: 'safe' });
+      const mv = await mvSafe(mc, helpers, { near: clearList[0].pos, range: 4 });
       if (track(mv).isUnknown || !mv?.reached) return failedWrite(mv, 'no_path');
       snap = await mc.observe({ what: 'state' });
     }
@@ -72,7 +73,7 @@ async function terraform(params, { mc, helpers, budget }, mode) {
     }
   } else {
     if (!boxWithin(snap.pos, min, max) && autoApproach) {
-      const mv = await mc.move({ near: helpers.floorPos({ x: (min.x + max.x) / 2, y: (min.y + max.y) / 2, z: (min.z + max.z) / 2 }), range: 4, route: 'safe' });
+      const mv = await mvSafe(mc, helpers, { near: helpers.floorPos({ x: (min.x + max.x) / 2, y: (min.y + max.y) / 2, z: (min.z + max.z) / 2 }), range: 4 });
       if (track(mv).isUnknown || !mv?.reached) return failedWrite(mv, 'no_path');
       snap = await mc.observe({ what: 'state' });
     }
@@ -101,7 +102,7 @@ async function terraform(params, { mc, helpers, budget }, mode) {
     if (budget?.nearLimit?.(4, 4)) return finish('budget_slice');
     const feet = helpers.floorPos(snap.pos);
     if (feet.x === pos.x && feet.z === pos.z && feet.y === pos.y + 1) {
-      const mv = await mc.move({ awayFrom: pos, distance: 2, route: 'safe' });
+      const mv = await mvSafe(mc, helpers, { awayFrom: pos, distance: 2 });
       if (track(mv).isUnknown || !mv?.reached) return failedWrite(mv, 'no_safe_clear_stance', pos);
       snap = { ...snap, pos: mv.pos };
     }
@@ -118,7 +119,7 @@ async function terraform(params, { mc, helpers, budget }, mode) {
     if (!item) return finish('missing_fill_blocks', pos);
     let used = await hand.use({ via: 'block', held: item, aim: { pos }, want: { block: params.block ?? item }, autoApproach }), proof = track(used);
     if (used?.reason === 'occupied_by_entity' && autoApproach && proof.isNotSent && typeof mc.move === 'function') {
-      const mv = await mc.move({ awayFrom: pos, distance: 2, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 5000 });
+      const mv = await mvSafe(mc, helpers, { awayFrom: pos, distance: 2, maxBreak: 0, maxPlace: 0, timeoutMs: 5000 });
       if (track(mv).isUnknown) return failedWrite(mv, 'fill_failed', pos);
       if (mv?.pos) snap = { ...snap, pos: mv.pos };
       if (mv?.reached) { used = await hand.use({ via: 'block', held: item, aim: { pos }, want: { block: params.block ?? item }, autoApproach }); proof = track(used); }
@@ -138,7 +139,7 @@ async function transferFluid(params, { mc, helpers: h, budget }) {
   let snap = await mc.observe({ what: 'state' }), sc = [], poured = 0, scooped = 0, excavated = 0, cert = 'confirmed';
   const track = (r) => { const pr = classifyReceipt(r); if (pr.isPartial) cert = 'partial'; return pr; };
   const fin = (reason = null, effects = cert) => ({
-    status: reason ? 'escalate' : 'ok', playbook: 'place', mode: 'fluid', fluid, action, fluidPos: origin,
+    status: reason ? (reason === 'paused_by_reflex' ? 'checkpoint' : 'escalate') : 'ok', playbook: 'place', mode: 'fluid', fluid, action, fluidPos: origin,
     ...(fluid === 'water' && !scoop && sc.length > 0 && { waterPos: sc[0] }), sourceCells: sc, poured, scooped, excavated,
     confirmed: scoop ? scooped : sc.length, placed: poured, remaining: scoop ? 1 - scooped : cells.length - sc.length, effects,
     ...(reason ? { reason } : (!scooped && !poured && { reason: 'already_satisfied' })),
@@ -147,7 +148,7 @@ async function transferFluid(params, { mc, helpers: h, budget }) {
   if (!scoop && fluid === 'water' && (snap.ultrawarm === true || /^(?:minecraft:)?(?:the_)?nether$/.test(snap.dimension ?? ''))) return fin('water_evaporates');
   if (h.dist3(snap.pos, origin) > 43) {
     if (!autoApproach) return fin('region_out_of_range');
-    const mv = await mc.move({ near: origin, range: 3, route: 'safe' });
+    const mv = await mvSafe(mc, h, { near: origin, range: 3 });
     if (track(mv).isUnknown || !mv?.reached) return fw(mv, 'no_path');
     snap = await mc.observe({ what: 'state' });
   }
@@ -175,7 +176,7 @@ async function transferFluid(params, { mc, helpers: h, budget }) {
       const f = h.floorPos(snap.pos);
       if (f.x === pos.x && f.z === pos.z && f.y === pos.y + 1) {
         if (!autoApproach) return fin('occupied_fluid_cell');
-        const mv = await mc.move({ awayFrom: pos, distance: 2, route: 'safe' });
+        const mv = await mvSafe(mc, h, { awayFrom: pos, distance: 2 });
         if (track(mv).isUnknown || !mv?.reached) return fw(mv, 'no_safe_clear_stance');
         snap = { ...snap, pos: mv.pos };
       }
@@ -349,12 +350,12 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
       const targets = picked.map((c) => c.pos);
       const specs = picked.map((c) => (c.block ? { block: c.block, ...(c.want?.props ? { props: c.want.props } : {}) } : null));
       const workArg = { op: 'place', targets, specs };
-      let res = await mc.move({ work: workArg, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 8000 });
+      let res = await mvSafe(mc, helpers, { work: workArg, maxBreak: 0, maxPlace: 0, timeoutMs: 8000 });
       if (!res?.reached && res?.reason === 'no_path' && typeof helpers.moveSafeOrThroughDoor === 'function') {
         const ap = await helpers.moveSafeOrThroughDoor(first, { near: first, range: 3.5, snap });
         if (track(ap).isUnknown) return ap;
         if (ap?.pos) snap = { ...snap, pos: ap.pos };
-        if (ap?.reached) res = await mc.move({ work: workArg, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 8000 });
+        if (ap?.reached) res = await mvSafe(mc, helpers, { work: workArg, maxBreak: 0, maxPlace: 0, timeoutMs: 8000 });
       }
       covered = res?.reached ? helpers.workCoverage(res, res.coveredIds ? [] : targets) : new Set();
       if (res?.pos) snap = { ...snap, pos: res.pos };
@@ -510,7 +511,7 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
             (occupiedByEntity || (reachMiss && !needsMove))) {
           if (reachMiss) covered.clear();
           let mv = occupiedByEntity
-            ? await mc.move({ awayFrom: cell.pos, distance: 2, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 5000 })
+            ? await mvSafe(mc, helpers, { awayFrom: cell.pos, distance: 2, maxBreak: 0, maxPlace: 0, timeoutMs: 5000 })
             : await goToWork(workList, 0, true);
           let moveProof = track(mv);
           if (moveProof.isUnknown) return failed(mv);

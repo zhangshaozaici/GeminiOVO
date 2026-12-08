@@ -304,7 +304,7 @@ export function createCoreHelpers(mc, state = {}) {
       const tgt = d.id != null ? { entityId: d.id } : d.pos ? { to: d.pos, range: 1.1 } : null;
       if (!tgt) { done.add(dk); continue; }
       const pre = sn?.pos ? { ...sn.pos } : null;
-      const mv = await retryOnReflexPause(() => amc.move({ ...tgt, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: o.timeoutMs ?? 8000 }));
+      const mv = await retryOnReflexPause(() => amc.move({ ...tgt, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: o.timeoutMs ?? 4000 }));
       if (classifyReceipt(mv).isUnknown) return { fatal: 'unconfirmed_effect', effects: 'unknown', swept: sw, snap: sn };
       if (classifyReceipt(mv).isPartial && mv.reason === 'target_gone' && !mv.edits?.broken && !mv.edits?.placed && !mv.edits?.opened && !mv.obtained) {
         done.add(dk); if (mv.pos) sn = { ...(sn ?? {}), pos: mv.pos }; continue;
@@ -313,12 +313,14 @@ export function createCoreHelpers(mc, state = {}) {
       if (mv?.reached === true && mv?.collected !== true && mv?.status !== 'blocked' && typeof amc.wait === 'function') {
         await amc.wait({ durationMs: 250, until: 'drop' }).catch(() => {});
       }
-      const refB = pre ?? o.origin ?? null;
-      if (mv?.status === 'blocked' && (mv?.reason === 'no_path' || mv?.reason === 'no_stance')) { markBad(d); done.add(dk); }
-      else if (mv?.status === 'blocked' && (mv?.reason === 'write_fence' || (mv?.reason === 'search_budget' && (mv?.dispatch === 'notSent' || !refB || !mv?.pos || dist3(refB, mv.pos) < 0.25)))) {
+      const refB = pre ?? o.origin ?? null, zeroMove = mv?.reason === 'search_budget' && (mv?.dispatch === 'notSent' || !refB || !mv?.pos || dist3(refB, mv.pos) < 0.25);
+      if (mv?.status === 'blocked' && mv?.reason === 'write_fence') {
         if (prev > 0) tries.set(dk, prev); else tries.delete(dk);
         done.add(dk);
-      } else if (mv?.collected === true || ['target_missing', 'collected_by_other', 'drop_vanished'].includes(mv?.reason) || (mv?.reached === true && att >= maxP)) {
+      } else if ((mv?.status === 'blocked' && (mv?.reason === 'no_path' || mv?.reason === 'no_stance' || zeroMove)) || (att >= maxP && mv?.collected !== true)) {
+        if (!['target_missing', 'collected_by_other', 'drop_vanished'].includes(mv?.reason)) markBad(d);
+        done.add(dk);
+      } else if (mv?.collected === true || ['target_missing', 'collected_by_other', 'drop_vanished'].includes(mv?.reason)) {
         done.add(dk);
       }
       if (mv?.collected === true) sw++;

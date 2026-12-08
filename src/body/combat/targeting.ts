@@ -8,6 +8,7 @@ import {
   readEntityMetadataByKey,
 } from '../../contracts/index.js';
 import { assertLegalCombatTarget, isHostileEntity, isNonCombatEntity, isPlayerEntity } from '../../policy/entity-policy.js';
+import { isHostileDamageEvent } from '../autonomy/threat-preemption-policy.js';
 import { computeArmorAndToughness, isRangedThreatEntity, readEntityStatusEffects, sampleHazardClouds, sampleHostileProjectiles } from '../world-query/threat-sample.js';
 import type {
   AttackProfile,
@@ -388,9 +389,8 @@ export function hasRangedLineOfSight(
   if (entity.lineOfSight !== undefined) return Boolean(entity.lineOfSight);
   if (entity.los !== undefined) return Boolean(entity.los);
   if (entity.geometry?.visible !== undefined && entity.geometry.visible !== null) return Boolean(entity.geometry.visible);
-  return true;
+  return false;
 }
-
 function firstFinite(...values: unknown[]): number | null {
   for (const v of values) {
     if (typeof v === 'number' && Number.isFinite(v)) return v;
@@ -606,10 +606,13 @@ function rankContacts(
     .map((entity): CombatContact => {
       const point = entityPos(entity);
       const dist = targetCenterDistance(entity, pos);
-      const los = entity.hasLineOfSight ?? entity.geometry?.visible ?? entity.los ?? true;
+      const rawLos = entity.hasLineOfSight ?? entity.geometry?.visible ?? entity.los;
+      const losKnown = rawLos != null;
+      const los = losKnown ? Boolean(rawLos) : false;
       const profile = attackProfile(entity, entitiesByName);
       const fuse = fuseTracker.observe(entity, now, entitiesByName);
       const threatLos = canSee ? canSee(entity, pos) : los;
+      const losConfirmed = losKnown ? los : Boolean(canSee && threatLos);
       const rangedLos = profile.ranged && hasRangedLineOfSight(entity, dist, canSee, pos);
       const livingFlags = metadata(entity, entitiesByName, 'living_entity_flags', ENTITY_METADATA_1201.living.living_entity_flags);
       const drawing = entity.drawing === true || entity.chargingCrossbow === true ||
@@ -627,7 +630,7 @@ function rankContacts(
       const diving = entity.name === DIVE && (entity.diving === true || ((entity.velocity?.y ?? 0) < -0.08 && reach < 5));
       const tier = fuse?.active && dist < fuse.radius ? 4 : rangedLos ? 3 :
         isRecentAttacker(entity, recentAttackers, now) ? 2 : 1;
-      return { entity, pos: point, dist, reach, los, threatLos, rangedLos, profile, fuse, drawing, drinking, diving, tier,
+      return { entity, pos: point, dist, reach, los, losKnown, losConfirmed, threatLos, rangedLos, profile, fuse, drawing, drinking, diving, tier,
         huntOnly: entity.id != null && hunted?.has(entity.id) === true };
     }).sort((a, b) => b.tier - a.tier || a.dist - b.dist);
 }
@@ -1012,27 +1015,23 @@ export function estimateEffectiveHp(input: CombatSnapshotInput = {}): number {
   return Number((ctx.hp + ctx.absorption).toFixed(4));
 }
 
-const NON_COMBAT_DAMAGE_CAUSES = new Set([
-  'fall', 'fire', 'on_fire', 'in_fire', 'lava', 'drowning', 'starve',
-  'suffocate', 'cactus', 'sweet_berry_bush', 'freeze', 'magma', 'hot_floor', 'in_wall', 'cramming',
-]);
-
 function estimateObservedNetDps(damageWindow: DamageWindowLike | null | undefined, now: number): number {
   if (!damageWindow || typeof damageWindow !== 'object') return 0;
   const rawEvents = Array.isArray(damageWindow.events) ? damageWindow.events : [];
-  const events = rawEvents.filter((e) => !e?.cause || !NON_COMBAT_DAMAGE_CAUSES.has(e.cause));
+  const events = rawEvents.filter((e) => !e?.cause || isHostileDamageEvent(e));
   const totalLoss = rawEvents.length > 0
     ? events.reduce((sum, e) => sum + (Number.isFinite(e?.amount) && e.amount > 0 ? e.amount : 0), 0)
-    : (typeof damageWindow.totalLoss === 'number' && Number.isFinite(damageWindow.totalLoss)
-      ? Math.max(0, damageWindow.totalLoss)
-      : 0);
+    : (typeof damageWindow.hostileLoss === 'number' && Number.isFinite(damageWindow.hostileLoss)
+      ? Math.max(0, damageWindow.hostileLoss)
+      : (typeof damageWindow.totalLoss === 'number' && Number.isFinite(damageWindow.totalLoss)
+        ? Math.max(0, damageWindow.totalLoss) : 0));
   const windowMs = typeof damageWindow.windowMs === 'number' && Number.isFinite(damageWindow.windowMs) && damageWindow.windowMs > 0
     ? damageWindow.windowMs
     : 10_000;
   const lastFiniteEventAt = [...events].reverse().find((e) => Number.isFinite(e?.at))?.at ?? null;
   const refNow = Number.isFinite(now) && now > 0
     ? now
-    : firstFinite(damageWindow.lastDamageAt, lastFiniteEventAt, 0)!;
+    : firstFinite(damageWindow.lastHostileDamageAt, damageWindow.lastDamageAt, lastFiniteEventAt, 0)!;
 
   if (events.length > 0) {
     const recentCutoff = refNow - Math.min(windowMs, 4000);
@@ -1058,8 +1057,9 @@ function estimateObservedNetDps(damageWindow: DamageWindowLike | null | undefine
   }
 
   if (totalLoss <= 0) return 0;
-  if (typeof damageWindow.lastDamageAt === 'number' && Number.isFinite(damageWindow.lastDamageAt) && refNow >= damageWindow.lastDamageAt) {
-    const age = refNow - damageWindow.lastDamageAt;
+  const lastDamageAt = damageWindow.lastHostileDamageAt ?? damageWindow.lastDamageAt;
+  if (typeof lastDamageAt === 'number' && Number.isFinite(lastDamageAt) && refNow >= lastDamageAt) {
+    const age = refNow - lastDamageAt;
     if (age <= 4000) {
       const minSpanMs = totalLoss <= 5 ? 2500 : 1000;
       return totalLoss / (Math.max(minSpanMs, age + 1000) / 1000);

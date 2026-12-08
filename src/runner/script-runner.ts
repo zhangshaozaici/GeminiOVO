@@ -1310,9 +1310,8 @@ export class ScriptRunner {
       clearIdleTimer();
       if (!terminal) finish(J.ERROR,new ContractError(E.INTERRUPTED,(exit && typeof exit === 'object' && exit.error) ? exit.error : 'Runner exited unexpectedly.'));
       const finalTerminal = terminal!;
-      phases.fork_to_ready_ms=child.forkToReadyMs;
-      phases.worker_reused=child.workerReused;
-      phases.prewarm_outcome=child.prewarmOutcome;
+      phases.fork_to_ready_ms=child.forkToReadyMs; phases.worker_init_ms=child.workerInitMs;
+      phases.worker_reused=child.workerReused; phases.prewarm_outcome=child.prewarmOutcome;
       phases.write_calls=write_calls;
       phases.read_calls=read_calls;
       if (overridesApplied.length) phases.overrides_applied=overridesApplied;

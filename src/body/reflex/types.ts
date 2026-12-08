@@ -432,6 +432,9 @@ export interface VitalExitResult {
   vitalOutcome?: string;
   ascentProgress?: boolean;
   breathable?: boolean;
+  airSupply?: number | null;
+  oxygenLevel?: number | null;
+  inWater?: boolean;
   dispatch?: string;
   wholeCallNotSent?: boolean;
   timing?: unknown;

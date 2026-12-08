@@ -435,9 +435,11 @@ export class NavigationMovements implements NavigationMovementsHost {
     this.overlays = new WeakMap();
     this.miningCache = (memory?.miningCache as MiningCache<DigPriceCacheEntry> | undefined) ?? new MiningCache<DigPriceCacheEntry>();
     this._airBlock = terrain?.describe ? terrain.describe('air') : null;
-    const target = goal?.point ?? (goal?.kind !== 'retreat' ? goal?.directTarget?.() : null);
-    this.waterEntryPenalty = ((target && terrain.at(target).isWaterVolume) ||
-      (goal?.targets?.length && goal.targets.every((p) => terrain.at(p).isWaterVolume))) ? 0 : WATER_ENTRY_PENALTY_MS;
+    const target = goal?.point ?? (goal?.kind !== 'retreat' ? (goal?.directTarget?.() ?? goal?.directTargets?.()?.[0]) : null);
+    const inOrOnWater = (p: { x: number; y: number; z: number }) =>
+      terrain.at(p).isWaterVolume || terrain.at({ x: p.x, y: p.y - 1, z: p.z }).isWaterVolume;
+    this.waterEntryPenalty = ((target && inOrOnWater(target)) ||
+      (goal?.targets?.length && goal.targets.every(inOrOnWater))) ? 0 : WATER_ENTRY_PENALTY_MS;
     const game = terrain.source?.game ?? terrain.source?.session?.bot?.game;
     this._worldTopLimit = (game?.minY ?? -64) + (game?.height ?? 384);
     this.preferOpenSky = this._computePreferOpenSky();

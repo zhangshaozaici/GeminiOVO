@@ -228,14 +228,22 @@ export class PlanRunner {
   ): { plan: PlanRecord; retired: PlanRecord | undefined } {
     let retired: PlanRecord | undefined;
     if (this.exec.plans.size >= LIMITS.SCRIPT_PIPELINE_MAX_PLANS) {
-      retired = [...this.exec.plans.values()].find(
-        (p) =>
-          p.state === P.COMPLETED ||
-          p.state === P.CANCELLED ||
-          (p.state === P.QUEUED && Boolean(reclaimablePlanIds?.has(p.id))),
-      );
+      const activePlan = this.exec.active?.plan;
+      const curEpoch = this.host.getEpoch();
+      const curDim = safeBodyDimension(this.host.getBody());
+      const candidates = [...this.exec.plans.values()].filter((p) => p !== activePlan);
+      const isPaused = (p: PlanRecord) => p.state === P.NEEDS_ATTENTION || p.state === P.OWNER_HOLD;
+      const byOldestPause = (a: PlanRecord, b: PlanRecord) => (a.pausedAt ?? 0) - (b.pausedAt ?? 0);
+      retired =
+        candidates.find(
+          (p) => p.state === P.COMPLETED || p.state === P.CANCELLED || (p.state === P.QUEUED && Boolean(reclaimablePlanIds?.has(p.id))),
+        ) ??
+        candidates
+          .filter((p) => isPaused(p) && p.effects !== FX.UNKNOWN && (p.epoch !== curEpoch || (curDim != null && p.dimension !== curDim)))
+          .sort(byOldestPause)[0] ??
+        candidates.filter((p) => isPaused(p) && p.effects !== FX.UNKNOWN).sort(byOldestPause)[0];
       if (!retired) {
-        throw new ContractError(E.LIMIT_EXCEEDED, 'Too many retained pipelines; cancel a paused plan first.');
+        throw new ContractError(E.LIMIT_EXCEEDED, 'Too many retained pipelines; cancel or inspect unresolved unknown-effect plans first.');
       }
     }
     const wallMs = LIMITS.RUN_SCRIPT_WALL_MS;
@@ -440,7 +448,8 @@ export class PlanRunner {
       result = { state: J.OK, effects: FX.CONFIRMED };
       try {
         const handoff = advancing && this.host.getRunner().waitForHandoff?.();
-        if (handoff) await handoff;
+        if (handoff) await Promise.race([Promise.resolve(handoff).catch(() => {}), new Promise<void>((r) => setTimeout(r, 120))]);
+        if (lease.signal.aborted || job.stopping || job.yieldRequested) break;
         if (lease.pausePromise && !job.stopping && !job.yieldRequested) {
           await this.host.arbiter.waitForResume(lease);
           runnableSince = runnableSince === null ? null : performance.now();

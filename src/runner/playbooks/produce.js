@@ -204,7 +204,7 @@ export async function run(params = {}, ctx = {}) {
     let enough = isEnoughFor(recipe);
     let gained = 0, effects = 'confirmed';
     const finish = (reason = null, certainty = effects) => ({
-      status: reason ? (reason === 'budget_slice' ? 'checkpoint' : 'escalate') : 'ok', playbook: 'produce',
+      status: reason ? (['budget_slice', 'paused_by_reflex'].includes(reason) ? 'checkpoint' : 'escalate') : 'ok', playbook: 'produce',
       item, methodUsed: 'craft', produced: gained, confirmed: gained, confirmedByItem: gained ? { [item]: gained } : {},
       remaining: Math.max(0, requestedCount - gained), ...(tablePos && { stationPos: tablePos }),
       effects: certainty, ...(reason && { reason }),
@@ -285,7 +285,7 @@ export async function run(params = {}, ctx = {}) {
     for (const step of plan) {
       if (budget?.nearLimit?.(4, 6)) return done('budget_slice');
       if (step.place) {
-        const placed = await helpers.placeStation(step.place, snap);
+        const placed = await helpers.placeStation(step.place, snap, { ctx, ...(params.maxBreak !== undefined && { maxBreak: params.maxBreak }) });
         if (!placed.ok) return done(placed.reason, placed.effects ?? effects);
         if (placed.placed && placed.pos) placedStations.push({ pos: placed.pos, item: step.place });
         if (step.place === 'crafting_table') tablePos = placed.pos;
@@ -467,7 +467,7 @@ export async function run(params = {}, ctx = {}) {
         }
       }
       if (helpers.countItem(snap, station) > 0) {
-        const placed = await helpers.placeStation(station, snap);
+        const placed = await helpers.placeStation(station, snap, { ctx, ...(params.maxBreak !== undefined && { maxBreak: params.maxBreak }) });
         if (!placed.ok) return fail({ reason: placed.reason, remaining: targetCount, snap });
         furnacePos = placed.pos;
         if (placed.placed) placedFurnaceItem = station;

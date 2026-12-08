@@ -1,5 +1,6 @@
 import mineflayer from 'mineflayer';
 import { ERROR_CODES as E } from '../../contracts/index.js';
+import { extractHashedSeedHex } from './world-fingerprint.js';
 import { clientChannel, getProtocolAdapter } from './protocol-adapter.js';
 import { ANCHOR_KINDS } from '../autonomy-stack.js';
 import { resetCombatEpisodeEvidence } from '../combat/evidence.js';
@@ -199,6 +200,8 @@ export class BotEventBridge {
       if (packet?.dimensionCodec) s.damageKinds = proto.decodeDamageTypes(packet.dimensionCodec);
       const levelId = readWorldName(packet);
       if (levelId) s.levelId = levelId;
+      const seedHex = extractHashedSeedHex(packet?.hashedSeed);
+      if (seedHex) s.hashedSeed = seedHex;
     }, true);
     on(channel, 'respawn', (rawPacket: unknown) => {
       const packet = asRecord(rawPacket);
@@ -208,6 +211,8 @@ export class BotEventBridge {
       const levelId = readWorldName(packet);
       if (s.levelId && levelId && levelId !== s.levelId) s.respawnLevelChanged = true;
       if (levelId) s.levelId = levelId;
+      const seedHex = extractHashedSeedHex(packet?.hashedSeed);
+      if (seedHex) s.hashedSeed = seedHex;
       const last = asRecord(packet?.death), pos = point(last?.location), dimension = dimensionName(last?.dimensionName);
       if (pos && dimension) {
         const prior = s.lastDeathHint;

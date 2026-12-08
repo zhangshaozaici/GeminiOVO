@@ -382,13 +382,15 @@ export function directAim(
           const aim = offset(feet, x + 0.09 * Math.sign(x), 0, z + 0.09 * Math.sign(z));
           if (withinPickupBox(aim, q, pose.width, pose.height)) samples.push(aim);
         }
-        const clamped = {
-          x: Math.max(stance.x + 0.3, Math.min(stance.x + 0.7, q.x)),
-          y: stance.y,
-          z: Math.max(stance.z + 0.3, Math.min(stance.z + 0.7, q.z)),
-        };
-        if (withinPickupBox(clamped, q, pose.width, pose.height)) samples.push(clamped);
-        if (y || Math.hypot(x, z) > 3) continue;
+        if (Math.abs(y) <= 0.6) {
+          const clamped = {
+            x: Math.max(stance.x + 0.3, Math.min(stance.x + 0.7, q.x)),
+            y: stance.y,
+            z: Math.max(stance.z + 0.3, Math.min(stance.z + 0.7, q.z)),
+          };
+          if (withinPickupBox(clamped, q, pose.width, pose.height)) samples.push(clamped);
+        }
+        if (Math.abs(y) > 0.6 || Math.hypot(x, z) > 3) continue;
       }
       if (goal.kind === 'engage' && distance(p, q) > 6) continue;
       const heading = Math.atan2(dz, dx) + (goal.kind === 'retreat' ? Math.PI : 0);

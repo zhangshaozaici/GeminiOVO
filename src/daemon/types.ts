@@ -143,6 +143,9 @@ export interface MutationSummaryLike {
 export interface MutationRecordLike {
   hasPendingMutation: () => boolean;
   hasConfirmedMutation?: () => boolean;
+  hasCommitAwaitingAck?: () => boolean;
+  markCommitAwaitingAck?: () => void;
+  clearCommitAwaitingAck?: () => void;
   summary: () => MutationSummaryLike;
   noteInputSent?: (kind?: string) => void;
   noteConfirmed?: (kind?: string, count?: number) => void;
@@ -242,6 +245,7 @@ export interface DaemonBodyPortLike {
   disconnect?: (reason?: string) => Promise<unknown>;
   telemetry?: () => UnknownRecord | null | undefined;
   tacticalFrame?: () => TacticalFrameLike | null | undefined;
+  getWorldFingerprint?: () => string | null;
   stop?: (opts?: UnknownRecord) => Promise<unknown> | unknown;
   stopControls?: () => Promise<unknown> | unknown;
   releaseControlKeys?: (opts?: { abortDig?: boolean }) => Promise<unknown> | unknown;
@@ -251,6 +255,7 @@ export interface DaemonBodyPortLike {
   hasActiveWriteFence?: (mutationRecord?: unknown) => boolean;
   hasPendingMutation?: () => boolean;
   hasActiveHazard?: (hazard?: unknown) => boolean;
+  canPreemptCombatTarget?: (intent: UnknownRecord) => { allowed: boolean; threatLevel?: string; reason?: string } | null;
   resampleReflex?: (opts?: UnknownRecord, extra?: UnknownRecord) => unknown;
   recordReflexOutcome?: (entry: UnknownRecord) => UnknownRecord | null;
   nearbyEntities?: (radius?: number) => EntitySnapshotLike[];
@@ -440,6 +445,7 @@ export interface PlanRecord {
   deadlineMono: number | null;
   finishing: boolean;
   finalSeq?: number | null;
+  pausedAt?: number | null;
   writes?: UnknownRecord[];
   [key: string]: unknown;
 }

@@ -3,6 +3,7 @@ import { TacticalContext } from '../world/tactical-context.js';
 import { createLocomotion, navTerrainOf } from './type-adapters.js';
 import { cell, key, offset } from '../navigation/terrain.js';
 import { isTier10VitalHazard } from '../autonomy/vital-policy.js';
+import { classifyThreatPreemption } from '../autonomy/threat-preemption-policy.js';
 import { ANCHOR_KINDS, AUTONOMY_TIERS as T } from '../autonomy-stack.js';
 import { ROUTINE_REFLEX_INTERVAL_MS, xyz } from '../world/driver-helpers.js';
 import {
@@ -204,6 +205,43 @@ export class DriverReflexObserver {
   hasActiveHazard(hazard?: string | null): boolean {
     const current = this.currentHazard();
     return Boolean(current && (!hazard || current === hazard));
+  }
+
+  canPreemptCombatTarget(intent: { targetId?: number | string | null; reason?: string | null; args?: { entityId?: unknown } | null } | null | undefined): {
+    allowed: boolean;
+    threatLevel?: string;
+    reason?: string;
+  } {
+    const s = this.driver.session, bot = s?.bot as ReflexBotLike | undefined;
+    if (!s || s.ended || !s.gate?.done || !bot?.entity?.position || (bot.health ?? 0) <= 0) {
+      return { allowed: false, reason: 'body_not_ready' };
+    }
+    if (intent?.reason === 'cornered_counter' || intent?.reason === 'creeper_fuse') {
+      return { allowed: true, threatLevel: 'IMMEDIATE_LETHAL', reason: intent.reason };
+    }
+    const targetId = intent?.targetId ?? intent?.args?.entityId ?? null;
+    const now = Date.now();
+    const t = navTerrainOf(this.driver);
+    const geometry = createWorldGeometry(t.cached());
+    const defs = this.driver.data.entitiesByName;
+    const recent = this.recentAttackers(s, bot, now);
+    const entities = this.combatEntities(24, bot, true, geometry, {
+      sightFilter: buildHostileSightFilter(defs, recent, typeof targetId === 'number' || typeof targetId === 'string' ? targetId : undefined),
+    });
+    const target = targetId != null ? entities.find((e) => e.id === targetId) : entities[0];
+    if (!target) return { allowed: false, reason: 'target_missing' };
+    const leash = this.activeLeash(bot);
+    const threatSample = this.computeThreatSample(s, bot, now, { radius: 24, geometry, threatsOverride: entities, checkSight: false });
+    const res = classifyThreatPreemption({
+      entity: target,
+      botPos: bot.entity.position,
+      recentAttackers: recent,
+      damageWindow: threatSample.damageWindow,
+      projectiles: threatSample.projectiles,
+      withinLeash: this.driver.autonomy.isWithinLeash(target.pos, leash),
+      now,
+    });
+    return { allowed: res.allowForegroundPreempt, threatLevel: res.level, reason: res.reason };
   }
 
   activeLeash(bot: { game?: { dimension?: string | null } } | null = this.driver.bot): ReturnType<MineflayerDriverHost['autonomy']['resolveActiveLeash']> {

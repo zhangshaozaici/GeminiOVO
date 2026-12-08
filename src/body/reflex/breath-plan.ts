@@ -196,14 +196,14 @@ function canFormCeilingPocket(t: TerrainViewLike, targetPos: Vec3Like): boolean 
     }
   }
 
-  // Must have at least ~2 vertical blocks total (water/air cell below + breached block) so player eye fits inside
+  // Must have non-full passable space below targetPos so player eye can rise into breached ceiling pocket.
   const below1: Vec3Like = offset(targetPos, 0, -1, 0);
   const b1 = t.at(below1);
-  if (!b1.loaded || b1.fenced || b1.shapes?.length) return false;
+  if (!b1.loaded || b1.fenced || b1.isFullBlock || (b1.shapes?.length && !b1.isWaterVolume)) return false;
   const below2: Vec3Like = offset(targetPos, 0, -2, 0);
   const b2 = t.at(below2);
   if (!b2.loaded || b2.fenced) return false;
-  return !b2.shapes?.length || t.surfaceAt?.(below1) === below1.y;
+  return true;
 }
 
 function evaluateBreach(
@@ -228,7 +228,8 @@ function evaluateBreach(
     const dx = breachIntentExtra.dx ?? 0;
     const dz = breachIntentExtra.dz ?? 0;
     const beyond = t.at(offset(targetPos, dx, 0, dz));
-    if (!isOpenAir(beyond) && !opensUpward(t, targetPos)) return null;
+    const stepUpCeiling = canFormCeilingPocket(t, offset(targetPos, 0, 1, 0));
+    if (!isOpenAir(beyond) && !opensUpward(t, targetPos) && !stepUpCeiling) return null;
   }
 
   const quote: BreathDigQuoteLike | null | undefined = quoteDig(
@@ -330,13 +331,24 @@ export function findDrowningBreachCandidates(
     }
   }
 
-  // 2. Also check floating directly beneath ceiling (if startPose couldn't reach or if ceiling is above head)
+  // 2. Also check floating directly beneath ceiling AND arched/stepped ceiling neighbors (dy = 1..3)
   if (startWater.y !== head.y) {
     const up: Vec3Like = offset(startWater, 0, 1, 0);
     const ub = t.at(up);
     if (ub.loaded && ub.shapes?.length) {
       const floatPose: NormalizedBreathPose = { ...pose, feet: center(startWater), onGround: false };
       offerBreach(evaluateBreach(t, floatPose, up, 'ceiling', [], 0, toolContext, opts));
+    }
+  }
+  for (const [dx, dz] of SIDES) {
+    for (let dy = 1; dy <= 3; dy++) {
+      const archPos: Vec3Like = offset(head, dx, dy, dz);
+      const ab = t.at(archPos);
+      if (!ab.loaded) break;
+      if (ab.shapes?.length && !ab.isAir) {
+        offerBreach(evaluateBreach(t, startQuotePose, archPos, 'ceiling', [], 0, toolContext, opts));
+        break;
+      }
     }
   }
 

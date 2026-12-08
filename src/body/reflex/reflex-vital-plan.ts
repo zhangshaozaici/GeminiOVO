@@ -6,6 +6,7 @@ import { planBreathEscape } from './breath-plan.js';
 import { createLocomotion, enchantsOf, geometryPoseOf, isItemLike } from './type-adapters.js';
 import { cell, distance, key, offset } from '../navigation/terrain.js';
 import { computeVitalExitTimeoutMs } from '../autonomy/vital-policy.js';
+import { isNonCombatDamageCause, normalizeDamageCause } from '../autonomy/threat-preemption-policy.js';
 import { AUTONOMY_TIERS as T } from '../autonomy-stack.js';
 import { readEntityStatusEffects } from '../world-query/index.js';
 import { handSlot, readAuthoritativeItems } from '../inventory/player-slots.js';
@@ -85,11 +86,12 @@ function inferDamageCause(
     ? s.lastDamageType
     : null;
   const fx = readEntityStatusEffects(bot?.entity?.effects);
-  if (activeType === 'inFire' || activeType === 'onFire' || activeType === 'fire' || activeType === 'hotFloor') return 'fire';
-  if (activeType === 'wither') return 'wither';
-  if (activeType === 'poison' || activeType === 'magic' || activeType === 'indirectMagic') return fx.poison ? 'poison' : null;
-  const typedDrown = activeType === 'drown' || activeType === 'drowning';
-  if (activeType != null && !typedDrown) return null;
+  const normType = normalizeDamageCause(activeType);
+  if (normType === 'in_fire' || normType === 'on_fire' || normType === 'fire' || normType === 'hot_floor') return 'fire';
+  if (normType === 'wither') return 'wither';
+  if (normType === 'poison' || normType === 'magic' || normType === 'indirect_magic') return fx.poison ? 'poison' : null;
+  const typedDrown = normType === 'drowning';
+  if (normType != null && !typedDrown) return isNonCombatDamageCause(normType) ? normType : null;
   if (bot?.entity?.position && (typedDrown || airSupply != null && airSupply <= 30)) {
     const motion = createLocomotion(driver, bot);
     if (isEyeSubmerged(motion.t, motion.eye())) return 'drowning';

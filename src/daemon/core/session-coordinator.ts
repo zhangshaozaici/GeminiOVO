@@ -393,13 +393,24 @@ export class SessionCoordinator {
     this.guard.connecting = Promise.resolve()
       .then(async () => {
         current();
-        const memoryLoad = services.memoryStore.load({ worldKey: this.host.activeWorldKey(profile), profile }).catch(() => {});
+        const initialWorldKey = this.host.activeWorldKey(profile);
+        const memoryLoad = services.memoryStore.load({ worldKey: initialWorldKey, profile }).catch(() => {});
         await this.host.getBody().connect?.(profile, epoch);
         if (this.guard.disconnecting || this.guard.state === C.OFFLINE) throw new ContractError(E.EPOCH_STALE, 'Login superseded.');
         this.bindBodyAutonomy(this.host.getBody());
         this.syncStopLatch(null);
         const homeBefore = JSON.stringify(this.profileHints(this.getProfileMeta(profile)).home);
         this.host.syncProfileAnchorsAndPolicy(profile);
+        const convergeWorldMemory = async () => {
+          await memoryLoad;
+          const resolvedWorldKey = this.host.activeWorldKey(profile);
+          if (resolvedWorldKey !== initialWorldKey) {
+            await services.memoryStore.loadWorld(resolvedWorldKey).catch(() => {});
+            this.host.syncProfileAnchorsAndPolicy(profile);
+          } else if (JSON.stringify(this.profileHints(this.getProfileMeta(profile)).home) !== homeBefore) {
+            this.host.syncProfileAnchorsAndPolicy(profile);
+          }
+        };
         if (epoch === this.guard.epoch) {
           this.setPhase(C.SPAWNING);
           const spawnWait = Promise.resolve().then(() => this.host.getBody().waitForSpawn?.(epoch));
@@ -428,11 +439,8 @@ export class SessionCoordinator {
           }
         }
         if (epoch === this.guard.epoch && !this.guard.disconnecting && this.guard.state === C.SPAWNING) {
-          await memoryLoad;
+          await convergeWorldMemory();
           if (epoch === this.guard.epoch && !this.guard.disconnecting && this.guard.state === C.SPAWNING) {
-            if (JSON.stringify(this.profileHints(this.getProfileMeta(profile)).home) !== homeBefore) {
-              this.host.syncProfileAnchorsAndPolicy(profile);
-            }
             if (services.arbiter.dirty) {
               await this.disconnect();
               throw new ContractError(E.BODY_DIRTY, 'Body quarantined; disconnect and establish a fresh connection.');
@@ -443,12 +451,9 @@ export class SessionCoordinator {
           }
         }
         await this.waitForSpawnLifecycle();
-        await memoryLoad;
+        await convergeWorldMemory();
         if (this.guard.state !== C.READY || this.guard.disconnecting) {
           throw new ContractError(E.NOT_CONNECTED, 'Connection closed before spawn completed.');
-        }
-        if (JSON.stringify(this.profileHints(this.getProfileMeta(profile)).home) !== homeBefore) {
-          this.host.syncProfileAnchorsAndPolicy(profile);
         }
         return this.host.status();
       })

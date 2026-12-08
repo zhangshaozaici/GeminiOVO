@@ -22,29 +22,25 @@ export async function run(params = {}, ctx = {}) {
   const peekFor = (cat) => (peeksByCat[cat] ??= { count: 0 });
   const checkedChests = new Map();
 
-  let snap = await mc.observe({ what: 'state' });
-  let didMutate = false;
-  const satisfied = [];
-  const unresolved = [];
-  const foodCount = (s) => helpers.countItem(s, (name) => helpers.catalog.isSafeFood(name));
-  let nether, shelterNext, restMeta;
-
+  const obs = () => mc.observe({ what: 'state' }), cat = helpers.catalog, cnt = (n, s = snap) => helpers.countItem(s, n);
+  const cls = helpers.classifyReceipt, mut = helpers.mutationFailure;
+  const armorSlot = { head: 5, torso: 6, legs: 7, feet: 8 }, isGold = (n) => /^golden_(helmet|chestplate|leggings|boots)$/.test(n);
+  let snap = await obs(), didMutate = false, nether, shelterNext, restMeta;
+  const satisfied = [], unresolved = [], fail = (deficit, reason) => unresolved.push({ deficit, reason });
+  const foodCount = (s) => cnt((name) => cat.isSafeFood(name), s);
   const placedStations = [];
-  const blockedReceipt = (r) => helpers.failReceipt({
-    playbook: 'sustain', snap, confirmed: satisfied.length, remaining: Math.max(1, unresolved.length),
-    reason: r.reason ?? 'readiness_blocked', ...(r.effects && { effects: r.effects }),
-  });
-  const checkFatal = (a) => (helpers.classifyReceipt(a).isUnknown || a?.closeBlocked) ? blockedReceipt(a) : null;
+  const blockedReceipt = (r) => helpers.failReceipt({ playbook: 'sustain', snap, confirmed: satisfied.length, remaining: Math.max(1, unresolved.length), reason: r.reason ?? 'readiness_blocked', ...(r.effects && { effects: r.effects }) });
+  const checkFatal = (a) => (cls(a).isUnknown || a?.closeBlocked) ? blockedReceipt(a) : null;
 
   const equipVerified = async (itemName, destination, slot, itemRef) => {
     const eq = await mc.equip({ item: itemName, destination, ...(slot !== undefined && { slot }), ...(itemRef && { itemRef }) });
-    if (helpers.classifyReceipt(eq).isUnknown) return { ok: false, fatal: true, ...helpers.mutationFailure(eq) };
+    if (cls(eq).isUnknown) return { ok: false, fatal: true, ...mut(eq) };
     if (!helpers.confirmedOk(eq) || eq.equipped === false) return { ok: false, fatal: false, reason: eq?.reason ?? 'equip_failed' };
     didMutate = true;
     return { ok: true };
   };
 
-  const acquireOpts = { allowChestSearch: params.allowChestSearch !== false, chestSearchRadius: params.chestSearchRadius ?? 16, maxChestPeeks: params.maxChestPeeks ?? 3, checkedChests, allowDiamondCraft: diamondAuthorized, allowIronCraft: params.allowIronCraft !== false, craftBudget: allowedMaterials, maxCrafts, craftCounter, allowPlaceTable: params.allowPlaceTable !== false, prepWood: true, ensureTable: true, allowWoodConversion: true, minDurability, placedStations };
+  const acquireOpts = { allowChestSearch: params.allowChestSearch !== false, chestSearchRadius: params.chestSearchRadius ?? 16, maxChestPeeks: params.maxChestPeeks ?? 3, checkedChests, allowDiamondCraft: diamondAuthorized, allowIronCraft: params.allowIronCraft !== false, craftBudget: allowedMaterials, maxCrafts, craftCounter, allowPlaceTable: params.allowPlaceTable !== false, prepWood: true, ensureTable: true, allowWoodConversion: true, minDurability, placedStations, ctx, ...(params.maxBreak !== undefined && { maxBreak: params.maxBreak }) };
   const acquire = (req, extra, cat = req?.kind ?? 'item') => helpers.acquireItemOrGear(mc, snap, req, { ...acquireOpts, peeksUsed: peekFor(cat), ...extra });
 
   const expanded = [];
@@ -60,8 +56,8 @@ export async function run(params = {}, ctx = {}) {
         if (pickaxes.some((s) => s.name === snap.equipment?.hand && helpers.durabilityLeft(s) < minDurability) ||
             (pickaxes.length && !pickaxes.some((s) => helpers.durabilityLeft(s) >= minDurability))) addNeed('tool');
       }
-      if (!snap.equipment?.offhand && helpers.countItem(snap, 'shield') > 0) addNeed('auto_shield');
-      if (params.torchMin != null && helpers.countItem(snap, 'torch') < params.torchMin) addNeed('torch');
+      if (!snap.equipment?.offhand && cnt('shield') > 0) addNeed('auto_shield');
+      if (params.torchMin != null && cnt('torch') < params.torchMin) addNeed('torch');
     } else if (need === 'gear') {
       addNeed('armor');
       addNeed('weapon');
@@ -72,21 +68,16 @@ export async function run(params = {}, ctx = {}) {
   }
 
   const resolveWeaponTarget = () => {
-    const explicitTool = params.toolItem ?? params.tool ?? null;
-    const explicitRank = explicitTool ? helpers.catalog.weaponRank(explicitTool) : 0;
-    const tierSword = params.minToolTier != null ? TIER_TO_SWORD[Math.max(1, Math.min(5, Math.floor(Number(params.minToolTier) || 1)))] : null;
-    const tierRank = tierSword ? helpers.catalog.weaponRank(tierSword) : 0;
-    return { minRank: Math.max(0.1, explicitRank, tierRank), item: explicitRank > 0 ? explicitTool : null };
+    const t = params.toolItem ?? params.tool ?? null, r = t ? cat.weaponRank(t) : 0;
+    const tr = params.minToolTier != null ? cat.weaponRank(TIER_TO_SWORD[Math.max(1, Math.min(5, Math.floor(Number(params.minToolTier) || 1)))]) : 0;
+    return { minRank: Math.max(0.1, r, tr), item: r > 0 ? t : null };
   };
-
   const addPulls = (snapArg, rem, armorSlots = ['head', 'torso', 'legs', 'feet']) => {
-    const pulls = [], cat = helpers.catalog, inv = snapArg?.inventory ?? {}, eq = snapArg?.equipment ?? {};
+    const pulls = [], inv = snapArg?.inventory ?? {}, eq = snapArg?.equipment ?? {};
     const names = Object.entries(inv).filter(([, c]) => c > 0).map(([n]) => n);
-    if (rem.includes('armor')) {
-      for (const s of armorSlots) {
-        const rankOf = (n) => (cat.armorSlotFor(n) === s ? cat.armorRank(n) : 0);
-        if (Math.max(cat.armorRank(eq[s]), ...names.map(rankOf)) === 0) pulls.push({ matches: (n) => rankOf(n) >= 1, rankOf, minBestRank: 0, count: 1 });
-      }
+    if (rem.includes('armor')) for (const s of armorSlots) {
+      const rankOf = (n) => (cat.armorSlotFor(n) === s ? cat.armorRank(n) : 0);
+      if (Math.max(cat.armorRank(eq[s]), ...names.map(rankOf)) === 0) pulls.push({ matches: (n) => rankOf(n) >= 1, rankOf, minBestRank: 0, count: 1 });
     }
     if (rem.includes('weapon')) {
       const { minRank } = resolveWeaponTarget(), best = Math.max(cat.weaponRank(eq.hand), ...names.map(cat.weaponRank));
@@ -97,18 +88,16 @@ export async function run(params = {}, ctx = {}) {
     }
     return pulls;
   };
-
   const acquireAndEquip = async (deficit, req, dest, fallbackReason, extraOpts = {}) => {
-    const acq = await acquire(req, extraOpts, deficit);
-    const f = checkFatal(acq);
+    const acq = await acquire(req, extraOpts, deficit), f = checkFatal(acq);
     if (f) return f;
-    snap = acq.snap ?? await mc.observe({ what: 'state' });
+    snap = acq.snap ?? await obs();
     if (acq.source === 'craft' || acq.source === 'chest' || acq.source === 'drop') didMutate = true;
-    if (!acq.ok) { unresolved.push({ deficit, reason: acq.reason ?? fallbackReason }); return null; }
+    if (!acq.ok) { fail(deficit, acq.reason ?? fallbackReason); return null; }
     if (dest === 'off-hand' && snap.equipment?.offhand === 'shield' && acq.alreadyEquipped) { satisfied.push(deficit); return null; }
     const eq = await equipVerified(acq.item, dest, acq.slot, acq.itemRef);
     if (eq.fatal) return blockedReceipt(eq);
-    if (!eq.ok) { unresolved.push({ deficit, reason: eq.reason }); return null; }
+    if (!eq.ok) { fail(deficit, eq.reason); return null; }
     satisfied.push(deficit);
     return null;
   };
@@ -121,60 +110,44 @@ export async function run(params = {}, ctx = {}) {
       const effectiveMinFood = (snap.health ?? 20) < minHealth ? Math.max(minFood, 18) : minFood;
       const eaten = await helpers.eatIfNeeded(snap, { minFood: effectiveMinFood });
       if (eaten.fatal) return blockedReceipt(eaten);
-      if (eaten.ate) {
-        didMutate = true;
-        snap = await mc.observe({ what: 'state' });
-      }
-      let satisfiedFood = Boolean(eaten.reachedTarget || (snap.food ?? 20) >= effectiveMinFood);
-      let foodFailReason = eaten.reason;
-
+      if (eaten.ate) { didMutate = true; snap = await obs(); }
+      let satisfiedFood = Boolean(eaten.reachedTarget || (snap.food ?? 20) >= effectiveMinFood), foodFailReason = eaten.reason;
       for (let tries = 0; !satisfiedFood && tries < 4; tries++) {
-        const foodBatchCount = Math.max(4, Math.ceil((effectiveMinFood - (snap.food ?? 0)) / 2) + 2);
-        const acq = await acquire({ kind: 'food', count: foodBatchCount, minCount: 1 });
+        const acq = await acquire({ kind: 'food', count: Math.max(4, Math.ceil((effectiveMinFood - (snap.food ?? 0)) / 2) + 2), minCount: 1 });
         const f = checkFatal(acq);
         if (f) return f;
-        snap = acq.snap ?? await mc.observe({ what: 'state' });
+        snap = acq.snap ?? await obs();
         if (acq.source === 'craft' || acq.source === 'chest' || acq.source === 'drop') didMutate = true;
         if (!acq.ok && !helpers.pickSafeFood(snap)) { foodFailReason = acq.reason ?? foodFailReason; break; }
         const eatNext = await helpers.eatIfNeeded(snap, { minFood: effectiveMinFood });
         if (eatNext.fatal) return blockedReceipt(eatNext);
-        if (eatNext.ate) {
-          didMutate = true;
-          snap = await mc.observe({ what: 'state' });
-        }
+        if (eatNext.ate) { didMutate = true; snap = await obs(); }
         if (eatNext.reachedTarget || (snap.food ?? 20) >= effectiveMinFood) { satisfiedFood = true; break; }
         if (!eatNext.ate) { foodFailReason = eatNext.reason ?? 'eat_failed'; break; }
         foodFailReason = eatNext.reason ?? foodFailReason;
       }
-
       if (!satisfiedFood) {
-        const hasRawMeat = Object.entries(snap?.inventory ?? {}).some(([n, c]) => c > 0 && RAW_MEATS.has(n));
-        unresolved.push({ deficit: 'food', reason: hasRawMeat ? 'raw_food_needs_smelt' : (foodFailReason ?? 'insufficient_food') });
+        const hasRaw = Object.entries(snap?.inventory ?? {}).some(([n, c]) => c > 0 && RAW_MEATS.has(n));
+        fail('food', hasRaw ? 'raw_food_needs_smelt' : (foodFailReason ?? 'insufficient_food'));
         continue;
       }
       const stockTarget = params.foodMinStock ?? 0;
       if (foodCount(snap) < stockTarget) {
-        const acq = await acquire({ kind: 'food', count: stockTarget });
-        const fatal = checkFatal(acq);
+        const acq = await acquire({ kind: 'food', count: stockTarget }), fatal = checkFatal(acq);
         if (fatal) return fatal;
         snap = acq.snap ?? snap;
-        if (foodCount(snap) < stockTarget) { unresolved.push({ deficit: 'food', reason: 'insufficient_food_stock' }); continue; }
+        if (foodCount(snap) < stockTarget) { fail('food', 'insufficient_food_stock'); continue; }
       }
       if ((snap.health ?? 20) < minHealth) {
         if ((snap.health ?? 20) <= 10) {
-          const healItem = helpers.countItem(snap, 'golden_apple') > 0
-            ? 'golden_apple'
-            : (helpers.countItem(snap, 'enchanted_golden_apple') > 0 ? 'enchanted_golden_apple' : null);
+          const healItem = cnt('golden_apple') > 0 ? 'golden_apple' : (cnt('enchanted_golden_apple') > 0 ? 'enchanted_golden_apple' : null);
           if (healItem) {
             const eq = await equipVerified(healItem, 'hand');
             if (eq.fatal) return blockedReceipt(eq);
             if (eq.ok) {
               const useRes = await mc.use({ via: 'held', gesture: 'hold', holdMs: 2100 });
-              if (helpers.classifyReceipt(useRes).isUnknown) return blockedReceipt(helpers.mutationFailure(useRes));
-              if (useRes?.status === 'ok') {
-                didMutate = true;
-                snap = await mc.observe({ what: 'state' });
-              }
+              if (cls(useRes).isUnknown) return blockedReceipt(mut(useRes));
+              if (useRes?.status === 'ok') { didMutate = true; snap = await obs(); }
             }
           }
         }
@@ -185,18 +158,15 @@ export async function run(params = {}, ctx = {}) {
             const wallLeft = typeof ctx.budget?.remainingWallMs === 'function' ? ctx.budget.remainingWallMs() : Infinity;
             if (Number.isFinite(wallLeft) && wallLeft <= 3000) break;
             await mc.wait({ durationMs: Number.isFinite(wallLeft) ? Math.min(2000, Math.max(200, wallLeft - 2500)) : 2000 }).catch(() => {});
-            snap = await mc.observe({ what: 'state' });
+            snap = await obs();
             const curH = snap.health ?? 20;
             if (curH >= minHealth) break;
-            if (curH > prevHealth) { prevHealth = curH; stagnant = 0; }
-            else if (++stagnant >= 2) break;
+            if (curH > prevHealth) { prevHealth = curH; stagnant = 0; } else if (++stagnant >= 2) break;
           }
         }
-        if ((snap.health ?? 20) < minHealth) unresolved.push({ deficit: 'food', reason: 'low_health' });
+        if ((snap.health ?? 20) < minHealth) fail('food', 'low_health');
         else satisfied.push('food');
-      } else {
-        satisfied.push('food');
-      }
+      } else satisfied.push('food');
     } else if (deficit === 'tool') {
       const explicitTool = params.toolItem ?? params.tool ?? null;
       const explicitTier = explicitTool ? helpers.toolTier(explicitTool) : 0;
@@ -210,57 +180,30 @@ export async function run(params = {}, ctx = {}) {
     } else if (deficit === 'armor') {
       const slots = ['head', 'torso', 'legs', 'feet'];
       let coveredSlots = 0, equipError = null, acquireError = null;
-      const win = await mc.observe({ what: 'window' });
-      const gear = win?.armorSlots ?? [];
-      const armorSlot = { head: 5, torso: 6, legs: 7, feet: 8 };
+      const win = await mc.observe({ what: 'window' }), gear = win?.armorSlots ?? [];
       const inNether = snap?.dimension === 'the_nether' || snap?.dimension === 'minecraft:the_nether';
-      const isGoldArmor = (n) => typeof n === 'string' && n.startsWith('golden_');
-      const hasBinding = (p) => Boolean(p && (
-        (Array.isArray(p.enchants) && p.enchants.some((e) => e?.name === 'binding_curse' || e?.id === 'minecraft:binding_curse')) ||
-        /binding_curse/i.test(JSON.stringify(p.nbt ?? ''))
-      ));
-      let wornGoldCount = slots.filter((s) => isGoldArmor(snap.equipment?.[s])).length;
+      const hasBinding = (p) => Boolean(p && ((Array.isArray(p.enchants) && p.enchants.some((e) => e?.name === 'binding_curse' || e?.id === 'minecraft:binding_curse')) || /binding_curse/i.test(JSON.stringify(p.nbt ?? ''))));
+      let wornGoldCount = slots.filter((s) => isGold(snap.equipment?.[s])).length;
       for (let i = 0; i < slots.length; i++) {
-        const slot = slots[i];
-        const curName = snap.equipment?.[slot];
-        const curPiece = gear.find((s) => s.slot === armorSlot[slot]);
-        if ((slot === 'torso' && curName === 'elytra') || (slot === 'head' && curName === 'carved_pumpkin') || hasBinding(curPiece)) {
-          coveredSlots++;
-          continue;
-        }
-        const worn = Boolean(curPiece && helpers.durabilityLeft(curPiece) < minDurability);
-        const curRank = worn ? 0 : helpers.catalog.armorRank(curName);
-        if (inNether && isGoldArmor(curName) && wornGoldCount <= 1 && !worn) {
-          coveredSlots++;
-          continue;
-        }
+        const slot = slots[i], curName = snap.equipment?.[slot], curPiece = gear.find((s) => s.slot === armorSlot[slot]);
+        if ((slot === 'torso' && curName === 'elytra') || (slot === 'head' && curName === 'carved_pumpkin') || hasBinding(curPiece)) { coveredSlots++; continue; }
+        const worn = Boolean(curPiece && helpers.durabilityLeft(curPiece) < minDurability), curRank = worn ? 0 : cat.armorRank(curName);
+        if (inNether && isGold(curName) && wornGoldCount <= 1 && !worn) { coveredSlots++; continue; }
         const acq = await acquire({ kind: 'armor', slot, minRank: curRank || 1 }, { extraPulls: addPulls(snap, remainingDeficits, slots.slice(i + 1)) }, 'armor');
         const f = checkFatal(acq);
         if (f) return f;
-        snap = acq.snap ?? await mc.observe({ what: 'state' });
-        if (!acq.ok) {
-          if (worn) equipError ??= 'worn_armor_no_replacement';
-          acquireError ??= acq.reason;
-          continue;
-        }
-        if (inNether && isGoldArmor(curName) && !isGoldArmor(acq.item) && wornGoldCount <= 1) {
-          coveredSlots++;
-          continue;
-        }
-        if (acq.alreadyEquipped && curRank > 0 && helpers.catalog.armorRank(acq.item) <= curRank) { coveredSlots++; continue; }
+        snap = acq.snap ?? await obs();
+        if (!acq.ok) { if (worn) equipError ??= 'worn_armor_no_replacement'; acquireError ??= acq.reason; continue; }
+        if (inNether && isGold(curName) && !isGold(acq.item) && wornGoldCount <= 1) { coveredSlots++; continue; }
+        if (acq.alreadyEquipped && curRank > 0 && cat.armorRank(acq.item) <= curRank) { coveredSlots++; continue; }
         const eq = await equipVerified(acq.item, slot, acq.slot);
         if (eq.fatal) return blockedReceipt(eq);
         if (!eq.ok) equipError = eq.reason;
-        else {
-          if (isGoldArmor(curName) && !isGoldArmor(acq.item)) wornGoldCount--;
-          if (!isGoldArmor(curName) && isGoldArmor(acq.item)) wornGoldCount++;
-          coveredSlots++;
-          snap = await mc.observe({ what: 'state' });
-        }
+        else { if (isGold(curName) && !isGold(acq.item)) wornGoldCount--; if (!isGold(curName) && isGold(acq.item)) wornGoldCount++; coveredSlots++; snap = await obs(); }
       }
-      if (equipError) unresolved.push({ deficit: 'armor', reason: equipError });
+      if (equipError) fail('armor', equipError);
       else if (coveredSlots > 0) satisfied.push('armor');
-      else unresolved.push({ deficit: 'armor', reason: acquireError ?? 'missing_armor' });
+      else fail('armor', acquireError ?? 'missing_armor');
     } else if (deficit === 'weapon') {
       const wt = resolveWeaponTarget(), extraPulls = addPulls(snap, remainingDeficits.filter((d) => d !== deficit));
       const fatal = await acquireAndEquip('weapon', { kind: 'weapon', minRank: wt.minRank, ...(wt.item && { item: wt.item }) }, 'hand', 'missing_weapon', { extraPulls });
@@ -270,48 +213,39 @@ export async function run(params = {}, ctx = {}) {
       const fatal = await acquireAndEquip('shield', { kind: 'shield', count: 1 }, 'off-hand', 'missing_shield', { extraPulls });
       if (fatal) return fatal;
     } else if (deficit === 'auto_shield') {
-      if (!expanded.includes('shield') && !snap.equipment?.offhand && helpers.countItem(snap, 'shield') > 0) {
+      if (!expanded.includes('shield') && !snap.equipment?.offhand && cnt('shield') > 0) {
         const eq = await equipVerified('shield', 'off-hand');
         if (eq.fatal) return blockedReceipt(eq);
-        if (!eq.ok) unresolved.push({ deficit: 'shield', reason: eq.reason });
+        if (!eq.ok) fail('shield', eq.reason);
         else satisfied.push('shield');
       }
     } else if (deficit === 'torch') {
       const torchTarget = params.torchMin ?? 4;
-      if (helpers.countItem(snap, 'torch') >= torchTarget) {
-        satisfied.push('torch');
-      } else {
-        const acq = await acquire({ item: 'torch', exact: true, count: torchTarget }, { allowCraft: false }, 'torch');
-        const f = checkFatal(acq);
+      if (cnt('torch') >= torchTarget) satisfied.push('torch');
+      else {
+        const acq = await acquire({ item: 'torch', exact: true, count: torchTarget }, { allowCraft: false }, 'torch'), f = checkFatal(acq);
         if (f) return f;
-        snap = acq.snap ?? await mc.observe({ what: 'state' });
-        const afterBorrow = helpers.countItem(snap, 'torch');
-        if (afterBorrow >= torchTarget) {
-          satisfied.push('torch');
-        } else {
+        snap = acq.snap ?? await obs();
+        const afterBorrow = cnt('torch');
+        if (afterBorrow >= torchTarget) satisfied.push('torch');
+        else {
           const crafted = await helpers.craftRecipe('torch', Math.max(1, params.count ?? Math.ceil((torchTarget - afterBorrow) / 4)), { ...acquireOpts, peeksUsed: peekFor('torch'), snap });
           if (crafted.snap) snap = crafted.snap;
           if (crafted.fatal) return blockedReceipt(crafted);
-          if (crafted.ok && helpers.countItem(snap, 'torch') >= torchTarget) { didMutate = true; satisfied.push('torch'); }
-          else unresolved.push({ deficit: 'torch', reason: crafted.reason ?? 'insufficient_torches' });
+          if (crafted.ok && cnt('torch') >= torchTarget) { didMutate = true; satisfied.push('torch'); }
+          else fail('torch', crafted.reason ?? 'insufficient_torches');
         }
       }
     } else if (deficit === 'nether_prep') {
-      const gold = (name) => /^golden_(helmet|chestplate|leggings|boots)$/.test(name);
-      const gear = await mc.observe({ what: 'window' });
-      const usable = (slot) => helpers.durabilityLeft(slot) >= minDurability;
-      const slotId = { head: 5, torso: 6, legs: 7, feet: 8 };
-      const wearsGold = Object.entries(snap.equipment ?? {}).find(([slot, name]) => gold(name) && slot in slotId &&
-        !gear?.armorSlots?.some((piece) => piece.slot === slotId[slot] && !usable(piece)));
-      const armor = (gear?.playerSlots ?? []).filter((piece) => piece.slot >= 9 && piece.slot <= 44 && gold(piece.name) && usable(piece))
-        .sort((a, b) => helpers.catalog.armorRank(snap.equipment?.[helpers.catalog.armorSlotFor(a.name)]) -
-          helpers.catalog.armorRank(snap.equipment?.[helpers.catalog.armorSlotFor(b.name)]))[0];
+      const gear = await mc.observe({ what: 'window' }), usable = (s) => helpers.durabilityLeft(s) >= minDurability;
+      const wearsGold = Object.entries(snap.equipment ?? {}).find(([s, n]) => isGold(n) && s in armorSlot && !gear?.armorSlots?.some((p) => p.slot === armorSlot[s] && !usable(p)));
+      const armor = (gear?.playerSlots ?? []).filter((p) => p.slot >= 9 && p.slot <= 44 && isGold(p.name) && usable(p))
+        .sort((a, b) => cat.armorRank(snap.equipment?.[cat.armorSlotFor(a.name)]) - cat.armorRank(snap.equipment?.[cat.armorSlotFor(b.name)]))[0];
       const flint = (gear?.playerSlots ?? []).filter((s) => s.name === 'flint_and_steel');
       nether = {
-        goldArmor: wearsGold?.[1] ?? null,
-        flintAndSteel: flint.length ? flint.some(usable) : helpers.countItem(snap, 'flint_and_steel') > 0,
+        goldArmor: wearsGold?.[1] ?? null, flintAndSteel: flint.length ? flint.some(usable) : cnt('flint_and_steel') > 0,
         food: foodCount(snap), foodRequired: params.netherFoodMin ?? 8,
-        blocks: helpers.countItem(snap, (name) => NETHER_BUILDING_STOCK.test(name)), blocksRequired: params.netherBlocksMin ?? 32,
+        blocks: cnt((n) => NETHER_BUILDING_STOCK.test(n)), blocksRequired: params.netherBlocksMin ?? 32,
       };
       const missing = [];
       if (!nether.flintAndSteel) missing.push('flint_and_steel');
@@ -319,22 +253,18 @@ export async function run(params = {}, ctx = {}) {
       if (nether.blocks < nether.blocksRequired) missing.push('nonflammable_blocks');
       if (!wearsGold && !armor) missing.push('gold_armor');
       if (!wearsGold && armor) {
-        const eq = await equipVerified(armor.name, helpers.catalog.armorSlotFor(armor.name), armor.slot);
+        const eq = await equipVerified(armor.name, cat.armorSlotFor(armor.name), armor.slot);
         if (eq.fatal) return blockedReceipt(eq);
         if (!eq.ok) missing.push('equip_gold_armor');
         else nether.goldArmor = armor.name;
       }
       nether.missing = missing;
-      if (missing.length) unresolved.push({ deficit, reason: 'nether_kit_incomplete' });
+      if (missing.length) fail(deficit, 'nether_kit_incomplete');
       else satisfied.push(deficit);
     } else if (deficit === 'rest') {
-      if (isBedUnsafeDimension(snap)) { unresolved.push({ deficit: 'rest', reason: 'bed_unsafe_dimension' }); continue; }
+      if (isBedUnsafeDimension(snap)) { fail('rest', 'bed_unsafe_dimension'); continue; }
       const beds = params.bedPos ? [{ pos: params.bedPos }] : await mc.find({ kind: 'blocks', name: '#beds', radius: params.bedRadius ?? 16, limit: 4 });
-      if (!beds.length) {
-        unresolved.push({ deficit: 'rest', reason: 'no_bed_found' });
-        shelterNext = { playbook: 'survey', params: { kind: 'shelter', radius: params.bedRadius ?? 12 } };
-        continue;
-      }
+      if (!beds.length) { fail('rest', 'no_bed_found'); shelterNext = { playbook: 'survey', params: { kind: 'shelter', radius: params.bedRadius ?? 12 } }; continue; }
       const beforeSnap = snap;
       let useBed = null;
       for (const cand of beds.slice(0, 4)) {
@@ -342,11 +272,8 @@ export async function run(params = {}, ctx = {}) {
         if (helpers.classifyReceipt(useBed).isUnknown) return blockedReceipt(helpers.mutationFailure(useBed));
         if (useBed?.status === 'ok' || useBed?.bedStatus === 'monsters_nearby' || useBed?.bedStatus === 'not_possible_now' || useBed?.bedStatus === 'respawn_set_only') break;
       }
-      if (useBed?.status !== 'ok') { unresolved.push({ deficit: 'rest', reason: useBed?.reason ?? 'rest_failed' }); continue; }
-      if (useBed?.bedStatus === 'monsters_nearby' || useBed?.bedStatus === 'not_possible_now') {
-        unresolved.push({ deficit: 'rest', reason: useBed.bedStatus });
-        continue;
-      }
+      if (useBed?.status !== 'ok') { fail('rest', useBed?.reason ?? 'rest_failed'); continue; }
+      if (useBed?.bedStatus === 'monsters_nearby' || useBed?.bedStatus === 'not_possible_now') { fail('rest', useBed.bedStatus); continue; }
       if (useBed?.bedStatus === 'respawn_set_only' && beforeSnap?.env?.dayPhase !== 'night' && beforeSnap?.env?.dayPhase !== 'dusk' && beforeSnap?.env?.weather !== 'thunder') {
         unresolved.push({ deficit: 'rest', reason: 'respawn_set_only' });
         continue;

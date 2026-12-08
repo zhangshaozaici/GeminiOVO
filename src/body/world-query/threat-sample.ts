@@ -1,4 +1,5 @@
 import { getAreaEffectCloudRadius, getArrowPierceLevel } from '../../contracts/index.js';
+import { isHostileDamageEvent, normalizeDamageCause } from '../autonomy/threat-preemption-policy.js';
 import type {
   BuildThreatSampleOptions,
   DamageEvent,
@@ -418,6 +419,7 @@ export class DamageWindowTracker {
         const absLoss = Math.max(0, (this.lastAbsorption ?? 0) - curAbs);
         netLoss = Number((hpLoss + absLoss).toFixed(4));
         if (netLoss > 0) {
+          const normCause = normalizeDamageCause(cause);
           this.entries.push({
             at: now,
             amount: netLoss,
@@ -425,7 +427,7 @@ export class DamageWindowTracker {
             absorptionLoss: Number(absLoss.toFixed(4)),
             hpAfter: curHp,
             ...(sourceId != null ? { sourceId } : {}),
-            ...(cause ? { cause } : {}),
+            ...(normCause ? { cause: normCause } : {}),
           });
           if (this.entries.length > this.maxEntries) {
             this.entries.shift();
@@ -448,17 +450,27 @@ export class DamageWindowTracker {
   snapshot(now = Date.now()): DamageWindowSnapshot {
     this.prune(now);
     const totalLoss = Number(this.entries.reduce((s, e) => s + e.amount, 0).toFixed(4));
+    let hostileSum = 0;
     let lastNonDrowningDamageAt: number | null = null;
+    let lastHostileDamageAt: number | null = null;
     for (const e of this.entries) {
       if (e.cause !== 'drowning' && (lastNonDrowningDamageAt === null || e.at > lastNonDrowningDamageAt)) {
         lastNonDrowningDamageAt = e.at;
+      }
+      if (isHostileDamageEvent(e)) {
+        hostileSum += e.amount;
+        if (lastHostileDamageAt === null || e.at > lastHostileDamageAt) {
+          lastHostileDamageAt = e.at;
+        }
       }
     }
     return {
       windowMs: this.windowMs,
       totalLoss,
+      hostileLoss: Number(hostileSum.toFixed(4)),
       lastDamageAt: this.entries.length ? this.entries[this.entries.length - 1].at : null,
       lastNonDrowningDamageAt,
+      lastHostileDamageAt,
       events: this.entries.map((e) => ({ ...e })),
     };
   }

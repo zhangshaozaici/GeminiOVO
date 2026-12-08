@@ -185,7 +185,7 @@ async function recoverDrops(params, ctx) {
         if (!(await find()).some(same)) return { reason: 'drop_vanished' };
       }
       return mc.move({ entityId: drop.id, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 4500, leash: { pos: origin, radius } });
-    });
+    }, { allowPartial: true });
     const proof = h.classifyReceipt(move);
     if (proof.isUnknown) { effects = 'unknown'; return finish('unconfirmed_effect'); }
     if (proof.isPartial) effects = 'partial';
@@ -304,9 +304,7 @@ export async function run(params = {}, ctx = {}) {
   const resume = async (receipt) => {
     tool = toolSample = null;
     const fresh = await refreshPose();
-    // A sent/partial interruption is checkpointed with its verified progress, not replayed.
-    return fresh && !h.classifyReceipt(receipt).isPartial && receipt.status !== 'partial' &&
-      receipt.dispatch !== 'sent' && !receipt.broken && !receipt.killed && !receipt.edits?.broken && !receipt.edits?.placed && ++pauses <= 3;
+    return fresh && !h.classifyReceipt(receipt).isUnknown && ++pauses <= 6;
   };
   const standingStepFails = new Map();
   const move = async (args) => {
@@ -595,15 +593,16 @@ export async function run(params = {}, ctx = {}) {
       const attack = await mc.attack({ entityId: target.id, radius: range, maxHits: 12 });
       const proof = record(attack);
       if (proof.isUnknown) return finish('unconfirmed_effect');
-      if (attack.killed) { killed++; pendingDrops = true; }
+      if (attack.killed) {
+        killed++; pendingDrops = true; mobTargets.shift();
+        const fatal = await sweep(target.pos, 10);
+        if (fatal) return finish(fatal);
+      } else if (!proof.isReflexPause) {
+        mobTargets.shift();
+      }
       if (proof.isReflexPause) {
         if (await resume(attack)) continue;
         return finish('paused_by_reflex');
-      }
-      mobTargets.shift();
-      if (attack.killed) {
-        const fatal = await sweep(target.pos, 10);
-        if (fatal) return finish(fatal);
       }
       continue;
     }
@@ -679,22 +678,24 @@ export async function run(params = {}, ctx = {}) {
         const result = await dig(entry, { autoApproach: true });
         if (effects === 'unknown') return finish('unconfirmed_effect');
         if (result?.toolTier || result?.reason === 'needs_tool') return toolFailure(result.reason, result.toolTier ?? tier);
-        if (h.classifyReceipt(result).isReflexPause) {
-          if (await resume(result)) continue gather;
-          return finish('paused_by_reflex');
-        }
+        const digPause = h.classifyReceipt(result).isReflexPause;
         if (result?.broken) {
           uncounted++;
           pickupUnreported ||= result.obtained == null;
           misses = 0;
-        } else if (STALE_DIG_REASONS.has(result?.reason)) {
+        } else if (!digPause && STALE_DIG_REASONS.has(result?.reason)) {
           handled.add(key);
-        } else {
+        } else if (!digPause) {
           failed.add(key);
           lastReason = result?.reason ?? 'dig_blocked';
         }
         const verifyNow = uncounted >= 28 || result?.obtained > 0 || (pickupUnreported && remaining() === 1);
         if (verifyNow && await verifyPickup()) return finish();
+        if (digPause) {
+          if (uncounted > 0) await refresh();
+          if (await resume(result)) continue gather;
+          return finish('paused_by_reflex');
+        }
       }
       if (uncounted > 0) await refresh();
       const fatal = await sweep();

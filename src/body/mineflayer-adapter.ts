@@ -79,6 +79,7 @@ export class MineflayerAdapter extends BodyPort {
   stopControls() { return this.requireDriver().stopControls(); }
   releaseControlKeys(opts?: unknown) { return this.driver?.releaseControlKeys?.(opts); }
   telemetry() { return this.driver?.telemetry?.() ?? null; }
+  getWorldFingerprint() { return this.driver?.getWorldFingerprint?.() ?? null; }
   tacticalFrame() { return this.driver?.tacticalFrame?.() ?? null; }
   readinessState() { return this.driver?.readinessState?.() ?? 'offline'; }
   snapshot() { return this.requireDriver().snapshot(); }
@@ -87,6 +88,7 @@ export class MineflayerAdapter extends BodyPort {
   terrain() { return this.driver?.terrain?.() ?? super.terrain(); }
   workPose() { return this.driver?.workPose?.() ?? super.workPose(); }
   hasActiveHazard(hazard?: unknown) { return this.driver?.hasActiveHazard?.(hazard) ?? false; }
+  canPreemptCombatTarget(intent: UnknownRecord) { return this.driver?.canPreemptCombatTarget?.(intent) ?? { allowed: true }; }
   resampleReflex(intent?: BodyReflexIntentLike, ctx?: UnknownRecord) {
     return this.driver?.resampleReflex ? this.driver.resampleReflex(intent, ctx) : null;
   }

@@ -52,7 +52,10 @@ function planStance({ mc, helpers, tactical }, initial) {
     if (helpers.dist3(pos, target) <= 4.2 && (!tactical || group.length < 2)) return null;
     const targets = [...new Map([target, ...group.filter((p) => helpers.dist3(p, target) <= 6)]
       .map((p) => [helpers.keyOf(p), p])).values()].slice(0, 32);
-    const result = await mc.move({ work: { op: kind, targets }, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 6000 });
+    const result = await helpers.retryOnReflexPause(
+      () => mc.move({ work: { op: kind, targets }, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 6000 }),
+      { allowPartial: true },
+    );
     const proof = helpers.classifyReceipt(result);
     pos = result?.pos;
     op = kind;
@@ -139,7 +142,7 @@ async function tendArea(params, ctx, action, snap) {
   const max = { x: area.max.x + 1, y: area.max.y + (reed ? 3 : 1), z: area.max.z + 1 };
   if (!boxWithin(snap.pos, min, max)) {
     const near = { x: Math.floor((area.min.x + area.max.x) / 2), y: area.min.y, z: Math.floor((area.min.z + area.max.z) / 2) };
-    const mv = await mc.move({ near, range: 4, route: 'safe' });
+    const mv = await helpers.retryOnReflexPause(() => mc.move({ near, range: 4, route: 'safe' }), { allowPartial: true });
     if (note(mv).isUnknown || !mv?.reached) return done(helpers.mutationReason(mv, 'no_path'));
     snap = await mc.observe({ what: 'state' });
     if (!boxWithin(snap.pos, min, max)) return done('region_out_of_range');

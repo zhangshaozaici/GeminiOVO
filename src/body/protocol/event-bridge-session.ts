@@ -44,6 +44,7 @@ const LIFECYCLE_KEYS: ReadonlyArray<keyof DriverSessionLifecycle> = [
   'authPending',
   'authTimer',
   'levelId',
+  'hashedSeed',
   'respawnLevelChanged',
   'waitingPhysicsAfterRespawn',
   'quickBarSynced',
@@ -352,6 +353,7 @@ function ensureSessionBuckets(
     authPending: Boolean(s.authPending),
     authTimer: (s.authTimer as ReturnType<typeof setTimeout> | null | undefined) ?? null,
     levelId: (s.levelId as string | number | null | undefined) ?? null,
+    hashedSeed: (s.hashedSeed as string | null | undefined) ?? null,
     respawnLevelChanged: Boolean(s.respawnLevelChanged),
     waitingPhysicsAfterRespawn: Boolean(s.waitingPhysicsAfterRespawn),
     quickBarSynced: (s.quickBarSynced as boolean | undefined) ?? true,
@@ -581,6 +583,7 @@ export function resetDriverSessionState(
     lifecycle.chunkEventSeq = 0;
     s.ambience = createFreshAmbience();
     lifecycle.levelId = null;
+    lifecycle.hashedSeed = null;
     lifecycle.respawnLevelChanged = false;
     lifecycle.waitingPhysicsAfterRespawn = false;
     lifecycle.quickBarSynced = true;

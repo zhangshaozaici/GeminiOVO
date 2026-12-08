@@ -655,6 +655,7 @@ export async function wireAndDispatchTxn(
     };
   }
   tx.sent = true;
+  mutationRecord?.markCommitAwaitingAck?.();
 
   if (!tx.settled && pendingNoOpKeys.size > 0) {
     tx.resolveRejectedByServer();
@@ -680,6 +681,7 @@ export async function wireAndDispatchTxn(
   }
 
   if (tx.rejectedByServer) {
+    mutationRecord?.clearCommitAwaitingAck?.();
     tx.rejectMutation(tx.rejectedReason);
     if (tx.fenceHandle) placementVerifier?.releaseExternalWrite(tx.fenceHandle);
     return {

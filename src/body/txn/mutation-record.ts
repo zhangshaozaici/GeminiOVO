@@ -42,6 +42,9 @@ export type MutationRecord = {
   recordEdits(next: Record<string, number> | UnknownRecord): void;
   hasPendingMutation(): boolean;
   hasConfirmedMutation(): boolean;
+  hasCommitAwaitingAck(): boolean;
+  markCommitAwaitingAck(): void;
+  clearCommitAwaitingAck(): void;
   pendingMutations?(): Array<{ kind: string; cellKey?: string }>;
   isDry(): boolean;
   summary(): MutationSummary;
@@ -360,6 +363,7 @@ export function createMutationRecord(): MutationRecord {
   const mutations: MutationHandle[] = [];
   let observedPose: Vec3Like | null = null;
   let edits: Record<string, number> = {};
+  let commitAwaitingAck = false;
   const hasPendingMutation = () => mutations.some(handle => handle.status === 'pending');
   const hasConfirmedMutation = () => mutations.some(handle => handle.status === 'confirmed');
   return {
@@ -384,6 +388,9 @@ export function createMutationRecord(): MutationRecord {
     },
     hasPendingMutation,
     hasConfirmedMutation,
+    hasCommitAwaitingAck: () => commitAwaitingAck,
+    markCommitAwaitingAck() { commitAwaitingAck = true; },
+    clearCommitAwaitingAck() { commitAwaitingAck = false; },
     pendingMutations() {
       const out: Array<{ kind: string; cellKey?: string }> = [];
       for (const handle of mutations) {

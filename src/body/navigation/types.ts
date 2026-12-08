@@ -473,6 +473,7 @@ export interface NavGoalLike {
   wantLowerFor?(from: StancePos, terrain: TerrainViewLike): boolean;
   anchors?(terrain: TerrainViewLike): readonly NavGoalAnchorLike[] | null | undefined;
   directTarget?(): Vec3Like | null;
+  directTargets?(): readonly Vec3Like[];
   editExcluded?(pos: Vec3Like): boolean;
   forbidsEdit?(pos: Vec3Like): boolean;
 }

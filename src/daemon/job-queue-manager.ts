@@ -494,6 +494,7 @@ export class JobQueueManager {
         };
         if (plan) {
           plan.state = job.planCancelled ? P.CANCELLED : yielded ? P.OWNER_HOLD : P.NEEDS_ATTENTION;
+          plan.pausedAt = job.planCancelled ? null : Date.now();
           plan.blocker = job.planCancelled
             ? null
             : {

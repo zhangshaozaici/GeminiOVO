@@ -164,7 +164,9 @@ export interface DamageEventLike {
 export interface DamageWindowLike {
   lastDamageAt?: number | null;
   lastNonDrowningDamageAt?: number | null;
+  lastHostileDamageAt?: number | null;
   totalLoss?: number;
+  hostileLoss?: number;
   events?: readonly DamageEventLike[];
   entries?: readonly DamageEventLike[];
 }
@@ -284,6 +286,7 @@ export interface AutonomyCandidate {
   nonPreemptible?: boolean;
   urgent?: boolean;
   lifeSaving?: boolean;
+  threatLevel?: string;
   silent?: boolean;
   critical?: boolean;
   reason?: string | null;
@@ -725,6 +728,8 @@ export interface ReflexOutcomeInput {
   dropCapacity?: number | null;
   dimension?: string | null;
   preempted?: boolean;
+  hitsDealt?: number;
+  shotsFired?: number;
   knockbackWaitMs?: number | null;
 }
 

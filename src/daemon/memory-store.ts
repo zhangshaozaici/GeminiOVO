@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ContractError, ERROR_CODES as E, isValidPoint } from '../contracts/index.js';
+import { resolveWorldKey } from './world-key.js';
+export { resolveWorldKey };
 import {
   asRecord,
   getErrorMessage,
@@ -235,23 +237,12 @@ const MAX_FORGOTTEN = 512;
 export const MAX_HABITS = 64;
 const DEFAULT_WRITE_DEBOUNCE_MS = 500;
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
-
 function sanitizeFileSlug(raw: unknown): string {
   const str = String(raw ?? 'default').trim() || 'default';
   const safe = str.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
   if (safe === str && safe !== '.' && safe !== '..') return safe;
   const hash = createHash('sha256').update(str).digest('hex').slice(0, 8);
   return `${safe.replace(/^\.+/, '_') || 'item'}_${hash}`;
-}
-
-export function resolveWorldKey({ profile = 'local', host = '127.0.0.1', port = 'auto-lan', worldKey = null }: { profile?: string | null; host?: string | null; port?: string | number | null; worldKey?: string | null } = {}): string {
-  if (typeof worldKey === 'string' && worldKey.trim()) return worldKey.trim();
-  const cleanProfile = typeof profile === 'string' && profile.trim() ? profile.trim() : 'local';
-  const cleanHost = typeof host === 'string' && host.trim() ? host.trim().toLowerCase() : '127.0.0.1';
-  if (LOOPBACK_HOSTS.has(cleanHost)) return cleanProfile;
-  const portPart = port !== undefined && port !== null && String(port).trim() ? String(port).trim() : '25565';
-  return `${cleanProfile}@${cleanHost}:${portPart}`;
 }
 
 function emptyWorldState(worldKey: string, schemaVersion = MEMORY_SCHEMA_VERSION): WorldMemoryState {

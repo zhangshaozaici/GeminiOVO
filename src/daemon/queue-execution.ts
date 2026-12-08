@@ -86,6 +86,7 @@ export async function runReservedJobExecution(
     const { plan } = job;
     if (plan) {
       plan.state = job.planCancelled ? P.CANCELLED : yielded ? P.OWNER_HOLD : P.NEEDS_ATTENTION;
+      plan.pausedAt = job.planCancelled ? null : Date.now();
       plan.blocker = job.planCancelled
         ? null
         : {
@@ -760,6 +761,7 @@ export function runJobExecution(
               : job.planBlocker || result.state !== J.OK
                 ? P.NEEDS_ATTENTION
                 : P.COMPLETED;
+        plan.pausedAt = plan.state === P.OWNER_HOLD || plan.state === P.NEEDS_ATTENTION ? Date.now() : null;
         plan.blocker =
           plan.state === P.OWNER_HOLD || plan.state === P.NEEDS_ATTENTION
             ? {
@@ -815,7 +817,7 @@ export function runJobExecution(
         topCap,
         issue: asString(postPlanErrObj?.code) ?? jobTopIssue ?? null,
         prewarmOutcome: phases.prewarm_outcome ?? result.prewarm_outcome,
-        phases: { fork_to_ready_ms: phases.fork_to_ready_ms, first_rpc_ms: phases.first_rpc_ms },
+        phases: { fork_to_ready_ms: phases.fork_to_ready_ms, first_rpc_ms: phases.first_rpc_ms, worker_init_ms: phases.worker_init_ms },
         sourceMode: modeStr,
         scriptSourceChars,
         stderrGeneratedChars: stderrStr.length,

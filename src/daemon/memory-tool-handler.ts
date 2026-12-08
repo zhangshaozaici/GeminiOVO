@@ -36,11 +36,15 @@ export function activeWorldKey(
   if (typeof explicit === 'string' && explicit.trim()) return explicit.trim();
   const prof = typeof profile === 'string' && profile.trim() ? profile.trim() : 'local';
   const meta = ctx.getProfileMeta(prof);
+  const currentProf = ctx.getProfile();
+  const useLiveSeed = !profile || prof === (currentProf ?? 'local');
+  const worldSeedHex = useLiveSeed ? (ctx.getBody?.()?.getWorldFingerprint?.() ?? null) : null;
   return resolveWorldKey({
     profile: prof,
     host: meta?.host ?? '127.0.0.1',
     port: meta?.port ?? 'auto-lan',
     worldKey: meta?.worldKey ?? null,
+    worldSeedHex,
   });
 }
 

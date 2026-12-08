@@ -589,8 +589,10 @@ export type DamageEvent = {
 export type DamageWindowSnapshot = {
   windowMs: number;
   totalLoss: number;
+  hostileLoss?: number;
   lastDamageAt: number | null;
   lastNonDrowningDamageAt?: number | null;
+  lastHostileDamageAt?: number | null;
   events: DamageEvent[];
 };
 

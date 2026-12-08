@@ -967,6 +967,7 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       allowChestSearch: { kind: 'boolean', type: 'boolean', required: false, description: 'Allow checking nearby chests.' },
       chestSearchRadius: { kind: 'number', type: 'integer', integer: true, required: false, default: 16, min: 1, max: 20, description: 'Chest search radius (1..20).' },
       maxChestPeeks: { kind: 'number', type: 'integer', integer: true, required: false, default: 3, min: 0, max: 3, description: 'Max blind chest peeks (0..3).' },
+      maxBreak: { kind: 'number', type: 'integer', integer: true, required: false, min: 0, max: 128, description: 'Optional block break cap (0 forbids digging).' },
       silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Reserved (no-op).' },
     },
     example: {
@@ -1004,6 +1005,7 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       wait: { kind: 'boolean', type: 'boolean', required: false, description: 'If false in smelt mode, return after loading.' },
       maxPolls: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 120, description: 'Max furnace poll iterations.' },
       pollMs: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 10_000, description: 'Poll wait interval in ms.' },
+      maxBreak: { kind: 'number', type: 'integer', integer: true, required: false, min: 0, max: 128, description: 'Optional block break cap (0 forbids digging).' },
       silent: { kind: 'boolean', type: 'boolean', required: false, description: 'Reserved (no-op).' },
     },
     constraints: (out) => {

@@ -46,6 +46,7 @@ export interface ReflexIntent {
   silent: boolean;
   quiet: boolean;
   urgent?: boolean;
+  threatLevel?: string;
   bypassWorkLeash?: boolean;
   urgentRetreat?: boolean;
   rangedOrigins?: unknown[];
@@ -699,6 +700,10 @@ export class ReflexOrchestrator {
         ) {
           return;
         }
+      } else if (intent.tier === AUTONOMY_TIERS.COMBAT_DEFENSE) {
+        const precheck = this.host.getBody()?.canPreemptCombatTarget?.(intent);
+        if (precheck && precheck.allowed === false) return;
+        if (precheck?.threatLevel) intent.threatLevel = precheck.threatLevel;
       }
     } else if (pausedFg) {
       if (pausedFg.signal.aborted || !arbiter.canPreempt(intent.tier)) return;
@@ -720,18 +725,9 @@ export class ReflexOrchestrator {
       if (sinceLastSuspend >= NON_FATAL_SUSPEND_COOLDOWN_MS || this._lastNonFatalSuspendJobId !== lease.jobId || this._lastNonFatalSuspendEpoch !== intent.epoch) {
         this._recentSuspendTargetIds.clear();
       }
-      const isNewCombatTarget =
-        intent.id === 'mc.attack' &&
-        resolvedTargetId != null &&
-        resolvedTargetId !== this._lastNonFatalSuspendTargetId &&
-        !this._recentSuspendTargetIds.has(resolvedTargetId);
       const isEmergencySuspend =
-        isNewCombatTarget ||
-        reasonStr === 'creeper_fuse' ||
-        reasonStr === 'cornered_counter' ||
-        reasonStr === 'totem_emergency_swap' ||
-        reasonStr === 'projectile' ||
-        reasonStr.startsWith('deflect_') ||
+        intent.threatLevel === 'IMMEDIATE_LETHAL' || reasonStr === 'creeper_fuse' || reasonStr === 'cornered_counter' ||
+        reasonStr === 'totem_emergency_swap' || reasonStr === 'projectile' || reasonStr.startsWith('deflect_') ||
         (intent.tier === AUTONOMY_TIERS.THREAT_RESPONSE && intent.id === 'mc.use') ||
         (intent.tier === AUTONOMY_TIERS.BODY_MAINTENANCE && intent.urgent === true && reasonStr !== 'calm_eat');
       if (
