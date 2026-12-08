@@ -11,7 +11,7 @@ import type { ItemLike, RawEnchantLike } from '../world-query/types.js';
 import { isRecord } from './types.js';
 
 /** Real `TerrainView` instances (and fakes standing in for them) expose the full navigation surface. */
-export function isNavTerrainView(value: ProtocolTerrainViewLike | null | undefined): value is ProtocolTerrainViewLike & LocoTerrainLike {
+function isNavTerrainView(value: ProtocolTerrainViewLike | null | undefined): value is ProtocolTerrainViewLike & LocoTerrainLike {
   return isRecord(value);
 }
 
@@ -27,12 +27,12 @@ export function isLocoEntity(value: EntityLike | null | undefined): value is Ent
   return value != null && isRecord(value.position);
 }
 
-export function isLocoBot<T extends MineflayerBotLike>(bot: T | null | undefined): bot is T & LocoBotLike {
+function isLocoBot<T extends MineflayerBotLike>(bot: T | null | undefined): bot is T & LocoBotLike {
   return bot != null && isLocoEntity(bot.entity);
 }
 
 /** The driver doubles as the locomotion oxygen/air source (`ownOxygenLevel`, `ownAirSupply`, `session`, `stopLatch`). */
-export function locoSourceOf(host: MineflayerDriverHost): LocoSourceLike {
+function locoSourceOf(host: MineflayerDriverHost): LocoSourceLike {
   return host as LocoSourceLike;
 }
 
@@ -51,7 +51,7 @@ export function createLocomotion(host: MineflayerDriverHost, bot: MineflayerBotL
 }
 
 /** driver.workPose() is built by WorldGeometry.pose, which always fills width/height/eyeHeight. */
-export function isGeometryPose(value: WorkPoseLike): value is WorkPoseLike & GeometryPose {
+function isGeometryPose(value: WorkPoseLike): value is WorkPoseLike & GeometryPose {
   return typeof value.width === 'number' && typeof value.height === 'number' && typeof value.eyeHeight === 'number';
 }
 
@@ -67,7 +67,7 @@ export function isItemLike(value: SlotItemLike | null | undefined): value is Slo
   return value != null && (value.enchants == null || Array.isArray(value.enchants)) && (value.nbt == null || isRecord(value.nbt));
 }
 
-export function isRawEnchantList(value: unknown): value is ReadonlyArray<RawEnchantLike> {
+function isRawEnchantList(value: unknown): value is ReadonlyArray<RawEnchantLike> {
   return Array.isArray(value) && value.every(isRecord);
 }
 

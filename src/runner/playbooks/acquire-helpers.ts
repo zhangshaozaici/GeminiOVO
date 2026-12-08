@@ -59,6 +59,7 @@ interface RecipeLike {
 interface McLike {
   observe(opts: Record<string, unknown>): Promise<SnapshotLike & WindowViewLike>;
   find(opts: Record<string, unknown>): Promise<Array<{ pos: Pos }> & { recipes?: RecipeLike[] }>;
+  move?: (opts: Record<string, unknown>) => Promise<ReceiptLike & { reached?: boolean; pos?: Pos }>;
   window?: (opts: Record<string, unknown>) => Promise<ReceiptLike>;
   use?: (opts: Record<string, unknown>) => Promise<ReceiptLike>;
 }
@@ -85,6 +86,7 @@ interface CoreHelpersLike {
   tierToPickaxe(tier: number): string;
   isLogItemName(name: unknown): boolean;
   sweepDrops(opts: Record<string, unknown>): Promise<{ fatal?: string; effects?: string; snap?: SnapshotLike; swept: number }>;
+  moveSafeOrThroughDoor?: (target: Pos, opts?: Record<string, unknown>) => Promise<ReceiptLike & { reached?: boolean; pos?: Pos }>;
   dist3(a: Pos, b: Pos): number;
   floorPos(p: Pos | undefined): Pos;
   cellKey(x: number, y: number, z: number): string;
@@ -263,6 +265,7 @@ interface CraftOpts {
   extraPulls?: ExtraPullSpec[];
   allowCraft?: boolean;
   craftFn?: (itemName: string, qty: number) => Promise<CraftResult>;
+  placedStations?: Array<{ pos: Pos; item: string }>;
   [key: string]: unknown;
 }
 
@@ -318,8 +321,25 @@ export function createAcquireHelpers(
   const ensureCraftingTable = async (snapArg?: SnapshotLike, opts: CraftOpts = {}): Promise<CraftResult> => {
     const activeMc = opts.mc ?? mc;
     let snap = snapArg ?? await activeMc.observe({ what: 'state' });
-    const existing = await activeMc.find({ kind: 'blocks', name: 'crafting_table', radius: opts.radius ?? 4, limit: 1 });
-    if (existing.length > 0) return { ok: true, pos: existing[0].pos, snap };
+    const searchRadius = opts.radius ?? 20;
+    const rawExisting = await activeMc.find({ kind: 'blocks', name: 'crafting_table', radius: searchRadius, limit: 6 });
+    const existing = Array.isArray(rawExisting)
+      ? [...rawExisting].filter((t) => t?.pos).sort((a, b) => (snap.pos ? dist3(snap.pos, a.pos) - dist3(snap.pos, b.pos) : 0))
+      : [];
+    for (const cand of existing) {
+      if (!snap.pos || dist3(snap.pos, cand.pos) <= 3.8) return { ok: true, pos: cand.pos, snap };
+      if (typeof activeMc.move !== 'function') continue;
+      let mv = await activeMc.move({ work: { op: 'use', targets: [floorPos(cand.pos)] }, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 8000 });
+      if (classifyReceipt(mv).isUnknown) return { ok: false, fatal: true, reason: 'unconfirmed_effect', effects: 'unknown', snap };
+      if (!mv?.reached && mv?.reason === 'no_path' && typeof core.moveSafeOrThroughDoor === 'function') {
+        mv = await core.moveSafeOrThroughDoor(cand.pos, { near: cand.pos, range: 3.5, snap });
+        if (classifyReceipt(mv).isUnknown) return { ok: false, fatal: true, reason: 'unconfirmed_effect', effects: 'unknown', snap };
+      }
+      if (mv?.reached) {
+        snap = mv.pos ? { ...snap, pos: mv.pos } : await activeMc.observe({ what: 'state' });
+        return { ok: true, pos: cand.pos, snap };
+      }
+    }
     if (opts.allowPlaceTable === false) return { ok: false, reason: 'needs_crafting_table', snap };
     const ingCheck = typeof opts.isIngredientAllowed === 'function' ? opts.isIngredientAllowed : null;
     if (countItem(snap, 'crafting_table') < 1 && opts.allowCraftTable && craft) {
@@ -334,7 +354,11 @@ export function createAcquireHelpers(
     }
     if (countItem(snap, 'crafting_table') < 1) return { ok: false, reason: 'missing_crafting_table', snap };
     if (!craft) return { ok: false, reason: 'craft_helpers_missing', snap };
-    return craft.placeStation('crafting_table', snap, opts);
+    const placed = await craft.placeStation('crafting_table', snap, opts);
+    if (placed.ok && placed.placed && placed.pos && Array.isArray(opts.placedStations)) {
+      opts.placedStations.push({ pos: placed.pos, item: 'crafting_table' });
+    }
+    return placed;
   };
 
   const makeIngredientFilter = (
@@ -389,7 +413,7 @@ export function createAcquireHelpers(
     const short = !recipe || Object.entries(recipe.ingredients ?? {}).some(([ing, qty]) => countItem(snap, ing) < qty * count);
     if (short && opts.prepWood && craft) {
       const useStation = useTableFlag && opts.ensureTable !== false;
-      const table = useStation && (await activeMc.find({ kind: 'blocks', name: 'crafting_table', radius: 4, limit: 1 })).length > 0;
+      const table = useStation && (await activeMc.find({ kind: 'blocks', name: 'crafting_table', radius: opts.radius ?? 20, limit: 1 })).length > 0;
       const placeTable = useStation && opts.allowPlaceTable !== false && (opts.allowCraftTable !== false || countItem(snap, 'crafting_table') > 0);
       const yieldCount = recipe?.yield ?? craft.dependencyRecipes(baseTarget, snap.inventory ?? {})[0]?.yield ?? 1;
       const buildPlan = () => craft.makeCraftPlan(baseTarget, count * yieldCount, snap.inventory, {
@@ -420,6 +444,9 @@ export function createAcquireHelpers(
           ? await craft.placeStation(step.place, snap, { ...opts, mc: activeMc })
           : await craft.runCraftWin(activeMc, snap, step.item ?? '', step.count ?? 1, Boolean(step.useTable), counter, 'dependency_craft_failed');
         if (!applied.ok) return { ...applied, snap: applied.snap ?? snap };
+        if (step.place && applied.placed && applied.pos && Array.isArray(opts.placedStations)) {
+          opts.placedStations.push({ pos: applied.pos, item: step.place });
+        }
         snap = applied.snap ?? snap;
       }
       recipe = await findRecipe();
@@ -427,11 +454,13 @@ export function createAcquireHelpers(
     if ((opts.ensureTable ?? opts.useTable) && useTableFlag && (recipe?.requiresTable || !recipe)) {
       const tbl = await ensureCraftingTable(snap, {
         mc: activeMc,
+        radius: opts.radius ?? 20,
         allowPlaceTable: opts.allowPlaceTable !== false,
         allowCraftTable: opts.allowCraftTable !== false,
         isIngredientAllowed: ingAllowed,
         craftCounter: counter,
         tolerateMissingFloor: opts.tolerateMissingFloor ?? true,
+        placedStations: opts.placedStations,
       });
       if (tbl.snap) snap = tbl.snap;
       if (tbl.fatal || (!tbl.ok && (!recipe || recipe.requiresTable))) {
@@ -484,119 +513,77 @@ export function createAcquireHelpers(
 
     let matches: (n: string) => boolean;
     let rankOf: (n: string) => number;
-    let craftCandidates: string[] = [];
+    let cands: string[] = [];
     if (kind === 'tool') {
-      const minTier = Math.max(1, req.minTier ?? 0, req.item ? cat.pickaxeTier(req.item) : 0);
-      matches = (n) => cat.pickaxeTier(n) >= minTier;
+      const mt = Math.max(1, req.minTier ?? 0, req.item ? cat.pickaxeTier(req.item) : 0);
+      matches = (n) => cat.pickaxeTier(n) >= mt;
       rankOf = (n) => cat.pickaxeTier(n);
-      craftCandidates = req.item && cat.pickaxeTier(req.item) >= minTier
+      cands = req.item && cat.pickaxeTier(req.item) >= mt
         ? [req.item]
-        : tiers([[minTier <= 4 && diamondAuthorized, 'diamond_pickaxe'], [minTier <= 3 && allowIronCraft, 'iron_pickaxe'], [minTier <= 2, 'stone_pickaxe'], [minTier <= 1, 'wooden_pickaxe']]);
-      if (!craftCandidates.length) craftCandidates = [tierToPickaxe(minTier)];
+        : tiers([[mt <= 4 && diamondAuthorized, 'diamond_pickaxe'], [mt <= 3 && allowIronCraft, 'iron_pickaxe'], [mt <= 2, 'stone_pickaxe'], [mt <= 1, 'wooden_pickaxe']]);
+      if (!cands.length) cands = [tierToPickaxe(mt)];
     } else if (kind === 'armor') {
-      const slot = req.slot ?? '';
-      const minRank = Math.max(1, req.minRank ?? 1);
-      const piece = armorPiece[slot];
-      matches = (n) => cat.armorSlotFor(n) === slot && cat.armorRank(n) >= minRank;
-      rankOf = (n) => (cat.armorSlotFor(n) === slot ? cat.armorRank(n) : 0);
-      if (piece) {
-        craftCandidates = tiers([[diamondAuthorized, `diamond_${piece}`], [allowIronCraft, `iron_${piece}`], [true, `leather_${piece}`]])
-          .filter((n) => cat.armorRank(n) >= minRank);
-      }
+      const sl = req.slot ?? '', mr = Math.max(1, req.minRank ?? 1), pc = armorPiece[sl];
+      matches = (n) => cat.armorSlotFor(n) === sl && cat.armorRank(n) >= mr;
+      rankOf = (n) => (cat.armorSlotFor(n) === sl ? cat.armorRank(n) : 0);
+      if (pc) cands = tiers([[diamondAuthorized, `diamond_${pc}`], [allowIronCraft, `iron_${pc}`], [true, `leather_${pc}`]]).filter((n) => cat.armorRank(n) >= mr);
     } else if (kind === 'weapon') {
-      const minRank = Math.max(0.1, req.minRank ?? 0.1);
-      matches = (n) => cat.weaponRank(n) >= minRank;
+      const mr = Math.max(0.1, req.minRank ?? 0.1);
+      matches = (n) => cat.weaponRank(n) >= mr;
       rankOf = (n) => cat.weaponRank(n);
-      craftCandidates = tiers([[diamondAuthorized, 'diamond_sword'], [allowIronCraft, 'iron_sword'], [true, 'stone_sword'], [true, 'wooden_sword']])
-        .filter((n) => cat.weaponRank(n) >= minRank);
+      cands = tiers([[diamondAuthorized, 'diamond_sword'], [allowIronCraft, 'iron_sword'], [true, 'stone_sword'], [true, 'wooden_sword']]).filter((n) => cat.weaponRank(n) >= mr);
     } else if (kind === 'shield') {
       matches = (n) => n === 'shield';
       rankOf = (n) => (n === 'shield' ? 1 : 0);
-      craftCandidates = ['shield'];
+      cands = ['shield'];
     } else if (kind === 'food') {
       const foods = cat.SAFE_FOODS_RANKED;
       matches = (n) => foods.includes(stripNs(n));
-      rankOf = (n) => {
-        const idx = foods.indexOf(stripNs(n));
-        return idx < 0 ? 0 : foods.length - idx;
-      };
-      craftCandidates = ['bread'];
+      rankOf = (n) => { const idx = foods.indexOf(stripNs(n)); return idx < 0 ? 0 : foods.length - idx; };
+      cands = ['bread'];
     } else {
       matches = typeof req.match === 'function' ? req.match : (n) => n === req.item;
       rankOf = typeof req.rank === 'function' ? req.rank : (n) => (matches(n) ? 1 : 0);
-      craftCandidates = req.item ? [req.item] : [];
+      cands = req.item ? [req.item] : [];
     }
 
-    const reserve = opts.minDurability ?? 0;
-    const goodWear = (s: InventorySlot) => !reserve || core.durabilityLeft(s) >= reserve;
-    let liveGear: InventorySlot[] | null = null;
-    let liveArmor: InventorySlot[] | null = null;
+    const resv = opts.minDurability ?? 0, goodWear = (s: InventorySlot) => !resv || core.durabilityLeft(s) >= resv;
+    let lg: InventorySlot[] | null = null, la: InventorySlot[] | null = null;
     const refreshGear = async () => {
-      const carriesGear = Object.keys(snap.inventory ?? {}).some((name) => matches(name) && Number.isFinite(core.durabilityLeft({ name }))) ||
-        Object.values(snap.equipment ?? {}).some((name) => typeof name === 'string' && matches(name) && Number.isFinite(core.durabilityLeft({ name })));
-      if (!reserve || !carriesGear) return;
-      const view = await activeMc.observe({ what: 'window' });
-      if (Array.isArray(view?.playerSlots)) {
-        liveGear = [...view.playerSlots, ...(view.armorSlots ?? [])];
-        liveArmor = view.armorSlots ?? [];
-      }
+      const hasG = Object.keys(snap.inventory ?? {}).some((n) => matches(n) && Number.isFinite(core.durabilityLeft({ name: n }))) ||
+        Object.values(snap.equipment ?? {}).some((n) => typeof n === 'string' && matches(n) && Number.isFinite(core.durabilityLeft({ name: n })));
+      if (!resv || !hasG) return;
+      const v = await activeMc.observe({ what: 'window' });
+      if (Array.isArray(v?.playerSlots)) { lg = [...v.playerSlots, ...(v.armorSlots ?? [])]; la = v.armorSlots ?? []; }
     };
-    const armorSlotIdx: Readonly<Record<string, number>> = { head: 5, torso: 6, legs: 7, feet: 8 };
-    const isEquippedWorn = (name: string, eqSlot: string) => {
-      if (!liveGear) return false;
-      if (Object.hasOwn(armorSlotIdx, eqSlot)) {
-        const wornSlot = (liveArmor ?? []).find((s) => s.slot === armorSlotIdx[eqSlot] && s.name === name);
-        return Boolean(wornSlot && !goodWear(wornSlot));
-      }
-      if (eqSlot === 'offhand') {
-        const off = liveGear.find((s) => s.slot === 45 && s.name === name);
-        return Boolean(off && !goodWear(off));
-      }
-      return liveGear.some((s) => s.slot >= 9 && s.slot <= 44 && s.name === name && !goodWear(s));
+    const aIdx: Readonly<Record<string, number>> = { head: 5, torso: 6, legs: 7, feet: 8 };
+    const wornEq = (n: string, es: string) => {
+      if (!lg) return false;
+      if (Object.hasOwn(aIdx, es)) { const w = (la ?? []).find((s) => s.slot === aIdx[es] && s.name === n); return Boolean(w && !goodWear(w)); }
+      if (es === 'offhand') { const o = lg.find((s) => s.slot === 45 && s.name === n); return Boolean(o && !goodWear(o)); }
+      return lg.some((s) => s.slot >= 9 && s.slot <= 44 && s.name === n && !goodWear(s));
     };
     const inspectCarried = (s: SnapshotLike | null | undefined) => {
-      const eq = s?.equipment ?? {};
-      const inv = s?.inventory ?? {};
-      let bestItem: string | null = null;
-      let bestRank = -1;
-      let bestSource: string | null = null;
-      let bestSlot: number | undefined;
-      let totalMatching = 0;
-      const eqSlots = kind === 'armor' ? [req.slot ?? ''] : kind === 'shield' ? ['offhand', 'hand'] : ['hand'];
-      for (const es of eqSlots) {
-        const eqName = eq[es];
-        if (!eqName || !matches(eqName) || isEquippedWorn(eqName, es)) continue;
-        const r = rankOf(eqName);
-        if (r > bestRank) {
-          bestRank = r;
-          bestItem = eqName;
-          bestSource = 'equipment';
-          bestSlot = undefined;
+      const eq = s?.equipment ?? {}, inv = s?.inventory ?? {};
+      let bItem: string | null = null, bRank = -1, bSrc: string | null = null, bSlot: number | undefined, tot = 0;
+      const eqs = kind === 'armor' ? [req.slot ?? ''] : kind === 'shield' ? ['offhand', 'hand'] : ['hand'];
+      for (const es of eqs) {
+        const en = eq[es];
+        if (!en || !matches(en) || wornEq(en, es)) continue;
+        const r = rankOf(en);
+        if (r > bRank) { bRank = r; bItem = en; bSrc = 'equipment'; bSlot = undefined; }
+      }
+      for (const [n, c] of Object.entries(inv)) {
+        if (c > 0 && matches(n)) {
+          const bm = lg ? lg.filter((sl) => sl.slot >= 9 && sl.slot <= 44 && sl.name === n) : null;
+          const sp = bm?.find((sl) => goodWear(sl)) ?? null;
+          if (bm && bm.length > 0 && !sp) continue;
+          tot += c;
+          const r = rankOf(n);
+          if (r > bRank) { bRank = r; bItem = n; bSrc = 'inventory'; bSlot = sp?.slot; }
         }
       }
-      for (const [name, c] of Object.entries(inv)) {
-        if (c > 0 && matches(name)) {
-          const bagMatches = liveGear ? liveGear.filter((sl) => sl.slot >= 9 && sl.slot <= 44 && sl.name === name) : null;
-          const spare = bagMatches?.find((sl) => goodWear(sl)) ?? null;
-          if (bagMatches && bagMatches.length > 0 && !spare) continue;
-          totalMatching += c;
-          const r = rankOf(name);
-          if (r > bestRank) {
-            bestRank = r;
-            bestItem = name;
-            bestSource = 'inventory';
-            bestSlot = spare?.slot;
-          }
-        }
-      }
-      return {
-        satisfied: minSatisfied === 1 ? bestItem !== null : totalMatching >= minSatisfied,
-        item: bestItem,
-        source: bestSource,
-        rank: bestRank,
-        totalMatching,
-        ...(bestSlot !== undefined && { slot: bestSlot }),
-      };
+      return { satisfied: minSatisfied === 1 ? bItem !== null : tot >= minSatisfied, item: bItem, source: bSrc, rank: bRank, totalMatching: tot, ...(bSlot !== undefined && { slot: bSlot }) };
     };
 
     await refreshGear();
@@ -625,220 +612,130 @@ export function createAcquireHelpers(
     }
 
     if (container && opts.allowChestSearch !== false && typeof activeMc.use === 'function' && typeof activeMc.window === 'function') {
-      const {
-        discoverStorageContainers,
-        withContainerWindow,
-        resolveExactPartnerPos,
-        findWindowDestSlot,
-        extractWindowMovedCount,
-        applyWindowDeltas,
-        windowCapacityFor,
-        canonicalChestKey,
-        STORAGE_WINDOW_FAMILIES,
-      } = container;
-      const chestRadius = Math.min(MAX_CHEST_SEARCH_RADIUS, Math.max(1, opts.chestSearchRadius ?? 16));
-      const maxChestPeeks = Math.min(MAX_BLIND_CHEST_PEEKS, Math.max(0, opts.maxChestPeeks ?? MAX_BLIND_CHEST_PEEKS));
-      const negativeCacheTtlMs = typeof opts.negativeCacheTtlMs === 'number' && Number.isFinite(opts.negativeCacheTtlMs)
-        ? Math.max(0, opts.negativeCacheTtlMs)
-        : NEGATIVE_CACHE_TTL_MS;
-      const peeksUsed = opts.peeksUsed ?? { count: 0 };
-      const checkedChests: Map<string, InventorySlot[]> = opts.checkedChests instanceof Map
-        ? opts.checkedChests
+      const { discoverStorageContainers: dsc, withContainerWindow: wcw, resolveExactPartnerPos: rpp, findWindowDestSlot: fds, extractWindowMovedCount: ewm, applyWindowDeltas: awd, windowCapacityFor: wcf, canonicalChestKey: cck, STORAGE_WINDOW_FAMILIES: sf } = container;
+      const cRad = Math.min(MAX_CHEST_SEARCH_RADIUS, Math.max(1, opts.chestSearchRadius ?? 16));
+      const maxP = Math.min(MAX_BLIND_CHEST_PEEKS, Math.max(0, opts.maxChestPeeks ?? MAX_BLIND_CHEST_PEEKS));
+      const negTtl = typeof opts.negativeCacheTtlMs === 'number' && Number.isFinite(opts.negativeCacheTtlMs) ? Math.max(0, opts.negativeCacheTtlMs) : NEGATIVE_CACHE_TTL_MS;
+      const peeks = opts.peeksUsed ?? { count: 0 };
+      const chk: Map<string, InventorySlot[]> = opts.checkedChests instanceof Map ? opts.checkedChests
         : (opts.checkedChests instanceof Set ? new Map([...opts.checkedChests].map((k) => [k, []])) : new Map());
-      const skipPartnerKeys = new Set<string>();
-      const visitedCanonicalKeys = new Set<string>();
-      const isFreshNeg = (mem: RememberedContainer | null | undefined) => {
-        if (!mem || mem.stale) return false;
-        const ts = mem.observedAt ?? mem.updatedAt;
-        return typeof ts === 'number' && Number.isFinite(ts) && (Date.now() - ts) <= negativeCacheTtlMs;
+      const skipP = new Set<string>(), visC = new Set<string>();
+      const freshNeg = (m: RememberedContainer | null | undefined) => {
+        if (!m || m.stale) return false;
+        const ts = m.observedAt ?? m.updatedAt;
+        return typeof ts === 'number' && Number.isFinite(ts) && (Date.now() - ts) <= negTtl;
       };
-      const { entries: discovered, rememberedByKey } = await discoverStorageContainers(activeMc, {
-        snap, radius: chestRadius, limit: 12, includeNearby: peeksUsed.count < maxChestPeeks,
-      });
-
-      const knownWithItem: ChestCandidate[] = [];
-      const knownPosKeys = new Set<string>();
-      const blindCandidates: ChestCandidate[] = [];
-      const addKnown = (
-        pos: Pos,
-        key: string,
-        matched: InventorySlot[],
-        distance: number,
-        block: string,
-        partnerPos: Pos | null,
-        canonicalKey: string,
-        isPrimary = 0,
-      ) => {
-        knownPosKeys.add(key);
-        knownWithItem.push({
-          pos, key, isBlindPeek: false, bestRank: Math.max(...matched.map((it) => rankOf(it.name))),
-          distance, block, partnerPos, canonicalKey, isPrimary,
-        });
+      const { entries: disc, rememberedByKey: remMap } = await dsc(activeMc, { snap, radius: cRad, limit: 12, includeNearby: peeks.count < maxP });
+      const known: ChestCandidate[] = [], kKeys = new Set<string>(), blind: ChestCandidate[] = [];
+      const addK = (pos: Pos, key: string, ms: InventorySlot[], distance: number, block: string, partnerPos: Pos | null, canonicalKey: string, isPrimary = 0) => {
+        kKeys.add(key);
+        known.push({ pos, key, isBlindPeek: false, bestRank: Math.max(...ms.map((it) => rankOf(it.name))), distance, block, partnerPos, canonicalKey, isPrimary });
       };
-      for (const e of discovered) {
-        const slots = checkedChests.has(e.key) ? checkedChests.get(e.key) : (e.mem?.items ?? []);
-        const matched = (slots ?? []).filter((it) => it && matches(it.name) && (it.count ?? 1) > 0);
-        if (matched.length > 0) addKnown(e.pos, e.key, matched, e.distance, e.block, e.partnerPos, e.canonicalKey, e.isPrimaryRemembered ? 1 : 0);
-        else if (peeksUsed.count < maxChestPeeks && !checkedChests.has(e.key) && !isFreshNeg(e.mem)) {
-          blindCandidates.push({
-            pos: e.pos, key: e.key, isBlindPeek: true, bestRank: 0, distance: e.distance,
-            block: e.block, partnerPos: e.partnerPos, canonicalKey: e.canonicalKey, isPrimary: 0,
-          });
-        }
+      for (const e of disc) {
+        const sl = chk.has(e.key) ? chk.get(e.key) : (e.mem?.items ?? []);
+        const ms = (sl ?? []).filter((it) => it && matches(it.name) && (it.count ?? 1) > 0);
+        if (ms.length) addK(e.pos, e.key, ms, e.distance, e.block, e.partnerPos, e.canonicalKey, e.isPrimaryRemembered ? 1 : 0);
+        else if (peeks.count < maxP && !chk.has(e.key) && !freshNeg(e.mem)) blind.push({ pos: e.pos, key: e.key, isBlindPeek: true, bestRank: 0, distance: e.distance, block: e.block, partnerPos: e.partnerPos, canonicalKey: e.canonicalKey, isPrimary: 0 });
       }
-      for (const [ck, cachedSlots] of checkedChests.entries()) {
-        if (knownPosKeys.has(ck) || !Array.isArray(cachedSlots)) continue;
-        const matched = cachedSlots.filter((it) => it && matches(it.name) && (it.count ?? 1) > 0);
-        if (!matched.length) continue;
-        const [cx, cy, cz] = ck.split(',').map(Number);
-        const pos = { x: cx, y: cy, z: cz };
-        const mem = rememberedByKey.get(ck) ?? null;
-        const pp = mem?.partnerPos ? floorPos(mem.partnerPos) : null;
-        addKnown(pos, ck, matched, snap?.pos ? dist3(snap.pos, pos) : 0, mem?.containerType ?? 'chest', pp, canonicalChestKey(pos, pp), 1);
+      for (const [ck, csl] of chk.entries()) {
+        if (kKeys.has(ck) || !Array.isArray(csl)) continue;
+        const ms = csl.filter((it) => it && matches(it.name) && (it.count ?? 1) > 0);
+        if (!ms.length) continue;
+        const [cx, cy, cz] = ck.split(',').map(Number), pos = { x: cx, y: cy, z: cz }, m = remMap.get(ck) ?? null, pp = m?.partnerPos ? floorPos(m.partnerPos) : null;
+        addK(pos, ck, ms, snap?.pos ? dist3(snap.pos, pos) : 0, m?.containerType ?? 'chest', pp, cck(pos, pp), 1);
       }
-      knownWithItem.sort((a, b) => (b.bestRank - a.bestRank) || (a.distance - b.distance) || (b.isPrimary - a.isPrimary));
-
-      const candidateChests = [...knownWithItem, ...blindCandidates];
-      const closeFailure = (r: WithWindowResult): AcquireResult => ({
-        ok: false, fatal: r.closeUnconfirmed === true, closeBlocked: r.closeBlocked,
-        closeUnconfirmed: r.closeUnconfirmed, reason: r.closeReason, effects: r.closeEffects, snap,
-      });
-
+      known.sort((a, b) => (b.bestRank - a.bestRank) || (a.distance - b.distance) || (b.isPrimary - a.isPrimary));
+      const cands = [...known, ...blind];
+      const closeFail = (r: WithWindowResult): AcquireResult => ({ ok: false, fatal: r.closeUnconfirmed === true, closeBlocked: r.closeBlocked, closeUnconfirmed: r.closeUnconfirmed, reason: r.closeReason, effects: r.closeEffects, snap });
       const winApi = activeMc.window;
-      for (const cand of candidateChests) {
-        if (skipPartnerKeys.has(cand.key) || (cand.canonicalKey && visitedCanonicalKeys.has(cand.canonicalKey))) continue;
-        if (cand.isBlindPeek && (peeksUsed.count >= maxChestPeeks || checkedChests.has(cand.key))) continue;
-        let chestFatal = false;
-        let chestUnreconciled = false;
-        let cachedAfter: Map<number, InventorySlot> | null = null;
-        let resolvedPartnerPos: Pos | null = null;
-        let withdrewAny = false;
-        const winRes = await withContainerWindow(
+      for (const cand of cands) {
+        if (skipP.has(cand.key) || (cand.canonicalKey && visC.has(cand.canonicalKey))) continue;
+        if (cand.isBlindPeek && (peeks.count >= maxP || chk.has(cand.key))) continue;
+        let cFatal = false, cUnrec = false, afterM: Map<number, InventorySlot> | null = null, rppPos: Pos | null = null, took = false;
+        const wr = await wcw(
           cand.pos,
-          { mc: activeMc, snap, maxDist: 3.8, approachRange: 3, route: 'safe', acceptFamilies: STORAGE_WINDOW_FAMILIES, onOpened: () => { if (cand.isBlindPeek) peeksUsed.count++; } },
+          { mc: activeMc, snap, maxDist: 3.8, approachRange: 3, route: 'safe', acceptFamilies: sf, onOpened: () => { if (cand.isBlindPeek) peeks.count++; } },
           async (win, { opened, fenceArgs }) => {
-            const afterMap = new Map<number, InventorySlot>(
-              (win.containerSlots ?? []).filter((s) => s && s.count > 0).map((s) => [s.slot, { ...s }])
-            );
-            cachedAfter = afterMap;
-            const invStart = win.inventoryStart ?? (win.isPlayerInventory ? 9 : 27);
-            resolvedPartnerPos = await resolveExactPartnerPos(activeMc, cand.pos, invStart, cand.block, cand.partnerPos, opened, win);
-            visitedCanonicalKeys.add(canonicalChestKey(cand.pos, resolvedPartnerPos));
-            if (resolvedPartnerPos) skipPartnerKeys.add(cellKey(resolvedPartnerPos.x, resolvedPartnerPos.y, resolvedPartnerPos.z));
+            const am = new Map<number, InventorySlot>((win.containerSlots ?? []).filter((s) => s && s.count > 0).map((s) => [s.slot, { ...s }]));
+            afterM = am;
+            const iS = win.inventoryStart ?? (win.isPlayerInventory ? 9 : 27);
+            rppPos = await rpp(activeMc, cand.pos, iS, cand.block, cand.partnerPos, opened, win);
+            visC.add(cck(cand.pos, rppPos));
+            if (rppPos) skipP.add(cellKey(rppPos.x, rppPos.y, rppPos.z));
             else if (cand.partnerPos) {
-              const stalePk = cellKey(cand.partnerPos.x, cand.partnerPos.y, cand.partnerPos.z);
-              for (const other of candidateChests) {
-                if (other.key === stalePk) {
-                  other.partnerPos = null;
-                  other.canonicalKey = other.key;
-                }
-              }
+              const sk = cellKey(cand.partnerPos.x, cand.partnerPos.y, cand.partnerPos.z);
+              for (const o of cands) if (o.key === sk) { o.partnerPos = null; o.canonicalKey = o.key; }
             }
-            const usedPlayer = new Map<number, InventorySlot>(
-              (win.playerSlots ?? []).filter((s) => s && s.slot >= 9 && s.slot <= 44).map((s) => [playerWindowSlot(s, invStart), { ...s }])
-            );
-            let chestPartial = false;
-            const withdrawSlot = async (cSlot: InventorySlot, qty: number): Promise<number> => {
-              const limit = cSlot.stackSize ?? cSlot.maxStackSize ?? getCatalog().maxStackSizeFor(cSlot.name);
-              const dst = findWindowDestSlot(usedPlayer, invStart, invStart + 36, cSlot, limit);
+            const uP = new Map<number, InventorySlot>((win.playerSlots ?? []).filter((s) => s && s.slot >= 9 && s.slot <= 44).map((s) => [playerWindowSlot(s, iS), { ...s }]));
+            let cPart = false;
+            const takeS = async (cs: InventorySlot, qty: number): Promise<number> => {
+              const lim = cs.stackSize ?? cs.maxStackSize ?? getCatalog().maxStackSizeFor(cs.name);
+              const dst = fds(uP, iS, iS + 36, cs, lim);
               if (dst < 0) return 0;
-              const cur = usedPlayer.get(dst);
-              const quick = qty >= cSlot.count && windowCapacityFor(usedPlayer, invStart, invStart + 36, cSlot) >= cSlot.count;
-              const take = quick ? cSlot.count : Math.min(cSlot.count, qty, (cur?.stackSize ?? cur?.maxStackSize ?? limit) - (cur?.count ?? 0));
-              if (take <= 0) return 0;
-              const w = await winApi(
-                quick
-                  ? { action: 'quickMove', slot: cSlot.slot, ...fenceArgs }
-                  : { action: 'move', from: cSlot.slot, to: dst, count: take, ...fenceArgs }
-              );
-              const proof = classifyReceipt(w);
-              if (proof.isUnknown) { chestFatal = true; return -1; }
-              if (proof.isNotSent || (w?.status !== 'ok' && w?.status !== 'partial')) return 0;
-              const moved = extractWindowMovedCount(w, cSlot.slot, cSlot.count, dst, { invStart, direction: 'to_player', itemName: cSlot.name, sourceItem: cSlot });
-              chestPartial = proof.isPartial || w.status === 'partial';
-              if (moved === 0 && w.changedSlots?.length) {
-                chestPartial = chestUnreconciled = true;
-                return 0;
-              }
-              if (moved > 0) {
-                withdrewAny = true;
-                if (!applyWindowDeltas(usedPlayer, invStart, invStart + 36, w)) {
-                  if (quick) {
-                    const fresh = await activeMc.observe({ what: 'window' });
-                    usedPlayer.clear();
-                    for (const slot of fresh?.playerSlots ?? []) {
-                      if (slot.slot >= 9 && slot.slot <= 44) usedPlayer.set(playerWindowSlot(slot, invStart), slot);
-                    }
-                  } else {
-                    usedPlayer.set(dst, { ...cSlot, count: (cur?.count ?? 0) + moved });
-                  }
+              const cur = uP.get(dst), qk = qty >= cs.count && wcf(uP, iS, iS + 36, cs) >= cs.count;
+              const tk = qk ? cs.count : Math.min(cs.count, qty, (cur?.stackSize ?? cur?.maxStackSize ?? lim) - (cur?.count ?? 0));
+              if (tk <= 0) return 0;
+              const w = await winApi(qk ? { action: 'quickMove', slot: cs.slot, ...fenceArgs } : { action: 'move', from: cs.slot, to: dst, count: tk, ...fenceArgs });
+              const pr = classifyReceipt(w);
+              if (pr.isUnknown) { cFatal = true; return -1; }
+              if (pr.isNotSent || (w?.status !== 'ok' && w?.status !== 'partial')) return 0;
+              const mv = ewm(w, cs.slot, cs.count, dst, { invStart: iS, direction: 'to_player', itemName: cs.name, sourceItem: cs });
+              cPart = pr.isPartial || w.status === 'partial';
+              if (mv === 0 && w.changedSlots?.length) { cPart = cUnrec = true; return 0; }
+              if (mv > 0) {
+                took = true;
+                if (!awd(uP, iS, iS + 36, w)) {
+                  if (qk) {
+                    const fr = await activeMc.observe({ what: 'window' });
+                    uP.clear();
+                    for (const sl of fr?.playerSlots ?? []) if (sl.slot >= 9 && sl.slot <= 44) uP.set(playerWindowSlot(sl, iS), sl);
+                  } else uP.set(dst, { ...cs, count: (cur?.count ?? 0) + mv });
                 }
-                const left = cSlot.count - moved;
-                if (left <= 0) afterMap.delete(cSlot.slot);
-                else afterMap.set(cSlot.slot, { ...cSlot, count: left });
+                const lf = cs.count - mv;
+                if (lf <= 0) am.delete(cs.slot); else am.set(cs.slot, { ...cs, count: lf });
               }
-              return moved;
+              return mv;
             };
-            let stillNeed = needCount === 1 ? 1 : Math.max(0, needCount - inspectCarried(snap).totalMatching);
-            for (const cSlot of (win.containerSlots ?? []).filter((s) => s && s.count > 0 && matches(s.name) && goodWear(s)).sort((a, b) => rankOf(b.name) - rankOf(a.name))) {
-              if (stillNeed <= 0 || chestFatal || chestPartial) break;
-              const moved = await withdrawSlot(cSlot, stillNeed);
-              if (moved < 0) break;
-              if (moved > 0) {
-                stillNeed = Math.max(0, stillNeed - moved);
+            let need = needCount === 1 ? 1 : Math.max(0, needCount - inspectCarried(snap).totalMatching);
+            for (const cs of (win.containerSlots ?? []).filter((s) => s && s.count > 0 && matches(s.name) && goodWear(s)).sort((a, b) => rankOf(b.name) - rankOf(a.name))) {
+              if (need <= 0 || cFatal || cPart) break;
+              const mv = await takeS(cs, need);
+              if (mv < 0) break;
+              if (mv > 0) {
+                need = Math.max(0, need - mv);
                 for (const ex of (Array.isArray(opts.extraPulls) ? opts.extraPulls : [])) {
-                  if (ex?.matches?.(cSlot.name)) {
-                    const r = ex.rankOf ? ex.rankOf(cSlot.name) : 1;
-                    if (Number.isFinite(r)) ex.minBestRank = Math.max(ex.minBestRank ?? 0, r);
-                  }
+                  if (ex?.matches?.(cs.name)) { const r = ex.rankOf ? ex.rankOf(cs.name) : 1; if (Number.isFinite(r)) ex.minBestRank = Math.max(ex.minBestRank ?? 0, r); }
                 }
               }
             }
-            for (const ex of (!chestFatal && !chestPartial && Array.isArray(opts.extraPulls) ? opts.extraPulls : [])) {
-              if (chestFatal || chestPartial || typeof ex?.matches !== 'function') continue;
-              const em = [...afterMap.values()]
-                .filter((s) => s && s.count > 0 && ex.matches!(s.name))
-                .sort((a, b) => (ex.rankOf?.(b.name) ?? 0) - (ex.rankOf?.(a.name) ?? 0));
+            for (const ex of (!cFatal && !cPart && Array.isArray(opts.extraPulls) ? opts.extraPulls : [])) {
+              if (cFatal || cPart || typeof ex?.matches !== 'function') continue;
+              const em = [...am.values()].filter((s) => s && s.count > 0 && ex.matches!(s.name)).sort((a, b) => (ex.rankOf?.(b.name) ?? 0) - (ex.rankOf?.(a.name) ?? 0));
               if (!em.length) continue;
-              const top = em[0];
-              const tr = ex.rankOf ? ex.rankOf(top.name) : 1;
+              const top = em[0], tr = ex.rankOf ? ex.rankOf(top.name) : 1;
               if (typeof ex.minBestRank === 'number' && Number.isFinite(ex.minBestRank) && tr <= ex.minBestRank) continue;
-              const moved = await withdrawSlot(top, Math.max(1, ex.count ?? 1));
-              if (moved < 0) break;
-              if (moved > 0 && Number.isFinite(tr)) ex.minBestRank = Math.max(ex.minBestRank ?? 0, tr);
+              const mv = await takeS(top, Math.max(1, ex.count ?? 1));
+              if (mv < 0) break;
+              if (mv > 0 && Number.isFinite(tr)) ex.minBestRank = Math.max(ex.minBestRank ?? 0, tr);
             }
           }
         );
-        if (winRes.fatal) return { ok: false, fatal: true, reason: winRes.reason, effects: winRes.effects, snap };
-        const markVisited = (k: string, val: InventorySlot[]) => {
-          checkedChests.set(k, val);
-          if (opts.checkedChests instanceof Set) opts.checkedChests.add(cand.key);
-        };
-        if (cachedAfter !== null) {
-          const arr = [...(cachedAfter as Map<number, InventorySlot>).values()];
-          markVisited(cand.key, arr);
-          if (resolvedPartnerPos !== null) {
-            const rp = resolvedPartnerPos as Pos;
-            checkedChests.set(cellKey(rp.x, rp.y, rp.z), arr);
-          }
-        } else if (winRes.reason === 'window_mismatch' || winRes.reason === 'incompatible_window_type') {
-          markVisited(cand.key, []);
-        }
-        if ((winRes.closeUnconfirmed || winRes.closeBlocked) && !winRes.ok) return closeFailure(winRes);
-        if (!winRes.ok) continue;
-        if (chestFatal) return { ok: false, fatal: true, reason: 'unconfirmed_effect', effects: 'unknown', snap };
-        if (withdrewAny) {
-          snap = await activeMc.observe({ what: 'state' });
-          await refreshGear();
-        } else if (winRes.snap) {
-          snap = winRes.snap;
-        }
-        if (winRes.closeUnconfirmed || winRes.closeBlocked) return closeFailure(winRes);
-        if (chestUnreconciled) return { ok: false, reason: 'window_move_unreconciled', effects: 'partial', snap };
-        const afterChest = inspectCarried(snap);
-        if (afterChest.satisfied) {
-          return { ok: true, source: 'chest', item: afterChest.item, slot: afterChest.slot, chestPos: cand.pos, snap };
-        }
+        if (wr.fatal) return { ok: false, fatal: true, reason: wr.reason, effects: wr.effects, snap };
+        const markV = (k: string, val: InventorySlot[]) => { chk.set(k, val); if (opts.checkedChests instanceof Set) opts.checkedChests.add(cand.key); };
+        if (afterM !== null) {
+          const arr = [...(afterM as Map<number, InventorySlot>).values()];
+          markV(cand.key, arr);
+          if (rppPos !== null) { const rp = rppPos as Pos; chk.set(cellKey(rp.x, rp.y, rp.z), arr); }
+        } else if (wr.reason === 'window_mismatch' || wr.reason === 'incompatible_window_type') markV(cand.key, []);
+        if ((wr.closeUnconfirmed || wr.closeBlocked) && !wr.ok) return closeFail(wr);
+        if (!wr.ok) continue;
+        if (cFatal) return { ok: false, fatal: true, reason: 'unconfirmed_effect', effects: 'unknown', snap };
+        if (took) { snap = await activeMc.observe({ what: 'state' }); await refreshGear(); }
+        else if (wr.snap) snap = wr.snap;
+        if (wr.closeUnconfirmed || wr.closeBlocked) return closeFail(wr);
+        if (cUnrec) return { ok: false, reason: 'window_move_unreconciled', effects: 'partial', snap };
+        const ac = inspectCarried(snap);
+        if (ac.satisfied) return { ok: true, source: 'chest', item: ac.item, slot: ac.slot, chestPos: cand.pos, snap };
       }
     }
 
@@ -846,11 +743,11 @@ export function createAcquireHelpers(
     if (opts.allowCraft === false) lastCraftReason = kind === 'tool' ? 'missing_tool' : 'craft_disabled';
     else if (opts.maxCrafts === 0 || (opts.craftCounter && opts.craftCounter.left <= 0)) {
       lastCraftReason = opts.maxCrafts === 0 ? 'craft_disabled' : 'craft_budget_exhausted';
-    } else if (craftCandidates.length > 0) {
+    } else if (cands.length > 0) {
       const craftFn = typeof opts.craftFn === 'function'
         ? opts.craftFn
         : (itemName: string, qty: number) => craftRecipe(itemName, qty, { ...opts, mc: activeMc, snap, allowDiamondCraft: diamondAuthorized });
-      for (const cand of craftCandidates) {
+      for (const cand of cands) {
         if (cand.startsWith('diamond_') && !diamondAuthorized) {
           lastCraftReason = 'diamond_craft_requires_approval';
           continue;

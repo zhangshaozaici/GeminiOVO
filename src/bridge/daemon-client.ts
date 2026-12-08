@@ -115,7 +115,6 @@ export interface StdioMetricsBatch {
 }
 
 export interface CompactEnvelope {
-  full_runtime_state?: string;
   anchor_rev?: number;
   [key: string]: unknown;
 }
@@ -190,6 +189,8 @@ export class DaemonClient {
   _heartbeatInFlight: boolean;
   deliveredReceipts: DeliveredReceipt[];
   deliveredQuerySeqs: Set<number>;
+  private _confirmedReceipts: Set<string>;
+  private _confirmedQuerySeqs: Set<number>;
   stateAck: StateAckRecord | null;
   cachedFullStates: Map<string, string>;
   pendingStdio: { frames: number; chars: number; bytes: number };
@@ -266,6 +267,8 @@ export class DaemonClient {
     this._heartbeatInFlight = false;
     this.deliveredReceipts = [];
     this.deliveredQuerySeqs = new Set();
+    this._confirmedReceipts = new Set();
+    this._confirmedQuerySeqs = new Set();
     this.stateAck = null;
     this.cachedFullStates = new Map();
     this.pendingStdio = { frames: 0, chars: 0, bytes: 0 };
@@ -497,8 +500,6 @@ export class DaemonClient {
     const gen = ++this.sessionGen;
     const handshake = new AbortController();
     this.handshakeAbort = handshake;
-    this.deliveredReceipts = [];
-    this.deliveredQuerySeqs.clear();
     this.stateAck = null;
     this.opening = (async () => {
       let deadline = Date.now() + this.attachRetryMs;
@@ -633,12 +634,15 @@ export class DaemonClient {
         this.pendingBridgeTiming=[];
         this.lastBridgeJobId=null;
         this.lastBridgeRequestId=null;
+        this.deliveredReceipts=[];
+        this.deliveredQuerySeqs.clear();
+        this._confirmedReceipts.clear();
+        this._confirmedQuerySeqs.clear();
         this.cachedFullStates.clear();
       }
       this.daemonInstanceId = instance;
       this.attachment = attachment;
       this.token = token;
-      this.deliveredReceipts = [];
       this.stateAck = null;
       this.cachedFullStates.clear();
       if (gen > 1) {
@@ -670,13 +674,17 @@ export class DaemonClient {
     return this.opening;
   }
 
-  invalidate(gen: number): void {
+  invalidate(gen: number, { preservePendingAcks = false }: { preservePendingAcks?: boolean } = {}): void {
     if (gen!==this.sessionGen) return;
     this._stopHeartbeat();
     this.lifetime?.abort();
     this.lifetime=this.token=this.attachment=null;
-    this.deliveredReceipts=[];
-    this.deliveredQuerySeqs.clear();
+    if (!preservePendingAcks) {
+      this.deliveredReceipts=[];
+      this.deliveredQuerySeqs.clear();
+      this._confirmedReceipts.clear();
+      this._confirmedQuerySeqs.clear();
+    }
     this.stateAck=null;
     this.cachedFullStates.clear();
   }
@@ -693,6 +701,8 @@ export class DaemonClient {
     ) {
       return false;
     }
+    const key = `${daemon_instance_id}|${job_id}|${final_event_seq}`;
+    if (this._confirmedReceipts.has(key)) return true;
     const exists=this.deliveredReceipts.some(
       r=>r.daemon_instance_id===daemon_instance_id && r.job_id===job_id && r.final_event_seq===final_event_seq
     );
@@ -712,6 +722,7 @@ export class DaemonClient {
     if (this.closed || !this.token || !this.daemonInstanceId || attachGen!==this.sessionGen) return;
     for (const seq of seqs) {
       if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq<1) continue;
+      if (this._confirmedQuerySeqs.has(seq)) continue;
       this.deliveredQuerySeqs.add(seq);
       if (this.deliveredQuerySeqs.size>512) this.deliveredQuerySeqs.delete(Math.min(...this.deliveredQuerySeqs));
     }
@@ -871,7 +882,7 @@ export class DaemonClient {
           reason: lostReason,
         });
       }
-      this.invalidate(gen);
+      this.invalidate(gen, { preservePendingAcks: !this.closed });
     }
   }
 
@@ -891,7 +902,8 @@ export class DaemonClient {
       ['recall', 'world_get', 'project_status', 'knowledge_search'].includes(action) ||
       (action === 'commitments' && (!args?.op || args.op === 'list'))
     );
-    const read = path === '/metrics' || name === 'status' || name === 'get_events' || isReadOnlyMemory;
+    const isReadOnlyBlueprint = name === 'blueprint' && ['list', 'inspect', 'materials'].includes(action);
+    const read = path === '/metrics' || name === 'status' || name === 'get_events' || isReadOnlyMemory || isReadOnlyBlueprint;
     const targetlessStop = name === 'stop' && args?.job_id === undefined && args?.plan_id === undefined;
     const keyId =
       path === '/call' && (name === 'say' || name === 'run_script') &&
@@ -926,20 +938,28 @@ export class DaemonClient {
       let payload: Record<string, unknown> = data;
       const useCompact = path === '/call' && this.desktopCompact && (name === 'run_script' || name === 'get_events' || name === 'status');
       const useStateAck = path === '/call' && this.desktopCompact && (name === 'run_script' || name === 'get_events');
+      const includeReceiptSource = path === '/call';
       const includeDelivered = path === '/call' && name === 'get_events' && this.deliveredReceipts.length > 0;
       const includeDeliveredQueries = path === '/call' && (name === 'run_script' || name === 'get_events') && this.deliveredQuerySeqs.size > 0;
       const stdioBatch = this.takeStdioMetrics();
-      if (useCompact || includeDelivered || includeDeliveredQueries || stdioBatch) {
-        payload = { ...data };
-        if (includeDelivered) {
-          payload._delivered = this.deliveredReceipts.map(({ daemon_instance_id, job_id, final_event_seq }) => ({
+      const sentReceipts = includeDelivered
+        ? this.deliveredReceipts.map(({ daemon_instance_id, job_id, final_event_seq }) => ({
             daemon_instance_id,
             job_id,
             final_event_seq,
-          }));
+          }))
+        : null;
+      const sentQuerySeqs = includeDeliveredQueries ? [...this.deliveredQuerySeqs] : null;
+      if (includeReceiptSource || useCompact || sentReceipts || sentQuerySeqs || stdioBatch) {
+        payload = { ...data };
+        if (includeReceiptSource) {
+          payload._receipt_source = this.receiptSource;
         }
-        if (includeDeliveredQueries) {
-          payload._delivered_query_seqs = [...this.deliveredQuerySeqs];
+        if (sentReceipts) {
+          payload._delivered = sentReceipts;
+        }
+        if (sentQuerySeqs) {
+          payload._delivered_query_seqs = sentQuerySeqs;
         }
         if (useCompact) {
           payload._desktop_compact = true;
@@ -961,6 +981,28 @@ export class DaemonClient {
       try {
         const res = await this.post(path, payload, signal);
         if (keyId) this.dispatchedKeys.delete(keyId);
+        // Trim locally buffered acknowledgements strictly after Daemon HTTP 200 confirmation.
+        if (sentReceipts && this.daemonInstanceId === instance) {
+          const ackedSet = new Set(sentReceipts.map((r) => `${r.daemon_instance_id}|${r.job_id}|${r.final_event_seq}`));
+          for (const key of ackedSet) {
+            this._confirmedReceipts.add(key);
+            if (this._confirmedReceipts.size > 512) {
+              this._confirmedReceipts.delete(this._confirmedReceipts.values().next().value!);
+            }
+          }
+          this.deliveredReceipts = this.deliveredReceipts.filter(
+            (r) => !ackedSet.has(`${r.daemon_instance_id}|${r.job_id}|${r.final_event_seq}`),
+          );
+        }
+        if (sentQuerySeqs && this.daemonInstanceId === instance) {
+          for (const seq of sentQuerySeqs) {
+            this.deliveredQuerySeqs.delete(seq);
+            this._confirmedQuerySeqs.add(seq);
+            if (this._confirmedQuerySeqs.size > 512) {
+              this._confirmedQuerySeqs.delete(this._confirmedQuerySeqs.values().next().value!);
+            }
+          }
+        }
         if (res && typeof res === 'object' && '_compact_envelope' in res) {
           const { _compact_envelope: envelope, ...cleanRes } = res;
           if (envelope && typeof envelope === 'object') {
@@ -1003,8 +1045,9 @@ export class DaemonClient {
           (errCode === E.INTERRUPTED && (!this.token || gen !== this.sessionGen || this.lifetime?.signal.aborted ||
             name === 'get_events' || errMsg.startsWith('Receipt transport closed')));
         if (!lost || signal?.aborted || this.closed) throw err;
-        this.invalidate(gen);
-        if (attempt || (!read && ['say', 'run_script'].includes(name) && !args?.request_id)) {
+        const willRetry = !attempt && !(!read && ['say', 'run_script'].includes(name) && !args?.request_id);
+        this.invalidate(gen, { preservePendingAcks: willRetry });
+        if (!willRetry) {
           throw err;
         }
         this._emitDiagnostic('reconnect_retry', {

@@ -10,3 +10,4 @@ export * from './profile-store.js';
 export * from './mission-supervisor.js';
 export * from './memory-store.js';
 export * from './project-manager.js';
+export * from './blueprint-manager.js';

@@ -10,7 +10,7 @@ import {
 import type { NavEdgeLike, StancePos } from './types.js';
 
 export const SEGMENT_EDGES = 32;
-export const SEGMENT_CUTS = 6;
+const SEGMENT_CUTS = 6;
 
 export type PrefixStanceLike = StancePos;
 
@@ -107,7 +107,7 @@ export function classifyPrefixEdge(p: PrefixEdgeLike, spec: PrefixSpecLike) {
   };
 }
 
-export function waterPrefixMargin(
+function waterPrefixMargin(
   moves: PrefixMovesLike | null | undefined,
   path: readonly PrefixEdgeLike[] | null | undefined,
   node: PrefixNodeLike | null | undefined
@@ -265,8 +265,9 @@ export function evaluatePrefixSegment<
     }
     if (tail.medium !== 'ground' || (moves.landingSafe && !moves.landingSafe(tail))) return null;
     witness = { kind: 'witnessed_cut', ...(to && { to }) };
-  } else if (to) {
-    witness = { ...witness, to };
+  } else {
+    if (witness.kind !== 'portal' && !tailProgressed) return null;
+    if (to) witness = { ...witness, to };
   }
 
   const air = waterPrefixMargin(moves, path, node);

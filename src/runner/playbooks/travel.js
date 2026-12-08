@@ -25,7 +25,11 @@ export function journeyEditDefaults(intent) {
 
 export async function run(params = {}, ctx = {}) {
   const { mc, helpers, budget } = ctx;
-  const fail = (opts = {}) => helpers.failReceipt({ playbook: 'travel', ...opts });
+  const fail = (opts = {}) => helpers.failReceipt({
+    playbook: 'travel',
+    ...(opts.reason === 'paused_by_reflex' && { status: 'checkpoint' }),
+    ...opts,
+  });
   const intent = params.intent;
   const mode = params.mode ?? (
     params.follow || intent === 'escort' ? 'follow'
@@ -95,7 +99,7 @@ export async function run(params = {}, ctx = {}) {
         const proof = recordJourney(r);
         if (!proof.isUnknown && (!r || (r.reached && !isPoint(r.pos)))) return { reason: 'unsupported_goal' };
         return r;
-      });
+      }, { allowPartial: true });
       const proof = helpers.classifyReceipt(move);
       if (proof.isReflexPause) deadline += Math.max(0, Date.now() - legT0);
       if (proof.isUnknown || proof.isReflexPause || move.reached || move.reason === 'oscillation_loop' || move.diagnosis?.code === 'oscillation_loop' || !(helpers.canContinueEditLeg(move, caps) || RETRYABLE_ENTITY_REASONS.has(move.reason))) break;
@@ -166,11 +170,11 @@ export async function run(params = {}, ctx = {}) {
       if (typeof mc.find === 'function') {
         const waters = await mc.find({ kind: 'blocks', name: 'water', radius: 5, limit: 8 }).catch(() => []);
         if (Array.isArray(waters) && waters.length > 0) {
-          waters.sort((a, b) => horizontal(a.pos, dest) - horizontal(b.pos, dest));
+          waters.sort((a, b) => helpers.dist3(snap.pos, a.pos) - helpers.dist3(snap.pos, b.pos));
           waterCell = waters[0].pos;
         }
       }
-      const placed = await mc.use({ via: 'block', held: boatItem, aim: { pos: waterCell, normal: { x: 0, y: 1, z: 0 } } });
+      const placed = await mc.use({ via: 'block', held: boatItem, aim: { pos: waterCell, normal: { x: 0, y: 1, z: 0 } }, autoApproach: true });
       const pProof = helpers.classifyReceipt(placed);
       if (pProof.isUnknown) return fail({ ...helpers.mutationFailure(placed, 'boat_place_unconfirmed'), snap });
       if (pProof.isNotSent || (placed?.status !== 'ok' && placed?.status !== 'partial')) return fail({ reason: placed?.reason ?? 'boat_place_failed', snap });
@@ -183,7 +187,7 @@ export async function run(params = {}, ctx = {}) {
     snap = await mc.observe({ what: 'state' });
     if (!snap.inVehicle && !snap.vehicle) return fail({ reason: 'boat_board_not_confirmed', effects: 'partial', snap });
     let reached = false, stagnant = 0, prevDist = horizontal(snap.pos, dest);
-    for (let s = 0; s < 40 && Date.now() < deadline; s++) {
+    for (let s = 0; s < 600 && Date.now() < deadline && !budget?.nearLimit?.(4, 8); s++) {
       if (prevDist <= Math.max(2, range)) { reached = true; break; }
       const targetYaw = Math.atan2(-(dest.x - snap.pos.x), -(dest.z - snap.pos.z));
       await mc.look({ yaw: targetYaw, pitch: 0, instant: true });
@@ -247,6 +251,14 @@ export async function run(params = {}, ctx = {}) {
         y: Math.round(snap.pos.y + (dest.y - snap.pos.y) * stepFrac),
         z: Math.round(snap.pos.z + (dest.z - snap.pos.z) * stepFrac),
       };
+      if (!isFinal && typeof mc.observe === 'function' && helpers.dist3(snap.pos, wp) <= 46) {
+        const col = [-1, 0, 1, 2, 3].map((dy) => ({ x: wp.x, y: wp.y + dy, z: wp.z })).filter((c) => c.y >= -64 && c.y <= 319);
+        const obs = await mc.observe({ what: 'blocks', positions: col }).catch(() => null);
+        const waterYs = (Array.isArray(obs?.blocks) ? obs.blocks : [])
+          .filter((b) => b?.state === 'known' && (b.block === 'water' || b.block === 'flowing_water'))
+          .map((b) => b.pos.y);
+        if (waterYs.length > 0) wp.y = Math.max(...waterYs);
+      }
       const caps = route === 'safe'
         ? { maxBreak: 0, maxPlace: 0 }
         : helpers.moveEditCaps(remainingEdits());
@@ -373,11 +385,6 @@ export async function run(params = {}, ctx = {}) {
         continue;
       }
 
-      if (step === 0 && match?.pos && snap?.pos && helpers.dist3(snap.pos, match.pos) > 24) {
-        const label = params.player ?? params.name ?? '目标';
-        await helpers.narrate(ctx, 'travel', `我顺着路去找${label}，一会儿见。`, { silent: params.silent });
-      }
-
       const res = await helpers.retryOnReflexPause(async () => {
         totalAttempts++;
         const result = await mc.move({
@@ -394,7 +401,7 @@ export async function run(params = {}, ctx = {}) {
         edits.broken += result?.edits?.broken ?? 0;
         edits.placed += result?.edits?.placed ?? 0;
         return result;
-      });
+      }, { allowPartial: true });
       stepsRan++;
       const proof = helpers.classifyReceipt(res);
       if (proof.isUnknown) return fail({ ...helpers.mutationFailure(res), confirmed: 0, attempts: totalAttempts, edits });
@@ -511,10 +518,6 @@ export async function run(params = {}, ctx = {}) {
     return arrived({ attempts: 0 }, target);
   }
 
-  if (startDist > 24) {
-    await helpers.narrate(ctx, 'travel', `还有大约 ${Math.round(startDist)} 格，我先探探路。`, { silent: params.silent });
-  }
-
   if (intent === 'work_face') {
     const op = params.workOp ?? 'use', block = helpers.floorPos(target);
     const mv = await mc.move({
@@ -603,8 +606,9 @@ export async function run(params = {}, ctx = {}) {
   if (helpers.classifyReceipt(mv).isUnknown) {
     return journeyFailure(mv);
   }
+  const tol = intent === 'exact' ? 0.25 : 0.75;
   const outOfToRange = Boolean(
-    (!near && (params.to || params.returnTo || intent)) && (!snap?.pos || helpers.dist3(snap.pos, target) > range + 0.05)
+    (!near && (params.to || params.returnTo || intent)) && (!snap?.pos || helpers.dist3(snap.pos, target) > range + tol)
   );
   if (!mv?.reached || outOfToRange) {
     return fail({

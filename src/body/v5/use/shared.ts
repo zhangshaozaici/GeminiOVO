@@ -377,7 +377,7 @@ export interface BlockUseSubContext {
 export const DRINKABLE_CONSUMABLES = new Set(['potion', 'milk_bucket', 'honey_bottle']);
 export const MAX_HOLD_MS = 15_000;
 export const WORK_REACH = LIMITS.BUILD_SMALL_MAX_REACH;
-export const PORTAL_SCAN_LIMIT = 441;
+const PORTAL_SCAN_LIMIT = 441;
 export const SHIELD_WARMUP_MS = 250;
 
 export function deactivateBotItem(bot: MineflayerBotLike | null | undefined): void {
@@ -447,14 +447,7 @@ export async function reconcilePlacementSlot(
   });
 }
 
-export function isShieldBlocking(session: ShieldSessionLike | null | undefined, now = Date.now()): boolean {
-  if (!session?.shieldRaised) return false;
-  if (!Number.isFinite(session.shieldRaisedAt)) return true;
-  const warmupMs = Number.isFinite(session.shieldWarmupMs) ? (session.shieldWarmupMs as number) : SHIELD_WARMUP_MS;
-  return now - (session.shieldRaisedAt as number) >= warmupMs;
-}
-
-export const INTERACTABLE_OBJECT_NAMES = new Set([
+const INTERACTABLE_OBJECT_NAMES = new Set([
   'boat',
   'chest_boat',
   'minecart',
@@ -681,7 +674,7 @@ export function isCellOccupiedByEntity(
   pos: Vec3Like,
   state: { stateId?: number; name?: string; properties?: UnknownRecord }
 ): boolean {
-  return Boolean(Reflect.apply(occupiedByEntity, undefined, [driver, pos, state]));
+  return occupiedByEntity(driver, pos, state);
 }
 
 export function findOccupiedFootprintCell(driver: UseDriverLike, footprint: PlacementFootprintEntry[]): Vec3Like | null {
@@ -940,7 +933,7 @@ export function authorizeWriteCells(
   return null;
 }
 
-export const CHEST_PARTNER_OFFSETS = Object.freeze({
+const CHEST_PARTNER_OFFSETS = Object.freeze({
   north: Object.freeze({ left: [1, 0, 0], right: [-1, 0, 0] }),
   south: Object.freeze({ left: [-1, 0, 0], right: [1, 0, 0] }),
   west: Object.freeze({ left: [0, 0, -1], right: [0, 0, 1] }),
@@ -1008,12 +1001,12 @@ export async function tryApproachUse(
   goal: unknown,
   approachTimeoutMs: number,
   { targetPos = null, normal = null }: { targetPos?: Vec3Like | null; normal?: Vec3Like | null } = {}
-): Promise<boolean> {
-  if (typeof driver.runNavigation !== 'function' || !goal) return false;
+): Promise<{ reached: boolean; reason?: string }> {
+  if (typeof driver.runNavigation !== 'function' || !goal) return { reached: false };
   if (targetPos && !hasExposedSurface(rawTerrainOf(driver), targetPos, { normal, eye: eyePosOf(op.bot) })) {
-    return false;
+    return { reached: false, reason: 'out_of_reach' };
   }
-  const searchTimeoutMs = Math.min(700, approachTimeoutMs);
+  const searchTimeoutMs = Math.min(1500, approachTimeoutMs);
   try {
     const nav = await driver.runNavigation(
       goal,
@@ -1021,13 +1014,16 @@ export async function tryApproachUse(
       deriveOperationContext(op, { timeoutMs: approachTimeoutMs })
     );
     op.guard();
-    return Boolean(nav?.reached);
+    if (nav?.reached) return { reached: true };
+    const rawReason = typeof nav?.reason === 'string' ? nav.reason : undefined;
+    const reason = rawReason === 'timeout' ? 'move_timeout' : rawReason;
+    return { reached: false, ...(reason ? { reason } : {}) };
   } catch (err: unknown) {
     op.guard();
     const code = errorCode(err);
-    if (code === E.NO_PATH || code === E.TIMEOUT || code === E.OUT_OF_REACH) {
-      return false;
-    }
+    if (code === E.NO_PATH) return { reached: false, reason: 'no_path' };
+    if (code === E.TIMEOUT) return { reached: false, reason: 'move_timeout' };
+    if (code === E.OUT_OF_REACH) return { reached: false, reason: 'out_of_reach' };
     throw err;
   }
 }
@@ -1040,7 +1036,7 @@ export function setSessionShieldState(driver: UseDriverLike | null | undefined, 
 }
 
 export function checkCreeperFusing(entity: EntityLike, data: MinecraftDataLike | null | undefined): boolean {
-  return Boolean(Reflect.apply(isCreeperFusing, undefined, [entity, data ?? null]));
+  return isCreeperFusing(entity, data ?? null);
 }
 
 export function resolveAimPointFromArgs(

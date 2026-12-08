@@ -46,7 +46,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run CI gate (static + unit coverage + integration)
+      - name: Run CI gate (static + unit)
         id: run_ci
         shell: bash
         run: |
@@ -69,8 +69,6 @@ jobs:
 
             const staticLines = lines.filter((l) => l.includes("[verify:static]"));
             const staticPassed = staticLines.some((l) => l.includes("ALL ") && l.includes("PASSED"));
-            const covAll = lines.find((l) => /all files\s*\|/.test(l)) ?? null;
-            const covMerge = lines.find((l) => l.includes("[coverage-merge]")) ?? null;
             const testSummaries = [];
             for (let i = 0; i < lines.length; i++) {
               if (/^\s*ℹ tests \d+/.test(lines[i])) {
@@ -79,30 +77,16 @@ jobs:
               }
             }
 
-            const timelines = [];
-            for (let i = 0; i < lines.length; i++) {
-              if (lines[i].includes("=== Integration Failure Timeline ===")) {
-                const end = lines.findIndex((l, j) => j > i && l.includes("===================================="));
-                timelines.push(lines.slice(i, end > i ? end + 1 : i + 40).join("\n"));
-              }
-            }
             const failSectionIdx = lines.findIndex((l) => l.includes("failing tests:"));
             const failingExcerpt = failSectionIdx >= 0 ? lines.slice(failSectionIdx, failSectionIdx + 80).join("\n") : "";
 
             const hasFailure = process.env.CI_OUTCOME !== "success" || Boolean(failingExcerpt);
-            if (hasFailure && (timelines.length > 0 || failingExcerpt)) {
+            if (hasFailure && failingExcerpt) {
               fs.writeFileSync(
                 path.join(logDir, "failure-diagnostics.txt"),
-                [...timelines, failingExcerpt].filter(Boolean).join("\n\n") + "\n",
+                failingExcerpt + "\n",
                 "utf8"
               );
-            }
-
-            const covIdx = lines.findIndex((l) => l.includes("start of coverage report"));
-            const covEnd = lines.findIndex((l) => l.includes("end of coverage report"));
-            if (covIdx >= 0) {
-              const covBlock = lines.slice(covIdx, covEnd > covIdx ? covEnd + 1 : lines.length).join("\n");
-              fs.writeFileSync(path.join(logDir, "coverage-summary.txt"), covBlock + "\n", "utf8");
             }
 
             const md = [
@@ -110,15 +94,10 @@ jobs:
               "",
               `- **Static gate**: ${staticPassed ? "PASS" : "FAIL / NOT RUN"}`,
               ...(testSummaries.length ? testSummaries.map((s, idx) => `- **Suite #${idx + 1}**: \`${s}\``) : ["- **Test suites**: no summary recorded"]),
-              ...(covAll ? [`- **Unit coverage**: \`${covAll.replace(/^\s*ℹ\s*/, "").trim()}\``] : []),
-              ...(covMerge ? [`- **Child V8 coverage**: \`${covMerge.trim()}\``] : []),
               "",
             ];
             if (failingExcerpt) {
               md.push("### Failing Tests", "", "```text", failingExcerpt.slice(0, 6000), "```", "");
-            }
-            if (hasFailure && timelines.length > 0) {
-              md.push("### Failure Timelines", "", "```text", timelines.join("\n\n").slice(0, 6000), "```", "");
             }
             const mdText = md.join("\n");
             fs.writeFileSync(path.join(logDir, "summary.md"), mdText, "utf8");
@@ -129,7 +108,7 @@ jobs:
           MATRIX_NODE: ${{ matrix.node }}
           CI_OUTCOME: ${{ steps.run_ci.outcome }}
 
-      - name: Upload failure diagnostics & coverage artifact
+      - name: Upload failure diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
         with:

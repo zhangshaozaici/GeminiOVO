@@ -5,6 +5,7 @@
     "moduleResolution": "NodeNext",
     "allowJs": true,
     "checkJs": true,
+    "allowUnreachableCode": false,
     "strict": false,
     "noImplicitAny": false,
     "noEmit": true,

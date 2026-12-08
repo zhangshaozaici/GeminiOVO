@@ -201,16 +201,17 @@ export async function executeExplicitBlockPlace(
   };
 
   let hit = tryPlaceHit(willSneak, false);
+  let approachReason: string | undefined;
   if (!hit && autoApproach) {
     if (op.softYieldSignal?.aborted) return blocked('yielded_to_owner');
-    await tryApproachUse(
+    const approachRes = await tryApproachUse(
       driver,
       op,
       Goals.reachFace([placePos], 'place', terrain, {
         allowSupport: effectiveAllowSupport,
         ...hitOpts,
         sneak: willSneak,
-        jump: false,
+        jump: true,
         leash: buildApproachLeash(bot, placePos),
       }),
       approachTimeoutMs,
@@ -219,6 +220,7 @@ export async function executeExplicitBlockPlace(
         normal: explicitNormal && !spec.inPlaceMerge ? explicitNormal : null,
       }
     );
+    approachReason = approachRes.reason;
     if (op.softYieldSignal?.aborted) return blocked('yielded_to_owner');
     hit = tryPlaceHit(willSneak, false);
   }
@@ -237,14 +239,14 @@ export async function executeExplicitBlockPlace(
       }) ?? tryPlaceHit(true, Boolean(prevHit.jumping));
     if (!resampled && autoApproach) {
       if (op.softYieldSignal?.aborted) return blocked('yielded_to_owner');
-      await tryApproachUse(
+      const sneakApproach = await tryApproachUse(
         driver,
         op,
         Goals.reachFace([placePos], 'place', terrain, {
           allowSupport: effectiveAllowSupport,
           ...hitOpts,
           sneak: true,
-          jump: false,
+          jump: true,
           leash: buildApproachLeash(bot, placePos),
         }),
         approachTimeoutMs,
@@ -253,12 +255,16 @@ export async function executeExplicitBlockPlace(
           normal: explicitNormal && !spec.inPlaceMerge ? explicitNormal : null,
         }
       );
+      if (sneakApproach.reason) approachReason = sneakApproach.reason;
       if (op.softYieldSignal?.aborted) return blocked('yielded_to_owner');
       resampled = tryPlaceHit(true, false) ?? tryPlaceHit(true, true);
     }
     hit = resampled;
   }
-  if (!hit) return blocked('out_of_reach');
+  if (!hit) {
+    const reason = approachReason === 'no_path' || approachReason === 'move_timeout' ? approachReason : 'out_of_reach';
+    return blockedHere(reason);
+  }
   preOcc = findOccupiedCell();
   if (preOcc) return blocked('occupied_by_entity', { pos: preOcc });
   if (hit.support && !sameCell(hit.support, targetPos) && !fpCells.some((c) => sameCell(c, hit.support))) {

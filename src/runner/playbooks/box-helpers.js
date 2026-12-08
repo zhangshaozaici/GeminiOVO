@@ -1,7 +1,7 @@
 const AIR_BLOCKS = new Set(['air', 'cave_air', 'void_air']);
 const NON_SOLID_PASSABLE = new Set([
   'air', 'cave_air', 'void_air',
-  'short_grass', 'tall_grass', 'grass', 'fern', 'large_fern', 'dead_bush',
+  'tall_grass', 'grass', 'fern', 'large_fern', 'dead_bush',
   'dandelion', 'poppy', 'blue_orchid', 'allium', 'azure_bluet', 'oxeye_daisy',
   'cornflower', 'lily_of_the_valley', 'sugar_cane', 'vine', 'glow_lichen',
   'torch', 'wall_torch', 'soul_torch', 'soul_wall_torch', 'snow',

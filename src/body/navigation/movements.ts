@@ -11,7 +11,7 @@ import type { ChangesAabb } from './terrain.js';
 import { computeLocalEditSignature, localEditSignature, StanceGraph, stanceCenter, stanceKey } from './stance-graph.js';
 import { elevationCorridor, groundCorridor, jumpCorridor } from './corridor.js';
 import type { JumpCorridorResult } from './corridor.js';
-import { MiningCache, admitDigExpansion, admitDigFast, admitDigWithQuote, breakable, checkAdjacentDigSafety } from './dig-admission.js';
+import { MiningCache, breakable } from './dig-admission.js';
 import {
   EMPTY_MAP,
   EDIT_HORIZON,
@@ -20,30 +20,20 @@ import {
   MAX_DOOR_USES,
   NO_AFFECTED_CELLS,
   WATER_ENTRY_PENALTY_MS,
-  adjacent,
   directions,
-  doorCells,
   elevationOrLevel,
   goalWantsHigher,
-  miningEstimate,
   naturalScaffolds,
-  naturalWaterLanding,
-  navigationMiningTools,
   routeSpec,
-  safeClearance,
   shaftExit,
-  shoreFoothold,
   spend,
   stance,
-  startMove,
-  toolAdmits,
 } from './route-policy.js';
 import type { NaturalWaterLandingResult, NavigationToolBudget } from './route-policy.js';
-import { dryDrop, groundCandidates, parkourEdges, stableOutlet, terrainEdges } from './ground-moves.js';
+import { dryDrop, groundCandidates, stableOutlet, terrainEdges } from './ground-moves.js';
 import { clearanceEdit, cutEdges, digPrice, lowerShaft } from './edit-moves.js';
 import { bridgeEdge, construction, finishMacro, shoreEdges, verticalAscentEdge } from './vertical-moves.js';
 import type { BridgeMacro, BridgeStackOption, ProvedBridgeMacro } from './bridging.js';
-import type { ParkourMacro } from './parkour.js';
 import type {
   AvoidDropLike,
   DenialRecord,
@@ -71,26 +61,11 @@ import type {
 } from './types.js';
 
 export {
-  MiningCache,
-  admitDigExpansion,
-  admitDigFast,
-  admitDigWithQuote,
   breakable,
-  checkAdjacentDigSafety,
-  adjacent,
   naturalScaffolds,
   EDIT_HORIZON,
-  FASTEST_BLOCKS_PER_MS,
-  safeClearance,
   routeSpec,
-  startMove,
-  shoreFoothold,
-  naturalWaterLanding,
   EntityIndex,
-  doorCells,
-  toolAdmits,
-  miningEstimate,
-  navigationMiningTools,
   shaftExit,
 };
 
@@ -103,38 +78,28 @@ function computeEdgeSignature(
   t: TerrainViewLike,
   from: Vec3Like,
   to: Vec3Like,
-  parkour: ParkourMacro | undefined,
   occupied: boolean,
   dig: readonly Vec3Like[],
   place: readonly Vec3Like[],
 ): string {
-  let fromSig = '';
-  if (!parkour) {
-    if (moves._sigFrom !== from || moves._sigTerrain !== t) {
-      moves._sigFrom = from;
-      moves._sigTerrain = t;
-      const fx = from.x, fy = from.y, fz = from.z;
-      const atXYZ = typeof t.atXYZ === 'function';
-      const s0 = (atXYZ ? t.atXYZ!(fx, fy - 1, fz) : t.at({ x: fx, y: fy - 1, z: fz })).stateId ?? '?';
-      const s1 = (atXYZ ? t.atXYZ!(fx, fy, fz) : t.at(from)).stateId ?? '?';
-      const s2 = (atXYZ ? t.atXYZ!(fx, fy + 1, fz) : t.at({ x: fx, y: fy + 1, z: fz })).stateId ?? '?';
-      const s3 = (atXYZ ? t.atXYZ!(fx, fy + 2, fz) : t.at({ x: fx, y: fy + 2, z: fz })).stateId ?? '?';
-      moves._fromSig = s0 + '/' + s1 + '/' + s2 + '/' + s3 + '>';
-    }
-    fromSig = moves._fromSig;
-  }
-  let geometry: string;
-  if (parkour?.signature != null) {
-    geometry = parkour.signature;
-  } else {
-    const tx = to.x, ty = to.y, tz = to.z;
+  if (moves._sigFrom !== from || moves._sigTerrain !== t) {
+    moves._sigFrom = from;
+    moves._sigTerrain = t;
+    const fx = from.x, fy = from.y, fz = from.z;
     const atXYZ = typeof t.atXYZ === 'function';
-    const t0 = (atXYZ ? t.atXYZ!(tx, ty - 1, tz) : t.at({ x: tx, y: ty - 1, z: tz })).stateId ?? '?';
-    const t1 = (atXYZ ? t.atXYZ!(tx, ty, tz) : t.at(to)).stateId ?? '?';
-    const t2 = (atXYZ ? t.atXYZ!(tx, ty + 1, tz) : t.at({ x: tx, y: ty + 1, z: tz })).stateId ?? '?';
-    const t3 = (atXYZ ? t.atXYZ!(tx, ty + 2, tz) : t.at({ x: tx, y: ty + 2, z: tz })).stateId ?? '?';
-    geometry = fromSig + t0 + '/' + t1 + '/' + t2 + '/' + t3;
+    const s0 = (atXYZ ? t.atXYZ!(fx, fy - 1, fz) : t.at({ x: fx, y: fy - 1, z: fz })).stateId ?? '?';
+    const s1 = (atXYZ ? t.atXYZ!(fx, fy, fz) : t.at(from)).stateId ?? '?';
+    const s2 = (atXYZ ? t.atXYZ!(fx, fy + 1, fz) : t.at({ x: fx, y: fy + 1, z: fz })).stateId ?? '?';
+    const s3 = (atXYZ ? t.atXYZ!(fx, fy + 2, fz) : t.at({ x: fx, y: fy + 2, z: fz })).stateId ?? '?';
+    moves._fromSig = s0 + '/' + s1 + '/' + s2 + '/' + s3 + '>';
   }
+  const tx = to.x, ty = to.y, tz = to.z;
+  const atXYZ = typeof t.atXYZ === 'function';
+  const t0 = (atXYZ ? t.atXYZ!(tx, ty - 1, tz) : t.at({ x: tx, y: ty - 1, z: tz })).stateId ?? '?';
+  const t1 = (atXYZ ? t.atXYZ!(tx, ty, tz) : t.at(to)).stateId ?? '?';
+  const t2 = (atXYZ ? t.atXYZ!(tx, ty + 1, tz) : t.at({ x: tx, y: ty + 1, z: tz })).stateId ?? '?';
+  const t3 = (atXYZ ? t.atXYZ!(tx, ty + 2, tz) : t.at({ x: tx, y: ty + 2, z: tz })).stateId ?? '?';
+  const geometry = moves._fromSig + t0 + '/' + t1 + '/' + t2 + '/' + t3;
   return geometry + (occupied ? '#entity' : '') + ((dig.length || place.length) ? '#' + moves.stockRevision : '');
 }
 
@@ -149,7 +114,6 @@ export interface NavEdgeSpec {
   cost: number;
   outlet: StancePos | Vec3Like | undefined;
   occupied: boolean;
-  parkour: ParkourMacro | undefined;
   stairJump: JumpCorridorResult | false | null | undefined;
   waterLanding: NaturalWaterLandingResult | null | undefined;
   foothold: FootholdWitness | undefined;
@@ -169,11 +133,11 @@ export interface NavEdgeSpec {
   eagerSignature: string | undefined;
 }
 
-export function createNavEdge(spec: NavEdgeSpec): NavEdge {
+function createNavEdge(spec: NavEdgeSpec): NavEdge {
   return new NavEdge(spec);
 }
 
-export class NavEdge implements NavEdgeInstance {
+class NavEdge implements NavEdgeInstance {
   x: number;
   y: number;
   z: number;
@@ -188,7 +152,6 @@ export class NavEdge implements NavEdgeInstance {
   outlet: StancePos | Vec3Like | undefined;
   from: StancePos & { medium: string };
   occupied: boolean;
-  parkour: ParkourMacro | undefined;
   stairJump: JumpCorridorResult | false | null | undefined;
   waterLanding: NaturalWaterLandingResult | null | undefined;
   foothold: FootholdWitness | undefined;
@@ -234,7 +197,6 @@ export class NavEdge implements NavEdgeInstance {
     this.outlet = spec.outlet;
     this.from = stance(from);
     this.occupied = spec.occupied;
-    this.parkour = spec.parkour;
     this.stairJump = spec.stairJump;
     this.waterLanding = spec.waterLanding;
     this.foothold = spec.foothold;
@@ -282,7 +244,6 @@ export class NavEdge implements NavEdgeInstance {
         this._terrain,
         this._fromRaw,
         this,
-        this.parkour,
         this.occupied,
         this.toBreak,
         this.toPlace,
@@ -339,10 +300,10 @@ export interface NavigationMovementsConfig {
   lockedCells?: { has(key: string): boolean } | null;
   startPos?: Vec3Like | null;
   graph?: StanceGraph;
-  parkourAvailable?: boolean;
   sprintAvailable?: boolean;
   goalKey?: string;
   stockRevision?: string;
+  recentVisits?: ReadonlyMap<string, number> | null;
 }
 
 function resolveDropPos(drop: AvoidDropLike | Vec3Like | null | undefined): Vec3Like | null {
@@ -381,7 +342,6 @@ export class NavigationMovements implements NavigationMovementsHost {
   lockedCells: { has(key: string): boolean } | null | undefined;
   startPos: Vec3Like | null | undefined;
   graph: StanceGraph;
-  parkourAvailable: boolean;
   sprintAvailable: boolean;
   goalKey: string;
   stockRevision: string;
@@ -390,6 +350,7 @@ export class NavigationMovements implements NavigationMovementsHost {
   miningCache: MiningCache<DigPriceCacheEntry>;
   _airBlock: TerrainCellDesc | null;
   waterEntryPenalty: number;
+  recentVisits: ReadonlyMap<string, number> | null;
   preferOpenSky: boolean;
   _worldTopLimit: number;
   _sigFrom: Vec3Like | undefined;
@@ -401,9 +362,6 @@ export class NavigationMovements implements NavigationMovementsHost {
   dryDrop(t: TerrainViewLike, from: Vec3Like, to: Vec3Like): boolean { return dryDrop(t, from, to); }
   terrainEdges(from: InitializedMoveState, t: TerrainViewLike, water: boolean, blockedOut: GroundCandidate[] | null = null): Generator<NavEdgeInstance | null> {
     return terrainEdges(this, from, t, water, blockedOut);
-  }
-  parkourEdges(from: InitializedMoveState, t: TerrainViewLike, opts?: { naturalYielded?: number | null }): Generator<NavEdgeInstance | null> {
-    return parkourEdges(this, from, t, opts);
   }
   stableOutlet(from: InitializedMoveState, to: StancePos, primitive = 'walk'): NavEdgeInstance | null {
     return stableOutlet(this, from, to, primitive);
@@ -442,7 +400,7 @@ export class NavigationMovements implements NavigationMovementsHost {
     terrain, spec, blockPolicy, worldProfile, dimension, memory, entities = new EntityIndex(),
     scaffold, scaffoldCount = Infinity, bridgeSupply = [], avoidDrops = [], placeConfirmTailMs, digConfirmTailMs, confirmedBase, goal, miningCost,
     hasTool, toolBudget, oxygenLevel, airSupply = null, helmet = null, effects = null, lockedCells, startPos, graph = new StanceGraph(terrain),
-    parkourAvailable = true, sprintAvailable = false, goalKey = '', stockRevision = '',
+    sprintAvailable = false, goalKey = '', stockRevision = '', recentVisits = null,
   }: NavigationMovementsConfig) {
     this.terrain = terrain;
     this.spec = spec;
@@ -469,10 +427,10 @@ export class NavigationMovements implements NavigationMovementsHost {
     this.lockedCells = lockedCells;
     this.startPos = startPos;
     this.graph = graph;
-    this.parkourAvailable = parkourAvailable;
     this.sprintAvailable = sprintAvailable;
     this.goalKey = goalKey;
     this.stockRevision = stockRevision;
+    this.recentVisits = recentVisits;
     this.denials = new Map();
     this.overlays = new WeakMap();
     this.miningCache = (memory?.miningCache as MiningCache<DigPriceCacheEntry> | undefined) ?? new MiningCache<DigPriceCacheEntry>();
@@ -741,7 +699,6 @@ export class NavigationMovements implements NavigationMovementsHost {
     const lazyBoxes = opts.lazyBoxes ?? false;
     const primitive = opts.primitive ?? motion;
     const outlet = opts.outlet;
-    const parkour = opts.parkour;
     const stairJump = opts.stairJump;
     const waterLanding = opts.waterLanding;
     const foothold = opts.foothold;
@@ -754,12 +711,12 @@ export class NavigationMovements implements NavigationMovementsHost {
     const cutWitness = opts.cutWitness;
 
     const t = this.terrainFor(from);
-    const occupied = parkour ? this.entities.blocksParkour(parkour) : this.entities.occupies(to, from);
-    if (occupied && (parkour || waterLanding || dig.length || use.length || place.length)) return null;
+    const occupied = this.entities.occupies(to, from);
+    if (occupied && (waterLanding || dig.length || use.length || place.length)) return null;
     const memoryMayHave = Boolean(!from.changes?.size && this.memory && (this.memory.edges ? this.memory.edges.size > 0 : true));
     let eagerSignature: string | undefined;
     if (memoryMayHave) {
-      eagerSignature = computeEdgeSignature(this, t, from, to, parkour, occupied, dig, place);
+      eagerSignature = computeEdgeSignature(this, t, from, to, occupied, dig, place);
       if (this.memory!.has(from, to, eagerSignature, this.goalKey, t)) return null;
     }
     let dropPenalty = 0;
@@ -787,7 +744,38 @@ export class NavigationMovements implements NavigationMovementsHost {
         if (!fromRoofed) surfacePenalty += 600;
       }
     }
-    const cost = Math.max(distance(from, to) / FASTEST_BLOCKS_PER_MS, ms) + (occupied ? 5760 : 0) + dropPenalty + surfacePenalty;
+    let waterDepthPenalty = 0;
+    if (to.medium === 'water' && motion !== 'swim_up') {
+      const tx = Math.floor(to.x), ty = Math.floor(to.y), tz = Math.floor(to.z);
+      const hasAtXYZ = typeof t.atXYZ === 'function';
+      const readBlock = (x: number, y: number, z: number) => (hasAtXYZ ? t.atXYZ!(x, y, z) : t.at({ x, y, z }));
+      const aboveTo = readBlock(tx, ty + 1, tz);
+      const eyeBreathable = typeof t.breathable === 'function'
+        ? t.breathable({ x: tx + 0.5, y: to.y + 1.62, z: tz + 0.5 })
+        : !aboveTo.isWaterVolume;
+      const submerged = Boolean(aboveTo.isWaterVolume || !eyeBreathable);
+      if (motion === 'swim_down') {
+        waterDepthPenalty = submerged ? 720 : 480;
+      } else if (submerged) {
+        let depth = 0;
+        for (let dy = 1; dy <= 4; dy++) {
+          if (readBlock(tx, ty + dy, tz).isWaterVolume) depth++;
+          else break;
+        }
+        waterDepthPenalty = 420 + depth * 120;
+      }
+    }
+    let recentVisitPenalty = 0;
+    if (this.recentVisits?.size) {
+      const vk = `${Math.floor(to.x)},${Math.floor(to.y)},${Math.floor(to.z)}`;
+      const visits = this.recentVisits.get(vk) ?? 0;
+      if (visits > 0) {
+        const targetPt = this.goal?.point;
+        const atGoal = Boolean(targetPt && distance(to, targetPt) <= 1.5);
+        if (!atGoal) recentVisitPenalty = Math.min(4, visits) * 350;
+      }
+    }
+    const cost = Math.max(distance(from, to) / FASTEST_BLOCKS_PER_MS, ms) + (occupied ? 5760 : 0) + dropPenalty + surfacePenalty + waterDepthPenalty + recentVisitPenalty;
     let changes: TrackedChangesMap | null | undefined = from.changes;
     if (updates?.size) {
       changes = PersistentEditMap.extend(changes, updates);
@@ -809,7 +797,6 @@ export class NavigationMovements implements NavigationMovementsHost {
       cost,
       outlet,
       occupied,
-      parkour,
       stairJump,
       waterLanding,
       foothold,
@@ -834,13 +821,10 @@ export class NavigationMovements implements NavigationMovementsHost {
     const from = this.initial(label);
     const t = this.terrainFor(from), water = t.at(from).isWaterVolume;
     const fx = Math.floor(from.x), fy = Math.floor(from.y), fz = Math.floor(from.z);
-    const parkour = this.parkourAvailable && this.spec.allowParkour && this.spec.allowSprint && from.medium === 'ground' && !water;
     if (!this.canEditFrom()) {
-      let naturalYielded = 0;
       for (const edge of this.terrainEdges(from, t, water)) {
-        if (edge) { naturalYielded++; yield edge; }
+        if (edge) yield edge;
       }
-      if (parkour) yield* this.parkourEdges(from, t, { naturalYielded });
       return;
     }
     const blockedCands: GroundCandidate[] = [];
@@ -886,7 +870,6 @@ export class NavigationMovements implements NavigationMovementsHost {
         sources.push(this.construction(from, () => true, { bridge: needBridge, pillar: needPillar }));
       }
     }
-    if (parkour) sources.push(this.parkourEdges(from, t, { naturalYielded }));
     while (sources.length) {
       for (let i = 0; i < sources.length;) {
         const { done, value } = sources[i].next();

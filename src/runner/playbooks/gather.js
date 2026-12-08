@@ -123,20 +123,24 @@ async function recoverDrops(params, ctx) {
   const { mc, helpers: h, budget } = ctx;
   let snap = await mc.observe({ what: 'state' });
   const deathHint = ctx?.runtimeCtx?.lastDeathHint ?? snap?.lastDeathHint ?? null;
+  const explicitGoal = params.net_gain ?? params.count ?? null;
+  const sweepAll = explicitGoal == null;
   if (!params.deathPos && !params.anchor && deathHint?.dimension && snap?.dimension && deathHint.dimension !== snap.dimension) {
     return {
-      status: 'escalate', playbook: 'gather', confirmed: 0, confirmedByItem: {}, remaining: params.net_gain ?? params.count ?? 1,
+      status: 'escalate', playbook: 'gather', confirmed: 0, confirmedByItem: {}, remaining: explicitGoal ?? 0,
       drops: { recovered: 0, vanished: 0, foreign: 0 }, effects: 'confirmed', reason: 'death_in_other_dimension',
     };
   }
   const origin = params.deathPos ?? params.anchor ?? h.runtimePoint(ctx, snap, 'lastDeathHint', 'deathPos') ?? (finitePos(snap?.pos) ? snap.pos : null);
-  const radius = params.radius ?? 12, wanted = params.net_gain ?? params.count ?? 1;
-  const items = new Set(params.items ?? [params.item]);
+  const radius = params.radius ?? 12, wanted = sweepAll ? Infinity : explicitGoal;
+  const rawItems = Array.isArray(params.items) ? params.items.filter(Boolean) : (params.item ? [params.item] : []);
+  const items = rawItems.length > 0 ? new Set(rawItems) : null;
   const quantities = new Map(), drops = { recovered: 0, vanished: 0, foreign: 0 };
-  let confirmed = 0, effects = 'confirmed', lastReason;
+  let confirmed = 0, totalSeen = 0, effects = 'confirmed', lastReason;
   const finish = (reason) => ({
     status: !reason ? 'ok' : ['budget_slice', 'paused_by_reflex'].includes(reason) ? 'checkpoint' : 'escalate',
-    playbook: 'gather', confirmed, confirmedByItem: Object.fromEntries(quantities), remaining: Math.max(0, wanted - confirmed),
+    playbook: 'gather', confirmed, confirmedByItem: Object.fromEntries(quantities),
+    remaining: sweepAll ? Math.max(0, totalSeen - confirmed) : Math.max(0, wanted - confirmed),
     drops, effects, ...(reason && { reason }),
   });
   if (!origin) return finish('missing_death_pos');
@@ -144,11 +148,12 @@ async function recoverDrops(params, ctx) {
   if (!snap.inventory) return finish('inventory_unobserved');
 
   const find = async () => (await mc.find({ kind: 'drops', origin, radius, limit: 24,
-    ...(items.size === 1 && { name: items.values().next().value }) })).filter(d =>
-    Number.isSafeInteger(d?.id) && Number.isSafeInteger(d.count) && d.count > 0 && items.has(d.item) &&
+    ...(items && items.size === 1 && { name: items.values().next().value }) })).filter(d =>
+    Number.isSafeInteger(d?.id) && Number.isSafeInteger(d.count) && d.count > 0 && (!items || items.has(d.item)) &&
     finitePos(d.pos) && h.dist3(d.pos, origin) <= radius);
   const sightings = await find();
   if (!sightings.length) return finish('no_recovery_drops');
+  totalSeen = sightings.reduce((sum, d) => sum + d.count, 0);
   for (const [index, drop] of sightings.entries()) {
     // The initial sighting has a baseline; subsequent drops need two extra reads.
     if (budget?.nearLimit?.(1, index > 0 ? 2 : 0)) return finish('budget_slice');
@@ -166,7 +171,7 @@ async function recoverDrops(params, ctx) {
           quantities.set(drop.item, (quantities.get(drop.item) ?? 0) + credit);
           confirmed += credit;
           drops.recovered++;
-          if (confirmed >= wanted) return finish();
+          if (!sweepAll && confirmed >= wanted) return finish();
         } else {
           drops.vanished++;
         }
@@ -194,15 +199,16 @@ async function recoverDrops(params, ctx) {
         effects = 'unknown';
         return finish('pickup_unverified');
       }
+      snap = after;
       quantities.set(drop.item, (quantities.get(drop.item) ?? 0) + credit);
       confirmed += credit;
       drops.recovered++;
-      if (confirmed >= wanted) return finish();
+      if (!sweepAll && confirmed >= wanted) return finish();
     } else if (['target_missing', 'target_gone', 'target_changed', 'drop_vanished'].includes(move?.reason)) drops.vanished++;
     else lastReason = move?.reason ?? 'pickup_not_collected';
     if (proof.isReflexPause) return finish('paused_by_reflex');
   }
-  return finish(lastReason ?? (drops.foreign ? 'collected_by_other' : drops.vanished ? 'drop_vanished' : 'insufficient_recovery_drops'));
+  return finish(lastReason ?? (drops.foreign ? 'collected_by_other' : drops.vanished ? 'drop_vanished' : (sweepAll && confirmed > 0 ? undefined : 'insufficient_recovery_drops')));
 }
 
 export async function run(params = {}, ctx = {}) {
@@ -246,7 +252,7 @@ export async function run(params = {}, ctx = {}) {
   const remaining = (s = snap) => quotas ? sum(gap(s)) : Math.max(0, wanted - gain(s));
 
   let heading = params.anchor, workY = params.workY, lastReason, effects = 'confirmed';
-  let tool, toolSample, failedRoutes = 0, pauses = 0, killed = 0, narrated = false, pendingDrops = true;
+  let tool, toolSample, failedRoutes = 0, pauses = 0, killed = 0, pendingDrops = true;
   const bookState = () => ({
     failedClusters: [...failed].slice(-32), failedDropIds: [...failedDrops].slice(-12),
     blocksBrokenUsed: broken, blocksPlacedUsed: placed, ...(quotas ? { quotaBaseline } : { inventoryBaseline }),
@@ -421,6 +427,7 @@ export async function run(params = {}, ctx = {}) {
       failedDropIds: failedDrops, attemptCounts: dropAttempts, checkSatisfied: (s) => remaining(s) === 0 });
     record(sw);
     if (sw.snap) snap = sw.snap;
+    if (!sw.fatal) await refresh();
     if (remaining() < before) progress();
     return sw.fatal;
   };
@@ -492,24 +499,17 @@ export async function run(params = {}, ctx = {}) {
   };
   const standingOn = (pos) => Math.floor(snap.pos.y - 0.01) === pos.y &&
     Math.abs(snap.pos.x - (pos.x + 0.5)) < 0.8 && Math.abs(snap.pos.z - (pos.z + 0.5)) < 0.8;
-  const dig = async ({ pos, block, tier }, /** @type {{ open?: boolean; autoApproach?: boolean }} */ { open, autoApproach = false } = {}) => {
-    if (!flora) {
-      const cells = [pos, ...NEIGHBORS.map((d) => offset(pos, ...d))].filter((p) => p.y >= -64 && p.y <= 319);
-      const live = await h.readBlocks(cells).catch(() => new Map());
-      const at = (x, y, z) => live.get(h.cellKey(x, y, z));
-      const row = at(pos.x, pos.y, pos.z);
-      if (row?.state !== 'known' || (pos.y < 319 && at(pos.x, pos.y + 1, pos.z)?.state !== 'known')) {
-        return { reason: 'hazard_or_unreachable_cell' };
+  const dig = async ({ pos, block, tier }, /** @type {{ open?: boolean; autoApproach?: boolean }} */ { autoApproach = false } = {}) => {
+    if (!flora && Object.hasOwn(livingCrops(), block)) {
+      const row = (await h.readBlocks([pos]).catch(() => new Map())).get(h.keyOf(pos));
+      if (row?.state === 'known' && row.block === block && !(Number(row.properties?.age) >= livingCrops()[block])) {
+        return { reason: 'crop_not_ripe' };
       }
-      if (row.block !== block) return { reason: 'block_changed' };
-      if (Object.hasOwn(livingCrops(), block) && !(Number(row.properties?.age) >= livingCrops()[block])) return { reason: 'crop_not_ripe' };
-      const loaded = { inBounds: (x, y, z) => at(x, y, z)?.state === 'known', at: (x, y, z) => at(x, y, z)?.block };
-      if (!h.isSafeToBreak(loaded, pos.x, pos.y, pos.z)) return { reason: 'hazard_or_unreachable_cell' };
     }
     const reason = await toolFor(tier);
     if (reason) return { reason, toolTier: tier };
     const result = await mc.dig({ pos, expectedBlock: block, requireDrops: params.requireDrops ?? tier > 0,
-      collect: !flora && collectDrops, autoApproach });
+      collect: false, autoApproach });
     if (record(result).isUnknown) return result;
     if (finitePos(result?.playerPos)) snap = { ...snap, pos: result.playerPos };
     if (result?.broken) {
@@ -637,11 +637,6 @@ export async function run(params = {}, ctx = {}) {
       face = candidates.filter((entry) => entry.tier <= toolTier());
       if (!face.length) return needsTool(tier);
     }
-    if (!narrated && (!flora || face.length > 1)) {
-      narrated = true;
-      await h.narrate(ctx, 'gather', flora ? '这片挺热闹，我来挑些' + h.formatItemZh(spec.primaryLabel) + '带走。'
-        : '有戏，先沿着这条矿脉一点点找。', { silent: params.silent });
-    }
 
     if (flora) {
       let misses = 0, uncounted = 0, pickupUnreported = false;
@@ -681,7 +676,7 @@ export async function run(params = {}, ctx = {}) {
             continue;
           }
         }
-        const result = await dig(entry, { autoApproach: !walk });
+        const result = await dig(entry, { autoApproach: true });
         if (effects === 'unknown') return finish('unconfirmed_effect');
         if (result?.toolTier || result?.reason === 'needs_tool') return toolFailure(result.reason, result.toolTier ?? tier);
         if (h.classifyReceipt(result).isReflexPause) {
@@ -739,9 +734,21 @@ export async function run(params = {}, ctx = {}) {
       return finish('paused_by_reflex');
     }
     const PEEL_ROCK = new Set(['stone', 'deepslate', 'tuff', 'andesite', 'granite', 'diorite', 'cobblestone', 'cobbled_deepslate', 'dirt', 'netherrack', 'calcite']);
+    let batchDug = 0;
+    const batchDugByItem = Object.create(null);
+    const effectiveGap = () => {
+      const g = gap();
+      if (!quotas) return g;
+      const out = {};
+      for (const [k, v] of Object.entries(g)) {
+        const rem = Math.max(0, v - (batchDugByItem[k] ?? 0));
+        if (rem > 0) out[k] = rem;
+      }
+      return out;
+    };
     for (const entry of batch) {
       const { pos, block, key, tier } = entry;
-      if (!covered.has(key) || !useful(block, gap())) continue;
+      if (!covered.has(key) || !useful(block, effectiveGap())) continue;
       if (remaining() === 0) return finish();
       if (broken >= maxBreak || budget?.nearLimit?.(2, 4) || !(await hasRoom())) break;
       const stance = snap.pos;
@@ -768,14 +775,13 @@ export async function run(params = {}, ctx = {}) {
       let result = await dig(entry, { open });
       const proof = h.classifyReceipt(result);
       if (proof.isNotSent && !proof.isUnknown && !proof.isReflexPause && ['no_approach_stance', 'out_of_reach'].includes(result.reason)) {
-        const fromPos = snap.pos;
         const settled = await safeMove({ work: { op: 'dig', targets: [pos] } });
         if (effects === 'unknown') return finish('unconfirmed_effect');
         if (h.classifyReceipt(settled).isReflexPause) {
           if (await resume(settled)) continue gather;
           return finish('paused_by_reflex');
         }
-        if (coverage(settled, [pos]).size && h.dist3(fromPos, snap.pos) > 0.05 && !standingOn(pos)) result = await dig(entry, { open });
+        if (!standingOn(pos)) result = await dig(entry, { open, autoApproach: true });
       } else if (
         proof.isNotSent && !proof.isUnknown && !proof.isReflexPause &&
         result.reason === 'occluded' && params.route !== 'safe' && broken < maxBreak
@@ -839,17 +845,36 @@ export async function run(params = {}, ctx = {}) {
         return finish('paused_by_reflex');
       }
       if (result?.broken) {
-        const beforeRem = remaining();
-        await refresh();
-        if (remaining() < beforeRem) progress();
-        if (remaining() === 0) return finish();
+        if (!(result.obtained > 0)) batchDug++;
+        if (result.inventory) snap = { ...snap, inventory: result.inventory };
+        if (quotas && !(result.obtained > 0)) {
+          for (const k of Object.keys(quotas)) {
+            if (useful(block, { [k]: 1 })) batchDugByItem[k] = (batchDugByItem[k] ?? 0) + 1;
+          }
+        }
+        const batchDone = quotas
+          ? Object.keys(effectiveGap()).length === 0
+          : batchDug >= remaining();
+        if (batchDone || result.obtained > 0) {
+          const beforeRem = remaining();
+          await refresh();
+          if (remaining() < beforeRem) progress();
+          if (remaining() === 0) return finish();
+          if (batchDone) break;
+        }
       } else if (STALE_DIG_REASONS.has(result?.reason)) {
         handled.add(key);
       } else {
         const toBlacklist = clusterFailReasons.has(result?.reason) ? targets : [pos];
         if (markFailed(toBlacklist, result?.reason ?? 'dig_blocked')) break gather;
       }
-      if (h.dist3(stance, snap.pos) > 1.0) break; // Larger moves require fresh coverage for the other cells.
+      if (h.dist3(stance, snap.pos) > 0.25) break; // Re-plan coverage if stance drifted.
+    }
+    if (batchDug > 0) {
+      const beforeRem = remaining();
+      await refresh();
+      if (remaining() < beforeRem) progress();
+      if (remaining() === 0) return finish();
     }
     const fatal = await sweep();
     if (fatal) return finish(fatal);

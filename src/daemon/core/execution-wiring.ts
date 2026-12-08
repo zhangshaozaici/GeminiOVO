@@ -1,0 +1,221 @@
+import { safeBodyDimension } from '../body-accessors.js';
+import type { DaemonExecutionState } from '../daemon-host.js';
+import { JobQueueManager } from '../job-queue-manager.js';
+import {
+  syncLiveContainersToMemory,
+  type MemoryToolContext,
+} from '../memory-tool-handler.js';
+import { MissionSupervisor } from '../mission-supervisor.js';
+import { PlanRunner, type PlanInvocation } from '../plan-runner.js';
+import { ReflexOrchestrator } from '../reflex-orchestrator.js';
+import type {
+  CombatTrack,
+  CommandPolicyLike,
+  DaemonBodyPortLike,
+  DaemonRunnerLike,
+  ProfileMetaLike,
+  TacticalFrameLike,
+  UnknownRecord,
+} from '../types.js';
+import type { SupportServices } from './support-wiring.js';
+
+export interface ExecutionWiringHost {
+  execState: DaemonExecutionState;
+  services: SupportServices;
+  getBody: () => DaemonBodyPortLike;
+  getRunner: () => DaemonRunnerLike;
+  getCommandPolicy: () => CommandPolicyLike;
+  getProfile: () => string | null | undefined;
+  getProfileMeta: (profile: string | null | undefined) => ProfileMetaLike | null;
+  profileHints: (meta?: ProfileMetaLike | null) => UnknownRecord;
+  getPlaybookOverrideDir: () => string | undefined;
+  getInstanceId: () => string;
+  getEpoch: () => number;
+  getState: () => string;
+  getController: () => string | null;
+  isClosed: () => boolean;
+  isDisconnecting: () => boolean;
+  getBodyReservationMs: () => number;
+  isForegroundReserved: () => boolean;
+  processedAfter: Map<string, number>;
+  repliedQuerySeqs: Set<number>;
+  ready: () => void;
+  assertOwnerHaltAcked: (ackSeq?: number) => void;
+  activeWorldKey: (profile?: unknown, explicit?: string | null) => string;
+  hasPendingOwnerDirective: (ackSeq?: number) => boolean;
+  getLatestDrainAckSeq: () => number;
+  resumeAutonomy: () => void;
+  rememberDiscardedDrops: (ids: unknown, item?: unknown, count?: unknown) => void;
+  finalizeCombatTrack: (track: CombatTrack | null, resOrErr?: unknown, opts?: { checkHand?: boolean }) => void;
+  tacticalFrame: () => TacticalFrameLike | null;
+  compactRuntimeSnapshot: () => UnknownRecord | null;
+  pruneJobs: () => void;
+  metricsSnapshot: (opts?: UnknownRecord) => UnknownRecord;
+  wakeAdmissionWaiters: () => void;
+  waitReflexRecoveryStep: (maxMs: number, signal?: AbortSignal) => Promise<void>;
+  onReflexDispatch: (payload: UnknownRecord) => void;
+  recordOverrideLoaded: (details: Array<{ name: string; path: string; sha256: string }>) => void;
+}
+
+export interface ExecutionSubsystems {
+  missionSupervisor: MissionSupervisor;
+  memoryCtx: MemoryToolContext;
+  reflexOrchestrator: ReflexOrchestrator;
+  planRunner: PlanRunner;
+  jobQueueManager: JobQueueManager;
+}
+
+export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionSubsystems {
+  const { execState, services } = host;
+
+  const missionSupervisor = new MissionSupervisor({
+    getRunner: host.getRunner,
+    getBody: host.getBody,
+    getMemoryStore: () => services.memoryStore,
+    getBlueprintManager: () => services.blueprintManager,
+    getWorldKey: () => host.activeWorldKey(),
+    getPolicy: () => {
+      const profile = host.getProfile();
+      const meta = profile ? host.getProfileMeta(profile) : null;
+      const dim = safeBodyDimension(host.getBody());
+      return {
+        allowAutoDrop: meta?.allowAutoDrop !== undefined ? meta.allowAutoDrop : true,
+        keepItems: Array.isArray(meta?.keepItems) ? [...meta.keepItems] : [],
+        cheatShortcuts: Boolean(host.getCommandPolicy()?.cheatShortcuts),
+        allowDiamondCraft: meta?.allowDiamondCraft === true,
+        allowDimensionTravel: meta?.allowDimensionTravel === true,
+        ...host.profileHints(),
+        ...(profile && { worldProfile: profile }),
+        ...(dim && { dimension: dim }),
+      };
+    },
+    getOverrideDir: host.getPlaybookOverrideDir,
+    onOverrideLoaded: host.recordOverrideLoaded,
+  });
+
+  let reflexOrchestrator!: ReflexOrchestrator;
+  let planRunner!: PlanRunner;
+  let jobQueueManager!: JobQueueManager;
+
+  const memoryCtx: MemoryToolContext = {
+    getBody: host.getBody,
+    getProfile: host.getProfile,
+    getProfileMeta: host.getProfileMeta,
+    getEpoch: host.getEpoch,
+    getState: host.getState,
+    isClosed: host.isClosed,
+    isDisconnecting: host.isDisconnecting,
+    getController: host.getController,
+    processedAfter: host.processedAfter,
+    repliedQuerySeqs: host.repliedQuerySeqs,
+    events: services.events,
+    memoryStore: services.memoryStore,
+    projectManager: services.projectManager,
+    syncProfileAnchorsAndPolicy: (prof) => reflexOrchestrator.syncProfileAnchorsAndPolicy(prof),
+  };
+
+  reflexOrchestrator = new ReflexOrchestrator({
+    getBody: host.getBody,
+    getProfile: host.getProfile,
+    getProfileMeta: host.getProfileMeta,
+    profileHints: host.profileHints,
+    getEpoch: host.getEpoch,
+    getState: host.getState,
+    getActiveJob: () => execState.active,
+    isForegroundReserved: host.isForegroundReserved,
+    arbiter: services.arbiter,
+    stopLatch: services.stopLatch,
+    reflex: services.reflex,
+    events: services.events,
+    metrics: services.metrics,
+    trace: services.trace,
+    ownerChat: services.ownerChat,
+    recordPhase: services.recordPhase,
+    setHandoverSince: (value) => {
+      execState.handoverSince = value;
+    },
+    setCombatTrack: (track) => {
+      execState.combatTrack = track;
+    },
+    getCombatTrack: () => execState.combatTrack,
+    finalizeCombatTrack: host.finalizeCombatTrack,
+    wakeAdmissionWaiters: host.wakeAdmissionWaiters,
+    cancelJob: (job, opts) => jobQueueManager.cancel(job, opts),
+    onReflexDispatch: host.onReflexDispatch,
+  });
+
+  planRunner = new PlanRunner(execState, {
+    getBody: host.getBody,
+    getRunner: host.getRunner,
+    getEpoch: host.getEpoch,
+    getState: host.getState,
+    getPlaybookOverrideDir: host.getPlaybookOverrideDir,
+    arbiter: services.arbiter,
+    events: services.events,
+    metrics: services.metrics,
+    memoryStore: services.memoryStore,
+    missionSupervisor,
+    activeWorldKey: host.activeWorldKey,
+    recordPhase: services.recordPhase,
+    startJob: (invocationOrCode, opts) => jobQueueManager.startJob(invocationOrCode, opts),
+    removeQueuedAt: (idx, reason) => jobQueueManager.removeQueuedAt(idx, reason),
+    emitQueueLowWater: (job, extra) => jobQueueManager.emitQueueLowWater(job, extra),
+  });
+
+  jobQueueManager = new JobQueueManager(execState, {
+    getBody: host.getBody,
+    getRunner: host.getRunner,
+    getCommandPolicy: host.getCommandPolicy,
+    getProfile: host.getProfile,
+    getProfileMeta: host.getProfileMeta,
+    profileHints: host.profileHints,
+    getPlaybookOverrideDir: host.getPlaybookOverrideDir,
+    getInstanceId: host.getInstanceId,
+    getEpoch: host.getEpoch,
+    getState: host.getState,
+    isClosed: host.isClosed,
+    isDisconnecting: host.isDisconnecting,
+    getBodyReservationMs: host.getBodyReservationMs,
+    isReflexTransition: () => Boolean(reflexOrchestrator._reflexTransition),
+    arbiter: services.arbiter,
+    stopLatch: services.stopLatch,
+    events: services.events,
+    metrics: services.metrics,
+    trace: services.trace,
+    ownerChat: services.ownerChat,
+    projectManager: services.projectManager,
+    missionSupervisor,
+    ready: host.ready,
+    assertOwnerHaltAcked: host.assertOwnerHaltAcked,
+    activeWorldKey: host.activeWorldKey,
+    hasPendingOwnerDirective: host.hasPendingOwnerDirective,
+    getLatestDrainAckSeq: host.getLatestDrainAckSeq,
+    syncLiveContainersToMemory: (wKey) => syncLiveContainersToMemory(memoryCtx, wKey),
+    recordPhase: services.recordPhase,
+    resumeAutonomy: host.resumeAutonomy,
+    clearWorkAndReturnIntent: (reason, opts) => reflexOrchestrator.clearWorkAndReturnIntent(reason, opts),
+    setWorkAnchor: (pos, opts) => reflexOrchestrator.setWorkAnchor(pos, opts),
+    rememberDiscardedDrops: host.rememberDiscardedDrops,
+    finalizeCombatTrack: host.finalizeCombatTrack,
+    tacticalFrame: host.tacticalFrame,
+    compactRuntimeSnapshot: host.compactRuntimeSnapshot,
+    pruneJobs: host.pruneJobs,
+    metricsSnapshot: host.metricsSnapshot,
+    wakeAdmissionWaiters: host.wakeAdmissionWaiters,
+    bodyNeedsAdmissionWait: (opts) => reflexOrchestrator.bodyNeedsAdmissionWait(opts),
+    waitReflexRecoveryStep: host.waitReflexRecoveryStep,
+    resumePlan: (cmd) => planRunner.resumePlan(cmd),
+    createPlanRecord: (inv, opts) => planRunner.createPlanRecord(inv as PlanInvocation, opts),
+    publishPlan: (plan) => planRunner.publishPlan(plan),
+    chargePlan: (plan, kind) => planRunner.chargePlan(plan, kind),
+    runPlan: (job, dispatch, getTactical, checkScope) => planRunner.runPlan(job, dispatch, getTactical, checkScope),
+  });
+
+  return {
+    missionSupervisor,
+    memoryCtx,
+    reflexOrchestrator,
+    planRunner,
+    jobQueueManager,
+  };
+}

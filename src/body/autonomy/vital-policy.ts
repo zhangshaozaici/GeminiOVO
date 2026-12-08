@@ -1,10 +1,19 @@
 import { distance } from '../navigation/terrain.js';
+import { FATAL_HAZARDS } from './stop-latch.js';
 import type { Point3DLike } from './types.js';
 
-export const MIN_VITAL_EXIT_TIMEOUT_MS = 4000;
-export const MAX_VITAL_EXIT_TIMEOUT_MS = 9000;
-export const VITAL_TIMEOUT_FACTOR = 1.6;
-export const BREACH_PRIORITY_SHORE_MS = 3500;
+const MIN_VITAL_EXIT_TIMEOUT_MS = 4000;
+const MAX_VITAL_EXIT_TIMEOUT_MS = 9000;
+const VITAL_TIMEOUT_FACTOR = 1.6;
+const BREACH_PRIORITY_SHORE_MS = 3500;
+
+/**
+ * Only true fatal hazards (`lava`, `fire`, `suffocation`, `drowning`, `fall`) may trigger Tier 10 VITAL_ESCAPE.
+ * Non-fatal hazards such as `portal`, `cobweb`, and `hazard_block` are excluded from cancelling foreground tasks.
+ */
+export function isTier10VitalHazard(hazard: unknown): hazard is 'lava' | 'fire' | 'suffocation' | 'drowning' | 'fall' {
+  return typeof hazard === 'string' && (FATAL_HAZARDS.has(hazard) || hazard === 'fall');
+}
 
 export interface VitalBackoffBypassInput {
   hazard?: string | null;

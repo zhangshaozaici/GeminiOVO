@@ -5,7 +5,13 @@ import { notSent } from '../placement-verifier.js';
 import { sendBlockPlace } from '../protocol/input-763.js';
 import { canWriteClientPacket, writeClientPacket } from '../protocol/protocol-adapter.js';
 import { key } from '../navigation/terrain.js';
-import { STORAGE_SLOTS_END, STORAGE_SLOTS_START, itemVariantKey, simulateCraft } from '../inventory/capacity.js';
+import {
+  STORAGE_SLOTS_END,
+  STORAGE_SLOTS_START,
+  itemVariantKey,
+  simulateCraft,
+  type SimulateCraftOptions,
+} from '../inventory/capacity.js';
 import { isHighValueEnchanted } from '../inventory/item-ref.js';
 import {
   abortable,
@@ -100,8 +106,8 @@ function asRecipe(value: unknown): RecipeLike | null {
   return value as RecipeLike;
 }
 
-function runSimulateCraft(ledger: unknown, recipeSpec: unknown, data: MinecraftDataLike | null | undefined): SimulateCraftResult {
-  return Reflect.apply(simulateCraft, undefined, [ledger, recipeSpec, data ?? null]) as SimulateCraftResult;
+function runSimulateCraft(ledger: unknown, recipeSpec: SimulateCraftOptions, data: MinecraftDataLike | null | undefined): SimulateCraftResult {
+  return simulateCraft(ledger, recipeSpec, data ?? null) as SimulateCraftResult;
 }
 
 function getSyncWindowFn(bot: ConnectedMineflayerBotLike): ((win: WindowLike) => unknown) | null {
@@ -482,8 +488,15 @@ export class CraftExecutor {
         primaryErr = err;
         const errRec = asRecord(err);
         const errDetails = asRecord(errRec?.details);
-        if (errorCode(err) !== E.UNCONFIRMED_EFFECT && (batchState.pin?.sent || ctx.recipe && errDetails?.dispatch !== 'notSent'))
-          throw unconfirmed(errorMessage(err), batchState.pin?.sent ? 'sent' : 'inDoubt');
+        const mutRecord = asRecord(op.mutationRecord);
+        const hasPendingMut = typeof mutRecord?.hasPendingMutation === 'function'
+          ? (mutRecord.hasPendingMutation as () => boolean)() === true
+          : false;
+        const packetSent = Boolean(batchState.pin?.sent === true || repetition?.resultSent === true || hasPendingMut);
+        const isReflexPause = errDetails?.reason === 'paused_by_reflex' || errDetails?.dispatch === 'notSent';
+        if (errorCode(err) !== E.UNCONFIRMED_EFFECT && (packetSent || (!isReflexPause && ctx.recipe && errDetails?.dispatch === 'sent'))) {
+          throw unconfirmed(errorMessage(err), batchState.pin?.sent || repetition?.resultSent ? 'sent' : 'inDoubt');
+        }
         throw err;
       } finally {
         for (const off of cleanups) off();
@@ -505,7 +518,7 @@ export class CraftExecutor {
     const registry = bot?.registry;
     if (!bot?.recipesFor || !registry) return [];
     const table: BlockLike | null = useTable
-      ? (this.driver.findBlocks({ block: 'crafting_table', radius: 5, limit: 8 })
+      ? (this.driver.findBlocks({ block: 'crafting_table', radius: 20, limit: 16 })
           .map((m) => (m.pos && typeof m.pos === 'object' ? this.driver.rawBlock(m.pos as Vec3Like) : null))
           .find((b): b is BlockLike => b?.name === 'crafting_table') ?? null)
       : null;

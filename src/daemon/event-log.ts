@@ -2,14 +2,25 @@ import { ATTENTION_EVENT_TYPES, LIMITS, CONNECTION_STATES as C, ERROR_CODES as E
 import type { DaemonEventRecord, UnknownRecord } from './types.js';
 
 const attentionTypes = new Set<string>(ATTENTION_EVENT_TYPES);
+const URGENT_WORLD_MOMENT_KINDS = new Set([
+  'boss_sighting',
+  'respawn_after_death',
+  'low_hp_clutch',
+  'dimension_enter',
+]);
 export function isWorldMomentExpired(event: DaemonEventRecord | UnknownRecord, now = Date.now()): boolean {
   return event.type === 'world_moment' && typeof event.expires_at === 'number' && now >= event.expires_at;
+}
+export function isUrgentWorldMoment(event: DaemonEventRecord | UnknownRecord): boolean {
+  if (event.type !== 'world_moment') return false;
+  if (typeof event.kind === 'string' && URGENT_WORLD_MOMENT_KINDS.has(event.kind)) return true;
+  return typeof event.significance === 'number' && Number.isFinite(event.significance) && event.significance >= 7;
 }
 function isAttentionChatEvent(event: DaemonEventRecord): boolean {
   return (event.type === 'query' && event.local_answered !== true) || (event.type === 'chat' && event.attention === true);
 }
 export function isAttentionEvent(event: DaemonEventRecord | UnknownRecord, now = Date.now()): boolean {
-  if (event.type==='query') return !event.local_answered && !event.local_answer_pending;
+  if (event.type==='query') return !event.local_answered;
   if (event.type==='chat') return event.attention === true;
   if (event.type==='world_moment') return !isWorldMomentExpired(event, now);
   if (event.type==='job_finished') {
@@ -148,51 +159,6 @@ export class EventLog {
     this.queryListeners.add(wake);
     return ()=>this.queryListeners.delete(wake);
   }
-  markQueryLocalAcked(seq: number, safeText?: string | null, { answered = false }: { answered?: boolean } = {}): boolean {
-    const row=this.rows.find(r=>r.event.type==='query' && r.event.seq===seq);
-    if (!row) return false;
-    const updated: DaemonEventRecord = { ...row.event, local_acked: true, local_answered: Boolean(answered) };
-    delete updated.local_answer_pending;
-    if (safeText) updated.local_ack_text=safeText;
-    row.event=Object.freeze(updated);
-    return true;
-  }
-  clearQueryLocalAcked(seq: number): boolean {
-    const idx=this.rows.findIndex(r=>r.event.type==='query' && r.event.seq===seq);
-    if (idx<0) return false;
-    const row=this.rows[idx];
-    if (!row.event.local_answer_pending && !row.event.local_acked && !row.event.local_answered) return false;
-    const updated: DaemonEventRecord = { ...row.event, local_acked: false, local_answered: false };
-    delete updated.local_answer_pending;
-    delete updated.local_ack_text;
-    if (seq<=this._maxAttentionCursor) {
-      this.rows.splice(idx,1);
-      const nextSeq=++this.seq;
-      updated.seq=nextSeq;
-      updated.event_id='e'+nextSeq;
-      row.event=Object.freeze(updated);
-      this.rows.push(row);
-    } else {
-      row.event=Object.freeze(updated);
-    }
-    for (const [wake, entry] of [...this.waiters.entries()]) {
-      if (entry.matches(row, null, false, false)) wake();
-    }
-    for (const wake of this.queryListeners) wake();
-    return true;
-  }
-  clearPendingLocalAnswers(): number {
-    const pendingSeqs=this.rows
-      .filter(r=>r.event.type==='query' && r.event.local_answer_pending===true)
-      .map(r=>r.event.seq);
-    for (const seq of pendingSeqs) {
-      this.clearQueryLocalAcked(seq);
-    }
-    return pendingSeqs.length;
-  }
-  isQueryLocalAcked(seq: number): boolean {
-    return Boolean(this.rows.find(r=>r.event.type==='query' && r.event.seq===seq)?.event?.local_acked);
-  }
   recordEviction(seq: number, ranges: Array<[number, number]> = this.evictedRanges): void {
     let i=ranges.findIndex(([,hi])=>hi>=seq-1);
     if (i<0) i=ranges.length;
@@ -209,31 +175,16 @@ export class EventLog {
   read(after = 0, limit = 50, { attentionFilter, peek = false }: { attentionFilter?: (event: DaemonEventRecord) => boolean; peek?: boolean } = {}): EventLogPage {
     const now = this.clock();
     const rows=this.rows.filter(r => !isWorldMomentExpired(r.event, now) && (attentionFilter ? attentionFilter(r.event) : !r.attentionOnly));
-    const earliestPendingSeq=attentionFilter
-      ? this.rows.reduce<number | undefined>((min,r)=>{
-          if (r.event.local_answer_pending!==true) return min;
-          if (after<=this.seq && r.event.seq<=after) return min;
-          return min===undefined || r.event.seq<min ? r.event.seq : min;
-        },undefined)
-      : undefined;
     if (after>this.seq) {
       const events=rows.slice(0,limit).map(r=>structuredClone(r.event));
-      let next_cursor=rows.length>limit && events.length>0 ? events.at(-1)!.seq : this.seq;
-      const lastReturnedSeq=events.length>0 ? events.at(-1)!.seq : 0;
-      if (earliestPendingSeq!==undefined && lastReturnedSeq<earliestPendingSeq) {
-        next_cursor=Math.max(0,Math.min(next_cursor,earliestPendingSeq-1));
-      }
+      const next_cursor=rows.length>limit && events.length>0 ? events.at(-1)!.seq : this.seq;
       if (!peek && attentionFilter && next_cursor>this._maxAttentionCursor) this._maxAttentionCursor=next_cursor;
       return { events,next_cursor,gap:true,dropped:this.dropped };
     }
     const available=rows.filter(r=>r.event.seq>after);
     const events=available.slice(0,limit).map(r=>structuredClone(r.event));
     // Include internal holes caused by priority eviction, not just a missing prefix.
-    let cursor=available.length>limit && events.length>0 ? events.at(-1)!.seq : Math.max(after,this.seq);
-    const lastReturnedSeq=events.length>0 ? events.at(-1)!.seq : 0;
-    if (earliestPendingSeq!==undefined && lastReturnedSeq<earliestPendingSeq) {
-      cursor=Math.max(after,Math.min(cursor,earliestPendingSeq-1));
-    }
+    const cursor=available.length>limit && events.length>0 ? events.at(-1)!.seq : Math.max(after,this.seq);
     if (!peek && attentionFilter && cursor>this._maxAttentionCursor) this._maxAttentionCursor=cursor;
     const ranges=attentionFilter ? this.attentionEvictedRanges : this.evictedRanges;
     const gap=ranges.some(([lo,hi])=>hi>after && lo<=cursor);

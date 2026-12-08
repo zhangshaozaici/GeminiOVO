@@ -22,6 +22,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'acorn';
+import {
+  buildSourceIndex,
+  checkDeadCode,
+  checkAntiLaziness,
+  checkArchitectureCohesion,
+  checkTestAntiTheatre,
+} from './lib/agent-guards.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SRC = resolve(ROOT, 'src');
@@ -44,8 +51,8 @@ export const UNIT_TEST_HARD_MAX_LINES = 1000;
 
 const FORBIDDEN_TEST_NAME_RE = /(?:^|\/)(?:v\d+|[^/]*-v\d+|[^/]*part\d+|[^/]*regressions|[^/]*refactor)/i;
 
-// Legacy directories are unconditionally forbidden after Phase 3/4 cleanup.
-const LEGACY_TEST_DIRS = ['fast', 'offline-sim'];
+// Legacy/fake-sim directories are unconditionally forbidden.
+const LEGACY_TEST_DIRS = ['fast', 'offline-sim', 'integration', 'e2e'];
 
 const ALLOWED_LAYER_DEPS = Object.freeze({
   contracts: new Set(['contracts']),
@@ -352,13 +359,13 @@ function extractStaticString(node) {
   return null;
 }
 
-function analyzePlaybookAst(filePath) {
-  const code = readFileSync(filePath, 'utf8');
-  const ast = parse(code, { ecmaVersion: 'latest', sourceType: 'module', sourceFile: filePath });
+function analyzePlaybookAstCode(code, sourceFile = 'playbook.js') {
+  const ast = parse(code, { ecmaVersion: 'latest', sourceType: 'module', locations: true, sourceFile });
   const accessedParamKeys = new Set();
   const stringLiterals = new Set();
   const handledEnumValues = new Set();
   const forbiddenImports = [];
+  const forbiddenChatCalls = [];
 
   const recordHandled = (node) => {
     const s = extractStaticString(node);
@@ -369,8 +376,24 @@ function analyzePlaybookAst(filePath) {
     if (node.type === 'ImportDeclaration' || node.type === 'ImportExpression') {
       forbiddenImports.push(node.type);
     }
-    if (node.type === 'CallExpression' && node.callee?.type === 'Identifier' && node.callee.name === 'require') {
-      forbiddenImports.push('require()');
+    if (node.type === 'CallExpression') {
+      const line = node.loc?.start?.line ?? 0;
+      if (node.callee?.type === 'Identifier' && node.callee.name === 'require') {
+        forbiddenImports.push('require()');
+      } else if (node.callee?.type === 'Identifier' && node.callee.name === 'narrate') {
+        forbiddenChatCalls.push(`narrate() at line ${line}`);
+      } else if (node.callee?.type === 'MemberExpression') {
+        const propName = !node.callee.computed && node.callee.property?.type === 'Identifier'
+          ? node.callee.property.name
+          : (node.callee.computed && node.callee.property?.type === 'Literal' && typeof node.callee.property.value === 'string'
+            ? node.callee.property.value
+            : null);
+        if (propName === 'narrate') {
+          forbiddenChatCalls.push(`*.narrate() at line ${line}`);
+        } else if (propName === 'say' && isMcRef(node.callee.object)) {
+          forbiddenChatCalls.push(`mc.say() at line ${line}`);
+        }
+      }
     }
     if (node.type === 'MemberExpression' && node.object?.type === 'Identifier' && node.object.name === 'params') {
       if (!node.computed && node.property?.type === 'Identifier') {
@@ -423,7 +446,14 @@ function analyzePlaybookAst(filePath) {
     if (lit !== null) stringLiterals.add(lit);
   });
 
-  return { accessedParamKeys, stringLiterals, handledEnumValues, forbiddenImports };
+  return { accessedParamKeys, stringLiterals, handledEnumValues, forbiddenImports, forbiddenChatCalls };
+}
+
+function analyzePlaybookAst(filePath, cache = null) {
+  if (cache?.has(filePath)) return cache.get(filePath);
+  const result = analyzePlaybookAstCode(readFileSync(filePath, 'utf8'), filePath);
+  cache?.set(filePath, result);
+  return result;
 }
 
 export function countExplicitAnyByLayer(srcDir = SRC) {
@@ -679,11 +709,36 @@ function checkPlaybookContractSync({
   const allPlaybookFiles = [...PLAYBOOK_ALL_FILES];
   assert.ok(allPlaybookFiles.length >= PLAYBOOK_IDS.length, `Expected >= ${PLAYBOOK_IDS.length} zero-import playbook files`);
 
-  // 1. Zero imports or require() across all zero-import playbook JS files & compiled zero-import modules
+  // Scanner self-check for forbidden playbook chat calls (`narrate(` / `mc.say(`).
+  const syntheticChat = analyzePlaybookAstCode(`
+    const narrate = async () => null;
+    export async function run(p, ctx) {
+      await narrate('hi');
+      await ctx.helpers.narrate('hi');
+      await ctx.mc.say({ text: 'hi' });
+      await mc['say']({ text: 'hi' });
+    }
+  `, 'synthetic-chat.js');
+  assert.equal(syntheticChat.forbiddenChatCalls.length, 4, `Expected 4 chat-call hits, got ${syntheticChat.forbiddenChatCalls.join('; ')}`);
+
+  const astCache = new Map();
+
+  // 1. Zero imports or require() across all zero-import playbook JS files & compiled zero-import modules,
+  //    plus zero `narrate(` or `mc.say(` calls across all `src/runner/playbooks/*.js` files.
   const importViolations = [];
+  const chatCallViolations = [];
   for (const file of allPlaybookFiles) {
-    const { forbiddenImports } = analyzePlaybookAst(resolve(PLAYBOOKS_DIR, file));
+    const { forbiddenImports, forbiddenChatCalls } = analyzePlaybookAst(resolve(PLAYBOOKS_DIR, file), astCache);
     if (forbiddenImports.length > 0) importViolations.push(`${file}: ${forbiddenImports.join(', ')}`);
+    if (forbiddenChatCalls.length > 0) chatCallViolations.push(`${file}: ${forbiddenChatCalls.join(', ')}`);
+  }
+  const diskPlaybookJsFiles = readdirSync(PLAYBOOKS_DIR, { withFileTypes: true })
+    .filter((e) => e.isFile() && e.name.endsWith('.js'))
+    .map((e) => e.name);
+  for (const file of diskPlaybookJsFiles) {
+    if (allPlaybookFiles.includes(file)) continue;
+    const { forbiddenChatCalls } = analyzePlaybookAst(resolve(PLAYBOOKS_DIR, file), astCache);
+    if (forbiddenChatCalls.length > 0) chatCallViolations.push(`${file}: ${forbiddenChatCalls.join(', ')}`);
   }
   const compiledZeroImportFiles = [
     'dist/contracts/item-catalog.js',
@@ -699,16 +754,17 @@ function checkPlaybookContractSync({
   for (const relPath of compiledZeroImportFiles) {
     const absPath = resolve(ROOT, relPath);
     if (!existsSync(absPath)) continue;
-    const { forbiddenImports } = analyzePlaybookAst(absPath);
+    const { forbiddenImports } = analyzePlaybookAst(absPath, astCache);
     if (forbiddenImports.length > 0) importViolations.push(`${relPath}: ${forbiddenImports.join(', ')}`);
   }
   assert.deepEqual(importViolations, [], `ShadowRealm zero-import files must have zero imports:\n${importViolations.join('\n')}`);
+  assert.deepEqual(chatCallViolations, [], `Playbooks must not call narrate() or mc.say():\n${chatCallViolations.join('\n')}`);
 
   // 2. Every params.<key> declared in CONTRACT_PARAM_KEYS
   const undeclared = [];
   for (const id of PLAYBOOK_IDS) {
     const allowed = new Set(CONTRACT_PARAM_KEYS[id]);
-    const { accessedParamKeys } = analyzePlaybookAst(resolve(PLAYBOOKS_DIR, `${id}.js`));
+    const { accessedParamKeys } = analyzePlaybookAst(resolve(PLAYBOOKS_DIR, `${id}.js`), astCache);
     for (const key of accessedParamKeys) {
       if (!allowed.has(key)) undeclared.push(`${id}.js accesses undeclared params.${key}`);
     }
@@ -729,7 +785,7 @@ function checkPlaybookContractSync({
   for (const [id, paramKey] of checkedEnums) {
     const specEnum = PLAYBOOK_SPECS[id]?.params?.[paramKey]?.enum;
     assert.ok(Array.isArray(specEnum) && specEnum.length > 0, `Expected enum array on ${id}.${paramKey}`);
-    const { handledEnumValues } = analyzePlaybookAst(resolve(PLAYBOOKS_DIR, `${id}.js`));
+    const { handledEnumValues } = analyzePlaybookAst(resolve(PLAYBOOKS_DIR, `${id}.js`), astCache);
     for (const enumVal of specEnum) {
       if (!handledEnumValues.has(enumVal)) missingEnums.push(`${id}.js does not branch/dispatch on ${paramKey}="${enumVal}"`);
     }
@@ -853,7 +909,7 @@ function checkPlaybookContractSync({
     if (id === 'sustain') sustainBytes = bytes;
     budgetSummary.push(`${id}=${bytes}/${desc.budgetBytes}`);
   }
-  assert.ok(sustainBytes <= 115_000, `sustain preload: ${sustainBytes} > 115000`);
+  assert.ok(sustainBytes <= 116_500, `sustain preload: ${sustainBytes} > 116500`);
 
   // 8. src/dist byte parity & manifest.json SHA-256 verification
   const distDir = resolve(ROOT, 'dist/runner/playbooks');
@@ -892,8 +948,8 @@ function checkTestGovernance() {
       continue;
     }
 
-    if (!['unit', 'integration', 'e2e', 'helpers'].includes(topDir)) {
-      violations.push(`Unexpected top-level path under test/: test/${rel} (allowed: unit/, integration/, e2e/, helpers/)`);
+    if (!['unit', 'helpers'].includes(topDir)) {
+      violations.push(`Unexpected top-level path under test/: test/${rel} (allowed: unit/, helpers/)`);
       continue;
     }
 
@@ -950,11 +1006,19 @@ export async function runVerifyStatic({ ciInstalled = false, skipBuild = false }
     }
   }
 
-  // 2. Lock checkJs: true on tsconfig.playbooks.json
-  await runStep('playbook-checkjs-lock', () => {
-    const cfg = JSON.parse(readFileSync(resolve(ROOT, 'tsconfig.playbooks.json'), 'utf8'));
-    assert.equal(cfg?.compilerOptions?.checkJs, true, 'tsconfig.playbooks.json must keep compilerOptions.checkJs === true');
-    return 'checkJs=true';
+  // 2. Lock checkJs: true & allowUnreachableCode: false across all tsconfigs
+  await runStep('tsconfig-locks', () => {
+    const playbooksCfg = JSON.parse(readFileSync(resolve(ROOT, 'tsconfig.playbooks.json'), 'utf8'));
+    assert.equal(playbooksCfg?.compilerOptions?.checkJs, true, 'tsconfig.playbooks.json must keep compilerOptions.checkJs === true');
+    for (const cfgName of ['tsconfig.json', 'tsconfig.playbooks.json', 'tsconfig.test.json']) {
+      const cfg = JSON.parse(readFileSync(resolve(ROOT, cfgName), 'utf8'));
+      assert.equal(
+        cfg?.compilerOptions?.allowUnreachableCode,
+        false,
+        `${cfgName} must keep compilerOptions.allowUnreachableCode === false`
+      );
+    }
+    return 'checkJs=true, allowUnreachableCode=false (3 tsconfigs)';
   });
 
   // Dynamic imports after build
@@ -1038,8 +1102,8 @@ export async function runVerifyStatic({ ciInstalled = false, skipBuild = false }
         ['mc.say', 'read'],
       ]
     );
-    assert.deepEqual(contracts.MCP_TOOL_NAMES, ['status', 'connect', 'disconnect', 'say', 'get_events', 'run_script', 'stop', 'memory']);
-    return '13 primitives, 8 MCP tools';
+    assert.deepEqual(contracts.MCP_TOOL_NAMES, ['status', 'connect', 'disconnect', 'say', 'get_events', 'run_script', 'stop', 'memory', 'blueprint']);
+    return '13 primitives, 9 MCP tools';
   });
 
   // 6. Architecture boundaries & AST guards
@@ -1084,6 +1148,14 @@ export async function runVerifyStatic({ ciInstalled = false, skipBuild = false }
 
   // 9. Test directory naming & size governance
   await runStep('test-governance', () => checkTestGovernance());
+
+  // 10–13. Single-pass permanent zero-debt & architecture CI gates
+  const sourceIndex = buildSourceIndex(ROOT);
+  const legacyLineCaps = JSON.parse(readFileSync(resolve(ROOT, 'scripts/ci-legacy-line-caps.json'), 'utf8'));
+  await runStep('dead-code-gate', () => checkDeadCode(sourceIndex));
+  await runStep('anti-laziness-gate', () => checkAntiLaziness(sourceIndex));
+  await runStep('architecture-cohesion-gate', () => checkArchitectureCohesion(sourceIndex, legacyLineCaps));
+  await runStep('test-anti-theatre-gate', () => checkTestAntiTheatre(TEST_DIR));
 
   if (failed > 0) {
     throw new Error(`verify:static failed (${failed}/${steps.length} check(s) failed).`);

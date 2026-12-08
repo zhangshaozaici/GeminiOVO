@@ -224,13 +224,7 @@ export function consolidateWorldContainers(containers: UnknownRecord): Record<st
   return out;
 }
 
-export const WORLD_SCHEMA_MIGRATIONS: Record<number, SchemaMigrator> = {
-  1: (doc) => ({
-    ...doc,
-    ...(isRecord(doc.containers) ? { containers: consolidateWorldContainers(doc.containers) } : {}),
-    schemaVersion: 2,
-  }),
-};
+export const WORLD_SCHEMA_MIGRATIONS: Record<number, SchemaMigrator> = {};
 export const CHARACTER_SCHEMA_MIGRATIONS: Record<number, SchemaMigrator> = {};
 const MAX_NOTES = 200;
 const MAX_LESSONS = 200;
@@ -239,7 +233,6 @@ const MAX_STALLS = 128;
 const MAX_COMMITMENTS = 100;
 const MAX_FORGOTTEN = 512;
 export const MAX_HABITS = 64;
-const HABIT_FLUSH_INTERVAL_MS = 10_000;
 const DEFAULT_WRITE_DEBOUNCE_MS = 500;
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -627,9 +620,6 @@ export class MemoryStore {
   #writeQueues: Map<string, Promise<PersistResult>> = new Map();
   #corruptFiles: Set<string> = new Set();
   #transientReadFailures: Set<string> = new Set();
-  #lastHabitFlushAt: Map<string, number> = new Map();
-  #dirtyHabitProfiles: Set<string> = new Set();
-  #habitFlushTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   #writeDebounceMs: number;
   #dirtyWriteWorlds: Set<string> = new Set();
   #worldFlushTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
@@ -827,15 +817,6 @@ export class MemoryStore {
     }
     for (const prof of [...this.#dirtyWriteCharacters]) {
       this.#dirtyWriteCharacters.delete(prof);
-      void this._persistCharacter(prof);
-    }
-    for (const [prof, timer] of this.#habitFlushTimers) {
-      clearTimeout(timer);
-      this.#habitFlushTimers.delete(prof);
-    }
-    for (const prof of [...this.#dirtyHabitProfiles]) {
-      this.#dirtyHabitProfiles.delete(prof);
-      this.#lastHabitFlushAt.set(prof, this.#clock());
       void this._persistCharacter(prof);
     }
     while (this.#loadingWorlds.size > 0 || this.#loadingCharacters.size > 0) {
@@ -1481,65 +1462,6 @@ export class MemoryStore {
     entry.cancelReason = typeof reason === 'string' ? reason : 'cancelled';
     entry.updatedAt = this.#clock();
     this._scheduleWorldPersist(worldKey);
-    return structuredClone(entry);
-  }
-
-  _flushDirtyHabit(prof: string): Promise<PersistResult> | void {
-    const timer = this.#habitFlushTimers.get(prof);
-    if (timer) {
-      clearTimeout(timer);
-      this.#habitFlushTimers.delete(prof);
-    }
-    if (!this.#dirtyHabitProfiles.delete(prof)) return;
-    this.#lastHabitFlushAt.set(prof, this.#clock());
-    return this._persistCharacter(prof);
-  }
-
-  recordHabitHit(profile = 'local', cardId?: string, { isFailure = false, dimension = null, now = this.#clock(), forceFlush = false }: { isFailure?: boolean; dimension?: string | null; now?: number; forceFlush?: boolean } = {}): HabitEntryRecord | null {
-    if (typeof cardId !== 'string' || !cardId.trim()) return null;
-    const cleanId = cardId.trim();
-    const prof = String(profile ?? 'local').trim() || 'local';
-    const c = this._ensureCharacterForWrite(prof);
-    if (c.forgottenIds.includes(cleanId)) return null;
-    if (!isRecord(c.habits)) c.habits = {};
-    const prev = isRecord(c.habits[cleanId]) ? c.habits[cleanId] : null;
-    const entry: HabitEntryRecord = {
-      shown: (prev && Number.isFinite(prev.shown) ? prev.shown : 0) + 1,
-      failures: (prev && Number.isFinite(prev.failures) ? prev.failures : 0) + (isFailure ? 1 : 0),
-      lastAt: now,
-      lastDim: typeof dimension === 'string' && dimension.trim() ? dimension.trim() : (prev?.lastDim ?? null),
-    };
-    c.habits[cleanId] = entry;
-    const keys = Object.keys(c.habits);
-    if (keys.length > MAX_HABITS) {
-      keys.sort((a, b) => (c.habits[a]?.lastAt ?? 0) - (c.habits[b]?.lastAt ?? 0));
-      while (keys.length > MAX_HABITS) {
-        const dropKey = keys.shift();
-        if (dropKey && dropKey !== cleanId) delete c.habits[dropKey];
-      }
-    }
-    const lastFlush = this.#lastHabitFlushAt.get(prof) ?? 0;
-    if (forceFlush || !lastFlush || now - lastFlush >= HABIT_FLUSH_INTERVAL_MS) {
-      const pendingTimer = this.#habitFlushTimers.get(prof);
-      if (pendingTimer) {
-        clearTimeout(pendingTimer);
-        this.#habitFlushTimers.delete(prof);
-      }
-      this.#dirtyHabitProfiles.delete(prof);
-      this.#lastHabitFlushAt.set(prof, now);
-      this._persistCharacter(prof);
-    } else {
-      this.#dirtyHabitProfiles.add(prof);
-      if (!this.#habitFlushTimers.has(prof)) {
-        const waitMs = Math.max(25, HABIT_FLUSH_INTERVAL_MS - (now - lastFlush));
-        const timer = setTimeout(() => {
-          this.#habitFlushTimers.delete(prof);
-          void this._flushDirtyHabit(prof);
-        }, waitMs);
-        timer.unref?.();
-        this.#habitFlushTimers.set(prof, timer);
-      }
-    }
     return structuredClone(entry);
   }
 }

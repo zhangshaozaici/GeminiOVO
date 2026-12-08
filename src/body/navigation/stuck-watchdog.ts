@@ -1,5 +1,4 @@
 import { distance, key } from './terrain.js';
-import { RegionGraph } from './region-graph.js';
 import { MiningCache } from './mining-cache.js';
 
 const MAX_PENDING_DOORS = 64;
@@ -15,15 +14,6 @@ export interface WatchdogVec3 {
 
 export interface WatchdogStanceLike extends WatchdogVec3 {
   medium?: string;
-  parkour?: { bounds?: Bounds6 } | unknown;
-}
-
-function getParkourBounds(parkour: unknown): Bounds6 | undefined {
-  if (!parkour || typeof parkour !== 'object' || !('bounds' in parkour)) return undefined;
-  const b = (parkour as { bounds?: unknown }).bounds;
-  if (!Array.isArray(b) || b.length !== 6) return undefined;
-  if (!b.every((v): v is number => typeof v === 'number')) return undefined;
-  return [b[0], b[1], b[2], b[3], b[4], b[5]];
 }
 
 export interface WatchdogTerrainLike {
@@ -90,23 +80,35 @@ interface RememberedEdge {
   revision: string | number;
   bounds: Bounds6 | undefined;
   states: Map<string, number | string | undefined>;
+  reason?: string;
+  expiresAt?: number;
 }
+
+const DEFAULT_EDGE_TTL_MS = 30_000;
+const EDGE_TTL_BY_REASON: Readonly<Record<string, number>> = Object.freeze({
+  blocked_entity: 4_000,
+  changed: 6_000,
+  correction: 6_000,
+  no_pose: 6_000,
+  recenter_failed: 6_000,
+  stuck: 15_000,
+});
 
 export class TripMemory {
   capacity: number;
+  now: () => number;
   edges: Map<string, RememberedEdge>;
   pendingDoors: Map<string, string>;
   placeConfirmSamples: number[];
-  regions: RegionGraph;
   miningCache: MiningCache;
   epoch: number | undefined;
   dimension: string | undefined;
-  constructor({ capacity = 256 }: { capacity?: number } = {}) {
+  constructor({ capacity = 256, now = () => Date.now() }: { capacity?: number; now?: () => number } = {}) {
     this.capacity = capacity;
+    this.now = now;
     this.edges = new Map();
     this.pendingDoors = new Map();
     this.placeConfirmSamples = [];
-    this.regions = new RegionGraph();
     this.miningCache = new MiningCache();
   }
   scope(epoch: number | undefined, dimension: string | undefined) {
@@ -114,7 +116,6 @@ export class TripMemory {
       this.edges.clear();
       this.pendingDoors.clear();
       this.placeConfirmSamples.length = 0;
-      this.regions.clear();
       this.miningCache.clear();
     }
     this.epoch = epoch;
@@ -130,9 +131,10 @@ export class TripMemory {
     from: WatchdogStanceLike,
     to: WatchdogStanceLike,
     revision: string | number,
-    bounds: Bounds6 | undefined = getParkourBounds(to.parkour),
+    bounds: Bounds6 | undefined = undefined,
     goalKey = '',
-    terrain: WatchdogTerrainLike | null = null
+    terrain: WatchdogTerrainLike | null = null,
+    reasonOrOpts?: string | { reason?: string; ttlMs?: number }
   ) {
     const k = this.id(from, to, goalKey);
     this.edges.delete(k);
@@ -148,7 +150,13 @@ export class TripMemory {
         }
       }
     }
-    this.edges.set(k, { from, to, revision, bounds, states });
+    const reason = typeof reasonOrOpts === 'string' ? reasonOrOpts : reasonOrOpts?.reason;
+    const explicitTtl = typeof reasonOrOpts === 'object' && reasonOrOpts !== null ? reasonOrOpts.ttlMs : undefined;
+    const ttlMs = typeof explicitTtl === 'number' && Number.isFinite(explicitTtl)
+      ? Math.max(0, explicitTtl)
+      : (reason && reason in EDGE_TTL_BY_REASON ? EDGE_TTL_BY_REASON[reason] : DEFAULT_EDGE_TTL_MS);
+    const expiresAt = ttlMs > 0 && Number.isFinite(ttlMs) ? this.now() + ttlMs : undefined;
+    this.edges.set(k, { from, to, revision, bounds, states, reason, expiresAt });
   }
   has(
     from: WatchdogStanceLike,
@@ -161,6 +169,10 @@ export class TripMemory {
     const id = this.id(from, to, goalKey);
     const failed = this.edges.get(id);
     if (!failed || failed.revision !== revision) return false;
+    if (failed.expiresAt !== undefined && this.now() >= failed.expiresAt) {
+      this.edges.delete(id);
+      return false;
+    }
     if (terrain) {
       for (const [k, state] of failed.states) {
         const [x, y, z] = k.split(',').map(Number);
@@ -191,7 +203,6 @@ export class TripMemory {
   serverBlock({ epoch, pos, stateId, properties, dimension = this.dimension }: ServerBlockUpdate) {
     if (epoch !== this.epoch || dimension !== this.dimension) return;
     if (properties?.open === true) this.resolveDoor(pos);
-    this.regions.invalidate(pos);
     for (const [k, { from, to, bounds, states }] of this.edges) {
       if (
         AXES.every(
@@ -243,11 +254,17 @@ export class StuckWatchdog {
   pullback() {
     if (this.start !== null) this.pulled = true;
   }
-  sample(pos: WatchdogVec3, movingIntent: boolean, waypoint?: WatchdogVec3 | null): boolean {
+  sample(
+    pos: WatchdogVec3,
+    movingIntent: boolean,
+    waypoint?: WatchdogVec3 | null,
+    opts?: { stallThreshold?: number }
+  ): boolean {
     if (movingIntent !== true || this.pendingWrite?.()) {
       this.pause();
       return false;
     }
+    const threshold = opts?.stallThreshold ?? this.stallThreshold;
     const now = this.now();
     const remaining = waypoint ? distance(pos, waypoint) : 0;
     if (this.start === null) {
@@ -268,8 +285,8 @@ export class StuckWatchdog {
     this.start = this.stalls ? this.start + windows * this.windowMs : now;
     this.anchor = { ...pos };
     this.pulled = false;
-    if (before < this.stallThreshold && this.stalls >= this.stallThreshold) this.onStall?.(now - this.stalledSince);
-    return this.stalls >= this.stallThreshold;
+    if (before < threshold && this.stalls >= threshold) this.onStall?.(now - this.stalledSince);
+    return this.stalls >= threshold;
   }
 }
 
@@ -283,10 +300,23 @@ export class StallDetector extends StuckWatchdog {
   }
 }
 
+interface OscillationCellPos {
+  x: number;
+  y: number;
+  z: number;
+  medium: string;
+}
+
+const nearOscCell = (a: OscillationCellPos, b: OscillationCellPos): boolean =>
+  a.medium === b.medium &&
+  Math.abs(a.y - b.y) <= 1 &&
+  Math.abs(a.x - b.x) <= 1 &&
+  Math.abs(a.z - b.z) <= 1;
+
 /**
  * Macro-level oscillation & stagnation detector across replanning rounds.
- * Detects ping-pong (A->B->A->B), 3-cycles (A->B->C->A->B->C), and stagnant revisits
- * without net heuristic improvement or confirmed world edits.
+ * Detects ping-pong (A->B->A->B), 3..8-cell loops, 1-block shifted back-and-forth,
+ * and stagnant revisits without net heuristic improvement or confirmed world edits.
  */
 export class GlobalOscillationWatchdog {
   maxStagnantRounds: number;
@@ -296,11 +326,12 @@ export class GlobalOscillationWatchdog {
   lastEdits = 0;
   stagnantRounds = 0;
   recentKeys: string[] = [];
+  recentCells: OscillationCellPos[] = [];
   visitCounts: Map<string, number> = new Map();
-  constructor({ maxStagnantRounds = 4, minHImprovement = 0.1, windowSize = 12 }: OscillationWatchdogOptions = {}) {
+  constructor({ maxStagnantRounds = 4, minHImprovement = 0.5, windowSize = 24 }: OscillationWatchdogOptions = {}) {
     this.maxStagnantRounds = Math.max(2, maxStagnantRounds);
     this.minHImprovement = minHImprovement;
-    this.windowSize = Math.max(6, windowSize);
+    this.windowSize = Math.max(16, windowSize);
     this.reset();
   }
   reset() {
@@ -308,12 +339,17 @@ export class GlobalOscillationWatchdog {
     this.lastEdits = 0;
     this.stagnantRounds = 0;
     this.recentKeys = [];
+    this.recentCells = [];
     this.visitCounts = new Map();
   }
   record(stance: WatchdogStanceLike | null | undefined, h: number, editCount = 0) {
     if (!stance) return { oscillating: false, reason: null as string | null, stagnantRounds: this.stagnantRounds, bestH: this.bestH };
-    const k = `${Math.floor(stance.x)},${Math.floor(stance.y)},${Math.floor(stance.z)}:${stance.medium ?? 'ground'}`;
-    const improvedH = Number.isFinite(h) && h < this.bestH - this.minHImprovement;
+    const cx = Math.floor(stance.x);
+    const cy = Math.floor(stance.y);
+    const cz = Math.floor(stance.z);
+    const medium = stance.medium ?? 'ground';
+    const k = `${cx},${cy},${cz}:${medium}`;
+    const improvedH = Number.isFinite(h) && (this.bestH === Infinity || h < this.bestH - this.minHImprovement);
     const edited = editCount > this.lastEdits;
     if (improvedH || edited) {
       if (Number.isFinite(h) && h < this.bestH) this.bestH = h;
@@ -323,31 +359,67 @@ export class GlobalOscillationWatchdog {
       this.stagnantRounds++;
     }
     this.recentKeys.push(k);
+    this.recentCells.push({ x: cx, y: cy, z: cz, medium });
     if (this.recentKeys.length > this.windowSize) this.recentKeys.shift();
+    if (this.recentCells.length > this.windowSize) this.recentCells.shift();
     const visits = (this.visitCounts.get(k) ?? 0) + 1;
     this.visitCounts.set(k, visits);
 
     const n = this.recentKeys.length;
-    const cycle2 =
-      n >= 4 &&
-      this.recentKeys[n - 1] === this.recentKeys[n - 3] &&
-      this.recentKeys[n - 2] === this.recentKeys[n - 4] &&
-      this.recentKeys[n - 1] !== this.recentKeys[n - 2];
-    const cycle3 =
-      n >= 6 &&
-      this.recentKeys[n - 1] === this.recentKeys[n - 4] &&
-      this.recentKeys[n - 2] === this.recentKeys[n - 5] &&
-      this.recentKeys[n - 3] === this.recentKeys[n - 6] &&
-      (this.recentKeys[n - 1] !== this.recentKeys[n - 2] || this.recentKeys[n - 2] !== this.recentKeys[n - 3]);
-
-    if ((cycle2 || cycle3) && this.stagnantRounds >= 2) {
-      return {
-        oscillating: true,
-        reason: cycle2 ? 'ping_pong' : 'cycle_3',
-        stagnantRounds: this.stagnantRounds,
-        bestH: this.bestH,
-      };
+    if (this.stagnantRounds >= 2) {
+      for (let period = 2; period <= 8; period++) {
+        if (n < period * 2) break;
+        let exactMatch = true;
+        let allSame = true;
+        for (let idx = 0; idx < period; idx++) {
+          const a = this.recentKeys[n - 1 - idx];
+          const b = this.recentKeys[n - 1 - idx - period];
+          if (a !== b) {
+            exactMatch = false;
+            break;
+          }
+          if (idx > 0 && a !== this.recentKeys[n - 1]) allSame = false;
+        }
+        if (exactMatch && !allSame) {
+          return {
+            oscillating: true,
+            reason: period === 2 ? 'ping_pong' : `cycle_${period}`,
+            stagnantRounds: this.stagnantRounds,
+            bestH: this.bestH,
+          };
+        }
+      }
     }
+
+    // Detect 1-block shifted back-and-forth or 2..8-step shifted loops without false-triggering on monotonic travel.
+    if (this.stagnantRounds >= 3) {
+      for (let period = 2; period <= 8; period++) {
+        if (n < period * 2) break;
+        let nearMatch = true;
+        for (let idx = 0; idx < period; idx++) {
+          if (!nearOscCell(this.recentCells[n - 1 - idx], this.recentCells[n - 1 - idx - period])) {
+            nearMatch = false;
+            break;
+          }
+        }
+        if (!nearMatch) continue;
+        const startIdx = n - period * 2;
+        let pathLen = 0;
+        for (let j = startIdx + 1; j < n; j++) {
+          pathLen += distance(this.recentCells[j - 1], this.recentCells[j]);
+        }
+        const netDisp = distance(this.recentCells[startIdx], this.recentCells[n - 1]);
+        if (pathLen >= 2 && netDisp < pathLen * 0.55) {
+          return {
+            oscillating: true,
+            reason: period === 2 ? 'shifted_ping_pong' : `shifted_cycle_${period}`,
+            stagnantRounds: this.stagnantRounds,
+            bestH: this.bestH,
+          };
+        }
+      }
+    }
+
     if (this.stagnantRounds >= this.maxStagnantRounds && visits >= 3) {
       return {
         oscillating: true,
@@ -356,6 +428,29 @@ export class GlobalOscillationWatchdog {
         bestH: this.bestH,
       };
     }
+
+    const clusterSpan = this.maxStagnantRounds + 2;
+    if (this.stagnantRounds >= clusterSpan && n >= clusterSpan) {
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      for (let j = n - clusterSpan; j < n; j++) {
+        const c = this.recentCells[j];
+        if (c.x < minX) minX = c.x;
+        if (c.x > maxX) maxX = c.x;
+        if (c.y < minY) minY = c.y;
+        if (c.y > maxY) maxY = c.y;
+        if (c.z < minZ) minZ = c.z;
+        if (c.z > maxZ) maxZ = c.z;
+      }
+      if (maxX - minX <= 2 && maxZ - minZ <= 2 && maxY - minY <= 1) {
+        return {
+          oscillating: true,
+          reason: 'stagnant_cluster',
+          stagnantRounds: this.stagnantRounds,
+          bestH: this.bestH,
+        };
+      }
+    }
+
     return { oscillating: false, reason: null as string | null, stagnantRounds: this.stagnantRounds, bestH: this.bestH };
   }
 }

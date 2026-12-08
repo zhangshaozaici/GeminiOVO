@@ -39,24 +39,6 @@ export interface VerifyItemRefOptions {
   registryData?: RegistryDataInput;
 }
 
-export interface ItemRefEntry {
-  slot?: number;
-  item?: SlotItemLike | UnknownRecord | null;
-  itemRef?: ItemRef | null;
-  [key: string]: unknown;
-}
-
-export interface SelectBestItemOptions {
-  predicate?: ((item: SlotItemLike, slot: number) => boolean) | null;
-  preferredEnchants?: Record<string, number> | null;
-  preferUnenchanted?: boolean;
-  minRemainingDurability?: number;
-  registryData?: RegistryDataInput;
-  epoch?: number;
-  containerRev?: number;
-  windowId?: number;
-}
-
 function normalizeEnchants(enchants: unknown): Array<[string, number]> {
   if (!Array.isArray(enchants)) return [];
   return enchants
@@ -77,7 +59,7 @@ function normalizedEnchantsOf(item: ItemRefSource): Array<[string, number]> {
   return normalizeEnchants(raw);
 }
 
-export function buildEnchantSignature(item: ItemRefSource): string {
+function buildEnchantSignature(item: ItemRefSource): string {
   const enchants = normalizedEnchantsOf(item);
   if (!enchants.length) return '';
   return enchants.map(([name, lvl]) => `${name}:${lvl}`).join(',');
@@ -106,12 +88,29 @@ export function extractItemDurability(item: ItemRefSource, registryData: Registr
   };
 }
 
-export function computeItemNbtHash(item: ItemRefSource, registryData: RegistryDataInput = null): string {
+const PLAIN_ITEM_HASH_CACHE = new Map<string, string>();
+
+function computeItemNbtHash(
+  item: ItemRefSource,
+  registryData: RegistryDataInput = null,
+  precomputed?: { dur: ItemDurabilityInfo | null; enchSig: string },
+): string {
   const rec = asRecord(item);
   if (!rec || typeof rec.name !== 'string') return '';
+  const dur = precomputed ? precomputed.dur : extractItemDurability(rec, registryData);
+  const enchSig = precomputed ? precomputed.enchSig : buildEnchantSignature(rec);
+  const hasRawNbt = rec.nbt != null && (typeof rec.nbt !== 'object' || Object.keys(rec.nbt as Record<string, unknown>).length > 0);
+  const hasCustomName = typeof rec.customName === 'string' && rec.customName.length > 0;
+  if (!dur && !enchSig && !hasRawNbt && !hasCustomName) {
+    const cached = PLAIN_ITEM_HASH_CACHE.get(rec.name);
+    if (cached !== undefined) return cached;
+    const variant = itemVariantKey(rec);
+    const digest = createHash('sha256').update(JSON.stringify([variant, null, ''])).digest('hex').slice(0, 12);
+    if (PLAIN_ITEM_HASH_CACHE.size > 512) PLAIN_ITEM_HASH_CACHE.clear();
+    PLAIN_ITEM_HASH_CACHE.set(rec.name, digest);
+    return digest;
+  }
   const variant = itemVariantKey(rec);
-  const dur = extractItemDurability(rec, registryData);
-  const enchSig = buildEnchantSignature(rec);
   const payload = JSON.stringify([variant, dur ? dur.used : null, enchSig]);
   return createHash('sha256').update(payload).digest('hex').slice(0, 12);
 }
@@ -130,7 +129,7 @@ export function makeItemRef(
     : (typeof rec.slot === 'number' && Number.isSafeInteger(rec.slot) ? rec.slot : 0);
   const durability = extractItemDurability(rec, registryData);
   const enchantSig = buildEnchantSignature(rec);
-  const nbtHash = computeItemNbtHash(rec, registryData);
+  const nbtHash = computeItemNbtHash(rec, registryData, { dur: durability, enchSig: enchantSig });
   return {
     epoch: Number.isSafeInteger(epoch) ? epoch : 0,
     containerRev: Number.isSafeInteger(containerRev) ? containerRev : 0,
@@ -141,18 +140,6 @@ export function makeItemRef(
     enchantSig,
     nbtHash,
   };
-}
-
-export function sameItemRefIdentity(
-  a: Partial<ItemRef> | UnknownRecord | null | undefined,
-  b: Partial<ItemRef> | UnknownRecord | null | undefined,
-): boolean {
-  if (!a || !b) return false;
-  if (a.itemId !== b.itemId) return false;
-  if ((a.enchantSig ?? '') !== (b.enchantSig ?? '')) return false;
-  if ((a.durability ?? null) !== (b.durability ?? null)) return false;
-  if ((a.nbtHash ?? '') !== (b.nbtHash ?? '')) return false;
-  return true;
 }
 
 /**
@@ -221,52 +208,4 @@ export function enchantScore(item: ItemRefSource, preferredEnchants: Record<stri
 
 export function isHighValueEnchanted(item: ItemRefSource): boolean {
   return normalizedEnchantsOf(item).length > 0;
-}
-
-/**
- * Selects the best matching stack from `{ slot, item, itemRef? }` entries,
- * supporting either best-enchanted tool selection or unenchanted-first consumption.
- */
-export function selectBestItemByRef(
-  entries: Array<ItemRefEntry | SlotItemLike | UnknownRecord | null | undefined> | null | undefined,
-  {
-    predicate = null,
-    preferredEnchants = null,
-    preferUnenchanted = false,
-    minRemainingDurability = 0,
-    registryData = null,
-    epoch = 0,
-    containerRev = 0,
-    windowId = 0,
-  }: SelectBestItemOptions = {},
-): { slot: number; item: SlotItemLike; itemRef: ItemRef | null; score: number } | null {
-  let best: { slot: number; item: SlotItemLike; itemRef: ItemRef | null; score: number } | null = null;
-  let bestScore = -Infinity;
-  for (const raw of Array.isArray(entries) ? entries : []) {
-    const rawRec = asRecord(raw);
-    if (!rawRec) continue;
-    const item = asRecord(rawRec.item) ?? rawRec;
-    if (!item || typeof item.name !== 'string') continue;
-    const slotItem = item as SlotItemLike;
-    const slot = typeof rawRec.slot === 'number' && Number.isSafeInteger(rawRec.slot)
-      ? rawRec.slot
-      : (typeof slotItem.slot === 'number' && Number.isSafeInteger(slotItem.slot) ? slotItem.slot : 0);
-    if (typeof predicate === 'function' && !predicate(slotItem, slot)) continue;
-    const dur = extractItemDurability(slotItem, registryData);
-    if (minRemainingDurability > 0 && dur?.remaining != null && dur.remaining < minRemainingDurability) {
-      continue;
-    }
-    const eScore = enchantScore(slotItem, preferredEnchants);
-    const durBonus = dur?.remaining != null ? Math.min(20, dur.remaining / 50) : 0;
-    const score = preferUnenchanted
-      ? (isHighValueEnchanted(slotItem) ? -1000 - eScore : 100 - (slotItem.count ?? 0) * 0.01)
-      : eScore + durBonus;
-    if (score > bestScore) {
-      bestScore = score;
-      const existingRef = asRecord(rawRec.itemRef) as ItemRef | null;
-      const itemRef = existingRef ?? makeItemRef(slotItem, { epoch, containerRev, windowId, slot, registryData });
-      best = { slot, item: slotItem, itemRef, score };
-    }
-  }
-  return best;
 }

@@ -105,15 +105,15 @@ function resolveWinState(s: DriverSession | Partial<DriverSessionWindow> | Unkno
 function readPlayerCursor(s: DriverSession | Partial<DriverSessionWindow> | null | undefined): SlotItemLike | null {
   const winState = resolveWinState(s);
   if (!winState) return null;
-  const raw: unknown = Reflect.get(winState, 'playerCursor');
-  return raw && typeof raw === 'object' ? (raw as SlotItemLike) : null;
+  const raw = winState.playerCursor;
+  return raw && typeof raw === 'object' ? raw : null;
 }
 
 function writePlayerCursor(winState: Partial<DriverSessionWindow>, value: SlotItemLike | null): void {
-  Reflect.set(winState, 'playerCursor', value);
+  winState.playerCursor = value;
 }
 
-export const sameStack = (a: SlotItemLike | null | undefined, b: SlotItemLike | null | undefined): boolean => {
+const sameStack = (a: SlotItemLike | null | undefined, b: SlotItemLike | null | undefined): boolean => {
   const left = a ?? null, right = b ?? null;
   return left == null || right == null ? left === right : left.count === right.count && itemVariantKey(left) === itemVariantKey(right);
 };
@@ -140,7 +140,7 @@ export function decodeSlotStack(bot: MineflayerBotLike, wire: RawPacketSlotLike 
   return name && wire.itemCount > 0 ? { name, count: wire.itemCount, nbt: wire.nbtData ?? null } : null;
 }
 
-export function closeAbandonedPacketWindow(
+function closeAbandonedPacketWindow(
   s: DriverSession | Partial<DriverSessionWindow> | UnknownRecord | null,
   bot: MineflayerBotLike | null | undefined,
   windowId: number | null | undefined,
@@ -159,7 +159,7 @@ export function closeAbandonedPacketWindow(
   }
 }
 
-export function closeWindowSafely(
+function closeWindowSafely(
   s: DriverSession | Partial<DriverSessionWindow> | UnknownRecord | null,
   bot: MineflayerBotLike | null | undefined,
   win: WindowLike | null | undefined,
@@ -175,7 +175,7 @@ export function closeWindowSafely(
   const currentWrite = typeof client?.write === 'function'
     ? (client.write as (this: unknown, type: string, data?: UnknownRecord, ...rest: unknown[]) => unknown)
     : null;
-  const gatedWrite: unknown = winState ? Reflect.get(winState, 'gatedWrite') : null;
+  const gatedWrite = winState?.gatedWrite ?? null;
   const needsWriteSpy = Boolean(currentWrite && (!winState || currentWrite !== gatedWrite));
   const spyWrite = needsWriteSpy && currentWrite ? (type: string, data?: UnknownRecord, ...rest: unknown[]): unknown => {
     let out: unknown;
@@ -299,7 +299,7 @@ export class WindowTransport {
         containerUpdated = true;
       } else if (!win && p.windowId === 0) {
         if (p.carriedItem !== undefined) writePlayerCursor(winState, read(p.carriedItem));
-        else if (Reflect.get(winState, 'playerCursor') === undefined) writePlayerCursor(winState, null);
+        else if (winState.playerCursor === undefined) writePlayerCursor(winState, null);
         observed = true;
       }
     } else if (p.windowId === -1 && p.slot === -1) {
@@ -573,9 +573,17 @@ export class WindowTransport {
   async inventoryEvidence(scope: InventoryWindowScope, checkFn: () => boolean): Promise<boolean> {
     const { op, window, valid } = scope;
     if (valid() && checkFn()) return true;
-    if (valid()) await this.syncEvidence(window, op, this.inventoryWaitMs(op, 700));
-    return this._waitForCondition(op, () => !valid() || checkFn(), this.inventoryWaitMs(op, 400), [[this.driver, 'inventoryReceipt'],
-      [op.bot, 'windowOpen'], [op.bot, 'windowClose']]).then(() => valid() && checkFn());
+    const waitEvents: ReadonlyArray<readonly [unknown, string]> = [
+      [this.driver, 'inventoryReceipt'],
+      [op.bot, 'windowOpen'],
+      [op.bot, 'windowClose'],
+    ];
+    // Wait for the server's normal set_slot / window_items packet before firing a -999 resync probe.
+    const arrived = await this._waitForCondition(op, () => !valid() || checkFn(), this.inventoryWaitMs(op, 400), waitEvents);
+    if (arrived && valid() && checkFn()) return true;
+    if (!valid()) return false;
+    await this.syncEvidence(window, op, this.inventoryWaitMs(op, 700));
+    return this._waitForCondition(op, () => !valid() || checkFn(), this.inventoryWaitMs(op, 300), waitEvents).then(() => valid() && checkFn());
   }
 
   async inventoryReady(scope: InventoryWindowScope): Promise<boolean> {
@@ -866,59 +874,3 @@ export class WindowTransport {
     throw err;
   }
 }
-
-// Thin compatibility shim for standalone unit tests that spread windowTransportMethods onto mock hosts.
-function compatWindowTransport(host: MineflayerDriverHost): WindowTransport {
-  const ctrl = new WindowTransport(host);
-  for (const k of [
-    'withPinnedWindowClick',
-    'inventoryWaitMs',
-    'inventoryEvidence',
-    'inventoryReady',
-    'syncWindowOnce',
-    'syncEvidence',
-    'syncPlayerInventory',
-  ] as const) {
-    const fn: unknown = Reflect.get(host, k);
-    if (typeof fn === 'function' && fn !== Reflect.get(windowTransportMethods, k)) {
-      Reflect.set(ctrl, k, fn.bind(host));
-    }
-  }
-  return ctrl;
-}
-
-export const windowTransportMethods = {
-  _recordOpenedContainerSnapshot(this: MineflayerDriverHost, ...args: Parameters<WindowTransport['recordOpenedContainerSnapshot']>) {
-    return compatWindowTransport(this).recordOpenedContainerSnapshot(...args);
-  },
-  captureSlotPacket(this: MineflayerDriverHost, ...args: Parameters<WindowTransport['captureSlotPacket']>) {
-    return compatWindowTransport(this).captureSlotPacket(...args);
-  },
-  inventoryWindow(this: MineflayerDriverHost, ...args: Parameters<WindowTransport['inventoryWindow']>) {
-    return compatWindowTransport(this).inventoryWindow(...args);
-  },
-  withPinnedWindowClick(this: MineflayerDriverHost, ...args: Parameters<WindowTransport['withPinnedWindowClick']>) {
-    return compatWindowTransport(this).withPinnedWindowClick(...args);
-  },
-  withDynamicWindowClick(this: MineflayerDriverHost, ...args: Parameters<WindowTransport['withDynamicWindowClick']>) {
-    return compatWindowTransport(this).withDynamicWindowClick(...args);
-  },
-  inventoryWaitMs(this: MineflayerDriverHost, ...args: Parameters<WindowTransport['inventoryWaitMs']>) {
-    return compatWindowTransport(this).inventoryWaitMs(...args);
-  },
-  inventoryEvidence(this: MineflayerDriverHost, ...args: Parameters<WindowTransport['inventoryEvidence']>) {
-    return compatWindowTransport(this).inventoryEvidence(...args);
-  },
-  inventoryReady(this: MineflayerDriverHost, ...args: Parameters<WindowTransport['inventoryReady']>) {
-    return compatWindowTransport(this).inventoryReady(...args);
-  },
-  inventoryClick(this: MineflayerDriverHost, ...args: Parameters<WindowTransport['inventoryClick']>) {
-    return compatWindowTransport(this).inventoryClick(...args);
-  },
-  _dispatchRawWindowClick(this: MineflayerDriverHost, ...args: Parameters<WindowTransport['dispatchRawWindowClick']>) {
-    return compatWindowTransport(this).dispatchRawWindowClick(...args);
-  },
-  moveInventoryStack(this: MineflayerDriverHost, ...args: Parameters<WindowTransport['moveInventoryStack']>) {
-    return compatWindowTransport(this).moveInventoryStack(...args);
-  },
-};

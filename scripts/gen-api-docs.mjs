@@ -377,6 +377,9 @@ export function renderPlaybooksGlobalsDts() {
     '    readonly ITEM_ZH_LABELS?: Readonly<Record<string, string>>;',
     '    pickaxeTier(name: unknown): number;',
     '    requiredPickaxeTier(blockName: unknown): number;',
+    "    preferredToolKind(blockName: unknown): 'pickaxe' | 'axe' | 'shovel' | null;",
+    "    toolKindTier(name: unknown, kind: 'pickaxe' | 'axe' | 'shovel'): number;",
+    "    tierToTool(tier: number, kind?: 'pickaxe' | 'axe' | 'shovel'): string;",
     '    armorSlotFor(name: unknown): "head" | "torso" | "legs" | "feet" | null;',
     '    armorRank(name: unknown): number;',
     '    weaponRank(name: unknown): number;',
@@ -389,7 +392,6 @@ export function renderPlaybooksGlobalsDts() {
     '    isFuelItem(name: unknown): boolean;',
     '    isLogItemName(name: unknown): boolean;',
     '    isWildTreeLogName(name: unknown): boolean;',
-    '    requiresSilkTouchToPreserve(name: unknown): boolean;',
     '    prefersSilkTouch(name: unknown): boolean;',
     '    benefitsFromFortune(name: unknown): boolean;',
     '    isOreItemName(name: unknown): boolean;',
@@ -398,17 +400,13 @@ export function renderPlaybooksGlobalsDts() {
     '    expectedSmeltOutputFor?(inputName: unknown): string | null;',
     '    resolveBlockMatchNames?(name: unknown): string[];',
     '    resolveHarvestProducts?(nameOrList: unknown): string[];',
-    '    resolveDisplayFamily?(name: unknown): string | null;',
     '    formatItemZh?(name: unknown): string;',
     '  }',
     '',
     '  interface PlaybookLocaleZh {',
     '    readonly ITEM_ZH_LABELS: Readonly<Record<string, string>>;',
     '    readonly RESOURCE_CATEGORY_LABELS_ZH: Readonly<Record<string, string>>;',
-    '    readonly SURVIVAL_ERROR_HINTS_ZH: Readonly<Record<string, string>>;',
-    '    readonly PLAYBOOK_NARRATION_TEMPLATES_ZH: Readonly<Record<string, string>>;',
     '    formatItemZh(name: unknown): string;',
-    '    formatLocaleTemplate(templateKey: string, vars?: Readonly<Record<string, string | number>>): string;',
     '  }',
     '',
     '  interface PlaybookSurvivalCatalogs {',
@@ -423,6 +421,7 @@ export function renderPlaybooksGlobalsDts() {
     '',
     '  interface PlaybookBlockClasses {',
     '    readonly TWO_TALL_PLANTS: ReadonlySet<string>;',
+    '    readonly REPLACEABLE_BLOCKS: ReadonlySet<string>;',
     '    normalizeBlockName(name: unknown): string;',
     '    isAirBlockName(name: unknown): boolean;',
     '    isWaterBlockName(name: unknown): boolean;',
@@ -432,6 +431,7 @@ export function renderPlaybooksGlobalsDts() {
     '    isFallingBlockName(name: unknown): boolean;',
     '    isUnbreakableBlockName(name: unknown): boolean;',
     '    isTwoTallPlantName(name: unknown): boolean;',
+    '    isReplaceableBlockName(name: unknown): boolean;',
     '    isWaterloggedState(props: unknown): boolean;',
     '    isWaterBlock(name: unknown, props?: unknown): boolean;',
     '    isBrokenReplacementBlockName(name: unknown): boolean;',
@@ -551,13 +551,6 @@ function capabilities(caps) {
   }
 
   return lines;
-}
-
-function formatCompactParams(params) {
-  if (!params.length) return '—';
-  return params
-    .map((p) => (p.required ? `\`${p.name}*\`` : p.default !== undefined ? `\`${p.name}=${JSON.stringify(p.default)}\`` : `\`${p.name}\``))
-    .join(', ');
 }
 
 function inlineSchemasSection() {

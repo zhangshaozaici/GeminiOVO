@@ -341,6 +341,7 @@ export interface VerifyNavigationStepArgs {
   velocity?: Partial<Vec3Like> | null;
   kind?: string;
   maxDropDown?: number;
+  allowWater?: boolean;
 }
 
 export interface VerifiedNavigationStep {
@@ -358,6 +359,7 @@ export function verifyNavigationStep({
   velocity,
   kind,
   maxDropDown = 1,
+  allowWater = false,
 }: VerifyNavigationStepArgs): VerifiedNavigationStep | null {
   if (!t || !inside(from)) return null;
   const dry = { pad: 0, dry: true };
@@ -371,7 +373,29 @@ export function verifyNavigationStep({
   const start = ground(from, from)
     ? from
     : landings(from, from.y - 0.16, from.y + 0.002).find((p) => inside(p) && ground(p, p));
-  if (!start) return null;
+  if (!start) {
+    if (allowWater) {
+      const flatWater = { ...to, y: from.y };
+      const fromCell = t.at({ x: Math.floor(from.x), y: Math.floor(from.y), z: Math.floor(from.z) });
+      if (fromCell.loaded && !fromCell.isHazard && fromCell.isWaterVolume) {
+        const dxW = to.x - from.x, dzW = to.z - from.z;
+        if (Math.hypot(dxW, dzW) <= eps) {
+          return { pos: flatWater, jump: false, jumpClear: false };
+        }
+        if (inside(flatWater) && waterCorridor(t, from, flatWater, { pad: 0 })) {
+          return { pos: flatWater, jump: false };
+        }
+        // Step out of shallow water onto adjacent dry bank (+0..+1.05m)
+        for (const bank of landings(flatWater, from.y - 0.25, from.y + 1.05)) {
+          if (inside(bank) && sweptBodyClear(t, from, { ...from, y: Math.max(from.y, bank.y) }, { pad: 0, dry: false }) &&
+              sweptBodyClear(t, { ...from, y: Math.max(from.y, bank.y) }, bank, { pad: 0, dry: false })) {
+            return { pos: bank, jump: bank.y > from.y + 0.15 };
+          }
+        }
+      }
+    }
+    return null;
+  }
 
   const dx = to.x - start.x, dz = to.z - start.z, length = Math.hypot(dx, dz);
   const maxJump = 1.25;

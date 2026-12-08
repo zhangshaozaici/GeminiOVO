@@ -1,17 +1,11 @@
-export const META = Object.freeze({
-  id: 'sustain',
-  version: 1,
-  description: 'Maintain readiness (food, health, tools, armor, weapon, shield, torches, rest) via inventory, drops, chests, and budgeted craft.',
-});
+export const META = Object.freeze({ id: 'sustain', version: 1, description: 'Maintain survival readiness (food, health, gear, torches, rest).' });
 
-const OVERWORLD_DIMENSIONS = new Set(['overworld', 'minecraft:overworld', 'overworld_caves', 'minecraft:overworld_caves']);
+const OVERWORLD_DIMS = new Set(['overworld', 'minecraft:overworld', 'overworld_caves', 'minecraft:overworld_caves']);
 const TIER_TO_SWORD = Object.freeze({ 1: 'wooden_sword', 2: 'stone_sword', 3: 'iron_sword', 4: 'diamond_sword', 5: 'netherite_sword' });
 const NETHER_BUILDING_STOCK = /^(?:stone|cobblestone|mossy_cobblestone|granite|diorite|andesite|tuff|deepslate|cobbled_deepslate|blackstone|netherrack|basalt|end_stone|obsidian|dirt|(?:polished_)?blackstone_bricks|stone_bricks|deepslate_bricks|nether_bricks)$/;
 const RAW_MEATS = new Set(['mutton', 'beef', 'porkchop', 'chicken', 'rabbit', 'cod', 'salmon']);
 
-function isBedUnsafeDimension(snap) {
-  return snap?.bedWorks === false || (typeof snap?.dimension === 'string' && snap.dimension.length > 0 && !OVERWORLD_DIMENSIONS.has(snap.dimension));
-}
+const isBedUnsafeDimension = (s) => s?.bedWorks === false || (typeof s?.dimension === 'string' && s.dimension.length > 0 && !OVERWORLD_DIMS.has(s.dimension));
 
 export async function run(params = {}, ctx = {}) {
   const { mc, helpers } = ctx;
@@ -35,12 +29,12 @@ export async function run(params = {}, ctx = {}) {
   const foodCount = (s) => helpers.countItem(s, (name) => helpers.catalog.isSafeFood(name));
   let nether, shelterNext, restMeta;
 
-  const blockedReceipt = (receipt) => helpers.failReceipt({
+  const placedStations = [];
+  const blockedReceipt = (r) => helpers.failReceipt({
     playbook: 'sustain', snap, confirmed: satisfied.length, remaining: Math.max(1, unresolved.length),
-    reason: receipt.reason ?? 'readiness_blocked', ...(receipt.effects && { effects: receipt.effects }),
+    reason: r.reason ?? 'readiness_blocked', ...(r.effects && { effects: r.effects }),
   });
-  const checkFatal = (acq) => (helpers.classifyReceipt(acq).isUnknown || acq?.closeBlocked)
-    ? blockedReceipt(acq) : null;
+  const checkFatal = (a) => (helpers.classifyReceipt(a).isUnknown || a?.closeBlocked) ? blockedReceipt(a) : null;
 
   const equipVerified = async (itemName, destination, slot, itemRef) => {
     const eq = await mc.equip({ item: itemName, destination, ...(slot !== undefined && { slot }), ...(itemRef && { itemRef }) });
@@ -50,7 +44,7 @@ export async function run(params = {}, ctx = {}) {
     return { ok: true };
   };
 
-  const acquireOpts = { allowChestSearch: params.allowChestSearch !== false, chestSearchRadius: params.chestSearchRadius ?? 16, maxChestPeeks: params.maxChestPeeks ?? 3, checkedChests, allowDiamondCraft: diamondAuthorized, allowIronCraft: params.allowIronCraft !== false, craftBudget: allowedMaterials, maxCrafts, craftCounter, allowPlaceTable: params.allowPlaceTable !== false, prepWood: true, ensureTable: true, allowWoodConversion: true, minDurability };
+  const acquireOpts = { allowChestSearch: params.allowChestSearch !== false, chestSearchRadius: params.chestSearchRadius ?? 16, maxChestPeeks: params.maxChestPeeks ?? 3, checkedChests, allowDiamondCraft: diamondAuthorized, allowIronCraft: params.allowIronCraft !== false, craftBudget: allowedMaterials, maxCrafts, craftCounter, allowPlaceTable: params.allowPlaceTable !== false, prepWood: true, ensureTable: true, allowWoodConversion: true, minDurability, placedStations };
   const acquire = (req, extra, cat = req?.kind ?? 'item') => helpers.acquireItemOrGear(mc, snap, req, { ...acquireOpts, peeksUsed: peekFor(cat), ...extra });
 
   const expanded = [];
@@ -125,9 +119,6 @@ export async function run(params = {}, ctx = {}) {
 
     if (deficit === 'food') {
       const effectiveMinFood = (snap.health ?? 20) < minHealth ? Math.max(minFood, 18) : minFood;
-      if ((snap.food ?? 20) < effectiveMinFood && helpers.pickSafeFood(snap)) {
-        await helpers.narrate(ctx, 'sustain', '先吃两口，填饱肚子才好继续跑。', { silent: params.silent });
-      }
       const eaten = await helpers.eatIfNeeded(snap, { minFood: effectiveMinFood });
       if (eaten.fatal) return blockedReceipt(eaten);
       if (eaten.ate) {
@@ -345,8 +336,12 @@ export async function run(params = {}, ctx = {}) {
         continue;
       }
       const beforeSnap = snap;
-      const useBed = await helpers.retryOnReflexPause(() => mc.use({ via: 'block', aim: { pos: beds[0].pos }, autoApproach: true }));
-      if (helpers.classifyReceipt(useBed).isUnknown) return blockedReceipt(helpers.mutationFailure(useBed));
+      let useBed = null;
+      for (const cand of beds.slice(0, 4)) {
+        useBed = await helpers.retryOnReflexPause(() => mc.use({ via: 'block', aim: { pos: cand.pos }, autoApproach: true }));
+        if (helpers.classifyReceipt(useBed).isUnknown) return blockedReceipt(helpers.mutationFailure(useBed));
+        if (useBed?.status === 'ok' || useBed?.bedStatus === 'monsters_nearby' || useBed?.bedStatus === 'not_possible_now' || useBed?.bedStatus === 'respawn_set_only') break;
+      }
       if (useBed?.status !== 'ok') { unresolved.push({ deficit: 'rest', reason: useBed?.reason ?? 'rest_failed' }); continue; }
       if (useBed?.bedStatus === 'monsters_nearby' || useBed?.bedStatus === 'not_possible_now') {
         unresolved.push({ deficit: 'rest', reason: useBed.bedStatus });
@@ -403,6 +398,11 @@ export async function run(params = {}, ctx = {}) {
         unresolved.push({ deficit: 'rest', reason: failReason });
       }
     }
+  }
+  if (helpers.reclaimStation) for (const st of placedStations.splice(0).reverse()) {
+    const rec = await helpers.reclaimStation(st.pos, st.item, snap, { ctx, budget: ctx?.budget, furnaceEmpty: true });
+    if (rec?.snap) snap = rec.snap;
+    if (rec?.effects === 'unknown') return blockedReceipt(rec);
   }
 
   if (didMutate) snap = await mc.observe({ what: 'state' });

@@ -83,8 +83,17 @@ export const ORE_Y_BANDS = Object.freeze({
   }),
 });
 
+export const COMBAT_THRESHOLDS = Object.freeze({
+  CRITICAL_HP: 6,
+  LOW_HP: 8,
+  RECOVERED_HP: 16,
+  ESCAPE_PROGRESS_DIST: 2.5,
+  ESCAPE_STALL_MS: 4500,
+});
+
 export const SURVIVAL_RULES_1201 = Object.freeze({
   ORE_Y_BANDS,
+  COMBAT_THRESHOLDS,
   REGEN_MIN_FOOD: 18,
   SPRINT_MIN_FOOD: 7,
   SHIELD_DISABLE_MOBS: Object.freeze(['vindicator', 'piglin_brute']),

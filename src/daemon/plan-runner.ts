@@ -498,9 +498,12 @@ export class PlanRunner {
               });
         // Measure runnable-to-launch, including the bounded worker handoff but not reflex wait.
         if (runnableSince !== null) this.host.recordPhase('local_step_handoff_ms', performance.now() - runnableSince);
+        const remainingSteps = Math.max(0, plan.steps.length - plan.next);
+        const atLowWaterStep =
+          (plan.steps.length >= 3 && remainingSteps <= 1) ||
+          ((plan.steps.length >= 2 || job.queuedAt != null) && remainingSteps === 0);
         if (
-          (plan.steps.length >= 2 || job.queuedAt != null) &&
-          plan.next >= plan.steps.length &&
+          atLowWaterStep &&
           this.exec.jobQueue.length === 0 &&
           !this.exec.queuePaused
         ) {
@@ -508,7 +511,7 @@ export class PlanRunner {
             plan_id: plan.id,
             plan_rev: plan.rev,
             current_step: step.id,
-            remaining_steps: 0,
+            remaining_steps: remainingSteps,
           });
         }
         result = await job.stepHandle.done;

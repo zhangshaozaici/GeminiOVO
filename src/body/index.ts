@@ -26,10 +26,10 @@ export {
   quoteDig,
 } from './world/work-quote.js';
 export * from './scan-around.js';
-export * from './reflex-scheduler.js';
 export * from './reflex/fall-water.js';
 export * from './reflex/breath-plan.js';
 export { AutonomyStack, StopLatch, AUTONOMY_TIERS, FATAL_HAZARDS } from './autonomy-stack.js';
+export type { AnchorInput, AnchorKind, ReflexOutcomeInput } from './autonomy/types.js';
 export { RISKY_FOODS } from './survival/food-catalog.js';
 export * from './policies.js';
 export * from './combat/evidence.js';
@@ -42,3 +42,10 @@ export * from './mineflayer-adapter.js';
 export * from './mineflayer-driver.js';
 export * from './navigation/index.js';
 export { raycastFirstHit } from './navigation/work-geometry.js';
+export { preScreenWorkStances } from './navigation/goals.js';
+export { validatePropsAgainstDefs } from './world/placement-spec.js';
+export { normalizeSlots } from './inventory/capacity.js';
+export { patchSmithingWindow1201 } from './inventory/player-slots.js';
+export { decodeSlotStack } from './inventory/window-transport.js';
+export { shouldInvalidateContainerMemory } from './protocol/bot-event-bridge.js';
+export { TWO_TALL_PLACEABLES } from './v5/use/shared.js';

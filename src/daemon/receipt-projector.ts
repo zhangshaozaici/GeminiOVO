@@ -49,15 +49,15 @@ interface JsonSchemaObject {
   required?: readonly string[];
 }
 
-export function isZeroTruncated(truncated: unknown): boolean {
+function isZeroTruncated(truncated: unknown): boolean {
   return Boolean(
     isRecord(truncated) &&
       Object.values(truncated).every((v) => v === 0)
   );
 }
 
-export const isEvidenceRecord = (value: unknown): value is UnknownRecord => isRecord(value);
-export function hasExactEvidence(records: unknown[], evidence: unknown): boolean {
+const isEvidenceRecord = (value: unknown): value is UnknownRecord => isRecord(value);
+function hasExactEvidence(records: unknown[], evidence: unknown): boolean {
   if (!isEvidenceRecord(evidence)) return false;
   const fields=Object.entries(evidence);
   return fields.length>0 && records.some(record=>isEvidenceRecord(record) &&
@@ -67,6 +67,9 @@ export function hasExactEvidence(records: unknown[], evidence: unknown): boolean
 export function projectCompactReceipt(receipt: ActionReceipt, explicitFlag?: boolean, records?: unknown[] | null): ActionReceipt {
   const out: ActionReceipt = { ...receipt };
   delete out.compactEligible;
+  delete out.stderrRows;
+  delete out.phases;
+  delete out.prewarm_outcome;
   // Only legacy/injected runners or a pruned event still carry text alone.
   const legacy=records ? null : new DiagnosticLedger(LIMITS.STDERR_MAX_CHARS);
   const diagnostics: DiagnosticRow[] = [];
@@ -104,6 +107,12 @@ export function projectCompactReceipt(receipt: ActionReceipt, explicitFlag?: boo
   const partial=receipt.effects===FX.PARTIAL && (softOnly || explicitFlag===true);
   const bpUnconfirmed = bp?.unconfirmed;
   const hasBpUnconfirmed = Array.isArray(bpUnconfirmed) && bpUnconfirmed.length > 0;
+  if (receipt.effects !== FX.UNKNOWN && !hasHard && !receipt.unconfirmed) {
+    if (!out.stdout) delete out.stdout;
+    if (isZeroTruncated(out.truncated)) delete out.truncated;
+    if (out.blocker === null) delete out.blocker;
+    if (out.body_progress && out.progress) delete out.progress;
+  }
   if (receipt.state!==J.OK || receipt.error || receipt.unconfirmed || hasHard ||
       (receipt.truncated && !isZeroTruncated(receipt.truncated)) ||
       (explicitFlag===false && !softOnly) ||
@@ -113,12 +122,14 @@ export function projectCompactReceipt(receipt: ActionReceipt, explicitFlag?: boo
   }
   if (!out.stdout) delete out.stdout;
   if (isZeroTruncated(out.truncated)) delete out.truncated;
+  if (out.blocker === null) delete out.blocker;
+  if (out.body_progress && out.progress) delete out.progress;
   return out;
 }
 
-export function compactBoundedArray<T>(list: T[], maxItems?: number): T[] | { count: number; sample: T[] };
-export function compactBoundedArray(list: unknown, maxItems?: number): unknown;
-export function compactBoundedArray(list: unknown, maxItems = 8): unknown {
+function compactBoundedArray<T>(list: T[], maxItems?: number): T[] | { count: number; sample: T[] };
+function compactBoundedArray(list: unknown, maxItems?: number): unknown;
+function compactBoundedArray(list: unknown, maxItems = 8): unknown {
   if (!Array.isArray(list) || list.length <= maxItems) return list;
   return { count: list.length, sample: list.slice(0, Math.min(4, maxItems)) };
 }

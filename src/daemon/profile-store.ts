@@ -62,6 +62,7 @@ export interface ValidatedProfile {
   cheatShortcuts: boolean;
   autoDefend: boolean;
   allowAutoDrop: boolean;
+  allowDiamondCraft?: boolean;
   ownerAck?: boolean;
   fallWaterReflex?: boolean;
   ambientChat?: boolean;
@@ -303,6 +304,9 @@ export function validateProfile(name: string, raw: unknown): ValidatedProfile {
   if (raw.allowAutoDrop !== undefined && typeof raw.allowAutoDrop !== 'boolean') {
     bad(`Profile "${name}".allowAutoDrop must be a boolean.`);
   }
+  if (raw.allowDiamondCraft !== undefined && typeof raw.allowDiamondCraft !== 'boolean') {
+    bad(`Profile "${name}".allowDiamondCraft must be a boolean.`);
+  }
   if (raw.ownerAck !== undefined && typeof raw.ownerAck !== 'boolean') {
     bad(`Profile "${name}".ownerAck must be a boolean.`);
   }
@@ -350,6 +354,7 @@ export function validateProfile(name: string, raw: unknown): ValidatedProfile {
     cheatShortcuts: Boolean(raw.cheatShortcuts),
     autoDefend: raw.autoDefend === undefined ? true : raw.autoDefend,
     allowAutoDrop: raw.allowAutoDrop === undefined ? true : raw.allowAutoDrop,
+    ...(raw.allowDiamondCraft !== undefined ? { allowDiamondCraft: raw.allowDiamondCraft } : {}),
     ...(raw.ownerAck !== undefined ? { ownerAck: raw.ownerAck } : {}),
     ...(raw.fallWaterReflex !== undefined ? { fallWaterReflex: raw.fallWaterReflex } : {}),
     ...(raw.ambientChat !== undefined ? { ambientChat: raw.ambientChat } : {}),
@@ -603,7 +608,7 @@ export function startDefaultUdpLanListener(
       socket.on('error', () => {
         if (!closed) {
           closed = true;
-          try { socket?.close(); } catch {}
+          try { socket?.close(); } catch { /* ignore: socket already closed on error */ }
           socket = null;
         }
         resolve(false);
@@ -622,13 +627,13 @@ export function startDefaultUdpLanListener(
           try {
             socket.addMembership('224.0.2.60', ip);
             joined++;
-          } catch {}
+          } catch { /* ignore: interface may not support IPv4 multicast membership */ }
         }
         if (joined === 0) {
           try {
             socket.addMembership('224.0.2.60');
             joined++;
-          } catch {}
+          } catch { /* ignore: default multicast membership unavailable on host */ }
         }
         resolve(joined > 0);
       });
@@ -642,7 +647,7 @@ export function startDefaultUdpLanListener(
       if (closed) return;
       closed = true;
       if (socket) {
-        try { socket.close(); } catch {}
+        try { socket.close(); } catch { /* ignore: UDP socket already closed */ }
         socket = null;
       }
     },
@@ -728,7 +733,7 @@ export async function discoverLocalLanPort({
     }
     await Promise.allSettled([...inFlight]);
   } finally {
-    try { listener?.close?.(); } catch {}
+    try { listener?.close?.(); } catch { /* ignore: LAN listener teardown failure */ }
   }
 
   if (signal?.aborted) {

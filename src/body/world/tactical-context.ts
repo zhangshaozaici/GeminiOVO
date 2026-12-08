@@ -98,7 +98,7 @@ function inventorySummary(
     best = { name, tier, remaining };
   }
   for (const drop of drops.slice(0, 8)) {
-    const room = Reflect.apply(freeStorageFor, undefined, [ledger, { ...drop, name: drop.item }, data ?? null]) as number;
+    const room = freeStorageFor(ledger, { ...drop, name: drop.item }, data ?? null);
     totalFreeFor[drop.item] = Math.min(totalFreeFor[drop.item] ?? room, room);
   }
   return {

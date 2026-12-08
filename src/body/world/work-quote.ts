@@ -1,5 +1,5 @@
 import minecraftData from 'minecraft-data';
-import { TARGET_MC_VERSION, isWaterloggedState } from '../../contracts/index.js';
+import { TARGET_MC_VERSION, isWaterloggedState, preferredToolKind, requiredPickaxeTier } from '../../contracts/index.js';
 import { checkPiglinSensitivity } from '../../policy/index.js';
 import { chooseMiningTool, miningWear, normalizeMiningEffects } from '../policies.js';
 import type { MiningEffectLike } from '../policies.js';
@@ -192,6 +192,7 @@ export interface DigQuoteIntent {
   requireAirPocket?: boolean;
   allowFalling?: boolean;
   allowWater?: boolean;
+  allowSlowDig?: boolean;
 }
 
 export type DigQuoteResult = {
@@ -916,6 +917,32 @@ export function quoteDig(
       };
     }
 
+    if (!intent.emergencyBreath && !intent.allowSlowDig && Number.isFinite(choice.timeMs) && choice.timeMs >= 6000 && hardness < 10) {
+      const reqTier = requiredPickaxeTier(priceBlock.name);
+      const prefKind = preferredToolKind(priceBlock.name);
+      const toolName = (choice.item as ItemLike | null | undefined)?.name ?? '';
+      const hasMatchingTool = Boolean(toolName && prefKind && toolName.endsWith(`_${prefKind}`));
+      const underwaterSlow = submerged && getEnchantLevel(toolCtx.helmetEffects ?? null, 'aqua_affinity') <= 0;
+      if (!hasMatchingTool || !grounded || underwaterSlow) {
+        return {
+          ok: false,
+          reason: !hasMatchingTool
+            ? (intent.requirePick || intent.requireHarvestTool || reqTier > 0 ? 'needs_tool' : 'slow_dig_blocked')
+            : (!grounded ? 'airborne_slow_dig' : 'underwater_slow_dig'),
+          face: hit?.normal,
+          aim: hit?.point,
+          stance: stanceWithFlags,
+          tool: (choice.item as ItemLike | null | undefined) ?? null,
+          swap: Boolean(choice.swap),
+          digTimeMs: choice.timeMs,
+          expectedMs: choice.costMs,
+          approachMs,
+          needsSettle,
+          hazards: hazardCheck.hazards,
+        };
+      }
+    }
+
     const expectedMs = choice.costMs;
     const receiptTailMs = intent.receiptTailMs ?? 180;
     const airSupply = intent.airSupply ?? toolContext?.airSupply ?? pose?.airSupply ?? null;
@@ -1047,4 +1074,3 @@ export function resolveBlockDropNames(
   );
 }
 
-export { miningWear };

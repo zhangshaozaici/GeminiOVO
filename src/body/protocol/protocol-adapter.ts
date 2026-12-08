@@ -116,8 +116,8 @@ export interface ProtocolAdapter {
  * without exposing `_client` outside `src/body/protocol/`.
  */
 export function clientChannel(bot: ProtocolBotSource): ProtocolPacketChannel | null {
-  if (!bot || typeof bot !== 'object') return null;
-  const raw: unknown = Reflect.get(bot, '_client');
+  if (!bot || typeof bot !== 'object' || !('_client' in bot)) return null;
+  const raw: unknown = (bot as { _client?: unknown })._client;
   const rec = asRecord(raw);
   return rec ? (rec as ProtocolPacketChannel) : null;
 }
@@ -208,7 +208,7 @@ export function prependClientPacketListener(
   return false;
 }
 
-export const PROTOCOL_ADAPTER_1201: ProtocolAdapter = Object.freeze({
+const PROTOCOL_ADAPTER_1201: ProtocolAdapter = Object.freeze({
   mcVersion: PROTOCOL_1201_MC_VERSION,
   protocolVersion: PROTOCOL_1201_NUMBER,
   entityStatus: ENTITY_STATUS_1201,
@@ -238,18 +238,6 @@ const ADAPTER_BY_KEY = new Map<string | number, ProtocolAdapter>([
   [PROTOCOL_1201_NUMBER, PROTOCOL_ADAPTER_1201],
   [String(PROTOCOL_1201_NUMBER), PROTOCOL_ADAPTER_1201],
 ]);
-
-export const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze([PROTOCOL_1201_MC_VERSION] as const);
-
-/**
- * Returns `true` when the requested Minecraft version or protocol number has an
- * exact registered `ProtocolAdapter`.
- */
-export function isProtocolVersionSupported(versionOrProtocol?: string | number | null): boolean {
-  if (versionOrProtocol == null || versionOrProtocol === '') return true;
-  const key = typeof versionOrProtocol === 'string' ? versionOrProtocol.trim() : versionOrProtocol;
-  return ADAPTER_BY_KEY.has(key);
-}
 
 /**
  * Resolves a versioned `ProtocolAdapter` by Minecraft version string (e.g. `'1.20.1'`)

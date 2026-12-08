@@ -5,14 +5,12 @@ import { EntityIndex, shaftExit } from './movements.js';
 import { STOP_XZ, STOP_Y, WorldGeometry } from './work-geometry.js';
 import { corridorBounds, elevationCorridor, footprintCorridor, footprintSupports, groundCorridor, groundMotion,
   jumpCorridor, sweptBodyClear } from './corridor.js';
-import { forecastBankApproach, forecastBankStep, forecastParkour, forecastRunUpHop, verifyParkour, type ParkourBotLike, type ParkourControlState, type ParkourFrame, type ParkourMacro, type ParkourSimContext, type ParkourSpecLike } from './parkour.js';
 import { planBreathEscape } from '../reflex/breath-plan.js';
 import { isEyeSubmerged, resolveRemainingAirMs } from '../world/work-quote.js';
-import { computeSwimControls, treadWaterSurface } from './water-locomotion.js';
+import { computeSwimControls, hasClearWaterColumnToAir, treadWaterSurface } from './water-locomotion.js';
 import { readEntityStatusEffects } from '../world-query/threat-sample.js';
 import type { NavObstacleHit, RouteSpec, StancePos, TerrainCellDesc, TerrainSourceLike, TerrainViewLike, Vec3Like } from './types.js';
 import type { IndexableEntityLike } from './route-policy.js';
-export { computeSwimControls };
 
 export interface LocoVec3 extends Vec3Like {
   clone?: () => LocoVec3;
@@ -86,7 +84,7 @@ export interface PrismarinePlayerStateLike {
   attributes?: Record<string, LocoPhysicsAttrLike | undefined>;
 }
 
-export interface LocoBotLike extends Omit<ParkourBotLike, 'entity' | 'physics' | 'inventory' | 'blockAt'> {
+export interface LocoBotLike {
   entity: LocoEntityLike;
   entities?: Record<string, IndexableEntityLike> | null;
   food?: number;
@@ -111,7 +109,6 @@ export interface LocoEntityIndexLike {
   blocksSweep: (from: LocoVec3, to: LocoVec3, width?: number, height?: number) => boolean;
   isBlockedOnlyByPassive?: (from: LocoVec3, to: LocoVec3, width?: number, height?: number) => boolean;
   occupies: (to: LocoVec3, from?: LocoVec3) => boolean;
-  blocksParkour: (macro: ParkourMacroLike) => boolean;
 }
 
 export interface LocoCorridorHandle {
@@ -141,38 +138,25 @@ export interface LocoExecutorLike extends LocoMinimalExecutorLike {
     deadlineMs?: number;
     walkSummary?: unknown;
   };
-  spec: Pick<RouteSpec, 'mode' | 'allowSprint' | 'allowSprintJump' | 'maxDropDown'> & ParkourSpecLike;
+  spec: Pick<RouteSpec, 'mode' | 'allowSprint' | 'allowSprintJump' | 'maxDropDown'>;
   corrections: number;
   changeSeq: number;
   tickSeq: number;
   activeCorridor: LocoCorridorHandle | null;
-  onParkourTick: (() => void) | null;
   watch: {
     pause: () => void;
-    sample: (pos: LocoVec3, moving: boolean, waypoint: LocoVec3) => boolean;
+    sample: (pos: LocoVec3, moving: boolean, waypoint: LocoVec3, opts?: { stallThreshold?: number }) => boolean;
   };
   now: () => number;
   guard: () => void;
-  clear: () => void;
+  clear: (opts?: { keepWaterBuoyancy?: boolean; descend?: boolean }) => void;
   tick: () => Promise<unknown>;
   control: (name: string, active: boolean) => void;
   steer: (pos: Vec3) => Promise<unknown>;
   occupied: (next: LocoVec3, from: LocoVec3) => boolean;
   entities: () => LocoEntityIndexLike;
   corridorChanged: (seq: number, bounds: readonly number[] | undefined) => boolean;
-  trackParkourTicks: () => () => void;
-  applyParkourControls: (controls: Partial<ParkourControlState>) => void;
-  releaseParkourMove: () => void;
 }
-
-export type ParkourFrameLike = ParkourFrame;
-
-export interface ParkourPlaybackLike {
-  frames: readonly ParkourFrameLike[];
-  landingTick?: number | null;
-}
-
-export type ParkourMacroLike = ParkourMacro;
 
 export interface BreathCandidateLike {
   requiresDig?: boolean;
@@ -227,19 +211,30 @@ const smooth = (a: LocoStance, b: LocoStance, c: LocoStance) =>
   Math.abs(between(angle(aimAt(a), aimAt(b)), angle(aimAt(b), aimAt(c)))) <= 0.9;
 const withMedium = <T extends LocoVec3>(pos: T, medium: string): T & { medium: string } =>
   Object.defineProperty(pos, 'medium', { value: medium, enumerable: false, configurable: true }) as T & { medium: string };
+let _sculkMemo = { t: null as LocoTerrainLike | null, cx: 0, cy: 0, cz: 0, at: 0, hit: false };
 const nearSculkSensor = (t: LocoTerrainLike | null | undefined, p: LocoVec3 | null | undefined) => {
   if (!t || !p) return false;
-  const cx = Math.floor(p.x), cy = Math.floor(p.y), cz = Math.floor(p.z);
+  const cy = Math.floor(p.y);
+  // Deep Dark / sculk sensors only generate below Y=0; skip the 605-block 3D scan above Y=16.
+  if (cy > 16) return false;
+  const cx = Math.floor(p.x), cz = Math.floor(p.z);
+  const now = Date.now();
+  if (_sculkMemo.t === t && Math.abs(cx - _sculkMemo.cx) <= 1 && Math.abs(cy - _sculkMemo.cy) <= 1 &&
+      Math.abs(cz - _sculkMemo.cz) <= 1 && now - _sculkMemo.at < 250) {
+    return _sculkMemo.hit;
+  }
   const hasXYZ = typeof t.atXYZ === 'function';
-  for (let dx = -5; dx <= 5; dx++) {
-    for (let dz = -5; dz <= 5; dz++) {
+  let hit = false;
+  for (let dx = -5; dx <= 5 && !hit; dx++) {
+    for (let dz = -5; dz <= 5 && !hit; dz++) {
       for (let dy = -2; dy <= 2; dy++) {
         const b = hasXYZ ? t.atXYZ!(cx + dx, cy + dy, cz + dz) : t.at({ x: cx + dx, y: cy + dy, z: cz + dz });
-        if (b?.isSculkSensor) return true;
+        if (b?.isSculkSensor) { hit = true; break; }
       }
     }
   }
-  return false;
+  _sculkMemo = { t, cx, cy, cz, at: now, hit };
+  return hit;
 };
 
 export function isStableWaterExit(
@@ -287,6 +282,28 @@ export function isStableWaterExit(
     up2.loaded && !up2.fenced && !up2.isLava && !up2.isHazard && !up2.shapes?.length);
 }
 
+function nearPartialBlock(t: LocoTerrainLike, p: LocoVec3): boolean {
+  const cx = Math.floor(p.x), cy = Math.floor(p.y), cz = Math.floor(p.z);
+  const hasXYZ = typeof t.atXYZ === 'function';
+  for (let dx = -1; dx <= 1; dx++) {
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dy = -1; dy <= 0; dy++) {
+        const b = hasXYZ ? t.atXYZ!(cx + dx, cy + dy, cz + dz) : t.at({ x: cx + dx, y: cy + dy, z: cz + dz });
+        if (!b.loaded || b.isAir || b.isWater) continue;
+        if (b.shapes.length > 1) return true;
+        if (b.shapes.length === 1) {
+          const sh = b.shapes[0];
+          const h = sh[4];
+          if (h > 0 && (Math.abs(h - 1) > 1e-4 || sh[0] > 1e-4 || sh[2] > 1e-4 || sh[3] < 1 - 1e-4 || sh[5] < 1 - 1e-4)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 export class Locomotion {
   ex: LocoExecutorLike;
   t: LocoTerrainLike;
@@ -323,6 +340,52 @@ export class Locomotion {
           (Math.abs(p.y - s.y) <= 0.08 && groundCorridor(t, { ...p, y: s.y }, center(s), { ...standing, pad: 0, allowIce: true })));
         if (takeUp) return withMedium({ ...takeUp, feet: { x: p.x, y: p.y, z: p.z }, recenter: true }, t.at(takeUp).isWaterVolume ? 'water' : 'ground');
       }
+      // Off-center multi-shape support (e.g. stair lower tread at y+0.5 or slab/wall micro-contact
+      // where strict bodyBoxAt sees a 0.01-block riser graze): verify real solid floor under feet,
+      // then resolve a recoverable transition stance to the nearest cleared full-surface neighbor.
+      const hasSolidUnderFeet = supported.length > 0 || (() => {
+        const half = standing.width / 2;
+        const yLo = Math.floor(p.y - 0.16) - 1, yHi = Math.floor(p.y + 0.16);
+        for (let bx = Math.floor(p.x - half); bx < p.x + half; bx++) {
+          for (let bz = Math.floor(p.z - half); bz < p.z + half; bz++) {
+            for (let by = yLo; by <= yHi; by++) {
+              const blk = t.at({ x: bx, y: by, z: bz });
+              if (!blk.loaded || !blk.isSolidFloor) continue;
+              for (const [x0, , z0, x1, y1, z1] of blk.shapes) {
+                if (Math.abs(by + y1 - p.y) <= 0.16 &&
+                    p.x > bx + x0 - half && p.x < bx + x1 + half &&
+                    p.z > bz + z0 - half && p.z < bz + z1 + half) return true;
+              }
+            }
+          }
+        }
+        return false;
+      })();
+      if (hasSolidUnderFeet) {
+        const nearCandidates: LocoStance[] = [];
+        const slidePose = { width: Math.max(0.45, standing.width - 0.1), height: standing.height, pad: 0 };
+        for (let dx = -1; dx <= 1; dx++) {
+          for (let dz = -1; dz <= 1; dz++) {
+            for (let dy = -1; dy <= 1; dy++) {
+              const cand = { x: c.x + dx, y: c.y + dy, z: c.z + dz };
+              const surf = t.surfaceAt(cand);
+              if (surf === null || surf !== cand.y) continue;
+              if (Math.abs(cand.y - p.y) > 0.55) continue;
+              const aim = center(cand);
+              if (distance(aim, p) > 1.25) continue;
+              if (!t.hasBodyClearance(cand, cand.y)) continue;
+              const crestY = Math.max(p.y, cand.y);
+              if (!sweptBodyClear(t, { x: p.x, y: crestY, z: p.z }, { ...aim, y: crestY }, slidePose)) continue;
+              nearCandidates.push(cand);
+            }
+          }
+        }
+        nearCandidates.sort((a, b) => distance(center(a), p) - distance(center(b), p));
+        if (nearCandidates.length) {
+          const picked = nearCandidates[0];
+          return withMedium({ ...picked, feet: { x: p.x, y: p.y, z: p.z }, recenter: true }, t.at(picked).isWaterVolume ? 'water' : 'ground');
+        }
+      }
     }
     const wet = this.waterCell(p);
     if (wet && this.t.hasBodyClearance(wet)) return withMedium(wet, 'water');
@@ -340,16 +403,25 @@ export class Locomotion {
     signal?.addEventListener('abort', abort, { once: true });
     ex.watch.pause();
     let settleTick = false;
+    const offCenterStep = Boolean(stance.feet && Math.abs(stance.feet.y - stance.y) > 0.025);
+    const maxDy = offCenterStep ? 0.6 : 0.025;
     try {
       for (;;) {
         ex.guard();
         const p = this.feet, v = this.entity.velocity ?? { x: 0, y: 0, z: 0 }, st = this.stance();
         if (signal?.aborted || revision !== ex.corrections || this.hazard() ||
-            Math.abs(p.y - stance.y) > 0.025 || t.surfaceAt(stance) !== stance.y) return false;
+            Math.abs(p.y - stance.y) > maxDy || t.surfaceAt(stance) !== stance.y) return false;
         const d = horizontal(p, aim), speed = Math.hypot(v.x, v.z), feet = { ...p, y: stance.y };
         const coast = footprintSupports(t, feet, pose).some((s) => s.ice) ? 10 : 2.25;
         const brake = offset(feet, v.x * coast, 0, v.z * coast);
-        if (!footprintCorridor(t, feet, aim, pose) || !footprintCorridor(t, feet, brake, pose) ||
+        const corridorOk = offCenterStep
+          ? (() => {
+              const crestY = Math.max(p.y, stance.y);
+              const slidePose = { width: Math.max(0.45, pose.width - 0.1), height: pose.height, pad: 0 };
+              return sweptBodyClear(t, { x: p.x, y: crestY, z: p.z }, { ...aim, y: crestY }, slidePose);
+            })()
+          : (footprintCorridor(t, feet, aim, pose) && footprintCorridor(t, feet, brake, pose));
+        if (!corridorOk ||
             ex.entities().blocksSweep(feet, aim, pose.width, pose.height) ||
             ex.entities().blocksSweep(feet, brake, pose.width, pose.height)) return false;
         if (!st) {
@@ -541,6 +613,33 @@ export class Locomotion {
     const { ex, t } = this;
     if (hazard === 'drowning') {
       try {
+        if (!t.breathable(this.eye())) {
+          const col = hasClearWaterColumnToAir(t, this.feet, {
+            width: this.entity.width ?? 0.6,
+            height: this.entity.height ?? 1.8,
+          });
+          if (col.clear) {
+            const floatDeadline = Math.min(ex.ctx.deadlineMs ?? Infinity, ex.now() + 3500);
+            let bestY = this.feet.y;
+            let stallTicks = 0;
+            while (ex.now() < floatDeadline && this.waterCell() && !t.breathable(this.eye())) {
+              ex.guard();
+              const current = this.hazard({ checkAir: false });
+              if (current && current !== hazard) return false;
+              for (const k of ['forward', 'back', 'left', 'right', 'sprint', 'sneak']) ex.control(k, false);
+              ex.control('jump', true);
+              await ex.tick();
+              const curY = this.feet.y;
+              if (curY > bestY + 0.05) {
+                bestY = curY;
+                stallTicks = 0;
+              } else if (++stallTicks >= 16) {
+                break;
+              }
+            }
+            if (isStableWaterExit(t, this.entity, this)) return true;
+          }
+        }
         for (let attempt = 0; attempt < 4; attempt++) {
           const { air, ascent } = this.drowningPaths();
           const route = (air[0] ?? ascent)?.route;
@@ -600,7 +699,6 @@ export class Locomotion {
     const aquatic = wetMotion(edge.motion), escape = edge.motion === 'escape', climb = edge.motion === 'climb';
     const shallow = aquatic ? t.surfaceAt(cellEdge) : null, supported = shallow !== null;
     const descend = edge.motion === 'swim_down' || edge.motion === 'dive';
-    const asGround = (!aquatic && !climb) || supported;
     ex.watch.pause(); const revision = ex.corrections;
     let swimPump = false;
     for (;;) {
@@ -609,11 +707,16 @@ export class Locomotion {
       const p = this.feet, vel = this.entity.velocity ?? { x: 0, y: 0, z: 0 };
       if (!escape && !emergency && this.hazard()) return false;
       const d = Math.hypot(aim.x - p.x, aim.z - p.z), st = this.stance();
-      const atHeight = asGround ? Math.abs((shallow ?? edge.y) - p.y) < STOP_Y && this.entity.onGround !== false :
-        climb && edge.y < from.y
-          ? p.y <= edge.y + (t.surfaceAt(cellEdge) === edge.y ? STOP_Y : 0.25) &&
-            (t.surfaceAt(cellEdge) !== edge.y || this.entity.onGround !== false)
-          : (st?.y === Math.floor(edge.y) || (!descend && p.y >= edge.y && p.y < edge.y + 1));
+      const atHeight = !aquatic && !climb
+        ? Math.abs(edge.y - p.y) < STOP_Y && this.entity.onGround !== false
+        : aquatic && supported
+          ? (descend
+              ? Math.abs(shallow - p.y) < STOP_Y && this.entity.onGround !== false
+              : (st?.y === Math.floor(edge.y) || (p.y >= shallow - STOP_Y && p.y < shallow + 1)))
+          : climb && edge.y < from.y
+            ? p.y <= edge.y + (t.surfaceAt(cellEdge) === edge.y ? STOP_Y : 0.25) &&
+              (t.surfaceAt(cellEdge) !== edge.y || this.entity.onGround !== false)
+            : (st?.y === Math.floor(edge.y) || (!descend && p.y >= edge.y && p.y < edge.y + 1));
       if (ex.now() >= end || ex.occupied(cellEdge, from) || !t.hasBodyClearance(cellEdge, edge.y) ||
         (aquatic ? !t.at(cellEdge).isWaterVolume : (!climb || !t.at(cellEdge).isClimbable) && t.surfaceAt(cellEdge) !== edge.y)) return false;
       const glide = edge.ice ? Math.hypot(vel.x, vel.z) : 0;
@@ -623,10 +726,12 @@ export class Locomotion {
       }
       const dx = aim.x - p.x, dz = aim.z - p.z, along = d > 0 ? (dx * vel.x + dz * vel.z) / d : 0;
       const coast = edge.ice ? Math.max(0, along) * 10 : 0;
+      const inWaterExit = !aquatic && !descend && !climb &&
+        (from.medium === 'water' || this.entity.isInWater === true || t.at(p).isWaterVolume);
       let horizontalMove = edge.motion !== 'settle' && (edge.ice ?
         d > stopXz * 0.45 && (d > coast + 0.025 || glide < 0.016) :
-        d > Math.min(aquatic ? 0.10 : 0.12, stopXz * 0.6) &&
-        (aquatic || escape || climb || edge.motion === 'jump' || d > Math.max(0, along) * 1.5 + 0.02 || Math.hypot(vel.x, vel.z) < 0.018));
+        d > Math.min(aquatic || inWaterExit ? 0.10 : 0.12, stopXz * 0.6) &&
+        (aquatic || inWaterExit || escape || climb || edge.motion === 'jump' || d > Math.max(0, along) * 1.5 + 0.02 || Math.hypot(vel.x, vel.z) < 0.018));
       if (edge.ice && edge.motion === 'walk' && from.y === edge.y) {
         const foot = { ...p, y: edge.y }, brake = offset(foot, vel.x * 10, 0, vel.z * 10);
         const towards = offset(foot, (aim.x - p.x) * 0.35 / Math.max(d, 0.35), 0, (aim.z - p.z) * 0.35 / Math.max(d, 0.35));
@@ -646,16 +751,14 @@ export class Locomotion {
         aquatic,
       });
       swimPump = sw.swimPump;
-      const climbOutOfWater = !aquatic && !descend && !climb && this.entity.onGround === false &&
-        (from.medium === 'water' || this.entity.isInWater || t.at(p).isWaterVolume) &&
-        p.y < edge.y + 0.05 && sw.ceilingClear;
+      const climbOutOfWater = inWaterExit && p.y < edge.y + 0.08 && sw.ceilingClear;
       const jump = !descend && (sw.rising || climbOutOfWater || (climb && edge.y > p.y) ||
         (edge.motion === 'jump' && p.y < edge.y - 0.1) || (escape && (this.hazard() === 'lava' || p.y < edge.y - 0.08)));
       const sneak = climb && edge.y < p.y && (t.at(cellEdge).name === 'scaffolding' || t.at(cell(p)).name === 'scaffolding');
       const moving = horizontalMove || jump || descend || (aquatic && supported && !atHeight) || edge.motion === 'drop' || (climb && edge.y < p.y);
       const waypoint = aquatic ? { ...aim, y: shallow ?? edge.y + (descend ? 0.2 : 0.15) } : aim;
       const viscousEmergency = (emergency || escape) && (this.entity.isInLava || this.t.at(p).isLava || this.t.at(p).isWaterVolume);
-      if (!viscousEmergency && ex.watch.sample(p, moving, waypoint)) return false;
+      if (!viscousEmergency && ex.watch.sample(p, moving, waypoint, inWaterExit ? { stallThreshold: 4 } : undefined)) return false;
       if (horizontalMove) await ex.steer(new Vec3(aim.x - sw.leadX, sw.lookY, aim.z - sw.leadZ));
       if (revision !== ex.corrections) return false;
       ex.control('forward', horizontalMove); ex.control('jump', jump);
@@ -780,293 +883,11 @@ export class Locomotion {
     }
   }
 
-  // Align once. All subsequent movement, including braking, is certified and
-  // issued one observed physics tick at a time. No ordinary edge recovery is
-  // safe at a missed takeoff.
-  async crossParkour(macro: ParkourMacroLike): Promise<string | null> {
-    const { ex, bot, t } = this, { from, takeoff, landing, bounds } = macro, { signal } = ex.ctx;
-    const revision = ex.corrections, startSeq = ex.changeSeq;
-    let clock: (() => void) | null = null;
-    const dx = landing.x - takeoff.x, dz = landing.z - takeoff.z, len = Math.hypot(dx, dz), ux = dx / len, uz = dz / len;
-    const origin = center(from), lip = center(takeoff);
-    const proof: ParkourSimContext = {
-      bot: bot as ParkourBotLike,
-      terrain: t,
-      macro,
-    };
-    let interrupted: string | null = null, playback: ParkourPlaybackLike | null = null, cursor = 0;
-    let finishParkour: ((reason: string | null) => void) | null = null;
-    const interrupt = (why: string) => {
-      interrupted = why;
-      ex.clear();
-      finishParkour?.(why);
-    };
-    const abort = () => interrupt('interrupted');
-    const occupied = () => {
-      const index = ex.entities();
-      if (!index.entries.size) return false;
-      if (index.blocksParkour(macro)) return true;
-      let last = this.feet;
-      for (let i = cursor; playback && i < playback.frames.length; i++) {
-        const p = playback.frames[i].position;
-        if (index.blocksSweep(last, p, this.entity.width ?? 0.6, this.entity.height ?? 1.8)) return true;
-        last = p;
-      }
-      return false;
-    };
-    const checkEntities = () => { if (occupied()) interrupt('blocked_entity'); };
-    const check = (): string | null => {
-      ex.guard();
-      if (interrupted || signal?.aborted) return interrupted ?? 'interrupted';
-      if (revision !== ex.corrections) return 'correction';
-      if (ex.corridorChanged(startSeq, bounds)) return 'changed';
-      if (occupied()) return 'blocked_entity';
-      return null;
-    };
-    signal?.addEventListener('abort', abort, { once: true });
-    try {
-      clock = ex.trackParkourTicks();
-      const blocked = check();
-      if (blocked) return blocked;
-      const verifySeq = ex.changeSeq;
-      if (!this.canSprint() || !verifyParkour(t, macro, ex.spec)) return 'changed';
-      // align_runup: a planner label has no trusted momentum or sub-cell
-      // position. Recenter a skewed or edge-clipped approach inside the
-      // certified footprint (STOP_XZ = 0.19 exceeds the 0.185 back-shoulder margin).
-      const lateral = (this.feet.x - origin.x) * uz - (this.feet.z - origin.z) * ux;
-      const alongFrom = (this.feet.x - origin.x) * ux + (this.feet.z - origin.z) * uz;
-      if (Math.abs(lateral) > 0.1 || alongFrom < -0.15 || (key(from) === key(takeoff) && alongFrom > 0.15)) {
-        const align = await this.followGround([{ ...from, stopXz: 0.14 }], from, { direct: true });
-        if (!align.reached) return align.reason ?? 'changed';
-      }
-      ex.activeCorridor = { bounds, hit: 0, interrupt, checkEntities };
-      await ex.steer(new Vec3(this.feet.x + ux, this.eye().y, this.feet.z + uz));
-
-      // Unified synchronous tick-driven parkour state machine:
-      // Mineflayer catch-up loops (e.g., Windows 62.5ms timer firing 2 ticks
-      // synchronously) deliver every physicsTick through ex.onParkourTick before
-      // any microtask resumes, preventing dropped frames or accidental coasting.
-      const half = (this.entity.width ?? 0.6) / 2 + 0.015, height = this.entity.height ?? 1.8;
-      let done = false, finalReason: string | null = 'changed', thrownErr: unknown = null, hasThrown = false;
-      let resolveDone: (() => void) | null = null;
-      let watchdog: ReturnType<typeof setTimeout> | null = null;
-      const clearWatchdog = () => {
-        if (watchdog !== null) { clearTimeout(watchdog); watchdog = null; }
-      };
-      const armWatchdog = () => {
-        if (ex.host.sleep || done) return;
-        clearWatchdog();
-        watchdog = setTimeout(() => { finish('changed'); }, Math.min(250, Math.max(1, (ex.ctx.deadlineMs ?? Infinity) - ex.now())));
-      };
-      const finish = (reason: string | null) => {
-        if (done) return;
-        done = true;
-        finalReason = reason;
-        ex.onParkourTick = null;
-        playback = null;
-        cursor = 0;
-        clearWatchdog();
-        ex.releaseParkourMove();
-        resolveDone?.();
-      };
-      const failErr = (err: unknown) => {
-        if (done) return;
-        done = true;
-        thrownErr = err;
-        hasThrown = true;
-        ex.onParkourTick = null;
-        playback = null;
-        cursor = 0;
-        clearWatchdog();
-        ex.clear();
-        resolveDone?.();
-      };
-      finishParkour = finish;
-
-      let phase: 'rest' | 'run' | 'replay' | 'settle' = 'run';
-      let restTicks = 0, runSteps = 0, settleTicks = 0;
-      let hopped = false, paced = false;
-      let replayBank = false, replayNext: 'after_hop' | 'after_approach' | 'after_flight' = 'after_flight';
-      let launchTick = 0;
-
-      const startReplay = (fl: ParkourPlaybackLike, bank: boolean, nextStage: 'after_hop' | 'after_approach' | 'after_flight') => {
-        if (fl.frames.some(({ position: p }) => p.y > takeoff.y + 1.253 ||
-            Math.floor(p.x - half) < bounds[0] || Math.floor(p.x + half) > bounds[3] ||
-            Math.floor(p.z - half) < bounds[2] || Math.floor(p.z + half) > bounds[5] ||
-            Math.floor(p.y) - 1 < bounds[1] || Math.floor(p.y + height) > bounds[4])) {
-          finish('changed');
-          return;
-        }
-        if (!fl.frames.length) {
-          finish('changed');
-          return;
-        }
-        const issue = check();
-        if (issue) { finish(issue); return; }
-        if (!this.canSprint()) { finish('changed'); return; }
-        phase = 'replay';
-        playback = fl;
-        replayBank = bank;
-        replayNext = nextStage;
-        cursor = 0;
-        launchTick = ex.tickSeq;
-        ex.applyParkourControls(fl.frames[0].controls);
-      };
-
-      const stepSettle = () => {
-        const vel = this.entity.velocity ?? { x: 0, y: 0, z: 0 };
-        const stNow = this.stance(), spd = Math.hypot(vel.x, vel.z);
-        if (stNow && key(stNow) === key(landing) && spd < 0.045) { finish(null); return; }
-        if (!stNow || key(stNow) !== key(landing) || settleTicks >= 2) { finish('changed'); return; }
-        const issue = check();
-        if (issue) { finish(issue); return; }
-        settleTicks++;
-        ex.applyParkourControls({ sneak: true });
-      };
-
-      const stepRun = () => {
-        const issue = check();
-        if (issue) { finish(issue); return; }
-        const p = this.feet, st = this.stance(), projected = (p.x - lip.x) * ux + (p.z - lip.z) * uz;
-        if (!this.canSprint() || !st || !macro.runUpCells.some((c) => key(c) === key(st)) ||
-            Math.abs((p.x - lip.x) * uz - (p.z - lip.z) * ux) > 0.2 || projected > 0.72) {
-          finish('changed');
-          return;
-        }
-        if (macro.kind === 'vault' && !hopped && projected >= -6 && projected <= -2) {
-          const hop = forecastRunUpHop(proof) as ParkourPlaybackLike | null;
-          if (hop) { startReplay(hop, false, 'after_hop'); return; }
-        }
-        if (projected >= -2) {
-          const fl = forecastParkour(proof) as ParkourPlaybackLike | null;
-          if (fl) {
-            if (ex.changeSeq !== verifySeq && ex.corridorChanged(verifySeq, bounds) && !verifyParkour(t, macro, ex.spec)) {
-              finish('changed');
-              return;
-            }
-            startReplay(fl, false, 'after_flight');
-            return;
-          }
-        }
-        if (runSteps >= 36) { finish('changed'); return; }
-        const accelerate = { forward: true, sprint: true };
-        if (!forecastBankStep(proof, accelerate)) {
-          const approach = !paced ? (forecastBankApproach(proof) as ParkourPlaybackLike | null) : null;
-          if (!approach) { finish('changed'); return; }
-          startReplay(approach, true, 'after_approach');
-          return;
-        }
-        runSteps++;
-        ex.applyParkourControls(accelerate);
-      };
-
-      const onTick = () => {
-        if (done) return;
-        try {
-          ex.releaseParkourMove();
-          const vel = this.entity.velocity ?? { x: 0, y: 0, z: 0 };
-          if (phase === 'rest') {
-            restTicks++;
-            const issue = check();
-            if (issue) { finish(issue); return; }
-            if ((this.entity.onGround && vel.y !== 0) || restTicks >= 2) {
-              phase = 'run';
-              stepRun();
-            } else {
-              ex.applyParkourControls({});
-            }
-          } else if (phase === 'run') {
-            stepRun();
-          } else if (phase === 'replay' && playback) {
-            const frame = playback.frames[cursor];
-            const airborne = !replayBank && playback.landingTick != null && cursor <= playback.landingTick;
-            const changed = check();
-            if (changed) { finish(changed); return; }
-            if (distance(this.feet, frame.position) > (airborne ? 0.10 : 0.18) ||
-                (airborne && this.entity.onGround !== frame.onGround) ||
-                (frame.velocity && distance(vel, frame.velocity) > (airborne ? 0.06 : 0.12)) ||
-                this.entity.isInWater || this.entity.isInLava ||
-                (airborne && this.entity.isCollidedHorizontally) ||
-                (this.entity.isCollidedVertically && !this.entity.onGround)) {
-              finish('changed');
-              return;
-            }
-            cursor++;
-            if (cursor < playback.frames.length) {
-              const nextFrame = playback.frames[cursor];
-              const nextAirborne = !replayBank && playback.landingTick != null && cursor <= playback.landingTick;
-              if ((nextAirborne && ex.tickSeq !== launchTick + cursor) ||
-                  (replayBank && nextFrame.controls.sprint && !this.canSprint())) {
-                finish('changed');
-                return;
-              }
-              ex.applyParkourControls(nextFrame.controls);
-            } else {
-              const completedStage = replayNext;
-              playback = null;
-              cursor = 0;
-              if (completedStage === 'after_hop') {
-                hopped = true;
-                phase = 'run';
-                stepRun();
-              } else if (completedStage === 'after_approach') {
-                paced = true;
-                phase = 'run';
-                stepRun();
-              } else {
-                phase = 'settle';
-                settleTicks = 0;
-                stepSettle();
-              }
-            }
-          } else {
-            stepSettle();
-          }
-          if (!done) armWatchdog();
-        } catch (err) {
-          failErr(err);
-        }
-      };
-
-      const donePromise = ex.host.sleep ? null : new Promise<void>((resolve) => { resolveDone = resolve; });
-      ex.onParkourTick = onTick;
-      try {
-        // Kick off tick 0 synchronously before waiting for the first physicsTick.
-        const initVel = this.entity.velocity ?? { x: 0, y: 0, z: 0 };
-        if (initVel.y === 0 && Math.hypot(initVel.x, initVel.z) < 0.005) {
-          const issue = check();
-          if (issue) { finish(issue); }
-          else { phase = 'rest'; restTicks = 0; ex.applyParkourControls({}); }
-        } else {
-          phase = 'run';
-          stepRun();
-        }
-        if (!done) {
-          if (ex.host.sleep) {
-            while (!done) await ex.tick();
-          } else {
-            armWatchdog();
-            await donePromise;
-          }
-        }
-      } catch (err) {
-        failErr(err);
-      } finally {
-        finishParkour = null;
-        ex.onParkourTick = null;
-        clearWatchdog();
-      }
-      if (hasThrown) throw thrownErr;
-      return finalReason;
-    } finally {
-      ex.activeCorridor = null; clock?.(); signal?.removeEventListener('abort', abort); ex.clear();
-    }
-  }
-
   // Test the actual installed physics on a copy. A candidate must return to
   // ordinary ground with enough certified run-out; this is not a gap jump.
   sprintJump(aim: LocoVec3, floor: number, pose: { width: number; height: number }): boolean {
     const { bot, t, ex } = this, p = this.feet;
+    if (ex.corrections > 0 || nearPartialBlock(t, p) || nearPartialBlock(t, aim)) return false;
     if (!ex.spec.allowSprintJump || !this.canSprint() || (typeof bot.food === 'number' && bot.food <= 8) || !bot.version || typeof bot.physics?.simulatePlayer !== 'function' || typeof bot.physics?.movementSpeedAttribute !== 'string' || !bot.inventory?.slots || !p.clone ||
         !this.entity.velocity?.clone || !this.entity.effects ||
         !this.entity.onGround || (bot.jumpTicks ?? 0) > 0 || bot.jumpQueued || horizontal(p, aim) < 4.5) return false;
@@ -1198,7 +1019,7 @@ export class Locomotion {
         }
         if (onApproachingEnd && !approachedEnd && edges.length - i <= 2 && this.entity.onGround !== false) {
           approachedEnd = true;
-          try { onApproachingEnd(); } catch {}
+          try { onApproachingEnd(); } catch { /* ignore advisory callback failure */ }
         }
         const start = origin(i), edge = edges[i], floor = start.y;
         const level = { x: p.x, y: floor, z: p.z };
@@ -1381,7 +1202,8 @@ export class Locomotion {
                 : t.obstacles(t.bodyBoxAt(offset(aim, 0, 0.4, 0), pose.width, pose.height)).length > 0;
               if ((!nextClear || tightHeadroom || next.y !== floor) && d < 1.0) speedCap = tightHeadroom ? 0.19 : next.y !== floor ? 0.19 : 0.205;
             }
-            if (next.y === floor && bend > 0.15 && nextClear && d < 0.95) {
+            if (next.y === floor && bend > 0.15 && nextClear && d < 0.95 &&
+                ex.corrections === 0 && !nearPartialBlock(t, p) && !nearPartialBlock(t, aim)) {
               const blend = Math.min(0.65, Math.max(0, (0.95 - d) / 0.7));
               const cand = { x: aim.x + (nextAim.x - aim.x) * blend, y: aim.y, z: aim.z + (nextAim.z - aim.z) * blend };
               if (groundCorridor(t, level, cand, pose) && !ex.entities().blocksSweep(level, cand, pose.width, pose.height))

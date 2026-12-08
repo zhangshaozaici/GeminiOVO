@@ -295,7 +295,7 @@ export interface MineflayerBotLike extends EventSourceLike {
   blockAtCursor?(maxDistance?: number, matcher?: (block: BlockLike) => boolean): BlockLike | null;
   canDigBlock?(block: BlockLike): boolean;
   digTime?(block: BlockLike): number;
-  dig?(block: BlockLike, forceLook?: boolean | string, digFace?: unknown): Promise<void>;
+  dig?(block: BlockLike, forceLook?: boolean | string, digFace?: unknown, options?: UnknownRecord): Promise<unknown>;
   stopDigging?(): void;
   activateBlock?(block: BlockLike, direction?: Vec3Like, cursorPos?: Vec3Like): Promise<void>;
   activateEntity?(entity: EntityLike): Promise<void>;
@@ -480,10 +480,6 @@ export function isRecord(value: unknown): value is UnknownRecord {
 
 export function asRecord(value: unknown): UnknownRecord | null {
   return typeof value === 'object' && value !== null ? (value as UnknownRecord) : null;
-}
-
-export function asRecordOrEmpty(value: unknown): UnknownRecord {
-  return typeof value === 'object' && value !== null ? (value as UnknownRecord) : {};
 }
 
 export function asNumber(value: unknown): number | null {

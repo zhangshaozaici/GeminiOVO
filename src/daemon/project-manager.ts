@@ -222,14 +222,10 @@ export class ProjectManager {
 
   _saveProject(worldKey: string | null | undefined, project: ProjectRecord): ProjectRecord {
     const key = this._worldKey(worldKey);
-    this._localProjects.set(key, structuredClone(project));
-    this.#memoryStore?.setProject(key, project);
-    return structuredClone(project);
-  }
-
-  hasActiveProject(worldKey: string | null = null): boolean {
-    const p = this._loadProject(worldKey);
-    return Boolean(p.intent || p.milestones.length > 0 || p.wait);
+    const copy = structuredClone(project);
+    this._localProjects.set(key, copy);
+    this.#memoryStore?.setProject(key, copy);
+    return copy;
   }
 
   _isHalted(): boolean {
@@ -505,7 +501,7 @@ export class ProjectManager {
     return [...new Set(opts)].slice(0, 4);
   }
 
-  emitDecisionNeeded({ worldKey = null, trigger = 'job_completed', confirmedProgress = null, stall = null, advisories = null, hasPendingOwnerDirective = false, queueLen = 0, queuePaused = false, forceEdge = false }: { worldKey?: string | null; trigger?: string; confirmedProgress?: unknown; stall?: unknown; advisories?: unknown; hasPendingOwnerDirective?: boolean; queueLen?: number; queuePaused?: boolean; forceEdge?: boolean } = {}) {
+  emitDecisionNeeded({ worldKey = null, trigger = 'job_completed', confirmedProgress = null, stall = null, hasPendingOwnerDirective = false, queueLen = 0, queuePaused = false, forceEdge = false }: { worldKey?: string | null; trigger?: string; confirmedProgress?: unknown; stall?: unknown; hasPendingOwnerDirective?: boolean; queueLen?: number; queuePaused?: boolean; forceEdge?: boolean } = {}) {
     if (this._isHalted() || hasPendingOwnerDirective || !this.#events) return null;
     const key = this._worldKey(worldKey);
     const project = this._loadProject(key);
@@ -534,7 +530,6 @@ export class ProjectManager {
       queue_paused: Boolean(queuePaused),
       ...(confirmedProgress ? { confirmed_progress: confirmedProgress } : {}),
       ...(stall ? { stall_fingerprint: stallRec?.fingerprint ?? null, stall } : {}),
-      ...(Array.isArray(advisories) && advisories.length ? { advisories } : {}),
       recommended_options: this._buildRecommendedOptions(project, { stall, trigger }),
     });
   }
@@ -546,7 +541,6 @@ export class ProjectManager {
     snapshot = null,
     hasPendingOwnerDirective = false,
     stall = null,
-    advisories = null,
     emitEvent = true,
     queueLen = 0,
     queuePaused = false,
@@ -559,7 +553,6 @@ export class ProjectManager {
     snapshot?: unknown;
     hasPendingOwnerDirective?: boolean;
     stall?: unknown;
-    advisories?: unknown;
     emitEvent?: boolean;
     queueLen?: number;
     queuePaused?: boolean;
@@ -635,7 +628,6 @@ export class ProjectManager {
       trigger,
       confirmedProgress,
       stall,
-      advisories,
       hasPendingOwnerDirective,
       queueLen,
       queuePaused,

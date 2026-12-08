@@ -626,8 +626,12 @@ export class PickupController {
       const w = watchedTargets.get(e.id);
       if (w && !w.reused && e.position) {
         w.lastPos = xyz(e.position);
+        woke = true;
+        return;
       }
-      woke = true;
+      if (e.name === 'item' || e.objectType === 'Item' || e.type === 'object') {
+        woke = true;
+      }
     };
 
     const onCollect = (rawPkt: unknown) => {
@@ -706,6 +710,8 @@ export class PickupController {
 
     const blockedUntil = new Map<number, number>();
     const failedNavIds = new Set<number>();
+    const driftResetCount = new Map<number, number>();
+    const MAX_DRIFT_RESETS = 3;
     const lastPosById = new Map<number, { x: number; y: number; z: number }>();
     const prevDistById = new Map<number, number>();
     const edgeSeenAt = new Map<number, number>();
@@ -842,10 +848,18 @@ export class PickupController {
         for (const m of matching) {
           const prevPos = lastPosById.get(m.entity.id);
           if (prevPos && distance(prevPos, m.entity.position) > 0.25) {
-            blockedUntil.delete(m.entity.id);
-            failedNavIds.delete(m.entity.id);
+            if (blockedUntil.has(m.entity.id) || failedNavIds.has(m.entity.id)) {
+              const resets = driftResetCount.get(m.entity.id) ?? 0;
+              if (resets < MAX_DRIFT_RESETS) {
+                driftResetCount.set(m.entity.id, resets + 1);
+                blockedUntil.delete(m.entity.id);
+                failedNavIds.delete(m.entity.id);
+              }
+            }
+            lastPosById.set(m.entity.id, xyz(m.entity.position));
+          } else if (!prevPos) {
+            lastPosById.set(m.entity.id, xyz(m.entity.position));
           }
-          lastPosById.set(m.entity.id, xyz(m.entity.position));
         }
 
         if (matching.length > 0 && matching.every((m) => !m.canFit)) {
@@ -935,7 +949,9 @@ export class PickupController {
         if (!candidate) {
           // All remaining fittable targets are blocked. Do not blind-sleep if static and already attempted.
           const anyMoving = matching.some((m) =>
-            m.canFit && Math.hypot(m.entity.velocity?.x ?? 0, m.entity.velocity?.z ?? 0) > 0.02
+            m.canFit &&
+            (driftResetCount.get(m.entity.id) ?? 0) < MAX_DRIFT_RESETS &&
+            Math.hypot(m.entity.velocity?.x ?? 0, m.entity.velocity?.z ?? 0) > 0.02
           );
           if (!anyMoving && matching.every((m) => !m.canFit || failedNavIds.has(m.entity.id))) {
             break;

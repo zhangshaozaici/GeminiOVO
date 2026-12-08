@@ -1,68 +1,15 @@
-export const AIR_BLOCKS = Object.freeze(new Set(['air', 'cave_air', 'void_air']));
+const set = (list: string): ReadonlySet<string> => Object.freeze(new Set(list.split(' ')));
 
-export const WATER_VOLUME_BLOCKS = Object.freeze(new Set([
-  'water',
-  'flowing_water',
-  'bubble_column',
-  'kelp',
-  'kelp_plant',
-  'seagrass',
-  'tall_seagrass',
-]));
-
-export const LAVA_BLOCKS = Object.freeze(new Set(['lava', 'flowing_lava']));
-
-export const FIRE_BLOCKS = Object.freeze(new Set(['fire', 'soul_fire']));
-
-export const FLUID_VOLUME_BLOCKS = Object.freeze(new Set([
-  ...WATER_VOLUME_BLOCKS,
-  ...LAVA_BLOCKS,
-]));
-
-export const BROKEN_REPLACEMENT_BLOCKS = Object.freeze(new Set([
-  ...AIR_BLOCKS,
-  'water',
-  'flowing_water',
-  ...LAVA_BLOCKS,
-]));
-
-export const UNBREAKABLE_BLOCKS = Object.freeze(new Set([
-  'bedrock',
-  'barrier',
-  'end_portal_frame',
-  'end_portal',
-  'nether_portal',
-  'command_block',
-  'chain_command_block',
-  'repeating_command_block',
-  'structure_block',
-  'jigsaw',
-  'reinforced_deepslate',
-  'spawner',
-]));
-
-export const FALLING_BLOCKS = Object.freeze(new Set([
-  'sand',
-  'red_sand',
-  'gravel',
-  'suspicious_sand',
-  'suspicious_gravel',
-  'anvil',
-  'chipped_anvil',
-  'damaged_anvil',
-  'dragon_egg',
-]));
-
-export const TWO_TALL_PLANTS: ReadonlySet<string> = Object.freeze(new Set([
-  'sunflower',
-  'lilac',
-  'rose_bush',
-  'peony',
-  'tall_grass',
-  'large_fern',
-  'pitcher_plant',
-  'small_dripleaf',
-]));
+export const AIR_BLOCKS = set('air cave_air void_air');
+export const WATER_VOLUME_BLOCKS = set('water flowing_water bubble_column kelp kelp_plant seagrass tall_seagrass');
+export const LAVA_BLOCKS = set('lava flowing_lava');
+export const FIRE_BLOCKS = set('fire soul_fire');
+export const FLUID_VOLUME_BLOCKS = Object.freeze(new Set([...WATER_VOLUME_BLOCKS, ...LAVA_BLOCKS]));
+export const BROKEN_REPLACEMENT_BLOCKS = Object.freeze(new Set([...AIR_BLOCKS, 'water', 'flowing_water', ...LAVA_BLOCKS]));
+export const UNBREAKABLE_BLOCKS = set('bedrock barrier end_portal_frame end_portal nether_portal command_block chain_command_block repeating_command_block structure_block jigsaw reinforced_deepslate spawner');
+export const FALLING_BLOCKS = set('sand red_sand gravel suspicious_sand suspicious_gravel anvil chipped_anvil damaged_anvil dragon_egg');
+export const TWO_TALL_PLANTS: ReadonlySet<string> = set('sunflower lilac rose_bush peony tall_grass large_fern pitcher_plant small_dripleaf');
+export const REPLACEABLE_BLOCKS: ReadonlySet<string> = set('grass tall_grass fern large_fern dead_bush snow vine seagrass tall_seagrass glow_lichen hanging_roots crimson_roots warped_roots nether_sprouts dandelion poppy blue_orchid allium azure_bluet red_tulip orange_tulip white_tulip pink_tulip oxeye_daisy cornflower lily_of_the_valley wither_rose torchflower pink_petals sunflower lilac rose_bush peony pitcher_plant brown_mushroom red_mushroom crimson_fungus warped_fungus moss_carpet fire soul_fire');
 
 export function normalizeBlockName(name: unknown): string {
   if (typeof name !== 'string' || !name) return '';
@@ -104,6 +51,10 @@ export function isFallingBlockName(name: unknown): boolean {
 
 export function isTwoTallPlantName(name: unknown): boolean {
   return TWO_TALL_PLANTS.has(normalizeBlockName(name));
+}
+
+export function isReplaceableBlockName(name: unknown): boolean {
+  return REPLACEABLE_BLOCKS.has(normalizeBlockName(name));
 }
 
 interface WaterloggedBlockLike {

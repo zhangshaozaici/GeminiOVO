@@ -107,10 +107,6 @@ export class OwnerRegistry {
     return 'stranger';
   }
 
-  canMutateHostConfigFromChat() {
-    return false;
-  }
-
   listOwners() {
     return Array.from(this._owners.values()).map((o) => ({ ...o }));
   }

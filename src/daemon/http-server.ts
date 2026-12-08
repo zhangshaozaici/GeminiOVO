@@ -3,7 +3,15 @@ import { randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
 import { PROTOCOL_VERSION,API_VERSION,LIMITS,ContractError,ERROR_CODES as E,normalizeError } from '../contracts/index.js';
 import { renderMetricsReport } from './metrics-report.js';
 import type { FlightTraceRecordInput } from './flight-recorder.js';
-import { asRecord, type DaemonCoreHttpPort, type UnknownRecord } from './types.js';
+import { asRecord, type DaemonCoreHttpPort, type McpCallMeta, type UnknownRecord } from './types.js';
+
+interface HttpCallMeta extends McpCallMeta {
+  receiptSource?: string;
+}
+
+interface ReceiptSourceAwareCore extends DaemonCoreHttpPort {
+  clearReceiptSource?: (source: string) => void;
+}
 
 const nonce = (): string => randomBytes(32).toString('hex');
 const mintRequestId = (): string => 'req_' + randomBytes(4).toString('hex');
@@ -77,6 +85,7 @@ export interface PendingChallenge {
 
 export interface HttpSession {
   client: string;
+  receiptSource?: string;
   lease: http.ServerResponse;
   signal: AbortSignal;
   createdAt: number;
@@ -431,6 +440,9 @@ export class PrivateHttpServer {
         if (session.onDrain) session.lease.off('drain', session.onDrain);
         this.sessions.delete(token!);
         this.core.detach(session.client);
+        if (session.receiptSource) {
+          (this.core as ReceiptSourceAwareCore).clearReceiptSource?.(session.receiptSource);
+        }
         if (wasController) {
           this._recordTrace({
             event: 'controller_detach',
@@ -468,22 +480,31 @@ export class PrivateHttpServer {
       if (deliveredQuerySeqs!==undefined && (!Array.isArray(deliveredQuerySeqs) || deliveredQuerySeqs.length>512 ||
           !deliveredQuerySeqs.every((seq): seq is number => Number.isSafeInteger(seq) && seq>0)))
         throw new ContractError(E.BAD_ARGUMENT,'Invalid delivered query sequence list.');
+      const rawReceiptSource = data._receipt_source;
+      const receiptSource =
+        typeof rawReceiptSource === 'string' && rawReceiptSource.trim().length > 0 && rawReceiptSource.length <= 64
+          ? rawReceiptSource.trim()
+          : undefined;
+      if (receiptSource) session.receiptSource = receiptSource;
       const argsObj = asRecord(data.args);
       const explicitReqId =
         typeof argsObj?.request_id === 'string' && argsObj.request_id.trim().length > 0
           ? argsObj.request_id.trim()
           : null;
       requestId = explicitReqId ?? mintRequestId();
+      const mcpArgsText = JSON.stringify(data.args ?? {});
+      const mcpArgsBytes = Buffer.byteLength(mcpArgsText, 'utf8');
       let compactEnvelope: unknown = null;
-      const result=await this.core.call(data.name,data.args,{
+      const callMeta: HttpCallMeta = {
         client:session.client,
         signal:AbortSignal.any([controller.signal,session.signal]),
         requestId,
-        reqBytes: bytes,
-        reqChars: rawBody.length,
+        reqBytes: mcpArgsBytes,
+        reqChars: mcpArgsText.length,
         registerResponseMetrics: (cb: (resBytes: number, resChars?: number) => void) => {
           callMetricsHook.finalize = cb;
         },
+        ...(receiptSource ? { receiptSource } : {}),
         ...(delivered?{ delivered }:{}),
         ...(deliveredQuerySeqs?{ deliveredQuerySeqs }:{}),
         ...(desktopCompact?{
@@ -491,10 +512,23 @@ export class PrivateHttpServer {
           stateAck:data._state_ack,
           onEnvelope:(env: unknown)=>{ compactEnvelope=env; },
         }:{}),
-      });
+      };
+      const result=await this.core.call(data.name,data.args,callMeta);
       const resultObj = asRecord(result);
-      const sent = reply(200,compactEnvelope && resultObj ? { ...resultObj, _compact_envelope:compactEnvelope } : result);
-      callMetricsHook.finalize?.(sent.bytes, sent.chars);
+      let mcpResChars = 0;
+      let mcpResBytes = 0;
+      if (!res.destroyed) {
+        const baseSerialized = JSON.stringify(result);
+        mcpResChars = baseSerialized.length;
+        mcpResBytes = Buffer.byteLength(baseSerialized, 'utf8');
+        let wireSerialized = baseSerialized;
+        if (compactEnvelope && resultObj && baseSerialized.endsWith('}')) {
+          const sep = Object.keys(resultObj).length > 0 ? ',' : '';
+          wireSerialized = baseSerialized.slice(0, -1) + sep + '"_compact_envelope":' + JSON.stringify(compactEnvelope) + '}';
+        }
+        res.writeHead(200,{ 'Content-Type':'application/json','Cache-Control':'no-store' }).end(wireSerialized);
+      }
+      callMetricsHook.finalize?.(mcpResBytes, mcpResChars);
       callMetricsHook.finalize = null;
     } catch(err) {
       const error=normalizeError(err);

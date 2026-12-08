@@ -1,0 +1,164 @@
+import { AutonomyStack, StopLatch, type AnchorKind, type ReflexOutcomeInput } from '../../body/index.js';
+import { ActionArbiter } from '../action-arbiter.js';
+import { BlueprintManager } from '../blueprint-manager.js';
+import { EventLog } from '../event-log.js';
+import { FlightRecorder } from '../flight-recorder.js';
+import { MemoryStore } from '../memory-store.js';
+import { MetricsTracker } from '../metrics-tracker.js';
+import { OwnerChatController } from '../owner-chat.js';
+import { ProjectManager } from '../project-manager.js';
+import type {
+  CommandPolicyLike,
+  DaemonBodyPortLike,
+  JobRecord,
+  ProfileMetaLike,
+} from '../types.js';
+
+export interface ReflexAdapter {
+  epoch: number | null;
+  stack: AutonomyStack;
+  getAnchor: (kind: AnchorKind | string) => ReturnType<AutonomyStack['getAnchor']>;
+  setEpoch: (epoch: number | null, event?: string | null) => void;
+  recordReflexOutcome: (outcome?: ReflexOutcomeInput) => ReturnType<AutonomyStack['recordReflexOutcome']>;
+}
+
+export interface SupportWiringHost {
+  body: DaemonBodyPortLike;
+  eventLog?: EventLog;
+  cleanupMs?: number;
+  metricsPath?: string | null;
+  metrics?: MetricsTracker;
+  tracePath?: string | null;
+  trace?: FlightRecorder;
+  memoryDir?: string | null;
+  memoryStore?: MemoryStore | null;
+  ambientChat: boolean;
+  ambientCooldownMs?: number;
+  ownerAwayThresholdMs?: number;
+  getBody: () => DaemonBodyPortLike;
+  getCommandPolicy: () => CommandPolicyLike;
+  getEpoch: () => number;
+  getState: () => string;
+  getProfile: () => string | null | undefined;
+  getProfileMeta: (profile: string | null | undefined) => ProfileMetaLike | null;
+  getActiveJob: () => JobRecord | null;
+  getJobRequestId: (jobId: string) => string | null;
+  isClosed: () => boolean;
+  isDisconnecting: () => boolean;
+  isReflexTransition: () => boolean;
+  getLastIssue: () => { reason: string; at: number } | null;
+  activeWorldKey: () => string;
+  wakeAdmissionWaiters: () => void;
+  drainOrphanedQueuedReflex: () => void;
+}
+
+export interface SupportServices {
+  events: EventLog;
+  metrics: MetricsTracker;
+  trace: FlightRecorder;
+  recordPhase: (phase: string, ms: unknown) => void;
+  arbiter: ActionArbiter;
+  stopLatch: StopLatch;
+  reflex: ReflexAdapter;
+  memoryStore: MemoryStore;
+  blueprintManager: BlueprintManager;
+  projectManager: ProjectManager;
+  ownerChat: OwnerChatController;
+}
+
+export function createSupportServices(host: SupportWiringHost): SupportServices {
+  const events = host.eventLog ?? new EventLog();
+  const metrics = host.metrics ?? new MetricsTracker({ metricsPath: host.metricsPath ?? null });
+  const trace = host.trace ?? new FlightRecorder({ tracePath: host.tracePath ?? null, getEpoch: () => host.getEpoch() });
+  const recordPhase = (phase: string, ms: unknown) => metrics.recordPhaseTiming(phase, ms);
+
+  let ownerChatRef: OwnerChatController | null = null;
+  const arbiter = new ActionArbiter(host.body, {
+    cleanupMs: host.cleanupMs,
+    onAvailable: () => {
+      host.wakeAdmissionWaiters();
+      queueMicrotask(() => host.drainOrphanedQueuedReflex());
+      queueMicrotask(() => ownerChatRef?.flushDeferredMoment?.());
+    },
+    onTrace: (ev) => trace.record(ev),
+    resolveRequestId: (jobId) => host.getJobRequestId(jobId),
+  });
+
+  const stopLatch = new StopLatch();
+  const stack = new AutonomyStack({ epoch: 0, stopLatch }).ensureSlotRules();
+  const reflex: ReflexAdapter = {
+    epoch: 0,
+    stack,
+    getAnchor: (kind) => stack.getAnchor(kind),
+    setEpoch: (ep, event) => {
+      reflex.epoch = ep;
+      stack.setEpoch(ep, event);
+    },
+    recordReflexOutcome: (outcome = {}) =>
+      stack.recordReflexOutcome({
+        epoch: reflex.epoch,
+        stopGeneration: stopLatch.stopGeneration,
+        ...outcome,
+      }),
+  };
+  if (stack && 'isDropBackedOff' in stack && typeof stack.isDropBackedOff === 'function') {
+    const isDropBackedOff = stack.isDropBackedOff.bind(stack);
+    stack.isDropBackedOff = (scope) => {
+      const suppressed = isDropBackedOff(scope);
+      if (suppressed) metrics.recordBackoffSuppression({ reason: 'idle_pickup_backoff' });
+      return suppressed;
+    };
+  }
+
+  const memoryStore = host.memoryStore ?? new MemoryStore({ dir: host.memoryDir ?? null });
+  const blueprintManager = new BlueprintManager({ baseDir: memoryStore.dir });
+  const projectManager = new ProjectManager({
+    memoryStore,
+    events,
+    getStopLatch: () => stopLatch,
+    getWorldKey: () => host.activeWorldKey(),
+  });
+  const ownerChat = new OwnerChatController({
+    getBody: host.getBody,
+    getCommandPolicy: host.getCommandPolicy,
+    getEvents: () => events,
+    getStopLatch: () => stopLatch,
+    getArbiter: () => arbiter,
+    getActiveJob: host.getActiveJob,
+    getProfileMeta: () => {
+      const prof = host.getProfile();
+      return prof ? host.getProfileMeta(prof) : null;
+    },
+    getState: host.getState,
+    getEpoch: host.getEpoch,
+    isClosed: host.isClosed,
+    isDisconnecting: host.isDisconnecting,
+    isReflexTransition: host.isReflexTransition,
+    getLastIssue: host.getLastIssue,
+    getBaseAnchor: () => {
+      const prof = host.getProfile();
+      return reflex.getAnchor('base') ?? (prof ? host.getProfileMeta(prof)?.baseAnchor ?? null : null);
+    },
+    getMetrics: () => metrics,
+    getMemoryStore: () => memoryStore,
+    getWorldKey: host.activeWorldKey,
+    ambientChat: host.ambientChat,
+    ...(host.ambientCooldownMs !== undefined ? { ambientCooldownMs: host.ambientCooldownMs } : {}),
+    ...(host.ownerAwayThresholdMs !== undefined ? { ownerAwayThresholdMs: host.ownerAwayThresholdMs } : {}),
+  });
+  ownerChatRef = ownerChat;
+
+  return {
+    events,
+    metrics,
+    trace,
+    recordPhase,
+    arbiter,
+    stopLatch,
+    reflex,
+    memoryStore,
+    blueprintManager,
+    projectManager,
+    ownerChat,
+  };
+}

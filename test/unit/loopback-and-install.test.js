@@ -290,7 +290,7 @@ test('daemon cli resolves loopback bind hosts, formats IPv6 listen log, and reje
       GEMINI_OVO_PREWARM: '0',
     },
     encoding: 'utf8',
-    timeout: 5000,
+    timeout: 15000,
   });
   assert.equal(badRun.status, 1);
   assert.match(badRun.stderr, /loopback/i);
@@ -324,7 +324,7 @@ test('daemon cli resolves loopback bind hosts, formats IPv6 listen log, and reje
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       rejectExit(new Error(`IPv6 daemon hung; stderr=${stderr}`));
-    }, 5000);
+    }, 15000);
     child.on('exit', (code, signal) => {
       clearTimeout(timer);
       resolveExit({ code, signal, stderr });

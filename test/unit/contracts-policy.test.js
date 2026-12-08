@@ -9,18 +9,18 @@ import * as contracts from '../../dist/contracts/index.js';
 import {
   ALL_BED_BLOCKS, ALWAYS_EDIBLE_FOODS, API_VERSION, ARMOR_SLOT_RANK, BLOCK_REQUIRED_TIER, BULK_JUNK_ITEMS, CONTRACT_PARAM_KEYS,
   CROP_CATALOG, CROP_HARVEST_RESULTS, CROP_HARVEST_SOURCES, ContractError, ERROR_CODES, FUEL_ITEMS_PER_UNIT,
-  ITEM_ZH_LABELS, KNOWLEDGE_CATEGORIES, KNOWN_SAFE_FOODS, LIMITS, LIVING_CROP_MATURE_AGE, MCP_TOOLS, MCP_TOOL_NAMES,
+  ITEM_ZH_LABELS, KNOWN_SAFE_FOODS, LIMITS, LIVING_CROP_MATURE_AGE, MCP_TOOLS, MCP_TOOL_NAMES,
   MINERAL_CATEGORY_ITEMS, PICKAXE_TIERS, PLAYBOOK_CATALOG, PLAYBOOK_IDS, PLAYBOOK_SPECS, PLAYBOOK_VALIDATORS,
   PREFERRED_FUELS, PROTECTED_GEAR_ITEMS, RISKY_FOODS, SAFE_FOODS_RANKED, SCRIPT_CAPABILITIES, SEED_TO_CROP, SMELT_COMPATIBILITY,
-  SURVIVAL_KNOWLEDGE_CARDS, SURVIVAL_RULES_1201, TAMEABLE_ENTITY_NAMES, TIER_TO_PICKAXE, TWO_TALL_PLANTS, WEAPON_RANK,
+  SURVIVAL_RULES_1201, TAMEABLE_ENTITY_NAMES, TIER_TO_PICKAXE, TWO_TALL_PLANTS, WEAPON_RANK,
   buildRuntimeSurvivalPolicy, checkPipelineTail, classifyReceipt, compatibleFurnacesFor, ensureSharedSecret, formatItemZh,
-  fuelUnitsFor, getMcpTool, getPlaybookSpec, getSurvivalKnowledgeCard, isAirBlockName, isBrokenReplacementBlockName,
-  isFallingBlockName, isFireBlockName, isFluidBlockName, isFuelItem, isFurnaceItem, isHighValueDrop, isLavaBlockName,
-  isNonStackableItem, isOreYDeviated, isProtectedGearItem, isSafeFood, isToolItem, isTwoTallPlantName, isUnbreakableBlockName,
-  isValidPoint, isValidSecretHex, isWaterBlock, isWaterBlockName, isWaterloggedState, isWeaponItem, mapPipelineRefs,
-  matchKnowledgeTriggers, matchResourceCategory, matchResourceCategoryLabel, mergeEffects, normalizeBlockName, normalizeError,
+  fuelUnitsFor, getMcpTool, getPlaybookSpec, isAirBlockName, isBrokenReplacementBlockName,
+  isFallingBlockName, isFireBlockName, isFluidBlockName, isFuelItem, isHighValueDrop, isLavaBlockName,
+  isNonStackableItem, isOreYDeviated, isProtectedGearItem, isSafeFood, isTwoTallPlantName, isUnbreakableBlockName,
+  isValidPoint, isValidSecretHex, isWaterBlock, isWaterBlockName, isWaterloggedState, mapPipelineRefs,
+  matchResourceCategory, matchResourceCategoryLabel, mergeEffects, normalizeBlockName, normalizeError,
   normalizePipelineExpect, normalizePipelineInvocation, normalizeRunScriptInvocation, resolveOreYBand, rotateLogIfNeeded,
-  searchSurvivalKnowledge, smeltCategoryFor, toCellKey, toRegionKey, validateCapabilityArgs, validatePlaybookParams,
+  smeltCategoryFor, toCellKey, toRegionKey, validateCapabilityArgs, validatePlaybookParams,
 } from '../../dist/contracts/index.js';
 import * as bodyFoodCatalog from '../../dist/body/survival/food-catalog.js';
 import { TWO_TALL_PLACEABLES } from '../../dist/body/v5/use/shared.js';
@@ -39,10 +39,10 @@ function makeTempDir(t, prefix = 'gemini-ovo-cp-') {
   return dir;
 }
 
-test('MCP tools expose 8 resident schemas within budget, generated docs stay aligned, and installPlugin prunes stale V4 docs', async (t) => {
-  assert.deepEqual(MCP_TOOL_NAMES, ['status', 'connect', 'disconnect', 'say', 'get_events', 'run_script', 'stop', 'memory']);
-  assert.equal(MCP_TOOLS.length, 8);
-  assert.ok(Buffer.byteLength(JSON.stringify(MCP_TOOLS)) <= 5120);
+test('MCP tools expose 9 resident schemas within budget, generated docs stay aligned, and installPlugin prunes stale V4 docs', async (t) => {
+  assert.deepEqual(MCP_TOOL_NAMES, ['status', 'connect', 'disconnect', 'say', 'get_events', 'run_script', 'stop', 'memory', 'blueprint']);
+  assert.equal(MCP_TOOLS.length, 9);
+  assert.ok(Buffer.byteLength(JSON.stringify(MCP_TOOLS)) <= 6144);
   assert.equal(getMcpTool('run_script')?.name, 'run_script');
   for (const badName of ['missing', '__proto__', null, 42]) assert.equal(getMcpTool(badName), null);
 
@@ -612,9 +612,6 @@ test('Item/survival catalogs, block classes, NLP, geometry, survival rules, and 
   assert.equal(contracts.resolveHarvestProducts('iron_ore').includes('iron_ingot'), false);
   assert.deepEqual([contracts.isLogItemName('minecraft:stripped_cherry_log'), contracts.isLogItemName('bamboo_block'), contracts.isLogItemName('oak_planks')], [true, true, false]);
   assert.deepEqual([contracts.isOreItemName('raw_iron'), contracts.isOreItemName('ancient_debris'), contracts.isOreItemName('iron_ingot')], [true, true, false]);
-  for (const [item, fam] of [['raw_iron', 'iron'], ['gold_nugget', 'gold'], ['lapis_lazuli', 'lapis'], ['ancient_debris', 'netherite'], ['oak_log', 'wood'], ['__proto__', null]]) {
-    assert.equal(contracts.resolveDisplayFamily(item), fam);
-  }
 
   // Block classes & item NLP & geometry
   assert.equal(normalizeBlockName('minecraft:water'), 'water');
@@ -626,9 +623,6 @@ test('Item/survival catalogs, block classes, NLP, geometry, survival rules, and 
     isWaterloggedState({ properties: { waterlogged: 'true' } }), isWaterBlock({ name: 'oak_slab', properties: { waterlogged: true } }), isWaterBlock(null),
   ], [true, true, true, true, true, true, true, true, false, true, true, false]);
 
-  assert.deepEqual([isToolItem('minecraft:iron_pickaxe'), isToolItem('shears'), isToolItem('bread')], [true, true, false]);
-  assert.deepEqual([isWeaponItem('diamond_sword'), isWeaponItem('shield'), isWeaponItem('stick')], [true, true, false]);
-  assert.deepEqual([isFurnaceItem('blast_furnace'), isFurnaceItem('chest')], [true, false]);
   assert.deepEqual(MINERAL_CATEGORY_ITEMS.diamond, ['diamond', 'diamond_ore', 'deepslate_diamond_ore', 'diamond_block']);
   for (const [q, item, ok] of [
     ['包里有钻石吗', 'diamond_ore', true], ['包里有钻石吗', 'diamond_pickaxe', false],
@@ -666,26 +660,6 @@ test('Item/survival catalogs, block classes, NLP, geometry, survival rules, and 
   const policyObj = buildRuntimeSurvivalPolicy();
   assert.equal(policyObj.regenMinFood, 18);
   assert.equal(policyObj.oreBestY.diamond, -59);
-
-  assert.equal(SURVIVAL_KNOWLEDGE_CARDS.length, 20);
-  const counts = Object.fromEntries(KNOWLEDGE_CATEGORIES.map((c) => [c, 0]));
-  const ids = new Set();
-  for (const card of SURVIVAL_KNOWLEDGE_CARDS) {
-    assert.ok(!ids.has(card.id) && Object.hasOwn(counts, card.category));
-    ids.add(card.id);
-    counts[card.category]++;
-    assert.ok(card.title.length > 0 && card.summary.length > 0 && card.tips.length >= 2);
-    assert.ok(card.micro.length > 0 && card.micro.length <= 85 && !card.micro.includes('尽量不要挖水里的矿物'));
-    assert.ok(card.priority >= 1 && card.priority <= 3 && card.cooldownMs > 0);
-  }
-  assert.deepEqual(counts, { starter: 5, mining: 4, combat: 3, farming_magic: 3, late_game: 5 });
-  assert.equal(searchSurvivalKnowledge({ query: '钻石 矿层 Y层', limit: 3 }).results[0].id, 'mining_y_distribution_1201');
-  assert.equal(searchSurvivalKnowledge({ query: 'warden wool sculk', limit: 3 }).results[0].id, 'deep_dark_warden');
-  const shieldRes = searchSurvivalKnowledge({ query: '盾牌 苦力怕', category: 'combat', limit: 3 });
-  assert.ok(shieldRes.results.every((r) => r.category === 'combat'));
-  assert.equal(getSurvivalKnowledgeCard('end_dragon_fight')?.category, 'late_game');
-  assert.equal(getSurvivalKnowledgeCard('nonexistent'), null);
-  assert.ok(matchKnowledgeTriggers({ eventType: 'death' }).some((c) => c.id === 'starter_death_recovery'));
 });
 
 test('Policy layer enforces CommandPolicy, BlockWritePolicy, OwnerRegistry, entity-policy, and owner-stop guards', async () => {
@@ -701,26 +675,11 @@ test('Policy layer enforces CommandPolicy, BlockWritePolicy, OwnerRegistry, enti
     assert.throws(() => cmd.validatePlainChat(bad), { code: ERROR_CODES.POLICY_DENIED });
   }
   for (const bad of [123, '   ', 'a'.repeat(201)]) assert.throws(() => cmd.validatePlainChat(bad), { code: ERROR_CODES.BAD_ARGUMENT });
-  assert.throws(() => cmd.authorizeTypedShortcut('locate_structure', { target: 'village' }), { code: ERROR_CODES.CHEAT_DISABLED });
 
   // dispatchPlainChat rolls back rate limit on sync throw / async rejection
   assert.throws(() => cmd.dispatchPlainChat('fail sync', () => { throw new Error('net'); }), /net/);
   await assert.rejects(() => cmd.dispatchPlainChat('fail async', () => Promise.reject(new Error('net2'))), /net2/);
   assert.equal(cmd.dispatchPlainChat('succeeds immediately', (line) => line), 'succeeds immediately');
-
-  const cheats = new CommandPolicy({ cheatShortcuts: true, clock: () => now });
-  assert.equal(cheats.authorizeTypedShortcut('locate_structure', { target: 'village' }), '/locate structure village');
-  assert.equal(cheats.authorizeTypedShortcut('locate_biome', { target: 'plains' }), '/locate biome plains');
-  assert.equal(cheats.authorizeTypedShortcut('tp_coords', { x: 1, y: 64.5, z: -2 }), '/tp @s 1 64.5 -2');
-  assert.equal(cheats.authorizeTypedShortcut('blueprint_setblock', { x: 1, y: 64, z: -2, blockState: 'oak_planks' }), '/setblock 1 64 -2 oak_planks');
-  assert.equal(cheats.authorizeTypedShortcut('blueprint_clear', { item: 'dirt', count: 16 }), '/clear @s dirt 16');
-  for (const key of ['toString', 'constructor', '__proto__', 'arbitrary']) {
-    assert.throws(() => cheats.authorizeTypedShortcut(key, {}), { code: ERROR_CODES.POLICY_DENIED });
-  }
-  for (const [k, p] of [['locate_structure', { target: 'bad token' }], ['tp_coords', { x: NaN, y: 0, z: 0 }], ['blueprint_setblock', { x: 1.5, y: 0, z: 0, blockState: 'stone' }], ['blueprint_clear', { item: 'dirt', count: 0 }]]) {
-    assert.throws(() => cheats.authorizeTypedShortcut(k, p), { code: ERROR_CODES.BAD_ARGUMENT });
-  }
-  assert.equal(cheats.getAuditLog().length, 5);
 
   // BlockWritePolicy
   const openBw = new BlockWritePolicy({ requireAuthorizedZones: false });
@@ -761,7 +720,6 @@ test('Policy layer enforces CommandPolicy, BlockWritePolicy, OwnerRegistry, enti
   assert.equal(offlineReg.listFriends().length, 1);
   assert.deepEqual([offlineReg.getRole({ name: 'steve' }), offlineReg.getRole({ name: 'bob' }), offlineReg.getRole({ name: 'stranger' })], ['owner', 'friend', 'stranger']);
   assert.equal(offlineReg.isFriend({ name: 'bob' }), true);
-  assert.equal(offlineReg.canMutateHostConfigFromChat(), false);
   const msReg = new OwnerRegistry({ owners: [{ name: 'Steve', uuid: '550e8400-e29b-41d4-a716-446655440000' }, 'Alex'], authMode: 'microsoft' });
   assert.deepEqual([msReg.isOwner({ uuid: '550e8400-e29b-41d4-a716-446655440000' }), msReg.isOwner({ name: 'Steve' }), msReg.isOwner({ name: 'alex' })], [true, false, true]);
   for (const badEntry of ['', null, {}]) assert.throws(() => offlineReg.bindOwner(badEntry), { code: ERROR_CODES.BAD_ARGUMENT });

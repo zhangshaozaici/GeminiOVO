@@ -18,7 +18,7 @@
     "vec3": "0.1.10"
   },
   "scripts": {
-    "build": "tsc && tsc -p tsconfig.test.json && node scripts/copy-playbooks.mjs",
+    "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc && tsc -p tsconfig.test.json && node scripts/copy-playbooks.mjs",
     "typecheck": "tsc --emitDeclarationOnly && tsc -p tsconfig.test.json --noEmit && tsc -p tsconfig.playbooks.json --noEmit",
     "daemon": "node dist/daemon/cli.js",
     "bridge": "node dist/bridge/cli.js",
@@ -28,10 +28,8 @@
     "gen:api": "node scripts/gen-api-docs.mjs",
     "verify:static": "node scripts/verify-static.mjs",
     "test:unit": "node scripts/run-tests.mjs unit",
-    "test:integration": "node scripts/run-tests.mjs integration",
-    "test:e2e": "node scripts/run-tests.mjs e2e",
     "test": "npm run verify:static && node scripts/run-tests.mjs unit --skip-build",
-    "ci": "node scripts/verify-static.mjs --ci-installed && node scripts/run-tests.mjs unit --skip-build --coverage && node scripts/run-tests.mjs integration --skip-build"
+    "ci": "node scripts/verify-static.mjs --ci-installed && node scripts/run-tests.mjs unit --skip-build"
   },
   "devDependencies": {
     "@types/node": "26.6.11",

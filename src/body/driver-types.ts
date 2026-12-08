@@ -225,8 +225,8 @@ export interface DriverSessionWindow {
   expectingWindowOpen: boolean;
   abandonedWindowOpen: { expiresAt: number; epoch: number } | null;
   closingOrphanWindow: { id: number; generation: number; epoch: number; expiresAt: number } | null;
-  gatedWrite: UnknownRecord | null;
-  playerCursor: { epoch?: number; dimension?: string | null; generation?: number; pos?: Vec3Like } | null;
+  gatedWrite: ((type: string, data?: UnknownRecord, ...rest: unknown[]) => unknown) | null;
+  playerCursor: SlotItemLike | null | undefined;
   lastOpenedContainer: { block?: unknown; windowId?: unknown; epoch?: number; dimension?: string | null; generation?: number; pos?: Vec3Like } | null;
 }
 
@@ -424,7 +424,9 @@ export interface MineflayerDriverHost extends EventEmitter {
   _ensureQuickBarSynced(s: DriverSession | null, bot: MineflayerBotLike | null | undefined, op?: OperationContextLike | null): void;
   _emitReadinessIfChanged(reason?: string | null): void;
   authoritativeCount(name: string, lastSlot?: number): number;
+  authoritativeInventorySeq(): number;
   authoritativeItems(bot: MineflayerBotLike | null | undefined, start?: number, end?: number): SlotItemLike[];
+  snapshot(): UnknownRecord & { pos: Vec3Like; dimension: string; yaw?: unknown; ultrawarm?: unknown };
   dropNames(name: string, item: unknown): Set<string>;
   dimension(): string;
   rawBlock(pos: Vec3Like): BlockLike | null;
@@ -448,7 +450,7 @@ export interface MineflayerDriverHost extends EventEmitter {
   // Cross-controller methods exposed on the driver facade
   ownOxygenLevel(): number | null;
   ownAirSupply(bot?: MineflayerBotLike | null): number | null | undefined;
-  markRelated(entity: { id?: number } | null | undefined): void;
+  markRelated(entity: { id?: number | string | null } | null | undefined): void;
   recordForegroundAnchor(sessionOrOpts?: unknown, botArg?: unknown, optsArg?: UnknownRecord): void;
   foregroundAnchors(s: DriverSession, now: number): DriverForegroundAnchor[];
   recentAttackers(s: DriverSession, bot: MineflayerBotLike, now?: number): Set<unknown>;
@@ -473,7 +475,7 @@ export interface MineflayerDriverHost extends EventEmitter {
   syncEvidence(window: WindowLike | null | undefined, op: OperationContextLike, timeoutMs?: number): Promise<void>;
   syncPlayerInventory(op: OperationContextLike, ready?: (() => boolean) | null, timeoutMs?: number): Promise<void>;
   closeAbandonedPacketWindow(s: DriverSession | null, bot: MineflayerBotLike, windowId: number): boolean;
-  closeWindowSafely(s: DriverSession | null, bot: MineflayerBotLike, win: WindowLike | null | undefined): boolean;
+  closeWindowSafely(s: DriverSession | null, bot: MineflayerBotLike | null | undefined, win: WindowLike | null | undefined): boolean;
   equip(item: unknown, op: OperationContextLike): Promise<unknown>;
   _unequipHand(op: OperationContextLike): Promise<boolean>;
   workHit(mode: string, pos: Vec3Like, bot: MineflayerBotLike, opts?: UnknownRecord): WorkHitLike | null;

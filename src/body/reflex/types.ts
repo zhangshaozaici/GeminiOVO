@@ -26,7 +26,7 @@ export function isVec3Like(value: unknown): value is Vec3Like {
   return Number.isFinite(value.x) && Number.isFinite(value.y) && Number.isFinite(value.z);
 }
 
-export function readFiniteNumber(value: unknown): number | null {
+function readFiniteNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
@@ -555,3 +555,66 @@ export interface ReflexObservationMap extends Map<number, ReflexProposalLike> {
   foregroundEating?: boolean;
   combatPrepActive?: boolean;
 }
+
+export interface ReflexLocomotionLike {
+  bot: ReflexBotLike;
+  t: TerrainViewLike;
+  feet: Vec3Like;
+  eye: (p?: Vec3Like) => Vec3Like;
+  airSupply: () => number | null;
+  oxygenLevel: () => number | null | undefined;
+  waterCell: (p?: Vec3Like) => Vec3Like | null;
+  stance: () => (Vec3Like & { recenter?: boolean }) | null;
+  hazard: (opts?: { checkAir?: boolean; breathPlan?: () => BreathEscapePlan }) => string | null;
+  findHazardExit: (hazard: string, excluded?: Set<string>) => { pos: Vec3Like; y: number; motion: string } | null;
+}
+
+export interface CombatEntitiesOptions {
+  sightFilter?: ((entity: ReflexEntityLike, centerDistance: number) => boolean) | null;
+  rawEntities?: ReadonlyArray<ReflexEntityLike> | null;
+}
+
+export interface ReflexContextInput {
+  epoch?: number;
+  stopGeneration?: number;
+  reflexExitKey?: string;
+  reflexHazard?: string;
+  reflexIntent?: StampedReflexProposal | null;
+  [key: string]: unknown;
+}
+
+export interface StartSmoothGazeOptions {
+  targetId?: number | null;
+  yaw?: number | null;
+  pitch?: number | null;
+  stepImmediately?: boolean;
+  allowExpressLease?: boolean;
+}
+
+export interface ReflexEmitFn {
+  (event: string, data: UnknownRecord): void;
+}
+
+export interface PlayerDistanceEntry {
+  e: ReflexEntityLike;
+  d: number;
+}
+
+export interface TrackedDropCandidate {
+  id: number;
+  item: string;
+  count: number;
+  nbt: unknown;
+  distance: number;
+  spawnSeq: unknown;
+  pos: Vec3Like;
+  [key: string]: unknown;
+}
+
+export interface CalmMaintenanceProposal {
+  id: string;
+  args: UnknownRecord;
+  extra: ReflexProposalLike;
+}
+
+export type AddCandidateFn = (tier: number, id: string, args: UnknownRecord, extra?: ReflexProposalLike) => unknown;

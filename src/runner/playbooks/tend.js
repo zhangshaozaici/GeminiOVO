@@ -36,9 +36,12 @@ function resolveCropAndSeed(rawCropOrSeed, explicitSeed) {
 function planStance({ mc, helpers, tactical }, initial) {
   let pos = initial.pos, op, covered = new Set();
   const afterAction = (receipt, autoApproach) => {
-    if (receipt?.playerPos || autoApproach || receipt?.reason === 'paused_by_reflex') {
-      if (!pos || !receipt?.playerPos || helpers.dist3(pos, receipt.playerPos) > 0.05) covered.clear();
-      pos = receipt?.playerPos;
+    if (receipt?.reason === 'paused_by_reflex') { covered.clear(); return; }
+    if (receipt?.playerPos) {
+      if (!pos || helpers.dist3(pos, receipt.playerPos) > 0.25) covered.clear();
+      pos = receipt.playerPos;
+    } else if (autoApproach && !pos) {
+      covered.clear();
     }
   };
   const work = async (kind, target, group) => {
@@ -235,7 +238,6 @@ async function tendArea(params, ctx, action, snap) {
   let seeds = helpers.countItem(snap, seed), lastHarvest;
   let worked = 0, plantableSeen = 0;
   const limit = params.limit ?? params.maxActions ?? cropRows.length;
-  if (cropRows.length > 8) await helpers.narrate(ctx, 'tend', '我沿着田埂来，嫩苗先留着慢慢长。', { silent: params.silent });
   for (const ground of cropRows) {
     const soil = live(ground), cell = above(ground), block = live(cell);
     if (soil?.state !== 'known' || block?.state !== 'known') { reason ??= 'unobserved_crop_cell'; continue; }
@@ -766,13 +768,26 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
     includeProps: true,
   });
 
-  const matureCells = (obs.blocks ?? []).filter((b) => {
+  const rawMature = (obs.blocks ?? []).filter((b) => {
     if (b.state !== 'known') return false;
     const spec = cropCatalog()[b.block];
     if (!spec) return true;
     const age = b.properties?.age;
     return age !== undefined && Number(age) >= spec.matureAge;
   });
+  const matureCells = [];
+  const pool = [...rawMature];
+  let curRef = snap?.pos ?? { x: 0, y: 64, z: 0 };
+  while (pool.length > 0) {
+    let bestIdx = 0, bestDist = Infinity;
+    for (let j = 0; j < pool.length; j++) {
+      const d = helpers.dist3(curRef, pool[j].pos);
+      if (d < bestDist) { bestDist = d; bestIdx = j; }
+    }
+    const next = pool.splice(bestIdx, 1)[0];
+    matureCells.push(next);
+    curRef = next.pos;
+  }
 
   let harvested = 0;
   let replanted = 0;
@@ -780,6 +795,7 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
   let lastReplantReason = null;
   let lastHarvestReason = null;
   const harvestExpectedDrops = new Set();
+  const localSeeds = Object.create(null);
   let effects = 'confirmed';
   const track = (receipt) => {
     const proof = helpers.classifyReceipt(receipt);
@@ -819,8 +835,12 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
         lastReplantReason ??= 'missing_replant_item';
         continue;
       }
-      snap = await mc.observe({ what: 'state' });
-      if (helpers.countItem(snap, seed) < 1) {
+      if (localSeeds[seed] === undefined) localSeeds[seed] = helpers.countItem(snap, seed);
+      if (localSeeds[seed] < 1) {
+        snap = await mc.observe({ what: 'state' });
+        localSeeds[seed] = helpers.countItem(snap, seed);
+      }
+      if (localSeeds[seed] < 1) {
         const sw = await helpers.sweepDrops({
           origin: target.pos,
           radius: 4,
@@ -836,21 +856,23 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
           return fail({ reason: sw.fatal, effects: sw.effects ?? effects, confirmed: harvested, harvested, replanted });
         }
         snap = sw.snap ?? await mc.observe({ what: 'state' });
+        localSeeds[seed] = helpers.countItem(snap, seed);
         stance.afterAction({ playerPos: snap.pos }, true);
       }
-      if (helpers.countItem(snap, seed) < 1) {
+      if (localSeeds[seed] < 1) {
         replantFailures++;
         lastReplantReason ??= 'missing_replant_item';
         continue;
       }
       const planted = await hand.use({ via: 'block', held: seed,
-        aim: { pos: helpers.atY(target.pos, target.pos.y - 1), normal: helpers.UP }, want: { block: cropBlock }, autoApproach: true });
-      stance.afterAction(planted, true);
+        aim: { pos: helpers.atY(target.pos, target.pos.y - 1), normal: helpers.UP }, want: { block: cropBlock }, autoApproach: !mv });
+      stance.afterAction(planted, false);
       const proof = track(planted);
       if (proof.isUnknown) return fail({ ...helpers.mutationFailure(planted), confirmed: harvested, harvested, replanted });
       if (helpers.confirmedOk(planted) || (proof.isPartial &&
           (await helpers.readBlocks([target.pos])).get(helpers.keyOf(target.pos))?.block === cropBlock)) {
         replanted++;
+        localSeeds[seed] = Math.max(0, localSeeds[seed] - 1);
       } else {
         replantFailures++;
         lastReplantReason ??= planted?.reason ?? 'replant_failed';

@@ -13,7 +13,6 @@ import type {
   Vec3Like,
 } from './types.js';
 
-export { collectBridgeClearanceCells } from './edit-macros.js';
 export type { BridgeStackOption } from './types.js';
 
 const BRIDGE_SEG_CAP = 8;

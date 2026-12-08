@@ -71,7 +71,7 @@ interface CompilableModule extends Module {
 }
 
 function getNodeModulePaths(from: string): string[] {
-  const fn: unknown = Reflect.get(Module, '_nodeModulePaths');
+  const fn: unknown = Object.getOwnPropertyDescriptor(Module, '_nodeModulePaths')?.value;
   if (typeof fn !== 'function') throw new Error('Node Module._nodeModulePaths unavailable');
   return (fn as (dir: string) => string[]).call(Module, from);
 }

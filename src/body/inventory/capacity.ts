@@ -83,7 +83,7 @@ interface TerrainLikeWithSurface {
 export const STORAGE_SLOTS_START = 9;
 export const STORAGE_SLOTS_END = 44;
 export const OFFHAND_SLOT = 45;
-export const STORAGE_SLOT_COUNT = STORAGE_SLOTS_END - STORAGE_SLOTS_START + 1; // 36
+const STORAGE_SLOT_COUNT = STORAGE_SLOTS_END - STORAGE_SLOTS_START + 1; // 36
 
 const CUSTOM_NAME_CONTROL_RE = /[\x00-\x1f\x7f]+/g;
 const MAX_CUSTOM_NAME_LENGTH = 64;
@@ -91,7 +91,7 @@ const MAX_CUSTOM_NAME_LENGTH = 64;
 /**
  * Strips ASCII control characters (`\x00-\x1f`, `\x7f`), trims whitespace, and caps length at 64 chars.
  */
-export function sanitizeCustomName(raw: unknown): string | null {
+function sanitizeCustomName(raw: unknown): string | null {
   if (raw == null) return null;
   const cleaned = String(raw).replace(CUSTOM_NAME_CONTROL_RE, '').trim().slice(0, MAX_CUSTOM_NAME_LENGTH);
   return cleaned.length > 0 ? cleaned : null;
@@ -327,7 +327,7 @@ export function normalizeSlots(slots: unknown, registryData: RegistryDataInput =
   return { storage, armor, offhand };
 }
 
-export function cloneNormalizedSlots(norm: NormalizedSlots): NormalizedSlots {
+function cloneNormalizedSlots(norm: NormalizedSlots): NormalizedSlots {
   const storage = new Map<number, NormalizedSlotItem>();
   for (const [slot, item] of norm.storage.entries()) storage.set(slot, { ...item });
   const armor = new Map<number, NormalizedSlotItem>();

@@ -1,0 +1,32 @@
+{
+  "_note": "Shrink-only per-file line caps for legacy >900L src/**/*.ts files outside src/contracts/**. Values may only decrease; newly added/refactored files must stay <= 900 lines.",
+  "files": {
+    "src/body/autonomy-stack.ts": 1875,
+    "src/body/body-port-base.ts": 1052,
+    "src/body/combat/projectile-763.ts": 987,
+    "src/body/combat/targeting.ts": 1341,
+    "src/body/inventory/capacity.ts": 1026,
+    "src/body/inventory/pickup.ts": 1183,
+    "src/body/navigation/goals.ts": 1432,
+    "src/body/navigation/locomotion.ts": 1266,
+    "src/body/navigation/planner.ts": 952,
+    "src/body/navigation/terrain.ts": 1705,
+    "src/body/protocol/dig-763.ts": 1086,
+    "src/body/v5/control-executor.ts": 1173,
+    "src/body/v5/use/block-and-entity-use.ts": 1032,
+    "src/body/v5/use/shared.ts": 1189,
+    "src/body/v5/window-executor.ts": 1349,
+    "src/body/world-query/index.ts": 1552,
+    "src/body/world-query/section-index.ts": 1264,
+    "src/body/world/placement-spec.ts": 1112,
+    "src/body/world/work-quote.ts": 1077,
+    "src/bridge/daemon-client.ts": 1095,
+    "src/daemon/blueprint-manager.ts": 1035,
+    "src/daemon/memory-store.ts": 1472,
+    "src/daemon/metrics-tracker.ts": 1516,
+    "src/daemon/owner-chat.ts": 1212,
+    "src/daemon/reflex-orchestrator.ts": 1224,
+    "src/runner/playbook-loader.ts": 1201,
+    "src/runner/script-runner.ts": 1386
+  }
+}

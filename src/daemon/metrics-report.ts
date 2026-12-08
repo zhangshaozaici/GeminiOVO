@@ -302,6 +302,51 @@ export function computeDiagnosis(snapshot: unknown): MetricsDiagnosis {
     pushAlert('warn', 'payload_truncated', `script payload truncated (${truncatedTotal} chars omitted)`);
   }
 
+  const mcpCallsTotal = num(tp.mcp_calls_total);
+  const estTokensPerCall = mcpCallsTotal > 0 ? round1(estTotalTokens / mcpCallsTotal) : 0;
+  if ((jobsTotal >= 5 && estTokensPerJob >= 3000) || (mcpCallsTotal >= 10 && estTokensPerCall >= 1500)) {
+    pushAlert(
+      'warn',
+      'token_bloat',
+      `estimated token usage is high (${estTokensPerJob}/job, ${estTokensPerCall}/call, total=${estTotalTokens})`,
+    );
+  }
+
+  const reflex = rec(sm.reflex);
+  const reflexTotal = num(reflex.total);
+  const uptimeMin = num(snap.uptime_ms) / 60_000;
+  const reflexPerMin = uptimeMin >= 0.5 ? round1(reflexTotal / uptimeMin) : 0;
+  if (reflexTotal >= 20 && ((uptimeMin >= 0.5 && reflexPerMin >= 15) || (jobsTotal > 0 && reflexTotal / jobsTotal >= 5))) {
+    const rateText = uptimeMin >= 0.5 ? `${reflexPerMin}/min` : `${round1(reflexTotal / Math.max(1, jobsTotal))}/job`;
+    pushAlert('warn', 'reflex_storm', `high reflex trigger rate: ${reflexTotal} triggers (${rateText})`);
+  }
+
+  const queue = rec(sm.queue);
+  const qEnqueued = num(queue.enqueued);
+  const qDrained = num(queue.drained);
+  const qPaused = num(queue.paused);
+  const qDenom = Math.max(qEnqueued, qDrained + qPaused);
+  if (qPaused >= 2 && qDenom >= 3 && qPaused / qDenom >= 0.3) {
+    pushAlert('warn', 'queue_pause_rate', `queue pause rate is ${pct(qPaused, qDenom)}% (${qPaused}/${qDenom} queued jobs paused)`);
+  }
+
+  const blockReasons = rec(rec(snap.v5_breakdown).block_reasons);
+  const errCodes = rec(snap.error_codes);
+  const reachBlocks =
+    Math.max(num(blockReasons.out_of_reach), num(errCodes.OUT_OF_REACH)) +
+    num(blockReasons.reach_blocked) +
+    num(blockReasons.line_of_sight) +
+    num(blockReasons.no_los) +
+    num(blockReasons.too_far);
+  const capsMap = rec(sm.capabilities);
+  const reachCapCalls =
+    num(rec(capsMap['mc.dig']).calls) +
+    num(rec(capsMap['mc.use']).calls) +
+    num(rec(capsMap['mc.attack']).calls);
+  if (reachBlocks >= 8 || (reachBlocks >= 5 && reachCapCalls > 0 && reachBlocks / reachCapCalls >= 0.25)) {
+    pushAlert('warn', 'reach_thrash', `${reachBlocks} out-of-reach / line-of-sight thrash event(s)`);
+  }
+
   const health: 'ok' | 'warn' | 'critical' = alerts.some((a) => a.severity === 'critical')
     ? 'critical'
     : alerts.length > 0
@@ -698,8 +743,6 @@ export function renderMetricsReport(snapshot: unknown, { baseline = null, maxJob
   const chat = rec(sm.companion_chat);
   const hasCompanionChat =
     num(chat.owner_queries) > 0 ||
-    num(chat.tier1_factual) > 0 ||
-    num(chat.ambient_lines) > 0 ||
     num(chat.world_moments) > 0 ||
     num(chat.playbook_narrations) > 0 ||
     num(rec(chat.reply_latency_ms).calls) > 0;
@@ -747,7 +790,7 @@ export function renderMetricsReport(snapshot: unknown, { baseline = null, maxJob
         `, non_directive=${num(chat.non_directive_queries)} (during_job_no_interrupt=${num(chat.non_directive_no_interruptions)})`;
       const momentsPart = num(chat.world_moments) > 0 ? `, moments=${num(chat.world_moments)}` : '';
       lines.push(
-        `- Companion chat: queries=${num(chat.owner_queries)}, tier1=${num(chat.tier1_factual)}, ambient=${num(chat.ambient_lines)}${momentsPart}, narrations=${num(chat.playbook_narrations)}${nonDirective}${latencyPart}`
+        `- Companion chat: queries=${num(chat.owner_queries)}${momentsPart}, narrations=${num(chat.playbook_narrations)}${nonDirective}${latencyPart}`
       );
     }
     if (num(reflex.total) > 0 || backoff > 0) {

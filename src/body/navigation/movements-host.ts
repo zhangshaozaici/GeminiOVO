@@ -2,7 +2,6 @@ import type { MiningCache } from './dig-admission.js';
 import type { JumpCorridorResult } from './corridor.js';
 import type { StanceGraph } from './stance-graph.js';
 import type { BridgeMacro, BridgeStackOption, ProvedBridgeMacro } from './bridging.js';
-import type { ParkourMacro } from './parkour.js';
 import type { EntityIndex, NaturalWaterLandingResult, NavigationToolBudget, ToolItemLike } from './route-policy.js';
 import type {
   Aabb6,
@@ -100,7 +99,6 @@ export interface NavEdgeOptions {
   lazyBoxes?: boolean;
   primitive?: string;
   outlet?: StancePos | Vec3Like;
-  parkour?: ParkourMacro;
   stairJump?: JumpCorridorResult | false | null;
   waterLanding?: NaturalWaterLandingResult | null;
   foothold?: FootholdWitness;
@@ -122,7 +120,6 @@ export interface NavEdgeInstance extends InitializedMoveState {
   outlet: StancePos | Vec3Like | undefined;
   from: StancePos & { medium: string };
   occupied: boolean;
-  parkour: ParkourMacro | undefined;
   stairJump: JumpCorridorResult | false | null | undefined;
   waterLanding: NaturalWaterLandingResult | null | undefined;
   foothold: FootholdWitness | undefined;
@@ -168,7 +165,6 @@ export interface NavigationMovementsHost {
   lockedCells: { has(key: string): boolean } | null | undefined;
   startPos: Vec3Like | null | undefined;
   graph: StanceGraph;
-  parkourAvailable: boolean;
   sprintAvailable: boolean;
   goalKey: string;
   stockRevision: string;
@@ -177,6 +173,7 @@ export interface NavigationMovementsHost {
   miningCache: MiningCache<DigPriceCacheEntry>;
   _airBlock: TerrainCellDesc | null;
   waterEntryPenalty: number;
+  recentVisits?: ReadonlyMap<string, number> | null;
 
   initial(start: RouteStateLike): InitializedMoveState;
   stateFor(label: RouteStateLike): NavigationMovementsHost;
@@ -208,11 +205,6 @@ export interface NavigationMovementsHost {
     t: TerrainViewLike,
     water: boolean,
     blockedOut?: GroundCandidate[] | null,
-  ): Generator<NavEdgeInstance | null>;
-  parkourEdges(
-    from: InitializedMoveState,
-    t: TerrainViewLike,
-    opts?: { naturalYielded?: number | null },
   ): Generator<NavEdgeInstance | null>;
   stableOutlet(from: InitializedMoveState, to: StancePos, primitive?: string): NavEdgeInstance | null;
   cutEdges(from: InitializedMoveState, blockedCands: readonly GroundCandidate[]): Generator<NavEdgeInstance | null>;

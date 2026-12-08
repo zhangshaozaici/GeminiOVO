@@ -23,5 +23,4 @@ export {
   type ProtocolDriftEvent,
 } from './dismount-physics.js';
 export { StanceGraph } from './stance-graph.js';
-export { parkourCandidates, verifyParkour, forecastParkour, forecastBankStep, forecastRunUpHop } from './parkour.js';
 export { bridgeCandidates, scaffoldSupply, edgeBrake } from './bridging.js';

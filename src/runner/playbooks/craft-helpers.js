@@ -1,41 +1,54 @@
-const NON_SOLID_TABLE_FLOOR = new Set(['air', 'cave_air', 'void_air', 'water', 'flowing_water', 'lava', 'flowing_lava', 'fire']);
-const REPLACEABLE_TABLE_CELLS = new Set(['air', 'cave_air', 'void_air', 'grass', 'tall_grass', 'fern', 'large_fern', 'dead_bush', 'snow', 'vine']);
-const WOODS = ['oak', 'spruce', 'birch', 'jungle', 'acacia', 'dark_oak', 'mangrove', 'cherry', 'crimson', 'warped', 'bamboo'];
-const STONE_MATERIALS = ['cobblestone', 'cobbled_deepslate', 'blackstone'];
+const NON_SOLID_FLOOR = new Set('air cave_air void_air water flowing_water lava flowing_lava fire soul_fire hopper chest trapped_chest barrel ender_chest shulker_box farmland dirt_path soul_sand honey_block ice packed_ice blue_ice glass snow cactus magma_block campfire soul_campfire rail torch wall_torch soul_torch lantern soul_lantern anvil chipped_anvil damaged_anvil enchanting_table brewing_stand cauldron composter lectern stonecutter grindstone bell respawn_anchor scaffolding moss_carpet'.split(' '));
+const BAD_FLOOR_RE = /_(?:bed|door|trapdoor|slab|stairs|carpet|fence|fence_gate|wall|pane|pressure_plate|button|sign|hanging_sign|banner|shulker_box|leaves|rail|candle|glass|head|skull|coral|sapling|tulip|azalea)$/;
+const DOOR_RE = /_(?:door|fence_gate)$/;
+const replaceableCell = (b, isAir) => Boolean(isAir(b) || globalThis.__BLOCK_CLASSES?.REPLACEABLE_BLOCKS?.has(b));
+const safeFloor = (b) => Boolean(b && !NON_SOLID_FLOOR.has(b) && !BAD_FLOOR_RE.test(b) && !globalThis.__BLOCK_CLASSES?.REPLACEABLE_BLOCKS?.has(b));
+const WOODS = 'oak spruce birch jungle acacia dark_oak mangrove cherry crimson warped bamboo'.split(' ');
+const STONE_MATS = ['cobblestone', 'cobbled_deepslate', 'blackstone'];
+const ARCH_BASE = Object.fromEntries('cobblestone stone cobbled_deepslate sandstone red_sandstone blackstone polished_andesite polished_diorite polished_granite polished_deepslate polished_blackstone stone_brick:stone_bricks brick:bricks deepslate_brick:deepslate_bricks deepslate_tile:deepslate_tiles polished_blackstone_brick:polished_blackstone_bricks nether_brick:nether_bricks quartz:quartz_block'.split(' ').map((e) => { const [k, v] = e.split(':'); return [k, v ?? k]; }));
+const FIXED = { bucket: [{ iron_ingot: 3 }], shears: [{ iron_ingot: 2 }, 0], flint_and_steel: [{ flint: 1, iron_ingot: 1 }, 0], bread: [{ wheat: 3 }], blast_furnace: [{ furnace: 1, iron_ingot: 5, smooth_stone: 3 }], glass_pane: [{ glass: 6 }, 1, 16], ladder: [{ stick: 7 }, 1, 3], iron_bars: [{ iron_ingot: 6 }, 1, 16], iron_door: [{ iron_ingot: 6 }, 1, 3], iron_trapdoor: [{ iron_ingot: 4 }, 0], stone_bricks: [{ stone: 4 }, 0, 4], polished_deepslate: [{ cobbled_deepslate: 4 }, 0, 4], deepslate_bricks: [{ polished_deepslate: 4 }, 0, 4], bricks: [{ brick: 4 }, 0], sandstone: [{ sand: 4 }, 0] };
+const WOOD_ARCH = { stairs: [6, 0, 4, 1], slab: [3, 0, 6, 1], door: [6, 0, 3, 1], trapdoor: [6, 0, 2, 1], fence: [4, 2, 3, 1], fence_gate: [2, 4, 1, 1], pressure_plate: [2, 0, 1, 0], button: [1, 0, 1, 0], sign: [6, 1, 3, 1], boat: [5, 0, 1, 1], raft: [5, 0, 1, 1] };
 const GEAR_SHAPES = { pickaxe: [3, 2], axe: [3, 2], hoe: [2, 2], shovel: [1, 2], sword: [2, 1], helmet: [5, 0], chestplate: [8, 0], leggings: [7, 0], boots: [4, 0] };
 
 export function dependencyRecipes(item, bag) {
-  const recipe = (ingredients, requiresTable = true, yieldCount = 1) => ({ ingredients, requiresTable, yield: yieldCount });
+  const rec = (ingredients, requiresTable = /** @type {boolean | number} */ (true), y = 1) => ({ ingredients, requiresTable: Boolean(requiresTable), yield: y });
+  if (Object.hasOwn(FIXED, item)) {
+    const f = FIXED[item];
+    return [rec(f[0], f[1] ?? 1, f[2] ?? 1)];
+  }
   const planks = WOODS.map((w) => `${w}_planks`).sort((a, b) => (bag[b] ?? 0) - (bag[a] ?? 0));
   if (item.endsWith('_planks')) {
-    const wood = item.slice(0, -7);
-    if (!WOODS.includes(wood)) return [];
-    const forms = wood === 'bamboo' ? ['bamboo_block'] : ['crimson', 'warped'].includes(wood)
-      ? [`${wood}_stem`, `${wood}_hyphae`] : [`${wood}_log`, `${wood}_wood`];
-    return forms.flatMap((form) => [form, `stripped_${form}`]).map((form) => recipe({ [form]: 1 }, false, wood === 'bamboo' ? 2 : 4));
+    const w = item.slice(0, -7);
+    if (!WOODS.includes(w)) return [];
+    const forms = w === 'bamboo' ? ['bamboo_block'] : ['crimson', 'warped'].includes(w) ? [`${w}_stem`, `${w}_hyphae`] : [`${w}_log`, `${w}_wood`];
+    return forms.flatMap((f) => [f, `stripped_${f}`]).map((f) => rec({ [f]: 1 }, 0, w === 'bamboo' ? 2 : 4));
   }
-  if (item === 'stick') return [...planks.map((p) => recipe({ [p]: 2 }, false, 4)), recipe({ bamboo: 2 }, false)];
-  if (item === 'torch') return ['coal', 'charcoal'].map((f) => recipe({ stick: 1, [f]: 1 }, false, 4));
-  if (item === 'furnace') return STONE_MATERIALS.map((p) => recipe({ [p]: 8 }));
-  if (item === 'blast_furnace') return [recipe({ furnace: 1, iron_ingot: 5, smooth_stone: 3 })];
-  if (item === 'smoker') {
-    const smokerLogs = [...WOODS.filter((w) => w !== 'crimson' && w !== 'warped' && w !== 'bamboo').map((w) => `${w}_log`), 'crimson_stem', 'warped_stem'];
-    return smokerLogs.map((log) => recipe({ furnace: 1, [log]: 4 }));
+  if (item === 'stick') return [...planks.map((p) => rec({ [p]: 2 }, 0, 4)), rec({ bamboo: 2 }, 0)];
+  if (item === 'torch') return ['coal', 'charcoal'].map((f) => rec({ stick: 1, [f]: 1 }, 0, 4));
+  if (item === 'furnace') return STONE_MATS.map((p) => rec({ [p]: 8 }));
+  if (item === 'smoker') return [...WOODS.filter((w) => !['crimson', 'warped', 'bamboo'].includes(w)).map((w) => `${w}_log`), 'crimson_stem', 'warped_stem'].map((l) => rec({ furnace: 1, [l]: 4 }));
+  if (item === 'crafting_table' || item === 'chest') return planks.map((p) => rec({ [p]: item === 'chest' ? 8 : 4 }, item === 'chest'));
+  if (item === 'barrel') return planks.map((p) => rec({ [p]: 6, [`${p.slice(0, -7)}_slab`]: 2 }));
+  if (item === 'shield') return planks.map((p) => rec({ [p]: 6, iron_ingot: 1 }));
+  if (item.endsWith('_bed')) return planks.map((p) => rec({ [`${item.slice(0, -4)}_wool`]: 3, [p]: 3 }));
+  for (const w of WOODS) {
+    if (!item.startsWith(`${w}_`)) continue;
+    const suf = item.slice(w.length + 1), spec = Object.hasOwn(WOOD_ARCH, suf) ? WOOD_ARCH[suf] : null;
+    if (spec && (suf !== 'raft' || w === 'bamboo') && (suf !== 'boat' || w !== 'bamboo')) {
+      return [rec({ [`${w}_planks`]: spec[0], ...(spec[1] && { stick: spec[1] }) }, spec[3], spec[2])];
+    }
   }
-  if (item === 'bucket') return [recipe({ iron_ingot: 3 })];
-  if (item === 'shears') return [recipe({ iron_ingot: 2 }, false)];
-  if (item === 'flint_and_steel') return [recipe({ flint: 1, iron_ingot: 1 }, false)];
-  if (item === 'bread') return [recipe({ wheat: 3 })];
-  if (item === 'crafting_table' || item === 'chest') return planks.map((p) => recipe({ [p]: item === 'chest' ? 8 : 4 }, item === 'chest'));
-  if (item === 'shield') return planks.map((p) => recipe({ [p]: 6, iron_ingot: 1 }));
-  if (item.endsWith('_bed')) return planks.map((p) => recipe({ [`${item.slice(0, -4)}_wool`]: 3, [p]: 3 }));
-  const [, material, pattern] = /^(wooden|stone|iron|golden|diamond|leather)_(\w+)$/.exec(item) ?? [];
-  const shape = Object.hasOwn(GEAR_SHAPES, pattern) ? GEAR_SHAPES[pattern] : null;
+  const m = /^(.+)_(stairs|slab|wall)$/.exec(item);
+  if (m && Object.hasOwn(ARCH_BASE, m[1])) {
+    const mat = ARCH_BASE[m[1]], [c, y] = m[2] === 'stairs' ? [6, 4] : m[2] === 'slab' ? [3, 6] : [6, 6];
+    return [rec({ [mat]: c }, 1, y)];
+  }
+  const [, mat, pat] = /^(wooden|stone|iron|golden|diamond|leather)_(\w+)$/.exec(item) ?? [];
+  const shape = Object.hasOwn(GEAR_SHAPES, pat) ? GEAR_SHAPES[pat] : null;
   if (!shape) return [];
   const [base, sticks] = shape;
-  const materials = material === 'wooden' ? planks : material === 'stone' ? STONE_MATERIALS
-    : [{ iron: 'iron_ingot', golden: 'gold_ingot', diamond: 'diamond', leather: 'leather' }[material]];
-  return materials.map((p) => recipe({ [p]: base, ...(sticks && { stick: sticks }) }));
+  const mats = mat === 'wooden' ? planks : mat === 'stone' ? STONE_MATS : [{ iron: 'iron_ingot', golden: 'gold_ingot', diamond: 'diamond', leather: 'leather' }[mat]];
+  return mats.map((p) => rec({ [p]: base, ...(sticks && { stick: sticks }) }));
 }
 
 // Plan against a private bag first: a missing ingredient cannot spend the table or the player's logs.
@@ -124,50 +137,73 @@ export function createCraftHelpers(mc, _state, core) {
   };
 
   const placeStation = async (item, snap, opts = {}) => {
-    const activeMc = opts.mc ?? mc;
-    const b = floorPos(snap.pos), below = (c) => atY(c, c.y - 1);
+    const amc = opts.mc ?? mc, b = floorPos(snap.pos), below = (c) => atY(c, c.y - 1);
     const overlaps = (c) => Boolean(snap.pos && c.y === b.y && Math.abs(snap.pos.x - (c.x + 0.5)) < 0.78 && Math.abs(snap.pos.z - (c.z + 0.5)) < 0.78);
-    const probeSpots = async (cells) => {
-      const obs = await activeMc.observe({ what: 'blocks', positions: [...cells, ...cells.map(below)] });
-      const bMap = new Map((obs?.blocks ?? []).map((blk) => [keyOf(blk.pos), blk]));
-      const isAir = (c) => bMap.get(keyOf(c))?.block === 'air';
+    const adj = (c) => CARDINAL.map(([dx, dz]) => ({ x: c.x + dx, y: c.y, z: c.z + dz }));
+    const probe = async (cells) => {
+      const uniq = [...new Map([...cells, ...cells.map(below), ...cells.flatMap(adj)].map((p) => [keyOf(p), p])).values()];
+      const obs = await amc.observe({ what: 'blocks', positions: uniq.slice(0, 128) });
+      const bm = new Map((obs?.blocks ?? []).map((blk) => [keyOf(blk.pos), blk]));
       return cells
         .filter((c) => {
-          const cell = bMap.get(keyOf(c)), fl = bMap.get(keyOf(below(c)));
-          return cell?.state === 'known' && REPLACEABLE_TABLE_CELLS.has(cell.block)
-            && (fl ? (fl.state === 'known' && !NON_SOLID_TABLE_FLOOR.has(fl.block) && fl.block !== 'hopper') : opts.tolerateMissingFloor === true);
+          const cl = bm.get(keyOf(c)), fl = bm.get(keyOf(below(c)));
+          const flOk = fl ? (fl.state === 'known' && safeFloor(fl.block)) : (opts.tolerateMissingFloor === true && c.y <= b.y);
+          return cl?.state === 'known' && replaceableCell(cl.block, core.isAir) && flOk
+            && !adj(c).some((n) => DOOR_RE.test(bm.get(keyOf(n))?.block ?? ''));
         })
-        .sort((a, d) => Number(isAir(d)) - Number(isAir(a)) || Number(overlaps(a)) - Number(overlaps(d)));
+        .sort((a, d) => Number(core.isAir(bm.get(keyOf(d))?.block)) - Number(core.isAir(bm.get(keyOf(a))?.block)) || Number(overlaps(a)) - Number(overlaps(d)));
     };
-    const tier0 = CARDINAL.map(([x, z]) => ({ x: b.x + x, y: b.y, z: b.z + z }));
-    let spotCandidates = await probeSpots(tier0);
-    if (spotCandidates.length === 0) {
-      const diag = [[1, 1], [1, -1], [-1, 1], [-1, -1]];
-      const tier3d = [
+    let spots = await probe(CARDINAL.map(([x, z]) => ({ x: b.x + x, y: b.y, z: b.z + z })));
+    if (!spots.length) {
+      spots = await probe([
         ...CARDINAL.map(([x, z]) => ({ x: b.x + x, y: b.y + 1, z: b.z + z })),
-        ...diag.map(([x, z]) => ({ x: b.x + x, y: b.y, z: b.z + z })),
+        ...[[1, 1], [1, -1], [-1, 1], [-1, -1]].map(([x, z]) => ({ x: b.x + x, y: b.y, z: b.z + z })),
         ...CARDINAL.flatMap(([x, z]) => [2, 3].map((d) => ({ x: b.x + x * d, y: b.y, z: b.z + z * d }))),
-      ];
-      spotCandidates = await probeSpots(tier3d);
+      ]);
     }
-    if (spotCandidates.length === 0) return { ok: false, reason: item === 'crafting_table' ? 'no_table_spot' : 'no_station_spot', snap };
-    const eq = await activeMc.equip({ item, destination: 'hand' });
+    if (!spots.length) return { ok: false, reason: item === 'crafting_table' ? 'no_table_spot' : 'no_station_spot', snap };
+    const eq = await amc.equip({ item, destination: 'hand' });
     if (!confirmedOk(eq) || eq.equipped === false) return { ok: false, fatal: classifyReceipt(eq).isUnknown, ...mutationFailure(eq, 'equip_failed'), snap };
-    let lastReason = null;
-    for (const spot of spotCandidates) {
-      const placed = await activeMc.use({ via: 'block', held: item, aim: { pos: below(spot), normal: core.UP }, want: { block: item }, autoApproach: true });
-      if (classifyReceipt(placed).isUnknown) return { ok: false, ...mutationFailure(placed), fatal: true, snap };
-      if (confirmedOk(placed)) return { ok: true, pos: spot, placed: true, snap: await activeMc.observe({ what: 'state' }) };
-      lastReason = placed?.reason ?? 'table_place_failed';
-      if (!classifyReceipt(placed).isNotSent) break;
+    let last = null;
+    for (const spot of spots) {
+      const p = await amc.use({ via: 'block', held: item, aim: { pos: below(spot), normal: core.UP }, want: { block: item }, autoApproach: true });
+      if (classifyReceipt(p).isUnknown) return { ok: false, ...mutationFailure(p), fatal: true, snap };
+      if (confirmedOk(p)) return { ok: true, pos: spot, placed: true, snap: await amc.observe({ what: 'state' }) };
+      last = p?.reason ?? 'table_place_failed';
+      if (!classifyReceipt(p).isNotSent) break;
     }
-    return { ok: false, reason: lastReason ?? 'station_place_failed', snap };
+    return { ok: false, reason: last ?? 'station_place_failed', snap };
+  };
+
+  const reclaimStation = async (pos, item, snapArg, o = {}) => {
+    let snap = snapArg ?? null, eff = 'confirmed';
+    const amc = o.mc ?? mc, rc = o.ctx?.runtimeCtx;
+    const next = o.nextStepPlaybook ?? rc?.nextStepPlaybook ?? rc?.nextStep?.playbook ?? rc?.pipeline?.nextStep?.playbook ?? o.ctx?.nextStepPlaybook;
+    const skip = () => ({ reclaimed: false, effects: 'confirmed', snap });
+    if (!pos || !item || o.keepStation === true || next === 'produce' || o.budget?.nearLimit?.(2, 4) || !amc?.dig) return skip();
+    const home = o.home ?? core.runtimePoint?.(o.ctx ?? {}, snap, 'home', 'baseAnchor', 'homeHint');
+    if (home && ((snap?.pos && core.dist3(snap.pos, home) <= 24) || core.dist3(pos, home) <= 24)) return skip();
+    const isF = item === 'furnace' || item === 'blast_furnace' || item === 'smoker';
+    if (isF && (o.wait === false || o.furnaceEmpty !== true || core.bestPickaxeTier(snap) < 1)) return skip();
+    const dug = await core.retryOnReflexPause(() => amc.dig({ pos, expectedBlock: item, requireDrops: isF, collect: true, autoApproach: true }));
+    const dp = classifyReceipt(dug);
+    if (dp.isUnknown) return { reclaimed: false, effects: 'unknown', reason: dug?.reason ?? 'unconfirmed_effect', snap };
+    if (dp.isPartial) eff = 'partial';
+    if (!dug?.broken) return { reclaimed: false, effects: eff, snap };
+    const sw = core.sweepDrops ? await core.sweepDrops({ mc: amc, snap, origin: pos, radius: 6, match: item, maxMoves: 4 }) : null;
+    if (sw?.snap) snap = sw.snap;
+    const sp = classifyReceipt(sw);
+    if (sp.isUnknown) return { reclaimed: false, effects: 'unknown', reason: sw?.reason ?? 'unconfirmed_effect', snap };
+    if (sp.isPartial) eff = 'partial';
+    if (amc.observe) snap = await amc.observe({ what: 'state' });
+    return { reclaimed: true, effects: eff, snap };
   };
 
   return {
     dependencyRecipes,
     makeCraftPlan,
     placeStation,
+    reclaimStation,
     runCraftWin,
   };
 }
