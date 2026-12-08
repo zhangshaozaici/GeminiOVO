@@ -1,5 +1,6 @@
 import { createInterface } from 'node:readline';
 import { API_VERSION, PROTOCOL_VERSION, LIMITS, PLAYBOOK_CATALOG, MCP_TOOLS, getMcpTool, normalizeError } from '../contracts/index.js';
+import { GUIDE_RESOURCE, MCP_INSTRUCTIONS, MCP_PROMPTS, renderGuideMarkdown, renderMcpPrompt } from './guide.js';
 import type {
   BridgeTimingInput,
   CompactEnvelope,
@@ -86,6 +87,8 @@ export const METRICS_REPORT_RESOURCE=Object.freeze({
   description:'Agent-only visual Markdown diagnostic dashboard: KPIs, auto-detected anomalies, V5 primitive breakdown, blocker reasons, and recent job/issue traces.',
   mimeType:'text/markdown',
 });
+export { GUIDE_RESOURCE };
+
 export const PLAYBOOKS_RESOURCE=Object.freeze({
   uri:'gemini-ovo://playbooks',
   name:'GeminiOVO Built-in Playbooks Catalog',
@@ -218,20 +221,37 @@ export class StdioMcpBridge {
         ? params.protocolVersion
         : versions[0];
       return { reply:result({ protocolVersion:reqVer,
-        capabilities:{ tools:{},resources:{} },serverInfo:{ name:'gemini-ovo',version:'1.0.0' } }) };
+        capabilities:{ tools:{},resources:{},prompts:{} },
+        serverInfo:{ name:'gemini-ovo',version:'1.0.0' },
+        instructions:MCP_INSTRUCTIONS }) };
     }
     if (this.phase!=='ready') return { reply:failure(id,-32002,'Initialize the MCP session first.') };
     if (method==='tools/list') return { reply:result({ tools:MCP_TOOLS.map(({ name,description,inputSchema })=>({ name,description,inputSchema })) }) };
-    if (method==='resources/list') return { reply:result({ resources:[METRICS_RESOURCE,METRICS_REPORT_RESOURCE,PLAYBOOKS_RESOURCE] }) };
+    if (method==='prompts/list') return { reply:result({ prompts:MCP_PROMPTS }) };
+    if (method==='prompts/get') {
+      const promptName = typeof params.name === 'string' ? params.name : '';
+      const promptArgs: Record<string, unknown> = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+        ? (params.arguments as Record<string, unknown>)
+        : {};
+      const rendered = renderMcpPrompt(promptName, promptArgs);
+      if (!rendered) return { reply:failure(id,-32602,'Unknown prompt name.') };
+      return { reply:result({ description:rendered.description, messages:rendered.messages }) };
+    }
+    if (method==='resources/list') return { reply:result({ resources:[GUIDE_RESOURCE,METRICS_RESOURCE,METRICS_REPORT_RESOURCE,PLAYBOOKS_RESOURCE] }) };
     if (method==='resources/read') {
-      const resource=params.uri===METRICS_RESOURCE.uri
-        ? METRICS_RESOURCE
-        : params.uri===METRICS_REPORT_RESOURCE.uri
-          ? METRICS_REPORT_RESOURCE
-          : params.uri===PLAYBOOKS_RESOURCE.uri
-            ? PLAYBOOKS_RESOURCE
-            : null;
+      const resource=params.uri===GUIDE_RESOURCE.uri
+        ? GUIDE_RESOURCE
+        : params.uri===METRICS_RESOURCE.uri
+          ? METRICS_RESOURCE
+          : params.uri===METRICS_REPORT_RESOURCE.uri
+            ? METRICS_REPORT_RESOURCE
+            : params.uri===PLAYBOOKS_RESOURCE.uri
+              ? PLAYBOOKS_RESOURCE
+              : null;
       if (!resource || this.pending.has(id)) return { reply:failure(id,-32602,'Invalid resource URI or duplicate request id.') };
+      if (resource.uri===GUIDE_RESOURCE.uri) {
+        return { reply:result({ contents:[{ uri:resource.uri,mimeType:resource.mimeType,text:renderGuideMarkdown() }] }) };
+      }
       const controller=new AbortController(), reqState: PendingRequestState = { controller,canceled:false,instance:this.client?.daemonInstanceId ?? null };
       this.pending.set(id,reqState);
       let keepCanceledForWrite=false;
@@ -258,7 +278,7 @@ export class StdioMcpBridge {
     }
     if (method!=='tools/call') return { reply:failure(id,-32601,'Method not found.') };
     const toolName = typeof params.name === 'string' ? params.name : '';
-    if (!getMcpTool(toolName)) return { reply:failure(id,-32602,'Unknown tool. Reconnect MCP and check references/api-index.md.') };
+    if (!getMcpTool(toolName)) return { reply:failure(id,-32602,'Unknown tool. Reconnect MCP and inspect gemini-ovo://guide or gemini-ovo://playbooks.') };
     if (this.pending.has(id)) return { reply:failure(id,-32602,'Duplicate request id.') };
     const controller=new AbortController(), reqState: PendingRequestState = { controller,canceled:false,instance:this.client?.daemonInstanceId ?? null };
     this.pending.set(id,reqState);

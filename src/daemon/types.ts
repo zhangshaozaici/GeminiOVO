@@ -315,8 +315,29 @@ export interface OwnerRegistryLike {
   isFriend?(identity?: { name?: string | null; uuid?: string | null }): boolean;
   roleOf?(identity?: { name?: string | null; uuid?: string | null }): string;
   getRole?(identity?: { name?: string | null; uuid?: string | null }): string;
+  listOwners?(): ReadonlyArray<unknown>;
   owners?: Iterable<unknown>;
   friends?: Iterable<unknown>;
+}
+
+export function emptyOwnersSetupHint(
+  owners: OwnerRegistryLike | null | undefined,
+  profileMeta: ProfileMetaLike | null | undefined,
+): string | null {
+  let ownerCount: number | null = null;
+  if (typeof owners?.listOwners === 'function') {
+    ownerCount = owners.listOwners().length;
+  } else if (owners?.owners && typeof owners.owners[Symbol.iterator] === 'function') {
+    ownerCount = [...owners.owners].length;
+  } else if (profileMeta && Array.isArray(profileMeta.owners)) {
+    ownerCount = profileMeta.owners.length;
+  }
+  if (ownerCount !== 0) return null;
+  return (
+    'No owners configured in ~/.gemini-ovo/profiles.json. MCP control works normally, ' +
+    'but in-game player chat commands are ignored. Run "npm run setup -- --owner <YourMCName>" ' +
+    'to bind your Minecraft username (hot-reloads the running Daemon automatically).'
+  );
 }
 
 export interface ProfileMetaLike {

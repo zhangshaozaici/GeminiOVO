@@ -121,7 +121,7 @@ function parseArgs(argv) {
   return { target, createProfiles, portable };
 }
 
-export async function installPlugin({ target = DEFAULT_TARGET_DIR, createProfiles = true, profilesPath, portable = false } = {}) {
+export async function installPlugin({ target = DEFAULT_TARGET_DIR, createProfiles = true, profilesPath, portable = false, daemonHost, daemonPort } = {}) {
   const docs = renderApiDocFiles();
   const sourceCheck = verifyPluginDir({ dir: SOURCE_PLUGIN_DIR, installed: false, docs });
   if (!sourceCheck.ok) {
@@ -152,8 +152,8 @@ export async function installPlugin({ target = DEFAULT_TARGET_DIR, createProfile
   const existingEnv = template?.mcpServers?.['gemini-ovo']?.env ?? {};
   const resolvedEnv = {
     ...existingEnv,
-    GEMINI_OVO_DAEMON_HOST: existingEnv.GEMINI_OVO_DAEMON_HOST ?? LIMITS.DEFAULT_DAEMON_HOST,
-    GEMINI_OVO_DAEMON_PORT: existingEnv.GEMINI_OVO_DAEMON_PORT ?? String(LIMITS.DEFAULT_DAEMON_PORT),
+    GEMINI_OVO_DAEMON_HOST: daemonHost ?? existingEnv.GEMINI_OVO_DAEMON_HOST ?? LIMITS.DEFAULT_DAEMON_HOST,
+    GEMINI_OVO_DAEMON_PORT: daemonPort !== undefined ? String(daemonPort) : (existingEnv.GEMINI_OVO_DAEMON_PORT ?? String(LIMITS.DEFAULT_DAEMON_PORT)),
   };
 
   let command = process.execPath;

@@ -1,12 +1,51 @@
 {
   "name": "gemini-ovo",
   "version": "1.0.0",
-  "private": true,
+  "license": "MIT",
   "type": "module",
+  "bin": {
+    "gemini-ovo": "./bin/gemini-ovo.mjs"
+  },
+  "files": [
+    "bin/",
+    "dist/",
+    "plugin/",
+    "scripts/setup-agent.mjs",
+    "scripts/doctor.mjs",
+    "scripts/install-plugin.mjs",
+    "scripts/check-plugin.mjs",
+    "scripts/gen-api-docs.mjs",
+    "scripts/logs-inspect.mjs",
+    "scripts/metrics-report.mjs",
+    "profiles.example.json",
+    "README.md",
+    "README_EN.md",
+    "LICENSE"
+  ],
   "imports": {
     "#dist/*": "./dist/*"
   },
-  "description": "Local Antigravity MCP + Plugin embodied Minecraft 1.20.1 companion (no TTS, no external LLM key).",
+  "description": "Local MCP embodied Minecraft Java 1.20.1 pure-survival AI companion for Antigravity, Claude Code, Cursor, Codex, and any MCP agent (zero server mods, zero external LLM keys).",
+  "keywords": [
+    "minecraft",
+    "mcp",
+    "ai-agent",
+    "mineflayer",
+    "antigravity",
+    "claude-code",
+    "cursor",
+    "codex",
+    "survival-bot"
+  ],
+  "author": "zhangshaozaici",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zhangshaozaici/GeminiOVO.git"
+  },
+  "homepage": "https://github.com/zhangshaozaici/GeminiOVO#readme",
+  "bugs": {
+    "url": "https://github.com/zhangshaozaici/GeminiOVO/issues"
+  },
   "engines": {
     "node": ">=22.13.0"
   },
@@ -19,7 +58,10 @@
   },
   "scripts": {
     "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc && tsc -p tsconfig.test.json && node scripts/copy-playbooks.mjs",
+    "prepack": "npm run build",
     "typecheck": "tsc --emitDeclarationOnly && tsc -p tsconfig.test.json --noEmit && tsc -p tsconfig.playbooks.json --noEmit",
+    "setup": "node bin/gemini-ovo.mjs setup",
+    "doctor": "node bin/gemini-ovo.mjs doctor",
     "daemon": "node dist/daemon/cli.js",
     "bridge": "node dist/bridge/cli.js",
     "install:plugin": "node scripts/install-plugin.mjs",

@@ -1,7 +1,7 @@
 {
   "name": "gemini-ovo",
   "displayName": "GeminiOVO Minecraft Companion",
-  "description": "Drive a local Minecraft 1.20.1 survival companion directly from Antigravity via MCP and sandboxed JS scripts (no server mod, no TTS, no external LLM key).",
+  "description": "Drive a local Minecraft 1.20.1 survival companion from Antigravity or any MCP agent via playbooks and sandboxed JS scripts (no server mod, no TTS, no external LLM key).",
   "suggestedPrompts": [
     "连接本地 Minecraft 1.20.1 世界并和玩家打个招呼",
     "先扫描周围地形和背包，再去砍树做工作台和木镐",

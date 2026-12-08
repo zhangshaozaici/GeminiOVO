@@ -18,6 +18,8 @@ import {
   type DaemonEventRecord,
   type JobRecord,
   type McpCallMeta,
+  type OwnerRegistryLike,
+  type ProfileMetaLike,
   type UnknownRecord,
 } from '../types.js';
 import type { SupportServices } from './support-wiring.js';
@@ -38,6 +40,8 @@ export interface McpToolRouterHost {
   services: SupportServices;
   planRunner: PlanRunner;
   getBody: () => DaemonBodyPortLike;
+  getOwners: () => OwnerRegistryLike;
+  getProfileMeta: (profile: string | null | undefined) => ProfileMetaLike | null;
   getCommandPolicy: () => CommandPolicyLike;
   getEpoch: () => number;
   getState: () => string;

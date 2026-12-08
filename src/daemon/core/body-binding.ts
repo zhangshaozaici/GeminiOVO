@@ -53,9 +53,11 @@ export interface SessionCoordinatorHost {
   profiles: Set<string>;
   profileMeta: ProfileMetaInput;
   resolveProfileServices: ((profile: string) => ProfileServiceBundle | null | undefined) | null;
+  beforeConnect?: ((profile: string) => Promise<void> | void) | null;
   reconnectConfig: boolean | Partial<ReconnectConfig> | null;
   getBody: () => DaemonBodyPortLike;
   setBody: (body: DaemonBodyPortLike) => void;
+  getOwners: () => OwnerRegistryLike;
   setOwners: (owners: OwnerRegistryLike) => void;
   setCommandPolicy: (policy: CommandPolicyLike) => void;
   isForegroundReserved: () => boolean;

@@ -12,6 +12,7 @@ import {
   asNumber,
   asRecord,
   asString,
+  emptyOwnersSetupHint,
   type DaemonBodyPortLike,
   type DaemonEventRecord,
   type ProfileMetaLike,
@@ -331,6 +332,17 @@ export class SessionCoordinator {
     if (state === C.READY || state === C.OFFLINE) this.wakePhaseWaiters();
   }
 
+  setProfileMeta(profileMeta: ProfileMetaInput): void {
+    this.host.profileMeta = profileMeta;
+  }
+
+  private connectStatus(profile: string): UnknownRecord {
+    const out = this.host.status();
+    const activeProfile = asString(out.profile) ?? (profile || null);
+    const hint = emptyOwnersSetupHint(this.host.getOwners(), this.getProfileMeta(activeProfile));
+    return hint ? { ...out, setup_hint: hint } : out;
+  }
+
   readinessState(): string {
     if (this.guard.state !== C.READY) return this.guard.state;
     return this.host.execState.bodyReadiness === 'ready/recovering' ? 'ready/recovering' : 'ready/available';
@@ -370,18 +382,21 @@ export class SessionCoordinator {
     profile: string,
     { fromReconnect = false, requestId = null }: { fromReconnect?: boolean; requestId?: string | null } = {},
   ): Promise<UnknownRecord> | UnknownRecord {
-    if (!this.host.profiles.has(profile)) bad('Use a preconfigured local profile name.');
+    const needBeforeConnect = this.guard.state === C.OFFLINE && typeof this.host.beforeConnect === 'function';
+    if (!needBeforeConnect && !this.host.profiles.has(profile)) bad('Use a preconfigured local profile name.');
     if (this.guard.disconnecting || (this.guard.state !== C.OFFLINE && this.guard.profile !== profile)) {
       throw new ContractError(E.BODY_BUSY, 'Disconnect before changing profiles.');
     }
     if (this.guard.connecting) return this.guard.connecting;
     if (this.guard.state === C.SPAWNING) throw new ContractError(E.BODY_BUSY, 'The current body is respawning.');
-    if (this.guard.state === C.READY) return this.host.status();
+    if (this.guard.state === C.READY) return this.connectStatus(profile);
     if (!fromReconnect) {
       this.clearReconnectTimer();
       this.guard.reconnectAttempts = 0;
     }
-    this.applyProfileServices(profile);
+    if (!needBeforeConnect) {
+      this.applyProfileServices(profile);
+    }
     this.guard.profile = profile;
     this.bumpEpoch();
     const epoch = this.guard.epoch;
@@ -393,6 +408,12 @@ export class SessionCoordinator {
     this.guard.connecting = Promise.resolve()
       .then(async () => {
         current();
+        if (needBeforeConnect) {
+          await this.host.beforeConnect!(profile);
+          current();
+          if (!this.host.profiles.has(profile)) bad('Use a preconfigured local profile name.');
+          this.applyProfileServices(profile);
+        }
         const initialWorldKey = this.host.activeWorldKey(profile);
         const memoryLoad = services.memoryStore.load({ worldKey: initialWorldKey, profile }).catch(() => {});
         await this.host.getBody().connect?.(profile, epoch);
@@ -447,7 +468,7 @@ export class SessionCoordinator {
             }
             this.setPhase(C.READY);
             services.trace.record({ cat: 'conn', event: 'connect', request_id: requestId ?? null, ok: true, detail: { profile, fromReconnect } });
-            return this.host.status();
+            return this.connectStatus(profile);
           }
         }
         await this.waitForSpawnLifecycle();
@@ -455,7 +476,7 @@ export class SessionCoordinator {
         if (this.guard.state !== C.READY || this.guard.disconnecting) {
           throw new ContractError(E.NOT_CONNECTED, 'Connection closed before spawn completed.');
         }
-        return this.host.status();
+        return this.connectStatus(profile);
       })
       .catch(async (err) => {
         const norm = normalizeError(err);

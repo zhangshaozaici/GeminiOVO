@@ -1,149 +1,266 @@
 <p align="center">
-  <img src="./assets/readme/hero.svg" width="100%" alt="GeminiOVO：面向 Antigravity 桌面端的 Minecraft Java 1.20.1 原版纯生存 AI 伙伴系统，零外部 Key、服务端零 Mod、协议 763 服务端回执核验">
+  <img src="./assets/readme/hero-banner.jpg" width="100%" alt="GeminiOVO — Minecraft Java 1.20.1 生存体素全景：火把映照的橡木小屋、熔炉、工作台、麦田、探险伙伴与矿洞入口">
+</p>
+
+<h1 align="center">GeminiOVO</h1>
+
+<p align="center">
+  <strong>让你的 AI Agent 直接走进原版 Minecraft Java 1.20.1，当一名真正可靠的纯生存伙伴</strong>
 </p>
 
 <p align="center">
-  <a href="#快速上手">快速上手</a> ·
-  <a href="#实测证据与验证状态">实测证据</a> ·
-  <a href="#系统架构与接口">系统架构</a> ·
-  <a href="#能力清单">能力清单</a> ·
-  <a href="./docs/00.%20顶层：项目文档索引与阅读协议.md">完整文档</a>
+  <strong>简体中文</strong> · <a href="./README_EN.md">English</a>
 </p>
-
-GeminiOVO 让 **Antigravity 桌面端** 直接扮演 **Minecraft Java 1.20.1** 纯生存伙伴的高层决策大脑，把高频移动、分段寻路、采矿拾取、战斗求生与协议确认留给本机 Node.js 常驻 Daemon 执行。系统不接外部模型 Key、不包含 TTS，也不要求客户端或服务端安装任何 Mod。
-
----
-
-## 实测证据与验证状态
 
 <p align="center">
-  <img src="./assets/readme/proof-board.svg" width="100%" alt="GeminiOVO 真实 MC 1.20.1 局域网实测数据（12670 单局 1h46m 挖齐 64 粗铁、66 粗金、64 钻石）与 v0.7.1 预发布严格 TypeScript 13 项静态门禁（233 模块 / 1,232 边零环、显式 any 0/0、零结构债、113 条真实边界单测）">
+  <a href="#5-分钟上手">5 分钟上手</a> ·
+  <a href="#多-agent-接入">多 Agent 接入</a> ·
+  <a href="#生存能力与机制">能力清单</a> ·
+  <a href="#架构与安全边界">架构与安全</a> ·
+  <a href="#配置与常见问题">配置与 FAQ</a> ·
+  <a href="./docs/00.%20顶层：项目文档索引与阅读协议.md">架构文档</a>
 </p>
-
-| 验证层级 | 命令 | 当前结果（`v1.0.0` / 含 4271 真服 4 波系统性稳定性修复与 4 波架构收口） |
-| :--- | :--- | :--- |
-| 静态门禁（13 项合一） | `npm run verify:static` | **13 / 13 PASS**（严格 TS + `allowUnreachableCode: false` + Playbook `checkJs`、240 模块 / 1,253 边零环、显式 `any` **`0/0`**、`as unknown as = 0`、永久零债 `orphans=0 / write-only-#fields=0 / dead-exports=0 / Reflect=0 / silentCatch=0 / bodyInterval=0`、架构内聚 `outAll <= 15` 与 27 个存量大文件只减不增、反测试作假门禁、7 份文档同步、默认与 `--portable` 双真装校验、全 8 剧本预算） |
-| 领域与跨边界不变量单测 | `npm run test:unit` | **131 / 131** 通过（21 个业务域与真实生产者→中间件→消费者跨边界不变量测试文件，耗时 ~8s；已彻底移除伪造 763 协议仿真服、假 E2E 与注水覆盖率棘轮） |
-| 完整 CI 门禁 | `npm run ci` | 本机全绿，全程约 **17s**（13 项静态门禁含 `--ci-installed` 临时目录双真装 + 131 单测；GitHub Actions `2×2` 双平台双 Node 矩阵） |
-
-> **版本与验证范围说明**：当前发布版本为 **`v1.0.0`**。历史已完成多轮 MC 1.20.1 原版局域网真服实测（留存原始 JSON 与 `7556` / `9142` / `12670` / `4076` / `4271` 对照分析）。当前版本在 `blueprint` 建筑蓝图工具与 4 波高内聚低耦合架构收口基础上，完成了 `4271` 真服七类问题的 4 波系统性修复（感知-决策-抢占-恢复协议、水域换气与脱困防死锁、拾取预筛与预算收敛、多档世界指纹隔离与计划驱逐）；上述门禁结果为**本机静态门禁与 131 条离线单测实测通过**，**`v1.0.0` 真服实机复测待执行**，离线数据不替代真服实测。
-
-<details>
-<summary>展开查看历代真服局域网实测横向对比（v0.5 → v1.0.0）</summary>
-
-| 阶段 / 记录 | 环境 | 时长 / 作业 | 写确认率 | `mc.move` 异常率 / 耗时 | 关键观察 |
-| :--- | :--- | :--- | ---: | :--- | :--- |
-| `v0.5` 首测 (`2026-11-27`) | 真服局域网 | 20m16s / 29 作业 | 94.5% | 40.8% / P95 16.8s | 跑通原语与状态压缩（66.6%） |
-| `v0.5` 挖铁 64 (`2026-11-27`) | 真服局域网 | 42m06s / 42 作业 | 87.7% | 48.4% / P95 10.0s | 实收 889 掉落物，暴露 `search_budget`(73) |
-| `v0.5.1` / `v0.5.2` (`10512`) | 真服局域网 | 1h22m / 59 作业 | **97.8%** | 12.7% / P95 978.9ms | 实得 1,390 矿、拾取 3,946 掉落；内联 JS 偏多 |
-| `v0.5.2` (`4744`) | 真服局域网 | 18m17s / 14 作业 | 91.9% | 38.1% / P95 25.0s | 4 次阵亡与闲聊卡滞，催生 `v0.5.3` 战斗与围栏重构 |
-| `v0.6.0` (`7556`) | 真服局域网 | 31m15s / 87 作业 | 93.4% | 33.0%（294 次） | 均摊 Token 降至 **533.3**、85.1% 首窗完成 |
-| `v0.6.1` (`9142`) | 真服局域网 | 33m18s / 46 作业 | 60.0% | 70.9%（172 次） | 0 内联 JS + FIFO 排队生效；暴露溺水占锁 |
-| `v0.6.2` (`12670`) | 真服局域网 | 1h46m / 78 作业 | 65.9% | 68.8%（`search_ms` 1.84s） | 挖齐 64 铁/66 金/64 钻并熔炼；暴露 28 项缺陷催生 `v0.7.0` |
-| `v1.0.0`（当前版本 / 4271 四波系统性修复） | 本地 CI（13 静态 + 131 单测） | ~17s 完整门禁全绿 | 跨边界不变量闭环 | 移除伪造 763 仿真服与假 E2E | 严格 TS 零 `any`、240 模块 / 0 环 / 零结构债、抢占排空与水域脱困、拾取预筛及世界指纹隔离落地，待真服复测 |
-
-完整档案与原始 JSON 复现方式见 [21. 报告：测试矩阵与历代真服对比](docs/21.%20报告：测试矩阵与历代真服对比.md)。
-
-</details>
-
----
-
-## 核心机制
-
-- **证据先于进度**：所有方块、槽位、窗口与丢弃操作必须等待 MC 1.20.1 服务端入站包核验。确定性受阻返回 `OBJECTIVE_BLOCKED` 与结构化诊断，真实存疑如实上报 `effects: unknown`，不靠本地预测伪报成功。
-- **确定性执行与自主求生**：`mc.move` 内置轻量 `JourneyOrchestrator` 自动拆解垂直与水平分段、$O(N)$ 三维 Amanatides-Woo DDA 射线检测与 `BoundedFrontierTracker` 增量前缘追踪；战斗与反射共用单源 `COMBAT_THRESHOLDS`，支持应急工具反击、无食物残血绝境反击与真实拉距逃跑判定，水下硬禁止进食反射并优先 1 格破空换气。
-- **沙箱隔离与三档信任**：脚本在 `--permission` + `ShadowRealm` 暖子进程中运行，宿主侧用 `acorn` AST 拦截未授权导入与校验本地覆写；游戏聊天和告示牌恒作不可信数据，主人与好友权限仅由本机 `profiles.json` 绑定，斜杠命令经 `CommandPolicy` 审计。
-- **全自主外接大脑对话与连续排队**：本机不再发送固定模板回复；主人发言、好友/陌生人定向搭话以及 14 类服务端核实的环境/进展情境（`world_moment`）按冷却与时效推送给大脑自由作答；支持 `sync_wait_ms: 0` 预排、`queue_low_water` 在途补货与单条/队头/整尾实时改写，抹平多段任务间空档。
-
----
-
-## 系统架构与接口
 
 <p align="center">
-  <img src="./assets/readme/architecture-flow.svg" width="100%" alt="GeminiOVO 进程拓扑图与严格 TypeScript 六层单向依赖图：contracts <- policy <- body & runner <- daemon <- bridge，共 233 模块 1,232 条边零环，全六层显式 any 0/0 与永久零债">
+  <img alt="Version" src="https://img.shields.io/badge/version-v1.0.0-38D39F?style=flat-square">
+  <img alt="Minecraft" src="https://img.shields.io/badge/Minecraft-Java%201.20.1%20Vanilla-F2A65A?style=flat-square">
+  <img alt="Node" src="https://img.shields.io/badge/Node.js-%3E%3D22.13.0-56CCF2?style=flat-square">
+  <img alt="Protocol" src="https://img.shields.io/badge/MCP-Tools%20%7C%20Resources%20%7C%20Prompts-7C8FA6?style=flat-square">
+  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/License-MIT-blue?style=flat-square"></a>
 </p>
-
-`src/` 由 [`scripts/verify-static.mjs`](scripts/verify-static.mjs) 与 [`scripts/lib/agent-guards.mjs`](scripts/lib/agent-guards.mjs) 静态守卫 13 项硬门禁：无环六层单向依赖与零外部 LLM/TTS、Playbook `checkJs`、`daemon -> body/index.ts` 单入口、`_client`/`.metadata[N]` 协议隔离、全六层显式 `any` 与 `as unknown as` 归零（`0/0`）、永久零债（死导出/孤儿文件/只写 `#field`/`Reflect`/静默空 `catch`/`body` 轮询定时器全为 `0`）、架构内聚（非 `index.ts` `outAll <= 15`、新改文件 `<= 900L` 与 27 个存量大文件只减不增）、反测试作假规范，以及 8 个 Playbook 预载字节预算与 Acorn AST 按需覆写组装。
 
 ---
 
-## 快速上手
+**GeminiOVO** 把 **Antigravity、Claude Code、Cursor、Codex、Claude Desktop** 等任意支持 MCP 的 AI Agent 变成你的 Minecraft 决策大脑，而把高频寻路、采矿拾取、蓝图建造、战斗求生与协议确认交给本机 Node.js 常驻 Daemon 执行。
 
-**环境要求**：Windows · Node.js `>= 22.13.0` · Minecraft Java Edition `1.20.1` 原版（开启局域网或原版服）
+- **零额外成本**：不接外部 LLM Key、不包含 TTS，直接复用你正在用的 AI Agent。
+- **零 Mod 侵入**：客户端和服务端都不需要装 Mod，开原版单人局域网（Open to LAN）或直连原版 1.20.1 服即可开玩。
+- **原生多 Agent 自包含**：MCP 握手自动注入驾驶规则（`instructions`），内置离线手册资源（`gemini-ovo://guide`、`gemini-ovo://playbooks`）与快捷 Prompt（`play-minecraft`、`mine-and-craft`、`build-base`）。
+- **证据先于进度**：方块挖掘、放置、箱子交互与丢弃全部等待 MC 1.20.1 服务端回执核验，不靠本地猜测谎报成功。
 
-### 1. 安装、编译并跑通日常门禁
+---
+
+## 5 分钟上手
+
+### 环境要求
+
+- **Node.js `>= 22.13.0`**（用于 `--permission` 沙箱子进程隔离）
+- **Minecraft Java Edition `1.20.1`** 原版（单人世界点击 **对局域网开放**，或任意原版 1.20.1 服务器）
+- **支持平台**：Windows / Linux / macOS（Windows 本机 MC 1.20.1 局域网实测通过；GitHub Actions 覆盖 Windows 与 Ubuntu 双平台 Node 22/24 CI；macOS 共用 POSIX 路径）
+
+### 1. 克隆并构建
 
 ```bash
+git clone https://github.com/zhangshaozaici/GeminiOVO.git
+cd GeminiOVO
 npm install
 npm run build
-npm run install:plugin
-npm test
 ```
 
-需要安装到全局 Antigravity 插件目录时执行 `npm run install:plugin -- --global`，便携分发可执行 `npm run install:plugin -- --portable`（经 `bin/gemini-ovo-bridge.mjs` 统一启动）。
+### 2. 一键向导配置（推荐）
 
-### 2. 运行完整 CI、日志排查与指标对比
+运行交互式向导，自动探测本机已安装的 AI 客户端，绑定你的 Minecraft 游戏名并写入配置（修改既有客户端配置前会自动创建 `.bak` 备份）：
 
 ```bash
-# 完整 CI 门禁（13 项静态检查含临时目录双真装 + 113 条领域与跨边界不变量单测，约 17s）
-npm run ci
-
-# 局部单测快跑
-npm run test:unit -- <关键词>
-
-# 查看常驻 Daemon 结构化因果日志（支持 -f / --errors / --job <id> / --request <id> / --plan <id> / --export-incident）
-npm run logs -- --tail 50
-
-# 查看当前会话指标，或与 v0.6.2 (12670) 真实局域网基线对比
-npm run metrics
-npm run metrics -- -c docs/assets/records/2026-12-03-v62-live-12670.json
+npm run setup
 ```
 
+也可以用一行非交互命令直接完成（以 Claude Code 或 Antigravity 为例）：
+
+```bash
+# Antigravity 桌面端（全局插件 + 绑定主人游戏名）
+npm run setup -- --owner 你的MC游戏名 --client antigravity --global
+
+# Claude Code（自动写入 ~/.claude.json 并安装 play-minecraft Skill）
+npm run setup -- --owner 你的MC游戏名 --client claude-code --apply
+
+# 仅打印配置片段而不改任何本地文件
+npm run setup -- --client codex --print
+```
+
+### 3. 一键环境体检
+
+打开 Minecraft 1.20.1 单人存档并点击 **对局域网开放（Open to LAN）**，然后运行体检命令：
+
+```bash
+npm run doctor
+```
+
+`doctor` 会一次性核对 Node 版本、编译产物、`~/.gemini-ovo/profiles.json` 与主人绑定状态、密钥权限、Daemon 状态以及本机 MC 1.20.1 局域网房间是否可见。
+
+### 4. 开始一起玩
+
+在你的 AI Agent 中直接对话（或在支持 MCP Prompts 的客户端里选择 `/play-minecraft`）：
+
+> “连上本地 Minecraft 1.20.1 世界，跟我打个招呼，先看看周围地形和背包，再去砍树做工作台和木镐。”
+
 ---
 
-## 能力清单
+## 多 Agent 接入
 
-单次作业或整条流水线共享 `400` 写 / `1600` 读 / `20` 分钟配额；显式设置 `GEMINI_OVO_ENABLE_PLAYBOOK_OVERRIDES=1` 时支持 `~/.gemini-ovo/playbooks/` 本地有界热覆写。
-
-| 9 个 MCP 工具 | 用途 | 8 个通用 Playbook | 覆盖任务 |
-| :--- | :--- | :--- | :--- |
-| `status` | 查连接状态、队列回合、计划进度与指标 | `survey` | 选址、矿脉扫描、掉落物与箱子实况 |
-| `connect` / `disconnect` | 按本机档案幂等连服 / 显式退服 | `gather` | 脚边优先采矿、隔墙剥岩与重生捡遗物 |
-| `run_script` | 跑 Playbook、本地 `pipeline`、FIFO 排队或沙箱 JS | `travel` | 远行、跟随、回家、出洞、划船与水下换气 |
-| `get_events` | 唯一游标事件与 `attention` 等待入口 | `transfer` | 存取箱子、玩家交付、按槽清包与窄矿道封坑 |
-| `say` | 主人优先单行聊天（拒绝 `/` 指令与换行） | `sustain` | 食物、工具、盾牌、火把整备与床头入睡 |
-| `stop` | 取消指定任务或锁 `StopLatch` 全面停手不断线 | `produce` | 带依赖链合成（3D 摆工作台）与炉内余料熔炼 |
-| `memory` | 本档/跨档记忆、地标、里程碑与实战教训（`character.lessons`） | `place` | 建筑开挖、蓝图分片施工、流体与传送门构建 |
-| `blueprint` | 编译/检查/核料/清理建筑蓝图（模板或自定义层） | `tend` | 农牧养护与三段式猪灵以物易物 |
-
-完整参数与 13 个 `mc.*` 原语签名均由 `src/contracts/` 自动生成（禁止手改）：[`playbooks-index.md`](plugin/skills/play-minecraft/references/playbooks-index.md) · [`api-index.md`](plugin/skills/play-minecraft/references/api-index.md)
-
----
-
-## 文档导航与目录结构
-
-- 项目文档总入口：[00. 顶层：项目文档索引与阅读协议](docs/00.%20顶层：项目文档索引与阅读协议.md)
-- 系统拓扑与内核机制：[11. 架构：系统拓扑与内核机制](docs/11.%20架构：系统拓扑与内核机制.md)
-- MCP 工具与脚本契约：[12. Spec：MCP 工具与脚本契约](docs/12.%20Spec：MCP%20工具与脚本契约.md)
-- 测试矩阵与历代真服对比：[21. 报告：测试矩阵与历代真服对比](docs/21.%20报告：测试矩阵与历代真服对比.md)
-- 研发治理规范与测试门禁：[AGENTS.md](AGENTS.md)
+所有客户端均通过标准 Stdio MCP 启动 `dist/bridge/cli.js`（Bridge 会按需自动拉起后台常驻 Daemon，重载客户端不断线）。运行 `npm run setup -- --client <名称> --apply` 可自动配置，或展开下方查看手动片段：
 
 <details>
-<summary>展开查看仓库目录结构</summary>
+<summary><strong>Antigravity 桌面端</strong>（完整插件 + 规则 + Skill）</summary>
 
-```text
-GeminiOVO/
-├── README.md                    # 项目主页与快速上手（本文件）
-├── AGENTS.md                    # 研发治理规范、路由表与测试门禁
-├── bin/                         # 便携桥接入口（gemini-ovo-bridge.mjs）
-├── assets/readme/               # README 专属纯 SVG 视觉资产
-├── docs/                        # 7 篇现行单源文档与 assets/records/ 实测 JSON
-├── dist/                        # TypeScript 编译产物与同步的 Playbook/Helper（含 manifest.json）
-├── plugin/                      # Antigravity 插件源码（rules、SKILL、自动生成参考）
-├── scripts/                     # 13 项静态与反偷懒门禁、单测运行器、因果日志排查、契约生成与指标报告
-├── src/                         # 严格 TS 六层源码（233 模块 / 1,232 边 / 0 环，显式 any 0/0，永久零债）
-├── .github/workflows/           # GitHub Actions 流水线（ci.yml 2×2 双平台双 Node 矩阵）
-└── test/                        # 领域与跨边界不变量单测（unit 17 / helpers 1，无伪造 763 仿真服）
+```bash
+# 安装到当前工作区或全局插件目录
+npm run setup -- --owner 你的MC游戏名 --client antigravity --global
+
+# 需要便携分发启动器时附加 --portable
+npm run setup -- --client antigravity --global --portable
 ```
 
 </details>
+
+<details>
+<summary><strong>Claude Code</strong>（自动写入 <code>~/.claude.json</code> + Skill）</summary>
+
+```bash
+# 一键写入配置并安装 Skill 到 ~/.claude/skills/play-minecraft
+npm run setup -- --owner 你的MC游戏名 --client claude-code --apply
+
+# 或查看可直接执行的 claude mcp add 命令
+npm run setup -- --client claude-code --print
+```
+
+</details>
+
+<details>
+<summary><strong>Codex CLI</strong>（自动写入 <code>~/.codex/config.toml</code> + Skill）</summary>
+
+```bash
+# 一键写入 TOML 并安装 Skill 到 ~/.codex/skills/play-minecraft
+npm run setup -- --owner 你的MC游戏名 --client codex --apply
+
+# 或查看 TOML 片段与 codex mcp add 命令
+npm run setup -- --client codex --print
+```
+
+</details>
+
+<details>
+<summary><strong>Cursor / Claude Desktop / 任意 MCP 客户端</strong></summary>
+
+```bash
+# Cursor（写入 ~/.cursor/mcp.json，自动备份 .bak）
+npm run setup -- --owner 你的MC游戏名 --client cursor --apply
+
+# Claude Desktop（自动识别 Windows / macOS / Linux 配置路径）
+npm run setup -- --owner 你的MC游戏名 --client claude-desktop --apply
+
+# 其他任意 MCP 客户端（输出标准 mcpServers JSON）
+npm run setup -- --client generic --print
+```
+
+如需把通用 `play-minecraft` Skill（含全部参考手册）复制到自定义目录，可追加 `--install-skill <目标目录>`。
+
+</details>
+
+---
+
+## 生存能力与机制
+
+<p align="center">
+  <img src="./assets/readme/survival-showcase.jpg" width="100%" alt="GeminiOVO 生存闭环体素剖面图：地表小屋、双箱、熔炉与麦田，地下火把矿道、水池、岩浆圆石桥与采集钻石矿的铁甲伙伴">
+</p>
+
+单次作业或整条流水线共享 `400` 写 / `1600` 读 / `20` 分钟配额；所有复杂任务优先调用内置 Playbook，减少模型 Token 消耗与临场脚本出错。
+
+| 9 个 MCP 工具 | 用途 | 8 个内置 Playbook | 覆盖场景 |
+| :--- | :--- | :--- | :--- |
+| `connect` / `disconnect` | 按本机预设档案幂等连服 / 显式退服 | `survey` | 选址、矿脉扫描、掉落物与箱子实况 |
+| `status` | 查连接态、队列回合、计划进度与指标 | `gather` | 脚边优先采矿、隔墙剥岩、拾取预筛与捡遗物 |
+| `run_script` | 跑 Playbook、多步 `pipeline`、FIFO 排队或沙箱 JS | `travel` | 远行、跟随、回家、出洞、划船与水域换气脱困 |
+| `get_events` | 唯一游标事件流与 `attention` 阻塞等待 | `transfer` | 存取箱子、玩家交付、按槽清包与矿道封坑 |
+| `say` | 单行纯聊天（拦截 `/` 指令与换行） | `sustain` | 食物、工具、盾牌、火把整备与床头入睡 |
+| `stop` | 取消指定任务或锁 `StopLatch` 全面停手不断线 | `produce` | 带依赖链合成（3D 摆工作台）与熔炼 |
+| `memory` | 本档/跨档记忆、地标、里程碑与实战教训 | `place` | 建筑开挖、蓝图分片施工、垫脚拆回与传送门 |
+| `blueprint` | 编译/核料/追踪建筑蓝图（`cabin`/`villa`/`warehouse` 或自定义层） | `tend` | 农牧养护与猪灵以物易物 |
+
+除工具外，Bridge 还暴露 4 个只读资源（`gemini-ovo://guide`、`gemini-ovo://playbooks`、`gemini-ovo://metrics`、`gemini-ovo://metrics/report`）与 3 个快捷 Prompt（`play-minecraft`、`mine-and-craft`、`build-base`）。
+
+---
+
+## 架构与安全边界
+
+```mermaid
+flowchart LR
+  Agent["AI Agent<br/>Antigravity / Claude / Cursor / Codex"]
+  Bridge["Stdio MCP Bridge<br/>Tools · Resources · Prompts"]
+  Daemon["Persistent Bot Daemon<br/>127.0.0.1 · HMAC Auth · FIFO Queue · Memory"]
+  Runner["Sandboxed Runner<br/>Node --permission · ShadowRealm · Acorn AST"]
+  Body["Mineflayer Body<br/>A* Nav · Server Receipts · Combat & Vital Reflex"]
+  MC["Minecraft Java 1.20.1<br/>Vanilla LAN / Server (Protocol 763)"]
+
+  Agent <-->|Stdio JSON-RPC| Bridge
+  Bridge <-->|Loopback HTTP + HMAC| Daemon
+  Daemon <-->|IPC| Runner
+  Daemon <--> Body
+  Body <-->|Protocol 763| MC
+```
+
+- **六层单向依赖**：`contracts <- policy <- body & runner <- daemon <- bridge`，由 `npm run verify:static` 13 项静态门禁守卫（零环、严格 TypeScript 零显式 `any`、零死导出、反测试作假校验）。
+- **多层安全隔离**：脚本在 `--permission` + `ShadowRealm` 子进程运行，宿主侧经 `acorn` AST 拦阻非法导入；游戏内聊天与告示牌恒视作不可信数据，只有 `~/.gemini-ovo/profiles.json` 中绑定的 `owners` 能指挥机器人；详细威胁模型见 [SECURITY.md](./SECURITY.md)。
+- **验证范围说明**：`npm run ci` 覆盖 13 项静态门禁（含默认与 `--portable` 临时目录双真装校验）与 22 组隔离单元测试，GitHub Actions 跑通 Windows / Ubuntu × Node 22 / 24 四矩阵；离线单测用于守护跨层契约与不变量，不替代真实 MC 1.20.1 服务器实机长跑体验。
+
+---
+
+## 配置与常见问题
+
+### 配置文件（`~/.gemini-ovo/profiles.json`）
+
+完整字段参考仓库根目录的 [`profiles.example.json`](./profiles.example.json)。常见修改可直接用命令行完成，**若后台 Daemon 已在运行会自动热刷新主人名单，无需重启进程**：
+
+```bash
+# 绑定或修改主人游戏名（支持逗号分隔多个）
+npm run setup -- --owner Steve,Alex
+
+# 连接远程正版 1.20.1 服务器
+npm run setup -- --profile survival --host play.example.com --port 25565 --auth microsoft --owner Steve
+```
+
+### 常见问题（FAQ）
+
+<details>
+<summary><strong>1. 连上游戏了，但机器人在游戏聊天里不理我？</strong></summary>
+
+默认模板的 `owners` 为空数组（不预填任何人的账号），此时 MCP 控制正常，但游戏内发言会按陌生人处理。运行 `npm run setup -- --owner 你的MC游戏名` 绑定后会自动热生效。
+
+</details>
+
+<details>
+<summary><strong>2. 同时开两个 AI 客户端连机器人，第二个报 <code>BODY_BUSY</code>？</strong></summary>
+
+默认端口 `38471` 同一时间只允许一个写控制端防止指令打架。如需同时控制两个独立机器人，在第二个客户端的 MCP `env` 里指定不同的 `GEMINI_OVO_DAEMON_PORT`（如 `38472`）即可。
+
+</details>
+
+<details>
+<summary><strong>3. 对话变长被上下文压缩后，Agent 看不懂增量状态？</strong></summary>
+
+告知 Agent 调用 `status({ full_state: true })` 或 `get_events({ full_state: true })` 即可立即取回完整 `<runtime_state>`（内置 MCP `instructions` 已自动告知这一规则）。
+
+</details>
+
+<details>
+<summary><strong>4. Linux / macOS 启动提示密钥权限不安全？</strong></summary>
+
+非 Windows 系统强制 `~/.gemini-ovo/daemon.key` 为非符号链接且权限为 `0600`。执行 `chmod 600 ~/.gemini-ovo/daemon.key` 后重跑 `npm run doctor` 即可。
+
+</details>
+
+---
+
+## 开发诊断、文档与开源协议
+
+```bash
+npm run doctor          # 一键环境与局域网房间体检（支持 --json / --no-lan）
+npm run logs -- --tail 50   # 查看 Daemon 因果日志（支持 --errors / --job / --plan）
+npm run metrics         # 查看当前会话指标摘要
+npm run ci              # 完整 13 项静态门禁 + 全套单元测试
+```
+
+- 项目架构与契约文档：[00. 文档索引](docs/00.%20顶层：项目文档索引与阅读协议.md) · [11. 系统架构](docs/11.%20架构：系统拓扑与内核机制.md) · [12. MCP 与脚本契约](docs/12.%20Spec：MCP%20工具与脚本契约.md)
+- 自动生成签名索引：[Playbooks 索引](plugin/skills/play-minecraft/references/playbooks-index.md) · [API 索引](plugin/skills/play-minecraft/references/api-index.md)
+- 社区规范：[贡献指南（CONTRIBUTING.md）](./CONTRIBUTING.md) · [安全策略（SECURITY.md）](./SECURITY.md) · [MIT 开源协议（LICENSE）](./LICENSE)

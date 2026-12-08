@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a new playbook capability, MCP client integration, or survival improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What gameplay or developer-experience problem are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Behavior
+      description: Describe how you would expect GeminiOVO to behave (remember: pure survival, zero server mods, zero external LLM keys).
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Any relevant MCP clients, Minecraft mechanics, or alternatives considered.
+    validations:
+      required: false
