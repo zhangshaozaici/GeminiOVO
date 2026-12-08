@@ -1,53 +1,32 @@
-<p align="center">
-  <img src="./assets/readme/hero-banner.jpg" width="100%" alt="GeminiOVO — Minecraft Java 1.20.1 voxel survival panorama showing a torchlit oak cabin, glowing furnace, crafting table, wheat plot, explorer companion, and hillside mine entrance">
-</p>
+<div align="center">
 
-<h1 align="center">GeminiOVO</h1>
+# GeminiOVO
 
-<p align="center">
-  <strong>Turn your AI Agent into an embodied, pure-survival Minecraft Java 1.20.1 companion</strong>
-</p>
+[**English**](README_EN.md) · [简体中文](README.md)
 
-<p align="center">
-  <a href="./README.md">简体中文</a> · <strong>English</strong>
-</p>
+![Version](https://img.shields.io/badge/version-v1.0.0-38D39F?style=flat-square)
+![Minecraft](https://img.shields.io/badge/Minecraft-Java%201.20.1-62B47A?style=flat-square)
+![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.13.0-56CCF2?style=flat-square)
+[![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-<p align="center">
-  <a href="#5-minute-quick-start">Quick Start</a> ·
-  <a href="#multi-agent-mcp-setup">Multi-Agent Setup</a> ·
-  <a href="#capabilities">Capabilities</a> ·
-  <a href="#architecture--security">Architecture & Security</a> ·
-  <a href="#configuration--faq">Config & FAQ</a>
-</p>
+[**Installation**](#installation) · [**Getting Started**](#getting-started) · [**What It Can Do**](#what-it-can-do) · [**Benchmarks**](#benchmarks) · [**How It Works**](#how-it-works) · [**FAQ**](#faq)
 
-<p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-v1.0.0-38D39F?style=flat-square">
-  <img alt="Minecraft" src="https://img.shields.io/badge/Minecraft-Java%201.20.1%20Vanilla-F2A65A?style=flat-square">
-  <img alt="Node" src="https://img.shields.io/badge/Node.js-%3E%3D22.13.0-56CCF2?style=flat-square">
-  <img alt="Protocol" src="https://img.shields.io/badge/MCP-Tools%20%7C%20Resources%20%7C%20Prompts-7C8FA6?style=flat-square">
-  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/License-MIT-blue?style=flat-square"></a>
-</p>
+<img src="assets/readme/hero-banner.jpg" alt="GeminiOVO" width="100%">
 
----
+</div>
 
-**GeminiOVO** lets **Antigravity, Claude Code, Cursor, Codex, Claude Desktop**, or any standard MCP agent act as the high-level decision brain for a Minecraft Java 1.20.1 companion, while a persistent local Node.js Daemon handles pathfinding, mining, blueprint building, combat/vital reflexes, and server-confirmed transaction receipts.
+GeminiOVO is a local **Minecraft Java 1.20.1 survival companion**. It joins a vanilla world directly and lets the AI client you already use (Antigravity, Claude Code, Codex, Cursor, Claude Desktop, or any MCP host) drive the bot, with no separate API key. No mods needed.
 
-- **Zero External API Keys**: No third-party LLM SDKs and no TTS—runs purely on the AI agent you already use.
-- **Zero Server or Client Mods**: Joins vanilla Minecraft Java 1.20.1 directly (Singleplayer **Open to LAN** or vanilla servers).
-- **Self-Contained MCP Integration**: Automatically injects driving instructions on MCP `initialize`, serves offline guides via `gemini-ovo://guide` and `gemini-ovo://playbooks`, and exposes native MCP prompts (`play-minecraft`, `mine-and-craft`, `build-base`).
-- **Evidence Before Progress**: Every dig, placement, container transfer, and drop is verified against inbound Minecraft Protocol 763 server packets rather than optimistic local guesses.
+## Installation
 
----
+You need two things on your machine:
 
-## 5-Minute Quick Start
+| Requirement | Version |
+|---|---|
+| Minecraft | Java Edition 1.20.1 vanilla (LAN world or server) |
+| Node.js | 22.13.0 or newer (Windows, Linux, macOS) |
 
-### Requirements
-
-- **Node.js `>= 22.13.0`** (required for `--permission` worker sandboxing)
-- **Minecraft Java Edition `1.20.1`** vanilla (Singleplayer **Open to LAN** or a vanilla 1.20.1 server)
-- **Platforms**: Windows / Linux / macOS (verified with live Windows local LAN runs and GitHub Actions CI on both Windows and Ubuntu across Node 22 & 24; macOS shares the POSIX code path)
-
-### 1. Clone and Build
+Clone the repository and build it:
 
 ```bash
 git clone https://github.com/zhangshaozaici/GeminiOVO.git
@@ -56,204 +35,96 @@ npm install
 npm run build
 ```
 
-### 2. Run the Setup Wizard
+## Getting Started
 
-Run the interactive wizard to detect installed AI clients, bind your Minecraft username (`owners`), and safely write MCP configuration (creates a `.bak` backup before editing any existing config file):
+1. **Run the setup wizard.** Run `npm run setup` inside the project folder. It detects your installed AI clients, binds your Minecraft username, and saves a `.bak` backup before touching any config file.
+2. **Open a world to LAN.** Launch Minecraft Java 1.20.1, open a singleplayer save, click **Open to LAN**, and run `npm run doctor` to confirm the local room shows up.
+3. **Start playing.** Open your AI client and talk normally. Ask it to join your local world, chop some wood for a crafting table and pickaxe, or follow you down into a cave.
 
-```bash
-npm run setup
-```
-
-Or run non-interactively in one command:
+If you prefer a single command instead of the interactive prompts:
 
 ```bash
-# Antigravity Desktop (global plugin + owner binding)
+# Antigravity Desktop
 npm run setup -- --owner YourMCName --client antigravity --global
 
-# Claude Code (merges ~/.claude.json + installs play-minecraft Skill)
+# Claude Code / Codex / Cursor / Claude Desktop (swap the client name)
 npm run setup -- --owner YourMCName --client claude-code --apply
-
-# Preview a client snippet without writing any files
-npm run setup -- --client codex --print
 ```
 
-### 3. Verify Your Environment
+### Connecting to a Remote Server
 
-Launch Minecraft Java 1.20.1, open a Singleplayer world, click **Open to LAN**, and run:
+To join a remote 1.20.1 server, add a profile with one command (check [`profiles.example.json`](profiles.example.json) if you want to edit the file by hand):
 
 ```bash
-npm run doctor
+npm run setup -- --profile survival --host play.example.com --port 25565 --auth microsoft --owner YourMCName
 ```
 
-`doctor` checks your Node.js version, build outputs, `~/.gemini-ovo/profiles.json` and owner bindings, secret permissions, Daemon health, and actively probes whether your local MC 1.20.1 LAN world is discoverable.
+## What It Can Do
 
-### 4. Start Playing
+<img src="assets/readme/survival-showcase.jpg" alt="GeminiOVO survival scene" width="100%">
 
-Ask your AI agent directly (or pick `/play-minecraft` in MCP hosts that surface prompts):
+It handles the everyday chores of a survival run.
 
-> "Connect to my local Minecraft 1.20.1 world, say hi, survey the surroundings and inventory, then gather wood to craft a crafting table and wooden pickaxe."
+- **Mining and crafting**: chops trees, scans for ore veins, places crafting tables, chains intermediate recipes on its own, and loads ores into furnaces.
+- **Building from blueprints**: ships with cabin, villa, and warehouse templates alongside custom layer plans. Before placing a block, it checks what materials are missing, builds temporary scaffolding as it goes, and tears the scaffolding back down when finished.
+- **Travel and survival**: crosses long terrain, follows you, walks home, climbs back out of caves, and rows across water. When air runs low underwater or mobs attack, it backs off and stays alive before resuming the job.
+- **Chests and farming**: deposits or grabs items from chests, tosses supplies to you, harvests crops, breeds animals, and barters with piglins in the Nether.
+- **Memory and chat**: remembers home coordinates, mine entrances, and past mistakes across sessions. Talk to it in game chat and it replies based on what is happening around it.
 
----
+## Benchmarks
 
-## Multi-Agent MCP Setup
+These numbers come from local vanilla Minecraft Java 1.20.1 LAN soak runs (driven by **Gemini 4 Hydrogen High** through Antigravity MCP) and same-machine offline pathfinding microbenchmarks.
 
-Every client connects over standard Stdio MCP to `dist/bridge/cli.js` (the bridge auto-starts the persistent local Daemon on demand, so restarting your AI client never disconnects the bot from Minecraft).
+### Live Survival Runs & Token Usage
 
-<details>
-<summary><strong>Antigravity Desktop</strong> (Full Plugin + Rules + Skill)</summary>
+| Session | Duration | Workload Completed | Server Write Confirm Rate | Est. MCP Payload Tokens |
+|---|---|---|---|---|
+| Deep mining & smelting (`4271`) | 95.3 min | 100% built-in playbooks (50 jobs, 0 inline scripts), 4,589 primitive calls, 578 digs, 896 moves, 137 craft/smelt window ops, 2,003 drops collected | 91.0% (1,177 / 1,294) | ~134k (45.4% state delta savings) |
+| Full stack iron/gold/diamond (`12670`) | 107 min | Mined 64 iron, 66 gold, and 64 diamond, returned home to smelt, collected 3,268 drops | 65.9% (earlier build, fixed since) | ~107k (47.0% state delta savings) |
+| Mixed gather, build & combat (`6704`) | 80.4 min | 429 digs, 603 block/item interactions, 19 fights, 73 container/craft ops, 1,815 drops collected | 95.6% (1,388 / 1,452) | ~395k (included 30 inline scripts) |
+| Stronghold & End portal (`5577`) | 46.7 min | Located stronghold underground, fought mobs (31 weapon swaps), lit the End portal, placed respawn bed | 93.2% (414 / 444) | ~217k (60.2% state delta savings) |
 
-```bash
-npm run setup -- --owner YourMCName --client antigravity --global
-# Optional portable launcher mode:
-npm run setup -- --client antigravity --global --portable
-```
+Token counts are estimated from MCP JSON payloads (1 token per CJK char, 0.25 per ASCII char) and exclude host-side system prompts or internal model reasoning tokens. Comparing `4271` against `6704` shows why built-in playbooks matter. Keeping multi-step survival loops local keeps a 95-minute run around 134k payload tokens.
 
-</details>
+### Latency & Pathfinding Gains
 
-<details>
-<summary><strong>Claude Code</strong> (Merges <code>~/.claude.json</code> + Skill)</summary>
+| Metric | Measured Result | Scope |
+|---|---|---|
+| Local MCP bridge flush (P50) | `0.09 ms` | Live LAN runs, Stdio framing and flush |
+| Queued job handoff (P50) | `0.96 - 2.20 ms` | Live LAN runs, double-buffered FIFO queue transition |
+| Sandbox prewarm & first RPC | `100%` prewarm hit, `8.9 - 25.0 ms` P50 to first RPC | Live LAN runs, zero worker cold starts |
+| Surroundings observe / block scan (P50) | `0.09 - 0.33 ms` / `0.17 - 0.54 ms` | Live LAN runs (`mc.observe` and `mc.find`) |
+| Block placement server confirm (P50) | `32.6 ms` | Live LAN run (`4271`), confirmed within 1 game tick |
+| 24-block cave wilderness pathing (P50) | `73.0 ms -> 4.90 ms` (>90% faster) | Offline microbenchmark, `14,200 - 17,000 nodes/s` |
+| 10-round warm replanning (P50) | `66.1 ms -> 4.80 ms` | Offline microbenchmark, `16,500 - 18,400 nodes/s` |
+| 40-block deep cave climb to surface (P50) | `451.2 ms -> 68.5 ms` (84% faster) | Offline microbenchmark |
 
-```bash
-npm run setup -- --owner YourMCName --client claude-code --apply
-# Or print a ready-to-run `claude mcp add` command:
-npm run setup -- --client claude-code --print
-```
-
-</details>
-
-<details>
-<summary><strong>Codex CLI</strong> (Merges <code>~/.codex/config.toml</code> + Skill)</summary>
-
-```bash
-npm run setup -- --owner YourMCName --client codex --apply
-# Or print TOML + `codex mcp add` command:
-npm run setup -- --client codex --print
-```
-
-</details>
-
-<details>
-<summary><strong>Cursor / Claude Desktop / Any MCP Client</strong></summary>
-
-```bash
-# Cursor (~/.cursor/mcp.json with .bak backup)
-npm run setup -- --owner YourMCName --client cursor --apply
-
-# Claude Desktop (auto-detects Windows / macOS / Linux config path)
-npm run setup -- --owner YourMCName --client claude-desktop --apply
-
-# Any other MCP host (prints standard mcpServers JSON)
-npm run setup -- --client generic --print
-```
-
-Pass `--install-skill <dir>` to copy the complete `play-minecraft` Skill directory (including `references/`) to any custom skills folder.
-
-</details>
-
----
-
-## Capabilities
-
-<p align="center">
-  <img src="./assets/readme/survival-showcase.jpg" width="100%" alt="GeminiOVO voxel cross-section diorama: surface survival cabin, chests, furnace, and wheat field above a torchlit staircase mine shaft, water pool, cobblestone bridge over lava, ore veins, and a companion mining diamonds">
-</p>
-
-Each job or multi-step pipeline shares a `400` writes / `1600` reads / `20`-minute budget. Agents use built-in playbooks first to keep execution deterministic and token usage low.
-
-| 9 MCP Tools | Purpose | 8 Built-in Playbooks | Coverage |
-| :--- | :--- | :--- | :--- |
-| `connect` / `disconnect` | Idempotent login via local profiles / explicit logout | `survey` | Site scouting, ore scans, drops, and container inspection |
-| `status` | Connection state, FIFO queue, plan progress, metrics | `gather` | Foot-first mining, wall stripping, drop pickup & recovery |
-| `run_script` | Run playbooks, `pipeline`, FIFO queue, or sandbox JS | `travel` | Long-range travel, follow, return home, surface, boat, breath escape |
-| `get_events` | Cursor-based event stream with `attention` blocking wait | `transfer` | Chest deposits/withdrawals, player handoff, slot cleanup |
-| `say` | Single-line plain chat (blocks `/` commands & newlines) | `sustain` | Food, tools, shield, torch prep, and sleeping |
-| `stop` | Cancel a job/plan or lock `StopLatch` without logging out | `produce` | Dependency-chain crafting (3D crafting table) and smelting |
-| `memory` | World/cross-world memory, landmarks, milestones, lessons | `place` | Excavation, blueprint building with auto-scaffolding, portals |
-| `blueprint` | Compile/inspect/BOM-check parametric or custom blueprints | `tend` | Farming, breeding, and piglin bartering |
-
-The bridge also exposes 4 read-only MCP resources (`gemini-ovo://guide`, `gemini-ovo://playbooks`, `gemini-ovo://metrics`, `gemini-ovo://metrics/report`) and 3 MCP prompts (`play-minecraft`, `mine-and-craft`, `build-base`).
-
----
-
-## Architecture & Security
+## How It Works
 
 ```mermaid
 flowchart LR
-  Agent["AI Agent<br/>Antigravity / Claude / Cursor / Codex"]
-  Bridge["Stdio MCP Bridge<br/>Tools · Resources · Prompts"]
-  Daemon["Persistent Bot Daemon<br/>127.0.0.1 · HMAC Auth · FIFO Queue · Memory"]
-  Runner["Sandboxed Runner<br/>Node --permission · ShadowRealm · Acorn AST"]
-  Body["Mineflayer Body<br/>A* Nav · Server Receipts · Combat & Vital Reflex"]
-  MC["Minecraft Java 1.20.1<br/>Vanilla LAN / Server (Protocol 763)"]
-
-  Agent <-->|Stdio JSON-RPC| Bridge
-  Bridge <-->|Loopback HTTP + HMAC| Daemon
-  Daemon <-->|IPC| Runner
-  Daemon <--> Body
-  Body <-->|Protocol 763| MC
+  Agent["Your AI Client"] <-->|"MCP"| Daemon["Local Background Daemon"]
+  Daemon <-->|"Game Protocol"| MC["Minecraft 1.20.1"]
 ```
 
-- **Six-Layer Acyclic Architecture**: `contracts <- policy <- body & runner <- daemon <- bridge`, enforced by 13 automated static checks (`npm run verify:static`: zero cycles, strict TypeScript with zero explicit `any`, zero dead exports, anti-theatre test checks).
-- **Defense in Depth**: Scripts execute inside a Node `--permission` + `ShadowRealm` worker gated by host-side `acorn` AST checks. In-game chat and signs are always treated as untrusted data; only players explicitly bound in `~/.gemini-ovo/profiles.json` (`owners`) can command the bot. See [SECURITY.md](./SECURITY.md).
-- **Verification Scope**: `npm run ci` passes all 13 static gates (including temp-dir default & portable plugin installs) and 22 isolated unit test files across Windows & Ubuntu (Node 22/24). Offline unit tests verify cross-layer invariants and do not substitute for live Minecraft 1.20.1 soak testing.
+Your AI client picks the goal. Below it, a background Node.js daemon holds the game connection, queues jobs, remembers locations, and runs scripts inside an isolated worker. At the bottom, the bot talks straight to Minecraft 1.20.1 and waits for server confirmation on every dig, block placement, and chest move.
 
----
+For the full architecture, MCP tool specs, and built-in playbooks, read the [project documentation](docs/README.md) (Chinese).
 
-## Configuration & FAQ
+## FAQ
 
-### Profiles (`~/.gemini-ovo/profiles.json`)
+**Do I need any mods or an extra API key?**
+No. GeminiOVO joins vanilla Minecraft 1.20.1 directly and runs through whatever AI client plan you already pay for.
 
-See [`profiles.example.json`](./profiles.example.json) for full local LAN and remote server templates. Running `npm run setup` updates `profiles.json` atomically and **hot-reloads the running Daemon automatically** so owner changes take effect immediately:
+**The bot joined my world. Why does it ignore my in-game chat?**
+By default, no player ID is trusted for commands. Messages from unbound usernames are treated as stranger chat. Run `npm run setup -- --owner YourMCName` once and the running daemon picks up the change live, with no restart needed.
 
-```bash
-# Bind one or more Minecraft owner usernames
-npm run setup -- --owner Steve,Alex
+**Will restarting my editor disconnect the bot?**
+No. Because the game connection lives in the background daemon, restarting your AI client or opening a fresh chat window leaves the bot standing right where it was. Run `npm run doctor` or `npm run logs -- --tail 50` whenever you want to inspect what happened.
 
-# Add a remote Minecraft 1.20.1 server profile
-npm run setup -- --profile survival --host play.example.com --port 25565 --auth microsoft --owner Steve
-```
+**Can two AI clients control the bot at the same time?**
+Port `38471` accepts one controlling client at a time so orders never collide. To run a second bot alongside the first, set a different `GEMINI_OVO_DAEMON_PORT` (such as `38472`) in the second client's environment settings.
 
-### FAQ
+## License
 
-<details>
-<summary><strong>1. The bot joined my world, but ignores my in-game chat commands?</strong></summary>
-
-By default `owners` starts empty (`[]`) so no hardcoded player ID is trusted. MCP control still works, while in-game messages are treated as stranger chat. Run `npm run setup -- --owner YourMCName` to bind your Minecraft username (hot-reloads live).
-
-</details>
-
-<details>
-<summary><strong>2. A second AI client receives <code>BODY_BUSY</code>?</strong></summary>
-
-Only one MCP client holds write control per Daemon port (`38471` by default) to prevent conflicting orders. To run a second independent bot instance, set a distinct `GEMINI_OVO_DAEMON_PORT` (e.g. `38472`) in the second client's MCP `env`.
-
-</details>
-
-<details>
-<summary><strong>3. My agent lost track of incremental state after context compaction?</strong></summary>
-
-Ask the agent to call `status({ full_state: true })` or `get_events({ full_state: true })` to recover the full `<runtime_state>` snapshot (already documented inside MCP `initialize.instructions`).
-
-</details>
-
-<details>
-<summary><strong>4. Permission error on <code>~/.gemini-ovo/daemon.key</code> on Linux / macOS?</strong></summary>
-
-POSIX hosts enforce `0600` regular-file permissions on `~/.gemini-ovo/daemon.key`. Run `chmod 600 ~/.gemini-ovo/daemon.key` and verify with `npm run doctor`.
-
-</details>
-
----
-
-## Diagnostics, Docs & License
-
-```bash
-npm run doctor              # Environment, profile, daemon & MC 1.20.1 LAN self-check (--json / --no-lan)
-npm run logs -- --tail 50   # Inspect Daemon flight-recorder logs (--errors / --job / --plan)
-npm run metrics             # Print current session metrics summary
-npm run ci                  # Full 13-check static gate + unit test suite
-```
-
-- Architecture & Contracts (Chinese): [Docs Index](docs/00.%20顶层：项目文档索引与阅读协议.md) · [Architecture](docs/11.%20架构：系统拓扑与内核机制.md) · [MCP & Script Spec](docs/12.%20Spec：MCP%20工具与脚本契约.md)
-- Generated Reference Sheets: [Playbooks Index](plugin/skills/play-minecraft/references/playbooks-index.md) · [API Index](plugin/skills/play-minecraft/references/api-index.md)
-- Community: [Contributing](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md) · [MIT License](./LICENSE)
+Released under the [MIT](LICENSE) license. See [CONTRIBUTING.md](CONTRIBUTING.md) to contribute and [SECURITY.md](SECURITY.md) for the security model.
