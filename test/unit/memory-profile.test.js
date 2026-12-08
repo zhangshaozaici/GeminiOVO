@@ -217,7 +217,7 @@ test('validateProfile and loadProfiles enforce schema defaults, legacy compatibi
   await writeFile(legacyPath, JSON.stringify({
     schemaVersion: 1,
     defaultProfile: 'legacy',
-    profiles: { legacy: { host: '127.0.0.1', port: 25565, owners: ['ZSHqwert'] } },
+    profiles: { legacy: { host: '127.0.0.1', port: 25565, owners: ['PlayerOne'] } },
   }), 'utf8');
   const legacyProf = (await loadProfiles({ path: legacyPath, createIfMissing: false })).profiles.get('legacy');
   assert.deepEqual([legacyProf.allowAutoDrop, legacyProf.keepItems, legacyProf.baseAnchor], [true, [], null]);
@@ -231,12 +231,12 @@ test('LAN discovery, SLP status probe, malformed packet guards, and UDP NIC fall
   assert.deepEqual(parseLanAnnouncement('[MOTD]World 1[/MOTD][AD]51234[/AD]'), { port: 51234, motd: 'World 1' });
   assert.equal(parseLanAnnouncement('[AD]80[/AD]'), null);
 
-  const port763 = await startMockSlpServer(t, { version: { name: '1.20.1', protocol: MC_1201_PROTOCOL_VERSION }, description: { text: 'ZSHqwert LAN World' } });
+  const port763 = await startMockSlpServer(t, { version: { name: '1.20.1', protocol: MC_1201_PROTOCOL_VERSION }, description: { text: 'PlayerOne LAN World' } });
   const port765 = await startMockSlpServer(t, { version: { name: '1.20.4', protocol: 765 }, description: 'Wrong version' });
   const second763 = await startMockSlpServer(t, { version: { name: '1.20.1', protocol: MC_1201_PROTOCOL_VERSION }, description: 'Second LAN World' });
 
   const okProbe = await probeMcServerStatus({ host: '127.0.0.1', port: port763 });
-  assert.deepEqual([okProbe.ok, okProbe.protocol, okProbe.motd], [true, 763, 'ZSHqwert LAN World']);
+  assert.deepEqual([okProbe.ok, okProbe.protocol, okProbe.motd], [true, 763, 'PlayerOne LAN World']);
 
   await assert.rejects(
     discoverLocalLanPort({ fallbackPort: port765, timeoutMs: 250, udpListener: () => ({ ready: Promise.resolve(false), close() {} }) }),
@@ -367,13 +367,13 @@ test('ProjectManager enforces milestone caps, edge-triggered decision_needed/wai
   const wInv = pm.evaluateWait({ snapshot: { inventory: [{ name: 'iron_ingot', count: 6 }] } });
   assert.deepEqual([wInv?.kind, wInv?.detail?.delta], ['inventory_delta', 4]);
 
-  pm.setWait({ wait: { kind: 'player_near', player: 'ZSHqwert', radius: 10 } });
-  assert.equal(pm.evaluateWait({ snapshot: { pos: { x: 0, y: 64, z: 0 }, nearby: [{ type: 'player', username: 'ZSHqwert', distance: 25 }] } }), null);
-  assert.equal(pm.evaluateWait({ snapshot: { pos: { x: 0, y: 64, z: 0 }, nearby: [{ type: 'player', username: 'ZSHqwert', distance: 6 }] } })?.kind, 'player_near');
+  pm.setWait({ wait: { kind: 'player_near', player: 'PlayerOne', radius: 10 } });
+  assert.equal(pm.evaluateWait({ snapshot: { pos: { x: 0, y: 64, z: 0 }, nearby: [{ type: 'player', username: 'PlayerOne', distance: 25 }] } }), null);
+  assert.equal(pm.evaluateWait({ snapshot: { pos: { x: 0, y: 64, z: 0 }, nearby: [{ type: 'player', username: 'PlayerOne', distance: 6 }] } })?.kind, 'player_near');
 
-  pm.setWait({ wait: { kind: 'player_chat', player: 'ZSHqwert', textMatch: '出发' } });
+  pm.setWait({ wait: { kind: 'player_chat', player: 'PlayerOne', textMatch: '出发' } });
   assert.equal(pm.evaluateWait({ chatEvent: { name: 'Other', text: '出发' } }), null);
-  assert.equal(pm.evaluateWait({ chatEvent: { name: 'ZSHqwert', text: '好了出发吧' } })?.kind, 'player_chat');
+  assert.equal(pm.evaluateWait({ chatEvent: { name: 'PlayerOne', text: '好了出发吧' } })?.kind, 'player_chat');
 
   pm.setWait({ wait: { kind: 'timer', durationMs: 5000 } });
   now += 4000;

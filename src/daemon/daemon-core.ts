@@ -51,6 +51,7 @@ export interface DaemonCoreOptions {
   profiles?: Iterable<string> | Map<string, ProfileMetaLike>;
   profileMeta?: ProfileMetaInput;
   resolveProfileServices?: ((profile: string) => ProfileServiceBundle | null | undefined) | null;
+  beforeConnect?: ((profile: string) => Promise<void> | void) | null;
   reconnect?: boolean | Partial<ReconnectConfig> | null;
   syncWaitMs?: number;
   asyncLowWaterDelayMs?: number;
@@ -80,6 +81,7 @@ export class DaemonCore {
   profiles: Set<string>;
   profileMeta: ProfileMetaInput;
   resolveProfileServices: ((profile: string) => ProfileServiceBundle | null | undefined) | null;
+  beforeConnect: ((profile: string) => Promise<void> | void) | null;
   events: SupportServices['events'];
   desktopCompact: boolean;
   playbookOverrideDir: string | undefined;
@@ -137,6 +139,7 @@ export class DaemonCore {
     profiles = ['local'],
     profileMeta = null,
     resolveProfileServices = null,
+    beforeConnect = null,
     reconnect = false,
     syncWaitMs = LIMITS.RUN_SCRIPT_SYNC_WAIT_MS,
     asyncLowWaterDelayMs = 1500,
@@ -164,6 +167,7 @@ export class DaemonCore {
     this.profiles = profiles instanceof Map ? new Set(profiles.keys()) : new Set(profiles);
     this.profileMeta = profileMeta ?? (profiles instanceof Map ? profiles : null);
     this.resolveProfileServices = resolveProfileServices;
+    this.beforeConnect = beforeConnect;
     this.desktopCompact = Boolean(desktopCompact);
     this.playbookOverrideDir = playbookOverrideDir ?? overrideDir ?? process.env.GEMINI_OVO_PLAYBOOK_OVERRIDE_DIR ?? undefined;
     this.asyncLowWaterDelayMs = Number.isFinite(asyncLowWaterDelayMs) && asyncLowWaterDelayMs >= 0 ? asyncLowWaterDelayMs : 1500;
@@ -301,11 +305,13 @@ export class DaemonCore {
       profiles: this.profiles,
       profileMeta: this.profileMeta,
       resolveProfileServices: this.resolveProfileServices,
+      beforeConnect: this.beforeConnect,
       reconnectConfig: reconnect,
       getBody: () => this.body,
       setBody: (nextBody) => {
         this.body = nextBody;
       },
+      getOwners: () => this.owners,
       setOwners: (nextOwners) => {
         this.owners = nextOwners;
       },
@@ -427,6 +433,8 @@ export class DaemonCore {
       services,
       planRunner: this.planRunner,
       getBody: () => this.body,
+      getOwners: () => this.owners,
+      getProfileMeta: (prof) => this.sessionCoordinator.getProfileMeta(prof),
       getCommandPolicy: () => this.commandPolicy,
       getEpoch: () => this.sessionCoordinator.guard.epoch,
       getState: () => this.sessionCoordinator.guard.state,
@@ -593,6 +601,43 @@ export class DaemonCore {
   _tacticalFrame(): TacticalFrameLike | null { return this.stateSync.tacticalFrame(); }
   call(name: unknown, rawArgs: unknown = {}, opts: DaemonCallOptions = {}): Promise<unknown> { return this.mcpToolRouter.call(name, rawArgs, opts); }
   _dispatchCall(name: string, rawArgs: unknown = {}, opts: DaemonCallOptions = {}): Promise<unknown> { return this.mcpToolRouter.dispatchCall(name, rawArgs, opts); }
+
+  refreshProfiles({
+    profiles,
+    activeServices = null,
+    reconnectRequired = false,
+  }: {
+    profiles: Map<string, ProfileMetaLike>;
+    activeServices?: { owners: OwnerRegistryLike; commandPolicy: CommandPolicyLike } | null;
+    reconnectRequired?: boolean;
+  }): UnknownRecord {
+    this.profiles.clear();
+    for (const key of profiles.keys()) this.profiles.add(key);
+    if (this.profileMeta instanceof Map) {
+      this.profileMeta.clear();
+      for (const [k, v] of profiles.entries()) this.profileMeta.set(k, v);
+    } else {
+      this.profileMeta = new Map(profiles);
+      this.sessionCoordinator.setProfileMeta(this.profileMeta);
+    }
+    const activeProfile = this.profile ?? null;
+    if (activeServices) {
+      this.owners = activeServices.owners;
+      this.commandPolicy = activeServices.commandPolicy;
+    }
+    if (activeProfile && this.profiles.has(activeProfile) && this.state !== 'offline') {
+      this._syncProfileAnchorsAndPolicy(activeProfile);
+    }
+    const ownerCount = typeof this.owners?.listOwners === 'function' ? this.owners.listOwners().length : null;
+    return {
+      ok: true,
+      profiles: [...this.profiles],
+      active_profile: activeProfile,
+      state: this.state,
+      ...(ownerCount !== null ? { active_owners_count: ownerCount } : {}),
+      reconnect_required: Boolean(reconnectRequired),
+    };
+  }
 
   async close(): Promise<void> {
     this.sessionCoordinator.guard.closed = true;

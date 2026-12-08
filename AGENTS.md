@@ -1,6 +1,6 @@
 # GeminiOVO 开发与治理入口
 
-GeminiOVO 是面向 **Antigravity 桌面端** 的本地 Minecraft Java 1.20.1 纯生存 AI 伙伴项目：Antigravity 担任外接大脑，本机 Node.js Daemon 驱动身体、寻路、策略护栏与服务端确认。**零外部模型 SDK/Key、零 TTS、服务端零 Mod。**
+GeminiOVO 是面向 **Antigravity 及任意标准 MCP Agent** 的本地 Minecraft Java 1.20.1 纯生存 AI 伙伴项目：外部 Agent 担任高层决策大脑，本机 Node.js Daemon 驱动身体、寻路、策略护栏与服务端确认。**零外部模型 SDK/Key、零 TTS、服务端零 Mod。**
 
 > 区分两份入口：本文件约束**研发代码与文档**；[plugin/rules/AGENTS.md](plugin/rules/AGENTS.md) 是已生效的**游戏驾驶运行规则**，不得混写。
 
@@ -10,12 +10,11 @@ GeminiOVO 是面向 **Antigravity 桌面端** 的本地 Minecraft Java 1.20.1 �
 
 | 任务类型 | 先读文档 | 覆盖内容 |
 | :--- | :--- | :--- |
-| 项目文档总入口与阅读协议 | [00. 顶层：项目文档索引与阅读协议](docs/00.%20顶层：项目文档索引与阅读协议.md) | 7 篇现行单源文档地图、三域分工、01 背景、02 边界与 90 全局复盘 |
-| `v0.7.x` 架构、目录分工与内核机制 | [11. 架构：系统拓扑与内核机制](docs/11.%20架构：系统拓扑与内核机制.md) | 进程拓扑、严格 TS 六层 233 模块依赖、显式组合架构、ProtocolAdapter、寻路/战斗/反射/落地水与记忆机制 |
+| 项目文档总入口与阅读协议 | [00. 顶层：项目文档索引与阅读协议](docs/00.%20顶层：项目文档索引与阅读协议.md) | 4 篇现行技术文档地图、三域分工与阅读路由 |
+| `v1.0.0` 架构、目录分工与内核机制 | [11. 架构：系统拓扑与内核机制](docs/11.%20架构：系统拓扑与内核机制.md) | 进程拓扑、严格 TS 六层 241 模块依赖、显式组合架构、ProtocolAdapter、寻路/战斗/反射、配置热刷新与记忆机制 |
 | 8 大生存 Playbook 索引 | [plugin/skills/play-minecraft/references/playbooks-index.md](plugin/skills/play-minecraft/references/playbooks-index.md) | 自动生成索引（400 写 / 1600 读配额、`boat`/`swim`/`barter` 与 `~/.gemini-ovo/playbooks/` 热修） |
-| Bridge / Daemon / Runner / 契约 | [12. Spec：MCP 工具与脚本契约](docs/12.%20Spec：MCP%20工具与脚本契约.md) | 9 MCP 工具（含 `memory`、`blueprint`）、双缓冲 FIFO 排队与热改、`queue_low_water`、`pipeline.append`/`revise`、回合态与 21 错误码 |
+| Bridge / Daemon / Runner / 契约 | [12. Spec：MCP 工具与脚本契约](docs/12.%20Spec：MCP%20工具与脚本契约.md) | 9 MCP 工具、4 资源、3 Prompt、双缓冲 FIFO 排队与热改、`queue_low_water`、`pipeline.append`/`revise`、回合态与 21 错误码 |
 | 13 个 `mc.*` 原语签名索引 | [plugin/skills/play-minecraft/references/api-index.md](plugin/skills/play-minecraft/references/api-index.md) | 自动生成单页精简索引（`<= 12 KB`，含 `itemRef`、通用窗口与 `prep` 连招签名） |
-| 实测记录、问题单与离线基准 | [21. 报告：测试矩阵与历代真服对比](docs/21.%20报告：测试矩阵与历代真服对比.md) | 真服局域网对比（含 7556 / 9142 / 12670 问题单）、自动化测试矩阵与 `docs/assets/records/` 原始 JSON |
 | 游戏内驾驶与对话规范 | [plugin/skills/play-minecraft/SKILL.md](plugin/skills/play-minecraft/SKILL.md) | 三层渐进加载、Playbook/排队/记忆优先、语气参考（含 [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md)） |
 
 ## 架构红线
@@ -28,17 +27,10 @@ GeminiOVO 是面向 **Antigravity 桌面端** 的本地 Minecraft Java 1.20.1 �
 
 ## 当前状态与常用入口
 
-`v1.0.0` 保持 **13 原语、9 MCP 工具（含 `memory`、`blueprint`）、8 个通用 Playbook**，全仓严格 TypeScript（`allowJs: false`、`strict: true`、`allowUnreachableCode: false`、14 个 Playbook/Helper 开启 `checkJs: true`），现有 **240 个模块、1253 条内部依赖边、零环**，全六层显式 `any` 与 `as unknown as` 归零（**`0 / 0`**），且四类历史债务全部清零（**`dead-exports=0 / Reflect=0 / silentCatch=0 / bodyInterval=0`**，已移除 `scripts/ci-debt-baseline.json`）。永久 13 项静态门禁（`verify:static --ci-installed`，含 `dead-code-gate`、`anti-laziness-gate`、`architecture-cohesion-gate` 强制非 `index.ts` 模块 `outAll <= 15` 与 `<= 900L` / 27 个存量文件只减不增行数封顶、`test-anti-theatre-gate` 与临时目录默认/便携真装校验）配合无伪造 763 仿真服的纯单元测试套件（**21 文件 / 131 用例**，`npm run ci` 全程约 17s）均已通过本机门禁；Runner 已清理冗余 `standbyRealm` 双预热并打通 `ctx.checkpoint()` 至 `lastCheckpoint` 端到端回传，`gather(recoverDrops: true)` 无显式计数时全扫周边掉落物，并已完成 `4271` 真服 4 波系统性修复。**`v1.0.0` 的 MC 1.20.1 局域网真服实测验收待执行。**
+`v1.0.0` 保持 **13 原语、9 MCP 工具（含 `memory`、`blueprint`）、4 个 MCP 资源（含 `gemini-ovo://guide`）、3 个 MCP Prompt 与 8 个通用 Playbook**，全仓严格 TypeScript（`allowJs: false`、`strict: true`、`allowUnreachableCode: false`、14 个 Playbook/Helper 开启 `checkJs: true`），现有 **241 个模块、零环**，全六层显式 `any` 与 `as unknown as` 归零（**`0 / 0`**），且四类历史债务全部清零（**`dead-exports=0 / Reflect=0 / silentCatch=0 / bodyInterval=0`**）。永久 13 项静态门禁（`verify:static --ci-installed`）配合隔离单元测试套件（**22 文件 / 135 用例**）全绿，并提供统一 CLI（`npm run setup` / `npm run doctor`）与 Daemon 配置热刷新（`POST /reload-profiles`）。
 
-- 构建与校验：`npm run typecheck`、`npm run build`（自动清理旧 `dist/`）、`npm run install:plugin`（全局加 `-- --global`，便携加 `-- --portable`）、`npm run gen:api`、`npm run verify:static`
-- 服务与诊断：`npm run daemon`、`npm run bridge`、`npm run logs`（`--tail` / `--errors` / `--job` / `--request` / `--plan` / `--export-incident`）、`npm run metrics`、`npm run metrics -- -c <baseline.json>`
+- 构建与配置：`npm run typecheck`、`npm run build`、`npm run setup`、`npm run doctor`、`npm run install:plugin`（全局 `-- --global`，便携 `-- --portable`）、`npm run gen:api`、`npm run verify:static`
+- 服务与诊断：`npm run daemon`、`npm run bridge`、`npm run logs`（`--tail` / `--errors` / `--job` / `--request` / `--plan` / `--export-incident`）、`npm run metrics`
 - 测试与门禁：`npm run test:unit -- <filter>`、`npm run test:unit`、`npm test`（静态+单测）、`npm run ci`（完整 13 项静态含真装校验 + 全套单测）
-
-> 控频约定：改源码途中跑 `npm run typecheck` 或 `npm run test:unit -- <关键词>`；改完一模块跑 `npm test`；整批收尾前统一跑一次 `npm run ci`。
-
-## 开发约定（oil-dev）
-
-- 快测：`npm run test:unit -- {target}`（或 `node --test test/unit/{target}`）
-- 门禁：`npm run ci`（日常快捷：`npm test`）
-- 高风险：`src/daemon/**`、`src/policy/**`、`src/runner/**`、`src/bridge/**`、`src/contracts/**`、`src/body/**`、`plugin/mcp_config.json`
-- 禁改：`plugin/skills/play-minecraft/references/api*.md`、`plugin/skills/play-minecraft/references/{sense,move,act,items,playbooks-index}.md`、`.agents/plugins/**`
+- 高风险目录：`src/daemon/**`、`src/policy/**`、`src/runner/**`、`src/bridge/**`、`src/contracts/**`、`src/body/**`、`plugin/mcp_config.json`
+- 禁改目录：`plugin/skills/play-minecraft/references/api*.md`、`plugin/skills/play-minecraft/references/{sense,move,act,items,playbooks-index}.md`、`.agents/plugins/**`

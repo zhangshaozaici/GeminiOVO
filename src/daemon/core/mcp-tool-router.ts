@@ -13,7 +13,7 @@ import { isAttentionEvent, isUrgentWorldMoment } from '../event-log.js';
 import { checkProjectWait, handleMemoryCall } from '../memory-tool-handler.js';
 import { estimateTokens, estimateTokensFromSizes } from '../metrics-tracker.js';
 import { bad, checkArgs, projectCompactReceipt } from '../receipt-projector.js';
-import { asNumber, asRecord, asString, type ActionReceipt, type DaemonEventRecord, type UnknownRecord } from '../types.js';
+import { asNumber, asRecord, asString, emptyOwnersSetupHint, type ActionReceipt, type DaemonEventRecord, type UnknownRecord } from '../types.js';
 import { dispatchRunScriptCall, type DaemonCallOptions, type McpToolRouterHost } from './run-script-dispatch.js';
 
 export type { DaemonCallOptions, McpToolRouterHost };
@@ -89,7 +89,10 @@ export class McpToolRouter {
         this.host.setController(client);
         try {
           await pending;
-          return this.host.status();
+          const out = this.host.status();
+          const activeProfile = asString(out.profile) ?? asString(args.profile) ?? null;
+          const hint = emptyOwnersSetupHint(this.host.getOwners(), this.host.getProfileMeta(activeProfile));
+          return hint ? { ...out, setup_hint: hint } : out;
         } catch (err) {
           if (this.host.getController() === client) this.host.setController(null);
           throw err;

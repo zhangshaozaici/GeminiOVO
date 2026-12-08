@@ -109,6 +109,7 @@ export interface PrivateHttpServerOptions {
   maxSessions?: number;
   controllerHeartbeatTtlMs?: number;
   trace?: HttpTraceSink | null;
+  onReloadProfiles?: (() => Promise<Record<string, unknown>> | Record<string, unknown>) | null;
 }
 
 export class PrivateHttpServer {
@@ -122,6 +123,7 @@ export class PrivateHttpServer {
   maxSessions!: number;
   controllerHeartbeatTtlMs!: number;
   trace: HttpTraceSink | null;
+  onReloadProfiles: (() => Promise<Record<string, unknown>> | Record<string, unknown>) | null;
   pending: Map<string, PendingChallenge>;
   sessions: Map<string, HttpSession>;
   requests: Set<AbortController>;
@@ -138,6 +140,7 @@ export class PrivateHttpServer {
     maxSessions = DEFAULT_MAX_SESSIONS,
     controllerHeartbeatTtlMs = DEFAULT_CONTROLLER_HEARTBEAT_TTL_MS,
     trace = null,
+    onReloadProfiles = null,
   }: PrivateHttpServerOptions) {
     const normalizedHost = normalizeLoopbackHost(host);
     if (!normalizedHost || !secret) throw new TypeError('A loopback address and shared secret are required.');
@@ -151,6 +154,7 @@ export class PrivateHttpServer {
       controllerHeartbeatTtlMs: resolvedTtlMs,
     });
     this.trace = trace ?? null;
+    this.onReloadProfiles = onReloadProfiles ?? null;
     this.pending=new Map(); this.sessions=new Map(); this.requests=new Set();
     this.server=http.createServer((req,res)=>this.serve(req,res));
     this.server.requestTimeout=0;
@@ -164,6 +168,9 @@ export class PrivateHttpServer {
   }
   attachCore(core: DaemonCoreHttpPort | null): void {
     this.core = core;
+  }
+  setReloadProfilesHandler(fn: (() => Promise<Record<string, unknown>> | Record<string, unknown>) | null): void {
+    this.onReloadProfiles = fn;
   }
   _recordTrace(ev: Omit<FlightTraceRecordInput, 'cat'>): void {
     const sink: HttpTraceSink | null | undefined = this.trace ?? this.core?.trace;
@@ -335,6 +342,24 @@ export class PrivateHttpServer {
           error:{ code:'DAEMON_STARTING', message:'Daemon is still starting.' },
           retryable:true,
         });
+        return;
+      }
+      if (req.url==='/reload-profiles') {
+        if (data.protocol_version!==PROTOCOL_VERSION || data.api_version!==API_VERSION)
+          throw new ContractError(E.VERSION_MISMATCH,'Update Bridge and Daemon to matching protocol and API versions.');
+        if (!valid(data.client_nonce)) deny();
+        const c=data.client_nonce,now=Date.now();
+        for (const [k,v] of this.pending) if (v.until<=now) this.pending.delete(k);
+        const s=typeof data.server_nonce === 'string' ? data.server_nonce : '';
+        const challenge=this.pending.get(s); this.pending.delete(s);
+        if (!challenge || challenge.c!==c || !valid(data.proof) ||
+            !timingSafeEqual(Buffer.from(this.proof('client',c,s)),Buffer.from(data.proof))) deny();
+        if (!this.onReloadProfiles) {
+          throw new ContractError(E.API_UNKNOWN,'Profile reload handler is not configured on this Daemon.');
+        }
+        const reloaded = await this.onReloadProfiles();
+        this._recordTrace({ event: 'profiles_reloaded', level: 'info', ok: true, detail: reloaded });
+        reply(200, reloaded);
         return;
       }
       if (req.url==='/attach') {

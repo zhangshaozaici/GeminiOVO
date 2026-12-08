@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a bug, connection failure, or in-game behavior issue in GeminiOVO
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the issue clearly, including what you asked the AI agent to do and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: MCP Client / AI Agent
+      placeholder: "e.g. Antigravity Desktop, Claude Code, Cursor, Codex, Claude Desktop"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment (OS, Node.js, Minecraft Server Type)
+      placeholder: "e.g. Windows 11, Node v22.14.0, Vanilla MC 1.20.1 Open to LAN"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `npm run doctor -- --json`
+      description: Paste the output of `npm run doctor -- --json` (remove any private server IPs if needed).
+      render: json
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / Error Receipts
+      description: Paste relevant lines from `npm run logs -- --errors` or the tool error JSON.
+      render: text
+    validations:
+      required: false

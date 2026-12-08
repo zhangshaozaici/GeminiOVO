@@ -1,4 +1,4 @@
-import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   API_VERSION,
@@ -22,7 +22,7 @@ import {
   normalizeLoopbackHost,
   type LoopbackBindHost,
 } from './http-server.js';
-import { loadProfiles, resolveProfileEndpoint } from './profile-store.js';
+import { loadProfiles, resolveProfileEndpoint, type ValidatedProfile } from './profile-store.js';
 
 const MAX_STDERR_LINE_CHARS = 4096;
 const BEARER_RE = /Bearer\s+[A-Za-z0-9._~+/=-]+/gi;
@@ -269,14 +269,13 @@ if (process.env.GEMINI_OVO_DAEMON_LIB_ONLY !== '1') {
       await server.listen();
 
       const loaded = await loadProfiles();
+      const profilesPath = loaded.path;
+      let lastProfilesMtimeMs = (await stat(profilesPath).catch(() => null))?.mtimeMs ?? 0;
       const defaultName = process.env.GEMINI_OVO_PROFILE ?? loaded.defaultProfile;
       if (!loaded.profiles.has(defaultName)) throw new Error('Unknown configured profile: ' + defaultName);
 
       const serviceCache = new Map<string, { owners: OwnerRegistry; commandPolicy: CommandPolicy; body: MineflayerAdapter }>();
-      const resolveProfileServices = (profileName: string) => {
-        if (serviceCache.has(profileName)) return serviceCache.get(profileName);
-        const profile = loaded.profiles.get(profileName);
-        if (!profile) throw new ContractError(E.BAD_ARGUMENT, 'Unknown configured profile: ' + profileName);
+      const buildProfileServices = (profile: ValidatedProfile) => {
         const owners = new OwnerRegistry({ owners:profile.owners, friends:profile.friends ?? [], authMode:profile.auth });
         const commandPolicy = new CommandPolicy({ cheatShortcuts:profile.cheatShortcuts });
         const blockPolicy = new BlockWritePolicy({ requireAuthorizedZones:profile.writePolicy.requireAuthorizedZones });
@@ -284,9 +283,74 @@ if (process.env.GEMINI_OVO_DAEMON_LIB_ONLY !== '1') {
         for (const box of profile.writePolicy.authorizedZones) blockPolicy.addAuthorizedZone({ ...box, worldProfile:profile.name });
         const body = new MineflayerAdapter({ blockPolicy,
           createDriver:() => createMineflayerDriver(profile, { resolveEndpoint:resolveProfileEndpoint }) });
-        const services = { owners, commandPolicy, body };
+        return { owners, commandPolicy, body };
+      };
+      const resolveProfileServices = (profileName: string) => {
+        if (serviceCache.has(profileName)) return serviceCache.get(profileName);
+        const profile = loaded.profiles.get(profileName);
+        if (!profile) throw new ContractError(E.BAD_ARGUMENT, 'Unknown configured profile: ' + profileName);
+        const services = buildProfileServices(profile);
         serviceCache.set(profileName, services);
         return services;
+      };
+      const connectionFieldChanged = (prev: ValidatedProfile | undefined, next: ValidatedProfile | undefined): boolean => {
+        if (!prev || !next) return true;
+        return (
+          prev.host !== next.host ||
+          prev.port !== next.port ||
+          prev.fallbackPort !== next.fallbackPort ||
+          prev.username !== next.username ||
+          prev.auth !== next.auth ||
+          prev.version !== next.version ||
+          JSON.stringify(prev.writePolicy) !== JSON.stringify(next.writePolicy)
+        );
+      };
+      let reloadChain: Promise<Record<string, unknown>> = Promise.resolve({ ok: true });
+      const runReloadProfiles = async (): Promise<Record<string, unknown>> => {
+        const prevSnapshot = new Map(loaded.profiles);
+        const fresh = await loadProfiles({ path: profilesPath, createIfMissing: false });
+        lastProfilesMtimeMs = (await stat(profilesPath).catch(() => null))?.mtimeMs ?? Date.now();
+        const activeName = core?.profile ?? null;
+        const isOnline = Boolean(core && core.state !== 'offline' && core.state !== 'connecting');
+        let reconnectRequired = false;
+        let activeServices: { owners: OwnerRegistry; commandPolicy: CommandPolicy } | null = null;
+        for (const cachedKey of [...serviceCache.keys()]) {
+          if (!isOnline || cachedKey !== activeName) {
+            serviceCache.delete(cachedKey);
+          }
+        }
+        loaded.profiles.clear();
+        for (const [k, v] of fresh.profiles.entries()) loaded.profiles.set(k, v);
+        const targetProfileName = activeName ?? (fresh.profiles.has(defaultName) ? defaultName : fresh.defaultProfile);
+        if (targetProfileName && fresh.profiles.has(targetProfileName)) {
+          const nextProfile = fresh.profiles.get(targetProfileName)!;
+          const prevProfile = prevSnapshot.get(targetProfileName);
+          reconnectRequired = isOnline && connectionFieldChanged(prevProfile, nextProfile);
+          const owners = new OwnerRegistry({ owners: nextProfile.owners, friends: nextProfile.friends ?? [], authMode: nextProfile.auth });
+          const commandPolicy = new CommandPolicy({ cheatShortcuts: nextProfile.cheatShortcuts });
+          activeServices = { owners, commandPolicy };
+          const cached = serviceCache.get(targetProfileName);
+          if (cached) {
+            cached.owners = owners;
+            cached.commandPolicy = commandPolicy;
+          }
+        } else if (isOnline && activeName) {
+          reconnectRequired = true;
+        }
+        return core
+          ? core.refreshProfiles({ profiles: fresh.profiles, activeServices, reconnectRequired })
+          : { ok: true, profiles: [...fresh.profiles.keys()], reconnect_required: false };
+      };
+      const reloadProfiles = (): Promise<Record<string, unknown>> => {
+        const next = reloadChain.then(runReloadProfiles, runReloadProfiles);
+        reloadChain = next.catch(() => ({ ok: false }));
+        return next;
+      };
+      const beforeConnect = async () => {
+        const st = await stat(profilesPath).catch(() => null);
+        if (st && st.mtimeMs !== lastProfilesMtimeMs) {
+          await reloadProfiles();
+        }
       };
 
       const initial = resolveProfileServices(defaultName)!;
@@ -303,10 +367,12 @@ if (process.env.GEMINI_OVO_DAEMON_LIB_ONLY !== '1') {
         profiles:[...loaded.profiles.keys()],
         profileMeta:loaded.profiles,
         resolveProfileServices,
+        beforeConnect,
         metricsPath,
         tracePath,
         memoryDir,
       });
+      server.setReloadProfilesHandler(reloadProfiles);
       server.attachCore(core);
       console.error(`GeminiOVO Daemon listening on ${formatLoopbackHostPort(server.host, server.port)} (pid=${process.pid})`);
     }

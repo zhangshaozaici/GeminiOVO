@@ -93,7 +93,7 @@ export const DEFAULT_LOCAL_PROFILE = Object.freeze({
   version: TARGET_MC_VERSION,
   username: 'GeminiOVO',
   auth: 'offline',
-  owners: ['ZSHqwert'],
+  owners: Object.freeze([]),
   friends: Object.freeze([]),
   cheatShortcuts: false,
   autoDefend: true,
@@ -754,7 +754,7 @@ export async function discoverLocalLanPort({
 
   if (matches.length === 0) {
     throw new ContractError(E.NOT_CONNECTED, '未检测到本机 Minecraft 1.20.1 局域网世界。', {
-      hint: '请先打开 Minecraft Java 1.20.1，进入单人存档并点击「对局域网开放」（Open to LAN），或在 profiles.json 中指定固定 port。',
+      hint: 'Open Minecraft Java 1.20.1, enter a world and click "Open to LAN" (对局域网开放), or set a fixed port in ~/.gemini-ovo/profiles.json.',
     });
   }
   if (matches.length > 1) {

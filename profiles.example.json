@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "defaultProfile": "local",
+  "profiles": {
+    "local": {
+      "host": "127.0.0.1",
+      "port": "auto-lan",
+      "fallbackPort": 25565,
+      "version": "1.20.1",
+      "username": "GeminiOVO",
+      "auth": "offline",
+      "owners": ["YourMinecraftUsername"],
+      "friends": [],
+      "cheatShortcuts": false,
+      "autoDefend": true,
+      "allowAutoDrop": true,
+      "keepItems": [],
+      "baseAnchor": null,
+      "home": null,
+      "defensiveEditAllowance": 4,
+      "writePolicy": {
+        "requireAuthorizedZones": false,
+        "protectedRegions": [],
+        "authorizedZones": []
+      }
+    },
+    "remote-survival": {
+      "host": "play.example.com",
+      "port": 25565,
+      "fallbackPort": 25565,
+      "version": "1.20.1",
+      "username": "YourBotAccount",
+      "auth": "microsoft",
+      "owners": ["YourMinecraftUsername"],
+      "friends": ["FriendUsername"],
+      "cheatShortcuts": false,
+      "autoDefend": true,
+      "allowAutoDrop": true,
+      "keepItems": [],
+      "baseAnchor": null,
+      "home": null,
+      "defensiveEditAllowance": 4,
+      "writePolicy": {
+        "requireAuthorizedZones": false,
+        "protectedRegions": [],
+        "authorizedZones": []
+      }
+    }
+  }
+}

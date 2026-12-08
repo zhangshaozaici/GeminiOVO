@@ -3,9 +3,9 @@ name: play-minecraft
 description: Drive GeminiOVO, the local Minecraft Java 1.20.1 survival companion, with MCP playbooks and pipelines.
 ---
 
-# GeminiOVO v0.7.1
+# GeminiOVO v1.0.0
 
-Antigravity chooses the goal. The local body finds routes, handles interruptions, persists world/character memory, and verifies results with server receipts.
+Your AI agent chooses the goal. The local body finds routes, handles interruptions, persists world/character memory, and verifies results with server receipts.
 
 ## Load just what you need
 
