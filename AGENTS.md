@@ -10,10 +10,11 @@ GeminiOVO 是面向 **Antigravity 及任意标准 MCP Agent** 的本地 Minecraf
 
 | 任务类型 | 先读文档 | 覆盖内容 |
 | :--- | :--- | :--- |
-| 项目文档总入口与阅读协议 | [00. 顶层：项目文档索引与阅读协议](docs/00.%20顶层：项目文档索引与阅读协议.md) | 4 篇现行技术文档地图、三域分工与阅读路由 |
-| `v1.0.0` 架构、目录分工与内核机制 | [11. 架构：系统拓扑与内核机制](docs/11.%20架构：系统拓扑与内核机制.md) | 进程拓扑、严格 TS 六层 241 模块依赖、显式组合架构、ProtocolAdapter、寻路/战斗/反射、配置热刷新与记忆机制 |
+| 项目文档总入口与分区索引 | [docs/README.md](docs/README.md) | 现行技术文档目录与按场景阅读入口 |
+| 架构红线、静态门禁与测试边界 | [docs/design-boundaries.md](docs/design-boundaries.md) | 功能边界、五条架构约束、测试规范与双入口隔离 |
+| `v1.0.0` 架构、目录分工与内核机制 | [docs/architecture.md](docs/architecture.md) | 进程拓扑、严格 TS 六层 241 模块依赖、ProtocolAdapter、寻路/战斗/反射、配置热刷新与记忆机制 |
 | 8 大生存 Playbook 索引 | [plugin/skills/play-minecraft/references/playbooks-index.md](plugin/skills/play-minecraft/references/playbooks-index.md) | 自动生成索引（400 写 / 1600 读配额、`boat`/`swim`/`barter` 与 `~/.gemini-ovo/playbooks/` 热修） |
-| Bridge / Daemon / Runner / 契约 | [12. Spec：MCP 工具与脚本契约](docs/12.%20Spec：MCP%20工具与脚本契约.md) | 9 MCP 工具、4 资源、3 Prompt、双缓冲 FIFO 排队与热改、`queue_low_water`、`pipeline.append`/`revise`、回合态与 21 错误码 |
+| Bridge / Daemon / Runner / 契约 | [docs/mcp-contract.md](docs/mcp-contract.md) | 9 MCP 工具、4 资源、3 Prompt、双缓冲 FIFO 排队与热改、`queue_low_water`、`pipeline.append`/`revise`、回合态与 21 错误码 |
 | 13 个 `mc.*` 原语签名索引 | [plugin/skills/play-minecraft/references/api-index.md](plugin/skills/play-minecraft/references/api-index.md) | 自动生成单页精简索引（`<= 12 KB`，含 `itemRef`、通用窗口与 `prep` 连招签名） |
 | 游戏内驾驶与对话规范 | [plugin/skills/play-minecraft/SKILL.md](plugin/skills/play-minecraft/SKILL.md) | 三层渐进加载、Playbook/排队/记忆优先、语气参考（含 [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md)） |
 
