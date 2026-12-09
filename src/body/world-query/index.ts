@@ -11,10 +11,11 @@ import {
   readSectionStateId,
 } from './section-index.js';
 import {
-  classifyBlockExposure,
   isBlockFaceOccluding,
   isBlockFaceOpen,
+  makeClusterDryPicker,
   makeExposureChecker,
+  tagExposureMatches,
 } from './exposure-filter.js';
 import { BoundedMatchHeap, clusterMatches, clusterMatchesAsync } from './cluster-search.js';
 import type {
@@ -950,7 +951,8 @@ export class WorldQuery {
     const radius = rawOpts.radius ?? 24;
     this._assertQueryBounds(origin, radius);
     const limit = rawOpts.limit === undefined ? 16 : rawOpts.limit === null ? Infinity : rawOpts.limit;
-    const exposedOnly: ExposedOnlyMode = rawOpts.exposedOnly === 'open_face' ? 'open_face' : Boolean(rawOpts.exposedOnly);
+    const exposedOnly: ExposedOnlyMode = rawOpts.exposedOnly === 'open_face' || rawOpts.exposedOnly === 'open_air'
+      ? rawOpts.exposedOnly : Boolean(rawOpts.exposedOnly);
     const cluster = Boolean(rawOpts.cluster);
     const props = isRecord(rawOpts.props) ? rawOpts.props : null;
 
@@ -1025,18 +1027,9 @@ export class WorldQuery {
     world: WorldLike | null | undefined,
     spec: QuerySpec,
   ): T[] {
-    if (!Array.isArray(matches) || !matches.length) return matches;
-    for (let i = 0; i < matches.length; i++) {
-      const m = matches[i];
-      const p = 'pos' in m ? m.pos : m.samplePos;
-      if (!p || !Number.isFinite(p.x)) continue;
-      m.exposure = classifyBlockExposure(bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, p.x, p.y, p.z, {
-        mcData: this.mcData,
-        uncertainFn: this._isCellUncertain,
-        matchingStateIdsForProps,
-      });
-    }
-    return matches;
+    return tagExposureMatches(matches, bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, {
+      mcData: this.mcData, uncertainFn: this._isCellUncertain, matchingStateIdsForProps,
+    });
   }
 
   _collectCandidate(
@@ -1404,8 +1397,11 @@ export class WorldQuery {
   ): WorldQueryResult {
     const { matches, rawTruncated } = this._prepareMatches(heap, spec, rawLimit);
     if (!spec.cluster) return this._attachCoverage(this._tagExposure(matches, bot, world, spec), stats);
+    const pickExposure = makeClusterDryPicker(bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, {
+      mcData: this.mcData, uncertainFn: this._isCellUncertain, matchingStateIdsForProps,
+    });
     return this._attachCoverage(
-      this._tagExposure(clusterMatches(matches, spec.origin, spec.limit, { truncated: rawTruncated }), bot, world, spec),
+      this._tagExposure(clusterMatches(matches, spec.origin, spec.limit, { truncated: rawTruncated, pickExposure }), bot, world, spec),
       stats,
     );
   }
@@ -1422,10 +1418,11 @@ export class WorldQuery {
   ): Promise<WorldQueryResult> {
     const { matches, rawTruncated } = this._prepareMatches(heap, spec, rawLimit);
     if (!spec.cluster) return this._attachCoverage(this._tagExposure(matches, bot, world, spec), stats);
+    const pickExposure = makeClusterDryPicker(bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, {
+      mcData: this.mcData, uncertainFn: this._isCellUncertain, matchingStateIdsForProps,
+    });
     const clustered = await clusterMatchesAsync(matches, spec.origin, spec.limit, {
-      truncated: rawTruncated,
-      checkCtx,
-      yieldBudgetMs,
+      truncated: rawTruncated, checkCtx, yieldBudgetMs, pickExposure,
     });
     return this._attachCoverage(this._tagExposure(clustered, bot, world, spec), stats);
   }

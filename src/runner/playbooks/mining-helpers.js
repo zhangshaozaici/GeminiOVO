@@ -226,3 +226,53 @@ export function quoteWorkSteps(grid, from, y, toward, avoid, allowSupport) {
     return [{ to, breaks, places: supported ? 0 : 1, score: (toward ? dist3(to, toward) : 0) + breaks * 0.45 + (supported ? 0 : 4) }];
   }).sort((a, b) => a.score - b.score);
 }
+
+const AQUATIC_NAMES = new Set('clay,kelp,kelp_plant,seagrass,tall_seagrass,sea_pickle,sea_lantern,sponge,wet_sponge,sugar_cane,lily_pad,mud,mangrove_roots,muddy_mangrove_roots'.split(','));
+export const isAquaticTarget = (ns) => (Array.isArray(ns) ? ns : [ns]).some((r) => {
+  const n = typeof r === 'string' ? r.replace(/^minecraft:/, '') : '';
+  return Boolean(n && (AQUATIC_NAMES.has(n) || n.startsWith('prismarine')));
+});
+export const exposureTier = (e) => e?.exposure == null ? (e?.waterAbove ? 3 : 0) :
+  e.exposure === 'open_air' ? (e.waterAdjacent ? (e.waterAbove ? 3 : 1) : 0) :
+  e.exposure === 'buried' && !e.waterAdjacent ? 2 : 3;
+export function scoreDryFirst(e, o = {}) {
+  const t = o.aquatic ? 0 : exposureTier(e), d = o.dist ?? e.distance ?? 0;
+  return { tier: t, score: Number(((Math.min(8, o.yieldNear ?? e.count ?? 1) * (!o.aquatic && d <= 6 && !t ? 6 : 1)) / (1 + (o.cost ?? d) + (t === 3 ? 16 : t === 2 ? 4 : t * 2) + (o.visible === false ? 1 : 0))).toFixed(4)) };
+}
+export async function roamFrontier(/** @type {any} */ opts = {}) {
+  const { mc, helpers: h, snap, radius = 48, maxHops = 3, route, maxBreak, maxPlace, workY, state = /** @type {any} */ ({}), budget, probe } = opts;
+  const r = radius || 32, sec = Math.max(16, Math.min(32, Math.round(r * 0.65))), hop = Math.min(36, Math.max(18, Math.round(r * 0.75)));
+  const sk = (p) => `${Math.floor(p.x / sec)},${Math.floor(p.z / sec)}`, vis = new Set(state.visitedSectors ?? []), blk = new Set(state.blockedSectors ?? []), start = snap?.pos;
+  if (!start) return { snap, hops: 0, movedDistance: 0, visitedSectorsCount: vis.size, stopReason: 'no_pos' };
+  vis.add(sk(start));
+  let cur = snap, hops = 0, ang0 = typeof state.lastAngle === 'number' ? state.lastAngle : ((snap.yaw ?? 0) + Math.PI / 2), sr = 'max_hops', pr = null;
+  const lim = Math.max(1, Math.min(6, Math.floor(maxHops) || 3)), pFn = h?.probeTerrainWaypoint ?? globalThis.__BOX_HELPERS?.probeTerrainWaypoint;
+  const mvBase = { timeoutMs: 18_000, ...(route && { route }), ...(maxBreak !== undefined && { maxBreak }), ...(maxPlace !== undefined && { maxPlace }) };
+  const out = (reason, ex = {}) => {
+    state.visitedSectors = [...vis].slice(-32); state.blockedSectors = [...blk].slice(-32); state.lastAngle = ang0;
+    return { snap: cur, hops, movedDistance: Number(dist3(start, cur.pos).toFixed(2)), visitedSectorsCount: vis.size, stopReason: reason, probeResult: pr, ...ex };
+  };
+  for (let i = 0; i < lim; i++) {
+    if (budget?.nearLimit?.(2, 4)) { sr = 'budget_slice'; break; }
+    let ok = false;
+    for (const d of [0, 1, -1, 2, -2, 3, -3, 4]) {
+      const ang = ang0 + (d * Math.PI) / 4, cand = { x: Math.round(cur.pos.x + Math.cos(ang) * hop), y: workY ?? Math.floor(cur.pos.y), z: Math.round(cur.pos.z + Math.sin(ang) * hop) }, ck = sk(cand);
+      if (vis.has(ck) || blk.has(ck)) continue;
+      const wp = typeof pFn === 'function' ? await pFn(mc, cur.pos, cand) : { kind: 'unchanged', point: cand };
+      const mvArgs = (wp.kind === 'snapped' || wp.kind === 'unchanged') && wp.point ? { to: wp.point, range: 3, ...mvBase }
+        : cur.dimension === 'overworld' && workY == null ? { overland: { x: cand.x, z: cand.z, range: 4 }, ...mvBase } : null;
+      if (!mvArgs) { blk.add(ck); continue; }
+      const mv = await (h?.retryOnReflexPause ? h.retryOnReflexPause(() => mc.move(mvArgs)) : mc.move(mvArgs)), pf = h?.classifyReceipt?.(mv);
+      if (pf?.isUnknown) return out('unconfirmed_effect', { effects: 'unknown' });
+      if (pf?.isReflexPause) return out('paused_by_reflex', { paused: true });
+      const prev = cur.pos, fresh = await mc.observe({ what: 'state' }).catch(() => null);
+      if (fresh?.pos) cur = fresh;
+      if (dist3(prev, cur.pos) < 4 && !mv?.reached) { blk.add(ck); continue; }
+      vis.add(sk(cur.pos)); ang0 = ang; hops++; ok = true;
+      if (probe && (pr = await probe(cur))?.found) return out('found');
+      break;
+    }
+    if (!ok) { sr = 'no_unvisited_sector'; break; }
+  }
+  return out(sr);
+}

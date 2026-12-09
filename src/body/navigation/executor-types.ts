@@ -101,7 +101,13 @@ export interface ExecutorContextLike {
 export interface ExecutorBodyLike {
   epoch: number;
   dimension?: () => string | null;
-  session?: { bot?: { game?: { dimension?: string } }; airSupply?: number | null; shieldRaised?: boolean } | null;
+  session?: {
+    bot?: { game?: { dimension?: string } };
+    airSupply?: number | null;
+    shieldRaised?: boolean;
+    navActive?: boolean;
+    buoyancyOwnsJump?: boolean;
+  } | null;
   airSupply?: number | null;
   stopLatch?: { halted?: boolean } | null;
   ownOxygenLevel?: () => number | null | undefined;

@@ -83,6 +83,18 @@ export function recentAttackers(
   return new Set(attackers.keys());
 }
 
+export function recentOwnerAttackers(
+  s: ReflexSession | { ownerAttackers?: Map<number, { at: number; entity?: unknown }> } | object,
+  bot: { entities?: Record<string, unknown> },
+  now: number,
+): Set<number> {
+  const raw = 'ownerAttackers' in s ? s.ownerAttackers : undefined;
+  if (!(raw instanceof Map)) return new Set();
+  const map: Map<number, { at: number; entity?: unknown }> = raw;
+  for (const [id, hit] of map) if (now - hit.at > 10_000 || hit.entity !== bot.entities?.[id]) map.delete(id);
+  return new Set(map.keys());
+}
+
 export function collectCombatEntities(
   driver: MineflayerDriverHost,
   radius: number,
@@ -301,6 +313,9 @@ export function needsFastPathFullEval(
     }
   }
   let ownerInsideSeen = 0;
+  if (!needsFullEval && (s.ownerAttackers?.size ?? 0) > 0) {
+    needsFullEval = true;
+  }
   if (!needsFullEval && bot.entities) {
     const attackers = s.attackers;
     for (const k in bot.entities) {
@@ -308,7 +323,7 @@ export function needsFastPathFullEval(
       if (!e || e === botEntity || !e.position || e.isValid === false) continue;
       const d = distance(e.position, botPos);
       if (isPlayerEntity(e)) {
-        if (d <= 15) {
+        if (d <= 24) {
           const name = e.username ?? e.name ?? null;
           const uuid = e.uuid ?? (name ? bot.players?.[name]?.uuid ?? null : null);
           if (driver.ownerRegistry?.isOwner({ name, uuid })) {
@@ -385,7 +400,7 @@ export function scanNearbyEntitiesForReflex(
     const isPlayer = isPlayerEntity(e);
     const d = distance(e.position, botPos);
     if (isPlayer) {
-      if (d <= 15) ownerPlayers.push({ e, d });
+      if (d <= 24) ownerPlayers.push({ e, d });
       if (d <= 12 && typeof e.id === 'number' && Number.isInteger(e.id)) playersWithin12.push({ e, d });
     }
     if (typeof e.id !== 'number' || !Number.isInteger(e.id)) continue;

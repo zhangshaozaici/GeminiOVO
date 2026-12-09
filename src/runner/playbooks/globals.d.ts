@@ -266,7 +266,7 @@ declare global {
 
   interface PlaybookMcApi {
     observe(opts?: { what?: "state"|"blocks"|"scan"|"window"|"box"|"containers"; positions?: Pos[]; radius?: number; origin?: Point; min?: Pos; max?: Pos; includeProps?: boolean }): Promise<ObserveResult>;
-    find(opts: { kind: "blocks"|"entities"|"drops"|"recipes"; name?: string; names?: string[]; radius?: number; limit?: number; exposedOnly?: boolean|"open_face"; useTable?: boolean; yMin?: number; yMax?: number; origin?: Point; props?: Record<string, string|number|boolean>; cluster?: boolean; category?: "hostile"|"passive"|"player"; username?: string }): Promise<FindResult>;
+    find(opts: { kind: "blocks"|"entities"|"drops"|"recipes"; name?: string; names?: string[]; radius?: number; limit?: number; exposedOnly?: boolean|"open_face"|"open_air"; useTable?: boolean; yMin?: number; yMax?: number; origin?: Point; props?: Record<string, string|number|boolean>; cluster?: boolean; category?: "hostile"|"passive"|"player"; username?: string }): Promise<FindResult>;
     wait(opts?: { durationMs?: number; until?: "block"|"inventory"|"window"|"drop" }): Promise<WaitResult>;
     look(opts: { to?: Point; yaw?: number; pitch?: number; entityId?: number; instant?: boolean }): Promise<LookResult>;
     control(opts: { action: "forward"|"back"|"left"|"right"|"jump"|"sneak"|"sprint"|"dismount"|"wake"; active?: boolean; durationMs?: number }): Promise<ControlResult>;
@@ -422,6 +422,10 @@ declare global {
     findReachableAir(box: unknown, start: Pos, opts?: Record<string, unknown>): any;
     findPeelChain(box: unknown, target: Pos, opts?: Record<string, unknown>): any;
     quoteWorkSteps(box: unknown, cells: Pos[], opts?: Record<string, unknown>): any;
+    isAquaticTarget(names: string | readonly string[]): boolean;
+    exposureTier(entry: Record<string, unknown>): number;
+    scoreDryFirst(entry: Record<string, unknown>, opts?: Record<string, unknown>): { tier: number; score: number };
+    roamFrontier(opts?: Record<string, unknown>): Promise<Record<string, unknown>>;
     probeTerrainWaypoint?: PlaybookBoxHelpers["probeTerrainWaypoint"];
   }
 

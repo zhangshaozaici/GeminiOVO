@@ -135,7 +135,10 @@ export class CombatEncounter {
       catch (err) { throw wholeNotSent(err); }
     }
 
-    const leash = opts.leash ?? (op.isReflex ? driver.activeLeash?.(bot) : null) ?? null;
+    const rawLeash = opts.leash ?? (op.isReflex ? driver.activeLeash?.(bot) : null) ?? null;
+    const leash = rawLeash && op.isReflex && (opts.ownerDefense || opts.bypassWorkLeash) && rawLeash.kind === 'work'
+      ? null
+      : rawLeash;
     const inside = createEncounterLeashChecker(driver, bot, leash);
     const checkGuard = () => {
       guard();

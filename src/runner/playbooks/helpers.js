@@ -17,17 +17,8 @@ export function createHelpers(mc, state = {}) {
   const helpersObj = {
     get catalog() { return getCatalog(); },
     getCatalog,
-    ...(bh && {
-      decodeBox: bh.decodeBox,
-      dryStances: bh.dryStances,
-      padColumn: bh.padColumn,
-    }),
-    ...(mh && {
-      isSafeToBreak: mh.isSafeToBreak,
-      findReachableAir: mh.findReachableAir,
-      findPeelChain: mh.findPeelChain,
-      quoteWorkSteps: mh.quoteWorkSteps,
-    }),
+    ...bh,
+    ...mh,
     ...core,
     ...container,
     ...craft,

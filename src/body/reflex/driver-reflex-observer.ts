@@ -35,6 +35,7 @@ import {
   createWorldGeometry,
   needsFastPathFullEval,
   recentAttackers as queryRecentAttackers,
+  recentOwnerAttackers,
   resolveReflexLosEntities,
   scanNearbyEntitiesForReflex,
   type ComputeThreatSampleOptions,
@@ -193,7 +194,9 @@ export class DriverReflexObserver {
     bot: { entities?: Record<string, unknown> },
     now: number,
   ): Set<number> {
-    return queryRecentAttackers(s, bot, now);
+    const merged = queryRecentAttackers(s, bot, now);
+    for (const id of recentOwnerAttackers(s, bot, now)) merged.add(id);
+    return merged;
   }
 
   currentHazard(): string | null {
@@ -239,6 +242,7 @@ export class DriverReflexObserver {
       damageWindow: threatSample.damageWindow,
       projectiles: threatSample.projectiles,
       withinLeash: this.driver.autonomy.isWithinLeash(target.pos, leash),
+      ownerThreat: intent?.reason === 'owner_under_attack' ? 'under_attack' : intent?.reason === 'owner_close_threat' ? 'close_threat' : null,
       now,
     });
     return { allowed: res.allowForegroundPreempt, threatLevel: res.level, reason: res.reason };
@@ -330,8 +334,9 @@ export class DriverReflexObserver {
     recent: Set<number>,
     threatSample: ThreatSampleOutput,
     cachedTerrain?: TerrainViewLike,
+    opts?: { ownerDefense?: boolean },
   ): { plan: DefensePlanLike; kit: FullCombatKit; threats: ReadonlyArray<DefenseContactLike> } {
-    return planReflexDefense(this.driver, s, bot, now, entities, recent, threatSample, cachedTerrain);
+    return planReflexDefense(this.driver, s, bot, now, entities, recent, threatSample, cachedTerrain, opts);
   }
 
   private hasForegroundEscapeAnchor(s: ReflexSession, sampleAt: number): boolean {
@@ -371,7 +376,9 @@ export class DriverReflexObserver {
     } else {
       const pinnedTarget = intent?.targetId != null ? entities.find(e => e.id === intent.targetId) : null;
       if (intent?.targetId != null && !pinnedTarget) return null;
-      const { plan, kit } = this.planDefense(s, bot, now, entities, recent, threatSample);
+      const { plan, kit } = this.planDefense(s, bot, now, entities, recent, threatSample, undefined, {
+        ownerDefense: intent?.reason === 'owner_under_attack' || intent?.reason === 'owner_close_threat',
+      });
       applyReflexDefensePlan(this.driver, add, s, bot, plan, {
         entities, recent, threatSample, foregroundActive,
         fgEscaping: this.hasForegroundEscapeAnchor(s, threatSample.sampleAt),
@@ -458,7 +465,7 @@ export class DriverReflexObserver {
     const lastEval = s.lastReflexEvalAt;
     const sinceEval = lastEval == null ? Infinity : (now - lastEval);
     const vitalsChanged = bot.health !== s.lastReflexHealth || bot.food !== s.lastReflexFood || (bot.oxygenLevel ?? null) !== s.lastReflexOxygen;
-    const damageBypass = (s.lastDamageEventAt ?? -Infinity) > (lastEval ?? -Infinity);
+    const damageBypass = Math.max(s.lastDamageEventAt ?? -Infinity, s.lastOwnerDamageAt ?? -Infinity) > (lastEval ?? -Infinity);
     const nearMutationBypass = (s.lastNearWorldMutationAt ?? -Infinity) > (lastEval ?? -Infinity);
     const spawnChanged = s.entitySpawnSeq !== s.lastReflexSpawnSeq;
     const sectionRevNow = this.driver.worldQuery?.localSectionRev?.(botPos, 1) ?? this.driver.worldQuery?.sectionRev ?? 0;

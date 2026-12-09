@@ -468,7 +468,7 @@ function reachFace(
     const grounded = t.surfaceAt?.(p) === p.y;
     const inWater = t.at(p).isWater;
     if (!grounded && !inWater && !t.at(p).isClimbable) return false;
-    if (mode === 'dig' && inWater && !grounded && opts.allowSubmergedDig !== true) {
+    if (mode === 'dig' && inWater && opts.allowSubmergedDig !== true) {
       const eyeY = p.y + (opts.sneak === true ? 1.27 : 1.62);
       if (typeof t.breathable === 'function' && !t.breathable({ x: p.x + 0.5, y: eyeY, z: p.z + 0.5 })) return false;
     }

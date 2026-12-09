@@ -135,6 +135,7 @@ export class NavigationEngine {
     };
 
     let stage = 'P0', frontier: ExecutorVec3 | null = null;
+    if (!probe && body.session) body.session.navActive = true;
     let selected: { id: string; stance: ExecutorVec3 | null } | null = null;
     let coveredIds: string[] = [], blocker: ExecutorVec3 | undefined;
     const asyncState: { background: SuffixJob | null; lastBudgetInfo: BudgetDiag | null; lastPlanStats: BudgetDiag | null } = {
@@ -579,7 +580,19 @@ export class NavigationEngine {
       timerDisposed = true;
       if (timer !== null) clearTimeout(timer);
       if (graceTimer !== null) clearTimeout(graceTimer);
-      try { if (!probe) { ex.releaseBridgeCarry(); ex.clear(); } } catch { /* Controls may already be disconnected. */ }
+      try {
+        if (!probe) {
+          if (body.session) body.session.navActive = false;
+          ex.releaseBridgeCarry();
+          const keepBuoyancy = Boolean(
+            !ctx.signal?.aborted && !ctx.softYieldSignal?.aborted &&
+            epoch === body.epoch && host.dimension() === dimension &&
+            ex.canKeepWaterBuoyancy()
+          );
+          ex.clear(keepBuoyancy ? { keepWaterBuoyancy: true, descend: false } : undefined);
+          if (keepBuoyancy && body.session) body.session.buoyancyOwnsJump = true;
+        }
+      } catch { /* Controls may already be disconnected. */ }
       try { await cancelBackground(); } finally {
         body.off?.('serverBlock', update); body.off?.('serverInventory', onInventory);
         body.off?.('reflexPause', onReflexPause); body.off?.('reflexResume', onReflexResume);

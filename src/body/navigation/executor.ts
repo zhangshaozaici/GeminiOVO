@@ -1,6 +1,6 @@
 import { Vec3 } from 'vec3';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ContractError } from '../../contracts/index.js';
+import { ContractError, ERROR_CODES as E } from '../../contracts/index.js';
 import { groundCorridor, jumpCorridor, sweptBodyClear } from './corridor.js';
 import { executeBridgeStep } from './executor-bridge.js';
 import { executeDig, executeOpen, executePillar, executePlaceFoothold } from './executor-edits.js';
@@ -199,10 +199,17 @@ export class Executor implements ExecutorActionHost {
     this.ctx.mutationRecord?.markInput?.();
   }
 
-  canKeepWaterBuoyancy(descend = false): boolean {
+  canKeepWaterBuoyancy(descend = false, allowTimeoutAbort = false): boolean {
+    const signalReason = this.ctx.signal?.reason;
+    const timeoutOnlyAbort = Boolean(
+      allowTimeoutAbort &&
+      this.ctx.signal?.aborted &&
+      typeof signalReason === 'object' && signalReason !== null &&
+      (signalReason as { code?: unknown }).code === E.TIMEOUT,
+    );
     if (
       descend || this.bridgeBrake || this.pendingWrite ||
-      this.ctx.signal?.aborted || this.ctx.softYieldSignal?.aborted ||
+      (this.ctx.signal?.aborted && !timeoutOnlyAbort) || this.ctx.softYieldSignal?.aborted ||
       this.host.body?.stopLatch?.halted || this.bot.vehicle
     ) return false;
     const p = this.pose();
@@ -215,7 +222,7 @@ export class Executor implements ExecutorActionHost {
     return this.t.obstacles(this.t.bodyBoxAt(offset(p, 0, 0.251, 0), width, height)).length === 0;
   }
 
-  clear(opts?: { keepWaterBuoyancy?: boolean; descend?: boolean }) {
+  clear(opts?: { keepWaterBuoyancy?: boolean; descend?: boolean; allowTimeoutAbort?: boolean }) {
     if (this.bridgeBrake) {
       for (const k of ['forward', 'back', 'left', 'right', 'sprint', 'jump']) this.bot.setControlState(k, false);
       this.bot.setControlState('sneak', true);
@@ -224,7 +231,7 @@ export class Executor implements ExecutorActionHost {
       this.watch.pause();
       return;
     }
-    if (opts?.keepWaterBuoyancy && this.canKeepWaterBuoyancy(Boolean(opts.descend))) {
+    if (opts?.keepWaterBuoyancy && this.canKeepWaterBuoyancy(Boolean(opts.descend), Boolean(opts.allowTimeoutAbort))) {
       for (const k of ['forward', 'back', 'left', 'right', 'sprint', 'sneak']) this.bot.setControlState(k, false);
       this.bot.setControlState('jump', true);
       this.controls.clear(); this.controls.set('jump', true);

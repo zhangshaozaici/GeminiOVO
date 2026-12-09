@@ -4,6 +4,7 @@ import type {
   ClusterAsyncOptions,
   ClusterMatch,
   ClusterOptions,
+  ClusterPickSampleFn,
   HeapMatchEntry,
   Vec3Like,
 } from './types.js';
@@ -94,20 +95,25 @@ function createClusterObject<K extends number | string>(
   st: ClusterBfsState<K>,
   truncated: boolean,
   includeMeta: boolean,
+  pickExposure?: ClusterPickSampleFn | null,
 ): ClusterMatch {
   const count = st.queue.length;
+  const chosen = pickExposure ? pickExposure(st.queue) : st.sample;
   const item: ClusterMatch = {
     center: {
       x: Number((st.sumX / count).toFixed(2)),
       y: Number((st.sumY / count).toFixed(2)),
       z: Number((st.sumZ / count).toFixed(2)),
     },
-    samplePos: { ...st.sample.pos },
+    samplePos: { ...chosen.pos },
     count,
     minY: st.minY,
     maxY: st.maxY,
-    distance: st.sample.distance,
-    block: st.sample.block,
+    distance: chosen.distance,
+    block: chosen.block,
+    ...(chosen.exposure !== undefined && { exposure: chosen.exposure }),
+    ...(chosen.waterAdjacent !== undefined && { waterAdjacent: chosen.waterAdjacent }),
+    ...(chosen.waterAbove !== undefined && { waterAbove: chosen.waterAbove }),
     ...(truncated && { truncated: true }),
   };
   if (includeMeta) {
@@ -195,7 +201,7 @@ function* walkClusterMatches(
   matches: readonly BlockMatch[],
   origin: Vec3Like | null | undefined,
   limit: number,
-  { truncated = false, includeMeta = false, yieldBudgetMs = Infinity }: ClusterOptions = {},
+  { truncated = false, includeMeta = false, yieldBudgetMs = Infinity, pickExposure = null }: ClusterOptions = {},
 ): Generator<void, ClusterMatch[], void> {
   if (!matches.length) return [];
   const scan = initClusterScan(matches, origin);
@@ -228,7 +234,7 @@ function* walkClusterMatches(
           sliceStart = performance.now();
         }
       }
-      clusters.push(createClusterObject(st, truncated, includeMeta));
+      clusters.push(createClusterObject(st, truncated, includeMeta, pickExposure));
     }
   } else {
     const { byKey, keys } = scan;
@@ -255,7 +261,7 @@ function* walkClusterMatches(
           sliceStart = performance.now();
         }
       }
-      clusters.push(createClusterObject(st, truncated, includeMeta));
+      clusters.push(createClusterObject(st, truncated, includeMeta, pickExposure));
     }
   }
   return finalizeClusters(clusters, limit, truncated);

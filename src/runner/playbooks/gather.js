@@ -253,9 +253,21 @@ export async function run(params = {}, ctx = {}) {
 
   let heading = params.anchor, workY = params.workY, lastReason, effects = 'confirmed';
   let tool, toolSample, failedRoutes = 0, pauses = 0, killed = 0, pendingDrops = true;
+  const runRoam = async (probe, rad = radius) => {
+    const rm = await h.roamFrontier({
+      mc, helpers: h, snap, radius: rad, maxHops: params.maxHops ?? 3, workY,
+      route: params.route, ...(params.route === 'safe' && { maxBreak: 0, maxPlace: 0 }), state: roamState, budget, probe,
+    });
+    snap = rm.snap; save();
+    if (rm.effects === 'unknown') return { err: 'unconfirmed_effect' };
+    if (rm.paused) return { err: 'paused_by_reflex' };
+    return rm;
+  };
+  const roamState = saved.roamState ?? { visitedSectors: [], blockedSectors: [], lastAngle: null };
+  const canRoam = Boolean(params.roam === true && radius >= 24);
   const bookState = () => ({
     failedClusters: [...failed].slice(-32), failedDropIds: [...failedDrops].slice(-12),
-    blocksBrokenUsed: broken, blocksPlacedUsed: placed, ...(quotas ? { quotaBaseline } : { inventoryBaseline }),
+    blocksBrokenUsed: broken, blocksPlacedUsed: placed, roamState, ...(quotas ? { quotaBaseline } : { inventoryBaseline }),
   });
   const save = () => checkpoint?.({ bookState: bookState() });
   const finish = (reason = null, extra = {}) => {
@@ -432,21 +444,22 @@ export async function run(params = {}, ctx = {}) {
   const find = async (deficits, open) => {
     const query = !quotas || explicitBlocks ? spec.blockNames :
       [...new Set(names.filter((item) => deficits[item] > 0).flatMap((item) => targetBlocks[item]))];
-    const runFind = async (rad, originOverride, exposedFlag) => {
+    const aquatic = h.isAquaticTarget(query);
+    const exposedVal = !open ? undefined : (aquatic ? 'open_face' : 'open_air');
+    const runFind = async (rad, originOverride) => {
       const acc = [];
       for (let i = 0; i < query.length; i += 16) {
         const entries = await mc.find({ kind: 'blocks', ...(flora && query.length === 1 ? { name: query[0] } : { names: query.slice(i, i + 16) }),
-          radius: rad, limit: 64, cluster: false, ...(exposedFlag && { exposedOnly: 'open_face' }), ...(originOverride && { origin: originOverride }),
+          radius: rad, limit: 64, cluster: false, ...(exposedVal && { exposedOnly: exposedVal }), ...(originOverride && { origin: originOverride }),
           ...(params.yMin != null && { yMin: params.yMin }), ...(params.yMax != null && { yMax: params.yMax }),
         });
         acc.push(...(Array.isArray(entries) ? entries : entries?.matches ?? []));
       }
       return acc;
     };
-    const found = await runFind(radius, params.anchor, open);
-    // Tier 0 fallback when explicit anchor is far from live snap.pos: scan radius <= 6 around feet.
+    const found = await runFind(radius, params.anchor);
     if (!flora && params.anchor && finitePos(snap?.pos) && h.dist3(snap.pos, params.anchor) > 6) {
-      found.push(...(await runFind(Math.min(6, radius), snap.pos, open)));
+      found.push(...(await runFind(Math.min(6, radius), snap.pos)));
     }
     const unique = new Map();
     for (const entry of found) {
@@ -454,7 +467,7 @@ export async function run(params = {}, ctx = {}) {
       if (!finitePos(point) || !entry.block || !useful(entry.block, deficits)) continue;
       const pos = h.floorPos(point), key = h.keyOf(pos);
       if (!failed.has(key) && !handled.has(key)) {
-        unique.set(key, { pos, key, block: entry.block, tier: tierFor(entry.block), exposure: entry.exposure ?? null });
+        unique.set(key, { pos, key, block: entry.block, tier: tierFor(entry.block), exposure: entry.exposure ?? null, waterAdjacent: entry.waterAdjacent, waterAbove: entry.waterAbove });
       }
     }
     const entries = [...unique.values()];
@@ -464,13 +477,10 @@ export async function run(params = {}, ctx = {}) {
       const dist = h.dist3(snap.pos, entry.pos);
       const near = entries.filter((other) => other.block === entry.block && h.dist3(other.pos, entry.pos) <= 2).length;
       const yieldNear = quotas ? names.reduce((n, item) => n + (yields(entry.block, item) ? Math.min(deficits[item], near) : 0), 0) : near;
-      const refY = workY ?? snap.pos.y;
-      const cost = dist + Math.abs(refY - entry.pos.y) * 0.4;
-      const exposurePenalty = entry.exposure === 'open_water' ? 8 : entry.exposure === 'buried' ? 1.5 : 0;
-      // Tier 0 priority: close dry ores (<= 6m) strictly outrank distant 13-40m clusters.
-      const tier0Boost = dist <= 6 && entry.exposure !== 'open_water' ? 6 : 1;
-      return { ...entry, score: (Math.min(8, yieldNear) * tier0Boost) / (1 + cost + exposurePenalty + (visible.has(entry.key) ? 0 : 1)) };
-    }).sort((a, b) => b.score - a.score);
+      const cost = dist + Math.abs((workY ?? snap.pos.y) - entry.pos.y) * 0.4;
+      const ranked = h.scoreDryFirst(entry, { aquatic, dist, yieldNear, cost, visible: visible.has(entry.key) });
+      return { ...entry, dryTier: ranked.tier, score: ranked.score };
+    }).sort((a, b) => (a.dryTier - b.dryTier) || (b.score - a.score));
   };
   const wilderness = async (goal) => {
     if (params.route === 'safe') return null;
@@ -589,7 +599,18 @@ export async function run(params = {}, ctx = {}) {
         });
       }
       const target = mobTargets[0];
-      if (!target) return finish(killed ? 'insufficient_mob_drops' : 'no_eligible_mob_killed');
+      if (!target) {
+        if (canRoam) {
+          const rm = await runRoam(async () => {
+            const ents = await mc.find({ kind: 'entities', ...(params.entityName && { name: params.entityName }), radius: range, limit: params.entityId != null ? 128 : 16 });
+            const next = ents.filter((e) => e.category !== 'player' && e.type !== 'player' && !(e.tamed === true || e.ownerUUID != null || e.hasCustomName === true));
+            return { found: next.length > 0, targets: next };
+          }, range);
+          if (rm.err) return finish(rm.err);
+          if (rm.probeResult?.targets?.length) { mobTargets = rm.probeResult.targets; continue; }
+        }
+        return finish(killed ? 'insufficient_mob_drops' : 'no_eligible_mob_killed');
+      }
       const attack = await mc.attack({ entityId: target.id, radius: range, maxHits: 12 });
       const proof = record(attack);
       if (proof.isUnknown) return finish('unconfirmed_effect');
@@ -624,6 +645,11 @@ export async function run(params = {}, ctx = {}) {
 
     const deficits = gap();
     let open = !flora, candidates = await find(deficits, open);
+    if (!flora && canRoam && !candidates.some((entry) => entry.tier <= toolTier() && (entry.dryTier ?? 0) === 0)) {
+      const rm = await runRoam(async (s) => { snap = s; const c = await find(deficits, open); return { found: c.some((e) => e.tier <= toolTier()), c }; });
+      if (rm.err) return finish(rm.err);
+      if (rm.probeResult?.c?.length) candidates = rm.probeResult.c;
+    }
     if (!flora && !candidates.some((entry) => entry.tier <= toolTier())) {
       const buried = await find(deficits, false);
       if (buried.length) { candidates = buried; open = false; }

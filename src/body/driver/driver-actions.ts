@@ -243,6 +243,8 @@ export function driverAttackEntity(driver: DriverActionsHost, opts: UnknownRecor
       ...opts,
       leash,
       reflexTargetId,
+      ...(Boolean(ctx?.ownerDefense ?? opts?.ownerDefense) && { ownerDefense: true }),
+      ...(Boolean(ctx?.bypassWorkLeash ?? opts?.bypassWorkLeash) && { bypassWorkLeash: true }),
     });
   });
 }
@@ -295,6 +297,8 @@ export async function driverStopControls(driver: DriverActionsHost) {
   if (session) {
     driver._cancelSmoothGaze(session);
     session.shieldRaised = false;
+    session.buoyancyOwnsJump = false;
+    session.buoyancyAllowedDuringDig = false;
     session.writeGeneration++;
     session.activeWrite = null;
   }

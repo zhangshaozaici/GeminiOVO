@@ -297,7 +297,10 @@ export class DigAndPlaceDriver {
     let digKeyActive = false;
     let digSent = false;
     const activeSession = this.driver.session;
+    const emergencyBreath = Boolean(op.isReflex && op.reflexHazard === 'drowning');
+    const hasAquaAffinity = this.getItems(bot, 5, 6)[0]?.enchants?.some((e) => String(e?.name ?? '').includes('aqua_affinity')) ?? false;
     if (!op?.isReflex) this.recordAnchor(this.driver.session, bot, { targetPos: pos, itemNames: this.getDropNames(readyTarget.name, bot.heldItem), provisional: true });
+    if (activeSession && !emergencyBreath) activeSession.buoyancyAllowedDuringDig = true;
     try {
       await verifier.verifyDig({
         epoch: this.driver.epoch, pos, prevStateId: readyTarget.stateId, signal,
@@ -350,7 +353,13 @@ export class DigAndPlaceDriver {
             }
           };
           return bot.dig763
-            ? bot.dig(live, 'ignore', vec(hit.normal), { signal, ...(softYieldSignal && { softYieldSignal }), onTransition })
+            ? bot.dig(live, 'ignore', vec(hit.normal), {
+                signal,
+                ...(softYieldSignal && { softYieldSignal }),
+                ...(emergencyBreath ? { emergencyBreath: true } : {}),
+                ...(hasAquaAffinity ? { allowSlowDig: true } : {}),
+                onTransition,
+              })
             : bot.dig(live, 'ignore', vec(hit.normal));
         });
         return bot.dig763 ? (typeof this.driver.track === 'function' ? this.driver.track(run) : run) : waitOp(op, run);
@@ -379,6 +388,7 @@ export class DigAndPlaceDriver {
       }
       throw err;
     } finally {
+      if (activeSession) activeSession.buoyancyAllowedDuringDig = false;
       if (digKeyActive && activeSession?.activeDigKeys) {
         const next = (activeSession.activeDigKeys.get(digKey) ?? 0) - 1;
         if (next > 0) activeSession.activeDigKeys.set(digKey, next);
@@ -554,6 +564,16 @@ export class DigAndPlaceDriver {
             blockerPos: details?.blockerPos as Vec3Like | undefined,
             occluderPos: details?.occluderPos as Vec3Like | undefined,
           };
+          if (code === E.INTERRUPTED && details?.effects === FX.CONFIRMED && details?.rawReason === 'submerged_mid_dig') {
+            if (attempt === 0 && !ctx.direct && autoApproach) {
+              exclude.add(key(stand));
+              continue;
+            }
+            return withPlayerPos({
+              status: 'blocked', pos, block: name, dug: false, broken: false,
+              obtained: gained(), effects: FX.CONFIRMED, dispatch: 'sent', reason: 'submerged_mid_dig',
+            });
+          }
           if (code === E.UNCONFIRMED_EFFECT) {
             if (!op.signal.aborted && typeof verifier.reconcileUncertainDig === 'function') {
               const rec = await verifier.reconcileUncertainDig({

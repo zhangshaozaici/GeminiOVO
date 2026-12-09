@@ -235,13 +235,21 @@ export interface SectionBatchRecord {
 }
 
 export type BlockExposure = 'open_air' | 'open_water' | 'buried';
-export type ExposedOnlyMode = boolean | 'open_face';
+export type ExposedOnlyMode = boolean | 'open_face' | 'open_air';
+
+export type BlockExposureDetail = {
+  exposure: BlockExposure;
+  waterAdjacent: boolean;
+  waterAbove: boolean;
+};
 
 export type BlockMatch = {
   block: string;
   pos: IntVec3;
   distance: number;
   exposure?: BlockExposure;
+  waterAdjacent?: boolean;
+  waterAbove?: boolean;
 };
 
 export type HeapMatchEntry = {
@@ -264,13 +272,18 @@ export type ClusterMatch = {
   block: string;
   truncated?: boolean;
   exposure?: BlockExposure;
+  waterAdjacent?: boolean;
+  waterAbove?: boolean;
   _maxDist?: number;
 };
+
+export type ClusterPickSampleFn = (members: readonly BlockMatch[]) => BlockMatch;
 
 export type ClusterOptions = {
   truncated?: boolean;
   includeMeta?: boolean;
   yieldBudgetMs?: number;
+  pickExposure?: ClusterPickSampleFn | null;
 };
 
 export type ClusterAsyncOptions = ClusterOptions & {
