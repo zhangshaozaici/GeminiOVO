@@ -4,6 +4,7 @@ import { getRegistryTables, sectionCoord } from '../world-query/index.js';
 import { handSlot, mapPlayerSetSlot, type SlotPacketLike } from '../inventory/player-slots.js';
 import type { ContainerMemoryRecord } from '../inventory/container-memory.js';
 import { installDismountFix } from '../navigation/dismount-physics.js';
+import { tickSurfaceBuoyancy } from '../navigation/water-buoyancy.js';
 import { blockProperties, distance, key } from '../navigation/terrain.js';
 import {
   NEAR_CHUNK_MUTATION_RADIUS,
@@ -266,6 +267,7 @@ export function bindWorldAndWindowPackets(ctx: BridgeBindContext): void {
     asFallWater(s.fallWater)?.tick?.(now);
     reflexObserver.tickSmoothGaze(s, bot, now);
     reflexObserver.observeReflex(s, bot, now, event);
+    tickSurfaceBuoyancy(driver, s, bot);
   });
 
   on(channel, 'block_change', (rawP: unknown) => {

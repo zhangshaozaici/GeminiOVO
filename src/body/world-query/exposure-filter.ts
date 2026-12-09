@@ -4,14 +4,20 @@ import {
   FLUID_VOLUME_BLOCKS,
   LAVA_BLOCKS,
   VOXEL_FLAG_LAVA,
+  VOXEL_FLAG_WATERLOGGED,
+  VOXEL_FLAG_WATER_VOLUME,
   WATER_VOLUME_BLOCKS,
   faceCoversUnitSquare,
   readColumnStateId,
 } from './section-index.js';
 import type {
   BlockExposure,
+  BlockExposureDetail,
   BlockLike,
+  BlockMatch,
   BotLike,
+  ClusterMatch,
+  ClusterPickSampleFn,
   ColumnLookupHint,
   ExposedCheckFn,
   ExposedHookFn,
@@ -133,10 +139,9 @@ function isWaterBlockObj(b: BlockLike | null | undefined, tables: RegistryTables
 }
 
 /**
- * Classifies a block's 6-face exposure as 'open_air' | 'open_water' | 'buried'.
- * Separates dry cave exposed ores from aquifer/submerged ores without altering mc.find input schema.
+ * Scans all 6 cardinal neighbors to classify exposure and adjacent/overhead water signals.
  */
-export function classifyBlockExposure(
+function classifyBlockExposureDetail(
   bot: BotLike | null | undefined,
   world: WorldLike | null | undefined,
   tables: RegistryTables,
@@ -150,13 +155,15 @@ export function classifyBlockExposure(
     uncertainFn = null,
     matchingStateIdsForProps = () => [],
   }: ExposureFilterOptions = {},
-): BlockExposure {
+): BlockExposureDetail {
   const solidMasks = tables?.solidFaceMaskByStateId;
   const voxelFlags = tables?.voxelFlagsByStateId;
   const occludes = tables?.occludesFaceByStateId ?? tables?.opaqueByStateId;
   const hasCustomBlockAt = Boolean(bot && !world && typeof bot.blockAt === 'function');
   const useMock = hasCustomBlockAt || (!world && bot?.cells instanceof Map);
-  let sawWater = false;
+  let sawAir = false;
+  let waterAdjacent = false;
+  let waterAbove = false;
   const colHint: ColumnLookupHint = { cx: null, cz: null, col: null };
 
   for (let f = 0; f < 6; f++) {
@@ -164,7 +171,10 @@ export function classifyBlockExposure(
     const ny = by + FACE_OFFSETS[f][1];
     const nz = bz + FACE_OFFSETS[f][2];
     if (!useMock) {
-      if (ny >= maxY) return 'open_air';
+      if (ny >= maxY) {
+        sawAir = true;
+        continue;
+      }
       if (ny < minY) continue;
     }
     if (uncertainFn && uncertainFn(cellKey(nx, ny, nz), { x: nx, y: ny, z: nz })) continue;
@@ -181,40 +191,114 @@ export function classifyBlockExposure(
       }
       if (!b) continue;
       if (isWaterBlockObj(b, tables)) {
-        sawWater = true;
+        waterAdjacent = true;
+        if (f === 2) waterAbove = true;
         continue;
       }
-      if (isBlockFaceOpen(b, tables, f ^ 1, mcData, matchingStateIdsForProps)) {
-        return 'open_air';
-      }
+      if (isBlockFaceOpen(b, tables, f ^ 1, mcData, matchingStateIdsForProps)) sawAir = true;
     } else {
       const stateId = readColumnStateId(world, nx, ny, nz, minY, maxY - minY, colHint);
       if (stateId == null) continue;
-      const bDef = tables?.blocksByStateId?.[stateId];
+      const bDef = tables?.blocksByName ? tables?.blocksByStateId?.[stateId] : tables?.blocksByStateId?.[stateId];
+      const isWaterVoxel = Boolean(
+        voxelFlags && stateId >= 0 && stateId < voxelFlags.length &&
+        (voxelFlags[stateId] & (VOXEL_FLAG_WATER_VOLUME | VOXEL_FLAG_WATERLOGGED)) !== 0,
+      );
       const isWaterState = Boolean(
+        isWaterVoxel ||
         (bDef && WATER_VOLUME_BLOCKS.has(bDef.name)) ||
         (occludes && stateId >= 0 && stateId < occludes.length && occludes[stateId] === 1 &&
           solidMasks && stateId < solidMasks.length && (solidMasks[stateId] & (1 << (f ^ 1))) === 0 &&
           voxelFlags && (voxelFlags[stateId] & VOXEL_FLAG_LAVA) === 0),
       );
       if (isWaterState) {
-        sawWater = true;
+        waterAdjacent = true;
+        if (f === 2) waterAbove = true;
         continue;
       }
       if (stateId >= 0 && solidMasks && stateId < solidMasks.length) {
         if ((voxelFlags[stateId] & VOXEL_FLAG_LAVA) === 0 && (solidMasks[stateId] & (1 << (f ^ 1))) === 0) {
-          return 'open_air';
+          sawAir = true;
         }
       } else {
         const b = bot?.blockAt?.(new Vec3(nx, ny, nz), false);
         if (b) {
-          if (isWaterBlockObj(b, tables)) { sawWater = true; continue; }
-          if (isBlockFaceOpen(b, tables, f ^ 1, mcData, matchingStateIdsForProps)) return 'open_air';
+          if (isWaterBlockObj(b, tables)) {
+            waterAdjacent = true;
+            if (f === 2) waterAbove = true;
+            continue;
+          }
+          if (isBlockFaceOpen(b, tables, f ^ 1, mcData, matchingStateIdsForProps)) sawAir = true;
         }
       }
     }
   }
-  return sawWater ? 'open_water' : 'buried';
+  const exposure: BlockExposure = sawAir ? 'open_air' : waterAdjacent ? 'open_water' : 'buried';
+  return { exposure, waterAdjacent, waterAbove };
+}
+
+function exposureDetailTier(detail: BlockExposureDetail): number {
+  if (detail.exposure === 'open_air' && !detail.waterAdjacent) return 0;
+  if (detail.exposure === 'open_air' && detail.waterAdjacent && !detail.waterAbove) return 1;
+  if (detail.exposure === 'buried' && !detail.waterAdjacent) return 2;
+  return 3;
+}
+
+export function makeClusterDryPicker(
+  bot: BotLike | null | undefined,
+  world: WorldLike | null | undefined,
+  tables: RegistryTables,
+  minY: number,
+  maxY: number,
+  opts: ExposureFilterOptions = {},
+): ClusterPickSampleFn {
+  return (members: readonly BlockMatch[]): BlockMatch => {
+    let best = members[0];
+    let bestTier = Infinity;
+    for (let i = 0; i < members.length; i++) {
+      const m = members[i];
+      const detail = classifyBlockExposureDetail(bot, world, tables, minY, maxY, m.pos.x, m.pos.y, m.pos.z, opts);
+      const tier = exposureDetailTier(detail);
+      const tagged: BlockMatch = { ...m, ...detail };
+      if (
+        tier < bestTier ||
+        (tier === bestTier && (
+          tagged.distance < best.distance ||
+          (tagged.distance === best.distance && (
+            tagged.pos.x < best.pos.x ||
+            (tagged.pos.x === best.pos.x && (tagged.pos.y < best.pos.y || (tagged.pos.y === best.pos.y && tagged.pos.z < best.pos.z)))
+          ))
+        ))
+      ) {
+        best = tagged;
+        bestTier = tier;
+      }
+    }
+    return best;
+  };
+}
+
+export function tagExposureMatches<T extends BlockMatch | ClusterMatch>(
+  matches: T[],
+  bot: BotLike | null | undefined,
+  world: WorldLike | null | undefined,
+  tables: RegistryTables,
+  minY: number,
+  maxY: number,
+  opts: ExposureFilterOptions = {},
+): T[] {
+  if (!Array.isArray(matches) || !matches.length) return matches;
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i];
+    if (m.exposure !== undefined && m.waterAdjacent !== undefined && m.waterAbove !== undefined) continue;
+    const p = 'pos' in m ? m.pos : m.samplePos;
+    if (!p || !Number.isFinite(p.x)) continue;
+    const detail = classifyBlockExposureDetail(bot, world, tables, minY, maxY, p.x, p.y, p.z, opts);
+    m.exposure = detail.exposure;
+    m.waterAdjacent = detail.waterAdjacent;
+    m.waterAbove = detail.waterAbove;
+  }
+  return matches;
 }
 
 export function makeExposureChecker(
@@ -234,7 +318,8 @@ export function makeExposureChecker(
   if (isExposedHook) {
     return (bx: number, by: number, bz: number) => isExposedHook({ x: bx, y: by, z: bz }, exposedOnly);
   }
-  const openFaceMode = exposedOnly === 'open_face';
+  const openAirMode = exposedOnly === 'open_air';
+  const openFaceMode = exposedOnly === 'open_face' || openAirMode;
   const occludes = tables.occludesFaceByStateId ?? tables.opaqueByStateId;
   const solidMasks = tables.solidFaceMaskByStateId;
   const voxelFlags = tables.voxelFlagsByStateId;
@@ -257,6 +342,7 @@ export function makeExposureChecker(
         }
         if (!b) continue;
         if (openFaceMode) {
+          if (openAirMode && isWaterBlockObj(b, tables)) continue;
           if (isBlockFaceOpen(b, tables, f ^ 1, mcData, matchingStateIdsForProps)) return true;
         } else if (!isBlockFaceOccluding(b, tables, mcData, matchingStateIdsForProps)) {
           return true;
@@ -265,6 +351,10 @@ export function makeExposureChecker(
       return false;
     };
   }
+
+  const openFlagsMask = openAirMode
+    ? (VOXEL_FLAG_LAVA | VOXEL_FLAG_WATER_VOLUME | VOXEL_FLAG_WATERLOGGED)
+    : VOXEL_FLAG_LAVA;
 
   return (bx: number, by: number, bz: number) => {
     const colHint: ColumnLookupHint = { cx: null, cz: null, col: null };
@@ -279,12 +369,12 @@ export function makeExposureChecker(
       if (stateId == null) continue;
       if (openFaceMode) {
         if (stateId >= 0 && solidMasks && stateId < solidMasks.length) {
-          if ((voxelFlags[stateId] & VOXEL_FLAG_LAVA) === 0 && (solidMasks[stateId] & (1 << (f ^ 1))) === 0) {
+          if ((voxelFlags[stateId] & openFlagsMask) === 0 && (solidMasks[stateId] & (1 << (f ^ 1))) === 0) {
             return true;
           }
         } else {
           const b = bot?.blockAt?.(new Vec3(nx, ny, nz), false);
-          if (b && isBlockFaceOpen(b, tables, f ^ 1, mcData, matchingStateIdsForProps)) return true;
+          if (b && (!openAirMode || !isWaterBlockObj(b, tables)) && isBlockFaceOpen(b, tables, f ^ 1, mcData, matchingStateIdsForProps)) return true;
         }
       } else if (stateId >= 0 && stateId < occludes.length) {
         if (occludes[stateId] === 0) return true;

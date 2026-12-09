@@ -190,7 +190,7 @@ export interface EnvironmentEventLike {
   awayMs?: unknown;
   entityId?: unknown;
   biome?: unknown;
-  pos?: unknown;
+  pos?: unknown; attackerName?: unknown; attackerId?: unknown; distance?: unknown;
 }
 
 export interface DropPacketLike {
@@ -218,7 +218,8 @@ export type WorldMomentKind =
   | 'dimension_enter'
   | 'respawn_after_death'
   | 'boss_sighting'
-  | 'low_hp_clutch';
+  | 'low_hp_clutch'
+  | 'owner_under_attack';
 
 export interface WorldMomentPayload {
   kind: WorldMomentKind;
@@ -700,21 +701,19 @@ export class OwnerChatController {
       if (away > this.ownerAwayThresholdMs) {
         const entityId = typeof evt.entityId === 'number' || typeof evt.entityId === 'string' ? evt.entityId : null;
         const player = asString(evt.player) ?? key;
-        this._offerFact(
-          'owner_near',
-          player,
-          {
-            expression: { entityId, ownerName: asString(evt.player) ?? null },
-            payload: {
-              player,
-              ...(Number.isFinite(away) ? { away_ms: Math.round(away) } : {}),
-              ...(entityId != null ? { entity_id: entityId } : {}),
-            },
-          },
-          3,
-          now,
-        );
+        this._offerFact('owner_near', player, {
+          expression: { entityId, ownerName: asString(evt.player) ?? null },
+          payload: { player, ...(Number.isFinite(away) ? { away_ms: Math.round(away) } : {}), ...(entityId != null ? { entity_id: entityId } : {}) },
+        }, 3, now);
       }
+    } else if (evtType === 'owner_under_attack') {
+      const player = asString(evt.player) ?? 'owner';
+      const attackerName = asString(evt.attackerName);
+      const attackerId = typeof evt.attackerId === 'number' ? evt.attackerId : null;
+      const dist = asNumber(evt.distance);
+      this._offerFact('owner_under_attack', player, {
+        payload: { player, ...(attackerName ? { attacker: attackerName } : {}), ...(attackerId != null ? { attacker_id: attackerId } : {}), ...(dist != null ? { distance: dist } : {}) },
+      }, 8, now);
     } else if (evtType === 'biome') {
       this._observeBiome(evt.biome, evt.pos);
     }

@@ -841,13 +841,28 @@ export function quoteDig(
       };
     }
 
-    if (!intent.emergencyBreath && !intent.allowSlowDig && Number.isFinite(choice.timeMs) && choice.timeMs >= 6000 && hardness < 10) {
+    const underwaterSlow = submerged && getEnchantLevel(toolCtx.helmetEffects ?? null, 'aqua_affinity') <= 0;
+    const airborneOrUnderwater = !grounded || underwaterSlow;
+    const dryBaselineMs = airborneOrUnderwater && priceBlock.digTime
+      ? priceBlock.digTime(
+          resolveToolTypeId(choice.item as ItemLike | null | undefined, mcData),
+          false,
+          false,
+          false,
+          ((choice.item as ItemLike | null | undefined)?.enchants ?? []).filter((e): e is RawEnchantLike => Boolean(e)),
+          normalizeMiningEffects(toolCtx.effects ?? {}),
+        )
+      : undefined;
+    const slowAquaticAirborne = airborneOrUnderwater && (
+      choice.timeMs >= 3500 ||
+      (underwaterSlow && typeof dryBaselineMs === 'number' && Number.isFinite(dryBaselineMs) && choice.timeMs >= dryBaselineMs * 3 && choice.timeMs >= 2000)
+    );
+    if (!intent.emergencyBreath && !intent.allowSlowDig && Number.isFinite(choice.timeMs) && hardness < 10 && (slowAquaticAirborne || choice.timeMs >= 6000)) {
       const reqTier = requiredPickaxeTier(priceBlock.name);
       const prefKind = preferredToolKind(priceBlock.name);
       const toolName = (choice.item as ItemLike | null | undefined)?.name ?? '';
       const hasMatchingTool = Boolean(toolName && prefKind && toolName.endsWith(`_${prefKind}`));
-      const underwaterSlow = submerged && getEnchantLevel(toolCtx.helmetEffects ?? null, 'aqua_affinity') <= 0;
-      if (!hasMatchingTool || !grounded || underwaterSlow) {
+      if (!hasMatchingTool || airborneOrUnderwater) {
         return {
           ok: false,
           reason: !hasMatchingTool
@@ -938,15 +953,21 @@ export function quoteDig(
     ...(reach.occluderPos && { occluderPos: reach.occluderPos, blockerPos: reach.occluderPos }),
   };
 
-  // When floating underwater (including emergency breath), evaluate grounded seabed stances to avoid 5x penalty.
-  if (!intent.verifiedHit && currentSubmerged && !currentGrounded) {
-    const seabedCands = findSeabedCandidates(view, geom, normalizedPose, targetPos, intent.autoApproach !== false);
+  // When floating or submerged in water, search dry-shore / shallow stances before falling back.
+  const currentInWater = currentSubmerged || (!currentGrounded && Boolean(view.at(normalizedPose.feet).isWater || view.at(normalizedPose.feet).isWaterVolume));
+  const allowSubmergedFallback = Boolean(
+    intent.emergencyBreath || intent.allowSlowDig || getEnchantLevel(toolCtx.helmetEffects ?? null, 'aqua_affinity') > 0,
+  );
+  if (!intent.verifiedHit && currentInWater) {
+    const seabedCands = findSeabedCandidates(view, geom, normalizedPose, targetPos, intent.autoApproach !== false, { allowSubmergedFallback });
     let bestSeabed: DigQuoteResult | null = null;
     let firstFailure: DigQuoteResult | null = null;
     for (const cand of seabedCands) {
       const q = evalStance(cand.pose, cand.hit, cand.approachMs, cand.needsSettle);
       if (q.ok) {
-        if (!bestSeabed || ((q.approachMs ?? 0) + q.expectedMs) < ((bestSeabed.approachMs ?? 0) + bestSeabed.expectedMs)) {
+        const qSub = Boolean(q.stance?.submerged);
+        const bestSub = Boolean(bestSeabed?.stance?.submerged);
+        if (!bestSeabed || (bestSub && !qSub) || (bestSub === qSub && ((q.approachMs ?? 0) + q.expectedMs) < ((bestSeabed.approachMs ?? 0) + bestSeabed.expectedMs))) {
           bestSeabed = q;
         }
       } else if (!firstFailure) {

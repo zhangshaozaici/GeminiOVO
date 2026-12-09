@@ -8,6 +8,7 @@ import { chooseBetterArmor, RECOVERED_HP } from '../combat/defense-planner.js';
 import { buildFullCombatKit, createCombatEpisodeStore, evaluateDefenseIntent } from '../combat/defense-adapter.js';
 import type { CombatDecision, StepEvaluator } from '../combat/types.js';
 import { isNonCombatEntity, isPlayerEntity } from '../../policy/entity-policy.js';
+import { evaluateOwnerGuard, selectProactiveIdleTarget } from './owner-guard-policy.js';
 import { type buildThreatSample, isRangedThreatEntity, readEntityStatusEffects } from '../world-query/index.js';
 import { equipmentSlots, handSlot, readAuthoritativeItems } from '../inventory/player-slots.js';
 import {
@@ -124,6 +125,7 @@ export function planReflexDefense(
   recent: Set<number>,
   threatSample: ThreatSampleLike,
   cachedTerrain?: TerrainViewLike,
+  opts: { ownerDefense?: boolean } = {},
 ): { plan: DefensePlanLike; kit: FullCombatKit; threats: ReadonlyArray<DefenseContactLike> } {
   const pos = bot.entity?.position ?? { x: 0, y: 0, z: 0 }, defs = driver.data.entitiesByName;
   const qb = bot.quickBarSlot ?? 0;
@@ -175,6 +177,11 @@ export function planReflexDefense(
   }
   const localSectionRev = threatSample.scope?.localSectionRev ?? driver.worldQuery?.localSectionRev?.(pos, 1) ?? 0;
   const retreatBlocked = driver.autonomy.isRetreatSuppressed?.(pos, localSectionRev, driver.epoch, now) ?? false;
+  const ownerDefense = Boolean(
+    opts.ownerDefense ||
+    (s.ownerAttackers instanceof Map && s.ownerAttackers.size > 0) ||
+    (s.lastOwnerDamageAt != null && now - s.lastOwnerDamageAt <= 3000),
+  );
   const plan: DefensePlanLike = evaluateDefenseIntent({
     threatSample, pos, terrain, liveEntities: bot.entities, entitiesByName: defs,
     kit, episodeStore, armorUpgrade, defensiveEditAllowance: driver.profile?.defensiveEditAllowance ?? 0,
@@ -187,6 +194,7 @@ export function planReflexDefense(
     recovering: driver.autonomy.combatRecovering(driver.epoch, driver.stopGeneration),
     retreatBlocked,
     hasCombatLease: Boolean(s.combat),
+    ownerDefense,
   });
   const focus = plan.decision.target;
   if (focus?.los) {
@@ -302,16 +310,45 @@ export function applyReflexDefensePlan(
   );
   const nearestThreatDist = entities.reduce((m, e) => (!isPlayerEntity(e) && !isNonCombatEntity(e) ? Math.min(m, distance(pos, e.pos)) : m), Infinity);
   const deferToForegroundEscape = fgEscaping && !isCreeperFuse && nearestThreatDist > 2.5;
-  if ((plan.disposition === 'fight' || fuseControlledForEncounter || escapeNeedsEncounter) && driver.autoDefend && !inCombat && !deferToForegroundEscape) {
+  const inWaterNow = Boolean(bot.entity?.isInWater || driver.terrain().at(pos).isWater);
+  const ownerGuard = evaluateOwnerGuard({
+    driver, session: s, bot, entities, defs: driver.data.entitiesByName, hasWeapon: kit.hasWeapon, now: threatSample.sampleAt,
+  });
+  const proactiveTarget = ownerGuard.active ? null : selectProactiveIdleTarget({
+    driver, bot, entities, defs: driver.data.entitiesByName, hasWeapon: kit.hasWeapon, foregroundActive: Boolean(foregroundActive), inWater: inWaterNow,
+  });
+  const rangedCapable = Boolean(kit.hasRangedWeapon && kit.hasAmmo);
+  if (ownerGuard.active && ownerGuard.target && driver.autoDefend && !inCombat && !deferToForegroundEscape && !isCreeperFuse) {
+    const gt = ownerGuard.target;
+    add(T.COMBAT_DEFENSE, 'mc.attack',
+      {
+        entityId: gt.id, target: gt.name, mode: 'auto',
+        radius: Math.min(32, Math.max(12, Math.ceil(distance(pos, gt.pos) + 4))),
+        maxHits: 12, timeoutMs: 8000,
+      },
+      {
+        targetId: gt.id,
+        target: gt.name,
+        targetPos: gt.pos,
+        reason: ownerGuard.reason,
+        ownerDefense: true,
+        bypassWorkLeash: true,
+        ...(rangedCapable && { rangedCapable: true }),
+        ...(ownerGuard.lifeSaving && { lifeSaving: true }),
+      });
+  } else if ((plan.disposition === 'fight' || fuseControlledForEncounter || escapeNeedsEncounter || (!foregroundActive && proactiveTarget && !isEscapePlan && !isCreeperFuse)) &&
+      driver.autoDefend && !inCombat && !deferToForegroundEscape) {
     const target =
       entities.find(e => e.id === plan.targetId) ??
       entities.find(e => e.fusing) ??
       entities.find(e => recent.has(e.id)) ??
-      entities.find(e => !isPlayerEntity(e) && !isNonCombatEntity(e) && (e.hasLineOfSight === true || distance(pos, e.pos) <= 6));
+      entities.find(e => !isPlayerEntity(e) && !isNonCombatEntity(e) && (e.hasLineOfSight === true || distance(pos, e.pos) <= 6)) ??
+      proactiveTarget ?? undefined;
+    const isProactiveOnly = Boolean(!foregroundActive && proactiveTarget && target === proactiveTarget && plan.disposition !== 'fight');
     if (target && !isPlayerEntity(target) && !isNonCombatEntity(target) &&
         !(target.name === 'ender_dragon' && (foregroundActive || distance(pos, target.pos) > 6)) &&
-        (target.hasLineOfSight === true || recent.has(target.id) || target.fusing || escapeNeedsEncounter) && foregroundCalmGate(target)) {
-      const rangedCapable = Boolean(kit.hasRangedWeapon && kit.hasAmmo);
+        (isProactiveOnly || target.hasLineOfSight === true || recent.has(target.id) || target.fusing || escapeNeedsEncounter) &&
+        (isProactiveOnly || foregroundCalmGate(target))) {
       add(T.COMBAT_DEFENSE, 'mc.attack',
         {
           entityId: target.id, target: target.name, mode: 'auto',
@@ -321,7 +358,9 @@ export function applyReflexDefensePlan(
         {
           targetId: target.id,
           target: target.name,
-          reason: plan.reason ?? undefined,
+          targetPos: target.pos,
+          reason: isProactiveOnly ? 'proactive_hostile_clear' : (plan.reason ?? undefined),
+          ...(!foregroundActive && { bypassWorkLeash: true }),
           ...(rangedCapable && { rangedCapable: true }),
           ...((escapeNeedsEncounter || fuseControlledForEncounter) && { lifeSaving: true }),
         });

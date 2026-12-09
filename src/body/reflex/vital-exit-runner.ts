@@ -176,6 +176,7 @@ export async function runSelectedVitalExit(
     return result(false, 'no_escape');
   };
   let treading = false;
+  if (driver.session) driver.session.navActive = true;
   try {
     guard();
     if (plan.requiresSneak) executor.control('sneak', true);
@@ -281,6 +282,13 @@ export async function runSelectedVitalExit(
     if (deadlineTimer) clearTimeout(deadlineTimer);
     op.signal?.removeEventListener?.('abort', onParentAbort);
     bot.off?.('forcedMove', forced);
-    executor.clear();
+    if (driver.session) driver.session.navActive = false;
+    const keepBuoyancy = Boolean(
+      hazard === 'drowning' && !plan.requiresSneak &&
+      !op.signal?.aborted && !localAbort.signal.aborted &&
+      driver.epoch === op.epoch && executor.canKeepWaterBuoyancy(),
+    );
+    executor.clear(keepBuoyancy ? { keepWaterBuoyancy: true, descend: false } : undefined);
+    if (keepBuoyancy && driver.session) driver.session.buoyancyOwnsJump = true;
   }
 }

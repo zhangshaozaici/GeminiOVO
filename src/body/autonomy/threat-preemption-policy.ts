@@ -118,6 +118,7 @@ export interface ClassifyThreatPreemptionInput {
   impacts?: readonly CombatImpact[] | null;
   projectiles?: readonly HostileProjectileLike[] | readonly unknown[] | unknown | null;
   withinLeash?: boolean;
+  ownerThreat?: 'under_attack' | 'close_threat' | null;
   now?: number;
 }
 
@@ -167,6 +168,13 @@ export function classifyThreatPreemption(input: ClassifyThreatPreemptionInput = 
   const isRanged = Boolean(input.isRanged ?? contact?.profile?.ranged ?? entity?.isRanged);
   const entityId = entity?.id ?? null;
 
+  if (input.ownerThreat === 'under_attack') {
+    return { level: 'IMMEDIATE_LETHAL', allowForegroundPreempt: true, reason: 'owner_under_attack' };
+  }
+  if (input.ownerThreat === 'close_threat') {
+    return { level: 'ACTIVE_ENGAGEMENT', allowForegroundPreempt: true, reason: 'owner_close_threat' };
+  }
+
   const hasCreeperFuse = Boolean(
     (fusing && dist <= 7) ||
     input.impacts?.some((imp) => imp.kind === 'creeper_fuse' && (entityId == null || imp.source?.entity?.id === entityId)),
@@ -207,7 +215,7 @@ export function classifyThreatPreemption(input: ClassifyThreatPreemptionInput = 
     return { level: 'ACTIVE_ENGAGEMENT', allowForegroundPreempt: true, reason: 'ranged_aiming' };
   }
 
-  if (!isRanged && dist <= 6 && losConfirmed && dy <= 3) {
+  if (!isRanged && dist <= 7.5 && losConfirmed && dy <= 3) {
     return { level: 'ACTIVE_ENGAGEMENT', allowForegroundPreempt: true, reason: 'close_melee_closing' };
   }
 

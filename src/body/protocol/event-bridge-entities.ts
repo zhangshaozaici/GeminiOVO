@@ -1,4 +1,5 @@
-import { ENTITY_METADATA_1201, readEntityMetadata1201 } from '../../contracts/index.js';
+import { ENTITY_METADATA_1201, isEntityTamed, readEntityMetadata1201 } from '../../contracts/index.js';
+import { isNonCombatEntity, isPlayerEntity } from '../../policy/entity-policy.js';
 import { RANGED_DAMAGE_TYPES } from '../combat/projectile-763.js';
 import { safeDroppedItem } from '../inventory/player-slots.js';
 import { itemVariantKey } from '../inventory/capacity.js';
@@ -29,10 +30,52 @@ interface DropRecord {
 
 export function bindEntityAndCombatEvents(ctx: BridgeBindContext): void {
   const { driver, reflexObserver, session: s, bot, channel, proto, on, event, sendReflex } = ctx;
+  let lastOwnerUnderAttackEventAt = -Infinity;
+  const isProjectileEnt = (e: EntityLike | null | undefined) =>
+    Boolean(e && (e.type === 'projectile' || /arrow|trident|fireball|potion|firework|llama_spit/i.test(e.name ?? '')));
+  const resolveBoundOwner = (rawVictim: unknown) => {
+    const v = asRecord(rawVictim) as EntityLike | null;
+    if (!v || v === bot.entity || !isPlayerEntity(v)) return null;
+    const name = v.username ?? v.name ?? null;
+    const uuid = v.uuid ?? (name ? bot.players?.[name]?.uuid ?? null : null);
+    return driver.ownerRegistry?.isOwner({ name, uuid }) ? { entity: v, name } : null;
+  };
+  const recordOwnerAttacker = (ownerId: number | null, ownerName: string | null, rawAttacker: unknown, now: number) => {
+    const ent = asRecord(rawAttacker) as EntityLike | null;
+    if (!ent || ent.isValid === false || isProjectileEnt(ent)) return null;
+    const attId = typeof ent.id === 'number' ? ent.id : null;
+    if (attId == null || attId === bot.entity?.id || isPlayerEntity(ent) || isNonCombatEntity(ent) || isEntityTamed(ent)) return null;
+    for (const [k, rec] of s.ownerAttackers) {
+      if (now - rec.at > 10_000) s.ownerAttackers.delete(k);
+    }
+    if (s.ownerAttackers.has(attId)) s.ownerAttackers.delete(attId);
+    while (s.ownerAttackers.size >= 32) {
+      const oldest = s.ownerAttackers.keys().next().value;
+      if (oldest === undefined) break;
+      s.ownerAttackers.delete(oldest);
+    }
+    s.ownerAttackers.set(attId, { at: now, ownerId, ownerName, entity: ent });
+    reflexObserver.markRelated(ent);
+    return ent;
+  };
 
   on(bot, 'entityHurt', (victim: unknown, source: unknown) => {
     if (victim === bot.entity) reflexObserver.markRelated(source as EntityLike);
     else if (source === bot.entity) reflexObserver.markRelated(victim as EntityLike);
+    else {
+      const owner = resolveBoundOwner(victim);
+      if (owner) {
+        const now = Date.now();
+        s.lastOwnerDamageAt = now;
+        const srcEnt = asRecord(source) as EntityLike | null;
+        const sid = srcEnt ? (srcEnt.shooterId ?? srcEnt.ownerId) : null;
+        const resolved = srcEnt && isProjectileEnt(srcEnt)
+          ? (typeof sid === 'number' || typeof sid === 'string' ? bot.entities?.[sid] : null)
+          : srcEnt;
+        recordOwnerAttacker(typeof owner.entity.id === 'number' ? owner.entity.id : null, owner.name, resolved, now);
+        sendReflex();
+      }
+    }
   });
 
   on(channel, 'damage_event', (rawP: unknown) => {
@@ -55,6 +98,36 @@ export function bindEntityAndCombatEvents(ctx: BridgeBindContext): void {
         setBoundedEntityDamageAt(s.entityLastDamageAt, cause, now);
         const attacker = bot.entities?.[cause];
         if (attacker) { s.attackers.set(cause, { entity: attacker, at: now }); reflexObserver.markRelated(attacker); }
+      }
+    } else if (entityId != null) {
+      const owner = resolveBoundOwner(bot.entities?.[entityId]);
+      if (owner) {
+        s.lastOwnerDamageAt = now;
+        const causeEnt = cause != null ? bot.entities?.[cause] : null;
+        const directEnt = direct != null ? bot.entities?.[direct] : null;
+        let attackerCandidate = causeEnt && !isProjectileEnt(causeEnt) ? causeEnt : null;
+        if (!attackerCandidate && directEnt) {
+          if (isProjectileEnt(directEnt)) {
+            const sid = directEnt.shooterId ?? directEnt.ownerId;
+            if (typeof sid === 'number' || typeof sid === 'string') attackerCandidate = bot.entities?.[sid] ?? null;
+          } else {
+            attackerCandidate = directEnt;
+          }
+        }
+        const recorded = recordOwnerAttacker(entityId, owner.name, attackerCandidate, now);
+        sendReflex();
+        if (now - lastOwnerUnderAttackEventAt >= 8000) {
+          lastOwnerUnderAttackEventAt = now;
+          const ownerPos = owner.entity.position, botPos = bot.entity?.position;
+          event('environment', {
+            type: 'owner_under_attack',
+            player: owner.name ?? 'owner',
+            ownerId: entityId,
+            attackerId: recorded?.id ?? null,
+            attackerName: recorded?.name ?? null,
+            distance: ownerPos && botPos ? Number(distance(ownerPos, botPos).toFixed(2)) : null,
+          });
+        }
       }
     }
     const rangedType = Boolean(type && RANGED_DAMAGE_TYPES.has(type));
@@ -220,7 +293,7 @@ export function bindEntityAndCombatEvents(ctx: BridgeBindContext): void {
   on(channel, 'update_attributes', onAttributes);
 
   const removed = (id: number, uuid: string | null | undefined) => {
-    s.attackers.delete(id); s.relatedEntityIds.delete(id);
+    s.attackers.delete(id); s.ownerAttackers.delete(id); s.relatedEntityIds.delete(id);
     if (s.entitySpawnKeys.delete(id)) s.entitySpawnSeq++;
     s.cachedLosById.delete(id); s.entityLastDamageAt.delete(id);
     s.attributedDrops.delete(id);

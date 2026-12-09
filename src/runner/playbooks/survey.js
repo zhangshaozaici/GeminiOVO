@@ -141,7 +141,7 @@ async function findPens(animals, mc, helpers, snap) {
   }));
 }
 
-function describeWork(entries, kind, origin, helpers) {
+function describeWork(entries, kind, origin, helpers, aquatic = false) {
   const workOp = kind === 'ores' || kind === 'work_face' ? 'dig' : 'use';
   return entries.flatMap((entry) => {
     const pos = entry.samplePos ?? entry.pos;
@@ -154,7 +154,7 @@ function describeWork(entries, kind, origin, helpers) {
       ...(kind === 'stations' && { stationPos: pos }),
       ...(kind === 'chests' && { chestPos: pos }),
     }];
-  }).sort((a, b) => b.score - a.score);
+  }).sort((a, b) => (aquatic ? 0 : helpers.exposureTier(a) - helpers.exposureTier(b)) || (b.score - a.score) || ((a.distance ?? 0) - (b.distance ?? 0)));
 }
 
 const queryCoverage = (found, tactical) => found?.coverage ??
@@ -246,129 +246,118 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
   const cluster = params.cluster ?? (kind === 'blocks');
   const checkHazards = params.avoidHazards ?? params.checkHazards ?? true;
   const selector = kind === 'blocks' && !params.targets && !params.names ? helpers.stripNs(params.target ?? params.name) : '';
-  if (['chests', 'containers', 'stations'].includes(kind) || ['#containers', '#stations'].includes(selector) || (selector && helpers.isStorageContainerBlock(selector))) {
+  const h = helpers;
+  const bFilt = { ...(params.yMin !== undefined && { yMin: params.yMin }), ...(params.yMax !== undefined && { yMax: params.yMax }), ...(params.props !== undefined && { props: params.props }) };
+  const hasDry = (r) => r.candidates.length > 0 && (!r.dryExhausted || r.candidates.some((c) => h.exposureTier(c) === 0));
+  const canRoam = (s) => params.roam === true && !params.inspect && kind !== 'drops' && kind !== 'recipes' && (!params.origin || (s?.pos && h.dist3(s.pos, params.origin) <= 12));
+  const roamWrap = async (snap, res, onHop, okFn) => {
+    if (!canRoam(snap) || okFn(res)) return { snap, res };
+    const rm = await h.roamFrontier({ mc, helpers: h, snap, radius, maxHops: params.maxHops ?? 3, route: 'safe', maxBreak: 0, maxPlace: 0, budget: ctx.budget, probe: async (s) => { const r = await onHop(s); return { found: okFn(r), r }; } });
+    const out = rm.probeResult?.r?.candidates?.length ? rm.probeResult.r : res;
+    const roamed = { hops: rm.hops, visitedSectorsCount: rm.visitedSectorsCount, movedDistance: rm.movedDistance, stopReason: rm.stopReason };
+    return rm.effects === 'unknown'
+      ? { snap: rm.snap, res: { ...out, status: 'escalate', reason: 'unconfirmed_effect', effects: 'unknown', roamed }, done: true }
+      : { snap: rm.snap, res: { ...out, ...(rm.paused && { status: 'checkpoint', reason: 'paused_by_reflex' }), roamed }, done: rm.paused };
+  };
+  const findDry = async (opts, aq, pre) => {
+    let f = pre ?? await mc.find({ ...opts, exposedOnly: params.exposedOnly ?? (aq ? 'open_face' : 'open_air') }), dryExhausted = false;
+    if (params.exposedOnly === undefined && !aq && !(Array.isArray(f) ? f : f?.matches ?? []).length) {
+      dryExhausted = true; f = await mc.find({ ...opts, exposedOnly: 'open_face' });
+    }
+    return { found: f, list: Array.isArray(f) ? f : (f?.recipes ?? f?.matches ?? []), dryExhausted };
+  };
+  if (['chests', 'containers', 'stations'].includes(kind) || ['#containers', '#stations'].includes(selector) || (selector && h.isStorageContainerBlock(selector))) {
     const snap = await mc.observe({ what: 'state' });
-    return scanContainers(params, ctx, snap, params.origin ?? snap.pos, radius, limit, kind, selector);
+    const res = await scanContainers(params, ctx, snap, params.origin ?? snap.pos, radius, limit, kind, selector);
+    return (await roamWrap(snap, res, (s) => scanContainers(params, ctx, s, s.pos, radius, limit, kind, selector), (r) => r.status !== 'ok' || r.candidates.length > 0)).res;
   }
-  const deathSnap = (params.deathPos || ctx?.runtimeCtx?.lastDeathHint) && kind === 'drops' ? await mc.observe({ what: 'state' }) : null;
-  if (deathSnap && kind === 'drops') {
-    const deathHint = ctx?.runtimeCtx?.lastDeathHint ?? deathSnap?.lastDeathHint ?? null;
-    if (!params.deathPos && deathHint?.dimension && deathSnap?.dimension && deathHint.dimension !== deathSnap.dimension) {
+  const dSnap = (params.deathPos || ctx?.runtimeCtx?.lastDeathHint) && kind === 'drops' ? await mc.observe({ what: 'state' }) : null;
+  if (dSnap) {
+    const dHint = ctx?.runtimeCtx?.lastDeathHint ?? dSnap?.lastDeathHint ?? null;
+    if (!params.deathPos && dHint?.dimension && dSnap?.dimension && dHint.dimension !== dSnap.dimension) {
       return { status: 'escalate', playbook: 'survey', kind, count: 0, candidates: [], reason: 'death_in_other_dimension' };
     }
-    if (params.deathPos && (!deathSnap.pos || helpers.dist3(deathSnap.pos, params.deathPos) > radius)) {
+    if (params.deathPos && (!dSnap.pos || h.dist3(dSnap.pos, params.deathPos) > radius)) {
       return { status: 'escalate', playbook: 'survey', kind, count: 0, candidates: [], reason: 'not_at_death_site' };
     }
   }
-
   if (['site', 'shelter', 'animals', 'pens', 'villagers', 'ores', 'work_face', 'fluids'].includes(kind)) {
-    const snap = await mc.observe({ what: 'state' });
-    const origin = params.origin ?? snap.pos;
-    /** @type {Record<string, any>} */
-    const result = { status: 'ok', playbook: 'survey', kind, stateSummary: helpers.summarizeState(snap) };
-    let candidates;
-    if (kind === 'site') {
-      const site = await surveySite(params, ctx, snap, radius);
-      if (site) result.site = site;
-      candidates = site ? [{ kind: 'site', pos: site.anchor, anchor: site.anchor, flatness: site.flatness, waterDistance: site.waterDistance }] : [];
-    } else if (kind === 'shelter') {
-      candidates = await findOpenings(mc, helpers, snap, origin, radius);
-    } else if (['animals', 'pens', 'villagers'].includes(kind)) {
-      const entities = await mc.find({ kind: 'entities', category: 'passive', ...(params.name || kind === 'villagers' ? { name: params.name ?? 'villager' } : {}), origin, radius, limit: Math.max(32, limit) });
-      const matches = entities.filter((e) => e.pos && (kind === 'villagers' || FARM_ANIMALS.has(e.name)));
-      candidates = kind === 'pens' ? await findPens(matches, mc, helpers, snap) : matches.map((e) => ({
-        ...e, kind: kind === 'villagers' ? 'villager' : 'animal', entityId: e.id, approach: { entityId: e.id, intent: 'escort' },
-      }));
-    } else {
-      const names = kind === 'fluids' ? [params.name ?? 'water', ...(!params.name ? ['lava'] : [])] : resolveBlockNames(params, helpers);
-      const found = await mc.find({
-        kind: 'blocks', names, origin, radius, limit, exposedOnly: params.exposedOnly ?? 'open_face',
-        cluster: params.cluster ?? (kind === 'ores' || kind === 'work_face'),
-        ...(kind === 'fluids' ? { props: { level: 0 } } : (params.props && { props: params.props })),
-        ...(params.yMin !== undefined && { yMin: params.yMin }),
-        ...(params.yMax !== undefined && { yMax: params.yMax }),
-      });
-      candidates = describeWork(Array.isArray(found) ? found : found?.matches ?? [], kind, origin, helpers);
-      result.coverage = queryCoverage(found, ctx.tactical);
-    }
-    return { ...result, count: candidates.length, candidates: candidates.slice(0, Math.min(8, limit)) };
+    const scanSp = async (s) => {
+      const origin = (params.origin && s === s0) ? params.origin : s.pos;
+      const result = { status: 'ok', playbook: 'survey', kind, stateSummary: h.summarizeState(s) };
+      let cands;
+      if (kind === 'site') {
+        const site = await surveySite(params, ctx, s, radius);
+        if (site) result.site = site;
+        cands = site ? [{ kind: 'site', pos: site.anchor, anchor: site.anchor, flatness: site.flatness, waterDistance: site.waterDistance }] : [];
+      } else if (kind === 'shelter') {
+        cands = await findOpenings(mc, h, s, origin, radius);
+      } else if (['animals', 'pens', 'villagers'].includes(kind)) {
+        const ents = await mc.find({ kind: 'entities', category: 'passive', ...(params.name || kind === 'villagers' ? { name: params.name ?? 'villager' } : {}), origin, radius, limit: Math.max(32, limit) });
+        const ms = ents.filter((e) => e.pos && (kind === 'villagers' || FARM_ANIMALS.has(e.name)));
+        cands = kind === 'pens' ? await findPens(ms, mc, h, s) : ms.map((e) => ({
+          ...e, kind: kind === 'villagers' ? 'villager' : 'animal', entityId: e.id, approach: { entityId: e.id, intent: 'escort' },
+        }));
+      } else {
+        const names = kind === 'fluids' ? [params.name ?? 'water', ...(!params.name ? ['lava'] : [])] : resolveBlockNames(params, h);
+        const aq = kind === 'fluids' || h.isAquaticTarget(names);
+        const q = await findDry({ kind: 'blocks', names, origin, radius, limit, cluster: params.cluster ?? (kind === 'ores' || kind === 'work_face'), ...(kind === 'fluids' ? { props: { level: 0 } } : bFilt) }, aq);
+        if (q.dryExhausted) result.dryExhausted = true;
+        cands = describeWork(q.list, kind, origin, h, aq);
+        result.coverage = queryCoverage(q.found, ctx.tactical);
+      }
+      return { ...result, count: cands.length, candidates: cands.slice(0, Math.min(8, limit)) };
+    };
+    const s0 = await mc.observe({ what: 'state' });
+    return (await roamWrap(s0, await scanSp(s0), scanSp, (r) => kind === 'fluids' || hasDry(r))).res;
   }
 
   /** @type {Record<string, any>} */
-  const findOpts = {
-    kind,
-    radius,
-    limit,
-    ...(params.exposedOnly !== undefined && { exposedOnly: params.exposedOnly }),
-    ...((params.origin ?? params.deathPos) && { origin: params.origin ?? params.deathPos }),
+  const fOpts = { kind, radius, limit, ...(params.exposedOnly !== undefined && { exposedOnly: params.exposedOnly }), ...((params.origin ?? params.deathPos) && { origin: params.origin ?? params.deathPos }) };
+  let aqBlk = false;
+  if (kind === 'blocks') {
+    const names = resolveBlockNames(params, h);
+    aqBlk = h.isAquaticTarget(names);
+    if (names.length === 1) fOpts.name = names[0]; else fOpts.names = names;
+    Object.assign(fOpts, { cluster: Boolean(cluster), ...(params.exposedOnly === undefined && !aqBlk && { exposedOnly: 'open_air' }), ...bFilt });
+  } else if (kind === 'entities') { if (params.name) fOpts.name = params.name; if (params.category) fOpts.category = params.category; }
+  else if (kind === 'drops' && params.name) fOpts.name = params.name;
+  else if (kind === 'recipes') { if (params.name) fOpts.name = params.name; if (params.useTable !== undefined) fOpts.useTable = params.useTable; }
+
+  let [snap, f0, scan] = await Promise.all([dSnap ?? mc.observe({ what: 'state' }), mc.find(fOpts), params.includeScan ? mc.observe({ what: 'scan', radius: 12 }) : Promise.resolve(null)]);
+  const mkList = async (s, pre) => {
+    const q = kind === 'blocks' ? await findDry({ ...fOpts, ...(!pre && { origin: s.pos }) }, aqBlk, pre) : { found: pre ?? await mc.find({ ...fOpts, origin: s.pos }), list: null, dryExhausted: false };
+    const list = (q.list ?? (Array.isArray(q.found) ? q.found : q.found?.recipes ?? q.found?.matches ?? [])).map((e) => {
+      const p = e.samplePos ?? e.pos ?? e.center ?? null, { nbt, ...compact } = e;
+      return { ...(kind === 'drops' && dSnap ? compact : e), ...(kind === 'blocks' && { score: scoreCandidate(e) }), ...(p && { pos: p }) };
+    });
+    if (kind === 'blocks') list.sort((a, b) => (aqBlk ? 0 : h.exposureTier(a) - h.exposureTier(b)) || (b.score - a.score) || ((a.distance ?? 0) - (b.distance ?? 0)));
+    return { candidates: list, count: list.length, dryExhausted: q.dryExhausted, coverage: kind === 'blocks' ? queryCoverage(q.found, ctx.tactical) : q.found?.coverage };
   };
+  const rw = await roamWrap(snap, await mkList(snap, f0), (s) => mkList(s, null), (st) => (kind !== 'blocks' && kind !== 'entities') || (kind === 'blocks' ? hasDry(st) : st.candidates.length > 0));
+  if (rw.done) return { playbook: 'survey', kind, ...rw.res, candidates: rw.res.candidates.slice(0, Math.min(8, rw.res.candidates.length)) };
+  snap = rw.snap;
+  const { candidates: scored, coverage, dryExhausted, roamed = null } = rw.res;
 
-  if (kind === 'blocks') {
-    const names = resolveBlockNames(params, helpers);
-    if (names.length === 1) findOpts.name = names[0];
-    else findOpts.names = names;
-    findOpts.cluster = Boolean(cluster);
-    if (params.yMin !== undefined) findOpts.yMin = params.yMin;
-    if (params.yMax !== undefined) findOpts.yMax = params.yMax;
-    if (params.props !== undefined) findOpts.props = params.props;
-  } else if (kind === 'entities') {
-    if (params.name) findOpts.name = params.name;
-    if (params.category) findOpts.category = params.category;
-  } else if (kind === 'drops') {
-    if (params.name) findOpts.name = params.name;
-  } else if (kind === 'recipes') {
-    if (params.name) findOpts.name = params.name;
-    if (params.useTable !== undefined) findOpts.useTable = params.useTable;
-  }
-
-  const [snap, found, scan] = await Promise.all([
-    deathSnap ?? mc.observe({ what: 'state' }),
-    mc.find(findOpts),
-    params.includeScan ? mc.observe({ what: 'scan', radius: 12 }) : Promise.resolve(null),
-  ]);
-
-  const coverage = kind === 'blocks' ? queryCoverage(found, ctx.tactical) : found?.coverage;
-  const rawList = Array.isArray(found) ? found : (found?.recipes ?? []);
-  const scored = rawList.map((entry) => {
-    const pos = entry.samplePos ?? entry.pos ?? entry.center ?? null;
-    const { nbt, ...compact } = entry;
-    return {
-      ...(kind === 'drops' && deathSnap ? compact : entry),
-      ...(kind === 'blocks' && { score: scoreCandidate(entry) }),
-      ...(pos && { pos }),
-    };
-  });
-
-  if (kind === 'blocks') {
-    scored.sort((a, b) => (b.score - a.score) || ((a.distance ?? 0) - (b.distance ?? 0)));
-  }
-
-  let topHazard = null;
+  let topHaz = null;
   if (checkHazards !== false && kind === 'blocks' && scored.length > 0 && snap?.pos) {
-    const top = scored[0];
-    const p = top.samplePos ?? top.pos;
-    if (p && helpers.dist3(snap.pos, p) <= 42) {
-      const box = await mc.observe({
-        what: 'box',
-        min: { x: Math.floor(p.x) - 2, y: Math.floor(p.y) - 2, z: Math.floor(p.z) - 2 },
-        max: { x: Math.floor(p.x) + 2, y: Math.floor(p.y) + 2, z: Math.floor(p.z) + 2 },
-      });
-      const grid = helpers.decodeBox(box);
-      const lavaCount = grid.findCells((b) => b === 'lava' || b === 'flowing_lava').length;
-      const waterCount = grid.findCells((b) => b === 'water' || b === 'flowing_water').length;
-      topHazard = {
-        safeToBreakSample: helpers.isSafeToBreak(grid, Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)),
-        lavaCount,
-        waterCount,
+    const top = scored[0], p = top.samplePos ?? top.pos;
+    if (p && h.dist3(snap.pos, p) <= 42) {
+      const fp = h.floorPos(p);
+      const grid = h.decodeBox(await mc.observe({ what: 'box', min: { x: fp.x - 2, y: fp.y - 2, z: fp.z - 2 }, max: { x: fp.x + 2, y: fp.y + 2, z: fp.z + 2 } }));
+      topHaz = {
+        safeToBreakSample: h.isSafeToBreak(grid, fp.x, fp.y, fp.z),
+        lavaCount: grid.findCells((b) => b === 'lava' || b === 'flowing_lava').length,
+        waterCount: grid.findCells((b) => b === 'water' || b === 'flowing_water').length,
       };
     }
   }
 
-  let containers;
+  let conts;
   if (params.includeContainers) {
     const nearby = await scanContainers({ inspect: params.inspect }, ctx, snap, params.origin ?? snap.pos, radius, limit, 'containers');
     if (nearby.status !== 'ok') return nearby;
-    containers = nearby.candidates;
+    conts = nearby.candidates;
   }
   return {
     status: 'ok',
@@ -376,11 +365,13 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
     kind,
     count: scored.length,
     candidates: scored.slice(0, Math.min(8, scored.length)),
-    ...(containers && { containers }),
-    ...(deathSnap && { dropStatus: scored.length ? 'observed' : 'none_observed' }),
+    ...(dryExhausted && { dryExhausted: true }),
+    ...(roamed && { roamed }),
+    ...(conts && { containers: conts }),
+    ...(dSnap && { dropStatus: scored.length ? 'observed' : 'none_observed' }),
     ...(coverage && { coverage }),
-    ...(topHazard && { topHazard }),
+    ...(topHaz && { topHazard: topHaz }),
     ...(scan?.hazards && { nearbyHazards: scan.hazards.counts }),
-    stateSummary: helpers.summarizeState(snap),
+    stateSummary: h.summarizeState(snap),
   };
 }

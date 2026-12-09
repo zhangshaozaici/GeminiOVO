@@ -136,7 +136,7 @@ test('13 orthogonal V5 capabilities enforce API_VERSION 2.0.0, prototype/V4 reje
   assert.match(getCapability('mc.observe').returns, /\bBoxResult\b/);
   assert.match(getCapability('mc.observe').returns, /\bWindowSnapshot\b/);
   assert.match(getCapability('mc.find').params.find((p) => p.name === 'name').description, /#beds/);
-  assert.equal(getCapability('mc.find').params.find((p) => p.name === 'exposedOnly').type, 'boolean|"open_face"');
+  assert.equal(getCapability('mc.find').params.find((p) => p.name === 'exposedOnly').type, 'boolean|"open_face"|"open_air"');
   assert.match(getCapability('mc.use').signature, /"tap"\|"hold"\|"release"\|"cancel"\|"fire"/);
   assert.match(getCapability('mc.attack').signature, /mode\?:\s*"melee"\|"ranged"\|"auto"/);
   assert.equal(getCapability('mc.attack').params.find((p) => p.name === 'mode').default, 'melee');

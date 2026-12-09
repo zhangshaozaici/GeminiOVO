@@ -121,6 +121,9 @@ export interface DigRunOptions {
   softYieldSignal?: AbortSignal | null;
   onTransition?: ((next: DigState, session: DigSessionHandle) => void) | null;
   confirmTimeoutMs?: number | null;
+  emergencyBreath?: boolean;
+  allowSlowDig?: boolean;
+  maxMidDigMs?: number;
 }
 
 export interface Dig763Controller {
@@ -142,18 +145,10 @@ interface RaycastHitLike {
 }
 
 function toCellPos(pos: Vec3Like): { x: number; y: number; z: number } {
-  return {
-    x: Math.floor(pos.x),
-    y: Math.floor(pos.y),
-    z: Math.floor(pos.z),
-  };
+  return { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
 }
-
 function sameBlockPos(a: Vec3Like | null | undefined, b: Vec3Like | null | undefined): boolean {
-  return Boolean(a && b) &&
-    Math.floor(a!.x) === Math.floor(b!.x) &&
-    Math.floor(a!.y) === Math.floor(b!.y) &&
-    Math.floor(a!.z) === Math.floor(b!.z);
+  return Boolean(a && b) && Math.floor(a!.x) === Math.floor(b!.x) && Math.floor(a!.y) === Math.floor(b!.y) && Math.floor(a!.z) === Math.floor(b!.z);
 }
 
 function normalToFace(digFace: Vec3Like | null | undefined): number {
@@ -863,12 +858,19 @@ export function createDig763Controller(bot: MineflayerBotLike, options: Dig763Op
           mediumCheckTimer = setTimeout(() => {
             mediumCheckTimer = null;
             if (state !== DIG_STATES.STARTED) return;
-            const curNotOnGround = bot.entity?.onGround === false;
+      const curNotOnGround = bot.entity?.onGround === false;
             const curInWater = isWaterBlock(getEyeBlock ? getEyeBlock.call(bot) : undefined);
-            if ((curNotOnGround && !initialNotOnGround) || (curInWater && !initialInWater)) {
+            const newlySubmerged = curInWater && !initialInWater;
+            if ((curNotOnGround && !initialNotOnGround) || newlySubmerged) {
               initialNotOnGround = initialNotOnGround || curNotOnGround;
               initialInWater = initialInWater || curInWater;
               const recomputed = typeof bot.digTime === 'function' ? bot.digTime(block) : computeDigTime(block);
+              const maxMid = typeof runOpts.maxMidDigMs === 'number' && Number.isFinite(runOpts.maxMidDigMs) ? runOpts.maxMidDigMs : 3500;
+              const oxMs = typeof bot.oxygenLevel === 'number' && Number.isFinite(bot.oxygenLevel) ? bot.oxygenLevel * 1000 : Infinity;
+              if (newlySubmerged && !runOpts.emergencyBreath && !runOpts.allowSlowDig && Number.isFinite(recomputed) && (recomputed > maxMid || oxMs < recomputed + 1500)) {
+                cancel('submerged_mid_dig');
+                return;
+              }
               if (Number.isFinite(recomputed) && recomputed > plannedDelayMs) {
                 plannedDelayMs = Math.min(recomputed, plannedDelayMs * 5 + 200);
                 const rem = Math.max(50, plannedDelayMs - (performance.now() - startedAtMono));
@@ -1042,19 +1044,9 @@ export function createDig763Controller(bot: MineflayerBotLike, options: Dig763Op
   }
 
   return {
-    get ackWatermark() {
-      return ackWatermark;
-    },
-    get activeSession() {
-      return activeStartedSession;
-    },
-    startDig,
-    dig,
-    stopDigging,
-    canDigBlock,
-    digTime: computeDigTime,
-    getBlockAtEyeLevel,
-    destroy,
+    get ackWatermark() { return ackWatermark; },
+    get activeSession() { return activeStartedSession; },
+    startDig, dig, stopDigging, canDigBlock, digTime: computeDigTime, getBlockAtEyeLevel, destroy,
   };
 }
 

@@ -224,15 +224,15 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
     dedupKey: 'none',
     recoverable: true,
     sideEffects: 'none',
-    signature: 'mc.find(opts: { kind: "blocks"|"entities"|"drops"|"recipes"; name?: string; names?: string[]; radius?: number; limit?: number; exposedOnly?: boolean|"open_face"; useTable?: boolean; yMin?: number; yMax?: number; origin?: Point; props?: Record<string, string|number|boolean>; cluster?: boolean; category?: "hostile"|"passive"|"player"; username?: string }): Promise<FindResult>',
+    signature: 'mc.find(opts: { kind: "blocks"|"entities"|"drops"|"recipes"; name?: string; names?: string[]; radius?: number; limit?: number; exposedOnly?: boolean|"open_face"|"open_air"; useTable?: boolean; yMin?: number; yMax?: number; origin?: Point; props?: Record<string, string|number|boolean>; cluster?: boolean; category?: "hostile"|"passive"|"player"; username?: string }): Promise<FindResult>',
     summary: 'Search loaded chunks for blocks (single, multi-name, #tags, property filter, or clustered veins), nearby entities, ground drops, or craftable recipes without moving.',
     params: [
       { name: 'kind', type: '"blocks"|"entities"|"drops"|"recipes"', required: true, description: 'What kind of world/recipe object to search.' },
       { name: 'name', type: 'string', required: false, default: undefined, description: 'Target registry name or #tag (#ores, #logs, #fluids, #stations, #beds).' },
-      { name: 'names', type: 'string[]', required: false, default: undefined, description: 'List of 1..16 block names or #tags (#ores, #logs, #fluids, #stations, #beds; mutually exclusive with name).' },
+      { name: 'names', type: 'string[]', required: false, default: undefined, description: '1..16 block names or #tags (exclusive with name).' },
       { name: 'radius', type: 'number', required: false, default: 24, description: 'Search radius within loaded chunks (1..96).' },
       { name: 'limit', type: 'number', required: false, default: 16, description: 'Maximum matches (1..128).' },
-      { name: 'exposedOnly', type: 'boolean|"open_face"', required: false, default: false, description: 'For blocks: true keeps legacy check (>=1 exposed non-opaque face); "open_face" selects blocks with >=1 neighbor cell whose collision face is open (water/kelp/seagrass do not block a work face; lava/unknown cells are excluded).' },
+      { name: 'exposedOnly', type: 'boolean|"open_face"|"open_air"', required: false, default: false, description: 'true: non-opaque face; "open_face": open face (incl. water); "open_air": open air face (excl. water).' },
       { name: 'useTable', type: 'boolean', required: false, default: true, description: 'For recipes: include recipes needing nearby crafting_table.' },
       { name: 'yMin', type: 'number', required: false, default: undefined, description: 'Optional minimum Y bound for block search (-64..320).' },
       { name: 'yMax', type: 'number', required: false, default: undefined, description: 'Optional maximum Y bound for block search (-64..320).' },
@@ -268,8 +268,8 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
       const useTable = opts.useTable ?? true;
       assertIntRange(radius, 'radius', 1, 96);
       assertIntRange(limit, 'limit', 1, 128);
-      if (typeof exposedOnly !== 'boolean' && exposedOnly !== 'open_face') {
-        bad('Param "exposedOnly" must be a boolean or "open_face".');
+      if (typeof exposedOnly !== 'boolean' && exposedOnly !== 'open_face' && exposedOnly !== 'open_air') {
+        bad('Param "exposedOnly" must be a boolean, "open_face", or "open_air".');
       }
       assertBoolean(useTable, 'useTable');
       if (opts.yMin !== undefined) assertIntRange(opts.yMin, 'yMin', -64, 320);

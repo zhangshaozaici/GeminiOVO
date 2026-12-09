@@ -114,6 +114,9 @@ const REFLEX_KEYS: ReadonlyArray<keyof DriverSessionReflex> = [
   'lastReflexOxygen',
   'lastReflexSpawnSeq',
   'lastReflexSectionRev',
+  'navActive',
+  'buoyancyAllowedDuringDig',
+  'buoyancyOwnsJump',
   'lastLosScanAt',
   'lastPlayerLosScanAt',
   'lastNearWorldMutationAt',
@@ -129,6 +132,8 @@ const COMBAT_KEYS: ReadonlyArray<Exclude<keyof DriverSessionCombat, 'activeEncou
   'damageKinds',
   'damageTracker',
   'attackers',
+  'ownerAttackers',
+  'lastOwnerDamageAt',
   'relatedEntityIds',
   'entityLastDamageAt',
   '_defenseCache',
@@ -436,6 +441,9 @@ function ensureSessionBuckets(
     lastReflexOxygen: (s.lastReflexOxygen as number | null | undefined) ?? null,
     lastReflexSpawnSeq: (s.lastReflexSpawnSeq as number | null | undefined) ?? null,
     lastReflexSectionRev: (s.lastReflexSectionRev as number | null | undefined) ?? null,
+    navActive: Boolean(s.navActive),
+    buoyancyAllowedDuringDig: Boolean(s.buoyancyAllowedDuringDig),
+    buoyancyOwnsJump: Boolean(s.buoyancyOwnsJump),
     lastLosScanAt: (s.lastLosScanAt as number | undefined) ?? -Infinity,
     lastPlayerLosScanAt: (s.lastPlayerLosScanAt as number | undefined) ?? -Infinity,
     lastNearWorldMutationAt: (s.lastNearWorldMutationAt as number | undefined) ?? -Infinity,
@@ -452,6 +460,8 @@ function ensureSessionBuckets(
     damageKinds: (s.damageKinds as DriverSessionCombat['damageKinds'] | undefined) ?? new Map(),
     damageTracker: (s.damageTracker ?? null) as DamageWindowTrackerLike,
     attackers: (s.attackers as DriverSessionCombat['attackers'] | undefined) ?? new Map(),
+    ownerAttackers: (s.ownerAttackers as DriverSessionCombat['ownerAttackers'] | undefined) ?? new Map(),
+    lastOwnerDamageAt: (s.lastOwnerDamageAt as number | null | undefined) ?? null,
     relatedEntityIds: (s.relatedEntityIds as DriverSessionCombat['relatedEntityIds'] | undefined) ?? new Map(),
     entityLastDamageAt: (s.entityLastDamageAt as Map<number, number> | undefined) ?? new Map(),
     _defenseCache: s._defenseCache ?? null,
@@ -520,6 +530,7 @@ export function resetDriverSessionState(
   if (mode !== 'respawn') {
     resetClearableField(reflex, 'activeDigKeys', () => new Map());
     resetClearableField(combatState, 'attackers', () => new Map());
+    resetClearableField(combatState, 'ownerAttackers', () => new Map());
     resetClearableField(combatState, 'relatedEntityIds', () => new Map());
   }
   resetClearableField(reflex, 'projectedPlaces', () => driver._createGeometrySetFacade());
@@ -557,6 +568,9 @@ export function resetDriverSessionState(
   reflex.lastReflexOxygen = null;
   reflex.lastReflexSpawnSeq = null;
   reflex.lastReflexSectionRev = null;
+  reflex.navActive = false;
+  reflex.buoyancyAllowedDuringDig = false;
+  reflex.buoyancyOwnsJump = false;
   lifecycle.loadedChunkRadiusCache = null;
   combatState._defenseCache = null;
   if (combatState._combatEpisodeStore) resetCombatEpisodeEvidence(combatState._combatEpisodeStore);
@@ -565,6 +579,7 @@ export function resetDriverSessionState(
   reflex.lastPlayerLosScanAt = -Infinity;
   reflex.lastNearWorldMutationAt = -Infinity;
   combatState.lastDamageEventAt = -Infinity;
+  combatState.lastOwnerDamageAt = null;
   reflex.lastVitalTrappedAt = -Infinity;
   combatState.lastShieldBlockEndAt = -Infinity;
   combatState.shieldDisabledUntil = 0;

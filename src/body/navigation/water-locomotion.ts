@@ -95,7 +95,7 @@ export interface TreadMotionLike {
     guard?: () => void;
     control: (name: string, active: boolean) => void;
     tick: () => Promise<unknown>;
-    clear?: () => void;
+    clear?: (opts?: { keepWaterBuoyancy?: boolean; descend?: boolean }) => void;
   };
   waterCell: () => SwimVec3Like | null;
   eye: () => SwimVec3Like;
@@ -252,6 +252,7 @@ export async function treadWaterSurface(
   const now = () => (typeof motion.ex?.now === 'function' ? motion.ex.now() : performance.now());
   const deadline = endMs ?? (motion.ex?.ctx?.deadlineMs ?? now() + 4000);
   let breathableTicks = 0;
+  let keepBuoyancyOnExit = false;
   try {
     motion.ex.guard?.();
     while (now() < deadline && motion.waterCell() && !isStableWaterExit(motion.t, motion.entity, motion, { dryOnly: true })) {
@@ -295,12 +296,17 @@ export async function treadWaterSurface(
       else breathableTicks = 0;
       const ox = motion.oxygenLevel();
       if (eyeOk && vyAfter >= -0.02 && (typeof ox === 'number' && Number.isFinite(ox) ? ox >= 20 : breathableTicks >= 15)) {
+        keepBuoyancyOnExit = !onMagmaCol && !isStableWaterExit(motion.t, motion.entity, motion, { dryOnly: true });
         return { recovered: true, escapedDry: false };
       }
     }
+    keepBuoyancyOnExit = !requiresSneak &&
+      !isMagmaColumnHazard(motion.t, motion.waterCell()) &&
+      Boolean(motion.waterCell()) &&
+      !isStableWaterExit(motion.t, motion.entity, motion, { dryOnly: true });
     return { recovered: false, escapedDry: isStableWaterExit(motion.t, motion.entity, motion, { dryOnly: true }) };
   } finally {
-    motion.ex.clear?.();
+    motion.ex.clear?.(keepBuoyancyOnExit ? { keepWaterBuoyancy: true, descend: false } : undefined);
   }
 }
 

@@ -202,7 +202,12 @@ export async function approachBlock(
         const nb = view.at(offset(pos, dx, dy, dz));
         return nb.loaded && nb.isFullBlock;
       })) return initial;
-  const rawGoal = Goals.reachFace([pos], mode, view, { accept: (_, b) => accepted(b).ok, exclude });
+  const hasAquaAffinity = Boolean(driver.session?.bot && readAuthoritativeItems(driver.ledger, driver.session.bot, 5, 6)[0]?.enchants?.some((e) => String(e?.name ?? '').includes('aqua_affinity')));
+  const rawGoal = Goals.reachFace([pos], mode, view, {
+    accept: (_, b) => accepted(b).ok,
+    exclude,
+    ...(mode === 'dig' && (op.allowDrowningHazard || hasAquaAffinity) ? { allowSubmergedDig: true } : {}),
+  });
   const goal = Goals.withLeash(rawGoal, { pos: xyz(bot.entity.position), radius: 24 });
   const result = await driver.runNavigation(goal, { mode: 'safe', maxBreak: 0, maxPlace: 0, allowOpenDoors: true }, deriveOperationContext(op, {
     timeoutMs: Math.min(op.timeoutMs ?? 8000, 8000),

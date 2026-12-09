@@ -105,6 +105,7 @@ export interface CombatActiveHoldLike {
 
 export interface CombatEncounterSessionLike extends CombatEvidenceSessionLike {
   attackers?: Map<number, { at: number; entity?: unknown }> | null;
+  ownerAttackers?: Map<number, { at: number; ownerId?: number | null; ownerName?: string | null; entity?: unknown }> | null;
   attackSpeedAttr?: number | Record<string, unknown> | null;
   lastSwingAt?: number | null;
   lastEquipAt?: number | null;
@@ -217,6 +218,8 @@ export interface CombatEncounterOptions {
   enableCombatEat?: boolean;
   defensiveEditAllowance?: number;
   recentAttackers?: RecentAttackersLike;
+  ownerDefense?: boolean;
+  bypassWorkLeash?: boolean;
 }
 
 export interface CombatEncounterConstructorInput {

@@ -141,6 +141,7 @@ export interface SurvivalMarginInput extends CombatSnapshotInput {
   safetyMarginMs?: number;
   takingHits?: boolean;
   escapeAvailable?: boolean | null;
+  ownerDefense?: boolean;
 }
 
 export interface ReflexThreatInput extends SurvivalMarginInput {
@@ -1233,12 +1234,10 @@ export function assessSurvivalMargin(obsOrSample: SurvivalMarginInput = {}): Sur
           ? Math.min(900, (closestThreatDist - ctx.attackReach) * speedPenalty)
           : 0)
   )!;
+  const hasMeleeWeapon = Boolean(obsOrSample?.kit?.hasWeapon || (heldWeaponName && /(sword|axe|trident)$/.test(heldWeaponName)));
   const actionPrepMs = firstFinite(
     obsOrSample?.actionPrepMs,
-    reactionMs +
-      revokeMs +
-      (unarmored ? 150 : 50) +
-      (elevatedThreatCount > 0 ? 150 : 0)
+    reactionMs + revokeMs + (unarmored && !hasMeleeWeapon ? 150 : 50) + (elevatedThreatCount > 0 ? 150 : 0)
   )!;
   const exposureBudgetMs = approachOrLosBreakMs + actionPrepMs;
   const baseRetreatEtaMs = Math.max(400, clearanceBlocks * speedPenalty + ledgePenaltyMs + packPenaltyMs - shieldBonusMs);
@@ -1260,16 +1259,14 @@ export function assessSurvivalMargin(obsOrSample: SurvivalMarginInput = {}): Sur
   const takingHitsOrImminent = hasRecentDamage || imminentPack || obsOrSample?.takingHits === true;
 
   const criticalLowHp = ctx.hp <= ctx.lowHpThreshold && ranked.length > 0;
-  const marginCritical =
-    ranked.length > 0 &&
-    conservativeDpsUpperBound > 0 &&
-    survivalTimeMs <= Math.max(escapeBudgetMs, exposureBudgetMs);
-  const caveLedgeEscalation = Boolean(
-    unarmored &&
-    nearbyHostileCount >= 2 &&
-    takingHitsOrImminent &&
-    primaryUnreachable
+  const armedEarlyConfidence = Boolean(
+    hasMeleeWeapon && unarmored && nearbyHostileCount <= 2 && rangedLosCount === 0 &&
+    !primaryUnreachable && !hasRecentDamage && conservativeDpsUpperBound <= 7.5 && ctx.hp >= 12
   );
+  const ownerGuardHold = Boolean(obsOrSample?.ownerDefense && ctx.hp >= 10 && nearbyHostileCount <= 2 && !criticalLowHp);
+  const marginThresholdMs = (armedEarlyConfidence || ownerGuardHold) ? Math.min(escapeBudgetMs, 1200) : Math.max(escapeBudgetMs, exposureBudgetMs);
+  const marginCritical = ranked.length > 0 && conservativeDpsUpperBound > 0 && survivalTimeMs <= marginThresholdMs;
+  const caveLedgeEscalation = Boolean(unarmored && nearbyHostileCount >= 2 && takingHitsOrImminent && primaryUnreachable);
   const shouldRetreat = Boolean(criticalLowHp || marginCritical || caveLedgeEscalation);
 
   let reason: string | null = null;

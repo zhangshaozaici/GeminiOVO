@@ -70,6 +70,7 @@ export interface EvaluateDefenseIntentInput extends Omit<SurvivalMarginInput, 't
   airSupply?: number | null;
   retreatBlocked?: boolean;
   hasCombatLease?: boolean;
+  ownerDefense?: boolean;
 }
 
 export interface DefenseIntent {
@@ -329,6 +330,7 @@ export function evaluateDefenseIntent(ctx: EvaluateDefenseIntentInput = {}): Def
       defensiveEditAllowance,
       retreatBlocked: ctx.retreatBlocked,
       hasCombatLease: ctx.hasCombatLease,
+      ownerDefense: ctx.ownerDefense,
     }));
   episodeByDecision.set(decision, store);
   const { target, emergency, deflectTarget } = decision;

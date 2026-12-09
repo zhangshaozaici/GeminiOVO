@@ -50,6 +50,13 @@ export interface DriverSessionAttacker {
   [key: string]: unknown;
 }
 
+export interface OwnerAttackerEntry {
+  at: number;
+  ownerId?: number | null;
+  ownerName?: string | null;
+  entity?: EntityLike;
+}
+
 export interface DriverForegroundAnchor {
   targetPos: Vec3Like;
   pos?: Vec3Like;
@@ -276,6 +283,9 @@ export interface DriverSessionReflex {
   lastReflexSpawnSeq: number | null;
   lastReflexSectionRev: number | null;
   lastReflexInWater?: boolean;
+  navActive?: boolean;
+  buoyancyAllowedDuringDig?: boolean;
+  buoyancyOwnsJump?: boolean;
   lastLosScanAt: number;
   lastPlayerLosScanAt: number;
   lastNearWorldMutationAt: number;
@@ -291,6 +301,8 @@ export interface DriverSessionCombat {
   damageKinds: Map<string | number, string | UnknownRecord>;
   damageTracker: DamageWindowTrackerLike;
   attackers: Map<number, DriverSessionAttacker>;
+  ownerAttackers: Map<number, OwnerAttackerEntry>;
+  lastOwnerDamageAt: number | null;
   relatedEntityIds: Map<number | string, number> & { delete(key: number | string | undefined): boolean };
   entityLastDamageAt: Map<number, number>;
   _defenseCache: unknown;

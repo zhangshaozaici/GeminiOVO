@@ -114,7 +114,7 @@ export const PLAYBOOK_DESCRIPTORS: Readonly<Record<PlaybookId, PlaybookDescripto
     catalogs: ['item-catalog', 'item-catalog-extra', 'block-classes', 'protocol'],
     locale: false,
     composes: [],
-    budgetBytes: 102_000,
+    budgetBytes: 105_500,
     accounting: DEFAULT_PLAYBOOK_ACCOUNTING,
     localeKeys: [],
   },
@@ -571,8 +571,8 @@ function validateParamValue(val: unknown, paramSpec: PlaybookParamSpec, key: str
       assertBoolean(val, key);
       return val;
     case 'exposedOnly':
-      if (typeof val !== 'boolean' && val !== 'open_face') {
-        bad(`Param "${key}" must be a boolean or "open_face".`);
+      if (typeof val !== 'boolean' && val !== 'open_face' && val !== 'open_air') {
+        bad(`Param "${key}" must be a boolean, "open_face", or "open_air".`);
       }
       return val;
     case 'number': {
@@ -705,7 +705,7 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       cluster: { kind: 'boolean', type: 'boolean', required: false, description: 'Group adjacent matches into veins.' },
       avoidHazards: { kind: 'boolean', type: 'boolean', required: false, description: 'Report nearby lava/drop hazards.' },
       checkHazards: { kind: 'boolean', type: 'boolean', aliasFor: 'avoidHazards', required: false, description: 'Alias for avoidHazards.' },
-      exposedOnly: { kind: 'exposedOnly', type: 'boolean|"open_face"', required: false, description: 'true: require >=1 exposed non-opaque face; "open_face": require >=1 open collision neighbor cell.' },
+      exposedOnly: { kind: 'exposedOnly', type: 'boolean|"open_face"|"open_air"', required: false, description: 'true: non-opaque face; "open_face": open face; "open_air": open air face (excl. water).' },
       origin: { kind: 'point', type: 'Point', required: false, description: 'Optional search origin point.' },
       deathPos: { kind: 'point', type: 'Point', required: false, description: 'Drop search hint. Survey only after reaching the site; does not imply surviving drops.' },
       yMin: { kind: 'number', type: 'integer', integer: true, required: false, min: -64, max: 320, description: 'Min Y (-64..320).' },
@@ -753,6 +753,7 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       workY: { kind: 'number', type: 'integer', integer: true, required: false, min: -64, max: 319, description: 'Preferred working feet Y, independent of yMin/yMax search bounds.' },
       route: { kind: 'enum', type: 'string', enum: ['safe', 'wilderness'], required: false, description: 'Use zero-edit approaches with safe, or budgeted approach edits with wilderness.' },
       roam: { kind: 'boolean', type: 'boolean', required: false, description: 'Move to unvisited frontier when radius>=24 scan is depleted.' },
+      maxHops: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 6, description: 'Max frontier moves when roam=true (1..6, default 3).' },
       maxPlaceBudget: { kind: 'number', type: 'integer', integer: true, required: false, min: 0, max: 2000, description: 'Total authorized navigation and lighting placements for the expedition (default 0 for quota/workY jobs).' },
       minEmptySlots: { kind: 'number', type: 'integer', integer: true, required: false, min: 0, max: 36, description: 'Request room recovery below this many empty inventory slots.' },
       target: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 4096, description: 'Target total inventory count.' },

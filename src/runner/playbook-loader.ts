@@ -423,7 +423,7 @@ const SMELT_SYMBOLS = new Set(['SMELT_COMPATIBILITY', 'SMELT_OUTPUT_FOR_INPUT', 
 const EXTRA_CATALOG_SYMBOLS = new Set(['BLOCK_MATCH_GROUPS', 'resolveBlockMatchNames', 'HARVEST_PRODUCT_MAP', 'resolveHarvestProducts', 'DISPLAY_FAMILY_MAP']);
 const SURVIVAL_CATALOG_SYMBOLS = new Set(['__SURVIVAL_CATALOGS', 'BULK_JUNK_ITEMS', 'PREFERRED_FUELS', 'CROP_CATALOG', 'SEED_TO_CROP', 'LIVING_CROP_MATURE_AGE', 'CROP_HARVEST_SOURCES', 'CROP_HARVEST_RESULTS']);
 const BOX_HELPER_SYMBOLS = new Set(['__BOX_HELPERS', 'decodeBox', 'dryStances', 'padColumn', 'probeTerrainWaypoint']);
-const MINING_HELPER_SYMBOLS = new Set(['__MINING_HELPERS', 'isSafeToBreak', 'findReachableAir', 'findPeelChain', 'quoteWorkSteps']);
+const MINING_HELPER_SYMBOLS = new Set(['__MINING_HELPERS', 'isSafeToBreak', 'findReachableAir', 'findPeelChain', 'quoteWorkSteps', 'isAquaticTarget', 'exposureTier', 'scoreDryFirst', 'roamFrontier']);
 const CONTAINER_HELPER_SYMBOLS = new Set(['__CONTAINER_HELPERS', 'STORAGE_WINDOW_FAMILIES', 'isStorageContainerBlock', 'canonicalChestKey', 'windowMatchesFamilies', 'withContainerWindow', 'discoverStorageContainers', 'resolveExactPartnerPos', 'findWindowDestSlot', 'extractWindowMovedCount', 'applyWindowDeltas', 'windowCapacityFor', 'containerSummary']);
 const CRAFT_HELPER_SYMBOLS = new Set(['__CRAFT_HELPERS', 'makeCraftPlan', 'placeStation', 'reclaimStation', 'dependencyRecipes', 'runCraftWin']);
 const ACQUIRE_HELPER_SYMBOLS = new Set(['__ACQUIRE_HELPERS', 'acquireItemOrGear', 'craftRecipe', 'prepareCraftInputs', 'ensureCraftingTable', 'makeIngredientFilter']);
@@ -490,6 +490,7 @@ export function analyzePlaybookComposition(source: string): OverrideCompositionI
     if (BOX_HELPER_SYMBOLS.has(sym)) extraHelpers.add('box-helpers');
     if (MINING_HELPER_SYMBOLS.has(sym)) {
       extraHelpers.add('mining-helpers');
+      extraHelpers.add('box-helpers');
       extraCatalogs.add('block-classes');
     }
     if (CONTAINER_HELPER_SYMBOLS.has(sym)) extraHelpers.add('container-helpers');
@@ -1186,15 +1187,8 @@ export function loadPlaybookRuntime({ overrideDir, playbook = null, mode = 'auto
   });
 
   return {
-    preloadCode,
-    preloadHash,
-    preloadTrusted,
-    mode: resolvedMode,
-    includedPlaybooks: [...targetIds],
-    overridesApplied,
-    overrideDetails,
-    ...(hasErrors ? { overrideErrors } : {}),
-    version: PLAYBOOK_RUNTIME_VERSION,
-    playbooks: BUILTIN_PLAYBOOK_IDS,
+    preloadCode, preloadHash, preloadTrusted, mode: resolvedMode,
+    includedPlaybooks: [...targetIds], overridesApplied, overrideDetails,
+    ...(hasErrors ? { overrideErrors } : {}), version: PLAYBOOK_RUNTIME_VERSION, playbooks: BUILTIN_PLAYBOOK_IDS,
   };
 }

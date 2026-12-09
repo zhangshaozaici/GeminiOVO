@@ -1258,10 +1258,11 @@ export class AutonomyStack {
             const mc = snapshot.contacts.find((t: CombatContact) => t.entity.id === tid) ?? null;
             const ent = mc?.entity ?? (threatSample?.threats?.find((t: ThreatEntityLike) => t.id === tid) as CombatEntityLike | undefined) ?? null;
             if (ent) {
+              const ownerThreat = c.reason === 'owner_under_attack' ? 'under_attack' : c.reason === 'owner_close_threat' ? 'close_threat' : null;
               const p = classifyThreatPreemption({
                 entity: ent, contact: mc, botPos: obsPos, recentAttackers: snapshot.recentAttackers,
                 damageWindow: snapshot.damageWindow, impacts: decision.impacts, projectiles: threatSample?.projectiles,
-                withinLeash: this.isWithinLeash(entityPos(ent), activeLeash), now,
+                withinLeash: c.bypassWorkLeash ? true : this.isWithinLeash(entityPos(ent), activeLeash), ownerThreat, now,
               });
               c.threatLevel = p.level;
               if (!p.allowForegroundPreempt) { candidates.splice(i, 1); rejected.push({ ruleId: c.ruleId, tier: c.tier, reason: p.reason }); continue; }
@@ -1467,7 +1468,7 @@ export class AutonomyStack {
           continue;
         }
         const candLeash =
-          cand.tier === AUTONOMY_TIERS.THREAT_RESPONSE &&
+          (cand.tier === AUTONOMY_TIERS.THREAT_RESPONSE || cand.tier === AUTONOMY_TIERS.COMBAT_DEFENSE) &&
           cand.bypassWorkLeash === true &&
           activeLeash.kind === ANCHOR_KINDS.WORK
             ? baseLeash

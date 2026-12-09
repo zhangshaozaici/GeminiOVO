@@ -86,6 +86,7 @@ export interface DecideCombatInput {
   shieldWarmMs?: number;
   retreatBlocked?: boolean;
   hasCombatLease?: boolean;
+  ownerDefense?: boolean;
 }
 
 interface ArmorStatEntry {
@@ -457,11 +458,12 @@ function decideCombatTick({
   approachBlocked, primaryUnreachable, unreachableTargetKeys, defensiveEditAllowance = 0, chargingRanged = false,
   shieldAvailable = snapshot.shieldEquipped, shieldWarmMs = snapshot.shieldRaised ? 0 : SHIELD_WARMUP_MS,
   retreatBlocked = false,
+  ownerDefense = false,
 }: DecideCombatInput): CombatDecision {
   const impacts = imminentImpacts(snapshot, terrain);
   const pressure = assessImpactPressure(snapshot, impacts, undefined, shieldAvailable);
   const survivalMargin = assessSurvivalMargin({ snapshot, kit, target: target?.entity, unreachableCache,
-    approachBlocked, primaryUnreachable, unreachableTargetKeys });
+    approachBlocked, primaryUnreachable, unreachableTargetKeys, ownerDefense });
   const fuse = impacts.find((i): i is Extract<CombatImpact, { kind: 'creeper_fuse' }> => i.kind === 'creeper_fuse');
   const projectile = impacts.find((i): i is Extract<CombatImpact, { kind: 'projectile' }> => i.kind === 'projectile');
   const urgentMelee = impacts.find((i): i is Extract<CombatImpact, { kind: 'melee' }> => i.kind === 'melee' && i.ms <= SHIELD_WARMUP_MS + COMBAT_TICK_MS);
@@ -510,7 +512,7 @@ function decideCombatTick({
     !survivalMargin.primaryUnreachable &&
     !fuse &&
     !pressure.outmatched &&
-    (retreatBlocked || (hurtByHostile && closeAttacker && !canEat)),
+    (retreatBlocked || (hurtByHostile && closeAttacker && !canEat) || (ownerDefense && snapshot.hp > LOW_HP)),
   );
   const canSelfDefendUnarmed = rawUnarmed && regularMobPack && !survivalMargin.primaryUnreachable &&
     (!survivalMargin.shouldRetreat || standAndFightChaser || corneredSelfDefense) &&

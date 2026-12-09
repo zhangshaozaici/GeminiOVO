@@ -798,7 +798,7 @@ function checkPlaybookContractSync({
   assert.ok(surveyExposedSpec && findExposedSpec);
   assert.equal(surveyExposedSpec.type, findExposedSpec.type);
   assert.match(surveyExposedSpec.type, /open_face/);
-  for (const validExposed of [true, false, 'open_face']) {
+  for (const validExposed of [true, false, 'open_face', 'open_air']) {
     assert.equal(validatePlaybookParams('survey', { exposedOnly: validExposed }).exposedOnly, validExposed);
     assert.equal(validateCapabilityArgs('mc.find', { kind: 'blocks', name: 'stone', exposedOnly: validExposed }).exposedOnly, validExposed);
   }

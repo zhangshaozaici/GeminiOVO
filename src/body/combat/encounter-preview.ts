@@ -91,6 +91,11 @@ function collectRecentAttackers(
       if (now - hit.at <= 6000) merged.add(id);
     }
   }
+  if (session.ownerAttackers instanceof Map) {
+    for (const [id, hit] of session.ownerAttackers) {
+      if (now - hit.at <= 10_000) merged.add(id);
+    }
+  }
   return merged;
 }
 
@@ -202,7 +207,7 @@ export function buildEncounterPreview(ctx: BuildEncounterPreviewInput): Encounte
     const live = c.entity.id != null ? botWithEntity.entities?.[c.entity.id] : undefined;
     if (!valid(live)) return false;
     const recentThreat = isRecentAttacker(c.entity, recent, now);
-    const allowOutsideLeash = Boolean(op.isReflex && (recentThreat || c.fuse?.active));
+    const allowOutsideLeash = Boolean(op.isReflex && (recentThreat || c.fuse?.active || opts.ownerDefense || opts.bypassWorkLeash));
     if (!allowOutsideLeash && (!inside(pos) || !inside(live.position))) return false;
     if (!area && !((seedId == null || seedId === live.id) && (!opts.target || opts.target === live.name))) return false;
     if (!area) return true;
@@ -246,6 +251,7 @@ export function buildEncounterPreview(ctx: BuildEncounterPreviewInput): Encounte
     shieldAvailable: inv.offhandShield() && kit.shieldAvailable, shieldWarmMs,
     hasCombatLease: true,
     retreatBlocked: footworkRetreatBlocked,
+    ownerDefense: Boolean(opts.ownerDefense),
   });
   const previewDecision: EncounterPreviewDecision = Object.assign(decision, {
     live: decision.target?.entity.id != null ? (botWithEntity.entities?.[decision.target.entity.id] ?? null) : null,

@@ -7,6 +7,7 @@ const URGENT_WORLD_MOMENT_KINDS = new Set([
   'respawn_after_death',
   'low_hp_clutch',
   'dimension_enter',
+  'owner_under_attack',
 ]);
 export function isWorldMomentExpired(event: DaemonEventRecord | UnknownRecord, now = Date.now()): boolean {
   return event.type === 'world_moment' && typeof event.expires_at === 'number' && now >= event.expires_at;
