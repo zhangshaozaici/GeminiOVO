@@ -283,12 +283,19 @@ export async function runSelectedVitalExit(
     op.signal?.removeEventListener?.('abort', onParentAbort);
     bot.off?.('forcedMove', forced);
     if (driver.session) driver.session.navActive = false;
+    const localAbortCode = isRecord(localAbort.signal.reason) ? localAbort.signal.reason.code : undefined;
+    const externallyCancelled = Boolean(
+      op.signal?.aborted ||
+      driver.stopLatch?.halted ||
+      (op.stopGeneration != null && driver.stopGeneration !== op.stopGeneration) ||
+      (localAbort.signal.aborted && localAbortCode !== E.TIMEOUT),
+    );
     const keepBuoyancy = Boolean(
       hazard === 'drowning' && !plan.requiresSneak &&
-      !op.signal?.aborted && !localAbort.signal.aborted &&
-      driver.epoch === op.epoch && executor.canKeepWaterBuoyancy(),
+      !externallyCancelled &&
+      driver.epoch === op.epoch && executor.canKeepWaterBuoyancy(false, true),
     );
-    executor.clear(keepBuoyancy ? { keepWaterBuoyancy: true, descend: false } : undefined);
+    executor.clear(keepBuoyancy ? { keepWaterBuoyancy: true, descend: false, allowTimeoutAbort: true } : undefined);
     if (keepBuoyancy && driver.session) driver.session.buoyancyOwnsJump = true;
   }
 }
