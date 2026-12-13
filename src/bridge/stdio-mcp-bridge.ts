@@ -1,4 +1,5 @@
 import { createInterface } from 'node:readline';
+import { readFileSync } from 'node:fs';
 import { API_VERSION, PROTOCOL_VERSION, LIMITS, PLAYBOOK_CATALOG, MCP_TOOLS, getMcpTool, normalizeError } from '../contracts/index.js';
 import { GUIDE_RESOURCE, MCP_INSTRUCTIONS, MCP_PROMPTS, loadChatPersona, renderGuideMarkdown, renderMcpPrompt } from './guide.js';
 import type {
@@ -13,6 +14,8 @@ import type {
 } from './daemon-client.js';
 
 export type JsonRpcId = string | number | null;
+
+const serverVersion: string = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version;
 
 export interface JsonRpcErrorReply {
   jsonrpc: '2.0';
@@ -223,7 +226,7 @@ export class StdioMcpBridge {
         : versions[0];
       return { reply:result({ protocolVersion:reqVer,
         capabilities:{ tools:{},resources:{},prompts:{} },
-        serverInfo:{ name:'gemini-ovo',version:'1.0.0' },
+        serverInfo:{ name:'gemini-ovo',version:serverVersion },
         instructions:MCP_INSTRUCTIONS + '\n\n' + this.chatPersona }) };
     }
     if (this.phase!=='ready') return { reply:failure(id,-32002,'Initialize the MCP session first.') };

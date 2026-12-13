@@ -1,14 +1,15 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { chmod, copyFile, cp, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { parse as parseToml } from 'smol-toml';
+import { isSupportedNodeVersion, NODE_RANGE } from '../bin/runtime.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-export const MIN_NODE_VERSION = '22.13.0';
-const MIN_NODE_PARTS = [22, 13, 0];
 export const SUPPORTED_CLIENTS = Object.freeze([
   'antigravity',
   'claude-code',
@@ -17,15 +18,6 @@ export const SUPPORTED_CLIENTS = Object.freeze([
   'codex',
   'generic',
 ]);
-
-export function isSupportedNodeVersion(version = process.versions.node) {
-  const parts = String(version ?? '').split('.').map((n) => Number.parseInt(n, 10) || 0);
-  for (let i = 0; i < 3; i++) {
-    if ((parts[i] ?? 0) > MIN_NODE_PARTS[i]) return true;
-    if ((parts[i] ?? 0) < MIN_NODE_PARTS[i]) return false;
-  }
-  return true;
-}
 
 export function detectClientTargets({
   platform = process.platform,
@@ -39,6 +31,7 @@ export function detectClientTargets({
         ? join(homeDir, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json')
         : join(env.XDG_CONFIG_HOME || join(homeDir, '.config'), 'Claude', 'claude_desktop_config.json');
 
+  const codexHome = env.CODEX_HOME || join(homeDir, '.codex');
   const targets = {
     antigravity: {
       client: 'antigravity',
@@ -71,9 +64,9 @@ export function detectClientTargets({
     codex: {
       client: 'codex',
       format: 'toml',
-      configPath: join(homeDir, '.codex', 'config.toml'),
-      detected: existsSync(join(homeDir, '.codex')),
-      skillDir: join(homeDir, '.codex', 'skills'),
+      configPath: join(codexHome, 'config.toml'),
+      detected: existsSync(codexHome),
+      skillDir: join(codexHome, 'skills'),
     },
   };
   return targets;
@@ -81,17 +74,19 @@ export function detectClientTargets({
 
 export function buildMcpEntry({
   nodePath = process.execPath,
-  bridgeEntry = resolve(ROOT, 'dist/bridge/cli.js'),
+  bridgeEntry,
+  profilesPath,
   host = '127.0.0.1',
   port = 38471,
 } = {}) {
   return {
     command: nodePath,
-    args: [bridgeEntry],
+    args: bridgeEntry ? [bridgeEntry] : [resolve(ROOT, 'bin/gemini-ovo.mjs'), 'bridge'],
     env: {
       GEMINI_OVO_DAEMON_HOST: String(host),
       GEMINI_OVO_DAEMON_PORT: String(port),
       GEMINI_OVO_DESKTOP_COMPACT: '1',
+      ...(profilesPath ? { GEMINI_OVO_PROFILES_PATH: resolve(profilesPath) } : {}),
     },
   };
 }
@@ -164,9 +159,10 @@ async function atomicWriteFile(filePath, content, { mode } = {}) {
 
 export async function mergeJsonMcpConfig({ filePath, entry, dryRun = false }) {
   let parsed = {};
+  let raw;
   let backupPath = null;
   if (existsSync(filePath)) {
-    const raw = await readFile(filePath, 'utf8');
+    raw = await readFile(filePath, 'utf8');
     try {
       const candidate = JSON.parse(raw);
       if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
@@ -178,10 +174,10 @@ export async function mergeJsonMcpConfig({ filePath, entry, dryRun = false }) {
     }
     backupPath = `${filePath}.bak`;
   }
-  const existingServers =
-    parsed.mcpServers && typeof parsed.mcpServers === 'object' && !Array.isArray(parsed.mcpServers)
-      ? parsed.mcpServers
-      : {};
+  if (parsed.mcpServers !== undefined && (!parsed.mcpServers || typeof parsed.mcpServers !== 'object' || Array.isArray(parsed.mcpServers))) {
+    throw new Error(`Cannot safely merge mcpServers at ${filePath}. Check the file or use --print.`);
+  }
+  const existingServers = parsed.mcpServers ?? {};
   const next = {
     ...parsed,
     mcpServers: {
@@ -190,11 +186,12 @@ export async function mergeJsonMcpConfig({ filePath, entry, dryRun = false }) {
     },
   };
   const serialized = JSON.stringify(next, null, 2) + '\n';
-  if (!dryRun) {
-    if (backupPath) await copyFile(filePath, backupPath);
-    await atomicWriteFile(filePath, serialized);
+  const written = !dryRun && raw !== serialized;
+  if (written) {
+    if (backupPath) await atomicWriteFile(backupPath, raw, { mode: 0o600 });
+    await atomicWriteFile(filePath, serialized, { mode: 0o600 });
   }
-  return { filePath, backupPath: dryRun ? null : backupPath, written: !dryRun, content: serialized };
+  return { filePath, backupPath: written ? backupPath : null, written, content: serialized };
 }
 
 function stripTomlSection(text, suffix = '') {
@@ -218,11 +215,22 @@ export async function mergeCodexTomlConfig({ filePath, entry, dryRun = false }) 
   cleaned = cleaned.replace(/\s+$/, '');
   const block = renderCodexTomlBlock(entry);
   const next = cleaned ? `${cleaned}\n\n${block}\n` : `${block}\n`;
-  if (!dryRun) {
-    if (backupPath) await copyFile(filePath, backupPath);
-    await atomicWriteFile(filePath, next);
+  // Keep comments and unrelated tables intact. Reject malformed or duplicate TOML before writing.
+  try {
+    const before = parseToml(existing);
+    const after = parseToml(next);
+    before.mcp_servers ??= Object.create(null);
+    before.mcp_servers['gemini-ovo'] = parseToml(block).mcp_servers['gemini-ovo'];
+    if (!isDeepStrictEqual(before, after)) throw new Error('Unexpected config changes');
+  } catch {
+    throw new Error(`Cannot safely merge Codex TOML at ${filePath}. Check the file or use --print.`);
   }
-  return { filePath, backupPath: dryRun ? null : backupPath, written: !dryRun, content: next };
+  const written = !dryRun && next !== existing;
+  if (written) {
+    if (backupPath) await atomicWriteFile(backupPath, existing, { mode: 0o600 });
+    await atomicWriteFile(filePath, next, { mode: 0o600 });
+  }
+  return { filePath, backupPath: written ? backupPath : null, written, content: next };
 }
 
 function isLoopbackHost(host) {
@@ -259,6 +267,7 @@ export async function updateProfileConfig({
   profilesPath,
   profileName = 'local',
   owner,
+  replaceOwners = false,
   botName,
   host,
   port,
@@ -268,8 +277,9 @@ export async function updateProfileConfig({
   const targetPath = profilesPath || process.env.GEMINI_OVO_PROFILES_PATH || contracts.DEFAULT_PROFILES_PATH;
 
   let payload;
+  let raw;
   if (existsSync(targetPath)) {
-    const raw = await readFile(targetPath, 'utf8');
+    raw = await readFile(targetPath, 'utf8');
     try {
       payload = JSON.parse(raw);
     } catch (err) {
@@ -302,7 +312,20 @@ export async function updateProfileConfig({
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean);
-    base.owners = list;
+    if (!list.length) throw new Error('--owner requires a Minecraft username.');
+    const previous = base.owners ?? [];
+    if (!Array.isArray(previous)) throw new Error('Invalid owners array in the existing profile.');
+    if (replaceOwners) {
+      base.owners = list;
+    } else {
+      // Never turn a UUID-bound identity into a name-only identity during re-installation.
+      const names = new Set(previous.map((id) => (typeof id === 'string' ? id : id.name)?.toLowerCase()));
+      const additions = list.filter((name) => !names.has(name.toLowerCase()));
+      if (previous.length && additions.length) {
+        throw new Error('Owner binding differs. Review the existing owners and pass --replace-owners with the full intended list.');
+      }
+      base.owners = previous.length ? previous : list;
+    }
   }
   if (botName !== undefined && String(botName).trim()) {
     base.username = String(botName).trim();
@@ -330,8 +353,11 @@ export async function updateProfileConfig({
   if (!payload.defaultProfile) payload.defaultProfile = profileName;
 
   await mkdir(dirname(targetPath), { recursive: true, mode: 0o700 });
-  await atomicWriteFile(targetPath, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
-  return { profilesPath: targetPath, profileName, profile: base, notices };
+  const serialized = JSON.stringify(payload, null, 2) + '\n';
+  const backupPath = raw !== undefined && serialized !== raw ? targetPath + '.bak' : null;
+  if (backupPath) await atomicWriteFile(backupPath, raw, { mode: 0o600 });
+  if (serialized !== raw) await atomicWriteFile(targetPath, serialized, { mode: 0o600 });
+  return { profilesPath: targetPath, profileName, profile: base, notices, backupPath };
 }
 
 export async function notifyRunningDaemonReload({
@@ -448,7 +474,8 @@ export function parseSetupArgs(argv) {
     port: undefined,
     auth: undefined,
     profile: 'local',
-    profilesPath: undefined,
+    profilesPath: process.env.GEMINI_OVO_PROFILES_PATH ? resolve(process.env.GEMINI_OVO_PROFILES_PATH) : undefined,
+    replaceOwners: false,
     apply: false,
     print: false,
     global: false,
@@ -457,7 +484,7 @@ export function parseSetupArgs(argv) {
     daemonHost: process.env.GEMINI_OVO_DAEMON_HOST || '127.0.0.1',
     daemonPort: parseStrictPort(process.env.GEMINI_OVO_DAEMON_PORT || '38471', 'GEMINI_OVO_DAEMON_PORT'),
   };
-  const hasVal = (idx) => idx + 1 < argv.length;
+  const hasVal = (idx) => Boolean(argv[idx + 1]?.trim()) && !argv[idx + 1].startsWith('--');
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') opts.help = true;
@@ -471,6 +498,7 @@ export function parseSetupArgs(argv) {
     else if (arg === '--profiles-path' && hasVal(i)) opts.profilesPath = resolve(argv[++i]);
     else if (arg === '--daemon-port' && hasVal(i)) opts.daemonPort = parseStrictPort(argv[++i], '--daemon-port');
     else if (arg === '--apply') opts.apply = true;
+    else if (arg === '--replace-owners') opts.replaceOwners = true;
     else if (arg === '--print') opts.print = true;
     else if (arg === '--global') opts.global = true;
     else if (arg === '--portable') opts.portable = true;
@@ -479,6 +507,12 @@ export function parseSetupArgs(argv) {
   }
   if (opts.client && !SUPPORTED_CLIENTS.includes(opts.client)) {
     throw new Error(`Unsupported --client "${opts.client}". Choose one of: ${SUPPORTED_CLIENTS.join(', ')}`);
+  }
+  if (opts.print && opts.apply) throw new Error('Choose either --print or --apply.');
+  if (opts.replaceOwners && !opts.owner) throw new Error('--replace-owners requires --owner with the full list.');
+  if ((opts.global || opts.portable) && opts.client !== 'antigravity') throw new Error('--global and --portable require --client antigravity.');
+  if (opts.apply && (!opts.client || opts.client === 'generic')) {
+    throw new Error('--apply requires a specific client. For another host use --client generic --print and register the snippet manually.');
   }
   return opts;
 }
@@ -492,6 +526,8 @@ Usage:
 
 Options:
   --owner <name[,name2]>   Bind Minecraft owner username(s) in ~/.gemini-ovo/profiles.json
+  --replace-owners         Replace existing bindings with the full --owner list
+  --profiles-path <file>   Use this profile file for setup and the installed MCP entry
   --bot-name <name>        Bot Minecraft username (default: GeminiOVO)
   --host <address>         Minecraft server host (default: 127.0.0.1)
   --port <auto-lan|num>    Minecraft port or "auto-lan" (default: auto-lan)
@@ -499,7 +535,7 @@ Options:
   --profile <name>         Profile key to update (default: local)
   --client <name>          antigravity | claude-code | claude-desktop | cursor | codex | generic
   --apply                  Write/merge MCP config into detected client config file (creates .bak)
-  --print                  Print client config snippet without writing files
+  --print                  Preview only. Do not change profiles, MCP config, or skills
   --global / --portable    Forwarded to Antigravity plugin installer
   --install-skill <dir>    Recursively install play-minecraft Skill (with references/) into <dir>
   --daemon-port <port>     Custom Daemon loopback port (default: 38471)
@@ -539,6 +575,10 @@ async function runInteractiveWizard(opts) {
       const applyAns = (await rl.question(`Write/install configuration for ${opts.client} now? [Y/n]: `)).trim().toLowerCase();
       opts.apply = applyAns === '' || applyAns === 'y' || applyAns === 'yes';
       if (!opts.apply) opts.print = true;
+      if (opts.apply && opts.client === 'antigravity') {
+        const scope = (await rl.question('Install for all workspaces? [Y/n]: ')).trim().toLowerCase();
+        opts.global = !scope || scope === 'y' || scope === 'yes';
+      }
     } else {
       opts.print = true;
     }
@@ -554,7 +594,7 @@ export async function runSetupCli(argv = process.argv.slice(2)) {
     return;
   }
   if (!isSupportedNodeVersion()) {
-    throw new Error(`Node.js >= ${MIN_NODE_VERSION} is required (current: v${process.versions.node}).`);
+    throw new Error(`Node.js ${NODE_RANGE} is required (current: v${process.versions.node}).`);
   }
 
   const hasExplicitAction = Boolean(
@@ -571,9 +611,23 @@ export async function runSetupCli(argv = process.argv.slice(2)) {
   if (!hasExplicitAction && process.stdin.isTTY && process.stdout.isTTY) {
     await runInteractiveWizard(opts);
   } else if (!hasExplicitAction) {
-    opts.client = 'generic';
-    opts.print = true;
+    throw new Error('Non-interactive terminal. Nothing installed. Use --owner <MCName> --client <codex|claude-code|claude-desktop|cursor> --apply, --owner <MCName> --client antigravity --global, or --client generic --print.');
   }
+
+  if ((opts.client || opts.print) && !existsSync(resolve(ROOT, 'dist/bridge/cli.js'))) {
+    throw new Error('Missing build output. Run "npm run build" first.');
+  }
+  const entry = buildMcpEntry({ host: opts.daemonHost, port: opts.daemonPort, profilesPath: opts.profilesPath });
+  if (opts.print || (opts.client && !opts.apply && opts.client !== 'antigravity' && opts.client !== 'generic')) {
+    console.error('[setup] Preview only. No profiles, client settings or skills were written. Use --apply to register a supported client.');
+    console.log(renderClientSnippet({ client: opts.client || 'generic', entry }));
+    return;
+  }
+
+  // Validate existing client config before changing owner bindings or creating backups.
+  const target = opts.client ? detectClientTargets()[opts.client] : null;
+  const merge = target?.format === 'toml' ? mergeCodexTomlConfig : mergeJsonMcpConfig;
+  if (target && target.format !== 'plugin') await merge({ filePath: target.configPath, entry, dryRun: true });
 
   const wantsProfileUpdate =
     opts.owner !== undefined ||
@@ -587,14 +641,17 @@ export async function runSetupCli(argv = process.argv.slice(2)) {
       profilesPath: opts.profilesPath,
       profileName: opts.profile,
       owner: opts.owner,
+      replaceOwners: opts.replaceOwners,
       botName: opts.botName,
       host: opts.host,
       port: opts.port,
       auth: opts.auth,
     });
     console.log(`[setup] Updated profile "${res.profileName}" in ${res.profilesPath}`);
+    if (res.backupPath) console.log(`[setup] Previous profile saved to ${res.backupPath}`);
     for (const note of res.notices) console.log(`[setup] Note: ${note}`);
-    const reload = await notifyRunningDaemonReload({ host: opts.daemonHost, port: opts.daemonPort });
+    const reload = opts.profilesPath ? { reloaded: false, reason: 'custom_profiles_path' }
+      : await notifyRunningDaemonReload({ host: opts.daemonHost, port: opts.daemonPort });
     if (reload.reloaded) {
       const extra = reload.result?.reconnect_required
         ? ' (connection fields changed: reconnect once to apply host/port/auth)'
@@ -605,54 +662,35 @@ export async function runSetupCli(argv = process.argv.slice(2)) {
     }
   }
 
-  if (opts.client) {
-    const bridgeEntry = resolve(ROOT, 'dist/bridge/cli.js');
-    if (!existsSync(bridgeEntry)) {
-      throw new Error(`Missing build output (${bridgeEntry}). Run "npm run build" first.`);
-    }
-    const entry = buildMcpEntry({
-      nodePath: process.execPath,
-      bridgeEntry,
-      host: opts.daemonHost,
-      port: opts.daemonPort,
+  if (opts.client === 'antigravity') {
+    const { installPlugin } = await import('./install-plugin.mjs');
+    const res = await installPlugin({
+      ...(opts.global ? { target: target.configPath } : {}),
+      portable: opts.portable,
+      createProfiles: true,
+      daemonHost: opts.daemonHost,
+      daemonPort: opts.daemonPort,
+      profilesPath: opts.profilesPath,
     });
-    if (opts.client === 'antigravity') {
-      if (opts.print && !opts.apply) {
-        console.log(renderClientSnippet({ client: 'generic', entry }));
-      } else {
-        const { installPlugin } = await import(pathToFileURL(resolve(ROOT, 'scripts/install-plugin.mjs')).href);
-        const res = await installPlugin({
-          ...(opts.global ? { target: join(homedir(), '.gemini', 'config', 'plugins', 'gemini-ovo') } : {}),
-          portable: opts.portable,
-          createProfiles: true,
-          daemonHost: opts.daemonHost,
-          daemonPort: opts.daemonPort,
-          ...(opts.profilesPath ? { profilesPath: opts.profilesPath } : {}),
-        });
-        console.log(`[setup] Installed Antigravity plugin to ${res.targetDir}`);
-      }
-    } else if (opts.client === 'generic' || (!opts.apply && opts.print) || !opts.apply) {
-      console.log(renderClientSnippet({ client: opts.client, entry }));
-    } else {
-      const target = detectClientTargets()[opts.client];
-      const merged =
-        target.format === 'toml'
-          ? await mergeCodexTomlConfig({ filePath: target.configPath, entry })
-          : await mergeJsonMcpConfig({ filePath: target.configPath, entry });
-      console.log(
-        `[setup] Updated ${opts.client} MCP config at ${merged.filePath}` +
-          (merged.backupPath ? ` (backup: ${merged.backupPath})` : ''),
-      );
-      if (target.skillDir && !opts.installSkill) {
-        const sk = await installPortableSkill({ targetDir: target.skillDir });
-        console.log(`[setup] Installed play-minecraft Skill to ${sk.skillPath}`);
-      }
-    }
+    console.log(`[setup] Installed Antigravity plugin (${opts.global ? 'global' : 'this workspace only'}) to ${res.targetDir}`);
+  } else if (opts.client === 'generic') {
+    console.error('[setup] Register this snippet manually in your MCP client.');
+    console.log(renderClientSnippet({ client: 'generic', entry }));
+  } else if (target) {
+    const merged = await merge({ filePath: target.configPath, entry });
+    console.log(`[setup] Configured ${opts.client} at ${merged.filePath}` +
+      (merged.backupPath ? ` (backup: ${merged.backupPath})` : ''));
+    if (target.skillDir && !opts.installSkill) opts.installSkill = target.skillDir;
   }
 
   if (opts.installSkill) {
     const sk = await installPortableSkill({ targetDir: opts.installSkill });
     console.log(`[setup] Installed play-minecraft Skill to ${sk.skillPath}`);
+  }
+  if (target) {
+    console.log(`[setup] Run npm run doctor -- --client ${opts.client}, reload the MCP client, then call status to confirm it loaded.`);
+  } else if (wantsProfileUpdate && !opts.client) {
+    console.log('[setup] Profile only. No MCP client configuration changed.');
   }
 }
 

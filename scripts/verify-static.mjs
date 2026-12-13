@@ -628,18 +628,23 @@ function checkArchitectureBoundaries(SCRIPT_CAPABILITIES) {
   assert.deepEqual(layerViolations, [], `Architecture boundary violations:\n${layerViolations.join('\n')}`);
   assert.deepEqual(forbiddenHits, [], `Forbidden TTS/LLM references found:\n${forbiddenHits.join('\n')}`);
 
-  // Production dependency parity between src/ imports and package.json dependencies
+  // Published CLI modules are runtime code too. Dev-only scripts stay outside this check.
   const pkgJson = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8'));
+  for (const file of pkgJson.files.filter((name) => name.endsWith('.mjs'))) {
+    for (const { spec } of extractSpecifiers(readFileSync(resolve(ROOT, file), 'utf8'), file)) {
+      if (!spec.startsWith('.') && !spec.startsWith('node:')) importedExternalPkgs.add(externalPackageName(spec));
+    }
+  }
   const declaredProdDeps = new Set(Object.keys(pkgJson.dependencies ?? {}));
   const depParityViolations = [];
   for (const pkg of [...importedExternalPkgs].sort()) {
     if (!declaredProdDeps.has(pkg)) {
-      depParityViolations.push(`src/ imports external package "${pkg}" not declared in package.json dependencies`);
+      depParityViolations.push(`Runtime imports external package "${pkg}" not declared in package.json dependencies`);
     }
   }
   for (const pkg of [...declaredProdDeps].sort()) {
     if (!importedExternalPkgs.has(pkg)) {
-      depParityViolations.push(`package.json declares unused production dependency "${pkg}" (not imported in src/)`);
+      depParityViolations.push(`package.json declares unused production dependency "${pkg}"`);
     }
   }
   assert.deepEqual(depParityViolations, [], `Dependency parity violations:\n${depParityViolations.join('\n')}`);

@@ -1,11 +1,12 @@
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { NODE_RANGE } from '../bin/runtime.mjs';
 import { API_DOC_FILES, renderApiDocFiles } from './gen-api-docs.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_PLUGIN_DIR = resolve(ROOT, 'plugin');
-const MIN_PORTABLE_NODE_VERSION = '22.13.0';
+
 
 export function verifyPluginDir({ dir = DEFAULT_PLUGIN_DIR, installed = false, portable = false, docs = renderApiDocFiles() } = {}) {
   const pluginDir = resolve(dir);
@@ -61,8 +62,8 @@ export function verifyPluginDir({ dir = DEFAULT_PLUGIN_DIR, installed = false, p
             errors.push(`Portable installed mcp_config.json args[0] must point to an existing launcher file inside the plugin directory: ${rawLauncher}`);
           } else {
             const launcherText = readFileSync(launcherFull, 'utf8');
-            if (!launcherText.includes('process.versions.node') || !launcherText.includes(MIN_PORTABLE_NODE_VERSION)) {
-              errors.push(`Portable launcher "${rawLauncher}" must enforce Node.js >= ${MIN_PORTABLE_NODE_VERSION} via process.versions.node.`);
+            if (!launcherText.includes('process.versions.node') || !launcherText.includes(NODE_RANGE)) {
+              errors.push(`Portable launcher "${rawLauncher}" must enforce Node.js ${NODE_RANGE} via process.versions.node.`);
             }
           }
         }

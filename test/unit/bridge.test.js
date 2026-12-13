@@ -795,7 +795,10 @@ test('createAutoStarter, ensureSharedSecret, runBridgeCli, desktopCompact env de
   const docs = renderApiDocFiles();
   for (const file of API_DOC_FILES) assert.equal(await readFile(join(target, 'skills/play-minecraft/references', file), 'utf8'), docs[file]);
   const installedMcp = JSON.parse(await readFile(join(target, 'mcp_config.json'), 'utf8'));
-  assert.deepEqual([installedMcp.mcpServers['gemini-ovo'].command, installedMcp.mcpServers['gemini-ovo'].args[0]], [process.execPath, installed.bridgeEntry]);
+  const registered = installedMcp.mcpServers['gemini-ovo'];
+  assert.equal(registered.command, process.execPath);
+  assert.deepEqual(registered.args, [join(import.meta.dirname, '../../bin/gemini-ovo.mjs'), 'bridge']);
+  assert.equal(registered.env.GEMINI_OVO_PROFILES_PATH, join(dir, 'profiles.json'));
 });
 
 test('desktopCompact delta omits _compact_envelope.full_runtime_state and Bridge/Client emit structured stderr diagnostics only', async (t) => {

@@ -1,32 +1,103 @@
 import { existsSync } from 'node:fs';
-import { lstat } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, resolve } from 'node:path';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { detectClientTargets, isSupportedNodeVersion, MIN_NODE_VERSION } from './setup-agent.mjs';
+import { parse as parseToml } from 'smol-toml';
+import { detectClientTargets, SUPPORTED_CLIENTS } from './setup-agent.mjs';
+import { isSupportedNodeVersion, NODE_RANGE } from '../bin/runtime.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
+// Read the registered command without executing anything from a client config file.
+async function inspectRegistration(target, repoRoot) {
+  const plugin = target.format === 'plugin';
+  const file = plugin ? resolve(target.configPath, 'mcp_config.json') : target.configPath;
+  const label = target.label ?? target.client;
+  const issue = (message) => ({ label, issue: message });
+  if (!existsSync(file)) return issue('config missing');
+  try {
+    const text = await readFile(file, 'utf8');
+    const servers = target.format === 'toml' ? parseToml(text).mcp_servers : JSON.parse(text).mcpServers;
+    const entry = servers?.['gemini-ovo'];
+    if (!entry) return issue('gemini-ovo missing');
+    if (entry.enabled === false || entry.disabled === true) return issue('disabled');
+    const args = entry.args;
+    if (!Array.isArray(args) || typeof args[0] !== 'string') return issue('invalid arguments');
+    const portable = plugin && entry.command === 'node' && args[0] === 'bin/gemini-ovo-bridge.mjs';
+    if (portable) {
+      if (!existsSync(resolve(target.configPath, args[0]))) return issue('portable launcher missing');
+    } else {
+      if (typeof entry.command !== 'string' || !isAbsolute(entry.command) || !existsSync(entry.command)) {
+        return issue('Node executable missing or not an absolute path');
+      }
+      const current = resolve(repoRoot, 'bin/gemini-ovo.mjs');
+      const legacy = resolve(repoRoot, 'dist/bridge/cli.js');
+      if (!isAbsolute(args[0]) || !existsSync(args[0]) ||
+          !(relative(current, args[0]) === '' && args[1] === 'bridge' || relative(legacy, args[0]) === '')) {
+        return issue('bridge missing or points to another checkout');
+      }
+    }
+    const profiles = entry.env?.GEMINI_OVO_PROFILES_PATH;
+    if (profiles !== undefined && (typeof profiles !== 'string' || !isAbsolute(profiles))) {
+      return issue('invalid profiles path');
+    }
+    return { label, profiles, host: entry.env?.GEMINI_OVO_DAEMON_HOST, port: entry.env?.GEMINI_OVO_DAEMON_PORT };
+  } catch {
+    return issue('unreadable or invalid config');
+  }
+}
+
+async function checkRegistrations({ client, repoRoot, platform, env, homeDir }) {
+  const targets = detectClientTargets({ platform, env, homeDir });
+  if (client && !SUPPORTED_CLIENTS.includes(client)) throw new Error('Unknown MCP client: ' + client);
+  const candidates = Object.values(targets).filter(t => client ? t.client === client : t.detected);
+  const workspace = resolve(process.cwd(), '.agents/plugins/gemini-ovo');
+  if ((!client || client === 'antigravity') && existsSync(workspace)) {
+    candidates.push({ ...targets.antigravity, label: 'antigravity (this workspace only)', configPath: workspace });
+  }
+  const entries = await Promise.all(candidates.map(t => inspectRegistration(t, repoRoot)));
+  const valid = entries.filter(e => !e.issue);
+  const manual = client === 'generic';
+  const check = {
+    name: 'client_registration',
+    status: valid.length ? 'ok' : client && !manual ? 'fail' : 'warn',
+    detail: valid.length ? 'Configured: ' + valid.map(e => e.label).join(', ')
+      : manual ? 'Manual MCP registration must be checked in the host'
+      : entries.map(e => e.label + ': ' + e.issue).join(', ') || 'No GeminiOVO client registration found',
+  };
+  if (!valid.length) {
+    check.fix = manual ? 'Register the generic snippet and call status in your client.'
+      : client ? 'Run npm run setup -- --client ' + client + (client === 'antigravity' ? ' --global' : ' --apply')
+      : 'Run setup for your MCP client, then use doctor --client <name> to check that specific registration.';
+  }
+  return { check, selected: valid.length === 1 ? valid[0] : undefined };
+}
+
 export async function runDoctor({
+  client,
   repoRoot = ROOT,
   profilesPath,
   secretPath,
-  host = process.env.GEMINI_OVO_DAEMON_HOST || '127.0.0.1',
-  port = Number(process.env.GEMINI_OVO_DAEMON_PORT || 38471),
+  host,
+  port,
   probeLan = true,
   platform = process.platform,
   env = process.env,
   homeDir = homedir(),
 } = {}) {
   const checks = [];
+  const { check, selected } = await checkRegistrations({ client, repoRoot, platform, env, homeDir });
+  host ??= selected?.host ?? env.GEMINI_OVO_DAEMON_HOST ?? '127.0.0.1';
+  port ??= Number(selected?.port ?? env.GEMINI_OVO_DAEMON_PORT ?? 38471);
 
   // 1. Node version
   const nodeOk = isSupportedNodeVersion(process.versions.node);
   checks.push({
     name: 'node_version',
     status: nodeOk ? 'ok' : 'fail',
-    detail: `v${process.versions.node} (required >= ${MIN_NODE_VERSION})`,
-    ...(nodeOk ? {} : { fix: `Install Node.js ${MIN_NODE_VERSION} or newer.` }),
+    detail: `v${process.versions.node} (required ${NODE_RANGE})`,
+    ...(nodeOk ? {} : { fix: `Install a current Node.js 24 release.` }),
   });
 
   // 2. Build artifacts
@@ -56,7 +127,7 @@ export async function runDoctor({
     ]);
 
     // 3. Profiles config
-    const resolvedProfilesPath = profilesPath || env.GEMINI_OVO_PROFILES_PATH || contractsMod.DEFAULT_PROFILES_PATH;
+    const resolvedProfilesPath = profilesPath || selected?.profiles || env.GEMINI_OVO_PROFILES_PATH || contractsMod.DEFAULT_PROFILES_PATH;
     if (!existsSync(resolvedProfilesPath)) {
       checks.push({
         name: 'profiles_config',
@@ -142,7 +213,7 @@ export async function runDoctor({
       const data = await res.json().catch(() => ({}));
       checks.push({
         name: 'daemon_health',
-        status: res.ok && data?.ok ? 'ok' : 'warn',
+        status: res.ok && data?.ok && data?.ready ? 'ok' : 'warn',
         detail: res.ok
           ? `Running at ${hostPart}:${port} (ready=${Boolean(data.ready)}, instance=${data.daemon_instance_id ?? 'starting'})`
           : `HTTP ${res.status} at ${healthUrl}`,
@@ -217,25 +288,29 @@ export async function runDoctor({
     }
   }
 
-  // 7. Detected AI clients
-  const detectedClients = Object.values(detectClientTargets({ platform, env, homeDir }))
-    .filter((t) => t.detected)
-    .map((t) => t.client);
-  checks.push({
-    name: 'detected_clients',
-    status: 'ok',
-    detail: detectedClients.length ? detectedClients.join(', ') : 'none detected (use "npm run setup -- --client generic --print")',
-  });
-
+  checks.push(check);
   const failed = checks.filter((c) => c.status === 'fail').length;
   const warned = checks.filter((c) => c.status === 'warn').length;
-  return { ok: failed === 0, failed, warned, checks };
+  return { ok: failed === 0, ready: failed === 0 && warned === 0, failed, warned, checks };
 }
 
 export async function runDoctorCli(argv = process.argv.slice(2)) {
-  const jsonMode = argv.includes('--json');
-  const skipLan = argv.includes('--no-lan');
-  const report = await runDoctor({ probeLan: !skipLan });
+  const options = {};
+  let jsonMode = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--json') jsonMode = true;
+    else if (arg === '--no-lan') options.probeLan = false;
+    else if (arg === '--help' || arg === '-h') {
+      console.log('doctor [--client <name>] [--profiles-path <file>] [--no-lan] [--json]');
+      return;
+    } else if (['--client', '--profiles-path'].includes(arg) && argv[i + 1] && !argv[i + 1].startsWith('--')) {
+      const value = argv[++i];
+      if (arg === '--client') options.client = value;
+      else options.profilesPath = resolve(value);
+    } else throw new Error('Unknown or incomplete doctor option: ' + arg);
+  }
+  const report = await runDoctor(options);
   if (jsonMode) {
     console.log(JSON.stringify(report, null, 2));
   } else {
@@ -245,8 +320,9 @@ export async function runDoctorCli(argv = process.argv.slice(2)) {
       console.log(`  [${tag}] ${c.name}: ${c.detail}`);
       if (c.fix) console.log(`         -> ${c.fix}`);
     }
-    console.log(`\nSummary: ${report.ok ? 'READY' : 'ACTION REQUIRED'} (failed=${report.failed}, warnings=${report.warned})\n`);
+    console.log(`\nSummary: ${!report.ok ? 'ACTION REQUIRED' : report.warned ? 'CHECK WARNINGS' : 'CONFIG CHECKS PASSED'} (failed=${report.failed}, warnings=${report.warned})\n`);
   }
+  if (!jsonMode && report.ready) console.log('Reload your MCP client and call status to confirm live access.\n');
   if (!report.ok) process.exitCode = 1;
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "gemini-ovo",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -9,6 +9,7 @@
   "files": [
     "bin/",
     "dist/",
+    "!dist/.tsbuildinfo",
     "plugin/",
     "scripts/setup-agent.mjs",
     "scripts/doctor.mjs",
@@ -20,6 +21,8 @@
     "profiles.example.json",
     "README.md",
     "README_EN.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
     "LICENSE"
   ],
   "imports": {
@@ -47,23 +50,25 @@
     "url": "https://github.com/zhangshaozaici/GeminiOVO/issues"
   },
   "engines": {
-    "node": ">=22.13.0"
+    "node": "^22.17.0 || >=24.4.0"
   },
   "dependencies": {
     "acorn": "8.15.0",
     "minecraft-data": "3.119.0",
     "mineflayer": "4.39.0",
     "prismarine-item": "1.18.0",
+    "smol-toml": "1.9.1",
     "vec3": "0.1.10"
   },
   "scripts": {
+    "prebuild": "node bin/gemini-ovo.mjs --version",
     "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc && tsc -p tsconfig.test.json && node scripts/copy-playbooks.mjs",
     "prepack": "npm run build",
     "typecheck": "tsc --emitDeclarationOnly && tsc -p tsconfig.test.json --noEmit && tsc -p tsconfig.playbooks.json --noEmit",
     "setup": "node bin/gemini-ovo.mjs setup",
     "doctor": "node bin/gemini-ovo.mjs doctor",
-    "daemon": "node dist/daemon/cli.js",
-    "bridge": "node dist/bridge/cli.js",
+    "daemon": "node bin/gemini-ovo.mjs daemon",
+    "bridge": "node bin/gemini-ovo.mjs bridge",
     "install:plugin": "node scripts/install-plugin.mjs",
     "logs": "node scripts/logs-inspect.mjs",
     "metrics": "node scripts/metrics-report.mjs",

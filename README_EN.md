@@ -4,52 +4,69 @@
 
 [**English**](README_EN.md) · [简体中文](README.md)
 
-![Version](https://img.shields.io/badge/version-v1.0.0-38D39F?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.0.1-38D39F?style=flat-square)
 ![Minecraft](https://img.shields.io/badge/Minecraft-Java%201.20.1-62B47A?style=flat-square)
-![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.13.0-56CCF2?style=flat-square)
+![Node.js](https://img.shields.io/badge/Node.js-22.17%2B%20%7C%2024.4%2B-56CCF2?style=flat-square)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
 [**Installation**](#installation) · [**Getting Started**](#getting-started) · [**What It Can Do**](#what-it-can-do) · [**Benchmarks**](#benchmarks) · [**How It Works**](#how-it-works) · [**FAQ**](#faq)
 
-<img src="assets/readme/hero-banner.jpg" alt="GeminiOVO" width="100%">
+<img src="https://raw.githubusercontent.com/zhangshaozaici/GeminiOVO/main/assets/readme/hero-banner.jpg" alt="GeminiOVO" width="100%">
 
 </div>
 
-GeminiOVO is a local **Minecraft Java 1.20.1 survival companion**. It joins a vanilla world directly and lets the AI client you already use (Antigravity, Claude Code, Codex, Cursor, Claude Desktop, or any MCP host) drive the bot, with no separate API key. No mods needed.
+GeminiOVO lets your AI client join **Minecraft Java 1.20.1** as a second player. It can mine alongside you, craft tools, build a shelter and respond in game chat. It works with vanilla clients and servers. Model usage counts toward your existing AI plan, with no separate API key for GeminiOVO.
 
 ## Installation
 
-You need two things on your machine:
+### Send this to your agent
 
-| Requirement | Version |
-|---|---|
-| Minecraft | Java Edition 1.20.1 vanilla (LAN world or server) |
-| Node.js | 22.13.0 or newer (Windows, Linux, macOS) |
+Use an agent that can run commands on the computer running Minecraft and launch a local stdio MCP server. A chat-only or remote HTTP-only client cannot start the bridge directly.
 
-Clone the repository and build it:
+> Install the main branch of https://github.com/zhangshaozaici/GeminiOVO for me. Confirm my MCP client and Minecraft username first. Use a permanent local directory. Check the Node.js requirements, run `npm ci` and `npm run build`, then use only my client's non-interactive command from the README. Preserve existing owners and other MCP servers. Run `npm run doctor -- --client CLIENT_ID --no-lan`. After reloading MCP, actually call GeminiOVO's `status`. Tell me if I need to restart the client. Report configuration, tool availability and world connection separately. Wait for my go-ahead before joining a world.
+
+### Manual installation
+
+- Install Git, Node.js and npm. We recommend the latest Node.js 24 patch. Supported versions are 22.x starting at 22.17.0, and 24.4.0 or later. Older Windows runtimes can build the project but fail when a task starts.
+- Use Minecraft Java 1.20.1 with a single-player world open to LAN or a compatible server. You can complete the offline checks before starting the game.
 
 ```bash
 git clone https://github.com/zhangshaozaici/GeminiOVO.git
 cd GeminiOVO
-npm install
+npm ci
 npm run build
 ```
 
 ## Getting Started
 
-1. **Run the setup wizard.** Run `npm run setup` inside the project folder. It detects your installed AI clients, binds your Minecraft username, and saves a `.bak` backup before touching any config file.
-2. **Open a world to LAN.** Launch Minecraft Java 1.20.1, open a singleplayer save, click **Open to LAN**, and run `npm run doctor` to confirm the local room shows up.
-3. **Start playing.** Open your AI client and talk normally. Ask it to join your local world, chop some wood for a crafting table and pickaxe, or follow you down into a cave.
+Run `npm run setup` in an interactive terminal, or choose **one** command for your agent. Replace `MC_NAME` with your actual player name.
 
-If you prefer a single command instead of the interactive prompts:
+| Client | Installation command |
+| --- | --- |
+| Codex | `npm run setup -- --owner MC_NAME --client codex --apply` |
+| Claude Code | `npm run setup -- --owner MC_NAME --client claude-code --apply` |
+| Cursor | `npm run setup -- --owner MC_NAME --client cursor --apply` |
+| Claude Desktop | `npm run setup -- --owner MC_NAME --client claude-desktop --apply` |
+| Antigravity | `npm run setup -- --owner MC_NAME --client antigravity --global` |
 
-```bash
-# Antigravity Desktop
-npm run setup -- --owner YourMCName --client antigravity --global
+For other local stdio MCP hosts, bind your player with `npm run setup -- --owner MC_NAME`. Run `npm run --silent setup -- --client generic --print` and register the JSON in your host. Preview mode (`--print`) writes no files. Omitting `--global` for Antigravity installs the plugin only in this workspace.
 
-# Claude Code / Codex / Cursor / Claude Desktop (swap the client name)
-npm run setup -- --owner YourMCName --client claude-code --apply
-```
+### Verify each step
+
+1. **Configuration** — Run `npm run doctor -- --client codex --no-lan`, substituting the client ID from the table. Check the owner profile and registered command. Verify generic clients manually.
+2. **Tool access** — Reload MCP or restart the client. In a new chat, ask your agent to call GeminiOVO's `status`. An `offline` response confirms tool access before joining a world. If the tools are missing, check that `gemini-ovo` is enabled. Repeat setup if you move the checkout or change the Node executable path.
+3. **World connection** — Open a single-player Java 1.20.1 world to LAN. Run `npm run doctor` and check `minecraft_server`. Ask the agent to call `connect` with `{"profile":"local"}`. Wait for `ready` before assigning work.
+
+> Join my local world, say hello, then gather wood and make a crafting table and a wooden pickaxe.
+
+<details>
+<summary>Existing settings, backups and multiple owners</summary>
+
+Owner bindings live in `~/.gemini-ovo/profiles.json`. Reinstalling preserves existing owners. To replace the list, first review the current profile, then run `npm run setup -- --owner Alex,Sam --replace-owners` with every name you intend to keep. Edit UUID-bound identities in the file directly to retain their UUIDs.
+
+Setup saves a sibling `.bak` when changing an existing profile file or MCP configuration. Plugin and skill files are refreshed during installation. Keep persona changes in the local override below. To use another profile file, pass `--profiles-path "absolute path"` during setup. When switching paths, restart the corresponding daemon or choose a separate port with `--daemon-port`.
+
+</details>
 
 ### Customize in-game chat
 
@@ -65,9 +82,11 @@ To join a remote 1.20.1 server, add a profile with one command (check [`profiles
 npm run setup -- --profile survival --host play.example.com --port 25565 --auth microsoft --owner YourMCName
 ```
 
+This updates the named profile only. Pass `{"profile":"survival"}` to `connect` to select it.
+
 ## What It Can Do
 
-<img src="assets/readme/survival-showcase.jpg" alt="GeminiOVO survival scene" width="100%">
+<img src="https://raw.githubusercontent.com/zhangshaozaici/GeminiOVO/main/assets/readme/survival-showcase.jpg" alt="GeminiOVO survival scene" width="100%">
 
 It handles the everyday chores of a survival run.
 
@@ -80,6 +99,9 @@ It handles the everyday chores of a survival run.
 ## Benchmarks
 
 These numbers come from local vanilla Minecraft Java 1.20.1 LAN soak runs (driven by **Gemini 4 Hydrogen High** through Antigravity MCP) and same-machine offline pathfinding microbenchmarks.
+
+<details>
+<summary>Historical measurements and methodology</summary>
 
 ### Live Survival Runs & Token Usage
 
@@ -105,6 +127,8 @@ Token counts are estimated from MCP JSON payloads (1 token per CJK char, 0.25 pe
 | 10-round warm replanning (P50) | `66.1 ms -> 4.80 ms` | Offline microbenchmark, `16,500 - 18,400 nodes/s` |
 | 40-block deep cave climb to surface (P50) | `451.2 ms -> 68.5 ms` (84% faster) | Offline microbenchmark |
 
+</details>
+
 ## How It Works
 
 ```mermaid
@@ -115,7 +139,7 @@ flowchart LR
 
 Your AI client picks the goal. Below it, a background Node.js daemon holds the game connection, queues jobs, remembers locations, and runs scripts inside an isolated worker. At the bottom, the bot talks straight to Minecraft 1.20.1 and waits for server confirmation on every dig, block placement, and chest move.
 
-For the full architecture, MCP tool specs, and built-in playbooks, read the [project documentation](docs/README.md) (Chinese).
+For the full architecture, MCP tool specs, and built-in playbooks, read the [project documentation](https://github.com/zhangshaozaici/GeminiOVO/blob/main/docs/README.md) (Chinese).
 
 ## FAQ
 
@@ -123,7 +147,7 @@ For the full architecture, MCP tool specs, and built-in playbooks, read the [pro
 No. GeminiOVO joins vanilla Minecraft 1.20.1 directly and runs through whatever AI client plan you already pay for.
 
 **The bot joined my world. Why does it ignore my in-game chat?**
-By default, no player ID is trusted for commands. Messages from unbound usernames are treated as stranger chat. Run `npm run setup -- --owner YourMCName` once and the running daemon picks up the change live, with no restart needed.
+By default, no player ID is trusted for commands. Messages from unbound usernames are treated as stranger chat. For the first binding, run `npm run setup -- --owner YourMCName`. Check the reload message and ask the agent to continue listening for in-game events.
 
 **Will restarting my editor disconnect the bot?**
 No. Because the game connection lives in the background daemon, restarting your AI client or opening a fresh chat window leaves the bot standing right where it was. Run `npm run doctor` or `npm run logs -- --tail 50` whenever you want to inspect what happened.

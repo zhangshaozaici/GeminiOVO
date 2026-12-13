@@ -1,39 +1,17 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isSupportedNodeVersion, NODE_RANGE, VERSION } from './runtime.mjs';
 
-const MIN_NODE = [22, 13, 0];
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-
-function isSupportedNode(version = process.versions.node) {
-  const parts = String(version ?? '').split('.').map((n) => Number.parseInt(n, 10) || 0);
-  for (let i = 0; i < 3; i++) {
-    if ((parts[i] ?? 0) > MIN_NODE[i]) return true;
-    if ((parts[i] ?? 0) < MIN_NODE[i]) return false;
-  }
-  return true;
-}
-
-if (!isSupportedNode()) {
-  console.error(
-    `[gemini-ovo] Node.js >= ${MIN_NODE.join('.')} is required (current: v${process.versions.node}).`,
-  );
+if (!isSupportedNodeVersion()) {
+  console.error(`[gemini-ovo] Unsupported Node.js v${process.versions.node}. Required: ${NODE_RANGE}. Use a current Node.js 24 release.`);
   process.exit(1);
 }
 
-function readPackageVersion() {
-  try {
-    const pkg = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8'));
-    return typeof pkg.version === 'string' ? pkg.version : '1.0.0';
-  } catch {
-    return '1.0.0';
-  }
-}
-
 function printHelp() {
-  const version = readPackageVersion();
-  console.log(`GeminiOVO v${version} — Local MCP Minecraft Java 1.20.1 Survival Companion
+  console.log(`GeminiOVO v${VERSION} — Local MCP Minecraft Java 1.20.1 Survival Companion
 
 Usage:
   gemini-ovo <command> [options]
@@ -61,7 +39,7 @@ async function run() {
     return;
   }
   if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
-    console.log(readPackageVersion());
+    console.log(VERSION);
     return;
   }
   if (cmd === 'setup') {

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { NODE_RANGE } from '../../bin/runtime.mjs';
 import http from 'node:http';
 import { createServer } from 'node:net';
 import { spawn, spawnSync } from 'node:child_process';
@@ -463,14 +464,15 @@ test('install-plugin supports default absolute mode and --portable launcher mode
   assert.equal(verifyPluginDir({ dir: portableTarget, installed: true, portable: true }).ok, true);
   assert.equal(verifyPluginDir({ dir: portableTarget, installed: true, portable: false }).ok, false);
 
-  // 3. Portable launcher enforces Node >= 22.13.0 and resolves dist/bridge/cli.js cleanly.
+  // 3. Portable launcher enforces the supported Node ranges and resolves dist/bridge/cli.js cleanly.
   const launcherMod = await import(pathToFileURL(launcherFile).href);
-  assert.equal(launcherMod.isSupportedNodeVersion('20.18.0'), false);
-  assert.equal(launcherMod.isSupportedNodeVersion('22.12.9'), false);
-  assert.equal(launcherMod.isSupportedNodeVersion('22.13.0'), true);
-  assert.equal(launcherMod.isSupportedNodeVersion('22.14.1'), true);
-  assert.equal(launcherMod.isSupportedNodeVersion('24.0.0'), true);
-  assert.throws(() => launcherMod.assertSupportedNodeVersion('20.18.0'), /22\.13\.0/);
+  assert.equal(launcherMod.NODE_RANGE, NODE_RANGE);
+  for (const version of ['20.18.0', '22.13.0', '22.16.0', '23.11.0', '24.0.0']) {
+    assert.throws(() => launcherMod.assertSupportedNodeVersion(version), /requires Node/);
+  }
+  for (const version of ['22.17.0', '22.24.0', '24.4.0', '24.15.0']) {
+    assert.equal(launcherMod.isSupportedNodeVersion(version), true);
+  }
 
   const resolvedDefault = launcherMod.resolveBridgeEntry({ env: {} });
   assert.equal(resolvedDefault, resolve(ROOT, 'dist/bridge/cli.js'));
@@ -516,5 +518,5 @@ test('install-plugin supports default absolute mode and --portable launcher mode
   writeFileSync(join(badNoGuardDir, PORTABLE_LAUNCHER_REL), '// no version check\n', 'utf8');
   const noGuardCheck = verifyPluginDir({ dir: badNoGuardDir, installed: true, portable: true });
   assert.equal(noGuardCheck.ok, false);
-  assert.ok(noGuardCheck.errors.some((e) => e.includes('22.13.0')));
+  assert.ok(noGuardCheck.errors.some((e) => e.includes(NODE_RANGE)));
 });
