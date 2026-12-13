@@ -1,3 +1,4 @@
+import { classifyReceipt } from '../../contracts/index.js';
 import { distance } from './terrain.js';
 import { GlobalOscillationWatchdog, TripMemory } from './stuck-watchdog.js';
 
@@ -12,7 +13,7 @@ export function estimateJourneyTimeoutMs(distHoriz: number, distVert: number, ex
 }
 
 export interface JourneyVec3Like { x: number; y: number; z: number; }
-export interface JourneyContextLike { epoch?: number; signal?: AbortSignal; [key: string]: unknown; }
+export interface JourneyContextLike { epoch?: number; signal?: AbortSignal; softYieldSignal?: AbortSignal; }
 export interface JourneyEdits { broken: number; placed: number; opened: number; }
 export interface JourneyTiming { searchMs: number; execMs: number; totalMs: number; firstInputMs: number | null; }
 export interface JourneyMoveArgs {
@@ -183,6 +184,7 @@ export class JourneyOrchestrator {
       startPos ? Math.abs(targetY - startPos.y) : 0, args.timeoutMs,
     );
     const baseExternalPaused = this.getPausedMs();
+    const interrupted = () => ctx.signal?.aborted || ctx.softYieldSignal?.aborted || this.getEpoch() !== expectedEpoch;
     let reflexPausedMs = 0, reflexPauseCount = 0;
     const effectiveNow = () => this.now() - reflexPausedMs - Math.max(0, this.getPausedMs() - baseExternalPaused);
     const totalEdits: JourneyEdits = { broken: 0, placed: 0, opened: 0 };
@@ -205,7 +207,7 @@ export class JourneyOrchestrator {
 
     for (let leg = 0; leg < MAX_LEGS; leg++) {
       const effectsNow = lastRes?.effects === 'unknown' ? 'unknown' : (totalEdits.broken || totalEdits.placed || totalEdits.opened ? 'partial' : 'confirmed');
-      if (ctx.signal?.aborted || this.getEpoch() !== expectedEpoch) return wrap(lastRes, { reached: false, reason: 'interrupted', pos: this.getPos() ?? lastRes?.pos ?? startPos, effects: effectsNow });
+      if (interrupted()) return wrap(lastRes, { reached: false, reason: 'interrupted', pos: this.getPos() ?? lastRes?.pos ?? startPos, effects: effectsNow });
       const remMs = deadlineMs - effectiveNow();
       if (leg > 0 && remMs < 1000) return wrap(lastRes, { reached: false, reason: 'move_timeout', pos: this.getPos() ?? lastRes?.pos ?? startPos, effects: effectsNow });
       const cur = this.getPos() ?? startPos;
@@ -213,8 +215,8 @@ export class JourneyOrchestrator {
       const legTimeoutMs = isFinalLeg ? Math.max(1, Math.floor(remMs)) : Math.min(Math.max(1, Math.floor(remMs)), 25_000);
       const legStart = this.now(), extBefore = this.getPausedMs();
       const r = await this.runLeg(legArgs, { timeoutMs: legTimeoutMs, isFinalLeg, legIndex: leg, oscillation, recentVisits, memory });
-      const trulyCancelled = Boolean(ctx.signal?.aborted || this.getEpoch() !== expectedEpoch);
-      const isReflexPause = !r?.reached && !trulyCancelled && (r?.reason === 'paused_by_reflex' || r?.reason === 'interrupted');
+      const proof = classifyReceipt(r);
+      const isReflexPause = !r?.reached && !interrupted() && proof.isReflexPause;
       if (isReflexPause) reflexPausedMs += Math.max(0, Math.max(0, this.now() - legStart) - Math.max(0, this.getPausedMs() - extBefore));
       lastRes = r;
       totalEdits.broken += r?.edits?.broken ?? 0; totalEdits.placed += r?.edits?.placed ?? 0; totalEdits.opened += r?.edits?.opened ?? 0;
@@ -222,7 +224,7 @@ export class JourneyOrchestrator {
         totalTiming.searchMs += r.timing.searchMs ?? 0; totalTiming.execMs += r.timing.execMs ?? 0;
         if (totalTiming.firstInputMs === null && r.timing.firstInputMs != null) totalTiming.firstInputMs = r.timing.firstInputMs;
       }
-      if (r?.pendingWrite || r?.effects === 'unknown') return wrap(r);
+      if (proof.isUnknown) return wrap(r, { reached: false, effects: 'unknown' });
       if (isFinalLeg && r?.reached) return wrap(r, { effects: 'confirmed' });
       if (isReflexPause) { if (++reflexPauseCount <= MAX_REFLEX_PAUSES) { leg--; continue; } return wrap(r); }
       const afterPos = r?.pos ?? this.getPos() ?? cur, curMetric = metricFor(afterPos);

@@ -370,7 +370,10 @@ export function executeMove(
               }));
             },
           });
-          r = (await orch.execute({ ...args, route: routeMode, maxBreak: spec.maxBreak, maxPlace: spec.maxPlace }, { epoch: driver.epoch, signal: op.signal })) as NavResultLike;
+          r = (await orch.execute({ ...args, route: routeMode, maxBreak: spec.maxBreak, maxPlace: spec.maxPlace }, {
+            epoch: op.epoch, signal: op.signal,
+            softYieldSignal: op.softYieldSignal instanceof AbortSignal ? op.softYieldSignal : undefined,
+          })) as NavResultLike;
         } else {
           const boundedGoal = wrapLeash(goal);
           const levelRec = asRecord(args.level);
