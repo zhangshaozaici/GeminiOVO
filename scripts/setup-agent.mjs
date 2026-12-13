@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { parse as parseToml } from 'smol-toml';
-import { isSupportedNodeVersion, NODE_RANGE } from '../bin/runtime.mjs';
+import { cliCommand, isSupportedNodeVersion, NODE_RANGE } from '../bin/runtime.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const SUPPORTED_CLIENTS = Object.freeze([
@@ -580,7 +580,8 @@ async function runInteractiveWizard(opts) {
         opts.global = !scope || scope === 'y' || scope === 'yes';
       }
     } else {
-      opts.print = true;
+      const save = (await rl.question('Save profile changes before printing the manual MCP configuration? [Y/n]: ')).trim().toLowerCase();
+      opts.print = save !== '' && save !== 'y' && save !== 'yes';
     }
   } finally {
     rl.close();
@@ -619,7 +620,7 @@ export async function runSetupCli(argv = process.argv.slice(2)) {
   }
   const entry = buildMcpEntry({ host: opts.daemonHost, port: opts.daemonPort, profilesPath: opts.profilesPath });
   if (opts.print || (opts.client && !opts.apply && opts.client !== 'antigravity' && opts.client !== 'generic')) {
-    console.error('[setup] Preview only. No profiles, client settings or skills were written. Use --apply to register a supported client.');
+    console.error('[setup] Preview only. No profiles, client settings or skills were written.');
     console.log(renderClientSnippet({ client: opts.client || 'generic', entry }));
     return;
   }
@@ -688,7 +689,7 @@ export async function runSetupCli(argv = process.argv.slice(2)) {
     console.log(`[setup] Installed play-minecraft Skill to ${sk.skillPath}`);
   }
   if (target) {
-    console.log(`[setup] Run npm run doctor -- --client ${opts.client}, reload the MCP client, then call status to confirm it loaded.`);
+    console.log(`[setup] Run ${cliCommand('doctor')} --client ${opts.client}, reload the MCP client, then call status to confirm it loaded.`);
   } else if (wantsProfileUpdate && !opts.client) {
     console.log('[setup] Profile only. No MCP client configuration changed.');
   }

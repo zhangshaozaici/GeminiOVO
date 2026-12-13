@@ -25,9 +25,21 @@ GeminiOVO 让你正在用的 AI 客户端以另一名玩家的身份进入 **Min
 
 > 请帮我安装 https://github.com/zhangshaozaici/GeminiOVO 的 main 分支。先确认当前客户端和我的 Minecraft 游戏名，在本机选一个长期保留的目录。按 README 检查 Node.js，执行 `npm ci`、`npm run build`，然后只运行下表中当前客户端对应的非交互命令。保留已有主人绑定和其他 MCP 配置。运行 `npm run doctor -- --client 客户端标识 --no-lan`。重载 MCP 后实际调用 GeminiOVO 的 `status`。如果当前会话需要重启，请告诉我如何刷新。分别汇报配置写入、客户端加载和游戏连接结果。等我说可以进游戏再连接。
 
-### 手动安装
+### 从发布包安装
 
-- **环境**　Git、Node.js 和 npm。推荐最新的 Node.js 24 补丁版。支持 22.x 从 22.17.0 起，以及 24.4.0 及以上。Windows 上较早版本可能编译成功，却无法执行游戏任务。
+已有 Node.js 和 npm 时，可以从 [GitHub Releases](https://github.com/zhangshaozaici/GeminiOVO/releases) 安装编译好的 1.0.1。推荐使用最新的 Node.js 24 补丁版。以下以 Codex 为例，把 `MC_NAME` 换成你的游戏名。
+
+```bash
+npm install --global https://github.com/zhangshaozaici/GeminiOVO/releases/download/v1.0.1/gemini-ovo-1.0.1.tgz
+gemini-ovo setup --owner MC_NAME --client codex --apply
+gemini-ovo doctor --client codex --no-lan
+```
+
+装好后直接跳到[检查加载](#怎样确认能用)。其他客户端的参数见下表，把 `npm run setup --` 换成 `gemini-ovo setup` 即可。发布包通过上面的完整网址安装。
+
+### 从源码安装
+
+- **环境**　Git、Node.js 和 npm。推荐最新的 Node.js 24 补丁版。支持 Node.js 22.x（最低 22.17.0）或 24.4.0 及以上。Windows 上较早版本可能编译成功，却无法执行游戏任务。
 - **游戏**　Minecraft Java 1.20.1 单人世界对局域网开放，或一台兼容的服务器。可先不开游戏，完成下面的离线检查。
 
 ```bash
@@ -55,7 +67,7 @@ npm run build
 
 1. **检查配置**　以 Codex 为例，运行 `npm run doctor -- --client codex --no-lan`。其余客户端换成上表的 `--client` 值。检查警告，尤其是主人档案和 MCP 注册路径。通用客户端需要在宿主内手动确认。
 2. **检查加载**　重载客户端的 MCP 服务或重启客户端，新开对话，让 Agent 调用 GeminiOVO 的 `status`。返回 `offline` 表示工具已经可用，尚未进游戏。若看不到工具，先检查客户端是否启用了 `gemini-ovo`。安装目录移动或 Node 路径变化后，请重跑对应的安装命令。
-3. **进入世界**　在 Java 1.20.1 单人存档中选择「对局域网开放」，运行 `npm run doctor` 查看 `minecraft_server`。让 Agent 调用 `connect`，参数为 `{"profile":"local"}`，等状态变为 `ready` 后再安排任务。
+3. **进入世界**　在 Java 1.20.1 单人存档中选择「对局域网开放」，运行 `npm run doctor`（发布包用 `gemini-ovo doctor`）查看 `minecraft_server`。让 Agent 调用 `connect`，参数为 `{"profile":"local"}`，等状态变为 `ready` 后再安排任务。
 
 > 进我的本地世界，先和我打个招呼，再收集木头，做一个工作台和一把木镐。
 

@@ -5,7 +5,7 @@ import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse as parseToml } from 'smol-toml';
 import { detectClientTargets, SUPPORTED_CLIENTS } from './setup-agent.mjs';
-import { isSupportedNodeVersion, NODE_RANGE } from '../bin/runtime.mjs';
+import { cliCommand, isSupportedNodeVersion, NODE_RANGE } from '../bin/runtime.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -68,7 +68,7 @@ async function checkRegistrations({ client, repoRoot, platform, env, homeDir }) 
   };
   if (!valid.length) {
     check.fix = manual ? 'Register the generic snippet and call status in your client.'
-      : client ? 'Run npm run setup -- --client ' + client + (client === 'antigravity' ? ' --global' : ' --apply')
+      : client ? 'Run ' + cliCommand('setup') + ' --client ' + client + (client === 'antigravity' ? ' --global' : ' --apply')
       : 'Run setup for your MCP client, then use doctor --client <name> to check that specific registration.';
   }
   return { check, selected: valid.length === 1 ? valid[0] : undefined };
@@ -133,7 +133,7 @@ export async function runDoctor({
         name: 'profiles_config',
         status: 'warn',
         detail: `Not created yet (${resolvedProfilesPath})`,
-        fix: 'Run "npm run setup -- --owner <YourMCName>" to create profiles.json.',
+        fix: `Run "${cliCommand('setup')} --owner YOUR_MC_NAME" to create profiles.json.`,
       });
     } else {
       try {
@@ -146,7 +146,7 @@ export async function runDoctor({
           detail: `${resolvedProfilesPath} (${loaded.profiles.size} profile(s), default="${loaded.defaultProfile}", owners=${ownerCount})`,
           ...(ownerCount > 0
             ? {}
-            : { fix: 'Run "npm run setup -- --owner <YourMCName>" so in-game chat commands are recognized.' }),
+            : { fix: `Run "${cliCommand('setup')} --owner YOUR_MC_NAME" so in-game chat commands are recognized.` }),
         });
       } catch (err) {
         checks.push({

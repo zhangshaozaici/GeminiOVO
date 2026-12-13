@@ -4,6 +4,10 @@ const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url),
 export const VERSION = pkg.version;
 export const NODE_RANGE = pkg.engines.node;
 
+export function cliCommand(command) {
+  return process.env.npm_lifecycle_event ? `npm run ${command} --` : `gemini-ovo ${command}`;
+}
+
 // Also embedded in the standalone launcher. Accept the stable LTS ranges in package.json.
 export function isSupportedNodeVersion(version = process.versions.node) {
   if (!/^\d+\.\d+\.\d+$/.test(version)) return false;

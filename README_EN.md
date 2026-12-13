@@ -25,7 +25,19 @@ Use an agent that can run commands on the computer running Minecraft and launch 
 
 > Install the main branch of https://github.com/zhangshaozaici/GeminiOVO for me. Confirm my MCP client and Minecraft username first. Use a permanent local directory. Check the Node.js requirements, run `npm ci` and `npm run build`, then use only my client's non-interactive command from the README. Preserve existing owners and other MCP servers. Run `npm run doctor -- --client CLIENT_ID --no-lan`. After reloading MCP, actually call GeminiOVO's `status`. Tell me if I need to restart the client. Report configuration, tool availability and world connection separately. Wait for my go-ahead before joining a world.
 
-### Manual installation
+### Install the prebuilt release
+
+With Node.js and npm installed, you can use the compiled package from [GitHub Releases](https://github.com/zhangshaozaici/GeminiOVO/releases). We recommend the latest Node.js 24 patch. This example uses Codex. Replace `MC_NAME` with your player name.
+
+```bash
+npm install --global https://github.com/zhangshaozaici/GeminiOVO/releases/download/v1.0.1/gemini-ovo-1.0.1.tgz
+gemini-ovo setup --owner MC_NAME --client codex --apply
+gemini-ovo doctor --client codex --no-lan
+```
+
+Continue with [verification](#verify-each-step). For other clients, use the flags in the table below, replacing `npm run setup --` with `gemini-ovo setup`. Use the full release URL for installation.
+
+### Install from source
 
 - Install Git, Node.js and npm. We recommend the latest Node.js 24 patch. Supported versions are 22.x starting at 22.17.0, and 24.4.0 or later. Older Windows runtimes can build the project but fail when a task starts.
 - Use Minecraft Java 1.20.1 with a single-player world open to LAN or a compatible server. You can complete the offline checks before starting the game.
@@ -55,7 +67,7 @@ For other local stdio MCP hosts, bind your player with `npm run setup -- --owner
 
 1. **Configuration** — Run `npm run doctor -- --client codex --no-lan`, substituting the client ID from the table. Check the owner profile and registered command. Verify generic clients manually.
 2. **Tool access** — Reload MCP or restart the client. In a new chat, ask your agent to call GeminiOVO's `status`. An `offline` response confirms tool access before joining a world. If the tools are missing, check that `gemini-ovo` is enabled. Repeat setup if you move the checkout or change the Node executable path.
-3. **World connection** — Open a single-player Java 1.20.1 world to LAN. Run `npm run doctor` and check `minecraft_server`. Ask the agent to call `connect` with `{"profile":"local"}`. Wait for `ready` before assigning work.
+3. **World connection** — Open a single-player Java 1.20.1 world to LAN. Run `npm run doctor` (or `gemini-ovo doctor` for the prebuilt package) and check `minecraft_server`. Ask the agent to call `connect` with `{"profile":"local"}`. Wait for `ready` before assigning work.
 
 > Join my local world, say hello, then gather wood and make a crafting table and a wooden pickaxe.
 
