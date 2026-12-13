@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { API_DOC_FILES, renderApiDocFiles } from './gen-api-docs.mjs';
+import { isSupportedNodeVersion, NODE_RANGE } from '../bin/runtime.mjs';
 import { verifyPluginDir } from './check-plugin.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -23,7 +24,6 @@ const WORKSPACE_TARGET_DIR = resolve(ROOT, '.agents', 'plugins', 'gemini-ovo');
 const GLOBAL_TARGET_DIR = join(homedir(), '.gemini', 'config', 'plugins', 'gemini-ovo');
 const DEFAULT_TARGET_DIR = WORKSPACE_TARGET_DIR;
 export const PORTABLE_LAUNCHER_REL = 'bin/gemini-ovo-bridge.mjs';
-export const MIN_PORTABLE_NODE_VERSION = '22.13.0';
 
 export function renderPortableBridgeLauncher({ relativeRepoRoot }) {
   const relRootLiteral = JSON.stringify(relativeRepoRoot);
@@ -32,26 +32,17 @@ import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const MIN_NODE_VERSION = '${MIN_PORTABLE_NODE_VERSION}';
-const MIN_NODE_PARTS = [22, 13, 0];
+export const NODE_RANGE = '${NODE_RANGE}';
 const BIN_DIR = dirname(fileURLToPath(import.meta.url));
 const INSTALL_RELATIVE_REPO_ROOT = ${relRootLiteral};
 
-export function isSupportedNodeVersion(version = process.versions.node) {
-  const parts = String(version ?? '').split('.').map((n) => Number.parseInt(n, 10));
-  const cur = [parts[0] || 0, parts[1] || 0, parts[2] || 0];
-  for (let i = 0; i < 3; i++) {
-    if (cur[i] > MIN_NODE_PARTS[i]) return true;
-    if (cur[i] < MIN_NODE_PARTS[i]) return false;
-  }
-  return true;
-}
+export ${isSupportedNodeVersion.toString()}
 
 export function assertSupportedNodeVersion(version = process.versions.node) {
   if (!isSupportedNodeVersion(version)) {
     throw new Error(
-      \`GeminiOVO MCP bridge requires Node.js >= \${MIN_NODE_VERSION} (current: v\${version || 'unknown'}). \` +
-      \`Install Node.js \${MIN_NODE_VERSION}+ or reinstall the plugin without --portable to pin an explicit Node binary.\`
+      \`GeminiOVO MCP bridge requires Node.js \${NODE_RANGE} (current: v\${version || 'unknown'}). \` +
+      \`Install a current Node.js 24 release or reinstall the plugin without --portable to pin an explicit Node binary.\`
     );
   }
 }
@@ -123,6 +114,7 @@ function parseArgs(argv) {
 }
 
 export async function installPlugin({ target = DEFAULT_TARGET_DIR, createProfiles = true, profilesPath, portable = false, daemonHost, daemonPort } = {}) {
+  if (!isSupportedNodeVersion()) throw new Error(`Node.js ${NODE_RANGE} is required.`);
   const docs = renderApiDocFiles();
   const sourceCheck = verifyPluginDir({ dir: SOURCE_PLUGIN_DIR, installed: false, docs });
   if (!sourceCheck.ok) {
@@ -151,14 +143,16 @@ export async function installPlugin({ target = DEFAULT_TARGET_DIR, createProfile
   const template = JSON.parse(await readFile(resolve(SOURCE_PLUGIN_DIR, 'mcp_config.json'), 'utf8'));
   const bridgeEntry = resolve(ROOT, 'dist/bridge/cli.js');
   const existingEnv = template?.mcpServers?.['gemini-ovo']?.env ?? {};
+  const customProfiles = profilesPath || process.env.GEMINI_OVO_PROFILES_PATH;
   const resolvedEnv = {
     ...existingEnv,
+    ...(customProfiles ? { GEMINI_OVO_PROFILES_PATH: resolve(customProfiles) } : {}),
     GEMINI_OVO_DAEMON_HOST: daemonHost ?? existingEnv.GEMINI_OVO_DAEMON_HOST ?? LIMITS.DEFAULT_DAEMON_HOST,
     GEMINI_OVO_DAEMON_PORT: daemonPort !== undefined ? String(daemonPort) : (existingEnv.GEMINI_OVO_DAEMON_PORT ?? String(LIMITS.DEFAULT_DAEMON_PORT)),
   };
 
   let command = process.execPath;
-  let args = [bridgeEntry];
+  let args = [resolve(ROOT, 'bin/gemini-ovo.mjs'), 'bridge'];
   let launcherPath = null;
   if (portable) {
     launcherPath = resolve(targetDir, PORTABLE_LAUNCHER_REL);
@@ -179,7 +173,12 @@ export async function installPlugin({ target = DEFAULT_TARGET_DIR, createProfile
       },
     },
   };
-  await writeFile(resolve(targetDir, 'mcp_config.json'), JSON.stringify(installedMcp, null, 2) + '\n', 'utf8');
+  const configFile = resolve(targetDir, 'mcp_config.json');
+  const configText = JSON.stringify(installedMcp, null, 2) + '\n';
+  if (existsSync(configFile) && await readFile(configFile, 'utf8') !== configText) {
+    await copyFile(configFile, configFile + '.bak');
+  }
+  await writeFile(configFile, configText, 'utf8');
 
   let profiles = null;
   if (createProfiles) {
@@ -208,7 +207,7 @@ if (isMain) {
   installPlugin(opts)
     .then((res) => {
       console.log(`[install-plugin] Installed plugin to ${res.targetDir}${res.portable ? ' (portable mode)' : ''}`);
-      console.log(`[install-plugin] MCP bridge command: "${res.command}" "${res.args[0]}"`);
+      console.log(`[install-plugin] MCP bridge command: "${res.command}" ${res.args.map(arg => JSON.stringify(arg)).join(' ')}`);
       if (res.profilesPath) {
         console.log(`[install-plugin] Profiles ready at ${res.profilesPath}`);
       }

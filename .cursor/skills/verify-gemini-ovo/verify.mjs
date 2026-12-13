@@ -94,10 +94,10 @@ async function launch() {
     });
     logs.once('close', () => reject(new Error('Daemon exited before announcing its port')));
   }), 'daemon startup');
-  const doctor = spawnSync(process.execPath, [cli, 'doctor', '--no-lan', '--json'], {
+  const doctor = spawnSync(process.execPath, [cli, 'doctor', '--client', 'generic', '--no-lan', '--json'], {
     cwd: root, env: { ...env, GEMINI_OVO_DAEMON_PORT: String(port) }, windowsHide: true, encoding: 'utf8', timeout: 15000,
   });
-  record('doctor --no-lan --json', { status: doctor.status, stdout: doctor.stdout, stderr: doctor.stderr });
+  record('doctor --client generic --no-lan --json', { status: doctor.status, stdout: doctor.stdout, stderr: doctor.stderr });
   assert.equal(doctor.status, 0, doctor.error?.message ?? doctor.stderr);
   const report = JSON.parse(doctor.stdout);
   assert.ok(report.ok && report.checks.some(c => c.name === 'daemon_health' && c.status === 'ok'));
@@ -105,7 +105,10 @@ async function launch() {
   const profiles = JSON.parse(readFileSync(env.GEMINI_OVO_PROFILES_PATH, 'utf8'));
   assert.deepEqual(profiles.profiles.local.owners, []);
   assert.equal(profiles.profiles.local.version, '1.20.1');
-  assert.ok(report.checks.every(c => c.status === 'ok' || (c.name === 'profiles_config' && c.status === 'warn')));
+  assert.deepEqual(report.checks.filter(c => c.status !== 'ok').map(c => [c.name, c.status]), [
+    ['profiles_config', 'warn'], ['client_registration', 'warn'],
+  ]);
+  assert.equal(report.ready, false);
   const health = await (await fetch('http://127.0.0.1:' + port + '/health', {
     redirect: 'error', signal: AbortSignal.timeout(3000),
   })).json();

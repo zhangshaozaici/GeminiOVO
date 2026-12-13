@@ -21,24 +21,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        os: [windows-latest, ubuntu-latest]
+        node: ['22', '24']
         include:
+          # Floating majors miss worker startup failures on older Windows releases.
           - os: windows-latest
-            node: '24'
+            node: '22.17.0'
           - os: windows-latest
-            node: '22'
-          - os: ubuntu-latest
-            node: '24'
-          - os: ubuntu-latest
-            node: '22'
+            node: '24.4.0'
     env:
       CI: 'true'
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Setup Node.js ${{ matrix.node }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -72,9 +71,9 @@ jobs:
             const mcpChecks = lines.filter(l => l.startsWith("[verify:mcp] PASS ")).map(l => l.split(" ").pop());
             const testSummaries = [];
             for (let i = 0; i < lines.length; i++) {
-              if (/^\s*ℹ tests \d+/.test(lines[i])) {
-                const block = lines.slice(i, i + 8).filter((l) => /^\s*ℹ (tests|pass|fail|duration_ms) /.test(l));
-                testSummaries.push(block.map((l) => l.replace(/^\s*ℹ\s*/, "")).join(" | "));
+              if (/^\s*(?:ℹ|#) tests \d+/.test(lines[i])) {
+                const block = lines.slice(i, i + 8).filter((l) => /^\s*(?:ℹ|#) (tests|pass|fail|duration_ms) /.test(l));
+                testSummaries.push(block.map((l) => l.replace(/^\s*(?:ℹ|#)\s*/, "")).join(" | "));
               }
             }
 
@@ -112,7 +111,7 @@ jobs:
 
       - name: Upload failure diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: ci-diagnostics-${{ matrix.os }}-node${{ matrix.node }}
           path: |

@@ -2,11 +2,15 @@ node_modules/
 .DS_Store
 *.log
 .env
+.env.local
+/profiles.json
+/daemon.key
+*.bak
+*.tgz
 data/
 runtime-data/
 coverage/
 .agents/plugins/
 dist/
 dist-test/
-native/nav-core/target/
 *.node

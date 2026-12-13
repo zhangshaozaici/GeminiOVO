@@ -7,13 +7,13 @@ description: Verify GeminiOVO through its real stdio MCP Bridge and local Daemon
 
 ## Launch
 
-在仓库根目录使用 Node.js 22.13.0 或更高版本。首次检出先运行 `npm ci`。执行 `npm run verify:mcp`，它会构建当前代码、启动服务、执行[验证清单](features/README.md)并清理。完整的 `npm run ci` 在静态检查和单测之后复用构建产物执行同一流程。
+使用 [package.json](../../../package.json) 的 `engines.node` 所列版本。首次检出先运行 `npm ci`。执行 `npm run verify:mcp`，它会构建当前代码、启动服务、执行[验证清单](features/README.md)并清理。完整的 `npm run ci` 在静态检查和单测之后复用构建产物执行同一流程。
 
 验证器经 `node bin/gemini-ovo.mjs daemon` 启动独立进程，使用空的临时主目录和 `127.0.0.1:0`。从启动日志核对 PID 和系统分配的端口，再用 `node bin/gemini-ovo.mjs bridge` 接入。不复用默认端口或用户档案，禁用 Bridge 自动拉起和 Runner 预热。无需配置主人或启动游戏。
 
 ## Doctor
 
-排障先运行 `npm run verify:mcp -- doctor`。实例内只读探测依次执行 `doctor --no-lan --json`、`GET /health`、MCP 握手和 `status`。只接受默认空主人列表引发的配置警告。看到 `PASS doctor` 表示 CLI 版本匹配、服务已就绪、鉴权后的实例 ID 与健康检查一致，游戏状态为 `offline`。
+排障先运行 `npm run verify:mcp -- doctor`。实例内只读探测依次执行 `doctor --client generic --no-lan --json`、`GET /health`、MCP 握手和 `status`。只接受临时档案没有绑定主人、通用客户端需手动注册这两项警告。看到 `PASS doctor` 表示 CLI 版本匹配、服务已就绪、鉴权后的实例 ID 与健康检查一致，游戏状态为 `offline`。
 
 ## Drive
 

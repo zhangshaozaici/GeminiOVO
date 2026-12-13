@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -55,7 +55,8 @@ function createInMemoryBridge() {
 test('MCP initialize exposes instructions, gemini-ovo://guide resource, and prompts/list + prompts/get', async () => {
   const rig = createInMemoryBridge();
   const initRes = await rig.init();
-  assert.equal(initRes.result.serverInfo.version, '1.0.0');
+  const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
+  assert.equal(initRes.result.serverInfo.version, pkg.version);
   assert.ok(typeof initRes.result.instructions === 'string' && initRes.result.instructions.includes('gemini-ovo://guide'));
   assert.deepEqual(initRes.result.capabilities.prompts, {});
 

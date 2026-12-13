@@ -4,52 +4,81 @@
 
 [English](README_EN.md) · [**简体中文**](README.md)
 
-![Version](https://img.shields.io/badge/version-v1.0.0-38D39F?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.0.1-38D39F?style=flat-square)
 ![Minecraft](https://img.shields.io/badge/Minecraft-Java%201.20.1-62B47A?style=flat-square)
-![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.13.0-56CCF2?style=flat-square)
+![Node.js](https://img.shields.io/badge/Node.js-22.17%2B%20%7C%2024.4%2B-56CCF2?style=flat-square)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
 [**安装**](#安装) · [**快速开始**](#快速开始) · [**它能做什么**](#它能做什么) · [**实测数据**](#实测数据) · [**工作原理**](#工作原理) · [**常见问题**](#常见问题)
 
-<img src="assets/readme/hero-banner.jpg" alt="GeminiOVO" width="100%">
+<img src="https://raw.githubusercontent.com/zhangshaozaici/GeminiOVO/main/assets/readme/hero-banner.jpg" alt="GeminiOVO" width="100%">
 
 </div>
 
-GeminiOVO 是一个本地运行的 **Minecraft Java 1.20.1 纯生存伙伴**。它直接连进原版游戏，把你手头正在用的 AI 客户端（Antigravity、Claude Code、Codex、Cursor、Claude Desktop 或任意支持 MCP 的工具）当成机器人的大脑，客户端和服务端都免装模组，也不用另外买 API Key。
+GeminiOVO 让你正在用的 AI 客户端以另一名玩家的身份进入 **Minecraft Java 1.20.1**。它能跟你下矿、做工具、盖房，也能用游戏聊天回话。原版客户端和服务端就能玩，推理用现有 AI 客户端的额度，无需为 GeminiOVO 另配模型密钥。
 
 ## 安装
 
-运行前需要准备下面两样东西：
+### 直接发给你的 Agent
 
-| 环境 | 要求 |
-|---|---|
-| Minecraft | Java 版 1.20.1 原版（单人局域网或原版服务器） |
-| Node.js | 22.13.0 及以上（支持 Windows、Linux、macOS） |
+把下面这段发给能在游戏电脑上运行命令、支持本地 stdio MCP 的 Agent。只支持网页聊天或远程 HTTP 的客户端无法直接启动它。
 
-拉取代码并编译：
+> 请帮我安装 https://github.com/zhangshaozaici/GeminiOVO 的 main 分支。先确认当前客户端和我的 Minecraft 游戏名，在本机选一个长期保留的目录。按 README 检查 Node.js，执行 `npm ci`、`npm run build`，然后只运行下表中当前客户端对应的非交互命令。保留已有主人绑定和其他 MCP 配置。运行 `npm run doctor -- --client 客户端标识 --no-lan`。重载 MCP 后实际调用 GeminiOVO 的 `status`。如果当前会话需要重启，请告诉我如何刷新。分别汇报配置写入、客户端加载和游戏连接结果。等我说可以进游戏再连接。
+
+### 从发布包安装
+
+已有 Node.js 和 npm 时，可以从 [GitHub Releases](https://github.com/zhangshaozaici/GeminiOVO/releases) 安装编译好的 1.0.1。推荐使用最新的 Node.js 24 补丁版。以下以 Codex 为例，把 `MC_NAME` 换成你的游戏名。
+
+```bash
+npm install --global https://github.com/zhangshaozaici/GeminiOVO/releases/download/v1.0.1/gemini-ovo-1.0.1.tgz
+gemini-ovo setup --owner MC_NAME --client codex --apply
+gemini-ovo doctor --client codex --no-lan
+```
+
+装好后直接跳到[检查加载](#怎样确认能用)。其他客户端的参数见下表，把 `npm run setup --` 换成 `gemini-ovo setup` 即可。发布包通过上面的完整网址安装。
+
+### 从源码安装
+
+- **环境**　Git、Node.js 和 npm。推荐最新的 Node.js 24 补丁版。支持 Node.js 22.x（最低 22.17.0）或 24.4.0 及以上。Windows 上较早版本可能编译成功，却无法执行游戏任务。
+- **游戏**　Minecraft Java 1.20.1 单人世界对局域网开放，或一台兼容的服务器。可先不开游戏，完成下面的离线检查。
 
 ```bash
 git clone https://github.com/zhangshaozaici/GeminiOVO.git
 cd GeminiOVO
-npm install
+npm ci
 npm run build
 ```
 
 ## 快速开始
 
-1. **跑一遍配置向导。** 在项目目录执行 `npm run setup`。向导会自动扫描本机装了哪些 AI 客户端，帮你绑定 Minecraft 游戏名并写好 MCP 配置，改动前会自动留一份 `.bak` 备份。
-2. **打开游戏局域网。** 进 Minecraft 1.20.1 单人存档，点 **对局域网开放**，然后跑 `npm run doctor` 检查一遍，确认局域网房间能连上。
-3. **直接开口指挥。** 回到你的 AI 客户端，用平时聊天的话告诉它想干嘛就行，比如让它进本地世界、砍点木头做工作台和木镐，或者跟着你下矿。
+在自己的终端可以运行 `npm run setup` 逐步配置。Agent 在非交互终端请从下表**只选一行**，把 `MC_NAME` 换成你实际使用的游戏名。
 
-如果习惯用命令行直接配，也可以一行搞定：
+| 客户端 | 安装命令 |
+| --- | --- |
+| Codex | `npm run setup -- --owner MC_NAME --client codex --apply` |
+| Claude Code | `npm run setup -- --owner MC_NAME --client claude-code --apply` |
+| Cursor | `npm run setup -- --owner MC_NAME --client cursor --apply` |
+| Claude Desktop | `npm run setup -- --owner MC_NAME --client claude-desktop --apply` |
+| Antigravity | `npm run setup -- --owner MC_NAME --client antigravity --global` |
 
-```bash
-# Antigravity 桌面端
-npm run setup -- --owner 你的MC游戏名 --client antigravity --global
+其他本地 stdio MCP 客户端先运行 `npm run setup -- --owner MC_NAME` 绑定主人，再用 `npm run --silent setup -- --client generic --print` 输出 JSON，按客户端说明手动注册。`--print` 只预览，不写文件。Antigravity 省略 `--global` 时只安装到本仓库工作区。
 
-# Claude Code / Codex / Cursor / Claude Desktop（把 client 换成对应名字即可）
-npm run setup -- --owner 你的MC游戏名 --client claude-code --apply
-```
+### 怎样确认能用
+
+1. **检查配置**　以 Codex 为例，运行 `npm run doctor -- --client codex --no-lan`。其余客户端换成上表的 `--client` 值。检查警告，尤其是主人档案和 MCP 注册路径。通用客户端需要在宿主内手动确认。
+2. **检查加载**　重载客户端的 MCP 服务或重启客户端，新开对话，让 Agent 调用 GeminiOVO 的 `status`。返回 `offline` 表示工具已经可用，尚未进游戏。若看不到工具，先检查客户端是否启用了 `gemini-ovo`。安装目录移动或 Node 路径变化后，请重跑对应的安装命令。
+3. **进入世界**　在 Java 1.20.1 单人存档中选择「对局域网开放」，运行 `npm run doctor`（发布包用 `gemini-ovo doctor`）查看 `minecraft_server`。让 Agent 调用 `connect`，参数为 `{"profile":"local"}`，等状态变为 `ready` 后再安排任务。
+
+> 进我的本地世界，先和我打个招呼，再收集木头，做一个工作台和一把木镐。
+
+<details>
+<summary>已有配置、备份和多名主人</summary>
+
+配置保存在 `~/.gemini-ovo/profiles.json`。重复安装保留已有绑定。要明确替换主人列表，请检查旧名单，再运行 `npm run setup -- --owner Alex,Sam --replace-owners`，填写所有需要保留的名字。使用 UUID 绑定时，请直接维护该文件，以免改为只按名字识别。
+
+修改已有主人档案或客户端 MCP 配置时会在旁边保存一份 `.bak`。技能和插件内的文件会随安装更新，请把人设定制放在下文的本机文件中。自定义档案可在安装时加 `--profiles-path "绝对路径"`，切换路径后需要重启对应的后台进程，或用 `--daemon-port` 为它选择独立端口。
+
+</details>
 
 ### 修改聊天人设
 
@@ -65,9 +94,11 @@ GeminiOVO 默认是一位说话用敬语、偶尔嘴硬的女仆。她只在游�
 npm run setup -- --profile survival --host play.example.com --port 25565 --auth microsoft --owner 你的MC游戏名
 ```
 
+这条命令只新增或更新档案。连接时请明确传入 `{"profile":"survival"}`。
+
 ## 它能做什么
 
-<img src="assets/readme/survival-showcase.jpg" alt="GeminiOVO 生存画面" width="100%">
+<img src="https://raw.githubusercontent.com/zhangshaozaici/GeminiOVO/main/assets/readme/survival-showcase.jpg" alt="GeminiOVO 生存画面" width="100%">
 
 日常生存里折腾人的活，它基本都能接手。
 
@@ -80,6 +111,9 @@ npm run setup -- --profile survival --host play.example.com --port 25565 --auth 
 ## 实测数据
 
 下面两组数据来自本机原版 Minecraft Java 1.20.1 局域网实机长跑（测试驱动模型：**Gemini 4 Hydrogen High**，通过 Antigravity MCP 接入）与同机离线寻路基准。
+
+<details>
+<summary>查看历史实测数据与统计口径</summary>
 
 ### 真服长跑与 Token 消耗
 
@@ -105,6 +139,8 @@ npm run setup -- --profile survival --host play.example.com --port 25565 --auth 
 | 10 轮连续热重规划（P50） | `66.1 ms -> 4.80 ms` | 同机离线微基准，吞吐约 `16,500 - 18,400 nodes/s` |
 | 40 格深洞回地表攀爬（P50） | `451.2 ms -> 68.5 ms`（降幅 84%） | 同机离线微基准 |
 
+</details>
+
 ## 工作原理
 
 ```mermaid
@@ -115,15 +151,15 @@ flowchart LR
 
 你的 AI 客户端在最上面，负责定目标。中间是一个跑在本机后台的 Node.js 进程，管着长连接、任务排队、世界记忆和脚本沙箱。最底层直接连 Minecraft 1.20.1，负责走路、挖方块和打怪，每次挖、放、存取箱子都会等服务端确认后再报完工。
 
-想看模块划分、MCP 工具定义和内置剧本细节，可以直接翻 [架构与开发文档](docs/README.md)。
+想看模块划分、MCP 工具定义和内置剧本细节，可以直接翻 [架构与开发文档](https://github.com/zhangshaozaici/GeminiOVO/blob/main/docs/README.md)。
 
 ## 常见问题
 
 **需要装模组吗？要另外花钱买模型 API 吗？**
-都不用。GeminiOVO 连的是原版 1.20.1，推理直接走你当前 AI 客户端自带的额度，没有额外费用。
+GeminiOVO 支持原版 1.20.1，无需单独购买模型 API Key。实际用量和费用取决于你的 AI 客户端。
 
 **机器人进世界了，但在游戏聊天里喊它没反应？**
-为了安全，默认配置里没有预填任何人的游戏名。游戏里没绑定过的 ID 都会被当成陌生人聊天，不能指挥机器人。跑一次 `npm run setup -- --owner 你的MC游戏名` 就会立刻热生效，不用重启游戏或进程。
+为了安全，默认配置里没有预填任何人的游戏名。游戏里没绑定过的 ID 都会被当成陌生人聊天，不能指挥机器人。首次绑定可运行 `npm run setup -- --owner 你的MC游戏名`。根据终端提示确认后台进程是否已重新加载档案，然后让 Agent 继续监听游戏事件。
 
 **重启编辑器或切换对话，机器人会掉线吗？**
 不会。游戏连接挂在本地后台进程上，你重启 AI 客户端或新开会话，它照样站在原地等你。想看运行状态或排错，直接跑 `npm run doctor` 或 `npm run logs -- --tail 50`。
