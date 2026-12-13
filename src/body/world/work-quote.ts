@@ -6,6 +6,8 @@ import type { MiningEffectLike } from '../policies.js';
 import { extractItemEnchants, parseToolInfo } from '../world-query/tool-snapshot.js';
 import { cell, distance, key, offset } from '../navigation/terrain.js';
 import { WorldGeometry } from '../navigation/work-geometry.js';
+import { evaluateBreathSafety } from './breath-authority.js';
+export { evaluateBreathSafety };
 import { findSeabedCandidates } from './seabed-stance.js';
 import type { GeometryHit, TerrainViewLike } from '../navigation/types.js';
 import type {
@@ -882,42 +884,25 @@ export function quoteDig(
       }
     }
 
-    const expectedMs = choice.costMs;
-    const receiptTailMs = intent.receiptTailMs ?? 180;
+    const expectedMs = choice.costMs, receiptTailMs = intent.receiptTailMs ?? 180;
     const airSupply = intent.airSupply ?? toolContext?.airSupply ?? pose?.airSupply ?? null;
     const oxygenLevel = intent.oxygenLevel ?? toolContext?.oxygenLevel ?? pose?.oxygenLevel ?? null;
-    const timeToNearestAirMs = !submerged
-      ? 0
-      : typeof intent.timeToNearestAirMs === 'number' && Number.isFinite(intent.timeToNearestAirMs)
-        ? intent.timeToNearestAirMs
-        : (intent.emergencyBreath ? 0 : estimateTimeToNearestAirMs(view, candPose.feet, { eyeHeight: candPose.eyeHeight }));
-
-    const airMarginMs = submerged
-      ? computeAirMarginMs({
-          airSupply,
-          oxygenLevel,
-          approachMs,
-          expectedMs,
-          receiptTailMs,
-          timeToNearestAirMs,
-        })
-      : Infinity;
-
-    if (submerged && !intent.emergencyBreath && Number.isFinite(airMarginMs) && airMarginMs <= 0) {
+    const breathVerdict = evaluateBreathSafety({
+      terrain: view, feet: candPose.feet, eyeHeight: candPose.eyeHeight, inWater: submerged,
+      airSupply, oxygenLevel,
+      hasWaterBreathing: Boolean(toolCtx.effects?.water_breathing || toolCtx.effects?.conduit_power),
+      approachMs, workMs: expectedMs, receiptTailMs,
+      firstBreathMs: typeof intent.timeToNearestAirMs === 'number' && Number.isFinite(intent.timeToNearestAirMs) ? intent.timeToNearestAirMs : null,
+      estimateFirstBreathMs: () => estimateTimeToNearestAirMs(view, candPose.feet, { eyeHeight: candPose.eyeHeight }),
+      emergencyBreath: Boolean(intent.emergencyBreath),
+    });
+    const airMarginMs = breathVerdict.marginMs ?? (submerged ? -Infinity : Infinity);
+    if (!intent.emergencyBreath && breathVerdict.verdict !== 'allow') {
       return {
-        ok: false,
-        reason: 'insufficient_air',
-        face: hit?.normal,
-        aim: hit?.point,
-        stance: stanceWithFlags,
-        tool: (choice.item as ItemLike | null | undefined) ?? null,
-        swap: Boolean(choice.swap),
-        digTimeMs: choice.timeMs,
-        expectedMs,
-        approachMs,
-        airMarginMs,
-        needsSettle,
-        hazards: hazardCheck.hazards,
+        ok: false, reason: breathVerdict.reason === 'no_exit' ? 'insufficient_air' : breathVerdict.reason,
+        face: hit?.normal, aim: hit?.point, stance: stanceWithFlags,
+        tool: (choice.item as ItemLike | null | undefined) ?? null, swap: Boolean(choice.swap),
+        digTimeMs: choice.timeMs, expectedMs, approachMs, airMarginMs, needsSettle, hazards: hazardCheck.hazards,
       };
     }
 

@@ -611,12 +611,35 @@ export async function run(params = {}, ctx = {}) {
         }
         return finish(killed ? 'insufficient_mob_drops' : 'no_eligible_mob_killed');
       }
-      const attack = await mc.attack({ entityId: target.id, radius: range, maxHits: 12 });
-      const proof = record(attack);
+      let attack = await mc.attack({ entityId: target.id, radius: range, maxHits: 12 });
+      let proof = record(attack);
       if (proof.isUnknown) return finish('unconfirmed_effect');
+      let lastTargetPos = target.pos;
+      if (!attack.killed && !proof.isReflexPause && typeof mc.move === 'function') {
+        for (let chase = 0; chase < 3 && !attack.killed; chase++) {
+          const seen = await mc.find({ kind: 'entities', radius: range, limit: 64 }).catch(() => []);
+          const live = Array.isArray(seen) ? seen.find((e) => e?.id === target.id && e.category !== 'player' && e.type !== 'player' && !e.tamed && !e.hasCustomName) : null;
+          if (!live?.pos || live.inWater === true) break;
+          const prevDist = h.dist3(snap.pos, live.pos);
+          if (prevDist > range) break;
+          if (prevDist > 2.8) {
+            const mv = await mc.move({ entityId: target.id, range: 2.5, route: 'safe', maxBreak: 0, maxPlace: 0, timeoutMs: 4000 });
+            const mp = record(mv);
+            if (mp.isUnknown) return finish('unconfirmed_effect');
+            if (mp.isReflexPause) { attack = mv; proof = mp; break; }
+            if (mv?.pos) snap = { ...snap, pos: mv.pos };
+            if (!mv?.reached || h.dist3(snap.pos, live.pos) >= prevDist - 0.5) break;
+          }
+          lastTargetPos = live.pos;
+          attack = await mc.attack({ entityId: target.id, radius: range, maxHits: 12 });
+          proof = record(attack);
+          if (proof.isUnknown) return finish('unconfirmed_effect');
+          if (proof.isReflexPause) break;
+        }
+      }
       if (attack.killed) {
         killed++; pendingDrops = true; mobTargets.shift();
-        const fatal = await sweep(target.pos, 10);
+        const fatal = await sweep(lastTargetPos, 10);
         if (fatal) return finish(fatal);
       } else if (!proof.isReflexPause) {
         mobTargets.shift();

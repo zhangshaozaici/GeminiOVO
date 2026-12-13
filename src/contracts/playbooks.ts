@@ -873,6 +873,7 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       if (primary.length > 1) bad('Provide at most one of "to", "near", "returnTo", or "entityId".');
       const hasAnyTarget = ['to', 'near', 'returnTo', 'entityId', 'player', 'name', 'anchor'].some((k) => out[k] !== undefined);
       const journey = Object.keys(JOURNEY_GOAL_TYPES).filter((k) => out[k] !== undefined);
+      if (out.overland !== undefined && intent !== 'overland') bad('Param "overland" requires intent="overland" (or use "to" for standard point travel).');
       if (journey.some(k => k !== intent) || (journey.length && primary.length)) bad('Supply only the target for the matching journey intent.');
       if (out.home && intent !== 'retreat_home') bad('Param "home" requires intent="retreat_home".');
       if (['level', 'overland'].includes(intent) && !journey.length && !primary.length) bad(`${intent} requires a journey or coordinate target.`);
@@ -989,6 +990,8 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       method: { kind: 'enum', type: 'string', enum: ['craft', 'smelt', 'auto'], required: false, default: 'auto', description: 'Production pipeline.' },
       stationPos: { kind: 'intPos', type: 'Pos', required: false, description: 'Crafting table or furnace position.' },
       furnacePos: { kind: 'intPos', type: 'Pos', aliasFor: 'stationPos', required: false, description: 'Alias for stationPos.' },
+      furnacePositions: { kind: 'intPosList', type: 'Pos[]', minItems: 1, maxItems: 16, required: false, description: 'Multi-furnace bank positions for safe round-robin collection (0 empty-slot clicks).' },
+      recoverFurnaces: { kind: 'boolean', type: 'boolean', required: false, description: 'When all furnaces in furnacePositions are verified empty and closed, break and collect them.' },
       pos: { kind: 'intPos', type: 'Pos', aliasFor: 'stationPos', required: false, description: 'Alias for stationPos.' },
       input: { kind: 'registryName', type: 'string', required: false, description: 'Explicit smelt input item.' },
       output: { kind: 'registryName', type: 'string', required: false, description: 'Expected smelt output item.' },

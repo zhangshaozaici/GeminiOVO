@@ -178,7 +178,7 @@ export class CombatEncounter {
     let recovering = Boolean(driver.autonomy?.combatRecovering?.(epoch, generation));
     let awaiting: { tracker: CombatEvidenceTracker; attempt: CombatAttemptRecord; until: number } | null = null;
     let meleeFallback: CombatEntityLike | null = null;
-    const interceptState: { current: { live: CombatEntityLike; pos: Vec3Like; expires: number } | null } = { current: null };
+    const interceptState: { current: { live: CombatEntityLike; bestReach: number; hadLos: boolean; windowExpires: number; stalledWindows: number } | null } = { current: null };
     let retreatStall: { pos: Vec3Like; since: number } | null = null;
     let footworkRetreatBlocked = false;
     let withdrew = false;
@@ -400,18 +400,30 @@ export class CombatEncounter {
             !d.impacts.some((i) => i.kind !== 'melee') &&
             (!d.target.los || d.target.reach > snapshot.attackReach));
           if (chasing && live && d.target && snapshot.pos) {
-            const stallLimitMs = live.name === 'phantom' ? 2500 : Math.max(550, 2 * (d.step?.travelMs || 400));
-            const currentIntercept = interceptState.current;
-            if (!currentIntercept || currentIntercept.live !== live || !samePoint(currentIntercept.pos, snapshot.pos)) {
-              interceptState.current = { live, pos: { ...snapshot.pos }, expires: snapshot.now + stallLimitMs };
-            } else if (snapshot.now >= currentIntercept.expires) {
-              driver.autonomy?.recordUnreachableTarget?.({
-                target: d.target.entity, defenderPos: snapshot.pos, localSectionRev: d.localSectionRev,
-                reason: 'no_safe_intercept', epoch, now: snapshot.now,
-              });
-              if (!area) return result('out_of_reach', 'blocked');
-              focusId = null;
-              interceptState.current = null;
+            const windowMs = live.name === 'phantom' ? 1200 : Math.min(800, Math.max(550, d.step?.travelMs || 400));
+            const cur = interceptState.current;
+            const madeProgress = Boolean(cur && cur.live === live && (d.target.reach < cur.bestReach - 0.35 || (!cur.hadLos && d.target.los)));
+            if (!cur || cur.live !== live || madeProgress) {
+              interceptState.current = {
+                live,
+                bestReach: cur && cur.live === live ? Math.min(cur.bestReach, d.target.reach) : d.target.reach,
+                hadLos: d.target.los,
+                windowExpires: snapshot.now + windowMs,
+                stalledWindows: 0,
+              };
+            } else if (snapshot.now >= cur.windowExpires) {
+              cur.stalledWindows++;
+              cur.windowExpires = snapshot.now + windowMs;
+              if (cur.stalledWindows >= 2) {
+                const stallReason = d.target.los ? 'kited_no_progress' : 'target_occluded';
+                driver.autonomy?.recordUnreachableTarget?.({
+                  target: d.target.entity, defenderPos: snapshot.pos, localSectionRev: d.localSectionRev,
+                  reason: stallReason, epoch, now: snapshot.now,
+                });
+                if (!area) return result(stallReason, 'blocked');
+                focusId = null;
+                interceptState.current = null;
+              }
             }
           } else if (d.reason !== 'tactic_stalled') {
             interceptState.current = null;

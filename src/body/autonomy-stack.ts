@@ -692,7 +692,7 @@ export class AutonomyStack {
           result?.vitalOutcome === 'progress' || result?.postBreakVerification?.breathRecovered === false)) {
         const airOk = (typeof result.airSupply === 'number' && Number.isFinite(result.airSupply) && result.airSupply >= 200) ||
           (typeof result.oxygenLevel === 'number' && Number.isFinite(result.oxygenLevel) && result.oxygenLevel >= 14) ||
-          result.inWater === false || (result.vitalOutcome === 'no_op' && result.airSupply == null && result.oxygenLevel == null);
+          result.inWater === false;
         if (result.breathable && airOk) {
           this._backoffs._breathRefuge = { epoch, regionKey: effRegionKey, until: effNow + BREATH_REFUGE_COOLDOWN_MS };
         }

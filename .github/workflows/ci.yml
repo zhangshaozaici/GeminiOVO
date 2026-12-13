@@ -46,7 +46,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run CI gate (static + unit)
+      - name: Run CI gate (static + unit + offline MCP)
         id: run_ci
         shell: bash
         run: |
@@ -69,6 +69,7 @@ jobs:
 
             const staticLines = lines.filter((l) => l.includes("[verify:static]"));
             const staticPassed = staticLines.some((l) => l.includes("ALL ") && l.includes("PASSED"));
+            const mcpChecks = lines.filter(l => l.startsWith("[verify:mcp] PASS ")).map(l => l.split(" ").pop());
             const testSummaries = [];
             for (let i = 0; i < lines.length; i++) {
               if (/^\s*ℹ tests \d+/.test(lines[i])) {
@@ -93,6 +94,7 @@ jobs:
               `## CI Summary — \`${process.env.MATRIX_OS}\` / Node \`${process.env.MATRIX_NODE}\``,
               "",
               `- **Static gate**: ${staticPassed ? "PASS" : "FAIL / NOT RUN"}`,
+              `- **Offline MCP**: ${mcpChecks.join(", ") || "no checks passed"}`,
               ...(testSummaries.length ? testSummaries.map((s, idx) => `- **Suite #${idx + 1}**: \`${s}\``) : ["- **Test suites**: no summary recorded"]),
               "",
             ];
@@ -113,6 +115,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ci-diagnostics-${{ matrix.os }}-node${{ matrix.node }}
-          path: ${{ runner.temp }}/ci-logs
+          path: |
+            ${{ runner.temp }}/ci-logs
+            runtime-data/verify-mcp/*/summary.json
+            runtime-data/verify-mcp/*/events.ndjson
           retention-days: 7
           if-no-files-found: ignore

@@ -63,7 +63,7 @@ export async function runReservedJobExecution(
       host.ready();
       const remaining = deadline - performance.now();
       if (remaining <= 0) throw new ContractError(E.TIMEOUT, 'Body reservation expired.');
-      if (!host.bodyNeedsAdmissionWait({ yieldCombat: true })) return launch();
+      if (!host.bodyNeedsAdmissionWait()) return launch();
       await host.waitReflexRecoveryStep(remaining, controller.signal);
     }
   } catch (err: unknown) {
@@ -501,6 +501,15 @@ export function runJobExecution(
         }
         const capDurationMs = Math.max(0, capEndMono - capStartMono);
         const capSub = extractCapSubAction(cap, args);
+        const timingRec = asRecord(capTiming);
+        const diagRec = asRecord(capDiagnosis);
+        const navExpanded = typeof timingRec?.expanded === 'number' ? timingRec.expanded : (typeof diagRec?.expanded === 'number' ? diagRec.expanded : null);
+        const navCpuMs = typeof timingRec?.searchMs === 'number' ? timingRec.searchMs : null;
+        const navWaitMs = typeof timingRec?.execMs === 'number' ? timingRec.execMs : null;
+        const navSubCause = asString(diagRec?.subCause) ?? asString(timingRec?.subCause) ?? null;
+        const navGoalHash = cap === 'mc.move'
+          ? (asString(diagRec?.goalHash) ?? `${capSub ?? 'to'}:${JSON.stringify(args.to ?? args.near ?? args.entityId ?? args.awayFrom ?? asRecord(args.work)?.targets ?? null).slice(0, 64)}`)
+          : null;
         host.metrics.recordCapability({
           id: cap,
           sub: capSub,
@@ -522,6 +531,12 @@ export function runJobExecution(
           confirmed: capConfirmed,
           diagnosis: capDiagnosis,
           jobId: id,
+          planId: plan?.id ?? null,
+          goalHash: navGoalHash,
+          expanded: navExpanded,
+          cpuMs: navCpuMs,
+          waitMs: navWaitMs,
+          subCause: navSubCause,
           foregroundMode: bodyCalled && spec.kind === 'write' ? (isPlaybook || job.stepPlaybook ? 'playbook' : 'code') : null,
         });
         const capUnknown = capEffects === FX.UNKNOWN || Boolean(capOutcome?.unconfirmed);
@@ -543,6 +558,11 @@ export function runJobExecution(
             ...(capEffects ? { effects: capEffects } : {}),
             ...(capDispatch ? { dispatch: capDispatch } : {}),
             ...(capFenced ? { fenced: true } : {}),
+            ...(navGoalHash ? { goalHash: navGoalHash } : {}),
+            ...(navExpanded != null ? { expanded: navExpanded } : {}),
+            ...(navCpuMs != null ? { cpuMs: navCpuMs } : {}),
+            ...(navWaitMs != null ? { waitMs: navWaitMs } : {}),
+            ...(navSubCause ? { subCause: navSubCause } : {}),
             ...(capDiagnosis ? { diagnosis: capDiagnosis } : {}),
           },
         });

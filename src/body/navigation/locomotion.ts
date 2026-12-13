@@ -6,7 +6,7 @@ import { STOP_XZ, STOP_Y, WorldGeometry } from './work-geometry.js';
 import { corridorBounds, elevationCorridor, footprintCorridor, footprintSupports, groundCorridor, groundMotion,
   jumpCorridor, sweptBodyClear } from './corridor.js';
 import { planBreathEscape } from '../reflex/breath-plan.js';
-import { isEyeSubmerged, resolveRemainingAirMs } from '../world/work-quote.js';
+import { evaluateBreathSafety, isEyeSubmerged } from '../world/work-quote.js';
 import { computeSwimControls, hasClearWaterColumnToAir, treadWaterSurface } from './water-locomotion.js';
 import { readEntityStatusEffects } from '../world-query/threat-sample.js';
 import type { NavObstacleHit, RouteSpec, StancePos, TerrainCellDesc, TerrainSourceLike, TerrainViewLike, Vec3Like } from './types.js';
@@ -508,19 +508,16 @@ export class Locomotion {
     }
     if (head.isFullBlock) return 'suffocation';
     if (fx.water_breathing || fx.conduit_power) return null;
-    const ox = this.oxygenLevel();
-    const airSupply = this.airSupply();
+    const ox = this.oxygenLevel(), airSupply = this.airSupply();
     const hasAir = typeof airSupply === 'number' && Number.isFinite(airSupply);
     const hasOx = typeof ox === 'number' && Number.isFinite(ox);
     if (isEyeSubmerged(this.t, eye) && (hasAir ? airSupply <= 180 : hasOx && ox <= 12)) {
       if (!checkAir) return (hasAir ? airSupply <= 120 : hasOx && ox <= 8) ? 'drowning' : null;
       if (hasAir ? airSupply <= 45 : hasOx && ox <= 3) return 'drowning';
       const exit = breathPlan ? breathPlan().candidates.find((c) => !c.requiresDig) : this.drowningPaths().air[0];
-      if (!exit || exit.requiresDig) return (hasAir ? airSupply <= 165 : hasOx && ox <= 11) ? 'drowning' : null;
-      if (hasAir ? airSupply <= 150 : hasOx && ox <= 10) {
-        const remMs = resolveRemainingAirMs({ airSupply, oxygenLevel: ox });
-        if (exit.ms + 900 >= remMs) return 'drowning';
-      }
+      const v = evaluateBreathSafety({ terrain: this.t, feet: this.feet, eye, inWater: true, airSupply, oxygenLevel: ox, firstBreathMs: exit && !exit.requiresDig ? exit.ms : null });
+      if (v.verdict === 'trapped' || v.verdict === 'unknown') return (hasAir ? airSupply <= 165 : hasOx && ox <= 11) ? 'drowning' : null;
+      if (v.verdict === 'return' && (hasAir ? airSupply <= 150 : hasOx && ox <= 10)) return 'drowning';
     }
     return null;
   }

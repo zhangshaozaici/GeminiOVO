@@ -729,6 +729,7 @@ export function objectiveInventory(body: MissionBodyInput, playbook: string, par
   const bodyEpoch = body?.epoch;
   if (!inventory || inventory.stale || inventory.epoch !== bodyEpoch) {
     throw new ContractError(E.INTERRUPTED, 'Objective inventory is not current.', {
+      hint: 'Call mc.observe({ what: "state" }) or close open windows to resync player slots before retrying.',
       details: { reason: 'inventory_unobserved', wholeCallNotSent: true },
     });
   }
@@ -743,6 +744,29 @@ export function objectiveInventory(body: MissionBodyInput, playbook: string, par
     }
   }
   return counts;
+}
+
+export async function ensureFreshObjectiveInventory(
+  body: (MissionBodyInput & { hasPendingWrite?: () => boolean; syncPlayerSlots?: (timeoutMs?: number) => Promise<unknown> }) | null | undefined,
+  playbook: string,
+  params: ObjectiveParams | null | undefined,
+  timeoutMs = 1200,
+): Promise<Record<string, number>> {
+  const recBody = asRecord(body);
+  const slotFn = body && typeof body.slotSnapshot === 'function' ? body.slotSnapshot : null;
+  const inv = asRecord(slotFn ? slotFn.call(body) : null);
+  const bodyEpoch = body?.epoch;
+  const hasPendingFn = typeof recBody?.hasPendingWrite === 'function' ? (recBody.hasPendingWrite as () => boolean) : null;
+  const syncFn = typeof recBody?.syncPlayerSlots === 'function' ? (recBody.syncPlayerSlots as (ms?: number) => Promise<unknown>) : null;
+  const hasPending = Boolean(inv?.pendingWrite || hasPendingFn?.call(body));
+  const cursorUnknown = Boolean(inv?.cursorUnknown);
+  if (inv && inv.stale === true && inv.epoch === bodyEpoch && !hasPending && !cursorUnknown && syncFn) {
+    await Promise.race([
+      Promise.resolve(syncFn.call(body, timeoutMs)).catch(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, Math.max(50, timeoutMs))),
+    ]);
+  }
+  return objectiveInventory(body, playbook, params);
 }
 
 export function refreshPlanStock(state: MissionObjectiveState, goal: MissionStockGoal, counts: Record<string, number>): Record<string, number> {

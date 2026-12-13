@@ -53,6 +53,7 @@ export interface ExecutorBotLike extends LocoBotLike {
   on(event: string, listener: (...args: unknown[]) => void): unknown;
   off(event: string, listener: (...args: unknown[]) => void): unknown;
   once(event: string, listener: (...args: unknown[]) => void): unknown;
+  listenerCount?: (event: string) => number;
   setControlState: (name: string, active: boolean) => void;
   clearControlStates: () => void;
   lookAt: (point: Vec3, force?: boolean) => Promise<void>;

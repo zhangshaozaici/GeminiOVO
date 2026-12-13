@@ -278,6 +278,8 @@ test('setup-agent merges profiles/JSON/TOML safely with backups, installs portab
   const skillRes = await installPortableSkill({ targetDir: skillTarget });
   assert.ok(existsSync(join(skillRes.skillPath, 'SKILL.md')));
   assert.ok(existsSync(join(skillRes.skillPath, 'references', 'playbooks-index.md')));
+  assert.equal(await readFile(join(skillRes.skillPath, 'references', 'persona.md'), 'utf8'),
+    await readFile(new URL('../../plugin/skills/play-minecraft/references/persona.md', import.meta.url), 'utf8'));
 
   const docReport = await runDoctor({
     profilesPath,

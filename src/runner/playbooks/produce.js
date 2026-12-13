@@ -403,114 +403,97 @@ export async function run(params = {}, ctx = {}) {
       : 'uncertain'
   );
 
-  let furnacePos = params.stationPos ?? params.furnacePos ?? params.pos ?? null;
-  let placedFurnaceItem = null;
-  let hopperBlockedAll = false;
-  let uncertainBelowAll = false;
-  if (!furnacePos) {
-    const furnaces = await mc.find({
-      kind: 'blocks',
-      names: [...compatibleStations],
-      radius: params.radius ?? 20,
-      limit: 6,
-    });
-    const compatible = (Array.isArray(furnaces) ? furnaces : []).filter(
-      (f) => !f.block || compatibleStations.includes(f.block)
-    );
-    if (furnaces.length > 0 && compatible.length === 0) {
-      return fail({ reason: 'incompatible_furnace', remaining: targetCount, decision: [`find_or_place_${compatibleStations[0]}`], snap });
+  const slot2Delta = (ext, fallback) => {
+    const d = Array.isArray(ext?.changedSlots) ? ext.changedSlots.find((s) => s?.slot === 2) : null;
+    if (d) return (d.before !== undefined || d.after !== undefined)
+      ? Math.max(0, (Number.isFinite(d.before?.count) ? d.before.count : fallback) - (Number.isFinite(d.after?.count) ? d.after.count : 0))
+      : (Number.isFinite(d.countDelta) ? Math.max(0, -d.countDelta) : 0);
+    return Number.isFinite(ext?.count ?? ext?.transferred) ? Math.max(0, ext.count ?? ext.transferred) : null;
+  };
+  if (Array.isArray(params.furnacePositions) && params.furnacePositions.length) {
+    let bank = 0, fx = 'confirmed', it = expectedOutputItem ?? null;
+    const empties = [];
+    for (const rp of params.furnacePositions) {
+      if (bank >= targetCount) break;
+      const fp = helpers.floorPos(rp), op = await mc.use({ via: 'block', aim: { pos: fp }, want: { window: true }, autoApproach: true });
+      if (helpers.classifyReceipt(op).isUnknown) return fail({ ...helpers.mutationFailure(op), confirmed: bank, remaining: Math.max(0, targetCount - bank), snap });
+      if (!helpers.confirmedOk(op)) continue;
+      let wid = op?.window?.id ?? null;
+      try {
+        const w = await mc.observe({ what: 'window' });
+        if (!w) continue;
+        wid ??= w.id ?? null;
+        const cs = Array.isArray(w.containerSlots) ? w.containerSlots : [], has = (i) => cs.find((s) => s?.slot === i && (s.count ?? 0) > 0);
+        const inS = has(0), fS = has(1), oS = has(2), burn = Number(w.properties?.['0']) || 0;
+        if (oS && isExpectedOutputItem(oS.name)) {
+          const ext = await mc.window({ action: 'quickMove', slot: 2, ...(wid != null && { windowId: wid }) }), ep = helpers.classifyReceipt(ext);
+          if (ep.isPartial) fx = 'partial';
+          if (ep.isUnknown) return fail({ ...helpers.mutationFailure(ext), confirmed: bank, remaining: Math.max(0, targetCount - bank), snap });
+          const mv = slot2Delta(ext, oS.count) ?? oS.count;
+          if (mv > 0) { bank += mv; it = oS.name; }
+          if (burn <= 0 && !inS && !fS && mv >= oS.count) empties.push(fp);
+        } else if (burn <= 0 && !inS && !fS && !oS) empties.push(fp);
+      } finally { await mc.window({ action: 'close', ...(wid != null && { windowId: wid }) }).catch(() => {}); }
     }
+    if (params.recoverFurnaces === true && typeof mc.dig === 'function') for (const fp of empties) await mc.dig({ pos: fp, collect: true, autoApproach: true }).catch(() => {});
+    snap = await mc.observe({ what: 'state' });
+    const rem = Math.max(0, targetCount - bank);
+    return helpers.buildReceipt({ status: rem === 0 ? 'ok' : (bank > 0 ? 'partial' : 'escalate'), playbook: 'produce', item: it ?? outputItem, produced: bank, confirmed: bank, remaining: rem, methodUsed: 'smelt', effects: fx, stateSummary: helpers.summarizeState(snap) });
+  }
+  let furnacePos = params.stationPos ?? params.furnacePos ?? params.pos ?? null, placedFurnaceItem = null, hopperBlockedAll = false, uncertainBelowAll = false;
+  if (!furnacePos) {
+    const furnaces = await mc.find({ kind: 'blocks', names: [...compatibleStations], radius: params.radius ?? 20, limit: 6 });
+    const compatible = (Array.isArray(furnaces) ? furnaces : []).filter((f) => !f.block || compatibleStations.includes(f.block));
+    if (furnaces.length > 0 && compatible.length === 0) return fail({ reason: 'incompatible_furnace', remaining: targetCount, decision: [`find_or_place_${compatibleStations[0]}`], snap });
     let filtered = compatible;
     if (compatible.length > 0) {
-      const seenBelow = new Set();
-      const belowPositions = [];
+      const seenBelow = new Set(), belowPositions = [];
       for (const cand of compatible) {
         if (!cand?.pos) continue;
-        const fp = helpers.floorPos(cand.pos);
-        const bp = { x: fp.x, y: fp.y - 1, z: fp.z };
+        const fp = helpers.floorPos(cand.pos), bp = { x: fp.x, y: fp.y - 1, z: fp.z };
         if (snap?.pos && helpers.dist3(snap.pos, bp) > 48) continue;
         const bk = helpers.cellKey(bp.x, bp.y, bp.z);
         if (!seenBelow.has(bk)) { seenBelow.add(bk); belowPositions.push(bp); }
       }
       const belowMap = await observeBlocksMap(belowPositions);
-      if (!belowMap) {
-        uncertainBelowAll = true;
-        filtered = [];
-      } else {
+      if (!belowMap) { uncertainBelowAll = true; filtered = []; }
+      else {
         filtered = compatible.filter((cand) => {
           if (!cand?.pos) return false;
-          const fp = helpers.floorPos(cand.pos);
-          const status = classifyBelowBlock(belowMap.get(helpers.cellKey(fp.x, fp.y - 1, fp.z)));
-          if (status === 'hopper') { hopperBlockedAll = true; return false; }
-          if (status !== 'ok') { uncertainBelowAll = true; return false; }
+          const fp = helpers.floorPos(cand.pos), st = classifyBelowBlock(belowMap.get(helpers.cellKey(fp.x, fp.y - 1, fp.z)));
+          if (st === 'hopper') { hopperBlockedAll = true; return false; }
+          if (st !== 'ok') { uncertainBelowAll = true; return false; }
           return true;
         });
         if (filtered.length > 0) { hopperBlockedAll = false; uncertainBelowAll = false; }
       }
     }
     furnacePos = filtered[0]?.pos ?? null;
-    if (!furnacePos && !hopperBlockedAll && !uncertainBelowAll && params.autoPlaceFurnace !== false &&
-        helpers.countItem(snap, inputItem) > 0 && preferredFuel) {
-      let station = compatibleStations.find((name) => helpers.countItem(snap, name) > 0) ?? (params.station ?? 'furnace');
-      if (helpers.countItem(snap, station) === 0 && params.autoDependencies !== false) {
-        const tryCraftStation = async (stName) => {
-          if (stName === 'furnace' && helpers.countItem(snap, ['cobblestone', 'cobbled_deepslate', 'blackstone']) < 8) return null;
-          const crafted = await run({ method: 'craft', item: stName, count: 1, autoPlaceTable: params.autoPlaceTable,
-            keepStation: params.keepStation, useTable: params.useTable, maxDependencySteps: params.maxDependencySteps }, ctx);
-          if (helpers.classifyReceipt(crafted).isUnknown) return crafted;
-          if (crafted.status === 'ok') snap = await mc.observe({ what: 'state' });
-          return crafted;
-        };
-        const firstCraft = await tryCraftStation(station);
-        if (firstCraft && helpers.classifyReceipt(firstCraft).isUnknown) {
-          return fail({ ...helpers.mutationFailure(firstCraft), confirmed: 0, remaining: targetCount, snap });
-        }
+    if (!furnacePos && !hopperBlockedAll && !uncertainBelowAll && params.autoPlaceFurnace !== false && helpers.countItem(snap, inputItem) > 0 && preferredFuel) {
+      const station = compatibleStations.find((name) => helpers.countItem(snap, name) > 0) ?? (params.station ?? 'furnace');
+      if (helpers.countItem(snap, station) === 0 && params.autoDependencies !== false && !(station === 'furnace' && helpers.countItem(snap, ['cobblestone', 'cobbled_deepslate', 'blackstone']) < 8)) {
+        const cr = await run({ method: 'craft', item: station, count: 1, autoPlaceTable: params.autoPlaceTable, keepStation: params.keepStation, useTable: params.useTable, maxDependencySteps: params.maxDependencySteps }, ctx);
+        if (helpers.classifyReceipt(cr).isUnknown) return fail({ ...helpers.mutationFailure(cr), confirmed: 0, remaining: targetCount, snap });
+        if (cr.status === 'ok') snap = await mc.observe({ what: 'state' });
       }
       if (helpers.countItem(snap, station) > 0) {
         const placed = await helpers.placeStation(station, snap, { ctx, ...(params.maxBreak !== undefined && { maxBreak: params.maxBreak }) });
         if (!placed.ok) return fail({ reason: placed.reason, remaining: targetCount, snap });
-        furnacePos = placed.pos;
-        if (placed.placed) placedFurnaceItem = station;
-        snap = placed.snap;
+        furnacePos = placed.pos; if (placed.placed) placedFurnaceItem = station; snap = placed.snap;
       }
     }
   } else {
-    const fp = helpers.floorPos(furnacePos);
-    const belowPos = { x: fp.x, y: fp.y - 1, z: fp.z };
-    const obsMap = await observeBlocksMap([fp, belowPos]);
-    const knownStation = obsMap?.get(helpers.cellKey(fp.x, fp.y, fp.z));
-    if (knownStation?.state === 'known' && !compatibleStations.includes(knownStation.block)) {
-      const isOtherFurnace = ['furnace', 'blast_furnace', 'smoker'].includes(knownStation.block);
-      return fail({
-        reason: isOtherFurnace ? 'incompatible_furnace' : 'invalid_station',
-        remaining: targetCount,
-        decision: [`find_or_place_${compatibleStations[0]}`],
-        snap,
-      });
+    const fp = helpers.floorPos(furnacePos), bp = { x: fp.x, y: fp.y - 1, z: fp.z }, obsMap = await observeBlocksMap([fp, bp]);
+    const ks = obsMap?.get(helpers.cellKey(fp.x, fp.y, fp.z));
+    if (ks?.state === 'known' && !compatibleStations.includes(ks.block)) {
+      return fail({ reason: ['furnace', 'blast_furnace', 'smoker'].includes(ks.block) ? 'incompatible_furnace' : 'invalid_station', remaining: targetCount, decision: [`find_or_place_${compatibleStations[0]}`], snap });
     }
-    const belowStatus = classifyBelowBlock(obsMap?.get(helpers.cellKey(belowPos.x, belowPos.y, belowPos.z)));
-    if (belowStatus !== 'ok') {
-      const reason = belowStatus === 'hopper' ? 'hopper_attached_furnace' : 'furnace_below_uncertain';
-      return fail({
-        reason,
-        remaining: targetCount,
-        decision: ['choose_unhoppered_furnace', belowStatus === 'hopper' ? 'remove_hopper_below_furnace' : 'inspect_below_furnace'],
-        snap,
-      });
-    }
+    const bs = classifyBelowBlock(obsMap?.get(helpers.cellKey(bp.x, bp.y, bp.z)));
+    if (bs !== 'ok') return fail({ reason: bs === 'hopper' ? 'hopper_attached_furnace' : 'furnace_below_uncertain', remaining: targetCount, decision: ['choose_unhoppered_furnace', bs === 'hopper' ? 'remove_hopper_below_furnace' : 'inspect_below_furnace'], snap });
   }
-
   if (!furnacePos) {
-    const noValidReason = hopperBlockedAll && !uncertainBelowAll
-      ? 'hopper_attached_furnace'
-      : uncertainBelowAll
-        ? 'furnace_below_uncertain'
-        : 'no_furnace_found';
-    return fail({
-      reason: noValidReason,
-      decision: noValidReason === 'no_furnace_found' ? ['place_furnace_or_provide_pos'] : ['choose_unhoppered_furnace', 'remove_hopper_below_furnace'],
-      snap,
-    });
+    const r = hopperBlockedAll && !uncertainBelowAll ? 'hopper_attached_furnace' : (uncertainBelowAll ? 'furnace_below_uncertain' : 'no_furnace_found');
+    return fail({ reason: r, decision: r === 'no_furnace_found' ? ['place_furnace_or_provide_pos'] : ['choose_unhoppered_furnace', 'remove_hopper_below_furnace'], snap });
   }
 
   let collected = 0;
@@ -733,66 +716,27 @@ export async function run(params = {}, ctx = {}) {
         const remainingNeeded = Math.max(0, targetCount - collected);
         furnaceEmpty = liveBurn <= 0 && !inSlot && !fuelSlot && !outSlot;
 
-        if (remainingNeeded > 0 && outSlot && isExpectedOutputItem(outSlot.name) && (!collectedItem || collectedItem === outSlot.name)) {
-          if (outSlot.count >= remainingNeeded || isLastPoll || furnaceIdleOut || inputExhausted) {
-            // MC 1.20.1 furnace output slot 2 is craftingResultSlot (atomic take-only; cannot split via partial move).
-            const expectedMoved = outSlot.count;
-            const ext = await mc.window({
-              action: 'quickMove',
-              slot: 2,
-              ...fenceArgs,
-            });
-
-            const proof = helpers.classifyReceipt(ext);
-            if (proof.isPartial) effects = 'partial';
-            if (proof.isUnknown) {
-              unconfirmed = true;
-              break;
+        if (remainingNeeded > 0 && outSlot && outSlot.count > 0 && isExpectedOutputItem(outSlot.name) && (!collectedItem || collectedItem === outSlot.name) &&
+            (outSlot.count >= remainingNeeded || isLastPoll || furnaceIdleOut || inputExhausted)) {
+          const expectedMoved = outSlot.count, ext = await mc.window({ action: 'quickMove', slot: 2, ...fenceArgs }), proof = helpers.classifyReceipt(ext);
+          if (proof.isPartial) effects = 'partial';
+          if (proof.isUnknown) { unconfirmed = true; break; }
+          if (!proof.isNotSent && (ext?.status === 'ok' || ext?.status === 'partial')) {
+            let moved = slot2Delta(ext, outSlot.count);
+            if (moved == null) {
+              const aw = await mc.observe({ what: 'window' }), aid = aw?.id ?? null, agen = aw?.windowGeneration ?? aw?.generation ?? null;
+              if (!aw || (fenceWinId !== null && aid !== fenceWinId) || (fenceWinGen !== null && agen !== fenceWinGen)) { windowMismatch = true; break; }
+              const ao = (aw.containerSlots ?? []).find((s) => s.slot === 2);
+              moved = Math.max(0, outSlot.count - (ao && isExpectedOutputItem(ao.name) ? (ao.count ?? 0) : 0));
             }
-            if (!proof.isNotSent && (ext?.status === 'ok' || ext?.status === 'partial')) {
-              let moved = 0;
-              if (Array.isArray(ext.changedSlots)) {
-                const slot2Diff = ext.changedSlots.find((s) => s && s.slot === 2);
-                if (slot2Diff) {
-                  if (slot2Diff.before !== undefined || slot2Diff.after !== undefined) {
-                    const beforeCount = Number.isFinite(slot2Diff.before?.count) ? slot2Diff.before.count : outSlot.count;
-                    const afterCount = Number.isFinite(slot2Diff.after?.count) ? slot2Diff.after.count : 0;
-                    moved = Math.max(0, beforeCount - afterCount);
-                  } else if (Number.isFinite(slot2Diff.countDelta)) {
-                    moved = Math.max(0, -slot2Diff.countDelta);
-                  }
-                }
-              } else if (Number.isFinite(ext.count ?? ext.transferred)) {
-                moved = Math.max(0, ext.count ?? ext.transferred);
-              } else {
-                const afterWin = await mc.observe({ what: 'window' });
-                const afterId = afterWin?.id ?? null;
-                const afterGen = afterWin?.windowGeneration ?? afterWin?.generation ?? null;
-                if (
-                  !afterWin ||
-                  (fenceWinId !== null && afterId !== fenceWinId) ||
-                  (fenceWinGen !== null && afterGen !== fenceWinGen)
-                ) {
-                  windowMismatch = true;
-                  break;
-                }
-                const afterOut = (afterWin.containerSlots ?? []).find((s) => s.slot === 2);
-                const remainingInSlot = afterOut && isExpectedOutputItem(afterOut.name) ? (afterOut.count ?? 0) : 0;
-                moved = Math.max(0, outSlot.count - remainingInSlot);
-              }
-              if (moved > 0) {
-                collected += moved;
-                collectedItem = outSlot.name;
-                if (moved >= expectedMoved && liveBurn <= 0 && !inSlot && !fuelSlot) furnaceEmpty = true;
-              }
-              if (furnaceIdleOut && inSlot && collected < targetCount) earlyFailReason = 'no_fuel';
-              else if (missingBagInput && !inSlot && collected < targetCount) earlyFailReason = `missing_${inputItem}`;
-              if (collected >= targetCount || moved < expectedMoved || furnaceIdleOut || (missingBagInput && !inSlot)) break;
-            } else if (ext?.reason === 'inventory_full') {
-              earlyFailReason = 'inventory_full';
-              break;
+            if (moved > 0) {
+              collected += moved; collectedItem = outSlot.name;
+              if (moved >= expectedMoved && liveBurn <= 0 && !inSlot && !fuelSlot) furnaceEmpty = true;
             }
-          }
+            if (furnaceIdleOut && inSlot && collected < targetCount) earlyFailReason = 'no_fuel';
+            else if (missingBagInput && !inSlot && collected < targetCount) earlyFailReason = `missing_${inputItem}`;
+            if (collected >= targetCount || moved < expectedMoved || furnaceIdleOut || (missingBagInput && !inSlot)) break;
+          } else if (ext?.reason === 'inventory_full') { earlyFailReason = 'inventory_full'; break; }
         }
         if (idleNoFuelPolls >= 2 && liveBurn <= 0 && (!fuelSlot || helpers.catalog.fuelUnitsFor(fuelSlot.name) <= 0)) {
           // #45: Attempt mid-poll fuel refill if player bag still holds burnable fuel.
@@ -801,8 +745,8 @@ export async function run(params = {}, ctx = {}) {
             (explicitFuel ? s.name === explicitFuel : canAutoBurn(s.name)) &&
             helpers.catalog.fuelUnitsFor(s.name) > 0
           );
-          if (refillFuel && inSlot && (!fuelSlot || fuelSlot.name === 'bucket')) {
-            if (fuelSlot?.name === 'bucket') {
+          if (refillFuel && inSlot && (!fuelSlot || (fuelSlot.name === 'bucket' && fuelSlot.count > 0))) {
+            if (fuelSlot?.name === 'bucket' && fuelSlot.count > 0) {
               await mc.window({ action: 'quickMove', slot: 1, ...fenceArgs }).catch(() => {});
             }
             const refUnits = Math.max(0.25, helpers.catalog.fuelUnitsFor(refillFuel.name));

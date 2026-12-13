@@ -866,8 +866,10 @@ export function createDig763Controller(bot: MineflayerBotLike, options: Dig763Op
               initialInWater = initialInWater || curInWater;
               const recomputed = typeof bot.digTime === 'function' ? bot.digTime(block) : computeDigTime(block);
               const maxMid = typeof runOpts.maxMidDigMs === 'number' && Number.isFinite(runOpts.maxMidDigMs) ? runOpts.maxMidDigMs : 3500;
-              const oxMs = typeof bot.oxygenLevel === 'number' && Number.isFinite(bot.oxygenLevel) ? bot.oxygenLevel * 1000 : Infinity;
-              if (newlySubmerged && !runOpts.emergencyBreath && !runOpts.allowSlowDig && Number.isFinite(recomputed) && (recomputed > maxMid || oxMs < recomputed + 1500)) {
+              const oxMs = typeof bot.airSupply === 'number' && Number.isFinite(bot.airSupply)
+                ? Math.max(0, bot.airSupply) * 50
+                : (typeof bot.oxygenLevel === 'number' && Number.isFinite(bot.oxygenLevel) ? Math.max(0, bot.oxygenLevel) * 750 : null);
+              if (newlySubmerged && !runOpts.emergencyBreath && !runOpts.allowSlowDig && Number.isFinite(recomputed) && (recomputed > maxMid || oxMs == null || oxMs < recomputed + 1500)) {
                 cancel('submerged_mid_dig');
                 return;
               }

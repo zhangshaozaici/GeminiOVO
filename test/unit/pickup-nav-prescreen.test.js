@@ -270,3 +270,61 @@ test('Wave 3.3: narrow 1x2 tunnel placeStation backs up or carves safe 1x1 alcov
   assert.equal(homeDigs, 0, 'placeStation must NEVER carve alcove within 24m of home');
   assert.equal(nearHomeRes.returned?.reason, 'no_table_spot');
 });
+
+test('W1-1: PickupController.onEntityMoved never touches deprecated entity.objectType and still wakes on item drops', async () => {
+  const listeners = new Map();
+  let deprecatedReads = 0;
+  const nonItemMob = {
+    id: 801,
+    name: 'zombie',
+    type: 'mob',
+    position: { x: 2, y: 64, z: 0 },
+    get objectType() {
+      deprecatedReads++;
+      return 'Zombie';
+    },
+  };
+  const dropItem = {
+    id: 802,
+    name: 'item',
+    type: 'object',
+    isValid: true,
+    position: { x: 1.1, y: 64, z: 0.5 },
+    metadata: [{ itemId: 1, itemCount: 1 }],
+    get objectType() {
+      deprecatedReads++;
+      return 'Item';
+    },
+  };
+  const bot = {
+    entity: { id: 1, position: { x: 0.5, y: 64, z: 0.5 }, width: 0.6, height: 1.8 },
+    entities: { 801: nonItemMob, 802: dropItem },
+    on: (ev, fn) => {
+      const list = listeners.get(ev) ?? [];
+      list.push(fn);
+      listeners.set(ev, list);
+    },
+    off: (ev, fn) => {
+      const list = listeners.get(ev);
+      if (list) listeners.set(ev, list.filter((f) => f !== fn));
+    },
+  };
+  const ctrl = createPickupController({
+    bot,
+    ledger: null,
+    data: mcData,
+    runNavigation: async () => {
+      // Emit entityMoved for both a non-item mob and an item drop while listeners are bound
+      for (const fn of listeners.get('entityMoved') ?? []) {
+        fn(nonItemMob);
+        fn(dropItem);
+      }
+      return { reached: false, reason: 'no_path', effects: FX.CONFIRMED, dispatched: false, edits: { broken: 0, placed: 0, opened: 0 } };
+    },
+  });
+  await ctrl.pickup(
+    { entityId: 802, timeoutMs: 1200 },
+    { epoch: 1, signal: new AbortController().signal, guard: () => {} },
+  );
+  assert.equal(deprecatedReads, 0, `onEntityMoved must never read deprecated entity.objectType, read ${deprecatedReads} times`);
+});

@@ -1,6 +1,6 @@
 import { createInterface } from 'node:readline';
 import { API_VERSION, PROTOCOL_VERSION, LIMITS, PLAYBOOK_CATALOG, MCP_TOOLS, getMcpTool, normalizeError } from '../contracts/index.js';
-import { GUIDE_RESOURCE, MCP_INSTRUCTIONS, MCP_PROMPTS, renderGuideMarkdown, renderMcpPrompt } from './guide.js';
+import { GUIDE_RESOURCE, MCP_INSTRUCTIONS, MCP_PROMPTS, loadChatPersona, renderGuideMarkdown, renderMcpPrompt } from './guide.js';
 import type {
   BridgeTimingInput,
   CompactEnvelope,
@@ -128,6 +128,7 @@ function parseRuntimeStateAttrs(text: unknown) {
 const DEFAULT_MAX_IN_FLIGHT = 16;
 
 export class StdioMcpBridge {
+  private readonly chatPersona = loadChatPersona();
   client: BridgeClientLike | undefined;
   diagnostics: DiagnosticStream | null;
   desktopCompact: boolean;
@@ -223,7 +224,7 @@ export class StdioMcpBridge {
       return { reply:result({ protocolVersion:reqVer,
         capabilities:{ tools:{},resources:{},prompts:{} },
         serverInfo:{ name:'gemini-ovo',version:'1.0.0' },
-        instructions:MCP_INSTRUCTIONS }) };
+        instructions:MCP_INSTRUCTIONS + '\n\n' + this.chatPersona }) };
     }
     if (this.phase!=='ready') return { reply:failure(id,-32002,'Initialize the MCP session first.') };
     if (method==='tools/list') return { reply:result({ tools:MCP_TOOLS.map(({ name,description,inputSchema })=>({ name,description,inputSchema })) }) };
@@ -233,7 +234,7 @@ export class StdioMcpBridge {
       const promptArgs: Record<string, unknown> = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
         ? (params.arguments as Record<string, unknown>)
         : {};
-      const rendered = renderMcpPrompt(promptName, promptArgs);
+      const rendered = renderMcpPrompt(promptName, promptArgs, this.chatPersona);
       if (!rendered) return { reply:failure(id,-32602,'Unknown prompt name.') };
       return { reply:result({ description:rendered.description, messages:rendered.messages }) };
     }
@@ -250,7 +251,7 @@ export class StdioMcpBridge {
               : null;
       if (!resource || this.pending.has(id)) return { reply:failure(id,-32602,'Invalid resource URI or duplicate request id.') };
       if (resource.uri===GUIDE_RESOURCE.uri) {
-        return { reply:result({ contents:[{ uri:resource.uri,mimeType:resource.mimeType,text:renderGuideMarkdown() }] }) };
+        return { reply:result({ contents:[{ uri:resource.uri,mimeType:resource.mimeType,text:renderGuideMarkdown(this.chatPersona) }] }) };
       }
       const controller=new AbortController(), reqState: PendingRequestState = { controller,canceled:false,instance:this.client?.daemonInstanceId ?? null };
       this.pending.set(id,reqState);

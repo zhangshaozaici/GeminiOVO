@@ -1298,6 +1298,8 @@ export class WorldQuery {
         sectionsUnloaded,
         uncertainSkipped: stats?.uncertainSkipped ?? 0,
         ratio,
+        ...(typeof stats?.maxSyncSliceMs === 'number' ? { maxSyncSliceMs: Number(stats.maxSyncSliceMs.toFixed(3)) } : {}),
+        ...(typeof stats?.yieldCount === 'number' ? { yieldCount: stats.yieldCount } : {}),
       },
       enumerable: false,
     });
@@ -1491,58 +1493,47 @@ export class WorldQuery {
    * Cooperative async section-indexed block query yielding via `setImmediate`
    * on large scans so physics and reflex ticks are not starved.
    */
-  async findBlocks(
-    opts: FindBlocksOptions | Record<string, unknown> = {},
-    ctx: OperationContextLike | null = null,
-  ): Promise<WorldQueryResult> {
+  async findBlocks(opts: FindBlocksOptions | Record<string, unknown> = {}, ctx: OperationContextLike | null = null): Promise<WorldQueryResult> {
     const rawOpts = opts as FindBlocksOptions;
     const checkCtx = () => {
       if (ctx?.signal?.aborted) {
-        throw ctx.signal.reason instanceof ContractError
-          ? ctx.signal.reason
-          : new ContractError(E.INTERRUPTED, 'WorldQuery aborted.');
+        throw ctx.signal.reason instanceof ContractError ? ctx.signal.reason : new ContractError(E.INTERRUPTED, 'WorldQuery aborted.');
       }
       ctx?.guard?.();
     };
     checkCtx();
-    const startScope = this._syncScope();
-    const bot = this._getBot();
-    const spec = this._resolveQuerySpec(rawOpts, bot);
-    const stats: ScanStats = { sectionsLoaded: 0, sectionsUnloaded: 0, uncertainSkipped: 0 };
+    const startScope = this._syncScope(), bot = this._getBot(), spec = this._resolveQuerySpec(rawOpts, bot);
+    const stats: ScanStats = { sectionsLoaded: 0, sectionsUnloaded: 0, uncertainSkipped: 0, maxSyncSliceMs: 0, yieldCount: 0 };
     if (!spec || spec.wantedIds.size === 0 || spec.limit <= 0 || spec.radius < 0 || spec.yMin > spec.yMax) {
       return this._attachCoverage<BlockMatch>([], stats);
     }
-
     const world = bot?.world ?? null;
-    if (!world) {
-      return this.findBlocksSync(rawOpts);
-    }
-
+    if (!world) return this.findBlocksSync(rawOpts);
     const { rawLimit, heap, isExposed, clusterTracker } = this._initWorldScan(bot, spec, world);
     const sections = this._enumerateBoundedSections(spec, spec.yMin, spec.yMax + 1);
-    const yieldBudgetMs = rawOpts?.yieldBudgetMs ?? 4;
-    const yieldSections = rawOpts?.yieldSections ?? 24;
-    let sliceStart = performance.now();
-    let scannedInSlice = 0;
+    const yieldBudgetMs = Math.max(0.5, rawOpts?.yieldBudgetMs ?? 4), yieldSections = Math.max(1, rawOpts?.yieldSections ?? 24);
+    const yieldSkippedSections = Math.max(yieldSections * 4, 64);
+    let sliceStart = performance.now(), scannedInSlice = 0, visitedInSlice = 0;
 
     for (let i = 0; i < sections.length; i++) {
       const outcome = this._scanWorldSection(world, sections[i], spec, heap, isExposed, stats, clusterTracker, sections.length - i);
       if (outcome === 'break') break;
-      if (outcome !== 'scanned') continue;
-      scannedInSlice++;
-
-      if (i + 1 < sections.length && (scannedInSlice >= yieldSections || performance.now() - sliceStart >= yieldBudgetMs)) {
+      visitedInSlice++;
+      if (outcome === 'scanned') scannedInSlice++;
+      const elapsed = performance.now() - sliceStart;
+      if (elapsed > stats.maxSyncSliceMs!) stats.maxSyncSliceMs = elapsed;
+      if (i + 1 < sections.length && (scannedInSlice >= yieldSections || visitedInSlice >= yieldSkippedSections || elapsed >= yieldBudgetMs)) {
+        stats.yieldCount!++;
         await yieldTurn();
         checkCtx();
         const curScope = this._syncScope();
         if (curScope.epoch !== startScope.epoch || curScope.dimension !== startScope.dimension) {
           throw new ContractError(E.EPOCH_STALE, 'World scope changed during WorldQuery.');
         }
-        sliceStart = performance.now();
-        scannedInSlice = 0;
+        sliceStart = performance.now(); scannedInSlice = 0; visitedInSlice = 0;
       }
     }
-
+    stats.maxSyncSliceMs = Math.max(stats.maxSyncSliceMs!, performance.now() - sliceStart);
     return this._finalizeBlockResultsAsync(heap, spec, rawLimit, stats, checkCtx, yieldBudgetMs, bot, world);
   }
 }

@@ -246,7 +246,11 @@ export class NavigationEngine {
       }
     };
     const onChunkLoad = (p: unknown) => chunk(p, true), onChunkUnload = (p: unknown) => chunk(p, false);
-    const pull = () => (probe ? ex!.invalidate(null) : ex!.correct());
+    const pull = () => {
+      if (probe) { ex!.invalidate(null); return; }
+      const listenerCount = typeof bot.listenerCount === 'function' ? bot.listenerCount('forcedMove') : null;
+      ex!.correct({ listenerCount });
+    };
     const entity = () => ex!.entityChanged();
     body.on?.('serverBlock', update); body.on?.('serverInventory', onInventory);
     body.on?.('reflexPause', onReflexPause); body.on?.('reflexResume', onReflexResume);

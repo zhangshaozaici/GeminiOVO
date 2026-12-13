@@ -169,6 +169,12 @@ export interface CapabilityMetricsInput {
   goalMet?: unknown;
   diagnosis?: unknown;
   jobId?: unknown;
+  planId?: unknown;
+  goalHash?: unknown;
+  expanded?: unknown;
+  cpuMs?: unknown;
+  waitMs?: unknown;
+  subCause?: unknown;
   foregroundMode?: unknown;
 }
 
@@ -541,7 +547,7 @@ export class MetricsTracker {
     };
     this.errorCodes = Object.create(null);
     this.v5SubStats = new Map();
-    this.v5DispatchEffects = zeros(['not_sent', 'sent_confirmed', 'sent_partial', 'sent_unknown', 'in_doubt']);
+    this.v5DispatchEffects = zeros(['not_sent', 'sent_confirmed', 'sent_partial', 'sent_interrupted', 'sent_unknown', 'in_doubt']);
     this.v5Signals = zeros(['fenced_count', 'cursor_unknown_count', 'goal_not_met_count', 'known_rejected_count', 'true_unknown_count']);
     this.v5BlockReasons = Object.create(null);
     this.v5MissingEvidence = Object.create(null);
@@ -667,7 +673,12 @@ export class MetricsTracker {
       return 'sent_confirmed';
     }
     if (dispatch === 'sent') {
-      if (effects === 'unknown' || outcome?.unconfirmed || errorCode) return 'sent_unknown';
+      if (effects === 'unknown' || outcome?.unconfirmed) return 'sent_unknown';
+      if (errorCode) {
+        if (errorCode === 'UNCONFIRMED_EFFECT') return 'in_doubt';
+        if (effects === 'confirmed' || effects === 'partial') return 'sent_interrupted';
+        return 'sent_unknown';
+      }
       if (effects === 'partial' || outcome?.partial) return 'sent_partial';
       return 'sent_confirmed';
     }
@@ -1016,29 +1027,14 @@ export class MetricsTracker {
     if (saved > 0) this.delivery.job_finished_dedup_saved_chars += saved;
   }
 
-  recordCapability({
-    id = '',
-    sub = null,
-    kind = null,
-    durationMs = 0,
-    startedAt = null,
-    endedAt = null,
-    errorCode = null,
-    outcome = null,
-    confirmed = null,
-    confirmMs = null,
-    phases = {},
-    dispatch = null,
-    effects = null,
-    reason = null,
-    missingEvidence = null,
-    fenced = false,
-    cursorUnknown = false,
-    goalMet = null,
-    diagnosis = null,
-    jobId = null,
-    foregroundMode = null,
-  }: CapabilityMetricsInput = {}): void {
+  recordCapability(input: CapabilityMetricsInput = {}): void {
+    const {
+      id = '', sub = null, kind = null, durationMs = 0, startedAt = null, endedAt = null, errorCode = null,
+      outcome = null, confirmed = null, confirmMs = null, phases = {}, dispatch = null, effects = null,
+      reason = null, missingEvidence = null, fenced = false, cursorUnknown = false, goalMet = null,
+      diagnosis = null, jobId = null, planId = null, goalHash = null, expanded = null, cpuMs = null,
+      waitMs = null, subCause = null, foregroundMode = null,
+    } = input;
     const hasInterval = typeof startedAt === 'number' && typeof endedAt === 'number' &&
       Number.isFinite(startedAt) && Number.isFinite(endedAt) && endedAt >= startedAt;
     const effectiveDurationMs = nonnegative(durationMs)
@@ -1118,6 +1114,12 @@ export class MetricsTracker {
         this._pushRing(this.recentIssues, MAX_RECENT_ISSUES, {
           at: new Date(this.clock()).toISOString(),
           job_id: typeof jobId === 'string' ? jobId : null,
+          ...(typeof planId === 'string' ? { plan_id: planId } : {}),
+          ...(typeof goalHash === 'string' ? { goal_hash: goalHash } : {}),
+          ...(typeof expanded === 'number' && Number.isFinite(expanded) ? { expanded } : {}),
+          ...(typeof cpuMs === 'number' && Number.isFinite(cpuMs) ? { cpu_ms: round2(cpuMs) } : {}),
+          ...(typeof waitMs === 'number' && Number.isFinite(waitMs) ? { wait_ms: round2(waitMs) } : {}),
+          ...(typeof subCause === 'string' ? { sub_cause: sanitizeMetricTag(subCause, 'other') } : {}),
           kind: 'capability',
           id,
           sub: sub ? sanitizeMetricTag(String(sub), 'other') : null,

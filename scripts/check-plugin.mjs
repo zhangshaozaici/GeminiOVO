@@ -93,6 +93,10 @@ export function verifyPluginDir({ dir = DEFAULT_PLUGIN_DIR, installed = false, p
 
   const skillPath = checkExists('skills/play-minecraft/SKILL.md');
   const companionPath = checkExists('skills/play-minecraft/references/companion.md');
+  const personaPath = checkExists('skills/play-minecraft/references/persona.md');
+  if (personaPath && (statSync(personaPath).size > 4096 || !readFileSync(personaPath, 'utf8').trim())) {
+    errors.push('persona.md must contain a non-empty in-game persona of at most 4096 bytes.');
+  }
   if (companionPath && statSync(companionPath).size > 2048) {
     errors.push(`skills/play-minecraft/references/companion.md exceeds 2048 bytes budget.`);
   }

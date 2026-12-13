@@ -235,8 +235,15 @@ export class BotEventBridge {
 
     on(bot, 'death', () => {
       const pos = point(bot.entity?.position) ?? s.lastAlivePose;
-      s.pendingDeathAt = Date.now();
+      const deathNow = Date.now();
+      s.pendingDeathAt = deathNow;
       if (pos) s.lastDeathHint = deathHint(pos, dimensionName(bot.game?.dimension) ?? dimensionName(s.dimension), s.pendingDeathAt, 'observed_pose');
+      const recentDmg = Array.isArray(s.recentDamageEvents)
+        ? s.recentDamageEvents.filter((ev) => ev && ev.epoch === this.driver.epoch && deathNow - ev.at <= 15_000)
+        : [];
+      const fatalDamage = recentDmg.length ? recentDmg[recentDmg.length - 1] : null;
+      const attributedCause = fatalDamage?.damageType
+        ?? (fatalDamage?.sourceName ? `entity:${fatalDamage.sourceName}` : null);
       resetAir(s);
       asFallWater(s.fallWater)?.interrupt?.('death'); s.ultrawarm = null; s.dimensionMeta = null;
       s.tactical = createTacticalContext(); s.tacticalInputs = null;
@@ -246,7 +253,13 @@ export class BotEventBridge {
       this.driver.autonomy.setEpoch?.(this.driver.epoch, 'death');
       this.driver._emitReadinessIfChanged('death');
       const hint = s.lastDeathHint;
-      event('lifecycle', { type: 'death', ...(hint && { deathPos: hint.pos, deathDimension: hint.dimension, deathAt: hint.at, lastDeathHint: hint }) });
+      event('lifecycle', {
+        type: 'death',
+        ...(attributedCause ? { deathCause: attributedCause } : {}),
+        ...(fatalDamage ? { deathDamage: fatalDamage } : {}),
+        ...(recentDmg.length ? { recentDamageEvents: recentDmg.slice(-5) } : {}),
+        ...(hint && { deathPos: hint.pos, deathDimension: hint.dimension, deathAt: hint.at, lastDeathHint: hint }),
+      });
     });
     on(bot, 'respawn', () => {
       const oldWin = bot.currentWindow ?? null;
@@ -288,6 +301,7 @@ export class BotEventBridge {
       s.lastDamageSourceAt = null;
       s.lastDamageType = null;
       s.lastDamageTypeAt = null;
+      s.recentDamageEvents = [];
       const resetTracker = s.damageTracker?.reset as ((hp?: number, abs?: number) => void) | undefined;
       resetTracker?.call(s.damageTracker, bot.health, bot.entity?.absorption ?? bot.absorption ?? s.absorption ?? 0);
       if (s.gate) { s.gate.spawned = true; s.gate.spawnedAt = Date.now(); }
