@@ -41,6 +41,10 @@ export interface TerrainLike {
   columnTopSolidY?: (x: number, z: number) => number;
 }
 
+function surfaceFloor({ surface }: JourneyMoveArgs): number | undefined {
+  return surface && typeof surface === 'object' && Number.isFinite(surface.minY) ? surface.minY : undefined;
+}
+
 export function shouldOrchestrateJourney(args: JourneyMoveArgs, startPos: JourneyVec3Like | null | undefined): boolean {
   if (!startPos || !Number.isFinite(startPos.x) || !Number.isFinite(startPos.y) || !Number.isFinite(startPos.z)) return false;
   if (args.to && Number.isFinite(args.to.y)) {
@@ -53,11 +57,8 @@ export function shouldOrchestrateJourney(args: JourneyMoveArgs, startPos: Journe
   if (args.overland && Number.isFinite(args.overland.x) && Number.isFinite(args.overland.z)) {
     return Math.hypot(args.overland.x - startPos.x, args.overland.z - startPos.z) > HORIZONTAL_SEGMENT_TRIGGER;
   }
-  if (args.surface) {
-    const minY = typeof args.surface === 'object' && typeof args.surface.minY === 'number' && Number.isFinite(args.surface.minY) ? args.surface.minY : 56;
-    return minY - startPos.y > VERTICAL_SEGMENT_TRIGGER;
-  }
-  return false;
+  const minY = surfaceFloor(args);
+  return minY !== undefined && minY - startPos.y > VERTICAL_SEGMENT_TRIGGER;
 }
 
 function snapRelayToStandable(
@@ -146,8 +147,8 @@ function buildRelayLeg(
       return { legArgs: { ...base, overland: { ...args.overland, x: Number((cur.x + dx / steps).toFixed(2)), z: Number((cur.z + dz / steps).toFixed(2)), range: Math.max(args.overland.range ?? args.range ?? 1.5, 3) } }, isFinalLeg: false };
     }
   } else if (args.surface) {
-    const minY = typeof args.surface === 'object' && typeof args.surface.minY === 'number' && Number.isFinite(args.surface.minY) ? args.surface.minY : 56;
-    if (minY - cur.y > VERTICAL_SEGMENT_TRIGGER) {
+    const minY = surfaceFloor(args);
+    if (minY !== undefined && minY - cur.y > VERTICAL_SEGMENT_TRIGGER) {
       return { legArgs: { ...base, surface: undefined, level: { y: Math.min(minY, Math.round(cur.y + VERTICAL_RELAY_STEP)) } }, isFinalLeg: false };
     }
   }
@@ -178,7 +179,7 @@ export class JourneyOrchestrator {
     const targetPos = args.to ?? args.level?.near ?? args.overland ?? null;
     const targetY = typeof args.to?.y === 'number' && Number.isFinite(args.to.y) ? args.to.y
       : typeof args.level?.y === 'number' && Number.isFinite(args.level.y) ? args.level.y
-        : args.surface ? (typeof args.surface === 'object' && typeof args.surface.minY === 'number' && Number.isFinite(args.surface.minY) ? args.surface.minY : 56) : startPos?.y ?? 64;
+        : surfaceFloor(args) ?? startPos?.y ?? 64;
     const deadlineMs = startedAt + estimateJourneyTimeoutMs(
       targetPos && startPos ? Math.hypot(targetPos.x - startPos.x, targetPos.z - startPos.z) : 0,
       startPos ? Math.abs(targetY - startPos.y) : 0, args.timeoutMs,

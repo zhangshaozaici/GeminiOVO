@@ -380,7 +380,8 @@ export function executeMove(
           const destRef = asRecord(args.to ?? args.near ?? levelRec?.near ?? args.overland ?? null);
           const destX = asFiniteNumber(destRef?.x) ?? startPos.x;
           const destZ = asFiniteNumber(destRef?.z) ?? startPos.z;
-          const destY = asFiniteNumber(destRef?.y);
+          // An estimated ascent sets the time budget, never a required relay altitude.
+          const destY = asFiniteNumber(args.surface && 'guideY' in goal ? goal.guideY?.(startPos) : destRef?.y);
           const levelY = asFiniteNumber(levelRec?.y);
           const dh = destRef && startPos ? Math.hypot(destX - startPos.x, destZ - startPos.z) : 0;
           const dv = destRef && destY !== null && startPos ? Math.abs(destY - startPos.y) : (levelY !== null && startPos ? Math.abs(levelY - startPos.y) : 0);

@@ -102,3 +102,22 @@ test('owner yield at a relay keeps prior edits and skips the next leg', async ()
   const result = await trip.execute({ to: far }, { softYieldSignal: softYield.signal });
   assert.deepEqual([calls, result.reason, result.effects, result.edits.placed], [1, 'interrupted', 'partial', 1]);
 });
+
+test('open ground below sea level satisfies surface unless the caller sets a higher minimum', async () => {
+  const { move, legs } = journeyRig();
+  for (const surface of [true, {}, { minY: start.y }]) {
+    const result = await move({ surface });
+    assert.equal(result.reached, true, JSON.stringify(surface));
+    assert.equal(result.timing.expanded, 0);
+    assert.deepEqual(result.edits, { broken: 0, placed: 0, opened: 0 });
+  }
+  assert.deepEqual(legs, ['surface', 'surface', 'surface']);
+  const relays = [];
+  const trip = new JourneyOrchestrator({
+    getPos: () => start,
+    runLeg: async args => { relays.push(args); return { reached: false, reason: 'no_path' }; },
+  });
+  await trip.execute({ surface: { minY: 64 }, route: 'safe' });
+  assert.ok(relays[0].level.y > start.y && relays[0].level.y <= 64);
+  assert.deepEqual([relays[0].maxBreak, relays[0].maxPlace], [0, 0]);
+});
