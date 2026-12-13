@@ -64,6 +64,14 @@ function hasExactEvidence(records: unknown[], evidence: unknown): boolean {
     fields.every(([key,value])=>Object.hasOwn(record,key) && isDeepStrictEqual(record[key],value)));
 }
 
+// Runner and mission results keep this evidence off the wire. A spread alone drops it.
+export function withRunnerEvidence(source: ActionReceipt, receipt: ActionReceipt): ActionReceipt {
+  for (const key of ['progress', 'stderrRows', 'compactEligible', 'phases']) {
+    if (Object.hasOwn(source, key)) Object.defineProperty(receipt, key, { value: source[key], enumerable: false });
+  }
+  return receipt;
+}
+
 export function projectCompactReceipt(receipt: ActionReceipt, explicitFlag?: boolean, records?: unknown[] | null): ActionReceipt {
   const out: ActionReceipt = { ...receipt };
   delete out.compactEligible;

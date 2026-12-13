@@ -456,6 +456,52 @@ test('pipeline: append/revise CAS optimistic locking on running & queued plans, 
   assert.equal(cS.stopLatch.halted, false);
 });
 
+test('a pipeline preserves the last write evidence through compact delivery and status', async (t) => {
+  const { body, core, start, resume } = await makeQueueDaemon(t, { desktopCompact: true });
+  const cell = pos(1);
+  let writes = 0;
+  body.execute = () => {
+    writes++;
+    return { status: 'unconfirmed', dispatch: 'sent', effects: FX.UNKNOWN, unconfirmed: [cell], remaining: 1 };
+  };
+  const result = await start('pending-step', [{
+    id: 'work', code: 'await mc.use({via:"held"});', expect: { block: 'stone', pos: cell },
+  }]);
+  assert.equal(result.effects, FX.UNKNOWN);
+  assert.equal(result.plan_state, 'needs_attention');
+  for (const receipt of [result, await core.call('status', { job_id: result.job_id })]) {
+    assert.deepEqual(receipt.body_progress?.unconfirmed, [cell]);
+    assert.equal(receipt.body_progress.remaining, 1);
+    const blocker = receipt.body_progress.first_blocker ?? JSON.parse(receipt.stderr);
+    assert.deepEqual([blocker.id, blocker.status], ['mc.use', 'unconfirmed']);
+    for (const key of ['progress', 'stderrRows', 'compactEligible', 'phases']) assert.equal(Object.hasOwn(receipt, key), false);
+  }
+  await assert.rejects(resume('retry-pending', result.plan_id, result.plan_rev), { code: E.BAD_ARGUMENT });
+  assert.equal(writes, 1);
+});
+
+test('stopping a script during the next read retains the earlier unresolved write', { timeout: 10000 }, async (t) => {
+  const { body, core } = await makeQueueDaemon(t);
+  const read = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve({}));
+  body.execute = (id) => {
+    if (id === 'mc.use') return { status: 'unconfirmed', dispatch: 'sent', effects: FX.UNKNOWN, unconfirmed: [pos(2)] };
+    read.resolve(id);
+    return release.promise;
+  };
+  const pending = core.call('run_script', { request_id: 'stop-pending', code: 'await mc.use({via:"held"}); await mc.observe({what:"state"});' });
+  assert.equal(await read.promise, 'mc.observe');
+  const { id, done } = core.active;
+  await core.call('stop', { job_id: id });
+  release.resolve({});
+  const result = await done;
+  await pending;
+  assert.equal(result.state, 'stopped');
+  assert.equal(result.effects, FX.UNKNOWN);
+  assert.deepEqual(result.body_progress?.unconfirmed, [pos(2)]);
+});
+
 test('pipeline: write proof matrix, unknown fencing/recovery, reflex pause resilience, owner_hold, budgets, AST gate, and handoff', async (t) => {
   // 1. Write proof matrix: dry notSent retryable; compound/inDoubt/fenced/cursorUnknown require revision & fence queued writes.
   for (const [name, details, unknown] of [

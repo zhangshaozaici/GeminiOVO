@@ -22,7 +22,7 @@ import type { DaemonExecutionState, DaemonRuntimeView } from './daemon-host.js';
 import type { MemoryStore } from './memory-store.js';
 import type { MetricsTracker } from './metrics-tracker.js';
 import { buildStallFingerprint } from './mission-supervisor.js';
-import { bad } from './receipt-projector.js';
+import { bad, withRunnerEvidence } from './receipt-projector.js';
 import {
   asNumber,
   asRecord,
@@ -567,7 +567,7 @@ export class PlanRunner {
         }
       } catch (err: unknown) {
         const normErr = normalizeError(err);
-        result = { state: J.ERROR, effects: result.effects, error: normErr };
+        result = withRunnerEvidence(result, { state: J.ERROR, effects: result.effects, error: normErr });
         verified = false;
         const errRec = asRecord(err);
         const errDetails = asRecord(errRec?.details);
@@ -657,13 +657,13 @@ export class PlanRunner {
     const allVerified = Boolean(!job.planBlocker && !job.stopping && !job.yieldRequested && !job.planCancelled && result.state === J.OK);
     const finalEffects = allVerified && effects === FX.PARTIAL ? FX.CONFIRMED : effects;
     const startedAt = asNumber(job.startedAt) ?? Date.now();
-    return {
+    return withRunnerEvidence(result, {
       ...result,
       effects: finalEffects,
       elapsed_ms: Date.now() - startedAt,
       api_calls: budget.usedReadCalls + budget.usedWriteCalls - callsBefore,
       state: job.yieldRequested || job.stopping ? J.STOPPED : result.state,
-    };
+    });
   }
 
   publishPlan(plan: PlanRecord): void {

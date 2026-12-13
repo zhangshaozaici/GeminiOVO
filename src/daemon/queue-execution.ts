@@ -641,6 +641,7 @@ export function runJobExecution(
       let result: ActionReceipt = initialResult;
       const compactEligible = typeof result?.compactEligible === 'boolean' ? result.compactEligible : undefined;
       const diagnosticRows = Array.isArray(result?.stderrRows) ? result.stderrRows : null;
+      const runnerProgress = initialResult.progress ?? null;
       const phases = asRecord(result.phases) ?? {};
       if (!plan && !isPlaybook) host.metrics.recordRunnerPhases(phases);
       let yielded = Boolean(job.yieldRequested && !job.stopping);
@@ -718,7 +719,6 @@ export function runJobExecution(
       const detail = asRecord(asRecord(lease.lastWriteError)?.details);
       const isCleanYieldDetail = Boolean(yielded && detail?.reason === 'yielded_to_owner' && detail?.dispatch === 'notSent');
       const detailMatters = Boolean(detail && !isCleanYieldDetail && (job.stopping || detail.effects === FX.UNKNOWN));
-      const runnerProgress = result?.progress ?? null;
       const includeProgress = Boolean(
         detailMatters || result.state !== J.OK || result.effects !== FX.CONFIRMED || job.stopping || yielded,
       );
