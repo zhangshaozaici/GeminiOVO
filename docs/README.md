@@ -1,18 +1,13 @@
-# 00. 顶层：GeminiOVO 开发文档
+# GeminiOVO 开发文档
 
-> 文档定位：从这里找研发约定、验证方法和历次实测结果。
-> 使用方式：复跑离线检查，直接看[验证清单](../.cursor/skills/verify-gemini-ovo/features/README.md)。查上一次跑出了什么，读[验证记录](<90. 复盘：MCP 离线验证.md>)。
+这里放着项目的模块说明、契约规范和离线验证入口。看代码之前，可以先翻一遍架构和设计边界，改动涉及连接恢复、队列暂停或内置剧本时，再按下面的表找对应文档。
 
-## 阅读协议
-
-先看架构和设计边界，再按改动查协议或剧本。验证时从客户端发起请求，核对回执和实际状态后再写复盘。离线结果和局域网实测分开记录。
-
-| 要做的事 | 从这里开始 |
+| 想了解或排查什么 | 对应文档 |
 | --- | --- |
-| 找到改动所属的进程和模块 | [架构](architecture.md) |
-| 处理断线、队列暂停或回执丢失 | [MCP 恢复流程](mcp-contract.md) |
-| 验证 Bridge 和 Daemon 能否配合工作 | [运行 `npm run verify:mcp`，查看证据和排障步骤](../.cursor/skills/verify-gemini-ovo/SKILL.md) |
-| 评估新功能、原生寻路或沙箱方案 | [设计边界](design-boundaries.md) |
-| 查内置剧本和自定义脚本参数 | [剧本](../plugin/skills/play-minecraft/references/playbooks-index.md) · [原语](../plugin/skills/play-minecraft/references/api-index.md) |
+| 一次请求经过哪些进程和模块，出问题从哪查 | [架构与排障入口](architecture.md) |
+| 断线重连、丢回包、队列暂停和聊天打断规则 | [MCP 中断与恢复流程](mcp-contract.md) |
+| 为什么免装 Mod、什么时候该考虑原生寻路或换沙箱 | [设计边界](design-boundaries.md) |
+| 不开游戏验证 Bridge、Daemon、工具清单和记忆读写 | [离线验证清单](../.cursor/skills/verify-gemini-ovo/features/README.md) · [运行与排障说明](../.cursor/skills/verify-gemini-ovo/SKILL.md) |
+| 内置生存剧本和底层原语的参数说明 | [剧本索引](../plugin/skills/play-minecraft/references/playbooks-index.md) · [原语索引](../plugin/skills/play-minecraft/references/api-index.md) |
 
-[安装](../README.md) · [English](../README_EN.md) · [贡献](../CONTRIBUTING.md) · [安全问题](../SECURITY.md)
+跑测试时把离线结果和真实 Minecraft Java 1.20.1 局域网实测分开记录。常用入口：[简体中文 README](../README.md) · [English README](../README_EN.md) · [贡献指南](../CONTRIBUTING.md) · [安全说明](../SECURITY.md)
