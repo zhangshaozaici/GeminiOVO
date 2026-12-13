@@ -267,8 +267,7 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
 
   let confirmed = 0;
   let alreadySatisfied = 0;
-  const remaining = [];
-  const dynamicScaffolds = [];
+  const remaining = [], dynamicScaffolds = [], blocked = [];
   let lastReason = null, effects = 'confirmed';
 
   const blockToItemName = (blk) => {
@@ -303,7 +302,6 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
   if (cells.length > 0 && !(isIgniteMode && !cells.some((c) => c.want?.block || c.block))) {
     const normalized = cells.map(normalizeCell);
     if (mode === 'build' && normalized.length > 1) normalized.sort((a, b) => a.pos.y - b.pos.y);
-    // Align adjacent side-by-side chest pairs to a shared perpendicular facing so they merge into a double chest.
     for (let a = 0; a < normalized.length; a++) {
       const ca = normalized[a];
       if ((ca.block !== 'chest' && ca.block !== 'trapped_chest') || ca.want?.props?.type === 'single' || ca.want?.props?.facing) continue;
@@ -351,7 +349,7 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
       const specs = picked.map((c) => (c.block ? { block: c.block, ...(c.want?.props ? { props: c.want.props } : {}) } : null));
       const workArg = { op: 'place', targets, specs };
       let res = await mvSafe(mc, helpers, { work: workArg, maxBreak: 0, maxPlace: 0, timeoutMs: 8000 });
-      if (!res?.reached && res?.reason === 'no_path' && typeof helpers.moveSafeOrThroughDoor === 'function') {
+      if (!res?.reached && res?.reason === 'no_path' && typeof helpers.moveSafeOrThroughDoor === 'function' && helpers.dist3(snap.pos, first) > 4.5) {
         const ap = await helpers.moveSafeOrThroughDoor(first, { near: first, range: 3.5, snap });
         if (track(ap).isUnknown) return ap;
         if (ap?.pos) snap = { ...snap, pos: ap.pos };
@@ -386,6 +384,7 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
     const pushRest = (list, head) => remaining.push(...(head ? [head] : []), ...list.filter((c) => !isSatisfied(c, observed.get(keyOf(c.pos)))).map((c) => c.pos));
 
     let queue = normalized;
+    let lastProgressAt = Date.now();
     const maxRounds = mode === 'build' ? 3 : 1;
     for (let round = 0; round < maxRounds && queue.length > 0; round++) {
       const nextQueue = [], pending = [...queue].sort((a, b) => a.pos.y - b.pos.y), failedCells = new Set();
@@ -415,13 +414,18 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
         const cell = pending.splice(pickIdx, 1)[0], key = keyOf(cell.pos);
         let live = observed.get(key);
         if (isSatisfied(cell, live)) { alreadySatisfied++; confirmed++; continue; }
-        if (failedCells.has(belowKey(cell.pos))) { failedCells.add(key); remaining.push(cell.pos); nextQueue.push(cell); continue; }
+        const defer = (r) => {
+          if (r) { lastReason = r; if (blocked.length < 2) blocked.push({ pos: cell.pos, reason: r }); }
+          remaining.push(cell.pos); nextQueue.push(cell); failedCells.add(key);
+        };
+        if (failedCells.has(belowKey(cell.pos))) { defer(); continue; }
         if (budget?.nearLimit?.(6, 12)) {
           lastReason = 'budget_slice';
           pushRest(pending, cell.pos);
           stopRetries = true;
           break;
         }
+        if (roundPlaced === 0 && failedCells.size > 0 && Date.now() - lastProgressAt >= 5000) { lastReason ??= 'no_progress_5s'; pushRest(pending, cell.pos); stopRetries = true; break; }
         if (autoApproach && helpers.dist3(snap.pos, cell.pos) > 46) {
           const mv = await helpers.moveSegmented(cell.pos, { near: cell.pos, range: 3.8, route: 'wilderness', snap });
           if (track(mv).isUnknown) return failed(mv);
@@ -482,6 +486,10 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
             stopRetries = true;
             break;
           }
+          if (!covered.has(key) && covered.size) {
+            const cov = (p) => covered.has(keyOf(p.pos)) && p.pos.y <= cell.pos.y;
+            if (pending.some(cov)) { pending.sort((a, b) => Number(cov(b)) - Number(cov(a))); defer(); continue; }
+          }
           if (!covered.has(key)) {
             const ts = await tryTempStep(cell.pos);
             if (ts.unknown) return failed(ts.unknown);
@@ -493,13 +501,7 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
               if (proof.isReflexPause) { lastReason = 'paused_by_reflex'; pushRest(pending, cell.pos); stopRetries = true; break; }
             }
           }
-          if (!covered.has(key)) {
-            lastReason = mv?.reason ?? 'no_stance';
-            remaining.push(cell.pos);
-            nextQueue.push(cell);
-            failedCells.add(key);
-            continue;
-          }
+          if (!covered.has(key)) { defer(mv?.reason ?? 'no_stance'); continue; }
         }
         let res = await use(autoApproach && !covered.has(key)), proof = track(res);
         if (proof.isUnknown) return failed(res);
@@ -539,13 +541,11 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
         if (verified) {
           confirmed++;
           roundPlaced++;
+          lastProgressAt = Date.now();
           if (cell.block) observed.set(key, { state: 'known', block: cell.block, properties: cell.want?.props });
         } else {
-          remaining.push(cell.pos);
-          failedCells.add(key);
-          if (res?.reason !== 'missing_material') nextQueue.push(cell);
-          lastReason = res?.reason ?? 'place_failed';
-          if (res?.reason === 'missing_material') stopRetries = true;
+          defer(res?.reason ?? 'place_failed');
+          if (res?.reason === 'missing_material') { nextQueue.pop(); stopRetries = true; }
         }
         if (proof.isReflexPause) {
           lastReason = 'paused_by_reflex';
@@ -563,10 +563,10 @@ export async function run(params = {}, /** @type {any} */ ctx = {}) {
   if (remaining.length > 0) {
     return fail({ status: ['budget_slice', 'paused_by_reflex'].includes(lastReason) ? 'checkpoint' : 'escalate',
       confirmed, remaining: remaining.length + (willIgnite ? 1 : 0), reason: lastReason ?? 'partial_placement', effects, snap,
+      ...(blocked.length && { blockedCells: blocked }),
       ...(dynamicScaffolds.length && { dynamicScaffolds }) });
   }
 
-  // Optional Nether portal ignition after frame placement or when mode === 'ignite'.
   let portalIgnited = false;
   if (willIgnite) {
     const normal = params.igniteNormal ?? helpers.UP;

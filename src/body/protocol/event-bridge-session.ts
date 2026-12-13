@@ -147,6 +147,7 @@ const COMBAT_KEYS: ReadonlyArray<Exclude<keyof DriverSessionCombat, 'activeEncou
   'lastDamageSourceAt',
   'lastDamageType',
   'lastDamageTypeAt',
+  'recentDamageEvents',
   'shotTracker',
   'attackSpeedAttr',
   'shieldRaised',
@@ -475,6 +476,7 @@ function ensureSessionBuckets(
     lastDamageSourceAt: (s.lastDamageSourceAt as number | null | undefined) ?? null,
     lastDamageType: (s.lastDamageType as string | null | undefined) ?? null,
     lastDamageTypeAt: (s.lastDamageTypeAt as number | null | undefined) ?? null,
+    recentDamageEvents: Array.isArray(s.recentDamageEvents) ? (s.recentDamageEvents as DriverSessionCombat['recentDamageEvents']) : [],
     shotTracker: (s.shotTracker as DriverSessionCombat['shotTracker'] | undefined) ?? null,
     attackSpeedAttr: (s.attackSpeedAttr as number | UnknownRecord | null | undefined) ?? null,
     shieldRaised: false,
@@ -590,6 +592,7 @@ export function resetDriverSessionState(
   combatState.lastDamageSourceAt = null;
   combatState.lastDamageType = null;
   combatState.lastDamageTypeAt = null;
+  if (mode === 'connect' || mode === 'respawn') combatState.recentDamageEvents = [];
 
   if (mode === 'connect') {
     reflex.entitySpawnSeq = 0;

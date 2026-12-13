@@ -337,6 +337,9 @@ export function normalizePipelineInvocation(args: Record<string, unknown>) {
   if (opRaw !== 'start' && opRaw !== 'append' && opRaw !== 'revise' && opRaw !== 'resume') bad('Unknown pipeline op.');
   const op = opRaw;
   const start = op === 'start', append = op === 'append', listKey = (start || append) ? 'steps' : 'tail';
+  if (op === 'revise' && Object.hasOwn(p, 'steps')) bad('pipeline op="revise" expects "tail" (not "steps"); use op="start" or op="append" for "steps".');
+  if (start && (Object.hasOwn(p, 'plan_id') || Object.hasOwn(p, 'tail'))) bad('pipeline op="start" expects "steps" (not "plan_id" or "tail"); use op="revise" or op="resume" for an existing plan.');
+  if (op === 'resume' && (Object.hasOwn(p, 'steps') || Object.hasOwn(p, 'tail'))) bad('pipeline op="resume" accepts only "plan_id" and "expected_rev" (not "steps" or "tail").');
   rejectUnknownKeys(p, start ? ['op', 'steps', 'silent'] :
     ['op', 'plan_id', 'expected_rev', ...(append ? ['steps'] : op === 'revise' ? ['tail'] : [])], 'pipeline');
   let command: NormalizedPipelineCommand;

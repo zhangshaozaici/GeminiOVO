@@ -51,6 +51,12 @@ npm run setup -- --owner 你的MC游戏名 --client antigravity --global
 npm run setup -- --owner 你的MC游戏名 --client claude-code --apply
 ```
 
+### 修改聊天人设
+
+GeminiOVO 默认是一位说话用敬语、偶尔嘴硬的女仆。她只在游戏里这样说话。想换个性格，把[默认人设](plugin/skills/play-minecraft/references/persona.md)复制到 `~/.gemini-ovo/persona.md`，改成你喜欢的称呼、语气和几句对话示例。重启 GeminiOVO 的 MCP 连接并新开对话即可生效。删除本机文件可恢复默认。
+
+本机文件会完整替换默认人设，所有存档共用。请使用 UTF-8 纯文本，最多 4096 字节。文件为空或无法读取时会回到默认人设。人设会发给 AI 客户端，请勿填写密钥。它不改变主人绑定、游戏权限或操作确认规则。
+
 ### 连接远程服务器
 
 要进远程 1.20.1 服务器，跑下面这条命令新增一套档案就行（完整字段可以参考 [`profiles.example.json`](profiles.example.json)）：

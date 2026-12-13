@@ -1,5 +1,5 @@
 import { isInteractiveBlock } from '../world/driver-helpers.js';
-import { computeAirMarginMs, estimateTimeToNearestAirMs, isPoseSubmerged, quoteDig } from '../world/work-quote.js';
+import { evaluateBreathSafety, estimateTimeToNearestAirMs, isPoseSubmerged, quoteDig } from '../world/work-quote.js';
 import { MiningCache } from './mining-cache.js';
 import { WorldGeometry } from './work-geometry.js';
 import { cell, key } from './terrain.js';
@@ -181,32 +181,25 @@ export function admitDigWithQuote({
   if (!q.ok) {
     return { ok: false, reason: (q.reason ? QUOTE_DIG_REASON_MAP[q.reason] : undefined) ?? 'unsafe_edit', quote: q };
   }
-  const airTracked = Number.isFinite(
-    airSupply ?? pose?.airSupply ?? toolContext?.airSupply ?? oxygenLevel ?? pose?.oxygenLevel ?? toolContext?.oxygenLevel,
-  );
-  if (isPoseSubmerged(terrain, q.stance ?? pose) && airTracked && (q.airMarginMs ?? 0) <= 0) {
-    return { ok: false, reason: 'unsafe_edit', quote: q };
-  }
+  const resolvedAir = airSupply ?? pose?.airSupply ?? toolContext?.airSupply ?? null;
+  const resolvedOx = oxygenLevel ?? pose?.oxygenLevel ?? toolContext?.oxygenLevel ?? null;
+  const stancePose = q.stance ?? pose;
+  const stanceVerdict = evaluateBreathSafety({
+    terrain, feet: stancePose.feet ?? pose.feet, eyeHeight: stancePose.eyeHeight ?? pose.eyeHeight ?? 1.62,
+    inWater: isPoseSubmerged(terrain, stancePose), airSupply: resolvedAir, oxygenLevel: resolvedOx,
+    approachMs, workMs: q.expectedMs ?? 0, receiptTailMs,
+    estimateFirstBreathMs: () => estimateTimeToNearestAirMs(terrain, stancePose.feet ?? pose.feet, { eyeHeight: stancePose.eyeHeight ?? pose.eyeHeight ?? 1.62 }),
+  });
+  if (stanceVerdict.verdict !== 'allow') return { ok: false, reason: 'unsafe_edit', quote: q };
   if (q.needsSettle && Math.abs((q.stance?.y ?? pose.feet.y) - pose.feet.y) > 0.05 && isPoseSubmerged(terrain, pose)) {
-    const timeToNearestAirMs = estimateTimeToNearestAirMs(terrain, pose.feet, { eyeHeight: pose.eyeHeight ?? 1.62 });
     const baseExpected = q.expectedMs ?? 0;
-    const expectedMs =
-      mockedCostMs != null
-        ? mockedCostMs
-        : q.stance?.grounded && pose.onGround === false
-          ? baseExpected * 5
-          : baseExpected;
-    const floatMargin = computeAirMarginMs({
-      airSupply: airSupply ?? pose.airSupply ?? toolContext?.airSupply ?? null,
-      oxygenLevel: oxygenLevel ?? pose.oxygenLevel ?? toolContext?.oxygenLevel ?? null,
-      approachMs,
-      expectedMs,
-      receiptTailMs,
-      timeToNearestAirMs,
+    const expectedMs = mockedCostMs != null ? mockedCostMs : (q.stance?.grounded && pose.onGround === false ? baseExpected * 5 : baseExpected);
+    const floatVerdict = evaluateBreathSafety({
+      terrain, feet: pose.feet, eyeHeight: pose.eyeHeight ?? 1.62, inWater: true,
+      airSupply: resolvedAir, oxygenLevel: resolvedOx, approachMs, workMs: expectedMs, receiptTailMs,
+      estimateFirstBreathMs: () => estimateTimeToNearestAirMs(terrain, pose.feet, { eyeHeight: pose.eyeHeight ?? 1.62 }),
     });
-    if (Number.isFinite(floatMargin) && floatMargin <= 0) {
-      return { ok: false, reason: 'unsafe_edit', quote: q };
-    }
+    if (floatVerdict.verdict !== 'allow') return { ok: false, reason: 'unsafe_edit', quote: q };
   }
   return { ok: true, quote: q };
 }
@@ -406,25 +399,16 @@ export function admitDigExpansion({
     }
   }
 
-  // Invariant 5: submerged breath margin & floatMargin
+  // Invariant 5: submerged breath margin & Fail-Closed breath authority
   const resolvedAirSupply = airSupply ?? pose.airSupply ?? null;
   const resolvedOxygen = oxygenLevel ?? pose.oxygenLevel ?? null;
-  const airTracked = Number.isFinite(resolvedAirSupply ?? resolvedOxygen);
-  if (submerged && airTracked) {
-    const timeToNearestAirMs = estimateTimeToNearestAirMs(terrain, feet, { eyeHeight: pose.eyeHeight ?? 1.62 });
-    const expectedMs = !grounded ? costMs * 5 : costMs;
-    const airMarginMs = computeAirMarginMs({
-      airSupply: resolvedAirSupply,
-      oxygenLevel: resolvedOxygen,
-      approachMs,
-      expectedMs,
-      receiptTailMs,
-      timeToNearestAirMs,
-    });
-    if (Number.isFinite(airMarginMs) && airMarginMs <= 0) {
-      return { ok: false, reason: 'unsafe_edit' };
-    }
-  }
+  const expVerdict = evaluateBreathSafety({
+    terrain, feet, eyeHeight: pose.eyeHeight ?? 1.62, inWater: submerged,
+    airSupply: resolvedAirSupply, oxygenLevel: resolvedOxygen,
+    approachMs, workMs: !grounded ? costMs * 5 : costMs, receiptTailMs,
+    estimateFirstBreathMs: () => estimateTimeToNearestAirMs(terrain, feet, { eyeHeight: pose.eyeHeight ?? 1.62 }),
+  });
+  if (expVerdict.verdict !== 'allow') return { ok: false, reason: 'unsafe_edit' };
 
   // Invariant 6: fast reach hit, falling back only on miss to single-target geom.hit('dig')
   const fastHit = typeof fastDigHit === 'function' ? fastDigHit(targetPos) : fastDigHit;

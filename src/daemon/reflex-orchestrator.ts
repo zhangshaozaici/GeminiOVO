@@ -520,29 +520,23 @@ export class ReflexOrchestrator {
     }
   }
 
-  bodyNeedsAdmissionWait({ yieldCombat = false }: { yieldCombat?: boolean } = {}): boolean {
+  enterHazardMode(input: Parameters<ActionArbiter['hazardMode']['enter']>[0]) { return this.host.arbiter.hazardMode.enter(input); }
+  updateHazardRecovery(sample: Parameters<ActionArbiter['hazardMode']['updateRecovery']>[0]) {
+    const res = this.host.arbiter.hazardMode.updateRecovery(sample);
+    if (res.cleared) this.host.wakeAdmissionWaiters();
+    return res;
+  }
+  clearHazardMode(reason?: string): void { this.host.arbiter.hazardMode.clear(reason); this.host.wakeAdmissionWaiters(); }
+  bodyNeedsAdmissionWait(_opts: { yieldCombat?: boolean } = {}): boolean {
     const { arbiter } = this.host;
+    if (arbiter.hazardMode.isActive({ epoch: this.host.getEpoch(), stopGeneration: this.host.stopLatch.stopGeneration })) return true;
     const lease = arbiter.lease ?? arbiter.pausedLease;
-    if (lease?.tier === AUTONOMY_TIERS.COGNITIVE_TASK && lease.jobId !== 'reflex' && lease.priority !== 'idle') {
-      throw new ContractError(E.BODY_BUSY, 'Another job owns the body.');
-    }
+    if (lease?.tier === AUTONOMY_TIERS.COGNITIVE_TASK && lease.jobId !== 'reflex' && lease.priority !== 'idle') throw new ContractError(E.BODY_BUSY, 'Another job owns the body.');
     if (this._reflexTransition || arbiter.revoking) return true;
     if (!lease) return Boolean(this._activeReflex);
-    const canYield =
-      arbiter.canPreempt(AUTONOMY_TIERS.COGNITIVE_TASK) ||
-      lease.priority === 'idle' ||
-      (lease.tier === AUTONOMY_TIERS.BODY_MAINTENANCE && this._activeReflex?.lease === lease && this._activeReflex.urgent !== true) ||
-      (yieldCombat && lease.tier === AUTONOMY_TIERS.COMBAT_DEFENSE && this._activeReflex?.lease === lease);
-    if (
-      lease === arbiter.lease &&
-      canYield &&
-      !lease.nonPreemptible &&
-      !lease.signal.aborted &&
-      !lease.mutationRecord?.hasPendingMutation() &&
-      !arbiter.hasActiveWriteFence(lease.mutationRecord ?? null)
-    ) {
-      this.yieldReflexForJob(lease);
-    }
+    const canYield = arbiter.canPreempt(AUTONOMY_TIERS.COGNITIVE_TASK) || lease.priority === 'idle' ||
+      (lease.tier === AUTONOMY_TIERS.BODY_MAINTENANCE && this._activeReflex?.lease === lease && this._activeReflex.urgent !== true);
+    if (lease === arbiter.lease && canYield && !lease.nonPreemptible && !lease.signal.aborted && !lease.mutationRecord?.hasPendingMutation() && !arbiter.hasActiveWriteFence(lease.mutationRecord ?? null)) this.yieldReflexForJob(lease);
     return true;
   }
 
@@ -869,6 +863,9 @@ export class ReflexOrchestrator {
     }
     if (!own || !intent) return;
     const activeIntent = intent;
+    if (activeIntent.tier === AUTONOMY_TIERS.VITAL_ESCAPE && activeIntent.hazard) {
+      this.enterHazardMode({ hazard: activeIntent.hazard, epoch: activeIntent.epoch, dimension: safeBodyDimension(this.host.getBody()), stopGeneration: activeIntent.stopGeneration });
+    }
     own.priority =
       activeIntent.tier <= AUTONOMY_TIERS.THREAT_RESPONSE
         ? 'survival'
@@ -1109,6 +1106,7 @@ export class ReflexOrchestrator {
             remark = { target: finalTarget, killed: true, killCredit: res.killCredit, episode: activeIntent.targetId ?? startedAt };
           } else if (fatal && (res.vitalOutcome === 'escaped' || postBreak?.breathRecovered === true)) {
             remark = { target: finalHazard, escaped: true, episode: startedAt };
+            this.updateHazardRecovery({ epoch: activeIntent.epoch, dimension: safeBodyDimension(this.host.getBody()), stopGeneration: activeIntent.stopGeneration, breathable: true, airTicks: typeof res.airSupply === 'number' ? res.airSupply : null, oxygenLevel: typeof res.oxygenLevel === 'number' ? res.oxygenLevel : null, inWater: res.inWater !== false, stable: true, hazardCleared: true });
           }
         }
       }

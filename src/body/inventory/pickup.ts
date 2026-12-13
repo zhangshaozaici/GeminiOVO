@@ -630,7 +630,7 @@ export class PickupController {
         woke = true;
         return;
       }
-      if (e.name === 'item' || e.objectType === 'Item' || e.type === 'object') {
+      if (e.name === 'item' || e.type === 'object') {
         woke = true;
       }
     };

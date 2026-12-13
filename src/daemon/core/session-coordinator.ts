@@ -356,7 +356,9 @@ export class SessionCoordinator {
     execState.bodyReadiness = null;
     execState.bodyReadinessReason = null;
     execState.handoverSince = null;
-    this.host.getBody().setEpoch?.(++this.guard.epoch);
+    const nextEpoch = ++this.guard.epoch;
+    this.host.getBody().setEpoch?.(nextEpoch);
+    services.arbiter.hazardMode?.clear('epoch_change');
     if (lifecycleEvent !== undefined) services.reflex.setEpoch(this.guard.epoch, lifecycleEvent);
     else {
       services.reflex.epoch = this.guard.epoch;
@@ -572,11 +574,12 @@ export class SessionCoordinator {
     if (['death', 'respawn', 'dimension'].includes(type)) {
       const reflexActive = asRecord(asRecord(services.reflex)?.active);
       const lastDeathHint = asRecord(e.lastDeathHint);
+      const deathDamage = asRecord(e.deathDamage);
       const body = this.host.getBody();
-      const deathCause =
-        type === 'death'
-          ? (e.deathCause ?? e.cause ?? reflexActive?.hazard ?? reflexActive?.ruleId ?? execState.lastIssueReason ?? null)
-          : null;
+      const rawCause = e.deathCause ?? e.cause ?? deathDamage?.damageType ?? null;
+      const deathCause = type === 'death' ? (typeof rawCause === 'string' && rawCause.trim() ? rawCause : 'unknown') : null;
+      const lastActionIssue = type === 'death' ? (execState.lastIssueReason ?? null) : null;
+      const activeReflexHazard = type === 'death' ? (reflexActive?.hazard ?? reflexActive?.ruleId ?? null) : null;
       const deathPos = type === 'death' ? (e.deathPos ?? lastDeathHint?.pos ?? safeBodyPos(body) ?? null) : null;
       const deathDimension =
         type === 'death' ? (e.deathDimension ?? lastDeathHint?.dimension ?? safeBodyDimension(body) ?? null) : null;
@@ -587,10 +590,13 @@ export class SessionCoordinator {
         ok: type !== 'death',
         urgent: type === 'death',
         detail:
-          e.dimension || deathCause || deathPos
+          e.dimension || deathCause || deathPos || lastActionIssue || activeReflexHazard || deathDamage
             ? {
                 ...(e.dimension ? { dimension: e.dimension } : {}),
                 ...(deathCause ? { deathCause } : {}),
+                ...(lastActionIssue ? { lastActionIssue } : {}),
+                ...(activeReflexHazard ? { activeReflexHazard } : {}),
+                ...(deathDamage ? { deathDamage } : {}),
                 ...(deathPos ? { deathPos } : {}),
                 ...(deathDimension ? { deathDimension } : {}),
               }
@@ -617,6 +623,9 @@ export class SessionCoordinator {
           connectionEpoch: this.guard.epoch,
           ...(e.dimension ? { dimension: e.dimension } : {}),
           ...(deathCause ? { deathCause } : {}),
+          ...(lastActionIssue ? { lastActionIssue } : {}),
+          ...(activeReflexHazard ? { activeReflexHazard } : {}),
+          ...(deathDamage ? { deathDamage } : {}),
           ...(deathPos ? { deathPos } : {}),
           ...(deathDimension ? { deathDimension } : {}),
         },

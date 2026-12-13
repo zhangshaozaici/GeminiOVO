@@ -51,6 +51,12 @@ npm run setup -- --owner YourMCName --client antigravity --global
 npm run setup -- --owner YourMCName --client claude-code --apply
 ```
 
+### Customize in-game chat
+
+By default, GeminiOVO speaks like a courteous maid with a dry sense of humor. To change her voice in Minecraft chat, copy the [default persona](plugin/skills/play-minecraft/references/persona.md) to `~/.gemini-ovo/persona.md` and write your preferred tone, forms of address, and a few sample lines. Restart the GeminiOVO MCP connection and open a new conversation. Delete the local file to restore the default.
+
+The file replaces the whole persona across all worlds. Use UTF-8 text up to 4096 bytes. Empty or unreadable files fall back to the default. Your AI client receives this text, so keep secrets out of it. Owner bindings, permissions, and action verification stay the same.
+
 ### Connecting to a Remote Server
 
 To join a remote 1.20.1 server, add a profile with one command (check [`profiles.example.json`](profiles.example.json) if you want to edit the file by hand):

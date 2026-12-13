@@ -1,0 +1,237 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const root = resolve(import.meta.dirname, '../../..');
+const cli = 'bin/gemini-ovo.mjs';
+const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+const mode = process.argv[2] ?? 'all';
+assert.ok(['all', 'doctor', 'catalog', 'offline', 'memory'].includes(mode) && process.argv.length <= 3,
+  'Usage: node .cursor/skills/verify-gemini-ovo/verify.mjs [doctor|catalog|offline|memory|all]');
+const id = randomUUID();
+const proof = join(root, 'runtime-data', 'verify-mcp', id);
+mkdirSync(proof, { recursive: true });
+const home = mkdtempSync(join(tmpdir(), 'gemini-ovo-mcp-'));
+const data = join(home, '.gemini-ovo');
+const env = {
+  ...Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(path|systemroot|windir|comspec|lang)$/i.test(key))),
+  HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, TMP: home, TEMP: home, TMPDIR: home,
+  GEMINI_OVO_DAEMON_HOST: '127.0.0.1', GEMINI_OVO_NO_AUTOSTART: '1', GEMINI_OVO_PREWARM: '0',
+  GEMINI_OVO_SECRET_PATH: join(data, 'daemon.key'), GEMINI_OVO_PROFILES_PATH: join(data, 'profiles.json'),
+  GEMINI_OVO_MEMORY_DIR: join(data, 'memory'), GEMINI_OVO_TRACE_PATH: join(data, 'trace.ndjson'),
+  GEMINI_OVO_METRICS_PATH: join(data, 'metrics.json'),
+};
+const record = (event, details) => appendFileSync(join(proof, 'events.ndjson'),
+  JSON.stringify({ at: new Date().toISOString(), event, details }) + '\n');
+const summary = { id, mode, version, node: process.version, instances: [], passed: [], cleaned: false };
+const children = new Set();
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.once(signal, () => {
+    summary.interrupted = signal;
+    process.exitCode = 1;
+    for (const child of children) child.kill('SIGTERM');
+  });
+}
+const pass = (step) => { summary.passed.push(step); console.log('[verify:mcp] PASS', step); };
+
+async function within(promise, label, ms = 15000) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Timeout: ' + label)), ms);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function start(command, port) {
+  assert.ok(!summary.interrupted, 'Run interrupted');
+  const child = spawn(process.execPath, [cli, command], {
+    cwd: root, env: { ...env, GEMINI_OVO_DAEMON_PORT: String(port) }, windowsHide: true,
+  });
+  children.add(child);
+  child.on('error', err => record('process-error', err.message));
+  child.stdin.on('error', err => record('stdin-error', err.message));
+  child.once('close', (code, signal) => {
+    children.delete(child);
+    record('exit', { command, pid: child.pid, code, signal });
+  });
+  record('launch', { command, pid: child.pid, port });
+  return child;
+}
+
+async function stopAll() {
+  await Promise.all([...children].map(async child => {
+    const closed = new Promise(resolveClose => child.once('close', resolveClose));
+    child.kill('SIGTERM');
+    try { await within(closed, 'stop child ' + child.pid, 4000); }
+    catch { child.kill('SIGKILL'); await within(closed, 'reap child ' + child.pid, 3000); }
+  }));
+}
+
+function lines(stream) {
+  return createInterface({ input: stream, crlfDelay: Infinity })[Symbol.asyncIterator]();
+}
+
+async function launch() {
+  const daemon = start('daemon', 0);
+  daemon.stdout.resume();
+  const port = await within(new Promise((ready, reject) => {
+    const logs = createInterface({ input: daemon.stderr });
+    logs.on('line', line => {
+      record('daemon', line);
+      const match = line.match(/Daemon listening on 127\.0\.0\.1:(\d+) \(pid=(\d+)\)/);
+      if (!match) return;
+      if (Number(match[2]) !== daemon.pid) reject(new Error('Unexpected daemon PID'));
+      else ready(Number(match[1]));
+    });
+    logs.once('close', () => reject(new Error('Daemon exited before announcing its port')));
+  }), 'daemon startup');
+  const doctor = spawnSync(process.execPath, [cli, 'doctor', '--no-lan', '--json'], {
+    cwd: root, env: { ...env, GEMINI_OVO_DAEMON_PORT: String(port) }, windowsHide: true, encoding: 'utf8', timeout: 15000,
+  });
+  record('doctor --no-lan --json', { status: doctor.status, stdout: doctor.stdout, stderr: doctor.stderr });
+  assert.equal(doctor.status, 0, doctor.error?.message ?? doctor.stderr);
+  const report = JSON.parse(doctor.stdout);
+  assert.ok(report.ok && report.checks.some(c => c.name === 'daemon_health' && c.status === 'ok'));
+  assert.ok(existsSync(env.GEMINI_OVO_SECRET_PATH));
+  const profiles = JSON.parse(readFileSync(env.GEMINI_OVO_PROFILES_PATH, 'utf8'));
+  assert.deepEqual(profiles.profiles.local.owners, []);
+  assert.equal(profiles.profiles.local.version, '1.20.1');
+  assert.ok(report.checks.every(c => c.status === 'ok' || (c.name === 'profiles_config' && c.status === 'warn')));
+  const health = await (await fetch('http://127.0.0.1:' + port + '/health', {
+    redirect: 'error', signal: AbortSignal.timeout(3000),
+  })).json();
+  record('health', health);
+  assert.ok(health.ready && health.daemon_instance_id);
+  const bridge = start('bridge', port);
+  bridge.stderr.setEncoding('utf8').on('data', chunk => record('bridge', chunk));
+  const replies = lines(bridge.stdout);
+  let seq = 0;
+  async function rpc(method, params = {}) {
+    const frame = { jsonrpc: '2.0', method, params };
+    if (!method.startsWith('notifications/')) frame.id = ++seq;
+    record('request', frame);
+    bridge.stdin.write(JSON.stringify(frame) + '\n');
+    if (frame.id === undefined) return;
+    const { done, value } = await within(replies.next(), method);
+    assert.ok(!done, 'Bridge closed during ' + method);
+    const reply = JSON.parse(value);
+    record('response', reply);
+    assert.equal(reply.jsonrpc, '2.0');
+    assert.equal(reply.id, frame.id);
+    assert.ok(!reply.error, JSON.stringify(reply.error));
+    return reply.result;
+  }
+  async function tool(name, args = {}, expectedError) {
+    const result = await rpc('tools/call', { name, arguments: args });
+    const value = JSON.parse(result.content[0].text);
+    assert.equal(Boolean(result.isError), Boolean(expectedError), JSON.stringify(value));
+    if (expectedError) assert.equal(value.code, expectedError);
+    return value;
+  }
+  const protocolVersion = '2025-03-26';
+  const hello = await rpc('initialize', { protocolVersion, capabilities: {}, clientInfo: { name: 'verify-gemini-ovo', version } });
+  assert.deepEqual(hello.serverInfo, { name: 'gemini-ovo', version });
+  assert.equal(hello.protocolVersion, protocolVersion);
+  await rpc('notifications/initialized');
+  const status = await tool('status');
+  assert.equal(status.state, 'offline');
+  assert.equal(status.daemon_instance_id, health.daemon_instance_id);
+  assert.ok(!summary.instances.some(i => i.instance === status.daemon_instance_id));
+  summary.instances.push({ port, pid: daemon.pid, instance: status.daemon_instance_id });
+  pass('doctor');
+  return { rpc, tool };
+}
+
+async function catalog({ rpc }) {
+  const { tools } = await rpc('tools/list');
+  const script = tools.find(t => t.name === 'run_script');
+  assert.ok(script?.inputSchema.required.includes('request_id') && tools.some(t => t.name === 'memory'));
+  const { resources } = await rpc('resources/list');
+  const uri = 'gemini-ovo://playbooks';
+  assert.ok(resources.some(r => r.uri === uri));
+  const { contents } = await rpc('resources/read', { uri });
+  const ids = JSON.parse(contents[0].text).playbooks.map(p => p.id);
+  assert.ok(ids.includes('travel') && ids.includes('gather'));
+  assert.deepEqual(ids.sort(), script.inputSchema.properties.playbook.enum.sort());
+  const { prompts } = await rpc('prompts/list');
+  assert.ok(prompts.some(p => p.name === 'build-base'));
+  const plan = await rpc('prompts/get', { name: 'build-base', arguments: { style: 'villa' } });
+  assert.match(plan.messages[0].content.text, /template: "villa"/);
+  pass('catalog');
+}
+
+async function offline({ tool }) {
+  const input = { playbook: 'travel', params: { intent: 'surface', route: 'safe' } };
+  await tool('run_script', input, 'BAD_ARGUMENT');
+  await tool('run_script', { ...input, request_id: id }, 'NOT_CONNECTED');
+  const status = await tool('status');
+  assert.equal(status.state, 'offline');
+  assert.equal(status.daemon_instance_id, summary.instances[0].instance);
+  assert.equal(status.active_job, null);
+  assert.equal(status.queue_len, 0);
+  pass('offline');
+}
+
+async function memory({ tool }) {
+  const text = '回家前检查火把 ' + id;
+  const query = { action: 'recall', scope: 'character', query: id };
+  const recall = async call => (await call('memory', query)).character.lessons;
+  assert.deepEqual(await recall(tool), []);
+  const saved = await tool('memory', { action: 'remember', scope: 'character', id, text, kind: 'lesson' });
+  assert.equal(saved.saved, true);
+  const path = join(env.GEMINI_OVO_MEMORY_DIR, 'character', 'local.json');
+  const until = Date.now() + 5000;
+  let entry;
+  do {
+    if (existsSync(path)) {
+      const disk = JSON.parse(readFileSync(path, 'utf8'));
+      entry = disk.lessons.find(item => item.id === id);
+      if (entry) break;
+    }
+    await delay(50);
+  } while (Date.now() < until);
+  record('character/local.json', entry);
+  assert.equal(entry?.text, text);
+  await stopAll();
+  const restarted = await launch();
+  const lessons = await recall(restarted.tool);
+  assert.equal(lessons.length, 1);
+  assert.equal(lessons[0].id, id);
+  assert.equal(lessons[0].text, text);
+  pass('memory');
+}
+
+console.log('[verify:mcp] Evidence:', proof);
+try {
+  const session = await launch();
+  for (const check of [catalog, offline, memory]) {
+    if (mode === 'all' || mode === check.name) await check(session);
+  }
+} catch (err) {
+  summary.error = err.stack;
+  process.exitCode = 1;
+  console.error(err);
+} finally {
+  try {
+    await stopAll();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+    summary.cleaned = !existsSync(home) && !children.size;
+    assert.ok(summary.cleaned);
+  } catch (err) {
+    summary.cleanupError = err.message;
+    process.exitCode = 1;
+    console.error(err);
+  }
+  summary.ok = !process.exitCode && summary.cleaned;
+  writeFileSync(join(proof, 'summary.json'), JSON.stringify(summary, null, 2) + '\n');
+  if (summary.ok) console.log('[verify:mcp] PASS cleanup');
+}

@@ -22,6 +22,7 @@ import {
   computeWorldRevBucket,
   hasObjectiveCompletionEvidence,
   safeWorldRev,
+  ensureFreshObjectiveInventory,
   toClassifiableReceipt,
   type MissionBodyInput,
   type PlaybookReturnObject,
@@ -660,6 +661,9 @@ export class MissionSupervisor {
       maxSegments: this.maxSegments,
     };
     try {
+      if (ms.stockGoal && ms.objectiveState) {
+        await ensureFreshObjectiveInventory(this.getBody(), ms.invocation.playbook, ms.invocation.params).catch(() => {});
+      }
       const admissionGate = this._checkMissionBoundaryGates(ms, () => {
         ms.checkAdmission?.();
         refreshMissionStock(ms, this.getBody());

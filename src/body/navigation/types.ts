@@ -181,6 +181,9 @@ export interface GeometryPoseInput {
   width?: number;
   height?: number;
   eyeHeight?: number;
+  pose?: number | string;
+  isInWater?: boolean;
+  isSwimming?: boolean;
 }
 
 export interface PlacementFootprintEntry {

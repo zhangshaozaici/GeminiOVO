@@ -105,13 +105,15 @@ function collectWriteDispatchTotals(snap: UnknownRecord) {
     const notSent = num(v5de.not_sent);
     const sentConfirmed = num(v5de.sent_confirmed);
     const sentPartial = num(v5de.sent_partial);
+    const sentInterrupted = num(v5de.sent_interrupted);
     const sentUnknown = num(v5de.sent_unknown);
     const inDoubt = num(v5de.in_doubt);
-    const sentTotal = sentConfirmed + sentPartial + sentUnknown + inDoubt;
+    const sentTotal = sentConfirmed + sentPartial + sentInterrupted + sentUnknown + inDoubt;
     return {
       not_sent: notSent,
       sent_confirmed: sentConfirmed,
       sent_partial: sentPartial,
+      sent_interrupted: sentInterrupted,
       sent_unknown: sentUnknown,
       in_doubt: inDoubt,
       sent_total: sentTotal,
@@ -122,6 +124,7 @@ function collectWriteDispatchTotals(snap: UnknownRecord) {
     not_sent: 0,
     sent_confirmed: 0,
     sent_partial: 0,
+    sent_interrupted: 0,
     sent_unknown: 0,
     in_doubt: 0,
     sent_total: 0,

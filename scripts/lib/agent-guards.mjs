@@ -17,6 +17,7 @@
  *   4. Anti-Mock-Theatre Test Gate:
  *      - Ban `.tick = ...` teleport hijacking in `test/`
  *      - Ban assertion-free `test(...)` blocks
+ *      - Ban direct `homedir()` calls in `test/unit/` (isolated tmp home enforced by `run-tests.mjs`)
  *      - Strict `<= 450` line cap on newly added unit test files
  */
 import assert from 'node:assert/strict';
@@ -614,6 +615,18 @@ export function checkTestAntiTheatre(testDir) {
         node.left.property.name === 'tick'
       ) {
         violations.push(`test/unit/${name}:${node.loc.start.line} overwrites .tick (anti-mock-theatre ban)`);
+      }
+
+      // 1b. Ban direct homedir() access in unit tests (use mkdtemp(tmpdir()) instead of real user home)
+      if (
+        node.type === 'CallExpression' &&
+        ((node.callee.type === 'Identifier' && node.callee.name === 'homedir') ||
+          (node.callee.type === 'MemberExpression' &&
+            !node.callee.computed &&
+            node.callee.property.type === 'Identifier' &&
+            node.callee.property.name === 'homedir'))
+      ) {
+        violations.push(`test/unit/${name}:${node.loc.start.line} calls homedir(); use isolated mkdtemp(tmpdir()) instead`);
       }
 
       // 2. Ban assertion-free `test('...', () => { ... })` blocks

@@ -89,7 +89,8 @@ export function driverNavigationTerrain(
 }
 
 export function driverWorkPose(driver: MineflayerDriverHost) {
-  return WorldGeometry.pose(driver.bot.entity);
+  const terrain = typeof driver.terrain === 'function' ? driver.terrain() : null;
+  return WorldGeometry.pose(driver.bot.entity, { terrain });
 }
 
 export function driverGeometry(driver: MineflayerDriverHost, terrain: NavTerrainViewLike = driver.terrain()) {

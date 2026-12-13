@@ -32,6 +32,7 @@ export async function prepareBlueprintSegment(
     scaffold: ms.invocation.params?.scaffold !== false,
     scaffoldBlock: asString(ms.invocation.params?.scaffoldBlock),
     maxCells: typeof ms.invocation.params?.maxCells === 'number' ? ms.invocation.params.maxCells : undefined,
+    replaceMismatched: ms.invocation.params?.replaceMismatched === true,
     body: (deps.getBody?.() ?? null) as DaemonBodyPortLike | null,
     snapshot: preSnap,
   });

@@ -1,5 +1,6 @@
 import { AUTONOMY_TIERS, classifyReceipt, ContractError, EFFECT_CERTAINTY as FX, ERROR_CODES as E, type TraceRecordInput } from '../contracts/index.js';
 import { createMutationRecord } from '../body/index.js';
+import { HazardModeSupervisor } from './hazard-mode-supervisor.js';
 import {
   asRecord,
   asString,
@@ -118,6 +119,7 @@ export class ActionArbiter {
   lease: BodyLease | null;
   pausedLease: BodyLease | null;
   revoking: Promise<unknown> | null;
+  readonly hazardMode = new HazardModeSupervisor();
 
   constructor(
     body: DaemonBodyPortLike,
@@ -231,6 +233,9 @@ export class ActionArbiter {
     { nonPreemptible = false, action = null, requestId = null }: { nonPreemptible?: boolean; action?: string | null; requestId?: string | null } = {},
   ): BodyLease {
     if (this.dirty) throw new ContractError(E.BODY_DIRTY, 'Body quarantined; disconnect and establish a fresh connection.');
+    if (tier >= AUTONOMY_TIERS.COGNITIVE_TASK && this.hazardMode.isActive({ epoch })) {
+      throw new ContractError(E.BODY_BUSY, 'Body is in VITAL_RECOVERY hazard mode.');
+    }
     if (this.lease || this.revoking) throw new ContractError(E.BODY_BUSY, 'Another job owns the body.');
     if (typeof tier !== 'number' || !Number.isFinite(tier)) {
       throw new ContractError(E.BAD_ARGUMENT, 'BodySlot lease tier must be a finite number.');

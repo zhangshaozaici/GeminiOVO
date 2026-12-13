@@ -67,11 +67,13 @@
     "install:plugin": "node scripts/install-plugin.mjs",
     "logs": "node scripts/logs-inspect.mjs",
     "metrics": "node scripts/metrics-report.mjs",
+    "metrics:archive": "node scripts/metrics-archive.mjs",
     "gen:api": "node scripts/gen-api-docs.mjs",
     "verify:static": "node scripts/verify-static.mjs",
+    "verify:mcp": "npm run build && node .cursor/skills/verify-gemini-ovo/verify.mjs",
     "test:unit": "node scripts/run-tests.mjs unit",
     "test": "npm run verify:static && node scripts/run-tests.mjs unit --skip-build",
-    "ci": "node scripts/verify-static.mjs --ci-installed && node scripts/run-tests.mjs unit --skip-build"
+    "ci": "node scripts/verify-static.mjs --ci-installed && node scripts/run-tests.mjs unit --skip-build && node .cursor/skills/verify-gemini-ovo/verify.mjs"
   },
   "devDependencies": {
     "@types/node": "26.6.11",

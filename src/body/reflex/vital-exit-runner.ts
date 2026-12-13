@@ -148,8 +148,8 @@ export async function runSelectedVitalExit(
     if (current && current !== hazard) throw switchedHazard(hazard, current);
     const stableDry = hazard !== 'drowning' || isStableWaterExit(terrain, locoEntity(), executor.motion, { dryOnly: true });
     const stableWater = hazard === 'drowning' && (
-      (plan.category != null &&
-        ['open_water_surface', 'shallow_seabed', 'bubble_column', 'underwater_door'].includes(plan.category) &&
+      (activePlan.category != null &&
+        ['open_water_surface', 'shallow_seabed', 'bubble_column', 'underwater_door', 'water_air_pocket'].includes(activePlan.category) &&
         (breathable || isStableWaterExit(terrain, locoEntity(), executor.motion))) ||
       (directSurfaced && breathable && isStableWaterExit(terrain, locoEntity(), executor.motion))
     );
@@ -232,15 +232,25 @@ export async function runSelectedVitalExit(
     if (!directSurfaced) {
       for (let attempt = 0; attempt <= 2; attempt++) {
         let reroute = false;
+        const boxDims = { width: bot.entity?.width ?? 0.6, height: bot.entity?.height ?? 1.8 };
         for (const edge of activePlan.route ?? []) {
           const pose = executor.pose();
           const from = (hazard === 'drowning' ? executor.stance() : null) ?? (pose ? cell(pose) : null);
-          const blocked = !from || (hazard === 'drowning' && terrain.transitionBoxes(from, edge).some(box => terrain.obstacles(box).length));
+          const ceilingBlockedUp = Boolean(
+            hazard === 'drowning' &&
+            edge.motion === 'swim_up' &&
+            pose &&
+            !hasClearWaterColumnToAir(terrain, pose, boxDims).clear &&
+            !terrain.at({ x: Math.floor(pose.x), y: Math.floor(pose.y) + 2, z: Math.floor(pose.z) }).isAir &&
+            terrain.obstacles(terrain.bodyBoxAt({ x: pose.x, y: pose.y + 0.5, z: pose.z }, boxDims.width, boxDims.height)).length > 0,
+          );
+          const blocked = !from || ceilingBlockedUp || (hazard === 'drowning' && terrain.transitionBoxes(from, edge).some(box => terrain.obstacles(box).length));
           if (blocked || !await executor.motion.travel(edge, from, { emergency: true })) {
-            if (hazard === 'drowning' && attempt < 2 && forcedMoves > 0 && executor.now() < end - 250 && pose) {
+            const latestPose = executor.pose() ?? pose;
+            if (hazard === 'drowning' && attempt < 2 && executor.now() < end - 250 && latestPose) {
               forcedMoves = 0;
               const replanned = planBreathEscape(terrain, {
-                feet: pose, eye: executor.motion.eye(), onGround: bot.entity?.onGround !== false,
+                feet: latestPose, eye: executor.motion.eye(), onGround: bot.entity?.onGround !== false,
                 airSupply: executor.motion.airSupply(), oxygenLevel: executor.motion.oxygenLevel(),
               }, { safeOnly: true, timeBudgetMs: 120, maxNodes: 600 });
               if (replanned.best?.route?.length) {

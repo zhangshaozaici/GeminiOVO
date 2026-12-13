@@ -297,6 +297,17 @@ export interface DriverSessionReflex {
   suppressForeignBreath?: { prevOxygen: number | null } | null;
 }
 
+export interface RecentDamageEvent {
+  at: number;
+  epoch: number;
+  damageType: string | null;
+  sourceId: number | null;
+  sourceName: string | null;
+  sourceKind: string | null;
+  hpDelta: number | null;
+  healthAfter: number | null;
+}
+
 export interface DriverSessionCombat {
   damageKinds: Map<string | number, string | UnknownRecord>;
   damageTracker: DamageWindowTrackerLike;
@@ -316,6 +327,7 @@ export interface DriverSessionCombat {
   lastDamageSourceAt: number | null;
   lastDamageType: string | null;
   lastDamageTypeAt: number | null;
+  recentDamageEvents?: RecentDamageEvent[];
   shotTracker: ProjectileShotTracker | null;
   attackSpeedAttr: number | UnknownRecord | null;
   shieldRaised: boolean;

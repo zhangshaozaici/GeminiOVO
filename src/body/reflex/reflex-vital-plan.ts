@@ -118,8 +118,31 @@ export function recordReflexDamageSample(
     s.lastDamageTypeAt = null;
   }
   const absorption = bot?.entity?.absorption ?? bot?.absorption ?? s.absorption ?? 0;
-  const loss = s.damageTracker.recordSample(bot?.health, absorption, now, effectiveDamageSourceId(s, now), inferDamageCause(driver, s, bot, airSupply, now));
+  const activeSourceId = effectiveDamageSourceId(s, now);
+  const inferredCause = inferDamageCause(driver, s, bot, airSupply, now);
+  const loss = s.damageTracker.recordSample(bot?.health, absorption, now, activeSourceId, inferredCause);
   if (loss > 0) {
+    if (!Array.isArray(s.recentDamageEvents)) s.recentDamageEvents = [];
+    const lastRec = s.recentDamageEvents[s.recentDamageEvents.length - 1];
+    const healthAfter = typeof bot?.health === 'number' && Number.isFinite(bot.health) ? bot.health : null;
+    if (lastRec && now - lastRec.at <= 1000 && lastRec.hpDelta == null) {
+      lastRec.hpDelta = loss;
+      lastRec.healthAfter = healthAfter;
+      if (!lastRec.damageType && inferredCause) lastRec.damageType = inferredCause;
+    } else {
+      const srcIdNum = typeof activeSourceId === 'number' ? activeSourceId : null;
+      s.recentDamageEvents.push({
+        at: now,
+        epoch: typeof driver.epoch === 'number' ? driver.epoch : 0,
+        damageType: inferredCause ?? s.lastDamageType ?? null,
+        sourceId: srcIdNum,
+        sourceName: null,
+        sourceKind: null,
+        hpDelta: loss,
+        healthAfter,
+      });
+      if (s.recentDamageEvents.length > 16) s.recentDamageEvents.shift();
+    }
     s.lastDamageSourceId = null;
     s.lastDamageSourceAt = null;
     s.lastDamageType = null;

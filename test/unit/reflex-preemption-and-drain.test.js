@@ -13,6 +13,7 @@ import { PlacementVerifier } from '../../dist/body/placement-verifier.js';
 import { executeDig } from '../../dist/body/navigation/executor-edits.js';
 import { ActionArbiter, REVOKE_REASONS } from '../../dist/daemon/action-arbiter.js';
 import { ReflexOrchestrator } from '../../dist/daemon/reflex-orchestrator.js';
+import { runReservedJobExecution } from '../../dist/daemon/queue-execution.js';
 import { ScriptRunner } from '../../dist/runner/index.js';
 
 function makeFakeBodyForArbiter(extra = {}) {
@@ -355,4 +356,89 @@ test('Wave 1.3: gather resumes cleanly after paused_by_reflex with confirmed edi
   assert.equal(res.state, 'ok', JSON.stringify(res));
   assert.equal(res.returned?.status, 'ok', JSON.stringify(res.returned));
   assert.equal(attackCalls, 1, 'killed mob with paused_by_reflex must shift mobTargets and not re-attack');
+});
+
+test('W2-2a: persistent VITAL_RECOVERY mode blocks Tier 50 foreground admission across timeout/lease release until hysteresis recovery', () => {
+  const { body } = makeFakeBodyForArbiter();
+  const arbiter = new ActionArbiter(body);
+  const stopLatch = new StopLatch();
+  const orch = new ReflexOrchestrator({
+    arbiter,
+    stopLatch,
+    events: { append: () => {} },
+    metrics: { recordReflex: () => {}, recordBackoffSuppression: () => {} },
+    trace: { record: () => {} },
+    ownerChat: { handlePostCombat: () => {}, flushDeferredMoment: () => {}, observeCurrentBiome: () => {} },
+    getBody: () => body,
+    getEpoch: () => 1,
+    getState: () => 'ready',
+    getActiveJob: () => null,
+    isForegroundReserved: () => false,
+    setHandoverSince: () => {},
+    wakeAdmissionWaiters: () => {},
+    cancelJob: async () => {},
+    onReflexDispatch: () => {},
+    autonomyStacks: () => [],
+    getCombatTrack: () => null,
+    setCombatTrack: () => {},
+    finalizeCombatTrack: () => {},
+  });
+
+  // Enter VITAL_RECOVERY for drowning at epoch 1
+  orch.enterHazardMode({ hazard: 'drowning', epoch: 1, dimension: 'overworld', stopGeneration: 0 });
+  // Even with NO active lease (simulating first mc.move escape timing out and releasing its lease),
+  // Tier 50 admission must remain blocked (0 intrusions)!
+  assert.equal(arbiter.lease, null);
+  assert.equal(orch.bodyNeedsAdmissionWait(), true, 'VITAL_RECOVERY must block foreground admission even after lease release');
+  assert.throws(
+    () => arbiter.acquire('fg-observe-1', 1, AUTONOMY_TIERS.COGNITIVE_TASK),
+    (err) => err?.code === E.BODY_BUSY,
+    'ActionArbiter must refuse Tier 50 acquire while VITAL_RECOVERY mode is active',
+  );
+
+  // Brief 1-tick splash (not 5 ticks, low air) must NOT clear VITAL_RECOVERY
+  orch.updateHazardRecovery({ epoch: 1, dimension: 'overworld', stopGeneration: 0, breathable: true, airTicks: 60, inWater: true, stable: false });
+  assert.equal(orch.bodyNeedsAdmissionWait(), true, 'single unrecovered tick must not clear VITAL_RECOVERY');
+
+  // 5 consecutive breathable ticks with recovered air (>=270) clears VITAL_RECOVERY
+  for (let i = 0; i < 5; i++) {
+    orch.updateHazardRecovery({ epoch: 1, dimension: 'overworld', stopGeneration: 0, breathable: true, airTicks: 280, inWater: true, stable: true });
+  }
+  assert.equal(orch.bodyNeedsAdmissionWait(), false, 'hysteresis-verified recovery must release VITAL_RECOVERY');
+});
+
+test('W2-2b: runReservedJobExecution never reverse-preempts active Tier 30 combat via yieldCombat', async () => {
+  const { body } = makeFakeBodyForArbiter();
+  const arbiter = new ActionArbiter(body);
+  const stopLatch = new StopLatch();
+  const combatLease = arbiter.acquire('reflex', 1, AUTONOMY_TIERS.COMBAT_DEFENSE, { action: 'mc.attack' });
+  const orch = new ReflexOrchestrator({
+    arbiter,
+    stopLatch,
+    events: { append: () => {} },
+    metrics: { recordReflex: () => {}, recordBackoffSuppression: () => {} },
+    trace: { record: () => {} },
+    ownerChat: { handlePostCombat: () => {}, flushDeferredMoment: () => {}, observeCurrentBiome: () => {} },
+    getBody: () => body,
+    getEpoch: () => 1,
+    getState: () => 'ready',
+    getActiveJob: () => null,
+    isForegroundReserved: () => false,
+    setHandoverSince: () => {},
+    wakeAdmissionWaiters: () => {},
+    cancelJob: async () => {},
+    onReflexDispatch: () => {},
+    autonomyStacks: () => [],
+    getCombatTrack: () => null,
+    setCombatTrack: () => {},
+    finalizeCombatTrack: () => {},
+  });
+  orch._activeReflex = { lease: combatLease, settled: new Promise(() => {}), silent: false, urgent: true };
+  let yieldedCombat = false;
+  orch.yieldReflexForJob = () => { yieldedCombat = true; };
+
+  // Even if caller passes yieldCombat: true, Tier 30 combat MUST NOT be reverse-preempted by Tier 50 job
+  assert.equal(orch.bodyNeedsAdmissionWait({ yieldCombat: true }), true);
+  assert.equal(yieldedCombat, false, 'Tier 50 foreground job must NEVER reverse-preempt active Tier 30 combat');
+  assert.equal(combatLease.signal.aborted, false);
 });

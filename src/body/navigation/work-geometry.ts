@@ -292,12 +292,34 @@ export function hasExposedSurface(
   return false;
 }
 
+const isLowCeilingSwimPose = (
+  pose: GeometryPoseInput,
+  feet: Vec3Like,
+  terrain?: TerrainViewLike | null,
+): boolean => {
+  if (pose.pose === 3 || pose.pose === 'swimming' || pose.isSwimming === true) return true;
+  if (!pose.isInWater || !terrain) return false;
+  const width = pose.width ?? 0.6;
+  const standBlocked = terrain.obstacles(terrain.bodyBoxAt(feet, width, 1.8)).length > 0;
+  if (!standBlocked) return false;
+  return terrain.obstacles(terrain.bodyBoxAt(feet, width, 0.6)).length === 0;
+};
+
 const resolveGeometryPose = (
   pose: GeometryPoseInput,
   feet: Vec3Like,
-  opts: { sneak?: boolean } = {},
+  opts: { sneak?: boolean; terrain?: TerrainViewLike | null } = {},
 ): GeometryPose => {
   const sneak = opts.sneak === true;
+  if (isLowCeilingSwimPose(pose, feet, opts.terrain)) {
+    const rawH = pose.height ?? 0.6, rawE = pose.eyeHeight ?? 0.4;
+    return {
+      feet,
+      width: pose.width ?? 0.6,
+      height: Math.min(rawH, 0.6),
+      eyeHeight: Math.min(rawE, 0.4),
+    };
+  }
   const rawH = pose.height ?? (sneak ? 1.5 : 1.8), rawE = pose.eyeHeight ?? (sneak ? 1.27 : 1.62);
   return {
     feet,
@@ -330,7 +352,7 @@ export class WorldGeometry {
 
   constructor(terrain: TerrainViewLike) { this.terrain = terrain; }
 
-  static pose(entity: GeometryPoseInput & { position: Vec3Like }, opts: { sneak?: boolean } = {}): GeometryPose {
+  static pose(entity: GeometryPoseInput & { position: Vec3Like }, opts: { sneak?: boolean; terrain?: TerrainViewLike | null } = {}): GeometryPose {
     return resolveGeometryPose(entity, entity.position, opts);
   }
 

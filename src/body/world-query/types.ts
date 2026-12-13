@@ -296,12 +296,16 @@ export type QueryCoverage = {
   sectionsUnloaded: number;
   uncertainSkipped: number;
   ratio: number;
+  maxSyncSliceMs?: number;
+  yieldCount?: number;
 };
 
 export type ScanStats = {
   sectionsLoaded: number;
   sectionsUnloaded: number;
   uncertainSkipped: number;
+  maxSyncSliceMs?: number;
+  yieldCount?: number;
 };
 
 export type UncertainCellFn = (key: string, pos: IntVec3) => boolean;

@@ -322,6 +322,20 @@ export function evaluateCombatEatPreemption({
   });
   const impact = (impacts ?? imminentImpacts(snapshot, terrain)).find((i) =>
     i.ms <= activeEat.until - now && !stepBeatsImpact(step, i, snapshot, terrain));
+  const totalEatMs = Math.max(1, activeEat.until - activeEat.startedAt);
+  const remainingEatMs = Math.max(0, activeEat.until - now);
+  const pastHalfway = (now - activeEat.startedAt) >= totalEatMs * 0.5 || remainingEatMs <= 700;
+  const effectiveHp = (snapshot.hp ?? 20) + (snapshot.absorption ?? 0);
+  const lethalImpact = Boolean(
+    impact && (
+      impact.kind === 'creeper_fuse' ||
+      effectiveHp <= 4 ||
+      (impact.damage ?? 0) >= effectiveHp - 2
+    ),
+  );
+  if (pastHalfway && !recent && !lethalImpact && effectiveHp > 4) {
+    return { preempt: false, reason: 'eat_tail_protected' };
+  }
   const reason = recent ? 'damage_during_eat' : impact?.kind;
   return { preempt: Boolean(reason), reason: reason ?? 'eat_window_stable' };
 }
@@ -522,7 +536,14 @@ function decideCombatTick({
   const activeWithdrawing = stillWithdrawing && !corneredSelfDefense && (retreatReason !== 'undergeared' || unarmed);
   const effectiveMarginRetreat = survivalMargin.shouldRetreat && !standAndFightChaser && !corneredSelfDefense;
   const effectiveRecover = recover && !corneredSelfDefense;
-  const abandon = unarmed || effectiveRecover || effectiveMarginRetreat || pressure.outmatched ||
+  const kitedLowHp = Boolean(
+    snapshot.hp <= LOW_HP &&
+    !retreatBlocked &&
+    !shieldAvailable &&
+    target?.profile.ranged &&
+    target.dist > snapshot.attackReach + 2,
+  );
+  const abandon = unarmed || effectiveRecover || effectiveMarginRetreat || pressure.outmatched || kitedLowHp ||
     activeWithdrawing || Boolean(failedFight && failedFight.until > snapshot.now);
   const escaping = (abandon && sawDanger) || (inWater && (airSupply ?? 300) <= 80);
   const spacing = escaping || Boolean(fuse) || postStrike || projectile?.blockable === false || recover ||

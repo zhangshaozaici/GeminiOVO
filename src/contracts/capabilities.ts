@@ -645,6 +645,27 @@ export const SCRIPT_CAPABILITIES = Object.freeze([
         }
         out.want = want;
       }
+      if (opts.via === 'held' && gesture === 'tap') {
+        const heldName = typeof out.held === 'string' ? out.held : '';
+        const allowedHeldBlockTools = /^(?:flint_and_steel|fire_charge|bone_meal|shears|brush|ender_eye|compass|recovery_compass|spyglass|goat_horn|.*_bucket|bucket|.*_hoe|.*_axe|.*_shovel|.*_spawn_egg|.*_dye|.*_bottle|potion|splash_potion|lingering_potion|ender_pearl|snowball|egg|experience_bottle|firework_rocket|fishing_rod|carrot_on_a_stick|warped_fungus_on_a_stick|lead|name_tag|saddle)$/;
+        const wantsBlockPlacement = Boolean(out.want && typeof (out.want as Record<string, unknown>).block === 'string');
+        const aimsBlockFaceWithPlaceable = Boolean(
+          parsedAim?.pos &&
+          parsedAim?.normal &&
+          heldName &&
+          !allowedHeldBlockTools.test(heldName),
+        );
+        if (wantsBlockPlacement || aimsBlockFaceWithPlaceable) {
+          throw new ContractError(
+            ERROR_CODES.BAD_ARGUMENT,
+            'via="held" tap cannot place blocks reliably and lacks server block placement verification.',
+            {
+              hint: 'To place blocks, use mc.use({ via: "block", aim: { pos }, want: { block } }) or the "place" playbook instead of via="held" tap.',
+              details: { dispatch: 'notSent', wholeCallNotSent: true, reason: 'use_via_block_for_placement' },
+            },
+          );
+        }
+      }
       return out;
     },
   }),

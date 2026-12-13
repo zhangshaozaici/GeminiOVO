@@ -100,13 +100,14 @@ if (isMain) {
 `;
 }
 
-const STATIC_PLUGIN_FILES = [
+export const STATIC_PLUGIN_FILES = Object.freeze([
   'plugin.json',
   'rules/AGENTS.md',
   'skills/play-minecraft/SKILL.md',
   'skills/play-minecraft/references/companion.md',
+  'skills/play-minecraft/references/persona.md',
   ...API_DOC_FILES.map(name=>'skills/play-minecraft/references/'+name),
-];
+]);
 
 function parseArgs(argv) {
   let target = DEFAULT_TARGET_DIR;
@@ -136,7 +137,7 @@ export async function installPlugin({ target = DEFAULT_TARGET_DIR, createProfile
     await copyFile(srcFile, dstFile);
   }
   const refsDir = resolve(targetDir, 'skills/play-minecraft/references');
-  const allowedRefs = new Set([...API_DOC_FILES, 'companion.md']);
+  const allowedRefs = new Set([...API_DOC_FILES, 'companion.md', 'persona.md']);
   const RETIRED_V4_REF_FILES = new Set([
     'build.md', 'combat.md', 'furnace.md', 'harvest.md', 'inventory.md',
     'legacy.md', 'make.md', 'nav.md', 'observe.md', 'social.md', 'survival.md', 'work.md',

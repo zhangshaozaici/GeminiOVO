@@ -18,6 +18,7 @@ import {
   type CompiledBlueprint,
 } from '../contracts/index.js';
 import { asRecord, asString, isRecord, type DaemonBodyPortLike, type Point3, type SnapshotLike, type UnknownRecord } from './types.js';
+import { selectNextBlueprintPhase, type BlueprintHardConflict, type BlueprintPhaseName } from './blueprint-phase-planner.js';
 
 const BLUEPRINT_SCHEMA_VERSION = 1;
 const OBSERVE_BATCH_SIZE = 128;
@@ -61,11 +62,13 @@ export interface BlueprintProgressSummary {
     levelBox: { min: Point3; max: Point3 };
     targetY: number;
   };
-  nextPhase: 'done' | 'scaffold_place' | 'build' | 'scaffold_clear' | 'need_approach' | 'missing_material';
+  hardConflictCount?: number;
+  hardConflicts?: BlueprintHardConflict[];
+  nextPhase: BlueprintPhaseName;
 }
 
 export interface BlueprintSlicePlan {
-  phase: 'done' | 'scaffold_place' | 'build' | 'scaffold_clear' | 'missing_material';
+  phase: BlueprintPhaseName;
   blueprintId: string;
   params?: Record<string, unknown>;
   sliceCells?: Array<{ pos: Point3; block?: string; item?: string; want?: Record<string, unknown> }>;
@@ -73,6 +76,10 @@ export interface BlueprintSlicePlan {
   doneBlocks: number;
   totalBlocks: number;
   remainingBlocks: number;
+  sliceRemaining?: number;
+  blueprintRemaining?: number;
+  hardConflictCount?: number;
+  hardConflicts?: BlueprintHardConflict[];
   scaffoldsRemaining: number;
   missingMaterials: Record<string, number>;
   reason?: string;
@@ -126,8 +133,10 @@ function readInventoryCounts(body: DaemonBodyPortLike | null | undefined, snapsh
 
   if (body?.slotSnapshot) {
     try {
-      const slots = body.slotSnapshot();
-      const items = Array.isArray(slots?.items) ? slots.items : [];
+      const snapSlots = asRecord(body.slotSnapshot());
+      const items = Array.isArray(snapSlots?.slots)
+        ? snapSlots.slots
+        : (Array.isArray(snapSlots?.items) ? snapSlots.items : []);
       for (const entry of items) {
         const rec = asRecord(entry);
         add(rec?.name ?? rec?.item, rec?.count);
@@ -577,12 +586,11 @@ export class BlueprintManager {
     let mismatchedBlocks = 0;
     const materialsRemaining: Record<string, number> = {};
 
+    const unfinished: BlueprintCell[] = [];
     for (const c of bp.spec.cells) {
       const live = obs.get(posKey(c.pos));
-      if (isCellSatisfied(c, live)) {
-        doneBlocks++;
-        continue;
-      }
+      if (isCellSatisfied(c, live)) { doneBlocks++; continue; }
+      unfinished.push(c);
       materialsRemaining[c.item] = (materialsRemaining[c.item] ?? 0) + 1;
       if (!live || live.state === 'out_of_range') outOfRangeBlocks++;
       else if (live.state === 'unloaded' || live.state === 'uncertain') unloadedBlocks++;
@@ -590,74 +598,58 @@ export class BlueprintManager {
         mismatchedBlocks++;
       }
     }
-
     const missingMaterials: Record<string, number> = {};
     for (const [item, need] of Object.entries(materialsRemaining)) {
       const owned = lookupOwnedCount(item, invCounts, body);
       if (owned < need) missingMaterials[item] = need - owned;
     }
-
-    let checked = false;
-    let obstructedCells = 0;
-    let voidSupportCells = 0;
+    let checked = false, obstructedCells = 0, voidSupportCells = 0;
     if (playerPos && dist3(playerPos, bp.spec.origin) <= OBSERVE_MAX_DISTANCE) {
       checked = true;
       for (const p of foundationSupportPositions) {
         const live = obs.get(posKey(p));
-        if (live?.state === 'known' && (isAirBlockName(live.block) || isFluidBlockName(live.block))) {
-          voidSupportCells++;
-        }
+        if (live?.state === 'known' && (isAirBlockName(live.block) || isFluidBlockName(live.block))) voidSupportCells++;
       }
       obstructedCells = mismatchedBlocks;
     }
-
     const remainingBlocks = bp.spec.cells.length - doneBlocks;
     const activeScaffoldsCount = bp.activeScaffolds.length;
-    let nextPhase: BlueprintProgressSummary['nextPhase'] = 'build';
-    if (remainingBlocks === 0 && activeScaffoldsCount === 0) nextPhase = 'done';
-    else if (remainingBlocks === 0 && activeScaffoldsCount > 0) nextPhase = 'scaffold_clear';
-    else if (outOfRangeBlocks === remainingBlocks && remainingBlocks > 0) nextPhase = 'need_approach';
-    else if (Object.keys(missingMaterials).length > 0 && Object.values(materialsRemaining).every((n, idx) => {
-      const item = Object.keys(materialsRemaining)[idx];
-      return lookupOwnedCount(item, invCounts, body) === 0;
-    })) {
-      nextPhase = 'missing_material';
-    } else if (
-      bp.spec.scaffoldPlan.length > 0 &&
-      activeScaffoldsCount === 0 &&
-      bp.spec.cells.some((c) => !isCellSatisfied(c, obs.get(posKey(c.pos))) && c.pos.y >= bp.spec.origin.y + 4)
-    ) {
-      nextPhase = 'scaffold_place';
-    }
-
+    const planDecision = selectNextBlueprintPhase({
+      spec: bp.spec, activeScaffolds: bp.activeScaffolds, obs, unfinished, outOfRangeBlocks, materialsRemaining,
+      lookupOwned: (item) => lookupOwnedCount(item, invCounts, body),
+      allowScaffold: true, replaceMismatched: false, hasBody: Boolean(body),
+    });
     const levelBox = {
       min: { x: bp.spec.bounds.min.x, y: bp.spec.bounds.min.y, z: bp.spec.bounds.min.z },
       max: { x: bp.spec.bounds.max.x, y: Math.max(bp.spec.bounds.min.y + 2, bp.spec.bounds.max.y), z: bp.spec.bounds.max.z },
     };
-
     return {
-      id: bp.id,
-      name: bp.spec.name,
-      totalBlocks: bp.spec.cells.length,
-      doneBlocks,
-      remainingBlocks,
-      unloadedBlocks,
-      outOfRangeBlocks,
-      mismatchedBlocks,
-      activeScaffoldsCount,
-      materialsTotal: { ...bp.spec.materials },
-      materialsRemaining,
-      missingMaterials,
-      siteCheck: {
-        checked,
-        needsLevel: checked && (voidSupportCells > 0 || obstructedCells > 4),
-        obstructedCells,
-        voidSupportCells,
-        levelBox,
-        targetY: bp.spec.bounds.min.y,
-      },
-      nextPhase,
+      id: bp.id, name: bp.spec.name, totalBlocks: bp.spec.cells.length, doneBlocks, remainingBlocks,
+      unloadedBlocks, outOfRangeBlocks, mismatchedBlocks, activeScaffoldsCount,
+      materialsTotal: { ...bp.spec.materials }, materialsRemaining, missingMaterials,
+      siteCheck: { checked, needsLevel: checked && (voidSupportCells > 0 || obstructedCells > 4), obstructedCells, voidSupportCells, levelBox, targetY: bp.spec.bounds.min.y },
+      hardConflictCount: planDecision.hardConflictCount,
+      hardConflicts: planDecision.hardConflicts,
+      nextPhase: planDecision.phase,
     };
+  }
+
+  async exportRemainingDiff(
+    worldKey: string,
+    id: string,
+    opts: { body?: DaemonBodyPortLike | null; snapshot?: SnapshotLike | null; yMin?: number; yMax?: number } = {},
+  ): Promise<{ id: string; totalRemaining: number; cells: Array<{ pos: Point3; block: string; item: string; props?: Record<string, string | number | boolean> }> }> {
+    const cleanId = normalizeBlueprintId(id, 'id');
+    const store = await this._loadStore(worldKey);
+    if (!Object.hasOwn(store.blueprints, cleanId)) throw new ContractError(E.BAD_ARGUMENT, `Unknown blueprint "${cleanId}".`);
+    const bp = store.blueprints[cleanId];
+    const playerPos = isValidPoint(opts.snapshot?.pos) ? opts.snapshot.pos : null;
+    const obs = observeCellsBatched(opts.body, playerPos, bp.spec.cells.map((c) => c.pos));
+    const cells = bp.spec.cells
+      .filter((c) => !isCellSatisfied(c, obs.get(posKey(c.pos))))
+      .filter((c) => (opts.yMin == null || c.pos.y >= opts.yMin) && (opts.yMax == null || c.pos.y <= opts.yMax))
+      .map((c) => ({ pos: { ...c.pos }, block: c.block, item: c.item, ...(c.props ? { props: { ...c.props } } : {}) }));
+    return { id: bp.id, totalRemaining: cells.length, cells };
   }
 
   /**
@@ -671,6 +663,7 @@ export class BlueprintManager {
       scaffold?: boolean;
       scaffoldBlock?: string;
       maxCells?: number;
+      replaceMismatched?: boolean;
       body?: DaemonBodyPortLike | null;
       snapshot?: SnapshotLike | null;
     }
@@ -784,13 +777,19 @@ export class BlueprintManager {
       };
     }
 
-    // 2. Check if the next unfinished layer requires additional stepped scaffolds (y >= origin.y + 4).
-    const minUnfinishedY = unfinished[0].pos.y;
-    const currentMaxStandY = bp.activeScaffolds.reduce((hi, s) => Math.max(hi, s.pos.y + 1), bp.spec.origin.y + 1);
-    const reachableBuildY = Math.max(bp.spec.origin.y + 3, currentMaxStandY + 2);
-    const needsHighReach = allowScaffold && bp.spec.scaffoldPlan.length > 0 && minUnfinishedY > reachableBuildY;
-    if (needsHighReach) {
-      // Build scaffolds up to cover the upcoming unfinished band (at least +3 layers ahead for smooth multi-story progress).
+    // 2. Unified phase decision (shared with inspect) + strict foundation gate.
+    const replaceMismatched = opts.replaceMismatched === true;
+    const outOfRangeBlocks = unfinished.filter((c) => {
+      const live = obs.get(posKey(c.pos));
+      return !live || live.state === 'out_of_range';
+    }).length;
+    const phasePlan = selectNextBlueprintPhase({
+      spec: bp.spec, activeScaffolds: bp.activeScaffolds, obs, unfinished, outOfRangeBlocks, materialsRemaining,
+      lookupOwned: (item) => lookupOwnedCount(item, invCounts, opts.body),
+      allowScaffold, replaceMismatched, hasBody: Boolean(opts.body),
+    });
+    const { minUnfinishedY, currentMaxStandY, reachableBuildY, hardConflictCount, hardConflicts } = phasePlan;
+    if (phasePlan.phase === 'scaffold_place') {
       const targetStandY = Math.max(bp.spec.origin.y + 1, minUnfinishedY - 1);
       const neededSteps: BlueprintScaffoldStep[] = bp.spec.scaffoldPlan.filter((s) => s.standY <= targetStandY + 2);
       const scObs = observeCellsBatched(opts.body, playerPos, neededSteps.map((s) => s.pos));
@@ -801,98 +800,56 @@ export class BlueprintManager {
         return !live || live.state !== 'known' || isAirBlockName(live.block) || isReplaceableBlockName(live.block);
       });
       if (missingSteps.length > 0) {
-        const scMat = pickScaffoldMaterial(
-          opts.scaffoldBlock ?? bp.scaffoldBlock,
-          invCounts,
-          opts.body,
-          materialsRemaining,
-          missingSteps.length
-        );
+        const scMat = pickScaffoldMaterial(opts.scaffoldBlock ?? bp.scaffoldBlock, invCounts, opts.body, materialsRemaining, missingSteps.length);
         if (scMat) {
           const scOwned = lookupOwnedCount(scMat, invCounts, opts.body);
           const scSlice = missingSteps.slice(0, Math.min(maxCells, scOwned)).map((s) => ({
-            pos: { ...s.pos },
-            block: scMat,
-            item: scMat,
-            want: { block: scMat },
+            pos: { ...s.pos }, block: scMat, item: scMat, want: { block: scMat },
           }));
           if (scSlice.length > 0) {
             return {
-              phase: 'scaffold_place',
-              blueprintId: bp.id,
-              scaffoldMaterial: scMat,
+              phase: 'scaffold_place', blueprintId: bp.id, scaffoldMaterial: scMat,
               params: { mode: 'build', cells: scSlice, autoApproach: true, clearBeforePlace: true },
-              sliceCells: scSlice,
-              doneBlocks,
-              totalBlocks: bp.spec.cells.length,
-              remainingBlocks: unfinished.length,
-              scaffoldsRemaining: bp.activeScaffolds.length,
-              missingMaterials,
+              sliceCells: scSlice, doneBlocks, totalBlocks: bp.spec.cells.length,
+              remainingBlocks: unfinished.length, sliceRemaining: scSlice.length, blueprintRemaining: unfinished.length,
+              hardConflictCount, hardConflicts, scaffoldsRemaining: bp.activeScaffolds.length, missingMaterials,
             };
           }
         }
       }
     }
 
-    // 3. Select the next build slice (up to maxCells, stopping before layers that require higher scaffolds).
+    // 3. Select the next build slice from the phase-gated candidate pool (never capping walls over unfinished foundation).
     const virtualStock = new Map<string, number>();
-    for (const item of Object.keys(materialsRemaining)) {
-      virtualStock.set(item, lookupOwnedCount(item, invCounts, opts.body));
-    }
-
+    for (const item of Object.keys(materialsRemaining)) virtualStock.set(item, lookupOwnedCount(item, invCounts, opts.body));
     const maxPlanStandY = bp.spec.scaffoldPlan.reduce((hi, s) => Math.max(hi, s.standY), bp.spec.origin.y + 1);
     const hasMoreScaffolds = allowScaffold && currentMaxStandY < maxPlanStandY;
-
     const slice: Array<{ pos: Point3; block: string; item: string; want: Record<string, unknown> }> = [];
-    for (const c of unfinished) {
+    for (const c of phasePlan.candidatePool) {
       if (slice.length >= maxCells) break;
-      // Keep deferred lower-layer doors in their own post-roof slice so place.js Y-sort cannot hoist them ahead of roof cells.
-      if (slice.length > 0 && c.pos.y < minUnfinishedY) {
-        break;
-      }
-      // Stop right before the next layer that exceeds currently placed scaffold reach so the next loop raises scaffolds first.
-      if (hasMoreScaffolds && slice.length > 0 && c.pos.y > reachableBuildY) {
-        break;
-      }
-      // If bot is connected and we have authoritative inventory counts, check if item is in stock.
+      if (slice.length > 0 && c.pos.y < minUnfinishedY) break;
+      if (hasMoreScaffolds && slice.length > 0 && c.pos.y > reachableBuildY) break;
       const avail = virtualStock.get(c.item) ?? 0;
       if (opts.body && avail <= 0) {
-        // Keep scanning same-layer cells only if they don't depend on this missing cell; stop if nothing in stock.
         if (slice.length === 0) continue;
         break;
       }
       if (opts.body) virtualStock.set(c.item, avail - 1);
-      slice.push({
-        pos: { ...c.pos },
-        block: c.block,
-        item: c.item,
-        want: { block: c.block, ...(c.props ? { props: { ...c.props } } : {}) },
-      });
+      slice.push({ pos: { ...c.pos }, block: c.block, item: c.item, want: { block: c.block, ...(c.props ? { props: { ...c.props } } : {}) } });
     }
-
     if (slice.length === 0) {
       return {
-        phase: 'missing_material',
-        blueprintId: bp.id,
-        doneBlocks,
-        totalBlocks: bp.spec.cells.length,
-        remainingBlocks: unfinished.length,
-        scaffoldsRemaining: bp.activeScaffolds.length,
-        missingMaterials,
-        reason: 'missing_material',
+        phase: 'missing_material', blueprintId: bp.id, doneBlocks, totalBlocks: bp.spec.cells.length,
+        remainingBlocks: unfinished.length, sliceRemaining: 0, blueprintRemaining: unfinished.length,
+        hardConflictCount, hardConflicts, scaffoldsRemaining: bp.activeScaffolds.length, missingMaterials, reason: 'missing_material',
       };
     }
-
     return {
-      phase: 'build',
-      blueprintId: bp.id,
-      params: { mode: 'build', cells: slice, autoApproach: true, clearBeforePlace: true },
-      sliceCells: slice,
-      doneBlocks,
-      totalBlocks: bp.spec.cells.length,
-      remainingBlocks: unfinished.length,
-      scaffoldsRemaining: bp.activeScaffolds.length,
-      missingMaterials,
+      phase: 'build', blueprintId: bp.id,
+      params: { mode: 'build', cells: slice, autoApproach: true, clearBeforePlace: true, ...(replaceMismatched ? { replaceMismatched: true } : {}) },
+      sliceCells: slice, doneBlocks, totalBlocks: bp.spec.cells.length,
+      remainingBlocks: unfinished.length, sliceRemaining: slice.length, blueprintRemaining: unfinished.length,
+      hardConflictCount, hardConflicts, scaffoldsRemaining: bp.activeScaffolds.length, missingMaterials,
     };
   }
 

@@ -285,9 +285,13 @@ export function extractCapSubAction(cap: string, args: unknown): string | null {
       return a.via ? String(a.via) : null;
     case 'mc.window': return a.action ? String(a.action) : null;
     case 'mc.move': {
-      const route = a.route === 'safe' || a.route === 'wilderness' ? a.route : 'wilderness';
-      const kind = a.entityId != null ? 'entity' : (a.awayFrom ? 'away' : (a.near ? 'near' : 'to'));
-      return `${route}:${kind}`;
+      const work = asRecord(a.work);
+      if (work && typeof work.op === 'string') return `work:${work.op}`;
+      if (a.surface === true || a.swim === true) return 'swim';
+      if (a.escape === true || a.awayFrom != null) return 'escape';
+      if (a.entityId != null) return 'entity';
+      if (a.near != null) return 'near';
+      return 'to';
     }
     case 'mc.observe': return a.what ? String(a.what) : 'state';
     case 'mc.find': return a.kind ? String(a.kind) : null;

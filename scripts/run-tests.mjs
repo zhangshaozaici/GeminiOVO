@@ -6,8 +6,9 @@
  *   node scripts/run-tests.mjs unit [filter...] [--skip-build] [--allow-empty] [--reporter=<name>] [--reporter-dest=<path>]
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
-import { dirname, relative, resolve } from 'node:path';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -75,9 +76,21 @@ function runNodeTest(files, { reporterArgs }) {
   if (reporterArgs.length > 0) nodeArgs.push(...reporterArgs);
   nodeArgs.push(...files.map((f) => relative(ROOT, f)));
 
-  const res = spawnSync(process.execPath, nodeArgs, { cwd: ROOT, stdio: 'inherit' });
-  if (res.error) throw res.error;
-  return res.status ?? 1;
+  const isolatedHome = mkdtempSync(join(tmpdir(), 'gemini-ovo-test-home-'));
+  const env = {
+    ...process.env,
+    HOME: isolatedHome,
+    USERPROFILE: isolatedHome,
+    XDG_CONFIG_HOME: join(isolatedHome, '.config'),
+    GEMINI_OVO_HOME: join(isolatedHome, '.gemini-ovo'),
+  };
+  try {
+    const res = spawnSync(process.execPath, nodeArgs, { cwd: ROOT, env, stdio: 'inherit' });
+    if (res.error) throw res.error;
+    return res.status ?? 1;
+  } finally {
+    rmSync(isolatedHome, { recursive: true, force: true });
+  }
 }
 
 function main() {

@@ -82,6 +82,11 @@ export class Executor implements ExecutorActionHost {
   now: () => number;
   watch: StuckWatchdog;
   corrections: number;
+  coalescedForcedMoves: number;
+  _lastCorrectionTickSeq: number | null;
+  _lastCorrectionPos: ExecutorVec3 | null;
+  _lastCorrectionHazard: string | null;
+  _lastCorrectionWriteSig: string | null;
   motion: Locomotion;
   tickSeq: number;
   inputsSent: number;
@@ -115,7 +120,12 @@ export class Executor implements ExecutorActionHost {
       pendingWrite: () => Boolean(this.pendingWrite),
       onStall: (ms) => ctx.recordPhase?.('stall_with_move_intent_ms', ms),
     });
-    this.corrections = 0; this.motion = new Locomotion(this);
+    this.corrections = 0; this.coalescedForcedMoves = 0;
+    this._lastCorrectionTickSeq = null;
+    this._lastCorrectionPos = null;
+    this._lastCorrectionHazard = null;
+    this._lastCorrectionWriteSig = null;
+    this.motion = new Locomotion(this);
     this.tickSeq = 0; this.inputsSent = 0;
     this.changeSeq = 0; this.changedCells = []; this.index = new EntityIndex(); this.controls = new Map();
     this.pendingWrite = null;
@@ -252,12 +262,43 @@ export class Executor implements ExecutorActionHost {
   stance(): LocoStance | null { return this.motion.stance(); }
   oxygenLevel(): number | undefined { return this.host.body.ownOxygenLevel?.() ?? this.bot.oxygenLevel; }
 
-  correct() {
+  correct(meta?: { posDelta?: number | null; listenerCount?: number | null; tickSeq?: number | null }) {
+    const pos = this.pose();
+    const tickSeq = typeof meta?.tickSeq === 'number' && Number.isFinite(meta.tickSeq) ? meta.tickSeq : this.tickSeq;
+    const hazard = this.motion.hazard() ?? null;
+    const writeSig = this.pendingWrite ? `${this.pendingWrite.action}:${key(cell(this.pendingWrite.pos))}` : 'none';
+    const prevPos = this._lastCorrectionPos;
+    const posDelta = typeof meta?.posDelta === 'number' && Number.isFinite(meta.posDelta)
+      ? meta.posDelta
+      : (pos && prevPos ? Math.hypot(pos.x - prevPos.x, pos.y - prevPos.y, pos.z - prevPos.z) : null);
+    const samePose = (!pos && !prevPos) || (posDelta !== null && posDelta <= 0.05);
+    const sameTick = this._lastCorrectionTickSeq !== null && this._lastCorrectionTickSeq === tickSeq;
+    if (sameTick && samePose && hazard === this._lastCorrectionHazard && writeSig === this._lastCorrectionWriteSig) {
+      this.coalescedForcedMoves++;
+      this._lastCorrectionPos = pos;
+      return;
+    }
+    const prevCoalesced = this.coalescedForcedMoves;
+    this.coalescedForcedMoves = 0;
+    this._lastCorrectionTickSeq = tickSeq;
+    this._lastCorrectionPos = pos;
+    this._lastCorrectionHazard = hazard;
+    this._lastCorrectionWriteSig = writeSig;
     this.corrections++;
     this.clear();
+    const listenerCount = typeof meta?.listenerCount === 'number'
+      ? meta.listenerCount
+      : (typeof this.bot?.listenerCount === 'function' ? this.bot.listenerCount('forcedMove') : null);
     this.emitTrace('nav.replan_trigger', {
       level: 'warn', ok: false, reason: 'forced_move_correction',
-      detail: { corrections: this.corrections, pos: this.pose() },
+      detail: {
+        corrections: this.corrections,
+        pos,
+        tickSeq,
+        ...(posDelta !== null ? { posDelta: Number(posDelta.toFixed(4)) } : {}),
+        ...(listenerCount !== null ? { listenerCount } : {}),
+        ...(prevCoalesced > 0 ? { prevCoalesced } : {}),
+      },
     });
   }
 

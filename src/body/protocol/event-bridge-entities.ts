@@ -94,9 +94,21 @@ export function bindEntityAndCombatEvents(ctx: BridgeBindContext): void {
       s.lastDamageSourceAt = cause != null ? now : null;
       s.lastDamageType = type ?? null;
       s.lastDamageTypeAt = type ? now : null;
+      const attacker = cause != null && cause !== own ? bot.entities?.[cause] : null;
+      if (!Array.isArray(s.recentDamageEvents)) s.recentDamageEvents = [];
+      s.recentDamageEvents.push({
+        at: now,
+        epoch: driver.epoch,
+        damageType: type ?? null,
+        sourceId: cause != null && cause !== own ? cause : null,
+        sourceName: typeof attacker?.name === 'string' ? attacker.name : (typeof attacker?.username === 'string' ? attacker.username : null),
+        sourceKind: typeof attacker?.type === 'string' ? attacker.type : null,
+        hpDelta: null,
+        healthAfter: typeof bot.health === 'number' && Number.isFinite(bot.health) ? bot.health : null,
+      });
+      if (s.recentDamageEvents.length > 16) s.recentDamageEvents.shift();
       if (cause != null && cause !== own) {
         setBoundedEntityDamageAt(s.entityLastDamageAt, cause, now);
-        const attacker = bot.entities?.[cause];
         if (attacker) { s.attackers.set(cause, { entity: attacker, at: now }); reflexObserver.markRelated(attacker); }
       }
     } else if (entityId != null) {

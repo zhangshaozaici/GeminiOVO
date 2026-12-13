@@ -7,9 +7,9 @@
  *   2. `tsconfig.playbooks.json` checkJs lock
  *   3. In-memory render check of all 7 API reference docs (`scripts/gen-api-docs.mjs`)
  *   4. Plugin manifest, MCP config, byte budgets & optional `--ci-installed` temp-dir install check
- *   5. Contracts surface guard (13 orthogonal `mc.*` primitives + 8 MCP tools)
+ *   5. Contracts surface guard (13 orthogonal `mc.*` primitives + 9 MCP tools + extractable `classifyReceipt`)
  *   6. Architecture boundaries & static AST guards (6-layer acyclic imports, zero TTS/LLM, legal `mc.*`, no `{ ...op }`)
- *   7. Playbook contract sync & UTF-8 preload budget guards (`sustain <= 115,000 B`, src/dist byte parity)
+ *   7. Playbook contract sync & UTF-8 preload budget guards (`sustain <= 116,500 B`, src/dist byte parity)
  *   8. Explicit TypeScript `any` ratchet (only allowed to go down, never up)
  *   9. Test directory naming & file size governance guard
  */
@@ -554,6 +554,13 @@ function checkArchitectureBoundaries(SCRIPT_CAPABILITIES) {
   `;
   assert.equal(findBodyOpSpreads(syntheticOp, 'synthetic.ts').length, 2);
 
+  // walkSource skips directories containing only data or native code.
+  for (const entry of readdirSync(SRC, { withFileTypes: true })) {
+    if (entry.isDirectory() && !Object.hasOwn(ALLOWED_LAYER_DEPS, entry.name)) {
+      assert.fail(`Unexpected src/${entry.name}/. Use an existing layer: ${Object.keys(ALLOWED_LAYER_DEPS).join(', ')}.`);
+    }
+  }
+
   // Real src/ graph scan
   const modules = new Map(
     walkSource(SRC).map((file) => [
@@ -1058,14 +1065,36 @@ export async function runVerifyStatic({ ciInstalled = false, skipBuild = false }
     return `${API_DOC_FILES.length} reference docs + globals.d.ts in sync`;
   });
 
-  // 4. Plugin package & optional --ci-installed temp-dir install check
+  // 4. Plugin package, workspace install parity & optional --ci-installed temp-dir install check
   await runStep(ciInstalled ? 'plugin-package+ci-installed' : 'plugin-package', async () => {
     const docs = renderedDocs ?? renderApiDocFiles();
     const srcRes = verifyPluginDir({ installed: false, docs });
     assert.ok(srcRes.ok, `Source plugin check failed:\n${srcRes.errors.join('\n')}`);
-    if (!ciInstalled) return 'source plugin verified';
 
-    const { installPlugin } = await import(pathToFileURL(resolve(ROOT, 'scripts/install-plugin.mjs')).href);
+    const { STATIC_PLUGIN_FILES, installPlugin } = await import('./install-plugin.mjs');
+    const wsPluginDir = resolve(ROOT, '.agents/plugins/gemini-ovo');
+    if (existsSync(wsPluginDir)) {
+      const wsDrifted = [];
+      for (const rel of STATIC_PLUGIN_FILES) {
+        const srcFull = resolve(ROOT, 'plugin', rel);
+        const dstFull = resolve(wsPluginDir, rel);
+        if (!existsSync(dstFull)) {
+          wsDrifted.push(`${rel} (missing)`);
+          continue;
+        }
+        const srcText = readFileSync(srcFull, 'utf8').replace(/\r\n/g, '\n');
+        const dstText = readFileSync(dstFull, 'utf8').replace(/\r\n/g, '\n');
+        if (srcText !== dstText) wsDrifted.push(rel);
+      }
+      assert.deepEqual(
+        wsDrifted,
+        [],
+        `Workspace .agents/plugins/gemini-ovo drifted from plugin/ (${wsDrifted.join(', ')}); run npm run install:plugin`
+      );
+    }
+
+    if (!ciInstalled) return existsSync(wsPluginDir) ? 'source + workspace .agents/plugins verified' : 'source plugin verified';
+
     const tmpTarget = mkdtempSync(join(tmpdir(), 'gemini-ovo-plugin-ci-'));
     const tmpPortable = mkdtempSync(join(tmpdir(), 'gemini-ovo-plugin-portable-ci-'));
     try {
@@ -1103,7 +1132,14 @@ export async function runVerifyStatic({ ciInstalled = false, skipBuild = false }
       ]
     );
     assert.deepEqual(contracts.MCP_TOOL_NAMES, ['status', 'connect', 'disconnect', 'say', 'get_events', 'run_script', 'stop', 'memory', 'blueprint']);
-    return '13 primitives, 9 MCP tools';
+    const isExtractableFnDecl = (fn, name) =>
+      typeof fn === 'function' && new RegExp(`^function\\s+${name}\\s*\\(`).test(fn.toString().trimStart());
+    assert.equal(isExtractableFnDecl(() => ({}), 'classifyReceipt'), false, 'self-check: arrow fn must fail extractable check');
+    assert.ok(
+      isExtractableFnDecl(contracts.classifyReceipt, 'classifyReceipt'),
+      'contracts.classifyReceipt must remain a named `export function classifyReceipt(...)` for ShadowRealm source extraction'
+    );
+    return '13 primitives, 9 MCP tools, extractable classifyReceipt';
   });
 
   // 6. Architecture boundaries & AST guards

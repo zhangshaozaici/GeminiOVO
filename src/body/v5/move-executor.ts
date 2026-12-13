@@ -97,6 +97,11 @@ export function executeMove(
   args: UnknownRecord = {},
   ctx: OperationContextLike = {},
 ) {
+  if (typeof ctx.epoch === 'number' && typeof driver.epoch === 'number' && ctx.epoch !== driver.epoch) {
+    return Promise.reject(new ContractError(E.EPOCH_STALE, 'Stale epoch before move dispatch.', {
+      details: { dispatch: 'notSent', wholeCallNotSent: true, effects: FX.CONFIRMED },
+    }));
+  }
   const workRec = asRecord(args.work);
   const workTargets = asArray(workRec?.targets);
   const opTarget = workTargets?.[0] ?? args.to ?? args.near;
