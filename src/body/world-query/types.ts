@@ -279,15 +279,37 @@ export type ClusterMatch = {
 
 export type ClusterPickSampleFn = (members: readonly BlockMatch[]) => BlockMatch;
 
+export type ClusterPickSampleWalkFn = (
+  members: readonly BlockMatch[],
+  shouldYield: () => boolean,
+) => Generator<void, BlockMatch, void>;
+
+export type QueryTurnStats = {
+  maxSyncSliceMs: number;
+  yieldCount: number;
+  computeMs: number;
+  waitMs: number;
+};
+
+export interface QueryTurnLike {
+  readonly yieldBudgetMs: number;
+  shouldYield(): boolean;
+  yieldNow(): Promise<void>;
+  maybeYield(force?: boolean): Promise<boolean>;
+}
+
 export type ClusterOptions = {
   truncated?: boolean;
   includeMeta?: boolean;
   yieldBudgetMs?: number;
+  shouldYield?: (() => boolean) | null;
   pickExposure?: ClusterPickSampleFn | null;
+  pickExposureWalk?: ClusterPickSampleWalkFn | null;
 };
 
 export type ClusterAsyncOptions = ClusterOptions & {
   checkCtx?: (() => void) | null;
+  turn?: QueryTurnLike | null;
 };
 
 export type QueryCoverage = {
@@ -298,6 +320,8 @@ export type QueryCoverage = {
   ratio: number;
   maxSyncSliceMs?: number;
   yieldCount?: number;
+  computeMs?: number;
+  waitMs?: number;
 };
 
 export type ScanStats = {
@@ -306,6 +330,8 @@ export type ScanStats = {
   uncertainSkipped: number;
   maxSyncSliceMs?: number;
   yieldCount?: number;
+  computeMs?: number;
+  waitMs?: number;
 };
 
 export type UncertainCellFn = (key: string, pos: IntVec3) => boolean;

@@ -4,7 +4,6 @@ import type {
   ClusterAsyncOptions,
   ClusterMatch,
   ClusterOptions,
-  ClusterPickSampleFn,
   HeapMatchEntry,
   Vec3Like,
 } from './types.js';
@@ -91,14 +90,13 @@ function finalizeClusters(clusters: ClusterMatch[], limit: number, truncated: bo
   return out;
 }
 
-function createClusterObject<K extends number | string>(
+function buildClusterObject<K extends number | string>(
   st: ClusterBfsState<K>,
+  chosen: BlockMatch,
   truncated: boolean,
   includeMeta: boolean,
-  pickExposure?: ClusterPickSampleFn | null,
 ): ClusterMatch {
   const count = st.queue.length;
-  const chosen = pickExposure ? pickExposure(st.queue) : st.sample;
   const item: ClusterMatch = {
     center: {
       x: Number((st.sumX / count).toFixed(2)),
@@ -197,18 +195,37 @@ function stepStringBfsNode(st: ClusterBfsState<string>, qi: number, byKey: Map<s
   }
 }
 
+const NEVER_YIELD = (): boolean => false;
+
 function* walkClusterMatches(
   matches: readonly BlockMatch[],
   origin: Vec3Like | null | undefined,
   limit: number,
-  { truncated = false, includeMeta = false, yieldBudgetMs = Infinity, pickExposure = null }: ClusterOptions = {},
+  {
+    truncated = false,
+    includeMeta = false,
+    yieldBudgetMs = Infinity,
+    shouldYield = null,
+    pickExposure = null,
+    pickExposureWalk = null,
+  }: ClusterOptions = {},
 ): Generator<void, ClusterMatch[], void> {
   if (!matches.length) return [];
   const scan = initClusterScan(matches, origin);
   const clusters: ClusterMatch[] = [];
-  const timed = Number.isFinite(yieldBudgetMs);
-  let sliceStart = timed ? performance.now() : 0;
+  const localTimed = !shouldYield && Number.isFinite(yieldBudgetMs);
+  let localSliceStart = localTimed ? performance.now() : 0;
+  const checkYield: (() => boolean) | null = shouldYield
+    ?? (localTimed ? () => performance.now() - localSliceStart >= yieldBudgetMs : null);
+  const maybeResetLocalSlice = (): void => {
+    if (localTimed) localSliceStart = performance.now();
+  };
+  if (checkYield?.()) {
+    yield;
+    maybeResetLocalSlice();
+  }
   let steps = 0;
+  let outerSteps = 0;
   if (scan.packed) {
     const { byKey, keys } = scan;
     for (let i = 0; i < matches.length; i++) {
@@ -229,12 +246,22 @@ function* walkClusterMatches(
       };
       for (let qi = 0; qi < st.queue.length; qi++) {
         stepPackedBfsNode(st, qi, byKey);
-        if (timed && (++steps & 511) === 0 && performance.now() - sliceStart >= yieldBudgetMs) {
+        if (checkYield && (++steps & 255) === 0 && checkYield()) {
           yield;
-          sliceStart = performance.now();
+          maybeResetLocalSlice();
         }
       }
-      clusters.push(createClusterObject(st, truncated, includeMeta, pickExposure));
+      const chosen = pickExposureWalk
+        ? yield* pickExposureWalk(st.queue, checkYield ?? NEVER_YIELD)
+        : pickExposure
+          ? pickExposure(st.queue)
+          : st.sample;
+      if (localTimed && pickExposureWalk) maybeResetLocalSlice();
+      clusters.push(buildClusterObject(st, chosen, truncated, includeMeta));
+      if (checkYield && ((++outerSteps & 31) === 0 || st.queue.length >= 16) && checkYield()) {
+        yield;
+        maybeResetLocalSlice();
+      }
     }
   } else {
     const { byKey, keys } = scan;
@@ -256,13 +283,27 @@ function* walkClusterMatches(
       };
       for (let qi = 0; qi < st.queue.length; qi++) {
         stepStringBfsNode(st, qi, byKey);
-        if (timed && (++steps & 511) === 0 && performance.now() - sliceStart >= yieldBudgetMs) {
+        if (checkYield && (++steps & 255) === 0 && checkYield()) {
           yield;
-          sliceStart = performance.now();
+          maybeResetLocalSlice();
         }
       }
-      clusters.push(createClusterObject(st, truncated, includeMeta, pickExposure));
+      const chosen = pickExposureWalk
+        ? yield* pickExposureWalk(st.queue, checkYield ?? NEVER_YIELD)
+        : pickExposure
+          ? pickExposure(st.queue)
+          : st.sample;
+      if (localTimed && pickExposureWalk) maybeResetLocalSlice();
+      clusters.push(buildClusterObject(st, chosen, truncated, includeMeta));
+      if (checkYield && ((++outerSteps & 31) === 0 || st.queue.length >= 16) && checkYield()) {
+        yield;
+        maybeResetLocalSlice();
+      }
     }
+  }
+  if (clusters.length > 64 && checkYield?.()) {
+    yield;
+    maybeResetLocalSlice();
   }
   return finalizeClusters(clusters, limit, truncated);
 }
@@ -285,15 +326,23 @@ export async function clusterMatchesAsync(
   matches: readonly BlockMatch[],
   origin: Vec3Like | null | undefined,
   limit: number,
-  { checkCtx = null, yieldBudgetMs = 4, ...opts }: ClusterAsyncOptions = {},
+  { checkCtx = null, turn = null, yieldBudgetMs = 4, ...opts }: ClusterAsyncOptions = {},
 ): Promise<ClusterMatch[]> {
-  const it = walkClusterMatches(matches, origin, limit, { ...opts, yieldBudgetMs });
+  const it = walkClusterMatches(matches, origin, limit, {
+    ...opts,
+    ...(turn ? { shouldYield: () => turn.shouldYield() } : { yieldBudgetMs }),
+  });
   let res = it.next();
   while (!res.done) {
-    await yieldTurn();
-    checkCtx?.();
+    if (turn) {
+      await turn.yieldNow();
+    } else {
+      await yieldTurn();
+      checkCtx?.();
+    }
     res = it.next();
   }
+  if (!turn) checkCtx?.();
   return res.value;
 }
 
