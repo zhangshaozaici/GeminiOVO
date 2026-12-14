@@ -1,7 +1,26 @@
 import { createInterface } from 'node:readline';
 import { readFileSync } from 'node:fs';
-import { API_VERSION, PROTOCOL_VERSION, LIMITS, PLAYBOOK_CATALOG, MCP_TOOLS, getMcpTool, normalizeError } from '../contracts/index.js';
-import { GUIDE_RESOURCE, MCP_INSTRUCTIONS, MCP_PROMPTS, loadChatPersona, renderGuideMarkdown, renderMcpPrompt } from './guide.js';
+import {
+  API_VERSION,
+  PROTOCOL_VERSION,
+  LIMITS,
+  PLAYBOOK_CATALOG,
+  MCP_TOOLS,
+  getMcpTool,
+  getPlaybookSpec,
+  normalizeError,
+  type PlaybookCatalogDescriptor,
+} from '../contracts/index.js';
+import {
+  GUIDE_RESOURCE,
+  GUIDE_REUSE_RESOURCE_TEMPLATE,
+  MCP_INSTRUCTIONS,
+  MCP_PROMPTS,
+  loadChatPersonaSession,
+  renderGuideMarkdown,
+  renderMcpPrompt,
+  resolveGuideResource,
+} from './guide.js';
 import type {
   BridgeTimingInput,
   CompactEnvelope,
@@ -90,16 +109,42 @@ export const METRICS_REPORT_RESOURCE=Object.freeze({
   description:'Agent-only visual Markdown diagnostic dashboard: KPIs, auto-detected anomalies, V5 primitive breakdown, blocker reasons, and recent job/issue traces.',
   mimeType:'text/markdown',
 });
-export { GUIDE_RESOURCE };
+export { GUIDE_RESOURCE, GUIDE_REUSE_RESOURCE_TEMPLATE };
+
+const PLAYBOOK_DETAIL_URI_PREFIX = 'gemini-ovo://playbooks/';
+const playbookDetailUri = (id: string): string => `${PLAYBOOK_DETAIL_URI_PREFIX}${id}`;
 
 export const PLAYBOOKS_RESOURCE=Object.freeze({
   uri:'gemini-ovo://playbooks',
   name:'GeminiOVO Built-in Playbooks Catalog',
-  description:'Catalog of built-in V5 playbooks and parameter schemas for run_script({ playbook, params }).',
+  description:'Full catalog of built-in V5 playbooks and parameter schemas for run_script({ playbook, params }).',
   mimeType:'application/json',
 });
 
-function buildPlaybooksPayload() {
+export const PLAYBOOKS_SUMMARY_RESOURCE=Object.freeze({
+  uri:'gemini-ovo://playbooks/summary',
+  name:'GeminiOVO Built-in Playbooks Summary',
+  description:'Compact index of built-in V5 playbooks (id, version, stage, summary, detail URI) for on-demand lookup before reading gemini-ovo://playbooks/<id>.',
+  mimeType:'application/json',
+});
+
+export const PLAYBOOK_RESOURCE_TEMPLATE=Object.freeze({
+  uriTemplate:'gemini-ovo://playbooks/{id}',
+  name:'GeminiOVO Built-in Playbook Detail',
+  description:'Parameter schema, defaults, version, and call budget for a single built-in V5 playbook.',
+  mimeType:'application/json',
+});
+
+export const PLAYBOOK_DETAIL_RESOURCES=Object.freeze(
+  PLAYBOOK_CATALOG.map((pb) => Object.freeze({
+    uri:playbookDetailUri(pb.id),
+    name:`GeminiOVO Playbook: ${pb.id}`,
+    description:pb.summary,
+    mimeType:'application/json',
+  })),
+);
+
+function buildPlaybooksMeta() {
   return {
     api_version: API_VERSION,
     protocol_version: PROTOCOL_VERSION,
@@ -108,8 +153,57 @@ function buildPlaybooksPayload() {
       max_read_calls: LIMITS.RUN_SCRIPT_PLAYBOOK_MAX_READ_CALLS,
       wall_ms: LIMITS.RUN_SCRIPT_WALL_MS,
     },
+  };
+}
+
+function buildPlaybooksPayload() {
+  return {
+    ...buildPlaybooksMeta(),
     playbooks: PLAYBOOK_CATALOG,
   };
+}
+
+function buildPlaybooksSummaryPayload() {
+  return {
+    ...buildPlaybooksMeta(),
+    detail_uri_template: PLAYBOOK_RESOURCE_TEMPLATE.uriTemplate,
+    full_catalog_uri: PLAYBOOKS_RESOURCE.uri,
+    playbooks: PLAYBOOK_CATALOG.map((pb) => ({
+      id: pb.id,
+      version: pb.version,
+      stage: pb.stage,
+      summary: pb.summary,
+      uri: playbookDetailUri(pb.id),
+    })),
+  };
+}
+
+function buildPlaybookDetailPayload(playbook: PlaybookCatalogDescriptor) {
+  return {
+    ...buildPlaybooksMeta(),
+    playbook,
+  };
+}
+
+function resolvePlaybookResource(uri: unknown): { uri: string; mimeType: string; payload: () => Record<string, unknown> } | null {
+  if (typeof uri !== 'string') return null;
+  if (uri === PLAYBOOKS_RESOURCE.uri) {
+    return { uri: PLAYBOOKS_RESOURCE.uri, mimeType: PLAYBOOKS_RESOURCE.mimeType, payload: buildPlaybooksPayload };
+  }
+  if (uri === PLAYBOOKS_SUMMARY_RESOURCE.uri) {
+    return { uri: PLAYBOOKS_SUMMARY_RESOURCE.uri, mimeType: PLAYBOOKS_SUMMARY_RESOURCE.mimeType, payload: buildPlaybooksSummaryPayload };
+  }
+  if (uri.startsWith(PLAYBOOK_DETAIL_URI_PREFIX)) {
+    const playbookId = uri.slice(PLAYBOOK_DETAIL_URI_PREFIX.length);
+    const spec = getPlaybookSpec(playbookId);
+    if (!spec) return null;
+    return {
+      uri: playbookDetailUri(spec.id),
+      mimeType: PLAYBOOKS_RESOURCE.mimeType,
+      payload: () => buildPlaybookDetailPayload(spec),
+    };
+  }
+  return null;
 }
 
 function parseRuntimeStateAttrs(text: unknown) {
@@ -131,7 +225,7 @@ function parseRuntimeStateAttrs(text: unknown) {
 const DEFAULT_MAX_IN_FLIGHT = 16;
 
 export class StdioMcpBridge {
-  private readonly chatPersona = loadChatPersona();
+  private readonly chatPersona = loadChatPersonaSession();
   client: BridgeClientLike | undefined;
   diagnostics: DiagnosticStream | null;
   desktopCompact: boolean;
@@ -227,7 +321,7 @@ export class StdioMcpBridge {
       return { reply:result({ protocolVersion:reqVer,
         capabilities:{ tools:{},resources:{},prompts:{} },
         serverInfo:{ name:'gemini-ovo',version:serverVersion },
-        instructions:MCP_INSTRUCTIONS + '\n\n' + this.chatPersona }) };
+        instructions:MCP_INSTRUCTIONS + '\n\n' + this.chatPersona.fullSection }) };
     }
     if (this.phase!=='ready') return { reply:failure(id,-32002,'Initialize the MCP session first.') };
     if (method==='tools/list') return { reply:result({ tools:MCP_TOOLS.map(({ name,description,inputSchema })=>({ name,description,inputSchema })) }) };
@@ -241,29 +335,55 @@ export class StdioMcpBridge {
       if (!rendered) return { reply:failure(id,-32602,'Unknown prompt name.') };
       return { reply:result({ description:rendered.description, messages:rendered.messages }) };
     }
-    if (method==='resources/list') return { reply:result({ resources:[GUIDE_RESOURCE,METRICS_RESOURCE,METRICS_REPORT_RESOURCE,PLAYBOOKS_RESOURCE] }) };
+    if (method==='resources/list') {
+      return {
+        reply:result({
+          resources:[
+            GUIDE_RESOURCE,
+            METRICS_RESOURCE,
+            METRICS_REPORT_RESOURCE,
+            PLAYBOOKS_SUMMARY_RESOURCE,
+            PLAYBOOKS_RESOURCE,
+            ...PLAYBOOK_DETAIL_RESOURCES,
+          ],
+        }),
+      };
+    }
+    if (method==='resources/templates/list') {
+      return { reply:result({ resourceTemplates:[PLAYBOOK_RESOURCE_TEMPLATE, GUIDE_REUSE_RESOURCE_TEMPLATE] }) };
+    }
     if (method==='resources/read') {
-      const resource=params.uri===GUIDE_RESOURCE.uri
-        ? GUIDE_RESOURCE
-        : params.uri===METRICS_RESOURCE.uri
+      const guideResource=resolveGuideResource(params.uri);
+      const playbookResource=guideResource ? null : resolvePlaybookResource(params.uri);
+      const resource=guideResource
+        ?? (params.uri===METRICS_RESOURCE.uri
           ? METRICS_RESOURCE
           : params.uri===METRICS_REPORT_RESOURCE.uri
             ? METRICS_REPORT_RESOURCE
-            : params.uri===PLAYBOOKS_RESOURCE.uri
-              ? PLAYBOOKS_RESOURCE
-              : null;
+            : playbookResource);
       if (!resource || this.pending.has(id)) return { reply:failure(id,-32602,'Invalid resource URI or duplicate request id.') };
-      if (resource.uri===GUIDE_RESOURCE.uri) {
-        return { reply:result({ contents:[{ uri:resource.uri,mimeType:resource.mimeType,text:renderGuideMarkdown(this.chatPersona) }] }) };
+      if (guideResource) {
+        return {
+          reply:result({
+            contents:[{
+              uri:guideResource.uri,
+              mimeType:guideResource.mimeType,
+              text:renderGuideMarkdown(this.chatPersona, { personaRef:guideResource.requestedPersonaRef }),
+            }],
+          }),
+        };
       }
       const controller=new AbortController(), reqState: PendingRequestState = { controller,canceled:false,instance:this.client?.daemonInstanceId ?? null };
       this.pending.set(id,reqState);
       let keepCanceledForWrite=false;
       try {
-        if (resource===PLAYBOOKS_RESOURCE) {
+        if (playbookResource) {
           if (reqState.canceled || this.canceled.has(id) || this._isClosed()) return { reply:undefined };
           keepCanceledForWrite=true;
-          return { reply:result({ contents:[{ uri:resource.uri,mimeType:resource.mimeType,text:JSON.stringify(buildPlaybooksPayload()) }] }), reqState };
+          return {
+            reply:result({ contents:[{ uri:playbookResource.uri,mimeType:playbookResource.mimeType,text:JSON.stringify(playbookResource.payload()) }] }),
+            reqState,
+          };
         }
         const value=await this.client!.metrics({
           signal:controller.signal,
@@ -282,7 +402,7 @@ export class StdioMcpBridge {
     }
     if (method!=='tools/call') return { reply:failure(id,-32601,'Method not found.') };
     const toolName = typeof params.name === 'string' ? params.name : '';
-    if (!getMcpTool(toolName)) return { reply:failure(id,-32602,'Unknown tool. Reconnect MCP and inspect gemini-ovo://guide or gemini-ovo://playbooks.') };
+    if (!getMcpTool(toolName)) return { reply:failure(id,-32602,'Unknown tool. Reconnect MCP and inspect gemini-ovo://guide or gemini-ovo://playbooks/summary.') };
     if (this.pending.has(id)) return { reply:failure(id,-32602,'Duplicate request id.') };
     const controller=new AbortController(), reqState: PendingRequestState = { controller,canceled:false,instance:this.client?.daemonInstanceId ?? null };
     this.pending.set(id,reqState);

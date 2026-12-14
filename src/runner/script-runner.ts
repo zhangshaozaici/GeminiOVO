@@ -12,6 +12,11 @@ import {
   type JsEnginePort,
 } from './engine-port.js';
 import { assertNoModuleImports, loadPlaybookRuntime, validatePlaybookId, type PlaybookOverrideDetail } from './playbook-loader.js';
+import {
+  UnconfirmedEvidenceCollector,
+  attachInternalUnconfirmedEvidence,
+  hasUnconfirmedEvidence,
+} from './unconfirmed-evidence.js';
 
 export interface DiagnosticRowRecord {
   id?: string;
@@ -261,7 +266,7 @@ export function classifyDiagnosticRow(row: DiagnosticRow): 'hard' | 'soft' | 'di
   const tickets = Array.isArray(row.tickets) ? row.tickets : null;
   if (row.error || row.errors || row.code || row.omitted != null ||
       row.effects===FX.UNKNOWN || row.dispatch==='inDoubt' || row.status==='interrupted' ||
-      row.status==='unconfirmed' || row.unconfirmed != null || row.ticket_id || tickets?.length) return 'hard';
+      row.status==='unconfirmed' || hasUnconfirmedEvidence(row) || row.ticket_id || tickets?.length) return 'hard';
   const isBenignAttackNoTarget =
     row.id === 'mc.attack' &&
     (row.status === undefined || row.status === 'ok') &&
@@ -310,7 +315,7 @@ function summary(id: string, args: Record<string, unknown>, v: unknown): Record<
   const diag = asRec(rec?.diagnosis);
   const out: Record<string, unknown> = { id, ...args };
   for (const k of ['obtained','broken','crafted','reached','equipped','hits','confirmedHits','killCredit','placed',
-    'unconfirmed','partial','confirmedProgress','firstBlocker','ticket_id','tickets',...NUMERIC_TOTALS,...STATE_FIELDS])
+    'unconfirmed','unconfirmed_count','unconfirmed_min_count','partial','confirmedProgress','firstBlocker','ticket_id','tickets',...NUMERIC_TOTALS,...STATE_FIELDS])
     if (rec?.[k]!==undefined) out[k]=rec[k];
   if (diag?.blocker!=null) out.blocker??=diag.blocker;
   if (diag?.reason!=null) out.reason??=diag.reason;
@@ -330,7 +335,7 @@ function okKey(args: unknown, row: Record<string, unknown>): string {
   const isCleanOk=!row.error && row.effects===FX.CONFIRMED && !hasLedgerDiagnostic(row);
   const keyArgs=isCleanOk ? cleanKeyArgs(args) : args;
   return JSON.stringify([row.id,keyArgs,typeof row.confirmed,row.status,row.reason,row.retryOn,row.missing,
-    typeof row.remaining==='object'?row.remaining:null,row.at,row.blocker,row.reached,row.partial,row.effects,row.unconfirmed]);
+    typeof row.remaining==='object'?row.remaining:null,row.at,row.blocker,row.reached,row.partial,row.effects,row.unconfirmed,row.unconfirmed_count,row.unconfirmed_min_count]);
 }
 function failureEffects(writeStarted: boolean, error: NormalizedError, detail: Record<string, unknown>): string {
   if (!writeStarted) return FX.CONFIRMED;
@@ -744,18 +749,8 @@ export class ScriptRunner {
       const rk=`${id}:${reason}`;
       diagnosticReasons[rk]=(diagnosticReasons[rk]??0)+1;
     };
-    const unconfirmedSeen=new Set<string>(), unconfirmedCoords: unknown[]=[];
-    const recordUnconfirmed=(item: unknown)=>{
-      if (item===undefined || item===null) return;
-      const items=Array.isArray(item)?item:[item];
-      for (const entry of items) {
-        const k=JSON.stringify(entry);
-        if (!unconfirmedSeen.has(k)) {
-          unconfirmedSeen.add(k);
-          if (unconfirmedCoords.length<8) unconfirmedCoords.push(entry);
-        }
-      }
-    };
+    const unconfirmedLedger = new UnconfirmedEvidenceCollector();
+    const recordUnconfirmed = (item: unknown) => unconfirmedLedger.add(item);
     const recordConfirmedFields=(src: Record<string, unknown>)=>{
       addConfirmedTotals(confirmedTotals,src);
     };
@@ -1058,12 +1053,13 @@ export class ScriptRunner {
           account(row.effects);
           recordConfirmedFields(row);
           if (row.remaining!==undefined) recordRemaining(row.remaining);
-          if (row.unconfirmed!==undefined) recordUnconfirmed(row.unconfirmed);
+          if (hasUnconfirmedEvidence(valueRec)) unconfirmedLedger.addFromContainer(valueRec);
+          else if (row.unconfirmed!==undefined) recordUnconfirmed(row.unconfirmed);
           const isRecoverableMoveDiag=id==='mc.move' && !row.error && row.effects!==FX.UNKNOWN &&
-            row.unconfirmed===undefined && (row.status==='blocked' || row.effects===FX.PARTIAL || row.reached===false);
+            !hasUnconfirmedEvidence(row) && (row.status==='blocked' || row.effects===FX.PARTIAL || row.reached===false);
           const isWholeNotSentBlock=row.status==='blocked' && row.effects===FX.CONFIRMED &&
             (valueRec?.dispatch==='notSent' || valueRec?.wholeCallNotSent===true) &&
-            row.unconfirmed===undefined && row.partial!==true;
+            !hasUnconfirmedEvidence(row) && row.partial!==true;
           if (!isHardLedgerDiagnostic(row) && (isRecoverableMoveDiag || isWholeNotSentBlock) && targetKey !== null) {
             const reason=typeof row.reason === 'string' ? row.reason : (row.effects===FX.PARTIAL ? 'partial_move' : 'blocked');
             recordDiagReason(id,reason);
@@ -1169,7 +1165,8 @@ export class ScriptRunner {
           recordDiagReason(id,row.reason ?? error.code);
           recordConfirmedFields(row);
           if (row.remaining!==undefined) recordRemaining(row.remaining);
-          if (row.unconfirmed!==undefined) recordUnconfirmed(row.unconfirmed);
+          if (certainty===FX.UNKNOWN && hasUnconfirmedEvidence(detail)) unconfirmedLedger.addFromContainer(detail);
+          else if (row.unconfirmed!==undefined) recordUnconfirmed(row.unconfirmed);
           recordBlocker({
             id,
             code:error.code,
@@ -1319,19 +1316,20 @@ export class ScriptRunner {
       const truncated={stdout_chars:outOmitted,stdout_lines:outLines,stderr_chars:ledger.chars,stderr_records:ledger.omitted,returned_chars:retOmitted};
       const hasTruncation=outOmitted>0 || outLines>0 || ledger.chars>0 || ledger.omitted>0 || retOmitted>0;
       const recoverablePartialOnly=effects===FX.PARTIAL && Object.keys(recoveredBlocked).length>0;
-      if (finalTerminal.state===J.OK && recoverablePartialOnly && failures.size===0 && nonConfirmedWrites===0 && unconfirmedCoords.length===0 && !writeFenced && fencedBlockCells.size===0) {
+      if (finalTerminal.state===J.OK && recoverablePartialOnly && failures.size===0 && nonConfirmedWrites===0 && unconfirmedLedger.isEmpty && !writeFenced && fencedBlockCells.size===0) {
         effects=FX.CONFIRMED;
       }
       const compactEligible=finalTerminal.state===J.OK && (effects===FX.CONFIRMED || recoverablePartialOnly) &&
         failures.size===0 && nonConfirmedWrites===0 && !hasTruncation;
-      const progressSummary={
+      const progressSummary: Record<string, unknown> = {
         ...(Object.keys(confirmedTotals).length && { confirmed:{ ...confirmedTotals } }),
         ...(Object.keys(recoveredBlocked).length && { recovered_blocked:{ ...recoveredBlocked } }),
         ...(Object.keys(diagnosticReasons).length && { diagnostic_reasons:{ ...diagnosticReasons } }),
         ...(lastRemaining!==undefined && { remaining:lastRemaining }),
         ...(firstBlocker && { first_blocker:firstBlocker }),
-        ...(unconfirmedCoords.length && { unconfirmed:[...unconfirmedCoords], unconfirmed_count:unconfirmedSeen.size }),
+        ...unconfirmedLedger.project(),
       };
+      if (!unconfirmedLedger.isEmpty) attachInternalUnconfirmedEvidence(progressSummary, unconfirmedLedger.internalSnapshot());
       const result: Record<string, unknown> = {...finalTerminal,elapsed_ms:Math.round(performance.now()-start),api_calls,effects,stdout,stderr:ledger.render(),returned,truncated,...(lastCheckpoint!==undefined&&{lastCheckpoint})};
       return Object.defineProperties(result,{
         phases:{value:phases},

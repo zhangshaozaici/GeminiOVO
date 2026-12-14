@@ -257,6 +257,67 @@ Send a single-line plain chat message during a running script without acquiring 
 - `text` (`string`, required): Single-line plain text message (1..200 chars, no "/" prefix).
 - Returns: `{ status, sent, text, effects, reason? }`
 
+## Nested Schemas
+
+- **Receipt**: `{ status: "ok"|"blocked"|"partial"|"unconfirmed"|"unknown", effects: "confirmed"|"partial"|"unknown", dispatch?: "notSent"|"sent"|"inDoubt", reason? }`. Classify with `lib.helpers.classifyReceipt(receipt)`: retry safe unsent writes (`dispatch: "notSent"` / `isNotSent`); on `effects: "unknown"` (or `isUnknown`), inspect live world/inventory state before continuing and never auto-replay.
+- **Coords**: `Pos` = `{ x, y, z }` (int); `Point` = `{ x, y, z }` (float).
+- **`ItemRef`**: `{ epoch, containerRev, slot, itemId, windowId?, durability?, enchantSig?, nbtHash? }` (generation-bound exact item handle from `observe`).
+- **`PrepStep`**: `{ op: "equip"|"offhand"|"shield"|"aim", item?, slot?, itemRef?, destination?, active?, point?, pos?, entityId? }` (single-lease checkpointed prep before `mc.use` / `mc.attack`).
+- **`Snapshot` (`observe({ what: "state" })`)**: `{ epoch, dimension, ultrawarm, levelId?, pos, yaw, pitch, health, food, onGround, oxygen?, isInWater?, inWater?, breathState?, activeReflex?, isInLava?, env: { dayPhase, weather, biome, light }, time: { timeOfDay, isDay }, inventory, emptySlots, equipment: { hand, offhand, head, torso, legs, feet }, potionEffects, effects, hotbar, nearby: [{ id, name, type, distance, pos, related? }], loadedChunkRadius, activeJob }`.
+- **`BlocksResult` (`observe({ what: "blocks", positions, includeProps? })`)**: `{ epoch, dimension, blocks: [{ pos, state: "known"|"unloaded"|"uncertain", block?, properties? }] }` (`1..128` cells <=48m).
+- **`BoxResult` (`observe({ what: "box", min, max, includeProps? })`)**: `{ min, max, size, palette, rle, complete }` (3D RLE, `1..4096` cells).
+- **`ScanAroundResult` (`observe({ what: "scan", radius? })`)**: `{ center, dimension, yaw, sampledAt, radius, grid: string[], legend }` (`radius` `4..48`; `@` self `.` level `^` up `,` down `v` drop `#` wall `~` water `!` lava `x` buffer `T` tree `?` unloaded).
+- **`WindowSnapshot` (`observe({ what: "window" })`)**: `{ epoch, windowGeneration, isPlayerInventory, id, type, title, slotCount, inventoryStart, inventoryStateStale, properties, containerSlots, playerSlots, craftingSlots, armorSlots, cursor }`. Use a player stack's `windowSlot` for window actions; verify transfers with `changedSlots`.
+- **`ContainersResult` (`observe({ what: "containers", radius?, origin? })`)**: `{ containers: [{ pos, block?, type?, title?, label?, items? }] }`.
+- **`FindResult` (`find({ kind, ... })`)** (`radius` `1..96`, `limit` `1..128`): `blocks` (`name`/`names`, `#ores|#logs|#fluids|#stations|#beds`, `props`, `cluster`, `exposedOnly: true|"open_face"|"open_air"`) -> `[{ block, pos: { x, y, z }, distance }]` (or cluster `{ center, samplePos, count, minY, maxY, distance, block }`); `entities` (`category`, `username`) -> `[{ id, name, username?, type, category?, pos, distance, health? }]`; `drops` -> `[{ id, item, count, pos, distance? }]`; `recipes` -> `{ recipes: [{ item, yield, requiresTable, ingredients }] }`.
+- **Journey goals (`mc.move`)**: `surface`, `level`, and `overland` are mutually exclusive with `to`, `near`, `entityId`, `awayFrom`, and `work`; explicit `maxBreak: 0` / `maxPlace: 0` preserves zero-edit navigation.
+- **`mc.use` `aim` / `want`**: `aim` (`pos`, `normal?`, `cursor?`, `fluidSource?`, `point?`, `entityId?`, `localPoint?`); `want` (`block`, `props`, `portalFrame`, `window`, `targetProps`); held eat/bow/shield uses `via: "held", gesture: "hold"|"release"|"cancel"|"fire", holdMs` (`fire` shoots bow/crossbow with ballistic lead).
+
+## Canonical JS Examples
+
+```js
+// 1. Ignite a Nether portal frame
+await mc.use({ via: "block", held: "flint_and_steel", aim: { pos: { x: 0, y: 64, z: 0 }, normal: { x: 0, y: 1, z: 0 } }, want: { portalFrame: [{ x: 0, y: 64, z: 0 }, { x: 1, y: 64, z: 0 }] } });
+// 2. Pour water or scoop a fluid source
+await mc.use({ via: "held", held: "water_bucket", aim: { pos: { x: 2, y: 64, z: 0 } } });
+await mc.use({ via: "held", held: "bucket", aim: { fluidSource: { x: 2, y: 64, z: 0 } } });
+// 3. Open furnace and move ore into input slot 0
+const opened = await mc.use({ via: "block", aim: { pos: { x: 1, y: 64, z: 2 } }, want: { window: true } });
+const win = await mc.observe({ what: "window" });
+const ore = win.playerSlots.find((slot) => slot.name === "raw_iron");
+if (ore && !win.isPlayerInventory && win.id === opened.window?.id) {
+  await mc.window({ action: "move", from: ore.windowSlot, to: 0, count: Math.min(8, ore.count), windowId: win.id, generation: win.windowGeneration });
+}
+// 4. Search clustered ore veins across loaded chunks
+const veins = await mc.find({ kind: "blocks", names: ["#ores"], radius: 48, cluster: true });
+// 5. Read a 3D RLE volume (<= 4096 cells)
+const box = await mc.observe({ what: "box", min: { x: 0, y: 63, z: 0 }, max: { x: 7, y: 68, z: 7 } });
+// 6. Narrate live progress inside a multi-minute script (max 5/script, no "/")
+await mc.say({ text: "发现铁矿脉，正在顺着矿道往下挖。" });
+```
+
 ## Error Codes
 
-`NOT_CONNECTED`, `EPOCH_STALE`, `VERSION_MISMATCH`, `AUTH_FAILED`, `BAD_ARGUMENT`, `REQUEST_CONFLICT`, `API_UNKNOWN`, `POLICY_DENIED`, `CHEAT_DISABLED`, `PROTECTED_REGION`, `OUT_OF_REACH`, `NO_PATH`, `NO_PLACEMENT_POSE`, `OBJECTIVE_BLOCKED`, `UNCONFIRMED_EFFECT`, `INTERRUPTED`, `LIMIT_EXCEEDED`, `TIMEOUT`, `BODY_BUSY`, `BODY_DIRTY`, `INTERNAL_ERROR`
+| Code | Meaning |
+| :--- | :--- |
+| `NOT_CONNECTED` | No active game session is connected. |
+| `EPOCH_STALE` | Session epoch changed (reconnect, death, or dimension switch); re-observe before acting. |
+| `VERSION_MISMATCH` | Server protocol or game version does not match supported Minecraft Java 1.20.1. |
+| `AUTH_FAILED` | Profile authentication failed or was rejected by the server. |
+| `BAD_ARGUMENT` | Invalid, missing, out-of-range, or unknown parameter supplied. |
+| `REQUEST_CONFLICT` | Reused `request_id` with different arguments or incompatible operation. |
+| `API_UNKNOWN` | Requested capability or tool ID is not in the contract whitelist. |
+| `POLICY_DENIED` | Action blocked by owner, combat, command, or safety policy. |
+| `CHEAT_DISABLED` | Cheat or privileged slash command is disabled in survival mode. |
+| `PROTECTED_REGION` | Target block or area is protected from edits. |
+| `OUT_OF_REACH` | Target block or entity is outside interaction reach. |
+| `NO_PATH` | Pathfinding found no valid route within current route and edit budgets. |
+| `NO_PLACEMENT_POSE` | No valid standing pose or support face available to place the block. |
+| `OBJECTIVE_BLOCKED` | Operation cannot proceed due to missing prerequisites or world obstacles. |
+| `UNCONFIRMED_EFFECT` | Write may have been sent without server proof (`effects: "unknown"`); reconcile live state before continuing and never auto-replay. |
+| `INTERRUPTED` | Action aborted by owner stop, owner soft-yield, reflex takeover, or disconnect. |
+| `LIMIT_EXCEEDED` | Script exceeded API call, chat (`mc.say`), or resource budget limits. |
+| `TIMEOUT` | Operation or server confirmation window timed out. |
+| `BODY_BUSY` | Another write action currently holds the single physical body write lease. |
+| `BODY_DIRTY` | Body has an unresolved write fence or unknown cursor/effect; reconcile before more writes. |
+| `INTERNAL_ERROR` | Unexpected internal error in bridge, daemon, runner, or body driver. |

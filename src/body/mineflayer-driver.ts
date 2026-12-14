@@ -358,10 +358,11 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
   }
   async findBlocksAsync(opts: UnknownRecord = {}, ctx: OperationContextLike | null = null) {
     const s = this.session;
+    const epoch = this.epoch;
     const tactical = s?.tactical;
     const dimension = s?.bot?.game?.dimension;
     const matches = await this.worldQuery.findBlocks(opts, ctx);
-    if (tactical === this.session?.tactical && dimension === s?.bot?.game?.dimension) {
+    if (s === this.session && epoch === this.epoch && tactical === this.session?.tactical && dimension === s?.bot?.game?.dimension) {
       tactical?.rememberTargets?.(matches, s?.bot?.entity?.position);
     }
     return matches;
@@ -416,6 +417,7 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
   computeThreatSample(...args: Parameters<DriverReflexObserver['computeThreatSample']>) { return this.reflexObserver.computeThreatSample(...args); }
   recordForegroundAnchor(...args: Parameters<DriverReflexObserver['recordForegroundAnchor']>) { return this.reflexObserver.recordForegroundAnchor(...args); }
   foregroundAnchors(...args: Parameters<DriverReflexObserver['foregroundAnchors']>) { return this.reflexObserver.foregroundAnchors(...args); }
+  activeForegroundRetreat(...args: Parameters<DriverReflexObserver['activeForegroundRetreat']>) { return this.reflexObserver.activeForegroundRetreat(...args); }
   recentAttackers(...args: Parameters<DriverReflexObserver['recentAttackers']>) { return this.reflexObserver.recentAttackers(...args); }
   currentHazard() { return this.reflexObserver.currentHazard(); }
   hasActiveHazard(...args: Parameters<DriverReflexObserver['hasActiveHazard']>) { return this.reflexObserver.hasActiveHazard(...args); }

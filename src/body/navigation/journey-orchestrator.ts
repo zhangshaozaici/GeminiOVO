@@ -1,3 +1,4 @@
+import { classifyReceipt } from '../../contracts/index.js';
 import { distance } from './terrain.js';
 import { GlobalOscillationWatchdog, TripMemory } from './stuck-watchdog.js';
 
@@ -12,7 +13,7 @@ export function estimateJourneyTimeoutMs(distHoriz: number, distVert: number, ex
 }
 
 export interface JourneyVec3Like { x: number; y: number; z: number; }
-export interface JourneyContextLike { epoch?: number; signal?: AbortSignal; [key: string]: unknown; }
+export interface JourneyContextLike { epoch?: number; signal?: AbortSignal; softYieldSignal?: AbortSignal; }
 export interface JourneyEdits { broken: number; placed: number; opened: number; }
 export interface JourneyTiming { searchMs: number; execMs: number; totalMs: number; firstInputMs: number | null; }
 export interface JourneyMoveArgs {
@@ -40,6 +41,10 @@ export interface TerrainLike {
   columnTopSolidY?: (x: number, z: number) => number;
 }
 
+function surfaceFloor({ surface }: JourneyMoveArgs): number | undefined {
+  return surface && typeof surface === 'object' && Number.isFinite(surface.minY) ? surface.minY : undefined;
+}
+
 export function shouldOrchestrateJourney(args: JourneyMoveArgs, startPos: JourneyVec3Like | null | undefined): boolean {
   if (!startPos || !Number.isFinite(startPos.x) || !Number.isFinite(startPos.y) || !Number.isFinite(startPos.z)) return false;
   if (args.to && Number.isFinite(args.to.y)) {
@@ -52,11 +57,8 @@ export function shouldOrchestrateJourney(args: JourneyMoveArgs, startPos: Journe
   if (args.overland && Number.isFinite(args.overland.x) && Number.isFinite(args.overland.z)) {
     return Math.hypot(args.overland.x - startPos.x, args.overland.z - startPos.z) > HORIZONTAL_SEGMENT_TRIGGER;
   }
-  if (args.surface) {
-    const minY = typeof args.surface === 'object' && typeof args.surface.minY === 'number' && Number.isFinite(args.surface.minY) ? args.surface.minY : 56;
-    return minY - startPos.y > VERTICAL_SEGMENT_TRIGGER;
-  }
-  return false;
+  const minY = surfaceFloor(args);
+  return minY !== undefined && minY - startPos.y > VERTICAL_SEGMENT_TRIGGER;
 }
 
 function snapRelayToStandable(
@@ -145,8 +147,8 @@ function buildRelayLeg(
       return { legArgs: { ...base, overland: { ...args.overland, x: Number((cur.x + dx / steps).toFixed(2)), z: Number((cur.z + dz / steps).toFixed(2)), range: Math.max(args.overland.range ?? args.range ?? 1.5, 3) } }, isFinalLeg: false };
     }
   } else if (args.surface) {
-    const minY = typeof args.surface === 'object' && typeof args.surface.minY === 'number' && Number.isFinite(args.surface.minY) ? args.surface.minY : 56;
-    if (minY - cur.y > VERTICAL_SEGMENT_TRIGGER) {
+    const minY = surfaceFloor(args);
+    if (minY !== undefined && minY - cur.y > VERTICAL_SEGMENT_TRIGGER) {
       return { legArgs: { ...base, surface: undefined, level: { y: Math.min(minY, Math.round(cur.y + VERTICAL_RELAY_STEP)) } }, isFinalLeg: false };
     }
   }
@@ -177,21 +179,27 @@ export class JourneyOrchestrator {
     const targetPos = args.to ?? args.level?.near ?? args.overland ?? null;
     const targetY = typeof args.to?.y === 'number' && Number.isFinite(args.to.y) ? args.to.y
       : typeof args.level?.y === 'number' && Number.isFinite(args.level.y) ? args.level.y
-        : args.surface ? (typeof args.surface === 'object' && typeof args.surface.minY === 'number' && Number.isFinite(args.surface.minY) ? args.surface.minY : 56) : startPos?.y ?? 64;
+        : surfaceFloor(args) ?? startPos?.y ?? 64;
     const deadlineMs = startedAt + estimateJourneyTimeoutMs(
       targetPos && startPos ? Math.hypot(targetPos.x - startPos.x, targetPos.z - startPos.z) : 0,
       startPos ? Math.abs(targetY - startPos.y) : 0, args.timeoutMs,
     );
     const baseExternalPaused = this.getPausedMs();
+    const interrupted = () => ctx.signal?.aborted || ctx.softYieldSignal?.aborted || this.getEpoch() !== expectedEpoch;
     let reflexPausedMs = 0, reflexPauseCount = 0;
     const effectiveNow = () => this.now() - reflexPausedMs - Math.max(0, this.getPausedMs() - baseExternalPaused);
     const totalEdits: JourneyEdits = { broken: 0, placed: 0, opened: 0 };
+    const hasTotalEdits = () => Boolean(totalEdits.broken || totalEdits.placed || totalEdits.opened);
     const totalTiming: JourneyTiming = { searchMs: 0, execMs: 0, totalMs: 0, firstInputMs: null };
     const maxBreakTotal = typeof args.maxBreak === 'number' && Number.isFinite(args.maxBreak) ? args.maxBreak : (args.route === 'safe' ? 0 : (args.surface || args.level ? 128 : 32));
     const maxPlaceTotal = typeof args.maxPlace === 'number' && Number.isFinite(args.maxPlace) ? args.maxPlace : (args.route === 'safe' ? 0 : (args.surface || args.level ? 64 : 32));
-    const wrap = (r: JourneyLegResult | null, override?: Partial<JourneyLegResult>): JourneyLegResult => ({
-      ...(r ?? {}), ...(override ?? {}), edits: { ...totalEdits }, timing: { ...totalTiming, totalMs: Math.max(0, this.now() - startedAt) },
-    });
+    const wrap = (r: JourneyLegResult | null, override?: Partial<JourneyLegResult>): JourneyLegResult => {
+      const out: JourneyLegResult = {
+        ...(r ?? {}), ...(override ?? {}), edits: { ...totalEdits }, timing: { ...totalTiming, totalMs: Math.max(0, this.now() - startedAt) },
+      };
+      if (!out.reached && out.effects !== 'unknown' && hasTotalEdits()) out.effects = 'partial';
+      return out;
+    };
     const metricFor = (pos: JourneyVec3Like | null | undefined): number => {
       if (!pos) return Infinity;
       if (args.to) return distance(pos, args.to);
@@ -205,7 +213,7 @@ export class JourneyOrchestrator {
 
     for (let leg = 0; leg < MAX_LEGS; leg++) {
       const effectsNow = lastRes?.effects === 'unknown' ? 'unknown' : (totalEdits.broken || totalEdits.placed || totalEdits.opened ? 'partial' : 'confirmed');
-      if (ctx.signal?.aborted || this.getEpoch() !== expectedEpoch) return wrap(lastRes, { reached: false, reason: 'interrupted', pos: this.getPos() ?? lastRes?.pos ?? startPos, effects: effectsNow });
+      if (interrupted()) return wrap(lastRes, { reached: false, reason: 'interrupted', pos: this.getPos() ?? lastRes?.pos ?? startPos, effects: effectsNow });
       const remMs = deadlineMs - effectiveNow();
       if (leg > 0 && remMs < 1000) return wrap(lastRes, { reached: false, reason: 'move_timeout', pos: this.getPos() ?? lastRes?.pos ?? startPos, effects: effectsNow });
       const cur = this.getPos() ?? startPos;
@@ -213,8 +221,8 @@ export class JourneyOrchestrator {
       const legTimeoutMs = isFinalLeg ? Math.max(1, Math.floor(remMs)) : Math.min(Math.max(1, Math.floor(remMs)), 25_000);
       const legStart = this.now(), extBefore = this.getPausedMs();
       const r = await this.runLeg(legArgs, { timeoutMs: legTimeoutMs, isFinalLeg, legIndex: leg, oscillation, recentVisits, memory });
-      const trulyCancelled = Boolean(ctx.signal?.aborted || this.getEpoch() !== expectedEpoch);
-      const isReflexPause = !r?.reached && !trulyCancelled && (r?.reason === 'paused_by_reflex' || r?.reason === 'interrupted');
+      const proof = classifyReceipt(r);
+      const isReflexPause = !r?.reached && !interrupted() && proof.isReflexPause;
       if (isReflexPause) reflexPausedMs += Math.max(0, Math.max(0, this.now() - legStart) - Math.max(0, this.getPausedMs() - extBefore));
       lastRes = r;
       totalEdits.broken += r?.edits?.broken ?? 0; totalEdits.placed += r?.edits?.placed ?? 0; totalEdits.opened += r?.edits?.opened ?? 0;
@@ -222,8 +230,9 @@ export class JourneyOrchestrator {
         totalTiming.searchMs += r.timing.searchMs ?? 0; totalTiming.execMs += r.timing.execMs ?? 0;
         if (totalTiming.firstInputMs === null && r.timing.firstInputMs != null) totalTiming.firstInputMs = r.timing.firstInputMs;
       }
-      if (r?.pendingWrite || r?.effects === 'unknown') return wrap(r);
+      if (proof.isUnknown) return wrap(r, { reached: false, effects: 'unknown' });
       if (isFinalLeg && r?.reached) return wrap(r, { effects: 'confirmed' });
+      if (interrupted()) return wrap(r, { reached: false, reason: 'interrupted', pos: this.getPos() ?? r?.pos ?? cur, effects: hasTotalEdits() ? 'partial' : 'confirmed' });
       if (isReflexPause) { if (++reflexPauseCount <= MAX_REFLEX_PAUSES) { leg--; continue; } return wrap(r); }
       const afterPos = r?.pos ?? this.getPos() ?? cur, curMetric = metricFor(afterPos);
       if (oscillation.record(afterPos, curMetric, totalEdits.broken + totalEdits.placed + totalEdits.opened).oscillating) {

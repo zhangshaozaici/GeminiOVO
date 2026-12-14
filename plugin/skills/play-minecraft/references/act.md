@@ -2,6 +2,8 @@
 
 # Right-click use, block digging, and melee/ranged attack
 
+[API index](api-index.md) · [Full reference](api.md) · [Error codes](api.md#error-codes)
+
 Read capabilities may run concurrently with `Promise.all(...)`. Write capabilities acquire the single body write slot serially.
 
 ### `mc.use` (write)
@@ -59,3 +61,22 @@ Approach/aim and attack a legal non-player entity via melee/ranged/auto with opt
 - `itemRef` (`ItemRef`, optional, default=undefined): Optional exact weapon handle to equip/verify before attacking.
 - `prep` (`PrepStep[]`, optional, default=undefined): Single-lease checkpointed prep steps (equip/offhand/shield/aim) before attacking.
 - Returns: `{ status, target, hits, confirmedHits, killed, killCredit, effects }`
+
+## Nested Schemas
+
+- **`mc.use` `aim` / `want`**: `aim` (`pos`, `normal?`, `cursor?`, `fluidSource?`, `point?`, `entityId?`, `localPoint?`); `want` (`block`, `props`, `portalFrame`, `window`, `targetProps`); held eat/bow/shield uses `via: "held", gesture: "hold"|"release"|"cancel"|"fire", holdMs` (`fire` shoots bow/crossbow with ballistic lead).
+- **`ItemRef`**: `{ epoch, containerRev, slot, itemId, windowId?, durability?, enchantSig?, nbtHash? }` (generation-bound exact item handle from `observe`).
+- **`PrepStep`**: `{ op: "equip"|"offhand"|"shield"|"aim", item?, slot?, itemRef?, destination?, active?, point?, pos?, entityId? }` (single-lease checkpointed prep before `mc.use` / `mc.attack`).
+
+## Examples
+
+```js
+// 1. Ignite a Nether portal frame
+await mc.use({ via: "block", held: "flint_and_steel", aim: { pos: { x: 0, y: 64, z: 0 }, normal: { x: 0, y: 1, z: 0 } }, want: { portalFrame: [{ x: 0, y: 64, z: 0 }, { x: 1, y: 64, z: 0 }] } });
+// 2. Pour water or scoop a fluid source
+await mc.use({ via: "held", held: "water_bucket", aim: { pos: { x: 2, y: 64, z: 0 } } });
+await mc.use({ via: "held", held: "bucket", aim: { fluidSource: { x: 2, y: 64, z: 0 } } });
+// 3. Dig an expected block and attack a hostile mob
+await mc.dig({ pos: { x: 3, y: 64, z: 0 }, expectedBlock: "iron_ore", requireDrops: true, collect: true });
+await mc.attack({ target: "zombie", mode: "auto", radius: 12, maxHits: 4 });
+```

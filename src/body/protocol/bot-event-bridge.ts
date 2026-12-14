@@ -247,6 +247,7 @@ export class BotEventBridge {
       resetAir(s);
       asFallWater(s.fallWater)?.interrupt?.('death'); s.ultrawarm = null; s.dimensionMeta = null;
       s.tactical = createTacticalContext(); s.tacticalInputs = null;
+      s.foregroundRetreats?.clear();
       if (s._combatEpisodeStore) resetCombatEpisodeEvidence(s._combatEpisodeStore);
       s._combatEpisodeStore = null;
       this.driver.autonomy.clearAnchor(ANCHOR_KINDS.WORK); this.driver.autonomy.clearReturnIntent();

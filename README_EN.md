@@ -4,7 +4,7 @@
 
 [**English**](README_EN.md) · [简体中文](README.md)
 
-![Version](https://img.shields.io/badge/version-v1.0.1-38D39F?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.1.0-38D39F?style=flat-square)
 ![Minecraft](https://img.shields.io/badge/Minecraft-Java%201.20.1-62B47A?style=flat-square)
 ![Node.js](https://img.shields.io/badge/Node.js-22.17%2B%20%7C%2024.4%2B-56CCF2?style=flat-square)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
@@ -30,7 +30,7 @@ Use an agent that can run commands on the computer running Minecraft and launch 
 With Node.js and npm installed, you can use the compiled package from [GitHub Releases](https://github.com/zhangshaozaici/GeminiOVO/releases). We recommend the latest Node.js 24 patch. This example uses Codex. Replace `MC_NAME` with your player name.
 
 ```bash
-npm install --global https://github.com/zhangshaozaici/GeminiOVO/releases/download/v1.0.1/gemini-ovo-1.0.1.tgz
+npm install --global https://github.com/zhangshaozaici/GeminiOVO/releases/download/v1.1.0/gemini-ovo-1.1.0.tgz
 gemini-ovo setup --owner MC_NAME --client codex --apply
 gemini-ovo doctor --client codex --no-lan
 ```

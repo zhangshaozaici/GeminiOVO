@@ -456,6 +456,169 @@ test('pipeline: append/revise CAS optimistic locking on running & queued plans, 
   assert.equal(cS.stopLatch.halted, false);
 });
 
+test('a pipeline preserves the last write evidence through compact delivery and status', async (t) => {
+  const internalKeys = ['progress', 'stderrRows', 'compactEligible', 'phases', 'overrideDetails'];
+  const assertNoInternalFields = (receipt, label) => {
+    for (const key of internalKeys) assert.equal(Object.hasOwn(receipt, key), false, `${label}: leaked ${key}`);
+  };
+
+  for (const desktopCompact of [true, false]) {
+    const label = desktopCompact ? 'compact' : 'full';
+    const { body, core, start, resume } = await makeQueueDaemon(t, { desktopCompact });
+    const cell = pos(1);
+    let writes = 0;
+    body.execute = () => {
+      writes++;
+      return { status: 'unconfirmed', dispatch: 'sent', effects: FX.UNKNOWN, unconfirmed: [cell], remaining: 1 };
+    };
+    const result = await start(`pending-step-${label}`, [
+      readStep('prep'),
+      { id: 'work', code: 'await mc.use({via:"held"});', expect: { block: 'stone', pos: cell } },
+    ]);
+    assert.equal(result.effects, FX.UNKNOWN, label);
+    assert.equal(result.plan_state, 'needs_attention', label);
+    assert.equal(result.blocker?.requires_revision, true, label);
+    const queried = await core.call('status', { job_id: result.job_id });
+    for (const receipt of [result, queried]) {
+      assert.equal(receipt.effects, FX.UNKNOWN, label);
+      assert.deepEqual(receipt.body_progress?.unconfirmed, [cell], label);
+      assert.equal(receipt.body_progress.remaining, 1, label);
+      const blocker = receipt.body_progress.first_blocker ?? JSON.parse(receipt.stderr.trim().split('\n')[0]);
+      assert.deepEqual([blocker.id, blocker.status], ['mc.use', 'unconfirmed'], label);
+      assertNoInternalFields(receipt, label);
+    }
+    await assert.rejects(resume(`retry-pending-${label}`, result.plan_id, result.plan_rev), { code: E.BAD_ARGUMENT });
+    assert.equal(writes, 1, label);
+  }
+
+  // Normal paths: confirmed write completes cleanly; confirmed notSent allows verbatim resume without revision.
+  {
+    const { body, core, start } = await makeQueueDaemon(t, { desktopCompact: true });
+    const cell = pos(3);
+    let writes = 0;
+    body.execute = () => {
+      writes++;
+      body.setBlock(cell, 'stone');
+      return { status: 'ok', dispatch: 'sent', effects: FX.CONFIRMED };
+    };
+    const done = await start('confirmed-step', [
+      readStep('prep'),
+      { id: 'work', code: 'await mc.use({via:"held"});', expect: { block: 'stone', pos: cell } },
+    ]);
+    assert.equal(done.state, 'ok');
+    assert.equal(done.effects, FX.CONFIRMED);
+    assert.equal(done.plan_state, 'completed');
+    assert.equal(writes, 1);
+    for (const receipt of [done, await core.call('status', { job_id: done.job_id })]) {
+      assert.equal(receipt.effects, FX.CONFIRMED);
+      assert.equal(receipt.body_progress, undefined);
+      assertNoInternalFields(receipt, 'confirmed');
+    }
+  }
+  {
+    const { body, core, start, resume } = await makeQueueDaemon(t, { desktopCompact: true });
+    const cell = pos(4);
+    let writes = 0;
+    body.execute = () => {
+      if (++writes === 1) {
+        return { status: 'blocked', dispatch: 'notSent', effects: FX.CONFIRMED, reason: 'out_of_reach' };
+      }
+      body.setBlock(cell, 'stone');
+      return { status: 'ok', dispatch: 'sent', effects: FX.CONFIRMED };
+    };
+    const blocked = await start('notsent-step', [
+      readStep('prep'),
+      { id: 'work', code: 'await mc.use({via:"held"});', expect: { block: 'stone', pos: cell } },
+    ]);
+    assert.equal(blocked.effects, FX.CONFIRMED);
+    assert.equal(blocked.plan_state, 'needs_attention');
+    assert.equal(blocked.blocker?.requires_revision, false);
+    for (const receipt of [blocked, await core.call('status', { job_id: blocked.job_id })]) {
+      assert.equal(receipt.effects, FX.CONFIRMED);
+      assert.equal(receipt.body_progress?.unconfirmed, undefined);
+      assertNoInternalFields(receipt, 'notSent');
+    }
+    const resumed = await resume('notsent-resume', blocked.plan_id, blocked.plan_rev);
+    assert.equal(resumed.plan_state, 'completed');
+    assert.equal(resumed.effects, FX.CONFIRMED);
+    assert.equal(writes, 2);
+  }
+});
+
+test('stopping a script during the next read retains the earlier unresolved write', { timeout: 10000 }, async (t) => {
+  const internalKeys = ['progress', 'stderrRows', 'compactEligible', 'phases', 'overrideDetails'];
+  for (const desktopCompact of [false, true]) {
+    const label = desktopCompact ? 'compact' : 'full';
+    const { body, core } = await makeQueueDaemon(t, { desktopCompact });
+    const read = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    t.after(() => release.resolve({}));
+    let writes = 0;
+    body.execute = (id) => {
+      if (id === 'mc.use') {
+        writes++;
+        return { status: 'unconfirmed', dispatch: 'sent', effects: FX.UNKNOWN, unconfirmed: [pos(2)], remaining: 1 };
+      }
+      read.resolve(id);
+      return release.promise;
+    };
+    const pending = core.call('run_script', {
+      request_id: `stop-pending-${label}`,
+      code: 'await mc.use({via:"held"}); await mc.observe({what:"state"});',
+    });
+    assert.equal(await read.promise, 'mc.observe');
+    const { id } = core.active;
+    await core.call('stop', { job_id: id });
+    release.resolve({});
+    const completion = await pending;
+    const queried = await core.call('status', { job_id: id });
+    assert.equal(writes, 1, label);
+    for (const receipt of [completion, queried]) {
+      assert.equal(receipt.state, 'stopped', label);
+      assert.equal(receipt.effects, FX.UNKNOWN, label);
+      assert.deepEqual(receipt.body_progress?.unconfirmed, [pos(2)], label);
+      assert.equal(receipt.body_progress.remaining, 1, label);
+      const blocker = receipt.body_progress.first_blocker ?? JSON.parse(receipt.stderr.trim().split('\n')[0]);
+      assert.deepEqual([blocker.id, blocker.status], ['mc.use', 'unconfirmed'], label);
+      for (const key of internalKeys) assert.equal(Object.hasOwn(receipt, key), false, `${label}: leaked ${key}`);
+    }
+  }
+
+  // Normal path: stopping during a read after a confirmed notSent write keeps effects confirmed and no unconfirmed cells.
+  {
+    const { body, core } = await makeQueueDaemon(t, { desktopCompact: true });
+    const read = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    t.after(() => release.resolve({}));
+    let writes = 0;
+    body.execute = (id) => {
+      if (id === 'mc.use') {
+        writes++;
+        return { status: 'blocked', dispatch: 'notSent', effects: FX.CONFIRMED, reason: 'out_of_reach' };
+      }
+      read.resolve(id);
+      return release.promise;
+    };
+    const pending = core.call('run_script', {
+      request_id: 'stop-notsent',
+      code: 'await mc.use({via:"held"}); await mc.observe({what:"state"});',
+    });
+    assert.equal(await read.promise, 'mc.observe');
+    const { id } = core.active;
+    await core.call('stop', { job_id: id });
+    release.resolve({});
+    const completion = await pending;
+    const queried = await core.call('status', { job_id: id });
+    assert.equal(writes, 1);
+    for (const receipt of [completion, queried]) {
+      assert.equal(receipt.state, 'stopped');
+      assert.equal(receipt.effects, FX.CONFIRMED);
+      assert.equal(receipt.body_progress?.unconfirmed, undefined);
+      for (const key of internalKeys) assert.equal(Object.hasOwn(receipt, key), false, `stop-notsent: leaked ${key}`);
+    }
+  }
+});
+
 test('pipeline: write proof matrix, unknown fencing/recovery, reflex pause resilience, owner_hold, budgets, AST gate, and handoff', async (t) => {
   // 1. Write proof matrix: dry notSent retryable; compound/inDoubt/fenced/cursorUnknown require revision & fence queued writes.
   for (const [name, details, unknown] of [

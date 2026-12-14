@@ -1,7 +1,9 @@
-import type { MineflayerDriverHost } from '../driver-types.js';
+import type { DriverActiveWriteLease, DriverArbiterLeaseLike, MineflayerDriverHost } from '../driver-types.js';
+import { asForegroundRetreatKind, type ForegroundRetreatKind } from '../protocol/types.js';
 import { TacticalContext } from '../world/tactical-context.js';
 import { createLocomotion, navTerrainOf } from './type-adapters.js';
-import { cell, key, offset } from '../navigation/terrain.js';
+import { cell, distance, key, offset } from '../navigation/terrain.js';
+import { isNonCombatEntity, isPlayerEntity } from '../../policy/entity-policy.js';
 import { isTier10VitalHazard } from '../autonomy/vital-policy.js';
 import { classifyThreatPreemption } from '../autonomy/threat-preemption-policy.js';
 import { ANCHOR_KINDS, AUTONOMY_TIERS as T } from '../autonomy-stack.js';
@@ -56,9 +58,11 @@ import {
   tickSmoothGaze as runTickSmoothGaze,
 } from './reflex-vital-plan.js';
 import {
+  FOREGROUND_RETREAT_DEFER_MIN_DIST,
   applyReflexDefensePlan,
   planReflexDefense,
   proposeReflexMaintenance,
+  shouldDeferToForegroundEscape,
   type DefenseContactLike,
   type DefensePlanLike,
   type FullCombatKit,
@@ -233,6 +237,15 @@ export class DriverReflexObserver {
     });
     const target = targetId != null ? entities.find((e) => e.id === targetId) : entities[0];
     if (!target) return { allowed: false, reason: 'target_missing' };
+    if (!target.fusing && this.activeForegroundRetreat(s, bot) !== null) {
+      const nearestThreatDist = entities.reduce(
+        (m, e) => (!isPlayerEntity(e) && !isNonCombatEntity(e) ? Math.min(m, distance(bot.entity!.position, e.pos)) : m),
+        Infinity,
+      );
+      if (nearestThreatDist > FOREGROUND_RETREAT_DEFER_MIN_DIST) {
+        return { allowed: false, reason: 'foreground_retreat' };
+      }
+    }
     const leash = this.activeLeash(bot);
     const threatSample = this.computeThreatSample(s, bot, now, { radius: 24, geometry, threatsOverride: entities, checkSight: false });
     const res = classifyThreatPreemption({
@@ -339,10 +352,66 @@ export class DriverReflexObserver {
     return planReflexDefense(this.driver, s, bot, now, entities, recent, threatSample, cachedTerrain, opts);
   }
 
-  private hasForegroundEscapeAnchor(s: ReflexSession, sampleAt: number): boolean {
-    return this.foregroundAnchors(s, sampleAt).some(
-      (a) => a.kind === 'escape' || a.kind === 'surface' || a.kind === 'retreat_home',
-    );
+  activeForegroundRetreat(
+    s: ReflexSession | null | undefined = this.driver.session,
+    bot: ReflexBotLike | null | undefined = s?.bot as ReflexBotLike | undefined,
+  ): ForegroundRetreatKind | null {
+    if (!s || s.ended || this.driver.stopLatch?.halted) return null;
+    if (bot?.health != null && bot.health <= 0) return null;
+    const epoch = this.driver.epoch;
+    const stopGeneration = this.driver.stopGeneration;
+    const currentDim = bot?.game?.dimension ?? s.dimension ?? null;
+    const arbiter = this.driver.navigationPort?.fallWaterAuthority?.arbiter ?? this.driver._hostArbiter;
+    const lease = arbiter?.lease;
+    const pausedLease = arbiter?.pausedLease;
+
+    const isValidLease = (l: DriverArbiterLeaseLike | null | undefined): ForegroundRetreatKind | null => {
+      if (!l) return null;
+      const kind = asForegroundRetreatKind(l.foregroundRetreat);
+      if (!kind) return null;
+      if (l.tier !== T.COGNITIVE_TASK || l.jobId === 'reflex') return null;
+      if (l.epoch !== epoch) return null;
+      if (l.stopGeneration != null && l.stopGeneration !== stopGeneration) return null;
+      if (l.signal?.aborted || l.revoked) return null;
+      if (l.softYieldSignal?.aborted || l.yieldRequested) return null;
+      if (l.foregroundRetreatDimension != null && currentDim != null && l.foregroundRetreatDimension !== currentDim) return null;
+      return kind;
+    };
+
+    const activeLeaseKind = isValidLease(lease);
+    if (activeLeaseKind) return activeLeaseKind;
+    const pausedLeaseKind = isValidLease(pausedLease);
+    if (pausedLeaseKind) return pausedLeaseKind;
+
+    const activeFgLease =
+      lease && lease.epoch === epoch && !lease.signal?.aborted && !lease.revoked && lease.tier === T.COGNITIVE_TASK && lease.jobId !== 'reflex'
+        ? lease
+        : (pausedLease && pausedLease.epoch === epoch && !pausedLease.signal?.aborted && !pausedLease.revoked && pausedLease.tier === T.COGNITIVE_TASK && pausedLease.jobId !== 'reflex'
+            ? pausedLease
+            : null);
+
+    const isValidWrite = (w: DriverActiveWriteLease | null | undefined): ForegroundRetreatKind | null => {
+      if (!w || w.isReflex) return null;
+      const kind = asForegroundRetreatKind(w.foregroundRetreat);
+      if (!kind) return null;
+      if (w.tier !== T.COGNITIVE_TASK) return null;
+      if (w.epoch !== epoch) return null;
+      if (w.stopGeneration != null && w.stopGeneration !== stopGeneration) return null;
+      if (w.signal?.aborted) return null;
+      if (w.softYieldSignal?.aborted) return null;
+      if (w.dimension != null && currentDim != null && w.dimension !== currentDim) return null;
+      if (activeFgLease?.jobId && w.jobId && w.jobId !== activeFgLease.jobId) return null;
+      return kind;
+    };
+
+    if (s.foregroundRetreats instanceof Set) {
+      for (const entry of s.foregroundRetreats) {
+        const kind = isValidWrite(entry);
+        if (kind) return kind;
+      }
+      return null;
+    }
+    return isValidWrite(s.activeWrite);
   }
 
   resampleReflex(
@@ -379,9 +448,11 @@ export class DriverReflexObserver {
       const { plan, kit } = this.planDefense(s, bot, now, entities, recent, threatSample, undefined, {
         ownerDefense: intent?.reason === 'owner_under_attack' || intent?.reason === 'owner_close_threat',
       });
+      const fgEscaping = this.activeForegroundRetreat(s, bot) !== null;
+      candidates.deferToForegroundEscape = shouldDeferToForegroundEscape(fgEscaping, plan, entities, bot.entity.position);
       applyReflexDefensePlan(this.driver, add, s, bot, plan, {
         entities, recent, threatSample, foregroundActive,
-        fgEscaping: this.hasForegroundEscapeAnchor(s, threatSample.sampleAt),
+        fgEscaping,
         kit,
       });
     }
@@ -554,9 +625,11 @@ export class DriverReflexObserver {
         this.driver._releaseActiveHold(s, bot);
       }
       const idleCheckpoint = !this.driver.pending.size && !bot.currentWindow && !bot.targetDigBlock && !this.driver.prepared && !s.shieldRaised;
+      const fgEscaping = this.activeForegroundRetreat(s, bot) !== null;
+      candidates.deferToForegroundEscape = shouldDeferToForegroundEscape(fgEscaping, plan, entities, botPos);
       const calmMaintenanceProposal = applyReflexDefensePlan(this.driver, add, s, bot, plan, {
         entities, recent, threatSample, idleCheckpoint, foregroundActive, returning,
-        fgEscaping: this.hasForegroundEscapeAnchor(s, threatSample.sampleAt),
+        fgEscaping,
         kit,
       });
       proposeReflexMaintenance(this.driver, {

@@ -16,13 +16,14 @@ import {
   normalizePipelineExpect,
   normalizeRunScriptInvocation,
 } from '../contracts/index.js';
-import type { ActionArbiter, BodyLease } from './action-arbiter.js';
+import { hasUnconfirmedEvidence } from '../runner/index.js';
+import { explicitPlaybookRetreatKind, type ActionArbiter, type BodyLease } from './action-arbiter.js';
 import { safeBodyDimension, safeSectionRev } from './body-accessors.js';
 import type { DaemonExecutionState, DaemonRuntimeView } from './daemon-host.js';
 import type { MemoryStore } from './memory-store.js';
 import type { MetricsTracker } from './metrics-tracker.js';
 import { buildStallFingerprint } from './mission-supervisor.js';
-import { bad } from './receipt-projector.js';
+import { bad, withRunnerEvidence } from './receipt-projector.js';
 import {
   asNumber,
   asRecord,
@@ -482,6 +483,9 @@ export class PlanRunner {
         job.stepSilent = Boolean(plan.silent || step.silent || invocation.params?.silent === true);
         plan.retry = null;
         plan.next = Math.max(plan.next, index + 1);
+        const stepRetreat = explicitPlaybookRetreatKind(invocation);
+        lease.foregroundRetreat = stepRetreat;
+        lease.foregroundRetreatDimension = stepRetreat ? safeBodyDimension(this.host.getBody()) : null;
         launched = true;
         job.stepHandle =
           invocation.mode === 'playbook'
@@ -538,7 +542,7 @@ export class PlanRunner {
           !job.stopping &&
           !checkpoint.unresolvedDispatch &&
           !classifyReceipt(result).isUnknown &&
-          !result.unconfirmed &&
+          !hasUnconfirmedEvidence(result) &&
           !escalated &&
           !result.error &&
           (pausedInline ||
@@ -567,12 +571,14 @@ export class PlanRunner {
         }
       } catch (err: unknown) {
         const normErr = normalizeError(err);
-        result = { state: J.ERROR, effects: result.effects, error: normErr };
+        result = withRunnerEvidence(result, { state: J.ERROR, effects: result.effects, error: normErr });
         verified = false;
         const errRec = asRecord(err);
         const errDetails = asRecord(errRec?.details);
         reason = asString(errDetails?.reason) ?? normErr.code;
       } finally {
+        lease.foregroundRetreat = null;
+        lease.foregroundRetreatDimension = null;
         job.stepHandle = null;
         plan.activeIndex = null;
         if (launched && invocation) this.host.metrics.recordForegroundStep(invocation.mode, !verified);
@@ -657,13 +663,13 @@ export class PlanRunner {
     const allVerified = Boolean(!job.planBlocker && !job.stopping && !job.yieldRequested && !job.planCancelled && result.state === J.OK);
     const finalEffects = allVerified && effects === FX.PARTIAL ? FX.CONFIRMED : effects;
     const startedAt = asNumber(job.startedAt) ?? Date.now();
-    return {
+    return withRunnerEvidence(result, {
       ...result,
       effects: finalEffects,
       elapsed_ms: Date.now() - startedAt,
       api_calls: budget.usedReadCalls + budget.usedWriteCalls - callsBefore,
       state: job.yieldRequested || job.stopping ? J.STOPPED : result.state,
-    };
+    });
   }
 
   publishPlan(plan: PlanRecord): void {

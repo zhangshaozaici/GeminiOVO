@@ -89,6 +89,9 @@ export interface ActionReceipt {
   fencedCells?: unknown[];
   wholeCallNotSent?: boolean;
   unconfirmed?: unknown;
+  unconfirmed_count?: number;
+  unconfirmed_min_count?: number;
+  unconfirmed_count_exact?: boolean;
   hasPendingMutation?: boolean;
   pendingWrite?: unknown;
   [key: string]: unknown;
@@ -126,21 +129,22 @@ export function mergeEffects(...values: Array<EffectCertainty | string | null | 
 
 // Self-contained so the runner can preload this function without the host protocol constants.
 export function classifyReceipt(receipt?: ActionReceipt | null): ReceiptClassification {
-  const { effects, dispatch, reason, status, confirmed, rejected, cursorUnknown, fenced, fencedCells,
-    wholeCallNotSent, unconfirmed, hasPendingMutation, pendingWrite } = receipt ?? {};
-  const knownRejected = rejected === true || status === 'rejected' || reason === 'known_rejected' || reason === 'rejected_by_server';
-  const isAbortedClean = reason === 'aborted_clean' && effects === 'confirmed';
-  const isNotSent = dispatch === 'notSent' || wholeCallNotSent === true;
-  const hasUnconfirmed = Array.isArray(unconfirmed) ? unconfirmed.length > 0 : Boolean(unconfirmed);
-  const knownPause = reason === 'paused_by_reflex' && (isNotSent || hasPendingMutation === false);
-  const dryFence = dispatch === 'notSent' && effects === 'confirmed';
-  const isUnknown = effects === 'unknown' || hasPendingMutation === true || cursorUnknown === true || Boolean(pendingWrite) ||
-    fenced === true || Boolean(fencedCells?.length) || (reason === 'write_fence' && !dryFence) ||
-    hasUnconfirmed || (!knownPause && !isAbortedClean && (dispatch === 'inDoubt' ||
-      (dispatch === 'sent' && !knownRejected && confirmed !== true && effects !== 'confirmed' && effects !== 'partial')));
-  const isReflexPause = !isUnknown && reason === 'paused_by_reflex';
-  const isPartial = !isUnknown && effects === 'partial';
-  const isRejected = !isUnknown && !isReflexPause && knownRejected;
+  const r = receipt ?? {}, e = r.effects, d = r.dispatch, m = r.reason, u = r.unconfirmed as Record<string, unknown> | null | undefined;
+  const rej = r.rejected === true || r.status === 'rejected' || m === 'known_rejected' || m === 'rejected_by_server';
+  const isNotSent = d === 'notSent' || r.wholeCallNotSent === true;
+  const p = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
+  const has = (a: unknown[]) => a.some((x) => x != null);
+  const unc = p(r.unconfirmed_count) || p(r.unconfirmed_min_count) || (u != null && (Array.isArray(u) ? has(u) :
+    typeof u !== 'object' ? Boolean(u) : p(u.count) || p(u.min_count) || (Array.isArray(u.sample) ? has(u.sample) :
+      !((u.count === 0 || u.min_count === 0) && !('x' in u || 'y' in u || 'z' in u)))));
+  const pause = m === 'paused_by_reflex' && (isNotSent || r.hasPendingMutation === false);
+  const isUnknown = e === 'unknown' || r.hasPendingMutation === true || r.cursorUnknown === true || Boolean(r.pendingWrite) ||
+    r.fenced === true || Boolean(r.fencedCells?.length) || (m === 'write_fence' && !(d === 'notSent' && e === 'confirmed')) ||
+    unc || (!pause && !(m === 'aborted_clean' && e === 'confirmed') && (d === 'inDoubt' ||
+      (d === 'sent' && !rej && r.confirmed !== true && e !== 'confirmed' && e !== 'partial')));
+  const isReflexPause = !isUnknown && m === 'paused_by_reflex';
+  const isPartial = !isUnknown && e === 'partial';
+  const isRejected = !isUnknown && !isReflexPause && rej;
   const outcome = isUnknown ? 'unknown' : isReflexPause ? 'paused_by_reflex' : isRejected ? 'rejected' :
     isPartial ? 'partial' : isNotSent ? 'not_sent' : 'confirmed';
   return { outcome, isUnknown, isPartial, isNotSent, isRejected, isReflexPause, canContinue: !isUnknown };

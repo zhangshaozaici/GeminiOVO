@@ -18,12 +18,14 @@ import type {
   BotLike,
   ClusterMatch,
   ClusterPickSampleFn,
+  ClusterPickSampleWalkFn,
   ColumnLookupHint,
   ExposedCheckFn,
   ExposedHookFn,
   ExposedOnlyMode,
   MatchingStateIdsFn,
   McDataLike,
+  QueryTurnLike,
   RegistryTables,
   UncertainCellFn,
   WorldLike,
@@ -155,6 +157,7 @@ function classifyBlockExposureDetail(
     uncertainFn = null,
     matchingStateIdsForProps = () => [],
   }: ExposureFilterOptions = {},
+  sharedColHint: ColumnLookupHint | null = null,
 ): BlockExposureDetail {
   const solidMasks = tables?.solidFaceMaskByStateId;
   const voxelFlags = tables?.voxelFlagsByStateId;
@@ -164,7 +167,7 @@ function classifyBlockExposureDetail(
   let sawAir = false;
   let waterAdjacent = false;
   let waterAbove = false;
-  const colHint: ColumnLookupHint = { cx: null, cz: null, col: null };
+  const colHint: ColumnLookupHint = sharedColHint ?? { cx: null, cz: null, col: null };
 
   for (let f = 0; f < 6; f++) {
     const nx = bx + FACE_OFFSETS[f][0];
@@ -244,6 +247,24 @@ function exposureDetailTier(detail: BlockExposureDetail): number {
   return 3;
 }
 
+function isCloserExposureTieBreak(candidate: BlockMatch, best: BlockMatch): boolean {
+  if (candidate.distance !== best.distance) return candidate.distance < best.distance;
+  const cp = candidate.pos;
+  const bp = best.pos;
+  if (cp.x !== bp.x) return cp.x < bp.x;
+  if (cp.y !== bp.y) return cp.y < bp.y;
+  return cp.z < bp.z;
+}
+
+function isBetterExposureCandidate(
+  candidate: BlockMatch,
+  tier: number,
+  best: BlockMatch,
+  bestTier: number,
+): boolean {
+  return tier < bestTier || (tier === bestTier && isCloserExposureTieBreak(candidate, best));
+}
+
 export function makeClusterDryPicker(
   bot: BotLike | null | undefined,
   world: WorldLike | null | undefined,
@@ -254,27 +275,55 @@ export function makeClusterDryPicker(
 ): ClusterPickSampleFn {
   return (members: readonly BlockMatch[]): BlockMatch => {
     let best = members[0];
+    let bestDetail: BlockExposureDetail | null = null;
     let bestTier = Infinity;
+    const colHint: ColumnLookupHint = { cx: null, cz: null, col: null };
     for (let i = 0; i < members.length; i++) {
       const m = members[i];
-      const detail = classifyBlockExposureDetail(bot, world, tables, minY, maxY, m.pos.x, m.pos.y, m.pos.z, opts);
+      if (bestTier === 0 && !isCloserExposureTieBreak(m, best)) continue;
+      const detail = classifyBlockExposureDetail(bot, world, tables, minY, maxY, m.pos.x, m.pos.y, m.pos.z, opts, colHint);
       const tier = exposureDetailTier(detail);
-      const tagged: BlockMatch = { ...m, ...detail };
-      if (
-        tier < bestTier ||
-        (tier === bestTier && (
-          tagged.distance < best.distance ||
-          (tagged.distance === best.distance && (
-            tagged.pos.x < best.pos.x ||
-            (tagged.pos.x === best.pos.x && (tagged.pos.y < best.pos.y || (tagged.pos.y === best.pos.y && tagged.pos.z < best.pos.z)))
-          ))
-        ))
-      ) {
-        best = tagged;
+      if (isBetterExposureCandidate(m, tier, best, bestTier)) {
+        best = m;
+        bestDetail = detail;
         bestTier = tier;
       }
     }
-    return best;
+    return bestDetail ? { ...best, ...bestDetail } : best;
+  };
+}
+
+export function makeClusterDryPickerWalk(
+  bot: BotLike | null | undefined,
+  world: WorldLike | null | undefined,
+  tables: RegistryTables,
+  minY: number,
+  maxY: number,
+  opts: ExposureFilterOptions = {},
+): ClusterPickSampleWalkFn {
+  return function* (members: readonly BlockMatch[], shouldYield: () => boolean): Generator<void, BlockMatch, void> {
+    let best = members[0];
+    let bestDetail: BlockExposureDetail | null = null;
+    let bestTier = Infinity;
+    const colHint: ColumnLookupHint = { cx: null, cz: null, col: null };
+    for (let i = 0; i < members.length; i++) {
+      if ((i & 63) === 0 && shouldYield()) {
+        yield;
+        colHint.cx = null;
+        colHint.cz = null;
+        colHint.col = null;
+      }
+      const m = members[i];
+      if (bestTier === 0 && !isCloserExposureTieBreak(m, best)) continue;
+      const detail = classifyBlockExposureDetail(bot, world, tables, minY, maxY, m.pos.x, m.pos.y, m.pos.z, opts, colHint);
+      const tier = exposureDetailTier(detail);
+      if (isBetterExposureCandidate(m, tier, best, bestTier)) {
+        best = m;
+        bestDetail = detail;
+        bestTier = tier;
+      }
+    }
+    return bestDetail ? { ...best, ...bestDetail } : best;
   };
 }
 
@@ -293,6 +342,35 @@ export function tagExposureMatches<T extends BlockMatch | ClusterMatch>(
     if (m.exposure !== undefined && m.waterAdjacent !== undefined && m.waterAbove !== undefined) continue;
     const p = 'pos' in m ? m.pos : m.samplePos;
     if (!p || !Number.isFinite(p.x)) continue;
+    const detail = classifyBlockExposureDetail(bot, world, tables, minY, maxY, p.x, p.y, p.z, opts);
+    m.exposure = detail.exposure;
+    m.waterAdjacent = detail.waterAdjacent;
+    m.waterAbove = detail.waterAbove;
+  }
+  return matches;
+}
+
+export async function tagExposureMatchesAsync<T extends BlockMatch | ClusterMatch>(
+  matches: T[],
+  bot: BotLike | null | undefined,
+  world: WorldLike | null | undefined,
+  tables: RegistryTables,
+  minY: number,
+  maxY: number,
+  turn: QueryTurnLike,
+  opts: ExposureFilterOptions = {},
+): Promise<T[]> {
+  if (!Array.isArray(matches) || !matches.length) return matches;
+  let checked = 0;
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i];
+    if (m.exposure !== undefined && m.waterAdjacent !== undefined && m.waterAbove !== undefined) continue;
+    const p = 'pos' in m ? m.pos : m.samplePos;
+    if (!p || !Number.isFinite(p.x)) continue;
+    if ((checked & 63) === 0 && turn.shouldYield()) {
+      await turn.yieldNow();
+    }
+    checked++;
     const detail = classifyBlockExposureDetail(bot, world, tables, minY, maxY, p.x, p.y, p.z, opts);
     m.exposure = detail.exposure;
     m.waterAdjacent = detail.waterAdjacent;

@@ -18,6 +18,7 @@ import type {
   DamageWindowTrackerLike,
   DriverProfileLike,
   EntityLike,
+  ForegroundRetreatKind,
   MineflayerBotLike,
   MinecraftDataLike,
   OperationContextLike,
@@ -79,11 +80,18 @@ export interface DriverActiveHold {
 }
 
 export interface DriverArbiterLeaseLike {
+  jobId?: string;
   epoch?: number;
+  stopGeneration?: number;
   signal: AbortSignal;
+  softYieldSignal?: AbortSignal | null;
+  yieldRequested?: boolean;
+  revoked?: boolean;
   tier: number;
   nonPreemptible?: boolean;
   action?: string | null;
+  foregroundRetreat?: ForegroundRetreatKind | null;
+  foregroundRetreatDimension?: string | null;
   guard?: () => void;
   [key: string]: unknown;
 }
@@ -220,11 +228,25 @@ export interface DriverSessionLifecycle {
   pendingDeathAt?: number | null;
 }
 
+export interface DriverActiveWriteLease {
+  epoch: number;
+  signal: AbortSignal;
+  softYieldSignal?: AbortSignal | null;
+  tier: number;
+  generation: number;
+  stopGeneration?: number;
+  dimension?: string | null;
+  isReflex?: boolean;
+  jobId?: string | null;
+  foregroundRetreat?: ForegroundRetreatKind | null;
+}
+
 export interface DriverSessionWindow {
   slotReceipt: number;
   windowPropertyReceipt?: number;
   writeGeneration: number;
-  activeWrite: { epoch: number; signal: AbortSignal; tier: number; generation: number } | null;
+  activeWrite: DriverActiveWriteLease | null;
+  foregroundRetreats?: Set<DriverActiveWriteLease>;
   activeWindowClick: UnknownRecord | null;
   activeSyncWindow: WindowLike | UnknownRecord | null;
   allowSpawnSync: boolean;

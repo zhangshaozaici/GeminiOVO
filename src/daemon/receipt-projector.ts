@@ -16,7 +16,16 @@ import {
   type TraceLevel,
   type TraceRecordInput,
 } from '../contracts/index.js';
-import { DiagnosticLedger, classifyDiagnosticRow, readDiagnosticRows, renderDiagnosticRows, type DiagnosticRow } from '../runner/index.js';
+import {
+  DiagnosticLedger,
+  UnconfirmedEvidenceCollector,
+  classifyDiagnosticRow,
+  hasUnconfirmedEvidence,
+  readDiagnosticRows,
+  readUnconfirmedCount,
+  renderDiagnosticRows,
+  type DiagnosticRow,
+} from '../runner/index.js';
 import {
   asNumber,
   asRecord,
@@ -64,6 +73,14 @@ function hasExactEvidence(records: unknown[], evidence: unknown): boolean {
     fields.every(([key,value])=>Object.hasOwn(record,key) && isDeepStrictEqual(record[key],value)));
 }
 
+// Runner and mission results keep this evidence off the wire. A spread alone drops it.
+export function withRunnerEvidence(source: ActionReceipt, receipt: ActionReceipt): ActionReceipt {
+  for (const key of ['progress', 'stderrRows', 'compactEligible', 'phases']) {
+    if (Object.hasOwn(source, key)) Object.defineProperty(receipt, key, { value: source[key], enumerable: false });
+  }
+  return receipt;
+}
+
 export function projectCompactReceipt(receipt: ActionReceipt, explicitFlag?: boolean, records?: unknown[] | null): ActionReceipt {
   const out: ActionReceipt = { ...receipt };
   delete out.compactEligible;
@@ -105,15 +122,15 @@ export function projectCompactReceipt(receipt: ActionReceipt, explicitFlag?: boo
   // real worker omissions; a preview could not restore omitted evidence anyway.
   const softOnly=hasDiagnostics && allSoft && !hasHard;
   const partial=receipt.effects===FX.PARTIAL && (softOnly || explicitFlag===true);
-  const bpUnconfirmed = bp?.unconfirmed;
-  const hasBpUnconfirmed = Array.isArray(bpUnconfirmed) && bpUnconfirmed.length > 0;
-  if (receipt.effects !== FX.UNKNOWN && !hasHard && !receipt.unconfirmed) {
+  const hasBpUnconfirmed = hasUnconfirmedEvidence(bp);
+  const hasReceiptUnconfirmed = hasUnconfirmedEvidence(receipt);
+  if (receipt.effects !== FX.UNKNOWN && !hasHard && !hasReceiptUnconfirmed) {
     if (!out.stdout) delete out.stdout;
     if (isZeroTruncated(out.truncated)) delete out.truncated;
     if (out.blocker === null) delete out.blocker;
     if (out.body_progress && out.progress) delete out.progress;
   }
-  if (receipt.state!==J.OK || receipt.error || receipt.unconfirmed || hasHard ||
+  if (receipt.state!==J.OK || receipt.error || hasReceiptUnconfirmed || hasHard ||
       (receipt.truncated && !isZeroTruncated(receipt.truncated)) ||
       (explicitFlag===false && !softOnly) ||
       (receipt.effects!==FX.CONFIRMED && !partial) ||
@@ -138,10 +155,20 @@ export function buildCompactBodyProgress(detail: unknown, runnerProgress?: unkno
   const detailObj = asRecord(detail);
   const runnerObj = asRecord(runnerProgress);
   if (!detailObj && !runnerObj) return null;
+  const collector = new UnconfirmedEvidenceCollector();
+  if (runnerObj) collector.addFromContainer(runnerObj);
+  if (detailObj) collector.addFromContainer(detailObj);
+  const hasUnconfirmed = !collector.isEmpty;
+  const unconfirmedProjection = hasUnconfirmed ? collector.project() : null;
+
   if (detailObj) {
     const out: UnknownRecord = { ...detailObj };
-    if (Array.isArray(out.unconfirmed) && out.unconfirmed.length > 8) {
-      out.unconfirmed = compactBoundedArray(out.unconfirmed, 8);
+    delete out.unconfirmed;
+    delete out.unconfirmed_count;
+    delete out.unconfirmed_min_count;
+    delete out.unconfirmed_count_exact;
+    if (unconfirmedProjection) {
+      Object.assign(out, unconfirmedProjection);
     }
     if (Array.isArray(out.remaining) && out.remaining.length > 8) {
       out.remaining = compactBoundedArray(out.remaining, 8);
@@ -156,28 +183,18 @@ export function buildCompactBodyProgress(detail: unknown, runnerProgress?: unkno
       if (runnerObj.first_blocker && out.first_blocker === undefined) {
         out.first_blocker = runnerObj.first_blocker;
       }
-      if (Array.isArray(runnerObj.unconfirmed) && runnerObj.unconfirmed.length && out.unconfirmed === undefined) {
-        out.unconfirmed = runnerObj.unconfirmed;
-      }
     }
     return out;
   }
   if (!runnerObj) return null;
-  const runnerUnconfirmed = Array.isArray(runnerObj.unconfirmed) ? runnerObj.unconfirmed : null;
-  const runnerUnconfirmedCount = asNumber(runnerObj.unconfirmed_count) ?? 0;
-  if (!runnerObj.first_blocker && !runnerUnconfirmed?.length && runnerObj.remaining === undefined) {
+  if (!runnerObj.first_blocker && !hasUnconfirmed && runnerObj.remaining === undefined) {
     return null;
   }
   return {
     ...(runnerObj.confirmed ? { confirmed: runnerObj.confirmed } : {}),
     ...(runnerObj.remaining !== undefined ? { remaining: runnerObj.remaining } : {}),
     ...(runnerObj.first_blocker ? { first_blocker: runnerObj.first_blocker } : {}),
-    ...(runnerUnconfirmed?.length ? {
-      unconfirmed: runnerUnconfirmed,
-      ...(runnerUnconfirmedCount > runnerUnconfirmed.length ? {
-        unconfirmed_count: runnerUnconfirmedCount,
-      } : {}),
-    } : {}),
+    ...(unconfirmedProjection ?? {}),
   };
 }
 
@@ -200,10 +217,9 @@ export function summarizeProgressMetrics(bodyProgress: unknown, runnerProgress?:
   }
   const blocker = asRecord(bp?.first_blocker ?? rp?.first_blocker);
   const firstBlockerCode = asString(blocker?.code) ?? asString(blocker?.reason) ?? asString(blocker?.status) ?? null;
-  const unconfirmed = bp?.unconfirmed ?? rp?.unconfirmed ?? null;
-  const unconfirmedObj = asRecord(unconfirmed);
-  const unconfirmedCount = asNumber(rp?.unconfirmed_count) ??
-    (Array.isArray(unconfirmed) ? unconfirmed.length : (typeof unconfirmedObj?.count === 'number' ? unconfirmedObj.count : (unconfirmed ? 1 : 0)));
+  const unconfirmedCount = hasUnconfirmedEvidence(bp)
+    ? readUnconfirmedCount(bp)
+    : readUnconfirmedCount(rp);
   return { confirmedUnits, firstBlockerCode, unconfirmedCount };
 }
 
@@ -218,9 +234,7 @@ export function classifyCapabilityOutcome(result: unknown): {
   const proof=planWriteProof(res);
   const blocked = res.status === 'blocked' || res.reached === false;
   const partial = proof.isPartial || res.partial === true;
-  const hasUnconfirmed = Array.isArray(res.unconfirmed)
-    ? res.unconfirmed.length > 0
-    : Boolean(res.unconfirmed);
+  const hasUnconfirmed = hasUnconfirmedEvidence(res);
   const knownRejected = proof.isRejected || Boolean(!proof.isUnknown && res.confirmed === false &&
     res.effects === FX.CONFIRMED && !hasUnconfirmed);
   const unconfirmed =
