@@ -11,7 +11,7 @@ function extractRecoveryExample(text) {
   return { tool: match[1], args: JSON.parse(match[2]) };
 }
 
-function attachBridgeOverServer(t, { port, secret, desktopCompact = true }) {
+function attachBridgeOverServer({ port, secret, desktopCompact = true }) {
   const client = new DaemonClient({ port, secret, desktopCompact, heartbeatIntervalMs: 0 });
   let receive;
   let id = 0;
@@ -28,7 +28,6 @@ function attachBridgeOverServer(t, { port, secret, desktopCompact = true }) {
     onClose: () => {},
     close: () => {},
   });
-  t.after(() => bridge.close());
   const raw = (msg) => receive(typeof msg === 'string' ? msg : JSON.stringify(msg));
   const rpc = async (method, params = {}) => {
     const reqId = ++id;
@@ -48,12 +47,17 @@ test('state recovery examples preserve non-zero cursor across duplicate reads, c
   const secret = 'state-recovery-acceptance';
   const core = new DaemonCore({ body, desktopCompact: true, tracePath: null, metricsPath: null, memoryDir: null, ambientChat: false });
   const server = await new PrivateHttpServer({ core, secret, port: 0 }).listen();
+  const bridges = [];
   t.after(async () => {
+    for (const bridge of bridges.reverse()) {
+      await bridge.close();
+    }
     await server.close();
     await core.close();
   });
 
-  const rig = attachBridgeOverServer(t, { port: server.port, secret, desktopCompact: true });
+  const rig = attachBridgeOverServer({ port: server.port, secret, desktopCompact: true });
+  bridges.push(rig.bridge);
   const initRes = await rig.init();
   const guideRes = await rig.rpc('resources/read', { uri: GUIDE_RESOURCE.uri });
   const initExample = extractRecoveryExample(initRes.result.instructions);
@@ -182,7 +186,8 @@ test('state recovery examples preserve non-zero cursor across duplicate reads, c
   rig.flushes.pop()?.(null);
 
   // Brand-new client connection swapping in also recovers full state and receives unreadOwner2 without skipping it.
-  const rig2 = attachBridgeOverServer(t, { port: server.port, secret, desktopCompact: true });
+  const rig2 = attachBridgeOverServer({ port: server.port, secret, desktopCompact: true });
+  bridges.push(rig2.bridge);
   await rig2.init();
   const guide2 = await rig2.rpc('resources/read', { uri: GUIDE_RESOURCE.uri });
   const ex2 = extractRecoveryExample(guide2.result.contents[0].text);
