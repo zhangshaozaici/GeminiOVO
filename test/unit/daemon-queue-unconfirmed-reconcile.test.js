@@ -9,7 +9,7 @@ import {
   projectCompactReceipt,
   summarizeProgressMetrics,
 } from '../../dist/daemon/receipt-projector.js';
-import { ScriptRunner } from '../../dist/runner/index.js';
+import { ScriptRunner, classifyDiagnosticRow, hasUnconfirmedEvidence } from '../../dist/runner/index.js';
 import { FakeBodyAdapter } from '../../dist-test/fake-body-adapter.js';
 import { OwnerRegistry } from '../../dist/policy/index.js';
 import {
@@ -369,5 +369,67 @@ test('DaemonCore preserves lower-bound uncertainty and MissionSupervisor >8 exac
     }
     const sysStatus = await core.call('status', { metrics: true }, { client: 'caller', desktopCompact });
     assert.equal(sysStatus.metrics.smoothness.progress_reports.unconfirmed_coord_reports, count, label);
+  }
+});
+
+test('classifyReceipt, ScriptRunner, and PlanRunner stay in parity with hasUnconfirmedEvidence across count/min_count/empty summaries', async (t) => {
+  const parityCases = [
+    ['empty-arr+count', { status: 'ok', effects: FX.CONFIRMED, unconfirmed: [], unconfirmed_count: 3 }, true],
+    ['min-count-only', { status: 'ok', effects: FX.CONFIRMED, unconfirmed_min_count: 3 }, true],
+    ['empty-bounded-summary', { status: 'ok', effects: FX.CONFIRMED, unconfirmed: { count: 0, sample: [] } }, false],
+    ['nonzero-bounded-count', { status: 'ok', effects: FX.CONFIRMED, unconfirmed: { count: 2, sample: [] } }, true],
+    ['nonzero-bounded-min', { status: 'ok', effects: FX.CONFIRMED, unconfirmed: { min_count: 2 } }, true],
+    ['zero-bounded-count', { status: 'ok', effects: FX.CONFIRMED, unconfirmed: { count: 0 } }, false],
+    ['coord-with-count-0', { status: 'ok', effects: FX.CONFIRMED, unconfirmed: { x: 1, y: 64, z: 0, count: 0 } }, true],
+    ['empty-array', { status: 'ok', effects: FX.CONFIRMED, unconfirmed: [] }, false],
+    ['null-only-array', { status: 'ok', effects: FX.CONFIRMED, unconfirmed: [null] }, false],
+  ];
+  for (const [label, receipt, expectedUnknown] of parityCases) {
+    assert.equal(hasUnconfirmedEvidence(receipt), expectedUnknown, `hasUnconfirmedEvidence:${label}`);
+    assert.equal(classifyReceipt(receipt).isUnknown, expectedUnknown, `classifyReceipt:${label}`);
+    assert.equal(classifyDiagnosticRow({ id: 'mc.dig', ...receipt }), expectedUnknown ? 'hard' : 'clean', `diagRow:${label}`);
+  }
+
+  // ScriptRunner: preserves unconfirmed_count/unconfirmed_min_count on rows and avoids false-hard/false-unknown on empty summary.
+  const runner = new ScriptRunner();
+  t.after(() => runner.close());
+  const countRes = await runner.start(
+    'await mc.dig({ pos: { x: 1, y: 64, z: 0 } });',
+    async () => ({ status: 'blocked', dispatch: 'notSent', effects: FX.CONFIRMED, unconfirmed: [], unconfirmed_count: 3 }),
+  ).done;
+  assert.equal(countRes.effects, FX.UNKNOWN);
+  assert.equal(countRes.progress.unconfirmed_count, 3);
+  assert.equal(countRes.stderrRows.some((r) => typeof r === 'object' && r.unconfirmed_count === 3), true);
+
+  let moveCalls = 0;
+  const emptySummaryMove = await runner.start(
+    'await mc.move({ to: { x: 2, y: 64, z: 0 } }); await mc.move({ to: { x: 2, y: 64, z: 0 } });',
+    async () => (++moveCalls === 1
+      ? { status: 'blocked', dispatch: 'notSent', effects: FX.CONFIRMED, reason: 'blocked', unconfirmed: { count: 0, sample: [] } }
+      : { status: 'ok', reached: true, effects: FX.CONFIRMED }),
+  ).done;
+  assert.equal(emptySummaryMove.effects, FX.CONFIRMED);
+  assert.equal(emptySummaryMove.progress?.unconfirmed_count, undefined);
+
+  // PlanRunner: empty bounded summary stays clean; unconfirmed_min_count without array blocks clean verification.
+  const makeStubRunner = (extra) => ({
+    start() {
+      const done = Promise.resolve({
+        state: 'ok', effects: FX.CONFIRMED, elapsed_ms: 1, api_calls: 0,
+        stdout: '', stderr: '', returned: { ok: true }, truncated: {}, ...extra,
+      });
+      return { done, stop: () => done };
+    },
+  });
+  for (const [label, extra, expectedPlanState] of [
+    ['empty-bounded-summary', { unconfirmed: { count: 0, sample: [] } }, 'completed'],
+    ['min-count-only', { unconfirmed_min_count: 3 }, 'needs_attention'],
+  ]) {
+    const { core } = await makeDaemon(t, { runner: makeStubRunner(extra) });
+    const receipt = await core.call('run_script', {
+      request_id: `plan-${label}`,
+      pipeline: { op: 'start', steps: [{ id: 's1', code: 'return { ok: true };', expect: { item: 'cobblestone', min: 1 } }], silent: true },
+    }, { client: 'caller' });
+    assert.equal(receipt.plan_state, expectedPlanState, `PlanRunner:${label}`);
   }
 });

@@ -107,8 +107,11 @@ export function loadChatPersonaSession(): ChatPersonaSession {
 }
 
 function matchesPersonaRef(expectedRef: string, requestedRef: unknown): boolean {
-  if (typeof requestedRef !== 'string' || requestedRef.length !== expectedRef.length) return false;
-  return timingSafeEqual(Buffer.from(requestedRef, 'utf8'), Buffer.from(expectedRef, 'utf8'));
+  if (typeof requestedRef !== 'string') return false;
+  const requestedBuf = Buffer.from(requestedRef, 'utf8');
+  const expectedBuf = Buffer.from(expectedRef, 'utf8');
+  if (requestedBuf.length !== expectedBuf.length) return false;
+  return timingSafeEqual(requestedBuf, expectedBuf);
 }
 
 function selectPersonaSection(persona: ChatPersonaInput, requestedRef?: string): string {

@@ -58,6 +58,7 @@ import {
   tickSmoothGaze as runTickSmoothGaze,
 } from './reflex-vital-plan.js';
 import {
+  FOREGROUND_RETREAT_DEFER_MIN_DIST,
   applyReflexDefensePlan,
   planReflexDefense,
   proposeReflexMaintenance,
@@ -241,7 +242,7 @@ export class DriverReflexObserver {
         (m, e) => (!isPlayerEntity(e) && !isNonCombatEntity(e) ? Math.min(m, distance(bot.entity!.position, e.pos)) : m),
         Infinity,
       );
-      if (nearestThreatDist > 2.5) {
+      if (nearestThreatDist > FOREGROUND_RETREAT_DEFER_MIN_DIST) {
         return { allowed: false, reason: 'foreground_retreat' };
       }
     }

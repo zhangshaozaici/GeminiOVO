@@ -248,6 +248,15 @@ test('real interactive StdioMcpBridge session supports same-session slim reuse, 
     assert.ok(fbPrompt.includes(custom), `badRef="${badRef}" prompt must fall back to full persona`);
   }
 
+  // Non-ASCII 16-UTF-16-char persona_ref (48 UTF-8 bytes) must not crash timingSafeEqual and must fall back to full persona.
+  const cjkRef16 = '测'.repeat(16);
+  const cjkPromptReply = await rpc('prompts/get', { name: 'play-minecraft', arguments: { goal: '修桥', persona_ref: cjkRef16 } });
+  assert.equal(cjkPromptReply.error, undefined, '16-char CJK persona_ref must not raise JSON-RPC error');
+  assert.ok(
+    cjkPromptReply.result.messages[0].content.text.includes(custom),
+    '16-char CJK persona_ref must fall back to full persona',
+  );
+
   // After opting into slim reuse, simulating context loss by re-reading defaults in the SAME session restores full persona.
   const recoveredGuide = (await rpc('resources/read', { uri: 'gemini-ovo://guide' })).result.contents[0].text;
   const recoveredPrompt = (await rpc('prompts/get', { name: 'play-minecraft', arguments: { goal: '修桥' } })).result.messages[0].content.text;
