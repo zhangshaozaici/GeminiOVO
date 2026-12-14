@@ -66,6 +66,12 @@ test('MCP initialize exposes instructions, gemini-ovo://guide resource, and prom
   const guide = await rig.rpc('resources/read', { uri: GUIDE_RESOURCE.uri });
   const guideText = guide.result.contents[0].text;
   assert.match(guideText, /GeminiOVO Companion Driving Guide/);
+  const personaRefMatch = /gemini-ovo:\/\/guide\?persona_ref=([0-9a-f]{16})/.exec(initRes.result.instructions);
+  assert.ok(personaRefMatch, 'initialize must expose a session persona_ref for opt-in reuse');
+  const slimGuide = await rig.rpc('resources/read', { uri: `gemini-ovo://guide?persona_ref=${personaRefMatch[1]}` });
+  const slimGuideText = slimGuide.result.contents[0].text;
+  assert.match(slimGuideText, /GeminiOVO Companion Driving Guide/);
+  assert.ok(Buffer.byteLength(slimGuideText, 'utf8') < Buffer.byteLength(guideText, 'utf8'), 'opt-in slim guide must be smaller than full guide');
   const core = new DaemonCore({ body: new FakeBodyAdapter(), desktopCompact: true, tracePath: null, metricsPath: null, memoryDir: null });
   t.after(() => core.close());
   await core.call('connect', { profile: 'local' });
@@ -73,7 +79,7 @@ test('MCP initialize exposes instructions, gemini-ovo://guide resource, and prom
   const rev = Number(/\brev="(\d+)"/.exec(baseline.runtime_state)[1]);
   const opts = { stateAck: { epoch: core.epoch, rev, anchor_rev: rev } };
   assert.match((await core.call('get_events', { wait_s: 0 }, opts)).runtime_state, /base_rev=/);
-  for (const text of [guideText, initRes.result.instructions]) {
+  for (const text of [guideText, slimGuideText, initRes.result.instructions]) {
     const recovery = /`(\w+)\((\{[^\n`]*"full_state"[^\n`]*\})\)`/.exec(text);
     assert.ok(recovery, 'Publish a runnable JSON recovery example');
     assert.match(text, /last processed event cursor/i, 'Guidance must instruct preserving the last processed event cursor');

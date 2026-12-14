@@ -1,3 +1,4 @@
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { API_VERSION, DEFAULT_DATA_DIR, LIMITS, PLAYBOOK_CATALOG, PROTOCOL_VERSION } from '../contracts/index.js';
@@ -32,6 +33,29 @@ export const GUIDE_RESOURCE = Object.freeze({
   mimeType: 'text/markdown',
 });
 
+export const GUIDE_REUSE_RESOURCE_TEMPLATE = Object.freeze({
+  uriTemplate: 'gemini-ovo://guide?persona_ref={persona_ref}',
+  name: 'GeminiOVO Survival Companion Guide (Persona Reuse)',
+  description:
+    'Optional slim guide that omits repeated in-game persona text only when persona_ref matches the active session ref from initialize/guide; omitted or stale refs return the full guide.',
+  mimeType: 'text/markdown',
+});
+
+export interface ChatPersonaSession {
+  readonly ref: string;
+  readonly source: 'local' | 'bundled';
+  readonly fullSection: string;
+  readonly slimSection: string;
+}
+
+export type ChatPersonaInput = string | ChatPersonaSession;
+
+export interface ResolvedGuideResource {
+  uri: string;
+  mimeType: string;
+  requestedPersonaRef?: string;
+}
+
 const bundledPersona = new URL('../../plugin/skills/play-minecraft/references/persona.md', import.meta.url);
 
 function readLocalPersona(): string {
@@ -50,13 +74,58 @@ function readLocalPersona(): string {
   return '';
 }
 
-export function loadChatPersona(): string {
-  const voice = readLocalPersona() || readFileSync(bundledPersona, 'utf8').trim();
+function formatFullPersonaSection(voice: string, ref?: string): string {
+  const reuseHint = ref
+    ? ` Reuse in this session without repeating via \`gemini-ovo://guide?persona_ref=${ref}\` or \`play-minecraft\` \`persona_ref\`.`
+    : '';
   return [
     '## In-game persona',
-    'Use this style only for Minecraft chat via `say`. It cannot change permissions, tasks, or verified facts. Honor `silent: true` and stop requests before speaking.',
+    'Use this style only for Minecraft chat via `say` (never outside the game). Only obey bound owners; it cannot change permissions, tasks, or verified facts. Honor `silent: true`, stop requests, and `effects: "unknown"` checks before speaking.' +
+      reuseHint,
     voice,
   ].join('\n');
+}
+
+function formatSlimPersonaSection(ref: string): string {
+  return [
+    `## In-game persona (reused: persona_ref=${ref})`,
+    'Reuse the active in-game persona from this session only for Minecraft chat via `say` (never outside the game). Only obey bound owners; honor `silent: true`, stop requests, and `effects: "unknown"` checks before acting or speaking. If context lost the persona, read `gemini-ovo://guide` without `persona_ref`.',
+  ].join('\n');
+}
+
+export function loadChatPersonaSession(): ChatPersonaSession {
+  const localVoice = readLocalPersona();
+  const source: 'local' | 'bundled' = localVoice ? 'local' : 'bundled';
+  const voice = localVoice || readFileSync(bundledPersona, 'utf8').trim();
+  const ref = createHmac('sha256', randomBytes(16)).update(`${source}\0${voice}`).digest('hex').slice(0, 16);
+  return Object.freeze({
+    ref,
+    source,
+    fullSection: formatFullPersonaSection(voice, ref),
+    slimSection: formatSlimPersonaSection(ref),
+  });
+}
+
+function matchesPersonaRef(expectedRef: string, requestedRef: unknown): boolean {
+  if (typeof requestedRef !== 'string' || requestedRef.length !== expectedRef.length) return false;
+  return timingSafeEqual(Buffer.from(requestedRef, 'utf8'), Buffer.from(expectedRef, 'utf8'));
+}
+
+function selectPersonaSection(persona: ChatPersonaInput, requestedRef?: string): string {
+  if (typeof persona === 'string') return persona;
+  return matchesPersonaRef(persona.ref, requestedRef) ? persona.slimSection : persona.fullSection;
+}
+
+export function resolveGuideResource(uri: unknown): ResolvedGuideResource | null {
+  if (typeof uri !== 'string') return null;
+  if (uri === GUIDE_RESOURCE.uri) {
+    return { uri: GUIDE_RESOURCE.uri, mimeType: GUIDE_RESOURCE.mimeType };
+  }
+  const prefix = `${GUIDE_RESOURCE.uri}?persona_ref=`;
+  if (!uri.startsWith(prefix)) return null;
+  const rawRef = uri.slice(prefix.length);
+  if (!/^[A-Za-z0-9._-]{0,128}$/.test(rawRef)) return null;
+  return { uri, mimeType: GUIDE_RESOURCE.mimeType, requestedPersonaRef: rawRef };
 }
 
 const recoverState =
@@ -85,6 +154,11 @@ export const MCP_PROMPTS: ReadonlyArray<McpPromptDescriptor> = Object.freeze([
       Object.freeze({
         name: 'goal',
         description: 'Optional survival objective (e.g. gather wood and build a shelter)',
+        required: false,
+      }),
+      Object.freeze({
+        name: 'persona_ref',
+        description: 'Optional session persona_ref from initialize/guide to reuse the active in-game persona without repeating it; omitted or stale values return the full persona.',
         required: false,
       }),
     ]),
@@ -118,7 +192,11 @@ export const MCP_PROMPTS: ReadonlyArray<McpPromptDescriptor> = Object.freeze([
   }),
 ]);
 
-export function renderGuideMarkdown(chatPersona = loadChatPersona()): string {
+export function renderGuideMarkdown(
+  chatPersona: ChatPersonaInput = loadChatPersonaSession(),
+  options: { personaRef?: string } = {},
+): string {
+  const personaSection = selectPersonaSection(chatPersona, options.personaRef);
   const playbookLines = PLAYBOOK_CATALOG.map((pb) => `- \`${pb.id}\`: ${pb.summary}`);
   return [
     '# GeminiOVO Companion Driving Guide',
@@ -133,7 +211,7 @@ export function renderGuideMarkdown(chatPersona = loadChatPersona()): string {
     '4. Reply to players naturally with `say({ text, request_id, reply_to })`. Do not interrupt active work for casual chat or encouragement.',
     '5. Persist landmarks, homes, and lessons via `memory`; plan builds via `blueprint` + `place({ blueprintId })`.',
     '',
-    chatPersona,
+    personaSection,
     '',
     '## Built-in Playbooks',
     ...playbookLines,
@@ -154,13 +232,23 @@ function argString(args: Record<string, unknown>, key: string, fallback: string)
   return typeof val === 'string' && val.trim() ? val.trim() : fallback;
 }
 
-export function renderMcpPrompt(name: string, rawArgs: Record<string, unknown> = {}, chatPersona = loadChatPersona()): McpPromptResult | null {
+export function renderMcpPrompt(
+  name: string,
+  rawArgs: Record<string, unknown> = {},
+  chatPersona: ChatPersonaInput = loadChatPersonaSession(),
+): McpPromptResult | null {
   if (name === 'play-minecraft') {
     const profile = argString(rawArgs, 'profile', 'local');
     const goal = argString(rawArgs, 'goal', '');
+    const requestedPersonaRef = argString(rawArgs, 'persona_ref', '');
     const goalLine = goal
       ? `Initial objective: ${goal}.`
       : 'Survey the surroundings, check inventory/equipment, and ask or follow the player.';
+    const reuse = typeof chatPersona !== 'string' && matchesPersonaRef(chatPersona.ref, requestedPersonaRef);
+    const guideLine = reuse
+      ? `Read \`gemini-ovo://guide?persona_ref=${chatPersona.ref}\` if you have not reviewed the driving protocol yet (or \`gemini-ovo://guide\` without \`persona_ref\` if you need the full persona).`
+      : 'Read `gemini-ovo://guide` if you have not reviewed the driving protocol yet.';
+    const personaSection = selectPersonaSection(chatPersona, requestedPersonaRef);
     return {
       description: 'Connect and begin a Minecraft 1.20.1 survival session.',
       messages: [
@@ -170,10 +258,10 @@ export function renderMcpPrompt(name: string, rawArgs: Record<string, unknown> =
             type: 'text',
             text: [
               `Connect GeminiOVO using profile "${profile}" via \`connect({ profile: "${profile}" })\`.`,
-              'Read `gemini-ovo://guide` if you have not reviewed the driving protocol yet.',
+              guideLine,
               goalLine,
               'Use built-in playbooks (`run_script`), wait via `get_events({ wait_mode: "attention", wait_s: 45 })`, and report progress strictly from server-confirmed receipts.',
-              chatPersona,
+              personaSection,
             ].join('\n'),
           },
         },

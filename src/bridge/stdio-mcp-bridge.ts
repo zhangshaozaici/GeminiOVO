@@ -11,7 +11,16 @@ import {
   normalizeError,
   type PlaybookCatalogDescriptor,
 } from '../contracts/index.js';
-import { GUIDE_RESOURCE, MCP_INSTRUCTIONS, MCP_PROMPTS, loadChatPersona, renderGuideMarkdown, renderMcpPrompt } from './guide.js';
+import {
+  GUIDE_RESOURCE,
+  GUIDE_REUSE_RESOURCE_TEMPLATE,
+  MCP_INSTRUCTIONS,
+  MCP_PROMPTS,
+  loadChatPersonaSession,
+  renderGuideMarkdown,
+  renderMcpPrompt,
+  resolveGuideResource,
+} from './guide.js';
 import type {
   BridgeTimingInput,
   CompactEnvelope,
@@ -100,7 +109,7 @@ export const METRICS_REPORT_RESOURCE=Object.freeze({
   description:'Agent-only visual Markdown diagnostic dashboard: KPIs, auto-detected anomalies, V5 primitive breakdown, blocker reasons, and recent job/issue traces.',
   mimeType:'text/markdown',
 });
-export { GUIDE_RESOURCE };
+export { GUIDE_RESOURCE, GUIDE_REUSE_RESOURCE_TEMPLATE };
 
 const PLAYBOOK_DETAIL_URI_PREFIX = 'gemini-ovo://playbooks/';
 const playbookDetailUri = (id: string): string => `${PLAYBOOK_DETAIL_URI_PREFIX}${id}`;
@@ -216,7 +225,7 @@ function parseRuntimeStateAttrs(text: unknown) {
 const DEFAULT_MAX_IN_FLIGHT = 16;
 
 export class StdioMcpBridge {
-  private readonly chatPersona = loadChatPersona();
+  private readonly chatPersona = loadChatPersonaSession();
   client: BridgeClientLike | undefined;
   diagnostics: DiagnosticStream | null;
   desktopCompact: boolean;
@@ -312,7 +321,7 @@ export class StdioMcpBridge {
       return { reply:result({ protocolVersion:reqVer,
         capabilities:{ tools:{},resources:{},prompts:{} },
         serverInfo:{ name:'gemini-ovo',version:serverVersion },
-        instructions:MCP_INSTRUCTIONS + '\n\n' + this.chatPersona }) };
+        instructions:MCP_INSTRUCTIONS + '\n\n' + this.chatPersona.fullSection }) };
     }
     if (this.phase!=='ready') return { reply:failure(id,-32002,'Initialize the MCP session first.') };
     if (method==='tools/list') return { reply:result({ tools:MCP_TOOLS.map(({ name,description,inputSchema })=>({ name,description,inputSchema })) }) };
@@ -341,20 +350,28 @@ export class StdioMcpBridge {
       };
     }
     if (method==='resources/templates/list') {
-      return { reply:result({ resourceTemplates:[PLAYBOOK_RESOURCE_TEMPLATE] }) };
+      return { reply:result({ resourceTemplates:[PLAYBOOK_RESOURCE_TEMPLATE, GUIDE_REUSE_RESOURCE_TEMPLATE] }) };
     }
     if (method==='resources/read') {
-      const playbookResource=resolvePlaybookResource(params.uri);
-      const resource=params.uri===GUIDE_RESOURCE.uri
-        ? GUIDE_RESOURCE
-        : params.uri===METRICS_RESOURCE.uri
+      const guideResource=resolveGuideResource(params.uri);
+      const playbookResource=guideResource ? null : resolvePlaybookResource(params.uri);
+      const resource=guideResource
+        ?? (params.uri===METRICS_RESOURCE.uri
           ? METRICS_RESOURCE
           : params.uri===METRICS_REPORT_RESOURCE.uri
             ? METRICS_REPORT_RESOURCE
-            : playbookResource;
+            : playbookResource);
       if (!resource || this.pending.has(id)) return { reply:failure(id,-32602,'Invalid resource URI or duplicate request id.') };
-      if (resource.uri===GUIDE_RESOURCE.uri) {
-        return { reply:result({ contents:[{ uri:resource.uri,mimeType:resource.mimeType,text:renderGuideMarkdown(this.chatPersona) }] }) };
+      if (guideResource) {
+        return {
+          reply:result({
+            contents:[{
+              uri:guideResource.uri,
+              mimeType:guideResource.mimeType,
+              text:renderGuideMarkdown(this.chatPersona, { personaRef:guideResource.requestedPersonaRef }),
+            }],
+          }),
+        };
       }
       const controller=new AbortController(), reqState: PendingRequestState = { controller,canceled:false,instance:this.client?.daemonInstanceId ?? null };
       this.pending.set(id,reqState);
