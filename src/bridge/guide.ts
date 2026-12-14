@@ -59,7 +59,8 @@ export function loadChatPersona(): string {
   ].join('\n');
 }
 
-const recoverState = 'Missing state anchor? Call `get_events({"after":0,"wait_s":0,"full_state":true})` with your last processed cursor as `after`.';
+const recoverState =
+  'Missing state anchor? Call `get_events({"after":0,"wait_s":0,"full_state":true})` with `after` set to your last processed event cursor (do not reset to `0` or skip unread owner messages).';
 
 export const MCP_INSTRUCTIONS = [
   'GeminiOVO drives a local Minecraft Java 1.20.1 pure-survival companion via server-confirmed receipts.',
