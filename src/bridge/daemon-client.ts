@@ -981,8 +981,8 @@ export class DaemonClient {
       try {
         const res = await this.post(path, payload, signal);
         if (keyId) this.dispatchedKeys.delete(keyId);
-        // Trim locally buffered acknowledgements strictly after Daemon HTTP 200 confirmation.
-        if (sentReceipts && this.daemonInstanceId === instance) {
+        // Trim locally buffered acknowledgements strictly after Daemon HTTP 200 confirmation on the same attachment.
+        if (sentReceipts && this.sessionGen === gen && this.daemonInstanceId === instance) {
           const ackedSet = new Set(sentReceipts.map((r) => `${r.daemon_instance_id}|${r.job_id}|${r.final_event_seq}`));
           for (const key of ackedSet) {
             this._confirmedReceipts.add(key);
@@ -994,7 +994,7 @@ export class DaemonClient {
             (r) => !ackedSet.has(`${r.daemon_instance_id}|${r.job_id}|${r.final_event_seq}`),
           );
         }
-        if (sentQuerySeqs && this.daemonInstanceId === instance) {
+        if (sentQuerySeqs && this.sessionGen === gen && this.daemonInstanceId === instance) {
           for (const seq of sentQuerySeqs) {
             this.deliveredQuerySeqs.delete(seq);
             this._confirmedQuerySeqs.add(seq);

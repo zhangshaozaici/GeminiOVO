@@ -15,9 +15,11 @@ import type { DriverOperationHandle, MineflayerDriverHost } from '../driver-type
 import {
   asArray,
   asFiniteNumber,
+  asForegroundRetreatKind,
   asRecord,
   asString,
   type EntityLike,
+  type ForegroundRetreatKind,
   type OperationContextLike,
   type UnknownRecord,
   type Vec3Like,
@@ -105,8 +107,19 @@ export function executeMove(
   const workRec = asRecord(args.work);
   const workTargets = asArray(workRec?.targets);
   const opTarget = workTargets?.[0] ?? args.to ?? args.near;
+  const isReflexMove = Boolean(ctx?.isReflex || ctx?.jobId === 'reflex');
+  const explicitRetreat: ForegroundRetreatKind | null = isReflexMove
+    ? null
+    : (args.awayFrom != null
+        ? 'escape'
+        : (args.surface != null && args.surface !== false
+            ? 'surface'
+            : asForegroundRetreatKind(ctx?.foregroundRetreat)));
+  const opCtx = explicitRetreat && ctx?.foregroundRetreat !== explicitRetreat
+    ? { ...ctx, foregroundRetreat: explicitRetreat }
+    : ctx;
 
-  return driver.operation(ctx, async (op: DriverOperationHandle) => {
+  return driver.operation(opCtx, async (op: DriverOperationHandle) => {
     const { bot, guard } = op;
     op._trackMutationOnly = true;
     const started = performance.now();
@@ -188,6 +201,10 @@ export function executeMove(
       } else if (args.work) {
         goal = Goals.work(args.work as WorkGoalArgs, routeMode);
       } else if (args.surface) {
+        const dim = driver.dimension?.() ?? bot.game?.dimension;
+        if (dim === 'the_nether' || dim === 'minecraft:the_nether') {
+          return { status: 'blocked', reached: false, pos: startPos, distance: null, edits: { broken: 0, placed: 0, opened: 0 }, effects: FX.CONFIRMED, dispatch: 'notSent', wholeCallNotSent: true, reason: 'surface_unsupported_in_nether', timing: timing() };
+        }
         goal = Goals.surface(args.surface as JourneyGoalSpec | boolean);
       } else if (args.level) {
         goal = Goals.level(args.level as JourneyGoalSpec);
@@ -381,10 +398,10 @@ export function executeMove(
           const destX = asFiniteNumber(destRef?.x) ?? startPos.x;
           const destZ = asFiniteNumber(destRef?.z) ?? startPos.z;
           // An estimated ascent sets the time budget, never a required relay altitude.
-          const destY = asFiniteNumber(args.surface && 'guideY' in goal ? goal.guideY?.(startPos) : destRef?.y);
+          const destY = asFiniteNumber(args.surface && 'guideY' in goal ? goal.guideY?.(startPos, driver.terrain?.()) : destRef?.y);
           const levelY = asFiniteNumber(levelRec?.y);
           const dh = destRef && startPos ? Math.hypot(destX - startPos.x, destZ - startPos.z) : 0;
-          const dv = destRef && destY !== null && startPos ? Math.abs(destY - startPos.y) : (levelY !== null && startPos ? Math.abs(levelY - startPos.y) : 0);
+          const dv = destY !== null && startPos ? Math.abs(destY - startPos.y) : (levelY !== null && startPos ? Math.abs(levelY - startPos.y) : 0);
           const defaultTimeout = hazard ? 4000 : (args.to || args.level || args.surface || args.overland ? estimateJourneyTimeoutMs(dh, dv) : 30000);
           r = (await driver.runNavigation(boundedGoal, spec, deriveOperationContext(op, {
             timeoutMs: asFiniteNumber(args.timeoutMs) ?? defaultTimeout,

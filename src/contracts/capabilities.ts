@@ -36,6 +36,7 @@ export function validateJourneyGoal(kind: 'surface' | 'level' | 'overland', raw:
   if (kind === 'surface') {
     rejectUnknownKeys(raw, ['minY', 'skyClearance'], kind);
     if (raw.minY !== undefined) assertNumberRange(raw.minY, 'surface.minY', -64, 320);
+    // Validated and preserved for contract compatibility; currently unread by Goals.surface/openSky.
     if (raw.skyClearance !== undefined) assertNumberRange(raw.skyClearance, 'surface.skyClearance', 0, 384);
     return { ...raw };
   }

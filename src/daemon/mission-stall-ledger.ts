@@ -11,6 +11,11 @@ import {
   type NormalizedError,
 } from '../contracts/index.js';
 import {
+  attachInternalUnconfirmedEvidence,
+  canonicalUnconfirmedKey,
+  hasUnconfirmedEvidence,
+} from '../runner/index.js';
+import {
   GENERIC_ITEM_CONFIRMED_KEYS,
   ITEM_OBJECTIVE_PLAYBOOKS,
   buildStallFingerprint,
@@ -159,17 +164,16 @@ export function clearStallEntry(
   }
 }
 
-function recordMissionUnconfirmed(ms: MissionState, items: unknown): void {
-  if (items === undefined || items === null) return;
-  const list = Array.isArray(items) ? items : [items];
-  for (const item of list) {
-    const k = JSON.stringify(item);
-    if (!ms.unconfirmedSeen.has(k)) {
-      ms.unconfirmedSeen.add(k);
-      if (ms.aggUnconfirmed.length < 8) ms.aggUnconfirmed.push(item);
-      if (ms.checkpoint.uncertain.length < 8) ms.checkpoint.uncertain.push(item);
-    }
-  }
+function recordMissionUnconfirmed(ms: MissionState, source: unknown, { isContainer = false } = {}): void {
+  if (source === undefined || source === null) return;
+  if (isContainer) ms.unconfirmedLedger.addFromContainer(source);
+  else ms.unconfirmedLedger.add(source);
+  const sample = ms.unconfirmedLedger.sampleItems();
+  ms.aggUnconfirmed.length = 0;
+  ms.aggUnconfirmed.push(...sample);
+  ms.checkpoint.uncertain.length = 0;
+  ms.checkpoint.uncertain.push(...sample);
+  for (const item of sample) ms.unconfirmedSeen.add(canonicalUnconfirmedKey(item));
 }
 
 export function buildMissionAggregatedResult(
@@ -195,27 +199,28 @@ export function buildMissionAggregatedResult(
     returned_chars: ms.aggReturnedCharsTruncated,
   };
   const hasDiagnosticReasons = Object.keys(ms.aggDiagnosticReasons).length > 0;
+  const hasUnconfirmed = !ms.unconfirmedLedger.isEmpty;
   const hasProgress =
     Object.keys(ms.checkpoint.confirmed).length > 0 ||
     ms.checkpoint.remaining !== undefined ||
     (!clearSolvedBlocker && Boolean(ms.aggFirstBlocker)) ||
-    ms.aggUnconfirmed.length > 0 ||
+    hasUnconfirmed ||
     hasDiagnosticReasons;
   const progressSummary: SegmentProgress | null = hasProgress
     ? {
         ...(Object.keys(ms.checkpoint.confirmed).length && { confirmed: { ...ms.checkpoint.confirmed } }),
         ...(ms.checkpoint.remaining !== undefined && { remaining: ms.checkpoint.remaining }),
         ...(!clearSolvedBlocker && ms.aggFirstBlocker ? { first_blocker: ms.aggFirstBlocker } : {}),
-        ...(ms.aggUnconfirmed.length && {
-          unconfirmed: [...ms.aggUnconfirmed],
-          unconfirmed_count: ms.unconfirmedSeen.size,
-        }),
+        ...ms.unconfirmedLedger.project(),
         ...(ms.lastSegProgress?.recovered_blocked && {
           recovered_blocked: { ...ms.lastSegProgress.recovered_blocked },
         }),
         ...(hasDiagnosticReasons && { diagnostic_reasons: { ...ms.aggDiagnosticReasons } }),
       }
     : null;
+  if (progressSummary && hasUnconfirmed) {
+    attachInternalUnconfirmedEvidence(progressSummary, ms.unconfirmedLedger.internalSnapshot());
+  }
 
   const out: SegmentResult = {
     state: state ?? J.ERROR,
@@ -394,7 +399,7 @@ export function buildPrimaryMissionSegment(ms: MissionState): MissionSegment {
 
 export function completeMissionStock(ms: MissionState, retObj: PlaybookReturnObject = {}): SegmentResult {
   ms.onVerified?.();
-  if (ms.aggEffects === FX.PARTIAL && ms.aggUnconfirmed.length === 0 && !ms.objectiveState?.unresolvedDispatch) {
+  if (ms.aggEffects === FX.PARTIAL && ms.unconfirmedLedger.isEmpty && !ms.objectiveState?.unresolvedDispatch) {
     ms.aggEffects = FX.CONFIRMED;
   }
   const { reason: _reason, decision: _decision, continue: _more, escalation: _escalation, ...fields } = retObj;
@@ -456,7 +461,7 @@ export function mergeMissionSegmentOutput(
       !segRes.error &&
       segRes.effects !== FX.UNKNOWN &&
       ms.aggEffects !== FX.UNKNOWN &&
-      ms.aggUnconfirmed.length === 0 &&
+      ms.unconfirmedLedger.isEmpty &&
       !stderrMerge.hasHardDiagnostic &&
       segHasRecoverableDiagnostic,
   );
@@ -546,8 +551,8 @@ export function mergeMissionSegmentOutput(
   }
   if (segRes.progress) ms.lastSegProgress = segRes.progress;
 
-  recordMissionUnconfirmed(ms, segRes.progress?.unconfirmed);
-  recordMissionUnconfirmed(ms, retObj?.unconfirmed);
+  if (segRes.progress) recordMissionUnconfirmed(ms, segRes.progress, { isContainer: true });
+  if (retObj) recordMissionUnconfirmed(ms, retObj, { isContainer: true });
   if (segRes.progress?.first_blocker && !ms.aggFirstBlocker) ms.aggFirstBlocker = segRes.progress.first_blocker;
   return { segConfirmedGain, segRemainingDropped, unbackedZeroRemaining };
 }
@@ -560,7 +565,7 @@ export function handleCleanPrimaryCompletion(
   segDispatchUnknown: boolean,
 ): SegmentResult {
   if (ms.aggEffects !== FX.UNKNOWN) ms.onVerified?.();
-  if (ms.aggEffects === FX.PARTIAL && ms.aggUnconfirmed.length === 0 && !segDispatchUnknown && !ms.objectiveState?.unresolvedDispatch) {
+  if (ms.aggEffects === FX.PARTIAL && ms.unconfirmedLedger.isEmpty && !segDispatchUnknown && !ms.objectiveState?.unresolvedDispatch) {
     ms.aggEffects = FX.CONFIRMED;
   }
   const isItemObjective = Boolean(ms.invocation.playbook && ITEM_OBJECTIVE_PLAYBOOKS.has(ms.invocation.playbook));
@@ -670,7 +675,7 @@ export function createSegmentDispatchObserver(
     if (!resRec) return;
     if (
       classifyReceipt(toClassifiableReceipt(resRec)).isUnknown ||
-      (Array.isArray(resRec.unconfirmed) ? resRec.unconfirmed.length > 0 : resRec.unconfirmed != null)
+      hasUnconfirmedEvidence(resRec)
     ) {
       state.unknown = true;
       return;
@@ -738,7 +743,7 @@ export function measureHostSegmentProgress(
     !dispatchState.unknown &&
       segRes.effects !== FX.UNKNOWN &&
       ms.aggEffects !== FX.UNKNOWN &&
-      ms.aggUnconfirmed.length === 0 &&
+      ms.unconfirmedLedger.isEmpty &&
       (dispatchState.itemGain || dispatchState.routeProgress || hostPoseMoved || hostInvGain),
   );
 }

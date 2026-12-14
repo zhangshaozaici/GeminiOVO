@@ -1142,7 +1142,7 @@ function journeyGoal(kind: 'surface' | 'level' | 'overland', spec: JourneyGoalSp
     : undefined;
   const matchesCell = (p: GoalStance, t: GoalTerrainLike | undefined, feet: GoalVec3) =>
     horizontalMatch(feet) && yGap(p) <= 1e-6 && dryStance(p, t) &&
-    !(surface && (t?.bot?.game?.dimension === 'the_nether' || t?.bot?.game?.dimension === 'minecraft:the_nether')) &&
+    !(surface && /^(minecraft:)?the_nether$/.test(t?.bot?.game?.dimension ?? t?.source?.game?.dimension ?? t?.source?.session?.bot?.game?.dimension ?? t?.source?.dimension?.() ?? '')) &&
     (!surface || spec.minY === undefined || p.y >= minY) &&
     (!(surface || overland) || openSky(p, t, skyCache));
   const guideY = (p: GoalVec3, t?: GoalTerrainLike): number | undefined => {

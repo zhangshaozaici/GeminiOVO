@@ -4,7 +4,7 @@ import {
   ERROR_CODES as E,
   LIMITS,
 } from '../contracts/index.js';
-import { DiagnosticLedger } from '../runner/index.js';
+import { DiagnosticLedger, UnconfirmedEvidenceCollector } from '../runner/index.js';
 import {
   captureTransfer,
   cloneJsonSafe,
@@ -208,6 +208,7 @@ export function initMissionState(
     lastSegProgress: null,
     aggUnconfirmed: [],
     unconfirmedSeen: new Set<string>(),
+    unconfirmedLedger: new UnconfirmedEvidenceCollector(),
     aggPhases: { action_gaps_ms: [] },
     firstForkRecorded: false,
     primarySegments: 0,
