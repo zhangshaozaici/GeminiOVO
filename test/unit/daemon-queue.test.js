@@ -735,3 +735,84 @@ test('MCP Bridge + PrivateHttpServer forward plan_id, attention wait_mode, and i
   assert.equal(stops, 2);
   assert.equal(core.stopLatch.halted, false);
 });
+
+test('owner casual chat does not interrupt active jobs, stranger commands are ignored, and explicit owner stop engages stop-lock', async (t) => {
+  const { body, core } = await makeQueueDaemon(t, { syncWaitMs: 20 });
+  const entered1 = Promise.withResolvers();
+  const release1 = Promise.withResolvers();
+  t.after(() => release1.resolve());
+  const origExec = body.execute.bind(body);
+  let callNum = 0;
+  const entered2 = Promise.withResolvers();
+  const release2 = Promise.withResolvers();
+  t.after(() => release2.resolve());
+  body.execute = async (id, args, ctx) => {
+    if (id !== 'mc.use') return origExec(id, args, ctx);
+    callNum++;
+    if (callNum === 1) {
+      entered1.resolve(ctx);
+      await release1.promise;
+      return { status: 'ok', effects: FX.CONFIRMED };
+    }
+    entered2.resolve(ctx);
+    await Promise.race([
+      release2.promise,
+      new Promise((resolve) => ctx.signal.addEventListener('abort', resolve, { once: true })),
+    ]);
+    return { status: 'stopped', reason: 'interrupted', effects: FX.CONFIRMED, dispatch: 'notSent' };
+  };
+
+  // 1. Casual owner chat and untrusted stranger commands never soft-yield or halt an active job.
+  const firstRun = core.call('run_script', { code: "await mc.use({ via: 'held' }); return 'done';", request_id: 'chat-ok-1' });
+  const ctx1 = await entered1.promise;
+  const job1 = core.active;
+  body.playerChat('Alex', '今天天气真好呀');
+  body.playerChat('Alex', '辛苦啦');
+  body.playerChat('Griefer', '停手');
+  body.playerChat('Griefer', '先别挖了，回家');
+  assert.equal(Boolean(job1.yieldRequested), false);
+  assert.equal(job1.stopping, false);
+  assert.equal(ctx1.softYieldSignal.aborted, false);
+  assert.equal(ctx1.signal.aborted, false);
+  assert.equal(core.stopLatch.halted, false);
+  release1.resolve();
+  await firstRun;
+  const done1 = await job1.done;
+  assert.equal(done1.state, 'ok');
+  assert.equal(done1.returned, 'done');
+
+  // 2. Explicit owner stop phrase engages stop-lock, hard-aborts active lease, clears queued jobs, and blocks unacked starts.
+  const secondRun = core.call('run_script', { code: "await mc.use({ via: 'held' });", request_id: 'halt-active' });
+  const ctx2 = await entered2.promise;
+  const job2 = core.active;
+  await secondRun;
+  const queued = await core.call('run_script', { code: 'return 1;', request_id: 'halt-queued', queue_mode: 'append' });
+  assert.equal(queued.state, 'queued');
+
+  const beforeStop = core.events.seq;
+  body.playerChat('Alex', '停手');
+  const stopEvent = core.events.read(beforeStop).events.find((e) => e.type === 'query' && e.owner_intent === 'stop');
+  const haltEvent = core.events.read(beforeStop).events.find((e) => e.type === 'owner_halt');
+  assert.ok(stopEvent, 'stop query event recorded');
+  assert.ok(haltEvent && haltEvent.query_seq === stopEvent.seq, 'owner_halt event recorded');
+  assert.equal(core.stopLatch.halted, true);
+  assert.equal(core.stopLatch.haltOrigin, 'owner_chat');
+  assert.equal(core.stopLatch.haltQuerySeq, stopEvent.seq);
+  assert.equal(ctx2.signal.aborted, true);
+  assert.equal(core.jobQueue.length, 0);
+  const done2 = await job2.done;
+  assert.equal(done2.state, 'stopped');
+
+  // Stop-lock survives respawn and blocks unacknowledged run_script calls.
+  core.stopLatch.onLifecycle('respawn');
+  assert.equal(core.stopLatch.halted, true);
+  await assert.rejects(
+    core.call('run_script', { code: 'return 2;', request_id: 'blocked-after-halt' }),
+    (err) => err instanceof ContractError && err.code === E.INTERRUPTED && err.details?.reason === 'owner_halt_unacknowledged' && err.details?.halt_query_seq === stopEvent.seq,
+  );
+
+  // Explicit acknowledgment via processed_after allows a subsequent script.
+  const resumed = await core.call('run_script', { code: 'return 3;', request_id: 'acked-after-halt', processed_after: stopEvent.seq });
+  assert.equal(resumed.state, 'ok');
+  assert.equal(resumed.returned, 3);
+});

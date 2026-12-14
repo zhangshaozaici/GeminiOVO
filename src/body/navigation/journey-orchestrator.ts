@@ -189,12 +189,17 @@ export class JourneyOrchestrator {
     let reflexPausedMs = 0, reflexPauseCount = 0;
     const effectiveNow = () => this.now() - reflexPausedMs - Math.max(0, this.getPausedMs() - baseExternalPaused);
     const totalEdits: JourneyEdits = { broken: 0, placed: 0, opened: 0 };
+    const hasTotalEdits = () => Boolean(totalEdits.broken || totalEdits.placed || totalEdits.opened);
     const totalTiming: JourneyTiming = { searchMs: 0, execMs: 0, totalMs: 0, firstInputMs: null };
     const maxBreakTotal = typeof args.maxBreak === 'number' && Number.isFinite(args.maxBreak) ? args.maxBreak : (args.route === 'safe' ? 0 : (args.surface || args.level ? 128 : 32));
     const maxPlaceTotal = typeof args.maxPlace === 'number' && Number.isFinite(args.maxPlace) ? args.maxPlace : (args.route === 'safe' ? 0 : (args.surface || args.level ? 64 : 32));
-    const wrap = (r: JourneyLegResult | null, override?: Partial<JourneyLegResult>): JourneyLegResult => ({
-      ...(r ?? {}), ...(override ?? {}), edits: { ...totalEdits }, timing: { ...totalTiming, totalMs: Math.max(0, this.now() - startedAt) },
-    });
+    const wrap = (r: JourneyLegResult | null, override?: Partial<JourneyLegResult>): JourneyLegResult => {
+      const out: JourneyLegResult = {
+        ...(r ?? {}), ...(override ?? {}), edits: { ...totalEdits }, timing: { ...totalTiming, totalMs: Math.max(0, this.now() - startedAt) },
+      };
+      if (!out.reached && out.effects !== 'unknown' && hasTotalEdits()) out.effects = 'partial';
+      return out;
+    };
     const metricFor = (pos: JourneyVec3Like | null | undefined): number => {
       if (!pos) return Infinity;
       if (args.to) return distance(pos, args.to);
@@ -227,6 +232,7 @@ export class JourneyOrchestrator {
       }
       if (proof.isUnknown) return wrap(r, { reached: false, effects: 'unknown' });
       if (isFinalLeg && r?.reached) return wrap(r, { effects: 'confirmed' });
+      if (interrupted()) return wrap(r, { reached: false, reason: 'interrupted', pos: this.getPos() ?? r?.pos ?? cur, effects: hasTotalEdits() ? 'partial' : 'confirmed' });
       if (isReflexPause) { if (++reflexPauseCount <= MAX_REFLEX_PAUSES) { leg--; continue; } return wrap(r); }
       const afterPos = r?.pos ?? this.getPos() ?? cur, curMetric = metricFor(afterPos);
       if (oscillation.record(afterPos, curMetric, totalEdits.broken + totalEdits.placed + totalEdits.opened).oscillating) {
