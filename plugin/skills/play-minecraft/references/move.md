@@ -2,6 +2,8 @@
 
 # Camera aim, keyboard controls, and movement
 
+[API index](api-index.md) · [Full reference](api.md) · [Error codes](api.md#error-codes)
+
 Read capabilities may run concurrently with `Promise.all(...)`. Write capabilities acquire the single body write slot serially.
 
 ### `mc.look` (write)
@@ -60,3 +62,20 @@ Navigate to a point, reach band, work face or journey goal, or retreat. Safe all
 - `leash` (`{ pos: Point, radius: number }`, optional, default=undefined): Optional anchor leash sphere { pos, radius } constraining movement within radius (0.5..256).
 - `timeoutMs` (`number`, optional, default=undefined): Optional navigation timeout in ms (1000..120000); omit for distance-based estimate / 30s default.
 - Returns: `{ status, reached, pos, distance, edits, effects, reason?, diagnosis?, frontier?, retryOn?, selected?, coveredIds? }`
+
+## Nested Schemas
+
+- **Coords**: `Pos` = `{ x, y, z }` (int); `Point` = `{ x, y, z }` (float).
+- **Journey goals (`mc.move`)**: `surface`, `level`, and `overland` are mutually exclusive with `to`, `near`, `entityId`, `awayFrom`, and `work`; explicit `maxBreak: 0` / `maxPlace: 0` preserves zero-edit navigation.
+
+## Examples
+
+```js
+// 1. Safe move to a point with zero block edits
+await mc.move({ to: { x: 4, y: 64, z: 2 }, route: "safe", maxBreak: 0, maxPlace: 0 });
+// 2. Reach dry open-sky surface from underground
+await mc.move({ surface: { minY: 60 }, route: "wilderness", maxBreak: 16, maxPlace: 8 });
+// 3. Aim at a world point and hold sneak briefly
+await mc.look({ to: { x: 4, y: 64, z: 2 }, instant: true });
+await mc.control({ action: "sneak", active: true, durationMs: 400 });
+```

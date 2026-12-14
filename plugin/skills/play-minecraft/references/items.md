@@ -2,6 +2,8 @@
 
 # Equipment, window slots/crafting, and item drops
 
+[API index](api-index.md) · [Full reference](api.md) · [Error codes](api.md#error-codes)
+
 Read capabilities may run concurrently with `Promise.all(...)`. Write capabilities acquire the single body write slot serially.
 
 ### `mc.equip` (write)
@@ -59,3 +61,24 @@ Cursor-safe slot ops, transfers, crafting/manual place_recipe, slot inspection, 
 - `windowId` (`number`, optional, default=undefined): Optional expected window ID fence.
 - `generation` (`number`, optional, default=undefined): Optional expected window generation fence.
 - Returns: `{ status, action?, changedSlots?, cursor?, closed?, crafted?, slots?, zones?, accepts?, effects, reason? }`
+
+## Nested Schemas
+
+- **`ItemRef`**: `{ epoch, containerRev, slot, itemId, windowId?, durability?, enchantSig?, nbtHash? }` (generation-bound exact item handle from `observe`).
+- **`WindowSnapshot` (`observe({ what: "window" })`)**: `{ epoch, windowGeneration, isPlayerInventory, id, type, title, slotCount, inventoryStart, inventoryStateStale, properties, containerSlots, playerSlots, craftingSlots, armorSlots, cursor }`. Use a player stack's `windowSlot` for window actions; verify transfers with `changedSlots`.
+
+## Examples
+
+```js
+// 1. Open furnace and move ore into input slot 0
+const opened = await mc.use({ via: "block", aim: { pos: { x: 1, y: 64, z: 2 } }, want: { window: true } });
+const win = await mc.observe({ what: "window" });
+const ore = win.playerSlots.find((slot) => slot.name === "raw_iron");
+if (ore && !win.isPlayerInventory && win.id === opened.window?.id) {
+  await mc.window({ action: "move", from: ore.windowSlot, to: 0, count: Math.min(8, ore.count), windowId: win.id, generation: win.windowGeneration });
+}
+// 2. Craft planks, equip a shield, and drop junk safely
+await mc.window({ action: "craft", item: "oak_planks", count: 2 });
+await mc.equip({ item: "shield", destination: "off-hand" });
+await mc.drop({ auto: true, stepAway: true, keepItems: ["torch"] });
+```
