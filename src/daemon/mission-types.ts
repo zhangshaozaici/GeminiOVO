@@ -1,5 +1,5 @@
 import type { NormalizedError } from '../contracts/index.js';
-import type { DiagnosticLedger } from '../runner/index.js';
+import type { DiagnosticLedger, UnconfirmedEvidenceCollector } from '../runner/index.js';
 import type { BlueprintManager, BlueprintSlicePlan } from './blueprint-manager.js';
 import type {
   BookState,
@@ -93,6 +93,8 @@ export interface SegmentProgress {
   first_blocker?: unknown;
   unconfirmed?: unknown;
   unconfirmed_count?: number;
+  unconfirmed_min_count?: number;
+  unconfirmed_count_exact?: boolean;
   recovered_blocked?: UnknownRecord;
   diagnostic_reasons?: Record<string, number>;
   [key: string]: unknown;
@@ -266,6 +268,7 @@ export interface MissionState {
   lastSegProgress: SegmentProgress | null;
   aggUnconfirmed: unknown[];
   unconfirmedSeen: Set<string>;
+  unconfirmedLedger: UnconfirmedEvidenceCollector;
   aggPhases: {
     action_gaps_ms: number[];
     fork_to_ready_ms?: number;

@@ -89,6 +89,9 @@ export interface ActionReceipt {
   fencedCells?: unknown[];
   wholeCallNotSent?: boolean;
   unconfirmed?: unknown;
+  unconfirmed_count?: number;
+  unconfirmed_min_count?: number;
+  unconfirmed_count_exact?: boolean;
   hasPendingMutation?: boolean;
   pendingWrite?: unknown;
   [key: string]: unknown;

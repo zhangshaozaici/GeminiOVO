@@ -6,10 +6,12 @@ import {
   LIMITS,
   PLAN_STATES as P,
   ContractError,
+  classifyReceipt,
   isValidPoint,
   mergeEffects,
   normalizeError,
 } from '../contracts/index.js';
+import { hasUnconfirmedEvidence } from '../runner/index.js';
 import { REVOKE_REASONS, withMutationEvidence, type BodyLease, type BodyWriteContext } from './action-arbiter.js';
 import { safeBodyDimension, safeBodyPos, safeHandItem } from './body-accessors.js';
 import type { DaemonExecutionState } from './daemon-host.js';
@@ -718,19 +720,31 @@ export function runJobExecution(
       }
       const detail = asRecord(asRecord(lease.lastWriteError)?.details);
       const isCleanYieldDetail = Boolean(yielded && detail?.reason === 'yielded_to_owner' && detail?.dispatch === 'notSent');
-      const detailMatters = Boolean(detail && !isCleanYieldDetail && (job.stopping || detail.effects === FX.UNKNOWN));
+      const detailUnknown = Boolean(
+        detail && (detail.effects === FX.UNKNOWN || classifyReceipt(detail).isUnknown || hasUnconfirmedEvidence(detail)),
+      );
+      const detailMatters = Boolean(detail && !isCleanYieldDetail && (job.stopping || detailUnknown));
+      const runnerHasUnconfirmed = hasUnconfirmedEvidence(runnerProgress);
       const includeProgress = Boolean(
-        detailMatters || result.state !== J.OK || result.effects !== FX.CONFIRMED || job.stopping || yielded,
+        detailMatters || result.state !== J.OK || result.effects !== FX.CONFIRMED || job.stopping || yielded || runnerHasUnconfirmed,
       );
       const bodyProgress = includeProgress ? buildCompactBodyProgress(detailMatters ? detail : null, runnerProgress) : null;
+      const bodyHasUnconfirmed = hasUnconfirmedEvidence(bodyProgress);
       if (detailMatters) {
         result = {
           ...result,
-          effects: host.arbiter.dirty ? FX.UNKNOWN : mergeEffects(asString(result.effects), asString(detail?.effects)),
+          effects:
+            host.arbiter.dirty || detailUnknown || bodyHasUnconfirmed
+              ? FX.UNKNOWN
+              : mergeEffects(asString(result.effects), asString(detail?.effects)),
           ...(bodyProgress ? { body_progress: bodyProgress } : {}),
         };
       } else if (bodyProgress) {
-        result = { ...result, body_progress: bodyProgress };
+        result = {
+          ...result,
+          ...(bodyHasUnconfirmed ? { effects: FX.UNKNOWN } : {}),
+          body_progress: bodyProgress,
+        };
       }
       if (bodyProgress || runnerProgress) {
         host.metrics.recordProgressReport(summarizeProgressMetrics(bodyProgress, runnerProgress));
