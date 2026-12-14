@@ -204,6 +204,8 @@ export function planReflexDefense(
   return { plan, kit, threats: plan.decision.snapshot.contacts };
 }
 
+export const FOREGROUND_RETREAT_DEFER_MIN_DIST = 2.5;
+
 export function shouldDeferToForegroundEscape(
   fgEscaping: boolean,
   plan: DefensePlanLike,
@@ -217,7 +219,7 @@ export function shouldDeferToForegroundEscape(
     (m, e) => (!isPlayerEntity(e) && !isNonCombatEntity(e) ? Math.min(m, distance(pos, e.pos)) : m),
     Infinity,
   );
-  return nearestThreatDist > 2.5;
+  return nearestThreatDist > FOREGROUND_RETREAT_DEFER_MIN_DIST;
 }
 
 export function applyReflexDefensePlan(

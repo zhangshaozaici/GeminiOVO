@@ -99,7 +99,7 @@ function runBruteForceNoEarlyExit(bot, opts, isCellUncertain = null) {
   return q.findBlocksSync(opts);
 }
 
-test('Ticket #34: early-exit clustering yields cooperatively and aborts on cancel, epoch bump, and dimension switch before scan finishes', async () => {
+test('Ticket #34: early-exit clustering yields cooperatively and aborts on cancel, epoch bump, and dimension switch before scan finishes', async (t) => {
   const stoneCol = makeSolidColumn(stoneId);
 
   // 1) Warm-up & sanity check on dense-r20-l1 (8192 cap with heap replacements)
@@ -113,9 +113,10 @@ test('Ticket #34: early-exit clustering yields cooperatively and aborts on cance
 
   // 2) Trigger cancel / epoch / dimension strictly MID early-exit clustering:
   //    Section 0 of radius=20 solid stone scans exactly 4096 cells; then Section 1 invokes
-  //    shouldEarlyExitClustersAsync on those 4096 matches. Observing >= 2 event-loop turns
-  //    while uncertainCalls stays frozen at 4096 proves cooperative yielding INSIDE early-exit
-  //    clustering before Section 1 scans a single block.
+  //    shouldEarlyExitClustersAsync on those 4096 matches. A deterministic virtual clock
+  //    scoped to each run guarantees cooperative yields INSIDE walkClusterGroups regardless
+  //    of CPU speed, and observing >= 2 event-loop turns while uncertainCalls stays frozen
+  //    at 4096 proves cooperative yielding + mid-cluster abort before Section 1 scans a block.
   for (const sc of [
     { kind: 'cancel', expectedCode: E.INTERRUPTED },
     { kind: 'epoch', expectedCode: E.EPOCH_STALE },
@@ -159,6 +160,11 @@ test('Ticket #34: early-exit clustering yields cooperatively and aborts on cance
     };
     setImmediate(watch);
 
+    let virtualNow = 100;
+    const nowMock = t.mock.method(performance, 'now', () => {
+      if (uncertainCalls === 4096) virtualNow += 0.25;
+      return virtualNow;
+    });
     try {
       await assert.rejects(
         () => h.arbiter.execute(h.lease, false, (ctx) =>
@@ -170,6 +176,7 @@ test('Ticket #34: early-exit clustering yields cooperatively and aborts on cance
         },
       );
     } finally {
+      nowMock.mock.restore();
       done = true;
       if (revokePromise) await revokePromise;
     }

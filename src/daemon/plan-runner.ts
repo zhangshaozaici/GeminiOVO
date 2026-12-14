@@ -16,6 +16,7 @@ import {
   normalizePipelineExpect,
   normalizeRunScriptInvocation,
 } from '../contracts/index.js';
+import { hasUnconfirmedEvidence } from '../runner/index.js';
 import { explicitPlaybookRetreatKind, type ActionArbiter, type BodyLease } from './action-arbiter.js';
 import { safeBodyDimension, safeSectionRev } from './body-accessors.js';
 import type { DaemonExecutionState, DaemonRuntimeView } from './daemon-host.js';
@@ -541,7 +542,7 @@ export class PlanRunner {
           !job.stopping &&
           !checkpoint.unresolvedDispatch &&
           !classifyReceipt(result).isUnknown &&
-          !result.unconfirmed &&
+          !hasUnconfirmedEvidence(result) &&
           !escalated &&
           !result.error &&
           (pausedInline ||
