@@ -165,7 +165,7 @@ async function launch() {
   return { rpc, rpcError, tool, hello };
 }
 
-async function catalog({ rpc, rpcError, hello }) {
+async function catalog({ rpc, rpcError, hello, tool }) {
   assert.ok(hello.instructions.includes('gemini-ovo://playbooks/summary'));
   assert.ok(hello.instructions.includes('gemini-ovo://playbooks/<id>'));
   assert.ok(hello.instructions.includes('gemini-ovo://playbooks'));
@@ -175,6 +175,9 @@ async function catalog({ rpc, rpcError, hello }) {
   assert.equal(tools.length, 9);
   const script = tools.find(t => t.name === 'run_script');
   assert.ok(script?.inputSchema.required.includes('request_id') && tools.some(t => t.name === 'memory'));
+  const statusTool = tools.find(t => t.name === 'status');
+  assert.deepEqual(Object.keys(statusTool?.inputSchema?.properties ?? {}).sort(), ['capabilities', 'job_id', 'metrics', 'plan_id']);
+  assert.equal(statusTool?.inputSchema?.additionalProperties, false);
 
   const { resources } = await rpc('resources/list');
   const fullUri = 'gemini-ovo://playbooks';
@@ -183,9 +186,56 @@ async function catalog({ rpc, rpcError, hello }) {
   assert.ok(resources.some(r => r.uri === summaryUri));
   const { resourceTemplates } = await rpc('resources/templates/list');
   assert.ok(resourceTemplates.some(tpl => tpl.uriTemplate === 'gemini-ovo://playbooks/{id}'));
+  assert.ok(resourceTemplates.some(tpl => tpl.uriTemplate === 'gemini-ovo://guide?persona_ref={persona_ref}'));
 
+  const bundledPersona = readFileSync(join(root, 'plugin/skills/play-minecraft/references/persona.md'), 'utf8').trim();
   const guideText = (await rpc('resources/read', { uri: 'gemini-ovo://guide' })).contents[0].text;
   assert.ok(guideText.includes(summaryUri) && guideText.includes('gemini-ovo://playbooks/<id>') && guideText.includes(fullUri));
+  assert.ok(hello.instructions.includes(bundledPersona) && guideText.includes(bundledPersona));
+  const personaRef = /gemini-ovo:\/\/guide\?persona_ref=([0-9a-f]{16})/.exec(hello.instructions)?.[1];
+  assert.ok(personaRef, 'Missing session persona_ref in initialize instructions');
+  const slimGuideUri = `gemini-ovo://guide?persona_ref=${personaRef}`;
+  const slimGuideRes = await rpc('resources/read', { uri: slimGuideUri });
+  assert.equal(slimGuideRes.contents[0].uri, slimGuideUri);
+  const slimGuideText = slimGuideRes.contents[0].text;
+  assert.equal(slimGuideText.includes(bundledPersona), false);
+  assert.ok(Buffer.byteLength(slimGuideText, 'utf8') < Buffer.byteLength(guideText, 'utf8'));
+  assert.match(slimGuideText, /bound owners?/i);
+  assert.match(slimGuideText, /silent:\s*true/i);
+  assert.match(slimGuideText, /effects:\s*"unknown"/i);
+  const staleGuideText = (await rpc('resources/read', { uri: 'gemini-ovo://guide?persona_ref=0000000000000000' })).contents[0].text;
+  assert.ok(staleGuideText.includes(bundledPersona), 'Stale persona_ref on guide must fall back to full persona');
+  for (const badGuideParams of [
+    { uri: 'gemini-ovo://guide?debug=1' },
+    { uri: `gemini-ovo://guide?persona_ref=${personaRef}&extra=1` },
+    { uri: 'gemini-ovo://guide/../playbooks' },
+  ]) {
+    await rpcError('resources/read', badGuideParams, -32602);
+  }
+
+  const baselineState = await tool('get_events', { wait_s: 0 });
+  assert.match(baselineState.runtime_state, /^<runtime_state /);
+  assert.doesNotMatch(baselineState.runtime_state, /base_rev=/);
+  const deltaState = await tool('get_events', { wait_s: 0 });
+  assert.match(deltaState.runtime_state, /base_rev=/);
+  for (const text of [hello.instructions, guideText, slimGuideText]) {
+    const recovery = /`(\w+)\((\{[^\n`]*"full_state"[^\n`]*\})\)`/.exec(text);
+    assert.ok(recovery, 'Missing runnable JSON state-recovery example');
+    assert.match(text, /last processed event cursor/i);
+    assert.match(text, /unread owner messages/i);
+    const args = JSON.parse(recovery[2]);
+    assert.equal(recovery[1], 'get_events');
+    assert.equal(args.wait_s, 0);
+    assert.equal(args.full_state, true);
+    const recovered = await tool(recovery[1], args);
+    assert.match(recovered.runtime_state, /^<runtime_state /);
+    assert.doesNotMatch(recovered.runtime_state, /base_rev=/);
+    assert.equal(recovered.job_id, undefined);
+  }
+  await tool('status', { full_state: true }, 'BAD_ARGUMENT');
+  const afterRecoveryStatus = await tool('status');
+  assert.equal(afterRecoveryStatus.active_job, null);
+  assert.equal(afterRecoveryStatus.queue_len, 0);
 
   const fullText = (await rpc('resources/read', { uri: fullUri })).contents[0].text;
   const full = JSON.parse(fullText);
@@ -239,6 +289,15 @@ async function catalog({ rpc, rpcError, hello }) {
 
   const { prompts } = await rpc('prompts/list');
   assert.ok(prompts.some(p => p.name === 'build-base'));
+  const playPromptDef = prompts.find(p => p.name === 'play-minecraft');
+  assert.ok(playPromptDef?.arguments?.some(arg => arg.name === 'persona_ref' && arg.required === false));
+  const fullPlayPrompt = (await rpc('prompts/get', { name: 'play-minecraft', arguments: { goal: 'build shelter' } })).messages[0].content.text;
+  assert.ok(fullPlayPrompt.includes(bundledPersona));
+  const slimPlayPrompt = (await rpc('prompts/get', { name: 'play-minecraft', arguments: { goal: 'build shelter', persona_ref: personaRef } })).messages[0].content.text;
+  assert.equal(slimPlayPrompt.includes(bundledPersona), false);
+  assert.ok(Buffer.byteLength(slimPlayPrompt, 'utf8') < Buffer.byteLength(fullPlayPrompt, 'utf8'));
+  const stalePlayPrompt = (await rpc('prompts/get', { name: 'play-minecraft', arguments: { goal: 'build shelter', persona_ref: '0000000000000000' } })).messages[0].content.text;
+  assert.ok(stalePlayPrompt.includes(bundledPersona));
   const plan = await rpc('prompts/get', { name: 'build-base', arguments: { style: 'villa' } });
   assert.match(plan.messages[0].content.text, /template: "villa"/);
   pass('catalog');

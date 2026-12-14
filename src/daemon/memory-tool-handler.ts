@@ -21,8 +21,12 @@ export interface MemoryToolContext extends DaemonRuntimeView {
   isClosed: () => boolean;
   isDisconnecting: () => boolean;
   getController: () => string | null;
-  processedAfter: Map<string, number>;
-  repliedQuerySeqs: Set<number>;
+  getProcessedAfter?: (client: string | null | undefined) => number;
+  hasRepliedQuery?: (seq: number) => boolean;
+  /** @deprecated Prefer `getProcessedAfter`; retained for backward compatibility with direct MemoryToolContext callers. */
+  processedAfter?: Map<string, number>;
+  /** @deprecated Prefer `hasRepliedQuery`; retained for backward compatibility with direct MemoryToolContext callers. */
+  repliedQuerySeqs?: Set<number>;
   memoryStore: MemoryStore;
   projectManager: ProjectManager;
   syncProfileAnchorsAndPolicy: (profile: string) => void;
@@ -113,10 +117,17 @@ export function syncLiveContainersToMemory(
 
 export function hasPendingOwnerDirective(ctx: MemoryToolContext, clientAckSeq = 0): boolean {
   const controller = ctx.getController();
-  const controllerAck = controller ? (ctx.processedAfter?.get?.(controller) ?? 0) : 0;
+  const controllerAck =
+    typeof ctx.getProcessedAfter === 'function'
+      ? ctx.getProcessedAfter(controller)
+      : controller
+        ? (ctx.processedAfter?.get?.(controller) ?? 0)
+        : 0;
   const ackSeq = Math.max(Number.isFinite(clientAckSeq) ? clientAckSeq : 0, controllerAck);
+  const isReplied = (seq: number) =>
+    typeof ctx.hasRepliedQuery === 'function' ? ctx.hasRepliedQuery(seq) : Boolean(ctx.repliedQuerySeqs?.has?.(seq));
   return ctx.events.rows.some(({ event }: { event: DaemonEventRecord }) => {
-    if (event.type !== 'query' || event.seq <= ackSeq || ctx.repliedQuerySeqs.has(event.seq)) return false;
+    if (event.type !== 'query' || event.seq <= ackSeq || isReplied(event.seq)) return false;
     const order = asString(event.owner_intent) ?? classifyOwnerOrder(asString(event.text) ?? '');
     return order === 'stop' || (order === 'directive' && event.local_answered !== true);
   });

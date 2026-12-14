@@ -66,6 +66,7 @@ const WINDOW_KEYS: ReadonlyArray<keyof DriverSessionWindow> = [
   'windowPropertyReceipt',
   'writeGeneration',
   'activeWrite',
+  'foregroundRetreats',
   'activeWindowClick',
   'activeSyncWindow',
   'allowSpawnSync',
@@ -383,6 +384,7 @@ function ensureSessionBuckets(
     windowPropertyReceipt: s.windowPropertyReceipt as number | undefined,
     writeGeneration: (s.writeGeneration as number | undefined) ?? 0,
     activeWrite: (s.activeWrite as DriverSessionWindow['activeWrite'] | undefined) ?? null,
+    foregroundRetreats: (s.foregroundRetreats as DriverSessionWindow['foregroundRetreats'] | undefined) ?? new Set(),
     activeWindowClick: (s.activeWindowClick as UnknownRecord | null | undefined) ?? null,
     activeSyncWindow: (s.activeSyncWindow as DriverSessionWindow['activeSyncWindow'] | undefined) ?? null,
     allowSpawnSync: Boolean(s.allowSpawnSync),
@@ -536,6 +538,7 @@ export function resetDriverSessionState(
     resetClearableField(combatState, 'relatedEntityIds', () => new Map());
   }
   resetClearableField(reflex, 'projectedPlaces', () => driver._createGeometrySetFacade());
+  resetClearableField(winState, 'foregroundRetreats', () => new Set());
   resetClearableField(lifecycle, 'warnings', () => new Map());
   resetClearableField(reflex, 'collectedBySelf', () => new Map());
   resetClearableField(reflex, 'collectedByOther', () => new Map());

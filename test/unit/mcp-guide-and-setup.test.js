@@ -66,21 +66,43 @@ test('MCP initialize exposes instructions, gemini-ovo://guide resource, and prom
   const guide = await rig.rpc('resources/read', { uri: GUIDE_RESOURCE.uri });
   const guideText = guide.result.contents[0].text;
   assert.match(guideText, /GeminiOVO Companion Driving Guide/);
+  const personaRefMatch = /gemini-ovo:\/\/guide\?persona_ref=([0-9a-f]{16})/.exec(initRes.result.instructions);
+  assert.ok(personaRefMatch, 'initialize must expose a session persona_ref for opt-in reuse');
+  const slimGuide = await rig.rpc('resources/read', { uri: `gemini-ovo://guide?persona_ref=${personaRefMatch[1]}` });
+  const slimGuideText = slimGuide.result.contents[0].text;
+  assert.match(slimGuideText, /GeminiOVO Companion Driving Guide/);
+  assert.ok(Buffer.byteLength(slimGuideText, 'utf8') < Buffer.byteLength(guideText, 'utf8'), 'opt-in slim guide must be smaller than full guide');
   const core = new DaemonCore({ body: new FakeBodyAdapter(), desktopCompact: true, tracePath: null, metricsPath: null, memoryDir: null });
   t.after(() => core.close());
+  await core.call('connect', { profile: 'local' });
   const baseline = await core.call('get_events', { wait_s: 0 });
   const rev = Number(/\brev="(\d+)"/.exec(baseline.runtime_state)[1]);
   const opts = { stateAck: { epoch: core.epoch, rev, anchor_rev: rev } };
   assert.match((await core.call('get_events', { wait_s: 0 }, opts)).runtime_state, /base_rev=/);
-  for (const text of [guideText, initRes.result.instructions]) {
+  for (const text of [guideText, slimGuideText, initRes.result.instructions]) {
     const recovery = /`(\w+)\((\{[^\n`]*"full_state"[^\n`]*\})\)`/.exec(text);
     assert.ok(recovery, 'Publish a runnable JSON recovery example');
+    assert.match(text, /last processed event cursor/i, 'Guidance must instruct preserving the last processed event cursor');
+    assert.match(text, /do not reset to `0`/i, 'Guidance must warn against resetting after to 0');
+    assert.match(text, /unread owner messages/i, 'Guidance must warn against skipping unread owner messages');
     const args = JSON.parse(recovery[2]);
+    assert.equal(recovery[1], 'get_events');
     assert.equal(args.wait_s, 0);
+    assert.equal(args.full_state, true);
+    const jobsBefore = core.jobs.size;
     const recovered = await core.call(recovery[1], args, opts);
     assert.match(recovered.runtime_state, /^<runtime_state /);
     assert.doesNotMatch(recovered.runtime_state, /base_rev=/);
+    assert.equal(recovered.job_id, undefined);
+    assert.equal(core.jobs.size, jobsBefore);
+    assert.equal(core.active, null);
   }
+  const toolsList = await rig.rpc('tools/list');
+  const statusTool = toolsList.result.tools.find((tool) => tool.name === 'status');
+  assert.deepEqual(Object.keys(statusTool.inputSchema.properties).sort(), ['capabilities', 'job_id', 'metrics', 'plan_id']);
+  assert.equal(statusTool.inputSchema.additionalProperties, false);
+  await assert.rejects(core.call('status', { full_state: true }), { code: 'BAD_ARGUMENT' });
+  await assert.rejects(core.call('status', { state_rev: 1 }), { code: 'BAD_ARGUMENT' });
   assert.match(guideText, /GEMINI_OVO_DAEMON_PORT/);
 
   const promptsList = await rig.rpc('prompts/list');

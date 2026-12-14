@@ -18,12 +18,14 @@ import {
 } from '../world/driver-helpers.js';
 import type {
   DriverActiveHold,
+  DriverActiveWriteLease,
   DriverOperationHandle,
   DriverSession,
   MineflayerDriverHost,
   Vec3Like,
 } from '../driver-types.js';
 import {
+  asForegroundRetreatKind,
   asNumber,
   asRecord,
   asString,
@@ -164,8 +166,25 @@ export function driverOperation<T = unknown>(
   const reflexIntent = ctx?.reflexIntent ?? null;
   const prevWrite = s.activeWrite;
   const tier = asNumber(ctx?.tier) ?? prevWrite?.tier ?? (isReflex ? (reflexHazard ? T.VITAL_ESCAPE : T.IDLE_AUTONOMY) : T.COGNITIVE_TASK);
-  const writeLease = { epoch, signal, tier, generation: ++s.writeGeneration };
+  const softYieldSignal = ctx?.softYieldSignal instanceof AbortSignal ? ctx.softYieldSignal : null;
+  const stopGeneration = asNumber(ctx?.stopGeneration) ?? driver.stopGeneration;
+  const rawRetreat = !isReflex && tier === T.COGNITIVE_TASK ? asForegroundRetreatKind(ctx?.foregroundRetreat) : null;
+  const writeLease: DriverActiveWriteLease = {
+    epoch,
+    signal,
+    softYieldSignal,
+    tier,
+    generation: ++s.writeGeneration,
+    stopGeneration,
+    dimension: bot.game?.dimension ?? s.dimension ?? null,
+    isReflex,
+    jobId: asString(ctx?.jobId),
+    foregroundRetreat: rawRetreat,
+  };
   s.activeWrite = writeLease;
+  if (rawRetreat) {
+    (s.foregroundRetreats ??= new Set()).add(writeLease);
+  }
   driver._cancelSmoothGaze(s);
   const wait = <W>(promise: Promise<W> | W) => {
     if (promise && typeof (promise as PromiseLike<W>).then === 'function') {
@@ -219,7 +238,10 @@ export function driverOperation<T = unknown>(
       if (signal.aborted) throw preserveOrAnnotateAbort(signal, op, err);
       throw err;
     })
-    .finally(() => { if (s.activeWrite === writeLease) s.activeWrite = prevWrite; });
+    .finally(() => {
+      if (rawRetreat) s.foregroundRetreats?.delete(writeLease);
+      if (s.activeWrite === writeLease) s.activeWrite = prevWrite;
+    });
   return driver.track(work);
 }
 
@@ -301,6 +323,7 @@ export async function driverStopControls(driver: DriverActionsHost) {
     session.buoyancyAllowedDuringDig = false;
     session.writeGeneration++;
     session.activeWrite = null;
+    session.foregroundRetreats?.clear();
   }
   if (session?.fallWater?.lease || driver.stopLatch?.halted) {
     session?.fallWater?.interrupt?.('controls_stopped');

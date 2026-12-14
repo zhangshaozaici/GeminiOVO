@@ -126,13 +126,14 @@ export interface TerrainSourceLike {
   blockAt?: (pos: Vec3Like, extraInfos?: boolean) => RawBlockInput | string | null | undefined;
   cells?: Map<string, unknown>;
   world?: WorldLike | null;
-  game?: { minY?: number; height?: number } | null;
+  game?: { minY?: number; height?: number; dimension?: string } | null;
+  dimension?: () => string | null | undefined;
   worldQuery?: { sectionIndex?: SectionIndexLike | null } | (() => { sectionIndex?: SectionIndexLike | null } | null) | null;
   session?: {
     bot?: {
       cells?: Map<string, unknown>;
       world?: WorldLike | null;
-      game?: { minY?: number; height?: number } | null;
+      game?: { minY?: number; height?: number; dimension?: string } | null;
     } | null;
     worldQuery?: { sectionIndex?: SectionIndexLike | null } | null;
   } | null;

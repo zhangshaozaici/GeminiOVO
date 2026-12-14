@@ -410,6 +410,7 @@ export interface AutonomyObservationBase {
   currentOwnerTier?: number | null;
   foregroundActive?: boolean;
   foregroundEating?: boolean;
+  deferToForegroundEscape?: boolean;
   newCommand?: boolean;
   explicitTaskResume?: boolean;
   _allowExistingInProgress?: boolean;

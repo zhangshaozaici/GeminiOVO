@@ -49,3 +49,4 @@ export { patchSmithingWindow1201 } from './inventory/player-slots.js';
 export { decodeSlotStack } from './inventory/window-transport.js';
 export { shouldInvalidateContainerMemory } from './protocol/bot-event-bridge.js';
 export { TWO_TALL_PLACEABLES } from './v5/use/shared.js';
+export type { ForegroundRetreatKind } from './protocol/types.js';

@@ -15,6 +15,7 @@ import {
   toCellKey,
   type ActionReceipt as ContractActionReceipt,
 } from '../contracts/index.js';
+import { hasUnconfirmedEvidence } from '../runner/index.js';
 import {
   asNumber,
   asRecord,
@@ -189,6 +190,8 @@ export function toClassifiableReceipt(v: unknown): ContractActionReceipt | null 
     ...(Array.isArray(r.fencedCells) ? { fencedCells: r.fencedCells } : {}),
     ...(typeof r.wholeCallNotSent === 'boolean' ? { wholeCallNotSent: r.wholeCallNotSent } : {}),
     ...(r.unconfirmed !== undefined ? { unconfirmed: r.unconfirmed } : {}),
+    ...(typeof r.unconfirmed_count === 'number' ? { unconfirmed_count: r.unconfirmed_count } : {}),
+    ...(typeof r.unconfirmed_min_count === 'number' ? { unconfirmed_min_count: r.unconfirmed_min_count } : {}),
     ...(typeof r.hasPendingMutation === 'boolean' ? { hasPendingMutation: r.hasPendingMutation } : {}),
     ...(r.pendingWrite !== undefined ? { pendingWrite: r.pendingWrite } : {}),
   };
@@ -560,7 +563,7 @@ export function hasObjectiveCompletionEvidence({
 }: CompletionEvidenceInput = {}): boolean {
   const retRec = asRecord(retObj);
   if (!retRec || retRec.status !== 'ok' || retRec.continue === true) return false;
-  if (segRes?.state !== J.OK || segRes?.error || segRes.effects === FX.UNKNOWN || retRec.unconfirmed != null) return false;
+  if (segRes?.state !== J.OK || segRes?.error || segRes.effects === FX.UNKNOWN || hasUnconfirmedEvidence(retRec)) return false;
   if (hasNonEmptyLength(retRec.unresolved) || hasNonEmptyLength(retRec.failed)) return false;
   if (typeof retRec.reason === 'string' && retRec.reason && !BENIGN_COMPLETION_REASONS.has(retRec.reason)) return false;
   const playbook = typeof objectivePlaybook === 'string' ? objectivePlaybook : '';

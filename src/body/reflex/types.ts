@@ -557,6 +557,7 @@ export interface ReflexObservationMap extends Map<number, ReflexProposalLike> {
   idleChoices?: Generator<ReflexProposalLike, void, unknown>;
   foregroundEating?: boolean;
   combatPrepActive?: boolean;
+  deferToForegroundEscape?: boolean;
 }
 
 export interface ReflexLocomotionLike {

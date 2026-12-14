@@ -180,7 +180,11 @@ export class SessionCoordinator {
   assertOwnerHaltAcked(clientAckSeq = 0): void {
     if (this.guard.stopLatch.halted && this.guard.stopLatch.haltOrigin === 'owner_chat' && this.guard.stopLatch.haltQuerySeq != null) {
       const haltSeq = this.guard.stopLatch.haltQuerySeq;
-      const acked = clientAckSeq >= haltSeq || this.host.repliedQuerySeqs.has(haltSeq);
+      const replied =
+        typeof this.host.hasRepliedQuery === 'function'
+          ? this.host.hasRepliedQuery(haltSeq)
+          : Boolean(this.host.repliedQuerySeqs?.has(haltSeq));
+      const acked = clientAckSeq >= haltSeq || replied;
       if (!acked) {
         const events = this.host.services.events;
         const haltRow =
