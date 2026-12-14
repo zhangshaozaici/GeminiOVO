@@ -62,7 +62,9 @@ export interface SessionCoordinatorHost {
   setCommandPolicy: (policy: CommandPolicyLike) => void;
   isForegroundReserved: () => boolean;
   activeWorldKey: (profile?: unknown, explicit?: string | null) => string;
-  repliedQuerySeqs: Set<number>;
+  hasRepliedQuery?: (seq: number) => boolean;
+  /** @deprecated Prefer `hasRepliedQuery`; retained for backward compatibility with direct SessionCoordinator callers. */
+  repliedQuerySeqs?: Set<number>;
   clearDiscardedDrops: () => void;
   status: () => UnknownRecord;
   cancelJob: (job: JobRecord, opts?: { preserveOverlay?: boolean; reason?: string }) => Promise<unknown>;
