@@ -12,20 +12,47 @@ const {
   PROTOCOL_VERSION,
   LIMITS,
   MCP_TOOLS,
+  CAPABILITY_DOMAINS,
   SCRIPT_CAPABILITIES,
   PLAYBOOK_CATALOG,
   ERROR_CODES,
 } = await import(pathToFileURL(CONTRACTS_DIST).href);
 const DIRECTORY = resolve(ROOT, 'plugin/skills/play-minecraft/references');
 const notice = '<!-- AUTO-GENERATED FROM src/contracts/. DO NOT EDIT BY HAND. Run `npm run gen:api`. -->';
-const domains = [
-  ['sense', 'Observe state, blocks, entities, drops, recipes, and chat', /^(observe|find|wait|say)$/, 'mc.observe({what:"state"})'],
-  ['move', 'Camera aim, keyboard controls, and movement', /^(look|control|move)$/, 'mc.move({to:{x:4,y:64,z:2},route:"safe"})'],
-  ['act', 'Right-click use, block digging, and melee/ranged attack', /^(use|dig|attack)$/, 'mc.use({via:"held",held:"water_bucket"})'],
-  ['items', 'Equipment, window slots/crafting, and item drops', /^(equip|window|drop)$/, 'mc.window({action:"craft",item:"oak_planks",count:2})'],
-];
+const DOMAIN_META = Object.freeze({
+  sense: {
+    purpose: 'Observe state, blocks, entities, drops, recipes, and chat',
+    example: 'mc.observe({ what: "state" })',
+  },
+  move: {
+    purpose: 'Camera aim, keyboard controls, and movement',
+    example: 'mc.move({ to: { x: 4, y: 64, z: 2 }, route: "safe" })',
+  },
+  act: {
+    purpose: 'Right-click use, block digging, and melee/ranged attack',
+    example: 'mc.use({ via: "held", held: "water_bucket", aim: { pos: { x: 2, y: 64, z: 0 } } })',
+  },
+  items: {
+    purpose: 'Equipment, window slots/crafting, and item drops',
+    example: 'mc.window({ action: "craft", item: "oak_planks", count: 2 })',
+  },
+});
+const domains = CAPABILITY_DOMAINS.map((name) => {
+  const meta = DOMAIN_META[name];
+  if (!meta) throw new Error(`Missing domain metadata in gen-api-docs.mjs for "${name}".`);
+  return [name, meta.purpose, meta.example];
+});
 export const API_DOC_FILES = Object.freeze(['playbooks-index.md', 'api-index.md', ...domains.map(([name]) => name + '.md'), 'api.md']);
 export const PLAYBOOKS_GLOBALS_DTS_REL = 'src/runner/playbooks/globals.d.ts';
+
+function slugifyHeading(text) {
+  return text
+    .replace(/`/g, '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9 _-]/g, '')
+    .replace(/\s+/g, '-');
+}
 
 function formatMcMethodSignature(cap) {
   const sig = cap.signature.startsWith('mc.') ? cap.signature.slice(3) : cap.signature;
@@ -557,36 +584,126 @@ function capabilities(caps) {
   return lines;
 }
 
-function inlineSchemasSection() {
+const SHARED_SCHEMA_LINES = Object.freeze({
+  receipt: '- **Receipt**: `{ status: "ok"|"blocked"|"partial"|"unconfirmed"|"unknown", effects: "confirmed"|"partial"|"unknown", dispatch?: "notSent"|"sent"|"inDoubt", reason? }`. Classify with `lib.helpers.classifyReceipt(receipt)`: retry safe unsent writes (`dispatch: "notSent"` / `isNotSent`); on `effects: "unknown"` (or `isUnknown`), inspect live world/inventory state before continuing and never auto-replay.',
+  coords: '- **Coords**: `Pos` = `{ x, y, z }` (int); `Point` = `{ x, y, z }` (float).',
+  itemRef: '- **`ItemRef`**: `{ epoch, containerRev, slot, itemId, windowId?, durability?, enchantSig?, nbtHash? }` (generation-bound exact item handle from `observe`).',
+  prepStep: '- **`PrepStep`**: `{ op: "equip"|"offhand"|"shield"|"aim", item?, slot?, itemRef?, destination?, active?, point?, pos?, entityId? }` (single-lease checkpointed prep before `mc.use` / `mc.attack`).',
+  snapshot: '- **`Snapshot` (`observe({ what: "state" })`)**: `{ epoch, dimension, ultrawarm, levelId?, pos, yaw, pitch, health, food, onGround, oxygen?, isInWater?, inWater?, breathState?, activeReflex?, isInLava?, env: { dayPhase, weather, biome, light }, time: { timeOfDay, isDay }, inventory, emptySlots, equipment: { hand, offhand, head, torso, legs, feet }, potionEffects, effects, hotbar, nearby: [{ id, name, type, distance, pos, related? }], loadedChunkRadius, activeJob }`.',
+  blocksResult: '- **`BlocksResult` (`observe({ what: "blocks", positions, includeProps? })`)**: `{ epoch, dimension, blocks: [{ pos, state: "known"|"unloaded"|"uncertain", block?, properties? }] }` (`1..128` cells <=48m).',
+  boxResult: '- **`BoxResult` (`observe({ what: "box", min, max, includeProps? })`)**: `{ min, max, size, palette, rle, complete }` (3D RLE, `1..4096` cells).',
+  scanAroundResult: `- **\`ScanAroundResult\` (\`observe({ what: "scan", radius? })\`)**: \`{ center, dimension, yaw, sampledAt, radius, grid: string[], legend }\` (\`radius\` \`${LIMITS.SCAN_AROUND_MIN_RADIUS}..${LIMITS.SCAN_AROUND_MAX_RADIUS}\`; \`@\` self \`.\` level \`^\` up \`,\` down \`v\` drop \`#\` wall \`~\` water \`!\` lava \`x\` buffer \`T\` tree \`?\` unloaded).`,
+  windowSnapshot: '- **`WindowSnapshot` (`observe({ what: "window" })`)**: `{ epoch, windowGeneration, isPlayerInventory, id, type, title, slotCount, inventoryStart, inventoryStateStale, properties, containerSlots, playerSlots, craftingSlots, armorSlots, cursor }`. Use a player stack\'s `windowSlot` for window actions; verify transfers with `changedSlots`.',
+  containersResult: '- **`ContainersResult` (`observe({ what: "containers", radius?, origin? })`)**: `{ containers: [{ pos, block?, type?, title?, label?, items? }] }`.',
+  findResult: '- **`FindResult` (`find({ kind, ... })`)** (`radius` `1..96`, `limit` `1..128`): `blocks` (`name`/`names`, `#ores|#logs|#fluids|#stations|#beds`, `props`, `cluster`, `exposedOnly: true|"open_face"|"open_air"`) -> `[{ block, pos: { x, y, z }, distance }]` (or cluster `{ center, samplePos, count, minY, maxY, distance, block }`); `entities` (`category`, `username`) -> `[{ id, name, username?, type, category?, pos, distance, health? }]`; `drops` -> `[{ id, item, count, pos, distance? }]`; `recipes` -> `{ recipes: [{ item, yield, requiresTable, ingredients }] }`.',
+  journeyGoals: '- **Journey goals (`mc.move`)**: `surface`, `level`, and `overland` are mutually exclusive with `to`, `near`, `entityId`, `awayFrom`, and `work`; explicit `maxBreak: 0` / `maxPlace: 0` preserves zero-edit navigation.',
+  useAimWant: '- **`mc.use` `aim` / `want`**: `aim` (`pos`, `normal?`, `cursor?`, `fluidSource?`, `point?`, `entityId?`, `localPoint?`); `want` (`block`, `props`, `portalFrame`, `window`, `targetProps`); held eat/bow/shield uses `via: "held", gesture: "hold"|"release"|"cancel"|"fire", holdMs` (`fire` shoots bow/crossbow with ballistic lead).',
+});
+
+const DOMAIN_SCHEMA_KEYS = Object.freeze({
+  sense: ['snapshot', 'blocksResult', 'boxResult', 'scanAroundResult', 'windowSnapshot', 'containersResult', 'findResult'],
+  move: ['coords', 'journeyGoals'],
+  act: ['useAimWant', 'itemRef', 'prepStep'],
+  items: ['itemRef', 'windowSnapshot'],
+});
+
+const DOMAIN_EXAMPLES = Object.freeze({
+  sense: [
+    '// 1. Search clustered ore veins across loaded chunks',
+    'const veins = await mc.find({ kind: "blocks", names: ["#ores"], radius: 48, cluster: true });',
+    '// 2. Read a 3D RLE volume (<= 4096 cells)',
+    'const box = await mc.observe({ what: "box", min: { x: 0, y: 63, z: 0 }, max: { x: 7, y: 68, z: 7 } });',
+    '// 3. Wait for the next drop event and narrate progress (max 5/script, no "/")',
+    'await mc.wait({ durationMs: 2000, until: "drop" });',
+    'await mc.say({ text: "发现铁矿脉，正在顺着矿道往下挖。" });',
+  ],
+  move: [
+    '// 1. Safe move to a point with zero block edits',
+    'await mc.move({ to: { x: 4, y: 64, z: 2 }, route: "safe", maxBreak: 0, maxPlace: 0 });',
+    '// 2. Reach dry open-sky surface from underground',
+    'await mc.move({ surface: { minY: 60 }, route: "wilderness", maxBreak: 16, maxPlace: 8 });',
+    '// 3. Aim at a world point and hold sneak briefly',
+    'await mc.look({ to: { x: 4, y: 64, z: 2 }, instant: true });',
+    'await mc.control({ action: "sneak", active: true, durationMs: 400 });',
+  ],
+  act: [
+    '// 1. Ignite a Nether portal frame',
+    'await mc.use({ via: "block", held: "flint_and_steel", aim: { pos: { x: 0, y: 64, z: 0 }, normal: { x: 0, y: 1, z: 0 } }, want: { portalFrame: [{ x: 0, y: 64, z: 0 }, { x: 1, y: 64, z: 0 }] } });',
+    '// 2. Pour water or scoop a fluid source',
+    'await mc.use({ via: "held", held: "water_bucket", aim: { pos: { x: 2, y: 64, z: 0 } } });',
+    'await mc.use({ via: "held", held: "bucket", aim: { fluidSource: { x: 2, y: 64, z: 0 } } });',
+    '// 3. Dig an expected block and attack a hostile mob',
+    'await mc.dig({ pos: { x: 3, y: 64, z: 0 }, expectedBlock: "iron_ore", requireDrops: true, collect: true });',
+    'await mc.attack({ target: "zombie", mode: "auto", radius: 12, maxHits: 4 });',
+  ],
+  items: [
+    '// 1. Open furnace and move ore into input slot 0',
+    'const opened = await mc.use({ via: "block", aim: { pos: { x: 1, y: 64, z: 2 } }, want: { window: true } });',
+    'const win = await mc.observe({ what: "window" });',
+    'const ore = win.playerSlots.find((slot) => slot.name === "raw_iron");',
+    'if (ore && !win.isPlayerInventory && win.id === opened.window?.id) {',
+    '  await mc.window({ action: "move", from: ore.windowSlot, to: 0, count: Math.min(8, ore.count), windowId: win.id, generation: win.windowGeneration });',
+    '}',
+    '// 2. Craft planks, equip a shield, and drop junk safely',
+    'await mc.window({ action: "craft", item: "oak_planks", count: 2 });',
+    'await mc.equip({ item: "shield", destination: "off-hand" });',
+    'await mc.drop({ auto: true, stepAway: true, keepItems: ["torch"] });',
+  ],
+});
+
+const ERROR_CODE_MEANINGS = Object.freeze({
+  NOT_CONNECTED: 'No active game session is connected.',
+  EPOCH_STALE: 'Session epoch changed (reconnect, death, or dimension switch); re-observe before acting.',
+  VERSION_MISMATCH: 'Server protocol or game version does not match supported Minecraft Java 1.20.1.',
+  AUTH_FAILED: 'Profile authentication failed or was rejected by the server.',
+  BAD_ARGUMENT: 'Invalid, missing, out-of-range, or unknown parameter supplied.',
+  REQUEST_CONFLICT: 'Reused `request_id` with different arguments or incompatible operation.',
+  API_UNKNOWN: 'Requested capability or tool ID is not in the contract whitelist.',
+  POLICY_DENIED: 'Action blocked by owner, combat, command, or safety policy.',
+  CHEAT_DISABLED: 'Cheat or privileged slash command is disabled in survival mode.',
+  PROTECTED_REGION: 'Target block or area is protected from edits.',
+  OUT_OF_REACH: 'Target block or entity is outside interaction reach.',
+  NO_PATH: 'Pathfinding found no valid route within current route and edit budgets.',
+  NO_PLACEMENT_POSE: 'No valid standing pose or support face available to place the block.',
+  OBJECTIVE_BLOCKED: 'Operation cannot proceed due to missing prerequisites or world obstacles.',
+  UNCONFIRMED_EFFECT: 'Write may have been sent without server proof (`effects: "unknown"`); reconcile live state before continuing and never auto-replay.',
+  INTERRUPTED: 'Action aborted by owner stop, owner soft-yield, reflex takeover, or disconnect.',
+  LIMIT_EXCEEDED: 'Script exceeded API call, chat (`mc.say`), or resource budget limits.',
+  TIMEOUT: 'Operation or server confirmation window timed out.',
+  BODY_BUSY: 'Another write action currently holds the single physical body write lease.',
+  BODY_DIRTY: 'Body has an unresolved write fence or unknown cursor/effect; reconcile before more writes.',
+  INTERNAL_ERROR: 'Unexpected internal error in bridge, daemon, runner, or body driver.',
+});
+
+function nestedSchemasSection(keys = Object.keys(SHARED_SCHEMA_LINES)) {
   return [
-    '## Inline Nested Schemas',
+    '## Nested Schemas',
     '',
-    '- **Receipt**: `{ status: "ok"|"blocked"|"partial"|"unconfirmed"|"unknown", effects: "confirmed"|"partial"|"unknown", dispatch?: "notSent"|"sent"|"inDoubt", reason? }`. Use `lib.helpers.classifyReceipt(receipt)`; retry safe unsent writes, reconcile unknown effects before continuing.',
-    '- **Coords**: `Pos` = `{ x, y, z }` (int); `Point` = `{ x, y, z }` (float).',
-    '- **`Snapshot` (`observe({ what: "state" })`)**: `{ epoch, dimension, ultrawarm, levelId?, pos, yaw, pitch, health, food, onGround, oxygen?, isInWater?, inWater?, breathState?, activeReflex?, isInLava?, env: { dayPhase, weather, biome, light }, time: { timeOfDay, isDay }, inventory, emptySlots, equipment: { hand, offhand, head, torso, legs, feet }, potionEffects, effects, hotbar, nearby: [{ id, name, type, distance, pos, related? }], loadedChunkRadius, activeJob }`.',
-    '- **`BlocksResult` (`observe({ what: "blocks", positions, includeProps? })`)**: `{ epoch, dimension, blocks: [{ pos, state: "known"|"unloaded"|"uncertain", block?, properties? }] }` (`1..128` cells <=48m).',
-    '- **`BoxResult` (`observe({ what: "box", min, max, includeProps? })`)**: `{ min, max, size, palette, rle, complete }` (3D RLE, `1..4096` cells).',
-    `- **\`ScanAroundResult\` (\`observe({ what: "scan", radius? })\`)**: \`{ center, dimension, yaw, sampledAt, radius, grid: string[], legend }\` (\`radius\` \`${LIMITS.SCAN_AROUND_MIN_RADIUS}..${LIMITS.SCAN_AROUND_MAX_RADIUS}\`; \`@\` self \`.\` level \`^\` up \`,\` down \`v\` drop \`#\` wall \`~\` water \`!\` lava \`x\` buffer \`T\` tree \`?\` unloaded).`,
-    '- **`WindowSnapshot` (`observe({ what: "window" })`)**: `{ epoch, windowGeneration, isPlayerInventory, id, type, title, slotCount, inventoryStart, inventoryStateStale, properties, containerSlots, playerSlots, craftingSlots, armorSlots, cursor }`. Use a player stack\'s `windowSlot` for window actions; verify transfers with `changedSlots`.',
-    '- **`FindResult` (`find({ kind, ... })`)** (`radius` `1..96`, `limit` `1..128`): `blocks` (`name`/`names`, `#ores|#logs|#fluids|#stations|#beds`, `props`, `cluster`, `exposedOnly: true|"open_face"`) -> `[{ block, pos: { x, y, z }, distance }]` (or cluster `{ center, samplePos, count, minY, maxY, distance, block }`); `entities` (`category`, `username`) -> `[{ id, name, username?, type, category?, pos, distance, health? }]`; `drops` -> `[{ id, item, count, pos, distance? }]`; `recipes` -> `{ recipes: [{ item, yield, requiresTable, ingredients }] }`.',
-    '- **`mc.use` `aim` / `want`**: `aim` (`pos`, `normal?`, `cursor?`, `fluidSource?`, `point?`, `entityId?`, `localPoint?`); `want` (`block`, `props`, `portalFrame`, `window`, `targetProps`); held eat/bow/shield uses `via: "held", gesture: "hold"|"release"|"cancel"|"fire", holdMs` (`fire` shoots bow/crossbow with ballistic lead).',
+    ...keys.map((key) => SHARED_SCHEMA_LINES[key]),
+  ];
+}
+
+function examplesSection(title, codeLines) {
+  return [
+    title,
+    '',
+    '```js',
+    ...codeLines,
+    '```',
   ];
 }
 
 function canonicalExamplesSection() {
-  return [
-    '## Canonical JS Examples',
-    '',
-    '```js',
+  return examplesSection('## Canonical JS Examples', [
     '// 1. Ignite a Nether portal frame',
-    'await mc.use({ via: "block", held: "flint_and_steel", aim: { pos: baseObsidian, normal: { x: 0, y: 1, z: 0 } }, want: { portalFrame } });',
+    'await mc.use({ via: "block", held: "flint_and_steel", aim: { pos: { x: 0, y: 64, z: 0 }, normal: { x: 0, y: 1, z: 0 } }, want: { portalFrame: [{ x: 0, y: 64, z: 0 }, { x: 1, y: 64, z: 0 }] } });',
     '// 2. Pour water or scoop a fluid source',
-    'await mc.use({ via: "held", held: "water_bucket", aim: { pos: pourCell } });',
-    'await mc.use({ via: "held", held: "bucket", aim: { fluidSource: sourcePos } });',
+    'await mc.use({ via: "held", held: "water_bucket", aim: { pos: { x: 2, y: 64, z: 0 } } });',
+    'await mc.use({ via: "held", held: "bucket", aim: { fluidSource: { x: 2, y: 64, z: 0 } } });',
     '// 3. Open furnace and move ore into input slot 0',
-    'const opened = await mc.use({ via: "block", aim: { pos: furnacePos }, want: { window: true } });',
+    'const opened = await mc.use({ via: "block", aim: { pos: { x: 1, y: 64, z: 2 } }, want: { window: true } });',
     'const win = await mc.observe({ what: "window" });',
-    'const ore = win.playerSlots.find(slot => slot.name === "raw_iron");',
+    'const ore = win.playerSlots.find((slot) => slot.name === "raw_iron");',
     'if (ore && !win.isPlayerInventory && win.id === opened.window?.id) {',
     '  await mc.window({ action: "move", from: ore.windowSlot, to: 0, count: Math.min(8, ore.count), windowId: win.id, generation: win.windowGeneration });',
     '}',
@@ -596,13 +713,18 @@ function canonicalExamplesSection() {
     'const box = await mc.observe({ what: "box", min: { x: 0, y: 63, z: 0 }, max: { x: 7, y: 68, z: 7 } });',
     '// 6. Narrate live progress inside a multi-minute script (max 5/script, no "/")',
     'await mc.say({ text: "发现铁矿脉，正在顺着矿道往下挖。" });',
-    '```',
-  ];
+  ]);
 }
 
 function errors(lines) {
   lines.push('## Error Codes', '');
-  lines.push(Object.keys(ERROR_CODES).map((k) => `\`${k}\``).join(', '));
+  lines.push('| Code | Meaning |');
+  lines.push('| :--- | :--- |');
+  for (const code of Object.keys(ERROR_CODES)) {
+    const meaning = ERROR_CODE_MEANINGS[code];
+    if (!meaning) throw new Error(`Missing error code meaning in gen-api-docs.mjs for "${code}".`);
+    lines.push(`| \`${code}\` | ${meaning} |`);
+  }
   lines.push('');
 
   return lines.join('\n');
@@ -615,64 +737,76 @@ export function renderApiDocs() {
     '## Whitelisted `mc.*` Script Capabilities',
     '',
     ...capabilities(SCRIPT_CAPABILITIES),
+    ...nestedSchemasSection(),
+    '',
+    ...canonicalExamplesSection(),
+    '',
   ]);
 }
 
 export function renderApiDocFiles() {
   const files = {}, seen = new Set(), tableRows = [];
   let coreCount = 0;
-  const collectCaps = (match) => {
-    const caps = SCRIPT_CAPABILITIES.filter((c) => match.test(c.id.slice(3)));
+  for (const [name, purpose, example] of domains) {
+    const caps = SCRIPT_CAPABILITIES.filter((c) => c.domain === name);
     for (const { id } of caps) {
       if (seen.has(id)) throw new Error('Duplicate capability: ' + id);
       seen.add(id);
     }
-    return caps;
-  };
-  for (const [name, purpose, match, example] of domains) {
-    const caps = collectCaps(match);
     coreCount += caps.length;
-    files[name + '.md'] = [notice, '', '# ' + purpose, '', ...capabilities(caps)].join('\n');
-    tableRows.push(`| [${purpose}](${name}.md) | ${caps.map((c) => '`' + c.id + '`').join(', ')} | \`${example}\` |`);
+    files[name + '.md'] = [
+      notice,
+      '',
+      '# ' + purpose,
+      '',
+      '[API index](api-index.md) · [Full reference](api.md) · [Error codes](api.md#error-codes)',
+      '',
+      ...capabilities(caps),
+      ...nestedSchemasSection(DOMAIN_SCHEMA_KEYS[name]),
+      '',
+      ...examplesSection('## Examples', DOMAIN_EXAMPLES[name]),
+      '',
+    ].join('\n');
+    const capLinks = caps
+      .map((c) => `[\`${c.id}\`](${name}.md#${slugifyHeading(`${c.id} (${c.kind})`)})`)
+      .join(', ');
+    tableRows.push(`| [${purpose}](${name}.md) | ${capLinks} | \`${example}\` |`);
   }
   if (seen.size !== SCRIPT_CAPABILITIES.length || SCRIPT_CAPABILITIES.some((c) => !seen.has(c.id))) {
     throw new Error('API doc domains must cover every SCRIPT_CAPABILITIES entry once.');
   }
-
-  const compactCaps = SCRIPT_CAPABILITIES.flatMap((cap) => [
-    `### \`${cap.id}\` (${cap.kind})`,
-    `\`${cap.signature}\` — ${cap.summary} Returns \`${cap.returns}\`.`,
-    '',
-  ]);
 
   const index = [
     notice,
     '',
     '# Minecraft companion API index',
     '',
-    `Protocol \`${PROTOCOL_VERSION}\`, Script API \`${API_VERSION}\`: max \`${LIMITS.RUN_SCRIPT_MAX_API_CALLS}\` calls/script, \`${LIMITS.RUN_SCRIPT_WALL_MS / 60_000}\` min wall, \`${LIMITS.RUN_SCRIPT_SYNC_WAIT_MS / 1_000}\` s sync window (\`get_events\` continues), max \`${LIMITS.SCRIPT_MAX_SAY_CALLS}\` \`mc.say\`/script.`,
+    'Short navigation index for custom JS scripts and local playbook overrides. Open a domain doc below for full signatures, parameter defaults, nested types, and examples.',
     '',
-    '## All 13 `mc.*` Primitives',
+    `- **Budgets**: Protocol \`${PROTOCOL_VERSION}\`, Script API \`${API_VERSION}\`; max \`${LIMITS.RUN_SCRIPT_MAX_API_CALLS}\` calls/script, \`${LIMITS.RUN_SCRIPT_WALL_MS / 60_000}\` min wall, \`${LIMITS.RUN_SCRIPT_SYNC_WAIT_MS / 1_000}\` s sync window (\`get_events\` continues), max \`${LIMITS.SCRIPT_MAX_SAY_CALLS}\` \`mc.say\`/script, \`${LIMITS.PLACEMENT_CONFIRM_TIMEOUT_MS}\` ms server block confirm.`,
+    '- **Concurrency**: Read primitives may run concurrently (`Promise.all`); write primitives acquire the single body write lease serially.',
     '',
-    ...compactCaps,
-    ...inlineSchemasSection(),
+    '## Core Conventions',
     '',
-    ...canonicalExamplesSection(),
+    SHARED_SCHEMA_LINES.coords,
+    SHARED_SCHEMA_LINES.receipt,
     '',
     '## Domain References',
     '',
-    `| Domain | Capabilities (${coreCount}) | Example |`,
+    `| Domain | Capabilities (${coreCount}) | Quick Example |`,
     '| --- | --- | --- |',
     ...tableRows,
     '',
-    `[Full API reference (${SCRIPT_CAPABILITIES.length})](api.md)`,
+    '## Full Reference & Lookup',
+    '',
+    `- [Full API reference (${SCRIPT_CAPABILITIES.length})](api.md) — all signatures, parameters, and return types in one file`,
+    '- [Nested schemas](api.md#nested-schemas) — `Snapshot`, `BlocksResult`, `BoxResult`, `ScanAroundResult`, `WindowSnapshot`, `ContainersResult`, `FindResult`, `ItemRef`, `PrepStep`, `mc.use` `aim`/`want`',
+    '- [Canonical JS examples](api.md#canonical-js-examples) — portal ignition, fluids, furnace window, ore clusters, 3D box, live narration',
+    `- [MCP tools (${MCP_TOOLS.length})](api.md#mcp-tools) · [Error codes & meanings (${Object.keys(ERROR_CODES).length})](api.md#error-codes)`,
+    '',
   ];
-  index.push('', '## MCP Tools', '', '| Tool | Read-only | Purpose |', '| :--- | :---: | :--- |');
-  for (const tool of MCP_TOOLS) {
-    index.push(`| \`${tool.name}\` | ${tool.readOnly ? 'yes' : 'no'} | ${tool.description} |`);
-  }
   files['playbooks-index.md'] = renderPlaybooksIndex();
-  files['api-index.md'] = errors([...index, '']);
+  files['api-index.md'] = index.join('\n');
   files['api.md'] = renderApiDocs();
   return files;
 }
@@ -743,14 +877,14 @@ if (isMain) {
   }
   const globalsPath = resolve(ROOT, PLAYBOOKS_GLOBALS_DTS_REL);
   const expectedGlobals = renderPlaybooksGlobalsDts();
+  let actualGlobals;
+  try { actualGlobals = readFileSync(globalsPath, 'utf8').replace(/\r\n/g, '\n'); } catch { /* missing */ }
   if (checkOnly) {
-    let actualGlobals;
-    try { actualGlobals = readFileSync(globalsPath, 'utf8').replace(/\r\n/g, '\n'); } catch { /* missing */ }
     if (actualGlobals !== expectedGlobals) {
       console.error('[gen-api-docs] Missing or drifted: ' + PLAYBOOKS_GLOBALS_DTS_REL + '; run npm run gen:api.');
       process.exitCode = 1;
     }
-  } else {
+  } else if (actualGlobals !== expectedGlobals) {
     writeFileSync(globalsPath, expectedGlobals, 'utf8');
   }
   if (!process.exitCode) console.log('[gen-api-docs] ' + (checkOnly ? 'Verified' : 'Generated') + ' ' + API_DOC_FILES.length + ' API references + globals.d.ts.');
