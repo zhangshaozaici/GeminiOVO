@@ -1199,7 +1199,7 @@ export class AutonomyStack {
 
       // Route unarmed/low-HP/outmatched danger into Tier 30 CombatEncounter when no Tier 20 lifesaver applies.
       const hasTier20AfterSynth = candidates.some((c) => c.tier === AUTONOMY_TIERS.THREAT_RESPONSE);
-      if (!this.stopLatch.halted && snapshot.hp > 0 && !inCombat && escape && !hasTier20AfterSynth) {
+      if (!this.stopLatch.halted && snapshot.hp > 0 && !inCombat && escape && !hasTier20AfterSynth && !obs?.deferToForegroundEscape) {
         const hasCombatCand = candidates.some((c) => c.tier === AUTONOMY_TIERS.COMBAT_DEFENSE);
         const escapeTarget = decision.target?.entity ?? snapshot.contacts.find((c: CombatContact) => !c.huntOnly)?.entity ?? null;
         if (!hasCombatCand && escapeTarget?.id != null) {

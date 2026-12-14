@@ -1,5 +1,5 @@
 import { AUTONOMY_TIERS, classifyReceipt, ContractError, EFFECT_CERTAINTY as FX, ERROR_CODES as E, type TraceRecordInput } from '../contracts/index.js';
-import { createMutationRecord } from '../body/index.js';
+import { createMutationRecord, type ForegroundRetreatKind } from '../body/index.js';
 import { HazardModeSupervisor } from './hazard-mode-supervisor.js';
 import {
   asRecord,
@@ -23,6 +23,12 @@ const VALID_REVOKE_REASONS = new Set<string>(Object.values(REVOKE_REASONS));
 
 function normalizeRevokeReason(reason: unknown, fallback: RevokeReason = REVOKE_REASONS.STOPPED): RevokeReason {
   return VALID_REVOKE_REASONS.has(reason as string) ? (reason as RevokeReason) : fallback;
+}
+
+export function explicitPlaybookRetreatKind(invocation: UnknownRecord | null | undefined): ForegroundRetreatKind | null {
+  if (invocation?.mode !== 'playbook' || invocation.playbook !== 'travel') return null;
+  const intent = asRecord(invocation.params)?.intent;
+  return intent === 'retreat_home' || intent === 'surface' ? intent : null;
 }
 
 export interface ArbiterOpContext {
@@ -81,9 +87,12 @@ export interface BodyLease {
   requestId: string | null;
   request_id: string | null;
   epoch: number;
+  stopGeneration?: number;
   tier: number;
   nonPreemptible: boolean;
   action: string | null;
+  foregroundRetreat?: ForegroundRetreatKind | null;
+  foregroundRetreatDimension?: string | null;
   controller: AbortController;
   signal: AbortSignal;
   softYieldController: AbortController;
@@ -675,11 +684,15 @@ export class ActionArbiter {
     if (!lease || lease.write || lease.cleanup) return;
     if (lease === this.lease) {
       lease.revoked = true;
+      lease.foregroundRetreat = null;
+      lease.foregroundRetreatDimension = null;
       lease.controller.abort();
       this.lease = null;
       this.onAvailable?.();
     } else if (lease === this.pausedLease) {
       lease.revoked = true;
+      lease.foregroundRetreat = null;
+      lease.foregroundRetreatDimension = null;
       lease.controller.abort();
       this.pausedLease = null;
       const resolve = lease.pauseResolve;
@@ -713,6 +726,8 @@ export class ActionArbiter {
           : (this.dirty ? REVOKE_REASONS.PHYSICAL_FAILURE : REVOKE_REASONS.STOPPED));
     lease.revoked = true;
     lease.revokeReason = resolvedReason;
+    lease.foregroundRetreat = null;
+    lease.foregroundRetreatDimension = null;
     this.onTrace?.({
       cat: 'lease',
       event: 'revoke',

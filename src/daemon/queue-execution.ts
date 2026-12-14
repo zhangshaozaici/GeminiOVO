@@ -12,7 +12,7 @@ import {
   normalizeError,
 } from '../contracts/index.js';
 import { hasUnconfirmedEvidence } from '../runner/index.js';
-import { REVOKE_REASONS, withMutationEvidence, type BodyLease, type BodyWriteContext } from './action-arbiter.js';
+import { REVOKE_REASONS, explicitPlaybookRetreatKind, withMutationEvidence, type BodyLease, type BodyWriteContext } from './action-arbiter.js';
 import { safeBodyDimension, safeBodyPos, safeHandItem } from './body-accessors.js';
 import type { DaemonExecutionState } from './daemon-host.js';
 import type { DispatchOpContext, JobQueueManagerHost } from './queue-events.js';
@@ -157,6 +157,7 @@ export function runJobExecution(
   const allowAutoDrop = profileMeta?.allowAutoDrop !== undefined ? profileMeta.allowAutoDrop : true;
   const keepItems = Array.isArray(profileMeta?.keepItems) ? [...profileMeta.keepItems] : [];
   const stopGeneration = host.stopLatch.stopGeneration;
+  lease.stopGeneration = stopGeneration;
   const checkScope = () => {
     lease.guard();
     host.ready();
@@ -335,6 +336,7 @@ export function runJobExecution(
               markFirstInput,
               allowAutoDrop,
               keepItems,
+              ...(lease.foregroundRetreat ? { foregroundRetreat: lease.foregroundRetreat } : {}),
               ...(curProfile ? { worldProfile: curProfile } : {}),
               ...(signal ? { signal: AbortSignal.any([ctx.signal, signal]) } : {}),
             };
@@ -599,6 +601,9 @@ export function runJobExecution(
 
   const runtimeSnapshot = !isPlaybook && !plan ? host.compactRuntimeSnapshot() : null;
   const overrideDir = host.getPlaybookOverrideDir();
+  const clearLeaseRetreat = () => { lease.foregroundRetreat = null; lease.foregroundRetreatDimension = null; };
+  const jobRetreat = !plan && isPlaybook ? explicitPlaybookRetreatKind(invocation) : null;
+  if (jobRetreat) { lease.foregroundRetreat = jobRetreat; lease.foregroundRetreatDimension = safeBodyDimension(host.getBody()); }
   try {
     const codeStr = asString(invocation.code) ?? '';
     job.handle = plan
@@ -623,7 +628,8 @@ export function runJobExecution(
             ...(overrideDir !== undefined ? { overrideDir } : {}),
             ...(runtimeSnapshot ? { runtimeCtx: { snapshot: runtimeSnapshot } } : {}),
           });
-  } catch (err) {
+  } catch (err: unknown) {
+    clearLeaseRetreat();
     host.arbiter.release(lease);
     throw err;
   }
@@ -640,6 +646,7 @@ export function runJobExecution(
       };
     })
     .then(async (initialResult: ActionReceipt): Promise<ActionReceipt> => {
+      clearLeaseRetreat();
       let result: ActionReceipt = initialResult;
       const compactEligible = typeof result?.compactEligible === 'boolean' ? result.compactEligible : undefined;
       const diagnosticRows = Array.isArray(result?.stderrRows) ? result.stderrRows : null;
