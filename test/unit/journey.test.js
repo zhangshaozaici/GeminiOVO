@@ -383,6 +383,7 @@ test('owner casual chat does not interrupt active jobs, stranger commands are ig
 
   // Explicit acknowledgment via processed_after allows a subsequent script.
   const resumed = await core.call('run_script', { code: 'return 3;', request_id: 'acked-after-halt', processed_after: stopEvent.seq });
-  assert.equal(resumed.state, 'ok');
-  assert.equal(resumed.returned, 3);
+  const resumedDone = resumed.state === 'running' ? await core.jobs.get(resumed.job_id).done : resumed;
+  assert.equal(resumedDone.state, 'ok');
+  assert.equal(resumedDone.returned, 3);
 });
