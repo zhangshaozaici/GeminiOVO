@@ -10,6 +10,7 @@ import {
   mergeEffects,
   normalizeError,
 } from '../contracts/index.js';
+import type { ForegroundRetreatKind } from '../body/index.js';
 import { REVOKE_REASONS, withMutationEvidence, type BodyLease, type BodyWriteContext } from './action-arbiter.js';
 import { safeBodyDimension, safeBodyPos, safeHandItem } from './body-accessors.js';
 import type { DaemonExecutionState } from './daemon-host.js';
@@ -35,6 +36,12 @@ import {
   type TacticalFrameLike,
   type UnknownRecord,
 } from './types.js';
+
+export function explicitPlaybookRetreatKind(invocation: UnknownRecord | null | undefined): ForegroundRetreatKind | null {
+  if (invocation?.mode !== 'playbook' || invocation.playbook !== 'travel') return null;
+  const intent = asRecord(invocation.params)?.intent;
+  return intent === 'retreat_home' || intent === 'surface' ? intent : null;
+}
 
 export type PublishReceiptFn = (
   job: JobRecord,
@@ -155,6 +162,7 @@ export function runJobExecution(
   const allowAutoDrop = profileMeta?.allowAutoDrop !== undefined ? profileMeta.allowAutoDrop : true;
   const keepItems = Array.isArray(profileMeta?.keepItems) ? [...profileMeta.keepItems] : [];
   const stopGeneration = host.stopLatch.stopGeneration;
+  lease.stopGeneration = stopGeneration;
   const checkScope = () => {
     lease.guard();
     host.ready();
@@ -333,6 +341,7 @@ export function runJobExecution(
               markFirstInput,
               allowAutoDrop,
               keepItems,
+              ...(lease.foregroundRetreat ? { foregroundRetreat: lease.foregroundRetreat } : {}),
               ...(curProfile ? { worldProfile: curProfile } : {}),
               ...(signal ? { signal: AbortSignal.any([ctx.signal, signal]) } : {}),
             };
@@ -597,6 +606,11 @@ export function runJobExecution(
 
   const runtimeSnapshot = !isPlaybook && !plan ? host.compactRuntimeSnapshot() : null;
   const overrideDir = host.getPlaybookOverrideDir();
+  const jobRetreat = !plan && isPlaybook ? explicitPlaybookRetreatKind(invocation) : null;
+  if (jobRetreat) {
+    lease.foregroundRetreat = jobRetreat;
+    lease.foregroundRetreatDimension = safeBodyDimension(host.getBody());
+  }
   try {
     const codeStr = asString(invocation.code) ?? '';
     job.handle = plan
@@ -621,7 +635,9 @@ export function runJobExecution(
             ...(overrideDir !== undefined ? { overrideDir } : {}),
             ...(runtimeSnapshot ? { runtimeCtx: { snapshot: runtimeSnapshot } } : {}),
           });
-  } catch (err) {
+  } catch (err: unknown) {
+    lease.foregroundRetreat = null;
+    lease.foregroundRetreatDimension = null;
     host.arbiter.release(lease);
     throw err;
   }
@@ -638,6 +654,8 @@ export function runJobExecution(
       };
     })
     .then(async (initialResult: ActionReceipt): Promise<ActionReceipt> => {
+      lease.foregroundRetreat = null;
+      lease.foregroundRetreatDimension = null;
       let result: ActionReceipt = initialResult;
       const compactEligible = typeof result?.compactEligible === 'boolean' ? result.compactEligible : undefined;
       const diagnosticRows = Array.isArray(result?.stderrRows) ? result.stderrRows : null;

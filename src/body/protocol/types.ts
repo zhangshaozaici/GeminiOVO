@@ -10,6 +10,12 @@ import type { McDataLike } from '../world-query/types.js';
 
 export type UnknownRecord = Record<string, unknown>;
 
+export type ForegroundRetreatKind = 'escape' | 'surface' | 'retreat_home';
+
+export function asForegroundRetreatKind(value: unknown): ForegroundRetreatKind | null {
+  return value === 'escape' || value === 'surface' || value === 'retreat_home' ? value : null;
+}
+
 export interface Vec3Like {
   x: number;
   y: number;
@@ -358,6 +364,7 @@ export interface OperationContextLike {
   deadlineAt?: number;
   isReflex?: boolean;
   reflexHazard?: string | null;
+  foregroundRetreat?: ForegroundRetreatKind | null;
   guard?: () => void;
   check?: () => void;
   trace?: (event: string, data?: UnknownRecord) => void;

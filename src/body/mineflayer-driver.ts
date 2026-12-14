@@ -416,6 +416,7 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
   computeThreatSample(...args: Parameters<DriverReflexObserver['computeThreatSample']>) { return this.reflexObserver.computeThreatSample(...args); }
   recordForegroundAnchor(...args: Parameters<DriverReflexObserver['recordForegroundAnchor']>) { return this.reflexObserver.recordForegroundAnchor(...args); }
   foregroundAnchors(...args: Parameters<DriverReflexObserver['foregroundAnchors']>) { return this.reflexObserver.foregroundAnchors(...args); }
+  activeForegroundRetreat(...args: Parameters<DriverReflexObserver['activeForegroundRetreat']>) { return this.reflexObserver.activeForegroundRetreat(...args); }
   recentAttackers(...args: Parameters<DriverReflexObserver['recentAttackers']>) { return this.reflexObserver.recentAttackers(...args); }
   currentHazard() { return this.reflexObserver.currentHazard(); }
   hasActiveHazard(...args: Parameters<DriverReflexObserver['hasActiveHazard']>) { return this.reflexObserver.hasActiveHazard(...args); }

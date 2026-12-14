@@ -17,6 +17,7 @@ import {
   normalizeRunScriptInvocation,
 } from '../contracts/index.js';
 import type { ActionArbiter, BodyLease } from './action-arbiter.js';
+import { explicitPlaybookRetreatKind } from './queue-execution.js';
 import { safeBodyDimension, safeSectionRev } from './body-accessors.js';
 import type { DaemonExecutionState, DaemonRuntimeView } from './daemon-host.js';
 import type { MemoryStore } from './memory-store.js';
@@ -482,6 +483,9 @@ export class PlanRunner {
         job.stepSilent = Boolean(plan.silent || step.silent || invocation.params?.silent === true);
         plan.retry = null;
         plan.next = Math.max(plan.next, index + 1);
+        const stepRetreat = explicitPlaybookRetreatKind(invocation);
+        lease.foregroundRetreat = stepRetreat;
+        lease.foregroundRetreatDimension = stepRetreat ? safeBodyDimension(this.host.getBody()) : null;
         launched = true;
         job.stepHandle =
           invocation.mode === 'playbook'
@@ -573,6 +577,8 @@ export class PlanRunner {
         const errDetails = asRecord(errRec?.details);
         reason = asString(errDetails?.reason) ?? normErr.code;
       } finally {
+        lease.foregroundRetreat = null;
+        lease.foregroundRetreatDimension = null;
         job.stepHandle = null;
         plan.activeIndex = null;
         if (launched && invocation) this.host.metrics.recordForegroundStep(invocation.mode, !verified);

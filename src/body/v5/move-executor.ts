@@ -15,9 +15,11 @@ import type { DriverOperationHandle, MineflayerDriverHost } from '../driver-type
 import {
   asArray,
   asFiniteNumber,
+  asForegroundRetreatKind,
   asRecord,
   asString,
   type EntityLike,
+  type ForegroundRetreatKind,
   type OperationContextLike,
   type UnknownRecord,
   type Vec3Like,
@@ -105,8 +107,19 @@ export function executeMove(
   const workRec = asRecord(args.work);
   const workTargets = asArray(workRec?.targets);
   const opTarget = workTargets?.[0] ?? args.to ?? args.near;
+  const isReflexMove = Boolean(ctx?.isReflex || ctx?.jobId === 'reflex');
+  const explicitRetreat: ForegroundRetreatKind | null = isReflexMove
+    ? null
+    : (args.awayFrom != null
+        ? 'escape'
+        : (args.surface != null && args.surface !== false
+            ? 'surface'
+            : asForegroundRetreatKind(ctx?.foregroundRetreat)));
+  const opCtx = explicitRetreat && ctx?.foregroundRetreat !== explicitRetreat
+    ? { ...ctx, foregroundRetreat: explicitRetreat }
+    : ctx;
 
-  return driver.operation(ctx, async (op: DriverOperationHandle) => {
+  return driver.operation(opCtx, async (op: DriverOperationHandle) => {
     const { bot, guard } = op;
     op._trackMutationOnly = true;
     const started = performance.now();
