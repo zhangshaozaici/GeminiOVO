@@ -18,7 +18,11 @@ import {
   tagExposureMatches,
   tagExposureMatchesAsync,
 } from './exposure-filter.js';
-import { BoundedMatchHeap, clusterMatches, clusterMatchesAsync } from './cluster-search.js';
+import {
+  BoundedMatchHeap, clusterMatches, clusterMatchesAsync, createClusterEarlyExitTracker,
+  hasReusableClusterGroups, materializeClusterGroups, materializeClusterGroupsAsync,
+  shouldEarlyExitClustersAsync, shouldEarlyExitClustersSync, type ClusterEarlyExitTracker,
+} from './cluster-search.js';
 import { createQueryTurn, QueryTurn } from './query-turn.js';
 import type {
   BlockDefLike,
@@ -96,14 +100,6 @@ interface ExposedCandidate {
   bz: number;
   distSq: number;
   distance: number;
-}
-
-interface ClusterEarlyExitTracker {
-  lastModCount: number;
-  lastReplacements: number;
-  lastBestDistSq: number;
-  threshold: number;
-  scansSinceEval: number;
 }
 
 const aliases = new Map(Object.entries({ cave_air: 'air', void_air: 'air', flowing_water: 'water', flowing_lava: 'lava' }));
@@ -1311,80 +1307,41 @@ export class WorldQuery {
   }
 
   _canEarlyExitClusters(
-    heap: BoundedMatchHeap,
-    spec: QuerySpec,
-    secCoord: SectionCoordEntry,
-    tracker: ClusterEarlyExitTracker,
-    remainingSections = Infinity,
+    heap: BoundedMatchHeap, spec: QuerySpec, secCoord: SectionCoordEntry,
+    tracker: ClusterEarlyExitTracker, remainingSections = Infinity,
   ): boolean {
-    if (!spec.cluster || !Number.isFinite(spec.limit) || heap.size < spec.limit || secCoord.minDistSq <= 4) {
-      return false;
-    }
-    const safeMaxDist = Math.sqrt(secCoord.minDistSq) - 2;
-    if (heap.modCount !== tracker.lastModCount) {
-      const replaced = heap.replacements !== tracker.lastReplacements;
-      const closerImproved = heap.minDistSq < (tracker.lastBestDistSq ?? Infinity);
-      const shouldEval =
-        tracker.lastModCount < 0 ||
-        (tracker.scansSinceEval ?? 0) >= 4 ||
-        remainingSections <= 4 ||
-        replaced ||
-        closerImproved ||
-        safeMaxDist >= tracker.threshold;
-      if (!shouldEval) {
-        return false;
-      }
-      const clusters = clusterMatches(heap.items, spec.origin, Infinity, { includeMeta: true });
-      if (clusters.length >= spec.limit) {
-        let topMaxDist = 0;
-        for (let c = 0; c < spec.limit; c++) {
-          const maxDist = clusters[c]._maxDist ?? 0;
-          if (maxDist > topMaxDist) topMaxDist = maxDist;
-        }
-        tracker.threshold = topMaxDist;
-      } else {
-        tracker.threshold = Infinity;
-      }
-      tracker.lastModCount = heap.modCount;
-      tracker.lastReplacements = heap.replacements;
-      tracker.lastBestDistSq = heap.minDistSq;
-      tracker.scansSinceEval = 0;
-    }
-    return safeMaxDist >= tracker.threshold;
+    return spec.cluster && shouldEarlyExitClustersSync(heap, spec.origin, spec.limit, secCoord, tracker, remainingSections);
   }
 
-  _scanWorldSection(
-    world: WorldLike,
-    secCoord: SectionCoordEntry,
-    spec: QuerySpec,
-    heap: BoundedMatchHeap,
-    isExposed: ExposedCheckFn | null,
-    stats: ScanStats,
-    clusterTracker: ClusterEarlyExitTracker,
-    remainingSections = Infinity,
-  ): 'break' | 'skip' | 'scanned' {
-    if (heap.isFull() && secCoord.minDistSq > heap.worstDistSq() + 1e-9) return 'break';
-    if (this._canEarlyExitClusters(heap, spec, secCoord, clusterTracker, remainingSections)) return 'break';
+  _scanLoadedWorldSection(
+    world: WorldLike, secCoord: SectionCoordEntry, spec: QuerySpec, heap: BoundedMatchHeap,
+    isExposed: ExposedCheckFn | null, stats: ScanStats, clusterTracker: ClusterEarlyExitTracker,
+  ): 'skip' | 'scanned' {
     const column = getLoadedColumn(world, secCoord.sx, secCoord.sz);
-    if (!column) {
-      stats.sectionsUnloaded++;
-      return 'skip';
-    }
+    if (!column) { stats.sectionsUnloaded++; return 'skip'; }
     stats.sectionsLoaded++;
-    const colMinY = column.minY ?? spec.worldMinY;
-    const sectionIdx = secCoord.sy - Math.floor(colMinY / 16);
+    const sectionIdx = secCoord.sy - Math.floor((column.minY ?? spec.worldMinY) / 16);
     if (sectionIdx < 0 || sectionIdx >= (column.sections?.length ?? 0)) return 'skip';
     const section = column.sections?.[sectionIdx];
     if (!section || !this.sectionIndex.mightContain(
       secCoord.sx, secCoord.sy, secCoord.sz, section,
       spec.wantedIds, spec.tables, spec.wantedHasAir, spec.wantedStateIds,
-    )) {
-      return 'skip';
-    }
+    )) return 'skip';
     const entry = this.sectionIndex.getOrBuild(secCoord.sx, secCoord.sy, secCoord.sz, section, spec.tables);
     this._scanSectionCandidates(entry, secCoord.sx, secCoord.sy, secCoord.sz, spec, heap, isExposed, stats);
+    if (clusterTracker.cachedGroups && heap.modCount !== clusterTracker.lastModCount) clusterTracker.cachedGroups = null;
     clusterTracker.scansSinceEval++;
     return 'scanned';
+  }
+
+  _scanWorldSection(
+    world: WorldLike, secCoord: SectionCoordEntry, spec: QuerySpec, heap: BoundedMatchHeap,
+    isExposed: ExposedCheckFn | null, stats: ScanStats, clusterTracker: ClusterEarlyExitTracker,
+    remainingSections = Infinity,
+  ): 'break' | 'skip' | 'scanned' {
+    if (heap.isFull() && secCoord.minDistSq > heap.worstDistSq() + 1e-9) return 'break';
+    if (this._canEarlyExitClusters(heap, spec, secCoord, clusterTracker, remainingSections)) return 'break';
+    return this._scanLoadedWorldSection(world, secCoord, spec, heap, isExposed, stats, clusterTracker);
   }
 
   _prepareMatches(heap: BoundedMatchHeap, _spec: QuerySpec, rawLimit: number): { matches: BlockMatch[]; rawTruncated: boolean } {
@@ -1400,12 +1357,20 @@ export class WorldQuery {
     stats: ScanStats,
     bot: BotLike | null | undefined = null,
     world: WorldLike | null = null,
+    clusterTracker: ClusterEarlyExitTracker | null = null,
   ): WorldQueryResult {
+    const expOpts = { mcData: this.mcData, uncertainFn: this._isCellUncertain, matchingStateIdsForProps };
+    if (spec.cluster && hasReusableClusterGroups(clusterTracker, heap)) {
+      const rawTruncated = Number.isFinite(rawLimit) && heap.size >= rawLimit;
+      const pickExposure = makeClusterDryPicker(bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, expOpts);
+      return this._attachCoverage(
+        this._tagExposure(materializeClusterGroups(clusterTracker.cachedGroups, spec.limit, { truncated: rawTruncated, pickExposure }), bot, world, spec),
+        stats,
+      );
+    }
     const { matches, rawTruncated } = this._prepareMatches(heap, spec, rawLimit);
     if (!spec.cluster) return this._attachCoverage(this._tagExposure(matches, bot, world, spec), stats);
-    const pickExposure = makeClusterDryPicker(bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, {
-      mcData: this.mcData, uncertainFn: this._isCellUncertain, matchingStateIdsForProps,
-    });
+    const pickExposure = makeClusterDryPicker(bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, expOpts);
     return this._attachCoverage(
       this._tagExposure(clusterMatches(matches, spec.origin, spec.limit, { truncated: rawTruncated, pickExposure }), bot, world, spec),
       stats,
@@ -1420,18 +1385,29 @@ export class WorldQuery {
     turn: QueryTurn,
     bot: BotLike | null | undefined = null,
     world: WorldLike | null = null,
+    clusterTracker: ClusterEarlyExitTracker | null = null,
   ): Promise<WorldQueryResult> {
     if (heap.size > 0 && turn.shouldYield()) await turn.yieldNow();
-    const { matches, rawTruncated } = this._prepareMatches(heap, spec, rawLimit);
     const expOpts = { mcData: this.mcData, uncertainFn: this._isCellUncertain, matchingStateIdsForProps };
-    if (matches.length > 0 && turn.shouldYield()) await turn.yieldNow();
-    const results: Array<BlockMatch | ClusterMatch> = spec.cluster
-      ? await clusterMatchesAsync(matches, spec.origin, spec.limit, {
-          truncated: rawTruncated,
-          turn,
-          pickExposureWalk: makeClusterDryPickerWalk(bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, expOpts),
-        })
-      : matches;
+    let results: Array<BlockMatch | ClusterMatch>;
+    if (spec.cluster && hasReusableClusterGroups(clusterTracker, heap)) {
+      const rawTruncated = Number.isFinite(rawLimit) && heap.size >= rawLimit;
+      results = await materializeClusterGroupsAsync(clusterTracker.cachedGroups, spec.limit, {
+        truncated: rawTruncated,
+        turn,
+        pickExposureWalk: makeClusterDryPickerWalk(bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, expOpts),
+      });
+    } else {
+      const { matches, rawTruncated } = this._prepareMatches(heap, spec, rawLimit);
+      if (matches.length > 0 && turn.shouldYield()) await turn.yieldNow();
+      results = spec.cluster
+        ? await clusterMatchesAsync(matches, spec.origin, spec.limit, {
+            truncated: rawTruncated,
+            turn,
+            pickExposureWalk: makeClusterDryPickerWalk(bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, expOpts),
+          })
+        : matches;
+    }
     const tagged = await tagExposureMatchesAsync(results, bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, turn, expOpts);
     Object.assign(stats, turn.finish());
     return this._attachCoverage(tagged, stats);
@@ -1448,9 +1424,7 @@ export class WorldQuery {
     const isExposed = spec.exposedOnly
       ? this._makeExposureChecker(bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, spec.exposedOnly)
       : null;
-    const clusterTracker: ClusterEarlyExitTracker = {
-      lastModCount: -1, lastReplacements: 0, lastBestDistSq: Infinity, threshold: Infinity, scansSinceEval: 0,
-    };
+    const clusterTracker = createClusterEarlyExitTracker();
     return { rawLimit, heap, isExposed, clusterTracker };
   }
 
@@ -1500,7 +1474,7 @@ export class WorldQuery {
     for (let i = 0; i < sections.length; i++) {
       if (this._scanWorldSection(world, sections[i], spec, heap, isExposed, stats, clusterTracker, sections.length - i) === 'break') break;
     }
-    return this._finalizeBlockResults(heap, spec, rawLimit, stats, bot, world);
+    return this._finalizeBlockResults(heap, spec, rawLimit, stats, bot, world, clusterTracker);
   }
 
   /**
@@ -1532,8 +1506,12 @@ export class WorldQuery {
     let scannedInSlice = 0, visitedInSlice = 0;
 
     for (let i = 0; i < sections.length; i++) {
-      const outcome = this._scanWorldSection(world, sections[i], spec, heap, isExposed, stats, clusterTracker, sections.length - i);
-      if (outcome === 'break') break;
+      const secCoord = sections[i];
+      if (heap.isFull() && secCoord.minDistSq > heap.worstDistSq() + 1e-9) break;
+      if (spec.cluster && await shouldEarlyExitClustersAsync(heap, spec.origin, spec.limit, secCoord, clusterTracker, sections.length - i, turn)) {
+        break;
+      }
+      const outcome = this._scanLoadedWorldSection(world, secCoord, spec, heap, isExposed, stats, clusterTracker);
       visitedInSlice++;
       if (outcome === 'scanned') scannedInSlice++;
       if (i + 1 < sections.length && (scannedInSlice >= yieldSections || visitedInSlice >= yieldSkippedSections || turn.shouldYield())) {
@@ -1541,6 +1519,6 @@ export class WorldQuery {
         scannedInSlice = 0; visitedInSlice = 0;
       }
     }
-    return this._finalizeBlockResultsAsync(heap, spec, rawLimit, stats, turn, bot, world);
+    return this._finalizeBlockResultsAsync(heap, spec, rawLimit, stats, turn, bot, world, clusterTracker);
   }
 }
