@@ -122,6 +122,10 @@ export class StateSyncController {
     }
   }
 
+  clearDiscardedDrops(): void {
+    this.discardedDropIds.clear();
+  }
+
   rememberRepliedQuery(seq: number): void {
     if (!Number.isSafeInteger(seq) || seq < 1) return;
     this.repliedQuerySeqs.delete(seq);
@@ -131,6 +135,10 @@ export class StateSyncController {
     }
   }
 
+  hasRepliedQuery(seq: number): boolean {
+    return this.repliedQuerySeqs.has(seq);
+  }
+
   rememberChatReceivedAt(seq: number, at: number): void {
     if (!Number.isSafeInteger(seq) || seq < 1 || !Number.isFinite(at)) return;
     this.chatReceivedAt.delete(seq);
@@ -138,6 +146,16 @@ export class StateSyncController {
     while (this.chatReceivedAt.size > MAX_REPLIED_QUERY_SEQS) {
       this.chatReceivedAt.delete(this.chatReceivedAt.keys().next().value!);
     }
+  }
+
+  takeChatReceivedAt(seq: number): number | undefined {
+    const at = this.chatReceivedAt.get(seq);
+    if (at !== undefined) this.chatReceivedAt.delete(seq);
+    return at;
+  }
+
+  advanceLastPlainSayQuerySeq(seq: number): void {
+    if (seq > this.lastPlainSayQuerySeq) this.lastPlainSayQuerySeq = seq;
   }
 
   detach(client: string): void {
@@ -238,6 +256,14 @@ export class StateSyncController {
     if (seq <= this.host.services.events.seq && seq > (this.processedAfter.get(client) ?? 0)) {
       this.processedAfter.set(client, seq);
     }
+  }
+
+  getProcessedAfter(client: string | null | undefined): number {
+    return client ? (this.processedAfter.get(client) ?? 0) : 0;
+  }
+
+  hasRequest(id: string): boolean {
+    return this.requests.has(id);
   }
 
   metricsSnapshot(opts: UnknownRecord = {}): UnknownRecord {

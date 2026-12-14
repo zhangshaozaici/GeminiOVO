@@ -320,8 +320,8 @@ export class DaemonCore {
       },
       isForegroundReserved: () => this._isForegroundReserved(),
       activeWorldKey: (prof, explicit) => this._activeWorldKey(prof, explicit),
-      repliedQuerySeqs: this.stateSync.repliedQuerySeqs,
-      clearDiscardedDrops: () => this.stateSync.discardedDropIds.clear(),
+      hasRepliedQuery: (seq) => this.stateSync.hasRepliedQuery(seq),
+      clearDiscardedDrops: () => this.stateSync.clearDiscardedDrops(),
       status: () => this.stateSync.status(),
       cancelJob: (job, opts) => this.jobQueueManager.cancel(job, opts),
       clearJobQueue: (reason) => this.jobQueueManager.clearJobQueue(reason),
@@ -395,8 +395,8 @@ export class DaemonCore {
       isDisconnecting: () => Boolean(this.sessionCoordinator.guard.disconnecting),
       getBodyReservationMs: () => this.bodyReservationMs,
       isForegroundReserved: () => this._isForegroundReserved(),
-      processedAfter: this.stateSync.processedAfter,
-      repliedQuerySeqs: this.stateSync.repliedQuerySeqs,
+      getProcessedAfter: (client) => this.stateSync.getProcessedAfter(client),
+      hasRepliedQuery: (seq) => this.stateSync.hasRepliedQuery(seq),
       ready: () => this.sessionCoordinator.ready(),
       assertOwnerHaltAcked: (ackSeq) => this.sessionCoordinator.assertOwnerHaltAcked(ackSeq),
       activeWorldKey: (prof, explicit) => this._activeWorldKey(prof, explicit),
@@ -454,25 +454,19 @@ export class DaemonCore {
       disconnect: (opts) => this.sessionCoordinator.disconnect(opts),
       metricsSnapshot: (opts) => this.stateSync.metricsSnapshot(opts),
       once: (id, sig, fn, onReuse) => this.stateSync.once(id, sig, fn, onReuse),
-      hasRequest: (id) => this.stateSync.requests.has(id),
+      hasRequest: (id) => this.stateSync.hasRequest(id),
       buildRenderRuntime: (client, args, isCompact, stateAck, onEnvelope) =>
         this.stateSync.buildRenderRuntime(client, args, isCompact, stateAck, onEnvelope),
       advanceProcessedAfter: (client, seq) => this.stateSync.advanceProcessedAfter(client, seq),
-      getProcessedAfter: (client) => this.stateSync.processedAfter.get(client) ?? 0,
+      getProcessedAfter: (client) => this.stateSync.getProcessedAfter(client),
       recordAckedReceipts: (src, delivered) => this.stateSync.recordAckedReceipts(src, delivered),
       isReceiptAckedForSource: (src, jobId, seq) => this.stateSync.isReceiptAckedForSource(src, jobId, seq),
       recordAckedQueries: (src, seqs) => this.stateSync.recordAckedQueries(src, seqs),
       isQueryAckedForSource: (src, seq) => this.stateSync.isQueryAckedForSource(src, seq),
-      hasRepliedQuery: (seq) => this.stateSync.repliedQuerySeqs.has(seq),
+      hasRepliedQuery: (seq) => this.stateSync.hasRepliedQuery(seq),
       rememberRepliedQuery: (seq) => this.stateSync.rememberRepliedQuery(seq),
-      takeChatReceivedAt: (seq) => {
-        const at = this.stateSync.chatReceivedAt.get(seq);
-        if (at !== undefined) this.stateSync.chatReceivedAt.delete(seq);
-        return at;
-      },
-      advanceLastPlainSayQuerySeq: (seq) => {
-        if (seq > this.stateSync.lastPlainSayQuerySeq) this.stateSync.lastPlainSayQuerySeq = seq;
-      },
+      takeChatReceivedAt: (seq) => this.stateSync.takeChatReceivedAt(seq),
+      advanceLastPlainSayQuerySeq: (seq) => this.stateSync.advanceLastPlainSayQuerySeq(seq),
       recordSyncReceipt: (src, receipt) => this.stateSync.recordSyncReceipt(src, receipt),
       recordDelivery: (receipt, opts) => this.stateSync.recordDelivery(receipt, opts),
       assertOwnerHaltAcked: (ackSeq) => this.sessionCoordinator.assertOwnerHaltAcked(ackSeq),
@@ -520,15 +514,55 @@ export class DaemonCore {
   get _boundBody(): DaemonBodyPortLike | null { return this.sessionCoordinator.guard.boundBody; }
   set _boundBody(value: DaemonBodyPortLike | null) { this.sessionCoordinator.guard.boundBody = value; }
 
+  /**
+   * @deprecated Owned by `StateSyncController`. Use `recordDelivery()` instead of reading or mutating this set directly.
+   * Retained with live reference semantics for external compatibility until a major release confirms no external consumers.
+   */
   get deliveredJobs() { return this.stateSync.deliveredJobs; }
+  /**
+   * @deprecated Owned by `StateSyncController`. Use `recordSyncReceipt()`, `clearReceiptSource()`, and `detach()` instead.
+   * Retained with live reference semantics for external compatibility until a major release confirms no external consumers.
+   */
   get issuedSyncReceipts() { return this.stateSync.issuedSyncReceipts; }
+  /**
+   * @deprecated Owned by `StateSyncController`. Use `stateSync.recordAckedReceipts()`, `stateSync.isReceiptAckedForSource()`, `clearReceiptSource()`, and `detach()` instead.
+   * Retained with live reference semantics for external compatibility until a major release confirms no external consumers.
+   */
   get ackedReceiptsBySource() { return this.stateSync.ackedReceiptsBySource; }
+  /**
+   * @deprecated Owned by `StateSyncController`. Use `stateSync.recordAckedQueries()`, `stateSync.isQueryAckedForSource()`, `stateSync.getLatestDrainAckSeq()`, `clearReceiptSource()`, and `detach()` instead.
+   * Retained with live reference semantics for external compatibility until a major release confirms no external consumers.
+   */
   get ackedQueryWatermarkBySource() { return this.stateSync.ackedQueryWatermarkBySource; }
+  /**
+   * @deprecated Owned by `StateSyncController`. Use `once()` and `stateSync.hasRequest()` instead.
+   * Retained with live reference semantics for external compatibility until a major release confirms no external consumers.
+   */
   get requests() { return this.stateSync.requests; }
+  /**
+   * @deprecated Owned by `StateSyncController`. Use `runtime()` and `detach()` instead.
+   * Retained with live reference semantics for external compatibility until a major release confirms no external consumers.
+   */
   get trackers() { return this.stateSync.trackers; }
+  /**
+   * @deprecated Owned by `StateSyncController`. Use `advanceProcessedAfter()`, `getProcessedAfter()`, and `detach()` instead.
+   * Retained with live reference semantics for external compatibility (and multi-client cursor inspection) until a major release confirms no external consumers.
+   */
   get processedAfter() { return this.stateSync.processedAfter; }
+  /**
+   * @deprecated Internal state owned by `StateSyncController`. Use `stateSync.rememberDiscardedDrops()` and `stateSync.clearDiscardedDrops()` instead.
+   * Retained with live reference semantics for external compatibility until a major release confirms no external consumers.
+   */
   get _discardedDropIds() { return this.stateSync.discardedDropIds; }
+  /**
+   * @deprecated Internal state owned by `StateSyncController`. Use `stateSync.rememberRepliedQuery()` and `stateSync.hasRepliedQuery()` instead.
+   * Retained with live reference semantics for external compatibility until a major release confirms no external consumers.
+   */
   get _repliedQuerySeqs() { return this.stateSync.repliedQuerySeqs; }
+  /**
+   * @deprecated Internal state owned by `StateSyncController`. Use `stateSync.rememberChatReceivedAt()` and `stateSync.takeChatReceivedAt()` instead.
+   * Retained with live reference semantics for external compatibility until a major release confirms no external consumers.
+   */
   get _chatReceivedAt() { return this.stateSync.chatReceivedAt; }
 
   get active(): JobRecord | null { return this.execState.active; }
@@ -592,6 +626,7 @@ export class DaemonCore {
   detach(client: string): void { this.stateSync.detach(client); }
   clearReceiptSource(source: string): void { this.stateSync.clearReceiptSource(source); }
   advanceProcessedAfter(client: string, seq: number): void { this.stateSync.advanceProcessedAfter(client, seq); }
+  getProcessedAfter(client: string): number { return this.stateSync.getProcessedAfter(client); }
   recordStdioMetrics(stdio: UnknownRecord | null | undefined): void { this.stateSync.recordStdioMetrics(stdio); }
   once<T>(id: string, signature: string, fn: () => T, onReuse?: () => void): T { return this.stateSync.once(id, signature, fn, onReuse); }
   recordSyncReceipt(sourceKey: string, receipt: ActionReceipt | null | undefined): void { this.stateSync.recordSyncReceipt(sourceKey, receipt); }

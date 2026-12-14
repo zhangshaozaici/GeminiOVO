@@ -37,8 +37,8 @@ export interface ExecutionWiringHost {
   isDisconnecting: () => boolean;
   getBodyReservationMs: () => number;
   isForegroundReserved: () => boolean;
-  processedAfter: Map<string, number>;
-  repliedQuerySeqs: Set<number>;
+  getProcessedAfter: (client: string | null | undefined) => number;
+  hasRepliedQuery: (seq: number) => boolean;
   ready: () => void;
   assertOwnerHaltAcked: (ackSeq?: number) => void;
   activeWorldKey: (profile?: unknown, explicit?: string | null) => string;
@@ -106,8 +106,8 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     isClosed: host.isClosed,
     isDisconnecting: host.isDisconnecting,
     getController: host.getController,
-    processedAfter: host.processedAfter,
-    repliedQuerySeqs: host.repliedQuerySeqs,
+    getProcessedAfter: host.getProcessedAfter,
+    hasRepliedQuery: host.hasRepliedQuery,
     events: services.events,
     memoryStore: services.memoryStore,
     projectManager: services.projectManager,
