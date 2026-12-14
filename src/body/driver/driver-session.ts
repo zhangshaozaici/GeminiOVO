@@ -338,6 +338,7 @@ export function setDriverStopGeneration(driver: MineflayerDriverHost, gen: numbe
     if (driver.session) {
       driver._cancelSmoothGaze(driver.session);
       driver.session.foregroundAnchors.length = 0;
+      driver.session.foregroundRetreats?.clear();
       driver.session.attributedDrops?.clear();
     }
   }

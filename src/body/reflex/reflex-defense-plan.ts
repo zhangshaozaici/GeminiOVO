@@ -204,6 +204,22 @@ export function planReflexDefense(
   return { plan, kit, threats: plan.decision.snapshot.contacts };
 }
 
+export function shouldDeferToForegroundEscape(
+  fgEscaping: boolean,
+  plan: DefensePlanLike,
+  entities: ReadonlyArray<CombatEntitySnapshot>,
+  pos: Vec3Like,
+): boolean {
+  if (!fgEscaping) return false;
+  const isCreeperFuse = plan.reason === 'creeper_fuse' || plan.decision.emergency?.kind === 'creeper_fuse';
+  if (isCreeperFuse) return false;
+  const nearestThreatDist = entities.reduce(
+    (m, e) => (!isPlayerEntity(e) && !isNonCombatEntity(e) ? Math.min(m, distance(pos, e.pos)) : m),
+    Infinity,
+  );
+  return nearestThreatDist > 2.5;
+}
+
 export function applyReflexDefensePlan(
   driver: MineflayerDriverHost,
   add: AddCandidateFn,
@@ -308,8 +324,7 @@ export function applyReflexDefensePlan(
     plan.decision.sawDanger &&
     hasActiveEscapeDanger,
   );
-  const nearestThreatDist = entities.reduce((m, e) => (!isPlayerEntity(e) && !isNonCombatEntity(e) ? Math.min(m, distance(pos, e.pos)) : m), Infinity);
-  const deferToForegroundEscape = fgEscaping && !isCreeperFuse && nearestThreatDist > 2.5;
+  const deferToForegroundEscape = shouldDeferToForegroundEscape(fgEscaping, plan, entities, pos);
   const inWaterNow = Boolean(bot.entity?.isInWater || driver.terrain().at(pos).isWater);
   const ownerGuard = evaluateOwnerGuard({
     driver, session: s, bot, entities, defs: driver.data.entitiesByName, hasWeapon: kit.hasWeapon, now: threatSample.sampleAt,
