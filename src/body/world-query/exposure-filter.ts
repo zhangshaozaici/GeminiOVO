@@ -18,12 +18,14 @@ import type {
   BotLike,
   ClusterMatch,
   ClusterPickSampleFn,
+  ClusterPickSampleWalkFn,
   ColumnLookupHint,
   ExposedCheckFn,
   ExposedHookFn,
   ExposedOnlyMode,
   MatchingStateIdsFn,
   McDataLike,
+  QueryTurnLike,
   RegistryTables,
   UncertainCellFn,
   WorldLike,
@@ -244,6 +246,24 @@ function exposureDetailTier(detail: BlockExposureDetail): number {
   return 3;
 }
 
+function isBetterExposureCandidate(
+  tagged: BlockMatch,
+  tier: number,
+  best: BlockMatch,
+  bestTier: number,
+): boolean {
+  return (
+    tier < bestTier ||
+    (tier === bestTier && (
+      tagged.distance < best.distance ||
+      (tagged.distance === best.distance && (
+        tagged.pos.x < best.pos.x ||
+        (tagged.pos.x === best.pos.x && (tagged.pos.y < best.pos.y || (tagged.pos.y === best.pos.y && tagged.pos.z < best.pos.z)))
+      ))
+    ))
+  );
+}
+
 export function makeClusterDryPicker(
   bot: BotLike | null | undefined,
   world: WorldLike | null | undefined,
@@ -260,16 +280,35 @@ export function makeClusterDryPicker(
       const detail = classifyBlockExposureDetail(bot, world, tables, minY, maxY, m.pos.x, m.pos.y, m.pos.z, opts);
       const tier = exposureDetailTier(detail);
       const tagged: BlockMatch = { ...m, ...detail };
-      if (
-        tier < bestTier ||
-        (tier === bestTier && (
-          tagged.distance < best.distance ||
-          (tagged.distance === best.distance && (
-            tagged.pos.x < best.pos.x ||
-            (tagged.pos.x === best.pos.x && (tagged.pos.y < best.pos.y || (tagged.pos.y === best.pos.y && tagged.pos.z < best.pos.z)))
-          ))
-        ))
-      ) {
+      if (isBetterExposureCandidate(tagged, tier, best, bestTier)) {
+        best = tagged;
+        bestTier = tier;
+      }
+    }
+    return best;
+  };
+}
+
+export function makeClusterDryPickerWalk(
+  bot: BotLike | null | undefined,
+  world: WorldLike | null | undefined,
+  tables: RegistryTables,
+  minY: number,
+  maxY: number,
+  opts: ExposureFilterOptions = {},
+): ClusterPickSampleWalkFn {
+  return function* (members: readonly BlockMatch[], shouldYield: () => boolean): Generator<void, BlockMatch, void> {
+    let best = members[0];
+    let bestTier = Infinity;
+    for (let i = 0; i < members.length; i++) {
+      if ((i & 63) === 0 && shouldYield()) {
+        yield;
+      }
+      const m = members[i];
+      const detail = classifyBlockExposureDetail(bot, world, tables, minY, maxY, m.pos.x, m.pos.y, m.pos.z, opts);
+      const tier = exposureDetailTier(detail);
+      const tagged: BlockMatch = { ...m, ...detail };
+      if (isBetterExposureCandidate(tagged, tier, best, bestTier)) {
         best = tagged;
         bestTier = tier;
       }
@@ -293,6 +332,35 @@ export function tagExposureMatches<T extends BlockMatch | ClusterMatch>(
     if (m.exposure !== undefined && m.waterAdjacent !== undefined && m.waterAbove !== undefined) continue;
     const p = 'pos' in m ? m.pos : m.samplePos;
     if (!p || !Number.isFinite(p.x)) continue;
+    const detail = classifyBlockExposureDetail(bot, world, tables, minY, maxY, p.x, p.y, p.z, opts);
+    m.exposure = detail.exposure;
+    m.waterAdjacent = detail.waterAdjacent;
+    m.waterAbove = detail.waterAbove;
+  }
+  return matches;
+}
+
+export async function tagExposureMatchesAsync<T extends BlockMatch | ClusterMatch>(
+  matches: T[],
+  bot: BotLike | null | undefined,
+  world: WorldLike | null | undefined,
+  tables: RegistryTables,
+  minY: number,
+  maxY: number,
+  turn: QueryTurnLike,
+  opts: ExposureFilterOptions = {},
+): Promise<T[]> {
+  if (!Array.isArray(matches) || !matches.length) return matches;
+  let checked = 0;
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i];
+    if (m.exposure !== undefined && m.waterAdjacent !== undefined && m.waterAbove !== undefined) continue;
+    const p = 'pos' in m ? m.pos : m.samplePos;
+    if (!p || !Number.isFinite(p.x)) continue;
+    if ((checked & 63) === 0 && turn.shouldYield()) {
+      await turn.yieldNow();
+    }
+    checked++;
     const detail = classifyBlockExposureDetail(bot, world, tables, minY, maxY, p.x, p.y, p.z, opts);
     m.exposure = detail.exposure;
     m.waterAdjacent = detail.waterAdjacent;

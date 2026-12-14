@@ -1,4 +1,3 @@
-import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { Vec3 } from 'vec3';
 import { ALL_BED_BLOCKS, ContractError, ERROR_CODES as E } from '../../contracts/index.js';
 import { DEFAULT_MIN_Y, DEFAULT_WORLD_HEIGHT, enumerateIntersectingSections, sectionCoord, sectionKey } from './sphere-aabb.js';
@@ -14,10 +13,13 @@ import {
   isBlockFaceOccluding,
   isBlockFaceOpen,
   makeClusterDryPicker,
+  makeClusterDryPickerWalk,
   makeExposureChecker,
   tagExposureMatches,
+  tagExposureMatchesAsync,
 } from './exposure-filter.js';
 import { BoundedMatchHeap, clusterMatches, clusterMatchesAsync } from './cluster-search.js';
+import { createQueryTurn, QueryTurn } from './query-turn.js';
 import type {
   BlockDefLike,
   BlockLike,
@@ -458,7 +460,7 @@ export class WorldQuery {
     isExposed = null,
     isCellUncertain = null,
     getEpoch = () => 0,
-    getDimension = () => 'overworld',
+    getDimension,
     maxCachedSections = 2048,
   }: WorldQueryOptions = {}) {
     this._bot = bot;
@@ -468,7 +470,7 @@ export class WorldQuery {
     this._isExposedHook = isExposed;
     this._isCellUncertain = isCellUncertain;
     this._getEpoch = getEpoch;
-    this._getDimension = getDimension;
+    this._getDimension = getDimension ?? (() => this._getBot()?.game?.dimension ?? 'overworld');
     this.sectionIndex = new SectionIndex({ maxSections: maxCachedSections });
     this._boundDimension = null;
     this._boundEpoch = null;
@@ -1300,6 +1302,8 @@ export class WorldQuery {
         ratio,
         ...(typeof stats?.maxSyncSliceMs === 'number' ? { maxSyncSliceMs: Number(stats.maxSyncSliceMs.toFixed(3)) } : {}),
         ...(typeof stats?.yieldCount === 'number' ? { yieldCount: stats.yieldCount } : {}),
+        ...(typeof stats?.computeMs === 'number' ? { computeMs: Number(stats.computeMs.toFixed(3)) } : {}),
+        ...(typeof stats?.waitMs === 'number' ? { waitMs: Number(stats.waitMs.toFixed(3)) } : {}),
       },
       enumerable: false,
     });
@@ -1413,20 +1417,24 @@ export class WorldQuery {
     spec: QuerySpec,
     rawLimit: number,
     stats: ScanStats,
-    checkCtx: () => void,
-    yieldBudgetMs: number,
+    turn: QueryTurn,
     bot: BotLike | null | undefined = null,
     world: WorldLike | null = null,
   ): Promise<WorldQueryResult> {
+    if (heap.size > 0 && turn.shouldYield()) await turn.yieldNow();
     const { matches, rawTruncated } = this._prepareMatches(heap, spec, rawLimit);
-    if (!spec.cluster) return this._attachCoverage(this._tagExposure(matches, bot, world, spec), stats);
-    const pickExposure = makeClusterDryPicker(bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, {
-      mcData: this.mcData, uncertainFn: this._isCellUncertain, matchingStateIdsForProps,
-    });
-    const clustered = await clusterMatchesAsync(matches, spec.origin, spec.limit, {
-      truncated: rawTruncated, checkCtx, yieldBudgetMs, pickExposure,
-    });
-    return this._attachCoverage(this._tagExposure(clustered, bot, world, spec), stats);
+    const expOpts = { mcData: this.mcData, uncertainFn: this._isCellUncertain, matchingStateIdsForProps };
+    if (matches.length > 0 && turn.shouldYield()) await turn.yieldNow();
+    const results: Array<BlockMatch | ClusterMatch> = spec.cluster
+      ? await clusterMatchesAsync(matches, spec.origin, spec.limit, {
+          truncated: rawTruncated,
+          turn,
+          pickExposureWalk: makeClusterDryPickerWalk(bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, expOpts),
+        })
+      : matches;
+    const tagged = await tagExposureMatchesAsync(results, bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, turn, expOpts);
+    Object.assign(stats, turn.finish());
+    return this._attachCoverage(tagged, stats);
   }
 
   _initWorldScan(bot: BotLike | null | undefined, spec: QuerySpec, world: WorldLike | null): {
@@ -1441,13 +1449,33 @@ export class WorldQuery {
       ? this._makeExposureChecker(bot, world, spec.tables, spec.worldMinY, spec.worldMaxY, spec.exposedOnly)
       : null;
     const clusterTracker: ClusterEarlyExitTracker = {
-      lastModCount: -1,
-      lastReplacements: 0,
-      lastBestDistSq: Infinity,
-      threshold: Infinity,
-      scansSinceEval: 0,
+      lastModCount: -1, lastReplacements: 0, lastBestDistSq: Infinity, threshold: Infinity, scansSinceEval: 0,
     };
     return { rawLimit, heap, isExposed, clusterTracker };
+  }
+
+  _scanNoWorld(
+    rawOpts: FindBlocksOptions,
+    bot: BotLike | null | undefined,
+    spec: QuerySpec,
+    heap: BoundedMatchHeap,
+    isExposed: ExposedCheckFn | null,
+    stats: ScanStats,
+  ): boolean {
+    if (bot && bot.cells instanceof Map) {
+      this._scanMockCells(bot as BotLike & { cells: Map<string, MockCellValue> }, spec, heap, isExposed, stats);
+      return true;
+    }
+    if (bot && typeof bot.blockAt === 'function') {
+      const boundMinY = rawOpts?.yMin !== undefined ? spec.yMin : (bot?.game?.minY ?? Math.floor(spec.origin.y - 0.5 - spec.radius));
+      const boundMaxY = rawOpts?.yMax !== undefined
+        ? spec.yMax + 1
+        : (bot?.game?.height != null ? boundMinY + bot.game.height : Math.ceil(spec.origin.y - 0.5 + spec.radius) + 1);
+      const sections = this._enumerateBoundedSections(spec, boundMinY, boundMaxY);
+      this._scanBlockAtFallback(bot as BotLike & { blockAt: NonNullable<BotLike['blockAt']> }, spec, sections, heap, isExposed, stats);
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -1456,32 +1484,18 @@ export class WorldQuery {
   findBlocksSync(opts: FindBlocksOptions | Record<string, unknown> = {}): WorldQueryResult {
     this._syncScope();
     const rawOpts = opts as FindBlocksOptions;
-    const bot = this._getBot();
-    const spec = this._resolveQuerySpec(rawOpts, bot);
+    const bot = this._getBot(), spec = this._resolveQuerySpec(rawOpts, bot);
     const stats: ScanStats = { sectionsLoaded: 0, sectionsUnloaded: 0, uncertainSkipped: 0 };
     if (!spec || spec.wantedIds.size === 0 || spec.limit <= 0 || spec.radius < 0 || spec.yMin > spec.yMax) {
       return this._attachCoverage<BlockMatch>([], stats);
     }
-
     const world = bot?.world ?? null;
     const { rawLimit, heap, isExposed, clusterTracker } = this._initWorldScan(bot, spec, world);
     if (!world) {
-      if (bot && bot.cells instanceof Map) {
-        this._scanMockCells(bot as BotLike & { cells: Map<string, MockCellValue> }, spec, heap, isExposed, stats);
-        return this._finalizeBlockResults(heap, spec, rawLimit, stats, bot, world);
-      }
-      if (bot && typeof bot.blockAt === 'function') {
-        const boundMinY = rawOpts?.yMin !== undefined ? spec.yMin : (bot?.game?.minY ?? Math.floor(spec.origin.y - 0.5 - spec.radius));
-        const boundMaxY = rawOpts?.yMax !== undefined
-          ? spec.yMax + 1
-          : (bot?.game?.height != null ? boundMinY + bot.game.height : Math.ceil(spec.origin.y - 0.5 + spec.radius) + 1);
-        const sections = this._enumerateBoundedSections(spec, boundMinY, boundMaxY);
-        this._scanBlockAtFallback(bot as BotLike & { blockAt: NonNullable<BotLike['blockAt']> }, spec, sections, heap, isExposed, stats);
-        return this._finalizeBlockResults(heap, spec, rawLimit, stats, bot, world);
-      }
-      return this._attachCoverage<BlockMatch>([], stats);
+      return this._scanNoWorld(rawOpts, bot, spec, heap, isExposed, stats)
+        ? this._finalizeBlockResults(heap, spec, rawLimit, stats, bot, world)
+        : this._attachCoverage<BlockMatch>([], stats);
     }
-
     const sections = this._enumerateBoundedSections(spec, spec.yMin, spec.yMax + 1);
     for (let i = 0; i < sections.length; i++) {
       if (this._scanWorldSection(world, sections[i], spec, heap, isExposed, stats, clusterTracker, sections.length - i) === 'break') break;
@@ -1495,45 +1509,38 @@ export class WorldQuery {
    */
   async findBlocks(opts: FindBlocksOptions | Record<string, unknown> = {}, ctx: OperationContextLike | null = null): Promise<WorldQueryResult> {
     const rawOpts = opts as FindBlocksOptions;
-    const checkCtx = () => {
-      if (ctx?.signal?.aborted) {
-        throw ctx.signal.reason instanceof ContractError ? ctx.signal.reason : new ContractError(E.INTERRUPTED, 'WorldQuery aborted.');
-      }
-      ctx?.guard?.();
-    };
-    checkCtx();
-    const startScope = this._syncScope(), bot = this._getBot(), spec = this._resolveQuerySpec(rawOpts, bot);
-    const stats: ScanStats = { sectionsLoaded: 0, sectionsUnloaded: 0, uncertainSkipped: 0, maxSyncSliceMs: 0, yieldCount: 0 };
+    const { turn } = createQueryTurn(ctx, () => this._syncScope(), rawOpts?.yieldBudgetMs ?? 4);
+    const bot = this._getBot(), spec = this._resolveQuerySpec(rawOpts, bot);
+    const stats: ScanStats = { sectionsLoaded: 0, sectionsUnloaded: 0, uncertainSkipped: 0 };
     if (!spec || spec.wantedIds.size === 0 || spec.limit <= 0 || spec.radius < 0 || spec.yMin > spec.yMax) {
+      Object.assign(stats, turn.finish());
       return this._attachCoverage<BlockMatch>([], stats);
     }
     const world = bot?.world ?? null;
-    if (!world) return this.findBlocksSync(rawOpts);
     const { rawLimit, heap, isExposed, clusterTracker } = this._initWorldScan(bot, spec, world);
+    if (!world) {
+      if (!this._scanNoWorld(rawOpts, bot, spec, heap, isExposed, stats)) {
+        Object.assign(stats, turn.finish());
+        return this._attachCoverage<BlockMatch>([], stats);
+      }
+      return this._finalizeBlockResultsAsync(heap, spec, rawLimit, stats, turn, bot, world);
+    }
     const sections = this._enumerateBoundedSections(spec, spec.yMin, spec.yMax + 1);
-    const yieldBudgetMs = Math.max(0.5, rawOpts?.yieldBudgetMs ?? 4), yieldSections = Math.max(1, rawOpts?.yieldSections ?? 24);
+    const yieldSections = Math.max(1, rawOpts?.yieldSections ?? 24);
     const yieldSkippedSections = Math.max(yieldSections * 4, 64);
-    let sliceStart = performance.now(), scannedInSlice = 0, visitedInSlice = 0;
+    if (sections.length > 0 && turn.shouldYield()) await turn.yieldNow();
+    let scannedInSlice = 0, visitedInSlice = 0;
 
     for (let i = 0; i < sections.length; i++) {
       const outcome = this._scanWorldSection(world, sections[i], spec, heap, isExposed, stats, clusterTracker, sections.length - i);
       if (outcome === 'break') break;
       visitedInSlice++;
       if (outcome === 'scanned') scannedInSlice++;
-      const elapsed = performance.now() - sliceStart;
-      if (elapsed > stats.maxSyncSliceMs!) stats.maxSyncSliceMs = elapsed;
-      if (i + 1 < sections.length && (scannedInSlice >= yieldSections || visitedInSlice >= yieldSkippedSections || elapsed >= yieldBudgetMs)) {
-        stats.yieldCount!++;
-        await yieldTurn();
-        checkCtx();
-        const curScope = this._syncScope();
-        if (curScope.epoch !== startScope.epoch || curScope.dimension !== startScope.dimension) {
-          throw new ContractError(E.EPOCH_STALE, 'World scope changed during WorldQuery.');
-        }
-        sliceStart = performance.now(); scannedInSlice = 0; visitedInSlice = 0;
+      if (i + 1 < sections.length && (scannedInSlice >= yieldSections || visitedInSlice >= yieldSkippedSections || turn.shouldYield())) {
+        await turn.yieldNow();
+        scannedInSlice = 0; visitedInSlice = 0;
       }
     }
-    stats.maxSyncSliceMs = Math.max(stats.maxSyncSliceMs!, performance.now() - sliceStart);
-    return this._finalizeBlockResultsAsync(heap, spec, rawLimit, stats, checkCtx, yieldBudgetMs, bot, world);
+    return this._finalizeBlockResultsAsync(heap, spec, rawLimit, stats, turn, bot, world);
   }
 }

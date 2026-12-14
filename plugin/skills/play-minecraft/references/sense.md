@@ -2,6 +2,8 @@
 
 # Observe state, blocks, entities, drops, recipes, and chat
 
+[API index](api-index.md) · [Full reference](api.md) · [Error codes](api.md#error-codes)
+
 Read capabilities may run concurrently with `Promise.all(...)`. Write capabilities acquire the single body write slot serially.
 
 ### `mc.observe` (read)
@@ -67,3 +69,25 @@ Send a single-line plain chat message during a running script without acquiring 
 
 - `text` (`string`, required): Single-line plain text message (1..200 chars, no "/" prefix).
 - Returns: `{ status, sent, text, effects, reason? }`
+
+## Nested Schemas
+
+- **`Snapshot` (`observe({ what: "state" })`)**: `{ epoch, dimension, ultrawarm, levelId?, pos, yaw, pitch, health, food, onGround, oxygen?, isInWater?, inWater?, breathState?, activeReflex?, isInLava?, env: { dayPhase, weather, biome, light }, time: { timeOfDay, isDay }, inventory, emptySlots, equipment: { hand, offhand, head, torso, legs, feet }, potionEffects, effects, hotbar, nearby: [{ id, name, type, distance, pos, related? }], loadedChunkRadius, activeJob }`.
+- **`BlocksResult` (`observe({ what: "blocks", positions, includeProps? })`)**: `{ epoch, dimension, blocks: [{ pos, state: "known"|"unloaded"|"uncertain", block?, properties? }] }` (`1..128` cells <=48m).
+- **`BoxResult` (`observe({ what: "box", min, max, includeProps? })`)**: `{ min, max, size, palette, rle, complete }` (3D RLE, `1..4096` cells).
+- **`ScanAroundResult` (`observe({ what: "scan", radius? })`)**: `{ center, dimension, yaw, sampledAt, radius, grid: string[], legend }` (`radius` `4..48`; `@` self `.` level `^` up `,` down `v` drop `#` wall `~` water `!` lava `x` buffer `T` tree `?` unloaded).
+- **`WindowSnapshot` (`observe({ what: "window" })`)**: `{ epoch, windowGeneration, isPlayerInventory, id, type, title, slotCount, inventoryStart, inventoryStateStale, properties, containerSlots, playerSlots, craftingSlots, armorSlots, cursor }`. Use a player stack's `windowSlot` for window actions; verify transfers with `changedSlots`.
+- **`ContainersResult` (`observe({ what: "containers", radius?, origin? })`)**: `{ containers: [{ pos, block?, type?, title?, label?, items? }] }`.
+- **`FindResult` (`find({ kind, ... })`)** (`radius` `1..96`, `limit` `1..128`): `blocks` (`name`/`names`, `#ores|#logs|#fluids|#stations|#beds`, `props`, `cluster`, `exposedOnly: true|"open_face"|"open_air"`) -> `[{ block, pos: { x, y, z }, distance }]` (or cluster `{ center, samplePos, count, minY, maxY, distance, block }`); `entities` (`category`, `username`) -> `[{ id, name, username?, type, category?, pos, distance, health? }]`; `drops` -> `[{ id, item, count, pos, distance? }]`; `recipes` -> `{ recipes: [{ item, yield, requiresTable, ingredients }] }`.
+
+## Examples
+
+```js
+// 1. Search clustered ore veins across loaded chunks
+const veins = await mc.find({ kind: "blocks", names: ["#ores"], radius: 48, cluster: true });
+// 2. Read a 3D RLE volume (<= 4096 cells)
+const box = await mc.observe({ what: "box", min: { x: 0, y: 63, z: 0 }, max: { x: 7, y: 68, z: 7 } });
+// 3. Wait for the next drop event and narrate progress (max 5/script, no "/")
+await mc.wait({ durationMs: 2000, until: "drop" });
+await mc.say({ text: "发现铁矿脉，正在顺着矿道往下挖。" });
+```

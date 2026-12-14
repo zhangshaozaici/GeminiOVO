@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { parse as parseJs } from 'acorn';
 import { API_DOC_FILES, renderApiDocs, renderApiDocFiles } from '../../scripts/gen-api-docs.mjs';
 import { installPlugin } from '../../scripts/install-plugin.mjs';
 import * as contracts from '../../dist/contracts/index.js';
 import {
-  ALL_BED_BLOCKS, ALWAYS_EDIBLE_FOODS, API_VERSION, ARMOR_SLOT_RANK, BLOCK_REQUIRED_TIER, BULK_JUNK_ITEMS, CONTRACT_PARAM_KEYS,
+  ALL_BED_BLOCKS, ALWAYS_EDIBLE_FOODS, API_VERSION, ARMOR_SLOT_RANK, BLOCK_REQUIRED_TIER, BULK_JUNK_ITEMS, CAPABILITY_DOMAINS, CONTRACT_PARAM_KEYS,
   CROP_CATALOG, CROP_HARVEST_RESULTS, CROP_HARVEST_SOURCES, ContractError, ERROR_CODES, FUEL_ITEMS_PER_UNIT,
   ITEM_ZH_LABELS, KNOWN_SAFE_FOODS, LIMITS, LIVING_CROP_MATURE_AGE, MCP_TOOLS, MCP_TOOL_NAMES,
   MINERAL_CATEGORY_ITEMS, PICKAXE_TIERS, PLAYBOOK_CATALOG, PLAYBOOK_IDS, PLAYBOOK_SPECS, PLAYBOOK_VALIDATORS,
@@ -39,6 +40,49 @@ function makeTempDir(t, prefix = 'gemini-ovo-cp-') {
   return dir;
 }
 
+function slugifyHeading(text) {
+  return text.replace(/`/g, '').trim().toLowerCase().replace(/[^a-z0-9 _-]/g, '').replace(/\s+/g, '-');
+}
+function stripFencedCode(md) { return md.replace(/^```[\s\S]*?^```/gm, ''); }
+function extractHeadingSlugs(md) {
+  return new Set(Array.from(stripFencedCode(md).matchAll(/^#{1,6}\s+(.+)$/gm), (m) => slugifyHeading(m[1])));
+}
+function extractMarkdownLinks(md) {
+  return Array.from(stripFencedCode(md).matchAll(/\[([^\]]+)\]\(([^)\s]+)\)/g), (m) => {
+    const [file, fragment = ''] = m[2].split('#');
+    return { label: m[1], target: m[2], file, fragment };
+  });
+}
+function extractCapabilitySection(md, capId) {
+  const startMatch = new RegExp(`^### \`${capId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\` \\((?:read|write)\\)$`, 'm').exec(md);
+  if (!startMatch) return null;
+  const rest = md.slice(startMatch.index + startMatch[0].length);
+  const nextHeading = /\n#{2,3}\s+/.exec(rest);
+  return startMatch[0] + (nextHeading ? rest.slice(0, nextHeading.index) : rest);
+}
+async function runValidatedDocSnippet(code, sourceLabel) {
+  parseJs(`async function __docExample(mc) {\n${code}\n}`, { ecmaVersion: 'latest', sourceType: 'script' });
+  const calls = [];
+  const mcProxy = new Proxy({}, {
+    get(_target, prop) {
+      if (typeof prop !== 'string') return undefined;
+      return async (args) => {
+        const capId = `mc.${prop}`;
+        assert.ok(getCapability(capId), `${sourceLabel}: unknown capability ${capId}`);
+        const validated = validateCapabilityArgs(capId, args);
+        calls.push({ capId, validated });
+        if (capId === 'mc.use' && validated.want?.window) return { status: 'ok', effects: 'confirmed', window: { id: 2 } };
+        if (capId === 'mc.observe' && validated.what === 'window') {
+          return { id: 2, isPlayerInventory: false, windowGeneration: 1, playerSlots: [{ name: 'raw_iron', count: 12, windowSlot: 30 }] };
+        }
+        return { status: 'ok', effects: 'confirmed' };
+      };
+    },
+  });
+  await new Function('mc', `return (async () => {\n${code}\n})();`)(mcProxy);
+  return calls;
+}
+
 test('MCP tools expose 9 resident schemas within budget, generated docs stay aligned, and installPlugin prunes stale V4 docs', async (t) => {
   assert.deepEqual(MCP_TOOL_NAMES, ['status', 'connect', 'disconnect', 'say', 'get_events', 'run_script', 'stop', 'memory', 'blueprint']);
   assert.equal(MCP_TOOLS.length, 9);
@@ -67,6 +111,7 @@ test('MCP tools expose 9 resident schemas within budget, generated docs stay ali
   const docs = renderApiDocFiles();
   assert.equal(API_DOC_FILES.length, 7);
   assert.deepEqual(Object.keys(docs).sort(), [...API_DOC_FILES].sort());
+  assert.deepEqual(renderApiDocFiles(), docs, 'renderApiDocFiles must be idempotent');
   assert.ok(Buffer.byteLength(docs['playbooks-index.md'], 'utf8') <= 4096);
   for (const pbId of PLAYBOOK_IDS) assert.ok(docs['playbooks-index.md'].includes(`\`${pbId}\``));
   assert.ok(docs['playbooks-index.md'].includes('`400` writes + `1600` reads'));
@@ -75,25 +120,96 @@ test('MCP tools expose 9 resident schemas within budget, generated docs stay ali
 
   const extractIds = (md) => Array.from(md.matchAll(/^### `(mc\.[^`]+)`/gm), (m) => m[1]);
   assert.equal(extractIds(docs['api.md']).length, 13);
-  const domainCounts = { 'sense.md': 4, 'move.md': 3, 'act.md': 3, 'items.md': 3 };
-  const allDomainIds = [];
-  for (const [file, count] of Object.entries(domainCounts)) {
-    assert.ok(docs['api-index.md'].includes(`](${file})`));
-    const fileIds = extractIds(docs[file]);
-    assert.equal(fileIds.length, count);
-    allDomainIds.push(...fileIds);
-  }
-  assert.deepEqual([...allDomainIds].sort(), SCRIPT_CAPABILITIES.map((c) => c.id).sort());
-  assert.equal(extractIds(docs['api-index.md']).length, 13);
-  for (const cap of SCRIPT_CAPABILITIES) assert.ok(docs['api-index.md'].includes(cap.signature));
-  for (const token of [
-    '[Full API reference (13)](api.md)', 'max `400` calls/script', 'Snapshot', 'loadedChunkRadius', 'potionEffects',
-    'BlocksResult', 'BoxResult', 'ScanAroundResult', 'WindowSnapshot', 'FindResult', 'pos: { x, y, z }, distance',
-    '#ores', 'portalFrame', '## MCP Tools', '## Error Codes',
+
+  // Short navigation index constraints: concise, no inline capability blocks, retains core rules
+  const indexMd = docs['api-index.md'];
+  assert.ok(Buffer.byteLength(indexMd, 'utf8') <= 4096, `api-index.md should stay a short index (<=4096B), got ${Buffer.byteLength(indexMd, 'utf8')}`);
+  assert.equal(extractIds(indexMd).length, 0, 'api-index.md must not inline full capability sections');
+  for (const coreRule of [
+    'max `400` calls/script', '`20` min wall', '`6` s sync window', '`5` `mc.say`/script', '`5000` ms',
+    '`Pos` = `{ x, y, z }` (int)', '`Point` = `{ x, y, z }` (float)', 'lib.helpers.classifyReceipt(receipt)',
+    'effects: "unknown"', 'never auto-replay', '[Full API reference (13)](api.md)',
   ]) {
-    assert.ok(docs['api-index.md'].includes(token), `Missing ${token}`);
+    assert.ok(indexMd.includes(coreRule), `api-index.md missing core rule: ${coreRule}`);
   }
-  assert.equal(docs['api-index.md'].includes('distance, x, y, z, properties?'), false);
+
+  // Every markdown link & heading anchor from index and domain docs must resolve
+  const headingSlugsByFile = Object.fromEntries(API_DOC_FILES.map((file) => [file, extractHeadingSlugs(docs[file])]));
+  const domainFiles = CAPABILITY_DOMAINS.map((d) => `${d}.md`);
+  for (const srcFile of ['api-index.md', ...domainFiles]) {
+    const links = extractMarkdownLinks(docs[srcFile]);
+    assert.ok(links.length > 0, `${srcFile} should contain navigation links`);
+    for (const link of links) {
+      assert.ok(Object.hasOwn(docs, link.file), `${srcFile} links to missing doc: ${link.target}`);
+      if (link.fragment) assert.ok(headingSlugsByFile[link.file].has(link.fragment), `${srcFile} broken anchor: ${link.target}`);
+    }
+  }
+
+  // Unique domain ownership & direct reachability from api-index.md to full params/returns
+  const ownerByCap = new Map();
+  for (const file of domainFiles) {
+    assert.ok(indexMd.includes(`](${file})`), `api-index.md missing domain link to ${file}`);
+    for (const id of extractIds(docs[file])) {
+      assert.equal(ownerByCap.has(id), false, `Duplicate primitive ${id} across domain docs`);
+      ownerByCap.set(id, file);
+    }
+  }
+  assert.equal(ownerByCap.size, SCRIPT_CAPABILITIES.length);
+  for (const cap of SCRIPT_CAPABILITIES) {
+    const expectedFile = `${cap.domain}.md`;
+    assert.equal(ownerByCap.get(cap.id), expectedFile, `${cap.id} owned by wrong domain doc`);
+    assert.ok(indexMd.includes(`[\`${cap.id}\`](${expectedFile}#${slugifyHeading(`${cap.id} (${cap.kind})`)})`), `api-index.md missing direct link for ${cap.id}`);
+    for (const targetFile of [expectedFile, 'api.md']) {
+      const section = extractCapabilitySection(docs[targetFile], cap.id);
+      assert.ok(section && section.includes(cap.signature) && section.includes(cap.summary) && section.includes(`- Returns: \`${cap.returns}\``), `${targetFile} incomplete for ${cap.id}`);
+      for (const param of cap.params) assert.ok(section.includes(`- \`${param.name}\``), `${targetFile} missing param ${param.name} for ${cap.id}`);
+    }
+  }
+
+  // Previously-inline nested schemas, MCP tools, and error code meanings are reachable via links
+  const indexTargets = new Set(extractMarkdownLinks(indexMd).map((l) => l.target));
+  for (const t of ['api.md', 'api.md#nested-schemas', 'api.md#canonical-js-examples', 'api.md#mcp-tools', 'api.md#error-codes']) {
+    assert.ok(indexTargets.has(t), `api-index.md missing link target ${t}`);
+  }
+  for (const token of [
+    'Snapshot', 'loadedChunkRadius', 'potionEffects', 'BlocksResult', 'BoxResult', 'ScanAroundResult',
+    'WindowSnapshot', 'ContainersResult', 'FindResult', 'pos: { x, y, z }, distance', '#ores',
+  ]) {
+    assert.ok(docs['sense.md'].includes(token) && docs['api.md'].includes(token), `Missing nested schema token ${token}`);
+  }
+  for (const file of ['sense.md', 'api.md', 'api-index.md']) {
+    assert.equal(docs[file].includes('distance, x, y, z, properties?'), false, `${file} contains stale FindResult shape`);
+  }
+  for (const token of ['portalFrame', 'ItemRef', 'PrepStep', 'fluidSource']) {
+    assert.ok(docs['act.md'].includes(token) && docs['api.md'].includes(token), `Missing act token ${token}`);
+  }
+  for (const token of ['WindowSnapshot', 'windowSlot', 'changedSlots', 'ItemRef']) {
+    assert.ok(docs['items.md'].includes(token), `items.md missing ${token}`);
+  }
+  for (const tool of MCP_TOOLS) assert.ok(docs['api.md'].includes(`| \`${tool.name}\` |`), `api.md missing MCP tool ${tool.name}`);
+  for (const code of Object.keys(ERROR_CODES)) {
+    const rowMatch = new RegExp(`^\\| \`${code}\` \\| ([^|\\n]+?) \\|$`, 'm').exec(docs['api.md']);
+    assert.ok(rowMatch && rowMatch[1].trim().length >= 8, `api.md missing meaning for error code ${code}`);
+  }
+
+  // All quick examples in api-index.md and fenced JS examples in domain docs & api.md pass real contract validation
+  const quickExampleMatches = Array.from(indexMd.matchAll(/\|\s*`(mc\.[a-z]+\([^`]+\))`\s*\|$/gm), (m) => m[1]);
+  assert.equal(quickExampleMatches.length, domainFiles.length, 'api-index.md must provide 1 quick example per domain');
+  for (const expr of quickExampleMatches) {
+    assert.equal((await runValidatedDocSnippet(`await ${expr};`, 'api-index.md quick example')).length, 1);
+  }
+  const domainValidatedCaps = new Set();
+  for (const file of [...domainFiles, 'api.md']) {
+    const blocks = Array.from(docs[file].matchAll(/```js\n([\s\S]*?)```/g), (m) => m[1]);
+    assert.ok(blocks.length >= 1, `${file} must include at least one JS example block`);
+    for (const [idx, block] of blocks.entries()) {
+      const calls = await runValidatedDocSnippet(block, `${file}#example-${idx + 1}`);
+      assert.ok(calls.length >= 1, `${file}#example-${idx + 1} must invoke at least one mc.* primitive`);
+      if (file !== 'api.md') for (const c of calls) domainValidatedCaps.add(c.capId);
+    }
+  }
+  assert.equal(domainValidatedCaps.size, SCRIPT_CAPABILITIES.length, 'Domain examples must cover all 13 mc.* primitives');
+
   for (const file of API_DOC_FILES) {
     const committed = readFileSync(new URL(`../../plugin/skills/play-minecraft/references/${file}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
     assert.equal(committed, docs[file], `${file} drift`);
@@ -114,6 +230,9 @@ test('MCP tools expose 9 resident schemas within budget, generated docs stay ali
   for (const stale of ['build.md', 'combat.md', 'furnace.md']) assert.equal(existsSync(join(refsDir, stale)), false);
   assert.equal(readFileSync(join(refsDir, 'my-survival-notes.md'), 'utf8'), '# custom\n');
   for (const docFile of [...API_DOC_FILES, 'companion.md']) assert.equal(existsSync(join(refsDir, docFile)), true);
+  for (const docFile of API_DOC_FILES) {
+    assert.equal(readFileSync(join(refsDir, docFile), 'utf8').replace(/\r\n/g, '\n'), docs[docFile], `installed ${docFile} mismatch`);
+  }
   const env = JSON.parse(readFileSync(join(target, 'mcp_config.json'), 'utf8')).mcpServers['gemini-ovo'].env;
   assert.deepEqual(
     [env.GEMINI_OVO_DESKTOP_COMPACT, env.GEMINI_OVO_DAEMON_HOST, env.GEMINI_OVO_DAEMON_PORT],
