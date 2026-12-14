@@ -118,20 +118,31 @@ async function launch() {
   bridge.stderr.setEncoding('utf8').on('data', chunk => record('bridge', chunk));
   const replies = lines(bridge.stdout);
   let seq = 0;
-  async function rpc(method, params = {}) {
+  async function rpcRaw(method, params = {}) {
     const frame = { jsonrpc: '2.0', method, params };
     if (!method.startsWith('notifications/')) frame.id = ++seq;
     record('request', frame);
     bridge.stdin.write(JSON.stringify(frame) + '\n');
-    if (frame.id === undefined) return;
+    if (frame.id === undefined) return undefined;
     const { done, value } = await within(replies.next(), method);
     assert.ok(!done, 'Bridge closed during ' + method);
     const reply = JSON.parse(value);
     record('response', reply);
     assert.equal(reply.jsonrpc, '2.0');
     assert.equal(reply.id, frame.id);
+    return reply;
+  }
+  async function rpc(method, params = {}) {
+    const reply = await rpcRaw(method, params);
+    if (reply === undefined) return;
     assert.ok(!reply.error, JSON.stringify(reply.error));
     return reply.result;
+  }
+  async function rpcError(method, params = {}, expectedCode = -32602) {
+    const reply = await rpcRaw(method, params);
+    assert.ok(reply?.error, `Expected JSON-RPC error for ${method} ${JSON.stringify(params)}`);
+    assert.equal(reply.error.code, expectedCode);
+    return reply.error;
   }
   async function tool(name, args = {}, expectedError) {
     const result = await rpc('tools/call', { name, arguments: args });
@@ -151,20 +162,81 @@ async function launch() {
   assert.ok(!summary.instances.some(i => i.instance === status.daemon_instance_id));
   summary.instances.push({ port, pid: daemon.pid, instance: status.daemon_instance_id });
   pass('doctor');
-  return { rpc, tool };
+  return { rpc, rpcError, tool, hello };
 }
 
-async function catalog({ rpc }) {
+async function catalog({ rpc, rpcError, hello }) {
+  assert.ok(hello.instructions.includes('gemini-ovo://playbooks/summary'));
+  assert.ok(hello.instructions.includes('gemini-ovo://playbooks/<id>'));
+  assert.ok(hello.instructions.includes('gemini-ovo://playbooks'));
+  assert.equal(hello.instructions.includes('paramsSchema'), false);
+
   const { tools } = await rpc('tools/list');
+  assert.equal(tools.length, 9);
   const script = tools.find(t => t.name === 'run_script');
   assert.ok(script?.inputSchema.required.includes('request_id') && tools.some(t => t.name === 'memory'));
+
   const { resources } = await rpc('resources/list');
-  const uri = 'gemini-ovo://playbooks';
-  assert.ok(resources.some(r => r.uri === uri));
-  const { contents } = await rpc('resources/read', { uri });
-  const ids = JSON.parse(contents[0].text).playbooks.map(p => p.id);
+  const fullUri = 'gemini-ovo://playbooks';
+  const summaryUri = 'gemini-ovo://playbooks/summary';
+  assert.ok(resources.some(r => r.uri === fullUri));
+  assert.ok(resources.some(r => r.uri === summaryUri));
+  const { resourceTemplates } = await rpc('resources/templates/list');
+  assert.ok(resourceTemplates.some(tpl => tpl.uriTemplate === 'gemini-ovo://playbooks/{id}'));
+
+  const guideText = (await rpc('resources/read', { uri: 'gemini-ovo://guide' })).contents[0].text;
+  assert.ok(guideText.includes(summaryUri) && guideText.includes('gemini-ovo://playbooks/<id>') && guideText.includes(fullUri));
+
+  const fullText = (await rpc('resources/read', { uri: fullUri })).contents[0].text;
+  const full = JSON.parse(fullText);
+  const ids = full.playbooks.map(p => p.id);
+  assert.equal(ids.length, 8);
   assert.ok(ids.includes('travel') && ids.includes('gather'));
-  assert.deepEqual(ids.sort(), script.inputSchema.properties.playbook.enum.sort());
+  assert.deepEqual([...ids].sort(), [...script.inputSchema.properties.playbook.enum].sort());
+
+  const summaryText = (await rpc('resources/read', { uri: summaryUri })).contents[0].text;
+  const summary = JSON.parse(summaryText);
+  assert.equal(summary.api_version, full.api_version);
+  assert.equal(summary.protocol_version, full.protocol_version);
+  assert.deepEqual(summary.limits, full.limits);
+  assert.equal(summary.detail_uri_template, 'gemini-ovo://playbooks/{id}');
+  assert.equal(summary.full_catalog_uri, fullUri);
+  assert.equal(summary.playbooks.length, full.playbooks.length);
+  assert.ok(Buffer.byteLength(summaryText, 'utf8') < Buffer.byteLength(fullText, 'utf8') / 10);
+
+  const fullById = new Map(full.playbooks.map(p => [p.id, p]));
+  for (const entry of summary.playbooks) {
+    assert.ok(resources.some(r => r.uri === entry.uri), `missing detail resource in resources/list: ${entry.uri}`);
+    const expected = fullById.get(entry.id);
+    assert.ok(expected);
+    assert.deepEqual(entry, {
+      id: expected.id,
+      version: expected.version,
+      stage: expected.stage,
+      summary: expected.summary,
+      uri: `gemini-ovo://playbooks/${expected.id}`,
+    });
+    const detailRes = await rpc('resources/read', { uri: entry.uri });
+    assert.equal(detailRes.contents[0].uri, entry.uri);
+    const detail = JSON.parse(detailRes.contents[0].text);
+    assert.equal(detail.api_version, full.api_version);
+    assert.equal(detail.protocol_version, full.protocol_version);
+    assert.deepEqual(detail.limits, full.limits);
+    assert.deepEqual(detail.playbook, expected);
+  }
+
+  for (const badParams of [
+    {},
+    { uri: 'gemini-ovo://playbooks/' },
+    { uri: 'gemini-ovo://playbooks/nonexistent' },
+    { uri: 'gemini-ovo://playbooks/../guide' },
+    { uri: 'gemini-ovo://playbooks/gather/extra' },
+    { uri: 'gemini-ovo://playbooks/gather?debug=1' },
+    { uri: 'gemini-ovo://playbooks/__proto__' },
+  ]) {
+    await rpcError('resources/read', badParams, -32602);
+  }
+
   const { prompts } = await rpc('prompts/list');
   assert.ok(prompts.some(p => p.name === 'build-base'));
   const plan = await rpc('prompts/get', { name: 'build-base', arguments: { style: 'villa' } });
