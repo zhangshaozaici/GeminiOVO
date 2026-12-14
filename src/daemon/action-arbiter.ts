@@ -25,6 +25,12 @@ function normalizeRevokeReason(reason: unknown, fallback: RevokeReason = REVOKE_
   return VALID_REVOKE_REASONS.has(reason as string) ? (reason as RevokeReason) : fallback;
 }
 
+export function explicitPlaybookRetreatKind(invocation: UnknownRecord | null | undefined): ForegroundRetreatKind | null {
+  if (invocation?.mode !== 'playbook' || invocation.playbook !== 'travel') return null;
+  const intent = asRecord(invocation.params)?.intent;
+  return intent === 'retreat_home' || intent === 'surface' ? intent : null;
+}
+
 export interface ArbiterOpContext {
   mutationRecord?: MutationRecordLike | null;
   hasActiveWriteFence?: () => boolean;

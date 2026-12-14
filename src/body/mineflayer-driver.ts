@@ -358,10 +358,11 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
   }
   async findBlocksAsync(opts: UnknownRecord = {}, ctx: OperationContextLike | null = null) {
     const s = this.session;
+    const epoch = this.epoch;
     const tactical = s?.tactical;
     const dimension = s?.bot?.game?.dimension;
     const matches = await this.worldQuery.findBlocks(opts, ctx);
-    if (tactical === this.session?.tactical && dimension === s?.bot?.game?.dimension) {
+    if (s === this.session && epoch === this.epoch && tactical === this.session?.tactical && dimension === s?.bot?.game?.dimension) {
       tactical?.rememberTargets?.(matches, s?.bot?.entity?.position);
     }
     return matches;

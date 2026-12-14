@@ -16,8 +16,7 @@ import {
   normalizePipelineExpect,
   normalizeRunScriptInvocation,
 } from '../contracts/index.js';
-import type { ActionArbiter, BodyLease } from './action-arbiter.js';
-import { explicitPlaybookRetreatKind } from './queue-execution.js';
+import { explicitPlaybookRetreatKind, type ActionArbiter, type BodyLease } from './action-arbiter.js';
 import { safeBodyDimension, safeSectionRev } from './body-accessors.js';
 import type { DaemonExecutionState, DaemonRuntimeView } from './daemon-host.js';
 import type { MemoryStore } from './memory-store.js';

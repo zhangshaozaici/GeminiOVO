@@ -165,7 +165,7 @@ async function launch() {
   return { rpc, rpcError, tool, hello };
 }
 
-async function catalog({ rpc, rpcError, hello }) {
+async function catalog({ rpc, rpcError, hello, tool }) {
   assert.ok(hello.instructions.includes('gemini-ovo://playbooks/summary'));
   assert.ok(hello.instructions.includes('gemini-ovo://playbooks/<id>'));
   assert.ok(hello.instructions.includes('gemini-ovo://playbooks'));
@@ -175,6 +175,9 @@ async function catalog({ rpc, rpcError, hello }) {
   assert.equal(tools.length, 9);
   const script = tools.find(t => t.name === 'run_script');
   assert.ok(script?.inputSchema.required.includes('request_id') && tools.some(t => t.name === 'memory'));
+  const statusTool = tools.find(t => t.name === 'status');
+  assert.deepEqual(Object.keys(statusTool?.inputSchema?.properties ?? {}).sort(), ['capabilities', 'job_id', 'metrics', 'plan_id']);
+  assert.equal(statusTool?.inputSchema?.additionalProperties, false);
 
   const { resources } = await rpc('resources/list');
   const fullUri = 'gemini-ovo://playbooks';
@@ -186,6 +189,30 @@ async function catalog({ rpc, rpcError, hello }) {
 
   const guideText = (await rpc('resources/read', { uri: 'gemini-ovo://guide' })).contents[0].text;
   assert.ok(guideText.includes(summaryUri) && guideText.includes('gemini-ovo://playbooks/<id>') && guideText.includes(fullUri));
+
+  const baselineState = await tool('get_events', { wait_s: 0 });
+  assert.match(baselineState.runtime_state, /^<runtime_state /);
+  assert.doesNotMatch(baselineState.runtime_state, /base_rev=/);
+  const deltaState = await tool('get_events', { wait_s: 0 });
+  assert.match(deltaState.runtime_state, /base_rev=/);
+  for (const text of [hello.instructions, guideText]) {
+    const recovery = /`(\w+)\((\{[^\n`]*"full_state"[^\n`]*\})\)`/.exec(text);
+    assert.ok(recovery, 'Missing runnable JSON state-recovery example');
+    assert.match(text, /last processed event cursor/i);
+    assert.match(text, /unread owner messages/i);
+    const args = JSON.parse(recovery[2]);
+    assert.equal(recovery[1], 'get_events');
+    assert.equal(args.wait_s, 0);
+    assert.equal(args.full_state, true);
+    const recovered = await tool(recovery[1], args);
+    assert.match(recovered.runtime_state, /^<runtime_state /);
+    assert.doesNotMatch(recovered.runtime_state, /base_rev=/);
+    assert.equal(recovered.job_id, undefined);
+  }
+  await tool('status', { full_state: true }, 'BAD_ARGUMENT');
+  const afterRecoveryStatus = await tool('status');
+  assert.equal(afterRecoveryStatus.active_job, null);
+  assert.equal(afterRecoveryStatus.queue_len, 0);
 
   const fullText = (await rpc('resources/read', { uri: fullUri })).contents[0].text;
   const full = JSON.parse(fullText);

@@ -129,7 +129,7 @@ function hasUnknownSegmentEffect(ms: MissionState, segRes: SegmentResult, segDis
       ms.objectiveState?.unresolvedDispatch ||
       classifyReceipt(toClassifiableReceipt(segRes)).isUnknown ||
       classifyReceipt(toClassifiableReceipt(segRes.returned)).isUnknown ||
-      ms.aggUnconfirmed.length > 0 ||
+      !ms.unconfirmedLedger.isEmpty ||
       segRes.error?.code === E.UNCONFIRMED_EFFECT ||
       (segRes.error?.code === 'WRITE_FENCE' &&
         classifyReceipt(toClassifiableReceipt({ ...(errDetails ?? {}), reason: 'write_fence' })).isUnknown),
@@ -377,7 +377,7 @@ export class MissionSupervisor {
       check?.();
     } catch (err) {
       const norm = normalizeError(err);
-      if (ms.aggEffects === FX.UNKNOWN || ms.aggUnconfirmed.length > 0) {
+      if (ms.aggEffects === FX.UNKNOWN || !ms.unconfirmedLedger.isEmpty) {
         return { halt: true, result: escalateMissionResult(ms, { reason: norm.code ?? 'admission_aborted', state: J.ERROR, error: norm }) };
       }
       return { halt: true, result: buildMissionAggregatedResult(ms, { state: J.ERROR, error: norm, returned: null }) };
@@ -385,7 +385,7 @@ export class MissionSupervisor {
     if (ms.timedOut || performance.now() >= ms.missionDeadlineMono) {
       ms.timedOut = true;
       const err = normalizeError(new ContractError(E.TIMEOUT, 'Mission wall-clock limit reached.'));
-      if (ms.aggEffects === FX.UNKNOWN || ms.aggUnconfirmed.length > 0) {
+      if (ms.aggEffects === FX.UNKNOWN || !ms.unconfirmedLedger.isEmpty) {
         return { halt: true, result: escalateMissionResult(ms, { reason: E.TIMEOUT, state: J.ERROR, error: err }) };
       }
       return { halt: true, result: buildMissionAggregatedResult(ms, { state: J.ERROR, error: err, returned: null }) };
