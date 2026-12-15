@@ -227,7 +227,7 @@ function refusedPayload(
 
 export async function handleSharedMemoryCall(
   ctx: SharedMemoryToolContext,
-  action: 'remember' | 'recall',
+  action: 'remember' | 'recall' | 'forget',
   args: UnknownRecord,
   profile: string,
 ): Promise<UnknownRecord> {
@@ -285,6 +285,20 @@ export async function handleSharedMemoryCall(
       evidence: args.evidence ?? null,
       meta,
     });
+    if (!saved.ok) {
+      return {
+        ok: false,
+        status: 'skipped',
+        skipped: true,
+        reason: saved.reason,
+        scope: 'shared',
+        world_scope_key: world.scopeKey,
+        world_confidence: world.confidence,
+        owner_key: ownerRes.owner.ownerKey,
+        id: saved.id,
+        message: '该记录已被遗忘并写入墓碑，不会自动补回。',
+      };
+    }
     const sig = worldSignatureFromIdentity(world);
     if (sig) store.recordWorldSignatureSync(sig);
     return {
@@ -296,6 +310,24 @@ export async function handleSharedMemoryCall(
       provenance_reason: saved.provenanceReason,
       entry: saved.entry,
       snippet: saved.snippet,
+    };
+  }
+
+  if (action === 'forget') {
+    const forgot = await store.forgetScoped({
+      worldScopeKey: world.scopeKey,
+      ownerKey: ownerRes.owner.ownerKey,
+      id: asString(args.id) ?? asString(args.key) ?? null,
+      query: asString(args.query) ?? asString(args.text) ?? null,
+      tags: Array.isArray(args.tags) ? args.tags.map(String) : null,
+      lane: meta?.lane === 'manual' || meta?.lane === 'curated' ? meta.lane : 'all',
+    });
+    return {
+      ...forgot,
+      scope: 'shared',
+      world_scope_key: world.scopeKey,
+      world_confidence: world.confidence,
+      owner_key: ownerRes.owner.ownerKey,
     };
   }
 
