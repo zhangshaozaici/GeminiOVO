@@ -4,6 +4,7 @@ import {
   edgeCorridorBounds,
   edgeHasEdit,
   isSuffixEligiblePrefix,
+  policyRevisionOf,
   positionOf,
   type EngineContextLike,
   type EngineEdge,
@@ -141,6 +142,7 @@ export function createEnginePlanner(env: EnginePlanningEnv) {
 
   const makePlan = (stance: LocoStance, { prefix = false, job }: { prefix?: boolean; job?: SuffixJob } = {}): Promise<EnginePlan> => {
     const baseView = terrain.cached() as EngineTerrainLike, seq = ex.changeSeq, planInvRev = env.getInvRevision();
+    const planPolicyRev = policyRevisionOf(blockPolicy);
     const hasVirtual = Boolean(job?.virtualEdits?.size);
     const view = hasVirtual && typeof baseView.withChanges === 'function'
       ? (baseView.withChanges(job!.virtualEdits!) as EngineTerrainLike)
@@ -188,7 +190,7 @@ export function createEnginePlanner(env: EnginePlanningEnv) {
       };
       return reason
         ? { ...basePlan, kind: 'unsafe_pickup', reason, exact: false }
-        : { ...basePlan, goalKey, arrivalKey, material, invRevision: planInvRev };
+        : { ...basePlan, goalKey, arrivalKey, material, invRevision: planInvRev, policyRevision: planPolicyRev };
     });
   };
 
@@ -196,6 +198,7 @@ export function createEnginePlanner(env: EnginePlanningEnv) {
     guard();
     if (!job || !next || ['invalid', 'discarded'].includes(next.kind)) return false;
     if (ex.pendingWrite || ex.bridgeBrake || ex.bridgeInDoubt) return false;
+    if (next.policyRevision !== undefined && next.policyRevision !== policyRevisionOf(blockPolicy)) return false;
     if (job.expectedBroken !== edits.broken || job.expectedPlaced !== edits.placed || job.expectedOpened !== edits.opened) return false;
     if (env.targetsShifted(job.targets)) return false;
     if (ex.snapshotChanged(next, 0, job.plannedCells ?? undefined)) return false;
@@ -295,6 +298,7 @@ export function createEnginePlanner(env: EnginePlanningEnv) {
   const tryLocalRepair = async (failed: ExecutionFailure, currentPlan: EnginePlan, failIndex: number, localRepairs: number) => {
     if (
       probe || flatArea || ex.pendingWrite || ex.bridgeBrake || ex.confirmedBase ||
+      (currentPlan?.policyRevision !== undefined && currentPlan.policyRevision !== policyRevisionOf(blockPolicy)) ||
       !['changed', 'blocked_entity', 'stuck', 'correction'].includes(failed?.reason) ||
       (failed?.reason === 'correction' && failed.departure && distance(ex.pose()!, failed.departure) > 0.75) ||
       localRepairs >= 2 || !Array.isArray(currentPlan?.path) || failIndex < 0 ||

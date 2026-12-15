@@ -295,6 +295,7 @@ export interface BreathPlanOptions {
   allowBreach?: boolean;
   maxBreachDigMs?: number;
   canAuthorizeDigCell?: (pos: Vec3Like) => boolean;
+  canAuthorizePlaceCell?: (pos: Vec3Like) => boolean;
   dimension?: string;
   worldProfile?: string;
   blockPolicy?: BlockPolicyLike | null;

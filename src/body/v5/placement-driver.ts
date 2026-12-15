@@ -243,7 +243,10 @@ function authorizePlacementCells(driver: MineflayerDriverHost, cells: Vec3Like[]
       Boolean(_opts?.allowWaterReplace && target.isWaterVolume === true);
     const request = { action: 'place', worldProfile: profile, dimension, pos, isTargetEmpty: isEmptyOrReplaceable };
     if (target.loaded && isEmptyOrReplaceable && !target.isHazard) {
-      policy.assertWrite(request);
+      const verdict = policy.checkWrite(request);
+      if (!verdict.allowed) {
+        throw notSent(error(verdict.code ?? E.POLICY_DENIED, verdict.reason ?? 'Placement denied by block write policy.', undefined));
+      }
       continue;
     }
     throw notSent(error(E.NO_PLACEMENT_POSE, 'Placement footprint is not empty.', undefined));

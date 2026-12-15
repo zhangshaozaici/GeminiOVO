@@ -10,6 +10,7 @@ import {
   edgeCorridorBounds,
   edgeHasEdit,
   makeEdgePredicates,
+  policyRevisionOf,
   positionOf,
   retryByReason,
   safeSubCause,
@@ -318,6 +319,7 @@ export class NavigationEngine {
     const startSuffix = () => { const job = startSuffixJob(plan); if (job) asyncState.background = job; };
 
     let steppedSinceLastOsc = false, localRepairs = 0, isRepairedPlan = false, repairEndIdx = 0;
+    let lastZoneReplanSig: string | null = null;
     const execute = () => executeEnginePlan({
       host, terrain, ex: ex!, goal, spec, flatArea, eligible, eligibleWater, permittedEdge, guard,
       getPlan: () => plan, getInvRevision: () => invRevision, getBackground: () => asyncState.background,
@@ -326,6 +328,7 @@ export class NavigationEngine {
       onStepped: () => { steppedSinceLastOsc = true; },
       onEdgeCompleted: (nextIdx, pose) => {
         if (!isRepairedPlan || nextIdx >= repairEndIdx) { localRepairs = 0; isRepairedPlan = false; }
+        lastZoneReplanSig = null;
         frontier = observed = pose;
       },
     });
@@ -399,7 +402,7 @@ export class NavigationEngine {
           directTried = false; oscBaselineRecorded = false; prevRoundTargets = curTargets;
         }
         const tKeys = curTargets?.map(key).join(';') ?? '';
-        const roundSig = `${stanceBucket(stance)}|${ex.changeSeq}|${edits.broken},${edits.placed},${edits.opened}|${invRevision}|${memory.edges.size}|${Number(Boolean(rejectedOrigin))}|${tKeys}`;
+        const roundSig = `${stanceBucket(stance)}|${ex.changeSeq}|${policyRevisionOf(host.blockPolicy)}|${edits.broken},${edits.placed},${edits.opened}|${invRevision}|${memory.edges.size}|${Number(Boolean(rejectedOrigin))}|${tKeys}`;
         if (!plan && roundSig === prevRoundSig) {
           return result(false, 'search_budget', 'search_budget', { ...(asyncState.lastBudgetInfo ?? {}), subCause: 'round_limit' });
         }
@@ -491,6 +494,17 @@ export class NavigationEngine {
           if (failed.reason === 'recenter_failed') {
             if (recenterFails < 2) { recenterFails++; await ex.recover(failed.from ?? stance, failed.edge).catch(() => {}); prevRoundSig = null; plan = null; continue; }
             return result(false, 'no_stance', 'start_unsettled');
+          }
+          if (failed.reason === 'zone_denied' && !ex.pendingWrite && !(failed.edge.bridge && ex.bridgeBrake && !ex.bridgeCarry)) {
+            const zoneSig = `${stanceBucket(failed.from ?? stance)}|${policyRevisionOf(host.blockPolicy)}`;
+            if (zoneSig !== lastZoneReplanSig) {
+              lastZoneReplanSig = zoneSig;
+              prevRoundSig = null;
+              isRepairedPlan = false;
+              plan = null;
+              continue;
+            }
+            return result(false, 'zone_denied');
           }
           if ((failed.edge.bridge && ex.bridgeBrake && !ex.bridgeCarry) || !transientReasons.has(failed.reason)) return result(false, failed.reason);
           const repaired = await tryLocalRepair(failed, plan!, failed.index ?? 0, localRepairs);

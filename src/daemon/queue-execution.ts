@@ -819,6 +819,9 @@ export function runJobExecution(
                 ...(job.planBlocker?.detail !== undefined ? { detail: job.planBlocker.detail } : {}),
                 ...(job.planBlocker?.branch_decision ? { branch_decision: job.planBlocker.branch_decision } : {}),
                 ...(job.planBlocker?.remaining_need ? { remaining_need: job.planBlocker.remaining_need } : {}),
+                ...(job.planBlocker?.completed !== undefined ? { completed: job.planBlocker.completed } : {}),
+                ...(job.planBlocker?.trips !== undefined ? { trips: job.planBlocker.trips } : {}),
+                ...(job.planBlocker?.detail !== undefined ? { detail: job.planBlocker.detail } : {}),
                 requires_revision: result.effects === FX.UNKNOWN || job.planBlocker?.requires_revision === true,
               }
             : null;

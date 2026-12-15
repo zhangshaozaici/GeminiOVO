@@ -156,6 +156,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
   planRunner = new PlanRunner(execState, {
     getBody: host.getBody,
     getRunner: host.getRunner,
+    getProfile: host.getProfile,
     getEpoch: host.getEpoch,
     getState: host.getState,
     getPlaybookOverrideDir: host.getPlaybookOverrideDir,
