@@ -105,6 +105,7 @@ export class DaemonCore {
   memoryStore: SupportServices['memoryStore'];
   sharedMemoryStore: SupportServices['sharedMemoryStore'];
   sharedMemoryCurator: SupportServices['sharedMemoryCurator'];
+  sharedMemoryRecall: ExecutionSubsystems['sharedMemoryRecall'];
   blueprintManager: SupportServices['blueprintManager'];
   projectManager: SupportServices['projectManager'];
   smeltWatch: SupportServices['smeltWatch'];
@@ -354,6 +355,7 @@ export class DaemonCore {
       syncDimension: (dim) => this.reflexOrchestrator.syncDimension(dim),
       autonomyStacks: () => this.reflexOrchestrator.autonomyStacks(),
       resumePausedLeaseIfIdle: () => this.reflexOrchestrator.resumePausedLeaseIfIdle(),
+      onEpochReset: () => this.sharedMemoryRecall?.resetForSession?.(),
       listeners: {
         onChat: this.onChat,
         onLifecycle: this.onLifecycle,
@@ -438,9 +440,11 @@ export class DaemonCore {
         void this.onReflex(payload);
       },
       recordOverrideLoaded,
+      clock: clock ?? eventLog?.clock,
     });
     this.missionSupervisor = subsystems.missionSupervisor;
     this._memoryCtx = subsystems.memoryCtx;
+    this.sharedMemoryRecall = subsystems.sharedMemoryRecall;
     this.reflexOrchestrator = subsystems.reflexOrchestrator;
     this.planRunner = subsystems.planRunner;
     this.jobQueueManager = subsystems.jobQueueManager;

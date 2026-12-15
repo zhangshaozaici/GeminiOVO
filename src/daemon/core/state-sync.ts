@@ -14,7 +14,7 @@ import type { DaemonExecutionState } from '../daemon-host.js';
 import { buildActiveInterleaveSummary } from '../interleave-scheduler.js';
 import type { FlightTraceCategory } from '../flight-recorder.js';
 import { checkProjectWait, type MemoryToolContext } from '../memory-tool-handler.js';
-import { handleOwnerSharedMemoryMessage } from '../chat/shared-memory-chat.js';
+import { handleOwnerSharedMemoryMessage, handleProactiveLocationEvent } from '../chat/shared-memory-chat.js';
 import { classifyOwnerOrder } from '../owner-chat.js';
 import { handleOwnerProposalChat } from '../protection-tool-handler.js';
 import { bad, capabilities, listPlaybookSummaries } from '../receipt-projector.js';
@@ -723,7 +723,7 @@ export class StateSyncController {
     services.sharedMemoryCurator.handleOwnerChat(safeMsg);
     services.ownerChat.handleOwnerOffer(safeMsg);
     const prep = services.ownerChat.prepareOwnerQuery(safeMsg, { epoch: asNumber(msg.epoch), isSpawning: state === C.SPAWNING, order });
-    const sharedMemPatch = handleOwnerSharedMemoryMessage({ msg: safeMsg, owners, memoryCtx: this.host.getMemoryCtx() });
+    const sharedMemPatch = handleOwnerSharedMemoryMessage({ msg: safeMsg, owners, memoryCtx: this.host.getMemoryCtx(), order });
     const event = services.events.append('query', {
       name: msg.name,
       text,
@@ -794,6 +794,7 @@ export class StateSyncController {
     if (evt.epoch === this.host.getEpoch() && this.host.getState() === C.READY) {
       this.host.services.events.append(type, { text: evt.text }, { noise: true, foldKey: type });
       this.host.services.ownerChat.handleEnvironment(evt);
+      handleProactiveLocationEvent(evt, this.host.getMemoryCtx());
       checkProjectWait(this.host.getMemoryCtx());
     }
   }

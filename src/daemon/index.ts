@@ -11,6 +11,7 @@ export * from './mission-supervisor.js';
 export * from './memory-store.js';
 export * from './shared-memory-store.js';
 export * from './shared-memory-curator.js';
+export * from './chat/shared-memory-recall.js';
 export * from './world-identity.js';
 export * from './project-manager.js';
 export * from './smelt-watch.js';

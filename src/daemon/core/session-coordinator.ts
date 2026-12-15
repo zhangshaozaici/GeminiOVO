@@ -358,6 +358,7 @@ export class SessionCoordinator {
     const { execState, services } = this.host;
     services.ownerChat?.resetForEpoch?.();
     services.sharedMemoryCurator?.resetForEpoch?.();
+    this.host.onEpochReset?.();
     this.host.clearDiscardedDrops();
     execState.combatTrack = null;
     execState.bodyReadiness = null;

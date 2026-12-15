@@ -1,6 +1,7 @@
 import { CONNECTION_STATES as C } from '../contracts/index.js';
 import { resolveWorldKey, type MemoryStore } from './memory-store.js';
 import type { SharedMemoryStore } from './shared-memory-store.js';
+import type { SharedMemoryRecallController } from './chat/shared-memory-recall.js';
 import { handleSharedMemoryCall } from './shared-memory-tool.js';
 import { classifyOwnerOrder } from './chat/intent-classifier.js';
 import { safeBodyDimension } from './body-accessors.js';
@@ -41,6 +42,7 @@ export interface MemoryToolContext extends DaemonRuntimeView {
   repliedQuerySeqs?: Set<number>;
   memoryStore: MemoryStore;
   sharedMemoryStore?: SharedMemoryStore;
+  sharedMemoryRecall?: SharedMemoryRecallController;
   projectManager: ProjectManager;
   smeltWatch?: SmeltWatchManager;
   ownerProposals?: OwnerProposalManager;
@@ -299,6 +301,9 @@ export async function handleMemoryCall(
     });
   }
   if (action === 'forget') {
+    if (asString(args.scope) === 'shared') {
+      return handleSharedMemoryCall(ctx, 'forget', args, profile);
+    }
     return ctx.memoryStore.forget({
       worldKey,
       profile,

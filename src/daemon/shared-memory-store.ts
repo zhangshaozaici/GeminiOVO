@@ -1,53 +1,51 @@
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { ContractError, ERROR_CODES as E, isValidPoint } from '../contracts/index.js';
+import { ContractError, ERROR_CODES as E } from '../contracts/index.js';
+import {
+  SHARED_MEMORY_SCHEMA_VERSION,
+  applyForgetToPartitionDoc,
+  cleanText,
+  emptyPartition,
+  euclideanDistance,
+  isTombstonedInDoc,
+  normalizePartitionDoc,
+  normalizePos,
+  normalizeTags,
+  sha256Hex,
+  tokenizeQuery,
+  topicScore,
+  type ForgetCandidate,
+  type ForgetSharedMemoryInput,
+  type ForgetSharedMemoryResult,
+  type SharedMemoryEntry,
+  type SharedMemoryForgottenEvent,
+  type SharedMemoryLane,
+  type SharedMemoryPartitionDoc,
+  type SharedMemorySource,
+  type SharedMemoryTombstones,
+} from './shared-memory-forget.js';
 import type { KnownWorldSignature } from './world-identity.js';
 import { asRecord, getErrorMessage, type Point3, type UnknownRecord } from './types.js';
 
-export const SHARED_MEMORY_SCHEMA_VERSION = 1;
+export { SHARED_MEMORY_SCHEMA_VERSION };
+export type {
+  ForgetCandidate,
+  ForgetSharedMemoryInput,
+  ForgetSharedMemoryResult,
+  SharedMemoryEntry,
+  SharedMemoryForgottenEvent,
+  SharedMemoryLane,
+  SharedMemoryPartitionDoc,
+  SharedMemorySource,
+  SharedMemoryTombstones,
+};
+
 export const DEFAULT_CURATED_LIMIT = 50;
 const DEFAULT_RECALL_LIMIT = 5;
 const MAX_RECALL_LIMIT = 20;
 const DEFAULT_LOCATION_RADIUS = 24;
-const MAX_TEXT_CHARS = 400;
-const MAX_TAGS = 12;
-
-export type SharedMemorySource = 'owner_told' | 'shared_experience';
-export type SharedMemoryLane = 'manual' | 'curated';
-
-export interface SharedMemoryEntry {
-  id: string;
-  lane: SharedMemoryLane;
-  source: SharedMemorySource;
-  text: string;
-  tags: string[];
-  kind: string;
-  dimension: string | null;
-  pos: Point3 | null;
-  evidenceKey: string | null;
-  evidenceSummary: UnknownRecord | null;
-  ownerName: string | null;
-  createdAt: number;
-  updatedAt: number;
-  meta?: UnknownRecord;
-}
-
-export interface SharedMemoryTombstones {
-  ids: string[];
-  evidenceHashes: string[];
-}
-
-export interface SharedMemoryPartitionDoc {
-  schemaVersion: number;
-  worldScopeKey: string;
-  ownerKey: string;
-  updatedAt: number;
-  manual: SharedMemoryEntry[];
-  curated: SharedMemoryEntry[];
-  tombstones: SharedMemoryTombstones;
-}
+const MAX_RECALL_CACHE_PER_PARTITION = 32;
 
 export interface SharedMemorySnippet {
   id: string;
@@ -128,40 +126,6 @@ const REJECTED_WEAK_EVIDENCE_KINDS = new Set([
   'saw_build',
   'visual_only',
 ]);
-
-function sha256Hex(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
-}
-
-function normalizePos(raw: unknown): Point3 | null {
-  if (!isValidPoint(raw)) return null;
-  const p = raw as Point3;
-  return { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) };
-}
-
-function normalizeTags(raw: ReadonlyArray<string> | null | undefined): string[] {
-  if (!Array.isArray(raw)) return [];
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const item of raw) {
-    const clean = String(item ?? '').trim().slice(0, 48);
-    if (!clean) continue;
-    const lower = clean.toLowerCase();
-    if (seen.has(lower)) continue;
-    seen.add(lower);
-    out.push(clean);
-    if (out.length >= MAX_TAGS) break;
-  }
-  return out;
-}
-
-function cleanText(raw: unknown): string {
-  return String(raw ?? '')
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, MAX_TEXT_CHARS);
-}
 
 function normalizeOwnerRef(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -290,123 +254,14 @@ export function formatSharedMemorySnippet(
   };
 }
 
-function tokenizeQuery(raw: string): string[] {
-  const clean = raw.trim().toLowerCase();
-  if (!clean) return [];
-  const tokens = new Set<string>();
-  for (const part of clean.split(/[\s,，。！？!?、：:;；()（）[\]【】"'“”‘’]+/)) {
-    if (!part) continue;
-    tokens.add(part);
-    // Extract CJK bigrams for natural Chinese topic matching (e.g. "第一次见面" -> "第一", "一次", ...)
-    const cjkRuns = part.match(/[\u4e00-\u9fff]{2,}/g);
-    if (cjkRuns) {
-      for (const run of cjkRuns) {
-        for (let i = 0; i < run.length - 1; i++) {
-          tokens.add(run.slice(i, i + 2));
-        }
-      }
-    }
-  }
-  return [...tokens];
-}
-
-function topicScore(entry: SharedMemoryEntry, cleanQuery: string, queryTokens: string[], tagFilter: Set<string> | null): number {
-  const textLower = entry.text.toLowerCase();
-  const idLower = entry.id.toLowerCase();
-  const tagsLower = entry.tags.map((t) => t.toLowerCase());
-  let score = 0;
-
-  if (tagFilter && tagFilter.size > 0) {
-    let matchedTags = 0;
-    for (const tag of tagsLower) {
-      if (tagFilter.has(tag)) matchedTags++;
-    }
-    if (matchedTags === 0 && !cleanQuery) return 0;
-    score += matchedTags * 14;
-  }
-
-  if (cleanQuery) {
-    if (textLower.includes(cleanQuery)) score += 24;
-    if (idLower.includes(cleanQuery)) score += 16;
-    if (tagsLower.some((t) => t.includes(cleanQuery))) score += 18;
-    let tokenHits = 0;
-    for (const tok of queryTokens) {
-      if (tok.length < 2) continue;
-      if (textLower.includes(tok) || tagsLower.some((t) => t.includes(tok))) tokenHits++;
-    }
-    if (tokenHits > 0) score += Math.min(20, tokenHits * 5);
-  }
-  return score;
-}
-
-function euclideanDistance(a: Point3, b: Point3): number {
-  const dx = a.x - b.x;
-  const dy = a.y - b.y;
-  const dz = a.z - b.z;
-  return Math.sqrt(dx * dx + dy * dy + dz * dz);
-}
-
-function emptyPartition(worldScopeKey: string, ownerKey: string, now: number): SharedMemoryPartitionDoc {
-  return {
-    schemaVersion: SHARED_MEMORY_SCHEMA_VERSION,
-    worldScopeKey,
-    ownerKey,
-    updatedAt: now,
-    manual: [],
-    curated: [],
-    tombstones: { ids: [], evidenceHashes: [] },
-  };
-}
-
-function normalizeEntry(raw: unknown, fallbackLane: SharedMemoryLane): SharedMemoryEntry | null {
-  const rec = asRecord(raw);
-  if (!rec) return null;
-  const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : null;
-  const text = cleanText(rec.text);
-  if (!id || !text) return null;
-  const lane: SharedMemoryLane = rec.lane === 'curated' ? 'curated' : rec.lane === 'manual' ? 'manual' : fallbackLane;
-  const source: SharedMemorySource = rec.source === 'shared_experience' ? 'shared_experience' : 'owner_told';
-  return {
-    id,
-    lane,
-    source,
-    text,
-    tags: normalizeTags(Array.isArray(rec.tags) ? rec.tags.map(String) : []),
-    kind: typeof rec.kind === 'string' && rec.kind.trim() ? rec.kind.trim() : 'memory',
-    dimension: typeof rec.dimension === 'string' && rec.dimension.trim() ? rec.dimension.trim() : null,
-    pos: normalizePos(rec.pos),
-    evidenceKey: typeof rec.evidenceKey === 'string' && rec.evidenceKey.trim() ? rec.evidenceKey.trim() : null,
-    evidenceSummary: asRecord(rec.evidenceSummary),
-    ownerName: typeof rec.ownerName === 'string' && rec.ownerName.trim() ? rec.ownerName.trim() : null,
-    createdAt: typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt) ? rec.createdAt : 0,
-    updatedAt: typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0,
-    ...(asRecord(rec.meta) ? { meta: asRecord(rec.meta)! } : {}),
-  };
-}
-
-function normalizePartitionDoc(raw: unknown, worldScopeKey: string, ownerKey: string, now: number): SharedMemoryPartitionDoc {
-  const rec = asRecord(raw);
-  if (!rec) return emptyPartition(worldScopeKey, ownerKey, now);
-  const manual = Array.isArray(rec.manual)
-    ? rec.manual.map((e) => normalizeEntry(e, 'manual')).filter((e): e is SharedMemoryEntry => e !== null)
-    : [];
-  const curated = Array.isArray(rec.curated)
-    ? rec.curated.map((e) => normalizeEntry(e, 'curated')).filter((e): e is SharedMemoryEntry => e !== null)
-    : [];
-  const rawTomb = asRecord(rec.tombstones);
-  const ids = Array.isArray(rawTomb?.ids) ? [...new Set(rawTomb.ids.map(String).filter(Boolean))] : [];
-  const evidenceHashes = Array.isArray(rawTomb?.evidenceHashes)
-    ? [...new Set(rawTomb.evidenceHashes.map(String).filter(Boolean))]
-    : [];
-  return {
-    schemaVersion: SHARED_MEMORY_SCHEMA_VERSION,
-    worldScopeKey: typeof rec.worldScopeKey === 'string' && rec.worldScopeKey ? rec.worldScopeKey : worldScopeKey,
-    ownerKey: typeof rec.ownerKey === 'string' && rec.ownerKey ? rec.ownerKey : ownerKey,
-    updatedAt: typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : now,
-    manual,
-    curated,
-    tombstones: { ids, evidenceHashes },
-  };
+export interface RecallSharedMemoryResult {
+  ok: true;
+  worldScopeKey: string;
+  ownerKey: string;
+  matched: number;
+  manualCount: number;
+  curatedCount: number;
+  results: SharedMemorySnippet[];
 }
 
 export class SharedMemoryStore {
@@ -415,6 +270,8 @@ export class SharedMemoryStore {
   readonly curatedLimit: number;
   readonly onWarning: ((warning: UnknownRecord) => void) | null;
   private readonly partitions = new Map<string, SharedMemoryPartitionDoc>();
+  private readonly recallCache = new Map<string, Map<string, RecallSharedMemoryResult>>();
+  private readonly forgetListeners = new Set<(event: SharedMemoryForgottenEvent) => void>();
   private readonly corruptFiles = new Set<string>();
   private readonly writeChains = new Map<string, Promise<void>>();
   private worldIndexLoaded = false;
@@ -616,6 +473,27 @@ export class SharedMemoryStore {
     }
   }
 
+  private invalidateRecallCache(worldScopeKey: string, ownerKey: string): void {
+    this.recallCache.delete(this.partitionMapKey(worldScopeKey, ownerKey));
+  }
+
+  onForget(listener: (event: SharedMemoryForgottenEvent) => void): () => void {
+    this.forgetListeners.add(listener);
+    return () => {
+      this.forgetListeners.delete(listener);
+    };
+  }
+
+  isTombstoned(
+    worldScopeKey: string,
+    ownerKey: string,
+    ref: { id?: string | null; evidenceKey?: string | null; evidenceHash?: string | null },
+  ): boolean {
+    if (!worldScopeKey || !ownerKey) return false;
+    const doc = this.loadPartitionSync(worldScopeKey, ownerKey);
+    return isTombstonedInDoc(doc.tombstones, ref);
+  }
+
   private saveManualIntoDoc(doc: SharedMemoryPartitionDoc, input: SaveSharedMemoryInput) {
     const text = cleanText(input.text);
     if (!text) throw new ContractError(E.BAD_ARGUMENT, 'Shared memory text must be non-empty.');
@@ -624,10 +502,26 @@ export class SharedMemoryStore {
       ownerKey: input.ownerKey,
       ownerName: input.ownerName ?? null,
     });
-    const id =
-      typeof input.id === 'string' && input.id.trim()
-        ? input.id.trim().slice(0, 64)
-        : `manual-${sha256Hex(`${input.worldScopeKey}|${input.ownerKey}|${text}`).slice(0, 12)}`;
+    const explicitId = typeof input.id === 'string' && input.id.trim() ? input.id.trim().slice(0, 64) : null;
+    let id = explicitId ?? `manual-${sha256Hex(`${input.worldScopeKey}|${input.ownerKey}|${text}`).slice(0, 12)}`;
+    if (
+      (explicitId && doc.tombstones.ids.includes(explicitId)) ||
+      (provenance.verifiedCoParticipation &&
+        provenance.evidenceKey &&
+        isTombstonedInDoc(doc.tombstones, { evidenceKey: provenance.evidenceKey }))
+    ) {
+      return {
+        ok: false as const,
+        skipped: true as const,
+        reason: 'tombstoned' as const,
+        worldScopeKey: input.worldScopeKey,
+        ownerKey: input.ownerKey,
+        id,
+      };
+    }
+    if (!explicitId && doc.tombstones.ids.includes(id)) {
+      id = `${id}-${now.toString(36).slice(-6)}`;
+    }
     const existingIdx = doc.manual.findIndex((e) => e.id === id);
     const prev = existingIdx >= 0 ? doc.manual[existingIdx] : null;
     // Never upgrade an existing owner_told entry to shared_experience without fresh verified co-participation proof.
@@ -652,9 +546,11 @@ export class SharedMemoryStore {
     if (existingIdx >= 0) doc.manual[existingIdx] = entry;
     else doc.manual.push(entry);
     doc.updatedAt = now;
+    this.invalidateRecallCache(input.worldScopeKey, input.ownerKey);
     this.persistPartition(input.worldScopeKey, input.ownerKey, doc);
     return {
       ok: true as const,
+      skipped: false as const,
       worldScopeKey: input.worldScopeKey,
       ownerKey: input.ownerKey,
       provenanceReason: provenance.reason,
@@ -730,6 +626,7 @@ export class SharedMemoryStore {
       doc.curated.splice(0, doc.curated.length - this.curatedLimit);
     }
     doc.updatedAt = now;
+    this.invalidateRecallCache(input.worldScopeKey, input.ownerKey);
     this.persistPartition(input.worldScopeKey, input.ownerKey, doc);
     return {
       ok: true as const,
@@ -771,7 +668,7 @@ export class SharedMemoryStore {
     return this.recordCuratedIntoDoc(doc, input, text, provenance);
   }
 
-  private recallFromDoc(doc: SharedMemoryPartitionDoc, input: RecallSharedMemoryInput) {
+  private recallFromDoc(doc: SharedMemoryPartitionDoc, input: RecallSharedMemoryInput): RecallSharedMemoryResult {
     const cleanQuery = String(input.query ?? '').trim().toLowerCase();
     const queryTokens = tokenizeQuery(cleanQuery);
     const tagList = normalizeTags(input.tags ?? undefined);
@@ -788,6 +685,12 @@ export class SharedMemoryStore {
         : DEFAULT_RECALL_LIMIT;
     const lane = input.lane === 'manual' || input.lane === 'curated' ? input.lane : 'all';
 
+    const mapKey = this.partitionMapKey(doc.worldScopeKey, doc.ownerKey);
+    const cacheKey = JSON.stringify([cleanQuery, tagList, queryPos, queryDim, radius, limit, lane]);
+    const partCache = this.recallCache.get(mapKey);
+    const cached = partCache?.get(cacheKey);
+    if (cached) return structuredClone(cached);
+
     const pool: SharedMemoryEntry[] = [];
     if (lane === 'all' || lane === 'manual') pool.push(...doc.manual);
     if (lane === 'all' || lane === 'curated') pool.push(...doc.curated);
@@ -798,7 +701,7 @@ export class SharedMemoryStore {
     const scored: Array<{ entry: SharedMemoryEntry; score: number; reason: 'topic' | 'location' | 'both' | 'recent'; distance?: number }> = [];
 
     for (const entry of pool) {
-      if (doc.tombstones.ids.includes(entry.id)) continue;
+      if (isTombstonedInDoc(doc.tombstones, { id: entry.id, evidenceKey: entry.evidenceKey })) continue;
       if (queryDim && entry.dimension && entry.dimension !== queryDim && hasLocationFilter) continue;
 
       const tScore = hasTopicFilter ? topicScore(entry, cleanQuery, queryTokens, tagFilter) : 0;
@@ -836,7 +739,7 @@ export class SharedMemoryStore {
     });
 
     const sliced = scored.slice(0, limit);
-    return {
+    const out: RecallSharedMemoryResult = {
       ok: true as const,
       worldScopeKey: doc.worldScopeKey,
       ownerKey: doc.ownerKey,
@@ -845,6 +748,43 @@ export class SharedMemoryStore {
       curatedCount: doc.curated.length,
       results: sliced.map((s) => formatSharedMemorySnippet(s.entry, s.reason, s.distance)),
     };
+    let bucket = partCache;
+    if (!bucket) {
+      bucket = new Map();
+      this.recallCache.set(mapKey, bucket);
+    }
+    bucket.set(cacheKey, structuredClone(out));
+    if (bucket.size > MAX_RECALL_CACHE_PER_PARTITION) {
+      const oldest = bucket.keys().next().value;
+      if (oldest !== undefined) bucket.delete(oldest);
+    }
+    return out;
+  }
+
+  private forgetFromDoc(doc: SharedMemoryPartitionDoc, input: ForgetSharedMemoryInput): ForgetSharedMemoryResult {
+    const { result, changed, event } = applyForgetToPartitionDoc(doc, input, this.clock());
+    if (changed) {
+      this.invalidateRecallCache(input.worldScopeKey, input.ownerKey);
+      this.persistPartition(input.worldScopeKey, input.ownerKey, doc);
+      if (event) {
+        for (const listener of this.forgetListeners) {
+          listener(event);
+        }
+      }
+    }
+    return result;
+  }
+
+  async forgetScoped(input: ForgetSharedMemoryInput): Promise<ForgetSharedMemoryResult> {
+    this.assertScopeArgs(input.worldScopeKey, input.ownerKey);
+    const doc = await this.loadPartition(input.worldScopeKey, input.ownerKey);
+    return this.forgetFromDoc(doc, input);
+  }
+
+  forgetScopedSync(input: ForgetSharedMemoryInput): ForgetSharedMemoryResult {
+    this.assertScopeArgs(input.worldScopeKey, input.ownerKey);
+    const doc = this.loadPartitionSync(input.worldScopeKey, input.ownerKey);
+    return this.forgetFromDoc(doc, input);
   }
 
   async recallScoped(input: RecallSharedMemoryInput) {
@@ -857,6 +797,16 @@ export class SharedMemoryStore {
     this.assertScopeArgs(input.worldScopeKey, input.ownerKey);
     const doc = this.loadPartitionSync(input.worldScopeKey, input.ownerKey);
     return this.recallFromDoc(doc, input);
+  }
+
+  getEntrySync(worldScopeKey: string, ownerKey: string, id: string): SharedMemoryEntry | null {
+    if (!worldScopeKey || !ownerKey || !id) return null;
+    const doc = this.loadPartitionSync(worldScopeKey, ownerKey);
+    if (isTombstonedInDoc(doc.tombstones, { id })) return null;
+    const found = doc.manual.find((e) => e.id === id) ?? doc.curated.find((e) => e.id === id) ?? null;
+    if (!found) return null;
+    if (isTombstonedInDoc(doc.tombstones, { id: found.id, evidenceKey: found.evidenceKey })) return null;
+    return { ...found, tags: [...found.tags], pos: found.pos ? { ...found.pos } : null, ...(found.meta ? { meta: { ...found.meta } } : {}) };
   }
 
   async getPartitionCounts({ worldScopeKey, ownerKey }: { worldScopeKey: string; ownerKey: string }) {

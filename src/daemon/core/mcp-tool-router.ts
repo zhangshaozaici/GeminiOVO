@@ -476,7 +476,10 @@ export class McpToolRouter {
     return this.host.once(requestId, JSON.stringify(['say', args.text, replyTo ?? null]), () => {
       this.host.ready();
       if (!this.host.getController()) this.host.setController(client);
-      const safeText = this.host.getCommandPolicy().validatePlainChat!(args.text);
+      const policy = this.host.getCommandPolicy();
+      const previewText = policy.validatePlainChat!(args.text, { recordRateLimit: false });
+      this.host.getMemoryCtx().sharedMemoryRecall?.guardPublicSay({ text: previewText, replyTo: replyTo ?? null });
+      const safeText = policy.validatePlainChat!(args.text);
       services.ownerChat.recordSpeech({ lane: 'owner' });
       return Promise.resolve(this.host.getBody().chat?.(safeText)).then(() => {
         if (replyTo != null) {
