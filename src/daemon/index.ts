@@ -14,4 +14,5 @@ export * from './shared-memory-curator.js';
 export * from './world-identity.js';
 export * from './project-manager.js';
 export * from './smelt-watch.js';
+export * from './interleave-scheduler.js';
 export * from './blueprint-manager.js';

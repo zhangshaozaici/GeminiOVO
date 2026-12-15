@@ -12,6 +12,7 @@ import {
 import { REVOKE_REASONS, type BodyLease } from './action-arbiter.js';
 import { safeBodyDimension } from './body-accessors.js';
 import type { DaemonExecutionState } from './daemon-host.js';
+import { selectNextQueueEntryWithInterleave } from './interleave-scheduler.js';
 import {
   emitQueueLowWaterEvent,
   listQueuedJobSummaries,
@@ -554,9 +555,14 @@ export class JobQueueManager {
     this.exec.drainingQueue = true;
     let launchedEntry: JobQueueEntry | undefined;
     try {
-      const entry = this.exec.jobQueue.shift();
-      launchedEntry = entry;
-      if (entry) this.launchQueuedEntry(entry);
+      const pick = selectNextQueueEntryWithInterleave(this.exec, this.host);
+      if (pick.kind === 'pause') {
+        this.pauseQueue(pick.reason);
+      } else if (pick.kind === 'launch') {
+        const [entry] = this.exec.jobQueue.splice(pick.index, 1);
+        launchedEntry = entry;
+        if (entry) this.launchQueuedEntry(entry);
+      }
     } finally {
       this.exec.drainingQueue = false;
     }

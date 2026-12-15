@@ -11,6 +11,7 @@ import type { DaemonExecutionState, DaemonRuntimeView } from './daemon-host.js';
 import type { FlightRecorder } from './flight-recorder.js';
 import type { MetricsTracker } from './metrics-tracker.js';
 import type { ProjectManager } from './project-manager.js';
+import { buildPlanInterleaveStatus, recordQueuedInterleaveCompletion } from './interleave-scheduler.js';
 import type { SmeltWatchManager } from './smelt-watch.js';
 import { buildJobReceiptTrace, projectCompactReceipt } from './receipt-projector.js';
 import {
@@ -251,10 +252,13 @@ export function publishJobReceiptFlow(
   cancelAsyncLowWater();
   const { id, plan } = job;
   if (plan) plan.finishing = false;
+  const planInterleave = plan ? buildPlanInterleaveStatus(plan) : null;
+  const interleavedSteps = Array.isArray(planInterleave?.settled_steps) ? planInterleave.settled_steps : [];
   const receipt: ActionReceipt = {
     ...result,
     daemon_instance_id: host.getInstanceId(),
     job_id: id,
+    ...(job.interleaved ? { interleaved: true, ...(job.interleaveMeta ? { interleave: job.interleaveMeta } : {}) } : {}),
     ...(plan
       ? {
           plan_id: plan.id,
@@ -262,6 +266,8 @@ export function publishJobReceiptFlow(
           plan_state: plan.state,
           blocker: plan.blocker,
           ...(plan.lastRemainingNeed ? { remaining_need: structuredClone(plan.lastRemainingNeed) } : {}),
+          ...(interleavedSteps.length ? { interleaved_steps: interleavedSteps } : {}),
+          ...(planInterleave ? { interleave: planInterleave } : {}),
         }
       : {}),
   };
@@ -365,6 +371,7 @@ export function publishJobReceiptFlow(
   if (exec.active === job) exec.active = null;
   if (isAlive) {
     if (!plan) {
+      recordQueuedInterleaveCompletion(job, result, host.events);
       host.smeltWatch?.recordFromReceipt({
         worldKey: host.activeWorldKey(),
         jobId: id,
