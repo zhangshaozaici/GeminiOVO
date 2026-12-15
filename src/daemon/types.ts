@@ -246,6 +246,7 @@ export interface DaemonBodyPortLike {
   telemetry?: () => UnknownRecord | null | undefined;
   tacticalFrame?: () => TacticalFrameLike | null | undefined;
   getWorldFingerprint?: () => string | null;
+  getWorldIdentity?: () => { hashedSeed?: string | null; levelId?: string | null; lanMotd?: string | null; spawnPos?: Point3 | null; ambiguous?: boolean } | null;
   stop?: (opts?: UnknownRecord) => Promise<unknown> | unknown;
   stopControls?: () => Promise<unknown> | unknown;
   releaseControlKeys?: (opts?: { abortDig?: boolean }) => Promise<unknown> | unknown;
@@ -315,6 +316,13 @@ export interface OwnerRegistryLike {
   isFriend?(identity?: { name?: string | null; uuid?: string | null }): boolean;
   roleOf?(identity?: { name?: string | null; uuid?: string | null }): string;
   getRole?(identity?: { name?: string | null; uuid?: string | null }): string;
+  resolveOwner?(identity?: { name?: string | null; uuid?: string | null }): { ownerKey: string; name: string | null; uuid: string | null; trustedIdentity: boolean } | null;
+  resolveOwnerIdentity?(identity?: { name?: string | null; uuid?: string | null }): {
+    status: 'resolved' | 'ambiguous' | 'unknown';
+    owner?: { ownerKey: string; name: string | null; uuid: string | null; trustedIdentity: boolean };
+    candidates?: ReadonlyArray<{ ownerKey: string; name: string | null; uuid: string | null; trustedIdentity: boolean }>;
+    reason?: string;
+  };
   listOwners?(): ReadonlyArray<unknown>;
   owners?: Iterable<unknown>;
   friends?: Iterable<unknown>;

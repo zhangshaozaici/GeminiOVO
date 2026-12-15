@@ -1,5 +1,7 @@
 import { CONNECTION_STATES as C } from '../contracts/index.js';
 import { resolveWorldKey, type MemoryStore } from './memory-store.js';
+import type { SharedMemoryStore } from './shared-memory-store.js';
+import { handleSharedMemoryCall } from './shared-memory-tool.js';
 import { classifyOwnerOrder } from './chat/intent-classifier.js';
 import { safeBodyDimension } from './body-accessors.js';
 import { bad } from './receipt-projector.js';
@@ -11,11 +13,13 @@ import {
   asString,
   getErrorMessage,
   type DaemonEventRecord,
+  type OwnerRegistryLike,
   type ProfileMetaLike,
   type UnknownRecord,
 } from './types.js';
 
 export interface MemoryToolContext extends DaemonRuntimeView {
+  getOwners?: () => OwnerRegistryLike | null | undefined;
   getProfile: () => string | null | undefined;
   getProfileMeta: (profile: string | null | undefined) => ProfileMetaLike | null | undefined;
   isClosed: () => boolean;
@@ -28,6 +32,7 @@ export interface MemoryToolContext extends DaemonRuntimeView {
   /** @deprecated Prefer `hasRepliedQuery`; retained for backward compatibility with direct MemoryToolContext callers. */
   repliedQuerySeqs?: Set<number>;
   memoryStore: MemoryStore;
+  sharedMemoryStore?: SharedMemoryStore;
   projectManager: ProjectManager;
   syncProfileAnchorsAndPolicy: (profile: string) => void;
 }
@@ -222,6 +227,9 @@ export async function handleMemoryCall(
     return ctx.memoryStore.worldGet({ worldKey, dimension: asString(args.dimension) ?? liveDim });
   }
   if (action === 'recall') {
+    if (asString(args.scope) === 'shared') {
+      return handleSharedMemoryCall(ctx, 'recall', args, profile);
+    }
     if (isReady) syncLiveContainersToMemory(ctx, worldKey);
     return ctx.memoryStore.recall({
       worldKey,
@@ -234,6 +242,9 @@ export async function handleMemoryCall(
     });
   }
   if (action === 'remember') {
+    if (asString(args.scope) === 'shared') {
+      return handleSharedMemoryCall(ctx, 'remember', args, profile);
+    }
     return ctx.memoryStore.remember({
       worldKey,
       profile,

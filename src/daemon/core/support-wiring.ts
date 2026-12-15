@@ -4,6 +4,7 @@ import { BlueprintManager } from '../blueprint-manager.js';
 import { EventLog } from '../event-log.js';
 import { FlightRecorder } from '../flight-recorder.js';
 import { MemoryStore } from '../memory-store.js';
+import { SharedMemoryStore } from '../shared-memory-store.js';
 import { MetricsTracker } from '../metrics-tracker.js';
 import { OwnerChatController } from '../owner-chat.js';
 import { ProjectManager } from '../project-manager.js';
@@ -32,6 +33,7 @@ export interface SupportWiringHost {
   trace?: FlightRecorder;
   memoryDir?: string | null;
   memoryStore?: MemoryStore | null;
+  sharedMemoryStore?: SharedMemoryStore | null;
   ambientChat: boolean;
   ambientCooldownMs?: number;
   ownerAwayThresholdMs?: number;
@@ -61,6 +63,7 @@ export interface SupportServices {
   stopLatch: StopLatch;
   reflex: ReflexAdapter;
   memoryStore: MemoryStore;
+  sharedMemoryStore: SharedMemoryStore;
   blueprintManager: BlueprintManager;
   projectManager: ProjectManager;
   ownerChat: OwnerChatController;
@@ -111,6 +114,7 @@ export function createSupportServices(host: SupportWiringHost): SupportServices 
   }
 
   const memoryStore = host.memoryStore ?? new MemoryStore({ dir: host.memoryDir ?? null });
+  const sharedMemoryStore = host.sharedMemoryStore ?? new SharedMemoryStore({ dir: memoryStore.dir });
   const blueprintManager = new BlueprintManager({ baseDir: memoryStore.dir });
   const projectManager = new ProjectManager({
     memoryStore,
@@ -157,6 +161,7 @@ export function createSupportServices(host: SupportWiringHost): SupportServices 
     stopLatch,
     reflex,
     memoryStore,
+    sharedMemoryStore,
     blueprintManager,
     projectManager,
     ownerChat,

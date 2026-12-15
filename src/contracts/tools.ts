@@ -196,7 +196,7 @@ export const MCP_TOOLS = Object.freeze([
       required: ['action'],
       properties: {
         action: { type: 'string', enum: MEMORY_ACTIONS },
-        scope: { type: 'string', enum: ['world', 'character', 'all'] },
+        scope: { type: 'string', enum: ['world', 'character', 'shared', 'all'] },
         query: { type: 'string' },
         category: { type: 'string' },
         tags: { type: 'array', items: { type: 'string' } },

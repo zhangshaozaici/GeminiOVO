@@ -13,6 +13,7 @@ import type {
   CommandPolicyLike,
   DaemonBodyPortLike,
   DaemonRunnerLike,
+  OwnerRegistryLike,
   ProfileMetaLike,
   TacticalFrameLike,
   UnknownRecord,
@@ -23,6 +24,7 @@ export interface ExecutionWiringHost {
   execState: DaemonExecutionState;
   services: SupportServices;
   getBody: () => DaemonBodyPortLike;
+  getOwners: () => OwnerRegistryLike;
   getRunner: () => DaemonRunnerLike;
   getCommandPolicy: () => CommandPolicyLike;
   getProfile: () => string | null | undefined;
@@ -99,6 +101,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
 
   const memoryCtx: MemoryToolContext = {
     getBody: host.getBody,
+    getOwners: host.getOwners,
     getProfile: host.getProfile,
     getProfileMeta: host.getProfileMeta,
     getEpoch: host.getEpoch,
@@ -110,6 +113,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     hasRepliedQuery: host.hasRepliedQuery,
     events: services.events,
     memoryStore: services.memoryStore,
+    sharedMemoryStore: services.sharedMemoryStore,
     projectManager: services.projectManager,
     syncProfileAnchorsAndPolicy: (prof) => reflexOrchestrator.syncProfileAnchorsAndPolicy(prof),
   };
