@@ -6,6 +6,7 @@ import {
   type PlanObjectiveSpec,
 } from '../contracts/index.js';
 import { safeBodyDimension } from './body-accessors.js';
+import { buildTransferReconciliationClue } from './transfer-reconciliation.js';
 import {
   asNumber,
   asRecord,
@@ -13,6 +14,7 @@ import {
   isRecord,
   type ActionReceipt,
   type DaemonBodyPortLike,
+  type JobRecord,
   type PlanOutputEntry,
   type PlanRecord,
   type PlanRemainingNeed,
@@ -459,8 +461,10 @@ export function buildPlanZeroProgressBlocker(
 
 export function buildPlanFailureBlocker(opts: {
   plan: PlanRecord;
+  job?: JobRecord | null;
   step: PlanStepRecord;
   invocation: UnknownRecord | undefined;
+  result?: ActionReceipt | null;
   body: DaemonBodyPortLike;
   currentEpoch: number;
   unresolved: boolean;
@@ -469,16 +473,21 @@ export function buildPlanFailureBlocker(opts: {
   requiresRevision: boolean;
   stall: UnknownRecord | null;
 }): UnknownRecord {
-  const { plan, step, invocation, body, currentEpoch, unresolved, effects, reason, requiresRevision, stall } = opts;
-  const remainingNeed =
-    unresolved || effects === FX.UNKNOWN
-      ? recordUnconfirmedTripFence(plan, step, invocation, body, currentEpoch)
-      : computeTripRemainingNeed(plan, body, currentEpoch, effects);
+  const { plan, job, step, invocation, result, body, currentEpoch, unresolved, effects, reason, requiresRevision, stall } = opts;
+  const isUnknown = unresolved || effects === FX.UNKNOWN;
+  const remainingNeed = isUnknown
+    ? recordUnconfirmedTripFence(plan, step, invocation, body, currentEpoch)
+    : computeTripRemainingNeed(plan, body, currentEpoch, effects);
   if (plan.objective) plan.lastRemainingNeed = remainingNeed;
+  const reconciliation = isUnknown
+    ? buildTransferReconciliationClue({ job, plan, step, invocation, result, body, reason })
+    : null;
+  if (reconciliation) plan.reconciliation = reconciliation;
   return {
     reason,
     requires_revision: requiresRevision,
     ...(stall ? { stall } : {}),
+    ...(reconciliation ? { detail: reconciliation } : {}),
     ...(remainingNeed ? { completed: remainingNeed.confirmed, trips: remainingNeed.trips, remaining_need: remainingNeed } : {}),
   };
 }
@@ -844,6 +853,7 @@ export function buildPlanStatusSnapshot(
     ...(remainingNeed ? { remaining_need: remainingNeed } : {}),
     ...(plan.branchState ? { step_executions: { ...plan.branchState.stepCounts } } : {}),
     ...(interleaveSummary ? { interleave: interleaveSummary } : {}),
+    ...(plan.reconciliation ? { reconciliation: plan.reconciliation } : {}),
     remaining_budget: {
       wall_ms: plan.deadlineMono == null ? budget.wallMs : Math.max(0, Math.floor(plan.deadlineMono - performance.now())),
       writes: budget.writeCalls - budget.usedWriteCalls,

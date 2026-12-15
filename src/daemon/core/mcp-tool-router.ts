@@ -425,6 +425,7 @@ export class McpToolRouter {
     }
     const generation = this.host.syncStopLatch('stop', now, { origin: 'tool_stop' });
     services.smeltWatch?.onStop('stop', generation);
+    services.projectManager?.clearWait?.(this.host.activeWorldKey());
     services.events.append('stop', { stop_generation: generation }, { attentionOnly: true });
     this.host.clearJobQueue('stopped');
     for (const p of execState.plans.values()) planRunner.cancelPlan(p);

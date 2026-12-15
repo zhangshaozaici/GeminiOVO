@@ -11,7 +11,7 @@ import {
 } from '../../contracts/index.js';
 import { safeHandItem } from '../body-accessors.js';
 import type { DaemonExecutionState } from '../daemon-host.js';
-import { buildActiveInterleaveSummary } from '../interleave-scheduler.js';
+import { buildActiveInterleaveSummary, collectPendingReconciliations } from '../interleave-scheduler.js';
 import type { FlightTraceCategory } from '../flight-recorder.js';
 import { checkProjectWait, type MemoryToolContext } from '../memory-tool-handler.js';
 import { handleOwnerSharedMemoryMessage, handleProactiveLocationEvent } from '../chat/shared-memory-chat.js';
@@ -336,6 +336,7 @@ export class StateSyncController {
     const smeltWatches = services.smeltWatch.listWatches(this.host.activeWorldKey());
     const activeInterleave = buildActiveInterleaveSummary(execState.active);
     const activeDetour = this.host.getActiveDetour?.() ?? null;
+    const pendingReconciliations = collectPendingReconciliations(execState, services.smeltWatch, this.host.activeWorldKey());
     const out: UnknownRecord = {
       daemon_instance_id: this.host.instanceId,
       protocol_version: PROTOCOL_VERSION,
@@ -356,6 +357,7 @@ export class StateSyncController {
       ...(smeltWatches.length > 0 ? { smelt_watches: smeltWatches } : {}),
       ...(activeInterleave ? { active_interleave: activeInterleave } : {}),
       ...(activeDetour ? { active_detour: activeDetour } : {}),
+      ...(pendingReconciliations.length > 0 ? { pending_reconciliations: pendingReconciliations } : {}),
       turn: this.turnSummary(),
       active_action: services.arbiter.lease?.action ?? null,
       body_dirty: services.arbiter.dirty,

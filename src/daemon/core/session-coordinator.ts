@@ -140,6 +140,7 @@ export class SessionCoordinator {
     const querySeq = asNumber(event?.seq) ?? null;
     const gen = this.syncStopLatch('stop', now, { origin: 'owner_chat', querySeq });
     services.smeltWatch?.onStop('owner_halt', gen);
+    services.projectManager?.clearWait?.(this.host.activeWorldKey());
     this.host.clearJobQueue('owner_halt');
     for (const plan of execState.plans.values()) this.host.cancelPlan(plan);
     services.projectManager?.updateTurnState?.({
@@ -533,6 +534,7 @@ export class SessionCoordinator {
       return Promise.resolve(this.host.status());
     }
     const login = this.guard.connecting;
+    services.projectManager?.clearWait?.(this.host.activeWorldKey());
     this.host.clearJobQueue('disconnected');
     this.host.clearWorkAndReturnIntent('disconnect');
     this.host.clearAllAnchors();

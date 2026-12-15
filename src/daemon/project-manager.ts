@@ -434,6 +434,17 @@ export class ProjectManager {
     };
   }
 
+  clearWait(worldKey: string | null = null): boolean {
+    const key = this._worldKey(worldKey);
+    const project = this._loadProject(key);
+    if (!project.wait) return false;
+    project.wait = null;
+    project.rev = (project.rev ?? 0) + 1;
+    project.updatedAt = this.#clock();
+    this._saveProject(key, project);
+    return true;
+  }
+
   setWait({ worldKey = null, wait = null, clear = false, snapshot = null, now = this.#clock() }: { worldKey?: string | null; wait?: unknown; clear?: boolean; snapshot?: unknown; now?: number } = {}): ProjectRecord {
     const key = this._worldKey(worldKey);
     const project = this._loadProject(key);

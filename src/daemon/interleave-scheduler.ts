@@ -1,4 +1,5 @@
-import { EFFECT_CERTAINTY as FX } from '../contracts/index.js';
+import { EFFECT_CERTAINTY as FX, JOB_STATES as J, classifyReceipt } from '../contracts/index.js';
+import { hasUnconfirmedEvidence } from '../runner/index.js';
 import type { ActionArbiter, BodyLease } from './action-arbiter.js';
 import { safeBodyDimension } from './body-accessors.js';
 import type { DaemonExecutionState } from './daemon-host.js';
@@ -48,6 +49,8 @@ export {
   type InterleaveTimeEstimate,
   type MainTaskReservationSummary,
 } from './interleave-eligibility.js';
+
+export { collectPendingReconciliations, type TransferReconciliationClue } from './transfer-reconciliation.js';
 
 export interface PlanInterleaveHostPort {
   getBody: () => DaemonBodyPortLike;
@@ -180,13 +183,6 @@ export function resetPlanInterleaveOnRevise(plan: PlanRecord): void {
   const st = plan.interleaveState;
   if (!st) return;
   clearPlanActiveInterleave(plan);
-  const validIds = new Set(plan.steps.map((s) => s.id));
-  for (const id of Object.keys(st.settledSteps)) {
-    if (!validIds.has(id)) delete st.settledSteps[id];
-  }
-  for (const id of Object.keys(st.partialSteps)) {
-    if (!validIds.has(id)) delete st.partialSteps[id];
-  }
   st.attemptedWatchByStep = {};
 }
 
@@ -203,6 +199,13 @@ export function evaluatePlanSmeltWait(opts: {
   const { plan, job, index, step, invocation, resolveStep, host, lease } = opts;
   const smeltWatch = host.smeltWatch;
   if (!smeltWatch) return { kind: 'proceed' };
+
+  if (host.stopLatch?.halted || job.stopping || job.planCancelled) {
+    return { kind: 'block', retryIndex: index, blocker: { reason: 'stopped', requires_revision: false } };
+  }
+  if (job.yieldRequested || host.hasPendingOwnerDirective?.()) {
+    return { kind: 'block', retryIndex: index, blocker: { reason: 'owner_query_yield', requires_revision: false } };
+  }
 
   const now = host.events.clock();
   smeltWatch.evaluateDueWatches(now);
@@ -371,6 +374,7 @@ export function finalizeInterleavedPlanStep(opts: {
   candStep: PlanStepRecord;
   candInvocation: UnknownRecord;
   blockedIndex: number;
+  planRevBefore?: number;
   watch: SmeltWatchRecord;
   verified: boolean;
   result: ActionReceipt;
@@ -380,38 +384,44 @@ export function finalizeInterleavedPlanStep(opts: {
   checkpoint: PlanStepCheckpoint;
   host: PlanInterleaveHostPort;
 }): 'continue' | 'break' {
-  const { plan, job, candStep, candInvocation, blockedIndex, watch, verified, result, fact, effects, reason, checkpoint, host } = opts;
+  const { plan, job, candStep, candInvocation, blockedIndex, planRevBefore, watch, verified, result, fact, effects, reason, checkpoint, host } = opts;
   const state = ensureInterleaveState(plan);
   const now = host.events.clock();
   const retObj = asRecord(result.returned);
   const progObj = asRecord(result.progress);
   const confirmed = retObj?.confirmedByItem ?? retObj?.confirmed ?? progObj?.confirmed;
   const remaining = asNumber(retObj?.remaining) ?? null;
+  const revisedInFlight = planRevBefore !== undefined && plan.rev !== planRevBefore;
 
   clearPlanActiveInterleave(plan);
-  plan.retry = blockedIndex;
+  if (!revisedInFlight) {
+    plan.retry = blockedIndex;
+  }
 
   if (checkpoint.unresolvedDispatch || effects === FX.UNKNOWN) {
     plan.effects = FX.UNKNOWN;
     job.planBlocker = buildPlanFailureBlocker({
-      plan, step: candStep, invocation: candInvocation, body: host.getBody(), currentEpoch: host.getEpoch(),
+      plan, job, step: candStep, invocation: candInvocation, result, body: host.getBody(), currentEpoch: host.getEpoch(),
       unresolved: true, effects: FX.UNKNOWN, reason: reason ?? 'unconfirmed_effect', requiresRevision: true, stall: null,
     });
     return 'break';
   }
 
-  if (job.stopping || job.yieldRequested || job.planCancelled) {
-    if (confirmed !== undefined || (remaining !== null && remaining > 0)) {
-      state.partialSteps[candStep.id] = {
-        step_id: candStep.id, status: 'partial', interleaved: true, watch_id: watch.watchId,
-        confirmed, remaining, reason: job.stopping ? 'stopped' : 'yielded_to_owner', at: now,
-      };
-    }
-    return 'break';
-  }
-
   const isPartial = retObj?.status === 'partial' || (remaining !== null && remaining > 0);
-  if (verified && !isPartial) {
+  const settledCleanUnderInterrupt = Boolean(
+    (job.stopping || job.yieldRequested) &&
+      !checkpoint.unresolvedDispatch &&
+      effects !== FX.UNKNOWN &&
+      !classifyReceipt(result).isUnknown &&
+      !hasUnconfirmedEvidence(result) &&
+      !result.error &&
+      (result.state === J.OK || result.state === J.STOPPED) &&
+      retObj?.status === 'ok' &&
+      !isPartial,
+  );
+  const settledCompleted = (verified || settledCleanUnderInterrupt) && !isPartial;
+
+  if (settledCompleted) {
     delete state.partialSteps[candStep.id];
     state.settledSteps[candStep.id] = {
       step_id: candStep.id, status: 'completed', interleaved: true, watch_id: watch.watchId,
@@ -432,7 +442,18 @@ export function finalizeInterleavedPlanStep(opts: {
       { plan_id: plan.id, plan_rev: plan.rev, job_id: job.id, step_id: candStep.id, interleaved: true },
       { noise: true, foldKey: `plan:${plan.id}` },
     );
+    if (job.stopping || job.yieldRequested || job.planCancelled) return 'break';
     return 'continue';
+  }
+
+  if (job.stopping || job.yieldRequested || job.planCancelled) {
+    if (confirmed !== undefined || (remaining !== null && remaining > 0)) {
+      state.partialSteps[candStep.id] = {
+        step_id: candStep.id, status: 'partial', interleaved: true, watch_id: watch.watchId,
+        confirmed, remaining, reason: job.stopping ? 'stopped' : 'yielded_to_owner', at: now,
+      };
+    }
+    return 'break';
   }
 
   state.attemptedWatchByStep[candStep.id] = watch.watchId;

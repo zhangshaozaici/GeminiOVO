@@ -15,6 +15,7 @@ import { buildPlanInterleaveStatus, recordQueuedInterleaveCompletion } from './i
 import { recordQueuedDetourJobFinished } from './enroute-detour-scheduler.js';
 import type { EnrouteJourneyTracker } from './enroute-detour.js';
 import type { SmeltWatchManager } from './smelt-watch.js';
+import { buildTransferReconciliationClue } from './transfer-reconciliation.js';
 import { buildJobReceiptTrace, projectCompactReceipt } from './receipt-projector.js';
 import {
   asRecord,
@@ -257,11 +258,16 @@ export function publishJobReceiptFlow(
   if (plan) plan.finishing = false;
   const planInterleave = plan ? buildPlanInterleaveStatus(plan) : null;
   const interleavedSteps = Array.isArray(planInterleave?.settled_steps) ? planInterleave.settled_steps : [];
+  const unknownEffects = result?.effects === FX.UNKNOWN || classifyReceipt(result).isUnknown;
+  const reconciliation = unknownEffects
+    ? (plan?.reconciliation ?? buildTransferReconciliationClue({ job, plan, invocation: job.invocation, result, body: host.getBody() }))
+    : null;
   const receipt: ActionReceipt = {
     ...result,
     daemon_instance_id: host.getInstanceId(),
     job_id: id,
     ...(job.interleaved ? { interleaved: true, ...(job.interleaveMeta ? { interleave: job.interleaveMeta } : {}) } : {}),
+    ...(reconciliation ? { reconciliation: structuredClone(reconciliation) } : {}),
     ...(plan
       ? {
           plan_id: plan.id,
@@ -280,7 +286,6 @@ export function publishJobReceiptFlow(
   const errObj = asRecord(result?.error);
   const errDetails = asRecord(errObj?.details);
   const stall = asRecord(retObj?.stall ?? plan?.blocker?.stall);
-  const unknownEffects = result?.effects === FX.UNKNOWN || classifyReceipt(result).isUnknown;
   const jobLease = job.lease as BodyLease | null | undefined;
   const activeWriteFence = Boolean(host.arbiter.dirty || host.arbiter.hasActiveWriteFence?.(jobLease?.mutationRecord ?? null));
   const escalated = retObj?.status === 'escalate' || retObj?.escalation != null || result?.escalation != null;
