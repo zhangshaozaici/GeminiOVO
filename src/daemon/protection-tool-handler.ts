@@ -1,30 +1,15 @@
-import { ContractError, ERROR_CODES as E } from '../contracts/index.js';
 import {
   normalizePublicFacilityPurpose,
-  ruleMatchesPositions,
   type IntPoint3,
   type PrivateChestRule,
-  type PrivateChestRuleInput,
   type PublicFacilityRule,
-  type PublicFacilityRuleInput,
   type WorldProtectionZone,
-  type WorldProtectionZoneInput,
 } from '../policy/index.js';
 import { safeBodyDimension, safeBodyPos } from './body-accessors.js';
-import type { EventLog } from './event-log.js';
-import type { MemoryStore } from './memory-store.js';
-import type { OwnerProposalManager, OwnerProposalRecord } from './owner-proposals.js';
+import type { OwnerProposalRecord } from './owner-proposals.js';
 import { bad } from './receipt-projector.js';
-import {
-  asNumber,
-  asRecord,
-  asString,
-  type DaemonBodyPortLike,
-  type OwnerRegistryLike,
-  type ProfileMetaLike,
-  type UnknownRecord,
-} from './types.js';
-import { resolveWorldScope, type WorldScopeResolution } from './world-key.js';
+import { asRecord, asString, type UnknownRecord } from './types.js';
+import type { WorldScopeResolution } from './world-key.js';
 import {
   buildProtectionZoneDraft,
   formatFacilityProposalRecap,
@@ -33,212 +18,20 @@ import {
   parseInGameHomeOrProtectionRequest,
   type BuildProtectionDraftInput,
   type ProtectionZoneDraft,
-  type WorldProtectionStore,
 } from './world-protection-store.js';
+import {
+  activeWorldScope,
+  collectPolicies,
+  isContainerAccessDeniedInWorld,
+  purgeLiveCachesAndRevokedWindow,
+  resolveCanonicalOwnerKey,
+  resolveLiveChestPartnerPos,
+  resolveTargetOwner,
+  toIntPoint3,
+  type ProtectionHandlerContext,
+} from './protection-scope-helpers.js';
 
-export interface ProtectionHandlerContext {
-  getBody: () => DaemonBodyPortLike;
-  getProfile: () => string | null | undefined;
-  getProfileMeta: (profile: string | null | undefined) => ProfileMetaLike | null | undefined;
-  getOwners?: () => OwnerRegistryLike | null | undefined;
-  getEpoch: () => number;
-  events: EventLog;
-  memoryStore: MemoryStore;
-  ownerProposals?: OwnerProposalManager;
-  worldProtectionStore?: WorldProtectionStore;
-  onOwnerActivity?: (ownerKey: string, ownerName: string | null) => void;
-  onEnrouteProposalConfirmed?: (proposal: OwnerProposalRecord, ownerName: string | null) => void;
-}
-
-interface PolicyWithWorldZones {
-  setWorldScope?: (scope: { worldKey: string | null; verified?: boolean }) => void;
-  setWorldProtectionZones?: (zones: readonly WorldProtectionZoneInput[]) => void;
-  setPublicFacilities?: (facilities: readonly PublicFacilityRuleInput[]) => void;
-  setPrivateChests?: (chests: readonly PrivateChestRuleInput[]) => void;
-  isPrivateContainer?: (req: {
-    worldKey?: string | null;
-    dimension: unknown;
-    pos: IntPoint3;
-    partnerPos?: IntPoint3 | null;
-  }) => PrivateChestRule | null;
-}
-
-function asWorldZonePolicy(raw: unknown): PolicyWithWorldZones | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const rec = raw as PolicyWithWorldZones;
-  return typeof rec.setWorldScope === 'function' && typeof rec.setWorldProtectionZones === 'function' ? rec : null;
-}
-
-function toIntPoint3(raw: unknown): IntPoint3 | null {
-  const rec = asRecord(raw);
-  if (!rec) return null;
-  const x = asNumber(rec.x);
-  const y = asNumber(rec.y);
-  const z = asNumber(rec.z);
-  if (x === undefined || y === undefined || z === undefined) return null;
-  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
-  return { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) };
-}
-
-function collectPolicies(body: DaemonBodyPortLike | null | undefined): Set<PolicyWithWorldZones> {
-  const policies = new Set<PolicyWithWorldZones>();
-  const bodyPolicy = asWorldZonePolicy(body?.blockPolicy);
-  if (bodyPolicy) policies.add(bodyPolicy);
-  const driverRec = asRecord(body?.driver);
-  const driverPolicy = asWorldZonePolicy(driverRec?.blockPolicy);
-  if (driverPolicy) policies.add(driverPolicy);
-  const navPolicy = asWorldZonePolicy(asRecord(driverRec?.navigationPort)?.blockPolicy);
-  if (navPolicy) policies.add(navPolicy);
-  return policies;
-}
-
-function purgeLiveCachesAndRevokedWindow(
-  ctx: ProtectionHandlerContext,
-  worldKey: string,
-  privateChests: readonly PrivateChestRule[],
-): void {
-  if (privateChests.length === 0) return;
-  const body = ctx.getBody?.();
-  const driverRec = asRecord(body?.driver);
-  const epoch = ctx.getEpoch();
-  const cms = new Set<UnknownRecord>();
-  const bodyCm = asRecord(body?.containerMemory);
-  if (bodyCm) cms.add(bodyCm);
-  const driverCm = asRecord(driverRec?.containerMemory);
-  if (driverCm) cms.add(driverCm);
-  for (const cm of cms) {
-    const invalidate = typeof cm.invalidatePos === 'function'
-      ? (cm.invalidatePos as (arg: UnknownRecord) => unknown).bind(cm)
-      : null;
-    if (!invalidate) continue;
-    for (const chest of privateChests) {
-      invalidate({ epoch, dimension: chest.dimension, pos: chest.pos });
-      if (chest.partnerPos) invalidate({ epoch, dimension: chest.dimension, pos: chest.partnerPos });
-    }
-  }
-  ctx.memoryStore.purgeContainersMatching(worldKey, (rec) => {
-    const pos = toIntPoint3(rec.pos);
-    if (!pos) return false;
-    const partnerPos = toIntPoint3(rec.partnerPos);
-    return privateChests.some((c) => ruleMatchesPositions(c, worldKey, rec.dimension, pos, partnerPos));
-  });
-  // If an open container window matches any newly-designated private chest, close it safely right away.
-  const sessionRec = asRecord(driverRec?.session);
-  const botRec = asRecord(sessionRec?.bot);
-  const currentWindow = botRec?.currentWindow;
-  const lastOpened = asRecord(sessionRec?.lastOpenedContainer);
-  const openedPos = toIntPoint3(lastOpened?.pos);
-  if (currentWindow && openedPos) {
-    const openedDim = asString(lastOpened?.dimension) ?? asString(asRecord(botRec?.game)?.dimension) ?? 'overworld';
-    const openedPartner = toIntPoint3(lastOpened?.partnerPos);
-    const revoked = privateChests.some((c) => ruleMatchesPositions(c, worldKey, openedDim, openedPos, openedPartner));
-    if (revoked && typeof driverRec?.closeWindowSafely === 'function') {
-      (driverRec.closeWindowSafely as (s: unknown, b: unknown, w: unknown) => boolean)(sessionRec, botRec, currentWindow);
-      if (sessionRec) sessionRec.lastOpenedContainer = null;
-    }
-  }
-}
-
-export function isPrivateContainerInWorld(
-  ctx: ProtectionHandlerContext,
-  {
-    worldKey,
-    dimension,
-    pos,
-    partnerPos = null,
-  }: { worldKey?: string | null; dimension: string; pos: unknown; partnerPos?: unknown },
-): boolean {
-  const cleanPos = toIntPoint3(pos);
-  if (!cleanPos) return false;
-  const cleanPartner = toIntPoint3(partnerPos);
-  const scope = activeWorldScope(ctx, ctx.getProfile(), worldKey ?? null);
-  const effectiveKey = scope.verified ? scope.worldKey : (worldKey ?? null);
-  if (effectiveKey && ctx.worldProtectionStore) {
-    const chests = ctx.worldProtectionStore.listPrivateChests(effectiveKey, { dimension });
-    if (chests.some((c) => ruleMatchesPositions(c, effectiveKey, dimension, cleanPos, cleanPartner))) {
-      return true;
-    }
-  }
-  const policies = collectPolicies(ctx.getBody?.());
-  for (const policy of policies) {
-    if (policy.isPrivateContainer?.({ worldKey: effectiveKey ?? undefined, dimension, pos: cleanPos, partnerPos: cleanPartner })) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function resolveCanonicalOwnerKey(
-  owners: OwnerRegistryLike | null | undefined,
-  actor: { name?: string | null; uuid?: string | null },
-): string | null {
-  if (!owners) return null;
-  if (typeof owners.resolveOwnerKey === 'function') {
-    return owners.resolveOwnerKey(actor);
-  }
-  if (owners.isOwner?.(actor) && actor.name) {
-    return `name:${actor.name.trim().toLowerCase()}`;
-  }
-  return null;
-}
-
-function resolveTargetOwner(
-  owners: OwnerRegistryLike | null | undefined,
-  explicitPlayer: string | null,
-): { ok: true; ownerKey: string; ownerName: string | null } | { ok: false; needsClarification: boolean; reason: string; message: string } {
-  if (!owners) {
-    throw new ContractError(E.POLICY_DENIED, 'No owner registry available for protection proposals.');
-  }
-  if (explicitPlayer) {
-    const key = resolveCanonicalOwnerKey(owners, { name: explicitPlayer });
-    if (!key) {
-      throw new ContractError(E.POLICY_DENIED, `Player "${explicitPlayer}" is not a bound owner.`);
-    }
-    return { ok: true, ownerKey: key, ownerName: explicitPlayer };
-  }
-  const bound = typeof owners.listOwners === 'function' ? owners.listOwners() : [];
-  if (bound.length === 0) {
-    throw new ContractError(E.POLICY_DENIED, 'No bound owners configured for this profile.');
-  }
-  if (bound.length > 1) {
-    return {
-      ok: false,
-      needsClarification: true,
-      reason: 'ambiguous_owner',
-      message: '当前绑定了多位主人，请指定该保护区提议归属哪位主人。',
-    };
-  }
-  const sole = asRecord(bound[0]);
-  const name = asString(sole?.name) ?? null;
-  const uuid = asString(sole?.uuid) ?? null;
-  const key = resolveCanonicalOwnerKey(owners, { name, uuid });
-  if (!key) {
-    throw new ContractError(E.POLICY_DENIED, 'Bound owner identity could not be resolved.');
-  }
-  return { ok: true, ownerKey: key, ownerName: name };
-}
-
-function activeWorldScope(
-  ctx: ProtectionHandlerContext,
-  profile: unknown = ctx.getProfile(),
-  explicit: string | null = null,
-): WorldScopeResolution {
-  if (typeof explicit === 'string' && explicit.trim()) {
-    return { worldKey: explicit.trim(), verified: true, reason: 'explicit' };
-  }
-  const prof = typeof profile === 'string' && profile.trim() ? profile.trim() : 'local';
-  const meta = ctx.getProfileMeta(prof);
-  const currentProf = ctx.getProfile();
-  const useLiveSeed = !profile || prof === (currentProf ?? 'local');
-  const worldSeedHex = useLiveSeed ? (ctx.getBody?.()?.getWorldFingerprint?.() ?? null) : null;
-  return resolveWorldScope({
-    profile: prof,
-    host: meta?.host ?? '127.0.0.1',
-    port: meta?.port ?? 'auto-lan',
-    worldKey: meta?.worldKey ?? null,
-    worldSeedHex,
-  });
-}
+export { isContainerAccessDeniedInWorld, type ProtectionHandlerContext };
 
 export function syncWorldProtectionPolicy(
   ctx: ProtectionHandlerContext,
@@ -264,8 +57,8 @@ export function syncWorldProtectionPolicy(
     policy.setPublicFacilities?.(facilities);
     policy.setPrivateChests?.(privateChests);
   }
-  if (scope.verified && privateChests.length > 0) {
-    purgeLiveCachesAndRevokedWindow(ctx, scope.worldKey, privateChests);
+  if (scope.verified && (privateChests.length > 0 || zones.length > 0)) {
+    purgeLiveCachesAndRevokedWindow(ctx, scope.worldKey, { zones, facilities, privateChests });
   }
   return scope;
 }
@@ -338,6 +131,7 @@ function createPendingZoneProposal(
       },
       ...(draft.facilityRules.length > 0 ? { facilities: draft.facilityRules } : {}),
     },
+    now: ctx.events.clock(),
   });
   ctx.events.append('proposal_created', {
     proposal_id: proposal.id,
@@ -397,10 +191,10 @@ export function handleMarkHomeProposal(ctx: ProtectionHandlerContext, args: Unkn
 
 export async function handleProtectionMemoryAction(ctx: ProtectionHandlerContext, args: UnknownRecord): Promise<UnknownRecord> {
   const profile = asString(args.profile)?.trim() || ctx.getProfile() || 'local';
-  const scope = activeWorldScope(ctx, profile, asString(args.world_key) ?? null);
+  const op = asString(args.op) ?? 'list';
+  const scope = activeWorldScope(ctx, profile, asString(args.world_key) ?? null, { allowExplicitOverride: op === 'list' });
   const liveDim = safeBodyDimension(ctx.getBody()) ?? 'overworld';
   const requestedDim = asString(args.dimension)?.trim() || null;
-  const op = asString(args.op) ?? 'list';
 
   if (op === 'list') {
     if (!scope.verified) {
@@ -486,7 +280,7 @@ export async function handleProtectionMemoryAction(ctx: ProtectionHandlerContext
     }
     const meta = asRecord(args.meta) ?? {};
     const pos = toIntPoint3(args.pos ?? meta.pos);
-    const partnerPos = toIntPoint3(meta.partnerPos);
+    const partnerPos = toIntPoint3(meta.partnerPos) ?? resolveLiveChestPartnerPos(ctx.getBody?.(), pos);
     const purpose = normalizePublicFacilityPurpose(args.kind ?? meta.purpose ?? meta.kind);
     if (!pos || !purpose) {
       return {
@@ -521,6 +315,7 @@ export async function handleProtectionMemoryAction(ctx: ProtectionHandlerContext
           ...(asString(meta.blockName)?.trim() ? { blockName: asString(meta.blockName)!.trim() } : {}),
         },
       },
+      now: ctx.events.clock(),
     });
     ctx.events.append('proposal_created', {
       proposal_id: proposal.id,
@@ -558,7 +353,7 @@ export async function handleProtectionMemoryAction(ctx: ProtectionHandlerContext
     }
     const meta = asRecord(args.meta) ?? {};
     const pos = toIntPoint3(args.pos ?? meta.pos);
-    const partnerPos = toIntPoint3(meta.partnerPos);
+    const partnerPos = toIntPoint3(meta.partnerPos) ?? resolveLiveChestPartnerPos(ctx.getBody?.(), pos);
     if (!pos) {
       return {
         status: 'needs_clarification',
@@ -590,6 +385,7 @@ export async function handleProtectionMemoryAction(ctx: ProtectionHandlerContext
           ...(partnerPos ? { partnerPos } : {}),
         },
       },
+      now: ctx.events.clock(),
     });
     ctx.events.append('proposal_created', {
       proposal_id: proposal.id,
@@ -618,7 +414,7 @@ export async function handleProtectionMemoryAction(ctx: ProtectionHandlerContext
     if (!ownerRes.ok) {
       return { status: 'needs_clarification', reason: ownerRes.reason, message: ownerRes.message };
     }
-    const cancelled = ctx.ownerProposals.cancelPending(ownerRes.ownerKey, asString(args.reason) ?? 'cancelled');
+    const cancelled = ctx.ownerProposals.cancelPending(ownerRes.ownerKey, asString(args.reason) ?? 'cancelled', ctx.events.clock());
     return { status: cancelled ? 'cancelled' : 'none', proposal_id: cancelled?.id ?? null };
   }
 
@@ -740,6 +536,7 @@ export function handleOwnerProposalChat(
     worldKey: scope.worldKey,
     worldVerified: scope.verified,
     epoch: ctx.getEpoch(),
+    now: ctx.events.clock(),
   });
 
   if (replyRes.outcome === 'confirmed' && replyRes.proposal) {
@@ -780,8 +577,11 @@ export function handleOwnerProposalChat(
   }
 
   if (replyRes.outcome === 'duplicate' || (replyRes.outcome === 'blocked' && replyRes.reason !== 'no_pending_for_owner')) {
-    // Do not swallow real owner directives (e.g. "别走了，来这边") that merely failed subject match on an active proposal.
-    if (replyRes.outcome === 'blocked' && replyRes.reason === 'subject_mismatch' && order === 'directive') {
+    // Do not swallow real owner directives (e.g. "别走了，来这边" / "别挖石头了") on subject mismatch or implicit duplicate.
+    if (order === 'directive' && replyRes.outcome === 'blocked' && replyRes.reason === 'subject_mismatch') {
+      return null;
+    }
+    if (order === 'directive' && replyRes.outcome === 'duplicate' && !/\bprop_\d+_[a-z0-9]+\b/i.test(text)) {
       return null;
     }
     ctx.events.append('proposal_reply_rejected', {

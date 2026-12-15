@@ -731,20 +731,35 @@ export class StateSyncController {
     services.sharedMemoryCurator.handleOwnerChat(safeMsg);
     services.ownerChat.handleOwnerOffer(safeMsg);
     const prep = services.ownerChat.prepareOwnerQuery(safeMsg, { epoch: asNumber(msg.epoch), isSpawning: state === C.SPAWNING, order });
-    const sharedMemPatch = handleOwnerSharedMemoryMessage({ msg: safeMsg, owners, memoryCtx: this.host.getMemoryCtx(), order });
+    const sharedMemPatch = proposalRes?.handled
+      ? null
+      : handleOwnerSharedMemoryMessage({ msg: safeMsg, owners, memoryCtx: this.host.getMemoryCtx(), order });
+    const memHandled = Boolean(sharedMemPatch && ('memory_action' in sharedMemPatch || 'memory_recall' in sharedMemPatch));
+    const suppressDirective = Boolean(proposalRes?.handled || memHandled);
     const event = services.events.append('query', {
       name: msg.name,
       text,
       untrusted: true,
-      ...(order && !proposalRes?.handled ? { owner_intent: order } : {}),
+      ...(order && !suppressDirective ? { owner_intent: order } : {}),
       ...(proposalRes?.handled ? { proposal_outcome: proposalRes.outcome } : {}),
       ...(sharedMemPatch ?? {}),
       local_answered: Boolean(proposalRes?.handled),
     });
+    const surfacedRecall = asRecord(sharedMemPatch?.memory_recall);
+    if (surfacedRecall?.status === 'ok') {
+      const snips = Array.isArray(surfacedRecall.snippets) ? surfacedRecall.snippets : [];
+      const ids = snips.map((s) => asString(asRecord(s)?.id)).filter((id): id is string => Boolean(id));
+      this.host.getMemoryCtx().sharedMemoryRecall?.recordSurfacedRecallRef?.(event.seq, {
+        worldScopeKey: asString(surfacedRecall.world_scope_key) ?? null,
+        ownerKey: asString(surfacedRecall.owner_key) ?? null,
+        memoryIds: ids,
+        evidenceHashes: [],
+      });
+    }
     this.rememberChatReceivedAt(event.seq, event.at);
     services.ownerChat.afterQueryAppended(event, safeMsg, prep);
     if (!order) checkProjectWait(this.host.getMemoryCtx(), { name: msg.name, text });
-    if (order === 'directive' && !proposalRes?.handled) {
+    if (order === 'directive' && !suppressDirective) {
       this.host.wakeAdmissionWaiters();
       if (execState.jobQueue.length > 0 && !execState.queuePaused) {
         this.host.pauseQueue('owner_query_yield', { querySeq: event?.seq ?? null });
@@ -801,6 +816,10 @@ export class StateSyncController {
   handleNoise(evt: UnknownRecord = {}): void {
     const type = asString(evt.type) ?? 'environment';
     if (evt.epoch === this.host.getEpoch() && this.host.getState() === C.READY) {
+      if (type === 'location') {
+        handleProactiveLocationEvent(evt, this.host.getMemoryCtx());
+        return;
+      }
       this.host.services.events.append(type, { text: evt.text }, { noise: true, foldKey: type });
       this.host.services.ownerChat.handleEnvironment(evt);
       handleProactiveLocationEvent(evt, this.host.getMemoryCtx());
@@ -825,73 +844,45 @@ export class StateSyncController {
 
   handleBodyTrace(ev: UnknownRecord = {}): void {
     if (!ev || typeof ev.event !== 'string') return;
-    const activeJob = this.host.execState.active;
-    const activeLease = this.host.services.arbiter.lease;
+    const activeJob = this.host.execState.active, activeLease = this.host.services.arbiter.lease;
     const level = ev.level === 'error' || ev.level === 'warn' || ev.level === 'info' ? ev.level : 'info';
     this.host.services.trace.record({
-      cat: (asString(ev.cat) ?? 'reflex') as FlightTraceCategory,
-      event: ev.event,
-      level,
+      cat: (asString(ev.cat) ?? 'reflex') as FlightTraceCategory, event: ev.event, level,
       epoch: typeof ev.epoch === 'number' ? ev.epoch : undefined,
       job_id: asString(ev.job_id) ?? activeLease?.jobId ?? activeJob?.id ?? null,
       plan_id: asString(ev.plan_id) ?? activeJob?.plan?.id ?? null,
       request_id: asString(ev.request_id) ?? activeLease?.requestId ?? activeJob?.requestId ?? null,
       step_id: asString(ev.step_id) ?? activeJob?.plan?.current ?? null,
-      ms: typeof ev.ms === 'number' ? ev.ms : null,
-      ok: typeof ev.ok === 'boolean' ? ev.ok : null,
-      reason: typeof ev.reason === 'string' ? ev.reason : null,
-      urgent: ev.urgent === true,
-      detail: asRecord(ev.detail) ?? null,
+      ms: typeof ev.ms === 'number' ? ev.ms : null, ok: typeof ev.ok === 'boolean' ? ev.ok : null,
+      reason: typeof ev.reason === 'string' ? ev.reason : null, urgent: ev.urgent === true, detail: asRecord(ev.detail) ?? null,
     });
   }
 
   handleRunnerTrace(ev?: Record<string, unknown>): void {
     if (!ev || typeof ev !== 'object') return;
-    const rawEvent =
-      typeof ev.event === 'string' && ev.event.trim()
-        ? ev.event.trim()
-        : typeof ev.type === 'string' && ev.type.trim()
-          ? ev.type.trim()
-          : null;
+    const rawEvent = (typeof ev.event === 'string' && ev.event.trim()) || (typeof ev.type === 'string' && ev.type.trim()) || null;
     if (!rawEvent) return;
     const eventName = rawEvent.startsWith('runner.') ? rawEvent.slice('runner.'.length) : rawEvent;
     const cat = (typeof ev.cat === 'string' && ev.cat.trim() ? ev.cat.trim() : 'runner') as FlightTraceCategory;
     const activeJob = this.host.execState.active;
     let extraDetail: Record<string, unknown> | null = null;
     for (const [k, v] of Object.entries(ev)) {
-      if (!RUNNER_TRACE_KNOWN_KEYS.has(k) && v !== undefined) {
-        extraDetail ??= {};
-        extraDetail[k] = v;
-      }
+      if (!RUNNER_TRACE_KNOWN_KEYS.has(k) && v !== undefined) { extraDetail ??= {}; extraDetail[k] = v; }
     }
-    const baseDetail =
-      ev.detail && typeof ev.detail === 'object' && !Array.isArray(ev.detail)
-        ? (ev.detail as Record<string, unknown>)
-        : null;
+    const baseDetail = ev.detail && typeof ev.detail === 'object' && !Array.isArray(ev.detail) ? (ev.detail as Record<string, unknown>) : null;
     const detail = baseDetail && extraDetail ? { ...baseDetail, ...extraDetail } : (baseDetail ?? extraDetail);
-    const level =
-      ev.level === 'error' || ev.level === 'warn' || ev.level === 'info'
-        ? ev.level
-        : eventName === 'kill' || eventName === 'rss_evict' || eventName === 'idle_timeout'
-          ? 'warn'
-          : 'info';
+    const level = ev.level === 'error' || ev.level === 'warn' || ev.level === 'info' ? ev.level
+      : eventName === 'kill' || eventName === 'rss_evict' || eventName === 'idle_timeout' ? 'warn' : 'info';
     this.host.services.trace.record({
-      cat,
-      event: eventName,
-      level,
-      epoch: typeof ev.epoch === 'number' ? ev.epoch : undefined,
+      cat, event: eventName, level, epoch: typeof ev.epoch === 'number' ? ev.epoch : undefined,
       job_id: typeof ev.job_id === 'string' ? ev.job_id : (activeJob?.id ?? null),
       plan_id: typeof ev.plan_id === 'string' ? ev.plan_id : (activeJob?.plan?.id ?? null),
-      request_id:
-        typeof ev.request_id === 'string'
-          ? ev.request_id
-          : (activeJob?.requestId ?? this.host.services.arbiter?.lease?.requestId ?? this.host.getPendingRequestId() ?? null),
+      request_id: typeof ev.request_id === 'string' ? ev.request_id
+        : (activeJob?.requestId ?? this.host.services.arbiter?.lease?.requestId ?? this.host.getPendingRequestId() ?? null),
       step_id: typeof ev.step_id === 'string' ? ev.step_id : (activeJob?.plan?.current ?? null),
       ms: typeof ev.ms === 'number' ? ev.ms : null,
       ok: typeof ev.ok === 'boolean' ? ev.ok : eventName === 'cold_fork' ? true : null,
-      reason: typeof ev.reason === 'string' ? ev.reason : null,
-      urgent: ev.urgent === true,
-      detail,
+      reason: typeof ev.reason === 'string' ? ev.reason : null, urgent: ev.urgent === true, detail,
     });
   }
 }

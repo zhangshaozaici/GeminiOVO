@@ -123,6 +123,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     enrouteDetour,
     stopLatch: services.stopLatch,
     smeltWatch: services.smeltWatch,
+    sharedMemoryStore: services.sharedMemoryStore,
     hasPendingOwnerDirective: host.hasPendingOwnerDirective,
     isReflexTransition: () => Boolean(reflexOrchestrator?._reflexTransition),
     activeWorldKey: host.activeWorldKey,

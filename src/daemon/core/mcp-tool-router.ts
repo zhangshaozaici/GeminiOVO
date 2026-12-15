@@ -405,6 +405,8 @@ export class McpToolRouter {
       if (job.plan) {
         planRunner.cancelPlan(job.plan);
         if (job.stopping) return stopping;
+      } else {
+        this.host.onJobStopped?.(job.id);
       }
       const hasActiveOverlay = Boolean((services.arbiter.lease && services.arbiter.lease !== job.lease) || this.host.hasReflexTransition());
       execState.handoverSince = null;

@@ -61,7 +61,7 @@ const EN_NUMBERS: Record<string, number> = {
 };
 
 const ZH_OFFER_RE =
-  /^(?:我)?(给你)?(?:丢|扔|放|送)了\s*(?:(\d+|一|两|二|三|四|五|六|七|八|九|十)\s*[个颗块根把份组]?\s*)?([\p{L}\d_:]+?)(给你)?[。！!]?$/u;
+  /^(?:我)?(给你)?(?:丢|扔|放|送)了\s*(?:(\d+|一|两|二|三|四|五|六|七|八|九|十)\s*([个颗块根把份组])?\s*)?([\p{L}\d_:]+?)(给你)?[。！!]?$/u;
 const EN_OFFER_RE =
   /^(?:i\s+)?(?:dropped|threw|gave)(?:\s+you)?\s+(?:(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten)\s+)?([a-z0-9_:\s-]+?)(?:\s+(?:for|to)\s+you)?[.!]?$/i;
 
@@ -150,11 +150,12 @@ function parseOfferText(raw: string): { label: string; qty: number | null } | nu
   if (!trimmed) return null;
 
   const zh = ZH_OFFER_RE.exec(trimmed);
-  if (zh && (zh[1] || zh[4]) && zh[3]) {
+  if (zh && (zh[1] || zh[5]) && zh[4]) {
     const rawQty = zh[2];
-    const parsedQty = rawQty ? (ZH_NUMBERS[rawQty] ?? Number(rawQty)) : null;
+    const unit = zh[3] ?? '';
+    const parsedQty = unit === '组' ? null : (rawQty ? (ZH_NUMBERS[rawQty] ?? Number(rawQty)) : null);
     return {
-      label: zh[3].trim(),
+      label: zh[4].trim(),
       qty: parsedQty && Number.isSafeInteger(parsedQty) && parsedQty > 0 ? parsedQty : null,
     };
   }

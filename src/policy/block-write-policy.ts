@@ -454,6 +454,11 @@ export class BlockWritePolicy {
       });
       if (!baseVerdict.allowed) return baseVerdict;
     }
+    // Self-item gestures (eating, drinking, shield, bow/crossbow, throwables) do not open containers
+    // or mutate world blocks inside confirmed home protection zones.
+    if (actionKind === 'self_item') {
+      return { allowed: true };
+    }
     // 2. Private chest restrictions override public facility grants and zone defaults.
     const hitPrivate = this.isPrivateContainer({ worldKey, dimension, pos, partnerPos: cleanPartner });
     if (hitPrivate) {
@@ -521,9 +526,18 @@ export class BlockWritePolicy {
     }
   }
 
-  canEditForNavigation({ action, worldProfile, worldKey, dimension, pos, isTargetEmpty = true, isTargetReplaceable = false, allowReplaceable }: WriteCheckRequest): PolicyVerdict {
+  hasContainerRestrictions(): boolean {
+    return (
+      this._protectedRegions.length > 0 ||
+      this.requireAuthorizedZones ||
+      this._privateChests.length > 0 ||
+      this._worldProtectionZones.length > 0
+    );
+  }
+
+  canEditForNavigation({ action, worldProfile, worldKey, dimension, pos, partnerPos = null, isTargetEmpty = true, isTargetReplaceable = false, allowReplaceable }: WriteCheckRequest): PolicyVerdict {
     const effectiveAllowReplaceable = allowReplaceable !== undefined ? Boolean(allowReplaceable) : Boolean(isTargetReplaceable);
-    return this.checkWrite({ action, worldProfile, worldKey, dimension, pos, isTargetEmpty, isTargetReplaceable, allowReplaceable: effectiveAllowReplaceable });
+    return this.checkWrite({ action, worldProfile, worldKey, dimension, pos, partnerPos, isTargetEmpty, isTargetReplaceable, allowReplaceable: effectiveAllowReplaceable });
   }
 
   checkWrite({ action, worldProfile, worldKey, dimension, pos, partnerPos = null, isTargetEmpty = true, isTargetReplaceable = false, allowOverwrite = false, allowReplaceable = false }: WriteCheckRequest): PolicyVerdict {

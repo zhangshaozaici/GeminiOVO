@@ -354,12 +354,16 @@ export interface UseState {
   policy: UsePolicyLike;
   profileName: string | undefined;
   terrain: UseTerrainView;
-  authUse: (cells: Iterable<Vec3Like>, opts?: { bufferRadius?: number; skipCache?: boolean }) => UseResult | null;
+  authUse: (
+    cells: Iterable<Vec3Like>,
+    opts?: { bufferRadius?: number; skipCache?: boolean; actionKind?: 'door' | 'facility' | 'mechanism' | 'container' | 'write' | 'self_item' | 'generic' }
+  ) => UseResult | null;
   authWrite: (
     cells: Iterable<Vec3Like>,
     opts?: {
       action?: string;
       allowOverwrite?: boolean;
+      skipCache?: boolean;
       isEmpty?: ((cell: UseTerrainCell, pos: Vec3Like) => boolean) | null;
     }
   ) => UseResult | null;

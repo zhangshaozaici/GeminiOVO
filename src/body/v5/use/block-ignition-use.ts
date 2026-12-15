@@ -119,6 +119,18 @@ export async function executeBlockIgnition(
         const recheck = resolveBlockHit(driver, bot, targetPos, { ...aim, normal: aim.normal ?? initialHit.normal }, { sneak: isSneaking() });
         if (!recheck) throw new ContractError(E.OUT_OF_REACH, 'Ignition face moved out of reach.');
         activeHit = recheck;
+        const postUseDenied = authUse(dedupeCells([targetPos, ...writeCells]), { skipCache: true });
+        if (postUseDenied) {
+          throw new ContractError(E.POLICY_DENIED, postUseDenied.message ?? 'Ignition target denied before dispatch.', {
+            details: { dispatch: 'notSent', blockedResult: postUseDenied },
+          });
+        }
+        const postWriteDenied = authWrite(writeCells, { action: 'place', allowOverwrite: true, skipCache: true });
+        if (postWriteDenied) {
+          throw new ContractError(E.POLICY_DENIED, postWriteDenied.message ?? 'Ignition write denied before dispatch.', {
+            details: { dispatch: 'notSent', blockedResult: postWriteDenied },
+          });
+        }
       },
       match: (obs: ActionTxnObserved) => {
         const worldOk = expectPortal

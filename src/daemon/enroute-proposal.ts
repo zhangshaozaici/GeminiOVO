@@ -43,7 +43,7 @@ import {
   type StopLatchLike,
   type UnknownRecord,
 } from './types.js';
-import { resolveWorldScope } from './world-key.js';
+import { resolveWorldIdentity, type KnownWorldSignature } from './world-identity.js';
 
 export type { DetectedCropOpportunity, EnrouteOpportunityPayload };
 
@@ -103,6 +103,7 @@ export interface EnrouteProposalHost {
   enrouteDetour: EnrouteJourneyTracker;
   stopLatch?: StopLatchLike | null;
   smeltWatch?: SmeltWatchManager | null;
+  sharedMemoryStore?: { listKnownWorldsSync?: () => ReadonlyArray<KnownWorldSignature> } | null;
   hasPendingOwnerDirective?: () => boolean;
   isReflexTransition?: () => boolean;
   activeWorldKey: () => string;
@@ -146,14 +147,28 @@ export class EnrouteProposalController {
   private resolveWorldScopeNow(): { worldKey: string; verified: boolean; reason: string } {
     const profile = this.host.getProfile()?.trim() || 'local';
     const meta = this.host.getProfileMeta(profile);
-    const worldSeedHex = this.host.getBody()?.getWorldFingerprint?.() ?? null;
-    return resolveWorldScope({
+    const body = this.host.getBody();
+    const liveIdentity = body?.getWorldIdentity?.() ?? null;
+    const worldSeedHex = liveIdentity?.hashedSeed ?? body?.getWorldFingerprint?.() ?? null;
+    const id = resolveWorldIdentity({
       profile,
       host: meta?.host ?? '127.0.0.1',
       port: meta?.port ?? 'auto-lan',
-      worldKey: meta?.worldKey ?? null,
+      explicitWorldKey: meta?.worldKey ?? null,
       worldSeedHex,
+      lanMotd: liveIdentity?.lanMotd ?? null,
+      spawnPos: liveIdentity?.spawnPos ?? null,
+      levelId: liveIdentity?.levelId ?? null,
+      ambiguous: liveIdentity?.ambiguous === true,
+      knownWorlds: this.host.sharedMemoryStore?.listKnownWorldsSync?.() ?? [],
     });
+    const verified = id.confidence === 'explicit' || id.confidence === 'verified';
+    const worldKey = id.confidence === 'explicit'
+      ? id.legacyWorldKey
+      : id.confidence === 'verified' && id.scopeKey
+        ? id.scopeKey
+        : id.legacyWorldKey;
+    return { worldKey, verified, reason: id.reason ?? id.confidence };
   }
 
   private sendConciseChat(text: string): void {
@@ -176,6 +191,10 @@ export class EnrouteProposalController {
   }
 
   private resolveCanonicalOwnerKey(owners: OwnerRegistryLike, actor: { name?: string | null; uuid?: string | null }): string | null {
+    if (typeof owners.resolveOwnerIdentity === 'function') {
+      const res = owners.resolveOwnerIdentity(actor);
+      return res.status === 'resolved' && res.owner?.ownerKey ? res.owner.ownerKey : null;
+    }
     if (typeof owners.resolveOwnerKey === 'function') return owners.resolveOwnerKey(actor);
     if (owners.isOwner?.(actor) && actor.name) return `name:${actor.name.trim().toLowerCase()}`;
     return null;
@@ -263,6 +282,8 @@ export class EnrouteProposalController {
     if (!scope.verified || !scope.worldKey) return null;
     const owner = this.resolveAddresseeOwner();
     if (!owner) return null;
+    // Never let an opportunistic en-route suggestion silently supersede an active pending owner proposal.
+    if (this.host.ownerProposals.getPending(owner.ownerKey)) return null;
     const botPos = safeBodyPos(body);
     if (!botPos) return null;
 
@@ -762,6 +783,51 @@ export class EnrouteProposalController {
     this.armedByJourney.clear();
     this.host.ownerProposals.cancelPendingByKind('enroute_opportunity', reason, now);
     this.host.ownerProposals.cancelPendingByKind('detour', reason, now);
+  }
+
+  onPlanCancelled(planId: string, reason = 'plan_cancelled'): void {
+    const now = this.now();
+    const cancelledJourneys = new Set<string>();
+    for (const [journeyId, armed] of this.armedByJourney.entries()) {
+      const j = this.host.enrouteDetour.getJourney(journeyId);
+      if (!j || j.planId === planId || j.completed) {
+        this.armedByJourney.delete(journeyId);
+        cancelledJourneys.add(journeyId);
+        this.askedPatchesByJourney.delete(journeyId);
+      } else if (armed.journeyId === journeyId && j.planId === planId) {
+        this.armedByJourney.delete(journeyId);
+        cancelledJourneys.add(journeyId);
+      }
+    }
+    for (const p of this.host.ownerProposals.listPending()) {
+      if (p.kind !== 'enroute_opportunity' && p.kind !== 'detour') continue;
+      const pJrn = asString(asRecord(p.payload)?.journeyId);
+      const j = pJrn ? this.host.enrouteDetour.getJourney(pJrn) : null;
+      if ((pJrn && cancelledJourneys.has(pJrn)) || j?.planId === planId) {
+        this.host.ownerProposals.cancelPending(p.ownerKey, reason, now);
+      }
+    }
+  }
+
+  onJobCancelled(jobId: string, reason = 'stopped'): void {
+    const now = this.now();
+    const cancelledJourneys = new Set<string>();
+    for (const journeyId of [...this.armedByJourney.keys()]) {
+      const j = this.host.enrouteDetour.getJourney(journeyId);
+      if (j?.travelJobId === jobId) {
+        this.armedByJourney.delete(journeyId);
+        cancelledJourneys.add(journeyId);
+        this.askedPatchesByJourney.delete(journeyId);
+      }
+    }
+    for (const p of this.host.ownerProposals.listPending()) {
+      if (p.kind !== 'enroute_opportunity' && p.kind !== 'detour') continue;
+      const pJrn = asString(asRecord(p.payload)?.journeyId);
+      const j = pJrn ? this.host.enrouteDetour.getJourney(pJrn) : null;
+      if ((pJrn && cancelledJourneys.has(pJrn)) || j?.travelJobId === jobId) {
+        this.host.ownerProposals.cancelPending(p.ownerKey, reason, now);
+      }
+    }
   }
 
   onDisconnect(_nextEpoch: number): void {

@@ -90,6 +90,7 @@ export interface McpToolRouterHost {
   hasReflexTransition: () => boolean;
   bodyNeedsAdmissionWait: () => boolean;
   clearWorkAndReturnIntent: (reason: unknown) => void;
+  onJobStopped?: (jobId: string) => void;
   handleQueueControl: (action: string, opts: { clientAckSeq?: number; renderRuntime?: () => UnknownRecord }) => UnknownRecord;
   startJob: (invocationOrCode: UnknownRecord | string, opts?: UnknownRecord) => JobRecord;
   enqueueJob: (invocation: UnknownRecord, opts?: UnknownRecord) => JobRecord;

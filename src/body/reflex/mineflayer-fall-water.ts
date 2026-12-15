@@ -35,6 +35,7 @@ export interface FallWaterSessionLike {
   ended?: boolean;
   gate?: { done?: boolean } | null;
   ultrawarm?: unknown;
+  dimension?: string | null;
   dimensionType?: unknown;
   fallWaterLevel?: unknown;
   activeWrite?: unknown;
@@ -335,7 +336,9 @@ export class MineflayerFallWater {
   }
 
   canWrite(pos: Vec3Like, kind: 'pour' | 'scoop'): boolean {
-    const d = this.driver, p = d.navigationPort, dimension = this.session?.bot.game?.dimension;
+    const d = this.driver, p = d.navigationPort;
+    const dimension = this.session?.bot?.game?.dimension ?? this.session?.dimension ?? 'overworld';
+    if (!dimension) return false;
     const request = { pos, dimension, action: kind === 'pour' ? 'place' : 'dig', isTargetEmpty: kind === 'pour' };
     const samePortPolicy = p && p.blockPolicy === d.blockPolicy && p.profile === d.profile?.name;
     const mainAllowed = d.blockPolicy?.checkWrite?.({ ...request, worldProfile: d.profile?.name })?.allowed === true;

@@ -9,6 +9,7 @@ export {
   normalizePublicFacilityRule,
   normalizeWorldProtectionZone,
   publicFacilityMatchesUse,
+  resolveDoubleChestPartnerFromProps,
   ruleMatchesPositions,
   sameIntPoint3,
   worldZoneContains,

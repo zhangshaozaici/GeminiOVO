@@ -368,7 +368,8 @@ export function executeMove(
       const wrapLeash = (g: MoveGoal): MoveGoal => (leash && !goalLeash(g) ? Goals.withLeash(g, leash) : g);
       let r: NavResultLike;
       try {
-        if (!hazard && !args.work && !args.entityId && !args.awayFrom && shouldOrchestrateJourney(args, startPos)) {
+        const hasLegBoundary = typeof ctx.onLegBoundary === 'function';
+        if (!hazard && !args.work && !args.entityId && !args.awayFrom && shouldOrchestrateJourney(args, startPos, { hasLegBoundary })) {
           const orch = new JourneyOrchestrator({
             getPos: () => (bot.entity?.position ? xyz(bot.entity.position) : null),
             getEpoch: () => driver.epoch,

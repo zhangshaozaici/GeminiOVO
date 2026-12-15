@@ -139,14 +139,29 @@ export function checkOpenedContainerPolicy(
   const win = bot?.currentWindow ?? null;
   if (!win) return { allowed: true };
   const target = resolveContainerTarget(driver, s?.lastOpenedContainer, win);
-  if (!target) return { allowed: true };
+  if (!target) {
+    const policy = activePolicy(driver);
+    const hasRestrictions = Boolean(policy?.hasContainerRestrictions?.());
+    if (!hasRestrictions) return { allowed: true };
+    let closedWindow = false;
+    if (closeOnDeny && bot && typeof driver.closeWindowSafely === 'function') {
+      closedWindow = Boolean(driver.closeWindowSafely(s, bot, win));
+      if (s && closedWindow && !bot.currentWindow) s.lastOpenedContainer = null;
+    }
+    return {
+      allowed: false,
+      reason: 'untracked_container_window',
+      message: 'External container window has no verified target while protection rules are active.',
+      closedWindow,
+    };
+  }
   const res = evaluateContainerCells(driver, target);
   if (res.allowed) return { allowed: true };
   if (purgeCacheOnDeny) purgeContainerCache(driver, target.dimension, target.pos, target.partnerPos);
   let closedWindow = false;
   if (closeOnDeny && bot && typeof driver.closeWindowSafely === 'function') {
     closedWindow = Boolean(driver.closeWindowSafely(s, bot, win));
-    if (s) s.lastOpenedContainer = null;
+    if (s && closedWindow && !bot.currentWindow) s.lastOpenedContainer = null;
   }
   return {
     allowed: false,

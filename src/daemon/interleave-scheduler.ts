@@ -179,11 +179,21 @@ export function clearPlanActiveInterleave(plan: PlanRecord): void {
   plan.interleaveState.activeWatchId = null;
 }
 
-export function resetPlanInterleaveOnRevise(plan: PlanRecord): void {
+export function resetPlanInterleaveOnRevise(plan: PlanRecord, revisedTailIds?: ReadonlySet<string>): void {
   const st = plan.interleaveState;
   if (!st) return;
   clearPlanActiveInterleave(plan);
   st.attemptedWatchByStep = {};
+  if (revisedTailIds && revisedTailIds.size > 0) {
+    for (const id of revisedTailIds) {
+      delete st.settledSteps[id];
+      delete st.partialSteps[id];
+      const out = asRecord(plan.outputs.get(id));
+      if (out?.interleaved === true || out?.enroute_detour === true) {
+        plan.outputs.delete(id);
+      }
+    }
+  }
 }
 
 export function evaluatePlanSmeltWait(opts: {
@@ -375,6 +385,7 @@ export function finalizeInterleavedPlanStep(opts: {
   candInvocation: UnknownRecord;
   blockedIndex: number;
   planRevBefore?: number;
+  planRevisedRevBefore?: number;
   watch: SmeltWatchRecord;
   verified: boolean;
   result: ActionReceipt;
@@ -384,14 +395,16 @@ export function finalizeInterleavedPlanStep(opts: {
   checkpoint: PlanStepCheckpoint;
   host: PlanInterleaveHostPort;
 }): 'continue' | 'break' {
-  const { plan, job, candStep, candInvocation, blockedIndex, planRevBefore, watch, verified, result, fact, effects, reason, checkpoint, host } = opts;
+  const { plan, job, candStep, candInvocation, blockedIndex, planRevBefore, planRevisedRevBefore, watch, verified, result, fact, effects, reason, checkpoint, host } = opts;
   const state = ensureInterleaveState(plan);
   const now = host.events.clock();
   const retObj = asRecord(result.returned);
   const progObj = asRecord(result.progress);
   const confirmed = retObj?.confirmedByItem ?? retObj?.confirmed ?? progObj?.confirmed;
   const remaining = asNumber(retObj?.remaining) ?? null;
-  const revisedInFlight = planRevBefore !== undefined && plan.rev !== planRevBefore;
+  const revisedInFlight = planRevisedRevBefore !== undefined
+    ? (plan.revisedRev ?? 1) !== planRevisedRevBefore
+    : (planRevBefore !== undefined && plan.rev !== planRevBefore);
 
   clearPlanActiveInterleave(plan);
   if (!revisedInFlight) {
@@ -422,17 +435,20 @@ export function finalizeInterleavedPlanStep(opts: {
   const settledCompleted = (verified || settledCleanUnderInterrupt) && !isPartial;
 
   if (settledCompleted) {
-    delete state.partialSteps[candStep.id];
-    state.settledSteps[candStep.id] = {
-      step_id: candStep.id, status: 'completed', interleaved: true, watch_id: watch.watchId,
-      ...(confirmed !== undefined ? { confirmed } : {}), remaining: 0, at: now,
-    };
-    plan.outputs.set(candStep.id, {
-      effects: asString(result.effects) ?? FX.CONFIRMED,
-      ...(confirmed !== undefined ? { confirmed } : {}),
-      fact,
-      interleaved: true,
-    });
+    const idReusedInRevisedTail = revisedInFlight && plan.steps.slice(plan.next).some((s) => s.id === candStep.id);
+    if (!idReusedInRevisedTail) {
+      delete state.partialSteps[candStep.id];
+      state.settledSteps[candStep.id] = {
+        step_id: candStep.id, status: 'completed', interleaved: true, watch_id: watch.watchId,
+        ...(confirmed !== undefined ? { confirmed } : {}), remaining: 0, at: now,
+      };
+      plan.outputs.set(candStep.id, {
+        effects: asString(result.effects) ?? FX.CONFIRMED,
+        ...(confirmed !== undefined ? { confirmed } : {}),
+        fact,
+        interleaved: true,
+      });
+    }
     host.events.append('interleave_completed', {
       plan_id: plan.id, plan_rev: plan.rev, job_id: job.id, step_id: candStep.id, watch_id: watch.watchId,
       status: 'completed', ...(confirmed !== undefined ? { confirmed } : {}),
@@ -597,6 +613,7 @@ export function recordQueuedInterleaveCompletion(
   events: EventLog,
 ): void {
   if (!job.interleaved || job.plan) return;
+  if (asRecord(job.interleaveMeta)?.enroute_detour === true) return;
   const retObj = asRecord(result.returned);
   const confirmed = retObj?.confirmedByItem ?? retObj?.confirmed;
   const remaining = asNumber(retObj?.remaining) ?? null;

@@ -361,8 +361,12 @@ export class DaemonCore {
       syncDimension: (dim) => this.reflexOrchestrator.syncDimension(dim),
       autonomyStacks: () => this.reflexOrchestrator.autonomyStacks(),
       resumePausedLeaseIfIdle: () => this.reflexOrchestrator.resumePausedLeaseIfIdle(),
-      onEpochReset: () => {
-        this.sharedMemoryRecall?.resetForSession?.();
+      onEpochReset: (lifecycleEvent?: string) => {
+        if (lifecycleEvent === undefined) {
+          this.sharedMemoryRecall?.resetForSession?.();
+        } else {
+          this.sharedMemoryRecall?.clearPendingCandidate?.();
+        }
         const nextEpoch = this.sessionCoordinator.guard.epoch + 1;
         this.enrouteDetour?.onDisconnect(nextEpoch);
         this.enrouteProposals?.onDisconnect(nextEpoch);
@@ -523,6 +527,10 @@ export class DaemonCore {
       hasReflexTransition: () => Boolean(this.reflexOrchestrator._reflexTransition),
       bodyNeedsAdmissionWait: () => this.reflexOrchestrator.bodyNeedsAdmissionWait(),
       clearWorkAndReturnIntent: (reason) => this.reflexOrchestrator.clearWorkAndReturnIntent(reason),
+      onJobStopped: (jobId) => {
+        this.enrouteDetour?.onJobCancelled(jobId);
+        this.enrouteProposals?.onJobCancelled(jobId);
+      },
       handleQueueControl: (action, opts) => this.jobQueueManager.handleQueueControl(action, opts),
       startJob: (inv, opts) => this.jobQueueManager.startJob(inv, opts),
       enqueueJob: (inv, opts) => this.jobQueueManager.enqueueJob(inv, opts),

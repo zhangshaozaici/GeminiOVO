@@ -52,9 +52,13 @@ const PRIVATE_TEXT_RE =
   /(?:私聊|悄悄话|悄悄说|秘密|保密|别告诉|不要告诉|别说出去|不要说出去|别外传|只告诉你|只跟你说|咱俩知道|不能公开|不要公开|不可公开|私人对话|私下说|私下聊|隐私|密码|暗号|密语|偷偷告诉你|\b(?:whisper|whispers|whispered|private|secret|secrets|confidential|don'?t\s+tell|do\s+not\s+tell|between\s+us|keep\s+it\s+(?:quiet|secret)|just\s+between|dm\s+me|off\s+the\s+record)\b)/i;
 
 const AXIS_COORD_RE = /\b[xyz]\s*[:=：]\s*-?\d{1,7}\b/i;
+const MULTI_AXIS_COORD_RE = /\b[xyz]\s*-?\d{1,7}(?:\s*[,，/]?\s*[xyz]\s*-?\d{1,7})+/i;
 const PAREN_TUPLE_RE = /[([（【]\s*-?\d{1,7}\s*[,，/\s]+\s*-?\d{1,7}(?:\s*[,，/\s]+\s*-?\d{1,7})?\s*[)\]）】]/;
+const DATE_LITERAL_RE = /\b(?:19|20)\d{2}\s*[/.-]\s*(?:0?[1-9]|1[0-2])\s*[/.-]\s*(?:0?[1-9]|[12]\d|3[01])\b/g;
 const BARE_TRIPLET_RE =
-  /(?:^|[\s,，:：在到于])(-?\d{1,7})\s*[,，/\s]+\s*(-?\d{1,7})\s*[,，/\s]+\s*(-?\d{1,7})(?=$|[\s,，。！!？?)）])/;
+  /(?:^|[\s,，:：在到于])(-?\d{1,7})\s*[,，\s]+\s*(-?\d{1,7})\s*[,，\s]+\s*(-?\d{1,7})(?=$|[\s,，。！!？?)）])/;
+const CONTEXT_PAIR_COORD_RE =
+  /(?:在|位于|坐标|去|到|附近|营地|矿洞|基地|老家|家|据点|地标).{0,8}-?\d{2,7}\s*[,，]\s*-?\d{2,7}/;
 const COORD_PHRASE_RE =
   /(?:坐标|经纬度|区块\s*-?\d+|高度\s*-?\d+|地下\s*-?\d+\s*层|第\s*-?\d+\s*层|(?:我家|咱家|家里|老家|基地|主基地|庇护所|藏身处|据点|安全屋)(?:在|位于|是|门口在)|\b(?:coords?|coordinates?|xyz|base\s+(?:is\s+)?at|home\s+(?:is\s+)?at|my\s+base\s+at)\b)/i;
 
@@ -100,6 +104,36 @@ function mentionsOtherOwner(text: string, otherNames: ReadonlyArray<string> | nu
 
 function rejectSafety(category: Exclude<PublicChatSafetyCategory, 'safe'>, reason: string): PublicChatSafetyResult {
   return { safe: false, reason, category };
+}
+
+function hasExplicitCoordinateLiteral(text: string): boolean {
+  const withoutDates = text.replace(DATE_LITERAL_RE, ' ');
+  return (
+    AXIS_COORD_RE.test(withoutDates) ||
+    MULTI_AXIS_COORD_RE.test(withoutDates) ||
+    PAREN_TUPLE_RE.test(withoutDates) ||
+    BARE_TRIPLET_RE.test(withoutDates) ||
+    CONTEXT_PAIR_COORD_RE.test(withoutDates)
+  );
+}
+
+/**
+ * Lightweight baseline public-chat guard for ordinary gameplay `say` calls
+ * (protection/facility recaps, task progress reports, companion conversation).
+ * Blocks explicit raw coordinates and private/secret dialogue leaks without
+ * false-positiving on legitimate facility/resource/progress phrasing or dates.
+ */
+export function assessGeneralPublicSaySafety(text: string): PublicChatSafetyResult {
+  const rawText = typeof text === 'string' ? text.trim() : '';
+  if (!rawText) return rejectSafety('uncertain', 'empty_text');
+  if (CONTROL_OR_FMT_RE.test(rawText) || rawText.startsWith('/')) {
+    return rejectSafety('uncertain', 'unsafe_chat_syntax');
+  }
+  if (PRIVATE_TEXT_RE.test(rawText)) return rejectSafety('private_or_secret', 'private_or_secret_text');
+  if (hasExplicitCoordinateLiteral(rawText)) {
+    return rejectSafety('coordinates', 'coordinates_or_base_text');
+  }
+  return { safe: true, reason: null, category: 'safe' };
 }
 
 /**
@@ -185,7 +219,7 @@ export function assessPublicChatSafety(input: PublicChatSafetyInput): PublicChat
 
   if (UNCERTAIN_TEXT_RE.test(rawText)) return rejectSafety('uncertain', 'uncertain_disclosure_text');
   if (PRIVATE_TEXT_RE.test(rawText)) return rejectSafety('private_or_secret', 'private_or_secret_text');
-  if (AXIS_COORD_RE.test(rawText) || PAREN_TUPLE_RE.test(rawText) || BARE_TRIPLET_RE.test(rawText) || COORD_PHRASE_RE.test(rawText)) {
+  if (hasExplicitCoordinateLiteral(rawText) || COORD_PHRASE_RE.test(rawText)) {
     return rejectSafety('coordinates', 'coordinates_or_base_text');
   }
   if (STORAGE_TEXT_RE.test(rawText) || RESOURCE_COUNT_RE.test(rawText)) {
@@ -264,6 +298,31 @@ export function collectPresentBoundOwners(
 ): ResolvedScopedOwner[] {
   if (!body || !owners) return [];
   const candidates: UnknownRecord[] = [];
+  // 1. Authoritative server-wide online player roster (username + uuid) — covers Microsoft mode & >16-block players.
+  try {
+    const online = body.listOnlinePlayers?.();
+    if (Array.isArray(online)) {
+      for (const p of online) {
+        const rec = asRecord(p);
+        if (rec) candidates.push({ ...rec, type: 'player' });
+      }
+    }
+  } catch {
+    /* ignore roster failure when inspecting online players */
+  }
+  // 2. Nearby loaded entities (includes uuid on real MineflayerDriver).
+  try {
+    const nearEnts = body.nearbyEntities?.(64);
+    if (Array.isArray(nearEnts)) {
+      for (const e of nearEnts) {
+        const rec = asRecord(e);
+        if (rec && rec.isValid !== false) candidates.push(rec);
+      }
+    }
+  } catch {
+    /* ignore nearbyEntities failure */
+  }
+  // 3. Fallback: snapshot().nearby & FakeBodyAdapter.entities.
   try {
     const snap = asRecord(body.snapshot?.());
     if (Array.isArray(snap?.nearby)) {
@@ -285,7 +344,8 @@ export function collectPresentBoundOwners(
   const found = new Map<string, ResolvedScopedOwner>();
   for (const ent of candidates) {
     const type = asString(ent.type)?.toLowerCase() ?? '';
-    if (type && type !== 'player') continue;
+    const cat = asString(ent.category)?.toLowerCase() ?? '';
+    if (type && type !== 'player' && cat !== 'player') continue;
     const name = asString(ent.username) ?? asString(ent.name) ?? null;
     const uuid = asString(ent.uuid) ?? null;
     if (!name && !uuid) continue;

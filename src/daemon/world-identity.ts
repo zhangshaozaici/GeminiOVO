@@ -181,17 +181,19 @@ export function resolveWorldIdentity(input: ResolveWorldIdentityInput = {}): Res
         sameSpawnPos(normalizeSpawnPos(w.spawnPos), cleanSpawn),
     );
     if (!exactMatch) {
-      const hasSecondary = Boolean(cleanMotd || cleanSpawn);
       const conflictWithOther = knownSameSeed.some((w) => {
         const wMotd = normalizeMotd(w.lanMotd);
         const wSpawn = normalizeSpawnPos(w.spawnPos);
-        const otherHasSecondary = Boolean(wMotd || wSpawn || w.explicitWorldKey);
-        // If current connection lacks secondary discriminator while another copy with this seed exists, refuse to guess.
-        if (!hasSecondary && otherHasSecondary) return true;
-        // If a bare-seed copy already exists and current connection only adds a secondary discriminator without explicit world_key,
-        // we cannot prove whether this is a new same-seed copy or the original save -> refuse to guess.
-        if (hasSecondary && !otherHasSecondary) return true;
-        return false;
+        // Unkeyed connection cannot prove identity against an explicitly keyed same-seed world.
+        if (w.explicitWorldKey) return true;
+        // One side relied on MOTD while the other lacks it -> cannot prove same or different copy.
+        if (Boolean(cleanMotd) !== Boolean(wMotd)) return true;
+        // One side relied on spawnPos while the other lacks it -> cannot prove same or different copy.
+        if (Boolean(cleanSpawn) !== Boolean(wSpawn)) return true;
+        // Require a genuine differing secondary discriminator when both sides supply signals.
+        const motdDiffers = Boolean(cleanMotd && wMotd && cleanMotd !== wMotd);
+        const spawnDiffers = Boolean(cleanSpawn && wSpawn && !sameSpawnPos(wSpawn, cleanSpawn));
+        return !motdDiffers && !spawnDiffers;
       });
       if (conflictWithOther) {
         return {

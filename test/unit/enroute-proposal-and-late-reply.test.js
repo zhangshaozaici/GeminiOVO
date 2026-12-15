@@ -268,7 +268,8 @@ test('Confirmation rules: rejects stranger/friend/other-owner/casual-chat; block
   assert.equal(rig.blockPolicy.checkWrite({ action: 'dig', worldProfile: 'local', worldKey: WORLD_KEY, dimension: 'overworld', pos: { x: 100, y: 64, z: 0 }, isTargetEmpty: false }).allowed, false);
   assert.equal(rig.core.enrouteProposals.listSessionTodos().length, 0);
 
-  // Direction B: protection proposal superseded by en-route wheat proposal -> stale "好"/"确认保护区"/"两个都行" blocked; "收麦子吧" confirms wheat only.
+  // Direction B: opportunistic en-route scan MUST NOT clobber an active pending protection proposal;
+  // and if an enroute proposal explicitly supersedes protection_zone, stale/generic replies are still blocked.
   const prot2 = await rig.core.call('memory', {
     action: 'protection',
     op: 'propose',
@@ -283,7 +284,36 @@ test('Confirmation rules: rejects stranger/friend/other-owner/casual-chat; block
     epoch: rig.core.epoch, stopGeneration: rig.core.stopLatch.stopGeneration,
   });
   rig.body.pos = { x: 40, y: 64, z: 0 };
-  const wheat2 = rig.core.enrouteProposals.observeAndMaybePropose({ journey: journey2 });
+  const blockedAuto = rig.core.enrouteProposals.observeAndMaybePropose({ journey: journey2 });
+  assert.equal(blockedAuto, null, 'en-route scan must not silently supersede pending protection_zone proposal');
+  assert.equal(rig.core.ownerProposals.getPending('name:alice')?.id, prot2.proposal_id);
+
+  // Explicit cross-kind supersede via OwnerProposalManager still enforces ambiguity guards.
+  const { proposal: wheat2 } = rig.core.ownerProposals.propose({
+    ownerKey: 'name:alice',
+    ownerName: 'Alice',
+    worldKey: WORLD_KEY,
+    worldVerified: true,
+    dimension: 'overworld',
+    epoch: rig.core.epoch,
+    kind: 'enroute_opportunity',
+    subject: '顺路收小麦',
+    summary: '路过一片成熟小麦，要顺便收一下吗？',
+    now: rig.getNow(),
+    payload: {
+      journeyId: journey2.journeyId,
+      opportunityKey: `enroute:${journey2.journeyId}:wheat:44,64,4`,
+      crop: 'wheat',
+      dimension: 'overworld',
+      area: FARM1_AREA,
+      cropPositions: [{ x: 44, y: 64, z: 4 }, { x: 45, y: 64, z: 4 }, { x: 44, y: 64, z: 5 }, { x: 45, y: 64, z: 5 }],
+      targetPos: { x: 44, y: 64, z: 4 },
+      destinationPos: { x: 95, y: 64, z: 0 },
+      estimatedWorkMs: 4_000,
+      stopGeneration: rig.core.stopLatch.stopGeneration,
+      invocation: { playbook: 'tend', params: { action: 'harvest', area: FARM1_AREA } },
+    },
+  });
   assert.equal(wheat2?.kind, 'enroute_opportunity');
   assert.equal(wheat2?.supersedesKind, 'protection_zone');
 

@@ -299,6 +299,7 @@ export interface DaemonBodyPortLike {
   resampleReflex?: (opts?: UnknownRecord, extra?: UnknownRecord) => unknown;
   recordReflexOutcome?: (entry: UnknownRecord) => UnknownRecord | null;
   nearbyEntities?: (radius?: number) => EntitySnapshotLike[];
+  listOnlinePlayers?: () => Array<{ name?: string | null; username?: string | null; uuid?: string | null; type?: string }>;
   execute?(capability: string, args: UnknownRecord, ctx?: UnknownRecord): Promise<ActionReceipt>;
   slotSnapshot?: (opts?: UnknownRecord) => { epoch?: number; stale?: boolean; [key: string]: unknown };
   inspectWindow?: () => unknown;
@@ -610,6 +611,8 @@ export interface PlanOutputEntry {
 export interface PlanRecord {
   id: string;
   rev: number;
+  revisedRev?: number;
+  activeDetourTravelIndex?: number | null;
   jobId?: string;
   epoch: number;
   dimension: string | null;

@@ -275,7 +275,7 @@ export async function executeEntityUse(
               details: { dispatch: 'notSent', blockedResult: blocked('non_interactable_entity') },
             });
           }
-          const liveDenied = authUse([cell(live.position)]);
+          const liveDenied = authUse([cell(live.position)], { skipCache: true });
           if (liveDenied) {
             const code = liveDenied.reason === 'protected_region' ? E.PROTECTED_REGION : E.POLICY_DENIED;
             throw new ContractError(code, liveDenied.message ?? 'Target entity entered restricted region.', {
@@ -383,7 +383,8 @@ async function executeGenericBlockInteract(
   } = state;
 
   const willSneak = posture === 'sneak';
-  const sneakingWithItem = Boolean(willSneak && (heldName || driver.ledger?.item?.(45)?.name));
+  const offhandName = driver.ledger?.item?.(45)?.name ?? bot.inventory?.slots?.[45]?.name ?? null;
+  const sneakingWithItem = Boolean(willSneak && (heldName || offhandName));
   const preBlock = terrain.at(targetPos);
   const isBedTarget = Boolean(!sneakingWithItem && preBlock?.name?.endsWith('_bed'));
   if (isBedTarget && driver.bedWorks?.() === false) {
@@ -451,7 +452,7 @@ async function executeGenericBlockInteract(
     return blocked('respawn_anchor_explodes_in_dimension', { dimension });
   }
 
-  const isDoor = Boolean(!willSneak && liveBlock.isWoodenDoorLike && liveBlock.name?.endsWith('_door'));
+  const isDoor = Boolean(!sneakingWithItem && liveBlock.isWoodenDoorLike && liveBlock.name?.endsWith('_door'));
   const doorParts = isDoor ? doorUseCells(terrain, targetPos) : null;
   if (isDoor && !doorParts) return blocked('target_changed');
   if (doorParts) {
@@ -459,10 +460,10 @@ async function executeGenericBlockInteract(
     if (doorDenied) return doorDenied;
   }
 
-  const isOpeningContainer = Boolean(!willSneak && isWindowBlock(liveBlock.name));
+  const isOpeningContainer = Boolean(!sneakingWithItem && isWindowBlock(liveBlock.name));
   const isWindowOpen = Boolean(want.window && isOpeningContainer);
   if (isWindowOpen && bot?.currentWindow) return blocked('window_busy');
-  const chestPartner = !willSneak && (liveBlock.name === 'chest' || liveBlock.name === 'trapped_chest')
+  const chestPartner = !sneakingWithItem && (liveBlock.name === 'chest' || liveBlock.name === 'trapped_chest')
     ? doubleChestPartnerPos(driver, targetPos, liveBlock)
     : null;
   if (isOpeningContainer && (liveBlock.name === 'chest' || liveBlock.name === 'trapped_chest')) {
@@ -747,7 +748,8 @@ async function executeGenericBlockInteract(
     abandonedMeta: { pos: { ...targetPos } },
     matchesExpectedWindow: (winOpened: ActionTxnWindowOpened) => windowMatchesBlock(liveBlock.name, winOpened.type),
     timeoutMs,
-    resolvePartnerPos: (winOpened: ActionTxnWindowOpened) => verifyDoubleChestPartner(winOpened).partner,
+    resolvePartnerPos: (winOpened: ActionTxnWindowOpened) =>
+      isWindowOpen ? verifyDoubleChestPartner(winOpened).partner : (readReceiptChestPartner() ?? liveChestPartner ?? chestPartner),
     txnOpts: {
       epoch,
       dimension,
@@ -801,57 +803,38 @@ async function executeGenericBlockInteract(
         if (postTargetDenied) {
           abortPreSend(E.POLICY_DENIED, 'Target block denied before dispatch.', postTargetDenied);
         }
-        liveChestPartner = !willSneak && (postBlock.name === 'chest' || postBlock.name === 'trapped_chest')
+        liveChestPartner = !sneakingWithItem && (postBlock.name === 'chest' || postBlock.name === 'trapped_chest')
           ? doubleChestPartnerPos(driver, targetPos, postBlock)
           : null;
         if (liveChestPartner) {
           const postPartnerDenied = authUse([liveChestPartner], { bufferRadius: reauthBuffer, skipCache: true });
-          if (postPartnerDenied) {
-            abortPreSend(E.POLICY_DENIED, 'Double-chest partner denied before dispatch.', postPartnerDenied);
-          }
+          if (postPartnerDenied) abortPreSend(E.POLICY_DENIED, 'Double-chest partner denied before dispatch.', postPartnerDenied);
           authorizedChestPartner = { ...liveChestPartner };
         }
+        if (isToolTransform) {
+          const postToolDenied = authWrite([targetPos], { action: 'place', allowOverwrite: true, skipCache: true });
+          if (postToolDenied) abortPreSend(E.POLICY_DENIED, 'Tool transform denied before dispatch.', postToolDenied);
+        }
         if (placeCells.length > 0) {
+          const postPlaceDenied = authWrite(placeCells, { action: 'place', skipCache: true });
+          if (postPlaceDenied) abortPreSend(E.POLICY_DENIED, 'Block placement denied before dispatch.', postPlaceDenied);
           const isDirectionalOrMultiCell = placeCells.length > 1 || !orientationIndependentPlace;
           if (!sameCell(recheckHit.normal, initialHit.normal)) {
             const driftedAdj = offset(targetPos, recheckHit.normal.x, recheckHit.normal.y, recheckHit.normal.z);
             const stillSamePlaceCell = Boolean(!isDirectionalOrMultiCell && adjPlacePos && sameCell(driftedAdj, adjPlacePos));
-            if (!stillSamePlaceCell) {
-              abortPreSend(E.NO_PLACEMENT_POSE, 'Placement target face changed before dispatch.', blocked('aim_mismatch'));
-            }
+            if (!stillSamePlaceCell) abortPreSend(E.NO_PLACEMENT_POSE, 'Placement target face changed before dispatch.', blocked('aim_mismatch'));
           }
           if (isDirectionalOrMultiCell && plannedFacing !== null && adjPlacePos && heldName) {
             const postYaw = bot.entity?.yaw;
             if (typeof postYaw !== 'number' || !Number.isFinite(postYaw) || yawToHorizontalFacing(postYaw) !== plannedFacing) {
-              abortPreSend(
-                E.NO_PLACEMENT_POSE,
-                'Post-aim facing does not match planned placement footprint.',
-                blocked('aim_mismatch')
-              );
+              abortPreSend(E.NO_PLACEMENT_POSE, 'Post-aim facing does not match planned placement footprint.', blocked('aim_mismatch'));
             }
-            const postFootprint = resolvePlaceableFootprint(terrain, bot, adjPlacePos, heldName, {
-              yawHint: postYaw,
-              data: driver.data ?? null,
-            });
-            const footprintMismatch =
-              postFootprint.cells.length !== placeCells.length ||
-              postFootprint.cells.some((c, idx) => !sameCell(c, placeCells[idx]));
-            if (footprintMismatch) {
-              abortPreSend(
-                E.NO_PLACEMENT_POSE,
-                'Post-aim placement footprint changed before dispatch.',
-                blocked('aim_mismatch')
-              );
-            }
+            const postFootprint = resolvePlaceableFootprint(terrain, bot, adjPlacePos, heldName, { yawHint: postYaw, data: driver.data ?? null });
+            const footprintMismatch = postFootprint.cells.length !== placeCells.length || postFootprint.cells.some((c, idx) => !sameCell(c, placeCells[idx]));
+            if (footprintMismatch) abortPreSend(E.NO_PLACEMENT_POSE, 'Post-aim placement footprint changed before dispatch.', blocked('aim_mismatch'));
           }
           const postOcc = findPlaceableOccupant(placeCells, genericSpec);
-          if (postOcc) {
-            abortPreSend(
-              E.BODY_BUSY,
-              'An entity occupies the placement footprint.',
-              blocked('occupied_by_entity', { pos: postOcc })
-            );
-          }
+          if (postOcc) abortPreSend(E.BODY_BUSY, 'An entity occupies the placement footprint.', blocked('occupied_by_entity', { pos: postOcc }));
         }
       },
     },
@@ -920,9 +903,11 @@ export async function executeBlockUse(
   }
   const targetPos: Vec3Like = { x: aim.pos.x, y: aim.pos.y, z: aim.pos.z };
   const topBlock = terrain.at(targetPos);
-  const isWindowOpenAttempt = Boolean(want.window && posture !== 'sneak' && isWindowBlock(topBlock?.name));
+  const topOffhand = driver.ledger?.item?.(45)?.name ?? bot.inventory?.slots?.[45]?.name ?? null;
+  const topSneakingWithItem = Boolean(posture === 'sneak' && (heldName || topOffhand));
+  const isWindowOpenAttempt = Boolean(want.window && !topSneakingWithItem && isWindowBlock(topBlock?.name));
   const topBuffer = isWindowOpenAttempt ? 0 : 1;
-  const partnerPos = posture !== 'sneak' && !(want.block && !explicitPosture)
+  const partnerPos = !topSneakingWithItem && !(want.block && !explicitPosture)
     ? doubleChestPartnerPos(driver, targetPos, topBlock)
     : null;
   const topCells = partnerPos ? [targetPos, partnerPos] : [targetPos];

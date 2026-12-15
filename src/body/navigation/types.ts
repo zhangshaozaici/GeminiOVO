@@ -502,6 +502,7 @@ export interface BlockPolicyLike {
     worldProfile?: unknown;
     dimension?: unknown;
     pos: Vec3Like;
+    partnerPos?: Vec3Like | null;
     action: string;
     isTargetEmpty?: boolean;
     isTargetReplaceable?: boolean;

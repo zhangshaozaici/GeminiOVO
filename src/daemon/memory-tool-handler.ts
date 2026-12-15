@@ -13,7 +13,7 @@ import type { SmeltWatchManager } from './smelt-watch.js';
 import {
   handleMarkHomeProposal,
   handleProtectionMemoryAction,
-  isPrivateContainerInWorld,
+  isContainerAccessDeniedInWorld,
 } from './protection-tool-handler.js';
 import type { WorldProtectionStore } from './world-protection-store.js';
 import {
@@ -79,7 +79,7 @@ export function handleContainerObserved(ctx: MemoryToolContext, pkt: UnknownReco
   if (!pos) return;
   const worldKey = activeWorldKey(ctx);
   const dimension = asString(pkt.dimension) ?? safeBodyDimension(ctx.getBody()) ?? 'overworld';
-  if (isPrivateContainerInWorld(ctx, { worldKey, dimension, pos, partnerPos: pkt.partnerPos ?? null })) {
+  if (isContainerAccessDeniedInWorld(ctx, { worldKey, dimension, pos, partnerPos: pkt.partnerPos ?? null })) {
     return;
   }
   const snapshotArgs = {
@@ -124,7 +124,7 @@ export function syncLiveContainersToMemory(
       const recDim = asString(rec.dimension) ?? fallbackDim;
       const recPos = rec.canonicalPos ?? rec.pos;
       const recPartner = rec.partnerPos ?? null;
-      if (isPrivateContainerInWorld(ctx, { worldKey, dimension: recDim, pos: recPos, partnerPos: recPartner })) {
+      if (isContainerAccessDeniedInWorld(ctx, { worldKey, dimension: recDim, pos: recPos, partnerPos: recPartner })) {
         continue;
       }
       ctx.memoryStore.syncContainerSnapshot({
@@ -255,7 +255,7 @@ export async function handleMemoryCall(
         const rec = asRecord(raw);
         if (!rec) return false;
         const dim = asString(rec.dimension) ?? liveDim ?? 'overworld';
-        return !isPrivateContainerInWorld(ctx, { worldKey, dimension: dim, pos: rec.pos, partnerPos: rec.partnerPos ?? null });
+        return !isContainerAccessDeniedInWorld(ctx, { worldKey, dimension: dim, pos: rec.pos, partnerPos: rec.partnerPos ?? null });
       });
     }
     return res;
@@ -280,7 +280,7 @@ export async function handleMemoryCall(
         const rec = asRecord(raw);
         if (!rec) return false;
         const dim = asString(rec.dimension) ?? liveDim ?? 'overworld';
-        return !isPrivateContainerInWorld(ctx, { worldKey, dimension: dim, pos: rec.pos, partnerPos: rec.partnerPos ?? null });
+        return !isContainerAccessDeniedInWorld(ctx, { worldKey, dimension: dim, pos: rec.pos, partnerPos: rec.partnerPos ?? null });
       });
     }
     return res;

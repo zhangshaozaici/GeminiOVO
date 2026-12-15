@@ -726,6 +726,49 @@ export class SmeltWatchManager {
     return out;
   }
 
+  onPlanAppended(planId: string, prevRev: number, nextRev: number): void {
+    const now = this.#clock();
+    for (const watch of this.#watches.values()) {
+      if (watch.planId !== planId || watch.planRev !== prevRev) continue;
+      if (watch.suppressed === true || !ACTIVE_WATCH_PHASES.has(watch.phase)) continue;
+      watch.planRev = nextRev;
+      watch.updatedAt = now;
+      if (watch.phase === SMELT_PHASES.SMELT_LOADED && watch.dueAt !== null) {
+        this.#clearTimer(watch.watchId);
+        this.#scheduleTimer(watch);
+      }
+    }
+  }
+
+  findActiveWatchForCollect(
+    invocation: UnknownRecord | null | undefined,
+    worldKey?: string,
+  ): SmeltWatchRecord | null {
+    const inv = asRecord(invocation);
+    const params = asRecord(inv?.params);
+    if (!inv || inv.playbook !== 'produce' || params?.collectOnly !== true) return null;
+    const rawPos = params.furnacePos;
+    const furnacePos = isValidPoint(rawPos)
+      ? { x: Math.floor(rawPos.x), y: Math.floor(rawPos.y), z: Math.floor(rawPos.z) }
+      : null;
+    const rawItem = asString(params.item);
+    const item = rawItem ? rawItem.replace(/^minecraft:/, '').trim() : '';
+    const currentEpoch = this.#getEpoch();
+    const currentStopGen = this.#stopGeneration();
+    for (const watch of this.#watches.values()) {
+      if (!ACTIVE_WATCH_PHASES.has(watch.phase) || watch.remaining <= 0) continue;
+      if (worldKey && watch.worldKey !== worldKey) continue;
+      if (watch.epoch !== currentEpoch || watch.stopGeneration !== currentStopGen) continue;
+      if (watch.suppressed === true) continue;
+      if (furnacePos && (watch.furnacePos.x !== furnacePos.x || watch.furnacePos.y !== furnacePos.y || watch.furnacePos.z !== furnacePos.z)) {
+        continue;
+      }
+      if (item && watch.outputItem !== item && watch.inputItem !== item) continue;
+      return structuredClone(watch);
+    }
+    return null;
+  }
+
   onStop(_reason: string, stopGeneration: number): void {
     const now = this.#clock();
     for (const watch of this.#watches.values()) {

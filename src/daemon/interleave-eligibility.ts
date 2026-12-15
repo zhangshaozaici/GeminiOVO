@@ -338,9 +338,11 @@ function extractTendFootprint(params: UnknownRecord): { anchor: Point3; checkPos
     const cellCount = explicitLimit !== undefined ? Math.min(rawCount, Math.max(1, Math.ceil(explicitLimit))) : rawCount;
     if (rawCount <= 0 || rawCount > 64 || cellCount > 32) return null;
     const checkPositions: Point3[] = [];
-    for (let x = min.x; x <= max.x; x++) {
-      for (let z = min.z; z <= max.z; z++) {
-        checkPositions.push({ x, y: min.y, z });
+    for (let y = min.y; y <= max.y; y++) {
+      for (let x = min.x; x <= max.x; x++) {
+        for (let z = min.z; z <= max.z; z++) {
+          checkPositions.push({ x, y, z });
+        }
       }
     }
     const anchor: Point3 = {

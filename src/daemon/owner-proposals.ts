@@ -96,8 +96,13 @@ const CONFIRM_PREFIX_RE = /^(?:(?:好的?|行|可以|嗯|同意|批准|确认)[�
 const CONFIRM_SUFFIX_RE = /[，,\s]*(?:吧|啊|呀|的|了|谢谢|确认|同意|行|好|可以|ok|yes)+$/i;
 const REJECT_PREFIX_RE = /^(?:(?:不|先别|别|取消|拒绝|不用|不要|算了)[，,\s]*)+/i;
 
+const DUPLICATE_REPLY_WINDOW_MS = 30_000;
+const CASUAL_CONFIRM_LEAD_RE = /^(?:好的?|行|可以)[，,\s]+(.+)$/i;
+const DIRECTIVE_REST_RE = /^(?:回|去|来|跟|挖|采|砍|建|造|放|拿|找|看|走|停|别|帮我(?:挖|采|砍|建|造|拿|找|带|打|烧))/;
+const PROPOSAL_TARGET_HINT_RE = /(?:确认|同意|批准|取消|拒绝|顺路|顺便|收麦|收割|保护区|保护|公用|设施|私人|私箱|箱子|熔炉|工作台|protection|zone|facility|chest|detour|wheat|harvest)/i;
+
 const KIND_KEYWORDS: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  protection_zone: ['保护区', '保护', '圈家', '家址', '家园', '家', '边界', '范围', 'protection', 'zone', 'home'],
+  protection_zone: ['保护区', '保护', '圈家', '家址', '家园', '家里', '家范围', '边界', '范围', 'protection', 'zone', 'home'],
   detour: ['麦子', '收麦', '麦田', '顺路', '绕路', '收割', '收', 'detour', 'wheat', 'harvest'],
   enroute_opportunity: ['麦子', '收麦', '麦田', '顺路', '绕路', '收割', '收', '作物', '庄稼', '胡萝卜', '土豆', '甜菜', 'detour', 'wheat', 'harvest', 'crop'],
   facility: ['公用', '设施', '熔炉', '工作台', '箱子', 'facility'],
@@ -152,7 +157,11 @@ function classifyReplyIntent(raw: string): {
     const confirmLead = /^(?:确认|同意|批准|就按|按这个|好的?|行|可以)[，,\s]*(.+)$/i.exec(withoutId);
     if (confirmLead && confirmLead[1]) {
       const rest = confirmLead[1].replace(CONFIRM_SUFFIX_RE, '').trim();
-      if (rest && rest.length <= 16) {
+      const isCasualDirective =
+        CASUAL_CONFIRM_LEAD_RE.test(withoutId) &&
+        DIRECTIVE_REST_RE.test(rest) &&
+        !PROPOSAL_TARGET_HINT_RE.test(rest);
+      if (rest && rest.length <= 16 && !isCasualDirective) {
         return { intent: 'confirm', explicitId, targetText: rest, isBareGeneric: false, isMultiSubject: false };
       }
     }
@@ -305,6 +314,11 @@ export class OwnerProposalManager {
       this.archiveResolved(rec);
       expired.push(cloneProposal(rec));
     }
+    for (const [ownerKey, rec] of this.lastResolvedByOwner.entries()) {
+      if (rec.epoch !== nextEpoch) {
+        this.lastResolvedByOwner.delete(ownerKey);
+      }
+    }
     return expired;
   }
 
@@ -351,7 +365,18 @@ export class OwnerProposalManager {
 
     if (!active) {
       const last = this.lastResolvedByOwner.get(input.ownerKey) ?? null;
-      if (last && (last.status === 'confirmed' || last.status === 'rejected' || last.status === 'cancelled')) {
+      const resolvedAt = last ? (last.resolvedAt ?? last.createdAt) : 0;
+      const isRecentSameScopeDuplicate = Boolean(
+        last &&
+        (last.status === 'confirmed' || last.status === 'rejected' || last.status === 'cancelled') &&
+        last.epoch === input.epoch &&
+        Boolean(input.worldVerified) &&
+        last.worldKey === input.worldKey &&
+        now >= resolvedAt &&
+        now - resolvedAt <= DUPLICATE_REPLY_WINDOW_MS &&
+        (!parsed.targetText || textMatchesProposal(parsed.targetText, last.kind, last.subject))
+      );
+      if (last && isRecentSameScopeDuplicate) {
         return {
           outcome: 'duplicate',
           reason: `already_${last.status}`,

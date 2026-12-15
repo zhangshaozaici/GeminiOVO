@@ -144,7 +144,7 @@ function evidenceMatchesOwner(ev: UnknownRecord, ownerKey: string, ownerName: st
     if (ownerName && ownerName.trim().toLowerCase() === evPlayer) return true;
     return false;
   }
-  return true;
+  return false;
 }
 
 /**
@@ -309,11 +309,33 @@ export class SharedMemoryStore {
         await mkdir(dirname(filePath), { recursive: true });
         const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
         await writeFile(tmpPath, payload, 'utf8');
-        try {
-          await rename(tmpPath, filePath);
-        } catch (err) {
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            await rename(tmpPath, filePath);
+            lastErr = null;
+            break;
+          } catch (err) {
+            lastErr = err;
+            const code = asRecord(err)?.code;
+            if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 2) {
+              await new Promise((r) => setTimeout(r, attempt === 0 ? 15 : 40));
+              continue;
+            }
+            break;
+          }
+        }
+        if (lastErr) {
           await unlink(tmpPath).catch(() => { /* best-effort tmp cleanup */ });
-          throw err;
+          throw lastErr;
+        }
+      })
+      .catch((err: unknown) => {
+        this.onWarning?.({ code: 'shared_memory_write_error', file: filePath, message: getErrorMessage(err) });
+      })
+      .finally(() => {
+        if (this.writeChains.get(filePath) === next) {
+          this.writeChains.delete(filePath);
         }
       });
     this.writeChains.set(filePath, next);
@@ -366,7 +388,6 @@ export class SharedMemoryStore {
 
   async loadIndex(): Promise<KnownWorldSignature[]> {
     if (!this.worldIndexLoaded) {
-      this.worldIndexLoaded = true;
       const filePath = this.worldIndexFilePath();
       if (filePath) {
         try {
@@ -379,6 +400,7 @@ export class SharedMemoryStore {
           }
         }
       }
+      this.worldIndexLoaded = true;
     }
     return [...this.worldIndex.values()];
   }
@@ -438,6 +460,8 @@ export class SharedMemoryStore {
         }
       }
     }
+    const raced = this.partitions.get(mapKey);
+    if (raced) return raced;
     this.partitions.set(mapKey, doc);
     return doc;
   }
@@ -460,6 +484,8 @@ export class SharedMemoryStore {
         }
       }
     }
+    const raced = this.partitions.get(mapKey);
+    if (raced) return raced;
     this.partitions.set(mapKey, doc);
     return doc;
   }
@@ -524,9 +550,11 @@ export class SharedMemoryStore {
     }
     const existingIdx = doc.manual.findIndex((e) => e.id === id);
     const prev = existingIdx >= 0 ? doc.manual[existingIdx] : null;
-    // Never upgrade an existing owner_told entry to shared_experience without fresh verified co-participation proof.
+    // Never upgrade an existing owner_told entry to shared_experience without fresh verified co-participation proof,
+    // and never carry forward shared_experience provenance when overwriting with new unverified text.
+    const keepPrevShared = Boolean(prev && prev.source === 'shared_experience' && prev.text === text);
     const finalSource: SharedMemorySource =
-      provenance.verifiedCoParticipation ? 'shared_experience' : prev?.source === 'shared_experience' ? 'shared_experience' : 'owner_told';
+      provenance.verifiedCoParticipation ? 'shared_experience' : keepPrevShared ? 'shared_experience' : 'owner_told';
     const entry: SharedMemoryEntry = {
       id,
       lane: 'manual',
@@ -536,8 +564,8 @@ export class SharedMemoryStore {
       kind: typeof input.kind === 'string' && input.kind.trim() ? input.kind.trim() : 'manual_note',
       dimension: typeof input.dimension === 'string' && input.dimension.trim() ? input.dimension.trim() : null,
       pos: normalizePos(input.pos),
-      evidenceKey: provenance.verifiedCoParticipation ? provenance.evidenceKey : prev?.evidenceKey ?? null,
-      evidenceSummary: provenance.verifiedCoParticipation ? provenance.evidenceSummary : prev?.evidenceSummary ?? null,
+      evidenceKey: provenance.verifiedCoParticipation ? provenance.evidenceKey : keepPrevShared ? prev?.evidenceKey ?? null : null,
+      evidenceSummary: provenance.verifiedCoParticipation ? provenance.evidenceSummary : keepPrevShared ? prev?.evidenceSummary ?? null : null,
       ownerName: typeof input.ownerName === 'string' && input.ownerName.trim() ? input.ownerName.trim() : prev?.ownerName ?? null,
       createdAt: prev?.createdAt ?? now,
       updatedAt: now,
@@ -624,6 +652,18 @@ export class SharedMemoryStore {
         typeof e.meta?.priority === 'number' && Number.isFinite(e.meta.priority) ? e.meta.priority : 0;
       doc.curated.sort((a, b) => priorityOf(a) - priorityOf(b) || a.updatedAt - b.updatedAt || a.createdAt - b.createdAt);
       doc.curated.splice(0, doc.curated.length - this.curatedLimit);
+    }
+    const retained = doc.curated.some((e) => e.id === entry.id);
+    if (!retained) {
+      return {
+        ok: true as const,
+        skipped: true as const,
+        duplicate: false as const,
+        reason: 'evicted_by_priority_cap' as const,
+        worldScopeKey: input.worldScopeKey,
+        ownerKey: input.ownerKey,
+        entry: { ...entry, tags: [...entry.tags], pos: entry.pos ? { ...entry.pos } : null },
+      };
     }
     doc.updatedAt = now;
     this.invalidateRecallCache(input.worldScopeKey, input.ownerKey);

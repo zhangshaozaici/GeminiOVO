@@ -64,6 +64,7 @@ import {
   buildDriverSnapshot,
   computeEffectiveSkyLight,
   driverDroppedItems,
+  driverListOnlinePlayers,
   driverNearbyEntities,
   driverTrackPlayer,
   extractEntityMetaFields,
@@ -361,6 +362,7 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
   blocksSight(pos: Vec3Like) { return driverBlocksSight(this, pos); }
   isFullBlock(name: string) { return driverIsFullBlock(this, name); }
   nearbyEntities(radius = 24, origin: Vec3Like | null = null, username?: string) { return driverNearbyEntities(this, radius, origin, username); }
+  listOnlinePlayers() { return driverListOnlinePlayers(this); }
   trackPlayer(player: string) { return driverTrackPlayer(this, player); }
   lookAt(point: Vec3Like, ctx: OperationContextLike = {}) { return driverLookAt(this, point, ctx); }
   droppedItems(radius: number, origin: Vec3Like | null = null) { return driverDroppedItems(this, radius, origin); }

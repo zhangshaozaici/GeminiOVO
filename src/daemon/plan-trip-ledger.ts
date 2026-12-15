@@ -1,10 +1,10 @@
 import {
   EFFECT_CERTAINTY as FX,
-  PLAN_STATES as P,
   classifyReceipt,
   isValidPoint,
   type PlanObjectiveSpec,
 } from '../contracts/index.js';
+import { resolveDoubleChestPartnerFromProps } from '../policy/index.js';
 import { safeBodyDimension } from './body-accessors.js';
 import { buildTransferReconciliationClue } from './transfer-reconciliation.js';
 import {
@@ -15,7 +15,6 @@ import {
   type ActionReceipt,
   type DaemonBodyPortLike,
   type JobRecord,
-  type PlanOutputEntry,
   type PlanRecord,
   type PlanRemainingNeed,
   type PlanStepRecord,
@@ -34,6 +33,7 @@ export interface TripStepResult {
   remainingNeed: PlanRemainingNeed | null;
   objectiveReached: boolean;
   zeroProgressEscalation: boolean;
+  inventoryStale?: boolean;
 }
 
 export type TripLoopGuardResult =
@@ -359,16 +359,44 @@ function checkDropoffBeforeStep(
 
   const worldProfile = profile ?? body.profile ?? 'local';
   const dimension = safeBodyDimension(body) ?? 'overworld';
+  const cell = body.worldSnapshot?.()?.readCell(targetPos) ?? null;
+  const bodyRec = asRecord(body);
+  const terrainObj = typeof bodyRec?.terrain === 'function' ? asRecord((bodyRec.terrain as () => unknown)()) : null;
+  const tCell = typeof terrainObj?.at === 'function' ? asRecord((terrainObj.at as (p: Point3) => unknown)(targetPos)) : null;
+  const driverRaw = asRecord(asRecord(body.driver)?.rawBlock && typeof asRecord(body.driver)?.rawBlock === 'function'
+    ? (asRecord(body.driver)!.rawBlock as (p: Point3) => unknown)(targetPos)
+    : null);
+  const blockName = asString(cell?.block) ?? asString(tCell?.name) ?? asString(driverRaw?.name) ?? 'chest';
+  const blockProps = asRecord(cell?.properties) ??
+    asRecord(tCell?.properties) ??
+    asRecord(typeof driverRaw?.getProperties === 'function' ? (driverRaw.getProperties as () => unknown)() : driverRaw?.properties);
+  const partnerPos = resolveDoubleChestPartnerFromProps(blockName, blockProps, targetPos);
+  const policyRec = asRecord(body.blockPolicy);
+  const checkContainerAccess = typeof policyRec?.checkContainerAccess === 'function'
+    ? (policyRec.checkContainerAccess as (req: UnknownRecord) => { allowed?: boolean; code?: string; reason?: string }).bind(body.blockPolicy)
+    : null;
   const policyCheck = body.blockPolicy?.checkUse;
-  if (typeof policyCheck === 'function') {
-    const verdict = policyCheck.call(body.blockPolicy, {
-      worldProfile,
-      ...(worldKey ? { worldKey } : {}),
-      dimension,
-      pos: targetPos,
-      bufferRadius: 0,
-      actionKind: 'container',
-    });
+  if (checkContainerAccess || typeof policyCheck === 'function') {
+    const verdict = checkContainerAccess
+      ? checkContainerAccess({
+          worldProfile,
+          ...(worldKey ? { worldKey } : {}),
+          dimension,
+          pos: targetPos,
+          partnerPos,
+          blockName,
+          purpose: 'dropoff',
+        })
+      : policyCheck!.call(body.blockPolicy, {
+          worldProfile,
+          ...(worldKey ? { worldKey } : {}),
+          dimension,
+          pos: targetPos,
+          partnerPos,
+          bufferRadius: 0,
+          actionKind: 'container',
+          blockName,
+        });
     if (verdict && !verdict.allowed) {
       return {
         ok: false,
@@ -376,6 +404,7 @@ function checkDropoffBeforeStep(
         requiresRevision: true,
         detail: {
           dropoff_pos: targetPos,
+          ...(partnerPos ? { partner_pos: partnerPos } : {}),
           ...(verdict.code ? { policy_code: verdict.code } : {}),
           ...(verdict.reason ? { policy_reason: verdict.reason } : {}),
         },
@@ -383,7 +412,6 @@ function checkDropoffBeforeStep(
     }
   }
 
-  const cell = body.worldSnapshot?.()?.readCell(targetPos) ?? null;
   if (cell && cell.state === 'known' && (!cell.block || !isStorageContainerBlock(cell.block))) {
     return {
       ok: false,
@@ -450,6 +478,15 @@ export function buildPlanZeroProgressBlocker(
   tripOutcome: TripStepResult | null,
   step: PlanStepRecord,
 ): UnknownRecord | null {
+  if (tripOutcome?.inventoryStale) {
+    const need = tripOutcome.remainingNeed;
+    return {
+      reason: 'inventory_stale',
+      requires_revision: false,
+      retryable: true,
+      ...(need ? { completed: need.confirmed, trips: need.trips, remaining_need: need } : {}),
+    };
+  }
   if (!tripOutcome?.zeroProgressEscalation || (step.branch === undefined && step.next === undefined)) return null;
   const need = tripOutcome.remainingNeed;
   return {
@@ -607,6 +644,15 @@ export function recordTripStepOutcome(
 
   ledger.depositedConfirmed = Math.max(0, ledger.depositedConfirmed + depositedToDropoff - withdrawnTotal);
   ledger.withdrawnConfirmed += withdrawnTotal;
+
+  if (ledger.stepUsedBodyWrite && (ledger.stepInvBefore === null || invAfter === null)) {
+    const baseNeed = computeTripRemainingNeed(plan, body, currentEpoch);
+    const staleNeed: PlanRemainingNeed | null = baseNeed
+      ? { ...baseNeed, confirmed: null, remaining: null, unverifiable: true, reason: freshAfter.ok ? 'inventory_stale' : freshAfter.reason }
+      : null;
+    plan.lastRemainingNeed = staleNeed;
+    return { remainingNeed: staleNeed, objectiveReached: false, zeroProgressEscalation: false, inventoryStale: true };
+  }
 
   let stepNetGathered = 0;
   if (invDelta !== null) {
@@ -807,57 +853,4 @@ export function evaluateTripLoopGuard(
   }
 
   return { kind: 'ok' };
-}
-
-export function buildPlanStatusSnapshot(
-  plan: PlanRecord,
-  body: DaemonBodyPortLike,
-  currentEpoch: number,
-): UnknownRecord {
-  const { budget } = plan;
-  const settled = plan.state === P.COMPLETED || plan.state === P.CANCELLED || plan.epoch !== currentEpoch;
-  const remainingNeed = plan.objective
-    ? ((settled && plan.lastRemainingNeed) || computeTripRemainingNeed(plan, body, currentEpoch))
-    : null;
-  const settledInterleave = plan.interleaveState?.settledSteps ?? null;
-  const interleaveSummary = plan.interleaveState
-    ? {
-        ...(plan.interleaveState.activeStepId ? { active_step_id: plan.interleaveState.activeStepId } : {}),
-        ...(plan.interleaveState.blockedStepId ? { blocked_step_id: plan.interleaveState.blockedStepId } : {}),
-        ...(plan.interleaveState.activeWatchId ? { active_watch_id: plan.interleaveState.activeWatchId } : {}),
-        settled_steps: Object.keys(plan.interleaveState.settledSteps),
-        ...(Object.keys(plan.interleaveState.partialSteps).length ? { partial_steps: plan.interleaveState.partialSteps } : {}),
-        ...(plan.interleaveState.lastDecision ? { last_decision: plan.interleaveState.lastDecision } : {}),
-      }
-    : null;
-  return structuredClone({
-    plan_id: plan.id,
-    plan_rev: plan.rev,
-    job_id: plan.jobId,
-    state: plan.state,
-    effects: plan.effects,
-    current_step: plan.current,
-    confirmed_outputs: Object.fromEntries(
-      [...plan.outputs].map(([id, { fact, ...output }]: [string, PlanOutputEntry]) => [
-        id,
-        { ...output, ...(fact ? { [fact.key]: fact.value } : {}) },
-      ]),
-    ),
-    remaining_tail: plan.steps
-      .slice(plan.next)
-      .filter((s) => !settledInterleave || !Object.hasOwn(settledInterleave, s.id))
-      .map(({ refs, mode, checkpoint, ...step }: PlanStepRecord) => step),
-    ...(plan.retry !== null && plan.retry !== undefined ? { retry_step: plan.steps[plan.retry]?.id ?? null } : {}),
-    blocker: plan.blocker,
-    ...(plan.branchState?.lastDecision ? { branch_decision: plan.branchState.lastDecision } : {}),
-    ...(remainingNeed ? { remaining_need: remainingNeed } : {}),
-    ...(plan.branchState ? { step_executions: { ...plan.branchState.stepCounts } } : {}),
-    ...(interleaveSummary ? { interleave: interleaveSummary } : {}),
-    ...(plan.reconciliation ? { reconciliation: plan.reconciliation } : {}),
-    remaining_budget: {
-      wall_ms: plan.deadlineMono == null ? budget.wallMs : Math.max(0, Math.floor(plan.deadlineMono - performance.now())),
-      writes: budget.writeCalls - budget.usedWriteCalls,
-      reads: budget.readCalls - budget.usedReadCalls,
-    },
-  });
 }

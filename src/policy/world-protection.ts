@@ -6,6 +6,7 @@ export type ProtectedUseActionKind =
   | 'mechanism'
   | 'container'
   | 'write'
+  | 'self_item'
   | 'generic';
 
 export type PublicFacilityPurpose =
@@ -415,6 +416,32 @@ function blockMatchesPurpose(block: string, purpose: PublicFacilityPurpose): boo
   return false;
 }
 
+const CHEST_PARTNER_OFFSETS: Readonly<Record<string, Readonly<Record<'left' | 'right', readonly [number, number, number]>>>> = Object.freeze({
+  north: { left: [1, 0, 0], right: [-1, 0, 0] },
+  south: { left: [-1, 0, 0], right: [1, 0, 0] },
+  east: { left: [0, 0, 1], right: [0, 0, -1] },
+  west: { left: [0, 0, -1], right: [0, 0, 1] },
+});
+
+export function resolveDoubleChestPartnerFromProps(
+  blockName: string | null | undefined,
+  props: Record<string, unknown> | null | undefined,
+  pos: { x: number; y: number; z: number },
+): IntPoint3 | null {
+  if (blockName !== 'chest' && blockName !== 'trapped_chest') return null;
+  if (!props || props.type === 'single') return null;
+  const chestType = props.type;
+  const facing = props.facing;
+  if ((chestType !== 'left' && chestType !== 'right') || typeof facing !== 'string') return null;
+  const delta = CHEST_PARTNER_OFFSETS[facing]?.[chestType];
+  if (!delta) return null;
+  return {
+    x: Math.floor(pos.x) + delta[0],
+    y: Math.floor(pos.y) + delta[1],
+    z: Math.floor(pos.z) + delta[2],
+  };
+}
+
 export function publicFacilityMatchesUse(
   rule: PublicFacilityRule,
   {
@@ -431,7 +458,10 @@ export function publicFacilityMatchesUse(
   const cleanBlock = cleanBlockName(blockName);
   const cleanPurpose = purpose ? normalizePublicFacilityPurpose(purpose) : null;
   if (!cleanBlock && !cleanPurpose) return false;
-  if (cleanPurpose && purposeGroup(rule.purpose) !== purposeGroup(cleanPurpose) && rule.purpose !== 'station') {
+  if (rule.purpose === 'station') {
+    if (cleanPurpose && purposeGroup(cleanPurpose) === 'storage') return false;
+    if (!cleanBlock) return false;
+  } else if (cleanPurpose && purposeGroup(rule.purpose) !== purposeGroup(cleanPurpose)) {
     return false;
   }
   if (cleanBlock) {

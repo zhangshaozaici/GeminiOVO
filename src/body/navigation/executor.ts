@@ -1,6 +1,7 @@
 import { Vec3 } from 'vec3';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ContractError, ERROR_CODES as E } from '../../contracts/index.js';
+import { resolveDoubleChestPartnerFromProps } from '../../policy/index.js';
 import { groundCorridor, jumpCorridor, sweptBodyClear } from './corridor.js';
 import { executeBridgeStep } from './executor-bridge.js';
 import { executeDig, executeOpen, executePillar, executePlaceFoothold } from './executor-edits.js';
@@ -471,7 +472,8 @@ export class Executor implements ExecutorActionHost {
       : !foothold)) stop('zone_denied');
     const isTargetEmpty = cellBlock.isAir === true;
     const isTargetReplaceable = Boolean(cellBlock.isReplaceable === true && !cellBlock.isWater && !cellBlock.isHazard && !cellBlock.isLava);
-    if (!policy.canEditForNavigation({ ...q, action, isTargetEmpty, isTargetReplaceable, allowReplaceable }).allowed) stop('zone_denied');
+    const partnerPos = action === 'dig' ? resolveDoubleChestPartnerFromProps(cellBlock.name, cellBlock.properties, pos) : null;
+    if (!policy.canEditForNavigation({ ...q, action, partnerPos, isTargetEmpty, isTargetReplaceable, allowReplaceable }).allowed) stop('zone_denied');
   }
 
   async aim(point: Vec3) {

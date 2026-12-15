@@ -118,6 +118,7 @@ export class MineflayerAdapter extends BodyPort {
   nearbyEntities(radius?: number, origin: Point3D | null = null, username?: string) {
     return this.requireDriver().nearbyEntities(radius, origin, username);
   }
+  listOnlinePlayers() { return this.driver?.listOnlinePlayers?.() ?? []; }
   trackPlayer(player: unknown) { return this.requireDriver().trackPlayer(player); }
   lookAt(point: Point3D, ctx: unknown) { return this.requireDriver().lookAt(point, ctx); }
   get excludedDropIds() { return this.driver?.session?.excludedDropIds; }

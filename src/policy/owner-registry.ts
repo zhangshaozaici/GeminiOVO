@@ -88,8 +88,10 @@ export class OwnerRegistry {
     if (normUuid && map.has(`uuid:${normUuid}`)) return `uuid:${normUuid}`;
     if (normName) {
       const directKey = `name:${normName}`;
-      if (map.has(directKey)) return directKey;
+      const direct = map.get(directKey);
+      if (direct && !(normUuid && direct.uuid && direct.uuid !== normUuid)) return directKey;
       for (const [key, entry] of map.entries()) {
+        if (normUuid && entry.uuid && entry.uuid !== normUuid) continue;
         if (entry.name && entry.name.toLowerCase() === normName) return key;
       }
     }
@@ -146,6 +148,7 @@ export class OwnerRegistry {
     if (normName) {
       const matches: ResolvedOwner[] = [];
       for (const [key, entry] of this._owners.entries()) {
+        if (normUuid && entry.uuid && entry.uuid !== normUuid) continue;
         if (key === `name:${normName}` || (entry.name && entry.name.toLowerCase() === normName)) {
           matches.push({ ownerKey: key, ...entry });
         }

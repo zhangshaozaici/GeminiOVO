@@ -1,6 +1,6 @@
 import minecraftData from 'minecraft-data';
 import { TARGET_MC_VERSION, isWaterloggedState, preferredToolKind, requiredPickaxeTier } from '../../contracts/index.js';
-import { checkPiglinSensitivity } from '../../policy/index.js';
+import { checkPiglinSensitivity, resolveDoubleChestPartnerFromProps } from '../../policy/index.js';
 import { chooseMiningTool, miningWear, normalizeMiningEffects } from '../policies.js';
 import type { MiningEffectLike } from '../policies.js';
 import { extractItemEnchants, parseToolInfo } from '../world-query/tool-snapshot.js';
@@ -159,6 +159,7 @@ export interface DigBlockPolicyLike {
     worldProfile: string;
     dimension: string;
     pos: IntVec3;
+    partnerPos?: IntVec3 | null;
     isTargetEmpty: boolean;
   }) => { allowed?: boolean; reason?: string } | null | undefined;
 }
@@ -167,6 +168,7 @@ export interface DigQuoteIntent {
   mcData?: McDataLike | null;
   dimension?: string;
   worldProfile?: string;
+  partnerPos?: IntVec3 | null;
   isProtectedCell?: (pos: IntVec3, dimension: string) => boolean;
   blockPolicy?: DigBlockPolicyLike | null;
   block?: DiggableBlockLike | null;
@@ -687,8 +689,12 @@ export function quoteDig(
   const dimension = intent.dimension ?? 'overworld';
   const worldProfile = intent.worldProfile ?? 'local';
 
+  const blockDesc = view.at(targetPos);
+  const rawProps = (blockDesc as { properties?: Record<string, unknown> | null } | null)?.properties ?? null;
+  const partnerPos = intent.partnerPos ?? resolveDoubleChestPartnerFromProps(blockDesc?.name, rawProps, targetPos);
+
   // Policy & protection hard rejection
-  if (intent.isProtectedCell?.(targetPos, dimension)) {
+  if (intent.isProtectedCell?.(targetPos, dimension) || (partnerPos && intent.isProtectedCell?.(partnerPos, dimension))) {
     return { ok: false, reason: 'policy_denied', expectedMs: Infinity, hazards: ['protected_region'] };
   }
   if (intent.blockPolicy && typeof intent.blockPolicy.checkWrite === 'function') {
@@ -697,6 +703,7 @@ export function quoteDig(
       worldProfile,
       dimension,
       pos: targetPos,
+      partnerPos,
       isTargetEmpty: false,
     });
     if (!verdict?.allowed) {
@@ -707,7 +714,6 @@ export function quoteDig(
   if (view.isWriteFenced?.(targetPos)) {
     return { ok: false, reason: 'write_fence', expectedMs: Infinity, hazards: ['write_fence'] };
   }
-  const blockDesc = view.at(targetPos);
   if (blockDesc.fenced) {
     return { ok: false, reason: 'write_fence', expectedMs: Infinity, hazards: ['write_fence'] };
   }

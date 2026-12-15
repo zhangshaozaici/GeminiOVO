@@ -409,6 +409,26 @@ export class EnrouteJourneyTracker {
     }
   }
 
+  onPlanCancelled(planId: string): void {
+    for (const j of this.journeys.values()) {
+      if (j.planId === planId) {
+        j.completed = true;
+        j.activeDetour = null;
+        if (this.activeJourneyId === j.journeyId) this.activeJourneyId = null;
+      }
+    }
+  }
+
+  onJobCancelled(jobId: string): void {
+    for (const j of this.journeys.values()) {
+      if (j.travelJobId === jobId) {
+        j.completed = true;
+        j.activeDetour = null;
+        if (this.activeJourneyId === j.journeyId) this.activeJourneyId = null;
+      }
+    }
+  }
+
   classifyOpportunityTiming(
     journey: EnrouteJourneyRecord,
     botPos: Point3,
@@ -557,12 +577,14 @@ function collectTendGroundCells(params: UnknownRecord): Point3[] {
   const max = floorPoint3(area?.max);
   if (min && max) {
     const x0 = Math.min(min.x, max.x), x1 = Math.max(min.x, max.x);
+    const y0 = Math.min(min.y, max.y), y1 = Math.max(min.y, max.y);
     const z0 = Math.min(min.z, max.z), z1 = Math.max(min.z, max.z);
-    const y = Math.min(min.y, max.y);
     const out: Point3[] = [];
-    for (let x = x0; x <= x1 && out.length < 32; x++) {
-      for (let z = z0; z <= z1 && out.length < 32; z++) {
-        out.push({ x, y, z });
+    for (let y = y0; y <= y1 && out.length < 64; y++) {
+      for (let x = x0; x <= x1 && out.length < 64; x++) {
+        for (let z = z0; z <= z1 && out.length < 64; z++) {
+          out.push({ x, y, z });
+        }
       }
     }
     return out;

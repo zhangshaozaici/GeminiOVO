@@ -18,6 +18,7 @@ import type { DaemonExecutionState } from './daemon-host.js';
 import type { DispatchOpContext, JobQueueManagerHost } from './queue-events.js';
 import {
   buildCompactBodyProgress,
+  buildCompletedJobMetricArgs,
   capabilities,
   classifyCapabilityOutcome,
   extractCapSubAction,
@@ -337,6 +338,7 @@ export function runJobExecution(
               markFirstInput,
               allowAutoDrop,
               keepItems,
+              ...(cap === 'mc.move' && typeof lease.onLegBoundary === 'function' ? { onLegBoundary: lease.onLegBoundary } : {}),
               ...(lease.foregroundRetreat ? { foregroundRetreat: lease.foregroundRetreat } : {}),
               ...(curProfile ? { worldProfile: curProfile } : {}),
               ...(signal ? { signal: AbortSignal.any([ctx.signal, signal]) } : {}),
@@ -845,41 +847,14 @@ export function runJobExecution(
           };
         }
       }
-      const postPlanErrObj = asRecord(result.error);
       const isCleanDeclarativeEscalation = Boolean(isCleanObjectiveBlocked && finalRetObj?.status === 'escalate');
       const countError = result.state === J.ERROR && !job.callErrored && !isCleanDeclarativeEscalation;
       if (countError) job.erroredCounted = true;
-      let topCap: string | null = null;
-      let topCapCalls = 0;
-      for (const [k, v] of jobCapCounts) {
-        if (v > topCapCalls) {
-          topCap = k;
-          topCapCalls = v;
-        }
-      }
-      const retJson = JSON.stringify(result.returned ?? null);
-      const stderrStr = asString(result.stderr) ?? '';
-      const modeStr = asString(invocation.mode) ?? 'code';
-      host.metrics.recordJob({
-        jobId: id,
-        effects: result.effects ?? null,
-        topCap,
-        issue: asString(postPlanErrObj?.code) ?? jobTopIssue ?? null,
-        prewarmOutcome: phases.prewarm_outcome ?? result.prewarm_outcome,
-        phases: { fork_to_ready_ms: phases.fork_to_ready_ms, first_rpc_ms: phases.first_rpc_ms, worker_init_ms: phases.worker_init_ms },
-        sourceMode: modeStr,
-        scriptSourceChars,
-        stderrGeneratedChars: stderrStr.length,
-        returnedCharsSent: retJson.length,
-        returnedBytesSent: Buffer.byteLength(retJson, 'utf8'),
-        synced: job.synced,
-        elapsedMs: asNumber(result.elapsed_ms) ?? Date.now() - (job.startedAt ?? Date.now()),
-        apiCalls: asNumber(result.api_calls) ?? 0,
-        truncated: result.truncated,
-        state: result.state,
-        hadInput: !firstInput,
-        countError,
+      const { modeStr, recordJobArgs } = buildCompletedJobMetricArgs({
+        jobId: id, jobCapCounts, jobTopIssue, result, phases, invocationMode: invocation.mode,
+        scriptSourceChars, synced: job.synced, startedAt: job.startedAt, firstInput, countError,
       });
+      host.metrics.recordJob(recordJobArgs);
       if (isPlaybook) {
         const attempts = asNumber(finalRetObj?.attempts);
         host.metrics.recordMission({

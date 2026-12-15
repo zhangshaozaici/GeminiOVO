@@ -869,9 +869,14 @@ export async function executeWindow(driver: WindowDriverLike, args: UnknownRecor
     }
     const scope = driver.inventoryWindow(win, op) as WindowScopeLike;
     const ready = await driver.inventoryEvidence?.(scope, () => scope.initialized());
-    if (!ready) {
-      return blocked('window_contents_unconfirmed');
-    }
+    if (!ready) return blocked('window_contents_unconfirmed');
+    const recheckOpenPolicy = () => {
+      if (!bot.currentWindow) return null;
+      const rev = checkOpenedContainerPolicy(driver);
+      return rev.allowed ? null : blocked(rev.reason ?? 'private_container', { closedWindow: Boolean(rev.closedWindow), ...(rev.message ? { message: rev.message } : {}) });
+    };
+    const postReadyDenied = recheckOpenPolicy();
+    if (postReadyDenied) return postReadyDenied;
 
     if (action === 'place_recipe') {
       const targetItem = (args.item as string).trim();
@@ -988,6 +993,8 @@ export async function executeWindow(driver: WindowDriverLike, args: UnknownRecor
             crafted: totalCrafted,
           };
         }
+        const postCraftDenied = recheckOpenPolicy();
+        if (postCraftDenied) return postCraftDenied;
 
         const outBefore = scope.slot(0);
         const expectedYield = Math.max(1, outBefore?.count ?? plan.expectedYield ?? 1);

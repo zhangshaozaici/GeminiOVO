@@ -1,15 +1,12 @@
 import { EFFECT_CERTAINTY as FX, ERROR_CODES as E } from '../../../contracts/index.js';
-import { classifyProtectedBlockUseKind, type ProtectedUseActionKind } from '../../../policy/index.js';
+import {
+  classifyProtectedBlockUseKind,
+  resolveDoubleChestPartnerFromProps,
+  type ProtectedUseActionKind,
+} from '../../../policy/index.js';
 import type { ActionTxnObserved } from '../../action-txn.js';
 import { asRecord, type UnknownRecord, type Vec3Like } from '../../protocol/types.js';
 import type { TerrainCellDesc, TerrainViewLike } from '../../navigation/types.js';
-
-const CHEST_PARTNER_OFFSETS: Readonly<Record<string, Readonly<Record<'left' | 'right', readonly [number, number, number]>>>> = Object.freeze({
-  north: { left: [1, 0, 0], right: [-1, 0, 0] },
-  south: { left: [-1, 0, 0], right: [1, 0, 0] },
-  east: { left: [0, 0, 1], right: [0, 0, -1] },
-  west: { left: [0, 0, -1], right: [0, 0, 1] },
-});
 
 function cellKey(p: Vec3Like): string {
   return `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
@@ -34,6 +31,8 @@ export interface PolicyGuardDriverLike {
 }
 
 export interface PolicyGuardPolicyLike {
+  revision?: number;
+  hasContainerRestrictions?(): boolean;
   checkUse(req: {
     worldProfile?: string;
     dimension: string;
@@ -130,19 +129,9 @@ export function resolveChestPartnerPos(
     asRecord(tCell?.properties) ??
     rawProps ??
     null;
-  const chestType = props?.type;
-  const facing = props?.facing;
-  if (chestType === 'single') return null;
-  if ((chestType === 'left' || chestType === 'right') && typeof facing === 'string') {
-    const delta = CHEST_PARTNER_OFFSETS[facing]?.[chestType];
-    if (delta) {
-      return {
-        x: Math.floor(pos.x) + delta[0],
-        y: Math.floor(pos.y) + delta[1],
-        z: Math.floor(pos.z) + delta[2],
-      };
-    }
-  }
+  const fromProps = resolveDoubleChestPartnerFromProps(blockName, props, pos);
+  if (fromProps) return fromProps;
+  if (props?.type === 'single') return null;
   const remembered = driver.containerMemory?.get?.({ epoch: driver.epoch ?? 0, dimension: dimension ?? 'overworld', pos });
   if (!remembered?.canonicalPos || !remembered.partnerPos) return null;
   const fk = cellKey(pos);
@@ -165,6 +154,7 @@ export function authorizeCells(
     actionKind,
     isWriteIntent = false,
     posture = 'stand',
+    sneakSuppressesBlock = posture === 'sneak',
   }: {
     bufferRadius?: number;
     cache?: Set<string> | null;
@@ -173,29 +163,33 @@ export function authorizeCells(
     actionKind?: ProtectedUseActionKind;
     isWriteIntent?: boolean;
     posture?: 'stand' | 'sneak';
+    sneakSuppressesBlock?: boolean;
   } = {},
 ): PolicyGuardBlockedResult | null {
+  const rev = policy.revision ?? 0;
   for (const pos of cells) {
     const k = cellKey(pos);
     const blockName = resolveBlockName(driver, terrain, pos);
-    const partnerPos = !isWriteIntent && posture !== 'sneak'
+    const partnerPos = !isWriteIntent && actionKind !== 'self_item' && !sneakSuppressesBlock
       ? resolveChestPartnerPos(driver, terrain, pos, dimension)
       : null;
     const effectiveKind: ProtectedUseActionKind =
       actionKind ??
       (isWriteIntent
         ? 'write'
-        : posture === 'sneak'
+        : sneakSuppressesBlock
           ? 'generic'
           : classifyProtectedBlockUseKind(blockName, { isWindowOpen: bufferRadius === 0 }));
     const pk = partnerPos ? cellKey(partnerPos) : '-';
-    const cacheKey = `${k}:${pk}:${bufferRadius}:${effectiveKind}`;
-    if (!skipCache && (cache?.has(cacheKey) || (bufferRadius === 0 && cache?.has(`${k}:${pk}:1:${effectiveKind}`)))) continue;
-    if (driver.isProtectedCell?.(pos, dimension)) {
-      return blockedUse('protected_region', { pos });
-    }
-    if (partnerPos && driver.isProtectedCell?.(partnerPos, dimension)) {
-      return blockedUse('protected_region', { pos: partnerPos });
+    const cacheKey = `${rev}:${k}:${pk}:${bufferRadius}:${effectiveKind}`;
+    if (!skipCache && (cache?.has(cacheKey) || (bufferRadius === 0 && cache?.has(`${rev}:${k}:${pk}:1:${effectiveKind}`)))) continue;
+    if (actionKind !== 'self_item') {
+      if (driver.isProtectedCell?.(pos, dimension)) {
+        return blockedUse('protected_region', { pos });
+      }
+      if (partnerPos && driver.isProtectedCell?.(partnerPos, dimension)) {
+        return blockedUse('protected_region', { pos: partnerPos });
+      }
     }
     const verdict = policy.checkUse({
       worldProfile: profileName,
@@ -214,7 +208,7 @@ export function authorizeCells(
       });
     }
     cache?.add(cacheKey);
-    if (bufferRadius === 1) cache?.add(`${k}:${pk}:0:${effectiveKind}`);
+    if (bufferRadius === 1) cache?.add(`${rev}:${k}:${pk}:0:${effectiveKind}`);
   }
   return null;
 }
@@ -232,25 +226,29 @@ export function authorizeWriteCells(
     isEmpty = null,
     useCache = null,
     writeCache = null,
+    skipCache = false,
   }: {
     action?: string;
     allowOverwrite?: boolean;
     isEmpty?: ((cell: TerrainCellDesc, pos: Vec3Like) => boolean) | null;
     useCache?: Set<string> | null;
     writeCache?: Set<string> | null;
+    skipCache?: boolean;
   } = {},
 ): PolicyGuardBlockedResult | null {
+  const rev = policy.revision ?? 0;
   const useDenied = authorizeCells(driver, policy, profileName, dimension, cells, {
     bufferRadius: 1,
     cache: useCache,
+    skipCache,
     terrain,
     actionKind: 'write',
     isWriteIntent: true,
   });
   if (useDenied) return useDenied;
   for (const pos of cells) {
-    const k = `${action}:${allowOverwrite ? 1 : 0}:${cellKey(pos)}`;
-    if (!isEmpty && writeCache?.has(k)) continue;
+    const k = `${rev}:${action}:${allowOverwrite ? 1 : 0}:${cellKey(pos)}`;
+    if (!skipCache && !isEmpty && writeCache?.has(k)) continue;
     const b = terrain.at(pos);
     const isTargetEmpty = isEmpty ? Boolean(isEmpty(b, pos)) : Boolean(b.isReplaceable ?? b.isAir);
     const partnerPos = action === 'dig' || action === 'replace'

@@ -34,6 +34,7 @@ import {
   type StopLatchLike,
 } from '../types.js';
 import {
+  assessGeneralPublicSaySafety,
   assessPublicChatSafety,
   collectPresentBoundOwners,
   formatPublicSafeRecallText,
@@ -57,7 +58,18 @@ export const DEFAULT_PROACTIVE_RECALL_COOLDOWN_MS = 30 * 60 * 1000;
 export const DEFAULT_PROACTIVE_REVISIT_RADIUS = 20;
 export const DEFAULT_PROACTIVE_RECALL_LIMIT = 2;
 const RECALL_MOMENT_TTL_MS = 90_000;
+const RECENT_SURFACED_RECALL_WINDOW_MS = 180_000;
+const MAX_SURFACED_RECALL_TRACKED = 32;
+const RECALL_PREFIX_RE = /^(?:我们(?:一起经历过?|亲历过?)|你说过)[：:，,\s]?/;
 const HEX_64_RE = /^[a-f0-9]{64}$/i;
+
+interface SurfacedRecallRef {
+  worldScopeKey: string | null;
+  ownerKey: string | null;
+  memoryIds: string[];
+  evidenceHashes: string[];
+  at: number;
+}
 
 const TOPIC_STOPWORDS = new Set([
   '我们', '咱们', '咱俩', '一起', '地方', '这里', '那边', '那里',
@@ -185,6 +197,8 @@ export class SharedMemoryRecallController {
   private readonly recalledIdsThisSession = new Set<string>();
   private readonly recalledEvidenceHashesThisSession = new Set<string>();
   private pendingCandidate: ProactiveRecallCandidate | null = null;
+  private lastSurfacedRecall: SurfacedRecallRef | null = null;
+  private readonly surfacedBySeq = new Map<number, SurfacedRecallRef>();
 
   constructor(opts: SharedMemoryRecallOptions) {
     this.getBody = opts.getBody;
@@ -248,10 +262,35 @@ export class SharedMemoryRecallController {
     return true;
   }
 
+  clearPendingCandidate(): void {
+    this.pendingCandidate = null;
+  }
+
   resetForSession(): void {
     this.recalledIdsThisSession.clear();
     this.recalledEvidenceHashesThisSession.clear();
     this.pendingCandidate = null;
+    this.lastSurfacedRecall = null;
+    this.surfacedBySeq.clear();
+  }
+
+  recordSurfacedRecallRef(seq: number | null, ref: Omit<SurfacedRecallRef, 'at'>): void {
+    const entry: SurfacedRecallRef = {
+      worldScopeKey: ref.worldScopeKey,
+      ownerKey: ref.ownerKey,
+      memoryIds: [...ref.memoryIds],
+      evidenceHashes: [...ref.evidenceHashes],
+      at: this.clock(),
+    };
+    this.lastSurfacedRecall = entry;
+    if (typeof seq === 'number' && Number.isSafeInteger(seq)) {
+      this.surfacedBySeq.set(seq, entry);
+      while (this.surfacedBySeq.size > MAX_SURFACED_RECALL_TRACKED) {
+        const oldest = this.surfacedBySeq.keys().next().value;
+        if (oldest === undefined) break;
+        this.surfacedBySeq.delete(oldest);
+      }
+    }
   }
 
   getPendingCandidate(): ProactiveRecallCandidate | null {
@@ -578,6 +617,13 @@ export class SharedMemoryRecallController {
       },
     );
 
+    this.recordSurfacedRecallRef(emittedEvent.seq, {
+      worldScopeKey: candidate.worldScopeKey,
+      ownerKey: candidate.ownerKey,
+      memoryIds: [candidate.memoryId],
+      evidenceHashes: candidate.evidenceHash ? [candidate.evidenceHash] : [],
+    });
+
     return {
       ok: true,
       emitted: true,
@@ -603,10 +649,47 @@ export class SharedMemoryRecallController {
     return this.sendCandidate(prepared.candidate, { speak: Boolean(input.speak) });
   }
 
+  private verifyRecallContextBeforeSay(text: string, ref: SurfacedRecallRef): void {
+    const expectedWorld = ref.worldScopeKey;
+    const expectedOwner = ref.ownerKey;
+    if (expectedWorld) {
+      const world = resolveScopedWorld(this.toolContext(), {
+        knownWorlds: this.sharedMemoryStore.listKnownWorldsSync(),
+      });
+      if ((world.confidence !== 'explicit' && world.confidence !== 'verified') || world.scopeKey !== expectedWorld) {
+        throw new ContractError(E.POLICY_DENIED, '当前存档已变化或归属不明，已阻止发送旧回忆回复。');
+      }
+    }
+    const present = collectPresentBoundOwners(this.getBody(), this.getOwners());
+    if (present.length > 1 || (expectedOwner && present.length === 1 && present[0].ownerKey !== expectedOwner)) {
+      throw new ContractError(E.POLICY_DENIED, '当前有多位主人在场或归属存在歧义，已阻止公开回忆回复。');
+    }
+    if (expectedWorld && expectedOwner) {
+      for (const id of ref.memoryIds) {
+        if (
+          this.sharedMemoryStore.isTombstoned(expectedWorld, expectedOwner, { id }) ||
+          this.sharedMemoryStore.getEntrySync(expectedWorld, expectedOwner, id) === null
+        ) {
+          throw new ContractError(E.POLICY_DENIED, '相关记忆已被遗忘或失效，已阻止发送该回忆内容。');
+        }
+      }
+      for (const evidenceHash of ref.evidenceHashes) {
+        if (this.sharedMemoryStore.isTombstoned(expectedWorld, expectedOwner, { evidenceHash })) {
+          throw new ContractError(E.POLICY_DENIED, '相关记忆已被遗忘，已阻止发送该回忆内容。');
+        }
+      }
+    }
+    const otherOwners = listOtherBoundOwnerNames(this.getOwners(), expectedOwner ?? null);
+    const safety = assessPublicChatSafety({ text, otherBoundOwnerNames: otherOwners });
+    if (!safety.safe) {
+      throw new ContractError(E.POLICY_DENIED, `公开聊天已拦截敏感内容（${safety.category}）。`);
+    }
+  }
+
   /**
    * Public chat exit guard invoked right before `say` emits text to Minecraft public chat.
-   * Blocks sensitive leaks (coords, storage/valuables, secrets, uncertain markers) and
-   * re-verifies world/owner/tombstone state when replying to a shared-memory recall query.
+   * Applies strict memory-recall verification (world/owner/tombstone/sensitivity) to manual &
+   * proactive recall speech, and lightweight baseline safety to ordinary gameplay chat.
    */
   guardPublicSay({ text, replyTo = null }: { text: string; replyTo?: number | null }): void {
     const replyRow =
@@ -615,49 +698,77 @@ export class SharedMemoryRecallController {
         : null;
     const recallRec = asRecord(replyRow?.memory_recall);
 
+    // 1. Replying to a manual shared-memory recall query.
     if (recallRec && recallRec.status === 'ok') {
-      const expectedWorld = asString(recallRec.world_scope_key);
-      const expectedOwner = asString(recallRec.owner_key);
-      if (expectedWorld) {
-        const world = resolveScopedWorld(this.toolContext(), {
-          knownWorlds: this.sharedMemoryStore.listKnownWorldsSync(),
-        });
-        if ((world.confidence !== 'explicit' && world.confidence !== 'verified') || world.scopeKey !== expectedWorld) {
-          throw new ContractError(E.POLICY_DENIED, '当前存档已变化或归属不明，已阻止发送旧回忆回复。');
-        }
+      const snippets = Array.isArray(recallRec.snippets) ? recallRec.snippets : [];
+      const memoryIds = snippets
+        .map((raw) => asString(asRecord(raw)?.id))
+        .filter((id): id is string => Boolean(id));
+      this.verifyRecallContextBeforeSay(text, {
+        worldScopeKey: asString(recallRec.world_scope_key) ?? null,
+        ownerKey: asString(recallRec.owner_key) ?? null,
+        memoryIds,
+        evidenceHashes: [],
+        at: this.clock(),
+      });
+      return;
+    }
+
+    // 2. Replying to a proactive world_moment(kind: 'memory_recall').
+    if (replyRow?.type === 'world_moment' && replyRow?.kind === 'memory_recall') {
+      const memId = asString(replyRow.memory_id);
+      const evHash = asString(replyRow.evidence_hash);
+      this.verifyRecallContextBeforeSay(text, {
+        worldScopeKey: asString(replyRow.world_scope_key) ?? null,
+        ownerKey: asString(replyRow.owner_key) ?? null,
+        memoryIds: memId ? [memId] : [],
+        evidenceHashes: evHash ? [evHash] : [],
+        at: this.clock(),
+      });
+      return;
+    }
+
+    // 3. Replying to a recall event seq that was purged from events.rows (e.g. after forget).
+    if (typeof replyTo === 'number' && this.surfacedBySeq.has(replyTo)) {
+      this.verifyRecallContextBeforeSay(text, this.surfacedBySeq.get(replyTo)!);
+      return;
+    }
+
+    // 4. Plain `say` without recall reply_to that uses a shared-memory recall prefix ("我们一起经历过" / "你说过").
+    const trimmed = typeof text === 'string' ? text.trim() : '';
+    if (RECALL_PREFIX_RE.test(trimmed)) {
+      const now = this.clock();
+      const recentRef =
+        this.lastSurfacedRecall && now - this.lastSurfacedRecall.at <= RECENT_SURFACED_RECALL_WINDOW_MS
+          ? this.lastSurfacedRecall
+          : null;
+      if (recentRef) {
+        this.verifyRecallContextBeforeSay(trimmed, recentRef);
+        return;
       }
-      if (expectedOwner) {
-        const present = collectPresentBoundOwners(this.getBody(), this.getOwners());
-        if (present.length > 1 || (present.length === 1 && present[0].ownerKey !== expectedOwner)) {
-          throw new ContractError(E.POLICY_DENIED, '当前有多位主人在场或归属存在歧义，已阻止公开回忆回复。');
-        }
-        const snippets = Array.isArray(recallRec.snippets) ? recallRec.snippets : [];
-        if (snippets.length > 0 && expectedWorld) {
-          const allTombstoned = snippets.every((rawSnip) => {
-            const s = asRecord(rawSnip);
-            const id = asString(s?.id);
-            if (!id) return false;
-            return (
-              this.sharedMemoryStore.isTombstoned(expectedWorld, expectedOwner, { id }) ||
-              this.sharedMemoryStore.getEntrySync(expectedWorld, expectedOwner, id) === null
-            );
-          });
-          if (allTombstoned) {
-            throw new ContractError(E.POLICY_DENIED, '相关记忆已被遗忘，已阻止发送该回忆内容。');
-          }
-        }
+      const world = resolveScopedWorld(this.toolContext(), {
+        knownWorlds: this.sharedMemoryStore.listKnownWorldsSync(),
+      });
+      if ((world.confidence !== 'explicit' && world.confidence !== 'verified') || !world.scopeKey) {
+        throw new ContractError(E.POLICY_DENIED, '当前存档归属不明，已阻止发送回忆内容。');
       }
-      const otherOwners = listOtherBoundOwnerNames(this.getOwners(), expectedOwner ?? null);
-      const safety = assessPublicChatSafety({ text, otherBoundOwnerNames: otherOwners });
-      if (!safety.safe) {
-        throw new ContractError(E.POLICY_DENIED, `公开聊天已拦截敏感内容（${safety.category}）。`);
+      const present = collectPresentBoundOwners(this.getBody(), this.getOwners());
+      if (present.length > 1) {
+        throw new ContractError(E.POLICY_DENIED, '当前有多位主人在场，已阻止公开回忆回复。');
+      }
+      const activeOwnerKey = present.length === 1 ? present[0].ownerKey : null;
+      const otherOwners = listOtherBoundOwnerNames(this.getOwners(), activeOwnerKey);
+      const strictSafety = assessPublicChatSafety({ text: trimmed, otherBoundOwnerNames: otherOwners });
+      if (!strictSafety.safe) {
+        throw new ContractError(E.POLICY_DENIED, `公开聊天已拦截敏感内容（${strictSafety.category}）。`);
       }
       return;
     }
 
-    const baseSafety = assessPublicChatSafety({ text });
-    if (!baseSafety.safe) {
-      throw new ContractError(E.POLICY_DENIED, `公开聊天已拦截敏感内容（${baseSafety.category}）。`);
+    // 5. Ordinary non-recall gameplay `say` (recaps, task progress, normal companion chat).
+    const generalSafety = assessGeneralPublicSaySafety(text);
+    if (!generalSafety.safe) {
+      throw new ContractError(E.POLICY_DENIED, `公开聊天已拦截敏感内容（${generalSafety.category}）。`);
     }
   }
 }

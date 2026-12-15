@@ -315,6 +315,7 @@ export function handlePlanTravelOrDetourResult(opts: {
   invocation: UnknownRecord | undefined;
   activeDetour: ActivePlanDetourContext | null;
   travelJourneyId: string | null;
+  planRevisedRevBefore?: number;
   verified: boolean;
   result: ActionReceipt;
   fact: { key: string; value: unknown; expect: UnknownRecord } | null;
@@ -324,7 +325,7 @@ export function handlePlanTravelOrDetourResult(opts: {
   host: PlanEnrouteDetourHostPort;
 }): 'continue' | 'break' | null {
   const {
-    plan, job, step, index, invocation, activeDetour, travelJourneyId,
+    plan, job, step, index, invocation, activeDetour, travelJourneyId, planRevisedRevBefore,
     verified, result, fact, effects, reason, checkpoint, host,
   } = opts;
   const tracker = host.enrouteDetour;
@@ -332,6 +333,8 @@ export function handlePlanTravelOrDetourResult(opts: {
   const now = nowFromEvents(host.events);
 
   if (activeDetour && invocation) {
+    plan.activeDetourTravelIndex = null;
+    const revisedInFlight = planRevisedRevBefore !== undefined && (plan.revisedRev ?? 1) !== planRevisedRevBefore;
     const consumedMs = Math.max(0, now - activeDetour.startedAt);
     const body = host.getBody();
     const unknownOrFenced = Boolean(
@@ -354,8 +357,10 @@ export function handlePlanTravelOrDetourResult(opts: {
       plan.effects = FX.UNKNOWN;
       job.planBlocker = buildPlanFailureBlocker({
         plan,
+        job,
         step,
         invocation,
+        result,
         body,
         currentEpoch: host.getEpoch(),
         unresolved: true,
@@ -383,26 +388,31 @@ export function handlePlanTravelOrDetourResult(opts: {
     const remaining = asNumber(retObj?.remaining) ?? null;
     const isPartial = retObj?.status === 'partial' || retObj?.status === 'checkpoint' || (remaining !== null && remaining > 0);
 
-    plan.retry = activeDetour.travelIndex;
+    if (!revisedInFlight) {
+      plan.retry = activeDetour.travelIndex;
+    }
 
     if (verified && !isPartial) {
-      const state = ensurePlanSettledMap(plan);
-      delete state.partialSteps[step.id];
-      state.settledSteps[step.id] = {
-        step_id: step.id,
-        status: 'completed',
-        interleaved: true,
-        ...(confirmed !== undefined ? { confirmed } : {}),
-        remaining: 0,
-        at: now,
-      };
-      plan.outputs.set(step.id, {
-        effects: asString(result.effects) ?? FX.CONFIRMED,
-        ...(confirmed !== undefined ? { confirmed } : {}),
-        fact,
-        enroute_detour: true,
-        journey_id: activeDetour.journeyId,
-      });
+      const idReusedInRevisedTail = revisedInFlight && plan.steps.slice(plan.next).some((s) => s.id === step.id);
+      if (!idReusedInRevisedTail) {
+        const state = ensurePlanSettledMap(plan);
+        delete state.partialSteps[step.id];
+        state.settledSteps[step.id] = {
+          step_id: step.id,
+          status: 'completed',
+          interleaved: true,
+          ...(confirmed !== undefined ? { confirmed } : {}),
+          remaining: 0,
+          at: now,
+        };
+        plan.outputs.set(step.id, {
+          effects: asString(result.effects) ?? FX.CONFIRMED,
+          ...(confirmed !== undefined ? { confirmed } : {}),
+          fact,
+          enroute_detour: true,
+          journey_id: activeDetour.journeyId,
+        });
+      }
       const updated = tracker?.recordDetourResult(activeDetour.journeyId, {
         consumedMs,
         tookDetour: true,
@@ -575,6 +585,10 @@ function findEligibleQueuedDetourEntry(opts: {
     const entry = exec.jobQueue[k];
     if (entry.job.plan || journey.attemptedCandidates.has(entry.job.id)) continue;
     const mainInvs: UnknownRecord[] = [headInvocation];
+    for (let j = 0; j < k; j++) {
+      const prior = exec.jobQueue[j];
+      if (prior && !prior.job.plan) mainInvs.push(prior.invocation);
+    }
     const reservations = collectMainTaskReservations({
       mainInvocations: mainInvs,
       profileMeta,
@@ -795,9 +809,6 @@ export function wrapMissionSupervisorForEnrouteDetour(opts: {
             detourRes.state === J.OK &&
             detourRet?.status === 'ok';
 
-          const published = host.publishQueuedDetourReceipt(entry.job, detourRes);
-          entry.doneDeferred.resolve(published);
-
           const updated = tracker.recordDetourResult(journey.journeyId, {
             consumedMs,
             tookDetour: true,
@@ -814,6 +825,8 @@ export function wrapMissionSupervisorForEnrouteDetour(opts: {
             ...(detourOk ? {} : { safe_settled: !detourUnknown, reason: asString(detourRet?.reason) ?? asString(detourRes.reason) ?? 'aborted' }),
             original_destination: updated?.destinationPos ?? null,
           });
+          const published = host.publishQueuedDetourReceipt(entry.job, detourRes);
+          entry.doneDeferred.resolve(published);
           if (detourUnknown) {
             return { ...detourRes, effects: FX.UNKNOWN };
           }
@@ -837,35 +850,22 @@ export function wrapMissionSupervisorForEnrouteDetour(opts: {
 }
 
 export function recordQueuedDetourJobFinished(
-  job: JobRecord,
-  result: ActionReceipt,
-  tracker: EnrouteJourneyTracker | undefined,
-  events: EventLog,
+  job: JobRecord, result: ActionReceipt, tracker: EnrouteJourneyTracker | undefined, events: EventLog,
 ): void {
   if (!tracker || !job.interleaved || job.plan) return;
   const meta = asRecord(job.interleaveMeta);
   if (meta?.enroute_detour !== true) return;
   const journeyId = asString(meta.journey_id);
-  if (!journeyId) return;
-  const journey = tracker.getJourney(journeyId);
-  if (!journey || journey.activeDetour?.candidateId !== job.id) return;
-  const now = nowFromEvents(events);
-  const consumedMs = Math.max(0, now - journey.activeDetour.startedAt);
+  const journey = journeyId ? tracker.getJourney(journeyId) : null;
+  if (!journeyId || !journey || journey.activeDetour?.candidateId !== job.id) return;
+  const now = nowFromEvents(events), consumedMs = Math.max(0, now - journey.activeDetour.startedAt);
   const retObj = asRecord(result.returned);
   const isOk = result.state === J.OK && result.effects !== FX.UNKNOWN && retObj?.status !== 'partial' && retObj?.status !== 'checkpoint';
-  const updated = tracker.recordDetourResult(journeyId, {
-    consumedMs,
-    tookDetour: true,
-    candidateId: job.id,
-    outcome: isOk ? 'completed' : 'aborted',
-    reason: isOk ? 'completed' : (asString(retObj?.reason) ?? asString(result.reason) ?? 'aborted'),
-    now,
-  });
+  const reason = isOk ? 'completed' : (asString(retObj?.reason) ?? asString(result.reason) ?? 'aborted');
+  const updated = tracker.recordDetourResult(journeyId, { consumedMs, tookDetour: true, candidateId: job.id, outcome: isOk ? 'completed' : 'aborted', reason, now });
   events.append(isOk ? 'enroute_detour_completed' : 'enroute_detour_aborted', {
-    journey_id: journeyId,
-    job_id: job.id,
-    consumed_ms: consumedMs,
-    ...(isOk ? {} : { safe_settled: result.effects !== FX.UNKNOWN, reason: asString(retObj?.reason) ?? asString(result.reason) ?? 'aborted' }),
+    journey_id: journeyId, job_id: job.id, consumed_ms: consumedMs,
+    ...(isOk ? {} : { safe_settled: result.effects !== FX.UNKNOWN, reason }),
     original_destination: updated?.destinationPos ?? null,
   });
 }
@@ -874,13 +874,9 @@ export function buildActiveDetourSummary(tracker: EnrouteJourneyTracker | undefi
   const j = tracker?.getActiveJourney();
   if (!j) return null;
   return {
-    journey_id: j.journeyId,
-    destination: { ...j.destinationPos },
-    dimension: j.dimension,
-    detours_taken: j.detoursTaken,
-    max_detours: j.maxDetoursPerJourney,
-    remaining_budget_ms: tracker!.getRemainingDetourBudgetMs(j),
-    replans: j.replans,
+    journey_id: j.journeyId, destination: { ...j.destinationPos }, dimension: j.dimension,
+    detours_taken: j.detoursTaken, max_detours: j.maxDetoursPerJourney,
+    remaining_budget_ms: tracker!.getRemainingDetourBudgetMs(j), replans: j.replans,
     ...(j.activeDetour ? { active_candidate_id: j.activeDetour.candidateId } : {}),
   };
 }

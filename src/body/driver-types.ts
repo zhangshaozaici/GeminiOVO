@@ -196,6 +196,8 @@ export interface DriverSessionAmbience {
   weatherAt: number;
   dayPhase: string | null | undefined;
   dayPhaseAt: number;
+  locationCellKey?: string | null;
+  locationCheckAt?: number;
   ownersInside: Map<string, { inside: boolean; lastOutsideAt: number }>;
   ownerNearAt: number;
   tickCount: number;

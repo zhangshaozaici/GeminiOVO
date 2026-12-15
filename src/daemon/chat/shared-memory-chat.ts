@@ -267,12 +267,14 @@ export function handleOwnerSharedMemoryMessage({
 
   // Manual owner inquiry is NOT blocked by proactive 30-min cooldown or same-session dedup,
   // while still filtering out sensitive items before surfacing for public Minecraft chat.
+  // For specific topic questions, omit `pos` so unrelated nearby memories cannot OR-match at tScore=0.
+  const isLocationReferential = !intent.query || /(?:这里|这儿|这边|此处|这个地方|附近|这片|\bhere\b|\bnearby\b)/i.test(intent.query);
   const recalled = store.recallScopedSync({
     worldScopeKey: world.scopeKey,
     ownerKey: ownerRes.owner.ownerKey,
     query: intent.query,
-    pos,
-    dimension,
+    pos: isLocationReferential ? pos : null,
+    dimension: isLocationReferential ? dimension : null,
     limit: 5,
   });
   const otherOwners = listOtherBoundOwnerNames(owners, ownerRes.owner.ownerKey);

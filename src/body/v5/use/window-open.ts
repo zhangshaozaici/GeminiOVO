@@ -240,7 +240,7 @@ export async function runWindowOpenTxn(
     { window: windowResult },
     { allowWindowNotOpened: isWindowOpen }
   );
-  if (isWindowOpen && winOpened && res.effects === FX.CONFIRMED && driver.session) {
+  if (winOpened && driver.session && (isWindowOpen ? res.effects === FX.CONFIRMED : true)) {
     onConfirmedWindowOpen?.(winOpened, effectivePartnerPos);
   }
   if (isWindowOpen && res.reason === 'window_not_opened' && driver.session) {

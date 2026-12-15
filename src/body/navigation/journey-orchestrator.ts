@@ -3,7 +3,8 @@ import { distance } from './terrain.js';
 import { GlobalOscillationWatchdog, TripMemory } from './stuck-watchdog.js';
 
 const VERTICAL_RELAY_STEP = 14, HORIZONTAL_RELAY_STEP = 64, VERTICAL_SEGMENT_TRIGGER = 12, HORIZONTAL_SEGMENT_TRIGGER = 68;
-const MAX_LEGS = 16, MAX_REFLEX_PAUSES = 8;
+const ENROUTE_HORIZONTAL_RELAY_STEP = 24, ENROUTE_HORIZONTAL_SEGMENT_TRIGGER = 24;
+const MAX_LEGS = 16, ENROUTE_MAX_LEGS = 24, MAX_REFLEX_PAUSES = 8;
 
 export function estimateJourneyTimeoutMs(distHoriz: number, distVert: number, explicitTimeoutMs?: number): number {
   if (Number.isFinite(explicitTimeoutMs) && (explicitTimeoutMs as number) > 0) {
@@ -61,17 +62,22 @@ function surfaceFloor({ surface }: JourneyMoveArgs): number | undefined {
   return surface && typeof surface === 'object' && Number.isFinite(surface.minY) ? surface.minY : undefined;
 }
 
-export function shouldOrchestrateJourney(args: JourneyMoveArgs, startPos: JourneyVec3Like | null | undefined): boolean {
+export function shouldOrchestrateJourney(
+  args: JourneyMoveArgs,
+  startPos: JourneyVec3Like | null | undefined,
+  opts: { hasLegBoundary?: boolean } = {},
+): boolean {
   if (!startPos || !Number.isFinite(startPos.x) || !Number.isFinite(startPos.y) || !Number.isFinite(startPos.z)) return false;
+  const hTrigger = opts.hasLegBoundary ? ENROUTE_HORIZONTAL_SEGMENT_TRIGGER : HORIZONTAL_SEGMENT_TRIGGER;
   if (args.to && Number.isFinite(args.to.y)) {
-    return Math.abs(args.to.y - startPos.y) > VERTICAL_SEGMENT_TRIGGER || Math.hypot(args.to.x - startPos.x, args.to.z - startPos.z) > HORIZONTAL_SEGMENT_TRIGGER;
+    return Math.abs(args.to.y - startPos.y) > VERTICAL_SEGMENT_TRIGGER || Math.hypot(args.to.x - startPos.x, args.to.z - startPos.z) > hTrigger;
   }
   if (args.level && Number.isFinite(args.level.y)) {
     const dh = args.level.near ? Math.hypot(args.level.near.x - startPos.x, args.level.near.z - startPos.z) : 0;
-    return Math.abs(args.level.y - startPos.y) > VERTICAL_SEGMENT_TRIGGER || dh > HORIZONTAL_SEGMENT_TRIGGER;
+    return Math.abs(args.level.y - startPos.y) > VERTICAL_SEGMENT_TRIGGER || dh > hTrigger;
   }
   if (args.overland && Number.isFinite(args.overland.x) && Number.isFinite(args.overland.z)) {
-    return Math.hypot(args.overland.x - startPos.x, args.overland.z - startPos.z) > HORIZONTAL_SEGMENT_TRIGGER;
+    return Math.hypot(args.overland.x - startPos.x, args.overland.z - startPos.z) > hTrigger;
   }
   const minY = surfaceFloor(args);
   return minY !== undefined && minY - startPos.y > VERTICAL_SEGMENT_TRIGGER;
@@ -138,28 +144,29 @@ function snapRelayToStandable(
 
 function buildRelayLeg(
   args: JourneyMoveArgs, cur: JourneyVec3Like | null | undefined, terrain: TerrainLike | null, remBreak: number, remPlace: number,
+  hTrigger = HORIZONTAL_SEGMENT_TRIGGER, hStep = HORIZONTAL_RELAY_STEP,
 ): { legArgs: JourneyMoveArgs; isFinalLeg: boolean } {
   const base: JourneyMoveArgs = { ...args, maxBreak: remBreak, maxPlace: remPlace };
   if (!cur) return { legArgs: base, isFinalLeg: true };
   if (args.to) {
     const dx = args.to.x - cur.x, dy = args.to.y - cur.y, dz = args.to.z - cur.z, dh = Math.hypot(dx, dz);
-    if (Math.abs(dy) > VERTICAL_SEGMENT_TRIGGER || dh > HORIZONTAL_SEGMENT_TRIGGER) {
-      const steps = Math.max(Math.abs(dy) > VERTICAL_SEGMENT_TRIGGER ? Math.ceil(Math.abs(dy) / VERTICAL_RELAY_STEP) : 1, dh > HORIZONTAL_SEGMENT_TRIGGER ? Math.ceil(dh / HORIZONTAL_RELAY_STEP) : 1);
+    if (Math.abs(dy) > VERTICAL_SEGMENT_TRIGGER || dh > hTrigger) {
+      const steps = Math.max(Math.abs(dy) > VERTICAL_SEGMENT_TRIGGER ? Math.ceil(Math.abs(dy) / VERTICAL_RELAY_STEP) : 1, dh > hTrigger ? Math.ceil(dh / hStep) : 1);
       const raw = { x: Number((cur.x + dx / steps).toFixed(2)), y: Math.round(cur.y + dy / steps), z: Number((cur.z + dz / steps).toFixed(2)) };
       return { legArgs: { ...base, to: snapRelayToStandable(terrain, raw, cur, args.to), range: Math.max(args.range ?? 1.5, 2.5) }, isFinalLeg: false };
     }
   } else if (args.level) {
     const dy = args.level.y - cur.y, near = args.level.near, dh = near ? Math.hypot(near.x - cur.x, near.z - cur.z) : 0;
-    if (Math.abs(dy) > VERTICAL_SEGMENT_TRIGGER || dh > HORIZONTAL_SEGMENT_TRIGGER) {
-      const steps = Math.max(Math.abs(dy) > VERTICAL_SEGMENT_TRIGGER ? Math.ceil(Math.abs(dy) / VERTICAL_RELAY_STEP) : 1, dh > HORIZONTAL_SEGMENT_TRIGGER ? Math.ceil(dh / HORIZONTAL_RELAY_STEP) : 1);
+    if (Math.abs(dy) > VERTICAL_SEGMENT_TRIGGER || dh > hTrigger) {
+      const steps = Math.max(Math.abs(dy) > VERTICAL_SEGMENT_TRIGGER ? Math.ceil(Math.abs(dy) / VERTICAL_RELAY_STEP) : 1, dh > hTrigger ? Math.ceil(dh / hStep) : 1);
       const relayY = Math.round(cur.y + dy / steps);
       const relayNear = near ? snapRelayToStandable(terrain, { x: Number((cur.x + (near.x - cur.x) / steps).toFixed(2)), y: relayY, z: Number((cur.z + (near.z - cur.z) / steps).toFixed(2)) }, cur, near) : undefined;
       return { legArgs: { ...base, level: { ...args.level, y: relayNear ? relayNear.y : relayY, ...(relayNear ? { near: relayNear } : {}), range: Math.max(args.level.range ?? args.range ?? 1.5, 3) } }, isFinalLeg: false };
     }
   } else if (args.overland) {
     const dx = args.overland.x - cur.x, dz = args.overland.z - cur.z, dh = Math.hypot(dx, dz);
-    if (dh > HORIZONTAL_SEGMENT_TRIGGER) {
-      const steps = Math.ceil(dh / HORIZONTAL_RELAY_STEP);
+    if (dh > hTrigger) {
+      const steps = Math.ceil(dh / hStep);
       return { legArgs: { ...base, overland: { ...args.overland, x: Number((cur.x + dx / steps).toFixed(2)), z: Number((cur.z + dz / steps).toFixed(2)), range: Math.max(args.overland.range ?? args.range ?? 1.5, 3) } }, isFinalLeg: false };
     }
   } else if (args.surface) {
@@ -241,13 +248,17 @@ export class JourneyOrchestrator {
       }) === 'yield_for_detour';
     };
 
-    for (let leg = 0; leg < MAX_LEGS; leg++) {
+    const hasBoundary = typeof ctx.onLegBoundary === 'function';
+    const maxLegs = hasBoundary ? ENROUTE_MAX_LEGS : MAX_LEGS;
+    const hTrigger = hasBoundary ? ENROUTE_HORIZONTAL_SEGMENT_TRIGGER : HORIZONTAL_SEGMENT_TRIGGER;
+    const hStep = hasBoundary ? ENROUTE_HORIZONTAL_RELAY_STEP : HORIZONTAL_RELAY_STEP;
+    for (let leg = 0; leg < maxLegs; leg++) {
       const effectsNow = lastRes?.effects === 'unknown' ? 'unknown' : (totalEdits.broken || totalEdits.placed || totalEdits.opened ? 'partial' : 'confirmed');
       if (interrupted()) return wrap(lastRes, { reached: false, reason: 'interrupted', pos: this.getPos() ?? lastRes?.pos ?? startPos, effects: effectsNow });
       const remMs = deadlineMs - effectiveNow();
       if (leg > 0 && remMs < 1000) return wrap(lastRes, { reached: false, reason: 'move_timeout', pos: this.getPos() ?? lastRes?.pos ?? startPos, effects: effectsNow });
       const cur = this.getPos() ?? startPos;
-      const { legArgs, isFinalLeg } = buildRelayLeg(args, cur, this.getTerrain(), Math.max(0, maxBreakTotal - totalEdits.broken), Math.max(0, maxPlaceTotal - totalEdits.placed));
+      const { legArgs, isFinalLeg } = buildRelayLeg(args, cur, this.getTerrain(), Math.max(0, maxBreakTotal - totalEdits.broken), Math.max(0, maxPlaceTotal - totalEdits.placed), hTrigger, hStep);
       const legTimeoutMs = isFinalLeg ? Math.max(1, Math.floor(remMs)) : Math.min(Math.max(1, Math.floor(remMs)), 25_000);
       const legStart = this.now(), extBefore = this.getPausedMs();
       const r = await this.runLeg(legArgs, { timeoutMs: legTimeoutMs, isFinalLeg, legIndex: leg, oscillation, recentVisits, memory });

@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { BlockWritePolicy, isHostileEntity, isNonCombatEntity, isPlayerEntity } from '../policy/index.js';
+import { BlockWritePolicy, isHostileEntity, isNonCombatEntity, isPlayerEntity, resolveDoubleChestPartnerFromProps } from '../policy/index.js';
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, validateCapabilityArgs } from '../contracts/index.js';
 import { scanAround } from './scan-around.js';
 import { PlacementVerifier } from './placement-verifier.js';
@@ -270,6 +270,7 @@ export type BodyDriverLike = {
   placementInput(packet: UnknownRecord, ctx: unknown): unknown;
   sendPlacement(packet: UnknownRecord, ctx: unknown): unknown;
   nearbyEntities(radius?: number, origin?: Point3D | null, username?: string): BodyEntityLike[];
+  listOnlinePlayers?(): Array<{ name?: string | null; username?: string | null; uuid?: string | null; type?: string }>;
   trackPlayer(player: unknown): unknown;
   lookAt(point: Point3D, ctx: unknown): unknown;
   droppedItems(radius: number, origin?: Point3D | null): BodyDropLike[];
@@ -616,7 +617,14 @@ export class BodyPort extends EventEmitter {
   authorize(action: string, pos: Point3D) {
     const state = this.snapshot(), block = this.blockAt(pos);
     if (block === null) throw new ContractError(E.NO_PATH, 'Target chunk is not loaded.');
-    this.blockPolicy.assertWrite({ action, pos, worldProfile: this.profile, dimension: state.dimension, isTargetEmpty: block === 'air' });
+    let partnerPos: Point3D | null = null;
+    if (action === 'dig' || action === 'replace') {
+      const desc = asRecord(this.terrain?.()?.at?.(pos)), obs = asRecord(this.observedBlock?.(pos)), raw = asRecord((this.driver as { rawBlock?: (p: Point3D) => unknown } | null)?.rawBlock?.(pos));
+      const name = asString(desc?.name) ?? asString(raw?.name) ?? asString(obs?.name) ?? (typeof block === 'string' ? block : asString(asRecord(block)?.name));
+      const props = asRecord(desc?.properties) ?? asRecord(obs?.properties) ?? asRecord(typeof raw?.getProperties === 'function' ? (raw.getProperties as () => unknown)() : raw?.properties);
+      partnerPos = resolveDoubleChestPartnerFromProps(name, props, pos);
+    }
+    this.blockPolicy.assertWrite({ action, pos, partnerPos, worldProfile: this.profile, dimension: state.dimension, isTargetEmpty: block === 'air' });
   }
   findBlocks(_opts: Record<string, unknown>): unknown { return unavailable('findBlocks'); }
   findBlocksAsync(opts: Record<string, unknown>, _ctx?: unknown): Promise<unknown> { return Promise.resolve(this.findBlocks(opts)); }
@@ -868,14 +876,10 @@ export class BodyPort extends EventEmitter {
   placementInput(_packet: Record<string, unknown>, _ctx: unknown): unknown { return unavailable('placementInput'); }
   sendPlacement(_packet: Record<string, unknown>, _ctx: unknown): unknown { return unavailable('sendPlacement'); }
   nearbyEntities(_radius?: number, _origin?: Point3D | null, _username?: string): BodyEntityLike[] { return unavailable('nearbyEntities'); }
+  listOnlinePlayers(): Array<{ name?: string | null; username?: string | null; uuid?: string | null; type?: string }> { return []; }
   knownContainers(_radius?: number, _origin?: Point3D | null): Array<Record<string, unknown>> { return []; }
   bedWorks() {
-    try {
-      const dim = this.dimension?.();
-      if (typeof dim === 'string' && dim.length > 0) {
-        return dim === 'overworld' || dim === 'minecraft:overworld';
-      }
-    } catch { /* ignore: dimension probe fallback */ }
+    try { const dim = this.dimension?.(); if (typeof dim === 'string' && dim.length > 0) return dim === 'overworld' || dim === 'minecraft:overworld'; } catch { /* ignore: dimension probe fallback */ }
     return true;
   }
   express(_kind: string, _opts: Record<string, unknown> = {}) { return false; }

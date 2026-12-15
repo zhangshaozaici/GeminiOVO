@@ -13,6 +13,7 @@ export * from './shared-memory-store.js';
 export * from './shared-memory-curator.js';
 export * from './chat/shared-memory-recall.js';
 export * from './world-identity.js';
+export { resolveWorldScope, type WorldScopeResolution } from './world-key.js';
 export * from './project-manager.js';
 export * from './smelt-watch.js';
 export * from './interleave-scheduler.js';

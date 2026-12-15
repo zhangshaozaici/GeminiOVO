@@ -1,10 +1,8 @@
-import { randomUUID } from 'node:crypto';
 import {
   CONNECTION_STATES as C,
   EFFECT_CERTAINTY as FX,
   ERROR_CODES as E,
   JOB_STATES as J,
-  LIMITS,
   PLAN_STATES as P,
   ContractError,
   checkPipelineTail,
@@ -20,11 +18,9 @@ import {
 } from '../contracts/index.js';
 import { hasUnconfirmedEvidence } from '../runner/index.js';
 import { explicitPlaybookRetreatKind, type ActionArbiter, type BodyLease } from './action-arbiter.js';
-import { safeBodyDimension, safeSectionRev } from './body-accessors.js';
+import { safeBodyDimension } from './body-accessors.js';
 import type { DaemonExecutionState, DaemonRuntimeView } from './daemon-host.js';
-import type { MemoryStore } from './memory-store.js';
 import type { MetricsTracker } from './metrics-tracker.js';
-import { buildStallFingerprint } from './mission-supervisor.js';
 import {
   applyPlanBranchTransition,
   computeRemainingNeed,
@@ -35,8 +31,16 @@ import {
   type PlanBranchEvalContext,
 } from './plan-branching.js';
 import {
-  buildPlanFailureBlocker,
   buildPlanStatusSnapshot,
+  clampCollectOnlyInvocation,
+  clearPlanStepStall,
+  createPlanRecordData,
+  publishPlanEvent,
+  recordPlanStepStall,
+  type MemoryStore,
+} from './plan-lifecycle.js';
+import {
+  buildPlanFailureBlocker,
   buildPlanZeroProgressBlocker,
   ensureTripLedger,
   preparePlanTripStep,
@@ -187,7 +191,7 @@ export class PlanRunner {
     if (plan.state === P.QUEUED && !command.tail.length) {
       bad('Provide at least one step or cancel the queued pipeline with stop.');
     }
-    const activeInterleave = Boolean(plan.interleaveState?.activeStepId && plan.retry != null);
+    const activeInterleave = Boolean((plan.interleaveState?.activeStepId || plan.activeDetourTravelIndex != null) && plan.retry != null);
     const replacingRetry = plan.activeIndex == null && plan.retry != null;
     const cutIndex = activeInterleave
       ? plan.retry!
@@ -222,9 +226,11 @@ export class PlanRunner {
     plan.limits = nextLimits;
     plan.objective = nextObjective;
     plan.rev++;
+    plan.revisedRev = (plan.revisedRev ?? 1) + 1;
+    plan.activeDetourTravelIndex = null;
     this.host.smeltWatch?.onPlanRevised(plan.id, plan.rev);
     this.host.enrouteDetour?.onPlanRevised(plan.id);
-    resetPlanInterleaveOnRevise(plan);
+    resetPlanInterleaveOnRevise(plan, tailIds);
     if (hasConditionalPlanConfig(plan)) ensureBranchState(plan);
     syncTripLedgerOnRevise(plan, prevObjective, this.host.getBody(), this.host.getEpoch());
     invalidatePlanBranches(plan);
@@ -235,8 +241,10 @@ export class PlanRunner {
   appendPlan(command: AppendPlanCommand): UnknownRecord {
     const plan = this.planForCommand(command);
     checkPipelineTail(plan.steps, command.steps, { limits: plan.limits, objective: plan.objective });
+    const prevRev = plan.rev;
     plan.steps = [...plan.steps, ...command.steps];
     plan.rev++;
+    this.host.smeltWatch?.onPlanAppended(plan.id, prevRev, plan.rev);
     if (hasConditionalPlanConfig(plan)) ensureBranchState(plan);
     return { plan_id: plan.id, plan_rev: plan.rev, job_id: plan.jobId, state: plan.state, total_steps: plan.steps.length, remaining_steps: Math.max(0, plan.steps.length - plan.next) };
   }
@@ -258,60 +266,15 @@ export class PlanRunner {
     invocation: PlanInvocation,
     { queued = false, reclaimablePlanIds }: { queued?: boolean; reclaimablePlanIds?: ReadonlySet<string> } = {},
   ): { plan: PlanRecord; retired: PlanRecord | undefined } {
-    let retired: PlanRecord | undefined;
-    if (this.exec.plans.size >= LIMITS.SCRIPT_PIPELINE_MAX_PLANS) {
-      const activePlan = this.exec.active?.plan;
-      const curEpoch = this.host.getEpoch();
-      const curDim = safeBodyDimension(this.host.getBody());
-      const candidates = [...this.exec.plans.values()].filter((p) => p !== activePlan);
-      const isPaused = (p: PlanRecord) => p.state === P.NEEDS_ATTENTION || p.state === P.OWNER_HOLD;
-      const byOldestPause = (a: PlanRecord, b: PlanRecord) => (a.pausedAt ?? 0) - (b.pausedAt ?? 0);
-      retired =
-        candidates.find(
-          (p) => p.state === P.COMPLETED || p.state === P.CANCELLED || (p.state === P.QUEUED && Boolean(reclaimablePlanIds?.has(p.id))),
-        ) ??
-        candidates
-          .filter((p) => isPaused(p) && p.effects !== FX.UNKNOWN && (p.epoch !== curEpoch || (curDim != null && p.dimension !== curDim)))
-          .sort(byOldestPause)[0] ??
-        candidates.filter((p) => isPaused(p) && p.effects !== FX.UNKNOWN).sort(byOldestPause)[0];
-      if (!retired) {
-        throw new ContractError(E.LIMIT_EXCEEDED, 'Too many retained pipelines; cancel or inspect unresolved unknown-effect plans first.');
-      }
-    }
-    const wallMs = LIMITS.RUN_SCRIPT_WALL_MS;
-    const { steps = [], silent, strict_order, limits = null, objective = null } = invocation.command;
-    const plan: PlanRecord = {
-      id: randomUUID(),
-      rev: 1,
-      state: queued ? P.QUEUED : P.READY,
-      effects: FX.CONFIRMED,
+    return createPlanRecordData({
+      plans: this.exec.plans,
+      activePlan: this.exec.active?.plan,
       epoch: this.host.getEpoch(),
-      dimension: safeBodyDimension(this.host.getBody()),
-      steps: [...steps],
-      silent,
-      ...(strict_order !== undefined ? { strictOrder: strict_order } : {}),
-      next: 0,
-      retry: null,
-      activeIndex: null,
-      finishing: false,
-      current: null,
-      blocker: null,
-      outputs: new Map(),
-      deadlineMono: queued ? null : performance.now() + wallMs,
-      limits,
-      objective,
-      branchState: null,
-      tripLedger: null,
-      interleaveState: null,
-      lastRemainingNeed: null,
-      budget: {
-        wallMs, writeCalls: LIMITS.RUN_SCRIPT_PLAYBOOK_MAX_WRITE_CALLS, readCalls: LIMITS.RUN_SCRIPT_PLAYBOOK_MAX_READ_CALLS,
-        usedWriteCalls: 0, usedReadCalls: 0,
-      },
-    };
-    if (hasConditionalPlanConfig(plan)) ensureBranchState(plan);
-    if (plan.objective) ensureTripLedger(plan, this.host.getBody(), this.host.getEpoch());
-    return { plan, retired };
+      body: this.host.getBody(),
+      command: invocation.command,
+      queued,
+      reclaimablePlanIds,
+    });
   }
 
   startPlan(
@@ -544,6 +507,7 @@ export class PlanRunner {
       let interleavedFromIndex: number | null = null, interleavedWatch: SmeltWatchRecord | null = null;
       let activeDetour: ActivePlanDetourContext | null = null, travelJourneyId: string | null = null, detachTravelHook: (() => void) | null = null;
       const stepRevBefore = plan.rev;
+      const stepRevisedRevBefore = plan.revisedRev ?? 1;
       job.checkPlanFacts = null;
       result = { state: J.OK, effects: FX.CONFIRMED };
       try {
@@ -576,7 +540,7 @@ export class PlanRunner {
           : (step.checkpoint = { spentEdits: { broken: 0, placed: 0, opened: 0 }, dispatched: false, unresolvedDispatch: false, reflexPaused: false });
         job.stepCheckpoint = checkpoint;
         checkAdmission();
-        invocation = this.resolvePlanStep(plan, step);
+        invocation = clampCollectOnlyInvocation(this.resolvePlanStep(plan, step), this.host.smeltWatch, this.host.activeWorldKey());
         const preStepBlocker = preparePlanTripStep({
           plan, step, invocation, body: this.host.getBody(), currentEpoch: this.host.getEpoch(),
           profile: this.host.getProfile?.(), worldKey: this.host.activeWorldKey(),
@@ -613,7 +577,7 @@ export class PlanRunner {
         job.stepPlaybook = invocation.playbook;
         job.stepSilent = Boolean(plan.silent || step.silent || invocation.params?.silent === true);
         if (interleavedFromIndex !== null) plan.retry = interleavedFromIndex;
-        else if (activeDetour !== null) plan.retry = activeDetour.travelIndex;
+        else if (activeDetour !== null) { plan.retry = activeDetour.travelIndex; plan.activeDetourTravelIndex = activeDetour.travelIndex; }
         else { plan.retry = null; plan.next = Math.max(plan.next, index + 1); }
         const stepRetreat = explicitPlaybookRetreatKind(invocation);
         lease.foregroundRetreat = stepRetreat;
@@ -730,19 +694,21 @@ export class PlanRunner {
       if (interleavedFromIndex !== null && interleavedWatch && invocation) {
         if (finalizeInterleavedPlanStep({
           plan, job, candStep: step, candInvocation: invocation, blockedIndex: interleavedFromIndex,
-          planRevBefore: stepRevBefore, watch: interleavedWatch, verified, result, fact, effects, reason, checkpoint, host: this.host,
+          planRevBefore: stepRevBefore, planRevisedRevBefore: stepRevisedRevBefore,
+          watch: interleavedWatch, verified, result, fact, effects, reason, checkpoint, host: this.host,
         }) === 'continue') { advancing = true; continue; }
         break;
       }
       const detourOutcome = handlePlanTravelOrDetourResult({
-        plan, job, step, index: index!, invocation, activeDetour, travelJourneyId, verified, result, fact, effects, reason, checkpoint, host: this.host,
+        plan, job, step, index: index!, invocation, activeDetour, travelJourneyId,
+        planRevisedRevBefore: stepRevisedRevBefore,
+        verified, result, fact, effects, reason, checkpoint, host: this.host,
       });
       if (detourOutcome === 'continue') { advancing = true; continue; }
       if (detourOutcome === 'break') break;
       if (verified) {
         if (invocation?.mode === 'playbook') {
-          const fp = buildStallFingerprint({ playbook: invocation.playbook, params: invocation.params });
-          this.host.memoryStore.clearStall({ worldKey: this.host.activeWorldKey(), targetKey: fp.targetKey });
+          clearPlanStepStall(this.host.memoryStore, this.host.activeWorldKey(), invocation);
         }
         const retObj = asRecord(result.returned);
         const progObj = asRecord(result.progress);
@@ -769,7 +735,7 @@ export class PlanRunner {
           const zeroBlocker = buildPlanZeroProgressBlocker(tripOutcome, step);
           if (zeroBlocker) { job.planBlocker = zeroBlocker; break; }
           if (step.branch !== undefined || step.next !== undefined) {
-            if (plan.rev !== stepRevBefore) {
+            if ((plan.revisedRev ?? 1) !== stepRevisedRevBefore) {
               plan.next = index! + 1;
               advancing = true;
               continue;
@@ -795,31 +761,16 @@ export class PlanRunner {
       const retObj = asRecord(result.returned);
       let stall: UnknownRecord | null = asRecord(retObj?.stall);
       if (!verified && !job.stopping && !job.yieldRequested && !stall && invocation?.mode === 'playbook') {
-        const body = this.host.getBody();
-        const snap = this.host.getState() === C.READY ? (() => { try { return body?.snapshot?.(); } catch { return null; } })() : null;
-        const fp = buildStallFingerprint({
-          playbook: invocation.playbook,
-          params: invocation.params,
-          snapshot: snap,
-          worldRev: safeSectionRev(body),
-        });
-        const rec = this.host.memoryStore.recordStall({
+        const stallRes = recordPlanStepStall({
+          memoryStore: this.host.memoryStore,
           worldKey: this.host.activeWorldKey(),
-          ...fp,
-          reason: reason ?? 'blocked',
-          threshold: 3,
+          body: this.host.getBody(),
+          state: this.host.getState(),
+          invocation,
+          reason,
         });
-        if (rec.stalled) {
-          stall = {
-            fingerprint: rec.fingerprint,
-            targetKey: rec.targetKey,
-            count: rec.count,
-            underlyingReason: reason ?? 'blocked',
-            deferred: true,
-            deferredUntil: rec.deferredUntil,
-          };
-          reason = 'stall_deferred';
-        }
+        stall = stallRes.stall;
+        reason = stallRes.reason;
       }
       const heldObjective = job.yieldRequested && invocation?.mode === 'playbook' && checkpoint.inventoryBaseline != null;
       const requiresRevision =
@@ -854,28 +805,14 @@ export class PlanRunner {
   }
 
   publishPlan(plan: PlanRecord): void {
-    const type = (
-      {
-        [P.COMPLETED]: 'plan_finished',
-        [P.NEEDS_ATTENTION]: 'needs_attention',
-        [P.OWNER_HOLD]: 'owner_hold',
-        [P.CANCELLED]: 'plan_cancelled',
-      } as Record<string, string>
-    )[plan.state];
-    this.host.events.append(type, {
-      plan_id: plan.id,
-      plan_rev: plan.rev,
-      job_id: plan.jobId,
-      state: plan.state,
-      effects: plan.effects,
-      blocker: plan.blocker,
-      ...(plan.lastRemainingNeed ? { remaining_need: structuredClone(plan.lastRemainingNeed) } : {}),
-      ...(plan.finalSeq ? { final_event_seq: plan.finalSeq } : {}),
-    });
+    publishPlanEvent(this.host.events, plan);
   }
 
   cancelPlan(plan: PlanRecord): void {
     this.host.smeltWatch?.onPlanCancelled(plan.id);
+    this.host.enrouteDetour?.onPlanCancelled(plan.id);
+    this.host.enrouteProposals?.onPlanCancelled(plan.id);
+    plan.activeDetourTravelIndex = null;
     if (plan.state === P.COMPLETED || plan.state === P.CANCELLED) return;
     if (plan.state === P.QUEUED) {
       const idx = this.exec.jobQueue.findIndex((e) => e.job.plan === plan);

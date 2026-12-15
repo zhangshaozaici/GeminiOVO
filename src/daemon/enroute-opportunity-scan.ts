@@ -328,7 +328,9 @@ export function checkPolicyForCropPositions(
   opts: { worldProfile?: string | null; worldKey: string; dimension: string; positions: Point3[]; replant?: boolean },
 ): { allowed: true } | { allowed: false; reason: string; detail?: UnknownRecord } {
   const policy = body.blockPolicy;
-  if (!policy || typeof policy.checkWrite !== 'function') return { allowed: true };
+  if (!policy || typeof policy.checkWrite !== 'function') {
+    return { allowed: false, reason: 'unverifiable_permission' };
+  }
   const worldProfile = opts.worldProfile ?? body.profile ?? 'local';
   for (const pos of opts.positions) {
     const digV = policy.checkWrite({
