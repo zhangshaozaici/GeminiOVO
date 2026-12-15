@@ -810,6 +810,17 @@ export function buildPlanStatusSnapshot(
   const remainingNeed = plan.objective
     ? ((settled && plan.lastRemainingNeed) || computeTripRemainingNeed(plan, body, currentEpoch))
     : null;
+  const settledInterleave = plan.interleaveState?.settledSteps ?? null;
+  const interleaveSummary = plan.interleaveState
+    ? {
+        ...(plan.interleaveState.activeStepId ? { active_step_id: plan.interleaveState.activeStepId } : {}),
+        ...(plan.interleaveState.blockedStepId ? { blocked_step_id: plan.interleaveState.blockedStepId } : {}),
+        ...(plan.interleaveState.activeWatchId ? { active_watch_id: plan.interleaveState.activeWatchId } : {}),
+        settled_steps: Object.keys(plan.interleaveState.settledSteps),
+        ...(Object.keys(plan.interleaveState.partialSteps).length ? { partial_steps: plan.interleaveState.partialSteps } : {}),
+        ...(plan.interleaveState.lastDecision ? { last_decision: plan.interleaveState.lastDecision } : {}),
+      }
+    : null;
   return structuredClone({
     plan_id: plan.id,
     plan_rev: plan.rev,
@@ -823,12 +834,16 @@ export function buildPlanStatusSnapshot(
         { ...output, ...(fact ? { [fact.key]: fact.value } : {}) },
       ]),
     ),
-    remaining_tail: plan.steps.slice(plan.next).map(({ refs, mode, checkpoint, ...step }: PlanStepRecord) => step),
+    remaining_tail: plan.steps
+      .slice(plan.next)
+      .filter((s) => !settledInterleave || !Object.hasOwn(settledInterleave, s.id))
+      .map(({ refs, mode, checkpoint, ...step }: PlanStepRecord) => step),
     ...(plan.retry !== null && plan.retry !== undefined ? { retry_step: plan.steps[plan.retry]?.id ?? null } : {}),
     blocker: plan.blocker,
     ...(plan.branchState?.lastDecision ? { branch_decision: plan.branchState.lastDecision } : {}),
     ...(remainingNeed ? { remaining_need: remainingNeed } : {}),
     ...(plan.branchState ? { step_executions: { ...plan.branchState.stepCounts } } : {}),
+    ...(interleaveSummary ? { interleave: interleaveSummary } : {}),
     remaining_budget: {
       wall_ms: plan.deadlineMono == null ? budget.wallMs : Math.max(0, Math.floor(plan.deadlineMono - performance.now())),
       writes: budget.writeCalls - budget.usedWriteCalls,

@@ -205,11 +205,33 @@ export interface DaemonBodyPortLike {
       worldKey?: string | null;
       dimension?: string | null;
       pos: Point3;
+      partnerPos?: Point3 | null;
       bufferRadius?: number;
       requireAuthorized?: boolean;
       actionKind?: 'door' | 'facility' | 'mechanism' | 'container' | 'write' | 'generic';
       blockName?: string;
-    }) => { allowed: boolean; code?: string; reason?: string };
+    }) => { allowed: boolean; code?: string; reason?: string; reasonCode?: string };
+    checkContainerAccess?: (req: {
+      worldProfile?: string | null;
+      worldKey?: string | null;
+      dimension?: string | null;
+      pos: Point3;
+      partnerPos?: Point3 | null;
+      blockName?: string | null;
+      requireAuthorized?: boolean;
+    }) => { allowed: boolean; code?: string; reason?: string; reasonCode?: string };
+    checkWrite?: (req: {
+      action: 'dig' | 'place' | 'replace';
+      worldProfile?: string | null;
+      worldKey?: string | null;
+      dimension?: string | null;
+      pos: Point3;
+      partnerPos?: Point3 | null;
+      isTargetEmpty?: boolean;
+      isTargetReplaceable?: boolean;
+      allowOverwrite?: boolean;
+      allowReplaceable?: boolean;
+    }) => { allowed: boolean; code?: string; reason?: string; reasonCode?: string };
   } | null;
   autonomy?: AutonomyStackLike | null;
   autonomyAuthority?: {
@@ -433,6 +455,8 @@ export interface PlanStepRecord {
   version?: number;
   code?: string;
   silent?: boolean;
+  strict_order?: boolean;
+  after?: string[];
   timeout_s?: number;
   expect?: UnknownRecord | null;
   branch?: PlanBranchSpec;
@@ -543,10 +567,42 @@ export interface PlanFact {
   expect: UnknownRecord;
 }
 
+export interface PlanInterleaveStepRecord {
+  step_id: string;
+  status: 'completed' | 'partial';
+  interleaved: true;
+  watch_id?: string | null;
+  confirmed?: unknown;
+  remaining?: number | null;
+  reason?: string | null;
+  at: number;
+}
+
+export interface PlanInterleaveDecisionRecord {
+  blocked_step_id: string | null;
+  watch_id: string | null;
+  outcome: 'selected' | 'skipped';
+  selected_step_id?: string | null;
+  reason: string;
+  candidates?: Array<{ step_id: string; eligible: boolean; reason?: string }>;
+  at: number;
+}
+
+export interface PlanInterleaveState {
+  activeStepId: string | null;
+  blockedStepId: string | null;
+  activeWatchId: string | null;
+  settledSteps: Record<string, PlanInterleaveStepRecord>;
+  partialSteps: Record<string, PlanInterleaveStepRecord>;
+  attemptedWatchByStep: Record<string, string>;
+  lastDecision: PlanInterleaveDecisionRecord | null;
+}
+
 export interface PlanOutputEntry {
   effects?: string;
   confirmed?: unknown;
   fact?: PlanFact | null;
+  interleaved?: boolean;
   [key: string]: unknown;
 }
 
@@ -559,6 +615,7 @@ export interface PlanRecord {
   state: string;
   effects: string;
   silent?: boolean;
+  strictOrder?: boolean;
   steps: PlanStepRecord[];
   next: number;
   activeIndex: number | null;
@@ -576,6 +633,7 @@ export interface PlanRecord {
   objective?: PlanObjectiveSpec | null;
   branchState?: PlanBranchState | null;
   tripLedger?: PlanTripLedger | null;
+  interleaveState?: PlanInterleaveState | null;
   lastRemainingNeed?: PlanRemainingNeed | null;
   [key: string]: unknown;
 }
@@ -629,6 +687,9 @@ export interface JobRecord {
   scriptSourceChars?: number;
   intent?: string | null;
   reason?: string | null;
+  strictOrder?: boolean;
+  interleaved?: boolean;
+  interleaveMeta?: UnknownRecord | null;
   stepSilent?: boolean;
   reservation?: JobReservation;
   receipt?: ActionReceipt | null;

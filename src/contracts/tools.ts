@@ -22,7 +22,7 @@ const choice = (...groups: string[][]) => groups.map(required => ({ required }))
 const stepList = { type: 'array', maxItems: LIMITS.SCRIPT_PIPELINE_MAX_STEPS, items: { $ref: '#/$defs/step' } };
 const pipelineSchema = {
   type: 'object', additionalProperties: false, required: ['op'],
-  description: 'start/append/revise/resume plan.',
+  description: 'Plan ops.',
   properties: {
     op: { enum: ['start', 'append', 'revise', 'resume'] },
     steps: { ...stepList, minItems: 1 },
@@ -30,6 +30,7 @@ const pipelineSchema = {
     plan_id: planId,
     expected_rev: { type: 'integer', minimum: 1 },
     silent: { type: 'boolean' },
+    strict_order: { type: 'boolean' },
     limits: { type: 'object' },
     objective: { type: 'object' },
   },
@@ -180,6 +181,8 @@ export const MCP_TOOLS = Object.freeze([
             expect: { type: 'object' },
             inputs: { type: 'object' },
             silent: { type: 'boolean' },
+            strict_order: { type: 'boolean' },
+            after: { type: 'array' },
             branch: { type: 'object' },
             next: { type: 'string' },
           },
@@ -310,8 +313,8 @@ export function normalizePipelineExpect(expect: unknown, allowRefs = false) {
 }
 
 export function checkPipelineTail(
-  prefix: ReadonlyArray<PlanControlFlowStep>,
-  tail: ReadonlyArray<PlanControlFlowStep>,
+  prefix: ReadonlyArray<PlanControlFlowStep & { after?: ReadonlyArray<string> }>,
+  tail: ReadonlyArray<PlanControlFlowStep & { after?: ReadonlyArray<string> }>,
   opts: PlanControlFlowOptions = {},
 ) {
   const ids = new Set(prefix.map((step) => step.id));
@@ -320,6 +323,9 @@ export function checkPipelineTail(
     if (ids.has(step.id)) bad(`Duplicate or already started pipeline step "${step.id}".`);
     for (const id of step.refs ?? []) {
       if (!ids.has(id)) bad(`Step "${step.id}" references "${id}", which is not earlier in the pipeline.`);
+    }
+    for (const id of step.after ?? []) {
+      if (!ids.has(id)) bad(`Step "${step.id}" depends on "${id}", which is not earlier in the pipeline.`);
     }
     ids.add(step.id);
   }
@@ -337,6 +343,8 @@ export interface NormalizedPipelineStep {
   inputs?: Record<string, unknown>;
   branch?: PlanBranchSpec;
   next?: string;
+  strict_order?: boolean;
+  after?: string[];
   silent: boolean;
   refs: string[];
 }
@@ -344,6 +352,7 @@ export interface NormalizedPipelineStep {
 export interface NormalizedPipelineCommand {
   op: 'start' | 'append' | 'revise' | 'resume';
   silent?: boolean;
+  strict_order?: boolean;
   plan_id?: string;
   expected_rev?: number;
   steps?: NormalizedPipelineStep[];
@@ -365,20 +374,26 @@ export function normalizePipelineInvocation(args: Record<string, unknown>) {
   if (op === 'revise' && Object.hasOwn(p, 'steps')) bad('pipeline op="revise" expects "tail" (not "steps"); use op="start" or op="append" for "steps".');
   if (start && (Object.hasOwn(p, 'plan_id') || Object.hasOwn(p, 'tail'))) bad('pipeline op="start" expects "steps" (not "plan_id" or "tail"); use op="revise" or op="resume" for an existing plan.');
   if (op === 'resume' && (Object.hasOwn(p, 'steps') || Object.hasOwn(p, 'tail'))) bad('pipeline op="resume" accepts only "plan_id" and "expected_rev" (not "steps" or "tail").');
-  rejectUnknownKeys(p, start ? ['op', 'steps', 'silent', 'limits', 'objective'] :
-    ['op', 'plan_id', 'expected_rev', ...(append ? ['steps'] : op === 'revise' ? ['tail', 'limits', 'objective'] : [])], 'pipeline');
+  rejectUnknownKeys(p, start ? ['op', 'steps', 'silent', 'strict_order', 'limits', 'objective'] :
+    ['op', 'plan_id', 'expected_rev', ...(append ? ['steps'] : op === 'revise' ? ['tail', 'strict_order', 'limits', 'objective'] : [])], 'pipeline');
   let command: NormalizedPipelineCommand;
   if (!start) {
     if (typeof p.plan_id !== 'string' || !p.plan_id) bad('Invalid plan_id.');
     assertIntRange(p.expected_rev, 'expected_rev', 1, Number.MAX_SAFE_INTEGER);
     command = { op, plan_id: p.plan_id, expected_rev: p.expected_rev };
+    if (op === 'revise' && p.strict_order !== undefined) {
+      if (typeof p.strict_order !== 'boolean') bad('Invalid pipeline strict_order flag.');
+      command.strict_order = p.strict_order;
+    }
     if (op === 'revise' && p.limits !== undefined) command.limits = normalizePlanLimits(p.limits);
     if (op === 'revise' && p.objective !== undefined) command.objective = normalizePlanObjective(p.objective);
   } else {
     if (p.silent !== undefined && typeof p.silent !== 'boolean') bad('Invalid pipeline silent flag.');
+    if (p.strict_order !== undefined && typeof p.strict_order !== 'boolean') bad('Invalid pipeline strict_order flag.');
     command = {
       op,
       silent: p.silent === true,
+      ...(p.strict_order !== undefined ? { strict_order: p.strict_order } : {}),
       ...(p.limits !== undefined ? { limits: normalizePlanLimits(p.limits) } : {}),
       ...(p.objective !== undefined ? { objective: normalizePlanObjective(p.objective) } : {}),
     };
@@ -389,9 +404,18 @@ export function normalizePipelineInvocation(args: Record<string, unknown>) {
       bad(`Invalid pipeline ${listKey} length.`);
     const normalizedSteps: NormalizedPipelineStep[] = list.map((raw): NormalizedPipelineStep => {
       assertPlainObject(raw, 'step');
-      const { id, silent, code, playbook, version } = raw;
+      const { id, silent, strict_order, after, code, playbook, version } = raw;
       if (typeof id !== 'string' || !stepId.test(id)) bad('Invalid pipeline step id.');
       if (silent !== undefined && typeof silent !== 'boolean') bad('Invalid step silent flag.');
+      if (strict_order !== undefined && typeof strict_order !== 'boolean') bad('Invalid step strict_order flag.');
+      let normalizedAfter: string[] | undefined;
+      if (after !== undefined) {
+        if (!Array.isArray(after) || after.length < 1 || after.length > 8) bad(`Step "${id}".after must be an array of 1..8 step ids.`);
+        normalizedAfter = [...new Set(after.map((dep) => {
+          if (typeof dep !== 'string' || !stepId.test(dep)) bad(`Invalid step id in "${id}".after.`);
+          return dep;
+        }))];
+      }
       const isCode = Object.hasOwn(raw, 'code');
       const isPlaybook = Object.hasOwn(raw, 'playbook');
       const hasBranch = Object.hasOwn(raw, 'branch');
@@ -405,8 +429,8 @@ export function normalizePipelineInvocation(args: Record<string, unknown>) {
       rejectUnknownKeys(
         raw,
         isDecision
-          ? ['id', 'silent', 'branch']
-          : ['id', 'silent', 'expect', 'branch', 'next', ...(isCode ? ['code', 'inputs'] : ['playbook', 'params', 'version'])],
+          ? ['id', 'silent', 'strict_order', 'after', 'branch']
+          : ['id', 'silent', 'strict_order', 'after', 'expect', 'branch', 'next', ...(isCode ? ['code', 'inputs'] : ['playbook', 'params', 'version'])],
         'step',
       );
       const refs = new Set<string>();
@@ -449,6 +473,8 @@ export function normalizePipelineInvocation(args: Record<string, unknown>) {
         ...(inputs && { inputs }),
         ...(branch && { branch }),
         ...(next !== undefined && { next }),
+        ...(strict_order !== undefined && { strict_order }),
+        ...(normalizedAfter && { after: normalizedAfter }),
         silent: silent === true,
         refs: [...refs],
       };

@@ -11,6 +11,7 @@ import {
 } from '../../contracts/index.js';
 import { safeHandItem } from '../body-accessors.js';
 import type { DaemonExecutionState } from '../daemon-host.js';
+import { buildActiveInterleaveSummary } from '../interleave-scheduler.js';
 import type { FlightTraceCategory } from '../flight-recorder.js';
 import { checkProjectWait, type MemoryToolContext } from '../memory-tool-handler.js';
 import { handleOwnerSharedMemoryMessage, handleProactiveLocationEvent } from '../chat/shared-memory-chat.js';
@@ -332,6 +333,7 @@ export class StateSyncController {
     }
     services.smeltWatch.evaluateDueWatches();
     const smeltWatches = services.smeltWatch.listWatches(this.host.activeWorldKey());
+    const activeInterleave = buildActiveInterleaveSummary(execState.active);
     const out: UnknownRecord = {
       daemon_instance_id: this.host.instanceId,
       protocol_version: PROTOCOL_VERSION,
@@ -350,6 +352,7 @@ export class StateSyncController {
       ...(retainedPaused > 0 ? { retained_paused_plans: retainedPaused } : {}),
       ...(retainedPaused >= 16 ? { paused_plan_warning: `${retainedPaused} paused plans retained; call stop({ plan_id }) to clear stale plans.` } : {}),
       ...(smeltWatches.length > 0 ? { smelt_watches: smeltWatches } : {}),
+      ...(activeInterleave ? { active_interleave: activeInterleave } : {}),
       turn: this.turnSummary(),
       active_action: services.arbiter.lease?.action ?? null,
       body_dirty: services.arbiter.dirty,
