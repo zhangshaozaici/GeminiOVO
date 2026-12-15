@@ -71,6 +71,7 @@ export interface DaemonCoreOptions {
   overrideDir?: string;
   memoryDir?: string | null;
   memoryStore?: SupportServices['memoryStore'] | null;
+  sharedMemoryStore?: SupportServices['sharedMemoryStore'] | null;
 }
 
 export class DaemonCore {
@@ -99,6 +100,7 @@ export class DaemonCore {
   reflex: ReflexAdapter;
   ownerChat: SupportServices['ownerChat'];
   memoryStore: SupportServices['memoryStore'];
+  sharedMemoryStore: SupportServices['sharedMemoryStore'];
   blueprintManager: SupportServices['blueprintManager'];
   projectManager: SupportServices['projectManager'];
   missionSupervisor: ExecutionSubsystems['missionSupervisor'];
@@ -159,6 +161,7 @@ export class DaemonCore {
     overrideDir,
     memoryDir = process.env.GEMINI_OVO_MEMORY_DIR ?? null,
     memoryStore = null,
+    sharedMemoryStore = null,
   }: DaemonCoreOptions = {}) {
     this.body = body;
     this.runner = runner;
@@ -211,6 +214,7 @@ export class DaemonCore {
       trace,
       memoryDir,
       memoryStore,
+      sharedMemoryStore,
       ambientChat,
       ambientCooldownMs,
       ownerAwayThresholdMs,
@@ -239,6 +243,7 @@ export class DaemonCore {
     this.stopLatch = services.stopLatch;
     this.reflex = services.reflex;
     this.memoryStore = services.memoryStore;
+    this.sharedMemoryStore = services.sharedMemoryStore;
     this.blueprintManager = services.blueprintManager;
     this.projectManager = services.projectManager;
     this.ownerChat = services.ownerChat;
@@ -381,6 +386,7 @@ export class DaemonCore {
       execState: this.execState,
       services,
       getBody: () => this.body,
+      getOwners: () => this.owners,
       getRunner: () => this.runner,
       getCommandPolicy: () => this.commandPolicy,
       getProfile: () => this.sessionCoordinator.guard.profile,
@@ -683,6 +689,7 @@ export class DaemonCore {
     this.sessionCoordinator.wakePhaseWaiters();
     await this.runner?.close?.();
     await this.memoryStore?.flush?.();
+    await this.sharedMemoryStore?.flush?.();
     await this.metrics.flushNow(() => this.metricsSnapshot({ includeDiagnosis: false }));
     await this.trace.close();
     this.sessionCoordinator.unbindBody();

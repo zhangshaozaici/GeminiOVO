@@ -9,5 +9,7 @@ export * from './http-server.js';
 export * from './profile-store.js';
 export * from './mission-supervisor.js';
 export * from './memory-store.js';
+export * from './shared-memory-store.js';
+export * from './world-identity.js';
 export * from './project-manager.js';
 export * from './blueprint-manager.js';

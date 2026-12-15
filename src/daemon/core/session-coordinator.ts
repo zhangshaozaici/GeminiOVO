@@ -430,6 +430,7 @@ export class SessionCoordinator {
         this.host.syncProfileAnchorsAndPolicy(profile);
         const convergeWorldMemory = async () => {
           await memoryLoad;
+          await services.sharedMemoryStore?.loadIndex?.().catch(() => { /* ignore index preload error */ });
           const resolvedWorldKey = this.host.activeWorldKey(profile);
           if (resolvedWorldKey !== initialWorldKey) {
             await services.memoryStore.loadWorld(resolvedWorldKey).catch(() => {});

@@ -239,6 +239,7 @@ export type BodyDriverLike = {
   releaseControlKeys?(opts?: unknown): unknown;
   telemetry?(): UnknownRecord | null;
   getWorldFingerprint?(): string | null;
+  getWorldIdentity?(): { hashedSeed?: string | null; levelId?: string | null; lanMotd?: string | null; spawnPos?: Point3D | null; ambiguous?: boolean } | null;
   tacticalFrame?(): UnknownRecord | null;
   readinessState?(): string;
   snapshot(): BodySnapshotLike;
