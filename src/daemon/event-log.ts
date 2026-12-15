@@ -230,6 +230,16 @@ export class EventLog {
       this.waiters.set(wake,{ cancel: abort, matches }); signal?.addEventListener('abort',abort,{ once:true });
     });
   }
+  purgeMatching(predicate: (event: DaemonEventRecord) => boolean): number {
+    let removed = 0;
+    for (let idx = this.rows.length - 1; idx >= 0; idx--) {
+      if (predicate(this.rows[idx].event)) {
+        this.rows.splice(idx, 1);
+        removed++;
+      }
+    }
+    return removed;
+  }
   stats() { return { appended:this.appended,folded:this.folded,dropped:this.dropped,retained:this.rows.length }; }
   close() { for (const entry of this.waiters.values()) entry.cancel(); this.queryListeners.clear(); }
 }

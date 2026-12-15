@@ -139,6 +139,19 @@ export function createSupportServices(host: SupportWiringHost): SupportServices 
     isDisconnecting: host.isDisconnecting,
     sharedMemoryStore,
   });
+  sharedMemoryStore.onForget((evt) => {
+    sharedMemoryCurator.purgeForgotten(evt);
+    events.purgeMatching((ev) => {
+      if (ev.type !== 'world_moment') return false;
+      const evWorld = typeof ev.world_scope_key === 'string' ? ev.world_scope_key : null;
+      const evOwner = typeof ev.owner_key === 'string' ? ev.owner_key : null;
+      if (evWorld && evWorld !== evt.worldScopeKey) return false;
+      if (evOwner && evOwner !== evt.ownerKey) return false;
+      const memId = typeof ev.memory_id === 'string' ? ev.memory_id : null;
+      const evHash = typeof ev.evidence_hash === 'string' ? ev.evidence_hash.toLowerCase() : null;
+      return Boolean((memId && evt.ids.includes(memId)) || (evHash && evt.evidenceHashes.includes(evHash)));
+    });
+  });
   const worldProtectionStore = new WorldProtectionStore({ dir: memoryStore.dir });
   const ownerProposals = new OwnerProposalManager();
   const blueprintManager = new BlueprintManager({ baseDir: memoryStore.dir });

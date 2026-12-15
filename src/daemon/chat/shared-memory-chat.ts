@@ -11,11 +11,19 @@ const REMEMBER_ZH_RE = /^(?:(?:请|麻烦|拜托|你|帮我|给我)\s*)*(?:记�
 const REMEMBER_EN_RE = /^(?:please\s+)?remember(?:\s+that)?[:,\s]+(.+)$/i;
 const RECALL_ZH_RE = /(?:还记得|你记得|记不记得|有没有记|记得.+[吗么呢?？])/;
 const RECALL_EN_RE = /(?:do you remember|remember when|what did i tell you|recall\b)/i;
-const FORGET_GUARD_RE = /^(?:别记|不要记|忘掉|忘记|删掉|forget\b)/i;
+const SELF_FORGOT_ZH_RE = /^我(?:刚才|刚刚|好像|似乎|不小心|居然|竟然|又)?(?:忘记|忘掉|忘了)/;
+const FORGET_ZH_DIRECT_RE =
+  /^(?:(?:请|麻烦|拜托|你|帮我|给我)\s*)*(?:忘掉|忘记|删掉|删除|清除|别再记(?:得)?|不要再记(?:得)?|不要记得|别记得|别再提(?:起)?)[：:，,\s]*(.+)$/;
+const FORGET_ZH_BA_RE =
+  /^(?:(?:请|麻烦|拜托|你|帮我|给我)\s*)*把\s*(.+?)\s*(?:忘掉|忘记|删掉|删除|清除)(?:吧|了|掉)?[。！!？?]*$/;
+const FORGET_EN_RE =
+  /^(?:please\s+)?(?:forget(?:\s+about)?|delete\s+(?:the\s+)?memory(?:\s+of|\s+about)?|remove\s+(?:the\s+)?memory(?:\s+of|\s+about)?)[:,\s]+(.+)$/i;
+const EXPLICIT_ID_PREFIX_RE = /^(?:id|编号|记录\s*id)\s*[：:=]?\s*([a-z0-9_-]{2,64})$/i;
 
 export type OwnerMemoryIntent =
   | { kind: 'remember'; content: string }
   | { kind: 'recall'; query: string }
+  | { kind: 'forget'; target: string; explicitId: string | null }
   | null;
 
 function extractRecallQuery(text: string): string {
@@ -27,9 +35,46 @@ function extractRecallQuery(text: string): string {
   return cleaned || text.trim();
 }
 
+function extractForgetTarget(rawTarget: string): { target: string; explicitId: string | null } {
+  const stripped = rawTarget
+    .replace(/[。！!？?]+$/g, '')
+    .replace(/(?:吧|呀|啊|哦|呢)$/g, '')
+    .trim();
+  const idMatch = EXPLICIT_ID_PREFIX_RE.exec(stripped);
+  if (idMatch && idMatch[1]) {
+    return { target: idMatch[1].trim(), explicitId: idMatch[1].trim() };
+  }
+  const cleaned = stripped
+    .replace(/^(?:关于|有关|那条|这条|那件|这件|那个|这个|记录|记忆|回忆)\s*/g, '')
+    .replace(/^(?:关于|有关)\s*/g, '')
+    .replace(/(?:的那条|的这条|的那件|的这件|那件事|这件事|那条|这条|的记忆|的回忆|的记录|的事|记忆|回忆|记录)+$/g, '')
+    .replace(/\b(?:the\s+memory\s+of|the\s+memory\s+about|memory\s+of|memory\s+about)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return { target: cleaned || stripped, explicitId: null };
+}
+
 function parseOwnerSharedMemoryIntent(text: string): OwnerMemoryIntent {
   const clean = text.trim();
-  if (!clean || FORGET_GUARD_RE.test(clean)) return null;
+  if (!clean) return null;
+
+  if (!SELF_FORGOT_ZH_RE.test(clean)) {
+    const zhBa = FORGET_ZH_BA_RE.exec(clean);
+    if (zhBa && zhBa[1]?.trim()) {
+      const parsed = extractForgetTarget(zhBa[1]);
+      if (parsed.target) return { kind: 'forget', ...parsed };
+    }
+    const zhForget = FORGET_ZH_DIRECT_RE.exec(clean);
+    if (zhForget && zhForget[1]?.trim()) {
+      const parsed = extractForgetTarget(zhForget[1]);
+      if (parsed.target) return { kind: 'forget', ...parsed };
+    }
+    const enForget = FORGET_EN_RE.exec(clean);
+    if (enForget && enForget[1]?.trim()) {
+      const parsed = extractForgetTarget(enForget[1]);
+      if (parsed.target) return { kind: 'forget', ...parsed };
+    }
+  }
 
   const zhRem = REMEMBER_ZH_RE.exec(clean);
   if (zhRem && zhRem[1]?.trim()) {
@@ -89,9 +134,9 @@ export function handleOwnerSharedMemoryMessage({
       reason: world.reason ?? 'unknown_world_identity',
       message: world.message ?? '当前存档归属不明确，已暂停共同记忆读写。',
     };
-    return intent.kind === 'remember'
-      ? { memory_action: refused }
-      : { memory_recall: { ...refused, snippets: [] } };
+    return intent.kind === 'recall'
+      ? { memory_recall: { ...refused, snippets: [] } }
+      : { memory_action: refused };
   }
 
   const ownerRes = resolveScopedOwner(owners, {
@@ -100,13 +145,29 @@ export function handleOwnerSharedMemoryMessage({
   });
   if (!ownerRes.ok) {
     const refused = { status: 'refused', reason: ownerRes.reason, message: ownerRes.message };
-    return intent.kind === 'remember'
-      ? { memory_action: refused }
-      : { memory_recall: { ...refused, snippets: [] } };
+    return intent.kind === 'recall'
+      ? { memory_recall: { ...refused, snippets: [] } }
+      : { memory_action: refused };
   }
 
   const pos = safeCurrentPos(memoryCtx);
   const dimension = safeBodyDimension(memoryCtx.getBody?.());
+
+  if (intent.kind === 'forget') {
+    const forgot = store.forgetScopedSync({
+      worldScopeKey: world.scopeKey,
+      ownerKey: ownerRes.owner.ownerKey,
+      id: intent.explicitId,
+      query: intent.explicitId ? null : intent.target,
+    });
+    return {
+      memory_action: {
+        ...forgot,
+        world_scope_key: world.scopeKey,
+        owner_key: ownerRes.owner.ownerKey,
+      },
+    };
+  }
 
   if (intent.kind === 'remember') {
     // Chat text alone has zero verified co-participation proof -> strictly `owner_told`.
@@ -120,6 +181,17 @@ export function handleOwnerSharedMemoryMessage({
       pos,
       evidence: null,
     });
+    if (!saved.ok) {
+      return {
+        memory_action: {
+          status: 'skipped',
+          reason: saved.reason,
+          id: saved.id,
+          world_scope_key: world.scopeKey,
+          owner_key: ownerRes.owner.ownerKey,
+        },
+      };
+    }
     const sig = worldSignatureFromIdentity(world);
     if (sig) store.recordWorldSignatureSync(sig);
     return {

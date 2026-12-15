@@ -6,7 +6,7 @@ import {
   isValidPoint,
 } from '../contracts/index.js';
 import { safeBodyDimension, safeBodyPos } from './body-accessors.js';
-import type { SharedMemoryStore } from './shared-memory-store.js';
+import type { SharedMemoryForgottenEvent, SharedMemoryStore } from './shared-memory-store.js';
 import {
   resolveScopedOwner,
   resolveScopedWorld,
@@ -237,6 +237,28 @@ export class SharedMemoryCurator {
     this.pickups.clear();
     this.inventory = null;
     this.gain = null;
+  }
+
+  purgeForgotten(event: SharedMemoryForgottenEvent): number {
+    if (event.evidenceHashes.length === 0) return 0;
+    const hashSet = new Set(event.evidenceHashes.map((h) => h.toLowerCase()));
+    let removed = 0;
+    for (const [entityId, pickup] of this.pickups) {
+      const { spawn } = pickup;
+      const count = pickup.countKnown === false ? 0 : (pickup.count ?? 0);
+      if (!(count > 0)) continue;
+      const dropToken = spawn?.uuid
+        ? `uuid-${spawn.uuid}`
+        : spawn && spawn.spawnSeq !== null
+          ? `spawn-${spawn.spawnSeq}`
+          : `ent-${pickup.entityId}-inv-${pickup.inventorySeq}`;
+      const evidenceKey = `gift:${event.ownerKey}:${bareName(pickup.item)}:${count}:${dropToken}`;
+      if (hashSet.has(sha256Hex(evidenceKey))) {
+        this.pickups.delete(entityId);
+        removed++;
+      }
+    }
+    return removed;
   }
 
   private pruneOffers(now: number): void {

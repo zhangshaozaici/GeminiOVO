@@ -267,6 +267,9 @@ export async function handleMemoryCall(
     });
   }
   if (action === 'forget') {
+    if (asString(args.scope) === 'shared') {
+      return handleSharedMemoryCall(ctx, 'forget', args, profile);
+    }
     return ctx.memoryStore.forget({
       worldKey,
       profile,
