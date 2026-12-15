@@ -3,8 +3,16 @@ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
+  normalizePrivateChestRule,
+  normalizePublicFacilityPurpose,
+  normalizePublicFacilityRule,
   normalizeWorldProtectionZone,
   type IntPoint3,
+  type PrivateChestRule,
+  type PrivateChestRuleInput,
+  type PublicFacilityPurpose,
+  type PublicFacilityRule,
+  type PublicFacilityRuleInput,
   type WorldProtectionZone,
   type WorldProtectionZoneInput,
 } from '../policy/index.js';
@@ -27,6 +35,7 @@ export interface ProtectionZoneDraft {
   down: number;
   up: number;
   facilities: string[];
+  facilityRules: PublicFacilityRuleInput[];
 }
 
 export interface BuildProtectionDraftInput {
@@ -60,6 +69,8 @@ interface WorldProtectionFileDoc {
   worldKey: string;
   updatedAt: number;
   zones: WorldProtectionZone[];
+  facilities: PublicFacilityRule[];
+  privateChests: PrivateChestRule[];
 }
 
 function toIntPoint(raw: unknown): IntPoint3 | null {
@@ -83,12 +94,36 @@ function nonNegInt(raw: unknown): number | null {
   return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 && raw <= MAX_ZONE_RADIUS ? raw : null;
 }
 
-function normalizeFacilities(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .map((entry) => (typeof entry === 'string' ? entry.trim() : ''))
-    .filter(Boolean)
-    .slice(0, 12);
+function normalizeFacilities(raw: unknown, dimension: string): { labels: string[]; rules: PublicFacilityRuleInput[] } {
+  if (!Array.isArray(raw)) return { labels: [], rules: [] };
+  const labels: string[] = [];
+  const rules: PublicFacilityRuleInput[] = [];
+  for (const entry of raw.slice(0, 16)) {
+    if (typeof entry === 'string') {
+      const clean = entry.trim();
+      if (clean) labels.push(clean);
+      continue;
+    }
+    const rec = asRecord(entry);
+    if (!rec) continue;
+    const pos = toIntPoint(rec.pos);
+    const purpose = normalizePublicFacilityPurpose(rec.purpose ?? rec.kind);
+    const label = asString(rec.label)?.trim() || (purpose ?? '公用设施');
+    if (label) labels.push(label);
+    if (pos && purpose) {
+      const partnerPos = toIntPoint(rec.partnerPos);
+      rules.push({
+        id: asString(rec.id)?.trim() || `fac_${dimension}_${pos.x}_${pos.y}_${pos.z}`,
+        dimension: asString(rec.dimension)?.trim() || dimension,
+        label,
+        pos,
+        ...(partnerPos ? { partnerPos } : {}),
+        purpose,
+        ...(asString(rec.blockName)?.trim() ? { blockName: asString(rec.blockName)!.trim() } : {}),
+      });
+    }
+  }
+  return { labels: labels.slice(0, 12), rules };
 }
 
 function safeFileName(worldKey: string): string {
@@ -114,7 +149,7 @@ export function buildProtectionZoneDraft(input: BuildProtectionDraftInput = {}):
   }
   const dimension = asString(input.dimension)?.trim() || 'overworld';
   const label = asString(input.label)?.trim() || '家';
-  const facilities = normalizeFacilities(input.facilities);
+  const { labels: facilities, rules: facilityRules } = normalizeFacilities(input.facilities, dimension);
 
   const rawA = input.cornerA ?? input.min;
   const rawB = input.cornerB ?? input.max;
@@ -179,6 +214,7 @@ export function buildProtectionZoneDraft(input: BuildProtectionDraftInput = {}):
         down: center.y - min.y,
         up: max.y - center.y,
         facilities,
+        facilityRules,
       },
     };
   }
@@ -252,6 +288,7 @@ export function buildProtectionZoneDraft(input: BuildProtectionDraftInput = {}):
       down: relDown,
       up: relUp,
       facilities,
+      facilityRules,
     },
   };
 }
@@ -308,8 +345,25 @@ export function parseInGameHomeOrProtectionRequest(
   };
 }
 
+export function formatFacilityProposalRecap(label: string, purpose: PublicFacilityPurpose): string {
+  const purposeLabel =
+    purpose === 'furnace' || purpose === 'smelt'
+      ? '熔炼'
+      : purpose === 'storage' || purpose === 'dropoff'
+        ? '公用存取/收货'
+        : purpose === 'craft' || purpose === 'crafting_table'
+          ? '合成'
+          : purpose;
+  return `公用设施提议（${label}）：按指定位置放行${purposeLabel}用途，不改变本机禁令或区内其他容器限制。请主人回复确认或取消。`;
+}
+
+export function formatPrivateChestProposalRecap(label: string, hasPartner: boolean): string {
+  const scopeLabel = hasPartner ? '该双箱（两侧视为同一容器）' : '该箱子';
+  return `私人箱子提议（${label}）：将${scopeLabel}设为私人箱子，禁止打开、查看、取放和快速转移，优先于公用许可。请主人回复确认或取消。`;
+}
+
 /**
- * Persists owner-confirmed world protection zones per `(worldKey, dimension)`.
+ * Persists owner-confirmed world protection zones, public facilities, and private chests per `(worldKey, dimension)`.
  * Strictly isolated from local `~/.gemini-ovo/profiles.json`.
  */
 export class WorldProtectionStore {
@@ -323,6 +377,22 @@ export class WorldProtectionStore {
 
   private filePath(worldKey: string): string {
     return join(this.dir, safeFileName(worldKey));
+  }
+
+  private ensureDoc(worldKey: string): WorldProtectionFileDoc {
+    let doc = this.docs.get(worldKey);
+    if (!doc) {
+      doc = {
+        schemaVersion: WORLD_PROTECTION_SCHEMA_VERSION,
+        worldKey,
+        updatedAt: Date.now(),
+        zones: [],
+        facilities: [],
+        privateChests: [],
+      };
+      this.docs.set(worldKey, doc);
+    }
+    return doc;
   }
 
   async loadWorld(worldKey: string): Promise<WorldProtectionZone[]> {
@@ -343,20 +413,35 @@ export class WorldProtectionStore {
           /* skip malformed persisted protection zone entry */
         }
       }
+      const rawFacilities = Array.isArray(parsed?.facilities) ? parsed.facilities : [];
+      const facilities: PublicFacilityRule[] = [];
+      for (const item of rawFacilities) {
+        try {
+          facilities.push(normalizePublicFacilityRule(item as PublicFacilityRuleInput));
+        } catch {
+          /* skip malformed persisted public facility entry */
+        }
+      }
+      const rawPrivate = Array.isArray(parsed?.privateChests) ? parsed.privateChests : [];
+      const privateChests: PrivateChestRule[] = [];
+      for (const item of rawPrivate) {
+        try {
+          privateChests.push(normalizePrivateChestRule(item as PrivateChestRuleInput));
+        } catch {
+          /* skip malformed persisted private chest entry */
+        }
+      }
       this.docs.set(clean, {
         schemaVersion: WORLD_PROTECTION_SCHEMA_VERSION,
         worldKey: clean,
         updatedAt: asNumber(parsed?.updatedAt) ?? Date.now(),
         zones,
+        facilities,
+        privateChests,
       });
     } catch {
       /* missing or unreadable file initializes empty world protection doc */
-      this.docs.set(clean, {
-        schemaVersion: WORLD_PROTECTION_SCHEMA_VERSION,
-        worldKey: clean,
-        updatedAt: Date.now(),
-        zones: [],
-      });
+      this.ensureDoc(clean);
     }
     return this.listZones(clean);
   }
@@ -374,14 +459,34 @@ export class WorldProtectionStore {
       }));
   }
 
+  listFacilities(worldKey: string, { dimension = null }: { dimension?: string | null } = {}): PublicFacilityRule[] {
+    const doc = this.docs.get(worldKey);
+    if (!doc) return [];
+    return doc.facilities
+      .filter((f) => f.worldKey === worldKey && (!dimension || f.dimension === dimension))
+      .map((f) => ({
+        ...f,
+        pos: { ...f.pos },
+        ...(f.partnerPos ? { partnerPos: { ...f.partnerPos } } : {}),
+      }));
+  }
+
+  listPrivateChests(worldKey: string, { dimension = null }: { dimension?: string | null } = {}): PrivateChestRule[] {
+    const doc = this.docs.get(worldKey);
+    if (!doc) return [];
+    return doc.privateChests
+      .filter((c) => c.worldKey === worldKey && (!dimension || c.dimension === dimension))
+      .map((c) => ({
+        ...c,
+        pos: { ...c.pos },
+        ...(c.partnerPos ? { partnerPos: { ...c.partnerPos } } : {}),
+      }));
+  }
+
   upsertZoneSync(worldKey: string, zoneInput: WorldProtectionZoneInput): { zone: WorldProtectionZone; persist: Promise<void> } {
     const clean = typeof worldKey === 'string' && worldKey.trim() ? worldKey.trim() : '';
     const zone = normalizeWorldProtectionZone({ ...zoneInput, worldKey: clean });
-    let doc = this.docs.get(clean);
-    if (!doc) {
-      doc = { schemaVersion: WORLD_PROTECTION_SCHEMA_VERSION, worldKey: clean, updatedAt: Date.now(), zones: [] };
-      this.docs.set(clean, doc);
-    }
+    const doc = this.ensureDoc(clean);
     const idx = doc.zones.findIndex((z) => z.id === zone.id);
     if (idx >= 0) doc.zones[idx] = zone;
     else doc.zones.push(zone);
@@ -406,6 +511,44 @@ export class WorldProtectionStore {
     return zone;
   }
 
+  upsertFacilitySync(worldKey: string, facilityInput: PublicFacilityRuleInput): { facility: PublicFacilityRule; persist: Promise<void> } {
+    const clean = typeof worldKey === 'string' && worldKey.trim() ? worldKey.trim() : '';
+    const facility = normalizePublicFacilityRule({ ...facilityInput, worldKey: clean });
+    const doc = this.ensureDoc(clean);
+    const idx = doc.facilities.findIndex((f) => f.id === facility.id);
+    if (idx >= 0) doc.facilities[idx] = facility;
+    else doc.facilities.push(facility);
+    doc.updatedAt = Date.now();
+    const persist = this.persistDoc(clean, doc);
+    return {
+      facility: {
+        ...facility,
+        pos: { ...facility.pos },
+        ...(facility.partnerPos ? { partnerPos: { ...facility.partnerPos } } : {}),
+      },
+      persist,
+    };
+  }
+
+  upsertPrivateChestSync(worldKey: string, chestInput: PrivateChestRuleInput): { chest: PrivateChestRule; persist: Promise<void> } {
+    const clean = typeof worldKey === 'string' && worldKey.trim() ? worldKey.trim() : '';
+    const chest = normalizePrivateChestRule({ ...chestInput, worldKey: clean });
+    const doc = this.ensureDoc(clean);
+    const idx = doc.privateChests.findIndex((c) => c.id === chest.id);
+    if (idx >= 0) doc.privateChests[idx] = chest;
+    else doc.privateChests.push(chest);
+    doc.updatedAt = Date.now();
+    const persist = this.persistDoc(clean, doc);
+    return {
+      chest: {
+        ...chest,
+        pos: { ...chest.pos },
+        ...(chest.partnerPos ? { partnerPos: { ...chest.partnerPos } } : {}),
+      },
+      persist,
+    };
+  }
+
   private persistDoc(worldKey: string, doc: WorldProtectionFileDoc): Promise<void> {
     const payload: UnknownRecord = {
       schemaVersion: WORLD_PROTECTION_SCHEMA_VERSION,
@@ -416,6 +559,16 @@ export class WorldProtectionStore {
         min: { ...z.min },
         max: { ...z.max },
         ...(z.center ? { center: { ...z.center } } : {}),
+      })),
+      facilities: doc.facilities.map((f) => ({
+        ...f,
+        pos: { ...f.pos },
+        ...(f.partnerPos ? { partnerPos: { ...f.partnerPos } } : {}),
+      })),
+      privateChests: doc.privateChests.map((c) => ({
+        ...c,
+        pos: { ...c.pos },
+        ...(c.partnerPos ? { partnerPos: { ...c.partnerPos } } : {}),
       })),
     };
     const filePath = this.filePath(worldKey);

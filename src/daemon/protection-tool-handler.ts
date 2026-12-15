@@ -1,11 +1,22 @@
 import { ContractError, ERROR_CODES as E } from '../contracts/index.js';
-import type { IntPoint3, WorldProtectionZone, WorldProtectionZoneInput } from '../policy/index.js';
+import {
+  normalizePublicFacilityPurpose,
+  ruleMatchesPositions,
+  type IntPoint3,
+  type PrivateChestRule,
+  type PrivateChestRuleInput,
+  type PublicFacilityRule,
+  type PublicFacilityRuleInput,
+  type WorldProtectionZone,
+  type WorldProtectionZoneInput,
+} from '../policy/index.js';
 import { safeBodyDimension, safeBodyPos } from './body-accessors.js';
 import type { EventLog } from './event-log.js';
 import type { MemoryStore } from './memory-store.js';
 import type { OwnerProposalManager, OwnerProposalRecord } from './owner-proposals.js';
 import { bad } from './receipt-projector.js';
 import {
+  asNumber,
   asRecord,
   asString,
   type DaemonBodyPortLike,
@@ -16,6 +27,8 @@ import {
 import { resolveWorldScope, type WorldScopeResolution } from './world-key.js';
 import {
   buildProtectionZoneDraft,
+  formatFacilityProposalRecap,
+  formatPrivateChestProposalRecap,
   formatRelativeProtectionRecap,
   parseInGameHomeOrProtectionRequest,
   type BuildProtectionDraftInput,
@@ -38,12 +51,119 @@ export interface ProtectionHandlerContext {
 interface PolicyWithWorldZones {
   setWorldScope?: (scope: { worldKey: string | null; verified?: boolean }) => void;
   setWorldProtectionZones?: (zones: readonly WorldProtectionZoneInput[]) => void;
+  setPublicFacilities?: (facilities: readonly PublicFacilityRuleInput[]) => void;
+  setPrivateChests?: (chests: readonly PrivateChestRuleInput[]) => void;
+  isPrivateContainer?: (req: {
+    worldKey?: string | null;
+    dimension: unknown;
+    pos: IntPoint3;
+    partnerPos?: IntPoint3 | null;
+  }) => PrivateChestRule | null;
 }
 
 function asWorldZonePolicy(raw: unknown): PolicyWithWorldZones | null {
   if (!raw || typeof raw !== 'object') return null;
   const rec = raw as PolicyWithWorldZones;
   return typeof rec.setWorldScope === 'function' && typeof rec.setWorldProtectionZones === 'function' ? rec : null;
+}
+
+function toIntPoint3(raw: unknown): IntPoint3 | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const x = asNumber(rec.x);
+  const y = asNumber(rec.y);
+  const z = asNumber(rec.z);
+  if (x === undefined || y === undefined || z === undefined) return null;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
+  return { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) };
+}
+
+function collectPolicies(body: DaemonBodyPortLike | null | undefined): Set<PolicyWithWorldZones> {
+  const policies = new Set<PolicyWithWorldZones>();
+  const bodyPolicy = asWorldZonePolicy(body?.blockPolicy);
+  if (bodyPolicy) policies.add(bodyPolicy);
+  const driverRec = asRecord(body?.driver);
+  const driverPolicy = asWorldZonePolicy(driverRec?.blockPolicy);
+  if (driverPolicy) policies.add(driverPolicy);
+  const navPolicy = asWorldZonePolicy(asRecord(driverRec?.navigationPort)?.blockPolicy);
+  if (navPolicy) policies.add(navPolicy);
+  return policies;
+}
+
+function purgeLiveCachesAndRevokedWindow(
+  ctx: ProtectionHandlerContext,
+  worldKey: string,
+  privateChests: readonly PrivateChestRule[],
+): void {
+  if (privateChests.length === 0) return;
+  const body = ctx.getBody?.();
+  const driverRec = asRecord(body?.driver);
+  const epoch = ctx.getEpoch();
+  const cms = new Set<UnknownRecord>();
+  const bodyCm = asRecord(body?.containerMemory);
+  if (bodyCm) cms.add(bodyCm);
+  const driverCm = asRecord(driverRec?.containerMemory);
+  if (driverCm) cms.add(driverCm);
+  for (const cm of cms) {
+    const invalidate = typeof cm.invalidatePos === 'function'
+      ? (cm.invalidatePos as (arg: UnknownRecord) => unknown).bind(cm)
+      : null;
+    if (!invalidate) continue;
+    for (const chest of privateChests) {
+      invalidate({ epoch, dimension: chest.dimension, pos: chest.pos });
+      if (chest.partnerPos) invalidate({ epoch, dimension: chest.dimension, pos: chest.partnerPos });
+    }
+  }
+  ctx.memoryStore.purgeContainersMatching(worldKey, (rec) => {
+    const pos = toIntPoint3(rec.pos);
+    if (!pos) return false;
+    const partnerPos = toIntPoint3(rec.partnerPos);
+    return privateChests.some((c) => ruleMatchesPositions(c, worldKey, rec.dimension, pos, partnerPos));
+  });
+  // If an open container window matches any newly-designated private chest, close it safely right away.
+  const sessionRec = asRecord(driverRec?.session);
+  const botRec = asRecord(sessionRec?.bot);
+  const currentWindow = botRec?.currentWindow;
+  const lastOpened = asRecord(sessionRec?.lastOpenedContainer);
+  const openedPos = toIntPoint3(lastOpened?.pos);
+  if (currentWindow && openedPos) {
+    const openedDim = asString(lastOpened?.dimension) ?? asString(asRecord(botRec?.game)?.dimension) ?? 'overworld';
+    const openedPartner = toIntPoint3(lastOpened?.partnerPos);
+    const revoked = privateChests.some((c) => ruleMatchesPositions(c, worldKey, openedDim, openedPos, openedPartner));
+    if (revoked && typeof driverRec?.closeWindowSafely === 'function') {
+      (driverRec.closeWindowSafely as (s: unknown, b: unknown, w: unknown) => boolean)(sessionRec, botRec, currentWindow);
+      if (sessionRec) sessionRec.lastOpenedContainer = null;
+    }
+  }
+}
+
+export function isPrivateContainerInWorld(
+  ctx: ProtectionHandlerContext,
+  {
+    worldKey,
+    dimension,
+    pos,
+    partnerPos = null,
+  }: { worldKey?: string | null; dimension: string; pos: unknown; partnerPos?: unknown },
+): boolean {
+  const cleanPos = toIntPoint3(pos);
+  if (!cleanPos) return false;
+  const cleanPartner = toIntPoint3(partnerPos);
+  const scope = activeWorldScope(ctx, ctx.getProfile(), worldKey ?? null);
+  const effectiveKey = scope.verified ? scope.worldKey : (worldKey ?? null);
+  if (effectiveKey && ctx.worldProtectionStore) {
+    const chests = ctx.worldProtectionStore.listPrivateChests(effectiveKey, { dimension });
+    if (chests.some((c) => ruleMatchesPositions(c, effectiveKey, dimension, cleanPos, cleanPartner))) {
+      return true;
+    }
+  }
+  const policies = collectPolicies(ctx.getBody?.());
+  for (const policy of policies) {
+    if (policy.isPrivateContainer?.({ worldKey: effectiveKey ?? undefined, dimension, pos: cleanPos, partnerPos: cleanPartner })) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function resolveCanonicalOwnerKey(
@@ -123,21 +243,27 @@ export function syncWorldProtectionPolicy(
   profile: unknown = ctx.getProfile(),
 ): WorldScopeResolution {
   const scope = activeWorldScope(ctx, profile);
-  const body = ctx.getBody?.();
-  const policies = new Set<PolicyWithWorldZones>();
-  const bodyPolicy = asWorldZonePolicy(body?.blockPolicy);
-  if (bodyPolicy) policies.add(bodyPolicy);
-  const driverPolicy = asWorldZonePolicy(asRecord(body?.driver)?.blockPolicy);
-  if (driverPolicy) policies.add(driverPolicy);
-  if (policies.size === 0) return scope;
-
+  const policies = collectPolicies(ctx.getBody?.());
   const zones: WorldProtectionZone[] =
     scope.verified && ctx.worldProtectionStore
       ? ctx.worldProtectionStore.listZones(scope.worldKey)
       : [];
+  const facilities: PublicFacilityRule[] =
+    scope.verified && ctx.worldProtectionStore
+      ? ctx.worldProtectionStore.listFacilities(scope.worldKey)
+      : [];
+  const privateChests: PrivateChestRule[] =
+    scope.verified && ctx.worldProtectionStore
+      ? ctx.worldProtectionStore.listPrivateChests(scope.worldKey)
+      : [];
   for (const policy of policies) {
     policy.setWorldScope?.({ worldKey: scope.verified ? scope.worldKey : null, verified: scope.verified });
     policy.setWorldProtectionZones?.(zones);
+    policy.setPublicFacilities?.(facilities);
+    policy.setPrivateChests?.(privateChests);
+  }
+  if (scope.verified && privateChests.length > 0) {
+    purgeLiveCachesAndRevokedWindow(ctx, scope.worldKey, privateChests);
   }
   return scope;
 }
@@ -208,6 +334,7 @@ function createPendingZoneProposal(
         max: draft.max,
         center: draft.center,
       },
+      ...(draft.facilityRules.length > 0 ? { facilities: draft.facilityRules } : {}),
     },
   });
   ctx.events.append('proposal_created', {
@@ -280,6 +407,8 @@ export async function handleProtectionMemoryAction(ctx: ProtectionHandlerContext
         world_verified: false,
         dimension: requestedDim ?? liveDim,
         zones: [],
+        facilities: [],
+        privateChests: [],
         pending: [],
       };
     }
@@ -288,12 +417,16 @@ export async function handleProtectionMemoryAction(ctx: ProtectionHandlerContext
       syncWorldProtectionPolicy(ctx, profile);
     }
     const zones = ctx.worldProtectionStore?.listZones(scope.worldKey, { dimension: requestedDim }) ?? [];
+    const facilities = ctx.worldProtectionStore?.listFacilities(scope.worldKey, { dimension: requestedDim }) ?? [];
+    const privateChests = ctx.worldProtectionStore?.listPrivateChests(scope.worldKey, { dimension: requestedDim }) ?? [];
     const pending = ctx.ownerProposals?.listPending().filter((p) => p.worldKey === scope.worldKey) ?? [];
     return {
       worldKey: scope.worldKey,
       world_verified: true,
       dimension: requestedDim ?? liveDim,
       zones,
+      facilities,
+      privateChests,
       pending,
     };
   }
@@ -336,6 +469,147 @@ export async function handleProtectionMemoryAction(ctx: ProtectionHandlerContext
     });
   }
 
+  if (op === 'propose_facility') {
+    if (!ctx.ownerProposals) bad('Proposal manager is unavailable.');
+    if (!scope.verified) {
+      return {
+        status: 'blocked',
+        reason: 'world_unverified',
+        message: '当前存档归属未确认，不能套用或激活公用设施许可。',
+      };
+    }
+    const ownerRes = resolveTargetOwner(ctx.getOwners?.(), asString(args.player)?.trim() || null);
+    if (!ownerRes.ok) {
+      return { status: 'needs_clarification', reason: ownerRes.reason, message: ownerRes.message };
+    }
+    const meta = asRecord(args.meta) ?? {};
+    const pos = toIntPoint3(args.pos ?? meta.pos);
+    const partnerPos = toIntPoint3(meta.partnerPos);
+    const purpose = normalizePublicFacilityPurpose(args.kind ?? meta.purpose ?? meta.kind);
+    if (!pos || !purpose) {
+      return {
+        status: 'needs_clarification',
+        reason: !pos ? 'missing_pos' : 'invalid_purpose',
+        message: '公用设施提议需要明确的整数坐标和用途（如 furnace/storage/dropoff/craft）。',
+      };
+    }
+    const dim = requestedDim ?? liveDim;
+    const label = asString(args.label)?.trim() || asString(meta.label)?.trim() || purpose;
+    const id = asString(args.id)?.trim() || asString(args.key)?.trim() || `fac_${dim}_${pos.x}_${pos.y}_${pos.z}`;
+    const recap = formatFacilityProposalRecap(label, purpose);
+    const { proposal, superseded } = ctx.ownerProposals.propose({
+      ownerKey: ownerRes.ownerKey,
+      ownerName: ownerRes.ownerName,
+      worldKey: scope.worldKey,
+      worldVerified: scope.verified,
+      dimension: dim,
+      epoch: ctx.getEpoch(),
+      kind: 'facility',
+      subject: `公用设施:${label}`,
+      summary: recap,
+      payload: {
+        facility: {
+          id,
+          worldKey: scope.worldKey,
+          dimension: dim,
+          label,
+          pos,
+          ...(partnerPos ? { partnerPos } : {}),
+          purpose,
+          ...(asString(meta.blockName)?.trim() ? { blockName: asString(meta.blockName)!.trim() } : {}),
+        },
+      },
+    });
+    ctx.events.append('proposal_created', {
+      proposal_id: proposal.id,
+      kind: proposal.kind,
+      subject: proposal.subject,
+      recap,
+      world_key: scope.worldKey,
+      dimension: dim,
+      owner: ownerRes.ownerName,
+      ...(superseded ? { superseded_proposal_id: superseded.id } : {}),
+    });
+    return {
+      status: 'pending',
+      proposal_id: proposal.id,
+      recap,
+      world_key: scope.worldKey,
+      dimension: dim,
+      owner_key: ownerRes.ownerKey,
+      ...(superseded ? { superseded_proposal_id: superseded.id } : {}),
+    };
+  }
+
+  if (op === 'propose_private_chest') {
+    if (!ctx.ownerProposals) bad('Proposal manager is unavailable.');
+    if (!scope.verified) {
+      return {
+        status: 'blocked',
+        reason: 'world_unverified',
+        message: '当前存档归属未确认，不能激活私人箱子规则。',
+      };
+    }
+    const ownerRes = resolveTargetOwner(ctx.getOwners?.(), asString(args.player)?.trim() || null);
+    if (!ownerRes.ok) {
+      return { status: 'needs_clarification', reason: ownerRes.reason, message: ownerRes.message };
+    }
+    const meta = asRecord(args.meta) ?? {};
+    const pos = toIntPoint3(args.pos ?? meta.pos);
+    const partnerPos = toIntPoint3(meta.partnerPos);
+    if (!pos) {
+      return {
+        status: 'needs_clarification',
+        reason: 'missing_pos',
+        message: '私人箱子提议需要明确的整数方块坐标。',
+      };
+    }
+    const dim = requestedDim ?? liveDim;
+    const label = asString(args.label)?.trim() || asString(meta.label)?.trim() || '私人箱子';
+    const id = asString(args.id)?.trim() || asString(args.key)?.trim() || `priv_${dim}_${pos.x}_${pos.y}_${pos.z}`;
+    const recap = formatPrivateChestProposalRecap(label, Boolean(partnerPos));
+    const { proposal, superseded } = ctx.ownerProposals.propose({
+      ownerKey: ownerRes.ownerKey,
+      ownerName: ownerRes.ownerName,
+      worldKey: scope.worldKey,
+      worldVerified: scope.verified,
+      dimension: dim,
+      epoch: ctx.getEpoch(),
+      kind: 'private_chest',
+      subject: `私人箱子:${label}`,
+      summary: recap,
+      payload: {
+        privateChest: {
+          id,
+          worldKey: scope.worldKey,
+          dimension: dim,
+          label,
+          pos,
+          ...(partnerPos ? { partnerPos } : {}),
+        },
+      },
+    });
+    ctx.events.append('proposal_created', {
+      proposal_id: proposal.id,
+      kind: proposal.kind,
+      subject: proposal.subject,
+      recap,
+      world_key: scope.worldKey,
+      dimension: dim,
+      owner: ownerRes.ownerName,
+      ...(superseded ? { superseded_proposal_id: superseded.id } : {}),
+    });
+    return {
+      status: 'pending',
+      proposal_id: proposal.id,
+      recap,
+      world_key: scope.worldKey,
+      dimension: dim,
+      owner_key: ownerRes.ownerKey,
+      ...(superseded ? { superseded_proposal_id: superseded.id } : {}),
+    };
+  }
+
   if (op === 'cancel') {
     if (!ctx.ownerProposals) bad('Proposal manager is unavailable.');
     const ownerRes = resolveTargetOwner(ctx.getOwners?.(), asString(args.player)?.trim() || null);
@@ -354,28 +628,94 @@ function activateConfirmedProposal(
   proposal: OwnerProposalRecord,
   ownerName: string | null,
 ): void {
-  if (proposal.kind !== 'protection_zone' || !ctx.worldProtectionStore) return;
-  const rawZone = asRecord(asRecord(proposal.payload)?.zone);
-  if (!rawZone) return;
-  const { zone, persist } = ctx.worldProtectionStore.upsertZoneSync(proposal.worldKey, {
-    ...rawZone,
-    worldKey: proposal.worldKey,
-    dimension: proposal.dimension,
-    confirmedBy: proposal.ownerKey,
-    confirmedAt: proposal.resolvedAt ?? Date.now(),
-  });
-  syncWorldProtectionPolicy(ctx);
-  persist.catch(() => { /* persistence errors are surfaced on flush */ });
-  ctx.events.append('proposal_resolved', {
-    outcome: 'confirmed',
-    reason: 'owner_confirmed',
-    proposal_id: proposal.id,
-    kind: proposal.kind,
-    zone_id: zone.id,
-    world_key: proposal.worldKey,
-    dimension: proposal.dimension,
-    owner: ownerName,
-  });
+  if (!ctx.worldProtectionStore) return;
+  const payload = asRecord(proposal.payload);
+  const confirmedAt = proposal.resolvedAt ?? Date.now();
+  if (proposal.kind === 'protection_zone') {
+    const rawZone = asRecord(payload?.zone);
+    if (!rawZone) return;
+    const { zone, persist } = ctx.worldProtectionStore.upsertZoneSync(proposal.worldKey, {
+      ...rawZone,
+      worldKey: proposal.worldKey,
+      dimension: proposal.dimension,
+      confirmedBy: proposal.ownerKey,
+      confirmedAt,
+    });
+    const rawFacilities = Array.isArray(payload?.facilities) ? payload.facilities : [];
+    for (const rawFac of rawFacilities) {
+      const facRec = asRecord(rawFac);
+      if (!facRec) continue;
+      const { persist: facPersist } = ctx.worldProtectionStore.upsertFacilitySync(proposal.worldKey, {
+        ...facRec,
+        worldKey: proposal.worldKey,
+        dimension: asString(facRec.dimension) ?? proposal.dimension,
+        zoneId: zone.id,
+        confirmedBy: proposal.ownerKey,
+        confirmedAt,
+      });
+      facPersist.catch(() => { /* persistence errors are surfaced on flush */ });
+    }
+    syncWorldProtectionPolicy(ctx);
+    persist.catch(() => { /* persistence errors are surfaced on flush */ });
+    ctx.events.append('proposal_resolved', {
+      outcome: 'confirmed',
+      reason: 'owner_confirmed',
+      proposal_id: proposal.id,
+      kind: proposal.kind,
+      zone_id: zone.id,
+      world_key: proposal.worldKey,
+      dimension: proposal.dimension,
+      owner: ownerName,
+    });
+    return;
+  }
+  if (proposal.kind === 'facility') {
+    const rawFac = asRecord(payload?.facility);
+    if (!rawFac) return;
+    const { facility, persist } = ctx.worldProtectionStore.upsertFacilitySync(proposal.worldKey, {
+      ...rawFac,
+      worldKey: proposal.worldKey,
+      dimension: proposal.dimension,
+      confirmedBy: proposal.ownerKey,
+      confirmedAt,
+    });
+    syncWorldProtectionPolicy(ctx);
+    persist.catch(() => { /* persistence errors are surfaced on flush */ });
+    ctx.events.append('proposal_resolved', {
+      outcome: 'confirmed',
+      reason: 'owner_confirmed',
+      proposal_id: proposal.id,
+      kind: proposal.kind,
+      facility_id: facility.id,
+      world_key: proposal.worldKey,
+      dimension: proposal.dimension,
+      owner: ownerName,
+    });
+    return;
+  }
+  if (proposal.kind === 'private_chest') {
+    const rawChest = asRecord(payload?.privateChest);
+    if (!rawChest) return;
+    const { chest, persist } = ctx.worldProtectionStore.upsertPrivateChestSync(proposal.worldKey, {
+      ...rawChest,
+      worldKey: proposal.worldKey,
+      dimension: proposal.dimension,
+      confirmedBy: proposal.ownerKey,
+      confirmedAt,
+    });
+    syncWorldProtectionPolicy(ctx);
+    persist.catch(() => { /* persistence errors are surfaced on flush */ });
+    ctx.events.append('proposal_resolved', {
+      outcome: 'confirmed',
+      reason: 'owner_confirmed',
+      proposal_id: proposal.id,
+      kind: proposal.kind,
+      private_chest_id: chest.id,
+      world_key: proposal.worldKey,
+      dimension: proposal.dimension,
+      owner: ownerName,
+    });
+  }
 }
 
 export function handleOwnerProposalChat(
@@ -399,7 +739,11 @@ export function handleOwnerProposalChat(
   });
 
   if (replyRes.outcome === 'confirmed' && replyRes.proposal) {
-    if (replyRes.proposal.kind === 'protection_zone') {
+    if (
+      replyRes.proposal.kind === 'protection_zone' ||
+      replyRes.proposal.kind === 'facility' ||
+      replyRes.proposal.kind === 'private_chest'
+    ) {
       activateConfirmedProposal(ctx, replyRes.proposal, ownerName);
     } else {
       ctx.events.append('proposal_resolved', {

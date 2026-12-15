@@ -5,6 +5,7 @@ import { handSlot, readAuthoritativeItems } from '../inventory/player-slots.js';
 import { OFFHAND_SLOT } from '../inventory/capacity.js';
 import { resolveBlockDropNames } from '../world/work-quote.js';
 import { isDriverProtectedCell, normalize, vec, waitForDriverCondition, xyz } from '../world/driver-helpers.js';
+import { isContainerMemoryRecordAllowed } from '../v5/window-policy-guard.js';
 import type { CellFenceArg, MineflayerDriverHost, Vec3Like } from '../driver-types.js';
 import {
   asNumber,
@@ -240,6 +241,7 @@ export function driverKnownContainers(driver: MineflayerDriverHost, radius = 32,
   const base = origin ?? xyz(bot.entity.position);
   const dim = bot.game?.dimension ?? s?.dimension ?? 'overworld';
   return driver.containerMemory.query(radius, base, { epoch: driver.epoch, dimension: dim, includeStale: true })
+    .filter((rec) => isContainerMemoryRecordAllowed(driver, rec))
     .map(rec => ({
       pos: rec.canonicalPos,
       ...(rec.partnerPos && { partnerPos: rec.partnerPos }),

@@ -4,6 +4,11 @@ import { itemVariantKey, resolveMaxStackSize, STORAGE_SLOTS_END, STORAGE_SLOTS_S
 import { isHighValueEnchanted, makeItemRef, verifyItemRef } from '../inventory/item-ref.js';
 import { check as checkSignal, error, wholeNotSent } from '../world/driver-helpers.js';
 import {
+  buildRevokedWindowSnapshot,
+  checkOpenedContainerPolicy,
+  type WindowPolicyDriverLike,
+} from './window-policy-guard.js';
+import {
   asRecord,
   type ConnectedMineflayerBotLike,
   type MinecraftDataLike,
@@ -87,7 +92,7 @@ interface WindowSessionLike {
   } | null;
 }
 
-interface WindowDriverLike {
+interface WindowDriverLike extends WindowPolicyDriverLike {
   epoch: number;
   data?: MinecraftDataLike;
   ledger: WindowLedgerLike;
@@ -485,7 +490,9 @@ function buildContainerReceiptEvidence(
  * Pure read-only snapshot of the current player or open container/workstation window.
  */
 export function inspectWindow(driver: WindowDriverLike) {
+  const revoked = checkOpenedContainerPolicy(driver);
   const state = resolveWindowState(driver);
+  if (!revoked.allowed) return buildRevokedWindowSnapshot(state, revoked);
   if (!state.isPlayerInventory && typeof driver._recordOpenedContainerSnapshot === 'function') {
     driver._recordOpenedContainerSnapshot(driver.session);
   }
@@ -632,29 +639,16 @@ function eligibleQuickMoveDestSlots(
 /**
  * Cursor-safe, receipt-verified window operations (`click`, `quickMove`, `move`, `craft`, `close`).
  */
-export async function executeWindow(
-  driver: WindowDriverLike,
-  args: UnknownRecord = {},
-  ctx: OperationContextLike = {}
-) {
+const VALID_WINDOW_ACTIONS = new Set(['click', 'quickMove', 'move', 'craft', 'close', 'inspect_slots', 'slot_options', 'place_recipe']);
+
+export async function executeWindow(driver: WindowDriverLike, args: UnknownRecord = {}, ctx: OperationContextLike = {}) {
   const action = args.action;
-  if (
-    action !== 'click' &&
-    action !== 'quickMove' &&
-    action !== 'move' &&
-    action !== 'craft' &&
-    action !== 'close' &&
-    action !== 'inspect_slots' &&
-    action !== 'slot_options' &&
-    action !== 'place_recipe'
-  ) {
+  if (typeof action !== 'string' || !VALID_WINDOW_ACTIONS.has(action)) {
     throw wholeNotSent(error(E.BAD_ARGUMENT, 'Param "action" must be click, quickMove, move, craft, close, inspect_slots, slot_options, or place_recipe.', undefined));
   }
-
   if ((action === 'craft' || action === 'place_recipe') && (typeof args.item !== 'string' || !args.item.trim())) {
     throw wholeNotSent(error(E.BAD_ARGUMENT, `Window ${action} action requires a non-empty item name.`, undefined));
   }
-
   return driver.operation(ctx, async (op: WindowOpLike) => {
     const { bot, epoch } = op;
     const s = driver.session;
@@ -665,6 +659,15 @@ export async function executeWindow(
 
     if (!assertWindowHandleMatches(driver, bot.currentWindow, args)) {
       return blocked('window_stale');
+    }
+    if (action !== 'close' && bot.currentWindow) {
+      const revoked = checkOpenedContainerPolicy(driver);
+      if (!revoked.allowed) {
+        return blocked(revoked.reason ?? 'private_container', {
+          closedWindow: Boolean(revoked.closedWindow),
+          ...(revoked.message ? { message: revoked.message } : {}),
+        });
+      }
     }
 
     const totalSlots = win === bot.inventory ? STORAGE_SLOTS_END + 2 : (win?.slots?.length ?? STORAGE_SLOTS_START + 36);
@@ -1238,17 +1241,7 @@ export async function executeWindow(
 
     // action === 'move'
     const { from, to } = args;
-    if (
-      typeof from !== 'number' ||
-      typeof to !== 'number' ||
-      !Number.isSafeInteger(from) ||
-      !Number.isSafeInteger(to) ||
-      from === to ||
-      from < 0 ||
-      to < 0 ||
-      from >= totalSlots ||
-      to >= totalSlots
-    ) {
+    if (typeof from !== 'number' || typeof to !== 'number' || !Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from === to || from < 0 || to < 0 || from >= totalSlots || to >= totalSlots) {
       throw wholeNotSent(error(E.BAD_ARGUMENT, 'Window move requires distinct valid from and to slot indices.', undefined));
     }
     if (driver.inventoryReady && !(await driver.inventoryReady(scope))) {
@@ -1314,9 +1307,8 @@ export async function executeWindow(
       }
       const errRec = asRecord(err);
       const details = asRecord(errRec?.details);
-      if (details?.reason === 'result_slot_atomic_take_only') {
-        return blocked('result_slot_atomic_take_only');
-      }
+      if (details?.reason === 'result_slot_atomic_take_only') return blocked('result_slot_atomic_take_only');
+      if (details?.policyRevoked === true) return blocked(typeof details.reason === 'string' ? details.reason : 'private_container');
       if (details?.cursorRecovered) {
         if (!scope.valid() || (scope.cursor() ?? null) !== null || (win?.selectedItem ?? null) !== null) {
           return unknownCursor('cursor_unknown');

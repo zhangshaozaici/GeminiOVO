@@ -175,7 +175,14 @@ export class CraftExecutor {
         if (!pos) return false;
         const dim = bot.game?.dimension;
         if (this.driver.isProtectedCell?.(pos, dim)) return false;
-        return !policy || policy.checkUse({ worldProfile: profileName, dimension: dim, pos, bufferRadius: 1 }).allowed;
+        return !policy || policy.checkUse({
+          worldProfile: profileName,
+          dimension: dim,
+          pos,
+          bufferRadius: 1,
+          actionKind: 'facility',
+          blockName: 'crafting_table',
+        }).allowed;
       };
       let openedHere: { window: WindowLike; generation: number | null | undefined; pos: Vec3Like } | null = null;
       const isOpenTableAt = (pos: Vec3Like): boolean => {

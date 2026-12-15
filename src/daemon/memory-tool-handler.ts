@@ -8,7 +8,11 @@ import { bad } from './receipt-projector.js';
 import type { DaemonRuntimeView } from './daemon-host.js';
 import type { OwnerProposalManager } from './owner-proposals.js';
 import type { ProjectManager } from './project-manager.js';
-import { handleMarkHomeProposal, handleProtectionMemoryAction } from './protection-tool-handler.js';
+import {
+  handleMarkHomeProposal,
+  handleProtectionMemoryAction,
+  isPrivateContainerInWorld,
+} from './protection-tool-handler.js';
 import type { WorldProtectionStore } from './world-protection-store.js';
 import {
   asNumber,
@@ -69,6 +73,9 @@ export function handleContainerObserved(ctx: MemoryToolContext, pkt: UnknownReco
   if (!pos) return;
   const worldKey = activeWorldKey(ctx);
   const dimension = asString(pkt.dimension) ?? safeBodyDimension(ctx.getBody()) ?? 'overworld';
+  if (isPrivateContainerInWorld(ctx, { worldKey, dimension, pos, partnerPos: pkt.partnerPos ?? null })) {
+    return;
+  }
   const snapshotArgs = {
     worldKey,
     dimension,
@@ -108,11 +115,17 @@ export function syncLiveContainersToMemory(
     for (const rawRec of Array.isArray(records) ? records : []) {
       const rec = asRecord(rawRec);
       if (!rec) continue;
+      const recDim = asString(rec.dimension) ?? fallbackDim;
+      const recPos = rec.canonicalPos ?? rec.pos;
+      const recPartner = rec.partnerPos ?? null;
+      if (isPrivateContainerInWorld(ctx, { worldKey, dimension: recDim, pos: recPos, partnerPos: recPartner })) {
+        continue;
+      }
       ctx.memoryStore.syncContainerSnapshot({
         worldKey,
-        dimension: asString(rec.dimension) ?? fallbackDim,
-        pos: rec.canonicalPos ?? rec.pos,
-        partnerPos: rec.partnerPos ?? null,
+        dimension: recDim,
+        pos: recPos,
+        partnerPos: recPartner,
         title: asString(rec.title) ?? null,
         containerType: asString(rec.containerType) ?? null,
         slots: Array.isArray(rec.slots) ? rec.slots : [],
@@ -229,14 +242,23 @@ export async function handleMemoryCall(
 
   if (action === 'world_get') {
     if (isReady) syncLiveContainersToMemory(ctx, worldKey);
-    return ctx.memoryStore.worldGet({ worldKey, dimension: asString(args.dimension) ?? liveDim });
+    const res = ctx.memoryStore.worldGet({ worldKey, dimension: asString(args.dimension) ?? liveDim });
+    if (Array.isArray(res.containers)) {
+      res.containers = res.containers.filter((raw) => {
+        const rec = asRecord(raw);
+        if (!rec) return false;
+        const dim = asString(rec.dimension) ?? liveDim ?? 'overworld';
+        return !isPrivateContainerInWorld(ctx, { worldKey, dimension: dim, pos: rec.pos, partnerPos: rec.partnerPos ?? null });
+      });
+    }
+    return res;
   }
   if (action === 'recall') {
     if (asString(args.scope) === 'shared') {
       return handleSharedMemoryCall(ctx, 'recall', args, profile);
     }
     if (isReady) syncLiveContainersToMemory(ctx, worldKey);
-    return ctx.memoryStore.recall({
+    const res = ctx.memoryStore.recall({
       worldKey,
       profile,
       scope: asString(args.scope) ?? 'all',
@@ -245,6 +267,16 @@ export async function handleMemoryCall(
       dimension: asString(args.dimension) ?? null,
       limit: asNumber(args.limit) ?? 20,
     });
+    const worldRec = asRecord(res.world);
+    if (worldRec && Array.isArray(worldRec.containers)) {
+      worldRec.containers = worldRec.containers.filter((raw) => {
+        const rec = asRecord(raw);
+        if (!rec) return false;
+        const dim = asString(rec.dimension) ?? liveDim ?? 'overworld';
+        return !isPrivateContainerInWorld(ctx, { worldKey, dimension: dim, pos: rec.pos, partnerPos: rec.partnerPos ?? null });
+      });
+    }
+    return res;
   }
   if (action === 'remember') {
     if (asString(args.scope) === 'shared') {
