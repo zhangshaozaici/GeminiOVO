@@ -358,6 +358,7 @@ export function setDriverAutonomyPolicy(
 
 export function bindDriverNavigation(driver: MineflayerDriverHost, port: DriverNavigationPortLike | null | undefined): void {
   driver.navigationPort = port ?? null;
+  if (port?.blockPolicy) driver.blockPolicy = port.blockPolicy as MineflayerDriverHost['blockPolicy'];
   if (port?.autonomyAuthority?.stack) {
     setDriverAutonomyStack(
       driver,

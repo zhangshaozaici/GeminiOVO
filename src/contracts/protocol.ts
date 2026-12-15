@@ -38,6 +38,7 @@ export const MEMORY_ACTIONS = Object.freeze([
   'project_status',
   'set_wait',
   'commitments',
+  'protection',
   'knowledge_search',
 ]);
 

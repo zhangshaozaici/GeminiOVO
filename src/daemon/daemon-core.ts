@@ -98,6 +98,8 @@ export class DaemonCore {
   stopLatch: SupportServices['stopLatch'];
   reflex: ReflexAdapter;
   ownerChat: SupportServices['ownerChat'];
+  ownerProposals: SupportServices['ownerProposals'];
+  worldProtectionStore: SupportServices['worldProtectionStore'];
   memoryStore: SupportServices['memoryStore'];
   blueprintManager: SupportServices['blueprintManager'];
   projectManager: SupportServices['projectManager'];
@@ -242,6 +244,8 @@ export class DaemonCore {
     this.blueprintManager = services.blueprintManager;
     this.projectManager = services.projectManager;
     this.ownerChat = services.ownerChat;
+    this.ownerProposals = services.ownerProposals;
+    this.worldProtectionStore = services.worldProtectionStore;
 
     this.onDrop = (pkt?: UnknownRecord) => this.stateSync.handleDrop(pkt);
     this.onContainerObserved = (pkt: UnknownRecord = {}) => handleContainerObserved(this._memoryCtx, pkt);
@@ -381,6 +385,7 @@ export class DaemonCore {
       execState: this.execState,
       services,
       getBody: () => this.body,
+      getOwners: () => this.owners,
       getRunner: () => this.runner,
       getCommandPolicy: () => this.commandPolicy,
       getProfile: () => this.sessionCoordinator.guard.profile,
@@ -683,6 +688,7 @@ export class DaemonCore {
     this.sessionCoordinator.wakePhaseWaiters();
     await this.runner?.close?.();
     await this.memoryStore?.flush?.();
+    await this.worldProtectionStore?.flush?.();
     await this.metrics.flushNow(() => this.metricsSnapshot({ includeDiagnosis: false }));
     await this.trace.close();
     this.sessionCoordinator.unbindBody();

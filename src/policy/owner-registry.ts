@@ -64,25 +64,35 @@ export class OwnerRegistry {
     });
   }
 
-  _matchesMap(map: Map<string, OwnerEntry>, { name = null, uuid = null }: { name?: string | null; uuid?: string | null } = {}): boolean {
+  _resolveKey(map: Map<string, OwnerEntry>, { name = null, uuid = null }: { name?: string | null; uuid?: string | null } = {}): string | null {
     const normUuid = normalizeUuid(uuid);
     const normName = normalizeName(name)?.toLowerCase() ?? null;
     if (this.authMode === 'microsoft') {
-      if (normUuid && map.has(`uuid:${normUuid}`)) return true;
+      if (normUuid && map.has(`uuid:${normUuid}`)) return `uuid:${normUuid}`;
       if (normName) {
-        const entry = map.get(`name:${normName}`);
-        if (entry && !entry.uuid) return true;
+        const key = `name:${normName}`;
+        const entry = map.get(key);
+        if (entry && !entry.uuid) return key;
       }
-      return false;
+      return null;
     }
-    if (normUuid && map.has(`uuid:${normUuid}`)) return true;
+    if (normUuid && map.has(`uuid:${normUuid}`)) return `uuid:${normUuid}`;
     if (normName) {
-      if (map.has(`name:${normName}`)) return true;
-      for (const entry of map.values()) {
-        if (entry.name && entry.name.toLowerCase() === normName) return true;
+      const directKey = `name:${normName}`;
+      if (map.has(directKey)) return directKey;
+      for (const [key, entry] of map.entries()) {
+        if (entry.name && entry.name.toLowerCase() === normName) return key;
       }
     }
-    return false;
+    return null;
+  }
+
+  _matchesMap(map: Map<string, OwnerEntry>, actor: { name?: string | null; uuid?: string | null } = {}): boolean {
+    return this._resolveKey(map, actor) !== null;
+  }
+
+  resolveOwnerKey({ name = null, uuid = null }: { name?: string | null; uuid?: string | null } = {}): string | null {
+    return this._resolveKey(this._owners, { name, uuid });
   }
 
   bindOwner(entry: unknown): void {

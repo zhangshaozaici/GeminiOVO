@@ -457,7 +457,7 @@ export class Executor implements ExecutorActionHost {
     if (!policy) stop('zone_denied');
     if (action === 'use') {
       if (!this.spec.allowOpenDoors) stop('zone_denied');
-      const verdict = policy.checkUse(q);
+      const verdict = policy.checkUse({ ...q, actionKind: 'door' });
       if (!verdict.allowed) {
         const code = 'code' in verdict && typeof verdict.code === 'string' ? verdict.code : 'POLICY_DENIED';
         throw new ContractError(code, verdict.reason ?? 'Use denied');

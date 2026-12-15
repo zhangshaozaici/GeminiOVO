@@ -900,7 +900,7 @@ export class DaemonClient {
     const action = typeof args?.action === 'string' ? args.action : '';
     const isReadOnlyMemory = name === 'memory' && (
       ['recall', 'world_get', 'project_status', 'knowledge_search'].includes(action) ||
-      (action === 'commitments' && (!args?.op || args.op === 'list'))
+      (action === 'commitments' && (!args?.op || args.op === 'list')) || (action === 'protection' && (!args?.op || args.op === 'list' || args.op === 'pending'))
     );
     const isReadOnlyBlueprint = name === 'blueprint' && ['list', 'inspect', 'materials'].includes(action);
     const read = path === '/metrics' || name === 'status' || name === 'get_events' || isReadOnlyMemory || isReadOnlyBlueprint;

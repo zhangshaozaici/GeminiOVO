@@ -53,7 +53,8 @@ export class McpToolRouter {
         const action = asString(args.action) ?? '';
         const isReadMemory =
           ['recall', 'world_get', 'project_status', 'knowledge_search'].includes(action) ||
-          (action === 'commitments' && (!args.op || args.op === 'list'));
+          (action === 'commitments' && (!args.op || args.op === 'list')) ||
+          (action === 'protection' && (!args.op || args.op === 'list' || args.op === 'pending'));
         this.assertControllerOrRead(client, isReadMemory);
         return handleMemoryCall(this.host.getMemoryCtx(), args);
       },

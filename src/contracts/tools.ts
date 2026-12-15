@@ -214,7 +214,7 @@ export const MCP_TOOLS = Object.freeze([
         milestones: { type: 'array' },
         wait: { type: 'object' },
         clear: { type: 'boolean' },
-        op: { type: 'string', enum: ['list', 'add', 'fulfill', 'cancel'] },
+        op: { type: 'string' },
         player: { type: 'string' },
         role: { type: 'string', enum: ['owner', 'friend', 'stranger'] },
         item: { type: 'string' },
