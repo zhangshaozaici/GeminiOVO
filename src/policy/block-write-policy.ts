@@ -206,6 +206,7 @@ export class BlockWritePolicy {
   _worldProtectionZones: WorldProtectionZone[];
   _publicFacilities: PublicFacilityRule[];
   _privateChests: PrivateChestRule[];
+  _revision: number;
 
   constructor({ requireAuthorizedZones = false }: { requireAuthorizedZones?: boolean } = {}) {
     this.requireAuthorizedZones = Boolean(requireAuthorizedZones);
@@ -216,30 +217,39 @@ export class BlockWritePolicy {
     this._worldProtectionZones = [];
     this._publicFacilities = [];
     this._privateChests = [];
+    this._revision = 0;
+  }
+
+  get revision(): number {
+    return this._revision;
   }
 
   setWorldScope({ worldKey, verified = true }: { worldKey: string | null; verified?: boolean }): void {
     const clean = typeof worldKey === 'string' && worldKey.trim() ? worldKey.trim() : null;
     this._activeWorldKey = verified && clean ? clean : null;
     this._activeWorldVerified = Boolean(verified && clean);
+    this._revision++;
   }
 
   setWorldProtectionZones(zones: readonly WorldProtectionZoneInput[]): void {
     this._worldProtectionZones = Array.isArray(zones)
       ? zones.map((z) => normalizeWorldProtectionZone(z))
       : [];
+    this._revision++;
   }
 
   setPublicFacilities(facilities: readonly PublicFacilityRuleInput[]): void {
     this._publicFacilities = Array.isArray(facilities)
       ? facilities.map((f) => normalizePublicFacilityRule(f))
       : [];
+    this._revision++;
   }
 
   setPrivateChests(chests: readonly PrivateChestRuleInput[]): void {
     this._privateChests = Array.isArray(chests)
       ? chests.map((c) => normalizePrivateChestRule(c))
       : [];
+    this._revision++;
   }
 
   getWorldProtectionZones({
@@ -334,6 +344,7 @@ export class BlockWritePolicy {
   addProtectedRegion({ id, worldProfile, dimension, min, max, label = '' }: RegionBoxInput = {}): RegionBox {
     const region = normalizeBox({ id, worldProfile, dimension, min, max, label });
     this._protectedRegions.push(region);
+    this._revision++;
     return region;
   }
 
@@ -347,6 +358,7 @@ export class BlockWritePolicy {
       allowPlace,
     };
     this._authorizedZones.push(zone);
+    this._revision++;
     return zone;
   }
 

@@ -11,6 +11,7 @@ import type { DaemonExecutionState, DaemonRuntimeView } from './daemon-host.js';
 import type { FlightRecorder } from './flight-recorder.js';
 import type { MetricsTracker } from './metrics-tracker.js';
 import type { ProjectManager } from './project-manager.js';
+import type { SmeltWatchManager } from './smelt-watch.js';
 import { buildJobReceiptTrace, projectCompactReceipt } from './receipt-projector.js';
 import {
   asRecord,
@@ -84,6 +85,7 @@ export interface JobQueueManagerHost extends DaemonRuntimeView {
   trace: FlightRecorder;
   ownerChat: JobOwnerChatPort;
   projectManager: ProjectManager;
+  smeltWatch?: SmeltWatchManager;
   missionSupervisor: JobMissionSupervisorPort;
   ready: () => void;
   assertOwnerHaltAcked: (clientAckSeq?: number) => void;
@@ -253,7 +255,15 @@ export function publishJobReceiptFlow(
     ...result,
     daemon_instance_id: host.getInstanceId(),
     job_id: id,
-    ...(plan ? { plan_id: plan.id, plan_rev: plan.rev, plan_state: plan.state, blocker: plan.blocker } : {}),
+    ...(plan
+      ? {
+          plan_id: plan.id,
+          plan_rev: plan.rev,
+          plan_state: plan.state,
+          blocker: plan.blocker,
+          ...(plan.lastRemainingNeed ? { remaining_need: structuredClone(plan.lastRemainingNeed) } : {}),
+        }
+      : {}),
   };
   const isAlive = !host.isClosed() && !host.isDisconnecting();
   const retObj = asRecord(result?.returned);
@@ -354,6 +364,14 @@ export function publishJobReceiptFlow(
   delete job.lease;
   if (exec.active === job) exec.active = null;
   if (isAlive) {
+    if (!plan) {
+      host.smeltWatch?.recordFromReceipt({
+        worldKey: host.activeWorldKey(),
+        jobId: id,
+        invocation: job.invocation ?? null,
+        receipt,
+      });
+    }
     const isReady = host.getState() === C.READY;
     if (isReady) host.syncLiveContainersToMemory();
     const snapshot = isReady

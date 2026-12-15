@@ -138,6 +138,7 @@ export class SessionCoordinator {
     const now = Date.now();
     const querySeq = asNumber(event?.seq) ?? null;
     const gen = this.syncStopLatch('stop', now, { origin: 'owner_chat', querySeq });
+    services.smeltWatch?.onStop('owner_halt', gen);
     this.host.clearJobQueue('owner_halt');
     for (const plan of execState.plans.values()) this.host.cancelPlan(plan);
     services.projectManager?.updateTurnState?.({
@@ -327,6 +328,7 @@ export class SessionCoordinator {
         this.host.syncDimension(dim);
       }
       try {
+        services.sharedMemoryCurator.handleInventory();
         services.ownerChat.handleInventory();
         services.ownerChat.observeCurrentBiome();
       } catch {
@@ -355,12 +357,14 @@ export class SessionCoordinator {
   bumpEpoch(lifecycleEvent?: string): void {
     const { execState, services } = this.host;
     services.ownerChat?.resetForEpoch?.();
+    services.sharedMemoryCurator?.resetForEpoch?.();
     this.host.clearDiscardedDrops();
     execState.combatTrack = null;
     execState.bodyReadiness = null;
     execState.bodyReadinessReason = null;
     execState.handoverSince = null;
     const nextEpoch = ++this.guard.epoch;
+    services.smeltWatch?.onDisconnect(nextEpoch);
     services.ownerProposals?.invalidateForEpoch?.(nextEpoch, lifecycleEvent ?? 'session_changed');
     this.host.getBody().setEpoch?.(nextEpoch);
     services.arbiter.hazardMode?.clear('epoch_change');

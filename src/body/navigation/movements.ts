@@ -674,7 +674,7 @@ export class NavigationMovements implements NavigationMovementsHost {
       return false;
     }
     const q = { worldProfile: this.worldProfile, dimension: this.dimension, pos };
-    if (this.goal?.forbidsEdit?.(pos) || !this.blockPolicy || (action === 'use' ? !this.blockPolicy.checkUse({ ...q, actionKind: 'door' }).allowed :
+    if (this.goal?.forbidsEdit?.(pos) || !this.blockPolicy || (action === 'use' ? !this.blockPolicy.checkUse({ ...q, actionKind: 'door', blockName: this.terrain?.at?.(pos)?.name ?? null }).allowed :
       !this.blockPolicy.canEditForNavigation({ ...q, action, isTargetEmpty: empty, isTargetReplaceable, allowReplaceable }).allowed)) {
       this.denied('zone_denied', pos);
       return false;

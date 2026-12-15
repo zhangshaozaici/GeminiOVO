@@ -543,6 +543,7 @@ export function planBreathEscape(
           const dim = opts.dimension ?? 'overworld';
           const prof = opts.worldProfile ?? 'local';
           const canPlaceCell = (cPos: Vec3Like): boolean => {
+            if (opts.canAuthorizePlaceCell && !opts.canAuthorizePlaceCell(cPos)) return false;
             if (opts.isProtectedCell?.(cPos, dim)) return false;
             if (typeof opts.blockPolicy?.checkWrite === 'function') {
               return Boolean(opts.blockPolicy.checkWrite({ action: 'place', worldProfile: prof, dimension: dim, pos: cPos, isTargetEmpty: true })?.allowed);
@@ -709,7 +710,7 @@ export function planBreathEscape(
     (a.subRank ?? 0) - (b.subRank ?? 0) ||
     b.pos.y - a.pos.y);
 
-  const nonDigCandidates = candidates.filter(c => !c.requiresDig);
+  const nonDigCandidates = candidates.filter(c => !c.requiresDig && !c.requiresDoorPlace);
   const fastestNonDigMs = nonDigCandidates[0]?.ms ?? null;
 
   // Ascent-only fallback is ONLY exposed when zero full exits/breaches exist.
