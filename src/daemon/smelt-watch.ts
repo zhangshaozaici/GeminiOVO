@@ -81,6 +81,19 @@ export interface SmeltStepDependencyBlock {
   phase: SmeltWatchPhase;
 }
 
+export interface SmeltReminderToken {
+  watchId: string;
+  planId?: string | null;
+  planRev?: number | null;
+  epoch?: number;
+  stopGeneration?: number;
+  now?: number;
+}
+
+export type SmeltReminderResult =
+  | { accepted: true; watch: SmeltWatchRecord; event: DaemonEventRecord | null }
+  | { accepted: false; reason: string; watch?: SmeltWatchRecord };
+
 export interface SmeltEventLogPort {
   append: (type: string, data?: UnknownRecord, opts?: UnknownRecord) => DaemonEventRecord;
 }
@@ -347,9 +360,16 @@ export class SmeltWatchManager {
     if (watch.phase !== SMELT_PHASES.SMELT_LOADED || watch.dueAt === null) return;
     if (this.#isClosed() || this.#isDisconnecting() || this.#isHalted()) return;
     const delayMs = Math.max(10, Math.min(2_147_483_000, watch.dueAt - this.#clock()));
+    const token: SmeltReminderToken = {
+      watchId: watch.watchId,
+      planId: watch.planId,
+      planRev: watch.planRev,
+      epoch: watch.epoch,
+      stopGeneration: watch.stopGeneration,
+    };
     const timer = setTimeout(() => {
       this.#timers.delete(watch.watchId);
-      this.evaluateDueWatches();
+      this.deliverReminder(token);
     }, delayMs);
     timer.unref?.();
     this.#timers.set(watch.watchId, timer);
@@ -547,60 +567,113 @@ export class SmeltWatchManager {
     return null;
   }
 
+  deliverReminder(token: SmeltReminderToken): SmeltReminderResult {
+    const now = token.now ?? this.#clock();
+    if (this.#isClosed() || this.#isDisconnecting() || this.#getState() !== C.READY) {
+      return { accepted: false, reason: 'not_ready' };
+    }
+    if (this.#isHalted()) return { accepted: false, reason: 'halted' };
+    if (this.#hasPendingOwnerDirective()) return { accepted: false, reason: 'owner_directive_pending' };
+
+    const watch = this.#watches.get(token.watchId);
+    if (!watch) return { accepted: false, reason: 'unknown_watch' };
+    if (watch.phase === SMELT_PHASES.SMELT_COLLECTED) {
+      return { accepted: false, reason: 'already_collected', watch: structuredClone(watch) };
+    }
+    if (watch.phase === SMELT_PHASES.RECONCILE_REQUIRED) {
+      return { accepted: false, reason: 'reconcile_required', watch: structuredClone(watch) };
+    }
+    if (watch.phase === SMELT_PHASES.CANCELLED || watch.suppressed === true) {
+      return { accepted: false, reason: 'watch_cancelled', watch: structuredClone(watch) };
+    }
+
+    const currentEpoch = this.#getEpoch();
+    const currentStopGen = this.#stopGeneration();
+    if (watch.epoch !== currentEpoch || (token.epoch !== undefined && token.epoch !== currentEpoch)) {
+      this.#clearTimer(watch.watchId);
+      watch.phase = SMELT_PHASES.CANCELLED;
+      watch.suppressed = true;
+      watch.dueAt = null;
+      watch.updatedAt = now;
+      return { accepted: false, reason: 'stale_epoch', watch: structuredClone(watch) };
+    }
+    if (watch.stopGeneration !== currentStopGen || (token.stopGeneration !== undefined && token.stopGeneration !== currentStopGen)) {
+      this.#clearTimer(watch.watchId);
+      watch.phase = SMELT_PHASES.CANCELLED;
+      watch.suppressed = true;
+      watch.dueAt = null;
+      watch.updatedAt = now;
+      return { accepted: false, reason: 'stale_stop_generation', watch: structuredClone(watch) };
+    }
+    if (
+      (token.planId !== undefined && token.planId !== watch.planId) ||
+      (token.planRev !== undefined && token.planRev !== watch.planRev) ||
+      (watch.planId && watch.planRev !== null && this.#isPlanCurrent && !this.#isPlanCurrent(watch.planId, watch.planRev))
+    ) {
+      this.#clearTimer(watch.watchId);
+      watch.phase = SMELT_PHASES.CANCELLED;
+      watch.suppressed = true;
+      watch.dueAt = null;
+      watch.updatedAt = now;
+      return { accepted: false, reason: 'stale_plan_rev', watch: structuredClone(watch) };
+    }
+    if (watch.phase === SMELT_PHASES.DUE_FOR_CHECK || watch.dueEventSeq !== null) {
+      return { accepted: false, reason: 'duplicate_reminder', watch: structuredClone(watch) };
+    }
+    if (watch.phase !== SMELT_PHASES.SMELT_LOADED) {
+      return { accepted: false, reason: 'watch_not_waiting', watch: structuredClone(watch) };
+    }
+    if (watch.dueAt === null || now < watch.dueAt) {
+      return { accepted: false, reason: 'not_due_yet', watch: structuredClone(watch) };
+    }
+
+    this.#clearTimer(watch.watchId);
+    watch.phase = SMELT_PHASES.DUE_FOR_CHECK;
+    watch.dueTriggeredAt = now;
+    watch.updatedAt = now;
+    let ev: DaemonEventRecord | null = null;
+    if (this.#events) {
+      ev = this.#events.append('smelt_check_due', {
+        watch_id: watch.watchId,
+        phase: SMELT_PHASES.DUE_FOR_CHECK,
+        worldKey: watch.worldKey,
+        dimension: watch.dimension,
+        furnace_pos: { ...watch.furnacePos },
+        furnace_type: watch.furnaceType,
+        item: watch.outputItem,
+        ...(watch.inputItem ? { input_item: watch.inputItem } : {}),
+        target_count: watch.targetCount,
+        confirmed_collected: watch.collectedCount,
+        remaining: watch.remaining,
+        loaded_input: watch.loadedInput,
+        due_at: watch.dueAt,
+        epoch: watch.epoch,
+        stop_generation: watch.stopGeneration,
+        action_required: 'check_furnace',
+        objective_complete: false,
+        ...(watch.planId ? { plan_id: watch.planId, plan_rev: watch.planRev } : {}),
+      });
+      watch.dueEventSeq = ev.seq;
+    }
+    return { accepted: true, watch: structuredClone(watch), event: ev };
+  }
+
   evaluateDueWatches(now: number = this.#clock()): number {
     if (this.#isClosed() || this.#isDisconnecting() || this.#getState() !== C.READY) return 0;
     if (this.#isHalted() || this.#hasPendingOwnerDirective()) return 0;
 
-    const currentEpoch = this.#getEpoch();
-    const currentStopGen = this.#stopGeneration();
     let triggered = 0;
-
     for (const watch of this.#watches.values()) {
       if (watch.phase !== SMELT_PHASES.SMELT_LOADED) continue;
-      if (watch.epoch !== currentEpoch || watch.stopGeneration !== currentStopGen) {
-        this.#clearTimer(watch.watchId);
-        watch.phase = SMELT_PHASES.CANCELLED;
-        watch.suppressed = true;
-        watch.dueAt = null;
-        watch.updatedAt = now;
-        continue;
-      }
-      if (watch.planId && watch.planRev !== null && this.#isPlanCurrent && !this.#isPlanCurrent(watch.planId, watch.planRev)) {
-        this.#clearTimer(watch.watchId);
-        watch.phase = SMELT_PHASES.CANCELLED;
-        watch.suppressed = true;
-        watch.dueAt = null;
-        watch.updatedAt = now;
-        continue;
-      }
-      if (watch.dueAt === null || now < watch.dueAt || watch.dueEventSeq !== null) continue;
-
-      this.#clearTimer(watch.watchId);
-      watch.phase = SMELT_PHASES.DUE_FOR_CHECK;
-      watch.dueTriggeredAt = now;
-      watch.updatedAt = now;
-      if (this.#events) {
-        const ev = this.#events.append('smelt_check_due', {
-          watch_id: watch.watchId,
-          phase: SMELT_PHASES.DUE_FOR_CHECK,
-          worldKey: watch.worldKey,
-          dimension: watch.dimension,
-          furnace_pos: { ...watch.furnacePos },
-          furnace_type: watch.furnaceType,
-          item: watch.outputItem,
-          ...(watch.inputItem ? { input_item: watch.inputItem } : {}),
-          target_count: watch.targetCount,
-          confirmed_collected: watch.collectedCount,
-          remaining: watch.remaining,
-          loaded_input: watch.loadedInput,
-          due_at: watch.dueAt,
-          action_required: 'check_furnace',
-          objective_complete: false,
-          ...(watch.planId ? { plan_id: watch.planId, plan_rev: watch.planRev } : {}),
-        });
-        watch.dueEventSeq = ev.seq;
-      }
-      triggered += 1;
+      const res = this.deliverReminder({
+        watchId: watch.watchId,
+        planId: watch.planId,
+        planRev: watch.planRev,
+        epoch: watch.epoch,
+        stopGeneration: watch.stopGeneration,
+        now,
+      });
+      if (res.accepted) triggered += 1;
     }
     return triggered;
   }
@@ -621,6 +694,12 @@ export class SmeltWatchManager {
       if (!ACTIVE_WATCH_PHASES.has(watch.phase) || watch.remaining <= 0) continue;
       if (worldKey && watch.worldKey !== worldKey) continue;
       if (watch.epoch !== currentEpoch || watch.stopGeneration !== currentStopGen) continue;
+      if (watch.phase !== SMELT_PHASES.RECONCILE_REQUIRED) {
+        if (watch.suppressed === true) continue;
+        if (watch.planId && watch.planRev !== null && this.#isPlanCurrent && !this.#isPlanCurrent(watch.planId, watch.planRev)) {
+          continue;
+        }
+      }
       const required = requiredCountForStep(inv, watch.outputItem);
       if (required <= 0) continue;
       const owned = countOwnedFromSlotSnapshot(slotSnapshot, watch.outputItem, currentEpoch);

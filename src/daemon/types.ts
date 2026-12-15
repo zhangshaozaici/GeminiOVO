@@ -634,6 +634,7 @@ export interface PlanRecord {
   branchState?: PlanBranchState | null;
   tripLedger?: PlanTripLedger | null;
   interleaveState?: PlanInterleaveState | null;
+  reconciliation?: UnknownRecord | null;
   lastRemainingNeed?: PlanRemainingNeed | null;
   [key: string]: unknown;
 }
@@ -688,6 +689,7 @@ export interface JobRecord {
   intent?: string | null;
   reason?: string | null;
   strictOrder?: boolean;
+  lastUnknownTransfer?: UnknownRecord | null;
   interleaved?: boolean;
   interleaveMeta?: UnknownRecord | null;
   stepSilent?: boolean;

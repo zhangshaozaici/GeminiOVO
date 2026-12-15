@@ -178,9 +178,11 @@ export class PlanRunner {
     if (plan.state === P.QUEUED && !command.tail.length) {
       bad('Provide at least one step or cancel the queued pipeline with stop.');
     }
+    const activeInterleave = Boolean(plan.interleaveState?.activeStepId && plan.retry != null);
     const replacingRetry = plan.activeIndex == null && plan.retry != null;
-    const cutIndex =
-      plan.activeIndex !== null && plan.activeIndex !== undefined
+    const cutIndex = activeInterleave
+      ? plan.retry!
+      : plan.activeIndex !== null && plan.activeIndex !== undefined
         ? plan.activeIndex + 1
         : replacingRetry
           ? plan.retry!
@@ -216,7 +218,7 @@ export class PlanRunner {
     if (hasConditionalPlanConfig(plan)) ensureBranchState(plan);
     syncTripLedgerOnRevise(plan, prevObjective, this.host.getBody(), this.host.getEpoch());
     invalidatePlanBranches(plan);
-    if (replacingRetry || plan.activeIndex == null) { plan.next = cutIndex; plan.retry = null; }
+    if (activeInterleave || replacingRetry || plan.activeIndex == null) { plan.next = cutIndex; plan.retry = null; }
     return { plan_id: plan.id, plan_rev: plan.rev, job_id: plan.jobId, state: plan.state, remaining_steps: Math.max(0, plan.steps.length - plan.next) };
   }
 
@@ -538,6 +540,7 @@ export class PlanRunner {
         const handoff = advancing && this.host.getRunner().waitForHandoff?.();
         if (handoff) await Promise.race([Promise.resolve(handoff).catch(() => {}), new Promise<void>((r) => setTimeout(r, 120))]);
         if (lease.signal.aborted || job.stopping || job.yieldRequested) break;
+        if (this.host.hasPendingOwnerDirective?.() && !job.stopping) { job.yieldRequested = true; break; }
         if (lease.pausePromise && !job.stopping && !job.yieldRequested) {
           await this.host.arbiter.waitForResume(lease);
           runnableSince = runnableSince === null ? null : performance.now();
@@ -708,7 +711,7 @@ export class PlanRunner {
       if (interleavedFromIndex !== null && interleavedWatch && invocation) {
         if (finalizeInterleavedPlanStep({
           plan, job, candStep: step, candInvocation: invocation, blockedIndex: interleavedFromIndex,
-          watch: interleavedWatch, verified, result, fact, effects, reason, checkpoint, host: this.host,
+          planRevBefore: stepRevBefore, watch: interleavedWatch, verified, result, fact, effects, reason, checkpoint, host: this.host,
         }) === 'continue') { advancing = true; continue; }
         break;
       }
@@ -726,6 +729,7 @@ export class PlanRunner {
         plan.outputs.set(step.id, {
           effects: asString(result.effects),
           ...(confirmed !== undefined ? { confirmed } : {}),
+          ...(retObj?.remaining !== undefined ? { remaining: retObj.remaining } : {}),
           fact,
         });
         recordBranchStepOutcome(plan, step.id, plan.objective ? undefined : confirmed, asString(result.effects));
@@ -803,7 +807,7 @@ export class PlanRunner {
           reason === 'stall_deferred');
       if (launched && !verified && !requiresRevision) plan.retry = index;
       job.planBlocker = buildPlanFailureBlocker({
-        plan, step, invocation, body: this.host.getBody(), currentEpoch: this.host.getEpoch(),
+        plan, job, step, invocation, result, body: this.host.getBody(), currentEpoch: this.host.getEpoch(),
         unresolved: checkpoint.unresolvedDispatch, effects, reason, requiresRevision, stall,
       });
       break;

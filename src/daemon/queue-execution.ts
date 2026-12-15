@@ -27,6 +27,7 @@ import {
   summarizeProgressMetrics,
   type PlanCheckpoint,
 } from './receipt-projector.js';
+import { captureUnknownTransferEvidence } from './transfer-reconciliation.js';
 import {
   asNumber,
   asRecord,
@@ -409,6 +410,7 @@ export function runJobExecution(
           host.finalizeCombatTrack(combatTrack, res, { checkHand: false });
         }
         capOutcome = classifyCapabilityOutcome(res);
+        captureUnknownTransferEvidence(job, cap, args, res, host.getBody());
         if (plan && spec.kind === 'write' && job.stepCheckpoint) {
           recordPlanWrite(job.stepCheckpoint as PlanCheckpoint, res, bodyCalled, null, op.mutationRecord);
         }
@@ -493,6 +495,7 @@ export function runJobExecution(
           recordPlanWrite(job.stepCheckpoint as PlanCheckpoint, errDetails, bodyCalled, capErr, op.mutationRecord);
         }
         exec.lastIssueReason = capReason ?? capErr;
+        captureUnknownTransferEvidence(job, cap, args, errDetails, host.getBody(), capErr);
         exec.lastIssueAt = Date.now();
         throw err;
       } finally {
@@ -821,7 +824,6 @@ export function runJobExecution(
                 ...(job.planBlocker?.remaining_need ? { remaining_need: job.planBlocker.remaining_need } : {}),
                 ...(job.planBlocker?.completed !== undefined ? { completed: job.planBlocker.completed } : {}),
                 ...(job.planBlocker?.trips !== undefined ? { trips: job.planBlocker.trips } : {}),
-                ...(job.planBlocker?.detail !== undefined ? { detail: job.planBlocker.detail } : {}),
                 requires_revision: result.effects === FX.UNKNOWN || job.planBlocker?.requires_revision === true,
               }
             : null;
