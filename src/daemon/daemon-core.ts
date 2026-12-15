@@ -104,6 +104,7 @@ export class DaemonCore {
   worldProtectionStore: SupportServices['worldProtectionStore'];
   memoryStore: SupportServices['memoryStore'];
   sharedMemoryStore: SupportServices['sharedMemoryStore'];
+  sharedMemoryCurator: SupportServices['sharedMemoryCurator'];
   blueprintManager: SupportServices['blueprintManager'];
   projectManager: SupportServices['projectManager'];
   smeltWatch: SupportServices['smeltWatch'];
@@ -224,6 +225,7 @@ export class DaemonCore {
       ambientCooldownMs,
       ownerAwayThresholdMs,
       getBody: () => this.body,
+      getOwners: () => this.owners,
       getCommandPolicy: () => this.commandPolicy,
       getEpoch: () => this.sessionCoordinator.guard.epoch,
       getState: () => this.sessionCoordinator.guard.state,
@@ -255,6 +257,7 @@ export class DaemonCore {
     this.reflex = services.reflex;
     this.memoryStore = services.memoryStore;
     this.sharedMemoryStore = services.sharedMemoryStore;
+    this.sharedMemoryCurator = services.sharedMemoryCurator;
     this.blueprintManager = services.blueprintManager;
     this.projectManager = services.projectManager;
     this.smeltWatch = services.smeltWatch;
