@@ -4,6 +4,7 @@ import { BlueprintManager } from '../blueprint-manager.js';
 import { EventLog } from '../event-log.js';
 import { FlightRecorder } from '../flight-recorder.js';
 import { MemoryStore } from '../memory-store.js';
+import { SharedMemoryCurator } from '../shared-memory-curator.js';
 import { SharedMemoryStore } from '../shared-memory-store.js';
 import { MetricsTracker } from '../metrics-tracker.js';
 import { OwnerChatController } from '../owner-chat.js';
@@ -12,6 +13,7 @@ import type {
   CommandPolicyLike,
   DaemonBodyPortLike,
   JobRecord,
+  OwnerRegistryLike,
   ProfileMetaLike,
 } from '../types.js';
 
@@ -38,6 +40,7 @@ export interface SupportWiringHost {
   ambientCooldownMs?: number;
   ownerAwayThresholdMs?: number;
   getBody: () => DaemonBodyPortLike;
+  getOwners?: () => OwnerRegistryLike | null | undefined;
   getCommandPolicy: () => CommandPolicyLike;
   getEpoch: () => number;
   getState: () => string;
@@ -64,6 +67,7 @@ export interface SupportServices {
   reflex: ReflexAdapter;
   memoryStore: MemoryStore;
   sharedMemoryStore: SharedMemoryStore;
+  sharedMemoryCurator: SharedMemoryCurator;
   blueprintManager: BlueprintManager;
   projectManager: ProjectManager;
   ownerChat: OwnerChatController;
@@ -115,6 +119,17 @@ export function createSupportServices(host: SupportWiringHost): SupportServices 
 
   const memoryStore = host.memoryStore ?? new MemoryStore({ dir: host.memoryDir ?? null });
   const sharedMemoryStore = host.sharedMemoryStore ?? new SharedMemoryStore({ dir: memoryStore.dir });
+  const sharedMemoryCurator = new SharedMemoryCurator({
+    getBody: host.getBody,
+    getOwners: () => host.getOwners?.() ?? null,
+    getProfile: host.getProfile,
+    getProfileMeta: host.getProfileMeta,
+    getEpoch: host.getEpoch,
+    getState: host.getState,
+    isClosed: host.isClosed,
+    isDisconnecting: host.isDisconnecting,
+    sharedMemoryStore,
+  });
   const blueprintManager = new BlueprintManager({ baseDir: memoryStore.dir });
   const projectManager = new ProjectManager({
     memoryStore,
@@ -162,6 +177,7 @@ export function createSupportServices(host: SupportWiringHost): SupportServices 
     reflex,
     memoryStore,
     sharedMemoryStore,
+    sharedMemoryCurator,
     blueprintManager,
     projectManager,
     ownerChat,

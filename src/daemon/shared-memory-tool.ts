@@ -317,6 +317,8 @@ export async function handleSharedMemoryCall(
     world_confidence: world.confidence,
     owner_key: ownerRes.owner.ownerKey,
     matched: recalled.matched,
+    manual_count: recalled.manualCount,
+    curated_count: recalled.curatedCount,
     results: recalled.results,
   };
 }

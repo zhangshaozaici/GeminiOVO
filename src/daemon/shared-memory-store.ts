@@ -258,6 +258,7 @@ export function classifySharedMemoryProvenance(
     evidenceSummary: {
       kind,
       proof_id: evidenceKey,
+      evidence_hash: sha256Hex(evidenceKey),
       server_confirmed: true,
     },
   };
@@ -674,6 +675,72 @@ export class SharedMemoryStore {
     return this.saveManualIntoDoc(doc, input);
   }
 
+  private recordCuratedIntoDoc(
+    doc: SharedMemoryPartitionDoc,
+    input: SaveSharedMemoryInput,
+    text: string,
+    provenance: ProvenanceClassification,
+  ) {
+    const evidenceKey = provenance.evidenceKey!;
+    const evidenceHash = sha256Hex(evidenceKey);
+    const id =
+      typeof input.id === 'string' && input.id.trim()
+        ? input.id.trim().slice(0, 64)
+        : `curated-${evidenceHash.slice(0, 12)}`;
+    if (doc.tombstones.ids.includes(id) || doc.tombstones.evidenceHashes.includes(evidenceHash)) {
+      return { ok: false as const, skipped: true as const, reason: 'tombstoned' };
+    }
+    const existingIdx = doc.curated.findIndex((e) => e.id === id || (e.evidenceKey && e.evidenceKey === evidenceKey));
+    if (existingIdx >= 0) {
+      const existing = doc.curated[existingIdx];
+      return {
+        ok: true as const,
+        skipped: true as const,
+        duplicate: true as const,
+        reason: 'duplicate_evidence',
+        worldScopeKey: input.worldScopeKey,
+        ownerKey: input.ownerKey,
+        entry: { ...existing, tags: [...existing.tags], pos: existing.pos ? { ...existing.pos } : null },
+      };
+    }
+    const now = this.clock();
+    const entry: SharedMemoryEntry = {
+      id,
+      lane: 'curated',
+      source: 'shared_experience',
+      text,
+      tags: normalizeTags(input.tags),
+      kind: typeof input.kind === 'string' && input.kind.trim() ? input.kind.trim() : 'shared_moment',
+      dimension: typeof input.dimension === 'string' && input.dimension.trim() ? input.dimension.trim() : null,
+      pos: normalizePos(input.pos),
+      evidenceKey,
+      evidenceSummary: provenance.evidenceSummary,
+      ownerName: typeof input.ownerName === 'string' && input.ownerName.trim() ? input.ownerName.trim() : null,
+      createdAt: now,
+      updatedAt: now,
+      ...(input.meta ? { meta: { ...input.meta } } : {}),
+    };
+    doc.curated.push(entry);
+
+    // Evict ONLY from curated bucket when exceeding curatedLimit — manual entries are never evicted.
+    if (doc.curated.length > this.curatedLimit) {
+      const priorityOf = (e: SharedMemoryEntry): number =>
+        typeof e.meta?.priority === 'number' && Number.isFinite(e.meta.priority) ? e.meta.priority : 0;
+      doc.curated.sort((a, b) => priorityOf(a) - priorityOf(b) || a.updatedAt - b.updatedAt || a.createdAt - b.createdAt);
+      doc.curated.splice(0, doc.curated.length - this.curatedLimit);
+    }
+    doc.updatedAt = now;
+    this.persistPartition(input.worldScopeKey, input.ownerKey, doc);
+    return {
+      ok: true as const,
+      skipped: false as const,
+      duplicate: false as const,
+      worldScopeKey: input.worldScopeKey,
+      ownerKey: input.ownerKey,
+      entry: { ...entry, tags: [...entry.tags], pos: entry.pos ? { ...entry.pos } : null },
+    };
+  }
+
   async recordCurated(input: SaveSharedMemoryInput) {
     this.assertScopeArgs(input.worldScopeKey, input.ownerKey);
     const text = cleanText(input.text);
@@ -686,50 +753,22 @@ export class SharedMemoryStore {
       return { ok: false as const, skipped: true as const, reason: provenance.reason };
     }
     const doc = await this.loadPartition(input.worldScopeKey, input.ownerKey);
-    const evidenceHash = sha256Hex(provenance.evidenceKey);
-    const id =
-      typeof input.id === 'string' && input.id.trim()
-        ? input.id.trim().slice(0, 64)
-        : `curated-${evidenceHash.slice(0, 12)}`;
-    if (doc.tombstones.ids.includes(id) || doc.tombstones.evidenceHashes.includes(evidenceHash)) {
-      return { ok: false as const, skipped: true as const, reason: 'tombstoned' };
-    }
-    const now = this.clock();
-    const existingIdx = doc.curated.findIndex((e) => e.id === id || (e.evidenceKey && e.evidenceKey === provenance.evidenceKey));
-    const prev = existingIdx >= 0 ? doc.curated[existingIdx] : null;
-    const entry: SharedMemoryEntry = {
-      id: prev?.id ?? id,
-      lane: 'curated',
-      source: 'shared_experience',
-      text,
-      tags: normalizeTags(input.tags),
-      kind: typeof input.kind === 'string' && input.kind.trim() ? input.kind.trim() : 'shared_moment',
-      dimension: typeof input.dimension === 'string' && input.dimension.trim() ? input.dimension.trim() : null,
-      pos: normalizePos(input.pos),
-      evidenceKey: provenance.evidenceKey,
-      evidenceSummary: provenance.evidenceSummary,
-      ownerName: typeof input.ownerName === 'string' && input.ownerName.trim() ? input.ownerName.trim() : prev?.ownerName ?? null,
-      createdAt: prev?.createdAt ?? now,
-      updatedAt: now,
-      ...(input.meta ? { meta: { ...input.meta } } : {}),
-    };
-    if (existingIdx >= 0) doc.curated[existingIdx] = entry;
-    else doc.curated.push(entry);
+    return this.recordCuratedIntoDoc(doc, input, text, provenance);
+  }
 
-    // Evict ONLY from curated bucket when exceeding curatedLimit — manual entries are never evicted.
-    if (doc.curated.length > this.curatedLimit) {
-      doc.curated.sort((a, b) => a.updatedAt - b.updatedAt || a.createdAt - b.createdAt);
-      doc.curated.splice(0, doc.curated.length - this.curatedLimit);
-    }
-    doc.updatedAt = now;
-    this.persistPartition(input.worldScopeKey, input.ownerKey, doc);
-    return {
-      ok: true as const,
-      skipped: false as const,
-      worldScopeKey: input.worldScopeKey,
+  recordCuratedSync(input: SaveSharedMemoryInput) {
+    this.assertScopeArgs(input.worldScopeKey, input.ownerKey);
+    const text = cleanText(input.text);
+    if (!text) throw new ContractError(E.BAD_ARGUMENT, 'Curated shared memory text must be non-empty.');
+    const provenance = classifySharedMemoryProvenance(input.evidence, {
       ownerKey: input.ownerKey,
-      entry: { ...entry, tags: [...entry.tags], pos: entry.pos ? { ...entry.pos } : null },
-    };
+      ownerName: input.ownerName ?? null,
+    });
+    if (!provenance.verifiedCoParticipation || !provenance.evidenceKey) {
+      return { ok: false as const, skipped: true as const, reason: provenance.reason };
+    }
+    const doc = this.loadPartitionSync(input.worldScopeKey, input.ownerKey);
+    return this.recordCuratedIntoDoc(doc, input, text, provenance);
   }
 
   private recallFromDoc(doc: SharedMemoryPartitionDoc, input: RecallSharedMemoryInput) {

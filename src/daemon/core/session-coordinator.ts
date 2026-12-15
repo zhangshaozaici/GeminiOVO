@@ -327,6 +327,7 @@ export class SessionCoordinator {
         this.host.syncDimension(dim);
       }
       try {
+        services.sharedMemoryCurator.handleInventory();
         services.ownerChat.handleInventory();
         services.ownerChat.observeCurrentBiome();
       } catch {
@@ -355,6 +356,7 @@ export class SessionCoordinator {
   bumpEpoch(lifecycleEvent?: string): void {
     const { execState, services } = this.host;
     services.ownerChat?.resetForEpoch?.();
+    services.sharedMemoryCurator?.resetForEpoch?.();
     this.host.clearDiscardedDrops();
     execState.combatTrack = null;
     execState.bodyReadiness = null;
