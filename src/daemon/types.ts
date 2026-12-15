@@ -1,4 +1,10 @@
-import type { TraceCategory, TraceRecordInput } from '../contracts/index.js';
+import type {
+  PlanBranchSpec,
+  PlanLoopLimits,
+  PlanObjectiveSpec,
+  TraceCategory,
+  TraceRecordInput,
+} from '../contracts/index.js';
 import type { FallWaterArbiterPort, FallWaterLeaseHandler } from '../body/index.js';
 
 export type UnknownRecord = Record<string, unknown>;
@@ -398,7 +404,7 @@ export interface PlanStepCheckpoint {
 
 export interface PlanStepRecord {
   id: string;
-  mode?: 'playbook' | 'code' | string;
+  mode?: 'playbook' | 'code' | 'branch' | string;
   playbook?: string;
   params?: UnknownRecord;
   inputs?: UnknownRecord;
@@ -407,9 +413,44 @@ export interface PlanStepRecord {
   silent?: boolean;
   timeout_s?: number;
   expect?: UnknownRecord | null;
+  branch?: PlanBranchSpec;
+  next?: string;
   checkpoint?: PlanStepCheckpoint;
   refs: string[];
   [key: string]: unknown;
+}
+
+export interface PlanRemainingNeed {
+  item: string;
+  target: number;
+  basis: 'collected' | 'carried';
+  confirmed: number | null;
+  remaining: number | null;
+  unverifiable?: boolean;
+  reason?: string;
+}
+
+export interface PlanBranchDecision {
+  step_id: string;
+  outcome: 'matched' | 'not_matched' | 'unknown' | 'jump' | 'limit_reached';
+  next_step: string | null;
+  reason: string;
+  observed?: UnknownRecord;
+  detail?: UnknownRecord;
+  at: number;
+}
+
+export interface PlanBranchState {
+  transitions: number;
+  loopIterations: number;
+  startedMono: number;
+  lastDecision: PlanBranchDecision | null;
+  history: PlanBranchDecision[];
+  stepCounts: Record<string, number>;
+  confirmedCollected: number;
+  confirmedByItem: Record<string, number>;
+  pendingBranchStepId: string | null;
+  invalidatedBeforeRev: number;
 }
 
 export interface PlanBudget {
@@ -429,6 +470,8 @@ export interface PlanBlocker {
   requires_revision?: boolean;
   retryable?: boolean;
   stall?: UnknownRecord | null;
+  branch_decision?: PlanBranchDecision | null;
+  remaining_need?: PlanRemainingNeed | null;
   detail?: unknown;
   [key: string]: unknown;
 }
@@ -468,6 +511,9 @@ export interface PlanRecord {
   finalSeq?: number | null;
   pausedAt?: number | null;
   writes?: UnknownRecord[];
+  limits?: PlanLoopLimits | null;
+  objective?: PlanObjectiveSpec | null;
+  branchState?: PlanBranchState | null;
   [key: string]: unknown;
 }
 
