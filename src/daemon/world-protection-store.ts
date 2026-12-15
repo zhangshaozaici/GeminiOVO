@@ -21,6 +21,7 @@ import { asNumber, asRecord, asString, type UnknownRecord } from './types.js';
 const WORLD_PROTECTION_SCHEMA_VERSION = 1;
 const MAX_ZONE_RADIUS = 128;
 const MAX_ZONE_SPAN = 257;
+let protectionTmpWriteSeq = 0;
 
 export interface ProtectionZoneDraft {
   id: string;
@@ -367,16 +368,18 @@ export function formatPrivateChestProposalRecap(label: string, hasPartner: boole
  * Strictly isolated from local `~/.gemini-ovo/profiles.json`.
  */
 export class WorldProtectionStore {
-  readonly dir: string;
+  readonly dir: string | null;
   private readonly docs = new Map<string, WorldProtectionFileDoc>();
   private readonly writeChains = new Map<string, Promise<void>>();
 
-  constructor({ dir = null }: { dir?: string | null } = {}) {
-    this.dir = dir ? join(dir, 'protections') : defaultProtectionDir();
+  constructor({ dir }: { dir?: string | null } = {}) {
+    this.dir = dir === null
+      ? null
+      : (typeof dir === 'string' && dir.trim() ? join(dir.trim(), 'protections') : defaultProtectionDir());
   }
 
-  private filePath(worldKey: string): string {
-    return join(this.dir, safeFileName(worldKey));
+  private filePath(worldKey: string): string | null {
+    return this.dir ? join(this.dir, safeFileName(worldKey)) : null;
   }
 
   private ensureDoc(worldKey: string): WorldProtectionFileDoc {
@@ -401,6 +404,10 @@ export class WorldProtectionStore {
     const existing = this.docs.get(clean);
     if (existing) return this.listZones(clean);
     const p = this.filePath(clean);
+    if (!p) {
+      this.ensureDoc(clean);
+      return this.listZones(clean);
+    }
     try {
       const raw = await readFile(p, 'utf8');
       const parsed = asRecord(JSON.parse(raw));
@@ -572,12 +579,13 @@ export class WorldProtectionStore {
       })),
     };
     const filePath = this.filePath(worldKey);
+    if (!filePath) return Promise.resolve();
     const prev = this.writeChains.get(worldKey) ?? Promise.resolve();
     const next = prev
       .catch(() => { /* continue persistence chain after prior write failure */ })
       .then(async () => {
         await mkdir(dirname(filePath), { recursive: true });
-        const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+        const tmp = `${filePath}.${process.pid}.${Date.now()}.${++protectionTmpWriteSeq}.tmp`;
         await writeFile(tmp, JSON.stringify(payload, null, 2), 'utf8');
         try {
           await rename(tmp, filePath);
