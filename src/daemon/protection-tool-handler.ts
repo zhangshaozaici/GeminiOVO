@@ -127,8 +127,11 @@ export function syncWorldProtectionPolicy(
   const policies = new Set<PolicyWithWorldZones>();
   const bodyPolicy = asWorldZonePolicy(body?.blockPolicy);
   if (bodyPolicy) policies.add(bodyPolicy);
-  const driverPolicy = asWorldZonePolicy(asRecord(body?.driver)?.blockPolicy);
+  const driverRec = asRecord(body?.driver);
+  const driverPolicy = asWorldZonePolicy(driverRec?.blockPolicy);
   if (driverPolicy) policies.add(driverPolicy);
+  const navPortPolicy = asWorldZonePolicy(asRecord(driverRec?.navigationPort)?.blockPolicy);
+  if (navPortPolicy) policies.add(navPortPolicy);
   if (policies.size === 0) return scope;
 
   const zones: WorldProtectionZone[] =

@@ -138,7 +138,13 @@ export interface ExecutorBodyLike {
 export type ExecutorVerifierLike = PlacementVerifier;
 
 export type ExecutorBlockPolicyLike = BlockPolicyLike & {
-  checkUse: (q: { worldProfile?: unknown; dimension?: unknown; pos: ExecutorVec3; actionKind?: 'door' | 'facility' | 'mechanism' | 'container' | 'write' | 'generic' }) => { allowed: boolean; code?: string; reason?: string };
+  checkUse: (q: {
+    worldProfile?: unknown;
+    dimension?: unknown;
+    pos: ExecutorVec3;
+    actionKind?: 'door' | 'facility' | 'mechanism' | 'container' | 'write' | 'generic';
+    blockName?: string | null;
+  }) => { allowed: boolean; code?: string; reason?: string };
 };
 
 export interface ExecutorHostLike {

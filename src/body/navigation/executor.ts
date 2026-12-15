@@ -455,17 +455,17 @@ export class Executor implements ExecutorActionHost {
     const q = { worldProfile: this.host.worldProfile, dimension: this.ctx.dimension ?? this.host.dimension?.(), pos };
     const policy = this.host.blockPolicy;
     if (!policy) stop('zone_denied');
+    const view = terrain ?? this.t;
+    const cellBlock = view.at(pos);
     if (action === 'use') {
       if (!this.spec.allowOpenDoors) stop('zone_denied');
-      const verdict = policy.checkUse({ ...q, actionKind: 'door' });
+      const verdict = policy.checkUse({ ...q, actionKind: 'door', blockName: cellBlock?.name ?? null });
       if (!verdict.allowed) {
         const code = 'code' in verdict && typeof verdict.code === 'string' ? verdict.code : 'POLICY_DENIED';
         throw new ContractError(code, verdict.reason ?? 'Use denied');
       }
       return;
     }
-    const view = terrain ?? this.t;
-    const cellBlock = view.at(pos);
     if (this.spec.mode === 'safe' && (action === 'dig'
       ? !safeClearance(cellBlock, { bank: Boolean(this.motion.waterCell()) })
       : !foothold)) stop('zone_denied');

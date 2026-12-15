@@ -160,6 +160,7 @@ export interface LocoExecutorLike extends LocoMinimalExecutorLike {
 
 export interface BreathCandidateLike {
   requiresDig?: boolean;
+  requiresDoorPlace?: boolean;
   motion?: string;
   ms: number;
   route?: LocoStance[];
@@ -460,7 +461,6 @@ export class Locomotion {
   }
   drowningPaths(start: LocoVec3 | null = this.waterCell(), limit = 1): { air: BreathCandidateLike[]; ascent: BreathCandidateLike | null } {
     if (!start) return { air: [], ascent: null };
-    const safeOnly = this.ex?.spec?.mode === 'safe' || Boolean(this.source?.stopLatch?.halted);
     const plan = planBreathEscape(this.t, {
       feet: this.feet,
       eye: this.eye(),
@@ -474,10 +474,10 @@ export class Locomotion {
     }, {
       start,
       limit: Math.max(limit, 4),
-      safeOnly,
+      safeOnly: true,
     }) as BreathPlanLike;
     this.lastBreathPlan = plan;
-    const air = plan.candidates.filter((c) => !c.requiresDig).slice(0, limit);
+    const air = plan.candidates.filter((c) => !c.requiresDig && !c.requiresDoorPlace).slice(0, limit);
     return { air, ascent: plan.ascentOnly };
   }
   airRoute(start: LocoVec3 | null = this.waterCell()): LocoStance[] | null {
