@@ -6,6 +6,7 @@
 | --- | --- |
 | 一次请求经过哪些进程和模块，出问题从哪查 | [架构与排障入口](architecture.md) |
 | 断线重连、丢回包、队列暂停和聊天打断规则 | [MCP 中断与恢复流程](mcp-contract.md) |
+| 条件式队列、穿插与顺路任务、保护区和共同经历 | [伙伴玩法规划](companion-planning.md) · [词表](../GLOSSARY.md) |
 | 为什么免装 Mod、什么时候该考虑原生寻路或换沙箱 | [设计边界](design-boundaries.md) |
 | 不开游戏验证 Bridge、Daemon、工具清单和记忆读写 | [离线验证清单](../.cursor/skills/verify-gemini-ovo/features/README.md) · [运行与排障说明](../.cursor/skills/verify-gemini-ovo/SKILL.md) |
 | 内置生存剧本和底层原语的参数说明 | [剧本索引](../plugin/skills/play-minecraft/references/playbooks-index.md) · [原语索引](../plugin/skills/play-minecraft/references/api-index.md) |
