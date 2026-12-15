@@ -291,6 +291,22 @@ export class MineflayerDriver extends EventEmitter implements MineflayerDriverHo
   disconnect() { return disconnectDriver(this); }
   telemetry(): UnknownRecord { return computeDriverTelemetry(this); }
   getWorldFingerprint(): string | null { return this.session?.hashedSeed ?? null; }
+  getWorldIdentity(): { hashedSeed: string | null; levelId: string | null; lanMotd: string | null; spawnPos: Vec3Like | null } | null {
+    if (!this.session) return null;
+    const rawSpawn = this.session.spawnPos ?? this.session.bot?.spawnPoint ?? null;
+    const spawnRec = rawSpawn && typeof rawSpawn === 'object' ? (rawSpawn as { x?: unknown; y?: unknown; z?: unknown }) : null;
+    const spawnPos =
+      spawnRec && typeof spawnRec.x === 'number' && typeof spawnRec.y === 'number' && typeof spawnRec.z === 'number' &&
+      Number.isFinite(spawnRec.x) && Number.isFinite(spawnRec.y) && Number.isFinite(spawnRec.z)
+        ? { x: Math.floor(spawnRec.x), y: Math.floor(spawnRec.y), z: Math.floor(spawnRec.z) }
+        : null;
+    return {
+      hashedSeed: this.session.hashedSeed ?? null,
+      levelId: this.session.levelId != null ? String(this.session.levelId) : null,
+      lanMotd: this.session.lanMotd ?? null,
+      spawnPos,
+    };
+  }
   get bot(): ConnectedMineflayerBotLike { return getConnectedBot(this); }
   authoritativeCount(name: string, lastSlot = 45) { return this.ledger.count(name, lastSlot); }
   authoritativeInventorySeq() { return this.ledger.seq; }

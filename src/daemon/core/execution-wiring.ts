@@ -102,9 +102,9 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
 
   const memoryCtx: MemoryToolContext = {
     getBody: host.getBody,
+    getOwners: host.getOwners,
     getProfile: host.getProfile,
     getProfileMeta: host.getProfileMeta,
-    getOwners: host.getOwners,
     getEpoch: host.getEpoch,
     getState: host.getState,
     isClosed: host.isClosed,
@@ -114,6 +114,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     hasRepliedQuery: host.hasRepliedQuery,
     events: services.events,
     memoryStore: services.memoryStore,
+    sharedMemoryStore: services.sharedMemoryStore,
     projectManager: services.projectManager,
     ownerProposals: services.ownerProposals,
     worldProtectionStore: services.worldProtectionStore,

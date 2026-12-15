@@ -13,6 +13,7 @@ import { safeHandItem } from '../body-accessors.js';
 import type { DaemonExecutionState } from '../daemon-host.js';
 import type { FlightTraceCategory } from '../flight-recorder.js';
 import { checkProjectWait, type MemoryToolContext } from '../memory-tool-handler.js';
+import { handleOwnerSharedMemoryMessage } from '../chat/shared-memory-chat.js';
 import { classifyOwnerOrder } from '../owner-chat.js';
 import { handleOwnerProposalChat } from '../protection-tool-handler.js';
 import { bad, capabilities, listPlaybookSummaries } from '../receipt-projector.js';
@@ -711,11 +712,13 @@ export class StateSyncController {
     }
     services.ownerChat.handleOwnerOffer(safeMsg);
     const prep = services.ownerChat.prepareOwnerQuery(safeMsg, { epoch: asNumber(msg.epoch), isSpawning: state === C.SPAWNING, order });
+    const sharedMemPatch = handleOwnerSharedMemoryMessage({ msg: safeMsg, owners, memoryCtx: this.host.getMemoryCtx() });
     const event = services.events.append('query', {
       name: msg.name,
       text,
       untrusted: true,
       ...(order ? { owner_intent: order } : {}),
+      ...(sharedMemPatch ?? {}),
       local_answered: false,
     });
     this.rememberChatReceivedAt(event.seq, event.at);

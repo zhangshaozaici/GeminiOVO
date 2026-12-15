@@ -1,4 +1,4 @@
-export { OwnerRegistry } from './owner-registry.js';
+export { OwnerRegistry, type OwnerEntry, type ResolvedOwner, type OwnerResolutionResult } from './owner-registry.js';
 export { CommandPolicy } from './command-policy.js';
 export { BlockWritePolicy, PIGLIN_GUARDED_CONTAINERS, PIGLIN_GUARDED_GOLD_BLOCKS, checkPiglinSensitivity } from './block-write-policy.js';
 export {

@@ -27,7 +27,7 @@ export interface ProtectionHandlerContext {
   getBody: () => DaemonBodyPortLike;
   getProfile: () => string | null | undefined;
   getProfileMeta: (profile: string | null | undefined) => ProfileMetaLike | null | undefined;
-  getOwners?: () => OwnerRegistryLike;
+  getOwners?: () => OwnerRegistryLike | null | undefined;
   getEpoch: () => number;
   events: EventLog;
   memoryStore: MemoryStore;

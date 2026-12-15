@@ -80,6 +80,7 @@ export class MineflayerAdapter extends BodyPort {
   releaseControlKeys(opts?: unknown) { return this.driver?.releaseControlKeys?.(opts); }
   telemetry() { return this.driver?.telemetry?.() ?? null; }
   getWorldFingerprint() { return this.driver?.getWorldFingerprint?.() ?? null; }
+  getWorldIdentity() { return this.driver?.getWorldIdentity?.() ?? null; }
   tacticalFrame() { return this.driver?.tacticalFrame?.() ?? null; }
   readinessState() { return this.driver?.readinessState?.() ?? 'offline'; }
   snapshot() { return this.requireDriver().snapshot(); }
