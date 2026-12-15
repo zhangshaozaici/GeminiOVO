@@ -16,4 +16,6 @@ export * from './world-identity.js';
 export * from './project-manager.js';
 export * from './smelt-watch.js';
 export * from './interleave-scheduler.js';
+export * from './enroute-detour.js';
+export * from './enroute-detour-scheduler.js';
 export * from './blueprint-manager.js';

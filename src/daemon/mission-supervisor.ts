@@ -568,6 +568,13 @@ export class MissionSupervisor {
     if (isCleanPrimary && segRes.effects === FX.CONFIRMED && !hasObjectiveEvidence) {
       return { done: true, result: escalateMissionResult(ms, { reason: asString(retObj?.reason) ?? 'incomplete_objective', decision: retObj?.decision }) };
     }
+    const retReasonEarly = asString(retObj?.reason);
+    if (retReasonEarly === 'enroute_detour_yield' && !segDispatchUnknown && segRes.effects !== FX.UNKNOWN) {
+      return { done: true, result: buildMissionAggregatedResult(ms, { state: J.OK, returned: ret }) };
+    }
+    if (ms.enrouteDetour && (isResumableReflexPause || retStatus === 'checkpoint' || retStatus === 'partial') && !segDispatchUnknown && segRes.effects !== FX.UNKNOWN) {
+      return { done: true, result: buildMissionAggregatedResult(ms, { state: J.OK, returned: ret }) };
+    }
     if (isResumableReflexPause) {
       ms.nextSegment = buildPrimaryMissionSegment(ms);
       return { done: false };

@@ -85,6 +85,7 @@ export interface StateSyncHost {
   profileHints: () => UnknownRecord;
   activeWorldKey: () => string;
   listQueuedJobs: () => UnknownRecord[];
+  getActiveDetour?: () => UnknownRecord | null;
   wakeAdmissionWaiters: () => void;
   executeLocalOwnerHalt: (event: DaemonEventRecord | UnknownRecord | null | undefined, msg?: UnknownRecord) => number;
   pauseQueue: (reason: string, opts?: { querySeq?: number | null }) => boolean;
@@ -334,6 +335,7 @@ export class StateSyncController {
     services.smeltWatch.evaluateDueWatches();
     const smeltWatches = services.smeltWatch.listWatches(this.host.activeWorldKey());
     const activeInterleave = buildActiveInterleaveSummary(execState.active);
+    const activeDetour = this.host.getActiveDetour?.() ?? null;
     const out: UnknownRecord = {
       daemon_instance_id: this.host.instanceId,
       protocol_version: PROTOCOL_VERSION,
@@ -353,6 +355,7 @@ export class StateSyncController {
       ...(retainedPaused >= 16 ? { paused_plan_warning: `${retainedPaused} paused plans retained; call stop({ plan_id }) to clear stale plans.` } : {}),
       ...(smeltWatches.length > 0 ? { smelt_watches: smeltWatches } : {}),
       ...(activeInterleave ? { active_interleave: activeInterleave } : {}),
+      ...(activeDetour ? { active_detour: activeDetour } : {}),
       turn: this.turnSummary(),
       active_action: services.arbiter.lease?.action ?? null,
       body_dirty: services.arbiter.dirty,

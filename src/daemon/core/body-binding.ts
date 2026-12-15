@@ -77,6 +77,7 @@ export interface SessionCoordinatorHost {
   autonomyStacks: () => Iterable<{ setEpoch?: (epoch: number, event?: string) => void }>;
   resumePausedLeaseIfIdle: () => void;
   onEpochReset?: () => void;
+  onStop?: (stopGeneration: number) => void;
   listeners: {
     onChat: (msg: UnknownRecord) => void;
     onLifecycle: (e?: UnknownRecord) => void;

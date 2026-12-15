@@ -218,6 +218,7 @@ export function initMissionState(
     lastSegRetObj: null,
     nextSegment: null,
     activeBlueprintSlice: null,
+    enrouteDetour: asRecord(rawOpts)?.enrouteDetour === true,
     timeoutPromise: timeoutResolvers.promise,
   };
   const activeEntry: ActiveMissionEntry = { invocation, checkpoint, primaryCheckpoint };

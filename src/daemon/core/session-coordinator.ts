@@ -88,6 +88,7 @@ export class SessionCoordinator {
           ? this.guard.stopLatch.cancelTask(now)
           : this.guard.stopLatch.stopGeneration;
     this.host.getBody()?.setStopGeneration?.(gen, now);
+    if (method === 'stop') this.host.onStop?.(gen);
     return gen;
   }
 

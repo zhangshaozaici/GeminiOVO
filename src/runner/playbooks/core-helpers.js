@@ -489,6 +489,7 @@ export function createCoreHelpers(mc, state = {}) {
       a = { ...a, route: rt, ...ro };
       let r = await hop(a, caps), lr = a.range ?? 1.5, pR = lr, pB = rc(caps.maxBreak, brk), pP = rc(caps.maxPlace, plc), pPos = hs;
       if (classifyReceipt(r).isUnknown) return out(false, { raw: r, reason: r.reason });
+      if (r?.reason === 'enroute_detour_yield') return out(false, { raw: r, status: 'checkpoint', reason: 'enroute_detour_yield' });
       const done = (x, tr) => Boolean(inG(cur) || (fin && x?.reached === true && tr <= rr + 1e-6 && (Boolean(o.near) || !x.pos)));
       let prog = Boolean(r?.reached);
       for (let k = 0; !done(r, lr) && !prog && k < mrty && rOk(r) && lim - (Date.now() - t0) >= 1000; k++) {

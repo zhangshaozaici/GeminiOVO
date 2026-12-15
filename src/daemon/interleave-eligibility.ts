@@ -313,9 +313,53 @@ function extractTransferTargetPositions(params: UnknownRecord): Point3[] | null 
   return positions.length > 0 ? positions : null;
 }
 
+function extractTendFootprint(params: UnknownRecord): { anchor: Point3; checkPositions: Point3[]; cellCount: number } | null {
+  const area = asRecord(params.area);
+  const areaMin = floorPoint3(area?.min);
+  const areaMax = floorPoint3(area?.max);
+  const origin = floorPoint3(params.origin ?? area?.origin);
+  const size = asRecord(params.size ?? area?.size);
+  let min: Point3 | null = null;
+  let max: Point3 | null = null;
+  if (areaMin && areaMax) {
+    min = { x: Math.min(areaMin.x, areaMax.x), y: Math.min(areaMin.y, areaMax.y), z: Math.min(areaMin.z, areaMax.z) };
+    max = { x: Math.max(areaMin.x, areaMax.x), y: Math.max(areaMin.y, areaMax.y), z: Math.max(areaMin.z, areaMax.z) };
+  } else if (origin && size) {
+    const sx = Math.floor(asNumber(size.x) ?? 0);
+    const sz = Math.floor(asNumber(size.z) ?? 0);
+    if (sx > 0 && sz > 0) {
+      min = origin;
+      max = { x: origin.x + sx - 1, y: origin.y, z: origin.z + sz - 1 };
+    }
+  }
+  if (min && max) {
+    const rawCount = (max.x - min.x + 1) * (max.z - min.z + 1) * (max.y - min.y + 1);
+    const explicitLimit = asNumber(params.limit) ?? asNumber(params.maxActions) ?? asNumber(params.count);
+    const cellCount = explicitLimit !== undefined ? Math.min(rawCount, Math.max(1, Math.ceil(explicitLimit))) : rawCount;
+    if (rawCount <= 0 || rawCount > 64 || cellCount > 32) return null;
+    const checkPositions: Point3[] = [];
+    for (let x = min.x; x <= max.x; x++) {
+      for (let z = min.z; z <= max.z; z++) {
+        checkPositions.push({ x, y: min.y, z });
+      }
+    }
+    const anchor: Point3 = {
+      x: Math.floor((min.x + max.x) / 2),
+      y: min.y,
+      z: Math.floor((min.z + max.z) / 2),
+    };
+    return { anchor, checkPositions, cellCount };
+  }
+  const pos = floorPoint3(params.pos ?? params.origin ?? params.waterCenter ?? asRecord(params.box)?.min);
+  const cellCount = asNumber(params.limit) ?? asNumber(params.maxActions) ?? asNumber(params.count) ?? 4;
+  if (!pos || cellCount > 32) return null;
+  return { anchor: pos, checkPositions: [pos], cellCount };
+}
+
 function extractCandidateTargets(invocation: UnknownRecord): {
   kind: 'container' | 'write' | 'read';
   positions: Point3[];
+  permissionPositions?: Point3[];
   workingFreeSlots: number;
   explicitWorkMs: number;
 } | null {
@@ -336,10 +380,15 @@ function extractCandidateTargets(invocation: UnknownRecord): {
     };
   }
   if (playbook === 'tend') {
-    const pos = floorPoint3(params.pos ?? params.origin ?? asRecord(params.box)?.min);
-    const areaCount = asNumber(params.maxActions) ?? asNumber(params.count) ?? 4;
-    if (!pos || areaCount > 32) return null;
-    return { kind: 'write', positions: [pos], workingFreeSlots: 1, explicitWorkMs: 2_000 + Math.ceil(areaCount) * 500 };
+    const fp = extractTendFootprint(params);
+    if (!fp) return null;
+    return {
+      kind: 'write',
+      positions: [fp.anchor],
+      permissionPositions: fp.checkPositions,
+      workingFreeSlots: 1,
+      explicitWorkMs: 2_000 + Math.ceil(fp.cellCount) * 500,
+    };
   }
   if (playbook === 'gather') {
     const pos = floorPoint3(params.pos ?? params.origin);
@@ -557,7 +606,8 @@ export function evaluateInterleaveCandidate(
   }
 
   const worldProfile = ctx.worldProfile ?? ctx.body.profile ?? 'local';
-  for (const pos of targetSpec.positions) {
+  const permPositions = targetSpec.permissionPositions ?? targetSpec.positions;
+  for (const pos of permPositions) {
     const cell = ctx.body.worldSnapshot?.()?.readCell(pos) ?? null;
     if (targetSpec.kind === 'container' && cell?.state === 'known' && (!cell.block || !isContainerBlockName(cell.block))) {
       return reject('target_not_container', { pos, block: cell.block ?? null });

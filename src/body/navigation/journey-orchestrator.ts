@@ -13,7 +13,23 @@ export function estimateJourneyTimeoutMs(distHoriz: number, distVert: number, ex
 }
 
 export interface JourneyVec3Like { x: number; y: number; z: number; }
-export interface JourneyContextLike { epoch?: number; signal?: AbortSignal; softYieldSignal?: AbortSignal; }
+export type JourneyLegBoundaryAction = 'continue' | 'yield_for_detour';
+export interface JourneyLegBoundaryInfo {
+  legIndex: number;
+  pos: JourneyVec3Like;
+  originPos: JourneyVec3Like | null;
+  destinationPos: JourneyVec3Like | null;
+  edits: JourneyEdits;
+  replans: number;
+  remainingMs: number;
+  reason?: string;
+}
+export interface JourneyContextLike {
+  epoch?: number;
+  signal?: AbortSignal;
+  softYieldSignal?: AbortSignal;
+  onLegBoundary?: (info: JourneyLegBoundaryInfo) => JourneyLegBoundaryAction | void;
+}
 export interface JourneyEdits { broken: number; placed: number; opened: number; }
 export interface JourneyTiming { searchMs: number; execMs: number; totalMs: number; firstInputMs: number | null; }
 export interface JourneyMoveArgs {
@@ -208,8 +224,22 @@ export class JourneyOrchestrator {
     };
     const oscillation = new GlobalOscillationWatchdog({ maxStagnantRounds: 4 });
     const recentVisits = new Map<string, number>(), memory = this.memory ?? new TripMemory({ now: this.now });
-    let lastRes: JourneyLegResult | null = null, bestMetric = metricFor(startPos), stagnantLegs = 0;
+    let lastRes: JourneyLegResult | null = null, bestMetric = metricFor(startPos), stagnantLegs = 0, replans = 0;
     if (startPos) oscillation.record(startPos, bestMetric, 0);
+    const destSummary = targetPos ? { x: targetPos.x, y: targetY, z: targetPos.z } : null;
+    const checkLegBoundary = (legIndex: number, pos: JourneyVec3Like | null | undefined, reason?: string): boolean => {
+      if (typeof ctx.onLegBoundary !== 'function' || !pos) return false;
+      return ctx.onLegBoundary({
+        legIndex,
+        pos,
+        originPos: startPos ?? null,
+        destinationPos: destSummary,
+        edits: { ...totalEdits },
+        replans,
+        remainingMs: Math.max(0, deadlineMs - effectiveNow()),
+        ...(reason ? { reason } : {}),
+      }) === 'yield_for_detour';
+    };
 
     for (let leg = 0; leg < MAX_LEGS; leg++) {
       const effectsNow = lastRes?.effects === 'unknown' ? 'unknown' : (totalEdits.broken || totalEdits.placed || totalEdits.opened ? 'partial' : 'confirmed');
@@ -233,7 +263,11 @@ export class JourneyOrchestrator {
       if (proof.isUnknown) return wrap(r, { reached: false, effects: 'unknown' });
       if (isFinalLeg && r?.reached) return wrap(r, { effects: 'confirmed' });
       if (interrupted()) return wrap(r, { reached: false, reason: 'interrupted', pos: this.getPos() ?? r?.pos ?? cur, effects: hasTotalEdits() ? 'partial' : 'confirmed' });
-      if (isReflexPause) { if (++reflexPauseCount <= MAX_REFLEX_PAUSES) { leg--; continue; } return wrap(r); }
+      if (isReflexPause) {
+        replans++;
+        if (++reflexPauseCount <= MAX_REFLEX_PAUSES) { leg--; continue; }
+        return wrap(r);
+      }
       const afterPos = r?.pos ?? this.getPos() ?? cur, curMetric = metricFor(afterPos);
       if (oscillation.record(afterPos, curMetric, totalEdits.broken + totalEdits.placed + totalEdits.opened).oscillating) {
         return wrap(r, { reached: false, reason: 'oscillation_loop', diagnosis: { ...(r?.diagnosis ?? {}), code: 'oscillation_loop' }, pos: afterPos });
@@ -244,8 +278,12 @@ export class JourneyOrchestrator {
       if (!r?.reached) {
         // Never blindly retry `no_path` or zero-progress failures; only continue after tangible progress on budget/stuck.
         if (!((r?.reason === 'search_budget' || r?.reason === 'stuck') && (progressed || madeEdits) && stagnantLegs < 2)) return wrap(r);
+        replans++;
       } else if (!isFinalLeg && !progressed && stagnantLegs >= 2) {
         return wrap(r, { reached: false, reason: 'no_progress' });
+      }
+      if (checkLegBoundary(leg, afterPos, r?.reason)) {
+        return wrap(r, { reached: false, reason: 'enroute_detour_yield', pos: afterPos, effects: hasTotalEdits() ? 'partial' : 'confirmed' });
       }
     }
     return wrap(lastRes, { reached: false, reason: lastRes?.reason ?? 'search_budget', pos: this.getPos() ?? lastRes?.pos ?? startPos });

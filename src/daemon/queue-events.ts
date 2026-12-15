@@ -12,6 +12,8 @@ import type { FlightRecorder } from './flight-recorder.js';
 import type { MetricsTracker } from './metrics-tracker.js';
 import type { ProjectManager } from './project-manager.js';
 import { buildPlanInterleaveStatus, recordQueuedInterleaveCompletion } from './interleave-scheduler.js';
+import { recordQueuedDetourJobFinished } from './enroute-detour-scheduler.js';
+import type { EnrouteJourneyTracker } from './enroute-detour.js';
 import type { SmeltWatchManager } from './smelt-watch.js';
 import { buildJobReceiptTrace, projectCompactReceipt } from './receipt-projector.js';
 import {
@@ -87,6 +89,7 @@ export interface JobQueueManagerHost extends DaemonRuntimeView {
   ownerChat: JobOwnerChatPort;
   projectManager: ProjectManager;
   smeltWatch?: SmeltWatchManager;
+  enrouteDetour?: EnrouteJourneyTracker;
   missionSupervisor: JobMissionSupervisorPort;
   ready: () => void;
   assertOwnerHaltAcked: (clientAckSeq?: number) => void;
@@ -371,6 +374,7 @@ export function publishJobReceiptFlow(
   if (exec.active === job) exec.active = null;
   if (isAlive) {
     if (!plan) {
+      recordQueuedDetourJobFinished(job, result, host.enrouteDetour, host.events);
       recordQueuedInterleaveCompletion(job, result, host.events);
       host.smeltWatch?.recordFromReceipt({
         worldKey: host.activeWorldKey(),

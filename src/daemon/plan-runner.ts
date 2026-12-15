@@ -54,6 +54,12 @@ import {
   resetPlanInterleaveOnRevise,
   skipSettledInterleaveStep,
 } from './interleave-scheduler.js';
+import {
+  handlePlanTravelOrDetourResult,
+  preparePlanTravelStep,
+  type ActivePlanDetourContext,
+  type EnrouteJourneyTracker,
+} from './enroute-detour-scheduler.js';
 import type { SmeltWatchManager, SmeltWatchRecord } from './smelt-watch.js';
 import {
   asNumber,
@@ -128,8 +134,10 @@ export interface PlanRunnerHost extends DaemonRuntimeView {
   metrics: MetricsTracker;
   memoryStore: MemoryStore;
   smeltWatch?: SmeltWatchManager;
+  enrouteDetour?: EnrouteJourneyTracker;
   stopLatch?: StopLatchLike;
   hasPendingOwnerDirective?: () => boolean;
+  isReflexTransition?: () => boolean;
   missionSupervisor: PlanMissionSupervisorPort;
   activeWorldKey: (profile?: unknown, explicit?: string | null) => string;
   recordPhase: (phase: string, ms: unknown) => void;
@@ -212,6 +220,7 @@ export class PlanRunner {
     plan.objective = nextObjective;
     plan.rev++;
     this.host.smeltWatch?.onPlanRevised(plan.id, plan.rev);
+    this.host.enrouteDetour?.onPlanRevised(plan.id);
     resetPlanInterleaveOnRevise(plan);
     if (hasConditionalPlanConfig(plan)) ensureBranchState(plan);
     syncTripLedgerOnRevise(plan, prevObjective, this.host.getBody(), this.host.getEpoch());
@@ -529,8 +538,8 @@ export class PlanRunner {
       let step: PlanStepRecord | null = null;
       let index: number | null = null;
       let checkpoint: PlanStepCheckpoint | null = null;
-      let interleavedFromIndex: number | null = null;
-      let interleavedWatch: SmeltWatchRecord | null = null;
+      let interleavedFromIndex: number | null = null, interleavedWatch: SmeltWatchRecord | null = null;
+      let activeDetour: ActivePlanDetourContext | null = null, travelJourneyId: string | null = null, detachTravelHook: (() => void) | null = null;
       const stepRevBefore = plan.rev;
       job.checkPlanFacts = null;
       result = { state: J.OK, effects: FX.CONFIRMED };
@@ -581,6 +590,12 @@ export class PlanRunner {
           const sel = applyInterleaveSelection(plan, job, index, smeltAction);
           ({ step, index, checkpoint, interleavedFromIndex, interleavedWatch } = sel);
           invocation = sel.invocation as typeof invocation;
+        } else {
+          const tp = preparePlanTravelStep({ plan, job, index, step, invocation, resolveStep: (s) => this.resolvePlanStep(plan, s), host: this.host, lease });
+          if (tp.kind === 'detour') {
+            ({ detour: activeDetour, checkpoint } = tp);
+            step = activeDetour.candidateStep; index = activeDetour.candidateIndex; invocation = activeDetour.candidateInvocation as typeof invocation;
+          } else if (tp.kind === 'travel') { travelJourneyId = tp.journey.journeyId; detachTravelHook = tp.detachHook; }
         }
         let validatedPauses = lease.pauses;
         if (Array.isArray(step.refs) && step.refs.length) {
@@ -594,6 +609,7 @@ export class PlanRunner {
         job.stepPlaybook = invocation.playbook;
         job.stepSilent = Boolean(plan.silent || step.silent || invocation.params?.silent === true);
         if (interleavedFromIndex !== null) plan.retry = interleavedFromIndex;
+        else if (activeDetour !== null) plan.retry = activeDetour.travelIndex;
         else { plan.retry = null; plan.next = Math.max(plan.next, index + 1); }
         const stepRetreat = explicitPlaybookRetreatKind(invocation);
         lease.foregroundRetreat = stepRetreat;
@@ -606,6 +622,7 @@ export class PlanRunner {
                 checkAdmission,
                 plan,
                 objectiveState: checkpoint,
+                ...(activeDetour ? { enrouteDetour: true } : {}),
                 waitForResume: () => lease.pausePromise,
                 getTactical,
                 onRunnerPhases: (phases: UnknownRecord) => this.host.metrics.recordRunnerPhases(phases),
@@ -628,7 +645,7 @@ export class PlanRunner {
           !hasConditionalPlanConfig(plan) &&
           ((plan.steps.length >= 3 && remainingSteps <= 1) ||
             ((plan.steps.length >= 2 || job.queuedAt != null) && remainingSteps === 0));
-        if (interleavedFromIndex === null && atLowWaterStep && this.exec.jobQueue.length === 0 && !this.exec.queuePaused) {
+        if (interleavedFromIndex === null && activeDetour === null && atLowWaterStep && this.exec.jobQueue.length === 0 && !this.exec.queuePaused) {
           this.host.emitQueueLowWater?.(job, { plan_id: plan.id, plan_rev: plan.rev, current_step: step.id, remaining_steps: remainingSteps });
         }
         result = await job.stepHandle.done;
@@ -681,6 +698,7 @@ export class PlanRunner {
         const errDetails = asRecord(errRec?.details);
         reason = asString(errDetails?.reason) ?? normErr.code;
       } finally {
+        detachTravelHook?.();
         lease.foregroundRetreat = null;
         lease.foregroundRetreatDimension = null;
         job.stepHandle = null;
@@ -712,6 +730,11 @@ export class PlanRunner {
         }) === 'continue') { advancing = true; continue; }
         break;
       }
+      const detourOutcome = handlePlanTravelOrDetourResult({
+        plan, job, step, index: index!, invocation, activeDetour, travelJourneyId, verified, result, fact, effects, reason, checkpoint, host: this.host,
+      });
+      if (detourOutcome === 'continue') { advancing = true; continue; }
+      if (detourOutcome === 'break') break;
       if (verified) {
         if (invocation?.mode === 'playbook') {
           const fp = buildStallFingerprint({ playbook: invocation.playbook, params: invocation.params });

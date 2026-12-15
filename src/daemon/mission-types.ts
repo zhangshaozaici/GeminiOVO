@@ -228,6 +228,7 @@ export interface MissionStartOptions {
   getTactical?: (() => TacticalFrameLike | UnknownRecord | null | undefined) | null;
   onRunnerPhases?: ((phases: SegmentPhases | undefined) => void) | null;
   onVerified?: (() => void) | null;
+  enrouteDetour?: boolean;
 }
 
 export interface MissionState {
@@ -239,6 +240,7 @@ export interface MissionState {
   getTactical: (() => TacticalFrameLike | UnknownRecord | null | undefined) | null;
   onRunnerPhases: ((phases: SegmentPhases | undefined) => void) | null;
   onVerified: (() => void) | null;
+  enrouteDetour?: boolean;
   startMono: number;
   missionDeadlineMono: number;
   overrideDir: string | undefined;
