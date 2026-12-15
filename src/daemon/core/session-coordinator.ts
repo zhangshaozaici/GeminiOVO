@@ -138,6 +138,7 @@ export class SessionCoordinator {
     const now = Date.now();
     const querySeq = asNumber(event?.seq) ?? null;
     const gen = this.syncStopLatch('stop', now, { origin: 'owner_chat', querySeq });
+    services.smeltWatch?.onStop('owner_halt', gen);
     this.host.clearJobQueue('owner_halt');
     for (const plan of execState.plans.values()) this.host.cancelPlan(plan);
     services.projectManager?.updateTurnState?.({
@@ -361,6 +362,7 @@ export class SessionCoordinator {
     execState.bodyReadinessReason = null;
     execState.handoverSince = null;
     const nextEpoch = ++this.guard.epoch;
+    services.smeltWatch?.onDisconnect(nextEpoch);
     this.host.getBody().setEpoch?.(nextEpoch);
     services.arbiter.hazardMode?.clear('epoch_change');
     if (lifecycleEvent !== undefined) services.reflex.setEpoch(this.guard.epoch, lifecycleEvent);

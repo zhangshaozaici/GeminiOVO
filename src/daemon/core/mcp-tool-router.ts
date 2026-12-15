@@ -300,6 +300,7 @@ export class McpToolRouter {
         event.type === 'vital_trapped' ||
         event.type === 'decision_needed' ||
         event.type === 'wait_triggered' ||
+        event.type === 'smelt_check_due' ||
         event.type === 'queue_paused'
       ) {
         return true;
@@ -422,6 +423,7 @@ export class McpToolRouter {
       return stopping;
     }
     const generation = this.host.syncStopLatch('stop', now, { origin: 'tool_stop' });
+    services.smeltWatch?.onStop('stop', generation);
     services.events.append('stop', { stop_generation: generation }, { attentionOnly: true });
     this.host.clearJobQueue('stopped');
     for (const p of execState.plans.values()) planRunner.cancelPlan(p);

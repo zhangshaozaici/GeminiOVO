@@ -816,6 +816,7 @@ export function runJobExecution(
                       ? 'owner_query_yield'
                       : job.planBlocker?.reason ?? asString(finalErrObj?.code) ?? job.revokeReason ?? 'pipeline_interrupted',
                 ...(job.planBlocker?.stall ? { stall: job.planBlocker.stall } : {}),
+                ...(job.planBlocker?.detail !== undefined ? { detail: job.planBlocker.detail } : {}),
                 requires_revision: result.effects === FX.UNKNOWN || job.planBlocker?.requires_revision === true,
               }
             : null;

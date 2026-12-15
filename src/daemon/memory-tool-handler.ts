@@ -5,6 +5,7 @@ import { safeBodyDimension } from './body-accessors.js';
 import { bad } from './receipt-projector.js';
 import type { DaemonRuntimeView } from './daemon-host.js';
 import type { ProjectManager } from './project-manager.js';
+import type { SmeltWatchManager } from './smelt-watch.js';
 import {
   asNumber,
   asRecord,
@@ -29,6 +30,7 @@ export interface MemoryToolContext extends DaemonRuntimeView {
   repliedQuerySeqs?: Set<number>;
   memoryStore: MemoryStore;
   projectManager: ProjectManager;
+  smeltWatch?: SmeltWatchManager;
   syncProfileAnchorsAndPolicy: (profile: string) => void;
 }
 
@@ -141,6 +143,7 @@ export function checkProjectWait(ctx: MemoryToolContext, chatEvent: DaemonEventR
       snapshot = ctx.getBody()?.snapshot?.() ?? null;
     } catch { /* ignore: body may be mid-disconnect while evaluating project wait */ }
   }
+  ctx.smeltWatch?.evaluateDueWatches();
   return ctx.projectManager.evaluateWait({
     worldKey: activeWorldKey(ctx),
     snapshot,
@@ -281,7 +284,10 @@ export async function handleMemoryCall(
   }
   if (action === 'project_status') {
     const snapshot = isReady ? (() => { try { return body?.snapshot?.() ?? null; } catch { return null; } })() : null;
-    return ctx.projectManager.getStatus({ worldKey, snapshot });
+    ctx.smeltWatch?.evaluateDueWatches();
+    const smeltWatches = ctx.smeltWatch?.listWatches(worldKey) ?? [];
+    const status = ctx.projectManager.getStatus({ worldKey, snapshot });
+    return smeltWatches.length ? { ...status, smeltWatches } : status;
   }
   if (action === 'set_wait') {
     const snapshot = isReady ? (() => { try { return body?.snapshot?.() ?? null; } catch { return null; } })() : null;

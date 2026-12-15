@@ -7,6 +7,7 @@ import { MemoryStore } from '../memory-store.js';
 import { MetricsTracker } from '../metrics-tracker.js';
 import { OwnerChatController } from '../owner-chat.js';
 import { ProjectManager } from '../project-manager.js';
+import { SmeltWatchManager } from '../smelt-watch.js';
 import type {
   CommandPolicyLike,
   DaemonBodyPortLike,
@@ -50,6 +51,9 @@ export interface SupportWiringHost {
   activeWorldKey: () => string;
   wakeAdmissionWaiters: () => void;
   drainOrphanedQueuedReflex: () => void;
+  clock?: () => number;
+  hasPendingOwnerDirective?: () => boolean;
+  isPlanCurrent?: (planId: string, planRev: number) => boolean;
 }
 
 export interface SupportServices {
@@ -63,6 +67,7 @@ export interface SupportServices {
   memoryStore: MemoryStore;
   blueprintManager: BlueprintManager;
   projectManager: ProjectManager;
+  smeltWatch: SmeltWatchManager;
   ownerChat: OwnerChatController;
 }
 
@@ -117,6 +122,18 @@ export function createSupportServices(host: SupportWiringHost): SupportServices 
     events,
     getStopLatch: () => stopLatch,
     getWorldKey: () => host.activeWorldKey(),
+    ...(host.clock ? { clock: host.clock } : {}),
+  });
+  const smeltWatch = new SmeltWatchManager({
+    events,
+    getEpoch: host.getEpoch,
+    getState: host.getState,
+    getStopLatch: () => stopLatch,
+    isClosed: host.isClosed,
+    isDisconnecting: host.isDisconnecting,
+    hasPendingOwnerDirective: host.hasPendingOwnerDirective,
+    isPlanCurrent: host.isPlanCurrent,
+    ...(host.clock ? { clock: host.clock } : {}),
   });
   const ownerChat = new OwnerChatController({
     getBody: host.getBody,
@@ -159,6 +176,7 @@ export function createSupportServices(host: SupportWiringHost): SupportServices 
     memoryStore,
     blueprintManager,
     projectManager,
+    smeltWatch,
     ownerChat,
   };
 }

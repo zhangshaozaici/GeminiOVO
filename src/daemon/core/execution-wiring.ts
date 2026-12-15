@@ -111,6 +111,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     events: services.events,
     memoryStore: services.memoryStore,
     projectManager: services.projectManager,
+    smeltWatch: services.smeltWatch,
     syncProfileAnchorsAndPolicy: (prof) => reflexOrchestrator.syncProfileAnchorsAndPolicy(prof),
   };
 
@@ -154,6 +155,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     events: services.events,
     metrics: services.metrics,
     memoryStore: services.memoryStore,
+    smeltWatch: services.smeltWatch,
     missionSupervisor,
     activeWorldKey: host.activeWorldKey,
     recordPhase: services.recordPhase,
@@ -184,6 +186,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     trace: services.trace,
     ownerChat: services.ownerChat,
     projectManager: services.projectManager,
+    smeltWatch: services.smeltWatch,
     missionSupervisor,
     ready: host.ready,
     assertOwnerHaltAcked: host.assertOwnerHaltAcked,
