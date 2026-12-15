@@ -138,6 +138,7 @@ export class SessionCoordinator {
     const now = Date.now();
     const querySeq = asNumber(event?.seq) ?? null;
     const gen = this.syncStopLatch('stop', now, { origin: 'owner_chat', querySeq });
+    services.smeltWatch?.onStop('owner_halt', gen);
     this.host.clearJobQueue('owner_halt');
     for (const plan of execState.plans.values()) this.host.cancelPlan(plan);
     services.projectManager?.updateTurnState?.({
@@ -327,6 +328,7 @@ export class SessionCoordinator {
         this.host.syncDimension(dim);
       }
       try {
+        services.sharedMemoryCurator.handleInventory();
         services.ownerChat.handleInventory();
         services.ownerChat.observeCurrentBiome();
       } catch {
@@ -355,12 +357,15 @@ export class SessionCoordinator {
   bumpEpoch(lifecycleEvent?: string): void {
     const { execState, services } = this.host;
     services.ownerChat?.resetForEpoch?.();
+    services.sharedMemoryCurator?.resetForEpoch?.();
     this.host.clearDiscardedDrops();
     execState.combatTrack = null;
     execState.bodyReadiness = null;
     execState.bodyReadinessReason = null;
     execState.handoverSince = null;
     const nextEpoch = ++this.guard.epoch;
+    services.smeltWatch?.onDisconnect(nextEpoch);
+    services.ownerProposals?.invalidateForEpoch?.(nextEpoch, lifecycleEvent ?? 'session_changed');
     this.host.getBody().setEpoch?.(nextEpoch);
     services.arbiter.hazardMode?.clear('epoch_change');
     if (lifecycleEvent !== undefined) services.reflex.setEpoch(this.guard.epoch, lifecycleEvent);
@@ -421,23 +426,26 @@ export class SessionCoordinator {
           this.applyProfileServices(profile);
         }
         const initialWorldKey = this.host.activeWorldKey(profile);
-        const memoryLoad = services.memoryStore.load({ worldKey: initialWorldKey, profile }).catch(() => {});
+        const memoryLoad = Promise.all([
+          services.memoryStore.load({ worldKey: initialWorldKey, profile }).catch(() => { /* continue connect on memory read error */ }),
+          services.worldProtectionStore.loadWorld(initialWorldKey).catch(() => { /* continue connect on protection read error */ }),
+        ]);
         await this.host.getBody().connect?.(profile, epoch);
         if (this.guard.disconnecting || this.guard.state === C.OFFLINE) throw new ContractError(E.EPOCH_STALE, 'Login superseded.');
         this.bindBodyAutonomy(this.host.getBody());
         this.syncStopLatch(null);
-        const homeBefore = JSON.stringify(this.profileHints(this.getProfileMeta(profile)).home);
         this.host.syncProfileAnchorsAndPolicy(profile);
         const convergeWorldMemory = async () => {
           await memoryLoad;
           await services.sharedMemoryStore?.loadIndex?.().catch(() => { /* ignore index preload error */ });
           const resolvedWorldKey = this.host.activeWorldKey(profile);
           if (resolvedWorldKey !== initialWorldKey) {
-            await services.memoryStore.loadWorld(resolvedWorldKey).catch(() => {});
-            this.host.syncProfileAnchorsAndPolicy(profile);
-          } else if (JSON.stringify(this.profileHints(this.getProfileMeta(profile)).home) !== homeBefore) {
-            this.host.syncProfileAnchorsAndPolicy(profile);
+            await Promise.all([
+              services.memoryStore.loadWorld(resolvedWorldKey).catch(() => { /* ignore world memory load failure */ }),
+              services.worldProtectionStore.loadWorld(resolvedWorldKey).catch(() => { /* ignore world protection load failure */ }),
+            ]);
           }
+          this.host.syncProfileAnchorsAndPolicy(profile);
         };
         if (epoch === this.guard.epoch) {
           this.setPhase(C.SPAWNING);

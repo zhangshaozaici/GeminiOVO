@@ -6,7 +6,11 @@ import { classifyOwnerOrder } from './chat/intent-classifier.js';
 import { safeBodyDimension } from './body-accessors.js';
 import { bad } from './receipt-projector.js';
 import type { DaemonRuntimeView } from './daemon-host.js';
+import type { OwnerProposalManager } from './owner-proposals.js';
 import type { ProjectManager } from './project-manager.js';
+import type { SmeltWatchManager } from './smelt-watch.js';
+import { handleMarkHomeProposal, handleProtectionMemoryAction } from './protection-tool-handler.js';
+import type { WorldProtectionStore } from './world-protection-store.js';
 import {
   asNumber,
   asRecord,
@@ -34,6 +38,9 @@ export interface MemoryToolContext extends DaemonRuntimeView {
   memoryStore: MemoryStore;
   sharedMemoryStore?: SharedMemoryStore;
   projectManager: ProjectManager;
+  smeltWatch?: SmeltWatchManager;
+  ownerProposals?: OwnerProposalManager;
+  worldProtectionStore?: WorldProtectionStore;
   syncProfileAnchorsAndPolicy: (profile: string) => void;
 }
 
@@ -146,6 +153,7 @@ export function checkProjectWait(ctx: MemoryToolContext, chatEvent: DaemonEventR
       snapshot = ctx.getBody()?.snapshot?.() ?? null;
     } catch { /* ignore: body may be mid-disconnect while evaluating project wait */ }
   }
+  ctx.smeltWatch?.evaluateDueWatches();
   return ctx.projectManager.evaluateWait({
     worldKey: activeWorldKey(ctx),
     snapshot,
@@ -276,10 +284,15 @@ export async function handleMemoryCall(
       dimension: asString(args.dimension) ?? liveDim ?? 'overworld',
       meta: asRecord(args.meta) ?? null,
     });
-    if (currentProfile && (args.kind === 'home' || args.id === 'home' || args.key === 'home')) {
-      ctx.syncProfileAnchorsAndPolicy(currentProfile);
+    if (args.kind === 'home' || args.id === 'home' || args.key === 'home') {
+      if (currentProfile) ctx.syncProfileAnchorsAndPolicy(currentProfile);
+      const protectionProposal = handleMarkHomeProposal(ctx, args);
+      return { ...res, protection_proposal: protectionProposal };
     }
     return res;
+  }
+  if (action === 'protection') {
+    return handleProtectionMemoryAction(ctx, args);
   }
   if (action === 'project_set') {
     return ctx.projectManager.setProject({
@@ -292,7 +305,10 @@ export async function handleMemoryCall(
   }
   if (action === 'project_status') {
     const snapshot = isReady ? (() => { try { return body?.snapshot?.() ?? null; } catch { return null; } })() : null;
-    return ctx.projectManager.getStatus({ worldKey, snapshot });
+    ctx.smeltWatch?.evaluateDueWatches();
+    const smeltWatches = ctx.smeltWatch?.listWatches(worldKey) ?? [];
+    const status = ctx.projectManager.getStatus({ worldKey, snapshot });
+    return smeltWatches.length ? { ...status, smeltWatches } : status;
   }
   if (action === 'set_wait') {
     const snapshot = isReady ? (() => { try { return body?.snapshot?.() ?? null; } catch { return null; } })() : null;

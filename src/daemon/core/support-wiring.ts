@@ -4,14 +4,19 @@ import { BlueprintManager } from '../blueprint-manager.js';
 import { EventLog } from '../event-log.js';
 import { FlightRecorder } from '../flight-recorder.js';
 import { MemoryStore } from '../memory-store.js';
+import { SharedMemoryCurator } from '../shared-memory-curator.js';
 import { SharedMemoryStore } from '../shared-memory-store.js';
 import { MetricsTracker } from '../metrics-tracker.js';
 import { OwnerChatController } from '../owner-chat.js';
+import { OwnerProposalManager } from '../owner-proposals.js';
 import { ProjectManager } from '../project-manager.js';
+import { SmeltWatchManager } from '../smelt-watch.js';
+import { WorldProtectionStore } from '../world-protection-store.js';
 import type {
   CommandPolicyLike,
   DaemonBodyPortLike,
   JobRecord,
+  OwnerRegistryLike,
   ProfileMetaLike,
 } from '../types.js';
 
@@ -38,6 +43,7 @@ export interface SupportWiringHost {
   ambientCooldownMs?: number;
   ownerAwayThresholdMs?: number;
   getBody: () => DaemonBodyPortLike;
+  getOwners?: () => OwnerRegistryLike | null | undefined;
   getCommandPolicy: () => CommandPolicyLike;
   getEpoch: () => number;
   getState: () => string;
@@ -52,6 +58,9 @@ export interface SupportWiringHost {
   activeWorldKey: () => string;
   wakeAdmissionWaiters: () => void;
   drainOrphanedQueuedReflex: () => void;
+  clock?: () => number;
+  hasPendingOwnerDirective?: () => boolean;
+  isPlanCurrent?: (planId: string, planRev: number) => boolean;
 }
 
 export interface SupportServices {
@@ -64,9 +73,13 @@ export interface SupportServices {
   reflex: ReflexAdapter;
   memoryStore: MemoryStore;
   sharedMemoryStore: SharedMemoryStore;
+  sharedMemoryCurator: SharedMemoryCurator;
   blueprintManager: BlueprintManager;
   projectManager: ProjectManager;
+  smeltWatch: SmeltWatchManager;
   ownerChat: OwnerChatController;
+  ownerProposals: OwnerProposalManager;
+  worldProtectionStore: WorldProtectionStore;
 }
 
 export function createSupportServices(host: SupportWiringHost): SupportServices {
@@ -115,12 +128,37 @@ export function createSupportServices(host: SupportWiringHost): SupportServices 
 
   const memoryStore = host.memoryStore ?? new MemoryStore({ dir: host.memoryDir ?? null });
   const sharedMemoryStore = host.sharedMemoryStore ?? new SharedMemoryStore({ dir: memoryStore.dir });
+  const sharedMemoryCurator = new SharedMemoryCurator({
+    getBody: host.getBody,
+    getOwners: () => host.getOwners?.() ?? null,
+    getProfile: host.getProfile,
+    getProfileMeta: host.getProfileMeta,
+    getEpoch: host.getEpoch,
+    getState: host.getState,
+    isClosed: host.isClosed,
+    isDisconnecting: host.isDisconnecting,
+    sharedMemoryStore,
+  });
+  const worldProtectionStore = new WorldProtectionStore({ dir: memoryStore.dir });
+  const ownerProposals = new OwnerProposalManager();
   const blueprintManager = new BlueprintManager({ baseDir: memoryStore.dir });
   const projectManager = new ProjectManager({
     memoryStore,
     events,
     getStopLatch: () => stopLatch,
     getWorldKey: () => host.activeWorldKey(),
+    ...(host.clock ? { clock: host.clock } : {}),
+  });
+  const smeltWatch = new SmeltWatchManager({
+    events,
+    getEpoch: host.getEpoch,
+    getState: host.getState,
+    getStopLatch: () => stopLatch,
+    isClosed: host.isClosed,
+    isDisconnecting: host.isDisconnecting,
+    hasPendingOwnerDirective: host.hasPendingOwnerDirective,
+    isPlanCurrent: host.isPlanCurrent,
+    ...(host.clock ? { clock: host.clock } : {}),
   });
   const ownerChat = new OwnerChatController({
     getBody: host.getBody,
@@ -162,8 +200,12 @@ export function createSupportServices(host: SupportWiringHost): SupportServices 
     reflex,
     memoryStore,
     sharedMemoryStore,
+    sharedMemoryCurator,
     blueprintManager,
     projectManager,
+    smeltWatch,
     ownerChat,
+    ownerProposals,
+    worldProtectionStore,
   };
 }

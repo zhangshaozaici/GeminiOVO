@@ -1,5 +1,6 @@
 import {
   EFFECT_CERTAINTY as FX,
+  PLAN_STATES as P,
   classifyReceipt,
   isValidPoint,
   type PlanObjectiveSpec,
@@ -12,6 +13,7 @@ import {
   isRecord,
   type ActionReceipt,
   type DaemonBodyPortLike,
+  type PlanOutputEntry,
   type PlanRecord,
   type PlanRemainingNeed,
   type PlanStepRecord,
@@ -345,6 +347,7 @@ function checkDropoffBeforeStep(
   invocation: UnknownRecord,
   body: DaemonBodyPortLike,
   profile?: string | null,
+  worldKey?: string | null,
 ): DropoffCheckResult {
   const ledger = plan.tripLedger;
   if (!ledger) return { ok: true };
@@ -358,9 +361,11 @@ function checkDropoffBeforeStep(
   if (typeof policyCheck === 'function') {
     const verdict = policyCheck.call(body.blockPolicy, {
       worldProfile,
+      ...(worldKey ? { worldKey } : {}),
       dimension,
       pos: targetPos,
       bufferRadius: 0,
+      actionKind: 'container',
     });
     if (verdict && !verdict.allowed) {
       return {
@@ -409,8 +414,9 @@ export function preparePlanTripStep(opts: {
   body: DaemonBodyPortLike;
   currentEpoch: number;
   profile?: string | null;
+  worldKey?: string | null;
 }): UnknownRecord | null {
-  const { plan, step, invocation, body, currentEpoch, profile } = opts;
+  const { plan, step, invocation, body, currentEpoch, profile, worldKey } = opts;
   if (plan.limits?.max_duration_ms !== undefined) {
     const startedMono = plan.tripLedger?.startedMono ?? plan.branchState?.startedMono ?? performance.now();
     if (performance.now() - startedMono >= plan.limits.max_duration_ms) {
@@ -423,7 +429,7 @@ export function preparePlanTripStep(opts: {
       };
     }
   }
-  const dropCheck = checkDropoffBeforeStep(plan, step, invocation, body, profile);
+  const dropCheck = checkDropoffBeforeStep(plan, step, invocation, body, profile, worldKey);
   if (!dropCheck.ok) {
     const remainingNeed = computeTripRemainingNeed(plan, body, currentEpoch);
     plan.lastRemainingNeed = remainingNeed;
@@ -438,7 +444,46 @@ export function preparePlanTripStep(opts: {
   return null;
 }
 
-export function recordUnconfirmedTripFence(
+export function buildPlanZeroProgressBlocker(
+  tripOutcome: TripStepResult | null,
+  step: PlanStepRecord,
+): UnknownRecord | null {
+  if (!tripOutcome?.zeroProgressEscalation || (step.branch === undefined && step.next === undefined)) return null;
+  const need = tripOutcome.remainingNeed;
+  return {
+    reason: 'zero_progress_trips',
+    requires_revision: false,
+    ...(need ? { completed: need.confirmed, trips: need.trips, remaining_need: need } : {}),
+  };
+}
+
+export function buildPlanFailureBlocker(opts: {
+  plan: PlanRecord;
+  step: PlanStepRecord;
+  invocation: UnknownRecord | undefined;
+  body: DaemonBodyPortLike;
+  currentEpoch: number;
+  unresolved: boolean;
+  effects: string;
+  reason: string | undefined;
+  requiresRevision: boolean;
+  stall: UnknownRecord | null;
+}): UnknownRecord {
+  const { plan, step, invocation, body, currentEpoch, unresolved, effects, reason, requiresRevision, stall } = opts;
+  const remainingNeed =
+    unresolved || effects === FX.UNKNOWN
+      ? recordUnconfirmedTripFence(plan, step, invocation, body, currentEpoch)
+      : computeTripRemainingNeed(plan, body, currentEpoch, effects);
+  if (plan.objective) plan.lastRemainingNeed = remainingNeed;
+  return {
+    reason,
+    requires_revision: requiresRevision,
+    ...(stall ? { stall } : {}),
+    ...(remainingNeed ? { completed: remainingNeed.confirmed, trips: remainingNeed.trips, remaining_need: remainingNeed } : {}),
+  };
+}
+
+function recordUnconfirmedTripFence(
   plan: PlanRecord,
   step: PlanStepRecord,
   invocation: UnknownRecord | undefined,
@@ -753,4 +798,41 @@ export function evaluateTripLoopGuard(
   }
 
   return { kind: 'ok' };
+}
+
+export function buildPlanStatusSnapshot(
+  plan: PlanRecord,
+  body: DaemonBodyPortLike,
+  currentEpoch: number,
+): UnknownRecord {
+  const { budget } = plan;
+  const settled = plan.state === P.COMPLETED || plan.state === P.CANCELLED || plan.epoch !== currentEpoch;
+  const remainingNeed = plan.objective
+    ? ((settled && plan.lastRemainingNeed) || computeTripRemainingNeed(plan, body, currentEpoch))
+    : null;
+  return structuredClone({
+    plan_id: plan.id,
+    plan_rev: plan.rev,
+    job_id: plan.jobId,
+    state: plan.state,
+    effects: plan.effects,
+    current_step: plan.current,
+    confirmed_outputs: Object.fromEntries(
+      [...plan.outputs].map(([id, { fact, ...output }]: [string, PlanOutputEntry]) => [
+        id,
+        { ...output, ...(fact ? { [fact.key]: fact.value } : {}) },
+      ]),
+    ),
+    remaining_tail: plan.steps.slice(plan.next).map(({ refs, mode, checkpoint, ...step }: PlanStepRecord) => step),
+    ...(plan.retry !== null && plan.retry !== undefined ? { retry_step: plan.steps[plan.retry]?.id ?? null } : {}),
+    blocker: plan.blocker,
+    ...(plan.branchState?.lastDecision ? { branch_decision: plan.branchState.lastDecision } : {}),
+    ...(remainingNeed ? { remaining_need: remainingNeed } : {}),
+    ...(plan.branchState ? { step_executions: { ...plan.branchState.stepCounts } } : {}),
+    remaining_budget: {
+      wall_ms: plan.deadlineMono == null ? budget.wallMs : Math.max(0, Math.floor(plan.deadlineMono - performance.now())),
+      writes: budget.writeCalls - budget.usedWriteCalls,
+      reads: budget.readCalls - budget.usedReadCalls,
+    },
+  });
 }

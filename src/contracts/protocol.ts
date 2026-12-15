@@ -38,6 +38,7 @@ export const MEMORY_ACTIONS = Object.freeze([
   'project_status',
   'set_wait',
   'commitments',
+  'protection',
   'knowledge_search',
 ]);
 
@@ -54,6 +55,7 @@ export const ATTENTION_EVENT_TYPES = Object.freeze([
   'owner_halt',
   'decision_needed',
   'wait_triggered',
+  'smelt_check_due',
   'queue_paused',
   'queue_low_water',
   'world_moment',
