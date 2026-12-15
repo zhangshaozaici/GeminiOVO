@@ -338,8 +338,10 @@ export function quoteDigTarget(
     allowSelfDrop: Boolean(opts.allowSelfDrop ?? false),
     allowWater: Boolean(opts.allowWater ?? false),
     nearbyEntities: Object.values(bot.entities ?? {}),
-    blockPolicy: (opts.blockPolicy as DigBlockPolicyLike | null | undefined) ?? null,
-    isProtectedCell: (opts.isProtectedCell as DigQuoteIntent['isProtectedCell']) ?? undefined,
+    blockPolicy: (opts.blockPolicy as DigBlockPolicyLike | null | undefined) ?? (host.driver.navigationPort?.blockPolicy as DigBlockPolicyLike | undefined) ?? (host.driver.blockPolicy as DigBlockPolicyLike | undefined) ?? null,
+    isProtectedCell:
+      (opts.isProtectedCell as DigQuoteIntent['isProtectedCell']) ??
+      (typeof host.driver.isProtectedCell === 'function' ? (p, dim) => host.driver.isProtectedCell(p, dim) : undefined),
     verifiedHit: opts.verifiedHit as DigQuoteIntent['verifiedHit'],
   };
   return quoteDig(view, pose, pos, toolContext, intent) as WitnessOutcome;

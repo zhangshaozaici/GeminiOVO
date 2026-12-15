@@ -490,7 +490,7 @@ export interface BridgeStackOption {
 }
 
 export interface BlockPolicyLike {
-  checkUse(query: { worldProfile?: unknown; dimension?: unknown; pos: Vec3Like }): { allowed: boolean; reason?: string };
+  checkUse(query: { worldProfile?: unknown; dimension?: unknown; pos: Vec3Like; actionKind?: 'door' | 'facility' | 'mechanism' | 'container' | 'write' | 'generic' }): { allowed: boolean; reason?: string };
   canEditForNavigation(query: {
     worldProfile?: unknown;
     dimension?: unknown;

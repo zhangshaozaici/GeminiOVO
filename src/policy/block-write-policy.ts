@@ -1,4 +1,13 @@
 import { ERROR_CODES, ContractError, isEntityBaby } from '../contracts/index.js';
+import {
+  classifyProtectedBlockUseKind,
+  isWoodenPassageBlock,
+  normalizeWorldProtectionZone,
+  worldZoneContains,
+  type ProtectedUseActionKind,
+  type WorldProtectionZone,
+  type WorldProtectionZoneInput,
+} from './world-protection.js';
 
 /**
  * Governs every physical block dig/place/replace decision per worldProfile + dimension.
@@ -78,15 +87,19 @@ export interface ProtectionCheckRequest {
 
 export interface UseCheckRequest {
   worldProfile?: unknown;
+  worldKey?: string | null;
   dimension?: unknown;
   pos?: unknown;
   bufferRadius?: unknown;
   requireAuthorized?: unknown;
+  actionKind?: ProtectedUseActionKind;
+  blockName?: string | null;
 }
 
 export interface WriteCheckRequest {
   action?: unknown;
   worldProfile?: unknown;
+  worldKey?: string | null;
   dimension?: unknown;
   pos?: unknown;
   isTargetEmpty?: unknown;
@@ -163,11 +176,54 @@ export class BlockWritePolicy {
   requireAuthorizedZones: boolean;
   _protectedRegions: RegionBox[];
   _authorizedZones: AuthorizedZone[];
+  _activeWorldKey: string | null;
+  _activeWorldVerified: boolean;
+  _worldProtectionZones: WorldProtectionZone[];
 
   constructor({ requireAuthorizedZones = false }: { requireAuthorizedZones?: boolean } = {}) {
     this.requireAuthorizedZones = Boolean(requireAuthorizedZones);
     this._protectedRegions = [];
     this._authorizedZones = [];
+    this._activeWorldKey = null;
+    this._activeWorldVerified = false;
+    this._worldProtectionZones = [];
+  }
+
+  setWorldScope({ worldKey, verified = true }: { worldKey: string | null; verified?: boolean }): void {
+    const clean = typeof worldKey === 'string' && worldKey.trim() ? worldKey.trim() : null;
+    this._activeWorldKey = verified && clean ? clean : null;
+    this._activeWorldVerified = Boolean(verified && clean);
+  }
+
+  setWorldProtectionZones(zones: readonly WorldProtectionZoneInput[]): void {
+    this._worldProtectionZones = Array.isArray(zones)
+      ? zones.map((z) => normalizeWorldProtectionZone(z))
+      : [];
+  }
+
+  getWorldProtectionZones({
+    worldKey = this._activeWorldKey,
+    dimension = null,
+  }: { worldKey?: string | null; dimension?: string | null } = {}): WorldProtectionZone[] {
+    if (!worldKey) return [];
+    return this._worldProtectionZones
+      .filter((z) => z.worldKey === worldKey && (!dimension || z.dimension === dimension))
+      .map((z) => ({
+        ...z,
+        min: { ...z.min },
+        max: { ...z.max },
+        ...(z.center ? { center: { ...z.center } } : {}),
+      }));
+  }
+
+  _matchWorldProtectionZone(
+    worldKey: string | null | undefined,
+    dimension: unknown,
+    pos: { x: number; y: number; z: number },
+  ): WorldProtectionZone | null {
+    const effectiveKey = worldKey !== undefined ? worldKey : (this._activeWorldVerified ? this._activeWorldKey : null);
+    if (!effectiveKey) return null;
+    return this._worldProtectionZones.find((z) => worldZoneContains(z, effectiveKey, dimension, pos)) ?? null;
   }
 
   addProtectedRegion({ id, worldProfile, dimension, min, max, label = '' }: RegionBoxInput = {}): RegionBox {
@@ -247,14 +303,23 @@ export class BlockWritePolicy {
    * Authorizes a spatial player-input action (e.g. generic right-click / use)
    * outside protected regions (and their buffer band) and within authorized zones.
    */
-  checkUse({ worldProfile, dimension, pos, bufferRadius = 1, requireAuthorized = false }: UseCheckRequest = {}): PolicyVerdict {
+  checkUse({
+    worldProfile,
+    worldKey,
+    dimension,
+    pos,
+    bufferRadius = 1,
+    requireAuthorized = false,
+    actionKind,
+    blockName,
+  }: UseCheckRequest = {}): PolicyVerdict {
     if (!isIntCoordPos(pos)) {
       throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Use target pos must have integer x, y, z.');
     }
     if (typeof bufferRadius !== 'number' || !Number.isSafeInteger(bufferRadius) || bufferRadius < 0 || bufferRadius > 8) {
       throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Use bufferRadius must be an integer between 0 and 8.');
     }
-    return this._checkRegionAndZones({
+    const baseVerdict = this._checkRegionAndZones({
       worldProfile,
       dimension,
       pos,
@@ -264,6 +329,20 @@ export class BlockWritePolicy {
       outsideZoneMsg: `Position (${pos.x},${pos.y},${pos.z}) is outside authorized zones for player use.`,
       deniedZoneReason: () => `Position (${pos.x},${pos.y},${pos.z}) is outside authorized zones for player use.`,
     });
+    if (!baseVerdict.allowed) return baseVerdict;
+    const hitWorldZone = this._matchWorldProtectionZone(worldKey, dimension, pos);
+    if (hitWorldZone) {
+      const effectiveKind = actionKind ?? (blockName ? classifyProtectedBlockUseKind(blockName) : 'generic');
+      if (effectiveKind === 'door' && (!blockName || isWoodenPassageBlock(blockName))) {
+        return { allowed: true };
+      }
+      return {
+        allowed: false,
+        code: ERROR_CODES.PROTECTED_REGION,
+        reason: `Position (${pos.x},${pos.y},${pos.z}) is inside confirmed protection zone "${hitWorldZone.label}" (${hitWorldZone.id}).`,
+      };
+    }
+    return { allowed: true };
   }
 
   assertUse(request: UseCheckRequest): void {
@@ -273,12 +352,12 @@ export class BlockWritePolicy {
     }
   }
 
-  canEditForNavigation({ action, worldProfile, dimension, pos, isTargetEmpty = true, isTargetReplaceable = false, allowReplaceable }: WriteCheckRequest): PolicyVerdict {
+  canEditForNavigation({ action, worldProfile, worldKey, dimension, pos, isTargetEmpty = true, isTargetReplaceable = false, allowReplaceable }: WriteCheckRequest): PolicyVerdict {
     const effectiveAllowReplaceable = allowReplaceable !== undefined ? Boolean(allowReplaceable) : Boolean(isTargetReplaceable);
-    return this.checkWrite({ action, worldProfile, dimension, pos, isTargetEmpty, isTargetReplaceable, allowReplaceable: effectiveAllowReplaceable });
+    return this.checkWrite({ action, worldProfile, worldKey, dimension, pos, isTargetEmpty, isTargetReplaceable, allowReplaceable: effectiveAllowReplaceable });
   }
 
-  checkWrite({ action, worldProfile, dimension, pos, isTargetEmpty = true, isTargetReplaceable = false, allowOverwrite = false, allowReplaceable = false }: WriteCheckRequest): PolicyVerdict {
+  checkWrite({ action, worldProfile, worldKey, dimension, pos, isTargetEmpty = true, isTargetReplaceable = false, allowOverwrite = false, allowReplaceable = false }: WriteCheckRequest): PolicyVerdict {
     if (action !== 'dig' && action !== 'place' && action !== 'replace') {
       throw new ContractError(ERROR_CODES.BAD_ARGUMENT, `Invalid block write action "${String(action)}".`);
     }
@@ -295,7 +374,7 @@ export class BlockWritePolicy {
     }
     const zoneAllows = (z: AuthorizedZone) =>
       action === 'dig' ? z.allowDig : action === 'place' ? z.allowPlace : z.allowDig && z.allowPlace;
-    return this._checkRegionAndZones({
+    const baseVerdict = this._checkRegionAndZones({
       worldProfile,
       dimension,
       pos,
@@ -310,6 +389,16 @@ export class BlockWritePolicy {
           : `Authorized zone(s) at (${pos.x},${pos.y},${pos.z}) do not authorize placing.`;
       },
     });
+    if (!baseVerdict.allowed) return baseVerdict;
+    const hitWorldZone = this._matchWorldProtectionZone(worldKey, dimension, pos);
+    if (hitWorldZone) {
+      return {
+        allowed: false,
+        code: ERROR_CODES.PROTECTED_REGION,
+        reason: `Position (${pos.x},${pos.y},${pos.z}) is inside confirmed protection zone "${hitWorldZone.label}" (${hitWorldZone.id}).`,
+      };
+    }
+    return { allowed: true };
   }
 
   assertWrite(request: WriteCheckRequest): void {

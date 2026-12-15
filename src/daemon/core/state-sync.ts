@@ -15,6 +15,7 @@ import type { FlightTraceCategory } from '../flight-recorder.js';
 import { checkProjectWait, type MemoryToolContext } from '../memory-tool-handler.js';
 import { handleOwnerSharedMemoryMessage } from '../chat/shared-memory-chat.js';
 import { classifyOwnerOrder } from '../owner-chat.js';
+import { handleOwnerProposalChat } from '../protection-tool-handler.js';
 import { bad, capabilities, listPlaybookSummaries } from '../receipt-projector.js';
 import { RuntimeStateTracker } from '../runtime-state-tracker.js';
 import {
@@ -706,6 +707,7 @@ export class StateSyncController {
       this.host.executeLocalOwnerHalt(event, safeMsg);
       return;
     }
+    const proposalRes = handleOwnerProposalChat(this.host.getMemoryCtx(), safeMsg);
     if (!order) {
       services.metrics.recordCompanionChat({
         kind: 'non_directive',
@@ -727,7 +729,7 @@ export class StateSyncController {
     this.rememberChatReceivedAt(event.seq, event.at);
     services.ownerChat.afterQueryAppended(event, safeMsg, prep);
     if (!order) checkProjectWait(this.host.getMemoryCtx(), { name: msg.name, text });
-    if (order === 'directive') {
+    if (order === 'directive' && !proposalRes?.handled) {
       this.host.wakeAdmissionWaiters();
       if (execState.jobQueue.length > 0 && !execState.queuePaused) {
         this.host.pauseQueue('owner_query_yield', { querySeq: event?.seq ?? null });

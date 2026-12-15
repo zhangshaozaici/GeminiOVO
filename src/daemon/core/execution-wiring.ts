@@ -7,6 +7,7 @@ import {
 } from '../memory-tool-handler.js';
 import { MissionSupervisor } from '../mission-supervisor.js';
 import { PlanRunner, type PlanInvocation } from '../plan-runner.js';
+import { syncWorldProtectionPolicy } from '../protection-tool-handler.js';
 import { ReflexOrchestrator } from '../reflex-orchestrator.js';
 import type {
   CombatTrack,
@@ -115,6 +116,8 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     memoryStore: services.memoryStore,
     sharedMemoryStore: services.sharedMemoryStore,
     projectManager: services.projectManager,
+    ownerProposals: services.ownerProposals,
+    worldProtectionStore: services.worldProtectionStore,
     syncProfileAnchorsAndPolicy: (prof) => reflexOrchestrator.syncProfileAnchorsAndPolicy(prof),
   };
 
@@ -123,6 +126,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     getProfile: host.getProfile,
     getProfileMeta: host.getProfileMeta,
     profileHints: host.profileHints,
+    syncWorldProtection: (prof) => { syncWorldProtectionPolicy(memoryCtx, prof); },
     getEpoch: host.getEpoch,
     getState: host.getState,
     getActiveJob: () => execState.active,

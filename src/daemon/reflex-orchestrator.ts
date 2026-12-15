@@ -82,6 +82,7 @@ export interface ReflexOrchestratorHost extends DaemonRuntimeView {
   getProfile: () => string | null | undefined;
   getProfileMeta: (profile: string | null | undefined) => ProfileMetaLike | null | undefined;
   profileHints: (meta?: ProfileMetaLike | null) => UnknownRecord;
+  syncWorldProtection?: (profile: string) => void;
   getActiveJob: () => JobRecord | null;
   isForegroundReserved: () => boolean;
   arbiter: ActionArbiter;
@@ -212,6 +213,7 @@ export class ReflexOrchestrator {
         stack.clearAnchor?.('base');
       }
     }
+    this.host.syncWorldProtection?.(profile);
     body.setAutonomyPolicy?.({
       autoDefend: meta?.autoDefend ?? true,
       ...hints,

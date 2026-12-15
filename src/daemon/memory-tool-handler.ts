@@ -6,7 +6,10 @@ import { classifyOwnerOrder } from './chat/intent-classifier.js';
 import { safeBodyDimension } from './body-accessors.js';
 import { bad } from './receipt-projector.js';
 import type { DaemonRuntimeView } from './daemon-host.js';
+import type { OwnerProposalManager } from './owner-proposals.js';
 import type { ProjectManager } from './project-manager.js';
+import { handleMarkHomeProposal, handleProtectionMemoryAction } from './protection-tool-handler.js';
+import type { WorldProtectionStore } from './world-protection-store.js';
 import {
   asNumber,
   asRecord,
@@ -34,6 +37,8 @@ export interface MemoryToolContext extends DaemonRuntimeView {
   memoryStore: MemoryStore;
   sharedMemoryStore?: SharedMemoryStore;
   projectManager: ProjectManager;
+  ownerProposals?: OwnerProposalManager;
+  worldProtectionStore?: WorldProtectionStore;
   syncProfileAnchorsAndPolicy: (profile: string) => void;
 }
 
@@ -276,10 +281,15 @@ export async function handleMemoryCall(
       dimension: asString(args.dimension) ?? liveDim ?? 'overworld',
       meta: asRecord(args.meta) ?? null,
     });
-    if (currentProfile && (args.kind === 'home' || args.id === 'home' || args.key === 'home')) {
-      ctx.syncProfileAnchorsAndPolicy(currentProfile);
+    if (args.kind === 'home' || args.id === 'home' || args.key === 'home') {
+      if (currentProfile) ctx.syncProfileAnchorsAndPolicy(currentProfile);
+      const protectionProposal = handleMarkHomeProposal(ctx, args);
+      return { ...res, protection_proposal: protectionProposal };
     }
     return res;
+  }
+  if (action === 'protection') {
+    return handleProtectionMemoryAction(ctx, args);
   }
   if (action === 'project_set') {
     return ctx.projectManager.setProject({

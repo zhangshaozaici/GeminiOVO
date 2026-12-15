@@ -8,7 +8,9 @@ import { SharedMemoryCurator } from '../shared-memory-curator.js';
 import { SharedMemoryStore } from '../shared-memory-store.js';
 import { MetricsTracker } from '../metrics-tracker.js';
 import { OwnerChatController } from '../owner-chat.js';
+import { OwnerProposalManager } from '../owner-proposals.js';
 import { ProjectManager } from '../project-manager.js';
+import { WorldProtectionStore } from '../world-protection-store.js';
 import type {
   CommandPolicyLike,
   DaemonBodyPortLike,
@@ -71,6 +73,8 @@ export interface SupportServices {
   blueprintManager: BlueprintManager;
   projectManager: ProjectManager;
   ownerChat: OwnerChatController;
+  ownerProposals: OwnerProposalManager;
+  worldProtectionStore: WorldProtectionStore;
 }
 
 export function createSupportServices(host: SupportWiringHost): SupportServices {
@@ -130,6 +134,8 @@ export function createSupportServices(host: SupportWiringHost): SupportServices 
     isDisconnecting: host.isDisconnecting,
     sharedMemoryStore,
   });
+  const worldProtectionStore = new WorldProtectionStore({ dir: memoryStore.dir });
+  const ownerProposals = new OwnerProposalManager();
   const blueprintManager = new BlueprintManager({ baseDir: memoryStore.dir });
   const projectManager = new ProjectManager({
     memoryStore,
@@ -181,5 +187,7 @@ export function createSupportServices(host: SupportWiringHost): SupportServices 
     blueprintManager,
     projectManager,
     ownerChat,
+    ownerProposals,
+    worldProtectionStore,
   };
 }
