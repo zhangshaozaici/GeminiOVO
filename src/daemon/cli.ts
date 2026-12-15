@@ -282,7 +282,7 @@ if (process.env.GEMINI_OVO_DAEMON_LIB_ONLY !== '1') {
         for (const box of profile.writePolicy.protectedRegions) blockPolicy.addProtectedRegion({ ...box, worldProfile:profile.name });
         for (const box of profile.writePolicy.authorizedZones) blockPolicy.addAuthorizedZone({ ...box, worldProfile:profile.name });
         const body = new MineflayerAdapter({ blockPolicy,
-          createDriver:() => createMineflayerDriver(profile, { resolveEndpoint:resolveProfileEndpoint }) });
+          createDriver:() => createMineflayerDriver(profile, { blockPolicy, resolveEndpoint:resolveProfileEndpoint }) });
         return { owners, commandPolicy, body };
       };
       const resolveProfileServices = (profileName: string) => {

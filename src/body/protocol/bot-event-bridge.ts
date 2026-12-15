@@ -203,6 +203,10 @@ export class BotEventBridge {
       const seedHex = extractHashedSeedHex(packet?.hashedSeed);
       if (seedHex) s.hashedSeed = seedHex;
     }, true);
+    on(channel, 'spawn_position', (rawPacket: unknown) => {
+      const pos = point(asRecord(rawPacket)?.location);
+      if (pos) s.spawnPos = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
+    }, true);
     on(channel, 'respawn', (rawPacket: unknown) => {
       const packet = asRecord(rawPacket);
       s.quickBarSynced = false;

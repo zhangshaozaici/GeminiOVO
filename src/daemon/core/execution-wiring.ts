@@ -7,12 +7,14 @@ import {
 } from '../memory-tool-handler.js';
 import { MissionSupervisor } from '../mission-supervisor.js';
 import { PlanRunner, type PlanInvocation } from '../plan-runner.js';
+import { syncWorldProtectionPolicy } from '../protection-tool-handler.js';
 import { ReflexOrchestrator } from '../reflex-orchestrator.js';
 import type {
   CombatTrack,
   CommandPolicyLike,
   DaemonBodyPortLike,
   DaemonRunnerLike,
+  OwnerRegistryLike,
   ProfileMetaLike,
   TacticalFrameLike,
   UnknownRecord,
@@ -23,6 +25,7 @@ export interface ExecutionWiringHost {
   execState: DaemonExecutionState;
   services: SupportServices;
   getBody: () => DaemonBodyPortLike;
+  getOwners: () => OwnerRegistryLike;
   getRunner: () => DaemonRunnerLike;
   getCommandPolicy: () => CommandPolicyLike;
   getProfile: () => string | null | undefined;
@@ -99,6 +102,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
 
   const memoryCtx: MemoryToolContext = {
     getBody: host.getBody,
+    getOwners: host.getOwners,
     getProfile: host.getProfile,
     getProfileMeta: host.getProfileMeta,
     getEpoch: host.getEpoch,
@@ -110,8 +114,11 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     hasRepliedQuery: host.hasRepliedQuery,
     events: services.events,
     memoryStore: services.memoryStore,
+    sharedMemoryStore: services.sharedMemoryStore,
     projectManager: services.projectManager,
     smeltWatch: services.smeltWatch,
+    ownerProposals: services.ownerProposals,
+    worldProtectionStore: services.worldProtectionStore,
     syncProfileAnchorsAndPolicy: (prof) => reflexOrchestrator.syncProfileAnchorsAndPolicy(prof),
   };
 
@@ -120,6 +127,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     getProfile: host.getProfile,
     getProfileMeta: host.getProfileMeta,
     profileHints: host.profileHints,
+    syncWorldProtection: (prof) => { syncWorldProtectionPolicy(memoryCtx, prof); },
     getEpoch: host.getEpoch,
     getState: host.getState,
     getActiveJob: () => execState.active,

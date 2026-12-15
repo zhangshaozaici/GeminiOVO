@@ -13,7 +13,9 @@ import { safeHandItem } from '../body-accessors.js';
 import type { DaemonExecutionState } from '../daemon-host.js';
 import type { FlightTraceCategory } from '../flight-recorder.js';
 import { checkProjectWait, type MemoryToolContext } from '../memory-tool-handler.js';
+import { handleOwnerSharedMemoryMessage } from '../chat/shared-memory-chat.js';
 import { classifyOwnerOrder } from '../owner-chat.js';
+import { handleOwnerProposalChat } from '../protection-tool-handler.js';
 import { bad, capabilities, listPlaybookSummaries } from '../receipt-projector.js';
 import { RuntimeStateTracker } from '../runtime-state-tracker.js';
 import {
@@ -704,6 +706,7 @@ export class StateSyncController {
       this.host.executeLocalOwnerHalt(event, safeMsg);
       return;
     }
+    const proposalRes = handleOwnerProposalChat(this.host.getMemoryCtx(), safeMsg);
     if (!order) {
       services.metrics.recordCompanionChat({
         kind: 'non_directive',
@@ -712,17 +715,19 @@ export class StateSyncController {
     }
     services.ownerChat.handleOwnerOffer(safeMsg);
     const prep = services.ownerChat.prepareOwnerQuery(safeMsg, { epoch: asNumber(msg.epoch), isSpawning: state === C.SPAWNING, order });
+    const sharedMemPatch = handleOwnerSharedMemoryMessage({ msg: safeMsg, owners, memoryCtx: this.host.getMemoryCtx() });
     const event = services.events.append('query', {
       name: msg.name,
       text,
       untrusted: true,
       ...(order ? { owner_intent: order } : {}),
+      ...(sharedMemPatch ?? {}),
       local_answered: false,
     });
     this.rememberChatReceivedAt(event.seq, event.at);
     services.ownerChat.afterQueryAppended(event, safeMsg, prep);
     if (!order) checkProjectWait(this.host.getMemoryCtx(), { name: msg.name, text });
-    if (order === 'directive') {
+    if (order === 'directive' && !proposalRes?.handled) {
       this.host.wakeAdmissionWaiters();
       if (execState.jobQueue.length > 0 && !execState.queuePaused) {
         this.host.pauseQueue('owner_query_yield', { querySeq: event?.seq ?? null });

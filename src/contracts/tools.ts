@@ -1,6 +1,18 @@
 import { LIMITS, MEMORY_ACTIONS } from './protocol.js';
 import { BLUEPRINT_ACTIONS, BLUEPRINT_FACINGS, BLUEPRINT_ROOFS, BLUEPRINT_STYLES, BLUEPRINT_TEMPLATES } from './blueprints.js';
 import { PLAYBOOK_IDS, normalizeRunScriptInvocation } from './playbooks.js';
+import {
+  normalizePlanBranch,
+  normalizePlanLimits,
+  normalizePlanObjective,
+  normalizePlanTarget,
+  validatePlanControlFlow,
+  type PlanBranchSpec,
+  type PlanControlFlowOptions,
+  type PlanControlFlowStep,
+  type PlanLoopLimits,
+  type PlanObjectiveSpec,
+} from './plan-branch-validation.js';
 import { assertIntPos, assertIntRange, assertPlainObject, assertPropsMap, bad, isPlainObject, normalizeRegistryName, rejectUnknownKeys } from './validators.js';
 
 const planId = { type: 'string' };
@@ -10,7 +22,7 @@ const choice = (...groups: string[][]) => groups.map(required => ({ required }))
 const stepList = { type: 'array', maxItems: LIMITS.SCRIPT_PIPELINE_MAX_STEPS, items: { $ref: '#/$defs/step' } };
 const pipelineSchema = {
   type: 'object', additionalProperties: false, required: ['op'],
-  description: 'start:steps;append:plan_id+expected_rev+steps;revise:+tail;resume.',
+  description: 'start/append/revise/resume plan.',
   properties: {
     op: { enum: ['start', 'append', 'revise', 'resume'] },
     steps: { ...stepList, minItems: 1 },
@@ -18,6 +30,8 @@ const pipelineSchema = {
     plan_id: planId,
     expected_rev: { type: 'integer', minimum: 1 },
     silent: { type: 'boolean' },
+    limits: { type: 'object' },
+    objective: { type: 'object' },
   },
 };
 
@@ -156,16 +170,18 @@ export const MCP_TOOLS = Object.freeze([
       $defs: {
         step: {
           type: 'object', additionalProperties: false, required: ['id'],
-          oneOf: choice(['playbook'], ['code', 'expect']),
+          anyOf: choice(['playbook'], ['code', 'expect'], ['branch']),
           properties: {
             id: { type: 'string' },
             playbook: { $ref: '#/properties/playbook' },
             params: { type: 'object' },
             version: { const: 1 },
             code: { $ref: '#/properties/code' },
-            expect: { type: 'object', description: '{block,pos,props?} or {item,min}.' },
+            expect: { type: 'object' },
             inputs: { type: 'object' },
             silent: { type: 'boolean' },
+            branch: { type: 'object' },
+            next: { type: 'string' },
           },
         },
       },
@@ -196,7 +212,7 @@ export const MCP_TOOLS = Object.freeze([
       required: ['action'],
       properties: {
         action: { type: 'string', enum: MEMORY_ACTIONS },
-        scope: { type: 'string', enum: ['world', 'character', 'all'] },
+        scope: { type: 'string', enum: ['world', 'character', 'shared', 'all'] },
         query: { type: 'string' },
         category: { type: 'string' },
         tags: { type: 'array', items: { type: 'string' } },
@@ -214,7 +230,7 @@ export const MCP_TOOLS = Object.freeze([
         milestones: { type: 'array' },
         wait: { type: 'object' },
         clear: { type: 'boolean' },
-        op: { type: 'string', enum: ['list', 'add', 'fulfill', 'cancel'] },
+        op: { type: 'string' },
         player: { type: 'string' },
         role: { type: 'string', enum: ['owner', 'friend', 'stranger'] },
         item: { type: 'string' },
@@ -293,27 +309,34 @@ export function normalizePipelineExpect(expect: unknown, allowRefs = false) {
   return { item: field('item', normalizeRegistryName), min: expect.min };
 }
 
-export function checkPipelineTail(prefix: ReadonlyArray<{ id: string }>, tail: ReadonlyArray<{ id: string; refs: Iterable<string> }>) {
+export function checkPipelineTail(
+  prefix: ReadonlyArray<PlanControlFlowStep>,
+  tail: ReadonlyArray<PlanControlFlowStep>,
+  opts: PlanControlFlowOptions = {},
+) {
   const ids = new Set(prefix.map((step) => step.id));
   if (prefix.length + tail.length > LIMITS.SCRIPT_PIPELINE_MAX_STEPS) bad('Pipeline exceeds its step limit.');
   for (const step of tail) {
     if (ids.has(step.id)) bad(`Duplicate or already started pipeline step "${step.id}".`);
-    for (const id of step.refs) {
+    for (const id of step.refs ?? []) {
       if (!ids.has(id)) bad(`Step "${step.id}" references "${id}", which is not earlier in the pipeline.`);
     }
     ids.add(step.id);
   }
+  validatePlanControlFlow(prefix, tail, opts);
 }
 
 export interface NormalizedPipelineStep {
   id: string;
-  mode: 'code' | 'playbook';
+  mode: 'code' | 'playbook' | 'branch';
   code?: string;
   playbook?: string;
   version?: number;
   params?: Record<string, unknown>;
   expect?: Record<string, unknown>;
   inputs?: Record<string, unknown>;
+  branch?: PlanBranchSpec;
+  next?: string;
   silent: boolean;
   refs: string[];
 }
@@ -325,6 +348,8 @@ export interface NormalizedPipelineCommand {
   expected_rev?: number;
   steps?: NormalizedPipelineStep[];
   tail?: NormalizedPipelineStep[];
+  limits?: PlanLoopLimits;
+  objective?: PlanObjectiveSpec;
 }
 
 export function normalizePipelineInvocation(args: Record<string, unknown>) {
@@ -340,16 +365,23 @@ export function normalizePipelineInvocation(args: Record<string, unknown>) {
   if (op === 'revise' && Object.hasOwn(p, 'steps')) bad('pipeline op="revise" expects "tail" (not "steps"); use op="start" or op="append" for "steps".');
   if (start && (Object.hasOwn(p, 'plan_id') || Object.hasOwn(p, 'tail'))) bad('pipeline op="start" expects "steps" (not "plan_id" or "tail"); use op="revise" or op="resume" for an existing plan.');
   if (op === 'resume' && (Object.hasOwn(p, 'steps') || Object.hasOwn(p, 'tail'))) bad('pipeline op="resume" accepts only "plan_id" and "expected_rev" (not "steps" or "tail").');
-  rejectUnknownKeys(p, start ? ['op', 'steps', 'silent'] :
-    ['op', 'plan_id', 'expected_rev', ...(append ? ['steps'] : op === 'revise' ? ['tail'] : [])], 'pipeline');
+  rejectUnknownKeys(p, start ? ['op', 'steps', 'silent', 'limits', 'objective'] :
+    ['op', 'plan_id', 'expected_rev', ...(append ? ['steps'] : op === 'revise' ? ['tail', 'limits', 'objective'] : [])], 'pipeline');
   let command: NormalizedPipelineCommand;
   if (!start) {
     if (typeof p.plan_id !== 'string' || !p.plan_id) bad('Invalid plan_id.');
     assertIntRange(p.expected_rev, 'expected_rev', 1, Number.MAX_SAFE_INTEGER);
     command = { op, plan_id: p.plan_id, expected_rev: p.expected_rev };
+    if (op === 'revise' && p.limits !== undefined) command.limits = normalizePlanLimits(p.limits);
+    if (op === 'revise' && p.objective !== undefined) command.objective = normalizePlanObjective(p.objective);
   } else {
     if (p.silent !== undefined && typeof p.silent !== 'boolean') bad('Invalid pipeline silent flag.');
-    command = { op, silent: p.silent === true };
+    command = {
+      op,
+      silent: p.silent === true,
+      ...(p.limits !== undefined ? { limits: normalizePlanLimits(p.limits) } : {}),
+      ...(p.objective !== undefined ? { objective: normalizePlanObjective(p.objective) } : {}),
+    };
   }
   if (op !== 'resume') {
     const list = p[listKey];
@@ -361,15 +393,32 @@ export function normalizePipelineInvocation(args: Record<string, unknown>) {
       if (typeof id !== 'string' || !stepId.test(id)) bad('Invalid pipeline step id.');
       if (silent !== undefined && typeof silent !== 'boolean') bad('Invalid step silent flag.');
       const isCode = Object.hasOwn(raw, 'code');
-      rejectUnknownKeys(raw, ['id', 'silent', 'expect', ...(isCode ? ['code', 'inputs'] : ['playbook', 'params', 'version'])], 'step');
+      const isPlaybook = Object.hasOwn(raw, 'playbook');
+      const hasBranch = Object.hasOwn(raw, 'branch');
+      const hasNext = Object.hasOwn(raw, 'next');
+      if (isCode && isPlaybook) bad('Pipeline step cannot specify both code and playbook.');
+      if (hasBranch && hasNext) bad(`Step "${id}" cannot specify both "branch" and "next".`);
+      const isDecision = !isCode && !isPlaybook && hasBranch;
+      if (isDecision && Object.hasOwn(raw, 'expect')) {
+        bad(`Decision step "${id}" cannot specify "expect"; keep outcome verification separate from branch routing.`);
+      }
+      rejectUnknownKeys(
+        raw,
+        isDecision
+          ? ['id', 'silent', 'branch']
+          : ['id', 'silent', 'expect', 'branch', 'next', ...(isCode ? ['code', 'inputs'] : ['playbook', 'params', 'version'])],
+        'step',
+      );
       const refs = new Set<string>();
       const canonical = <T>(value: T): T => mapPipelineRefs(value, (ref: string, key: string) => {
         refs.add(ref);
         return { $ref: `${ref}.${key}` };
       });
-      let invocationBody: Omit<NormalizedPipelineStep, 'id' | 'expect' | 'inputs' | 'silent' | 'refs'>;
+      let invocationBody: Omit<NormalizedPipelineStep, 'id' | 'expect' | 'inputs' | 'branch' | 'next' | 'silent' | 'refs'>;
       let inputs: Record<string, unknown> | undefined;
-      if (isCode) {
+      if (isDecision) {
+        invocationBody = { mode: 'branch' };
+      } else if (isCode) {
         const inv = normalizeRunScriptInvocation({ code });
         const rawInputs = raw.inputs ?? {};
         assertPlainObject(rawInputs, 'inputs');
@@ -390,13 +439,25 @@ export function normalizePipelineInvocation(args: Record<string, unknown>) {
             : { mode: 'code', code: inv.code };
         }
       }
-      const expect = raw.expect !== undefined || isCode ? canonical(normalizePipelineExpect(raw.expect, true)) : undefined;
-      return { id, ...invocationBody, ...(expect && { expect }), ...(inputs && { inputs }),
-        silent: silent === true, refs: [...refs] };
+      const expect = !isDecision && (raw.expect !== undefined || isCode) ? canonical(normalizePipelineExpect(raw.expect, true)) : undefined;
+      const branch = hasBranch ? normalizePlanBranch(raw.branch, canonical) : undefined;
+      const next = hasNext ? normalizePlanTarget(raw.next, `step "${id}".next`) : undefined;
+      return {
+        id,
+        ...invocationBody,
+        ...(expect && { expect }),
+        ...(inputs && { inputs }),
+        ...(branch && { branch }),
+        ...(next !== undefined && { next }),
+        silent: silent === true,
+        refs: [...refs],
+      };
     });
     if (listKey === 'steps') command.steps = normalizedSteps;
     else command.tail = normalizedSteps;
-    if (start && command.steps) checkPipelineTail([], command.steps);
+    if (start && command.steps) {
+      checkPipelineTail([], command.steps, { limits: command.limits, objective: command.objective });
+    }
   }
   return { mode: 'pipeline' as const, command, keyParts: ['pipeline', command] };
 }

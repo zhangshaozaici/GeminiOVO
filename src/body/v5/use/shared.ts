@@ -153,7 +153,14 @@ export interface PlacementSpecLike {
 }
 
 export interface UsePolicyLike {
-  checkUse(req: { worldProfile?: string; dimension: string; pos: Vec3Like; bufferRadius: number }): {
+  checkUse(req: {
+    worldProfile?: string;
+    dimension: string;
+    pos: Vec3Like;
+    bufferRadius: number;
+    actionKind?: 'door' | 'facility' | 'mechanism' | 'container' | 'write' | 'generic';
+    blockName?: string | null;
+  }): {
     allowed: boolean;
     code?: string;
     reason?: string;
@@ -854,84 +861,7 @@ export function detectNetherPortalInterior(terrain: UseTerrainView, start: Vec3L
   return null;
 }
 
-export function authorizeCells(
-  driver: UseDriverLike,
-  policy: UsePolicyLike,
-  profileName: string | undefined,
-  dimension: string,
-  cells: Iterable<Vec3Like>,
-  {
-    bufferRadius = 1,
-    cache = null,
-    skipCache = false,
-  }: { bufferRadius?: number; cache?: Set<string> | null; skipCache?: boolean } = {}
-): UseResult | null {
-  for (const pos of cells) {
-    const k = key(pos);
-    const cacheKey = `${k}:${bufferRadius}`;
-    if (!skipCache && (cache?.has(cacheKey) || (bufferRadius === 0 && cache?.has(`${k}:1`)))) continue;
-    if (driver.isProtectedCell?.(pos, dimension)) {
-      return blocked('protected_region', { pos });
-    }
-    const verdict = policy.checkUse({ worldProfile: profileName, dimension, pos, bufferRadius });
-    if (!verdict.allowed) {
-      return blocked(verdict.code === E.PROTECTED_REGION ? 'protected_region' : 'policy_denied', {
-        pos,
-        message: verdict.reason,
-      });
-    }
-    cache?.add(cacheKey);
-    if (bufferRadius === 1) cache?.add(`${k}:0`);
-  }
-  return null;
-}
-
-export function authorizeWriteCells(
-  driver: UseDriverLike,
-  policy: UsePolicyLike,
-  profileName: string | undefined,
-  dimension: string,
-  terrain: UseTerrainView,
-  cells: Iterable<Vec3Like>,
-  {
-    action = 'place',
-    allowOverwrite = false,
-    isEmpty = null,
-    useCache = null,
-    writeCache = null,
-  }: {
-    action?: string;
-    allowOverwrite?: boolean;
-    isEmpty?: ((cell: UseTerrainCell, pos: Vec3Like) => boolean) | null;
-    useCache?: Set<string> | null;
-    writeCache?: Set<string> | null;
-  } = {}
-): UseResult | null {
-  const useDenied = authorizeCells(driver, policy, profileName, dimension, cells, { bufferRadius: 1, cache: useCache });
-  if (useDenied) return useDenied;
-  for (const pos of cells) {
-    const k = `${action}:${allowOverwrite ? 1 : 0}:${key(pos)}`;
-    if (!isEmpty && writeCache?.has(k)) continue;
-    const b = terrain.at(pos);
-    const isTargetEmpty = isEmpty ? Boolean(isEmpty(b, pos)) : Boolean(b.isReplaceable ?? b.isAir);
-    const verdict = policy.checkWrite({
-      action,
-      worldProfile: profileName,
-      dimension,
-      pos,
-      isTargetEmpty,
-      allowOverwrite,
-    });
-    if (!verdict.allowed) {
-      return blocked(verdict.code === E.PROTECTED_REGION ? 'protected_region' : 'policy_denied', {
-        pos,
-        message: verdict.reason,
-      });
-    }
-    if (!isEmpty) writeCache?.add(k);
-  }
-  return null;
-}
+export { authorizeCells, authorizeWriteCells } from './policy-guard.js';
 
 const CHEST_PARTNER_OFFSETS = Object.freeze({
   north: Object.freeze({ left: [1, 0, 0], right: [-1, 0, 0] }),

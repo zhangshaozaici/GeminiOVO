@@ -1,22 +1,29 @@
 import { CONNECTION_STATES as C } from '../contracts/index.js';
 import { resolveWorldKey, type MemoryStore } from './memory-store.js';
+import type { SharedMemoryStore } from './shared-memory-store.js';
+import { handleSharedMemoryCall } from './shared-memory-tool.js';
 import { classifyOwnerOrder } from './chat/intent-classifier.js';
 import { safeBodyDimension } from './body-accessors.js';
 import { bad } from './receipt-projector.js';
 import type { DaemonRuntimeView } from './daemon-host.js';
+import type { OwnerProposalManager } from './owner-proposals.js';
 import type { ProjectManager } from './project-manager.js';
 import type { SmeltWatchManager } from './smelt-watch.js';
+import { handleMarkHomeProposal, handleProtectionMemoryAction } from './protection-tool-handler.js';
+import type { WorldProtectionStore } from './world-protection-store.js';
 import {
   asNumber,
   asRecord,
   asString,
   getErrorMessage,
   type DaemonEventRecord,
+  type OwnerRegistryLike,
   type ProfileMetaLike,
   type UnknownRecord,
 } from './types.js';
 
 export interface MemoryToolContext extends DaemonRuntimeView {
+  getOwners?: () => OwnerRegistryLike | null | undefined;
   getProfile: () => string | null | undefined;
   getProfileMeta: (profile: string | null | undefined) => ProfileMetaLike | null | undefined;
   isClosed: () => boolean;
@@ -29,8 +36,11 @@ export interface MemoryToolContext extends DaemonRuntimeView {
   /** @deprecated Prefer `hasRepliedQuery`; retained for backward compatibility with direct MemoryToolContext callers. */
   repliedQuerySeqs?: Set<number>;
   memoryStore: MemoryStore;
+  sharedMemoryStore?: SharedMemoryStore;
   projectManager: ProjectManager;
   smeltWatch?: SmeltWatchManager;
+  ownerProposals?: OwnerProposalManager;
+  worldProtectionStore?: WorldProtectionStore;
   syncProfileAnchorsAndPolicy: (profile: string) => void;
 }
 
@@ -225,6 +235,9 @@ export async function handleMemoryCall(
     return ctx.memoryStore.worldGet({ worldKey, dimension: asString(args.dimension) ?? liveDim });
   }
   if (action === 'recall') {
+    if (asString(args.scope) === 'shared') {
+      return handleSharedMemoryCall(ctx, 'recall', args, profile);
+    }
     if (isReady) syncLiveContainersToMemory(ctx, worldKey);
     return ctx.memoryStore.recall({
       worldKey,
@@ -237,6 +250,9 @@ export async function handleMemoryCall(
     });
   }
   if (action === 'remember') {
+    if (asString(args.scope) === 'shared') {
+      return handleSharedMemoryCall(ctx, 'remember', args, profile);
+    }
     return ctx.memoryStore.remember({
       worldKey,
       profile,
@@ -268,10 +284,15 @@ export async function handleMemoryCall(
       dimension: asString(args.dimension) ?? liveDim ?? 'overworld',
       meta: asRecord(args.meta) ?? null,
     });
-    if (currentProfile && (args.kind === 'home' || args.id === 'home' || args.key === 'home')) {
-      ctx.syncProfileAnchorsAndPolicy(currentProfile);
+    if (args.kind === 'home' || args.id === 'home' || args.key === 'home') {
+      if (currentProfile) ctx.syncProfileAnchorsAndPolicy(currentProfile);
+      const protectionProposal = handleMarkHomeProposal(ctx, args);
+      return { ...res, protection_proposal: protectionProposal };
     }
     return res;
+  }
+  if (action === 'protection') {
+    return handleProtectionMemoryAction(ctx, args);
   }
   if (action === 'project_set') {
     return ctx.projectManager.setProject({

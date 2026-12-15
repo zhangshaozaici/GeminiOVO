@@ -1,4 +1,10 @@
-import type { TraceCategory, TraceRecordInput } from '../contracts/index.js';
+import type {
+  PlanBranchSpec,
+  PlanLoopLimits,
+  PlanObjectiveSpec,
+  TraceCategory,
+  TraceRecordInput,
+} from '../contracts/index.js';
 import type { FallWaterArbiterPort, FallWaterLeaseHandler } from '../body/index.js';
 
 export type UnknownRecord = Record<string, unknown>;
@@ -246,6 +252,7 @@ export interface DaemonBodyPortLike {
   telemetry?: () => UnknownRecord | null | undefined;
   tacticalFrame?: () => TacticalFrameLike | null | undefined;
   getWorldFingerprint?: () => string | null;
+  getWorldIdentity?: () => { hashedSeed?: string | null; levelId?: string | null; lanMotd?: string | null; spawnPos?: Point3 | null; ambiguous?: boolean } | null;
   stop?: (opts?: UnknownRecord) => Promise<unknown> | unknown;
   stopControls?: () => Promise<unknown> | unknown;
   releaseControlKeys?: (opts?: { abortDig?: boolean }) => Promise<unknown> | unknown;
@@ -313,8 +320,16 @@ export interface CommandPolicyLike {
 export interface OwnerRegistryLike {
   isOwner?(identity?: { name?: string | null; uuid?: string | null }): boolean;
   isFriend?(identity?: { name?: string | null; uuid?: string | null }): boolean;
+  resolveOwnerKey?(identity?: { name?: string | null; uuid?: string | null }): string | null;
   roleOf?(identity?: { name?: string | null; uuid?: string | null }): string;
   getRole?(identity?: { name?: string | null; uuid?: string | null }): string;
+  resolveOwner?(identity?: { name?: string | null; uuid?: string | null }): { ownerKey: string; name: string | null; uuid: string | null; trustedIdentity: boolean } | null;
+  resolveOwnerIdentity?(identity?: { name?: string | null; uuid?: string | null }): {
+    status: 'resolved' | 'ambiguous' | 'unknown';
+    owner?: { ownerKey: string; name: string | null; uuid: string | null; trustedIdentity: boolean };
+    candidates?: ReadonlyArray<{ ownerKey: string; name: string | null; uuid: string | null; trustedIdentity: boolean }>;
+    reason?: string;
+  };
   listOwners?(): ReadonlyArray<unknown>;
   owners?: Iterable<unknown>;
   friends?: Iterable<unknown>;
@@ -398,7 +413,7 @@ export interface PlanStepCheckpoint {
 
 export interface PlanStepRecord {
   id: string;
-  mode?: 'playbook' | 'code' | string;
+  mode?: 'playbook' | 'code' | 'branch' | string;
   playbook?: string;
   params?: UnknownRecord;
   inputs?: UnknownRecord;
@@ -407,9 +422,44 @@ export interface PlanStepRecord {
   silent?: boolean;
   timeout_s?: number;
   expect?: UnknownRecord | null;
+  branch?: PlanBranchSpec;
+  next?: string;
   checkpoint?: PlanStepCheckpoint;
   refs: string[];
   [key: string]: unknown;
+}
+
+export interface PlanRemainingNeed {
+  item: string;
+  target: number;
+  basis: 'collected' | 'carried';
+  confirmed: number | null;
+  remaining: number | null;
+  unverifiable?: boolean;
+  reason?: string;
+}
+
+export interface PlanBranchDecision {
+  step_id: string;
+  outcome: 'matched' | 'not_matched' | 'unknown' | 'jump' | 'limit_reached';
+  next_step: string | null;
+  reason: string;
+  observed?: UnknownRecord;
+  detail?: UnknownRecord;
+  at: number;
+}
+
+export interface PlanBranchState {
+  transitions: number;
+  loopIterations: number;
+  startedMono: number;
+  lastDecision: PlanBranchDecision | null;
+  history: PlanBranchDecision[];
+  stepCounts: Record<string, number>;
+  confirmedCollected: number;
+  confirmedByItem: Record<string, number>;
+  pendingBranchStepId: string | null;
+  invalidatedBeforeRev: number;
 }
 
 export interface PlanBudget {
@@ -429,6 +479,8 @@ export interface PlanBlocker {
   requires_revision?: boolean;
   retryable?: boolean;
   stall?: UnknownRecord | null;
+  branch_decision?: PlanBranchDecision | null;
+  remaining_need?: PlanRemainingNeed | null;
   detail?: unknown;
   [key: string]: unknown;
 }
@@ -468,6 +520,9 @@ export interface PlanRecord {
   finalSeq?: number | null;
   pausedAt?: number | null;
   writes?: UnknownRecord[];
+  limits?: PlanLoopLimits | null;
+  objective?: PlanObjectiveSpec | null;
+  branchState?: PlanBranchState | null;
   [key: string]: unknown;
 }
 

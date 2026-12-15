@@ -71,7 +71,13 @@ export async function executeUse(
     const useAuthCache = new Set<string>();
     const writeAuthCache = new Set<string>();
     const authUse: UseState['authUse'] = (cells, opts = {}) =>
-      authorizeCells(driver, policy, profileName, dimension, cells, { ...opts, skipCache: opts.skipCache === true, cache: useAuthCache });
+      authorizeCells(driver, policy, profileName, dimension, cells, {
+        ...opts,
+        terrain,
+        posture,
+        skipCache: opts.skipCache === true,
+        cache: useAuthCache,
+      });
     const authWrite: UseState['authWrite'] = (cells, opts = {}) =>
       authorizeWriteCells(driver, policy, profileName, dimension, terrain, cells, {
         ...opts,

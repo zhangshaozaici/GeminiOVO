@@ -212,6 +212,8 @@ export interface DriverSessionLifecycle {
   authTimer: ReturnType<typeof setTimeout> | null;
   levelId: string | number | null;
   hashedSeed?: string | null;
+  lanMotd?: string | null;
+  spawnPos?: Vec3Like | null;
   respawnLevelChanged: boolean;
   waitingPhysicsAfterRespawn: boolean;
   quickBarSynced: boolean;
