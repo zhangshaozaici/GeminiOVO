@@ -34,6 +34,15 @@ import {
   recordBranchStepOutcome,
   type PlanBranchEvalContext,
 } from './plan-branching.js';
+import {
+  ensureTripLedger,
+  preparePlanTripStep,
+  reconcilePendingUnknownOnResume,
+  recordTripStepOutcome,
+  recordUnconfirmedTripFence,
+  syncTripLedgerOnRevise,
+  wrapPlanDispatch,
+} from './plan-trip-ledger.js';
 import { bad, withRunnerEvidence } from './receipt-projector.js';
 import {
   asNumber,
@@ -98,6 +107,7 @@ export interface PlanMissionSupervisorPort {
 
 export interface PlanRunnerHost extends DaemonRuntimeView {
   getRunner: () => DaemonRunnerLike;
+  getProfile?: () => string | null | undefined;
   getPlaybookOverrideDir: () => string | undefined;
   arbiter: ActionArbiter;
   metrics: MetricsTracker;
@@ -127,7 +137,10 @@ export class PlanRunner {
 
   planStatus(plan: PlanRecord): UnknownRecord {
     const { budget } = plan;
-    const remainingNeed = plan.objective ? computeRemainingNeed(plan, this.host.getBody(), this.host.getEpoch()) : null;
+    const settled = plan.state === P.COMPLETED || plan.state === P.CANCELLED || plan.epoch !== this.host.getEpoch();
+    const remainingNeed = plan.objective
+      ? ((settled && plan.lastRemainingNeed) || computeRemainingNeed(plan, this.host.getBody(), this.host.getEpoch()))
+      : null;
     return structuredClone({
       plan_id: plan.id,
       plan_rev: plan.rev,
@@ -203,11 +216,13 @@ export class PlanRunner {
     if (plan.blocker?.requires_revision && !command.tail.length) {
       bad('Provide a recovery step or cancel the pipeline.');
     }
+    const prevObjective = plan.objective ?? null;
     plan.steps = [...prefix, ...command.tail];
     plan.limits = nextLimits;
     plan.objective = nextObjective;
     plan.rev++;
     if (hasConditionalPlanConfig(plan)) ensureBranchState(plan);
+    syncTripLedgerOnRevise(plan, prevObjective, this.host.getBody(), this.host.getEpoch());
     invalidatePlanBranches(plan);
     if (replacingRetry) {
       plan.next = cutIndex;
@@ -300,6 +315,8 @@ export class PlanRunner {
       limits,
       objective,
       branchState: null,
+      tripLedger: null,
+      lastRemainingNeed: null,
       budget: {
         wallMs,
         writeCalls: LIMITS.RUN_SCRIPT_PLAYBOOK_MAX_WRITE_CALLS,
@@ -309,6 +326,7 @@ export class PlanRunner {
       },
     };
     if (hasConditionalPlanConfig(plan)) ensureBranchState(plan);
+    if (plan.objective) ensureTripLedger(plan, this.host.getBody(), this.host.getEpoch());
     return { plan, retired };
   }
 
@@ -462,6 +480,11 @@ export class PlanRunner {
     };
     const hasWriteFence = () =>
       Boolean(this.host.arbiter.dirty || this.host.arbiter.hasActiveWriteFence?.(lease.mutationRecord ?? null));
+    if (plan.objective) {
+      ensureTripLedger(plan, this.host.getBody(), this.host.getEpoch());
+      reconcilePendingUnknownOnResume(plan, this.host.getBody(), this.host.getEpoch(), hasWriteFence());
+    }
+    const planDispatch = wrapPlanDispatch(plan, dispatch, () => this.host.getBody());
     const branchCtx: PlanBranchEvalContext = {
       body: this.host.getBody(),
       currentEpoch: this.host.getEpoch(),
@@ -571,6 +594,18 @@ export class PlanRunner {
         job.stepCheckpoint = checkpoint;
         checkAdmission();
         invocation = this.resolvePlanStep(plan, step);
+        const preStepBlocker = preparePlanTripStep({
+          plan,
+          step,
+          invocation,
+          body: this.host.getBody(),
+          currentEpoch: this.host.getEpoch(),
+          profile: this.host.getProfile?.(),
+        });
+        if (preStepBlocker) {
+          job.planBlocker = preStepBlocker;
+          break;
+        }
         let validatedPauses = lease.pauses;
         if (Array.isArray(step.refs) && step.refs.length) {
           const boundStep = step;
@@ -591,7 +626,7 @@ export class PlanRunner {
         job.stepHandle =
           invocation.mode === 'playbook'
             ? this.host.missionSupervisor.start(invocation, {
-                dispatch,
+                dispatch: planDispatch,
                 checkAdmission,
                 plan,
                 objectiveState: checkpoint,
@@ -602,7 +637,7 @@ export class PlanRunner {
                   verified = true;
                 },
               })
-            : this.host.getRunner().start!(invocation.code ?? '', dispatch, {
+            : this.host.getRunner().start!(invocation.code ?? '', planDispatch, {
                 includePlaybooks: /\blib\b/.test(step.code ?? ''),
                 overrideDir: this.host.getPlaybookOverrideDir(),
                 getTactical,
@@ -709,13 +744,25 @@ export class PlanRunner {
           ...(confirmed !== undefined ? { confirmed } : {}),
           fact,
         });
-        recordBranchStepOutcome(plan, step.id, confirmed, asString(result.effects));
+        recordBranchStepOutcome(plan, step.id, plan.objective ? undefined : confirmed, asString(result.effects));
+        const tripOutcome = plan.objective
+          ? recordTripStepOutcome(plan, step, invocation, result, this.host.getBody(), this.host.getEpoch())
+          : null;
         this.host.events.append(
           'plan_progress',
           { plan_id: plan.id, plan_rev: plan.rev, job_id: job.id, step_id: step.id },
           { noise: true, foldKey: `plan:${plan.id}` },
         );
         if (!job.yieldRequested && !job.stopping && !job.planCancelled) {
+          if (tripOutcome?.zeroProgressEscalation && (step.branch !== undefined || step.next !== undefined)) {
+            const need = tripOutcome.remainingNeed;
+            job.planBlocker = {
+              reason: 'zero_progress_trips',
+              requires_revision: false,
+              ...(need ? { completed: need.confirmed, trips: need.trips, remaining_need: need } : {}),
+            };
+            break;
+          }
           if (step.branch !== undefined || step.next !== undefined) {
             if (plan.rev !== stepRevBefore) {
               plan.next = index! + 1;
@@ -778,12 +825,16 @@ export class PlanRunner {
           reason === 'stale_reference' ||
           reason === 'stall_deferred');
       if (launched && !verified && !requiresRevision) plan.retry = index;
-      const remainingNeed = plan.objective ? computeRemainingNeed(plan, this.host.getBody(), this.host.getEpoch()) : null;
+      const remainingNeed =
+        checkpoint.unresolvedDispatch || effects === FX.UNKNOWN
+          ? recordUnconfirmedTripFence(plan, step, invocation, this.host.getBody(), this.host.getEpoch())
+          : computeRemainingNeed(plan, this.host.getBody(), this.host.getEpoch(), effects);
+      if (plan.objective) plan.lastRemainingNeed = remainingNeed;
       job.planBlocker = {
         reason,
         requires_revision: requiresRevision,
         ...(stall ? { stall } : {}),
-        ...(remainingNeed ? { remaining_need: remainingNeed } : {}),
+        ...(remainingNeed ? { completed: remainingNeed.confirmed, trips: remainingNeed.trips, remaining_need: remainingNeed } : {}),
       };
       break;
     }
@@ -791,6 +842,9 @@ export class PlanRunner {
     plan.finishing = true;
     const allVerified = Boolean(!job.planBlocker && !job.stopping && !job.yieldRequested && !job.planCancelled && result.state === J.OK);
     const finalEffects = allVerified && effects === FX.PARTIAL ? FX.CONFIRMED : effects;
+    if (plan.objective) {
+      plan.lastRemainingNeed = computeRemainingNeed(plan, this.host.getBody(), this.host.getEpoch(), finalEffects);
+    }
     const startedAt = asNumber(job.startedAt) ?? Date.now();
     return withRunnerEvidence(result, {
       ...result,
@@ -817,6 +871,7 @@ export class PlanRunner {
       state: plan.state,
       effects: plan.effects,
       blocker: plan.blocker,
+      ...(plan.lastRemainingNeed ? { remaining_need: structuredClone(plan.lastRemainingNeed) } : {}),
       ...(plan.finalSeq ? { final_event_seq: plan.finalSeq } : {}),
     });
   }

@@ -199,7 +199,15 @@ export interface DaemonBodyPortLike {
   stopGeneration?: number;
   autoDefend?: boolean;
   fallWaterReflex?: boolean;
-  blockPolicy?: object | null;
+  blockPolicy?: {
+    checkUse?: (req: {
+      worldProfile?: string | null;
+      dimension?: string | null;
+      pos: Point3;
+      bufferRadius?: number;
+      requireAuthorized?: boolean;
+    }) => { allowed: boolean; code?: string; reason?: string };
+  } | null;
   autonomy?: AutonomyStackLike | null;
   autonomyAuthority?: {
     stack?: unknown;
@@ -268,6 +276,7 @@ export interface DaemonBodyPortLike {
   nearbyEntities?: (radius?: number) => EntitySnapshotLike[];
   execute?(capability: string, args: UnknownRecord, ctx?: UnknownRecord): Promise<ActionReceipt>;
   slotSnapshot?: (opts?: UnknownRecord) => { epoch?: number; stale?: boolean; [key: string]: unknown };
+  inspectWindow?: () => unknown;
   authoritativeCount?: (item: string) => number;
   worldSnapshot?: (opts?: UnknownRecord) => {
     readCell: (pos: Point3) => { state?: string; block?: string | null; properties?: UnknownRecord } | null;
@@ -434,8 +443,45 @@ export interface PlanRemainingNeed {
   basis: 'collected' | 'carried';
   confirmed: number | null;
   remaining: number | null;
+  deposited?: number;
+  trips?: number;
+  consecutive_zero_progress_trips?: number;
+  last_confirmed?: number;
   unverifiable?: boolean;
   reason?: string;
+}
+
+export interface PlanPendingReconcile {
+  stepId: string;
+  invBefore: number | null;
+  depositedBefore: number;
+  collectedBefore: number;
+  wasDeposit: boolean;
+  at: number;
+}
+
+export interface PlanTripLedger {
+  item: string;
+  basis: 'collected' | 'carried';
+  target: number;
+  dropoffPos: Point3 | null;
+  baselineInventory: number | null;
+  lastObservedInventory: number | null;
+  depositedConfirmed: number;
+  withdrawnConfirmed: number;
+  collectedConfirmed: number;
+  tripsCompleted: number;
+  consecutiveZeroProgressTrips: number;
+  startedMono: number;
+  stepInvBefore: number | null;
+  stepFreeSlotsBefore: number | null;
+  stepContainerDeposited: number;
+  stepContainerDepositedToDropoff: number;
+  stepContainerWithdrawn: number;
+  stepUsedBodyWrite: boolean;
+  openContainerPos: Point3 | null;
+  openContainerInvStart: number | null;
+  pendingReconcile: PlanPendingReconcile | null;
 }
 
 export interface PlanBranchDecision {
@@ -477,6 +523,8 @@ export interface PlanBlocker {
   reason?: string;
   requires_revision?: boolean;
   retryable?: boolean;
+  completed?: number | null;
+  trips?: number;
   stall?: UnknownRecord | null;
   branch_decision?: PlanBranchDecision | null;
   remaining_need?: PlanRemainingNeed | null;
@@ -522,6 +570,8 @@ export interface PlanRecord {
   limits?: PlanLoopLimits | null;
   objective?: PlanObjectiveSpec | null;
   branchState?: PlanBranchState | null;
+  tripLedger?: PlanTripLedger | null;
+  lastRemainingNeed?: PlanRemainingNeed | null;
   [key: string]: unknown;
 }
 

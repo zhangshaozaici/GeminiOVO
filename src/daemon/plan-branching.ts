@@ -8,6 +8,10 @@ import {
   type PlanRefValue,
 } from '../contracts/index.js';
 import {
+  computeTripRemainingNeed,
+  evaluateTripLoopGuard,
+} from './plan-trip-ledger.js';
+import {
   asNumber,
   asRecord,
   asString,
@@ -218,7 +222,7 @@ function evaluateCondition(
   }
 
   if (cond.kind === 'confirmed_progress') {
-    if (plan.effects === FX.UNKNOWN) {
+    if (plan.effects === FX.UNKNOWN || plan.tripLedger?.pendingReconcile) {
       return { outcome: 'unknown', reason: 'unconfirmed_write_fence', detail: { kind: cond.kind } };
     }
     let itemName: string | undefined;
@@ -284,13 +288,17 @@ function evaluateCondition(
       };
     }
     const state = plan.branchState;
+    const ledgerProgress =
+      plan.tripLedger && plan.tripLedger.item === itemName ? plan.tripLedger.collectedConfirmed : undefined;
     const byItem = state?.confirmedByItem[itemName];
     const progress =
-      byItem !== undefined
-        ? byItem
-        : plan.objective?.item === itemName
-          ? (state?.confirmedCollected ?? 0)
-          : null;
+      ledgerProgress !== undefined
+        ? ledgerProgress
+        : byItem !== undefined
+          ? byItem
+          : plan.objective?.item === itemName
+            ? (state?.confirmedCollected ?? 0)
+            : null;
     if (progress === null) {
       return { outcome: 'unknown', reason: 'missing_confirmed_progress', detail: { kind: cond.kind, item: itemName } };
     }
@@ -414,61 +422,9 @@ export function computeRemainingNeed(
   plan: PlanRecord,
   body: DaemonBodyPortLike,
   currentEpoch: number,
+  effectiveEffects?: string,
 ): PlanRemainingNeed | null {
-  const obj = plan.objective;
-  if (!obj) return null;
-  if (plan.effects === FX.UNKNOWN) {
-    return {
-      item: obj.item,
-      target: obj.target,
-      basis: obj.basis,
-      confirmed: null,
-      remaining: null,
-      unverifiable: true,
-      reason: 'unconfirmed_write_fence',
-    };
-  }
-  if (obj.basis === 'carried') {
-    const fresh = readFreshInventory(body, currentEpoch);
-    if (!fresh.ok) {
-      return {
-        item: obj.item,
-        target: obj.target,
-        basis: obj.basis,
-        confirmed: null,
-        remaining: null,
-        unverifiable: true,
-        reason: fresh.reason,
-      };
-    }
-    const carried = readItemCountFromFreshBody(body, fresh.inv, obj.item);
-    if (carried === null) {
-      return {
-        item: obj.item,
-        target: obj.target,
-        basis: obj.basis,
-        confirmed: null,
-        remaining: null,
-        unverifiable: true,
-        reason: 'inventory_unavailable',
-      };
-    }
-    return {
-      item: obj.item,
-      target: obj.target,
-      basis: obj.basis,
-      confirmed: carried,
-      remaining: Math.max(0, obj.target - carried),
-    };
-  }
-  const confirmed = plan.branchState?.confirmedCollected ?? 0;
-  return {
-    item: obj.item,
-    target: obj.target,
-    basis: obj.basis,
-    confirmed,
-    remaining: Math.max(0, obj.target - confirmed),
-  };
+  return computeTripRemainingNeed(plan, body, currentEpoch, effectiveEffects);
 }
 
 export function recordBranchStepOutcome(
@@ -563,37 +519,53 @@ function resolveTarget(
     return { kind: 'pause', reason: 'missing_branch_target', requiresRevision: true, decision, remainingNeed };
   }
 
-  const limits = plan.limits;
-  if (limits?.max_duration_ms !== undefined && performance.now() - state.startedMono >= limits.max_duration_ms) {
+  const guard = evaluateTripLoopGuard(plan, stepIndex, targetIndex, ctx.body, ctx.currentEpoch);
+  if (guard.kind === 'done') {
+    const decision: PlanBranchDecision = {
+      step_id: step.id,
+      outcome: 'matched',
+      next_step: '$done',
+      reason: guard.reason,
+      ...(guard.detail ? { detail: guard.detail } : {}),
+      at: now,
+    };
+    recordDecision(plan, decision);
+    return { kind: 'done', decision };
+  }
+  if (guard.kind === 'pause') {
     const decision: PlanBranchDecision = {
       step_id: step.id,
       outcome: 'limit_reached',
       next_step: null,
-      reason: 'loop_duration_limit_reached',
-      detail: { target, max_duration_ms: limits.max_duration_ms },
+      reason: guard.reason,
+      detail: { target, ...(guard.detail ?? {}) },
       at: now,
     };
     recordDecision(plan, decision);
-    return { kind: 'pause', reason: 'loop_duration_limit_reached', requiresRevision: false, decision, remainingNeed };
+    return {
+      kind: 'pause',
+      reason: guard.reason,
+      requiresRevision: guard.requiresRevision,
+      decision,
+      remainingNeed: computeRemainingNeed(plan, ctx.body, ctx.currentEpoch),
+    };
   }
 
   const isLoopEdge = targetIndex <= stepIndex;
   if (isLoopEdge) {
-    const nextIter = state.loopIterations + 1;
-    const cap = limits?.max_iterations ?? limits?.max_trips;
-    if (cap !== undefined && nextIter >= cap) {
+    if (!plan.tripLedger && plan.limits?.max_trips !== undefined && state.loopIterations + 1 >= plan.limits.max_trips) {
       const decision: PlanBranchDecision = {
         step_id: step.id,
         outcome: 'limit_reached',
         next_step: null,
-        reason: 'loop_limit_reached',
-        detail: { target, iterations: nextIter, limit: cap },
+        reason: 'trip_limit_reached',
+        detail: { target, trips: state.loopIterations + 1, limit: plan.limits.max_trips },
         at: now,
       };
       recordDecision(plan, decision);
-      return { kind: 'pause', reason: 'loop_limit_reached', requiresRevision: false, decision, remainingNeed };
+      return { kind: 'pause', reason: 'trip_limit_reached', requiresRevision: false, decision, remainingNeed };
     }
-    state.loopIterations = nextIter;
+    state.loopIterations++;
   }
 
   if (state.transitions >= MAX_TOTAL_BRANCH_TRANSITIONS) {
@@ -730,11 +702,12 @@ export function applyPlanBranchTransition(opts: {
     return { action: 'break', effects: opts.effects };
   }
   if (hasWriteFence || opts.effects === FX.UNKNOWN) {
-    const remainingNeed = computeRemainingNeed(plan, ctx.body, ctx.currentEpoch);
+    const remainingNeed = computeRemainingNeed(plan, ctx.body, ctx.currentEpoch, FX.UNKNOWN);
+    plan.lastRemainingNeed = remainingNeed;
     job.planBlocker = {
       reason: 'unconfirmed_write_fence',
       requires_revision: true,
-      ...(remainingNeed ? { remaining_need: remainingNeed } : {}),
+      ...(remainingNeed ? { completed: remainingNeed.confirmed, trips: remainingNeed.trips, remaining_need: remainingNeed } : {}),
     };
     return { action: 'break', effects: FX.UNKNOWN };
   }
@@ -754,11 +727,18 @@ export function applyPlanBranchTransition(opts: {
   } else {
     plan.next = stepIndex;
   }
+  plan.lastRemainingNeed = transition.remainingNeed;
   job.planBlocker = {
     reason: transition.reason,
     requires_revision: transition.requiresRevision,
     branch_decision: transition.decision,
-    ...(transition.remainingNeed ? { remaining_need: transition.remainingNeed } : {}),
+    ...(transition.remainingNeed
+      ? {
+          completed: transition.remainingNeed.confirmed,
+          trips: transition.remainingNeed.trips,
+          remaining_need: transition.remainingNeed,
+        }
+      : {}),
   };
   return { action: 'break', effects: opts.effects };
 }

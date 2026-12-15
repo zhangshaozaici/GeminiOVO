@@ -253,7 +253,15 @@ export function publishJobReceiptFlow(
     ...result,
     daemon_instance_id: host.getInstanceId(),
     job_id: id,
-    ...(plan ? { plan_id: plan.id, plan_rev: plan.rev, plan_state: plan.state, blocker: plan.blocker } : {}),
+    ...(plan
+      ? {
+          plan_id: plan.id,
+          plan_rev: plan.rev,
+          plan_state: plan.state,
+          blocker: plan.blocker,
+          ...(plan.lastRemainingNeed ? { remaining_need: structuredClone(plan.lastRemainingNeed) } : {}),
+        }
+      : {}),
   };
   const isAlive = !host.isClosed() && !host.isDisconnecting();
   const retObj = asRecord(result?.returned);
