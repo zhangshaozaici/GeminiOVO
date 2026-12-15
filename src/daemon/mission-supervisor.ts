@@ -35,6 +35,7 @@ import {
   type MissionPolicyLike,
   type MissionSegment,
 } from './mission-receipt-helpers.js';
+import { isAsyncSmeltLoadedReceipt } from './smelt-watch.js';
 import {
   buildMissionAggregatedResult,
   buildMissionStoppedResult,
@@ -501,6 +502,7 @@ export class MissionSupervisor {
     if (hasUnknownSegmentEffect(ms, segRes, segDispatchUnknown)) {
       ms.aggEffects = FX.UNKNOWN;
       const retUnknown = asRecord(segRes.returned);
+      if (retUnknown) ms.lastSegRetObj = retUnknown as PlaybookReturnObject;
       const reason = segRes.error?.code ?? asString(retUnknown?.reason) ?? 'unknown_effects';
       return {
         done: true,
@@ -536,6 +538,17 @@ export class MissionSupervisor {
       retStatus === 'need_tool';
 
     const isCleanPrimary = segRes.state === J.OK && !segRes.error && !needsContinuationOrEscalate && retObj?.continue !== true;
+    if (isAsyncSmeltLoadedReceipt(retObj, segRes, ms.invocation.playbook, ms.invocation.params)) {
+      ms.onVerified?.();
+      return {
+        done: true,
+        result: buildMissionAggregatedResult(ms, {
+          state: J.OK,
+          clearSolvedBlocker: true,
+          returned: { ...retObj, phase: 'smelt_loaded', objective_complete: false },
+        }),
+      };
+    }
     if (stockComplete() && (isResumableReflexPause || (segRes.state === J.OK && !segRes.error))) {
       return { done: true, result: completeMissionStock(ms, retObj ?? undefined) };
     }

@@ -330,6 +330,8 @@ export class StateSyncController {
     for (const p of execState.plans.values()) {
       if (p.state === P.NEEDS_ATTENTION || p.state === P.OWNER_HOLD) retainedPaused++;
     }
+    services.smeltWatch.evaluateDueWatches();
+    const smeltWatches = services.smeltWatch.listWatches(this.host.activeWorldKey());
     const out: UnknownRecord = {
       daemon_instance_id: this.host.instanceId,
       protocol_version: PROTOCOL_VERSION,
@@ -347,6 +349,7 @@ export class StateSyncController {
       queued_jobs: this.host.listQueuedJobs(),
       ...(retainedPaused > 0 ? { retained_paused_plans: retainedPaused } : {}),
       ...(retainedPaused >= 16 ? { paused_plan_warning: `${retainedPaused} paused plans retained; call stop({ plan_id }) to clear stale plans.` } : {}),
+      ...(smeltWatches.length > 0 ? { smelt_watches: smeltWatches } : {}),
       turn: this.turnSummary(),
       active_action: services.arbiter.lease?.action ?? null,
       body_dirty: services.arbiter.dirty,

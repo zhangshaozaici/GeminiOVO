@@ -72,6 +72,7 @@ export interface DaemonCoreOptions {
   memoryDir?: string | null;
   memoryStore?: SupportServices['memoryStore'] | null;
   sharedMemoryStore?: SupportServices['sharedMemoryStore'] | null;
+  clock?: () => number;
 }
 
 export class DaemonCore {
@@ -105,6 +106,7 @@ export class DaemonCore {
   sharedMemoryStore: SupportServices['sharedMemoryStore'];
   blueprintManager: SupportServices['blueprintManager'];
   projectManager: SupportServices['projectManager'];
+  smeltWatch: SupportServices['smeltWatch'];
   missionSupervisor: ExecutionSubsystems['missionSupervisor'];
   instanceId: string;
   jobs: Map<string, JobRecord>;
@@ -164,6 +166,7 @@ export class DaemonCore {
     memoryDir = process.env.GEMINI_OVO_MEMORY_DIR ?? null,
     memoryStore = null,
     sharedMemoryStore = null,
+    clock,
   }: DaemonCoreOptions = {}) {
     this.body = body;
     this.runner = runner;
@@ -236,6 +239,12 @@ export class DaemonCore {
       activeWorldKey: () => this._activeWorldKey(),
       wakeAdmissionWaiters: () => this.sessionCoordinator?.wakeAdmissionWaiters(),
       drainOrphanedQueuedReflex: () => this.reflexOrchestrator?.drainOrphanedQueuedReflex?.(),
+      clock: clock ?? eventLog?.clock,
+      hasPendingOwnerDirective: () => this._hasPendingOwnerDirective(),
+      isPlanCurrent: (planId, planRev) => {
+        const p = this.execState.plans.get(planId);
+        return Boolean(p && p.rev === planRev && p.state !== 'cancelled' && p.state !== 'completed');
+      },
     });
     this.events = services.events;
     this.metrics = services.metrics;
@@ -248,6 +257,7 @@ export class DaemonCore {
     this.sharedMemoryStore = services.sharedMemoryStore;
     this.blueprintManager = services.blueprintManager;
     this.projectManager = services.projectManager;
+    this.smeltWatch = services.smeltWatch;
     this.ownerChat = services.ownerChat;
     this.ownerProposals = services.ownerProposals;
     this.worldProtectionStore = services.worldProtectionStore;
@@ -686,6 +696,7 @@ export class DaemonCore {
 
   async close(): Promise<void> {
     this.sessionCoordinator.guard.closed = true;
+    this.smeltWatch?.close?.();
     this.jobQueueManager?.cancelAsyncLowWater?.();
     this.sessionCoordinator.clearReconnectTimer();
     this.events.close();

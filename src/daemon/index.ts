@@ -12,4 +12,5 @@ export * from './memory-store.js';
 export * from './shared-memory-store.js';
 export * from './world-identity.js';
 export * from './project-manager.js';
+export * from './smelt-watch.js';
 export * from './blueprint-manager.js';

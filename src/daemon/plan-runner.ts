@@ -35,6 +35,7 @@ import {
   type PlanBranchEvalContext,
 } from './plan-branching.js';
 import { bad, withRunnerEvidence } from './receipt-projector.js';
+import type { SmeltWatchManager } from './smelt-watch.js';
 import {
   asNumber,
   asRecord,
@@ -102,6 +103,7 @@ export interface PlanRunnerHost extends DaemonRuntimeView {
   arbiter: ActionArbiter;
   metrics: MetricsTracker;
   memoryStore: MemoryStore;
+  smeltWatch?: SmeltWatchManager;
   missionSupervisor: PlanMissionSupervisorPort;
   activeWorldKey: (profile?: unknown, explicit?: string | null) => string;
   recordPhase: (phase: string, ms: unknown) => void;
@@ -207,6 +209,7 @@ export class PlanRunner {
     plan.limits = nextLimits;
     plan.objective = nextObjective;
     plan.rev++;
+    this.host.smeltWatch?.onPlanRevised(plan.id, plan.rev);
     if (hasConditionalPlanConfig(plan)) ensureBranchState(plan);
     invalidatePlanBranches(plan);
     if (replacingRetry) {
@@ -571,6 +574,30 @@ export class PlanRunner {
         job.stepCheckpoint = checkpoint;
         checkAdmission();
         invocation = this.resolvePlanStep(plan, step);
+        const smeltBlock = this.host.smeltWatch?.findBlockingWatchForStep(
+          invocation,
+          this.host.getBody()?.slotSnapshot?.(),
+          this.host.activeWorldKey(),
+        );
+        if (smeltBlock) {
+          const isReconcile = smeltBlock.phase === 'reconcile_required';
+          if (!isReconcile) plan.retry = index;
+          job.planBlocker = {
+            reason: isReconcile ? 'smelt_reconcile_required' : 'awaiting_smelt_output',
+            requires_revision: isReconcile,
+            detail: {
+              watch_id: smeltBlock.watch.watchId,
+              item: smeltBlock.item,
+              required: smeltBlock.required,
+              owned: smeltBlock.owned,
+              remaining: smeltBlock.remaining,
+              furnace_pos: smeltBlock.watch.furnacePos,
+              due_at: smeltBlock.watch.dueAt,
+              phase: smeltBlock.phase,
+            },
+          };
+          break;
+        }
         let validatedPauses = lease.pauses;
         if (Array.isArray(step.refs) && step.refs.length) {
           const boundStep = step;
@@ -693,6 +720,16 @@ export class PlanRunner {
         asString(checkpoint.effects),
         checkpoint.unresolvedDispatch ? FX.UNKNOWN : FX.CONFIRMED,
       );
+      if (invocation?.mode === 'playbook') {
+        this.host.smeltWatch?.recordFromReceipt({
+          worldKey: this.host.activeWorldKey(),
+          jobId: job.id,
+          planId: plan.id,
+          planRev: plan.rev,
+          invocation,
+          receipt: result,
+        });
+      }
       if (verified) {
         if (invocation?.mode === 'playbook') {
           const fp = buildStallFingerprint({ playbook: invocation.playbook, params: invocation.params });
@@ -822,6 +859,7 @@ export class PlanRunner {
   }
 
   cancelPlan(plan: PlanRecord): void {
+    this.host.smeltWatch?.onPlanCancelled(plan.id);
     if (plan.state === P.COMPLETED || plan.state === P.CANCELLED) return;
     if (plan.state === P.QUEUED) {
       const idx = this.exec.jobQueue.findIndex((e) => e.job.plan === plan);
