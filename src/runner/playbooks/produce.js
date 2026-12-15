@@ -410,6 +410,68 @@ export async function run(params = {}, ctx = {}) {
       : (Number.isFinite(d.countDelta) ? Math.max(0, -d.countDelta) : 0);
     return Number.isFinite(ext?.count ?? ext?.transferred) ? Math.max(0, ext.count ?? ext.transferred) : null;
   };
+  if (params.collectOnly === true) {
+    const rawPos = params.stationPos ?? params.furnacePos ?? params.pos ?? null;
+    if (!rawPos) return fail({ reason: 'missing_station_pos', confirmed: 0, remaining: targetCount, snap });
+    const fp = helpers.floorPos(rawPos), bp = { x: fp.x, y: fp.y - 1, z: fp.z }, dim = snap?.dimension ?? null;
+    const obsMap = await observeBlocksMap([fp, bp]), ks = obsMap?.get(helpers.cellKey(fp.x, fp.y, fp.z));
+    const meta = { stationPos: fp, dimension: dim, item: expectedOutputItem, methodUsed: 'smelt' };
+    const cShort = async (reason, extra = {}) => ({ ...await fail({ reason, confirmed: 0, remaining: targetCount, snap, ...extra }), ...meta, phase: 'shortfall', objective_complete: false, shortfall: targetCount, ...extra });
+    if (!ks || ks.state !== 'known') return cShort('furnace_unobserved', { decision: ['approach_and_inspect_furnace'] });
+    if (ks.block === 'air' || ks.block === 'cave_air' || ks.block === 'void_air') return cShort('furnace_missing', { actualBlock: ks.block, furnace: { pos: fp, dimension: dim, block: ks.block }, decision: ['reconcile_missing_furnace'] });
+    if (!compatibleStations.includes(ks.block)) return cShort('furnace_replaced', { actualBlock: ks.block, furnace: { pos: fp, dimension: dim, block: ks.block }, decision: ['reconcile_replaced_furnace'] });
+    const bagBefore = expectedOutputItem ? helpers.countItem(snap, expectedOutputItem) : 0;
+    const hopperBelow = classifyBelowBlock(obsMap?.get(helpers.cellKey(bp.x, bp.y, bp.z))) === 'hopper';
+    let slotMoved = 0, collectedItem = null, unconfirmed = false, fx = 'confirmed', winMismatch = false, collectFail = null, reconcileInfo = null;
+    let fState = { pos: fp, dimension: dim, block: ks.block, inputItem: null, inputCount: 0, fuelUnits: 0, outputRemaining: 0, burnRemaining: 0, cookProgress: 0, cookTicks: 200, hopperBelow };
+    const mkRec = (exp, reason) => ({ operation: 'smelt_collect', stationPos: fp, dimension: dim, item: collectedItem ?? expectedOutputItem, inputItem, targetCount, expectedDelta: exp, ...(reason ? { reason } : {}) });
+    const cReconcile = async (reason, certainty, rec, decision) => ({ ...await fail({ reason, effects: certainty, confirmed: 0, remaining: targetCount, ...(decision ? { decision } : {}), snap }), ...meta, item: rec.item, phase: 'reconcile_required', objective_complete: false, furnace: fState, reconciliation: rec, unconfirmed: [rec] });
+    const winRes = await helpers.withContainerWindow(fp, { acceptFamilies: compatibleStations, snap, maxDist: 3.8, approachRange: 3, route: 'safe' }, async (win, { fenceArgs, winId, winGen }) => {
+      const cs = win.containerSlots ?? [], at = (i) => cs.find((s) => s.slot === i && (s.count ?? 0) > 0) ?? null;
+      const inS = at(0), fS = at(1), oS = at(2), burn = Number(win.properties?.['0'] ?? 0);
+      const cookP = Number(win.properties?.['2'] ?? win.properties?.cookProgress ?? 0);
+      const cookT = Number(win.properties?.['3'] ?? win.properties?.cookTotal ?? 0) || (['smoker', 'blast_furnace'].includes(win.type) ? 100 : 200);
+      const fPer = fS ? helpers.catalog.fuelUnitsFor(fS.name) : 0;
+      const fUnits = (burn > 0 ? burn / cookT : 0) + (fS && fPer > 0 ? fS.count * fPer : 0);
+      fState = { pos: fp, dimension: dim, block: ks.block, furnaceType: win.type ?? ks.block, inputItem: inS?.name ?? null, inputCount: inS?.count ?? 0, fuelItem: fS?.name ?? null, fuelCount: fS?.count ?? 0, fuelUnits: Number(fUnits.toFixed(2)), outputRemaining: oS && isExpectedOutputItem(oS.name) ? (oS.count ?? 0) : 0, burnRemaining: burn, cookProgress: cookP, cookTicks: cookT, hopperBelow };
+      if (!oS || !oS.count || !isExpectedOutputItem(oS.name)) return;
+      const ext = await mc.window({ action: 'quickMove', slot: 2, ...fenceArgs }), proof = helpers.classifyReceipt(ext);
+      if (proof.isPartial) fx = 'partial';
+      if (proof.isUnknown) { unconfirmed = true; collectedItem = oS.name; reconcileInfo = mkRec(oS.count); return; }
+      if (!proof.isNotSent && (ext?.status === 'ok' || ext?.status === 'partial')) {
+        let mv = slot2Delta(ext, oS.count);
+        if (mv == null) {
+          const aw = await mc.observe({ what: 'window' }), aid = aw?.id ?? null, agen = aw?.windowGeneration ?? aw?.generation ?? null;
+          if (!aw || (winId !== null && aid !== winId) || (winGen !== null && agen !== winGen)) { winMismatch = true; return; }
+          const ao = (aw.containerSlots ?? []).find((s) => s.slot === 2);
+          mv = Math.max(0, oS.count - (ao && isExpectedOutputItem(ao.name) ? (ao.count ?? 0) : 0));
+        }
+        slotMoved = Math.max(0, mv); collectedItem = oS.name; fState.outputRemaining = Math.max(0, oS.count - slotMoved);
+      } else if (ext?.reason === 'inventory_full') collectFail = 'inventory_full';
+    });
+    if (unconfirmed || winRes.closeUnconfirmed || winRes.fatal || winRes.closeBlocked) {
+      return cReconcile(unconfirmed ? 'unconfirmed_effect' : winRes.closeReason ?? winRes.reason, unconfirmed ? 'unknown' : winRes.closeEffects ?? winRes.effects ?? fx, reconcileInfo ?? mkRec(slotMoved || targetCount));
+    }
+    if (!winRes.ok) return cShort(winRes.reason === 'incompatible_window_type' ? 'furnace_replaced' : winRes.reason ?? 'furnace_open_failed', { furnace: fState });
+    snap = await mc.observe({ what: 'state' });
+    if (winMismatch) return cShort('window_mismatch', { furnace: fState, decision: ['reopen_furnace_window'] });
+    const outKey = collectedItem ?? expectedOutputItem, hasBag = Boolean(snap?.inventory && typeof snap.inventory === 'object');
+    const bagDelta = Math.max(0, (outKey && hasBag ? helpers.countItem(snap, outKey) : bagBefore) - bagBefore);
+    if (slotMoved > 0 && hasBag && bagDelta === 0) return cReconcile('unconfirmed_effect', 'unknown', mkRec(slotMoved, 'inventory_delta_unverified'), ['reconcile_furnace_and_bag']);
+    const verified = hasBag ? Math.min(slotMoved, bagDelta) : slotMoved, remaining = Math.max(0, targetCount - verified);
+    const base = { ...meta, item: outKey, produced: verified, dimension: snap?.dimension ?? dim, ...(verified > 0 && outKey ? { confirmedByItem: { [outKey]: verified } } : {}), furnace: fState };
+    if (remaining === 0) return { ...helpers.buildReceipt({ status: 'ok', playbook: 'produce', confirmed: verified, remaining: 0, stateSummary: helpers.summarizeState(snap) }), ...base, phase: 'smelt_collected', objective_complete: true, shortfall: 0, effects: fx };
+    const hasFuel = fState.burnRemaining > 0 || fState.fuelUnits > 0;
+    const hasIn = fState.inputCount > 0 && (fState.inputItem === inputItem || (expectedOutputItem === 'charcoal' && isCharcoalBurnableWood(fState.inputItem)));
+    let reason = 'output_missing', stillSmelting = false, decision = ['reconcile_missing_output'];
+    if (collectFail === 'inventory_full') { reason = verified > 0 ? 'partial_collected' : 'inventory_full'; stillSmelting = Boolean(hasIn && hasFuel); decision = ['clear_bag_and_recheck_furnace']; }
+    else if (hasIn && !hasFuel) { reason = 'fuel_exhausted'; decision = ['add_fuel_and_resume_smelt']; }
+    else if (hasIn && hasFuel) { reason = verified > 0 ? 'partial_collected' : 'smelt_in_progress'; stillSmelting = true; decision = ['wait_for_remaining_smelt']; }
+    else if (fState.outputRemaining > 0) { reason = 'partial_collected'; decision = ['clear_bag_and_recheck_furnace']; }
+    const cooking = stillSmelting ? Math.min(remaining, fState.inputCount) : 0;
+    const ticksLeft = cooking > 0 ? Math.max(1, fState.cookTicks - fState.cookProgress) + Math.max(0, cooking - 1) * fState.cookTicks : 0;
+    return { ...helpers.buildReceipt({ status: 'escalate', playbook: 'produce', confirmed: verified, remaining, reason, decision, stateSummary: helpers.summarizeState(snap) }), ...base, phase: 'shortfall', objective_complete: false, shortfall: remaining, ...(verified > 0 ? { partial: true } : {}), ...(stillSmelting ? { stillSmelting: true, expectedReadyMs: Math.max(1000, ticksLeft * 50 + 500) } : {}), ...(collectFail ? { blockedBy: collectFail } : {}), effects: fx };
+  }
   if (Array.isArray(params.furnacePositions) && params.furnacePositions.length) {
     let bank = 0, fx = 'confirmed', it = expectedOutputItem ?? null;
     const empties = [];
@@ -503,6 +565,13 @@ export async function run(params = {}, ctx = {}) {
   let collectedItem = null;
   let furnaceEmpty = false;
   let loadedOnly = false;
+  let loadedInputTotal = 0;
+  let loadedFuelUnitsTotal = 0;
+  let observedCookTicks = 200;
+  let observedCookProgress = 0;
+  let observedAlreadyReadyOut = 0;
+  let observedFurnaceType = 'furnace';
+  let reconcileInfo = null;
   const smeltFields = () => ({
     item: expectedOutputItem ?? collectedItem, produced: collected, methodUsed: 'smelt', stationPos: furnacePos,
     ...(collectedItem && { confirmedByItem: { [collectedItem]: collected } }),
@@ -561,6 +630,10 @@ export async function run(params = {}, ctx = {}) {
         (expectedOutputItem === 'charcoal' && isCharcoalBurnableWood(existingInput.name))
       );
       const haveInInput = inputMatchesExisting ? existingInput.count : 0;
+      loadedInputTotal = haveInInput;
+      observedAlreadyReadyOut = alreadyReadyOut;
+      observedFurnaceType = win.type ?? 'furnace';
+      observedCookProgress = Number(win.properties?.['2'] ?? win.properties?.cookProgress ?? 0);
       let needInput = Math.max(0, Math.min(targetCount - haveInInput - alreadyReadyOut, 64 - haveInInput));
       let missingBagInput = false;
       if (needInput && existingInput && !inputMatchesExisting) earlyFailReason = 'furnace_input_occupied';
@@ -588,6 +661,7 @@ export async function run(params = {}, ctx = {}) {
             if (proof.isPartial) effects = 'partial';
             if (proof.isUnknown) {
               unconfirmed = true;
+              reconcileInfo = { operation: 'smelt_load', stationPos: furnacePos, dimension: snap?.dimension ?? null, item: expectedOutputItem, inputItem, targetCount, expectedDelta: take, slot: 0 };
               break;
             }
             const movedIn = helpers.extractWindowMovedCount(mv, helpers.playerWindowSlot(pInput, invStart), pInput.count, 0, {
@@ -597,7 +671,9 @@ export async function run(params = {}, ctx = {}) {
               earlyFailReason = mv?.reason ?? 'input_load_failed';
               break;
             }
-            needInput -= movedIn > 0 ? movedIn : take;
+            const addedIn = movedIn > 0 ? movedIn : take;
+            loadedInputTotal += addedIn;
+            needInput -= addedIn;
           }
         }
       }
@@ -606,9 +682,11 @@ export async function run(params = {}, ctx = {}) {
       const burnRemaining = Number(win.properties?.['0'] ?? 0);
       const existingFuelSlot = slotMap.get(1);
       const cookTicks = Number(win.properties?.['3']) || (['smoker', 'blast_furnace'].includes(win.type) ? 100 : 200);
+      observedCookTicks = cookTicks;
       const existingFuelPerUnit = existingFuelSlot ? helpers.catalog.fuelUnitsFor(existingFuelSlot.name) : 0;
       const existingFuelUnits = (burnRemaining > 0 ? burnRemaining / cookTicks : 0) +
         (existingFuelSlot && existingFuelPerUnit > 0 ? existingFuelSlot.count * existingFuelPerUnit : 0);
+      loadedFuelUnitsTotal = existingFuelUnits;
       const smeltsStillNeeded = Math.max(0, targetCount - alreadyReadyOut);
 
       if (!unconfirmed && !earlyFailReason && smeltsStillNeeded > 0 && existingFuelUnits < smeltsStillNeeded) {
@@ -643,6 +721,7 @@ export async function run(params = {}, ctx = {}) {
             if (proof.isPartial) effects = 'partial';
             if (proof.isUnknown) {
               unconfirmed = true;
+              reconcileInfo = { operation: 'smelt_load', stationPos: furnacePos, dimension: snap?.dimension ?? null, item: expectedOutputItem, inputItem, fuelItem: pFuel.name, targetCount, expectedDelta: wantFuel, slot: 1 };
               break;
             }
             const movedF = helpers.extractWindowMovedCount(mv, helpers.playerWindowSlot(pFuel, invStart), pFuel.count, 1, {
@@ -655,7 +734,9 @@ export async function run(params = {}, ctx = {}) {
               break;
             }
             loadedAnyFuel = true;
-            deficitSmelts -= (movedF > 0 ? movedF : wantFuel) * unitsPerFuel;
+            const addedUnits = (movedF > 0 ? movedF : wantFuel) * unitsPerFuel;
+            loadedFuelUnitsTotal += addedUnits;
+            deficitSmelts -= addedUnits;
           }
         }
       }
@@ -791,7 +872,8 @@ export async function run(params = {}, ctx = {}) {
   if (unconfirmed || winRes.closeUnconfirmed || winRes.fatal || winRes.closeBlocked) {
     const reason = unconfirmed ? 'unconfirmed_effect' : winRes.closeReason ?? winRes.reason;
     const certainty = unconfirmed ? 'unknown' : winRes.closeEffects ?? winRes.effects ?? effects;
-    return { ...await fail({ reason, effects: certainty, confirmed: collected, remaining: Math.max(0, targetCount - collected), snap }), ...smeltFields() };
+    const rec = reconcileInfo ?? { operation: params.wait === false ? 'smelt_load' : 'smelt', stationPos: furnacePos, dimension: snap?.dimension ?? null, item: expectedOutputItem ?? collectedItem, inputItem, targetCount, expectedDelta: Math.max(0, targetCount - collected) };
+    return { ...await fail({ reason, effects: certainty, confirmed: collected, remaining: Math.max(0, targetCount - collected), snap }), ...smeltFields(), phase: 'reconcile_required', objective_complete: false, dimension: snap?.dimension ?? null, reconciliation: rec, unconfirmed: [rec] };
   }
   if (!winRes.ok) {
     const otherFurnace = ['furnace', 'blast_furnace', 'smoker'].includes(winRes.actualType);
@@ -815,14 +897,24 @@ export async function run(params = {}, ctx = {}) {
     return fail({ reason: 'window_mismatch', confirmed: collected, remaining: Math.max(0, targetCount - collected), decision: ['reopen_furnace_window'], snap });
   }
   if (loadedOnly && !earlyFailReason) {
+    const remainingCount = Math.max(0, targetCount - collected);
+    const itemsToCook = Math.max(0, Math.min(Math.max(0, targetCount - observedAlreadyReadyOut), loadedInputTotal));
+    const ticksForItems = itemsToCook > 0
+      ? Math.max(1, observedCookTicks - observedCookProgress) + Math.max(0, itemsToCook - 1) * observedCookTicks
+      : 0;
+    const fullCookMs = ticksForItems > 0 ? ticksForItems * 50 + 500 : 1000;
+    const fuelLimitedMs = loadedFuelUnitsTotal > 0 && loadedFuelUnitsTotal < itemsToCook
+      ? Math.ceil(loadedFuelUnitsTotal * observedCookTicks * 50) + 500
+      : fullCookMs;
+    const expectedReadyMs = Math.max(1000, Math.min(fullCookMs, fuelLimitedMs));
     return { ...helpers.buildReceipt({
       status: 'ok',
       playbook: 'produce',
       confirmed: collected,
-      remaining: Math.max(0, targetCount - collected),
+      remaining: remainingCount,
       reason: 'smelt_loaded',
       stateSummary: helpers.summarizeState(snap),
-    }), ...smeltFields(), loaded: true, effects };
+    }), ...smeltFields(), phase: 'smelt_loaded', objective_complete: false, loaded: true, dimension: snap?.dimension ?? null, furnaceType: observedFurnaceType, inputItem, targetCount, loadedInput: loadedInputTotal, fuelUnits: Number(loadedFuelUnitsTotal.toFixed(2)), cookTicks: observedCookTicks, expectedReadyMs, effects };
   }
   if (earlyFailReason && collected === 0) {
     return fail({

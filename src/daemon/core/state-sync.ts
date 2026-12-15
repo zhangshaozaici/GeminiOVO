@@ -330,6 +330,8 @@ export class StateSyncController {
     for (const p of execState.plans.values()) {
       if (p.state === P.NEEDS_ATTENTION || p.state === P.OWNER_HOLD) retainedPaused++;
     }
+    services.smeltWatch.evaluateDueWatches();
+    const smeltWatches = services.smeltWatch.listWatches(this.host.activeWorldKey());
     const out: UnknownRecord = {
       daemon_instance_id: this.host.instanceId,
       protocol_version: PROTOCOL_VERSION,
@@ -347,6 +349,7 @@ export class StateSyncController {
       queued_jobs: this.host.listQueuedJobs(),
       ...(retainedPaused > 0 ? { retained_paused_plans: retainedPaused } : {}),
       ...(retainedPaused >= 16 ? { paused_plan_warning: `${retainedPaused} paused plans retained; call stop({ plan_id }) to clear stale plans.` } : {}),
+      ...(smeltWatches.length > 0 ? { smelt_watches: smeltWatches } : {}),
       turn: this.turnSummary(),
       active_action: services.arbiter.lease?.action ?? null,
       body_dirty: services.arbiter.dirty,
@@ -619,7 +622,10 @@ export class StateSyncController {
     const epoch = this.host.getEpoch();
     if (pkt.epoch !== undefined && pkt.epoch !== epoch) return;
     const discarded = this.discardedDropIds.has(pkt.entityId) || pkt.recollected === true;
-    if (pkt.epoch === epoch && this.host.getState() === C.READY) this.host.services.ownerChat.handleDrop(pkt, { discarded });
+    if (pkt.epoch === epoch && this.host.getState() === C.READY) {
+      this.host.services.sharedMemoryCurator.handleDrop(pkt, { discarded });
+      this.host.services.ownerChat.handleDrop(pkt, { discarded });
+    }
     if (pkt.type === 'collect' && pkt.self !== false) {
       const count = typeof pkt.count === 'number' && Number.isFinite(pkt.count) && pkt.count > 0 ? pkt.count : 1;
       this.host.services.metrics.recordLootCollection({ dropCollected: count, dropEvents: 1 });
@@ -643,6 +649,7 @@ export class StateSyncController {
   handleServerInventory(pkt?: UnknownRecord): void {
     this.handleEquipmentChange();
     if (pkt?.epoch === this.host.getEpoch() && this.host.getState() === C.READY) {
+      this.host.services.sharedMemoryCurator.handleInventory();
       this.host.services.ownerChat.handleInventory();
       checkProjectWait(this.host.getMemoryCtx());
     }
@@ -710,6 +717,7 @@ export class StateSyncController {
         duringJob: Boolean(execState.active && !execState.active.stopping && !execState.active.yieldRequested),
       });
     }
+    services.sharedMemoryCurator.handleOwnerChat(safeMsg);
     services.ownerChat.handleOwnerOffer(safeMsg);
     const prep = services.ownerChat.prepareOwnerQuery(safeMsg, { epoch: asNumber(msg.epoch), isSpawning: state === C.SPAWNING, order });
     const sharedMemPatch = handleOwnerSharedMemoryMessage({ msg: safeMsg, owners, memoryCtx: this.host.getMemoryCtx() });
