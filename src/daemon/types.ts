@@ -307,6 +307,7 @@ export interface DaemonBodyPortLike {
     readCell: (pos: Point3) => { state?: string; block?: string | null; properties?: UnknownRecord } | null;
     [key: string]: unknown;
   };
+  findBlocks?: (opts: UnknownRecord) => unknown;
   observeBlocks?(
     opts: { positions: Point3[]; includeProps?: boolean },
     ctx?: UnknownRecord,

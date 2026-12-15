@@ -7,7 +7,7 @@ import { classifyOwnerOrder } from './chat/intent-classifier.js';
 import { safeBodyDimension } from './body-accessors.js';
 import { bad } from './receipt-projector.js';
 import type { DaemonRuntimeView } from './daemon-host.js';
-import type { OwnerProposalManager } from './owner-proposals.js';
+import type { OwnerProposalManager, OwnerProposalRecord } from './owner-proposals.js';
 import type { ProjectManager } from './project-manager.js';
 import type { SmeltWatchManager } from './smelt-watch.js';
 import {
@@ -47,6 +47,8 @@ export interface MemoryToolContext extends DaemonRuntimeView {
   smeltWatch?: SmeltWatchManager;
   ownerProposals?: OwnerProposalManager;
   worldProtectionStore?: WorldProtectionStore;
+  onOwnerActivity?: (ownerKey: string, ownerName: string | null) => void;
+  onEnrouteProposalConfirmed?: (proposal: OwnerProposalRecord, ownerName: string | null) => void;
   syncProfileAnchorsAndPolicy: (profile: string) => void;
 }
 

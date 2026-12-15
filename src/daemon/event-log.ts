@@ -153,7 +153,7 @@ export class EventLog {
     for (const [wake, entry] of [...this.waiters.entries()]) {
       if (entry.matches(newRow, evictedSeq, evictedOnly, evictedAttention)) wake();
     }
-    if (type==='query' || (type==='chat' && data.attention===true)) for (const wake of this.queryListeners) wake();
+    if ((type==='query' && data.local_answered!==true) || (type==='chat' && data.attention===true)) for (const wake of this.queryListeners) wake();
     return event;
   }
   onQuery(wake: () => void): () => boolean {

@@ -110,6 +110,7 @@ export class DaemonCore {
   projectManager: SupportServices['projectManager'];
   smeltWatch: SupportServices['smeltWatch'];
   enrouteDetour: ExecutionSubsystems['enrouteDetour'];
+  enrouteProposals: ExecutionSubsystems['enrouteProposals'];
   missionSupervisor: ExecutionSubsystems['missionSupervisor'];
   instanceId: string;
   jobs: Map<string, JobRecord>;
@@ -125,6 +126,7 @@ export class DaemonCore {
   readonly mcpToolRouter: McpToolRouter;
   private readonly _memoryCtx: MemoryToolContext;
   private readonly _getActiveDetour: ExecutionSubsystems['getActiveDetour'];
+  private readonly _listSessionTodos: ExecutionSubsystems['listSessionTodos'];
   private _pendingRequestId: string | null = null;
 
   onDrop: (pkt?: UnknownRecord) => void;
@@ -319,6 +321,7 @@ export class DaemonCore {
       activeWorldKey: () => this._activeWorldKey(),
       listQueuedJobs: () => this.jobQueueManager.listQueuedJobs(),
       getActiveDetour: () => this._getActiveDetour?.() ?? null,
+      listSessionTodos: () => this._listSessionTodos?.() ?? [],
       wakeAdmissionWaiters: () => this.sessionCoordinator.wakeAdmissionWaiters(),
       executeLocalOwnerHalt: (event, msg) => this.sessionCoordinator.executeLocalOwnerHalt(event, msg),
       pauseQueue: (reason, opts) => this.jobQueueManager.pauseQueue(reason, opts),
@@ -360,10 +363,13 @@ export class DaemonCore {
       resumePausedLeaseIfIdle: () => this.reflexOrchestrator.resumePausedLeaseIfIdle(),
       onEpochReset: () => {
         this.sharedMemoryRecall?.resetForSession?.();
-        this.enrouteDetour?.onDisconnect(this.sessionCoordinator.guard.epoch + 1);
+        const nextEpoch = this.sessionCoordinator.guard.epoch + 1;
+        this.enrouteDetour?.onDisconnect(nextEpoch);
+        this.enrouteProposals?.onDisconnect(nextEpoch);
       },
       onStop: (gen) => {
         this.enrouteDetour?.onStop('stop', gen);
+        this.enrouteProposals?.onStop('stop', gen);
       },
       listeners: {
         onChat: this.onChat,
@@ -453,7 +459,9 @@ export class DaemonCore {
     });
     this.missionSupervisor = subsystems.missionSupervisor;
     this.enrouteDetour = subsystems.enrouteDetour;
+    this.enrouteProposals = subsystems.enrouteProposals;
     this._getActiveDetour = subsystems.getActiveDetour;
+    this._listSessionTodos = subsystems.listSessionTodos;
     this._memoryCtx = subsystems.memoryCtx;
     this.sharedMemoryRecall = subsystems.sharedMemoryRecall;
     this.reflexOrchestrator = subsystems.reflexOrchestrator;

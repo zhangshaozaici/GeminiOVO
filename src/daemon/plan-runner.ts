@@ -58,7 +58,7 @@ import {
   handlePlanTravelOrDetourResult,
   preparePlanTravelStep,
   type ActivePlanDetourContext,
-  type EnrouteJourneyTracker,
+  type EnrouteJourneyTracker, type EnrouteProposalController,
 } from './enroute-detour-scheduler.js';
 import type { SmeltWatchManager, SmeltWatchRecord } from './smelt-watch.js';
 import {
@@ -135,6 +135,7 @@ export interface PlanRunnerHost extends DaemonRuntimeView {
   memoryStore: MemoryStore;
   smeltWatch?: SmeltWatchManager;
   enrouteDetour?: EnrouteJourneyTracker;
+  enrouteProposals?: EnrouteProposalController;
   stopLatch?: StopLatchLike;
   hasPendingOwnerDirective?: () => boolean;
   isReflexTransition?: () => boolean;

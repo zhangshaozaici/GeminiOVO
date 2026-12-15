@@ -46,6 +46,8 @@ export interface ProtectionHandlerContext {
   memoryStore: MemoryStore;
   ownerProposals?: OwnerProposalManager;
   worldProtectionStore?: WorldProtectionStore;
+  onOwnerActivity?: (ownerKey: string, ownerName: string | null) => void;
+  onEnrouteProposalConfirmed?: (proposal: OwnerProposalRecord, ownerName: string | null) => void;
 }
 
 interface PolicyWithWorldZones {
@@ -721,12 +723,14 @@ function activateConfirmedProposal(
 export function handleOwnerProposalChat(
   ctx: ProtectionHandlerContext,
   msg: UnknownRecord,
+  order: 'stop' | 'directive' | null = null,
 ): { handled: boolean; outcome: string; reason: string } | null {
   if (!ctx.ownerProposals) return null;
   const owners = ctx.getOwners?.();
   const ownerName = asString(msg.name) ?? null;
   const ownerKey = resolveCanonicalOwnerKey(owners, { name: ownerName, uuid: asString(msg.uuid) ?? null });
   if (!ownerKey) return null;
+  ctx.onOwnerActivity?.(ownerKey, ownerName);
 
   const text = asString(msg.text) ?? '';
   const scope = activeWorldScope(ctx);
@@ -755,6 +759,9 @@ export function handleOwnerProposalChat(
         dimension: replyRes.proposal.dimension,
         owner: ownerName,
       });
+      if (replyRes.proposal.kind === 'enroute_opportunity' || replyRes.proposal.kind === 'detour') {
+        ctx.onEnrouteProposalConfirmed?.(replyRes.proposal, ownerName);
+      }
     }
     return { handled: true, outcome: 'confirmed', reason: replyRes.reason };
   }
@@ -773,12 +780,31 @@ export function handleOwnerProposalChat(
   }
 
   if (replyRes.outcome === 'duplicate' || (replyRes.outcome === 'blocked' && replyRes.reason !== 'no_pending_for_owner')) {
+    // Do not swallow real owner directives (e.g. "别走了，来这边") that merely failed subject match on an active proposal.
+    if (replyRes.outcome === 'blocked' && replyRes.reason === 'subject_mismatch' && order === 'directive') {
+      return null;
+    }
     ctx.events.append('proposal_reply_rejected', {
       outcome: replyRes.outcome,
       reason: replyRes.reason,
       proposal_id: replyRes.proposal?.id ?? null,
       owner: ownerName,
     });
+    if (
+      replyRes.outcome === 'blocked' &&
+      (replyRes.reason === 'ambiguous_after_supersede' || replyRes.reason === 'ambiguous_multi_subject')
+    ) {
+      const activeSubj = replyRes.proposal?.subject ?? '当前提议';
+      const prevSubj = replyRes.proposal?.supersedesSubject ?? '上一项提议';
+      ctx.events.append('proposal_clarification', {
+        reason: replyRes.reason,
+        proposal_id: replyRes.proposal?.id ?? null,
+        active_subject: activeSubj,
+        superseded_subject: prevSubj,
+        message: `当前同时涉及“${prevSubj}”和“${activeSubj}”，请明确说明要确认哪一件。`,
+        owner: ownerName,
+      });
+    }
     return { handled: true, outcome: replyRes.outcome, reason: replyRes.reason };
   }
 

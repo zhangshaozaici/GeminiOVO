@@ -1,6 +1,7 @@
 import { safeBodyDimension } from '../body-accessors.js';
 import type { DaemonExecutionState } from '../daemon-host.js';
 import { EnrouteJourneyTracker } from '../enroute-detour.js';
+import { EnrouteProposalController } from '../enroute-proposal.js';
 import { buildActiveDetourSummary, wrapMissionSupervisorForEnrouteDetour } from '../enroute-detour-scheduler.js';
 import { JobQueueManager } from '../job-queue-manager.js';
 import {
@@ -67,7 +68,9 @@ export interface ExecutionWiringHost {
 export interface ExecutionSubsystems {
   missionSupervisor: MissionSupervisor;
   enrouteDetour: EnrouteJourneyTracker;
+  enrouteProposals: EnrouteProposalController;
   getActiveDetour: () => UnknownRecord | null;
+  listSessionTodos: () => UnknownRecord[];
   memoryCtx: MemoryToolContext;
   sharedMemoryRecall: SharedMemoryRecallController;
   reflexOrchestrator: ReflexOrchestrator;
@@ -107,6 +110,24 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
   let reflexOrchestrator!: ReflexOrchestrator;
   let planRunner!: PlanRunner;
   let jobQueueManager!: JobQueueManager;
+  const enrouteProposals = new EnrouteProposalController({
+    getBody: host.getBody,
+    getOwners: host.getOwners,
+    getCommandPolicy: host.getCommandPolicy,
+    getProfile: host.getProfile,
+    getProfileMeta: host.getProfileMeta,
+    getEpoch: host.getEpoch,
+    arbiter: services.arbiter,
+    events: services.events,
+    ownerProposals: services.ownerProposals,
+    enrouteDetour,
+    stopLatch: services.stopLatch,
+    smeltWatch: services.smeltWatch,
+    hasPendingOwnerDirective: host.hasPendingOwnerDirective,
+    isReflexTransition: () => Boolean(reflexOrchestrator?._reflexTransition),
+    activeWorldKey: host.activeWorldKey,
+    clock: host.clock ?? services.events.clock,
+  });
 
   const sharedMemoryRecall = new SharedMemoryRecallController({
     getBody: host.getBody,
@@ -151,6 +172,8 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     smeltWatch: services.smeltWatch,
     ownerProposals: services.ownerProposals,
     worldProtectionStore: services.worldProtectionStore,
+    onOwnerActivity: (ownerKey, ownerName) => enrouteProposals.noteOwnerActivity(ownerKey, ownerName),
+    onEnrouteProposalConfirmed: (proposal, ownerName) => { enrouteProposals.handleConfirmedProposal(proposal, ownerName); },
     syncProfileAnchorsAndPolicy: (prof) => reflexOrchestrator.syncProfileAnchorsAndPolicy(prof),
   };
 
@@ -199,6 +222,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     memoryStore: services.memoryStore,
     smeltWatch: services.smeltWatch,
     enrouteDetour,
+    enrouteProposals,
     stopLatch: services.stopLatch,
     hasPendingOwnerDirective: host.hasPendingOwnerDirective,
     isReflexTransition: () => Boolean(reflexOrchestrator._reflexTransition),
@@ -246,6 +270,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
         events: services.events,
         smeltWatch: services.smeltWatch,
         enrouteDetour,
+        enrouteProposals,
         stopLatch: services.stopLatch,
         hasPendingOwnerDirective: host.hasPendingOwnerDirective,
         isReflexTransition: () => Boolean(reflexOrchestrator._reflexTransition),
@@ -282,7 +307,9 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
   return {
     missionSupervisor,
     enrouteDetour,
+    enrouteProposals,
     getActiveDetour: () => buildActiveDetourSummary(enrouteDetour),
+    listSessionTodos: () => enrouteProposals.listSessionTodos().map((t) => ({ ...t })),
     memoryCtx,
     sharedMemoryRecall,
     reflexOrchestrator,

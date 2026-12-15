@@ -9,7 +9,8 @@ import {
   type EnrouteDetourVerdict,
   type EnrouteJourneyRecord,
 } from './enroute-detour.js';
-export type { EnrouteJourneyTracker };
+export type { EnrouteJourneyTracker, EnrouteProposalController };
+import type { EnrouteProposalController } from './enroute-proposal.js';
 import type { EventLog } from './event-log.js';
 import {
   collectMainTaskReservations,
@@ -40,6 +41,7 @@ import {
 
 export interface PlanEnrouteDetourHostPort extends PlanInterleaveHostPort {
   enrouteDetour?: EnrouteJourneyTracker;
+  enrouteProposals?: EnrouteProposalController;
   isReflexTransition?: () => boolean;
 }
 
@@ -264,31 +266,36 @@ export function preparePlanTravelStep(opts: {
     };
   }
 
+  const armedPlan = host.enrouteProposals?.tryPreparePlanArmedDetour({
+    journey, plan, job, travelIndex: index, travelStepId: step.id, travelInvocation: invocation, lease,
+  });
+  if (armedPlan) {
+    return {
+      kind: 'detour', journey, checkpoint: armedPlan.checkpoint,
+      detour: { journeyId: journey.journeyId, travelIndex: index, ...armedPlan },
+    };
+  }
+  host.enrouteProposals?.observeAndMaybePropose({ journey, plan, travelIndex: index });
+
   let seenReplans = 0;
   const prevHook = lease.onLegBoundary;
   lease.onLegBoundary = (rawInfo: unknown) => {
     const info = asRecord(rawInfo);
     const infoReplans = asNumber(info?.replans) ?? 0;
     if (infoReplans > seenReplans) {
-      const delta = infoReplans - seenReplans;
-      seenReplans = infoReplans;
-      for (let i = 0; i < delta; i++) {
+      for (let i = seenReplans; i < infoReplans; i++) {
         tracker.recordReplan(journey.journeyId, asString(info?.reason) ?? 'obstacle_replan', nowFromEvents(host.events));
       }
+      seenReplans = infoReplans;
     }
     if (!tracker.canTakeAnotherDetour(journey)) return 'continue';
     const legMatch = findEligiblePlanDetourCandidate({
-      journey,
-      tracker,
-      plan,
-      job,
-      travelIndex: index,
-      travelInvocation: invocation,
-      resolveStep,
-      host,
-      lease: { ...lease, write: null },
+      journey, tracker, plan, job, travelIndex: index, travelInvocation: invocation, resolveStep, host, lease: { ...lease, write: null },
     });
-    return legMatch ? 'yield_for_detour' : 'continue';
+    if (legMatch) return 'yield_for_detour';
+    return host.enrouteProposals?.onTravelLegBoundary({
+      journey, travelInvocation: invocation, plan, travelIndex: index, job, lease: { ...lease, write: null },
+    }) ?? 'continue';
   };
 
   return {
@@ -622,25 +629,29 @@ export function wrapMissionSupervisorForEnrouteDetour(opts: {
   return {
     start(invocation: UnknownRecord, startOpts: UnknownRecord): RunnerJobHandle {
       const tracker = host.enrouteDetour;
-      const activeJob = exec.active;
-      if (!tracker || !activeJob || activeJob.plan || invocation.mode !== 'playbook' || invocation.playbook !== 'travel') {
+      const leaseAtStart = host.arbiter.lease;
+      const getActiveJob = (): JobRecord | null =>
+        exec.active ?? (leaseAtStart?.jobId ? (exec.jobs.get(leaseAtStart.jobId) ?? null) : null);
+      const initialJob = getActiveJob();
+      if (!tracker || initialJob?.plan || invocation.mode !== 'playbook' || invocation.playbook !== 'travel') {
         return supervisor.start(invocation, startOpts);
       }
       const body = host.getBody();
       const profile = host.getProfile?.();
       const profileMeta = profile ? (host.getProfileMeta?.(profile) ?? null) : null;
-      const travelIntent = extractTravelJourneyIntent(invocation, body, profileMeta, activeJob);
+      const travelIntent = extractTravelJourneyIntent(invocation, body, profileMeta, initialJob);
       if (!travelIntent) return supervisor.start(invocation, startOpts);
 
       const botPos = safeBodyPos(body) ?? travelIntent.destinationPos;
       const dimension = safeBodyDimension(body) ?? 'overworld';
+      const travelJobId = initialJob?.id ?? leaseAtStart?.jobId ?? 'travel';
       const journey = tracker.beginOrContinueJourney({
         originPos: botPos,
         destinationPos: travelIntent.destinationPos,
         dimension,
         epoch: host.getEpoch(),
         stopGeneration: host.stopLatch?.stopGeneration ?? 0,
-        travelJobId: activeJob.id,
+        travelJobId,
         urgent: travelIntent.urgent,
         now: nowFromEvents(host.events),
       });
@@ -648,37 +659,34 @@ export function wrapMissionSupervisorForEnrouteDetour(opts: {
       let currentInner: RunnerJobHandle | null = null;
       let stopped = false;
       const runLoop = async (): Promise<ActionReceipt> => {
-        const lease = (activeJob.lease as BodyLease | null | undefined) ?? host.arbiter.lease;
+        const lease = (getActiveJob()?.lease as BodyLease | null | undefined) ?? leaseAtStart ?? host.arbiter.lease;
         let seenReplans = 0;
         let lastTravelResult: ActionReceipt = { state: J.OK, effects: FX.CONFIRMED };
 
         for (let pass = 0; pass < 3; pass++) {
-          if (stopped || activeJob.stopping || activeJob.yieldRequested || host.stopLatch?.halted) {
+          const curJob = getActiveJob();
+          if (stopped || curJob?.stopping || curJob?.yieldRequested || host.stopLatch?.halted) {
             return lastTravelResult;
           }
+          if (pass === 0) host.enrouteProposals?.observeAndMaybePropose({ journey, jobQueue: exec.jobQueue });
           const prevHook = lease?.onLegBoundary;
           if (lease) {
             lease.onLegBoundary = (rawInfo: unknown) => {
               const info = asRecord(rawInfo);
               const infoReplans = asNumber(info?.replans) ?? 0;
               if (infoReplans > seenReplans) {
-                const delta = infoReplans - seenReplans;
-                seenReplans = infoReplans;
-                for (let i = 0; i < delta; i++) {
+                for (let i = seenReplans; i < infoReplans; i++) {
                   tracker.recordReplan(journey.journeyId, asString(info?.reason) ?? 'obstacle_replan', nowFromEvents(host.events));
                 }
+                seenReplans = infoReplans;
               }
-              if (!tracker.canTakeAnotherDetour(journey) || exec.jobQueue.length === 0) return 'continue';
-              const legPick = findEligibleQueuedDetourEntry({
-                exec,
-                journey,
-                tracker,
-                headInvocation: invocation,
-                host,
-                startIndex: 0,
-                lease: { ...lease, write: null },
-              });
-              return legPick ? 'yield_for_detour' : 'continue';
+              if (!tracker.canTakeAnotherDetour(journey)) return 'continue';
+              if (exec.jobQueue.length > 0 && findEligibleQueuedDetourEntry({
+                exec, journey, tracker, headInvocation: invocation, host, startIndex: 0, lease: { ...lease, write: null },
+              })) return 'yield_for_detour';
+              return host.enrouteProposals?.onTravelLegBoundary({
+                journey, travelInvocation: invocation, job: getActiveJob(), jobQueue: exec.jobQueue, lease: { ...lease, write: null },
+              }) ?? 'continue';
             };
           }
           try {
@@ -691,13 +699,14 @@ export function wrapMissionSupervisorForEnrouteDetour(opts: {
 
           const retObj = asRecord(lastTravelResult.returned);
           const yieldReason = asString(retObj?.reason) ?? asString(lastTravelResult.reason);
+          const postJob = getActiveJob();
           if (
             yieldReason !== 'enroute_detour_yield' ||
             classifyReceipt(lastTravelResult).isUnknown ||
             lastTravelResult.effects === FX.UNKNOWN ||
             stopped ||
-            activeJob.stopping ||
-            activeJob.yieldRequested ||
+            postJob?.stopping ||
+            postJob?.yieldRequested ||
             host.stopLatch?.halted
           ) {
             if (lastTravelResult.state === J.OK && retObj?.reached === true) {
@@ -707,15 +716,26 @@ export function wrapMissionSupervisorForEnrouteDetour(opts: {
           }
 
           const pick = findEligibleQueuedDetourEntry({
-            exec,
-            journey,
-            tracker,
-            headInvocation: invocation,
-            host,
-            startIndex: 0,
-            lease: lease ? { ...lease, write: null } : null,
+            exec, journey, tracker, headInvocation: invocation, host, startIndex: 0, lease: lease ? { ...lease, write: null } : null,
           });
-          if (!pick) continue;
+          if (!pick) {
+            const consumed = host.enrouteProposals?.tryConsumeArmedDetour({
+              journey, travelInvocation: invocation, lease: lease ? { ...lease, write: null } : null,
+            });
+            if (!consumed) continue;
+            const res = await host.enrouteProposals!.runConsumedQueueArmedDetour({
+              journey,
+              armed: consumed.armed,
+              verdict: consumed.verdict,
+              travelJobId,
+              startDetour: (inv) => supervisor.start(inv, { ...startOpts, enrouteDetour: true, onVerified: undefined }),
+              setCurrentInner: (h) => { currentInner = h; },
+              isStopped: () => stopped || Boolean(getActiveJob()?.stopping),
+              isYielded: () => Boolean(getActiveJob()?.yieldRequested),
+            });
+            if (res.stopResult) return res.stopResult;
+            continue;
+          }
 
           const [entry] = exec.jobQueue.splice(pick.index, 1);
           if (!entry) continue;
@@ -726,7 +746,7 @@ export function wrapMissionSupervisorForEnrouteDetour(opts: {
           entry.job.interleaveMeta = {
             enroute_detour: true,
             journey_id: journey.journeyId,
-            travel_job_id: activeJob.id,
+            travel_job_id: travelJobId,
             original_queue_pos: pick.index + 1,
             estimated_extra_ms: pick.verdict.extraTimeMs,
           };
@@ -741,7 +761,7 @@ export function wrapMissionSupervisorForEnrouteDetour(opts: {
           host.events.append('enroute_detour_started', {
             journey_id: journey.journeyId,
             job_id: entry.job.id,
-            travel_job_id: activeJob.id,
+            travel_job_id: travelJobId,
             original_destination: journey.destinationPos,
             target_pos: pick.verdict.targetPos,
             rejoin_pos: pick.verdict.rejoinPos,
@@ -766,10 +786,11 @@ export function wrapMissionSupervisorForEnrouteDetour(opts: {
               host.getBody().hasActiveWriteFence?.(),
           );
           const detourRet = asRecord(detourRes.returned);
+          const afterDetourJob = getActiveJob();
           const detourOk =
             !detourUnknown &&
             !stopped &&
-            !activeJob.stopping &&
+            !afterDetourJob?.stopping &&
             !host.stopLatch?.halted &&
             detourRes.state === J.OK &&
             detourRet?.status === 'ok';
@@ -788,7 +809,7 @@ export function wrapMissionSupervisorForEnrouteDetour(opts: {
           host.events.append(detourOk ? 'enroute_detour_completed' : 'enroute_detour_aborted', {
             journey_id: journey.journeyId,
             job_id: entry.job.id,
-            travel_job_id: activeJob.id,
+            travel_job_id: travelJobId,
             consumed_ms: consumedMs,
             ...(detourOk ? {} : { safe_settled: !detourUnknown, reason: asString(detourRet?.reason) ?? asString(detourRes.reason) ?? 'aborted' }),
             original_destination: updated?.destinationPos ?? null,
@@ -796,8 +817,8 @@ export function wrapMissionSupervisorForEnrouteDetour(opts: {
           if (detourUnknown) {
             return { ...detourRes, effects: FX.UNKNOWN };
           }
-          if (stopped || activeJob.stopping || activeJob.yieldRequested || host.stopLatch?.halted) {
-            return { state: J.STOPPED, effects: FX.CONFIRMED, reason: activeJob.yieldRequested ? 'owner_query_yield' : 'stopped' };
+          if (stopped || afterDetourJob?.stopping || afterDetourJob?.yieldRequested || host.stopLatch?.halted) {
+            return { state: J.STOPPED, effects: FX.CONFIRMED, reason: afterDetourJob?.yieldRequested ? 'owner_query_yield' : 'stopped' };
           }
         }
         return lastTravelResult;

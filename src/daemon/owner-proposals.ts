@@ -1,6 +1,12 @@
 import { ContractError, ERROR_CODES as E } from '../contracts/index.js';
 
-export type OwnerProposalKind = 'protection_zone' | 'detour' | 'facility' | 'private_chest' | string;
+export type OwnerProposalKind =
+  | 'protection_zone'
+  | 'detour'
+  | 'enroute_opportunity'
+  | 'facility'
+  | 'private_chest'
+  | string;
 
 export type OwnerProposalStatus =
   | 'pending'
@@ -80,7 +86,11 @@ const QUESTION_OR_HEDGE_RE = /[？?]|(?:吗|呢|什么|啥|是不是|行不行|�
 
 const CONFIRM_CORE_RE = /^(?:确认|同意|批准|准了|好的|好啊|好呀|好吧|好|行啊|行呀|行吧|行|可以的|可以|没问题|就按这个|就这样|按这个来|照这个来|嗯(?:好的|行|可以|确认)?|是的(?:确认)?|confirm(?:ed)?|approve(?:d)?|yes|ok(?:ay)?|agree(?:d)?|sounds good|go ahead)$/i;
 
-const REJECT_CORE_RE = /^(?:取消|算了|不用了|不用|不要了|不要|不行|不同意|拒绝|先别|别圈了?|别设了?|不保护了?|先不了?|不确认|cancel|reject(?:ed)?|deny|denied|no|nope|never\s*mind|don'?t)$/i;
+const REJECT_CORE_RE = /^(?:取消|算了|不用了|不用|不要了|不要|不行|不同意|拒绝|先别|别圈了?|别设了?|不保护了?|先不了?|不确认|不用管(?:它|了)?|不收了?|不用收了?|先别收|别收了?|继续走(?:吧)?|cancel|reject(?:ed)?|deny|denied|no|nope|never\s*mind|don'?t)$/i;
+
+const MULTI_SUBJECT_GENERIC_RE = /^(?:(?:两个|两件|全都?|都)(?:行|好|可以|确认|同意|要|来|吧|啊)+|(?:都|全)确认|both|all)$/i;
+const ACTION_CONFIRM_RE = /^(?:(?:顺路|顺便|帮我|帮忙)\s*)?(?:收割|收|割|采|摘)(?:一下|了)?\s*([^\s，,。！!？?]{0,8}?)(?:吧|啊|呀|了)*$/i;
+const CASUAL_PRAISE_GUARD_RE = /(?:真|挺|很|太|得|天气|建|房子|木头|风景|今天|刚才|我觉得|好玩|好看|我|你)/;
 
 const CONFIRM_PREFIX_RE = /^(?:(?:好的?|行|可以|嗯|同意|批准|确认)[，,\s]*)+/i;
 const CONFIRM_SUFFIX_RE = /[，,\s]*(?:吧|啊|呀|的|了|谢谢|确认|同意|行|好|可以|ok|yes)+$/i;
@@ -88,7 +98,8 @@ const REJECT_PREFIX_RE = /^(?:(?:不|先别|别|取消|拒绝|不用|不要|算�
 
 const KIND_KEYWORDS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   protection_zone: ['保护区', '保护', '圈家', '家址', '家园', '家', '边界', '范围', 'protection', 'zone', 'home'],
-  detour: ['麦子', '收麦', '麦田', '顺路', '绕路', '收割', 'detour', 'wheat', 'harvest'],
+  detour: ['麦子', '收麦', '麦田', '顺路', '绕路', '收割', '收', 'detour', 'wheat', 'harvest'],
+  enroute_opportunity: ['麦子', '收麦', '麦田', '顺路', '绕路', '收割', '收', '作物', '庄稼', '胡萝卜', '土豆', '甜菜', 'detour', 'wheat', 'harvest', 'crop'],
   facility: ['公用', '设施', '熔炉', '工作台', '箱子', 'facility'],
   private_chest: ['私人', '私箱', '箱子', 'private', 'chest'],
 });
@@ -106,50 +117,66 @@ function classifyReplyIntent(raw: string): {
   explicitId: string | null;
   targetText: string;
   isBareGeneric: boolean;
+  isMultiSubject: boolean;
 } {
   const cleaned = cleanReplyText(raw);
   if (!cleaned || QUESTION_OR_HEDGE_RE.test(cleaned)) {
-    return { intent: null, explicitId: null, targetText: '', isBareGeneric: false };
+    return { intent: null, explicitId: null, targetText: '', isBareGeneric: false, isMultiSubject: false };
   }
   const idMatch = cleaned.match(PROPOSAL_ID_RE);
   const explicitId = idMatch ? idMatch[1] : null;
   const withoutId = explicitId ? cleaned.replace(PROPOSAL_ID_RE, '').trim() : cleaned;
 
+  if (MULTI_SUBJECT_GENERIC_RE.test(withoutId) && !explicitId) {
+    return { intent: 'confirm', explicitId: null, targetText: '', isBareGeneric: true, isMultiSubject: true };
+  }
   if (CONFIRM_CORE_RE.test(withoutId)) {
     const bare = /^(?:好|好的|好啊|好呀|好吧|行|行啊|行呀|行吧|可以|可以的|嗯|ok|okay|yes)$/i.test(withoutId) && !explicitId;
-    return { intent: 'confirm', explicitId, targetText: '', isBareGeneric: bare };
+    return { intent: 'confirm', explicitId, targetText: '', isBareGeneric: bare, isMultiSubject: false };
   }
   if (REJECT_CORE_RE.test(withoutId)) {
-    return { intent: 'reject', explicitId, targetText: '', isBareGeneric: !explicitId };
+    return { intent: 'reject', explicitId, targetText: '', isBareGeneric: !explicitId, isMultiSubject: false };
   }
 
-  // Allow short targeted confirmations/rejections like "确认保护区", "收麦子行", "同意圈家", "取消保护区"
+  // Allow short targeted confirmations/rejections like "确认保护区", "收麦子行", "收吧", "顺路收麦子", "取消保护区"
   if (withoutId.length <= 24) {
-    const confirmLead = /^(?:确认|同意|批准|就按|按这个|好的?|行|可以)\s*(.+)$/i.exec(withoutId);
+    if (
+      withoutId.length <= 14 &&
+      !CASUAL_PRAISE_GUARD_RE.test(withoutId) &&
+      (/(?:吧|啊|呀|了)$/.test(withoutId) || /^(?:顺路|顺便|帮我|帮忙)/.test(withoutId)) &&
+      ACTION_CONFIRM_RE.test(withoutId)
+    ) {
+      const target = withoutId.replace(/[吧啊呀了]+$/g, '').trim();
+      return { intent: 'confirm', explicitId, targetText: target || '收', isBareGeneric: false, isMultiSubject: false };
+    }
+    const confirmLead = /^(?:确认|同意|批准|就按|按这个|好的?|行|可以)[，,\s]*(.+)$/i.exec(withoutId);
     if (confirmLead && confirmLead[1]) {
       const rest = confirmLead[1].replace(CONFIRM_SUFFIX_RE, '').trim();
       if (rest && rest.length <= 16) {
-        return { intent: 'confirm', explicitId, targetText: rest, isBareGeneric: false };
+        return { intent: 'confirm', explicitId, targetText: rest, isBareGeneric: false, isMultiSubject: false };
       }
     }
     const confirmTrail = /^(.+?)[，,\s]*(?:确认|同意|行|行啊|好|好的|好啊|可以|没问题|ok|yes)$/i.exec(withoutId);
     if (confirmTrail && confirmTrail[1]) {
       const rest = confirmTrail[1].replace(CONFIRM_PREFIX_RE, '').trim();
       // Guard against casual praise like "今天天气真好" / "这房子建得真可以"
-      if (rest && rest.length <= 12 && !/(?:真|挺|很|太|得|天气|建|房子|木头|风景|今天|刚才|我觉得)/.test(rest)) {
-        return { intent: 'confirm', explicitId, targetText: rest, isBareGeneric: false };
+      if (rest && rest.length <= 14 && !CASUAL_PRAISE_GUARD_RE.test(rest)) {
+        return { intent: 'confirm', explicitId, targetText: rest, isBareGeneric: false, isMultiSubject: false };
       }
     }
-    const rejectLead = /^(?:取消|拒绝|不要|不用|先别|别)\s*(.+)$/i.exec(withoutId);
-    if (rejectLead && rejectLead[1]) {
-      const rest = rejectLead[1].replace(REJECT_PREFIX_RE, '').replace(/[了啊吧呀]+$/g, '').trim();
-      if (rest && rest.length <= 16) {
-        return { intent: 'reject', explicitId, targetText: rest, isBareGeneric: false };
+    // Single-clause rejections only; never swallow multi-clause directives like "别走了，来这边" / "别挖了，回家"
+    if (!/[，,；;。！!]/.test(withoutId)) {
+      const rejectLead = /^(?:取消|拒绝|不要|不用|先别|别)\s*(.+)$/i.exec(withoutId);
+      if (rejectLead && rejectLead[1]) {
+        const rest = rejectLead[1].replace(REJECT_PREFIX_RE, '').replace(/[了啊吧呀]+$/g, '').trim();
+        if (rest && rest.length <= 16) {
+          return { intent: 'reject', explicitId, targetText: rest, isBareGeneric: false, isMultiSubject: false };
+        }
       }
     }
   }
 
-  return { intent: null, explicitId, targetText: '', isBareGeneric: false };
+  return { intent: null, explicitId, targetText: '', isBareGeneric: false, isMultiSubject: false };
 }
 
 function textMatchesProposal(text: string, kind: string, subject: string): boolean {
@@ -253,6 +280,20 @@ export class OwnerProposalManager {
     return cloneProposal(rec);
   }
 
+  cancelPendingByKind(kind: OwnerProposalKind, reason = 'cancelled', now = Date.now()): OwnerProposalRecord[] {
+    const cancelled: OwnerProposalRecord[] = [];
+    for (const [ownerKey, rec] of this.pendingByOwner.entries()) {
+      if (rec.kind !== kind) continue;
+      this.pendingByOwner.delete(ownerKey);
+      rec.status = 'cancelled';
+      rec.resolvedAt = now;
+      rec.resolutionReason = reason;
+      this.archiveResolved(rec);
+      cancelled.push(cloneProposal(rec));
+    }
+    return cancelled;
+  }
+
   invalidateForEpoch(nextEpoch: number, reason = 'session_changed', now = Date.now()): OwnerProposalRecord[] {
     const expired: OwnerProposalRecord[] = [];
     for (const [ownerKey, rec] of this.pendingByOwner.entries()) {
@@ -341,6 +382,9 @@ export class OwnerProposalManager {
         active.supersedesSubject &&
         textMatchesProposal(parsed.targetText, active.supersedesKind, active.supersedesSubject),
       );
+      if (matchesActive && matchesSuperseded && active.supersedesKind !== active.kind) {
+        return { outcome: 'blocked', reason: 'ambiguous_multi_subject', proposal: cloneProposal(active) };
+      }
       if (!matchesActive && matchesSuperseded) {
         return { outcome: 'blocked', reason: 'superseded_proposal', proposal: cloneProposal(active) };
       }
@@ -349,11 +393,15 @@ export class OwnerProposalManager {
       }
     } else if (
       parsed.intent === 'confirm' &&
-      parsed.isBareGeneric &&
+      (parsed.isMultiSubject || parsed.isBareGeneric) &&
       active.supersedesKind &&
       active.supersedesKind !== active.kind
     ) {
-      return { outcome: 'blocked', reason: 'ambiguous_after_supersede', proposal: cloneProposal(active) };
+      return {
+        outcome: 'blocked',
+        reason: parsed.isMultiSubject ? 'ambiguous_multi_subject' : 'ambiguous_after_supersede',
+        proposal: cloneProposal(active),
+      };
     }
 
     this.pendingByOwner.delete(input.ownerKey);

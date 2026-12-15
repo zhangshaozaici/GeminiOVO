@@ -86,6 +86,7 @@ export interface StateSyncHost {
   activeWorldKey: () => string;
   listQueuedJobs: () => UnknownRecord[];
   getActiveDetour?: () => UnknownRecord | null;
+  listSessionTodos?: () => UnknownRecord[];
   wakeAdmissionWaiters: () => void;
   executeLocalOwnerHalt: (event: DaemonEventRecord | UnknownRecord | null | undefined, msg?: UnknownRecord) => number;
   pauseQueue: (reason: string, opts?: { querySeq?: number | null }) => boolean;
@@ -336,6 +337,7 @@ export class StateSyncController {
     const smeltWatches = services.smeltWatch.listWatches(this.host.activeWorldKey());
     const activeInterleave = buildActiveInterleaveSummary(execState.active);
     const activeDetour = this.host.getActiveDetour?.() ?? null;
+    const sessionTodos = this.host.listSessionTodos?.() ?? [];
     const pendingReconciliations = collectPendingReconciliations(execState, services.smeltWatch, this.host.activeWorldKey());
     const out: UnknownRecord = {
       daemon_instance_id: this.host.instanceId,
@@ -357,6 +359,7 @@ export class StateSyncController {
       ...(smeltWatches.length > 0 ? { smelt_watches: smeltWatches } : {}),
       ...(activeInterleave ? { active_interleave: activeInterleave } : {}),
       ...(activeDetour ? { active_detour: activeDetour } : {}),
+      ...(sessionTodos.length > 0 ? { session_todos: sessionTodos } : {}),
       ...(pendingReconciliations.length > 0 ? { pending_reconciliations: pendingReconciliations } : {}),
       turn: this.turnSummary(),
       active_action: services.arbiter.lease?.action ?? null,
@@ -718,7 +721,7 @@ export class StateSyncController {
       this.host.executeLocalOwnerHalt(event, safeMsg);
       return;
     }
-    const proposalRes = handleOwnerProposalChat(this.host.getMemoryCtx(), safeMsg);
+    const proposalRes = handleOwnerProposalChat(this.host.getMemoryCtx(), safeMsg, order);
     if (!order) {
       services.metrics.recordCompanionChat({
         kind: 'non_directive',
@@ -733,9 +736,10 @@ export class StateSyncController {
       name: msg.name,
       text,
       untrusted: true,
-      ...(order ? { owner_intent: order } : {}),
+      ...(order && !proposalRes?.handled ? { owner_intent: order } : {}),
+      ...(proposalRes?.handled ? { proposal_outcome: proposalRes.outcome } : {}),
       ...(sharedMemPatch ?? {}),
-      local_answered: false,
+      local_answered: Boolean(proposalRes?.handled),
     });
     this.rememberChatReceivedAt(event.seq, event.at);
     services.ownerChat.afterQueryAppended(event, safeMsg, prep);
