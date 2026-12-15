@@ -326,7 +326,7 @@ export interface CommandPolicyLike {
   evaluate?(command: string, opts?: UnknownRecord): UnknownRecord;
   check?(command: string, opts?: UnknownRecord): UnknownRecord;
   assertAllowed?(command: string, opts?: UnknownRecord): void;
-  validatePlainChat?(text: unknown): string;
+  validatePlainChat?(text: unknown, opts?: { recordRateLimit?: boolean }): string;
 }
 
 export interface OwnerRegistryLike {
@@ -386,6 +386,7 @@ export interface ProfileMetaLike {
   allowDimensionTravel?: boolean;
   defensiveEditAllowance?: unknown;
   cheatShortcuts?: boolean;
+  ambientChat?: boolean;
   hints?: UnknownRecord;
   writePolicy?: object;
 }

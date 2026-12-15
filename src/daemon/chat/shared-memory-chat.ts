@@ -1,3 +1,4 @@
+import { isValidPoint } from '../../contracts/index.js';
 import { safeBodyDimension } from '../body-accessors.js';
 import {
   resolveScopedOwner,
@@ -5,6 +6,13 @@ import {
   worldSignatureFromIdentity,
   type SharedMemoryToolContext,
 } from '../shared-memory-tool.js';
+import {
+  assessPublicChatSafety,
+  collectPresentBoundOwners,
+  formatPublicSafeRecallText,
+  listOtherBoundOwnerNames,
+  type SharedMemoryRecallController,
+} from './shared-memory-recall.js';
 import { asRecord, asString, type OwnerRegistryLike, type Point3, type UnknownRecord } from '../types.js';
 
 const REMEMBER_ZH_RE = /^(?:(?:请|麻烦|拜托|你|帮我|给我)\s*)*(?:记住|记一下|记下来|记着)[：:，,\s]*(.+)$/;
@@ -19,6 +27,12 @@ const FORGET_ZH_BA_RE =
 const FORGET_EN_RE =
   /^(?:please\s+)?(?:forget(?:\s+about)?|delete\s+(?:the\s+)?memory(?:\s+of|\s+about)?|remove\s+(?:the\s+)?memory(?:\s+of|\s+about)?)[:,\s]+(.+)$/i;
 const EXPLICIT_ID_PREFIX_RE = /^(?:id|编号|记录\s*id)\s*[：:=]?\s*([a-z0-9_-]{2,64})$/i;
+const GIFT_OFFER_ZH_RE = /^(?:我)?(?:给你)?(?:丢|扔|放|送)了/;
+const GIFT_OFFER_EN_RE = /^(?:i\s+)?(?:dropped|threw|gave)(?:\s+you)?\s+/i;
+
+export interface SharedMemoryChatContext extends SharedMemoryToolContext {
+  sharedMemoryRecall?: SharedMemoryRecallController;
+}
 
 export type OwnerMemoryIntent =
   | { kind: 'remember'; content: string }
@@ -105,26 +119,56 @@ function safeCurrentPos(ctx: SharedMemoryToolContext): Point3 | null {
   }
 }
 
+export function handleProactiveLocationEvent(
+  evt: UnknownRecord | null | undefined,
+  memoryCtx: SharedMemoryChatContext,
+): void {
+  const recall = memoryCtx.sharedMemoryRecall;
+  if (!recall || !evt) return;
+  const type = asString(evt.type) ?? '';
+  const hasPos = isValidPoint(evt.pos);
+  if (!hasPos && type !== 'location' && type !== 'biome' && type !== 'revisit') return;
+  recall.evaluateProactiveRecall({
+    trigger: 'location',
+    pos: hasPos ? (evt.pos as Point3) : safeCurrentPos(memoryCtx),
+    dimension: asString(evt.dimension) ?? safeBodyDimension(memoryCtx.getBody?.()),
+    speak: false,
+  });
+}
+
 /**
- * Handles manual remember & recall intents from a verified locally bound owner's chat message.
- * Never upgrades unverified chat claims to `shared_experience`, never guesses ambiguous/unknown
- * scopes, and attaches only compact relevant snippets (never a full memoir dump).
+ * Handles manual remember, forget & recall intents from a verified locally bound owner's chat message,
+ * and evaluates casual topic-based proactive recall when appropriate.
+ * Manual recall bypasses proactive 30-min cooldown while still filtering sensitive items for public chat.
  */
 export function handleOwnerSharedMemoryMessage({
   msg,
   owners,
   memoryCtx,
+  order = null,
 }: {
   msg: UnknownRecord;
   owners: OwnerRegistryLike;
-  memoryCtx: SharedMemoryToolContext;
+  memoryCtx: SharedMemoryChatContext;
+  order?: 'stop' | 'directive' | null;
 }): UnknownRecord | null {
   const store = memoryCtx.sharedMemoryStore;
   if (!store) return null;
 
   const text = asString(msg.text) ?? '';
   const intent = parseOwnerSharedMemoryIntent(text);
-  if (!intent) return null;
+  if (!intent) {
+    if (!order && memoryCtx.sharedMemoryRecall && text.trim() && !GIFT_OFFER_ZH_RE.test(text.trim()) && !GIFT_OFFER_EN_RE.test(text.trim())) {
+      memoryCtx.sharedMemoryRecall.evaluateProactiveRecall({
+        trigger: 'topic',
+        query: text,
+        ownerName: asString(msg.name) ?? null,
+        ownerUuid: asString(msg.uuid) ?? null,
+        speak: false,
+      });
+    }
+    return null;
+  }
 
   const knownWorlds = store.listKnownWorldsSync();
   const world = resolveScopedWorld(memoryCtx, { knownWorlds });
@@ -207,21 +251,83 @@ export function handleOwnerSharedMemoryMessage({
     };
   }
 
+  const presentOwners = collectPresentBoundOwners(memoryCtx.getBody?.(), owners);
+  if (presentOwners.length > 1 || (presentOwners.length === 1 && presentOwners[0].ownerKey !== ownerRes.owner.ownerKey)) {
+    return {
+      memory_recall: {
+        status: 'refused',
+        reason: 'multi_owner_ambiguous',
+        message: '当前有多位主人在场，为避免公开聊天串人已暂停回忆回复。',
+        manual_inquiry: true,
+        bypassed_proactive_cooldown: true,
+        snippets: [],
+      },
+    };
+  }
+
+  // Manual owner inquiry is NOT blocked by proactive 30-min cooldown or same-session dedup,
+  // while still filtering out sensitive items before surfacing for public Minecraft chat.
   const recalled = store.recallScopedSync({
     worldScopeKey: world.scopeKey,
     ownerKey: ownerRes.owner.ownerKey,
     query: intent.query,
     pos,
     dimension,
-    limit: 3,
+    limit: 5,
   });
+  const otherOwners = listOtherBoundOwnerNames(owners, ownerRes.owner.ownerKey);
+  const publicSafeSnippets = [];
+  const filteredReasons: string[] = [];
+  for (const snippet of recalled.results) {
+    const entry = store.getEntrySync(world.scopeKey, ownerRes.owner.ownerKey, snippet.id);
+    if (!entry) continue;
+    const rawSafety = assessPublicChatSafety({
+      text: entry.text,
+      source: entry.source,
+      kind: entry.kind,
+      tags: entry.tags,
+      meta: entry.meta ?? null,
+      entryOwnerKey: ownerRes.owner.ownerKey,
+      activeOwnerKey: ownerRes.owner.ownerKey,
+      otherBoundOwnerNames: otherOwners,
+    });
+    if (!rawSafety.safe) {
+      filteredReasons.push(rawSafety.category);
+      continue;
+    }
+    const rendered = formatPublicSafeRecallText({ source: entry.source, text: entry.text });
+    const renderedSafety = assessPublicChatSafety({
+      text: rendered,
+      source: entry.source,
+      kind: entry.kind,
+      tags: entry.tags,
+      meta: entry.meta ?? null,
+      entryOwnerKey: ownerRes.owner.ownerKey,
+      activeOwnerKey: ownerRes.owner.ownerKey,
+      otherBoundOwnerNames: otherOwners,
+    });
+    if (!renderedSafety.safe) {
+      filteredReasons.push(renderedSafety.category);
+      continue;
+    }
+    publicSafeSnippets.push({
+      ...snippet,
+      rendered,
+      recall_prefix: entry.source === 'shared_experience' ? '我们一起经历过' : '你说过',
+    });
+    if (publicSafeSnippets.length >= 2) break;
+  }
   return {
     memory_recall: {
       status: 'ok',
+      manual_inquiry: true,
+      bypassed_proactive_cooldown: true,
       world_scope_key: world.scopeKey,
       owner_key: ownerRes.owner.ownerKey,
       matched: recalled.matched,
-      snippets: recalled.results,
+      snippets: publicSafeSnippets,
+      filtered_count: filteredReasons.length,
+      ...(filteredReasons.length > 0 ? { filtered_reasons: [...new Set(filteredReasons)] } : {}),
     },
   };
 }

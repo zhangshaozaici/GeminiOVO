@@ -9,6 +9,7 @@ import { MissionSupervisor } from '../mission-supervisor.js';
 import { PlanRunner, type PlanInvocation } from '../plan-runner.js';
 import { syncWorldProtectionPolicy } from '../protection-tool-handler.js';
 import { ReflexOrchestrator } from '../reflex-orchestrator.js';
+import { SharedMemoryRecallController } from '../chat/shared-memory-recall.js';
 import type {
   CombatTrack,
   CommandPolicyLike,
@@ -58,11 +59,13 @@ export interface ExecutionWiringHost {
   waitReflexRecoveryStep: (maxMs: number, signal?: AbortSignal) => Promise<void>;
   onReflexDispatch: (payload: UnknownRecord) => void;
   recordOverrideLoaded: (details: Array<{ name: string; path: string; sha256: string }>) => void;
+  clock?: () => number;
 }
 
 export interface ExecutionSubsystems {
   missionSupervisor: MissionSupervisor;
   memoryCtx: MemoryToolContext;
+  sharedMemoryRecall: SharedMemoryRecallController;
   reflexOrchestrator: ReflexOrchestrator;
   planRunner: PlanRunner;
   jobQueueManager: JobQueueManager;
@@ -100,6 +103,29 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
   let planRunner!: PlanRunner;
   let jobQueueManager!: JobQueueManager;
 
+  const sharedMemoryRecall = new SharedMemoryRecallController({
+    getBody: host.getBody,
+    getOwners: host.getOwners,
+    getCommandPolicy: host.getCommandPolicy,
+    getProfile: host.getProfile,
+    getProfileMeta: host.getProfileMeta,
+    getState: host.getState,
+    isClosed: host.isClosed,
+    isDisconnecting: host.isDisconnecting,
+    getActiveJob: () => execState.active,
+    getStopLatch: () => services.stopLatch,
+    getArbiter: () => services.arbiter,
+    isReflexTransition: () => Boolean(reflexOrchestrator?._reflexTransition),
+    isAmbientChatEnabled: () => services.ownerChat._isAmbientEnabled(),
+    recordSpeech: (opts) => services.ownerChat.recordSpeech(opts),
+    events: services.events,
+    sharedMemoryStore: services.sharedMemoryStore,
+    clock: host.clock ?? services.events.clock,
+  });
+  services.sharedMemoryStore.onForget((evt) => {
+    sharedMemoryRecall.purgeForgotten(evt);
+  });
+
   const memoryCtx: MemoryToolContext = {
     getBody: host.getBody,
     getOwners: host.getOwners,
@@ -115,6 +141,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     events: services.events,
     memoryStore: services.memoryStore,
     sharedMemoryStore: services.sharedMemoryStore,
+    sharedMemoryRecall,
     projectManager: services.projectManager,
     smeltWatch: services.smeltWatch,
     ownerProposals: services.ownerProposals,
@@ -226,6 +253,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
   return {
     missionSupervisor,
     memoryCtx,
+    sharedMemoryRecall,
     reflexOrchestrator,
     planRunner,
     jobQueueManager,

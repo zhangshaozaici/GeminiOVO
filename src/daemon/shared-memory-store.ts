@@ -799,6 +799,16 @@ export class SharedMemoryStore {
     return this.recallFromDoc(doc, input);
   }
 
+  getEntrySync(worldScopeKey: string, ownerKey: string, id: string): SharedMemoryEntry | null {
+    if (!worldScopeKey || !ownerKey || !id) return null;
+    const doc = this.loadPartitionSync(worldScopeKey, ownerKey);
+    if (isTombstonedInDoc(doc.tombstones, { id })) return null;
+    const found = doc.manual.find((e) => e.id === id) ?? doc.curated.find((e) => e.id === id) ?? null;
+    if (!found) return null;
+    if (isTombstonedInDoc(doc.tombstones, { id: found.id, evidenceKey: found.evidenceKey })) return null;
+    return { ...found, tags: [...found.tags], pos: found.pos ? { ...found.pos } : null, ...(found.meta ? { meta: { ...found.meta } } : {}) };
+  }
+
   async getPartitionCounts({ worldScopeKey, ownerKey }: { worldScopeKey: string; ownerKey: string }) {
     this.assertScopeArgs(worldScopeKey, ownerKey);
     const doc = await this.loadPartition(worldScopeKey, ownerKey);
