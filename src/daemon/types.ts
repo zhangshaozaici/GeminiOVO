@@ -320,6 +320,7 @@ export interface CommandPolicyLike {
 export interface OwnerRegistryLike {
   isOwner?(identity?: { name?: string | null; uuid?: string | null }): boolean;
   isFriend?(identity?: { name?: string | null; uuid?: string | null }): boolean;
+  resolveOwnerKey?(identity?: { name?: string | null; uuid?: string | null }): string | null;
   roleOf?(identity?: { name?: string | null; uuid?: string | null }): string;
   getRole?(identity?: { name?: string | null; uuid?: string | null }): string;
   resolveOwner?(identity?: { name?: string | null; uuid?: string | null }): { ownerKey: string; name: string | null; uuid: string | null; trustedIdentity: boolean } | null;
