@@ -57,6 +57,7 @@ export type PlaybookCatalogId =
   | 'item-catalog'
   | 'item-catalog-extra'
   | 'smelt-catalog'
+  | 'craft-catalog'
   | 'survival-catalogs'
   | 'block-classes'
   | 'protocol';
@@ -155,7 +156,7 @@ export const PLAYBOOK_DESCRIPTORS: Readonly<Record<PlaybookId, PlaybookDescripto
     id: 'sustain',
     category: 'readiness',
     helpers: ['core-helpers', 'container-helpers', 'craft-helpers', 'acquire-helpers'],
-    catalogs: ['item-catalog', 'block-classes', 'protocol'],
+    catalogs: ['item-catalog', 'craft-catalog', 'block-classes', 'protocol'],
     locale: false,
     composes: [],
     budgetBytes: 116_500,
@@ -166,10 +167,10 @@ export const PLAYBOOK_DESCRIPTORS: Readonly<Record<PlaybookId, PlaybookDescripto
     id: 'produce',
     category: 'production',
     helpers: ['core-helpers', 'container-helpers', 'craft-helpers'],
-    catalogs: ['item-catalog', 'smelt-catalog', 'survival-catalogs', 'block-classes', 'protocol'],
+    catalogs: ['item-catalog', 'smelt-catalog', 'craft-catalog', 'survival-catalogs', 'block-classes', 'protocol'],
     locale: false,
     composes: [],
-    budgetBytes: 120_000,
+    budgetBytes: 129_500,
     accounting: DEFAULT_PLAYBOOK_ACCOUNTING,
     localeKeys: [],
   },
@@ -1007,6 +1008,7 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       autoPlaceTable: { kind: 'boolean', type: 'boolean', required: false, description: 'Auto-place owned crafting_table.' },
       keepStation: { kind: 'boolean', type: 'boolean', required: false, description: 'Keep auto-placed station instead of reclaiming.' },
       wait: { kind: 'boolean', type: 'boolean', required: false, description: 'If false in smelt mode, return after loading.' },
+      collectOnly: { kind: 'boolean', type: 'boolean', required: false, description: 'In smelt mode, re-verify the furnace at stationPos and collect only ready outputs without loading input or fuel.' },
       maxPolls: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 120, description: 'Max furnace poll iterations.' },
       pollMs: { kind: 'number', type: 'integer', integer: true, required: false, min: 1, max: 10_000, description: 'Poll wait interval in ms.' },
       maxBreak: { kind: 'number', type: 'integer', integer: true, required: false, min: 0, max: 128, description: 'Optional block break cap (0 forbids digging).' },
@@ -1018,6 +1020,14 @@ export const PLAYBOOK_SPECS: Readonly<Record<PlaybookId, PlaybookSpec>> = deepFr
       }
       if (out.method === 'craft' && out.item === undefined) {
         bad('Param "item" is required when method is "craft".');
+      }
+      if (out.collectOnly === true) {
+        if (out.method !== undefined && out.method !== 'smelt') {
+          bad('Param "collectOnly" requires method="smelt".');
+        }
+        if (out.stationPos === undefined) {
+          bad('Param "collectOnly" requires "stationPos".');
+        }
       }
     },
     example: {

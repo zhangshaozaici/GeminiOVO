@@ -22,6 +22,15 @@ export interface OwnerEntry {
   trustedIdentity: boolean;
 }
 
+export interface ResolvedOwner extends OwnerEntry {
+  ownerKey: string;
+}
+
+export type OwnerResolutionResult =
+  | { status: 'resolved'; owner: ResolvedOwner }
+  | { status: 'ambiguous'; reason: string; candidates: ResolvedOwner[] }
+  | { status: 'unknown'; reason: string };
+
 export class OwnerRegistry {
   authMode: 'microsoft' | 'offline';
   _owners: Map<string, OwnerEntry>;
@@ -64,25 +73,37 @@ export class OwnerRegistry {
     });
   }
 
-  _matchesMap(map: Map<string, OwnerEntry>, { name = null, uuid = null }: { name?: string | null; uuid?: string | null } = {}): boolean {
+  _resolveKey(map: Map<string, OwnerEntry>, { name = null, uuid = null }: { name?: string | null; uuid?: string | null } = {}): string | null {
     const normUuid = normalizeUuid(uuid);
     const normName = normalizeName(name)?.toLowerCase() ?? null;
     if (this.authMode === 'microsoft') {
-      if (normUuid && map.has(`uuid:${normUuid}`)) return true;
+      if (normUuid && map.has(`uuid:${normUuid}`)) return `uuid:${normUuid}`;
       if (normName) {
-        const entry = map.get(`name:${normName}`);
-        if (entry && !entry.uuid) return true;
+        const key = `name:${normName}`;
+        const entry = map.get(key);
+        if (entry && !entry.uuid) return key;
       }
-      return false;
+      return null;
     }
-    if (normUuid && map.has(`uuid:${normUuid}`)) return true;
+    if (normUuid && map.has(`uuid:${normUuid}`)) return `uuid:${normUuid}`;
     if (normName) {
-      if (map.has(`name:${normName}`)) return true;
-      for (const entry of map.values()) {
-        if (entry.name && entry.name.toLowerCase() === normName) return true;
+      const directKey = `name:${normName}`;
+      const direct = map.get(directKey);
+      if (direct && !(normUuid && direct.uuid && direct.uuid !== normUuid)) return directKey;
+      for (const [key, entry] of map.entries()) {
+        if (normUuid && entry.uuid && entry.uuid !== normUuid) continue;
+        if (entry.name && entry.name.toLowerCase() === normName) return key;
       }
     }
-    return false;
+    return null;
+  }
+
+  _matchesMap(map: Map<string, OwnerEntry>, actor: { name?: string | null; uuid?: string | null } = {}): boolean {
+    return this._resolveKey(map, actor) !== null;
+  }
+
+  resolveOwnerKey({ name = null, uuid = null }: { name?: string | null; uuid?: string | null } = {}): string | null {
+    return this._resolveKey(this._owners, { name, uuid });
   }
 
   bindOwner(entry: unknown): void {
@@ -95,6 +116,54 @@ export class OwnerRegistry {
 
   isOwner({ name = null, uuid = null }: { name?: string | null; uuid?: string | null } = {}): boolean {
     return this._matchesMap(this._owners, { name, uuid });
+  }
+
+  resolveOwnerIdentity({ name = null, uuid = null }: { name?: string | null; uuid?: string | null } = {}): OwnerResolutionResult {
+    const normUuid = normalizeUuid(uuid);
+    const normName = normalizeName(name)?.toLowerCase() ?? null;
+    if (!normUuid && !normName) {
+      return { status: 'unknown', reason: 'missing_owner_identity' };
+    }
+    if (normUuid) {
+      const key = `uuid:${normUuid}`;
+      const entry = this._owners.get(key);
+      if (entry) return { status: 'resolved', owner: { ownerKey: key, ...entry } };
+      if (this.authMode === 'microsoft') {
+        if (normName) {
+          const nameKey = `name:${normName}`;
+          const nameEntry = this._owners.get(nameKey);
+          if (nameEntry && !nameEntry.uuid) return { status: 'resolved', owner: { ownerKey: nameKey, ...nameEntry } };
+        }
+        return { status: 'unknown', reason: 'owner_not_bound' };
+      }
+    }
+    if (this.authMode === 'microsoft') {
+      if (normName) {
+        const nameKey = `name:${normName}`;
+        const nameEntry = this._owners.get(nameKey);
+        if (nameEntry && !nameEntry.uuid) return { status: 'resolved', owner: { ownerKey: nameKey, ...nameEntry } };
+      }
+      return { status: 'unknown', reason: 'owner_not_bound' };
+    }
+    if (normName) {
+      const matches: ResolvedOwner[] = [];
+      for (const [key, entry] of this._owners.entries()) {
+        if (normUuid && entry.uuid && entry.uuid !== normUuid) continue;
+        if (key === `name:${normName}` || (entry.name && entry.name.toLowerCase() === normName)) {
+          matches.push({ ownerKey: key, ...entry });
+        }
+      }
+      if (matches.length === 1) return { status: 'resolved', owner: matches[0] };
+      if (matches.length > 1) {
+        return { status: 'ambiguous', reason: 'duplicate_owner_name', candidates: matches };
+      }
+    }
+    return { status: 'unknown', reason: 'owner_not_bound' };
+  }
+
+  resolveOwner({ name = null, uuid = null }: { name?: string | null; uuid?: string | null } = {}): ResolvedOwner | null {
+    const res = this.resolveOwnerIdentity({ name, uuid });
+    return res.status === 'resolved' ? res.owner : null;
   }
 
   isFriend({ name = null, uuid = null }: { name?: string | null; uuid?: string | null } = {}): boolean {

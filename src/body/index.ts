@@ -47,6 +47,7 @@ export { validatePropsAgainstDefs } from './world/placement-spec.js';
 export { normalizeSlots } from './inventory/capacity.js';
 export { patchSmithingWindow1201 } from './inventory/player-slots.js';
 export { decodeSlotStack } from './inventory/window-transport.js';
+export type { WindowTransferEvidence } from './inventory/transfer-evidence.js';
 export { shouldInvalidateContainerMemory } from './protocol/bot-event-bridge.js';
 export { TWO_TALL_PLACEABLES } from './v5/use/shared.js';
 export type { ForegroundRetreatKind } from './protocol/types.js';

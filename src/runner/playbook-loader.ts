@@ -68,11 +68,13 @@ const CATALOG_PATHS: Readonly<Record<string, string>> = Object.freeze({
   'item-catalog': fileURLToPath(new URL('../contracts/item-catalog.js', import.meta.url)),
   'item-catalog-extra': fileURLToPath(new URL('../contracts/item-catalog-extra.js', import.meta.url)),
   'smelt-catalog': fileURLToPath(new URL('../contracts/smelt-catalog.js', import.meta.url)),
+  'craft-catalog': fileURLToPath(new URL('../contracts/craft-catalog.js', import.meta.url)),
   'survival-catalogs': fileURLToPath(new URL('../contracts/survival-catalogs.js', import.meta.url)),
   'block-classes': fileURLToPath(new URL('../contracts/block-classes.js', import.meta.url)),
   'locale-zh': fileURLToPath(new URL('../contracts/locale/zh-CN.js', import.meta.url)),
 });
 const OPTIONAL_CATALOG_GLOBALS: readonly (readonly [string, PlaybookCatalogId])[] = Object.freeze([
+  ['__CRAFT_CATALOG', 'craft-catalog'],
   ['__SURVIVAL_CATALOGS', 'survival-catalogs'],
   ['__BLOCK_CLASSES', 'block-classes'],
 ]);

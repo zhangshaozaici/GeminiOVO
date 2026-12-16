@@ -3,6 +3,7 @@ export * from './runtime-io.js';
 export * from './catalogs.js';
 export * from './blueprints.js';
 export * from './tools.js';
+export * from './plan-branch-validation.js';
 export * from './capabilities.js';
 export * from './playbooks.js';
 

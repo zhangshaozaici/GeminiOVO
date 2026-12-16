@@ -8,6 +8,7 @@ import {
   normalizeError,
 } from '../../contracts/index.js';
 import { REVOKE_REASONS } from '../action-arbiter.js';
+import { prepareGuardedPublicChat } from '../chat/public-chat-egress.js';
 import { handleBlueprintCall } from '../blueprint-manager.js';
 import { isAttentionEvent, isUrgentWorldMoment } from '../event-log.js';
 import { checkProjectWait, handleMemoryCall } from '../memory-tool-handler.js';
@@ -53,7 +54,8 @@ export class McpToolRouter {
         const action = asString(args.action) ?? '';
         const isReadMemory =
           ['recall', 'world_get', 'project_status', 'knowledge_search'].includes(action) ||
-          (action === 'commitments' && (!args.op || args.op === 'list'));
+          (action === 'commitments' && (!args.op || args.op === 'list')) ||
+          (action === 'protection' && (!args.op || args.op === 'list' || args.op === 'pending'));
         this.assertControllerOrRead(client, isReadMemory);
         return handleMemoryCall(this.host.getMemoryCtx(), args);
       },
@@ -300,6 +302,7 @@ export class McpToolRouter {
         event.type === 'vital_trapped' ||
         event.type === 'decision_needed' ||
         event.type === 'wait_triggered' ||
+        event.type === 'smelt_check_due' ||
         event.type === 'queue_paused'
       ) {
         return true;
@@ -403,6 +406,8 @@ export class McpToolRouter {
       if (job.plan) {
         planRunner.cancelPlan(job.plan);
         if (job.stopping) return stopping;
+      } else {
+        this.host.onJobStopped?.(job.id);
       }
       const hasActiveOverlay = Boolean((services.arbiter.lease && services.arbiter.lease !== job.lease) || this.host.hasReflexTransition());
       execState.handoverSince = null;
@@ -422,6 +427,8 @@ export class McpToolRouter {
       return stopping;
     }
     const generation = this.host.syncStopLatch('stop', now, { origin: 'tool_stop' });
+    services.smeltWatch?.onStop('stop', generation);
+    services.projectManager?.clearWait?.(this.host.activeWorldKey());
     services.events.append('stop', { stop_generation: generation }, { attentionOnly: true });
     this.host.clearJobQueue('stopped');
     for (const p of execState.plans.values()) planRunner.cancelPlan(p);
@@ -473,7 +480,15 @@ export class McpToolRouter {
     return this.host.once(requestId, JSON.stringify(['say', args.text, replyTo ?? null]), () => {
       this.host.ready();
       if (!this.host.getController()) this.host.setController(client);
-      const safeText = this.host.getCommandPolicy().validatePlainChat!(args.text);
+      const policy = this.host.getCommandPolicy();
+      const prepared = prepareGuardedPublicChat({
+        text: args.text,
+        policy,
+        sharedMemoryRecall: this.host.getMemoryCtx().sharedMemoryRecall,
+        replyTo: replyTo ?? null,
+        recordRateLimit: true,
+      });
+      const safeText = prepared.text!;
       services.ownerChat.recordSpeech({ lane: 'owner' });
       return Promise.resolve(this.host.getBody().chat?.(safeText)).then(() => {
         if (replyTo != null) {

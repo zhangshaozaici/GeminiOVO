@@ -182,7 +182,7 @@ export async function executeHeldUse(
       return blocked('offhand_bow_unsupported');
     }
     const guardCell = isFiniteIntPos(aim.pos) ? aim.pos : cell(bot.entity.position);
-    const denied = authUse([guardCell]);
+    const denied = authUse([guardCell], { actionKind: 'self_item' });
     if (denied) return denied;
     const aimPt = resolveAimPointFromArgs(bot, aim, driver.data ?? null);
 
@@ -460,7 +460,9 @@ export async function executeHeldUse(
   }
 
   const guardCell = targetCell ?? cell(bot.entity.position);
-  const preDenied = authUse([guardCell]);
+  const preDenied = isScoop || isPour
+    ? authUse([guardCell])
+    : authUse([guardCell], { actionKind: 'self_item' });
   if (preDenied) return preDenied;
 
   const resolveFluidTarget = (): FluidResolution => {
@@ -655,16 +657,25 @@ export async function executeHeldUse(
     const extraDenied = authUse([pourCell]);
     if (extraDenied) return extraDenied;
   }
+  const isPourEmpty = (b: UseTerrainCell) => {
+    const canWaterlogPour =
+      heldName === 'water_bucket' && !b.isFullBlock && 'waterlogged' in (b.properties ?? {});
+    return Boolean(
+      b.isReplaceable || b.isAir || b.isLava || b.isWaterVolume || b.isSoftCover || canWaterlogPour
+    );
+  };
+  if (isScoop && targetCell) {
+    const scoopDenied = authWrite([targetCell], {
+      action: 'dig',
+      allowOverwrite: true,
+      isEmpty: () => false,
+    });
+    if (scoopDenied) return scoopDenied;
+  }
   if (isPour && pourCell) {
     const pourDenied = authWrite([pourCell], {
       action: 'place',
-      isEmpty: (b: UseTerrainCell) => {
-        const canWaterlogPour =
-          heldName === 'water_bucket' && !b.isFullBlock && 'waterlogged' in (b.properties ?? {});
-        return Boolean(
-          b.isReplaceable || b.isAir || b.isLava || b.isWaterVolume || b.isSoftCover || canWaterlogPour
-        );
-      },
+      isEmpty: isPourEmpty,
     });
     if (pourDenied) return pourDenied;
   }
@@ -738,24 +749,46 @@ export async function executeHeldUse(
     };
   }
 
-  const txn = await driver.actionTxn.run(
-    {
-      epoch,
-      dimension,
-      signal,
-      softYieldSignal: op.softYieldSignal ?? null,
-      mutationRecord: op.mutationRecord,
-      guard,
-      writeCells,
-      watchCells: targetCell && !writeCells.some((p) => sameCell(p, targetCell)) ? [targetCell] : [],
-      watchSlots: activeSlot != null ? [activeSlot] : [],
-      match,
-      timeoutMs,
-      beforeSend: async () => {
-        if (aimPoint) await lookAtSyncOrWire(driver, op, aimPoint);
+  try {
+    const txn = await driver.actionTxn.run(
+      {
+        epoch,
+        dimension,
+        signal,
+        softYieldSignal: op.softYieldSignal ?? null,
+        mutationRecord: op.mutationRecord,
+        guard,
+        writeCells,
+        watchCells: targetCell && !writeCells.some((p) => sameCell(p, targetCell)) ? [targetCell] : [],
+        watchSlots: activeSlot != null ? [activeSlot] : [],
+        match,
+        timeoutMs,
+        beforeSend: async () => {
+          if (aimPoint) await lookAtSyncOrWire(driver, op, aimPoint);
+          if (isScoop && targetCell) {
+            const postScoopDenied = authWrite([targetCell], { action: 'dig', allowOverwrite: true, isEmpty: () => false, skipCache: true });
+            if (postScoopDenied) {
+              throw new ContractError(E.POLICY_DENIED, postScoopDenied.message ?? 'Scoop denied before dispatch.', {
+                details: { dispatch: 'notSent', blockedResult: postScoopDenied },
+              });
+            }
+          }
+          if (isPour && pourCell) {
+            const postPourDenied = authWrite([pourCell], { action: 'place', isEmpty: isPourEmpty, skipCache: true });
+            if (postPourDenied) {
+              throw new ContractError(E.POLICY_DENIED, postPourDenied.message ?? 'Pour denied before dispatch.', {
+                details: { dispatch: 'notSent', blockedResult: postPourDenied },
+              });
+            }
+          }
+        },
       },
-    },
-    () => dispatchSyncOrAsync(op, () => sendUseItem(bot, { hand: handWire, instant: true }))
-  );
-  return txnToUseResult(txn);
+      () => dispatchSyncOrAsync(op, () => sendUseItem(bot, { hand: handWire, instant: true }))
+    );
+    return txnToUseResult(txn);
+  } catch (err: unknown) {
+    const details = asRecord((err as { details?: unknown } | null)?.details);
+    if (details?.dispatch === 'notSent' && details.blockedResult) return details.blockedResult as UseResult;
+    throw err;
+  }
 }

@@ -27,7 +27,7 @@ export async function run(params = {}, ctx = {}) {
   const { mc, helpers, budget } = ctx;
   const fail = (opts = {}) => helpers.failReceipt({
     playbook: 'travel',
-    ...(opts.reason === 'paused_by_reflex' && { status: 'checkpoint' }),
+    ...((opts.reason === 'paused_by_reflex' || opts.reason === 'enroute_detour_yield') && { status: 'checkpoint' }),
     ...opts,
   });
   const intent = params.intent;
@@ -102,7 +102,7 @@ export async function run(params = {}, ctx = {}) {
       }, { allowPartial: true });
       const proof = helpers.classifyReceipt(move);
       if (proof.isReflexPause) deadline += Math.max(0, Date.now() - legT0);
-      if (proof.isUnknown || proof.isReflexPause || move.reached || move.reason === 'oscillation_loop' || move.diagnosis?.code === 'oscillation_loop' || !(helpers.canContinueEditLeg(move, caps) || RETRYABLE_ENTITY_REASONS.has(move.reason))) break;
+      if (proof.isUnknown || proof.isReflexPause || move.reached || move.reason === 'enroute_detour_yield' || move.reason === 'oscillation_loop' || move.diagnosis?.code === 'oscillation_loop' || !(helpers.canContinueEditLeg(move, caps) || RETRYABLE_ENTITY_REASONS.has(move.reason))) break;
       const edited = editsUsed.broken + editsUsed.placed > used, moved = before && snap?.pos ? helpers.dist3(before, snap.pos) : 0;
       if (destPt && isPoint(snap?.pos)) {
         const d = helpers.dist3(snap.pos, destPt);
@@ -583,6 +583,7 @@ export async function run(params = {}, ctx = {}) {
   } else if (!retreat && !near && !intent && overworld && snap?.pos && snap.pos.y >= 56 && target.y >= 56 &&
       Math.abs(target.y - snap.pos.y) <= 16 && horizontal(snap.pos, target) > (segmentDist ?? 48)) {
     const overland = await runGoalLeg({ overland: { x: target.x, z: target.z, range: Math.max(4, Math.min(8, range)) } });
+    if (overland.reason === 'enroute_detour_yield') return journeyFailure(overland);
     if (overland.reason !== 'unsupported_goal' && helpers.classifyReceipt(overland).isUnknown) return journeyFailure(overland);
   }
   if (retreat && journeyAttempts > 0 && deadline - Date.now() < 1000 &&

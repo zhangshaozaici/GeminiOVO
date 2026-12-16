@@ -458,3 +458,79 @@ export function buildJobReceiptTrace(
     },
   };
 }
+
+export function buildCompletedJobMetricArgs(opts: {
+  jobId: string;
+  jobCapCounts: ReadonlyMap<string, number>;
+  jobTopIssue: string | null;
+  result: ActionReceipt;
+  phases: UnknownRecord;
+  invocationMode: unknown;
+  scriptSourceChars: number;
+  synced: boolean | undefined;
+  startedAt: number | null | undefined;
+  firstInput: boolean;
+  countError: boolean;
+}): {
+  recordJobArgs: {
+    jobId: string;
+    effects: string | null;
+    topCap: string | null;
+    issue: string | null;
+    prewarmOutcome: unknown;
+    phases: { fork_to_ready_ms: unknown; first_rpc_ms: unknown; worker_init_ms: unknown };
+    sourceMode: string;
+    scriptSourceChars: number;
+    stderrGeneratedChars: number;
+    returnedCharsSent: number;
+    returnedBytesSent: number;
+    synced: boolean | undefined;
+    elapsedMs: number;
+    apiCalls: number;
+    truncated: unknown;
+    state: unknown;
+    hadInput: boolean;
+    countError: boolean;
+  };
+  modeStr: string;
+} {
+  let topCap: string | null = null;
+  let topCapCalls = 0;
+  for (const [k, v] of opts.jobCapCounts) {
+    if (v > topCapCalls) {
+      topCap = k;
+      topCapCalls = v;
+    }
+  }
+  const postPlanErrObj = asRecord(opts.result.error);
+  const retJson = JSON.stringify(opts.result.returned ?? null);
+  const stderrStr = asString(opts.result.stderr) ?? '';
+  const modeStr = asString(opts.invocationMode) ?? 'code';
+  return {
+    modeStr,
+    recordJobArgs: {
+      jobId: opts.jobId,
+      effects: asString(opts.result.effects) ?? null,
+      topCap,
+      issue: asString(postPlanErrObj?.code) ?? opts.jobTopIssue ?? null,
+      prewarmOutcome: opts.phases.prewarm_outcome ?? opts.result.prewarm_outcome,
+      phases: {
+        fork_to_ready_ms: opts.phases.fork_to_ready_ms,
+        first_rpc_ms: opts.phases.first_rpc_ms,
+        worker_init_ms: opts.phases.worker_init_ms,
+      },
+      sourceMode: modeStr,
+      scriptSourceChars: opts.scriptSourceChars,
+      stderrGeneratedChars: stderrStr.length,
+      returnedCharsSent: retJson.length,
+      returnedBytesSent: Buffer.byteLength(retJson, 'utf8'),
+      synced: opts.synced,
+      elapsedMs: asNumber(opts.result.elapsed_ms) ?? Date.now() - (opts.startedAt ?? Date.now()),
+      apiCalls: asNumber(opts.result.api_calls) ?? 0,
+      truncated: opts.result.truncated,
+      state: opts.result.state,
+      hadInput: !opts.firstInput,
+      countError: opts.countError,
+    },
+  };
+}

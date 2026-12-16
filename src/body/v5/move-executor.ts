@@ -4,7 +4,7 @@ import { ANCHOR_KINDS, FATAL_HAZARDS } from '../autonomy-stack.js';
 import { shouldKeepShieldOnMove } from '../autonomy/combat-arbitration.js';
 import { Goals, JourneyOrchestrator, Locomotion, estimateJourneyTimeoutMs, routeSpec, shouldOrchestrateJourney } from '../navigation/index.js';
 import type { GoalEntityOrPos, GoalLeash, GoalSet, GoalVec3, JourneyGoalSpec, NavGoal, RetreatFromOptions } from '../navigation/goals.js';
-import type { JourneyLegContext, JourneyMoveArgs } from '../navigation/journey-orchestrator.js';
+import type { JourneyContextLike, JourneyLegContext, JourneyMoveArgs } from '../navigation/journey-orchestrator.js';
 import type { ShieldOnMoveInput } from '../autonomy/combat-arbitration.js';
 import type { VitalExitPlan } from '../reflex/types.js';
 import { distance } from '../navigation/terrain.js';
@@ -368,7 +368,8 @@ export function executeMove(
       const wrapLeash = (g: MoveGoal): MoveGoal => (leash && !goalLeash(g) ? Goals.withLeash(g, leash) : g);
       let r: NavResultLike;
       try {
-        if (!hazard && !args.work && !args.entityId && !args.awayFrom && shouldOrchestrateJourney(args, startPos)) {
+        const hasLegBoundary = typeof ctx.onLegBoundary === 'function';
+        if (!hazard && !args.work && !args.entityId && !args.awayFrom && shouldOrchestrateJourney(args, startPos, { hasLegBoundary })) {
           const orch = new JourneyOrchestrator({
             getPos: () => (bot.entity?.position ? xyz(bot.entity.position) : null),
             getEpoch: () => driver.epoch,
@@ -387,9 +388,13 @@ export function executeMove(
               }));
             },
           });
+          const onLegBoundary = typeof ctx.onLegBoundary === 'function'
+            ? (ctx.onLegBoundary as JourneyContextLike['onLegBoundary'])
+            : undefined;
           r = (await orch.execute({ ...args, route: routeMode, maxBreak: spec.maxBreak, maxPlace: spec.maxPlace }, {
             epoch: op.epoch, signal: op.signal,
             softYieldSignal: op.softYieldSignal instanceof AbortSignal ? op.softYieldSignal : undefined,
+            ...(onLegBoundary ? { onLegBoundary } : {}),
           })) as NavResultLike;
         } else {
           const boundedGoal = wrapLeash(goal);

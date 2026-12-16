@@ -292,6 +292,11 @@ export function escalateMissionResult(
     blocker: blocker !== undefined ? blocker : (ms.lastSegRetObj?.blocker ?? ms.aggFirstBlocker),
   });
   if (stall) receipt.stall = stall;
+  if (ms.invocation.playbook === 'produce' && ms.lastSegRetObj) {
+    for (const key of ['phase', 'stationPos', 'dimension', 'shortfall', 'furnace', 'reconciliation', 'stillSmelting', 'expectedReadyMs', 'actualBlock', 'partial', 'objective_complete'] as const) {
+      if (ms.lastSegRetObj[key] !== undefined) receipt[key] = cloneJsonSafe(ms.lastSegRetObj[key]);
+    }
+  }
   return buildMissionAggregatedResult(ms, {
     state: resolvedState,
     error: resolvedError,

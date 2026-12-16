@@ -93,8 +93,9 @@ export async function connectDriver(driver: DriverSessionHost, epoch: number): P
     const numericPort = typeof port === 'number' ? port : undefined;
     if (!driver.resolveEndpoint && !Number.isInteger(numericPort)) throw error(E.BAD_ARGUMENT, 'LAN profile requires an endpoint resolver.');
     const endpoint = driver.resolveEndpoint
-      ? await abortable(driver.resolveEndpoint({ host: host ?? '127.0.0.1', port: port ?? undefined }, { signal }), signal) as { host: string; port: number }
-      : { host: host ?? '127.0.0.1', port: numericPort ?? 25565 };
+      ? await abortable(driver.resolveEndpoint({ host: host ?? '127.0.0.1', port: port ?? undefined }, { signal }), signal) as { host: string; port: number; motd?: string | null }
+      : { host: host ?? '127.0.0.1', port: numericPort ?? 25565, motd: null };
+    s.lanMotd = typeof endpoint.motd === 'string' && endpoint.motd.trim() ? endpoint.motd.trim() : null;
     check(signal);
     const opts: UnknownRecord = { host: endpoint.host, port: endpoint.port, auth, version, username, hideErrors: true };
     if (driver.createBotImpl === mineflayer.createBot) {
@@ -358,6 +359,7 @@ export function setDriverAutonomyPolicy(
 
 export function bindDriverNavigation(driver: MineflayerDriverHost, port: DriverNavigationPortLike | null | undefined): void {
   driver.navigationPort = port ?? null;
+  if (port?.blockPolicy) driver.blockPolicy = port.blockPolicy as MineflayerDriverHost['blockPolicy'];
   if (port?.autonomyAuthority?.stack) {
     setDriverAutonomyStack(
       driver,

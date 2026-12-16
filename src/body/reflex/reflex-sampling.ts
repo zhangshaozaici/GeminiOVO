@@ -285,6 +285,20 @@ export function checkAmbienceEvents(
         amb.ownersInside.set(oKey, { inside: false, lastOutsideAt: now });
       }
     }
+    const locKey = `${Math.floor(pos.x / 8)},${Math.floor(pos.y / 8)},${Math.floor(pos.z / 8)}`;
+    if (amb.locationCellKey == null) {
+      amb.locationCellKey = locKey;
+      amb.locationCheckAt = now;
+    } else if (amb.locationCellKey !== locKey && now - (amb.locationCheckAt ?? -Infinity) >= 5000) {
+      amb.locationCellKey = locKey;
+      amb.locationCheckAt = now;
+      emit('environment', {
+        type: 'location',
+        pos: { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
+        dimension: bot.game?.dimension ?? s.dimension ?? 'overworld',
+        text: `location: ${locKey}`,
+      });
+    }
   }
   amb.tickCount++;
 }

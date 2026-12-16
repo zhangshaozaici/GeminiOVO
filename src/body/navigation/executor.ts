@@ -1,6 +1,7 @@
 import { Vec3 } from 'vec3';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ContractError, ERROR_CODES as E } from '../../contracts/index.js';
+import { resolveDoubleChestPartnerFromProps } from '../../policy/index.js';
 import { groundCorridor, jumpCorridor, sweptBodyClear } from './corridor.js';
 import { executeBridgeStep } from './executor-bridge.js';
 import { executeDig, executeOpen, executePillar, executePlaceFoothold } from './executor-edits.js';
@@ -455,23 +456,24 @@ export class Executor implements ExecutorActionHost {
     const q = { worldProfile: this.host.worldProfile, dimension: this.ctx.dimension ?? this.host.dimension?.(), pos };
     const policy = this.host.blockPolicy;
     if (!policy) stop('zone_denied');
+    const view = terrain ?? this.t;
+    const cellBlock = view.at(pos);
     if (action === 'use') {
       if (!this.spec.allowOpenDoors) stop('zone_denied');
-      const verdict = policy.checkUse(q);
+      const verdict = policy.checkUse({ ...q, actionKind: 'door', blockName: cellBlock?.name ?? null });
       if (!verdict.allowed) {
         const code = 'code' in verdict && typeof verdict.code === 'string' ? verdict.code : 'POLICY_DENIED';
         throw new ContractError(code, verdict.reason ?? 'Use denied');
       }
       return;
     }
-    const view = terrain ?? this.t;
-    const cellBlock = view.at(pos);
     if (this.spec.mode === 'safe' && (action === 'dig'
       ? !safeClearance(cellBlock, { bank: Boolean(this.motion.waterCell()) })
       : !foothold)) stop('zone_denied');
     const isTargetEmpty = cellBlock.isAir === true;
     const isTargetReplaceable = Boolean(cellBlock.isReplaceable === true && !cellBlock.isWater && !cellBlock.isHazard && !cellBlock.isLava);
-    if (!policy.canEditForNavigation({ ...q, action, isTargetEmpty, isTargetReplaceable, allowReplaceable }).allowed) stop('zone_denied');
+    const partnerPos = action === 'dig' ? resolveDoubleChestPartnerFromProps(cellBlock.name, cellBlock.properties, pos) : null;
+    if (!policy.canEditForNavigation({ ...q, action, partnerPos, isTargetEmpty, isTargetReplaceable, allowReplaceable }).allowed) stop('zone_denied');
   }
 
   async aim(point: Vec3) {

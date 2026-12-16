@@ -374,6 +374,24 @@ export async function executeExplicitBlockPlace(
             details: { dispatch: 'notSent', reason: 'occupied_by_entity', pos: postOcc },
           });
         }
+        const postWriteDenied = authWrite(fpCells, {
+          action: 'place',
+          allowOverwrite: Boolean(spec.inPlaceMerge),
+          skipCache: true,
+        });
+        if (postWriteDenied) {
+          throw new ContractError(E.POLICY_DENIED, postWriteDenied.message ?? 'Placement denied before dispatch.', {
+            details: { dispatch: 'notSent', blockedResult: postWriteDenied },
+          });
+        }
+        if (activeHit.support && !sameCell(activeHit.support, targetPos) && !fpCells.some((c) => sameCell(c, activeHit.support))) {
+          const postSupportDenied = authUse([activeHit.support], { skipCache: true });
+          if (postSupportDenied) {
+            throw new ContractError(E.POLICY_DENIED, postSupportDenied.message ?? 'Support block denied before dispatch.', {
+              details: { dispatch: 'notSent', blockedResult: postSupportDenied },
+            });
+          }
+        }
       },
       match: (obs: ActionTxnObserved) => {
         const allBlocks = spec.footprint.every((fp) => {

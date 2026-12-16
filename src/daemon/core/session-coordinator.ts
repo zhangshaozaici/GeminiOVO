@@ -88,6 +88,7 @@ export class SessionCoordinator {
           ? this.guard.stopLatch.cancelTask(now)
           : this.guard.stopLatch.stopGeneration;
     this.host.getBody()?.setStopGeneration?.(gen, now);
+    if (method === 'stop') this.host.onStop?.(gen);
     return gen;
   }
 
@@ -138,6 +139,8 @@ export class SessionCoordinator {
     const now = Date.now();
     const querySeq = asNumber(event?.seq) ?? null;
     const gen = this.syncStopLatch('stop', now, { origin: 'owner_chat', querySeq });
+    services.smeltWatch?.onStop('owner_halt', gen);
+    services.projectManager?.clearWait?.(this.host.activeWorldKey());
     this.host.clearJobQueue('owner_halt');
     for (const plan of execState.plans.values()) this.host.cancelPlan(plan);
     services.projectManager?.updateTurnState?.({
@@ -327,6 +330,7 @@ export class SessionCoordinator {
         this.host.syncDimension(dim);
       }
       try {
+        services.sharedMemoryCurator.handleInventory();
         services.ownerChat.handleInventory();
         services.ownerChat.observeCurrentBiome();
       } catch {
@@ -355,12 +359,16 @@ export class SessionCoordinator {
   bumpEpoch(lifecycleEvent?: string): void {
     const { execState, services } = this.host;
     services.ownerChat?.resetForEpoch?.();
+    services.sharedMemoryCurator?.resetForEpoch?.();
+    this.host.onEpochReset?.(lifecycleEvent);
     this.host.clearDiscardedDrops();
     execState.combatTrack = null;
     execState.bodyReadiness = null;
     execState.bodyReadinessReason = null;
     execState.handoverSince = null;
     const nextEpoch = ++this.guard.epoch;
+    services.smeltWatch?.onDisconnect(nextEpoch);
+    services.ownerProposals?.invalidateForEpoch?.(nextEpoch, lifecycleEvent ?? 'session_changed');
     this.host.getBody().setEpoch?.(nextEpoch);
     services.arbiter.hazardMode?.clear('epoch_change');
     if (lifecycleEvent !== undefined) services.reflex.setEpoch(this.guard.epoch, lifecycleEvent);
@@ -421,22 +429,49 @@ export class SessionCoordinator {
           this.applyProfileServices(profile);
         }
         const initialWorldKey = this.host.activeWorldKey(profile);
-        const memoryLoad = services.memoryStore.load({ worldKey: initialWorldKey, profile }).catch(() => {});
+        const initialProtScope = this.host.activeProtectionWorldScope?.(profile) ?? null;
+        const initialProtKey = initialProtScope?.verified ? initialProtScope.worldKey : initialWorldKey;
+        const memoryLoad = Promise.all([
+          services.memoryStore.load({ worldKey: initialWorldKey, profile }).catch(() => { /* continue connect on memory read error */ }),
+          services.worldProtectionStore.loadWorld(initialProtKey).catch(() => { /* continue connect on protection read error */ }),
+        ]);
         await this.host.getBody().connect?.(profile, epoch);
-        if (this.guard.disconnecting || this.guard.state === C.OFFLINE) throw new ContractError(E.EPOCH_STALE, 'Login superseded.');
+        if (
+          epoch !== this.guard.epoch ||
+          this.guard.disconnecting ||
+          this.guard.state === C.OFFLINE ||
+          this.guard.profile !== profile
+        ) {
+          throw new ContractError(E.EPOCH_STALE, 'Login superseded.');
+        }
         this.bindBodyAutonomy(this.host.getBody());
         this.syncStopLatch(null);
-        const homeBefore = JSON.stringify(this.profileHints(this.getProfileMeta(profile)).home);
         this.host.syncProfileAnchorsAndPolicy(profile);
         const convergeWorldMemory = async () => {
+          const sameSession = () =>
+            epoch === this.guard.epoch &&
+            !this.guard.disconnecting &&
+            this.guard.state !== C.OFFLINE &&
+            this.guard.profile === profile;
+          if (!sameSession()) return;
           await memoryLoad;
+          if (!sameSession()) return;
+          await services.sharedMemoryStore?.loadIndex?.().catch(() => { /* ignore index preload error */ });
+          if (!sameSession()) return;
           const resolvedWorldKey = this.host.activeWorldKey(profile);
+          const resolvedProtScope = this.host.activeProtectionWorldScope?.(profile) ?? null;
+          const loads: Array<Promise<unknown>> = [];
           if (resolvedWorldKey !== initialWorldKey) {
-            await services.memoryStore.loadWorld(resolvedWorldKey).catch(() => {});
-            this.host.syncProfileAnchorsAndPolicy(profile);
-          } else if (JSON.stringify(this.profileHints(this.getProfileMeta(profile)).home) !== homeBefore) {
-            this.host.syncProfileAnchorsAndPolicy(profile);
+            loads.push(services.memoryStore.loadWorld(resolvedWorldKey).catch(() => { /* ignore world memory load failure */ }));
           }
+          if (resolvedProtScope?.verified) {
+            loads.push(services.worldProtectionStore.loadWorld(resolvedProtScope.worldKey).catch(() => { /* continue connect on protection read error */ }));
+          } else if (resolvedWorldKey !== initialProtKey) {
+            loads.push(services.worldProtectionStore.loadWorld(resolvedWorldKey).catch(() => { /* continue connect on protection read error */ }));
+          }
+          if (loads.length > 0) await Promise.all(loads);
+          if (!sameSession()) return;
+          this.host.syncProfileAnchorsAndPolicy(profile);
         };
         if (epoch === this.guard.epoch) {
           this.setPhase(C.SPAWNING);
@@ -522,6 +557,7 @@ export class SessionCoordinator {
       return Promise.resolve(this.host.status());
     }
     const login = this.guard.connecting;
+    services.projectManager?.clearWait?.(this.host.activeWorldKey());
     this.host.clearJobQueue('disconnected');
     this.host.clearWorkAndReturnIntent('disconnect');
     this.host.clearAllAnchors();

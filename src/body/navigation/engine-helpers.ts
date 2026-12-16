@@ -21,6 +21,7 @@ import type {
 import type { CompiledNavGoal } from './goals.js';
 import type { LocoStance } from './locomotion.js';
 import type { PrefixEdgeLike, PrefixWitness } from './prefix-policy.js';
+export { policyRevisionOf } from './protection-recheck.js';
 import { naturalScaffolds } from './route-policy.js';
 import { stanceCenter } from './stance-graph.js';
 import type { Bounds6, GlobalOscillationWatchdog, TripMemory } from './stuck-watchdog.js';
@@ -157,6 +158,7 @@ export interface EnginePlan extends SnapshotPlanLike {
   arrivalKey?: string;
   material?: string;
   invRevision?: number;
+  policyRevision?: number;
   progressWitness?: PrefixWitness;
   safePlacePrefix?: boolean;
 }

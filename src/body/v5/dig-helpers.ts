@@ -6,6 +6,7 @@ import { quoteDig, resolveBlockDropNames, type DigBlockPolicyLike, type DigQuote
 import { Goals, WorldGeometry } from '../navigation/index.js';
 import { cell, distance, key, offset } from '../navigation/terrain.js';
 import { chooseMiningTool } from '../policies.js';
+import { resolveChestPartnerPos } from './use/policy-guard.js';
 import { handSlot, readAuthoritativeItems } from '../inventory/player-slots.js';
 import { itemVariantKey } from '../inventory/capacity.js';
 import {
@@ -321,10 +322,13 @@ export function quoteDigTarget(
     oxygenLevel: pose.oxygenLevel,
     block: blockForQuote,
   };
+  const dimension = bot.game?.dimension ?? host.driver.session?.dimension ?? 'overworld';
+  const partnerPos = resolveChestPartnerPos(host.driver, view, pos, dimension);
   const intent: DigQuoteIntent = {
     mcData: (bot.registry ?? host.driver.data) as DigQuoteIntent['mcData'],
     worldProfile: host.driver.profile.name,
-    dimension: bot.game?.dimension ?? host.driver.session?.dimension ?? 'overworld',
+    dimension,
+    partnerPos,
     block: blockForQuote,
     dropNames: (n: string, item: unknown) => host.getDropNames(n, item),
     requirePick: Boolean(opts.requirePick),
@@ -338,8 +342,10 @@ export function quoteDigTarget(
     allowSelfDrop: Boolean(opts.allowSelfDrop ?? false),
     allowWater: Boolean(opts.allowWater ?? false),
     nearbyEntities: Object.values(bot.entities ?? {}),
-    blockPolicy: (opts.blockPolicy as DigBlockPolicyLike | null | undefined) ?? null,
-    isProtectedCell: (opts.isProtectedCell as DigQuoteIntent['isProtectedCell']) ?? undefined,
+    blockPolicy: (opts.blockPolicy as DigBlockPolicyLike | null | undefined) ?? (host.driver.navigationPort?.blockPolicy as DigBlockPolicyLike | undefined) ?? (host.driver.blockPolicy as DigBlockPolicyLike | undefined) ?? null,
+    isProtectedCell:
+      (opts.isProtectedCell as DigQuoteIntent['isProtectedCell']) ??
+      (typeof host.driver.isProtectedCell === 'function' ? (p, dim) => host.driver.isProtectedCell(p, dim) : undefined),
     verifiedHit: opts.verifiedHit as DigQuoteIntent['verifiedHit'],
   };
   return quoteDig(view, pose, pos, toolContext, intent) as WitnessOutcome;

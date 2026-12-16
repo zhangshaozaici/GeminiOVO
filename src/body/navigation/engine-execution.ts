@@ -18,6 +18,12 @@ import { NavigationStop, type Executor, type ExecutorVec3 } from './executor.js'
 import type { CompiledNavGoal } from './goals.js';
 import type { LocoStance } from './locomotion.js';
 import { isAllowedPrefixEditWitness } from './prefix-policy.js';
+import {
+  isZoneDeniedError,
+  policyRevisionOf,
+  recheckPlannedPathAuthorization,
+  verifyNavEdgeAuthorization,
+} from './protection-recheck.js';
 import { stanceCenter } from './stance-graph.js';
 import { distance, key } from './terrain.js';
 import type { RouteSpec } from './types.js';
@@ -93,6 +99,14 @@ export async function executeEnginePlan(env: EngineExecutionEnv): Promise<Execut
       };
       checkPlan();
       if (!permittedEdge(edge, terrain)) return reject('changed', edge, from, i);
+      if (activePlan.policyRevision !== undefined && policyRevisionOf(host.blockPolicy) !== activePlan.policyRevision) {
+        const pathVerdict = recheckPlannedPathAuthorization(ex, activePath, i);
+        if (!pathVerdict.ok) return reject(pathVerdict.reason, edge, from, i);
+      }
+      if (edgeHasEdit(edge)) {
+        const edgeVerdict = verifyNavEdgeAuthorization(ex, edge);
+        if (!edgeVerdict.ok) return reject(edgeVerdict.reason, edge, from, i);
+      }
       if (!commitmentChecked && edgeHasEdit(edge)) {
         const allowedPrefixEdit = isAllowedPrefixEditWitness(activePlan);
         if (activePlan.invRevision !== env.getInvRevision() || (activePlan.kind !== 'goal' && !allowedPrefixEdit)) {
@@ -206,6 +220,10 @@ export async function executeEnginePlan(env: EngineExecutionEnv): Promise<Execut
     } catch (err: unknown) {
       const isDescend = edge.motion === 'swim_down' || edge.motion === 'dive';
       const e = asEngineErr(err);
+      if (!ex.pendingWrite && isZoneDeniedError(err)) {
+        ex.clear(!isDescend ? { keepWaterBuoyancy: true, descend: false } : undefined);
+        return { reason: 'zone_denied', edge, from, departure, index: stepStart };
+      }
       ex.clear(e.reason && transientReasons.has(e.reason) && !isDescend && !ex.pendingWrite ? { keepWaterBuoyancy: true, descend: false } : undefined);
       if (!e.reason || !transientReasons.has(e.reason) || ex.pendingWrite) throw err;
       return { reason: e.reason, edge, from, departure, index: stepStart };

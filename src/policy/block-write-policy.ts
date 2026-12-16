@@ -1,4 +1,23 @@
 import { ERROR_CODES, ContractError, isEntityBaby } from '../contracts/index.js';
+import {
+  classifyProtectedBlockUseKind,
+  isWoodenPassageBlock,
+  normalizePrivateChestRule,
+  normalizePublicFacilityRule,
+  normalizeWorldProtectionZone,
+  publicFacilityMatchesUse,
+  ruleMatchesPositions,
+  worldZoneContains,
+  type IntPoint3,
+  type PrivateChestRule,
+  type PrivateChestRuleInput,
+  type ProtectedUseActionKind,
+  type PublicFacilityPurpose,
+  type PublicFacilityRule,
+  type PublicFacilityRuleInput,
+  type WorldProtectionZone,
+  type WorldProtectionZoneInput,
+} from './world-protection.js';
 
 /**
  * Governs every physical block dig/place/replace decision per worldProfile + dimension.
@@ -19,10 +38,13 @@ export interface AuthorizedZone extends RegionBox {
   allowPlace: boolean;
 }
 
+export type ProtectionState = 'ready' | 'loading' | 'error' | 'ambiguous';
+
 export interface PolicyVerdict {
   allowed: boolean;
   code?: string;
   reason?: string;
+  reasonCode?: string;
 }
 
 export const PIGLIN_GUARDED_CONTAINERS = Object.freeze(new Set([
@@ -78,17 +100,35 @@ export interface ProtectionCheckRequest {
 
 export interface UseCheckRequest {
   worldProfile?: unknown;
+  worldKey?: string | null;
   dimension?: unknown;
   pos?: unknown;
+  partnerPos?: unknown;
   bufferRadius?: unknown;
+  requireAuthorized?: unknown;
+  actionKind?: ProtectedUseActionKind;
+  blockName?: string | null;
+  purpose?: PublicFacilityPurpose | null;
+}
+
+export interface ContainerAccessCheckRequest {
+  worldProfile?: unknown;
+  worldKey?: string | null;
+  dimension?: unknown;
+  pos?: unknown;
+  partnerPos?: unknown;
+  blockName?: string | null;
+  purpose?: PublicFacilityPurpose | null;
   requireAuthorized?: unknown;
 }
 
 export interface WriteCheckRequest {
   action?: unknown;
   worldProfile?: unknown;
+  worldKey?: string | null;
   dimension?: unknown;
   pos?: unknown;
+  partnerPos?: unknown;
   isTargetEmpty?: unknown;
   isTargetReplaceable?: unknown;
   allowOverwrite?: unknown;
@@ -163,16 +203,210 @@ export class BlockWritePolicy {
   requireAuthorizedZones: boolean;
   _protectedRegions: RegionBox[];
   _authorizedZones: AuthorizedZone[];
+  _activeWorldKey: string | null;
+  _activeWorldVerified: boolean;
+  _worldProtectionZones: WorldProtectionZone[];
+  _publicFacilities: PublicFacilityRule[];
+  _privateChests: PrivateChestRule[];
+  _protectionState: ProtectionState;
+  _protectionStateReason: string | null;
+  _revision: number;
 
   constructor({ requireAuthorizedZones = false }: { requireAuthorizedZones?: boolean } = {}) {
     this.requireAuthorizedZones = Boolean(requireAuthorizedZones);
     this._protectedRegions = [];
     this._authorizedZones = [];
+    this._activeWorldKey = null;
+    this._activeWorldVerified = false;
+    this._worldProtectionZones = [];
+    this._publicFacilities = [];
+    this._privateChests = [];
+    this._protectionState = 'ready';
+    this._protectionStateReason = null;
+    this._revision = 0;
+  }
+
+  get revision(): number {
+    return this._revision;
+  }
+
+  setProtectionState({ state, reason = null }: { state: ProtectionState; reason?: string | null }): void {
+    this._protectionState = state;
+    this._protectionStateReason = reason ?? null;
+    this._revision++;
+  }
+
+  getProtectionState(): { state: ProtectionState; reason: string | null } {
+    return { state: this._protectionState, reason: this._protectionStateReason };
+  }
+
+  _checkProtectionReady(): PolicyVerdict | null {
+    if (this._protectionState === 'ready') return null;
+    return {
+      allowed: false,
+      code: ERROR_CODES.POLICY_DENIED,
+      reasonCode: 'world_protection_unavailable',
+      reason: `World protection rules are unavailable (${this._protectionState}${this._protectionStateReason ? `: ${this._protectionStateReason}` : ''}).`,
+    };
+  }
+
+  setWorldScope({ worldKey, verified = true }: { worldKey: string | null; verified?: boolean }): void {
+    const clean = typeof worldKey === 'string' && worldKey.trim() ? worldKey.trim() : null;
+    this._activeWorldKey = verified && clean ? clean : null;
+    this._activeWorldVerified = Boolean(verified && clean);
+    this._revision++;
+  }
+
+  /**
+   * Atomically validates and commits world scope, protection state, and all
+   * world-scoped rules in a single revision bump so callers never observe
+   * a new world paired with stale rules or vice versa.
+   */
+  setWorldProtectionSnapshot({
+    worldKey,
+    verified = true,
+    state,
+    reason = null,
+    zones = [],
+    facilities = [],
+    privateChests = [],
+  }: {
+    worldKey: string | null;
+    verified?: boolean;
+    state: ProtectionState;
+    reason?: string | null;
+    zones?: readonly WorldProtectionZoneInput[];
+    facilities?: readonly PublicFacilityRuleInput[];
+    privateChests?: readonly PrivateChestRuleInput[];
+  }): void {
+    const nextZones = Array.isArray(zones) ? zones.map((z) => normalizeWorldProtectionZone(z)) : [];
+    const nextFacilities = Array.isArray(facilities) ? facilities.map((f) => normalizePublicFacilityRule(f)) : [];
+    const nextChests = Array.isArray(privateChests) ? privateChests.map((c) => normalizePrivateChestRule(c)) : [];
+    const clean = typeof worldKey === 'string' && worldKey.trim() ? worldKey.trim() : null;
+    this._activeWorldKey = verified && clean ? clean : null;
+    this._activeWorldVerified = Boolean(verified && clean);
+    this._protectionState = state;
+    this._protectionStateReason = reason ?? null;
+    this._worldProtectionZones = nextZones;
+    this._publicFacilities = nextFacilities;
+    this._privateChests = nextChests;
+    this._revision++;
+  }
+
+  setWorldProtectionZones(zones: readonly WorldProtectionZoneInput[]): void {
+    this._worldProtectionZones = Array.isArray(zones)
+      ? zones.map((z) => normalizeWorldProtectionZone(z))
+      : [];
+    this._revision++;
+  }
+
+  setPublicFacilities(facilities: readonly PublicFacilityRuleInput[]): void {
+    this._publicFacilities = Array.isArray(facilities)
+      ? facilities.map((f) => normalizePublicFacilityRule(f))
+      : [];
+    this._revision++;
+  }
+
+  setPrivateChests(chests: readonly PrivateChestRuleInput[]): void {
+    this._privateChests = Array.isArray(chests)
+      ? chests.map((c) => normalizePrivateChestRule(c))
+      : [];
+    this._revision++;
+  }
+
+  getWorldProtectionZones({
+    worldKey = this._activeWorldKey,
+    dimension = null,
+  }: { worldKey?: string | null; dimension?: string | null } = {}): WorldProtectionZone[] {
+    if (!worldKey) return [];
+    return this._worldProtectionZones
+      .filter((z) => z.worldKey === worldKey && (!dimension || z.dimension === dimension))
+      .map((z) => ({
+        ...z,
+        min: { ...z.min },
+        max: { ...z.max },
+        ...(z.center ? { center: { ...z.center } } : {}),
+      }));
+  }
+
+  getPublicFacilities({
+    worldKey = this._activeWorldKey,
+    dimension = null,
+  }: { worldKey?: string | null; dimension?: string | null } = {}): PublicFacilityRule[] {
+    if (!worldKey) return [];
+    return this._publicFacilities
+      .filter((f) => f.worldKey === worldKey && (!dimension || f.dimension === dimension))
+      .map((f) => ({
+        ...f,
+        pos: { ...f.pos },
+        ...(f.partnerPos ? { partnerPos: { ...f.partnerPos } } : {}),
+      }));
+  }
+
+  getPrivateChests({
+    worldKey = this._activeWorldKey,
+    dimension = null,
+  }: { worldKey?: string | null; dimension?: string | null } = {}): PrivateChestRule[] {
+    if (!worldKey) return [];
+    return this._privateChests
+      .filter((c) => c.worldKey === worldKey && (!dimension || c.dimension === dimension))
+      .map((c) => ({
+        ...c,
+        pos: { ...c.pos },
+        ...(c.partnerPos ? { partnerPos: { ...c.partnerPos } } : {}),
+      }));
+  }
+
+  _effectiveWorldKey(worldKey: string | null | undefined): string | null {
+    return worldKey !== undefined ? worldKey : (this._activeWorldVerified ? this._activeWorldKey : null);
+  }
+
+  isPrivateContainer({
+    worldKey,
+    dimension,
+    pos,
+    partnerPos = null,
+  }: {
+    worldKey?: string | null;
+    dimension: unknown;
+    pos: IntPoint3;
+    partnerPos?: IntPoint3 | null;
+  }): PrivateChestRule | null {
+    if (!isIntCoordPos(pos)) return null;
+    const cleanPartner = isIntCoordPos(partnerPos) ? partnerPos : null;
+    const effectiveKey = this._effectiveWorldKey(worldKey);
+    if (!effectiveKey) return null;
+    return this._privateChests.find((c) => ruleMatchesPositions(c, effectiveKey, dimension, pos, cleanPartner)) ?? null;
+  }
+
+  _matchPublicFacility(
+    worldKey: string | null | undefined,
+    dimension: unknown,
+    pos: IntPoint3,
+    partnerPos: IntPoint3 | null,
+    opts: { blockName?: string | null; actionKind?: ProtectedUseActionKind; purpose?: PublicFacilityPurpose | null },
+  ): PublicFacilityRule | null {
+    const effectiveKey = this._effectiveWorldKey(worldKey);
+    if (!effectiveKey) return null;
+    return this._publicFacilities.find(
+      (f) => ruleMatchesPositions(f, effectiveKey, dimension, pos, partnerPos) && publicFacilityMatchesUse(f, opts),
+    ) ?? null;
+  }
+
+  _matchWorldProtectionZone(
+    worldKey: string | null | undefined,
+    dimension: unknown,
+    pos: { x: number; y: number; z: number },
+  ): WorldProtectionZone | null {
+    const effectiveKey = this._effectiveWorldKey(worldKey);
+    if (!effectiveKey) return null;
+    return this._worldProtectionZones.find((z) => worldZoneContains(z, effectiveKey, dimension, pos)) ?? null;
   }
 
   addProtectedRegion({ id, worldProfile, dimension, min, max, label = '' }: RegionBoxInput = {}): RegionBox {
     const region = normalizeBox({ id, worldProfile, dimension, min, max, label });
     this._protectedRegions.push(region);
+    this._revision++;
     return region;
   }
 
@@ -186,6 +420,7 @@ export class BlockWritePolicy {
       allowPlace,
     };
     this._authorizedZones.push(zone);
+    this._revision++;
     return zone;
   }
 
@@ -247,22 +482,104 @@ export class BlockWritePolicy {
    * Authorizes a spatial player-input action (e.g. generic right-click / use)
    * outside protected regions (and their buffer band) and within authorized zones.
    */
-  checkUse({ worldProfile, dimension, pos, bufferRadius = 1, requireAuthorized = false }: UseCheckRequest = {}): PolicyVerdict {
+  checkUse({
+    worldProfile,
+    worldKey,
+    dimension,
+    pos,
+    partnerPos = null,
+    bufferRadius = 1,
+    requireAuthorized = false,
+    actionKind,
+    blockName,
+    purpose = null,
+  }: UseCheckRequest = {}): PolicyVerdict {
     if (!isIntCoordPos(pos)) {
       throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Use target pos must have integer x, y, z.');
     }
     if (typeof bufferRadius !== 'number' || !Number.isSafeInteger(bufferRadius) || bufferRadius < 0 || bufferRadius > 8) {
       throw new ContractError(ERROR_CODES.BAD_ARGUMENT, 'Use bufferRadius must be an integer between 0 and 8.');
     }
-    return this._checkRegionAndZones({
+    const cleanPartner = isIntCoordPos(partnerPos) ? partnerPos : null;
+    // 1. Local profiles.json prohibitions & authorized zones ALWAYS win (check both halves if double chest).
+    const cellsToCheck = cleanPartner ? [pos, cleanPartner] : [pos];
+    for (const cell of cellsToCheck) {
+      const baseVerdict = this._checkRegionAndZones({
+        worldProfile,
+        dimension,
+        pos: cell,
+        bufferRadius,
+        requireAuthorized: this.requireAuthorizedZones || Boolean(requireAuthorized),
+        zoneAllows: (z) => z.allowPlace || z.allowDig,
+        outsideZoneMsg: `Position (${cell.x},${cell.y},${cell.z}) is outside authorized zones for player use.`,
+        deniedZoneReason: () => `Position (${cell.x},${cell.y},${cell.z}) is outside authorized zones for player use.`,
+      });
+      if (!baseVerdict.allowed) return baseVerdict;
+    }
+    // Self-item gestures (eating, drinking, shield, bow/crossbow, throwables) do not open containers
+    // or mutate world blocks inside confirmed home protection zones.
+    if (actionKind === 'self_item') {
+      return { allowed: true };
+    }
+    const readyVerdict = this._checkProtectionReady();
+    if (readyVerdict) return readyVerdict;
+    // 2. Private chest restrictions override public facility grants and zone defaults.
+    const hitPrivate = this.isPrivateContainer({ worldKey, dimension, pos, partnerPos: cleanPartner });
+    if (hitPrivate) {
+      return {
+        allowed: false,
+        code: ERROR_CODES.POLICY_DENIED,
+        reasonCode: 'private_container',
+        reason: `Container at (${pos.x},${pos.y},${pos.z}) is designated as private chest "${hitPrivate.label}" (${hitPrivate.id}).`,
+      };
+    }
+    // 3. Confirmed world protection zones: allow doors and exact-matching public facilities; deny everything else.
+    const hitWorldZone =
+      this._matchWorldProtectionZone(worldKey, dimension, pos) ??
+      (cleanPartner ? this._matchWorldProtectionZone(worldKey, dimension, cleanPartner) : null);
+    if (hitWorldZone) {
+      const effectiveKind = actionKind ?? (blockName ? classifyProtectedBlockUseKind(blockName) : 'generic');
+      if (effectiveKind === 'door' && (!blockName || isWoodenPassageBlock(blockName))) {
+        return { allowed: true };
+      }
+      const matchedFacility = this._matchPublicFacility(worldKey, dimension, pos, cleanPartner, {
+        blockName,
+        actionKind: effectiveKind,
+        purpose,
+      });
+      if (matchedFacility) {
+        return { allowed: true };
+      }
+      return {
+        allowed: false,
+        code: ERROR_CODES.PROTECTED_REGION,
+        reason: `Position (${pos.x},${pos.y},${pos.z}) is inside confirmed protection zone "${hitWorldZone.label}" (${hitWorldZone.id}).`,
+      };
+    }
+    return { allowed: true };
+  }
+
+  checkContainerAccess({
+    worldProfile,
+    worldKey,
+    dimension,
+    pos,
+    partnerPos = null,
+    blockName = 'chest',
+    purpose = null,
+    requireAuthorized = false,
+  }: ContainerAccessCheckRequest = {}): PolicyVerdict {
+    return this.checkUse({
       worldProfile,
+      worldKey,
       dimension,
       pos,
-      bufferRadius,
-      requireAuthorized: this.requireAuthorizedZones || Boolean(requireAuthorized),
-      zoneAllows: (z) => z.allowPlace || z.allowDig,
-      outsideZoneMsg: `Position (${pos.x},${pos.y},${pos.z}) is outside authorized zones for player use.`,
-      deniedZoneReason: () => `Position (${pos.x},${pos.y},${pos.z}) is outside authorized zones for player use.`,
+      partnerPos,
+      bufferRadius: 0,
+      requireAuthorized,
+      actionKind: 'container',
+      blockName,
+      purpose,
     });
   }
 
@@ -273,12 +590,22 @@ export class BlockWritePolicy {
     }
   }
 
-  canEditForNavigation({ action, worldProfile, dimension, pos, isTargetEmpty = true, isTargetReplaceable = false, allowReplaceable }: WriteCheckRequest): PolicyVerdict {
-    const effectiveAllowReplaceable = allowReplaceable !== undefined ? Boolean(allowReplaceable) : Boolean(isTargetReplaceable);
-    return this.checkWrite({ action, worldProfile, dimension, pos, isTargetEmpty, isTargetReplaceable, allowReplaceable: effectiveAllowReplaceable });
+  hasContainerRestrictions(): boolean {
+    return (
+      this._protectionState !== 'ready' ||
+      this._protectedRegions.length > 0 ||
+      this.requireAuthorizedZones ||
+      this._privateChests.length > 0 ||
+      this._worldProtectionZones.length > 0
+    );
   }
 
-  checkWrite({ action, worldProfile, dimension, pos, isTargetEmpty = true, isTargetReplaceable = false, allowOverwrite = false, allowReplaceable = false }: WriteCheckRequest): PolicyVerdict {
+  canEditForNavigation({ action, worldProfile, worldKey, dimension, pos, partnerPos = null, isTargetEmpty = true, isTargetReplaceable = false, allowReplaceable }: WriteCheckRequest): PolicyVerdict {
+    const effectiveAllowReplaceable = allowReplaceable !== undefined ? Boolean(allowReplaceable) : Boolean(isTargetReplaceable);
+    return this.checkWrite({ action, worldProfile, worldKey, dimension, pos, partnerPos, isTargetEmpty, isTargetReplaceable, allowReplaceable: effectiveAllowReplaceable });
+  }
+
+  checkWrite({ action, worldProfile, worldKey, dimension, pos, partnerPos = null, isTargetEmpty = true, isTargetReplaceable = false, allowOverwrite = false, allowReplaceable = false }: WriteCheckRequest): PolicyVerdict {
     if (action !== 'dig' && action !== 'place' && action !== 'replace') {
       throw new ContractError(ERROR_CODES.BAD_ARGUMENT, `Invalid block write action "${String(action)}".`);
     }
@@ -295,7 +622,7 @@ export class BlockWritePolicy {
     }
     const zoneAllows = (z: AuthorizedZone) =>
       action === 'dig' ? z.allowDig : action === 'place' ? z.allowPlace : z.allowDig && z.allowPlace;
-    return this._checkRegionAndZones({
+    const baseVerdict = this._checkRegionAndZones({
       worldProfile,
       dimension,
       pos,
@@ -310,6 +637,28 @@ export class BlockWritePolicy {
           : `Authorized zone(s) at (${pos.x},${pos.y},${pos.z}) do not authorize placing.`;
       },
     });
+    if (!baseVerdict.allowed) return baseVerdict;
+    const readyVerdict = this._checkProtectionReady();
+    if (readyVerdict) return readyVerdict;
+    const cleanPartner = isIntCoordPos(partnerPos) ? partnerPos : null;
+    const hitPrivate = this.isPrivateContainer({ worldKey, dimension, pos, partnerPos: cleanPartner });
+    if (hitPrivate) {
+      return {
+        allowed: false,
+        code: ERROR_CODES.POLICY_DENIED,
+        reasonCode: 'private_container',
+        reason: `Container at (${pos.x},${pos.y},${pos.z}) is designated as private chest "${hitPrivate.label}" (${hitPrivate.id}).`,
+      };
+    }
+    const hitWorldZone = this._matchWorldProtectionZone(worldKey, dimension, pos);
+    if (hitWorldZone) {
+      return {
+        allowed: false,
+        code: ERROR_CODES.PROTECTED_REGION,
+        reason: `Position (${pos.x},${pos.y},${pos.z}) is inside confirmed protection zone "${hitWorldZone.label}" (${hitWorldZone.id}).`,
+      };
+    }
+    return { allowed: true };
   }
 
   assertWrite(request: WriteCheckRequest): void {

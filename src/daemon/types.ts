@@ -1,4 +1,10 @@
-import type { TraceCategory, TraceRecordInput } from '../contracts/index.js';
+import type {
+  PlanBranchSpec,
+  PlanLoopLimits,
+  PlanObjectiveSpec,
+  TraceCategory,
+  TraceRecordInput,
+} from '../contracts/index.js';
 import type { FallWaterArbiterPort, FallWaterLeaseHandler } from '../body/index.js';
 
 export type UnknownRecord = Record<string, unknown>;
@@ -193,7 +199,40 @@ export interface DaemonBodyPortLike {
   stopGeneration?: number;
   autoDefend?: boolean;
   fallWaterReflex?: boolean;
-  blockPolicy?: object | null;
+  blockPolicy?: {
+    checkUse?: (req: {
+      worldProfile?: string | null;
+      worldKey?: string | null;
+      dimension?: string | null;
+      pos: Point3;
+      partnerPos?: Point3 | null;
+      bufferRadius?: number;
+      requireAuthorized?: boolean;
+      actionKind?: 'door' | 'facility' | 'mechanism' | 'container' | 'write' | 'generic';
+      blockName?: string;
+    }) => { allowed: boolean; code?: string; reason?: string; reasonCode?: string };
+    checkContainerAccess?: (req: {
+      worldProfile?: string | null;
+      worldKey?: string | null;
+      dimension?: string | null;
+      pos: Point3;
+      partnerPos?: Point3 | null;
+      blockName?: string | null;
+      requireAuthorized?: boolean;
+    }) => { allowed: boolean; code?: string; reason?: string; reasonCode?: string };
+    checkWrite?: (req: {
+      action: 'dig' | 'place' | 'replace';
+      worldProfile?: string | null;
+      worldKey?: string | null;
+      dimension?: string | null;
+      pos: Point3;
+      partnerPos?: Point3 | null;
+      isTargetEmpty?: boolean;
+      isTargetReplaceable?: boolean;
+      allowOverwrite?: boolean;
+      allowReplaceable?: boolean;
+    }) => { allowed: boolean; code?: string; reason?: string; reasonCode?: string };
+  } | null;
   autonomy?: AutonomyStackLike | null;
   autonomyAuthority?: {
     stack?: unknown;
@@ -246,6 +285,7 @@ export interface DaemonBodyPortLike {
   telemetry?: () => UnknownRecord | null | undefined;
   tacticalFrame?: () => TacticalFrameLike | null | undefined;
   getWorldFingerprint?: () => string | null;
+  getWorldIdentity?: () => { hashedSeed?: string | null; levelId?: string | null; lanMotd?: string | null; spawnPos?: Point3 | null; ambiguous?: boolean } | null;
   stop?: (opts?: UnknownRecord) => Promise<unknown> | unknown;
   stopControls?: () => Promise<unknown> | unknown;
   releaseControlKeys?: (opts?: { abortDig?: boolean }) => Promise<unknown> | unknown;
@@ -259,13 +299,16 @@ export interface DaemonBodyPortLike {
   resampleReflex?: (opts?: UnknownRecord, extra?: UnknownRecord) => unknown;
   recordReflexOutcome?: (entry: UnknownRecord) => UnknownRecord | null;
   nearbyEntities?: (radius?: number) => EntitySnapshotLike[];
+  listOnlinePlayers?: () => Array<{ name?: string | null; username?: string | null; uuid?: string | null; type?: string }>;
   execute?(capability: string, args: UnknownRecord, ctx?: UnknownRecord): Promise<ActionReceipt>;
   slotSnapshot?: (opts?: UnknownRecord) => { epoch?: number; stale?: boolean; [key: string]: unknown };
+  inspectWindow?: () => unknown;
   authoritativeCount?: (item: string) => number;
   worldSnapshot?: (opts?: UnknownRecord) => {
     readCell: (pos: Point3) => { state?: string; block?: string | null; properties?: UnknownRecord } | null;
     [key: string]: unknown;
   };
+  findBlocks?: (opts: UnknownRecord) => unknown;
   observeBlocks?(
     opts: { positions: Point3[]; includeProps?: boolean },
     ctx?: UnknownRecord,
@@ -307,14 +350,22 @@ export interface CommandPolicyLike {
   evaluate?(command: string, opts?: UnknownRecord): UnknownRecord;
   check?(command: string, opts?: UnknownRecord): UnknownRecord;
   assertAllowed?(command: string, opts?: UnknownRecord): void;
-  validatePlainChat?(text: unknown): string;
+  validatePlainChat?(text: unknown, opts?: { recordRateLimit?: boolean }): string;
 }
 
 export interface OwnerRegistryLike {
   isOwner?(identity?: { name?: string | null; uuid?: string | null }): boolean;
   isFriend?(identity?: { name?: string | null; uuid?: string | null }): boolean;
+  resolveOwnerKey?(identity?: { name?: string | null; uuid?: string | null }): string | null;
   roleOf?(identity?: { name?: string | null; uuid?: string | null }): string;
   getRole?(identity?: { name?: string | null; uuid?: string | null }): string;
+  resolveOwner?(identity?: { name?: string | null; uuid?: string | null }): { ownerKey: string; name: string | null; uuid: string | null; trustedIdentity: boolean } | null;
+  resolveOwnerIdentity?(identity?: { name?: string | null; uuid?: string | null }): {
+    status: 'resolved' | 'ambiguous' | 'unknown';
+    owner?: { ownerKey: string; name: string | null; uuid: string | null; trustedIdentity: boolean };
+    candidates?: ReadonlyArray<{ ownerKey: string; name: string | null; uuid: string | null; trustedIdentity: boolean }>;
+    reason?: string;
+  };
   listOwners?(): ReadonlyArray<unknown>;
   owners?: Iterable<unknown>;
   friends?: Iterable<unknown>;
@@ -359,6 +410,7 @@ export interface ProfileMetaLike {
   allowDimensionTravel?: boolean;
   defensiveEditAllowance?: unknown;
   cheatShortcuts?: boolean;
+  ambientChat?: boolean;
   hints?: UnknownRecord;
   writePolicy?: object;
 }
@@ -398,18 +450,104 @@ export interface PlanStepCheckpoint {
 
 export interface PlanStepRecord {
   id: string;
-  mode?: 'playbook' | 'code' | string;
+  mode?: 'playbook' | 'code' | 'branch' | string;
   playbook?: string;
   params?: UnknownRecord;
   inputs?: UnknownRecord;
   version?: number;
   code?: string;
   silent?: boolean;
+  strict_order?: boolean;
+  after?: string[];
   timeout_s?: number;
   expect?: UnknownRecord | null;
+  branch?: PlanBranchSpec;
+  next?: string;
   checkpoint?: PlanStepCheckpoint;
   refs: string[];
   [key: string]: unknown;
+}
+
+export interface PlanRemainingNeed {
+  item: string;
+  target: number;
+  basis: 'collected' | 'carried';
+  confirmed: number | null;
+  remaining: number | null;
+  deposited?: number;
+  trips?: number;
+  consecutive_zero_progress_trips?: number;
+  last_confirmed?: number;
+  unverifiable?: boolean;
+  reason?: string;
+}
+
+export interface PlanPendingReconcile {
+  opId?: string | null;
+  jobId?: string | null;
+  planRev?: number;
+  stepId: string;
+  invBefore: number | null;
+  depositedBefore: number;
+  collectedBefore: number;
+  wasDeposit: boolean;
+  expectedCount?: number | null;
+  containerPos?: Point3 | null;
+  containerBeforeCount?: number | null;
+  sourceSlot?: number | null;
+  targetSlot?: number | null;
+  dimension?: string | null;
+  worldKey?: string | null;
+  windowGeneration?: number | null;
+  epoch?: number;
+  at: number;
+}
+
+export interface PlanTripLedger {
+  item: string;
+  basis: 'collected' | 'carried';
+  target: number;
+  dropoffPos: Point3 | null;
+  baselineInventory: number | null;
+  lastObservedInventory: number | null;
+  depositedConfirmed: number;
+  withdrawnConfirmed: number;
+  collectedConfirmed: number;
+  tripsCompleted: number;
+  consecutiveZeroProgressTrips: number;
+  startedMono: number;
+  stepInvBefore: number | null;
+  stepFreeSlotsBefore: number | null;
+  stepContainerDeposited: number;
+  stepContainerDepositedToDropoff: number;
+  stepContainerWithdrawn: number;
+  stepUsedBodyWrite: boolean;
+  openContainerPos: Point3 | null;
+  openContainerInvStart: number | null;
+  pendingReconcile: PlanPendingReconcile | null;
+}
+
+export interface PlanBranchDecision {
+  step_id: string;
+  outcome: 'matched' | 'not_matched' | 'unknown' | 'jump' | 'limit_reached';
+  next_step: string | null;
+  reason: string;
+  observed?: UnknownRecord;
+  detail?: UnknownRecord;
+  at: number;
+}
+
+export interface PlanBranchState {
+  transitions: number;
+  loopIterations: number;
+  startedMono: number;
+  lastDecision: PlanBranchDecision | null;
+  history: PlanBranchDecision[];
+  stepCounts: Record<string, number>;
+  confirmedCollected: number;
+  confirmedByItem: Record<string, number>;
+  pendingBranchStepId: string | null;
+  invalidatedBeforeRev: number;
 }
 
 export interface PlanBudget {
@@ -428,7 +566,11 @@ export interface PlanBlocker {
   reason?: string;
   requires_revision?: boolean;
   retryable?: boolean;
+  completed?: number | null;
+  trips?: number;
   stall?: UnknownRecord | null;
+  branch_decision?: PlanBranchDecision | null;
+  remaining_need?: PlanRemainingNeed | null;
   detail?: unknown;
   [key: string]: unknown;
 }
@@ -439,22 +581,58 @@ export interface PlanFact {
   expect: UnknownRecord;
 }
 
+export interface PlanInterleaveStepRecord {
+  step_id: string;
+  status: 'completed' | 'partial';
+  interleaved: true;
+  watch_id?: string | null;
+  confirmed?: unknown;
+  remaining?: number | null;
+  reason?: string | null;
+  at: number;
+}
+
+export interface PlanInterleaveDecisionRecord {
+  blocked_step_id: string | null;
+  watch_id: string | null;
+  outcome: 'selected' | 'skipped';
+  selected_step_id?: string | null;
+  reason: string;
+  candidates?: Array<{ step_id: string; eligible: boolean; reason?: string }>;
+  at: number;
+}
+
+export interface PlanInterleaveState {
+  activeStepId: string | null;
+  blockedStepId: string | null;
+  activeWatchId: string | null;
+  settledSteps: Record<string, PlanInterleaveStepRecord>;
+  partialSteps: Record<string, PlanInterleaveStepRecord>;
+  attemptedWatchByStep: Record<string, string>;
+  lastDecision: PlanInterleaveDecisionRecord | null;
+}
+
 export interface PlanOutputEntry {
   effects?: string;
   confirmed?: unknown;
   fact?: PlanFact | null;
+  interleaved?: boolean;
   [key: string]: unknown;
 }
 
 export interface PlanRecord {
   id: string;
   rev: number;
+  revisedRev?: number;
+  activeDetourTravelIndex?: number | null;
   jobId?: string;
+  worldKey?: string | null;
   epoch: number;
   dimension: string | null;
   state: string;
   effects: string;
   silent?: boolean;
+  strictOrder?: boolean;
   steps: PlanStepRecord[];
   next: number;
   activeIndex: number | null;
@@ -468,6 +646,14 @@ export interface PlanRecord {
   finalSeq?: number | null;
   pausedAt?: number | null;
   writes?: UnknownRecord[];
+  limits?: PlanLoopLimits | null;
+  objective?: PlanObjectiveSpec | null;
+  branchState?: PlanBranchState | null;
+  completedInPass?: Set<string>;
+  tripLedger?: PlanTripLedger | null;
+  interleaveState?: PlanInterleaveState | null;
+  reconciliation?: UnknownRecord | null;
+  lastRemainingNeed?: PlanRemainingNeed | null;
   [key: string]: unknown;
 }
 
@@ -487,6 +673,7 @@ export interface JobReservation {
 export interface JobRecord {
   id: string;
   requestId?: string | null;
+  worldKey?: string | null;
   epoch?: number;
   state?: string;
   queued?: boolean;
@@ -520,6 +707,12 @@ export interface JobRecord {
   scriptSourceChars?: number;
   intent?: string | null;
   reason?: string | null;
+  dedupSig?: string | null;
+  strictOrder?: boolean;
+  lastUnknownTransfer?: UnknownRecord | null;
+  hasLocalUnknownWrite?: boolean;
+  interleaved?: boolean;
+  interleaveMeta?: UnknownRecord | null;
   stepSilent?: boolean;
   reservation?: JobReservation;
   receipt?: ActionReceipt | null;

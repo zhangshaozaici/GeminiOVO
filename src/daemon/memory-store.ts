@@ -1122,6 +1122,15 @@ export class MemoryStore {
     return structuredClone(record);
   }
 
+  purgeContainersMatching(worldKey: string, predicate: (rec: ContainerMemoryRecord) => boolean): number {
+    const w = this.#worlds.get(worldKey);
+    if (!w) return 0;
+    let removed = 0;
+    for (const [k, rec] of Object.entries(w.containers)) if (predicate(rec)) { delete w.containers[k]; removed++; }
+    if (removed > 0) this._scheduleWorldPersist(worldKey);
+    return removed;
+  }
+
   remember({ worldKey = 'local', profile = 'local', scope = 'character', id = null, kind = 'note', text, tags = [], dimension = null, pos = null, meta = null, source = 'manual' }: { worldKey?: string; profile?: string; scope?: string; id?: string | null; kind?: string; text?: string; tags?: unknown[]; dimension?: string | null; pos?: unknown; meta?: unknown; source?: string } = {}): UnknownRecord {
     if (typeof text !== 'string' || !text.trim()) {
       throw new ContractError(E.BAD_ARGUMENT, 'remember requires non-empty text.');

@@ -3,8 +3,10 @@ import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX } from '../../c
 import { deriveOperationContext } from '../action-txn.js';
 import { notSent, uncertain } from '../placement-verifier.js';
 import { inferCraftingResultSlot } from '../v5/window-executor.js';
+import { checkOpenedContainerPolicy, isOpenedContainerSnapshotAllowed } from '../v5/window-policy-guard.js';
 import { toUpdateSlotItem, type PlayerSlotEntry, type PlayerWindowOwner, type SlotPacketLike } from './player-slots.js';
 import { planMinimalMoveClicks } from './window-clicks.js';
+import { observeWindowTransferPacket } from './transfer-evidence.js';
 import { STORAGE_SLOTS_END, STORAGE_SLOTS_START, itemVariantKey, resolveMaxStackSize } from './capacity.js';
 import type { ContainerMemoryRecord } from './container-memory.js';
 import {
@@ -228,6 +230,7 @@ export class WindowTransport {
     if (!win || !owner || owner.window !== win || owner.generation !== this.driver.ledger.windowGeneration || !Array.isArray(owner.containerSlots)) return null;
     if (openedInfo.windowId != null && owner.id !== openedInfo.windowId) return null;
     if (openedInfo.generation != null && owner.generation != null && openedInfo.generation !== owner.generation) return null;
+    if (!isOpenedContainerSnapshotAllowed(this.driver, openedInfo)) return null;
     const pos = openedInfo.pos;
     const containerType = (typeof openedInfo.block === 'string' ? openedInfo.block : null)
       ?? (pos ? this.driver.rawBlock?.(pos)?.name : null)
@@ -318,6 +321,15 @@ export class WindowTransport {
       active.containerSlots[p.slot] = read(p.item);
       observed = true;
       containerUpdated = true;
+    }
+    const ledger = this.driver.ledger;
+    const closed = !win && !owner && ledger.closed?.generation === ledger.windowGeneration ? ledger.closed : null;
+    const packetWindow = active?.window ?? closed?.window;
+    // PlayerSlots.close advances the generation once. A new open/reset drops
+    // the closed owner, so no packet can attach to a later use of this id.
+    if (packetWindow && !active?.needsContents && !closed?.needsContents) {
+      observeWindowTransferPacket(packetWindow, this.driver.epoch, active?.generation ?? ledger.windowGeneration - 1,
+        winState.slotReceipt + 1, p, bulk, read);
     }
     if (containerUpdated) this.recordOpenedContainerSnapshot(s, winState.lastOpenedContainer, win, active);
     if (observed) this.driver.emit('inventoryReceipt', {
@@ -680,6 +692,14 @@ export class WindowTransport {
       throw notSent(error(E.BODY_BUSY, 'Source, destination or cursor changed before transfer.'));
     if (!sameStack(scope.slot(from), window.slots?.[from] ?? null) || (window.selectedItem ?? null) !== null)
       throw notSent(error(E.BODY_BUSY, 'Inventory prediction disagrees with the current receipt.'));
+    if (!scope.player) {
+      const revoked = checkOpenedContainerPolicy(this.driver);
+      if (!revoked.allowed) {
+        throw notSent(new ContractError(E.POLICY_DENIED, revoked.message ?? 'Container access revoked.', {
+          details: { reason: revoked.reason ?? 'private_container', policyRevoked: true, dispatch: 'notSent', effects: FX.CONFIRMED },
+        }));
+      }
+    }
 
     const winType = String(window?.type ?? '').replace(/^minecraft:/, '');
     const containerBound = window.inventoryStart ?? 0;

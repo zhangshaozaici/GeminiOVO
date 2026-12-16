@@ -11,13 +11,16 @@ import {
   mergeEffects,
   normalizeError,
 } from '../contracts/index.js';
+import type { WindowTransferEvidence } from '../body/index.js';
 import { hasUnconfirmedEvidence } from '../runner/index.js';
 import { REVOKE_REASONS, explicitPlaybookRetreatKind, withMutationEvidence, type BodyLease, type BodyWriteContext } from './action-arbiter.js';
 import { safeBodyDimension, safeBodyPos, safeHandItem } from './body-accessors.js';
+import { prepareGuardedPublicChat } from './chat/public-chat-egress.js';
 import type { DaemonExecutionState } from './daemon-host.js';
 import type { DispatchOpContext, JobQueueManagerHost } from './queue-events.js';
 import {
   buildCompactBodyProgress,
+  buildCompletedJobMetricArgs,
   capabilities,
   classifyCapabilityOutcome,
   extractCapSubAction,
@@ -27,6 +30,7 @@ import {
   summarizeProgressMetrics,
   type PlanCheckpoint,
 } from './receipt-projector.js';
+import { assertAndReserveWriteDispatch, recordCapabilityUnknownWrite } from './write-dispatch-guard.js';
 import {
   asNumber,
   asRecord,
@@ -238,7 +242,18 @@ export function runJobExecution(
       }
       let safeText: string;
       try {
-        safeText = host.getCommandPolicy().validatePlainChat!(args?.text);
+        const prepared = prepareGuardedPublicChat({
+          text: args?.text,
+          policy: host.getCommandPolicy(),
+          sharedMemoryRecall: host.sharedMemoryRecall,
+          silent: Boolean(job.stepSilent || invParams?.silent),
+          recordRateLimit: true,
+        });
+        if (!prepared.allowed || !prepared.text) {
+          recordSay(null, prepared.reason ?? 'silent');
+          return { status: 'blocked', sent: false, text: rawText, effects: FX.CONFIRMED, reason: prepared.reason ?? 'silent' };
+        }
+        safeText = prepared.text;
       } catch (err) {
         const norm = normalizeError(err);
         const sayReason =
@@ -314,15 +329,11 @@ export function runJobExecution(
             if (plan) {
               checkScope();
               job.checkPlanFacts?.();
-              if (spec.kind === 'write' && job.stepCheckpoint?.unresolvedDispatch) {
-                throw new ContractError(E.UNCONFIRMED_EFFECT, 'Pipeline fenced after an unconfirmed write.', {
-                  details: { wholeCallNotSent: true },
-                });
-              }
             }
-            capStartMono = performance.now();
-            if (spec.kind === 'write') lease.action = cap;
             const body = host.getBody();
+            const writeGuard = assertAndReserveWriteDispatch({ cap, args, job, plan, host, body });
+            capStartMono = performance.now();
+            if (writeGuard.isMutatingWrite) lease.action = cap;
             if (cap === 'mc.attack') {
               combatTrack = { lastHand: safeHandItem(body), swaps: 0 };
               exec.combatTrack = combatTrack;
@@ -331,11 +342,15 @@ export function runJobExecution(
             const execCtx: UnknownRecord = {
               ...ctx,
               ...profileHints,
+              ...(writeGuard.opId ? {
+                onWindowTransfer: (transfer: WindowTransferEvidence) => { writeGuard.transfer = transfer; },
+              } : {}),
               stopGeneration,
               softYieldSignal: ctx.softYieldSignal ?? lease.softYieldSignal ?? null,
               markFirstInput,
               allowAutoDrop,
               keepItems,
+              ...(cap === 'mc.move' && typeof lease.onLegBoundary === 'function' ? { onLegBoundary: lease.onLegBoundary } : {}),
               ...(lease.foregroundRetreat ? { foregroundRetreat: lease.foregroundRetreat } : {}),
               ...(curProfile ? { worldProfile: curProfile } : {}),
               ...(signal ? { signal: AbortSignal.any([ctx.signal, signal]) } : {}),
@@ -346,24 +361,32 @@ export function runJobExecution(
               let receipt: ActionReceipt = await body.execute!(cap, args, { ...execCtx, recordPhase: host.recordPhase });
               if (spec.kind === 'write') receipt = withMutationEvidence(receipt, ctx) as ActionReceipt;
               if (cap === 'mc.observe' && args.what === 'state') receipt = { ...receipt, ...profileHints };
-              if (plan && spec.kind === 'write' && job.stepCheckpoint) {
+              if (plan && writeGuard.isMutatingWrite && job.stepCheckpoint) {
                 job.stepCheckpoint.unresolvedDispatch ||= planWriteProof(receipt, undefined).isUnknown;
               }
+              recordCapabilityUnknownWrite({
+                guard: writeGuard, cap, args, job, plan, host, body, receiptOrErrDetails: receipt, bodyCalled,
+              });
               observeReceipt?.(receipt);
               return receipt;
             } catch (err: unknown) {
-              if (plan && spec.kind === 'write' && bodyCalled && job.stepCheckpoint) {
+              const errRec = asRecord(err);
+              const errCode = asString(errRec?.code);
+              const evidencedDetails = withMutationEvidence(errRec?.details, ctx);
+              if (plan && writeGuard.isMutatingWrite && bodyCalled && job.stepCheckpoint) {
                 const checkpoint = job.stepCheckpoint;
-                const errRec = asRecord(err);
-                const errCode = asString(errRec?.code);
-                const proof = planWriteProof(withMutationEvidence(errRec?.details, ctx), errCode);
+                const proof = planWriteProof(evidencedDetails, errCode);
                 checkpoint.unresolvedDispatch ||= proof.isUnknown || errCode === E.UNCONFIRMED_EFFECT;
                 checkpoint.dispatched ||= !proof.isNotSent;
               }
+              recordCapabilityUnknownWrite({
+                guard: writeGuard, cap, args, job, plan, host, body, receiptOrErrDetails: evidencedDetails, errCode, bodyCalled,
+              });
               throw err;
             } finally {
+              if (writeGuard.reservedSlot) host.unresolvedWrites?.releaseWriteReservation();
               capEndMono = performance.now();
-              if (spec.kind === 'write') lease.action = null;
+              if (writeGuard.isMutatingWrite) lease.action = null;
               host.finalizeCombatTrack(combatTrack, undefined);
             }
           },
@@ -816,6 +839,11 @@ export function runJobExecution(
                       ? 'owner_query_yield'
                       : job.planBlocker?.reason ?? asString(finalErrObj?.code) ?? job.revokeReason ?? 'pipeline_interrupted',
                 ...(job.planBlocker?.stall ? { stall: job.planBlocker.stall } : {}),
+                ...(job.planBlocker?.detail !== undefined ? { detail: job.planBlocker.detail } : {}),
+                ...(job.planBlocker?.branch_decision ? { branch_decision: job.planBlocker.branch_decision } : {}),
+                ...(job.planBlocker?.remaining_need ? { remaining_need: job.planBlocker.remaining_need } : {}),
+                ...(job.planBlocker?.completed !== undefined ? { completed: job.planBlocker.completed } : {}),
+                ...(job.planBlocker?.trips !== undefined ? { trips: job.planBlocker.trips } : {}),
                 requires_revision: result.effects === FX.UNKNOWN || job.planBlocker?.requires_revision === true,
               }
             : null;
@@ -837,41 +865,14 @@ export function runJobExecution(
           };
         }
       }
-      const postPlanErrObj = asRecord(result.error);
       const isCleanDeclarativeEscalation = Boolean(isCleanObjectiveBlocked && finalRetObj?.status === 'escalate');
       const countError = result.state === J.ERROR && !job.callErrored && !isCleanDeclarativeEscalation;
       if (countError) job.erroredCounted = true;
-      let topCap: string | null = null;
-      let topCapCalls = 0;
-      for (const [k, v] of jobCapCounts) {
-        if (v > topCapCalls) {
-          topCap = k;
-          topCapCalls = v;
-        }
-      }
-      const retJson = JSON.stringify(result.returned ?? null);
-      const stderrStr = asString(result.stderr) ?? '';
-      const modeStr = asString(invocation.mode) ?? 'code';
-      host.metrics.recordJob({
-        jobId: id,
-        effects: result.effects ?? null,
-        topCap,
-        issue: asString(postPlanErrObj?.code) ?? jobTopIssue ?? null,
-        prewarmOutcome: phases.prewarm_outcome ?? result.prewarm_outcome,
-        phases: { fork_to_ready_ms: phases.fork_to_ready_ms, first_rpc_ms: phases.first_rpc_ms, worker_init_ms: phases.worker_init_ms },
-        sourceMode: modeStr,
-        scriptSourceChars,
-        stderrGeneratedChars: stderrStr.length,
-        returnedCharsSent: retJson.length,
-        returnedBytesSent: Buffer.byteLength(retJson, 'utf8'),
-        synced: job.synced,
-        elapsedMs: asNumber(result.elapsed_ms) ?? Date.now() - (job.startedAt ?? Date.now()),
-        apiCalls: asNumber(result.api_calls) ?? 0,
-        truncated: result.truncated,
-        state: result.state,
-        hadInput: !firstInput,
-        countError,
+      const { modeStr, recordJobArgs } = buildCompletedJobMetricArgs({
+        jobId: id, jobCapCounts, jobTopIssue, result, phases, invocationMode: invocation.mode,
+        scriptSourceChars, synced: job.synced, startedAt: job.startedAt, firstInput, countError,
       });
+      host.metrics.recordJob(recordJobArgs);
       if (isPlaybook) {
         const attempts = asNumber(finalRetObj?.attempts);
         host.metrics.recordMission({

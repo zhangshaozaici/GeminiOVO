@@ -101,7 +101,7 @@ export async function executeProjectileShot(
   }
 
   const guardCell = isFiniteIntPos(aim.pos) ? aim.pos : cell(bot.entity.position);
-  const denied = authUse([guardCell]);
+  const denied = authUse([guardCell], { actionKind: 'self_item' });
   if (denied) return denied;
 
   if (!loadedCrossbow && !hasAvailableAmmo(bot, driver.ledger, { weaponName: heldName, item: heldItem })) {

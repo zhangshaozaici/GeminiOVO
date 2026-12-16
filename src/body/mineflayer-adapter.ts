@@ -80,6 +80,7 @@ export class MineflayerAdapter extends BodyPort {
   releaseControlKeys(opts?: unknown) { return this.driver?.releaseControlKeys?.(opts); }
   telemetry() { return this.driver?.telemetry?.() ?? null; }
   getWorldFingerprint() { return this.driver?.getWorldFingerprint?.() ?? null; }
+  getWorldIdentity() { return this.driver?.getWorldIdentity?.() ?? null; }
   tacticalFrame() { return this.driver?.tacticalFrame?.() ?? null; }
   readinessState() { return this.driver?.readinessState?.() ?? 'offline'; }
   snapshot() { return this.requireDriver().snapshot(); }
@@ -117,6 +118,7 @@ export class MineflayerAdapter extends BodyPort {
   nearbyEntities(radius?: number, origin: Point3D | null = null, username?: string) {
     return this.requireDriver().nearbyEntities(radius, origin, username);
   }
+  listOnlinePlayers() { return this.driver?.listOnlinePlayers?.() ?? []; }
   trackPlayer(player: unknown) { return this.requireDriver().trackPlayer(player); }
   lookAt(point: Point3D, ctx: unknown) { return this.requireDriver().lookAt(point, ctx); }
   get excludedDropIds() { return this.driver?.session?.excludedDropIds; }

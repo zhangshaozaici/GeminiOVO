@@ -70,6 +70,7 @@ export function assemblePlaybooks({ distDir = DIST_DIR } = {}) {
     ['item-catalog', 'item-catalog.js'],
     ['item-catalog-extra', 'item-catalog-extra.js'],
     ['smelt-catalog', 'smelt-catalog.js'],
+    ['craft-catalog', 'craft-catalog.js'],
     ['survival-catalogs', 'survival-catalogs.js'],
     ['block-classes', 'block-classes.js'],
     ['locale-zh', 'locale/zh-CN.js'],

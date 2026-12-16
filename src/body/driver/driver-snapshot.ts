@@ -260,6 +260,26 @@ export function driverNearbyEntities(
     .sort((a, b) => (a.distance - b.distance) || (a.id - b.id));
 }
 
+export function driverListOnlinePlayers(
+  driver: MineflayerDriverHost,
+): Array<{ name: string | null; username: string | null; uuid: string | null; type: 'player' }> {
+  const bot = driver.session?.bot;
+  if (!bot?.players || typeof bot.players !== 'object') return [];
+  const selfName = typeof bot.username === 'string' ? bot.username.toLowerCase() : null;
+  const selfUuid = typeof bot.entity?.uuid === 'string' ? bot.entity.uuid.replace(/-/g, '').toLowerCase() : null;
+  const out: Array<{ name: string | null; username: string | null; uuid: string | null; type: 'player' }> = [];
+  for (const [key, raw] of Object.entries(bot.players)) {
+    const rec = asRecord(raw);
+    const username = typeof rec?.username === 'string' && rec.username.trim() ? rec.username.trim() : (key.trim() || null);
+    const uuid = typeof rec?.uuid === 'string' && rec.uuid.trim() ? rec.uuid.trim() : null;
+    if (selfName && username && username.toLowerCase() === selfName) continue;
+    if (selfUuid && uuid && uuid.replace(/-/g, '').toLowerCase() === selfUuid) continue;
+    if (!username && !uuid) continue;
+    out.push({ name: username, username, uuid, type: 'player' });
+  }
+  return out;
+}
+
 export function driverTrackPlayer(driver: MineflayerDriverHost, player: string) {
   const s = driver.session;
   const bot = driver.bot;

@@ -1,5 +1,8 @@
 import { safeBodyDimension } from '../body-accessors.js';
 import type { DaemonExecutionState } from '../daemon-host.js';
+import { EnrouteJourneyTracker } from '../enroute-detour.js';
+import { EnrouteProposalController } from '../enroute-proposal.js';
+import { buildActiveDetourSummary, wrapMissionSupervisorForEnrouteDetour } from '../enroute-detour-scheduler.js';
 import { JobQueueManager } from '../job-queue-manager.js';
 import {
   syncLiveContainersToMemory,
@@ -7,22 +10,27 @@ import {
 } from '../memory-tool-handler.js';
 import { MissionSupervisor } from '../mission-supervisor.js';
 import { PlanRunner, type PlanInvocation } from '../plan-runner.js';
+import { syncWorldProtectionPolicy } from '../protection-tool-handler.js';
 import { ReflexOrchestrator } from '../reflex-orchestrator.js';
+import { SharedMemoryRecallController } from '../chat/shared-memory-recall.js';
 import type {
   CombatTrack,
   CommandPolicyLike,
   DaemonBodyPortLike,
   DaemonRunnerLike,
+  OwnerRegistryLike,
   ProfileMetaLike,
   TacticalFrameLike,
   UnknownRecord,
 } from '../types.js';
+import type { UnresolvedWriteLedger } from '../unresolved-writes.js';
 import type { SupportServices } from './support-wiring.js';
 
 export interface ExecutionWiringHost {
   execState: DaemonExecutionState;
   services: SupportServices;
   getBody: () => DaemonBodyPortLike;
+  getOwners: () => OwnerRegistryLike;
   getRunner: () => DaemonRunnerLike;
   getCommandPolicy: () => CommandPolicyLike;
   getProfile: () => string | null | undefined;
@@ -49,17 +57,25 @@ export interface ExecutionWiringHost {
   finalizeCombatTrack: (track: CombatTrack | null, resOrErr?: unknown, opts?: { checkHand?: boolean }) => void;
   tacticalFrame: () => TacticalFrameLike | null;
   compactRuntimeSnapshot: () => UnknownRecord | null;
+  getRequestSignature?: (id: string) => string | null;
+  unresolvedWrites?: UnresolvedWriteLedger;
   pruneJobs: () => void;
   metricsSnapshot: (opts?: UnknownRecord) => UnknownRecord;
   wakeAdmissionWaiters: () => void;
   waitReflexRecoveryStep: (maxMs: number, signal?: AbortSignal) => Promise<void>;
   onReflexDispatch: (payload: UnknownRecord) => void;
   recordOverrideLoaded: (details: Array<{ name: string; path: string; sha256: string }>) => void;
+  clock?: () => number;
 }
 
 export interface ExecutionSubsystems {
   missionSupervisor: MissionSupervisor;
+  enrouteDetour: EnrouteJourneyTracker;
+  enrouteProposals: EnrouteProposalController;
+  getActiveDetour: () => UnknownRecord | null;
+  listSessionTodos: () => UnknownRecord[];
   memoryCtx: MemoryToolContext;
+  sharedMemoryRecall: SharedMemoryRecallController;
   reflexOrchestrator: ReflexOrchestrator;
   planRunner: PlanRunner;
   jobQueueManager: JobQueueManager;
@@ -93,15 +109,61 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     onOverrideLoaded: host.recordOverrideLoaded,
   });
 
+  const enrouteDetour = new EnrouteJourneyTracker();
   let reflexOrchestrator!: ReflexOrchestrator;
   let planRunner!: PlanRunner;
   let jobQueueManager!: JobQueueManager;
-
-  const memoryCtx: MemoryToolContext = {
+  const enrouteProposals = new EnrouteProposalController({
     getBody: host.getBody,
+    getOwners: host.getOwners,
+    getCommandPolicy: host.getCommandPolicy,
     getProfile: host.getProfile,
     getProfileMeta: host.getProfileMeta,
     getEpoch: host.getEpoch,
+    arbiter: services.arbiter,
+    events: services.events,
+    ownerProposals: services.ownerProposals,
+    enrouteDetour,
+    stopLatch: services.stopLatch,
+    smeltWatch: services.smeltWatch,
+    getSharedMemoryRecall: () => sharedMemoryRecall,
+    sharedMemoryStore: services.sharedMemoryStore,
+    hasPendingOwnerDirective: host.hasPendingOwnerDirective,
+    isReflexTransition: () => Boolean(reflexOrchestrator?._reflexTransition),
+    activeWorldKey: host.activeWorldKey,
+    clock: host.clock ?? services.events.clock,
+  });
+
+  const sharedMemoryRecall = new SharedMemoryRecallController({
+    getBody: host.getBody,
+    getOwners: host.getOwners,
+    getCommandPolicy: host.getCommandPolicy,
+    getProfile: host.getProfile,
+    getProfileMeta: host.getProfileMeta,
+    getState: host.getState,
+    isClosed: host.isClosed,
+    isDisconnecting: host.isDisconnecting,
+    getActiveJob: () => execState.active,
+    getStopLatch: () => services.stopLatch,
+    getArbiter: () => services.arbiter,
+    isReflexTransition: () => Boolean(reflexOrchestrator?._reflexTransition),
+    isAmbientChatEnabled: () => services.ownerChat._isAmbientEnabled(),
+    recordSpeech: (opts) => services.ownerChat.recordSpeech(opts),
+    events: services.events,
+    sharedMemoryStore: services.sharedMemoryStore,
+    clock: host.clock ?? services.events.clock,
+  });
+  services.sharedMemoryStore.onForget((evt) => {
+    sharedMemoryRecall.purgeForgotten(evt);
+  });
+
+  const memoryCtx: MemoryToolContext = {
+    getBody: host.getBody,
+    getOwners: host.getOwners,
+    getProfile: host.getProfile,
+    getProfileMeta: host.getProfileMeta,
+    getEpoch: host.getEpoch,
+    activeWorldKey: host.activeWorldKey,
     getState: host.getState,
     isClosed: host.isClosed,
     isDisconnecting: host.isDisconnecting,
@@ -110,7 +172,14 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     hasRepliedQuery: host.hasRepliedQuery,
     events: services.events,
     memoryStore: services.memoryStore,
+    sharedMemoryStore: services.sharedMemoryStore,
+    sharedMemoryRecall,
     projectManager: services.projectManager,
+    smeltWatch: services.smeltWatch,
+    ownerProposals: services.ownerProposals,
+    worldProtectionStore: services.worldProtectionStore,
+    onOwnerActivity: (ownerKey, ownerName) => enrouteProposals.noteOwnerActivity(ownerKey, ownerName),
+    onEnrouteProposalConfirmed: (proposal, ownerName) => { enrouteProposals.handleConfirmedProposal(proposal, ownerName); },
     syncProfileAnchorsAndPolicy: (prof) => reflexOrchestrator.syncProfileAnchorsAndPolicy(prof),
   };
 
@@ -119,6 +188,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     getProfile: host.getProfile,
     getProfileMeta: host.getProfileMeta,
     profileHints: host.profileHints,
+    syncWorldProtection: (prof) => { syncWorldProtectionPolicy(memoryCtx, prof); },
     getEpoch: host.getEpoch,
     getState: host.getState,
     getActiveJob: () => execState.active,
@@ -147,6 +217,8 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
   planRunner = new PlanRunner(execState, {
     getBody: host.getBody,
     getRunner: host.getRunner,
+    getProfile: host.getProfile,
+    getProfileMeta: host.getProfileMeta,
     getEpoch: host.getEpoch,
     getState: host.getState,
     getPlaybookOverrideDir: host.getPlaybookOverrideDir,
@@ -154,12 +226,19 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     events: services.events,
     metrics: services.metrics,
     memoryStore: services.memoryStore,
+    smeltWatch: services.smeltWatch,
+    enrouteDetour,
+    enrouteProposals,
+    stopLatch: services.stopLatch,
+    hasPendingOwnerDirective: host.hasPendingOwnerDirective,
+    isReflexTransition: () => Boolean(reflexOrchestrator._reflexTransition),
     missionSupervisor,
     activeWorldKey: host.activeWorldKey,
     recordPhase: services.recordPhase,
     startJob: (invocationOrCode, opts) => jobQueueManager.startJob(invocationOrCode, opts),
     removeQueuedAt: (idx, reason) => jobQueueManager.removeQueuedAt(idx, reason),
     emitQueueLowWater: (job, extra) => jobQueueManager.emitQueueLowWater(job, extra),
+    unresolvedWrites: host.unresolvedWrites,
   });
 
   jobQueueManager = new JobQueueManager(execState, {
@@ -184,7 +263,29 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     trace: services.trace,
     ownerChat: services.ownerChat,
     projectManager: services.projectManager,
-    missionSupervisor,
+    smeltWatch: services.smeltWatch,
+    enrouteDetour,
+    sharedMemoryRecall,
+    missionSupervisor: wrapMissionSupervisorForEnrouteDetour({
+      supervisor: missionSupervisor,
+      exec: execState,
+      host: {
+        getBody: host.getBody,
+        getProfile: host.getProfile,
+        getProfileMeta: host.getProfileMeta,
+        getEpoch: host.getEpoch,
+        arbiter: services.arbiter,
+        events: services.events,
+        smeltWatch: services.smeltWatch,
+        enrouteDetour,
+        enrouteProposals,
+        stopLatch: services.stopLatch,
+        hasPendingOwnerDirective: host.hasPendingOwnerDirective,
+        isReflexTransition: () => Boolean(reflexOrchestrator._reflexTransition),
+        activeWorldKey: host.activeWorldKey,
+        publishQueuedDetourReceipt: (job, result) => jobQueueManager.publishJobReceipt(job, result),
+      },
+    }),
     ready: host.ready,
     assertOwnerHaltAcked: host.assertOwnerHaltAcked,
     activeWorldKey: host.activeWorldKey,
@@ -199,6 +300,8 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     finalizeCombatTrack: host.finalizeCombatTrack,
     tacticalFrame: host.tacticalFrame,
     compactRuntimeSnapshot: host.compactRuntimeSnapshot,
+    getRequestSignature: host.getRequestSignature,
+    unresolvedWrites: host.unresolvedWrites,
     pruneJobs: host.pruneJobs,
     metricsSnapshot: host.metricsSnapshot,
     wakeAdmissionWaiters: host.wakeAdmissionWaiters,
@@ -213,7 +316,12 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
 
   return {
     missionSupervisor,
+    enrouteDetour,
+    enrouteProposals,
+    getActiveDetour: () => buildActiveDetourSummary(enrouteDetour),
+    listSessionTodos: () => enrouteProposals.listSessionTodos().map((t) => ({ ...t })),
     memoryCtx,
+    sharedMemoryRecall,
     reflexOrchestrator,
     planRunner,
     jobQueueManager,

@@ -6,6 +6,7 @@ import { ScriptRunner } from '../runner/index.js';
 import type { DaemonExecutionState } from './daemon-host.js';
 import {
   activeWorldKey,
+  activeWorldScope,
   handleContainerObserved,
   hasPendingOwnerDirective,
   type MemoryToolContext,
@@ -71,6 +72,8 @@ export interface DaemonCoreOptions {
   overrideDir?: string;
   memoryDir?: string | null;
   memoryStore?: SupportServices['memoryStore'] | null;
+  sharedMemoryStore?: SupportServices['sharedMemoryStore'] | null;
+  clock?: () => number;
 }
 
 export class DaemonCore {
@@ -98,9 +101,17 @@ export class DaemonCore {
   stopLatch: SupportServices['stopLatch'];
   reflex: ReflexAdapter;
   ownerChat: SupportServices['ownerChat'];
+  ownerProposals: SupportServices['ownerProposals'];
+  worldProtectionStore: SupportServices['worldProtectionStore'];
   memoryStore: SupportServices['memoryStore'];
+  sharedMemoryStore: SupportServices['sharedMemoryStore'];
+  sharedMemoryCurator: SupportServices['sharedMemoryCurator'];
+  sharedMemoryRecall: ExecutionSubsystems['sharedMemoryRecall'];
   blueprintManager: SupportServices['blueprintManager'];
   projectManager: SupportServices['projectManager'];
+  smeltWatch: SupportServices['smeltWatch'];
+  enrouteDetour: ExecutionSubsystems['enrouteDetour'];
+  enrouteProposals: ExecutionSubsystems['enrouteProposals'];
   missionSupervisor: ExecutionSubsystems['missionSupervisor'];
   instanceId: string;
   jobs: Map<string, JobRecord>;
@@ -115,6 +126,8 @@ export class DaemonCore {
   readonly stateSync: StateSyncController;
   readonly mcpToolRouter: McpToolRouter;
   private readonly _memoryCtx: MemoryToolContext;
+  private readonly _getActiveDetour: ExecutionSubsystems['getActiveDetour'];
+  private readonly _listSessionTodos: ExecutionSubsystems['listSessionTodos'];
   private _pendingRequestId: string | null = null;
 
   onDrop: (pkt?: UnknownRecord) => void;
@@ -159,6 +172,8 @@ export class DaemonCore {
     overrideDir,
     memoryDir = process.env.GEMINI_OVO_MEMORY_DIR ?? null,
     memoryStore = null,
+    sharedMemoryStore = null,
+    clock,
   }: DaemonCoreOptions = {}) {
     this.body = body;
     this.runner = runner;
@@ -211,10 +226,12 @@ export class DaemonCore {
       trace,
       memoryDir,
       memoryStore,
+      sharedMemoryStore,
       ambientChat,
       ambientCooldownMs,
       ownerAwayThresholdMs,
       getBody: () => this.body,
+      getOwners: () => this.owners,
       getCommandPolicy: () => this.commandPolicy,
       getEpoch: () => this.sessionCoordinator.guard.epoch,
       getState: () => this.sessionCoordinator.guard.state,
@@ -230,6 +247,12 @@ export class DaemonCore {
       activeWorldKey: () => this._activeWorldKey(),
       wakeAdmissionWaiters: () => this.sessionCoordinator?.wakeAdmissionWaiters(),
       drainOrphanedQueuedReflex: () => this.reflexOrchestrator?.drainOrphanedQueuedReflex?.(),
+      clock: clock ?? eventLog?.clock,
+      hasPendingOwnerDirective: () => this._hasPendingOwnerDirective(),
+      isPlanCurrent: (planId, planRev) => {
+        const p = this.execState.plans.get(planId);
+        return Boolean(p && p.rev === planRev && p.state !== 'cancelled');
+      },
     });
     this.events = services.events;
     this.metrics = services.metrics;
@@ -239,9 +262,14 @@ export class DaemonCore {
     this.stopLatch = services.stopLatch;
     this.reflex = services.reflex;
     this.memoryStore = services.memoryStore;
+    this.sharedMemoryStore = services.sharedMemoryStore;
+    this.sharedMemoryCurator = services.sharedMemoryCurator;
     this.blueprintManager = services.blueprintManager;
     this.projectManager = services.projectManager;
+    this.smeltWatch = services.smeltWatch;
     this.ownerChat = services.ownerChat;
+    this.ownerProposals = services.ownerProposals;
+    this.worldProtectionStore = services.worldProtectionStore;
 
     this.onDrop = (pkt?: UnknownRecord) => this.stateSync.handleDrop(pkt);
     this.onContainerObserved = (pkt: UnknownRecord = {}) => handleContainerObserved(this._memoryCtx, pkt);
@@ -293,6 +321,8 @@ export class DaemonCore {
       profileHints: () => this.sessionCoordinator.profileHints(),
       activeWorldKey: () => this._activeWorldKey(),
       listQueuedJobs: () => this.jobQueueManager.listQueuedJobs(),
+      getActiveDetour: () => this._getActiveDetour?.() ?? null,
+      listSessionTodos: () => this._listSessionTodos?.() ?? [],
       wakeAdmissionWaiters: () => this.sessionCoordinator.wakeAdmissionWaiters(),
       executeLocalOwnerHalt: (event, msg) => this.sessionCoordinator.executeLocalOwnerHalt(event, msg),
       pauseQueue: (reason, opts) => this.jobQueueManager.pauseQueue(reason, opts),
@@ -320,6 +350,7 @@ export class DaemonCore {
       },
       isForegroundReserved: () => this._isForegroundReserved(),
       activeWorldKey: (prof, explicit) => this._activeWorldKey(prof, explicit),
+      activeProtectionWorldScope: (prof, explicit) => this._activeProtectionWorldScope(prof, explicit),
       hasRepliedQuery: (seq) => this.stateSync.hasRepliedQuery(seq),
       clearDiscardedDrops: () => this.stateSync.clearDiscardedDrops(),
       status: () => this.stateSync.status(),
@@ -332,6 +363,20 @@ export class DaemonCore {
       syncDimension: (dim) => this.reflexOrchestrator.syncDimension(dim),
       autonomyStacks: () => this.reflexOrchestrator.autonomyStacks(),
       resumePausedLeaseIfIdle: () => this.reflexOrchestrator.resumePausedLeaseIfIdle(),
+      onEpochReset: (lifecycleEvent?: string) => {
+        if (lifecycleEvent === undefined) {
+          this.sharedMemoryRecall?.resetForSession?.();
+        } else {
+          this.sharedMemoryRecall?.clearPendingCandidate?.();
+        }
+        const nextEpoch = this.sessionCoordinator.guard.epoch + 1;
+        this.enrouteDetour?.onDisconnect(nextEpoch);
+        this.enrouteProposals?.onDisconnect(nextEpoch);
+      },
+      onStop: (gen) => {
+        this.enrouteDetour?.onStop('stop', gen);
+        this.enrouteProposals?.onStop('stop', gen);
+      },
       listeners: {
         onChat: this.onChat,
         onLifecycle: this.onLifecycle,
@@ -381,6 +426,7 @@ export class DaemonCore {
       execState: this.execState,
       services,
       getBody: () => this.body,
+      getOwners: () => this.owners,
       getRunner: () => this.runner,
       getCommandPolicy: () => this.commandPolicy,
       getProfile: () => this.sessionCoordinator.guard.profile,
@@ -407,6 +453,8 @@ export class DaemonCore {
       finalizeCombatTrack: (track, resOrErr, opts) => this.stateSync.finalizeCombatTrack(track, resOrErr, opts),
       tacticalFrame: () => this.stateSync.tacticalFrame(),
       compactRuntimeSnapshot: () => this.stateSync.compactRuntimeSnapshot(),
+      getRequestSignature: (id) => this.stateSync.getRequestSignature(id),
+      unresolvedWrites: this.stateSync.unresolvedWrites,
       pruneJobs: () => this.stateSync.pruneJobs(),
       metricsSnapshot: (opts) => this.stateSync.metricsSnapshot(opts),
       wakeAdmissionWaiters: () => this.sessionCoordinator.wakeAdmissionWaiters(),
@@ -415,9 +463,15 @@ export class DaemonCore {
         void this.onReflex(payload);
       },
       recordOverrideLoaded,
+      clock: clock ?? eventLog?.clock,
     });
     this.missionSupervisor = subsystems.missionSupervisor;
+    this.enrouteDetour = subsystems.enrouteDetour;
+    this.enrouteProposals = subsystems.enrouteProposals;
+    this._getActiveDetour = subsystems.getActiveDetour;
+    this._listSessionTodos = subsystems.listSessionTodos;
     this._memoryCtx = subsystems.memoryCtx;
+    this.sharedMemoryRecall = subsystems.sharedMemoryRecall;
     this.reflexOrchestrator = subsystems.reflexOrchestrator;
     this.planRunner = subsystems.planRunner;
     this.jobQueueManager = subsystems.jobQueueManager;
@@ -455,6 +509,7 @@ export class DaemonCore {
       metricsSnapshot: (opts) => this.stateSync.metricsSnapshot(opts),
       once: (id, sig, fn, onReuse) => this.stateSync.once(id, sig, fn, onReuse),
       hasRequest: (id) => this.stateSync.hasRequest(id),
+      isUnresolvedPoolFull: () => this.stateSync.isUnresolvedPoolFull(),
       buildRenderRuntime: (client, args, isCompact, stateAck, onEnvelope) =>
         this.stateSync.buildRenderRuntime(client, args, isCompact, stateAck, onEnvelope),
       advanceProcessedAfter: (client, seq) => this.stateSync.advanceProcessedAfter(client, seq),
@@ -477,6 +532,10 @@ export class DaemonCore {
       hasReflexTransition: () => Boolean(this.reflexOrchestrator._reflexTransition),
       bodyNeedsAdmissionWait: () => this.reflexOrchestrator.bodyNeedsAdmissionWait(),
       clearWorkAndReturnIntent: (reason) => this.reflexOrchestrator.clearWorkAndReturnIntent(reason),
+      onJobStopped: (jobId) => {
+        this.enrouteDetour?.onJobCancelled(jobId);
+        this.enrouteProposals?.onJobCancelled(jobId);
+      },
       handleQueueControl: (action, opts) => this.jobQueueManager.handleQueueControl(action, opts),
       startJob: (inv, opts) => this.jobQueueManager.startJob(inv, opts),
       enqueueJob: (inv, opts) => this.jobQueueManager.enqueueJob(inv, opts),
@@ -603,6 +662,7 @@ export class DaemonCore {
   _syncProfileAnchorsAndPolicy(profile: string) { return this.reflexOrchestrator.syncProfileAnchorsAndPolicy(profile); }
   _parseReflexProposal(payload: unknown) { return this.reflexOrchestrator.parseReflexProposal(payload); }
   _activeWorldKey(profile: unknown = this.profile, explicit: string | null = null): string { return activeWorldKey(this._memoryCtx, profile, explicit); }
+  _activeProtectionWorldScope(profile: unknown = this.profile, explicit: string | null = null) { return activeWorldScope(this._memoryCtx, profile, explicit); }
   _hasPendingOwnerDirective(clientAckSeq = 0): boolean { return hasPendingOwnerDirective(this._memoryCtx, clientAckSeq); }
   _observePlaybookAnchor(plan: PlanRecord, playbook: string, ret: unknown) { return this.planRunner.observePlaybookAnchor(plan, playbook, ret); }
   startJob(invocationOrCode: UnknownRecord | string, opts?: UnknownRecord) { return this.jobQueueManager.startJob(invocationOrCode, opts); }
@@ -676,6 +736,7 @@ export class DaemonCore {
 
   async close(): Promise<void> {
     this.sessionCoordinator.guard.closed = true;
+    this.smeltWatch?.close?.();
     this.jobQueueManager?.cancelAsyncLowWater?.();
     this.sessionCoordinator.clearReconnectTimer();
     this.events.close();
@@ -683,6 +744,8 @@ export class DaemonCore {
     this.sessionCoordinator.wakePhaseWaiters();
     await this.runner?.close?.();
     await this.memoryStore?.flush?.();
+    await this.worldProtectionStore?.flush?.();
+    await this.sharedMemoryStore?.flush?.();
     await this.metrics.flushNow(() => this.metricsSnapshot({ includeDiagnosis: false }));
     await this.trace.close();
     this.sessionCoordinator.unbindBody();

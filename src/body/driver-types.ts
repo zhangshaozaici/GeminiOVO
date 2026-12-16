@@ -196,6 +196,8 @@ export interface DriverSessionAmbience {
   weatherAt: number;
   dayPhase: string | null | undefined;
   dayPhaseAt: number;
+  locationCellKey?: string | null;
+  locationCheckAt?: number;
   ownersInside: Map<string, { inside: boolean; lastOutsideAt: number }>;
   ownerNearAt: number;
   tickCount: number;
@@ -212,6 +214,8 @@ export interface DriverSessionLifecycle {
   authTimer: ReturnType<typeof setTimeout> | null;
   levelId: string | number | null;
   hashedSeed?: string | null;
+  lanMotd?: string | null;
+  spawnPos?: Vec3Like | null;
   respawnLevelChanged: boolean;
   waitingPhysicsAfterRespawn: boolean;
   quickBarSynced: boolean;

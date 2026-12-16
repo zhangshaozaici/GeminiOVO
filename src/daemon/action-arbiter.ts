@@ -93,6 +93,7 @@ export interface BodyLease {
   action: string | null;
   foregroundRetreat?: ForegroundRetreatKind | null;
   foregroundRetreatDimension?: string | null;
+  onLegBoundary?: (info: unknown) => unknown;
   controller: AbortController;
   signal: AbortSignal;
   softYieldController: AbortController;

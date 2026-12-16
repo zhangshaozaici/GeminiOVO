@@ -3,7 +3,8 @@ import { distance } from './terrain.js';
 import { GlobalOscillationWatchdog, TripMemory } from './stuck-watchdog.js';
 
 const VERTICAL_RELAY_STEP = 14, HORIZONTAL_RELAY_STEP = 64, VERTICAL_SEGMENT_TRIGGER = 12, HORIZONTAL_SEGMENT_TRIGGER = 68;
-const MAX_LEGS = 16, MAX_REFLEX_PAUSES = 8;
+const ENROUTE_HORIZONTAL_RELAY_STEP = 24, ENROUTE_HORIZONTAL_SEGMENT_TRIGGER = 24;
+const MAX_LEGS = 16, ENROUTE_MAX_LEGS = 24, MAX_REFLEX_PAUSES = 8;
 
 export function estimateJourneyTimeoutMs(distHoriz: number, distVert: number, explicitTimeoutMs?: number): number {
   if (Number.isFinite(explicitTimeoutMs) && (explicitTimeoutMs as number) > 0) {
@@ -13,7 +14,23 @@ export function estimateJourneyTimeoutMs(distHoriz: number, distVert: number, ex
 }
 
 export interface JourneyVec3Like { x: number; y: number; z: number; }
-export interface JourneyContextLike { epoch?: number; signal?: AbortSignal; softYieldSignal?: AbortSignal; }
+export type JourneyLegBoundaryAction = 'continue' | 'yield_for_detour';
+export interface JourneyLegBoundaryInfo {
+  legIndex: number;
+  pos: JourneyVec3Like;
+  originPos: JourneyVec3Like | null;
+  destinationPos: JourneyVec3Like | null;
+  edits: JourneyEdits;
+  replans: number;
+  remainingMs: number;
+  reason?: string;
+}
+export interface JourneyContextLike {
+  epoch?: number;
+  signal?: AbortSignal;
+  softYieldSignal?: AbortSignal;
+  onLegBoundary?: (info: JourneyLegBoundaryInfo) => JourneyLegBoundaryAction | void;
+}
 export interface JourneyEdits { broken: number; placed: number; opened: number; }
 export interface JourneyTiming { searchMs: number; execMs: number; totalMs: number; firstInputMs: number | null; }
 export interface JourneyMoveArgs {
@@ -45,17 +62,22 @@ function surfaceFloor({ surface }: JourneyMoveArgs): number | undefined {
   return surface && typeof surface === 'object' && Number.isFinite(surface.minY) ? surface.minY : undefined;
 }
 
-export function shouldOrchestrateJourney(args: JourneyMoveArgs, startPos: JourneyVec3Like | null | undefined): boolean {
+export function shouldOrchestrateJourney(
+  args: JourneyMoveArgs,
+  startPos: JourneyVec3Like | null | undefined,
+  opts: { hasLegBoundary?: boolean } = {},
+): boolean {
   if (!startPos || !Number.isFinite(startPos.x) || !Number.isFinite(startPos.y) || !Number.isFinite(startPos.z)) return false;
+  const hTrigger = opts.hasLegBoundary ? ENROUTE_HORIZONTAL_SEGMENT_TRIGGER : HORIZONTAL_SEGMENT_TRIGGER;
   if (args.to && Number.isFinite(args.to.y)) {
-    return Math.abs(args.to.y - startPos.y) > VERTICAL_SEGMENT_TRIGGER || Math.hypot(args.to.x - startPos.x, args.to.z - startPos.z) > HORIZONTAL_SEGMENT_TRIGGER;
+    return Math.abs(args.to.y - startPos.y) > VERTICAL_SEGMENT_TRIGGER || Math.hypot(args.to.x - startPos.x, args.to.z - startPos.z) > hTrigger;
   }
   if (args.level && Number.isFinite(args.level.y)) {
     const dh = args.level.near ? Math.hypot(args.level.near.x - startPos.x, args.level.near.z - startPos.z) : 0;
-    return Math.abs(args.level.y - startPos.y) > VERTICAL_SEGMENT_TRIGGER || dh > HORIZONTAL_SEGMENT_TRIGGER;
+    return Math.abs(args.level.y - startPos.y) > VERTICAL_SEGMENT_TRIGGER || dh > hTrigger;
   }
   if (args.overland && Number.isFinite(args.overland.x) && Number.isFinite(args.overland.z)) {
-    return Math.hypot(args.overland.x - startPos.x, args.overland.z - startPos.z) > HORIZONTAL_SEGMENT_TRIGGER;
+    return Math.hypot(args.overland.x - startPos.x, args.overland.z - startPos.z) > hTrigger;
   }
   const minY = surfaceFloor(args);
   return minY !== undefined && minY - startPos.y > VERTICAL_SEGMENT_TRIGGER;
@@ -122,28 +144,29 @@ function snapRelayToStandable(
 
 function buildRelayLeg(
   args: JourneyMoveArgs, cur: JourneyVec3Like | null | undefined, terrain: TerrainLike | null, remBreak: number, remPlace: number,
+  hTrigger = HORIZONTAL_SEGMENT_TRIGGER, hStep = HORIZONTAL_RELAY_STEP,
 ): { legArgs: JourneyMoveArgs; isFinalLeg: boolean } {
   const base: JourneyMoveArgs = { ...args, maxBreak: remBreak, maxPlace: remPlace };
   if (!cur) return { legArgs: base, isFinalLeg: true };
   if (args.to) {
     const dx = args.to.x - cur.x, dy = args.to.y - cur.y, dz = args.to.z - cur.z, dh = Math.hypot(dx, dz);
-    if (Math.abs(dy) > VERTICAL_SEGMENT_TRIGGER || dh > HORIZONTAL_SEGMENT_TRIGGER) {
-      const steps = Math.max(Math.abs(dy) > VERTICAL_SEGMENT_TRIGGER ? Math.ceil(Math.abs(dy) / VERTICAL_RELAY_STEP) : 1, dh > HORIZONTAL_SEGMENT_TRIGGER ? Math.ceil(dh / HORIZONTAL_RELAY_STEP) : 1);
+    if (Math.abs(dy) > VERTICAL_SEGMENT_TRIGGER || dh > hTrigger) {
+      const steps = Math.max(Math.abs(dy) > VERTICAL_SEGMENT_TRIGGER ? Math.ceil(Math.abs(dy) / VERTICAL_RELAY_STEP) : 1, dh > hTrigger ? Math.ceil(dh / hStep) : 1);
       const raw = { x: Number((cur.x + dx / steps).toFixed(2)), y: Math.round(cur.y + dy / steps), z: Number((cur.z + dz / steps).toFixed(2)) };
       return { legArgs: { ...base, to: snapRelayToStandable(terrain, raw, cur, args.to), range: Math.max(args.range ?? 1.5, 2.5) }, isFinalLeg: false };
     }
   } else if (args.level) {
     const dy = args.level.y - cur.y, near = args.level.near, dh = near ? Math.hypot(near.x - cur.x, near.z - cur.z) : 0;
-    if (Math.abs(dy) > VERTICAL_SEGMENT_TRIGGER || dh > HORIZONTAL_SEGMENT_TRIGGER) {
-      const steps = Math.max(Math.abs(dy) > VERTICAL_SEGMENT_TRIGGER ? Math.ceil(Math.abs(dy) / VERTICAL_RELAY_STEP) : 1, dh > HORIZONTAL_SEGMENT_TRIGGER ? Math.ceil(dh / HORIZONTAL_RELAY_STEP) : 1);
+    if (Math.abs(dy) > VERTICAL_SEGMENT_TRIGGER || dh > hTrigger) {
+      const steps = Math.max(Math.abs(dy) > VERTICAL_SEGMENT_TRIGGER ? Math.ceil(Math.abs(dy) / VERTICAL_RELAY_STEP) : 1, dh > hTrigger ? Math.ceil(dh / hStep) : 1);
       const relayY = Math.round(cur.y + dy / steps);
       const relayNear = near ? snapRelayToStandable(terrain, { x: Number((cur.x + (near.x - cur.x) / steps).toFixed(2)), y: relayY, z: Number((cur.z + (near.z - cur.z) / steps).toFixed(2)) }, cur, near) : undefined;
       return { legArgs: { ...base, level: { ...args.level, y: relayNear ? relayNear.y : relayY, ...(relayNear ? { near: relayNear } : {}), range: Math.max(args.level.range ?? args.range ?? 1.5, 3) } }, isFinalLeg: false };
     }
   } else if (args.overland) {
     const dx = args.overland.x - cur.x, dz = args.overland.z - cur.z, dh = Math.hypot(dx, dz);
-    if (dh > HORIZONTAL_SEGMENT_TRIGGER) {
-      const steps = Math.ceil(dh / HORIZONTAL_RELAY_STEP);
+    if (dh > hTrigger) {
+      const steps = Math.ceil(dh / hStep);
       return { legArgs: { ...base, overland: { ...args.overland, x: Number((cur.x + dx / steps).toFixed(2)), z: Number((cur.z + dz / steps).toFixed(2)), range: Math.max(args.overland.range ?? args.range ?? 1.5, 3) } }, isFinalLeg: false };
     }
   } else if (args.surface) {
@@ -208,16 +231,34 @@ export class JourneyOrchestrator {
     };
     const oscillation = new GlobalOscillationWatchdog({ maxStagnantRounds: 4 });
     const recentVisits = new Map<string, number>(), memory = this.memory ?? new TripMemory({ now: this.now });
-    let lastRes: JourneyLegResult | null = null, bestMetric = metricFor(startPos), stagnantLegs = 0;
+    let lastRes: JourneyLegResult | null = null, bestMetric = metricFor(startPos), stagnantLegs = 0, replans = 0;
     if (startPos) oscillation.record(startPos, bestMetric, 0);
+    const destSummary = targetPos ? { x: targetPos.x, y: targetY, z: targetPos.z } : null;
+    const checkLegBoundary = (legIndex: number, pos: JourneyVec3Like | null | undefined, reason?: string): boolean => {
+      if (typeof ctx.onLegBoundary !== 'function' || !pos) return false;
+      return ctx.onLegBoundary({
+        legIndex,
+        pos,
+        originPos: startPos ?? null,
+        destinationPos: destSummary,
+        edits: { ...totalEdits },
+        replans,
+        remainingMs: Math.max(0, deadlineMs - effectiveNow()),
+        ...(reason ? { reason } : {}),
+      }) === 'yield_for_detour';
+    };
 
-    for (let leg = 0; leg < MAX_LEGS; leg++) {
+    const hasBoundary = typeof ctx.onLegBoundary === 'function';
+    const maxLegs = hasBoundary ? ENROUTE_MAX_LEGS : MAX_LEGS;
+    const hTrigger = hasBoundary ? ENROUTE_HORIZONTAL_SEGMENT_TRIGGER : HORIZONTAL_SEGMENT_TRIGGER;
+    const hStep = hasBoundary ? ENROUTE_HORIZONTAL_RELAY_STEP : HORIZONTAL_RELAY_STEP;
+    for (let leg = 0; leg < maxLegs; leg++) {
       const effectsNow = lastRes?.effects === 'unknown' ? 'unknown' : (totalEdits.broken || totalEdits.placed || totalEdits.opened ? 'partial' : 'confirmed');
       if (interrupted()) return wrap(lastRes, { reached: false, reason: 'interrupted', pos: this.getPos() ?? lastRes?.pos ?? startPos, effects: effectsNow });
       const remMs = deadlineMs - effectiveNow();
       if (leg > 0 && remMs < 1000) return wrap(lastRes, { reached: false, reason: 'move_timeout', pos: this.getPos() ?? lastRes?.pos ?? startPos, effects: effectsNow });
       const cur = this.getPos() ?? startPos;
-      const { legArgs, isFinalLeg } = buildRelayLeg(args, cur, this.getTerrain(), Math.max(0, maxBreakTotal - totalEdits.broken), Math.max(0, maxPlaceTotal - totalEdits.placed));
+      const { legArgs, isFinalLeg } = buildRelayLeg(args, cur, this.getTerrain(), Math.max(0, maxBreakTotal - totalEdits.broken), Math.max(0, maxPlaceTotal - totalEdits.placed), hTrigger, hStep);
       const legTimeoutMs = isFinalLeg ? Math.max(1, Math.floor(remMs)) : Math.min(Math.max(1, Math.floor(remMs)), 25_000);
       const legStart = this.now(), extBefore = this.getPausedMs();
       const r = await this.runLeg(legArgs, { timeoutMs: legTimeoutMs, isFinalLeg, legIndex: leg, oscillation, recentVisits, memory });
@@ -233,7 +274,11 @@ export class JourneyOrchestrator {
       if (proof.isUnknown) return wrap(r, { reached: false, effects: 'unknown' });
       if (isFinalLeg && r?.reached) return wrap(r, { effects: 'confirmed' });
       if (interrupted()) return wrap(r, { reached: false, reason: 'interrupted', pos: this.getPos() ?? r?.pos ?? cur, effects: hasTotalEdits() ? 'partial' : 'confirmed' });
-      if (isReflexPause) { if (++reflexPauseCount <= MAX_REFLEX_PAUSES) { leg--; continue; } return wrap(r); }
+      if (isReflexPause) {
+        replans++;
+        if (++reflexPauseCount <= MAX_REFLEX_PAUSES) { leg--; continue; }
+        return wrap(r);
+      }
       const afterPos = r?.pos ?? this.getPos() ?? cur, curMetric = metricFor(afterPos);
       if (oscillation.record(afterPos, curMetric, totalEdits.broken + totalEdits.placed + totalEdits.opened).oscillating) {
         return wrap(r, { reached: false, reason: 'oscillation_loop', diagnosis: { ...(r?.diagnosis ?? {}), code: 'oscillation_loop' }, pos: afterPos });
@@ -244,8 +289,12 @@ export class JourneyOrchestrator {
       if (!r?.reached) {
         // Never blindly retry `no_path` or zero-progress failures; only continue after tangible progress on budget/stuck.
         if (!((r?.reason === 'search_budget' || r?.reason === 'stuck') && (progressed || madeEdits) && stagnantLegs < 2)) return wrap(r);
+        replans++;
       } else if (!isFinalLeg && !progressed && stagnantLegs >= 2) {
         return wrap(r, { reached: false, reason: 'no_progress' });
+      }
+      if (checkLegBoundary(leg, afterPos, r?.reason)) {
+        return wrap(r, { reached: false, reason: 'enroute_detour_yield', pos: afterPos, effects: hasTotalEdits() ? 'partial' : 'confirmed' });
       }
     }
     return wrap(lastRes, { reached: false, reason: lastRes?.reason ?? 'search_budget', pos: this.getPos() ?? lastRes?.pos ?? startPos });

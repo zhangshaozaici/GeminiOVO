@@ -70,11 +70,26 @@ export async function executeUse(
     const terrain = rawTerrainOf(driver);
     const useAuthCache = new Set<string>();
     const writeAuthCache = new Set<string>();
+    const isSneakSuppressingBlock = (): boolean => {
+      if (posture !== 'sneak') return false;
+      const mainSlot = handSlot(bot);
+      const mainName = (mainSlot != null ? driver.ledger?.item(mainSlot)?.name : null) ?? bot.heldItem?.name ?? null;
+      const offName = driver.ledger?.item(OFFHAND_SLOT)?.name ?? bot.inventory?.slots?.[OFFHAND_SLOT]?.name ?? null;
+      return Boolean(mainName || offName);
+    };
     const authUse: UseState['authUse'] = (cells, opts = {}) =>
-      authorizeCells(driver, policy, profileName, dimension, cells, { ...opts, skipCache: opts.skipCache === true, cache: useAuthCache });
+      authorizeCells(driver, policy, profileName, dimension, cells, {
+        ...opts,
+        terrain,
+        posture,
+        sneakSuppressesBlock: isSneakSuppressingBlock(),
+        skipCache: opts.skipCache === true,
+        cache: useAuthCache,
+      });
     const authWrite: UseState['authWrite'] = (cells, opts = {}) =>
       authorizeWriteCells(driver, policy, profileName, dimension, terrain, cells, {
         ...opts,
+        skipCache: opts.skipCache === true,
         useCache: useAuthCache,
         writeCache: writeAuthCache,
       });

@@ -168,6 +168,8 @@ export function planDrowningEscape(driver: MineflayerDriverHost, motion: ReflexL
     stopLatch: driver.stopLatch,
     blockPolicy: driver.navigationPort?.blockPolicy ?? driver.blockPolicy,
     isProtectedCell: (p: Vec3Like, dim?: string) => driver.isProtectedCell(p, dim),
+    canAuthorizeDigCell: (p: Vec3Like) => canAuthorizeWriteCell(driver, 'dig', p, bot),
+    canAuthorizePlaceCell: (p: Vec3Like) => canAuthorizeWriteCell(driver, 'place', p, bot),
     worldProfile: driver.navigationPort?.profile ?? driver.profile.name,
     dimension: bot.game?.dimension ?? driver.session?.dimension ?? 'overworld',
     mcData: bot.registry ?? driver.data,
@@ -175,7 +177,12 @@ export function planDrowningEscape(driver: MineflayerDriverHost, motion: ReflexL
   });
 }
 
-function canAuthorizeDigCell(driver: MineflayerDriverHost, pos: Vec3Like, bot: ReflexBotLike = driver.bot): boolean {
+function canAuthorizeWriteCell(
+  driver: MineflayerDriverHost,
+  action: 'dig' | 'place',
+  pos: Vec3Like,
+  bot: ReflexBotLike = driver.bot,
+): boolean {
   const c: Vec3Like = cell(pos);
   const dim = bot?.game?.dimension ?? driver.session?.dimension ?? 'overworld';
   if (driver.isProtectedCell(c, dim)) return false;
@@ -187,11 +194,15 @@ function canAuthorizeDigCell(driver: MineflayerDriverHost, pos: Vec3Like, bot: R
       ? (driver.navigationPort?.profile ?? driver.profile.name)
       : driver.profile.name;
     if (typeof policy.checkWrite === 'function') {
-      const v = policy.checkWrite({ action: 'dig', worldProfile, dimension: dim, pos: c, isTargetEmpty: false });
+      const v = policy.checkWrite({ action, worldProfile, dimension: dim, pos: c, isTargetEmpty: action === 'place' });
       if (!v?.allowed) return false;
     }
   }
   return true;
+}
+
+function canAuthorizeDigCell(driver: MineflayerDriverHost, pos: Vec3Like, bot: ReflexBotLike = driver.bot): boolean {
+  return canAuthorizeWriteCell(driver, 'dig', pos, bot);
 }
 
 export function computeVitalExits(

@@ -1,23 +1,40 @@
 import { CONNECTION_STATES as C } from '../contracts/index.js';
 import { resolveWorldKey, type MemoryStore } from './memory-store.js';
+import type { SharedMemoryStore } from './shared-memory-store.js';
+import type { SharedMemoryRecallController } from './chat/shared-memory-recall.js';
+import { handleSharedMemoryCall } from './shared-memory-tool.js';
 import { classifyOwnerOrder } from './chat/intent-classifier.js';
 import { safeBodyDimension } from './body-accessors.js';
 import { bad } from './receipt-projector.js';
 import type { DaemonRuntimeView } from './daemon-host.js';
+import type { OwnerProposalManager, OwnerProposalRecord } from './owner-proposals.js';
 import type { ProjectManager } from './project-manager.js';
+import type { SmeltWatchManager } from './smelt-watch.js';
+import {
+  activeWorldScope,
+  handleMarkHomeProposal,
+  handleProtectionMemoryAction,
+  isContainerAccessDeniedInWorld,
+} from './protection-tool-handler.js';
+
+export { activeWorldScope };
+import type { WorldProtectionStore } from './world-protection-store.js';
 import {
   asNumber,
   asRecord,
   asString,
   getErrorMessage,
   type DaemonEventRecord,
+  type OwnerRegistryLike,
   type ProfileMetaLike,
   type UnknownRecord,
 } from './types.js';
 
 export interface MemoryToolContext extends DaemonRuntimeView {
+  getOwners?: () => OwnerRegistryLike | null | undefined;
   getProfile: () => string | null | undefined;
   getProfileMeta: (profile: string | null | undefined) => ProfileMetaLike | null | undefined;
+  activeWorldKey?: (profile?: unknown, explicit?: string | null) => string;
   isClosed: () => boolean;
   isDisconnecting: () => boolean;
   getController: () => string | null;
@@ -28,7 +45,14 @@ export interface MemoryToolContext extends DaemonRuntimeView {
   /** @deprecated Prefer `hasRepliedQuery`; retained for backward compatibility with direct MemoryToolContext callers. */
   repliedQuerySeqs?: Set<number>;
   memoryStore: MemoryStore;
+  sharedMemoryStore?: SharedMemoryStore;
+  sharedMemoryRecall?: SharedMemoryRecallController;
   projectManager: ProjectManager;
+  smeltWatch?: SmeltWatchManager;
+  ownerProposals?: OwnerProposalManager;
+  worldProtectionStore?: WorldProtectionStore;
+  onOwnerActivity?: (ownerKey: string, ownerName: string | null) => void;
+  onEnrouteProposalConfirmed?: (proposal: OwnerProposalRecord, ownerName: string | null) => void;
   syncProfileAnchorsAndPolicy: (profile: string) => void;
 }
 
@@ -54,11 +78,25 @@ export function activeWorldKey(
 
 export function handleContainerObserved(ctx: MemoryToolContext, pkt: UnknownRecord = {}): void {
   if (ctx.isClosed() || ctx.isDisconnecting()) return;
-  if (pkt.epoch !== undefined && pkt.epoch !== ctx.getEpoch()) return;
+  const obsEpoch = ctx.getEpoch();
+  const obsProfile = ctx.getProfile();
+  if (!obsProfile) return;
+  if (pkt.epoch !== undefined && pkt.epoch !== obsEpoch) return;
   const pos = pkt.canonicalPos ?? pkt.pos;
   if (!pos) return;
   const worldKey = activeWorldKey(ctx);
+  const protScope = activeWorldScope(ctx, obsProfile);
+  if (protScope.ambiguous) return;
   const dimension = asString(pkt.dimension) ?? safeBodyDimension(ctx.getBody()) ?? 'overworld';
+  const protLoadStatus = protScope.verified
+    ? ctx.worldProtectionStore?.getWorldLoadStatus(protScope.worldKey).status
+    : undefined;
+  if (
+    protLoadStatus !== 'unloaded' &&
+    isContainerAccessDeniedInWorld(ctx, { profile: obsProfile, dimension, pos, partnerPos: pkt.partnerPos ?? null })
+  ) {
+    return;
+  }
   const snapshotArgs = {
     worldKey,
     dimension,
@@ -70,9 +108,23 @@ export function handleContainerObserved(ctx: MemoryToolContext, pkt: UnknownReco
     updatedAt: asNumber(pkt.updatedAt) ?? Date.now(),
     stale: Boolean(pkt.stale),
   };
-  Promise.resolve(ctx.memoryStore.loadWorld(worldKey))
+  Promise.all([
+    ctx.memoryStore.loadWorld(worldKey),
+    protScope.verified && ctx.worldProtectionStore
+      ? ctx.worldProtectionStore.loadWorld(protScope.worldKey)
+      : Promise.resolve([]),
+  ])
     .then(() => {
-      if (ctx.isClosed()) return;
+      if (
+        ctx.isClosed() ||
+        ctx.isDisconnecting() ||
+        ctx.getEpoch() !== obsEpoch ||
+        ctx.getProfile() !== obsProfile ||
+        activeWorldKey(ctx) !== worldKey
+      ) {
+        return;
+      }
+      if (isContainerAccessDeniedInWorld(ctx, { profile: obsProfile, dimension, pos, partnerPos: pkt.partnerPos ?? null })) return;
       ctx.memoryStore.syncContainerSnapshot(snapshotArgs);
     })
     .catch((err: unknown) => {
@@ -84,6 +136,9 @@ export function syncLiveContainersToMemory(
   ctx: MemoryToolContext,
   worldKey: string = activeWorldKey(ctx),
 ): void {
+  if (ctx.isClosed() || ctx.isDisconnecting() || ctx.getState() !== C.READY) return;
+  if (worldKey !== activeWorldKey(ctx)) return;
+  const activeProfile = ctx.getProfile();
   const body = ctx.getBody();
   let records: unknown = null;
   try {
@@ -98,11 +153,17 @@ export function syncLiveContainersToMemory(
     for (const rawRec of Array.isArray(records) ? records : []) {
       const rec = asRecord(rawRec);
       if (!rec) continue;
+      const recDim = asString(rec.dimension) ?? fallbackDim;
+      const recPos = rec.canonicalPos ?? rec.pos;
+      const recPartner = rec.partnerPos ?? null;
+      if (isContainerAccessDeniedInWorld(ctx, { profile: activeProfile, dimension: recDim, pos: recPos, partnerPos: recPartner })) {
+        continue;
+      }
       ctx.memoryStore.syncContainerSnapshot({
         worldKey,
-        dimension: asString(rec.dimension) ?? fallbackDim,
-        pos: rec.canonicalPos ?? rec.pos,
-        partnerPos: rec.partnerPos ?? null,
+        dimension: recDim,
+        pos: recPos,
+        partnerPos: recPartner,
         title: asString(rec.title) ?? null,
         containerType: asString(rec.containerType) ?? null,
         slots: Array.isArray(rec.slots) ? rec.slots : [],
@@ -141,6 +202,7 @@ export function checkProjectWait(ctx: MemoryToolContext, chatEvent: DaemonEventR
       snapshot = ctx.getBody()?.snapshot?.() ?? null;
     } catch { /* ignore: body may be mid-disconnect while evaluating project wait */ }
   }
+  ctx.smeltWatch?.evaluateDueWatches();
   return ctx.projectManager.evaluateWait({
     worldKey: activeWorldKey(ctx),
     snapshot,
@@ -153,12 +215,14 @@ export async function handleMemoryCall(
   ctx: MemoryToolContext,
   args: UnknownRecord = {},
 ): Promise<unknown> {
+  const startEpoch = typeof ctx.getEpoch === 'function' ? ctx.getEpoch() : 0;
   const currentProfile = ctx.getProfile();
   const profile =
     typeof args.profile === 'string' && args.profile.trim()
       ? args.profile.trim()
       : (currentProfile ?? 'local');
-  const worldKey = activeWorldKey(ctx, profile, asString(args.world_key) ?? null);
+  const explicitWorldKey = asString(args.world_key) ?? null;
+  const worldKey = activeWorldKey(ctx, profile, explicitWorldKey);
   const { action } = args;
 
   if (action === 'knowledge_search') {
@@ -212,18 +276,54 @@ export async function handleMemoryCall(
     };
   }
 
-  await ctx.memoryStore.load({ worldKey, profile });
-  const body = ctx.getBody();
-  const liveDim = safeBodyDimension(body);
-  const isReady = ctx.getState() === C.READY;
+  if (action === 'world_get' || action === 'recall') {
+    if (action === 'recall' && asString(args.scope) === 'shared') {
+      return handleSharedMemoryCall(ctx, 'recall', args, profile);
+    }
+    const protScope = activeWorldScope(ctx, profile, explicitWorldKey);
+    await Promise.all([
+      ctx.memoryStore.load({ worldKey, profile }),
+      protScope.verified && ctx.worldProtectionStore
+        ? ctx.worldProtectionStore.loadWorld(protScope.worldKey)
+        : Promise.resolve([]),
+    ]);
+    const bodyNow = ctx.getBody();
+    const liveDimNow = safeBodyDimension(bodyNow);
+    const stillSameActive =
+      !explicitWorldKey &&
+      ctx.getState() === C.READY &&
+      !ctx.isClosed() &&
+      !ctx.isDisconnecting() &&
+      ctx.getEpoch() === startEpoch &&
+      Boolean(currentProfile) &&
+      ctx.getProfile() === currentProfile &&
+      profile === currentProfile;
 
-  if (action === 'world_get') {
-    if (isReady) syncLiveContainersToMemory(ctx, worldKey);
-    return ctx.memoryStore.worldGet({ worldKey, dimension: asString(args.dimension) ?? liveDim });
-  }
-  if (action === 'recall') {
-    if (isReady) syncLiveContainersToMemory(ctx, worldKey);
-    return ctx.memoryStore.recall({
+    if (action === 'world_get') {
+      if (stillSameActive) syncLiveContainersToMemory(ctx, worldKey);
+      const res = ctx.memoryStore.worldGet({
+        worldKey,
+        dimension: asString(args.dimension) ?? (stillSameActive ? liveDimNow : null),
+      });
+      if (Array.isArray(res.containers)) {
+        res.containers = res.containers.filter((raw) => {
+          const rec = asRecord(raw);
+          if (!rec) return false;
+          const dim = asString(rec.dimension) ?? (stillSameActive ? liveDimNow : null) ?? 'overworld';
+          return !isContainerAccessDeniedInWorld(ctx, {
+            profile,
+            worldKey: explicitWorldKey,
+            dimension: dim,
+            pos: rec.pos,
+            partnerPos: rec.partnerPos ?? null,
+          });
+        });
+      }
+      return res;
+    }
+
+    if (stillSameActive) syncLiveContainersToMemory(ctx, worldKey);
+    const res = ctx.memoryStore.recall({
       worldKey,
       profile,
       scope: asString(args.scope) ?? 'all',
@@ -232,8 +332,32 @@ export async function handleMemoryCall(
       dimension: asString(args.dimension) ?? null,
       limit: asNumber(args.limit) ?? 20,
     });
+    const worldRec = asRecord(res.world);
+    if (worldRec && Array.isArray(worldRec.containers)) {
+      worldRec.containers = worldRec.containers.filter((raw) => {
+        const rec = asRecord(raw);
+        if (!rec) return false;
+        const dim = asString(rec.dimension) ?? (stillSameActive ? liveDimNow : null) ?? 'overworld';
+        return !isContainerAccessDeniedInWorld(ctx, {
+          profile,
+          worldKey: explicitWorldKey,
+          dimension: dim,
+          pos: rec.pos,
+          partnerPos: rec.partnerPos ?? null,
+        });
+      });
+    }
+    return res;
   }
+
+  await ctx.memoryStore.load({ worldKey, profile });
+  const body = ctx.getBody();
+  const liveDim = safeBodyDimension(body);
+  const isReady = ctx.getState() === C.READY;
   if (action === 'remember') {
+    if (asString(args.scope) === 'shared') {
+      return handleSharedMemoryCall(ctx, 'remember', args, profile);
+    }
     return ctx.memoryStore.remember({
       worldKey,
       profile,
@@ -248,6 +372,9 @@ export async function handleMemoryCall(
     });
   }
   if (action === 'forget') {
+    if (asString(args.scope) === 'shared') {
+      return handleSharedMemoryCall(ctx, 'forget', args, profile);
+    }
     return ctx.memoryStore.forget({
       worldKey,
       profile,
@@ -265,10 +392,15 @@ export async function handleMemoryCall(
       dimension: asString(args.dimension) ?? liveDim ?? 'overworld',
       meta: asRecord(args.meta) ?? null,
     });
-    if (currentProfile && (args.kind === 'home' || args.id === 'home' || args.key === 'home')) {
-      ctx.syncProfileAnchorsAndPolicy(currentProfile);
+    if (args.kind === 'home' || args.id === 'home' || args.key === 'home') {
+      if (currentProfile) ctx.syncProfileAnchorsAndPolicy(currentProfile);
+      const protectionProposal = handleMarkHomeProposal(ctx, args);
+      return { ...res, protection_proposal: protectionProposal };
     }
     return res;
+  }
+  if (action === 'protection') {
+    return handleProtectionMemoryAction(ctx, args);
   }
   if (action === 'project_set') {
     return ctx.projectManager.setProject({
@@ -281,7 +413,14 @@ export async function handleMemoryCall(
   }
   if (action === 'project_status') {
     const snapshot = isReady ? (() => { try { return body?.snapshot?.() ?? null; } catch { return null; } })() : null;
-    return ctx.projectManager.getStatus({ worldKey, snapshot });
+    ctx.smeltWatch?.evaluateDueWatches();
+    const watchView = ctx.smeltWatch?.listStatusWatches(worldKey) ?? { watches: [], omittedCompletedCount: 0 };
+    const status = ctx.projectManager.getStatus({ worldKey, snapshot });
+    return {
+      ...status,
+      ...(watchView.watches.length ? { smeltWatches: watchView.watches } : {}),
+      ...(watchView.omittedCompletedCount > 0 ? { smeltWatchesOmitted: watchView.omittedCompletedCount } : {}),
+    };
   }
   if (action === 'set_wait') {
     const snapshot = isReady ? (() => { try { return body?.snapshot?.() ?? null; } catch { return null; } })() : null;

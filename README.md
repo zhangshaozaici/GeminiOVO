@@ -4,7 +4,7 @@
 
 [English](README_EN.md) · [**简体中文**](README.md)
 
-![Version](https://img.shields.io/badge/version-v1.1.0-38D39F?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.2.0-38D39F?style=flat-square)
 ![Minecraft](https://img.shields.io/badge/Minecraft-Java%201.20.1-62B47A?style=flat-square)
 ![Node.js](https://img.shields.io/badge/Node.js-22.17%2B%20%7C%2024.4%2B-56CCF2?style=flat-square)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
@@ -27,10 +27,10 @@ GeminiOVO 让你正在用的 AI 客户端以另一名玩家的身份进入 **Min
 
 ### 从发布包安装
 
-已有 Node.js 和 npm 时，可以从 [GitHub Releases](https://github.com/zhangshaozaici/GeminiOVO/releases) 安装编译好的 1.1.0。推荐使用最新的 Node.js 24 补丁版。以下以 Codex 为例，把 `MC_NAME` 换成你的游戏名。
+已有 Node.js 和 npm 时，可以从 [GitHub Releases](https://github.com/zhangshaozaici/GeminiOVO/releases) 安装编译好的 1.2.0。推荐使用最新的 Node.js 24 补丁版。以下以 Codex 为例，把 `MC_NAME` 换成你的游戏名。
 
 ```bash
-npm install --global https://github.com/zhangshaozaici/GeminiOVO/releases/download/v1.1.0/gemini-ovo-1.1.0.tgz
+npm install --global https://github.com/zhangshaozaici/GeminiOVO/releases/download/v1.2.0/gemini-ovo-1.2.0.tgz
 gemini-ovo setup --owner MC_NAME --client codex --apply
 gemini-ovo doctor --client codex --no-lan
 ```

@@ -9,11 +9,14 @@ import {
   ContractError,
   isValidPoint,
 } from '../../contracts/index.js';
-import { safeHandItem } from '../body-accessors.js';
+import { safeBodyDimension, safeHandItem } from '../body-accessors.js';
 import type { DaemonExecutionState } from '../daemon-host.js';
+import { buildActiveInterleaveSummary, collectPendingReconciliations } from '../interleave-scheduler.js';
 import type { FlightTraceCategory } from '../flight-recorder.js';
 import { checkProjectWait, type MemoryToolContext } from '../memory-tool-handler.js';
+import { handleOwnerSharedMemoryMessage, handleProactiveLocationEvent } from '../chat/shared-memory-chat.js';
 import { classifyOwnerOrder } from '../owner-chat.js';
+import { handleOwnerProposalChat } from '../protection-tool-handler.js';
 import { bad, capabilities, listPlaybookSummaries } from '../receipt-projector.js';
 import { RuntimeStateTracker } from '../runtime-state-tracker.js';
 import {
@@ -31,6 +34,7 @@ import {
   type TacticalFrameLike,
   type UnknownRecord,
 } from '../types.js';
+import { UnresolvedWriteLedger, lookupUnresolvedRecovery, pruneCompletedJobs, pruneRequestCache } from '../unresolved-writes.js';
 import type { SupportServices } from './support-wiring.js';
 
 const MAX_COMPLETED_JOBS = 200;
@@ -82,6 +86,8 @@ export interface StateSyncHost {
   profileHints: () => UnknownRecord;
   activeWorldKey: () => string;
   listQueuedJobs: () => UnknownRecord[];
+  getActiveDetour?: () => UnknownRecord | null;
+  listSessionTodos?: () => UnknownRecord[];
   wakeAdmissionWaiters: () => void;
   executeLocalOwnerHalt: (event: DaemonEventRecord | UnknownRecord | null | undefined, msg?: UnknownRecord) => number;
   pauseQueue: (reason: string, opts?: { querySeq?: number | null }) => boolean;
@@ -98,6 +104,7 @@ export class StateSyncController {
   readonly ackedReceiptsBySource = new Map<string, Map<string, number>>();
   readonly ackedQueryWatermarkBySource = new Map<string, { watermark: number; seqs: Set<number> }>();
   readonly requests = new Map<string, { signature: string; value: unknown; job?: JobRecord }>();
+  readonly unresolvedWrites = new UnresolvedWriteLedger();
   readonly trackers = new Map<string, RuntimeStateTracker>();
   readonly processedAfter = new Map<string, number>();
   readonly discardedDropIds = new Map<unknown, unknown>();
@@ -263,9 +270,14 @@ export class StateSyncController {
   }
 
   hasRequest(id: string): boolean {
-    return this.requests.has(id);
+    return this.requests.has(id) || this.unresolvedWrites.hasRequest(id);
   }
 
+  getRequestSignature(id: string): string | null {
+    return this.requests.get(id)?.signature ?? this.unresolvedWrites.getByRequest(id)?.signature ?? null;
+  }
+
+  isUnresolvedPoolFull(): boolean { return this.unresolvedWrites.isAtCapacity(); }
   metricsSnapshot(opts: UnknownRecord = {}): UnknownRecord {
     const { services } = this.host;
     const snap = services.metrics.snapshot({
@@ -300,7 +312,11 @@ export class StateSyncController {
     const { execState, services } = this.host;
     if (jobId !== undefined) {
       const job = execState.jobs.get(jobId);
-      if (!job) bad('Unknown job_id.');
+      if (!job) {
+        const unresolved = this.unresolvedWrites.getByJobId(jobId);
+        if (unresolved) return structuredClone((desktopCompact ? unresolved.compactReceipt : unresolved.receipt) ?? unresolved.receipt);
+        bad('Unknown job_id.');
+      }
       if (job.queued && !job.receipt) {
         const pos = execState.jobQueue.findIndex((e) => e.job === job) + 1;
         return {
@@ -324,10 +340,26 @@ export class StateSyncController {
       return (desktopCompact ? job.compactReceipt : job.receipt) ?? job.receipt;
     }
     const lastDeathHint = this.host.getState() !== C.OFFLINE ? this.compactRuntimeSnapshot()?.lastDeathHint : null;
+    const activeWorldKey = this.host.activeWorldKey();
     let retainedPaused = 0;
     for (const p of execState.plans.values()) {
+      if (p.worldKey && p.worldKey !== activeWorldKey) continue;
       if (p.state === P.NEEDS_ATTENTION || p.state === P.OWNER_HOLD) retainedPaused++;
     }
+    services.smeltWatch.evaluateDueWatches();
+    const { watches: smeltWatches, omittedCompletedCount: smeltWatchesOmitted } =
+      services.smeltWatch.listStatusWatches(this.host.activeWorldKey());
+    const activeInterleave = buildActiveInterleaveSummary(execState.active);
+    const activeDetour = this.host.getActiveDetour?.() ?? null;
+    const sessionTodos = this.host.listSessionTodos?.() ?? [];
+    if (this.unresolvedWrites.size && !execState.active && this.host.getState() === C.READY &&
+        !services.arbiter.dirty && !services.arbiter.hasActiveWriteFence(null)) {
+      const dimension = safeBodyDimension(this.host.getBody());
+      if (dimension) this.unresolvedWrites.settleWindowTransfers(null, activeWorldKey, dimension, this.host.getEpoch());
+    }
+    const pendingReconciliations = collectPendingReconciliations(
+      execState, services.smeltWatch, this.host.activeWorldKey(), this.unresolvedWrites,
+    );
     const out: UnknownRecord = {
       daemon_instance_id: this.host.instanceId,
       protocol_version: PROTOCOL_VERSION,
@@ -345,6 +377,12 @@ export class StateSyncController {
       queued_jobs: this.host.listQueuedJobs(),
       ...(retainedPaused > 0 ? { retained_paused_plans: retainedPaused } : {}),
       ...(retainedPaused >= 16 ? { paused_plan_warning: `${retainedPaused} paused plans retained; call stop({ plan_id }) to clear stale plans.` } : {}),
+      ...(smeltWatches.length > 0 ? { smelt_watches: smeltWatches } : {}),
+      ...(smeltWatchesOmitted > 0 ? { smelt_watches_omitted: smeltWatchesOmitted } : {}),
+      ...(activeInterleave ? { active_interleave: activeInterleave } : {}),
+      ...(activeDetour ? { active_detour: activeDetour } : {}),
+      ...(sessionTodos.length > 0 ? { session_todos: sessionTodos } : {}),
+      ...(pendingReconciliations.length > 0 ? { pending_reconciliations: pendingReconciliations } : {}),
       turn: this.turnSummary(),
       active_action: services.arbiter.lease?.action ?? null,
       body_dirty: services.arbiter.dirty,
@@ -500,54 +538,34 @@ export class StateSyncController {
   once<T>(id: string, signature: string, fn: () => T, onReuse?: () => void): T {
     const previous = this.requests.get(id);
     if (previous) {
-      if (previous.signature !== signature) {
-        throw new ContractError(E.REQUEST_CONFLICT, 'request_id previously used with different arguments.');
-      }
+      if (previous.signature !== signature) throw new ContractError(E.REQUEST_CONFLICT, 'request_id previously used with different arguments.');
+      lookupUnresolvedRecovery(this.unresolvedWrites, id, signature, this.host.activeWorldKey());
       onReuse?.();
       return previous.value as T;
     }
+    const recovered = lookupUnresolvedRecovery(this.unresolvedWrites, id, signature, this.host.activeWorldKey());
+    if (recovered) { onReuse?.(); const val: unknown = recovered; return val as T; }
     const value = fn();
     const entry: { signature: string; value: unknown; job?: JobRecord } = { signature, value };
     this.requests.set(id, entry);
-    if (this.requests.size > MAX_REQUESTS) {
-      const active = this.host.execState.active;
-      for (const [key, req] of this.requests) {
-        if (this.requests.size <= MAX_REQUESTS) break;
-        const reqVal = asRecord(req.value);
-        if (req.value === active || (active && req.job === active) || reqVal?.queued || req.job?.queued) {
-          continue;
-        }
-        this.requests.delete(key);
-      }
-    }
+    pruneRequestCache(this.requests, {
+      active: this.host.execState.active,
+      maxRequests: MAX_REQUESTS,
+    });
     if (value && typeof value === 'object' && 'then' in value && typeof (value as { then?: unknown }).then === 'function') {
       Promise.resolve(value).then(
-        (res) => {
-          if (res && typeof res === 'object' && 'id' in res) entry.job = res as JobRecord;
-        },
-        () => {
-          if (this.requests.get(id) === entry) this.requests.delete(id);
-        },
+        (res) => { if (res && typeof res === 'object' && 'id' in res) entry.job = res as JobRecord; },
+        () => { if (this.requests.get(id) === entry) this.requests.delete(id); },
       );
     }
     return value;
   }
 
   pruneJobs(): void {
-    const { jobs, active } = this.host.execState;
-    let excess = 0;
-    for (const job of jobs.values()) {
-      if (job !== active && job.receipt) excess++;
-    }
-    excess -= MAX_COMPLETED_JOBS;
-    if (excess <= 0) return;
-    for (const [id, job] of jobs) {
-      if (excess <= 0) break;
-      if (job !== active && job.receipt) {
-        jobs.delete(id);
-        excess--;
-      }
-    }
+    pruneCompletedJobs(this.host.execState.jobs, {
+      active: this.host.execState.active,
+      maxCompleted: MAX_COMPLETED_JOBS,
+    });
   }
 
   finalizeCombatTrack(track: CombatTrack | null, resOrErr: unknown = null, { checkHand = true }: { checkHand?: boolean } = {}): void {
@@ -617,7 +635,10 @@ export class StateSyncController {
     const epoch = this.host.getEpoch();
     if (pkt.epoch !== undefined && pkt.epoch !== epoch) return;
     const discarded = this.discardedDropIds.has(pkt.entityId) || pkt.recollected === true;
-    if (pkt.epoch === epoch && this.host.getState() === C.READY) this.host.services.ownerChat.handleDrop(pkt, { discarded });
+    if (pkt.epoch === epoch && this.host.getState() === C.READY) {
+      this.host.services.sharedMemoryCurator.handleDrop(pkt, { discarded });
+      this.host.services.ownerChat.handleDrop(pkt, { discarded });
+    }
     if (pkt.type === 'collect' && pkt.self !== false) {
       const count = typeof pkt.count === 'number' && Number.isFinite(pkt.count) && pkt.count > 0 ? pkt.count : 1;
       this.host.services.metrics.recordLootCollection({ dropCollected: count, dropEvents: 1 });
@@ -641,6 +662,7 @@ export class StateSyncController {
   handleServerInventory(pkt?: UnknownRecord): void {
     this.handleEquipmentChange();
     if (pkt?.epoch === this.host.getEpoch() && this.host.getState() === C.READY) {
+      this.host.services.sharedMemoryCurator.handleInventory();
       this.host.services.ownerChat.handleInventory();
       checkProjectWait(this.host.getMemoryCtx());
     }
@@ -701,25 +723,45 @@ export class StateSyncController {
       this.host.executeLocalOwnerHalt(event, safeMsg);
       return;
     }
+    const proposalRes = handleOwnerProposalChat(this.host.getMemoryCtx(), safeMsg, order);
     if (!order) {
       services.metrics.recordCompanionChat({
         kind: 'non_directive',
         duringJob: Boolean(execState.active && !execState.active.stopping && !execState.active.yieldRequested),
       });
     }
+    services.sharedMemoryCurator.handleOwnerChat(safeMsg);
     services.ownerChat.handleOwnerOffer(safeMsg);
     const prep = services.ownerChat.prepareOwnerQuery(safeMsg, { epoch: asNumber(msg.epoch), isSpawning: state === C.SPAWNING, order });
+    const sharedMemPatch = proposalRes?.handled
+      ? null
+      : handleOwnerSharedMemoryMessage({ msg: safeMsg, owners, memoryCtx: this.host.getMemoryCtx(), order });
+    const memHandled = Boolean(sharedMemPatch && ('memory_action' in sharedMemPatch || 'memory_recall' in sharedMemPatch));
+    const suppressDirective = Boolean(proposalRes?.handled || memHandled);
     const event = services.events.append('query', {
       name: msg.name,
       text,
       untrusted: true,
-      ...(order ? { owner_intent: order } : {}),
-      local_answered: false,
+      ...(order && !suppressDirective ? { owner_intent: order } : {}),
+      ...(proposalRes?.handled ? { proposal_outcome: proposalRes.outcome } : {}),
+      ...(sharedMemPatch ?? {}),
+      local_answered: Boolean(proposalRes?.handled),
     });
+    const surfacedRecall = asRecord(sharedMemPatch?.memory_recall);
+    if (surfacedRecall?.status === 'ok') {
+      const snips = Array.isArray(surfacedRecall.snippets) ? surfacedRecall.snippets : [];
+      const ids = snips.map((s) => asString(asRecord(s)?.id)).filter((id): id is string => Boolean(id));
+      this.host.getMemoryCtx().sharedMemoryRecall?.recordSurfacedRecallRef?.(event.seq, {
+        worldScopeKey: asString(surfacedRecall.world_scope_key) ?? null,
+        ownerKey: asString(surfacedRecall.owner_key) ?? null,
+        memoryIds: ids,
+        evidenceHashes: [],
+      });
+    }
     this.rememberChatReceivedAt(event.seq, event.at);
     services.ownerChat.afterQueryAppended(event, safeMsg, prep);
     if (!order) checkProjectWait(this.host.getMemoryCtx(), { name: msg.name, text });
-    if (order === 'directive') {
+    if (order === 'directive' && !suppressDirective) {
       this.host.wakeAdmissionWaiters();
       if (execState.jobQueue.length > 0 && !execState.queuePaused) {
         this.host.pauseQueue('owner_query_yield', { querySeq: event?.seq ?? null });
@@ -776,8 +818,13 @@ export class StateSyncController {
   handleNoise(evt: UnknownRecord = {}): void {
     const type = asString(evt.type) ?? 'environment';
     if (evt.epoch === this.host.getEpoch() && this.host.getState() === C.READY) {
+      if (type === 'location') {
+        handleProactiveLocationEvent(evt, this.host.getMemoryCtx());
+        return;
+      }
       this.host.services.events.append(type, { text: evt.text }, { noise: true, foldKey: type });
       this.host.services.ownerChat.handleEnvironment(evt);
+      handleProactiveLocationEvent(evt, this.host.getMemoryCtx());
       checkProjectWait(this.host.getMemoryCtx());
     }
   }
@@ -799,73 +846,45 @@ export class StateSyncController {
 
   handleBodyTrace(ev: UnknownRecord = {}): void {
     if (!ev || typeof ev.event !== 'string') return;
-    const activeJob = this.host.execState.active;
-    const activeLease = this.host.services.arbiter.lease;
+    const activeJob = this.host.execState.active, activeLease = this.host.services.arbiter.lease;
     const level = ev.level === 'error' || ev.level === 'warn' || ev.level === 'info' ? ev.level : 'info';
     this.host.services.trace.record({
-      cat: (asString(ev.cat) ?? 'reflex') as FlightTraceCategory,
-      event: ev.event,
-      level,
+      cat: (asString(ev.cat) ?? 'reflex') as FlightTraceCategory, event: ev.event, level,
       epoch: typeof ev.epoch === 'number' ? ev.epoch : undefined,
       job_id: asString(ev.job_id) ?? activeLease?.jobId ?? activeJob?.id ?? null,
       plan_id: asString(ev.plan_id) ?? activeJob?.plan?.id ?? null,
       request_id: asString(ev.request_id) ?? activeLease?.requestId ?? activeJob?.requestId ?? null,
       step_id: asString(ev.step_id) ?? activeJob?.plan?.current ?? null,
-      ms: typeof ev.ms === 'number' ? ev.ms : null,
-      ok: typeof ev.ok === 'boolean' ? ev.ok : null,
-      reason: typeof ev.reason === 'string' ? ev.reason : null,
-      urgent: ev.urgent === true,
-      detail: asRecord(ev.detail) ?? null,
+      ms: typeof ev.ms === 'number' ? ev.ms : null, ok: typeof ev.ok === 'boolean' ? ev.ok : null,
+      reason: typeof ev.reason === 'string' ? ev.reason : null, urgent: ev.urgent === true, detail: asRecord(ev.detail) ?? null,
     });
   }
 
   handleRunnerTrace(ev?: Record<string, unknown>): void {
     if (!ev || typeof ev !== 'object') return;
-    const rawEvent =
-      typeof ev.event === 'string' && ev.event.trim()
-        ? ev.event.trim()
-        : typeof ev.type === 'string' && ev.type.trim()
-          ? ev.type.trim()
-          : null;
+    const rawEvent = (typeof ev.event === 'string' && ev.event.trim()) || (typeof ev.type === 'string' && ev.type.trim()) || null;
     if (!rawEvent) return;
     const eventName = rawEvent.startsWith('runner.') ? rawEvent.slice('runner.'.length) : rawEvent;
     const cat = (typeof ev.cat === 'string' && ev.cat.trim() ? ev.cat.trim() : 'runner') as FlightTraceCategory;
     const activeJob = this.host.execState.active;
     let extraDetail: Record<string, unknown> | null = null;
     for (const [k, v] of Object.entries(ev)) {
-      if (!RUNNER_TRACE_KNOWN_KEYS.has(k) && v !== undefined) {
-        extraDetail ??= {};
-        extraDetail[k] = v;
-      }
+      if (!RUNNER_TRACE_KNOWN_KEYS.has(k) && v !== undefined) { extraDetail ??= {}; extraDetail[k] = v; }
     }
-    const baseDetail =
-      ev.detail && typeof ev.detail === 'object' && !Array.isArray(ev.detail)
-        ? (ev.detail as Record<string, unknown>)
-        : null;
+    const baseDetail = ev.detail && typeof ev.detail === 'object' && !Array.isArray(ev.detail) ? (ev.detail as Record<string, unknown>) : null;
     const detail = baseDetail && extraDetail ? { ...baseDetail, ...extraDetail } : (baseDetail ?? extraDetail);
-    const level =
-      ev.level === 'error' || ev.level === 'warn' || ev.level === 'info'
-        ? ev.level
-        : eventName === 'kill' || eventName === 'rss_evict' || eventName === 'idle_timeout'
-          ? 'warn'
-          : 'info';
+    const level = ev.level === 'error' || ev.level === 'warn' || ev.level === 'info' ? ev.level
+      : eventName === 'kill' || eventName === 'rss_evict' || eventName === 'idle_timeout' ? 'warn' : 'info';
     this.host.services.trace.record({
-      cat,
-      event: eventName,
-      level,
-      epoch: typeof ev.epoch === 'number' ? ev.epoch : undefined,
+      cat, event: eventName, level, epoch: typeof ev.epoch === 'number' ? ev.epoch : undefined,
       job_id: typeof ev.job_id === 'string' ? ev.job_id : (activeJob?.id ?? null),
       plan_id: typeof ev.plan_id === 'string' ? ev.plan_id : (activeJob?.plan?.id ?? null),
-      request_id:
-        typeof ev.request_id === 'string'
-          ? ev.request_id
-          : (activeJob?.requestId ?? this.host.services.arbiter?.lease?.requestId ?? this.host.getPendingRequestId() ?? null),
+      request_id: typeof ev.request_id === 'string' ? ev.request_id
+        : (activeJob?.requestId ?? this.host.services.arbiter?.lease?.requestId ?? this.host.getPendingRequestId() ?? null),
       step_id: typeof ev.step_id === 'string' ? ev.step_id : (activeJob?.plan?.current ?? null),
       ms: typeof ev.ms === 'number' ? ev.ms : null,
       ok: typeof ev.ok === 'boolean' ? ev.ok : eventName === 'cold_fork' ? true : null,
-      reason: typeof ev.reason === 'string' ? ev.reason : null,
-      urgent: ev.urgent === true,
-      detail,
+      reason: typeof ev.reason === 'string' ? ev.reason : null, urgent: ev.urgent === true, detail,
     });
   }
 }
