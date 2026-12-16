@@ -1,6 +1,6 @@
 # 伙伴怎么安排任务、保护家园和记住往事
 
-2026-12-15 · 五项玩法规划已确认，尚未实施。对照版本为 `main` 的 `1caa8df`。术语见[生存伙伴词表](../GLOSSARY.md)。
+v1.2.0 已实现这五项玩法，通过了离线检查，局域网实测待完成。术语见[生存伙伴词表](../GLOSSARY.md)。
 
 开发进度和前置依赖见 [GitHub 总规格 #39 及其 15 张子任务](https://github.com/zhangshaozaici/GeminiOVO/issues/39)。五项玩法的实机结果由[局域网综合验收 #54](https://github.com/zhangshaozaici/GeminiOVO/issues/54)单独记录。
 
