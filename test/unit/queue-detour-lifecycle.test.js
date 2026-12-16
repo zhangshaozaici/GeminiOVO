@@ -327,6 +327,7 @@ test('Track B P1-5, P2-3, P2-6: dropoff double-chest private check, 3D tend Y-la
     memoryDir: memDir,
   });
   t.after(() => core.close());
+  await core.worldProtectionStore.loadWorld(WORLD_KEY);
   core.worldProtectionStore.upsertPrivateChestSync(WORLD_KEY, {
     id: 'priv-drop', worldKey: WORLD_KEY, dimension: 'overworld', label: 'priv', pos: { x: 10, y: 64, z: 5 },
   });

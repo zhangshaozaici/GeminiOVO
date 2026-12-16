@@ -35,6 +35,10 @@ export interface ProtectionHandlerContext {
   getProfileMeta: (profile: string | null | undefined) => ProfileMetaLike | null | undefined;
   getOwners?: () => OwnerRegistryLike | null | undefined;
   getEpoch: () => number;
+  getState?: () => string;
+  isClosed?: () => boolean;
+  isDisconnecting?: () => boolean;
+  activeWorldKey?: (profile?: unknown, explicit?: string | null) => string;
   events: EventLog;
   memoryStore: MemoryStore;
   sharedMemoryStore?: { listKnownWorldsSync?: () => ReadonlyArray<KnownWorldSignature> } | null;
@@ -45,10 +49,20 @@ export interface ProtectionHandlerContext {
 }
 
 export interface PolicyWithWorldZones {
+  setProtectionState?: (state: { state: 'ready' | 'loading' | 'error' | 'ambiguous'; reason?: string | null }) => void;
   setWorldScope?: (scope: { worldKey: string | null; verified?: boolean }) => void;
   setWorldProtectionZones?: (zones: readonly WorldProtectionZoneInput[]) => void;
   setPublicFacilities?: (facilities: readonly PublicFacilityRuleInput[]) => void;
   setPrivateChests?: (chests: readonly PrivateChestRuleInput[]) => void;
+  setWorldProtectionSnapshot?: (snapshot: {
+    worldKey: string | null;
+    verified?: boolean;
+    state: 'ready' | 'loading' | 'error' | 'ambiguous';
+    reason?: string | null;
+    zones?: readonly WorldProtectionZoneInput[];
+    facilities?: readonly PublicFacilityRuleInput[];
+    privateChests?: readonly PrivateChestRuleInput[];
+  }) => void;
   isPrivateContainer?: (req: {
     worldKey?: string | null;
     dimension: unknown;
@@ -139,6 +153,7 @@ export function purgeLiveCachesAndRevokedWindow(
   ctx: ProtectionHandlerContext,
   worldKey: string,
   rules: { zones: readonly WorldProtectionZone[]; facilities: readonly PublicFacilityRule[]; privateChests: readonly PrivateChestRule[] },
+  memoryWorldKey: string | null = null,
 ): void {
   if (rules.privateChests.length === 0 && rules.zones.length === 0) return;
   const body = ctx.getBody?.();
@@ -174,12 +189,16 @@ export function purgeLiveCachesAndRevokedWindow(
       }
     }
   }
-  ctx.memoryStore.purgeContainersMatching(worldKey, (rec) => {
-    const pos = toIntPoint3(rec.pos);
-    if (!pos) return false;
-    const partnerPos = toIntPoint3(rec.partnerPos) ?? resolveLiveChestPartnerPos(body, pos);
-    return rulesDenyContainer(worldKey, rec.dimension, pos, partnerPos, rules);
-  });
+  const purgeMemoryKeys = new Set<string>([worldKey]);
+  if (memoryWorldKey && memoryWorldKey.trim()) purgeMemoryKeys.add(memoryWorldKey.trim());
+  for (const mKey of purgeMemoryKeys) {
+    ctx.memoryStore.purgeContainersMatching(mKey, (rec) => {
+      const pos = toIntPoint3(rec.pos);
+      if (!pos) return false;
+      const partnerPos = toIntPoint3(rec.partnerPos) ?? resolveLiveChestPartnerPos(body, pos);
+      return rulesDenyContainer(worldKey, rec.dimension, pos, partnerPos, rules);
+    });
+  }
   const sessionRec = asRecord(driverRec?.session);
   const botRec = asRecord(sessionRec?.bot);
   const currentWindow = botRec?.currentWindow;
@@ -206,20 +225,32 @@ export function isContainerAccessDeniedInWorld(
   ctx: ProtectionHandlerContext,
   {
     worldKey,
+    profile,
     dimension,
     pos,
     partnerPos = null,
     blockName = 'chest',
-  }: { worldKey?: string | null; dimension: string; pos: unknown; partnerPos?: unknown; blockName?: string | null },
+  }: { worldKey?: string | null; profile?: unknown; dimension: string; pos: unknown; partnerPos?: unknown; blockName?: string | null },
 ): boolean {
   const cleanPos = toIntPoint3(pos);
   if (!cleanPos) return false;
-  const body = ctx.getBody?.();
-  const cleanPartner = toIntPoint3(partnerPos) ?? resolveLiveChestPartnerPos(body, cleanPos);
-  const scope = activeWorldScope(ctx, ctx.getProfile(), worldKey ?? null, { allowExplicitOverride: true });
-  const effectiveKey = scope.verified ? scope.worldKey : (worldKey ?? null);
+  const currentProfile = ctx.getProfile?.() ?? null;
+  const requestedProfile = typeof profile === 'string' && profile.trim() ? profile.trim() : (currentProfile ?? 'local');
+  const cleanExplicitKey = typeof worldKey === 'string' && worldKey.trim() ? worldKey.trim() : null;
+  const isActiveTarget =
+    !cleanExplicitKey &&
+    Boolean(currentProfile) &&
+    requestedProfile === currentProfile;
+  const liveBody = isActiveTarget ? ctx.getBody?.() : null;
+  const cleanPartner = toIntPoint3(partnerPos) ?? resolveLiveChestPartnerPos(liveBody, cleanPos);
+  const scope = activeWorldScope(ctx, requestedProfile, cleanExplicitKey);
+  if (scope.ambiguous) return true;
+  if (!scope.verified && !isActiveTarget) return true;
+  const effectiveKey = scope.worldKey;
   const cleanBlock = blockName ?? 'chest';
-  if (effectiveKey && ctx.worldProtectionStore) {
+  if (scope.verified && ctx.worldProtectionStore) {
+    const loadStatus = ctx.worldProtectionStore.getWorldLoadStatus(effectiveKey);
+    if (loadStatus.status !== 'loaded') return true;
     const zones = ctx.worldProtectionStore.listZones(effectiveKey, { dimension });
     const facilities = ctx.worldProtectionStore.listFacilities(effectiveKey, { dimension });
     const privateChests = ctx.worldProtectionStore.listPrivateChests(effectiveKey, { dimension });
@@ -227,23 +258,25 @@ export function isContainerAccessDeniedInWorld(
       return true;
     }
   }
-  const policies = collectPolicies(body);
-  const worldProfile = ctx.getProfile() ?? 'local';
-  for (const policy of policies) {
-    if (policy.isPrivateContainer?.({ worldKey: effectiveKey ?? undefined, dimension, pos: cleanPos, partnerPos: cleanPartner })) {
-      return true;
-    }
-    if (typeof policy.checkContainerAccess === 'function') {
-      const verdict = policy.checkContainerAccess({
-        worldProfile,
-        worldKey: effectiveKey ?? undefined,
-        dimension,
-        pos: cleanPos,
-        partnerPos: cleanPartner,
-        blockName: cleanBlock,
-        purpose: 'storage',
-      });
-      if (verdict && verdict.allowed === false) return true;
+  if (isActiveTarget) {
+    const policyWorldKey = scope.verified ? effectiveKey : null;
+    const policies = collectPolicies(liveBody);
+    for (const policy of policies) {
+      if (policy.isPrivateContainer?.({ worldKey: policyWorldKey, dimension, pos: cleanPos, partnerPos: cleanPartner })) {
+        return true;
+      }
+      if (typeof policy.checkContainerAccess === 'function') {
+        const verdict = policy.checkContainerAccess({
+          worldProfile: requestedProfile,
+          worldKey: policyWorldKey,
+          dimension,
+          pos: cleanPos,
+          partnerPos: cleanPartner,
+          blockName: cleanBlock,
+          purpose: 'storage',
+        });
+        if (verdict && verdict.allowed === false) return true;
+      }
     }
   }
   return false;
@@ -362,12 +395,14 @@ export function activeWorldScope(
       ? id.scopeKey
       : id.legacyWorldKey;
   const verified = id.confidence === 'explicit' || id.confidence === 'verified';
+  const ambiguous = id.confidence === 'ambiguous';
   if (cleanExplicit && (!verified || cleanExplicit !== resolvedKey)) {
-    return { worldKey: resolvedKey, verified: false, reason: 'unverified_loopback' };
+    return { worldKey: resolvedKey, verified: false, reason: 'unverified_loopback', ambiguous };
   }
   return {
     worldKey: resolvedKey,
     verified,
     reason: id.confidence === 'explicit' ? 'explicit' : verified ? 'seed' : 'unverified_loopback',
+    ambiguous,
   };
 }

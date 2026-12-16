@@ -483,11 +483,23 @@ export interface PlanRemainingNeed {
 }
 
 export interface PlanPendingReconcile {
+  opId?: string | null;
+  jobId?: string | null;
+  planRev?: number;
   stepId: string;
   invBefore: number | null;
   depositedBefore: number;
   collectedBefore: number;
   wasDeposit: boolean;
+  expectedCount?: number | null;
+  containerPos?: Point3 | null;
+  containerBeforeCount?: number | null;
+  sourceSlot?: number | null;
+  targetSlot?: number | null;
+  dimension?: string | null;
+  worldKey?: string | null;
+  windowGeneration?: number | null;
+  epoch?: number;
   at: number;
 }
 
@@ -614,6 +626,7 @@ export interface PlanRecord {
   revisedRev?: number;
   activeDetourTravelIndex?: number | null;
   jobId?: string;
+  worldKey?: string | null;
   epoch: number;
   dimension: string | null;
   state: string;
@@ -636,6 +649,7 @@ export interface PlanRecord {
   limits?: PlanLoopLimits | null;
   objective?: PlanObjectiveSpec | null;
   branchState?: PlanBranchState | null;
+  completedInPass?: Set<string>;
   tripLedger?: PlanTripLedger | null;
   interleaveState?: PlanInterleaveState | null;
   reconciliation?: UnknownRecord | null;
@@ -659,6 +673,7 @@ export interface JobReservation {
 export interface JobRecord {
   id: string;
   requestId?: string | null;
+  worldKey?: string | null;
   epoch?: number;
   state?: string;
   queued?: boolean;
@@ -692,8 +707,10 @@ export interface JobRecord {
   scriptSourceChars?: number;
   intent?: string | null;
   reason?: string | null;
+  dedupSig?: string | null;
   strictOrder?: boolean;
   lastUnknownTransfer?: UnknownRecord | null;
+  hasLocalUnknownWrite?: boolean;
   interleaved?: boolean;
   interleaveMeta?: UnknownRecord | null;
   stepSilent?: boolean;

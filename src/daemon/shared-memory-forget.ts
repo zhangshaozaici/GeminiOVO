@@ -356,12 +356,51 @@ function collectEntryEvidenceHashes(entry: SharedMemoryEntry): string[] {
   return [...out];
 }
 
+function scopedTombstoneIdHash(worldScopeKey: string, ownerKey: string, id: string): string {
+  return `id:${sha256Hex(`${worldScopeKey}|${ownerKey}|id|${id.trim()}`).slice(0, 32)}`;
+}
+
+export function isIdTombstonedInDoc(doc: SharedMemoryPartitionDoc, rawId: string | null | undefined): boolean {
+  const id = typeof rawId === 'string' && rawId.trim() ? rawId.trim() : null;
+  if (!id) return false;
+  const hashed = scopedTombstoneIdHash(doc.worldScopeKey, doc.ownerKey, id);
+  return doc.tombstones.ids.includes(hashed) || doc.tombstones.ids.includes(id);
+}
+
+export function migrateLegacyTombstoneIds(doc: SharedMemoryPartitionDoc): boolean {
+  if (!Array.isArray(doc.tombstones.ids) || doc.tombstones.ids.length === 0) return false;
+  let changed = false;
+  const next: string[] = [];
+  for (const raw of doc.tombstones.ids) {
+    const clean = typeof raw === 'string' ? raw.trim() : '';
+    if (!clean) {
+      changed = true;
+      continue;
+    }
+    const normalized = /^id:[0-9a-f]{32}$/.test(clean)
+      ? clean
+      : scopedTombstoneIdHash(doc.worldScopeKey, doc.ownerKey, clean);
+    if (normalized !== clean) changed = true;
+    if (!next.includes(normalized)) next.push(normalized);
+  }
+  if (changed) {
+    doc.tombstones.ids = next.slice(-MAX_SHARED_TOMBSTONES);
+  }
+  return changed;
+}
+
 export function isTombstonedInDoc(
   tombstones: SharedMemoryTombstones,
   ref: { id?: string | null; evidenceKey?: string | null; evidenceHash?: string | null },
+  scope?: { worldScopeKey: string; ownerKey: string } | null,
 ): boolean {
   const id = typeof ref.id === 'string' && ref.id.trim() ? ref.id.trim() : null;
-  if (id && tombstones.ids.includes(id)) return true;
+  if (id) {
+    if (tombstones.ids.includes(id)) return true;
+    if (scope && tombstones.ids.includes(scopedTombstoneIdHash(scope.worldScopeKey, scope.ownerKey, id))) {
+      return true;
+    }
+  }
   const evHash =
     typeof ref.evidenceHash === 'string' && HEX_64_RE.test(ref.evidenceHash.trim())
       ? ref.evidenceHash.trim().toLowerCase()
@@ -487,9 +526,10 @@ function removeAndTombstone(
   doc.manual = doc.manual.filter((e) => !idSet.has(e.id));
   doc.curated = doc.curated.filter((e) => !idSet.has(e.id));
 
-  // Persist ONLY opaque IDs and SHA-256 evidence hashes — never plaintext summaries/tags/keys.
+  // Persist ONLY scoped opaque ID hashes and SHA-256 evidence hashes — never plaintext IDs/summaries/tags.
   const ids = [...idSet];
-  appendBoundedUnique(doc.tombstones.ids, ids);
+  const hashedIds = ids.map((rawId) => scopedTombstoneIdHash(doc.worldScopeKey, doc.ownerKey, rawId));
+  appendBoundedUnique(doc.tombstones.ids, hashedIds);
   appendBoundedUnique(doc.tombstones.evidenceHashes, evidenceHashes);
   doc.updatedAt = now;
 
@@ -497,7 +537,7 @@ function removeAndTombstone(
   const event: SharedMemoryForgottenEvent = {
     worldScopeKey: doc.worldScopeKey,
     ownerKey: doc.ownerKey,
-    ids,
+    ids: [...new Set([...ids, ...hashedIds])],
     evidenceHashes,
     lane: primary.lane,
   };
@@ -558,7 +598,7 @@ export function applyForgetToPartitionDoc(
   if (cleanId) {
     const exact = pool.filter((e) => e.id === cleanId);
     if (exact.length === 0) {
-      if (doc.tombstones.ids.includes(cleanId)) {
+      if (isIdTombstonedInDoc(doc, cleanId)) {
         return {
           changed: false,
           event: null,
@@ -595,8 +635,8 @@ export function applyForgetToPartitionDoc(
 
   const matches = matchByQueryAndTags(pool, cleanQuery, tagFilter);
   if (matches.length === 0) {
-    if (cleanQuery && doc.tombstones.ids.some((id) => id.toLowerCase() === cleanQuery)) {
-      const existingId = doc.tombstones.ids.find((id) => id.toLowerCase() === cleanQuery)!;
+    const rawQuery = typeof input.query === 'string' && input.query.trim() ? input.query.trim() : '';
+    if (rawQuery && isIdTombstonedInDoc(doc, rawQuery)) {
       return {
         changed: false,
         event: null,
@@ -609,7 +649,7 @@ export function applyForgetToPartitionDoc(
           deleted_count: 0,
           worldScopeKey: doc.worldScopeKey,
           ownerKey: doc.ownerKey,
-          id: existingId,
+          id: rawQuery,
         },
       };
     }

@@ -38,6 +38,8 @@ export interface AuthorizedZone extends RegionBox {
   allowPlace: boolean;
 }
 
+export type ProtectionState = 'ready' | 'loading' | 'error' | 'ambiguous';
+
 export interface PolicyVerdict {
   allowed: boolean;
   code?: string;
@@ -206,6 +208,8 @@ export class BlockWritePolicy {
   _worldProtectionZones: WorldProtectionZone[];
   _publicFacilities: PublicFacilityRule[];
   _privateChests: PrivateChestRule[];
+  _protectionState: ProtectionState;
+  _protectionStateReason: string | null;
   _revision: number;
 
   constructor({ requireAuthorizedZones = false }: { requireAuthorizedZones?: boolean } = {}) {
@@ -217,6 +221,8 @@ export class BlockWritePolicy {
     this._worldProtectionZones = [];
     this._publicFacilities = [];
     this._privateChests = [];
+    this._protectionState = 'ready';
+    this._protectionStateReason = null;
     this._revision = 0;
   }
 
@@ -224,10 +230,66 @@ export class BlockWritePolicy {
     return this._revision;
   }
 
+  setProtectionState({ state, reason = null }: { state: ProtectionState; reason?: string | null }): void {
+    this._protectionState = state;
+    this._protectionStateReason = reason ?? null;
+    this._revision++;
+  }
+
+  getProtectionState(): { state: ProtectionState; reason: string | null } {
+    return { state: this._protectionState, reason: this._protectionStateReason };
+  }
+
+  _checkProtectionReady(): PolicyVerdict | null {
+    if (this._protectionState === 'ready') return null;
+    return {
+      allowed: false,
+      code: ERROR_CODES.POLICY_DENIED,
+      reasonCode: 'world_protection_unavailable',
+      reason: `World protection rules are unavailable (${this._protectionState}${this._protectionStateReason ? `: ${this._protectionStateReason}` : ''}).`,
+    };
+  }
+
   setWorldScope({ worldKey, verified = true }: { worldKey: string | null; verified?: boolean }): void {
     const clean = typeof worldKey === 'string' && worldKey.trim() ? worldKey.trim() : null;
     this._activeWorldKey = verified && clean ? clean : null;
     this._activeWorldVerified = Boolean(verified && clean);
+    this._revision++;
+  }
+
+  /**
+   * Atomically validates and commits world scope, protection state, and all
+   * world-scoped rules in a single revision bump so callers never observe
+   * a new world paired with stale rules or vice versa.
+   */
+  setWorldProtectionSnapshot({
+    worldKey,
+    verified = true,
+    state,
+    reason = null,
+    zones = [],
+    facilities = [],
+    privateChests = [],
+  }: {
+    worldKey: string | null;
+    verified?: boolean;
+    state: ProtectionState;
+    reason?: string | null;
+    zones?: readonly WorldProtectionZoneInput[];
+    facilities?: readonly PublicFacilityRuleInput[];
+    privateChests?: readonly PrivateChestRuleInput[];
+  }): void {
+    const nextZones = Array.isArray(zones) ? zones.map((z) => normalizeWorldProtectionZone(z)) : [];
+    const nextFacilities = Array.isArray(facilities) ? facilities.map((f) => normalizePublicFacilityRule(f)) : [];
+    const nextChests = Array.isArray(privateChests) ? privateChests.map((c) => normalizePrivateChestRule(c)) : [];
+    const clean = typeof worldKey === 'string' && worldKey.trim() ? worldKey.trim() : null;
+    this._activeWorldKey = verified && clean ? clean : null;
+    this._activeWorldVerified = Boolean(verified && clean);
+    this._protectionState = state;
+    this._protectionStateReason = reason ?? null;
+    this._worldProtectionZones = nextZones;
+    this._publicFacilities = nextFacilities;
+    this._privateChests = nextChests;
     this._revision++;
   }
 
@@ -459,6 +521,8 @@ export class BlockWritePolicy {
     if (actionKind === 'self_item') {
       return { allowed: true };
     }
+    const readyVerdict = this._checkProtectionReady();
+    if (readyVerdict) return readyVerdict;
     // 2. Private chest restrictions override public facility grants and zone defaults.
     const hitPrivate = this.isPrivateContainer({ worldKey, dimension, pos, partnerPos: cleanPartner });
     if (hitPrivate) {
@@ -528,6 +592,7 @@ export class BlockWritePolicy {
 
   hasContainerRestrictions(): boolean {
     return (
+      this._protectionState !== 'ready' ||
       this._protectedRegions.length > 0 ||
       this.requireAuthorizedZones ||
       this._privateChests.length > 0 ||
@@ -573,6 +638,8 @@ export class BlockWritePolicy {
       },
     });
     if (!baseVerdict.allowed) return baseVerdict;
+    const readyVerdict = this._checkProtectionReady();
+    if (readyVerdict) return readyVerdict;
     const cleanPartner = isIntCoordPos(partnerPos) ? partnerPos : null;
     const hitPrivate = this.isPrivateContainer({ worldKey, dimension, pos, partnerPos: cleanPartner });
     if (hitPrivate) {

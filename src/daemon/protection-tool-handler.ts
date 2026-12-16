@@ -31,36 +31,100 @@ import {
   type ProtectionHandlerContext,
 } from './protection-scope-helpers.js';
 
-export { isContainerAccessDeniedInWorld, type ProtectionHandlerContext };
+export { activeWorldScope, isContainerAccessDeniedInWorld, type ProtectionHandlerContext };
 
 export function syncWorldProtectionPolicy(
   ctx: ProtectionHandlerContext,
   profile: unknown = ctx.getProfile(),
 ): WorldScopeResolution {
-  const scope = activeWorldScope(ctx, profile);
-  const policies = collectPolicies(ctx.getBody?.());
-  const zones: WorldProtectionZone[] =
-    scope.verified && ctx.worldProtectionStore
-      ? ctx.worldProtectionStore.listZones(scope.worldKey)
-      : [];
-  const facilities: PublicFacilityRule[] =
-    scope.verified && ctx.worldProtectionStore
-      ? ctx.worldProtectionStore.listFacilities(scope.worldKey)
-      : [];
-  const privateChests: PrivateChestRule[] =
-    scope.verified && ctx.worldProtectionStore
-      ? ctx.worldProtectionStore.listPrivateChests(scope.worldKey)
-      : [];
-  for (const policy of policies) {
-    policy.setWorldScope?.({ worldKey: scope.verified ? scope.worldKey : null, verified: scope.verified });
-    policy.setWorldProtectionZones?.(zones);
-    policy.setPublicFacilities?.(facilities);
-    policy.setPrivateChests?.(privateChests);
+  const activeProfile = ctx.getProfile?.();
+  const requestedProfile = typeof profile === 'string' && profile.trim() ? profile.trim() : null;
+  if (
+    ctx.isClosed?.() ||
+    ctx.isDisconnecting?.() ||
+    ctx.getState?.() === 'offline' ||
+    (requestedProfile && activeProfile && requestedProfile !== activeProfile)
+  ) {
+    return activeWorldScope(ctx, activeProfile ?? requestedProfile ?? 'local');
   }
-  if (scope.verified && (privateChests.length > 0 || zones.length > 0)) {
-    purgeLiveCachesAndRevokedWindow(ctx, scope.worldKey, { zones, facilities, privateChests });
+  const targetProfile = activeProfile ?? requestedProfile ?? 'local';
+  const scope = activeWorldScope(ctx, targetProfile);
+  const memoryWorldKey = ctx.activeWorldKey?.(targetProfile) ?? null;
+  const policies = collectPolicies(ctx.getBody?.());
+  const loadStatus =
+    scope.verified && ctx.worldProtectionStore
+      ? ctx.worldProtectionStore.getWorldLoadStatus(scope.worldKey)
+      : { status: 'loaded' as const, reason: null };
+  const protectionState: 'ready' | 'loading' | 'error' | 'ambiguous' = scope.ambiguous
+    ? 'ambiguous'
+    : scope.verified && loadStatus.status === 'error'
+      ? 'error'
+      : scope.verified && (loadStatus.status === 'loading' || loadStatus.status === 'unloaded')
+        ? 'loading'
+        : 'ready';
+  const protectionReason = scope.ambiguous
+    ? 'ambiguous_world_identity'
+    : (loadStatus.reason ?? null);
+  const rulesReady = protectionState === 'ready' && scope.verified && Boolean(ctx.worldProtectionStore);
+  const zones: WorldProtectionZone[] = rulesReady ? ctx.worldProtectionStore!.listZones(scope.worldKey) : [];
+  const facilities: PublicFacilityRule[] = rulesReady ? ctx.worldProtectionStore!.listFacilities(scope.worldKey) : [];
+  const privateChests: PrivateChestRule[] = rulesReady ? ctx.worldProtectionStore!.listPrivateChests(scope.worldKey) : [];
+  for (const policy of policies) {
+    if (typeof policy.setWorldProtectionSnapshot === 'function') {
+      policy.setWorldProtectionSnapshot({
+        worldKey: scope.verified ? scope.worldKey : null,
+        verified: scope.verified,
+        state: protectionState,
+        reason: protectionReason,
+        zones,
+        facilities,
+        privateChests,
+      });
+    } else {
+      policy.setWorldScope?.({ worldKey: scope.verified ? scope.worldKey : null, verified: scope.verified });
+      policy.setProtectionState?.({ state: protectionState, reason: protectionReason });
+      policy.setWorldProtectionZones?.(zones);
+      policy.setPublicFacilities?.(facilities);
+      policy.setPrivateChests?.(privateChests);
+    }
+  }
+  if (rulesReady && (privateChests.length > 0 || zones.length > 0)) {
+    purgeLiveCachesAndRevokedWindow(ctx, scope.worldKey, { zones, facilities, privateChests }, memoryWorldKey);
   }
   return scope;
+}
+
+function unavailableProtectionBlock(status: string): UnknownRecord {
+  return {
+    status: 'blocked',
+    reason: 'world_protection_unavailable',
+    protection_status: status,
+    message: '当前世界保护文件未加载完成或已损坏，已阻止创建或修改保护规则。',
+  };
+}
+
+async function ensureProposalStoreWritable(
+  ctx: ProtectionHandlerContext,
+  worldKey: string,
+): Promise<UnknownRecord | null> {
+  if (!ctx.worldProtectionStore) return null;
+  let loadStatus = ctx.worldProtectionStore.getWorldLoadStatus(worldKey);
+  if (loadStatus.status === 'unloaded') {
+    const startEpoch = ctx.getEpoch();
+    await ctx.worldProtectionStore.loadWorld(worldKey);
+    if (ctx.getEpoch() !== startEpoch) {
+      return {
+        status: 'blocked',
+        reason: 'session_expired',
+        message: '会话已切换，请重新核实当前世界后再提交保护提议。',
+      };
+    }
+    loadStatus = ctx.worldProtectionStore.getWorldLoadStatus(worldKey);
+  }
+  if (loadStatus.status !== 'loaded') {
+    return unavailableProtectionBlock(loadStatus.status);
+  }
+  return null;
 }
 
 function extractDraftInput(
@@ -168,6 +232,12 @@ export function handleMarkHomeProposal(ctx: ProtectionHandlerContext, args: Unkn
       message: '当前存档归属未确认，记录家址不会套用或激活保护规则。',
     };
   }
+  if (ctx.worldProtectionStore) {
+    const loadStatus = ctx.worldProtectionStore.getWorldLoadStatus(scope.worldKey);
+    if (loadStatus.status !== 'loaded') {
+      return unavailableProtectionBlock(loadStatus.status);
+    }
+  }
   const draftRes = buildProtectionZoneDraft(extractDraftInput(ctx, args, scope, dimension));
   if (!draftRes.ok) {
     return {
@@ -210,15 +280,18 @@ export async function handleProtectionMemoryAction(ctx: ProtectionHandlerContext
     }
     if (ctx.worldProtectionStore) {
       await ctx.worldProtectionStore.loadWorld(scope.worldKey);
-      syncWorldProtectionPolicy(ctx, profile);
     }
-    const zones = ctx.worldProtectionStore?.listZones(scope.worldKey, { dimension: requestedDim }) ?? [];
-    const facilities = ctx.worldProtectionStore?.listFacilities(scope.worldKey, { dimension: requestedDim }) ?? [];
-    const privateChests = ctx.worldProtectionStore?.listPrivateChests(scope.worldKey, { dimension: requestedDim }) ?? [];
+    const loadStatus = ctx.worldProtectionStore?.getWorldLoadStatus(scope.worldKey) ?? { status: 'loaded', reason: null };
+    const isLoaded = loadStatus.status === 'loaded';
+    const zones = isLoaded ? (ctx.worldProtectionStore?.listZones(scope.worldKey, { dimension: requestedDim }) ?? []) : [];
+    const facilities = isLoaded ? (ctx.worldProtectionStore?.listFacilities(scope.worldKey, { dimension: requestedDim }) ?? []) : [];
+    const privateChests = isLoaded ? (ctx.worldProtectionStore?.listPrivateChests(scope.worldKey, { dimension: requestedDim }) ?? []) : [];
     const pending = ctx.ownerProposals?.listPending().filter((p) => p.worldKey === scope.worldKey) ?? [];
     return {
       worldKey: scope.worldKey,
       world_verified: true,
+      protection_status: loadStatus.status,
+      ...(loadStatus.reason ? { protection_error: loadStatus.reason } : {}),
       dimension: requestedDim ?? liveDim,
       zones,
       facilities,
@@ -244,6 +317,8 @@ export async function handleProtectionMemoryAction(ctx: ProtectionHandlerContext
         message: '当前存档归属未确认，不能套用或激活世界保护区。',
       };
     }
+    const blocked = await ensureProposalStoreWritable(ctx, scope.worldKey);
+    if (blocked) return blocked;
     const ownerRes = resolveTargetOwner(ctx.getOwners?.(), asString(args.player)?.trim() || null);
     if (!ownerRes.ok) {
       return { status: 'needs_clarification', reason: ownerRes.reason, message: ownerRes.message };
@@ -274,6 +349,8 @@ export async function handleProtectionMemoryAction(ctx: ProtectionHandlerContext
         message: '当前存档归属未确认，不能套用或激活公用设施许可。',
       };
     }
+    const blocked = await ensureProposalStoreWritable(ctx, scope.worldKey);
+    if (blocked) return blocked;
     const ownerRes = resolveTargetOwner(ctx.getOwners?.(), asString(args.player)?.trim() || null);
     if (!ownerRes.ok) {
       return { status: 'needs_clarification', reason: ownerRes.reason, message: ownerRes.message };
@@ -347,6 +424,8 @@ export async function handleProtectionMemoryAction(ctx: ProtectionHandlerContext
         message: '当前存档归属未确认，不能激活私人箱子规则。',
       };
     }
+    const blocked = await ensureProposalStoreWritable(ctx, scope.worldKey);
+    if (blocked) return blocked;
     const ownerRes = resolveTargetOwner(ctx.getOwners?.(), asString(args.player)?.trim() || null);
     if (!ownerRes.ok) {
       return { status: 'needs_clarification', reason: ownerRes.reason, message: ownerRes.message };
@@ -421,94 +500,163 @@ export async function handleProtectionMemoryAction(ctx: ProtectionHandlerContext
   bad('Unknown protection op.');
 }
 
+function finalizePersistedActivation(
+  ctx: ProtectionHandlerContext,
+  proposal: OwnerProposalRecord,
+  ownerName: string | null,
+  persist: Promise<void>,
+  confirmedDetail: UnknownRecord,
+): void {
+  const isDiskBacked = ctx.worldProtectionStore?.isDiskBacked?.(proposal.worldKey) ?? false;
+  if (!isDiskBacked) {
+    ctx.events.append('proposal_resolved', {
+      outcome: 'confirmed',
+      reason: 'owner_confirmed',
+      proposal_id: proposal.id,
+      kind: proposal.kind,
+      ...confirmedDetail,
+      world_key: proposal.worldKey,
+      dimension: proposal.dimension,
+      owner: ownerName,
+    });
+    return;
+  }
+  const canRefreshActivePolicy = (): boolean => {
+    if (ctx.isClosed?.() || ctx.isDisconnecting?.() || ctx.getState?.() === 'offline') return false;
+    if (ctx.getEpoch() !== proposal.epoch) return false;
+    const curScope = activeWorldScope(ctx);
+    return Boolean(curScope.verified && curScope.worldKey === proposal.worldKey);
+  };
+  persist.then(
+    () => {
+      if (canRefreshActivePolicy() && ctx.worldProtectionStore?.getWorldLoadStatus(proposal.worldKey).status === 'loaded') {
+        syncWorldProtectionPolicy(ctx);
+      }
+      ctx.events.append('proposal_resolved', {
+        outcome: 'confirmed',
+        reason: 'owner_confirmed',
+        proposal_id: proposal.id,
+        kind: proposal.kind,
+        ...confirmedDetail,
+        world_key: proposal.worldKey,
+        dimension: proposal.dimension,
+        owner: ownerName,
+      });
+    },
+    (err: unknown) => {
+      if (canRefreshActivePolicy()) {
+        syncWorldProtectionPolicy(ctx);
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      ctx.events.append('proposal_resolved', {
+        outcome: 'error',
+        reason: 'persistence_failed',
+        error: msg || 'protection_write_error',
+        proposal_id: proposal.id,
+        kind: proposal.kind,
+        ...confirmedDetail,
+        world_key: proposal.worldKey,
+        dimension: proposal.dimension,
+        owner: ownerName,
+      });
+    },
+  );
+}
+
 function activateConfirmedProposal(
   ctx: ProtectionHandlerContext,
   proposal: OwnerProposalRecord,
   ownerName: string | null,
 ): void {
   if (!ctx.worldProtectionStore) return;
+  if (ctx.isClosed?.() || ctx.isDisconnecting?.() || ctx.getState?.() === 'offline' || ctx.getEpoch() !== proposal.epoch) {
+    return;
+  }
+  const currentScope = activeWorldScope(ctx);
+  if (!currentScope.verified || currentScope.worldKey !== proposal.worldKey) {
+    return;
+  }
+  const loadStatus = ctx.worldProtectionStore.getWorldLoadStatus(proposal.worldKey);
+  if (loadStatus.status !== 'loaded') {
+    ctx.events.append('proposal_resolved', {
+      outcome: 'blocked',
+      reason: 'world_protection_unavailable',
+      protection_status: loadStatus.status,
+      proposal_id: proposal.id,
+      kind: proposal.kind,
+      world_key: proposal.worldKey,
+      dimension: proposal.dimension,
+      owner: ownerName,
+    });
+    return;
+  }
   const payload = asRecord(proposal.payload);
   const confirmedAt = proposal.resolvedAt ?? Date.now();
-  if (proposal.kind === 'protection_zone') {
-    const rawZone = asRecord(payload?.zone);
-    if (!rawZone) return;
-    const { zone, persist } = ctx.worldProtectionStore.upsertZoneSync(proposal.worldKey, {
-      ...rawZone,
-      worldKey: proposal.worldKey,
-      dimension: proposal.dimension,
-      confirmedBy: proposal.ownerKey,
-      confirmedAt,
-    });
-    const rawFacilities = Array.isArray(payload?.facilities) ? payload.facilities : [];
-    for (const rawFac of rawFacilities) {
-      const facRec = asRecord(rawFac);
-      if (!facRec) continue;
-      const { persist: facPersist } = ctx.worldProtectionStore.upsertFacilitySync(proposal.worldKey, {
-        ...facRec,
+  try {
+    if (proposal.kind === 'protection_zone') {
+      const rawZone = asRecord(payload?.zone);
+      if (!rawZone) return;
+      const rawFacilities = Array.isArray(payload?.facilities) ? payload.facilities : [];
+      const facilityInputs = rawFacilities
+        .map((rawFac) => asRecord(rawFac))
+        .filter((facRec): facRec is UnknownRecord => Boolean(facRec))
+        .map((facRec) => ({
+          ...facRec,
+          worldKey: proposal.worldKey,
+          dimension: asString(facRec.dimension) ?? proposal.dimension,
+          confirmedBy: proposal.ownerKey,
+          confirmedAt,
+        }));
+      const { zone, persist } = ctx.worldProtectionStore.upsertZoneWithFacilitiesSync(
+        proposal.worldKey,
+        {
+          ...rawZone,
+          worldKey: proposal.worldKey,
+          dimension: proposal.dimension,
+          confirmedBy: proposal.ownerKey,
+          confirmedAt,
+        },
+        facilityInputs,
+      );
+      syncWorldProtectionPolicy(ctx);
+      finalizePersistedActivation(ctx, proposal, ownerName, persist, { zone_id: zone.id });
+      return;
+    }
+    if (proposal.kind === 'facility') {
+      const rawFac = asRecord(payload?.facility);
+      if (!rawFac) return;
+      const { facility, persist } = ctx.worldProtectionStore.upsertFacilitySync(proposal.worldKey, {
+        ...rawFac,
         worldKey: proposal.worldKey,
-        dimension: asString(facRec.dimension) ?? proposal.dimension,
-        zoneId: zone.id,
+        dimension: proposal.dimension,
         confirmedBy: proposal.ownerKey,
         confirmedAt,
       });
-      facPersist.catch(() => { /* persistence errors are surfaced on flush */ });
+      syncWorldProtectionPolicy(ctx);
+      finalizePersistedActivation(ctx, proposal, ownerName, persist, { facility_id: facility.id });
+      return;
     }
-    syncWorldProtectionPolicy(ctx);
-    persist.catch(() => { /* persistence errors are surfaced on flush */ });
+    if (proposal.kind === 'private_chest') {
+      const rawChest = asRecord(payload?.privateChest);
+      if (!rawChest) return;
+      const { chest, persist } = ctx.worldProtectionStore.upsertPrivateChestSync(proposal.worldKey, {
+        ...rawChest,
+        worldKey: proposal.worldKey,
+        dimension: proposal.dimension,
+        confirmedBy: proposal.ownerKey,
+        confirmedAt,
+      });
+      syncWorldProtectionPolicy(ctx);
+      finalizePersistedActivation(ctx, proposal, ownerName, persist, { private_chest_id: chest.id });
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
     ctx.events.append('proposal_resolved', {
-      outcome: 'confirmed',
-      reason: 'owner_confirmed',
+      outcome: 'blocked',
+      reason: 'world_protection_unavailable',
+      error: msg || 'protection_activation_error',
       proposal_id: proposal.id,
       kind: proposal.kind,
-      zone_id: zone.id,
-      world_key: proposal.worldKey,
-      dimension: proposal.dimension,
-      owner: ownerName,
-    });
-    return;
-  }
-  if (proposal.kind === 'facility') {
-    const rawFac = asRecord(payload?.facility);
-    if (!rawFac) return;
-    const { facility, persist } = ctx.worldProtectionStore.upsertFacilitySync(proposal.worldKey, {
-      ...rawFac,
-      worldKey: proposal.worldKey,
-      dimension: proposal.dimension,
-      confirmedBy: proposal.ownerKey,
-      confirmedAt,
-    });
-    syncWorldProtectionPolicy(ctx);
-    persist.catch(() => { /* persistence errors are surfaced on flush */ });
-    ctx.events.append('proposal_resolved', {
-      outcome: 'confirmed',
-      reason: 'owner_confirmed',
-      proposal_id: proposal.id,
-      kind: proposal.kind,
-      facility_id: facility.id,
-      world_key: proposal.worldKey,
-      dimension: proposal.dimension,
-      owner: ownerName,
-    });
-    return;
-  }
-  if (proposal.kind === 'private_chest') {
-    const rawChest = asRecord(payload?.privateChest);
-    if (!rawChest) return;
-    const { chest, persist } = ctx.worldProtectionStore.upsertPrivateChestSync(proposal.worldKey, {
-      ...rawChest,
-      worldKey: proposal.worldKey,
-      dimension: proposal.dimension,
-      confirmedBy: proposal.ownerKey,
-      confirmedAt,
-    });
-    syncWorldProtectionPolicy(ctx);
-    persist.catch(() => { /* persistence errors are surfaced on flush */ });
-    ctx.events.append('proposal_resolved', {
-      outcome: 'confirmed',
-      reason: 'owner_confirmed',
-      proposal_id: proposal.id,
-      kind: proposal.kind,
-      private_chest_id: chest.id,
       world_key: proposal.worldKey,
       dimension: proposal.dimension,
       owner: ownerName,
@@ -624,6 +772,18 @@ export function handleOwnerProposalChat(
       owner: ownerName,
     });
     return { handled: true, outcome: 'blocked', reason: 'world_unverified' };
+  }
+  if (ctx.worldProtectionStore) {
+    const loadStatus = ctx.worldProtectionStore.getWorldLoadStatus(scope.worldKey);
+    if (loadStatus.status !== 'loaded') {
+      ctx.events.append('proposal_clarification', {
+        reason: 'world_protection_unavailable',
+        protection_status: loadStatus.status,
+        message: '当前世界保护文件未加载完成或已损坏，不能创建或修改保护规则。',
+        owner: ownerName,
+      });
+      return { handled: true, outcome: 'blocked', reason: 'world_protection_unavailable' };
+    }
   }
   const draftRes = buildProtectionZoneDraft(req);
   if (!draftRes.ok) {

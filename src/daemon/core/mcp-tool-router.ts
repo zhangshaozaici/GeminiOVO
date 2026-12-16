@@ -8,6 +8,7 @@ import {
   normalizeError,
 } from '../../contracts/index.js';
 import { REVOKE_REASONS } from '../action-arbiter.js';
+import { prepareGuardedPublicChat } from '../chat/public-chat-egress.js';
 import { handleBlueprintCall } from '../blueprint-manager.js';
 import { isAttentionEvent, isUrgentWorldMoment } from '../event-log.js';
 import { checkProjectWait, handleMemoryCall } from '../memory-tool-handler.js';
@@ -480,9 +481,14 @@ export class McpToolRouter {
       this.host.ready();
       if (!this.host.getController()) this.host.setController(client);
       const policy = this.host.getCommandPolicy();
-      const previewText = policy.validatePlainChat!(args.text, { recordRateLimit: false });
-      this.host.getMemoryCtx().sharedMemoryRecall?.guardPublicSay({ text: previewText, replyTo: replyTo ?? null });
-      const safeText = policy.validatePlainChat!(args.text);
+      const prepared = prepareGuardedPublicChat({
+        text: args.text,
+        policy,
+        sharedMemoryRecall: this.host.getMemoryCtx().sharedMemoryRecall,
+        replyTo: replyTo ?? null,
+        recordRateLimit: true,
+      });
+      const safeText = prepared.text!;
       services.ownerChat.recordSpeech({ lane: 'owner' });
       return Promise.resolve(this.host.getBody().chat?.(safeText)).then(() => {
         if (replyTo != null) {

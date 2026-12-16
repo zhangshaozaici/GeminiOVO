@@ -300,8 +300,17 @@ test('AC4: mid-run owner stop, objective revision, late confirmation reconciliat
     assert.equal(fenced.remaining_need?.unverifiable, true);
     assert.equal(fenced.remaining_need?.last_confirmed, 40);
 
-    // Late server packet lands while paused: bag is now empty (deposit actually succeeded on server)
+    // Late server packet lands while paused: bag is now empty + target chest confirms +40 raw_iron
     setBodyBag(body, 'raw_iron', 0, 35);
+    body.inspectWindow = () => ({
+      epoch: body.epoch,
+      isPlayerInventory: false,
+      pos: chestPos,
+      dimension: 'overworld',
+      containerSlots: [{ slot: 0, name: 'raw_iron', count: 40 }],
+      beforeItemCount: 0,
+      updatedAt: Date.now() + 10,
+    });
     const rev = await revisePlan('late-confirm-2', fenced.plan_id, fenced.plan_rev, {
       tail: [
         { id: 'gather_remaining', code: 'await mc.dig({ pos: { x: 1, y: 64, z: 0 } }); return { ok: true };', expect: { item: 'raw_iron', min: 24 }, next: '$done' },

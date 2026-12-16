@@ -120,7 +120,8 @@ test('conditional plan executes only gather when bag has free slots and only dep
     body.setBlock(chestPos, 'chest');
     const afterSeq = core.events.seq;
     const res = await startPlan('scene-free', { objective: { item: 'raw_iron', target: 64, basis: 'collected' }, steps: steps() });
-    assert.equal(res.plan_state, 'completed');
+    assert.equal(res.plan_state, 'needs_attention');
+    assert.equal(res.blocker?.reason, 'objective_unmet');
     assert.deepEqual(executed, ['gather-action']);
     const st = await planStatus(res.plan_id);
     assert.equal(st.branch_decision?.outcome, 'matched');
@@ -128,7 +129,7 @@ test('conditional plan executes only gather when bag has free slots and only dep
     assert.equal(st.remaining_need?.confirmed, 8);
     assert.equal(st.remaining_need?.remaining, 56);
     const ev = await core.call('get_events', { after: afterSeq, wait_s: 0, wait_mode: 'attention' });
-    assert.deepEqual(ev.events.map((e) => e.type), ['plan_finished']);
+    assert.deepEqual(ev.events.map((e) => e.type), ['needs_attention', 'decision_needed']);
   }
 
   {
@@ -145,13 +146,14 @@ test('conditional plan executes only gather when bag has free slots and only dep
     body.setBlock(chestPos, 'chest');
     const afterSeq = core.events.seq;
     const res = await startPlan('scene-full', { objective: { item: 'raw_iron', target: 64, basis: 'collected' }, steps: steps() });
-    assert.equal(res.plan_state, 'completed');
+    assert.equal(res.plan_state, 'needs_attention');
+    assert.equal(res.blocker?.reason, 'objective_unmet');
     assert.deepEqual(executed, ['deposit-action']);
     const st = await planStatus(res.plan_id);
     assert.equal(st.branch_decision?.outcome, 'not_matched');
     assert.equal(st.branch_decision?.next_step, 'deposit_chest');
     const ev = await core.call('get_events', { after: afterSeq, wait_s: 0, wait_mode: 'attention' });
-    assert.deepEqual(ev.events.map((e) => e.type), ['plan_finished']);
+    assert.deepEqual(ev.events.map((e) => e.type), ['needs_attention', 'decision_needed']);
   }
 });
 
@@ -164,6 +166,7 @@ test('three-way unknown pauses cleanly (stale bag, unseen block, missing branch)
       runner: {
         start(code) {
           executed.push(code);
+          if (code === 'gather-run') body.inventory.raw_iron = 8;
           return { done: Promise.resolve({ state: 'ok', effects: FX.CONFIRMED, returned: { confirmed: 4 } }), stop() {} };
         },
       },
@@ -187,7 +190,8 @@ test('three-way unknown pauses cleanly (stale bag, unseen block, missing branch)
 
     stale = false;
     const resumed = await resumePlan('stale-bag-resume', paused.plan_id, paused.plan_rev);
-    assert.equal(resumed.plan_state, 'completed');
+    assert.equal(resumed.plan_state, 'needs_attention');
+    assert.equal(resumed.blocker?.reason, 'objective_unmet');
     assert.deepEqual(executed, ['gather-run']);
     assert.equal((await planStatus(paused.plan_id)).remaining_need?.remaining, 28);
   }
@@ -228,11 +232,12 @@ test('three-way unknown pauses cleanly (stale bag, unseen block, missing branch)
   // 3. Bounded loop stops cleanly at max_iterations with exact action count and remaining need
   {
     let gathers = 0;
-    const { startPlan, planStatus } = await makeConditionalDaemon(t, {
+    const { body, startPlan, planStatus } = await makeConditionalDaemon(t, {
       bodyOpts: { inventory: { raw_iron: 4 } },
       runner: {
         start() {
           gathers++;
+          body.inventory.raw_iron = (body.inventory.raw_iron ?? 0) + 8;
           return { done: Promise.resolve({ state: 'ok', effects: FX.CONFIRMED, returned: { confirmed: 8 } }), stop() {} };
         },
       },
@@ -405,7 +410,8 @@ test('unconfirmed write fence blocks branching and replay, plan revision invalid
         ],
       },
     });
-    assert.equal(started.plan_state, 'completed');
+    assert.equal(started.plan_state, 'needs_attention');
+    assert.equal(started.blocker?.reason, 'objective_unmet');
     const st = await call('status', { plan_id: started.plan_id });
     assert.equal(st.branch_decision?.outcome, 'matched');
     assert.equal(st.remaining_need?.confirmed, 6);

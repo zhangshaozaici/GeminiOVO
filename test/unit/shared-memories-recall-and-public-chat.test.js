@@ -199,9 +199,19 @@ test('proactive recall enforces location/topic triggers, 30-min cooldown boundar
   placePlayer(body, { name: 'Alex', uuid: ALEX_UUID, pos: { x: 100, y: 64, z: -20 } });
 
   // Seed 2 public-safe memories: one verified shared_experience at cherry grove, one owner_told about campfire
-  await core.call('memory', {
+  const campfire = await core.call('memory', {
     action: 'remember',
     scope: 'shared',
+    id: 'mem-campfire',
+    text: '北坡营火是我们第一次聊通宵的地方',
+    tags: ['营火', '北坡'],
+    pos: { x: -80, y: 70, z: 50 },
+    dimension: 'overworld',
+  });
+  await core.sharedMemoryStore.recordCurated({
+    worldScopeKey: campfire.world_scope_key,
+    ownerKey: campfire.owner_key,
+    ownerName: 'Alex',
     id: 'mem-cherry',
     text: '上次咱俩在樱花林绕了一大圈又回到原点了',
     tags: ['樱花林', '迷路'],
@@ -214,15 +224,6 @@ test('proactive recall enforces location/topic triggers, 30-min cooldown boundar
       ownerKey: `uuid:${ALEX_UUID.replace(/-/g, '')}`,
       proof_id: 'proof-cherry-1',
     },
-  });
-  await core.call('memory', {
-    action: 'remember',
-    scope: 'shared',
-    id: 'mem-campfire',
-    text: '北坡营火是我们第一次聊通宵的地方',
-    tags: ['营火', '北坡'],
-    pos: { x: -80, y: 70, z: 50 },
-    dimension: 'overworld',
   });
   // Also store a sensitive memory right at the same cherry grove -> must NEVER be chosen for proactive recall
   await core.call('memory', {
@@ -341,10 +342,20 @@ test('manual owner inquiry bypasses 30-min proactive cooldown while enforcing pu
   // Only Alex is present right now (unambiguous)
   placePlayer(body, { name: 'Alex', uuid: ALEX_UUID, pos: { x: 20, y: 64, z: 20 } });
 
-  await core.call('memory', {
+  const alexStash = await core.call('memory', {
     action: 'remember',
     scope: 'shared',
     player: 'Alex',
+    id: 'alex-stash',
+    text: '私人箱子藏在地下室，箱子里有3组钻石',
+    tags: ['箱子', '钻石'],
+    pos: { x: 20, y: 64, z: 20 },
+    dimension: 'overworld',
+  });
+  await core.sharedMemoryStore.recordCurated({
+    worldScopeKey: alexStash.world_scope_key,
+    ownerKey: alexStash.owner_key,
+    ownerName: 'Alex',
     id: 'alex-bridge',
     text: '上次咱俩在木桥上被雨淋成了落汤鸡',
     tags: ['木桥', '下雨'],
@@ -357,16 +368,6 @@ test('manual owner inquiry bypasses 30-min proactive cooldown while enforcing pu
       ownerKey: `uuid:${ALEX_UUID.replace(/-/g, '')}`,
       proof_id: 'proof-bridge-1',
     },
-  });
-  await core.call('memory', {
-    action: 'remember',
-    scope: 'shared',
-    player: 'Alex',
-    id: 'alex-stash',
-    text: '私人箱子藏在地下室，箱子里有3组钻石',
-    tags: ['箱子', '钻石'],
-    pos: { x: 20, y: 64, z: 20 },
-    dimension: 'overworld',
   });
   await core.call('memory', {
     action: 'remember',

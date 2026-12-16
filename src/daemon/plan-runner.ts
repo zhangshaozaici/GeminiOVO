@@ -23,11 +23,14 @@ import type { DaemonExecutionState, DaemonRuntimeView } from './daemon-host.js';
 import type { MetricsTracker } from './metrics-tracker.js';
 import {
   applyPlanBranchTransition,
+  checkPlanStepDependencies,
+  clearPassStepIds,
   computeRemainingNeed,
   ensureBranchState,
   hasConditionalPlanConfig,
   invalidatePlanBranches,
   recordBranchStepOutcome,
+  recordStepCompletedInPass,
   type PlanBranchEvalContext,
 } from './plan-branching.js';
 import {
@@ -65,6 +68,7 @@ import {
   type EnrouteJourneyTracker, type EnrouteProposalController,
 } from './enroute-detour-scheduler.js';
 import type { SmeltWatchManager, SmeltWatchRecord } from './smelt-watch.js';
+import type { UnresolvedWriteLedger } from './unresolved-writes.js';
 import {
   asNumber,
   asRecord,
@@ -149,6 +153,7 @@ export interface PlanRunnerHost extends DaemonRuntimeView {
   startJob: (invocationOrCode: UnknownRecord | string, opts?: UnknownRecord) => JobRecord;
   removeQueuedAt: (idx: number, reason?: string) => unknown;
   emitQueueLowWater?: (job: JobRecord, extra?: UnknownRecord) => void;
+  unresolvedWrites?: UnresolvedWriteLedger;
 }
 
 export class PlanRunner {
@@ -231,6 +236,7 @@ export class PlanRunner {
     this.host.smeltWatch?.onPlanRevised(plan.id, plan.rev);
     this.host.enrouteDetour?.onPlanRevised(plan.id);
     resetPlanInterleaveOnRevise(plan, tailIds);
+    clearPassStepIds(plan, tailIds);
     if (hasConditionalPlanConfig(plan)) ensureBranchState(plan);
     syncTripLedgerOnRevise(plan, prevObjective, this.host.getBody(), this.host.getEpoch());
     invalidatePlanBranches(plan);
@@ -274,6 +280,7 @@ export class PlanRunner {
       command: invocation.command,
       queued,
       reclaimablePlanIds,
+      worldKey: this.host.activeWorldKey(),
     });
   }
 
@@ -417,8 +424,7 @@ export class PlanRunner {
     const lease = job.lease as BodyLease;
     const { budget } = plan;
     const callsBefore = budget.usedReadCalls + budget.usedWriteCalls;
-    let effects: ReturnType<typeof mergeEffects> = FX.CONFIRMED;
-    let result: ActionReceipt = { state: J.OK, effects };
+    let result: ActionReceipt = { state: J.OK, effects: FX.CONFIRMED };
     let advancing = false;
     const checkAdmission = () => {
       checkScope();
@@ -427,10 +433,18 @@ export class PlanRunner {
     };
     const hasWriteFence = () =>
       Boolean(this.host.arbiter.dirty || this.host.arbiter.hasActiveWriteFence?.(lease.mutationRecord ?? null));
-    if (plan.objective) {
-      ensureTripLedger(plan, this.host.getBody(), this.host.getEpoch());
-      reconcilePendingUnknownOnResume(plan, this.host.getBody(), this.host.getEpoch(), hasWriteFence());
-    }
+    const hasPlanUnresolved = () =>
+      Boolean(plan.tripLedger?.pendingReconcile || this.host.unresolvedWrites?.hasUnresolvedForPlan(plan.id));
+    const tryReconcilePending = () => {
+      if (plan.objective) ensureTripLedger(plan, this.host.getBody(), this.host.getEpoch());
+      if (!hasPlanUnresolved()) return false;
+      return reconcilePendingUnknownOnResume(plan, this.host.getBody(), this.host.getEpoch(), hasWriteFence(), {
+        worldKey: this.host.activeWorldKey(), unresolvedWrites: this.host.unresolvedWrites,
+      });
+    };
+    tryReconcilePending();
+    let effects: ReturnType<typeof mergeEffects> =
+      hasPlanUnresolved() || plan.effects === FX.UNKNOWN ? FX.UNKNOWN : FX.CONFIRMED;
     const planDispatch = wrapPlanDispatch(plan, dispatch, () => this.host.getBody());
     const branchCtx: PlanBranchEvalContext = {
       body: this.host.getBody(),
@@ -459,6 +473,7 @@ export class PlanRunner {
       if (outcome.action === 'continue') advancing = true;
       return outcome.action;
     };
+    let stepDispatchSeq = 0;
     while (
       !job.stopping &&
       !job.yieldRequested &&
@@ -508,6 +523,9 @@ export class PlanRunner {
       let activeDetour: ActivePlanDetourContext | null = null, travelJourneyId: string | null = null, detachTravelHook: (() => void) | null = null;
       const stepRevBefore = plan.rev;
       const stepRevisedRevBefore = plan.revisedRev ?? 1;
+      let dispatchWorldKey = plan.worldKey ?? this.host.activeWorldKey();
+      let dispatchDimension = safeBodyDimension(this.host.getBody());
+      let dispatchReceiptId = `${job.id}:step:${++stepDispatchSeq}`;
       job.checkPlanFacts = null;
       result = { state: J.OK, effects: FX.CONFIRMED };
       try {
@@ -524,6 +542,22 @@ export class PlanRunner {
         if (index >= plan.steps.length) break;
         step = plan.steps[index];
         if (skipSettledInterleaveStep(plan, job, index, this.host.events)) { advancing = true; continue; }
+        const depCheck = checkPlanStepDependencies(plan, step);
+        if (!depCheck.ok) {
+          plan.retry = null;
+          plan.activeIndex = null;
+          const missing = [...depCheck.missingAfter, ...depCheck.missingRefs];
+          job.planBlocker = {
+            reason: 'unmet_step_dependency',
+            detail: {
+              step_id: step.id,
+              ...(depCheck.missingAfter.length ? { missing_after: depCheck.missingAfter } : {}),
+              ...(depCheck.missingRefs.length ? { missing_refs: depCheck.missingRefs } : {}),
+            },
+            requires_revision: true,
+          };
+          break;
+        }
         plan.activeIndex = index;
         plan.current = step.id;
         if (step.mode === 'branch') {
@@ -540,10 +574,14 @@ export class PlanRunner {
           : (step.checkpoint = { spentEdits: { broken: 0, placed: 0, opened: 0 }, dispatched: false, unresolvedDispatch: false, reflexPaused: false });
         job.stepCheckpoint = checkpoint;
         checkAdmission();
-        invocation = clampCollectOnlyInvocation(this.resolvePlanStep(plan, step), this.host.smeltWatch, this.host.activeWorldKey());
+        dispatchWorldKey = plan.worldKey ?? this.host.activeWorldKey();
+        dispatchDimension = safeBodyDimension(this.host.getBody());
+        invocation = clampCollectOnlyInvocation(this.resolvePlanStep(plan, step), this.host.smeltWatch, dispatchWorldKey, {
+          planId: plan.id, planRev: stepRevBefore, dimension: dispatchDimension,
+        });
         const preStepBlocker = preparePlanTripStep({
           plan, step, invocation, body: this.host.getBody(), currentEpoch: this.host.getEpoch(),
-          profile: this.host.getProfile?.(), worldKey: this.host.activeWorldKey(),
+          profile: this.host.getProfile?.(), worldKey: plan.worldKey ?? this.host.activeWorldKey(),
         });
         if (preStepBlocker) { job.planBlocker = preStepBlocker; break; }
         const smeltAction = evaluatePlanSmeltWait({
@@ -683,12 +721,8 @@ export class PlanRunner {
       );
       if (invocation?.mode === 'playbook') {
         this.host.smeltWatch?.recordFromReceipt({
-          worldKey: this.host.activeWorldKey(),
-          jobId: job.id,
-          planId: plan.id,
-          planRev: plan.rev,
-          invocation,
-          receipt: result,
+          worldKey: dispatchWorldKey, dimension: dispatchDimension, jobId: job.id,
+          planId: plan.id, planRev: stepRevBefore, receiptId: dispatchReceiptId, invocation, receipt: result,
         });
       }
       if (interleavedFromIndex !== null && interleavedWatch && invocation) {
@@ -722,7 +756,11 @@ export class PlanRunner {
           ...(retObj?.remaining !== undefined ? { remaining: retObj.remaining } : {}),
           fact,
         });
+        recordStepCompletedInPass(plan, step.id);
         recordBranchStepOutcome(plan, step.id, plan.objective ? undefined : confirmed, asString(result.effects));
+        if (effects === FX.UNKNOWN && plan.tripLedger?.pendingReconcile && !checkpoint.unresolvedDispatch && tryReconcilePending() && !hasPlanUnresolved()) {
+          effects = FX.CONFIRMED;
+        }
         const tripOutcome = plan.objective
           ? recordTripStepOutcome(plan, step, invocation, result, this.host.getBody(), this.host.getEpoch())
           : null;
@@ -784,15 +822,27 @@ export class PlanRunner {
       job.planBlocker = buildPlanFailureBlocker({
         plan, job, step, invocation, result, body: this.host.getBody(), currentEpoch: this.host.getEpoch(),
         unresolved: checkpoint.unresolvedDispatch, effects, reason, requiresRevision, stall,
+        worldKey: plan.worldKey ?? this.host.activeWorldKey(),
       });
       break;
     }
     plan.activeIndex = null;
     plan.finishing = true;
     const allVerified = Boolean(!job.planBlocker && !job.stopping && !job.yieldRequested && !job.planCancelled && result.state === J.OK);
-    const finalEffects = allVerified && effects === FX.PARTIAL ? FX.CONFIRMED : effects;
+    const finalEffects = hasPlanUnresolved() ? FX.UNKNOWN : allVerified && effects === FX.PARTIAL ? FX.CONFIRMED : effects;
     if (plan.objective) {
       plan.lastRemainingNeed = computeRemainingNeed(plan, this.host.getBody(), this.host.getEpoch(), finalEffects);
+      if (
+        allVerified &&
+        plan.lastRemainingNeed &&
+        (plan.lastRemainingNeed.unverifiable || (plan.lastRemainingNeed.remaining !== null && plan.lastRemainingNeed.remaining > 0))
+      ) {
+        const need = plan.lastRemainingNeed;
+        job.planBlocker = {
+          reason: 'objective_unmet', requires_revision: true, completed: need.confirmed, trips: need.trips, remaining_need: need,
+          detail: { steps_finished: true, objective_complete: false, item: plan.objective.item, target: plan.objective.target, confirmed: need.confirmed, remaining: need.remaining },
+        };
+      }
     }
     const startedAt = asNumber(job.startedAt) ?? Date.now();
     return withRunnerEvidence(result, {

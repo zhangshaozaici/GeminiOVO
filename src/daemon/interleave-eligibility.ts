@@ -1,6 +1,7 @@
-import { EFFECT_CERTAINTY as FX, isValidPoint } from '../contracts/index.js';
+import { EFFECT_CERTAINTY as FX, computeCraftMaterialDemand, isValidPoint } from '../contracts/index.js';
 import type { ActionArbiter, BodyLease } from './action-arbiter.js';
 import { safeBodyPos } from './body-accessors.js';
+import { observeInventorySnapshot } from './inventory-observation.js';
 import type { SmeltWatchManager, SmeltWatchRecord } from './smelt-watch.js';
 import {
   asNumber,
@@ -32,22 +33,6 @@ const CHEST_PARTNER_OFFSETS: Readonly<Record<string, Readonly<Record<'left' | 'r
 const CONTAINER_BLOCKS = new Set(['chest', 'trapped_chest', 'barrel', 'shulker_box', 'ender_chest']);
 const TOOL_SUFFIXES = ['_pickaxe', '_axe', '_shovel', '_sword', '_hoe'];
 const ESSENTIAL_GEAR_ITEMS = new Set(['shield', 'bucket', 'water_bucket', 'flint_and_steel', 'shears']);
-
-const CRAFT_RESERVED_INGREDIENTS: Readonly<Record<string, Readonly<Record<string, number>>>> = Object.freeze({
-  bucket: { iron_ingot: 3 },
-  shears: { iron_ingot: 2 },
-  shield: { iron_ingot: 1, oak_planks: 6 },
-  iron_pickaxe: { iron_ingot: 3, stick: 2 },
-  iron_axe: { iron_ingot: 3, stick: 2 },
-  iron_sword: { iron_ingot: 2, stick: 1 },
-  iron_shovel: { iron_ingot: 1, stick: 2 },
-  iron_hoe: { iron_ingot: 2, stick: 2 },
-  hopper: { iron_ingot: 5, chest: 1 },
-  compass: { iron_ingot: 4, redstone: 1 },
-  cauldron: { iron_ingot: 7 },
-  anvil: { iron_ingot: 31 },
-  blast_furnace: { iron_ingot: 5, furnace: 1 },
-});
 
 export interface CleanSwitchCheckOptions {
   body: DaemonBodyPortLike;
@@ -83,6 +68,13 @@ export interface InterleaveCandidateInput {
   hasControlFlow?: boolean;
 }
 
+export interface UnknownMaterialDemand {
+  item: string;
+  count: number;
+  reason: string;
+  stepId?: string;
+}
+
 export interface InterleaveScreenContext {
   body: DaemonBodyPortLike;
   currentEpoch: number;
@@ -96,6 +88,7 @@ export interface InterleaveScreenContext {
   reservedItems?: Readonly<Record<string, number>>;
   reservedTools?: readonly string[];
   requiredFreeSlots?: number;
+  unknownMaterialDemands?: readonly UnknownMaterialDemand[];
   completedStepIds?: ReadonlySet<string>;
   planStrictOrder?: boolean;
   settledIds?: ReadonlySet<string>;
@@ -125,6 +118,7 @@ export interface MainTaskReservationSummary {
   reservedItems: Record<string, number>;
   reservedTools: string[];
   requiredFreeSlots: number;
+  unknownMaterialDemands: UnknownMaterialDemand[];
 }
 
 function stripPrefix(name: unknown): string {
@@ -162,36 +156,11 @@ export function readInterleaveSlotInfo(body: DaemonBodyPortLike, currentEpoch: n
   counts: Record<string, number>;
   slotSnapshot: UnknownRecord;
 } | { ok: false; reason: string } {
-  const raw = asRecord(body.slotSnapshot?.());
-  if (!raw) return { ok: false, reason: 'inventory_unavailable' };
-  if (raw.stale === true) return { ok: false, reason: 'inventory_stale' };
-  if (raw.epoch !== undefined && raw.epoch !== currentEpoch) return { ok: false, reason: 'inventory_epoch_stale' };
-  const counts: Record<string, number> = Object.create(null);
-  let freeSlots: number | null = null;
-  if (Array.isArray(raw.slots)) {
-    for (const s of raw.slots) {
-      const rec = asRecord(s);
-      if (!rec) continue;
-      if (rec.state === 'present_unknown') return { ok: false, reason: 'inventory_unknown_slot' };
-      const name = stripPrefix(rec.name);
-      const count = asNumber(rec.count);
-      if (name && count !== undefined && count > 0) {
-        counts[name] = (counts[name] ?? 0) + Math.floor(count);
-      }
-    }
-    if (raw.slots.length > STORAGE_SLOTS_END) {
-      let empty = 0;
-      for (let i = STORAGE_SLOTS_START; i <= STORAGE_SLOTS_END; i++) {
-        if (!raw.slots[i]) empty++;
-      }
-      freeSlots = empty;
-    }
-  }
-  if (typeof raw.emptySlots === 'number' && Number.isSafeInteger(raw.emptySlots) && raw.emptySlots >= 0 && raw.emptySlots <= 36) {
-    freeSlots = raw.emptySlots;
-  }
-  if (freeSlots === null) return { ok: false, reason: 'unverifiable_free_slots' };
-  return { ok: true, freeSlots, counts, slotSnapshot: raw };
+  const obs = observeInventorySnapshot(body, currentEpoch);
+  if (!obs.ok) return { ok: false, reason: obs.reason ?? 'inventory_unavailable' };
+  if (obs.hasUnknownSlots) return { ok: false, reason: 'inventory_unknown_slot' };
+  if (obs.freeSlots === null || !obs.slotSnapshot) return { ok: false, reason: 'unverifiable_free_slots' };
+  return { ok: true, freeSlots: obs.freeSlots, counts: obs.knownCounts, slotSnapshot: obs.slotSnapshot };
 }
 
 /**
@@ -453,24 +422,32 @@ export function collectMainTaskReservations({
   profileMeta?: ProfileMetaLike | null;
   inventoryCounts?: Readonly<Record<string, number>>;
 }): MainTaskReservationSummary {
-  const reservedItems: Record<string, number> = Object.create(null);
+  const watchReserved: Record<string, number> = Object.create(null);
+  const seqReserved: Record<string, number> = Object.create(null);
   const tools = new Set<string>();
+  const unknownMaterialDemands: UnknownMaterialDemand[] = [];
   let requiredFreeSlots = 0;
 
-  const reserve = (item: unknown, count: number) => {
+  const reserveWatch = (item: unknown, count: number) => {
     const clean = stripPrefix(item);
     if (!clean || !Number.isFinite(count) || count <= 0) return;
-    reservedItems[clean] = Math.max(reservedItems[clean] ?? 0, Math.ceil(count));
+    watchReserved[clean] = Math.max(watchReserved[clean] ?? 0, Math.ceil(count));
+  };
+  const reserveSeq = (item: unknown, count: number) => {
+    const clean = stripPrefix(item);
+    if (!clean || !Number.isFinite(count) || count <= 0) return;
+    seqReserved[clean] = (seqReserved[clean] ?? 0) + Math.ceil(count);
   };
 
   for (const w of watches) {
     if (w.remaining > 0) {
-      reserve(w.outputItem, w.targetCount);
-      if (w.inputItem) reserve(w.inputItem, w.remaining);
+      reserveWatch(w.outputItem, w.targetCount);
+      if (w.inputItem) reserveWatch(w.inputItem, w.remaining);
       requiredFreeSlots += Math.max(1, Math.ceil(w.remaining / 64));
     }
   }
 
+  const simulatedBag: Record<string, number> = { ...inventoryCounts };
   for (const inv of mainInvocations) {
     const pb = asString(inv.playbook);
     const params = asRecord(inv.params);
@@ -479,18 +456,37 @@ export function collectMainTaskReservations({
       const count = Math.max(1, Math.floor(asNumber(params.count) ?? 1));
       const target = stripPrefix(params.item);
       if (params.method === 'smelt') {
-        if (params.input) reserve(params.input, count);
-        reserve(params.fuelItem ?? params.fuel ?? 'coal', Math.max(1, Math.ceil(count / 8)));
-        if (target) reserve(target, count);
+        if (params.input) reserveSeq(params.input, count);
+        reserveSeq(params.fuelItem ?? params.fuel ?? 'coal', Math.max(1, Math.ceil(count / 8)));
+        if (target) reserveWatch(target, count);
       } else {
-        const ings = CRAFT_RESERVED_INGREDIENTS[target];
-        if (ings) {
-          for (const [ing, qty] of Object.entries(ings)) reserve(ing, qty * count);
+        const demand = computeCraftMaterialDemand(target, count, simulatedBag);
+        if (demand.known) {
+          for (const [ing, qty] of Object.entries(demand.ingredients)) {
+            reserveSeq(ing, qty);
+            simulatedBag[ing] = Math.max(0, (simulatedBag[ing] ?? 0) - qty);
+          }
+          if (demand.totalOutput > 0) {
+            requiredFreeSlots = Math.max(requiredFreeSlots, Math.min(4, Math.ceil(demand.totalOutput / 64)));
+          }
+        } else {
+          const stepId = asString(inv.stepId);
+          unknownMaterialDemands.push({
+            item: target || 'unknown_item',
+            count,
+            reason: 'unknown_craft_recipe',
+            ...(stepId ? { stepId } : {}),
+          });
         }
         if (target === 'bucket') requiredFreeSlots = Math.max(requiredFreeSlots, 1);
       }
     }
-    if (params.fuelItem ?? params.fuel) reserve(params.fuelItem ?? params.fuel, 1);
+    if (params.fuelItem ?? params.fuel) reserveWatch(params.fuelItem ?? params.fuel, 1);
+  }
+
+  const reservedItems: Record<string, number> = Object.create(null);
+  for (const key of new Set([...Object.keys(watchReserved), ...Object.keys(seqReserved)])) {
+    reservedItems[key] = Math.max(watchReserved[key] ?? 0, seqReserved[key] ?? 0);
   }
 
   if (Array.isArray(profileMeta?.keepItems)) {
@@ -502,7 +498,7 @@ export function collectMainTaskReservations({
   for (const [name, count] of Object.entries(inventoryCounts)) {
     if (count > 0 && isToolOrEssentialGear(name)) tools.add(name);
   }
-  return { reservedItems, reservedTools: [...tools], requiredFreeSlots };
+  return { reservedItems, reservedTools: [...tools], requiredFreeSlots, unknownMaterialDemands };
 }
 
 function checkTransferMaterialConflict(
@@ -543,7 +539,7 @@ function buildProtectedDispatchInvocation(
   invocation: UnknownRecord,
   reservedItems: Readonly<Record<string, number>>,
   reservedTools: readonly string[],
-): UnknownRecord {
+): UnknownRecord | null {
   if (invocation.playbook !== 'transfer') return structuredClone(invocation);
   const cloned = structuredClone(invocation);
   const params = asRecord(cloned.params) ?? {};
@@ -551,7 +547,8 @@ function buildProtectedDispatchInvocation(
   const merged = new Set<string>(existing.map(stripPrefix).filter(Boolean));
   for (const item of Object.keys(reservedItems)) merged.add(item);
   for (const tool of reservedTools) merged.add(tool);
-  params.keepItems = [...merged].slice(0, MAX_KEEP_ITEMS);
+  if (merged.size > MAX_KEEP_ITEMS) return null;
+  params.keepItems = [...merged];
   cloned.params = params;
   return cloned;
 }
@@ -636,8 +633,22 @@ export function evaluateInterleaveCandidate(
 
   const reservedItems: Record<string, number> = { ...(ctx.reservedItems ?? {}) };
   const reservedTools: string[] = [...(ctx.reservedTools ?? [])];
+  if (inv.playbook === 'transfer' && ctx.unknownMaterialDemands && ctx.unknownMaterialDemands.length > 0) {
+    const mode = asString(invParams?.mode) ?? 'stash';
+    if (mode !== 'restock') {
+      return reject('unknown_main_task_material_demand', {
+        mode,
+        unknownMaterialDemands: ctx.unknownMaterialDemands.map((d) => ({ ...d })),
+      });
+    }
+  }
   const conflictItem = checkTransferMaterialConflict(invParams, reservedItems, reservedTools, slotInfo.counts);
   if (conflictItem) return reject('conflicts_with_reserved_material', { item: conflictItem });
+
+  const dispatchInvocation = buildProtectedDispatchInvocation(inv, reservedItems, reservedTools);
+  if (!dispatchInvocation) {
+    return reject('reserved_keep_items_overflow', { maxKeepItems: MAX_KEEP_ITEMS });
+  }
 
   const requiredFreeSlots = Math.max(0, ctx.requiredFreeSlots ?? 0) + targetSpec.workingFreeSlots;
   if (slotInfo.freeSlots < requiredFreeSlots) {
@@ -673,6 +684,6 @@ export function evaluateInterleaveCandidate(
     requiredFreeSlots,
     reservedItems,
     reservedTools,
-    dispatchInvocation: buildProtectedDispatchInvocation(inv, reservedItems, reservedTools),
+    dispatchInvocation,
   };
 }

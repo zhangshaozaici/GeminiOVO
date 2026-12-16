@@ -1,6 +1,7 @@
 import {
   ERROR_CODES as E,
   JOB_STATES as J,
+  WRITE_CAPABILITY_IDS,
   ContractError,
   normalizeRunScriptInvocation,
 } from '../../contracts/index.js';
@@ -27,6 +28,55 @@ import type { SupportServices } from './support-wiring.js';
 export interface DaemonCallOptions extends McpCallMeta {
   receiptSource?: string;
   _callMeta?: { countScriptError: boolean };
+}
+
+const WRITE_CAP_METHOD_RE = new RegExp(
+  `\\bmc\\s*\\.\\s*(?:${WRITE_CAPABILITY_IDS.map((id) => id.slice(3)).join('|')})\\b|\\bmc\\s*\\[|\\bactiveMc\\b`,
+);
+const NON_WINDOW_WRITE_RE = new RegExp(
+  `\\bmc\\s*\\.\\s*(?:${WRITE_CAPABILITY_IDS.filter((id) => id !== 'mc.window').map((id) => id.slice(3)).join('|')})\\b|\\bmc\\s*\\[|\\bactiveMc\\b`,
+);
+const READONLY_WINDOW_ACTIONS = new Set(['close', 'inspect', 'inspect_slots', 'slot_options']);
+
+function isWriteCapableCode(code: string): boolean {
+  if (!WRITE_CAP_METHOD_RE.test(code)) return false;
+  if (NON_WINDOW_WRITE_RE.test(code)) return true;
+  const winActions = [...code.matchAll(/\bmc\s*\.\s*window\s*\(\s*\{[^}]*?\baction\s*:\s*['"]([^'"]+)['"]/g)].map((m) => m[1]);
+  const allWinCalls = [...code.matchAll(/\bmc\s*\.\s*window\b/g)];
+  if (winActions.length > 0 && winActions.length === allWinCalls.length && winActions.every((a) => READONLY_WINDOW_ACTIONS.has(a))) {
+    return false;
+  }
+  return true;
+}
+
+function isWriteCapableStep(step: UnknownRecord): boolean {
+  const playbook = asString(step.playbook);
+  if (playbook) return playbook !== 'survey';
+  const code = asString(step.code);
+  if (code !== undefined) return isWriteCapableCode(code);
+  return false;
+}
+
+function isWriteCapableInvocation(invocation: UnknownRecord, execState: DaemonExecutionState): boolean {
+  const mode = asString(invocation.mode);
+  if (mode === 'queue') return false;
+  if (mode === 'playbook') return asString(invocation.playbook) !== 'survey';
+  if (mode === 'pipeline') {
+    const cmd = asRecord(invocation.command);
+    if (cmd?.op === 'revise' || cmd?.op === 'append') return false;
+    if (cmd?.op === 'start' && Array.isArray(cmd.steps)) {
+      return cmd.steps.some((s) => isWriteCapableStep(asRecord(s) ?? {}));
+    }
+    if (cmd?.op === 'resume') {
+      const planId = asString(cmd.plan_id);
+      const plan = planId ? execState.plans.get(planId) : undefined;
+      if (!plan) return false;
+      const startIdx = plan.retry ?? plan.next;
+      return plan.steps.slice(startIdx).some((s) => isWriteCapableStep(s as UnknownRecord));
+    }
+    return false;
+  }
+  return isWriteCapableCode(asString(invocation.code) ?? '');
 }
 
 export interface McpToolRouterHost {
@@ -63,6 +113,7 @@ export interface McpToolRouterHost {
   metricsSnapshot: (opts?: UnknownRecord) => UnknownRecord;
   once: <T>(id: string, signature: string, fn: () => T, onReuse?: () => void) => T;
   hasRequest: (id: string) => boolean;
+  isUnresolvedPoolFull?: () => boolean;
   buildRenderRuntime: (
     client: string,
     args: UnknownRecord,
@@ -215,7 +266,16 @@ export async function dispatchRunScriptCall(
   let waitingForBody = false;
   let shouldQueue = false;
   const allowQueueFull = queueMode === 'replace' || replaceJobId !== undefined;
+  const assertUnresolvedCapacity = () => {
+    if (!host.hasRequest(reqId) && host.isUnresolvedPoolFull?.() && isWriteCapableInvocation(invocation, execState)) {
+      throw new ContractError(
+        E.UNCONFIRMED_EFFECT,
+        'Unresolved write reconciliation pool is at capacity; inspect status() and reconcile before dispatching new writes.',
+      );
+    }
+  };
   if (!host.hasRequest(reqId)) {
+    assertUnresolvedCapacity();
     if (pipeline?.op === 'resume' && replaceJobId === undefined) planRunner.resumePlan(pipeline as PlanCommandBase);
     const checkPrePending = ({ allowBusyQueue = false, allowFull = false } = {}) => {
       host.ready();
@@ -274,6 +334,7 @@ export async function dispatchRunScriptCall(
       if (signal?.aborted && !host.hasRequest(reqId)) {
         throw new ContractError(E.INTERRUPTED, 'Aborted before body admission.');
       }
+      assertUnresolvedCapacity();
     }
   }
   const job = host.once(
@@ -288,6 +349,7 @@ export async function dispatchRunScriptCall(
           intent: asString(args.intent) ?? null,
           reason: asString(args.reason) ?? null,
           requestId: reqId,
+          dedupSig,
         });
       }
       if (shouldQueue || execState.active) {
@@ -297,6 +359,7 @@ export async function dispatchRunScriptCall(
           intent: asString(args.intent) ?? null,
           reason: asString(args.reason) ?? null,
           requestId: reqId,
+          dedupSig,
           queueMode,
         });
       }
@@ -313,6 +376,7 @@ export async function dispatchRunScriptCall(
         intent: asString(args.intent) ?? null,
         reason: asString(args.reason) ?? null,
         requestId: reqId,
+        dedupSig,
       };
       const prevPendingReqId = host.getPendingRequestId();
       host.setPendingRequestId(reqId);

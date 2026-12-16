@@ -7,6 +7,7 @@ import {
   type PlanCondition,
   type PlanRefValue,
 } from '../contracts/index.js';
+import { observeInventorySnapshot } from './inventory-observation.js';
 import {
   computeTripRemainingNeed,
   evaluateTripLoopGuard,
@@ -98,58 +99,8 @@ function resolveRef(
 function readFreshInventory(
   body: DaemonBodyPortLike,
   currentEpoch: number,
-):
-  | { ok: true; inv: { epoch?: number; stale?: boolean; [key: string]: unknown } }
-  | { ok: false; reason: string; detail: UnknownRecord } {
-  const inv = body.slotSnapshot?.();
-  if (!inv || inv.stale === true || (inv.epoch !== undefined && inv.epoch !== currentEpoch)) {
-    return {
-      ok: false,
-      reason: 'inventory_stale',
-      detail: {
-        stale: inv?.stale ?? true,
-        inv_epoch: inv?.epoch ?? null,
-        current_epoch: currentEpoch,
-      },
-    };
-  }
-  return { ok: true, inv };
-}
-
-function readFreeSlotsFromSnapshot(inv: Record<string, unknown>): number | null {
-  const direct = inv.emptySlots;
-  if (typeof direct === 'number' && Number.isSafeInteger(direct) && direct >= 0 && direct <= 36) {
-    return direct;
-  }
-  if (Array.isArray(inv.slots) && inv.slots.length > STORAGE_SLOTS_END) {
-    let empty = 0;
-    for (let slot = STORAGE_SLOTS_START; slot <= STORAGE_SLOTS_END; slot++) {
-      if (!inv.slots[slot]) empty++;
-    }
-    return empty;
-  }
-  return null;
-}
-
-function readItemCountFromFreshBody(
-  body: DaemonBodyPortLike,
-  inv: Record<string, unknown>,
-  item: string,
-): number | null {
-  if (typeof body.authoritativeCount === 'function') {
-    const count = body.authoritativeCount(item);
-    if (typeof count === 'number' && Number.isFinite(count) && count >= 0) return count;
-  }
-  if (Array.isArray(inv.slots)) {
-    let total = 0;
-    for (const slot of inv.slots) {
-      if (isRecord(slot) && slot.name === item && typeof slot.count === 'number' && Number.isFinite(slot.count)) {
-        total += slot.count;
-      }
-    }
-    return total;
-  }
-  return null;
+) {
+  return observeInventorySnapshot(body, currentEpoch);
 }
 
 function readDistanceToPos(body: DaemonBodyPortLike, pos: Point3): number | null {
@@ -173,19 +124,18 @@ function evaluateCondition(
 
   if (cond.kind === 'free_slots') {
     chargeRead();
-    const fresh = readFreshInventory(body, currentEpoch);
-    if (!fresh.ok) {
-      return { outcome: 'unknown', reason: fresh.reason, detail: { kind: cond.kind, ...fresh.detail } };
+    const obs = readFreshInventory(body, currentEpoch);
+    if (!obs.ok) {
+      return { outcome: 'unknown', reason: obs.reason ?? 'inventory_stale', detail: { kind: cond.kind, inv_epoch: obs.epoch, current_epoch: currentEpoch } };
     }
-    const emptySlots = readFreeSlotsFromSnapshot(fresh.inv);
-    if (emptySlots === null) {
+    if (obs.freeSlots === null) {
       return { outcome: 'unknown', reason: 'inventory_unavailable', detail: { kind: cond.kind } };
     }
-    const matched = compareNumeric(emptySlots, cond.op, cond.value);
+    const matched = compareNumeric(obs.freeSlots, cond.op, cond.value);
     return {
       outcome: matched ? 'matched' : 'not_matched',
       reason: matched ? 'condition_matched' : 'condition_not_matched',
-      observed: { free_slots: emptySlots },
+      observed: { free_slots: obs.freeSlots },
     };
   }
 
@@ -205,18 +155,18 @@ function evaluateCondition(
       itemName = cond.item;
     }
     chargeRead();
-    const fresh = readFreshInventory(body, currentEpoch);
-    if (!fresh.ok) {
-      return { outcome: 'unknown', reason: fresh.reason, detail: { kind: cond.kind, item: itemName, ...fresh.detail } };
+    const obs = readFreshInventory(body, currentEpoch);
+    if (!obs.ok) {
+      return { outcome: 'unknown', reason: obs.reason ?? 'inventory_stale', detail: { kind: cond.kind, item: itemName, inv_epoch: obs.epoch, current_epoch: currentEpoch } };
     }
-    const count = readItemCountFromFreshBody(body, fresh.inv, itemName);
-    if (count === null) {
-      return { outcome: 'unknown', reason: 'inventory_unavailable', detail: { kind: cond.kind, item: itemName } };
+    const cmp = obs.compareCount(itemName, cond.op, cond.value);
+    if (cmp === 'unknown') {
+      return { outcome: 'unknown', reason: obs.hasUnknownSlots ? 'inventory_unknown_slot' : 'inventory_unavailable', detail: { kind: cond.kind, item: itemName } };
     }
-    const matched = compareNumeric(count, cond.op, cond.value);
+    const count = obs.exactCount(itemName) ?? obs.minCount(itemName);
     return {
-      outcome: matched ? 'matched' : 'not_matched',
-      reason: matched ? 'condition_matched' : 'condition_not_matched',
+      outcome: cmp,
+      reason: cmp === 'matched' ? 'condition_matched' : 'condition_not_matched',
       observed: { item: itemName, count },
     };
   }
@@ -272,18 +222,18 @@ function evaluateCondition(
     }
     if (plan.objective && plan.objective.item === itemName && plan.objective.basis === 'carried') {
       chargeRead();
-      const fresh = readFreshInventory(body, currentEpoch);
-      if (!fresh.ok) {
-        return { outcome: 'unknown', reason: fresh.reason, detail: { kind: cond.kind, item: itemName, ...fresh.detail } };
+      const obs = readFreshInventory(body, currentEpoch);
+      if (!obs.ok) {
+        return { outcome: 'unknown', reason: obs.reason ?? 'inventory_stale', detail: { kind: cond.kind, item: itemName, inv_epoch: obs.epoch, current_epoch: currentEpoch } };
       }
-      const carried = readItemCountFromFreshBody(body, fresh.inv, itemName);
-      if (carried === null) {
-        return { outcome: 'unknown', reason: 'inventory_unavailable', detail: { kind: cond.kind, item: itemName } };
+      const cmp = obs.compareCount(itemName, cond.op, cond.value);
+      if (cmp === 'unknown') {
+        return { outcome: 'unknown', reason: obs.hasUnknownSlots ? 'inventory_unknown_slot' : 'inventory_unavailable', detail: { kind: cond.kind, item: itemName } };
       }
-      const matched = compareNumeric(carried, cond.op, cond.value);
+      const carried = obs.exactCount(itemName) ?? obs.minCount(itemName);
       return {
-        outcome: matched ? 'matched' : 'not_matched',
-        reason: matched ? 'condition_matched' : 'condition_not_matched',
+        outcome: cmp,
+        reason: cmp === 'matched' ? 'condition_matched' : 'condition_not_matched',
         observed: { item: itemName, confirmed: carried, basis: 'carried' },
       };
     }
@@ -686,6 +636,85 @@ function evaluateBranchSpec(
   return { kind: 'pause', reason: 'missing_branch', requiresRevision: true, decision, remainingNeed };
 }
 
+export function recordStepCompletedInPass(plan: PlanRecord, stepId: string): void {
+  if (!plan.completedInPass) plan.completedInPass = new Set<string>();
+  plan.completedInPass.add(stepId);
+}
+
+function resetPassStepsFrom(plan: PlanRecord, targetIndex: number): void {
+  const start = Math.max(0, targetIndex);
+  const st = plan.interleaveState;
+  for (let i = start; i < plan.steps.length; i++) {
+    const id = plan.steps[i].id;
+    plan.completedInPass?.delete(id);
+    if (st) {
+      delete st.settledSteps[id];
+      delete st.partialSteps[id];
+      delete st.attemptedWatchByStep[id];
+    }
+  }
+}
+
+export function clearPassStepIds(plan: PlanRecord, stepIds: ReadonlySet<string>): void {
+  if (!plan.completedInPass) return;
+  for (const id of stepIds) plan.completedInPass.delete(id);
+}
+
+export function getSatisfiedStepIds(plan: PlanRecord): Set<string> {
+  if (!plan.completedInPass) {
+    return new Set(plan.outputs.keys());
+  }
+  const out = new Set<string>();
+  for (const id of plan.completedInPass) {
+    if (plan.outputs.has(id)) out.add(id);
+  }
+  return out;
+}
+
+export function checkPlanStepDependencies(
+  plan: PlanRecord,
+  step: PlanStepRecord,
+): { ok: true } | { ok: false; missingAfter: string[]; missingRefs: string[] } {
+  const satisfied = getSatisfiedStepIds(plan);
+  const missingAfter: string[] = [];
+  const missingRefs: string[] = [];
+  for (const dep of step.after ?? []) {
+    if (!satisfied.has(dep)) missingAfter.push(dep);
+  }
+  for (const ref of step.refs ?? []) {
+    if (!satisfied.has(ref)) missingRefs.push(ref);
+  }
+  if (missingAfter.length > 0 || missingRefs.length > 0) {
+    return { ok: false, missingAfter, missingRefs };
+  }
+  return { ok: true };
+}
+
+/**
+ * Conservatively collects forward steps that are guaranteed to belong to the active
+ * sequential path from `fromIndex`. Stops immediately upon encountering any undecided
+ * branch or jump edge so neither smelt-wait interleaving nor en-route detours can
+ * speculatively dispatch steps that belong to an unselected branch.
+ */
+export function collectSpeculativeForwardSteps(
+  plan: PlanRecord,
+  fromIndex: number,
+): Array<{ index: number; step: PlanStepRecord }> {
+  const fromStep = plan.steps[fromIndex];
+  if (!fromStep || fromStep.mode === 'branch' || fromStep.branch !== undefined || fromStep.next !== undefined) {
+    return [];
+  }
+  const out: Array<{ index: number; step: PlanStepRecord }> = [];
+  for (let k = fromIndex + 1; k < plan.steps.length; k++) {
+    const cand = plan.steps[k];
+    if (cand.mode === 'branch' || cand.branch !== undefined || cand.next !== undefined) {
+      break;
+    }
+    out.push({ index: k, step: cand });
+  }
+  return out;
+}
+
 export function applyPlanBranchTransition(opts: {
   plan: PlanRecord;
   job: JobRecord;
@@ -718,6 +747,9 @@ export function applyPlanBranchTransition(opts: {
     return { action: 'break', effects: opts.effects };
   }
   if (transition.kind === 'route') {
+    if (transition.targetIndex <= stepIndex) {
+      resetPassStepsFrom(plan, transition.targetIndex);
+    }
     plan.next = transition.targetIndex;
     emitProgress(step.id, transition.decision);
     return { action: 'continue', effects: opts.effects };

@@ -17,10 +17,16 @@ import {
   readInterleaveSlotInfo,
 } from './interleave-eligibility.js';
 import {
+  ensureInterleaveState,
   selectNextQueueEntryWithInterleave,
+  settleEarlyExecutedPlanStep,
   type PlanInterleaveHostPort,
   type QueueDrainSelection,
 } from './interleave-scheduler.js';
+import {
+  collectSpeculativeForwardSteps,
+  getSatisfiedStepIds,
+} from './plan-branching.js';
 import { buildPlanFailureBlocker } from './plan-trip-ledger.js';
 import {
   asNumber,
@@ -73,21 +79,6 @@ function nowFromEvents(events?: EventLog | null): number {
   return typeof events?.clock === 'function' ? events.clock() : Date.now();
 }
 
-function ensurePlanSettledMap(plan: PlanRecord): PlanInterleaveState {
-  if (!plan.interleaveState) {
-    plan.interleaveState = {
-      activeStepId: null,
-      blockedStepId: null,
-      activeWatchId: null,
-      settledSteps: {},
-      partialSteps: {},
-      attemptedWatchByStep: {},
-      lastDecision: null,
-    };
-  }
-  return plan.interleaveState;
-}
-
 function findEligiblePlanDetourCandidate(opts: {
   journey: EnrouteJourneyRecord;
   tracker: EnrouteJourneyTracker;
@@ -116,10 +107,9 @@ function findEligiblePlanDetourCandidate(opts: {
   const profileMeta = profile ? (host.getProfileMeta?.(profile) ?? null) : null;
   const slotInfo = readInterleaveSlotInfo(body, currentEpoch);
   const settledIds = new Set(Object.keys(plan.interleaveState?.settledSteps ?? {}));
-  const completedIds = new Set(plan.outputs.keys());
+  const completedIds = getSatisfiedStepIds(plan);
 
-  for (let k = travelIndex + 1; k < plan.steps.length; k++) {
-    const candStep = plan.steps[k];
+  for (const { index: k, step: candStep } of collectSpeculativeForwardSteps(plan, travelIndex)) {
     if (settledIds.has(candStep.id) || journey.attemptedCandidates.has(candStep.id)) continue;
     let candInv: UnknownRecord;
     try {
@@ -167,6 +157,7 @@ function findEligiblePlanDetourCandidate(opts: {
         reservedItems: reservations.reservedItems,
         reservedTools: reservations.reservedTools,
         requiredFreeSlots: reservations.requiredFreeSlots,
+        unknownMaterialDemands: reservations.unknownMaterialDemands,
         completedStepIds: completedIds,
         planStrictOrder: plan.strictOrder === true,
         settledIds,
@@ -275,7 +266,7 @@ export function preparePlanTravelStep(opts: {
       detour: { journeyId: journey.journeyId, travelIndex: index, ...armedPlan },
     };
   }
-  host.enrouteProposals?.observeAndMaybePropose({ journey, plan, travelIndex: index });
+  host.enrouteProposals?.observeAndMaybePropose({ journey, plan, travelIndex: index, travelInvocation: invocation, job });
 
   let seenReplans = 0;
   const prevHook = lease.onLegBoundary;
@@ -393,26 +384,16 @@ export function handlePlanTravelOrDetourResult(opts: {
     }
 
     if (verified && !isPartial) {
-      const idReusedInRevisedTail = revisedInFlight && plan.steps.slice(plan.next).some((s) => s.id === step.id);
-      if (!idReusedInRevisedTail) {
-        const state = ensurePlanSettledMap(plan);
-        delete state.partialSteps[step.id];
-        state.settledSteps[step.id] = {
-          step_id: step.id,
-          status: 'completed',
-          interleaved: true,
-          ...(confirmed !== undefined ? { confirmed } : {}),
-          remaining: 0,
-          at: now,
-        };
-        plan.outputs.set(step.id, {
-          effects: asString(result.effects) ?? FX.CONFIRMED,
-          ...(confirmed !== undefined ? { confirmed } : {}),
-          fact,
-          enroute_detour: true,
-          journey_id: activeDetour.journeyId,
-        });
-      }
+      settleEarlyExecutedPlanStep({
+        plan,
+        stepId: step.id,
+        revisedInFlight,
+        effects: asString(result.effects) ?? FX.CONFIRMED,
+        confirmed,
+        fact,
+        now,
+        journeyId: activeDetour.journeyId,
+      });
       const updated = tracker?.recordDetourResult(activeDetour.journeyId, {
         consumedMs,
         tookDetour: true,
@@ -619,6 +600,7 @@ function findEligibleQueuedDetourEntry(opts: {
         reservedItems: reservations.reservedItems,
         reservedTools: reservations.reservedTools,
         requiredFreeSlots: reservations.requiredFreeSlots,
+        unknownMaterialDemands: reservations.unknownMaterialDemands,
       },
     );
     if (verdict.eligible) {
@@ -682,7 +664,7 @@ export function wrapMissionSupervisorForEnrouteDetour(opts: {
           if (stopped || curJob?.stopping || curJob?.yieldRequested || host.stopLatch?.halted) {
             return lastTravelResult;
           }
-          if (pass === 0) host.enrouteProposals?.observeAndMaybePropose({ journey, jobQueue: exec.jobQueue });
+          if (pass === 0) host.enrouteProposals?.observeAndMaybePropose({ journey, travelInvocation: invocation, job: curJob, jobQueue: exec.jobQueue });
           const prevHook = lease?.onLegBoundary;
           if (lease) {
             lease.onLegBoundary = (rawInfo: unknown) => {

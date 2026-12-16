@@ -23,6 +23,7 @@ import type {
   TacticalFrameLike,
   UnknownRecord,
 } from '../types.js';
+import type { UnresolvedWriteLedger } from '../unresolved-writes.js';
 import type { SupportServices } from './support-wiring.js';
 
 export interface ExecutionWiringHost {
@@ -56,6 +57,8 @@ export interface ExecutionWiringHost {
   finalizeCombatTrack: (track: CombatTrack | null, resOrErr?: unknown, opts?: { checkHand?: boolean }) => void;
   tacticalFrame: () => TacticalFrameLike | null;
   compactRuntimeSnapshot: () => UnknownRecord | null;
+  getRequestSignature?: (id: string) => string | null;
+  unresolvedWrites?: UnresolvedWriteLedger;
   pruneJobs: () => void;
   metricsSnapshot: (opts?: UnknownRecord) => UnknownRecord;
   wakeAdmissionWaiters: () => void;
@@ -123,6 +126,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     enrouteDetour,
     stopLatch: services.stopLatch,
     smeltWatch: services.smeltWatch,
+    getSharedMemoryRecall: () => sharedMemoryRecall,
     sharedMemoryStore: services.sharedMemoryStore,
     hasPendingOwnerDirective: host.hasPendingOwnerDirective,
     isReflexTransition: () => Boolean(reflexOrchestrator?._reflexTransition),
@@ -159,6 +163,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     getProfile: host.getProfile,
     getProfileMeta: host.getProfileMeta,
     getEpoch: host.getEpoch,
+    activeWorldKey: host.activeWorldKey,
     getState: host.getState,
     isClosed: host.isClosed,
     isDisconnecting: host.isDisconnecting,
@@ -233,6 +238,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     startJob: (invocationOrCode, opts) => jobQueueManager.startJob(invocationOrCode, opts),
     removeQueuedAt: (idx, reason) => jobQueueManager.removeQueuedAt(idx, reason),
     emitQueueLowWater: (job, extra) => jobQueueManager.emitQueueLowWater(job, extra),
+    unresolvedWrites: host.unresolvedWrites,
   });
 
   jobQueueManager = new JobQueueManager(execState, {
@@ -259,6 +265,7 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     projectManager: services.projectManager,
     smeltWatch: services.smeltWatch,
     enrouteDetour,
+    sharedMemoryRecall,
     missionSupervisor: wrapMissionSupervisorForEnrouteDetour({
       supervisor: missionSupervisor,
       exec: execState,
@@ -293,6 +300,8 @@ export function createExecutionSubsystems(host: ExecutionWiringHost): ExecutionS
     finalizeCombatTrack: host.finalizeCombatTrack,
     tacticalFrame: host.tacticalFrame,
     compactRuntimeSnapshot: host.compactRuntimeSnapshot,
+    getRequestSignature: host.getRequestSignature,
+    unresolvedWrites: host.unresolvedWrites,
     pruneJobs: host.pruneJobs,
     metricsSnapshot: host.metricsSnapshot,
     wakeAdmissionWaiters: host.wakeAdmissionWaiters,

@@ -6,7 +6,14 @@ import {
 } from '../contracts/index.js';
 import { resolveDoubleChestPartnerFromProps } from '../policy/index.js';
 import { safeBodyDimension } from './body-accessors.js';
-import { buildTransferReconciliationClue } from './transfer-reconciliation.js';
+import {
+  buildTransferReconciliationClue,
+  confirmedContainerDelta,
+  reconcilePlanPendingTransfer,
+  type TransferEvidenceObservation,
+} from './transfer-reconciliation.js';
+import { observeInventorySnapshot } from './inventory-observation.js';
+import type { UnresolvedWriteLedger } from './unresolved-writes.js';
 import {
   asNumber,
   asRecord,
@@ -66,36 +73,13 @@ function readFreshInventoryState(
 ):
   | { ok: true; count: number; freeSlots: number | null }
   | { ok: false; reason: string } {
-  const inv = body.slotSnapshot?.();
-  if (!inv || inv.stale === true || (inv.epoch !== undefined && inv.epoch !== currentEpoch)) {
-    return { ok: false, reason: 'inventory_stale' };
+  const obs = observeInventorySnapshot(body, currentEpoch);
+  if (!obs.ok) return { ok: false, reason: obs.reason ?? 'inventory_stale' };
+  const count = obs.exactCount(item);
+  if (count === null) {
+    return { ok: false, reason: obs.hasUnknownSlots ? 'inventory_unknown_slot' : 'inventory_unavailable' };
   }
-  let count: number | null = null;
-  if (typeof body.authoritativeCount === 'function') {
-    const c = body.authoritativeCount(item);
-    if (typeof c === 'number' && Number.isFinite(c) && c >= 0) count = c;
-  }
-  if (count === null && Array.isArray(inv.slots)) {
-    let total = 0;
-    for (const slot of inv.slots) {
-      if (isRecord(slot) && slot.name === item && typeof slot.count === 'number' && Number.isFinite(slot.count)) {
-        total += slot.count;
-      }
-    }
-    count = total;
-  }
-  if (count === null) return { ok: false, reason: 'inventory_unavailable' };
-  let freeSlots: number | null = null;
-  if (typeof inv.emptySlots === 'number' && Number.isSafeInteger(inv.emptySlots) && inv.emptySlots >= 0 && inv.emptySlots <= 36) {
-    freeSlots = inv.emptySlots;
-  } else if (Array.isArray(inv.slots) && inv.slots.length > STORAGE_SLOTS_END) {
-    let empty = 0;
-    for (let s = STORAGE_SLOTS_START; s <= STORAGE_SLOTS_END; s++) {
-      if (!inv.slots[s]) empty++;
-    }
-    freeSlots = empty;
-  }
-  return { ok: true, count, freeSlots };
+  return { ok: true, count, freeSlots: obs.freeSlots };
 }
 
 function extractReportedAmount(retObj: UnknownRecord | null, item: string, keys: readonly string[]): number {
@@ -278,7 +262,7 @@ function observePlanCapabilityReceipt(
   if (cap === 'mc.use') {
     const want = asRecord(args.want);
     if (want?.window || receipt.windowId != null) {
-      const candidatePos = receipt.containerPos ?? args.pos;
+      const candidatePos = receipt.containerPos ?? asRecord(args.aim)?.pos ?? args.pos;
       if (isValidPoint(candidatePos)) ledger.openContainerPos = floorPoint(candidatePos);
       const win = asRecord(body.inspectWindow?.());
       const invStart = asNumber(receipt.inventoryStart) ?? asNumber(win?.inventoryStart) ?? null;
@@ -299,38 +283,16 @@ function observePlanCapabilityReceipt(
   const containerPos = isValidPoint(rawContainerPos) ? floorPoint(rawContainerPos) : null;
   const invStart = asNumber(receipt.inventoryStart) ?? ledger.openContainerInvStart ?? asNumber(win?.inventoryStart) ?? 0;
 
-  let netIntoContainer: number | null = null;
-  if (Array.isArray(receipt.changedSlots) && invStart > 0) {
-    let containerNet = 0;
-    let sawContainerSlot = false;
-    let playerNet = 0;
-    let sawPlayerSlot = false;
-    for (const rawDiff of receipt.changedSlots) {
-      const diff = asRecord(rawDiff);
-      const slot = asNumber(diff?.slot);
-      if (slot === undefined || slot < 0) continue;
-      const before = asRecord(diff?.before);
-      const after = asRecord(diff?.after);
-      const beforeCount = before && before.name === ledger.item ? (asNumber(before.count) ?? 0) : 0;
-      const afterCount = after && after.name === ledger.item ? (asNumber(after.count) ?? 0) : 0;
-      const delta = afterCount - beforeCount;
-      if (slot < invStart) {
-        containerNet += delta;
-        if (delta !== 0) sawContainerSlot = true;
-      } else {
-        playerNet += delta;
-        if (delta !== 0) sawPlayerSlot = true;
-      }
-    }
-    if (sawContainerSlot) netIntoContainer = containerNet;
-    else if (sawPlayerSlot) netIntoContainer = -playerNet;
-  }
-
-  if (netIntoContainer === null) {
-    const deltaMap = asRecord(receipt.containerDelta) ?? asRecord(receipt.deltaByItem);
-    const val = deltaMap ? asNumber(deltaMap[ledger.item]) : undefined;
-    if (val !== undefined && val !== 0) netIntoContainer = val;
-  }
+  if (win?.isPlayerInventory === true && !receipt.containerPos) return;
+  const from = asNumber(args.from);
+  const to = asNumber(args.to);
+  const fixedMove = args.action === 'move' && from !== undefined && to !== undefined &&
+    invStart > 0 && Array.isArray(receipt.changedSlots);
+  if (fixedMove && (from < invStart) === (to < invStart)) return;
+  const netIntoContainer = confirmedContainerDelta(
+    receipt, ledger.item, invStart,
+    fixedMove ? Math.min(from, to) : null, fixedMove ? Math.max(from, to) : null,
+  );
 
   if (netIntoContainer === null || netIntoContainer === 0) return;
   if (netIntoContainer > 0) {
@@ -377,31 +339,15 @@ function checkDropoffBeforeStep(
     : null;
   const policyCheck = body.blockPolicy?.checkUse;
   if (checkContainerAccess || typeof policyCheck === 'function') {
+    const baseReq = {
+      worldProfile, ...(worldKey ? { worldKey } : {}), dimension, pos: targetPos, partnerPos, blockName,
+    };
     const verdict = checkContainerAccess
-      ? checkContainerAccess({
-          worldProfile,
-          ...(worldKey ? { worldKey } : {}),
-          dimension,
-          pos: targetPos,
-          partnerPos,
-          blockName,
-          purpose: 'dropoff',
-        })
-      : policyCheck!.call(body.blockPolicy, {
-          worldProfile,
-          ...(worldKey ? { worldKey } : {}),
-          dimension,
-          pos: targetPos,
-          partnerPos,
-          bufferRadius: 0,
-          actionKind: 'container',
-          blockName,
-        });
+      ? checkContainerAccess({ ...baseReq, purpose: 'dropoff' })
+      : policyCheck!.call(body.blockPolicy, { ...baseReq, bufferRadius: 0, actionKind: 'container' });
     if (verdict && !verdict.allowed) {
       return {
-        ok: false,
-        reason: 'dropoff_unauthorized',
-        requiresRevision: true,
+        ok: false, reason: 'dropoff_unauthorized', requiresRevision: true,
         detail: {
           dropoff_pos: targetPos,
           ...(partnerPos ? { partner_pos: partnerPos } : {}),
@@ -411,23 +357,13 @@ function checkDropoffBeforeStep(
       };
     }
   }
-
   if (cell && cell.state === 'known' && (!cell.block || !isStorageContainerBlock(cell.block))) {
-    return {
-      ok: false,
-      reason: 'dropoff_missing',
-      requiresRevision: true,
-      detail: { dropoff_pos: targetPos, block: cell.block ?? null },
-    };
+    return { ok: false, reason: 'dropoff_missing', requiresRevision: true, detail: { dropoff_pos: targetPos, block: cell.block ?? null } };
   }
   return { ok: true };
 }
 
-export function wrapPlanDispatch(
-  plan: PlanRecord,
-  dispatch: unknown,
-  getBody: () => DaemonBodyPortLike,
-): unknown {
+export function wrapPlanDispatch(plan: PlanRecord, dispatch: unknown, getBody: () => DaemonBodyPortLike): unknown {
   if (!plan.objective || typeof dispatch !== 'function') return dispatch;
   const raw = dispatch as (cap: string, args: UnknownRecord, ctx?: UnknownRecord) => Promise<ActionReceipt>;
   return async (cap: string, args: UnknownRecord, ctx?: UnknownRecord): Promise<ActionReceipt> => {
@@ -509,17 +445,23 @@ export function buildPlanFailureBlocker(opts: {
   reason: string | undefined;
   requiresRevision: boolean;
   stall: UnknownRecord | null;
+  worldKey?: string | null;
 }): UnknownRecord {
-  const { plan, job, step, invocation, result, body, currentEpoch, unresolved, effects, reason, requiresRevision, stall } = opts;
+  const { plan, job, step, invocation, result, body, currentEpoch, unresolved, effects, reason, requiresRevision, stall, worldKey } = opts;
   const isUnknown = unresolved || effects === FX.UNKNOWN;
+  const shouldBuildReconciliation = isUnknown && (!plan.reconciliation || Boolean(job?.hasLocalUnknownWrite));
+  const reconciliation = shouldBuildReconciliation
+    ? buildTransferReconciliationClue({ job, plan, step, invocation, result, body, reason })
+    : (plan.reconciliation ?? null);
+  if (reconciliation && shouldBuildReconciliation) plan.reconciliation = reconciliation;
   const remainingNeed = isUnknown
-    ? recordUnconfirmedTripFence(plan, step, invocation, body, currentEpoch)
+    ? recordUnconfirmedTripFence(plan, step, invocation, body, currentEpoch, {
+        job,
+        reconciliation,
+        worldKey: worldKey ?? job?.worldKey ?? plan.worldKey ?? null,
+      })
     : computeTripRemainingNeed(plan, body, currentEpoch, effects);
   if (plan.objective) plan.lastRemainingNeed = remainingNeed;
-  const reconciliation = isUnknown
-    ? buildTransferReconciliationClue({ job, plan, step, invocation, result, body, reason })
-    : null;
-  if (reconciliation) plan.reconciliation = reconciliation;
   return {
     reason,
     requires_revision: requiresRevision,
@@ -535,16 +477,40 @@ function recordUnconfirmedTripFence(
   invocation: UnknownRecord | undefined,
   body: DaemonBodyPortLike,
   currentEpoch: number,
+  meta?: {
+    job?: JobRecord | null;
+    reconciliation?: UnknownRecord | null;
+    worldKey?: string | null;
+  },
 ): PlanRemainingNeed | null {
   const ledger = ensureTripLedger(plan, body, currentEpoch);
   if (ledger && !ledger.pendingReconcile) {
+    const rec = asRecord(meta?.reconciliation);
+    const cluePos = isValidPoint(rec?.container_pos) ? floorPoint(rec.container_pos) : null;
+    const stepPos = resolveStepTargetContainer(ledger, step, invocation);
+    const expectedCount = asNumber(rec?.expected_count) ?? null;
+    const win = asRecord(body.inspectWindow?.());
     ledger.pendingReconcile = {
+      opId: asString(rec?.op_id) ?? null,
+      jobId: meta?.job?.id ?? plan.jobId ?? asString(rec?.job_id) ?? null,
+      planRev: plan.rev,
       stepId: step.id,
       invBefore: ledger.stepInvBefore,
       depositedBefore: ledger.depositedConfirmed,
       collectedBefore: ledger.collectedConfirmed,
       wasDeposit: isDepositLikeStep(ledger, step, invocation),
-      at: Date.now(),
+      expectedCount,
+      containerPos: cluePos ?? stepPos ?? ledger.dropoffPos,
+      sourceSlot: asNumber(rec?.source_slot) ?? null,
+      targetSlot: asNumber(rec?.target_slot) ?? null,
+      dimension: asString(rec?.dimension) ?? safeBodyDimension(body) ?? plan.dimension ?? 'overworld',
+      worldKey: meta?.worldKey ?? meta?.job?.worldKey ?? plan.worldKey ?? null,
+      windowGeneration:
+        asNumber(rec?.window_generation) ??
+        (win && win.isPlayerInventory !== true ? asNumber(win.windowGeneration) : undefined) ??
+        null,
+      epoch: currentEpoch,
+      at: typeof rec?.at === 'number' ? rec.at : Date.now(),
     };
   }
   plan.effects = FX.UNKNOWN;
@@ -553,36 +519,71 @@ function recordUnconfirmedTripFence(
   return need;
 }
 
+export interface ReconcileResumeOptions {
+  worldKey?: string | null;
+  unresolvedWrites?: UnresolvedWriteLedger | null;
+  observation?: Partial<TransferEvidenceObservation> | null;
+}
+
 export function reconcilePendingUnknownOnResume(
   plan: PlanRecord,
   body: DaemonBodyPortLike,
   currentEpoch: number,
   hasWriteFence: boolean,
+  opts: ReconcileResumeOptions = {},
 ): boolean {
-  const ledger = plan.tripLedger;
-  if (!ledger?.pendingReconcile) return false;
   if (hasWriteFence) return false;
-  const fresh = readFreshInventoryState(body, currentEpoch, ledger.item);
-  if (!fresh.ok) return false;
-
-  const pending = ledger.pendingReconcile;
-  if (pending.invBefore !== null) {
-    const delta = fresh.count - pending.invBefore;
-    if (delta > 0 && !pending.wasDeposit) {
-      ledger.collectedConfirmed = pending.collectedBefore + delta;
-    } else if (delta < 0 && pending.wasDeposit) {
-      ledger.depositedConfirmed = pending.depositedBefore + -delta;
-      ledger.collectedConfirmed = pending.collectedBefore;
+  const ledger = plan.tripLedger;
+  const pending = ledger?.pendingReconcile;
+  const curDim = safeBodyDimension(body) ?? plan.dimension ?? 'overworld';
+  const curWorldKey = opts.worldKey ?? plan.worldKey ?? pending?.worldKey ?? 'local';
+  const settled = opts.unresolvedWrites?.settleWindowTransfers(plan.id, curWorldKey, curDim, currentEpoch) ?? [];
+  const credit = (deposit: boolean, amount: number, pos: Point3 | null) => {
+    if (!ledger) return;
+    if (deposit) {
+      if (!ledger.dropoffPos || samePoint(pos, ledger.dropoffPos)) ledger.depositedConfirmed += amount;
+    } else {
+      ledger.withdrawnConfirmed += amount;
+      if (!ledger.dropoffPos || samePoint(pos, ledger.dropoffPos)) {
+        ledger.depositedConfirmed = Math.max(0, ledger.depositedConfirmed - amount);
+      }
     }
+  };
+  for (const { transfer, opId, confirmedDelta, resolved } of settled) {
+    if (ledger && transfer.item === ledger.item) credit(transfer.deposit, confirmedDelta, transfer.pos);
+    if (ledger && pending?.opId === opId && resolved) ledger.pendingReconcile = null;
   }
-  ledger.lastObservedInventory = fresh.count;
-  ledger.pendingReconcile = null;
-  ledger.consecutiveZeroProgressTrips = 0;
-  if (plan.branchState) {
-    plan.branchState.confirmedCollected = ledger.collectedConfirmed;
-    plan.branchState.confirmedByItem[ledger.item] = ledger.collectedConfirmed;
+
+  if (!settled.length) {
+    if (!ledger || !pending) return false;
+    const fresh = readFreshInventoryState(body, currentEpoch, ledger.item);
+    const sourceInvAfter = opts.observation?.sourceInvAfter !== undefined
+      ? opts.observation.sourceInvAfter : (fresh.ok ? fresh.count : null);
+    const outcome = reconcilePlanPendingTransfer({
+      plan, body, currentEpoch, hasWriteFence, curDim, curWorldKey, sourceInvAfter,
+      unresolvedWrites: opts.unresolvedWrites, observation: opts.observation,
+    });
+    if (outcome.kind !== 'matched') return false;
+    credit(pending.wasDeposit, outcome.confirmedDelta, pending.containerPos ?? null);
+    if (sourceInvAfter !== null) pending.invBefore = sourceInvAfter;
+    if (outcome.targetItemCount !== null) pending.containerBeforeCount = outcome.targetItemCount;
+    if (outcome.resolved) ledger.pendingReconcile = null;
+  }
+
+  if (ledger) {
+    const fresh = readFreshInventoryState(body, currentEpoch, ledger.item);
+    if (fresh.ok) ledger.lastObservedInventory = fresh.count;
+    if (!ledger.pendingReconcile) ledger.consecutiveZeroProgressTrips = 0;
+  }
+  const stillHasUnresolved = Boolean(opts.unresolvedWrites?.hasUnresolvedForPlan(plan.id));
+  if (stillHasUnresolved || ledger?.pendingReconcile) {
+    plan.effects = FX.UNKNOWN;
+    plan.reconciliation = opts.unresolvedWrites?.listClues(curWorldKey).find((c) => asString(c.plan_id) === plan.id) ?? null;
+    plan.lastRemainingNeed = computeTripRemainingNeed(plan, body, currentEpoch, FX.UNKNOWN);
+    return false;
   }
   plan.effects = FX.CONFIRMED;
+  plan.reconciliation = null;
   plan.lastRemainingNeed = computeTripRemainingNeed(plan, body, currentEpoch, FX.CONFIRMED);
   return true;
 }
@@ -625,21 +626,13 @@ export function recordTripStepOutcome(
     stepRole = 'deposit';
   }
 
-  let depositedTotal = ledger.stepContainerDeposited;
-  let depositedToDropoff = ledger.stepContainerDepositedToDropoff;
+  const depositedTotal = ledger.stepContainerDeposited;
+  const depositedToDropoff = ledger.stepContainerDepositedToDropoff;
   let withdrawnTotal = ledger.stepContainerWithdrawn;
 
-  if (depositedTotal === 0 && stepRole === 'deposit') {
-    const reported = reportedDeposited > 0 ? reportedDeposited : extractReportedAmount(retObj, ledger.item, ['confirmed']);
-    depositedTotal = invDelta !== null && ledger.stepUsedBodyWrite ? Math.min(reported, Math.max(0, -invDelta)) : reported;
-    const stepTarget = resolveStepTargetContainer(ledger, step, invocation);
-    if (!ledger.dropoffPos || samePoint(stepTarget, ledger.dropoffPos)) {
-      depositedToDropoff = depositedTotal;
-    }
-  }
   if (withdrawnTotal === 0 && stepRole === 'withdraw') {
     const reported = reportedWithdrawn > 0 ? reportedWithdrawn : extractReportedAmount(retObj, ledger.item, ['confirmed']);
-    withdrawnTotal = invDelta !== null && ledger.stepUsedBodyWrite ? Math.min(reported, Math.max(0, invDelta)) : reported;
+    withdrawnTotal = invDelta !== null && invDelta > 0 ? Math.min(reported, Math.max(0, invDelta)) : 0;
   }
 
   ledger.depositedConfirmed = Math.max(0, ledger.depositedConfirmed + depositedToDropoff - withdrawnTotal);
@@ -659,17 +652,7 @@ export function recordTripStepOutcome(
     const conserved = invDelta + depositedToDropoff - withdrawnTotal;
     if (conserved > 0) {
       stepNetGathered = conserved;
-    } else if (
-      conserved === 0 &&
-      !ledger.stepUsedBodyWrite &&
-      stepRole === 'work' &&
-      depositedTotal === 0 &&
-      withdrawnTotal === 0
-    ) {
-      stepNetGathered = extractReportedAmount(retObj, ledger.item, ['confirmed', 'obtained']);
     }
-  } else if (stepRole === 'work' && !ledger.stepUsedBodyWrite && depositedTotal === 0 && withdrawnTotal === 0) {
-    stepNetGathered = extractReportedAmount(retObj, ledger.item, ['confirmed', 'obtained']);
   }
 
   ledger.collectedConfirmed += stepNetGathered;

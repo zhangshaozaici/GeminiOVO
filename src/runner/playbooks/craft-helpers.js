@@ -1,57 +1,11 @@
-const NON_SOLID_FLOOR = new Set('air cave_air void_air water flowing_water lava flowing_lava fire soul_fire hopper chest trapped_chest barrel ender_chest shulker_box farmland dirt_path soul_sand honey_block ice packed_ice blue_ice glass snow cactus magma_block campfire soul_campfire rail torch wall_torch soul_torch lantern soul_lantern anvil chipped_anvil damaged_anvil enchanting_table brewing_stand cauldron composter lectern stonecutter grindstone bell respawn_anchor scaffolding moss_carpet'.split(' '));
-const BAD_FLOOR_RE = /_(?:bed|door|trapdoor|slab|stairs|carpet|fence|fence_gate|wall|pane|pressure_plate|button|sign|hanging_sign|banner|shulker_box|leaves|rail|candle|glass|head|skull|coral|sapling|tulip|azalea)$/;
+const NF = new Set('air cave_air void_air water flowing_water lava flowing_lava fire soul_fire hopper chest trapped_chest barrel ender_chest shulker_box farmland dirt_path soul_sand honey_block ice packed_ice blue_ice glass snow cactus magma_block campfire soul_campfire rail torch wall_torch soul_torch lantern soul_lantern anvil chipped_anvil damaged_anvil enchanting_table brewing_stand cauldron composter lectern stonecutter grindstone bell respawn_anchor scaffolding moss_carpet'.split(' '));
+const BF = /_(?:bed|door|trapdoor|slab|stairs|carpet|fence|fence_gate|wall|pane|pressure_plate|button|sign|hanging_sign|banner|shulker_box|leaves|rail|candle|glass|head|skull|coral|sapling|tulip|azalea)$/;
 const DOOR_RE = /_(?:door|fence_gate)$/;
-const replaceableCell = (b, isAir) => Boolean(isAir(b) || globalThis.__BLOCK_CLASSES?.REPLACEABLE_BLOCKS?.has(b));
-const safeFloor = (b) => Boolean(b && !NON_SOLID_FLOOR.has(b) && !BAD_FLOOR_RE.test(b) && !globalThis.__BLOCK_CLASSES?.REPLACEABLE_BLOCKS?.has(b));
-const WOODS = 'oak spruce birch jungle acacia dark_oak mangrove cherry crimson warped bamboo'.split(' ');
-const STONE_MATS = ['cobblestone', 'cobbled_deepslate', 'blackstone'];
-const ARCH_BASE = Object.fromEntries('cobblestone stone cobbled_deepslate sandstone red_sandstone blackstone polished_andesite polished_diorite polished_granite polished_deepslate polished_blackstone stone_brick:stone_bricks brick:bricks deepslate_brick:deepslate_bricks deepslate_tile:deepslate_tiles polished_blackstone_brick:polished_blackstone_bricks nether_brick:nether_bricks quartz:quartz_block'.split(' ').map((e) => { const [k, v] = e.split(':'); return [k, v ?? k]; }));
-const FIXED = { bucket: [{ iron_ingot: 3 }], shears: [{ iron_ingot: 2 }, 0], flint_and_steel: [{ flint: 1, iron_ingot: 1 }, 0], bread: [{ wheat: 3 }], blast_furnace: [{ furnace: 1, iron_ingot: 5, smooth_stone: 3 }], glass_pane: [{ glass: 6 }, 1, 16], ladder: [{ stick: 7 }, 1, 3], iron_bars: [{ iron_ingot: 6 }, 1, 16], iron_door: [{ iron_ingot: 6 }, 1, 3], iron_trapdoor: [{ iron_ingot: 4 }, 0], stone_bricks: [{ stone: 4 }, 0, 4], polished_deepslate: [{ cobbled_deepslate: 4 }, 0, 4], deepslate_bricks: [{ polished_deepslate: 4 }, 0, 4], bricks: [{ brick: 4 }, 0], sandstone: [{ sand: 4 }, 0] };
-const WOOD_ARCH = { stairs: [6, 0, 4, 1], slab: [3, 0, 6, 1], door: [6, 0, 3, 1], trapdoor: [6, 0, 2, 1], fence: [4, 2, 3, 1], fence_gate: [2, 4, 1, 1], pressure_plate: [2, 0, 1, 0], button: [1, 0, 1, 0], sign: [6, 1, 3, 1], boat: [5, 0, 1, 1], raft: [5, 0, 1, 1] };
-const GEAR_SHAPES = { pickaxe: [3, 2], axe: [3, 2], hoe: [2, 2], shovel: [1, 2], sword: [2, 1], helmet: [5, 0], chestplate: [8, 0], leggings: [7, 0], boots: [4, 0] };
+const isRep = (b) => Boolean(globalThis.__BLOCK_CLASSES?.REPLACEABLE_BLOCKS?.has(b));
+const replaceableCell = (b, isAir) => Boolean(isAir(b) || isRep(b));
+const safeFloor = (b) => Boolean(b && !NF.has(b) && !BF.test(b) && !isRep(b));
+export const dependencyRecipes = (i, b) => globalThis.__CRAFT_CATALOG?.dependencyRecipes(i, b) ?? [];
 
-export function dependencyRecipes(item, bag) {
-  const rec = (ingredients, requiresTable = /** @type {boolean | number} */ (true), y = 1) => ({ ingredients, requiresTable: Boolean(requiresTable), yield: y });
-  if (Object.hasOwn(FIXED, item)) {
-    const f = FIXED[item];
-    return [rec(f[0], f[1] ?? 1, f[2] ?? 1)];
-  }
-  const planks = WOODS.map((w) => `${w}_planks`).sort((a, b) => (bag[b] ?? 0) - (bag[a] ?? 0));
-  if (item.endsWith('_planks')) {
-    const w = item.slice(0, -7);
-    if (!WOODS.includes(w)) return [];
-    const forms = w === 'bamboo' ? ['bamboo_block'] : ['crimson', 'warped'].includes(w) ? [`${w}_stem`, `${w}_hyphae`] : [`${w}_log`, `${w}_wood`];
-    return forms.flatMap((f) => [f, `stripped_${f}`]).map((f) => rec({ [f]: 1 }, 0, w === 'bamboo' ? 2 : 4));
-  }
-  if (item === 'stick') return [...planks.map((p) => rec({ [p]: 2 }, 0, 4)), rec({ bamboo: 2 }, 0)];
-  if (item === 'torch') return ['coal', 'charcoal'].map((f) => rec({ stick: 1, [f]: 1 }, 0, 4));
-  if (item === 'furnace') return STONE_MATS.map((p) => rec({ [p]: 8 }));
-  if (item === 'smoker') return [...WOODS.filter((w) => !['crimson', 'warped', 'bamboo'].includes(w)).map((w) => `${w}_log`), 'crimson_stem', 'warped_stem'].map((l) => rec({ furnace: 1, [l]: 4 }));
-  if (item === 'crafting_table' || item === 'chest') return planks.map((p) => rec({ [p]: item === 'chest' ? 8 : 4 }, item === 'chest'));
-  if (item === 'barrel') return planks.map((p) => rec({ [p]: 6, [`${p.slice(0, -7)}_slab`]: 2 }));
-  if (item === 'shield') return planks.map((p) => rec({ [p]: 6, iron_ingot: 1 }));
-  if (item.endsWith('_bed')) return planks.map((p) => rec({ [`${item.slice(0, -4)}_wool`]: 3, [p]: 3 }));
-  for (const w of WOODS) {
-    if (!item.startsWith(`${w}_`)) continue;
-    const suf = item.slice(w.length + 1), spec = Object.hasOwn(WOOD_ARCH, suf) ? WOOD_ARCH[suf] : null;
-    if (spec && (suf !== 'raft' || w === 'bamboo') && (suf !== 'boat' || w !== 'bamboo')) {
-      return [rec({ [`${w}_planks`]: spec[0], ...(spec[1] && { stick: spec[1] }) }, spec[3], spec[2])];
-    }
-  }
-  const m = /^(.+)_(stairs|slab|wall)$/.exec(item);
-  if (m && Object.hasOwn(ARCH_BASE, m[1])) {
-    const mat = ARCH_BASE[m[1]], [c, y] = m[2] === 'stairs' ? [6, 4] : m[2] === 'slab' ? [3, 6] : [6, 6];
-    return [rec({ [mat]: c }, 1, y)];
-  }
-  const [, mat, pat] = /^(wooden|stone|iron|golden|diamond|leather)_(\w+)$/.exec(item) ?? [];
-  const shape = Object.hasOwn(GEAR_SHAPES, pat) ? GEAR_SHAPES[pat] : null;
-  if (!shape) return [];
-  const [base, sticks] = shape;
-  const mats = mat === 'wooden' ? planks : mat === 'stone' ? STONE_MATS : [{ iron: 'iron_ingot', golden: 'gold_ingot', diamond: 'diamond', leather: 'leather' }[mat]];
-  return mats.map((p) => rec({ [p]: base, ...(sticks && { stick: sticks }) }));
-}
-
-// Plan against a private bag first: a missing ingredient cannot spend the table or the player's logs.
 export function makeCraftPlan(item, count, inventory, options = {}) {
   const limit = options.maxSteps ?? 16;
   const batch = options.maxBatch ?? 64;

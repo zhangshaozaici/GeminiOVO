@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { ContractError, ERROR_CODES as E } from '../contracts/index.js';
 import {
   normalizePrivateChestRule,
   normalizePublicFacilityPurpose,
@@ -367,19 +368,174 @@ export function formatPrivateChestProposalRecap(label: string, hasPartner: boole
  * Persists owner-confirmed world protection zones, public facilities, and private chests per `(worldKey, dimension)`.
  * Strictly isolated from local `~/.gemini-ovo/profiles.json`.
  */
+export interface WorldProtectionLoadStatus {
+  status: 'unloaded' | 'loading' | 'loaded' | 'error';
+  reason: string | null;
+}
+
+export interface WorldProtectionFsOps {
+  mkdir: typeof mkdir;
+  readFile: typeof readFile;
+  rename: typeof rename;
+  unlink: typeof unlink;
+  writeFile: typeof writeFile;
+}
+
+export interface WorldProtectionFlushResult {
+  ok: boolean;
+  errors: Array<{ worldKey: string; reason: string }>;
+}
+
+function parseWorldProtectionFileDoc(raw: string, expectedWorldKey: string): WorldProtectionFileDoc {
+  const parsedRaw: unknown = JSON.parse(raw);
+  const parsed = asRecord(parsedRaw);
+  if (!parsed || Array.isArray(parsedRaw)) {
+    throw new Error('World protection file root must be a JSON object.');
+  }
+  if (parsed.schemaVersion !== undefined) {
+    if (
+      typeof parsed.schemaVersion !== 'number' ||
+      !Number.isSafeInteger(parsed.schemaVersion) ||
+      parsed.schemaVersion < 1 ||
+      parsed.schemaVersion > WORLD_PROTECTION_SCHEMA_VERSION
+    ) {
+      throw new Error(`Unsupported world protection schemaVersion: ${String(parsed.schemaVersion)}`);
+    }
+  }
+  if (parsed.worldKey !== undefined) {
+    if (typeof parsed.worldKey !== 'string' || parsed.worldKey.trim() !== expectedWorldKey) {
+      throw new Error(`World protection worldKey mismatch: expected "${expectedWorldKey}".`);
+    }
+  }
+  if (parsed.updatedAt !== undefined) {
+    if (typeof parsed.updatedAt !== 'number' || !Number.isFinite(parsed.updatedAt)) {
+      throw new Error('World protection updatedAt must be a finite number.');
+    }
+  }
+  if (parsed.zones !== undefined && !Array.isArray(parsed.zones)) {
+    throw new Error('World protection "zones" must be an array.');
+  }
+  if (parsed.facilities !== undefined && !Array.isArray(parsed.facilities)) {
+    throw new Error('World protection "facilities" must be an array.');
+  }
+  if (parsed.privateChests !== undefined && !Array.isArray(parsed.privateChests)) {
+    throw new Error('World protection "privateChests" must be an array.');
+  }
+
+  const zones: WorldProtectionZone[] = [];
+  for (const item of parsed.zones ?? []) {
+    const rec = asRecord(item);
+    if (!rec || Array.isArray(item)) {
+      throw new Error('World protection zone entry must be an object.');
+    }
+    if (rec.worldKey !== expectedWorldKey) {
+      throw new Error('World protection zone entry worldKey mismatch.');
+    }
+    if (rec.center !== undefined && rec.center !== null && !toIntPoint(rec.center)) {
+      throw new Error('World protection zone center must be an integer coordinate.');
+    }
+    if (rec.label !== undefined && typeof rec.label !== 'string') {
+      throw new Error('World protection zone label must be a string.');
+    }
+    zones.push(normalizeWorldProtectionZone(rec as WorldProtectionZoneInput));
+  }
+
+  const facilities: PublicFacilityRule[] = [];
+  for (const item of parsed.facilities ?? []) {
+    const rec = asRecord(item);
+    if (!rec || Array.isArray(item)) {
+      throw new Error('World protection facility entry must be an object.');
+    }
+    if (rec.worldKey !== expectedWorldKey) {
+      throw new Error('World protection facility entry worldKey mismatch.');
+    }
+    if (rec.partnerPos !== undefined && rec.partnerPos !== null && !toIntPoint(rec.partnerPos)) {
+      throw new Error('World protection facility partnerPos must be an integer coordinate.');
+    }
+    if (rec.label !== undefined && typeof rec.label !== 'string') {
+      throw new Error('World protection facility label must be a string.');
+    }
+    facilities.push(normalizePublicFacilityRule(rec as PublicFacilityRuleInput));
+  }
+
+  const privateChests: PrivateChestRule[] = [];
+  for (const item of parsed.privateChests ?? []) {
+    const rec = asRecord(item);
+    if (!rec || Array.isArray(item)) {
+      throw new Error('World protection privateChest entry must be an object.');
+    }
+    if (rec.worldKey !== expectedWorldKey) {
+      throw new Error('World protection privateChest entry worldKey mismatch.');
+    }
+    if (rec.partnerPos !== undefined && rec.partnerPos !== null && !toIntPoint(rec.partnerPos)) {
+      throw new Error('World protection privateChest partnerPos must be an integer coordinate.');
+    }
+    if (rec.label !== undefined && typeof rec.label !== 'string') {
+      throw new Error('World protection privateChest label must be a string.');
+    }
+    privateChests.push(normalizePrivateChestRule(rec as PrivateChestRuleInput));
+  }
+
+  return {
+    schemaVersion: WORLD_PROTECTION_SCHEMA_VERSION,
+    worldKey: expectedWorldKey,
+    updatedAt: parsed.updatedAt ?? Date.now(),
+    zones,
+    facilities,
+    privateChests,
+  };
+}
+
+function upsertFacilityInList(list: PublicFacilityRule[], facility: PublicFacilityRule): void {
+  const idx = list.findIndex((f) => f.id === facility.id);
+  if (idx >= 0) list[idx] = facility;
+  else list.push(facility);
+}
+
 export class WorldProtectionStore {
   readonly dir: string | null;
+  private readonly fsOps: WorldProtectionFsOps;
   private readonly docs = new Map<string, WorldProtectionFileDoc>();
   private readonly writeChains = new Map<string, Promise<void>>();
+  private readonly loadStates = new Map<string, WorldProtectionLoadStatus>();
+  private readonly loadingPromises = new Map<string, Promise<WorldProtectionZone[]>>();
+  private readonly pendingFlushErrors: Array<{ worldKey: string; reason: string }> = [];
+  private facilityMutationSeq = 0;
+  private readonly latestFacilitySeq = new Map<string, number>();
 
-  constructor({ dir }: { dir?: string | null } = {}) {
+  constructor({ dir, fsOps }: { dir?: string | null; fsOps?: Partial<WorldProtectionFsOps> } = {}) {
     this.dir = dir === null
       ? null
       : (typeof dir === 'string' && dir.trim() ? join(dir.trim(), 'protections') : defaultProtectionDir());
+    this.fsOps = {
+      mkdir: fsOps?.mkdir ?? mkdir,
+      readFile: fsOps?.readFile ?? readFile,
+      rename: fsOps?.rename ?? rename,
+      unlink: fsOps?.unlink ?? unlink,
+      writeFile: fsOps?.writeFile ?? writeFile,
+    };
   }
 
   private filePath(worldKey: string): string | null {
     return this.dir ? join(this.dir, safeFileName(worldKey)) : null;
+  }
+
+  isDiskBacked(worldKey: string): boolean {
+    const clean = typeof worldKey === 'string' && worldKey.trim() ? worldKey.trim() : '';
+    return Boolean(clean && this.filePath(clean) !== null);
+  }
+
+  private assertWritable(clean: string): void {
+    if (!clean) {
+      throw new ContractError(E.BAD_ARGUMENT, 'World protection operations require a non-empty worldKey.');
+    }
+    if (this.filePath(clean) !== null && this.loadStates.get(clean)?.status !== 'loaded') {
+      const current = this.getWorldLoadStatus(clean);
+      throw new ContractError(
+        E.POLICY_DENIED,
+        `Cannot mutate world protection rules for "${clean}" while status is "${current.status}"${current.reason ? ` (${current.reason})` : ''}.`,
+      );
+    }
   }
 
   private ensureDoc(worldKey: string): WorldProtectionFileDoc {
@@ -398,59 +554,58 @@ export class WorldProtectionStore {
     return doc;
   }
 
+  getWorldLoadStatus(worldKey: string): WorldProtectionLoadStatus {
+    const clean = typeof worldKey === 'string' && worldKey.trim() ? worldKey.trim() : '';
+    if (!clean || !this.dir) return { status: 'loaded', reason: null };
+    if (this.loadingPromises.has(clean)) return { status: 'loading', reason: 'loading' };
+    const recorded = this.loadStates.get(clean);
+    if (recorded) return { ...recorded };
+    if (this.docs.has(clean)) return { status: 'loaded', reason: null };
+    return { status: 'unloaded', reason: 'not_loaded' };
+  }
+
   async loadWorld(worldKey: string): Promise<WorldProtectionZone[]> {
     const clean = typeof worldKey === 'string' && worldKey.trim() ? worldKey.trim() : '';
     if (!clean) return [];
     const existing = this.docs.get(clean);
-    if (existing) return this.listZones(clean);
+    if (existing && this.loadStates.get(clean)?.status !== 'error') {
+      this.loadStates.set(clean, { status: 'loaded', reason: null });
+      return this.listZones(clean);
+    }
+    const inFlight = this.loadingPromises.get(clean);
+    if (inFlight) return inFlight;
     const p = this.filePath(clean);
     if (!p) {
       this.ensureDoc(clean);
+      this.loadStates.set(clean, { status: 'loaded', reason: null });
       return this.listZones(clean);
     }
+    this.loadStates.set(clean, { status: 'loading', reason: 'loading' });
+    const promise = (async () => {
+      try {
+        const raw = await this.fsOps.readFile(p, 'utf8');
+        const validated = parseWorldProtectionFileDoc(raw, clean);
+        this.docs.set(clean, validated);
+        this.loadStates.set(clean, { status: 'loaded', reason: null });
+      } catch (err: unknown) {
+        const code = asRecord(err)?.code;
+        if (code === 'ENOENT') {
+          this.ensureDoc(clean);
+          this.loadStates.set(clean, { status: 'loaded', reason: null });
+        } else {
+          this.docs.delete(clean);
+          const msg = err instanceof Error ? err.message : String(err);
+          this.loadStates.set(clean, { status: 'error', reason: msg || 'protection_read_error' });
+        }
+      }
+      return this.listZones(clean);
+    })();
+    this.loadingPromises.set(clean, promise);
     try {
-      const raw = await readFile(p, 'utf8');
-      const parsed = asRecord(JSON.parse(raw));
-      const rawZones = Array.isArray(parsed?.zones) ? parsed.zones : [];
-      const zones: WorldProtectionZone[] = [];
-      for (const item of rawZones) {
-        try {
-          zones.push(normalizeWorldProtectionZone(item as WorldProtectionZoneInput));
-        } catch {
-          /* skip malformed persisted protection zone entry */
-        }
-      }
-      const rawFacilities = Array.isArray(parsed?.facilities) ? parsed.facilities : [];
-      const facilities: PublicFacilityRule[] = [];
-      for (const item of rawFacilities) {
-        try {
-          facilities.push(normalizePublicFacilityRule(item as PublicFacilityRuleInput));
-        } catch {
-          /* skip malformed persisted public facility entry */
-        }
-      }
-      const rawPrivate = Array.isArray(parsed?.privateChests) ? parsed.privateChests : [];
-      const privateChests: PrivateChestRule[] = [];
-      for (const item of rawPrivate) {
-        try {
-          privateChests.push(normalizePrivateChestRule(item as PrivateChestRuleInput));
-        } catch {
-          /* skip malformed persisted private chest entry */
-        }
-      }
-      this.docs.set(clean, {
-        schemaVersion: WORLD_PROTECTION_SCHEMA_VERSION,
-        worldKey: clean,
-        updatedAt: asNumber(parsed?.updatedAt) ?? Date.now(),
-        zones,
-        facilities,
-        privateChests,
-      });
-    } catch {
-      /* missing or unreadable file initializes empty world protection doc */
-      this.ensureDoc(clean);
+      return await promise;
+    } finally {
+      if (this.loadingPromises.get(clean) === promise) this.loadingPromises.delete(clean);
     }
-    return this.listZones(clean);
   }
 
   listZones(worldKey: string, { dimension = null }: { dimension?: string | null } = {}): WorldProtectionZone[] {
@@ -491,14 +646,40 @@ export class WorldProtectionStore {
   }
 
   upsertZoneSync(worldKey: string, zoneInput: WorldProtectionZoneInput): { zone: WorldProtectionZone; persist: Promise<void> } {
+    return this.upsertZoneWithFacilitiesSync(worldKey, zoneInput, []);
+  }
+
+  upsertZoneWithFacilitiesSync(
+    worldKey: string,
+    zoneInput: WorldProtectionZoneInput,
+    facilityInputs: readonly PublicFacilityRuleInput[] = [],
+  ): { zone: WorldProtectionZone; facilities: PublicFacilityRule[]; persist: Promise<void> } {
     const clean = typeof worldKey === 'string' && worldKey.trim() ? worldKey.trim() : '';
+    this.assertWritable(clean);
     const zone = normalizeWorldProtectionZone({ ...zoneInput, worldKey: clean });
+    const facilities = facilityInputs.map((f) => normalizePublicFacilityRule({ ...f, worldKey: clean, zoneId: zone.id }));
     const doc = this.ensureDoc(clean);
+    if (this.filePath(clean) === null) {
+      this.loadStates.set(clean, { status: 'loaded', reason: null });
+    }
     const idx = doc.zones.findIndex((z) => z.id === zone.id);
     if (idx >= 0) doc.zones[idx] = zone;
     else doc.zones.push(zone);
     doc.updatedAt = Date.now();
-    const persist = this.persistDoc(clean, doc);
+    const rollbackEntries = facilities.map((fac) => {
+      const seq = ++this.facilityMutationSeq;
+      this.latestFacilitySeq.set(`${clean}::${fac.id}`, seq);
+      const prev = doc.facilities.find((f) => f.id === fac.id);
+      const prevCopy = prev
+        ? { ...prev, pos: { ...prev.pos }, ...(prev.partnerPos ? { partnerPos: { ...prev.partnerPos } } : {}) }
+        : null;
+      upsertFacilityInList(doc.facilities, fac);
+      return { id: fac.id, seq, prev: prevCopy };
+    });
+    if (this.filePath(clean) === null) {
+      this.loadStates.set(clean, { status: 'loaded', reason: null });
+    }
+    const persist = this.persistDoc(clean, doc, rollbackEntries);
     return {
       zone: {
         ...zone,
@@ -506,6 +687,11 @@ export class WorldProtectionStore {
         max: { ...zone.max },
         ...(zone.center ? { center: { ...zone.center } } : {}),
       },
+      facilities: facilities.map((f) => ({
+        ...f,
+        pos: { ...f.pos },
+        ...(f.partnerPos ? { partnerPos: { ...f.partnerPos } } : {}),
+      })),
       persist,
     };
   }
@@ -520,13 +706,21 @@ export class WorldProtectionStore {
 
   upsertFacilitySync(worldKey: string, facilityInput: PublicFacilityRuleInput): { facility: PublicFacilityRule; persist: Promise<void> } {
     const clean = typeof worldKey === 'string' && worldKey.trim() ? worldKey.trim() : '';
+    this.assertWritable(clean);
     const facility = normalizePublicFacilityRule({ ...facilityInput, worldKey: clean });
     const doc = this.ensureDoc(clean);
-    const idx = doc.facilities.findIndex((f) => f.id === facility.id);
-    if (idx >= 0) doc.facilities[idx] = facility;
-    else doc.facilities.push(facility);
+    const seq = ++this.facilityMutationSeq;
+    this.latestFacilitySeq.set(`${clean}::${facility.id}`, seq);
+    const prev = doc.facilities.find((f) => f.id === facility.id);
+    const prevCopy = prev
+      ? { ...prev, pos: { ...prev.pos }, ...(prev.partnerPos ? { partnerPos: { ...prev.partnerPos } } : {}) }
+      : null;
+    upsertFacilityInList(doc.facilities, facility);
+    if (this.filePath(clean) === null) {
+      this.loadStates.set(clean, { status: 'loaded', reason: null });
+    }
     doc.updatedAt = Date.now();
-    const persist = this.persistDoc(clean, doc);
+    const persist = this.persistDoc(clean, doc, [{ id: facility.id, seq, prev: prevCopy }]);
     return {
       facility: {
         ...facility,
@@ -539,8 +733,12 @@ export class WorldProtectionStore {
 
   upsertPrivateChestSync(worldKey: string, chestInput: PrivateChestRuleInput): { chest: PrivateChestRule; persist: Promise<void> } {
     const clean = typeof worldKey === 'string' && worldKey.trim() ? worldKey.trim() : '';
+    this.assertWritable(clean);
     const chest = normalizePrivateChestRule({ ...chestInput, worldKey: clean });
     const doc = this.ensureDoc(clean);
+    if (this.filePath(clean) === null) {
+      this.loadStates.set(clean, { status: 'loaded', reason: null });
+    }
     const idx = doc.privateChests.findIndex((c) => c.id === chest.id);
     if (idx >= 0) doc.privateChests[idx] = chest;
     else doc.privateChests.push(chest);
@@ -556,41 +754,61 @@ export class WorldProtectionStore {
     };
   }
 
-  private persistDoc(worldKey: string, doc: WorldProtectionFileDoc): Promise<void> {
-    const payload: UnknownRecord = {
-      schemaVersion: WORLD_PROTECTION_SCHEMA_VERSION,
-      worldKey: doc.worldKey,
-      updatedAt: doc.updatedAt,
-      zones: doc.zones.map((z) => ({
-        ...z,
-        min: { ...z.min },
-        max: { ...z.max },
-        ...(z.center ? { center: { ...z.center } } : {}),
-      })),
-      facilities: doc.facilities.map((f) => ({
-        ...f,
-        pos: { ...f.pos },
-        ...(f.partnerPos ? { partnerPos: { ...f.partnerPos } } : {}),
-      })),
-      privateChests: doc.privateChests.map((c) => ({
-        ...c,
-        pos: { ...c.pos },
-        ...(c.partnerPos ? { partnerPos: { ...c.partnerPos } } : {}),
-      })),
-    };
+  private persistDoc(
+    worldKey: string,
+    doc: WorldProtectionFileDoc,
+    facilityRollbacks: ReadonlyArray<{ id: string; seq: number; prev: PublicFacilityRule | null }> = [],
+  ): Promise<void> {
     const filePath = this.filePath(worldKey);
     if (!filePath) return Promise.resolve();
     const prev = this.writeChains.get(worldKey) ?? Promise.resolve();
     const next = prev
       .catch(() => { /* continue persistence chain after prior write failure */ })
       .then(async () => {
-        await mkdir(dirname(filePath), { recursive: true });
-        const tmp = `${filePath}.${process.pid}.${Date.now()}.${++protectionTmpWriteSeq}.tmp`;
-        await writeFile(tmp, JSON.stringify(payload, null, 2), 'utf8');
+        const payload: UnknownRecord = {
+          schemaVersion: WORLD_PROTECTION_SCHEMA_VERSION,
+          worldKey: doc.worldKey,
+          updatedAt: doc.updatedAt,
+          zones: doc.zones.map((z) => ({
+            ...z,
+            min: { ...z.min },
+            max: { ...z.max },
+            ...(z.center ? { center: { ...z.center } } : {}),
+          })),
+          facilities: doc.facilities.map((f) => ({
+            ...f,
+            pos: { ...f.pos },
+            ...(f.partnerPos ? { partnerPos: { ...f.partnerPos } } : {}),
+          })),
+          privateChests: doc.privateChests.map((c) => ({
+            ...c,
+            pos: { ...c.pos },
+            ...(c.partnerPos ? { partnerPos: { ...c.partnerPos } } : {}),
+          })),
+        };
         try {
-          await rename(tmp, filePath);
-        } catch (err) {
-          await unlink(tmp).catch(() => { /* ignore cleanup error after failed atomic rename */ });
+          await this.fsOps.mkdir(dirname(filePath), { recursive: true });
+          const tmp = `${filePath}.${process.pid}.${Date.now()}.${++protectionTmpWriteSeq}.tmp`;
+          await this.fsOps.writeFile(tmp, JSON.stringify(payload, null, 2), 'utf8');
+          try {
+            await this.fsOps.rename(tmp, filePath);
+          } catch (err) {
+            await this.fsOps.unlink(tmp).catch(() => { /* ignore cleanup error after failed atomic rename */ });
+            throw err;
+          }
+        } catch (err: unknown) {
+          for (const rb of facilityRollbacks) {
+            if (this.latestFacilitySeq.get(`${worldKey}::${rb.id}`) !== rb.seq) continue;
+            const idx = doc.facilities.findIndex((f) => f.id === rb.id);
+            if (rb.prev) {
+              if (idx >= 0) doc.facilities[idx] = rb.prev;
+              else doc.facilities.push(rb.prev);
+            } else if (idx >= 0) {
+              doc.facilities.splice(idx, 1);
+            }
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          this.pendingFlushErrors.push({ worldKey, reason: msg || 'protection_write_error' });
           throw err;
         }
       });
@@ -598,7 +816,9 @@ export class WorldProtectionStore {
     return next;
   }
 
-  async flush(): Promise<void> {
+  async flush(): Promise<WorldProtectionFlushResult> {
     await Promise.allSettled([...this.writeChains.values()]);
+    const errors = this.pendingFlushErrors.splice(0, this.pendingFlushErrors.length);
+    return { ok: errors.length === 0, errors };
   }
 }

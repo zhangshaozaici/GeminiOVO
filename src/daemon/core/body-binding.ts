@@ -16,6 +16,7 @@ import type {
   ReconnectConfig,
   UnknownRecord,
 } from '../types.js';
+import type { WorldScopeResolution } from '../world-key.js';
 import type { SupportServices } from './support-wiring.js';
 
 export interface ProfileServiceBundle {
@@ -62,6 +63,7 @@ export interface SessionCoordinatorHost {
   setCommandPolicy: (policy: CommandPolicyLike) => void;
   isForegroundReserved: () => boolean;
   activeWorldKey: (profile?: unknown, explicit?: string | null) => string;
+  activeProtectionWorldScope?: (profile?: unknown, explicit?: string | null) => WorldScopeResolution;
   hasRepliedQuery?: (seq: number) => boolean;
   /** @deprecated Prefer `hasRepliedQuery`; retained for backward compatibility with direct SessionCoordinator callers. */
   repliedQuerySeqs?: Set<number>;

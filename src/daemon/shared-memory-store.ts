@@ -8,7 +8,9 @@ import {
   cleanText,
   emptyPartition,
   euclideanDistance,
+  isIdTombstonedInDoc,
   isTombstonedInDoc,
+  migrateLegacyTombstoneIds,
   normalizePartitionDoc,
   normalizePos,
   normalizeTags,
@@ -25,18 +27,27 @@ import {
   type SharedMemorySource,
   type SharedMemoryTombstones,
 } from './shared-memory-forget.js';
+import {
+  classifySharedMemoryProvenance,
+  formatSharedMemorySnippet,
+  verifyLocalCoParticipationFact,
+  type ProvenanceClassification,
+  type SharedMemorySnippet,
+} from './shared-memory-provenance.js';
 import type { KnownWorldSignature } from './world-identity.js';
-import { asRecord, getErrorMessage, type Point3, type UnknownRecord } from './types.js';
+import { asRecord, getErrorMessage, type UnknownRecord } from './types.js';
 
-export { SHARED_MEMORY_SCHEMA_VERSION };
+export { SHARED_MEMORY_SCHEMA_VERSION, classifySharedMemoryProvenance, formatSharedMemorySnippet };
 export type {
   ForgetCandidate,
   ForgetSharedMemoryInput,
   ForgetSharedMemoryResult,
+  ProvenanceClassification,
   SharedMemoryEntry,
   SharedMemoryForgottenEvent,
   SharedMemoryLane,
   SharedMemoryPartitionDoc,
+  SharedMemorySnippet,
   SharedMemorySource,
   SharedMemoryTombstones,
 };
@@ -46,31 +57,6 @@ const DEFAULT_RECALL_LIMIT = 5;
 const MAX_RECALL_LIMIT = 20;
 const DEFAULT_LOCATION_RADIUS = 24;
 const MAX_RECALL_CACHE_PER_PARTITION = 32;
-
-export interface SharedMemorySnippet {
-  id: string;
-  lane: SharedMemoryLane;
-  source: SharedMemorySource;
-  recall_prefix: string;
-  attribution: SharedMemorySource;
-  rendered: string;
-  text: string;
-  tags: string[];
-  kind: string;
-  dimension: string | null;
-  pos: Point3 | null;
-  updated_at: number;
-  match_reason: 'topic' | 'location' | 'both' | 'recent';
-  distance?: number;
-}
-
-export interface ProvenanceClassification {
-  source: SharedMemorySource;
-  verifiedCoParticipation: boolean;
-  reason: string;
-  evidenceKey: string | null;
-  evidenceSummary: UnknownRecord | null;
-}
 
 export interface SaveSharedMemoryInput {
   worldScopeKey: string;
@@ -83,6 +69,7 @@ export interface SaveSharedMemoryInput {
   dimension?: string | null;
   pos?: unknown;
   evidence?: unknown;
+  verifyExternalEvidence?: boolean;
   meta?: UnknownRecord | null;
 }
 
@@ -103,155 +90,6 @@ export interface SharedMemoryStoreOptions {
   clock?: () => number;
   curatedLimit?: number;
   onWarning?: (warning: UnknownRecord) => void;
-}
-
-const VERIFIED_CO_PARTICIPATION_KINDS = new Set([
-  'owner_gift',
-  'owner_delivery',
-  'commitment_fulfilled',
-  'co_op_confirmed',
-]);
-
-const REJECTED_WEAK_EVIDENCE_KINDS = new Set([
-  'nearby',
-  'proximity',
-  'in_range',
-  'hearsay',
-  'chat',
-  'chat_claim',
-  'owner_claim',
-  'block_change',
-  'server_block',
-  'block_update',
-  'saw_build',
-  'visual_only',
-]);
-
-function normalizeOwnerRef(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim().toLowerCase();
-  return trimmed || null;
-}
-
-function evidenceMatchesOwner(ev: UnknownRecord, ownerKey: string, ownerName: string | null): boolean {
-  const evKey = normalizeOwnerRef(ev.ownerKey ?? ev.owner_key);
-  if (evKey) return evKey === ownerKey.toLowerCase();
-  const evUuid = normalizeOwnerRef(ev.ownerUuid ?? ev.owner_uuid ?? ev.uuid)?.replace(/-/g, '') ?? null;
-  if (evUuid) return ownerKey.toLowerCase() === `uuid:${evUuid}`;
-  const evPlayer = normalizeOwnerRef(ev.player ?? ev.owner ?? ev.ownerName ?? ev.owner_name);
-  if (evPlayer) {
-    if (ownerKey.toLowerCase() === `name:${evPlayer}`) return true;
-    if (ownerName && ownerName.trim().toLowerCase() === evPlayer) return true;
-    return false;
-  }
-  return false;
-}
-
-/**
- * Strictly classifies whether evidence proves verified co-participation by the resolved owner.
- * Mere proximity, hearsay, chat claims, or block updates NEVER upgrade to `shared_experience`.
- */
-export function classifySharedMemoryProvenance(
-  evidence: unknown,
-  { ownerKey, ownerName = null }: { ownerKey: string; ownerName?: string | null },
-): ProvenanceClassification {
-  const ev = asRecord(evidence);
-  if (!ev) {
-    return {
-      source: 'owner_told',
-      verifiedCoParticipation: false,
-      reason: 'no_co_participation_evidence',
-      evidenceKey: null,
-      evidenceSummary: null,
-    };
-  }
-  const kind = String(ev.kind ?? '').trim().toLowerCase();
-  if (!kind || REJECTED_WEAK_EVIDENCE_KINDS.has(kind)) {
-    return {
-      source: 'owner_told',
-      verifiedCoParticipation: false,
-      reason: kind ? `insufficient_evidence_${kind}` : 'missing_evidence_kind',
-      evidenceKey: null,
-      evidenceSummary: null,
-    };
-  }
-  if (!VERIFIED_CO_PARTICIPATION_KINDS.has(kind)) {
-    return {
-      source: 'owner_told',
-      verifiedCoParticipation: false,
-      reason: `unsupported_evidence_${kind}`,
-      evidenceKey: null,
-      evidenceSummary: null,
-    };
-  }
-  if (ev.verified !== true || (ev.server_confirmed !== true && ev.effects !== 'confirmed')) {
-    return {
-      source: 'owner_told',
-      verifiedCoParticipation: false,
-      reason: 'unverified_server_proof',
-      evidenceKey: null,
-      evidenceSummary: null,
-    };
-  }
-  if (!evidenceMatchesOwner(ev, ownerKey, ownerName)) {
-    return {
-      source: 'owner_told',
-      verifiedCoParticipation: false,
-      reason: 'participant_mismatch',
-      evidenceKey: null,
-      evidenceSummary: null,
-    };
-  }
-  const proofRef = String(ev.evidence_key ?? ev.evidenceKey ?? ev.proof_id ?? ev.receipt_id ?? ev.commitment_id ?? '').trim();
-  const hasInvDelta = Boolean(asRecord(ev.inventory_delta) && Object.keys(asRecord(ev.inventory_delta)!).length > 0);
-  if (!proofRef && !hasInvDelta) {
-    return {
-      source: 'owner_told',
-      verifiedCoParticipation: false,
-      reason: 'missing_proof_reference',
-      evidenceKey: null,
-      evidenceSummary: null,
-    };
-  }
-  const evidenceKey = proofRef || `${kind}:${ownerKey}:${sha256Hex(JSON.stringify(ev.inventory_delta)).slice(0, 16)}`;
-  return {
-    source: 'shared_experience',
-    verifiedCoParticipation: true,
-    reason: `verified_${kind}`,
-    evidenceKey,
-    evidenceSummary: {
-      kind,
-      proof_id: evidenceKey,
-      evidence_hash: sha256Hex(evidenceKey),
-      server_confirmed: true,
-    },
-  };
-}
-
-export function formatSharedMemorySnippet(
-  entry: SharedMemoryEntry,
-  matchReason: 'topic' | 'location' | 'both' | 'recent',
-  distance?: number,
-): SharedMemorySnippet {
-  const recallPrefix = entry.source === 'shared_experience' ? '我们一起经历过' : '你说过';
-  const alreadyPrefixed = entry.text.startsWith(recallPrefix);
-  const rendered = alreadyPrefixed ? entry.text : `${recallPrefix}：${entry.text}`;
-  return {
-    id: entry.id,
-    lane: entry.lane,
-    source: entry.source,
-    recall_prefix: recallPrefix,
-    attribution: entry.source,
-    rendered,
-    text: entry.text,
-    tags: [...entry.tags],
-    kind: entry.kind,
-    dimension: entry.dimension,
-    pos: entry.pos ? { ...entry.pos } : null,
-    updated_at: entry.updatedAt,
-    match_reason: matchReason,
-    ...(distance !== undefined ? { distance: Math.round(distance * 10) / 10 } : {}),
-  };
 }
 
 export interface RecallSharedMemoryResult {
@@ -452,6 +290,10 @@ export class SharedMemoryStore {
       try {
         const raw = await readFile(filePath, 'utf8');
         doc = normalizePartitionDoc(JSON.parse(raw), worldScopeKey, ownerKey, this.clock());
+        if (migrateLegacyTombstoneIds(doc)) {
+          doc.updatedAt = this.clock();
+          this.persistPartition(worldScopeKey, ownerKey, doc);
+        }
       } catch (err) {
         const code = asRecord(err)?.code;
         if (code !== 'ENOENT') {
@@ -476,6 +318,10 @@ export class SharedMemoryStore {
       try {
         const raw = readFileSync(filePath, 'utf8');
         doc = normalizePartitionDoc(JSON.parse(raw), worldScopeKey, ownerKey, this.clock());
+        if (migrateLegacyTombstoneIds(doc)) {
+          doc.updatedAt = this.clock();
+          this.persistPartition(worldScopeKey, ownerKey, doc);
+        }
       } catch (err) {
         const code = asRecord(err)?.code;
         if (code !== 'ENOENT') {
@@ -517,24 +363,30 @@ export class SharedMemoryStore {
   ): boolean {
     if (!worldScopeKey || !ownerKey) return false;
     const doc = this.loadPartitionSync(worldScopeKey, ownerKey);
-    return isTombstonedInDoc(doc.tombstones, ref);
+    return isTombstonedInDoc(doc.tombstones, ref, { worldScopeKey, ownerKey });
   }
 
   private saveManualIntoDoc(doc: SharedMemoryPartitionDoc, input: SaveSharedMemoryInput) {
     const text = cleanText(input.text);
     if (!text) throw new ContractError(E.BAD_ARGUMENT, 'Shared memory text must be non-empty.');
     const now = this.clock();
-    const provenance = classifySharedMemoryProvenance(input.evidence, {
-      ownerKey: input.ownerKey,
-      ownerName: input.ownerName ?? null,
-    });
+    const provenance = input.verifyExternalEvidence
+      ? verifyLocalCoParticipationFact(doc, input.evidence, text, {
+          ownerKey: input.ownerKey,
+          ownerName: input.ownerName ?? null,
+        })
+      : classifySharedMemoryProvenance(input.evidence, {
+          ownerKey: input.ownerKey,
+          ownerName: input.ownerName ?? null,
+        });
     const explicitId = typeof input.id === 'string' && input.id.trim() ? input.id.trim().slice(0, 64) : null;
     let id = explicitId ?? `manual-${sha256Hex(`${input.worldScopeKey}|${input.ownerKey}|${text}`).slice(0, 12)}`;
     if (
-      (explicitId && doc.tombstones.ids.includes(explicitId)) ||
+      (explicitId && isIdTombstonedInDoc(doc, explicitId)) ||
+      provenance.reason === 'tombstoned' ||
       (provenance.verifiedCoParticipation &&
         provenance.evidenceKey &&
-        isTombstonedInDoc(doc.tombstones, { evidenceKey: provenance.evidenceKey }))
+        isTombstonedInDoc(doc.tombstones, { evidenceKey: provenance.evidenceKey }, { worldScopeKey: input.worldScopeKey, ownerKey: input.ownerKey }))
     ) {
       return {
         ok: false as const,
@@ -545,7 +397,7 @@ export class SharedMemoryStore {
         id,
       };
     }
-    if (!explicitId && doc.tombstones.ids.includes(id)) {
+    if (!explicitId && isIdTombstonedInDoc(doc, id)) {
       id = `${id}-${now.toString(36).slice(-6)}`;
     }
     const existingIdx = doc.manual.findIndex((e) => e.id === id);
@@ -611,7 +463,7 @@ export class SharedMemoryStore {
       typeof input.id === 'string' && input.id.trim()
         ? input.id.trim().slice(0, 64)
         : `curated-${evidenceHash.slice(0, 12)}`;
-    if (doc.tombstones.ids.includes(id) || doc.tombstones.evidenceHashes.includes(evidenceHash)) {
+    if (isIdTombstonedInDoc(doc, id) || doc.tombstones.evidenceHashes.includes(evidenceHash)) {
       return { ok: false as const, skipped: true as const, reason: 'tombstoned' };
     }
     const existingIdx = doc.curated.findIndex((e) => e.id === id || (e.evidenceKey && e.evidenceKey === evidenceKey));

@@ -1,5 +1,6 @@
 import { ContractError, ERROR_CODES as E, EFFECT_CERTAINTY as FX, isFuelItem } from '../../contracts/index.js';
 import { diffSlotSnapshots, playerWindowSlot, type SlotDiffEntry } from '../inventory/player-slots.js';
+import { buildContainerReceiptEvidence, endWindowTransfer, watchWindowTransfer, windowTransferIdentity, type WindowTransferEvidence } from '../inventory/transfer-evidence.js';
 import { itemVariantKey, resolveMaxStackSize, STORAGE_SLOTS_END, STORAGE_SLOTS_START } from '../inventory/capacity.js';
 import { isHighValueEnchanted, makeItemRef, verifyItemRef } from '../inventory/item-ref.js';
 import { check as checkSignal, error, wholeNotSent } from '../world/driver-helpers.js';
@@ -436,56 +437,6 @@ function resolveWindowState(driver: WindowDriverLike) {
   };
 }
 
-function buildContainerReceiptEvidence(
-  driver: WindowDriverLike,
-  win: WindowLike | null | undefined,
-  bot: ConnectedMineflayerBotLike,
-  windowId: number,
-  changedSlots: SlotDiffEntry[] | null | undefined
-) {
-  if (!win || win === bot.inventory || !Array.isArray(changedSlots) || changedSlots.length === 0) return null;
-  const lastOpened = driver.session?.lastOpenedContainer ?? null;
-  if (
-    !lastOpened ||
-    lastOpened.epoch !== driver.epoch ||
-    lastOpened.windowId !== windowId ||
-    lastOpened.generation == null ||
-    lastOpened.generation !== driver.ledger.windowGeneration ||
-    !lastOpened.pos
-  ) {
-    return null;
-  }
-  const invStart = typeof win.inventoryStart === 'number' ? win.inventoryStart : 0;
-  if (invStart <= 0) return null;
-  const netByItem: Record<string, number> = {};
-  for (const diff of changedSlots) {
-    if (!Number.isSafeInteger(diff?.slot) || diff.slot < 0 || diff.slot >= invStart) continue;
-    const afterName = diff.after?.name ?? null;
-    const beforeName = diff.before?.name ?? null;
-    const afterCnt = Number(diff.after?.count) || 0;
-    const beforeCnt = Number(diff.before?.count) || 0;
-    if (beforeName && beforeCnt > 0) {
-      netByItem[beforeName] = (netByItem[beforeName] ?? 0) - beforeCnt;
-    }
-    if (afterName && afterCnt > 0) {
-      netByItem[afterName] = (netByItem[afterName] ?? 0) + afterCnt;
-    }
-  }
-  const deltaByItem: Record<string, number> = {};
-  for (const [name, net] of Object.entries(netByItem)) {
-    if (net > 0) deltaByItem[name] = net;
-  }
-  if (Object.keys(deltaByItem).length === 0) return null;
-  const pos = { x: Math.floor(lastOpened.pos.x), y: Math.floor(lastOpened.pos.y), z: Math.floor(lastOpened.pos.z) };
-  const dimension = lastOpened.dimension ?? bot.game?.dimension ?? 'overworld';
-  return {
-    containerKey: `${dimension}|${pos.x},${pos.y},${pos.z}`,
-    containerPos: pos,
-    dimension,
-    containerDelta: deltaByItem,
-  };
-}
-
 /**
  * Pure read-only snapshot of the current player or open container/workstation window.
  */
@@ -767,6 +718,7 @@ export async function executeWindow(driver: WindowDriverLike, args: UnknownRecor
       };
     }
 
+    if (win && !isPlayerInv && action !== 'close') endWindowTransfer(win);
     if (action === 'craft') {
       const count = typeof args.count === 'number' ? args.count : 1;
       const useTable = args.useTable !== undefined ? Boolean(args.useTable) : true;
@@ -1103,6 +1055,23 @@ export async function executeWindow(driver: WindowDriverLike, args: UnknownRecor
       };
     }
 
+    const captureTransfer = (
+      from: number, to: number | null, destinations: Iterable<number>,
+      before: ReadonlyMap<number, SlotItemLike>, count?: number,
+    ) => {
+      const identity = windowTransferIdentity(driver, win);
+      const source = before.get(from);
+      if (typeof ctx.onWindowTransfer !== 'function' || !win || !identity || isPlayerInv || !source?.name || !source.count ||
+          !scope.valid() || !scope.initialized() || scope.cursor() || driver.ledger.inventoryStateStale ||
+          inventoryStart <= 0 || (to !== null && (from < inventoryStart) === (to < inventoryStart))) return;
+      const evidence: WindowTransferEvidence = {
+        ...identity,
+        item: source.name, from, to, deposit: from >= inventoryStart, expectedCount: count ?? source.count, received: null,
+      };
+      watchWindowTransfer(win, evidence, source, destinations, before);
+      ctx.onWindowTransfer(evidence);
+    };
+
     if (action === 'click' || action === 'quickMove') {
       const slot = args.slot;
       if (typeof slot !== 'number' || !Number.isSafeInteger(slot) || slot < 0 || slot >= totalSlots) {
@@ -1159,6 +1128,7 @@ export async function executeWindow(driver: WindowDriverLike, args: UnknownRecor
         op.markDispatched?.();
         let accepted = false;
         try {
+          if (action === 'quickMove') captureTransfer(slot, null, eligibleDestSlots, beforeSlots);
           const ret: unknown = op.bot.clickWindow?.(slot, button, mode);
           clickState.dispatched = ret;
           if (ret === false) {
@@ -1234,7 +1204,7 @@ export async function executeWindow(driver: WindowDriverLike, args: UnknownRecor
       if (!gotReceipt || !scope.valid()) return unknownCursor('cursor_unknown', { dispatch: 'sent' });
       if (clickState.mutation) op.mutationRecord?.confirmMutation?.(clickState.mutation);
       const afterCursor = scope.cursor();
-      const containerEvidence = buildContainerReceiptEvidence(driver, win, bot, windowId, changedSlots);
+      const containerEvidence = buildContainerReceiptEvidence(driver, win, changedSlots);
       return {
         status: 'ok',
         effects: FX.CONFIRMED,
@@ -1289,10 +1259,11 @@ export async function executeWindow(driver: WindowDriverLike, args: UnknownRecor
     const changes = () => diffSlotSnapshots(beforeSlots, captureScopedSlots(scope, transferred));
 
     try {
+      captureTransfer(from, to, [to], beforeSlots, moveCount);
       await driver.moveInventoryStack?.(scope, from, to, moveCount, source, target);
       if (!scope.valid()) return unknownCursor('window_stale', { dispatch: 'sent' });
       const changedSlots = changes();
-      const containerEvidence = buildContainerReceiptEvidence(driver, win, bot, windowId, changedSlots);
+      const containerEvidence = buildContainerReceiptEvidence(driver, win, changedSlots);
       return {
         status: 'ok',
         effects: FX.CONFIRMED,

@@ -13,6 +13,7 @@ export interface WorldScopeResolution {
   worldKey: string;
   verified: boolean;
   reason: 'explicit' | 'remote' | 'seed' | 'unverified_loopback';
+  ambiguous?: boolean;
 }
 
 /**

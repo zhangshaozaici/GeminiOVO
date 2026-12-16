@@ -33,6 +33,11 @@ export interface OwnerProposalRecord<TPayload = Record<string, unknown>> {
   supersededById?: string | null;
   supersedesKind?: OwnerProposalKind | null;
   supersedesSubject?: string | null;
+  targetKey?: string | null;
+  supersedesTargetKey?: string | null;
+  supersedesPurpose?: string | null;
+  hasAmbiguousSupersede?: boolean;
+  blocksBareExplicitConfirm?: boolean;
   resolutionReason?: string | null;
 }
 
@@ -47,6 +52,7 @@ export interface ProposeOwnerActionInput<TPayload = Record<string, unknown>> {
   subject: string;
   summary: string;
   payload: TPayload;
+  targetKey?: string | null;
   now?: number;
 }
 
@@ -101,13 +107,27 @@ const CASUAL_CONFIRM_LEAD_RE = /^(?:好的?|行|可以)[，,\s]+(.+)$/i;
 const DIRECTIVE_REST_RE = /^(?:回|去|来|跟|挖|采|砍|建|造|放|拿|找|看|走|停|别|帮我(?:挖|采|砍|建|造|拿|找|带|打|烧))/;
 const PROPOSAL_TARGET_HINT_RE = /(?:确认|同意|批准|取消|拒绝|顺路|顺便|收麦|收割|保护区|保护|公用|设施|私人|私箱|箱子|熔炉|工作台|protection|zone|facility|chest|detour|wheat|harvest)/i;
 
-const KIND_KEYWORDS: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  protection_zone: ['保护区', '保护', '圈家', '家址', '家园', '家里', '家范围', '边界', '范围', 'protection', 'zone', 'home'],
-  detour: ['麦子', '收麦', '麦田', '顺路', '绕路', '收割', '收', 'detour', 'wheat', 'harvest'],
-  enroute_opportunity: ['麦子', '收麦', '麦田', '顺路', '绕路', '收割', '收', '作物', '庄稼', '胡萝卜', '土豆', '甜菜', 'detour', 'wheat', 'harvest', 'crop'],
-  facility: ['公用', '设施', '熔炉', '工作台', '箱子', 'facility'],
-  private_chest: ['私人', '私箱', '箱子', 'private', 'chest'],
+const TARGET_ACTION_PREFIX_RE = /^(?:(?:使用|用|开|打开|访问|设为|设置|标记|开启|这个|那个|该)\s*)+/;
+const FACILITY_COMMON_GENERIC = new Set(['公用', '设施', '公用设施', 'facility']);
+const FACILITY_STORAGE_GENERIC = new Set(['箱子', '公用箱', '储物箱', '存放箱', 'chest', 'storage']);
+const FACILITY_FURNACE_GENERIC = new Set(['熔炉', '公用熔炉', '炉子', '高炉', '烟熏炉', 'furnace']);
+const FACILITY_CRAFT_GENERIC = new Set(['工作台', '公用工作台', '合成台', 'crafting', 'craft']);
+const FACILITY_PURPOSE_GENERIC: Readonly<Record<string, ReadonlySet<string>>> = Object.freeze({
+  storage: FACILITY_STORAGE_GENERIC,
+  dropoff: FACILITY_STORAGE_GENERIC,
+  furnace: FACILITY_FURNACE_GENERIC,
+  smelt: FACILITY_FURNACE_GENERIC,
+  craft: FACILITY_CRAFT_GENERIC,
 });
+const PRIVATE_CHEST_GENERIC = new Set(['私人', '私箱', '私人箱', '私人箱子', '箱子', 'private', 'chest']);
+
+const ZONE_GENERIC = new Set(['保护区', '保护', '范围', '边界', 'protection', 'zone']);
+const HARVEST_GENERIC = new Set(['顺路', '绕路', '收', '收割', '收一下', '收作物', '收庄稼', 'detour', 'harvest']);
+
+function harvestTarget(text: string): string {
+  const crop = text.replace(/^(?:顺路|顺便|帮我|帮忙)?\s*(?:收割|收|割|采|摘)(?:一下)?\s*/, '').trim();
+  return /^(?:麦|麦子|小麦|麦田|wheat)$/.test(crop) ? 'wheat' : crop;
+}
 
 function cleanReplyText(raw: string): string {
   return String(raw ?? '')
@@ -132,7 +152,8 @@ function classifyReplyIntent(raw: string): {
   const explicitId = idMatch ? idMatch[1] : null;
   const withoutId = explicitId ? cleaned.replace(PROPOSAL_ID_RE, '').trim() : cleaned;
 
-  if (MULTI_SUBJECT_GENERIC_RE.test(withoutId) && !explicitId) {
+  if (MULTI_SUBJECT_GENERIC_RE.test(withoutId) ||
+      /.+(?:和|跟|与|、|以及).+都(?:行|可以|好|确认|同意|要)$/.test(withoutId)) {
     return { intent: 'confirm', explicitId: null, targetText: '', isBareGeneric: true, isMultiSubject: true };
   }
   if (CONFIRM_CORE_RE.test(withoutId)) {
@@ -188,13 +209,153 @@ function classifyReplyIntent(raw: string): {
   return { intent: null, explicitId, targetText: '', isBareGeneric: false, isMultiSubject: false };
 }
 
-function textMatchesProposal(text: string, kind: string, subject: string): boolean {
-  if (!text) return false;
-  const lower = text.toLowerCase();
-  const subLower = subject.toLowerCase();
-  if (subLower && (lower.includes(subLower) || subLower.includes(lower))) return true;
-  const keywords = KIND_KEYWORDS[kind] ?? [];
-  return keywords.some((kw) => lower.includes(kw));
+function formatPosKey(raw: unknown): string | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const p = raw as Record<string, unknown>;
+  if (typeof p.x === 'number' && typeof p.y === 'number' && typeof p.z === 'number') {
+    return `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
+  }
+  return null;
+}
+
+function formatSortedPosPair(pos: unknown, partnerPos?: unknown): string | null {
+  const a = formatPosKey(pos);
+  const b = formatPosKey(partnerPos);
+  if (a && b && a !== b) return a < b ? `${a}+${b}` : `${b}+${a}`;
+  return a ?? b ?? null;
+}
+
+function formatFacilityCanonicalKey(raw: unknown, defaultDim: string): string | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const f = raw as Record<string, unknown>;
+  const dim = typeof f.dimension === 'string' && f.dimension.trim() ? f.dimension.trim() : defaultDim;
+  const purpose = typeof f.purpose === 'string' && f.purpose.trim() ? f.purpose.trim().toLowerCase() : 'any';
+  const posKey = formatSortedPosPair(f.pos, f.partnerPos);
+  if (!posKey) return null;
+  return `${dim}|${purpose}|${posKey}`;
+}
+
+function extractProposalTargetKey(kind: OwnerProposalKind, defaultDim: string, payload: unknown): string | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const rec = payload as Record<string, unknown>;
+
+  const priv =
+    (rec.privateChest && typeof rec.privateChest === 'object' ? (rec.privateChest as Record<string, unknown>) : null) ??
+    (rec.chest && typeof rec.chest === 'object' ? (rec.chest as Record<string, unknown>) : null);
+  if (priv || kind === 'private_chest') {
+    const dim = typeof priv?.dimension === 'string' && priv.dimension.trim() ? priv.dimension.trim() : defaultDim;
+    const pair = formatSortedPosPair(priv?.pos ?? rec.pos ?? rec.targetPos, priv?.partnerPos ?? rec.partnerPos);
+    if (pair) return `private_chest:${dim}|${pair}`;
+  }
+
+  const facility = rec.facility && typeof rec.facility === 'object' ? (rec.facility as Record<string, unknown>) : null;
+  if (facility) {
+    const fk = formatFacilityCanonicalKey(facility, defaultDim);
+    if (fk) return `facility:${fk}`;
+  }
+
+  const zone = rec.zone && typeof rec.zone === 'object' ? (rec.zone as Record<string, unknown>) : null;
+  if (zone) {
+    const zoneDim = typeof zone.dimension === 'string' && zone.dimension.trim() ? zone.dimension.trim() : defaultDim;
+    const min = formatPosKey(zone.min);
+    const max = formatPosKey(zone.max);
+    const bounds = min && max ? `${min}..${max}` : formatPosKey(zone.center) ?? 'none';
+    const rawFacs = Array.isArray(rec.facilities) ? rec.facilities : [];
+    const facs = rawFacs
+      .map((f) => formatFacilityCanonicalKey(f, zoneDim))
+      .filter((x): x is string => Boolean(x))
+      .sort();
+    return `zone:${zoneDim}|${bounds}|facs=[${facs.join(',')}]`;
+  }
+
+  const direct = formatSortedPosPair(rec.pos ?? rec.targetPos, rec.partnerPos);
+  if (direct) {
+    const taskPart = typeof rec.task === 'string' ? rec.task : typeof rec.mode === 'string' ? rec.mode : '';
+    return `${kind}:${defaultDim}|${taskPart}|${direct}`;
+  }
+  return null;
+}
+
+function normalizeTargetText(text: string): string {
+  return text.trim().replace(TARGET_ACTION_PREFIX_RE, '').trim();
+}
+
+function extractFacilityPurpose(payload: unknown): string | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const rec = payload as Record<string, unknown>;
+  const facility = rec.facility && typeof rec.facility === 'object' ? (rec.facility as Record<string, unknown>) : null;
+  const raw = facility?.purpose ?? rec.purpose;
+  return typeof raw === 'string' && raw.trim() ? raw.trim().toLowerCase() : null;
+}
+
+function isVec3Obj(v: unknown): v is { x: number; y: number; z: number } {
+  if (!v || typeof v !== 'object') return false;
+  const r = v as Record<string, unknown>;
+  return (
+    typeof r.x === 'number' &&
+    Number.isFinite(r.x) &&
+    typeof r.y === 'number' &&
+    Number.isFinite(r.y) &&
+    typeof r.z === 'number' &&
+    Number.isFinite(r.z)
+  );
+}
+
+function isPureRestrictiveZoneExpansion(
+  prev: OwnerProposalRecord,
+  nextKind: OwnerProposalKind,
+  nextWorldKey: string,
+  nextDim: string,
+  nextPayload: unknown,
+): boolean {
+  if (prev.hasAmbiguousSupersede) return false;
+  if (prev.kind !== 'protection_zone' || nextKind !== 'protection_zone') return false;
+  if (prev.worldKey !== nextWorldKey || prev.dimension !== nextDim) return false;
+  const prevRec = prev.payload && typeof prev.payload === 'object' ? (prev.payload as Record<string, unknown>) : null;
+  const nextRec = nextPayload && typeof nextPayload === 'object' ? (nextPayload as Record<string, unknown>) : null;
+  if (!prevRec || !nextRec) return false;
+  if (Array.isArray(prevRec.facilities) && prevRec.facilities.length > 0) return false;
+  if (Array.isArray(nextRec.facilities) && nextRec.facilities.length > 0) return false;
+  const prevZone = prevRec.zone && typeof prevRec.zone === 'object' ? (prevRec.zone as Record<string, unknown>) : null;
+  const nextZone = nextRec.zone && typeof nextRec.zone === 'object' ? (nextRec.zone as Record<string, unknown>) : null;
+  if (!prevZone || !nextZone) return false;
+  if (!isVec3Obj(prevZone.min) || !isVec3Obj(prevZone.max) || !isVec3Obj(nextZone.min) || !isVec3Obj(nextZone.max)) {
+    return false;
+  }
+  return (
+    nextZone.min.x <= prevZone.min.x &&
+    nextZone.min.y <= prevZone.min.y &&
+    nextZone.min.z <= prevZone.min.z &&
+    nextZone.max.x >= prevZone.max.x &&
+    nextZone.max.y >= prevZone.max.y &&
+    nextZone.max.z >= prevZone.max.z
+  );
+}
+
+/** Compare the entire named target. A category is valid only as a standalone
+ * reply, never as a fallback for a conflicting name, direction, or number. */
+function textMatchesProposal(text: string, kind: string, subject: string, purpose?: string | null): boolean {
+  const norm = normalizeTargetText(text).toLowerCase();
+  if (!norm) return false;
+  const full = subject.trim().toLowerCase();
+  const label = full.includes(':') ? full.slice(full.indexOf(':') + 1).trim() : full;
+  if (norm === full || norm === label) return true;
+  switch (kind) {
+    case 'facility':
+      return FACILITY_COMMON_GENERIC.has(norm) || Boolean(purpose && FACILITY_PURPOSE_GENERIC[purpose]?.has(norm));
+    case 'private_chest':
+      return PRIVATE_CHEST_GENERIC.has(norm);
+    case 'protection_zone':
+      return ZONE_GENERIC.has(norm) || norm === label + '保护区' || norm === '保护区' + label;
+    case 'detour':
+    case 'enroute_opportunity': {
+      if (HARVEST_GENERIC.has(norm)) return true;
+      const target = harvestTarget(norm);
+      return target.length > 0 && target === harvestTarget(label);
+    }
+    default:
+      return false;
+  }
 }
 
 function cloneProposal<T>(record: OwnerProposalRecord<T>): OwnerProposalRecord<T> {
@@ -248,10 +409,30 @@ export class OwnerProposalManager {
       this.archiveResolved(prev);
       superseded = cloneProposal(prev);
     }
+    const targetKey =
+      typeof input.targetKey === 'string' && input.targetKey.trim()
+        ? input.targetKey.trim()
+        : extractProposalTargetKey(input.kind, dimension, input.payload);
+    const subject = String(input.subject || input.kind).trim();
+    const differsFromPrev = Boolean(
+      prev &&
+        (prev.kind !== input.kind ||
+          prev.subject !== subject ||
+          prev.dimension !== dimension ||
+          prev.worldKey !== worldKey ||
+          (prev.targetKey ?? null) !== (targetKey ?? null)),
+    );
+    const hasAmbiguousSupersede = Boolean(prev && (prev.hasAmbiguousSupersede || differsFromPrev));
+    const supersedesPurpose = prev ? extractFacilityPurpose(prev.payload) : null;
+    const blocksBareExplicitConfirm = Boolean(
+      prev &&
+        (prev.blocksBareExplicitConfirm ||
+          (differsFromPrev && !isPureRestrictiveZoneExpansion(prev, input.kind, worldKey, dimension, input.payload))),
+    );
     const next: OwnerProposalRecord<TPayload> = {
       id,
       kind: input.kind,
-      subject: String(input.subject || input.kind).trim(),
+      subject,
       ownerKey,
       ownerName: input.ownerName ?? null,
       worldKey,
@@ -262,7 +443,17 @@ export class OwnerProposalManager {
       status: 'pending',
       createdAt: now,
       resolvedAt: null,
-      ...(prev ? { supersedesKind: prev.kind, supersedesSubject: prev.subject } : {}),
+      ...(targetKey ? { targetKey } : {}),
+      ...(prev
+        ? {
+            supersedesKind: prev.kind,
+            supersedesSubject: prev.subject,
+            ...(prev.targetKey ? { supersedesTargetKey: prev.targetKey } : {}),
+            ...(supersedesPurpose ? { supersedesPurpose } : {}),
+            ...(hasAmbiguousSupersede ? { hasAmbiguousSupersede: true } : {}),
+            ...(blocksBareExplicitConfirm ? { blocksBareExplicitConfirm: true } : {}),
+          }
+        : {}),
     };
     this.pendingByOwner.set(ownerKey, next as OwnerProposalRecord);
     return { proposal: cloneProposal(next), superseded };
@@ -374,7 +565,8 @@ export class OwnerProposalManager {
         last.worldKey === input.worldKey &&
         now >= resolvedAt &&
         now - resolvedAt <= DUPLICATE_REPLY_WINDOW_MS &&
-        (!parsed.targetText || textMatchesProposal(parsed.targetText, last.kind, last.subject))
+        (!parsed.targetText ||
+          textMatchesProposal(parsed.targetText, last.kind, last.subject, extractFacilityPurpose(last.payload)))
       );
       if (last && isRecentSameScopeDuplicate) {
         return {
@@ -399,15 +591,24 @@ export class OwnerProposalManager {
       return { outcome: 'blocked', reason: 'session_expired', proposal: cloneProposal(active) };
     }
 
-    // Check if the reply targets a superseded proposal's subject/kind or is ambiguous after a cross-kind supersede
+    const supersededDiffers = Boolean(
+      active.hasAmbiguousSupersede ||
+        (active.supersedesKind &&
+          (active.supersedesKind !== active.kind ||
+            active.supersedesSubject !== active.subject ||
+            (active.supersedesTargetKey && active.targetKey && active.supersedesTargetKey !== active.targetKey))),
+    );
+
+    if (parsed.isMultiSubject) {
+      return { outcome: 'blocked', reason: 'ambiguous_multi_subject', proposal: cloneProposal(active) };
+    }
     if (parsed.targetText) {
-      const matchesActive = textMatchesProposal(parsed.targetText, active.kind, active.subject);
-      const matchesSuperseded = Boolean(
-        active.supersedesKind &&
-        active.supersedesSubject &&
-        textMatchesProposal(parsed.targetText, active.supersedesKind, active.supersedesSubject),
+      const matchesActive = textMatchesProposal(
+        parsed.targetText, active.kind, active.subject, extractFacilityPurpose(active.payload),
       );
-      if (matchesActive && matchesSuperseded && active.supersedesKind !== active.kind) {
+      const matchesSuperseded = active.supersedesKind && active.supersedesSubject &&
+        textMatchesProposal(parsed.targetText, active.supersedesKind, active.supersedesSubject, active.supersedesPurpose);
+      if (!explicitId && supersededDiffers && matchesActive && matchesSuperseded) {
         return { outcome: 'blocked', reason: 'ambiguous_multi_subject', proposal: cloneProposal(active) };
       }
       if (!matchesActive && matchesSuperseded) {
@@ -417,14 +618,14 @@ export class OwnerProposalManager {
         return { outcome: 'blocked', reason: 'subject_mismatch', proposal: cloneProposal(active) };
       }
     } else if (
+      !explicitId &&
       parsed.intent === 'confirm' &&
-      (parsed.isMultiSubject || parsed.isBareGeneric) &&
-      active.supersedesKind &&
-      active.supersedesKind !== active.kind
+      (parsed.isBareGeneric || Boolean(active.blocksBareExplicitConfirm)) &&
+      supersededDiffers
     ) {
       return {
         outcome: 'blocked',
-        reason: parsed.isMultiSubject ? 'ambiguous_multi_subject' : 'ambiguous_after_supersede',
+        reason: 'ambiguous_after_supersede',
         proposal: cloneProposal(active),
       };
     }

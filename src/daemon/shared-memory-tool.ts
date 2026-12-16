@@ -272,17 +272,20 @@ export async function handleSharedMemoryCall(
 
   const liveDim = safeBodyDimension(ctx.getBody?.());
   if (action === 'remember') {
+    const rawText = asString(args.text) ?? '';
+    const rawTags = Array.isArray(args.tags) ? args.tags.map(String) : [];
     const saved = await store.saveManual({
       worldScopeKey: world.scopeKey,
       ownerKey: ownerRes.owner.ownerKey,
       ownerName: ownerRes.owner.name,
       id: asString(args.id) ?? asString(args.key) ?? null,
       kind: asString(args.kind) ?? 'manual_note',
-      text: asString(args.text) ?? '',
-      tags: Array.isArray(args.tags) ? args.tags.map(String) : [],
+      text: rawText,
+      tags: rawTags,
       dimension: asString(args.dimension) ?? liveDim,
       pos: args.pos ?? null,
       evidence: args.evidence ?? null,
+      verifyExternalEvidence: args.evidence != null,
       meta,
     });
     if (!saved.ok) {

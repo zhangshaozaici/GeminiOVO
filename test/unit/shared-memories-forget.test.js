@@ -378,8 +378,9 @@ test('purges recall cache and pending talk candidates, stores zero plaintext in 
   const parsedDisk = JSON.parse(rawDisk);
   assert.equal(parsedDisk.manual.length, 0);
   assert.equal(parsedDisk.curated.length, 0);
-  assert.ok(parsedDisk.tombstones.ids.includes(curatedRec.id));
-  assert.ok(parsedDisk.tombstones.ids.includes('secret-vault'));
+  assert.equal(parsedDisk.tombstones.ids.length, 2);
+  assert.ok(parsedDisk.tombstones.ids.every((x) => /^id:[a-f0-9]{32}$/.test(x)));
+  assert.equal(rawDisk.includes('secret-vault'), false, 'raw external manual ID must not persist in tombstones');
   assert.equal(parsedDisk.tombstones.evidenceHashes.length, 1);
   assert.match(parsedDisk.tombstones.evidenceHashes[0], /^[a-f0-9]{64}$/);
 

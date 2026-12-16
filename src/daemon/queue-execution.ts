@@ -11,9 +11,11 @@ import {
   mergeEffects,
   normalizeError,
 } from '../contracts/index.js';
+import type { WindowTransferEvidence } from '../body/index.js';
 import { hasUnconfirmedEvidence } from '../runner/index.js';
 import { REVOKE_REASONS, explicitPlaybookRetreatKind, withMutationEvidence, type BodyLease, type BodyWriteContext } from './action-arbiter.js';
 import { safeBodyDimension, safeBodyPos, safeHandItem } from './body-accessors.js';
+import { prepareGuardedPublicChat } from './chat/public-chat-egress.js';
 import type { DaemonExecutionState } from './daemon-host.js';
 import type { DispatchOpContext, JobQueueManagerHost } from './queue-events.js';
 import {
@@ -28,7 +30,7 @@ import {
   summarizeProgressMetrics,
   type PlanCheckpoint,
 } from './receipt-projector.js';
-import { captureUnknownTransferEvidence } from './transfer-reconciliation.js';
+import { assertAndReserveWriteDispatch, recordCapabilityUnknownWrite } from './write-dispatch-guard.js';
 import {
   asNumber,
   asRecord,
@@ -240,7 +242,18 @@ export function runJobExecution(
       }
       let safeText: string;
       try {
-        safeText = host.getCommandPolicy().validatePlainChat!(args?.text);
+        const prepared = prepareGuardedPublicChat({
+          text: args?.text,
+          policy: host.getCommandPolicy(),
+          sharedMemoryRecall: host.sharedMemoryRecall,
+          silent: Boolean(job.stepSilent || invParams?.silent),
+          recordRateLimit: true,
+        });
+        if (!prepared.allowed || !prepared.text) {
+          recordSay(null, prepared.reason ?? 'silent');
+          return { status: 'blocked', sent: false, text: rawText, effects: FX.CONFIRMED, reason: prepared.reason ?? 'silent' };
+        }
+        safeText = prepared.text;
       } catch (err) {
         const norm = normalizeError(err);
         const sayReason =
@@ -316,15 +329,11 @@ export function runJobExecution(
             if (plan) {
               checkScope();
               job.checkPlanFacts?.();
-              if (spec.kind === 'write' && job.stepCheckpoint?.unresolvedDispatch) {
-                throw new ContractError(E.UNCONFIRMED_EFFECT, 'Pipeline fenced after an unconfirmed write.', {
-                  details: { wholeCallNotSent: true },
-                });
-              }
             }
-            capStartMono = performance.now();
-            if (spec.kind === 'write') lease.action = cap;
             const body = host.getBody();
+            const writeGuard = assertAndReserveWriteDispatch({ cap, args, job, plan, host, body });
+            capStartMono = performance.now();
+            if (writeGuard.isMutatingWrite) lease.action = cap;
             if (cap === 'mc.attack') {
               combatTrack = { lastHand: safeHandItem(body), swaps: 0 };
               exec.combatTrack = combatTrack;
@@ -333,6 +342,9 @@ export function runJobExecution(
             const execCtx: UnknownRecord = {
               ...ctx,
               ...profileHints,
+              ...(writeGuard.opId ? {
+                onWindowTransfer: (transfer: WindowTransferEvidence) => { writeGuard.transfer = transfer; },
+              } : {}),
               stopGeneration,
               softYieldSignal: ctx.softYieldSignal ?? lease.softYieldSignal ?? null,
               markFirstInput,
@@ -349,24 +361,32 @@ export function runJobExecution(
               let receipt: ActionReceipt = await body.execute!(cap, args, { ...execCtx, recordPhase: host.recordPhase });
               if (spec.kind === 'write') receipt = withMutationEvidence(receipt, ctx) as ActionReceipt;
               if (cap === 'mc.observe' && args.what === 'state') receipt = { ...receipt, ...profileHints };
-              if (plan && spec.kind === 'write' && job.stepCheckpoint) {
+              if (plan && writeGuard.isMutatingWrite && job.stepCheckpoint) {
                 job.stepCheckpoint.unresolvedDispatch ||= planWriteProof(receipt, undefined).isUnknown;
               }
+              recordCapabilityUnknownWrite({
+                guard: writeGuard, cap, args, job, plan, host, body, receiptOrErrDetails: receipt, bodyCalled,
+              });
               observeReceipt?.(receipt);
               return receipt;
             } catch (err: unknown) {
-              if (plan && spec.kind === 'write' && bodyCalled && job.stepCheckpoint) {
+              const errRec = asRecord(err);
+              const errCode = asString(errRec?.code);
+              const evidencedDetails = withMutationEvidence(errRec?.details, ctx);
+              if (plan && writeGuard.isMutatingWrite && bodyCalled && job.stepCheckpoint) {
                 const checkpoint = job.stepCheckpoint;
-                const errRec = asRecord(err);
-                const errCode = asString(errRec?.code);
-                const proof = planWriteProof(withMutationEvidence(errRec?.details, ctx), errCode);
+                const proof = planWriteProof(evidencedDetails, errCode);
                 checkpoint.unresolvedDispatch ||= proof.isUnknown || errCode === E.UNCONFIRMED_EFFECT;
                 checkpoint.dispatched ||= !proof.isNotSent;
               }
+              recordCapabilityUnknownWrite({
+                guard: writeGuard, cap, args, job, plan, host, body, receiptOrErrDetails: evidencedDetails, errCode, bodyCalled,
+              });
               throw err;
             } finally {
+              if (writeGuard.reservedSlot) host.unresolvedWrites?.releaseWriteReservation();
               capEndMono = performance.now();
-              if (spec.kind === 'write') lease.action = null;
+              if (writeGuard.isMutatingWrite) lease.action = null;
               host.finalizeCombatTrack(combatTrack, undefined);
             }
           },
@@ -412,7 +432,6 @@ export function runJobExecution(
           host.finalizeCombatTrack(combatTrack, res, { checkHand: false });
         }
         capOutcome = classifyCapabilityOutcome(res);
-        captureUnknownTransferEvidence(job, cap, args, res, host.getBody());
         if (plan && spec.kind === 'write' && job.stepCheckpoint) {
           recordPlanWrite(job.stepCheckpoint as PlanCheckpoint, res, bodyCalled, null, op.mutationRecord);
         }
@@ -497,7 +516,6 @@ export function runJobExecution(
           recordPlanWrite(job.stepCheckpoint as PlanCheckpoint, errDetails, bodyCalled, capErr, op.mutationRecord);
         }
         exec.lastIssueReason = capReason ?? capErr;
-        captureUnknownTransferEvidence(job, cap, args, errDetails, host.getBody(), capErr);
         exec.lastIssueAt = Date.now();
         throw err;
       } finally {

@@ -429,25 +429,48 @@ export class SessionCoordinator {
           this.applyProfileServices(profile);
         }
         const initialWorldKey = this.host.activeWorldKey(profile);
+        const initialProtScope = this.host.activeProtectionWorldScope?.(profile) ?? null;
+        const initialProtKey = initialProtScope?.verified ? initialProtScope.worldKey : initialWorldKey;
         const memoryLoad = Promise.all([
           services.memoryStore.load({ worldKey: initialWorldKey, profile }).catch(() => { /* continue connect on memory read error */ }),
-          services.worldProtectionStore.loadWorld(initialWorldKey).catch(() => { /* continue connect on protection read error */ }),
+          services.worldProtectionStore.loadWorld(initialProtKey).catch(() => { /* continue connect on protection read error */ }),
         ]);
         await this.host.getBody().connect?.(profile, epoch);
-        if (this.guard.disconnecting || this.guard.state === C.OFFLINE) throw new ContractError(E.EPOCH_STALE, 'Login superseded.');
+        if (
+          epoch !== this.guard.epoch ||
+          this.guard.disconnecting ||
+          this.guard.state === C.OFFLINE ||
+          this.guard.profile !== profile
+        ) {
+          throw new ContractError(E.EPOCH_STALE, 'Login superseded.');
+        }
         this.bindBodyAutonomy(this.host.getBody());
         this.syncStopLatch(null);
         this.host.syncProfileAnchorsAndPolicy(profile);
         const convergeWorldMemory = async () => {
+          const sameSession = () =>
+            epoch === this.guard.epoch &&
+            !this.guard.disconnecting &&
+            this.guard.state !== C.OFFLINE &&
+            this.guard.profile === profile;
+          if (!sameSession()) return;
           await memoryLoad;
+          if (!sameSession()) return;
           await services.sharedMemoryStore?.loadIndex?.().catch(() => { /* ignore index preload error */ });
+          if (!sameSession()) return;
           const resolvedWorldKey = this.host.activeWorldKey(profile);
+          const resolvedProtScope = this.host.activeProtectionWorldScope?.(profile) ?? null;
+          const loads: Array<Promise<unknown>> = [];
           if (resolvedWorldKey !== initialWorldKey) {
-            await Promise.all([
-              services.memoryStore.loadWorld(resolvedWorldKey).catch(() => { /* ignore world memory load failure */ }),
-              services.worldProtectionStore.loadWorld(resolvedWorldKey).catch(() => { /* ignore world protection load failure */ }),
-            ]);
+            loads.push(services.memoryStore.loadWorld(resolvedWorldKey).catch(() => { /* ignore world memory load failure */ }));
           }
+          if (resolvedProtScope?.verified) {
+            loads.push(services.worldProtectionStore.loadWorld(resolvedProtScope.worldKey).catch(() => { /* continue connect on protection read error */ }));
+          } else if (resolvedWorldKey !== initialProtKey) {
+            loads.push(services.worldProtectionStore.loadWorld(resolvedWorldKey).catch(() => { /* continue connect on protection read error */ }));
+          }
+          if (loads.length > 0) await Promise.all(loads);
+          if (!sameSession()) return;
           this.host.syncProfileAnchorsAndPolicy(profile);
         };
         if (epoch === this.guard.epoch) {

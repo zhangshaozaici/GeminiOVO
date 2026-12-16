@@ -518,6 +518,7 @@ export function renderPlaybooksGlobalsDts() {
     '  var __ITEM_CATALOG: PlaybookItemCatalog;',
     '  var __LOCALE_ZH: PlaybookLocaleZh | undefined;',
     '  var __SURVIVAL_CATALOGS: PlaybookSurvivalCatalogs;',
+    '  var __CRAFT_CATALOG: { dependencyRecipes(item: string, bag?: Record<string, number>): Array<{ ingredients: Record<string, number>; requiresTable: boolean; yield: number }>; } | undefined;',
     '  var __BLOCK_CLASSES: PlaybookBlockClasses;',
     '  var __PROTOCOL: PlaybookProtocol;',
     '  var __CORE_HELPERS: PlaybookCoreHelpers;',

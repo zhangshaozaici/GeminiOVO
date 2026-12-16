@@ -30,7 +30,7 @@ function makeLoadedRet(stationPos = FURNACE_POS, count = 3, expectedReadyMs = 30
   };
 }
 
-function makeRig(t, { memoryDir = null, onStart, onWindowExecute, startTime = 100_000 } = {}) {
+async function makeRig(t, { memoryDir = null, onStart, onWindowExecute, startTime = 100_000 } = {}) {
   let now = startTime;
   const clock = () => now;
   const events = new EventLog({ clock });
@@ -80,6 +80,7 @@ function makeRig(t, { memoryDir = null, onStart, onWindowExecute, startTime = 10
   });
   t.after(() => core.close());
 
+  if (memoryDir) await core.worldProtectionStore.loadWorld(WORLD_KEY);
   core.worldProtectionStore.upsertZoneSync(WORLD_KEY, {
     id: 'home-zone', worldKey: WORLD_KEY, dimension: 'overworld', label: 'home',
     min: { x: 0, y: 60, z: -8 }, max: { x: 16, y: 72, z: 8 },
@@ -96,7 +97,7 @@ test('Owner stop ("停" and stop tool): blocks next transfer/load/return trip, a
     let loadStartedResolve;
     const loadStarted = new Promise((r) => { loadStartedResolve = r; });
 
-    const rig = makeRig(t, {
+    const rig = await makeRig(t, {
       onStart(opts) {
         if (opts.playbook === 'produce' && opts.params?.wait === false) {
           loadStartedResolve();
@@ -169,7 +170,7 @@ test('Disconnect, reconnect, and daemon restart do not resume foreground queue o
   let loadStartedResolve;
   const loadStarted = new Promise((r) => { loadStartedResolve = r; });
 
-  const rig1 = makeRig(t, {
+  const rig1 = await makeRig(t, {
     memoryDir: memDir,
     startTime: 200_000,
     onStart(opts) {
@@ -229,7 +230,7 @@ test('Disconnect, reconnect, and daemon restart do not resume foreground queue o
   await rig1.core.call('stop', {});
   await rig1.core.close();
 
-  const rig2 = makeRig(t, {
+  const rig2 = await makeRig(t, {
     memoryDir: memDir,
     startTime: 260_000,
     onStart(opts) {
@@ -247,7 +248,7 @@ test('Disconnect, reconnect, and daemon restart do not resume foreground queue o
 
 test('FX.UNKNOWN transfer (plan interleave & queue interleave) via real ActionArbiter preserves item, container_pos, and missing_evidence in status() and receipt without replay', async (t) => {
   // Part A: Plan-level interleaved transfer emits real mc.window -> returns FX.UNKNOWN
-  const planRig = makeRig(t, {
+  const planRig = await makeRig(t, {
     onWindowExecute() {
       return {
         status: 'unconfirmed',
@@ -329,7 +330,7 @@ test('FX.UNKNOWN transfer (plan interleave & queue interleave) via real ActionAr
 
   // Part B: Queue-level interleaved standalone transfer returning FX.UNKNOWN pauses queue & preserves clues
   const loadGate = Promise.withResolvers();
-  const qRig = makeRig(t, {
+  const qRig = await makeRig(t, {
     onWindowExecute() {
       return {
         status: 'unconfirmed',
@@ -379,7 +380,7 @@ test('FX.UNKNOWN transfer (plan interleave & queue interleave) via real ActionAr
   let wStartedRes;
   const wStarted = new Promise((r) => { wStartedRes = r; });
   const wGate = Promise.withResolvers();
-  const stopUnkRig = makeRig(t, {
+  const stopUnkRig = await makeRig(t, {
     onWindowExecute() { wStartedRes(); return wGate.promise; },
     onStart(opts, { dispatch }) {
       if (opts.playbook === 'produce' && opts.params?.wait === false) return makeLoadedRet(FURNACE_POS, 3, 30_000);

@@ -57,6 +57,7 @@ export type PlaybookCatalogId =
   | 'item-catalog'
   | 'item-catalog-extra'
   | 'smelt-catalog'
+  | 'craft-catalog'
   | 'survival-catalogs'
   | 'block-classes'
   | 'protocol';
@@ -155,7 +156,7 @@ export const PLAYBOOK_DESCRIPTORS: Readonly<Record<PlaybookId, PlaybookDescripto
     id: 'sustain',
     category: 'readiness',
     helpers: ['core-helpers', 'container-helpers', 'craft-helpers', 'acquire-helpers'],
-    catalogs: ['item-catalog', 'block-classes', 'protocol'],
+    catalogs: ['item-catalog', 'craft-catalog', 'block-classes', 'protocol'],
     locale: false,
     composes: [],
     budgetBytes: 116_500,
@@ -166,7 +167,7 @@ export const PLAYBOOK_DESCRIPTORS: Readonly<Record<PlaybookId, PlaybookDescripto
     id: 'produce',
     category: 'production',
     helpers: ['core-helpers', 'container-helpers', 'craft-helpers'],
-    catalogs: ['item-catalog', 'smelt-catalog', 'survival-catalogs', 'block-classes', 'protocol'],
+    catalogs: ['item-catalog', 'smelt-catalog', 'craft-catalog', 'survival-catalogs', 'block-classes', 'protocol'],
     locale: false,
     composes: [],
     budgetBytes: 129_500,

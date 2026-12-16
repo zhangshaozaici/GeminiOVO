@@ -13,6 +13,11 @@ import {
   samePoint3,
   type InterleaveCandidateVerdict,
 } from './interleave-eligibility.js';
+import {
+  collectSpeculativeForwardSteps,
+  getSatisfiedStepIds,
+  recordStepCompletedInPass,
+} from './plan-branching.js';
 import { buildPlanFailureBlocker } from './plan-trip-ledger.js';
 import { SMELT_PHASES, type SmeltWatchManager, type SmeltWatchRecord } from './smelt-watch.js';
 import {
@@ -82,7 +87,7 @@ export type QueueDrainSelection =
   | { kind: 'pause'; reason: string; detail?: UnknownRecord }
   | { kind: 'empty' };
 
-function ensureInterleaveState(plan: PlanRecord): PlanInterleaveState {
+export function ensureInterleaveState(plan: PlanRecord): PlanInterleaveState {
   if (!plan.interleaveState) {
     plan.interleaveState = {
       activeStepId: null,
@@ -97,27 +102,58 @@ function ensureInterleaveState(plan: PlanRecord): PlanInterleaveState {
   return plan.interleaveState;
 }
 
-function findMatchingWaitingWatchForCollect(
-  watches: readonly SmeltWatchRecord[],
+/**
+ * Single settlement seam shared by smelt-wait interleaving and en-route detours.
+ * Prevents duplicate execution while refusing to settle reused IDs after a mid-flight revision.
+ */
+export function settleEarlyExecutedPlanStep(opts: {
+  plan: PlanRecord;
+  stepId: string;
+  revisedInFlight: boolean;
+  effects: string;
+  confirmed?: unknown;
+  fact: PlanFact | null;
+  now: number;
+  watchId?: string;
+  journeyId?: string;
+}): boolean {
+  const { plan, stepId, revisedInFlight, effects, confirmed, fact, now, watchId, journeyId } = opts;
+  const idReusedInRevisedTail = revisedInFlight && plan.steps.slice(plan.next).some((s) => s.id === stepId);
+  if (idReusedInRevisedTail) return false;
+  const state = ensureInterleaveState(plan);
+  delete state.partialSteps[stepId];
+  state.settledSteps[stepId] = {
+    step_id: stepId,
+    status: 'completed',
+    interleaved: true,
+    ...(watchId ? { watch_id: watchId } : {}),
+    ...(confirmed !== undefined ? { confirmed } : {}),
+    remaining: 0,
+    at: now,
+  };
+  plan.outputs.set(stepId, {
+    effects,
+    ...(confirmed !== undefined ? { confirmed } : {}),
+    fact,
+    ...(journeyId ? { enroute_detour: true, journey_id: journeyId } : { interleaved: true }),
+  });
+  recordStepCompletedInPass(plan, stepId);
+  return true;
+}
+
+function findWaitingCollectWatch(
+  smeltWatch: SmeltWatchManager,
   invocation: UnknownRecord,
-  dimension: string | null,
-  currentEpoch: number,
-  currentStopGen: number,
+  worldKey: string,
+  planScope: { planId?: string | null; planRev?: number | null; dimension?: string | null },
   now: number,
 ): SmeltWatchRecord | null {
-  if (invocation.playbook !== 'produce') return null;
+  const matched = smeltWatch.findActiveWatchForCollect(invocation, worldKey, planScope);
+  if (!matched || matched.phase !== SMELT_PHASES.SMELT_LOADED) return null;
   const params = asRecord(invocation.params);
-  if (params?.collectOnly !== true) return null;
-  const pos = floorPoint3(params.stationPos ?? params.furnacePos ?? params.pos);
-  if (!pos) return null;
-  for (const w of watches) {
-    if (w.phase !== SMELT_PHASES.SMELT_LOADED) continue;
-    if (w.epoch !== currentEpoch || w.stopGeneration !== currentStopGen) continue;
-    if (dimension && w.dimension !== dimension) continue;
-    if (!samePoint3(w.furnacePos, pos)) continue;
-    if (w.dueAt !== null && now < w.dueAt) return w;
-  }
-  return null;
+  const reqPos = floorPoint3(params?.stationPos ?? params?.furnacePos ?? params?.pos);
+  if (reqPos && !samePoint3(matched.furnacePos, reqPos)) return null;
+  return matched.dueAt !== null && now < matched.dueAt ? matched : null;
 }
 
 export function skipSettledInterleaveStep(
@@ -128,6 +164,7 @@ export function skipSettledInterleaveStep(
 ): boolean {
   const step = plan.steps[index];
   if (!step || !plan.interleaveState?.settledSteps[step.id]) return false;
+  if (plan.completedInPass && !plan.completedInPass.has(step.id)) return false;
   events.append(
     'plan_progress',
     { plan_id: plan.id, plan_rev: plan.rev, job_id: job.id, step_id: step.id, skipped_already_interleaved: true },
@@ -224,11 +261,10 @@ export function evaluatePlanSmeltWait(opts: {
   const worldKey = host.activeWorldKey();
   const dimension = safeBodyDimension(body);
   const currentEpoch = host.getEpoch();
-  const currentStopGen = host.stopLatch?.stopGeneration ?? 0;
 
-  const smeltBlock = smeltWatch.findBlockingWatchForStep(invocation, body?.slotSnapshot?.(), worldKey);
+  const smeltBlock = smeltWatch.findBlockingWatchForStep(invocation, body?.slotSnapshot?.(), worldKey, { dimension });
   const collectWaitWatch = !smeltBlock
-    ? findMatchingWaitingWatchForCollect(smeltWatch.listWatches(worldKey), invocation, dimension, currentEpoch, currentStopGen, now)
+    ? findWaitingCollectWatch(smeltWatch, invocation, worldKey, { planId: plan.id, planRev: plan.rev, dimension }, now)
     : null;
   if (!smeltBlock && !collectWaitWatch) return { kind: 'proceed' };
 
@@ -255,13 +291,12 @@ export function evaluatePlanSmeltWait(opts: {
     } else {
       const state = ensureInterleaveState(plan);
       const settledIds = new Set(Object.keys(state.settledSteps));
-      const completedIds = new Set(plan.outputs.keys());
+      const completedIds = getSatisfiedStepIds(plan);
       const slotInfo = readInterleaveSlotInfo(body, currentEpoch);
       const profile = host.getProfile?.();
       const profileMeta = profile ? (host.getProfileMeta?.(profile) ?? null) : null;
 
-      for (let k = index + 1; k < plan.steps.length; k++) {
-        const candStep = plan.steps[k];
+      for (const { index: k, step: candStep } of collectSpeculativeForwardSteps(plan, index)) {
         if (state.attemptedWatchByStep[candStep.id] === waitWatch.watchId) {
           candidateReports.push({ step_id: candStep.id, eligible: false, reason: 'already_attempted_in_wait' });
           continue;
@@ -277,7 +312,7 @@ export function evaluatePlanSmeltWait(opts: {
         const mainInvs: UnknownRecord[] = [invocation];
         for (let m = index + 1; m < k; m++) {
           const mid = plan.steps[m];
-          if (mid.mode === 'playbook') mainInvs.push({ playbook: mid.playbook, params: mid.params ?? {} });
+          if (mid.mode === 'playbook') mainInvs.push({ stepId: mid.id, playbook: mid.playbook, params: mid.params ?? {} });
         }
         const reservations = collectMainTaskReservations({
           watches: [waitWatch],
@@ -304,6 +339,7 @@ export function evaluatePlanSmeltWait(opts: {
             reservedItems: reservations.reservedItems,
             reservedTools: reservations.reservedTools,
             requiredFreeSlots: reservations.requiredFreeSlots,
+            unknownMaterialDemands: reservations.unknownMaterialDemands,
             completedStepIds: completedIds,
             planStrictOrder: plan.strictOrder === true,
             settledIds,
@@ -435,20 +471,16 @@ export function finalizeInterleavedPlanStep(opts: {
   const settledCompleted = (verified || settledCleanUnderInterrupt) && !isPartial;
 
   if (settledCompleted) {
-    const idReusedInRevisedTail = revisedInFlight && plan.steps.slice(plan.next).some((s) => s.id === candStep.id);
-    if (!idReusedInRevisedTail) {
-      delete state.partialSteps[candStep.id];
-      state.settledSteps[candStep.id] = {
-        step_id: candStep.id, status: 'completed', interleaved: true, watch_id: watch.watchId,
-        ...(confirmed !== undefined ? { confirmed } : {}), remaining: 0, at: now,
-      };
-      plan.outputs.set(candStep.id, {
-        effects: asString(result.effects) ?? FX.CONFIRMED,
-        ...(confirmed !== undefined ? { confirmed } : {}),
-        fact,
-        interleaved: true,
-      });
-    }
+    settleEarlyExecutedPlanStep({
+      plan,
+      stepId: candStep.id,
+      revisedInFlight,
+      effects: asString(result.effects) ?? FX.CONFIRMED,
+      confirmed,
+      fact,
+      now,
+      watchId: watch.watchId,
+    });
     host.events.append('interleave_completed', {
       plan_id: plan.id, plan_rev: plan.rev, job_id: job.id, step_id: candStep.id, watch_id: watch.watchId,
       status: 'completed', ...(confirmed !== undefined ? { confirmed } : {}),
@@ -505,11 +537,17 @@ export function selectNextQueueEntryWithInterleave(
   const worldKey = host.activeWorldKey();
   const dimension = safeBodyDimension(body);
   const currentEpoch = host.getEpoch();
-  const currentStopGen = host.stopLatch?.stopGeneration ?? 0;
 
-  const smeltBlock = smeltWatch.findBlockingWatchForStep(head.invocation, body?.slotSnapshot?.(), worldKey);
+  const smeltBlock = smeltWatch.findBlockingWatchForStep(head.invocation, body?.slotSnapshot?.(), worldKey, { dimension });
+  const headPlan = head.job.plan;
   const collectWaitWatch = !smeltBlock
-    ? findMatchingWaitingWatchForCollect(smeltWatch.listWatches(worldKey), head.invocation, dimension, currentEpoch, currentStopGen, now)
+    ? findWaitingCollectWatch(
+        smeltWatch,
+        head.invocation,
+        worldKey,
+        { planId: headPlan?.id ?? null, planRev: headPlan?.rev ?? null, dimension },
+        now,
+      )
     : null;
   if (!smeltBlock && !collectWaitWatch) return { kind: 'launch', index: 0, entry: head, interleaved: false };
 
@@ -551,6 +589,7 @@ export function selectNextQueueEntryWithInterleave(
         availableWindowMs: remainingWaitMs, returnPos: waitWatch.furnacePos, smeltWatch,
         reservedItems: reservations.reservedItems, reservedTools: reservations.reservedTools,
         requiredFreeSlots: reservations.requiredFreeSlots,
+        unknownMaterialDemands: reservations.unknownMaterialDemands,
       },
     );
     if (verdict.eligible) {

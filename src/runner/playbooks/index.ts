@@ -1,6 +1,7 @@
 import * as itemCatalog from '../../contracts/item-catalog.js';
 import * as itemCatalogExtra from '../../contracts/item-catalog-extra.js';
 import * as smeltCatalog from '../../contracts/smelt-catalog.js';
+import * as craftCatalog from '../../contracts/craft-catalog.js';
 import * as localeZh from '../../contracts/locale/zh-CN.js';
 import * as survivalCatalogs from '../../contracts/survival-catalogs.js';
 import * as blockClasses from '../../contracts/block-classes.js';
@@ -34,6 +35,7 @@ defineGlobal('__ITEM_CATALOG', {
   formatItemZh: localeZh.formatItemZh,
 });
 defineGlobal('__SURVIVAL_CATALOGS', survivalCatalogs);
+defineGlobal('__CRAFT_CATALOG', craftCatalog);
 defineGlobal('__PROTOCOL', { classifyReceipt });
 defineGlobal('__BOX_HELPERS', boxHelpersMod);
 defineGlobal('__BLOCK_CLASSES', blockClasses);

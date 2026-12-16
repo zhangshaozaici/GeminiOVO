@@ -6,6 +6,7 @@ import { ScriptRunner } from '../runner/index.js';
 import type { DaemonExecutionState } from './daemon-host.js';
 import {
   activeWorldKey,
+  activeWorldScope,
   handleContainerObserved,
   hasPendingOwnerDirective,
   type MemoryToolContext,
@@ -250,7 +251,7 @@ export class DaemonCore {
       hasPendingOwnerDirective: () => this._hasPendingOwnerDirective(),
       isPlanCurrent: (planId, planRev) => {
         const p = this.execState.plans.get(planId);
-        return Boolean(p && p.rev === planRev && p.state !== 'cancelled' && p.state !== 'completed');
+        return Boolean(p && p.rev === planRev && p.state !== 'cancelled');
       },
     });
     this.events = services.events;
@@ -349,6 +350,7 @@ export class DaemonCore {
       },
       isForegroundReserved: () => this._isForegroundReserved(),
       activeWorldKey: (prof, explicit) => this._activeWorldKey(prof, explicit),
+      activeProtectionWorldScope: (prof, explicit) => this._activeProtectionWorldScope(prof, explicit),
       hasRepliedQuery: (seq) => this.stateSync.hasRepliedQuery(seq),
       clearDiscardedDrops: () => this.stateSync.clearDiscardedDrops(),
       status: () => this.stateSync.status(),
@@ -451,6 +453,8 @@ export class DaemonCore {
       finalizeCombatTrack: (track, resOrErr, opts) => this.stateSync.finalizeCombatTrack(track, resOrErr, opts),
       tacticalFrame: () => this.stateSync.tacticalFrame(),
       compactRuntimeSnapshot: () => this.stateSync.compactRuntimeSnapshot(),
+      getRequestSignature: (id) => this.stateSync.getRequestSignature(id),
+      unresolvedWrites: this.stateSync.unresolvedWrites,
       pruneJobs: () => this.stateSync.pruneJobs(),
       metricsSnapshot: (opts) => this.stateSync.metricsSnapshot(opts),
       wakeAdmissionWaiters: () => this.sessionCoordinator.wakeAdmissionWaiters(),
@@ -505,6 +509,7 @@ export class DaemonCore {
       metricsSnapshot: (opts) => this.stateSync.metricsSnapshot(opts),
       once: (id, sig, fn, onReuse) => this.stateSync.once(id, sig, fn, onReuse),
       hasRequest: (id) => this.stateSync.hasRequest(id),
+      isUnresolvedPoolFull: () => this.stateSync.isUnresolvedPoolFull(),
       buildRenderRuntime: (client, args, isCompact, stateAck, onEnvelope) =>
         this.stateSync.buildRenderRuntime(client, args, isCompact, stateAck, onEnvelope),
       advanceProcessedAfter: (client, seq) => this.stateSync.advanceProcessedAfter(client, seq),
@@ -657,6 +662,7 @@ export class DaemonCore {
   _syncProfileAnchorsAndPolicy(profile: string) { return this.reflexOrchestrator.syncProfileAnchorsAndPolicy(profile); }
   _parseReflexProposal(payload: unknown) { return this.reflexOrchestrator.parseReflexProposal(payload); }
   _activeWorldKey(profile: unknown = this.profile, explicit: string | null = null): string { return activeWorldKey(this._memoryCtx, profile, explicit); }
+  _activeProtectionWorldScope(profile: unknown = this.profile, explicit: string | null = null) { return activeWorldScope(this._memoryCtx, profile, explicit); }
   _hasPendingOwnerDirective(clientAckSeq = 0): boolean { return hasPendingOwnerDirective(this._memoryCtx, clientAckSeq); }
   _observePlaybookAnchor(plan: PlanRecord, playbook: string, ret: unknown) { return this.planRunner.observePlaybookAnchor(plan, playbook, ret); }
   startJob(invocationOrCode: UnknownRecord | string, opts?: UnknownRecord) { return this.jobQueueManager.startJob(invocationOrCode, opts); }

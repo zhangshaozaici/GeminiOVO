@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { EFFECT_CERTAINTY as FX, JOB_STATES as J, classifyReceipt } from '../contracts/index.js';
 import type { ActionArbiter, BodyLease } from './action-arbiter.js';
+import { prepareGuardedPublicChat, type PublicChatGuardPort } from './chat/public-chat-egress.js';
 import { safeBodyDimension, safeBodyPos } from './body-accessors.js';
 import {
   checkEnrouteUrgencyOrHazard,
@@ -103,6 +104,7 @@ export interface EnrouteProposalHost {
   enrouteDetour: EnrouteJourneyTracker;
   stopLatch?: StopLatchLike | null;
   smeltWatch?: SmeltWatchManager | null;
+  getSharedMemoryRecall?: () => PublicChatGuardPort | null | undefined;
   sharedMemoryStore?: { listKnownWorldsSync?: () => ReadonlyArray<KnownWorldSignature> } | null;
   hasPendingOwnerDirective?: () => boolean;
   isReflexTransition?: () => boolean;
@@ -171,18 +173,29 @@ export class EnrouteProposalController {
     return { worldKey, verified, reason: id.reason ?? id.confidence };
   }
 
-  private sendConciseChat(text: string): void {
+  private trySendConciseChat(text: string, silent = false): boolean {
+    if (silent) return false;
     const body = this.host.getBody();
-    if (typeof body?.chat !== 'function') return;
+    if (typeof body?.chat !== 'function') return false;
     try {
-      const policy = this.host.getCommandPolicy?.();
-      const safe = typeof policy?.validatePlainChat === 'function'
-        ? policy.validatePlainChat(text, { recordRateLimit: false })
-        : text;
-      if (safe && !safe.startsWith('/')) body.chat(safe);
+      const prepared = prepareGuardedPublicChat({
+        text,
+        policy: this.host.getCommandPolicy?.(),
+        sharedMemoryRecall: this.host.getSharedMemoryRecall?.(),
+        silent,
+        recordRateLimit: true,
+      });
+      if (!prepared.allowed || !prepared.text) return false;
+      body.chat(prepared.text);
+      return true;
     } catch {
-      /* chat errors never interrupt ongoing travel */
+      /* chat errors or policy blocks never interrupt ongoing travel */
+      return false;
     }
+  }
+
+  private sendConciseChat(text: string): void {
+    this.trySendConciseChat(text, false);
   }
 
   noteOwnerActivity(ownerKey: string, ownerName: string | null): void {
@@ -260,9 +273,17 @@ export class EnrouteProposalController {
     journey: EnrouteJourneyRecord;
     plan?: PlanRecord | null;
     travelIndex?: number;
+    travelInvocation?: UnknownRecord | null;
+    job?: JobRecord | null;
+    silent?: boolean;
     jobQueue?: readonly JobQueueEntry[];
   }): OwnerProposalRecord<EnrouteOpportunityPayload> | null {
     const { journey } = opts;
+    const stepSilent =
+      opts.travelIndex !== undefined && opts.plan?.steps[opts.travelIndex]?.silent === true;
+    const invSilent = asRecord(opts.travelInvocation?.params)?.silent === true;
+    const isSilent = Boolean(opts.silent || opts.plan?.silent || opts.job?.stepSilent || stepSilent || invSilent);
+    if (isSilent) return null;
     const tracker = this.host.enrouteDetour;
     if (journey.completed || !tracker.canTakeAnotherDetour(journey)) return null;
     if (this.armedByJourney.has(journey.journeyId)) return null;
@@ -301,6 +322,9 @@ export class EnrouteProposalController {
       worldProfile: profile, worldKey: scope.worldKey, dimension: opportunity.dimension, positions: opportunity.cropPositions, replant: true,
     });
     if (!policyCheck.allowed) return null;
+
+    const sent = this.trySendConciseChat(opportunity.promptZh, isSilent);
+    if (!sent) return null;
 
     tracker.markOpportunityAsked(journey.journeyId, opportunity.opportunityKey);
     let askedList = this.askedPatchesByJourney.get(journey.journeyId);
@@ -360,7 +384,6 @@ export class EnrouteProposalController {
       prompt: opportunity.promptZh,
       ...(superseded ? { superseded_proposal_id: superseded.id } : {}),
     });
-    this.sendConciseChat(opportunity.promptZh);
     return proposal;
   }
 
@@ -763,7 +786,12 @@ export class EnrouteProposalController {
     if (armedRes.status === 'eligible') return 'yield_for_detour';
     if (armedRes.status === 'none') {
       this.observeAndMaybePropose({
-        journey: opts.journey, plan: opts.plan ?? null, travelIndex: opts.travelIndex, jobQueue: opts.jobQueue,
+        journey: opts.journey,
+        plan: opts.plan ?? null,
+        travelIndex: opts.travelIndex,
+        travelInvocation: opts.travelInvocation,
+        job: opts.job ?? null,
+        jobQueue: opts.jobQueue,
       });
     }
     return 'continue';

@@ -67,6 +67,7 @@ export interface PlanObjectiveSpec {
 export interface PlanControlFlowStep {
   id: string;
   refs?: Iterable<string>;
+  after?: ReadonlyArray<string>;
   branch?: PlanBranchSpec;
   next?: string;
 }
@@ -346,5 +347,37 @@ export function validatePlanControlFlow(
   }
   if (cycleFound && !hasExplicitLoopBound(opts.limits)) {
     bad('Pipeline contains a cycle/loop without an explicit loop bound (limits.max_iterations, limits.max_trips, or limits.max_duration_ms).');
+  }
+
+  // 3. Reject statically impossible `after` dependencies (where no control-flow path visits dep before step).
+  if (opts.validatePrefixEdges !== false && allSteps.length > 0) {
+    const canReach = (fromIdx: number, toIdx: number): boolean => {
+      if (fromIdx === toIdx) return true;
+      const seen = new Set<number>([fromIdx]);
+      const queue = [fromIdx];
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        for (const nxt of edges.get(cur) ?? []) {
+          if (nxt === toIdx) return true;
+          if (!seen.has(nxt)) {
+            seen.add(nxt);
+            queue.push(nxt);
+          }
+        }
+      }
+      return false;
+    };
+    for (let i = startCheckIdx; i < allSteps.length; i++) {
+      const step = allSteps[i];
+      if (!step.after || step.after.length === 0) continue;
+      if (!canReach(0, i)) continue;
+      for (const dep of step.after) {
+        const depIdx = indexById.get(dep);
+        if (depIdx === undefined) continue;
+        if (!canReach(0, depIdx) || !canReach(depIdx, i)) {
+          bad(`Step "${step.id}" depends on "${dep}", which cannot execute before "${step.id}" on any control-flow path.`);
+        }
+      }
+    }
   }
 }

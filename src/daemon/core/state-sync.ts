@@ -9,7 +9,7 @@ import {
   ContractError,
   isValidPoint,
 } from '../../contracts/index.js';
-import { safeHandItem } from '../body-accessors.js';
+import { safeBodyDimension, safeHandItem } from '../body-accessors.js';
 import type { DaemonExecutionState } from '../daemon-host.js';
 import { buildActiveInterleaveSummary, collectPendingReconciliations } from '../interleave-scheduler.js';
 import type { FlightTraceCategory } from '../flight-recorder.js';
@@ -34,6 +34,7 @@ import {
   type TacticalFrameLike,
   type UnknownRecord,
 } from '../types.js';
+import { UnresolvedWriteLedger, lookupUnresolvedRecovery, pruneCompletedJobs, pruneRequestCache } from '../unresolved-writes.js';
 import type { SupportServices } from './support-wiring.js';
 
 const MAX_COMPLETED_JOBS = 200;
@@ -103,6 +104,7 @@ export class StateSyncController {
   readonly ackedReceiptsBySource = new Map<string, Map<string, number>>();
   readonly ackedQueryWatermarkBySource = new Map<string, { watermark: number; seqs: Set<number> }>();
   readonly requests = new Map<string, { signature: string; value: unknown; job?: JobRecord }>();
+  readonly unresolvedWrites = new UnresolvedWriteLedger();
   readonly trackers = new Map<string, RuntimeStateTracker>();
   readonly processedAfter = new Map<string, number>();
   readonly discardedDropIds = new Map<unknown, unknown>();
@@ -268,9 +270,14 @@ export class StateSyncController {
   }
 
   hasRequest(id: string): boolean {
-    return this.requests.has(id);
+    return this.requests.has(id) || this.unresolvedWrites.hasRequest(id);
   }
 
+  getRequestSignature(id: string): string | null {
+    return this.requests.get(id)?.signature ?? this.unresolvedWrites.getByRequest(id)?.signature ?? null;
+  }
+
+  isUnresolvedPoolFull(): boolean { return this.unresolvedWrites.isAtCapacity(); }
   metricsSnapshot(opts: UnknownRecord = {}): UnknownRecord {
     const { services } = this.host;
     const snap = services.metrics.snapshot({
@@ -305,7 +312,11 @@ export class StateSyncController {
     const { execState, services } = this.host;
     if (jobId !== undefined) {
       const job = execState.jobs.get(jobId);
-      if (!job) bad('Unknown job_id.');
+      if (!job) {
+        const unresolved = this.unresolvedWrites.getByJobId(jobId);
+        if (unresolved) return structuredClone((desktopCompact ? unresolved.compactReceipt : unresolved.receipt) ?? unresolved.receipt);
+        bad('Unknown job_id.');
+      }
       if (job.queued && !job.receipt) {
         const pos = execState.jobQueue.findIndex((e) => e.job === job) + 1;
         return {
@@ -329,16 +340,26 @@ export class StateSyncController {
       return (desktopCompact ? job.compactReceipt : job.receipt) ?? job.receipt;
     }
     const lastDeathHint = this.host.getState() !== C.OFFLINE ? this.compactRuntimeSnapshot()?.lastDeathHint : null;
+    const activeWorldKey = this.host.activeWorldKey();
     let retainedPaused = 0;
     for (const p of execState.plans.values()) {
+      if (p.worldKey && p.worldKey !== activeWorldKey) continue;
       if (p.state === P.NEEDS_ATTENTION || p.state === P.OWNER_HOLD) retainedPaused++;
     }
     services.smeltWatch.evaluateDueWatches();
-    const smeltWatches = services.smeltWatch.listWatches(this.host.activeWorldKey());
+    const { watches: smeltWatches, omittedCompletedCount: smeltWatchesOmitted } =
+      services.smeltWatch.listStatusWatches(this.host.activeWorldKey());
     const activeInterleave = buildActiveInterleaveSummary(execState.active);
     const activeDetour = this.host.getActiveDetour?.() ?? null;
     const sessionTodos = this.host.listSessionTodos?.() ?? [];
-    const pendingReconciliations = collectPendingReconciliations(execState, services.smeltWatch, this.host.activeWorldKey());
+    if (this.unresolvedWrites.size && !execState.active && this.host.getState() === C.READY &&
+        !services.arbiter.dirty && !services.arbiter.hasActiveWriteFence(null)) {
+      const dimension = safeBodyDimension(this.host.getBody());
+      if (dimension) this.unresolvedWrites.settleWindowTransfers(null, activeWorldKey, dimension, this.host.getEpoch());
+    }
+    const pendingReconciliations = collectPendingReconciliations(
+      execState, services.smeltWatch, this.host.activeWorldKey(), this.unresolvedWrites,
+    );
     const out: UnknownRecord = {
       daemon_instance_id: this.host.instanceId,
       protocol_version: PROTOCOL_VERSION,
@@ -357,6 +378,7 @@ export class StateSyncController {
       ...(retainedPaused > 0 ? { retained_paused_plans: retainedPaused } : {}),
       ...(retainedPaused >= 16 ? { paused_plan_warning: `${retainedPaused} paused plans retained; call stop({ plan_id }) to clear stale plans.` } : {}),
       ...(smeltWatches.length > 0 ? { smelt_watches: smeltWatches } : {}),
+      ...(smeltWatchesOmitted > 0 ? { smelt_watches_omitted: smeltWatchesOmitted } : {}),
       ...(activeInterleave ? { active_interleave: activeInterleave } : {}),
       ...(activeDetour ? { active_detour: activeDetour } : {}),
       ...(sessionTodos.length > 0 ? { session_todos: sessionTodos } : {}),
@@ -516,54 +538,34 @@ export class StateSyncController {
   once<T>(id: string, signature: string, fn: () => T, onReuse?: () => void): T {
     const previous = this.requests.get(id);
     if (previous) {
-      if (previous.signature !== signature) {
-        throw new ContractError(E.REQUEST_CONFLICT, 'request_id previously used with different arguments.');
-      }
+      if (previous.signature !== signature) throw new ContractError(E.REQUEST_CONFLICT, 'request_id previously used with different arguments.');
+      lookupUnresolvedRecovery(this.unresolvedWrites, id, signature, this.host.activeWorldKey());
       onReuse?.();
       return previous.value as T;
     }
+    const recovered = lookupUnresolvedRecovery(this.unresolvedWrites, id, signature, this.host.activeWorldKey());
+    if (recovered) { onReuse?.(); const val: unknown = recovered; return val as T; }
     const value = fn();
     const entry: { signature: string; value: unknown; job?: JobRecord } = { signature, value };
     this.requests.set(id, entry);
-    if (this.requests.size > MAX_REQUESTS) {
-      const active = this.host.execState.active;
-      for (const [key, req] of this.requests) {
-        if (this.requests.size <= MAX_REQUESTS) break;
-        const reqVal = asRecord(req.value);
-        if (req.value === active || (active && req.job === active) || reqVal?.queued || req.job?.queued) {
-          continue;
-        }
-        this.requests.delete(key);
-      }
-    }
+    pruneRequestCache(this.requests, {
+      active: this.host.execState.active,
+      maxRequests: MAX_REQUESTS,
+    });
     if (value && typeof value === 'object' && 'then' in value && typeof (value as { then?: unknown }).then === 'function') {
       Promise.resolve(value).then(
-        (res) => {
-          if (res && typeof res === 'object' && 'id' in res) entry.job = res as JobRecord;
-        },
-        () => {
-          if (this.requests.get(id) === entry) this.requests.delete(id);
-        },
+        (res) => { if (res && typeof res === 'object' && 'id' in res) entry.job = res as JobRecord; },
+        () => { if (this.requests.get(id) === entry) this.requests.delete(id); },
       );
     }
     return value;
   }
 
   pruneJobs(): void {
-    const { jobs, active } = this.host.execState;
-    let excess = 0;
-    for (const job of jobs.values()) {
-      if (job !== active && job.receipt) excess++;
-    }
-    excess -= MAX_COMPLETED_JOBS;
-    if (excess <= 0) return;
-    for (const [id, job] of jobs) {
-      if (excess <= 0) break;
-      if (job !== active && job.receipt) {
-        jobs.delete(id);
-        excess--;
-      }
-    }
+    pruneCompletedJobs(this.host.execState.jobs, {
+      active: this.host.execState.active,
+      maxCompleted: MAX_COMPLETED_JOBS,
+    });
   }
 
   finalizeCombatTrack(track: CombatTrack | null, resOrErr: unknown = null, { checkHand = true }: { checkHand?: boolean } = {}): void {

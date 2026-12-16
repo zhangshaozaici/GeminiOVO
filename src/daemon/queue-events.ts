@@ -7,6 +7,7 @@ import {
   classifyReceipt,
 } from '../contracts/index.js';
 import { REVOKE_REASONS, type ActionArbiter, type ArbiterOpContext, type BodyLease } from './action-arbiter.js';
+import { safeBodyDimension } from './body-accessors.js';
 import type { DaemonExecutionState, DaemonRuntimeView } from './daemon-host.js';
 import type { FlightRecorder } from './flight-recorder.js';
 import type { MetricsTracker } from './metrics-tracker.js';
@@ -16,6 +17,7 @@ import { recordQueuedDetourJobFinished } from './enroute-detour-scheduler.js';
 import type { EnrouteJourneyTracker } from './enroute-detour.js';
 import type { SmeltWatchManager } from './smelt-watch.js';
 import { buildTransferReconciliationClue } from './transfer-reconciliation.js';
+import type { UnresolvedWriteLedger } from './unresolved-writes.js';
 import { buildJobReceiptTrace, projectCompactReceipt } from './receipt-projector.js';
 import {
   asRecord,
@@ -91,6 +93,7 @@ export interface JobQueueManagerHost extends DaemonRuntimeView {
   projectManager: ProjectManager;
   smeltWatch?: SmeltWatchManager;
   enrouteDetour?: EnrouteJourneyTracker;
+  sharedMemoryRecall?: { guardPublicSay?: (opts: { text: string; replyTo?: number | null }) => void } | null;
   missionSupervisor: JobMissionSupervisorPort;
   ready: () => void;
   assertOwnerHaltAcked: (clientAckSeq?: number) => void;
@@ -106,6 +109,8 @@ export interface JobQueueManagerHost extends DaemonRuntimeView {
   finalizeCombatTrack: (track: CombatTrack | null, resOrErr?: unknown, opts?: { checkHand?: boolean }) => void;
   tacticalFrame: () => TacticalFrameLike | null;
   compactRuntimeSnapshot: () => UnknownRecord | null;
+  getRequestSignature?: (id: string) => string | null;
+  unresolvedWrites?: UnresolvedWriteLedger;
   pruneJobs: () => void;
   metricsSnapshot: (opts?: UnknownRecord) => UnknownRecord;
   wakeAdmissionWaiters: () => void;
@@ -370,6 +375,34 @@ export function publishJobReceiptFlow(
   });
   job.receipt = { ...receipt, final_event_seq: event.seq };
   job.compactReceipt = projectCompactReceipt(job.receipt, compactEligible, diagnosticRows);
+  const jobLeaseForEpoch = job.lease as BodyLease | null | undefined;
+  const capturedWorldKey = job.worldKey ?? plan?.worldKey ?? host.activeWorldKey();
+  if (unknownEffects) {
+    const signature = job.dedupSig ?? (job.requestId ? host.getRequestSignature?.(job.requestId) ?? null : null);
+    if (host.unresolvedWrites?.hasUnresolvedForJob(id)) {
+      host.unresolvedWrites.attachJobReceipt(id, {
+        requestId: job.requestId ?? null,
+        signature,
+        reconciliation,
+        receipt: job.receipt,
+        compactReceipt: job.compactReceipt,
+      });
+    } else if (job.hasLocalUnknownWrite || !(plan && host.unresolvedWrites?.hasUnresolvedForPlan(plan.id))) {
+      host.unresolvedWrites?.record({
+        requestId: job.requestId ?? null,
+        signature,
+        jobId: id,
+        planId: plan?.id ?? null,
+        planRev: plan?.rev ?? null,
+        stepId: plan?.current ?? null,
+        worldKey: capturedWorldKey,
+        epoch: job.epoch ?? jobLeaseForEpoch?.epoch ?? host.getEpoch(),
+        reconciliation,
+        receipt: job.receipt,
+        compactReceipt: job.compactReceipt,
+      });
+    }
+  }
   if (plan) {
     plan.finalSeq = event.seq;
     host.publishPlan(plan);
@@ -381,9 +414,12 @@ export function publishJobReceiptFlow(
     if (!plan) {
       recordQueuedDetourJobFinished(job, result, host.enrouteDetour, host.events);
       recordQueuedInterleaveCompletion(job, result, host.events);
+      const bodyDim = host.getState() === C.READY ? safeBodyDimension(host.getBody()) : null;
       host.smeltWatch?.recordFromReceipt({
-        worldKey: host.activeWorldKey(),
+        worldKey: capturedWorldKey,
+        dimension: bodyDim,
         jobId: id,
+        receiptId: id,
         invocation: job.invocation ?? null,
         receipt,
       });

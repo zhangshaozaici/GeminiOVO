@@ -6,6 +6,7 @@ import { inferCraftingResultSlot } from '../v5/window-executor.js';
 import { checkOpenedContainerPolicy, isOpenedContainerSnapshotAllowed } from '../v5/window-policy-guard.js';
 import { toUpdateSlotItem, type PlayerSlotEntry, type PlayerWindowOwner, type SlotPacketLike } from './player-slots.js';
 import { planMinimalMoveClicks } from './window-clicks.js';
+import { observeWindowTransferPacket } from './transfer-evidence.js';
 import { STORAGE_SLOTS_END, STORAGE_SLOTS_START, itemVariantKey, resolveMaxStackSize } from './capacity.js';
 import type { ContainerMemoryRecord } from './container-memory.js';
 import {
@@ -320,6 +321,15 @@ export class WindowTransport {
       active.containerSlots[p.slot] = read(p.item);
       observed = true;
       containerUpdated = true;
+    }
+    const ledger = this.driver.ledger;
+    const closed = !win && !owner && ledger.closed?.generation === ledger.windowGeneration ? ledger.closed : null;
+    const packetWindow = active?.window ?? closed?.window;
+    // PlayerSlots.close advances the generation once. A new open/reset drops
+    // the closed owner, so no packet can attach to a later use of this id.
+    if (packetWindow && !active?.needsContents && !closed?.needsContents) {
+      observeWindowTransferPacket(packetWindow, this.driver.epoch, active?.generation ?? ledger.windowGeneration - 1,
+        winState.slotReceipt + 1, p, bulk, read);
     }
     if (containerUpdated) this.recordOpenedContainerSnapshot(s, winState.lastOpenedContainer, win, active);
     if (observed) this.driver.emit('inventoryReceipt', {

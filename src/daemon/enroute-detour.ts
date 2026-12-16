@@ -8,6 +8,7 @@ import {
   floorPoint3,
   type InterleaveCandidateInput,
   type InterleaveTimeEstimate,
+  type UnknownMaterialDemand,
 } from './interleave-eligibility.js';
 import type { SmeltWatchManager } from './smelt-watch.js';
 import {
@@ -143,6 +144,7 @@ export interface EnrouteDetourScreenContext {
   reservedItems?: Readonly<Record<string, number>>;
   reservedTools?: readonly string[];
   requiredFreeSlots?: number;
+  unknownMaterialDemands?: readonly UnknownMaterialDemand[];
   completedStepIds?: ReadonlySet<string>;
   planStrictOrder?: boolean;
   settledIds?: ReadonlySet<string>;
@@ -834,6 +836,7 @@ export function evaluateEnrouteDetourCandidate(
     reservedItems: ctx.reservedItems,
     reservedTools: ctx.reservedTools,
     requiredFreeSlots: ctx.requiredFreeSlots,
+    unknownMaterialDemands: ctx.unknownMaterialDemands,
     completedStepIds: ctx.completedStepIds,
     planStrictOrder: ctx.planStrictOrder,
     settledIds: ctx.settledIds,

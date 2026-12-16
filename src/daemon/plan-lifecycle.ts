@@ -15,7 +15,7 @@ import type { MemoryStore } from './memory-store.js';
 import { buildStallFingerprint } from './mission-supervisor.js';
 import { ensureBranchState, hasConditionalPlanConfig } from './plan-branching.js';
 import { computeTripRemainingNeed, ensureTripLedger } from './plan-trip-ledger.js';
-import type { SmeltWatchManager } from './smelt-watch.js';
+import { SMELT_PHASES, type SmeltWatchManager } from './smelt-watch.js';
 import {
   asNumber,
   asRecord,
@@ -44,8 +44,9 @@ export function createPlanRecordData(opts: {
   command: PlanCreateCommandLike;
   queued?: boolean;
   reclaimablePlanIds?: ReadonlySet<string>;
+  worldKey?: string | null;
 }): { plan: PlanRecord; retired: PlanRecord | undefined } {
-  const { plans, activePlan, epoch, body, command, queued = false, reclaimablePlanIds } = opts;
+  const { plans, activePlan, epoch, body, command, queued = false, reclaimablePlanIds, worldKey = null } = opts;
   let retired: PlanRecord | undefined;
   if (plans.size >= LIMITS.SCRIPT_PIPELINE_MAX_PLANS) {
     const curDim = safeBodyDimension(body);
@@ -71,6 +72,7 @@ export function createPlanRecordData(opts: {
     rev: 1,
     revisedRev: 1,
     activeDetourTravelIndex: null,
+    worldKey,
     state: queued ? P.QUEUED : P.READY,
     effects: FX.CONFIRMED,
     epoch,
@@ -223,14 +225,22 @@ export function clampCollectOnlyInvocation<T extends { mode?: string; playbook?:
   invocation: T,
   smeltWatch: SmeltWatchManager | null | undefined,
   worldKey: string,
+  planScope?: { planId?: string | null; planRev?: number | null; dimension?: string | null },
 ): T {
   if (!smeltWatch || invocation.mode !== 'playbook' || invocation.playbook !== 'produce') return invocation;
   const params = asRecord(invocation.params);
   if (params?.collectOnly !== true) return invocation;
   const requested = asNumber(params.count);
   if (requested === undefined || requested <= 0) return invocation;
-  const activeWatch = smeltWatch.findActiveWatchForCollect(invocation, worldKey);
-  if (!activeWatch || activeWatch.remaining <= 0 || activeWatch.remaining >= requested) return invocation;
+  const activeWatch = smeltWatch.findActiveWatchForCollect(invocation, worldKey, planScope);
+  if (
+    !activeWatch ||
+    activeWatch.phase === SMELT_PHASES.RECONCILE_REQUIRED ||
+    activeWatch.remaining <= 0 ||
+    activeWatch.remaining >= requested
+  ) {
+    return invocation;
+  }
   return {
     ...invocation,
     params: { ...params, count: activeWatch.remaining },

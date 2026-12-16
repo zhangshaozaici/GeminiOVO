@@ -206,6 +206,7 @@ export class JobQueueManager {
       intent = null,
       reason = null,
       requestId = null,
+      dedupSig = null,
       queueMode = 'append',
     }: {
       client?: string;
@@ -213,6 +214,7 @@ export class JobQueueManager {
       intent?: string | null;
       reason?: string | null;
       requestId?: string | null;
+      dedupSig?: string | null;
       queueMode?: 'append' | 'front' | 'replace';
     } = {},
   ): JobRecord {
@@ -252,12 +254,14 @@ export class JobQueueManager {
       synced: false,
       startedAt: null,
       queuedAt: Date.now(),
+      worldKey: this.host.activeWorldKey(),
       invocation,
       inputSummary,
       plan,
       intent: intent ?? null,
       reason: reason ?? null,
       requestId: requestId ?? null,
+      dedupSig: dedupSig ?? null,
       done: doneDeferred.promise,
       ...(plan ? { stepSilent: plan.silent } : {}),
     };
@@ -302,7 +306,8 @@ export class JobQueueManager {
       intent = null,
       reason = null,
       requestId = null,
-    }: { client?: string; clientAckSeq?: number; intent?: string | null; reason?: string | null; requestId?: string | null } = {},
+      dedupSig = null,
+    }: { client?: string; clientAckSeq?: number; intent?: string | null; reason?: string | null; requestId?: string | null; dedupSig?: string | null } = {},
   ): JobRecord {
     this.cancelAsyncLowWater();
     this.host.ready();
@@ -344,12 +349,14 @@ export class JobQueueManager {
       synced: false,
       startedAt: null,
       queuedAt: Date.now(),
+      worldKey: this.host.activeWorldKey(),
       invocation,
       inputSummary,
       plan,
       intent: intent ?? null,
       reason: reason ?? null,
       requestId: requestId ?? null,
+      dedupSig: dedupSig ?? null,
       done: doneDeferred.promise,
       ...(plan ? { stepSilent: plan.silent } : {}),
     };
@@ -634,6 +641,7 @@ export class JobQueueManager {
       intent = null,
       reason = null,
       requestId = null,
+      dedupSig = null,
     }: {
       handoverSince?: number | null;
       clientAckSeq?: number;
@@ -643,6 +651,7 @@ export class JobQueueManager {
       intent?: string | null;
       reason?: string | null;
       requestId?: string | null;
+      dedupSig?: string | null;
     } = {},
   ): JobRecord {
     this.cancelAsyncLowWater();
@@ -673,12 +682,14 @@ export class JobQueueManager {
       receipt: null,
       synced: true,
       startedAt: Date.now(),
+      worldKey: this.host.activeWorldKey(),
       invocation,
       inputSummary,
       plan,
       intent: intent ?? null,
       reason: reason ?? null,
       requestId: requestId ?? null,
+      dedupSig: dedupSig ?? null,
       ...(plan ? { stepSilent: plan.silent } : {}),
     };
     if (plan) {
