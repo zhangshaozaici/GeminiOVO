@@ -971,5 +971,94 @@ class PlanningSemanticsTest {
         assertTrue(ActionRegistry.get("harvest_blocks")!!.unsafeToPreempt())
         assertTrue(ActionRegistry.get("equip_item")!!.unsafeToPreempt())
         assertFalse(ActionRegistry.get("select_hotbar")!!.unsafeToPreempt())
+        assertFalse(ActionRegistry.get("collect_drops")!!.unsafeToPreempt())
+    }
+
+    @Test
+    fun `evaluateCondition supports negation, inventory, durability, survival, delivered, and tag shorthand`() {
+        fun evalBranch(condition: String, input: PlanTickInput): PlanTickOutput {
+            val state = PlanState.createInitial(
+                "j-cond", "r-cond", "w1", "cond", PlanBudgetDto.defaults(),
+                listOf(
+                    step(
+                        "b", "branch", condition = condition,
+                        thenSteps = listOf(step("t", "wait", ticks = 1)),
+                        elseSteps = listOf(step("e", "wait", ticks = 1))
+                    )
+                )
+            )
+            return PlanEngine.tick(state, input)
+        }
+
+        val tags = mapOf("minecraft:oak_planks" to setOf("minecraft:planks"))
+        val baseInput = tickInput(
+            unreservedInventoryCounts = mapOf("minecraft:oak_planks" to 4),
+            companionItemTags = tags,
+            confirmedDeliveredForJob = 3
+        ).copy(
+            freeInventorySlots = 2,
+            mainHandDurabilityRatio = 0.15f,
+            health = 8f,
+            foodLevel = 6
+        )
+
+        assertEquals("branch_then_b", evalBranch("free_slots_lt:3", baseInput).decision.ruleName)
+        assertEquals("branch_else_b", evalBranch("free_slots_lt:2", baseInput).decision.ruleName)
+        assertEquals("branch_else_b", evalBranch("inventory_full", baseInput).decision.ruleName)
+        assertEquals("branch_then_b", evalBranch("!inventory_full", baseInput).decision.ruleName)
+        assertEquals("branch_then_b", evalBranch("inventory_full", baseInput.copy(freeInventorySlots = 0)).decision.ruleName)
+
+        assertEquals("branch_then_b", evalBranch("durability_lt:20", baseInput).decision.ruleName)
+        assertEquals("branch_else_b", evalBranch("durability_lt:10", baseInput).decision.ruleName)
+        assertEquals("branch_else_b", evalBranch("!durability_lt:20", baseInput).decision.ruleName)
+
+        assertEquals("branch_then_b", evalBranch("health_lt:10", baseInput).decision.ruleName)
+        assertEquals("branch_else_b", evalBranch("health_lt:8", baseInput).decision.ruleName)
+        assertEquals("branch_then_b", evalBranch("food_lt:7", baseInput).decision.ruleName)
+        assertEquals("branch_else_b", evalBranch("food_lt:6", baseInput).decision.ruleName)
+
+        assertEquals("branch_then_b", evalBranch("delivered_lt:5", baseInput).decision.ruleName)
+        assertEquals("branch_else_b", evalBranch("delivered_lt:3", baseInput).decision.ruleName)
+
+        assertEquals("branch_then_b", evalBranch("has_item:#minecraft:planks:4", baseInput).decision.ruleName)
+        assertEquals("branch_then_b", evalBranch("has_item:tag:minecraft:planks:4", baseInput).decision.ruleName)
+        assertEquals("branch_then_b", evalBranch("!has_item:#minecraft:planks:5", baseInput).decision.ruleName)
+        assertEquals("branch_else_b", evalBranch("!owner_present", baseInput).decision.ruleName)
+
+        // Negating an unknown/malformed condition must stay unknown and pause
+        val negUnknown = evalBranch("!bogus_condition", baseInput)
+        assertEquals(JobStatus.PAUSED, negUnknown.state.status)
+        assertEquals(PauseReason.UNKNOWN_EFFECTS, negUnknown.state.pauseReason)
+    }
+
+    @Test
+    fun `tickChained chains branch and loop transitions in the same tick without dead waits`() {
+        val state = PlanState.createInitial(
+            "j-chain", "r-chain", "w1", "chain", PlanBudgetDto.defaults(),
+            listOf(
+                step(
+                    "br", "branch", condition = "!inventory_full",
+                    thenSteps = listOf(
+                        step(
+                            "lp", "loop", maxIterations = 2,
+                            bodySteps = listOf(step("s1", "say"))
+                        )
+                    ),
+                    elseSteps = listOf(step("w1", "wait", ticks = 5))
+                )
+            )
+        )
+        val input = tickInput(currentTick = 10L).copy(freeInventorySlots = 5)
+        val single = PlanEngine.tick(state, input)
+        assertTrue(PlanEngine.isChainableWait(single.decision))
+        assertEquals(PlanDecision.WaitTick("branch_expanded", "branch_then_br"), single.decision)
+
+        val chained = PlanEngine.tickChained(state, input, maxChainSteps = 4)
+        assertTrue(chained.decision is PlanDecision.IssueAction, "Expected IssueAction after chaining branch->loop->say, got ${chained.decision}")
+        assertEquals("say", (chained.decision as PlanDecision.IssueAction).step.type())
+        assertEquals(JobStatus.RUNNING, chained.state.status)
+
+        // WaitTick("wait_started") is NOT chainable
+        assertFalse(PlanEngine.isChainableWait(PlanDecision.WaitTick("wait_started", "wait")))
     }
 }

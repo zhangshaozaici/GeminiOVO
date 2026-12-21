@@ -45,6 +45,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -266,6 +267,9 @@ public final class ActionControl {
     private final AtomicLong jobSeq = new AtomicLong(1);
     private final Map<String, JobEntry> jobsById = new LinkedHashMap<>();
     private final Map<String, JobEntry> jobsByRequestId = new LinkedHashMap<>();
+    private final ConcurrentHashMap<String, JobQuerySnapshot> publishedJobSnapshots = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> publishedJobIdByRequestId = new ConcurrentHashMap<>();
+    private volatile @Nullable String publishedActiveJobId = null;
     private final Deque<String> queuedJobIds = new ArrayDeque<>();
     private final Deque<String> preemptedJobIds = new ArrayDeque<>();
     private final Deque<String> pausedWaitingJobIds = new ArrayDeque<>();
@@ -449,8 +453,68 @@ public final class ActionControl {
         }
     }
 
+    private void publishJobSnapshot(@Nullable JobEntry entry) {
+        if (entry == null) {
+            return;
+        }
+        long durationMs = (entry.settledAtMs > 0 ? entry.settledAtMs : System.currentTimeMillis()) - entry.submittedAtMs;
+        TaskMetricsView metrics = new TaskMetricsView(
+            entry.modelWakeups,
+            entry.mcpRoundtrips,
+            Math.max(0L, durationMs),
+            "unmeasured",
+            "unmeasured"
+        );
+        JobQuerySnapshot snap = new JobQuerySnapshot(
+            entry.jobId,
+            entry.requestId,
+            entry.state.getWorldId(),
+            entry.state.getPlanRev(),
+            entry.state.getStatus(),
+            entry.state.getPauseReason(),
+            entry.state.getDetail(),
+            journal.buildJobReceipt(entry.jobId),
+            entry.state.toDecisionTrace(),
+            metrics,
+            entry.queueStatusSummary()
+        );
+        publishedJobSnapshots.put(entry.jobId, snap);
+        if (entry.requestId != null && !entry.requestId.isBlank()) {
+            publishedJobIdByRequestId.put(entry.requestId, entry.jobId);
+        }
+        publishedActiveJobId = getActiveJobId();
+    }
+
+    private static int countFreeInventorySlots(@Nullable CompanionPlayer companion) {
+        if (companion == null || companion.getInventory() == null) {
+            return 36;
+        }
+        int free = 0;
+        var items = companion.getInventory().items;
+        for (int i = 0; i < Math.min(36, items.size()); i++) {
+            ItemStack st = items.get(i);
+            if (st == null || st.isEmpty()) {
+                free++;
+            }
+        }
+        return free;
+    }
+
+    private static float computeMainHandDurabilityRatio(@Nullable CompanionPlayer companion) {
+        if (companion == null) {
+            return 1.0f;
+        }
+        ItemStack main = companion.getMainHandItem();
+        if (main == null || main.isEmpty() || !main.isDamageableItem() || main.getMaxDamage() <= 0) {
+            return 1.0f;
+        }
+        float rem = Math.max(0, main.getMaxDamage() - main.getDamageValue());
+        return Math.max(0.0f, Math.min(1.0f, rem / (float) main.getMaxDamage()));
+    }
+
     private void syncDedup(JobEntry entry) {
         dedupIndex.updateStatus(entry.requestId, entry.state.getPlanRev(), entry.state.getStatus());
+        publishJobSnapshot(entry);
     }
 
     public synchronized boolean isStopped() {
@@ -591,19 +655,19 @@ public final class ActionControl {
         switch (kind) {
             case COMPLETE -> {
                 if (executor.hasActiveStep()) {
-                    executor.clearStep(companion);
+                    executor.clearStep(companion, true);
                 } else if (companion != null) {
                     companion.releaseAutonomousMovement();
                 }
             }
             case YIELD -> {
-                executor.clearStep(companion);
+                executor.clearStep(companion, true);
                 if (companion != null) {
                     companion.releaseAutonomousMovement();
                 }
             }
             case CANCEL_OR_INVALIDATE -> {
-                executor.clearStep(companion);
+                executor.clearStep(companion, true);
                 if (companion != null) {
                     companion.stopAllAutonomousInput();
                 }
@@ -671,9 +735,10 @@ public final class ActionControl {
 
     public void clearForArenaReset(@Nullable CompanionPlayer companion) {
         synchronized (this) {
-            executor.clearStep(companion);
+            executor.clearStep(companion, true);
             executor.closeOpenContainer(companion);
             activeJobId = null;
+            publishedActiveJobId = null;
             queuedJobIds.clear();
             preemptedJobIds.clear();
             pausedWaitingJobIds.clear();
@@ -940,6 +1005,7 @@ public final class ActionControl {
             }
 
             evictTerminalJobsIfNeeded();
+            publishJobSnapshot(entry);
             return new SubmitOutcome(true, null, outcomeMessage,
                 jobId, requestId, false, initial.getPlanRev(), initial.getStatus(), entry.queueStatusSummary());
         }
@@ -1429,6 +1495,10 @@ public final class ActionControl {
             }
             it.remove();
             jobsByRequestId.remove(entry.requestId, entry);
+            publishedJobSnapshots.remove(entry.jobId);
+            if (entry.requestId != null) {
+                publishedJobIdByRequestId.remove(entry.requestId, entry.jobId);
+            }
             stoppedTodoJobIds.remove(entry.jobId);
             persistedTodosByJobId.remove(entry.jobId);
             toEvict--;
@@ -1567,191 +1637,256 @@ public final class ActionControl {
                 if (out.suspendedReceipt() != null) entry.suspendedReceipt = out.suspendedReceipt();
             }
 
-            // 1.6 R10: invalidate stale outputs and capture verified facts for any newly succeeded step
-            curState = entry.state;
-            invalidateStaleStepOutputs(entry, companion, level, worldId);
-            if (lastExecStatus == StepExecutionStatus.SUCCEEDED
-                && curState.getStepStarted()
-                && curState.getStepIndex() >= 0
-                && curState.getStepIndex() < curState.getSteps().size()) {
-                recordConfirmedStepOutput(entry, curState.getSteps().get(curState.getStepIndex()), lastExecOpId, level, worldId, currentTick);
-            } else if (entry.suspendedReceipt == null && curState.getResumableOnReceiptConfirmation() && curState.getAwaitingOpId() != null
-                && curState.getAwaitingStepIndex() == curState.getStepIndex()
-                && curState.getStepIndex() >= 0 && curState.getStepIndex() < curState.getSteps().size()) {
-                OperationJournal.OperationRecord late = journal.getOperation(curState.getAwaitingOpId());
-                if (late != null && entry.jobId.equals(late.jobId) && curState.confirmsAwaitedWrite(late.toView(), null)) {
-                    recordConfirmedStepOutput(entry, curState.getSteps().get(curState.getStepIndex()), late.opId, level, worldId, currentTick);
-                    invalidateStaleStepOutputs(entry, companion, level, worldId);
+            // 1.6..4 Zero-gap same-tick continuation loop: chains control flow and non-blocking steps
+            // without dead ticks (capped at 4 non-blocking steps / 1 world-write op per tick).
+            final int maxChainIterations = 16;
+            final int maxNonBlockingSteps = PlanEngine.MAX_SAME_TICK_CHAIN_STEPS;
+            int nonBlockingStepsIssued = 0;
+            boolean writeIssuedThisTick = false;
+
+            for (int chainIter = 0; chainIter < maxChainIterations; chainIter++) {
+                curState = entry.state;
+                invalidateStaleStepOutputs(entry, companion, level, worldId);
+                if (lastExecStatus == StepExecutionStatus.SUCCEEDED
+                    && curState.getStepStarted()
+                    && curState.getStepIndex() >= 0
+                    && curState.getStepIndex() < curState.getSteps().size()) {
+                    recordConfirmedStepOutput(entry, curState.getSteps().get(curState.getStepIndex()), lastExecOpId, level, worldId, currentTick);
+                } else if (entry.suspendedReceipt == null && curState.getResumableOnReceiptConfirmation() && curState.getAwaitingOpId() != null
+                    && curState.getAwaitingStepIndex() == curState.getStepIndex()
+                    && curState.getStepIndex() >= 0 && curState.getStepIndex() < curState.getSteps().size()) {
+                    OperationJournal.OperationRecord late = journal.getOperation(curState.getAwaitingOpId());
+                    if (late != null && entry.jobId.equals(late.jobId) && curState.confirmsAwaitedWrite(late.toView(), null)) {
+                        recordConfirmedStepOutput(entry, curState.getSteps().get(curState.getStepIndex()), late.opId, level, worldId, currentTick);
+                        invalidateStaleStepOutputs(entry, companion, level, worldId);
+                    }
                 }
-            }
 
-            // 2. Check container access for the upcoming step (if container-related)
-            boolean containerAccessAllowed = true;
-            curState = entry.state;
-            if (!curState.getStepStarted() && curState.getStepIndex() < curState.getSteps().size()) {
-                containerAccessAllowed = isContainerAccessAllowedForStep(curState.getSteps().get(curState.getStepIndex()), level);
-            }
+                // 2. Check container access for the upcoming step (if container-related)
+                boolean containerAccessAllowed = true;
+                curState = entry.state;
+                if (!curState.getStepStarted() && curState.getStepIndex() < curState.getSteps().size()) {
+                    containerAccessAllowed = isContainerAccessAllowedForStep(curState.getSteps().get(curState.getStepIndex()), level);
+                }
 
-            // 3. Build immutable snapshot (cached by timesChanged + slot fingerprint) and invoke Kotlin PlanEngine.tick()
-            InventorySnapshotCache.CachedSnapshot invSnap = inventorySnapshotCache.getOrBuild(companion);
-            Map<String, Integer> immutableInv = invSnap.counts();
-            Map<String, Integer> unreservedInv = Map.copyOf(
-                ActionExecutor.subtractPendingOutgoing(immutableInv, journal.exportLiveBlockedUnresolvedRecords())
-            );
-            Map<String, Set<String>> immutableTags = invSnap.tags();
-            Set<String> eventTags = collectWakeEventTags(companion, immutableInv);
+                // 3. Build immutable snapshot (cached by timesChanged + slot fingerprint) and invoke Kotlin PlanEngine.tick()
+                InventorySnapshotCache.CachedSnapshot invSnap = inventorySnapshotCache.getOrBuild(companion);
+                Map<String, Integer> immutableInv = invSnap.counts();
+                Map<String, Integer> unreservedInv = Map.copyOf(
+                    ActionExecutor.subtractPendingOutgoing(immutableInv, journal.exportLiveBlockedUnresolvedRecords())
+                );
+                Map<String, Set<String>> immutableTags = invSnap.tags();
+                Set<String> eventTags = collectWakeEventTags(companion, immutableInv);
 
-            int remBreak = Math.max(0, curState.getBudget().breakBudget() - journal.countBreakBudgetUsed(entry.jobId) - entry.pathClearBlocksUsed);
-            int remPlace = Math.max(0, curState.getBudget().placeBudget() - journal.countPlaceBudgetUsed(entry.jobId));
-            boolean inHazard = companion != null && (companion.isInLava() || companion.isOnFire());
+                int remBreak = Math.max(0, curState.getBudget().breakBudget() - journal.countBreakBudgetUsed(entry.jobId) - entry.pathClearBlocksUsed);
+                int remPlace = Math.max(0, curState.getBudget().placeBudget() - journal.countPlaceBudgetUsed(entry.jobId));
+                boolean inHazard = companion != null && (companion.isInLava() || companion.isOnFire());
+                float compHealth = companion != null ? companion.getHealth() : 20f;
+                int compFood = companion != null ? companion.getFoodData().getFoodLevel() : 20;
+                int freeSlots = countFreeInventorySlots(companion);
+                float mainHandDur = computeMainHandDurabilityRatio(companion);
 
-            String awaitedStepId = (curState.getStepIndex() >= 0 && curState.getStepIndex() < curState.getSteps().size())
-                ? curState.getSteps().get(curState.getStepIndex()).id()
-                : null;
-            JobReceiptView latestReceipt = journal.buildJobReceiptForPlanning(
-                entry.jobId, curState.getAwaitingOpId(), awaitedStepId
-            );
-            boolean preemptionPending = !preemptedJobIds.isEmpty();
-            PlanTickInput input = new PlanTickInput(
-                worldId,
-                currentTick,
-                stopped,
-                companion != null && companion.isAlive(),
-                companion != null && !companion.isRemoved(),
-                companion != null ? BlockPosDto.from(companion.blockPosition()) : null,
-                boundOwner != null && !boundOwner.isRemoved(),
-                boundOwner != null ? BlockPosDto.from(boundOwner.blockPosition()) : null,
-                executor.getOpenContainerPos(),
-                lastExecStatus,
-                lastExecDetail,
-                latestReceipt,
-                immutableInv,
-                containerAccessAllowed,
-                lastExecOpId,
-                unreservedInv,
-                immutableTags,
-                remBreak,
-                remPlace,
-                latestReceipt.deliveredCount(),
-                entry.jobId,
-                companion != null ? companion.getHealth() : 20f,
-                companion != null ? companion.getFoodData().getFoodLevel() : 20,
-                inHazard,
-                companion != null && companion.isSleeping(),
-                companion != null && companion.isPassenger(),
-                eventTags,
-                Map.copyOf(entry.confirmedStepOutputs),
-                entry.suspendedReceipt == null ? null : entry.suspendedReceipt.opId(),
-                preemptionPending
-            );
+                String awaitedStepId = (curState.getStepIndex() >= 0 && curState.getStepIndex() < curState.getSteps().size())
+                    ? curState.getSteps().get(curState.getStepIndex()).id()
+                    : null;
+                JobReceiptView latestReceipt = journal.buildJobReceiptForPlanning(
+                    entry.jobId, curState.getAwaitingOpId(), awaitedStepId
+                );
+                boolean preemptionPending = !preemptedJobIds.isEmpty();
+                PlanTickInput input = new PlanTickInput(
+                    worldId,
+                    currentTick,
+                    stopped,
+                    companion != null && companion.isAlive(),
+                    companion != null && !companion.isRemoved(),
+                    companion != null ? BlockPosDto.from(companion.blockPosition()) : null,
+                    boundOwner != null && !boundOwner.isRemoved(),
+                    boundOwner != null ? BlockPosDto.from(boundOwner.blockPosition()) : null,
+                    executor.getOpenContainerPos(),
+                    lastExecStatus,
+                    lastExecDetail,
+                    latestReceipt,
+                    immutableInv,
+                    containerAccessAllowed,
+                    lastExecOpId,
+                    unreservedInv,
+                    immutableTags,
+                    remBreak,
+                    remPlace,
+                    latestReceipt.deliveredCount(),
+                    entry.jobId,
+                    compHealth,
+                    compFood,
+                    inHazard,
+                    companion != null && companion.isSleeping(),
+                    companion != null && companion.isPassenger(),
+                    eventTags,
+                    Map.copyOf(entry.confirmedStepOutputs),
+                    entry.suspendedReceipt == null ? null : entry.suspendedReceipt.opId(),
+                    preemptionPending,
+                    freeSlots,
+                    mainHandDur,
+                    compHealth,
+                    compFood
+                );
 
-            PlanTickOutput output = PlanEngine.tick(curState, input);
-            entry.state = output.getState();
-            syncDedup(entry);
-            PlanDecision decision = output.getDecision();
+                PlanTickOutput output = PlanEngine.tick(curState, input);
+                entry.state = output.getState();
+                syncDedup(entry);
+                PlanDecision decision = output.getDecision();
 
-            // Reset one-shot exec status once Kotlin consumed a terminal step result
-            if (lastExecStatus != StepExecutionStatus.IN_PROGRESS && lastExecStatus != StepExecutionStatus.WAITING_SYNC) {
-                lastExecStatus = StepExecutionStatus.IDLE;
-                lastExecDetail = "";
-                lastExecOpId = null;
-            }
+                // Reset one-shot exec status once Kotlin consumed a terminal step result
+                if (lastExecStatus != StepExecutionStatus.IN_PROGRESS && lastExecStatus != StepExecutionStatus.WAITING_SYNC) {
+                    lastExecStatus = StepExecutionStatus.IDLE;
+                    lastExecDetail = "";
+                    lastExecOpId = null;
+                }
 
-            // 4. Execute Kotlin decision on the Java side
-            if (decision instanceof PlanDecision.ResumeReceipt resume) {
-                ActionExecutor.TickOutcome out = executor.resumeReceipt(entry.jobId, resume.getOpId(),
-                    entry.suspendedReceipt, level, companion, currentTick);
-                entry.suspendedReceipt = null;
-                lastExecStatus = out.status();
-                lastExecDetail = out.detail();
-                lastExecOpId = out.opId();
-            } else if (decision instanceof PlanDecision.IssueAction issue) {
-                if (companion != null && !stopped) {
-                    PlanStepDto nextStep = issue.getStep();
-                    UnresolvedDependencyGuard.GuardResult handoffGuard = UnresolvedDependencyGuard.checkSingleStep(
-                        nextStep, entry.jobId, level, accessPolicy, companion, executor.getOpenContainerPos(),
-                        journal.getAllUnresolvedFootprints(),
-                        executor.executionMode(entry.jobId, nextStep, companion),
-                        false
-                    );
-                    if (!handoffGuard.allowed()) {
-                        boolean resumable = journal.hasPendingUnknown(entry.jobId);
-                        pauseBlockedDispatch(
-                            entry, curState,
-                            JobStatus.PAUSED, PauseReason.UNKNOWN_EFFECTS,
-                            handoffGuard.reason(), resumable, "guard_handoff_blocked"
+                // 4. Execute Kotlin decision on the Java side
+                if (decision instanceof PlanDecision.ResumeReceipt resume) {
+                    ActionExecutor.TickOutcome out = executor.resumeReceipt(entry.jobId, resume.getOpId(),
+                        entry.suspendedReceipt, level, companion, currentTick);
+                    entry.suspendedReceipt = null;
+                    lastExecStatus = out.status();
+                    lastExecDetail = out.detail();
+                    lastExecOpId = out.opId();
+                    publishJobSnapshot(entry);
+                    break;
+                } else if (decision instanceof PlanDecision.IssueAction issue) {
+                    if (companion != null && !stopped) {
+                        PlanStepDto nextStep = issue.getStep();
+                        UnresolvedDependencyGuard.GuardResult handoffGuard = UnresolvedDependencyGuard.checkSingleStep(
+                            nextStep, entry.jobId, level, accessPolicy, companion, executor.getOpenContainerPos(),
+                            journal.getAllUnresolvedFootprints(),
+                            executor.executionMode(entry.jobId, nextStep, companion),
+                            false
                         );
-                    } else {
-                        executor.startStep(entry.jobId, nextStep, currentTick);
-                        ActionExecutor.TickOutcome firstTick = executor.tickActiveStep(server, level, companion, boundOwner, currentTick);
-                        entry.pathClearBlocksUsed += executor.consumePathBlocksCleared();
-                        lastExecStatus = firstTick.status();
-                        lastExecDetail = firstTick.detail();
-                        lastExecOpId = firstTick.opId();
+                        if (!handoffGuard.allowed()) {
+                            boolean resumable = journal.hasPendingUnknown(entry.jobId);
+                            pauseBlockedDispatch(
+                                entry, curState,
+                                JobStatus.PAUSED, PauseReason.UNKNOWN_EFFECTS,
+                                handoffGuard.reason(), resumable, "guard_handoff_blocked"
+                            );
+                            publishJobSnapshot(entry);
+                            break;
+                        } else {
+                            ActionRegistry.ActionSpec spec = ActionRegistry.get(nextStep.type());
+                            boolean isWrite = spec != null && spec.mutatesAnyWrite();
+                            if (isWrite) {
+                                writeIssuedThisTick = true;
+                            } else {
+                                nonBlockingStepsIssued++;
+                            }
+                            executor.startStep(entry.jobId, nextStep, currentTick);
+                            ActionExecutor.TickOutcome firstTick = executor.tickActiveStep(server, level, companion, boundOwner, currentTick);
+                            entry.pathClearBlocksUsed += executor.consumePathBlocksCleared();
+                            lastExecStatus = firstTick.status();
+                            lastExecDetail = firstTick.detail();
+                            lastExecOpId = firstTick.opId();
+                            publishJobSnapshot(entry);
+                            if (lastExecStatus == StepExecutionStatus.SUCCEEDED
+                                && !writeIssuedThisTick
+                                && nonBlockingStepsIssued < maxNonBlockingSteps
+                                && !stopped) {
+                                continue;
+                            }
+                            break;
+                        }
                     }
-                }
-            } else if (decision instanceof PlanDecision.Complete
-                || decision instanceof PlanDecision.Pause
-                || decision instanceof PlanDecision.Block
-                || decision instanceof PlanDecision.Fail
-                || decision instanceof PlanDecision.Stop
-                || decision instanceof PlanDecision.Invalidate) {
-                TransitionKind transitionKind = (decision instanceof PlanDecision.Complete)
-                    ? TransitionKind.COMPLETE
-                    : (decision instanceof PlanDecision.Pause ? TransitionKind.YIELD : TransitionKind.CANCEL_OR_INVALIDATE);
-                cleanupStepTransition(transitionKind, companion);
-                entry.settledAtMs = System.currentTimeMillis();
-                if (decision instanceof PlanDecision.Stop) {
-                    entry.stoppedAtTick = currentTick;
-                }
-                if (decision instanceof PlanDecision.Complete) {
-                    completedJobIds.add(entry.jobId);
-                }
-                lastCompletedTaskDurationMs = Math.max(1L, entry.settledAtMs - entry.submittedAtMs);
-                activeJobId = null;
-
-                if (decision instanceof PlanDecision.Pause
-                    && entry.state.getPauseReason() == PauseReason.UNKNOWN_EFFECTS
-                    && entry.state.getResumableOnReceiptConfirmation()) {
-                    if (!pausedWaitingJobIds.contains(entry.jobId)) {
-                        pausedWaitingJobIds.addLast(entry.jobId);
+                    break;
+                } else if (decision instanceof PlanDecision.WaitTick wt) {
+                    if ("wait_started".equals(wt.getReason()) && companion != null) {
+                        companion.releaseAutonomousMovement();
                     }
-                }
-                if (decision instanceof PlanDecision.Complete
+                    if (PlanEngine.isChainableWait(wt) && !stopped && !writeIssuedThisTick && nonBlockingStepsIssued < maxNonBlockingSteps) {
+                        PlanState nextState = entry.state;
+                        if (!nextState.getStepStarted() && nextState.getStatus() != JobStatus.PAUSED
+                            && nextState.getStepIndex() < nextState.getSteps().size()) {
+                            PlanStepDto upcoming = nextState.getSteps().get(nextState.getStepIndex());
+                            UnresolvedDependencyGuard.GuardResult g = UnresolvedDependencyGuard.checkSingleStep(
+                                upcoming, entry.jobId, level, accessPolicy, companion, executor.getOpenContainerPos(),
+                                journal.getAllUnresolvedFootprints(),
+                                executor.executionMode(entry.jobId, upcoming, companion),
+                                false
+                            );
+                            if (!g.allowed()) {
+                                break;
+                            }
+                            ActionRegistry.ActionSpec upSpec = ActionRegistry.get(upcoming.type());
+                            if (writeIssuedThisTick && upSpec != null && upSpec.mutatesAnyWrite()) {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    break;
+                } else if (decision instanceof PlanDecision.Complete
+                    || decision instanceof PlanDecision.Pause
+                    || decision instanceof PlanDecision.Block
                     || decision instanceof PlanDecision.Fail
                     || decision instanceof PlanDecision.Stop
-                    || decision instanceof PlanDecision.Invalidate
-                    || decision instanceof PlanDecision.Block) {
-                    clearJobVolatileState(entry);
-                }
-                if (decision instanceof PlanDecision.Stop || decision instanceof PlanDecision.Invalidate) {
-                    notifyPersist = true;
-                }
+                    || decision instanceof PlanDecision.Invalidate) {
+                    TransitionKind transitionKind = (decision instanceof PlanDecision.Complete)
+                        ? TransitionKind.COMPLETE
+                        : (decision instanceof PlanDecision.Pause ? TransitionKind.YIELD : TransitionKind.CANCEL_OR_INVALIDATE);
+                    cleanupStepTransition(transitionKind, companion);
+                    entry.settledAtMs = System.currentTimeMillis();
+                    if (decision instanceof PlanDecision.Stop) {
+                        entry.stoppedAtTick = currentTick;
+                    }
+                    if (decision instanceof PlanDecision.Complete) {
+                        completedJobIds.add(entry.jobId);
+                    }
+                    lastCompletedTaskDurationMs = Math.max(1L, entry.settledAtMs - entry.submittedAtMs);
+                    activeJobId = null;
 
-                JobStatus settledStatus = entry.state.getStatus();
-                String eventType = switch (settledStatus) {
-                    case COMPLETED -> "plan_completed";
-                    case BLOCKED -> "plan_blocked";
-                    case STOPPED -> "plan_stopped";
-                    case FAILED, INVALIDATED, PAUSED -> "plan_paused";
-                    default -> "plan_paused";
-                };
-                Map<String, Object> ev = new LinkedHashMap<>();
-                ev.put("job_id", entry.jobId);
-                ev.put("status", settledStatus.wire());
-                ev.put("pause_reason", entry.state.getPauseReason() == null ? null : entry.state.getPauseReason().wire());
-                ev.put("detail", entry.state.getDetail());
-                ev.put("resumable", settledStatus == JobStatus.PAUSED && entry.state.getResumableOnReceiptConfirmation());
-                ev.put("terminal", settledStatus.isTerminal());
-                eventPublisher.publish(eventType, ev);
+                    if (decision instanceof PlanDecision.Pause
+                        && entry.state.getPauseReason() == PauseReason.UNKNOWN_EFFECTS
+                        && entry.state.getResumableOnReceiptConfirmation()) {
+                        if (!pausedWaitingJobIds.contains(entry.jobId)) {
+                            pausedWaitingJobIds.addLast(entry.jobId);
+                        }
+                    }
+                    if (decision instanceof PlanDecision.Complete
+                        || decision instanceof PlanDecision.Fail
+                        || decision instanceof PlanDecision.Stop
+                        || decision instanceof PlanDecision.Invalidate
+                        || decision instanceof PlanDecision.Block) {
+                        clearJobVolatileState(entry);
+                    }
+                    if (decision instanceof PlanDecision.Stop || decision instanceof PlanDecision.Invalidate) {
+                        notifyPersist = true;
+                    }
 
-                if (!stopped && !(decision instanceof PlanDecision.Stop) && !(decision instanceof PlanDecision.Invalidate)) {
-                    // Advance queued / preempted jobs while persistently isolating all unresolved containers/items;
-                    // never promote on stop/invalidate.
-                    promoteNextEligibleJob(level, companion);
+                    JobStatus settledStatus = entry.state.getStatus();
+                    String eventType = switch (settledStatus) {
+                        case COMPLETED -> "plan_completed";
+                        case BLOCKED -> "plan_blocked";
+                        case STOPPED -> "plan_stopped";
+                        case FAILED, INVALIDATED, PAUSED -> "plan_paused";
+                        default -> "plan_paused";
+                    };
+                    Map<String, Object> ev = new LinkedHashMap<>();
+                    ev.put("job_id", entry.jobId);
+                    ev.put("status", settledStatus.wire());
+                    ev.put("pause_reason", entry.state.getPauseReason() == null ? null : entry.state.getPauseReason().wire());
+                    ev.put("detail", entry.state.getDetail());
+                    ev.put("resumable", settledStatus == JobStatus.PAUSED && entry.state.getResumableOnReceiptConfirmation());
+                    ev.put("terminal", settledStatus.isTerminal());
+                    eventPublisher.publish(eventType, ev);
+                    publishJobSnapshot(entry);
+
+                    if (!stopped && !(decision instanceof PlanDecision.Stop) && !(decision instanceof PlanDecision.Invalidate)) {
+                        // Advance queued / preempted jobs while persistently isolating all unresolved containers/items;
+                        // never promote on stop/invalidate.
+                        promoteNextEligibleJob(level, companion);
+                    }
+                    evictTerminalJobsIfNeeded();
+                    break;
                 }
-                evictTerminalJobsIfNeeded();
             }
+            publishedActiveJobId = getActiveJobId();
         }
         if (notifyPersist) {
             notifyStateChanged();
@@ -2089,6 +2224,19 @@ public final class ActionControl {
             }
         }
         entry.confirmedStepOutputs.put(stepId, Map.copyOf(out));
+    }
+
+    @Nullable
+    public JobQuerySnapshot queryJobOffThread(@Nullable String jobId, @Nullable String requestId) {
+        String resolvedId = null;
+        if (jobId != null && !jobId.isBlank()) {
+            resolvedId = jobId;
+        } else if (requestId != null && !requestId.isBlank()) {
+            resolvedId = publishedJobIdByRequestId.get(requestId);
+        } else {
+            resolvedId = publishedActiveJobId;
+        }
+        return resolvedId == null ? null : publishedJobSnapshots.get(resolvedId);
     }
 
     @Nullable

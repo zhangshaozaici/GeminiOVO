@@ -23,8 +23,51 @@ object PlanEngine {
     const val MAX_CONSECUTIVE_NO_PROGRESS_LOOPS: Int = 2
     const val DEFAULT_STEP_REF_MAX_AGE_TICKS: Long = 1200L
     const val DEFAULT_OWNER_NEARBY_RANGE: Double = 6.0
+    const val MAX_SAME_TICK_CHAIN_STEPS: Int = 4
+    private val CHAINABLE_WAIT_REASONS: Set<String> = setOf(
+        "advance_next_step",
+        "branch_expanded",
+        "loop_iter_expanded",
+        "loop_exited",
+        "wait_woken",
+        "resumed_advance_next",
+        "resumed_continue_step"
+    )
     private const val INTERNAL_META_PREFIX: String = "__"
     private const val LOOP_BASELINE_PREFIX: String = "__loop_baseline:"
+
+    @JvmStatic
+    fun isChainableWait(decision: PlanDecision): Boolean =
+        decision is PlanDecision.WaitTick && decision.reason in CHAINABLE_WAIT_REASONS
+
+    /**
+     * Advances chainable zero-gap transitions (`branch`, `loop`, `advance_next_step`, etc.)
+     * within the same tick up to [maxChainSteps] expansions without sleeping dead ticks.
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun tickChained(
+        initialState: PlanState,
+        initialInput: PlanTickInput,
+        maxChainSteps: Int = MAX_SAME_TICK_CHAIN_STEPS
+    ): PlanTickOutput {
+        val cap = maxChainSteps.coerceAtLeast(1)
+        var curState = initialState
+        var curInput = initialInput
+        var out = tick(curState, curInput)
+        var i = 1
+        while (i < cap && isChainableWait(out.decision)) {
+            curState = out.state
+            curInput = curInput.copy(
+                stepExecStatus = StepExecutionStatus.IDLE,
+                stepExecDetail = "",
+                lastStepOpId = null
+            )
+            out = tick(curState, curInput)
+            i++
+        }
+        return out
+    }
 
     @JvmStatic
     fun isAllowedStepType(type: String?): Boolean = ActionRegistry.isKnown(type)
@@ -1547,10 +1590,36 @@ object PlanEngine {
     private fun evaluateCondition(expr: String?, input: PlanTickInput): Boolean? {
         if (expr.isNullOrBlank()) return null
         val trimmed = expr.trim()
+        if (trimmed.startsWith("!")) {
+            val inner = trimmed.removePrefix("!").trim()
+            if (inner.isEmpty()) return null
+            return evaluateCondition(inner, input)?.not()
+        }
         return when {
             trimmed == "owner_present" -> input.ownerPresent
             trimmed == "container_open" -> input.openContainerPos != null
             trimmed == "has_deficit" -> input.latestReceipt.deficitCount > 0
+            trimmed == "inventory_full" -> input.freeInventorySlots <= 0
+            trimmed.startsWith("free_slots_lt:") -> {
+                val target = trimmed.removePrefix("free_slots_lt:").trim().toIntOrNull() ?: return null
+                input.freeInventorySlots < target
+            }
+            trimmed.startsWith("durability_lt:") -> {
+                val pct = trimmed.removePrefix("durability_lt:").trim().toDoubleOrNull() ?: return null
+                (input.mainHandDurabilityRatio * 100.0) < pct
+            }
+            trimmed.startsWith("health_lt:") -> {
+                val target = trimmed.removePrefix("health_lt:").trim().toDoubleOrNull() ?: return null
+                input.health < target
+            }
+            trimmed.startsWith("food_lt:") -> {
+                val target = trimmed.removePrefix("food_lt:").trim().toIntOrNull() ?: return null
+                input.foodLevel < target
+            }
+            trimmed.startsWith("delivered_lt:") -> {
+                val target = trimmed.removePrefix("delivered_lt:").trim().toIntOrNull() ?: return null
+                input.confirmedDeliveredForJob < target
+            }
             trimmed.startsWith("has_item:") -> {
                 val raw = trimmed.removePrefix("has_item:").trim()
                 if (raw.isEmpty()) return null
@@ -1585,7 +1654,7 @@ object PlanEngine {
                 ItemMatcher.countMatching(itemSpec, input.unreservedInventoryCounts, input.companionItemTags) >= minCount
             }
             trimmed.startsWith("taken_lt:") -> {
-                val target = trimmed.removePrefix("taken_lt:").toIntOrNull() ?: return null
+                val target = trimmed.removePrefix("taken_lt:").trim().toIntOrNull() ?: return null
                 input.latestReceipt.takenCount < target
             }
             else -> null

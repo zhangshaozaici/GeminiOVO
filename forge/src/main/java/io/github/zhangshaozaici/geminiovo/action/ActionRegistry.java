@@ -16,7 +16,7 @@ import java.util.function.Function;
 import java.util.function.UnaryOperator;
 
 /**
- * Single source of truth for all 28 GeminiOVO plan step types.
+ * Single source of truth for all 29 GeminiOVO plan step types.
  * Declares execution metadata, validation rules, default canonicalization, and tool descriptions.
  */
 public final class ActionRegistry {
@@ -50,7 +50,13 @@ public final class ActionRegistry {
     private static final Set<String> VALID_FACES = Set.of("down", "up", "north", "south", "west", "east");
     private static final Set<String> VALID_HARVEST_ORDERS = Set.of("nearest", "bottom_up", "top_down");
     private static final Set<String> VALID_ON_FAIL = Set.of("fail", "skip");
-    private static final Set<String> AUTO_APPROACH_ACTIONS = Set.of("break_block", "place_block", "use_block", "harvest_blocks");
+    private static final Set<String> AUTO_APPROACH_ACTIONS = Set.of(
+        "break_block", "place_block", "use_block", "harvest_blocks",
+        "open_container", "craft", "smelt", "attack_entity", "use_entity", "sleep", "mount_entity"
+    );
+    private static final Set<String> VALID_EQUIP_SLOTS = Set.of(
+        "mainhand", "offhand", "head", "chest", "legs", "feet", "auto"
+    );
     private static final Set<String> AUTO_EQUIP_ACTIONS = Set.of("break_block", "place_block", "harvest_blocks");
     private static final Set<String> SKIP_IF_AIR_ACTIONS = Set.of("break_block", "harvest_blocks");
     private static final Set<String> CONTROL_FLOW_ACTIONS = Set.of("branch", "loop", "wait");
@@ -282,7 +288,13 @@ public final class ActionRegistry {
             "equip_item", "inventory", false, true, false, true, false, false,
             ActionRegistry::validateEquipItem,
             ActionRegistry::canonicalizeEquipItem,
-            "Equip an exact item_id into the active or specified hotbar_slot (0..8) via hotbar selection or guarded self SWAP."
+            "Equip an item (exact item_id or item_tag #ns:path / tag:ns:path) into slot (mainhand|offhand|head|chest|legs|feet|auto) or hotbar_slot (0..8) via hotbar selection or guarded self clicks."
+        ));
+        register(m, new ActionSpec(
+            "collect_drops", "world", false, false, false, false, false, false,
+            ActionRegistry::validateCollectDrops,
+            UnaryOperator.identity(),
+            "Walk to safe reachable nearby dropped items (ItemEntity) within radius (1..16, default 6) and pick them up via vanilla touch."
         ));
 
         REGISTRY = Collections.unmodifiableMap(m);
@@ -300,8 +312,13 @@ public final class ActionRegistry {
             Map.of("id", "m1", "type", "move_to", "pos", pos)));
         md.put("follow", new ActionMetadata(List.of(), Map.of("range", 2.5), List.of(),
             Map.of("id", "f1", "type", "follow", "range", 2.5)));
-        md.put("open_container", new ActionMetadata(List.of(), Map.of(), List.of(),
-            Map.of("id", "o1", "type", "open_container", "pos", pos)));
+        md.put("open_container", new ActionMetadata(
+            List.of(),
+            List.of("auto_approach"),
+            Map.of("auto_approach", true),
+            List.of(),
+            Map.of("id", "o1", "type", "open_container", "pos", pos)
+        ));
         md.put("close_container", new ActionMetadata(List.of(), Map.of(), List.of(),
             Map.of("id", "c1", "type", "close_container")));
         md.put("transfer_item", new ActionMetadata(List.of("item_id|item_tag"), Map.of("direction", "take", "count", 1), List.of(),
@@ -310,8 +327,13 @@ public final class ActionRegistry {
             Map.of("id", "d1", "type", "drop_item", "item_id", "minecraft:cobblestone", "count", 1)));
         md.put("deliver_to_owner", new ActionMetadata(List.of("item_id|item_tag"), Map.of("count", 1), List.of(),
             Map.of("id", "dl1", "type", "deliver_to_owner", "item_id", "minecraft:oak_log", "count", 1)));
-        md.put("say", new ActionMetadata(List.of(), Map.of(), List.of(),
-            Map.of("id", "s1", "type", "say", "text", "done")));
+        md.put("say", new ActionMetadata(
+            List.of(),
+            List.of("reply_to", "emotion", "intensity"),
+            Map.of("intensity", 1.0),
+            List.of(),
+            Map.of("id", "s1", "type", "say", "text", "done")
+        ));
         md.put("wait", new ActionMetadata(List.of(), Map.of(), List.of(),
             Map.of("id", "w1", "type", "wait", "ticks", 10)));
         md.put("branch", new ActionMetadata(List.of(), Map.of(), List.of(),
@@ -328,21 +350,21 @@ public final class ActionRegistry {
         md.put("break_block", new ActionMetadata(
             List.of("pos"),
             List.of("auto_approach", "auto_equip", "skip_if_air", "on_fail"),
-            Map.of("auto_approach", false, "auto_equip", false, "skip_if_air", false, "on_fail", "fail"),
+            Map.of("auto_approach", true, "auto_equip", false, "skip_if_air", false, "on_fail", "fail"),
             List.of(),
             Map.of("id", "bb1", "type", "break_block", "pos", pos)
         ));
         md.put("place_block", new ActionMetadata(
             List.of("pos"),
             List.of("face", "hand", "auto_approach", "auto_equip", "on_fail"),
-            Map.of("hand", "main_hand", "auto_approach", false, "auto_equip", false, "on_fail", "fail"),
+            Map.of("hand", "main_hand", "auto_approach", true, "auto_equip", false, "on_fail", "fail"),
             List.of(),
-            Map.of("id", "pb1", "type", "place_block", "pos", pos, "face", "up", "hand", "main_hand")
+            Map.of("id", "pb1", "type", "place_block", "pos", pos, "hand", "main_hand")
         ));
         md.put("use_block", new ActionMetadata(
             List.of("pos"),
             List.of("face", "hand", "auto_approach", "on_fail"),
-            Map.of("hand", "main_hand", "auto_approach", false, "on_fail", "fail"),
+            Map.of("hand", "main_hand", "auto_approach", true, "on_fail", "fail"),
             List.of(),
             Map.of("id", "ub1", "type", "use_block", "pos", pos, "face", "north", "hand", "main_hand")
         ));
@@ -350,20 +372,50 @@ public final class ActionRegistry {
             Map.of("id", "sh1", "type", "select_hotbar", "hotbar_slot", 0)));
         md.put("use_item", new ActionMetadata(List.of(), Map.of("hand", "main_hand"), List.of(),
             Map.of("id", "ui1", "type", "use_item", "hand", "main_hand")));
-        md.put("craft", new ActionMetadata(List.of("recipe_id|item_id|item_tag"), Map.of("count", 1), List.of(),
-            Map.of("id", "cr1", "type", "craft", "item_id", "minecraft:oak_planks", "count", 4)));
-        md.put("smelt", new ActionMetadata(List.of("recipe_id|item_id|item_tag"), Map.of("count", 1), List.of(),
-            Map.of("id", "sm1", "type", "smelt", "item_id", "minecraft:iron_ingot", "count", 1)));
+        md.put("craft", new ActionMetadata(
+            List.of("recipe_id|item_id|item_tag"),
+            List.of("count", "auto_approach"),
+            Map.of("count", 1, "auto_approach", true),
+            List.of(),
+            Map.of("id", "cr1", "type", "craft", "item_id", "minecraft:oak_planks", "count", 4)
+        ));
+        md.put("smelt", new ActionMetadata(
+            List.of("recipe_id|item_id|item_tag"),
+            List.of("count", "auto_approach"),
+            Map.of("count", 1, "auto_approach", true),
+            List.of(),
+            Map.of("id", "sm1", "type", "smelt", "item_id", "minecraft:iron_ingot", "count", 1)
+        ));
         md.put("eat", new ActionMetadata(List.of(), Map.of("hand", "main_hand"), List.of(),
             Map.of("id", "ea1", "type", "eat", "hand", "main_hand")));
-        md.put("attack_entity", new ActionMetadata(List.of("entity_uuid|entity_type"), Map.of("range", 3.0), List.of(),
-            Map.of("id", "ae1", "type", "attack_entity", "entity_type", "minecraft:zombie", "range", 3.0)));
-        md.put("use_entity", new ActionMetadata(List.of("entity_uuid|entity_type"), Map.of("hand", "main_hand"), List.of(),
-            Map.of("id", "ue1", "type", "use_entity", "entity_type", "minecraft:villager", "hand", "main_hand")));
-        md.put("sleep", new ActionMetadata(List.of(), Map.of(), List.of(),
-            Map.of("id", "sl1", "type", "sleep", "pos", pos)));
-        md.put("mount_entity", new ActionMetadata(List.of("entity_uuid|entity_type"), Map.of(), List.of(),
-            Map.of("id", "me1", "type", "mount_entity", "entity_type", "minecraft:boat")));
+        md.put("attack_entity", new ActionMetadata(
+            List.of("entity_uuid|entity_type"),
+            List.of("range", "max_wait_ticks", "auto_approach"),
+            Map.of("range", 3.0, "auto_approach", true),
+            List.of(),
+            Map.of("id", "ae1", "type", "attack_entity", "entity_type", "minecraft:zombie", "range", 3.0)
+        ));
+        md.put("use_entity", new ActionMetadata(
+            List.of("entity_uuid|entity_type"),
+            List.of("hand", "auto_approach"),
+            Map.of("hand", "main_hand", "auto_approach", true),
+            List.of(),
+            Map.of("id", "ue1", "type", "use_entity", "entity_type", "minecraft:villager", "hand", "main_hand")
+        ));
+        md.put("sleep", new ActionMetadata(
+            List.of(),
+            List.of("pos", "max_wait_ticks", "auto_approach"),
+            Map.of("auto_approach", true),
+            List.of(),
+            Map.of("id", "sl1", "type", "sleep", "pos", pos)
+        ));
+        md.put("mount_entity", new ActionMetadata(
+            List.of("entity_uuid|entity_type"),
+            List.of("auto_approach"),
+            Map.of("auto_approach", true),
+            List.of(),
+            Map.of("id", "me1", "type", "mount_entity", "entity_type", "minecraft:boat")
+        ));
         md.put("dismount", new ActionMetadata(List.of(), Map.of(), List.of(),
             Map.of("id", "dm1", "type", "dismount")));
         md.put("harvest_blocks", new ActionMetadata(
@@ -384,11 +436,18 @@ public final class ActionRegistry {
             )
         ));
         md.put("equip_item", new ActionMetadata(
-            List.of("item_id"),
-            List.of("hotbar_slot", "on_fail"),
-            Map.of("on_fail", "fail"),
+            List.of("item_id|item_tag"),
+            List.of("hotbar_slot", "slot", "on_fail"),
+            Map.of("slot", "mainhand", "on_fail", "fail"),
             List.of(),
-            Map.of("id", "eq1", "type", "equip_item", "item_id", "minecraft:iron_axe", "hotbar_slot", 0)
+            Map.of("id", "eq1", "type", "equip_item", "item_id", "minecraft:iron_axe", "slot", "mainhand")
+        ));
+        md.put("collect_drops", new ActionMetadata(
+            List.of(),
+            List.of("pos", "radius", "item_id", "item_tag", "max_wait_ticks", "on_fail"),
+            Map.of("radius", 6, "max_wait_ticks", 100, "on_fail", "fail"),
+            List.of(),
+            Map.of("id", "cd1", "type", "collect_drops", "radius", 6)
         ));
         return Collections.unmodifiableMap(md);
     }
@@ -775,14 +834,33 @@ public final class ActionRegistry {
     }
 
     private static String validateEquipItem(PlanStepDto s) {
-        if (!isExactResourceId(s.itemId())) {
-            return "equip_item step '" + s.id() + "' requires exact item_id (no tags or wildcards)";
-        }
-        if (s.itemTag() != null && !s.itemTag().isBlank()) {
-            return "equip_item step '" + s.id() + "' does not support item_tag in v1; use exact item_id";
+        boolean hasItemId = s.itemId() != null && !s.itemId().isBlank();
+        boolean hasItemTag = s.itemTag() != null && !s.itemTag().isBlank();
+        if (!hasItemId && !hasItemTag) {
+            return "equip_item step '" + s.id() + "' requires item_id or item_tag";
         }
         if (s.hotbarSlot() != null && (s.hotbarSlot() < 0 || s.hotbarSlot() > 8)) {
             return "equip_item step '" + s.id() + "' hotbar_slot must be in 0..8";
+        }
+        Object rawSlot = s.rawExtras().get("slot");
+        if (rawSlot != null) {
+            String slot = String.valueOf(rawSlot).trim().toLowerCase(Locale.ROOT);
+            if (slot.isEmpty() || !VALID_EQUIP_SLOTS.contains(slot)) {
+                return "Invalid equip_item slot '" + rawSlot + "'; expected mainhand|offhand|head|chest|legs|feet|auto";
+            }
+        }
+        return null;
+    }
+
+    private static String validateCollectDrops(PlanStepDto s) {
+        if (s.radius() != null && (s.radius() < 1 || s.radius() > 16)) {
+            return "collect_drops step '" + s.id() + "' radius must be in 1..16";
+        }
+        if (s.range() != null && s.range() <= 0.0) {
+            return "collect_drops step '" + s.id() + "' range must be positive";
+        }
+        if (s.maxWaitTicks() != null && s.maxWaitTicks() < 0) {
+            return "collect_drops step '" + s.id() + "' max_wait_ticks must be non-negative";
         }
         return null;
     }
@@ -834,7 +912,7 @@ public final class ActionRegistry {
         boolean isHarvest = "harvest_blocks".equals(type);
         Boolean autoApproach = s.autoApproach() != null
             ? s.autoApproach()
-            : (AUTO_APPROACH_ACTIONS.contains(type) ? Boolean.valueOf(isHarvest) : null);
+            : (AUTO_APPROACH_ACTIONS.contains(type) ? Boolean.TRUE : null);
         Boolean autoEquip = s.autoEquip() != null
             ? s.autoEquip()
             : (AUTO_EQUIP_ACTIONS.contains(type) ? Boolean.valueOf(isHarvest) : null);

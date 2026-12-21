@@ -377,6 +377,26 @@ class ForgeArchitectureGuardTest {
             syncBody.contains("List.copyOf(policy.listPrivateChestsWithDimension())"),
             "CompanionStore.syncProtectionsFrom must compare Set against Set, never List.copyOf against Set privateChests"
         )
+
+        val runtimeSrc = Files.readString(
+            forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/runtime/ServerRuntime.java")
+        )
+        val persistStart = runtimeSrc.indexOf("private void persistDurableState()")
+        assertTrue(persistStart >= 0, "ServerRuntime.persistDurableState not found")
+        val persistEnd = runtimeSrc.indexOf("\n    }", persistStart)
+        val persistBody = if (persistEnd > persistStart) runtimeSrc.substring(persistStart, persistEnd) else runtimeSrc.substring(persistStart)
+        assertTrue(
+            persistBody.contains("if (!forceSyncFlush)") && persistBody.contains("getDataStorage().save()"),
+            "ServerRuntime.persistDurableState must gate getDataStorage().save() behind forceSyncFlush"
+        )
+        val protStart = runtimeSrc.indexOf("private Map<String, Object> handleProtection(")
+        assertTrue(protStart >= 0, "ServerRuntime.handleProtection not found")
+        val protEnd = runtimeSrc.indexOf("\n    }", protStart)
+        val protBody = if (protEnd > protStart) runtimeSrc.substring(protStart, protEnd) else runtimeSrc.substring(protStart)
+        assertFalse(
+            protBody.contains("getDataStorage().save()"),
+            "ServerRuntime.handleProtection must mark dirty instead of calling synchronous getDataStorage().save()"
+        )
     }
 
     private fun sentinelArgs(components: Array<java.lang.reflect.RecordComponent>, child: PlanStepDto): Array<Any?> {

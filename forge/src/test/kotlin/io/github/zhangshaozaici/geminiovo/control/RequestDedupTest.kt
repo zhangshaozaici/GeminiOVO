@@ -693,11 +693,11 @@ class RequestDedupTest {
             assertNotEquals(hOmitted, h, "Variant must conflict with default harvest_blocks: $variant")
         }
 
-        // Atomic break_block omitted modifiers equal explicit false / fail and differ from true / skip
+        // Atomic break_block defaults autoApproach=true, autoEquip=false, skipIfAir=false, onFail="fail"
         val brOmitted = RequestDedupIndex.computeCanonicalHash("w1", "normal", "b", PlanBudgetDto.defaults(), listOf(fullStep("b1", "break_block", radius = null, blockIds = null, maxBlocks = null)))
-        val brExplicitFalse = RequestDedupIndex.computeCanonicalHash("w1", "normal", "b", PlanBudgetDto.defaults(), listOf(fullStep("b1", "break_block", radius = null, blockIds = null, maxBlocks = null, autoApproach = false, autoEquip = false, skipIfAir = false, onFail = "fail")))
-        assertEquals(brOmitted, brExplicitFalse)
-        assertNotEquals(brOmitted, RequestDedupIndex.computeCanonicalHash("w1", "normal", "b", PlanBudgetDto.defaults(), listOf(fullStep("b1", "break_block", radius = null, blockIds = null, maxBlocks = null, autoApproach = true))))
+        val brExplicitDefault = RequestDedupIndex.computeCanonicalHash("w1", "normal", "b", PlanBudgetDto.defaults(), listOf(fullStep("b1", "break_block", radius = null, blockIds = null, maxBlocks = null, autoApproach = true, autoEquip = false, skipIfAir = false, onFail = "fail")))
+        assertEquals(brOmitted, brExplicitDefault)
+        assertNotEquals(brOmitted, RequestDedupIndex.computeCanonicalHash("w1", "normal", "b", PlanBudgetDto.defaults(), listOf(fullStep("b1", "break_block", radius = null, blockIds = null, maxBlocks = null, autoApproach = false))))
         assertNotEquals(brOmitted, RequestDedupIndex.computeCanonicalHash("w1", "normal", "b", PlanBudgetDto.defaults(), listOf(fullStep("b1", "break_block", radius = null, blockIds = null, maxBlocks = null, autoEquip = true))))
         assertNotEquals(brOmitted, RequestDedupIndex.computeCanonicalHash("w1", "normal", "b", PlanBudgetDto.defaults(), listOf(fullStep("b1", "break_block", radius = null, blockIds = null, maxBlocks = null, skipIfAir = true))))
         assertNotEquals(brOmitted, RequestDedupIndex.computeCanonicalHash("w1", "normal", "b", PlanBudgetDto.defaults(), listOf(fullStep("b1", "break_block", radius = null, blockIds = null, maxBlocks = null, onFail = "skip"))))

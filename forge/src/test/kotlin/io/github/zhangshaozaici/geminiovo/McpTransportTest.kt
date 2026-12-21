@@ -316,6 +316,12 @@ class McpTransportTest {
                 )
                 val dt = (System.nanoTime() - t0) / 1_000_000.0
                 assertEquals(200, resp.status)
+                if (i == 0) {
+                    val result = JsonParser.parseString(resp.body).asJsonObject.getAsJsonObject("result")
+                    val text = result.getAsJsonArray("content").get(0).asJsonObject.get("text").asString
+                    assertFalse(text.trimStart().startsWith("{"), "content[0].text should be a concise summary when structuredContent is populated: $text")
+                    assertTrue(result.getAsJsonObject("structuredContent").get("ok").asBoolean)
+                }
                 dt
             }.sorted()
 
@@ -498,9 +504,10 @@ class McpTransportTest {
         val getEventsProps = (byName["get_events"]!!["inputSchema"] as Map<String, Any>)["properties"] as Map<String, Any>
         assertTrue(getEventsProps.containsKey("summary"))
 
-        assertEquals(28, expectedTypes.size)
+        assertEquals(29, expectedTypes.size)
         assertTrue(expectedTypes.contains("harvest_blocks"))
         assertTrue(expectedTypes.contains("equip_item"))
+        assertTrue(expectedTypes.contains("collect_drops"))
         val planSubmitDesc = byName["plan_submit"]!!["description"] as String
         assertTrue(planSubmitDesc.contains("observe(scope='actions'"))
     }

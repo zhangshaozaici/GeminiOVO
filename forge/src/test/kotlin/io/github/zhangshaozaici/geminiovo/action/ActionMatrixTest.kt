@@ -98,18 +98,18 @@ class ActionMatrixTest {
     }
 
     @Test
-    fun `ActionRegistry exposes all 28 actions with complete guard, budget, and interruptibility matrix`() {
+    fun `ActionRegistry exposes all 29 actions with complete guard, budget, and interruptibility matrix`() {
         val allSpecs = ActionRegistry.all().toList()
-        assertEquals(28, allSpecs.size, "Expected exactly 28 registered actions")
+        assertEquals(29, allSpecs.size, "Expected exactly 29 registered actions")
 
         val expectedBreakBudget = setOf("break_block", "harvest_blocks")
         val expectedPlaceBudget = setOf("place_block")
         val expectedReadOnly = setOf(
-            "look_at", "move_to", "follow", "say", "wait", "branch", "loop"
+            "look_at", "move_to", "follow", "say", "wait", "branch", "loop", "collect_drops"
         )
         val expectedInterruptible = setOf(
             "look_at", "move_to", "follow", "open_container", "close_container", "say", "wait",
-            "branch", "loop", "select_hotbar", "sleep", "mount_entity", "dismount"
+            "branch", "loop", "select_hotbar", "sleep", "mount_entity", "dismount", "collect_drops"
         )
         val expectedEntityMutating = setOf("attack_entity", "use_entity", "mount_entity", "dismount")
         val conservativeGuardPending = emptySet<String>()
@@ -388,15 +388,15 @@ class ActionMatrixTest {
     }
 
     @Test
-    fun `ActionRegistry describeActions returns versioned metadata driven by registry for all 28 actions`() {
+    fun `ActionRegistry describeActions returns versioned metadata driven by registry for all 29 actions`() {
         val all = ActionRegistry.describeActions(null)
         assertEquals("1.1.0", ActionRegistry.DEFINITION_VERSION)
         assertEquals(ActionRegistry.DEFINITION_VERSION, all["definition_version"])
-        assertEquals(28, all["total_count"])
-        assertEquals(28, all["matched_count"])
+        assertEquals(29, all["total_count"])
+        assertEquals(29, all["matched_count"])
         @Suppress("UNCHECKED_CAST")
         val actions = all["actions"] as List<Map<String, Any>>
-        assertEquals(28, actions.size)
+        assertEquals(29, actions.size)
         for (entry in actions) {
             val type = entry["type"] as String
             val spec = ActionRegistry.get(type)!!
@@ -451,11 +451,12 @@ class ActionMatrixTest {
             autoApproach: Boolean? = null,
             autoEquip: Boolean? = null,
             skipIfAir: Boolean? = null,
-            onFail: String? = null
+            onFail: String? = null,
+            rawExtras: Map<String, Any> = emptyMap()
         ) = PlanStepDto(
             id, type, pos, null, null, null, itemId, null,
             null, null, 1, "hi", null, null,
-            emptyList(), emptyList(), bodySteps, 1, emptyMap(),
+            emptyList(), emptyList(), bodySteps, 1, rawExtras,
             null, null, null, null, null, hotbarSlot,
             null, itemTag, null, null, null, DIM,
             null, null, null, null, null,
@@ -511,15 +512,19 @@ class ActionMatrixTest {
 
         assertTrue(ActionRegistry.validate(fullStep("eq-null", "equip_item", itemId = null)) != null)
         assertTrue(ActionRegistry.validate(fullStep("eq-blank", "equip_item", itemId = "  ")) != null)
-        assertTrue(ActionRegistry.validate(fullStep("eq-tag", "equip_item", itemId = "#minecraft:axes")) != null)
-        assertTrue(ActionRegistry.validate(fullStep("eq-tag2", "equip_item", itemId = "tag:minecraft:axes")) != null)
-        assertTrue(ActionRegistry.validate(fullStep("eq-itag", "equip_item", itemId = "minecraft:iron_axe", itemTag = "minecraft:axes")) != null)
+        assertNull(ActionRegistry.validate(fullStep("eq-tag", "equip_item", itemId = "#minecraft:axes")))
+        assertNull(ActionRegistry.validate(fullStep("eq-tag2", "equip_item", itemId = "tag:minecraft:axes")))
+        assertNull(ActionRegistry.validate(fullStep("eq-itag-only", "equip_item", itemId = null, itemTag = "#minecraft:axes")))
+        assertNull(ActionRegistry.validate(fullStep("eq-itag", "equip_item", itemId = "minecraft:iron_axe", itemTag = "minecraft:axes")))
+        assertNull(ActionRegistry.validate(fullStep("eq-slot-ok", "equip_item", itemId = "minecraft:shield", rawExtras = mapOf("slot" to "offhand"))))
+        assertNull(ActionRegistry.validate(fullStep("eq-slot-auto", "equip_item", itemTag = "#minecraft:axes", rawExtras = mapOf("slot" to "auto"))))
+        assertTrue(ActionRegistry.validate(fullStep("eq-slot-bad", "equip_item", itemId = "minecraft:iron_axe", rawExtras = mapOf("slot" to "belt"))) != null)
         assertTrue(ActionRegistry.validate(fullStep("eq-low", "equip_item", itemId = "minecraft:iron_axe", hotbarSlot = -1)) != null)
         assertTrue(ActionRegistry.validate(fullStep("eq-high", "equip_item", itemId = "minecraft:iron_axe", hotbarSlot = 9)) != null)
 
         // Modifier allowance & atomic defaults
         val breakDefault = ActionRegistry.canonicalizeDefaults(fullStep("b-def", "break_block", pos = POS_A))
-        assertEquals(false, breakDefault.autoApproach())
+        assertEquals(true, breakDefault.autoApproach())
         assertEquals(false, breakDefault.autoEquip())
         assertEquals(false, breakDefault.skipIfAir())
         assertEquals("fail", breakDefault.onFail())
@@ -561,7 +566,15 @@ class ActionMatrixTest {
         val eqEntry = (eqDesc["actions"] as List<Map<String, Any>>).single()
         assertEquals("inventory", eqEntry["category"])
         assertEquals(true, eqEntry["mutates_inventory"])
-        assertEquals(listOf("item_id"), eqEntry["required_params"])
+        assertEquals(listOf("item_id|item_tag"), eqEntry["required_params"])
+
+        val cdDesc = ActionRegistry.describeActions("collect_drops")
+        assertEquals(1, cdDesc["matched_count"])
+        @Suppress("UNCHECKED_CAST")
+        val cdEntry = (cdDesc["actions"] as List<Map<String, Any>>).single()
+        assertEquals("world", cdEntry["category"])
+        assertEquals(false, cdEntry["mutates_world"])
+        assertEquals(false, cdEntry["mutates_inventory"])
 
         // PlanBudgetDto.validateForComposite keeps legacy defaults unchanged
         val defaults = io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanBudgetDto.defaults()

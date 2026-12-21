@@ -31,14 +31,22 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.ai.attributes.AttributeModifier;
+import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.food.FoodProperties;
 import net.minecraft.world.inventory.AbstractFurnaceMenu;
 import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.item.ArmorItem;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.ShieldItem;
+import net.minecraft.world.item.SwordItem;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot;
 
 import javax.annotation.Nullable;
 import java.util.ArrayList;
@@ -54,6 +62,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.IntSupplier;
 
 /**
@@ -63,6 +72,8 @@ import java.util.function.IntSupplier;
  * Never reads PacketEvidenceBus fault switches or fabricates receipt counters.
  */
 public final class ActionExecutor {
+
+    public record SpeakEvent(String text, @Nullable String emotion, double intensity) {}
 
     public sealed interface ReceiptContinuation {
         PlanStepDto step();
@@ -123,6 +134,7 @@ public final class ActionExecutor {
     private BooleanSupplier isStoppedSupplier = () -> false;
     private IntSupplier remainingBreakBudgetSupplier = () -> 0;
     private IntSupplier remainingPlaceBudgetSupplier = () -> 0;
+    @Nullable private volatile Consumer<SpeakEvent> speakListener = null;
 
     private BlockPosDto openContainerPos = null;
     @Nullable private String openContainerDimension = null;
@@ -169,6 +181,18 @@ public final class ActionExecutor {
         int pendingSwapTargetHotbar = -1;
         boolean pendingSwapIsStaging = false;
         int atomicRelocateAttempts = 0;
+        boolean dropSweepPhase = false;
+        @Nullable Vec3 dropSweepCenter = null;
+        double dropSweepRadius = 4.0;
+        long dropSweepStartTick = -1L;
+        int dropSweepMaxTicks = 35;
+        @Nullable String dropSweepOpId = null;
+        @Nullable UUID dropSweepTargetUuid = null;
+        int dropSweepLastInvCount = 0;
+        int dropSweepCollectedCount = 0;
+        Set<UUID> dropSweepSkippedUuids = new HashSet<>();
+        @Nullable UUID combatTargetUuid = null;
+        int combatHitsIssued = 0;
 
         void reset() {
             this.activeJobId = null;
@@ -216,6 +240,22 @@ public final class ActionExecutor {
             this.harvestDimId = null;
             resetPendingSwap();
             this.atomicRelocateAttempts = 0;
+            resetDropSweep();
+            this.combatTargetUuid = null;
+            this.combatHitsIssued = 0;
+        }
+
+        void resetDropSweep() {
+            this.dropSweepPhase = false;
+            this.dropSweepCenter = null;
+            this.dropSweepRadius = 4.0;
+            this.dropSweepStartTick = -1L;
+            this.dropSweepMaxTicks = 35;
+            this.dropSweepOpId = null;
+            this.dropSweepTargetUuid = null;
+            this.dropSweepLastInvCount = 0;
+            this.dropSweepCollectedCount = 0;
+            this.dropSweepSkippedUuids.clear();
         }
 
         void resetPendingSwap() {
@@ -258,6 +298,10 @@ public final class ActionExecutor {
     ) {
         this.remainingBreakBudgetSupplier = remainingBreakBudget != null ? remainingBreakBudget : () -> 0;
         this.remainingPlaceBudgetSupplier = remainingPlaceBudget != null ? remainingPlaceBudget : () -> 0;
+    }
+
+    public void setSpeakListener(@Nullable Consumer<SpeakEvent> listener) {
+        this.speakListener = listener;
     }
 
     @Nullable
@@ -670,6 +714,10 @@ public final class ActionExecutor {
     }
 
     public void clearStep(@Nullable CompanionPlayer companion) {
+        clearStep(companion, false);
+    }
+
+    public void clearStep(@Nullable CompanionPlayer companion, boolean releaseMovement) {
         if (stepState.harvestSession != null) {
             this.lastHarvestSummary = stepState.harvestSession.summary();
         }
@@ -689,7 +737,9 @@ public final class ActionExecutor {
             if (breakToAbort != null) {
                 BlockWriteRunner.abortBreak(companion.serverLevel(), companion, breakToAbort, null, null, true, 0L, "");
             }
-            companion.clearMovementIntent();
+            if (releaseMovement) {
+                companion.clearMovementIntent();
+            }
         }
     }
 
@@ -725,6 +775,7 @@ public final class ActionExecutor {
             case "select_hotbar" -> executeSelectHotbar(level, companion, step);
             case "equip_item" -> executeEquipItem(level, companion, step, currentTick);
             case "harvest_blocks" -> executeHarvestBlocks(level, companion, step, currentTick);
+            case "collect_drops" -> executeCollectDrops(level, companion, step, currentTick);
             case "use_item" -> executeUseItem(level, companion, step, currentTick);
             case "craft" -> executeCraft(level, companion, step, currentTick);
             case "smelt" -> executeSmelt(level, companion, step, currentTick);
@@ -827,10 +878,20 @@ public final class ActionExecutor {
         AccessPolicy.ContainerAccess access = accessPolicy.checkContainerAccess(level, pos);
         if (access != AccessPolicy.ContainerAccess.ALLOWED) {
             closeOpenContainer(companion);
-            clearStep(companion);
+            clearStep(companion, true);
             return new TickOutcome(StepExecutionStatus.PROTECTION_DENIED,
                 "Container at " + pos.key() + " denied by protection (" + access.wire() + ")");
         }
+        if (shouldAutoApproach(step)) {
+            TickOutcome approachOutcome = maybeRunAtomicApproach(
+                level, companion, step, pos, TargetReachPolicy.ActionKind.CONTAINER, null, null
+            );
+            if (approachOutcome != null) {
+                return approachOutcome;
+            }
+        }
+        companion.releaseAutonomousMovement();
+        companion.stepFacingToward(Vec3.atCenterOf(pos.toBlockPos()), CompanionPlayer.FacingOwner.AIM);
         MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(
             level, companion, pos, evidenceBus,
             "open_container:" + (stepState.activeJobId != null ? stepState.activeJobId : "none") + ":" + step.id()
@@ -844,6 +905,7 @@ public final class ActionExecutor {
             clearStep(companion);
             return new TickOutcome(StepExecutionStatus.FAILED, "No matching container open packet");
         }
+        companion.swing(InteractionHand.MAIN_HAND, true);
         clearStep(companion);
         return new TickOutcome(StepExecutionStatus.SUCCEEDED, "Opened container at " + pos.key());
     }
@@ -903,6 +965,7 @@ public final class ActionExecutor {
                     "Container at " + pos.key() + " became protected before transfer");
             }
             if (companion.containerMenu == companion.inventoryMenu || openContainerPos == null || !openContainerPos.equals(pos)) {
+                companion.stepFacingToward(Vec3.atCenterOf(pos.toBlockPos()), CompanionPlayer.FacingOwner.AIM);
                 MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(
                     level, companion, pos, evidenceBus,
                     "open_container:" + (stepState.activeJobId != null ? stepState.activeJobId : "none") + ":" + step.id()
@@ -913,6 +976,8 @@ public final class ActionExecutor {
                 }
                 recordOpenContainer(pos, level, companion);
             }
+            companion.releaseAutonomousMovement();
+            companion.stepFacingToward(Vec3.atCenterOf(pos.toBlockPos()), CompanionPlayer.FacingOwner.AIM);
             if (!isOpenMenuAuthorizedForClick(level, companion, pos, 0L)) {
                 closeOpenContainer(companion);
                 clearStep(companion);
@@ -1422,12 +1487,26 @@ public final class ActionExecutor {
             }
         }
 
+        if (stepState.dropSweepPhase) {
+            if (isStoppedSupplier.getAsBoolean()) {
+                String opId = stepState.dropSweepOpId;
+                return finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED,
+                    "Break confirmed (drop sweep stopped)", opId));
+            }
+            if (tickDropSweep(level, companion, null, null, currentTick) != StepExecutionStatus.IN_PROGRESS) {
+                int collected = stepState.dropSweepCollectedCount;
+                String opId = stepState.dropSweepOpId;
+                return finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED,
+                    collected > 0 ? "Broke block and collected " + collected + " drop(s)" : "Broke block", opId));
+            }
+            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Collecting dropped items after break", stepState.dropSweepOpId);
+        }
         if (stepState.pendingSwapOpId != null) {
             return handlePendingSwapForAtomicModifier(companion, currentTick, "break_block");
         }
         if (!stepState.actionIssued) {
             boolean skipIfAir = Boolean.TRUE.equals(step.skipIfAir());
-            boolean autoApproach = Boolean.TRUE.equals(step.autoApproach());
+            boolean autoApproach = shouldAutoApproach(step);
             boolean autoEquip = Boolean.TRUE.equals(step.autoEquip());
             if (skipIfAir || autoApproach || autoEquip) {
                 TickOutcome unresolved = checkUnresolvedGuardOnly(level, companion, step);
@@ -1506,6 +1585,8 @@ public final class ActionExecutor {
             stepState.actionIssued = true;
             stepState.waitStartTick = currentTick;
 
+            companion.releaseAutonomousMovement();
+            companion.stepFacingToward(Vec3.atCenterOf(pos.toBlockPos()), CompanionPlayer.FacingOwner.AIM);
             WorldInteractions.BreakTickResult res = WorldInteractions.breakBlockTick(
                 level, companion, accessPolicy, pos, face, remainingBudget,
                 isStoppedSupplier, null
@@ -1526,6 +1607,7 @@ public final class ActionExecutor {
             stepState.waitStartTick = currentTick;
             BlockWriteRunner.markDispatched(journal, op.opId);
         } else if (stepState.activeBreakSession != null) {
+            companion.stepFacingToward(Vec3.atCenterOf(pos.toBlockPos()), CompanionPlayer.FacingOwner.AIM);
             WorldInteractions.BreakTickResult res = WorldInteractions.breakBlockTick(
                 level, companion, accessPolicy, pos, face, remainingBreakBudgetSupplier.getAsInt(),
                 isStoppedSupplier, stepState.activeBreakSession
@@ -1549,7 +1631,18 @@ public final class ActionExecutor {
             BlockWriteRunner.markDispatched(journal, stepState.activeOpId);
         }
 
-        return awaitBlockReceipt(companion, currentTick, "break_block");
+        TickOutcome blockRes = awaitBlockReceipt(companion, currentTick, "break_block", false);
+        if (blockRes.status() == StepExecutionStatus.SUCCEEDED) {
+            Vec3 center = Vec3.atCenterOf(pos.toBlockPos());
+            if (!isStoppedSupplier.getAsBoolean()
+                && findNearestReachableDrop(level, companion, center, 4.0, null, null, null) != null) {
+                startDropSweep(companion, center, 4.0, 35, currentTick, blockRes.opId());
+                return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Break confirmed; sweeping drops", blockRes.opId());
+            }
+            clearStep(companion);
+            return blockRes;
+        }
+        return blockRes;
     }
 
     private TickOutcome executePlaceBlock(
@@ -1563,10 +1656,13 @@ public final class ActionExecutor {
             clearStep(companion);
             return new TickOutcome(StepExecutionStatus.FAILED, "place_block requires pos");
         }
-        Direction face = parseFaceOrDefault(step.face(), Direction.UP);
-        if (face == null) {
-            clearStep(companion);
-            return new TickOutcome(StepExecutionStatus.FAILED, "Invalid place_block face: " + step.face());
+        Direction face = null;
+        if (step.face() != null && !step.face().isBlank()) {
+            face = parseStrictFace(step.face());
+            if (face == null) {
+                clearStep(companion);
+                return new TickOutcome(StepExecutionStatus.FAILED, "Invalid place_block face: " + step.face());
+            }
         }
         InteractionHand hand = parseHand(step.hand());
         if (hand == null) {
@@ -1578,7 +1674,7 @@ public final class ActionExecutor {
             return handlePendingSwapForAtomicModifier(companion, currentTick, "place_block");
         }
         if (!stepState.actionIssued) {
-            boolean autoApproach = Boolean.TRUE.equals(step.autoApproach());
+            boolean autoApproach = shouldAutoApproach(step);
             boolean autoEquip = Boolean.TRUE.equals(step.autoEquip());
             if (autoApproach || autoEquip) {
                 TickOutcome unresolved = checkUnresolvedGuardOnly(level, companion, step);
@@ -1598,7 +1694,9 @@ public final class ActionExecutor {
                         clearStep(companion);
                         return new TickOutcome(StepExecutionStatus.PROTECTION_DENIED, "Placement position " + pos.key() + " is protected");
                     }
-                    BlockPosDto explicitSupport = BlockPosDto.from(pos.toBlockPos().relative(face.getOpposite()));
+                    BlockPosDto explicitSupport = face != null
+                        ? BlockPosDto.from(pos.toBlockPos().relative(face.getOpposite()))
+                        : null;
                     TickOutcome approachOutcome = maybeRunAtomicApproach(
                         level, companion, step, pos, TargetReachPolicy.ActionKind.PLACE, explicitSupport, face
                     );
@@ -1662,6 +1760,8 @@ public final class ActionExecutor {
             stepState.actionIssued = true;
             stepState.waitStartTick = currentTick;
 
+            companion.releaseAutonomousMovement();
+            companion.stepFacingToward(Vec3.atCenterOf(pos.toBlockPos()), CompanionPlayer.FacingOwner.AIM);
             WorldInteractions.ActionResult res = WorldInteractions.placeBlock(
                 level, companion, accessPolicy, pos, face, hand, remainingBudget, step.itemId()
             );
@@ -1697,7 +1797,7 @@ public final class ActionExecutor {
         }
 
         if (!stepState.actionIssued) {
-            if (Boolean.TRUE.equals(step.autoApproach())) {
+            if (shouldAutoApproach(step)) {
                 TickOutcome unresolved = checkUnresolvedGuardOnly(level, companion, step);
                 if (unresolved != null) {
                     return unresolved;
@@ -1771,6 +1871,8 @@ public final class ActionExecutor {
 
             // A lever or button can be used while a chest is still open. Only a new
             // menu opened by this interaction may acquire the clicked block as its origin.
+            companion.releaseAutonomousMovement();
+            companion.stepFacingToward(Vec3.atCenterOf(pos.toBlockPos()), CompanionPlayer.FacingOwner.AIM);
             var previousMenu = companion.containerMenu;
             WorldInteractions.ActionResult res;
             if (evidenceBus != null) {
@@ -2007,6 +2109,10 @@ public final class ActionExecutor {
         return WorldInteractions.selectHotbar(companion, targetHotbar);
     }
 
+    private static boolean shouldAutoApproach(PlanStepDto step) {
+        return !Boolean.FALSE.equals(step.autoApproach());
+    }
+
     @Nullable
     private TickOutcome maybeRunAtomicApproach(
         ServerLevel level,
@@ -2026,7 +2132,7 @@ public final class ActionExecutor {
         }
         pathFollower.configureWriteContext(journal, stepState.activeJobId, step.id(), isStoppedSupplier, () -> 0);
         PathFollower.FollowStatus fs = pathFollower.startOrContinueInteraction(
-            level, companion, targetPos, kind, face, null, false, accessPolicy, false, 0, null
+            level, companion, targetPos, kind, face, null, true, accessPolicy, false, 0, null
         );
         if (fs == PathFollower.FollowStatus.ARRIVED) {
             stepState.atomicRelocateAttempts = 0;
@@ -2047,6 +2153,39 @@ public final class ActionExecutor {
                     + HarvestLoopPlanner.MAX_RELOCATES_PER_TARGET + "): " + reason);
         }
         return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Approaching " + targetPos.key());
+    }
+
+    @Nullable
+    private TickOutcome maybeApproachPos(
+        ServerLevel level,
+        CompanionPlayer companion,
+        PlanStepDto step,
+        BlockPosDto targetPos,
+        double range,
+        String label
+    ) {
+        pathFollower.configureWriteContext(journal, stepState.activeJobId, step.id(), isStoppedSupplier, () -> 0);
+        PathFollower.FollowStatus fs = pathFollower.startOrContinue(
+            level, companion, targetPos, range, true, accessPolicy
+        );
+        if (fs == PathFollower.FollowStatus.ARRIVED) {
+            stepState.atomicRelocateAttempts = 0;
+            return null;
+        }
+        if (fs == PathFollower.FollowStatus.BLOCKED) {
+            String reason = pathFollower.getLastReason();
+            pathFollower.reset();
+            stepState.atomicRelocateAttempts++;
+            if (stepState.atomicRelocateAttempts >= HarvestLoopPlanner.MAX_RELOCATES_PER_TARGET) {
+                clearStep(companion);
+                return new TickOutcome(StepExecutionStatus.PATH_BLOCKED,
+                    "Unable to approach " + label + " target at " + targetPos.key() + ": " + reason);
+            }
+            return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
+                "Retrying approach for " + label + " (" + stepState.atomicRelocateAttempts + "/"
+                    + HarvestLoopPlanner.MAX_RELOCATES_PER_TARGET + "): " + reason);
+        }
+        return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Approaching " + label + " target " + targetPos.key());
     }
 
     @Nullable
@@ -2451,17 +2590,213 @@ public final class ActionExecutor {
         return -1;
     }
 
+    private static String normalizeEquipSlot(@Nullable Object raw) {
+        if (raw == null) return "mainhand";
+        String s = String.valueOf(raw).trim().toLowerCase(Locale.ROOT);
+        return s.isEmpty() ? "mainhand" : s;
+    }
+
+    @Nullable
+    private static String resolveEquipItemId(
+        CompanionPlayer companion,
+        PlanStepDto step,
+        Map<String, Integer> unreserved,
+        String targetSlot
+    ) {
+        String rawItem = step.itemId() != null ? step.itemId().trim() : "";
+        String rawTag = step.itemTag() != null ? step.itemTag().trim() : "";
+        String spec = !rawItem.isEmpty() ? rawItem : rawTag;
+        if (spec.isEmpty()) {
+            return null;
+        }
+        if (!ItemMatcher.isTagSpec(spec)) {
+            return spec;
+        }
+        EquipmentSlot armorFilter = switch (targetSlot) {
+            case "head" -> EquipmentSlot.HEAD;
+            case "chest" -> EquipmentSlot.CHEST;
+            case "legs" -> EquipmentSlot.LEGS;
+            case "feet" -> EquipmentSlot.FEET;
+            default -> null;
+        };
+        var inv = companion.getInventory();
+        String bestId = null;
+        int bestRemDur = -1;
+        for (int i = 0; i < Math.min(36, inv.items.size()); i++) {
+            ItemStack st = inv.items.get(i);
+            if (st.isEmpty() || !isStackUsable(st)) continue;
+            if (armorFilter != null && (!(st.getItem() instanceof ArmorItem ai) || ai.getEquipmentSlot() != armorFilter)) {
+                continue;
+            }
+            String id = PacketEvidenceBus.itemIdOf(st);
+            if (unreserved.getOrDefault(id, 0) <= 0) continue;
+            Set<String> tags = new HashSet<>();
+            st.getTags().forEach(tk -> tags.add(tk.location().toString()));
+            if (!ItemMatcher.matches(spec, id, Map.of(id, tags))) continue;
+            int remDur = st.isDamageableItem() ? (st.getMaxDamage() - st.getDamageValue()) : Integer.MAX_VALUE;
+            if (remDur > bestRemDur) {
+                bestRemDur = remDur;
+                bestId = id;
+            }
+        }
+        return bestId;
+    }
+
+    private static int findInventorySlotForItem(CompanionPlayer companion, String itemId, Map<String, Integer> unreserved) {
+        var inv = companion.getInventory();
+        int unres = unreserved.getOrDefault(itemId, 0);
+        for (int i = 0; i < Math.min(36, inv.items.size()); i++) {
+            ItemStack st = inv.items.get(i);
+            if (!st.isEmpty()
+                && itemId.equals(PacketEvidenceBus.itemIdOf(st))
+                && isStackUsable(st)
+                && unres >= st.getCount()) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private EquipStepResult equipIntoArmorOrOffhand(
+        ServerLevel level,
+        CompanionPlayer companion,
+        PlanStepDto step,
+        String targetItemId,
+        String targetSlot,
+        Map<String, Integer> unreserved,
+        long currentTick
+    ) {
+        if (companion.containerMenu != companion.inventoryMenu) {
+            return new EquipStepResult(
+                EquipStepKind.ERROR,
+                new TickOutcome(StepExecutionStatus.FAILED, "External container menu is open; refusing equip_item into " + targetSlot),
+                null, -1, false
+            );
+        }
+        if (!companion.inventoryMenu.getCarried().isEmpty()) {
+            return new EquipStepResult(
+                EquipStepKind.ERROR,
+                new TickOutcome(StepExecutionStatus.FAILED, "Cursor is non-empty; refusing equip_item into " + targetSlot),
+                null, -1, false
+            );
+        }
+        final int targetMenuSlot;
+        final ItemStack alreadyEquipped;
+        switch (targetSlot) {
+            case "offhand" -> {
+                targetMenuSlot = 45;
+                alreadyEquipped = companion.getOffhandItem();
+            }
+            case "head" -> {
+                targetMenuSlot = 5;
+                alreadyEquipped = companion.getItemBySlot(EquipmentSlot.HEAD);
+            }
+            case "chest" -> {
+                targetMenuSlot = 6;
+                alreadyEquipped = companion.getItemBySlot(EquipmentSlot.CHEST);
+            }
+            case "legs" -> {
+                targetMenuSlot = 7;
+                alreadyEquipped = companion.getItemBySlot(EquipmentSlot.LEGS);
+            }
+            case "feet" -> {
+                targetMenuSlot = 8;
+                alreadyEquipped = companion.getItemBySlot(EquipmentSlot.FEET);
+            }
+            default -> {
+                return new EquipStepResult(
+                    EquipStepKind.ERROR,
+                    new TickOutcome(StepExecutionStatus.FAILED, "Unsupported equip slot: " + targetSlot),
+                    null, -1, false
+                );
+            }
+        }
+        if (!alreadyEquipped.isEmpty() && targetItemId.equals(PacketEvidenceBus.itemIdOf(alreadyEquipped)) && isStackUsable(alreadyEquipped)) {
+            return new EquipStepResult(EquipStepKind.READY, null, null, -1, false);
+        }
+        int invSlot = findInventorySlotForItem(companion, targetItemId, unreserved);
+        if (invSlot < 0) {
+            return new EquipStepResult(
+                EquipStepKind.ERROR,
+                new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK, "Item " + targetItemId + " not available or reserved for slot " + targetSlot),
+                null, -1, false
+            );
+        }
+        int srcMenuSlot = invSlot < 9 ? 36 + invSlot : invSlot;
+        String conflictOpId = findConflictingSelfSwapOpId(srcMenuSlot, 0);
+        if (conflictOpId != null) {
+            return new EquipStepResult(
+                EquipStepKind.ERROR,
+                new TickOutcome(StepExecutionStatus.UNKNOWN_EFFECTS, "equip_item collides with unresolved op " + conflictOpId),
+                null, -1, false
+            );
+        }
+        MenuTransfers.MenuSnapshot before = MenuTransfers.captureAllMenuSlotCounts(companion);
+        String dimId = level != null ? AccessPolicy.dimensionIdOf(level) : AccessPolicy.DEFAULT_DIMENSION;
+        OperationJournal.OperationRecord op = journal.beginMenuClickOp(
+            stepState.activeJobId, step.id(), null, 0, 0,
+            srcMenuSlot, targetItemId, currentTick, before.slots(),
+            before.carriedItemId(), before.carriedCount(), dimId, List.of(), 0L
+        );
+        stepState.pendingSwapOpId = op.opId;
+        stepState.pendingSwapConnectionId = evidenceBus == null ? null : evidenceBus.getConnectionSessionId();
+        stepState.pendingSwapWaitStartTick = currentTick;
+        stepState.pendingSwapTargetHotbar = -1;
+        stepState.pendingSwapIsStaging = false;
+        stepState.actionIssued = true;
+        journal.markTransferClickIssued(op.opId, false);
+        journal.supersedeReconciledUseItemsOnSlots(dimId, 0, Set.of(srcMenuSlot, targetMenuSlot));
+
+        if ("offhand".equals(targetSlot)) {
+            companion.inventoryMenu.clicked(srcMenuSlot, 40, ClickType.SWAP, companion);
+        } else if (companion.inventoryMenu.getSlot(targetMenuSlot).getItem().isEmpty()) {
+            companion.inventoryMenu.clicked(srcMenuSlot, 0, ClickType.QUICK_MOVE, companion);
+        } else {
+            companion.inventoryMenu.clicked(srcMenuSlot, 0, ClickType.PICKUP, companion);
+            companion.inventoryMenu.clicked(targetMenuSlot, 0, ClickType.PICKUP, companion);
+            if (!companion.inventoryMenu.getCarried().isEmpty()) {
+                companion.inventoryMenu.clicked(srcMenuSlot, 0, ClickType.PICKUP, companion);
+            }
+        }
+        companion.inventoryMenu.broadcastChanges();
+        menuSession.invalidateSelfView();
+        MenuTransfers.MenuSnapshot after = MenuTransfers.captureAllMenuSlotCounts(companion);
+        Map<Integer, PacketEvidenceBus.SlotItemSnapshot> changedSlots = before.diffSlotsAgainst(after);
+        boolean carriedChanged = before.carriedDiffersFrom(after);
+        if (changedSlots.isEmpty() && !carriedChanged) {
+            journal.markMenuClickNoOp(op.opId, currentTick, "equip_item caused no slot change for slot " + targetSlot);
+            resetPendingSwapState();
+            stepState.actionIssued = false;
+            return new EquipStepResult(
+                EquipStepKind.ERROR,
+                new TickOutcome(StepExecutionStatus.FAILED, "Cannot equip " + targetItemId + " into slot " + targetSlot),
+                op.opId, -1, false
+            );
+        }
+        journal.markTransferClickIssued(op.opId, true);
+        journal.setMenuClickExpectedDelta(
+            op.opId, changedSlots, carriedChanged, after.carriedItemId(), after.carriedCount(), currentTick
+        );
+        OperationJournal.OperationRecord currentOp = journal.getOperation(op.opId);
+        if (currentOp != null && currentOp.settled && currentOp.effects == EffectsState.CONFIRMED) {
+            resetPendingSwapState();
+            stepState.actionIssued = false;
+            return new EquipStepResult(EquipStepKind.CONFIRMED_NOW, null, op.opId, -1, false);
+        }
+        return new EquipStepResult(
+            EquipStepKind.WAITING_SYNC,
+            new TickOutcome(StepExecutionStatus.WAITING_SYNC, "Awaiting inbound equip_item sync for slot " + targetSlot, op.opId),
+            op.opId, -1, false
+        );
+    }
+
     private TickOutcome executeEquipItem(
         ServerLevel level,
         CompanionPlayer companion,
         PlanStepDto step,
         long currentTick
     ) {
-        if (!isExactResourceId(step.itemId())) {
-            clearStep(companion);
-            return new TickOutcome(StepExecutionStatus.FAILED, "equip_item requires exact item_id");
-        }
-        String targetItemId = step.itemId().trim();
+        String rawSlot = normalizeEquipSlot(step.rawExtras().get("slot"));
         Integer explicitHotbar = step.hotbarSlot();
         if (explicitHotbar != null && (explicitHotbar < 0 || explicitHotbar > 8)) {
             clearStep(companion);
@@ -2482,17 +2817,18 @@ public final class ActionExecutor {
             }
             if (polled.staging()) {
                 return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
-                    "Staged " + targetItemId + " in main inventory; continuing equip swap", polled.opId());
+                    "Staged item in main inventory; continuing equip swap", polled.opId());
             }
-            int finalHotbar = polled.targetHotbar();
-            WorldInteractions.ActionResult sel = selectHotbarIfNeeded(companion, finalHotbar);
-            if (!sel.ok()) {
-                clearStep(companion);
-                return new TickOutcome(StepExecutionStatus.FAILED, sel.detail(), polled.opId());
+            if (polled.targetHotbar() >= 0) {
+                WorldInteractions.ActionResult sel = selectHotbarIfNeeded(companion, polled.targetHotbar());
+                if (!sel.ok()) {
+                    clearStep(companion);
+                    return new TickOutcome(StepExecutionStatus.FAILED, sel.detail(), polled.opId());
+                }
             }
             clearStep(companion);
             return new TickOutcome(StepExecutionStatus.SUCCEEDED,
-                "Equipped " + targetItemId + " in hotbar slot " + finalHotbar, polled.opId());
+                "Equipped item into " + rawSlot, polled.opId());
         }
 
         TickOutcome blocked = checkPreWriteGuard(level, companion, step);
@@ -2502,6 +2838,40 @@ public final class ActionExecutor {
         if (isStoppedSupplier.getAsBoolean()) {
             clearStep(companion);
             return new TickOutcome(StepExecutionStatus.FAILED, "Stopped before equip_item");
+        }
+
+        Map<String, Integer> unreserved = computeUnreservedInventoryCounts(companion);
+        String targetItemId = resolveEquipItemId(companion, step, unreserved, rawSlot);
+        if (targetItemId == null || targetItemId.isBlank()) {
+            clearStep(companion);
+            return new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
+                "No usable unreserved item matching " + itemLabel(step));
+        }
+        String effectiveSlot = rawSlot;
+        if ("auto".equals(rawSlot)) {
+            int invSlot = findInventorySlotForItem(companion, targetItemId, unreserved);
+            if (invSlot >= 0) {
+                ItemStack st = companion.getInventory().getItem(invSlot);
+                if (st.getItem() instanceof ArmorItem ai) {
+                    effectiveSlot = ai.getEquipmentSlot().getName();
+                } else if (st.getItem() instanceof ShieldItem) {
+                    effectiveSlot = "offhand";
+                } else {
+                    effectiveSlot = "mainhand";
+                }
+            } else {
+                effectiveSlot = "mainhand";
+            }
+        }
+        if (!"mainhand".equals(effectiveSlot)) {
+            EquipStepResult res = equipIntoArmorOrOffhand(level, companion, step, targetItemId, effectiveSlot, unreserved, currentTick);
+            if (res.kind() == EquipStepKind.WAITING_SYNC || res.kind() == EquipStepKind.ERROR) {
+                if (res.kind() == EquipStepKind.ERROR) clearStep(companion);
+                return res.outcome();
+            }
+            clearStep(companion);
+            return new TickOutcome(StepExecutionStatus.SUCCEEDED,
+                "Equipped " + targetItemId + " in slot " + effectiveSlot, res.opId());
         }
 
         EquipStepResult res = equipItemIntoHotbar(level, companion, step, targetItemId, explicitHotbar, currentTick);
@@ -2638,6 +3008,23 @@ public final class ActionExecutor {
             return new TickOutcome(StepExecutionStatus.FAILED, msg);
         }
 
+        // 2.5 Post-harvest automatic drop sweep
+        if (stepState.dropSweepPhase) {
+            int before = stepState.dropSweepCollectedCount;
+            StepExecutionStatus sweepStatus = tickDropSweep(level, companion, null, null, currentTick);
+            int delta = Math.max(0, stepState.dropSweepCollectedCount - before);
+            if (delta > 0 && stepState.harvestSession != null) {
+                stepState.harvestSession.recordCollected(delta);
+            }
+            this.lastHarvestSummary = stepState.harvestSession.summary();
+            if (sweepStatus == StepExecutionStatus.IN_PROGRESS) {
+                return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
+                    "Sweeping harvest drops; " + formatHarvestSummary(this.lastHarvestSummary));
+            }
+            String msg = formatHarvestSummary(this.lastHarvestSummary);
+            return finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, msg));
+        }
+
         // 3. Await in-flight tool self SWAP before any mining
         if (stepState.pendingSwapOpId != null) {
             EquipStepResult polled = pollPendingSelfSwap(companion, currentTick, "harvest_blocks");
@@ -2670,6 +3057,7 @@ public final class ActionExecutor {
         // 4. Continue active break session or poll active break op receipt
         if (stepState.activeOpId != null) {
             if (stepState.activeBreakSession != null && stepState.activeHarvestTargetPos != null) {
+                companion.stepFacingToward(Vec3.atCenterOf(stepState.activeHarvestTargetPos.toBlockPos()), CompanionPlayer.FacingOwner.AIM);
                 WorldInteractions.BreakTickResult res = WorldInteractions.breakBlockTick(
                     level, companion, accessPolicy, stepState.activeHarvestTargetPos, null,
                     remainingBreakBudgetSupplier.getAsInt(), isStoppedSupplier, stepState.activeBreakSession
@@ -2732,6 +3120,16 @@ public final class ActionExecutor {
             boolean sessionStopped = stepState.harvestSession.isStopped();
             int sessionMaxBlocks = stepState.harvestSession.maxBlocks();
             this.lastHarvestSummary = curSummary;
+            if (!sessionStopped && (curSummary.confirmed() >= sessionMaxBlocks || curSummary.remaining() == 0)) {
+                double sweepRadius = Math.max(4.5, Math.min(8.0, step.radius() + 2.0));
+                Vec3 originVec = Vec3.atCenterOf(origin.toBlockPos());
+                if (!isStoppedSupplier.getAsBoolean()
+                    && findNearestReachableDrop(level, companion, originVec, sweepRadius, null, null, null) != null) {
+                    startDropSweep(companion, originVec, sweepRadius, 60, currentTick, null);
+                    return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
+                        "Harvest cap reached; sweeping drops around " + origin.key());
+                }
+            }
             String msg = formatHarvestSummary(curSummary);
             clearStep(companion);
             if (sessionStopped) {
@@ -2765,6 +3163,15 @@ public final class ActionExecutor {
         }, standPos);
 
         if (selection.kind() == HarvestLoopPlanner.SelectionKind.DONE) {
+            double sweepRadius = Math.max(4.5, Math.min(8.0, step.radius() + 2.0));
+            Vec3 originVec = Vec3.atCenterOf(origin.toBlockPos());
+            if (!isStoppedSupplier.getAsBoolean()
+                && findNearestReachableDrop(level, companion, originVec, sweepRadius, null, null, null) != null) {
+                startDropSweep(companion, originVec, sweepRadius, 60, currentTick, null);
+                this.lastHarvestSummary = stepState.harvestSession.summary();
+                return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
+                    "Harvest finished; sweeping drops around " + origin.key());
+            }
             this.lastHarvestSummary = stepState.harvestSession.summary();
             String msg = formatHarvestSummary(this.lastHarvestSummary);
             clearStep(companion);
@@ -3028,6 +3435,284 @@ public final class ActionExecutor {
         return pollHarvestBreakReceipt(level, companion, currentTick);
     }
 
+    public static int countInventoryItems(CompanionPlayer companion) {
+        if (companion == null || companion.getInventory() == null) {
+            return 0;
+        }
+        int total = 0;
+        var items = companion.getInventory().items;
+        for (int i = 0; i < Math.min(36, items.size()); i++) {
+            ItemStack st = items.get(i);
+            if (st != null && !st.isEmpty()) {
+                total += st.getCount();
+            }
+        }
+        return total;
+    }
+
+    public static boolean hasFreeInventorySpace(CompanionPlayer companion, @Nullable ItemStack incoming) {
+        if (companion == null || companion.getInventory() == null) {
+            return false;
+        }
+        var items = companion.getInventory().items;
+        int maxInvStack = companion.getInventory().getMaxStackSize();
+        for (int i = 0; i < Math.min(36, items.size()); i++) {
+            ItemStack st = items.get(i);
+            if (st == null || st.isEmpty()) {
+                return true;
+            }
+            if (incoming != null && !incoming.isEmpty()
+                && st.isStackable()
+                && ItemStack.isSameItemSameTags(st, incoming)
+                && st.getCount() < Math.min(st.getMaxStackSize(), maxInvStack)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static boolean isSafeDropPosition(ServerLevel level, BlockPos pos) {
+        if (level == null || pos == null) {
+            return false;
+        }
+        if (!level.hasChunkAt(pos) || !level.hasChunkAt(pos.below())) {
+            return false;
+        }
+        if (TerrainSnapshot.isHazardBlock(level.getBlockState(pos))
+            || TerrainSnapshot.isHazardBlock(level.getBlockState(pos.below()))) {
+            return false;
+        }
+        for (int d = 1; d <= TerrainSnapshot.DEEP_VOID_DROP; d++) {
+            BlockPos below = pos.below(d);
+            if (!level.hasChunkAt(below)) {
+                return false;
+            }
+            BlockState st = level.getBlockState(below);
+            if (TerrainSnapshot.isHazardBlock(st)) {
+                return false;
+            }
+            if (!st.getCollisionShape(level, below).isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Nullable
+    public static ItemEntity findNearestReachableDrop(
+        ServerLevel level,
+        CompanionPlayer companion,
+        Vec3 center,
+        double radius,
+        @Nullable String itemFilter,
+        @Nullable String itemTagFilter,
+        @Nullable Set<UUID> skipUuids
+    ) {
+        if (level == null || companion == null || center == null || radius <= 0.0) {
+            return null;
+        }
+        String spec = (itemFilter != null && !itemFilter.isBlank()) ? itemFilter.trim()
+            : ((itemTagFilter != null && !itemTagFilter.isBlank()) ? itemTagFilter.trim() : null);
+        double vy = Math.min(radius, 4.0);
+        AABB box = new AABB(center, center).inflate(radius, vy, radius);
+        List<ItemEntity> candidates = level.getEntitiesOfClass(ItemEntity.class, box, ie -> {
+            if (ie.isRemoved() || !ie.isAlive()) return false;
+            ItemStack stack = ie.getItem();
+            if (stack.isEmpty()) return false;
+            UUID uuid = ie.getUUID();
+            if (companion.isIgnoringPickup(uuid)) return false;
+            if (skipUuids != null && skipUuids.contains(uuid)) return false;
+            if (!isSafeDropPosition(level, ie.blockPosition())) return false;
+            if (!hasFreeInventorySpace(companion, stack)) return false;
+            if (spec != null) {
+                String id = PacketEvidenceBus.itemIdOf(stack);
+                if (ItemMatcher.isTagSpec(spec)) {
+                    Set<String> tags = new HashSet<>();
+                    stack.getTags().forEach(tk -> tags.add(tk.location().toString()));
+                    if (!ItemMatcher.matches(spec, id, Map.of(id, tags))) return false;
+                } else if (!ItemMatcher.matches(spec, id, Map.of())) {
+                    return false;
+                }
+            }
+            return true;
+        });
+        ItemEntity best = null;
+        double bestDistSq = Double.POSITIVE_INFINITY;
+        Vec3 compPos = companion.position();
+        for (ItemEntity ie : candidates) {
+            double dSq = ie.position().distanceToSqr(compPos);
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                best = ie;
+            }
+        }
+        return best;
+    }
+
+    public enum DropStepKind {
+        MOVING,
+        WAITING_DELAY,
+        COLLECTED,
+        BLOCKED
+    }
+
+    public static DropStepKind stepTowardDrop(
+        ServerLevel level,
+        CompanionPlayer companion,
+        ItemEntity target,
+        PathFollower follower,
+        AccessPolicy accessPolicy
+    ) {
+        if (target == null || target.isRemoved() || !target.isAlive() || target.getItem().isEmpty()) {
+            return DropStepKind.COLLECTED;
+        }
+        if (!isSafeDropPosition(level, target.blockPosition())) {
+            return DropStepKind.BLOCKED;
+        }
+        Vec3 tPos = target.position();
+        double dist = companion.position().distanceTo(tPos);
+        companion.stepFacingToward(tPos.add(0.0, 0.25, 0.0), CompanionPlayer.FacingOwner.MOVEMENT);
+        if (dist <= 0.7) {
+            companion.releaseAutonomousMovement();
+            if (!target.hasPickUpDelay()) {
+                target.playerTouch(companion);
+                if (target.isRemoved() || target.getItem().isEmpty()) {
+                    return DropStepKind.COLLECTED;
+                }
+            }
+            return DropStepKind.WAITING_DELAY;
+        }
+        PathFollower.FollowStatus fs = follower.startOrContinue(
+            level, companion, BlockPosDto.from(target.blockPosition()), 0.5, true, accessPolicy
+        );
+        if (fs == PathFollower.FollowStatus.BLOCKED) {
+            follower.reset();
+            return DropStepKind.BLOCKED;
+        }
+        if (fs == PathFollower.FollowStatus.ARRIVED && dist <= 1.6) {
+            Vec3 delta = tPos.subtract(companion.position());
+            double horiz = Math.hypot(delta.x, delta.z);
+            if (horiz > 0.05) {
+                companion.setMovementMotion(
+                    (delta.x / horiz) * 0.25,
+                    (delta.z / horiz) * 0.25,
+                    false, false, false, false, false, false
+                );
+            }
+            return DropStepKind.MOVING;
+        }
+        return DropStepKind.MOVING;
+    }
+
+    private void startDropSweep(
+        CompanionPlayer companion,
+        Vec3 center,
+        double radius,
+        int maxTicks,
+        long currentTick,
+        @Nullable String preservedOpId
+    ) {
+        stepState.dropSweepPhase = true;
+        stepState.dropSweepCenter = center;
+        stepState.dropSweepRadius = radius;
+        stepState.dropSweepStartTick = currentTick;
+        stepState.dropSweepMaxTicks = Math.max(10, maxTicks);
+        stepState.dropSweepOpId = preservedOpId;
+        stepState.dropSweepTargetUuid = null;
+        stepState.dropSweepLastInvCount = countInventoryItems(companion);
+        stepState.dropSweepCollectedCount = 0;
+        stepState.dropSweepSkippedUuids.clear();
+        pathFollower.reset();
+    }
+
+    private StepExecutionStatus tickDropSweep(
+        ServerLevel level,
+        CompanionPlayer companion,
+        @Nullable String itemFilter,
+        @Nullable String itemTagFilter,
+        long currentTick
+    ) {
+        int curInv = countInventoryItems(companion);
+        if (curInv > stepState.dropSweepLastInvCount) {
+            stepState.dropSweepCollectedCount += (curInv - stepState.dropSweepLastInvCount);
+        }
+        stepState.dropSweepLastInvCount = curInv;
+
+        if (isStoppedSupplier.getAsBoolean()
+            || currentTick - stepState.dropSweepStartTick >= stepState.dropSweepMaxTicks) {
+            return StepExecutionStatus.SUCCEEDED;
+        }
+        if (!hasFreeInventorySpace(companion, null)) {
+            return StepExecutionStatus.SUCCEEDED;
+        }
+        Vec3 center = stepState.dropSweepCenter != null ? stepState.dropSweepCenter : companion.position();
+        ItemEntity target = null;
+        if (stepState.dropSweepTargetUuid != null) {
+            Entity existing = level.getEntity(stepState.dropSweepTargetUuid);
+            if (existing instanceof ItemEntity ie && !ie.isRemoved() && ie.isAlive() && !ie.getItem().isEmpty()
+                && !companion.isIgnoringPickup(ie.getUUID())
+                && isSafeDropPosition(level, ie.blockPosition())
+                && hasFreeInventorySpace(companion, ie.getItem())) {
+                target = ie;
+            } else {
+                stepState.dropSweepTargetUuid = null;
+            }
+        }
+        if (target == null) {
+            target = findNearestReachableDrop(
+                level, companion, center, stepState.dropSweepRadius,
+                itemFilter, itemTagFilter, stepState.dropSweepSkippedUuids
+            );
+            if (target == null) {
+                return StepExecutionStatus.SUCCEEDED;
+            }
+            stepState.dropSweepTargetUuid = target.getUUID();
+        }
+        DropStepKind kind = stepTowardDrop(level, companion, target, pathFollower, accessPolicy);
+        if (kind == DropStepKind.BLOCKED) {
+            stepState.dropSweepSkippedUuids.add(target.getUUID());
+            stepState.dropSweepTargetUuid = null;
+            if (stepState.dropSweepSkippedUuids.size() >= 16) {
+                return StepExecutionStatus.SUCCEEDED;
+            }
+        } else if (kind == DropStepKind.COLLECTED) {
+            int afterInv = countInventoryItems(companion);
+            if (afterInv > stepState.dropSweepLastInvCount) {
+                stepState.dropSweepCollectedCount += (afterInv - stepState.dropSweepLastInvCount);
+            }
+            stepState.dropSweepLastInvCount = afterInv;
+            stepState.dropSweepTargetUuid = null;
+        }
+        return StepExecutionStatus.IN_PROGRESS;
+    }
+
+    private TickOutcome executeCollectDrops(
+        ServerLevel level,
+        CompanionPlayer companion,
+        PlanStepDto step,
+        long currentTick
+    ) {
+        if (isStoppedSupplier.getAsBoolean()) {
+            return finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Stopped during collect_drops"));
+        }
+        if (!stepState.dropSweepPhase) {
+            Vec3 center = step.targetPos() != null
+                ? Vec3.atCenterOf(step.targetPos().toBlockPos())
+                : companion.position();
+            double radius = step.radius() != null ? Math.max(1, Math.min(16, step.radius())) : 6.0;
+            int maxTicks = step.maxWaitTicks() != null ? Math.max(1, Math.min(400, step.maxWaitTicks())) : 100;
+            startDropSweep(companion, center, radius, maxTicks, currentTick, null);
+        }
+        StepExecutionStatus st = tickDropSweep(level, companion, step.itemId(), step.itemTag(), currentTick);
+        if (st == StepExecutionStatus.IN_PROGRESS) {
+            return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
+                "Collecting nearby drops (collected=" + stepState.dropSweepCollectedCount + ")");
+        }
+        int collected = stepState.dropSweepCollectedCount;
+        return finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED,
+            "Collected " + collected + " dropped item(s)"));
+    }
+
     private TickOutcome executeUseItem(
         ServerLevel level,
         CompanionPlayer companion,
@@ -3150,6 +3835,14 @@ public final class ActionExecutor {
                 clearStep(companion);
                 return new TickOutcome(StepExecutionStatus.FAILED, "Stopped before craft");
             }
+            if (shouldAutoApproach(step) && step.targetPos() != null) {
+                TickOutcome approachOutcome = maybeRunAtomicApproach(
+                    level, companion, step, step.targetPos(), TargetReachPolicy.ActionKind.CONTAINER, null, null
+                );
+                if (approachOutcome != null) {
+                    return approachOutcome;
+                }
+            }
             Map<String, Integer> unreservedCounts = computeAvailableCountsForJob(
                 CraftingAndSmelting.countInventoryByItem(companion)
             );
@@ -3162,8 +3855,21 @@ public final class ActionExecutor {
                 recordOpenContainer(prepared.workstationPos(), level, companion);
             }
             if (!prepared.ready()) {
+                if (shouldAutoApproach(step) && prepared.workstationPos() != null
+                    && isOutOfReachOrLosFailure(prepared.detail())) {
+                    TickOutcome approachOutcome = maybeRunAtomicApproach(
+                        level, companion, step, prepared.workstationPos(), TargetReachPolicy.ActionKind.CONTAINER, null, null
+                    );
+                    if (approachOutcome != null) {
+                        return approachOutcome;
+                    }
+                }
                 clearStep(companion);
                 return new TickOutcome(mapCraftStatus(prepared.status()), prepared.detail(), null);
+            }
+            companion.releaseAutonomousMovement();
+            if (prepared.workstationPos() != null) {
+                companion.stepFacingToward(Vec3.atCenterOf(prepared.workstationPos().toBlockPos()), CompanionPlayer.FacingOwner.AIM);
             }
             if (!prepared.usesInventory2x2() && !isOpenMenuAuthorizedForClick(level, companion, prepared.workstationPos(), 0L)) {
                 closeOpenContainer(companion);
@@ -3232,6 +3938,14 @@ public final class ActionExecutor {
                 clearStep(companion);
                 return new TickOutcome(StepExecutionStatus.FAILED, "Stopped before smelt");
             }
+            if (shouldAutoApproach(step) && step.targetPos() != null) {
+                TickOutcome approachOutcome = maybeRunAtomicApproach(
+                    level, companion, step, step.targetPos(), TargetReachPolicy.ActionKind.CONTAINER, null, null
+                );
+                if (approachOutcome != null) {
+                    return approachOutcome;
+                }
+            }
             Map<String, Integer> unreservedCounts = computeAvailableCountsForJob(
                 CraftingAndSmelting.countInventoryByItem(companion)
             );
@@ -3246,8 +3960,21 @@ public final class ActionExecutor {
                 stepState.activeSmeltPos = prepared.workstationPos();
             }
             if (!prepared.ready()) {
+                if (shouldAutoApproach(step) && prepared.workstationPos() != null
+                    && isOutOfReachOrLosFailure(prepared.detail())) {
+                    TickOutcome approachOutcome = maybeRunAtomicApproach(
+                        level, companion, step, prepared.workstationPos(), TargetReachPolicy.ActionKind.CONTAINER, null, null
+                    );
+                    if (approachOutcome != null) {
+                        return approachOutcome;
+                    }
+                }
                 clearStep(companion);
                 return new TickOutcome(mapCraftStatus(prepared.status()), prepared.detail(), null);
+            }
+            companion.releaseAutonomousMovement();
+            if (prepared.workstationPos() != null) {
+                companion.stepFacingToward(Vec3.atCenterOf(prepared.workstationPos().toBlockPos()), CompanionPlayer.FacingOwner.AIM);
             }
             if (!isOpenMenuAuthorizedForClick(level, companion, prepared.workstationPos(), 0L)) {
                 closeOpenContainer(companion);
@@ -3316,31 +4043,27 @@ public final class ActionExecutor {
                 load.afterSnapshot().carriedItemId(), load.afterSnapshot().carriedCount(), currentTick
             );
             stepState.smeltPhase = "await_load_sync";
-            return new TickOutcome(StepExecutionStatus.WAITING_SYNC, "Awaiting inbound smelt_load sync", op.opId);
+            TickOutcome immediate = pollMenuDeltaReceipt(companion, currentTick, "smelt_load");
+            if (immediate.status() == StepExecutionStatus.SUCCEEDED) {
+                return handleSmeltLoadConfirmed(companion, currentTick, immediate.opId());
+            }
+            return immediate.status() == StepExecutionStatus.WAITING_SYNC
+                ? new TickOutcome(StepExecutionStatus.WAITING_SYNC, "Awaiting inbound smelt_load sync", op.opId)
+                : immediate;
         }
 
         if ("await_load_sync".equals(stepState.smeltPhase)) {
             TickOutcome sync = pollMenuDeltaReceipt(companion, currentTick, "smelt_load");
             if (sync.status() == StepExecutionStatus.SUCCEEDED) {
-                long currentMenuGen = evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L;
-                CraftingAndSmelting.FurnaceStatusSnapshot postLoad = CraftingAndSmelting.inspectFurnace(
-                    companion, evidenceBus, currentMenuGen
-                );
-                if (postLoad != null && postLoad.inputCount() == 0 && postLoad.resultCount() == 0 && !postLoad.isLit()) {
-                    clearStep(companion);
-                    return new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
-                        "Furnace load confirmed with no input remaining", sync.opId());
-                }
-                stepState.activeOpId = null;
-                stepState.actionIssued = false;
-                stepState.smeltPhase = "cooking";
-                stepState.smeltWaitStartTick = currentTick;
-                return new TickOutcome(StepExecutionStatus.WAITING_FURNACE, "Furnace loaded; waiting for cooking completion", sync.opId());
+                return handleSmeltLoadConfirmed(companion, currentTick, sync.opId());
             }
             return sync;
         }
 
         if ("cooking".equals(stepState.smeltPhase)) {
+            if (companion != null && stepState.activeSmeltPos != null) {
+                companion.stepFacingToward(Vec3.atCenterOf(stepState.activeSmeltPos.toBlockPos()), CompanionPlayer.FacingOwner.AIM);
+            }
             if (isStoppedSupplier.getAsBoolean()) {
                 clearStep(companion);
                 return new TickOutcome(StepExecutionStatus.FAILED, "Stopped while waiting on furnace");
@@ -3404,22 +4127,53 @@ public final class ActionExecutor {
         // await_collect_sync
         TickOutcome sync = pollMenuDeltaReceipt(companion, currentTick, "smelt_collect");
         if (sync.status() == StepExecutionStatus.SUCCEEDED) {
-            String opId = sync.opId();
-            OperationJournal.OperationRecord settledOp = opId != null ? journal.getOperation(opId) : null;
-            int remainingNeeded = Math.max(0, requestedCount - stepState.smeltCollectedTotal);
-            int confirmedDelta = computeConfirmedSmeltCollectDelta(
-                settledOp, stepState.expectedSmeltOutputItemId, remainingNeeded > 0 ? remainingNeeded : requestedCount
-            );
-            int totalCollected = stepState.smeltCollectedTotal + confirmedDelta;
-            clearStep(companion);
-            if (!allowPartial && totalCollected < requestedCount) {
-                return new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
-                    "Smelted only " + totalCollected + "/" + requestedCount, opId);
-            }
-            return new TickOutcome(StepExecutionStatus.SUCCEEDED,
-                "Confirmed smelt collect of " + totalCollected + " item(s)", opId);
+            return handleSmeltCollectConfirmed(companion, requestedCount, allowPartial, sync.opId());
         }
         return sync;
+    }
+
+    private TickOutcome handleSmeltLoadConfirmed(CompanionPlayer companion, long currentTick, @Nullable String opId) {
+        long currentMenuGen = evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L;
+        CraftingAndSmelting.FurnaceStatusSnapshot postLoad = CraftingAndSmelting.inspectFurnace(
+            companion, evidenceBus, currentMenuGen
+        );
+        if (postLoad != null && postLoad.inputCount() == 0 && postLoad.resultCount() == 0 && !postLoad.isLit()) {
+            clearStep(companion);
+            return new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
+                "Furnace load confirmed with no input remaining", opId);
+        }
+        stepState.activeOpId = null;
+        stepState.actionIssued = false;
+        stepState.smeltPhase = "cooking";
+        stepState.smeltWaitStartTick = currentTick;
+        return new TickOutcome(StepExecutionStatus.WAITING_FURNACE, "Furnace loaded; waiting for cooking completion", opId);
+    }
+
+    private TickOutcome handleSmeltCollectConfirmed(
+        CompanionPlayer companion,
+        int requestedCount,
+        boolean allowPartial,
+        @Nullable String opId
+    ) {
+        OperationJournal.OperationRecord settledOp = opId != null ? journal.getOperation(opId) : null;
+        int remainingNeeded = Math.max(0, requestedCount - stepState.smeltCollectedTotal);
+        int confirmedDelta = computeConfirmedSmeltCollectDelta(
+            settledOp, stepState.expectedSmeltOutputItemId, remainingNeeded > 0 ? remainingNeeded : requestedCount
+        );
+        int totalCollected = stepState.smeltCollectedTotal + confirmedDelta;
+        clearStep(companion);
+        if (!allowPartial && totalCollected < requestedCount) {
+            return new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
+                "Smelted only " + totalCollected + "/" + requestedCount, opId);
+        }
+        return new TickOutcome(StepExecutionStatus.SUCCEEDED,
+            "Confirmed smelt collect of " + totalCollected + " item(s)", opId);
+    }
+
+    private static boolean isOutOfReachOrLosFailure(@Nullable String detail) {
+        if (detail == null || detail.isBlank()) return false;
+        String d = detail.toLowerCase(Locale.ROOT);
+        return d.contains("reach") || d.contains("far") || d.contains("distance") || d.contains("line of sight");
     }
 
     private TickOutcome issueSmeltCollect(
@@ -3520,7 +4274,18 @@ public final class ActionExecutor {
             collect.afterSnapshot().carriedItemId(), collect.afterSnapshot().carriedCount(), currentTick
         );
         stepState.smeltPhase = "await_collect_sync";
-        return new TickOutcome(StepExecutionStatus.WAITING_SYNC, "Awaiting inbound smelt_collect sync", op.opId);
+        TickOutcome immediate = pollMenuDeltaReceipt(companion, currentTick, "smelt_collect");
+        if (immediate.status() == StepExecutionStatus.SUCCEEDED) {
+            return handleSmeltCollectConfirmed(
+                companion,
+                step.count() != null ? step.count() : 1,
+                PlanEngine.shouldAllowPartial(step),
+                immediate.opId()
+            );
+        }
+        return immediate.status() == StepExecutionStatus.WAITING_SYNC
+            ? new TickOutcome(StepExecutionStatus.WAITING_SYNC, "Awaiting inbound smelt_collect sync", op.opId)
+            : immediate;
     }
 
     private TickOutcome executeEat(
@@ -3627,6 +4392,58 @@ public final class ActionExecutor {
         return new TickOutcome(StepExecutionStatus.WAITING_SYNC, "Awaiting inbound eat slot and health/food sync");
     }
 
+    @Nullable
+    private TickOutcome maybeAutoEquipBestMeleeWeapon(
+        ServerLevel level,
+        CompanionPlayer companion,
+        PlanStepDto step,
+        long currentTick
+    ) {
+        var inv = companion.getInventory();
+        Map<String, Integer> unreserved = computeUnreservedInventoryCounts(companion);
+        int selected = inv.selected;
+        int bestSlot = -1;
+        double bestScore = -1.0;
+        for (int slot = 0; slot < Math.min(36, inv.items.size()); slot++) {
+            ItemStack st = inv.items.get(slot);
+            if (st.isEmpty() || !isStackUsable(st)) continue;
+            String id = PacketEvidenceBus.itemIdOf(st);
+            int unres = unreserved.getOrDefault(id, 0);
+            boolean needsSwap = slot >= 9;
+            if (unres <= 0 || (needsSwap && unres < st.getCount())) continue;
+            double dmg = 1.0;
+            for (AttributeModifier mod : st.getAttributeModifiers(EquipmentSlot.MAINHAND).get(Attributes.ATTACK_DAMAGE)) {
+                if (mod.getOperation() == AttributeModifier.Operation.ADDITION) {
+                    dmg += mod.getAmount();
+                }
+            }
+            if (dmg <= 1.0 && !(st.getItem() instanceof SwordItem)) continue;
+            double score = dmg * 100.0 + (st.getItem() instanceof SwordItem ? 10.0 : 0.0) + (slot == selected ? 2.0 : (slot < 9 ? 1.0 : 0.0));
+            if (score > bestScore) {
+                bestScore = score;
+                bestSlot = slot;
+            }
+        }
+        if (bestSlot < 0 || bestSlot == selected) {
+            return null;
+        }
+        if (bestSlot < 9) {
+            WorldInteractions.ActionResult sel = selectHotbarIfNeeded(companion, bestSlot);
+            return sel.ok() ? null : new TickOutcome(StepExecutionStatus.FAILED, sel.detail());
+        }
+        int targetHotbar = selected;
+        EquipStepResult swap = startSelfSwap(level, companion, step.id(), bestSlot, targetHotbar, currentTick, false);
+        if (swap.kind() == EquipStepKind.ERROR || swap.kind() == EquipStepKind.WAITING_SYNC) {
+            if (swap.kind() == EquipStepKind.ERROR) clearStep(companion);
+            return swap.outcome();
+        }
+        if (swap.kind() == EquipStepKind.CONFIRMED_NOW) {
+            selectHotbarIfNeeded(companion, targetHotbar);
+            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Equipped melee weapon for attack_entity", swap.opId());
+        }
+        return null;
+    }
+
     private TickOutcome executeAttackEntity(
         ServerLevel level,
         CompanionPlayer companion,
@@ -3634,6 +4451,11 @@ public final class ActionExecutor {
         PlanStepDto step,
         long currentTick
     ) {
+        if (stepState.pendingSwapOpId != null) {
+            return handlePendingSwapForAtomicModifier(companion, currentTick, "attack_entity");
+        }
+        long maxCombatTicks = step.maxWaitTicks() != null ? Math.max(20, step.maxWaitTicks()) : 200L;
+        int maxHits = (step.count() != null && step.count() > 0) ? step.count() : Integer.MAX_VALUE;
         if (!stepState.actionIssued) {
             TickOutcome blocked = checkPreWriteGuard(level, companion, step);
             if (blocked != null) {
@@ -3643,18 +4465,50 @@ public final class ActionExecutor {
                 clearStep(companion);
                 return new TickOutcome(StepExecutionStatus.FAILED, "Stopped before attack_entity");
             }
+            String uuidFilter = stepState.combatTargetUuid != null ? stepState.combatTargetUuid.toString() : step.entityUuid();
             double reach = step.range() != null ? step.range() : EntityAndSurvivalInteractions.DEFAULT_ATTACK_REACH;
             EntityAndSurvivalInteractions.EntityCheckResult check = EntityAndSurvivalInteractions.checkAttackPreconditions(
-                level, companion, accessPolicy, boundOwner, step.entityUuid(), step.entityType(), reach
+                level, companion, accessPolicy, boundOwner, uuidFilter, step.entityType(), reach
             );
-            if (check.status() == EntityAndSurvivalInteractions.Status.IN_PROGRESS) {
-                return new TickOutcome(StepExecutionStatus.IN_PROGRESS, check.detail());
-            }
-            if (!check.ok()) {
+            if (!check.ok() && check.status() != EntityAndSurvivalInteractions.Status.IN_PROGRESS) {
+                if (stepState.combatHitsIssued > 0 && check.detail().contains("not found")) {
+                    return finishStep(
+                        companion,
+                        new TickOutcome(StepExecutionStatus.SUCCEEDED, "Target defeated after " + stepState.combatHitsIssued + " hit(s)")
+                    );
+                }
+                if (shouldAutoApproach(step) && isOutOfReachOrLosFailure(check.detail())) {
+                    Entity target = EntityAndSurvivalInteractions.resolveTargetEntity(
+                        level, companion, uuidFilter, step.entityType(), 16.0
+                    );
+                    if (target != null && target.isAlive() && !target.isRemoved()) {
+                        stepState.combatTargetUuid = target.getUUID();
+                        TickOutcome approachOutcome = maybeApproachPos(
+                            level, companion, step, BlockPosDto.from(target.blockPosition()),
+                            Math.max(1.5, reach - 0.5), "attack_entity"
+                        );
+                        if (approachOutcome != null) {
+                            return approachOutcome;
+                        }
+                        return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Approached attack target");
+                    }
+                }
                 clearStep(companion);
                 return new TickOutcome(mapEntityStatus(check.status()), check.detail());
             }
+            if (check.status() == EntityAndSurvivalInteractions.Status.IN_PROGRESS) {
+                if (check.entity() != null) {
+                    companion.stepFacingToward(check.entity().getBoundingBox().getCenter(), CompanionPlayer.FacingOwner.AIM);
+                }
+                return new TickOutcome(StepExecutionStatus.IN_PROGRESS, check.detail());
+            }
             Entity target = check.entity();
+            stepState.combatTargetUuid = target.getUUID();
+            TickOutcome weaponSwap = maybeAutoEquipBestMeleeWeapon(level, companion, step, currentTick);
+            if (weaponSwap != null) {
+                return weaponSwap;
+            }
+            companion.releaseAutonomousMovement();
             String dimId = level.dimension().location().toString();
             OperationJournal.OperationRecord op = journal.beginAttackEntityOp(
                 stepState.activeJobId, step.id(), dimId, target.getId(), target.getUUID(),
@@ -3672,10 +4526,34 @@ public final class ActionExecutor {
                 clearStep(companion);
                 return new TickOutcome(mapEntityStatus(res.status()), res.detail(), opId);
             }
+            stepState.combatHitsIssued++;
             journal.markTransferClickIssued(op.opId, true);
         }
 
-        return awaitSimpleReceipt(companion, currentTick, "attack_entity", "damage packet");
+        TickOutcome res = awaitSimpleReceipt(companion, currentTick, "attack_entity", "damage packet", false);
+        if (res.status() == StepExecutionStatus.SUCCEEDED) {
+            if (stepState.combatTargetUuid != null) {
+                Entity target = level.getEntity(stepState.combatTargetUuid);
+                boolean goneOrDead = target == null || !target.isAlive() || target.isRemoved();
+                boolean fled = !goneOrDead && target.distanceTo(companion) > 20.0;
+                if (!goneOrDead && !fled && stepState.combatHitsIssued < maxHits
+                    && (currentTick - stepState.stepDispatchedTick) < maxCombatTicks
+                    && !isStoppedSupplier.getAsBoolean()) {
+                    stepState.actionIssued = false;
+                    stepState.activeOpId = null;
+                    stepState.waitStartTick = -1L;
+                    return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
+                        "Continuing combat (hits=" + stepState.combatHitsIssued + ")", res.opId());
+                }
+                String msg = goneOrDead
+                    ? "Target defeated after " + stepState.combatHitsIssued + " hit(s)"
+                    : (fled ? "Target fled after " + stepState.combatHitsIssued + " hit(s)"
+                        : "Attack finished after " + stepState.combatHitsIssued + " hit(s)");
+                return finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, msg, res.opId()));
+            }
+            return finishStep(companion, res);
+        }
+        return res;
     }
 
     private TickOutcome executeUseEntity(
@@ -3703,9 +4581,25 @@ public final class ActionExecutor {
                 level, companion, accessPolicy, step.entityUuid(), step.entityType(), reach, false
             );
             if (!check.ok()) {
+                if (shouldAutoApproach(step) && isOutOfReachOrLosFailure(check.detail())) {
+                    Entity target = EntityAndSurvivalInteractions.resolveTargetEntity(
+                        level, companion, step.entityUuid(), step.entityType(), 16.0
+                    );
+                    if (target != null && target.isAlive() && !target.isRemoved()) {
+                        TickOutcome approachOutcome = maybeApproachPos(
+                            level, companion, step, BlockPosDto.from(target.blockPosition()),
+                            Math.max(1.5, reach - 0.5), "use_entity"
+                        );
+                        if (approachOutcome != null) {
+                            return approachOutcome;
+                        }
+                        return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Approached use_entity target");
+                    }
+                }
                 clearStep(companion);
                 return new TickOutcome(mapEntityStatus(check.status()), check.detail());
             }
+            companion.releaseAutonomousMovement();
             Entity target = check.entity();
             ItemStack held = companion.getItemInHand(hand);
             int menuSlot = (hand == InteractionHand.OFF_HAND) ? 45 : (36 + companion.getInventory().selected);
@@ -3766,6 +4660,16 @@ public final class ActionExecutor {
                 clearStep(companion);
                 return new TickOutcome(StepExecutionStatus.FAILED, "Stopped before sleep");
             }
+            if (shouldAutoApproach(step) && step.targetPos() != null) {
+                double dist = companion.position().distanceTo(Vec3.atCenterOf(step.targetPos().toBlockPos()));
+                if (dist > 3.5) {
+                    TickOutcome approachOutcome = maybeApproachPos(level, companion, step, step.targetPos(), 2.5, "sleep");
+                    if (approachOutcome != null) {
+                        return approachOutcome;
+                    }
+                }
+            }
+            companion.releaseAutonomousMovement();
             stepState.sleepMaxWaitTicks = step.maxWaitTicks() != null ? step.maxWaitTicks() : 0;
             String dimId = level.dimension().location().toString();
             final String[] createdOpId = {null};
@@ -3851,9 +4755,24 @@ public final class ActionExecutor {
                 level, companion, accessPolicy, step.entityUuid(), step.entityType(), reach, true
             );
             if (!check.ok()) {
+                if (shouldAutoApproach(step) && isOutOfReachOrLosFailure(check.detail())) {
+                    Entity target = EntityAndSurvivalInteractions.resolveTargetEntity(
+                        level, companion, step.entityUuid(), step.entityType(), 16.0
+                    );
+                    if (target != null && target.isAlive() && !target.isRemoved()) {
+                        TickOutcome approachOutcome = maybeApproachPos(
+                            level, companion, step, BlockPosDto.from(target.blockPosition()), 2.5, "mount_entity"
+                        );
+                        if (approachOutcome != null) {
+                            return approachOutcome;
+                        }
+                        return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Approached mount_entity target");
+                    }
+                }
                 clearStep(companion);
                 return new TickOutcome(mapEntityStatus(check.status()), check.detail());
             }
+            companion.releaseAutonomousMovement();
             Entity target = check.entity();
             companion.setShiftKeyDown(false);
             String dimId = level.dimension().location().toString();
@@ -4058,13 +4977,21 @@ public final class ActionExecutor {
     }
 
     private TickOutcome awaitSimpleReceipt(CompanionPlayer companion, long currentTick, String label, String expectedPacket) {
+        return awaitSimpleReceipt(companion, currentTick, label, expectedPacket, true);
+    }
+
+    private TickOutcome awaitSimpleReceipt(
+        CompanionPlayer companion, long currentTick, String label, String expectedPacket, boolean clearOnSuccess
+    ) {
         OperationJournal.OperationRecord op = journal.getOperation(stepState.activeOpId);
         if (op == null) {
             clearStep(companion);
             return new TickOutcome(StepExecutionStatus.FAILED, label + " operation record missing");
         }
         if (op.settled && op.effects == EffectsState.CONFIRMED) {
-            clearStep(companion);
+            if (clearOnSuccess) {
+                clearStep(companion);
+            }
             return new TickOutcome(StepExecutionStatus.SUCCEEDED, op.detail, op.opId);
         }
         if (currentTick - stepState.waitStartTick >= 30) {
@@ -4098,6 +5025,10 @@ public final class ActionExecutor {
     }
 
     private TickOutcome awaitBlockReceipt(CompanionPlayer companion, long currentTick, String label) {
+        return awaitBlockReceipt(companion, currentTick, label, true);
+    }
+
+    private TickOutcome awaitBlockReceipt(CompanionPlayer companion, long currentTick, String label, boolean clearOnSuccess) {
         BlockWriteRunner.PollResult poll = BlockWriteRunner.pollBlockReceipt(
             journal, stepState.activeOpId, currentTick - stepState.waitStartTick, 30L, currentTick,
             "Timed out waiting for inbound block update packet"
@@ -4107,7 +5038,9 @@ public final class ActionExecutor {
             return new TickOutcome(StepExecutionStatus.FAILED, label + " operation record missing");
         }
         if (poll.status() == BlockWriteRunner.PollStatus.CONFIRMED && poll.op() != null) {
-            clearStep(companion);
+            if (clearOnSuccess) {
+                clearStep(companion);
+            }
             return new TickOutcome(StepExecutionStatus.SUCCEEDED, poll.op().detail, poll.op().opId);
         }
         if (poll.status() == BlockWriteRunner.PollStatus.TIMED_OUT_UNKNOWN) {
@@ -4224,8 +5157,13 @@ public final class ActionExecutor {
             stepState.actionIssued = true;
             stepState.waitStartTick = currentTick;
 
-            int dropped = dropMatchingItemsFromCompanion(companion, itemId, allocCount,
-                companion.position().add(companion.getLookAngle().scale(1.5)), op.opId);
+            Vec3 dropTarget = companion.position().add(companion.getLookAngle().scale(1.5));
+            companion.releaseAutonomousMovement();
+            companion.stepFacingToward(dropTarget, CompanionPlayer.FacingOwner.DROP);
+            int dropped = dropMatchingItemsFromCompanion(companion, itemId, allocCount, dropTarget, op.opId);
+            if (dropped > 0) {
+                companion.swing(InteractionHand.MAIN_HAND, true);
+            }
             if (dropped <= 0) {
                 journal.markTransferNothingAvailable(op.opId, currentTick);
                 stepState.pendingAllocationIndex++;
@@ -4374,6 +5312,9 @@ public final class ActionExecutor {
             stepState.waitStartTick = currentTick;
 
             int actualDropped = dropMatchingItemsFromCompanion(companion, itemId, allocCount, boundOwner.position(), op.opId);
+            if (actualDropped > 0) {
+                companion.swing(InteractionHand.MAIN_HAND, true);
+            }
             companion.inventoryMenu.broadcastChanges();
             if (actualDropped <= 0) {
                 journal.markDeliveryUnconfirmed(op.opId, currentTick, "Companion carried 0 " + itemId + " to deliver", false);
@@ -4570,6 +5511,21 @@ public final class ActionExecutor {
         server.getPlayerList().broadcastSystemMessage(
             Component.literal("<" + companion.getGameProfile().getName() + "> " + text), false
         );
+        Consumer<SpeakEvent> listener = this.speakListener;
+        if (listener != null && !text.isBlank()) {
+            Object rawEmotion = step.rawExtras().get("emotion");
+            String emotion = rawEmotion != null ? String.valueOf(rawEmotion).trim() : null;
+            if (emotion != null && emotion.isEmpty()) emotion = null;
+            double intensity = 1.0;
+            Object rawInt = step.rawExtras().get("intensity");
+            if (rawInt instanceof Number num && Double.isFinite(num.doubleValue())) {
+                intensity = Math.max(0.0, Math.min(1.0, num.doubleValue()));
+            }
+            try {
+                listener.accept(new SpeakEvent(text, emotion, intensity));
+            } catch (Exception ignored) {
+            }
+        }
         clearStep(companion);
         return new TickOutcome(StepExecutionStatus.SUCCEEDED, "Sent chat message");
     }

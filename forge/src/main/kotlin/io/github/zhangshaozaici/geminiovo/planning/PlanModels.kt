@@ -77,7 +77,11 @@ data class PlanTickInput @JvmOverloads constructor(
     val lastEventTags: Set<String> = emptySet(),
     val recentStepOutputs: Map<String, Map<String, String>> = emptyMap(),
     val suspendedReceiptOpId: String? = null,
-    val preemptionPending: Boolean = false
+    val preemptionPending: Boolean = false,
+    val freeInventorySlots: Int = 36,
+    val mainHandDurabilityRatio: Float = 1f,
+    val health: Float = companionHealth,
+    val foodLevel: Int = companionFood
 )
 
 /**

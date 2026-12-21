@@ -120,7 +120,7 @@ public final class LocalMcpEndpoint {
         }
         boundPort = httpServer.getAddress().getPort();
 
-        executor = Executors.newFixedThreadPool(4, r -> {
+        executor = Executors.newFixedThreadPool(16, r -> {
             Thread t = new Thread(r, "geminiovo-mcp-http");
             t.setDaemon(true);
             return t;
@@ -434,9 +434,46 @@ public final class LocalMcpEndpoint {
     private static Map<String, Object> jsonRpcToolResult(JsonElement idEl, Map<String, Object> payload, boolean isError) {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("structuredContent", payload);
-        result.put("content", List.of(Map.of("type", "text", "text", GSON.toJson(payload))));
+        result.put("content", List.of(Map.of("type", "text", "text", summarizePayload(payload))));
         result.put("isError", isError);
         return jsonRpcResult(idEl, result);
+    }
+
+    private static String summarizePayload(Map<String, Object> payload) {
+        if (payload == null || payload.isEmpty()) {
+            return "ok";
+        }
+        boolean ok = !Boolean.FALSE.equals(payload.get("ok"));
+        StringBuilder sb = new StringBuilder(64);
+        if (!ok) {
+            Object code = payload.get("error_code");
+            Object msg = payload.get("message");
+            sb.append(code != null ? code : "ERROR");
+            if (msg != null) {
+                sb.append(": ").append(msg);
+            }
+        } else {
+            sb.append("ok");
+            appendBrief(sb, payload, "status");
+            appendBrief(sb, payload, "job_id");
+            appendBrief(sb, payload, "stopped");
+            appendBrief(sb, payload, "cursor");
+            Object events = payload.get("events");
+            if (events instanceof java.util.Collection<?> c) {
+                sb.append(" events=").append(c.size());
+            }
+            appendBrief(sb, payload, "tool");
+            appendBrief(sb, payload, "text");
+        }
+        String summary = sb.toString().replace('\n', ' ').replace('\r', ' ');
+        return summary.length() > 160 ? summary.substring(0, 157) + "..." : summary;
+    }
+
+    private static void appendBrief(StringBuilder sb, Map<String, Object> payload, String key) {
+        Object val = payload.get(key);
+        if (val != null) {
+            sb.append(' ').append(key).append('=').append(val);
+        }
     }
 
     private static Map<String, Object> jsonRpcError(JsonElement idEl, int code, String message, String errorCode) {

@@ -538,4 +538,36 @@ class CompanionStoreTest {
         assertFalse(store.syncProtectionsFrom(policy), "Identical protections must compare Set vs Set and skip dirtying")
         assertFalse(store.isDirty)
     }
+
+    @Test
+    fun `ServerRuntime sync flush gate only flushes on stop lock change or new unresolved op`() {
+        val prevIds = setOf("op-1")
+        assertFalse(io.github.zhangshaozaici.geminiovo.runtime.ServerRuntime.shouldFlushSynchronously(false, 1L, prevIds, false, 1L, prevIds))
+        assertFalse(io.github.zhangshaozaici.geminiovo.runtime.ServerRuntime.shouldFlushSynchronously(false, 1L, prevIds, false, 1L, emptySet()))
+        assertTrue(io.github.zhangshaozaici.geminiovo.runtime.ServerRuntime.shouldFlushSynchronously(false, 1L, prevIds, true, 1L, prevIds))
+        assertTrue(io.github.zhangshaozaici.geminiovo.runtime.ServerRuntime.shouldFlushSynchronously(true, 1L, prevIds, false, 2L, prevIds))
+        assertTrue(io.github.zhangshaozaici.geminiovo.runtime.ServerRuntime.shouldFlushSynchronously(false, 1L, prevIds, false, 2L, prevIds))
+        assertTrue(io.github.zhangshaozaici.geminiovo.runtime.ServerRuntime.shouldFlushSynchronously(false, 1L, prevIds, false, 1L, setOf("op-1", "op-2")))
+    }
+
+    @Test
+    fun `ServerRuntime natural stop phrases ignore negations and stale startup stop clears when no unresolved ops`() {
+        val stopPositives = listOf("停停停，就这样", "停", "停下", "先停一下", "快住手", "别动", "please stop", "HALT!")
+        for (phrase in stopPositives) {
+            assertTrue(io.github.zhangshaozaici.geminiovo.runtime.ServerRuntime.isOwnerStopPhrase(phrase), "Expected stop match for '$phrase'")
+        }
+        val stopNegatives = listOf("别停", "不要停", "不停", "不用停", "先别停", "别住手", "don't stop", "dont stop", "do not stop", "never stop", "stopped", "继续挖")
+        for (phrase in stopNegatives) {
+            assertFalse(io.github.zhangshaozaici.geminiovo.runtime.ServerRuntime.isOwnerStopPhrase(phrase), "Expected NO stop match for '$phrase'")
+        }
+
+        assertFalse(io.github.zhangshaozaici.geminiovo.runtime.ServerRuntime.shouldKeepStoppedOnStartup(true, emptyList()))
+        assertFalse(io.github.zhangshaozaici.geminiovo.runtime.ServerRuntime.shouldKeepStoppedOnStartup(true, null))
+        assertFalse(io.github.zhangshaozaici.geminiovo.runtime.ServerRuntime.shouldKeepStoppedOnStartup(false, listOf(
+            CompanionStore.UnresolvedOpRecord("op-1", "j", "take", "minecraft:iron_ingot", 1, 0, 1, "unknown", 1L, null)
+        )))
+        assertTrue(io.github.zhangshaozaici.geminiovo.runtime.ServerRuntime.shouldKeepStoppedOnStartup(true, listOf(
+            CompanionStore.UnresolvedOpRecord("op-1", "j", "take", "minecraft:iron_ingot", 1, 0, 1, "unknown", 1L, null)
+        )))
+    }
 }
