@@ -237,17 +237,3 @@ tasks.named('check') {
         if (tasks.test.state.noSource) throw new GradleException('Forge CI found no tests.')
     }
 }
-
-// Explicit opt-in: these tests require a provisioned game installation.
-['liveCheck': 'game', 'dualEnvCheck': 'dual-env'].each { taskName, scenario ->
-    tasks.register(taskName, Exec) {
-        group = 'verification'
-        dependsOn 'verifyModJar'
-        workingDir rootDir.parentFile
-        commandLine 'node', '--test', '--test-reporter=tap', '--test-concurrency=1', "forge-acceptance/cases/${scenario}.test.mjs"
-        doFirst {
-            environment 'GEMINI_OVO_ACCEPTANCE_JAR', releaseJar.get().asFile.absolutePath
-            environment 'GEMINI_OVO_JAVA17', javaToolchains.launcherFor(java.toolchain).get().executablePath.asFile.absolutePath
-        }
-    }
-}

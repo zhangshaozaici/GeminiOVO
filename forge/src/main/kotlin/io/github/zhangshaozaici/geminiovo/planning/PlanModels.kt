@@ -29,11 +29,19 @@ enum class StepExecutionStatus {
     BUDGET_EXHAUSTED,
     SLEEPING,
     MOUNTED,
-    OPPORTUNISTIC_PENDING,
     WAITING_FURNACE,
     SKIPPABLE_TARGET_MISS,
     FAILED
 }
+
+/**
+ * Separated accounting of remaining items to collect versus items confirmed delivered to the owner.
+ */
+data class DeliveryGap(
+    val stillNeededToCollect: Int,
+    val ownerConfirmedDelivered: Int,
+    val deliveryRemaining: Int
+)
 
 /**
  * Immutable cross-language snapshot supplied by Java to the Kotlin PlanEngine each tick.
@@ -68,11 +76,8 @@ data class PlanTickInput @JvmOverloads constructor(
     val companionMounted: Boolean = false,
     val lastEventTags: Set<String> = emptySet(),
     val recentStepOutputs: Map<String, Map<String, String>> = emptyMap(),
-    val activeProposalId: String? = null,
-    val hasEligibleInterleaveJob: Boolean = false,
     val suspendedReceiptOpId: String? = null,
-    val preemptionPending: Boolean = false,
-    val allowBoundedHandoff: Boolean = false
+    val preemptionPending: Boolean = false
 )
 
 /**
@@ -162,8 +167,6 @@ data class PlanState @JvmOverloads constructor(
     val placeBudgetUsed: Int = 0,
     val stepOutputs: Map<String, Map<String, String>> = emptyMap(),
     val consecutiveNoProgressLoops: Int = 0,
-    val interleaveWindowOpen: Boolean = false,
-    val pendingProposalId: String? = null,
     val skippedSteps: Set<String> = emptySet()
 ) {
     fun toDecisionTrace(): DecisionTraceView =

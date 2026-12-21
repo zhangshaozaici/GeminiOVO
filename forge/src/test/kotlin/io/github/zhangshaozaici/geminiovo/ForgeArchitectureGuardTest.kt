@@ -3,7 +3,6 @@ package io.github.zhangshaozaici.geminiovo
 import com.google.gson.JsonArray
 import com.google.gson.JsonParser
 import io.github.zhangshaozaici.geminiovo.action.ActionRegistry
-import io.github.zhangshaozaici.geminiovo.action.Stage6StepExecutor
 import io.github.zhangshaozaici.geminiovo.control.RequestDedupIndex
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus
 import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers
@@ -152,8 +151,8 @@ class ForgeArchitectureGuardTest {
             )
         }
 
-        // Negative self-check: legacy 46-arg constructor copy (past Round 2/3B bug) must fail
-        val dropped46 = PlanStepDto(
+        // Negative self-check: legacy 39-arg constructor copy (omits newer PlanStepDto fields) must fail
+        val dropped39 = PlanStepDto(
             sentinel.id(), sentinel.type(), sentinel.targetPos(), sentinel.range(), sentinel.sprint(),
             sentinel.direction(), sentinel.itemId(), sentinel.count(), sentinel.allowPartial(),
             sentinel.maxWaitTicks(), sentinel.ticks(), sentinel.text(), sentinel.replyTo(), sentinel.condition(),
@@ -162,12 +161,10 @@ class ForgeArchitectureGuardTest {
             sentinel.hotbarSlot(), sentinel.hand(), sentinel.itemTag(), sentinel.shortagePolicy(),
             sentinel.sourceRestricted(), sentinel.confirmAmbiguous(), sentinel.dimensionId(), sentinel.recipeId(),
             sentinel.fuelItemId(), sentinel.entityUuid(), sentinel.entityType(), sentinel.useTicks(),
-            sentinel.allowInterleave(), sentinel.wakeOn(), sentinel.fromStepRef(), sentinel.memoryKey(),
-            sentinel.memorySource(), sentinel.memorySummary(), sentinel.reusableName(), sentinel.proposalId(),
-            sentinel.detourBudgetTicks(), sentinel.allowClear()
+            sentinel.wakeOn(), sentinel.fromStepRef(), sentinel.allowClear()
         )
         assertThrows(AssertionError::class.java) {
-            assertPreservesAllExcept("legacy46", dropped46, emptySet())
+            assertPreservesAllExcept("legacy39", dropped39, emptySet())
         }
 
         // Real check 1: PlanEngine.copyStepWithResolvedRefs must preserve all non-target fields
@@ -194,7 +191,7 @@ class ForgeArchitectureGuardTest {
 
     @Test
     fun `MenuTransfers openContainer clears interaction context even on early return`() {
-        val bus = PacketEvidenceBus(false)
+        val bus = PacketEvidenceBus()
         val ctxField = PacketEvidenceBus::class.java.getDeclaredField("activeInteractionContext")
             .apply { isAccessible = true }
         val ctxBefore = ctxField.get(bus) as ThreadLocal<*>
@@ -214,13 +211,7 @@ class ForgeArchitectureGuardTest {
     }
 
     @Test
-    fun `Wave D invariants hold in ServerRuntime and ActionControl`() {
-        val runtimeFile = forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/runtime/ServerRuntime.java")
-        val runtimeSrc = Files.readString(runtimeFile)
-        assertFalse(runtimeSrc.contains("handleStage6Step"), "Stage 6 execution must stay extracted in Stage6StepExecutor")
-        assertFalse(runtimeSrc.contains("case \"save_memory\""), "ServerRuntime must not switch on save_memory")
-        assertFalse(runtimeSrc.contains("case \"propose_opportunistic\""), "ServerRuntime must not switch on propose_opportunistic")
-
+    fun `ActionControl uses UnresolvedDependencyGuard as single conflict authority`() {
         val controlFile = forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/control/ActionControl.java")
         val controlSrc = Files.readString(controlFile)
         assertFalse(controlSrc.contains("UnresolvedWriteFootprint"), "ActionControl must use UnresolvedDependencyGuard as single conflict authority")
@@ -250,7 +241,7 @@ class ForgeArchitectureGuardTest {
     }
 
     @Test
-    fun `7-endpoint core action parity covers registry, executor, dependency guard, preempt, and interleave footprint`() {
+    fun `core action parity covers registry, executor, dependency guard, and preempt`() {
         val executorSrc = Files.readString(
             forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/action/ActionExecutor.java")
         )
@@ -260,17 +251,9 @@ class ForgeArchitectureGuardTest {
         val controlSrc = Files.readString(
             forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/control/ActionControl.java")
         )
-        val schedSrc = Files.readString(
-            forgeDir().resolve("src/main/kotlin/io/github/zhangshaozaici/geminiovo/planning/InterleaveScheduler.kt")
-        )
 
         val controlFlowHandledInKotlin = setOf("branch", "loop", "wait")
         val missing = mutableListOf<String>()
-
-        val collectStart = schedSrc.indexOf("private fun collectFootprint(")
-        assertTrue(collectStart >= 0, "InterleaveScheduler.collectFootprint not found")
-        val collectEnd = schedSrc.indexOf("\n    private fun recordItem(", collectStart)
-        val collectBody = if (collectEnd > collectStart) schedSrc.substring(collectStart, collectEnd) else schedSrc.substring(collectStart)
 
         for (type in ActionRegistry.allTypes()) {
             val spec = ActionRegistry.get(type)
@@ -289,9 +272,6 @@ class ForgeArchitectureGuardTest {
             }
             if (spec.mutatesAnyWrite() && !guardSrc.contains("\"$type\"")) {
                 missing.add("$type: mutating action missing explicit UnresolvedDependencyGuard case")
-            }
-            if (spec.mutatesAnyWrite() && !collectBody.contains("\"$type\"")) {
-                missing.add("$type: mutating action missing explicit InterleaveScheduler.collectFootprint case")
             }
         }
         assertTrue(
@@ -357,42 +337,6 @@ class ForgeArchitectureGuardTest {
         assertTrue(
             uncovered.isEmpty(),
             "RequestDedupIndex.computeCanonicalHash ignored PlanStepDto field(s): $uncovered"
-        )
-    }
-
-    @Test
-    fun `Stage6StepExecutor serializeStepsJson round-trips all non-transient PlanStepDto fields`() {
-        val components = PlanStepDto::class.java.recordComponents
-        val baseArgs = sentinelArgs(components, sentinelChildStep())
-        val ctor = PlanStepDto::class.java.getDeclaredConstructor(*components.map { it.type }.toTypedArray())
-        val sentinel = ctor.newInstance(*baseArgs)
-
-        val serialize = Stage6StepExecutor::class.java.getDeclaredMethod("serializeStepsJson", List::class.java)
-            .apply { isAccessible = true }
-        val json = serialize.invoke(null, listOf(sentinel)) as String
-
-        for (forbiddenKey in listOf("\"slot_index\"", "\"expected_menu_gen\"", "\"entity_uuid\"", "\"self_view_id\"")) {
-            assertFalse(json.contains(forbiddenKey), "Reusable step serializer leaked transient field $forbiddenKey: $json")
-        }
-
-        val parse = ServerRuntime::class.java.getDeclaredMethod("parseSteps", JsonArray::class.java)
-            .apply { isAccessible = true }
-        @Suppress("UNCHECKED_CAST")
-        val roundTripped = (parse.invoke(null, JsonParser.parseString(json).asJsonArray) as List<PlanStepDto>).single()
-
-        val excluded = setOf("slotIndex", "expectedMenuGen", "entityUuid", "selfViewId", "rawExtras")
-        val diffs = mutableListOf<String>()
-        for (rc in components) {
-            if (rc.name in excluded) continue
-            val before = rc.accessor.invoke(sentinel)
-            val after = rc.accessor.invoke(roundTripped)
-            if (before != after) {
-                diffs.add("${rc.name}: expected=<$before> actual=<$after>")
-            }
-        }
-        assertTrue(
-            diffs.isEmpty(),
-            "Stage6StepExecutor.serializeStepsJson dropped/altered PlanStepDto field(s):\n" + diffs.joinToString("\n")
         )
     }
 

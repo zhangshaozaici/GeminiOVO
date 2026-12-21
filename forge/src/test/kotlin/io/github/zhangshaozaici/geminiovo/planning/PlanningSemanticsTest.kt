@@ -53,8 +53,8 @@ class PlanningSemanticsTest {
         thenSteps, elseSteps, bodySteps, maxIterations, emptyMap(),
         slotIndex, button, clickType, null, face, hotbarSlot,
         hand, itemTag, shortagePolicy, sourceRestricted, null, null,
-        null, null, null, null, null, null, null, fromStepRef,
-        null, null, null, null, null, null, null,
+        null, null, null, null, null,
+        null, fromStepRef, null,
         null, null,
         null, null, null, null, null, null, null, onFail
     )
@@ -75,10 +75,8 @@ class PlanningSemanticsTest {
         stopped: Boolean = false,
         companionAlive: Boolean = true,
         worldId: String = "w1",
-        activeProposalId: String? = null,
         suspendedReceiptOpId: String? = null,
         preemptionPending: Boolean = false,
-        allowBoundedHandoff: Boolean = false,
         companionInHazard: Boolean = false,
         recentStepOutputs: Map<String, Map<String, String>> = emptyMap()
     ): PlanTickInput = PlanTickInput(
@@ -105,10 +103,8 @@ class PlanningSemanticsTest {
         activeJobId = activeJobId,
         companionInHazard = companionInHazard,
         recentStepOutputs = recentStepOutputs,
-        activeProposalId = activeProposalId,
         suspendedReceiptOpId = suspendedReceiptOpId,
-        preemptionPending = preemptionPending,
-        allowBoundedHandoff = allowBoundedHandoff
+        preemptionPending = preemptionPending
     )
 
     private fun unknownReceiptFor(opId: String, stepId: String, kind: String, requested: Int): JobReceiptView {
@@ -169,67 +165,8 @@ class PlanningSemanticsTest {
     }
 
     @Test
-    fun `reservation ledger prevents over-allocation and idempotently releases`() {
-        val ledger = ReservationLedger()
-        assertEquals(10, ledger.reserve("j1", "minecraft:iron_ingot", 10, 12))
-        assertEquals(2, ledger.reserve("j2", "minecraft:iron_ingot", 5, 12))
-        assertEquals(10, ledger.reservedByOthers("j2", "minecraft:iron_ingot"))
-        assertEquals(2, ledger.reservedByOthers("j1", "minecraft:iron_ingot"))
-        assertEquals(
-            mapOf("minecraft:iron_ingot" to 10, "minecraft:oak_planks" to 4),
-            ledger.availableForJob("j1", mapOf("minecraft:iron_ingot" to 12, "minecraft:oak_planks" to 4))
-        )
-        assertEquals(
-            mapOf("minecraft:iron_ingot" to 2),
-            ledger.availableForJob("j2", mapOf("minecraft:iron_ingot" to 12))
-        )
-
-        // Updating j1 replaces j1's own reservation without double counting
-        assertEquals(6, ledger.reserve("j1", "minecraft:iron_ingot", 6, 12))
-        assertEquals(6, ledger.reservedByOthers("j2", "minecraft:iron_ingot"))
-
-        // Never returns negative when confirmed stock drops below others' reservations
-        assertEquals(0, ledger.reserve("j3", "minecraft:iron_ingot", 3, 4))
-        assertEquals(0, ledger.availableForJob("j3", mapOf("minecraft:iron_ingot" to 4))["minecraft:iron_ingot"])
-
-        // Release is idempotent
-        ledger.release("j1")
-        ledger.release("j1")
-        assertEquals(0, ledger.reservedByOthers("j2", "minecraft:iron_ingot"))
-        assertEquals(12, ledger.availableForJob("j2", mapOf("minecraft:iron_ingot" to 12))["minecraft:iron_ingot"])
-    }
-
-    @Test
-    fun `reservation ledger stays consistent under concurrent reserves`() {
-        val ledger = ReservationLedger()
-        val threads = 16
-        val stock = 10
-        val pool = Executors.newFixedThreadPool(threads)
-        val ready = CountDownLatch(threads)
-        val go = CountDownLatch(1)
-        val done = CountDownLatch(threads)
-        val totalGranted = AtomicInteger(0)
-        try {
-            repeat(threads) { idx ->
-                pool.submit {
-                    ready.countDown()
-                    go.await()
-                    totalGranted.addAndGet(ledger.reserve("job-$idx", "minecraft:diamond", 2, stock))
-                    done.countDown()
-                }
-            }
-            ready.await()
-            go.countDown()
-            done.await()
-            assertEquals(stock, totalGranted.get())
-        } finally {
-            pool.shutdownNow()
-        }
-    }
-
-    @Test
     fun `computeGap separates collection need from owner confirmed delivery and respects sourceRestricted`() {
-        val alreadyHeld = ReservationLedger.computeGap(
+        val alreadyHeld = PlanEngine.computeGap(
             requested = 20,
             availableUnreserved = 20,
             sourceRestricted = false,
@@ -237,7 +174,7 @@ class PlanningSemanticsTest {
         )
         assertEquals(DeliveryGap(stillNeededToCollect = 0, ownerConfirmedDelivered = 0, deliveryRemaining = 20), alreadyHeld)
 
-        val partialAvailable = ReservationLedger.computeGap(
+        val partialAvailable = PlanEngine.computeGap(
             requested = 20,
             availableUnreserved = 8,
             sourceRestricted = false,
@@ -245,7 +182,7 @@ class PlanningSemanticsTest {
         )
         assertEquals(DeliveryGap(stillNeededToCollect = 12, ownerConfirmedDelivered = 0, deliveryRemaining = 20), partialAvailable)
 
-        val restricted = ReservationLedger.computeGap(
+        val restricted = PlanEngine.computeGap(
             requested = 20,
             availableUnreserved = 20,
             sourceRestricted = true,
@@ -253,7 +190,7 @@ class PlanningSemanticsTest {
         )
         assertEquals(DeliveryGap(stillNeededToCollect = 20, ownerConfirmedDelivered = 0, deliveryRemaining = 20), restricted)
 
-        val partialDelivered = ReservationLedger.computeGap(
+        val partialDelivered = PlanEngine.computeGap(
             requested = 20,
             availableUnreserved = 0,
             sourceRestricted = false,
@@ -602,31 +539,15 @@ class PlanningSemanticsTest {
     }
 
     @Test
-    fun `R8 availableForJob deducts pending outgoing counts and computeGap matches 20-12-4 contract`() {
-        val ledger = ReservationLedger()
-        ledger.reserve("job-a", "minecraft:iron_ingot", 4, 12)
-        val stock = mapOf("minecraft:iron_ingot" to 12, "minecraft:bread" to 5)
-
-        // 2-arg overload delegates cleanly with empty pending outgoing map
-        assertEquals(
-            mapOf("minecraft:iron_ingot" to 8, "minecraft:bread" to 5),
-            ledger.availableForJob("job-b", stock)
-        )
-        // 3-arg overload additionally deducts pending outgoing counts
-        assertEquals(
-            mapOf("minecraft:iron_ingot" to 5, "minecraft:bread" to 0),
-            ledger.availableForJob("job-b", stock, mapOf("minecraft:iron_ingot" to 3, "minecraft:bread" to 7))
-        )
-
-        // Target 20 / own 12 / other reserved 4 -> available 8 -> need 12; sourceRestricted=true -> need 20
-        val availableForB = ledger.availableForJob("job-b", stock)["minecraft:iron_ingot"]!!
+    fun `computeGap matches 20-12-8 contract`() {
+        // Target 20 / available 8 -> need 12; sourceRestricted=true -> need 20
         assertEquals(
             DeliveryGap(stillNeededToCollect = 12, ownerConfirmedDelivered = 0, deliveryRemaining = 20),
-            ReservationLedger.computeGap(20, availableForB, false, 0)
+            PlanEngine.computeGap(20, 8, false, 0)
         )
         assertEquals(
             DeliveryGap(stillNeededToCollect = 20, ownerConfirmedDelivered = 0, deliveryRemaining = 20),
-            ReservationLedger.computeGap(20, availableForB, true, 0)
+            PlanEngine.computeGap(20, 8, true, 0)
         )
     }
 
@@ -722,227 +643,6 @@ class PlanningSemanticsTest {
         assertEquals(PauseReason.BUDGET_EXHAUSTED, out.state.pauseReason)
         assertTrue(out.decision is PlanDecision.Pause)
         assertEquals("pause_budget_exhausted_u0", out.decision.ruleName)
-    }
-
-    private fun runInstantLookAtScenario(
-        steps: List<PlanStepDto>,
-        budget: PlanBudgetDto = PlanBudgetDto.defaults(),
-        allowBoundedHandoff: Boolean
-    ): Pair<PlanState, List<Long>> {
-        var state = PlanState.createInitial("j-look", "r-look", "w1", "look sequence", budget, steps)
-        var tick = 1L
-        var execStatus = StepExecutionStatus.IDLE
-        val issuedTicks = mutableListOf<Long>()
-        while (!state.status.isTerminal() && state.status != JobStatus.PAUSED && state.status != JobStatus.BLOCKED && tick <= 50L) {
-            val out = PlanEngine.tick(
-                state,
-                tickInput(
-                    currentTick = tick,
-                    stepExecStatus = execStatus,
-                    allowBoundedHandoff = allowBoundedHandoff
-                )
-            )
-            state = out.state
-            execStatus = if (out.decision is PlanDecision.IssueAction) {
-                issuedTicks.add(tick)
-                StepExecutionStatus.SUCCEEDED
-            } else {
-                StepExecutionStatus.IDLE
-            }
-            tick++
-        }
-        return state to issuedTicks
-    }
-
-    @Test
-    fun `bounded handoff executes 12 consecutive independent look_at steps in 13 ticks instead of 24`() {
-        val steps = (0 until 12).map { i -> step("look_$i", "look_at", targetPos = BlockPosDto(i, 64, 0)) }
-
-        val (baselineState, baselineIssued) = runInstantLookAtScenario(steps, allowBoundedHandoff = false)
-        assertEquals(JobStatus.COMPLETED, baselineState.status)
-        assertEquals((1L..23L step 2).toList(), baselineIssued)
-        assertEquals(24, baselineState.ticksElapsed)
-        assertEquals(12, baselineState.completedSteps)
-        assertEquals(12, baselineState.executedActionCount)
-
-        val (handoffState, handoffIssued) = runInstantLookAtScenario(steps, allowBoundedHandoff = true)
-        assertEquals(JobStatus.COMPLETED, handoffState.status)
-        assertEquals((1L..12L).toList(), handoffIssued)
-        assertEquals(13, handoffState.ticksElapsed)
-        assertEquals(12, handoffState.completedSteps)
-        assertEquals(12, handoffState.executedActionCount)
-
-        // Verify single-tick feedback consumption and single ticksElapsed increment on handoff
-        val init = PlanState.createInitial("j-trace", "r-trace", "w1", "trace", PlanBudgetDto.defaults(), steps.take(3))
-        val t1 = PlanEngine.tick(init, tickInput(currentTick = 1L, allowBoundedHandoff = true))
-        assertEquals(0, (t1.decision as PlanDecision.IssueAction).stepIndex)
-        assertEquals(1, t1.state.ticksElapsed)
-        val t2 = PlanEngine.tick(t1.state, tickInput(currentTick = 2L, stepExecStatus = StepExecutionStatus.SUCCEEDED, allowBoundedHandoff = true))
-        val t2Issue = t2.decision as PlanDecision.IssueAction
-        assertEquals(1, t2Issue.stepIndex)
-        assertEquals("look_1", t2Issue.step.id())
-        assertEquals(2, t2.state.ticksElapsed)
-        assertEquals(1, t2.state.completedSteps)
-        assertEquals(2, t2.state.executedActionCount)
-        assertEquals(listOf("dispatch_look_at_look_0", "step_succeeded_look_0", "dispatch_look_at_look_1"), t2.state.recentDecisions)
-        // Next tick with SUCCEEDED advances exactly one more boundary (step 1 -> step 2), never loops
-        val t3 = PlanEngine.tick(t2.state, tickInput(currentTick = 3L, stepExecStatus = StepExecutionStatus.SUCCEEDED, allowBoundedHandoff = true))
-        assertEquals(2, (t3.decision as PlanDecision.IssueAction).stepIndex)
-        assertEquals(3, t3.state.ticksElapsed)
-        assertEquals(2, t3.state.completedSteps)
-        assertEquals(3, t3.state.executedActionCount)
-    }
-
-    @Test
-    fun `bounded handoff refuses ineligible next step, from_step_ref, missing target, and writing prior step`() {
-        val look0 = step("look_0", "look_at", targetPos = BlockPosDto(1, 64, 0))
-        val look1 = step("look_1", "look_at", targetPos = BlockPosDto(2, 64, 0))
-
-        // Step 2 = move_to keeps old timing (WaitTick at tick 2, IssueAction at tick 3)
-        val moveSteps = listOf(look0, step("m1", "move_to", targetPos = BlockPosDto(3, 64, 0)))
-        val m1 = PlanEngine.tick(PlanState.createInitial("j-m", "r-m", "w1", "m", PlanBudgetDto.defaults(), moveSteps), tickInput(currentTick = 1L, allowBoundedHandoff = true))
-        val m2 = PlanEngine.tick(m1.state, tickInput(currentTick = 2L, stepExecStatus = StepExecutionStatus.SUCCEEDED, allowBoundedHandoff = true))
-        assertEquals(PlanDecision.WaitTick("advance_next_step", "step_succeeded_look_0"), m2.decision)
-        assertEquals(2, m2.state.ticksElapsed)
-        assertEquals(1, m2.state.stepIndex)
-        val m3 = PlanEngine.tick(m2.state, tickInput(currentTick = 3L, allowBoundedHandoff = true))
-        assertEquals(1, (m3.decision as PlanDecision.IssueAction).stepIndex)
-        assertEquals("move_to", (m3.decision as PlanDecision.IssueAction).step.type())
-        assertEquals(3, m3.state.ticksElapsed)
-
-        // Step 2 = look_at with fromStepRef, missing targetPos, or wait -> refused
-        val blockedNextSteps = listOf(
-            step("ref_look", "look_at", fromStepRef = "look_0.pos"),
-            step("no_target", "look_at", targetPos = null),
-            step("w1", "wait", ticks = 2),
-            step("b1", "break_block", targetPos = BlockPosDto(2, 64, 0))
-        )
-        for (next in blockedNextSteps) {
-            val init = PlanState.createInitial("j-${next.id}", "r-${next.id}", "w1", "g", PlanBudgetDto(64, 2400, 10, 2, 2), listOf(look0, next))
-            val t1 = PlanEngine.tick(init, tickInput(currentTick = 1L, allowBoundedHandoff = true))
-            val t2 = PlanEngine.tick(t1.state, tickInput(currentTick = 2L, stepExecStatus = StepExecutionStatus.SUCCEEDED, allowBoundedHandoff = true))
-            assertTrue(t2.decision is PlanDecision.WaitTick, "Expected WaitTick for next=${next.id}")
-            assertEquals("advance_next_step", (t2.decision as PlanDecision.WaitTick).reason)
-            assertFalse(t2.state.stepStarted)
-            assertEquals(1, t2.state.executedActionCount)
-        }
-
-        // Prior writing step (break_block) -> look_at refuses fast handoff even when flag is true
-        val breakThenLook = listOf(step("b0", "break_block", targetPos = BlockPosDto(1, 64, 0)), look1)
-        val bInit = PlanState.createInitial("j-bl", "r-bl", "w1", "bl", PlanBudgetDto(64, 2400, 10, 2, 0), breakThenLook)
-        val b1 = PlanEngine.tick(bInit, tickInput(currentTick = 1L, allowBoundedHandoff = true))
-        val b2 = PlanEngine.tick(b1.state, tickInput(currentTick = 2L, stepExecStatus = StepExecutionStatus.SUCCEEDED, allowBoundedHandoff = true))
-        assertEquals(PlanDecision.WaitTick("advance_next_step", "step_succeeded_b0"), b2.decision)
-        assertFalse(b2.state.stepStarted)
-    }
-
-    @Test
-    fun `bounded handoff refuses preemption, suspended menu, proposal, unknown effects, stop, death, and world change`() {
-        val steps = listOf(
-            step("look_0", "look_at", targetPos = BlockPosDto(1, 64, 0)),
-            step("look_1", "look_at", targetPos = BlockPosDto(2, 64, 0))
-        )
-        val started = PlanEngine.tick(
-            PlanState.createInitial("j-g", "r-g", "w1", "guards", PlanBudgetDto.defaults(), steps),
-            tickInput(currentTick = 1L, allowBoundedHandoff = true)
-        ).state
-
-        val waitCases = listOf(
-            "preemptionPending" to tickInput(currentTick = 2L, stepExecStatus = StepExecutionStatus.SUCCEEDED, preemptionPending = true, allowBoundedHandoff = true),
-            "suspendedReceiptOpId" to tickInput(currentTick = 2L, stepExecStatus = StepExecutionStatus.SUCCEEDED, suspendedReceiptOpId = "op-menu-1", allowBoundedHandoff = true),
-            "activeProposalId" to tickInput(currentTick = 2L, stepExecStatus = StepExecutionStatus.SUCCEEDED, activeProposalId = "prop-1", allowBoundedHandoff = true),
-            "unknownReceiptNoCount" to tickInput(
-                currentTick = 2L,
-                stepExecStatus = StepExecutionStatus.SUCCEEDED,
-                latestReceipt = JobReceiptView(EffectsState.UNKNOWN, EvidenceSource.MISSING, 0, 0, 0, 0, 0, 0, emptyList()),
-                allowBoundedHandoff = true
-            )
-        )
-        for ((label, input) in waitCases) {
-            val out = PlanEngine.tick(started, input)
-            assertEquals(PlanDecision.WaitTick("advance_next_step", "step_succeeded_look_0"), out.decision, label)
-            assertEquals(1, out.state.executedActionCount, label)
-            assertFalse(out.state.stepStarted, label)
-        }
-
-        // State-side pendingProposalId blocks handoff
-        val withStateProp = PlanEngine.tick(
-            started.copy(pendingProposalId = "prop-state"),
-            tickInput(currentTick = 2L, stepExecStatus = StepExecutionStatus.SUCCEEDED, allowBoundedHandoff = true)
-        )
-        assertEquals(PlanDecision.WaitTick("advance_next_step", "step_succeeded_look_0"), withStateProp.decision)
-
-        // UNKNOWN with pendingUnknownCount > 0 pauses UNKNOWN_EFFECTS instead of handoff
-        val unknownPause = PlanEngine.tick(
-            started,
-            tickInput(
-                currentTick = 2L,
-                stepExecStatus = StepExecutionStatus.SUCCEEDED,
-                latestReceipt = unknownReceiptFor("op-u", "look_0", "write", 1),
-                allowBoundedHandoff = true
-            )
-        )
-        assertEquals(JobStatus.PAUSED, unknownPause.state.status)
-        assertEquals(PauseReason.UNKNOWN_EFFECTS, unknownPause.state.pauseReason)
-        assertEquals(1, unknownPause.state.executedActionCount)
-
-        // Stop, death, and world change immediately win before handoff
-        val stopped = PlanEngine.tick(started, tickInput(currentTick = 2L, stopped = true, stepExecStatus = StepExecutionStatus.SUCCEEDED, allowBoundedHandoff = true))
-        assertTrue(stopped.decision is PlanDecision.Stop)
-        assertEquals(JobStatus.STOPPED, stopped.state.status)
-
-        val dead = PlanEngine.tick(started, tickInput(currentTick = 2L, companionAlive = false, stepExecStatus = StepExecutionStatus.SUCCEEDED, allowBoundedHandoff = true))
-        assertTrue(dead.decision is PlanDecision.Invalidate)
-        assertEquals(JobStatus.INVALIDATED, dead.state.status)
-
-        val worldChanged = PlanEngine.tick(started, tickInput(currentTick = 2L, worldId = "w2", stepExecStatus = StepExecutionStatus.SUCCEEDED, allowBoundedHandoff = true))
-        assertTrue(worldChanged.decision is PlanDecision.Invalidate)
-        assertEquals(JobStatus.INVALIDATED, worldChanged.state.status)
-    }
-
-    @Test
-    fun `bounded handoff detects step cap at tick 2 without double-burning ticksElapsed and respects tick cap`() {
-        val steps = listOf(
-            step("look_0", "look_at", targetPos = BlockPosDto(1, 64, 0)),
-            step("look_1", "look_at", targetPos = BlockPosDto(2, 64, 0))
-        )
-
-        // Step budget cap = 1: baseline pauses at tick 3 (ticksElapsed=3); handoff pauses at tick 2 (ticksElapsed=2)
-        val stepCapBudget = PlanBudgetDto(1, 10, 10, 0, 0)
-        val (baseStepCap, baseIssued) = runInstantLookAtScenario(steps, budget = stepCapBudget, allowBoundedHandoff = false)
-        assertEquals(listOf(1L), baseIssued)
-        assertEquals(JobStatus.PAUSED, baseStepCap.status)
-        assertEquals(PauseReason.BUDGET_EXHAUSTED, baseStepCap.pauseReason)
-        assertEquals("budget_steps_exhausted", baseStepCap.lastRule)
-        assertEquals(3, baseStepCap.ticksElapsed)
-        assertEquals(1, baseStepCap.executedActionCount)
-
-        val (fastStepCap, fastIssued) = runInstantLookAtScenario(steps, budget = stepCapBudget, allowBoundedHandoff = true)
-        assertEquals(listOf(1L), fastIssued)
-        assertEquals(JobStatus.PAUSED, fastStepCap.status)
-        assertEquals(PauseReason.BUDGET_EXHAUSTED, fastStepCap.pauseReason)
-        assertEquals("budget_steps_exhausted", fastStepCap.lastRule)
-        assertEquals(2, fastStepCap.ticksElapsed)
-        assertEquals(1, fastStepCap.completedSteps)
-        assertEquals(1, fastStepCap.executedActionCount)
-        assertFalse(fastStepCap.stepStarted)
-
-        // Tick budget cap = 2: refuse issuing look_1 at tick 2 (no remaining tick to observe it), then pause on tick 3
-        val tickCapBudget = PlanBudgetDto(10, 2, 10, 0, 0)
-        val init = PlanState.createInitial("j-tc", "r-tc", "w1", "tc", tickCapBudget, steps)
-        val t1 = PlanEngine.tick(init, tickInput(currentTick = 1L, allowBoundedHandoff = true))
-        assertTrue(t1.decision is PlanDecision.IssueAction)
-        val t2 = PlanEngine.tick(t1.state, tickInput(currentTick = 2L, stepExecStatus = StepExecutionStatus.SUCCEEDED, allowBoundedHandoff = true))
-        assertEquals(PlanDecision.WaitTick("advance_next_step", "step_succeeded_look_0"), t2.decision)
-        assertEquals(2, t2.state.ticksElapsed)
-        assertEquals(1, t2.state.executedActionCount)
-        assertFalse(t2.state.stepStarted)
-        val t3 = PlanEngine.tick(t2.state, tickInput(currentTick = 3L, allowBoundedHandoff = true))
-        assertEquals(JobStatus.PAUSED, t3.state.status)
-        assertEquals(PauseReason.BUDGET_EXHAUSTED, t3.state.pauseReason)
-        assertEquals("budget_ticks_exhausted", t3.state.lastRule)
-        assertEquals(3, t3.state.ticksElapsed)
-        assertEquals(1, t3.state.executedActionCount)
     }
 
     @Test
@@ -1239,7 +939,7 @@ class PlanningSemanticsTest {
             null, null, null, null, null, null,
             emptyList(), emptyList(), emptyList(), null, emptyMap(),
             null, null, null, null, null, null, null, null, null, null, null, null,
-            null, null, null, null, null, null, null, null, null, null, null, null, null, null, null,
+            null, null, null, null, null, null, null, null,
             null, null,
             2, listOf("minecraft:oak_log"), "nearest", 4, true, false, true, "fail"
         )

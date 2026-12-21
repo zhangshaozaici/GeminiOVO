@@ -382,36 +382,6 @@ class HarvestLoopPlannerTest {
     }
 
     @Test
-    fun `detectOutOfScopeMutation halts immediately and never credits chain-mined logs`() {
-        val log1 = log(0, 64, 0)
-        val log2 = log(0, 65, 0)
-        val session = HarvestSession.create(
-            BlockPosDto(0, 64, 0),
-            3,
-            setOf("minecraft:oak_log"),
-            "bottom_up",
-            4,
-            listOf(log1, log2)
-        )
-        assertTrue(session.beginBreakAttempt(log1.pos, "op-1", 4))
-        // Mutations strictly inside frozen set do not trigger out-of-scope halt, and do not credit log2
-        assertFalse(session.detectOutOfScopeMutation(listOf(log1.pos, log2.pos)))
-        assertFalse(session.isStopped())
-        assertEquals(TargetState.PENDING, session.targetState(log2.pos))
-
-        val outsideLeaf = BlockPosDto(1, 66, 0)
-        assertTrue(session.detectOutOfScopeMutation(listOf(log1.pos, outsideLeaf)))
-        assertTrue(session.isStopped())
-        assertEquals(HarvestLoopPlanner.STOP_CHAIN_MUTATION, session.stopReason())
-        assertEquals(listOf(outsideLeaf), session.outOfScopeMutations())
-        // External chain-mining never credits log1 or log2 as confirmed
-        assertEquals(0, session.summary().confirmed)
-        assertEquals(TargetState.IN_FLIGHT, session.targetState(log1.pos))
-        assertEquals(TargetState.STOPPED, session.targetState(log2.pos))
-        assertAccountingInvariant(session.summary())
-    }
-
-    @Test
     fun `stop after in-flight op still allows idempotent late confirmation without touching stopped targets`() {
         val log1 = log(0, 64, 0)
         val log2 = log(0, 65, 0)

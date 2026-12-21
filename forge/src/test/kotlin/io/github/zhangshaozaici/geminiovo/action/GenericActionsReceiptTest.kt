@@ -486,8 +486,8 @@ class GenericActionsReceiptTest {
             emptyList(), emptyList(), emptyList(), null, emptyMap(),
             null, null, null, null, null, null,
             null, null, null, null, null, "minecraft:overworld",
-            null, null, null, null, null, null,
-            null, "s0.pos", null, null, null, null, null, null, null
+            null, null, null, null, null,
+            null, "s0.pos", null
         )
         assertEquals(null, ActionRegistry.validate(takePosRef))
 
@@ -497,8 +497,8 @@ class GenericActionsReceiptTest {
             emptyList(), emptyList(), emptyList(), null, emptyMap(),
             null, null, null, null, null, null,
             null, null, null, null, null, "minecraft:overworld",
-            null, null, null, null, null, null,
-            null, "s0.item_id", null, null, null, null, null, null, null
+            null, null, null, null, null,
+            null, "s0.item_id", null
         )
         assertEquals(null, ActionRegistry.validate(takeItemRef))
 
@@ -508,8 +508,8 @@ class GenericActionsReceiptTest {
             emptyList(), emptyList(), emptyList(), null, emptyMap(),
             null, null, null, null, null, null,
             null, null, null, null, null, "minecraft:overworld",
-            null, null, null, null, null, null,
-            null, "s0", null, null, null, null, null, null, null
+            null, null, null, null, null,
+            null, "s0", null
         )
         assertEquals(null, ActionRegistry.validate(takeBareRef))
 
@@ -519,8 +519,8 @@ class GenericActionsReceiptTest {
             emptyList(), emptyList(), emptyList(), null, emptyMap(),
             null, null, null, null, null, null,
             null, null, null, null, null, "minecraft:overworld",
-            null, null, null, null, null, null,
-            null, "s0.pos", null, null, null, null, null, null, null
+            null, null, null, null, null,
+            null, "s0.pos", null
         )
         assertEquals(null, ActionRegistry.validate(breakPosRef))
 
@@ -538,8 +538,8 @@ class GenericActionsReceiptTest {
             emptyList(), emptyList(), emptyList(), null, emptyMap(),
             null, null, null, null, null, null,
             null, null, null, null, null, "minecraft:overworld",
-            null, null, null, null, null, null,
-            null, "s0.pos", null, null, null, null, null, null, null
+            null, null, null, null, null,
+            null, "s0.pos", null
         )
         assertTrue(ActionRegistry.validate(posRefMissingItem) != null)
     }
@@ -695,7 +695,7 @@ class GenericActionsReceiptTest {
         assertFalse(enriched.matchesComparable(PacketEvidenceBus.SlotItemSnapshot(0, "minecraft:iron_pickaxe", 1, 8, enriched.variantFingerprint())))
 
         // Both packet capture paths carry damage, canonical variant fingerprint, session, and monotonic evidenceSeq
-        val bus = PacketEvidenceBus(true)
+        val bus = PacketEvidenceBus()
         bus.setCurrentTick(50L)
         val captured = mutableListOf<PacketEvidenceBus.InboundEvidence>()
         bus.addListener { captured.add(it) }
@@ -727,7 +727,7 @@ class GenericActionsReceiptTest {
 
     @Test
     fun `A2 durability change confirms slot delta while variant-only drift and immutable baseline stay strict`() {
-        val bus = PacketEvidenceBus(true)
+        val bus = PacketEvidenceBus()
         val journal = OperationJournal()
         bus.addListener(journal)
 
@@ -910,8 +910,8 @@ class GenericActionsReceiptTest {
             emptyList(), emptyList(), emptyList(), null, emptyMap(),
             9, 1, "SWAP", null, null, null,
             null, null, null, null, null, "minecraft:overworld",
-            null, null, null, null, null, null, null,
-            null, null, null, null, null, null, null, null
+            null, null, null, null, null, null,
+            null, null
         )
         assertFalse(
             io.github.zhangshaozaici.geminiovo.control.UnresolvedDependencyGuard.checkSingleStep(

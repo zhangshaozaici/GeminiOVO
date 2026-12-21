@@ -383,7 +383,7 @@ class RequestDedupTest {
     @Test
     fun `reflection covers every PlanStepDto record component for REQUEST_CONFLICT`() {
         val components = PlanStepDto::class.java.recordComponents
-        assertEquals(56, components.size, "Expected all 56 PlanStepDto components to be verified")
+        assertEquals(49, components.size, "Expected all 49 PlanStepDto components to be verified")
 
         val nestedAlt = listOf(step(id = "nested", type = "wait", ticks = 2))
         val base = PlanStepDto(
@@ -392,9 +392,8 @@ class RequestDedupTest {
             emptyList(), emptyList(), emptyList(), 1, mapOf("k" to "v"),
             0, 0, "PICKUP", 1L, "up", 0,
             "main_hand", "minecraft:logs", "deliver_available", false, false, "minecraft:overworld",
-            "minecraft:oak_planks", "minecraft:coal", "11111111-1111-4111-8111-111111111111", "minecraft:cow", 4, false,
-            "owner_nearby", "s0.pos", "mem-key", "owner_told", "summary",
-            "tpl-1", "prop-1", 600, false,
+            "minecraft:oak_planks", "minecraft:coal", "11111111-1111-4111-8111-111111111111", "minecraft:cow", 4,
+            "owner_nearby", "s0.pos", false,
             "external", "self-v1-1-1",
             3, listOf("minecraft:oak_log"), "nearest", 6, false, false, false, "fail"
         )
@@ -439,15 +438,8 @@ class RequestDedupTest {
             "entityUuid" to "22222222-2222-4222-8222-222222222222",
             "entityType" to "minecraft:pig",
             "useTicks" to 12,
-            "allowInterleave" to true,
             "wakeOn" to "furnace_output_ready",
             "fromStepRef" to "s0.item_id",
-            "memoryKey" to "mem-key-2",
-            "memorySource" to "agent_inferred",
-            "memorySummary" to "summary-2",
-            "reusableName" to "tpl-2",
-            "proposalId" to "prop-2",
-            "detourBudgetTicks" to 300,
             "allowClear" to true,
             "menuOrigin" to "self",
             "selfViewId" to "self-v2-1-2",
@@ -460,7 +452,7 @@ class RequestDedupTest {
             "skipIfAir" to true,
             "onFail" to "skip"
         )
-        assertEquals(components.map { it.name }.toSet(), mutatedValues.keys, "Mutated test map must cover all 56 components")
+        assertEquals(components.map { it.name }.toSet(), mutatedValues.keys, "Mutated test map must cover all 49 components")
 
         val nonConflicting = mutableListOf<String>()
         for (c in components) {
@@ -583,9 +575,8 @@ class RequestDedupTest {
             emptyList(), emptyList(), emptyList(), null, emptyMap(),
             slot, button, clickType, expectedGen, null, null,
             null, null, null, null, null, null,
-            null, null, null, null, null, null,
             null, null, null, null, null,
-            null, null, null, null,
+            null, null, null,
             menuOrigin, selfViewId
         )
 
@@ -662,9 +653,8 @@ class RequestDedupTest {
             emptyList(), emptyList(), emptyList(), null, emptyMap(),
             null, null, null, null, null, hotbarSlot,
             null, null, null, null, null, null,
-            null, null, null, null, null, null,
-            null, fromStepRef, null, null, null,
-            null, null, null, null,
+            null, null, null, null, null,
+            null, fromStepRef, null,
             null, null,
             radius, blockIds, order, maxBlocks, autoApproach, autoEquip, skipIfAir, onFail
         )

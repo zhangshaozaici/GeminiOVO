@@ -89,7 +89,7 @@ public final class RequestDedupIndex {
         PlanBudgetDto effectiveBudget = (budget == null) ? PlanBudgetDto.defaults() : budget;
 
         Hasher hasher = new Hasher();
-        hasher.writeInt(4); // canonical encoding version (all 56 PlanStepDto fields)
+        hasher.writeInt(5); // canonical encoding version (all 49 PlanStepDto fields)
         hasher.writeStr(worldId == null ? "" : worldId);
         hasher.writeStr(effectivePriority);
         hasher.writeStr(goal == null ? "" : goal);
@@ -357,14 +357,8 @@ public final class RequestDedupIndex {
             String fuelItemId = s.fuelItemId() == null ? "" : s.fuelItemId().trim();
             String entityUuid = s.entityUuid() == null ? "" : s.entityUuid().trim();
             String entityType = s.entityType() == null ? "" : s.entityType().trim();
-            boolean allowInterleave = Boolean.TRUE.equals(s.allowInterleave());
             String wakeOn = s.wakeOn() == null ? "" : s.wakeOn().trim();
             String fromStepRef = s.fromStepRef() == null ? "" : s.fromStepRef().trim();
-            String memoryKey = s.memoryKey() == null ? "" : s.memoryKey().trim();
-            String memorySource = s.memorySource() == null ? "" : s.memorySource().trim().toLowerCase(Locale.ROOT);
-            String memorySummary = s.memorySummary() == null ? "" : s.memorySummary();
-            String reusableName = s.reusableName() == null ? "" : s.reusableName().trim();
-            String proposalId = s.proposalId() == null ? "" : s.proposalId().trim();
             boolean allowClear = Boolean.TRUE.equals(s.allowClear());
             String menuOrigin = s.menuOrigin() == null ? "" : s.menuOrigin().trim().toLowerCase(Locale.ROOT);
             String selfViewId = s.selfViewId() == null ? "" : s.selfViewId().trim();
@@ -408,15 +402,8 @@ public final class RequestDedupIndex {
             writeStr(entityUuid);
             writeStr(entityType);
             writeOptInt(s.useTicks());
-            writeBool(allowInterleave);
             writeStr(wakeOn);
             writeStr(fromStepRef);
-            writeStr(memoryKey);
-            writeStr(memorySource);
-            writeStr(memorySummary);
-            writeStr(reusableName);
-            writeStr(proposalId);
-            writeOptInt(s.detourBudgetTicks());
             writeBool(allowClear);
             writeStr(menuOrigin);
             writeStr(selfViewId);

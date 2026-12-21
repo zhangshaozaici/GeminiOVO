@@ -51,8 +51,8 @@ class ActionMatrixTest {
             thenSteps, emptyList(), bodySteps, 1, emptyMap(),
             slotIndex, 0, if (type == "menu_click") "PICKUP" else null,
             expectedMenuGen, "up", hotbarSlot, hand, itemTag, null, null, null, DIM,
-            recipeId, null, entityUuid, entityType, null, null,
-            null, null, "mem-k", "test", "mem-s", "tmpl", "prop-1", 100, allowClear
+            recipeId, null, entityUuid, entityType, null,
+            null, null, allowClear
         )
 
         private fun collidingFootprintFor(type: String): OperationJournal.UnresolvedFootprint? = when (type) {
@@ -98,20 +98,18 @@ class ActionMatrixTest {
     }
 
     @Test
-    fun `ActionRegistry exposes all 32 actions with complete guard, budget, and interruptibility matrix`() {
+    fun `ActionRegistry exposes all 28 actions with complete guard, budget, and interruptibility matrix`() {
         val allSpecs = ActionRegistry.all().toList()
-        assertEquals(32, allSpecs.size, "Expected exactly 32 registered actions")
+        assertEquals(28, allSpecs.size, "Expected exactly 28 registered actions")
 
         val expectedBreakBudget = setOf("break_block", "harvest_blocks")
         val expectedPlaceBudget = setOf("place_block")
         val expectedReadOnly = setOf(
-            "look_at", "move_to", "follow", "say", "wait", "branch", "loop",
-            "save_memory", "forget_memory", "save_reusable_step", "propose_opportunistic"
+            "look_at", "move_to", "follow", "say", "wait", "branch", "loop"
         )
         val expectedInterruptible = setOf(
             "look_at", "move_to", "follow", "open_container", "close_container", "say", "wait",
-            "branch", "loop", "select_hotbar", "sleep", "mount_entity", "dismount",
-            "save_memory", "forget_memory", "save_reusable_step", "propose_opportunistic"
+            "branch", "loop", "select_hotbar", "sleep", "mount_entity", "dismount"
         )
         val expectedEntityMutating = setOf("attack_entity", "use_entity", "mount_entity", "dismount")
         val conservativeGuardPending = emptySet<String>()
@@ -127,7 +125,7 @@ class ActionMatrixTest {
             val candidate = step(
                 type = type,
                 itemId = if (type == "eat") "minecraft:bread" else "minecraft:iron_ingot",
-                bodySteps = if (type in setOf("loop", "save_reusable_step", "propose_opportunistic")) listOf(step("wait")) else emptyList()
+                bodySteps = if (type == "loop") listOf(step("wait")) else emptyList()
             )
 
             // Every colliding action must be blocked in BEFORE_EXECUTE
@@ -254,8 +252,7 @@ class ActionMatrixTest {
                     emptyList(), emptyList(), emptyList(), null, emptyMap(),
                     null, null, null, null, null, null,
                     null, null, null, null, null, "minecraft:the_nether",
-                    null, null, null, null, null, null,
-                    null, null, null, null, null, null, null, null, null
+                    null, null, null, null, null, null, null, null
                 ),
                 "job-2", null, POLICY, null, null, listOf(doubleChestTake),
                 UnresolvedDependencyGuard.CheckMode.BEFORE_EXECUTE, false
@@ -326,8 +323,7 @@ class ActionMatrixTest {
             null, null, null, null, null, null,
             emptyList(), emptyList(), emptyList(), null, emptyMap(),
             0, button, "SWAP", 2L, null, null, null, null, null, null, null, DIM,
-            null, null, null, null, null, null,
-            null, null, null, null, null, null, null, null, null
+            null, null, null, null, null, null, null, null
         )
         assertFalse(
             UnresolvedDependencyGuard.checkSingleStep(
@@ -392,15 +388,15 @@ class ActionMatrixTest {
     }
 
     @Test
-    fun `ActionRegistry describeActions returns versioned metadata driven by registry for all 32 actions`() {
+    fun `ActionRegistry describeActions returns versioned metadata driven by registry for all 28 actions`() {
         val all = ActionRegistry.describeActions(null)
         assertEquals("1.1.0", ActionRegistry.DEFINITION_VERSION)
         assertEquals(ActionRegistry.DEFINITION_VERSION, all["definition_version"])
-        assertEquals(32, all["total_count"])
-        assertEquals(32, all["matched_count"])
+        assertEquals(28, all["total_count"])
+        assertEquals(28, all["matched_count"])
         @Suppress("UNCHECKED_CAST")
         val actions = all["actions"] as List<Map<String, Any>>
-        assertEquals(32, actions.size)
+        assertEquals(28, actions.size)
         for (entry in actions) {
             val type = entry["type"] as String
             val spec = ActionRegistry.get(type)!!
@@ -462,9 +458,8 @@ class ActionMatrixTest {
             emptyList(), emptyList(), bodySteps, 1, emptyMap(),
             null, null, null, null, null, hotbarSlot,
             null, itemTag, null, null, null, DIM,
-            null, null, null, null, null, null,
             null, null, null, null, null,
-            null, null, null, null,
+            null, null, null,
             null, null,
             radius, blockIds, order, maxBlocks, autoApproach, autoEquip, skipIfAir, onFail
         )

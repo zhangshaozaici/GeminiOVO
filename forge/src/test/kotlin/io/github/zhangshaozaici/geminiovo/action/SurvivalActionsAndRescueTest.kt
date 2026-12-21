@@ -9,7 +9,6 @@ import io.github.zhangshaozaici.geminiovo.model.BlockPosDto
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EvidenceSource
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto
-import io.github.zhangshaozaici.geminiovo.planning.ReservationLedger
 import io.github.zhangshaozaici.geminiovo.planning.StepExecutionStatus
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy
 import io.github.zhangshaozaici.geminiovo.storage.CompanionStore
@@ -42,19 +41,14 @@ class SurvivalActionsAndRescueTest {
         }
     }
 
-    private fun step46(
+    private fun step39(
         id: String,
-        type: String,
-        proposalId: String? = null,
-        memoryKey: String? = null,
-        memorySummary: String? = null,
-        reusableName: String? = null
+        type: String
     ): PlanStepDto = PlanStepDto(
         id, type, null, null, null, null, null, null, null, null, null, null, null, null,
         emptyList(), emptyList(), emptyList(), null, emptyMap(),
         null, null, null, null, null, null, null, null, null, null, null, null,
-        null, null, null, null, null, null, null, null, memoryKey, null, memorySummary,
-        reusableName, proposalId, null, null
+        null, null, null, null, null, null, null, null
     )
 
     @Test
@@ -494,57 +488,29 @@ class SurvivalActionsAndRescueTest {
     }
 
     @Test
-    fun `ActionExecutor honors Stage 6 preemption metadata and Stage6StepHandler delegation`() {
+    fun `ActionExecutor honors preemption metadata`() {
         val executor = ActionExecutor(AccessPolicy(), OperationJournal())
 
         val unsafeTypes = listOf("craft", "smelt", "eat", "attack_entity", "use_entity", "use_item")
         for (t in unsafeTypes) {
-            executor.startStep("job-p", step46("s-$t", t), 1L)
+            executor.startStep("job-p", step39("s-$t", t), 1L)
             assertFalse(executor.hasInFlightWriteStep(), "$t before issue")
             executor.stepStateForTest.actionIssued = true
             assertTrue(executor.hasInFlightWriteStep(), "$t after issue")
             executor.clearStep(null)
         }
         for (t in listOf("sleep", "mount_entity", "dismount")) {
-            executor.startStep("job-p", step46("s-$t", t), 1L)
+            executor.startStep("job-p", step39("s-$t", t), 1L)
             executor.stepStateForTest.actionIssued = true
             assertFalse(executor.hasInFlightWriteStep(), "$t safe to preempt per ActionRegistry")
             executor.clearStep(null)
         }
-
-        // Default unwired propose_opportunistic returns OPPORTUNISTIC_PENDING
-        val propStep = step46("p1", "propose_opportunistic", proposalId = "prop-1")
-        executor.startStep("job-prop", propStep, 1L)
-        val propOut = executor.tickActiveStep(null, null, null, null, 2L)
-        assertEquals(StepExecutionStatus.OPPORTUNISTIC_PENDING, propOut.status())
-
-        // Default unwired save_memory fails honestly
-        val memStep = step46("m1", "save_memory", memoryKey = "base", memorySummary = "chest here")
-        executor.startStep("job-mem", memStep, 3L)
-        val memOut = executor.tickActiveStep(null, null, null, null, 4L)
-        assertEquals(StepExecutionStatus.FAILED, memOut.status())
-
-        // Wired Stage6StepHandler delegates cleanly
-        var capturedType: String? = null
-        executor.setStage6StepHandler { _, s, _, _ ->
-            capturedType = s.type()
-            ActionExecutor.TickOutcome(StepExecutionStatus.SUCCEEDED, "delegated", null)
-        }
-        executor.startStep("job-mem", memStep, 5L)
-        val delegated = executor.tickActiveStep(null, null, null, null, 6L)
-        assertEquals(StepExecutionStatus.SUCCEEDED, delegated.status())
-        assertEquals("save_memory", capturedType)
-        assertNotNull(delegated.detail())
     }
 
     @Test
-    fun `R8 ActionExecutor and SelfRescueController expose reservation ledger wiring`() {
-        val ledger = ReservationLedger()
+    fun `container tracking clears on closeOpenContainer and pending outgoing ops reduce availability`() {
         val journal = OperationJournal()
         val executor = ActionExecutor(AccessPolicy(), journal)
-        val rescue = SelfRescueController()
-        executor.setReservationLedger(ledger)
-        rescue.setReservationLedger(ledger)
 
         // Tracking getters clear cleanly on closeOpenContainer
         setField(executor, ActionExecutor::class.java, "openContainerPos", BlockPosDto(1, 64, 1))
@@ -556,15 +522,6 @@ class SurvivalActionsAndRescueTest {
         assertNull(executor.openContainerPos)
         assertNull(executor.openContainerDimension)
         assertEquals(0L, executor.openContainerMenuGen)
-
-        // Job A reserves sole bread; SelfRescueController sees 0 available bread, apple still usable
-        ledger.reserve("job-a", "minecraft:bread", 1, 1)
-        val foodAvail = SelfRescueController.availableEdibleCounts(
-            ledger,
-            mapOf("minecraft:bread" to 1, "minecraft:apple" to 2)
-        )
-        assertEquals(0, foodAvail["minecraft:bread"])
-        assertEquals(2, foodAvail["minecraft:apple"])
 
         // Pending outgoing unresolved ops reduce available counts; non-outgoing ops do not
         val unresolved = listOf(
@@ -697,7 +654,7 @@ class SurvivalActionsAndRescueTest {
         assertEquals("Smelted only 2/4", strictOut.detail())
 
         // Cooking phase detects furnace reopen/swap via menuGen mismatch without clicking
-        val bus = PacketEvidenceBus(false)
+        val bus = PacketEvidenceBus()
         val execSwap = ActionExecutor(AccessPolicy(), j)
         execSwap.setRuntimeContext(bus) { false }
         execSwap.startStep("job-swap", stepStrict, 30L)

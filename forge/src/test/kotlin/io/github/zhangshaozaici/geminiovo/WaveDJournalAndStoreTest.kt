@@ -164,8 +164,6 @@ class WaveDJournalAndStoreTest {
         assertFalse(store.setStopState(false, 0L, "", emptyList()))
         assertFalse(store.setUnresolvedOps(emptyList()))
         assertFalse(store.setEnvironmentMemories(emptyList()))
-        assertFalse(store.setSharedMemories(emptyList()))
-        assertFalse(store.setReusableSteps(emptyList()))
         assertFalse(store.isDirty)
 
         // Real safety-critical stop state change marks dirty
@@ -186,17 +184,6 @@ class WaveDJournalAndStoreTest {
         assertTrue(store.isDirty)
         store.setDirty(false)
         assertFalse(store.setUnresolvedOps(listOf(rec)))
-        assertFalse(store.isDirty)
-
-        // Shared memory mutation marks dirty immediately
-        val mem = CompanionStore.SharedMemoryRecord(
-            "base", "w1", "owner-1", "owner_told", true, 12L, 0L,
-            "minecraft:overworld", BlockPosDto(0, 64, 0), "home", emptyList()
-        )
-        assertTrue(store.setSharedMemories(listOf(mem)))
-        assertTrue(store.isDirty)
-        store.setDirty(false)
-        assertFalse(store.setSharedMemories(listOf(mem)))
         assertFalse(store.isDirty)
     }
 }

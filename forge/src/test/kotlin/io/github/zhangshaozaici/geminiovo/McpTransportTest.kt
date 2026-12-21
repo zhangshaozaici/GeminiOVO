@@ -104,13 +104,13 @@ class McpTransportTest {
         System.setProperty("geminiovo.mcp.port", "0")
         try {
             val homes = HomePaths(tempDir)
-            val ep1 = LocalMcpEndpoint(dummyDispatcher(), null, false, "0.1.0", homes)
+            val ep1 = LocalMcpEndpoint(dummyDispatcher(), "0.1.0", homes)
             val t1 = ep1.token
             assertTrue(t1.length >= 32)
             assertTrue(Files.exists(homes.tokenFile()))
             assertEquals(t1, Files.readString(homes.tokenFile(), StandardCharsets.UTF_8).trim())
 
-            val ep2 = LocalMcpEndpoint(dummyDispatcher(), null, false, "0.1.0", homes)
+            val ep2 = LocalMcpEndpoint(dummyDispatcher(), "0.1.0", homes)
             assertEquals(t1, ep2.token)
 
             ep2.start()
@@ -157,19 +157,16 @@ class McpTransportTest {
     fun `mcp bearer capability url notifications and single controller work across endpoints`(@TempDir tempDir: Path) {
         val prevProp = System.getProperty("geminiovo.mcp.port")
         System.setProperty("geminiovo.mcp.port", "0")
-        val ep = LocalMcpEndpoint(dummyDispatcher(), null, false, "0.1.0", HomePaths(tempDir))
+        val ep = LocalMcpEndpoint(dummyDispatcher(), "0.1.0", HomePaths(tempDir))
         ep.start()
         try {
             val port = ep.port
             val base = "http://127.0.0.1:$port"
             val initBody = """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"""
 
-            // /mcp without Authorization -> 401 + WWW-Authenticate
+            // /mcp without Authorization -> 401
             val noAuth = httpReq("POST", "$base/mcp", mapOf("Content-Type" to "application/json"), initBody)
             assertEquals(401, noAuth.status)
-            val wwwAuth = headerFirst(noAuth, "WWW-Authenticate")
-            assertNotNull(wwwAuth)
-            assertTrue(wwwAuth!!.contains("/.well-known/oauth-protected-resource"))
 
             // /mcp wrong Bearer -> 401
             val wrongBearer = httpReq(
@@ -255,164 +252,6 @@ class McpTransportTest {
     }
 
     @Test
-    fun `oauth 2_1 loopback flow enforces pkce s256 loopback redirects and single use codes`(@TempDir tempDir: Path) {
-        val prevProp = System.getProperty("geminiovo.mcp.port")
-        System.setProperty("geminiovo.mcp.port", "0")
-        val ep = LocalMcpEndpoint(dummyDispatcher(), null, false, "0.1.0", HomePaths(tempDir))
-        ep.start()
-        try {
-            val base = "http://127.0.0.1:${ep.port}"
-
-            // 1. Discovery endpoints
-            val prm = httpReq("GET", "$base/.well-known/oauth-protected-resource")
-            assertEquals(200, prm.status)
-            val prmJson = JsonParser.parseString(prm.body).asJsonObject
-            assertEquals("$base/mcp", prmJson.get("resource").asString)
-            assertEquals(base, prmJson.getAsJsonArray("authorization_servers")[0].asString)
-
-            val prmMcp = httpReq("GET", "$base/.well-known/oauth-protected-resource/mcp")
-            assertEquals(200, prmMcp.status)
-
-            val asMeta = httpReq("GET", "$base/.well-known/oauth-authorization-server")
-            assertEquals(200, asMeta.status)
-            val asJson = JsonParser.parseString(asMeta.body).asJsonObject
-            assertEquals("$base/oauth/authorize", asJson.get("authorization_endpoint").asString)
-            assertEquals("$base/oauth/token", asJson.get("token_endpoint").asString)
-            assertEquals("$base/oauth/register", asJson.get("registration_endpoint").asString)
-
-            // 2. Dynamic client registration: reject external redirect_uri (400), accept loopback (201)
-            val badReg = httpReq(
-                "POST",
-                "$base/oauth/register",
-                mapOf("Content-Type" to "application/json"),
-                """{"client_name":"Evil","redirect_uris":["https://evil.example/cb"]}"""
-            )
-            assertEquals(400, badReg.status)
-
-            val loopbackCb = "http://127.0.0.1:49999/callback"
-            val goodReg = httpReq(
-                "POST",
-                "$base/oauth/register",
-                mapOf("Content-Type" to "application/json"),
-                """{"client_name":"TestClient","redirect_uris":["$loopbackCb"]}"""
-            )
-            assertEquals(201, goodReg.status)
-            val clientId = JsonParser.parseString(goodReg.body).asJsonObject.get("client_id").asString
-
-            // Unregistered redirect_uri at /oauth/authorize -> 400 (never 302)
-            val badAuthReq = httpReq(
-                "GET",
-                "$base/oauth/authorize?response_type=code&client_id=$clientId&redirect_uri="
-                    + URLEncoder.encode("http://127.0.0.1:49999/other", StandardCharsets.UTF_8)
-                    + "&code_challenge=abc&code_challenge_method=S256"
-            )
-            assertEquals(400, badAuthReq.status)
-
-            // 3. Helper to run GET + POST /oauth/authorize
-            fun authorizeCode(verifier: String, state: String): String {
-                val challenge = sha256Base64Url(verifier)
-                val authGet = httpReq(
-                    "GET",
-                    "$base/oauth/authorize?response_type=code&client_id="
-                        + URLEncoder.encode(clientId, StandardCharsets.UTF_8)
-                        + "&redirect_uri=" + URLEncoder.encode(loopbackCb, StandardCharsets.UTF_8)
-                        + "&code_challenge=" + URLEncoder.encode(challenge, StandardCharsets.UTF_8)
-                        + "&code_challenge_method=S256&state=" + URLEncoder.encode(state, StandardCharsets.UTF_8)
-                )
-                assertEquals(200, authGet.status)
-                assertTrue(authGet.body.contains("TestClient"))
-                val csrfMatch = Regex("""name="csrf"\s+value="([^"]+)"""").find(authGet.body)
-                assertNotNull(csrfMatch)
-                val csrf = csrfMatch!!.groupValues[1]
-
-                val postBody = "csrf=${URLEncoder.encode(csrf, StandardCharsets.UTF_8)}&decision=allow"
-                val authPost = httpReq(
-                    "POST",
-                    "$base/oauth/authorize",
-                    mapOf("Content-Type" to "application/x-www-form-urlencoded"),
-                    postBody
-                )
-                assertEquals(302, authPost.status)
-                val loc = headerFirst(authPost, "Location")!!
-                assertTrue(loc.startsWith("$loopbackCb?"))
-
-                // CSRF replay must fail with 403
-                val replayCsrf = httpReq(
-                    "POST",
-                    "$base/oauth/authorize",
-                    mapOf("Content-Type" to "application/x-www-form-urlencoded"),
-                    postBody
-                )
-                assertEquals(403, replayCsrf.status)
-
-                val query = URI.create(loc).rawQuery
-                val params = query.split("&").associate {
-                    val idx = it.indexOf('=')
-                    URLDecoder.decode(it.substring(0, idx), StandardCharsets.UTF_8) to
-                        URLDecoder.decode(it.substring(idx + 1), StandardCharsets.UTF_8)
-                }
-                assertEquals(state, params["state"])
-                return params["code"]!!
-            }
-
-            // 4. Wrong PKCE verifier rejected (400)
-            val verifier1 = "verifier-secret-one-abcdefghijklmnopqrstuvwxyz-123456"
-            val code1 = authorizeCode(verifier1, "s1")
-            val badToken = httpReq(
-                "POST",
-                "$base/oauth/token",
-                mapOf("Content-Type" to "application/x-www-form-urlencoded"),
-                "grant_type=authorization_code&code=$code1&redirect_uri="
-                    + URLEncoder.encode(loopbackCb, StandardCharsets.UTF_8)
-                    + "&client_id=$clientId&code_verifier=wrong-verifier"
-            )
-            assertEquals(400, badToken.status)
-            assertTrue(badToken.body.contains("invalid_grant"))
-
-            // 5. Valid S256 verifier succeeds (200) and returns persistent token, then code replay fails (400)
-            val verifier2 = "verifier-secret-two-abcdefghijklmnopqrstuvwxyz-789012"
-            val code2 = authorizeCode(verifier2, "s2")
-            val encodedCb = URLEncoder.encode(loopbackCb, StandardCharsets.UTF_8)
-            val tokenBody = "grant_type=authorization_code&code=$code2&redirect_uri=$encodedCb&client_id=$clientId&code_verifier=$verifier2"
-            val goodToken = httpReq(
-                "POST",
-                "$base/oauth/token",
-                mapOf("Content-Type" to "application/x-www-form-urlencoded"),
-                tokenBody
-            )
-            assertEquals(200, goodToken.status)
-            val tokJson = JsonParser.parseString(goodToken.body).asJsonObject
-            assertEquals(ep.token, tokJson.get("access_token").asString)
-            assertEquals("Bearer", tokJson.get("token_type").asString)
-
-            val replayCode = httpReq(
-                "POST",
-                "$base/oauth/token",
-                mapOf("Content-Type" to "application/x-www-form-urlencoded"),
-                tokenBody
-            )
-            assertEquals(400, replayCode.status)
-            assertTrue(replayCode.body.contains("invalid_grant"))
-
-            // 6. Access token works on /mcp
-            val mcpPing = httpReq(
-                "POST",
-                "$base/mcp",
-                mapOf(
-                    "Authorization" to "Bearer ${tokJson.get("access_token").asString}",
-                    "Content-Type" to "application/json"
-                ),
-                """{"jsonrpc":"2.0","id":9,"method":"ping"}"""
-            )
-            assertEquals(200, mcpPing.status)
-        } finally {
-            ep.stop()
-            if (prevProp == null) System.clearProperty("geminiovo.mcp.port")
-            else System.setProperty("geminiovo.mcp.port", prevProp)
-        }
-    }
-
-    @Test
     fun `concurrent blocking get_events cannot starve control requests on 4-thread pool`(@TempDir tempDir: Path) {
         val prevProp = System.getProperty("geminiovo.mcp.port")
         System.setProperty("geminiovo.mcp.port", "0")
@@ -441,7 +280,7 @@ class McpTransportTest {
                 return mapOf("ok" to true, "tool" to toolName)
             }
         }
-        val ep = LocalMcpEndpoint(dispatcher, null, false, "0.1.0", HomePaths(tempDir))
+        val ep = LocalMcpEndpoint(dispatcher, "0.1.0", HomePaths(tempDir))
         ep.start()
         val clients = Executors.newFixedThreadPool(6)
         try {
@@ -659,7 +498,7 @@ class McpTransportTest {
         val getEventsProps = (byName["get_events"]!!["inputSchema"] as Map<String, Any>)["properties"] as Map<String, Any>
         assertTrue(getEventsProps.containsKey("summary"))
 
-        assertEquals(32, expectedTypes.size)
+        assertEquals(28, expectedTypes.size)
         assertTrue(expectedTypes.contains("harvest_blocks"))
         assertTrue(expectedTypes.contains("equip_item"))
         val planSubmitDesc = byName["plan_submit"]!!["description"] as String

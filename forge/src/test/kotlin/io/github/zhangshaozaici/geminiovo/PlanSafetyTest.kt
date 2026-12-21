@@ -16,7 +16,6 @@ import io.github.zhangshaozaici.geminiovo.planning.PlanDecision
 import io.github.zhangshaozaici.geminiovo.planning.PlanEngine
 import io.github.zhangshaozaici.geminiovo.planning.PlanState
 import io.github.zhangshaozaici.geminiovo.planning.PlanTickInput
-import io.github.zhangshaozaici.geminiovo.planning.ReservationLedger
 import io.github.zhangshaozaici.geminiovo.planning.StepExecutionStatus
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy
 import io.github.zhangshaozaici.geminiovo.protection.OwnerRegistry
@@ -506,11 +505,9 @@ class PlanSafetyTest {
     }
 
     @Test
-    fun `action executor allocation and outgoing reservation accounting align with shortage policy`() {
-        val ledger = ReservationLedger()
-        ledger.reserve("job-a", "minecraft:iron_ingot", 1, 1)
+    fun `action executor allocation and outgoing accounting align with shortage policy`() {
         val availableForB = ActionExecutor.subtractPendingOutgoing(
-            ledger.availableForJob("job-b", mapOf("minecraft:iron_ingot" to 1, "minecraft:oak_log" to 2)),
+            mapOf("minecraft:iron_ingot" to 0, "minecraft:oak_log" to 2),
             listOf(
                 CompanionStore.UnresolvedOpRecord(
                     "op-out", "job-b", "deliver", "minecraft:oak_log", 2, 0, 1, "unknown",
@@ -534,50 +531,6 @@ class PlanSafetyTest {
     }
 
     @Test
-    fun `bounded handoff stays opt-in for legacy callers and refuses awaiting op state`() {
-        val look0 = PlanStepDto(
-            "l0", "look_at", BlockPosDto(1, 64, 0), null, null, null, null, null,
-            null, null, null, null, null, null,
-            emptyList(), emptyList(), emptyList(), null, emptyMap()
-        )
-        val look1 = PlanStepDto(
-            "l1", "look_at", BlockPosDto(2, 64, 0), null, null, null, null, null,
-            null, null, null, null, null, null,
-            emptyList(), emptyList(), emptyList(), null, emptyMap()
-        )
-        val init = PlanState.createInitial("j-opt", "r-opt", "w1", "look", PlanBudgetDto.defaults(), listOf(look0, look1))
-        val legacyT1 = PlanEngine.tick(init, tickInput(currentTick = 1L))
-        assertTrue(legacyT1.decision is PlanDecision.IssueAction)
-        val legacyT2 = PlanEngine.tick(legacyT1.state, tickInput(currentTick = 2L, stepExecStatus = StepExecutionStatus.SUCCEEDED))
-        assertEquals(PlanDecision.WaitTick("advance_next_step", "step_succeeded_l0"), legacyT2.decision)
-        assertFalse(legacyT2.state.stepStarted)
-
-        val awaitingInput = PlanTickInput(
-            worldId = "w1",
-            currentTick = 2L,
-            stopped = false,
-            companionAlive = true,
-            companionPresent = true,
-            companionPos = BlockPosDto(0, 64, 0),
-            ownerPresent = true,
-            ownerPos = BlockPosDto(2, 64, 0),
-            openContainerPos = BlockPosDto(1, 64, 0),
-            stepExecStatus = StepExecutionStatus.SUCCEEDED,
-            stepExecDetail = "",
-            latestReceipt = JobReceiptView.empty(),
-            companionInventoryCounts = emptyMap(),
-            containerAccessAllowed = true,
-            allowBoundedHandoff = true
-        )
-        val awaitingBlocked = PlanEngine.tick(
-            legacyT1.state.copy(awaitingOpId = "op-pending", awaitingStepIndex = 0),
-            awaitingInput
-        )
-        assertEquals(PlanDecision.WaitTick("advance_next_step", "step_succeeded_l0"), awaitingBlocked.decision)
-        assertFalse(awaitingBlocked.state.stepStarted)
-    }
-
-    @Test
     fun `C3 typed on_fail skip whitelist enforces safety preconditions and skipped step_ref guard`() {
         val skipBreak = PlanStepDto(
             "b1", "break_block", BlockPosDto(1, 64, 0), null, null, null, null, null,
@@ -586,7 +539,6 @@ class PlanSafetyTest {
             null, null, null, null, null, null,
             null, null, null, null, null, null,
             null, null, null, null, null, null, null, null,
-            null, null, null, null, null, null, null,
             null, null,
             null, null, null, null, null, null, null, "skip"
         )
@@ -596,8 +548,7 @@ class PlanSafetyTest {
             emptyList(), emptyList(), emptyList(), null, emptyMap(),
             null, null, null, null, null, null,
             null, null, null, null, null, null,
-            null, null, null, null, null, null, null, "b1.pos",
-            null, null, null, null, null, null, null,
+            null, null, null, null, null, null, "b1.pos", null,
             null, null,
             null, null, null, null, null, null, null, null
         )

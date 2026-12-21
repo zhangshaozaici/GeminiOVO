@@ -42,7 +42,6 @@ public final class HarvestLoopPlanner {
     public static final String ORDER_TOP_DOWN = "top_down";
 
     public static final String STOP_OWNER_STOPPED = "owner_stopped";
-    public static final String STOP_CHAIN_MUTATION = "chain_mutation_out_of_scope";
     public static final String STOP_BLOCK_REPLACED = "block_replaced";
     public static final String STOP_BLOCK_DISAPPEARED = "block_disappeared";
     public static final String STOP_MAX_RELOCATES = "max_relocates_per_target";
@@ -365,8 +364,6 @@ public final class HarvestLoopPlanner {
         private final Map<String, BlockPosDto> opToTarget = new HashMap<>();
         private final Map<BlockPosDto, String> activeOpByTarget = new HashMap<>();
         private final Set<String> occupiedOpIds = new HashSet<>();
-        private final List<BlockPosDto> outOfScopeMutations = new ArrayList<>();
-        private final Set<BlockPosDto> outOfScopeMutationSet = new LinkedHashSet<>();
 
         private int attempted;
         private int collected;
@@ -512,10 +509,6 @@ public final class HarvestLoopPlanner {
 
         public int relocateCount(BlockPosDto pos) {
             return relocateCounts.getOrDefault(pos, 0);
-        }
-
-        public List<BlockPosDto> outOfScopeMutations() {
-            return List.copyOf(outOfScopeMutations);
         }
 
         public int effectiveWriteCap(int remainingBreakBudget) {
@@ -720,32 +713,6 @@ public final class HarvestLoopPlanner {
             }
             recordNoProgressInternal(STOP_MAX_NO_PROGRESS);
             return true;
-        }
-
-        /**
-         * Detects block mutations outside the frozen target set (e.g. chain-mining mods).
-         * Immediately halts with {@link #STOP_CHAIN_MUTATION} and never credits any target as confirmed.
-         */
-        public boolean detectOutOfScopeMutation(@Nullable Collection<BlockPosDto> changedPositions) {
-            if (changedPositions == null || changedPositions.isEmpty()) {
-                return false;
-            }
-            boolean detected = false;
-            for (BlockPosDto pos : changedPositions) {
-                if (pos == null) {
-                    continue;
-                }
-                if (!targetStates.containsKey(pos)) {
-                    detected = true;
-                    if (outOfScopeMutationSet.add(pos)) {
-                        outOfScopeMutations.add(pos);
-                    }
-                }
-            }
-            if (detected) {
-                markStopped(STOP_CHAIN_MUTATION);
-            }
-            return detected;
         }
 
         public void markStopped() {

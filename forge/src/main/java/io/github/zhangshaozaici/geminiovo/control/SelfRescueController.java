@@ -7,7 +7,6 @@ import io.github.zhangshaozaici.geminiovo.interaction.EntityAndSurvivalInteracti
 import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot;
-import io.github.zhangshaozaici.geminiovo.planning.ReservationLedger;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
@@ -100,7 +99,6 @@ public final class SelfRescueController {
     ) {}
 
     private final RescuePolicy policy;
-    @Nullable private ReservationLedger reservationLedger = null;
     private RescueKind activeKind = RescueKind.NONE;
     private boolean rescueControlsMovement = false;
     private boolean rescueStartedEating = false;
@@ -119,23 +117,6 @@ public final class SelfRescueController {
 
     public RescuePolicy getPolicy() {
         return policy;
-    }
-
-    public void setReservationLedger(@Nullable ReservationLedger ledger) {
-        this.reservationLedger = ledger;
-    }
-
-    public static Map<String, Integer> availableEdibleCounts(
-        @Nullable ReservationLedger ledger,
-        Map<String, Integer> inventoryCounts
-    ) {
-        if (inventoryCounts == null || inventoryCounts.isEmpty()) {
-            return Map.of();
-        }
-        if (ledger == null) {
-            return inventoryCounts;
-        }
-        return ledger.availableForJob("__self_rescue__", inventoryCounts);
     }
 
     public RescueKind getActiveKind() {
@@ -535,9 +516,7 @@ public final class SelfRescueController {
         if (companion == null) {
             return null;
         }
-        Map<String, Integer> available = availableEdibleCounts(
-            reservationLedger, CraftingAndSmelting.countInventoryByItem(companion)
-        );
+        Map<String, Integer> available = CraftingAndSmelting.countInventoryByItem(companion);
         ItemStack main = companion.getMainHandItem();
         if (isEdibleAndUnreserved(main, companion, available)) {
             return PacketEvidenceBus.itemIdOf(main);

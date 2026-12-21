@@ -15,26 +15,12 @@ import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PauseReason;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanBudgetDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.TaskMetricsView;
-import io.github.zhangshaozaici.geminiovo.planning.ActiveInterleave;
-import io.github.zhangshaozaici.geminiovo.planning.ConfirmResult;
-import io.github.zhangshaozaici.geminiovo.planning.DetourTickResult;
-import io.github.zhangshaozaici.geminiovo.planning.InterleaveContext;
-import io.github.zhangshaozaici.geminiovo.planning.InterleaveDecision;
-import io.github.zhangshaozaici.geminiovo.planning.InterleaveScheduler;
-import io.github.zhangshaozaici.geminiovo.planning.ItemAllocation;
-import io.github.zhangshaozaici.geminiovo.planning.ItemMatcher;
-import io.github.zhangshaozaici.geminiovo.planning.OpportunisticCoordinator;
-import io.github.zhangshaozaici.geminiovo.planning.OpportunisticProposal;
 import io.github.zhangshaozaici.geminiovo.planning.PlanDecision;
 import io.github.zhangshaozaici.geminiovo.planning.PlanEngine;
 import io.github.zhangshaozaici.geminiovo.planning.PlanModifyResult;
 import io.github.zhangshaozaici.geminiovo.planning.PlanState;
 import io.github.zhangshaozaici.geminiovo.planning.PlanTickInput;
 import io.github.zhangshaozaici.geminiovo.planning.PlanTickOutput;
-import io.github.zhangshaozaici.geminiovo.planning.ProposalKey;
-import io.github.zhangshaozaici.geminiovo.planning.ProposalOutcomeCode;
-import io.github.zhangshaozaici.geminiovo.planning.QueuedJobCandidate;
-import io.github.zhangshaozaici.geminiovo.planning.ReservationLedger;
 import io.github.zhangshaozaici.geminiovo.planning.StepExecutionStatus;
 import net.minecraft.world.inventory.AbstractFurnaceMenu;
 import net.minecraft.world.item.ItemStack;
@@ -108,15 +94,8 @@ public final class ActionControl {
         public final String requestId;
         public final String canonicalParamsHash;
         public final long submittedAtMs;
-        public final String journeyId;
         public final long submittedStopGeneration;
         public final Map<String, Map<String, String>> confirmedStepOutputs = new LinkedHashMap<>();
-        public final Set<String> registeredProposalIds = new HashSet<>();
-        public final Set<ProposalKey> handledApprovedProposals = new HashSet<>();
-        @Nullable public OpportunisticProposal pendingApprovedDetour = null;
-        @Nullable public String activeDetourProposalId = null;
-        public int activeDetourMainTailSize = -1;
-        public boolean detourStripPending = false;
         public long settledAtMs = -1L;
         public long stoppedAtTick = -1L;
         public int pathClearBlocksUsed = 0;
@@ -151,7 +130,6 @@ public final class ActionControl {
             this.requestId = requestId;
             this.canonicalParamsHash = canonicalParamsHash;
             this.submittedAtMs = submittedAtMs;
-            this.journeyId = jobId;
             this.submittedStopGeneration = submittedStopGeneration;
             this.state = state;
         }
@@ -282,8 +260,6 @@ public final class ActionControl {
     private final ActionExecutor executor;
     private final EventPublisher eventPublisher;
     private final RequestDedupIndex dedupIndex;
-    private final ReservationLedger reservationLedger = new ReservationLedger();
-    private final OpportunisticCoordinator opportunisticCoordinator = new OpportunisticCoordinator();
     private final List<Runnable> stateChangeListeners = new CopyOnWriteArrayList<>();
 
     private final String sessionToken = UUID.randomUUID().toString().substring(0, 8);
@@ -299,7 +275,6 @@ public final class ActionControl {
     private final Set<String> pendingWakeEventTags = new HashSet<>();
 
     @Nullable private PacketEvidenceBus evidenceBus = null;
-    @Nullable private ActiveInterleave activeInterleave = null;
     public static final class InventorySnapshotCache {
         public record CachedSnapshot(
             Map<String, Integer> counts,
@@ -431,7 +406,6 @@ public final class ActionControl {
             () -> remainingBreakBudgetForActive(),
             () -> remainingPlaceBudgetForActive()
         );
-        this.executor.setReservationLedger(this.reservationLedger);
     }
 
     private synchronized int remainingBreakBudgetForActive() {
@@ -453,10 +427,6 @@ public final class ActionControl {
         executor.setRuntimeContext(evidenceBus, this::isStopped);
     }
 
-    public OpportunisticCoordinator getOpportunisticCoordinator() {
-        return opportunisticCoordinator;
-    }
-
     public synchronized boolean hasInFlightWriteStep() {
         return executor.hasInFlightWriteStep();
     }
@@ -465,112 +435,6 @@ public final class ActionControl {
         if (tag != null && !tag.isBlank()) {
             pendingWakeEventTags.add(tag.trim());
         }
-    }
-
-    public synchronized void onOwnerDisconnected() {
-        opportunisticCoordinator.clearOnlineOnlyTodos();
-    }
-
-    @Nullable
-    public synchronized String getJourneyIdForJob(@Nullable String jobId) {
-        if (jobId == null) return null;
-        JobEntry e = jobsById.get(jobId);
-        return e != null ? e.journeyId : null;
-    }
-
-    @Nullable
-    private JobEntry findJobByJourneyId(@Nullable String journeyId) {
-        if (journeyId == null || journeyId.isBlank()) return null;
-        JobEntry direct = jobsById.get(journeyId);
-        if (direct != null) return direct;
-        for (JobEntry e : jobsById.values()) {
-            if (journeyId.equals(e.journeyId)) {
-                return e;
-            }
-        }
-        return null;
-    }
-
-    public synchronized ConfirmResult handleOpportunisticReply(
-        String proposalId,
-        String senderUuid,
-        String worldId,
-        boolean approve,
-        long currentTick
-    ) {
-        String boundOwner = ownerRegistry.getOwnerUuid() != null ? ownerRegistry.getOwnerUuid().toString() : null;
-        if (boundOwner != null && proposalId != null && !proposalId.isBlank()) {
-            OpportunisticProposal pending = opportunisticCoordinator.getPendingProposal(boundOwner);
-            if (pending != null && pending.getKey().getProposalId().equals(proposalId.trim())) {
-                JobEntry target = findJobByJourneyId(pending.getJourneyId());
-                if (target == null
-                    || target.state.getStatus().isTerminal()
-                    || target.state.getStatus() == JobStatus.BLOCKED
-                    || !target.state.getWorldId().equals(worldId)) {
-                    opportunisticCoordinator.endJourney(pending.getJourneyId());
-                }
-            }
-        }
-        var res = opportunisticCoordinator.handleOwnerReply(
-            proposalId, senderUuid, worldId, boundOwner, approve, currentTick, stopped, stopGeneration
-        );
-        Map<String, Object> fields = new LinkedHashMap<>();
-        fields.put("proposal_id", proposalId);
-        fields.put("sender_uuid", senderUuid);
-        fields.put("approve", approve);
-        fields.put("ok", res.getOk());
-        fields.put("code", res.getCode().name());
-        fields.put("detail", res.getDetail());
-        if (res.getOnlineOnlyTodo() != null) {
-            fields.put("saved_online_only_todo", true);
-        }
-        if (res.getOk() && approve && res.getCode() == ProposalOutcomeCode.OK && res.getProposal() != null) {
-            OpportunisticProposal proposal = res.getProposal();
-            String rejectedReason = null;
-            JobEntry target = findJobByJourneyId(proposal.getJourneyId());
-            if (boundOwner == null || !boundOwner.equals(proposal.getKey().getOwnerUuid())) {
-                rejectedReason = "bound_owner_mismatch";
-            } else if (!proposal.getKey().getWorldId().equals(worldId)) {
-                rejectedReason = "world_mismatch";
-            } else if (proposal.getStopGeneration() != stopGeneration) {
-                rejectedReason = "stop_generation_mismatch";
-            } else if (target == null
-                || target.state.getStatus().isTerminal()
-                || target.state.getStatus() == JobStatus.BLOCKED
-                || !target.state.getWorldId().equals(worldId)) {
-                rejectedReason = "journey_not_active";
-            } else {
-                String validationErr = PlanEngine.validateSteps(proposal.getSteps());
-                if (validationErr != null) {
-                    rejectedReason = "invalid_steps:" + validationErr;
-                } else {
-                    UnresolvedDependencyGuard.GuardResult guard = UnresolvedDependencyGuard.checkSteps(
-                        proposal.getSteps(), target.jobId, null, accessPolicy, null,
-                        executor.getOpenContainerPos(), journal.getAllUnresolvedFootprints(),
-                        UnresolvedDependencyGuard.CheckMode.STATIC_PLAN, false
-                    );
-                    if (!guard.allowed()) {
-                        rejectedReason = "unresolved_conflict:" + guard.reason();
-                    } else if (!target.handledApprovedProposals.add(proposal.getKey())) {
-                        rejectedReason = "duplicate_approval";
-                    } else {
-                        target.pendingApprovedDetour = proposal;
-                        fields.put("detour_enqueued", true);
-                    }
-                }
-            }
-            if (rejectedReason != null) {
-                opportunisticCoordinator.finishActiveDetour(proposal.getJourneyId());
-                fields.put("detour_enqueued", false);
-                fields.put("detour_rejected_reason", rejectedReason);
-            }
-        }
-        eventPublisher.publish("opportunistic_reply", fields);
-        return res;
-    }
-
-    public ReservationLedger getReservationLedger() {
-        return reservationLedger;
     }
 
     public void addStateChangeListener(Runnable listener) {
@@ -760,81 +624,27 @@ public final class ActionControl {
         return true;
     }
 
-    private boolean isEligibleBoundedHandoff(
-        JobEntry entry,
-        PlanState curState,
-        StepExecutionStatus effectiveExecStatus,
-        boolean exclusiveSlotConsumedThisTick,
-        boolean preemptionPending,
-        String worldId,
-        @Nullable CompanionPlayer companion,
-        JobReceiptView latestReceipt,
-        @Nullable String activeProposalId
-    ) {
-        if (exclusiveSlotConsumedThisTick || preemptionPending || stopped) return false;
-        if (companion == null || !companion.isAlive() || companion.isRemoved()) return false;
-        if (!curState.getWorldId().equals(worldId)) return false;
-        if (!curState.getStepStarted() || effectiveExecStatus != StepExecutionStatus.SUCCEEDED) return false;
-        if (entry.suspendedReceipt != null) return false;
-        if (activeProposalId != null && !activeProposalId.isBlank()) return false;
-        if (curState.getPendingProposalId() != null && !curState.getPendingProposalId().isBlank()) return false;
-        if (curState.getResumableOnReceiptConfirmation() || curState.getAwaitingOpId() != null || curState.getAwaitingStepIndex() >= 0) {
-            return false;
-        }
-        if (companion.containerMenu != null && companion.containerMenu.getCarried() != null && !companion.containerMenu.getCarried().isEmpty()) {
-            return false;
-        }
-        if (latestReceipt.effects() == EffectsState.UNKNOWN || latestReceipt.pendingUnknownCount() > 0) return false;
-        if (executor.hasActiveStep() || executor.hasInFlightWriteStep()) return false;
-        if (journal.hasUnsettledActiveOpForJob(entry.jobId)) return false;
-        int curIdx = curState.getStepIndex();
-        int nextIdx = curIdx + 1;
-        if (curIdx < 0 || nextIdx >= curState.getSteps().size()) return false;
-        PlanStepDto completedStep = curState.getSteps().get(curIdx);
-        PlanStepDto nextStep = curState.getSteps().get(nextIdx);
-        if (!"look_at".equals(completedStep.type()) || !"look_at".equals(nextStep.type())) return false;
-        if (nextStep.fromStepRef() != null && !nextStep.fromStepRef().isBlank()) return false;
-        if (nextStep.targetPos() == null) return false;
-        ActionRegistry.ActionSpec completedSpec = ActionRegistry.get(completedStep.type());
-        ActionRegistry.ActionSpec nextSpec = ActionRegistry.get(nextStep.type());
-        return completedSpec != null && nextSpec != null
-            && !completedSpec.mutatesAnyWrite() && !completedSpec.requiresBreakBudget() && !completedSpec.requiresPlaceBudget()
-            && !nextSpec.mutatesAnyWrite() && !nextSpec.requiresBreakBudget() && !nextSpec.requiresPlaceBudget();
-    }
-
     private void pauseBlockedDispatch(
         JobEntry entry,
         PlanState curState,
-        PlanState postTickState,
-        boolean isBoundedHandoffDispatch,
         JobStatus status,
         PauseReason pauseReason,
         String detail,
         boolean resumable,
-        String rule,
-        @Nullable CompanionPlayer companion,
-        long currentTick,
-        @Nullable ServerLevel level
+        String rule
     ) {
-        PlanState baseState = isBoundedHandoffDispatch ? postTickState : curState;
-        int adjustedActions = isBoundedHandoffDispatch
-            ? Math.max(0, postTickState.getExecutedActionCount() - 1)
-            : curState.getExecutedActionCount();
-        int nextTicks = isBoundedHandoffDispatch
-            ? postTickState.getTicksElapsed()
-            : curState.getTicksElapsed() + 1;
-        entry.state = baseState.recordDecision(
+        entry.state = curState.recordDecision(
             status,
             pauseReason,
             detail,
-            baseState.getStepIndex(),
-            baseState.getCompletedSteps(),
-            adjustedActions,
-            nextTicks,
+            curState.getStepIndex(),
+            curState.getCompletedSteps(),
+            curState.getExecutedActionCount(),
+            curState.getTicksElapsed() + 1,
             false,
             -1L,
-            baseState.getSteps(),
-            baseState.getLoopIterations(),
+            curState.getSteps(),
+            curState.getLoopIterations(),
             resumable,
             null,
             -1,
@@ -846,8 +656,6 @@ public final class ActionControl {
             if (!pausedWaitingJobIds.contains(entry.jobId)) {
                 pausedWaitingJobIds.addLast(entry.jobId);
             }
-        } else {
-            reservationLedger.release(entry.jobId);
         }
         String eventType = status == JobStatus.BLOCKED ? "plan_blocked" : "plan_paused";
         Map<String, Object> ev = new LinkedHashMap<>();
@@ -858,38 +666,13 @@ public final class ActionControl {
         ev.put("resumable", resumable && status == JobStatus.PAUSED);
         ev.put("terminal", status.isTerminal());
         eventPublisher.publish(eventType, ev);
-        releaseActiveJobOrReturnFromInterleave(entry, companion, "interleaved_dispatch_blocked", currentTick, level);
-    }
-
-    private void releaseActiveJobOrReturnFromInterleave(
-        JobEntry entry,
-        @Nullable CompanionPlayer companion,
-        String reason,
-        long currentTick,
-        @Nullable ServerLevel level
-    ) {
-        if (activeInterleave != null && entry.jobId.equals(activeInterleave.getInterleavedJobId())) {
-            JobEntry primaryEntry = jobsById.get(activeInterleave.getPrimaryJobId());
-            if (primaryEntry != null && !stopped) {
-                returnFromInterleave(primaryEntry, entry, companion, reason, currentTick, level);
-            } else {
-                InterleaveScheduler.releaseInterleavedReservations(activeInterleave, reservationLedger);
-                activeInterleave = null;
-                activeJobId = null;
-            }
-        } else {
-            activeJobId = null;
-        }
+        activeJobId = null;
     }
 
     public void clearForArenaReset(@Nullable CompanionPlayer companion) {
         synchronized (this) {
             executor.clearStep(companion);
             executor.closeOpenContainer(companion);
-            if (activeInterleave != null) {
-                InterleaveScheduler.releaseInterleavedReservations(activeInterleave, reservationLedger);
-                activeInterleave = null;
-            }
             activeJobId = null;
             queuedJobIds.clear();
             preemptedJobIds.clear();
@@ -902,9 +685,7 @@ public final class ActionControl {
             lastObservedInventoryCounts = null;
             lastObservedMenuData = Map.of();
             lastObservedMenuGen = -1L;
-            opportunisticCoordinator.clearOnlineOnlyTodos();
             for (JobEntry j : jobsById.values()) {
-                reservationLedger.release(j.jobId);
                 clearJobVolatileState(j);
             }
             lastExecStatus = StepExecutionStatus.IDLE;
@@ -1057,44 +838,13 @@ public final class ActionControl {
                     if (prev != null && !prev.state.getStatus().isSettled()) {
                         if (isActiveStepUnsafeToPreempt(prev)
                             || (companion != null && companion.containerMenu != null && !companion.containerMenu.getCarried().isEmpty())) {
-                            reserveDeclaredItemsForJob(jobId, steps, companion);
                             preemptedJobIds.addFirst(jobId);
                             updateQueueBlockState(entry, QUEUED_REASON_DEFERRED_PREEMPT, List.of(), NEXT_ACTION_WAIT_TURN, true);
                             outcomeMessage = "deferred_preempt_write_in_flight";
                         } else {
                             final JobEntry yieldingPrev = prev;
                             UnresolvedDependencyGuard.GuardResult handoff = tryAcquireAndHandover(
-                                entry, steps, false, level, companion, openPos, unresolved, null, null, () -> {
-                                    if (activeInterleave != null && yieldingPrev.jobId.equals(activeInterleave.getInterleavedJobId())) {
-                                        ActiveInterleave binding = this.activeInterleave;
-                                        JobEntry primaryEntry = jobsById.get(binding.getPrimaryJobId());
-                                        if (primaryEntry != null) {
-                                            returnFromInterleave(primaryEntry, yieldingPrev, companion, "preempted", -1L, level);
-                                            if (!primaryEntry.state.getStatus().isSettled()) {
-                                                if (!preemptedJobIds.contains(primaryEntry.jobId)) {
-                                                    preemptedJobIds.addFirst(primaryEntry.jobId);
-                                                }
-                                                updateQueueBlockState(primaryEntry, QUEUED_REASON_BUSY, List.of(), NEXT_ACTION_WAIT_TURN, true);
-                                            }
-                                        } else {
-                                            this.activeInterleave = null;
-                                            cleanupStepTransition(TransitionKind.YIELD, companion);
-                                            if (canCloseOpenContainer(yieldingPrev.jobId, level, companion)) {
-                                                executor.closeOpenContainer(companion);
-                                            }
-                                            InterleaveScheduler.releaseInterleavedReservations(binding, reservationLedger);
-                                            if (!yieldingPrev.state.getStatus().isSettled()) {
-                                                yieldInterleavedEntryToQueue(
-                                                    yieldingPrev, "Yielded for preempting job " + jobId, "yield_preempt"
-                                                );
-                                            }
-                                        }
-                                        activeJobId = jobId;
-                                        lastExecStatus = StepExecutionStatus.IDLE;
-                                        lastExecDetail = "";
-                                        lastExecOpId = null;
-                                        return;
-                                    }
+                                entry, steps, false, level, companion, openPos, unresolved, () -> {
                                     cleanupStepTransition(TransitionKind.YIELD, companion);
                                     if (canCloseOpenContainer(yieldingPrev.jobId, level, companion)) {
                                         executor.closeOpenContainer(companion);
@@ -1133,7 +883,7 @@ public final class ActionControl {
                         }
                     } else {
                         UnresolvedDependencyGuard.GuardResult handoff = tryAcquireAndHandover(
-                            entry, steps, false, level, companion, openPos, unresolved, null, null, () -> {
+                            entry, steps, false, level, companion, openPos, unresolved, () -> {
                                 activeJobId = jobId;
                                 lastExecStatus = StepExecutionStatus.IDLE;
                                 lastExecDetail = "";
@@ -1150,7 +900,7 @@ public final class ActionControl {
                     }
                 } else {
                     UnresolvedDependencyGuard.GuardResult handoff = tryAcquireAndHandover(
-                        entry, steps, false, level, companion, openPos, unresolved, null, null, () -> {
+                        entry, steps, false, level, companion, openPos, unresolved, () -> {
                             activeJobId = jobId;
                             lastExecStatus = StepExecutionStatus.IDLE;
                             lastExecDetail = "";
@@ -1168,7 +918,7 @@ public final class ActionControl {
                 }
             } else if (activeJobId == null) {
                 UnresolvedDependencyGuard.GuardResult handoff = tryAcquireAndHandover(
-                    entry, steps, false, level, companion, openPos, unresolved, null, null, () -> {
+                    entry, steps, false, level, companion, openPos, unresolved, () -> {
                         activeJobId = jobId;
                         lastExecStatus = StepExecutionStatus.IDLE;
                         lastExecDetail = "";
@@ -1184,8 +934,6 @@ public final class ActionControl {
                     outcomeMessage = "accepted";
                 }
             } else {
-                // Plain busy-queued job keeps existing reservation policy.
-                reserveDeclaredItemsForJob(jobId, steps, companion);
                 queuedJobIds.addLast(jobId);
                 updateQueueBlockState(entry, QUEUED_REASON_BUSY, List.of(), NEXT_ACTION_WAIT_TURN, true);
                 outcomeMessage = "accepted";
@@ -1307,47 +1055,14 @@ public final class ActionControl {
                 return new ModifyOutcome(false, res.getErrorCode(), msg, jobId,
                     entry.state.getPlanRev(), res.getPreservedCompletedSteps());
             }
-            PlanState prevState = entry.state;
-            int remStart = res.getState().getStepStarted()
-                ? Math.min(res.getState().getStepIndex() + 1, res.getState().getSteps().size())
-                : Math.min(res.getState().getStepIndex(), res.getState().getSteps().size());
-            List<PlanStepDto> remainingUnstarted = res.getState().getSteps().subList(remStart, res.getState().getSteps().size());
-            Map<String, Integer> prevReservations = reservationLedger.snapshot(jobId);
-            Map<String, Integer> newReservations = computeDeclaredItemReservations(
-                jobId, remainingUnstarted, companion, null, null
-            );
-            if (newReservations == null) {
-                return new ModifyOutcome(false, "INSUFFICIENT_STOCK", "Insufficient unreserved stock for modified tail",
-                    jobId, prevState.getPlanRev(), prevState.getCompletedSteps());
-            }
-            try {
-                reservationLedger.replace(jobId, newReservations);
-                entry.state = stripNonInternalStepOutputs(res.getState());
-            } catch (RuntimeException ex) {
-                entry.state = prevState;
-                reservationLedger.replace(jobId, prevReservations);
-                throw ex;
-            }
+            entry.state = stripNonInternalStepOutputs(res.getState());
             // Invalidate confirmed step outputs on tail modification so edited steps re-verify live facts.
             entry.confirmedStepOutputs.clear();
-            if (entry.activeDetourProposalId != null) {
-                // modifyTail preserves an in-flight step. Keep charging that step to
-                // the original journey until it finishes or its remaining budget expires.
-                if (entry.state.getStepStarted() || entry.state.getAwaitingStepIndex() >= entry.state.getStepIndex()) {
-                    entry.activeDetourMainTailSize = tailSteps.size();
-                } else {
-                    entry.activeDetourProposalId = null;
-                    entry.activeDetourMainTailSize = -1;
-                    entry.detourStripPending = false;
-                    opportunisticCoordinator.finishActiveDetour(entry.journeyId);
-                }
-            }
             if (queuedJobIds.contains(jobId) || preemptedJobIds.contains(jobId)) {
                 refreshSingleQueuedBlockState(
                     entry, level, companion, journal.getAllUnresolvedFootprints(), executor.getOpenContainerPos()
                 );
             }
-            opportunisticCoordinator.onReplan(entry.journeyId);
             syncDedup(entry);
             return new ModifyOutcome(true, null, "modified", jobId,
                 entry.state.getPlanRev(), res.getPreservedCompletedSteps());
@@ -1389,20 +1104,10 @@ public final class ActionControl {
         this.stopReason = stopText;
         this.lastStopTick = currentTick;
         this.lastStopLatencyTicks = 0L;
-        opportunisticCoordinator.onOwnerStop(currentTick);
 
         cleanupStepTransition(TransitionKind.CANCEL_OR_INVALIDATE, companion);
         String invalidatedId = null;
         List<String> inFlight = List.of();
-
-        if (activeInterleave != null) {
-            String suspendedPrimaryId = activeInterleave.getPrimaryJobId();
-            InterleaveScheduler.releaseInterleavedReservations(activeInterleave, reservationLedger);
-            activeInterleave = null;
-            if (suspendedPrimaryId != null && !suspendedPrimaryId.equals(activeJobId) && !queuedJobIds.contains(suspendedPrimaryId)) {
-                queuedJobIds.addFirst(suspendedPrimaryId);
-            }
-        }
 
         if (activeJobId != null) {
             JobEntry entry = jobsById.get(activeJobId);
@@ -1431,7 +1136,6 @@ public final class ActionControl {
                     stoppedTodoJobIds.add(entry.jobId);
                 }
                 clearJobVolatileState(entry);
-                reservationLedger.release(entry.jobId);
             }
             activeJobId = null;
         }
@@ -1529,14 +1233,6 @@ public final class ActionControl {
 
     private boolean invalidateActiveAndQueuedJobs(String detail, long currentTick) {
         boolean changed = false;
-        if (activeInterleave != null) {
-            String suspendedPrimaryId = activeInterleave.getPrimaryJobId();
-            InterleaveScheduler.releaseInterleavedReservations(activeInterleave, reservationLedger);
-            activeInterleave = null;
-            if (suspendedPrimaryId != null && !suspendedPrimaryId.equals(activeJobId) && !queuedJobIds.contains(suspendedPrimaryId)) {
-                queuedJobIds.addFirst(suspendedPrimaryId);
-            }
-        }
         if (activeJobId != null) {
             JobEntry entry = jobsById.get(activeJobId);
             if (entry != null && !entry.state.getStatus().isTerminal()) {
@@ -1559,8 +1255,6 @@ public final class ActionControl {
                 entry.settledAtMs = System.currentTimeMillis();
                 lastCompletedTaskDurationMs = Math.max(1L, entry.settledAtMs - entry.submittedAtMs);
                 clearJobVolatileState(entry);
-                opportunisticCoordinator.endJourney(entry.journeyId);
-                reservationLedger.release(entry.jobId);
                 changed = true;
             }
             activeJobId = null;
@@ -1612,10 +1306,6 @@ public final class ActionControl {
                 stoppedTodoJobIds.add(qe.jobId);
             }
             clearJobVolatileState(qe);
-            if (newStatus != JobStatus.STOPPED) {
-                opportunisticCoordinator.endJourney(qe.journeyId);
-            }
-            reservationLedger.release(qe.jobId);
             changed = true;
         }
         return changed;
@@ -1685,7 +1375,7 @@ public final class ActionControl {
                 && executor.executionMode(nextId, remaining.get(0), companion)
                     == UnresolvedDependencyGuard.CheckMode.CONTINUE_CONFIRMED_CURSOR;
             UnresolvedDependencyGuard.GuardResult handoff = tryAcquireAndHandover(
-                next, remaining, continuingCursor, level, companion, openPos, unresolved, null, null, () -> {
+                next, remaining, continuingCursor, level, companion, openPos, unresolved, () -> {
                     it.remove();
                     next.settledAtMs = -1L;
                     activeJobId = nextId;
@@ -1699,7 +1389,6 @@ public final class ActionControl {
             if (handoff.allowed()) {
                 return true;
             }
-            reservationLedger.release(next.jobId);
             updateQueueBlockState(next, QUEUED_REASON_BLOCKED_UNRESOLVED, handoff.blockingOpIds(), NEXT_ACTION_WAIT_EVIDENCE, true);
         }
         return false;
@@ -1720,10 +1409,6 @@ public final class ActionControl {
         if (jobsById.size() <= MAX_RETAINED_TERMINAL_JOBS) return;
         Set<String> protectedIds = new HashSet<>(journal.getUnresolvedJobIds());
         if (activeJobId != null) protectedIds.add(activeJobId);
-        if (activeInterleave != null) {
-            protectedIds.add(activeInterleave.getPrimaryJobId());
-            protectedIds.add(activeInterleave.getInterleavedJobId());
-        }
         protectedIds.addAll(queuedJobIds);
         protectedIds.addAll(preemptedJobIds);
         protectedIds.addAll(pausedWaitingJobIds);
@@ -1823,21 +1508,10 @@ public final class ActionControl {
                     );
                     if (!otherGuard.allowed()) {
                         String deferredId = entry.jobId;
-                        if (activeInterleave != null && deferredId.equals(activeInterleave.getInterleavedJobId())) {
-                            JobEntry primaryEntry = jobsById.get(activeInterleave.getPrimaryJobId());
-                            if (primaryEntry != null) {
-                                returnFromInterleave(primaryEntry, entry, companion, "interleaved_blocked_unresolved", currentTick, level);
-                                updateQueueBlockState(entry, QUEUED_REASON_BLOCKED_UNRESOLVED, otherGuard.blockingOpIds(), NEXT_ACTION_WAIT_EVIDENCE, true);
-                                return;
-                            }
-                            InterleaveScheduler.releaseInterleavedReservations(activeInterleave, reservationLedger);
-                            activeInterleave = null;
-                        }
                         activeJobId = null;
                         lastExecStatus = StepExecutionStatus.IDLE;
                         lastExecDetail = "";
                         lastExecOpId = null;
-                        reservationLedger.release(deferredId);
                         updateQueueBlockState(entry, QUEUED_REASON_BLOCKED_UNRESOLVED, otherGuard.blockingOpIds(), NEXT_ACTION_WAIT_EVIDENCE, true);
                         promoteNextEligibleJob(level, companion);
                         if (!queuedJobIds.contains(deferredId) && !preemptedJobIds.contains(deferredId)) {
@@ -1865,7 +1539,6 @@ public final class ActionControl {
                             "guard_own_unresolved_pause"
                         );
                         syncDedup(entry);
-                        reservationLedger.release(entry.jobId);
                         entry.settledAtMs = System.currentTimeMillis();
                         lastExecStatus = StepExecutionStatus.IDLE;
                         lastExecDetail = "";
@@ -1878,41 +1551,20 @@ public final class ActionControl {
                         pauseEv.put("resumable", false);
                         pauseEv.put("terminal", false);
                         eventPublisher.publish("plan_paused", pauseEv);
-                        releaseActiveJobOrReturnFromInterleave(entry, companion, "interleaved_own_unresolved_pause", currentTick, level);
+                        activeJobId = null;
                         return;
                     }
                 }
             }
 
             // 1. If a Java action step is currently active and we're not stopped & companion alive, tick it first
-            boolean exclusiveSlotConsumedThisTick = false;
             if (!stopped && companion != null && companion.isAlive() && executor.hasActiveStep()) {
-                exclusiveSlotConsumedThisTick = true;
-                PlanStepDto activeStepBeforeTick = (entry.state.getStepIndex() >= 0 && entry.state.getStepIndex() < entry.state.getSteps().size())
-                    ? entry.state.getSteps().get(entry.state.getStepIndex())
-                    : null;
                 ActionExecutor.TickOutcome out = executor.tickActiveStep(server, level, companion, boundOwner, currentTick);
                 entry.pathClearBlocksUsed += executor.consumePathBlocksCleared();
                 lastExecStatus = out.status();
                 lastExecDetail = out.detail();
                 lastExecOpId = out.opId();
                 if (out.suspendedReceipt() != null) entry.suspendedReceipt = out.suspendedReceipt();
-                if (activeStepBeforeTick != null && lastExecStatus == StepExecutionStatus.OPPORTUNISTIC_PENDING) {
-                    registerPendingProposalStopGen(entry, activeStepBeforeTick);
-                }
-            }
-
-            // 1.5 R11: opportunistic proposal passing, safe-point detour splicing, and non-refreshing budget tick
-            if (!stopped && companion != null && companion.isAlive()) {
-                opportunisticCoordinator.markPassedForJourneyIfMoved(
-                    entry.journeyId, BlockPosDto.from(companion.blockPosition())
-                );
-            }
-            if (entry.activeDetourProposalId != null) {
-                handleActiveDetourTick(entry, companion, stopped);
-            }
-            if (entry.pendingApprovedDetour != null && entry.activeDetourProposalId == null) {
-                trySpliceApprovedDetour(entry, level, worldId, companion);
             }
 
             // 1.6 R10: invalidate stale outputs and capture verified facts for any newly succeeded step
@@ -1943,160 +1595,15 @@ public final class ActionControl {
             // 3. Build immutable snapshot (cached by timesChanged + slot fingerprint) and invoke Kotlin PlanEngine.tick()
             InventorySnapshotCache.CachedSnapshot invSnap = inventorySnapshotCache.getOrBuild(companion);
             Map<String, Integer> immutableInv = invSnap.counts();
-            Map<String, Integer> pendingOutgoing = computePendingOutgoingByItem();
             Map<String, Integer> unreservedInv = Map.copyOf(
-                reservationLedger.availableForJob(entry.jobId, immutableInv, pendingOutgoing)
+                ActionExecutor.subtractPendingOutgoing(immutableInv, journal.exportLiveBlockedUnresolvedRecords())
             );
             Map<String, Set<String>> immutableTags = invSnap.tags();
             Set<String> eventTags = collectWakeEventTags(companion, immutableInv);
-            boolean primaryWakeReady = false;
-
-            // 3.1 Evaluate active interleave return BEFORE advancing interleaved job (never interrupt in-flight writes unless stopped)
-            if (activeInterleave != null) {
-                JobEntry primaryEntry = jobsById.get(activeInterleave.getPrimaryJobId());
-                if (primaryEntry != null && (!executor.hasInFlightWriteStep() || stopped)) {
-                    boolean cursorDirty = companion != null && !companion.containerMenu.getCarried().isEmpty();
-                    boolean ownerNearby = companion != null && boundOwner != null && !boundOwner.isRemoved()
-                        && companion.distanceTo(boundOwner) <= PlanEngine.DEFAULT_OWNER_NEARBY_RANGE;
-                    primaryWakeReady = isPrimaryWakeReady(primaryEntry.state, eventTags, ownerNearby);
-                    InterleaveContext iCtx = new InterleaveContext(
-                        primaryEntry.state,
-                        currentTick,
-                        stopped,
-                        cursorDirty,
-                        List.of(),
-                        List.of(),
-                        Set.copyOf(completedJobIds),
-                        immutableInv,
-                        activeInterleave.getReturnDeadlineTick(),
-                        activeInterleave,
-                        entry.state,
-                        primaryWakeReady,
-                        AccessPolicy.dimensionIdOf(level),
-                        executor.getOpenContainerPos(),
-                        pendingOutgoing
-                    );
-                    InterleaveDecision iDec = InterleaveScheduler.evaluate(iCtx, reservationLedger);
-                    if (iDec instanceof InterleaveDecision.ReturnToPrimary ret) {
-                        returnFromInterleave(primaryEntry, entry, companion, ret.getReason(), currentTick, level);
-                        entry = primaryEntry;
-                        curState = entry.state;
-                        unreservedInv = Map.copyOf(
-                            reservationLedger.availableForJob(entry.jobId, immutableInv, pendingOutgoing)
-                        );
-                    }
-                }
-            }
-
-            // 3.2 If primary job is in a safe WAITING window with allowInterleave, evaluate picking one independent queued job
-            boolean hasEligibleInterleave = false;
-            if (activeInterleave == null && !stopped && !executor.hasActiveStep() && !queuedJobIds.isEmpty()
-                && curState.getStatus() == JobStatus.WAITING && curState.getInterleaveWindowOpen()
-                && companion != null && companion.isAlive()) {
-                boolean cursorDirty = !companion.containerMenu.getCarried().isEmpty();
-                boolean ownerNearby = boundOwner != null && !boundOwner.isRemoved()
-                    && companion.distanceTo(boundOwner) <= PlanEngine.DEFAULT_OWNER_NEARBY_RANGE;
-                primaryWakeReady = isPrimaryWakeReady(curState, eventTags, ownerNearby);
-                List<QueuedJobCandidate> candidates = buildInterleaveCandidates(
-                    level, companion, AccessPolicy.dimensionIdOf(level), immutableTags
-                );
-                long deadline = InterleaveScheduler.computeReturnDeadlineTick(curState, 2L);
-                InterleaveContext iCtx = new InterleaveContext(
-                    curState,
-                    currentTick,
-                    stopped,
-                    cursorDirty,
-                    List.of(),
-                    candidates,
-                    Set.copyOf(completedJobIds),
-                    immutableInv,
-                    deadline,
-                    null,
-                    null,
-                    primaryWakeReady,
-                    AccessPolicy.dimensionIdOf(level),
-                    executor.getOpenContainerPos(),
-                    pendingOutgoing
-                );
-                List<QueuedJobCandidate> ranked = InterleaveScheduler.rankEligibleCandidates(iCtx, reservationLedger);
-                if (!ranked.isEmpty()) {
-                    List<OperationJournal.UnresolvedFootprint> liveUnresolved = journal.getAllUnresolvedFootprints();
-                    BlockPosDto openPosNow = executor.getOpenContainerPos();
-                    final JobEntry primaryEntry = entry;
-                    for (QueuedJobCandidate candidate : ranked) {
-                        JobEntry chosen = jobsById.get(candidate.getState().getJobId());
-                        if (chosen == null || chosen.state.getStatus() != JobStatus.QUEUED) continue;
-                        List<PlanStepDto> chosenRemaining = remainingStepsForPromotion(chosen);
-                        UnresolvedDependencyGuard.GuardResult handoff = tryAcquireAndHandover(
-                            chosen, chosenRemaining, false, level, companion, openPosNow, liveUnresolved,
-                            candidate.getRequiredItems(), candidate.getItemTags(), () -> {
-                                queuedJobIds.remove(chosen.jobId);
-                                if (companion.containerMenu != companion.inventoryMenu && !cursorDirty
-                                    && canCloseOpenContainer(primaryEntry.jobId, level, companion)) {
-                                    executor.closeOpenContainer(companion);
-                                }
-                                activeInterleave = InterleaveScheduler.buildBinding(
-                                    primaryEntry.state, chosen.jobId, currentTick, deadline,
-                                    reservationLedger.snapshot(chosen.jobId)
-                                );
-                                activeJobId = chosen.jobId;
-                                lastExecStatus = StepExecutionStatus.IDLE;
-                                lastExecDetail = "";
-                                lastExecOpId = null;
-                                updateQueueBlockState(chosen, null, List.of(), null, true);
-                                eventPublisher.publish("interleave_started", Map.of(
-                                    "primary_job_id", primaryEntry.jobId,
-                                    "interleaved_job_id", chosen.jobId,
-                                    "return_deadline_tick", activeInterleave.getReturnDeadlineTick(),
-                                    "reason", "independent_queued_job_selected"
-                                ));
-                            }
-                        );
-                        if (handoff.allowed()) {
-                            hasEligibleInterleave = true;
-                            entry = chosen;
-                            curState = entry.state;
-                            unreservedInv = Map.copyOf(
-                                reservationLedger.availableForJob(entry.jobId, immutableInv, pendingOutgoing)
-                            );
-                            break;
-                        }
-                        if ("UNRESOLVED_CONFLICT".equals(handoff.errorCode())) {
-                            reservationLedger.release(chosen.jobId);
-                            updateQueueBlockState(chosen, QUEUED_REASON_BLOCKED_UNRESOLVED, handoff.blockingOpIds(), NEXT_ACTION_WAIT_EVIDENCE, true);
-                        }
-                    }
-                }
-            }
 
             int remBreak = Math.max(0, curState.getBudget().breakBudget() - journal.countBreakBudgetUsed(entry.jobId) - entry.pathClearBlocksUsed);
             int remPlace = Math.max(0, curState.getBudget().placeBudget() - journal.countPlaceBudgetUsed(entry.jobId));
-            String ownerUuidStr = ownerRegistry.getOwnerUuid() != null ? ownerRegistry.getOwnerUuid().toString() : null;
-            var pendingProp = ownerUuidStr != null ? opportunisticCoordinator.getPendingProposal(ownerUuidStr) : null;
-            String activeProposalId = pendingProp != null ? pendingProp.getKey().getProposalId() : null;
             boolean inHazard = companion != null && (companion.isInLava() || companion.isOnFire());
-
-            // R11: Keep main route moving while a registered opportunistic proposal awaits owner reply.
-            // Direct PlanEngine.tick callers passing OPPORTUNISTIC_PENDING still pause with PROPOSAL_REQUIRED.
-            StepExecutionStatus effectiveExecStatus = lastExecStatus;
-            String effectiveExecDetail = lastExecDetail;
-            if (lastExecStatus == StepExecutionStatus.OPPORTUNISTIC_PENDING
-                && curState.getStepStarted()
-                && curState.getStepIndex() >= 0
-                && curState.getStepIndex() < curState.getSteps().size()) {
-                PlanStepDto curStep = curState.getSteps().get(curState.getStepIndex());
-                if ("propose_opportunistic".equals(curStep.type())) {
-                    String propId = proposalIdOfStep(curStep);
-                    boolean registered = entry.registeredProposalIds.contains(propId)
-                        || (pendingProp != null
-                            && pendingProp.getJourneyId().equals(entry.journeyId)
-                            && pendingProp.getKey().getProposalId().equals(propId));
-                    if (registered) {
-                        effectiveExecStatus = StepExecutionStatus.SUCCEEDED;
-                        effectiveExecDetail = "Proposal '" + propId + "' registered; continuing main route";
-                    }
-                }
-            }
 
             String awaitedStepId = (curState.getStepIndex() >= 0 && curState.getStepIndex() < curState.getSteps().size())
                 ? curState.getSteps().get(curState.getStepIndex()).id()
@@ -2105,10 +1612,6 @@ public final class ActionControl {
                 entry.jobId, curState.getAwaitingOpId(), awaitedStepId
             );
             boolean preemptionPending = !preemptedJobIds.isEmpty();
-            boolean allowBoundedHandoff = isEligibleBoundedHandoff(
-                entry, curState, effectiveExecStatus, exclusiveSlotConsumedThisTick,
-                preemptionPending, worldId, companion, latestReceipt, activeProposalId
-            );
             PlanTickInput input = new PlanTickInput(
                 worldId,
                 currentTick,
@@ -2119,8 +1622,8 @@ public final class ActionControl {
                 boundOwner != null && !boundOwner.isRemoved(),
                 boundOwner != null ? BlockPosDto.from(boundOwner.blockPosition()) : null,
                 executor.getOpenContainerPos(),
-                effectiveExecStatus,
-                effectiveExecDetail,
+                lastExecStatus,
+                lastExecDetail,
                 latestReceipt,
                 immutableInv,
                 containerAccessAllowed,
@@ -2138,21 +1641,14 @@ public final class ActionControl {
                 companion != null && companion.isPassenger(),
                 eventTags,
                 Map.copyOf(entry.confirmedStepOutputs),
-                activeProposalId,
-                hasEligibleInterleave,
                 entry.suspendedReceipt == null ? null : entry.suspendedReceipt.opId(),
-                preemptionPending,
-                allowBoundedHandoff
+                preemptionPending
             );
 
             PlanTickOutput output = PlanEngine.tick(curState, input);
             entry.state = output.getState();
             syncDedup(entry);
             PlanDecision decision = output.getDecision();
-            boolean isBoundedHandoffDispatch = allowBoundedHandoff
-                && decision instanceof PlanDecision.IssueAction
-                && curState.getStepStarted()
-                && entry.state.getStepIndex() == curState.getStepIndex() + 1;
 
             // Reset one-shot exec status once Kotlin consumed a terminal step result
             if (lastExecStatus != StepExecutionStatus.IN_PROGRESS && lastExecStatus != StepExecutionStatus.WAITING_SYNC) {
@@ -2172,56 +1668,6 @@ public final class ActionControl {
             } else if (decision instanceof PlanDecision.IssueAction issue) {
                 if (companion != null && !stopped) {
                     PlanStepDto nextStep = issue.getStep();
-                    if (isBoundedHandoffDispatch) {
-                        if (!ownerRegistry.isBound()
-                            || !companion.isAlive()
-                            || companion.isRemoved()
-                            || !entry.state.getWorldId().equals(worldId)) {
-                            pauseBlockedDispatch(
-                                entry, curState, entry.state, true,
-                                JobStatus.PAUSED, PauseReason.WORLD_INTERRUPTED,
-                                "Bounded handoff blocked: stop/owner/world precondition failed",
-                                false, "guard_bounded_handoff_context",
-                                companion, currentTick, level
-                            );
-                            return;
-                        }
-                        String stepErr = ActionRegistry.validate(nextStep);
-                        if (stepErr != null || ("look_at".equals(nextStep.type()) && nextStep.targetPos() == null)) {
-                            pauseBlockedDispatch(
-                                entry, curState, entry.state, true,
-                                JobStatus.PAUSED, PauseReason.UNKNOWN_EFFECTS,
-                                stepErr != null ? stepErr : "Bounded handoff blocked: missing target",
-                                false, "guard_bounded_handoff_invalid",
-                                companion, currentTick, level
-                            );
-                            return;
-                        }
-                        if (!isContainerAccessAllowedForStep(nextStep, level)) {
-                            pauseBlockedDispatch(
-                                entry, curState, entry.state, true,
-                                JobStatus.BLOCKED, PauseReason.PROTECTION_DENIED,
-                                "Bounded handoff blocked: container access denied for next step",
-                                false, "guard_bounded_handoff_access",
-                                companion, currentTick, level
-                            );
-                            return;
-                        }
-                        ActionRegistry.ActionSpec nextSpec = ActionRegistry.get(nextStep.type());
-                        if (nextSpec != null && (
-                            (nextSpec.requiresBreakBudget() && remainingBreakBudgetForActive() <= 0)
-                                || (nextSpec.requiresPlaceBudget() && remainingPlaceBudgetForActive() <= 0)
-                        )) {
-                            pauseBlockedDispatch(
-                                entry, curState, entry.state, true,
-                                JobStatus.PAUSED, PauseReason.BUDGET_EXHAUSTED,
-                                "Bounded handoff blocked: budget exhausted for next step",
-                                false, "guard_bounded_handoff_budget",
-                                companion, currentTick, level
-                            );
-                            return;
-                        }
-                    }
                     UnresolvedDependencyGuard.GuardResult handoffGuard = UnresolvedDependencyGuard.checkSingleStep(
                         nextStep, entry.jobId, level, accessPolicy, companion, executor.getOpenContainerPos(),
                         journal.getAllUnresolvedFootprints(),
@@ -2231,24 +1677,17 @@ public final class ActionControl {
                     if (!handoffGuard.allowed()) {
                         boolean resumable = journal.hasPendingUnknown(entry.jobId);
                         pauseBlockedDispatch(
-                            entry, curState, entry.state, isBoundedHandoffDispatch,
+                            entry, curState,
                             JobStatus.PAUSED, PauseReason.UNKNOWN_EFFECTS,
-                            handoffGuard.reason(), resumable, "guard_handoff_blocked",
-                            companion, currentTick, level
+                            handoffGuard.reason(), resumable, "guard_handoff_blocked"
                         );
                     } else {
-                        if (isBoundedHandoffDispatch) {
-                            companion.releaseAutonomousMovement();
-                        }
                         executor.startStep(entry.jobId, nextStep, currentTick);
                         ActionExecutor.TickOutcome firstTick = executor.tickActiveStep(server, level, companion, boundOwner, currentTick);
                         entry.pathClearBlocksUsed += executor.consumePathBlocksCleared();
                         lastExecStatus = firstTick.status();
                         lastExecDetail = firstTick.detail();
                         lastExecOpId = firstTick.opId();
-                        if (lastExecStatus == StepExecutionStatus.OPPORTUNISTIC_PENDING) {
-                            registerPendingProposalStopGen(entry, nextStep);
-                        }
                     }
                 }
             } else if (decision instanceof PlanDecision.Complete
@@ -2284,12 +1723,6 @@ public final class ActionControl {
                     || decision instanceof PlanDecision.Invalidate
                     || decision instanceof PlanDecision.Block) {
                     clearJobVolatileState(entry);
-                    if (!(decision instanceof PlanDecision.Stop)) {
-                        opportunisticCoordinator.endJourney(entry.journeyId);
-                    }
-                    reservationLedger.release(entry.jobId);
-                } else if (decision instanceof PlanDecision.Pause && !entry.state.getResumableOnReceiptConfirmation()) {
-                    reservationLedger.release(entry.jobId);
                 }
                 if (decision instanceof PlanDecision.Stop || decision instanceof PlanDecision.Invalidate) {
                     notifyPersist = true;
@@ -2312,16 +1745,7 @@ public final class ActionControl {
                 ev.put("terminal", settledStatus.isTerminal());
                 eventPublisher.publish(eventType, ev);
 
-                // If an interleaved job settled, immediately return to the primary job instead of promoting another job
-                if (activeInterleave != null && entry.jobId.equals(activeInterleave.getInterleavedJobId())) {
-                    JobEntry primaryEntry = jobsById.get(activeInterleave.getPrimaryJobId());
-                    if (primaryEntry != null && !(decision instanceof PlanDecision.Stop) && !(decision instanceof PlanDecision.Invalidate) && !stopped) {
-                        returnFromInterleave(primaryEntry, entry, companion, "interleaved_settled", currentTick, level);
-                    } else {
-                        InterleaveScheduler.releaseInterleavedReservations(activeInterleave, reservationLedger);
-                        activeInterleave = null;
-                    }
-                } else if (!stopped && !(decision instanceof PlanDecision.Stop) && !(decision instanceof PlanDecision.Invalidate)) {
+                if (!stopped && !(decision instanceof PlanDecision.Stop) && !(decision instanceof PlanDecision.Invalidate)) {
                     // Advance queued / preempted jobs while persistently isolating all unresolved containers/items;
                     // never promote on stop/invalidate.
                     promoteNextEligibleJob(level, companion);
@@ -2371,136 +1795,6 @@ public final class ActionControl {
         return Set.copyOf(tags);
     }
 
-    private static boolean isPrimaryWakeReady(PlanState primaryState, Set<String> eventTags, boolean ownerNearby) {
-        int idx = primaryState.getStepIndex();
-        if (idx < 0 || idx >= primaryState.getSteps().size()) return false;
-        PlanStepDto step = primaryState.getSteps().get(idx);
-        if (!"wait".equals(step.type()) || step.wakeOn() == null || step.wakeOn().isBlank()) return false;
-        String wake = step.wakeOn().trim().toLowerCase();
-        if ("owner_nearby".equals(wake)) return ownerNearby;
-        if ("menu_data_changed".equals(wake)) return eventTags.contains("menu_data_changed");
-        if ("furnace_output_ready".equals(wake)) return eventTags.contains("furnace_output_ready");
-        if (wake.startsWith("inventory_changed:")) {
-            String target = wake.substring("inventory_changed:".length()).trim();
-            if ("*".equals(target)) {
-                return eventTags.stream().anyMatch(t -> t.startsWith("inventory_changed:"));
-            }
-            return eventTags.contains("inventory_changed:" + target);
-        }
-        return false;
-    }
-
-    private List<QueuedJobCandidate> buildInterleaveCandidates(
-        @Nullable ServerLevel level,
-        @Nullable CompanionPlayer companion,
-        String dimId,
-        Map<String, Set<String>> itemTags
-    ) {
-        List<QueuedJobCandidate> out = new ArrayList<>();
-        List<OperationJournal.UnresolvedFootprint> unresolved = journal.getAllUnresolvedFootprints();
-        BlockPosDto openPos = executor.getOpenContainerPos();
-        int order = 0;
-        for (String qid : queuedJobIds) {
-            JobEntry qe = jobsById.get(qid);
-            if (qe == null || qe.state.getStatus() != JobStatus.QUEUED) continue;
-            List<PlanStepDto> steps = qe.state.getSteps();
-            int start = Math.min(Math.max(0, qe.state.getStepIndex()), steps.size());
-            List<PlanStepDto> remaining = steps.subList(start, steps.size());
-            UnresolvedDependencyGuard.GuardResult guard = UnresolvedDependencyGuard.checkSteps(
-                remaining, qe.jobId, level, accessPolicy, companion, openPos, unresolved,
-                UnresolvedDependencyGuard.CheckMode.STATIC_PLAN, false
-            );
-            if (!guard.allowed()) {
-                continue;
-            }
-            Map<String, Integer> req = new HashMap<>();
-            accumulateDeclaredItems(remaining, req, Map.of(), itemTags);
-            out.add(new QueuedJobCandidate(
-                qe.state,
-                Set.of(),
-                order++,
-                0,
-                dimId,
-                req,
-                itemTags,
-                true
-            ));
-        }
-        return out;
-    }
-
-    private void returnFromInterleave(
-        JobEntry primaryEntry,
-        JobEntry interleavedEntry,
-        @Nullable CompanionPlayer companion,
-        String reason,
-        long currentTick
-    ) {
-        returnFromInterleave(primaryEntry, interleavedEntry, companion, reason, currentTick, null);
-    }
-
-    private void yieldInterleavedEntryToQueue(JobEntry interleavedEntry, String detail, String rule) {
-        interleavedEntry.state = interleavedEntry.state.recordDecision(
-            JobStatus.QUEUED,
-            null,
-            detail,
-            interleavedEntry.state.getStepIndex(),
-            interleavedEntry.state.getCompletedSteps(),
-            interleavedEntry.state.getExecutedActionCount(),
-            interleavedEntry.state.getTicksElapsed(),
-            false,
-            -1L,
-            interleavedEntry.state.getSteps(),
-            interleavedEntry.state.getLoopIterations(),
-            rule
-        );
-        syncDedup(interleavedEntry);
-        if (!queuedJobIds.contains(interleavedEntry.jobId) && !preemptedJobIds.contains(interleavedEntry.jobId)) {
-            queuedJobIds.addFirst(interleavedEntry.jobId);
-        }
-        updateQueueBlockState(interleavedEntry, QUEUED_REASON_BUSY, List.of(), NEXT_ACTION_WAIT_TURN, true);
-    }
-
-    private void returnFromInterleave(
-        JobEntry primaryEntry,
-        JobEntry interleavedEntry,
-        @Nullable CompanionPlayer companion,
-        String reason,
-        long currentTick,
-        @Nullable ServerLevel level
-    ) {
-        ActiveInterleave binding = this.activeInterleave;
-        this.activeInterleave = null;
-        if (binding == null) return;
-        cleanupStepTransition(TransitionKind.YIELD, companion);
-        if (companion != null && companion.containerMenu != companion.inventoryMenu
-            && companion.containerMenu.getCarried().isEmpty()
-            && canCloseOpenContainer(primaryEntry.jobId, level, companion)) {
-            executor.closeOpenContainer(companion);
-        }
-        primaryEntry.state = InterleaveScheduler.restorePrimaryState(primaryEntry.state, binding);
-        InterleaveScheduler.releaseInterleavedReservations(binding, reservationLedger);
-        if (!interleavedEntry.jobId.equals(primaryEntry.jobId) && !interleavedEntry.state.getStatus().isSettled()) {
-            yieldInterleavedEntryToQueue(
-                interleavedEntry,
-                "Yielded back to primary job " + primaryEntry.jobId + " (" + reason + ")",
-                "yield_interleave"
-            );
-        }
-        activeJobId = primaryEntry.jobId;
-        updateQueueBlockState(primaryEntry, null, List.of(), null, false);
-        lastExecStatus = StepExecutionStatus.IDLE;
-        lastExecDetail = "";
-        lastExecOpId = null;
-        syncDedup(primaryEntry);
-        eventPublisher.publish("interleave_returned", Map.of(
-            "primary_job_id", primaryEntry.jobId,
-            "interleaved_job_id", interleavedEntry.jobId,
-            "reason", reason,
-            "tick", currentTick
-        ));
-    }
-
     private boolean canCloseOpenContainer(
         @Nullable String jobId,
         @Nullable ServerLevel level,
@@ -2523,11 +1817,7 @@ public final class ActionControl {
 
     private void clearJobVolatileState(JobEntry entry) {
         entry.confirmedStepOutputs.clear();
-        entry.pendingApprovedDetour = null;
-        entry.activeDetourProposalId = null;
-        entry.activeDetourMainTailSize = -1;
         entry.suspendedReceipt = null;
-        entry.detourStripPending = false;
         entry.queuedReason = null;
         entry.blockingOps = List.of();
         entry.nextAction = null;
@@ -2621,7 +1911,6 @@ public final class ActionControl {
                 openPos, unresolved, UnresolvedDependencyGuard.CheckMode.CONTINUE_CONFIRMED_CURSOR, false)
             : UnresolvedDependencyGuard.checkSteps(remaining, entry.jobId, level, accessPolicy, companion, openPos, unresolved);
         if (!guard.allowed()) {
-            reservationLedger.release(entry.jobId);
             updateQueueBlockState(entry, QUEUED_REASON_BLOCKED_UNRESOLVED, guard.blockingOpIds(), NEXT_ACTION_WAIT_EVIDENCE, true);
         } else if (QUEUED_REASON_BLOCKED_UNRESOLVED.equals(entry.queuedReason)) {
             updateQueueBlockState(entry, QUEUED_REASON_BUSY, List.of(), NEXT_ACTION_WAIT_TURN, true);
@@ -2636,8 +1925,6 @@ public final class ActionControl {
         @Nullable CompanionPlayer companion,
         BlockPosDto openPos,
         List<OperationJournal.UnresolvedFootprint> unresolved,
-        @Nullable Map<String, Integer> requiredItemsForFullCheck,
-        @Nullable Map<String, Set<String>> extraItemTags,
         Runnable handoverAction
     ) {
         UnresolvedDependencyGuard.GuardResult guard = continuingCursor
@@ -2647,20 +1934,7 @@ public final class ActionControl {
         if (!guard.allowed()) {
             return guard;
         }
-        Map<String, Integer> granted = computeDeclaredItemReservations(
-            candidate.jobId, remainingSteps, companion, requiredItemsForFullCheck, extraItemTags
-        );
-        if (granted == null) {
-            return new UnresolvedDependencyGuard.GuardResult(false, "INSUFFICIENT_STOCK", "Insufficient unreserved stock", List.of());
-        }
-        Map<String, Integer> prevReservations = reservationLedger.snapshot(candidate.jobId);
-        try {
-            reservationLedger.replace(candidate.jobId, granted);
-            handoverAction.run();
-        } catch (RuntimeException ex) {
-            reservationLedger.replace(candidate.jobId, prevReservations);
-            throw ex;
-        }
+        handoverAction.run();
         return UnresolvedDependencyGuard.GuardResult.ok();
     }
 
@@ -2815,296 +2089,6 @@ public final class ActionControl {
             }
         }
         entry.confirmedStepOutputs.put(stepId, Map.copyOf(out));
-    }
-
-    private static String proposalIdOfStep(PlanStepDto step) {
-        return (step.proposalId() != null && !step.proposalId().isBlank()) ? step.proposalId().trim() : step.id();
-    }
-
-    private void registerPendingProposalStopGen(JobEntry entry, PlanStepDto step) {
-        if (!"propose_opportunistic".equals(step.type())) return;
-        String propId = proposalIdOfStep(step);
-        String ownerUuidStr = ownerRegistry.getOwnerUuid() != null ? ownerRegistry.getOwnerUuid().toString() : null;
-        if (ownerUuidStr == null) return;
-        OpportunisticProposal pending = opportunisticCoordinator.getPendingProposal(ownerUuidStr);
-        if (pending != null
-            && pending.getJourneyId().equals(entry.journeyId)
-            && pending.getKey().getProposalId().equals(propId)) {
-            entry.registeredProposalIds.add(propId);
-            opportunisticCoordinator.bindStopGeneration(pending.getKey(), entry.submittedStopGeneration);
-        }
-    }
-
-    private void handleActiveDetourTick(JobEntry entry, @Nullable CompanionPlayer companion, boolean isStopped) {
-        if (entry.activeDetourProposalId == null || entry.activeDetourMainTailSize < 0) return;
-        PlanState cur = entry.state;
-        int detourEnd = Math.max(0, cur.getSteps().size() - entry.activeDetourMainTailSize);
-        if (cur.getStepIndex() >= detourEnd) {
-            String finishedId = entry.activeDetourProposalId;
-            entry.activeDetourProposalId = null;
-            entry.activeDetourMainTailSize = -1;
-            entry.detourStripPending = false;
-            opportunisticCoordinator.finishActiveDetour(entry.journeyId);
-            eventPublisher.publish("opportunistic_detour_finished", Map.of(
-                "job_id", entry.jobId,
-                "proposal_id", finishedId
-            ));
-            return;
-        }
-        if (!entry.detourStripPending) {
-            DetourTickResult tickRes = opportunisticCoordinator.tickActiveDetour(entry.journeyId, 1, isStopped);
-            if (!tickRes.getAllowedToContinue()) {
-                entry.detourStripPending = true;
-            }
-        }
-        if (entry.detourStripPending && !isStopped && !executor.hasInFlightWriteStep()) {
-            int stripFrom = Math.min(cur.getStepIndex(), detourEnd);
-            List<PlanStepDto> updatedSteps = new ArrayList<>(cur.getSteps().subList(0, stripFrom));
-            updatedSteps.addAll(cur.getSteps().subList(detourEnd, cur.getSteps().size()));
-            String exhaustedId = entry.activeDetourProposalId;
-            entry.activeDetourProposalId = null;
-            entry.activeDetourMainTailSize = -1;
-            entry.detourStripPending = false;
-            cleanupStepTransition(TransitionKind.YIELD, companion);
-            entry.state = cur.recordDecision(
-                JobStatus.RUNNING,
-                null,
-                "Opportunistic detour '" + exhaustedId + "' budget exhausted; resuming main journey",
-                stripFrom,
-                cur.getCompletedSteps(),
-                cur.getExecutedActionCount(),
-                cur.getTicksElapsed(),
-                false,
-                -1L,
-                List.copyOf(updatedSteps),
-                cur.getLoopIterations(),
-                "opportunistic_detour_budget_exhausted"
-            );
-            lastExecStatus = StepExecutionStatus.IDLE;
-            lastExecDetail = "";
-            lastExecOpId = null;
-            opportunisticCoordinator.finishActiveDetour(entry.journeyId);
-            eventPublisher.publish("opportunistic_detour_budget_exhausted", Map.of(
-                "job_id", entry.jobId,
-                "proposal_id", exhaustedId
-            ));
-        }
-    }
-
-    private void trySpliceApprovedDetour(
-        JobEntry entry,
-        @Nullable ServerLevel level,
-        String worldId,
-        @Nullable CompanionPlayer companion
-    ) {
-        OpportunisticProposal detour = entry.pendingApprovedDetour;
-        if (detour == null || entry.activeDetourProposalId != null || stopped || companion == null || !companion.isAlive()) {
-            return;
-        }
-        if (detour.getStopGeneration() != this.stopGeneration || !detour.getKey().getWorldId().equals(worldId)) {
-            entry.pendingApprovedDetour = null;
-            opportunisticCoordinator.finishActiveDetour(entry.journeyId);
-            return;
-        }
-        PlanState cur = entry.state;
-        if (cur.getStatus().isTerminal() || cur.getStatus() == JobStatus.BLOCKED || cur.getStatus() == JobStatus.PAUSED) {
-            entry.pendingApprovedDetour = null;
-            opportunisticCoordinator.finishActiveDetour(entry.journeyId);
-            return;
-        }
-        if (executor.hasInFlightWriteStep() || journal.hasUnsettledActiveOpForJob(entry.jobId)) {
-            return;
-        }
-        if (companion.containerMenu != null && !companion.containerMenu.getCarried().isEmpty()) {
-            return;
-        }
-        if (cur.getStepStarted()) {
-            if (cur.getStepIndex() < 0 || cur.getStepIndex() >= cur.getSteps().size()) {
-                return;
-            }
-            String activeType = cur.getSteps().get(cur.getStepIndex()).type();
-            boolean safeToInterrupt = "move_to".equals(activeType)
-                || "follow".equals(activeType)
-                || "look_at".equals(activeType)
-                || "wait".equals(activeType);
-            if (!safeToInterrupt) {
-                return;
-            }
-        }
-        String validationErr = PlanEngine.validateSteps(detour.getSteps());
-        UnresolvedDependencyGuard.GuardResult guard = UnresolvedDependencyGuard.checkSteps(
-            detour.getSteps(), entry.jobId, level, accessPolicy, companion, executor.getOpenContainerPos(),
-            journal.getAllUnresolvedFootprints(), UnresolvedDependencyGuard.CheckMode.STATIC_PLAN, false
-        );
-        if (validationErr != null || !guard.allowed()) {
-            entry.pendingApprovedDetour = null;
-            opportunisticCoordinator.finishActiveDetour(entry.journeyId);
-            eventPublisher.publish("opportunistic_detour_rejected", Map.of(
-                "job_id", entry.jobId,
-                "proposal_id", detour.getKey().getProposalId(),
-                "reason", validationErr != null ? validationErr : guard.reason()
-            ));
-            return;
-        }
-        int insertAt = Math.min(Math.max(0, cur.getStepIndex()), cur.getSteps().size());
-        List<PlanStepDto> mainTail = cur.getSteps().subList(insertAt, cur.getSteps().size());
-        List<PlanStepDto> spliced = new ArrayList<>(cur.getSteps().size() + detour.getSteps().size());
-        spliced.addAll(cur.getSteps().subList(0, insertAt));
-        spliced.addAll(detour.getSteps());
-        spliced.addAll(mainTail);
-        if (cur.getStepStarted()) {
-            cleanupStepTransition(TransitionKind.YIELD, companion);
-        }
-        entry.pendingApprovedDetour = null;
-        entry.activeDetourProposalId = detour.getKey().getProposalId();
-        entry.activeDetourMainTailSize = mainTail.size();
-        entry.detourStripPending = false;
-        entry.state = cur.recordDecision(
-            JobStatus.RUNNING,
-            null,
-            "Spliced approved opportunistic detour '" + entry.activeDetourProposalId + "'",
-            insertAt,
-            cur.getCompletedSteps(),
-            cur.getExecutedActionCount(),
-            cur.getTicksElapsed(),
-            false,
-            -1L,
-            List.copyOf(spliced),
-            cur.getLoopIterations(),
-            "opportunistic_detour_started"
-        );
-        lastExecStatus = StepExecutionStatus.IDLE;
-        lastExecDetail = "";
-        lastExecOpId = null;
-        eventPublisher.publish("opportunistic_detour_started", Map.of(
-            "job_id", entry.jobId,
-            "proposal_id", entry.activeDetourProposalId,
-            "step_count", detour.getSteps().size()
-        ));
-    }
-
-    private Map<String, Integer> computePendingOutgoingByItem() {
-        Map<String, Integer> out = new HashMap<>();
-        for (CompanionStore.UnresolvedOpRecord rec : journal.exportLiveBlockedUnresolvedRecords()) {
-            if (rec.pendingUnknownCount() <= 0) continue;
-            if (rec.itemId() == null || rec.itemId().isBlank() || "minecraft:air".equals(rec.itemId())) continue;
-            String kind = rec.kind() == null ? "" : rec.kind().toLowerCase(Locale.ROOT);
-            if ("put".equals(kind) || "drop".equals(kind) || "deliver".equals(kind)
-                || "smelt_load".equals(kind) || "eat".equals(kind) || "use_item".equals(kind)) {
-                out.merge(rec.itemId().trim(), rec.pendingUnknownCount(), Integer::sum);
-            }
-        }
-        return out;
-    }
-
-    @Nullable
-    private Map<String, Integer> computeDeclaredItemReservations(
-        String jobId,
-        List<PlanStepDto> steps,
-        @Nullable CompanionPlayer companion,
-        @Nullable Map<String, Integer> requiredItemsForFullCheck,
-        @Nullable Map<String, Set<String>> extraItemTags
-    ) {
-        boolean hasSteps = steps != null && !steps.isEmpty();
-        boolean hasRequired = requiredItemsForFullCheck != null && !requiredItemsForFullCheck.isEmpty();
-        if (!hasSteps && !hasRequired) {
-            return Map.of();
-        }
-        Map<String, Integer> stock = new HashMap<>();
-        Map<String, Set<String>> itemTags = new HashMap<>();
-        if (companion != null) {
-            for (var item : CompanionLifecycle.snapshotInventory(companion)) {
-                stock.merge(item.itemId(), item.count(), Integer::sum);
-            }
-            for (ItemStack st : companion.getInventory().items) {
-                collectItemTags(st, itemTags);
-            }
-            for (ItemStack st : companion.getInventory().offhand) {
-                collectItemTags(st, itemTags);
-            }
-        } else if (lastObservedInventoryCounts != null) {
-            stock.putAll(lastObservedInventoryCounts);
-        }
-        if (extraItemTags != null) {
-            for (var e : extraItemTags.entrySet()) {
-                itemTags.putIfAbsent(e.getKey(), e.getValue());
-            }
-        }
-        if (stock.isEmpty()) {
-            return hasRequired ? null : Map.of();
-        }
-        Map<String, Integer> pendingOutgoing = computePendingOutgoingByItem();
-        Map<String, Integer> availableForJob = reservationLedger.availableForJob(jobId, stock, pendingOutgoing);
-        if (hasRequired) {
-            for (var req : requiredItemsForFullCheck.entrySet()) {
-                if (req.getValue() == null || req.getValue() <= 0) continue;
-                if (ItemMatcher.countMatching(req.getKey(), availableForJob, itemTags) < req.getValue()) {
-                    return null;
-                }
-            }
-        }
-        Map<String, Integer> requestedByItem = new HashMap<>();
-        accumulateDeclaredItems(steps, requestedByItem, availableForJob, itemTags);
-        if (requestedByItem.isEmpty()) {
-            return Map.of();
-        }
-        Map<String, Integer> granted = new LinkedHashMap<>();
-        for (var e : requestedByItem.entrySet()) {
-            int avail = Math.max(0, availableForJob.getOrDefault(e.getKey(), 0));
-            int take = Math.min(Math.max(0, e.getValue()), avail);
-            if (take > 0) {
-                granted.put(e.getKey(), take);
-            }
-        }
-        return granted;
-    }
-
-    private void reserveDeclaredItemsForJob(String jobId, List<PlanStepDto> steps, @Nullable CompanionPlayer companion) {
-        Map<String, Integer> granted = computeDeclaredItemReservations(jobId, steps, companion, null, null);
-        if (granted != null) {
-            reservationLedger.replace(jobId, granted);
-        }
-    }
-
-    private static void accumulateDeclaredItems(
-        List<PlanStepDto> steps,
-        Map<String, Integer> out,
-        Map<String, Integer> availableCounts,
-        Map<String, Set<String>> itemTags
-    ) {
-        if (steps == null) return;
-        for (PlanStepDto s : steps) {
-            if (s == null) continue;
-            if (Boolean.TRUE.equals(s.sourceRestricted())) continue;
-            String type = s.type();
-            boolean consumesInventory = "deliver_to_owner".equals(type)
-                || "drop_item".equals(type)
-                || ("transfer_item".equals(type) && "put".equalsIgnoreCase(s.direction()));
-            if (consumesInventory) {
-                int count = s.count() != null && s.count() > 0 ? s.count() : 1;
-                if (s.itemId() != null && !s.itemId().isBlank() && !ItemMatcher.isTagSpec(s.itemId())) {
-                    out.merge(s.itemId().trim(), count, Integer::sum);
-                } else if (!availableCounts.isEmpty()) {
-                    for (ItemAllocation alloc : ItemMatcher.resolveConcreteAllocations(
-                        s.itemId(), s.itemTag(), availableCounts, itemTags, count
-                    )) {
-                        out.merge(alloc.getItemId(), alloc.getCount(), Integer::sum);
-                    }
-                }
-            }
-            accumulateDeclaredItems(s.thenSteps(), out, availableCounts, itemTags);
-            accumulateDeclaredItems(s.elseSteps(), out, availableCounts, itemTags);
-            accumulateDeclaredItems(s.bodySteps(), out, availableCounts, itemTags);
-        }
-    }
-
-    private static void collectItemTags(ItemStack stack, Map<String, Set<String>> out) {
-        if (stack == null || stack.isEmpty()) return;
-        String itemId = io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus.itemIdOf(stack);
-        if (out.containsKey(itemId)) return;
-        Set<String> tags = new HashSet<>();
-        stack.getTags().forEach(tk -> tags.add(tk.location().toString()));
-        out.put(itemId, Set.copyOf(tags));
     }
 
     @Nullable

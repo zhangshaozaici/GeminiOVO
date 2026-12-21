@@ -5,7 +5,6 @@ import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtIo;
-import net.minecraft.nbt.StringTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.saveddata.SavedData;
@@ -31,56 +30,14 @@ import java.util.UUID;
  *   (<file>.v<loadedSchemaVersion>.bak) before the first upgraded write.
  * - Refuses migration and silently skips overwriting if schemaVersion < 1 or > CURRENT_SCHEMA_VERSION.
  * - Persists dimensionId on privateChests and zones (legacy saves default to minecraft:overworld),
- *   unresolved write metadata, stop state, environment memory records, shared memory records, and
- *   reusable step templates for post-reload inspection without duplicating player inventory.
+ *   unresolved write metadata, stop state, and environment memory records for post-reload inspection
+ *   without duplicating player inventory. Unknown legacy NBT tags (e.g. sharedMemories, reusableSteps,
+ *   onlineOnlyTodos) are ignored cleanly on load.
  */
 public final class CompanionStore extends SavedData {
     private static final Logger LOGGER = LoggerFactory.getLogger("GeminiOVO");
     private static final String DATA_NAME = "geminiovo_world";
     public static final int CURRENT_SCHEMA_VERSION = 5;
-
-    public record SharedMemoryRecord(
-        String id,
-        String worldId,
-        String ownerUuid,
-        String source,
-        boolean pinned,
-        long createdTick,
-        long lastRecalledTick,
-        String dimensionId,
-        @Nullable BlockPosDto pos,
-        String summary,
-        List<String> tags
-    ) {
-        public SharedMemoryRecord {
-            id = id == null ? "" : id;
-            worldId = worldId == null ? "" : worldId;
-            ownerUuid = ownerUuid == null ? "" : ownerUuid;
-            source = source == null ? "" : source;
-            dimensionId = AccessPolicy.normalizeDimension(dimensionId);
-            summary = summary == null ? "" : summary;
-            tags = tags == null ? List.of() : List.copyOf(tags);
-        }
-    }
-
-    public record ReusableStepRecord(
-        String name,
-        String description,
-        String worldId,
-        String stepsJson,
-        List<String> requiredRecipeIds,
-        List<String> requiredModIds,
-        long validatedAtTick
-    ) {
-        public ReusableStepRecord {
-            name = name == null ? "" : name;
-            description = description == null ? "" : description;
-            worldId = worldId == null ? "" : worldId;
-            stepsJson = stepsJson == null ? "[]" : stepsJson;
-            requiredRecipeIds = requiredRecipeIds == null ? List.of() : List.copyOf(requiredRecipeIds);
-            requiredModIds = requiredModIds == null ? List.of() : List.copyOf(requiredModIds);
-        }
-    }
 
     public record ItemClueRecord(String itemId, int count, int slot) {}
 
@@ -176,8 +133,6 @@ public final class CompanionStore extends SavedData {
     private final List<UnresolvedOpRecord> unresolvedOps = new ArrayList<>();
     private final List<StoppedTodoRecord> stoppedTodos = new ArrayList<>();
     private final List<EnvironmentMemoryRecord> environmentMemories = new ArrayList<>();
-    private final List<SharedMemoryRecord> sharedMemories = new ArrayList<>();
-    private final List<ReusableStepRecord> reusableSteps = new ArrayList<>();
 
     public CompanionStore() {
         this.worldId = UUID.randomUUID().toString();
@@ -331,43 +286,6 @@ public final class CompanionStore extends SavedData {
                     clues,
                     m.getLong("observedAtTick"),
                     m.getString("source")
-                ));
-            }
-        }
-        if (tag.contains("sharedMemories", Tag.TAG_LIST)) {
-            ListTag sharedList = tag.getList("sharedMemories", Tag.TAG_COMPOUND);
-            for (int i = 0; i < sharedList.size(); i++) {
-                CompoundTag sm = sharedList.getCompound(i);
-                BlockPosDto pos = sm.contains("x", Tag.TAG_INT) && sm.contains("y", Tag.TAG_INT) && sm.contains("z", Tag.TAG_INT)
-                    ? new BlockPosDto(sm.getInt("x"), sm.getInt("y"), sm.getInt("z"))
-                    : null;
-                store.sharedMemories.add(new SharedMemoryRecord(
-                    sm.getString("id"),
-                    sm.getString("worldId"),
-                    sm.getString("ownerUuid"),
-                    sm.getString("source"),
-                    sm.getBoolean("pinned"),
-                    sm.getLong("createdTick"),
-                    sm.getLong("lastRecalledTick"),
-                    sm.contains("dimensionId", Tag.TAG_STRING) ? sm.getString("dimensionId") : AccessPolicy.DEFAULT_DIMENSION,
-                    pos,
-                    sm.getString("summary"),
-                    readStringList(sm, "tags")
-                ));
-            }
-        }
-        if (tag.contains("reusableSteps", Tag.TAG_LIST)) {
-            ListTag stepList = tag.getList("reusableSteps", Tag.TAG_COMPOUND);
-            for (int i = 0; i < stepList.size(); i++) {
-                CompoundTag rs = stepList.getCompound(i);
-                store.reusableSteps.add(new ReusableStepRecord(
-                    rs.getString("name"),
-                    rs.getString("description"),
-                    rs.getString("worldId"),
-                    rs.getString("stepsJson"),
-                    readStringList(rs, "requiredRecipeIds"),
-                    readStringList(rs, "requiredModIds"),
-                    rs.getLong("validatedAtTick")
                 ));
             }
         }
@@ -556,42 +474,6 @@ public final class CompanionStore extends SavedData {
             memList.add(m);
         }
         tag.put("environmentMemories", memList);
-
-        ListTag sharedList = new ListTag();
-        for (SharedMemoryRecord sm : sharedMemories) {
-            CompoundTag st = new CompoundTag();
-            st.putString("id", sm.id());
-            st.putString("worldId", sm.worldId());
-            st.putString("ownerUuid", sm.ownerUuid());
-            st.putString("source", sm.source());
-            st.putBoolean("pinned", sm.pinned());
-            st.putLong("createdTick", sm.createdTick());
-            st.putLong("lastRecalledTick", sm.lastRecalledTick());
-            st.putString("dimensionId", sm.dimensionId());
-            if (sm.pos() != null) {
-                st.putInt("x", sm.pos().x());
-                st.putInt("y", sm.pos().y());
-                st.putInt("z", sm.pos().z());
-            }
-            st.putString("summary", sm.summary());
-            st.put("tags", writeStringList(sm.tags()));
-            sharedList.add(st);
-        }
-        tag.put("sharedMemories", sharedList);
-
-        ListTag reusableList = new ListTag();
-        for (ReusableStepRecord rs : reusableSteps) {
-            CompoundTag rt = new CompoundTag();
-            rt.putString("name", rs.name());
-            rt.putString("description", rs.description());
-            rt.putString("worldId", rs.worldId());
-            rt.putString("stepsJson", rs.stepsJson());
-            rt.put("requiredRecipeIds", writeStringList(rs.requiredRecipeIds()));
-            rt.put("requiredModIds", writeStringList(rs.requiredModIds()));
-            rt.putLong("validatedAtTick", rs.validatedAtTick());
-            reusableList.add(rt);
-        }
-        tag.put("reusableSteps", reusableList);
         return tag;
     }
 
@@ -698,54 +580,6 @@ public final class CompanionStore extends SavedData {
         this.environmentMemories.addAll(next);
         setDirty();
         return true;
-    }
-
-    public List<SharedMemoryRecord> listSharedMemories() {
-        return List.copyOf(sharedMemories);
-    }
-
-    public boolean setSharedMemories(List<SharedMemoryRecord> memories) {
-        if (writeBlockedByUnknownSchema) return false;
-        List<SharedMemoryRecord> next = memories == null ? List.of() : List.copyOf(memories);
-        if (this.sharedMemories.equals(next)) return false;
-        this.sharedMemories.clear();
-        this.sharedMemories.addAll(next);
-        setDirty();
-        return true;
-    }
-
-    public List<ReusableStepRecord> listReusableSteps() {
-        return List.copyOf(reusableSteps);
-    }
-
-    public boolean setReusableSteps(List<ReusableStepRecord> steps) {
-        if (writeBlockedByUnknownSchema) return false;
-        List<ReusableStepRecord> next = steps == null ? List.of() : List.copyOf(steps);
-        if (this.reusableSteps.equals(next)) return false;
-        this.reusableSteps.clear();
-        this.reusableSteps.addAll(next);
-        setDirty();
-        return true;
-    }
-
-    private static List<String> readStringList(CompoundTag parent, String key) {
-        if (!parent.contains(key, Tag.TAG_LIST)) {
-            return List.of();
-        }
-        ListTag list = parent.getList(key, Tag.TAG_STRING);
-        List<String> out = new ArrayList<>(list.size());
-        for (int i = 0; i < list.size(); i++) {
-            out.add(list.getString(i));
-        }
-        return out;
-    }
-
-    private static ListTag writeStringList(List<String> values) {
-        ListTag list = new ListTag();
-        for (String v : values) {
-            list.add(StringTag.valueOf(v == null ? "" : v));
-        }
-        return list;
     }
 
     public boolean syncProtectionsFrom(AccessPolicy policy) {

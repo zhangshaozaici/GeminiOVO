@@ -260,7 +260,7 @@ public final class UnresolvedDependencyGuard {
                 step, currentJobId, stepDim, level, accessPolicy, companion, currentOpenContainerPos,
                 footprints, effectiveMode, sameJobAwaitingUnresolved
             );
-            case "look_at", "say", "wait", "save_memory", "forget_memory", "save_reusable_step", "propose_opportunistic" ->
+            case "look_at", "say", "wait" ->
                 GuardResult.ok();
             default -> spec.mutatesAnyWrite()
                 ? GuardResult.blocked("Mutating action '" + type + "' cannot be proven disjoint while unresolved writes exist", collectOpIds(footprints))

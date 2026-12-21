@@ -16,8 +16,7 @@ import java.util.function.Function;
 import java.util.function.UnaryOperator;
 
 /**
- * Single source of truth for all 32 GeminiOVO plan step types
- * (12 base + 6 Stage 4-5 + 12 Stage 6 additive + 2 Wave C1 composite/prep).
+ * Single source of truth for all 28 GeminiOVO plan step types.
  * Declares execution metadata, validation rules, default canonicalization, and tool descriptions.
  */
 public final class ActionRegistry {
@@ -271,30 +270,6 @@ public final class ActionRegistry {
             UnaryOperator.identity(),
             "Dismount from the currently ridden entity."
         ));
-        register(m, new ActionSpec(
-            "save_memory", "memory", false, false, false, false, false, false,
-            ActionRegistry::validateSaveMemory,
-            UnaryOperator.identity(),
-            "Persist a structured shared-memory entry bound to world and owner."
-        ));
-        register(m, new ActionSpec(
-            "forget_memory", "memory", false, false, false, false, false, false,
-            ActionRegistry::validateForgetMemory,
-            UnaryOperator.identity(),
-            "Delete a shared-memory entry by memory_key."
-        ));
-        register(m, new ActionSpec(
-            "save_reusable_step", "memory", false, false, false, false, false, false,
-            ActionRegistry::validateSaveReusableStep,
-            UnaryOperator.identity(),
-            "Save validated body_steps as a named reusable template."
-        ));
-        register(m, new ActionSpec(
-            "propose_opportunistic", "control", false, false, false, false, false, false,
-            ActionRegistry::validateProposeOpportunistic,
-            UnaryOperator.identity(),
-            "Propose a bounded opportunistic detour requiring explicit approval."
-        ));
 
         // Wave C1 composite and prep actions
         register(m, new ActionSpec(
@@ -391,14 +366,6 @@ public final class ActionRegistry {
             Map.of("id", "me1", "type", "mount_entity", "entity_type", "minecraft:boat")));
         md.put("dismount", new ActionMetadata(List.of(), Map.of(), List.of(),
             Map.of("id", "dm1", "type", "dismount")));
-        md.put("save_memory", new ActionMetadata(List.of("memory_key", "memory_summary"), Map.of(), List.of(),
-            Map.of("id", "sv1", "type", "save_memory", "memory_key", "home", "memory_summary", "base at spawn")));
-        md.put("forget_memory", new ActionMetadata(List.of("memory_key"), Map.of(), List.of(),
-            Map.of("id", "fg1", "type", "forget_memory", "memory_key", "home")));
-        md.put("save_reusable_step", new ActionMetadata(List.of("reusable_name", "body_steps"), Map.of(), List.of(),
-            Map.of("id", "sr1", "type", "save_reusable_step", "reusable_name", "ping", "body_steps", waitBody)));
-        md.put("propose_opportunistic", new ActionMetadata(List.of("proposal_id", "body_steps"), Map.of(), List.of(),
-            Map.of("id", "po1", "type", "propose_opportunistic", "proposal_id", "p1", "body_steps", waitBody)));
         md.put("harvest_blocks", new ActionMetadata(
             List.of("pos", "radius", "block_ids", "max_blocks"),
             List.of("order", "auto_approach", "auto_equip", "skip_if_air", "on_fail"),
@@ -740,49 +707,6 @@ public final class ActionRegistry {
         return null;
     }
 
-    private static String validateSaveMemory(PlanStepDto s) {
-        if (s.memoryKey() == null || s.memoryKey().isBlank()) {
-            return "save_memory step '" + s.id() + "' requires memory_key";
-        }
-        if (s.memorySummary() == null || s.memorySummary().isBlank()) {
-            return "save_memory step '" + s.id() + "' requires memory_summary";
-        }
-        if (s.memorySource() != null && s.memorySource().isBlank()) {
-            return "save_memory step '" + s.id() + "' memory_source must not be blank";
-        }
-        return null;
-    }
-
-    private static String validateForgetMemory(PlanStepDto s) {
-        if (s.memoryKey() == null || s.memoryKey().isBlank()) {
-            return "forget_memory step '" + s.id() + "' requires memory_key";
-        }
-        return null;
-    }
-
-    private static String validateSaveReusableStep(PlanStepDto s) {
-        if (s.reusableName() == null || s.reusableName().isBlank()) {
-            return "save_reusable_step step '" + s.id() + "' requires reusable_name";
-        }
-        if (s.bodySteps().isEmpty()) {
-            return "save_reusable_step step '" + s.id() + "' must define non-empty body_steps";
-        }
-        return null;
-    }
-
-    private static String validateProposeOpportunistic(PlanStepDto s) {
-        if (s.proposalId() == null || s.proposalId().isBlank()) {
-            return "propose_opportunistic step '" + s.id() + "' requires proposal_id";
-        }
-        if (s.bodySteps().isEmpty()) {
-            return "propose_opportunistic step '" + s.id() + "' must define non-empty body_steps";
-        }
-        if (s.detourBudgetTicks() != null && s.detourBudgetTicks() < 0) {
-            return "propose_opportunistic step '" + s.id() + "' detour_budget_ticks must be non-negative";
-        }
-        return null;
-    }
-
     private static String validateModifiers(PlanStepDto s) {
         String type = s.type();
         if (s.autoApproach() != null && !AUTO_APPROACH_ACTIONS.contains(type)) {
@@ -958,9 +882,8 @@ public final class ActionRegistry {
             s.thenSteps(), s.elseSteps(), s.bodySteps(), s.maxIterations(), s.rawExtras(),
             s.slotIndex(), s.button(), clickType, s.expectedMenuGen(), s.face(), s.hotbarSlot(),
             hand, s.itemTag(), s.shortagePolicy(), s.sourceRestricted(), s.confirmAmbiguous(), s.dimensionId(),
-            s.recipeId(), s.fuelItemId(), s.entityUuid(), s.entityType(), s.useTicks(), s.allowInterleave(),
-            wakeOn, s.fromStepRef(), s.memoryKey(), s.memorySource(), s.memorySummary(),
-            s.reusableName(), s.proposalId(), s.detourBudgetTicks(), s.allowClear(),
+            s.recipeId(), s.fuelItemId(), s.entityUuid(), s.entityType(), s.useTicks(),
+            wakeOn, s.fromStepRef(), s.allowClear(),
             menuOrigin, selfViewId,
             s.radius(), blockIds, order, s.maxBlocks(), autoApproach, autoEquip, skipIfAir, onFail
         );

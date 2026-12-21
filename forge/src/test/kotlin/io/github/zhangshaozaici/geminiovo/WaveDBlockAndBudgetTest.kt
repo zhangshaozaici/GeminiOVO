@@ -11,11 +11,6 @@ import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.JobStatus
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanBudgetDto
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto
-import io.github.zhangshaozaici.geminiovo.planning.InterleaveContext
-import io.github.zhangshaozaici.geminiovo.planning.InterleaveScheduler
-import io.github.zhangshaozaici.geminiovo.planning.PlanState
-import io.github.zhangshaozaici.geminiovo.planning.QueuedJobCandidate
-import io.github.zhangshaozaici.geminiovo.planning.ReservationLedger
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -106,32 +101,8 @@ class WaveDBlockAndBudgetTest {
     }
 
     @Test
-    fun `InterleaveScheduler honors blockedByUnresolved from UnresolvedDependencyGuard and guard covers all registered action types`() {
-        val waitStep = PlanStepDto("w", "wait", null, null, null, null, null, null, null, 20, 20, null, null, null, emptyList(), emptyList(), emptyList(), null, emptyMap())
-        val primary = PlanState.createInitial("j-p", "r-p", "w1", "wait", PlanBudgetDto.defaults(), listOf(waitStep))
-            .copy(status = JobStatus.WAITING, interleaveWindowOpen = true, stepStarted = true, stepStartTick = 1L)
-        val sayStep = PlanStepDto("s", "say", null, null, null, null, null, null, null, null, null, "hi", null, null, emptyList(), emptyList(), emptyList(), null, emptyMap())
-        val blockedCand = QueuedJobCandidate(
-            state = PlanState.createInitial("j-blocked", "r-b", "w1", "blocked", PlanBudgetDto.defaults(), listOf(sayStep)),
-            explicitOrderIndex = 0,
-            blockedByUnresolved = true
-        )
-        val freeCand = QueuedJobCandidate(
-            state = PlanState.createInitial("j-free", "r-f", "w1", "free", PlanBudgetDto.defaults(), listOf(sayStep)),
-            explicitOrderIndex = 1,
-            blockedByUnresolved = false
-        )
-        val ranked = InterleaveScheduler.rankEligibleCandidates(
-            InterleaveContext(
-                primaryState = primary, currentTick = 5L, stopped = false, cursorDirty = false,
-                unresolvedWrites = emptyList(), queuedCandidates = listOf(blockedCand, freeCand),
-                returnDeadlineTick = 20L
-            ),
-            ReservationLedger()
-        )
-        assertEquals(listOf("j-free"), ranked.map { it.state.jobId })
-
-        // 32-action cross-matrix against an unresolved cursor/item footprint via single authority UnresolvedDependencyGuard
+    fun `UnresolvedDependencyGuard covers all registered action types`() {
+        // 28-action cross-matrix against an unresolved cursor/item footprint via single authority UnresolvedDependencyGuard
         val unresolved = listOf(
             OperationJournal.UnresolvedFootprint(
                 "op-amb", "old", "menu_click", "minecraft:oak_log", BlockPosDto(1, 64, 1), setOf(BlockPosDto(1, 64, 1)),

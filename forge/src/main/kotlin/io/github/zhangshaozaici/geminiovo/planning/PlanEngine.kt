@@ -63,11 +63,34 @@ object PlanEngine {
         val spec = step.itemId?.takeIf { it.isNotBlank() }
             ?: step.itemTag?.takeIf { it.isNotBlank() }?.let { ItemMatcher.asTagSpec(it) }
         val available = ItemMatcher.countMatching(spec, input.unreservedInventoryCounts, input.companionItemTags)
-        return ReservationLedger.computeGap(
+        return computeGap(
             requested = requested,
             availableUnreserved = available,
             sourceRestricted = step.sourceRestricted == true,
             ownerConfirmedDelivered = input.confirmedDeliveredForJob
+        )
+    }
+
+    @JvmStatic
+    fun computeGap(
+        requested: Int,
+        availableUnreserved: Int,
+        sourceRestricted: Boolean,
+        ownerConfirmedDelivered: Int
+    ): DeliveryGap {
+        val safeRequested = requested.coerceAtLeast(0)
+        val safeAvailable = availableUnreserved.coerceAtLeast(0)
+        val safeDelivered = ownerConfirmedDelivered.coerceAtLeast(0)
+        val stillNeededToCollect = if (sourceRestricted) {
+            safeRequested
+        } else {
+            (safeRequested - safeAvailable).coerceAtLeast(0)
+        }
+        val deliveryRemaining = (safeRequested - safeDelivered).coerceAtLeast(0)
+        return DeliveryGap(
+            stillNeededToCollect = stillNeededToCollect,
+            ownerConfirmedDelivered = safeDelivered,
+            deliveryRemaining = deliveryRemaining
         )
     }
 
@@ -180,7 +203,7 @@ object PlanEngine {
                 newAwaitingOpId = null,
                 newAwaitingStepIndex = -1,
                 rule = "invalidate_world_change"
-            ).copy(interleaveWindowOpen = false, pendingProposalId = null)
+            )
             return PlanTickOutput(
                 next,
                 PlanDecision.Invalidate(PauseReason.WORLD_INTERRUPTED, next.detail, "invalidate_world_change")
@@ -195,7 +218,7 @@ object PlanEngine {
                 newAwaitingOpId = null,
                 newAwaitingStepIndex = -1,
                 rule = "invalidate_companion_unavailable"
-            ).copy(interleaveWindowOpen = false, pendingProposalId = null)
+            )
             return PlanTickOutput(
                 next,
                 PlanDecision.Invalidate(PauseReason.WORLD_INTERRUPTED, next.detail, "invalidate_companion_unavailable")
@@ -212,7 +235,7 @@ object PlanEngine {
                 newAwaitingOpId = null,
                 newAwaitingStepIndex = -1,
                 rule = "stop_precedence"
-            ).copy(interleaveWindowOpen = false, pendingProposalId = null)
+            )
             return PlanTickOutput(
                 next,
                 PlanDecision.Stop(PauseReason.OWNER_STOPPED, next.detail, "stop_precedence")
@@ -232,7 +255,7 @@ object PlanEngine {
                 newAwaitingOpId = null,
                 newAwaitingStepIndex = -1,
                 rule = "budget_ticks_exhausted"
-            ).copy(interleaveWindowOpen = false)
+            )
             return PlanTickOutput(
                 next,
                 PlanDecision.Pause(PauseReason.BUDGET_EXHAUSTED, next.detail, "budget_ticks_exhausted")
@@ -337,9 +360,7 @@ object PlanEngine {
                     newDetail = resumeDetail,
                     rule = rule
                 ).copy(
-                    stepOutputs = updatedOutputs,
-                    interleaveWindowOpen = false,
-                    pendingProposalId = if (awaitedStep.type == "propose_opportunistic") null else state.pendingProposalId
+                    stepOutputs = updatedOutputs
                 )
                 return if (nextIndex >= advanced.steps.size) {
                     finalizeCompletion(advanced, nextTicks, input)
@@ -436,36 +457,6 @@ object PlanEngine {
         }
     }
 
-    private fun canAttemptBoundedHandoff(
-        state: PlanState,
-        completedStep: PlanStepDto,
-        nextStep: PlanStepDto,
-        nextTicks: Int,
-        input: PlanTickInput
-    ): Boolean {
-        if (!input.allowBoundedHandoff) return false
-        if (input.preemptionPending || input.suspendedReceiptOpId != null) return false
-        if (!state.pendingProposalId.isNullOrBlank() || !input.activeProposalId.isNullOrBlank()) return false
-        if (state.resumableOnReceiptConfirmation || state.awaitingOpId != null || state.awaitingStepIndex >= 0) {
-            return false
-        }
-        if (input.latestReceipt.effects == EffectsState.UNKNOWN || input.latestReceipt.pendingUnknownCount > 0) {
-            return false
-        }
-        // Leave at least one tick remaining to observe completion of the newly dispatched step
-        if (state.budget.maxTicks > 0 && nextTicks >= state.budget.maxTicks) return false
-        if (completedStep.type != "look_at" || nextStep.type != "look_at") return false
-        if (!nextStep.fromStepRef.isNullOrBlank() || nextStep.targetPos == null) return false
-        val completedSpec = ActionRegistry.get(completedStep.type) ?: return false
-        val nextSpec = ActionRegistry.get(nextStep.type) ?: return false
-        return !completedSpec.mutatesAnyWrite()
-            && !completedSpec.requiresBreakBudget()
-            && !completedSpec.requiresPlaceBudget()
-            && !nextSpec.mutatesAnyWrite()
-            && !nextSpec.requiresBreakBudget()
-            && !nextSpec.requiresPlaceBudget()
-    }
-
     private fun evaluateInFlightStep(
         state: PlanState,
         step: PlanStepDto,
@@ -476,7 +467,6 @@ object PlanEngine {
         if (step.type == "wait") {
             val hardCap = resolveWaitHardCapTicks(step)
             val waited = input.currentTick - state.stepStartTick
-            val allowInterleave = step.allowInterleave == true
             val wakeSpec = step.wakeOn?.trim()?.takeIf { it.isNotEmpty() }
             if (wakeSpec != null) {
                 val wakeHit = evaluateWakeOn(wakeSpec, step, input)
@@ -493,7 +483,7 @@ object PlanEngine {
                         newAwaitingOpId = null,
                         newAwaitingStepIndex = -1,
                         rule = rule
-                    ).copy(interleaveWindowOpen = false)
+                    )
                     return PlanTickOutput(paused, PlanDecision.Pause(PauseReason.UNKNOWN_EFFECTS, paused.detail, rule))
                 }
                 if (wakeHit) {
@@ -508,7 +498,7 @@ object PlanEngine {
                         newStepStartTick = -1L,
                         newDetail = "Wait step '${step.id}' woke on '$wakeSpec' after $waited ticks",
                         rule = rule
-                    ).copy(interleaveWindowOpen = false)
+                    )
                     return if (nextIndex >= advanced.steps.size) {
                         finalizeCompletion(advanced, nextTicks, input)
                     } else {
@@ -528,13 +518,12 @@ object PlanEngine {
                         newAwaitingOpId = null,
                         newAwaitingStepIndex = -1,
                         rule = rule
-                    ).copy(interleaveWindowOpen = false)
+                    )
                     return PlanTickOutput(paused, PlanDecision.Pause(PauseReason.BUDGET_EXHAUSTED, paused.detail, rule))
                 }
                 val waiting = state.copy(
                     ticksElapsed = nextTicks,
-                    status = JobStatus.WAITING,
-                    interleaveWindowOpen = allowInterleave
+                    status = JobStatus.WAITING
                 )
                 return PlanTickOutput(waiting, PlanDecision.WaitTick("waiting_event", "wait_hold"))
             }
@@ -550,7 +539,7 @@ object PlanEngine {
                     newStepStartTick = -1L,
                     newDetail = "Wait step '${step.id}' completed",
                     rule = "wait_complete_${step.id}"
-                ).copy(interleaveWindowOpen = false)
+                )
                 return if (nextIndex >= advanced.steps.size) {
                     finalizeCompletion(advanced, nextTicks, input)
                 } else {
@@ -559,8 +548,7 @@ object PlanEngine {
             }
             val waiting = state.copy(
                 ticksElapsed = nextTicks,
-                status = JobStatus.WAITING,
-                interleaveWindowOpen = allowInterleave
+                status = JobStatus.WAITING
             )
             return PlanTickOutput(waiting, PlanDecision.WaitTick("waiting_ticks", "wait_hold"))
         }
@@ -584,7 +572,7 @@ object PlanEngine {
                     newTicksElapsed = nextTicks,
                     newStepStarted = false,
                     rule = rule
-                ).copy(interleaveWindowOpen = false)
+                )
                 PlanTickOutput(next, PlanDecision.Block(PauseReason.PROTECTION_DENIED, next.detail, rule))
             }
 
@@ -597,7 +585,7 @@ object PlanEngine {
                     newTicksElapsed = nextTicks,
                     newStepStarted = false,
                     rule = rule
-                ).copy(interleaveWindowOpen = false)
+                )
                 PlanTickOutput(next, PlanDecision.Block(PauseReason.PATH_BLOCKED, next.detail, rule))
             }
 
@@ -613,7 +601,7 @@ object PlanEngine {
                     newAwaitingOpId = input.lastStepOpId,
                     newAwaitingStepIndex = state.stepIndex,
                     rule = rule
-                ).copy(interleaveWindowOpen = false)
+                )
                 PlanTickOutput(next, PlanDecision.Pause(PauseReason.UNKNOWN_EFFECTS, next.detail, rule))
             }
 
@@ -629,7 +617,7 @@ object PlanEngine {
                     newAwaitingOpId = null,
                     newAwaitingStepIndex = -1,
                     rule = rule
-                ).copy(interleaveWindowOpen = false)
+                )
                 PlanTickOutput(next, PlanDecision.Pause(PauseReason.DELIVERY_UNCONFIRMED, next.detail, rule))
             }
 
@@ -645,7 +633,7 @@ object PlanEngine {
                     newAwaitingOpId = null,
                     newAwaitingStepIndex = -1,
                     rule = rule
-                ).copy(interleaveWindowOpen = false)
+                )
                 PlanTickOutput(next, PlanDecision.Pause(PauseReason.INSUFFICIENT_STOCK, next.detail, rule))
             }
 
@@ -661,7 +649,7 @@ object PlanEngine {
                     newAwaitingOpId = null,
                     newAwaitingStepIndex = -1,
                     rule = rule
-                ).copy(interleaveWindowOpen = false)
+                )
                 PlanTickOutput(next, PlanDecision.Pause(PauseReason.AMBIGUOUS_SLOT, next.detail, rule))
             }
 
@@ -677,7 +665,7 @@ object PlanEngine {
                     newAwaitingOpId = null,
                     newAwaitingStepIndex = -1,
                     rule = rule
-                ).copy(interleaveWindowOpen = false)
+                )
                 PlanTickOutput(next, PlanDecision.Pause(PauseReason.BUDGET_EXHAUSTED, next.detail, rule))
             }
 
@@ -699,34 +687,14 @@ object PlanEngine {
                         newAwaitingOpId = null,
                         newAwaitingStepIndex = -1,
                         rule = rule
-                    ).copy(interleaveWindowOpen = false)
+                    )
                     return PlanTickOutput(paused, PlanDecision.Pause(PauseReason.BUDGET_EXHAUSTED, paused.detail, rule))
                 }
                 val waiting = state.copy(
                     ticksElapsed = nextTicks,
-                    status = JobStatus.WAITING,
-                    interleaveWindowOpen = false
+                    status = JobStatus.WAITING
                 )
                 PlanTickOutput(waiting, PlanDecision.WaitTick("step_waiting_${input.stepExecStatus.name.lowercase()}", "continue_${step.type}"))
-            }
-
-            StepExecutionStatus.OPPORTUNISTIC_PENDING -> {
-                val rule = "pause_proposal_required_${step.id}"
-                val next = state.recordDecision(
-                    newStatus = JobStatus.PAUSED,
-                    newPauseReason = PauseReason.PROPOSAL_REQUIRED,
-                    newDetail = input.stepExecDetail.ifBlank { "Opportunistic proposal requires approval" },
-                    newTicksElapsed = nextTicks,
-                    newStepStarted = false,
-                    newResumableOnReceiptConfirmation = false,
-                    newAwaitingOpId = null,
-                    newAwaitingStepIndex = -1,
-                    rule = rule
-                ).copy(
-                    interleaveWindowOpen = false,
-                    pendingProposalId = step.proposalId?.takeIf { it.isNotBlank() } ?: input.activeProposalId
-                )
-                PlanTickOutput(next, PlanDecision.Pause(PauseReason.PROPOSAL_REQUIRED, next.detail, rule))
             }
 
             StepExecutionStatus.FAILED -> failInFlightStep(state, step, nextTicks, input)
@@ -773,9 +741,7 @@ object PlanEngine {
                 ).copy(
                     skippedSteps = state.skippedSteps + step.id,
                     breakBudgetUsed = refundedBreakUsed,
-                    placeBudgetUsed = refundedPlaceUsed,
-                    interleaveWindowOpen = false,
-                    pendingProposalId = if (step.type == "propose_opportunistic") null else state.pendingProposalId
+                    placeBudgetUsed = refundedPlaceUsed
                 )
                 if (nextIndex >= advanced.steps.size) {
                     finalizeCompletion(advanced, nextTicks, input)
@@ -798,7 +764,7 @@ object PlanEngine {
                         newAwaitingOpId = input.lastStepOpId,
                         newAwaitingStepIndex = state.stepIndex,
                         rule = rule
-                    ).copy(interleaveWindowOpen = false)
+                    )
                     return PlanTickOutput(next, PlanDecision.Pause(PauseReason.UNKNOWN_EFFECTS, next.detail, rule))
                 }
                 val nextIndex = state.stepIndex + 1
@@ -826,19 +792,12 @@ object PlanEngine {
                 ).copy(
                     stepOutputs = updatedOutputs,
                     breakBudgetUsed = syncedBreakUsed,
-                    placeBudgetUsed = syncedPlaceUsed,
-                    interleaveWindowOpen = false,
-                    pendingProposalId = if (step.type == "propose_opportunistic") null else state.pendingProposalId
+                    placeBudgetUsed = syncedPlaceUsed
                 )
                 if (nextIndex >= advanced.steps.size) {
                     finalizeCompletion(advanced, nextTicks, input)
                 } else {
-                    val nextStep = advanced.steps[nextIndex]
-                    if (canAttemptBoundedHandoff(advanced, step, nextStep, nextTicks, input)) {
-                        prepareAndDispatchAction(advanced, nextStep, nextTicks, input)
-                    } else {
-                        PlanTickOutput(advanced, PlanDecision.WaitTick("advance_next_step", rule))
-                    }
+                    PlanTickOutput(advanced, PlanDecision.WaitTick("advance_next_step", rule))
                 }
             }
 
@@ -869,7 +828,7 @@ object PlanEngine {
                 newAwaitingOpId = null,
                 newAwaitingStepIndex = -1,
                 rule = rule
-            ).copy(interleaveWindowOpen = false)
+            )
             return PlanTickOutput(next, PlanDecision.Pause(PauseReason.RECIPE_UNAVAILABLE, next.detail, rule))
         }
         val rule = "fail_step_${step.id}"
@@ -880,7 +839,7 @@ object PlanEngine {
             newTicksElapsed = nextTicks,
             newStepStarted = false,
             rule = rule
-        ).copy(interleaveWindowOpen = false, pendingProposalId = null)
+        )
         return PlanTickOutput(next, PlanDecision.Fail(next.detail, rule))
     }
 
@@ -891,7 +850,6 @@ object PlanEngine {
         input: PlanTickInput
     ): PlanTickOutput {
         val hardCap = resolveWaitHardCapTicks(step)
-        val allowInterleave = step.allowInterleave == true
         val rule = "start_wait_${step.id}"
         val detail = if (!step.wakeOn.isNullOrBlank()) {
             "Waiting for '${step.wakeOn}' (cap=$hardCap ticks)"
@@ -906,7 +864,7 @@ object PlanEngine {
             newStepStartTick = input.currentTick,
             newDetail = detail,
             rule = rule
-        ).copy(interleaveWindowOpen = allowInterleave)
+        )
         return PlanTickOutput(next, PlanDecision.WaitTick("wait_started", rule))
     }
 
@@ -931,7 +889,7 @@ object PlanEngine {
                     newAwaitingOpId = null,
                     newAwaitingStepIndex = -1,
                     rule = rule
-                ).copy(interleaveWindowOpen = false)
+                )
                 return PlanTickOutput(next, PlanDecision.Pause(PauseReason.UNKNOWN_EFFECTS, next.detail, rule))
             }
             val validationError = ActionRegistry.validate(res.step)
@@ -946,7 +904,7 @@ object PlanEngine {
                     newAwaitingOpId = null,
                     newAwaitingStepIndex = -1,
                     rule = rule
-                ).copy(interleaveWindowOpen = false)
+                )
                 return PlanTickOutput(next, PlanDecision.Pause(PauseReason.UNKNOWN_EFFECTS, next.detail, rule))
             }
             res.step
@@ -965,7 +923,7 @@ object PlanEngine {
                 newDetail = "Container access denied before issuing '${resolvedStep.id}'",
                 newTicksElapsed = nextTicks,
                 rule = rule
-            ).copy(interleaveWindowOpen = false)
+            )
             return PlanTickOutput(next, PlanDecision.Block(PauseReason.PROTECTION_DENIED, next.detail, rule))
         }
 
@@ -987,7 +945,7 @@ object PlanEngine {
                     newAwaitingOpId = null,
                     newAwaitingStepIndex = -1,
                     rule = rule
-                ).copy(interleaveWindowOpen = false)
+                )
                 return PlanTickOutput(next, PlanDecision.Pause(PauseReason.BUDGET_EXHAUSTED, next.detail, rule))
             }
             nextBreakUsed += 1
@@ -1007,7 +965,7 @@ object PlanEngine {
                     newAwaitingOpId = null,
                     newAwaitingStepIndex = -1,
                     rule = rule
-                ).copy(interleaveWindowOpen = false)
+                )
                 return PlanTickOutput(next, PlanDecision.Pause(PauseReason.BUDGET_EXHAUSTED, next.detail, rule))
             }
             nextPlaceUsed += 1
@@ -1047,7 +1005,7 @@ object PlanEngine {
                     newAwaitingOpId = null,
                     newAwaitingStepIndex = -1,
                     rule = rule
-                ).copy(interleaveWindowOpen = false)
+                )
                 return PlanTickOutput(next, PlanDecision.Pause(PauseReason.INSUFFICIENT_STOCK, next.detail, rule))
             }
             if (available < requested && !allowPartial) {
@@ -1061,7 +1019,7 @@ object PlanEngine {
                     newAwaitingOpId = null,
                     newAwaitingStepIndex = -1,
                     rule = rule
-                ).copy(interleaveWindowOpen = false)
+                )
                 return PlanTickOutput(next, PlanDecision.Pause(PauseReason.INSUFFICIENT_STOCK, next.detail, rule))
             }
             if (available < requested || (resolvedStep.itemId.isNullOrBlank() && !resolvedStep.itemTag.isNullOrBlank())) {
@@ -1088,11 +1046,6 @@ object PlanEngine {
             }
         }
 
-        val pendingProposal = if (dispatchedStep.type == "propose_opportunistic") {
-            dispatchedStep.proposalId?.takeIf { it.isNotBlank() }
-        } else {
-            state.pendingProposalId
-        }
         val rule = "dispatch_${dispatchedStep.type}_${dispatchedStep.id}"
         val next = state.recordDecision(
             newStatus = JobStatus.RUNNING,
@@ -1105,9 +1058,7 @@ object PlanEngine {
             rule = rule
         ).copy(
             breakBudgetUsed = nextBreakUsed,
-            placeBudgetUsed = nextPlaceUsed,
-            interleaveWindowOpen = false,
-            pendingProposalId = pendingProposal
+            placeBudgetUsed = nextPlaceUsed
         )
         return PlanTickOutput(next, PlanDecision.IssueAction(state.stepIndex, dispatchedStep, rule))
     }
@@ -1130,7 +1081,7 @@ object PlanEngine {
                 newAwaitingOpId = null,
                 newAwaitingStepIndex = -1,
                 rule = rule
-            ).copy(interleaveWindowOpen = false)
+            )
             return PlanTickOutput(next, PlanDecision.Pause(PauseReason.UNKNOWN_EFFECTS, next.detail, rule))
         }
         val chosen = if (condResult) step.thenSteps else step.elseSteps
@@ -1179,7 +1130,7 @@ object PlanEngine {
                     newAwaitingOpId = null,
                     newAwaitingStepIndex = -1,
                     rule = rule
-                ).copy(interleaveWindowOpen = false)
+                )
                 return PlanTickOutput(paused, PlanDecision.Pause(PauseReason.UNKNOWN_EFFECTS, paused.detail, rule))
             }
             evaluated && prevCount < limit
@@ -1198,8 +1149,7 @@ object PlanEngine {
                 newDetail = "Loop '${step.id}' completed after $prevCount iterations",
                 rule = rule
             ).copy(
-                stepOutputs = cleanedOutputs,
-                interleaveWindowOpen = false
+                stepOutputs = cleanedOutputs
             )
             return if (nextIndex >= done.steps.size) {
                 finalizeCompletion(done, nextTicks, input)
@@ -1229,8 +1179,7 @@ object PlanEngine {
                 newAwaitingStepIndex = -1,
                 rule = rule
             ).copy(
-                consecutiveNoProgressLoops = nextNoProgress,
-                interleaveWindowOpen = false
+                consecutiveNoProgressLoops = nextNoProgress
             )
             return PlanTickOutput(paused, PlanDecision.Pause(PauseReason.BUDGET_EXHAUSTED, paused.detail, rule))
         }
@@ -1253,8 +1202,7 @@ object PlanEngine {
             rule = rule
         ).copy(
             stepOutputs = updatedOutputs,
-            consecutiveNoProgressLoops = nextNoProgress,
-            interleaveWindowOpen = false
+            consecutiveNoProgressLoops = nextNoProgress
         )
         return PlanTickOutput(next, PlanDecision.WaitTick("loop_iter_expanded", rule))
     }
@@ -1546,9 +1494,8 @@ object PlanEngine {
         s.thenSteps(), s.elseSteps(), s.bodySteps(), s.maxIterations(), s.rawExtras(),
         s.slotIndex(), s.button(), s.clickType(), s.expectedMenuGen(), s.face(), s.hotbarSlot(),
         s.hand(), itemTag, s.shortagePolicy(), s.sourceRestricted(), s.confirmAmbiguous(), s.dimensionId(),
-        s.recipeId(), s.fuelItemId(), s.entityUuid(), s.entityType(), s.useTicks(), s.allowInterleave(),
-        s.wakeOn(), fromStepRef, s.memoryKey(), s.memorySource(), s.memorySummary(),
-        s.reusableName(), s.proposalId(), s.detourBudgetTicks(), s.allowClear(),
+        s.recipeId(), s.fuelItemId(), s.entityUuid(), s.entityType(), s.useTicks(),
+        s.wakeOn(), fromStepRef, s.allowClear(),
         s.menuOrigin(), s.selfViewId(),
         s.radius(), s.blockIds(), s.order(), s.maxBlocks(), s.autoApproach(), s.autoEquip(), s.skipIfAir(), s.onFail()
     )
@@ -1661,7 +1608,7 @@ object PlanEngine {
                 newAwaitingOpId = null,
                 newAwaitingStepIndex = -1,
                 rule = rule
-            ).copy(interleaveWindowOpen = false)
+            )
             return PlanTickOutput(paused, PlanDecision.Pause(PauseReason.UNKNOWN_EFFECTS, paused.detail, rule))
         }
         val rule = "plan_completed"
@@ -1672,7 +1619,7 @@ object PlanEngine {
             newStepStarted = false,
             newDetail = "All plan steps completed",
             rule = rule
-        ).copy(interleaveWindowOpen = false, pendingProposalId = null)
+        )
         return PlanTickOutput(done, PlanDecision.Complete(done.detail, rule))
     }
 }

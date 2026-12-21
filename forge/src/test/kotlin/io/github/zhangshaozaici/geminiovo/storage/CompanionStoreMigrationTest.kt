@@ -60,26 +60,8 @@ class CompanionStoreMigrationTest {
         val store = CompanionStore.load(v4Inner)
         assertEquals(4, store.loadedSchemaVersion)
         assertFalse(store.isWriteBlockedByUnknownSchema)
-        assertTrue(store.listSharedMemories().isEmpty())
-        assertTrue(store.listReusableSteps().isEmpty())
 
-        val memWithPos = CompanionStore.SharedMemoryRecord(
-            "mem-1", "world-v4", "owner-1", "owner_chat", true,
-            100L, 120L, "minecraft:overworld", BlockPosDto(10, 64, 20),
-            "East chest holds iron tools", listOf("storage", "tools")
-        )
-        val memNoPos = CompanionStore.SharedMemoryRecord(
-            "mem-2", "world-v4", "owner-1", "observed_clue", false,
-            150L, 150L, "minecraft:the_nether", null,
-            "Owner prefers oak planks", listOf("preference")
-        )
-        val reusable = CompanionStore.ReusableStepRecord(
-            "fetch_planks", "Take planks from base chest", "world-v4",
-            """[{"id":"s1","type":"transfer_item","direction":"take","item_tag":"#minecraft:planks","count":4}]""",
-            listOf("minecraft:oak_planks"), listOf("minecraft"), 200L
-        )
-        store.setSharedMemories(listOf(memWithPos, memNoPos))
-        store.setReusableSteps(listOf(reusable))
+        store.setDirty()
         store.save(dataFile)
 
         val backup = tempDir.resolve("geminiovo_world.dat.v4.bak").toFile()
@@ -91,14 +73,11 @@ class CompanionStoreMigrationTest {
         val reloadedTag = NbtIo.readCompressed(dataFile).getCompound("data")
         assertEquals(5, reloadedTag.getInt("schemaVersion"))
         val reloaded = CompanionStore.load(reloadedTag)
-        assertEquals(listOf(memWithPos, memNoPos), reloaded.listSharedMemories())
-        assertNull(reloaded.listSharedMemories()[1].pos())
-        assertEquals(listOf(reusable), reloaded.listReusableSteps())
         assertEquals(1, reloaded.listEnvironmentMemories().size)
     }
 
     @Test
-    fun `v1 through v4 schemas load cleanly and unknown schema v6 refuses overwrite`(@TempDir tempDir: Path) {
+    fun `v1 through v4 schemas and ignored legacy NBT tags load cleanly while unknown schema v6 refuses overwrite`(@TempDir tempDir: Path) {
         val v1 = CompanionStore.load(CompoundTag().apply { putString("worldId", "w-v1") })
         assertEquals(1, v1.loadedSchemaVersion)
         assertFalse(v1.isWriteBlockedByUnknownSchema)
@@ -107,11 +86,12 @@ class CompanionStoreMigrationTest {
             val loaded = CompanionStore.load(CompoundTag().apply {
                 putInt("schemaVersion", ver)
                 putString("worldId", "w-v$ver")
+                put("sharedMemories", ListTag())
+                put("reusableSteps", ListTag())
+                put("onlineOnlyTodos", ListTag())
             })
             assertEquals(ver, loaded.loadedSchemaVersion)
             assertFalse(loaded.isWriteBlockedByUnknownSchema)
-            assertTrue(loaded.listSharedMemories().isEmpty())
-            assertTrue(loaded.listReusableSteps().isEmpty())
         }
 
         val dataFile = tempDir.resolve("geminiovo_v6.dat").toFile()
@@ -125,14 +105,11 @@ class CompanionStoreMigrationTest {
         val blocked = CompanionStore.load(v6Inner)
         assertTrue(blocked.isWriteBlockedByUnknownSchema)
         assertEquals(6, blocked.loadedSchemaVersion)
-        blocked.setSharedMemories(listOf(
-            CompanionStore.SharedMemoryRecord(
-                "m", "future-v6", "o", "owner", true, 1L, 1L,
-                AccessPolicy.DEFAULT_DIMENSION, null, "should not write", listOf()
+        blocked.setEnvironmentMemories(listOf(
+            CompanionStore.EnvironmentMemoryRecord(
+                AccessPolicy.DEFAULT_DIMENSION, "o", BlockPosDto(0, 64, 0),
+                "minecraft:chest", listOf(), 1L, "observed"
             )
-        ))
-        blocked.setReusableSteps(listOf(
-            CompanionStore.ReusableStepRecord("r", "d", "future-v6", "[]", listOf(), listOf(), 1L)
         ))
         blocked.save(dataFile)
         assertTrue(beforeBytes.contentEquals(dataFile.readBytes()), "schemaVersion=6 file must not be overwritten")

@@ -59,19 +59,8 @@ import java.util.function.Supplier;
 /**
  * Captures real server-to-companion inbound sync packets from CompanionConnection
  * and delivery attribution confirmations, routing them to OperationJournal.
- *
- * Packet fault injection (hold/release/drop/duplicate) is strictly gated behind
- * -Dgeminiovo.acceptance.harness=true and is permanently inert in production.
  */
 public final class PacketEvidenceBus {
-
-    public enum FaultMode {
-        NORMAL, HOLD, DROP
-    }
-
-    public enum FaultMatch {
-        ALL, CONTAINER_SYNC, DELIVERY_ATTRIBUTION
-    }
 
     public sealed interface InboundEvidence permits
         ContainerSlotPacketEvidence,
@@ -358,16 +347,12 @@ public final class PacketEvidenceBus {
         void onEvidence(InboundEvidence evidence);
     }
 
-    private final boolean harnessEnabled;
     private final AtomicLong seq = new AtomicLong(1);
     private final AtomicLong sessionSeq = new AtomicLong(1);
     private final List<Listener> listeners = new CopyOnWriteArrayList<>();
-    private final List<InboundEvidence> heldQueue = new ArrayList<>();
     private final Map<MenuDataKey, Map<Integer, Integer>> latestMenuData = new HashMap<>();
     private final ThreadLocal<InteractionContext> activeInteractionContext = new ThreadLocal<>();
 
-    private volatile FaultMode faultMode = FaultMode.NORMAL;
-    private volatile FaultMatch faultMatch = FaultMatch.ALL;
     private volatile long currentTick = 0L;
     private volatile String connectionSessionId = "session-1";
     @Nullable
@@ -382,8 +367,7 @@ public final class PacketEvidenceBus {
     @Nullable
     private volatile SleepStateEvidence latestSleepState = null;
 
-    public PacketEvidenceBus(boolean harnessEnabled) {
-        this.harnessEnabled = harnessEnabled;
+    public PacketEvidenceBus() {
     }
 
     public void setDimensionSupplier(@Nullable Supplier<String> dimensionSupplier) {
@@ -490,45 +474,6 @@ public final class PacketEvidenceBus {
 
     public void addListener(Listener listener) {
         listeners.add(listener);
-    }
-
-    public synchronized void configureFault(FaultMode mode, FaultMatch match, int duplicateCount) {
-        if (!harnessEnabled) {
-            return;
-        }
-        if (mode == FaultMode.DROP) {
-            heldQueue.clear();
-            this.faultMode = FaultMode.DROP;
-            this.faultMatch = match == null ? FaultMatch.ALL : match;
-            return;
-        }
-        if (mode == FaultMode.HOLD) {
-            this.faultMode = FaultMode.HOLD;
-            this.faultMatch = match == null ? FaultMatch.ALL : match;
-            return;
-        }
-        // NORMAL or RELEASE
-        this.faultMode = FaultMode.NORMAL;
-        this.faultMatch = FaultMatch.ALL;
-        List<InboundEvidence> toRelease = new ArrayList<>(heldQueue);
-        heldQueue.clear();
-        int copies = Math.max(1, duplicateCount);
-        for (InboundEvidence ev : toRelease) {
-            for (int c = 0; c < copies; c++) {
-                dispatchToListeners(ev);
-            }
-        }
-    }
-
-    public synchronized void releaseHeld(int duplicateCount) {
-        configureFault(FaultMode.NORMAL, FaultMatch.ALL, duplicateCount);
-    }
-
-    public synchronized void resetFaults() {
-        heldQueue.clear();
-        latestMenuData.clear();
-        this.faultMode = FaultMode.NORMAL;
-        this.faultMatch = FaultMatch.ALL;
     }
 
     public void onServerPacketToCompanion(Packet<?> packet) {
@@ -716,27 +661,7 @@ public final class PacketEvidenceBus {
     }
 
     private void publish(InboundEvidence evidence) {
-        if (harnessEnabled && matchesFault(evidence)) {
-            synchronized (this) {
-                if (faultMode == FaultMode.DROP) {
-                    return;
-                }
-                if (faultMode == FaultMode.HOLD) {
-                    heldQueue.add(evidence);
-                    return;
-                }
-            }
-        }
         dispatchToListeners(evidence);
-    }
-
-    private boolean matchesFault(InboundEvidence ev) {
-        if (faultMode == FaultMode.NORMAL) return false;
-        return switch (faultMatch) {
-            case ALL -> ev.isContainerSync() || ev.isDeliveryAttribution();
-            case CONTAINER_SYNC -> ev.isContainerSync();
-            case DELIVERY_ATTRIBUTION -> ev.isDeliveryAttribution();
-        };
     }
 
     private void dispatchToListeners(InboundEvidence ev) {

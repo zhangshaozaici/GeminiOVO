@@ -67,8 +67,7 @@ public final class ReceiptModels {
         WORLD_INTERRUPTED("world_interrupted"),
         AMBIGUOUS_SLOT("ambiguous_slot"),
         RECIPE_UNAVAILABLE("recipe_unavailable"),
-        DANGER_RETREAT("danger_retreat"),
-        PROPOSAL_REQUIRED("proposal_required");
+        DANGER_RETREAT("danger_retreat");
 
         private final String wire;
         PauseReason(String wire) { this.wire = wire; }
@@ -144,15 +143,8 @@ public final class ReceiptModels {
         String entityUuid,
         String entityType,
         Integer useTicks,
-        Boolean allowInterleave,
         String wakeOn,
         String fromStepRef,
-        String memoryKey,
-        String memorySource,
-        String memorySummary,
-        String reusableName,
-        String proposalId,
-        Integer detourBudgetTicks,
         Boolean allowClear,
         String menuOrigin,
         String selfViewId,
@@ -191,7 +183,7 @@ public final class ReceiptModels {
                 allowPartial, maxWaitTicks, ticks, text, replyTo, condition,
                 thenSteps, elseSteps, bodySteps, maxIterations, rawExtras,
                 null, null, null, null, null, null, null, null, null, null, null, null,
-                null, null, null, null, null, null, null, null, null, null, null, null, null, null, null,
+                null, null, null, null, null, null, null, null,
                 null, null,
                 null, null, null, null, null, null, null, null
             );
@@ -236,7 +228,7 @@ public final class ReceiptModels {
                 thenSteps, elseSteps, bodySteps, maxIterations, rawExtras,
                 slotIndex, button, clickType, expectedMenuGen, face, hotbarSlot,
                 hand, itemTag, shortagePolicy, sourceRestricted, confirmAmbiguous, dimensionId,
-                null, null, null, null, null, null, null, null, null, null, null, null, null, null, null,
+                null, null, null, null, null, null, null, null,
                 null, null,
                 null, null, null, null, null, null, null, null
             );
@@ -279,15 +271,8 @@ public final class ReceiptModels {
             String entityUuid,
             String entityType,
             Integer useTicks,
-            Boolean allowInterleave,
             String wakeOn,
             String fromStepRef,
-            String memoryKey,
-            String memorySource,
-            String memorySummary,
-            String reusableName,
-            String proposalId,
-            Integer detourBudgetTicks,
             Boolean allowClear
         ) {
             this(
@@ -296,9 +281,8 @@ public final class ReceiptModels {
                 thenSteps, elseSteps, bodySteps, maxIterations, rawExtras,
                 slotIndex, button, clickType, expectedMenuGen, face, hotbarSlot,
                 hand, itemTag, shortagePolicy, sourceRestricted, confirmAmbiguous, dimensionId,
-                recipeId, fuelItemId, entityUuid, entityType, useTicks, allowInterleave,
-                wakeOn, fromStepRef, memoryKey, memorySource, memorySummary,
-                reusableName, proposalId, detourBudgetTicks, allowClear,
+                recipeId, fuelItemId, entityUuid, entityType, useTicks,
+                wakeOn, fromStepRef, allowClear,
                 null, null,
                 null, null, null, null, null, null, null, null
             );
@@ -341,15 +325,8 @@ public final class ReceiptModels {
             String entityUuid,
             String entityType,
             Integer useTicks,
-            Boolean allowInterleave,
             String wakeOn,
             String fromStepRef,
-            String memoryKey,
-            String memorySource,
-            String memorySummary,
-            String reusableName,
-            String proposalId,
-            Integer detourBudgetTicks,
             Boolean allowClear,
             String menuOrigin,
             String selfViewId
@@ -360,9 +337,8 @@ public final class ReceiptModels {
                 thenSteps, elseSteps, bodySteps, maxIterations, rawExtras,
                 slotIndex, button, clickType, expectedMenuGen, face, hotbarSlot,
                 hand, itemTag, shortagePolicy, sourceRestricted, confirmAmbiguous, dimensionId,
-                recipeId, fuelItemId, entityUuid, entityType, useTicks, allowInterleave,
-                wakeOn, fromStepRef, memoryKey, memorySource, memorySummary,
-                reusableName, proposalId, detourBudgetTicks, allowClear,
+                recipeId, fuelItemId, entityUuid, entityType, useTicks,
+                wakeOn, fromStepRef, allowClear,
                 menuOrigin, selfViewId,
                 null, null, null, null, null, null, null, null
             );

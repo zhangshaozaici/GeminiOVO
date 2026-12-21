@@ -281,7 +281,7 @@ class ObservationMemoryTest {
     @Test
     fun `menu observation defaults to closed unknown progress and maps data slot presence honestly`(@TempDir dir: Path) {
         val obs = WorldObservation(AccessPolicy(), OwnerRegistry(HomePaths(dir)), ObservationStore())
-        val closed = obs.observeMenu(null, BlockPosDto(1, 64, 1), PacketEvidenceBus(false))
+        val closed = obs.observeMenu(null, BlockPosDto(1, 64, 1), PacketEvidenceBus())
         assertFalse(closed.menuOpen())
         assertEquals(0, closed.containerId())
         assertEquals(0L, closed.menuGeneration())

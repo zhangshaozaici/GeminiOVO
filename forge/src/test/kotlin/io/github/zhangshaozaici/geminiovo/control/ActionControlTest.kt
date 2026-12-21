@@ -669,7 +669,7 @@ class ActionControlTest {
             null, null, null, null, null, null,
             emptyList(), emptyList(), emptyList(), null, emptyMap(),
             null, null, null, null, null, null, null, null, null, null, null, null,
-            "minecraft:oak_planks", null, null, null, null, null, null, null, null, null, null, null, null, null, null
+            "minecraft:oak_planks", null, null, null, null, null, null, null
         )
         assertNull(io.github.zhangshaozaici.geminiovo.action.ActionRegistry.validate(goodCraft))
         assertEquals(1, io.github.zhangshaozaici.geminiovo.action.ActionRegistry.canonicalizeDefaults(goodCraft).count())
@@ -679,7 +679,7 @@ class ActionControlTest {
             null, null, 5, null, null, null,
             emptyList(), emptyList(), emptyList(), null, emptyMap(),
             null, null, null, null, null, null, null, null, null, null, null, null,
-            null, null, null, null, null, null, "  ", null, null, null, null, null, null, null, null
+            null, null, null, null, null, "  ", null, null
         )
         assertNotNull(io.github.zhangshaozaici.geminiovo.action.ActionRegistry.validate(badWakeWait))
         val badFromRef = PlanStepDto(
@@ -687,7 +687,7 @@ class ActionControlTest {
             null, null, null, null, null, null,
             emptyList(), emptyList(), emptyList(), null, emptyMap(),
             null, null, null, null, null, null, null, null, null, null, null, null,
-            null, null, null, null, null, null, null, " ", null, null, null, null, null, null, true
+            null, null, null, null, null, null, " ", true
         )
         assertNotNull(io.github.zhangshaozaici.geminiovo.action.ActionRegistry.validate(badFromRef))
     }

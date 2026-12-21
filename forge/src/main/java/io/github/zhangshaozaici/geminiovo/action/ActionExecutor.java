@@ -20,7 +20,6 @@ import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
 import io.github.zhangshaozaici.geminiovo.navigation.PathFollower;
 import io.github.zhangshaozaici.geminiovo.planning.ItemMatcher;
 import io.github.zhangshaozaici.geminiovo.planning.PlanEngine;
-import io.github.zhangshaozaici.geminiovo.planning.ReservationLedger;
 import io.github.zhangshaozaici.geminiovo.planning.StepExecutionStatus;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import io.github.zhangshaozaici.geminiovo.storage.CompanionStore;
@@ -84,8 +83,7 @@ public final class ActionExecutor {
     ) implements ReceiptContinuation {}
 
     private record HarvestBreakContinuation(
-        PlanStepDto step, String opId, HarvestLoopPlanner.HarvestSession harvest,
-        Map<BlockPosDto, String> neighbors
+        PlanStepDto step, String opId, HarvestLoopPlanner.HarvestSession harvest
     ) implements ReceiptContinuation {}
 
     public record TickOutcome(StepExecutionStatus status, String detail, @Nullable String opId,
@@ -97,14 +95,6 @@ public final class ActionExecutor {
         public TickOutcome(StepExecutionStatus status, String detail) {
             this(status, detail, null);
         }
-    }
-
-    /**
-     * Optional Phase 3 hook for memory, reusable-step, and opportunistic proposal steps.
-     */
-    @FunctionalInterface
-    public interface Stage6StepHandler {
-        TickOutcome handle(String jobId, PlanStepDto step, @Nullable ServerPlayer boundOwner, long currentTick);
     }
 
     private final AccessPolicy accessPolicy;
@@ -130,11 +120,9 @@ public final class ActionExecutor {
     ) {}
 
     private PacketEvidenceBus evidenceBus;
-    @Nullable private ReservationLedger reservationLedger = null;
     private BooleanSupplier isStoppedSupplier = () -> false;
     private IntSupplier remainingBreakBudgetSupplier = () -> 0;
     private IntSupplier remainingPlaceBudgetSupplier = () -> 0;
-    @Nullable private Stage6StepHandler stage6StepHandler = null;
 
     private BlockPosDto openContainerPos = null;
     @Nullable private String openContainerDimension = null;
@@ -175,7 +163,6 @@ public final class ActionExecutor {
         @Nullable BlockPosDto activeHarvestTargetPos = null;
         boolean harvestScanDone = false;
         @Nullable String harvestDimId = null;
-        @Nullable Map<BlockPosDto, String> harvestNeighborSnapshot = null;
         @Nullable String pendingSwapOpId = null;
         @Nullable String pendingSwapConnectionId = null;
         long pendingSwapWaitStartTick = -1L;
@@ -227,7 +214,6 @@ public final class ActionExecutor {
             this.activeHarvestTargetPos = null;
             this.harvestScanDone = false;
             this.harvestDimId = null;
-            this.harvestNeighborSnapshot = null;
             resetPendingSwap();
             this.atomicRelocateAttempts = 0;
         }
@@ -272,14 +258,6 @@ public final class ActionExecutor {
     ) {
         this.remainingBreakBudgetSupplier = remainingBreakBudget != null ? remainingBreakBudget : () -> 0;
         this.remainingPlaceBudgetSupplier = remainingPlaceBudget != null ? remainingPlaceBudget : () -> 0;
-    }
-
-    public void setStage6StepHandler(@Nullable Stage6StepHandler handler) {
-        this.stage6StepHandler = handler;
-    }
-
-    public void setReservationLedger(@Nullable ReservationLedger reservationLedger) {
-        this.reservationLedger = reservationLedger;
     }
 
     @Nullable
@@ -508,10 +486,8 @@ public final class ActionExecutor {
     }
 
     private Map<String, Integer> computeAvailableCountsForJob(Map<String, Integer> rawInventoryCounts) {
-        Map<String, Integer> avail = (reservationLedger != null)
-            ? reservationLedger.availableForJob(stepState.activeJobId != null ? stepState.activeJobId : "__executor__", rawInventoryCounts)
-            : new HashMap<>(rawInventoryCounts);
-        return subtractPendingOutgoing(avail, journal != null ? journal.exportLiveBlockedUnresolvedRecords() : List.of());
+        return subtractPendingOutgoing(new HashMap<>(rawInventoryCounts),
+            journal != null ? journal.exportLiveBlockedUnresolvedRecords() : List.of());
     }
 
     private void resetAllocationState() {
@@ -758,8 +734,6 @@ public final class ActionExecutor {
             case "sleep" -> executeSleep(level, companion, step, currentTick);
             case "mount_entity" -> executeMountEntity(level, companion, step, currentTick);
             case "dismount" -> executeDismount(level, companion, step, currentTick);
-            case "save_memory", "forget_memory", "save_reusable_step", "propose_opportunistic" ->
-                executeStage6Delegated(companion, boundOwner, step, currentTick);
             case "drop_item" -> executeDropItem(level, companion, step, currentTick);
             case "deliver_to_owner" -> executeDeliverToOwner(level, companion, boundOwner, step, currentTick);
             case "say" -> executeSay(server, companion, step);
@@ -2555,67 +2529,10 @@ public final class ActionExecutor {
             "Equipped " + targetItemId + " in hotbar slot " + finalHotbar, res.opId());
     }
 
-    private Map<BlockPosDto, String> captureLoadedNeighbors(ServerLevel level, BlockPosDto center) {
-        Map<BlockPosDto, String> snap = new HashMap<>();
-        for (Direction dir : Direction.values()) {
-            BlockPos mcPos = center.toBlockPos().relative(dir);
-            if (level.isOutsideBuildHeight(mcPos.getY())) {
-                continue;
-            }
-            int cx = mcPos.getX() >> 4;
-            int cz = mcPos.getZ() >> 4;
-            if (!level.getChunkSource().hasChunk(cx, cz)) {
-                continue;
-            }
-            LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
-            if (chunk == null) {
-                continue;
-            }
-            snap.put(BlockPosDto.from(mcPos), PacketEvidenceBus.blockIdOf(chunk.getBlockState(mcPos)));
-        }
-        return snap;
-    }
-
-    private List<BlockPosDto> detectChangedNonFrozenNeighbors(
-        ServerLevel level,
-        HarvestLoopPlanner.HarvestSession session,
-        @Nullable Map<BlockPosDto, String> beforeSnapshot
-    ) {
-        if (beforeSnapshot == null || beforeSnapshot.isEmpty()) {
-            return List.of();
-        }
-        List<BlockPosDto> changed = new ArrayList<>();
-        for (Map.Entry<BlockPosDto, String> entry : beforeSnapshot.entrySet()) {
-            BlockPosDto neighborPos = entry.getKey();
-            if (session.targetState(neighborPos) != null) {
-                continue;
-            }
-            BlockPos mcPos = neighborPos.toBlockPos();
-            if (level.isOutsideBuildHeight(mcPos.getY())) {
-                continue;
-            }
-            int cx = mcPos.getX() >> 4;
-            int cz = mcPos.getZ() >> 4;
-            if (!level.getChunkSource().hasChunk(cx, cz)) {
-                continue;
-            }
-            LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
-            if (chunk == null) {
-                continue;
-            }
-            String afterId = PacketEvidenceBus.blockIdOf(chunk.getBlockState(mcPos));
-            if (!afterId.equals(entry.getValue())) {
-                changed.add(neighborPos);
-            }
-        }
-        return changed;
-    }
-
     private void clearHarvestInFlightBreakState() {
         stepState.activeOpId = null;
         stepState.activeBreakSession = null;
         stepState.activeHarvestTargetPos = null;
-        stepState.harvestNeighborSnapshot = null;
         stepState.actionIssued = false;
         stepState.waitStartTick = -1L;
     }
@@ -2638,15 +2555,6 @@ public final class ActionExecutor {
                 clearStep(companion);
                 return new TickOutcome(StepExecutionStatus.FAILED, "Break does not match the frozen harvest", opId);
             }
-            List<BlockPosDto> changedNeighbors = detectChangedNonFrozenNeighbors(
-                level, stepState.harvestSession, stepState.harvestNeighborSnapshot
-            );
-            if (!changedNeighbors.isEmpty() && stepState.harvestSession.detectOutOfScopeMutation(changedNeighbors)) {
-                this.lastHarvestSummary = stepState.harvestSession.summary();
-                String msg = formatHarvestSummary(this.lastHarvestSummary);
-                clearStep(companion);
-                return new TickOutcome(StepExecutionStatus.FAILED, msg, opId);
-            }
             clearHarvestInFlightBreakState();
             this.lastHarvestSummary = stepState.harvestSession.summary();
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
@@ -2654,8 +2562,7 @@ public final class ActionExecutor {
         }
         if (poll.status() == BlockWriteRunner.PollStatus.TIMED_OUT_UNKNOWN) {
             stepState.harvestSession.markOpUnresolved(opId);
-            var saved = new HarvestBreakContinuation(stepState.activeStep, opId, stepState.harvestSession,
-                Map.copyOf(stepState.harvestNeighborSnapshot));
+            var saved = new HarvestBreakContinuation(stepState.activeStep, opId, stepState.harvestSession);
             clearStep(companion);
             return new TickOutcome(StepExecutionStatus.UNKNOWN_EFFECTS, formatHarvestSummary(lastHarvestSummary), opId, saved);
         }
@@ -3051,7 +2958,6 @@ public final class ActionExecutor {
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS, pre.detail());
         }
 
-        Map<BlockPosDto, String> beforeNeighbors = captureLoadedNeighbors(level, targetPos);
         String dimId = level.dimension().location().toString();
         long baselineMenuGen = evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L;
         String sessionId = evidenceBus != null ? evidenceBus.getConnectionSessionId() : null;
@@ -3069,7 +2975,6 @@ public final class ActionExecutor {
         }
         stepState.activeOpId = op.opId;
         stepState.activeHarvestTargetPos = targetPos;
-        stepState.harvestNeighborSnapshot = beforeNeighbors;
         stepState.actionIssued = true;
         stepState.waitStartTick = currentTick;
 
@@ -4018,31 +3923,6 @@ public final class ActionExecutor {
         return awaitSimpleReceipt(companion, currentTick, "dismount", "EntityMountEvidence");
     }
 
-    private TickOutcome executeStage6Delegated(
-        CompanionPlayer companion,
-        @Nullable ServerPlayer boundOwner,
-        PlanStepDto step,
-        long currentTick
-    ) {
-        String jobId = stepState.activeJobId;
-        clearStep(companion);
-        if (stage6StepHandler != null) {
-            return stage6StepHandler.handle(jobId, step, boundOwner, currentTick);
-        }
-        if ("propose_opportunistic".equals(step.type())) {
-            return new TickOutcome(
-                StepExecutionStatus.OPPORTUNISTIC_PENDING,
-                "Proposal '" + step.proposalId() + "' awaiting explicit owner approval",
-                null
-            );
-        }
-        return new TickOutcome(
-            StepExecutionStatus.FAILED,
-            step.type() + " requires Phase 3 Stage6StepHandler wiring",
-            null
-        );
-    }
-
     private TickOutcome awaitMenuDeltaReceipt(CompanionPlayer companion, long currentTick, String label) {
         return pollMenuDeltaReceipt(companion, currentTick, label);
     }
@@ -4112,7 +3992,6 @@ public final class ActionExecutor {
             restoreHarvest(broken.harvest(), op.dimensionId);
             stepState.activeOpId = opId;
             stepState.activeHarvestTargetPos = op.containerPos;
-            stepState.harvestNeighborSnapshot = broken.neighbors();
             stepState.actionIssued = true;
             return pollHarvestBreakReceipt(level, companion, currentTick);
         }

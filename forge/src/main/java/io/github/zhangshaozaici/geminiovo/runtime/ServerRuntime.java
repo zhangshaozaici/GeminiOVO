@@ -7,24 +7,14 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import io.github.zhangshaozaici.geminiovo.action.ActionExecutor;
 import io.github.zhangshaozaici.geminiovo.action.ActionRegistry;
-import io.github.zhangshaozaici.geminiovo.action.Stage6StepExecutor;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionLifecycle;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.control.ActionControl;
 import io.github.zhangshaozaici.geminiovo.control.SelfRescueController;
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
-import io.github.zhangshaozaici.geminiovo.harness.AcceptanceHarness;
 import io.github.zhangshaozaici.geminiovo.mcp.EventCursor;
 import io.github.zhangshaozaici.geminiovo.mcp.LocalMcpEndpoint;
-import io.github.zhangshaozaici.geminiovo.memory.ForgetResult;
-import io.github.zhangshaozaici.geminiovo.memory.MemorySource;
-import io.github.zhangshaozaici.geminiovo.memory.ReusableStepTemplate;
-import io.github.zhangshaozaici.geminiovo.memory.ReusableSteps;
-import io.github.zhangshaozaici.geminiovo.memory.SharedMemories;
-import io.github.zhangshaozaici.geminiovo.memory.SharedMemoryEntry;
-import io.github.zhangshaozaici.geminiovo.memory.TemplateStatus;
-import io.github.zhangshaozaici.geminiovo.memory.TemplateValidationResult;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ItemView;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.DecisionTraceView;
@@ -81,8 +71,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -106,10 +94,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private static final Set<String> RESUME_PHRASES = Set.of(
         "继续", "恢复", "继续吧", "resume", "continue"
     );
-    private static final Pattern OPPORTUNISTIC_REPLY_PATTERN = Pattern.compile(
-        "^(approve|reject|同意|拒绝)\\s*[:\\s]\\s*([A-Za-z0-9._-]+)$",
-        Pattern.CASE_INSENSITIVE
-    );
 
     private final MinecraftServer server;
     private final HomePaths homePaths;
@@ -120,8 +104,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private final OperationJournal operationJournal;
     private final ObservationStore observationStore;
     private final EnvironmentMemory environmentMemory;
-    private final SharedMemories sharedMemories;
-    private final ReusableSteps reusableSteps;
     private final SelfRescueController selfRescueController;
     private final WorldObservation worldObservation;
     private final CompanionLifecycle companionLifecycle;
@@ -137,13 +119,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         IDLE
     }
 
-    @Nullable
-    private final AcceptanceHarness acceptanceHarness;
     private SelfRescueController.RescueKind lastRescueKind = SelfRescueController.RescueKind.NONE;
     private volatile TickIntentOwner lastTickIntentOwner = TickIntentOwner.IDLE;
     private final AtomicLong physicsAdvanceCount = new AtomicLong(0);
 
-    private final boolean harnessEnabled;
     private final String worldId;
     private final String worldName;
     private final String startedAt;
@@ -171,7 +150,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     public ServerRuntime(MinecraftServer server) {
         this.server = server;
-        this.harnessEnabled = Boolean.getBoolean("geminiovo.acceptance.harness");
         this.homePaths = HomePaths.resolve();
         this.companionStore = CompanionStore.getOrCreate(server.overworld());
         this.worldId = companionStore.getWorldId();
@@ -182,7 +160,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         this.accessPolicy = new AccessPolicy();
         this.companionStore.applyProtectionsTo(accessPolicy);
 
-        this.evidenceBus = new PacketEvidenceBus(harnessEnabled);
+        this.evidenceBus = new PacketEvidenceBus();
         this.operationJournal = new OperationJournal();
         this.operationJournal.restoreUnresolvedRecords(this.companionStore.listUnresolvedOps());
         this.evidenceBus.addListener(operationJournal);
@@ -190,10 +168,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         this.observationStore = new ObservationStore();
         this.environmentMemory = new EnvironmentMemory(this.accessPolicy);
         this.environmentMemory.restoreRecords(this.companionStore.listEnvironmentMemories());
-        this.sharedMemories = new SharedMemories();
-        this.sharedMemories.loadRecords(this.companionStore.listSharedMemories());
-        this.reusableSteps = new ReusableSteps();
-        this.reusableSteps.loadRecords(this.companionStore.listReusableSteps());
         this.selfRescueController = new SelfRescueController();
         this.worldObservation = new WorldObservation(accessPolicy, ownerRegistry, observationStore, environmentMemory);
         this.companionLifecycle = new CompanionLifecycle(server, companionStore, evidenceBus, this);
@@ -219,17 +193,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             this.companionStore.listStoppedTodos()
         );
         this.actionControl.setEvidenceBus(this.evidenceBus);
-        this.selfRescueController.setReservationLedger(this.actionControl.getReservationLedger());
-        Stage6StepExecutor stage6StepExecutor = new Stage6StepExecutor(
-            this.worldId,
-            this.ownerRegistry,
-            this.sharedMemories,
-            this.reusableSteps,
-            this.actionControl,
-            this.eventCursor,
-            this::persistDurableState
-        );
-        this.actionExecutor.setStage6StepHandler(stage6StepExecutor::execute);
         this.actionControl.addStateChangeListener(this::persistDurableState);
         this.operationJournal.addStateChangeListener(this::persistDurableState);
 
@@ -246,11 +209,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             eventCursor.publish("late_evidence", serverTickCount, fields);
         });
 
-        this.acceptanceHarness = harnessEnabled ? new AcceptanceHarness(this, server) : null;
         this.mcpEndpoint = new LocalMcpEndpoint(
             this,
-            acceptanceHarness != null ? acceptanceHarness::handleScenario : null,
-            harnessEnabled,
             MOD_VERSION,
             homePaths
         );
@@ -295,8 +255,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             );
             anyChanged |= companionStore.setUnresolvedOps(operationJournal.exportUnresolvedRecords());
             anyChanged |= companionStore.setEnvironmentMemories(environmentMemory.exportRecords());
-            anyChanged |= companionStore.setSharedMemories(sharedMemories.exportRecords());
-            anyChanged |= companionStore.setReusableSteps(reusableSteps.exportRecords());
             if (!anyChanged && !companionStore.isDirty()) {
                 persistSkippedNoOpCount++;
                 return;
@@ -323,8 +281,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             mcpEndpoint.start();
             writeRuntimeEndpointFile();
             running = true;
-            LOGGER.info("GeminiOVO MCP endpoint listening at {} (world_id={}, harness={})",
-                mcpEndpoint.getUrl(), worldId, harnessEnabled);
+            LOGGER.info("GeminiOVO MCP endpoint listening at {} (world_id={})",
+                mcpEndpoint.getUrl(), worldId);
         } catch (IOException e) {
             LOGGER.error("Failed to start GeminiOVO MCP endpoint", e);
         }
@@ -345,8 +303,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 );
                 companionStore.setUnresolvedOps(operationJournal.exportUnresolvedRecords());
                 companionStore.setEnvironmentMemories(environmentMemory.exportRecords());
-                companionStore.setSharedMemories(sharedMemories.exportRecords());
-                companionStore.setReusableSteps(reusableSteps.exportRecords());
                 companionStore.setDirty();
             }
             server.overworld().getDataStorage().save();
@@ -396,9 +352,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         evidenceBus.setCurrentTick(serverTickCount);
 
         ServerLevel overworld = server.overworld();
-        if (acceptanceHarness != null) {
-            acceptanceHarness.tickSimulatedPlayers(overworld);
-        }
         reconcilePendingPickupTouches();
 
         CompanionPlayer companion = companionLifecycle.getCompanion();
@@ -471,7 +424,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if (player == null || player instanceof CompanionPlayer) {
             return;
         }
-        sharedMemories.markOnlineSessionReset(worldId, player.getUUID().toString());
         if (ownerRegistry.canManageBinding(server, player)) {
             boolean autoBound = false;
             if (!ownerRegistry.isBound()) {
@@ -489,9 +441,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     public void handlePlayerLoggedOut(ServerPlayer player) {
         if (player == null || player instanceof CompanionPlayer) {
             return;
-        }
-        if (ownerRegistry.isBoundOwner(player.getUUID())) {
-            actionControl.onOwnerDisconnected();
         }
     }
 
@@ -513,7 +462,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 "[复制标准地址]",
                 ChatFormatting.AQUA,
                 stdUrl,
-                "点击复制标准 MCP 地址（Claude / Cursor / Codex 等支持 OAuth 的客户端可直接粘贴此地址，并在弹出的授权页点允许）：\n" + stdUrl
+                "点击复制标准 MCP 地址（配合 Authorization: Bearer <token> 使用）：\n" + stdUrl
             ))
             .append(Component.literal(" "))
             .append(copyButton(
@@ -557,14 +506,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             }
         } else if (trustedOwner && RESUME_PHRASES.contains(trimmed)) {
             actionControl.unlockByBoundOwnerInGame(senderUuid, "owner_chat", serverTickCount);
-        } else {
-            Matcher m = OPPORTUNISTIC_REPLY_PATTERN.matcher(text.trim());
-            if (m.matches()) {
-                String verb = m.group(1).toLowerCase(Locale.ROOT);
-                boolean approve = "approve".equals(verb) || "同意".equals(verb);
-                String proposalId = m.group(2);
-                actionControl.handleOpportunisticReply(proposalId, senderUuid.toString(), worldId, approve, serverTickCount);
-            }
         }
 
         Map<String, Object> fields = new LinkedHashMap<>();
@@ -705,11 +646,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         UUID ownerUuid = ownerRegistry.getOwnerUuid();
         if (ownerUuid == null) return null;
         ServerPlayer online = server.getPlayerList().getPlayer(ownerUuid);
-        if (online != null) return online;
-        if (acceptanceHarness != null) {
-            return acceptanceHarness.getSimulatedPlayer(ownerUuid);
-        }
-        return null;
+        return online;
     }
 
     public <T> T runOnServerThread(Callable<T> task) {
@@ -743,8 +680,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     public PacketEvidenceBus getEvidenceBus() { return evidenceBus; }
     public OperationJournal getOperationJournal() { return operationJournal; }
     public EnvironmentMemory getEnvironmentMemory() { return environmentMemory; }
-    public SharedMemories getSharedMemories() { return sharedMemories; }
-    public ReusableSteps getReusableSteps() { return reusableSteps; }
     public SelfRescueController getSelfRescueController() { return selfRescueController; }
     public CompanionLifecycle getCompanionLifecycle() { return companionLifecycle; }
     public ActionControl getActionControl() { return actionControl; }
@@ -778,7 +713,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         Map<String, Object> observeProps = new LinkedHashMap<>();
         observeProps.put("scope", Map.of("type", "string", "enum", List.of(
             "world", "inventory", "container", "recipes", "menu", "catalog", "memory",
-            "blocks", "schematic", "shared_memory", "reusable_steps", "actions", "all"
+            "blocks", "schematic", "actions", "all"
         )));
         observeProps.put("radius", Map.of("type", "integer"));
         observeProps.put("vertical_radius", Map.of("type", "integer"));
@@ -931,9 +866,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             return error("OWNER_NOT_BOUND", "Local owner binding missing; bind owner before joining companion");
         }
         CompanionLifecycle.JoinResult res = companionLifecycle.join(findBoundOwner());
-        if (ownerRegistry.getOwnerUuid() != null) {
-            sharedMemories.markOnlineSessionReset(worldId, ownerRegistry.getOwnerUuid().toString());
-        }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
         out.put("companion_uuid", res.companionUuid().toString());
@@ -948,7 +880,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     private Map<String, Object> handleCompanionLeave() {
         selfRescueController.cancelActiveRescue(companionLifecycle.getCompanion());
-        actionControl.onOwnerDisconnected();
         actionControl.onWorldInterrupted(serverTickCount, companionLifecycle.getCompanion());
         CompanionLifecycle.LeaveResult res = companionLifecycle.leave(true);
         Map<String, Object> out = new LinkedHashMap<>();
@@ -984,13 +915,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("active_job_id", actionControl.getActiveJobId());
         out.put("queued_job_ids", actionControl.listQueuedJobIds());
         out.put("stopped_todo_job_ids", actionControl.listStoppedTodoJobIds());
-        out.put("online_only_todos", actionControl.getOpportunisticCoordinator().listOnlineOnlyTodos().stream()
-            .map(t -> Map.of(
-                "proposal_id", t.getProposalKey().getProposalId(),
-                "summary", t.getSummary(),
-                "saved_at_tick", t.getSavedAtTick()
-            ))
-            .toList());
         out.put("unresolved_ops", unresolvedOpsToMaps(operationJournal.listUnresolvedRecords()));
         out.put("kotlin_engine", Map.of(
             "language", "kotlin",
@@ -1155,10 +1079,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 for (var iv : CompanionLifecycle.snapshotInventory(comp)) {
                     rawInv.merge(iv.itemId(), iv.count(), Integer::sum);
                 }
-                unreservedInv = actionControl.getReservationLedger().availableForJob(
-                    actionControl.getActiveJobId() != null ? actionControl.getActiveJobId() : "__observe__",
-                    rawInv
-                );
+                unreservedInv = Map.copyOf(rawInv);
             }
             WorldObservation.RecipeQueryResult rq = worldObservation.observeRecipes(
                 targetLevel, comp, recipeId, itemFilter, itemTag, preferredType, reqCount, unreservedInv, wsRadius
@@ -1262,90 +1183,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             sMap.put("terrain_grid", schem.terrainGrid());
             sMap.put("legend", schem.legend());
             out.put("schematic", sMap);
-        }
-
-        if ("shared_memory".equals(scope)) {
-            String ownerUuidStr = ownerRegistry.getOwnerUuid() != null ? ownerRegistry.getOwnerUuid().toString() : null;
-            String query = optString(args, "query");
-            boolean publicChat = args.has("public_chat") && !args.get("public_chat").isJsonNull()
-                && args.get("public_chat").getAsBoolean();
-            List<Map<String, Object>> entries = new ArrayList<>();
-            if (ownerUuidStr != null) {
-                for (SharedMemoryEntry e : sharedMemories.list(worldId, ownerUuidStr)) {
-                    if (query != null && !query.isBlank()) {
-                        String q = query.trim().toLowerCase(Locale.ROOT);
-                        boolean match = e.getId().toLowerCase(Locale.ROOT).contains(q)
-                            || e.getSummary().toLowerCase(Locale.ROOT).contains(q)
-                            || e.getTags().stream().anyMatch(t -> t.toLowerCase(Locale.ROOT).contains(q));
-                        if (!match) continue;
-                    }
-                    String text = publicChat
-                        ? sharedMemories.sanitizeForPublicChat(
-                            e.getSummary(), worldId, ownerUuidStr, Set.of(), Set.of(), Set.of()
-                        )
-                        : e.formatForOwner();
-                    Map<String, Object> em = new LinkedHashMap<>();
-                    em.put("id", e.getId());
-                    em.put("world_id", e.getWorldId());
-                    em.put("owner_uuid", e.getOwnerUuid());
-                    em.put("source", e.getSource().getWire());
-                    em.put("pinned", e.getPinned());
-                    em.put("dimension", e.getDimensionId());
-                    em.put("pos", (!publicChat && e.getPos() != null) ? posToMap(e.getPos()) : null);
-                    em.put("summary", text);
-                    em.put("raw_summary", publicChat ? null : e.getSummary());
-                    em.put("tags", e.getTags());
-                    em.put("created_tick", e.getCreatedTick());
-                    em.put("last_recalled_tick", e.getLastRecalledTick());
-                    entries.add(em);
-                }
-            }
-            out.put("shared_memory", Map.of(
-                "world_id", worldId,
-                "owner_uuid", ownerUuidStr == null ? "" : ownerUuidStr,
-                "public_chat_filtered", publicChat,
-                "entries", entries
-            ));
-        }
-
-        if ("reusable_steps".equals(scope)) {
-            Set<String> availableRecipes = collectAvailableRecipeIds();
-            Set<String> loadedMods = collectLoadedModIds();
-            String name = optString(args, "name");
-            List<Map<String, Object>> templates = new ArrayList<>();
-            boolean changed = false;
-            if (name != null && !name.isBlank()) {
-                ReusableStepTemplate before = reusableSteps.get(worldId, name);
-                TemplateValidationResult vr = reusableSteps.lookupAndValidate(
-                    worldId, name, availableRecipes, loadedMods, serverTickCount, tpl -> ownerRegistry.isBound()
-                );
-                if (vr != null) {
-                    ReusableStepTemplate after = vr.getTemplate();
-                    templates.add(templateToMap(after, vr.getUsable(), vr.getMissingRecipeIds(), vr.getMissingModIds(), vr.getDetail()));
-                    changed = before == null
-                        || before.getStatus() != after.getStatus()
-                        || !Objects.equals(before.getInvalidReason(), after.getInvalidReason());
-                }
-            } else {
-                Map<String, ReusableStepTemplate> beforeByName = new HashMap<>();
-                for (ReusableStepTemplate existing : reusableSteps.list(worldId)) {
-                    beforeByName.put(existing.getName(), existing);
-                }
-                for (ReusableStepTemplate tpl : reusableSteps.revalidateAll(worldId, availableRecipes, loadedMods, serverTickCount)) {
-                    boolean usable = tpl.getStatus() == TemplateStatus.VALID && ownerRegistry.isBound();
-                    templates.add(templateToMap(tpl, usable, List.of(), List.of(), tpl.getInvalidReason() == null ? "valid" : tpl.getInvalidReason()));
-                    ReusableStepTemplate before = beforeByName.get(tpl.getName());
-                    if (before == null
-                        || before.getStatus() != tpl.getStatus()
-                        || !Objects.equals(before.getInvalidReason(), tpl.getInvalidReason())) {
-                        changed = true;
-                    }
-                }
-            }
-            if (changed) {
-                persistDurableState();
-            }
-            out.put("reusable_steps", Map.of("world_id", worldId, "templates", templates));
         }
 
         if ("menu".equals(scope)) {
@@ -1652,7 +1489,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     case UNKNOWN_EFFECTS, DELIVERY_UNCONFIRMED -> "wait_for_evidence";
                     case PROTECTION_DENIED -> "ask_owner_or_skip";
                     case INSUFFICIENT_STOCK -> "gather_or_adjust";
-                    case PROPOSAL_REQUIRED -> "await_owner_approval";
                     default -> hasUnresolved ? "wait_for_evidence" : "review_pause_reason";
                 };
             }
@@ -1965,10 +1801,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         ep.put("mod_version", MOD_VERSION);
         ep.put("forge_version", ForgeVersion.getVersion());
         ep.put("kotlin_version", KOTLIN_VERSION);
-        ep.put("harness_enabled", harnessEnabled);
-        if (harnessEnabled) {
-            ep.put("harness_url", mcpEndpoint.getHarnessUrl());
-        }
 
         Path target = homePaths.runtimeEndpointFile();
         Path tmp = target.resolveSibling("runtime-endpoint.json.tmp");
@@ -2069,15 +1901,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             String entityUuid = optStringPair(o, "entity_uuid", "entityUuid");
             String entityType = optStringPair(o, "entity_type", "entityType");
             Integer useTicks = optIntPair(o, "use_ticks", "useTicks");
-            Boolean allowInterleave = optBoolPair(o, "allow_interleave", "allowInterleave");
             String wakeOn = optStringPair(o, "wake_on", "wakeOn");
             String fromStepRef = optStringPair(o, "from_step_ref", "fromStepRef");
-            String memoryKey = optStringPair(o, "memory_key", "memoryKey");
-            String memorySource = optStringPair(o, "memory_source", "memorySource");
-            String memorySummary = optStringPair(o, "memory_summary", "memorySummary");
-            String reusableName = optStringPair(o, "reusable_name", "reusableName");
-            String proposalId = optStringPair(o, "proposal_id", "proposalId");
-            Integer detourBudgetTicks = optIntPair(o, "detour_budget_ticks", "detourBudgetTicks");
             Boolean allowClear = optBoolPair(o, "allow_clear", "allowClear");
             String menuOrigin = optStringPair(o, "menu_origin", "menuOrigin");
             String selfViewId = optStringPair(o, "self_view_id", "selfViewId");
@@ -2095,9 +1920,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 thenSteps, elseSteps, bodySteps, maxIterations, Map.of(),
                 slotIndex, button, clickType, expectedMenuGen, face, hotbarSlot,
                 hand, itemTag, shortagePolicy, sourceRestricted, confirmAmbiguous, dimensionId,
-                recipeId, fuelItemId, entityUuid, entityType, useTicks, allowInterleave, wakeOn,
-                fromStepRef, memoryKey, memorySource, memorySummary, reusableName, proposalId,
-                detourBudgetTicks, allowClear, menuOrigin, selfViewId,
+                recipeId, fuelItemId, entityUuid, entityType, useTicks, wakeOn,
+                fromStepRef, allowClear, menuOrigin, selfViewId,
                 radius, blockIds, order, maxBlocks, autoApproach, autoEquip, skipIfAir, onFail
             ));
             idx++;
@@ -2265,46 +2089,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("error_code", code);
         out.put("message", message);
         return out;
-    }
-
-    private Set<String> collectAvailableRecipeIds() {
-        Set<String> ids = new HashSet<>();
-        for (ResourceLocation rl : server.getRecipeManager().getRecipeIds().toList()) {
-            ids.add(rl.toString());
-        }
-        return ids;
-    }
-
-    private static Set<String> collectLoadedModIds() {
-        Set<String> ids = new HashSet<>();
-        for (var mod : ModList.get().getMods()) {
-            ids.add(mod.getModId());
-        }
-        return ids;
-    }
-
-    private static Map<String, Object> templateToMap(
-        ReusableStepTemplate tpl,
-        boolean usable,
-        List<String> missingRecipes,
-        List<String> missingMods,
-        String detail
-    ) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("name", tpl.getName());
-        m.put("description", tpl.getDescription());
-        m.put("world_id", tpl.getWorldId());
-        m.put("status", tpl.getStatus().name().toLowerCase(Locale.ROOT));
-        m.put("usable", usable);
-        m.put("steps_json", tpl.getStepsJson());
-        m.put("required_recipe_ids", tpl.getRequiredRecipeIds());
-        m.put("required_mod_ids", tpl.getRequiredModIds());
-        m.put("missing_recipe_ids", missingRecipes);
-        m.put("missing_mod_ids", missingMods);
-        m.put("validated_at_tick", tpl.getValidatedAtTick());
-        m.put("invalid_reason", tpl.getInvalidReason());
-        m.put("detail", detail);
-        return m;
     }
 
     @Nullable
