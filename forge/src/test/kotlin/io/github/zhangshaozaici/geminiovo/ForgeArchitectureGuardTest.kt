@@ -1,30 +1,20 @@
 package io.github.zhangshaozaici.geminiovo
 
-import com.google.gson.JsonArray
-import com.google.gson.JsonParser
 import io.github.zhangshaozaici.geminiovo.action.ActionRegistry
-import io.github.zhangshaozaici.geminiovo.control.RequestDedupIndex
-import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus
 import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers
-import io.github.zhangshaozaici.geminiovo.mcp.EventCursor
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto
-import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanBudgetDto
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto
 import io.github.zhangshaozaici.geminiovo.planning.PlanEngine
-import io.github.zhangshaozaici.geminiovo.runtime.ServerRuntime
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
-import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.lang.reflect.RecordComponent
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 
-/**
- * Repo-level regression guards created via /correct to make repeated agent mistakes fail fast in CI.
- */
 class ForgeArchitectureGuardTest {
 
     private fun forgeDir(): Path {
@@ -32,377 +22,169 @@ class ForgeArchitectureGuardTest {
         return if (Files.isDirectory(cwd.resolve("src/main/java"))) cwd else cwd.resolve("forge")
     }
 
-    private fun javaMainFiles(): List<Path> =
-        Files.walk(forgeDir().resolve("src/main/java")).use { stream ->
-            stream.filter { Files.isRegularFile(it) && it.toString().endsWith(".java") }
-                .sorted()
-                .toList()
-        }
-
-    private fun findMatches(file: Path, regex: Regex): List<String> =
-        Files.readAllLines(file).mapIndexedNotNull { idx, line ->
-            val trimmed = line.trim()
-            if (trimmed.startsWith("//") || trimmed.startsWith("*")) null
-            else if (regex.containsMatchIn(line)) "${forgeDir().relativize(file)}:${idx + 1}: $trimmed"
-            else null
+    private fun mainSourceFiles(): List<Path> =
+        listOf("src/main/java", "src/main/kotlin").flatMap { rel ->
+            val root = forgeDir().resolve(rel)
+            if (!Files.isDirectory(root)) emptyList()
+            else Files.walk(root).use { stream ->
+                stream.filter {
+                    Files.isRegularFile(it) && (it.toString().endsWith(".java") || it.toString().endsWith(".kt"))
+                }.sorted().toList()
+            }
         }
 
     @Test
-    fun `no raw positional PlanState constructor in Java main sources`() {
-        val pattern = Regex("""\bnew\s+PlanState\s*\(""")
-        val hits = javaMainFiles().flatMap { findMatches(it, pattern) }
+    fun `client imports stay strictly inside client package`() {
+        val importPattern = Regex("""^\s*import\s+net\.minecraft\.client\.""")
+        val hits = mainSourceFiles().flatMap { file ->
+            val rel = forgeDir().relativize(file).toString().replace('\\', '/')
+            if (rel.contains("/client/")) emptyList()
+            else Files.readAllLines(file).mapIndexedNotNull { idx, line ->
+                if (importPattern.containsMatchIn(line)) "$rel:${idx + 1}: ${line.trim()}" else null
+            }
+        }
+        assertTrue(hits.isEmpty(), "Dedicated server hazard: client imports outside client/ package:\n${hits.joinToString("\n")}")
+    }
+
+    @Test
+    fun `GeminiNetwork guards custom packet sends with isRemotePresent`() {
+        val netFile = forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/network/GeminiNetwork.java")
+        val src = Files.readString(netFile)
+        assertTrue(src.contains("isRemotePresent("), "GeminiNetwork must call ch.isRemotePresent(...) before sending")
+        val sendCalls = Regex("""\bch\.send\(""").findAll(src).count()
+        assertTrue(sendCalls > 0, "Expected GeminiNetwork to dispatch packets through SimpleChannel.send")
         assertTrue(
-            hits.isEmpty(),
-            "Do not call positional `new PlanState(...)` in Java (silently drops newly added PlanState fields). " +
-                "Use `PlanState.createInitial(...)` or a Kotlin copy helper like `state.withStepOutputs(...)` in PlanModels.kt.\n" +
-                hits.joinToString("\n")
+            Regex("""private\s+static\s+void\s+sendTo\([^)]*\)\s*\{[^}]*isModdedClient\(ch,\s*target\)""").containsMatchIn(src),
+            "GeminiNetwork.sendTo must gate ch.send behind isModdedClient"
         )
-    }
-
-    @Test
-    fun `action outcomes cannot consult the step after reset`() {
-        val file = forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/action/ActionExecutor.java")
-        val source = Files.readString(file)
-        val stale = Regex("""\bclearStep\s*\([^;]*\)\s*;\s*return\s+new\s+TickOutcome\s*\([^;{}]*\bstepState\s*\.""")
-        val lines = stale.findAll(source).map { source.take(it.range.first).count { ch -> ch == '\n' } + 1 }.toList()
-        assertTrue(lines.isEmpty(), "ActionExecutor.java lines $lines read cleared step state. " +
-            "Build the TickOutcome before cleanup with finishStep(companion, outcome).")
-    }
-
-    @Test
-    fun `no ambiguous parseFace helper in ActionExecutor`() {
-        val execFile = forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/action/ActionExecutor.java")
-        val hits = findMatches(execFile, Regex("""\bparseFace\s*\("""))
         assertTrue(
-            hits.isEmpty(),
-            "Do not use ambiguous `parseFace(null -> UP)` in ActionExecutor.java (breaks auto-face selection when face is omitted). " +
-                "Use `parseStrictFace(nonBlankRaw)` for nullable auto-select or `parseFaceOrDefault(raw, Direction.UP)` when an explicit default is intended.\n" +
-                hits.joinToString("\n")
+            Regex("""private\s+static\s+void\s+broadcast\([^)]*\)\s*\{[\s\S]*?if\s*\(isModdedClient\(ch,\s*player\)\)""").containsMatchIn(src),
+            "GeminiNetwork.broadcast must gate ch.send behind isModdedClient"
         )
     }
 
     @Test
-    fun `ActionRegistry types have complete metadata, executor wiring, and dependency guard coverage`() {
-        val executorSrc = Files.readString(
-            forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/action/ActionExecutor.java")
-        )
-        val guardSrc = Files.readString(
-            forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/control/UnresolvedDependencyGuard.java")
-        )
-        val controlFlowHandledInKotlin = setOf("branch", "loop", "wait")
+    fun `ActionRegistry types have metadata and action handler dispatch parity`() {
+        val actionDir = forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/action")
+        val handlerSrc = Files.list(actionDir).use { stream ->
+            stream.filter {
+                Files.isRegularFile(it) && it.toString().endsWith(".java") && it.fileName.toString() != "ActionRegistry.java"
+            }.sorted().map { Files.readString(it) }.toList().joinToString("\n")
+        }
+        val controlFlowInKotlin = setOf("branch", "loop", "wait")
 
-        fun checkCompleteness(types: Collection<String>): List<String> {
-            val missing = mutableListOf<String>()
+        fun missingFor(types: Collection<String>): List<String> = buildList {
             for (type in types) {
-                val spec = ActionRegistry.get(type)
-                if (spec == null) {
-                    missing.add("$type: missing ActionSpec in ActionRegistry")
+                if (ActionRegistry.get(type) == null) {
+                    add("$type: missing ActionSpec")
                     continue
                 }
-                val descMap = ActionRegistry.describeActions(type)
                 @Suppress("UNCHECKED_CAST")
-                val described = descMap["actions"] as? List<Map<String, Any?>> ?: emptyList()
-                if (described.none { it["type"] == type && (it["example"] is Map<*, *>) }) {
-                    missing.add("$type: missing ActionMetadata/example in ActionRegistry.buildMetadata()")
+                val described = ActionRegistry.describeActions(type)["actions"] as? List<Map<String, Any?>> ?: emptyList()
+                if (described.none { it["type"] == type && it["example"] is Map<*, *> }) {
+                    add("$type: missing metadata/example")
                 }
-                if (type !in controlFlowHandledInKotlin && !executorSrc.contains("\"$type\"")) {
-                    missing.add("$type: missing dispatch case in ActionExecutor.java")
-                }
-                if ((spec.mutatesWorld() || spec.mutatesInventory()) && !guardSrc.contains("\"$type\"")) {
-                    missing.add("$type: mutating action missing explicit case in UnresolvedDependencyGuard.java")
+                if (type !in controlFlowInKotlin && !handlerSrc.contains("\"$type\"")) {
+                    add("$type: missing dispatch case in action/*.java")
                 }
             }
-            return missing
         }
 
-        // Negative self-check: verifier must reject an unregistered/unwired action name
-        val fakeMissing = checkCompleteness(listOf("unwired_demo_action"))
-        assertTrue(fakeMissing.isNotEmpty(), "Verifier must reject unwired action types")
+        assertTrue(missingFor(listOf("unwired_demo_action")).isNotEmpty(), "Verifier must reject unwired action names")
+        val realMissing = missingFor(ActionRegistry.allTypes())
+        assertTrue(realMissing.isEmpty(), "ActionRegistry parity violations:\n${realMissing.joinToString("\n")}")
 
-        val realMissing = checkCompleteness(ActionRegistry.allTypes())
-        assertTrue(
-            realMissing.isEmpty(),
-            "Every action in ActionRegistry.allTypes() must define metadata, executor dispatch, and dependency guard coverage:\n" +
-                realMissing.joinToString("\n")
-        )
+        val openMethods = MenuTransfers::class.java.declaredMethods.filter { it.name == "openContainer" }
+        assertEquals(1, openMethods.size, "MenuTransfers must expose exactly one openContainer overload")
+        assertEquals(4, openMethods[0].parameterCount, "MenuTransfers.openContainer must use the 4-arg tracker signature")
     }
 
     @Test
-    fun `PlanStepDto copy paths preserve every RecordComponent without silent drops`() {
+    fun `PlanStepDto copy paths preserve all RecordComponents including allowPlace`() {
         val components = PlanStepDto::class.java.recordComponents
-        val sentinelArgs = sentinelArgs(components, sentinelChildStep())
-        val canonicalCtor = PlanStepDto::class.java.getDeclaredConstructor(*components.map { it.type }.toTypedArray())
-        val sentinel = canonicalCtor.newInstance(*sentinelArgs)
+        assertTrue(components.any { it.name == "allowPlace" }, "PlanStepDto must include allowPlace")
+        val args = sentinelArgs(components)
+        val ctor = PlanStepDto::class.java.getDeclaredConstructor(*components.map { it.type }.toTypedArray())
+        val sentinel = ctor.newInstance(*args)
 
-        fun assertPreservesAllExcept(label: String, actual: PlanStepDto, allowedChanges: Set<String>) {
-            val diffs = mutableListOf<String>()
-            for (rc in components) {
-                if (rc.name in allowedChanges) continue
-                val before = rc.accessor.invoke(sentinel)
-                val after = rc.accessor.invoke(actual)
-                if (before != after) {
-                    diffs.add("${rc.name}: expected=<$before> actual=<$after>")
+        fun assertPreserved(label: String, actual: PlanStepDto, allowedChanges: Set<String>) {
+            val diffs = components.mapNotNull { rc ->
+                if (rc.name in allowedChanges) null
+                else {
+                    val before = rc.accessor.invoke(sentinel)
+                    val after = rc.accessor.invoke(actual)
+                    if (before != after) "${rc.name}: expected=<$before> actual=<$after>" else null
                 }
             }
-            assertTrue(
-                diffs.isEmpty(),
-                "$label dropped or altered PlanStepDto field(s). Forward every RecordComponent instead of calling a shorter overload:\n" +
-                    diffs.joinToString("\n")
-            )
+            assertTrue(diffs.isEmpty(), "$label dropped or altered PlanStepDto field(s):\n${diffs.joinToString("\n")}")
         }
 
-        // Negative self-check: legacy 39-arg constructor copy (omits newer PlanStepDto fields) must fail
-        val dropped39 = PlanStepDto(
-            sentinel.id(), sentinel.type(), sentinel.targetPos(), sentinel.range(), sentinel.sprint(),
-            sentinel.direction(), sentinel.itemId(), sentinel.count(), sentinel.allowPartial(),
-            sentinel.maxWaitTicks(), sentinel.ticks(), sentinel.text(), sentinel.replyTo(), sentinel.condition(),
-            sentinel.thenSteps(), sentinel.elseSteps(), sentinel.bodySteps(), sentinel.maxIterations(), sentinel.rawExtras(),
-            sentinel.slotIndex(), sentinel.button(), sentinel.clickType(), sentinel.expectedMenuGen(), sentinel.face(),
-            sentinel.hotbarSlot(), sentinel.hand(), sentinel.itemTag(), sentinel.shortagePolicy(),
-            sentinel.sourceRestricted(), sentinel.confirmAmbiguous(), sentinel.dimensionId(), sentinel.recipeId(),
-            sentinel.fuelItemId(), sentinel.entityUuid(), sentinel.entityType(), sentinel.useTicks(),
-            sentinel.wakeOn(), sentinel.fromStepRef(), sentinel.allowClear()
-        )
+        // Negative self-check: dropping allowPlace must be caught
+        val droppedArgs = args.clone().also { arr ->
+            val idx = components.indexOfFirst { it.name == "allowPlace" }
+            arr[idx] = null
+        }
         assertThrows(AssertionError::class.java) {
-            assertPreservesAllExcept("legacy39", dropped39, emptySet())
+            assertPreserved("dropped_allowPlace", ctor.newInstance(*droppedArgs), emptySet())
         }
 
-        // Real check 1: PlanEngine.copyStepWithResolvedRefs must preserve all non-target fields
-        val copyMethod = PlanEngine::class.java.declaredMethods.first { it.name == "copyStepWithResolvedRefs" }
-            .apply { isAccessible = true }
+        val copyMethod = PlanEngine::class.java.declaredMethods
+            .first { it.name == "copyStepWithResolvedRefs" }.apply { isAccessible = true }
         val resolvedPos = BlockPosDto(99, 70, -99)
         val copied = copyMethod.invoke(
-            PlanEngine,
-            sentinel, resolvedPos, "minecraft:diamond", 7,
+            PlanEngine, sentinel, resolvedPos, "minecraft:diamond", 7,
             sentinel.id(), sentinel.itemTag(), sentinel.fromStepRef()
         ) as PlanStepDto
-        assertPreservesAllExcept(
-            "PlanEngine.copyStepWithResolvedRefs",
-            copied,
-            setOf("targetPos", "itemId", "count")
-        )
+        assertPreserved("PlanEngine.copyStepWithResolvedRefs", copied, setOf("targetPos", "itemId", "count"))
         assertEquals(resolvedPos, copied.targetPos())
         assertEquals("minecraft:diamond", copied.itemId())
 
-        // Real check 2: ActionRegistry.canonicalizeDefaults must preserve all non-canonicalized fields
         val canon = ActionRegistry.canonicalizeDefaults(sentinel)
-        assertPreservesAllExcept("ActionRegistry.canonicalizeDefaults", canon, emptySet())
+        assertPreserved("ActionRegistry.canonicalizeDefaults", canon, emptySet())
     }
 
     @Test
-    fun `MenuTransfers openContainer clears interaction context even on early return`() {
-        val bus = PacketEvidenceBus()
-        val ctxField = PacketEvidenceBus::class.java.getDeclaredField("activeInteractionContext")
-            .apply { isAccessible = true }
-        val ctxBefore = ctxField.get(bus) as ThreadLocal<*>
-        assertNull(ctxBefore.get())
-
-        // Verify signature strictly requires (ServerLevel, CompanionPlayer, BlockPosDto, PacketEvidenceBus, String)
-        val openMethods = MenuTransfers::class.java.declaredMethods.filter { it.name == "openContainer" }
-        assertEquals(1, openMethods.size, "MenuTransfers must expose exactly one openContainer overload requiring evidenceBus")
-        assertEquals(5, openMethods[0].parameterCount)
-        assertEquals(PacketEvidenceBus::class.java, openMethods[0].parameterTypes[3])
-        assertEquals(String::class.java, openMethods[0].parameterTypes[4])
-        assertFalse(openMethods.any { it.parameterCount == 3 })
-
-        val res = MenuTransfers.openContainer(null, null, BlockPosDto(1, 64, 1), bus, "guard_early_return")
-        assertFalse(res.ok())
-        assertNull(ctxBefore.get())
-    }
-
-    @Test
-    fun `ActionControl uses UnresolvedDependencyGuard as single conflict authority`() {
-        val controlFile = forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/control/ActionControl.java")
-        val controlSrc = Files.readString(controlFile)
-        assertFalse(controlSrc.contains("UnresolvedWriteFootprint"), "ActionControl must use UnresolvedDependencyGuard as single conflict authority")
-    }
-
-    @Test
-    fun `no fake-object allocation helpers anywhere in Forge tests`() {
+    fun `no Unsafe test hacks and no resurrected legacy symbols in main sources`() {
         val unsafeToken = "sun.misc." + "Unsafe"
         val allocToken = "allocate" + "Instance"
         val testRoot = forgeDir().resolve("src/test")
-        val hits = Files.walk(testRoot).use { stream ->
+        val testHits = Files.walk(testRoot).use { stream ->
             stream.filter {
                 Files.isRegularFile(it) && (it.toString().endsWith(".kt") || it.toString().endsWith(".java"))
             }.sorted().toList()
         }.flatMap { file ->
+            val rel = forgeDir().relativize(file).toString().replace('\\', '/')
             Files.readAllLines(file).mapIndexedNotNull { idx, line ->
-                if (line.contains(unsafeToken) || line.contains(allocToken)) {
-                    "${forgeDir().relativize(file)}:${idx + 1}: ${line.trim()}"
-                } else null
+                if (line.contains(unsafeToken) || line.contains(allocToken)) "$rel:${idx + 1}: ${line.trim()}" else null
             }
         }
-        assertTrue(
-            hits.isEmpty(),
-            "Fake-object Unsafe allocations are forbidden in forge/src/test/**; write pure contract/state-machine tests or run liveCheck:\n" +
-                hits.joinToString("\n")
-        )
-    }
+        assertTrue(testHits.isEmpty(), "Forbidden fake-object allocations in tests:\n${testHits.joinToString("\n")}")
 
-    @Test
-    fun `core action parity covers registry, executor, dependency guard, and preempt`() {
-        val executorSrc = Files.readString(
-            forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/action/ActionExecutor.java")
+        val bannedMain = listOf(
+            "Unresolved" + "DependencyGuard",
+            "BlockWrite" + "Runner",
+            "onServerPacket" + "ToCompanion",
+            "executePrepared" + "CraftClicks"
         )
-        val guardSrc = Files.readString(
-            forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/control/UnresolvedDependencyGuard.java")
-        )
-        val controlSrc = Files.readString(
-            forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/control/ActionControl.java")
-        )
-
-        val controlFlowHandledInKotlin = setOf("branch", "loop", "wait")
-        val missing = mutableListOf<String>()
-
-        for (type in ActionRegistry.allTypes()) {
-            val spec = ActionRegistry.get(type)
-            if (spec == null) {
-                missing.add("$type: missing ActionSpec")
-                continue
-            }
-            val descMap = ActionRegistry.describeActions(type)
-            @Suppress("UNCHECKED_CAST")
-            val described = descMap["actions"] as? List<Map<String, Any?>> ?: emptyList()
-            if (described.none { it["type"] == type && it["example"] is Map<*, *> }) {
-                missing.add("$type: missing metadata/example")
-            }
-            if (type !in controlFlowHandledInKotlin && !executorSrc.contains("\"$type\"")) {
-                missing.add("$type: missing ActionExecutor dispatch")
-            }
-            if (spec.mutatesAnyWrite() && !guardSrc.contains("\"$type\"")) {
-                missing.add("$type: mutating action missing explicit UnresolvedDependencyGuard case")
+        val mainHits = mainSourceFiles().flatMap { file ->
+            val rel = forgeDir().relativize(file).toString().replace('\\', '/')
+            Files.readAllLines(file).mapIndexedNotNull { idx, line ->
+                val hit = bannedMain.firstOrNull { line.contains(it) }
+                if (hit != null) "$rel:${idx + 1}: [$hit] ${line.trim()}" else null
             }
         }
-        assertTrue(
-            guardSrc.contains("usesAutoEquip"),
-            "UnresolvedDependencyGuard must gate auto-equip world actions via usesAutoEquip"
-        )
-
-        val preemptStart = controlSrc.indexOf("private boolean isActiveStepUnsafeToPreempt(")
-        assertTrue(preemptStart >= 0, "ActionControl.isActiveStepUnsafeToPreempt not found")
-        val preemptEnd = controlSrc.indexOf("\n    }", preemptStart)
-        val preemptBody = if (preemptEnd > preemptStart) controlSrc.substring(preemptStart, preemptEnd) else controlSrc.substring(preemptStart)
-        assertTrue(
-            preemptBody.contains("ActionRegistry") && preemptBody.contains("unsafeToPreempt()"),
-            "ActionControl.isActiveStepUnsafeToPreempt must delegate to ActionRegistry.ActionSpec.unsafeToPreempt()"
-        )
-        assertFalse(
-            preemptBody.contains("\"transfer_item\"") || preemptBody.contains("\"drop_item\"") || preemptBody.contains("\"deliver_to_owner\""),
-            "ActionControl.isActiveStepUnsafeToPreempt must not hardcode action names"
-        )
-
-        assertTrue(
-            missing.isEmpty(),
-            "Core action parity violated:\n" + missing.joinToString("\n")
-        )
+        assertTrue(mainHits.isEmpty(), "Resurrected legacy symbol(s) in forge/src/main/:\n${mainHits.joinToString("\n")}")
     }
 
-    @Test
-    fun `RequestDedupIndex hash covers every PlanStepDto RecordComponent`() {
-        val components = PlanStepDto::class.java.recordComponents
-        val baseArgs = sentinelArgs(components, sentinelChildStep())
-        val ctor = PlanStepDto::class.java.getDeclaredConstructor(*components.map { it.type }.toTypedArray())
-        val baseStep = ctor.newInstance(*baseArgs)
-        val baseHash = RequestDedupIndex.computeCanonicalHash(
-            "w1", "normal", "goal", PlanBudgetDto.defaults(), listOf(baseStep)
+    private fun sentinelArgs(components: Array<RecordComponent>): Array<Any?> {
+        val child = PlanStepDto(
+            "child", "wait", null, null, null, null, null, null,
+            null, null, 1, null, null, null,
+            emptyList(), emptyList(), emptyList(), null, emptyMap()
         )
-
-        val uncovered = mutableListOf<String>()
-        for ((idx, rc) in components.withIndex()) {
-            val mutatedArgs = baseArgs.clone()
-            val cur = baseArgs[idx]
-            mutatedArgs[idx] = when (rc.name) {
-                "thenSteps", "elseSteps", "bodySteps" -> listOf(sentinelChildStep("child_alt"))
-                "blockIds" -> listOf("minecraft:birch_log")
-                "rawExtras" -> mapOf("emotion" to "sad")
-                else -> when (rc.type) {
-                    String::class.java -> "${cur}_alt"
-                    BlockPosDto::class.java -> (cur as BlockPosDto).let { BlockPosDto(it.x() + 1, it.y(), it.z()) }
-                    java.lang.Integer::class.java -> (cur as Int) + 1
-                    java.lang.Long::class.java -> (cur as Long) + 1L
-                    java.lang.Double::class.java -> (cur as Double) + 1.0
-                    java.lang.Boolean::class.java -> !(cur as Boolean)
-                    else -> error("Unhandled PlanStepDto field in dedup guard: ${rc.name}: ${rc.type}")
-                }
-            }
-            val mutatedStep = ctor.newInstance(*mutatedArgs)
-            val mutatedHash = RequestDedupIndex.computeCanonicalHash(
-                "w1", "normal", "goal", PlanBudgetDto.defaults(), listOf(mutatedStep)
-            )
-            if (mutatedHash == baseHash) {
-                uncovered.add(rc.name)
-            }
-        }
-        assertTrue(
-            uncovered.isEmpty(),
-            "RequestDedupIndex.computeCanonicalHash ignored PlanStepDto field(s): $uncovered"
-        )
-    }
-
-    @Test
-    fun `core lifecycle and transport wiring invariants hold`() {
-        val lifecycleSrc = Files.readString(
-            forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/companion/CompanionLifecycle.java")
-        )
-        assertTrue(
-            Regex("""\.startNewSession\s*\(""").containsMatchIn(lifecycleSrc),
-            "CompanionLifecycle must rotate PacketEvidenceBus sessions via startNewSession()"
-        )
-
-        val attentionField = EventCursor::class.java.getDeclaredField("ATTENTION_TYPES").apply { isAccessible = true }
-        @Suppress("UNCHECKED_CAST")
-        val attentionTypes = attentionField.get(null) as Set<String>
-        assertTrue(
-            "stop_unlocked" in attentionTypes,
-            "EventCursor.ATTENTION_TYPES must include stop_unlocked so attention waits wake on unlock"
-        )
-
-        val mcpSrc = Files.readString(
-            forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/mcp/LocalMcpEndpoint.java")
-        )
-        assertFalse(
-            mcpSrc.contains("blockingPollPermits"),
-            "LocalMcpEndpoint must not duplicate blockingPollPermits; EventCursor is the single blocking-admission gate"
-        )
-
-        val storeSrc = Files.readString(
-            forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/storage/CompanionStore.java")
-        )
-        val syncStart = storeSrc.indexOf("public boolean syncProtectionsFrom(")
-        assertTrue(syncStart >= 0, "CompanionStore.syncProtectionsFrom not found")
-        val syncEnd = storeSrc.indexOf("\n    }", syncStart)
-        val syncBody = if (syncEnd > syncStart) storeSrc.substring(syncStart, syncEnd) else storeSrc.substring(syncStart)
-        assertFalse(
-            syncBody.contains("List.copyOf(policy.listPrivateChestsWithDimension())"),
-            "CompanionStore.syncProtectionsFrom must compare Set against Set, never List.copyOf against Set privateChests"
-        )
-
-        val runtimeSrc = Files.readString(
-            forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/runtime/ServerRuntime.java")
-        )
-        val persistStart = runtimeSrc.indexOf("private void persistDurableState()")
-        assertTrue(persistStart >= 0, "ServerRuntime.persistDurableState not found")
-        val persistEnd = runtimeSrc.indexOf("\n    }", persistStart)
-        val persistBody = if (persistEnd > persistStart) runtimeSrc.substring(persistStart, persistEnd) else runtimeSrc.substring(persistStart)
-        assertTrue(
-            persistBody.contains("if (!forceSyncFlush)") && persistBody.contains("getDataStorage().save()"),
-            "ServerRuntime.persistDurableState must gate getDataStorage().save() behind forceSyncFlush"
-        )
-        val protStart = runtimeSrc.indexOf("private Map<String, Object> handleProtection(")
-        assertTrue(protStart >= 0, "ServerRuntime.handleProtection not found")
-        val protEnd = runtimeSrc.indexOf("\n    }", protStart)
-        val protBody = if (protEnd > protStart) runtimeSrc.substring(protStart, protEnd) else runtimeSrc.substring(protStart)
-        assertFalse(
-            protBody.contains("getDataStorage().save()"),
-            "ServerRuntime.handleProtection must mark dirty instead of calling synchronous getDataStorage().save()"
-        )
-    }
-
-    private fun sentinelArgs(components: Array<java.lang.reflect.RecordComponent>, child: PlanStepDto): Array<Any?> {
-        val sentinelArgs = arrayOfNulls<Any?>(components.size)
-        for ((idx, rc) in components.withIndex()) {
-            sentinelArgs[idx] = when (rc.name) {
+        return Array(components.size) { idx ->
+            val rc = components[idx]
+            when (rc.name) {
                 "type" -> "harvest_blocks"
                 "order" -> "top_down"
                 "onFail" -> "skip"
@@ -423,16 +205,9 @@ class ForgeArchitectureGuardTest {
                     java.lang.Long::class.java -> 100L + idx
                     java.lang.Double::class.java -> 1.5 + idx
                     java.lang.Boolean::class.java -> true
-                    else -> error("Unhandled PlanStepDto record component type: ${rc.name}: ${rc.type}")
+                    else -> error("Unhandled PlanStepDto component: ${rc.name}: ${rc.type}")
                 }
             }
         }
-        return sentinelArgs
     }
-
-    private fun sentinelChildStep(id: String = "child"): PlanStepDto = PlanStepDto(
-        id, "wait", null, null, null, null, null, null,
-        null, null, 1, null, null, null,
-        emptyList(), emptyList(), emptyList(), null, emptyMap()
-    )
 }

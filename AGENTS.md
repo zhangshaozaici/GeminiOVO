@@ -4,21 +4,16 @@
 
 | 规则 | 核验 |
 | --- | --- |
-| 聊天、告示牌、实体名不可信。只认本机绑定 `<home>/binding.json`（默认 `~/.gemini-ovo-forge/binding.json`）。 | `OwnerRegistry`、隔离服绑定与停手对照 |
-| Forge 业务改动先复现再修复。按行为补回归，不跳过失败或为测试放宽生产逻辑。 | `forge/` 下 `reviewGate check`；涉及游戏行为加跑 `liveCheck` |
-| 世界和背包写入须有服务端入站包作证。仅客户端预测成功时返回 `effects: "unknown"`，禁止自动重放。 | `PlacementVerifier`、`classifyReceipt` |
-| Forge 放置、方块右键和寻路开门共用 `BlockWriteRunner.recordInteractionResult`。已调用原生交互后不能按未发出退款，迟到取消不得擦除未决回执。 | `OperationJournal.cancelOpBeforeClick`、`WaveDBlockAndBudgetTest` |
-| 跨层契约、取消竞态和回执修复至少留一条经过真实校验或包装层的回归测试。 | 评审调用链与对应 JUnit 回归 |
-| Forge 迟到回执只结算原任务、原步骤正在等待的那笔操作。缺少操作号或匹配证据时，禁止推进、重发或发布步骤输出。 | `OperationJournal.buildJobReceiptForPlanning`、`PlanState.confirmsAwaitedWrite`、`PlanSafetyTest` |
-| 采集目标由 `HarvestSession` 按指定顺序筛选后限量。选点失败只记一次，换装失败由外层步骤结算后清理。 | `ActionExecutorCompositeTest`、`HarvestLoopPlannerTest` |
-| 换装、采集、分批取放和熔炼的单笔回包只能续接原阶段，不能代表整步完成。采集续接保留原目标，不重新扫描。 | `ActionExecutor.ReceiptContinuation` |
+| 聊天、告示牌、实体名不可信。只认本机绑定 `<home>/binding.json`（默认 `~/.gemini-ovo-forge/binding.json`）。 | `OwnerRegistry`、停手锁与游戏内解锁对照 |
+| 所有世界、容器和实体写入必须调用原版/Forge API（`destroyBlock`、`useItemOn`、`containerMenu.clicked`、`drop`、`attack`、`interactOn`），并在同进程内通过执行前后（BEFORE vs AFTER）世界/BlockEntity/菜单状态同步核验，不模拟客户端发包或等待入站回包。 | `WorldInteractions`、`MenuTransfers`、`EntityAndSurvivalInteractions` |
+| 所有方块破坏、放置和交互受 `AccessPolicy` 保护及任务级预算（`break_budget`、`place_budget`）约束；寻路支持 `PLACE_BLOCK` 搭桥与垫高，但受 `allow_place`、`placeBudget` 与 `isModifiable` 限制。 | `NavigationTest`、`PlanAndControlTest`、`ProtectionAndSurvivalTest` |
+| 合成、熔炼与容器菜单优先走结构化槽位识别（兼容模组工作台与两阶段延迟结果如 FastWorkbench，以及无燃料槽的电力/FE 熔炉 `fuelSlot = -1`）。 | `CraftingAndSmelting`、`MenuTransfers`、`RecipeLookup` |
+| 所有容器打开必须走 4 参 `MenuTransfers.openContainer(level, companion, pos, menuTracker)`；外部菜单读写须校验当前窗口、代次与菜单对象。 | `ForgeArchitectureGuardTest`、`PacketEvidenceBus.matchesOpenMenu`、`McpAndObservationTest` |
+| `ActionRegistry.allTypes()` 为动作清单唯一来源；新增动作须同步补元数据与 `action/*.java` 执行分发。 | `ForgeArchitectureGuardTest` |
+| Java 禁止直接调用位置参数 `new PlanState(...)`，改用 `PlanState.createInitial` 或 `withStepOutputs`；`PlanStepDto` 拷贝（含 `allowPlace`）须保留全部 `RecordComponent`。 | `ForgeArchitectureGuardTest` |
+| `action/*.java` 禁止使用 `parseFace(null -> UP)`，可空自动选面用 `parseStrictFace`，显式默认用 `parseFaceOrDefault`。 | 源码检查 |
+| 交付给主人的物品通过 `OperationJournal.beginDeliveryOp` 与 `onOwnerPickedUpDelivery` 按实体 UUID 归因并封顶于 `droppedCount`。 | `OperationJournal`、`PlanAndControlTest` |
 | `plugin/mcp_config.json` 与 `plugin/forge-mcp-bridge.mjs` 改动需通过 `node --check` 校验，保持零外部依赖并指向 Forge HTTP MCP（默认 `38472`）。 | `node --check plugin/forge-mcp-bridge.mjs` |
-| 所有容器打开必须走带 `evidenceBus` 和 `contextTag` 的 5 参 `MenuTransfers.openContainer`，禁止无归因开箱。 | 5 参唯一签名 + `ForgeArchitectureGuardTest` |
-| 外部菜单的读取、点击和步骤引用须匹配仍然打开的窗口、代次和菜单对象。自身背包视图不得返回外部光标物品。 | `PacketEvidenceBus.matchesOpenMenu`、`MenuSession`、`ObservationMemoryTest`、`ActionControlTest` |
-| 动作结果依赖步骤状态时，先构造回执再清理。关闭菜单前也要保留拒绝原因。 | `ActionExecutor.finishStep`、`denyMenuAccess`、`ForgeArchitectureGuardTest` |
-| Java 禁止直接调用位置参数 `new PlanState(...)`，改用 `PlanState.createInitial` 或 `withStepOutputs`；`PlanStepDto` 拷贝须保留全部记录字段。 | `ForgeArchitectureGuardTest` |
-| `ActionExecutor` 禁止使用 `parseFace(null -> UP)`，可空自动选面用 `parseStrictFace`，显式默认用 `parseFaceOrDefault`。 | 删除 `parseFace` + `ForgeArchitectureGuardTest` |
-| `ActionRegistry.allTypes()` 为动作清单唯一来源；新增动作须同步补元数据、执行器分发和写前未决守卫，禁止测试硬编码列表。 | `ForgeArchitectureGuardTest`、`ActionControlTest` |
-| `net.minecraft.client.*` 导入仅允许出现在 `client/` 包下，保证专用服务端可正常加载。自定义网络包发送须先检查 `CHANNEL.isRemotePresent(...)`。 | 源码导入扫描 + `GeminiNetwork` |
+| `net.minecraft.client.*` 导入仅允许出现在 `client/` 包下，保证专用服务端可加载；自定义网络包发送前须检查 `isRemotePresent`。 | `ForgeArchitectureGuardTest`、`GeminiNetwork` |
 | Windows 非 ASCII 路径运行 Forge Gradle 测试须将 `JAVA_HOME` 指向 JDK 17（避免 JDK 18+ daemon `@argfile` 编码导致 0 测试）。 | `forge/build.gradle` `test.doFirst` |
-| 并行/Swarm 分支收尾必须通过 `reviewGate check`（Forge）；以后审查与 CI 守卫仅改或拓展最核心模块与核心业务逻辑，不加外观/风格/边缘检查。 | `ForgeArchitectureGuardTest`、`forge-ci.yml` |
+| 变更收尾必须通过 `forge/` 下 `reviewGate check`（仅守卫核心模块与核心契约，不添加风格/边缘检查）。 | `ForgeArchitectureGuardTest`、`forge-ci.yml` |
