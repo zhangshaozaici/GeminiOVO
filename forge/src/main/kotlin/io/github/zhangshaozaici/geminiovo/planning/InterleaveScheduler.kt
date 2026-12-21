@@ -313,10 +313,36 @@ object InterleaveScheduler {
             if (context.primaryOpenContainerPos != null && context.primaryOpenContainerPos in cFootprint.containerPositions) {
                 return "targets_primary_open_container"
             }
+            if (context.primaryOpenContainerPos != null && cFootprint.worldWriteAreas.any { it.containsPlusOne(context.primaryOpenContainerPos) }) {
+                return "collides_primary_open_container"
+            }
             if (cFootprint.containerPositions.any { it in primaryFootprint.containerPositions }) {
                 return "collides_primary_container"
             }
-            if (cFootprint.worldWritePositions.any { it in primaryFootprint.worldWritePositions }) {
+            if (cFootprint.omitsWorldWriteArea && (
+                    primaryFootprint.worldWritePositions.isNotEmpty() ||
+                        primaryFootprint.worldWriteAreas.isNotEmpty() ||
+                        primaryFootprint.containerPositions.isNotEmpty() ||
+                        context.primaryOpenContainerPos != null
+                    )
+            ) {
+                return "collides_primary_world_area"
+            }
+            if (primaryFootprint.omitsWorldWriteArea && (
+                    cFootprint.worldWritePositions.isNotEmpty() ||
+                        cFootprint.worldWriteAreas.isNotEmpty() ||
+                        cFootprint.containerPositions.isNotEmpty()
+                    )
+            ) {
+                return "collides_primary_world_area"
+            }
+            if (cFootprint.worldWritePositions.any { it in primaryFootprint.worldWritePositions } ||
+                cFootprint.worldWritePositions.any { p -> primaryFootprint.worldWriteAreas.any { it.containsPlusOne(p) } } ||
+                primaryFootprint.worldWritePositions.any { p -> cFootprint.worldWriteAreas.any { it.containsPlusOne(p) } } ||
+                primaryFootprint.containerPositions.any { p -> cFootprint.worldWriteAreas.any { it.containsPlusOne(p) } } ||
+                cFootprint.containerPositions.any { p -> primaryFootprint.worldWriteAreas.any { it.containsPlusOne(p) } } ||
+                cFootprint.worldWriteAreas.any { a -> primaryFootprint.worldWriteAreas.any { a.overlapsPlusOne(it) } }
+            ) {
                 return "collides_primary_world_write"
             }
         }
@@ -393,14 +419,32 @@ object InterleaveScheduler {
         return granted.toMap()
     }
 
+    private data class WorldWriteArea(val origin: BlockPosDto, val radius: Int) {
+        fun containsPlusOne(pos: BlockPosDto): Boolean {
+            val limit = radius.coerceAtLeast(0).toLong() + 1L
+            return kotlin.math.abs(pos.x().toLong() - origin.x().toLong()) <= limit &&
+                kotlin.math.abs(pos.y().toLong() - origin.y().toLong()) <= limit &&
+                kotlin.math.abs(pos.z().toLong() - origin.z().toLong()) <= limit
+        }
+
+        fun overlapsPlusOne(other: WorldWriteArea): Boolean {
+            val limit = radius.coerceAtLeast(0).toLong() + other.radius.coerceAtLeast(0).toLong() + 2L
+            return kotlin.math.abs(other.origin.x().toLong() - origin.x().toLong()) <= limit &&
+                kotlin.math.abs(other.origin.y().toLong() - origin.y().toLong()) <= limit &&
+                kotlin.math.abs(other.origin.z().toLong() - origin.z().toLong()) <= limit
+        }
+    }
+
     private data class PlanFootprint(
         val mutatesContainerOrInventory: Boolean,
         val touchesOpenContainer: Boolean,
         val omitsContainerPos: Boolean,
         val omitsItemId: Boolean,
+        val omitsWorldWriteArea: Boolean,
         val containsOpportunisticProposal: Boolean,
         val containerPositions: Set<BlockPosDto>,
         val worldWritePositions: Set<BlockPosDto>,
+        val worldWriteAreas: List<WorldWriteArea>,
         val entityUuids: Set<String>,
         val items: Set<String>
     )
@@ -410,9 +454,11 @@ object InterleaveScheduler {
         var touchesOpen = false
         var omitsContainer = false
         var omitsItem = false
+        var omitsWorldArea = false
         var hasProposal = false
         val containers = LinkedHashSet<BlockPosDto>()
         val worldWrites = LinkedHashSet<BlockPosDto>()
+        val worldWriteAreas = ArrayList<WorldWriteArea>()
         val entities = LinkedHashSet<String>()
         val items = LinkedHashSet<String>()
         if (openContainerPos != null) {
@@ -464,11 +510,56 @@ object InterleaveScheduler {
                             ?: s.itemTag()?.trim()?.takeIf { it.isNotEmpty() }
                         if (spec != null) items.add(spec) else omitsItem = true
                     }
-                    "break_block", "place_block", "use_block" -> {
+                    "equip_item" -> {
+                        mutates = true
+                        touchesOpen = true
+                        recordItem(s, items) { omitsItem = true }
+                    }
+                    "select_hotbar" -> {
+                        mutates = true
+                        omitsItem = true
+                    }
+                    "use_item" -> {
+                        mutates = true
                         s.targetPos()?.let { worldWrites.add(it) }
+                        recordItem(s, items) { omitsItem = true }
+                    }
+                    "harvest_blocks" -> {
+                        val origin = s.targetPos()
+                        if (origin != null) {
+                            worldWriteAreas.add(WorldWriteArea(origin, s.radius() ?: 8))
+                        } else {
+                            omitsWorldArea = true
+                        }
+                        if (s.autoEquip() != false) {
+                            mutates = true
+                            touchesOpen = true
+                            omitsItem = true
+                        }
+                    }
+                    "break_block", "place_block", "use_block" -> {
+                        val pos = s.targetPos()
+                        if (pos != null) worldWrites.add(pos) else omitsWorldArea = true
+                        if (s.type() != "use_block" && s.autoEquip() == true) {
+                            mutates = true
+                            touchesOpen = true
+                            recordItem(s, items) { omitsItem = true }
+                        }
+                    }
+                    "sleep" -> {
+                        val pos = s.targetPos()
+                        if (pos != null) worldWrites.add(pos) else omitsWorldArea = true
+                    }
+                    "move_to", "follow" -> {
+                        if (s.allowClear() == true) {
+                            omitsWorldArea = true
+                        }
                     }
                     "attack_entity", "use_entity", "mount_entity" -> {
                         s.entityUuid()?.trim()?.takeIf { it.isNotEmpty() }?.let { entities.add(it) }
+                    }
+                    "dismount" -> {
+                        // Vehicle mutation only; no block, container, or item footprint.
                     }
                     "propose_opportunistic" -> {
                         hasProposal = true
@@ -490,9 +581,11 @@ object InterleaveScheduler {
             touchesOpenContainer = touchesOpen,
             omitsContainerPos = omitsContainer,
             omitsItemId = omitsItem,
+            omitsWorldWriteArea = omitsWorldArea,
             containsOpportunisticProposal = hasProposal,
             containerPositions = containers,
             worldWritePositions = worldWrites,
+            worldWriteAreas = worldWriteAreas,
             entityUuids = entities,
             items = items
         )
@@ -538,6 +631,28 @@ object InterleaveScheduler {
             }
             if (footprint.containerPositions.any { it in uPositions }) {
                 return true
+            }
+        }
+
+        val isPositional = isContainerOp ||
+            u.kind.equals("break_block", ignoreCase = true) ||
+            u.kind.equals("place_block", ignoreCase = true) ||
+            u.kind.equals("use_block", ignoreCase = true) ||
+            u.kind.equals("sleep", ignoreCase = true)
+        if (isPositional && dimsCollide(candidateDim, u.dimensionId)) {
+            if (footprint.omitsWorldWriteArea) {
+                return true
+            }
+            if (footprint.worldWriteAreas.isNotEmpty()) {
+                if (u.containerPos == null && u.containerCluster.isEmpty()) {
+                    return true
+                }
+                if (u.containerPos != null && footprint.worldWriteAreas.any { it.containsPlusOne(u.containerPos) }) {
+                    return true
+                }
+                if (u.containerCluster.any { p -> footprint.worldWriteAreas.any { it.containsPlusOne(p) } }) {
+                    return true
+                }
             }
         }
 

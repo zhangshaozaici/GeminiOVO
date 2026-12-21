@@ -197,8 +197,8 @@ public final class UnresolvedDependencyGuard {
         String type = step.type() == null ? "" : step.type();
         ActionRegistry.ActionSpec spec = ActionRegistry.get(type);
 
-        if ((isInventoryOrContainerMutating(spec)
-                || ("harvest_blocks".equals(type) && !Boolean.FALSE.equals(step.autoEquip())))
+        boolean autoEquip = usesAutoEquip(type, step);
+        if ((isInventoryOrContainerMutating(spec) || autoEquip)
             && !(effectiveMode == CheckMode.CONTINUE_CONFIRMED_CURSOR && "menu_click".equals(type))
             && companion != null
             && companion.containerMenu != null
@@ -221,7 +221,7 @@ public final class UnresolvedDependencyGuard {
             return GuardResult.blocked("Unknown step type '" + type + "' cannot be proven disjoint while unresolved writes exist", collectOpIds(footprints));
         }
 
-        if (isInventoryOrContainerMutating(spec)) {
+        if (isInventoryOrContainerMutating(spec) || autoEquip) {
             for (OperationJournal.UnresolvedFootprint u : footprints) {
                 if (u.hasCursorAmbiguity()) {
                     return GuardResult.blocked("Unresolved cursor state from " + u.opId() + " blocks " + type, u.opId());
@@ -246,7 +246,7 @@ public final class UnresolvedDependencyGuard {
             case "eat" -> checkEat(step, companion, footprints);
             case "craft" -> checkCraft(step, stepDim, level, accessPolicy, currentOpenContainerPos, footprints);
             case "smelt" -> checkSmelt(step, stepDim, level, accessPolicy, currentOpenContainerPos, footprints);
-            case "break_block" -> checkBlockPosOp(type, step.targetPos(), null, stepDim, level, accessPolicy, footprints);
+            case "break_block" -> checkBreakBlock(step, stepDim, level, accessPolicy, footprints);
             case "harvest_blocks" -> checkHarvestBlocks(step, stepDim, footprints);
             case "place_block" -> checkPlaceBlock(step, stepDim, level, accessPolicy, footprints);
             case "use_block" -> checkBlockPosOp(type, step.targetPos(), faceNeighbor(step, false),
@@ -515,21 +515,10 @@ public final class UnresolvedDependencyGuard {
         @Nullable String stepDim,
         List<OperationJournal.UnresolvedFootprint> footprints
     ) {
-        boolean autoEquipEnabled = !Boolean.FALSE.equals(step.autoEquip());
-        if (autoEquipEnabled) {
-            for (OperationJournal.UnresolvedFootprint u : footprints) {
-                if (u.hasCursorAmbiguity()) {
-                    return GuardResult.blocked(
-                        "Unresolved cursor state from " + u.opId() + " blocks harvest_blocks",
-                        u.opId()
-                    );
-                }
-                if (isSelfMenuOp(u)) {
-                    return GuardResult.blocked(
-                        "harvest_blocks with auto_equip blocked by unresolved self-menu op " + u.opId(),
-                        u.opId()
-                    );
-                }
+        if (usesAutoEquip("harvest_blocks", step)) {
+            GuardResult equipCheck = checkAutoEquipConflicts("harvest_blocks", step, footprints);
+            if (!equipCheck.allowed()) {
+                return equipCheck;
             }
         }
         BlockPosDto origin = step.targetPos();
@@ -686,6 +675,28 @@ public final class UnresolvedDependencyGuard {
         return BlockPosDto.from(step.targetPos().toBlockPos().relative(support ? face.getOpposite() : face));
     }
 
+    private static GuardResult checkBreakBlock(
+        PlanStepDto step,
+        @Nullable String stepDim,
+        @Nullable ServerLevel level,
+        AccessPolicy accessPolicy,
+        List<OperationJournal.UnresolvedFootprint> footprints
+    ) {
+        if (usesAutoEquip("break_block", step)) {
+            GuardResult equipCheck = checkAutoEquipConflicts("break_block", step, footprints);
+            if (!equipCheck.allowed()) {
+                return equipCheck;
+            }
+            if (step.itemId() != null && !step.itemId().isBlank()) {
+                GuardResult itemCheck = checkInventoryItemOp("break_block", step.itemId(), null, footprints);
+                if (!itemCheck.allowed()) {
+                    return itemCheck;
+                }
+            }
+        }
+        return checkBlockPosOp("break_block", step.targetPos(), null, stepDim, level, accessPolicy, footprints);
+    }
+
     private static GuardResult checkPlaceBlock(
         PlanStepDto step,
         @Nullable String stepDim,
@@ -693,12 +704,39 @@ public final class UnresolvedDependencyGuard {
         AccessPolicy accessPolicy,
         List<OperationJournal.UnresolvedFootprint> footprints
     ) {
+        if (usesAutoEquip("place_block", step)) {
+            GuardResult equipCheck = checkAutoEquipConflicts("place_block", step, footprints);
+            if (!equipCheck.allowed()) {
+                return equipCheck;
+            }
+        }
         BlockPosDto supportPos = faceNeighbor(step, true);
         GuardResult posCheck = checkBlockPosOp("place_block", step.targetPos(), supportPos, stepDim, level, accessPolicy, footprints);
         if (!posCheck.allowed()) {
             return posCheck;
         }
         return checkInventoryItemOp("place_block", step.itemId(), step.itemTag(), footprints);
+    }
+
+    private static GuardResult checkAutoEquipConflicts(
+        String type,
+        PlanStepDto step,
+        List<OperationJournal.UnresolvedFootprint> footprints
+    ) {
+        for (OperationJournal.UnresolvedFootprint u : footprints) {
+            if (isSelfMenuOp(u)) {
+                return GuardResult.blocked(
+                    type + " with auto_equip blocked by unresolved self-menu op " + u.opId(),
+                    u.opId()
+                );
+            }
+        }
+        return checkHotbarSlotConflict(type, step.hotbarSlot(), footprints);
+    }
+
+    private static boolean usesAutoEquip(String type, PlanStepDto step) {
+        return ("harvest_blocks".equals(type) && !Boolean.FALSE.equals(step.autoEquip()))
+            || (("break_block".equals(type) || "place_block".equals(type)) && Boolean.TRUE.equals(step.autoEquip()));
     }
 
     private static GuardResult checkBlockPosOp(
@@ -865,18 +903,25 @@ public final class UnresolvedDependencyGuard {
                     }
                 }
             } else if (trimmed.startsWith("has_item:")) {
-                String rest = trimmed.substring("has_item:".length());
-                String[] parts = rest.split(":");
-                String itemId = (parts.length >= 3 ? parts[0] + ":" + parts[1] : rest).trim();
-                if (itemId.isEmpty()) {
-                    return GuardResult.blocked(
-                        "Cannot prove independence of condition '" + trimmed + "' while unresolved writes exist",
-                        collectOpIds(footprints)
-                    );
-                }
-                for (OperationJournal.UnresolvedFootprint u : footprints) {
-                    if (itemsCollide(itemId, u)) {
-                        return GuardResult.blocked("Condition references unresolved item " + itemId, u.opId());
+                String rest = trimmed.substring("has_item:".length()).trim();
+                if (rest.startsWith("#") || rest.toLowerCase(Locale.ROOT).startsWith("tag:")) {
+                    GuardResult tagCheck = checkInventoryItemOp("branch", null, rest, footprints);
+                    if (!tagCheck.allowed()) {
+                        return tagCheck;
+                    }
+                } else {
+                    String[] parts = rest.split(":");
+                    String itemId = (parts.length >= 3 ? parts[0] + ":" + parts[1] : rest).trim();
+                    if (itemId.isEmpty()) {
+                        return GuardResult.blocked(
+                            "Cannot prove independence of condition '" + trimmed + "' while unresolved writes exist",
+                            collectOpIds(footprints)
+                        );
+                    }
+                    for (OperationJournal.UnresolvedFootprint u : footprints) {
+                        if (itemsCollide(itemId, u)) {
+                            return GuardResult.blocked("Condition references unresolved item " + itemId, u.opId());
+                        }
                     }
                 }
             } else {
