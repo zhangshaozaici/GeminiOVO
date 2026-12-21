@@ -23,6 +23,7 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 import javax.annotation.Nullable;
@@ -294,8 +295,10 @@ public final class TerrainSnapshot {
         int m = Math.max(4, Math.min(margin, 14));
         int minX = Math.min(start.x(), target.x()) - m;
         int maxX = Math.max(start.x(), target.x()) + m;
-        int minY = Math.max(level.getMinBuildHeight(), Math.min(start.y(), target.y()) - 4);
-        int maxY = Math.min(level.getMaxBuildHeight() - 1, Math.max(start.y(), target.y()) + 5);
+        int minBuild = level.getMinBuildHeight();
+        int maxBuildInclusive = level.getMaxBuildHeight() - 1;
+        int minY = Math.max(minBuild, Math.min(maxBuildInclusive, Math.min(start.y(), target.y()) - 4));
+        int maxY = Math.max(minY, Math.min(maxBuildInclusive, Math.max(start.y(), target.y()) + 5));
         int minZ = Math.min(start.z(), target.z()) - m;
         int maxZ = Math.max(start.z(), target.z()) + m;
 
@@ -312,8 +315,8 @@ public final class TerrainSnapshot {
         }
         if ((maxY - minY) > MAX_SPAN) {
             int mid = (start.y() + target.y()) / 2;
-            minY = Math.max(level.getMinBuildHeight(), mid - (MAX_SPAN / 2));
-            maxY = Math.min(level.getMaxBuildHeight() - 1, mid + (MAX_SPAN / 2));
+            minY = Math.max(minBuild, Math.min(maxBuildInclusive, mid - (MAX_SPAN / 2)));
+            maxY = Math.max(minY, Math.min(maxBuildInclusive, mid + (MAX_SPAN / 2)));
         }
 
         TerrainSnapshot snap = new TerrainSnapshot(minX, maxX, minY, maxY, minZ, maxZ);
@@ -366,16 +369,13 @@ public final class TerrainSnapshot {
                                     f |= FLAG_CLEARABLE;
                                 }
                             }
-                            if (kind == CellKind.PASSABLE && !st.isAir()) {
+                            if (!st.isAir() && kind != CellKind.WATER) {
                                 VoxelShape outline = st.getShape(level, cursor);
                                 if (!outline.isEmpty()) {
                                     f |= FLAG_HAS_OUTLINE;
-                                    snap.putOutlineOverride(x, y, z, List.copyOf(outline.toAabbs()));
-                                }
-                            } else if (kind == CellKind.STAIRS || kind == CellKind.DOOR_CLOSED_OPENABLE) {
-                                VoxelShape outline = st.getShape(level, cursor);
-                                if (!outline.isEmpty()) {
-                                    snap.putOutlineOverride(x, y, z, List.copyOf(outline.toAabbs()));
+                                    if (outline != Shapes.block()) {
+                                        snap.putOutlineOverride(x, y, z, List.copyOf(outline.toAabbs()));
+                                    }
                                 }
                             }
                             snap.flags[idx] = f;
@@ -556,7 +556,7 @@ public final class TerrainSnapshot {
         for (int drop = 1; drop <= DEEP_VOID_DROP; drop++) {
             int cy = y - drop;
             if (cy < minY) {
-                return passableDepth >= DEEP_VOID_DROP;
+                return true;
             }
             CellKind k = get(x, cy, z);
             if (k == CellKind.PASSABLE) {
@@ -680,7 +680,7 @@ public final class TerrainSnapshot {
             if (kind == CellKind.UNLOADED) {
                 return TargetReachPolicy.RayHit.unloaded(new BlockPos(bx, by, bz));
             }
-            if (kind != CellKind.DOOR_OPEN && kind != CellKind.WATER && kind != CellKind.LADDER) {
+            if (kind != CellKind.WATER) {
                 List<AABB> boxes = outlineBoxes(bx, by, bz);
                 if (!boxes.isEmpty()) {
                     BlockPos pos = new BlockPos(bx, by, bz);

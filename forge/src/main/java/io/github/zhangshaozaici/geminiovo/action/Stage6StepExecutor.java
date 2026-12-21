@@ -134,12 +134,16 @@ public final class Stage6StepExecutor {
                 JsonObject envObj = parsedEnv.getAsJsonObject();
                 if (envObj.has("required_recipe_ids") && envObj.get("required_recipe_ids").isJsonArray()) {
                     for (JsonElement rEl : envObj.getAsJsonArray("required_recipe_ids")) {
-                        reqRecipes.add(rEl.getAsString());
+                        if (rEl.isJsonPrimitive() && rEl.getAsJsonPrimitive().isString()) {
+                            reqRecipes.add(rEl.getAsString());
+                        }
                     }
                 }
                 if (envObj.has("required_mod_ids") && envObj.get("required_mod_ids").isJsonArray()) {
                     for (JsonElement mEl : envObj.getAsJsonArray("required_mod_ids")) {
-                        reqMods.add(mEl.getAsString());
+                        if (mEl.isJsonPrimitive() && mEl.getAsJsonPrimitive().isString()) {
+                            reqMods.add(mEl.getAsString());
+                        }
                     }
                 }
             }
@@ -206,25 +210,16 @@ public final class Stage6StepExecutor {
     }
 
     static String serializeStepsJson(List<PlanStepDto> steps) {
-        if (steps == null || steps.isEmpty()) return "[]";
+        return serializeStepsArray(steps).toString();
+    }
+
+    private static JsonArray serializeStepsArray(List<PlanStepDto> steps) {
         JsonArray arr = new JsonArray();
+        if (steps == null || steps.isEmpty()) return arr;
         for (PlanStepDto s : steps) {
             JsonObject o = new JsonObject();
             o.addProperty("id", s.id());
             o.addProperty("type", s.type());
-            if (s.itemId() != null) o.addProperty("item_id", s.itemId());
-            if (s.itemTag() != null) o.addProperty("item_tag", s.itemTag());
-            if (s.count() != null) o.addProperty("count", s.count());
-            if (s.recipeId() != null) o.addProperty("recipe_id", s.recipeId());
-            if (s.slotIndex() != null) o.addProperty("slot_index", s.slotIndex());
-            if (s.expectedMenuGen() != null) o.addProperty("expected_menu_gen", s.expectedMenuGen());
-            if (s.entityUuid() != null) o.addProperty("entity_uuid", s.entityUuid());
-            if (s.entityType() != null) o.addProperty("entity_type", s.entityType());
-            if (s.direction() != null) o.addProperty("direction", s.direction());
-            if (s.range() != null) o.addProperty("range", s.range());
-            if (s.text() != null) o.addProperty("text", s.text());
-            if (s.hand() != null) o.addProperty("hand", s.hand());
-            if (s.face() != null) o.addProperty("face", s.face());
             if (s.targetPos() != null) {
                 JsonObject p = new JsonObject();
                 p.addProperty("x", s.targetPos().x());
@@ -232,8 +227,69 @@ public final class Stage6StepExecutor {
                 p.addProperty("z", s.targetPos().z());
                 o.add("pos", p);
             }
+            if (s.range() != null) o.addProperty("range", s.range());
+            if (s.sprint() != null) o.addProperty("sprint", s.sprint());
+            if (s.direction() != null) o.addProperty("direction", s.direction());
+            if (s.itemId() != null) o.addProperty("item_id", s.itemId());
+            if (s.count() != null) o.addProperty("count", s.count());
+            if (s.allowPartial() != null) o.addProperty("allow_partial", s.allowPartial());
+            if (s.maxWaitTicks() != null) o.addProperty("max_wait_ticks", s.maxWaitTicks());
+            if (s.ticks() != null) o.addProperty("ticks", s.ticks());
+            if (s.text() != null) o.addProperty("text", s.text());
+            if (s.replyTo() != null) o.addProperty("reply_to", s.replyTo());
+            if (s.condition() != null) o.addProperty("condition", s.condition());
+            if (s.maxIterations() != null) o.addProperty("max_iterations", s.maxIterations());
+            // Transient fields (slot_index, expected_menu_gen, entity_uuid, self_view_id) are intentionally omitted.
+            if (s.button() != null) o.addProperty("button", s.button());
+            if (s.clickType() != null) o.addProperty("click_type", s.clickType());
+            if (s.face() != null) o.addProperty("face", s.face());
+            if (s.hotbarSlot() != null) o.addProperty("hotbar_slot", s.hotbarSlot());
+            if (s.hand() != null) o.addProperty("hand", s.hand());
+            if (s.itemTag() != null) o.addProperty("item_tag", s.itemTag());
+            if (s.shortagePolicy() != null) o.addProperty("shortage_policy", s.shortagePolicy());
+            if (s.sourceRestricted() != null) o.addProperty("source_restricted", s.sourceRestricted());
+            if (s.confirmAmbiguous() != null) o.addProperty("confirm_ambiguous", s.confirmAmbiguous());
+            if (s.dimensionId() != null) o.addProperty("dimension_id", s.dimensionId());
+            if (s.recipeId() != null) o.addProperty("recipe_id", s.recipeId());
+            if (s.fuelItemId() != null) o.addProperty("fuel_item_id", s.fuelItemId());
+            if (s.entityType() != null) o.addProperty("entity_type", s.entityType());
+            if (s.useTicks() != null) o.addProperty("use_ticks", s.useTicks());
+            if (s.allowInterleave() != null) o.addProperty("allow_interleave", s.allowInterleave());
+            if (s.wakeOn() != null) o.addProperty("wake_on", s.wakeOn());
+            if (s.fromStepRef() != null) o.addProperty("from_step_ref", s.fromStepRef());
+            if (s.memoryKey() != null) o.addProperty("memory_key", s.memoryKey());
+            if (s.memorySource() != null) o.addProperty("memory_source", s.memorySource());
+            if (s.memorySummary() != null) o.addProperty("memory_summary", s.memorySummary());
+            if (s.reusableName() != null) o.addProperty("reusable_name", s.reusableName());
+            if (s.proposalId() != null) o.addProperty("proposal_id", s.proposalId());
+            if (s.detourBudgetTicks() != null) o.addProperty("detour_budget_ticks", s.detourBudgetTicks());
+            if (s.allowClear() != null) o.addProperty("allow_clear", s.allowClear());
+            if (s.menuOrigin() != null) o.addProperty("menu_origin", s.menuOrigin());
+            if (s.radius() != null) o.addProperty("radius", s.radius());
+            if (s.blockIds() != null && !s.blockIds().isEmpty()) {
+                JsonArray blockIds = new JsonArray();
+                for (String blockId : s.blockIds()) {
+                    blockIds.add(blockId);
+                }
+                o.add("block_ids", blockIds);
+            }
+            if (s.order() != null) o.addProperty("order", s.order());
+            if (s.maxBlocks() != null) o.addProperty("max_blocks", s.maxBlocks());
+            if (s.autoApproach() != null) o.addProperty("auto_approach", s.autoApproach());
+            if (s.autoEquip() != null) o.addProperty("auto_equip", s.autoEquip());
+            if (s.skipIfAir() != null) o.addProperty("skip_if_air", s.skipIfAir());
+            if (s.onFail() != null) o.addProperty("on_fail", s.onFail());
+            if (s.thenSteps() != null && !s.thenSteps().isEmpty()) {
+                o.add("then_steps", serializeStepsArray(s.thenSteps()));
+            }
+            if (s.elseSteps() != null && !s.elseSteps().isEmpty()) {
+                o.add("else_steps", serializeStepsArray(s.elseSteps()));
+            }
+            if (s.bodySteps() != null && !s.bodySteps().isEmpty()) {
+                o.add("body_steps", serializeStepsArray(s.bodySteps()));
+            }
             arr.add(o);
         }
-        return arr.toString();
+        return arr;
     }
 }

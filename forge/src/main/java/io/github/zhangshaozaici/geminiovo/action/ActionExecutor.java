@@ -511,7 +511,7 @@ public final class ActionExecutor {
         Map<String, Integer> avail = (reservationLedger != null)
             ? reservationLedger.availableForJob(stepState.activeJobId != null ? stepState.activeJobId : "__executor__", rawInventoryCounts)
             : new HashMap<>(rawInventoryCounts);
-        return subtractPendingOutgoing(avail, journal != null ? journal.exportUnresolvedRecords() : List.of());
+        return subtractPendingOutgoing(avail, journal != null ? journal.exportLiveBlockedUnresolvedRecords() : List.of());
     }
 
     private void resetAllocationState() {
@@ -890,11 +890,14 @@ public final class ActionExecutor {
         PlanStepDto step,
         long currentTick
     ) {
-        BlockPosDto pos = step.targetPos() != null ? step.targetPos() : openContainerPos;
-        if (pos == null) {
-            clearStep(companion);
-            return new TickOutcome(StepExecutionStatus.FAILED, "transfer_item has no target container pos");
+        BlockPosDto resolvedPos = step.targetPos() != null ? step.targetPos() : openContainerPos;
+        if (resolvedPos == null && stepState.actionIssued && stepState.activeOpId != null && journal != null) {
+            OperationJournal.OperationRecord activeOp = journal.getOperation(stepState.activeOpId);
+            if (activeOp != null) {
+                resolvedPos = activeOp.containerPos;
+            }
         }
+        BlockPosDto pos = resolvedPos;
         int requestedCount = step.count() != null ? step.count() : 1;
         boolean allowPartial = PlanEngine.shouldAllowPartial(step);
         String dir = step.direction() != null ? step.direction().trim().toLowerCase() : "take";
@@ -910,6 +913,10 @@ public final class ActionExecutor {
 
         // Re-verify unresolved guard and AccessPolicy BEFORE any side effect or click!
         if (!stepState.actionIssued) {
+            if (pos == null) {
+                clearStep(companion);
+                return new TickOutcome(StepExecutionStatus.FAILED, "transfer_item has no target container pos");
+            }
             TickOutcome blocked = checkPreWriteGuard(level, companion, step);
             if (blocked != null) {
                 return blocked;
@@ -1265,6 +1272,10 @@ public final class ActionExecutor {
                     return liveSession.isSelfInventory() && liveSession.matchesSelfView(step.selfViewId());
                 };
 
+                Set<Integer> mutatedSlots = (slotIndex == 36 + button)
+                    ? Set.of(slotIndex)
+                    : Set.of(slotIndex, 36 + button);
+                journal.supersedeReconciledUseItemsOnSlots(dimId, 0, mutatedSlots);
                 MenuTransfers.ClickExecutionResult selfClickRes = MenuTransfers.executeSelfSwap(
                     companion, selfSession, normOrigin, step.selfViewId(), slotIndex, button, clickType, canContinueSelf
                 );
@@ -2287,6 +2298,10 @@ public final class ActionExecutor {
             return liveSession.isSelfInventory() && liveSession.matchesSelfView(expectedViewId);
         };
 
+        Set<Integer> mutatedSlots = (mainSlotIndex == 36 + targetHotbar)
+            ? Set.of(mainSlotIndex)
+            : Set.of(mainSlotIndex, 36 + targetHotbar);
+        journal.supersedeReconciledUseItemsOnSlots(dimId, 0, mutatedSlots);
         MenuTransfers.ClickExecutionResult selfClickRes = MenuTransfers.executeSelfSwap(
             companion, selfSession, "self", expectedViewId, mainSlotIndex, targetHotbar, ClickType.SWAP, canContinueSelf
         );
@@ -3805,7 +3820,7 @@ public final class ActionExecutor {
 
             EntityAndSurvivalInteractions.ActionStatusResult res;
             if (evidenceBus != null) {
-                evidenceBus.beginInteractionContext(op.opId, dimId, BlockPosDto.from(target.blockPosition()), target.getId(), sessionId);
+                evidenceBus.beginInteractionContext(op.opId, dimId, null, target.getId(), sessionId);
             }
             try {
                 res = EntityAndSurvivalInteractions.performInteractEntity(companion, target, hand);

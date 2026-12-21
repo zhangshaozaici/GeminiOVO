@@ -13,6 +13,7 @@ import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
@@ -23,11 +24,15 @@ import net.minecraft.world.level.block.FenceGateBlock;
 import net.minecraft.world.level.block.LadderBlock;
 import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.StairBlock;
+import net.minecraft.world.level.block.VineBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.Half;
+import net.minecraft.world.level.block.state.properties.SlabType;
 import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 import javax.annotation.Nullable;
 import java.util.HashSet;
@@ -580,6 +585,7 @@ public final class PathFollower {
         boolean needsPlan = (isNewGoal || waypoints.isEmpty() || waypointIndex >= waypoints.size());
         if (needsPlan) {
             if (goalMode == GoalMode.INTERACTION && !tickBudget.tryConsumeRecompute()) {
+                companion.releaseAutonomousMovement();
                 lastReason = "reach_recompute_budget_exhausted";
                 return FollowStatus.MOVING;
             }
@@ -651,11 +657,12 @@ public final class PathFollower {
                 reset();
                 return FollowStatus.ARRIVED;
             }
-            replanCount++;
             if (goalMode == GoalMode.INTERACTION && !tickBudget.tryConsumeRecompute()) {
+                companion.releaseAutonomousMovement();
                 lastReason = "reach_recompute_budget_exhausted";
                 return FollowStatus.MOVING;
             }
+            replanCount++;
             if (replanCount > MAX_REPLANS || !computePath(level, companion, target, effectiveRange, sprinting, effectivePolicy)) {
                 lastReason = replanCount > MAX_REPLANS
                     ? "Arrival LOS/range check failed after replans for " + target.key() + " (" + lastReason + ")"
@@ -670,12 +677,13 @@ public final class PathFollower {
         String invalidReason = validateRemainingWaypointsInLevel(level, companion, effectivePolicy);
         if (invalidReason != null) {
             abortActiveClear(level, companion);
-            replanCount++;
-            stallTicks = 0;
             if (goalMode == GoalMode.INTERACTION && !tickBudget.tryConsumeRecompute()) {
+                companion.releaseAutonomousMovement();
                 lastReason = "reach_recompute_budget_exhausted";
                 return FollowStatus.MOVING;
             }
+            replanCount++;
+            stallTicks = 0;
             if (replanCount > MAX_REPLANS || !computePath(level, companion, target, effectiveRange, sprinting, effectivePolicy)) {
                 lastReason = replanCount > MAX_REPLANS
                     ? "Route invalidated repeatedly (" + invalidReason + ") toward " + target.key()
@@ -783,7 +791,7 @@ public final class PathFollower {
         if (companion.isPassenger()) {
             Entity vehicle = companion.getVehicle();
             if (vehicle instanceof Boat) {
-                float deltaYaw = Mth.wrapDegrees(yaw - companion.getYRot());
+                float deltaYaw = Mth.wrapDegrees(yaw - vehicle.getYRot());
                 boolean steerLeft = deltaYaw < -12.0F;
                 boolean steerRight = deltaYaw > 12.0F;
                 float forward = Math.abs(deltaYaw) > 75.0F ? 0.0F : 1.0F;
@@ -947,6 +955,7 @@ public final class PathFollower {
         );
         if (!clearHit.reachable() || clearHit.face() == null || clearHit.hitVec() == null) {
             if ("raycast_budget_exhausted".equals(clearHit.failureReason())) {
+                companion.releaseAutonomousMovement();
                 lastReason = clearHit.failureReason();
                 return FollowStatus.MOVING;
             }
@@ -1209,15 +1218,24 @@ public final class PathFollower {
                     return "door_obstructed_at_" + wp.key();
                 }
             } else {
-                boolean onSlabOrStair = feet.getBlock() instanceof SlabBlock || feet.getBlock() instanceof StairBlock;
-                if (!onSlabOrStair && !isPassableCellInLevel(level, bp, feet)) {
+                boolean onLowSupport = isLowSupportInLevel(level, bp, feet);
+                if (!onLowSupport && !isPassableCellInLevel(level, bp, feet)) {
                     return "blocked_at_" + wp.key();
                 }
                 if (!isPassableCellInLevel(level, bp.above(), head)) {
                     return "head_blocked_at_" + wp.key();
                 }
-                boolean needsSolidFloor = !onSlabOrStair
-                    && !(feet.getBlock() instanceof LadderBlock)
+                if (onLowSupport) {
+                    BlockPos aboveHeadPos = bp.above(2);
+                    if (!level.hasChunkAt(aboveHeadPos)) {
+                        return "unloaded_at_" + BlockPosDto.from(aboveHeadPos).key();
+                    }
+                    if (!isPassableCellInLevel(level, aboveHeadPos, level.getBlockState(aboveHeadPos))) {
+                        return "head_blocked_at_" + wp.key();
+                    }
+                }
+                boolean needsSolidFloor = !onLowSupport
+                    && !isClimbableInLevel(level, bp, feet)
                     && !feet.getFluidState().is(Fluids.WATER)
                     && !feet.getFluidState().is(Fluids.FLOWING_WATER);
                 if (needsSolidFloor && below.getCollisionShape(level, bp.below()).isEmpty()) {
@@ -1228,11 +1246,37 @@ public final class PathFollower {
         return null;
     }
 
+    private static boolean isClimbableInLevel(ServerLevel level, BlockPos pos, BlockState state) {
+        return state.getBlock() instanceof LadderBlock
+            || state.getBlock() instanceof VineBlock
+            || state.is(BlockTags.CLIMBABLE)
+            || state.isLadder(level, pos, null);
+    }
+
+    private static boolean isLowSupportInLevel(ServerLevel level, BlockPos pos, BlockState state) {
+        if (state.getBlock() instanceof SlabBlock && state.getValue(SlabBlock.TYPE) == SlabType.BOTTOM) {
+            return true;
+        }
+        if (state.getBlock() instanceof StairBlock && state.getValue(StairBlock.HALF) == Half.BOTTOM) {
+            return true;
+        }
+        if (isClimbableInLevel(level, pos, state)
+            || state.getFluidState().is(Fluids.WATER)
+            || state.getFluidState().is(Fluids.FLOWING_WATER)
+            || state.getBlock() instanceof DoorBlock
+            || state.getBlock() instanceof FenceGateBlock
+            || TerrainSnapshot.isHazardBlock(state)) {
+            return false;
+        }
+        VoxelShape shape = state.getCollisionShape(level, pos);
+        return !shape.isEmpty() && shape.max(Direction.Axis.Y) <= 0.5625;
+    }
+
     private static boolean isPassableCellInLevel(ServerLevel level, BlockPos pos, BlockState state) {
         if (TerrainSnapshot.isHazardBlock(state)) {
             return false;
         }
-        if (state.getBlock() instanceof LadderBlock) {
+        if (isClimbableInLevel(level, pos, state)) {
             return true;
         }
         if (state.getFluidState().is(Fluids.WATER) || state.getFluidState().is(Fluids.FLOWING_WATER)) {
@@ -1336,6 +1380,7 @@ public final class PathFollower {
         );
         if (!doorHit.reachable() || doorHit.face() == null || doorHit.hitVec() == null) {
             if ("raycast_budget_exhausted".equals(doorHit.failureReason())) {
+                companion.releaseAutonomousMovement();
                 lastReason = doorHit.failureReason();
                 return FollowStatus.MOVING;
             }

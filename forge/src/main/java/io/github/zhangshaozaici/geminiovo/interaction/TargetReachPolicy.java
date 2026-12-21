@@ -17,6 +17,7 @@ import net.minecraftforge.common.ForgeMod;
 
 import javax.annotation.Nullable;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
@@ -537,7 +538,7 @@ public final class TargetReachPolicy {
                 failures.budgetExhausted = true;
                 return null;
             }
-            Vec3 rayEnd = nudgeIntoBox(probe.point(), probe.localBox(), face);
+            Vec3 rayEnd = nudgeIntoBox(eyePos, probe.point(), probe.localBox(), face);
             RayHit hit = port.clipFirstHit(eyePos, rayEnd);
             if (hit.kind() == RayHitKind.UNLOADED) {
                 failures.sawUnloaded = true;
@@ -657,22 +658,33 @@ public final class TargetReachPolicy {
         if (requestedFace != null) {
             return List.of(requestedFace);
         }
-        AABB bounds = unionLocalBoxes(localBoxes).move(blockPos);
-        boolean eyeInside = bounds.contains(eyePos);
-        List<Direction> faces = new ArrayList<>(6);
+        boolean eyeInside = false;
+        for (AABB localBox : localBoxes) {
+            if (localBox.move(blockPos).contains(eyePos)) {
+                eyeInside = true;
+                break;
+            }
+        }
+        double[] maxDots = new double[6];
+        Arrays.fill(maxDots, Double.NEGATIVE_INFINITY);
         for (Direction dir : Direction.values()) {
-            if (!eyeInside) {
-                double dot = faceOutwardDot(eyePos, faceCenter(bounds, dir), dir);
-                if (dot <= -EPS) {
-                    continue;
+            double maxDot = Double.NEGATIVE_INFINITY;
+            for (AABB localBox : localBoxes) {
+                double dot = faceOutwardDot(eyePos, faceCenter(localBox.move(blockPos), dir), dir);
+                if (dot > maxDot) {
+                    maxDot = dot;
                 }
             }
-            faces.add(dir);
+            maxDots[dir.ordinal()] = maxDot;
+        }
+        List<Direction> faces = new ArrayList<>(6);
+        for (Direction dir : Direction.values()) {
+            if (eyeInside || maxDots[dir.ordinal()] > -EPS) {
+                faces.add(dir);
+            }
         }
         faces.sort((a, b) -> {
-            double dotA = faceOutwardDot(eyePos, faceCenter(bounds, a), a);
-            double dotB = faceOutwardDot(eyePos, faceCenter(bounds, b), b);
-            int cmp = Double.compare(dotB, dotA);
+            int cmp = Double.compare(maxDots[b.ordinal()], maxDots[a.ordinal()]);
             return cmp != 0 ? cmp : Integer.compare(a.ordinal(), b.ordinal());
         });
         return faces;
@@ -860,13 +872,17 @@ public final class TargetReachPolicy {
         return RayHit.block(blockPos, enterFace, hitVec);
     }
 
-    private static Vec3 nudgeIntoBox(Vec3 probePoint, AABB localBox, Direction face) {
+    private static Vec3 nudgeIntoBox(Vec3 eyePos, Vec3 probePoint, AABB localBox, Direction face) {
         double thickness = switch (face.getAxis()) {
             case X -> localBox.getXsize();
             case Y -> localBox.getYsize();
             case Z -> localBox.getZsize();
         };
         double nudge = thickness > 0.0 ? Math.min(MAX_NUDGE, thickness * 0.25) : 0.001;
+        Vec3 ray = probePoint.subtract(eyePos);
+        if (ray.lengthSqr() >= 1e-12) {
+            return probePoint.add(ray.normalize().scale(nudge));
+        }
         return probePoint.add(
             -face.getStepX() * nudge,
             -face.getStepY() * nudge,
@@ -959,17 +975,6 @@ public final class TargetReachPolicy {
         return (eyePos.x - faceCenter.x) * face.getStepX()
             + (eyePos.y - faceCenter.y) * face.getStepY()
             + (eyePos.z - faceCenter.z) * face.getStepZ();
-    }
-
-    private static AABB unionLocalBoxes(List<AABB> boxes) {
-        if (boxes == null || boxes.isEmpty()) {
-            return FULL_UNIT_BOX.get(0);
-        }
-        AABB acc = boxes.get(0);
-        for (int i = 1; i < boxes.size(); i++) {
-            acc = acc.minmax(boxes.get(i));
-        }
-        return acc;
     }
 
     private static double clamp(double val, double min, double max) {

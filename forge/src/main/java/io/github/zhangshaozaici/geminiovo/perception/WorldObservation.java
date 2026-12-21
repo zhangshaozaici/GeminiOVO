@@ -572,10 +572,9 @@ public final class WorldObservation {
         if (companion == null || companion.isRemoved() || companion.containerMenu == null || companion.inventoryMenu == null) {
             ServerLevel level = (companion != null && !companion.isRemoved()) ? companion.serverLevel() : null;
             MenuSession.Snapshot snap = menuSession.sync(companion, level, null, null, List.of(), 0L, evidenceBus);
-            return unavailableSelfView(snap, false, snap.reason());
+            return unavailableSelfView(snap, true, snap.reason());
         }
         if (companion.containerMenu != companion.inventoryMenu) {
-            ItemStack carried = companion.containerMenu.getCarried();
             long busGen = evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L;
             MenuSession.Snapshot cur = menuSession.currentSnapshot();
             return new InventoryMenuView(
@@ -586,7 +585,7 @@ public final class WorldObservation {
                 busGen,
                 cur.openCloseSeq(),
                 cur.inventoryRevision(),
-                carried == null || carried.isEmpty(),
+                true,
                 null,
                 List.of(),
                 List.of(),
@@ -628,7 +627,7 @@ public final class WorldObservation {
                 : (snap.isExternalContainer()
                     ? "External container menu is open; self inventory menu is unavailable"
                     : "Self inventory menu is unavailable");
-            return unavailableSelfView(snap, carriedEmpty, reason);
+            return unavailableSelfView(snap, true, reason);
         }
         ItemView carriedView = carriedEmpty ? null : toItemView(-1, carried);
         AbstractContainerMenu invMenu = companion.inventoryMenu;
@@ -975,7 +974,10 @@ public final class WorldObservation {
     ) {
         int radius = Math.max(1, Math.min(requestedRadius <= 0 ? 4 : requestedRadius, MAX_SCHEMATIC_RADIUS));
         String dimensionId = AccessPolicy.dimensionIdOf(level);
-        BlockPosDto origin = companion != null ? BlockPosDto.from(companion.blockPosition()) : null;
+        boolean companionInLevel = companion != null
+            && !companion.isRemoved()
+            && AccessPolicy.dimensionIdOf(companion.serverLevel()).equals(dimensionId);
+        BlockPosDto origin = companionInLevel ? BlockPosDto.from(companion.blockPosition()) : null;
 
         boolean menuOpen = false;
         boolean menuMaskedPrivate = false;
@@ -1052,6 +1054,14 @@ public final class WorldObservation {
                         AccessPolicy.ContainerAccess ca = accessPolicy.checkContainerAccess(level, feetDto);
                         isProtected = ca == AccessPolicy.ContainerAccess.PRIVATE_DENIED
                             || ca == AccessPolicy.ContainerAccess.ZONE_DENIED;
+                    }
+                    if (!isProtected) {
+                        BlockEntity headBe = chunk.getBlockEntity(head);
+                        if (headBe != null && isDiscoverableContainer(headBe)) {
+                            AccessPolicy.ContainerAccess ca = accessPolicy.checkContainerAccess(level, headDto);
+                            isProtected = ca == AccessPolicy.ContainerAccess.PRIVATE_DENIED
+                                || ca == AccessPolicy.ContainerAccess.ZONE_DENIED;
+                        }
                     }
                     if (isProtected) {
                         row.add(maskProtectedCell(true, "CONTAINER"));
