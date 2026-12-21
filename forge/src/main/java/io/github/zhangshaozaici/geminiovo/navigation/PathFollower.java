@@ -14,6 +14,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
@@ -66,6 +67,9 @@ public final class PathFollower {
     private static final double CLEAR_INTERACT_REACH = TargetReachPolicy.DEFAULT_BLOCK_REACH;
     private static final int MAX_DOOR_OPEN_ATTEMPTS = 6;
     private static final int MAX_REPLANS = 4;
+    private static final int MAX_FRONTIER_SEGMENTS = 16;
+    private static final int VALIDATE_LOOKAHEAD_WAYPOINTS = 6;
+    private static final int STALL_UNSTUCK_TICKS = 9;
     private static final int BLOCK_RECEIPT_TIMEOUT_TICKS = 30;
 
     enum PendingOpPoll {
@@ -114,7 +118,12 @@ public final class PathFollower {
     private List<WaypointAction> actions = List.of();
     private int waypointIndex = 0;
     private int stallTicks = 0;
+    private int unstuckAttempts = 0;
     private int replanCount = 0;
+    private int frontierSegmentCount = 0;
+    private boolean isFrontierSegment = false;
+    @Nullable private BlockPosDto segmentTarget = null;
+    private double segmentStartDistToGoal = Double.POSITIVE_INFINITY;
     private int doorOpenAttempts = 0;
     private double lastX = Double.NaN;
     private double lastY = Double.NaN;
@@ -292,7 +301,12 @@ public final class PathFollower {
         actions = List.of();
         waypointIndex = 0;
         stallTicks = 0;
+        unstuckAttempts = 0;
         replanCount = 0;
+        frontierSegmentCount = 0;
+        isFrontierSegment = false;
+        segmentTarget = null;
+        segmentStartDistToGoal = Double.POSITIVE_INFINITY;
         doorOpenAttempts = 0;
         allowClear = false;
         remainingBreakBudget = 0;
@@ -504,7 +518,7 @@ public final class PathFollower {
     ) {
         double effectiveRange = requestedMode == GoalMode.INTERACTION
             ? TargetReachPolicy.effectiveReach(requestedKind != null ? requestedKind : TargetReachPolicy.ActionKind.BREAK, requestedMaxReach)
-            : Math.max(1.0, range);
+            : Math.max(0.5, range);
         AccessPolicy effectivePolicy = policy != null ? policy : this.accessPolicy;
         long currentTick = resolveTick(level);
         tickBudget.resetIfNewTick(currentTick);
@@ -577,6 +591,11 @@ public final class PathFollower {
             this.interactionBonusTargets = requestedBonusTargets != null ? List.copyOf(requestedBonusTargets) : null;
             this.replanCount = 0;
             this.stallTicks = 0;
+            this.unstuckAttempts = 0;
+            this.frontierSegmentCount = 0;
+            this.isFrontierSegment = false;
+            this.segmentTarget = null;
+            this.segmentStartDistToGoal = Double.POSITIVE_INFINITY;
             if (explicitClearConfig) {
                 configureClearing(requestedAllowClear, requestedBreakBudget);
             }
@@ -623,14 +642,19 @@ public final class PathFollower {
                 && (actionAt(waypointIndex + 1) == WaypointAction.JUMP
                     || waypoints.get(waypointIndex + 1).y() > wp.y());
             boolean isFinalWp = (waypointIndex == waypoints.size() - 1);
-            double horizThresh = (nextIsJump || isFinalWp) ? 0.15 : 0.30;
+            double horizThresh = isFinalWp ? 0.25 : (nextIsJump ? 0.42 : 0.45);
             if (Math.hypot(dx, dz) < horizThresh && dy < dyTol) {
                 waypointIndex++;
                 stallTicks = 0;
+                unstuckAttempts = 0;
                 doorOpenAttempts = 0;
             } else {
                 break;
             }
+        }
+
+        if (isFrontierSegment && segmentTarget != null && isCloseEnough(companion, segmentTarget, 2.5)) {
+            waypointIndex = waypoints.size();
         }
 
         if (waypointIndex >= waypoints.size()) {
@@ -658,11 +682,21 @@ public final class PathFollower {
                 return FollowStatus.ARRIVED;
             }
             if (goalMode == GoalMode.INTERACTION && !tickBudget.tryConsumeRecompute()) {
-                companion.releaseAutonomousMovement();
                 lastReason = "reach_recompute_budget_exhausted";
                 return FollowStatus.MOVING;
             }
-            replanCount++;
+            boolean advancedFrontier = false;
+            if (isFrontierSegment) {
+                double curDist = target.distanceTo(companion.getX(), companion.getY() + 0.5, companion.getZ());
+                if (curDist <= segmentStartDistToGoal - 4.0 && frontierSegmentCount < MAX_FRONTIER_SEGMENTS) {
+                    frontierSegmentCount++;
+                    replanCount = 0;
+                    advancedFrontier = true;
+                }
+            }
+            if (!advancedFrontier) {
+                replanCount++;
+            }
             if (replanCount > MAX_REPLANS || !computePath(level, companion, target, effectiveRange, sprinting, effectivePolicy)) {
                 lastReason = replanCount > MAX_REPLANS
                     ? "Arrival LOS/range check failed after replans for " + target.key() + " (" + lastReason + ")"
@@ -673,17 +707,17 @@ public final class PathFollower {
             }
         }
 
-        // Incremental sub-route revalidation over remaining waypoints only (never refreshes breakBudget)
+        // Incremental sub-route revalidation over next ~6 waypoints only (never refreshes breakBudget)
         String invalidReason = validateRemainingWaypointsInLevel(level, companion, effectivePolicy);
         if (invalidReason != null) {
             abortActiveClear(level, companion);
             if (goalMode == GoalMode.INTERACTION && !tickBudget.tryConsumeRecompute()) {
-                companion.releaseAutonomousMovement();
                 lastReason = "reach_recompute_budget_exhausted";
                 return FollowStatus.MOVING;
             }
             replanCount++;
             stallTicks = 0;
+            unstuckAttempts = 0;
             if (replanCount > MAX_REPLANS || !computePath(level, companion, target, effectiveRange, sprinting, effectivePolicy)) {
                 lastReason = replanCount > MAX_REPLANS
                     ? "Route invalidated repeatedly (" + invalidReason + ") toward " + target.key()
@@ -693,7 +727,7 @@ public final class PathFollower {
             }
         }
 
-        // Stall detection & bounded local replan (pause stall counter while mining or awaiting inbound receipt)
+        // Stall detection with quick jump/strafe micro-unstuck before bounded replan
         boolean awaitingAction = (activeClearSession != null && activeClearSession.started)
             || activeClearOpId != null
             || activeDoorOpId != null;
@@ -712,10 +746,24 @@ public final class PathFollower {
         lastY = companion.getY();
         lastZ = companion.getZ();
 
-        if (stallTicks >= 16) {
+        if (stallTicks >= STALL_UNSTUCK_TICKS) {
+            if (!awaitingAction && unstuckAttempts < 1 && !companion.isPassenger() && waypointIndex < waypoints.size()) {
+                BlockPosDto wpNow = waypoints.get(waypointIndex);
+                double udx = (wpNow.x() + 0.5) - companion.getX();
+                double udz = (wpNow.z() + 0.5) - companion.getZ();
+                double udist = Math.max(0.01, Math.hypot(udx, udz));
+                double side = (replanCount & 1) == 0 ? 1.0 : -1.0;
+                double ux = (udx / udist) * 0.14 + (-udz / udist) * 0.20 * side;
+                double uz = (udz / udist) * 0.14 + (udx / udist) * 0.20 * side;
+                unstuckAttempts++;
+                stallTicks = 0;
+                companion.setMovementMotion(ux, uz, companion.isGrounded(), false, false, false, false, companion.isInWater());
+                return FollowStatus.MOVING;
+            }
             abortActiveClear(level, companion);
             replanCount++;
             stallTicks = 0;
+            unstuckAttempts = 0;
             if (replanCount > MAX_REPLANS) {
                 lastReason = "Path stalled repeatedly toward " + target.key();
                 companion.clearMovementIntent();
@@ -777,6 +825,14 @@ public final class PathFollower {
             }
         }
 
+        // 1-2 waypoint line-of-sight corner cutting on flat clear WALK segments
+        int steerIndex = selectLookaheadIndex(level, companion);
+        if (steerIndex > waypointIndex) {
+            waypointIndex = steerIndex;
+            nextWp = waypoints.get(waypointIndex);
+            action = actionAt(waypointIndex);
+        }
+
         double tx = nextWp.x() + 0.5;
         double tz = nextWp.z() + 0.5;
         double dx = tx - companion.getX();
@@ -822,30 +878,16 @@ public final class PathFollower {
             && action != WaypointAction.CLIMB
             && action != WaypointAction.SWIM
             && action != WaypointAction.OPEN_DOOR
-            && action != WaypointAction.CLEAR_BLOCK
-            && action != WaypointAction.JUMP;
+            && action != WaypointAction.CLEAR_BLOCK;
         double speed = sneak ? 0.08
             : (action == WaypointAction.CLIMB ? 0.14
             : (action == WaypointAction.SWIM ? 0.14
             : (allowSprint ? 0.285 : 0.215)));
 
-        double vx;
-        double vz;
+        double vx = dist > 0.001 ? (dx / dist) * Math.min(speed, dist) : 0.0;
+        double vz = dist > 0.001 ? (dz / dist) * Math.min(speed, dist) : 0.0;
         if (action == WaypointAction.JUMP) {
-            boolean alongX = Math.abs(dx) >= Math.abs(dz);
-            double lateralErr = alongX ? Math.abs(dz) : Math.abs(dx);
-            if (lateralErr > 0.14 && companion.isGrounded()) {
-                vx = alongX ? 0.0 : Math.signum(dx) * Math.min(0.18, Math.abs(dx));
-                vz = alongX ? Math.signum(dz) * Math.min(0.18, Math.abs(dz)) : 0.0;
-                needJump = false;
-            } else {
-                vx = dist > 0.001 ? (dx / dist) * Math.min(0.24, dist) : 0.0;
-                vz = dist > 0.001 ? (dz / dist) * Math.min(0.24, dist) : 0.0;
-                needJump = companion.isGrounded();
-            }
-        } else {
-            vx = dist > 0.001 ? (dx / dist) * Math.min(speed, dist) : 0.0;
-            vz = dist > 0.001 ? (dz / dist) * Math.min(speed, dist) : 0.0;
+            needJump = companion.isGrounded();
         }
 
         AimAngles moveAim = resolveMoveAimAngles(
@@ -955,7 +997,6 @@ public final class PathFollower {
         );
         if (!clearHit.reachable() || clearHit.face() == null || clearHit.hitVec() == null) {
             if ("raycast_budget_exhausted".equals(clearHit.failureReason())) {
-                companion.releaseAutonomousMovement();
                 lastReason = clearHit.failureReason();
                 return FollowStatus.MOVING;
             }
@@ -1021,11 +1062,13 @@ public final class PathFollower {
         if (res.status() == WorldInteractions.Status.IN_PROGRESS) {
             reserveClearBudgetIfNeeded();
             activeClearSession = res.session();
+            companion.swing(InteractionHand.MAIN_HAND, true);
             stallTicks = 0;
             return FollowStatus.MOVING;
         }
         if (res.status() == WorldInteractions.Status.COMPLETED_ACTION) {
             activeClearSession = null;
+            companion.swing(InteractionHand.MAIN_HAND, true);
             if (journal != null && activeClearOpId != null) {
                 reserveClearBudgetIfNeeded();
                 activeClearClickIssued = true;
@@ -1089,7 +1132,18 @@ public final class PathFollower {
             return FollowStatus.BLOCKED;
         }
         stallTicks = 0;
-        companion.setMovementIntent(0.0, 0.0, false, false, false, false, false, false, companion.getYRot(), companion.getXRot());
+        double doorVx = 0.0;
+        double doorVz = 0.0;
+        if (activeDoorPos != null) {
+            double ddx = (activeDoorPos.x() + 0.5) - companion.getX();
+            double ddz = (activeDoorPos.z() + 0.5) - companion.getZ();
+            double dDist = Math.hypot(ddx, ddz);
+            if (dDist > 1.35) {
+                doorVx = (ddx / dDist) * 0.14;
+                doorVz = (ddz / dDist) * 0.14;
+            }
+        }
+        companion.setMovementIntent(doorVx, doorVz, false, false, false, false, false, false, companion.getYRot(), companion.getXRot());
         return FollowStatus.MOVING;
     }
 
@@ -1169,7 +1223,8 @@ public final class PathFollower {
             : 0;
         boolean wideMount = mounted && vehicle != null && vehicle.getBbWidth() > 1.0;
 
-        for (int i = waypointIndex; i < waypoints.size(); i++) {
+        int end = Math.min(waypoints.size(), waypointIndex + VALIDATE_LOOKAHEAD_WAYPOINTS);
+        for (int i = waypointIndex; i < end; i++) {
             BlockPosDto wp = waypoints.get(i);
             WaypointAction act = actionAt(i);
             BlockPos bp = wp.toBlockPos();
@@ -1236,6 +1291,7 @@ public final class PathFollower {
                 }
                 boolean needsSolidFloor = !onLowSupport
                     && !isClimbableInLevel(level, bp, feet)
+                    && !feet.getFluidState().is(FluidTags.WATER)
                     && !feet.getFluidState().is(Fluids.WATER)
                     && !feet.getFluidState().is(Fluids.FLOWING_WATER);
                 if (needsSolidFloor && below.getCollisionShape(level, bp.below()).isEmpty()) {
@@ -1380,7 +1436,6 @@ public final class PathFollower {
         );
         if (!doorHit.reachable() || doorHit.face() == null || doorHit.hitVec() == null) {
             if ("raycast_budget_exhausted".equals(doorHit.failureReason())) {
-                companion.releaseAutonomousMovement();
                 lastReason = doorHit.failureReason();
                 return FollowStatus.MOVING;
             }
@@ -1402,8 +1457,13 @@ public final class PathFollower {
         }
 
         AimAngles doorAim = computeAimAngles(companion.getEyePosition(), doorHit.hitVec());
-        // Hold still and un-sneak so useItemOn triggers DoorBlock/FenceGateBlock.use
-        companion.setMovementIntent(0.0, 0.0, false, false, false, false, false, false, doorAim.yaw(), doorAim.pitch());
+        // Keep gentle forward pace when still approaching doorway; avoid dead-stop freeze
+        double ddx = (doorDto.x() + 0.5) - companion.getX();
+        double ddz = (doorDto.z() + 0.5) - companion.getZ();
+        double dDist = Math.hypot(ddx, ddz);
+        double doorVx = dDist > 1.35 ? (ddx / dDist) * 0.14 : 0.0;
+        double doorVz = dDist > 1.35 ? (ddz / dDist) * 0.14 : 0.0;
+        companion.setMovementIntent(doorVx, doorVz, false, false, false, false, false, false, doorAim.yaw(), doorAim.pitch());
 
         Direction face = doorHit.face();
         if (journal != null) {
@@ -1440,6 +1500,7 @@ public final class PathFollower {
                 companion.clearMovementIntent();
                 return FollowStatus.BLOCKED;
             }
+            companion.swing(InteractionHand.MAIN_HAND, true);
             activeDoorOpId = op.opId;
             activeDoorPos = doorDto;
             activeDoorWaitTicks = 0;
@@ -1455,6 +1516,7 @@ public final class PathFollower {
             companion.clearMovementIntent();
             return FollowStatus.BLOCKED;
         }
+        companion.swing(InteractionHand.MAIN_HAND, true);
         if (!isClosedDoorOrGate(level, wp)) {
             doorOpenAttempts = 0;
             stallTicks = 0;
@@ -1495,7 +1557,18 @@ public final class PathFollower {
             return FollowStatus.BLOCKED;
         }
         stallTicks = 0;
-        companion.setMovementIntent(0.0, 0.0, false, false, false, false, false, false, companion.getYRot(), companion.getXRot());
+        double doorVx = 0.0;
+        double doorVz = 0.0;
+        if (activeDoorPos != null) {
+            double ddx = (activeDoorPos.x() + 0.5) - companion.getX();
+            double ddz = (activeDoorPos.z() + 0.5) - companion.getZ();
+            double dDist = Math.hypot(ddx, ddz);
+            if (dDist > 1.35) {
+                doorVx = (ddx / dDist) * 0.14;
+                doorVz = (ddz / dDist) * 0.14;
+            }
+        }
+        companion.setMovementIntent(doorVx, doorVz, false, false, false, false, false, false, companion.getYRot(), companion.getXRot());
         return FollowStatus.MOVING;
     }
 
@@ -1649,9 +1722,19 @@ public final class PathFollower {
             }
             res = iRes.path();
         } else {
-            // Keep move_to/follow range cap unchanged.
-            double pathGoalRange = Math.max(1.05, Math.min(range - 0.25, 2.0));
-            res = PathSearch.findPath(snap, start, target, pathGoalRange, 4000, options);
+            this.isFrontierSegment = false;
+            this.segmentTarget = null;
+            this.segmentStartDistToGoal = Double.POSITIVE_INFINITY;
+            BlockPosDto searchTarget = target;
+            double pathGoalRange = range <= 0.75 ? Math.max(0.5, range) : Math.max(0.5, range - 0.25);
+            if (!snap.isInBounds(target.x(), target.y(), target.z())) {
+                searchTarget = TerrainSnapshot.computeFrontierTarget(start, target, snap);
+                this.isFrontierSegment = true;
+                this.segmentTarget = searchTarget;
+                this.segmentStartDistToGoal = target.distanceTo(companion.getX(), companion.getY() + 0.5, companion.getZ());
+                pathGoalRange = 2.0;
+            }
+            res = PathSearch.findPath(snap, start, searchTarget, pathGoalRange, 4000, options);
         }
         if (!res.found() || res.waypoints().isEmpty()) {
             this.waypoints = List.of();
@@ -1667,6 +1750,56 @@ public final class PathFollower {
         // Skip index 0 if it's the companion's current tile
         this.waypointIndex = (waypoints.size() > 1 && waypoints.get(0).equals(start)) ? 1 : 0;
         this.lastReason = "ok";
+        return true;
+    }
+
+    private int selectLookaheadIndex(ServerLevel level, CompanionPlayer companion) {
+        if (companion.isPassenger() || actionAt(waypointIndex) != WaypointAction.WALK) {
+            return waypointIndex;
+        }
+        int baseY = waypoints.get(waypointIndex).y();
+        int best = waypointIndex;
+        int limit = Math.min(waypoints.size() - 1, waypointIndex + 2);
+        for (int look = waypointIndex + 1; look <= limit; look++) {
+            if (actionAt(look) != WaypointAction.WALK) {
+                break;
+            }
+            BlockPosDto cand = waypoints.get(look);
+            if (cand.y() != baseY) {
+                break;
+            }
+            if (!isFlatCorridorClear(level, companion.getX(), baseY, companion.getZ(), cand.x() + 0.5, cand.z() + 0.5)) {
+                break;
+            }
+            best = look;
+        }
+        return best;
+    }
+
+    private static boolean isFlatCorridorClear(ServerLevel level, double sx, int y, double sz, double ex, double ez) {
+        double dist = Math.hypot(ex - sx, ez - sz);
+        int steps = Math.max(2, (int) Math.ceil(dist / 0.4));
+        for (int i = 1; i <= steps; i++) {
+            double t = i / (double) steps;
+            int bx = Mth.floor(sx + (ex - sx) * t);
+            int bz = Mth.floor(sz + (ez - sz) * t);
+            BlockPos feet = new BlockPos(bx, y, bz);
+            if (!level.hasChunkAt(feet)) {
+                return false;
+            }
+            BlockState fState = level.getBlockState(feet);
+            BlockState hState = level.getBlockState(feet.above());
+            BlockState bState = level.getBlockState(feet.below());
+            if (TerrainSnapshot.isHazardBlock(fState) || TerrainSnapshot.isHazardBlock(hState) || TerrainSnapshot.isHazardBlock(bState)) {
+                return false;
+            }
+            if (!isPassableCellInLevel(level, feet, fState) || !isPassableCellInLevel(level, feet.above(), hState)) {
+                return false;
+            }
+            if (bState.getCollisionShape(level, feet.below()).isEmpty()) {
+                return false;
+            }
+        }
         return true;
     }
 

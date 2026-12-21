@@ -7,14 +7,17 @@ import io.github.zhangshaozaici.geminiovo.model.ItemView;
 import io.github.zhangshaozaici.geminiovo.storage.CompanionStore;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.fml.util.ObfuscationReflectionHelper;
 
 import javax.annotation.Nullable;
@@ -59,6 +62,19 @@ public final class CompanionLifecycle {
     private CompanionPlayer activePlayer;
     private CompanionConnection activeConnection;
     private boolean holdingChunkTickets;
+    @Nullable private Runnable skinSyncCallback;
+
+    public void setSkinSyncCallback(@Nullable Runnable callback) {
+        this.skinSyncCallback = callback;
+    }
+
+    private void applySkinLayersAndSync(CompanionPlayer player) {
+        player.enableAllSkinLayers();
+        Runnable cb = this.skinSyncCallback;
+        if (cb != null) {
+            cb.run();
+        }
+    }
 
     public CompanionLifecycle(
         MinecraftServer server,
@@ -152,6 +168,7 @@ public final class CompanionLifecycle {
         this.activePlayer = player;
         this.activeConnection = conn;
         this.holdingChunkTickets = true;
+        applySkinLayersAndSync(player);
 
         return new JoinResult(
             player.getUUID(),
@@ -198,7 +215,31 @@ public final class CompanionLifecycle {
         String name = store.getCompanionName();
         ServerLevel overworld = server.overworld();
 
+        ServerLevel respawnLevel = overworld;
+        BlockPos respawnPos = null;
+        ResourceKey<Level> savedRespawnDim = null;
+        BlockPos savedRespawnAnchor = null;
+        float savedRespawnAngle = 0.0F;
+        boolean savedRespawnForced = false;
+
         if (activePlayer != null) {
+            savedRespawnDim = activePlayer.getRespawnDimension();
+            savedRespawnAnchor = activePlayer.getRespawnPosition();
+            savedRespawnAngle = activePlayer.getRespawnAngle();
+            savedRespawnForced = activePlayer.isRespawnForced();
+            if (savedRespawnAnchor != null && savedRespawnDim != null) {
+                ServerLevel dimLevel = server.getLevel(savedRespawnDim);
+                if (dimLevel != null) {
+                    var resolved = Player.findRespawnPositionAndUseSpawnBlock(
+                        dimLevel, savedRespawnAnchor, savedRespawnAngle, savedRespawnForced, false
+                    );
+                    if (resolved.isPresent()) {
+                        respawnLevel = dimLevel;
+                        Vec3 v = resolved.get();
+                        respawnPos = BlockPos.containing(v.x, v.y, v.z);
+                    }
+                }
+            }
             activePlayer.clearMovementIntent();
             activePlayer.closeContainer();
             server.getPlayerList().remove(activePlayer);
@@ -209,27 +250,35 @@ public final class CompanionLifecycle {
             activeConnection = null;
         }
 
+        if (respawnPos == null) {
+            respawnLevel = overworld;
+            respawnPos = findSafeSpawnNear(overworld, boundOwner != null ? boundOwner.blockPosition() : overworld.getSharedSpawnPos());
+        }
+
         rotateEvidenceSession();
         GameProfile profile = new GameProfile(uuid, name);
         CompanionConnection conn = new CompanionConnection(evidenceBus);
-        CompanionPlayer fresh = new CompanionPlayer(server, overworld, profile, hooks);
+        CompanionPlayer fresh = new CompanionPlayer(server, respawnLevel, profile, hooks);
         fresh.connection = new CompanionPacketListener(server, conn, fresh, evidenceBus);
 
-        BlockPos spawnPos = findSafeSpawnNear(overworld, boundOwner != null ? boundOwner.blockPosition() : overworld.getSharedSpawnPos());
         fresh.setHealth(fresh.getMaxHealth());
         fresh.getFoodData().setFoodLevel(20);
-        fresh.moveTo(spawnPos.getX() + 0.5, spawnPos.getY(), spawnPos.getZ() + 0.5, 0.0F, 0.0F);
+        fresh.moveTo(respawnPos.getX() + 0.5, respawnPos.getY(), respawnPos.getZ() + 0.5, savedRespawnAngle, 0.0F);
+        if (savedRespawnAnchor != null && savedRespawnDim != null && respawnLevel.dimension().equals(savedRespawnDim)) {
+            fresh.setRespawnPosition(savedRespawnDim, savedRespawnAnchor, savedRespawnAngle, savedRespawnForced, false);
+        }
 
         server.getPlayerList().placeNewPlayer(conn, fresh);
         fresh.connection = new CompanionPacketListener(server, conn, fresh, evidenceBus);
         fresh.setGameMode(GameType.SURVIVAL);
         fresh.setHealth(fresh.getMaxHealth());
         clearSpawnInvulnerability(fresh);
-        fresh.teleportTo(overworld, spawnPos.getX() + 0.5, spawnPos.getY(), spawnPos.getZ() + 0.5, 0.0F, 0.0F);
+        fresh.teleportTo(respawnLevel, respawnPos.getX() + 0.5, respawnPos.getY(), respawnPos.getZ() + 0.5, savedRespawnAngle, 0.0F);
 
         this.activePlayer = fresh;
         this.activeConnection = conn;
         this.holdingChunkTickets = true;
+        applySkinLayersAndSync(fresh);
         return fresh;
     }
 

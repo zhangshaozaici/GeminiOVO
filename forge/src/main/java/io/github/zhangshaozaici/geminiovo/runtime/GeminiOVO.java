@@ -1,5 +1,6 @@
 package io.github.zhangshaozaici.geminiovo.runtime;
 
+import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraftforge.common.MinecraftForge;
@@ -102,6 +103,11 @@ public final class GeminiOVO {
 
     @SubscribeEvent
     public void onBeforeItemPickup(EntityItemPickupEvent event) {
+        if (event.getEntity() instanceof CompanionPlayer cp
+            && cp.isIgnoringPickup(event.getItem().getUUID())) {
+            event.setCanceled(true);
+            return;
+        }
         ServerRuntime runtime = activeRuntime;
         if (runtime == null) return;
         if (event.getEntity() instanceof ServerPlayer sp) {

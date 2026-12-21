@@ -712,4 +712,65 @@ class NavigationTerrainTest {
         assertTrue(ordered.contains(Direction.EAST))
         assertFalse(ordered.contains(Direction.UP), "Eye at y=0.5 between plates should not see UP faces on plates spanning y=0..1")
     }
+
+    @Test
+    fun `long-range snapshot anchors around start for frontier segmentation and preserves fence height above 1_0`() {
+        // 1. >64-block move_to anchors bounds on start (never midpoint) with widened vertical margin -8..+10
+        val bounds = TerrainSnapshot.computeCaptureBounds(0, 64, 0, 100, 64, 0, 10, -64, 319)
+        val minX = bounds[0]
+        val maxX = bounds[1]
+        val minY = bounds[2]
+        val maxY = bounds[3]
+        val minZ = bounds[4]
+        val maxZ = bounds[5]
+        assertTrue(0 in minX..maxX, "Start X must stay inside anchored snapshot: [$minX..$maxX]")
+        assertFalse(100 in minX..maxX, "Target X beyond cap must trigger frontier segmentation: [$minX..$maxX]")
+        assertEquals(56, minY)
+        assertEquals(74, maxY)
+        assertEquals(-32, minZ)
+        assertEquals(32, maxZ)
+
+        val segSnap = baseFloor(minX = minX, maxX = maxX, minY = 58, maxY = 72, minZ = minZ, maxZ = maxZ, floorY = 63)
+        val frontier = TerrainSnapshot.computeFrontierTarget(BlockPosDto(0, 64, 0), BlockPosDto(100, 64, 0), segSnap)
+        assertTrue(segSnap.isInBounds(frontier.x(), frontier.y(), frontier.z()))
+        assertTrue(frontier.x() >= 25, "Frontier should advance toward +X target: $frontier")
+        assertTrue(PathSearch.findPath(segSnap, BlockPosDto(0, 64, 0), frontier, 2.0, 2000).found())
+
+        // 2. Fence/wall height >1.0 (1.5 -> 24 sixteenths) is preserved and blocks 1-block jump onto fence top
+        assertEquals(24, TerrainSnapshot.heightSixteenthsFromMaxY(1.5))
+        val fenceSnap = baseFloor(minX = 0, maxX = 8, minY = 58, maxY = 72, minZ = 0, maxZ = 6, floorY = 63)
+        fenceSnap.fill(4, 4, 64, 64, 0, 6, CellKind.SOLID)
+        for (z in 0..6) {
+            fenceSnap.setCell(4, 64, z, CellKind.SOLID, TerrainSnapshot.heightSixteenthsFromMaxY(1.5))
+        }
+        assertEquals(24, fenceSnap.surfaceHeightSixteenths(4, 64, 3))
+        assertEquals(65.5, fenceSnap.surfaceTopY(4, 64, 3), 1e-6)
+        assertEquals(65.5, fenceSnap.standFootY(4, 65, 3), 1e-6)
+        assertFalse(
+            PathSearch.findPath(fenceSnap, BlockPosDto(2, 64, 3), BlockPosDto(6, 64, 3), 1.0, 2000).found(),
+            "1.5-tall fence wall must not flatten to 1.0 or be jumpable",
+        )
+    }
+
+    @Test
+    fun `gap-jump crosses 1-block non-hazard pit and staircase clearing digs upward`() {
+        val gapSnap = baseFloor(minX = 0, maxX = 10, minY = 58, maxY = 72, minZ = 0, maxZ = 6, floorY = 63)
+        gapSnap.fill(5, 5, 58, 63, 0, 6, CellKind.PASSABLE)
+        val gapRes = PathSearch.findPath(gapSnap, BlockPosDto(2, 64, 3), BlockPosDto(8, 64, 3), 0.5, 2000)
+        assertTrue(gapRes.found(), gapRes.reason())
+        assertTrue(gapRes.actions().contains(WaypointAction.JUMP), "Expected gap JUMP: ${gapRes.actions()}")
+        assertTrue(
+            PathSearch.validateRemainingSubroute(gapSnap, gapRes.waypoints(), gapRes.actions(), 0, SearchOptions.DEFAULT).valid(),
+        )
+
+        val stairSnap = baseFloor(minX = 0, maxX = 10, minY = 58, maxY = 74, minZ = 0, maxZ = 6, floorY = 63)
+        // Solid cliff face rising from x=5 (y=64..66) with open tunnel top at (6, 65..66, 3)
+        stairSnap.fill(5, 10, 64, 64, 0, 6, CellKind.SOLID)
+        stairSnap.fill(5, 5, 65, 66, 0, 6, CellKind.SOLID)
+        val stairRes = PathSearch.findPath(
+            stairSnap, BlockPosDto(3, 64, 3), BlockPosDto(7, 65, 3), 1.0, 2000, SearchOptions.clearing(2),
+        )
+        assertTrue(stairRes.found(), stairRes.reason())
+        assertTrue(stairRes.actions().contains(WaypointAction.CLEAR_BLOCK), "Expected staircase CLEAR_BLOCK: ${stairRes.actions()}")
+    }
 }

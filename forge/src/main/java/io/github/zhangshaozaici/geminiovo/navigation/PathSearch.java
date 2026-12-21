@@ -286,6 +286,8 @@ public final class PathSearch {
     private static final double COST_STEP_UP_WALK = 1.1;
     private static final double COST_SNEAK = 1.35;
     private static final double COST_JUMP = 1.45;
+    private static final double COST_GAP_JUMP = 2.2;
+    private static final double COST_SLOW_PENALTY = 2.5;
     private static final double COST_CLIMB_UP = 1.25;
     private static final double COST_CLIMB_DOWN = 1.2;
     private static final double COST_WATER = 2.1;
@@ -321,7 +323,7 @@ public final class PathSearch {
         boolean allowClear = !options.mounted() && options.canClear();
         int maxBreaks = allowClear ? Math.min(options.remainingBreakBudget(), MAX_CLEAR_BUDGET) : 0;
 
-        double range = Math.max(0.8, acceptRange);
+        double range = Math.max(0.5, acceptRange);
         int nodeCap = Math.max(128, Math.min(maxNodes, 6000));
 
         int tx = target.x();
@@ -814,7 +816,7 @@ public final class PathSearch {
                     continue;
                 }
 
-                // 3d. Safe drop down 1..3 blocks (refuse hazards and deep void drops)
+                // 3d. Safe drop down 1..3 blocks (refuse hazards and deep void drops), plus 1-block gap-jump
                 if (terrain.isPassableColumn(nx, cy, nz)) {
                     for (int drop = 1; drop <= 3; drop++) {
                         int ny = cy - drop;
@@ -852,16 +854,55 @@ public final class PathSearch {
                             break;
                         }
                     }
+                    // 3f. 1-block gap-jump over non-hazard pit/gap (e.g. 1-wide chasm)
+                    if (!options.mounted()
+                        && curKind != TerrainSnapshot.CellKind.WATER
+                        && curKind != TerrainSnapshot.CellKind.LADDER
+                        && terrain.isPassableBody(cx, cy + 2, cz)
+                        && terrain.isPassableBody(nx, cy + 2, nz)
+                        && terrain.get(nx, cy - 1, nz) != TerrainSnapshot.CellKind.HAZARD) {
+                        int lx = cx + d[0] * 2;
+                        int lz = cz + d[1] * 2;
+                        TerrainSnapshot.CellKind landKind = terrain.get(lx, cy, lz);
+                        if (terrain.isStandable(lx, cy, lz)
+                            && landKind != TerrainSnapshot.CellKind.LADDER
+                            && landKind != TerrainSnapshot.CellKind.DOOR_CLOSED_OPENABLE
+                            && terrain.isPassableBody(lx, cy + 2, lz)
+                            && terrain.standFootY(lx, cy, lz) - curFootY <= 0.6001) {
+                            relax(curId, curG, curBreaks, lx, cy, lz, COST_GAP_JUMP, WaypointAction.JUMP,
+                                tx, ty, tz, terrain, options, arena, gScoreByBreaks, minBreaksClosed, open);
+                        }
+                    }
                     continue;
                 }
 
-                // 3e. Guarded CLEAR_BLOCK move ONLY when allowClear, budget remains, solid floor, no hazards, not protected/unbreakable
+                // 3e. Guarded CLEAR_BLOCK move (same-Y, plus staircase up/down) ONLY when allowClear, budget remains, solid floor, no hazards, not protected/unbreakable
                 if (allowClear && curBreaks < maxBreaks) {
                     int neededBreaks = countClearableBlocks(terrain, nx, cy, nz);
                     if (neededBreaks > 0 && curBreaks + neededBreaks <= maxBreaks) {
                         relax(curId, curG, curBreaks + neededBreaks, nx, cy, nz,
                             COST_CLEAR_BLOCK * neededBreaks, WaypointAction.CLEAR_BLOCK,
                             tx, ty, tz, terrain, options, arena, gScoreByBreaks, minBreaksClosed, open);
+                    }
+                    // Staircase up clearing onto (nx, cy + 1, nz)
+                    if (!options.mounted() && terrain.isPassableBody(cx, cy + 2, cz)
+                        && terrain.get(nx, cy, nz) == TerrainSnapshot.CellKind.SOLID) {
+                        int upBreaks = countClearableBlocks(terrain, nx, cy + 1, nz);
+                        if (upBreaks > 0 && curBreaks + upBreaks <= maxBreaks) {
+                            relax(curId, curG, curBreaks + upBreaks, nx, cy + 1, nz,
+                                COST_CLEAR_BLOCK * upBreaks + COST_JUMP, WaypointAction.CLEAR_BLOCK,
+                                tx, ty, tz, terrain, options, arena, gScoreByBreaks, minBreaksClosed, open);
+                        }
+                    }
+                    // Staircase down clearing into (nx, cy - 1, nz)
+                    if (!options.mounted() && terrain.isPassableBody(nx, cy + 1, nz)
+                        && terrain.get(nx, cy - 2, nz) == TerrainSnapshot.CellKind.SOLID) {
+                        int downBreaks = countClearableBlocks(terrain, nx, cy - 1, nz);
+                        if (downBreaks > 0 && curBreaks + downBreaks <= maxBreaks) {
+                            relax(curId, curG, curBreaks + downBreaks, nx, cy - 1, nz,
+                                COST_CLEAR_BLOCK * downBreaks + 0.5, WaypointAction.CLEAR_BLOCK,
+                                tx, ty, tz, terrain, options, arena, gScoreByBreaks, minBreaksClosed, open);
+                        }
                     }
                 }
             }
@@ -938,7 +979,9 @@ public final class PathSearch {
                 int dx = Math.abs(x - prev.x());
                 int dz = Math.abs(z - prev.z());
                 int dy = y - prev.y();
-                if (dx > 1 || dz > 1 || dy > 1 || dy < -3) {
+                boolean validGapJump = act == WaypointAction.JUMP && dy == 0
+                    && ((dx == 2 && dz == 0) || (dz == 2 && dx == 0));
+                if ((!validGapJump && (dx > 1 || dz > 1)) || dy > 1 || dy < -3) {
                     return SubrouteValidation.invalid(i, "discontinuous_waypoint");
                 }
             }
@@ -1121,7 +1164,10 @@ public final class PathSearch {
         if (nextBreaks >= minBreaksClosed.get(nextKey)) {
             return;
         }
-        double tentativeG = curG + stepCost;
+        double slowPenalty = (terrain.isSlow(nx, ny, nz) || terrain.isSlow(nx, ny - 1, nz))
+            ? COST_SLOW_PENALTY
+            : 0.0;
+        double tentativeG = curG + stepCost + slowPenalty;
         Long2DoubleOpenHashMap gMap = gScoreMap(gScoreByBreaks, nextBreaks);
         if (tentativeG < gMap.get(nextKey)) {
             gMap.put(nextKey, tentativeG);

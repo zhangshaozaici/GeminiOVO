@@ -8,11 +8,9 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.MoverType;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.vehicle.Boat;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.HashSet;
@@ -50,19 +48,19 @@ public final class CompanionPlayer extends ServerPlayer {
         DROP
     }
 
-    public static final float MAX_YAW_STEP_DEG = 40.0F;
-    public static final float MAX_PITCH_STEP_DEG = 30.0F;
+    public static final float MAX_YAW_STEP_DEG = 22.0F;
+    public static final float MAX_PITCH_STEP_DEG = 22.0F;
+    public static final float FACING_DAMPING = 0.35F;
     public static final float FACING_SNAP_DEG = 5.0F;
 
     private final LifecycleHooks hooks;
     private final Set<UUID> ignoredDeliveryPickupEntities = new HashSet<>();
 
-    // Local movement intent applied on each server tick
+    // Local movement intent converted to vanilla Player input (xxa/zza/jumping) on each server tick
     private double desiredVelX = 0.0;
     private double desiredVelZ = 0.0;
-    private double trackedVy = 0.0;
-    private boolean grounded = true;
     private boolean wantsJump = false;
+    private boolean wantsSprinting = false;
     private boolean wantsSneak = false;
     private boolean wantsClimbUp = false;
     private boolean wantsClimbDown = false;
@@ -70,7 +68,6 @@ public final class CompanionPlayer extends ServerPlayer {
     private boolean hasMovementInput = false;
     private FacingOwner lastFacingOwner = FacingOwner.NONE;
     private int lastFacingTickCount = Integer.MIN_VALUE;
-    private boolean suppressTravelWalkAnim = false;
 
     // Sustained item use intent (vanilla updatingUsingItem runs inside doTick -> Player.tick)
     private boolean sustainedUseActive = false;
@@ -94,7 +91,11 @@ public final class CompanionPlayer extends ServerPlayer {
     }
 
     public boolean isGrounded() {
-        return grounded;
+        return this.onGround();
+    }
+
+    public void enableAllSkinLayers() {
+        this.getEntityData().set(DATA_PLAYER_MODE_CUSTOMISATION, (byte) 0x7F);
     }
 
     public void setSwimUp(boolean swimUp) {
@@ -244,6 +245,30 @@ public final class CompanionPlayer extends ServerPlayer {
         return Mth.clamp(cur + Math.copySign(stepLimit, delta), -90.0F, 90.0F);
     }
 
+    public static float stepYawEased(float currentYaw, float targetYaw, float damping, float maxStepDeg) {
+        float cur = Mth.wrapDegrees(currentYaw);
+        float tgt = Mth.wrapDegrees(targetYaw);
+        float delta = Mth.wrapDegrees(tgt - cur);
+        if (Math.abs(delta) < 0.5F) {
+            return tgt;
+        }
+        float stepLimit = Math.max(0.0F, maxStepDeg);
+        float eased = Mth.clamp(delta * damping, -stepLimit, stepLimit);
+        return Mth.wrapDegrees(cur + eased);
+    }
+
+    public static float stepPitchEased(float currentPitch, float targetPitch, float damping, float maxStepDeg) {
+        float cur = Mth.clamp(currentPitch, -90.0F, 90.0F);
+        float tgt = Mth.clamp(targetPitch, -90.0F, 90.0F);
+        float delta = tgt - cur;
+        if (Math.abs(delta) < 0.5F) {
+            return tgt;
+        }
+        float stepLimit = Math.max(0.0F, maxStepDeg);
+        float eased = Mth.clamp(delta * damping, -stepLimit, stepLimit);
+        return Mth.clamp(cur + eased, -90.0F, 90.0F);
+    }
+
     public static float[] anglesToward(Vec3 eyePos, Vec3 targetPos) {
         double dx = targetPos.x - eyePos.x;
         double dy = targetPos.y - eyePos.y;
@@ -265,11 +290,6 @@ public final class CompanionPlayer extends ServerPlayer {
         float yawDiff = Math.abs(Mth.wrapDegrees(targetYaw - currentYaw));
         float pitchDiff = Math.abs(Mth.clamp(targetPitch, -90.0F, 90.0F) - Mth.clamp(currentPitch, -90.0F, 90.0F));
         return yawDiff <= tol && pitchDiff <= tol;
-    }
-
-    public static float computeGaitDisplacement(double actualDx, double actualDz) {
-        double horiz = Math.hypot(actualDx, actualDz);
-        return horiz < 1.0e-4 ? 0.0F : (float) horiz;
     }
 
     public FacingOwner getLastFacingOwner() {
@@ -306,16 +326,54 @@ public final class CompanionPlayer extends ServerPlayer {
         if (effectiveOwner == FacingOwner.MOVEMENT && isAimFacingActiveThisTick()) {
             return false;
         }
-        float nextYaw = stepYawToward(this.getYRot(), targetYaw, MAX_YAW_STEP_DEG);
-        float nextPitch = stepPitchToward(this.getXRot(), targetPitch, MAX_PITCH_STEP_DEG);
-        float nextBodyYaw = stepYawToward(this.yBodyRot, nextYaw, MAX_YAW_STEP_DEG);
+        float nextYaw = stepYawEased(this.getYRot(), targetYaw, FACING_DAMPING, MAX_YAW_STEP_DEG);
+        float nextPitch = stepPitchEased(this.getXRot(), targetPitch, FACING_DAMPING, MAX_PITCH_STEP_DEG);
         this.setYRot(nextYaw);
         this.setYHeadRot(nextYaw);
-        this.setYBodyRot(nextBodyYaw);
         this.setXRot(nextPitch);
         this.lastFacingOwner = effectiveOwner;
         this.lastFacingTickCount = this.tickCount;
         return isFacingAnglesWithin(nextYaw, nextPitch, targetYaw, targetPitch, FACING_SNAP_DEG);
+    }
+
+    /**
+     * When idle, smoothly glances toward nearby bound owner (10b) or nearest ItemEntity (6b),
+     * and gently levels pitch toward 0.0F.
+     */
+    public void tickIdleLook(@javax.annotation.Nullable ServerPlayer boundOwner) {
+        if (!this.isAlive() || this.isRemoved() || this.isSleeping()
+            || this.hasMovementInput || this.hasMountedInput || isAimFacingActiveThisTick()) {
+            return;
+        }
+        Vec3 target = null;
+        if (boundOwner != null && !boundOwner.isRemoved() && boundOwner.level() == this.level()
+            && boundOwner.distanceToSqr(this) <= 10.0 * 10.0) {
+            target = boundOwner.getEyePosition();
+        } else {
+            List<ItemEntity> items = this.level().getEntitiesOfClass(
+                ItemEntity.class,
+                this.getBoundingBox().inflate(6.0),
+                e -> e.isAlive() && !e.isRemoved() && !isIgnoringPickup(e.getUUID())
+            );
+            ItemEntity nearest = null;
+            double bestDistSq = 6.0 * 6.0;
+            for (ItemEntity item : items) {
+                double d2 = item.distanceToSqr(this);
+                if (d2 < bestDistSq) {
+                    bestDistSq = d2;
+                    nearest = item;
+                }
+            }
+            if (nearest != null) {
+                target = nearest.position().add(0.0, 0.25, 0.0);
+            }
+        }
+        if (target != null) {
+            float[] angles = anglesToward(this.getEyePosition(), target);
+            stepFacingToward(angles[0], angles[1], FacingOwner.MOVEMENT);
+        } else {
+            this.setXRot(stepPitchEased(this.getXRot(), 0.0F, 0.2F, 6.0F));
+        }
     }
 
     public boolean isFacingWithin(Vec3 targetPos, float tolDeg) {
@@ -346,13 +404,14 @@ public final class CompanionPlayer extends ServerPlayer {
         this.desiredVelX = vx;
         this.desiredVelZ = vz;
         this.wantsJump = jump;
+        this.wantsSprinting = sprinting && !sneak;
         this.wantsSneak = sneak;
         this.wantsClimbUp = climbUp;
         this.wantsClimbDown = climbDown;
         this.wantsSwimUp = swimUp;
         this.hasMovementInput = true;
         this.setShiftKeyDown(sneak);
-        this.setSprinting(sprinting && !sneak);
+        this.setSprinting(this.wantsSprinting);
     }
 
     public void setMovementIntent(double vx, double vz, boolean jump, boolean sprinting, float yaw, float pitch) {
@@ -378,14 +437,15 @@ public final class CompanionPlayer extends ServerPlayer {
     }
 
     /**
-     * Releases autonomous horizontal and posture movement input without wiping vertical
-     * gravity ({@code trackedVy}), knockback ({@code deltaMovement}), sustained item use,
+     * Releases autonomous horizontal and posture movement input without wiping
+     * {@code deltaMovement} (gravity, knockback, currents), sustained item use,
      * mounted input, or active aim facing.
      */
     public void releaseAutonomousMovement() {
         this.desiredVelX = 0.0;
         this.desiredVelZ = 0.0;
         this.wantsJump = false;
+        this.wantsSprinting = false;
         this.wantsSneak = false;
         this.wantsClimbUp = false;
         this.wantsClimbDown = false;
@@ -400,7 +460,7 @@ public final class CompanionPlayer extends ServerPlayer {
 
     /**
      * Immediately halts all autonomous horizontal movement, sustained item use, and mounted
-     * steering while preserving vertical gravity ({@code trackedVy}) and knockback velocity.
+     * steering while preserving {@code deltaMovement} (gravity and knockback velocity).
      */
     public void stopAllAutonomousInput() {
         releaseAutonomousMovement();
@@ -443,36 +503,36 @@ public final class CompanionPlayer extends ServerPlayer {
 
     /**
      * Driven once per server tick by ServerRuntime.
-     * Applies single-gravity vanilla jump/walk/sprint physics using trackedVy so
-     * ServerPlayer.doTick() never applies double gravity during 1-block step-ups.
-     * Compatible with sleeping (no bed displacement), riding (vehicle input only),
-     * and sustained item use countdowns (vanilla updatingUsingItem runs inside doTick()).
+     * Feeds local movement inputs (xxa/zza/jumping) into vanilla ServerPlayer.doTick() ->
+     * Player.aiStep() -> LivingEntity.aiStep() -> Player.travel() -> LivingEntity.travel().
+     * Bytecode-verified in MC 1.20.1: ServerPlayer does not override aiStep/travel/isEffectiveAi/
+     * isControlledByLocalInstance, and Entity.isControlledByLocalInstance() returns true on the
+     * server when unmounted, so vanilla physics, gravity, friction, knockback, explosions,
+     * water currents, swimming pose, head-body turn lag, walkAnimation, and item touch() all run natively.
      */
-    @Override
-    public void calculateEntityAnimation(boolean includeHeight) {
-        if (this.suppressTravelWalkAnim) {
-            return;
-        }
-        super.calculateEntityAnimation(includeHeight);
-    }
-
-    void applyWalkGaitFromDisplacement(double actualDx, double actualDz) {
-        float horizDisp = computeGaitDisplacement(actualDx, actualDz);
-        this.updateWalkAnimation(horizDisp);
-    }
-
     public void tickCompanionPhysics() {
         if (!this.isAlive() || this.isRemoved()) {
             return;
         }
-        // Zero deltaMovement before doTick() so LivingEntity.travel() never double-integrates velocity or gravity
-        this.setDeltaMovement(Vec3.ZERO);
-        this.suppressTravelWalkAnim = true;
-        try {
-            this.doTick();
-        } finally {
-            this.suppressTravelWalkAnim = false;
+
+        if (this.isSleeping()) {
+            this.xxa = 0.0F;
+            this.zza = 0.0F;
+            this.yya = 0.0F;
+            this.wantsJump = false;
+            this.setJumping(false);
+        } else if (this.isPassenger()) {
+            applyMountedIntent();
+            this.wantsJump = false;
+        } else {
+            if (this.hasMountedInput) {
+                clearMountedIntent();
+            }
+            applyVanillaMovementInput();
         }
+
+        this.doTick();
+        this.wantsJump = false;
 
         // Advance sustained item use timeout (doTick() already called Player.tick() -> updatingUsingItem()).
         if (this.sustainedUseActive) {
@@ -487,139 +547,67 @@ public final class CompanionPlayer extends ServerPlayer {
                 }
             }
         }
+    }
 
-        // Sleep compatibility: keep sleeping companion stationary in bed without gravity or move().
-        if (this.isSleeping()) {
-            this.trackedVy = 0.0;
-            this.wantsJump = false;
-            this.grounded = true;
-            this.setDeltaMovement(Vec3.ZERO);
-            applyWalkGaitFromDisplacement(0.0, 0.0);
-            return;
-        }
-
-        // Mounted compatibility: forward steering/braking to ridden vehicle without moving passenger directly.
-        if (this.isPassenger()) {
-            applyMountedIntent();
-            this.trackedVy = 0.0;
-            this.wantsJump = false;
-            this.grounded = false;
-            this.setDeltaMovement(Vec3.ZERO);
-            applyWalkGaitFromDisplacement(0.0, 0.0);
-            return;
-        }
-        if (this.hasMountedInput) {
-            clearMountedIntent();
-        }
-
+    private void applyVanillaMovementInput() {
         double vx = hasMovementInput ? desiredVelX : 0.0;
         double vz = hasMovementInput ? desiredVelZ : 0.0;
-        if (Math.abs(vx) < 0.003) vx = 0.0;
-        if (Math.abs(vz) < 0.003) vz = 0.0;
-
-        boolean sneakActive = hasMovementInput && wantsSneak;
-        this.setShiftKeyDown(sneakActive);
-
+        double horiz = Math.hypot(vx, vz);
         boolean onLadder = this.onClimbable();
         boolean inWater = this.isInWater();
-        double vy;
+
+        this.yya = 0.0F;
+        if (hasMovementInput && horiz > 0.003) {
+            double yawRad = Math.toRadians(this.getYRot());
+            double sin = Math.sin(yawRad);
+            double cos = Math.cos(yawRad);
+            double forward = -vx * sin + vz * cos;
+            double left = vx * cos + vz * sin;
+            float mag = (wantsSneak && !onLadder)
+                ? 0.3F
+                : Math.min(1.0F, (float) (horiz / (wantsSprinting ? 0.24 : 0.18)));
+            this.zza = (float) ((forward / horiz) * mag);
+            this.xxa = (float) ((left / horiz) * mag);
+        } else {
+            this.zza = 0.0F;
+            this.xxa = 0.0F;
+        }
 
         if (onLadder) {
+            this.setSprinting(false);
+            Vec3 dm = this.getDeltaMovement();
             if (hasMovementInput && wantsClimbUp) {
-                vy = 0.14;
+                this.setShiftKeyDown(false);
+                this.setJumping(true);
+                if (dm.y < 0.14) {
+                    this.setDeltaMovement(dm.x, 0.14, dm.z);
+                }
             } else if (hasMovementInput && wantsClimbDown) {
-                vy = -0.15;
-            } else if (hasMovementInput && wantsJump) {
-                vy = 0.20;
+                this.setShiftKeyDown(false);
+                this.setJumping(false);
+                if (dm.y > -0.15) {
+                    this.setDeltaMovement(dm.x, -0.15, dm.z);
+                }
             } else {
-                // Hold steady on ladder without gravity fall-off
-                vy = 0.0;
-            }
-            trackedVy = 0.0;
-            double horiz = Math.hypot(vx, vz);
-            double cap = (wantsClimbUp || wantsClimbDown) ? 0.15 : 0.215;
-            if (horiz > cap) {
-                double scale = cap / horiz;
-                vx *= scale;
-                vz *= scale;
+                // Hold steady on ladder without sliding
+                this.setShiftKeyDown(true);
+                this.setJumping(false);
             }
         } else if (inWater) {
-            if (wantsSwimUp || (hasMovementInput && wantsJump)) {
-                if (this.horizontalCollision) {
-                    // Vanilla shore-exit boost when pressing against shoreline in water
-                    trackedVy = 0.30;
-                } else {
-                    trackedVy = Math.min(0.18, trackedVy + 0.08);
-                }
-            } else {
-                trackedVy = (trackedVy - 0.02) * 0.8;
-                if (trackedVy < -0.15) {
-                    trackedVy = -0.15;
-                }
-            }
-            vy = trackedVy;
-            double horiz = Math.hypot(vx, vz);
-            if (horiz > 0.14 && !this.horizontalCollision) {
-                double scale = 0.14 / horiz;
-                vx *= scale;
-                vz *= scale;
-            }
-        } else if (grounded) {
-            if (wantsJump && !sneakActive) {
-                trackedVy = 0.48;
-                vy = trackedVy;
-                grounded = false;
-                this.setOnGround(false);
-                this.causeFoodExhaustion(this.isSprinting() ? 0.2F : 0.05F);
-            } else {
-                // Probe solid ground every tick with -0.08 gravity (exact vanilla client behavior)
-                trackedVy = 0.0;
-                vy = -0.08;
+            boolean sneakActive = hasMovementInput && wantsSneak;
+            this.setShiftKeyDown(sneakActive);
+            this.setJumping(wantsSwimUp || (hasMovementInput && wantsJump));
+            boolean swimSprint = hasMovementInput && !sneakActive && this.zza > 0.1F
+                && (wantsSprinting || this.isUnderWater());
+            this.setSprinting(swimSprint);
+            if (this.isUnderWater() && swimSprint && !this.isSwimming()) {
+                this.setSwimming(true);
             }
         } else {
-            trackedVy = (trackedVy - 0.08) * 0.98;
-            if (trackedVy < -3.0) trackedVy = -3.0;
-            vy = trackedVy;
-        }
-
-        double beforeX = this.getX();
-        double beforeY = this.getY();
-        double beforeZ = this.getZ();
-        Vec3 moveVec = new Vec3(vx, vy, vz);
-        this.move(MoverType.SELF, moveVec);
-        double actualDx = this.getX() - beforeX;
-        double actualDy = this.getY() - beforeY;
-        double actualDz = this.getZ() - beforeZ;
-        applyWalkGaitFromDisplacement(actualDx, actualDz);
-
-        if (vy < 0.0 && Math.abs(actualDy - vy) > 1e-4) {
-            grounded = true;
-            this.setOnGround(true);
-            trackedVy = 0.0;
-        } else if (vy > 0.0 && Math.abs(actualDy - vy) > 1e-4) {
-            grounded = false;
-            this.setOnGround(false);
-            trackedVy = 0.0;
-        } else {
-            grounded = onLadder;
-            this.setOnGround(false);
-        }
-        this.setDeltaMovement(Vec3.ZERO);
-
-        // Reset one-shot jump flag after applying
-        this.wantsJump = false;
-
-        // Pickup nearby ground items (excluding items companion just dropped for delivery)
-        if (this.isAlive() && this.tickCount % 2 == 0) {
-            AABB box = this.getBoundingBox().inflate(1.0, 0.5, 1.0);
-            List<Entity> nearby = this.level().getEntities(this, box);
-            for (Entity ent : nearby) {
-                if (ent instanceof ItemEntity itemEnt && !itemEnt.isRemoved()) {
-                    if (!isIgnoringPickup(itemEnt.getUUID())) {
-                        itemEnt.playerTouch(this);
-                    }
-                }
-            }
+            boolean sneakActive = hasMovementInput && wantsSneak;
+            this.setShiftKeyDown(sneakActive);
+            this.setJumping(hasMovementInput && wantsJump && !sneakActive);
+            this.setSprinting(hasMovementInput && wantsSprinting && !sneakActive && this.zza > 0.1F);
         }
     }
 
@@ -666,7 +654,6 @@ public final class CompanionPlayer extends ServerPlayer {
 
     @Override
     public void die(DamageSource cause) {
-        this.trackedVy = 0.0;
         this.setDeltaMovement(Vec3.ZERO);
         this.stopAllAutonomousInput();
         super.die(cause);

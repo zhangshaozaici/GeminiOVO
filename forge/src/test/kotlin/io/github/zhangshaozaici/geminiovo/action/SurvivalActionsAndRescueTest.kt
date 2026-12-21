@@ -707,4 +707,33 @@ class SurvivalActionsAndRescueTest {
         assertTrue(EntityAndSurvivalInteractions.isHazardBlock(null))
         assertTrue(io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot.isHazardBlock(null))
     }
+
+    @Test
+    fun `no-retreat-target does not freeze ActionControl and combat suppresses non-critical retreat`() {
+        val noRetreat = SelfRescueController.noRetreatResult(
+            SelfRescueController.RescueKind.RETREAT_HOSTILE,
+            "Retreating from recent hostile damage",
+        )
+        assertFalse(noRetreat.active(), "No-retreat result must never set active=true and freeze ActionControl")
+        assertNull(noRetreat.retreatTarget())
+        assertTrue(noRetreat.detail().contains("no safe non-breaking retreat cell nearby"))
+
+        val policy = SelfRescueController.RescuePolicy.defaults()
+        // During active combat above 6.0 HP, recent hostile damage does not preempt combat
+        val fightingHealthy = hazard(health = 10.0f, hasRecentHostileDamage = true, hasNearbyHostile = true)
+        assertEquals(
+            SelfRescueController.RescueKind.RETREAT_HOSTILE,
+            SelfRescueController.evaluate(fightingHealthy, policy, false, false).kind(),
+        )
+        assertEquals(
+            SelfRescueController.RescueKind.NONE,
+            SelfRescueController.evaluate(fightingHealthy, policy, false, true).kind(),
+        )
+        // Critical health <= 6.0 HP still triggers retreat even during active combat
+        val fightingCritical = hazard(health = 6.0f, hasRecentHostileDamage = true, hasNearbyHostile = true)
+        assertEquals(
+            SelfRescueController.RescueKind.RETREAT_HOSTILE,
+            SelfRescueController.evaluate(fightingCritical, policy, false, true).kind(),
+        )
+    }
 }
