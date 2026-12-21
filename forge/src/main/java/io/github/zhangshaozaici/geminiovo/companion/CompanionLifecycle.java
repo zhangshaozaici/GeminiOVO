@@ -115,6 +115,7 @@ public final class CompanionLifecycle {
         String name = store.getCompanionName();
         GameProfile profile = new GameProfile(uuid, name);
 
+        rotateEvidenceSession();
         CompanionConnection conn = new CompanionConnection(evidenceBus);
         CompanionPlayer player = new CompanionPlayer(server, overworld, profile, hooks);
         CompanionPacketListener listener = new CompanionPacketListener(server, conn, player, evidenceBus);
@@ -183,6 +184,7 @@ public final class CompanionLifecycle {
         this.activePlayer = null;
         this.activeConnection = null;
         this.holdingChunkTickets = false;
+        rotateEvidenceSession();
 
         if (saveWorldFlag) {
             store.setCompanionWasPresentOnShutdown(false);
@@ -207,6 +209,7 @@ public final class CompanionLifecycle {
             activeConnection = null;
         }
 
+        rotateEvidenceSession();
         GameProfile profile = new GameProfile(uuid, name);
         CompanionConnection conn = new CompanionConnection(evidenceBus);
         CompanionPlayer fresh = new CompanionPlayer(server, overworld, profile, hooks);
@@ -242,6 +245,13 @@ public final class CompanionLifecycle {
             activePlayer = null;
             activeConnection = null;
             holdingChunkTickets = false;
+        }
+        rotateEvidenceSession();
+    }
+
+    private void rotateEvidenceSession() {
+        if (evidenceBus != null) {
+            evidenceBus.startNewSession();
         }
     }
 
