@@ -1,10 +1,14 @@
 package io.github.zhangshaozaici.geminiovo.interaction;
 
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.tags.TagKey;
+import net.minecraft.world.level.block.Block;
+import net.minecraftforge.registries.ForgeRegistries;
+import net.minecraftforge.registries.tags.ITagManager;
 
 import javax.annotation.Nullable;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -16,6 +20,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 /**
@@ -308,18 +313,89 @@ public final class HarvestLoopPlanner {
         return normalized;
     }
 
-    private static Set<String> validateExactBlockIds(Set<String> exactBlockIds) {
-        if (exactBlockIds == null || exactBlockIds.isEmpty()) {
+    public static boolean isBlockTagSpec(@Nullable String spec) {
+        if (spec == null) return false;
+        String trimmed = spec.trim();
+        return trimmed.startsWith("#") && trimmed.length() > 1;
+    }
+
+    public static Set<String> expandBlockSpecs(Set<String> blockSpecs) {
+        return expandBlockSpecs(blockSpecs, HarvestLoopPlanner::resolveForgeBlockTagMembers);
+    }
+
+    public static Set<String> expandBlockSpecs(
+        Set<String> blockSpecs,
+        Function<String, Set<String>> tagResolver
+    ) {
+        Set<String> validated = validateBlockSpecs(blockSpecs);
+        Set<String> expanded = new LinkedHashSet<>();
+        for (String spec : validated) {
+            if (isBlockTagSpec(spec)) {
+                Set<String> members = tagResolver != null ? tagResolver.apply(spec.substring(1)) : Set.of();
+                if (members != null) {
+                    expanded.addAll(members);
+                }
+            } else {
+                expanded.add(spec);
+            }
+        }
+        return Set.copyOf(expanded);
+    }
+
+    private static Set<String> resolveForgeBlockTagMembers(String rawTag) {
+        ITagManager<Block> tagManager;
+        try {
+            tagManager = ForgeRegistries.BLOCKS == null ? null : ForgeRegistries.BLOCKS.tags();
+        } catch (Throwable ignored) {
+            return Set.of();
+        }
+        if (tagManager == null) {
+            return Set.of();
+        }
+        String norm = rawTag.trim().toLowerCase(Locale.ROOT);
+        Set<String> members = new LinkedHashSet<>();
+        if (norm.contains(":")) {
+            ResourceLocation rl = ResourceLocation.tryParse(norm);
+            if (rl == null) {
+                return Set.of();
+            }
+            TagKey<Block> key = tagManager.createTagKey(rl);
+            if (!tagManager.isKnownTagName(key)) {
+                return Set.of();
+            }
+            for (Block block : tagManager.getTag(key)) {
+                ResourceLocation keyRl = ForgeRegistries.BLOCKS.getKey(block);
+                if (keyRl != null) {
+                    members.add(keyRl.toString());
+                }
+            }
+            return Set.copyOf(members);
+        }
+        for (TagKey<Block> key : tagManager.getTagNames().toList()) {
+            if (key.location().getPath().toLowerCase(Locale.ROOT).equals(norm)) {
+                for (Block block : tagManager.getTag(key)) {
+                    ResourceLocation keyRl = ForgeRegistries.BLOCKS.getKey(block);
+                    if (keyRl != null) {
+                        members.add(keyRl.toString());
+                    }
+                }
+            }
+        }
+        return Set.copyOf(members);
+    }
+
+    private static Set<String> validateBlockSpecs(Set<String> blockSpecs) {
+        if (blockSpecs == null || blockSpecs.isEmpty()) {
             throw new IllegalArgumentException("exactBlockIds must not be empty");
         }
         Set<String> validated = new LinkedHashSet<>();
-        for (String id : exactBlockIds) {
+        for (String id : blockSpecs) {
             if (id == null || id.isBlank()) {
                 throw new IllegalArgumentException("exactBlockIds must not contain blank entries");
             }
             String trimmed = id.trim();
-            if (trimmed.startsWith("#")) {
-                throw new IllegalArgumentException("Tag wildcards are not allowed in v1 exactBlockIds: " + id);
+            if ("#".equals(trimmed)) {
+                throw new IllegalArgumentException("Block tag spec must not be empty '#'");
             }
             validated.add(trimmed);
         }
@@ -414,6 +490,19 @@ public final class HarvestLoopPlanner {
             List<ScannedTarget> initialScannedTargets,
             boolean scanTruncated
         ) {
+            return create(origin, radius, exactBlockIds, order, maxBlocks, initialScannedTargets, scanTruncated, null);
+        }
+
+        public static HarvestSession create(
+            BlockPosDto origin,
+            int radius,
+            Set<String> blockSpecs,
+            String order,
+            int maxBlocks,
+            List<ScannedTarget> initialScannedTargets,
+            boolean scanTruncated,
+            @Nullable Function<String, Set<String>> tagResolver
+        ) {
             Objects.requireNonNull(origin, "origin");
             Objects.requireNonNull(initialScannedTargets, "initialScannedTargets");
             if (radius < MIN_RADIUS || radius > MAX_RADIUS) {
@@ -426,7 +515,10 @@ public final class HarvestLoopPlanner {
                     "maxBlocks must be in [" + MIN_MAX_BLOCKS + ".." + MAX_BLOCKS_LIMIT + "], got " + maxBlocks
                 );
             }
-            Set<String> validatedIds = validateExactBlockIds(exactBlockIds);
+            Set<String> validatedSpecs = validateBlockSpecs(blockSpecs);
+            Set<String> expandedIds = tagResolver != null
+                ? expandBlockSpecs(validatedSpecs, tagResolver)
+                : expandBlockSpecs(validatedSpecs);
             String normalizedOrder = normalizeAndValidateOrder(order);
             long radiusSq = (long) radius * radius;
 
@@ -435,7 +527,7 @@ public final class HarvestLoopPlanner {
                 if (candidate == null) {
                     continue;
                 }
-                if (!validatedIds.contains(candidate.blockId())) {
+                if (!expandedIds.contains(candidate.blockId())) {
                     continue;
                 }
                 if (squaredDistance(origin, candidate.pos()) > radiusSq) {
@@ -453,7 +545,7 @@ public final class HarvestLoopPlanner {
             return new HarvestSession(
                 origin,
                 radius,
-                validatedIds,
+                validatedSpecs,
                 normalizedOrder,
                 cap,
                 scanTruncated || hitCap,

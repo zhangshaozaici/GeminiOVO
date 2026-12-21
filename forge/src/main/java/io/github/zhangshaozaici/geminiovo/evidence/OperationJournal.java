@@ -225,6 +225,10 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
         // Live resource clearance (never rewrites historical effects/pendingUnknownCount/receipt).
         public boolean inventoryReconciledForOtherTasks;
         public long inventoryReconciledEvidenceSeq = -1L;
+        public boolean blockReconciledForOtherTasks;
+        public boolean useBlockHandBaselineRecorded;
+        public boolean useBlockActionConsumed;
+        @Nullable public String expectedBeforeBeNbtHash;
 
         // Stage 6 survival / crafting / entity / sleep / vehicle receipt state
         public int expectedOutputCount;
@@ -957,6 +961,61 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
         }
     }
 
+    public synchronized void setExpectedBeforeBlockEntityHash(String opId, @Nullable String nbtHash) {
+        OperationRecord rec = opsById.get(opId);
+        if (rec != null && rec.kind == OpKind.USE_BLOCK) {
+            rec.expectedBeforeBeNbtHash = nbtHash;
+        }
+    }
+
+    public synchronized void setUseBlockHandBaseline(
+        String opId,
+        int menuSlot,
+        PacketEvidenceBus.SlotItemSnapshot baseline,
+        long baselineEvidenceSeq,
+        @Nullable String connectionSessionId
+    ) {
+        OperationRecord rec = opsById.get(opId);
+        if (rec == null || rec.kind != OpKind.USE_BLOCK || baseline == null || menuSlot < 0) {
+            return;
+        }
+        String effItem = (baseline.itemId() == null || baseline.itemId().isBlank()) ? "minecraft:air" : baseline.itemId();
+        int baseCount = Math.max(0, baseline.count());
+        rec.clickedSlotIndex = menuSlot;
+        rec.useBlockHandBaselineRecorded = true;
+        rec.useItemBaselineItemId = effItem;
+        rec.useItemBaselineCount = baseCount;
+        rec.useItemBaselineDamage = baseline.damage();
+        rec.useItemBaselineVariant = baseline.variantFingerprint();
+        if (connectionSessionId != null && !connectionSessionId.isBlank()) {
+            rec.connectionSessionId = connectionSessionId;
+        }
+        rec.baselineEvidenceSeq = applyReconciledSeqFloor(rec.connectionSessionId, baselineEvidenceSeq);
+        rec.baselineAllSlots.put(menuSlot, new PacketEvidenceBus.SlotItemSnapshot(
+            menuSlot, effItem, baseCount, baseline.damage(), baseline.variantFingerprint()
+        ));
+    }
+
+    public void markUseBlockActionConsumed(String opId, boolean consumed) {
+        List<OperationRecord> lateToNotify = new ArrayList<>();
+        boolean changed = false;
+        synchronized (this) {
+            OperationRecord rec = opsById.get(opId);
+            if (rec == null || rec.kind != OpKind.USE_BLOCK || rec.settled) {
+                return;
+            }
+            rec.useBlockActionConsumed = consumed;
+            if (consumed && rec.useBlockHandBaselineRecorded && rec.clickedSlotIndex >= 0
+                && rec.observedAllSlots.containsKey(rec.clickedSlotIndex)) {
+                long evalTick = rec.lastPacketTick >= 0L ? rec.lastPacketTick : rec.issuedAtTick;
+                changed = evaluateUseBlockHandDelta(rec, evalTick, lateToNotify);
+                syncOpAggregate(rec);
+            }
+        }
+        notifyLateEvidenceAll(lateToNotify);
+        notifyStateChanged(changed);
+    }
+
     public synchronized int countBreakBudgetUsed(String jobId) {
         JobAggregate agg = jobAggregates.get(jobId);
         return evictedBreakBudgetByJob.getOrDefault(jobId, 0) + (agg == null ? 0 : agg.liveBreakBudgetUsed);
@@ -1643,6 +1702,114 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
         return reconcileObservedState(ObserveScope.CONTAINER, dimensionId, observedCluster, itemFilter, null);
     }
 
+    /**
+     * Reconciles live timed-out block ops (USE_BLOCK / BREAK_BLOCK / PLACE_BLOCK) after observing
+     * real server block state at all affected positions. Clears live blocking without rewriting
+     * historical packet-proof {@code effects}.
+     */
+    public boolean reconcileLiveAtPositions(
+        @Nullable String dimensionId,
+        @Nullable Collection<BlockPosDto> observedPositions,
+        long currentTick
+    ) {
+        if (observedPositions == null || observedPositions.isEmpty()) {
+            return false;
+        }
+        Set<BlockPosDto> obsSet = observedPositions instanceof Set<BlockPosDto> s
+            ? s : new HashSet<>(observedPositions);
+        boolean clearedAny = false;
+        synchronized (this) {
+            for (OperationRecord rec : opsById.values()) {
+                if (!isBlockOp(rec.kind) || !isUnknown(rec) || !rec.stoppedOrExpired || rec.blockReconciledForOtherTasks) {
+                    continue;
+                }
+                if (!dimsOverlap(rec.dimensionId, dimensionId)) {
+                    continue;
+                }
+                Set<BlockPosDto> affected = affectedPositions(rec);
+                if (affected.isEmpty() || !obsSet.containsAll(affected)) {
+                    continue;
+                }
+                rec.blockReconciledForOtherTasks = true;
+                rec.detail = appendDetailNote(rec.detail, "live_reconciled_at_tick=" + currentTick);
+                syncOpAggregate(rec);
+                clearedAny = true;
+            }
+            Iterator<RestoredEntry> it = restoredUnresolvedOps.iterator();
+            while (it.hasNext()) {
+                RestoredEntry entry = it.next();
+                CompanionStore.UnresolvedOpRecord rec = entry.record;
+                if (dimensionId != null && rec.dimensionId() != null && !dimensionId.equals(rec.dimensionId())) {
+                    continue;
+                }
+                if (entry.unverifiedBlocks.removeAll(obsSet) && isRestoredFullyVerified(entry)) {
+                    it.remove();
+                    clearedAny = true;
+                }
+            }
+        }
+        notifyStateChanged(clearedAny);
+        return clearedAny;
+    }
+
+    /**
+     * Reconciles a single timed-out block write op against live server block state so it cannot
+     * deadlock future tasks with an un-clearable {@code effects="unknown"} footprint.
+     */
+    public boolean reconcileLiveTimedOutBlockOp(
+        @Nullable String opId,
+        @Nullable String liveBlockId,
+        @Nullable String liveBlockState,
+        long currentTick
+    ) {
+        if (opId == null || opId.isBlank()) {
+            return false;
+        }
+        boolean cleared = false;
+        synchronized (this) {
+            OperationRecord rec = opsById.get(opId);
+            if (rec == null || !isBlockOp(rec.kind) || !isUnknown(rec) || !rec.stoppedOrExpired
+                || rec.blockReconciledForOtherTasks) {
+                return false;
+            }
+            String outcome;
+            if (rec.expectedAfterBlockId != null && !rec.expectedAfterBlockId.isBlank()) {
+                outcome = rec.expectedAfterBlockId.equals(liveBlockId) ? "matches_expected" : "differs_from_expected";
+            } else if (rec.kind == OpKind.USE_BLOCK) {
+                boolean stateDiff = rec.expectedBeforeBlockState != null && !rec.expectedBeforeBlockState.isBlank()
+                    && liveBlockState != null && !liveBlockState.isBlank()
+                    && !rec.expectedBeforeBlockState.equals(liveBlockState);
+                boolean idDiff = rec.expectedBeforeBlockId != null && !rec.expectedBeforeBlockId.isBlank()
+                    && liveBlockId != null && !liveBlockId.isBlank()
+                    && !rec.expectedBeforeBlockId.equals(liveBlockId);
+                outcome = (stateDiff || idDiff) ? "changed" : "unchanged";
+            } else {
+                outcome = "observed";
+            }
+            rec.blockReconciledForOtherTasks = true;
+            rec.detail = appendDetailNote(
+                rec.detail,
+                "live_reconciled=" + (liveBlockId == null ? "unknown" : liveBlockId)
+                    + " (" + outcome + " at tick=" + currentTick + ")"
+            );
+            syncOpAggregate(rec);
+            cleared = true;
+        }
+        notifyStateChanged(cleared);
+        return cleared;
+    }
+
+    private static boolean isBlockOp(OpKind kind) {
+        return kind == OpKind.BREAK_BLOCK || kind == OpKind.PLACE_BLOCK || kind == OpKind.USE_BLOCK;
+    }
+
+    private static String appendDetailNote(@Nullable String existing, String note) {
+        if (existing == null || existing.isBlank()) {
+            return note;
+        }
+        return existing + "; " + note;
+    }
+
     private boolean reconcileObservedState(
         ObserveScope scope,
         @Nullable String dimensionId,
@@ -1852,6 +2019,61 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
     }
 
     /**
+     * Settles synchronous in-process {@code menu.broadcastChanges()} bursts immediately on the same tick
+     * for partial conserved TAKE/PUT transfers, generic menu_click ops (without expected delta),
+     * and partial DROP ops. Async multi-packet paths without this call keep tick-boundary safety.
+     */
+    public void settleSameTickIfBroadcastComplete(@Nullable String opId, long currentTick) {
+        if (opId == null || opId.isBlank()) {
+            return;
+        }
+        List<OperationRecord> lateToNotify = new ArrayList<>();
+        boolean changed = false;
+        synchronized (this) {
+            OperationRecord rec = opsById.get(opId);
+            if (rec == null || rec.settled || !rec.clickIssued || !rec.clickChangedAnything || !rec.anySyncPacketReceived) {
+                return;
+            }
+            if (rec.kind == OpKind.TAKE || rec.kind == OpKind.PUT) {
+                boolean isTake = rec.kind == OpKind.TAKE;
+                int currentPlayerTotal = sumMap(rec.packetPlayerSlotCounts);
+                int currentContainerTotal = sumMap(rec.packetMenuSlotCounts);
+                int gain = isTake
+                    ? Math.max(0, currentPlayerTotal - rec.baselineCompanionCount)
+                    : Math.max(0, currentContainerTotal - rec.baselineContainerCount);
+                int loss = isTake
+                    ? Math.max(0, rec.baselineContainerCount - currentContainerTotal)
+                    : Math.max(0, rec.baselineCompanionCount - currentPlayerTotal);
+                int cursorDelta = Math.abs(rec.packetCarriedCount - rec.baselineCarriedCount);
+                if (gain > 0 && loss == gain && cursorDelta == 0 && gain <= rec.requestedCount) {
+                    changed = evaluateTransfer(rec, currentTick, true, lateToNotify);
+                }
+            } else if (isMenuDeltaOp(rec.kind) && !rec.hasExpectedMenuClickDelta) {
+                changed = evaluateMenuClick(rec, currentTick, true, lateToNotify);
+            } else if (rec.kind == OpKind.DROP && rec.droppedCount > 0) {
+                boolean wasUnknown = isUnknown(rec);
+                rec.pendingUnknownCount = 0;
+                rec.deficitCount = Math.max(0, rec.requestedCount - rec.droppedCount);
+                rec.effects = EffectsState.CONFIRMED;
+                rec.evidenceSource = EvidenceSource.SERVER_INBOUND_PACKET;
+                markSettled(rec, currentTick);
+                rec.detail = "Confirmed drop of " + rec.droppedCount + " " + rec.itemId;
+                deactivateSync(rec);
+                if (rec.stoppedOrExpired && !rec.lateEvidenceApplied) {
+                    rec.lateEvidenceApplied = true;
+                    lateToNotify.add(rec);
+                }
+                syncOpAggregate(rec);
+                evictSettledOpsIfNeeded();
+                changed = wasUnknown != isUnknown(rec);
+            }
+            syncActiveOpsAggregates();
+        }
+        notifyLateEvidenceAll(lateToNotify);
+        notifyStateChanged(changed);
+    }
+
+    /**
      * Settles multi-slot / partial / out-of-order TAKE, PUT, and DROP bursts after the packet tick completes,
      * keeping incomplete or ambiguous transfers subscribed for future inbound sync packets.
      */
@@ -1912,6 +2134,8 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
                 changed = reconcileContainerClosePacket(closeEv);
             } else if (evidence instanceof PacketEvidenceBus.BlockUpdateEvidence blockEv) {
                 changed = reconcileBlockUpdatePacket(blockEv, lateToNotify);
+            } else if (evidence instanceof PacketEvidenceBus.BlockEntityUpdateEvidence beEv) {
+                changed = reconcileBlockEntityUpdatePacket(beEv, lateToNotify);
             } else if (evidence instanceof PacketEvidenceBus.DeliveryAttributionEvidence delEv) {
                 changed = reconcileDeliveryAttribution(delEv, lateToNotify);
             } else if (evidence instanceof PacketEvidenceBus.PlayerHealthFoodEvidence hfEv) {
@@ -2354,7 +2578,8 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
     private static boolean isUseSlotOp(OperationRecord rec) {
         return rec.kind == OpKind.USE_ITEM
             || rec.kind == OpKind.EAT
-            || (rec.kind == OpKind.USE_ENTITY && rec.clickedSlotIndex >= 0);
+            || (rec.kind == OpKind.USE_ENTITY && rec.clickedSlotIndex >= 0)
+            || (rec.kind == OpKind.USE_BLOCK && rec.useBlockHandBaselineRecorded && rec.clickedSlotIndex >= 0);
     }
 
     private static boolean matchesUseSlotCandidate(
@@ -2425,6 +2650,9 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
         rec.lastEvidenceTick = evTick;
         if (rec.kind == OpKind.EAT) {
             return evaluateEat(rec, capturedAtTick, lateToNotify);
+        }
+        if (rec.kind == OpKind.USE_BLOCK) {
+            return rec.useBlockActionConsumed && evaluateUseBlockHandDelta(rec, capturedAtTick, lateToNotify);
         }
         return evaluateUseItem(rec, capturedAtTick, lateToNotify);
     }
@@ -2846,6 +3074,90 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
                     : (ev.blockStateSignature() != null ? " (unchanged state " + ev.blockStateSignature() + ")"
                         : " (unchanged from " + rec.expectedBeforeBlockId + ")"));
         }
+        return wasUnknown != isUnknown(rec);
+    }
+
+    private boolean reconcileBlockEntityUpdatePacket(
+        PacketEvidenceBus.BlockEntityUpdateEvidence ev,
+        List<OperationRecord> lateToNotify
+    ) {
+        OperationRecord rec = null;
+        boolean ambiguous = false;
+        for (OperationRecord candidate : activeSyncOps) {
+            if (candidate.settled || !candidate.clickIssued || !candidate.acceptsContainerSync) continue;
+            if (candidate.kind != OpKind.USE_BLOCK) continue;
+            if (!ev.pos().equals(candidate.containerPos) && !ev.pos().equals(candidate.secondaryExpectedPos)) continue;
+            if (!dimsOverlap(candidate.dimensionId, ev.dimensionId()) || ev.capturedAtTick() < candidate.issuedAtTick) continue;
+            if (candidate.appliedPacketKeys.contains(ev.packetKey())) continue;
+            if (rec != null) {
+                ambiguous = true;
+                candidate.appliedPacketKeys.add(ev.packetKey());
+            } else {
+                rec = candidate;
+            }
+        }
+        if (rec == null || !rec.appliedPacketKeys.add(ev.packetKey()) || ambiguous) return false;
+        if (rec.expectedBeforeBeNbtHash != null && rec.expectedBeforeBeNbtHash.equals(ev.nbtHash())) {
+            return false;
+        }
+        boolean wasUnknown = isUnknown(rec);
+        long evTick = Math.max(ev.capturedAtTick(), lastReconcileTick);
+        rec.anySyncPacketReceived = true;
+        rec.lastPacketTick = evTick;
+        rec.lastEvidenceTick = evTick;
+        String budgetTag = rec.placeBudgetCounted ? "place_budget=1; " : "";
+        rec.effects = EffectsState.CONFIRMED;
+        rec.evidenceSource = EvidenceSource.SERVER_INBOUND_PACKET;
+        rec.pendingUnknownCount = 0;
+        rec.deficitCount = 0;
+        markSettled(rec, ev.capturedAtTick());
+        rec.detail = budgetTag + "Confirmed use_block BE update at " + ev.pos().key()
+            + (ev.nbtHash().isEmpty() ? "" : " (" + ev.nbtHash() + ")");
+        deactivateSync(rec);
+        if (rec.stoppedOrExpired && !rec.lateEvidenceApplied) {
+            rec.lateEvidenceApplied = true;
+            lateToNotify.add(rec);
+        }
+        syncOpAggregate(rec);
+        evictSettledOpsIfNeeded();
+        return wasUnknown != isUnknown(rec);
+    }
+
+    private boolean evaluateUseBlockHandDelta(OperationRecord rec, long tick, List<OperationRecord> lateToNotify) {
+        PacketEvidenceBus.SlotItemSnapshot obs = rec.observedAllSlots.get(rec.clickedSlotIndex);
+        if (obs == null) {
+            return false;
+        }
+        boolean itemChanged = !rec.useItemBaselineItemId.equals(obs.itemId());
+        boolean countChanged = rec.useItemBaselineCount != obs.count();
+        boolean damageChanged = rec.useItemBaselineDamage != null
+            && obs.damage() != null
+            && !rec.useItemBaselineDamage.equals(obs.damage());
+        boolean variantChanged = rec.useItemBaselineVariant != null
+            && obs.variantFingerprint() != null
+            && !rec.useItemBaselineVariant.equals(obs.variantFingerprint());
+        if (!itemChanged && !countChanged && !damageChanged && !variantChanged) {
+            return false;
+        }
+        String deltaKind = itemChanged ? "replaced" : (countChanged ? "count" : (damageChanged ? "damage" : "nbt"));
+        boolean wasUnknown = isUnknown(rec);
+        String budgetTag = rec.placeBudgetCounted ? "place_budget=1; " : "";
+        rec.effects = EffectsState.CONFIRMED;
+        rec.evidenceSource = EvidenceSource.SERVER_INBOUND_PACKET;
+        rec.pendingUnknownCount = 0;
+        rec.deficitCount = 0;
+        markSettled(rec, tick);
+        rec.detail = budgetTag + "Confirmed use_block held_slot_delta=" + deltaKind + " slot " + obs.slot();
+        if (rec.lastAppliedSlotPacketKey != null) {
+            markConsumedUseItemKey(rec.lastAppliedSlotPacketKey + "#" + obs.slot());
+        }
+        deactivateSync(rec);
+        if (rec.stoppedOrExpired && !rec.lateEvidenceApplied) {
+            rec.lateEvidenceApplied = true;
+            lateToNotify.add(rec);
+        }
+        syncOpAggregate(rec);
+        evictSettledOpsIfNeeded();
         return wasUnknown != isUnknown(rec);
     }
 
@@ -3581,7 +3893,13 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
     }
 
     private static boolean isLiveBlocked(OperationRecord rec) {
-        return isUnknown(rec) && (!rec.inventoryReconciledForOtherTasks || !affectedPositions(rec).isEmpty());
+        if (!isUnknown(rec)) {
+            return false;
+        }
+        if (rec.inventoryReconciledForOtherTasks && affectedPositions(rec).isEmpty()) {
+            return false;
+        }
+        return !rec.blockReconciledForOtherTasks;
     }
 
     private static boolean isStaleStateId(int last, int curr) {

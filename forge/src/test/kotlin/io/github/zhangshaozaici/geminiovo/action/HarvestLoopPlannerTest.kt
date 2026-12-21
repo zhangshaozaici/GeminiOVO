@@ -177,8 +177,17 @@ class HarvestLoopPlannerTest {
         assertThrows(IllegalArgumentException::class.java) {
             HarvestSession.create(origin, 9, setOf("minecraft:oak_log"), "nearest", 4, emptyList())
         }
+        val tagSession = HarvestSession.create(
+            origin, 3, setOf("#minecraft:logs"), "nearest", 4,
+            listOf(log(1, 64, 0, "minecraft:oak_log"), log(2, 64, 0, "minecraft:birch_log"), log(0, 64, 1, "minecraft:stone")),
+            false
+        ) { tag -> if (tag == "minecraft:logs") setOf("minecraft:oak_log", "minecraft:birch_log") else emptySet() }
+        assertEquals(
+            listOf(BlockPosDto(1, 64, 0), BlockPosDto(2, 64, 0)),
+            tagSession.frozenTargets().map { it.pos }
+        )
         assertThrows(IllegalArgumentException::class.java) {
-            HarvestSession.create(origin, 3, setOf("#minecraft:logs"), "nearest", 4, emptyList())
+            HarvestSession.create(origin, 3, setOf("#"), "nearest", 4, emptyList())
         }
         assertThrows(IllegalArgumentException::class.java) {
             HarvestSession.create(origin, 3, setOf("minecraft:oak_log"), "spiral", 4, emptyList())

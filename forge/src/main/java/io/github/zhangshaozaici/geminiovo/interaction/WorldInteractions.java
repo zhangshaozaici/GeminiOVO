@@ -9,7 +9,6 @@ import net.minecraft.core.Direction;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.tags.BlockTags;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.item.BlockItem;
@@ -19,34 +18,6 @@ import net.minecraft.world.item.FlintAndSteelItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
-import net.minecraft.world.level.block.AbstractFurnaceBlock;
-import net.minecraft.world.level.block.AnvilBlock;
-import net.minecraft.world.level.block.BarrelBlock;
-import net.minecraft.world.level.block.BeaconBlock;
-import net.minecraft.world.level.block.BedBlock;
-import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.BrewingStandBlock;
-import net.minecraft.world.level.block.ButtonBlock;
-import net.minecraft.world.level.block.CartographyTableBlock;
-import net.minecraft.world.level.block.ChestBlock;
-import net.minecraft.world.level.block.ComparatorBlock;
-import net.minecraft.world.level.block.CraftingTableBlock;
-import net.minecraft.world.level.block.DaylightDetectorBlock;
-import net.minecraft.world.level.block.DispenserBlock;
-import net.minecraft.world.level.block.DoorBlock;
-import net.minecraft.world.level.block.EnchantmentTableBlock;
-import net.minecraft.world.level.block.EnderChestBlock;
-import net.minecraft.world.level.block.FenceGateBlock;
-import net.minecraft.world.level.block.GrindstoneBlock;
-import net.minecraft.world.level.block.HopperBlock;
-import net.minecraft.world.level.block.LeverBlock;
-import net.minecraft.world.level.block.LoomBlock;
-import net.minecraft.world.level.block.NoteBlock;
-import net.minecraft.world.level.block.RepeaterBlock;
-import net.minecraft.world.level.block.ShulkerBoxBlock;
-import net.minecraft.world.level.block.SmithingTableBlock;
-import net.minecraft.world.level.block.StonecutterBlock;
-import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.BlockHitResult;
@@ -279,9 +250,7 @@ public final class WorldInteractions {
             abortBlockBreak(companion, level, existingSession);
             return new BreakTickResult(Status.FAILED, "Target block became unbreakable at " + pos.key(), null);
         }
-        // CompanionPlayer.tickCompanionPhysics() runs doTick() rather than ServerPlayer.tick(),
-        // so advance ServerPlayerGameMode's internal tick counter during active mining.
-        companion.gameMode.tick();
+        // ServerPlayer.tick() already calls gameMode.tick() every tick; never double-tick here.
         existingSession.progress += speed;
         if (existingSession.progress < 1.0F) {
             return new BreakTickResult(
@@ -519,42 +488,14 @@ public final class WorldInteractions {
         return item instanceof BucketItem bucket && bucket.getFluid() != Fluids.EMPTY;
     }
 
+    /**
+     * @deprecated Vanilla block whitelist removed; {@link #useBlock} inspects real pre/post
+     * adjacent block state diffs after {@code useItemOn}. Retained strictly for caller compatibility
+     * until ActionExecutor removes its call.
+     */
+    @Deprecated
     public static boolean isKnownPureInteractBlock(@Nullable BlockState state) {
-        if (state == null || state.isAir()) {
-            return false;
-        }
-        Block block = state.getBlock();
-        if (block instanceof DoorBlock door) {
-            return door.type().canOpenByHand();
-        }
-        if (block instanceof TrapDoorBlock) {
-            return state.is(BlockTags.WOODEN_TRAPDOORS);
-        }
-        return block instanceof FenceGateBlock
-            || block instanceof LeverBlock
-            || block instanceof ButtonBlock
-            || block instanceof ChestBlock
-            || block instanceof EnderChestBlock
-            || block instanceof BarrelBlock
-            || block instanceof ShulkerBoxBlock
-            || block instanceof AbstractFurnaceBlock
-            || block instanceof CraftingTableBlock
-            || block instanceof HopperBlock
-            || block instanceof DispenserBlock
-            || block instanceof BrewingStandBlock
-            || block instanceof BeaconBlock
-            || block instanceof EnchantmentTableBlock
-            || block instanceof AnvilBlock
-            || block instanceof StonecutterBlock
-            || block instanceof GrindstoneBlock
-            || block instanceof LoomBlock
-            || block instanceof CartographyTableBlock
-            || block instanceof SmithingTableBlock
-            || block instanceof BedBlock
-            || block instanceof NoteBlock
-            || block instanceof RepeaterBlock
-            || block instanceof ComparatorBlock
-            || block instanceof DaylightDetectorBlock;
+        return state != null && !state.isAir();
     }
 
     public static boolean canUseBlockPlaceAdjacent(
@@ -650,9 +591,6 @@ public final class WorldInteractions {
                 null
             );
         }
-        if (accessPolicy.isBlockProtectedForModify(level, pos)) {
-            return new UseBlockPlan(new PrecheckResult(Status.PROTECTION_DENIED, "Block at " + pos.key() + " is protected", null, null), null);
-        }
         TargetReachPolicy.HitCandidate candidate = TargetReachPolicy.resolveLive(
             level, companion, TargetReachPolicy.ActionKind.USE_BLOCK, pos, null, face,
             MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null
@@ -664,11 +602,9 @@ public final class WorldInteractions {
         InteractionHand effectiveHand = hand == null ? InteractionHand.MAIN_HAND : hand;
         BlockState targetState = level.getBlockState(mcPos);
         ItemStack held = companion.getItemInHand(effectiveHand);
-        if (canUseBlockPlaceAdjacent(
-            mayPlaceOrModifyAdjacent(held),
-            isKnownPureInteractBlock(targetState),
-            companion.isSecondaryUseActive()
-        )) {
+        // Only pre-guard adjacent placement when sneaking forces placement; otherwise inspect
+        // real pre/post adjacent block diff after useItemOn so modded blocks are never pre-tainted.
+        if (mayPlaceOrModifyAdjacent(held) && companion.isSecondaryUseActive()) {
             BlockPos adjPos = candidate.placePos() != null ? candidate.placePos().toBlockPos() : mcPos.relative(hitFace);
             BlockPosDto adjDto = BlockPosDto.from(adjPos);
             boolean adjLoaded = level.hasChunkAt(adjPos);
@@ -731,11 +667,7 @@ public final class WorldInteractions {
         BlockPos adjPos = plan.candidate().placePos() != null ? plan.candidate().placePos().toBlockPos() : mcPos.relative(hitFace);
         BlockState adjBefore = level.hasChunkAt(adjPos) ? level.getBlockState(adjPos) : null;
         ItemStack held = companion.getItemInHand(effectiveHand);
-        boolean placementPossible = canUseBlockPlaceAdjacent(
-            mayPlaceOrModifyAdjacent(held),
-            isKnownPureInteractBlock(targetBefore),
-            companion.isSecondaryUseActive()
-        );
+        boolean mayPlace = mayPlaceOrModifyAdjacent(held);
         InteractionResult result = companion.gameMode.useItemOn(companion, level, held, effectiveHand, hit);
         companion.inventoryMenu.broadcastChanges();
         companion.containerMenu.broadcastChanges();
@@ -743,7 +675,7 @@ public final class WorldInteractions {
             && !level.getBlockState(adjPos).equals(adjBefore);
         boolean replacedTarget = level.hasChunkAt(mcPos)
             && !PacketEvidenceBus.blockIdOf(level.getBlockState(mcPos)).equals(PacketEvidenceBus.blockIdOf(targetBefore));
-        boolean placedSideEffect = placementPossible && (placedAtAdjacent || replacedTarget);
+        boolean placedSideEffect = placedAtAdjacent || (mayPlace && replacedTarget);
         if (!result.consumesAction()) {
             return new ActionResult(
                 Status.FAILED,

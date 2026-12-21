@@ -46,7 +46,7 @@ public final class RecipeLookup {
     public static final String WS_FURNACE = "furnace";
     public static final String WS_BLAST_FURNACE = "blast_furnace";
     public static final String WS_SMOKER = "smoker";
-    public static final int DEFAULT_WORKSTATION_RADIUS = 8;
+    public static final int DEFAULT_WORKSTATION_RADIUS = 16;
 
     public record MissingIngredient(
         String description,

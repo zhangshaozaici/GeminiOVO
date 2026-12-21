@@ -5,6 +5,8 @@ import io.github.zhangshaozaici.geminiovo.control.UnresolvedDependencyGuard
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus
 import io.github.zhangshaozaici.geminiovo.interaction.BlockWriteRunner
+import io.github.zhangshaozaici.geminiovo.interaction.CraftingAndSmelting
+import io.github.zhangshaozaici.geminiovo.interaction.EntityAndSurvivalInteractions
 import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState
@@ -128,5 +130,93 @@ class WaveDBlockAndBudgetTest {
                 assertFalse(res.allowed(), "Expected $type to be blocked by ambiguous cursor/unresolved footprint")
             }
         }
+    }
+
+    @Test
+    fun `checkHarvestBlocks skips blocking when live block at unresolved cell is excluded by target blockIds`() {
+        val origin = BlockPosDto(0, 64, 0)
+        val chestPos = BlockPosDto(2, 64, 0)
+        val unresolved = listOf(
+            OperationJournal.UnresolvedFootprint(
+                "op-chest", "old", "take", "minecraft:chest", chestPos, setOf(chestPos),
+                "minecraft:overworld", false, false
+            )
+        )
+        val harvestStep = PlanStepDto(
+            "h1", "harvest_blocks", origin, null, null, null, null, null,
+            null, null, null, null, null, null,
+            emptyList(), emptyList(), emptyList(), null, emptyMap(),
+            null, null, null, null, null, null,
+            null, null, null, null, null, "minecraft:overworld",
+            null, null, null, null, null, null, null, false,
+            null, null, 6, listOf("minecraft:oak_log"), "nearest", 8, false, false, false, null
+        )
+
+        // Fallback overload (no live lookup) remains conservative and blocks
+        assertFalse(UnresolvedDependencyGuard.checkHarvestBlocks(harvestStep, "minecraft:overworld", unresolved).allowed())
+        // Live block is minecraft:chest (excluded by minecraft:oak_log) -> allowed!
+        assertTrue(UnresolvedDependencyGuard.checkHarvestBlocks(harvestStep, "minecraft:overworld", { "minecraft:chest" }, unresolved).allowed())
+        // Live block is minecraft:oak_log (matches target) -> blocked!
+        assertFalse(UnresolvedDependencyGuard.checkHarvestBlocks(harvestStep, "minecraft:overworld", { "minecraft:oak_log" }, unresolved).allowed())
+        // Unloaded cell (null) -> conservatively blocked!
+        assertFalse(UnresolvedDependencyGuard.checkHarvestBlocks(harvestStep, "minecraft:overworld", { null }, unresolved).allowed())
+    }
+
+    @Test
+    fun `AccessPolicy home zone blocks modify while allowing non-private facilities and keeping privateChests denied`() {
+        val policy = AccessPolicy()
+        val dim = "minecraft:overworld"
+        policy.setZone("home", dim, BlockPosDto(-10, 60, -10), BlockPosDto(10, 80, 10))
+        val doorPos = BlockPosDto(0, 64, 0)
+        val chestPos = BlockPosDto(2, 64, 2)
+        val privatePos = BlockPosDto(4, 64, 4)
+        policy.setPrivateChest(dim, privatePos)
+
+        // Modify (break/place) inside zone stays blocked
+        assertTrue(policy.isBlockProtectedForModify(dim, doorPos))
+        assertTrue(policy.isBlockProtectedForModify(dim, chestPos))
+        assertTrue(policy.isBlockProtectedForModify(dim, privatePos))
+        // Non-private facilities inside zone stay usable via checkContainerAccess (level=null defaults to overworld)
+        assertEquals(AccessPolicy.ContainerAccess.ALLOWED, policy.checkContainerAccess(null, doorPos))
+        assertEquals(AccessPolicy.ContainerAccess.ALLOWED, policy.checkContainerAccess(null, chestPos))
+        // Explicitly marked private chest stays strictly denied
+        assertEquals(AccessPolicy.ContainerAccess.PRIVATE_DENIED, policy.checkContainerAccess(null, privatePos))
+    }
+
+    @Test
+    fun `smart fuel quantity and ranking plus safe food ranking work deterministically`() {
+        assertEquals(1, CraftingAndSmelting.computeFuelItemsNeeded(8, 1600))
+        assertEquals(2, CraftingAndSmelting.computeFuelItemsNeeded(9, 1600))
+        assertEquals(3, CraftingAndSmelting.computeFuelItemsNeeded(4, 300))
+        assertEquals(0, CraftingAndSmelting.computeFuelItemsNeeded(0, 1600))
+        assertEquals(0, CraftingAndSmelting.computeFuelItemsNeeded(4, 0))
+
+        val fuelChoice = CraftingAndSmelting.selectBestFuelSlot(
+            listOf(
+                CraftingAndSmelting.FuelCandidate(9, "minecraft:oak_planks", 300, 1, false),
+                CraftingAndSmelting.FuelCandidate(10, "minecraft:oak_log", 300, 2, false),
+                CraftingAndSmelting.FuelCandidate(11, "minecraft:coal", 1600, 3, false)
+            )
+        )
+        assertEquals(11, fuelChoice)
+
+        // Safe lower-nutrition food strictly beats harmful higher-nutrition food
+        val safeIdx = EntityAndSurvivalInteractions.selectBestFoodCandidateIndex(
+            listOf(
+                EntityAndSurvivalInteractions.FoodCandidate(0, true, 8, 0.8f, 0),
+                EntityAndSurvivalInteractions.FoodCandidate(1, false, 4, 0.3f, 2),
+                EntityAndSurvivalInteractions.FoodCandidate(2, false, 8, 0.8f, 2)
+            )
+        )
+        assertEquals(2, safeIdx)
+
+        // Harmful food is used only when no safe food exists
+        val harmfulFallback = EntityAndSurvivalInteractions.selectBestFoodCandidateIndex(
+            listOf(
+                EntityAndSurvivalInteractions.FoodCandidate(0, true, 2, 0.1f, 0),
+                EntityAndSurvivalInteractions.FoodCandidate(1, true, 4, 0.1f, 1)
+            )
+        )
+        assertEquals(1, harmfulFallback)
     }
 }

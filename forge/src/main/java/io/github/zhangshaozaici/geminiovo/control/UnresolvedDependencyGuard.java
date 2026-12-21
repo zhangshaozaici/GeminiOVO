@@ -3,17 +3,23 @@ package io.github.zhangshaozaici.geminiovo.control;
 import io.github.zhangshaozaici.geminiovo.action.ActionRegistry;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
+import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
+import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.block.state.BlockState;
 
 import javax.annotation.Nullable;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 
 /**
  * Checks whether plan steps can execute safely without colliding with unresolved
@@ -247,7 +253,7 @@ public final class UnresolvedDependencyGuard {
             case "craft" -> checkCraft(step, stepDim, level, accessPolicy, currentOpenContainerPos, footprints);
             case "smelt" -> checkSmelt(step, stepDim, level, accessPolicy, currentOpenContainerPos, footprints);
             case "break_block" -> checkBreakBlock(step, stepDim, level, accessPolicy, footprints);
-            case "harvest_blocks" -> checkHarvestBlocks(step, stepDim, footprints);
+            case "harvest_blocks" -> checkHarvestBlocks(step, stepDim, level, footprints);
             case "place_block" -> checkPlaceBlock(step, stepDim, level, accessPolicy, footprints);
             case "use_block" -> checkBlockPosOp(type, step.targetPos(), faceNeighbor(step, false),
                 stepDim, level, accessPolicy, footprints);
@@ -510,9 +516,37 @@ public final class UnresolvedDependencyGuard {
         return checkInventoryItemOp("equip_item", step.itemId(), null, footprints);
     }
 
-    private static GuardResult checkHarvestBlocks(
+    public static GuardResult checkHarvestBlocks(
         PlanStepDto step,
         @Nullable String stepDim,
+        List<OperationJournal.UnresolvedFootprint> footprints
+    ) {
+        return checkHarvestBlocks(step, stepDim, (Function<BlockPosDto, String>) null, footprints);
+    }
+
+    public static GuardResult checkHarvestBlocks(
+        PlanStepDto step,
+        @Nullable String stepDim,
+        @Nullable ServerLevel level,
+        List<OperationJournal.UnresolvedFootprint> footprints
+    ) {
+        if (level == null) {
+            return checkHarvestBlocks(step, stepDim, (Function<BlockPosDto, String>) null, footprints);
+        }
+        return checkHarvestBlocks(step, stepDim, pos -> {
+            BlockPos mcPos = pos.toBlockPos();
+            if (!level.hasChunkAt(mcPos)) {
+                return null;
+            }
+            BlockState st = level.getBlockState(mcPos);
+            return PacketEvidenceBus.blockIdOf(st);
+        }, footprints);
+    }
+
+    public static GuardResult checkHarvestBlocks(
+        PlanStepDto step,
+        @Nullable String stepDim,
+        @Nullable Function<BlockPosDto, String> liveBlockIdAt,
         List<OperationJournal.UnresolvedFootprint> footprints
     ) {
         if (usesAutoEquip("harvest_blocks", step)) {
@@ -523,6 +557,10 @@ public final class UnresolvedDependencyGuard {
         }
         BlockPosDto origin = step.targetPos();
         int radius = step.radius() != null ? step.radius() : 8;
+        Set<String> targetSpecs = harvestTargetSpecs(step);
+        Set<String> expandedTargets = (!targetSpecs.isEmpty() && liveBlockIdAt != null)
+            ? HarvestLoopPlanner.expandBlockSpecs(targetSpecs)
+            : Set.of();
         for (OperationJournal.UnresolvedFootprint u : footprints) {
             if (!isPositionalOp(u) || !dimsCollide(stepDim, u.dimensionId())) {
                 continue;
@@ -543,24 +581,54 @@ public final class UnresolvedDependencyGuard {
                 }
                 continue;
             }
+            Set<BlockPosDto> colliding = new LinkedHashSet<>();
             if (u.containerPos() != null && withinRadiusPlusOne(origin, u.containerPos(), radius)) {
-                return GuardResult.blocked(
-                    "harvest_blocks around " + origin.key() + " collides with unresolved op " + u.opId(),
-                    u.opId()
-                );
+                colliding.add(u.containerPos());
             }
             if (uCluster != null) {
                 for (BlockPosDto p : uCluster) {
                     if (withinRadiusPlusOne(origin, p, radius)) {
-                        return GuardResult.blocked(
-                            "harvest_blocks around " + origin.key() + " collides with unresolved op " + u.opId(),
-                            u.opId()
-                        );
+                        colliding.add(p);
                     }
                 }
             }
+            if (colliding.isEmpty()) {
+                continue;
+            }
+            if (liveBlockIdAt != null && !targetSpecs.isEmpty() && !expandedTargets.isEmpty()) {
+                boolean anyMatchedOrUnknown = false;
+                for (BlockPosDto p : colliding) {
+                    String liveBlockId = liveBlockIdAt.apply(p);
+                    if (liveBlockId == null || liveBlockId.isBlank() || expandedTargets.contains(liveBlockId)) {
+                        anyMatchedOrUnknown = true;
+                        break;
+                    }
+                }
+                if (!anyMatchedOrUnknown) {
+                    continue;
+                }
+            }
+            return GuardResult.blocked(
+                "harvest_blocks around " + origin.key() + " collides with unresolved op " + u.opId(),
+                u.opId()
+            );
         }
         return GuardResult.ok();
+    }
+
+    private static Set<String> harvestTargetSpecs(PlanStepDto step) {
+        Set<String> specs = new LinkedHashSet<>();
+        if (step.blockIds() != null) {
+            for (String id : step.blockIds()) {
+                if (id != null && !id.isBlank()) {
+                    specs.add(id.trim());
+                }
+            }
+        }
+        if (specs.isEmpty() && step.itemId() != null && !step.itemId().isBlank()) {
+            specs.add(step.itemId().trim());
+        }
+        return specs;
     }
 
     private static boolean isSelfMenuOp(OperationJournal.UnresolvedFootprint u) {

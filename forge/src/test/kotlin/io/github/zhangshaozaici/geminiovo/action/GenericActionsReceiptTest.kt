@@ -1383,4 +1383,119 @@ class GenericActionsReceiptTest {
         )
         assertFalse(journal.getOperation(op.opId).acceptsContainerSync, "beginMenuDeltaOp(cid=0) must supersede reconciled USE_ITEM")
     }
+
+    @Test
+    fun `USE_BLOCK settles on BlockEntityUpdateEvidence or consumed held-slot delta and live block reconcile clears deadlock`() {
+        val bus = PacketEvidenceBus()
+        val journal = OperationJournal()
+        bus.addListener(journal)
+        val dim = "minecraft:overworld"
+        val barrelPos = BlockPosDto(3, 64, 3)
+
+        // 1. Real ClientboundBlockEntityDataPacket via PacketEvidenceBus emits BlockEntityUpdateEvidence and settles USE_BLOCK
+        val captured = mutableListOf<PacketEvidenceBus.InboundEvidence>()
+        bus.addListener { captured.add(it) }
+        bus.setCurrentTick(12L)
+        val beOp = journal.beginBlockOp(
+            OperationJournal.OpKind.USE_BLOCK, "job-be", "u1", dim, barrelPos,
+            "exdeorum:oak_barrel", null, "barrel", 0L, "session-1", 10L
+        )
+        journal.setExpectedBeforeBlockEntityHash(beOp.opId, "sha256:before")
+        journal.markTransferClickIssued(beOp.opId, true)
+        journal.onEvidence(PacketEvidenceBus.BlockEntityUpdateEvidence("be:same", 11L, barrelPos, dim, "sha256:before"))
+        assertEquals(EffectsState.UNKNOWN, journal.getOperation(beOp.opId).effects)
+        val beTag = net.minecraft.nbt.CompoundTag().apply { putInt("fluid_mb", 1000) }
+        val buf = net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.buffer())
+        buf.writeBlockPos(barrelPos.toBlockPos())
+        buf.writeId(net.minecraft.core.registries.BuiltInRegistries.BLOCK_ENTITY_TYPE, net.minecraft.world.level.block.entity.BlockEntityType.CHEST)
+        buf.writeNbt(beTag)
+        val bePkt = net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket(buf)
+        bus.onServerPacketToCompanion(bePkt, dim)
+        val emitted = captured.last() as PacketEvidenceBus.BlockEntityUpdateEvidence
+        assertEquals(barrelPos, emitted.pos)
+        assertEquals(PacketEvidenceBus.canonicalTagFingerprint(beTag), emitted.nbtHash)
+        assertEquals(EffectsState.CONFIRMED, journal.getOperation(beOp.opId).effects)
+        assertTrue(journal.getOperation(beOp.opId).settled)
+
+        // 2. Held-slot delta (NBT / count / damage) confirms USE_BLOCK only once action is consumed (even if packet arrives synchronously before flag)
+        val canPos = BlockPosDto(4, 64, 3)
+        val canBase = PacketEvidenceBus.SlotItemSnapshot(36, "exdeorum:watering_can", 1, 0, "sha256:empty")
+        val canOp = journal.beginBlockOp(
+            OperationJournal.OpKind.USE_BLOCK, "job-can", "u2", dim, canPos,
+            "minecraft:farmland", null, "farmland", 0L, "session-1", 20L
+        )
+        journal.setUseBlockHandBaseline(canOp.opId, 36, canBase, 10L, "session-1")
+        journal.markTransferClickIssued(canOp.opId, true)
+        journal.onEvidence(
+            PacketEvidenceBus.ContainerSlotPacketEvidence(
+                "can:nbt", 21L, 0, 1, 36, "exdeorum:watering_can", 1, 0L, 0, "sha256:water", "session-1", 11L
+            )
+        )
+        // Before useItemOn confirms consumesAction(), must stay UNKNOWN
+        assertEquals(EffectsState.UNKNOWN, journal.getOperation(canOp.opId).effects)
+        journal.markUseBlockActionConsumed(canOp.opId, true)
+        assertEquals(EffectsState.CONFIRMED, journal.getOperation(canOp.opId).effects)
+        assertTrue(journal.getOperation(canOp.opId).detail.contains("held_slot_delta=nbt"))
+
+        // 3. Timed-out USE_BLOCK / BREAK_BLOCK clears live blocking via reconcileLiveTimedOutBlockOp and reconcileLiveAtPositions
+        // without rewriting historical effects
+        val stuckPos = BlockPosDto(9, 64, 9)
+        val stuckOp = journal.beginBlockOp(
+            OperationJournal.OpKind.BREAK_BLOCK, "job-stuck", "b1", dim, stuckPos,
+            "minecraft:stone", "minecraft:air", "stone", 0L, "session-1", 30L
+        )
+        journal.markTransferClickIssued(stuckOp.opId, true)
+        journal.markOpMissingTimeout(stuckOp.opId, 60L, "timeout")
+        assertTrue(journal.allUnresolvedFootprints.any { it.opId == stuckOp.opId })
+        assertTrue(journal.reconcileLiveTimedOutBlockOp(stuckOp.opId, "minecraft:air", "air", 61L))
+        assertFalse(journal.allUnresolvedFootprints.any { it.opId == stuckOp.opId })
+        assertEquals(EffectsState.UNKNOWN, journal.getOperation(stuckOp.opId).effects)
+
+        val stuckPos2 = BlockPosDto(10, 64, 9)
+        val stuckOp2 = journal.beginBlockOp(
+            OperationJournal.OpKind.USE_BLOCK, "job-stuck-2", "u3", dim, stuckPos2,
+            "minecraft:lever", null, "lever", 0L, "session-1", 70L
+        )
+        journal.markTransferClickIssued(stuckOp2.opId, true)
+        journal.markOpMissingTimeout(stuckOp2.opId, 100L, "timeout")
+        assertTrue(journal.reconcileLiveAtPositions(dim, listOf(stuckPos2), 101L))
+        assertFalse(journal.allUnresolvedFootprints.any { it.opId == stuckOp2.opId })
+        // Late packet still confirms original record cleanly
+        journal.onEvidence(PacketEvidenceBus.BlockUpdateEvidence("late:stuck2", 105L, stuckPos2, "minecraft:lever", dim, "lever[powered=true]"))
+        assertEquals(EffectsState.CONFIRMED, journal.getOperation(stuckOp2.opId).effects)
+        assertTrue(journal.getOperation(stuckOp2.opId).lateEvidenceApplied)
+    }
+
+    @Test
+    fun `settleSameTickIfBroadcastComplete settles partial transfer and generic menu_click immediately`() {
+        val journal = OperationJournal()
+        val pos = BlockPosDto(2, 64, 2)
+        val dim = "minecraft:overworld"
+
+        val takeOp = journal.beginTransferOp(
+            "job-sync-take", "t1", OperationJournal.OpKind.TAKE, pos, 5, 27,
+            "minecraft:iron_ingot", 10, true, 1L, 4, 0, 0, mapOf(0 to 4), mapOf(27 to 0),
+            dim, listOf(pos), 1L
+        )
+        journal.markTransferClickIssued(takeOp.opId, true)
+        journal.onEvidence(PacketEvidenceBus.ContainerSlotPacketEvidence("st:0", 1L, 5, 1, 0, "minecraft:air", 0, 1L))
+        journal.onEvidence(PacketEvidenceBus.ContainerSlotPacketEvidence("st:27", 1L, 5, 1, 27, "minecraft:iron_ingot", 4, 1L))
+        assertFalse(journal.getOperation(takeOp.opId).settled)
+        journal.settleSameTickIfBroadcastComplete(takeOp.opId, 1L)
+        assertEquals(EffectsState.CONFIRMED, journal.getOperation(takeOp.opId).effects)
+        assertEquals(4, journal.getOperation(takeOp.opId).takenCount)
+        assertTrue(journal.getOperation(takeOp.opId).settled)
+
+        val mcOp = journal.beginMenuClickOp(
+            "job-sync-mc", "m1", pos, 6, 27, 0, "minecraft:dirt", 2L,
+            mapOf(0 to PacketEvidenceBus.SlotItemSnapshot(0, "minecraft:dirt", 1)),
+            "minecraft:air", 0, dim, listOf(pos), 2L
+        )
+        journal.markTransferClickIssued(mcOp.opId, true)
+        journal.onEvidence(PacketEvidenceBus.ContainerSlotPacketEvidence("smc:0", 2L, 6, 1, 0, "minecraft:air", 0, 2L))
+        assertFalse(journal.getOperation(mcOp.opId).settled)
+        journal.settleSameTickIfBroadcastComplete(mcOp.opId, 2L)
+        assertEquals(EffectsState.CONFIRMED, journal.getOperation(mcOp.opId).effects)
+        assertTrue(journal.getOperation(mcOp.opId).settled)
+    }
 }

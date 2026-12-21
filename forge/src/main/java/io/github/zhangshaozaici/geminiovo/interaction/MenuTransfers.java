@@ -5,20 +5,15 @@ import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.MenuProvider;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.inventory.AbstractContainerMenu;
-import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.inventory.ClickType;
-import net.minecraft.world.inventory.DispenserMenu;
-import net.minecraft.world.inventory.HopperMenu;
-import net.minecraft.world.inventory.ShulkerBoxMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
-import net.minecraft.world.level.block.ChestBlock;
-import net.minecraft.world.level.block.entity.BlockEntity;
-import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
@@ -152,34 +147,33 @@ public final class MenuTransfers {
             if (losHit.getType() == HitResult.Type.BLOCK && !losHit.getBlockPos().equals(mcPos)) {
                 return new OpenResult(false, -1, 0, "Container obstructed by solid block at " + losHit.getBlockPos().toShortString());
             }
-            BlockState state = level.getBlockState(mcPos);
-            MenuProvider provider = null;
-            if (state.getBlock() instanceof ChestBlock chestBlock) {
-                provider = chestBlock.getMenuProvider(state, level, mcPos);
-            }
-            if (provider == null) {
-                BlockEntity be = level.getBlockEntity(mcPos);
-                if (be instanceof MenuProvider mp) {
-                    provider = mp;
-                } else {
-                    provider = state.getMenuProvider(level, mcPos);
-                }
-            }
-            if (provider == null) {
-                return new OpenResult(false, -1, 0, "Block at " + pos.key() + " is not an openable container");
-            }
-
             // Close any stale menu cleanly first
             if (companion.containerMenu != companion.inventoryMenu) {
                 companion.closeContainer();
             }
 
-            var openedId = companion.openMenu(provider);
-            if (openedId.isEmpty() || companion.containerMenu == companion.inventoryMenu) {
-                return new OpenResult(false, -1, 0, "Server rejected opening container at " + pos.key());
+            Vec3 center = Vec3.atCenterOf(mcPos);
+            BlockHitResult hit = losHit.getType() == HitResult.Type.BLOCK && losHit.getBlockPos().equals(mcPos)
+                ? losHit
+                : new BlockHitResult(
+                    center,
+                    Direction.getNearest(
+                        companion.getX() - center.x,
+                        companion.getEyeY() - center.y,
+                        companion.getZ() - center.z
+                    ),
+                    mcPos,
+                    false
+                );
+            InteractionResult interactRes = companion.gameMode.useItemOn(
+                companion, level, companion.getMainHandItem(), InteractionHand.MAIN_HAND, hit
+            );
+            if (companion.containerMenu == companion.inventoryMenu) {
+                return new OpenResult(false, -1, 0,
+                    "Block at " + pos.key() + " did not open a container menu (" + interactRes + ")");
             }
             companion.containerMenu.broadcastFullState();
-            int containerSlots = computeContainerSlotCount(companion.containerMenu);
+            int containerSlots = computeContainerSlotCount(companion.containerMenu, companion);
             return new OpenResult(true, companion.containerMenu.containerId, containerSlots, "opened");
         } finally {
             if (evidenceBus != null) {
@@ -190,7 +184,7 @@ public final class MenuTransfers {
 
     public static BaselineSnapshot captureBaseline(CompanionPlayer companion, @Nullable String itemId) {
         AbstractContainerMenu menu = companion.containerMenu;
-        int containerSlots = computeContainerSlotCount(menu);
+        int containerSlots = computeContainerSlotCount(menu, companion);
         Map<Integer, Integer> menuCounts = new HashMap<>();
         Map<Integer, Integer> playerCounts = new HashMap<>();
         int totalContainer = 0;
@@ -243,16 +237,32 @@ public final class MenuTransfers {
         return slot != null && companion != null && slot.container == companion.getInventory();
     }
 
+    /**
+     * @deprecated 4-class whitelist removed; prefer structural slot checks via
+     * {@link #isPlayerInventorySlot(Slot, CompanionPlayer)} and {@link #classifyExternalSlotGateReason}.
+     * Retained strictly for ActionExecutor caller compatibility.
+     */
+    @Deprecated
     public static boolean isStandardSafeStorageMenu(@Nullable AbstractContainerMenu menu) {
-        return menu instanceof ChestMenu
-            || menu instanceof ShulkerBoxMenu
-            || menu instanceof HopperMenu
-            || menu instanceof DispenserMenu;
+        return menu != null && computeContainerSlotCount(menu) > 0;
     }
 
-    private static boolean isVanillaInventoryMenu(AbstractContainerMenu menu) {
-        Package pkg = menu.getClass().getPackage();
-        return pkg != null && "net.minecraft.world.inventory".equals(pkg.getName());
+    public static boolean isStructurallySafeStorageMenu(
+        @Nullable AbstractContainerMenu menu,
+        @Nullable CompanionPlayer companion
+    ) {
+        if (menu == null || companion == null || menu == companion.inventoryMenu) {
+            return false;
+        }
+        int nonPlayerSlots = 0;
+        for (Slot slot : menu.slots) {
+            if (isPlayerInventorySlot(slot, companion)) continue;
+            nonPlayerSlots++;
+            if (!slot.mayPickup(companion)) return false;
+            ItemStack st = slot.getItem();
+            if (!st.isEmpty() && !slot.mayPlace(st)) return false;
+        }
+        return nonPlayerSlots > 0;
     }
 
     public static MenuSnapshot captureAllMenuSlotCounts(CompanionPlayer companion) {
@@ -293,40 +303,30 @@ public final class MenuTransfers {
         int slotIndex,
         @Nullable ClickType clickType
     ) {
-        if (isStandardSafeStorageMenu(menu)) {
-            return null;
-        }
         if (slotIndex < 0 || slotIndex >= menu.slots.size()) {
             return "Menu slot index out of bounds: " + slotIndex;
         }
         ClickType effType = clickType == null ? ClickType.PICKUP : clickType;
         Slot slot = menu.slots.get(slotIndex);
         boolean isPlayerSlot = isPlayerInventorySlot(slot, companion);
-        if (!isVanillaInventoryMenu(menu)) {
-            return "Non-standard mod menu class " + menu.getClass().getName();
+        if (isPlayerSlot) {
+            return null;
         }
-        if (effType == ClickType.QUICK_MOVE && isPlayerSlot) {
-            return "Player-slot QUICK_MOVE into non-storage menu " + menu.getClass().getSimpleName();
+        boolean cannotPickup = !slot.mayPickup(companion);
+        boolean restrictedSlot = !slot.getItem().isEmpty() && !slot.mayPlace(slot.getItem());
+        if (cannotPickup) {
+            return "Slot " + slotIndex + " disallows pickup in " + menu.getClass().getSimpleName();
+        }
+        if (restrictedSlot) {
+            return "Restricted slot " + slotIndex + " in " + menu.getClass().getSimpleName();
         }
         if (effType == ClickType.SWAP
             || effType == ClickType.THROW
             || effType == ClickType.PICKUP_ALL
             || effType == ClickType.QUICK_CRAFT) {
-            return effType.name() + " click on non-storage menu " + menu.getClass().getSimpleName();
-        }
-        if (!menu.getCarried().isEmpty()) {
-            return "Carried stack interacting with non-storage menu " + menu.getClass().getSimpleName();
-        }
-        if (!isPlayerSlot) {
-            boolean cannotPickup = !slot.mayPickup(companion);
-            boolean restrictedSlot = !slot.getItem().isEmpty() && !slot.mayPlace(slot.getItem());
-            if (cannotPickup) {
-                return "Slot " + slotIndex + " disallows pickup in " + menu.getClass().getSimpleName();
+            if (!isStructurallySafeStorageMenu(menu, companion)) {
+                return effType.name() + " click on restricted menu " + menu.getClass().getSimpleName();
             }
-            if (restrictedSlot) {
-                return "Restricted non-storage slot " + slotIndex + " in " + menu.getClass().getSimpleName();
-            }
-            return "Non-storage slot " + slotIndex + " in " + menu.getClass().getSimpleName();
         }
         return null;
     }
@@ -474,7 +474,7 @@ public final class MenuTransfers {
             );
         }
         boolean scopedConfirm = confirmAmbiguous && expectedMenuGen > 0L && expectedMenuGen == currentMenuGen;
-        if (!isStandardSafeStorageMenu(menu) && !scopedConfirm) {
+        if (!scopedConfirm) {
             String reason = classifyExternalSlotGateReason(companion, menu, slotIndex, clickType);
             if (reason != null) {
                 if (confirmAmbiguous) {
@@ -537,7 +537,7 @@ public final class MenuTransfers {
     ) {
         ClickType effectiveType = clickType == null ? ClickType.PICKUP : clickType;
         AbstractContainerMenu menu = companion.containerMenu;
-        int containerSlots = menu == null ? 0 : computeContainerSlotCount(menu);
+        int containerSlots = menu == null ? 0 : computeContainerSlotCount(menu, companion);
         if (verifiedVanillaWorkstation) {
             if (menu == null || menu == companion.inventoryMenu) {
                 return new ClickExecutionResult(false, false, containerSlots, "No container menu open", true, false, false);
@@ -653,21 +653,15 @@ public final class MenuTransfers {
         if (menu == null || menu == companion.inventoryMenu) {
             return new ClickExecutionResult(false, false, 0, "No container menu open", true, false, false);
         }
-        int containerSlots = computeContainerSlotCount(menu);
+        int containerSlots = computeContainerSlotCount(menu, companion);
         if (expectedMenuGen > 0L && expectedMenuGen != currentMenuGen) {
             return new ClickExecutionResult(false, false, containerSlots,
                 "Menu generation mismatch (expected=" + expectedMenuGen + ", current=" + currentMenuGen + ")",
                 true, false, false);
         }
         boolean scopedConfirm = confirmAmbiguous && expectedMenuGen > 0L && expectedMenuGen == currentMenuGen;
-        if (!isStandardSafeStorageMenu(menu) && !scopedConfirm) {
-            String reason = !isVanillaInventoryMenu(menu)
-                ? "Non-standard mod menu class " + menu.getClass().getName()
-                : "Transfer on non-storage menu " + menu.getClass().getSimpleName();
-            String msg = confirmAmbiguous
-                ? "Ambiguous slot confirmation requires matching expected_menu_gen (expected="
-                    + expectedMenuGen + ", current=" + currentMenuGen + "): " + reason
-                : "Ambiguous slot gate blocked transfer: " + reason + " (confirm_ambiguous=true with matching expected_menu_gen required)";
+        if (containerSlots <= 0 && !scopedConfirm) {
+            String msg = "No container slots present in " + menu.getClass().getSimpleName();
             return new ClickExecutionResult(false, false, containerSlots, msg, true, false, true);
         }
         if (itemId == null || itemId.isBlank()) {
@@ -678,18 +672,18 @@ public final class MenuTransfers {
             return new ClickExecutionResult(false, false, containerSlots, "Requested 0 items");
         }
 
-        int srcStart = isTake ? 0 : containerSlots;
-        int srcEnd = isTake ? containerSlots : menu.slots.size();
-        int dstStart = isTake ? containerSlots : 0;
-        int dstEnd = isTake ? menu.slots.size() : containerSlots;
+        boolean srcIsPlayer = !isTake;
+        boolean dstIsPlayer = isTake;
 
         int available = 0;
         boolean anyCapacity = false;
-        for (int i = srcStart; i < srcEnd; i++) {
-            ItemStack st = menu.slots.get(i).getItem();
+        for (int i = 0; i < menu.slots.size(); i++) {
+            Slot slot = menu.slots.get(i);
+            if (isPlayerInventorySlot(slot, companion) != srcIsPlayer) continue;
+            ItemStack st = slot.getItem();
             if (matchesItemId(st, itemId)) {
                 available += st.getCount();
-                if (!anyCapacity && computeFreeCapacity(menu, dstStart, dstEnd, st) > 0) {
+                if (!anyCapacity && computeFreeCapacityByRole(menu, companion, dstIsPlayer, st) > 0) {
                     anyCapacity = true;
                 }
             }
@@ -708,12 +702,14 @@ public final class MenuTransfers {
         int movedEstimate = 0;
 
         outer:
-        for (int srcSlot = srcStart; srcSlot < srcEnd && remaining > 0; srcSlot++) {
-            ItemStack stack = menu.slots.get(srcSlot).getItem();
+        for (int srcSlot = 0; srcSlot < menu.slots.size() && remaining > 0; srcSlot++) {
+            Slot slot = menu.slots.get(srcSlot);
+            if (isPlayerInventorySlot(slot, companion) != srcIsPlayer) continue;
+            ItemStack stack = slot.getItem();
             if (!matchesItemId(stack, itemId)) {
                 continue;
             }
-            int freeNow = computeFreeCapacity(menu, dstStart, dstEnd, stack);
+            int freeNow = computeFreeCapacityByRole(menu, companion, dstIsPlayer, stack);
             if (freeNow <= 0) {
                 continue;
             }
@@ -771,7 +767,7 @@ public final class MenuTransfers {
                         abortedMid = true;
                         break;
                     }
-                    int targetSlot = findEligibleSlot(menu, dstStart, dstEnd, menu.getCarried());
+                    int targetSlot = findEligibleSlotByRole(menu, companion, dstIsPlayer, menu.getCarried());
                     if (targetSlot < 0) break;
                     MenuClickGateResult dstGate = checkMenuClickGate(
                         companion, targetSlot, 1, ClickType.PICKUP, expectedMenuGen, currentMenuGen, confirmAmbiguous
@@ -789,7 +785,7 @@ public final class MenuTransfers {
                     remaining -= placed;
                 }
                 if (!menu.getCarried().isEmpty()) {
-                    returnCarriedToSource(menu, companion, srcSlot, srcStart, srcEnd);
+                    returnCarriedToSourceByRole(menu, companion, srcSlot, srcIsPlayer);
                 }
                 if (abortedMid) {
                     break outer;
@@ -813,12 +809,11 @@ public final class MenuTransfers {
             movedEstimate > 0 ? "Put click issued" : "Put click moved 0 items");
     }
 
-    private static void returnCarriedToSource(
+    private static void returnCarriedToSourceByRole(
         AbstractContainerMenu menu,
         CompanionPlayer companion,
         int srcSlot,
-        int srcStart,
-        int srcEnd
+        boolean wantPlayerSlots
     ) {
         if (menu.getCarried().isEmpty()) {
             return;
@@ -833,9 +828,8 @@ public final class MenuTransfers {
                 menu.clicked(srcSlot, 0, ClickType.PICKUP, companion);
             }
         }
-        int maxAttempts = Math.max(0, srcEnd - srcStart);
-        for (int attempt = 0; attempt < maxAttempts && !menu.getCarried().isEmpty(); attempt++) {
-            int returnSlot = findEligibleSlot(menu, srcStart, srcEnd, menu.getCarried());
+        for (int attempt = 0; attempt < menu.slots.size() && !menu.getCarried().isEmpty(); attempt++) {
+            int returnSlot = findEligibleSlotByRole(menu, companion, wantPlayerSlots, menu.getCarried());
             if (returnSlot < 0) {
                 break;
             }
@@ -850,8 +844,69 @@ public final class MenuTransfers {
 
     public static int computeContainerSlotCount(AbstractContainerMenu menu) {
         int total = menu.slots.size();
-        // Standard Minecraft container menus append 36 player inventory slots (27 main + 9 hotbar) at the end
+        // Fallback when CompanionPlayer is unavailable (ActionExecutor compat).
         return total > 36 ? total - 36 : 0;
+    }
+
+    public static int computeContainerSlotCount(@Nullable AbstractContainerMenu menu, @Nullable CompanionPlayer companion) {
+        if (menu == null) return 0;
+        if (companion == null) return computeContainerSlotCount(menu);
+        int count = 0;
+        for (Slot slot : menu.slots) {
+            if (!isPlayerInventorySlot(slot, companion)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    public static int computeFreeCapacityByRole(
+        AbstractContainerMenu menu,
+        CompanionPlayer companion,
+        boolean wantPlayerSlots,
+        ItemStack sample
+    ) {
+        if (sample == null || sample.isEmpty()) return 0;
+        int free = 0;
+        int sampleMax = sample.getMaxStackSize();
+        for (Slot slot : menu.slots) {
+            if (isPlayerInventorySlot(slot, companion) != wantPlayerSlots) continue;
+            if (!slot.mayPlace(sample)) continue;
+            ItemStack st = slot.getItem();
+            int slotCap = Math.min(sampleMax, slot.getMaxStackSize(sample));
+            if (st.isEmpty()) {
+                free += Math.max(0, slotCap);
+            } else if (ItemStack.isSameItemSameTags(st, sample) && st.getCount() < slotCap) {
+                free += (slotCap - st.getCount());
+            }
+        }
+        return free;
+    }
+
+    private static int findEligibleSlotByRole(
+        AbstractContainerMenu menu,
+        CompanionPlayer companion,
+        boolean wantPlayerSlots,
+        ItemStack carried
+    ) {
+        for (int i = 0; i < menu.slots.size(); i++) {
+            Slot slot = menu.slots.get(i);
+            if (isPlayerInventorySlot(slot, companion) != wantPlayerSlots) continue;
+            ItemStack st = slot.getItem();
+            int slotCap = Math.min(carried.getMaxStackSize(), slot.getMaxStackSize(carried));
+            if (!st.isEmpty() && slot.mayPlace(carried)
+                && ItemStack.isSameItemSameTags(st, carried) && st.getCount() < slotCap) {
+                return i;
+            }
+        }
+        for (int i = 0; i < menu.slots.size(); i++) {
+            Slot slot = menu.slots.get(i);
+            if (isPlayerInventorySlot(slot, companion) != wantPlayerSlots) continue;
+            if (slot.getItem().isEmpty() && slot.mayPlace(carried)) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     public static int computeFreeCapacity(AbstractContainerMenu menu, int dstStart, int dstEnd, ItemStack sample) {
@@ -870,24 +925,5 @@ public final class MenuTransfers {
             }
         }
         return free;
-    }
-
-    private static int findEligibleSlot(AbstractContainerMenu menu, int dstStart, int dstEnd, ItemStack carried) {
-        for (int i = dstStart; i < dstEnd; i++) {
-            Slot slot = menu.slots.get(i);
-            ItemStack st = slot.getItem();
-            int slotCap = Math.min(carried.getMaxStackSize(), slot.getMaxStackSize(carried));
-            if (!st.isEmpty() && slot.mayPlace(carried)
-                && ItemStack.isSameItemSameTags(st, carried) && st.getCount() < slotCap) {
-                return i;
-            }
-        }
-        for (int i = dstStart; i < dstEnd; i++) {
-            Slot slot = menu.slots.get(i);
-            if (slot.getItem().isEmpty() && slot.mayPlace(carried)) {
-                return i;
-            }
-        }
-        return -1;
     }
 }

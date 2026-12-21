@@ -18,9 +18,13 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.Container;
+import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
@@ -31,6 +35,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.item.crafting.Ingredient;
 import net.minecraft.world.item.crafting.Recipe;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.FenceGateBlock;
@@ -141,15 +146,61 @@ public final class WorldObservation {
         double x,
         double y,
         double z,
-        boolean isBoundOwner
-    ) {}
+        boolean isBoundOwner,
+        @Nullable String itemId,
+        int count
+    ) {
+        public WorldEntityEntry(
+            String uuid,
+            String type,
+            String name,
+            double x,
+            double y,
+            double z,
+            boolean isBoundOwner
+        ) {
+            this(uuid, type, name, x, y, z, isBoundOwner, null, 0);
+        }
+    }
+
+    public record WorldVitals(
+        long dayTime,
+        boolean isNight,
+        String weather,
+        String biome,
+        int lightLevel,
+        int airSupply,
+        int maxAirSupply,
+        List<String> activeEffects,
+        Map<String, String> armorSummary,
+        @Nullable String offhandSummary,
+        List<WorldEntityEntry> nearbyDrops
+    ) {
+        public WorldVitals {
+            weather = weather == null ? "clear" : weather;
+            biome = biome == null ? "unknown" : biome;
+            activeEffects = activeEffects == null ? List.of() : List.copyOf(activeEffects);
+            armorSummary = armorSummary == null ? Map.of() : Map.copyOf(armorSummary);
+            nearbyDrops = nearbyDrops == null ? List.of() : List.copyOf(nearbyDrops);
+        }
+    }
 
     public record WorldSummary(
         BlockPosDto center,
         int radius,
         List<WorldContainerEntry> containers,
-        List<WorldEntityEntry> entities
-    ) {}
+        List<WorldEntityEntry> entities,
+        @Nullable WorldVitals vitals
+    ) {
+        public WorldSummary(
+            BlockPosDto center,
+            int radius,
+            List<WorldContainerEntry> containers,
+            List<WorldEntityEntry> entities
+        ) {
+            this(center, radius, containers, entities, null);
+        }
+    }
 
     public record RecipeSummary(
         String recipeId,
@@ -247,6 +298,13 @@ public final class WorldObservation {
         double distance
     ) {}
 
+    public record BlockPaletteEntry(
+        String blockId,
+        int count,
+        BlockPosDto nearestPos,
+        double nearestDistance
+    ) {}
+
     public record BlockScanResult(
         BlockPosDto center,
         int radius,
@@ -258,8 +316,28 @@ public final class WorldObservation {
         int skippedUnloadedChunks,
         int skippedProtected,
         boolean truncated,
-        List<BlockScanEntry> blocks
-    ) {}
+        List<BlockScanEntry> blocks,
+        List<BlockPaletteEntry> palette
+    ) {
+        public BlockScanResult(
+            BlockPosDto center,
+            int radius,
+            int verticalRadius,
+            String dimensionId,
+            @Nullable String blockIdFilter,
+            @Nullable String blockTagFilter,
+            int scannedChunks,
+            int skippedUnloadedChunks,
+            int skippedProtected,
+            boolean truncated,
+            List<BlockScanEntry> blocks
+        ) {
+            this(
+                center, radius, verticalRadius, dimensionId, blockIdFilter, blockTagFilter,
+                scannedChunks, skippedUnloadedChunks, skippedProtected, truncated, blocks, List.of()
+            );
+        }
+    }
 
     public record RecipeQueryResult(
         boolean recipeExists,
@@ -462,9 +540,10 @@ public final class WorldObservation {
         // Sort deterministic by distance from center so Agent discovery is clean & predictable
         containers.sort(Comparator.comparingDouble(c -> c.pos().distanceTo(center.x() + 0.5, center.y() + 0.5, center.z() + 0.5)));
 
-        // Entities only if center chunk itself is loaded (AABB query in unloaded chunks can touch chunk map)
         List<WorldEntityEntry> entities = new ArrayList<>();
-        if (level.getChunkSource().hasChunk(center.x() >> 4, center.z() >> 4)) {
+        List<WorldEntityEntry> nearbyDrops = new ArrayList<>();
+        boolean centerLoaded = level.getChunkSource().hasChunk(center.x() >> 4, center.z() >> 4);
+        if (centerLoaded) {
             int safeRadius = Math.min(radius, 24);
             AABB box = new AABB(
                 center.x() - safeRadius, center.y() - 8, center.z() - safeRadius,
@@ -477,19 +556,79 @@ public final class WorldObservation {
                 var typeKey = ForgeRegistries.ENTITY_TYPES.getKey(ent.getType());
                 String typeId = typeKey == null ? "unknown" : typeKey.toString();
                 boolean isOwner = ownerRegistry.isBoundOwner(ent.getUUID()) && ent instanceof ServerPlayer;
-                entities.add(new WorldEntityEntry(
+                String itemId = null;
+                int itemCount = 0;
+                if (ent instanceof ItemEntity itemEnt) {
+                    ItemStack st = itemEnt.getItem();
+                    if (!st.isEmpty()) {
+                        itemId = PacketEvidenceBus.itemIdOf(st);
+                        itemCount = st.getCount();
+                    }
+                }
+                WorldEntityEntry entry = new WorldEntityEntry(
                     ent.getUUID().toString(),
                     typeId,
                     ent.getName().getString(),
                     ent.getX(),
                     ent.getY(),
                     ent.getZ(),
-                    isOwner
-                ));
+                    isOwner,
+                    itemId,
+                    itemCount
+                );
+                entities.add(entry);
+                if (itemId != null && itemCount > 0) {
+                    nearbyDrops.add(entry);
+                }
             }
         }
 
-        return new WorldSummary(center, radius, List.copyOf(containers), List.copyOf(entities));
+        WorldVitals vitals = buildWorldVitals(level, center, centerLoaded, companion, nearbyDrops);
+        return new WorldSummary(center, radius, List.copyOf(containers), List.copyOf(entities), vitals);
+    }
+
+    private static WorldVitals buildWorldVitals(
+        ServerLevel level,
+        BlockPosDto center,
+        boolean centerLoaded,
+        @Nullable ServerPlayer companion,
+        List<WorldEntityEntry> nearbyDrops
+    ) {
+        long dayTime = level.getDayTime();
+        long timeOfDay = Math.floorMod(dayTime, 24000L);
+        boolean isNight = timeOfDay >= 13000L && timeOfDay < 23000L;
+        String weather = level.isThundering() ? "thunder" : (level.isRaining() ? "rain" : "clear");
+        BlockPos centerPos = center.toBlockPos();
+        String biome = centerLoaded
+            ? level.getBiome(centerPos).unwrapKey().map(k -> k.location().toString()).orElse("unknown")
+            : "unloaded";
+        int lightLevel = centerLoaded ? level.getMaxLocalRawBrightness(centerPos) : 0;
+        int airSupply = companion != null ? companion.getAirSupply() : 0;
+        int maxAirSupply = companion != null ? companion.getMaxAirSupply() : 0;
+        List<String> effects = new ArrayList<>();
+        Map<String, String> armor = new LinkedHashMap<>();
+        String offhand = null;
+        if (companion != null) {
+            for (MobEffectInstance eff : companion.getActiveEffects()) {
+                var key = ForgeRegistries.MOB_EFFECTS.getKey(eff.getEffect());
+                String effId = key == null ? "unknown" : key.toString();
+                effects.add(effId + "x" + (eff.getAmplifier() + 1) + "(" + (eff.getDuration() / 20) + "s)");
+            }
+            for (EquipmentSlot slot : new EquipmentSlot[]{EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET}) {
+                ItemStack st = companion.getItemBySlot(slot);
+                if (!st.isEmpty()) {
+                    armor.put(slot.getName(), PacketEvidenceBus.itemIdOf(st));
+                }
+            }
+            ItemStack offStack = companion.getOffhandItem();
+            if (!offStack.isEmpty()) {
+                offhand = PacketEvidenceBus.itemIdOf(offStack) + "x" + offStack.getCount();
+            }
+        }
+        return new WorldVitals(
+            dayTime, isNight, weather, biome, lightLevel, airSupply, maxAirSupply,
+            effects, armor, offhand, nearbyDrops
+        );
     }
 
     /**
@@ -842,7 +981,7 @@ public final class WorldObservation {
         String cleanTag = normTag.isEmpty() ? null : normTag;
 
         if (normId.isEmpty() && normTag.isEmpty()) {
-            return new BlockScanResult(center, radius, vRadius, dimensionId, cleanId, cleanTag, 0, 0, 0, false, List.of());
+            return observeExposedBlockPalette(level, center, Math.min(radius, 12), Math.min(vRadius, 8), limit, dimensionId);
         }
 
         Block exactBlock = null;
@@ -941,6 +1080,141 @@ public final class WorldObservation {
             center, radius, vRadius, dimensionId, cleanId, cleanTag,
             scannedChunks, skippedUnloadedChunks, skippedProtected, truncated, List.copyOf(sorted)
         );
+    }
+
+    private BlockScanResult observeExposedBlockPalette(
+        ServerLevel level,
+        BlockPosDto center,
+        int radius,
+        int vRadius,
+        int limit,
+        String dimensionId
+    ) {
+        int minY = Math.max(level.getMinBuildHeight(), center.y() - vRadius);
+        int maxY = Math.min(level.getMaxBuildHeight() - 1, center.y() + vRadius);
+        int minCx = (center.x() - radius) >> 4;
+        int maxCx = (center.x() + radius) >> 4;
+        int minCz = (center.z() - radius) >> 4;
+        int maxCz = (center.z() + radius) >> 4;
+
+        int scannedChunks = 0;
+        int skippedUnloadedChunks = 0;
+        int skippedProtected = 0;
+        Map<String, int[]> countsById = new HashMap<>();
+        Map<String, BlockScanEntry> nearestById = new HashMap<>();
+        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos neighbor = new BlockPos.MutableBlockPos();
+
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                if (!level.getChunkSource().hasChunk(cx, cz)) {
+                    skippedUnloadedChunks++;
+                    continue;
+                }
+                LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
+                if (chunk == null) {
+                    skippedUnloadedChunks++;
+                    continue;
+                }
+                scannedChunks++;
+                int x0 = Math.max(center.x() - radius, cx << 4);
+                int x1 = Math.min(center.x() + radius, (cx << 4) + 15);
+                int z0 = Math.max(center.z() - radius, cz << 4);
+                int z1 = Math.min(center.z() + radius, (cz << 4) + 15);
+                for (int x = x0; x <= x1; x++) {
+                    for (int z = z0; z <= z1; z++) {
+                        for (int y = minY; y <= maxY; y++) {
+                            cursor.set(x, y, z);
+                            BlockState state = chunk.getBlockState(cursor);
+                            if (state.isAir() || isPaletteBackgroundBlock(state)) {
+                                continue;
+                            }
+                            if (!isExposedInLoadedChunks(level, chunk, cx, cz, x, y, z, neighbor)) {
+                                continue;
+                            }
+                            BlockPosDto dto = new BlockPosDto(x, y, z);
+                            if (state.getBlock() instanceof ChestBlock
+                                && accessPolicy.checkContainerAccess(level, dto) != AccessPolicy.ContainerAccess.ALLOWED) {
+                                skippedProtected++;
+                                continue;
+                            }
+                            String blockId = blockIdOf(state);
+                            double dist = dto.distanceTo(center.x() + 0.5, center.y() + 0.5, center.z() + 0.5);
+                            countsById.computeIfAbsent(blockId, k -> new int[1])[0]++;
+                            BlockScanEntry prev = nearestById.get(blockId);
+                            if (prev == null || dist < prev.distance()) {
+                                nearestById.put(blockId, new BlockScanEntry(dto, blockId, dimensionId, dist));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        List<BlockPaletteEntry> allPalette = new ArrayList<>(nearestById.size());
+        for (Map.Entry<String, BlockScanEntry> entry : nearestById.entrySet()) {
+            String blockId = entry.getKey();
+            BlockScanEntry nearest = entry.getValue();
+            int count = countsById.get(blockId)[0];
+            allPalette.add(new BlockPaletteEntry(blockId, count, nearest.pos(), nearest.distance()));
+        }
+        allPalette.sort(Comparator.comparingDouble(BlockPaletteEntry::nearestDistance)
+            .thenComparing(BlockPaletteEntry::blockId));
+        boolean truncated = allPalette.size() > limit;
+        List<BlockPaletteEntry> cappedPalette = truncated ? List.copyOf(allPalette.subList(0, limit)) : List.copyOf(allPalette);
+        List<BlockScanEntry> representatives = new ArrayList<>(cappedPalette.size());
+        for (BlockPaletteEntry pe : cappedPalette) {
+            representatives.add(new BlockScanEntry(pe.nearestPos(), pe.blockId(), dimensionId, pe.nearestDistance()));
+        }
+        return new BlockScanResult(
+            center, radius, vRadius, dimensionId, null, null,
+            scannedChunks, skippedUnloadedChunks, skippedProtected, truncated,
+            List.copyOf(representatives), cappedPalette
+        );
+    }
+
+    private static boolean isPaletteBackgroundBlock(BlockState state) {
+        return state.is(BlockTags.BASE_STONE_OVERWORLD)
+            || state.is(BlockTags.BASE_STONE_NETHER)
+            || state.is(Blocks.END_STONE)
+            || state.is(Blocks.BEDROCK)
+            || state.is(Blocks.DIRT);
+    }
+
+    private static boolean isExposedInLoadedChunks(
+        ServerLevel level,
+        LevelChunk homeChunk,
+        int homeCx,
+        int homeCz,
+        int x,
+        int y,
+        int z,
+        BlockPos.MutableBlockPos cursor
+    ) {
+        int minY = level.getMinBuildHeight();
+        int maxY = level.getMaxBuildHeight() - 1;
+        for (Direction dir : Direction.values()) {
+            int nx = x + dir.getStepX();
+            int ny = y + dir.getStepY();
+            int nz = z + dir.getStepZ();
+            if (ny < minY || ny > maxY) {
+                continue;
+            }
+            int ncx = nx >> 4;
+            int ncz = nz >> 4;
+            LevelChunk targetChunk = (ncx == homeCx && ncz == homeCz)
+                ? homeChunk
+                : (level.getChunkSource().hasChunk(ncx, ncz) ? level.getChunkSource().getChunkNow(ncx, ncz) : null);
+            if (targetChunk == null) {
+                continue;
+            }
+            cursor.set(nx, ny, nz);
+            BlockState ns = targetChunk.getBlockState(cursor);
+            if (ns.isAir() || !ns.canOcclude()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

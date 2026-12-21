@@ -15,12 +15,9 @@ import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Unit;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.effect.MobEffectCategory;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.Saddleable;
-import net.minecraft.world.entity.animal.horse.AbstractHorse;
 import net.minecraft.world.entity.player.Player;
-import net.minecraft.world.entity.vehicle.AbstractMinecart;
-import net.minecraft.world.entity.vehicle.Boat;
 import net.minecraft.world.food.FoodProperties;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.item.ItemStack;
@@ -36,6 +33,7 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.registries.ForgeRegistries;
 
 import javax.annotation.Nullable;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -149,11 +147,70 @@ public final class EntityAndSurvivalInteractions {
         return key == null ? "" : key.toString();
     }
 
-    public static boolean isMountableEntity(@Nullable Entity entity) {
-        return entity instanceof Boat
-            || entity instanceof AbstractMinecart
-            || entity instanceof AbstractHorse
-            || entity instanceof Saddleable;
+    public record FoodCandidate(
+        int inventorySlot,
+        boolean harmfulEffect,
+        int nutrition,
+        float saturationModifier,
+        int slotPreference
+    ) {
+        public float effectiveScore() {
+            return nutrition + nutrition * saturationModifier * 2.0F;
+        }
+    }
+
+    /**
+     * Pure testable food ranking: strictly prefers foods without harmful effects,
+     * then higher nutrition + saturation score, then hand/hotbar/main slot order.
+     */
+    public static int selectBestFoodCandidateIndex(List<FoodCandidate> candidates) {
+        if (candidates == null || candidates.isEmpty()) {
+            return -1;
+        }
+        int bestIdx = 0;
+        FoodCandidate best = candidates.get(0);
+        for (int i = 1; i < candidates.size(); i++) {
+            FoodCandidate cur = candidates.get(i);
+            if (compareFoodCandidates(cur, best) < 0) {
+                best = cur;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
+    }
+
+    private static int compareFoodCandidates(FoodCandidate a, FoodCandidate b) {
+        if (a.harmfulEffect() != b.harmfulEffect()) {
+            return a.harmfulEffect() ? 1 : -1;
+        }
+        int scoreCmp = Float.compare(b.effectiveScore(), a.effectiveScore());
+        if (scoreCmp != 0) {
+            return scoreCmp;
+        }
+        int nutCmp = Integer.compare(b.nutrition(), a.nutrition());
+        if (nutCmp != 0) {
+            return nutCmp;
+        }
+        int prefCmp = Integer.compare(a.slotPreference(), b.slotPreference());
+        if (prefCmp != 0) {
+            return prefCmp;
+        }
+        return Integer.compare(a.inventorySlot(), b.inventorySlot());
+    }
+
+    private static boolean hasHarmfulEffect(@Nullable FoodProperties props) {
+        if (props == null) {
+            return false;
+        }
+        for (var pair : props.getEffects()) {
+            var eff = pair.getFirst();
+            float prob = pair.getSecond() == null ? 0.0F : pair.getSecond();
+            if (prob > 0.0F && eff != null && eff.getEffect() != null
+                && eff.getEffect().getCategory() == MobEffectCategory.HARMFUL) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // --- Live entity & survival helpers ---
@@ -248,7 +305,7 @@ public final class EntityAndSurvivalInteractions {
     }
 
     public static ActionStatusResult performAttack(CompanionPlayer companion, Entity target) {
-        faceEntity(companion, target);
+        companion.stepFacingToward(target.getBoundingBox().getCenter(), CompanionPlayer.FacingOwner.AIM);
         companion.swing(InteractionHand.MAIN_HAND, true);
         companion.attack(target);
         companion.inventoryMenu.broadcastChanges();
@@ -271,9 +328,6 @@ public final class EntityAndSurvivalInteractions {
         if (target == companion) {
             return new EntityCheckResult(Status.FAILED, "Cannot interact with self", null);
         }
-        if (requireMountable && !isMountableEntity(target)) {
-            return new EntityCheckResult(Status.FAILED, "Entity " + entityTypeIdOf(target) + " is not a supported mountable entity", null);
-        }
         if (accessPolicy.isBlockProtectedForModify(level, BlockPosDto.from(target.blockPosition()))) {
             return new EntityCheckResult(Status.PROTECTION_DENIED,
                 "Target entity stands inside protected zone at " + BlockPosDto.from(target.blockPosition()).key(), null);
@@ -291,7 +345,8 @@ public final class EntityAndSurvivalInteractions {
     }
 
     public static ActionStatusResult performInteractEntity(CompanionPlayer companion, Entity target, InteractionHand hand) {
-        faceEntity(companion, target);
+        companion.stepFacingToward(target.getBoundingBox().getCenter(), CompanionPlayer.FacingOwner.AIM);
+        companion.swing(hand, true);
         InteractionResult res = companion.interactOn(target, hand);
         companion.inventoryMenu.broadcastChanges();
         companion.containerMenu.broadcastChanges();
@@ -320,36 +375,67 @@ public final class EntityAndSurvivalInteractions {
         String spec = (itemId != null && !itemId.isBlank()) ? itemId.trim()
             : ((itemTag != null && !itemTag.isBlank()) ? itemTag.trim() : null);
 
+        var inv = companion.getInventory();
+        List<FoodCandidate> candidates = new ArrayList<>();
         ItemStack current = companion.getItemInHand(preferredHand);
         if (isMatchingEdible(current, companion, spec)) {
-            return buildFoodResult(current, companion, preferredHand);
+            FoodProperties props = current.getFoodProperties(companion);
+            int curSlot = preferredHand == InteractionHand.OFF_HAND ? -2 : inv.selected;
+            candidates.add(new FoodCandidate(
+                curSlot,
+                hasHarmfulEffect(props),
+                props != null ? props.getNutrition() : 0,
+                props != null ? props.getSaturationModifier() : 0.0F,
+                0
+            ));
         }
-
-        // Check hotbar (0..8) via genuine selectHotbar
-        var inv = companion.getInventory();
         for (int hb = 0; hb < 9; hb++) {
+            if (preferredHand == InteractionHand.MAIN_HAND && hb == inv.selected) continue;
             ItemStack st = inv.items.get(hb);
             if (isMatchingEdible(st, companion, spec)) {
-                WorldInteractions.ActionResult sel = WorldInteractions.selectHotbar(companion, hb);
+                FoodProperties props = st.getFoodProperties(companion);
+                candidates.add(new FoodCandidate(
+                    hb,
+                    hasHarmfulEffect(props),
+                    props != null ? props.getNutrition() : 0,
+                    props != null ? props.getSaturationModifier() : 0.0F,
+                    1
+                ));
+            }
+        }
+        for (int slot = 9; slot < 36; slot++) {
+            ItemStack st = inv.items.get(slot);
+            if (isMatchingEdible(st, companion, spec)) {
+                FoodProperties props = st.getFoodProperties(companion);
+                candidates.add(new FoodCandidate(
+                    slot,
+                    hasHarmfulEffect(props),
+                    props != null ? props.getNutrition() : 0,
+                    props != null ? props.getSaturationModifier() : 0.0F,
+                    2
+                ));
+            }
+        }
+
+        int winnerIdx = selectBestFoodCandidateIndex(candidates);
+        if (winnerIdx >= 0) {
+            FoodCandidate winner = candidates.get(winnerIdx);
+            if (winner.slotPreference() == 0) {
+                return buildFoodResult(companion.getItemInHand(preferredHand), companion, preferredHand);
+            }
+            if (winner.slotPreference() == 1) {
+                WorldInteractions.ActionResult sel = WorldInteractions.selectHotbar(companion, winner.inventorySlot());
                 if (!sel.ok()) {
                     return new FoodSelectResult(Status.FAILED, sel.detail(), InteractionHand.MAIN_HAND, -1, "minecraft:air", 0, false, 0);
                 }
                 return buildFoodResult(companion.getMainHandItem(), companion, InteractionHand.MAIN_HAND);
             }
-        }
-
-        // Check main inventory (9..35) via genuine InventoryMenu SWAP with active hotbar slot
-        for (int slot = 9; slot < 36; slot++) {
-            ItemStack st = inv.items.get(slot);
-            if (isMatchingEdible(st, companion, spec)) {
-                int hotbar = inv.selected;
-                companion.inventoryMenu.clicked(slot, hotbar, ClickType.SWAP, companion);
-                companion.inventoryMenu.broadcastChanges();
-                ItemStack swapped = companion.getMainHandItem();
-                if (isMatchingEdible(swapped, companion, spec)) {
-                    return buildFoodResult(swapped, companion, InteractionHand.MAIN_HAND);
-                }
-                break;
+            int hotbar = inv.selected;
+            companion.inventoryMenu.clicked(winner.inventorySlot(), hotbar, ClickType.SWAP, companion);
+            companion.inventoryMenu.broadcastChanges();
+            ItemStack swapped = companion.getMainHandItem();
+            if (isMatchingEdible(swapped, companion, spec)) {
+                return buildFoodResult(swapped, companion, InteractionHand.MAIN_HAND);
             }
         }
 
@@ -397,8 +483,8 @@ public final class EntityAndSurvivalInteractions {
             return new SleepStartResult(Status.FAILED, "Bed head chunk is unloaded", null);
         }
         BlockPosDto headDto = BlockPosDto.from(headPos);
-        if (accessPolicy.isBlockProtectedForModify(level, BlockPosDto.from(bedPos))
-            || accessPolicy.isBlockProtectedForModify(level, headDto)) {
+        if (accessPolicy.checkContainerAccess(level, BlockPosDto.from(bedPos)) != AccessPolicy.ContainerAccess.ALLOWED
+            || accessPolicy.checkContainerAccess(level, headDto) != AccessPolicy.ContainerAccess.ALLOWED) {
             return new SleepStartResult(Status.PROTECTION_DENIED, "Bed at " + headDto.key() + " is protected", null);
         }
         double dist = headDto.distanceTo(companion.getX(), companion.getEyeY(), companion.getZ());
@@ -483,7 +569,7 @@ public final class EntityAndSurvivalInteractions {
                     BlockState st = chunk.getBlockState(cursor);
                     if (!(st.getBlock() instanceof BedBlock)) continue;
                     BlockPosDto dto = BlockPosDto.from(cursor);
-                    if (accessPolicy.isBlockProtectedForModify(level, dto)) continue;
+                    if (accessPolicy.checkContainerAccess(level, dto) != AccessPolicy.ContainerAccess.ALLOWED) continue;
                     double d = cursor.distSqr(origin);
                     if (d < bestDistSq) {
                         bestDistSq = d;
@@ -524,20 +610,6 @@ public final class EntityAndSurvivalInteractions {
             Status.OK, "", hand, menuSlot,
             PacketEvidenceBus.itemIdOf(stack), stack.getCount(), always, stack.getUseDuration()
         );
-    }
-
-    private static void faceEntity(CompanionPlayer companion, Entity target) {
-        Vec3 eye = companion.getEyePosition();
-        Vec3 aim = target.getBoundingBox().getCenter();
-        double dx = aim.x - eye.x;
-        double dy = aim.y - eye.y;
-        double dz = aim.z - eye.z;
-        double horiz = Math.hypot(dx, dz);
-        float yaw = (float) (Math.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0F;
-        float pitch = (float) (-(Math.atan2(dy, Math.max(0.01, horiz)) * (180.0 / Math.PI)));
-        companion.setYRot(yaw);
-        companion.setYHeadRot(yaw);
-        companion.setXRot(pitch);
     }
 
     private static double distanceEyeToBox(Vec3 eye, AABB box) {

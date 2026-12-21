@@ -15,6 +15,7 @@ import net.minecraft.nbt.ShortTag;
 import net.minecraft.nbt.StringTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundContainerClosePacket;
 import net.minecraft.network.protocol.game.ClientboundContainerSetContentPacket;
@@ -69,6 +70,7 @@ public final class PacketEvidenceBus {
         ContainerOpenEvidence,
         ContainerCloseEvidence,
         BlockUpdateEvidence,
+        BlockEntityUpdateEvidence,
         DeliveryAttributionEvidence,
         PlayerHealthFoodEvidence,
         EntityMountEvidence,
@@ -229,6 +231,20 @@ public final class PacketEvidenceBus {
             @Nullable String dimensionId
         ) {
             this(packetKey, capturedAtTick, pos, blockId, dimensionId, null);
+        }
+        @Override public boolean isContainerSync() { return false; }
+        @Override public boolean isDeliveryAttribution() { return false; }
+    }
+
+    public record BlockEntityUpdateEvidence(
+        String packetKey,
+        long capturedAtTick,
+        BlockPosDto pos,
+        @Nullable String dimensionId,
+        String nbtHash
+    ) implements InboundEvidence {
+        public BlockEntityUpdateEvidence {
+            nbtHash = nbtHash == null ? "" : nbtHash;
         }
         @Override public boolean isContainerSync() { return false; }
         @Override public boolean isDeliveryAttribution() { return false; }
@@ -534,6 +550,11 @@ public final class PacketEvidenceBus {
             String stateSig = state == null ? null : state.toString();
             String key = "block:" + seq.getAndIncrement() + ":" + pos.key();
             publish(new BlockUpdateEvidence(key, currentTick, pos, blockId, dimensionId, stateSig));
+        } else if (packet instanceof ClientboundBlockEntityDataPacket bePkt) {
+            BlockPosDto pos = BlockPosDto.from(bePkt.getPos());
+            String nbtHash = canonicalTagFingerprint(bePkt.getTag());
+            String key = "be:" + seq.getAndIncrement() + ":" + pos.key();
+            publish(new BlockEntityUpdateEvidence(key, currentTick, pos, dimensionId, nbtHash));
         } else if (packet instanceof ClientboundSectionBlocksUpdatePacket secPkt) {
             secPkt.runUpdates((pos, state) -> {
                 BlockPosDto dto = BlockPosDto.from(pos);
