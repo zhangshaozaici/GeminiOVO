@@ -1,1 +1,5 @@
 plugin/skills/play-minecraft/references/*.md text eol=lf
+forge/** text=auto eol=lf
+forge/gradlew.bat text eol=crlf
+forge/gradle/wrapper/gradle-wrapper.jar binary
+forge-acceptance/** text eol=lf

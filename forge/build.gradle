@@ -1,0 +1,220 @@
+plugins {
+    id 'java'
+    id 'org.jetbrains.kotlin.jvm' version "${kotlin_version}"
+    id 'net.minecraftforge.gradle' version '6.0.54'
+    id 'com.gradleup.shadow' version '8.3.6'
+}
+
+version = mod_version
+group = mod_group_id
+
+base {
+    archivesName = "${mod_id}-${minecraft_version}"
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+}
+
+kotlin {
+    jvmToolchain(17)
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+        freeCompilerArgs.addAll(['-Xjsr305=strict'])
+    }
+}
+
+minecraft {
+    mappings channel: mapping_channel, version: mapping_version
+    copyIdeResources = true
+
+    runs {
+        configureEach {
+            workingDirectory project.file('run')
+            property 'forge.logging.markers', 'REGISTRIES'
+            property 'forge.logging.console.level', 'info'
+            mods {
+                "${mod_id}" {
+                    source sourceSets.main
+                }
+            }
+        }
+        server {
+            args '--nogui'
+        }
+    }
+}
+
+configurations {
+    shade
+    implementation.extendsFrom(shade)
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    minecraft "net.minecraftforge:forge:${minecraft_version}-${forge_version}"
+
+    shade "org.jetbrains.kotlin:kotlin-stdlib:${kotlin_version}"
+    shade "org.jetbrains:annotations:24.0.1"
+
+    testImplementation platform('org.junit:junit-bom:5.10.2')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.named('processResources', ProcessResources).configure {
+    var replaceProperties = [
+        minecraft_version      : minecraft_version,
+        minecraft_version_range: minecraft_version_range,
+        forge_version          : forge_version,
+        forge_version_range    : forge_version_range,
+        loader_version_range   : loader_version_range,
+        mod_id                 : mod_id,
+        mod_name               : mod_name,
+        mod_license            : mod_license,
+        mod_version            : mod_version,
+        mod_authors            : mod_authors,
+        mod_description        : mod_description,
+    ]
+    inputs.properties replaceProperties
+    filesMatching(['META-INF/mods.toml', 'pack.mcmeta']) {
+        expand replaceProperties + [project: project]
+    }
+}
+
+tasks.named('jar', Jar).configure {
+    archiveClassifier.set('slim')
+    manifest {
+        attributes([
+            'Specification-Title'     : mod_id,
+            'Specification-Vendor'    : mod_authors,
+            'Specification-Version'   : '1',
+            'Implementation-Title'    : project.name,
+            'Implementation-Version'  : mod_version,
+            'Implementation-Vendor'   : mod_authors,
+            'Implementation-Timestamp': new Date().format("yyyy-MM-dd'T'HH:mm:ssZ"),
+            'GeminiOVO-Kotlin-Version': kotlin_version,
+        ])
+    }
+}
+
+tasks.named('shadowJar', com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar).configure {
+    archiveClassifier.set('')
+    configurations = [project.configurations.shade]
+    relocate 'kotlin.', 'io.github.zhangshaozaici.geminiovo.shaded.kotlin.'
+    relocate 'org.jetbrains.annotations.', 'io.github.zhangshaozaici.geminiovo.shaded.jetbrains.annotations.'
+    exclude 'META-INF/versions/9/module-info.class'
+    exclude 'META-INF/versions/*/module-info.class'
+    exclude 'module-info.class'
+    exclude 'META-INF/*.SF'
+    exclude 'META-INF/*.DSA'
+    exclude 'META-INF/*.RSA'
+    exclude 'META-INF/maven/**'
+    exclude 'META-INF/proguard/**'
+    manifest {
+        attributes([
+            'Specification-Title'     : mod_id,
+            'Specification-Vendor'    : mod_authors,
+            'Specification-Version'   : '1',
+            'Implementation-Title'    : project.name,
+            'Implementation-Version'  : mod_version,
+            'Implementation-Vendor'   : mod_authors,
+            'Implementation-Timestamp': new Date().format("yyyy-MM-dd'T'HH:mm:ssZ"),
+            'GeminiOVO-Kotlin-Version': kotlin_version,
+        ])
+    }
+}
+
+reobf {
+    shadowJar {}
+}
+
+tasks.named('build').configure {
+    dependsOn tasks.named('reobfShadowJar')
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release.set(17)
+}
+
+tasks.named('test', Test).configure {
+    useJUnitPlatform()
+    reports.html.required = false
+    doFirst {
+        def osName = System.getProperty('os.name', '').toLowerCase(Locale.ROOT)
+        def hasNonAsciiPath = projectDir.absolutePath.chars().anyMatch { it >= 128 }
+        def gradleJavaMajor = JavaVersion.current().majorVersion.toInteger()
+        if (osName.contains('win') && hasNonAsciiPath && gradleJavaMajor >= 18) {
+            def jdk17Home = javaToolchains.launcherFor(java.toolchain).get().metadata.installationPath.asFile.absolutePath
+            throw new GradleException(
+                "Gradle daemon is running JDK ${gradleJavaMajor} on a non-ASCII Windows path (${projectDir.absolutePath}), " +
+                "which breaks JUnit test discovery (UTF-8 vs GBK @argfile). " +
+                "Run with JDK 17: \$env:JAVA_HOME = \"${jdk17Home}\""
+            )
+        }
+    }
+    testLogging {
+        events 'failed', 'skipped'
+        exceptionFormat 'full'
+    }
+    afterSuite { suite, result ->
+        if (!suite.parent) {
+            logger.lifecycle("Forge: ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped")
+            if (!result.testCount || result.skippedTestCount) {
+                throw new GradleException('Forge CI requires executable tests with no skipped cases.')
+            }
+        }
+    }
+}
+
+// Verify the reobfuscated distribution, never the slim development JAR.
+def releaseJar = tasks.named('shadowJar').flatMap { it.archiveFile }
+tasks.register('verifyModJar') {
+    group = 'verification'
+    dependsOn 'reobfShadowJar'
+    inputs.file(releaseJar)
+    doLast {
+        def root = mod_group_id.replace('.', '/')
+        new java.util.zip.ZipFile(releaseJar.get().asFile).withCloseable { zip ->
+            ['META-INF/mods.toml', "${root}/runtime/GeminiOVO.class",
+             "${root}/planning/PlanEngine.class", "${root}/shaded/kotlin/jvm/internal/Intrinsics.class"].each { name ->
+                if (!zip.getEntry(name)) throw new GradleException("Missing ${name} in the release JAR")
+            }
+            zip.entries().each { entry ->
+                if (!entry.name.endsWith('.class')) return
+                new DataInputStream(zip.getInputStream(entry)).withCloseable { data ->
+                    if (data.readInt() != (0xCAFEBABE as int)) throw new GradleException("Invalid class: ${entry.name}")
+                    data.readUnsignedShort()
+                    if (data.readUnsignedShort() > 61) throw new GradleException("Requires newer than Java 17: ${entry.name}")
+                }
+            }
+        }
+    }
+}
+
+tasks.named('check') {
+    dependsOn 'verifyModJar'
+    doLast {
+        if (tasks.test.state.noSource) throw new GradleException('Forge CI found no tests.')
+    }
+}
+
+// Explicit opt-in: these tests require a provisioned game installation.
+['liveCheck': 'game', 'dualEnvCheck': 'dual-env'].each { taskName, scenario ->
+    tasks.register(taskName, Exec) {
+        group = 'verification'
+        dependsOn 'verifyModJar'
+        workingDir rootDir.parentFile
+        commandLine 'node', '--test', '--test-reporter=tap', '--test-concurrency=1', "forge-acceptance/cases/${scenario}.test.mjs"
+        doFirst {
+            environment 'GEMINI_OVO_ACCEPTANCE_JAR', releaseJar.get().asFile.absolutePath
+            environment 'GEMINI_OVO_JAVA17', javaToolchains.launcherFor(java.toolchain).get().executablePath.asFile.absolutePath
+        }
+    }
+}
