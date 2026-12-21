@@ -28,7 +28,8 @@ public final class EventCursor {
         "plan_stopped",
         "late_evidence",
         "protection_changed",
-        "owner_nearby"
+        "owner_nearby",
+        "stop_unlocked"
     );
 
     private static final Set<String> PRESERVED_TYPES = Set.of(
@@ -50,9 +51,6 @@ public final class EventCursor {
     );
 
     private static final Set<String> COALESCIBLE_PROGRESS_TYPES = Set.of(
-        "plan_progress",
-        "job_progress",
-        "step_progress",
         "interleave_started",
         "interleave_returned",
         "opportunistic_detour_started",

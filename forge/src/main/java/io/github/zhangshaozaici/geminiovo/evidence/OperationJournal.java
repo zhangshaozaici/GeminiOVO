@@ -537,6 +537,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
     }
 
     private final Map<String, OperationRecord> opsById = new LinkedHashMap<>();
+    private final LinkedHashSet<String> settledOpOrder = new LinkedHashSet<>();
     private final Map<String, List<OperationRecord>> opsByJob = new LinkedHashMap<>();
     private final Map<String, JobAggregate> jobAggregates = new HashMap<>();
     private final Map<String, Integer> evictedBreakBudgetByJob = new HashMap<>();
@@ -613,6 +614,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
                 }
             }
             opsById.clear();
+            settledOpOrder.clear();
             opsByJob.clear();
             jobAggregates.clear();
             evictedBreakBudgetByJob.clear();
@@ -845,8 +847,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
             rec.deficitCount = 0;
             rec.menuClickConfirmed = false;
             rec.menuClickChangedCount = 0;
-            rec.settled = true;
-            rec.settledAtTick = tick;
+            markSettled(rec, tick);
             rec.detail = reason == null ? "" : reason;
             deactivateSync(rec);
             syncOpAggregate(rec);
@@ -1051,6 +1052,9 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
             throw new IllegalArgumentException("beginMenuDeltaOp requires CRAFT, SMELT_LOAD, or SMELT_COLLECT; got " + kind);
         }
         supersedeStoppedSyncOps(kind, menuContainerId, dimensionId, containerPos, containerCluster, menuGeneration, -1, outputItemId, -1, -1, null);
+        if (menuContainerId == 0) {
+            supersedeReconciledUseItemsOnSlots(dimensionId, 0, PLAYER_INVENTORY_MENU_SLOTS);
+        }
         String opId = nextOpId();
         String effItem = (outputItemId == null || outputItemId.isBlank()) ? "minecraft:air" : outputItemId;
         String effCarriedId = (baselineCarriedItemId == null || baselineCarriedItemId.isBlank()) ? "minecraft:air" : baselineCarriedItemId;
@@ -1324,8 +1328,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
             OperationRecord rec = opsById.get(opId);
             if (rec == null) return;
             boolean wasUnknown = isUnknown(rec);
-            rec.settled = true;
-            rec.settledAtTick = tick;
+            markSettled(rec, tick);
             rec.takenCount = 0;
             rec.putCount = 0;
             rec.pendingUnknownCount = 0;
@@ -1352,8 +1355,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
             rec.pendingUnknownCount = 0;
             rec.breakBudgetCounted = false;
             rec.placeBudgetCounted = false;
-            rec.settled = true;
-            rec.settledAtTick = tick;
+            markSettled(rec, tick);
             rec.detail = reason == null ? "" : reason;
             deactivateSync(rec);
             syncOpAggregate(rec);
@@ -1377,8 +1379,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
                 rec.detail = reason;
             }
             if (rec.effects != EffectsState.UNKNOWN) {
-                rec.settled = true;
-                rec.settledAtTick = tick;
+                markSettled(rec, tick);
                 deactivateSync(rec);
                 evictSettledOpsIfNeeded();
             }
@@ -1461,8 +1462,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
                             deactivateSync(rec);
                         }
                     } else {
-                        rec.settled = true;
-                        rec.settledAtTick = tick;
+                        markSettled(rec, tick);
                         rec.effects = EffectsState.NONE;
                         rec.pendingUnknownCount = 0;
                         rec.breakBudgetCounted = false;
@@ -1517,8 +1517,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
                 rec.detail = reason;
             }
             if (rec.effects != EffectsState.UNKNOWN || rec.pendingUnknownCount <= 0) {
-                rec.settled = true;
-                rec.settledAtTick = tick;
+                markSettled(rec, tick);
                 deactivateSync(rec);
                 evictSettledOpsIfNeeded();
             }
@@ -1538,8 +1537,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
             if (rec.stoppedAtTick < 0L) {
                 rec.stoppedAtTick = tick;
             }
-            rec.settled = true;
-            rec.settledAtTick = tick;
+            markSettled(rec, tick);
             rec.deficitCount = Math.max(0, rec.requestedCount - rec.deliveredCount);
             if (missingProof) {
                 rec.effects = EffectsState.UNKNOWN;
@@ -1814,6 +1812,14 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
     }
 
     public synchronized List<CompanionStore.UnresolvedOpRecord> exportUnresolvedRecords() {
+        return exportUnresolvedRecords(false);
+    }
+
+    public synchronized List<CompanionStore.UnresolvedOpRecord> exportLiveBlockedUnresolvedRecords() {
+        return exportUnresolvedRecords(true);
+    }
+
+    private List<CompanionStore.UnresolvedOpRecord> exportUnresolvedRecords(boolean liveBlockedOnly) {
         List<CompanionStore.UnresolvedOpRecord> out = new ArrayList<>();
         Set<String> seenKeys = new HashSet<>();
         for (RestoredEntry entry : restoredUnresolvedOps) {
@@ -1823,7 +1829,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
             }
         }
         for (OperationRecord rec : opsById.values()) {
-            if (!isUnknown(rec)) continue;
+            if (liveBlockedOnly ? !isLiveBlocked(rec) : !isUnknown(rec)) continue;
             CompanionStore.UnresolvedOpRecord exported = new CompanionStore.UnresolvedOpRecord(
                 rec.opId,
                 rec.jobId,
@@ -1871,8 +1877,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
                     rec.deficitCount = Math.max(0, rec.requestedCount - rec.droppedCount);
                     rec.effects = EffectsState.CONFIRMED;
                     rec.evidenceSource = EvidenceSource.SERVER_INBOUND_PACKET;
-                    rec.settled = true;
-                    rec.settledAtTick = currentTick;
+                    markSettled(rec, currentTick);
                     rec.detail = "Confirmed drop of " + rec.droppedCount + " " + rec.itemId;
                     deactivateSync(rec);
                     if (rec.stoppedOrExpired && !rec.lateEvidenceApplied) {
@@ -1964,7 +1969,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
                 if (hasExplicitOp && !ev.sourceOpId().equals(rec.opId)) {
                     continue;
                 }
-                if (hasExplicitPos && (rec.kind != OpKind.USE_BLOCK || rec.containerPos == null || !ev.sourcePos().equals(rec.containerPos))) {
+                if (hasExplicitPos && !hasExplicitEntity && (rec.kind != OpKind.USE_BLOCK || rec.containerPos == null || !ev.sourcePos().equals(rec.containerPos))) {
                     continue;
                 }
                 if (hasExplicitEntity && (rec.kind != OpKind.USE_ENTITY || rec.targetEntityId != ev.sourceEntityId())) {
@@ -2012,8 +2017,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
         rec.evidenceSource = EvidenceSource.SERVER_INBOUND_PACKET;
         rec.pendingUnknownCount = 0;
         rec.deficitCount = 0;
-        rec.settled = true;
-        rec.settledAtTick = ev.capturedAtTick();
+        markSettled(rec, ev.capturedAtTick());
         rec.detail = "Confirmed " + rec.kind.wire() + " opened containerId=" + ev.containerId() + " (menuGen=" + ev.menuGeneration() + ")";
         deactivateSync(rec);
         if (rec.stoppedOrExpired && !rec.lateEvidenceApplied) {
@@ -2449,8 +2453,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
             rec.deficitCount = 0;
             rec.effects = EffectsState.CONFIRMED;
             rec.evidenceSource = EvidenceSource.SERVER_INBOUND_PACKET;
-            rec.settled = true;
-            rec.settledAtTick = tick;
+            markSettled(rec, tick);
             rec.detail = "Confirmed drop of " + rec.droppedCount + " " + rec.itemId;
             deactivateSync(rec);
             if (rec.stoppedOrExpired && !rec.lateEvidenceApplied) {
@@ -2551,8 +2554,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
         rec.effects = EffectsState.CONFIRMED;
         rec.evidenceSource = EvidenceSource.SERVER_INBOUND_PACKET;
         rec.thirdPartyInterference = false;
-        rec.settled = true;
-        rec.settledAtTick = tick;
+        markSettled(rec, tick);
         rec.detail = (isTake ? "Confirmed " : "Confirmed put of ") + confirmed + " " + rec.itemId + " via server inbound sync";
         deactivateSync(rec);
         if (rec.stoppedOrExpired && !rec.lateEvidenceApplied) {
@@ -2591,8 +2593,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
             rec.pendingUnknownCount = 0;
             rec.effects = EffectsState.CONFIRMED;
             rec.evidenceSource = EvidenceSource.SERVER_INBOUND_PACKET;
-            rec.settled = true;
-            rec.settledAtTick = ev.capturedAtTick();
+            markSettled(rec, ev.capturedAtTick());
             rec.detail = "Confirmed delivery of " + rec.deliveredCount + " " + rec.itemId + " into bound owner inventory";
             deactivateSync(rec);
         } else {
@@ -2600,8 +2601,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
             rec.pendingUnknownCount = remaining;
             if (wasLate && remaining == 0 && rec.deliveredCount > 0) {
                 rec.effects = EffectsState.CONFIRMED;
-                rec.settled = true;
-                rec.settledAtTick = ev.capturedAtTick();
+                markSettled(rec, ev.capturedAtTick());
                 deactivateSync(rec);
             } else {
                 rec.effects = EffectsState.UNKNOWN;
@@ -2828,8 +2828,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
             rec.evidenceSource = EvidenceSource.SERVER_INBOUND_PACKET;
             rec.pendingUnknownCount = 0;
             rec.deficitCount = 0;
-            rec.settled = true;
-            rec.settledAtTick = ev.capturedAtTick();
+            markSettled(rec, ev.capturedAtTick());
             rec.detail = budgetTag + "Confirmed " + rec.kind.wire() + " at " + ev.pos().key() + " -> " + ev.blockId();
             deactivateSync(rec);
             if (rec.stoppedOrExpired && !rec.lateEvidenceApplied) {
@@ -2916,8 +2915,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
                 rec.thirdPartyInterference = false;
                 rec.pendingUnknownCount = 0;
                 rec.deficitCount = 0;
-                rec.settled = true;
-                rec.settledAtTick = tick;
+                markSettled(rec, tick);
                 rec.detail = "Confirmed " + rec.kind.wire() + " (" + expectedCount + " slot/cursor changes via inbound sync)";
                 deactivateSync(rec);
                 if (rec.stoppedOrExpired && !rec.lateEvidenceApplied) {
@@ -2960,8 +2958,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
             rec.evidenceSource = EvidenceSource.SERVER_INBOUND_PACKET;
             rec.pendingUnknownCount = 0;
             rec.deficitCount = 0;
-            rec.settled = true;
-            rec.settledAtTick = tick;
+            markSettled(rec, tick);
             rec.detail = "Confirmed " + rec.kind.wire() + " (" + changedCount + " observed slot/cursor changes)";
             deactivateSync(rec);
             if (rec.stoppedOrExpired && !rec.lateEvidenceApplied) {
@@ -3018,8 +3015,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
         rec.evidenceSource = EvidenceSource.SERVER_INBOUND_PACKET;
         rec.pendingUnknownCount = 0;
         rec.deficitCount = 0;
-        rec.settled = true;
-        rec.settledAtTick = tick;
+        markSettled(rec, tick);
         rec.detail = "Confirmed " + rec.kind.wire() + " slot_delta=" + deltaKind + " slot " + obs.slot()
             + ": " + deltaText + " (world_effect=unverified)";
         if (rec.lastAppliedSlotPacketKey != null) {
@@ -3086,8 +3082,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
         rec.evidenceSource = EvidenceSource.SERVER_INBOUND_PACKET;
         rec.pendingUnknownCount = 0;
         rec.deficitCount = 0;
-        rec.settled = true;
-        rec.settledAtTick = tick;
+        markSettled(rec, tick);
         rec.detail = "Confirmed eat " + rec.useItemBaselineItemId + " (food " + rec.baselineFood + "->" + rec.observedFood
             + ", health " + rec.baselineHealth + "->" + rec.observedHealth + ")";
         if (rec.lastAppliedSlotPacketKey != null) {
@@ -3149,8 +3144,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
                 rec.evidenceSource = EvidenceSource.SERVER_INBOUND_PACKET;
                 rec.pendingUnknownCount = 0;
                 rec.deficitCount = 0;
-                rec.settled = true;
-                rec.settledAtTick = ev.capturedAtTick();
+                markSettled(rec, ev.capturedAtTick());
                 rec.detail = "Confirmed attack_entity damage on entityId=" + rec.targetEntityId;
                 deactivateSync(rec);
                 if (rec.stoppedOrExpired && !rec.lateEvidenceApplied) {
@@ -3173,8 +3167,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
                 rec.evidenceSource = EvidenceSource.SERVER_INBOUND_PACKET;
                 rec.pendingUnknownCount = 0;
                 rec.deficitCount = 0;
-                rec.settled = true;
-                rec.settledAtTick = ev.capturedAtTick();
+                markSettled(rec, ev.capturedAtTick());
                 rec.detail = "Confirmed use_entity via " + ev.eventKind() + " on entityId=" + rec.targetEntityId;
                 deactivateSync(rec);
                 if (rec.stoppedOrExpired && !rec.lateEvidenceApplied) {
@@ -3219,8 +3212,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
             rec.evidenceSource = EvidenceSource.SERVER_INBOUND_PACKET;
             rec.pendingUnknownCount = 0;
             rec.deficitCount = 0;
-            rec.settled = true;
-            rec.settledAtTick = ev.capturedAtTick();
+            markSettled(rec, ev.capturedAtTick());
             rec.detail = "Confirmed sleep for companionEntityId=" + rec.companionEntityId
                 + (rec.containerPos != null ? " at " + rec.containerPos.key() : "");
             deactivateSync(rec);
@@ -3267,8 +3259,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
             rec.evidenceSource = EvidenceSource.SERVER_INBOUND_PACKET;
             rec.pendingUnknownCount = 0;
             rec.deficitCount = 0;
-            rec.settled = true;
-            rec.settledAtTick = ev.capturedAtTick();
+            markSettled(rec, ev.capturedAtTick());
             rec.detail = "Confirmed " + rec.kind.wire() + " vehicleEntityId=" + rec.targetEntityId
                 + " passenger=" + isPassenger;
             deactivateSync(rec);
@@ -3407,6 +3398,21 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
         return evMenuGen == 0L;
     }
 
+    private static final Set<Integer> PLAYER_INVENTORY_MENU_SLOTS;
+    static {
+        LinkedHashSet<Integer> slots = new LinkedHashSet<>();
+        for (int slot = 9; slot <= 45; slot++) {
+            slots.add(slot);
+        }
+        PLAYER_INVENTORY_MENU_SLOTS = Collections.unmodifiableSet(slots);
+    }
+
+    private void markSettled(OperationRecord rec, long tick) {
+        rec.settled = true;
+        rec.settledAtTick = tick;
+        settledOpOrder.add(rec.opId);
+    }
+
     private void evictSettledOpsIfNeeded() {
         if (opsById.size() <= MAX_RETAINED_SETTLED_OPS) return;
         Set<String> protectedJobs = new HashSet<>();
@@ -3424,11 +3430,17 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
         }
         if (evictableCount <= MAX_RETAINED_SETTLED_OPS) return;
         int toEvict = evictableCount - MAX_RETAINED_SETTLED_OPS;
-        Iterator<Map.Entry<String, OperationRecord>> it = opsById.entrySet().iterator();
+        Iterator<String> it = settledOpOrder.iterator();
         while (it.hasNext() && toEvict > 0) {
-            OperationRecord rec = it.next().getValue();
+            String opId = it.next();
+            OperationRecord rec = opsById.get(opId);
+            if (rec == null) {
+                it.remove();
+                continue;
+            }
             if (protectedJobs.contains(rec.jobId)) continue;
             it.remove();
+            opsById.remove(opId);
             if (rec.breakBudgetCounted) {
                 evictedBreakBudgetByJob.merge(rec.jobId, 1, Integer::sum);
             }
@@ -3448,7 +3460,7 @@ public final class OperationJournal implements PacketEvidenceBus.Listener {
         }
     }
 
-    private void supersedeReconciledUseItemsOnSlots(
+    public synchronized void supersedeReconciledUseItemsOnSlots(
         @Nullable String dimensionId,
         int menuContainerId,
         Set<Integer> mutatedSlots

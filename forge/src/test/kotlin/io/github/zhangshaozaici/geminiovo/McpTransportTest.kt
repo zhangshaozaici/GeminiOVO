@@ -425,7 +425,18 @@ class McpTransportTest {
                     val waitS = if (args.has("wait_s")) args.get("wait_s").asDouble else 0.0
                     val mode = if (args.has("wait_mode")) args.get("wait_mode").asString else "immediate"
                     val res = cursor.poll(after, waitS, mode)
-                    return mapOf("ok" to true, "cursor" to res.cursor, "events" to res.events)
+                    val out = linkedMapOf<String, Any>(
+                        "ok" to true,
+                        "cursor" to res.cursor,
+                        "events" to res.events,
+                        "resync_required" to res.resyncRequired,
+                        "earliest_seq" to res.earliestSeq,
+                        "long_poll_busy" to res.longPollBusy
+                    )
+                    if (res.retryAfterMs > 0L) {
+                        out["retry_after_ms"] = res.retryAfterMs
+                    }
+                    return out
                 }
                 return mapOf("ok" to true, "tool" to toolName)
             }
@@ -493,7 +504,7 @@ class McpTransportTest {
     fun `event cursor overflow from cursor 0 sets resync_required with earliest retained seq and preserves events when busy`() {
         val cursor = EventCursor()
         for (i in 1..512) {
-            cursor.publish("plan_progress", i.toLong(), mapOf("job_id" to "j1", "step" to i))
+            cursor.publish("self_rescue", i.toLong(), mapOf("job_id" to "j1", "step" to i))
         }
         val exactFill = cursor.poll(0L, 0.0, "immediate")
         assertFalse(exactFill.resyncRequired)
@@ -502,7 +513,7 @@ class McpTransportTest {
         assertEquals(512L, exactFill.cursor)
 
         for (i in 513..520) {
-            cursor.publish("plan_progress", i.toLong(), mapOf("job_id" to "j1", "step" to i))
+            cursor.publish("self_rescue", i.toLong(), mapOf("job_id" to "j1", "step" to i))
         }
         val overflowFromZero = cursor.poll(0L, 0.0, "immediate")
         assertTrue(overflowFromZero.resyncRequired)
@@ -536,7 +547,7 @@ class McpTransportTest {
         // Busy backoff retains valid caller cursor so undelivered routine events are never skipped
         val fresh = EventCursor()
         for (i in 1..5) {
-            fresh.publish("plan_progress", i.toLong(), mapOf("job_id" to "j1", "step" to i))
+            fresh.publish("self_rescue", i.toLong(), mapOf("job_id" to "j1", "step" to i))
         }
         val busy = fresh.busyResult(2L)
         assertTrue(busy.longPollBusy)
@@ -549,9 +560,9 @@ class McpTransportTest {
     @Test
     fun `event cursor summary mode coalesces routine progress per job while preserving critical and unknown events`() {
         val cursor = EventCursor()
-        cursor.publish("plan_progress", 1L, mapOf("job_id" to "j1", "done" to 1))
+        cursor.publish("self_rescue", 1L, mapOf("job_id" to "j1", "done" to 1))
         cursor.publish("owner_chat", 2L, mapOf("text" to "hi"))
-        cursor.publish("plan_progress", 3L, mapOf("job_id" to "j1", "effects" to "unknown"))
+        cursor.publish("self_rescue", 3L, mapOf("job_id" to "j1", "effects" to "unknown"))
         cursor.publish("plan_stopped", 4L, mapOf("job_id" to "j1"))
         cursor.publish("protection_changed", 5L, mapOf("action" to "set_zone"))
         cursor.publish("plan_paused", 6L, mapOf("job_id" to "j1"))
@@ -560,9 +571,9 @@ class McpTransportTest {
         cursor.publish("companion_hurt", 9L, mapOf("amount" to 2.0))
         cursor.publish("companion_died", 10L, mapOf("source" to "fall"))
         cursor.publish("custom_decision_event", 11L, mapOf("job_id" to "j1"))
-        cursor.publish("plan_progress", 12L, mapOf("job_id" to "j2", "done" to 1))
-        cursor.publish("plan_progress", 13L, mapOf("job_id" to "j1", "done" to 2))
-        cursor.publish("plan_progress", 14L, mapOf("job_id" to "j1", "done" to 3))
+        cursor.publish("self_rescue", 12L, mapOf("job_id" to "j2", "done" to 1))
+        cursor.publish("self_rescue", 13L, mapOf("job_id" to "j1", "done" to 2))
+        cursor.publish("self_rescue", 14L, mapOf("job_id" to "j1", "done" to 3))
 
         val full = cursor.poll(0L, 0.0, "immediate")
         assertEquals(14, full.events.size)
@@ -572,6 +583,53 @@ class McpTransportTest {
         val seqs = summary.events.map { (it["seq"] as Number).toLong() }
         assertEquals(listOf(2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L, 11L, 12L, 14L), seqs)
         assertEquals(14L, summary.cursor)
+    }
+
+    @Test
+    fun `event cursor ready and resync polls bypass busy gate and stop_unlocked wakes attention poll`() {
+        val cursor = EventCursor(2)
+        cursor.publish("self_rescue", 1L, mapOf("job_id" to "j1", "phase" to "swim"))
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val blockers = (1..2).map {
+                pool.submit<EventCursor.PollResult> { cursor.poll(1L, 0.6, "attention") }
+            }
+            Thread.sleep(60)
+
+            // Ready immediate poll (seq 1 already present) must NOT hit long_poll_busy
+            val tReady = System.nanoTime()
+            val readyRes = cursor.poll(0L, 2.0, "immediate")
+            val readyMs = (System.nanoTime() - tReady) / 1_000_000.0
+            assertFalse(readyRes.longPollBusy)
+            assertEquals(1, readyRes.events.size)
+            assertTrue(readyMs < 200.0, "Ready poll must bypass busy gate: ${readyMs}ms")
+
+            // Resync-required attention poll must NOT hit long_poll_busy
+            val tResync = System.nanoTime()
+            val resyncRes = cursor.poll(999L, 2.0, "attention")
+            val resyncMs = (System.nanoTime() - tResync) / 1_000_000.0
+            assertTrue(resyncRes.resyncRequired)
+            assertFalse(resyncRes.longPollBusy)
+            assertTrue(resyncMs < 200.0, "Resync poll must bypass busy gate: ${resyncMs}ms")
+
+            // Unready blocking poll hits long_poll_busy immediately while both permits are held
+            val busyRes = cursor.poll(1L, 2.0, "attention")
+            assertTrue(busyRes.longPollBusy)
+            assertEquals(EventCursor.DEFAULT_RETRY_AFTER_MS, busyRes.retryAfterMs)
+
+            // Publishing stop_unlocked wakes both attention waiters promptly
+            val tWake = System.nanoTime()
+            cursor.publish("stop_unlocked", 2L, mapOf("source" to "owner_chat"))
+            val woken = blockers.map { it.get(1, TimeUnit.SECONDS) }
+            val wakeMs = (System.nanoTime() - tWake) / 1_000_000.0
+            assertTrue(wakeMs < 400.0, "stop_unlocked must wake attention polls immediately: ${wakeMs}ms")
+            woken.forEach {
+                assertFalse(it.longPollBusy)
+                assertTrue(it.events.any { ev -> ev["type"] == "stop_unlocked" })
+            }
+        } finally {
+            pool.shutdownNow()
+        }
     }
 
     @Test

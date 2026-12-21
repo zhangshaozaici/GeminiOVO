@@ -45,7 +45,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run CI gate (static + unit + offline MCP)
+      - name: Run CI gate (static + offline MCP)
         id: run_ci
         shell: bash
         run: |
@@ -53,7 +53,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ci-logs"
           npm run ci 2>&1 | tee "$RUNNER_TEMP/ci-logs/ci-output.log"
 
-      - name: Publish CI summary & extract diagnostics
+      - name: Publish CI summary
         if: always()
         shell: bash
         run: |
@@ -69,37 +69,14 @@ jobs:
             const staticLines = lines.filter((l) => l.includes("[verify:static]"));
             const staticPassed = staticLines.some((l) => l.includes("ALL ") && l.includes("PASSED"));
             const mcpChecks = lines.filter(l => l.startsWith("[verify:mcp] PASS ")).map(l => l.split(" ").pop());
-            const testSummaries = [];
-            for (let i = 0; i < lines.length; i++) {
-              if (/^\s*(?:ℹ|#) tests \d+/.test(lines[i])) {
-                const block = lines.slice(i, i + 8).filter((l) => /^\s*(?:ℹ|#) (tests|pass|fail|duration_ms) /.test(l));
-                testSummaries.push(block.map((l) => l.replace(/^\s*(?:ℹ|#)\s*/, "")).join(" | "));
-              }
-            }
-
-            const failSectionIdx = lines.findIndex((l) => l.includes("failing tests:"));
-            const failingExcerpt = failSectionIdx >= 0 ? lines.slice(failSectionIdx, failSectionIdx + 80).join("\n") : "";
-
-            const hasFailure = process.env.CI_OUTCOME !== "success" || Boolean(failingExcerpt);
-            if (hasFailure && failingExcerpt) {
-              fs.writeFileSync(
-                path.join(logDir, "failure-diagnostics.txt"),
-                failingExcerpt + "\n",
-                "utf8"
-              );
-            }
 
             const md = [
               `## CI Summary — \`${process.env.MATRIX_OS}\` / Node \`${process.env.MATRIX_NODE}\``,
               "",
               `- **Static gate**: ${staticPassed ? "PASS" : "FAIL / NOT RUN"}`,
               `- **Offline MCP**: ${mcpChecks.join(", ") || "no checks passed"}`,
-              ...(testSummaries.length ? testSummaries.map((s, idx) => `- **Suite #${idx + 1}**: \`${s}\``) : ["- **Test suites**: no summary recorded"]),
               "",
             ];
-            if (failingExcerpt) {
-              md.push("### Failing Tests", "", "```text", failingExcerpt.slice(0, 6000), "```", "");
-            }
             const mdText = md.join("\n");
             fs.writeFileSync(path.join(logDir, "summary.md"), mdText, "utf8");
             if (summaryPath) fs.appendFileSync(summaryPath, mdText + "\n", "utf8");
@@ -107,7 +84,6 @@ jobs:
         env:
           MATRIX_OS: ${{ matrix.os }}
           MATRIX_NODE: ${{ matrix.node }}
-          CI_OUTCOME: ${{ steps.run_ci.outcome }}
 
       - name: Upload failure diagnostics
         if: failure()

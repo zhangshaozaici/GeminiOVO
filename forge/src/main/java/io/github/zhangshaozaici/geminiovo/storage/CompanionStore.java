@@ -750,7 +750,7 @@ public final class CompanionStore extends SavedData {
 
     public boolean syncProtectionsFrom(AccessPolicy policy) {
         if (writeBlockedByUnknownSchema) return false;
-        var nextChests = List.copyOf(policy.listPrivateChestsWithDimension());
+        var nextChests = new LinkedHashSet<>(policy.listPrivateChestsWithDimension());
         var nextZones = List.copyOf(policy.listZones());
         if (this.privateChests.equals(nextChests) && this.zones.equals(nextZones)) {
             return false;

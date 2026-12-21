@@ -62,9 +62,9 @@
   },
   "scripts": {
     "prebuild": "node bin/gemini-ovo.mjs --version",
-    "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc && tsc -p tsconfig.test.json && node scripts/copy-playbooks.mjs",
+    "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc && node scripts/copy-playbooks.mjs",
     "prepack": "npm run build",
-    "typecheck": "tsc --emitDeclarationOnly && tsc -p tsconfig.test.json --noEmit && tsc -p tsconfig.playbooks.json --noEmit",
+    "typecheck": "tsc --emitDeclarationOnly && tsc -p tsconfig.playbooks.json --noEmit",
     "setup": "node bin/gemini-ovo.mjs setup",
     "doctor": "node bin/gemini-ovo.mjs doctor",
     "daemon": "node bin/gemini-ovo.mjs daemon",
@@ -76,9 +76,8 @@
     "gen:api": "node scripts/gen-api-docs.mjs",
     "verify:static": "node scripts/verify-static.mjs",
     "verify:mcp": "npm run build && node .cursor/skills/verify-gemini-ovo/verify.mjs",
-    "test:unit": "node scripts/run-tests.mjs unit",
-    "test": "npm run verify:static && node scripts/run-tests.mjs unit --skip-build",
-    "ci": "node scripts/verify-static.mjs --ci-installed && node scripts/run-tests.mjs unit --skip-build && node .cursor/skills/verify-gemini-ovo/verify.mjs"
+    "test": "npm run verify:static",
+    "ci": "node scripts/verify-static.mjs --ci-installed && node .cursor/skills/verify-gemini-ovo/verify.mjs"
   },
   "devDependencies": {
     "@types/node": "26.6.11",

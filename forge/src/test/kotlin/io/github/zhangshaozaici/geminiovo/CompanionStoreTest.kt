@@ -525,4 +525,17 @@ class CompanionStoreTest {
         assertTrue(reloadedPolicy.isBlockProtectedForModify("minecraft:the_nether", BlockPosDto(2, 52, 2)))
         assertEquals(listOf(mem), reloaded.listEnvironmentMemories())
     }
+
+    @Test
+    fun `syncProtectionsFrom returns false and avoids dirty marking on identical Set protections`() {
+        val policy = AccessPolicy()
+        policy.setPrivateChest("minecraft:overworld", BlockPosDto(2, 64, 3))
+        policy.setZone("base", "minecraft:overworld", BlockPosDto(0, 60, 0), BlockPosDto(4, 70, 4))
+
+        val store = CompanionStore()
+        assertTrue(store.syncProtectionsFrom(policy))
+        store.setDirty(false)
+        assertFalse(store.syncProtectionsFrom(policy), "Identical protections must compare Set vs Set and skip dirtying")
+        assertFalse(store.isDirty)
+    }
 }

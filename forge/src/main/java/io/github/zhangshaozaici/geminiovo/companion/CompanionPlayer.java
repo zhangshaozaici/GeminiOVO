@@ -169,8 +169,7 @@ public final class CompanionPlayer extends ServerPlayer {
             this.mountedSteerRight = steerRight;
             this.mountedJump = jump;
         }
-        this.setYRot(yaw);
-        this.setYHeadRot(yaw);
+        this.stepFacingToward(yaw, this.getXRot(), FacingOwner.MOVEMENT);
     }
 
     public boolean hasMountedIntent() {
@@ -341,6 +340,9 @@ public final class CompanionPlayer extends ServerPlayer {
         boolean climbDown,
         boolean swimUp
     ) {
+        if (this.isPassenger() || this.hasMountedInput) {
+            clearMountedIntent();
+        }
         this.desiredVelX = vx;
         this.desiredVelZ = vz;
         this.wantsJump = jump;
@@ -505,6 +507,9 @@ public final class CompanionPlayer extends ServerPlayer {
             this.setDeltaMovement(Vec3.ZERO);
             applyWalkGaitFromDisplacement(0.0, 0.0);
             return;
+        }
+        if (this.hasMountedInput) {
+            clearMountedIntent();
         }
 
         double vx = hasMovementInput ? desiredVelX : 0.0;

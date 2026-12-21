@@ -811,7 +811,10 @@ public final class ActionControl {
         PauseReason pauseReason,
         String detail,
         boolean resumable,
-        String rule
+        String rule,
+        @Nullable CompanionPlayer companion,
+        long currentTick,
+        @Nullable ServerLevel level
     ) {
         PlanState baseState = isBoundedHandoffDispatch ? postTickState : curState;
         int adjustedActions = isBoundedHandoffDispatch
@@ -834,12 +837,11 @@ public final class ActionControl {
             baseState.getLoopIterations(),
             resumable,
             null,
-            resumable ? baseState.getStepIndex() : -1,
+            -1,
             rule
         );
         syncDedup(entry);
         entry.settledAtMs = System.currentTimeMillis();
-        activeJobId = null;
         if (resumable && status == JobStatus.PAUSED) {
             if (!pausedWaitingJobIds.contains(entry.jobId)) {
                 pausedWaitingJobIds.addLast(entry.jobId);
@@ -856,6 +858,28 @@ public final class ActionControl {
         ev.put("resumable", resumable && status == JobStatus.PAUSED);
         ev.put("terminal", status.isTerminal());
         eventPublisher.publish(eventType, ev);
+        releaseActiveJobOrReturnFromInterleave(entry, companion, "interleaved_dispatch_blocked", currentTick, level);
+    }
+
+    private void releaseActiveJobOrReturnFromInterleave(
+        JobEntry entry,
+        @Nullable CompanionPlayer companion,
+        String reason,
+        long currentTick,
+        @Nullable ServerLevel level
+    ) {
+        if (activeInterleave != null && entry.jobId.equals(activeInterleave.getInterleavedJobId())) {
+            JobEntry primaryEntry = jobsById.get(activeInterleave.getPrimaryJobId());
+            if (primaryEntry != null && !stopped) {
+                returnFromInterleave(primaryEntry, entry, companion, reason, currentTick, level);
+            } else {
+                InterleaveScheduler.releaseInterleavedReservations(activeInterleave, reservationLedger);
+                activeInterleave = null;
+                activeJobId = null;
+            }
+        } else {
+            activeJobId = null;
+        }
     }
 
     public void clearForArenaReset(@Nullable CompanionPlayer companion) {
@@ -1041,6 +1065,36 @@ public final class ActionControl {
                             final JobEntry yieldingPrev = prev;
                             UnresolvedDependencyGuard.GuardResult handoff = tryAcquireAndHandover(
                                 entry, steps, false, level, companion, openPos, unresolved, null, null, () -> {
+                                    if (activeInterleave != null && yieldingPrev.jobId.equals(activeInterleave.getInterleavedJobId())) {
+                                        ActiveInterleave binding = this.activeInterleave;
+                                        JobEntry primaryEntry = jobsById.get(binding.getPrimaryJobId());
+                                        if (primaryEntry != null) {
+                                            returnFromInterleave(primaryEntry, yieldingPrev, companion, "preempted", -1L, level);
+                                            if (!primaryEntry.state.getStatus().isSettled()) {
+                                                if (!preemptedJobIds.contains(primaryEntry.jobId)) {
+                                                    preemptedJobIds.addFirst(primaryEntry.jobId);
+                                                }
+                                                updateQueueBlockState(primaryEntry, QUEUED_REASON_BUSY, List.of(), NEXT_ACTION_WAIT_TURN, true);
+                                            }
+                                        } else {
+                                            this.activeInterleave = null;
+                                            cleanupStepTransition(TransitionKind.YIELD, companion);
+                                            if (canCloseOpenContainer(yieldingPrev.jobId, level, companion)) {
+                                                executor.closeOpenContainer(companion);
+                                            }
+                                            InterleaveScheduler.releaseInterleavedReservations(binding, reservationLedger);
+                                            if (!yieldingPrev.state.getStatus().isSettled()) {
+                                                yieldInterleavedEntryToQueue(
+                                                    yieldingPrev, "Yielded for preempting job " + jobId, "yield_preempt"
+                                                );
+                                            }
+                                        }
+                                        activeJobId = jobId;
+                                        lastExecStatus = StepExecutionStatus.IDLE;
+                                        lastExecDetail = "";
+                                        lastExecOpId = null;
+                                        return;
+                                    }
                                     cleanupStepTransition(TransitionKind.YIELD, companion);
                                     if (canCloseOpenContainer(yieldingPrev.jobId, level, companion)) {
                                         executor.closeOpenContainer(companion);
@@ -1579,7 +1633,8 @@ public final class ActionControl {
             return false;
         }
         String type = prev.state.getSteps().get(idx).type();
-        return "transfer_item".equals(type) || "drop_item".equals(type) || "deliver_to_owner".equals(type);
+        ActionRegistry.ActionSpec spec = ActionRegistry.get(type);
+        return spec != null && spec.unsafeToPreempt();
     }
 
     void promoteNextEligibleJob() {
@@ -1644,6 +1699,7 @@ public final class ActionControl {
             if (handoff.allowed()) {
                 return true;
             }
+            reservationLedger.release(next.jobId);
             updateQueueBlockState(next, QUEUED_REASON_BLOCKED_UNRESOLVED, handoff.blockingOpIds(), NEXT_ACTION_WAIT_EVIDENCE, true);
         }
         return false;
@@ -1767,6 +1823,16 @@ public final class ActionControl {
                     );
                     if (!otherGuard.allowed()) {
                         String deferredId = entry.jobId;
+                        if (activeInterleave != null && deferredId.equals(activeInterleave.getInterleavedJobId())) {
+                            JobEntry primaryEntry = jobsById.get(activeInterleave.getPrimaryJobId());
+                            if (primaryEntry != null) {
+                                returnFromInterleave(primaryEntry, entry, companion, "interleaved_blocked_unresolved", currentTick, level);
+                                updateQueueBlockState(entry, QUEUED_REASON_BLOCKED_UNRESOLVED, otherGuard.blockingOpIds(), NEXT_ACTION_WAIT_EVIDENCE, true);
+                                return;
+                            }
+                            InterleaveScheduler.releaseInterleavedReservations(activeInterleave, reservationLedger);
+                            activeInterleave = null;
+                        }
                         activeJobId = null;
                         lastExecStatus = StepExecutionStatus.IDLE;
                         lastExecDetail = "";
@@ -1801,7 +1867,6 @@ public final class ActionControl {
                         syncDedup(entry);
                         reservationLedger.release(entry.jobId);
                         entry.settledAtMs = System.currentTimeMillis();
-                        activeJobId = null;
                         lastExecStatus = StepExecutionStatus.IDLE;
                         lastExecDetail = "";
                         lastExecOpId = null;
@@ -1813,6 +1878,7 @@ public final class ActionControl {
                         pauseEv.put("resumable", false);
                         pauseEv.put("terminal", false);
                         eventPublisher.publish("plan_paused", pauseEv);
+                        releaseActiveJobOrReturnFromInterleave(entry, companion, "interleaved_own_unresolved_pause", currentTick, level);
                         return;
                     }
                 }
@@ -1996,6 +2062,7 @@ public final class ActionControl {
                             break;
                         }
                         if ("UNRESOLVED_CONFLICT".equals(handoff.errorCode())) {
+                            reservationLedger.release(chosen.jobId);
                             updateQueueBlockState(chosen, QUEUED_REASON_BLOCKED_UNRESOLVED, handoff.blockingOpIds(), NEXT_ACTION_WAIT_EVIDENCE, true);
                         }
                     }
@@ -2114,7 +2181,8 @@ public final class ActionControl {
                                 entry, curState, entry.state, true,
                                 JobStatus.PAUSED, PauseReason.WORLD_INTERRUPTED,
                                 "Bounded handoff blocked: stop/owner/world precondition failed",
-                                false, "guard_bounded_handoff_context"
+                                false, "guard_bounded_handoff_context",
+                                companion, currentTick, level
                             );
                             return;
                         }
@@ -2124,7 +2192,8 @@ public final class ActionControl {
                                 entry, curState, entry.state, true,
                                 JobStatus.PAUSED, PauseReason.UNKNOWN_EFFECTS,
                                 stepErr != null ? stepErr : "Bounded handoff blocked: missing target",
-                                false, "guard_bounded_handoff_invalid"
+                                false, "guard_bounded_handoff_invalid",
+                                companion, currentTick, level
                             );
                             return;
                         }
@@ -2133,7 +2202,8 @@ public final class ActionControl {
                                 entry, curState, entry.state, true,
                                 JobStatus.BLOCKED, PauseReason.PROTECTION_DENIED,
                                 "Bounded handoff blocked: container access denied for next step",
-                                false, "guard_bounded_handoff_access"
+                                false, "guard_bounded_handoff_access",
+                                companion, currentTick, level
                             );
                             return;
                         }
@@ -2146,7 +2216,8 @@ public final class ActionControl {
                                 entry, curState, entry.state, true,
                                 JobStatus.PAUSED, PauseReason.BUDGET_EXHAUSTED,
                                 "Bounded handoff blocked: budget exhausted for next step",
-                                false, "guard_bounded_handoff_budget"
+                                false, "guard_bounded_handoff_budget",
+                                companion, currentTick, level
                             );
                             return;
                         }
@@ -2162,7 +2233,8 @@ public final class ActionControl {
                         pauseBlockedDispatch(
                             entry, curState, entry.state, isBoundedHandoffDispatch,
                             JobStatus.PAUSED, PauseReason.UNKNOWN_EFFECTS,
-                            handoffGuard.reason(), resumable, "guard_handoff_blocked"
+                            handoffGuard.reason(), resumable, "guard_handoff_blocked",
+                            companion, currentTick, level
                         );
                     } else {
                         if (isBoundedHandoffDispatch) {
@@ -2367,6 +2439,28 @@ public final class ActionControl {
         returnFromInterleave(primaryEntry, interleavedEntry, companion, reason, currentTick, null);
     }
 
+    private void yieldInterleavedEntryToQueue(JobEntry interleavedEntry, String detail, String rule) {
+        interleavedEntry.state = interleavedEntry.state.recordDecision(
+            JobStatus.QUEUED,
+            null,
+            detail,
+            interleavedEntry.state.getStepIndex(),
+            interleavedEntry.state.getCompletedSteps(),
+            interleavedEntry.state.getExecutedActionCount(),
+            interleavedEntry.state.getTicksElapsed(),
+            false,
+            -1L,
+            interleavedEntry.state.getSteps(),
+            interleavedEntry.state.getLoopIterations(),
+            rule
+        );
+        syncDedup(interleavedEntry);
+        if (!queuedJobIds.contains(interleavedEntry.jobId) && !preemptedJobIds.contains(interleavedEntry.jobId)) {
+            queuedJobIds.addFirst(interleavedEntry.jobId);
+        }
+        updateQueueBlockState(interleavedEntry, QUEUED_REASON_BUSY, List.of(), NEXT_ACTION_WAIT_TURN, true);
+    }
+
     private void returnFromInterleave(
         JobEntry primaryEntry,
         JobEntry interleavedEntry,
@@ -2387,10 +2481,11 @@ public final class ActionControl {
         primaryEntry.state = InterleaveScheduler.restorePrimaryState(primaryEntry.state, binding);
         InterleaveScheduler.releaseInterleavedReservations(binding, reservationLedger);
         if (!interleavedEntry.jobId.equals(primaryEntry.jobId) && !interleavedEntry.state.getStatus().isSettled()) {
-            if (!queuedJobIds.contains(interleavedEntry.jobId)) {
-                queuedJobIds.addFirst(interleavedEntry.jobId);
-                updateQueueBlockState(interleavedEntry, QUEUED_REASON_BUSY, List.of(), NEXT_ACTION_WAIT_TURN, true);
-            }
+            yieldInterleavedEntryToQueue(
+                interleavedEntry,
+                "Yielded back to primary job " + primaryEntry.jobId + " (" + reason + ")",
+                "yield_interleave"
+            );
         }
         activeJobId = primaryEntry.jobId;
         updateQueueBlockState(primaryEntry, null, List.of(), null, false);
@@ -2526,6 +2621,7 @@ public final class ActionControl {
                 openPos, unresolved, UnresolvedDependencyGuard.CheckMode.CONTINUE_CONFIRMED_CURSOR, false)
             : UnresolvedDependencyGuard.checkSteps(remaining, entry.jobId, level, accessPolicy, companion, openPos, unresolved);
         if (!guard.allowed()) {
+            reservationLedger.release(entry.jobId);
             updateQueueBlockState(entry, QUEUED_REASON_BLOCKED_UNRESOLVED, guard.blockingOpIds(), NEXT_ACTION_WAIT_EVIDENCE, true);
         } else if (QUEUED_REASON_BLOCKED_UNRESOLVED.equals(entry.queuedReason)) {
             updateQueueBlockState(entry, QUEUED_REASON_BUSY, List.of(), NEXT_ACTION_WAIT_TURN, true);
@@ -2889,7 +2985,7 @@ public final class ActionControl {
 
     private Map<String, Integer> computePendingOutgoingByItem() {
         Map<String, Integer> out = new HashMap<>();
-        for (CompanionStore.UnresolvedOpRecord rec : journal.exportUnresolvedRecords()) {
+        for (CompanionStore.UnresolvedOpRecord rec : journal.exportLiveBlockedUnresolvedRecords()) {
             if (rec.pendingUnknownCount() <= 0) continue;
             if (rec.itemId() == null || rec.itemId().isBlank() || "minecraft:air".equals(rec.itemId())) continue;
             String kind = rec.kind() == null ? "" : rec.kind().toLowerCase(Locale.ROOT);

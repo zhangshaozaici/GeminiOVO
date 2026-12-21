@@ -1186,4 +1186,90 @@ class PlanningSemanticsTest {
             assertEquals(nonModifiable, res.state.status, "status=$nonModifiable")
         }
     }
+
+    @Test
+    fun `SKIPPABLE_TARGET_MISS refunds pre-charged break and place budgets and zero-write harvest SUCCEEDED syncs budget`() {
+        // 1. break_block with on_fail="skip" refunds pre-charged breakBudgetUsed on SKIPPABLE_TARGET_MISS
+        val breakStep = step("b-skip", "break_block", targetPos = BlockPosDto(1, 64, 0), onFail = "skip")
+        val breakInit = PlanState.createInitial("j-bs", "r-bs", "w1", "bs", PlanBudgetDto(16, 200, 10, 2, 0), listOf(breakStep))
+        val breakDispatched = PlanEngine.tick(breakInit, tickInput(currentTick = 10L, activeJobId = "j-bs", remainingBreakBudget = 2))
+        assertEquals(1, breakDispatched.state.breakBudgetUsed)
+        val breakSkipped = PlanEngine.tick(
+            breakDispatched.state,
+            tickInput(
+                currentTick = 11L,
+                activeJobId = "j-bs",
+                stepExecStatus = StepExecutionStatus.SKIPPABLE_TARGET_MISS,
+                stepExecDetail = "air",
+                remainingBreakBudget = 2
+            )
+        )
+        assertEquals(0, breakSkipped.state.breakBudgetUsed)
+        assertEquals(setOf("b-skip"), breakSkipped.state.skippedSteps)
+
+        // 2. place_block with on_fail="skip" refunds pre-charged placeBudgetUsed on SKIPPABLE_TARGET_MISS
+        val placeStep = step("p-skip", "place_block", targetPos = BlockPosDto(2, 64, 0), itemId = "minecraft:cobblestone", onFail = "skip")
+        val placeInit = PlanState.createInitial("j-ps", "r-ps", "w1", "ps", PlanBudgetDto(16, 200, 10, 0, 2), listOf(placeStep))
+        val placeDispatched = PlanEngine.tick(
+            placeInit,
+            tickInput(
+                currentTick = 10L,
+                activeJobId = "j-ps",
+                remainingPlaceBudget = 2,
+                companionInventoryCounts = mapOf("minecraft:cobblestone" to 1)
+            )
+        )
+        assertEquals(1, placeDispatched.state.placeBudgetUsed)
+        val placeSkipped = PlanEngine.tick(
+            placeDispatched.state,
+            tickInput(
+                currentTick = 11L,
+                activeJobId = "j-ps",
+                stepExecStatus = StepExecutionStatus.SKIPPABLE_TARGET_MISS,
+                stepExecDetail = "blocked",
+                remainingPlaceBudget = 2
+            )
+        )
+        assertEquals(0, placeSkipped.state.placeBudgetUsed)
+        assertEquals(setOf("p-skip"), placeSkipped.state.skippedSteps)
+
+        // 3. harvest_blocks completing with 0 actual breaks syncs breakBudgetUsed back to 0 when activeJobId != null
+        val harvestStep = PlanStepDto(
+            "h0", "harvest_blocks", BlockPosDto(0, 64, 0), null, null, null, null, null,
+            null, null, null, null, null, null,
+            emptyList(), emptyList(), emptyList(), null, emptyMap(),
+            null, null, null, null, null, null, null, null, null, null, null, null,
+            null, null, null, null, null, null, null, null, null, null, null, null, null, null, null,
+            null, null,
+            2, listOf("minecraft:oak_log"), "nearest", 4, true, false, true, "fail"
+        )
+        val hInit = PlanState.createInitial("j-h0", "r-h0", "w1", "h0", PlanBudgetDto(16, 200, 10, 4, 0), listOf(harvestStep))
+        val hDispatched = PlanEngine.tick(hInit, tickInput(currentTick = 10L, activeJobId = "j-h0", remainingBreakBudget = 4))
+        assertEquals(1, hDispatched.state.breakBudgetUsed)
+        val hDone = PlanEngine.tick(
+            hDispatched.state,
+            tickInput(
+                currentTick = 11L,
+                activeJobId = "j-h0",
+                stepExecStatus = StepExecutionStatus.SUCCEEDED,
+                stepExecDetail = "0 broken",
+                remainingBreakBudget = 4
+            )
+        )
+        assertEquals(JobStatus.COMPLETED, hDone.state.status)
+        assertEquals(0, hDone.state.breakBudgetUsed)
+    }
+
+    @Test
+    fun `ActionRegistry unsafeToPreempt metadata matches write-critical actions`() {
+        for (spec in ActionRegistry.all()) {
+            if (spec.category() == "control" || spec.category() == "perception" || spec.category() == "navigation" || spec.category() == "communication" || spec.category() == "memory") {
+                assertFalse(spec.unsafeToPreempt(), "Non-write action '${spec.type()}' should stay preemptible")
+            }
+        }
+        assertTrue(ActionRegistry.get("menu_click")!!.unsafeToPreempt())
+        assertTrue(ActionRegistry.get("harvest_blocks")!!.unsafeToPreempt())
+        assertTrue(ActionRegistry.get("equip_item")!!.unsafeToPreempt())
+        assertFalse(ActionRegistry.get("select_hotbar")!!.unsafeToPreempt())
+    }
 }

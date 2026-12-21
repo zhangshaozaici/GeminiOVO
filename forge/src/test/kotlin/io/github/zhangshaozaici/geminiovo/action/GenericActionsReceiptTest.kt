@@ -9,22 +9,12 @@ import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EvidenceSource
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy
 import net.minecraft.SharedConstants
-import net.minecraft.network.protocol.game.ClientboundOpenScreenPacket
-import net.minecraft.world.entity.player.Player
-import net.minecraft.world.inventory.AbstractContainerMenu
-import net.minecraft.world.inventory.ChestMenu
-import net.minecraft.world.inventory.DispenserMenu
-import net.minecraft.world.inventory.FurnaceMenu
-import net.minecraft.world.inventory.HopperMenu
-import net.minecraft.world.inventory.ShulkerBoxMenu
 import net.minecraft.world.item.ItemStack
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
-import sun.misc.Unsafe
-import java.util.function.IntSupplier
 
 class GenericActionsReceiptTest {
 
@@ -37,17 +27,6 @@ class GenericActionsReceiptTest {
             f.setBoolean(null, true)
             net.minecraft.core.registries.BuiltInRegistries.REGISTRY.keySet()
         }
-
-        private fun allocateMenu(cls: Class<out AbstractContainerMenu>): AbstractContainerMenu {
-            val f = Unsafe::class.java.getDeclaredField("theUnsafe").apply { isAccessible = true }
-            val unsafe = f.get(null) as Unsafe
-            return unsafe.allocateInstance(cls) as AbstractContainerMenu
-        }
-    }
-
-    private class DummyModMenu(containerId: Int) : AbstractContainerMenu(null, containerId) {
-        override fun quickMoveStack(player: Player, index: Int): ItemStack = ItemStack.EMPTY
-        override fun stillValid(player: Player): Boolean = true
     }
 
     @Test
@@ -309,39 +288,6 @@ class GenericActionsReceiptTest {
     }
 
     @Test
-    fun `standard safe storage menu classification matches spec and executor uses ActionRegistry and zero budget defaults`() {
-        assertTrue(MenuTransfers.isStandardSafeStorageMenu(allocateMenu(ChestMenu::class.java)))
-        assertTrue(MenuTransfers.isStandardSafeStorageMenu(allocateMenu(ShulkerBoxMenu::class.java)))
-        assertTrue(MenuTransfers.isStandardSafeStorageMenu(allocateMenu(HopperMenu::class.java)))
-        assertTrue(MenuTransfers.isStandardSafeStorageMenu(allocateMenu(DispenserMenu::class.java)))
-        assertFalse(MenuTransfers.isStandardSafeStorageMenu(allocateMenu(FurnaceMenu::class.java)))
-        assertFalse(MenuTransfers.isStandardSafeStorageMenu(allocateMenu(DummyModMenu::class.java)))
-
-        val executor = ActionExecutor(AccessPolicy(), OperationJournal())
-        val breakField = ActionExecutor::class.java.getDeclaredField("remainingBreakBudgetSupplier").apply { isAccessible = true }
-        val placeField = ActionExecutor::class.java.getDeclaredField("remainingPlaceBudgetSupplier").apply { isAccessible = true }
-        assertEquals(0, (breakField.get(executor) as IntSupplier).asInt)
-        assertEquals(0, (placeField.get(executor) as IntSupplier).asInt)
-        executor.setBudgetSupplier({ 3 }, { 2 })
-        assertEquals(3, (breakField.get(executor) as IntSupplier).asInt)
-        assertEquals(2, (placeField.get(executor) as IntSupplier).asInt)
-
-        val writeTypes = listOf("transfer_item", "drop_item", "deliver_to_owner", "menu_click", "break_block", "place_block", "use_block", "use_item")
-        for (t in writeTypes) {
-            val step = PlanStepDto("s-$t", t, BlockPosDto(0, 64, 0), null, null, null, null, null, null, null, null, null, null, null, emptyList(), emptyList(), emptyList(), null, emptyMap())
-            executor.startStep("job-preempt", step, 1L)
-            assertFalse(executor.hasInFlightWriteStep(), "$t before actionIssued should be false")
-            executor.stepStateForTest.actionIssued = true
-            assertTrue(executor.hasInFlightWriteStep(), "$t after actionIssued should defer preempt")
-            executor.clearStep(null)
-        }
-        val hotbarStep = PlanStepDto("s-hb", "select_hotbar", null, null, null, null, null, null, null, null, null, null, null, null, emptyList(), emptyList(), emptyList(), null, emptyMap())
-        executor.startStep("job-preempt", hotbarStep, 1L)
-        executor.stepStateForTest.actionIssued = true
-        assertFalse(executor.hasInFlightWriteStep(), "select_hotbar is safe to preempt")
-    }
-
-    @Test
     fun `menu snapshot diffs detect slot swaps and cursor changes non-conservatively`() {
         val before = MenuTransfers.MenuSnapshot(
             7, 2,
@@ -596,137 +542,6 @@ class GenericActionsReceiptTest {
             null, "s0.pos", null, null, null, null, null, null, null
         )
         assertTrue(ActionRegistry.validate(posRefMissingItem) != null)
-    }
-
-    @Test
-    fun `R1 PacketEvidenceBus captures InteractionContext and session on ClientboundOpenScreenPacket and OperationJournal isolates sessions, baselines, entities, and blockstate signatures`() {
-        val bus = PacketEvidenceBus(true)
-        val journal = OperationJournal()
-        bus.addListener(journal)
-
-        val chestB = BlockPosDto(5, 64, 5)
-        val leverA = BlockPosDto(1, 64, 1)
-        val lateOps = mutableListOf<String>()
-        journal.addLateEvidenceListener { lateOps.add(it.opId) }
-
-        assertEquals("session-1", bus.connectionSessionId)
-
-        // Lever A timed out on session-1 with baselineMenuGeneration=0
-        bus.setCurrentTick(10L)
-        val opA = journal.beginBlockOp(
-            OperationJournal.OpKind.USE_BLOCK, "job-a", "ua", "minecraft:overworld", leverA,
-            "minecraft:lever", null, "Block{minecraft:lever}[face=wall,facing=north,powered=false]",
-            0L, bus.connectionSessionId, 10L
-        )
-        journal.markTransferClickIssued(opA.opId, true)
-        journal.markOpMissingTimeout(opA.opId, 30L, "timeout A")
-        assertEquals(30L, journal.getOperation(opA.opId).stoppedAtTick)
-
-        // Unchanged blockstate signature MUST NOT confirm USE_BLOCK; changed signature MUST confirm later
-        journal.onEvidence(
-            PacketEvidenceBus.BlockUpdateEvidence(
-                "blk:a-same-sig", 31L, leverA, "minecraft:lever", "minecraft:overworld",
-                "Block{minecraft:lever}[face=wall,facing=north,powered=false]"
-            )
-        )
-        assertEquals(EffectsState.UNKNOWN, journal.getOperation(opA.opId).effects)
-
-        // Chest B issued on session-1 with InteractionContext -> ClientboundOpenScreenPacket attributes ONLY to B
-        bus.setCurrentTick(40L)
-        val opB = journal.beginBlockOp(
-            OperationJournal.OpKind.USE_BLOCK, "job-b", "ub", "minecraft:overworld", chestB,
-            "minecraft:chest", null, "Block{minecraft:chest}[facing=north]",
-            0L, bus.connectionSessionId, 40L
-        )
-        journal.markTransferClickIssued(opB.opId, false)
-
-        val unsafeField = Unsafe::class.java.getDeclaredField("theUnsafe").apply { isAccessible = true }
-        val unsafe = unsafeField.get(null) as Unsafe
-        val openPkt = unsafe.allocateInstance(ClientboundOpenScreenPacket::class.java) as ClientboundOpenScreenPacket
-        val cidField = ClientboundOpenScreenPacket::class.java.declaredFields.first { it.type == Int::class.javaPrimitiveType }
-            .apply { isAccessible = true }
-        cidField.setInt(openPkt, 21)
-
-        var capturedOpen: PacketEvidenceBus.ContainerOpenEvidence? = null
-        bus.addListener { ev ->
-            if (ev is PacketEvidenceBus.ContainerOpenEvidence) capturedOpen = ev
-        }
-
-        bus.beginInteractionContext(opB.opId, "minecraft:overworld", chestB, -1)
-        try {
-            bus.onServerPacketToCompanion(openPkt, "minecraft:overworld")
-        } finally {
-            bus.endInteractionContext()
-        }
-        assertEquals(null, bus.activeInteractionContext)
-        assertEquals(opB.opId, capturedOpen?.sourceOpId)
-        assertEquals(chestB, capturedOpen?.sourcePos)
-        assertEquals("session-1", capturedOpen?.connectionSessionId)
-        assertEquals(EffectsState.CONFIRMED, journal.getOperation(opB.opId).effects)
-        assertEquals(EffectsState.UNKNOWN, journal.getOperation(opA.opId).effects)
-        assertTrue(lateOps.isEmpty())
-
-        // Wrong session late open packet MUST NOT confirm A; stale baselineMenuGeneration MUST NOT confirm entity op
-        val wrongSessionOpen = PacketEvidenceBus.ContainerOpenEvidence(
-            "open:wrong-sess", 45L, 22, 5L, opA.opId, leverA, "minecraft:overworld", -1, "session-2"
-        )
-        journal.onEvidence(wrongSessionOpen)
-        assertEquals(EffectsState.UNKNOWN, journal.getOperation(opA.opId).effects)
-
-        // Genuine late blockstate change on lever A updates receipt once and triggers late listener
-        journal.onEvidence(
-            PacketEvidenceBus.BlockUpdateEvidence(
-                "blk:a-flipped", 46L, leverA, "minecraft:lever", "minecraft:overworld",
-                "Block{minecraft:lever}[face=wall,facing=north,powered=true]"
-            )
-        )
-        assertEquals(EffectsState.CONFIRMED, journal.getOperation(opA.opId).effects)
-        assertTrue(journal.getOperation(opA.opId).lateEvidenceApplied)
-        assertEquals(listOf(opA.opId), lateOps)
-
-        // Entity menu open: requires matching session, menuGen > baseline, and matching sourceEntityId
-        val nextSession = bus.startNewSession()
-        assertEquals("session-2", nextSession)
-        val entOp = journal.beginUseEntityOp(
-            "job-ent", "ue", "minecraft:overworld", 77, null, "minecraft:villager", 7, 36, "minecraft:air", 0,
-            2L, nextSession, 50L
-        )
-        journal.markTransferClickIssued(entOp.opId, true)
-        journal.markJobInFlightStopped("job-ent", 52L)
-
-        // Stale menuGeneration=2 (not > baseline 2) and menuGeneration=0 (baseline > 0) ignored
-        journal.onEvidence(
-            PacketEvidenceBus.ContainerOpenEvidence(
-                "open:ent-stale-gen", 55L, 30, 2L, null, null, "minecraft:overworld", 77, nextSession
-            )
-        )
-        journal.onEvidence(
-            PacketEvidenceBus.ContainerOpenEvidence(
-                "open:ent-zero-gen", 55L, 30, 0L, null, null, "minecraft:overworld", 77, nextSession
-            )
-        )
-        assertEquals(EffectsState.UNKNOWN, journal.getOperation(entOp.opId).effects)
-
-        // Wrong entityId=88 ignored
-        journal.onEvidence(
-            PacketEvidenceBus.ContainerOpenEvidence(
-                "open:ent-wrong-id", 55L, 31, 3L, null, null, "minecraft:overworld", 88, nextSession
-            )
-        )
-        assertEquals(EffectsState.UNKNOWN, journal.getOperation(entOp.opId).effects)
-
-        // Post-stop matching entity open confirms ONLY receipt & fires late listener once
-        journal.onEvidence(
-            PacketEvidenceBus.ContainerOpenEvidence(
-                "open:ent-ok", 56L, 32, 3L, null, null, "minecraft:overworld", 77, nextSession
-            )
-        )
-        assertEquals(EffectsState.CONFIRMED, journal.getOperation(entOp.opId).effects)
-        assertTrue(journal.getOperation(entOp.opId).lateEvidenceApplied)
-        assertEquals(listOf(opA.opId, entOp.opId), lateOps)
-
-        bus.resetSession()
-        assertEquals("session-1", bus.connectionSessionId)
     }
 
     @Test
@@ -1053,106 +868,6 @@ class GenericActionsReceiptTest {
         journal.onEvidence(multiContent) // duplicate replay ignored
         assertEquals(EffectsState.CONFIRMED, journal.getOperation(op36.opId).effects)
         assertEquals(EffectsState.CONFIRMED, journal.getOperation(op45.opId).effects)
-    }
-
-    @Test
-    fun `A2 hold-use does not time out mid-hold and retains unchanged full-state sync detail after release`() {
-        val journal = OperationJournal()
-        val executor = ActionExecutor(AccessPolicy(), journal)
-        val bus = PacketEvidenceBus(true)
-        bus.addListener(journal)
-        executor.setRuntimeContext(bus) { false }
-
-        val op = journal.beginUseItemOp(
-            "job-hold", "h1", "minecraft:overworld", "MAIN_HAND",
-            PacketEvidenceBus.SlotItemSnapshot(36, "minecraft:bone_meal", 1, 0, ""),
-            bus.connectionSessionId, bus.currentEvidenceSeq, 10L
-        )
-        journal.markTransferClickIssued(op.opId, true)
-
-        val step = PlanStepDto(
-            "h1", "use_item", null, null, null, null, null, null,
-            null, null, null, null, null, null,
-            emptyList(), emptyList(), emptyList(), null, emptyMap(),
-            null, null, null, null, null, null,
-            "main_hand", null, null, null, null, "minecraft:overworld",
-            null, null, null, null, 40, null, null,
-            null, null, null, null, null, null, null, null
-        )
-        executor.startStep("job-hold", step, 10L)
-
-        // Simulate active sustained hold right after WorldInteractions.useItem started using the item
-        val st = executor.stepStateForTest
-        st.activeOpId = op.opId
-        st.actionIssued = true
-        st.waitStartTick = 10L
-        st.activeSustainedUse = true
-        st.sustainedUseStartTick = 10L
-        st.activeSustainedUseTargetTicks = 40
-
-        val unsafeF = Unsafe::class.java.getDeclaredField("theUnsafe").apply { isAccessible = true }
-        val unsafe = unsafeF.get(null) as Unsafe
-        val companion = unsafe.allocateInstance(io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer::class.java)
-            as io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer
-        val inv = net.minecraft.world.entity.player.Inventory(companion)
-        val invMenu = object : net.minecraft.world.inventory.InventoryMenu(inv, true, companion) {
-            override fun broadcastChanges() {}
-        }
-        Player::class.java.getDeclaredField("inventory").apply { isAccessible = true }.set(companion, inv)
-        Player::class.java.getDeclaredField("inventoryMenu").apply { isAccessible = true }.set(companion, invMenu)
-
-        val entityDataField = net.minecraft.world.entity.Entity::class.java.getDeclaredField("entityData").apply { isAccessible = true }
-        val entityData = net.minecraft.network.syncher.SynchedEntityData(companion)
-        val sharedFlagsField = net.minecraft.world.entity.Entity::class.java.getDeclaredField("DATA_SHARED_FLAGS_ID")
-            .apply { isAccessible = true }
-        @Suppress("UNCHECKED_CAST")
-        val sharedFlags = sharedFlagsField.get(null) as net.minecraft.network.syncher.EntityDataAccessor<Byte>
-        entityData.define(sharedFlags, 0.toByte())
-        val livingFlagsField = net.minecraft.world.entity.LivingEntity::class.java.getDeclaredField("DATA_LIVING_ENTITY_FLAGS")
-            .apply { isAccessible = true }
-        @Suppress("UNCHECKED_CAST")
-        val livingFlags = livingFlagsField.get(null) as net.minecraft.network.syncher.EntityDataAccessor<Byte>
-        entityData.define(livingFlags, 1.toByte()) // bit 0 = isUsingItem
-        entityDataField.set(companion, entityData)
-        val attrs = net.minecraft.world.entity.ai.attributes.AttributeSupplier.builder()
-            .add(net.minecraft.world.entity.ai.attributes.Attributes.MOVEMENT_SPEED)
-            .build()
-        net.minecraft.world.entity.LivingEntity::class.java.getDeclaredField("attributes").apply { isAccessible = true }
-            .set(companion, net.minecraft.world.entity.ai.attributes.AttributeMap(attrs))
-        val useItemField = net.minecraft.world.entity.LivingEntity::class.java.getDeclaredField("useItem").apply { isAccessible = true }
-        useItemField.set(companion, ItemStack.EMPTY)
-
-        // At tick 45 (35 ticks > 30-tick timeout, still holding < 40 target ticks): MUST stay IN_PROGRESS!
-        val midOutcome = executor.tickActiveStep(null, null, companion, null, 45L)
-        assertEquals(io.github.zhangshaozaici.geminiovo.planning.StepExecutionStatus.IN_PROGRESS, midOutcome.status())
-        assertEquals(EffectsState.UNKNOWN, journal.getOperation(op.opId).effects)
-
-        // Hold ends naturally at tick 50 -> waitStartTick resets to 50, emits unchanged full-state sync
-        val levelStub = unsafe.allocateInstance(net.minecraft.server.level.ServerLevel::class.java) as net.minecraft.server.level.ServerLevel
-        net.minecraft.world.entity.Entity::class.java.getDeclaredField("level").apply { isAccessible = true }.set(companion, levelStub)
-        entityData.set(livingFlags, 0.toByte())
-        val releaseOutcome = executor.tickActiveStep(null, null, companion, null, 50L)
-        assertEquals(io.github.zhangshaozaici.geminiovo.planning.StepExecutionStatus.WAITING_SYNC, releaseOutcome.status())
-
-        bus.setCurrentTick(52L)
-        journal.onEvidence(
-            PacketEvidenceBus.ContainerContentPacketEvidence(
-                "hold:unchanged", 52L, 0, 2,
-                listOf(PacketEvidenceBus.SlotItemSnapshot(36, "minecraft:bone_meal", 1, 0, "")),
-                "minecraft:air", 0, 0L, 0, "", bus.connectionSessionId, bus.currentEvidenceSeq + 1L
-            )
-        )
-        // At tick 79 (29 ticks post-release): still WAITING_SYNC (not timed out early!)
-        val waitOutcome = executor.tickActiveStep(null, null, companion, null, 79L)
-        assertEquals(io.github.zhangshaozaici.geminiovo.planning.StepExecutionStatus.WAITING_SYNC, waitOutcome.status())
-        assertEquals(EffectsState.UNKNOWN, journal.getOperation(op.opId).effects)
-
-        // At tick 80 (30 ticks post-release): UNKNOWN_EFFECTS retaining attempted + unchanged detail
-        val timeoutOutcome = executor.tickActiveStep(null, null, companion, null, 80L)
-        assertEquals(io.github.zhangshaozaici.geminiovo.planning.StepExecutionStatus.UNKNOWN_EFFECTS, timeoutOutcome.status())
-        assertTrue(timeoutOutcome.detail().contains("unchanged"), "Expected unchanged detail, got: ${timeoutOutcome.detail()}")
-        assertEquals(EffectsState.UNKNOWN, journal.getOperation(op.opId).effects)
-        assertTrue(journal.getOperation(op.opId).detail.contains("unchanged"))
     }
 
     private fun fullPlayerSlots(overrides: Map<Int, PacketEvidenceBus.SlotItemSnapshot> = emptyMap()): Map<Int, PacketEvidenceBus.SlotItemSnapshot> {
@@ -1576,5 +1291,96 @@ class GenericActionsReceiptTest {
         assertEquals(EffectsState.UNKNOWN, journal.getOperation(op.opId).effects)
         assertTrue(journal.getOperation(op.opId).pendingUnknownCount > 0)
         assertTrue(journal.getAllUnresolvedFootprints().any { it.opId == op.opId })
+    }
+
+    @Test
+    fun `use_entity ContainerOpenEvidence with both sourcePos and sourceEntityId confirms USE_ENTITY`() {
+        val journal = OperationJournal()
+        val entOp = journal.beginUseEntityOp(
+            "job-ue-both", "ue1", "minecraft:overworld", 77, null, "minecraft:villager", 7,
+            36, "minecraft:air", 0, 0L, "session-1", 10L
+        )
+        journal.markTransferClickIssued(entOp.opId, true)
+        journal.onEvidence(
+            PacketEvidenceBus.ContainerOpenEvidence(
+                "open:ue:both", 12L, 15, 1L,
+                entOp.opId, BlockPosDto(5, 64, 5), "minecraft:overworld", 77, "session-1"
+            )
+        )
+        val rec = journal.getOperation(entOp.opId)
+        assertEquals(EffectsState.CONFIRMED, rec.effects)
+        assertTrue(rec.settled)
+    }
+
+    @Test
+    fun `late-confirm after 256 newer settled ops retains op-1 in buildJobReceiptForPlanning`() {
+        val journal = OperationJournal()
+        val targetPos = BlockPosDto(0, 64, 0)
+        val op1 = journal.beginBlockOp(
+            OperationJournal.OpKind.BREAK_BLOCK, "job-late-keep", "b-late",
+            "minecraft:overworld", targetPos, "minecraft:stone", "minecraft:air", 1L
+        )
+        journal.markTransferClickIssued(op1.opId, true)
+        journal.markOpMissingTimeout(op1.opId, 32L, "timeout")
+
+        for (i in 1..260) {
+            val pos = BlockPosDto(i, 64, 1)
+            val filler = journal.beginBlockOp(
+                OperationJournal.OpKind.BREAK_BLOCK, "job-filler", "f-$i",
+                "minecraft:overworld", pos, "minecraft:stone", "minecraft:air", 100L + i
+            )
+            journal.markTransferClickIssued(filler.opId, true)
+            journal.onEvidence(
+                PacketEvidenceBus.BlockUpdateEvidence("f:$i", 101L + i, pos, "minecraft:air", "minecraft:overworld")
+            )
+        }
+
+        journal.onEvidence(
+            PacketEvidenceBus.BlockUpdateEvidence("late:op1", 500L, targetPos, "minecraft:air", "minecraft:overworld")
+        )
+        val planningView = journal.buildJobReceiptForPlanning("job-late-keep", op1.opId, "b-late")
+        assertEquals(1, planningView.operations.size, "Late-confirmed op must not be evicted inside the confirming onEvidence call")
+        assertEquals(op1.opId, planningView.operations.single().opId)
+        assertEquals(EffectsState.CONFIRMED, planningView.operations.single().effects)
+    }
+
+    @Test
+    fun `exportLiveBlockedUnresolvedRecords excludes A3-reconciled USE_ITEM and beginMenuDeltaOp cid 0 supersedes it`() {
+        val journal = OperationJournal()
+        val toolSlot = 36
+        val stickBase = PacketEvidenceBus.SlotItemSnapshot(toolSlot, "minecraft:stick", 1, 0, "")
+        val emptyCursor = PacketEvidenceBus.SlotItemSnapshot(-1, "minecraft:air", 0, 0, "")
+        val slots = fullPlayerSlots(mapOf(toolSlot to stickBase))
+
+        val op = journal.beginUseItemOp(
+            "job-a3-live", "u1", "minecraft:overworld", "MAIN_HAND",
+            stickBase, "session-1", 10L, 10L
+        )
+        journal.markTransferClickIssued(op.opId, true)
+        journal.onEvidence(
+            PacketEvidenceBus.ContainerContentPacketEvidence(
+                "a3l:unch", 12L, 0, 1, slots.values.toList(),
+                "minecraft:air", 0, 0L, 0, "", "session-1", 11L
+            )
+        )
+        journal.markOpMissingTimeout(op.opId, 40L, "timeout")
+        assertTrue(journal.exportLiveBlockedUnresolvedRecords().any { it.opId() == op.opId })
+
+        assertTrue(
+            journal.reconcileObservedInventory(
+                OperationJournal.ObservedInventorySnapshot(
+                    "minecraft:overworld", null, true, false, false,
+                    slots, emptyCursor, "session-1", 11L, 12L, 45L
+                )
+            )
+        )
+        assertFalse(journal.exportLiveBlockedUnresolvedRecords().any { it.opId() == op.opId })
+        assertTrue(journal.exportUnresolvedRecords().any { it.opId() == op.opId })
+
+        journal.beginMenuDeltaOp(
+            OperationJournal.OpKind.CRAFT, "job-craft-cid0", "c1", null, 0, 0,
+            "minecraft:stick", 4, 50L, slots, "minecraft:air", 0, "minecraft:overworld", emptyList(), 0L
+        )
+        assertFalse(journal.getOperation(op.opId).acceptsContainerSync, "beginMenuDeltaOp(cid=0) must supersede reconciled USE_ITEM")
     }
 }

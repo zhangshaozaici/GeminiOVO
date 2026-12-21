@@ -741,6 +741,17 @@ object PlanEngine {
                 if (!canSkip) {
                     return failInFlightStep(state, step, nextTicks, input)
                 }
+                val spec = ActionRegistry.get(step.type)
+                val refundedBreakUsed = if (spec?.requiresBreakBudget() == true) {
+                    (state.breakBudgetUsed - 1).coerceAtLeast(0)
+                } else {
+                    state.breakBudgetUsed
+                }
+                val refundedPlaceUsed = if (spec?.requiresPlaceBudget() == true) {
+                    (state.placeBudgetUsed - 1).coerceAtLeast(0)
+                } else {
+                    state.placeBudgetUsed
+                }
                 val nextIndex = state.stepIndex + 1
                 val rule = "step_skipped_${step.id}"
                 val detail = if (input.stepExecDetail.isBlank()) {
@@ -761,6 +772,8 @@ object PlanEngine {
                     rule = rule
                 ).copy(
                     skippedSteps = state.skippedSteps + step.id,
+                    breakBudgetUsed = refundedBreakUsed,
+                    placeBudgetUsed = refundedPlaceUsed,
                     interleaveWindowOpen = false,
                     pendingProposalId = if (step.type == "propose_opportunistic") null else state.pendingProposalId
                 )
@@ -791,6 +804,16 @@ object PlanEngine {
                 val nextIndex = state.stepIndex + 1
                 val rule = "step_succeeded_${step.id}"
                 val updatedOutputs = mergeConfirmedStepOutput(state.stepOutputs, step.id, input)
+                val syncedBreakUsed = if (input.activeJobId != null && input.remainingBreakBudget <= state.budget.breakBudget) {
+                    (state.budget.breakBudget - input.remainingBreakBudget).coerceAtLeast(0)
+                } else {
+                    state.breakBudgetUsed
+                }
+                val syncedPlaceUsed = if (input.activeJobId != null && input.remainingPlaceBudget <= state.budget.placeBudget) {
+                    (state.budget.placeBudget - input.remainingPlaceBudget).coerceAtLeast(0)
+                } else {
+                    state.placeBudgetUsed
+                }
                 val advanced = state.recordDecision(
                     newStatus = JobStatus.RUNNING,
                     newStepIndex = nextIndex,
@@ -802,6 +825,8 @@ object PlanEngine {
                     rule = rule
                 ).copy(
                     stepOutputs = updatedOutputs,
+                    breakBudgetUsed = syncedBreakUsed,
+                    placeBudgetUsed = syncedPlaceUsed,
                     interleaveWindowOpen = false,
                     pendingProposalId = if (step.type == "propose_opportunistic") null else state.pendingProposalId
                 )

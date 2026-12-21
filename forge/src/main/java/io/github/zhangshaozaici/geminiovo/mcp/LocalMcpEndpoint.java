@@ -37,7 +37,6 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Semaphore;
 
 /**
  * In-process local MCP Streamable HTTP (2025-11-25) endpoint.
@@ -53,8 +52,6 @@ import java.util.concurrent.Semaphore;
 public final class LocalMcpEndpoint {
     public static final String MCP_PROTOCOL_VERSION = "2025-11-25";
     public static final int DEFAULT_MCP_PORT = 38472;
-    public static final int MAX_CONCURRENT_BLOCKING_POLLS = EventCursor.MAX_CONCURRENT_BLOCKING_POLLS;
-    public static final long LONG_POLL_BUSY_RETRY_AFTER_MS = EventCursor.DEFAULT_RETRY_AFTER_MS;
 
     private static final long CSRF_TTL_MS = 5 * 60_000L;
     private static final long AUTH_CODE_TTL_MS = 2 * 60_000L;
@@ -74,23 +71,6 @@ public final class LocalMcpEndpoint {
     public interface ToolDispatcher {
         List<Map<String, Object>> listToolDefinitions();
         Map<String, Object> callTool(String toolName, JsonObject args);
-
-        default Map<String, Object> onLongPollBusy(JsonObject args) {
-            long after = 0L;
-            if (args != null && args.has("after") && !args.get("after").isJsonNull()) {
-                try {
-                    after = Math.max(0L, args.get("after").getAsLong());
-                } catch (Exception ignored) {
-                }
-            }
-            Map<String, Object> out = new LinkedHashMap<>();
-            out.put("ok", true);
-            out.put("cursor", after);
-            out.put("events", List.of());
-            out.put("long_poll_busy", true);
-            out.put("retry_after_ms", LONG_POLL_BUSY_RETRY_AFTER_MS);
-            return out;
-        }
     }
 
     public interface HarnessDispatcher {
@@ -128,7 +108,6 @@ public final class LocalMcpEndpoint {
     private int boundPort = -1;
 
     private final Set<String> activeSessions = ConcurrentHashMap.newKeySet();
-    private final Semaphore blockingPollPermits = new Semaphore(MAX_CONCURRENT_BLOCKING_POLLS);
     private volatile String writableControllerSessionId = null;
 
     private final Map<String, OAuthClient> oauthClients = new LinkedHashMap<>(16, 0.75f, false) {
@@ -654,36 +633,9 @@ public final class LocalMcpEndpoint {
             }
         }
 
-        boolean acquiredPollPermit = false;
-        if ("get_events".equals(toolName) && isBlockingGetEvents(args)) {
-            acquiredPollPermit = blockingPollPermits.tryAcquire();
-            if (!acquiredPollPermit) {
-                Map<String, Object> busy = toolDispatcher.onLongPollBusy(args);
-                sendJson(ex, 200, jsonRpcToolResult(idEl, busy, false));
-                return;
-            }
-        }
-        try {
-            Map<String, Object> payload = toolDispatcher.callTool(toolName, args);
-            boolean isErr = Boolean.FALSE.equals(payload.get("ok"));
-            sendJson(ex, 200, jsonRpcToolResult(idEl, payload, isErr));
-        } finally {
-            if (acquiredPollPermit) {
-                blockingPollPermits.release();
-            }
-        }
-    }
-
-    private static boolean isBlockingGetEvents(JsonObject args) {
-        if (args == null || !args.has("wait_s") || args.get("wait_s").isJsonNull()) {
-            return false;
-        }
-        try {
-            double waitS = args.get("wait_s").getAsDouble();
-            return Double.isFinite(waitS) && waitS > 0.0;
-        } catch (Exception ignored) {
-            return false;
-        }
+        Map<String, Object> payload = toolDispatcher.callTool(toolName, args);
+        boolean isErr = Boolean.FALSE.equals(payload.get("ok"));
+        sendJson(ex, 200, jsonRpcToolResult(idEl, payload, isErr));
     }
 
     private void handleHarness(HttpExchange ex) throws IOException {

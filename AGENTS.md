@@ -20,3 +20,4 @@
 | `ActionExecutor` 禁止使用 `parseFace(null -> UP)`，可空自动选面用 `parseStrictFace`，显式默认用 `parseFaceOrDefault`。 | 删除 `parseFace` + `ForgeArchitectureGuardTest` |
 | `ActionRegistry.allTypes()` 为动作清单唯一来源；新增动作须同步补元数据、执行器分发和写前未决守卫，禁止测试硬编码列表。 | `ForgeArchitectureGuardTest`、`ActionControlTest` |
 | Windows 非 ASCII 路径运行 Forge Gradle 测试须将 `JAVA_HOME` 指向 JDK 17（避免 JDK 18+ daemon `@argfile` 编码导致 0 测试）。 | `forge/build.gradle` `test.doFirst` |
+| 并行/Swarm 分支收尾必须通过 `reviewGate` + `check`（Forge）与 `npm run ci`（Node）；以后审查与 CI 守卫仅改或拓展最核心模块与核心业务逻辑，不加外观/风格/边缘检查。 | `ForgeArchitectureGuardTest`、`forge-ci.yml` `review` job |
