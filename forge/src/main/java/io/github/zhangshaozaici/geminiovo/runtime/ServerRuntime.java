@@ -1755,13 +1755,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return Map.of("ok", true, "stopped", res.stopped());
     }
 
-    @Override
-    public Map<String, Object> onLongPollBusy(JsonObject args) {
-        long after = (args != null && args.has("after") && !args.get("after").isJsonNull())
-            ? args.get("after").getAsLong() : 0L;
-        return formatPollResult(eventCursor.busyResult(after), false);
-    }
-
     private Map<String, Object> handleGetEvents(JsonObject args) {
         long after = args.has("after") && !args.get("after").isJsonNull() ? args.get("after").getAsLong() : 0L;
         double waitS = args.has("wait_s") && !args.get("wait_s").isJsonNull() ? args.get("wait_s").getAsDouble() : 0.0;

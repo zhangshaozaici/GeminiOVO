@@ -1,11 +1,18 @@
 package io.github.zhangshaozaici.geminiovo
 
+import com.google.gson.JsonArray
+import com.google.gson.JsonParser
 import io.github.zhangshaozaici.geminiovo.action.ActionRegistry
+import io.github.zhangshaozaici.geminiovo.action.Stage6StepExecutor
+import io.github.zhangshaozaici.geminiovo.control.RequestDedupIndex
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus
 import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers
+import io.github.zhangshaozaici.geminiovo.mcp.EventCursor
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto
+import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanBudgetDto
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto
 import io.github.zhangshaozaici.geminiovo.planning.PlanEngine
+import io.github.zhangshaozaici.geminiovo.runtime.ServerRuntime
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -124,34 +131,7 @@ class ForgeArchitectureGuardTest {
     @Test
     fun `PlanStepDto copy paths preserve every RecordComponent without silent drops`() {
         val components = PlanStepDto::class.java.recordComponents
-        val child = sentinelChildStep()
-        val sentinelArgs = arrayOfNulls<Any?>(components.size)
-        for ((idx, rc) in components.withIndex()) {
-            sentinelArgs[idx] = when (rc.name) {
-                "type" -> "harvest_blocks"
-                "order" -> "top_down"
-                "onFail" -> "skip"
-                "clickType" -> "SWAP"
-                "hand" -> "off_hand"
-                "face" -> "down"
-                "shortagePolicy" -> "fail_fast"
-                "direction" -> "put"
-                "menuOrigin" -> "self"
-                "wakeOn" -> "furnace_done"
-                "thenSteps", "elseSteps", "bodySteps" -> listOf(child)
-                "blockIds" -> listOf("minecraft:oak_log")
-                "rawExtras" -> mapOf("emotion" to "happy")
-                else -> when (rc.type) {
-                    String::class.java -> "s_${rc.name}"
-                    BlockPosDto::class.java -> BlockPosDto(idx + 1, 64 + (idx % 5), -(idx + 2))
-                    java.lang.Integer::class.java -> 10 + idx
-                    java.lang.Long::class.java -> 100L + idx
-                    java.lang.Double::class.java -> 1.5 + idx
-                    java.lang.Boolean::class.java -> true
-                    else -> error("Unhandled PlanStepDto record component type: ${rc.name}: ${rc.type}")
-                }
-            }
-        }
+        val sentinelArgs = sentinelArgs(components, sentinelChildStep())
         val canonicalCtor = PlanStepDto::class.java.getDeclaredConstructor(*components.map { it.type }.toTypedArray())
         val sentinel = canonicalCtor.newInstance(*sentinelArgs)
 
@@ -246,8 +226,248 @@ class ForgeArchitectureGuardTest {
         assertFalse(controlSrc.contains("UnresolvedWriteFootprint"), "ActionControl must use UnresolvedDependencyGuard as single conflict authority")
     }
 
-    private fun sentinelChildStep(): PlanStepDto = PlanStepDto(
-        "child", "wait", null, null, null, null, null, null,
+    @Test
+    fun `no fake-object allocation helpers anywhere in Forge tests`() {
+        val unsafeToken = "sun.misc." + "Unsafe"
+        val allocToken = "allocate" + "Instance"
+        val testRoot = forgeDir().resolve("src/test")
+        val hits = Files.walk(testRoot).use { stream ->
+            stream.filter {
+                Files.isRegularFile(it) && (it.toString().endsWith(".kt") || it.toString().endsWith(".java"))
+            }.sorted().toList()
+        }.flatMap { file ->
+            Files.readAllLines(file).mapIndexedNotNull { idx, line ->
+                if (line.contains(unsafeToken) || line.contains(allocToken)) {
+                    "${forgeDir().relativize(file)}:${idx + 1}: ${line.trim()}"
+                } else null
+            }
+        }
+        assertTrue(
+            hits.isEmpty(),
+            "Fake-object Unsafe allocations are forbidden in forge/src/test/**; write pure contract/state-machine tests or run liveCheck:\n" +
+                hits.joinToString("\n")
+        )
+    }
+
+    @Test
+    fun `7-endpoint core action parity covers registry, executor, dependency guard, preempt, and interleave footprint`() {
+        val executorSrc = Files.readString(
+            forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/action/ActionExecutor.java")
+        )
+        val guardSrc = Files.readString(
+            forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/control/UnresolvedDependencyGuard.java")
+        )
+        val controlSrc = Files.readString(
+            forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/control/ActionControl.java")
+        )
+        val schedSrc = Files.readString(
+            forgeDir().resolve("src/main/kotlin/io/github/zhangshaozaici/geminiovo/planning/InterleaveScheduler.kt")
+        )
+
+        val controlFlowHandledInKotlin = setOf("branch", "loop", "wait")
+        val missing = mutableListOf<String>()
+
+        val collectStart = schedSrc.indexOf("private fun collectFootprint(")
+        assertTrue(collectStart >= 0, "InterleaveScheduler.collectFootprint not found")
+        val collectEnd = schedSrc.indexOf("\n    private fun recordItem(", collectStart)
+        val collectBody = if (collectEnd > collectStart) schedSrc.substring(collectStart, collectEnd) else schedSrc.substring(collectStart)
+
+        for (type in ActionRegistry.allTypes()) {
+            val spec = ActionRegistry.get(type)
+            if (spec == null) {
+                missing.add("$type: missing ActionSpec")
+                continue
+            }
+            val descMap = ActionRegistry.describeActions(type)
+            @Suppress("UNCHECKED_CAST")
+            val described = descMap["actions"] as? List<Map<String, Any?>> ?: emptyList()
+            if (described.none { it["type"] == type && it["example"] is Map<*, *> }) {
+                missing.add("$type: missing metadata/example")
+            }
+            if (type !in controlFlowHandledInKotlin && !executorSrc.contains("\"$type\"")) {
+                missing.add("$type: missing ActionExecutor dispatch")
+            }
+            if (spec.mutatesAnyWrite() && !guardSrc.contains("\"$type\"")) {
+                missing.add("$type: mutating action missing explicit UnresolvedDependencyGuard case")
+            }
+            if (spec.mutatesAnyWrite() && !collectBody.contains("\"$type\"")) {
+                missing.add("$type: mutating action missing explicit InterleaveScheduler.collectFootprint case")
+            }
+        }
+        assertTrue(
+            guardSrc.contains("usesAutoEquip"),
+            "UnresolvedDependencyGuard must gate auto-equip world actions via usesAutoEquip"
+        )
+
+        val preemptStart = controlSrc.indexOf("private boolean isActiveStepUnsafeToPreempt(")
+        assertTrue(preemptStart >= 0, "ActionControl.isActiveStepUnsafeToPreempt not found")
+        val preemptEnd = controlSrc.indexOf("\n    }", preemptStart)
+        val preemptBody = if (preemptEnd > preemptStart) controlSrc.substring(preemptStart, preemptEnd) else controlSrc.substring(preemptStart)
+        assertTrue(
+            preemptBody.contains("ActionRegistry") && preemptBody.contains("unsafeToPreempt()"),
+            "ActionControl.isActiveStepUnsafeToPreempt must delegate to ActionRegistry.ActionSpec.unsafeToPreempt()"
+        )
+        assertFalse(
+            preemptBody.contains("\"transfer_item\"") || preemptBody.contains("\"drop_item\"") || preemptBody.contains("\"deliver_to_owner\""),
+            "ActionControl.isActiveStepUnsafeToPreempt must not hardcode action names"
+        )
+
+        assertTrue(
+            missing.isEmpty(),
+            "Core action parity violated:\n" + missing.joinToString("\n")
+        )
+    }
+
+    @Test
+    fun `RequestDedupIndex hash covers every PlanStepDto RecordComponent`() {
+        val components = PlanStepDto::class.java.recordComponents
+        val baseArgs = sentinelArgs(components, sentinelChildStep())
+        val ctor = PlanStepDto::class.java.getDeclaredConstructor(*components.map { it.type }.toTypedArray())
+        val baseStep = ctor.newInstance(*baseArgs)
+        val baseHash = RequestDedupIndex.computeCanonicalHash(
+            "w1", "normal", "goal", PlanBudgetDto.defaults(), listOf(baseStep)
+        )
+
+        val uncovered = mutableListOf<String>()
+        for ((idx, rc) in components.withIndex()) {
+            val mutatedArgs = baseArgs.clone()
+            val cur = baseArgs[idx]
+            mutatedArgs[idx] = when (rc.name) {
+                "thenSteps", "elseSteps", "bodySteps" -> listOf(sentinelChildStep("child_alt"))
+                "blockIds" -> listOf("minecraft:birch_log")
+                "rawExtras" -> mapOf("emotion" to "sad")
+                else -> when (rc.type) {
+                    String::class.java -> "${cur}_alt"
+                    BlockPosDto::class.java -> (cur as BlockPosDto).let { BlockPosDto(it.x() + 1, it.y(), it.z()) }
+                    java.lang.Integer::class.java -> (cur as Int) + 1
+                    java.lang.Long::class.java -> (cur as Long) + 1L
+                    java.lang.Double::class.java -> (cur as Double) + 1.0
+                    java.lang.Boolean::class.java -> !(cur as Boolean)
+                    else -> error("Unhandled PlanStepDto field in dedup guard: ${rc.name}: ${rc.type}")
+                }
+            }
+            val mutatedStep = ctor.newInstance(*mutatedArgs)
+            val mutatedHash = RequestDedupIndex.computeCanonicalHash(
+                "w1", "normal", "goal", PlanBudgetDto.defaults(), listOf(mutatedStep)
+            )
+            if (mutatedHash == baseHash) {
+                uncovered.add(rc.name)
+            }
+        }
+        assertTrue(
+            uncovered.isEmpty(),
+            "RequestDedupIndex.computeCanonicalHash ignored PlanStepDto field(s): $uncovered"
+        )
+    }
+
+    @Test
+    fun `Stage6StepExecutor serializeStepsJson round-trips all non-transient PlanStepDto fields`() {
+        val components = PlanStepDto::class.java.recordComponents
+        val baseArgs = sentinelArgs(components, sentinelChildStep())
+        val ctor = PlanStepDto::class.java.getDeclaredConstructor(*components.map { it.type }.toTypedArray())
+        val sentinel = ctor.newInstance(*baseArgs)
+
+        val serialize = Stage6StepExecutor::class.java.getDeclaredMethod("serializeStepsJson", List::class.java)
+            .apply { isAccessible = true }
+        val json = serialize.invoke(null, listOf(sentinel)) as String
+
+        for (forbiddenKey in listOf("\"slot_index\"", "\"expected_menu_gen\"", "\"entity_uuid\"", "\"self_view_id\"")) {
+            assertFalse(json.contains(forbiddenKey), "Reusable step serializer leaked transient field $forbiddenKey: $json")
+        }
+
+        val parse = ServerRuntime::class.java.getDeclaredMethod("parseSteps", JsonArray::class.java)
+            .apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val roundTripped = (parse.invoke(null, JsonParser.parseString(json).asJsonArray) as List<PlanStepDto>).single()
+
+        val excluded = setOf("slotIndex", "expectedMenuGen", "entityUuid", "selfViewId", "rawExtras")
+        val diffs = mutableListOf<String>()
+        for (rc in components) {
+            if (rc.name in excluded) continue
+            val before = rc.accessor.invoke(sentinel)
+            val after = rc.accessor.invoke(roundTripped)
+            if (before != after) {
+                diffs.add("${rc.name}: expected=<$before> actual=<$after>")
+            }
+        }
+        assertTrue(
+            diffs.isEmpty(),
+            "Stage6StepExecutor.serializeStepsJson dropped/altered PlanStepDto field(s):\n" + diffs.joinToString("\n")
+        )
+    }
+
+    @Test
+    fun `core lifecycle and transport wiring invariants hold`() {
+        val lifecycleSrc = Files.readString(
+            forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/companion/CompanionLifecycle.java")
+        )
+        assertTrue(
+            Regex("""\.startNewSession\s*\(""").containsMatchIn(lifecycleSrc),
+            "CompanionLifecycle must rotate PacketEvidenceBus sessions via startNewSession()"
+        )
+
+        val attentionField = EventCursor::class.java.getDeclaredField("ATTENTION_TYPES").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val attentionTypes = attentionField.get(null) as Set<String>
+        assertTrue(
+            "stop_unlocked" in attentionTypes,
+            "EventCursor.ATTENTION_TYPES must include stop_unlocked so attention waits wake on unlock"
+        )
+
+        val mcpSrc = Files.readString(
+            forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/mcp/LocalMcpEndpoint.java")
+        )
+        assertFalse(
+            mcpSrc.contains("blockingPollPermits"),
+            "LocalMcpEndpoint must not duplicate blockingPollPermits; EventCursor is the single blocking-admission gate"
+        )
+
+        val storeSrc = Files.readString(
+            forgeDir().resolve("src/main/java/io/github/zhangshaozaici/geminiovo/storage/CompanionStore.java")
+        )
+        val syncStart = storeSrc.indexOf("public boolean syncProtectionsFrom(")
+        assertTrue(syncStart >= 0, "CompanionStore.syncProtectionsFrom not found")
+        val syncEnd = storeSrc.indexOf("\n    }", syncStart)
+        val syncBody = if (syncEnd > syncStart) storeSrc.substring(syncStart, syncEnd) else storeSrc.substring(syncStart)
+        assertFalse(
+            syncBody.contains("List.copyOf(policy.listPrivateChestsWithDimension())"),
+            "CompanionStore.syncProtectionsFrom must compare Set against Set, never List.copyOf against Set privateChests"
+        )
+    }
+
+    private fun sentinelArgs(components: Array<java.lang.reflect.RecordComponent>, child: PlanStepDto): Array<Any?> {
+        val sentinelArgs = arrayOfNulls<Any?>(components.size)
+        for ((idx, rc) in components.withIndex()) {
+            sentinelArgs[idx] = when (rc.name) {
+                "type" -> "harvest_blocks"
+                "order" -> "top_down"
+                "onFail" -> "skip"
+                "clickType" -> "SWAP"
+                "hand" -> "off_hand"
+                "face" -> "down"
+                "shortagePolicy" -> "fail_fast"
+                "direction" -> "put"
+                "menuOrigin" -> "self"
+                "wakeOn" -> "furnace_done"
+                "thenSteps", "elseSteps", "bodySteps" -> listOf(child)
+                "blockIds" -> listOf("minecraft:oak_log")
+                "rawExtras" -> mapOf("emotion" to "happy")
+                else -> when (rc.type) {
+                    String::class.java -> "s_${rc.name}"
+                    BlockPosDto::class.java -> BlockPosDto(idx + 1, 64 + (idx % 5), -(idx + 2))
+                    java.lang.Integer::class.java -> 10 + idx
+                    java.lang.Long::class.java -> 100L + idx
+                    java.lang.Double::class.java -> 1.5 + idx
+                    java.lang.Boolean::class.java -> true
+                    else -> error("Unhandled PlanStepDto record component type: ${rc.name}: ${rc.type}")
+                }
+            }
+        }
+        return sentinelArgs
+    }
+
+    private fun sentinelChildStep(id: String = "child"): PlanStepDto = PlanStepDto(
+        id, "wait", null, null, null, null, null, null,
         null, null, 1, null, null, null,
         emptyList(), emptyList(), emptyList(), null, emptyMap()
     )

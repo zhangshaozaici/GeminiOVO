@@ -673,4 +673,43 @@ class NavigationTerrainTest {
         )
         assertFalse(cliffPath.found(), "Must never stand over void or on rejected cliff edge")
     }
+
+    @Test
+    fun `isDeepVoidBelow returns true at snapshot minY, raycastExact hits open door or ladder outline, and orderFacesBySight checks each box`() {
+        // 1. Only 1 passable cell below y=61 before hitting minY=60 -> still deep void
+        val nearBottom = TerrainSnapshot.forTesting(0, 2, 60, 64, 0, 2)
+            .fill(0, 2, 60, 64, 0, 2, CellKind.PASSABLE)
+        assertTrue(nearBottom.isDeepVoidBelow(1, 61, 1))
+        nearBottom.setCell(1, 60, 1, CellKind.SOLID)
+        assertFalse(nearBottom.isDeepVoidBelow(1, 61, 1))
+
+        // 2. raycastExact hits DOOR_OPEN and LADDER when outline boxes are present (only WATER is skipped)
+        val raySnap = TerrainSnapshot.forTesting(0, 4, 63, 66, 0, 2)
+            .fill(0, 4, 63, 66, 0, 2, CellKind.PASSABLE)
+            .setCell(2, 64, 1, CellKind.DOOR_OPEN)
+            .setOutlineBoxes(2, 64, 1, listOf(AABB(0.0, 0.0, 0.0, 0.1875, 1.0, 1.0)))
+        val doorHit = raySnap.asRaycastPort().clipFirstHit(Vec3(0.5, 64.5, 1.5), Vec3(3.5, 64.5, 1.5))
+        assertEquals(TargetReachPolicy.RayHitKind.BLOCK, doorHit.kind())
+        assertEquals(BlockPos(2, 64, 1), doorHit.blockPos())
+
+        raySnap.setCell(2, 64, 1, CellKind.LADDER)
+            .setOutlineBoxes(2, 64, 1, listOf(AABB(0.0, 0.0, 0.0, 0.1875, 1.0, 1.0)))
+        val ladderHit = raySnap.asRaycastPort().clipFirstHit(Vec3(0.5, 64.5, 1.5), Vec3(3.5, 64.5, 1.5))
+        assertEquals(TargetReachPolicy.RayHitKind.BLOCK, ladderHit.kind())
+        assertEquals(BlockPos(2, 64, 1), ladderHit.blockPos())
+
+        // 3. orderFacesBySight checks constituent boxes individually rather than their union AABB
+        // Eye sits inside the gap between two thin plates (inside union, outside each plate) facing +X plate's WEST face.
+        val westPlate = AABB(0.0, 0.0, 0.0, 0.2, 1.0, 1.0)
+        val eastPlate = AABB(0.8, 0.0, 0.0, 1.0, 1.0, 1.0)
+        val ordered = TargetReachPolicy.orderFacesBySight(
+            Vec3(0.5, 0.5, 0.5),
+            BlockPos(0, 0, 0),
+            listOf(westPlate, eastPlate),
+            null
+        )
+        assertTrue(ordered.contains(Direction.WEST))
+        assertTrue(ordered.contains(Direction.EAST))
+        assertFalse(ordered.contains(Direction.UP), "Eye at y=0.5 between plates should not see UP faces on plates spanning y=0..1")
+    }
 }

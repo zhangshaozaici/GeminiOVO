@@ -143,22 +143,29 @@ tasks.withType(JavaCompile).configureEach {
     options.release.set(17)
 }
 
+def assertWinJdk17IfNonAsciiPath = {
+    def osName = System.getProperty('os.name', '').toLowerCase(Locale.ROOT)
+    def checkedPaths = [
+        projectDir.absolutePath,
+        gradle.gradleUserHomeDir.absolutePath,
+        System.getProperty('java.io.tmpdir', '')
+    ]
+    def nonAsciiPath = checkedPaths.find { p -> p && p.chars().anyMatch { it >= 128 } }
+    def gradleJavaMajor = JavaVersion.current().majorVersion.toInteger()
+    if (osName.contains('win') && nonAsciiPath && gradleJavaMajor >= 18) {
+        def jdk17Home = javaToolchains.launcherFor(java.toolchain).get().metadata.installationPath.asFile.absolutePath
+        throw new GradleException(
+            "Gradle daemon is running JDK ${gradleJavaMajor} on a non-ASCII Windows path (${nonAsciiPath}), " +
+            "which breaks JUnit test discovery (UTF-8 vs GBK @argfile). " +
+            "Run with JDK 17: \$env:JAVA_HOME = \"${jdk17Home}\""
+        )
+    }
+}
+
 tasks.named('test', Test).configure {
     useJUnitPlatform()
     reports.html.required = false
-    doFirst {
-        def osName = System.getProperty('os.name', '').toLowerCase(Locale.ROOT)
-        def hasNonAsciiPath = projectDir.absolutePath.chars().anyMatch { it >= 128 }
-        def gradleJavaMajor = JavaVersion.current().majorVersion.toInteger()
-        if (osName.contains('win') && hasNonAsciiPath && gradleJavaMajor >= 18) {
-            def jdk17Home = javaToolchains.launcherFor(java.toolchain).get().metadata.installationPath.asFile.absolutePath
-            throw new GradleException(
-                "Gradle daemon is running JDK ${gradleJavaMajor} on a non-ASCII Windows path (${projectDir.absolutePath}), " +
-                "which breaks JUnit test discovery (UTF-8 vs GBK @argfile). " +
-                "Run with JDK 17: \$env:JAVA_HOME = \"${jdk17Home}\""
-            )
-        }
-    }
+    doFirst(assertWinJdk17IfNonAsciiPath)
     testLogging {
         events 'failed', 'skipped'
         exceptionFormat 'full'
@@ -168,6 +175,32 @@ tasks.named('test', Test).configure {
             logger.lifecycle("Forge: ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped")
             if (!result.testCount || result.skippedTestCount) {
                 throw new GradleException('Forge CI requires executable tests with no skipped cases.')
+            }
+        }
+    }
+}
+
+tasks.register('reviewGate', Test) {
+    group = 'verification'
+    description = 'Runs core-only architecture and global review invariant guards.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    reports.html.required = false
+    filter {
+        includeTestsMatching '*ForgeArchitectureGuardTest'
+        failOnNoMatchingTests = true
+    }
+    doFirst(assertWinJdk17IfNonAsciiPath)
+    testLogging {
+        events 'failed', 'skipped'
+        exceptionFormat 'full'
+    }
+    afterSuite { suite, result ->
+        if (!suite.parent) {
+            logger.lifecycle("ReviewGate: ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped")
+            if (!result.testCount || result.skippedTestCount) {
+                throw new GradleException('ReviewGate requires executable guard tests with no skipped cases.')
             }
         }
     }
@@ -199,7 +232,7 @@ tasks.register('verifyModJar') {
 }
 
 tasks.named('check') {
-    dependsOn 'verifyModJar'
+    dependsOn 'reviewGate', 'verifyModJar'
     doLast {
         if (tasks.test.state.noSource) throw new GradleException('Forge CI found no tests.')
     }
