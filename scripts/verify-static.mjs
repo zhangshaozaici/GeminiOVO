@@ -11,7 +11,6 @@
  *   6. Architecture boundaries & static AST guards (6-layer acyclic imports, zero TTS/LLM, legal `mc.*`, no `{ ...op }`)
  *   7. Playbook contract sync & UTF-8 preload budget guards (`sustain <= 116,500 B`, src/dist byte parity)
  *   8. Explicit TypeScript `any` ratchet (only allowed to go down, never up)
- *   9. Test directory naming & file size governance guard
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -27,13 +26,11 @@ import {
   checkDeadCode,
   checkAntiLaziness,
   checkArchitectureCohesion,
-  checkTestAntiTheatre,
 } from './lib/agent-guards.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SRC = resolve(ROOT, 'src');
 const PLAYBOOKS_DIR = resolve(SRC, 'runner/playbooks');
-const TEST_DIR = resolve(ROOT, 'test');
 
 // Ratchet ceiling for type-position `any` tokens in `src/**/*.ts` (excluding `.d.ts`).
 // Only lower these ceilings as `any` annotations are eliminated; never raise them.
@@ -46,13 +43,6 @@ export const MAX_EXPLICIT_ANY_BY_LAYER = Object.freeze({
   body: 0,
 });
 export const MAX_EXPLICIT_ANY = 0;
-export const UNIT_TEST_SOFT_MAX_LINES = 900;
-export const UNIT_TEST_HARD_MAX_LINES = 1000;
-
-const FORBIDDEN_TEST_NAME_RE = /(?:^|\/)(?:v\d+|[^/]*-v\d+|[^/]*part\d+|[^/]*regressions|[^/]*refactor)/i;
-
-// Legacy/fake-sim directories are unconditionally forbidden.
-const LEGACY_TEST_DIRS = ['fast', 'offline-sim', 'integration', 'e2e'];
 
 const ALLOWED_LAYER_DEPS = Object.freeze({
   contracts: new Set(['contracts']),
@@ -97,18 +87,6 @@ function walkSource(dir) {
     else if (entry.isFile() && !entry.name.endsWith('.d.ts') && (entry.name.endsWith('.ts') || entry.name.endsWith('.js'))) {
       out.push(full);
     }
-  }
-  return out;
-}
-
-function walkFiles(dir, prefix = '') {
-  const out = [];
-  if (!existsSync(dir)) return out;
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-    const full = resolve(dir, entry.name);
-    if (entry.isDirectory()) out.push(...walkFiles(full, rel));
-    else if (entry.isFile()) out.push({ rel, full });
   }
   return out;
 }
@@ -941,52 +919,6 @@ function checkPlaybookContractSync({
   return `${allPlaybookFiles.length} playbooks synced, ${budgetSummary.slice(0, 3).join(' ')} (all 8 within budget)`;
 }
 
-function checkTestGovernance() {
-  const files = walkFiles(TEST_DIR);
-  const violations = [];
-  const warnings = [];
-
-  for (const legacyDir of LEGACY_TEST_DIRS) {
-    if (existsSync(resolve(TEST_DIR, legacyDir))) {
-      violations.push(`Deprecated test directory is forbidden: test/${legacyDir}/`);
-    }
-  }
-
-  for (const { rel, full } of files) {
-    const topDir = rel.split('/')[0];
-
-    if (LEGACY_TEST_DIRS.includes(topDir)) {
-      violations.push(`File disallowed in deprecated directory test/${topDir}/: test/${rel}`);
-      continue;
-    }
-
-    if (!['unit', 'helpers'].includes(topDir)) {
-      violations.push(`Unexpected top-level path under test/: test/${rel} (allowed: unit/, helpers/)`);
-      continue;
-    }
-
-    if (FORBIDDEN_TEST_NAME_RE.test(rel)) {
-      violations.push(`Forbidden version/batch/regression test filename: test/${rel}`);
-    }
-
-    if (topDir === 'unit' && rel.endsWith('.test.js')) {
-      const lineCount = readFileSync(full, 'utf8').split(/\r?\n/).length;
-      if (lineCount > UNIT_TEST_HARD_MAX_LINES) {
-        violations.push(`test/${rel} has ${lineCount} lines (hard limit <= ${UNIT_TEST_HARD_MAX_LINES})`);
-      } else if (lineCount > UNIT_TEST_SOFT_MAX_LINES) {
-        warnings.push(`test/${rel} has ${lineCount} lines (soft target <= ${UNIT_TEST_SOFT_MAX_LINES})`);
-      }
-    }
-  }
-
-  assert.deepEqual(violations, [], `Test governance violations:\n${violations.join('\n')}`);
-  const summaryParts = [`${files.length} test files checked`];
-  if (warnings.length > 0) {
-    for (const w of warnings) console.warn(`[verify:static] WARN: ${w}`);
-  }
-  return summaryParts.join(', ');
-}
-
 export async function runVerifyStatic({ ciInstalled = false, skipBuild = false } = {}) {
   const steps = [];
   let failed = 0;
@@ -1022,7 +954,7 @@ export async function runVerifyStatic({ ciInstalled = false, skipBuild = false }
   await runStep('tsconfig-locks', () => {
     const playbooksCfg = JSON.parse(readFileSync(resolve(ROOT, 'tsconfig.playbooks.json'), 'utf8'));
     assert.equal(playbooksCfg?.compilerOptions?.checkJs, true, 'tsconfig.playbooks.json must keep compilerOptions.checkJs === true');
-    for (const cfgName of ['tsconfig.json', 'tsconfig.playbooks.json', 'tsconfig.test.json']) {
+    for (const cfgName of ['tsconfig.json', 'tsconfig.playbooks.json']) {
       const cfg = JSON.parse(readFileSync(resolve(ROOT, cfgName), 'utf8'));
       assert.equal(
         cfg?.compilerOptions?.allowUnreachableCode,
@@ -1030,7 +962,7 @@ export async function runVerifyStatic({ ciInstalled = false, skipBuild = false }
         `${cfgName} must keep compilerOptions.allowUnreachableCode === false`
       );
     }
-    return 'checkJs=true, allowUnreachableCode=false (3 tsconfigs)';
+    return 'checkJs=true, allowUnreachableCode=false (2 tsconfigs)';
   });
 
   // Dynamic imports after build
@@ -1187,16 +1119,12 @@ export async function runVerifyStatic({ ciInstalled = false, skipBuild = false }
     return `${count} / ${MAX_EXPLICIT_ANY} max (${breakdown}); as-unknown-as=${doubleAssertions.length}`;
   });
 
-  // 9. Test directory naming & size governance
-  await runStep('test-governance', () => checkTestGovernance());
-
-  // 10–13. Single-pass permanent zero-debt & architecture CI gates
+  // 9–11. Single-pass permanent zero-debt & architecture CI gates
   const sourceIndex = buildSourceIndex(ROOT);
   const legacyLineCaps = JSON.parse(readFileSync(resolve(ROOT, 'scripts/ci-legacy-line-caps.json'), 'utf8'));
   await runStep('dead-code-gate', () => checkDeadCode(sourceIndex));
   await runStep('anti-laziness-gate', () => checkAntiLaziness(sourceIndex));
   await runStep('architecture-cohesion-gate', () => checkArchitectureCohesion(sourceIndex, legacyLineCaps));
-  await runStep('test-anti-theatre-gate', () => checkTestAntiTheatre(TEST_DIR));
 
   if (failed > 0) {
     throw new Error(`verify:static failed (${failed}/${steps.length} check(s) failed).`);

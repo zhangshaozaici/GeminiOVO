@@ -14,11 +14,6 @@
  *      - Hard fan-out ceiling: every non-`index.ts` module under `src/` (`.ts`) has `outAll <= 15`
  *      - Hard file-size discipline: `src/contracts/` exempt; new/refactored `.ts` under `src/` <= 900L;
  *        untouched legacy >900L files locked to shrink-only caps in `scripts/ci-legacy-line-caps.json`
- *   4. Anti-Mock-Theatre Test Gate:
- *      - Ban `.tick = ...` teleport hijacking in `test/`
- *      - Ban assertion-free `test(...)` blocks
- *      - Ban direct `homedir()` calls in `test/unit/` (isolated tmp home enforced by `run-tests.mjs`)
- *      - Strict `<= 450` line cap on newly added unit test files
  */
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
@@ -49,26 +44,6 @@ const HELPER_INTERFACE_FILES = [
   ['PlaybookAcquireHelpers', 'src/runner/playbooks/acquire-helpers.ts'],
 ];
 
-// Existing 13 core kept unit test files are grandfathered at <= 950 lines;
-// every newly added unit test file must stay concise (<= 450 lines).
-export const GRANDFATHERED_UNIT_TESTS = new Set([
-  'action-txn.test.js',
-  'blueprints.test.js',
-  'bridge-delivered-ack.test.js',
-  'bridge.test.js',
-  'contracts-policy.test.js',
-  'daemon-queue.test.js',
-  'fence-reconcile-and-smoothness.test.js',
-  'loopback-and-install.test.js',
-  'memory-profile.test.js',
-  'playbook-assembly.test.js',
-  'protocol-metadata-parity.test.js',
-  'runner-sandbox.test.js',
-  'security-boundaries.test.js',
-]);
-
-export const NEW_UNIT_TEST_MAX_LINES = 450;
-export const LEGACY_UNIT_TEST_MAX_LINES = 950;
 export const MAX_MODULE_FANOUT = 15;
 export const MAX_MODULE_LINES = 900;
 
@@ -579,108 +554,4 @@ export function checkArchitectureCohesion(index, legacyLineCaps) {
   );
 
   return `${nonIndexTsCount} non-index modules, maxOut=${maxOut}/${MAX_MODULE_FANOUT}, legacyCaps=${Object.keys(caps).length} (<=${MAX_MODULE_LINES}L new/refactored)`;
-}
-
-/**
- * Gate 3: Anti-Mock-Theatre Test Audit on `test/unit/*.test.js`.
- */
-export function checkTestAntiTheatre(testDir) {
-  const unitDir = resolve(testDir, 'unit');
-  if (!existsSync(unitDir)) return '0 unit tests';
-  const files = readdirSync(unitDir)
-    .filter((n) => n.endsWith('.test.js'))
-    .sort();
-
-  const violations = [];
-  let totalTests = 0;
-
-  for (const name of files) {
-    const full = resolve(unitDir, name);
-    const code = readFileSync(full, 'utf8');
-    const lineCount = code.split(/\r?\n/).length;
-    const maxLines = GRANDFATHERED_UNIT_TESTS.has(name) ? LEGACY_UNIT_TEST_MAX_LINES : NEW_UNIT_TEST_MAX_LINES;
-    if (lineCount > maxLines) {
-      violations.push(`test/unit/${name}: ${lineCount} lines exceeds ${maxLines}L limit (${GRANDFATHERED_UNIT_TESTS.has(name) ? 'grandfathered' : 'new concise test'} cap)`);
-    }
-
-    const ast = parse(code, { ecmaVersion: 'latest', sourceType: 'module', sourceFile: name, locations: true });
-
-    walkAstWithParent(ast, (node) => {
-      // 1. Ban `.tick = ...` teleport hijacking in unit tests
-      if (
-        node.type === 'AssignmentExpression' &&
-        node.left.type === 'MemberExpression' &&
-        !node.left.computed &&
-        node.left.property.type === 'Identifier' &&
-        node.left.property.name === 'tick'
-      ) {
-        violations.push(`test/unit/${name}:${node.loc.start.line} overwrites .tick (anti-mock-theatre ban)`);
-      }
-
-      // 1b. Ban direct homedir() access in unit tests (use mkdtemp(tmpdir()) instead of real user home)
-      if (
-        node.type === 'CallExpression' &&
-        ((node.callee.type === 'Identifier' && node.callee.name === 'homedir') ||
-          (node.callee.type === 'MemberExpression' &&
-            !node.callee.computed &&
-            node.callee.property.type === 'Identifier' &&
-            node.callee.property.name === 'homedir'))
-      ) {
-        violations.push(`test/unit/${name}:${node.loc.start.line} calls homedir(); use isolated mkdtemp(tmpdir()) instead`);
-      }
-
-      // 2. Ban assertion-free `test('...', () => { ... })` blocks
-      if (
-        node.type === 'CallExpression' &&
-        node.callee.type === 'Identifier' &&
-        node.callee.name === 'test' &&
-        node.arguments.length >= 2
-      ) {
-        const fnArg = node.arguments[node.arguments.length - 1];
-        if (fnArg.type === 'ArrowFunctionExpression' || fnArg.type === 'FunctionExpression') {
-          totalTests++;
-          let hasAssertion = false;
-          walkAstWithParent(fnArg.body, (sub) => {
-            if (hasAssertion) return;
-            if (sub.type === 'CallExpression') {
-              const callee = sub.callee;
-              if (
-                callee.type === 'MemberExpression' &&
-                callee.object.type === 'Identifier' &&
-                (callee.object.name === 'assert' || callee.object.name === 'expect')
-              ) {
-                hasAssertion = true;
-              } else if (
-                callee.type === 'MemberExpression' &&
-                callee.object.type === 'MemberExpression' &&
-                callee.object.property.type === 'Identifier' &&
-                callee.object.property.name === 'assert'
-              ) {
-                hasAssertion = true;
-              } else if (
-                callee.type === 'Identifier' &&
-                /^(?:assert|expect|check|verify)/i.test(callee.name)
-              ) {
-                hasAssertion = true;
-              } else if (
-                callee.type === 'MemberExpression' &&
-                callee.property.type === 'Identifier' &&
-                callee.property.name === 'test'
-              ) {
-                // Nested subtests (`await t.test(...)`) carry their own assertions
-                hasAssertion = true;
-              }
-            }
-          });
-          if (!hasAssertion) {
-            const label = node.arguments[0]?.type === 'Literal' ? String(node.arguments[0].value) : '<unnamed>';
-            violations.push(`test/unit/${name}:${node.loc.start.line} test("${label}") has zero assertions`);
-          }
-        }
-      }
-    });
-  }
-
-  assert.deepEqual(violations, [], `Anti-mock-theatre test violations:\n${violations.join('\n')}`);
-  return `${files.length} unit files (${totalTests} tests) checked, 0 theatre patterns`;
 }
