@@ -126,17 +126,22 @@ class NavigationTest {
         assertEquals(0, jumpRes.placesPlanned())
 
         val wall = flatWorld(maxX = 4, minZ = 0, maxZ = 0)
+        // 3-high wall forces walking through (2,64..65,0) rather than climbing over (2,65,0)
         wall.setCell(2, 64, 0, CellKind.SOLID)
         wall.setCell(2, 65, 0, CellKind.SOLID)
+        wall.setCell(2, 66, 0, CellKind.SOLID)
         assertFalse(PathSearch.findPath(wall, BlockPosDto(0, 64, 0), BlockPosDto(4, 64, 0), 0.8, 512, SearchOptions.DEFAULT).found())
         assertFalse(PathSearch.findPath(wall, BlockPosDto(0, 64, 0), BlockPosDto(4, 64, 0), 0.8, 512, SearchOptions.clearing(1)).found())
 
         val clearRes = PathSearch.findPath(wall, BlockPosDto(0, 64, 0), BlockPosDto(4, 64, 0), 0.8, 512, SearchOptions.clearing(2))
         assertTrue(clearRes.found(), clearRes.reason())
         assertTrue(clearRes.actions().contains(WaypointAction.CLEAR_BLOCK))
-        assertEquals(2, clearRes.clearCount())
+        // 1 CLEAR_BLOCK waypoint clears both blocks in the 2-high doorway
+        assertEquals(1, clearRes.clearCount())
 
         wall.setProtected(2, 64, 0, true)
+        wall.setProtected(2, 65, 0, true)
+        wall.setProtected(2, 66, 0, true)
         assertFalse(PathSearch.findPath(wall, BlockPosDto(0, 64, 0), BlockPosDto(4, 64, 0), 0.8, 512, SearchOptions.clearing(4)).found())
     }
 
@@ -161,7 +166,8 @@ class NavigationTest {
         assertTrue(wideRes.found(), wideRes.reason())
         assertEquals(3, wideRes.placesPlanned())
 
-        // Protected cell prevents placement (isModifiable == false)
+        // Protected cell prevents bridging across x=2 (ceiling blocks pillaring above x=2)
+        wideGap.fill(0, 5, 66, 66, 0, 0, CellKind.SOLID)
         wideGap.setProtected(2, 63, 0, true)
         assertFalse(wideGap.isModifiable(2, 63, 0))
         assertFalse(wideGap.isReplaceableForPlace(2, 63, 0))
@@ -170,20 +176,23 @@ class NavigationTest {
 
     @Test
     fun `PLACE_BLOCK pillars vertically and respects placeBudget and protection`() {
-        val cliff = flatWorld(maxX = 4, maxY = 70, minZ = 0, maxZ = 0)
-        cliff.fill(2, 4, 64, 65, 0, 0, CellKind.SOLID)
+        // 3-high cliff requires pillaring twice (y=64->65->66) then jumping to y=67
+        val cliff = flatWorld(maxX = 4, maxY = 72, minZ = 0, maxZ = 0)
+        cliff.fill(2, 4, 64, 66, 0, 0, CellKind.SOLID)
 
-        assertFalse(PathSearch.findPath(cliff, BlockPosDto(0, 64, 0), BlockPosDto(3, 66, 0), 0.8, 512, SearchOptions.DEFAULT).found())
-        assertFalse(PathSearch.findPath(cliff, BlockPosDto(0, 64, 0), BlockPosDto(3, 66, 0), 0.8, 512, SearchOptions.placing(1)).found())
+        assertFalse(PathSearch.findPath(cliff, BlockPosDto(0, 64, 0), BlockPosDto(3, 67, 0), 0.8, 512, SearchOptions.DEFAULT).found())
+        assertFalse(PathSearch.findPath(cliff, BlockPosDto(0, 64, 0), BlockPosDto(3, 67, 0), 0.8, 512, SearchOptions.placing(1)).found())
 
-        val pillarRes = PathSearch.findPath(cliff, BlockPosDto(0, 64, 0), BlockPosDto(3, 66, 0), 0.8, 512, SearchOptions.placing(2))
+        val pillarRes = PathSearch.findPath(cliff, BlockPosDto(0, 64, 0), BlockPosDto(3, 67, 0), 0.8, 512, SearchOptions.placing(2))
         assertTrue(pillarRes.found(), pillarRes.reason())
         assertEquals(2, pillarRes.placesPlanned())
         assertTrue(pillarRes.actions().contains(WaypointAction.PLACE_BLOCK))
 
-        cliff.setProtected(1, 64, 0, true)
+        for (px in -2..1) {
+            cliff.setProtected(px, 64, 0, true)
+        }
         assertFalse(cliff.isModifiable(1, 64, 0))
-        assertFalse(PathSearch.findPath(cliff, BlockPosDto(0, 64, 0), BlockPosDto(3, 66, 0), 0.8, 512, SearchOptions.placing(4)).found())
+        assertFalse(PathSearch.findPath(cliff, BlockPosDto(0, 64, 0), BlockPosDto(3, 67, 0), 0.8, 512, SearchOptions.placing(4)).found())
     }
 
     @Test

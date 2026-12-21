@@ -265,16 +265,6 @@ public final class TerrainSnapshot {
         return this;
     }
 
-    public TerrainSnapshot setReplaceable(int x, int y, int z, boolean replaceable) {
-        if (!inBounds(x, y, z)) {
-            return this;
-        }
-        int idx = index(x, y, z);
-        CellKind kind = KINDS[cells[idx] & 0xFF];
-        setBit(replaceableBits, idx, replaceable && (kind == CellKind.PASSABLE || kind == CellKind.WATER));
-        return this;
-    }
-
     public TerrainSnapshot setClearable(int x, int y, int z, boolean clearable) {
         if (!inBounds(x, y, z)) {
             return this;
@@ -287,16 +277,6 @@ public final class TerrainSnapshot {
             f = (byte) (f & ~FLAG_CLEARABLE);
         }
         flags[idx] = f;
-        return this;
-    }
-
-    public TerrainSnapshot setReplaceable(int x, int y, int z, boolean replaceable) {
-        if (!inBounds(x, y, z)) {
-            return this;
-        }
-        int idx = index(x, y, z);
-        CellKind kind = KINDS[cells[idx] & 0xFF];
-        setBit(replaceableBits, idx, replaceable && (kind == CellKind.PASSABLE || kind == CellKind.WATER));
         return this;
     }
 

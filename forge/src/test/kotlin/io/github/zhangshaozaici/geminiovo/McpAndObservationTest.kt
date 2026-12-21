@@ -13,9 +13,10 @@ import io.github.zhangshaozaici.geminiovo.perception.WorldObservation.SchematicM
 import io.github.zhangshaozaici.geminiovo.planning.PlanEngine
 import io.github.zhangshaozaici.geminiovo.runtime.ServerRuntime
 import io.github.zhangshaozaici.geminiovo.storage.HomePaths
+import net.minecraft.SharedConstants
 import net.minecraft.core.Direction
 import net.minecraft.world.Container
-import net.minecraft.world.SimpleContainer
+import net.minecraft.world.entity.player.Player
 import net.minecraft.world.item.ItemStack
 import net.minecraftforge.items.IItemHandler
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -24,6 +25,7 @@ import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.net.URI
@@ -37,6 +39,14 @@ import java.util.concurrent.TimeUnit
 import java.util.function.Function
 
 class McpAndObservationTest {
+
+    companion object {
+        @JvmStatic
+        @BeforeAll
+        fun initMc() {
+            SharedConstants.tryDetectVersion()
+        }
+    }
 
     private fun dummyDispatcher() = object : LocalMcpEndpoint.ToolDispatcher {
         override fun listToolDefinitions(): List<Map<String, Any>> = ServerRuntime.buildToolDefinitions()
@@ -195,7 +205,17 @@ class McpAndObservationTest {
 
         val nullHandler = readOnlyHandler(intArrayOf(64, 2048))
         val zeroHandler = readOnlyHandler(IntArray(0))
-        val fallback = SimpleContainer(9)
+        val fallback = object : Container {
+            override fun clearContent() {}
+            override fun getContainerSize(): Int = 9
+            override fun isEmpty(): Boolean = true
+            override fun getItem(slot: Int): ItemStack = throw AssertionError("Unused in selectStorage")
+            override fun removeItem(slot: Int, amount: Int): ItemStack = throw AssertionError("Read-only")
+            override fun removeItemNoUpdate(slot: Int): ItemStack = throw AssertionError("Read-only")
+            override fun setItem(slot: Int, stack: ItemStack) = throw AssertionError("Read-only")
+            override fun setChanged() = throw AssertionError("Read-only")
+            override fun stillValid(player: Player): Boolean = true
+        }
 
         val pickedHandler = selectMethod.invoke(null, Function<Direction?, IItemHandler?> { s -> if (s == null) nullHandler else null }, fallback)
         val handlerSource = pickedHandler.javaClass.getDeclaredMethod("capabilitySource").apply { isAccessible = true }.invoke(pickedHandler)

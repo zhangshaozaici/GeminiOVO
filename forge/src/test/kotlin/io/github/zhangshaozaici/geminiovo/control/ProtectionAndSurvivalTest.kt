@@ -18,6 +18,7 @@ import io.github.zhangshaozaici.geminiovo.model.BlockPosDto
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy
 import io.github.zhangshaozaici.geminiovo.runtime.ServerRuntime
 import io.github.zhangshaozaici.geminiovo.storage.CompanionStore
+import net.minecraft.SharedConstants
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.ListTag
 import net.minecraft.nbt.NbtIo
@@ -25,11 +26,20 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
 
 class ProtectionAndSurvivalTest {
+
+    companion object {
+        @JvmStatic
+        @BeforeAll
+        fun initMcVersion() {
+            SharedConstants.tryDetectVersion()
+        }
+    }
 
     @Test
     fun `AccessPolicy home zone blocks modify allows non-private containers denies private and isolates dimensions`() {
@@ -117,10 +127,10 @@ class ProtectionAndSurvivalTest {
 
         val policy = RescuePolicy.defaults()
         val normalHurt = HazardSnapshot(
-            stopped = false, alive = true, health = 12f, maxHealth = 20f, foodLevel = 10,
-            canEat = true, hasEdibleInInventory = true, inWater = false, airSupply = 300, maxAirSupply = 300,
-            inLava = false, onFire = false, inFireBlock = false,
-            hasRecentHostileDamage = true, hasNearbyHostile = true, isCurrentlyEating = false
+            false, true, 12f, 20f, 10,
+            true, true, false, 300, 300,
+            false, false, false,
+            true, true, false
         )
         val nonCombat = SelfRescueController.evaluate(normalHurt, policy, false, false)
         assertEquals(RescueKind.RETREAT_HOSTILE, nonCombat.kind())
@@ -133,10 +143,10 @@ class ProtectionAndSurvivalTest {
 
         // At critical HP, retreat immediately even in combat
         val critical = HazardSnapshot(
-            stopped = false, alive = true, health = 5f, maxHealth = 20f, foodLevel = 10,
-            canEat = true, hasEdibleInInventory = true, inWater = false, airSupply = 300, maxAirSupply = 300,
-            inLava = false, onFire = false, inFireBlock = false,
-            hasRecentHostileDamage = true, hasNearbyHostile = true, isCurrentlyEating = false
+            false, true, 5f, 20f, 10,
+            true, true, false, 300, 300,
+            false, false, false,
+            true, true, false
         )
         val critDecision = SelfRescueController.evaluate(critical, policy, true, true)
         assertEquals(RescueKind.RETREAT_HOSTILE, critDecision.kind())
@@ -206,10 +216,10 @@ class ProtectionAndSurvivalTest {
     @Test
     fun `SelfRescueController prioritizes drowning swim-up and picks safest farthest retreat cell`() {
         val drowning = HazardSnapshot(
-            stopped = false, alive = true, health = 20f, maxHealth = 20f, foodLevel = 20,
-            canEat = false, hasEdibleInInventory = false, inWater = true, airSupply = 100, maxAirSupply = 300,
-            inLava = false, onFire = false, inFireBlock = false,
-            hasRecentHostileDamage = false, hasNearbyHostile = false, isCurrentlyEating = false
+            false, true, 20f, 20f, 20,
+            false, false, true, 100, 300,
+            false, false, false,
+            false, false, false
         )
         assertEquals(RescueKind.SWIM_UP, SelfRescueController.evaluate(drowning, RescuePolicy.defaults()).kind())
         assertEquals(RescueKind.YIELDED_STOPPED, SelfRescueController.evaluate(drowning.copy(stopped = true), RescuePolicy.defaults()).kind())
@@ -227,10 +237,10 @@ class ProtectionAndSurvivalTest {
     }
 
     private fun HazardSnapshot.copy(stopped: Boolean): HazardSnapshot = HazardSnapshot(
-        stopped = stopped, alive = alive, health = health, maxHealth = maxHealth, foodLevel = foodLevel,
-        canEat = canEat, hasEdibleInInventory = hasEdibleInInventory, inWater = inWater,
-        airSupply = airSupply, maxAirSupply = maxAirSupply, inLava = inLava, onFire = onFire,
-        inFireBlock = inFireBlock, hasRecentHostileDamage = hasRecentHostileDamage,
-        hasNearbyHostile = hasNearbyHostile, isCurrentlyEating = isCurrentlyEating
+        stopped, alive, health, maxHealth, foodLevel,
+        canEat, hasEdibleInInventory, inWater,
+        airSupply, maxAirSupply, inLava, onFire,
+        inFireBlock, hasRecentHostileDamage,
+        hasNearbyHostile, isCurrentlyEating
     )
 }
