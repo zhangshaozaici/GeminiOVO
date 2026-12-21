@@ -131,10 +131,10 @@ public final class CompanionLifecycle {
         String name = store.getCompanionName();
         GameProfile profile = new GameProfile(uuid, name);
 
-        rotateEvidenceSession();
-        CompanionConnection conn = new CompanionConnection(evidenceBus);
+        resetEvidenceSession();
+        CompanionConnection conn = new CompanionConnection();
         CompanionPlayer player = new CompanionPlayer(server, overworld, profile, hooks);
-        CompanionPacketListener listener = new CompanionPacketListener(server, conn, player, evidenceBus);
+        CompanionPacketListener listener = new CompanionPacketListener(server, conn, player);
         player.connection = listener;
 
         // Load vanilla playerdata/<uuid>.dat if it already exists
@@ -151,8 +151,8 @@ public final class CompanionLifecycle {
 
         // Register in PlayerList and ServerLevel cleanly using real Minecraft player lifecycle
         server.getPlayerList().placeNewPlayer(conn, player);
-        // Re-attach our CompanionPacketListener so keep-alive never kicks and all inbound packets route to PacketEvidenceBus
-        player.connection = new CompanionPacketListener(server, conn, player, evidenceBus);
+        // Re-attach our CompanionPacketListener so keep-alive never kicks
+        player.connection = new CompanionPacketListener(server, conn, player);
         player.setGameMode(GameType.SURVIVAL);
         clearSpawnInvulnerability(player);
 
@@ -201,7 +201,7 @@ public final class CompanionLifecycle {
         this.activePlayer = null;
         this.activeConnection = null;
         this.holdingChunkTickets = false;
-        rotateEvidenceSession();
+        resetEvidenceSession();
 
         if (saveWorldFlag) {
             store.setCompanionWasPresentOnShutdown(false);
@@ -255,11 +255,11 @@ public final class CompanionLifecycle {
             respawnPos = findSafeSpawnNear(overworld, boundOwner != null ? boundOwner.blockPosition() : overworld.getSharedSpawnPos());
         }
 
-        rotateEvidenceSession();
+        resetEvidenceSession();
         GameProfile profile = new GameProfile(uuid, name);
-        CompanionConnection conn = new CompanionConnection(evidenceBus);
+        CompanionConnection conn = new CompanionConnection();
         CompanionPlayer fresh = new CompanionPlayer(server, respawnLevel, profile, hooks);
-        fresh.connection = new CompanionPacketListener(server, conn, fresh, evidenceBus);
+        fresh.connection = new CompanionPacketListener(server, conn, fresh);
 
         fresh.setHealth(fresh.getMaxHealth());
         fresh.getFoodData().setFoodLevel(20);
@@ -269,7 +269,7 @@ public final class CompanionLifecycle {
         }
 
         server.getPlayerList().placeNewPlayer(conn, fresh);
-        fresh.connection = new CompanionPacketListener(server, conn, fresh, evidenceBus);
+        fresh.connection = new CompanionPacketListener(server, conn, fresh);
         fresh.setGameMode(GameType.SURVIVAL);
         fresh.setHealth(fresh.getMaxHealth());
         clearSpawnInvulnerability(fresh);
@@ -295,12 +295,12 @@ public final class CompanionLifecycle {
             activeConnection = null;
             holdingChunkTickets = false;
         }
-        rotateEvidenceSession();
+        resetEvidenceSession();
     }
 
-    private void rotateEvidenceSession() {
+    private void resetEvidenceSession() {
         if (evidenceBus != null) {
-            evidenceBus.startNewSession();
+            evidenceBus.resetSession();
         }
     }
 

@@ -14,23 +14,6 @@ import net.minecraft.nbt.LongTag;
 import net.minecraft.nbt.ShortTag;
 import net.minecraft.nbt.StringTag;
 import net.minecraft.nbt.Tag;
-import net.minecraft.network.protocol.Packet;
-import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket;
-import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
-import net.minecraft.network.protocol.game.ClientboundContainerClosePacket;
-import net.minecraft.network.protocol.game.ClientboundContainerSetContentPacket;
-import net.minecraft.network.protocol.game.ClientboundContainerSetDataPacket;
-import net.minecraft.network.protocol.game.ClientboundContainerSetSlotPacket;
-import net.minecraft.network.protocol.game.ClientboundDamageEventPacket;
-import net.minecraft.network.protocol.game.ClientboundEntityEventPacket;
-import net.minecraft.network.protocol.game.ClientboundOpenScreenPacket;
-import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
-import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
-import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
-import net.minecraft.network.protocol.game.ClientboundSetHealthPacket;
-import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
-import net.minecraft.network.syncher.SynchedEntityData;
-import net.minecraft.world.entity.Pose;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.state.BlockState;
@@ -46,41 +29,17 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HexFormat;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Supplier;
 
 /**
- * Captures real server-to-companion inbound sync packets from CompanionConnection
- * and delivery attribution confirmations, routing them to OperationJournal.
+ * Lightweight open-menu session tracker and pure ItemStack/BlockState snapshot helpers.
+ * No packet interception or inbound evidence bus is used for in-process Forge execution.
  */
 public final class PacketEvidenceBus {
-
-    public sealed interface InboundEvidence permits
-        ContainerSlotPacketEvidence,
-        ContainerContentPacketEvidence,
-        ContainerDataPacketEvidence,
-        ContainerOpenEvidence,
-        ContainerCloseEvidence,
-        BlockUpdateEvidence,
-        BlockEntityUpdateEvidence,
-        DeliveryAttributionEvidence,
-        PlayerHealthFoodEvidence,
-        EntityMountEvidence,
-        EntityEventEvidence,
-        SleepStateEvidence {
-        String packetKey();
-        long capturedAtTick();
-        boolean isContainerSync();
-        boolean isDeliveryAttribution();
-    }
 
     public record SlotItemSnapshot(
         int slot,
@@ -110,588 +69,81 @@ public final class PacketEvidenceBus {
         }
     }
 
-    public record ContainerSlotPacketEvidence(
-        String packetKey,
-        long capturedAtTick,
-        int containerId,
-        int stateId,
-        int slot,
-        String itemId,
-        int count,
-        long menuGeneration,
-        @Nullable Integer damage,
-        @Nullable String variantFingerprint,
-        @Nullable String connectionSessionId,
-        long evidenceSeq
-    ) implements InboundEvidence {
-        public ContainerSlotPacketEvidence(
-            String packetKey,
-            long capturedAtTick,
-            int containerId,
-            int stateId,
-            int slot,
-            String itemId,
-            int count
-        ) {
-            this(packetKey, capturedAtTick, containerId, stateId, slot, itemId, count, 0L, null, null, null, 0L);
-        }
-        public ContainerSlotPacketEvidence(
-            String packetKey,
-            long capturedAtTick,
-            int containerId,
-            int stateId,
-            int slot,
-            String itemId,
-            int count,
-            long menuGeneration
-        ) {
-            this(packetKey, capturedAtTick, containerId, stateId, slot, itemId, count, menuGeneration, null, null, null, 0L);
-        }
-        public SlotItemSnapshot toSlotSnapshot() {
-            return new SlotItemSnapshot(slot, itemId, count, damage, variantFingerprint);
-        }
-        @Override public boolean isContainerSync() { return true; }
-        @Override public boolean isDeliveryAttribution() { return false; }
-    }
-
-    public record ContainerContentPacketEvidence(
-        String packetKey,
-        long capturedAtTick,
-        int containerId,
-        int stateId,
-        List<SlotItemSnapshot> slots,
-        String carriedItemId,
-        int carriedCount,
-        long menuGeneration,
-        @Nullable Integer carriedDamage,
-        @Nullable String carriedVariantFingerprint,
-        @Nullable String connectionSessionId,
-        long evidenceSeq
-    ) implements InboundEvidence {
-        public ContainerContentPacketEvidence(
-            String packetKey,
-            long capturedAtTick,
-            int containerId,
-            int stateId,
-            List<SlotItemSnapshot> slots,
-            String carriedItemId,
-            int carriedCount
-        ) {
-            this(packetKey, capturedAtTick, containerId, stateId, slots, carriedItemId, carriedCount, 0L, null, null, null, 0L);
-        }
-        public ContainerContentPacketEvidence(
-            String packetKey,
-            long capturedAtTick,
-            int containerId,
-            int stateId,
-            List<SlotItemSnapshot> slots,
-            String carriedItemId,
-            int carriedCount,
-            long menuGeneration
-        ) {
-            this(packetKey, capturedAtTick, containerId, stateId, slots, carriedItemId, carriedCount, menuGeneration, null, null, null, 0L);
-        }
-        @Override public boolean isContainerSync() { return true; }
-        @Override public boolean isDeliveryAttribution() { return false; }
-    }
-
-    public record ContainerDataPacketEvidence(
-        String packetKey,
-        long capturedAtTick,
-        int containerId,
-        int dataId,
-        int value,
-        long menuGeneration
-    ) implements InboundEvidence {
-        @Override public boolean isContainerSync() { return false; }
-        @Override public boolean isDeliveryAttribution() { return false; }
-    }
-
-    public record InteractionContext(
-        @Nullable String opId,
-        @Nullable String dimensionId,
-        @Nullable BlockPosDto pos,
-        int targetEntityId,
-        @Nullable String sessionId
-    ) {}
-
-    public record BlockUpdateEvidence(
-        String packetKey,
-        long capturedAtTick,
-        BlockPosDto pos,
-        String blockId,
-        @Nullable String dimensionId,
-        @Nullable String blockStateSignature
-    ) implements InboundEvidence {
-        public BlockUpdateEvidence(
-            String packetKey,
-            long capturedAtTick,
-            BlockPosDto pos,
-            String blockId,
-            @Nullable String dimensionId
-        ) {
-            this(packetKey, capturedAtTick, pos, blockId, dimensionId, null);
-        }
-        @Override public boolean isContainerSync() { return false; }
-        @Override public boolean isDeliveryAttribution() { return false; }
-    }
-
-    public record BlockEntityUpdateEvidence(
-        String packetKey,
-        long capturedAtTick,
-        BlockPosDto pos,
-        @Nullable String dimensionId,
-        String nbtHash
-    ) implements InboundEvidence {
-        public BlockEntityUpdateEvidence {
-            nbtHash = nbtHash == null ? "" : nbtHash;
-        }
-        @Override public boolean isContainerSync() { return false; }
-        @Override public boolean isDeliveryAttribution() { return false; }
-    }
-
-    private record MenuDataKey(int containerId, long menuGeneration) {}
-
-    public record ContainerOpenEvidence(
-        String packetKey,
-        long capturedAtTick,
-        int containerId,
-        long menuGeneration,
-        @Nullable String sourceOpId,
-        @Nullable BlockPosDto sourcePos,
-        @Nullable String dimensionId,
-        int sourceEntityId,
-        @Nullable String connectionSessionId
-    ) implements InboundEvidence {
-        public ContainerOpenEvidence(
-            String packetKey,
-            long capturedAtTick,
-            int containerId
-        ) {
-            this(packetKey, capturedAtTick, containerId, 0L, null, null, null, -1, null);
-        }
-        public ContainerOpenEvidence(
-            String packetKey,
-            long capturedAtTick,
-            int containerId,
-            long menuGeneration
-        ) {
-            this(packetKey, capturedAtTick, containerId, menuGeneration, null, null, null, -1, null);
-        }
-        @Override public boolean isContainerSync() { return false; }
-        @Override public boolean isDeliveryAttribution() { return false; }
-    }
-
-    public record ContainerCloseEvidence(
-        String packetKey,
-        long capturedAtTick,
-        int containerId
-    ) implements InboundEvidence {
-        @Override public boolean isContainerSync() { return false; }
-        @Override public boolean isDeliveryAttribution() { return false; }
-    }
-
-    public record DeliveryAttributionEvidence(
-        String packetKey,
-        long capturedAtTick,
-        String opId,
-        UUID ownerUuid,
-        UUID itemEntityUuid,
-        String itemId,
-        int pickedCount,
-        int ownerTotalItemCountAfter
-    ) implements InboundEvidence {
-        @Override public boolean isContainerSync() { return false; }
-        @Override public boolean isDeliveryAttribution() { return true; }
-    }
-
-    public record PlayerHealthFoodEvidence(
-        String packetKey,
-        long capturedAtTick,
-        float health,
-        int food,
-        float saturation
-    ) implements InboundEvidence {
-        @Override public boolean isContainerSync() { return false; }
-        @Override public boolean isDeliveryAttribution() { return false; }
-    }
-
-    public record EntityMountEvidence(
-        String packetKey,
-        long capturedAtTick,
-        int vehicleEntityId,
-        List<Integer> passengerEntityIds
-    ) implements InboundEvidence {
-        public EntityMountEvidence {
-            passengerEntityIds = passengerEntityIds == null ? List.of() : List.copyOf(passengerEntityIds);
-        }
-        @Override public boolean isContainerSync() { return false; }
-        @Override public boolean isDeliveryAttribution() { return false; }
-    }
-
-    public record EntityEventEvidence(
-        String packetKey,
-        long capturedAtTick,
-        String eventKind,
-        int entityId,
-        int eventCode,
-        int sourceTypeId,
-        int sourceCauseId,
-        int sourceDirectId,
-        List<Integer> removedEntityIds
-    ) implements InboundEvidence {
-        public EntityEventEvidence {
-            eventKind = eventKind == null ? "" : eventKind;
-            removedEntityIds = removedEntityIds == null ? List.of() : List.copyOf(removedEntityIds);
-        }
-        @Override public boolean isContainerSync() { return false; }
-        @Override public boolean isDeliveryAttribution() { return false; }
-    }
-
-    public record SleepStateEvidence(
-        String packetKey,
-        long capturedAtTick,
-        int entityId,
-        Pose pose,
-        boolean sleeping
-    ) implements InboundEvidence {
-        @Override public boolean isContainerSync() { return false; }
-        @Override public boolean isDeliveryAttribution() { return false; }
-    }
-
-    public interface Listener {
-        void onEvidence(InboundEvidence evidence);
-    }
-
-    private final AtomicLong seq = new AtomicLong(1);
-    private final AtomicLong sessionSeq = new AtomicLong(1);
-    private final List<Listener> listeners = new CopyOnWriteArrayList<>();
-    private final Map<MenuDataKey, Map<Integer, Integer>> latestMenuData = new HashMap<>();
-    private final ThreadLocal<InteractionContext> activeInteractionContext = new ThreadLocal<>();
-
-    private volatile long currentTick = 0L;
-    private volatile String connectionSessionId = "session-1";
-    @Nullable
-    private volatile Supplier<String> dimensionSupplier = null;
+    private String connectionSessionId = UUID.randomUUID().toString();
     private long currentMenuGeneration = 0L;
-    private int currentOpenContainerId = 0;
-    @Nullable private WeakReference<AbstractContainerMenu> openMenuRef;
-    @Nullable
-    private volatile PlayerHealthFoodEvidence latestHealthFood = null;
-    @Nullable
-    private volatile EntityMountEvidence latestMount = null;
-    @Nullable
-    private volatile SleepStateEvidence latestSleepState = null;
+    private int openContainerId = 0;
+    @Nullable private BlockPosDto openContainerPos = null;
+    @Nullable private String openContainerDimension = null;
+    @Nullable private WeakReference<AbstractContainerMenu> openMenuRef = null;
 
     public PacketEvidenceBus() {
     }
 
-    public void setDimensionSupplier(@Nullable Supplier<String> dimensionSupplier) {
-        this.dimensionSupplier = dimensionSupplier;
+    public synchronized String getConnectionSessionId() {
+        return connectionSessionId;
     }
 
     public synchronized long getCurrentMenuGeneration() {
         return currentMenuGeneration;
     }
 
-    public String getConnectionSessionId() {
-        return connectionSessionId;
+    public synchronized int getOpenContainerId() {
+        return openContainerId;
     }
 
-    public long getCurrentEvidenceSeq() {
-        return Math.max(0L, seq.get() - 1L);
+    public synchronized long onMenuOpened(int containerId, @Nullable BlockPosDto pos, @Nullable String dimId) {
+        currentMenuGeneration++;
+        openContainerId = containerId;
+        openContainerPos = pos;
+        openContainerDimension = dimId;
+        openMenuRef = null;
+        return currentMenuGeneration;
     }
 
-    public synchronized String startNewSession() {
-        String next = "session-" + sessionSeq.incrementAndGet();
-        this.connectionSessionId = next;
-        this.currentOpenContainerId = 0;
-        this.openMenuRef = null;
-        this.latestMenuData.clear();
-        this.activeInteractionContext.remove();
-        return next;
-    }
-
-    public synchronized void resetSession() {
-        this.connectionSessionId = "session-1";
-        this.sessionSeq.set(1L);
-        this.currentOpenContainerId = 0;
-        this.openMenuRef = null;
-        this.latestMenuData.clear();
-        this.activeInteractionContext.remove();
-    }
-
-    public void beginInteractionContext(
-        @Nullable String opId,
-        @Nullable String dimensionId,
-        @Nullable BlockPosDto pos,
-        int targetEntityId
-    ) {
-        beginInteractionContext(opId, dimensionId, pos, targetEntityId, this.connectionSessionId);
-    }
-
-    public void beginInteractionContext(
-        @Nullable String opId,
-        @Nullable String dimensionId,
-        @Nullable BlockPosDto pos,
-        int targetEntityId,
-        @Nullable String sessionId
-    ) {
-        String effSession = (sessionId == null || sessionId.isBlank()) ? this.connectionSessionId : sessionId;
-        activeInteractionContext.set(new InteractionContext(opId, dimensionId, pos, targetEntityId, effSession));
-    }
-
-    public void endInteractionContext() {
-        activeInteractionContext.remove();
+    public synchronized void onMenuClosed() {
+        openContainerId = 0;
+        openContainerPos = null;
+        openContainerDimension = null;
+        openMenuRef = null;
     }
 
     @Nullable
-    public InteractionContext getActiveInteractionContext() {
-        return activeInteractionContext.get();
+    public synchronized BlockPosDto getOpenContainerPos() {
+        return openContainerPos;
     }
 
-    public synchronized boolean isCurrentMenu(int containerId, long generation) {
-        return containerId > 0 && containerId == currentOpenContainerId && generation == currentMenuGeneration
-            && (openMenuRef == null || openMenuRef.get() != null);
+    @Nullable
+    public synchronized String getOpenContainerDimension() {
+        return openContainerDimension;
     }
 
-    /** Bind at most one game menu to each opening. Only another open packet can replace it. */
-    public synchronized boolean matchesOpenMenu(@Nullable AbstractContainerMenu menu, long generation) {
-        if (menu == null || !isCurrentMenu(menu.containerId, generation)) return false;
-        if (openMenuRef == null) openMenuRef = new WeakReference<>(menu);
+    /** Bind at most one menu object to each opening; a different instance fails closed. */
+    public synchronized boolean matchesOpenMenu(
+        @Nullable AbstractContainerMenu menu,
+        int expectedContainerId,
+        long expectedMenuGen
+    ) {
+        if (menu == null || expectedContainerId <= 0 || expectedMenuGen <= 0L) return false;
+        if (openContainerId != expectedContainerId || menu.containerId != expectedContainerId) return false;
+        if (currentMenuGeneration != expectedMenuGen) return false;
+        if (openMenuRef == null) {
+            openMenuRef = new WeakReference<>(menu);
+            return true;
+        }
         if (openMenuRef.get() == menu) return true;
         openMenuRef.clear();
         return false;
     }
 
-    public synchronized Map<Integer, Integer> getLatestMenuData(int containerId, long menuGeneration) {
-        Map<Integer, Integer> cached = latestMenuData.get(new MenuDataKey(containerId, menuGeneration));
-        return cached == null || cached.isEmpty() ? Map.of() : Map.copyOf(cached);
-    }
-
-    @Nullable
-    public PlayerHealthFoodEvidence getLatestHealthFood() {
-        return latestHealthFood;
-    }
-
-    @Nullable
-    public EntityMountEvidence getLatestMount() {
-        return latestMount;
-    }
-
-    @Nullable
-    public SleepStateEvidence getLatestSleepState() {
-        return latestSleepState;
-    }
-
-    public void setCurrentTick(long tick) {
-        this.currentTick = tick;
-    }
-
-    public void addListener(Listener listener) {
-        listeners.add(listener);
-    }
-
-    public void onServerPacketToCompanion(Packet<?> packet) {
-        String dim = dimensionSupplier != null ? dimensionSupplier.get() : null;
-        onServerPacketToCompanion(packet, dim);
-    }
-
-    public void onServerPacketToCompanion(Packet<?> packet, @Nullable String dimensionId) {
-        if (packet == null) return;
-        if (packet instanceof ClientboundContainerSetSlotPacket slotPkt) {
-            int cid = slotPkt.getContainerId();
-            int slot = slotPkt.getSlot();
-            SlotItemSnapshot snap = snapshotOf(slot, slotPkt.getItem());
-            long menuGen = menuGenerationForSlotPacket(cid, slot);
-            long evSeq = seq.getAndIncrement();
-            String sess = connectionSessionId;
-            String key = "slot:" + evSeq + ":" + cid + ":" + slotPkt.getStateId() + ":" + slot;
-            publish(new ContainerSlotPacketEvidence(
-                key, currentTick, cid, slotPkt.getStateId(), slot, snap.itemId(), snap.count(), menuGen,
-                snap.damage(), snap.variantFingerprint(), sess, evSeq
-            ));
-        } else if (packet instanceof ClientboundContainerSetContentPacket contentPkt) {
-            List<ItemStack> items = contentPkt.getItems();
-            List<SlotItemSnapshot> snaps = new ArrayList<>(items.size());
-            for (int i = 0; i < items.size(); i++) {
-                snaps.add(snapshotOf(i, items.get(i)));
-            }
-            SlotItemSnapshot carried = snapshotOf(-1, contentPkt.getCarriedItem());
-            int cid = contentPkt.getContainerId();
-            long menuGen = menuGenerationForContentPacket(cid);
-            long evSeq = seq.getAndIncrement();
-            String sess = connectionSessionId;
-            String key = "content:" + evSeq + ":" + cid + ":" + contentPkt.getStateId();
-            publish(new ContainerContentPacketEvidence(
-                key, currentTick, cid, contentPkt.getStateId(),
-                List.copyOf(snaps), carried.itemId(), carried.count(), menuGen,
-                carried.damage(), carried.variantFingerprint(), sess, evSeq
-            ));
-        } else if (packet instanceof ClientboundContainerSetDataPacket dataPkt) {
-            int cid = dataPkt.getContainerId();
-            int dataId = dataPkt.getId();
-            int value = dataPkt.getValue();
-            long menuGen;
-            synchronized (this) {
-                menuGen = menuGenerationForContentPacket(cid);
-                if (menuGen > 0L) {
-                    latestMenuData
-                        .computeIfAbsent(new MenuDataKey(cid, menuGen), k -> new LinkedHashMap<>())
-                        .put(dataId, value);
-                }
-            }
-            String key = "data:" + seq.getAndIncrement() + ":" + cid + ":" + dataId;
-            publish(new ContainerDataPacketEvidence(key, currentTick, cid, dataId, value, menuGen));
-        } else if (packet instanceof ClientboundBlockUpdatePacket blockPkt) {
-            BlockPosDto pos = BlockPosDto.from(blockPkt.getPos());
-            BlockState state = blockPkt.getBlockState();
-            String blockId = blockIdOf(state);
-            String stateSig = state == null ? null : state.toString();
-            String key = "block:" + seq.getAndIncrement() + ":" + pos.key();
-            publish(new BlockUpdateEvidence(key, currentTick, pos, blockId, dimensionId, stateSig));
-        } else if (packet instanceof ClientboundBlockEntityDataPacket bePkt) {
-            BlockPosDto pos = BlockPosDto.from(bePkt.getPos());
-            String nbtHash = canonicalTagFingerprint(bePkt.getTag());
-            String key = "be:" + seq.getAndIncrement() + ":" + pos.key();
-            publish(new BlockEntityUpdateEvidence(key, currentTick, pos, dimensionId, nbtHash));
-        } else if (packet instanceof ClientboundSectionBlocksUpdatePacket secPkt) {
-            secPkt.runUpdates((pos, state) -> {
-                BlockPosDto dto = BlockPosDto.from(pos);
-                String blockId = blockIdOf(state);
-                String stateSig = state == null ? null : state.toString();
-                String key = "secblock:" + seq.getAndIncrement() + ":" + dto.key();
-                publish(new BlockUpdateEvidence(key, currentTick, dto, blockId, dimensionId, stateSig));
-            });
-        } else if (packet instanceof ClientboundOpenScreenPacket openPkt) {
-            int cid = openPkt.getContainerId();
-            long menuGen = onMenuOpened(cid);
-            InteractionContext ctx = activeInteractionContext.get();
-            String srcOpId = ctx != null ? ctx.opId() : null;
-            BlockPosDto srcPos = ctx != null ? ctx.pos() : null;
-            String srcDim = ctx != null && ctx.dimensionId() != null ? ctx.dimensionId() : dimensionId;
-            int srcEntityId = ctx != null ? ctx.targetEntityId() : -1;
-            String sessId = ctx != null && ctx.sessionId() != null && !ctx.sessionId().isBlank()
-                ? ctx.sessionId() : connectionSessionId;
-            String key = "open:" + seq.getAndIncrement() + ":" + cid;
-            publish(new ContainerOpenEvidence(
-                key, currentTick, cid, menuGen, srcOpId, srcPos, srcDim, srcEntityId, sessId
-            ));
-        } else if (packet instanceof ClientboundContainerClosePacket closePkt) {
-            int cid = closePkt.getContainerId();
-            onMenuClosed(cid);
-            String key = "close:" + seq.getAndIncrement() + ":" + cid;
-            publish(new ContainerCloseEvidence(key, currentTick, cid));
-        } else if (packet instanceof ClientboundSetHealthPacket healthPkt) {
-            String key = "health:" + seq.getAndIncrement();
-            PlayerHealthFoodEvidence ev = new PlayerHealthFoodEvidence(
-                key, currentTick, healthPkt.getHealth(), healthPkt.getFood(), healthPkt.getSaturation()
-            );
-            this.latestHealthFood = ev;
-            publish(ev);
-        } else if (packet instanceof ClientboundSetPassengersPacket passPkt) {
-            int[] rawPassengers = passPkt.getPassengers();
-            List<Integer> passengers = new ArrayList<>(rawPassengers.length);
-            for (int pid : rawPassengers) {
-                passengers.add(pid);
-            }
-            String key = "mount:" + seq.getAndIncrement() + ":" + passPkt.getVehicle();
-            EntityMountEvidence ev = new EntityMountEvidence(
-                key, currentTick, passPkt.getVehicle(), passengers
-            );
-            this.latestMount = ev;
-            publish(ev);
-        } else if (packet instanceof ClientboundDamageEventPacket dmgPkt) {
-            String key = "damage:" + seq.getAndIncrement() + ":" + dmgPkt.entityId();
-            publish(new EntityEventEvidence(
-                key, currentTick, "damage", dmgPkt.entityId(), 0,
-                dmgPkt.sourceTypeId(), dmgPkt.sourceCauseId(), dmgPkt.sourceDirectId(), List.of()
-            ));
-        } else if (packet instanceof ClientboundEntityEventPacket entEvPkt) {
-            int eventCode = Byte.toUnsignedInt(entEvPkt.getEventId());
-            String key = "entity_event:" + seq.getAndIncrement() + ":" + eventCode;
-            publish(new EntityEventEvidence(
-                key, currentTick, "entity_event", -1, eventCode, -1, -1, -1, List.of()
-            ));
-        } else if (packet instanceof ClientboundRemoveEntitiesPacket remPkt) {
-            List<Integer> removed = List.copyOf(remPkt.getEntityIds());
-            String key = "remove_entities:" + seq.getAndIncrement();
-            publish(new EntityEventEvidence(
-                key, currentTick, "remove_entities", -1, 0, -1, -1, -1, removed
-            ));
-        } else if (packet instanceof ClientboundSetEntityDataPacket dataPkt) {
-            Pose updatedPose = null;
-            for (SynchedEntityData.DataValue<?> item : dataPkt.packedItems()) {
-                if (item.value() instanceof Pose pose) {
-                    updatedPose = pose;
-                }
-            }
-            if (updatedPose != null) {
-                String key = "sleep:" + seq.getAndIncrement() + ":" + dataPkt.id();
-                SleepStateEvidence ev = new SleepStateEvidence(
-                    key, currentTick, dataPkt.id(), updatedPose, updatedPose == Pose.SLEEPING
-                );
-                this.latestSleepState = ev;
-                publish(ev);
-            }
-        }
-    }
-
-    private synchronized long onMenuOpened(int containerId) {
-        currentMenuGeneration++;
-        currentOpenContainerId = containerId;
+    public synchronized void resetSession() {
+        connectionSessionId = UUID.randomUUID().toString();
+        openContainerId = 0;
+        openContainerPos = null;
+        openContainerDimension = null;
         openMenuRef = null;
-        latestMenuData.clear();
-        return currentMenuGeneration;
     }
 
-    private synchronized void onMenuClosed(int containerId) {
-        if (containerId == currentOpenContainerId) {
-            currentOpenContainerId = 0;
-            openMenuRef = null;
-            latestMenuData.clear();
-        }
-    }
-
-    private synchronized long menuGenerationForSlotPacket(int containerId, int slot) {
-        if (currentOpenContainerId != 0 && (containerId == currentOpenContainerId || (containerId == -1 && slot == -1))) {
-            return currentMenuGeneration;
-        }
-        return 0L;
-    }
-
-    private synchronized long menuGenerationForContentPacket(int containerId) {
-        if (currentOpenContainerId != 0 && containerId == currentOpenContainerId) {
-            return currentMenuGeneration;
-        }
-        return 0L;
-    }
-
-    public void onOwnerDeliveryPickup(
-        String opId,
-        UUID ownerUuid,
-        UUID itemEntityUuid,
-        String itemId,
-        int pickedCount,
-        int ownerTotalItemCountAfter
-    ) {
-        String key = "deliver:" + seq.getAndIncrement() + ":" + opId + ":" + itemEntityUuid;
-        publish(new DeliveryAttributionEvidence(
-            key, currentTick, opId, ownerUuid, itemEntityUuid, itemId, pickedCount, ownerTotalItemCountAfter
-        ));
-    }
-
-    private void publish(InboundEvidence evidence) {
-        dispatchToListeners(evidence);
-    }
-
-    private void dispatchToListeners(InboundEvidence ev) {
-        for (Listener l : listeners) {
-            l.onEvidence(ev);
-        }
-    }
-
-    public static String itemIdOf(ItemStack stack) {
+    public static String itemIdOf(@Nullable ItemStack stack) {
         if (stack == null || stack.isEmpty()) return "minecraft:air";
         var key = ForgeRegistries.ITEMS.getKey(stack.getItem());
         return key == null ? "minecraft:air" : key.toString();
@@ -702,12 +154,34 @@ public final class PacketEvidenceBus {
         return stack.getDamageValue();
     }
 
-    public static SlotItemSnapshot snapshotOf(int slot, @Nullable ItemStack stack) {
+    public static String variantFingerprintOf(@Nullable ItemStack stack) {
+        if (stack == null || stack.isEmpty()) return "";
+        return canonicalTagFingerprint(stack.getTag(), damageOf(stack));
+    }
+
+    public static String normalizeItemId(@Nullable String itemId) {
+        if (itemId == null) return "minecraft:air";
+        String norm = itemId.trim().toLowerCase(Locale.ROOT);
+        if (norm.isEmpty()) return "minecraft:air";
+        return norm.indexOf(':') >= 0 ? norm : "minecraft:" + norm;
+    }
+
+    public static SlotItemSnapshot captureItemStack(int slot, @Nullable ItemStack stack) {
         if (stack == null || stack.isEmpty()) {
             return new SlotItemSnapshot(slot, "minecraft:air", 0, 0, "");
         }
         int dmg = damageOf(stack);
         return new SlotItemSnapshot(slot, itemIdOf(stack), stack.getCount(), dmg, canonicalTagFingerprint(stack.getTag(), dmg));
+    }
+
+    public static SlotItemSnapshot snapshotOf(int slot, @Nullable ItemStack stack) {
+        return captureItemStack(slot, stack);
+    }
+
+    public static String blockIdOf(@Nullable BlockState state) {
+        if (state == null) return "minecraft:air";
+        var key = ForgeRegistries.BLOCKS.getKey(state.getBlock());
+        return key == null ? "minecraft:air" : key.toString();
     }
 
     public static String canonicalTagFingerprint(@Nullable CompoundTag tag) {
@@ -736,8 +210,8 @@ public final class PacketEvidenceBus {
             dos.writeByte(Tag.TAG_COMPOUND);
             dos.writeInt(keys.size());
             for (String key : keys) {
-                writeLengthPrefixedString(dos, key);
-                writeCanonicalTag(dos, tag.get(key));
+                writeString(dos, key);
+                writeTag(dos, tag.get(key));
             }
             dos.flush();
             return "sha256:" + HexFormat.of().formatHex(md.digest());
@@ -746,34 +220,31 @@ public final class PacketEvidenceBus {
         }
     }
 
-    private static void writeLengthPrefixedString(DataOutputStream dos, String value) throws IOException {
+    private static void writeString(DataOutputStream dos, String value) throws IOException {
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
         dos.writeInt(bytes.length);
         dos.write(bytes);
     }
 
-    private static void writeCanonicalTag(DataOutputStream dos, @Nullable Tag tag) throws IOException {
+    private static void writeTag(DataOutputStream dos, @Nullable Tag tag) throws IOException {
         if (tag == null) {
             dos.writeByte(Tag.TAG_END);
             return;
         }
-        byte id = tag.getId();
-        dos.writeByte(id);
+        dos.writeByte(tag.getId());
         if (tag instanceof CompoundTag compound) {
             List<String> keys = new ArrayList<>(compound.getAllKeys());
             Collections.sort(keys);
             dos.writeInt(keys.size());
             for (String key : keys) {
-                writeLengthPrefixedString(dos, key);
-                writeCanonicalTag(dos, compound.get(key));
+                writeString(dos, key);
+                writeTag(dos, compound.get(key));
             }
         } else if (tag instanceof ListTag list) {
             dos.writeInt(list.size());
-            for (Tag elem : list) {
-                writeCanonicalTag(dos, elem);
-            }
+            for (Tag elem : list) writeTag(dos, elem);
         } else if (tag instanceof StringTag str) {
-            writeLengthPrefixedString(dos, str.getAsString());
+            writeString(dos, str.getAsString());
         } else if (tag instanceof ByteTag b) {
             dos.writeByte(b.getAsByte());
         } else if (tag instanceof ShortTag s) {
@@ -799,13 +270,7 @@ public final class PacketEvidenceBus {
             dos.writeInt(arr.length);
             for (long v : arr) dos.writeLong(v);
         } else {
-            writeLengthPrefixedString(dos, tag.getAsString());
+            writeString(dos, tag.getAsString());
         }
-    }
-
-    public static String blockIdOf(BlockState state) {
-        if (state == null) return "minecraft:air";
-        var key = ForgeRegistries.BLOCKS.getKey(state.getBlock());
-        return key == null ? "minecraft:air" : key.toString();
     }
 }

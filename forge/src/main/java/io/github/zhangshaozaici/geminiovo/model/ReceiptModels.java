@@ -6,8 +6,7 @@ import java.util.Map;
 
 /**
  * Shared immutable Java value models for cross-language Java <-> Kotlin planning,
- * evidence accounting, and MCP contract serialization. Single source of truth for
- * all status, pause reason, receipt, and step specifications.
+ * synchronous receipt reporting, and MCP contract serialization.
  */
 public final class ReceiptModels {
     private ReceiptModels() {}
@@ -23,9 +22,8 @@ public final class ReceiptModels {
     }
 
     public enum EvidenceSource {
-        SERVER_INBOUND_PACKET("server_inbound_packet"),
-        MISSING("missing"),
-        AMBIGUOUS("ambiguous");
+        SERVER_DIRECT("server_direct"),
+        NONE("none");
 
         private final String wire;
         EvidenceSource(String wire) { this.wire = wire; }
@@ -155,7 +153,8 @@ public final class ReceiptModels {
         Boolean autoApproach,
         Boolean autoEquip,
         Boolean skipIfAir,
-        String onFail
+        String onFail,
+        @Nullable Boolean allowPlace
     ) {
         public PlanStepDto(
             String id,
@@ -185,106 +184,8 @@ public final class ReceiptModels {
                 null, null, null, null, null, null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null, null,
                 null, null,
-                null, null, null, null, null, null, null, null
-            );
-        }
-
-        public PlanStepDto(
-            String id,
-            String type,
-            BlockPosDto targetPos,
-            Double range,
-            Boolean sprint,
-            String direction,
-            String itemId,
-            Integer count,
-            Boolean allowPartial,
-            Integer maxWaitTicks,
-            Integer ticks,
-            String text,
-            Long replyTo,
-            String condition,
-            List<PlanStepDto> thenSteps,
-            List<PlanStepDto> elseSteps,
-            List<PlanStepDto> bodySteps,
-            Integer maxIterations,
-            Map<String, Object> rawExtras,
-            Integer slotIndex,
-            Integer button,
-            String clickType,
-            Long expectedMenuGen,
-            String face,
-            Integer hotbarSlot,
-            String hand,
-            String itemTag,
-            String shortagePolicy,
-            Boolean sourceRestricted,
-            Boolean confirmAmbiguous,
-            String dimensionId
-        ) {
-            this(
-                id, type, targetPos, range, sprint, direction, itemId, count,
-                allowPartial, maxWaitTicks, ticks, text, replyTo, condition,
-                thenSteps, elseSteps, bodySteps, maxIterations, rawExtras,
-                slotIndex, button, clickType, expectedMenuGen, face, hotbarSlot,
-                hand, itemTag, shortagePolicy, sourceRestricted, confirmAmbiguous, dimensionId,
                 null, null, null, null, null, null, null, null,
-                null, null,
-                null, null, null, null, null, null, null, null
-            );
-        }
-
-        public PlanStepDto(
-            String id,
-            String type,
-            BlockPosDto targetPos,
-            Double range,
-            Boolean sprint,
-            String direction,
-            String itemId,
-            Integer count,
-            Boolean allowPartial,
-            Integer maxWaitTicks,
-            Integer ticks,
-            String text,
-            Long replyTo,
-            String condition,
-            List<PlanStepDto> thenSteps,
-            List<PlanStepDto> elseSteps,
-            List<PlanStepDto> bodySteps,
-            Integer maxIterations,
-            Map<String, Object> rawExtras,
-            Integer slotIndex,
-            Integer button,
-            String clickType,
-            Long expectedMenuGen,
-            String face,
-            Integer hotbarSlot,
-            String hand,
-            String itemTag,
-            String shortagePolicy,
-            Boolean sourceRestricted,
-            Boolean confirmAmbiguous,
-            String dimensionId,
-            String recipeId,
-            String fuelItemId,
-            String entityUuid,
-            String entityType,
-            Integer useTicks,
-            String wakeOn,
-            String fromStepRef,
-            Boolean allowClear
-        ) {
-            this(
-                id, type, targetPos, range, sprint, direction, itemId, count,
-                allowPartial, maxWaitTicks, ticks, text, replyTo, condition,
-                thenSteps, elseSteps, bodySteps, maxIterations, rawExtras,
-                slotIndex, button, clickType, expectedMenuGen, face, hotbarSlot,
-                hand, itemTag, shortagePolicy, sourceRestricted, confirmAmbiguous, dimensionId,
-                recipeId, fuelItemId, entityUuid, entityType, useTicks,
-                wakeOn, fromStepRef, allowClear,
-                null, null,
-                null, null, null, null, null, null, null, null
+                null
             );
         }
 
@@ -329,7 +230,15 @@ public final class ReceiptModels {
             String fromStepRef,
             Boolean allowClear,
             String menuOrigin,
-            String selfViewId
+            String selfViewId,
+            Integer radius,
+            List<String> blockIds,
+            String order,
+            Integer maxBlocks,
+            Boolean autoApproach,
+            Boolean autoEquip,
+            Boolean skipIfAir,
+            String onFail
         ) {
             this(
                 id, type, targetPos, range, sprint, direction, itemId, count,
@@ -340,7 +249,8 @@ public final class ReceiptModels {
                 recipeId, fuelItemId, entityUuid, entityType, useTicks,
                 wakeOn, fromStepRef, allowClear,
                 menuOrigin, selfViewId,
-                null, null, null, null, null, null, null, null
+                radius, blockIds, order, maxBlocks, autoApproach, autoEquip, skipIfAir, onFail,
+                null
             );
         }
 
@@ -404,7 +314,7 @@ public final class ReceiptModels {
         public static JobReceiptView empty() {
             return new JobReceiptView(
                 EffectsState.NONE,
-                EvidenceSource.SERVER_INBOUND_PACKET,
+                EvidenceSource.NONE,
                 0, 0, 0, 0, 0, 0,
                 List.of()
             );

@@ -2,9 +2,6 @@ package io.github.zhangshaozaici.geminiovo.planning
 
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.DecisionTraceView
-import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState
-import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EvidenceSource
-import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.OperationReceiptView
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.JobReceiptView
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.JobStatus
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PauseReason
@@ -13,17 +10,14 @@ import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto
 
 /**
  * Result of the Java execution layer attempting or continuing the currently active step.
- * Pure value enum crossed from Java -> Kotlin on each server tick.
  */
 enum class StepExecutionStatus {
     IDLE,
     IN_PROGRESS,
     SUCCEEDED,
-    WAITING_SYNC,
     PROTECTION_DENIED,
     PATH_BLOCKED,
     INSUFFICIENT_STOCK,
-    UNKNOWN_EFFECTS,
     DELIVERY_UNCONFIRMED,
     AMBIGUOUS_SLOT,
     BUDGET_EXHAUSTED,
@@ -45,7 +39,6 @@ data class DeliveryGap(
 
 /**
  * Immutable cross-language snapshot supplied by Java to the Kotlin PlanEngine each tick.
- * Contains ZERO live Minecraft references (no ServerPlayer, Level, ItemStack, or callbacks).
  */
 data class PlanTickInput @JvmOverloads constructor(
     val worldId: String,
@@ -76,7 +69,6 @@ data class PlanTickInput @JvmOverloads constructor(
     val companionMounted: Boolean = false,
     val lastEventTags: Set<String> = emptySet(),
     val recentStepOutputs: Map<String, Map<String, String>> = emptyMap(),
-    val suspendedReceiptOpId: String? = null,
     val preemptionPending: Boolean = false,
     val freeInventorySlots: Int = 36,
     val mainHandDurabilityRatio: Float = 1f,
@@ -86,7 +78,6 @@ data class PlanTickInput @JvmOverloads constructor(
 
 /**
  * Sealed decision hierarchy returned by the Kotlin PlanEngine back to Java ActionControl.
- * Kotlin never performs side effects directly; Java validates policy & executes on the server thread.
  */
 sealed interface PlanDecision {
     val ruleName: String
@@ -96,9 +87,6 @@ sealed interface PlanDecision {
         val step: PlanStepDto,
         override val ruleName: String
     ) : PlanDecision
-
-    /** Consume a verified receipt without dispatching the original clicks again. */
-    data class ResumeReceipt(val opId: String, override val ruleName: String) : PlanDecision
 
     data class WaitTick(
         val reason: String,
@@ -164,9 +152,6 @@ data class PlanState @JvmOverloads constructor(
     val kotlinDecisionCount: Int,
     val lastRule: String,
     val recentDecisions: List<String>,
-    val resumableOnReceiptConfirmation: Boolean = false,
-    val awaitingOpId: String? = null,
-    val awaitingStepIndex: Int = -1,
     val breakBudgetUsed: Int = 0,
     val placeBudgetUsed: Int = 0,
     val stepOutputs: Map<String, Map<String, String>> = emptyMap(),
@@ -174,69 +159,7 @@ data class PlanState @JvmOverloads constructor(
     val skippedSteps: Set<String> = emptySet()
 ) {
     fun toDecisionTrace(): DecisionTraceView =
-        DecisionTraceView(
-            "kotlin",
-            kotlinDecisionCount,
-            lastRule,
-            recentDecisions
-        )
-
-    fun withClearedResumablePause(): PlanState =
-        copy(
-            resumableOnReceiptConfirmation = false,
-            awaitingOpId = null,
-            awaitingStepIndex = -1
-        )
-
-    /** A phase receipt can rejoin its saved executor, but cannot publish a completed step. */
-    fun confirmsAwaitedWrite(op: OperationReceiptView, continuationId: String?): Boolean {
-        val step = steps.getOrNull(stepIndex) ?: return false
-        if (!resumableOnReceiptConfirmation || awaitingStepIndex != stepIndex || awaitingOpId.isNullOrBlank()
-            || op.opId != awaitingOpId || op.stepId != step.id || op.effects != EffectsState.CONFIRMED
-            || op.evidenceSource != EvidenceSource.SERVER_INBOUND_PACKET || op.pendingUnknownCount != 0
-            || op.settledAtTick < op.issuedAtTick) return false
-        if (continuationId != null) return op.opId == continuationId
-        val expectedKind = when (step.type) {
-            "transfer_item" -> step.direction?.trim()?.lowercase() ?: "take"
-            "deliver_to_owner" -> "deliver"
-            "drop_item" -> "drop"
-            "mount_entity" -> "mount"
-            "smelt", "harvest_blocks", "equip_item" -> return false
-            else -> step.type
-        }
-        return op.kind == expectedKind
-    }
-
-    fun recordDecision(
-        newStatus: JobStatus,
-        newPauseReason: PauseReason?,
-        newDetail: String,
-        newStepIndex: Int,
-        newCompletedSteps: Int,
-        newExecutedActionCount: Int,
-        newTicksElapsed: Int,
-        newStepStarted: Boolean,
-        newStepStartTick: Long,
-        newSteps: List<PlanStepDto>,
-        newLoopIterations: Map<String, Int>,
-        rule: String
-    ): PlanState = recordDecision(
-        newStatus = newStatus,
-        newPauseReason = newPauseReason,
-        newDetail = newDetail,
-        newStepIndex = newStepIndex,
-        newCompletedSteps = newCompletedSteps,
-        newExecutedActionCount = newExecutedActionCount,
-        newTicksElapsed = newTicksElapsed,
-        newStepStarted = newStepStarted,
-        newStepStartTick = newStepStartTick,
-        newSteps = newSteps,
-        newLoopIterations = newLoopIterations,
-        newResumableOnReceiptConfirmation = resumableOnReceiptConfirmation,
-        newAwaitingOpId = awaitingOpId,
-        newAwaitingStepIndex = awaitingStepIndex,
-        rule = rule
-    )
+        DecisionTraceView("kotlin", kotlinDecisionCount, lastRule, recentDecisions)
 
     fun recordDecision(
         newStatus: JobStatus = status,
@@ -250,9 +173,6 @@ data class PlanState @JvmOverloads constructor(
         newStepStartTick: Long = stepStartTick,
         newSteps: List<PlanStepDto> = steps,
         newLoopIterations: Map<String, Int> = loopIterations,
-        newResumableOnReceiptConfirmation: Boolean = resumableOnReceiptConfirmation,
-        newAwaitingOpId: String? = awaitingOpId,
-        newAwaitingStepIndex: Int = awaitingStepIndex,
         rule: String
     ): PlanState {
         val nextRecent = (recentDecisions + rule).takeLast(12)
@@ -270,10 +190,7 @@ data class PlanState @JvmOverloads constructor(
             detail = newDetail,
             kotlinDecisionCount = kotlinDecisionCount + 1,
             lastRule = rule,
-            recentDecisions = nextRecent,
-            resumableOnReceiptConfirmation = newResumableOnReceiptConfirmation,
-            awaitingOpId = newAwaitingOpId,
-            awaitingStepIndex = newAwaitingStepIndex
+            recentDecisions = nextRecent
         )
     }
 

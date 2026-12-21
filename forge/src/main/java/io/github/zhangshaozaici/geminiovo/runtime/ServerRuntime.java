@@ -126,30 +126,17 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return RESUME_PHRASES.contains(text.trim().toLowerCase(Locale.ROOT));
     }
 
-    public static boolean shouldKeepStoppedOnStartup(
-        boolean persistedStopped,
-        @Nullable List<CompanionStore.UnresolvedOpRecord> unresolvedOps
-    ) {
-        return persistedStopped && unresolvedOps != null && !unresolvedOps.isEmpty();
+    public static boolean shouldKeepStoppedOnStartup(boolean persistedStopped) {
+        return false;
     }
 
     public static boolean shouldFlushSynchronously(
         boolean prevStopped,
         long prevStopGen,
-        Set<String> prevUnresolvedOpIds,
         boolean curStopped,
-        long curStopGen,
-        Set<String> curUnresolvedOpIds
+        long curStopGen
     ) {
-        if (prevStopped != curStopped || prevStopGen != curStopGen) {
-            return true;
-        }
-        for (String id : curUnresolvedOpIds) {
-            if (!prevUnresolvedOpIds.contains(id)) {
-                return true;
-            }
-        }
-        return false;
+        return prevStopped != curStopped || prevStopGen != curStopGen;
     }
 
     private final MinecraftServer server;
@@ -184,16 +171,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private final String worldName;
     private final String startedAt;
 
-    private record PendingPickupTouch(
-        String opId,
-        ServerPlayer picker,
-        ItemEntity itemEntity,
-        String itemId,
-        int preEntityCount,
-        int prePickerInvCount
-    ) {}
-
-    private final List<PendingPickupTouch> pendingPickupTouches = new ArrayList<>();
     private volatile long serverTickCount = 0L;
     private long tickStartNs = 0L;
     private final double[] tickSamplesMs = new double[200];
@@ -208,7 +185,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private volatile Map<String, Object> cachedMetricsSnapshot = Map.of();
     private boolean lastPersistedStopped = false;
     private long lastPersistedStopGen = 0L;
-    private Set<String> lastPersistedUnresolvedOpIds = Set.of();
 
     private final PathFollower idleDropPathFollower = new PathFollower();
     @Nullable private UUID idleDropTargetUuid = null;
@@ -236,8 +212,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
         this.evidenceBus = new PacketEvidenceBus();
         this.operationJournal = new OperationJournal();
-        this.operationJournal.restoreUnresolvedRecords(this.companionStore.listUnresolvedOps());
-        this.evidenceBus.addListener(operationJournal);
 
         this.observationStore = new ObservationStore();
         this.environmentMemory = new EnvironmentMemory(this.accessPolicy);
@@ -246,12 +220,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         this.idleDropPathFollower.setAccessPolicy(this.accessPolicy);
         this.worldObservation = new WorldObservation(accessPolicy, ownerRegistry, observationStore, environmentMemory);
         this.companionLifecycle = new CompanionLifecycle(server, companionStore, evidenceBus, this);
-        this.evidenceBus.setDimensionSupplier(() -> {
-            CompanionPlayer c = this.companionLifecycle.getCompanion();
-            return (c != null && !c.isRemoved())
-                ? AccessPolicy.dimensionIdOf(c.serverLevel())
-                : AccessPolicy.DEFAULT_DIMENSION;
-        });
         this.actionExecutor = new ActionExecutor(accessPolicy, operationJournal);
         this.eventCursor = new EventCursor();
         this.actionControl = new ActionControl(
@@ -261,15 +229,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             actionExecutor,
             (type, fields) -> eventCursor.publish(type, serverTickCount, fields)
         );
-        List<CompanionStore.UnresolvedOpRecord> restoredUnresolved = this.companionStore.listUnresolvedOps();
         boolean hadPersistedStopped = this.companionStore.isStopped();
-        boolean effectiveStopped = shouldKeepStoppedOnStartup(hadPersistedStopped, restoredUnresolved);
+        boolean effectiveStopped = shouldKeepStoppedOnStartup(hadPersistedStopped);
         long persistedStopGen = this.companionStore.getStopGeneration();
         String effectiveStopReason = effectiveStopped ? this.companionStore.getStopReason() : "";
         var persistedTodos = this.companionStore.listStoppedTodos();
         if (hadPersistedStopped && !effectiveStopped) {
             this.companionStore.setStopState(false, persistedStopGen, "", persistedTodos);
-            LOGGER.info("Cleared stale persisted stop lock on startup (no unresolved in-flight ops; {} historical todo(s) preserved)", persistedTodos.size());
+            LOGGER.info("Cleared stale persisted stop lock on startup ({} historical todo(s) preserved)", persistedTodos.size());
         }
         this.actionControl.restorePersistedState(
             effectiveStopped,
@@ -279,27 +246,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         );
         this.lastPersistedStopped = effectiveStopped;
         this.lastPersistedStopGen = persistedStopGen;
-        Set<String> initUnresolvedIds = new HashSet<>();
-        for (CompanionStore.UnresolvedOpRecord op : restoredUnresolved) {
-            if (op.opId() != null) initUnresolvedIds.add(op.opId());
-        }
-        this.lastPersistedUnresolvedOpIds = Set.copyOf(initUnresolvedIds);
         this.actionControl.setEvidenceBus(this.evidenceBus);
         this.actionControl.addStateChangeListener(this::persistDurableState);
-        this.operationJournal.addStateChangeListener(this::persistDurableState);
-
-        this.operationJournal.addLateEvidenceListener(op -> {
-            Map<String, Object> fields = new LinkedHashMap<>();
-            fields.put("op_id", op.opId);
-            fields.put("job_id", op.jobId);
-            fields.put("taken_count", op.takenCount);
-            fields.put("put_count", op.putCount);
-            fields.put("dropped_count", op.droppedCount);
-            fields.put("delivered_count", op.deliveredCount);
-            fields.put("effects", op.effects.wire());
-            fields.put("late_evidence_applied", true);
-            eventCursor.publish("late_evidence", serverTickCount, fields);
-        });
 
         this.mcpEndpoint = new LocalMcpEndpoint(
             this,
@@ -372,14 +320,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             persistTotalCalls++;
             boolean curStopped = actionControl.isStopped();
             long curStopGen = actionControl.getStopGeneration();
-            List<CompanionStore.UnresolvedOpRecord> unresolved = operationJournal.exportUnresolvedRecords();
-            Set<String> curUnresolvedIds = new HashSet<>();
-            for (CompanionStore.UnresolvedOpRecord rec : unresolved) {
-                if (rec.opId() != null) curUnresolvedIds.add(rec.opId());
-            }
             boolean forceSyncFlush = shouldFlushSynchronously(
-                lastPersistedStopped, lastPersistedStopGen, lastPersistedUnresolvedOpIds,
-                curStopped, curStopGen, curUnresolvedIds
+                lastPersistedStopped, lastPersistedStopGen, curStopped, curStopGen
             );
 
             boolean anyChanged = companionStore.setStopState(
@@ -388,12 +330,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 actionControl.getStopReason(),
                 actionControl.exportStoppedTodos()
             );
-            anyChanged |= companionStore.setUnresolvedOps(unresolved);
             anyChanged |= companionStore.setEnvironmentMemories(environmentMemory.exportRecords());
 
             lastPersistedStopped = curStopped;
             lastPersistedStopGen = curStopGen;
-            lastPersistedUnresolvedOpIds = Set.copyOf(curUnresolvedIds);
 
             if (!anyChanged && !companionStore.isDirty()) {
                 persistSkippedNoOpCount++;
@@ -470,7 +410,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     actionControl.getStopReason(),
                     actionControl.exportStoppedTodos()
                 );
-                companionStore.setUnresolvedOps(operationJournal.exportUnresolvedRecords());
                 companionStore.setEnvironmentMemories(environmentMemory.exportRecords());
                 companionStore.setDirty();
             }
@@ -518,11 +457,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     public void onTickEnd() {
         if (!running) return;
         serverTickCount++;
-        evidenceBus.setCurrentTick(serverTickCount);
 
         ServerLevel overworld = server.overworld();
-        reconcilePendingPickupTouches();
-        operationJournal.reconcileAtTick(serverTickCount);
 
         CompanionPlayer companion = companionLifecycle.getCompanion();
         boolean companionPresent = companion != null && !companion.isRemoved();
@@ -587,8 +523,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             companion.tickCompanionPhysics();
             physicsAdvanceCount.incrementAndGet();
         }
-        reconcilePendingPickupTouches();
-        operationJournal.reconcileAtTick(serverTickCount);
 
         if (tickStartNs > 0L) {
             double durMs = (System.nanoTime() - tickStartNs) / 1_000_000.0;
@@ -763,107 +697,20 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         eventCursor.publish(trustedOwner ? "owner_chat" : "player_chat", serverTickCount, fields);
     }
 
-    /**
-     * Captures pre-touch baseline right BEFORE vanilla ItemEntity.playerTouch() runs Inventory.add().
-     * Required because vanilla Minecraft skips PlayerEvent.ItemPickupEvent when a stack is only
-     * partially picked up (Inventory.add returns false when remaining count > 0).
-     */
     public void handleBeforeItemPickup(ServerPlayer picker, ItemEntity itemEntity) {
-        if (picker == null || itemEntity == null || itemEntity.isRemoved()) return;
-        String opId = operationJournal.findDeliveryOpByEntity(itemEntity.getUUID());
-        if (opId == null) return;
-        ItemStack stack = itemEntity.getItem();
-        if (stack.isEmpty()) return;
-        String itemId = PacketEvidenceBus.itemIdOf(stack);
-        // Avoid duplicate baseline for same (picker, entity) before reconcile runs
-        for (PendingPickupTouch t : pendingPickupTouches) {
-            if (t.itemEntity == itemEntity && t.picker.getUUID().equals(picker.getUUID())) {
-                return;
-            }
-        }
-        pendingPickupTouches.add(new PendingPickupTouch(
-            opId,
-            picker,
-            itemEntity,
-            itemId,
-            stack.getCount(),
-            CompanionLifecycle.countInventoryItem(picker, itemId)
-        ));
-    }
-
-    public void reconcilePendingPickupTouches() {
-        if (pendingPickupTouches.isEmpty()) return;
-        List<PendingPickupTouch> batch = new ArrayList<>(pendingPickupTouches);
-        pendingPickupTouches.clear();
-        for (PendingPickupTouch touch : batch) {
-            int postEntityCount = (touch.itemEntity.isRemoved() || touch.itemEntity.getItem().isEmpty())
-                ? 0 : touch.itemEntity.getItem().getCount();
-            int entityDelta = Math.max(0, touch.preEntityCount - postEntityCount);
-            int postInvCount = CompanionLifecycle.countInventoryItem(touch.picker, touch.itemId);
-            int invDelta = Math.max(0, postInvCount - touch.prePickerInvCount);
-            int transferred = Math.min(entityDelta, invDelta);
-            if (transferred <= 0) continue;
-
-            if (ownerRegistry.isBoundOwner(touch.picker.getUUID())) {
-                evidenceBus.onOwnerDeliveryPickup(
-                    touch.opId,
-                    touch.picker.getUUID(),
-                    touch.itemEntity.getUUID(),
-                    touch.itemId,
-                    transferred,
-                    postInvCount
-                );
-            } else {
-                CompanionPlayer comp = companionLifecycle.getCompanion();
-                if (comp == null || !comp.getUUID().equals(touch.picker.getUUID())) {
-                    operationJournal.recordThirdPartyPickupSteal(touch.itemEntity.getUUID(), transferred);
-                }
-            }
-        }
+        // Direct pickup attribution happens synchronously in handleItemPickup.
     }
 
     public void handleItemPickup(ServerPlayer picker, ItemEntity originalEntity, ItemStack pickedStack) {
         if (picker == null || originalEntity == null || pickedStack == null || pickedStack.isEmpty()) return;
-        // Reconcile pending touch captured in EntityItemPickupEvent first to avoid double-counting full pickups
-        boolean matchedPending = false;
-        for (PendingPickupTouch t : pendingPickupTouches) {
-            if (t.itemEntity == originalEntity && t.picker.getUUID().equals(picker.getUUID())) {
-                matchedPending = true;
-                break;
-            }
-        }
-        if (matchedPending) {
-            reconcilePendingPickupTouches();
-            return;
-        }
-        String opId = operationJournal.findDeliveryOpByEntity(originalEntity.getUUID());
-        if (opId == null) return;
-
-        int pickedCount = pickedStack.getCount();
-        String itemId = PacketEvidenceBus.itemIdOf(pickedStack);
-
         if (ownerRegistry.isBoundOwner(picker.getUUID())) {
-            int ownerTotalAfter = CompanionLifecycle.countInventoryItem(picker, itemId);
-            evidenceBus.onOwnerDeliveryPickup(
-                opId,
-                picker.getUUID(),
-                originalEntity.getUUID(),
-                itemId,
-                pickedCount,
-                ownerTotalAfter
-            );
-        } else {
-            CompanionPlayer comp = companionLifecycle.getCompanion();
-            if (comp == null || !comp.getUUID().equals(picker.getUUID())) {
-                operationJournal.recordThirdPartyPickupSteal(originalEntity.getUUID(), pickedCount);
-            }
+            String itemId = PacketEvidenceBus.itemIdOf(pickedStack);
+            operationJournal.onOwnerPickedUpDelivery(originalEntity.getUUID(), itemId, pickedStack.getCount(), serverTickCount);
         }
     }
 
     public void handleEntityRemoved(ItemEntity itemEntity) {
-        if (itemEntity != null) {
-            operationJournal.recordTrackedEntityVanished(itemEntity.getUUID());
-        }
+        // No pending packet-receipt entity tracking.
     }
 
     @Override
@@ -1066,13 +913,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     "request_id", Map.of("type", "string"),
                     "detail", Map.of("type", "string", "enum", List.of("summary", "full"))
                 ), List.of()),
-            toolDef("plan_modify", "Modify unstarted tail steps of a plan with optimistic revision check (expected_rev); preserves completed work and unresolved ops.",
+            toolDef("plan_modify", "Modify unstarted tail steps of a plan with optimistic revision check (expected_rev); preserves completed work.",
                 Map.of(
                     "job_id", Map.of("type", "string"),
                     "expected_rev", Map.of("type", "integer"),
                     "tail_steps", stepArraySchema
                 ), List.of("job_id", "expected_rev", "tail_steps")),
-            toolDef("stop", "Immediately halt companion execution locally, release inputs, and retain in-flight ops for late receipts.",
+            toolDef("stop", "Immediately halt companion execution locally and release all autonomous inputs.",
                 Map.of("reason", Map.of("type", "string")), List.of()),
             toolDef("resume", "Unlock stop lock only with explicit bound-owner confirmation; never resurrects invalidated plans.",
                 Map.of(
@@ -1249,7 +1096,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("active_job_id", actionControl.getActiveJobId());
         out.put("queued_job_ids", actionControl.listQueuedJobIds());
         out.put("stopped_todo_job_ids", actionControl.listStoppedTodoJobIds());
-        out.put("unresolved_ops", unresolvedOpsToMaps(operationJournal.listUnresolvedRecords()));
+        out.put("unresolved_ops", List.of());
         out.put("kotlin_engine", Map.of(
             "language", "kotlin",
             "kotlin_version", KOTLIN_VERSION,
@@ -1306,16 +1153,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             if (targetPos != null) {
                 WorldObservation.ContainerObservation cObs =
                     worldObservation.observeContainer(targetLevel, targetPos, itemFilter, serverTickCount);
-                if ("allowed".equals(cObs.access())
-                    && ("loaded".equals(cObs.state()) || "not_container".equals(cObs.state()))) {
-                    List<BlockPosDto> cluster = accessPolicy.resolveChestCluster(targetLevel, targetPos);
-                    operationJournal.markRestoredContainerVerified(
-                        targetDimId,
-                        cluster,
-                        itemFilter
-                    );
-                    operationJournal.reconcileLiveAtPositions(targetDimId, cluster, serverTickCount);
-                }
                 Map<String, Object> cMap = new LinkedHashMap<>();
                 cMap.put("pos", posToMap(cObs.pos()));
                 cMap.put("dimension", targetDimId);
@@ -1335,7 +1172,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if ("world".equals(scope) || "all".equals(scope)) {
             WorldObservation.WorldSummary ws = worldObservation.observeWorld(targetLevel, center, radius, comp);
             List<Map<String, Object>> containers = new ArrayList<>();
-            List<BlockPosDto> observedContainerPositions = new ArrayList<>(ws.containers().size());
             for (var c : ws.containers()) {
                 // Intentionally omit 'items' key on world summaries (especially private containers!)
                 Map<String, Object> cm = new LinkedHashMap<>();
@@ -1343,13 +1179,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 cm.put("block_id", c.blockId());
                 cm.put("access", c.access());
                 containers.add(cm);
-                if ("allowed".equals(c.access())) {
-                    observedContainerPositions.add(c.pos());
-                }
             }
-            reconcileObservedRegion(
-                targetLevel, targetDimId, ws.center(), ws.radius(), ws.radius(), observedContainerPositions
-            );
             List<Map<String, Object>> entities = new ArrayList<>(ws.entities().size());
             for (var e : ws.entities()) {
                 entities.add(entityToMap(e));
@@ -1385,37 +1215,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if ("inventory".equals(scope) || "all".equals(scope)) {
             out.put("inventory", itemsToMaps(worldObservation.observeInventory(comp, itemFilter)));
             if (comp != null && !comp.isRemoved()) {
-                operationJournal.markRestoredInventoryVerified(itemFilter);
                 WorldObservation.InventoryMenuView selfMenuView = worldObservation.observeSelfInventoryMenu(
                     comp, evidenceBus, actionExecutor.getMenuSession()
                 );
                 out.put("inventory_menu", selfInventoryMenuToMap(selfMenuView));
-                if (itemFilter == null && comp.inventoryMenu != null && comp.inventoryMenu.slots.size() > 45) {
-                    Map<Integer, PacketEvidenceBus.SlotItemSnapshot> slotSnaps = new LinkedHashMap<>();
-                    for (int sIdx = 9; sIdx <= 45; sIdx++) {
-                        slotSnaps.put(sIdx, PacketEvidenceBus.snapshotOf(sIdx, comp.inventoryMenu.getSlot(sIdx).getItem()));
-                    }
-                    PacketEvidenceBus.SlotItemSnapshot cursorSnap = PacketEvidenceBus.snapshotOf(-1, comp.inventoryMenu.getCarried());
-                    boolean inFlight = actionControl.hasInFlightWriteStep()
-                        || comp.isSustainedItemUseActive()
-                        || comp.isUsingItem()
-                        || (comp.containerMenu != null && !comp.containerMenu.getCarried().isEmpty());
-                    long evSeq = evidenceBus != null ? evidenceBus.getCurrentEvidenceSeq() : 0L;
-                    String sessionId = evidenceBus != null ? evidenceBus.getConnectionSessionId() : null;
-                    operationJournal.reconcileObservedInventory(new OperationJournal.ObservedInventorySnapshot(
-                        AccessPolicy.dimensionIdOf(comp.serverLevel()),
-                        null,
-                        true,
-                        false,
-                        inFlight,
-                        slotSnaps,
-                        cursorSnap,
-                        sessionId,
-                        evSeq,
-                        evSeq,
-                        serverTickCount
-                    ));
-                }
             }
         }
 
@@ -1488,7 +1291,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 targetLevel, center, scanRadius, vRadius, itemFilter, tagFilter, limit
             );
             List<Map<String, Object>> blocks = new ArrayList<>(scan.blocks().size());
-            List<BlockPosDto> observedBlockPositions = new ArrayList<>(scan.blocks().size());
             for (var b : scan.blocks()) {
                 blocks.add(Map.of(
                     "pos", posToMap(b.pos()),
@@ -1496,11 +1298,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     "dimension", b.dimensionId(),
                     "distance", round3(b.distance())
                 ));
-                observedBlockPositions.add(b.pos());
             }
-            reconcileObservedRegion(
-                targetLevel, scan.dimensionId(), scan.center(), scan.radius(), scan.verticalRadius(), observedBlockPositions
-            );
             List<Map<String, Object>> palette = new ArrayList<>(scan.palette().size());
             for (var pe : scan.palette()) {
                 palette.add(Map.of(
@@ -2327,6 +2125,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             Boolean autoEquip = optBoolPair(o, "auto_equip", "autoEquip");
             Boolean skipIfAir = optBoolPair(o, "skip_if_air", "skipIfAir");
             String onFail = optStringPair(o, "on_fail", "onFail");
+            Boolean allowPlace = optBoolPair(o, "allow_place", "allowPlace");
             Map<String, Object> rawExtras = new LinkedHashMap<>();
             String emotion = optString(o, "emotion");
             if (emotion != null && !emotion.isBlank()) {
@@ -2347,7 +2146,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 hand, itemTag, shortagePolicy, sourceRestricted, confirmAmbiguous, dimensionId,
                 recipeId, fuelItemId, entityUuid, entityType, useTicks, wakeOn,
                 fromStepRef, allowClear, menuOrigin, selfViewId,
-                radius, blockIds, order, maxBlocks, autoApproach, autoEquip, skipIfAir, onFail
+                radius, blockIds, order, maxBlocks, autoApproach, autoEquip, skipIfAir, onFail, allowPlace
             ));
             idx++;
         }
@@ -2401,70 +2200,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             m.put("count", e.count());
         }
         return m;
-    }
-
-    private void reconcileObservedRegion(
-        ServerLevel level,
-        String dimId,
-        BlockPosDto center,
-        int hRadius,
-        int vRadius,
-        @Nullable List<BlockPosDto> extraPositions
-    ) {
-        Set<BlockPosDto> observed = new HashSet<>();
-        if (extraPositions != null) {
-            for (BlockPosDto p : extraPositions) {
-                if (p != null && level.hasChunkAt(p.toBlockPos())) {
-                    observed.add(p);
-                }
-            }
-        }
-        String normDim = AccessPolicy.normalizeDimension(dimId);
-        for (CompanionStore.UnresolvedOpRecord rec : operationJournal.exportLiveBlockedUnresolvedRecords()) {
-            if (rec.dimensionId() != null && !AccessPolicy.normalizeDimension(rec.dimensionId()).equals(normDim)) {
-                continue;
-            }
-            if (rec.containerPos() != null
-                && isWithinScanBox(center, rec.containerPos(), hRadius, vRadius)
-                && level.hasChunkAt(rec.containerPos().toBlockPos())) {
-                observed.add(rec.containerPos());
-            }
-            for (BlockPosDto cp : rec.clusterPositions()) {
-                if (cp != null
-                    && isWithinScanBox(center, cp, hRadius, vRadius)
-                    && level.hasChunkAt(cp.toBlockPos())) {
-                    observed.add(cp);
-                }
-            }
-        }
-        if (!observed.isEmpty()) {
-            operationJournal.reconcileLiveAtPositions(normDim, observed, serverTickCount);
-        }
-    }
-
-    private static boolean isWithinScanBox(BlockPosDto center, BlockPosDto pos, int hRadius, int vRadius) {
-        return Math.abs(pos.x() - center.x()) <= hRadius
-            && Math.abs(pos.z() - center.z()) <= hRadius
-            && Math.abs(pos.y() - center.y()) <= vRadius;
-    }
-
-    private static List<Map<String, Object>> unresolvedOpsToMaps(List<CompanionStore.UnresolvedOpRecord> ops) {
-        List<Map<String, Object>> list = new ArrayList<>(ops.size());
-        for (CompanionStore.UnresolvedOpRecord op : ops) {
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("op_id", op.opId());
-            m.put("job_id", op.jobId());
-            m.put("kind", op.kind());
-            m.put("item_id", op.itemId());
-            m.put("requested_count", op.requestedCount());
-            m.put("confirmed_count", op.confirmedCount());
-            m.put("pending_unknown_count", op.pendingUnknownCount());
-            m.put("effects", op.effects());
-            m.put("issued_at_tick", op.issuedAtTick());
-            m.put("container_pos", op.containerPos() == null ? null : posToMap(op.containerPos()));
-            list.add(m);
-        }
-        return list;
     }
 
     private static Map<String, Object> selfInventoryMenuToMap(WorldObservation.InventoryMenuView v) {
