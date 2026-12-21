@@ -370,8 +370,7 @@ public final class MenuSession {
         int cx = pos.x() >> 4;
         int cz = pos.z() >> 4;
         return level.getChunkSource().hasChunk(cx, cz) && level.getChunkSource().getChunkNow(cx, cz) != null
-            && policy.checkContainerAccess(level, pos) == AccessPolicy.ContainerAccess.ALLOWED
-            && !policy.isBlockProtectedForModify(actualDim, pos);
+            && policy.checkContainerAccess(level, pos) == AccessPolicy.ContainerAccess.ALLOWED;
     }
 
     private Snapshot transitionToUnknown(

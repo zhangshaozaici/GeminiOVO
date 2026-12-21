@@ -42,6 +42,7 @@ import net.minecraft.world.item.ArmorItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.ShieldItem;
 import net.minecraft.world.item.SwordItem;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.phys.AABB;
@@ -193,6 +194,7 @@ public final class ActionExecutor {
         Set<UUID> dropSweepSkippedUuids = new HashSet<>();
         @Nullable UUID combatTargetUuid = null;
         int combatHitsIssued = 0;
+        @Nullable CraftingAndSmelting.PendingCraftState pendingCraft = null;
 
         void reset() {
             this.activeJobId = null;
@@ -205,6 +207,7 @@ public final class ActionExecutor {
             this.activeSustainedUse = false;
             this.sustainedUseStartTick = -1L;
             this.activeSustainedUseTargetTicks = 0;
+            this.pendingCraft = null;
             this.smeltPhase = "load";
             this.activeSmeltPos = null;
             this.expectedSmeltOutputItemId = null;
@@ -986,7 +989,7 @@ public final class ActionExecutor {
             }
 
             long currentMenuGen = evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L;
-            if (!MenuTransfers.isStandardSafeStorageMenu(companion.containerMenu)) {
+            if (!MenuTransfers.isStructurallySafeStorageMenu(companion.containerMenu, companion)) {
                 boolean scopedConfirm = confirmAmbiguous && expectedMenuGen > 0L && expectedMenuGen == currentMenuGen;
                 if (expectedMenuGen > 0L && expectedMenuGen != currentMenuGen) {
                     clearStep(companion);
@@ -1013,7 +1016,7 @@ public final class ActionExecutor {
                     Map<String, Integer> sourceCounts = new HashMap<>();
                     Map<String, Set<String>> sourceTags = new HashMap<>();
                     if (opKind == OperationJournal.OpKind.TAKE) {
-                        int containerSlots = MenuTransfers.computeContainerSlotCount(companion.containerMenu);
+                        int containerSlots = MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion);
                         List<ItemStack> containerStacks = new ArrayList<>(containerSlots);
                         for (int i = 0; i < Math.min(containerSlots, companion.containerMenu.slots.size()); i++) {
                             containerStacks.add(companion.containerMenu.slots.get(i).getItem());
@@ -1132,6 +1135,7 @@ public final class ActionExecutor {
             if (clickRes.abortedMidTransfer()) {
                 // Real mutation from an earlier click must still be reconciled by inbound sync packets
                 journal.markTransferClickIssued(op.opId, true);
+                journal.settleSameTickIfBroadcastComplete(op.opId, currentTick);
             } else if (!clickRes.clicked() || !clickRes.anyMoved()) {
                 journal.markTransferNothingAvailable(op.opId, currentTick);
                 stepState.pendingAllocationIndex++;
@@ -1154,6 +1158,7 @@ public final class ActionExecutor {
             } else {
                 // Record that server state changed; if sync wasn't delivered yet (held/dropped), effects stays UNKNOWN
                 journal.markTransferClickIssued(op.opId, true);
+                journal.settleSameTickIfBroadcastComplete(op.opId, currentTick);
             }
         }
 
@@ -1816,10 +1821,6 @@ public final class ActionExecutor {
                     return new TickOutcome(StepExecutionStatus.PROTECTION_DENIED,
                         "Block at " + pos.key() + " denied by protection (" + access.wire() + ")");
                 }
-                if (accessPolicy.isBlockProtectedForModify(level, pos)) {
-                    clearStep(companion);
-                    return new TickOutcome(StepExecutionStatus.PROTECTION_DENIED, "Block at " + pos.key() + " is protected");
-                }
                 TickOutcome approachOutcome = maybeRunAtomicApproach(
                     level, companion, step, pos, TargetReachPolicy.ActionKind.USE_BLOCK, null, face
                 );
@@ -1846,24 +1847,33 @@ public final class ActionExecutor {
             String dimId = level.dimension().location().toString();
             long baselineMenuGen = evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L;
             String sessionId = evidenceBus != null ? evidenceBus.getConnectionSessionId() : null;
+            long baselineEvidenceSeq = evidenceBus != null ? evidenceBus.getCurrentEvidenceSeq() : -1L;
             OperationJournal.OperationRecord op = BlockWriteRunner.beginWrite(
                 journal, OperationJournal.OpKind.USE_BLOCK, stepState.activeJobId, step.id(), dimId, pos,
                 pre.beforeBlockId(), null, pre.beforeBlockState(), baselineMenuGen, sessionId, currentTick,
                 false, false
             );
-            if (WorldInteractions.canUseBlockPlaceAdjacent(
-                WorldInteractions.mayPlaceOrModifyAdjacent(companion.getItemInHand(hand)),
-                WorldInteractions.isKnownPureInteractBlock(level.getBlockState(pos.toBlockPos())),
-                companion.isSecondaryUseActive()
-            )) {
-                BlockPos adjMcPos = pos.toBlockPos().relative(face);
-                if (level.hasChunkAt(adjMcPos)) {
-                    BlockState adjBefore = level.getBlockState(adjMcPos);
-                    journal.setSecondaryBlockTarget(
-                        op.opId, BlockPosDto.from(adjMcPos),
-                        PacketEvidenceBus.blockIdOf(adjBefore), adjBefore.toString()
-                    );
-                }
+            BlockEntity beforeBe = level.getBlockEntity(pos.toBlockPos());
+            if (beforeBe != null) {
+                journal.setExpectedBeforeBlockEntityHash(
+                    op.opId, PacketEvidenceBus.canonicalTagFingerprint(beforeBe.getUpdateTag())
+                );
+            }
+            int handMenuSlot = (hand == InteractionHand.OFF_HAND) ? 45 : (36 + companion.getInventory().selected);
+            ItemStack heldBefore = companion.getItemInHand(hand);
+            journal.setUseBlockHandBaseline(
+                op.opId, handMenuSlot, PacketEvidenceBus.snapshotOf(handMenuSlot, heldBefore),
+                baselineEvidenceSeq, sessionId
+            );
+            boolean mayPlace = WorldInteractions.mayPlaceOrModifyAdjacent(heldBefore);
+            boolean secondaryUse = companion.isSecondaryUseActive();
+            BlockPos adjMcPos = pos.toBlockPos().relative(face);
+            BlockState adjBefore = (mayPlace && level.hasChunkAt(adjMcPos)) ? level.getBlockState(adjMcPos) : null;
+            if (WorldInteractions.canUseBlockPlaceAdjacent(mayPlace, !secondaryUse, secondaryUse) && adjBefore != null) {
+                journal.setSecondaryBlockTarget(
+                    op.opId, BlockPosDto.from(adjMcPos),
+                    PacketEvidenceBus.blockIdOf(adjBefore), adjBefore.toString()
+                );
             }
             stepState.activeOpId = op.opId;
             stepState.actionIssued = true;
@@ -1887,6 +1897,13 @@ public final class ActionExecutor {
                     evidenceBus.endInteractionContext();
                 }
             }
+            if (!secondaryUse && mayPlace && res.placedSideEffect() && adjBefore != null
+                && level.hasChunkAt(adjMcPos) && !level.getBlockState(adjMcPos).equals(adjBefore)) {
+                journal.setSecondaryBlockTarget(
+                    op.opId, BlockPosDto.from(adjMcPos),
+                    PacketEvidenceBus.blockIdOf(adjBefore), adjBefore.toString()
+                );
+            }
             if (companion.containerMenu == companion.inventoryMenu) {
                 clearOpenContainerTracking();
             } else if (companion.containerMenu != previousMenu) {
@@ -1902,6 +1919,7 @@ public final class ActionExecutor {
                 return new TickOutcome(mapWorldStatus(res.status()), res.detail(), opId);
             }
             if (res.ok()) {
+                journal.markUseBlockActionConsumed(op.opId, true);
                 companion.swing(hand, true);
             }
         }
@@ -3895,29 +3913,63 @@ public final class ActionExecutor {
             stepState.waitStartTick = currentTick;
             journal.markTransferClickIssued(op.opId, false);
 
-            CraftingAndSmelting.MenuDeltaExecutionResult exec = CraftingAndSmelting.executePreparedCraftClicks(
+            CraftingAndSmelting.CraftStepResult craftRes = CraftingAndSmelting.startPreparedCraft(
                 level, companion, accessPolicy, prepared, isStoppedSupplier, unreservedCounts
             );
-            if (exec.status() == CraftingAndSmelting.ResultStatus.NO_OP) {
-                journal.markMenuClickNoOp(op.opId, currentTick, exec.detail());
-                clearStep(companion);
-                return new TickOutcome(StepExecutionStatus.SUCCEEDED, exec.detail(), op.opId);
+            TickOutcome craftOutcome = handleCraftStepResult(companion, op.opId, craftRes, false, currentTick);
+            if (craftOutcome != null) {
+                return craftOutcome;
             }
-            if (exec.status() != CraftingAndSmelting.ResultStatus.ISSUED
-                && exec.changedSlots().isEmpty() && !exec.carriedChanged()) {
-                String opId = op.opId;
-                journal.cancelOpBeforeClick(opId, currentTick, exec.detail());
-                clearStep(companion);
-                return new TickOutcome(mapCraftStatus(exec.status()), exec.detail(), opId);
-            }
-            journal.markTransferClickIssued(op.opId, true);
-            journal.setMenuClickExpectedDelta(
-                op.opId, exec.changedSlots(), exec.carriedChanged(),
-                exec.afterSnapshot().carriedItemId(), exec.afterSnapshot().carriedCount(), currentTick
+        } else if (stepState.pendingCraft != null) {
+            String opId = stepState.activeOpId;
+            CraftingAndSmelting.CraftStepResult craftRes = CraftingAndSmelting.completePendingCraft(
+                level, companion, accessPolicy, stepState.pendingCraft, isStoppedSupplier
             );
+            TickOutcome craftOutcome = handleCraftStepResult(companion, opId, craftRes, true, currentTick);
+            if (craftOutcome != null) {
+                return craftOutcome;
+            }
         }
 
         return awaitMenuDeltaReceipt(companion, currentTick, "craft");
+    }
+
+    @Nullable
+    private TickOutcome handleCraftStepResult(
+        CompanionPlayer companion,
+        String opId,
+        CraftingAndSmelting.CraftStepResult craftRes,
+        boolean wasDeferredWait,
+        long currentTick
+    ) {
+        if (craftRes.awaitingResultSlot()) {
+            journal.markTransferClickIssued(opId, true);
+            stepState.pendingCraft = craftRes.pendingState();
+            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, craftRes.delta().detail(), opId);
+        }
+        stepState.pendingCraft = null;
+        CraftingAndSmelting.MenuDeltaExecutionResult exec = craftRes.delta();
+        if (exec.status() == CraftingAndSmelting.ResultStatus.NO_OP) {
+            journal.markMenuClickNoOp(opId, currentTick, exec.detail());
+            clearStep(companion);
+            return new TickOutcome(StepExecutionStatus.SUCCEEDED, exec.detail(), opId);
+        }
+        if (exec.status() != CraftingAndSmelting.ResultStatus.ISSUED
+            && exec.changedSlots().isEmpty() && !exec.carriedChanged()) {
+            if (wasDeferredWait) {
+                journal.markMenuClickNoOp(opId, currentTick, exec.detail());
+            } else {
+                journal.cancelOpBeforeClick(opId, currentTick, exec.detail());
+            }
+            clearStep(companion);
+            return new TickOutcome(mapCraftStatus(exec.status()), exec.detail(), opId);
+        }
+        journal.markTransferClickIssued(opId, true);
+        journal.setMenuClickExpectedDelta(
+            opId, exec.changedSlots(), exec.carriedChanged(),
+            exec.afterSnapshot().carriedItemId(), exec.afterSnapshot().carriedCount(), currentTick
+        );
+        return null;
     }
 
     private TickOutcome executeSmelt(
@@ -5181,6 +5233,7 @@ public final class ActionExecutor {
                 return new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK, "No " + label + " to drop");
             }
             companion.inventoryMenu.broadcastChanges();
+            journal.settleSameTickIfBroadcastComplete(op.opId, currentTick);
         }
 
         OperationJournal.OperationRecord op = journal.getOperation(stepState.activeOpId);

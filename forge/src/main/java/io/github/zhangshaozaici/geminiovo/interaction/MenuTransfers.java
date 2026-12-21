@@ -237,16 +237,6 @@ public final class MenuTransfers {
         return slot != null && companion != null && slot.container == companion.getInventory();
     }
 
-    /**
-     * @deprecated 4-class whitelist removed; prefer structural slot checks via
-     * {@link #isPlayerInventorySlot(Slot, CompanionPlayer)} and {@link #classifyExternalSlotGateReason}.
-     * Retained strictly for ActionExecutor caller compatibility.
-     */
-    @Deprecated
-    public static boolean isStandardSafeStorageMenu(@Nullable AbstractContainerMenu menu) {
-        return menu != null && computeContainerSlotCount(menu) > 0;
-    }
-
     public static boolean isStructurallySafeStorageMenu(
         @Nullable AbstractContainerMenu menu,
         @Nullable CompanionPlayer companion

@@ -9,6 +9,7 @@ import io.github.zhangshaozaici.geminiovo.action.ActionExecutor;
 import io.github.zhangshaozaici.geminiovo.action.ActionRegistry;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionLifecycle;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
+import io.github.zhangshaozaici.geminiovo.companion.CompanionSkinCodec;
 import io.github.zhangshaozaici.geminiovo.control.ActionControl;
 import io.github.zhangshaozaici.geminiovo.control.SelfRescueController;
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
@@ -24,6 +25,7 @@ import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.OperationReceiptVi
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanBudgetDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
 import io.github.zhangshaozaici.geminiovo.navigation.PathFollower;
+import io.github.zhangshaozaici.geminiovo.network.GeminiNetwork;
 import io.github.zhangshaozaici.geminiovo.perception.EnvironmentMemory;
 import io.github.zhangshaozaici.geminiovo.perception.ObservationStore;
 import io.github.zhangshaozaici.geminiovo.perception.WorldObservation;
@@ -75,6 +77,7 @@ import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -212,6 +215,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private long idleDropTargetStartTick = -1L;
     private final Map<UUID, Long> idleDropCooldownUntilTick = new HashMap<>();
 
+    private final AtomicInteger skinRevision = new AtomicInteger(1);
+    @Nullable private volatile CompanionSkinCodec.SkinPayload currentSkin;
+
     @Nullable private volatile BiConsumer<CompanionPlayer, ServerPlayer> idleLookListener = null;
     @Nullable private volatile Consumer<ActionExecutor.SpeakEvent> speakListener = null;
     @Nullable private volatile Runnable stopSpeechCallback = null;
@@ -300,6 +306,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             MOD_VERSION,
             homePaths
         );
+        this.companionLifecycle.setSkinSyncCallback(this::broadcastCurrentSkin);
+        this.setIdleLookListener((companion, owner) -> companion.tickIdleLook(owner));
+        this.setSpeakListener(ev ->
+            GeminiNetwork.broadcastSpeak(server, ev.text(), ev.emotion(), ev.intensity(), serverTickCount));
+        this.setStopSpeechCallback(() ->
+            GeminiNetwork.broadcastTtsControl(server, "stop", null, null));
         this.stateLoaded = true;
         publishStatusSnapshot();
     }
@@ -412,6 +424,28 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     public void start() {
         try {
             homePaths.ensureExists();
+            currentSkin = CompanionSkinCodec.loadConfiguredSkin(homePaths);
+            GeminiCommands.setSkinHandler(new GeminiCommands.SkinHandler() {
+                @Override
+                public CompanionSkinCodec.SkinPayload current() {
+                    return ensureCurrentSkin();
+                }
+
+                @Override
+                public CompanionSkinCodec.SkinPayload reload() {
+                    return reloadSkin();
+                }
+
+                @Override
+                public CompanionSkinCodec.SkinPayload set(Path sourcePng, @Nullable String modelOverride) throws IOException {
+                    return setSkin(sourcePng, modelOverride);
+                }
+
+                @Override
+                public CompanionSkinCodec.SkinPayload reset() throws IOException {
+                    return resetSkin();
+                }
+            });
             mcpEndpoint.start();
             writeRuntimeEndpointFile();
             running = true;
@@ -424,6 +458,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     public void stop() {
         running = false;
+        GeminiCommands.setSkinHandler(null);
         try {
             actionControl.onWorldInterrupted(serverTickCount, companionLifecycle.getCompanion());
             companionLifecycle.onServerStopping();
@@ -514,8 +549,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             },
             () -> {
                 boolean suppressDefensiveEat = actionControl.isExplicitEatActive();
+                boolean inCombat = actionControl.isAttackActive();
                 SelfRescueController.RescueResult rRes = selfRescueController.tick(
-                    compLevel, companion, accessPolicy, false, false, suppressDefensiveEat, serverTickCount
+                    compLevel, companion, accessPolicy, false, false, suppressDefensiveEat, inCombat, serverTickCount
                 );
                 if (rRes.kind() != lastRescueKind) {
                     lastRescueKind = rRes.kind();
@@ -628,6 +664,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     public void handlePlayerLoggedIn(ServerPlayer player) {
         if (player == null || player instanceof CompanionPlayer) {
             return;
+        }
+        if (companionLifecycle.isPresent()) {
+            syncSkinToPlayer(player);
         }
         if (ownerRegistry.canManageBinding(server, player)) {
             boolean autoBound = false;
@@ -898,6 +937,65 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     public String getEndpointUrl() { return mcpEndpoint.getUrl(); }
     public String getPairUrl() { return mcpEndpoint.getPairUrl(); }
     public String getMcpConfigJson() { return mcpEndpoint.getMcpConfigJson(); }
+
+    public CompanionSkinCodec.SkinPayload getCurrentSkin() {
+        return ensureCurrentSkin();
+    }
+
+    public CompanionSkinCodec.SkinPayload reloadSkin() {
+        CompanionSkinCodec.SkinPayload loaded = CompanionSkinCodec.loadConfiguredSkin(homePaths);
+        currentSkin = loaded;
+        skinRevision.incrementAndGet();
+        broadcastCurrentSkin();
+        return loaded;
+    }
+
+    public CompanionSkinCodec.SkinPayload setSkin(Path sourcePng, @Nullable String modelOverride) throws IOException {
+        CompanionSkinCodec.SkinPayload installed = CompanionSkinCodec.installSkinFile(homePaths, sourcePng, modelOverride);
+        currentSkin = installed;
+        skinRevision.incrementAndGet();
+        broadcastCurrentSkin();
+        return installed;
+    }
+
+    public CompanionSkinCodec.SkinPayload resetSkin() throws IOException {
+        CompanionSkinCodec.SkinPayload reset = CompanionSkinCodec.resetSkinFile(homePaths);
+        currentSkin = reset;
+        skinRevision.incrementAndGet();
+        broadcastCurrentSkin();
+        return reset;
+    }
+
+    private CompanionSkinCodec.SkinPayload ensureCurrentSkin() {
+        CompanionSkinCodec.SkinPayload skin = currentSkin;
+        if (skin == null) {
+            skin = CompanionSkinCodec.loadConfiguredSkin(homePaths);
+            currentSkin = skin;
+        }
+        return skin;
+    }
+
+    private void syncSkinToPlayer(ServerPlayer player) {
+        CompanionSkinCodec.SkinPayload skin = ensureCurrentSkin();
+        GeminiNetwork.sendSkinSyncTo(
+            player,
+            companionLifecycle.getCompanionUuid(),
+            skin.modelName(),
+            skinRevision.get(),
+            skin.custom() ? skin.pngBytes() : new byte[0]
+        );
+    }
+
+    private void broadcastCurrentSkin() {
+        CompanionSkinCodec.SkinPayload skin = ensureCurrentSkin();
+        GeminiNetwork.broadcastSkinSync(
+            server,
+            companionLifecycle.getCompanionUuid(),
+            skin.modelName(),
+            skinRevision.get(),
+            skin.custom() ? skin.pngBytes() : new byte[0]
+        );
+    }
 
     // --- LocalMcpEndpoint.ToolDispatcher (exact 12 generic tools from contract.json) ---
 
@@ -1210,11 +1308,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     worldObservation.observeContainer(targetLevel, targetPos, itemFilter, serverTickCount);
                 if ("allowed".equals(cObs.access())
                     && ("loaded".equals(cObs.state()) || "not_container".equals(cObs.state()))) {
+                    List<BlockPosDto> cluster = accessPolicy.resolveChestCluster(targetLevel, targetPos);
                     operationJournal.markRestoredContainerVerified(
                         targetDimId,
-                        accessPolicy.resolveChestCluster(targetLevel, targetPos),
+                        cluster,
                         itemFilter
                     );
+                    operationJournal.reconcileLiveAtPositions(targetDimId, cluster, serverTickCount);
                 }
                 Map<String, Object> cMap = new LinkedHashMap<>();
                 cMap.put("pos", posToMap(cObs.pos()));
@@ -1235,6 +1335,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if ("world".equals(scope) || "all".equals(scope)) {
             WorldObservation.WorldSummary ws = worldObservation.observeWorld(targetLevel, center, radius, comp);
             List<Map<String, Object>> containers = new ArrayList<>();
+            List<BlockPosDto> observedContainerPositions = new ArrayList<>(ws.containers().size());
             for (var c : ws.containers()) {
                 // Intentionally omit 'items' key on world summaries (especially private containers!)
                 Map<String, Object> cm = new LinkedHashMap<>();
@@ -1242,23 +1343,43 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 cm.put("block_id", c.blockId());
                 cm.put("access", c.access());
                 containers.add(cm);
+                if ("allowed".equals(c.access())) {
+                    observedContainerPositions.add(c.pos());
+                }
             }
-            List<Map<String, Object>> entities = new ArrayList<>();
+            reconcileObservedRegion(
+                targetLevel, targetDimId, ws.center(), ws.radius(), ws.radius(), observedContainerPositions
+            );
+            List<Map<String, Object>> entities = new ArrayList<>(ws.entities().size());
             for (var e : ws.entities()) {
-                entities.add(Map.of(
-                    "uuid", e.uuid(),
-                    "type", e.type(),
-                    "name", e.name(),
-                    "pos", Map.of("x", e.x(), "y", e.y(), "z", e.z()),
-                    "is_bound_owner", e.isBoundOwner()
-                ));
+                entities.add(entityToMap(e));
             }
-            out.put("world", Map.of(
-                "center", posToMap(ws.center()),
-                "radius", ws.radius(),
-                "containers", containers,
-                "entities", entities
-            ));
+            Map<String, Object> worldMap = new LinkedHashMap<>();
+            worldMap.put("center", posToMap(ws.center()));
+            worldMap.put("radius", ws.radius());
+            worldMap.put("containers", containers);
+            worldMap.put("entities", entities);
+            if (ws.vitals() != null) {
+                WorldObservation.WorldVitals v = ws.vitals();
+                List<Map<String, Object>> nearbyDrops = new ArrayList<>(v.nearbyDrops().size());
+                for (var d : v.nearbyDrops()) {
+                    nearbyDrops.add(entityToMap(d));
+                }
+                Map<String, Object> vMap = new LinkedHashMap<>();
+                vMap.put("day_time", v.dayTime());
+                vMap.put("is_night", v.isNight());
+                vMap.put("weather", v.weather());
+                vMap.put("biome", v.biome());
+                vMap.put("light_level", v.lightLevel());
+                vMap.put("air_supply", v.airSupply());
+                vMap.put("max_air_supply", v.maxAirSupply());
+                vMap.put("active_effects", v.activeEffects());
+                vMap.put("armor_summary", v.armorSummary());
+                vMap.put("offhand_summary", v.offhandSummary());
+                vMap.put("nearby_drops", nearbyDrops);
+                worldMap.put("vitals", vMap);
+            }
+            out.put("world", worldMap);
         }
 
         if ("inventory".equals(scope) || "all".equals(scope)) {
@@ -1367,12 +1488,26 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 targetLevel, center, scanRadius, vRadius, itemFilter, tagFilter, limit
             );
             List<Map<String, Object>> blocks = new ArrayList<>(scan.blocks().size());
+            List<BlockPosDto> observedBlockPositions = new ArrayList<>(scan.blocks().size());
             for (var b : scan.blocks()) {
                 blocks.add(Map.of(
                     "pos", posToMap(b.pos()),
                     "block_id", b.blockId(),
                     "dimension", b.dimensionId(),
                     "distance", round3(b.distance())
+                ));
+                observedBlockPositions.add(b.pos());
+            }
+            reconcileObservedRegion(
+                targetLevel, scan.dimensionId(), scan.center(), scan.radius(), scan.verticalRadius(), observedBlockPositions
+            );
+            List<Map<String, Object>> palette = new ArrayList<>(scan.palette().size());
+            for (var pe : scan.palette()) {
+                palette.add(Map.of(
+                    "block_id", pe.blockId(),
+                    "count", pe.count(),
+                    "nearest_pos", posToMap(pe.nearestPos()),
+                    "nearest_distance", round3(pe.nearestDistance())
                 ));
             }
             Map<String, Object> bMap = new LinkedHashMap<>();
@@ -1387,6 +1522,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             bMap.put("skipped_protected", scan.skippedProtected());
             bMap.put("truncated", scan.truncated());
             bMap.put("blocks", blocks);
+            bMap.put("palette", palette);
             out.put("blocks", bMap);
         }
 
@@ -2251,6 +2387,65 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     private static Map<String, Object> posToMap(BlockPosDto p) {
         return Map.of("x", p.x(), "y", p.y(), "z", p.z());
+    }
+
+    private static Map<String, Object> entityToMap(WorldObservation.WorldEntityEntry e) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("uuid", e.uuid());
+        m.put("type", e.type());
+        m.put("name", e.name());
+        m.put("pos", Map.of("x", e.x(), "y", e.y(), "z", e.z()));
+        m.put("is_bound_owner", e.isBoundOwner());
+        if (e.itemId() != null) {
+            m.put("item_id", e.itemId());
+            m.put("count", e.count());
+        }
+        return m;
+    }
+
+    private void reconcileObservedRegion(
+        ServerLevel level,
+        String dimId,
+        BlockPosDto center,
+        int hRadius,
+        int vRadius,
+        @Nullable List<BlockPosDto> extraPositions
+    ) {
+        Set<BlockPosDto> observed = new HashSet<>();
+        if (extraPositions != null) {
+            for (BlockPosDto p : extraPositions) {
+                if (p != null && level.hasChunkAt(p.toBlockPos())) {
+                    observed.add(p);
+                }
+            }
+        }
+        String normDim = AccessPolicy.normalizeDimension(dimId);
+        for (CompanionStore.UnresolvedOpRecord rec : operationJournal.exportLiveBlockedUnresolvedRecords()) {
+            if (rec.dimensionId() != null && !AccessPolicy.normalizeDimension(rec.dimensionId()).equals(normDim)) {
+                continue;
+            }
+            if (rec.containerPos() != null
+                && isWithinScanBox(center, rec.containerPos(), hRadius, vRadius)
+                && level.hasChunkAt(rec.containerPos().toBlockPos())) {
+                observed.add(rec.containerPos());
+            }
+            for (BlockPosDto cp : rec.clusterPositions()) {
+                if (cp != null
+                    && isWithinScanBox(center, cp, hRadius, vRadius)
+                    && level.hasChunkAt(cp.toBlockPos())) {
+                    observed.add(cp);
+                }
+            }
+        }
+        if (!observed.isEmpty()) {
+            operationJournal.reconcileLiveAtPositions(normDim, observed, serverTickCount);
+        }
+    }
+
+    private static boolean isWithinScanBox(BlockPosDto center, BlockPosDto pos, int hRadius, int vRadius) {
+        return Math.abs(pos.x() - center.x()) <= hRadius
+            && Math.abs(pos.z() - center.z()) <= hRadius
+            && Math.abs(pos.y() - center.y()) <= vRadius;
     }
 
     private static List<Map<String, Object>> unresolvedOpsToMaps(List<CompanionStore.UnresolvedOpRecord> ops) {

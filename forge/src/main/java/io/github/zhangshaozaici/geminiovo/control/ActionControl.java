@@ -568,6 +568,17 @@ public final class ActionControl {
         return idx >= 0 && idx < steps.size() && "eat".equals(steps.get(idx).type());
     }
 
+    public synchronized boolean isAttackActive() {
+        if (activeJobId == null) return false;
+        JobEntry entry = jobsById.get(activeJobId);
+        if (entry == null || entry.state.getStatus().isSettled()) {
+            return false;
+        }
+        int idx = entry.state.getStepIndex();
+        var steps = entry.state.getSteps();
+        return idx >= 0 && idx < steps.size() && "attack_entity".equals(steps.get(idx).type());
+    }
+
     public synchronized List<String> listQueuedJobIds() {
         return List.copyOf(queuedJobIds);
     }

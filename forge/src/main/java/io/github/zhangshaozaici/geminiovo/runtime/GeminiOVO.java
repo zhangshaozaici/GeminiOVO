@@ -1,8 +1,10 @@
 package io.github.zhangshaozaici.geminiovo.runtime;
 
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
+import io.github.zhangshaozaici.geminiovo.network.GeminiNetwork;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.event.ServerChatEvent;
@@ -13,6 +15,7 @@ import net.minecraftforge.event.entity.player.PlayerEvent;
 import net.minecraftforge.event.server.ServerStartedEvent;
 import net.minecraftforge.event.server.ServerStoppingEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.DistExecutor;
 import net.minecraftforge.fml.common.Mod;
 
 import javax.annotation.Nullable;
@@ -29,6 +32,9 @@ public final class GeminiOVO {
     private static volatile ServerRuntime activeRuntime;
 
     public GeminiOVO() {
+        GeminiNetwork.register();
+        DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> () ->
+            io.github.zhangshaozaici.geminiovo.client.GeminiClientHooks.init());
         MinecraftForge.EVENT_BUS.register(this);
     }
 

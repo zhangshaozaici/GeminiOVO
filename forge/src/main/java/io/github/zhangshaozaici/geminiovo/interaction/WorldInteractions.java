@@ -488,16 +488,6 @@ public final class WorldInteractions {
         return item instanceof BucketItem bucket && bucket.getFluid() != Fluids.EMPTY;
     }
 
-    /**
-     * @deprecated Vanilla block whitelist removed; {@link #useBlock} inspects real pre/post
-     * adjacent block state diffs after {@code useItemOn}. Retained strictly for caller compatibility
-     * until ActionExecutor removes its call.
-     */
-    @Deprecated
-    public static boolean isKnownPureInteractBlock(@Nullable BlockState state) {
-        return state != null && !state.isAir();
-    }
-
     public static boolean canUseBlockPlaceAdjacent(
         boolean mayPlaceItem,
         boolean isPureInteractTarget,
