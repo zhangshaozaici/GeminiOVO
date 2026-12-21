@@ -95,6 +95,7 @@ public final class TerrainSnapshot {
     private final byte[] cells;
     private final byte[] surfaceHeightSixteenths;
     private final byte[] flags;
+    private final long[] replaceableBits;
     @Nullable private Long2ObjectOpenHashMap<List<AABB>> outlineBoxOverrides;
 
     private TerrainSnapshot(int minX, int maxX, int minY, int maxY, int minZ, int maxZ) {
@@ -117,6 +118,7 @@ public final class TerrainSnapshot {
         this.cells = new byte[volume];
         this.surfaceHeightSixteenths = new byte[volume];
         this.flags = new byte[volume];
+        this.replaceableBits = new long[(volume + 63) >>> 6];
         Arrays.fill(this.cells, (byte) CellKind.UNLOADED.ordinal());
     }
 
@@ -145,6 +147,7 @@ public final class TerrainSnapshot {
             f = (byte) (HazardKind.OTHER.ordinal() << HAZARD_SHIFT);
         }
         flags[idx] = f;
+        setBit(replaceableBits, idx, kind == CellKind.PASSABLE || kind == CellKind.WATER);
         if (outlineBoxOverrides != null) {
             outlineBoxOverrides.remove(BlockPos.asLong(x, y, z));
         }
@@ -211,12 +214,14 @@ public final class TerrainSnapshot {
             cells[idx] = (byte) CellKind.PASSABLE.ordinal();
             surfaceHeightSixteenths[idx] = 0;
             flags[idx] = (byte) (hk.ordinal() << HAZARD_SHIFT);
+            setBit(replaceableBits, idx, false);
             return this;
         }
         int idx = index(x, y, z);
         cells[idx] = (byte) CellKind.HAZARD.ordinal();
         surfaceHeightSixteenths[idx] = 0;
         flags[idx] = (byte) (hk.ordinal() << HAZARD_SHIFT);
+        setBit(replaceableBits, idx, false);
         return this;
     }
 
@@ -235,6 +240,16 @@ public final class TerrainSnapshot {
         return this;
     }
 
+    public TerrainSnapshot setReplaceable(int x, int y, int z, boolean replaceable) {
+        if (!inBounds(x, y, z)) {
+            return this;
+        }
+        int idx = index(x, y, z);
+        CellKind kind = KINDS[cells[idx] & 0xFF];
+        setBit(replaceableBits, idx, replaceable && (kind == CellKind.PASSABLE || kind == CellKind.WATER));
+        return this;
+    }
+
     public TerrainSnapshot setUnbreakable(int x, int y, int z, boolean unbreakable) {
         if (!inBounds(x, y, z)) {
             return this;
@@ -250,6 +265,16 @@ public final class TerrainSnapshot {
         return this;
     }
 
+    public TerrainSnapshot setReplaceable(int x, int y, int z, boolean replaceable) {
+        if (!inBounds(x, y, z)) {
+            return this;
+        }
+        int idx = index(x, y, z);
+        CellKind kind = KINDS[cells[idx] & 0xFF];
+        setBit(replaceableBits, idx, replaceable && (kind == CellKind.PASSABLE || kind == CellKind.WATER));
+        return this;
+    }
+
     public TerrainSnapshot setClearable(int x, int y, int z, boolean clearable) {
         if (!inBounds(x, y, z)) {
             return this;
@@ -262,6 +287,16 @@ public final class TerrainSnapshot {
             f = (byte) (f & ~FLAG_CLEARABLE);
         }
         flags[idx] = f;
+        return this;
+    }
+
+    public TerrainSnapshot setReplaceable(int x, int y, int z, boolean replaceable) {
+        if (!inBounds(x, y, z)) {
+            return this;
+        }
+        int idx = index(x, y, z);
+        CellKind kind = KINDS[cells[idx] & 0xFF];
+        setBit(replaceableBits, idx, replaceable && (kind == CellKind.PASSABLE || kind == CellKind.WATER));
         return this;
     }
 
@@ -286,6 +321,7 @@ public final class TerrainSnapshot {
                     cells[idx] = ordinal;
                     surfaceHeightSixteenths[idx] = height;
                     flags[idx] = f;
+                    setBit(replaceableBits, idx, kind == CellKind.PASSABLE || kind == CellKind.WATER);
                     if (outlineBoxOverrides != null) {
                         outlineBoxOverrides.remove(BlockPos.asLong(x, y, z));
                     }
@@ -459,6 +495,9 @@ public final class TerrainSnapshot {
                                 }
                             }
                             snap.flags[idx] = f;
+                            if ((kind == CellKind.PASSABLE || kind == CellKind.WATER) && st.canBeReplaced()) {
+                                setBit(snap.replaceableBits, idx, true);
+                            }
                         }
                     }
                 }
@@ -622,6 +661,20 @@ public final class TerrainSnapshot {
         return ((x - minX) * sizeZ + (z - minZ)) * sizeY + (y - minY);
     }
 
+    private static void setBit(long[] bits, int idx, boolean value) {
+        int word = idx >>> 6;
+        long mask = 1L << (idx & 63);
+        if (value) {
+            bits[word] |= mask;
+        } else {
+            bits[word] &= ~mask;
+        }
+    }
+
+    private static boolean isBitSet(long[] bits, int idx) {
+        return (bits[idx >>> 6] & (1L << (idx & 63))) != 0L;
+    }
+
     public int getMinX() { return minX; }
     public int getMaxX() { return maxX; }
     public int getMinY() { return minY; }
@@ -671,6 +724,32 @@ public final class TerrainSnapshot {
         return KINDS[cells[idx] & 0xFF] == CellKind.SOLID
             && (flags[idx] & FLAG_CLEARABLE) != 0
             && (flags[idx] & (FLAG_PROTECTED | FLAG_UNBREAKABLE)) == 0;
+    }
+
+    public boolean isModifiable(int x, int y, int z) {
+        if (!inBounds(x, y, z)) {
+            return false;
+        }
+        int idx = index(x, y, z);
+        return KINDS[cells[idx] & 0xFF] != CellKind.UNLOADED
+            && (flags[idx] & (FLAG_PROTECTED | FLAG_UNBREAKABLE)) == 0;
+    }
+
+    /**
+     * True when (x, y, z) is loaded, modifiable (not protected/unbreakable), non-hazard
+     * PASSABLE or WATER, and replaceable for scaffold placement (bridging or pillaring).
+     */
+    public boolean isReplaceableForPlace(int x, int y, int z) {
+        if (!inBounds(x, y, z)) {
+            return false;
+        }
+        int idx = index(x, y, z);
+        CellKind kind = KINDS[cells[idx] & 0xFF];
+        if (kind != CellKind.PASSABLE && kind != CellKind.WATER) {
+            return false;
+        }
+        return (flags[idx] & (FLAG_PROTECTED | FLAG_UNBREAKABLE)) == 0
+            && isBitSet(replaceableBits, idx);
     }
 
     /**
