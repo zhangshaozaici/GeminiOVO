@@ -1,14 +1,8 @@
 # 设计边界
 
-GeminiOVO 面向原版 Minecraft Java 1.20.1 纯生存。外部 MCP 客户端做决策，一个本机 Daemon 只控制一个角色。保持客户端和服务端免装 Mod，项目不接入外部模型 SDK、密钥或 TTS。所有动作受玩家权限约束，斜杠命令必须经过 `CommandPolicy`。
+GeminiOVO 面向 **Minecraft Java 1.20.1（Forge 47.4.10）** 生存玩法。模组在单游戏进程内托管持久化伙伴实体（`CompanionPlayer`），由内置 Kotlin `PlanEngine` 驱动有界多步行动计划，并通过仅绑定本机回环地址（`127.0.0.1`）的 Streamable HTTP MCP 端口（默认 `38472`）对接外部 AI 客户端。
 
-世界和角色记忆可以跨重启保存。不要恢复中断的脚本或前台队列，旧世界里的写入可能已经生效。
-
-涉及寻路、反射或网络时序的结论要用真实局域网长跑验证。仓库不维护模拟协议 763 的假服。研发测试要求见 [AGENTS.md](../AGENTS.md)。
-
-## 何时考虑替换运行时
-
-先在真服压测中定位 JS 算力瓶颈。
-
-- 若瓶颈在体素寻路，只把这段计算迁到 `native/nav-core/` 的 Rust N-API 模块。Mineflayer 协议和闭包目标留在 JS。Windows 中文路径下把 `CARGO_TARGET_DIR` 指到纯 ASCII 路径。
-- 若试用 QuickJS 或 WASM，把执行放进 `worker_threads`，用 `SharedArrayBuffer` 和 `Atomics` 支持中断。保留 `GEMINI_OVO_PREWARM`、`ScriptRunner` 的取消行为和回执语义。
+- **外部推理与可选语音**：项目不内置 LLM SDK 或云端模型密钥，推理额度来自外部 MCP 客户端。可选的本地 AnifLive-TTS 仅作为纯客户端 HTTP 集成存在，不依赖 `net.minecraft.*`，缺省不硬编码本机路径或音色名，服务不可达时静默降级。
+- **客户端兼容性**：`net.minecraft.client.*` 导入严格隔离在 `client/` 包内，保证专用服务端可加载；自定义网络通道发送前通过 `isRemotePresent` 检查对端，避免向未安装模组的原版局域网客户端发送自定义包。
+- **持久化与安全**：主人绑定保存在 `<home>/binding.json`（默认 `~/.gemini-ovo-forge/binding.json`），与历史目录隔离。世界记忆、未决操作与停手锁可跨重启保存，但不会在重启后自动重放中断前的写入计划。
+- **验证要求**：涉及寻路、物理、容器交互或网络时序的结论须以真服测试为准。日常离线与核心架构回归通过 `forge/` 下的 `reviewGate check` 核验，研发约定见 [AGENTS.md](../AGENTS.md)。

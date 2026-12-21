@@ -1,10 +1,10 @@
 {
   "name": "gemini-ovo",
-  "displayName": "GeminiOVO Minecraft Companion",
-  "description": "Drive a local Minecraft 1.20.1 survival companion from Antigravity or any MCP agent via playbooks and sandboxed JS scripts (no server mod, no TTS, no external LLM key).",
+  "displayName": "GeminiOVO Forge Companion",
+  "description": "Drive the persistent GeminiOVO Forge 1.20.1 survival companion via its local Streamable HTTP MCP endpoint (127.0.0.1:38472), with optional client-side skin sync and AnifLive-TTS.",
   "suggestedPrompts": [
-    "连接本地 Minecraft 1.20.1 世界并和玩家打个招呼",
-    "先扫描周围地形和背包，再去砍树做工作台和木镐",
-    "在旁边的空地用收集到的木板盖一座 3x4 生存小屋"
+    "连接我的 Minecraft 1.20.1 存档，让伙伴进服并打个招呼",
+    "先观察周围资源和背包，再一次性规划砍树、做工作台和木镐",
+    "持续陪我生存，在 get_events 监听循环里响应聊天并自主推进目标"
   ]
 }

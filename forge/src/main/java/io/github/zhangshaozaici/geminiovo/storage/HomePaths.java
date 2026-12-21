@@ -53,6 +53,22 @@ public final class HomePaths {
         return homeDir.resolve("mcp-token");
     }
 
+    public Path skinFile() {
+        return homeDir.resolve("skin.png");
+    }
+
+    public Path skinModelFile() {
+        return homeDir.resolve("skin.model");
+    }
+
+    public Path ttsConfigFile() {
+        return homeDir.resolve("tts.json");
+    }
+
+    public Path logsDir() {
+        return homeDir.resolve("logs");
+    }
+
     public void ensureExists() throws IOException {
         Files.createDirectories(homeDir);
     }
