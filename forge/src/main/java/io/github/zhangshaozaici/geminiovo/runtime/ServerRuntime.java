@@ -1378,8 +1378,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 sm.put("owner_kind", sl.ownerKind());
                 sm.put("item", sl.item() == null ? null : itemToMap(sl.item()));
                 sm.put("max_stack_size", sl.maxStackSize());
+                sm.put("max_stack", sl.maxStack());
                 sm.put("may_pickup", sl.mayPickup());
                 sm.put("may_place_carried", sl.mayPlaceCarried());
+                sm.put("may_place_held", sl.mayPlaceHeld());
                 sm.put("slot_class", sl.slotClass());
                 if (sl.confirmReason() != null) {
                     sm.put("confirm_reason", sl.confirmReason());
@@ -1400,6 +1402,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             mMap.put("slots", slots);
             mMap.put("data_slots", dataSlotMap);
             mMap.put("progress_known", menuObs.progressKnown());
+            mMap.put("container_class", menuObs.containerClass());
             out.put("menu", mMap);
         }
 

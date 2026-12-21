@@ -54,6 +54,11 @@ public final class ActionRegistry {
         "break_block", "place_block", "use_block", "harvest_blocks",
         "open_container", "craft", "smelt", "attack_entity", "use_entity", "sleep", "mount_entity"
     );
+    private static final Set<String> ALLOW_PLACE_ACTIONS = Set.of(
+        "move_to", "follow", "deliver_to_owner",
+        "break_block", "place_block", "use_block", "harvest_blocks",
+        "open_container", "craft", "smelt", "attack_entity", "use_entity", "sleep", "mount_entity"
+    );
     private static final Set<String> VALID_EQUIP_SLOTS = Set.of(
         "mainhand", "offhand", "head", "chest", "legs", "feet", "auto"
     );
@@ -192,7 +197,7 @@ public final class ActionRegistry {
                 s.menuOrigin() == null ? null : s.menuOrigin().trim().toLowerCase(Locale.ROOT),
                 s.selfViewId() == null ? null : s.selfViewId().trim()
             ),
-            "Issue a guarded external container click (menu_generation + inbound sync) or safe self-inventory SWAP (menu_origin='self', self_view_id, slot_index 9..35, button 0..8)."
+            "Issue a guarded external container click (menu_generation + sync BEFORE/AFTER verification) or safe self-inventory SWAP (menu_origin='self', self_view_id, slot_index 9..35, button 0..8)."
         ));
         register(m, new ActionSpec(
             "break_block", "world", false, false, true, true, true, false,
@@ -308,147 +313,86 @@ public final class ActionRegistry {
 
         md.put("look_at", new ActionMetadata(List.of(), Map.of(), List.of(),
             Map.of("id", "l1", "type", "look_at", "pos", pos)));
-        md.put("move_to", new ActionMetadata(List.of(), Map.of("range", 2.2), List.of(),
+        md.put("move_to", new ActionMetadata(List.of(), List.of("allow_clear", "allow_place"), Map.of("range", 2.2), List.of(),
             Map.of("id", "m1", "type", "move_to", "pos", pos)));
-        md.put("follow", new ActionMetadata(List.of(), Map.of("range", 2.5), List.of(),
+        md.put("follow", new ActionMetadata(List.of(), List.of("allow_clear", "allow_place"), Map.of("range", 2.5), List.of(),
             Map.of("id", "f1", "type", "follow", "range", 2.5)));
-        md.put("open_container", new ActionMetadata(
-            List.of(),
-            List.of("auto_approach"),
-            Map.of("auto_approach", true),
-            List.of(),
-            Map.of("id", "o1", "type", "open_container", "pos", pos)
-        ));
+        md.put("open_container", new ActionMetadata(List.of(), List.of("auto_approach", "allow_place"),
+            Map.of("auto_approach", true), List.of(), Map.of("id", "o1", "type", "open_container", "pos", pos)));
         md.put("close_container", new ActionMetadata(List.of(), Map.of(), List.of(),
             Map.of("id", "c1", "type", "close_container")));
         md.put("transfer_item", new ActionMetadata(List.of("item_id|item_tag"), Map.of("direction", "take", "count", 1), List.of(),
             Map.of("id", "t1", "type", "transfer_item", "direction", "take", "item_id", "minecraft:oak_log", "count", 4)));
         md.put("drop_item", new ActionMetadata(List.of("item_id|item_tag"), Map.of("count", 1), List.of(),
             Map.of("id", "d1", "type", "drop_item", "item_id", "minecraft:cobblestone", "count", 1)));
-        md.put("deliver_to_owner", new ActionMetadata(List.of("item_id|item_tag"), Map.of("count", 1), List.of(),
+        md.put("deliver_to_owner", new ActionMetadata(List.of("item_id|item_tag"), List.of("allow_place"), Map.of("count", 1), List.of(),
             Map.of("id", "dl1", "type", "deliver_to_owner", "item_id", "minecraft:oak_log", "count", 1)));
-        md.put("say", new ActionMetadata(
-            List.of(),
-            List.of("reply_to", "emotion", "intensity"),
-            Map.of("intensity", 1.0),
-            List.of(),
-            Map.of("id", "s1", "type", "say", "text", "done")
-        ));
+        md.put("say", new ActionMetadata(List.of(), List.of("reply_to", "emotion", "intensity"),
+            Map.of("intensity", 1.0), List.of(), Map.of("id", "s1", "type", "say", "text", "done")));
         md.put("wait", new ActionMetadata(List.of(), Map.of(), List.of(),
             Map.of("id", "w1", "type", "wait", "ticks", 10)));
         md.put("branch", new ActionMetadata(List.of(), Map.of(), List.of(),
             Map.of("id", "b1", "type", "branch", "condition", "has_item:minecraft:oak_log", "then_steps", List.of(Map.of("id", "s1", "type", "say", "text", "ok")))));
         md.put("loop", new ActionMetadata(List.of("body_steps"), Map.of("max_iterations", 1), List.of(),
             Map.of("id", "lp1", "type", "loop", "max_iterations", 2, "body_steps", waitBody)));
-        md.put("menu_click", new ActionMetadata(
-            List.of("slot_index"),
+        md.put("menu_click", new ActionMetadata(List.of("slot_index"),
             List.of("menu_origin", "self_view_id", "button", "click_type", "expected_menu_gen", "confirm_ambiguous"),
-            Map.of("click_type", "PICKUP"),
-            List.of(),
-            Map.of("id", "mc1", "type", "menu_click", "slot_index", 0, "button", 0, "click_type", "PICKUP", "expected_menu_gen", 1)
-        ));
-        md.put("break_block", new ActionMetadata(
-            List.of("pos"),
-            List.of("auto_approach", "auto_equip", "skip_if_air", "on_fail"),
+            Map.of("click_type", "PICKUP"), List.of(),
+            Map.of("id", "mc1", "type", "menu_click", "slot_index", 0, "button", 0, "click_type", "PICKUP", "expected_menu_gen", 1)));
+        md.put("break_block", new ActionMetadata(List.of("pos"),
+            List.of("auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_place"),
             Map.of("auto_approach", true, "auto_equip", false, "skip_if_air", false, "on_fail", "fail"),
-            List.of(),
-            Map.of("id", "bb1", "type", "break_block", "pos", pos)
-        ));
-        md.put("place_block", new ActionMetadata(
-            List.of("pos"),
-            List.of("face", "hand", "auto_approach", "auto_equip", "on_fail"),
+            List.of(), Map.of("id", "bb1", "type", "break_block", "pos", pos)));
+        md.put("place_block", new ActionMetadata(List.of("pos"),
+            List.of("face", "hand", "auto_approach", "auto_equip", "on_fail", "allow_place"),
             Map.of("hand", "main_hand", "auto_approach", true, "auto_equip", false, "on_fail", "fail"),
-            List.of(),
-            Map.of("id", "pb1", "type", "place_block", "pos", pos, "hand", "main_hand")
-        ));
-        md.put("use_block", new ActionMetadata(
-            List.of("pos"),
-            List.of("face", "hand", "auto_approach", "on_fail"),
+            List.of(), Map.of("id", "pb1", "type", "place_block", "pos", pos, "hand", "main_hand")));
+        md.put("use_block", new ActionMetadata(List.of("pos"),
+            List.of("face", "hand", "auto_approach", "on_fail", "allow_place"),
             Map.of("hand", "main_hand", "auto_approach", true, "on_fail", "fail"),
-            List.of(),
-            Map.of("id", "ub1", "type", "use_block", "pos", pos, "face", "north", "hand", "main_hand")
-        ));
+            List.of(), Map.of("id", "ub1", "type", "use_block", "pos", pos, "face", "north", "hand", "main_hand")));
         md.put("select_hotbar", new ActionMetadata(List.of("hotbar_slot"), Map.of(), List.of(),
             Map.of("id", "sh1", "type", "select_hotbar", "hotbar_slot", 0)));
         md.put("use_item", new ActionMetadata(List.of(), Map.of("hand", "main_hand"), List.of(),
             Map.of("id", "ui1", "type", "use_item", "hand", "main_hand")));
-        md.put("craft", new ActionMetadata(
-            List.of("recipe_id|item_id|item_tag"),
-            List.of("count", "auto_approach"),
-            Map.of("count", 1, "auto_approach", true),
-            List.of(),
-            Map.of("id", "cr1", "type", "craft", "item_id", "minecraft:oak_planks", "count", 4)
-        ));
-        md.put("smelt", new ActionMetadata(
-            List.of("recipe_id|item_id|item_tag"),
-            List.of("count", "auto_approach"),
-            Map.of("count", 1, "auto_approach", true),
-            List.of(),
-            Map.of("id", "sm1", "type", "smelt", "item_id", "minecraft:iron_ingot", "count", 1)
-        ));
+        md.put("craft", new ActionMetadata(List.of("recipe_id|item_id|item_tag"), List.of("count", "auto_approach", "allow_place"),
+            Map.of("count", 1, "auto_approach", true), List.of(),
+            Map.of("id", "cr1", "type", "craft", "item_id", "minecraft:oak_planks", "count", 4)));
+        md.put("smelt", new ActionMetadata(List.of("recipe_id|item_id|item_tag"), List.of("count", "auto_approach", "allow_place"),
+            Map.of("count", 1, "auto_approach", true), List.of(),
+            Map.of("id", "sm1", "type", "smelt", "item_id", "minecraft:iron_ingot", "count", 1)));
         md.put("eat", new ActionMetadata(List.of(), Map.of("hand", "main_hand"), List.of(),
             Map.of("id", "ea1", "type", "eat", "hand", "main_hand")));
-        md.put("attack_entity", new ActionMetadata(
-            List.of("entity_uuid|entity_type"),
-            List.of("range", "max_wait_ticks", "auto_approach"),
-            Map.of("range", 3.0, "auto_approach", true),
-            List.of(),
-            Map.of("id", "ae1", "type", "attack_entity", "entity_type", "minecraft:zombie", "range", 3.0)
-        ));
-        md.put("use_entity", new ActionMetadata(
-            List.of("entity_uuid|entity_type"),
-            List.of("hand", "auto_approach"),
-            Map.of("hand", "main_hand", "auto_approach", true),
-            List.of(),
-            Map.of("id", "ue1", "type", "use_entity", "entity_type", "minecraft:villager", "hand", "main_hand")
-        ));
-        md.put("sleep", new ActionMetadata(
-            List.of(),
-            List.of("pos", "max_wait_ticks", "auto_approach"),
-            Map.of("auto_approach", true),
-            List.of(),
-            Map.of("id", "sl1", "type", "sleep", "pos", pos)
-        ));
-        md.put("mount_entity", new ActionMetadata(
-            List.of("entity_uuid|entity_type"),
-            List.of("auto_approach"),
-            Map.of("auto_approach", true),
-            List.of(),
-            Map.of("id", "me1", "type", "mount_entity", "entity_type", "minecraft:boat")
-        ));
+        md.put("attack_entity", new ActionMetadata(List.of("entity_uuid|entity_type"),
+            List.of("range", "max_wait_ticks", "auto_approach", "allow_place"),
+            Map.of("range", 3.0, "auto_approach", true), List.of(),
+            Map.of("id", "ae1", "type", "attack_entity", "entity_type", "minecraft:zombie", "range", 3.0)));
+        md.put("use_entity", new ActionMetadata(List.of("entity_uuid|entity_type"),
+            List.of("hand", "auto_approach", "allow_place"),
+            Map.of("hand", "main_hand", "auto_approach", true), List.of(),
+            Map.of("id", "ue1", "type", "use_entity", "entity_type", "minecraft:villager", "hand", "main_hand")));
+        md.put("sleep", new ActionMetadata(List.of(), List.of("pos", "max_wait_ticks", "auto_approach", "allow_place"),
+            Map.of("auto_approach", true), List.of(), Map.of("id", "sl1", "type", "sleep", "pos", pos)));
+        md.put("mount_entity", new ActionMetadata(List.of("entity_uuid|entity_type"),
+            List.of("auto_approach", "allow_place"),
+            Map.of("auto_approach", true), List.of(),
+            Map.of("id", "me1", "type", "mount_entity", "entity_type", "minecraft:boat")));
         md.put("dismount", new ActionMetadata(List.of(), Map.of(), List.of(),
             Map.of("id", "dm1", "type", "dismount")));
-        md.put("harvest_blocks", new ActionMetadata(
-            List.of("pos", "radius", "block_ids", "max_blocks"),
-            List.of("order", "auto_approach", "auto_equip", "skip_if_air", "on_fail"),
+        md.put("harvest_blocks", new ActionMetadata(List.of("pos", "radius", "block_ids", "max_blocks"),
+            List.of("order", "auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_place"),
             Map.of("order", "nearest", "auto_approach", true, "auto_equip", true, "skip_if_air", true, "on_fail", "fail"),
             List.of(),
-            Map.of(
-                "id", "hb1", "type", "harvest_blocks",
-                "pos", Map.of("x", 12, "y", 66, "z", -4),
-                "radius", 3,
-                "block_ids", List.of("minecraft:oak_log"),
-                "order", "nearest",
-                "max_blocks", 6,
-                "auto_approach", true,
-                "auto_equip", true,
-                "skip_if_air", true
-            )
-        ));
-        md.put("equip_item", new ActionMetadata(
-            List.of("item_id|item_tag"),
-            List.of("hotbar_slot", "slot", "on_fail"),
-            Map.of("slot", "mainhand", "on_fail", "fail"),
-            List.of(),
-            Map.of("id", "eq1", "type", "equip_item", "item_id", "minecraft:iron_axe", "slot", "mainhand")
-        ));
-        md.put("collect_drops", new ActionMetadata(
-            List.of(),
+            Map.of("id", "hb1", "type", "harvest_blocks", "pos", Map.of("x", 12, "y", 66, "z", -4), "radius", 3,
+                "block_ids", List.of("minecraft:oak_log"), "order", "nearest", "max_blocks", 6,
+                "auto_approach", true, "auto_equip", true, "skip_if_air", true)));
+        md.put("equip_item", new ActionMetadata(List.of("item_id|item_tag"), List.of("hotbar_slot", "slot", "on_fail"),
+            Map.of("slot", "mainhand", "on_fail", "fail"), List.of(),
+            Map.of("id", "eq1", "type", "equip_item", "item_id", "minecraft:iron_axe", "slot", "mainhand")));
+        md.put("collect_drops", new ActionMetadata(List.of(),
             List.of("pos", "radius", "item_id", "item_tag", "max_wait_ticks", "on_fail"),
-            Map.of("radius", 6, "max_wait_ticks", 100, "on_fail", "fail"),
-            List.of(),
-            Map.of("id", "cd1", "type", "collect_drops", "radius", 6)
-        ));
+            Map.of("radius", 6, "max_wait_ticks", 100, "on_fail", "fail"), List.of(),
+            Map.of("id", "cd1", "type", "collect_drops", "radius", 6)));
         return Collections.unmodifiableMap(md);
     }
 
@@ -768,6 +712,9 @@ public final class ActionRegistry {
 
     private static String validateModifiers(PlanStepDto s) {
         String type = s.type();
+        if (s.allowPlace() != null && !ALLOW_PLACE_ACTIONS.contains(type)) {
+            return type + " step '" + s.id() + "' does not support allow_place";
+        }
         if (s.autoApproach() != null && !AUTO_APPROACH_ACTIONS.contains(type)) {
             return type + " step '" + s.id() + "' does not support auto_approach";
         }
@@ -963,7 +910,7 @@ public final class ActionRegistry {
             s.recipeId(), s.fuelItemId(), s.entityUuid(), s.entityType(), s.useTicks(),
             wakeOn, s.fromStepRef(), s.allowClear(),
             menuOrigin, selfViewId,
-            s.radius(), blockIds, order, s.maxBlocks(), autoApproach, autoEquip, skipIfAir, onFail
+            s.radius(), blockIds, order, s.maxBlocks(), autoApproach, autoEquip, skipIfAir, onFail, s.allowPlace()
         );
     }
 
