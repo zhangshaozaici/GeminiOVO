@@ -1,0 +1,129 @@
+package io.github.zhangshaozaici.geminiovo.runtime;
+
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.event.RegisterCommandsEvent;
+import net.minecraftforge.event.ServerChatEvent;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.entity.EntityLeaveLevelEvent;
+import net.minecraftforge.event.entity.player.EntityItemPickupEvent;
+import net.minecraftforge.event.entity.player.PlayerEvent;
+import net.minecraftforge.event.server.ServerStartedEvent;
+import net.minecraftforge.event.server.ServerStoppingEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.common.Mod;
+
+import javax.annotation.Nullable;
+
+/**
+ * Forge 1.20.1 Java @Mod entrypoint for GeminiOVO.
+ * Uses standard javafml loader (zero mandatory dependency on Kotlin for Forge)
+ * and invokes Kotlin PlanEngine through immutable Java value objects.
+ */
+@Mod(GeminiOVO.MOD_ID)
+public final class GeminiOVO {
+    public static final String MOD_ID = "geminiovo";
+
+    private static volatile ServerRuntime activeRuntime;
+
+    public GeminiOVO() {
+        MinecraftForge.EVENT_BUS.register(this);
+    }
+
+    @Nullable
+    public static ServerRuntime getRuntime() {
+        return activeRuntime;
+    }
+
+    @SubscribeEvent
+    public void onRegisterCommands(RegisterCommandsEvent event) {
+        GeminiCommands.register(event.getDispatcher());
+    }
+
+    @SubscribeEvent
+    public void onServerStarted(ServerStartedEvent event) {
+        ServerRuntime runtime = new ServerRuntime(event.getServer());
+        activeRuntime = runtime;
+        runtime.start();
+    }
+
+    @SubscribeEvent
+    public void onServerStopping(ServerStoppingEvent event) {
+        ServerRuntime runtime = activeRuntime;
+        activeRuntime = null;
+        if (runtime != null) {
+            runtime.stop();
+        }
+    }
+
+    @SubscribeEvent
+    public void onServerTick(TickEvent.ServerTickEvent event) {
+        ServerRuntime runtime = activeRuntime;
+        if (runtime == null) return;
+        if (event.phase == TickEvent.Phase.START) {
+            runtime.onTickStart();
+        } else if (event.phase == TickEvent.Phase.END) {
+            runtime.onTickEnd();
+        }
+    }
+
+    @SubscribeEvent
+    public void onServerChat(ServerChatEvent event) {
+        ServerRuntime runtime = activeRuntime;
+        if (runtime == null) return;
+        ServerPlayer sender = event.getPlayer();
+        if (sender != null) {
+            runtime.handleIncomingPlayerChat(
+                sender.getUUID(),
+                sender.getGameProfile().getName(),
+                event.getRawText()
+            );
+        }
+    }
+
+    @SubscribeEvent
+    public void onPlayerLoggedIn(PlayerEvent.PlayerLoggedInEvent event) {
+        ServerRuntime runtime = activeRuntime;
+        if (runtime == null) return;
+        if (event.getEntity() instanceof ServerPlayer sp) {
+            runtime.handlePlayerLoggedIn(sp);
+        }
+    }
+
+    @SubscribeEvent
+    public void onPlayerLoggedOut(PlayerEvent.PlayerLoggedOutEvent event) {
+        ServerRuntime runtime = activeRuntime;
+        if (runtime == null) return;
+        if (event.getEntity() instanceof ServerPlayer sp) {
+            runtime.handlePlayerLoggedOut(sp);
+        }
+    }
+
+    @SubscribeEvent
+    public void onBeforeItemPickup(EntityItemPickupEvent event) {
+        ServerRuntime runtime = activeRuntime;
+        if (runtime == null) return;
+        if (event.getEntity() instanceof ServerPlayer sp) {
+            runtime.handleBeforeItemPickup(sp, event.getItem());
+        }
+    }
+
+    @SubscribeEvent
+    public void onItemPickup(PlayerEvent.ItemPickupEvent event) {
+        ServerRuntime runtime = activeRuntime;
+        if (runtime == null) return;
+        if (event.getEntity() instanceof ServerPlayer sp) {
+            runtime.handleItemPickup(sp, event.getOriginalEntity(), event.getStack());
+        }
+    }
+
+    @SubscribeEvent
+    public void onEntityLeaveLevel(EntityLeaveLevelEvent event) {
+        ServerRuntime runtime = activeRuntime;
+        if (runtime == null) return;
+        if (!event.getLevel().isClientSide() && event.getEntity() instanceof ItemEntity itemEnt) {
+            runtime.handleEntityRemoved(itemEnt);
+        }
+    }
+}

@@ -1,0 +1,913 @@
+package io.github.zhangshaozaici.geminiovo.navigation;
+
+import io.github.zhangshaozaici.geminiovo.interaction.TargetReachPolicy;
+import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
+import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.CampfireBlock;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
+import net.minecraft.world.level.block.LadderBlock;
+import net.minecraft.world.level.block.SlabBlock;
+import net.minecraft.world.level.block.StairBlock;
+import net.minecraft.world.level.block.VineBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.Half;
+import net.minecraft.world.level.block.state.properties.SlabType;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.material.Fluids;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
+
+import javax.annotation.Nullable;
+import java.util.Arrays;
+import java.util.List;
+
+/**
+ * Bounded, immutable local terrain snapshot stored in flat primitive byte arrays.
+ * Copied strictly from already-loaded chunks — never triggers chunk loading.
+ */
+public final class TerrainSnapshot {
+    public enum CellKind {
+        PASSABLE,
+        SOLID,
+        HAZARD,
+        UNLOADED,
+        SLAB_BOTTOM,
+        STAIRS,
+        DOOR_CLOSED_OPENABLE,
+        DOOR_OPEN,
+        LADDER,
+        WATER
+    }
+
+    public enum HazardKind {
+        NONE,
+        LAVA,
+        FIRE,
+        MAGMA,
+        CACTUS,
+        SWEET_BERRY_BUSH,
+        DEEP_VOID,
+        OTHER
+    }
+
+    public static final int DEEP_VOID_DROP = 4;
+
+    private static final CellKind[] KINDS = CellKind.values();
+    private static final HazardKind[] HAZARDS = HazardKind.values();
+    private static final int MAX_SPAN = 64;
+    private static final byte FLAG_PROTECTED = 1;
+    private static final byte FLAG_UNBREAKABLE = 1 << 1;
+    private static final byte FLAG_CLEARABLE = 1 << 2;
+    private static final byte FLAG_HAS_OUTLINE = 1 << 3;
+    private static final int FLAG_LOW_MASK = 0x0F;
+    private static final int HAZARD_SHIFT = 4;
+    private static final int MAX_DDA_STEPS = 128;
+    private static final List<AABB> FULL_UNIT_BOX = List.of(new AABB(0.0, 0.0, 0.0, 1.0, 1.0, 1.0));
+    private static final int[][] CARDINAL = {
+        {1, 0}, {-1, 0}, {0, 1}, {0, -1}
+    };
+
+    private final int minX, maxX, minY, maxY, minZ, maxZ;
+    private final int sizeY, sizeZ;
+    private final byte[] cells;
+    private final byte[] surfaceHeightSixteenths;
+    private final byte[] flags;
+    @Nullable private Long2ObjectOpenHashMap<List<AABB>> outlineBoxOverrides;
+
+    private TerrainSnapshot(int minX, int maxX, int minY, int maxY, int minZ, int maxZ) {
+        if (maxX < minX || maxY < minY || maxZ < minZ) {
+            throw new IllegalArgumentException("Invalid TerrainSnapshot bounds");
+        }
+        if ((maxX - minX) > MAX_SPAN || (maxY - minY) > MAX_SPAN || (maxZ - minZ) > MAX_SPAN) {
+            throw new IllegalArgumentException("TerrainSnapshot span exceeds cap of " + MAX_SPAN);
+        }
+        this.minX = minX;
+        this.maxX = maxX;
+        this.minY = minY;
+        this.maxY = maxY;
+        this.minZ = minZ;
+        this.maxZ = maxZ;
+        int sizeX = maxX - minX + 1;
+        this.sizeY = maxY - minY + 1;
+        this.sizeZ = maxZ - minZ + 1;
+        int volume = sizeX * sizeZ * sizeY;
+        this.cells = new byte[volume];
+        this.surfaceHeightSixteenths = new byte[volume];
+        this.flags = new byte[volume];
+        Arrays.fill(this.cells, (byte) CellKind.UNLOADED.ordinal());
+    }
+
+    /**
+     * Creates a pure-value snapshot initialized to UNLOADED for unit testing without a ServerLevel.
+     */
+    public static TerrainSnapshot forTesting(int minX, int maxX, int minY, int maxY, int minZ, int maxZ) {
+        return new TerrainSnapshot(minX, maxX, minY, maxY, minZ, maxZ);
+    }
+
+    public TerrainSnapshot setCell(int x, int y, int z, CellKind kind) {
+        return setCell(x, y, z, kind, defaultHeightSixteenths(kind));
+    }
+
+    public TerrainSnapshot setCell(int x, int y, int z, CellKind kind, int heightSixteenths) {
+        if (!inBounds(x, y, z)) {
+            return this;
+        }
+        int idx = index(x, y, z);
+        cells[idx] = (byte) kind.ordinal();
+        surfaceHeightSixteenths[idx] = (byte) Math.max(0, Math.min(16, heightSixteenths));
+        byte f = 0;
+        if (kind == CellKind.SOLID) {
+            f = FLAG_CLEARABLE;
+        } else if (kind == CellKind.HAZARD) {
+            f = (byte) (HazardKind.OTHER.ordinal() << HAZARD_SHIFT);
+        }
+        flags[idx] = f;
+        if (outlineBoxOverrides != null) {
+            outlineBoxOverrides.remove(BlockPos.asLong(x, y, z));
+        }
+        return this;
+    }
+
+    public TerrainSnapshot setOutlineOpaque(int x, int y, int z, boolean hasOutline) {
+        if (!inBounds(x, y, z)) {
+            return this;
+        }
+        int idx = index(x, y, z);
+        if (hasOutline) {
+            flags[idx] = (byte) (flags[idx] | FLAG_HAS_OUTLINE);
+        } else {
+            flags[idx] = (byte) (flags[idx] & ~FLAG_HAS_OUTLINE);
+            if (outlineBoxOverrides != null) {
+                outlineBoxOverrides.remove(BlockPos.asLong(x, y, z));
+            }
+        }
+        return this;
+    }
+
+    public TerrainSnapshot setOutlineBoxes(int x, int y, int z, List<AABB> localBoxes) {
+        if (!inBounds(x, y, z)) {
+            return this;
+        }
+        if (localBoxes == null || localBoxes.isEmpty()) {
+            return setOutlineOpaque(x, y, z, false);
+        }
+        int idx = index(x, y, z);
+        flags[idx] = (byte) (flags[idx] | FLAG_HAS_OUTLINE);
+        putOutlineOverride(x, y, z, List.copyOf(localBoxes));
+        return this;
+    }
+
+    private void putOutlineOverride(int x, int y, int z, List<AABB> boxes) {
+        if (boxes.size() == 1 && isFullUnitBox(boxes.get(0))) {
+            if (outlineBoxOverrides != null) {
+                outlineBoxOverrides.remove(BlockPos.asLong(x, y, z));
+            }
+            return;
+        }
+        if (outlineBoxOverrides == null) {
+            outlineBoxOverrides = new Long2ObjectOpenHashMap<>();
+        }
+        outlineBoxOverrides.put(BlockPos.asLong(x, y, z), boxes);
+    }
+
+    private static boolean isFullUnitBox(AABB b) {
+        return Math.abs(b.minX) < 1e-6 && Math.abs(b.minY) < 1e-6 && Math.abs(b.minZ) < 1e-6
+            && Math.abs(b.maxX - 1.0) < 1e-6 && Math.abs(b.maxY - 1.0) < 1e-6 && Math.abs(b.maxZ - 1.0) < 1e-6;
+    }
+
+    public TerrainSnapshot setHazard(int x, int y, int z, HazardKind hazardKind) {
+        if (!inBounds(x, y, z)) {
+            return this;
+        }
+        HazardKind hk = hazardKind == null ? HazardKind.NONE : hazardKind;
+        if (hk == HazardKind.NONE) {
+            return setCell(x, y, z, CellKind.PASSABLE);
+        }
+        if (hk == HazardKind.DEEP_VOID) {
+            int idx = index(x, y, z);
+            cells[idx] = (byte) CellKind.PASSABLE.ordinal();
+            surfaceHeightSixteenths[idx] = 0;
+            flags[idx] = (byte) (hk.ordinal() << HAZARD_SHIFT);
+            return this;
+        }
+        int idx = index(x, y, z);
+        cells[idx] = (byte) CellKind.HAZARD.ordinal();
+        surfaceHeightSixteenths[idx] = 0;
+        flags[idx] = (byte) (hk.ordinal() << HAZARD_SHIFT);
+        return this;
+    }
+
+    public TerrainSnapshot setProtected(int x, int y, int z, boolean isProtected) {
+        if (!inBounds(x, y, z)) {
+            return this;
+        }
+        int idx = index(x, y, z);
+        byte f = flags[idx];
+        if (isProtected) {
+            f = (byte) ((f | FLAG_PROTECTED) & ~FLAG_CLEARABLE);
+        } else {
+            f = (byte) (f & ~FLAG_PROTECTED);
+        }
+        flags[idx] = f;
+        return this;
+    }
+
+    public TerrainSnapshot setUnbreakable(int x, int y, int z, boolean unbreakable) {
+        if (!inBounds(x, y, z)) {
+            return this;
+        }
+        int idx = index(x, y, z);
+        byte f = flags[idx];
+        if (unbreakable) {
+            f = (byte) ((f | FLAG_UNBREAKABLE) & ~FLAG_CLEARABLE);
+        } else {
+            f = (byte) (f & ~FLAG_UNBREAKABLE);
+        }
+        flags[idx] = f;
+        return this;
+    }
+
+    public TerrainSnapshot setClearable(int x, int y, int z, boolean clearable) {
+        if (!inBounds(x, y, z)) {
+            return this;
+        }
+        int idx = index(x, y, z);
+        byte f = flags[idx];
+        if (clearable && (f & (FLAG_PROTECTED | FLAG_UNBREAKABLE)) == 0 && KINDS[cells[idx] & 0xFF] == CellKind.SOLID) {
+            f = (byte) (f | FLAG_CLEARABLE);
+        } else if (!clearable) {
+            f = (byte) (f & ~FLAG_CLEARABLE);
+        }
+        flags[idx] = f;
+        return this;
+    }
+
+    public TerrainSnapshot fill(int x0, int x1, int y0, int y1, int z0, int z1, CellKind kind) {
+        int h = defaultHeightSixteenths(kind);
+        int bx0 = Math.max(minX, Math.min(x0, x1));
+        int bx1 = Math.min(maxX, Math.max(x0, x1));
+        int by0 = Math.max(minY, Math.min(y0, y1));
+        int by1 = Math.min(maxY, Math.max(y0, y1));
+        int bz0 = Math.max(minZ, Math.min(z0, z1));
+        int bz1 = Math.min(maxZ, Math.max(z0, z1));
+        byte ordinal = (byte) kind.ordinal();
+        byte height = (byte) h;
+        byte f = kind == CellKind.SOLID
+            ? FLAG_CLEARABLE
+            : (kind == CellKind.HAZARD ? (byte) (HazardKind.OTHER.ordinal() << HAZARD_SHIFT) : 0);
+        for (int x = bx0; x <= bx1; x++) {
+            for (int z = bz0; z <= bz1; z++) {
+                int base = ((x - minX) * sizeZ + (z - minZ)) * sizeY;
+                for (int y = by0; y <= by1; y++) {
+                    int idx = base + (y - minY);
+                    cells[idx] = ordinal;
+                    surfaceHeightSixteenths[idx] = height;
+                    flags[idx] = f;
+                    if (outlineBoxOverrides != null) {
+                        outlineBoxOverrides.remove(BlockPos.asLong(x, y, z));
+                    }
+                }
+            }
+        }
+        return this;
+    }
+
+    public static TerrainSnapshot capture(ServerLevel level, BlockPosDto start, BlockPosDto target, int margin) {
+        return capture(level, start, target, margin, null);
+    }
+
+    public static TerrainSnapshot capture(
+        ServerLevel level,
+        BlockPosDto start,
+        BlockPosDto target,
+        int margin,
+        @Nullable AccessPolicy accessPolicy
+    ) {
+        int m = Math.max(4, Math.min(margin, 14));
+        int minX = Math.min(start.x(), target.x()) - m;
+        int maxX = Math.max(start.x(), target.x()) + m;
+        int minY = Math.max(level.getMinBuildHeight(), Math.min(start.y(), target.y()) - 4);
+        int maxY = Math.min(level.getMaxBuildHeight() - 1, Math.max(start.y(), target.y()) + 5);
+        int minZ = Math.min(start.z(), target.z()) - m;
+        int maxZ = Math.max(start.z(), target.z()) + m;
+
+        // Hard cap snapshot volume to protect server tick latency
+        if ((maxX - minX) > MAX_SPAN) {
+            int mid = (start.x() + target.x()) / 2;
+            minX = mid - (MAX_SPAN / 2);
+            maxX = mid + (MAX_SPAN / 2);
+        }
+        if ((maxZ - minZ) > MAX_SPAN) {
+            int mid = (start.z() + target.z()) / 2;
+            minZ = mid - (MAX_SPAN / 2);
+            maxZ = mid + (MAX_SPAN / 2);
+        }
+        if ((maxY - minY) > MAX_SPAN) {
+            int mid = (start.y() + target.y()) / 2;
+            minY = Math.max(level.getMinBuildHeight(), mid - (MAX_SPAN / 2));
+            maxY = Math.min(level.getMaxBuildHeight() - 1, mid + (MAX_SPAN / 2));
+        }
+
+        TerrainSnapshot snap = new TerrainSnapshot(minX, maxX, minY, maxY, minZ, maxZ);
+        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+        String dimId = accessPolicy != null ? AccessPolicy.dimensionIdOf(level) : null;
+        AccessPolicy.DimensionModifySnapshot modSnap = accessPolicy != null
+            ? accessPolicy.snapshotModifyForDimension(dimId)
+            : null;
+
+        int minCx = minX >> 4;
+        int maxCx = maxX >> 4;
+        int minCz = minZ >> 4;
+        int maxCz = maxZ >> 4;
+
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                if (!level.getChunkSource().hasChunk(cx, cz)) {
+                    continue;
+                }
+                LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
+                if (chunk == null) continue;
+
+                int x0 = Math.max(minX, cx << 4);
+                int x1 = Math.min(maxX, (cx << 4) + 15);
+                int z0 = Math.max(minZ, cz << 4);
+                int z1 = Math.min(maxZ, (cz << 4) + 15);
+
+                for (int x = x0; x <= x1; x++) {
+                    for (int z = z0; z <= z1; z++) {
+                        int base = ((x - minX) * snap.sizeZ + (z - minZ)) * snap.sizeY;
+                        for (int y = minY; y <= maxY; y++) {
+                            cursor.set(x, y, z);
+                            BlockState st = chunk.getBlockState(cursor);
+                            int packed = classifyPacked(level, cursor, st);
+                            int idx = base + (y - minY);
+                            CellKind kind = KINDS[packed & 0xFF];
+                            snap.cells[idx] = (byte) (packed & 0xFF);
+                            snap.surfaceHeightSixteenths[idx] = (byte) ((packed >>> 8) & 0xFF);
+                            int hazardOrd = (packed >>> 16) & 0x0F;
+                            byte f = (byte) (hazardOrd << HAZARD_SHIFT);
+                            if (modSnap != null && modSnap.isProtected(x, y, z)) {
+                                f |= FLAG_PROTECTED;
+                            } else if (kind == CellKind.SOLID) {
+                                float destroySpeed = st.getDestroySpeed(level, cursor);
+                                if (destroySpeed < 0.0F) {
+                                    f |= FLAG_UNBREAKABLE;
+                                } else if (chunk.getBlockEntity(cursor) == null
+                                    && !(st.getBlock() instanceof DoorBlock)
+                                    && !(st.getBlock() instanceof FenceGateBlock)) {
+                                    f |= FLAG_CLEARABLE;
+                                }
+                            }
+                            if (kind == CellKind.PASSABLE && !st.isAir()) {
+                                VoxelShape outline = st.getShape(level, cursor);
+                                if (!outline.isEmpty()) {
+                                    f |= FLAG_HAS_OUTLINE;
+                                    snap.putOutlineOverride(x, y, z, List.copyOf(outline.toAabbs()));
+                                }
+                            } else if (kind == CellKind.STAIRS || kind == CellKind.DOOR_CLOSED_OPENABLE) {
+                                VoxelShape outline = st.getShape(level, cursor);
+                                if (!outline.isEmpty()) {
+                                    snap.putOutlineOverride(x, y, z, List.copyOf(outline.toAabbs()));
+                                }
+                            }
+                            snap.flags[idx] = f;
+                        }
+                    }
+                }
+            }
+        }
+        return snap;
+    }
+
+    public static HazardKind classifyHazard(@Nullable BlockState st) {
+        if (st == null) {
+            return HazardKind.OTHER;
+        }
+        if (st.is(Blocks.LAVA)
+            || st.getFluidState().is(Fluids.LAVA)
+            || st.getFluidState().is(Fluids.FLOWING_LAVA)) {
+            return HazardKind.LAVA;
+        }
+        if (st.is(Blocks.FIRE) || st.is(Blocks.SOUL_FIRE)) {
+            return HazardKind.FIRE;
+        }
+        if (st.is(Blocks.CAMPFIRE) || st.is(Blocks.SOUL_CAMPFIRE)) {
+            return (!st.hasProperty(CampfireBlock.LIT) || st.getValue(CampfireBlock.LIT))
+                ? HazardKind.FIRE
+                : HazardKind.NONE;
+        }
+        if (st.is(Blocks.MAGMA_BLOCK)) {
+            return HazardKind.MAGMA;
+        }
+        if (st.is(Blocks.CACTUS)) {
+            return HazardKind.CACTUS;
+        }
+        if (st.is(Blocks.SWEET_BERRY_BUSH)) {
+            return HazardKind.SWEET_BERRY_BUSH;
+        }
+        if (st.is(Blocks.WITHER_ROSE) || st.is(Blocks.POWDER_SNOW)) {
+            return HazardKind.OTHER;
+        }
+        return HazardKind.NONE;
+    }
+
+    public static boolean isHazardBlock(@Nullable BlockState st) {
+        return classifyHazard(st) != HazardKind.NONE;
+    }
+
+    /**
+     * Packs CellKind ordinal in bits 0..7, surface height in 1/16ths in bits 8..15,
+     * and HazardKind ordinal in bits 16..19.
+     */
+    private static int classifyPacked(ServerLevel level, BlockPos pos, BlockState st) {
+        HazardKind hk = classifyHazard(st);
+        if (hk != HazardKind.NONE) {
+            return CellKind.HAZARD.ordinal() | (hk.ordinal() << 16);
+        }
+        if (st.is(Blocks.WATER)
+            || st.getFluidState().is(Fluids.WATER) || st.getFluidState().is(Fluids.FLOWING_WATER)) {
+            return CellKind.WATER.ordinal();
+        }
+        if (st.getBlock() instanceof LadderBlock || st.getBlock() instanceof VineBlock
+            || st.is(BlockTags.CLIMBABLE) || st.isLadder(level, pos, null)) {
+            return CellKind.LADDER.ordinal();
+        }
+        if (st.getBlock() instanceof DoorBlock door) {
+            if (st.getValue(DoorBlock.OPEN)) {
+                return CellKind.DOOR_OPEN.ordinal();
+            }
+            if (door.type().canOpenByHand()) {
+                return CellKind.DOOR_CLOSED_OPENABLE.ordinal();
+            }
+            return packCell(CellKind.SOLID, 16);
+        }
+        if (st.getBlock() instanceof FenceGateBlock) {
+            return st.getValue(FenceGateBlock.OPEN)
+                ? CellKind.DOOR_OPEN.ordinal()
+                : CellKind.DOOR_CLOSED_OPENABLE.ordinal();
+        }
+        if (st.getBlock() instanceof SlabBlock && st.getValue(SlabBlock.TYPE) == SlabType.BOTTOM) {
+            return packCell(CellKind.SLAB_BOTTOM, 8);
+        }
+        if (st.getBlock() instanceof StairBlock && st.getValue(StairBlock.HALF) == Half.BOTTOM) {
+            return packCell(CellKind.STAIRS, 12);
+        }
+        VoxelShape shape = st.getCollisionShape(level, pos);
+        if (shape.isEmpty()) {
+            return CellKind.PASSABLE.ordinal();
+        }
+        double shapeMaxY = shape.max(Direction.Axis.Y);
+        if (shapeMaxY <= 0.5625) {
+            int sixteenths = Math.max(1, Math.min(16, (int) Math.round(shapeMaxY * 16.0)));
+            return packCell(CellKind.SLAB_BOTTOM, sixteenths);
+        }
+        return packCell(CellKind.SOLID, 16);
+    }
+
+    private static int packCell(CellKind kind, int heightSixteenths) {
+        return kind.ordinal() | (heightSixteenths << 8);
+    }
+
+    private static int defaultHeightSixteenths(CellKind kind) {
+        return switch (kind) {
+            case SOLID -> 16;
+            case SLAB_BOTTOM -> 8;
+            case STAIRS -> 12;
+            default -> 0;
+        };
+    }
+
+    private boolean inBounds(int x, int y, int z) {
+        return x >= minX && x <= maxX && y >= minY && y <= maxY && z >= minZ && z <= maxZ;
+    }
+
+    private int index(int x, int y, int z) {
+        return ((x - minX) * sizeZ + (z - minZ)) * sizeY + (y - minY);
+    }
+
+    public int getMinX() { return minX; }
+    public int getMaxX() { return maxX; }
+    public int getMinY() { return minY; }
+    public int getMaxY() { return maxY; }
+    public int getMinZ() { return minZ; }
+    public int getMaxZ() { return maxZ; }
+
+    public CellKind get(int x, int y, int z) {
+        if (!inBounds(x, y, z)) {
+            return CellKind.UNLOADED;
+        }
+        return KINDS[cells[index(x, y, z)] & 0xFF];
+    }
+
+    public HazardKind hazardKind(int x, int y, int z) {
+        if (!inBounds(x, y, z)) {
+            return HazardKind.NONE;
+        }
+        int idx = index(x, y, z);
+        int ord = (flags[idx] >>> HAZARD_SHIFT) & 0x0F;
+        HazardKind hk = ord < HAZARDS.length ? HAZARDS[ord] : HazardKind.OTHER;
+        if (hk == HazardKind.NONE && KINDS[cells[idx] & 0xFF] == CellKind.PASSABLE && isDeepVoidBelow(x, y, z)) {
+            return HazardKind.DEEP_VOID;
+        }
+        return hk;
+    }
+
+    public boolean isProtected(int x, int y, int z) {
+        if (!inBounds(x, y, z)) {
+            return false;
+        }
+        return (flags[index(x, y, z)] & FLAG_PROTECTED) != 0;
+    }
+
+    public boolean isUnbreakable(int x, int y, int z) {
+        if (!inBounds(x, y, z)) {
+            return false;
+        }
+        return (flags[index(x, y, z)] & FLAG_UNBREAKABLE) != 0;
+    }
+
+    public boolean isClearable(int x, int y, int z) {
+        if (!inBounds(x, y, z)) {
+            return false;
+        }
+        int idx = index(x, y, z);
+        return KINDS[cells[idx] & 0xFF] == CellKind.SOLID
+            && (flags[idx] & FLAG_CLEARABLE) != 0
+            && (flags[idx] & (FLAG_PROTECTED | FLAG_UNBREAKABLE)) == 0;
+    }
+
+    /**
+     * True when at least DEEP_VOID_DROP cells directly below (x, y, z) are all PASSABLE
+     * with no solid, water, slab, stair, or ladder support (or bottom of snapshot is reached still PASSABLE).
+     */
+    public boolean isDeepVoidBelow(int x, int y, int z) {
+        if (!inBounds(x, y, z) || get(x, y, z) != CellKind.PASSABLE) {
+            return false;
+        }
+        int passableDepth = 0;
+        for (int drop = 1; drop <= DEEP_VOID_DROP; drop++) {
+            int cy = y - drop;
+            if (cy < minY) {
+                return passableDepth >= DEEP_VOID_DROP;
+            }
+            CellKind k = get(x, cy, z);
+            if (k == CellKind.PASSABLE) {
+                passableDepth++;
+            } else {
+                return false;
+            }
+        }
+        return passableDepth >= DEEP_VOID_DROP;
+    }
+
+    public boolean isLethalHazardCell(int x, int y, int z) {
+        return get(x, y, z) == CellKind.HAZARD || hazardKind(x, y, z) == HazardKind.DEEP_VOID;
+    }
+
+    public int surfaceHeightSixteenths(int x, int y, int z) {
+        if (!inBounds(x, y, z)) {
+            return 0;
+        }
+        return surfaceHeightSixteenths[index(x, y, z)] & 0xFF;
+    }
+
+    public double surfaceTopY(int x, int y, int z) {
+        return y + (surfaceHeightSixteenths(x, y, z) / 16.0);
+    }
+
+    public double standFootY(int x, int y, int z) {
+        CellKind kind = get(x, y, z);
+        if (kind == CellKind.SLAB_BOTTOM || kind == CellKind.STAIRS) {
+            return surfaceTopY(x, y, z);
+        }
+        return y;
+    }
+
+    public double standingEyeY(int x, int y, int z) {
+        return standFootY(x, y, z) + TargetReachPolicy.STANDING_EYE_HEIGHT;
+    }
+
+    public double crouchingEyeY(int x, int y, int z) {
+        return standFootY(x, y, z) + TargetReachPolicy.CROUCHING_EYE_HEIGHT;
+    }
+
+    public boolean hasOutline(int x, int y, int z) {
+        if (!inBounds(x, y, z)) {
+            return false;
+        }
+        int idx = index(x, y, z);
+        CellKind kind = KINDS[cells[idx] & 0xFF];
+        if (kind == CellKind.SOLID || kind == CellKind.SLAB_BOTTOM || kind == CellKind.STAIRS
+            || kind == CellKind.DOOR_CLOSED_OPENABLE || kind == CellKind.HAZARD) {
+            return true;
+        }
+        return (flags[idx] & FLAG_HAS_OUTLINE) != 0;
+    }
+
+    public List<AABB> outlineBoxes(int x, int y, int z) {
+        if (!hasOutline(x, y, z)) {
+            return List.of();
+        }
+        if (outlineBoxOverrides != null) {
+            List<AABB> override = outlineBoxOverrides.get(BlockPos.asLong(x, y, z));
+            if (override != null) {
+                return override;
+            }
+        }
+        CellKind kind = get(x, y, z);
+        if (kind == CellKind.SLAB_BOTTOM) {
+            double h = Math.max(0.0625, surfaceHeightSixteenths(x, y, z) / 16.0);
+            return List.of(new AABB(0.0, 0.0, 0.0, 1.0, h, 1.0));
+        }
+        return FULL_UNIT_BOX;
+    }
+
+    /**
+     * Exact Amanatides & Woo 3D DDA raycast port over this snapshot's selection (OUTLINE) boxes.
+     * Stops cleanly on UNLOADED cells and never treats saplings/foliage with outline boxes as invisible.
+     */
+    public TargetReachPolicy.RaycastPort asRaycastPort() {
+        return new TargetReachPolicy.RaycastPort() {
+            @Override
+            public boolean isChunkLoaded(BlockPos pos) {
+                return get(pos.getX(), pos.getY(), pos.getZ()) != CellKind.UNLOADED;
+            }
+
+            @Override
+            public List<AABB> getOutlineBoxes(BlockPos pos) {
+                return outlineBoxes(pos.getX(), pos.getY(), pos.getZ());
+            }
+
+            @Override
+            public TargetReachPolicy.RayHit clipFirstHit(Vec3 from, Vec3 to) {
+                return raycastExact(from, to);
+            }
+        };
+    }
+
+    private TargetReachPolicy.RayHit raycastExact(Vec3 from, Vec3 to) {
+        int bx = (int) Math.floor(from.x);
+        int by = (int) Math.floor(from.y);
+        int bz = (int) Math.floor(from.z);
+        int endX = (int) Math.floor(to.x);
+        int endY = (int) Math.floor(to.y);
+        int endZ = (int) Math.floor(to.z);
+
+        double dx = to.x - from.x;
+        double dy = to.y - from.y;
+        double dz = to.z - from.z;
+        int stepX = dx > 0 ? 1 : (dx < 0 ? -1 : 0);
+        int stepY = dy > 0 ? 1 : (dy < 0 ? -1 : 0);
+        int stepZ = dz > 0 ? 1 : (dz < 0 ? -1 : 0);
+
+        double tMaxX = stepX == 0 ? Double.POSITIVE_INFINITY : (((stepX > 0 ? bx + 1.0 : bx) - from.x) / dx);
+        double tMaxY = stepY == 0 ? Double.POSITIVE_INFINITY : (((stepY > 0 ? by + 1.0 : by) - from.y) / dy);
+        double tMaxZ = stepZ == 0 ? Double.POSITIVE_INFINITY : (((stepZ > 0 ? bz + 1.0 : bz) - from.z) / dz);
+        double tDeltaX = stepX == 0 ? Double.POSITIVE_INFINITY : Math.abs(1.0 / dx);
+        double tDeltaY = stepY == 0 ? Double.POSITIVE_INFINITY : Math.abs(1.0 / dy);
+        double tDeltaZ = stepZ == 0 ? Double.POSITIVE_INFINITY : Math.abs(1.0 / dz);
+
+        for (int i = 0; i < MAX_DDA_STEPS; i++) {
+            CellKind kind = get(bx, by, bz);
+            if (kind == CellKind.UNLOADED) {
+                return TargetReachPolicy.RayHit.unloaded(new BlockPos(bx, by, bz));
+            }
+            if (kind != CellKind.DOOR_OPEN && kind != CellKind.WATER && kind != CellKind.LADDER) {
+                List<AABB> boxes = outlineBoxes(bx, by, bz);
+                if (!boxes.isEmpty()) {
+                    BlockPos pos = new BlockPos(bx, by, bz);
+                    TargetReachPolicy.RayHit best = null;
+                    double bestDistSqr = Double.POSITIVE_INFINITY;
+                    for (AABB box : boxes) {
+                        TargetReachPolicy.RayHit hit = TargetReachPolicy.clipLocalAabb(pos, box, from, to);
+                        if (hit != null && hit.hitVec() != null) {
+                            double d2 = hit.hitVec().distanceToSqr(from);
+                            if (d2 < bestDistSqr) {
+                                bestDistSqr = d2;
+                                best = hit;
+                            }
+                        }
+                    }
+                    if (best != null) {
+                        return best;
+                    }
+                }
+            }
+            if (bx == endX && by == endY && bz == endZ) {
+                return TargetReachPolicy.RayHit.miss();
+            }
+            if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+                if (tMaxX > 1.0 + 1e-6) {
+                    return TargetReachPolicy.RayHit.miss();
+                }
+                bx += stepX;
+                tMaxX += tDeltaX;
+            } else if (tMaxY <= tMaxZ) {
+                if (tMaxY > 1.0 + 1e-6) {
+                    return TargetReachPolicy.RayHit.miss();
+                }
+                by += stepY;
+                tMaxY += tDeltaY;
+            } else {
+                if (tMaxZ > 1.0 + 1e-6) {
+                    return TargetReachPolicy.RayHit.miss();
+                }
+                bz += stepZ;
+                tMaxZ += tDeltaZ;
+            }
+        }
+        return TargetReachPolicy.RayHit.miss();
+    }
+
+    public boolean isPassableBody(int x, int y, int z) {
+        CellKind kind = get(x, y, z);
+        return kind == CellKind.PASSABLE
+            || kind == CellKind.DOOR_OPEN
+            || kind == CellKind.LADDER
+            || kind == CellKind.WATER;
+    }
+
+    public boolean isPassableColumn(int x, int y, int z) {
+        return isPassableBody(x, y, z) && isPassableBody(x, y + 1, z);
+    }
+
+    public boolean isStandable(int x, int y, int z) {
+        CellKind cur = get(x, y, z);
+        if (cur == CellKind.UNLOADED || cur == CellKind.HAZARD
+            || cur == CellKind.SOLID || cur == CellKind.DOOR_CLOSED_OPENABLE) {
+            return false;
+        }
+        if (get(x, y - 1, z) == CellKind.HAZARD) {
+            return false;
+        }
+        if (cur == CellKind.SLAB_BOTTOM || cur == CellKind.STAIRS) {
+            return isPassableBody(x, y + 1, z) && isPassableBody(x, y + 2, z);
+        }
+        if (cur == CellKind.LADDER || cur == CellKind.WATER) {
+            return isPassableBody(x, y + 1, z);
+        }
+        // PASSABLE or DOOR_OPEN standing on a full SOLID block below
+        return get(x, y - 1, z) == CellKind.SOLID && isPassableBody(x, y + 1, z);
+    }
+
+    /**
+     * Checks vertical headroom and horizontal width clearance for a mounted companion.
+     * Wide mounts (>1.0 block) require at least one clear neighbor on BOTH the X axis and Z axis
+     * so a 1-wide corridor is blocked regardless of orientation while a 2-wide corridor passes.
+     */
+    public boolean hasMountedClearance(int x, int y, int z, double entityWidth, double riderTotalHeight) {
+        int neededY = Math.max(2, (int) Math.ceil(riderTotalHeight));
+        if (!isMountColumnClear(x, y, z, neededY)) {
+            return false;
+        }
+        if (entityWidth <= 1.0) {
+            return true;
+        }
+        boolean clearX = isMountColumnClear(x - 1, y, z, neededY) || isMountColumnClear(x + 1, y, z, neededY);
+        boolean clearZ = isMountColumnClear(x, y, z - 1, neededY) || isMountColumnClear(x, y, z + 1, neededY);
+        return clearX && clearZ;
+    }
+
+    private boolean isMountColumnClear(int x, int y, int z, int neededY) {
+        for (int dy = 0; dy < neededY; dy++) {
+            if (!isPassableBody(x, y + dy, z)) {
+                return false;
+            }
+        }
+        return get(x, y - 1, z) != CellKind.HAZARD;
+    }
+
+    /**
+     * Finds the nearest safe dismount landing position around (vx, vy, vz), avoiding hazards,
+     * deep void drops, and non-standable cells. Prefers dry non-edge spots, then dry edge spots, then water.
+     */
+    @Nullable
+    public BlockPosDto findSafeDismountPos(int vx, int vy, int vz, int searchRadius) {
+        int r = Math.max(1, Math.min(searchRadius, 4));
+        int[] yOffsets = {0, 1, -1, -2};
+        BlockPosDto bestDrySafe = null;
+        double bestDrySafeDistSq = Double.POSITIVE_INFINITY;
+        BlockPosDto bestDryEdge = null;
+        double bestDryEdgeDistSq = Double.POSITIVE_INFINITY;
+        BlockPosDto bestWater = null;
+        double bestWaterDistSq = Double.POSITIVE_INFINITY;
+
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
+                int cx = vx + dx;
+                int cz = vz + dz;
+                for (int dy : yOffsets) {
+                    int cy = vy + dy;
+                    if (!isStandable(cx, cy, cz)) {
+                        continue;
+                    }
+                    CellKind at = get(cx, cy, cz);
+                    if (at == CellKind.DOOR_CLOSED_OPENABLE || at == CellKind.HAZARD) {
+                        continue;
+                    }
+                    if (get(cx, cy + 1, cz) == CellKind.HAZARD || get(cx, cy - 1, cz) == CellKind.HAZARD) {
+                        continue;
+                    }
+                    if (at == CellKind.PASSABLE && isDeepVoidBelow(cx, cy, cz)) {
+                        continue;
+                    }
+                    double distSq = dx * dx + dy * dy + dz * dz;
+                    if (at == CellKind.WATER) {
+                        if (distSq < bestWaterDistSq) {
+                            bestWaterDistSq = distSq;
+                            bestWater = new BlockPosDto(cx, cy, cz);
+                        }
+                    } else if (!isEdgeDropRisk(cx, cy, cz)) {
+                        if (distSq < bestDrySafeDistSq) {
+                            bestDrySafeDistSq = distSq;
+                            bestDrySafe = new BlockPosDto(cx, cy, cz);
+                        }
+                    } else {
+                        if (distSq < bestDryEdgeDistSq) {
+                            bestDryEdgeDistSq = distSq;
+                            bestDryEdge = new BlockPosDto(cx, cy, cz);
+                        }
+                    }
+                }
+            }
+        }
+        if (bestDrySafe != null) {
+            return bestDrySafe;
+        }
+        if (bestDryEdge != null) {
+            return bestDryEdge;
+        }
+        return bestWater;
+    }
+
+    /**
+     * True when (x, y, z) is a standable doorway containing at least one closed openable door/gate half.
+     */
+    public boolean requiresDoorOpen(int x, int y, int z) {
+        CellKind cur = get(x, y, z);
+        CellKind above = get(x, y + 1, z);
+        boolean hasClosedOpenable = (cur == CellKind.DOOR_CLOSED_OPENABLE)
+            || (cur == CellKind.DOOR_OPEN && above == CellKind.DOOR_CLOSED_OPENABLE);
+        boolean passableWithDoor = (cur == CellKind.DOOR_CLOSED_OPENABLE || cur == CellKind.DOOR_OPEN)
+            && (above == CellKind.DOOR_CLOSED_OPENABLE || isPassableBody(x, y + 1, z));
+        return hasClosedOpenable && passableWithDoor && get(x, y - 1, z) == CellKind.SOLID;
+    }
+
+    public boolean isClimbable(int x, int y, int z) {
+        return get(x, y, z) == CellKind.LADDER;
+    }
+
+    public boolean isWater(int x, int y, int z) {
+        return get(x, y, z) == CellKind.WATER;
+    }
+
+    public boolean isEdgeDropRisk(int x, int y, int z) {
+        CellKind cur = get(x, y, z);
+        if (cur == CellKind.UNLOADED || cur == CellKind.WATER
+            || cur == CellKind.LADDER || cur == CellKind.HAZARD) {
+            return false;
+        }
+        for (int[] d : CARDINAL) {
+            int nx = x + d[0];
+            int nz = z + d[1];
+            if (get(nx, y + 1, nz) == CellKind.HAZARD || get(nx, y, nz) == CellKind.HAZARD) {
+                return true;
+            }
+            if (isPassableBody(nx, y, nz)) {
+                if (get(nx, y - 1, nz) == CellKind.HAZARD) {
+                    return true;
+                }
+                if (isDeepVoidBelow(nx, y, nz)) {
+                    return true;
+                }
+                if (isPassableBody(nx, y - 1, nz)) {
+                    CellKind down2 = get(nx, y - 2, nz);
+                    if (down2 == CellKind.HAZARD || down2 == CellKind.PASSABLE) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    public boolean isTransparentForLos(int x, int y, int z, double rayLocalY) {
+        CellKind kind = get(x, y, z);
+        if (kind == CellKind.PASSABLE || kind == CellKind.DOOR_OPEN
+            || kind == CellKind.WATER || kind == CellKind.LADDER) {
+            return true;
+        }
+        if (kind == CellKind.SLAB_BOTTOM || kind == CellKind.STAIRS) {
+            return rayLocalY > (surfaceHeightSixteenths(x, y, z) / 16.0);
+        }
+        return false;
+    }
+}

@@ -1,0 +1,74 @@
+name: Forge CI
+
+on:
+  pull_request:
+    paths:
+      - 'forge/**'
+      - 'forge-acceptance/**'
+      - '.github/workflows/forge-ci.yml'
+  push:
+    paths:
+      - 'forge/**'
+      - 'forge-acceptance/**'
+      - '.github/workflows/forge-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: forge-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Forge core and release JAR
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run all core checks
+        working-directory: forge
+        run: ./gradlew --no-daemon --continue check
+      - name: Keep JUnit failures for diagnosis
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-junit
+          path: forge/build/test-results/test/TEST-*.xml
+          retention-days: 7
+          if-no-files-found: warn
+
+  live:
+    name: Isolated Forge gameplay
+    if: vars.FORGE_SERVER_EULA_ACCEPTED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      GEMINI_OVO_ACCEPTANCE_CLEAN_FORGE_DIR: ${{ github.workspace }}/.ci-forge-server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Provision isolated Forge 1.20.1
+        run: |
+          mkdir "$GEMINI_OVO_ACCEPTANCE_CLEAN_FORGE_DIR"
+          cd "$GEMINI_OVO_ACCEPTANCE_CLEAN_FORGE_DIR"
+          curl -fsSL --retry 3 -o installer.jar https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.1-47.4.10/forge-1.20.1-47.4.10-installer.jar
+          echo '1912760b4cb6b803d8a826de603c9076b1da71ec2765e9a1f8c1ca78f65278e3  installer.jar' | sha256sum --check
+          java -jar installer.jar --installServer
+          echo 'eula=true' > eula.txt
+      - name: Exercise MCP and the packaged mod
+        working-directory: forge
+        run: ./gradlew --no-daemon liveCheck

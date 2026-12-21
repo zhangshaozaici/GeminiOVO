@@ -1,0 +1,541 @@
+{
+  "contract_version": "1.0.0",
+  "frozen_at": "2026-12-17",
+  "scope": "GeminiOVO Forge 1.20.1 MVP P0 Independent Acceptance Contract",
+  "target_platform": {
+    "minecraft_version": "1.20.1",
+    "forge_version": "47.4.10",
+    "forge_range_must_accept": "47.4.10",
+    "minecraft_range_must_accept": "1.20.1",
+    "jdk_version": 17,
+    "max_classfile_major": 61,
+    "atm9_kff_reference_jar": "kotlinforforge-4.12.0-all.jar"
+  },
+  "packaging": {
+    "mod_id": "geminiovo",
+    "required_mod_loader": "javafml",
+    "forbidden_mod_loaders": [
+      "kotlinforforge"
+    ],
+    "forbidden_mandatory_dependencies": [
+      "kotlinforforge",
+      "kffmod",
+      "thedarkcolour.kotlinforforge"
+    ],
+    "required_dependencies": [
+      {
+        "mod_id": "forge",
+        "must_accept_version": "47.4.10"
+      },
+      {
+        "mod_id": "minecraft",
+        "must_accept_version": "1.20.1"
+      }
+    ],
+    "kotlin_requirements": {
+      "require_self_contained_stdlib": true,
+      "allowed_stdlib_delivery_modes": [
+        "jarjar",
+        "shaded_or_bundled"
+      ],
+      "require_kotlin_metadata_on_mod_classes": true,
+      "min_mod_kotlin_classes": 2,
+      "min_mod_kotlin_non_synthetic_methods": 3,
+      "min_mod_kotlin_code_bytes": 200,
+      "require_planning_kotlin_class": true
+    },
+    "forbidden_legacy_references": [
+      "mineflayer",
+      "minecraft-data",
+      "prismarine-item",
+      "node_modules",
+      "gemini-ovo-daemon"
+    ],
+    "production_defaults": {
+      "harness_enabled_by_default": false,
+      "non_loopback_bind_allowed": false
+    }
+  },
+  "isolation": {
+    "home_resolution_order": [
+      "jvm_property:geminiovo.home",
+      "env:GEMINI_OVO_FORGE_HOME",
+      "default:~/.gemini-ovo-forge"
+    ],
+    "forbidden_legacy_home": "~/.gemini-ovo/profiles.json",
+    "runtime_endpoint_file": "runtime-endpoint.json",
+    "binding_file": "binding.json",
+    "runtime_endpoint_schema": {
+      "required": [
+        "host",
+        "port",
+        "url",
+        "token",
+        "instance_id",
+        "world_id",
+        "world_name",
+        "started_at",
+        "mod_version",
+        "forge_version",
+        "kotlin_version"
+      ],
+      "host_must_equal": "127.0.0.1",
+      "url_pattern": "^http://127\\.0\\.0\\.1:\\d+/mcp$",
+      "optional": [
+        "harness_enabled",
+        "harness_url"
+      ]
+    },
+    "binding_schema": {
+      "required": [
+        "owner_uuid",
+        "owner_name",
+        "bound_at"
+      ]
+    }
+  },
+  "mcp_transport": {
+    "spec_version": "2025-11-25",
+    "transport": "streamable_http",
+    "bind_host": "127.0.0.1",
+    "path": "/mcp",
+    "methods": {
+      "jsonrpc": "POST",
+      "session_close": "DELETE"
+    },
+    "security": {
+      "require_loopback_host_header": true,
+      "reject_non_loopback_origin_header": true,
+      "allow_missing_origin_header": true,
+      "auth_scheme": "Bearer",
+      "session_header": "MCP-Session-Id",
+      "single_writable_controller": true,
+      "controller_conflict_code": "CONTROLLER_CONFLICT"
+    },
+    "jsonrpc_methods": [
+      "initialize",
+      "notifications/initialized",
+      "tools/list",
+      "tools/call"
+    ],
+    "response_payload_extraction": [
+      "result.structuredContent",
+      "JSON.parse(result.content[0].text)"
+    ]
+  },
+  "error_codes": [
+    "UNAUTHORIZED",
+    "FORBIDDEN_ORIGIN",
+    "FORBIDDEN_HOST",
+    "CONTROLLER_CONFLICT",
+    "OWNER_NOT_BOUND",
+    "WORLD_NOT_READY",
+    "STOP_LOCKED",
+    "PROTECTION_DENIED",
+    "REQUEST_CONFLICT",
+    "REV_CONFLICT",
+    "INVALID_PARAMS",
+    "JOB_NOT_FOUND"
+  ],
+  "tools": {
+    "companion_join": {
+      "writable": true,
+      "input": {
+        "optional": [
+          "request_id"
+        ]
+      },
+      "output_required": [
+        "ok",
+        "companion_uuid",
+        "companion_name",
+        "already_present",
+        "spawned_fresh",
+        "position",
+        "world_id",
+        "inventory_summary"
+      ],
+      "invariants": [
+        "Single persistent survival companion per world save",
+        "Repeat join returns identical companion_uuid with already_present=true, spawned_fresh=false",
+        "Repeat join never duplicates inventory and never teleports companion"
+      ]
+    },
+    "companion_leave": {
+      "writable": true,
+      "input": {
+        "optional": [
+          "request_id"
+        ]
+      },
+      "output_required": [
+        "ok",
+        "companion_uuid",
+        "was_present",
+        "saved",
+        "chunks_released"
+      ]
+    },
+    "companion_status": {
+      "writable": false,
+      "input": {
+        "optional": [
+          "include_metrics"
+        ]
+      },
+      "output_required": [
+        "ok",
+        "world_ready",
+        "world_id",
+        "instance_id",
+        "owner_bound",
+        "owner_uuid",
+        "owner_name",
+        "companion_present",
+        "companion_uuid",
+        "alive",
+        "stopped",
+        "active_job_id",
+        "kotlin_engine"
+      ]
+    },
+    "observe": {
+      "writable": false,
+      "input": {
+        "required": [
+          "scope"
+        ],
+        "scope_enum": [
+          "world",
+          "inventory",
+          "container",
+          "recipes",
+          "all"
+        ],
+        "optional": [
+          "radius",
+          "block_pos",
+          "item_filter"
+        ]
+      },
+      "output_required": [
+        "ok",
+        "world_id",
+        "observed_at_tick",
+        "snapshot_version"
+      ],
+      "invariants": [
+        "Strictly read-only; must NEVER load unloaded chunks",
+        "Ordinary chests default to access='allowed' without per-chest approval",
+        "Private chests (both halves of a double chest) must return access='private_denied', state='denied', and omit/null items without cache leakage"
+      ]
+    },
+    "plan_submit": {
+      "writable": true,
+      "input": {
+        "required": [
+          "request_id",
+          "steps"
+        ],
+        "optional": [
+          "goal",
+          "budget"
+        ],
+        "budget_fields": [
+          "max_steps",
+          "max_ticks",
+          "max_loops",
+          "break_budget",
+          "place_budget"
+        ],
+        "allowed_step_types": [
+          "look_at",
+          "move_to",
+          "follow",
+          "open_container",
+          "close_container",
+          "transfer_item",
+          "drop_item",
+          "deliver_to_owner",
+          "say",
+          "wait",
+          "branch",
+          "loop"
+        ]
+      },
+      "output_required": [
+        "ok",
+        "job_id",
+        "request_id",
+        "deduplicated",
+        "plan_rev",
+        "status"
+      ],
+      "invariants": [
+        "Same request_id + identical canonical params in same instance returns original job_id with deduplicated=true and executes nothing new",
+        "Same request_id + different params returns REQUEST_CONFLICT",
+        "Rejected with STOP_LOCKED while stop lock is active",
+        "Plan decisions must execute in Kotlin planning engine and record decision_trace"
+      ]
+    },
+    "plan_query": {
+      "writable": false,
+      "input": {
+        "optional": [
+          "job_id",
+          "request_id"
+        ]
+      },
+      "output_required": [
+        "ok",
+        "job_id",
+        "request_id",
+        "world_id",
+        "plan_rev",
+        "status",
+        "receipt",
+        "decision_trace"
+      ],
+      "status_enum": [
+        "queued",
+        "running",
+        "waiting",
+        "paused",
+        "blocked",
+        "stopped",
+        "completed",
+        "failed",
+        "invalidated"
+      ],
+      "pause_reason_enum": [
+        null,
+        "unknown_effects",
+        "protection_denied",
+        "insufficient_stock",
+        "path_blocked",
+        "owner_stopped",
+        "budget_exhausted",
+        "delivery_unconfirmed",
+        "world_interrupted"
+      ]
+    },
+    "plan_modify": {
+      "writable": true,
+      "input": {
+        "required": [
+          "job_id",
+          "expected_rev",
+          "tail_steps"
+        ]
+      },
+      "output_required": [
+        "ok",
+        "job_id",
+        "plan_rev",
+        "preserved_completed_steps"
+      ],
+      "invariants": [
+        "Modifies only unstarted tail steps; preserves completed progress and unresolved writes",
+        "Rejects stale expected_rev with REV_CONFLICT",
+        "Cannot clear stop lock"
+      ]
+    },
+    "stop": {
+      "writable": true,
+      "input": {
+        "optional": [
+          "reason"
+        ]
+      },
+      "output_required": [
+        "ok",
+        "stopped",
+        "stop_tick",
+        "stop_latency_ms",
+        "invalidated_job_id",
+        "in_flight_operations"
+      ],
+      "invariants": [
+        "Handled locally in Mod immediately without waiting for model",
+        "Revokes execution authority, cancels unissued clicks, releases inputs",
+        "Retains in-flight operation tracking for late evidence without unlocking stop"
+      ]
+    },
+    "resume": {
+      "writable": true,
+      "input": {
+        "required": [
+          "owner_confirmed"
+        ],
+        "optional": [
+          "confirmation_source"
+        ]
+      },
+      "output_required": [
+        "ok",
+        "stopped"
+      ],
+      "invariants": [
+        "Unlocks stop ONLY when owner_confirmed===true and confirmation originates from bound owner",
+        "Unbound player, sign text, entity name, or owner_confirmed=false MUST NOT unlock stop",
+        "Never resurrects previously invalidated plans"
+      ]
+    },
+    "get_events": {
+      "writable": false,
+      "input": {
+        "optional": [
+          "after",
+          "wait_s",
+          "wait_mode",
+          "full_state"
+        ],
+        "wait_mode_enum": [
+          "immediate",
+          "attention"
+        ]
+      },
+      "output_required": [
+        "ok",
+        "cursor",
+        "events"
+      ],
+      "event_types": [
+        "owner_chat",
+        "player_chat",
+        "companion_hurt",
+        "companion_died",
+        "plan_completed",
+        "plan_paused",
+        "plan_blocked",
+        "plan_stopped",
+        "late_evidence",
+        "protection_changed",
+        "owner_nearby"
+      ]
+    },
+    "say": {
+      "writable": true,
+      "input": {
+        "required": [
+          "text"
+        ],
+        "optional": [
+          "reply_to"
+        ]
+      },
+      "output_required": [
+        "ok",
+        "sent_at_tick",
+        "text"
+      ]
+    },
+    "protection": {
+      "writable": "action !== 'list'",
+      "input": {
+        "required": [
+          "action"
+        ],
+        "action_enum": [
+          "list",
+          "set_private_chest",
+          "remove_private_chest",
+          "set_zone",
+          "remove_zone"
+        ],
+        "optional": [
+          "pos",
+          "min",
+          "max",
+          "name"
+        ]
+      },
+      "output_required": [
+        "ok",
+        "private_chests",
+        "zones"
+      ]
+    }
+  },
+  "receipt_and_delivery_contract": {
+    "effects_enum": [
+      "confirmed",
+      "unknown",
+      "none"
+    ],
+    "evidence_source_enum": [
+      "server_inbound_packet",
+      "missing",
+      "ambiguous"
+    ],
+    "required_counters": [
+      "taken_count",
+      "dropped_count",
+      "delivered_count",
+      "pending_unknown_count"
+    ],
+    "optional_counters": [
+      "deficit_count"
+    ],
+    "invariants": [
+      "World and inventory writes require server-inbound sync packet proof received by companion connection",
+      "delivered_count counts ONLY items attributed to this delivery operation that actually entered the bound owner's inventory",
+      "Companion inventory decrease, ground ItemEntity spawn, or ItemEntity disappearance alone NEVER prove delivery",
+      "Missing or ambiguous evidence preserves confirmed partial count and sets effects='unknown' with pending_unknown_count > 0",
+      "Never auto-replays, never blindly re-drops, never advances dependent steps on effects='unknown'",
+      "Duplicate inbound sync packets are counted at most once",
+      "Late evidence updates ONLY the original operation receipt (late_evidence_applied=true) and NEVER unlocks stop or resurrects an invalidated plan"
+    ]
+  },
+  "decision_trace_contract": {
+    "required_fields": [
+      "engine_language",
+      "kotlin_decision_count"
+    ],
+    "engine_language_must_equal": "kotlin",
+    "min_kotlin_decision_count_on_executed_plan": 1
+  },
+  "metrics_contract": {
+    "game_metrics_required": [
+      "tick_median_ms",
+      "tick_p95_ms",
+      "max_main_thread_stall_ms",
+      "stop_latency_ms",
+      "memory_used_mb",
+      "loaded_chunks_count"
+    ],
+    "task_metrics_required": [
+      "model_wakeups",
+      "mcp_roundtrips",
+      "task_duration_ms",
+      "token_input",
+      "token_output"
+    ],
+    "token_accounting_rule": "Must be exact string 'unmeasured' whenever not captured from a real LLM API response usage object; guessing from UTF-8 bytes or character length is strictly forbidden"
+  },
+  "acceptance_harness": {
+    "jvm_flag": "-Dgeminiovo.acceptance.harness=true",
+    "disabled_by_default": true,
+    "path": "/acceptance/scenario",
+    "method": "POST",
+    "same_loopback_and_bearer_auth": true,
+    "companion_cheat_or_bypass_allowed": false,
+    "actions": {
+      "reset_arena": "Prepare flat test arena at origin, clear ground items/entities, reset packet faults and protections",
+      "bind_owner": "Write bound owner identity to <home>/binding.json and ensure owner player exists at pos with optional inventory",
+      "spawn_player": "Spawn or reposition simulated bound owner or unbound third-party player at pos with optional inventory or fill_inventory_with",
+      "move_player": "Move simulated player uuid to new pos",
+      "set_blocks": "Place chests, double chests, stone walls/obstacles, or signs with lines and chest slot items",
+      "set_companion_inventory": "Configure companion inventory for deterministic test preconditions (e.g., leave_free_capacity_for)",
+      "player_open_container": "Make specified player open real container menu at pos",
+      "player_take_from_container": "Make specified third-party player take items from container at pos",
+      "player_pickup_nearby": "Make specified player pick up nearby ground ItemEntity instances",
+      "inject_chat": "Dispatch server chat message from sender_uuid/sender_name with text",
+      "spawn_named_entity": "Spawn entity with custom display name text at pos",
+      "damage_companion": "Deal real survival damage (or lethal damage) to companion",
+      "respawn_companion": "Trigger survival respawn for dead companion",
+      "packet_fault": "Control inbound sync packet delivery on companion connection (mode: normal | hold | release | drop; match: container_sync | delivery_attribution | all; duplicate_count)",
+      "inspect_truth": "Read-only ground-truth server inspection of players, companion, containers, chunk load states, and ground items"
+    }
+  }
+}
