@@ -54,6 +54,9 @@ after(async () => {
   finally { if (original) assertDirectoryUnchanged(sourceDir, original); }
 });
 beforeEach(async () => {
+  // The sleep scenario sets night and the suite reuses this world across restarts.
+  // Start each scenario in daylight so unrelated hostile encounters do not move the companion.
+  await world.invoke('set_time_of_day', { time: 1000 });
   await world.resetArena(pos(0), 20);
   await world.bindOwner({ owner_uuid: owner, owner_name: 'Owner', pos: pos(-3) });
   if ((await status()).stopped) {
