@@ -27,6 +27,7 @@ import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.AbstractFurnaceMenu;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.Item;
@@ -218,7 +219,8 @@ public final class WorldObservation {
         boolean mayPlaceCarried,
         String slotClass,
         @Nullable String confirmReason,
-        Map<String, String> confirmReasonByClickType
+        Map<String, String> confirmReasonByClickType,
+        boolean mayPlaceHeld
     ) {
         public MenuSlotObservation {
             confirmReasonByClickType = confirmReasonByClickType == null ? Map.of() : Map.copyOf(confirmReasonByClickType);
@@ -231,9 +233,27 @@ public final class WorldObservation {
             int maxStackSize,
             boolean mayPickup,
             boolean mayPlaceCarried,
+            String slotClass,
+            @Nullable String confirmReason,
+            Map<String, String> confirmReasonByClickType
+        ) {
+            this(index, ownerKind, item, maxStackSize, mayPickup, mayPlaceCarried, slotClass, confirmReason, confirmReasonByClickType, false);
+        }
+
+        public MenuSlotObservation(
+            int index,
+            String ownerKind,
+            @Nullable ItemView item,
+            int maxStackSize,
+            boolean mayPickup,
+            boolean mayPlaceCarried,
             String slotClass
         ) {
-            this(index, ownerKind, item, maxStackSize, mayPickup, mayPlaceCarried, slotClass, null, Map.of());
+            this(index, ownerKind, item, maxStackSize, mayPickup, mayPlaceCarried, slotClass, null, Map.of(), false);
+        }
+
+        public int maxStack() {
+            return maxStackSize;
         }
     }
 
@@ -278,8 +298,26 @@ public final class WorldObservation {
         @Nullable ItemView carried,
         List<MenuSlotObservation> slots,
         Map<Integer, Integer> dataSlots,
-        String progressKnown
-    ) {}
+        String progressKnown,
+        String containerClass
+    ) {
+        public MenuObservation {
+            containerClass = containerClass == null ? "" : containerClass;
+        }
+
+        public MenuObservation(
+            boolean menuOpen,
+            int containerId,
+            long menuGeneration,
+            @Nullable BlockPosDto openPos,
+            @Nullable ItemView carried,
+            List<MenuSlotObservation> slots,
+            Map<Integer, Integer> dataSlots,
+            String progressKnown
+        ) {
+            this(menuOpen, containerId, menuGeneration, openPos, carried, slots, dataSlots, progressKnown, "");
+        }
+    }
 
     public record CatalogObservation(
         String kind,
@@ -660,27 +698,40 @@ public final class WorldObservation {
         @Nullable PacketEvidenceBus evidenceBus
     ) {
         if (companion == null || companion.containerMenu == null) {
-            return new MenuObservation(false, 0, 0L, null, null, List.of(), Map.of(), "unknown");
+            return new MenuObservation(false, 0, 0L, null, null, List.of(), Map.of(), "unknown", "");
         }
         AbstractContainerMenu menu = companion.containerMenu;
         boolean menuOpen = menu != companion.inventoryMenu;
         ItemStack carried = menu.getCarried();
         ItemView carriedView = carried.isEmpty() ? null : toItemView(-1, carried);
         if (!menuOpen) {
-            return new MenuObservation(false, menu.containerId, 0L, null, carriedView, List.of(), Map.of(), "unknown");
+            return new MenuObservation(false, menu.containerId, 0L, null, carriedView, List.of(), Map.of(), "unknown", "");
         }
 
         int containerId = menu.containerId;
         long menuGeneration = evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L;
         if (!MenuSession.canInspectExternalMenu(menu, accessPolicy, companionLevel, openPos, openDim, expectedMenuGen, evidenceBus)) {
-            return new MenuObservation(true, containerId, menuGeneration, null, null, List.of(), Map.of(), "unknown");
+            return new MenuObservation(true, containerId, menuGeneration, null, null, List.of(), Map.of(), "unknown", "");
         }
-        List<MenuSlotObservation> slots = snapshotMenuSlots(menu, companion.getInventory(), companion, carried);
-        Map<Integer, Integer> dataSlots = (evidenceBus != null && menuGeneration > 0L)
-            ? evidenceBus.getLatestMenuData(containerId, menuGeneration)
-            : Map.of();
+        ItemStack held = companion.getMainHandItem();
+        List<MenuSlotObservation> slots = snapshotMenuSlots(menu, companion.getInventory(), companion, carried, held);
+        Map<Integer, Integer> dataSlots = readKnownMenuData(menu);
         String progressKnown = progressKnownOf(dataSlots);
-        return new MenuObservation(true, containerId, menuGeneration, openPos, carriedView, slots, dataSlots, progressKnown);
+        return new MenuObservation(
+            true, containerId, menuGeneration, openPos, carriedView, slots, dataSlots, progressKnown,
+            menu.getClass().getName()
+        );
+    }
+
+    private static Map<Integer, Integer> readKnownMenuData(AbstractContainerMenu menu) {
+        if (menu instanceof AbstractFurnaceMenu fm) {
+            Map<Integer, Integer> data = new LinkedHashMap<>(3);
+            data.put(0, fm.isLit() ? 1 : 0);
+            data.put(1, fm.getLitProgress());
+            data.put(2, fm.getBurnProgress());
+            return Map.copyOf(data);
+        }
+        return Map.of();
     }
 
     static String progressKnownOf(Map<Integer, Integer> dataSlots) {
@@ -838,6 +889,17 @@ public final class WorldObservation {
         @Nullable Player companion,
         ItemStack carried
     ) {
+        ItemStack held = companion != null ? companion.getMainHandItem() : ItemStack.EMPTY;
+        return snapshotMenuSlots(menu, companionInventory, companion, carried, held);
+    }
+
+    static List<MenuSlotObservation> snapshotMenuSlots(
+        AbstractContainerMenu menu,
+        Container companionInventory,
+        @Nullable Player companion,
+        ItemStack carried,
+        @Nullable ItemStack held
+    ) {
         List<MenuSlotObservation> slots = new ArrayList<>(menu.slots.size());
         CompanionPlayer cp = (companion instanceof CompanionPlayer c) ? c : null;
         for (int i = 0; i < menu.slots.size(); i++) {
@@ -846,9 +908,10 @@ public final class WorldObservation {
             ItemStack stack = slot.getItem();
             ItemView itemView = stack.isEmpty() ? null : toItemView(i, stack);
             int maxStackSize = stack.isEmpty() ? slot.getMaxStackSize() : slot.getMaxStackSize(stack);
-            boolean mayPickup = slot.mayPickup(companion);
-            // may_place_carried applies only to the currently carried stack, never to arbitrary items.
+            boolean mayPickup = companion != null && slot.mayPickup(companion);
+            // may_place_carried / may_place_held apply strictly to the live carried / main-hand stack.
             boolean mayPlaceCarried = carried != null && !carried.isEmpty() && slot.mayPlace(carried);
+            boolean mayPlaceHeld = held != null && !held.isEmpty() && slot.mayPlace(held);
             Map<String, String> reasonsByType = new LinkedHashMap<>();
             if (cp != null) {
                 for (ClickType ct : EXTERNAL_CONFIRM_CLICK_TYPES) {
@@ -871,7 +934,8 @@ public final class WorldObservation {
                 mayPlaceCarried,
                 slot.getClass().getSimpleName(),
                 confirmReason,
-                reasonsByType
+                reasonsByType,
+                mayPlaceHeld
             ));
         }
         return List.copyOf(slots);

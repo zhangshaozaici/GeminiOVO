@@ -9,11 +9,16 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.ItemTags;
+import net.minecraft.world.Container;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.AbstractFurnaceMenu;
 import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.inventory.CraftingContainer;
 import net.minecraft.world.inventory.CraftingMenu;
+import net.minecraft.world.inventory.FurnaceResultSlot;
 import net.minecraft.world.inventory.InventoryMenu;
+import net.minecraft.world.inventory.ResultContainer;
+import net.minecraft.world.inventory.ResultSlot;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ArmorItem;
 import net.minecraft.world.item.BlockItem;
@@ -30,7 +35,6 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.CraftingTableBlock;
 import net.minecraft.world.level.block.ShulkerBoxBlock;
-import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraftforge.common.ForgeHooks;
 import net.minecraftforge.common.Tags;
 import net.minecraftforge.common.crafting.IShapedRecipe;
@@ -38,19 +42,20 @@ import net.minecraftforge.common.crafting.IShapedRecipe;
 import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
 
 /**
- * Genuine CraftingMenu / InventoryMenu / AbstractFurnaceMenu execution helper.
+ * Genuine crafting and smelting menu execution helper supporting vanilla menus
+ * and modded Crafting/Furnace containers discovered structurally.
  *
  * Guarantees:
  * - Resolves recipes via RecipeLookup without mutating inventory or loading unloaded chunks.
  * - Executes genuine slot clicks (never directly editing ItemStacks) and flushes broadcastChanges().
- * - Checks AccessPolicy before opening and before every click, validates menuGeneration,
- *   and refuses unknown/mod menus with AMBIGUOUS_SLOT when confirm_ambiguous is not set.
+ * - Checks AccessPolicy before opening and before every click and validates menuGeneration.
  */
 public final class CraftingAndSmelting {
 
@@ -66,13 +71,16 @@ public final class CraftingAndSmelting {
         FAILED
     }
 
+    public record CraftingLayout(int resultSlot, int[] gridSlots, int gridWidth, int gridHeight) {}
+
+    public record SmeltingLayout(int inputSlot, int fuelSlot, int outputSlot) {}
+
     public record PendingCraftState(
         CraftPrepareResult prepared,
-        int gridStart,
-        int gridSlotCount,
+        int[] gridSlots,
+        int gridWidth,
+        int gridHeight,
         int resultSlot,
-        int playerStart,
-        int playerEnd,
         int batchesCrafted,
         int batchesRemaining,
         int pollsRemaining,
@@ -185,8 +193,198 @@ public final class CraftingAndSmelting {
 
     private CraftingAndSmelting() {}
 
+    @Nullable
+    public static CraftingLayout findCraftingLayout(
+        @Nullable AbstractContainerMenu menu,
+        @Nullable CompanionPlayer companion
+    ) {
+        if (menu == null) {
+            return null;
+        }
+        if (menu instanceof InventoryMenu) {
+            return new CraftingLayout(InventoryMenu.RESULT_SLOT, new int[]{1, 2, 3, 4}, 2, 2);
+        }
+        if (menu instanceof CraftingMenu) {
+            return new CraftingLayout(CraftingMenu.RESULT_SLOT, new int[]{1, 2, 3, 4, 5, 6, 7, 8, 9}, 3, 3);
+        }
+        int resultSlot = -1;
+        List<Integer> gridList = new ArrayList<>();
+        CraftingContainer sharedGrid = null;
+        boolean sameGridContainer = true;
+        for (int i = 0; i < menu.slots.size(); i++) {
+            Slot slot = menu.slots.get(i);
+            if (companion != null && MenuTransfers.isPlayerInventorySlot(slot, companion)) {
+                continue;
+            }
+            if (resultSlot < 0 && slot instanceof ResultSlot && !(slot instanceof FurnaceResultSlot)) {
+                resultSlot = i;
+                continue;
+            }
+            if (slot.container instanceof CraftingContainer cc) {
+                gridList.add(i);
+                if (sharedGrid == null) {
+                    sharedGrid = cc;
+                } else if (sharedGrid != cc) {
+                    sameGridContainer = false;
+                }
+            }
+        }
+        if (companion != null) {
+            ItemStack probe = new ItemStack(Items.COBBLESTONE);
+            if (resultSlot < 0 && !gridList.isEmpty()) {
+                for (int i = 0; i < menu.slots.size(); i++) {
+                    if (gridList.contains(i)) continue;
+                    Slot slot = menu.slots.get(i);
+                    if (MenuTransfers.isPlayerInventorySlot(slot, companion)) continue;
+                    if (!slot.mayPlace(probe) && slot.mayPickup(companion)) {
+                        resultSlot = i;
+                        break;
+                    }
+                }
+            }
+            if (gridList.isEmpty() && resultSlot >= 0) {
+                Map<Container, List<Integer>> byContainer = new LinkedHashMap<>();
+                for (int i = 0; i < menu.slots.size(); i++) {
+                    if (i == resultSlot) continue;
+                    Slot slot = menu.slots.get(i);
+                    if (MenuTransfers.isPlayerInventorySlot(slot, companion)) continue;
+                    if (slot.container instanceof ResultContainer) continue;
+                    if (!slot.mayPlace(probe)) continue;
+                    byContainer.computeIfAbsent(slot.container, k -> new ArrayList<>()).add(i);
+                }
+                for (List<Integer> indices : byContainer.values()) {
+                    if (indices.size() == 9 || indices.size() == 4) {
+                        gridList = indices;
+                        break;
+                    }
+                }
+            }
+        }
+        if (resultSlot < 0 || gridList.isEmpty() || gridList.contains(resultSlot)) {
+            return null;
+        }
+        int size = gridList.size();
+        int width;
+        int height;
+        if (sameGridContainer && sharedGrid != null
+            && sharedGrid.getWidth() * sharedGrid.getHeight() == size
+            && sharedGrid.getWidth() >= 2 && sharedGrid.getHeight() >= 2) {
+            width = sharedGrid.getWidth();
+            height = sharedGrid.getHeight();
+        } else if (size == 9) {
+            width = 3;
+            height = 3;
+        } else if (size == 4) {
+            width = 2;
+            height = 2;
+        } else {
+            return null;
+        }
+        int[] gridArr = new int[size];
+        for (int i = 0; i < size; i++) {
+            gridArr[i] = gridList.get(i);
+        }
+        return new CraftingLayout(resultSlot, gridArr, width, height);
+    }
+
+    @Nullable
+    public static SmeltingLayout findSmeltingLayout(
+        @Nullable AbstractContainerMenu menu,
+        @Nullable CompanionPlayer companion
+    ) {
+        return findSmeltingLayout(menu, companion, null);
+    }
+
+    @Nullable
+    public static SmeltingLayout findSmeltingLayout(
+        @Nullable AbstractContainerMenu menu,
+        @Nullable CompanionPlayer companion,
+        @Nullable Recipe<?> recipe
+    ) {
+        if (menu == null) {
+            return null;
+        }
+        if (menu instanceof AbstractFurnaceMenu) {
+            return new SmeltingLayout(
+                AbstractFurnaceMenu.INGREDIENT_SLOT,
+                AbstractFurnaceMenu.FUEL_SLOT,
+                AbstractFurnaceMenu.RESULT_SLOT
+            );
+        }
+        if (companion == null) {
+            return null;
+        }
+        ItemStack inputSample = sampleInputStack(recipe);
+        ItemStack nonFuelProbe = new ItemStack(Items.IRON_ORE);
+        ItemStack fuelSample = new ItemStack(Items.COAL);
+
+        int outputSlot = -1;
+        int fuelSlot = -1;
+        int inputSlot = -1;
+
+        for (int i = 0; i < menu.slots.size(); i++) {
+            Slot slot = menu.slots.get(i);
+            if (MenuTransfers.isPlayerInventorySlot(slot, companion)) continue;
+            if (slot instanceof FurnaceResultSlot || slot instanceof ResultSlot) {
+                outputSlot = i;
+                break;
+            }
+        }
+        if (outputSlot < 0) {
+            for (int i = 0; i < menu.slots.size(); i++) {
+                Slot slot = menu.slots.get(i);
+                if (MenuTransfers.isPlayerInventorySlot(slot, companion)) continue;
+                if (!slot.mayPlace(inputSample) && !slot.mayPlace(fuelSample)
+                    && !slot.mayPlace(nonFuelProbe) && slot.mayPickup(companion)) {
+                    if (!slot.getItem().isEmpty()) {
+                        outputSlot = i;
+                        break;
+                    }
+                    if (outputSlot < 0) {
+                        outputSlot = i;
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < menu.slots.size(); i++) {
+            if (i == outputSlot) continue;
+            Slot slot = menu.slots.get(i);
+            if (MenuTransfers.isPlayerInventorySlot(slot, companion)) continue;
+            if (slot.mayPlace(fuelSample) && !slot.mayPlace(nonFuelProbe)) {
+                fuelSlot = i;
+                break;
+            }
+        }
+        for (int i = 0; i < menu.slots.size(); i++) {
+            if (i == outputSlot || i == fuelSlot) continue;
+            Slot slot = menu.slots.get(i);
+            if (MenuTransfers.isPlayerInventorySlot(slot, companion)) continue;
+            if (!inputSample.isEmpty() && slot.mayPlace(inputSample)) {
+                inputSlot = i;
+                break;
+            }
+        }
+        if (inputSlot < 0 || outputSlot < 0) {
+            return null;
+        }
+        return new SmeltingLayout(inputSlot, fuelSlot, outputSlot);
+    }
+
+    private static ItemStack sampleInputStack(@Nullable Recipe<?> recipe) {
+        if (recipe != null && !recipe.getIngredients().isEmpty()) {
+            for (Ingredient ing : recipe.getIngredients()) {
+                if (ing.isEmpty()) continue;
+                ItemStack[] items = ing.getItems();
+                if (items.length > 0 && items[0] != null && !items[0].isEmpty()) {
+                    return items[0].copy();
+                }
+            }
+        }
+        return new ItemStack(Items.RAW_IRON);
+    }
+
     public static boolean isKnownCraftingMenu(@Nullable AbstractContainerMenu menu) {
-        return menu instanceof CraftingMenu || menu instanceof InventoryMenu;
+        return findCraftingLayout(menu, null) != null;
     }
 
     public static boolean isKnownFurnaceMenu(@Nullable AbstractContainerMenu menu) {
@@ -356,39 +554,47 @@ public final class CraftingAndSmelting {
                 lookup, recipe, wsPos, false, -1, 0, 0L, null
             );
         }
-        if (!isMatchingOpenWorkstation(companion.containerMenu instanceof CraftingMenu, openContainerPos, wsPos)) {
+        boolean openHasCraftingLayout = companion.containerMenu != companion.inventoryMenu
+            && findCraftingLayout(companion.containerMenu, companion) != null;
+        if (!isMatchingOpenWorkstation(openHasCraftingLayout, openContainerPos, wsPos)) {
             if (companion.containerMenu != companion.inventoryMenu) {
                 if (!companion.containerMenu.getCarried().isEmpty()) {
                     return new CraftPrepareResult(
                         ResultStatus.FAILED,
                         "Cursor is non-empty; cannot switch open workstation menu to " + wsPos.key(),
                         lookup, recipe, openContainerPos, false, companion.containerMenu.containerId,
-                        MenuTransfers.computeContainerSlotCount(companion.containerMenu),
+                        MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion),
                         evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L, null
                     );
                 }
                 companion.closeContainer();
+                if (evidenceBus != null) {
+                    evidenceBus.onMenuClosed();
+                }
             }
-            MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, wsPos, evidenceBus, "craft_open:" + step.id());
+            MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, wsPos, evidenceBus);
             if (!openRes.ok()) {
                 return new CraftPrepareResult(
                     ResultStatus.FAILED, openRes.detail(), lookup, recipe, wsPos, false, -1, 0, 0L, null
                 );
             }
         }
-        if (!(companion.containerMenu instanceof CraftingMenu)) {
+        CraftingLayout openedLayout = (companion.containerMenu != companion.inventoryMenu)
+            ? findCraftingLayout(companion.containerMenu, companion)
+            : null;
+        if (openedLayout == null) {
             if (!confirmAmbiguous) {
                 return new CraftPrepareResult(
                     ResultStatus.AMBIGUOUS_SLOT,
-                    "Opened menu " + companion.containerMenu.getClass().getName() + " is not CraftingMenu (confirm_ambiguous=true required)",
+                    "Opened menu " + companion.containerMenu.getClass().getName() + " has no discoverable crafting grid/result layout (confirm_ambiguous=true required)",
                     lookup, recipe, wsPos, false, companion.containerMenu.containerId,
-                    MenuTransfers.computeContainerSlotCount(companion.containerMenu),
+                    MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion),
                     evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L, null
                 );
             }
             return new CraftPrepareResult(
                 ResultStatus.FAILED,
-                "Cannot execute recipe grid placement on non-CraftingMenu " + companion.containerMenu.getClass().getName(),
+                "Cannot execute recipe grid placement on menu without crafting layout: " + companion.containerMenu.getClass().getName(),
                 lookup, recipe, wsPos, false, -1, 0, 0L, null
             );
         }
@@ -398,7 +604,7 @@ public final class CraftingAndSmelting {
                 ResultStatus.FAILED,
                 "Menu generation mismatch (expected=" + expectedMenuGen + ", current=" + currentMenuGen + ")",
                 lookup, recipe, wsPos, false, companion.containerMenu.containerId,
-                MenuTransfers.computeContainerSlotCount(companion.containerMenu), currentMenuGen, null
+                MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion), currentMenuGen, null
             );
         }
         if (!companion.containerMenu.getCarried().isEmpty()) {
@@ -406,7 +612,7 @@ public final class CraftingAndSmelting {
                 ResultStatus.FAILED,
                 "Companion cursor is non-empty; cannot craft",
                 lookup, recipe, wsPos, false, companion.containerMenu.containerId,
-                MenuTransfers.computeContainerSlotCount(companion.containerMenu), currentMenuGen, null
+                MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion), currentMenuGen, null
             );
         }
         companion.containerMenu.broadcastChanges();
@@ -418,33 +624,8 @@ public final class CraftingAndSmelting {
     }
 
     /**
-     * Executes genuine crafting grid clicks for the prepared recipe (must be called after
-     * OperationJournal.beginMenuDeltaOp so synchronous broadcastChanges packets match the op).
-     */
-    public static MenuDeltaExecutionResult executePreparedCraftClicks(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        CraftPrepareResult prepared,
-        BooleanSupplier isStoppedSupplier
-    ) {
-        return executePreparedCraftClicks(level, companion, accessPolicy, prepared, isStoppedSupplier, null);
-    }
-
-    public static MenuDeltaExecutionResult executePreparedCraftClicks(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        CraftPrepareResult prepared,
-        BooleanSupplier isStoppedSupplier,
-        @Nullable Map<String, Integer> unreservedCounts
-    ) {
-        return startPreparedCraft(level, companion, accessPolicy, prepared, isStoppedSupplier, unreservedCounts).delta();
-    }
-
-    /**
-     * Two-phase craft start supporting both vanilla crafting and mods (e.g. FastWorkbench)
-     * that defer slot 0 output updates to {@code ServerTickEvent.END}.
+     * Two-phase craft start supporting vanilla crafting, modded crafting stations, and mods
+     * (e.g. FastWorkbench) that defer result slot updates to {@code ServerTickEvent.END}.
      * When {@link CraftStepResult#awaitingResultSlot()} is true, ingredients remain in the grid;
      * call {@link #completePendingCraft} on ticks +1..+3 to shift-click the output and clear the grid.
      */
@@ -467,24 +648,19 @@ public final class CraftingAndSmelting {
             );
         }
         AbstractContainerMenu menu = prepared.usesInventory2x2() ? companion.inventoryMenu : companion.containerMenu;
-        if (prepared.usesInventory2x2()) {
-            if (menu != companion.inventoryMenu) {
-                return new CraftStepResult(failDelta(null, 0, 0, 0L, "InventoryMenu unavailable for 2x2 craft"), null);
-            }
-        } else if (!(menu instanceof CraftingMenu)) {
+        if (prepared.usesInventory2x2() && menu != companion.inventoryMenu) {
+            return new CraftStepResult(failDelta(null, 0, 0, 0L, "InventoryMenu unavailable for 2x2 craft"), null);
+        }
+        CraftingLayout layout = (!prepared.usesInventory2x2() && menu == companion.inventoryMenu)
+            ? null
+            : findCraftingLayout(menu, companion);
+        if (layout == null) {
             return new CraftStepResult(
                 failDelta(prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
-                    prepared.menuGeneration(), "CraftingMenu closed before clicking"),
+                    prepared.menuGeneration(), "Crafting menu closed or layout unavailable before clicking"),
                 null
             );
         }
-
-        int gridWidth = prepared.usesInventory2x2() ? 2 : 3;
-        int gridHeight = prepared.usesInventory2x2() ? 2 : 3;
-        int gridSlotCount = gridWidth * gridHeight;
-        int resultSlot = prepared.usesInventory2x2() ? InventoryMenu.RESULT_SLOT : CraftingMenu.RESULT_SLOT;
-        int playerStart = prepared.usesInventory2x2() ? InventoryMenu.INV_SLOT_START : 10;
-        int playerEnd = prepared.usesInventory2x2() ? InventoryMenu.USE_ROW_SLOT_END : menu.slots.size();
 
         BooleanSupplier canContinue = craftCanContinue(level, companion, accessPolicy, prepared, menu, isStoppedSupplier);
         if (!canContinue.getAsBoolean()) {
@@ -496,7 +672,7 @@ public final class CraftingAndSmelting {
             ), null);
         }
 
-        if (!clearSlotsToInventory(menu, companion, 1, 1 + gridSlotCount, playerStart, playerEnd, canContinue)) {
+        if (!clearSlotsToInventory(menu, companion, layout.gridSlots(), canContinue)) {
             menu.broadcastChanges();
             MenuTransfers.MenuSnapshot afterClearFail = MenuTransfers.captureAllMenuSlotCounts(companion);
             Map<Integer, PacketEvidenceBus.SlotItemSnapshot> changedClearFail = before.diffSlotsAgainst(afterClearFail);
@@ -510,7 +686,7 @@ public final class CraftingAndSmelting {
             ), null);
         }
 
-        List<GridPlacement> placements = buildGridPlacements(recipe, gridWidth, gridHeight);
+        List<GridPlacement> placements = buildGridPlacements(recipe, layout.gridSlots(), layout.gridWidth(), layout.gridHeight());
         if (placements == null) {
             menu.broadcastChanges();
             MenuTransfers.MenuSnapshot afterFitFail = MenuTransfers.captureAllMenuSlotCounts(companion);
@@ -518,7 +694,7 @@ public final class CraftingAndSmelting {
             boolean carriedFitFail = before.carriedDiffersFrom(afterFitFail);
             ResultStatus status = classifyPostClickResult(ResultStatus.FAILED, !changedFitFail.isEmpty(), carriedFitFail);
             return new CraftStepResult(new MenuDeltaExecutionResult(
-                status, "Recipe ingredients do not fit in " + gridWidth + "x" + gridHeight + " grid",
+                status, "Recipe ingredients do not fit in " + layout.gridWidth() + "x" + layout.gridHeight() + " grid",
                 prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
                 prepared.menuGeneration(), before, afterFitFail,
                 changedFitFail, carriedFitFail, lookup.outputItemId(), lookup.outputCount()
@@ -529,13 +705,13 @@ public final class CraftingAndSmelting {
         int batchesTarget = Math.max(1, lookup.batches());
         return runCraftBatchLoop(
             level, companion, menu, prepared, placements,
-            1, gridSlotCount, resultSlot, playerStart, playerEnd,
+            layout.gridSlots(), layout.gridWidth(), layout.gridHeight(), layout.resultSlot(),
             0, batchesTarget, remainingBudget, canContinue
         );
     }
 
     /**
-     * Completes a pending deferred craft (e.g. FastWorkbench slot 0 populated on {@code ServerTickEvent.END}).
+     * Completes a pending deferred craft (e.g. FastWorkbench result slot populated on {@code ServerTickEvent.END}).
      * Call on ticks +1..+3 after {@link #startPreparedCraft} returned {@code awaitingResultSlot() == true}.
      */
     public static CraftStepResult completePendingCraft(
@@ -558,7 +734,7 @@ public final class CraftingAndSmelting {
         }
         AbstractContainerMenu menu = prepared.usesInventory2x2() ? companion.inventoryMenu : companion.containerMenu;
         if ((prepared.usesInventory2x2() && menu != companion.inventoryMenu)
-            || (!prepared.usesInventory2x2() && !(menu instanceof CraftingMenu))) {
+            || (!prepared.usesInventory2x2() && (menu == companion.inventoryMenu || findCraftingLayout(menu, companion) == null))) {
             return new CraftStepResult(
                 failDelta(prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
                     prepared.menuGeneration(), "Crafting menu closed while awaiting result slot"),
@@ -567,9 +743,8 @@ public final class CraftingAndSmelting {
         }
         BooleanSupplier canContinue = craftCanContinue(level, companion, accessPolicy, prepared, menu, isStoppedSupplier);
         if (!canContinue.getAsBoolean()) {
-            clearSlotsToInventory(menu, companion, pending.gridStart(), pending.gridStart() + pending.gridSlotCount(),
-                pending.playerStart(), pending.playerEnd(), () -> companion.containerMenu == menu);
-            returnCarriedToInventory(menu, companion, pending.playerStart(), pending.playerEnd());
+            clearSlotsToInventory(menu, companion, pending.gridSlots(), () -> companion.containerMenu == menu);
+            returnCarriedToInventory(menu, companion);
             menu.broadcastChanges();
             MenuTransfers.MenuSnapshot afterAbort = MenuTransfers.captureAllMenuSlotCounts(companion);
             return new CraftStepResult(new MenuDeltaExecutionResult(
@@ -585,8 +760,7 @@ public final class CraftingAndSmelting {
         if (preview.isEmpty()) {
             if (pending.pollsRemaining() > 1) {
                 PendingCraftState next = new PendingCraftState(
-                    prepared, pending.gridStart(), pending.gridSlotCount(), pending.resultSlot(),
-                    pending.playerStart(), pending.playerEnd(),
+                    prepared, pending.gridSlots(), pending.gridWidth(), pending.gridHeight(), pending.resultSlot(),
                     pending.batchesCrafted(), pending.batchesRemaining(),
                     pending.pollsRemaining() - 1, pending.remainingBudget()
                 );
@@ -599,33 +773,30 @@ public final class CraftingAndSmelting {
                     lookup.outputItemId(), lookup.outputCount()
                 ), next);
             }
-            clearSlotsToInventory(menu, companion, pending.gridStart(), pending.gridStart() + pending.gridSlotCount(),
-                pending.playerStart(), pending.playerEnd(), canContinue);
-            returnCarriedToInventory(menu, companion, pending.playerStart(), pending.playerEnd());
+            clearSlotsToInventory(menu, companion, pending.gridSlots(), canContinue);
+            returnCarriedToInventory(menu, companion);
             menu.broadcastChanges();
             return finishCraftDelta(level, companion, prepared, before, pending.batchesCrafted(),
                 "Could not assemble recipe in crafting grid after waiting for result slot");
         }
 
         menu.clicked(pending.resultSlot(), 0, ClickType.QUICK_MOVE, companion);
-        clearSlotsToInventory(menu, companion, pending.gridStart(), pending.gridStart() + pending.gridSlotCount(),
-            pending.playerStart(), pending.playerEnd(), canContinue);
+        clearSlotsToInventory(menu, companion, pending.gridSlots(), canContinue);
         int crafted = pending.batchesCrafted() + 1;
         int remaining = Math.max(0, pending.batchesRemaining() - 1);
         if (remaining > 0 && canContinue.getAsBoolean()) {
-            int gridW = prepared.usesInventory2x2() ? 2 : 3;
-            int gridH = prepared.usesInventory2x2() ? 2 : 3;
-            List<GridPlacement> placements = buildGridPlacements(recipe, gridW, gridH);
+            List<GridPlacement> placements = buildGridPlacements(
+                recipe, pending.gridSlots(), pending.gridWidth(), pending.gridHeight()
+            );
             if (placements != null) {
                 return runCraftBatchLoop(
                     level, companion, menu, prepared, placements,
-                    pending.gridStart(), pending.gridSlotCount(), pending.resultSlot(),
-                    pending.playerStart(), pending.playerEnd(),
+                    pending.gridSlots(), pending.gridWidth(), pending.gridHeight(), pending.resultSlot(),
                     crafted, remaining, pending.remainingBudget(), canContinue
                 );
             }
         }
-        returnCarriedToInventory(menu, companion, pending.playerStart(), pending.playerEnd());
+        returnCarriedToInventory(menu, companion);
         menu.broadcastChanges();
         return finishCraftDelta(level, companion, prepared, before, crafted, null);
     }
@@ -652,11 +823,10 @@ public final class CraftingAndSmelting {
         AbstractContainerMenu menu,
         CraftPrepareResult prepared,
         List<GridPlacement> placements,
-        int gridStart,
-        int gridSlotCount,
+        int[] gridSlots,
+        int gridWidth,
+        int gridHeight,
         int resultSlot,
-        int playerStart,
-        int playerEnd,
         int alreadyCrafted,
         int batchesRemaining,
         @Nullable Map<String, Integer> remainingBudget,
@@ -676,28 +846,28 @@ public final class CraftingAndSmelting {
                     placedAll = false;
                     break;
                 }
-                int srcSlot = findMatchingPlayerSlot(menu, companion, playerStart, playerEnd, gp.ingredient(), remainingBudget);
+                int srcSlot = findMatchingPlayerSlot(menu, companion, gp.ingredient(), remainingBudget);
                 if (srcSlot < 0) {
                     placedAll = false;
                     break;
                 }
                 String pickedId = PacketEvidenceBus.itemIdOf(menu.slots.get(srcSlot).getItem());
-                if (!moveOneItemViaClicks(menu, companion, srcSlot, gp.gridSlot(), playerStart, playerEnd, canContinue)) {
+                if (!moveOneItemViaClicks(menu, companion, srcSlot, gp.gridSlot(), canContinue)) {
                     placedAll = false;
                     break;
                 }
                 decrementBudget(remainingBudget, pickedId);
             }
             if (!placedAll) {
-                clearSlotsToInventory(menu, companion, gridStart, gridStart + gridSlotCount, playerStart, playerEnd, canContinue);
+                clearSlotsToInventory(menu, companion, gridSlots, canContinue);
                 break;
             }
             ItemStack preview = menu.slots.get(resultSlot).getItem();
             if (preview.isEmpty()) {
-                returnCarriedToInventory(menu, companion, playerStart, playerEnd);
+                returnCarriedToInventory(menu, companion);
                 menu.broadcastChanges();
                 PendingCraftState pending = new PendingCraftState(
-                    prepared, gridStart, gridSlotCount, resultSlot, playerStart, playerEnd,
+                    prepared, gridSlots, gridWidth, gridHeight, resultSlot,
                     batchesCrafted, remaining, 3, remainingBudget
                 );
                 MenuTransfers.MenuSnapshot cur = MenuTransfers.captureAllMenuSlotCounts(companion);
@@ -710,11 +880,11 @@ public final class CraftingAndSmelting {
                 ), pending);
             }
             menu.clicked(resultSlot, 0, ClickType.QUICK_MOVE, companion);
-            clearSlotsToInventory(menu, companion, gridStart, gridStart + gridSlotCount, playerStart, playerEnd, canContinue);
+            clearSlotsToInventory(menu, companion, gridSlots, canContinue);
             batchesCrafted++;
             remaining--;
         }
-        returnCarriedToInventory(menu, companion, playerStart, playerEnd);
+        returnCarriedToInventory(menu, companion);
         menu.broadcastChanges();
         return finishCraftDelta(level, companion, prepared, before, batchesCrafted, null);
     }
@@ -830,20 +1000,25 @@ public final class CraftingAndSmelting {
                 lookup, recipe, wsPos, false, -1, 0, 0L, null
             );
         }
-        if (!isMatchingOpenWorkstation(companion.containerMenu instanceof AbstractFurnaceMenu, openContainerPos, wsPos)) {
+        boolean openHasSmeltLayout = companion.containerMenu != companion.inventoryMenu
+            && findSmeltingLayout(companion.containerMenu, companion, recipe) != null;
+        if (!isMatchingOpenWorkstation(openHasSmeltLayout, openContainerPos, wsPos)) {
             if (companion.containerMenu != companion.inventoryMenu) {
                 if (!companion.containerMenu.getCarried().isEmpty()) {
                     return new CraftPrepareResult(
                         ResultStatus.FAILED,
                         "Cursor is non-empty; cannot switch open workstation menu to " + wsPos.key(),
                         lookup, recipe, openContainerPos, false, companion.containerMenu.containerId,
-                        MenuTransfers.computeContainerSlotCount(companion.containerMenu),
+                        MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion),
                         evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L, null
                     );
                 }
                 companion.closeContainer();
+                if (evidenceBus != null) {
+                    evidenceBus.onMenuClosed();
+                }
             }
-            MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, wsPos, evidenceBus, "smelt_open:" + step.id());
+            MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, wsPos, evidenceBus);
             if (!openRes.ok()) {
                 return new CraftPrepareResult(
                     ResultStatus.FAILED, openRes.detail(), lookup, recipe, wsPos, false, -1, 0, 0L, null
@@ -853,18 +1028,21 @@ public final class CraftingAndSmelting {
         long expectedMenuGen = step.expectedMenuGen() != null ? step.expectedMenuGen() : 0L;
         long currentMenuGen = evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L;
         boolean confirmAmbiguous = Boolean.TRUE.equals(step.confirmAmbiguous());
-        if (!(companion.containerMenu instanceof AbstractFurnaceMenu)) {
+        SmeltingLayout smeltLayout = (companion.containerMenu != companion.inventoryMenu)
+            ? findSmeltingLayout(companion.containerMenu, companion, recipe)
+            : null;
+        if (smeltLayout == null) {
             if (!confirmAmbiguous) {
                 return new CraftPrepareResult(
                     ResultStatus.AMBIGUOUS_SLOT,
-                    "Opened menu " + companion.containerMenu.getClass().getName() + " is not AbstractFurnaceMenu (confirm_ambiguous=true required)",
+                    "Opened menu " + companion.containerMenu.getClass().getName() + " has no discoverable smelting layout (confirm_ambiguous=true required)",
                     lookup, recipe, wsPos, false, companion.containerMenu.containerId,
-                    MenuTransfers.computeContainerSlotCount(companion.containerMenu), currentMenuGen, null
+                    MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion), currentMenuGen, null
                 );
             }
             return new CraftPrepareResult(
                 ResultStatus.FAILED,
-                "Cannot smelt using non-furnace menu " + companion.containerMenu.getClass().getName(),
+                "Cannot smelt using menu without smelting layout: " + companion.containerMenu.getClass().getName(),
                 lookup, recipe, wsPos, false, -1, 0, 0L, null
             );
         }
@@ -873,7 +1051,7 @@ public final class CraftingAndSmelting {
                 ResultStatus.FAILED,
                 "Menu generation mismatch (expected=" + expectedMenuGen + ", current=" + currentMenuGen + ")",
                 lookup, recipe, wsPos, false, companion.containerMenu.containerId,
-                MenuTransfers.computeContainerSlotCount(companion.containerMenu), currentMenuGen, null
+                MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion), currentMenuGen, null
             );
         }
         if (!companion.containerMenu.getCarried().isEmpty()) {
@@ -881,7 +1059,7 @@ public final class CraftingAndSmelting {
                 ResultStatus.FAILED,
                 "Companion cursor is non-empty; cannot access furnace",
                 lookup, recipe, wsPos, false, companion.containerMenu.containerId,
-                MenuTransfers.computeContainerSlotCount(companion.containerMenu), currentMenuGen, null
+                MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion), currentMenuGen, null
             );
         }
         companion.containerMenu.broadcastChanges();
@@ -917,9 +1095,13 @@ public final class CraftingAndSmelting {
         Recipe<?> recipe = prepared.recipe();
         RecipeLookup.LookupResult lookup = prepared.lookup();
         MenuTransfers.MenuSnapshot before = prepared.beforeSnapshot();
-        if (recipe == null || lookup == null || before == null || !(companion.containerMenu instanceof AbstractFurnaceMenu furnaceMenu)) {
+        AbstractContainerMenu furnaceMenu = companion.containerMenu;
+        SmeltingLayout layout = (furnaceMenu != null && furnaceMenu != companion.inventoryMenu)
+            ? findSmeltingLayout(furnaceMenu, companion, recipe)
+            : null;
+        if (recipe == null || lookup == null || before == null || layout == null) {
             return failDelta(prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
-                prepared.menuGeneration(), "Furnace menu unavailable for smelt_load");
+                prepared.menuGeneration(), "Furnace/smelter menu unavailable for smelt_load");
         }
         BooleanSupplier canContinue = () -> (isStoppedSupplier == null || !isStoppedSupplier.getAsBoolean())
             && companion.isAlive()
@@ -936,10 +1118,8 @@ public final class CraftingAndSmelting {
             );
         }
 
-        int playerStart = AbstractFurnaceMenu.SLOT_COUNT;
-        int playerEnd = furnaceMenu.slots.size();
         Ingredient inputIng = recipe.getIngredients().isEmpty() ? Ingredient.EMPTY : recipe.getIngredients().get(0);
-        ItemStack existingInput = furnaceMenu.slots.get(AbstractFurnaceMenu.INGREDIENT_SLOT).getItem();
+        ItemStack existingInput = furnaceMenu.slots.get(layout.inputSlot()).getItem();
         int loadedInputCount = (!existingInput.isEmpty() && inputIng.test(existingInput)) ? existingInput.getCount() : 0;
         int inputNeeded = Math.max(0, requestedCount - loadedInputCount);
         int inputSlotToLoad = -1;
@@ -955,22 +1135,22 @@ public final class CraftingAndSmelting {
                 );
             }
             for (int moved = 0; moved < inputNeeded && canContinue.getAsBoolean(); moved++) {
-                int srcSlot = findMatchingPlayerSlot(furnaceMenu, companion, playerStart, playerEnd, inputIng, remainingBudget);
+                int srcSlot = findMatchingPlayerSlot(furnaceMenu, companion, inputIng, remainingBudget);
                 if (srcSlot < 0) {
                     break;
                 }
                 String pickedId = PacketEvidenceBus.itemIdOf(furnaceMenu.slots.get(srcSlot).getItem());
                 inputSlotToLoad = srcSlot;
-                if (!moveOneItemViaClicks(furnaceMenu, companion, srcSlot, AbstractFurnaceMenu.INGREDIENT_SLOT, playerStart, playerEnd, canContinue)) {
+                if (!moveOneItemViaClicks(furnaceMenu, companion, srcSlot, layout.inputSlot(), canContinue)) {
                     break;
                 }
                 decrementBudget(remainingBudget, pickedId);
             }
         }
 
-        ItemStack afterInput = furnaceMenu.slots.get(AbstractFurnaceMenu.INGREDIENT_SLOT).getItem();
+        ItemStack afterInput = furnaceMenu.slots.get(layout.inputSlot()).getItem();
         if (afterInput.isEmpty() || !inputIng.test(afterInput)) {
-            returnCarriedToInventory(furnaceMenu, companion, playerStart, playerEnd);
+            returnCarriedToInventory(furnaceMenu, companion);
             furnaceMenu.broadcastChanges();
             MenuTransfers.MenuSnapshot afterNoInput = MenuTransfers.captureAllMenuSlotCounts(companion);
             Map<Integer, PacketEvidenceBus.SlotItemSnapshot> diffNoInput = before.diffSlotsAgainst(afterNoInput);
@@ -984,39 +1164,43 @@ public final class CraftingAndSmelting {
             );
         }
 
-        ItemStack existingFuel = furnaceMenu.slots.get(AbstractFurnaceMenu.FUEL_SLOT).getItem();
-        if (existingFuel.isEmpty() && !furnaceMenu.isLit()) {
-            int fuelSrc = findFuelPlayerSlot(furnaceMenu, companion, playerStart, playerEnd, recipe.getType(), fuelItemId, inputSlotToLoad, remainingBudget);
-            if (fuelSrc < 0) {
-                returnCarriedToInventory(furnaceMenu, companion, playerStart, playerEnd);
-                furnaceMenu.broadcastChanges();
-                MenuTransfers.MenuSnapshot afterNoFuel = MenuTransfers.captureAllMenuSlotCounts(companion);
-                Map<Integer, PacketEvidenceBus.SlotItemSnapshot> diffNoFuel = before.diffSlotsAgainst(afterNoFuel);
-                return new MenuDeltaExecutionResult(
-                    diffNoFuel.isEmpty() ? ResultStatus.INSUFFICIENT_STOCK : ResultStatus.ISSUED,
-                    "No valid fuel available for " + lookup.recipeId(),
-                    prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
-                    prepared.menuGeneration(), before, afterNoFuel, diffNoFuel,
-                    before.carriedDiffersFrom(afterNoFuel), lookup.outputItemId(), requestedCount
-                );
-            }
-            ItemStack chosenStack = furnaceMenu.slots.get(fuelSrc).getItem();
-            String chosenFuelId = PacketEvidenceBus.itemIdOf(chosenStack);
-            int burnTime = ForgeHooks.getBurnTime(chosenStack, recipe.getType());
-            int fuelNeeded = computeFuelItemsNeeded(Math.max(1, requestedCount), burnTime);
-            for (int f = 0; f < fuelNeeded && canContinue.getAsBoolean(); f++) {
-                int slotNow = findFuelPlayerSlot(furnaceMenu, companion, playerStart, playerEnd, recipe.getType(), chosenFuelId, inputSlotToLoad, remainingBudget);
-                if (slotNow < 0) {
-                    break;
+        // Skip fuel insertion for electric/FE/solar furnaces with no fuel slot (fuelSlot == -1).
+        if (layout.fuelSlot() >= 0) {
+            ItemStack existingFuel = furnaceMenu.slots.get(layout.fuelSlot()).getItem();
+            boolean isLit = furnaceMenu instanceof AbstractFurnaceMenu afm && afm.isLit();
+            if (existingFuel.isEmpty() && !isLit) {
+                int fuelSrc = findFuelPlayerSlot(furnaceMenu, companion, recipe.getType(), fuelItemId, inputSlotToLoad, remainingBudget);
+                if (fuelSrc < 0) {
+                    returnCarriedToInventory(furnaceMenu, companion);
+                    furnaceMenu.broadcastChanges();
+                    MenuTransfers.MenuSnapshot afterNoFuel = MenuTransfers.captureAllMenuSlotCounts(companion);
+                    Map<Integer, PacketEvidenceBus.SlotItemSnapshot> diffNoFuel = before.diffSlotsAgainst(afterNoFuel);
+                    return new MenuDeltaExecutionResult(
+                        diffNoFuel.isEmpty() ? ResultStatus.INSUFFICIENT_STOCK : ResultStatus.ISSUED,
+                        "No valid fuel available for " + lookup.recipeId(),
+                        prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
+                        prepared.menuGeneration(), before, afterNoFuel, diffNoFuel,
+                        before.carriedDiffersFrom(afterNoFuel), lookup.outputItemId(), requestedCount
+                    );
                 }
-                if (!moveOneItemViaClicks(furnaceMenu, companion, slotNow, AbstractFurnaceMenu.FUEL_SLOT, playerStart, playerEnd, canContinue)) {
-                    break;
+                ItemStack chosenStack = furnaceMenu.slots.get(fuelSrc).getItem();
+                String chosenFuelId = PacketEvidenceBus.itemIdOf(chosenStack);
+                int burnTime = ForgeHooks.getBurnTime(chosenStack, recipe.getType());
+                int fuelNeeded = computeFuelItemsNeeded(Math.max(1, requestedCount), burnTime);
+                for (int f = 0; f < fuelNeeded && canContinue.getAsBoolean(); f++) {
+                    int slotNow = findFuelPlayerSlot(furnaceMenu, companion, recipe.getType(), chosenFuelId, inputSlotToLoad, remainingBudget);
+                    if (slotNow < 0) {
+                        break;
+                    }
+                    if (!moveOneItemViaClicks(furnaceMenu, companion, slotNow, layout.fuelSlot(), canContinue)) {
+                        break;
+                    }
+                    decrementBudget(remainingBudget, chosenFuelId);
                 }
-                decrementBudget(remainingBudget, chosenFuelId);
             }
         }
 
-        returnCarriedToInventory(furnaceMenu, companion, playerStart, playerEnd);
+        returnCarriedToInventory(furnaceMenu, companion);
         furnaceMenu.broadcastChanges();
 
         MenuTransfers.MenuSnapshot after = MenuTransfers.captureAllMenuSlotCounts(companion);
@@ -1064,23 +1248,27 @@ public final class CraftingAndSmelting {
         int maxCollectCount,
         BooleanSupplier isStoppedSupplier
     ) {
-        if (!(companion.containerMenu instanceof AbstractFurnaceMenu furnaceMenu)) {
-            return failDelta(furnacePos, -1, 0, currentMenuGen, "Furnace menu not open for smelt_collect");
+        AbstractContainerMenu furnaceMenu = companion.containerMenu;
+        SmeltingLayout layout = (furnaceMenu != null && furnaceMenu != companion.inventoryMenu)
+            ? findSmeltingLayout(furnaceMenu, companion, null)
+            : null;
+        if (layout == null) {
+            return failDelta(furnacePos, -1, 0, currentMenuGen, "Furnace/smelter menu not open for smelt_collect");
         }
         if (expectedMenuGen > 0L && expectedMenuGen != currentMenuGen) {
             return failDelta(furnacePos, furnaceMenu.containerId,
-                MenuTransfers.computeContainerSlotCount(furnaceMenu), currentMenuGen,
+                MenuTransfers.computeContainerSlotCount(furnaceMenu, companion), currentMenuGen,
                 "Menu generation mismatch (expected=" + expectedMenuGen + ", current=" + currentMenuGen + ")");
         }
         if (furnacePos != null && accessPolicy.checkContainerAccess(level, furnacePos) != AccessPolicy.ContainerAccess.ALLOWED) {
             return new MenuDeltaExecutionResult(
                 ResultStatus.PROTECTION_DENIED, "Furnace at " + furnacePos.key() + " denied by protection",
-                furnacePos, furnaceMenu.containerId, MenuTransfers.computeContainerSlotCount(furnaceMenu),
+                furnacePos, furnaceMenu.containerId, MenuTransfers.computeContainerSlotCount(furnaceMenu, companion),
                 currentMenuGen, null, null, Map.of(), false, "minecraft:air", 0
             );
         }
         MenuTransfers.MenuSnapshot before = MenuTransfers.captureAllMenuSlotCounts(companion);
-        ItemStack resultStack = furnaceMenu.slots.get(AbstractFurnaceMenu.RESULT_SLOT).getItem();
+        ItemStack resultStack = furnaceMenu.slots.get(layout.outputSlot()).getItem();
         if (resultStack.isEmpty()) {
             return new MenuDeltaExecutionResult(
                 ResultStatus.NO_OP, "Furnace output slot is empty",
@@ -1097,9 +1285,7 @@ public final class CraftingAndSmelting {
                 currentMenuGen, before, before, Map.of(), false, outId, 0
             );
         }
-        int freeCap = MenuTransfers.computeFreeCapacity(
-            furnaceMenu, AbstractFurnaceMenu.SLOT_COUNT, furnaceMenu.slots.size(), resultStack
-        );
+        int freeCap = MenuTransfers.computeFreeCapacityByRole(furnaceMenu, companion, true, resultStack);
         if (freeCap <= 0) {
             return new MenuDeltaExecutionResult(
                 ResultStatus.INSUFFICIENT_STOCK,
@@ -1122,7 +1308,7 @@ public final class CraftingAndSmelting {
             && companion.containerMenu == furnaceMenu
             && (furnacePos == null || accessPolicy.checkContainerAccess(level, furnacePos) == AccessPolicy.ContainerAccess.ALLOWED);
         MenuTransfers.ClickExecutionResult clickRes = MenuTransfers.executeGuardedWorkstationClick(
-            companion, AbstractFurnaceMenu.RESULT_SLOT, 0, ClickType.QUICK_MOVE,
+            companion, layout.outputSlot(), 0, ClickType.QUICK_MOVE,
             expectedMenuGen, currentMenuGen, canContinue
         );
         if (clickRes.abortedBeforeClick()) {
@@ -1156,24 +1342,26 @@ public final class CraftingAndSmelting {
         @Nullable PacketEvidenceBus evidenceBus,
         long menuGeneration
     ) {
-        if (!(companion.containerMenu instanceof AbstractFurnaceMenu furnaceMenu)) {
+        AbstractContainerMenu menu = companion.containerMenu;
+        SmeltingLayout layout = (menu != null && menu != companion.inventoryMenu)
+            ? findSmeltingLayout(menu, companion, null)
+            : null;
+        if (layout == null) {
             return null;
         }
-        Map<Integer, Integer> data = evidenceBus != null
-            ? evidenceBus.getLatestMenuData(furnaceMenu.containerId, menuGeneration)
-            : Map.of();
-        int litTime = data.getOrDefault(AbstractFurnaceBlockEntity.DATA_LIT_TIME, furnaceMenu.isLit() ? 1 : 0);
-        int cookProgress = data.getOrDefault(AbstractFurnaceBlockEntity.DATA_COOKING_PROGRESS, furnaceMenu.getBurnProgress());
-        int cookTotal = data.getOrDefault(AbstractFurnaceBlockEntity.DATA_COOKING_TOTAL_TIME, 200);
-        ItemStack in = furnaceMenu.slots.get(AbstractFurnaceMenu.INGREDIENT_SLOT).getItem();
-        ItemStack fuel = furnaceMenu.slots.get(AbstractFurnaceMenu.FUEL_SLOT).getItem();
-        ItemStack res = furnaceMenu.slots.get(AbstractFurnaceMenu.RESULT_SLOT).getItem();
+        boolean isVanilla = menu instanceof AbstractFurnaceMenu;
+        int litTime = isVanilla ? (((AbstractFurnaceMenu) menu).isLit() ? 1 : 0) : 0;
+        int cookProgress = isVanilla ? ((AbstractFurnaceMenu) menu).getBurnProgress() : 0;
+        int cookTotal = isVanilla ? 24 : 200;
+        ItemStack in = menu.slots.get(layout.inputSlot()).getItem();
+        ItemStack fuel = layout.fuelSlot() >= 0 ? menu.slots.get(layout.fuelSlot()).getItem() : ItemStack.EMPTY;
+        ItemStack res = menu.slots.get(layout.outputSlot()).getItem();
         return new FurnaceStatusSnapshot(
             litTime, cookProgress, cookTotal,
             in.isEmpty() ? 0 : in.getCount(), PacketEvidenceBus.itemIdOf(in),
             fuel.isEmpty() ? 0 : fuel.getCount(), PacketEvidenceBus.itemIdOf(fuel),
             res.isEmpty() ? 0 : res.getCount(), PacketEvidenceBus.itemIdOf(res),
-            litTime > 0 || furnaceMenu.isLit()
+            litTime > 0
         );
     }
 
@@ -1225,7 +1413,12 @@ public final class CraftingAndSmelting {
     private record GridPlacement(int gridSlot, Ingredient ingredient) {}
 
     @Nullable
-    private static List<GridPlacement> buildGridPlacements(Recipe<?> recipe, int gridWidth, int gridHeight) {
+    private static List<GridPlacement> buildGridPlacements(
+        Recipe<?> recipe,
+        int[] gridSlots,
+        int gridWidth,
+        int gridHeight
+    ) {
         List<GridPlacement> placements = new ArrayList<>();
         List<Ingredient> ings = recipe.getIngredients();
         if (recipe instanceof IShapedRecipe<?> shaped) {
@@ -1237,19 +1430,20 @@ public final class CraftingAndSmelting {
             for (int row = 0; row < h; row++) {
                 for (int col = 0; col < w; col++) {
                     int idx = row * w + col;
+                    int gridIdx = row * gridWidth + col;
                     if (idx < ings.size() && !ings.get(idx).isEmpty()) {
-                        placements.add(new GridPlacement(1 + row * gridWidth + col, ings.get(idx)));
+                        if (gridIdx >= gridSlots.length) return null;
+                        placements.add(new GridPlacement(gridSlots[gridIdx], ings.get(idx)));
                     }
                 }
             }
             return placements;
         }
-        int nextSlot = 1;
-        int maxSlot = gridWidth * gridHeight;
+        int nextIdx = 0;
         for (Ingredient ing : ings) {
             if (ing.isEmpty()) continue;
-            if (nextSlot > maxSlot) return null;
-            placements.add(new GridPlacement(nextSlot++, ing));
+            if (nextIdx >= gridSlots.length) return null;
+            placements.add(new GridPlacement(gridSlots[nextIdx++], ing));
         }
         return placements;
     }
@@ -1264,13 +1458,12 @@ public final class CraftingAndSmelting {
     private static int findMatchingPlayerSlot(
         AbstractContainerMenu menu,
         CompanionPlayer companion,
-        int playerStart,
-        int playerEnd,
         Ingredient ing,
         @Nullable Map<String, Integer> remainingBudget
     ) {
-        for (int i = playerStart; i < Math.min(playerEnd, menu.slots.size()); i++) {
+        for (int i = 0; i < menu.slots.size(); i++) {
             Slot slot = menu.slots.get(i);
+            if (!MenuTransfers.isPlayerInventorySlot(slot, companion)) continue;
             ItemStack st = slot.getItem();
             if (!st.isEmpty() && slot.mayPickup(companion) && ing.test(st)) {
                 if (remainingBudget != null && remainingBudget.getOrDefault(PacketEvidenceBus.itemIdOf(st), 0) <= 0) {
@@ -1285,8 +1478,6 @@ public final class CraftingAndSmelting {
     private static int findFuelPlayerSlot(
         AbstractContainerMenu menu,
         CompanionPlayer companion,
-        int playerStart,
-        int playerEnd,
         RecipeType<?> recipeType,
         @Nullable String fuelItemId,
         int avoidSlot,
@@ -1295,8 +1486,9 @@ public final class CraftingAndSmelting {
         boolean explicit = fuelItemId != null && !fuelItemId.isBlank();
         String explicitId = explicit ? fuelItemId.trim() : null;
         List<FuelCandidate> candidates = new ArrayList<>();
-        for (int i = playerStart; i < Math.min(playerEnd, menu.slots.size()); i++) {
+        for (int i = 0; i < menu.slots.size(); i++) {
             Slot slot = menu.slots.get(i);
+            if (!MenuTransfers.isPlayerInventorySlot(slot, companion)) continue;
             ItemStack st = slot.getItem();
             if (st.isEmpty() || !slot.mayPickup(companion)) continue;
             String id = PacketEvidenceBus.itemIdOf(st);
@@ -1358,8 +1550,6 @@ public final class CraftingAndSmelting {
         CompanionPlayer companion,
         int srcSlot,
         int dstSlot,
-        int playerStart,
-        int playerEnd,
         BooleanSupplier canContinue
     ) {
         if (!canContinue.getAsBoolean()) return false;
@@ -1378,7 +1568,7 @@ public final class CraftingAndSmelting {
             if (orig.mayPlace(carried) && (origStack.isEmpty() || ItemStack.isSameItemSameTags(origStack, carried))) {
                 menu.clicked(srcSlot, 0, ClickType.PICKUP, companion);
             }
-            returnCarriedToInventory(menu, companion, playerStart, playerEnd);
+            returnCarriedToInventory(menu, companion);
         }
         return carriedAfter < carriedBefore;
     }
@@ -1386,18 +1576,16 @@ public final class CraftingAndSmelting {
     private static boolean clearSlotsToInventory(
         AbstractContainerMenu menu,
         CompanionPlayer companion,
-        int start,
-        int endExclusive,
-        int playerStart,
-        int playerEnd,
+        int[] slotIndices,
         BooleanSupplier canContinue
     ) {
-        for (int i = start; i < Math.min(endExclusive, menu.slots.size()); i++) {
-            if (menu.slots.get(i).getItem().isEmpty()) continue;
+        for (int idx : slotIndices) {
+            if (idx < 0 || idx >= menu.slots.size()) continue;
+            if (menu.slots.get(idx).getItem().isEmpty()) continue;
             if (!canContinue.getAsBoolean()) return false;
-            menu.clicked(i, 0, ClickType.QUICK_MOVE, companion);
-            if (!menu.slots.get(i).getItem().isEmpty()) {
-                returnCarriedToInventory(menu, companion, playerStart, playerEnd);
+            menu.clicked(idx, 0, ClickType.QUICK_MOVE, companion);
+            if (!menu.slots.get(idx).getItem().isEmpty()) {
+                returnCarriedToInventory(menu, companion);
                 return false;
             }
         }
@@ -1406,15 +1594,14 @@ public final class CraftingAndSmelting {
 
     private static void returnCarriedToInventory(
         AbstractContainerMenu menu,
-        CompanionPlayer companion,
-        int playerStart,
-        int playerEnd
+        CompanionPlayer companion
     ) {
         for (int attempt = 0; attempt < 36 && !menu.getCarried().isEmpty(); attempt++) {
             ItemStack carried = menu.getCarried();
             int target = -1;
-            for (int i = playerStart; i < Math.min(playerEnd, menu.slots.size()); i++) {
+            for (int i = 0; i < menu.slots.size(); i++) {
                 Slot slot = menu.slots.get(i);
+                if (!MenuTransfers.isPlayerInventorySlot(slot, companion)) continue;
                 ItemStack st = slot.getItem();
                 int cap = Math.min(carried.getMaxStackSize(), slot.getMaxStackSize(carried));
                 if (!st.isEmpty() && slot.mayPlace(carried)
@@ -1424,8 +1611,9 @@ public final class CraftingAndSmelting {
                 }
             }
             if (target < 0) {
-                for (int i = playerStart; i < Math.min(playerEnd, menu.slots.size()); i++) {
+                for (int i = 0; i < menu.slots.size(); i++) {
                     Slot slot = menu.slots.get(i);
+                    if (!MenuTransfers.isPlayerInventorySlot(slot, companion)) continue;
                     if (slot.getItem().isEmpty() && slot.mayPlace(carried)) {
                         target = i;
                         break;

@@ -7,14 +7,17 @@ import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.TagKey;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.crafting.AbstractCookingRecipe;
 import net.minecraft.world.item.crafting.Ingredient;
 import net.minecraft.world.item.crafting.Recipe;
 import net.minecraft.world.item.crafting.RecipeType;
+import net.minecraft.world.level.block.AbstractFurnaceBlock;
 import net.minecraft.world.level.block.BlastFurnaceBlock;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.CraftingTableBlock;
-import net.minecraft.world.level.block.FurnaceBlock;
 import net.minecraft.world.level.block.SmokerBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -47,6 +50,11 @@ public final class RecipeLookup {
     public static final String WS_BLAST_FURNACE = "blast_furnace";
     public static final String WS_SMOKER = "smoker";
     public static final int DEFAULT_WORKSTATION_RADIUS = 16;
+
+    private static final TagKey<Block> TAG_FORGE_WORKBENCHES = BlockTags.create(new ResourceLocation("forge", "workbenches"));
+    private static final TagKey<Block> TAG_C_WORKBENCHES = BlockTags.create(new ResourceLocation("c", "workbenches"));
+    private static final TagKey<Block> TAG_FORGE_FURNACES = BlockTags.create(new ResourceLocation("forge", "furnaces"));
+    private static final TagKey<Block> TAG_C_FURNACES = BlockTags.create(new ResourceLocation("c", "furnaces"));
 
     public record MissingIngredient(
         String description,
@@ -299,6 +307,7 @@ public final class RecipeLookup {
         int minY = Math.max(level.getMinBuildHeight(), origin.y() - 4);
         int maxY = Math.min(level.getMaxBuildHeight() - 1, origin.y() + 4);
         BlockPosDto best = null;
+        int bestPriority = Integer.MAX_VALUE;
         double bestDistSq = Double.POSITIVE_INFINITY;
         BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
 
@@ -316,7 +325,8 @@ public final class RecipeLookup {
                 for (int y = minY; y <= maxY; y++) {
                     cursor.set(x, y, z);
                     BlockState state = chunk.getBlockState(cursor);
-                    if (!matchesWorkstation(state, workstationRequired)) {
+                    int priority = workstationPriority(state, workstationRequired);
+                    if (priority < 0) {
                         continue;
                     }
                     BlockPosDto dto = new BlockPosDto(x, y, z);
@@ -327,7 +337,8 @@ public final class RecipeLookup {
                     double dy = y - origin.y();
                     double dz = z - origin.z();
                     double distSq = dx * dx + dy * dy + dz * dz;
-                    if (distSq < bestDistSq) {
+                    if (priority < bestPriority || (priority == bestPriority && distSq < bestDistSq)) {
+                        bestPriority = priority;
                         bestDistSq = distSq;
                         best = dto;
                     }
@@ -421,12 +432,40 @@ public final class RecipeLookup {
     }
 
     private static boolean matchesWorkstation(BlockState state, String workstationRequired) {
+        return workstationPriority(state, workstationRequired) >= 0;
+    }
+
+    private static int workstationPriority(BlockState state, String workstationRequired) {
+        Block block = state.getBlock();
+        ResourceLocation key = ForgeRegistries.BLOCKS.getKey(block);
+        String path = key == null ? "" : key.getPath().toLowerCase(Locale.ROOT);
+        if (WS_CRAFTING_TABLE.equals(workstationRequired)) {
+            if (block instanceof CraftingTableBlock
+                || state.is(TAG_FORGE_WORKBENCHES)
+                || state.is(TAG_C_WORKBENCHES)
+                || path.contains("crafting_table")
+                || path.contains("crafting_station")
+                || path.contains("workbench")) {
+                return 0;
+            }
+            return -1;
+        }
+        boolean isAnyFurnace = block instanceof AbstractFurnaceBlock
+            || state.is(TAG_FORGE_FURNACES)
+            || state.is(TAG_C_FURNACES)
+            || path.contains("furnace")
+            || path.contains("smelter")
+            || path.contains("smoker");
+        if (!isAnyFurnace) {
+            return -1;
+        }
+        boolean isBlast = block instanceof BlastFurnaceBlock || path.contains("blast_furnace");
+        boolean isSmoker = block instanceof SmokerBlock || path.contains("smoker");
         return switch (workstationRequired) {
-            case WS_CRAFTING_TABLE -> state.getBlock() instanceof CraftingTableBlock;
-            case WS_FURNACE -> state.getBlock() instanceof FurnaceBlock;
-            case WS_BLAST_FURNACE -> state.getBlock() instanceof BlastFurnaceBlock;
-            case WS_SMOKER -> state.getBlock() instanceof SmokerBlock;
-            default -> false;
+            case WS_BLAST_FURNACE -> isBlast ? 0 : 1;
+            case WS_SMOKER -> isSmoker ? 0 : 1;
+            case WS_FURNACE -> (!isBlast && !isSmoker) ? 0 : 1;
+            default -> -1;
         };
     }
 }

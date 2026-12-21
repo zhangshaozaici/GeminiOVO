@@ -17,8 +17,10 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.effect.MobEffectCategory;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.food.FoodProperties;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.BedBlock;
@@ -305,11 +307,33 @@ public final class EntityAndSurvivalInteractions {
     }
 
     public static ActionStatusResult performAttack(CompanionPlayer companion, Entity target) {
+        boolean aliveBefore = target.isAlive();
+        float healthBefore = (target instanceof LivingEntity le) ? le.getHealth() : Float.NaN;
+        int hurtBefore = (target instanceof LivingEntity le) ? le.hurtTime : 0;
+        Vec3 velBefore = target.getDeltaMovement();
+
         companion.stepFacingToward(target.getBoundingBox().getCenter(), CompanionPlayer.FacingOwner.AIM);
         companion.swing(InteractionHand.MAIN_HAND, true);
         companion.attack(target);
         companion.inventoryMenu.broadcastChanges();
-        return new ActionStatusResult(Status.OK, "Issued attack on " + entityTypeIdOf(target) + " (id=" + target.getId() + ")");
+
+        boolean removedOrKilled = target.isRemoved() || (aliveBefore && !target.isAlive());
+        boolean healthDropped = (target instanceof LivingEntity le)
+            && !Float.isNaN(healthBefore) && le.getHealth() < healthBefore;
+        boolean hurtTriggered = (target instanceof LivingEntity le) && le.hurtTime > hurtBefore;
+        boolean knocked = !target.getDeltaMovement().equals(velBefore);
+
+        List<String> changes = new ArrayList<>(4);
+        if (removedOrKilled) changes.add("removed");
+        if (healthDropped) changes.add("health_delta=" + String.format("%.2f", ((LivingEntity) target).getHealth() - healthBefore));
+        if (hurtTriggered) changes.add("hurt");
+        if (knocked) changes.add("knockback");
+        if (!changes.isEmpty()) {
+            return new ActionStatusResult(Status.OK,
+                "Attack verified (" + String.join(",", changes) + ") on " + entityTypeIdOf(target) + " (id=" + target.getId() + ")");
+        }
+        return new ActionStatusResult(Status.FAILED,
+            "Attack caused no state change on " + entityTypeIdOf(target) + " (id=" + target.getId() + ")");
     }
 
     public static EntityCheckResult checkUseEntityPreconditions(
@@ -345,15 +369,55 @@ public final class EntityAndSurvivalInteractions {
     }
 
     public static ActionStatusResult performInteractEntity(CompanionPlayer companion, Entity target, InteractionHand hand) {
+        PacketEvidenceBus.SlotItemSnapshot handBefore = PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(hand));
+        Entity vehicleBefore = companion.getVehicle();
+        AbstractContainerMenu menuBefore = companion.containerMenu;
+        int passengersBefore = target.getPassengers().size();
+        boolean removedBefore = target.isRemoved();
+
         companion.stepFacingToward(target.getBoundingBox().getCenter(), CompanionPlayer.FacingOwner.AIM);
         companion.swing(hand, true);
         InteractionResult res = companion.interactOn(target, hand);
         companion.inventoryMenu.broadcastChanges();
-        companion.containerMenu.broadcastChanges();
-        if (!res.consumesAction()) {
-            return new ActionStatusResult(Status.FAILED, "interactOn rejected on " + entityTypeIdOf(target) + " (" + res + ")");
+        if (companion.containerMenu != null) {
+            companion.containerMenu.broadcastChanges();
         }
-        return new ActionStatusResult(Status.OK, "Issued interactOn " + entityTypeIdOf(target) + " (id=" + target.getId() + ")");
+
+        PacketEvidenceBus.SlotItemSnapshot handAfter = PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(hand));
+        boolean mountedChanged = companion.getVehicle() != vehicleBefore;
+        boolean menuOpened = companion.containerMenu != menuBefore;
+        boolean handChanged = !handAfter.equals(handBefore);
+        boolean passengersChanged = target.getPassengers().size() != passengersBefore;
+        boolean targetRemoved = target.isRemoved() && !removedBefore;
+        boolean consumed = res.consumesAction();
+
+        List<String> changes = new ArrayList<>(6);
+        if (mountedChanged) changes.add(companion.getVehicle() != null ? "mounted" : "dismounted");
+        if (menuOpened) changes.add("opened_menu");
+        if (handChanged) changes.add("hand_changed");
+        if (passengersChanged) changes.add("passengers_changed");
+        if (targetRemoved) changes.add("target_removed");
+        if (consumed) changes.add("consumed");
+
+        if (!changes.isEmpty()) {
+            return new ActionStatusResult(Status.OK,
+                "interactOn verified (" + String.join(",", changes) + ") on " + entityTypeIdOf(target) + " (id=" + target.getId() + ")");
+        }
+        return new ActionStatusResult(Status.FAILED,
+            "interactOn caused no change on " + entityTypeIdOf(target) + " (" + res + ")");
+    }
+
+    public static ActionStatusResult performDismount(CompanionPlayer companion) {
+        Entity vehicle = companion.getVehicle();
+        if (vehicle == null) {
+            return new ActionStatusResult(Status.OK, "Not riding any vehicle");
+        }
+        String vehicleId = entityTypeIdOf(vehicle);
+        companion.stopRiding();
+        if (companion.getVehicle() == null) {
+            return new ActionStatusResult(Status.OK, "Dismount verified from " + vehicleId);
+        }
+        return new ActionStatusResult(Status.FAILED, "stopRiding did not dismount from " + vehicleId);
     }
 
     /**
@@ -506,7 +570,10 @@ public final class EntityAndSurvivalInteractions {
         if (res.left().isPresent()) {
             return new SleepStartResult(Status.FAILED, "Cannot sleep: " + res.left().get().name(), headDto);
         }
-        return new SleepStartResult(Status.OK, "Entered bed at " + headDto.key(), headDto);
+        if (!companion.isSleeping()) {
+            return new SleepStartResult(Status.FAILED, "startSleepInBed did not enter sleeping state at " + headDto.key(), headDto);
+        }
+        return new SleepStartResult(Status.OK, "Entered bed at " + headDto.key() + " (sleeping=true)", headDto);
     }
 
     @Nullable
