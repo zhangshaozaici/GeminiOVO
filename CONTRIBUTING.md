@@ -1,9 +1,11 @@
 # Contributing to GeminiOVO
 
-Use a Node.js version supported by [package.json](package.json). Install dependencies with `npm ci`. Run a focused suite with `npm run test:unit -- <keyword>`.
+Start with the [player interaction design](<docs/00. 顶层：伙伴通用交互.md>). Describe the underlying player action and the observable effect. Keep the implementation reusable across targets, items and modded interfaces.
 
-For Bridge, Daemon or memory changes, run `npm run verify:mcp` to exercise the [offline MCP scenarios](.cursor/skills/verify-gemini-ovo/features/README.md) in a temporary profile. The command prints the evidence directory. Before opening a PR, run `npm run ci`. It includes the same scenarios after static checks and unit tests.
+```powershell
+$env:JAVA_HOME = "$env:USERPROFILE\.jdks\jdk-17"
+Set-Location forge
+.\gradlew.bat --no-daemon reviewGate check
+```
 
-Keep each PR focused. For changes to security, concurrency, contracts or receipts, include a regression case that crosses the affected boundary. For example, send a malformed request through the daemon so the test exercises the same validator as a live client.
-
-Tell reviewers which checks ran offline. If you also tried the change in Minecraft Java 1.20.1, describe the LAN or server scenario and what you observed.
+Keep offline checks and in-game observations separate. Verify movement and animations from another player's view. Strip tokens, pairing links, private inventories and player identities from any shared material.

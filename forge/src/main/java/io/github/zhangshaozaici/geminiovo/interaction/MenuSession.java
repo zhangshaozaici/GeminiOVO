@@ -85,6 +85,28 @@ public final class MenuSession {
                 && candidateViewId != null
                 && selfViewId.equals(candidateViewId.trim());
         }
+
+        public boolean sameMenuWindow(@Nullable Snapshot other) {
+            if (other == null) return false;
+            if (this.kind != other.kind || this.kind == Kind.TRANSITIONAL_UNKNOWN) return false;
+            if (!Objects.equals(this.connectionSessionId, other.connectionSessionId)
+                || !Objects.equals(this.companionUuid, other.companionUuid)) {
+                return false;
+            }
+            if (this.containerId != other.containerId) return false;
+            if (this.menuIdentityHash != 0 && other.menuIdentityHash != 0
+                && this.menuIdentityHash != other.menuIdentityHash) {
+                return false;
+            }
+            if (this.openCloseSeq != other.openCloseSeq) return false;
+            if (this.kind == Kind.EXTERNAL_CONTAINER) {
+                return this.menuGeneration > 0L
+                    && this.menuGeneration == other.menuGeneration
+                    && Objects.equals(this.openPos, other.openPos)
+                    && Objects.equals(this.dimensionId, other.dimensionId);
+            }
+            return true;
+        }
     }
 
     private String lastConnectionSessionId = "";
@@ -112,9 +134,7 @@ public final class MenuSession {
         long openMenuGen,
         @Nullable PacketEvidenceBus evidenceBus
     ) {
-        String connSession = (evidenceBus != null && evidenceBus.getConnectionSessionId() != null)
-            ? evidenceBus.getConnectionSessionId()
-            : "";
+        String connSession = evidenceBus == null ? "" : evidenceBus.getConnectionSessionId();
         String compUuid = (companion != null && companion.getUUID() != null)
             ? companion.getUUID().toString()
             : "";
@@ -199,7 +219,7 @@ public final class MenuSession {
                 "External menu generation is missing or non-positive"
             );
         }
-        if (evidenceBus == null || !evidenceBus.matchesOpenMenu(menu, openMenuGen)) {
+        if (evidenceBus == null || !evidenceBus.matchesOpenMenu(menu, menu.containerId, openMenuGen)) {
             return transitionToUnknown(
                 connSession, compUuid, menu.containerId, busGen, menuIdentity,
                 "External menu closed or replaced (tracked=" + openMenuGen + ", bus=" + busGen + ")"
@@ -342,11 +362,12 @@ public final class MenuSession {
     /** A previous snapshot is an identity claim, never a cached authorization. */
     public static boolean isExternalAccessAuthorized(
         @Nullable Snapshot snapshot, AccessPolicy policy, @Nullable ServerLevel level,
-        @Nullable BlockPosDto expectedPos, long expectedMenuGen, @Nullable PacketEvidenceBus evidenceBus
+        @Nullable BlockPosDto expectedPos, long expectedMenuGen, @Nullable PacketEvidenceBus menuTracker
     ) {
-        return snapshot != null && snapshot.isExternalContainer() && evidenceBus != null
-            && snapshot.connectionSessionId().equals(evidenceBus.getConnectionSessionId())
-            && evidenceBus.isCurrentMenu(snapshot.containerId(), snapshot.menuGeneration())
+        return snapshot != null && snapshot.isExternalContainer() && menuTracker != null
+            && snapshot.containerId() > 0 && snapshot.menuGeneration() > 0L
+            && menuTracker.getOpenContainerId() == snapshot.containerId()
+            && menuTracker.getCurrentMenuGeneration() == snapshot.menuGeneration()
             && (expectedMenuGen <= 0L || expectedMenuGen == snapshot.menuGeneration())
             && (expectedPos == null || expectedPos.equals(snapshot.openPos()))
             && canAccessOrigin(policy, level, snapshot.openPos(), snapshot.dimensionId());
@@ -354,9 +375,9 @@ public final class MenuSession {
 
     public static boolean canInspectExternalMenu(
         AbstractContainerMenu menu, AccessPolicy policy, @Nullable ServerLevel level,
-        @Nullable BlockPosDto pos, @Nullable String dimension, long generation, @Nullable PacketEvidenceBus evidenceBus
+        @Nullable BlockPosDto pos, @Nullable String dimension, long generation, @Nullable PacketEvidenceBus menuTracker
     ) {
-        return evidenceBus != null && evidenceBus.matchesOpenMenu(menu, generation)
+        return menuTracker != null && menuTracker.matchesOpenMenu(menu, menu.containerId, generation)
             && canAccessOrigin(policy, level, pos, dimension);
     }
 
@@ -370,8 +391,7 @@ public final class MenuSession {
         int cx = pos.x() >> 4;
         int cz = pos.z() >> 4;
         return level.getChunkSource().hasChunk(cx, cz) && level.getChunkSource().getChunkNow(cx, cz) != null
-            && policy.checkContainerAccess(level, pos) == AccessPolicy.ContainerAccess.ALLOWED
-            && !policy.isBlockProtectedForModify(actualDim, pos);
+            && policy.checkContainerAccess(level, pos) == AccessPolicy.ContainerAccess.ALLOWED;
     }
 
     private Snapshot transitionToUnknown(
@@ -422,6 +442,7 @@ public final class MenuSession {
     }
 
     private void clearExternalTracking() {
+        lastContainerId = -1;
         lastOpenPos = null;
         lastDimensionId = null;
         lastCluster = List.of();
@@ -441,16 +462,16 @@ public final class MenuSession {
                 for (int i = 0; i < slotCount; i++) {
                     Slot slot = menu.slots.get(i);
                     ItemStack st = slot != null ? slot.getItem() : ItemStack.EMPTY;
-                    writeSnap(dos, PacketEvidenceBus.snapshotOf(i, st));
+                    writeSnap(dos, PacketEvidenceBus.captureItemStack(i, st));
                 }
             } else if (companion.getInventory() != null) {
                 int invSize = companion.getInventory().getContainerSize();
                 dos.writeInt(-invSize);
                 for (int i = 0; i < invSize; i++) {
-                    writeSnap(dos, PacketEvidenceBus.snapshotOf(i, companion.getInventory().getItem(i)));
+                    writeSnap(dos, PacketEvidenceBus.captureItemStack(i, companion.getInventory().getItem(i)));
                 }
             }
-            writeSnap(dos, PacketEvidenceBus.snapshotOf(-1, menu.getCarried()));
+            writeSnap(dos, PacketEvidenceBus.captureItemStack(-1, menu.getCarried()));
             dos.flush();
             return HexFormat.of().formatHex(md.digest());
         } catch (IOException | NoSuchAlgorithmException e) {

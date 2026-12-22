@@ -18,11 +18,16 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.Container;
+import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.AbstractFurnaceMenu;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.Item;
@@ -30,7 +35,9 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.crafting.Ingredient;
 import net.minecraft.world.item.crafting.Recipe;
+import net.minecraft.world.item.crafting.RecipeManager;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.FenceGateBlock;
@@ -39,6 +46,7 @@ import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.AABB;
 import net.minecraftforge.common.capabilities.ForgeCapabilities;
@@ -50,9 +58,11 @@ import net.minecraftforge.registries.tags.ITagManager;
 
 import javax.annotation.Nullable;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -60,7 +70,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Strictly read-only world, container, menu, inventory, and on-demand catalog observation.
@@ -141,15 +154,61 @@ public final class WorldObservation {
         double x,
         double y,
         double z,
-        boolean isBoundOwner
-    ) {}
+        boolean isBoundOwner,
+        @Nullable String itemId,
+        int count
+    ) {
+        public WorldEntityEntry(
+            String uuid,
+            String type,
+            String name,
+            double x,
+            double y,
+            double z,
+            boolean isBoundOwner
+        ) {
+            this(uuid, type, name, x, y, z, isBoundOwner, null, 0);
+        }
+    }
+
+    public record WorldVitals(
+        long dayTime,
+        boolean isNight,
+        String weather,
+        String biome,
+        int lightLevel,
+        int airSupply,
+        int maxAirSupply,
+        List<String> activeEffects,
+        Map<String, String> armorSummary,
+        @Nullable String offhandSummary,
+        List<WorldEntityEntry> nearbyDrops
+    ) {
+        public WorldVitals {
+            weather = weather == null ? "clear" : weather;
+            biome = biome == null ? "unknown" : biome;
+            activeEffects = activeEffects == null ? List.of() : List.copyOf(activeEffects);
+            armorSummary = armorSummary == null ? Map.of() : Map.copyOf(armorSummary);
+            nearbyDrops = nearbyDrops == null ? List.of() : List.copyOf(nearbyDrops);
+        }
+    }
 
     public record WorldSummary(
         BlockPosDto center,
         int radius,
         List<WorldContainerEntry> containers,
-        List<WorldEntityEntry> entities
-    ) {}
+        List<WorldEntityEntry> entities,
+        @Nullable WorldVitals vitals
+    ) {
+        public WorldSummary(
+            BlockPosDto center,
+            int radius,
+            List<WorldContainerEntry> containers,
+            List<WorldEntityEntry> entities
+        ) {
+            this(center, radius, containers, entities, null);
+        }
+    }
 
     public record RecipeSummary(
         String recipeId,
@@ -167,7 +226,8 @@ public final class WorldObservation {
         boolean mayPlaceCarried,
         String slotClass,
         @Nullable String confirmReason,
-        Map<String, String> confirmReasonByClickType
+        Map<String, String> confirmReasonByClickType,
+        boolean mayPlaceHeld
     ) {
         public MenuSlotObservation {
             confirmReasonByClickType = confirmReasonByClickType == null ? Map.of() : Map.copyOf(confirmReasonByClickType);
@@ -180,9 +240,27 @@ public final class WorldObservation {
             int maxStackSize,
             boolean mayPickup,
             boolean mayPlaceCarried,
+            String slotClass,
+            @Nullable String confirmReason,
+            Map<String, String> confirmReasonByClickType
+        ) {
+            this(index, ownerKind, item, maxStackSize, mayPickup, mayPlaceCarried, slotClass, confirmReason, confirmReasonByClickType, false);
+        }
+
+        public MenuSlotObservation(
+            int index,
+            String ownerKind,
+            @Nullable ItemView item,
+            int maxStackSize,
+            boolean mayPickup,
+            boolean mayPlaceCarried,
             String slotClass
         ) {
-            this(index, ownerKind, item, maxStackSize, mayPickup, mayPlaceCarried, slotClass, null, Map.of());
+            this(index, ownerKind, item, maxStackSize, mayPickup, mayPlaceCarried, slotClass, null, Map.of(), false);
+        }
+
+        public int maxStack() {
+            return maxStackSize;
         }
     }
 
@@ -227,8 +305,26 @@ public final class WorldObservation {
         @Nullable ItemView carried,
         List<MenuSlotObservation> slots,
         Map<Integer, Integer> dataSlots,
-        String progressKnown
-    ) {}
+        String progressKnown,
+        String containerClass
+    ) {
+        public MenuObservation {
+            containerClass = containerClass == null ? "" : containerClass;
+        }
+
+        public MenuObservation(
+            boolean menuOpen,
+            int containerId,
+            long menuGeneration,
+            @Nullable BlockPosDto openPos,
+            @Nullable ItemView carried,
+            List<MenuSlotObservation> slots,
+            Map<Integer, Integer> dataSlots,
+            String progressKnown
+        ) {
+            this(menuOpen, containerId, menuGeneration, openPos, carried, slots, dataSlots, progressKnown, "");
+        }
+    }
 
     public record CatalogObservation(
         String kind,
@@ -247,6 +343,13 @@ public final class WorldObservation {
         double distance
     ) {}
 
+    public record BlockPaletteEntry(
+        String blockId,
+        int count,
+        BlockPosDto nearestPos,
+        double nearestDistance
+    ) {}
+
     public record BlockScanResult(
         BlockPosDto center,
         int radius,
@@ -258,8 +361,28 @@ public final class WorldObservation {
         int skippedUnloadedChunks,
         int skippedProtected,
         boolean truncated,
-        List<BlockScanEntry> blocks
-    ) {}
+        List<BlockScanEntry> blocks,
+        List<BlockPaletteEntry> palette
+    ) {
+        public BlockScanResult(
+            BlockPosDto center,
+            int radius,
+            int verticalRadius,
+            String dimensionId,
+            @Nullable String blockIdFilter,
+            @Nullable String blockTagFilter,
+            int scannedChunks,
+            int skippedUnloadedChunks,
+            int skippedProtected,
+            boolean truncated,
+            List<BlockScanEntry> blocks
+        ) {
+            this(
+                center, radius, verticalRadius, dimensionId, blockIdFilter, blockTagFilter,
+                scannedChunks, skippedUnloadedChunks, skippedProtected, truncated, blocks, List.of()
+            );
+        }
+    }
 
     public record RecipeQueryResult(
         boolean recipeExists,
@@ -325,13 +448,216 @@ public final class WorldObservation {
 
     record StorageReadResult(List<ItemView> items, int slotLimit, String capabilitySource) {}
 
-    private record TagEntryCandidate(String tag, String domain, int size, List<String> sampleMembers) {}
+    private record IndexedItem(
+        String id,
+        String idLower,
+        String namespaceLower,
+        Item item,
+        int maxStackSize,
+        int maxDamage
+    ) {}
+
+    private record IndexedBlock(
+        String id,
+        String idLower,
+        String namespaceLower,
+        Block block
+    ) {}
+
+    private record IndexedRecipe(
+        String recipeId,
+        String recipeIdLower,
+        String recipeNamespaceLower,
+        String typeId,
+        Item resultItem,
+        String resultItemId,
+        String resultItemIdLower,
+        String resultNamespaceLower,
+        int resultCount,
+        Recipe<?> recipe
+    ) {}
+
+    private record RecipeIndex(
+        List<RecipeSummary> first64Summaries,
+        Map<String, List<RecipeSummary>> summariesByResultId,
+        List<IndexedRecipe> sortedCatalogEntries
+    ) {}
+
+    private record ItemRecipeRefs(
+        Map<String, List<String>> outputsByItem,
+        Map<String, List<String>> inputsByItem
+    ) {}
+
+    private record IndexedTag(
+        String tag,
+        String tagLower,
+        String namespaceLower,
+        String pathLower,
+        String domain,
+        int size,
+        @Nullable TagKey<Item> itemTagKey,
+        @Nullable TagKey<Block> blockTagKey
+    ) {}
+
+    public static final class LoadedChunkCache<C> {
+        private static final Object ABSENT = new Object();
+        private final java.util.function.BiFunction<Integer, Integer, C> loader;
+        private final Map<Long, Object> cache = new HashMap<>();
+
+        public LoadedChunkCache(java.util.function.BiFunction<Integer, Integer, C> loader) {
+            this.loader = loader;
+        }
+
+        public static LoadedChunkCache<LevelChunk> forLevel(ServerLevel level) {
+            return new LoadedChunkCache<>((cx, cz) ->
+                level.getChunkSource().hasChunk(cx, cz) ? level.getChunkSource().getChunkNow(cx, cz) : null
+            );
+        }
+
+        @SuppressWarnings("unchecked")
+        @Nullable
+        public C getLoadedChunk(int cx, int cz) {
+            long key = ((long) cx << 32) ^ (cz & 0xffffffffL);
+            Object hit = cache.get(key);
+            if (hit != null) {
+                return hit == ABSENT ? null : (C) hit;
+            }
+            C loaded = loader.apply(cx, cz);
+            cache.put(key, loaded == null ? ABSENT : loaded);
+            return loaded;
+        }
+
+        public int cachedChunkCount() {
+            return cache.size();
+        }
+    }
+
+    public static final class ReloadScopedCache<T> {
+        @Nullable private Object serverRef;
+        @Nullable private Object resourcesRef;
+        @Nullable private Object recipeManagerRef;
+        @Nullable private Object registryAccessRef;
+        @Nullable private T value;
+
+        public synchronized T getOrBuild(
+            @Nullable Object server,
+            @Nullable Object resources,
+            @Nullable Object recipeManager,
+            @Nullable Object registryAccess,
+            Supplier<T> builder
+        ) {
+            if (value != null
+                && serverRef == server
+                && resourcesRef == resources
+                && recipeManagerRef == recipeManager
+                && registryAccessRef == registryAccess) {
+                return value;
+            }
+            T built = builder.get();
+            this.serverRef = server;
+            this.resourcesRef = resources;
+            this.recipeManagerRef = recipeManager;
+            this.registryAccessRef = registryAccess;
+            this.value = built;
+            return built;
+        }
+
+        public synchronized void invalidate() {
+            serverRef = null;
+            resourcesRef = null;
+            recipeManagerRef = null;
+            registryAccessRef = null;
+            value = null;
+        }
+    }
+
+    private static final class StaticIndexEpoch {
+        private final RecipeManager recipeManager;
+        private final RegistryAccess registryAccess;
+        @Nullable private RecipeIndex recipeIndex;
+        @Nullable private ItemRecipeRefs itemRecipeRefs;
+        @Nullable private List<IndexedItem> sortedItems;
+        @Nullable private List<IndexedBlock> sortedBlocks;
+        @Nullable private List<IndexedTag> sortedTags;
+        private final Map<IndexedTag, List<String>> tagMembersCache = new HashMap<>();
+        private final Map<String, Set<Item>> itemTagObjectsCache = new HashMap<>();
+        private final Map<String, Set<Block>> blockTagObjectsCache = new HashMap<>();
+
+        StaticIndexEpoch(RecipeManager recipeManager, RegistryAccess registryAccess) {
+            this.recipeManager = recipeManager;
+            this.registryAccess = registryAccess;
+        }
+
+        synchronized RecipeIndex recipes() {
+            if (recipeIndex == null) {
+                recipeIndex = buildRecipeIndex(recipeManager, registryAccess);
+            }
+            return recipeIndex;
+        }
+
+        synchronized ItemRecipeRefs itemRecipeRefs() {
+            if (itemRecipeRefs == null) {
+                itemRecipeRefs = buildItemRecipeRefs(recipeManager, registryAccess);
+            }
+            return itemRecipeRefs;
+        }
+
+        synchronized List<IndexedItem> sortedItems() {
+            if (sortedItems == null) {
+                sortedItems = buildItemCatalogIndex();
+            }
+            return sortedItems;
+        }
+
+        synchronized List<IndexedBlock> sortedBlocks() {
+            if (sortedBlocks == null) {
+                sortedBlocks = buildBlockCatalogIndex();
+            }
+            return sortedBlocks;
+        }
+
+        synchronized List<IndexedTag> sortedTags() {
+            if (sortedTags == null) {
+                sortedTags = buildTagCatalogIndex();
+            }
+            return sortedTags;
+        }
+
+        synchronized List<String> tagSampleMembers(IndexedTag tag) {
+            return tagMembersCache.computeIfAbsent(tag, StaticIndexEpoch::resolveTagSampleMembers);
+        }
+
+        synchronized Set<Item> itemTagObjects(String normTag) {
+            return itemTagObjectsCache.computeIfAbsent(
+                normTag,
+                t -> Set.copyOf(collectTaggedObjects(ForgeRegistries.ITEMS, t))
+            );
+        }
+
+        synchronized Set<Block> blockTagObjects(String normTag) {
+            return blockTagObjectsCache.computeIfAbsent(
+                normTag,
+                t -> Set.copyOf(collectTaggedObjects(ForgeRegistries.BLOCKS, t))
+            );
+        }
+
+        private static List<String> resolveTagSampleMembers(IndexedTag tag) {
+            if (tag.itemTagKey() != null) {
+                return collectTagMemberSample(ForgeRegistries.ITEMS, tag.itemTagKey());
+            }
+            if (tag.blockTagKey() != null) {
+                return collectTagMemberSample(ForgeRegistries.BLOCKS, tag.blockTagKey());
+            }
+            return List.of();
+        }
+    }
 
     private final AccessPolicy accessPolicy;
     private final OwnerRegistry ownerRegistry;
     private final ObservationStore store;
     @Nullable
     private final EnvironmentMemory environmentMemory;
+    private final ReloadScopedCache<StaticIndexEpoch> staticIndexCache = new ReloadScopedCache<>();
 
     public WorldObservation(AccessPolicy accessPolicy, OwnerRegistry ownerRegistry, ObservationStore store) {
         this(accessPolicy, ownerRegistry, store, null);
@@ -348,6 +674,24 @@ public final class WorldObservation {
         this.store = store;
         this.environmentMemory = environmentMemory;
         this.accessPolicy.addChangeListener(this.store::invalidateAll);
+    }
+
+    public void invalidateStaticCaches() {
+        staticIndexCache.invalidate();
+        RecipeLookup.invalidateOutputIndex();
+    }
+
+    private StaticIndexEpoch staticIndexFor(MinecraftServer server) {
+        Object resources = server.getServerResources();
+        RecipeManager recipeManager = server.getRecipeManager();
+        RegistryAccess registryAccess = server.registryAccess();
+        return staticIndexCache.getOrBuild(
+            server,
+            resources,
+            recipeManager,
+            registryAccess,
+            () -> new StaticIndexEpoch(recipeManager, registryAccess)
+        );
     }
 
     public ContainerObservation observeContainer(
@@ -429,6 +773,9 @@ public final class WorldObservation {
 
         List<WorldContainerEntry> containers = new ArrayList<>();
         Set<BlockPosDto> visited = new LinkedHashSet<>();
+        AccessPolicy.DimensionModifySnapshot modifySnapshot =
+            accessPolicy.snapshotModifyForDimension(AccessPolicy.dimensionIdOf(level));
+        boolean noProtections = modifySnapshot.isEmpty();
 
         for (int cx = minCx; cx <= maxCx; cx++) {
             for (int cz = minCz; cz <= maxCz; cz++) {
@@ -452,8 +799,13 @@ public final class WorldObservation {
                     }
                     BlockPosDto dto = BlockPosDto.from(bp);
                     if (!visited.add(dto)) continue;
-                    AccessPolicy.ContainerAccess access = accessPolicy.checkContainerAccess(level, dto);
-                    String wireAccess = (access == AccessPolicy.ContainerAccess.ALLOWED) ? "allowed" : "private_denied";
+                    String wireAccess;
+                    if (noProtections) {
+                        wireAccess = "allowed";
+                    } else {
+                        AccessPolicy.ContainerAccess access = accessPolicy.checkContainerAccess(level, dto);
+                        wireAccess = (access == AccessPolicy.ContainerAccess.ALLOWED) ? "allowed" : "private_denied";
+                    }
                     containers.add(new WorldContainerEntry(dto, blockIdOf(chunk.getBlockState(bp)), wireAccess));
                 }
             }
@@ -462,9 +814,10 @@ public final class WorldObservation {
         // Sort deterministic by distance from center so Agent discovery is clean & predictable
         containers.sort(Comparator.comparingDouble(c -> c.pos().distanceTo(center.x() + 0.5, center.y() + 0.5, center.z() + 0.5)));
 
-        // Entities only if center chunk itself is loaded (AABB query in unloaded chunks can touch chunk map)
         List<WorldEntityEntry> entities = new ArrayList<>();
-        if (level.getChunkSource().hasChunk(center.x() >> 4, center.z() >> 4)) {
+        List<WorldEntityEntry> nearbyDrops = new ArrayList<>();
+        boolean centerLoaded = level.getChunkSource().hasChunk(center.x() >> 4, center.z() >> 4);
+        if (centerLoaded) {
             int safeRadius = Math.min(radius, 24);
             AABB box = new AABB(
                 center.x() - safeRadius, center.y() - 8, center.z() - safeRadius,
@@ -477,19 +830,79 @@ public final class WorldObservation {
                 var typeKey = ForgeRegistries.ENTITY_TYPES.getKey(ent.getType());
                 String typeId = typeKey == null ? "unknown" : typeKey.toString();
                 boolean isOwner = ownerRegistry.isBoundOwner(ent.getUUID()) && ent instanceof ServerPlayer;
-                entities.add(new WorldEntityEntry(
+                String itemId = null;
+                int itemCount = 0;
+                if (ent instanceof ItemEntity itemEnt) {
+                    ItemStack st = itemEnt.getItem();
+                    if (!st.isEmpty()) {
+                        itemId = PacketEvidenceBus.itemIdOf(st);
+                        itemCount = st.getCount();
+                    }
+                }
+                WorldEntityEntry entry = new WorldEntityEntry(
                     ent.getUUID().toString(),
                     typeId,
                     ent.getName().getString(),
                     ent.getX(),
                     ent.getY(),
                     ent.getZ(),
-                    isOwner
-                ));
+                    isOwner,
+                    itemId,
+                    itemCount
+                );
+                entities.add(entry);
+                if (itemId != null && itemCount > 0) {
+                    nearbyDrops.add(entry);
+                }
             }
         }
 
-        return new WorldSummary(center, radius, List.copyOf(containers), List.copyOf(entities));
+        WorldVitals vitals = buildWorldVitals(level, center, centerLoaded, companion, nearbyDrops);
+        return new WorldSummary(center, radius, List.copyOf(containers), List.copyOf(entities), vitals);
+    }
+
+    private static WorldVitals buildWorldVitals(
+        ServerLevel level,
+        BlockPosDto center,
+        boolean centerLoaded,
+        @Nullable ServerPlayer companion,
+        List<WorldEntityEntry> nearbyDrops
+    ) {
+        long dayTime = level.getDayTime();
+        long timeOfDay = Math.floorMod(dayTime, 24000L);
+        boolean isNight = timeOfDay >= 13000L && timeOfDay < 23000L;
+        String weather = level.isThundering() ? "thunder" : (level.isRaining() ? "rain" : "clear");
+        BlockPos centerPos = center.toBlockPos();
+        String biome = centerLoaded
+            ? level.getBiome(centerPos).unwrapKey().map(k -> k.location().toString()).orElse("unknown")
+            : "unloaded";
+        int lightLevel = centerLoaded ? level.getMaxLocalRawBrightness(centerPos) : 0;
+        int airSupply = companion != null ? companion.getAirSupply() : 0;
+        int maxAirSupply = companion != null ? companion.getMaxAirSupply() : 0;
+        List<String> effects = new ArrayList<>();
+        Map<String, String> armor = new LinkedHashMap<>();
+        String offhand = null;
+        if (companion != null) {
+            for (MobEffectInstance eff : companion.getActiveEffects()) {
+                var key = ForgeRegistries.MOB_EFFECTS.getKey(eff.getEffect());
+                String effId = key == null ? "unknown" : key.toString();
+                effects.add(effId + "x" + (eff.getAmplifier() + 1) + "(" + (eff.getDuration() / 20) + "s)");
+            }
+            for (EquipmentSlot slot : new EquipmentSlot[]{EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET}) {
+                ItemStack st = companion.getItemBySlot(slot);
+                if (!st.isEmpty()) {
+                    armor.put(slot.getName(), PacketEvidenceBus.itemIdOf(st));
+                }
+            }
+            ItemStack offStack = companion.getOffhandItem();
+            if (!offStack.isEmpty()) {
+                offhand = PacketEvidenceBus.itemIdOf(offStack) + "x" + offStack.getCount();
+            }
+        }
+        return new WorldVitals(
+            dayTime, isNight, weather, biome, lightLevel, airSupply, maxAirSupply,
+            effects, armor, offhand, nearbyDrops
+        );
     }
 
     /**
@@ -521,27 +934,40 @@ public final class WorldObservation {
         @Nullable PacketEvidenceBus evidenceBus
     ) {
         if (companion == null || companion.containerMenu == null) {
-            return new MenuObservation(false, 0, 0L, null, null, List.of(), Map.of(), "unknown");
+            return new MenuObservation(false, 0, 0L, null, null, List.of(), Map.of(), "unknown", "");
         }
         AbstractContainerMenu menu = companion.containerMenu;
         boolean menuOpen = menu != companion.inventoryMenu;
         ItemStack carried = menu.getCarried();
         ItemView carriedView = carried.isEmpty() ? null : toItemView(-1, carried);
         if (!menuOpen) {
-            return new MenuObservation(false, menu.containerId, 0L, null, carriedView, List.of(), Map.of(), "unknown");
+            return new MenuObservation(false, menu.containerId, 0L, null, carriedView, List.of(), Map.of(), "unknown", "");
         }
 
         int containerId = menu.containerId;
         long menuGeneration = evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L;
         if (!MenuSession.canInspectExternalMenu(menu, accessPolicy, companionLevel, openPos, openDim, expectedMenuGen, evidenceBus)) {
-            return new MenuObservation(true, containerId, menuGeneration, null, null, List.of(), Map.of(), "unknown");
+            return new MenuObservation(true, containerId, menuGeneration, null, null, List.of(), Map.of(), "unknown", "");
         }
-        List<MenuSlotObservation> slots = snapshotMenuSlots(menu, companion.getInventory(), companion, carried);
-        Map<Integer, Integer> dataSlots = (evidenceBus != null && menuGeneration > 0L)
-            ? evidenceBus.getLatestMenuData(containerId, menuGeneration)
-            : Map.of();
+        ItemStack held = companion.getMainHandItem();
+        List<MenuSlotObservation> slots = snapshotMenuSlots(menu, companion.getInventory(), companion, carried, held);
+        Map<Integer, Integer> dataSlots = readKnownMenuData(menu);
         String progressKnown = progressKnownOf(dataSlots);
-        return new MenuObservation(true, containerId, menuGeneration, openPos, carriedView, slots, dataSlots, progressKnown);
+        return new MenuObservation(
+            true, containerId, menuGeneration, openPos, carriedView, slots, dataSlots, progressKnown,
+            menu.getClass().getName()
+        );
+    }
+
+    private static Map<Integer, Integer> readKnownMenuData(AbstractContainerMenu menu) {
+        if (menu instanceof AbstractFurnaceMenu fm) {
+            Map<Integer, Integer> data = new LinkedHashMap<>(3);
+            data.put(0, fm.isLit() ? 1 : 0);
+            data.put(1, fm.getLitProgress());
+            data.put(2, fm.getBurnProgress());
+            return Map.copyOf(data);
+        }
+        return Map.of();
     }
 
     static String progressKnownOf(Map<Integer, Integer> dataSlots) {
@@ -699,6 +1125,17 @@ public final class WorldObservation {
         @Nullable Player companion,
         ItemStack carried
     ) {
+        ItemStack held = companion != null ? companion.getMainHandItem() : ItemStack.EMPTY;
+        return snapshotMenuSlots(menu, companionInventory, companion, carried, held);
+    }
+
+    static List<MenuSlotObservation> snapshotMenuSlots(
+        AbstractContainerMenu menu,
+        Container companionInventory,
+        @Nullable Player companion,
+        ItemStack carried,
+        @Nullable ItemStack held
+    ) {
         List<MenuSlotObservation> slots = new ArrayList<>(menu.slots.size());
         CompanionPlayer cp = (companion instanceof CompanionPlayer c) ? c : null;
         for (int i = 0; i < menu.slots.size(); i++) {
@@ -707,9 +1144,10 @@ public final class WorldObservation {
             ItemStack stack = slot.getItem();
             ItemView itemView = stack.isEmpty() ? null : toItemView(i, stack);
             int maxStackSize = stack.isEmpty() ? slot.getMaxStackSize() : slot.getMaxStackSize(stack);
-            boolean mayPickup = slot.mayPickup(companion);
-            // may_place_carried applies only to the currently carried stack, never to arbitrary items.
+            boolean mayPickup = companion != null && slot.mayPickup(companion);
+            // may_place_carried / may_place_held apply strictly to the live carried / main-hand stack.
             boolean mayPlaceCarried = carried != null && !carried.isEmpty() && slot.mayPlace(carried);
+            boolean mayPlaceHeld = held != null && !held.isEmpty() && slot.mayPlace(held);
             Map<String, String> reasonsByType = new LinkedHashMap<>();
             if (cp != null) {
                 for (ClickType ct : EXTERNAL_CONFIRM_CLICK_TYPES) {
@@ -732,7 +1170,8 @@ public final class WorldObservation {
                 mayPlaceCarried,
                 slot.getClass().getSimpleName(),
                 confirmReason,
-                reasonsByType
+                reasonsByType,
+                mayPlaceHeld
             ));
         }
         return List.copyOf(slots);
@@ -747,26 +1186,11 @@ public final class WorldObservation {
     }
 
     public List<RecipeSummary> observeRecipes(MinecraftServer server, @Nullable String itemFilter) {
-        List<RecipeSummary> results = new ArrayList<>();
-        var registryAccess = server.registryAccess();
-        int cap = 64;
-        for (Recipe<?> recipe : server.getRecipeManager().getRecipes()) {
-            ItemStack out = recipe.getResultItem(registryAccess);
-            if (out.isEmpty()) continue;
-            String outId = PacketEvidenceBus.itemIdOf(out);
-            if (itemFilter != null && !itemFilter.isBlank() && !itemFilter.equals(outId)) {
-                continue;
-            }
-            var typeKey = ForgeRegistries.RECIPE_TYPES.getKey(recipe.getType());
-            results.add(new RecipeSummary(
-                recipe.getId().toString(),
-                typeKey == null ? "unknown" : typeKey.toString(),
-                outId,
-                out.getCount()
-            ));
-            if (results.size() >= cap) break;
+        RecipeIndex index = staticIndexFor(server).recipes();
+        if (itemFilter == null || itemFilter.isBlank()) {
+            return index.first64Summaries();
         }
-        return List.copyOf(results);
+        return index.summariesByResultId().getOrDefault(itemFilter, List.of());
     }
 
     /**
@@ -819,9 +1243,26 @@ public final class WorldObservation {
         return RecipeQueryResult.fromLookup(lookup);
     }
 
+    public interface BlockScanGrid<C, S> {
+        int minBuildHeight();
+        int maxBuildHeight();
+        @Nullable C getLoadedChunk(int cx, int cz);
+        int sectionCount(C chunk);
+        int sectionIndex(C chunk, int y);
+        int sectionBaseY(C chunk, int sectionIndex);
+        @Nullable S getSection(C chunk, int sectionIndex);
+        boolean isSectionSkipped(S section);
+        @Nullable String matchingBlockIdAt(S section, int localX, int localY, int localZ);
+        boolean isProtected(int x, int y, int z, String blockId);
+        boolean hasNoProtections();
+    }
+
+    private record ChunkScanTarget(int cx, int cz, int x0, int x1, int z0, int z1, long minHorizDistSq) {}
+
     /**
      * Bounded read-only block scan in already-loaded chunks only (for underground/occluded ores and blocks).
-     * Never triggers chunk loading and omits blocks protected by AccessPolicy in the current dimension.
+     * Uses chunk-section palette pre-filtering and safe distance pruning while strictly preserving exact
+     * nearest-neighbor ordering, tie-breaking, unloaded-chunk handling, protection masking, and truncation.
      */
     public BlockScanResult observeBlocks(
         ServerLevel level,
@@ -842,41 +1283,346 @@ public final class WorldObservation {
         String cleanTag = normTag.isEmpty() ? null : normTag;
 
         if (normId.isEmpty() && normTag.isEmpty()) {
-            return new BlockScanResult(center, radius, vRadius, dimensionId, cleanId, cleanTag, 0, 0, 0, false, List.of());
+            return observeExposedBlockPalette(level, center, Math.min(radius, 12), Math.min(vRadius, 8), limit, dimensionId);
         }
 
         Block exactBlock = null;
+        String exactBlockId = null;
         if (!normId.isEmpty()) {
             ResourceLocation rl = ResourceLocation.tryParse(normId);
             if (rl == null || !ForgeRegistries.BLOCKS.containsKey(rl)) {
                 return new BlockScanResult(center, radius, vRadius, dimensionId, cleanId, cleanTag, 0, 0, 0, false, List.of());
             }
             exactBlock = ForgeRegistries.BLOCKS.getValue(rl);
+            exactBlockId = rl.toString();
         }
-        Set<Block> tagAllowed = normTag.isEmpty() ? null : collectTaggedObjects(ForgeRegistries.BLOCKS, normTag);
+        Set<Block> tagAllowed = null;
+        if (!normTag.isEmpty()) {
+            MinecraftServer server = level.getServer();
+            tagAllowed = server != null
+                ? staticIndexFor(server).blockTagObjects(normTag)
+                : collectTaggedObjects(ForgeRegistries.BLOCKS, normTag);
+        }
         if (tagAllowed != null && tagAllowed.isEmpty()) {
             return new BlockScanResult(center, radius, vRadius, dimensionId, cleanId, cleanTag, 0, 0, 0, false, List.of());
         }
 
-        int minY = Math.max(level.getMinBuildHeight(), center.y() - vRadius);
-        int maxY = Math.min(level.getMaxBuildHeight() - 1, center.y() + vRadius);
-        int minCx = (center.x() - radius) >> 4;
-        int maxCx = (center.x() + radius) >> 4;
-        int minCz = (center.z() - radius) >> 4;
-        int maxCz = (center.z() + radius) >> 4;
+        final Block targetExactBlock = exactBlock;
+        final String targetExactBlockId = exactBlockId;
+        final Set<Block> targetTagAllowed = tagAllowed;
+        final boolean disjointFilters = targetExactBlock != null
+            && targetTagAllowed != null
+            && !targetTagAllowed.contains(targetExactBlock);
+        final Predicate<BlockState> sectionPred;
+        if (disjointFilters) {
+            sectionPred = s -> false;
+        } else if (targetExactBlock != null) {
+            sectionPred = s -> !s.isAir() && s.getBlock() == targetExactBlock;
+        } else {
+            sectionPred = s -> !s.isAir() && targetTagAllowed.contains(s.getBlock());
+        }
+
+        AccessPolicy.DimensionModifySnapshot modifySnapshot = accessPolicy.snapshotModifyForDimension(dimensionId);
+        boolean noProtections = modifySnapshot.isEmpty();
+        Map<Block, String> blockIdCache = targetExactBlock == null ? new IdentityHashMap<>() : null;
+
+        LoadedChunkCache<LevelChunk> chunkCache = LoadedChunkCache.forLevel(level);
+        BlockScanGrid<LevelChunk, LevelChunkSection> liveGrid = new BlockScanGrid<>() {
+            @Nullable private Block lastMatchedBlock = null;
+
+            @Override
+            public int minBuildHeight() {
+                return level.getMinBuildHeight();
+            }
+
+            @Override
+            public int maxBuildHeight() {
+                return level.getMaxBuildHeight();
+            }
+
+            @Override
+            @Nullable
+            public LevelChunk getLoadedChunk(int cx, int cz) {
+                return chunkCache.getLoadedChunk(cx, cz);
+            }
+
+            @Override
+            public int sectionCount(LevelChunk chunk) {
+                return chunk.getSections().length;
+            }
+
+            @Override
+            public int sectionIndex(LevelChunk chunk, int y) {
+                return chunk.getSectionIndex(y);
+            }
+
+            @Override
+            public int sectionBaseY(LevelChunk chunk, int sectionIndex) {
+                return chunk.getSectionYFromSectionIndex(sectionIndex) << 4;
+            }
+
+            @Override
+            @Nullable
+            public LevelChunkSection getSection(LevelChunk chunk, int sectionIndex) {
+                LevelChunkSection[] sections = chunk.getSections();
+                return (sectionIndex >= 0 && sectionIndex < sections.length) ? sections[sectionIndex] : null;
+            }
+
+            @Override
+            public boolean isSectionSkipped(LevelChunkSection section) {
+                return disjointFilters || section.hasOnlyAir() || !section.maybeHas(sectionPred);
+            }
+
+            @Override
+            @Nullable
+            public String matchingBlockIdAt(LevelChunkSection section, int localX, int localY, int localZ) {
+                BlockState state = section.getBlockState(localX, localY, localZ);
+                if (state.isAir()) {
+                    return null;
+                }
+                Block block = state.getBlock();
+                if (targetExactBlock != null) {
+                    if (block != targetExactBlock) {
+                        return null;
+                    }
+                    if (targetTagAllowed != null && !targetTagAllowed.contains(block)) {
+                        return null;
+                    }
+                    lastMatchedBlock = block;
+                    return targetExactBlockId;
+                }
+                if (targetTagAllowed != null && !targetTagAllowed.contains(block)) {
+                    return null;
+                }
+                lastMatchedBlock = block;
+                return blockIdCache.computeIfAbsent(block, WorldObservation::blockIdOfBlock);
+            }
+
+            @Override
+            public boolean isProtected(int x, int y, int z, String blockId) {
+                if (modifySnapshot.isProtected(x, y, z)) {
+                    return true;
+                }
+                if (lastMatchedBlock instanceof ChestBlock) {
+                    return accessPolicy.checkContainerAccess(level, new BlockPosDto(x, y, z))
+                        != AccessPolicy.ContainerAccess.ALLOWED;
+                }
+                return false;
+            }
+
+            @Override
+            public boolean hasNoProtections() {
+                return noProtections;
+            }
+        };
+
+        return scanBlocksWithGrid(
+            liveGrid, center, radius, vRadius, dimensionId, cleanId, cleanTag, limit
+        );
+    }
+
+    public static <C, S> BlockScanResult scanBlocksWithGrid(
+        BlockScanGrid<C, S> grid,
+        BlockPosDto center,
+        int radius,
+        int vRadius,
+        String dimensionId,
+        @Nullable String cleanId,
+        @Nullable String cleanTag,
+        int limit
+    ) {
+        int safeRadius = Math.max(0, radius);
+        int safeVRadius = Math.max(0, vRadius);
+        int safeLimit = Math.max(1, limit);
+        int minY = Math.max(grid.minBuildHeight(), center.y() - safeVRadius);
+        int maxY = Math.min(grid.maxBuildHeight() - 1, center.y() + safeVRadius);
+        int minCx = (center.x() - safeRadius) >> 4;
+        int maxCx = (center.x() + safeRadius) >> 4;
+        int minCz = (center.z() - safeRadius) >> 4;
+        int maxCz = (center.z() + safeRadius) >> 4;
+
+        List<ChunkScanTarget> targets = new ArrayList<>((maxCx - minCx + 1) * (maxCz - minCz + 1));
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            int x0 = Math.max(center.x() - safeRadius, cx << 4);
+            int x1 = Math.min(center.x() + safeRadius, (cx << 4) + 15);
+            long minDx = minAxisDist(center.x(), x0, x1);
+            long minDx2 = minDx * minDx;
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                int z0 = Math.max(center.z() - safeRadius, cz << 4);
+                int z1 = Math.min(center.z() + safeRadius, (cz << 4) + 15);
+                long minDz = minAxisDist(center.z(), z0, z1);
+                targets.add(new ChunkScanTarget(cx, cz, x0, x1, z0, z1, minDx2 + minDz * minDz));
+            }
+        }
+        targets.sort(Comparator.comparingLong(ChunkScanTarget::minHorizDistSq)
+            .thenComparingInt(ChunkScanTarget::cx)
+            .thenComparingInt(ChunkScanTarget::cz));
 
         Comparator<BlockScanEntry> farthestFirst = Comparator
             .comparingDouble(BlockScanEntry::distance).reversed()
             .thenComparing(Comparator.comparingInt((BlockScanEntry e) -> e.pos().x()).reversed())
             .thenComparing(Comparator.comparingInt((BlockScanEntry e) -> e.pos().y()).reversed())
             .thenComparing(Comparator.comparingInt((BlockScanEntry e) -> e.pos().z()).reversed());
-        PriorityQueue<BlockScanEntry> topClosest = new PriorityQueue<>(limit + 1, farthestFirst);
+        PriorityQueue<BlockScanEntry> topClosest = new PriorityQueue<>(safeLimit + 1, farthestFirst);
 
         int scannedChunks = 0;
         int skippedUnloadedChunks = 0;
         int skippedProtected = 0;
         boolean truncated = false;
-        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+        long worstDistSq = Long.MAX_VALUE;
+        boolean noProtections = grid.hasNoProtections();
+
+        for (ChunkScanTarget target : targets) {
+            C chunk = grid.getLoadedChunk(target.cx(), target.cz());
+            if (chunk == null) {
+                skippedUnloadedChunks++;
+                continue;
+            }
+            scannedChunks++;
+            if (minY > maxY) {
+                continue;
+            }
+            // Only prune farther chunks when truncation is already established and skippedProtected is guaranteed 0.
+            if (truncated && topClosest.size() >= safeLimit && noProtections
+                && minBoxDistSq(center, target.x0(), target.x1(), minY, maxY, target.z0(), target.z1()) > worstDistSq) {
+                continue;
+            }
+
+            int secCount = grid.sectionCount(chunk);
+            if (secCount <= 0) {
+                continue;
+            }
+            int sLo = Math.max(0, grid.sectionIndex(chunk, minY));
+            int sHi = Math.min(secCount - 1, grid.sectionIndex(chunk, maxY));
+            if (sLo > sHi) {
+                continue;
+            }
+            int centerSec = Math.max(sLo, Math.min(sHi, grid.sectionIndex(chunk, center.y())));
+            int maxSecOff = Math.max(centerSec - sLo, sHi - centerSec);
+
+            for (int off = 0; off <= maxSecOff; off++) {
+                for (int dir = 0; dir < 2; dir++) {
+                    if (off == 0 && dir == 1) {
+                        continue;
+                    }
+                    int secIdx = dir == 0 ? (centerSec - off) : (centerSec + off);
+                    if (secIdx < sLo || secIdx > sHi) {
+                        continue;
+                    }
+                    int secBaseY = grid.sectionBaseY(chunk, secIdx);
+                    int sy0 = Math.max(minY, secBaseY);
+                    int sy1 = Math.min(maxY, secBaseY + 15);
+                    if (sy0 > sy1) {
+                        continue;
+                    }
+                    if (truncated && topClosest.size() >= safeLimit && noProtections
+                        && minBoxDistSq(center, target.x0(), target.x1(), sy0, sy1, target.z0(), target.z1()) > worstDistSq) {
+                        continue;
+                    }
+                    S section = grid.getSection(chunk, secIdx);
+                    if (section == null || grid.isSectionSkipped(section)) {
+                        continue;
+                    }
+
+                    for (int y = sy0; y <= sy1; y++) {
+                        int ly = y & 15;
+                        long dy = (long) y - center.y();
+                        long dy2 = dy * dy;
+                        for (int z = target.z0(); z <= target.z1(); z++) {
+                            int lz = z & 15;
+                            long dz = (long) z - center.z();
+                            long dyz2 = dy2 + dz * dz;
+                            for (int x = target.x0(); x <= target.x1(); x++) {
+                                String blockId = grid.matchingBlockIdAt(section, x & 15, ly, lz);
+                                if (blockId == null) {
+                                    continue;
+                                }
+                                if (!noProtections && grid.isProtected(x, y, z, blockId)) {
+                                    skippedProtected++;
+                                    continue;
+                                }
+                                long dx = (long) x - center.x();
+                                long distSq = dyz2 + dx * dx;
+                                if (topClosest.size() >= safeLimit && distSq > worstDistSq) {
+                                    truncated = true;
+                                    continue;
+                                }
+                                BlockPosDto dto = new BlockPosDto(x, y, z);
+                                double dist = Math.sqrt((double) distSq);
+                                BlockScanEntry entry = new BlockScanEntry(dto, blockId, dimensionId, dist);
+                                if (topClosest.size() < safeLimit) {
+                                    topClosest.add(entry);
+                                    if (topClosest.size() == safeLimit) {
+                                        worstDistSq = distSqBetween(topClosest.peek().pos(), center);
+                                    }
+                                } else if (farthestFirst.compare(entry, topClosest.peek()) > 0) {
+                                    topClosest.poll();
+                                    topClosest.add(entry);
+                                    worstDistSq = distSqBetween(topClosest.peek().pos(), center);
+                                    truncated = true;
+                                } else {
+                                    truncated = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        List<BlockScanEntry> sorted = new ArrayList<>(topClosest);
+        sorted.sort(farthestFirst.reversed());
+        return new BlockScanResult(
+            center, safeRadius, safeVRadius, dimensionId, cleanId, cleanTag,
+            scannedChunks, skippedUnloadedChunks, skippedProtected, truncated, List.copyOf(sorted)
+        );
+    }
+
+    private static long minAxisDist(int coord, int min, int max) {
+        if (coord < min) return (long) min - coord;
+        if (coord > max) return (long) coord - max;
+        return 0L;
+    }
+
+    private static long minBoxDistSq(BlockPosDto center, int x0, int x1, int y0, int y1, int z0, int z1) {
+        long dx = minAxisDist(center.x(), x0, x1);
+        long dy = minAxisDist(center.y(), y0, y1);
+        long dz = minAxisDist(center.z(), z0, z1);
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    private static long distSqBetween(BlockPosDto a, BlockPosDto b) {
+        long dx = (long) a.x() - b.x();
+        long dy = (long) a.y() - b.y();
+        long dz = (long) a.z() - b.z();
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    private BlockScanResult observeExposedBlockPalette(
+        ServerLevel level,
+        BlockPosDto center,
+        int radius,
+        int vRadius,
+        int limit,
+        String dimensionId
+    ) {
+        int minBuildY = level.getMinBuildHeight();
+        int maxBuildY = level.getMaxBuildHeight() - 1;
+        int minY = Math.max(minBuildY, center.y() - vRadius);
+        int maxY = Math.min(maxBuildY, center.y() + vRadius);
+        int minCx = (center.x() - radius) >> 4;
+        int maxCx = (center.x() + radius) >> 4;
+        int minCz = (center.z() - radius) >> 4;
+        int maxCz = (center.z() + radius) >> 4;
+
+        int scannedChunks = 0;
+        int skippedUnloadedChunks = 0;
+        int skippedProtected = 0;
+        Map<String, int[]> countsById = new HashMap<>();
+        Map<String, BlockScanEntry> nearestById = new HashMap<>();
+        Map<Block, String> blockIdCache = new IdentityHashMap<>();
+        AccessPolicy.DimensionModifySnapshot modifySnapshot = accessPolicy.snapshotModifyForDimension(dimensionId);
+        boolean noProtections = modifySnapshot.isEmpty();
 
         for (int cx = minCx; cx <= maxCx; cx++) {
             for (int cz = minCz; cz <= maxCz; cz++) {
@@ -890,44 +1636,75 @@ public final class WorldObservation {
                     continue;
                 }
                 scannedChunks++;
-
+                if (minY > maxY) {
+                    continue;
+                }
                 int x0 = Math.max(center.x() - radius, cx << 4);
                 int x1 = Math.min(center.x() + radius, (cx << 4) + 15);
                 int z0 = Math.max(center.z() - radius, cz << 4);
                 int z1 = Math.min(center.z() + radius, (cz << 4) + 15);
 
-                for (int x = x0; x <= x1; x++) {
-                    for (int z = z0; z <= z1; z++) {
-                        for (int y = minY; y <= maxY; y++) {
-                            cursor.set(x, y, z);
-                            BlockState state = chunk.getBlockState(cursor);
-                            if (state.isAir()) {
-                                continue;
-                            }
-                            Block block = state.getBlock();
-                            if (exactBlock != null && block != exactBlock) {
-                                continue;
-                            }
-                            if (tagAllowed != null && !tagAllowed.contains(block)) {
-                                continue;
-                            }
-                            BlockPosDto dto = new BlockPosDto(x, y, z);
-                            if (accessPolicy.isBlockProtectedForModify(dimensionId, dto)
-                                || (block instanceof ChestBlock
-                                    && accessPolicy.checkContainerAccess(level, dto) != AccessPolicy.ContainerAccess.ALLOWED)) {
-                                skippedProtected++;
-                                continue;
-                            }
-                            double dist = dto.distanceTo(center.x() + 0.5, center.y() + 0.5, center.z() + 0.5);
-                            BlockScanEntry entry = new BlockScanEntry(dto, blockIdOf(state), dimensionId, dist);
-                            if (topClosest.size() < limit) {
-                                topClosest.add(entry);
-                            } else if (farthestFirst.compare(entry, topClosest.peek()) > 0) {
-                                topClosest.poll();
-                                topClosest.add(entry);
-                                truncated = true;
-                            } else {
-                                truncated = true;
+                LevelChunkSection[] sections = chunk.getSections();
+                if (sections.length == 0) {
+                    continue;
+                }
+                int sLo = Math.max(0, chunk.getSectionIndex(minY));
+                int sHi = Math.min(sections.length - 1, chunk.getSectionIndex(maxY));
+                if (sLo > sHi) {
+                    continue;
+                }
+
+                // Lazily resolve already-loaded cardinal neighbor chunks only if boundary blocks are inspected.
+                LevelChunk[] cardinalNeighbors = new LevelChunk[4];
+                boolean[] cardinalResolved = new boolean[4];
+
+                for (int secIdx = sLo; secIdx <= sHi; secIdx++) {
+                    LevelChunkSection section = sections[secIdx];
+                    if (section == null || section.hasOnlyAir() || !section.maybeHas(WorldObservation::isPaletteCandidateState)) {
+                        continue;
+                    }
+                    int secBaseY = chunk.getSectionYFromSectionIndex(secIdx) << 4;
+                    int sy0 = Math.max(minY, secBaseY);
+                    int sy1 = Math.min(maxY, secBaseY + 15);
+                    for (int y = sy0; y <= sy1; y++) {
+                        int ly = y & 15;
+                        long dy = (long) y - center.y();
+                        long dy2 = dy * dy;
+                        for (int z = z0; z <= z1; z++) {
+                            int lz = z & 15;
+                            long dz = (long) z - center.z();
+                            long dyz2 = dy2 + dz * dz;
+                            for (int x = x0; x <= x1; x++) {
+                                int lx = x & 15;
+                                BlockState state = section.getBlockState(lx, ly, lz);
+                                if (!isPaletteCandidateState(state)) {
+                                    continue;
+                                }
+                                if (!isExposedInLoadedChunksFast(
+                                    level, sections, secIdx, section, cx, cz,
+                                    lx, ly, lz, y, minBuildY, maxBuildY,
+                                    cardinalNeighbors, cardinalResolved
+                                )) {
+                                    continue;
+                                }
+                                Block block = state.getBlock();
+                                BlockPosDto dto = new BlockPosDto(x, y, z);
+                                if (!noProtections
+                                    && isPaletteBlockProtected(
+                                        modifySnapshot, x, y, z, block instanceof ChestBlock,
+                                        () -> accessPolicy.checkContainerAccess(level, dto) == AccessPolicy.ContainerAccess.ALLOWED
+                                    )) {
+                                    skippedProtected++;
+                                    continue;
+                                }
+                                String blockId = blockIdCache.computeIfAbsent(block, WorldObservation::blockIdOfBlock);
+                                long dx = (long) x - center.x();
+                                double dist = Math.sqrt((double) (dyz2 + dx * dx));
+                                countsById.computeIfAbsent(blockId, k -> new int[1])[0]++;
+                                BlockScanEntry prev = nearestById.get(blockId);
+                                if (prev == null || isCloserEntry(dto, dist, prev)) {
+                                    nearestById.put(blockId, new BlockScanEntry(dto, blockId, dimensionId, dist));
+                                }
                             }
                         }
                     }
@@ -935,12 +1712,162 @@ public final class WorldObservation {
             }
         }
 
-        List<BlockScanEntry> sorted = new ArrayList<>(topClosest);
-        sorted.sort(farthestFirst.reversed());
+        List<BlockPaletteEntry> allPalette = new ArrayList<>(nearestById.size());
+        for (Map.Entry<String, BlockScanEntry> entry : nearestById.entrySet()) {
+            String blockId = entry.getKey();
+            BlockScanEntry nearest = entry.getValue();
+            int count = countsById.get(blockId)[0];
+            allPalette.add(new BlockPaletteEntry(blockId, count, nearest.pos(), nearest.distance()));
+        }
+        allPalette.sort(Comparator.comparingDouble(BlockPaletteEntry::nearestDistance)
+            .thenComparing(BlockPaletteEntry::blockId));
+        boolean truncated = allPalette.size() > limit;
+        List<BlockPaletteEntry> cappedPalette = truncated ? List.copyOf(allPalette.subList(0, limit)) : List.copyOf(allPalette);
+        List<BlockScanEntry> representatives = new ArrayList<>(cappedPalette.size());
+        for (BlockPaletteEntry pe : cappedPalette) {
+            representatives.add(new BlockScanEntry(pe.nearestPos(), pe.blockId(), dimensionId, pe.nearestDistance()));
+        }
         return new BlockScanResult(
-            center, radius, vRadius, dimensionId, cleanId, cleanTag,
-            scannedChunks, skippedUnloadedChunks, skippedProtected, truncated, List.copyOf(sorted)
+            center, radius, vRadius, dimensionId, null, null,
+            scannedChunks, skippedUnloadedChunks, skippedProtected, truncated,
+            List.copyOf(representatives), cappedPalette
         );
+    }
+
+    static boolean isPaletteBlockProtected(
+        @Nullable AccessPolicy.DimensionModifySnapshot modifySnapshot,
+        int x,
+        int y,
+        int z,
+        boolean isChestBlock,
+        @Nullable BooleanSupplier containerAccessAllowed
+    ) {
+        if (modifySnapshot == null || modifySnapshot.isEmpty()) {
+            return false;
+        }
+        if (modifySnapshot.isProtected(x, y, z)) {
+            return true;
+        }
+        return isChestBlock && containerAccessAllowed != null && !containerAccessAllowed.getAsBoolean();
+    }
+
+    private static boolean isPaletteCandidateState(BlockState state) {
+        return !state.isAir() && !isPaletteBackgroundBlock(state);
+    }
+
+    private static boolean isCloserEntry(BlockPosDto pos, double dist, BlockScanEntry prev) {
+        int cmp = Double.compare(dist, prev.distance());
+        if (cmp != 0) return cmp < 0;
+        if (pos.x() != prev.pos().x()) return pos.x() < prev.pos().x();
+        if (pos.y() != prev.pos().y()) return pos.y() < prev.pos().y();
+        return pos.z() < prev.pos().z();
+    }
+
+    private static boolean isPaletteBackgroundBlock(BlockState state) {
+        return state.is(BlockTags.BASE_STONE_OVERWORLD)
+            || state.is(BlockTags.BASE_STONE_NETHER)
+            || state.is(Blocks.END_STONE)
+            || state.is(Blocks.BEDROCK)
+            || state.is(Blocks.DIRT);
+    }
+
+    private static boolean isExposedInLoadedChunksFast(
+        ServerLevel level,
+        LevelChunkSection[] homeSections,
+        int secIdx,
+        LevelChunkSection homeSection,
+        int homeCx,
+        int homeCz,
+        int lx,
+        int ly,
+        int lz,
+        int y,
+        int minBuildY,
+        int maxBuildY,
+        LevelChunk[] cardinalNeighbors,
+        boolean[] cardinalResolved
+    ) {
+        if (y + 1 <= maxBuildY) {
+            if (ly < 15) {
+                BlockState ns = homeSection.getBlockState(lx, ly + 1, lz);
+                if (ns.isAir() || !ns.canOcclude()) return true;
+            } else if (secIdx + 1 < homeSections.length) {
+                LevelChunkSection up = homeSections[secIdx + 1];
+                if (up == null || up.hasOnlyAir()) return true;
+                BlockState ns = up.getBlockState(lx, 0, lz);
+                if (ns.isAir() || !ns.canOcclude()) return true;
+            }
+        }
+        if (y - 1 >= minBuildY) {
+            if (ly > 0) {
+                BlockState ns = homeSection.getBlockState(lx, ly - 1, lz);
+                if (ns.isAir() || !ns.canOcclude()) return true;
+            } else if (secIdx - 1 >= 0) {
+                LevelChunkSection down = homeSections[secIdx - 1];
+                if (down == null || down.hasOnlyAir()) return true;
+                BlockState ns = down.getBlockState(lx, 15, lz);
+                if (ns.isAir() || !ns.canOcclude()) return true;
+            }
+        }
+        if (lx > 0) {
+            BlockState ns = homeSection.getBlockState(lx - 1, ly, lz);
+            if (ns.isAir() || !ns.canOcclude()) return true;
+        } else if (isNeighborSectionCellExposed(level, cardinalNeighbors, cardinalResolved, 0, homeCx - 1, homeCz, secIdx, 15, ly, lz)) {
+            return true;
+        }
+        if (lx < 15) {
+            BlockState ns = homeSection.getBlockState(lx + 1, ly, lz);
+            if (ns.isAir() || !ns.canOcclude()) return true;
+        } else if (isNeighborSectionCellExposed(level, cardinalNeighbors, cardinalResolved, 1, homeCx + 1, homeCz, secIdx, 0, ly, lz)) {
+            return true;
+        }
+        if (lz > 0) {
+            BlockState ns = homeSection.getBlockState(lx, ly, lz - 1);
+            if (ns.isAir() || !ns.canOcclude()) return true;
+        } else if (isNeighborSectionCellExposed(level, cardinalNeighbors, cardinalResolved, 2, homeCx, homeCz - 1, secIdx, lx, ly, 15)) {
+            return true;
+        }
+        if (lz < 15) {
+            BlockState ns = homeSection.getBlockState(lx, ly, lz + 1);
+            if (ns.isAir() || !ns.canOcclude()) return true;
+        } else if (isNeighborSectionCellExposed(level, cardinalNeighbors, cardinalResolved, 3, homeCx, homeCz + 1, secIdx, lx, ly, 0)) {
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isNeighborSectionCellExposed(
+        ServerLevel level,
+        LevelChunk[] cardinalNeighbors,
+        boolean[] cardinalResolved,
+        int dirIdx,
+        int ncx,
+        int ncz,
+        int secIdx,
+        int nlx,
+        int nly,
+        int nlz
+    ) {
+        if (!cardinalResolved[dirIdx]) {
+            cardinalResolved[dirIdx] = true;
+            cardinalNeighbors[dirIdx] = level.getChunkSource().hasChunk(ncx, ncz)
+                ? level.getChunkSource().getChunkNow(ncx, ncz)
+                : null;
+        }
+        LevelChunk neighborChunk = cardinalNeighbors[dirIdx];
+        if (neighborChunk == null) {
+            return false;
+        }
+        LevelChunkSection[] nSections = neighborChunk.getSections();
+        if (secIdx < 0 || secIdx >= nSections.length) {
+            return false;
+        }
+        LevelChunkSection nSection = nSections[secIdx];
+        if (nSection == null || nSection.hasOnlyAir()) {
+            return true;
+        }
+        BlockState ns = nSection.getBlockState(nlx, nly, nlz);
+        return ns.isAir() || !ns.canOcclude();
     }
 
     /**
@@ -1156,9 +2083,9 @@ public final class WorldObservation {
 
         return switch (normKind) {
             case "items" -> observeItemsCatalog(server, normQuery, normMod, normTag, full, normDetail, clampedLimit, clampedOffset);
-            case "blocks" -> observeBlocksCatalog(normQuery, normMod, normTag, full, normDetail, clampedLimit, clampedOffset);
+            case "blocks" -> observeBlocksCatalog(server, normQuery, normMod, normTag, full, normDetail, clampedLimit, clampedOffset);
             case "recipes" -> observeRecipesCatalog(server, normQuery, normMod, normTag, full, normDetail, clampedLimit, clampedOffset);
-            case "tags" -> observeTagsCatalog(normQuery, normMod, normTag, full, normDetail, clampedLimit, clampedOffset);
+            case "tags" -> observeTagsCatalog(server, normQuery, normMod, normTag, full, normDetail, clampedLimit, clampedOffset);
             default -> throw new IllegalArgumentException("Unsupported catalog kind: " + kind);
         };
     }
@@ -1173,41 +2100,36 @@ public final class WorldObservation {
         int limit,
         int offset
     ) {
-        Set<Item> tagAllowed = normTag.isEmpty() ? null : collectTaggedObjects(ForgeRegistries.ITEMS, normTag);
-        List<Map.Entry<String, Item>> matched = new ArrayList<>();
-        for (Map.Entry<net.minecraft.resources.ResourceKey<Item>, Item> e : ForgeRegistries.ITEMS.getEntries()) {
-            ResourceLocation rl = e.getKey().location();
-            String id = rl.toString();
-            Item item = e.getValue();
-            if (!matchesCatalogFilter(id, rl.getNamespace(), normQuery, normMod)) continue;
-            if (tagAllowed != null && !tagAllowed.contains(item)) continue;
-            matched.add(Map.entry(id, item));
-        }
-        matched.sort(Map.Entry.comparingByKey());
-
-        List<Map.Entry<String, Item>> page = slicePage(matched, offset, limit);
-        Map<String, List<String>> recipeOutputs = new HashMap<>();
-        Map<String, List<String>> recipeInputs = new HashMap<>();
-        if (full && !page.isEmpty()) {
-            Set<String> pageIds = new HashSet<>(page.size());
-            for (var entry : page) {
-                pageIds.add(entry.getKey());
+        StaticIndexEpoch epoch = staticIndexFor(server);
+        List<IndexedItem> allItems = epoch.sortedItems();
+        Set<Item> tagAllowed = normTag.isEmpty() ? null : epoch.itemTagObjects(normTag);
+        List<IndexedItem> matched;
+        if (normQuery.isEmpty() && normMod.isEmpty() && tagAllowed == null) {
+            matched = allItems;
+        } else {
+            matched = new ArrayList<>();
+            for (IndexedItem entry : allItems) {
+                if (!matchesPreLoweredFilter(entry.idLower(), entry.namespaceLower(), normQuery, normMod)) continue;
+                if (tagAllowed != null && !tagAllowed.contains(entry.item())) continue;
+                matched.add(entry);
             }
-            indexRecipesForItems(server, pageIds, recipeOutputs, recipeInputs);
         }
+
+        List<IndexedItem> page = slicePage(matched, offset, limit);
+        ItemRecipeRefs recipeRefs = (full && !page.isEmpty()) ? epoch.itemRecipeRefs() : null;
 
         List<Map<String, Object>> out = new ArrayList<>(page.size());
-        for (var entry : page) {
-            String id = entry.getKey();
-            Item item = entry.getValue();
+        for (IndexedItem entry : page) {
+            String id = entry.id();
+            Item item = entry.item();
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("id", id);
-            m.put("max_stack_size", item.getMaxStackSize());
+            m.put("max_stack_size", entry.maxStackSize());
             if (full) {
-                m.put("max_damage", item.getMaxDamage());
+                m.put("max_damage", entry.maxDamage());
                 m.put("tags", tagsForItem(item, MAX_TAGS_PER_ENTRY));
-                m.put("recipe_outputs", recipeOutputs.getOrDefault(id, List.of()));
-                m.put("recipe_inputs", recipeInputs.getOrDefault(id, List.of()));
+                m.put("recipe_outputs", recipeRefs.outputsByItem().getOrDefault(id, List.of()));
+                m.put("recipe_inputs", recipeRefs.inputsByItem().getOrDefault(id, List.of()));
             }
             out.add(m);
         }
@@ -1215,6 +2137,7 @@ public final class WorldObservation {
     }
 
     private CatalogObservation observeBlocksCatalog(
+        MinecraftServer server,
         String normQuery,
         String normMod,
         String normTag,
@@ -1223,24 +2146,27 @@ public final class WorldObservation {
         int limit,
         int offset
     ) {
-        Set<Block> tagAllowed = normTag.isEmpty() ? null : collectTaggedObjects(ForgeRegistries.BLOCKS, normTag);
-        List<Map.Entry<String, Block>> matched = new ArrayList<>();
-        for (Map.Entry<net.minecraft.resources.ResourceKey<Block>, Block> e : ForgeRegistries.BLOCKS.getEntries()) {
-            ResourceLocation rl = e.getKey().location();
-            String id = rl.toString();
-            Block block = e.getValue();
-            if (!matchesCatalogFilter(id, rl.getNamespace(), normQuery, normMod)) continue;
-            if (tagAllowed != null && !tagAllowed.contains(block)) continue;
-            matched.add(Map.entry(id, block));
+        StaticIndexEpoch epoch = staticIndexFor(server);
+        List<IndexedBlock> allBlocks = epoch.sortedBlocks();
+        Set<Block> tagAllowed = normTag.isEmpty() ? null : epoch.blockTagObjects(normTag);
+        List<IndexedBlock> matched;
+        if (normQuery.isEmpty() && normMod.isEmpty() && tagAllowed == null) {
+            matched = allBlocks;
+        } else {
+            matched = new ArrayList<>();
+            for (IndexedBlock entry : allBlocks) {
+                if (!matchesPreLoweredFilter(entry.idLower(), entry.namespaceLower(), normQuery, normMod)) continue;
+                if (tagAllowed != null && !tagAllowed.contains(entry.block())) continue;
+                matched.add(entry);
+            }
         }
-        matched.sort(Map.Entry.comparingByKey());
 
-        List<Map.Entry<String, Block>> page = slicePage(matched, offset, limit);
+        List<IndexedBlock> page = slicePage(matched, offset, limit);
         List<Map<String, Object>> out = new ArrayList<>(page.size());
-        for (var entry : page) {
-            Block block = entry.getValue();
+        for (IndexedBlock entry : page) {
+            Block block = entry.block();
             Map<String, Object> m = new LinkedHashMap<>();
-            m.put("id", entry.getKey());
+            m.put("id", entry.id());
             if (full) {
                 Item asItem = block.asItem();
                 if (asItem != Items.AIR) {
@@ -1267,48 +2193,43 @@ public final class WorldObservation {
         int limit,
         int offset
     ) {
-        RegistryAccess registryAccess = server.registryAccess();
-        Set<Item> tagAllowed = normTag.isEmpty() ? null : collectTaggedObjects(ForgeRegistries.ITEMS, normTag);
-        List<Recipe<?>> matched = new ArrayList<>();
-        for (Recipe<?> recipe : server.getRecipeManager().getRecipes()) {
-            ItemStack out = recipe.getResultItem(registryAccess);
-            if (out.isEmpty()) continue;
-            ResourceLocation rid = recipe.getId();
-            String recipeId = rid.toString();
-            String outId = PacketEvidenceBus.itemIdOf(out);
-            ResourceLocation outRl = ForgeRegistries.ITEMS.getKey(out.getItem());
-            String outNs = outRl == null ? "" : outRl.getNamespace();
-
-            if (!normQuery.isEmpty()
-                && !recipeId.toLowerCase(Locale.ROOT).contains(normQuery)
-                && !outId.toLowerCase(Locale.ROOT).contains(normQuery)) {
-                continue;
+        StaticIndexEpoch epoch = staticIndexFor(server);
+        List<IndexedRecipe> allRecipes = epoch.recipes().sortedCatalogEntries();
+        Set<Item> tagAllowed = normTag.isEmpty() ? null : epoch.itemTagObjects(normTag);
+        List<IndexedRecipe> matched;
+        if (normQuery.isEmpty() && normMod.isEmpty() && tagAllowed == null) {
+            matched = allRecipes;
+        } else {
+            matched = new ArrayList<>();
+            for (IndexedRecipe entry : allRecipes) {
+                if (!normQuery.isEmpty()
+                    && !entry.recipeIdLower().contains(normQuery)
+                    && !entry.resultItemIdLower().contains(normQuery)) {
+                    continue;
+                }
+                if (!normMod.isEmpty()
+                    && !normMod.equals(entry.recipeNamespaceLower())
+                    && !normMod.equals(entry.resultNamespaceLower())) {
+                    continue;
+                }
+                if (tagAllowed != null && !recipeMatchesTag(entry.recipe(), entry.resultItem(), tagAllowed)) {
+                    continue;
+                }
+                matched.add(entry);
             }
-            if (!normMod.isEmpty()
-                && !normMod.equals(rid.getNamespace().toLowerCase(Locale.ROOT))
-                && !normMod.equals(outNs.toLowerCase(Locale.ROOT))) {
-                continue;
-            }
-            if (tagAllowed != null && !recipeMatchesTag(recipe, out.getItem(), tagAllowed)) {
-                continue;
-            }
-            matched.add(recipe);
         }
-        matched.sort(Comparator.comparing(r -> r.getId().toString()));
 
-        List<Recipe<?>> page = slicePage(matched, offset, limit);
+        List<IndexedRecipe> page = slicePage(matched, offset, limit);
         List<Map<String, Object>> out = new ArrayList<>(page.size());
-        for (Recipe<?> recipe : page) {
-            ItemStack res = recipe.getResultItem(registryAccess);
-            var typeKey = ForgeRegistries.RECIPE_TYPES.getKey(recipe.getType());
+        for (IndexedRecipe entry : page) {
             Map<String, Object> m = new LinkedHashMap<>();
-            m.put("recipe_id", recipe.getId().toString());
-            m.put("type", typeKey == null ? "unknown" : typeKey.toString());
-            m.put("result_item_id", PacketEvidenceBus.itemIdOf(res));
-            m.put("result_count", res.getCount());
+            m.put("recipe_id", entry.recipeId());
+            m.put("type", entry.typeId());
+            m.put("result_item_id", entry.resultItemId());
+            m.put("result_count", entry.resultCount());
             if (full) {
                 List<List<String>> inputs = new ArrayList<>();
-                for (Ingredient ing : recipe.getIngredients()) {
+                for (Ingredient ing : entry.recipe().getIngredients()) {
                     if (inputs.size() >= MAX_RECIPE_INPUTS) break;
                     if (ing.isEmpty()) continue;
                     List<String> opts = new ArrayList<>();
@@ -1331,6 +2252,7 @@ public final class WorldObservation {
     }
 
     private CatalogObservation observeTagsCatalog(
+        MinecraftServer server,
         String normQuery,
         String normMod,
         String normTag,
@@ -1339,89 +2261,222 @@ public final class WorldObservation {
         int limit,
         int offset
     ) {
-        List<TagEntryCandidate> matched = new ArrayList<>();
-        collectTagCandidates(ForgeRegistries.ITEMS, "item", normQuery, normMod, normTag, full, matched);
-        collectTagCandidates(ForgeRegistries.BLOCKS, "block", normQuery, normMod, normTag, full, matched);
-        matched.sort(Comparator.comparing(TagEntryCandidate::tag).thenComparing(TagEntryCandidate::domain));
+        StaticIndexEpoch epoch = staticIndexFor(server);
+        List<IndexedTag> allTags = epoch.sortedTags();
+        List<IndexedTag> matched;
+        if (normQuery.isEmpty() && normMod.isEmpty() && normTag.isEmpty()) {
+            matched = allTags;
+        } else {
+            matched = new ArrayList<>();
+            for (IndexedTag entry : allTags) {
+                if (!matchesPreLoweredFilter(entry.tagLower(), entry.namespaceLower(), normQuery, normMod)) continue;
+                if (!normTag.isEmpty() && !matchesPreLoweredTagKey(entry.tagLower(), entry.pathLower(), normTag)) continue;
+                matched.add(entry);
+            }
+        }
 
-        List<TagEntryCandidate> page = slicePage(matched, offset, limit);
+        List<IndexedTag> page = slicePage(matched, offset, limit);
         List<Map<String, Object>> out = new ArrayList<>(page.size());
-        for (TagEntryCandidate c : page) {
+        for (IndexedTag c : page) {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("tag", c.tag());
             m.put("domain", c.domain());
             m.put("size", c.size());
             if (full) {
-                m.put("members", c.sampleMembers());
+                m.put("members", epoch.tagSampleMembers(c));
             }
             out.add(m);
         }
         return new CatalogObservation("tags", normDetail, matched.size(), offset, limit, offset + page.size() < matched.size(), List.copyOf(out));
     }
 
-    private static <T> void collectTagCandidates(
-        IForgeRegistry<T> registry,
-        String domain,
-        String normQuery,
-        String normMod,
-        String normTag,
-        boolean full,
-        List<TagEntryCandidate> out
-    ) {
-        ITagManager<T> tagManager = registry.tags();
-        if (tagManager == null) {
-            return;
-        }
-        for (TagKey<T> tagKey : tagManager.getTagNames().toList()) {
-            ResourceLocation rl = tagKey.location();
+    private static List<IndexedItem> buildItemCatalogIndex() {
+        List<IndexedItem> items = new ArrayList<>();
+        for (Map.Entry<net.minecraft.resources.ResourceKey<Item>, Item> e : ForgeRegistries.ITEMS.getEntries()) {
+            ResourceLocation rl = e.getKey().location();
             String id = rl.toString();
-            if (!matchesCatalogFilter(id, rl.getNamespace(), normQuery, normMod)) continue;
-            if (!normTag.isEmpty() && !matchesTagKey(rl, normTag)) continue;
-            ITag<T> tag = tagManager.getTag(tagKey);
-            List<String> members = List.of();
-            if (full) {
-                List<String> collected = new ArrayList<>();
-                for (T val : tag) {
-                    ResourceLocation key = registry.getKey(val);
-                    if (key != null) {
-                        collected.add(key.toString());
-                    }
-                }
-                collected.sort(Comparator.naturalOrder());
-                members = collected.size() > MAX_TAG_MEMBERS
-                    ? List.copyOf(collected.subList(0, MAX_TAG_MEMBERS))
-                    : List.copyOf(collected);
-            }
-            out.add(new TagEntryCandidate(id, domain, tag.size(), members));
+            Item item = e.getValue();
+            items.add(new IndexedItem(
+                id,
+                id.toLowerCase(Locale.ROOT),
+                rl.getNamespace().toLowerCase(Locale.ROOT),
+                item,
+                item.getMaxStackSize(),
+                item.getMaxDamage()
+            ));
         }
+        items.sort(Comparator.comparing(IndexedItem::id));
+        return List.copyOf(items);
     }
 
-    private static void indexRecipesForItems(
-        MinecraftServer server,
-        Set<String> pageItemIds,
-        Map<String, List<String>> outputsByItem,
-        Map<String, List<String>> inputsByItem
-    ) {
-        RegistryAccess registryAccess = server.registryAccess();
-        for (Recipe<?> recipe : server.getRecipeManager().getRecipes()) {
+    private static List<IndexedBlock> buildBlockCatalogIndex() {
+        List<IndexedBlock> blocks = new ArrayList<>();
+        for (Map.Entry<net.minecraft.resources.ResourceKey<Block>, Block> e : ForgeRegistries.BLOCKS.getEntries()) {
+            ResourceLocation rl = e.getKey().location();
+            String id = rl.toString();
+            blocks.add(new IndexedBlock(
+                id,
+                id.toLowerCase(Locale.ROOT),
+                rl.getNamespace().toLowerCase(Locale.ROOT),
+                e.getValue()
+            ));
+        }
+        blocks.sort(Comparator.comparing(IndexedBlock::id));
+        return List.copyOf(blocks);
+    }
+
+    private static RecipeIndex buildRecipeIndex(RecipeManager recipeManager, RegistryAccess registryAccess) {
+        List<RecipeSummary> first64 = new ArrayList<>(64);
+        Map<String, List<RecipeSummary>> byResultMutable = new HashMap<>();
+        Map<String, List<RecipeLookup.OutputIndexEntry>> fullByOutput = new HashMap<>();
+        List<IndexedRecipe> catalogEntries = new ArrayList<>();
+        int ordinal = 0;
+        for (Recipe<?> recipe : recipeManager.getRecipes()) {
+            ItemStack out = recipe.getResultItem(registryAccess);
+            if (out.isEmpty()) continue;
+            ResourceLocation rid = recipe.getId();
+            String recipeId = rid.toString();
+            String outId = PacketEvidenceBus.itemIdOf(out);
+            var typeKey = ForgeRegistries.RECIPE_TYPES.getKey(recipe.getType());
+            String typeId = typeKey == null ? "unknown" : typeKey.toString();
+            int outCount = out.getCount();
+            fullByOutput.computeIfAbsent(outId, k -> new ArrayList<>(4))
+                .add(new RecipeLookup.OutputIndexEntry(
+                    ordinal++, recipe, typeId.toLowerCase(Locale.ROOT), outId, outCount
+                ));
+            RecipeSummary summary = new RecipeSummary(recipeId, typeId, outId, outCount);
+            if (first64.size() < 64) {
+                first64.add(summary);
+            }
+            List<RecipeSummary> bucket = byResultMutable.computeIfAbsent(outId, k -> new ArrayList<>(4));
+            if (bucket.size() < 64) {
+                bucket.add(summary);
+            }
+            ResourceLocation outRl = ForgeRegistries.ITEMS.getKey(out.getItem());
+            String outNs = outRl == null ? "" : outRl.getNamespace().toLowerCase(Locale.ROOT);
+            catalogEntries.add(new IndexedRecipe(
+                recipeId,
+                recipeId.toLowerCase(Locale.ROOT),
+                rid.getNamespace().toLowerCase(Locale.ROOT),
+                typeId,
+                out.getItem(),
+                outId,
+                outId.toLowerCase(Locale.ROOT),
+                outNs,
+                outCount,
+                recipe
+            ));
+        }
+        RecipeLookup.publishOutputIndex(
+            RecipeLookup.OutputIndex.build(recipeManager, registryAccess, fullByOutput)
+        );
+        catalogEntries.sort(Comparator.comparing(IndexedRecipe::recipeId));
+        Map<String, List<RecipeSummary>> byResult = new HashMap<>(byResultMutable.size());
+        for (Map.Entry<String, List<RecipeSummary>> e : byResultMutable.entrySet()) {
+            byResult.put(e.getKey(), List.copyOf(e.getValue()));
+        }
+        return new RecipeIndex(
+            List.copyOf(first64),
+            Collections.unmodifiableMap(byResult),
+            List.copyOf(catalogEntries)
+        );
+    }
+
+    private static ItemRecipeRefs buildItemRecipeRefs(RecipeManager recipeManager, RegistryAccess registryAccess) {
+        Map<String, List<String>> outputsMutable = new HashMap<>();
+        Map<String, List<String>> inputsMutable = new HashMap<>();
+        for (Recipe<?> recipe : recipeManager.getRecipes()) {
             String rid = recipe.getId().toString();
             ItemStack out = recipe.getResultItem(registryAccess);
             if (!out.isEmpty()) {
                 String outId = PacketEvidenceBus.itemIdOf(out);
-                if (pageItemIds.contains(outId)) {
-                    appendBoundedUnique(outputsByItem, outId, rid, MAX_RECIPES_PER_ITEM);
-                }
+                appendBoundedUnique(outputsMutable, outId, rid, MAX_RECIPES_PER_ITEM);
             }
             for (Ingredient ing : recipe.getIngredients()) {
                 if (ing.isEmpty()) continue;
                 for (ItemStack st : ing.getItems()) {
                     String inId = PacketEvidenceBus.itemIdOf(st);
-                    if (pageItemIds.contains(inId)) {
-                        appendBoundedUnique(inputsByItem, inId, rid, MAX_RECIPES_PER_ITEM);
-                    }
+                    appendBoundedUnique(inputsMutable, inId, rid, MAX_RECIPES_PER_ITEM);
                 }
             }
         }
+        Map<String, List<String>> outputs = new HashMap<>(outputsMutable.size());
+        outputsMutable.forEach((k, v) -> outputs.put(k, List.copyOf(v)));
+        Map<String, List<String>> inputs = new HashMap<>(inputsMutable.size());
+        inputsMutable.forEach((k, v) -> inputs.put(k, List.copyOf(v)));
+        return new ItemRecipeRefs(Collections.unmodifiableMap(outputs), Collections.unmodifiableMap(inputs));
+    }
+
+    private static List<IndexedTag> buildTagCatalogIndex() {
+        List<IndexedTag> tags = new ArrayList<>();
+        ITagManager<Item> itemTags = ForgeRegistries.ITEMS.tags();
+        if (itemTags != null) {
+            for (TagKey<Item> tagKey : itemTags.getTagNames().toList()) {
+                ResourceLocation rl = tagKey.location();
+                String id = rl.toString();
+                ITag<Item> tag = itemTags.getTag(tagKey);
+                tags.add(new IndexedTag(
+                    id,
+                    id.toLowerCase(Locale.ROOT),
+                    rl.getNamespace().toLowerCase(Locale.ROOT),
+                    rl.getPath().toLowerCase(Locale.ROOT),
+                    "item",
+                    tag.size(),
+                    tagKey,
+                    null
+                ));
+            }
+        }
+        ITagManager<Block> blockTags = ForgeRegistries.BLOCKS.tags();
+        if (blockTags != null) {
+            for (TagKey<Block> tagKey : blockTags.getTagNames().toList()) {
+                ResourceLocation rl = tagKey.location();
+                String id = rl.toString();
+                ITag<Block> tag = blockTags.getTag(tagKey);
+                tags.add(new IndexedTag(
+                    id,
+                    id.toLowerCase(Locale.ROOT),
+                    rl.getNamespace().toLowerCase(Locale.ROOT),
+                    rl.getPath().toLowerCase(Locale.ROOT),
+                    "block",
+                    tag.size(),
+                    null,
+                    tagKey
+                ));
+            }
+        }
+        tags.sort(Comparator.comparing(IndexedTag::tag).thenComparing(IndexedTag::domain));
+        return List.copyOf(tags);
+    }
+
+    private static <T> List<String> collectTagMemberSample(IForgeRegistry<T> registry, TagKey<T> tagKey) {
+        ITagManager<T> tagManager = registry.tags();
+        if (tagManager == null) {
+            return List.of();
+        }
+        ITag<T> tag = tagManager.getTag(tagKey);
+        List<String> collected = new ArrayList<>();
+        for (T val : tag) {
+            ResourceLocation key = registry.getKey(val);
+            if (key != null) {
+                collected.add(key.toString());
+            }
+        }
+        collected.sort(Comparator.naturalOrder());
+        return collected.size() > MAX_TAG_MEMBERS
+            ? List.copyOf(collected.subList(0, MAX_TAG_MEMBERS))
+            : List.copyOf(collected);
+    }
+
+    private static boolean matchesPreLoweredFilter(String idLower, String namespaceLower, String normQuery, String normMod) {
+        if (!normMod.isEmpty() && !normMod.equals(namespaceLower)) {
+            return false;
+        }
+        return normQuery.isEmpty() || idLower.contains(normQuery);
+    }
+
+    private static boolean matchesPreLoweredTagKey(String tagLower, String pathLower, String normTag) {
+        return normTag.contains(":") ? tagLower.equals(normTag) : pathLower.equals(normTag);
     }
 
     private static void appendBoundedUnique(Map<String, List<String>> map, String key, String value, int max) {
@@ -1783,7 +2838,11 @@ public final class WorldObservation {
     }
 
     public static String blockIdOf(BlockState state) {
-        var key = ForgeRegistries.BLOCKS.getKey(state.getBlock());
+        return blockIdOfBlock(state.getBlock());
+    }
+
+    private static String blockIdOfBlock(Block block) {
+        var key = ForgeRegistries.BLOCKS.getKey(block);
         return key == null ? "minecraft:air" : key.toString();
     }
 }

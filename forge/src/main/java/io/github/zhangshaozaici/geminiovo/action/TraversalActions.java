@@ -1,0 +1,153 @@
+package io.github.zhangshaozaici.geminiovo.action;
+
+import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
+import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
+import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions;
+import io.github.zhangshaozaici.geminiovo.navigation.PathFollower;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.item.*;
+
+/** Only an active, authorized plan can turn a waypoint into a world or inventory write. */
+final class TraversalActions implements PathFollower.Output {
+    private final ActionExecutor owner;
+    private final boolean idle;
+
+    TraversalActions(ActionExecutor owner, boolean idle) {
+        this.owner = owner;
+        this.idle = idle;
+    }
+
+    private boolean allowed(CompanionPlayer player) {
+        return !owner.isStoppedSupplier.getAsBoolean() && player.isAlive() && !player.isRemoved()
+            && (idle ? !owner.hasActiveStep() : owner.hasActiveStep());
+    }
+
+    @Override public void move(CompanionPlayer player, PathFollower.Motion m) {
+        if (!allowed(player)) {
+            if (!idle) owner.abortActiveBreak(player);
+            player.releaseAutonomousMovement();
+            return;
+        }
+        player.setMovementIntent(m.vx(), m.vz(), m.jump(), m.sprint(), m.sneak(),
+            m.climbUp(), m.climbDown(), m.swimUp(), m.yaw(), m.pitch());
+    }
+
+    @Override public void steer(CompanionPlayer player, float forward, boolean left, boolean right, boolean jump, float yaw) {
+        if (allowed(player) && player.isPassenger()) player.setMountedIntent(forward, 0, left, right, jump, false, yaw);
+    }
+
+    @Override public void abortPending(CompanionPlayer player) {
+        if (!idle) {
+            owner.abortActiveBreak(player);
+        }
+    }
+
+    @Override public WorldInteractions.ActionResult perform(CompanionPlayer player, PathFollower.BlockRequest request) {
+        var step = owner.stepState.activeStep;
+        if (idle || step == null || !allowed(player)) {
+            if (!idle) owner.abortActiveBreak(player);
+            return denied("No current write authority");
+        }
+        var level = player.serverLevel();
+        var pos = request.pos();
+        var face = request.face();
+        return switch (request.kind()) {
+            case CLEAR -> {
+                int budget = Math.min(request.budget(), owner.remainingBreakBudgetSupplier.getAsInt());
+                if (!Boolean.TRUE.equals(step.allowClear()) || budget <= 0) {
+                    owner.abortActiveBreak(player);
+                    yield denied("Path clearing not authorized");
+                }
+                WorldInteractions.BreakTickResult tickRes = owner.tickActiveBreak(level, player, pos, face, budget);
+                yield new WorldInteractions.ActionResult(tickRes.status(), tickRes.detail(), null, null);
+            }
+            case SCAFFOLD -> {
+                int budget = Math.min(request.budget(), owner.remainingPlaceBudgetSupplier.getAsInt());
+                if (!owner.allowPlaceForStep(step) || budget <= 0) yield denied("Scaffold not authorized");
+                if (!ensureScaffoldInHotbar(player) || !allowed(player)) yield denied("Cannot safely equip scaffold");
+                yield WorldInteractions.placeBlock(level, player, owner.accessPolicy, pos, face, InteractionHand.MAIN_HAND,
+                    budget, PacketEvidenceBus.itemIdOf(player.getMainHandItem()));
+            }
+            case DOOR -> {
+                InteractionHand hand = WorldInteractions.mayPlaceOrModifyAdjacent(player.getMainHandItem())
+                    ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+                yield WorldInteractions.useBlock(level, player, owner.accessPolicy, pos, face, hand, 0);
+            }
+        };
+    }
+
+    private static WorldInteractions.ActionResult denied(String reason) {
+        return new WorldInteractions.ActionResult(WorldInteractions.Status.PROTECTION_DENIED, reason, null, null);
+    }
+
+    private static boolean isToolOrGear(ItemStack stack) {
+        if (stack.isEmpty()) {
+            return false;
+        }
+        Item item = stack.getItem();
+        return item instanceof TieredItem
+            || item instanceof ProjectileWeaponItem
+            || item instanceof ArmorItem
+            || item instanceof ShieldItem
+            || item instanceof TridentItem;
+    }
+
+    private static boolean isSafeScaffoldStack(ItemStack stack) {
+        return !stack.isEmpty()
+            && stack.getItem() instanceof BlockItem bi
+            && PathFollower.isSafeScaffoldBlock(bi.getBlock());
+    }
+
+    private static boolean ensureScaffoldInHotbar(CompanionPlayer companion) {
+        int slot = PathFollower.findScaffoldHotbarOrInventorySlot(companion);
+        if (slot < 0) {
+            return false;
+        }
+        Inventory inv = companion.getInventory();
+        if (slot <= 8) {
+            if (!isSafeScaffoldStack(inv.getItem(slot))) {
+                return false;
+            }
+            if (!WorldInteractions.selectHotbar(companion, slot).ok()) {
+                return false;
+            }
+            return inv.selected == slot && isSafeScaffoldStack(companion.getMainHandItem());
+        }
+        int targetHotbar = -1;
+        for (int h = 0; h < 9; h++) {
+            if (inv.getItem(h).isEmpty()) {
+                targetHotbar = h;
+                break;
+            }
+        }
+        if (targetHotbar < 0) {
+            for (int h = 0; h < 9; h++) {
+                if (!isToolOrGear(inv.getItem(h))) {
+                    targetHotbar = h;
+                    break;
+                }
+            }
+        }
+        if (targetHotbar < 0) {
+            targetHotbar = inv.selected;
+        }
+        // Never borrow an external menu or a non-empty cursor for automatic equipment.
+        if (companion.containerMenu != companion.inventoryMenu || !companion.inventoryMenu.getCarried().isEmpty()) return false;
+        ItemStack before = inv.getItem(slot).copy();
+        if (!isSafeScaffoldStack(before)) {
+            return false;
+        }
+        companion.inventoryMenu.clicked(slot, targetHotbar, ClickType.SWAP, companion);
+        companion.inventoryMenu.broadcastChanges();
+        if (!ItemStack.matches(before, inv.getItem(targetHotbar))) return false;
+        if (!isSafeScaffoldStack(inv.getItem(targetHotbar))) {
+            return false;
+        }
+        if (!WorldInteractions.selectHotbar(companion, targetHotbar).ok()) {
+            return false;
+        }
+        return inv.selected == targetHotbar && isSafeScaffoldStack(companion.getMainHandItem());
+    }
+}

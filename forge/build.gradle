@@ -215,11 +215,20 @@ tasks.register('verifyModJar') {
     doLast {
         def root = mod_group_id.replace('.', '/')
         new java.util.zip.ZipFile(releaseJar.get().asFile).withCloseable { zip ->
-            ['META-INF/mods.toml', "${root}/runtime/GeminiOVO.class",
-             "${root}/planning/PlanEngine.class", "${root}/shaded/kotlin/jvm/internal/Intrinsics.class"].each { name ->
+            ['META-INF/mods.toml',
+             'assets/geminiovo/textures/companion/default_skin.png',
+             "${root}/runtime/GeminiOVO.class",
+             "${root}/planning/PlanEngine.class",
+             "${root}/client/CompanionSkinClient.class",
+             "${root}/network/GeminiNetwork.class",
+             "${root}/tts/AnifLiveTtsEngine.class",
+             "${root}/shaded/kotlin/jvm/internal/Intrinsics.class"].each { name ->
                 if (!zip.getEntry(name)) throw new GradleException("Missing ${name} in the release JAR")
             }
             zip.entries().each { entry ->
+                if (entry.name == 'AcceptanceHarness.class' || entry.name.endsWith('/AcceptanceHarness.class')) {
+                    throw new GradleException("Forbidden test harness class in release JAR: ${entry.name}")
+                }
                 if (!entry.name.endsWith('.class')) return
                 new DataInputStream(zip.getInputStream(entry)).withCloseable { data ->
                     if (data.readInt() != (0xCAFEBABE as int)) throw new GradleException("Invalid class: ${entry.name}")
@@ -235,19 +244,5 @@ tasks.named('check') {
     dependsOn 'reviewGate', 'verifyModJar'
     doLast {
         if (tasks.test.state.noSource) throw new GradleException('Forge CI found no tests.')
-    }
-}
-
-// Explicit opt-in: these tests require a provisioned game installation.
-['liveCheck': 'game', 'dualEnvCheck': 'dual-env'].each { taskName, scenario ->
-    tasks.register(taskName, Exec) {
-        group = 'verification'
-        dependsOn 'verifyModJar'
-        workingDir rootDir.parentFile
-        commandLine 'node', '--test', '--test-reporter=tap', '--test-concurrency=1', "forge-acceptance/cases/${scenario}.test.mjs"
-        doFirst {
-            environment 'GEMINI_OVO_ACCEPTANCE_JAR', releaseJar.get().asFile.absolutePath
-            environment 'GEMINI_OVO_JAVA17', javaToolchains.launcherFor(java.toolchain).get().executablePath.asFile.absolutePath
-        }
     }
 }

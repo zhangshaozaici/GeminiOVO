@@ -222,6 +222,12 @@ public final class AccessPolicy {
         return Collections.unmodifiableList(result);
     }
 
+    /**
+     * Checks container/facility interaction access.
+     * Explicit {@code privateChests} block both halves of a double chest symmetrically.
+     * Rectangular {@link ProtectionZone}s guard block modification ({@link #isBlockProtectedForModify})
+     * while keeping doors, workstations, and non-private containers usable inside a home zone.
+     */
     public synchronized ContainerAccess checkContainerAccess(@Nullable Level level, BlockPosDto pos) {
         if (level != null && !level.hasChunkAt(pos.toBlockPos())) {
             return ContainerAccess.UNLOADED;
@@ -231,13 +237,6 @@ public final class AccessPolicy {
         for (BlockPosDto member : cluster) {
             if (privateChests.contains(new DimensionPos(dim, member))) {
                 return ContainerAccess.PRIVATE_DENIED;
-            }
-        }
-        for (BlockPosDto member : cluster) {
-            for (ProtectionZone zone : zones.values()) {
-                if (zone.contains(dim, member)) {
-                    return ContainerAccess.PRIVATE_DENIED;
-                }
             }
         }
         return ContainerAccess.ALLOWED;

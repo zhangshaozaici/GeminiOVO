@@ -1,5 +1,5 @@
 name: Feature Request
-description: Propose a new playbook capability, MCP client integration, or survival improvement
+description: Propose a new companion capability, MCP client integration, or survival improvement
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
@@ -14,7 +14,7 @@ body:
     id: proposal
     attributes:
       label: Proposed Behavior
-      description: Describe how you would expect GeminiOVO to behave (remember: pure survival, zero server mods, zero external LLM keys).
+      description: Describe the intended Forge survival behavior, expected evidence and stop conditions.
     validations:
       required: true
   - type: textarea

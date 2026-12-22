@@ -5,7 +5,7 @@ import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtIo;
-import net.minecraft.nbt.StringTag;
+import net.minecraft.nbt.NbtUtils;
 import net.minecraft.nbt.Tag;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.saveddata.SavedData;
@@ -24,63 +24,14 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * World-scoped SavedData persisted inside <world>/data/geminiovo_world.dat.
- *
- * Schema v5 guarantees:
- * - Recognizes legacy v1 saves (no schemaVersion field), v2, v3, and v4 saves, creating a verified backup
- *   (<file>.v<loadedSchemaVersion>.bak) before the first upgraded write.
- * - Refuses migration and silently skips overwriting if schemaVersion < 1 or > CURRENT_SCHEMA_VERSION.
- * - Persists dimensionId on privateChests and zones (legacy saves default to minecraft:overworld),
- *   unresolved write metadata, stop state, environment memory records, shared memory records, and
- *   reusable step templates for post-reload inspection without duplicating player inventory.
+ * World-scoped SavedData persisted inside <world>/data/geminiovo_world.dat (schema v5).
+ * Retains unowned NBT fields without executing or exposing their contents.
+ * Refuses to overwrite saves with unsupported schemaVersion (< 1 or > CURRENT_SCHEMA_VERSION).
  */
 public final class CompanionStore extends SavedData {
     private static final Logger LOGGER = LoggerFactory.getLogger("GeminiOVO");
     private static final String DATA_NAME = "geminiovo_world";
     public static final int CURRENT_SCHEMA_VERSION = 5;
-
-    public record SharedMemoryRecord(
-        String id,
-        String worldId,
-        String ownerUuid,
-        String source,
-        boolean pinned,
-        long createdTick,
-        long lastRecalledTick,
-        String dimensionId,
-        @Nullable BlockPosDto pos,
-        String summary,
-        List<String> tags
-    ) {
-        public SharedMemoryRecord {
-            id = id == null ? "" : id;
-            worldId = worldId == null ? "" : worldId;
-            ownerUuid = ownerUuid == null ? "" : ownerUuid;
-            source = source == null ? "" : source;
-            dimensionId = AccessPolicy.normalizeDimension(dimensionId);
-            summary = summary == null ? "" : summary;
-            tags = tags == null ? List.of() : List.copyOf(tags);
-        }
-    }
-
-    public record ReusableStepRecord(
-        String name,
-        String description,
-        String worldId,
-        String stepsJson,
-        List<String> requiredRecipeIds,
-        List<String> requiredModIds,
-        long validatedAtTick
-    ) {
-        public ReusableStepRecord {
-            name = name == null ? "" : name;
-            description = description == null ? "" : description;
-            worldId = worldId == null ? "" : worldId;
-            stepsJson = stepsJson == null ? "[]" : stepsJson;
-            requiredRecipeIds = requiredRecipeIds == null ? List.of() : List.copyOf(requiredRecipeIds);
-            requiredModIds = requiredModIds == null ? List.of() : List.copyOf(requiredModIds);
-        }
-    }
 
     public record ItemClueRecord(String itemId, int count, int slot) {}
 
@@ -102,48 +53,6 @@ public final class CompanionStore extends SavedData {
         }
     }
 
-    public record UnresolvedOpRecord(
-        String opId,
-        String jobId,
-        String kind,
-        String itemId,
-        int requestedCount,
-        int confirmedCount,
-        int pendingUnknownCount,
-        String effects,
-        long issuedAtTick,
-        @Nullable BlockPosDto containerPos,
-        @Nullable String dimensionId,
-        List<BlockPosDto> clusterPositions
-    ) {
-        public UnresolvedOpRecord {
-            if (clusterPositions == null || clusterPositions.isEmpty()) {
-                clusterPositions = containerPos != null ? List.of(containerPos) : List.of();
-            } else {
-                clusterPositions = List.copyOf(clusterPositions);
-            }
-        }
-
-        public UnresolvedOpRecord(
-            String opId,
-            String jobId,
-            String kind,
-            String itemId,
-            int requestedCount,
-            int confirmedCount,
-            int pendingUnknownCount,
-            String effects,
-            long issuedAtTick,
-            @Nullable BlockPosDto containerPos
-        ) {
-            this(
-                opId, jobId, kind, itemId, requestedCount, confirmedCount,
-                pendingUnknownCount, effects, issuedAtTick, containerPos,
-                null, containerPos != null ? List.of(containerPos) : List.of()
-            );
-        }
-    }
-
     public record StoppedTodoRecord(
         String jobId,
         String requestId,
@@ -161,8 +70,8 @@ public final class CompanionStore extends SavedData {
 
     private int loadedSchemaVersion = CURRENT_SCHEMA_VERSION;
     private boolean writeBlockedByUnknownSchema = false;
-    private boolean backupCreatedForUpgrade = false;
 
+    private final CompoundTag retainedFields = new CompoundTag();
     private String worldId;
     private UUID companionUuid;
     private String companionName;
@@ -173,11 +82,8 @@ public final class CompanionStore extends SavedData {
     private String stopReason = "";
     private final Set<AccessPolicy.DimensionPos> privateChests = new LinkedHashSet<>();
     private final List<AccessPolicy.ProtectionZone> zones = new ArrayList<>();
-    private final List<UnresolvedOpRecord> unresolvedOps = new ArrayList<>();
     private final List<StoppedTodoRecord> stoppedTodos = new ArrayList<>();
     private final List<EnvironmentMemoryRecord> environmentMemories = new ArrayList<>();
-    private final List<SharedMemoryRecord> sharedMemories = new ArrayList<>();
-    private final List<ReusableStepRecord> reusableSteps = new ArrayList<>();
 
     public CompanionStore() {
         this.worldId = UUID.randomUUID().toString();
@@ -203,7 +109,7 @@ public final class CompanionStore extends SavedData {
             if (ver < 1 || ver > CURRENT_SCHEMA_VERSION) {
                 store.writeBlockedByUnknownSchema = true;
                 LOGGER.warn(
-                    "Refusing migration and disabling saves for geminiovo_world.dat: unsupported schemaVersion={} (supported 1..{})",
+                    "Disabling saves for geminiovo_world.dat: unsupported schemaVersion={} (supported 1..{})",
                     ver, CURRENT_SCHEMA_VERSION
                 );
             }
@@ -241,50 +147,11 @@ public final class CompanionStore extends SavedData {
             ListTag zoneList = tag.getList("zones", Tag.TAG_COMPOUND);
             for (int i = 0; i < zoneList.size(); i++) {
                 CompoundTag z = zoneList.getCompound(i);
-                String name = z.getString("name");
                 String dim = z.contains("dimensionId", Tag.TAG_STRING)
                     ? z.getString("dimensionId") : AccessPolicy.DEFAULT_DIMENSION;
                 BlockPosDto min = new BlockPosDto(z.getInt("minX"), z.getInt("minY"), z.getInt("minZ"));
                 BlockPosDto max = new BlockPosDto(z.getInt("maxX"), z.getInt("maxY"), z.getInt("maxZ"));
-                store.zones.add(new AccessPolicy.ProtectionZone(name, dim, min, max));
-            }
-        }
-        if (tag.contains("unresolvedOps", Tag.TAG_LIST)) {
-            ListTag opList = tag.getList("unresolvedOps", Tag.TAG_COMPOUND);
-            for (int i = 0; i < opList.size(); i++) {
-                CompoundTag o = opList.getCompound(i);
-                BlockPosDto containerPos = o.contains("containerX", Tag.TAG_INT)
-                    ? new BlockPosDto(o.getInt("containerX"), o.getInt("containerY"), o.getInt("containerZ"))
-                    : null;
-                String dimensionId = o.contains("dimensionId", Tag.TAG_STRING) && !o.getString("dimensionId").isBlank()
-                    ? o.getString("dimensionId")
-                    : null;
-                List<BlockPosDto> clusterPositions;
-                if (o.contains("clusterPositions", Tag.TAG_LIST)) {
-                    ListTag clusterList = o.getList("clusterPositions", Tag.TAG_COMPOUND);
-                    List<BlockPosDto> parsed = new ArrayList<>(clusterList.size());
-                    for (int j = 0; j < clusterList.size(); j++) {
-                        CompoundTag p = clusterList.getCompound(j);
-                        parsed.add(new BlockPosDto(p.getInt("x"), p.getInt("y"), p.getInt("z")));
-                    }
-                    clusterPositions = parsed;
-                } else {
-                    clusterPositions = containerPos != null ? List.of(containerPos) : List.of();
-                }
-                store.unresolvedOps.add(new UnresolvedOpRecord(
-                    o.getString("opId"),
-                    o.getString("jobId"),
-                    o.getString("kind"),
-                    o.getString("itemId"),
-                    o.getInt("requestedCount"),
-                    o.getInt("confirmedCount"),
-                    o.getInt("pendingUnknownCount"),
-                    o.getString("effects"),
-                    o.getLong("issuedAtTick"),
-                    containerPos,
-                    dimensionId,
-                    clusterPositions
-                ));
+                store.zones.add(new AccessPolicy.ProtectionZone(z.getString("name"), dim, min, max));
             }
         }
         if (tag.contains("stoppedTodos", Tag.TAG_LIST)) {
@@ -316,11 +183,7 @@ public final class CompanionStore extends SavedData {
                     ListTag clueList = m.getList("itemClues", Tag.TAG_COMPOUND);
                     for (int j = 0; j < clueList.size(); j++) {
                         CompoundTag cl = clueList.getCompound(j);
-                        clues.add(new ItemClueRecord(
-                            cl.getString("itemId"),
-                            cl.getInt("count"),
-                            cl.getInt("slot")
-                        ));
+                        clues.add(new ItemClueRecord(cl.getString("itemId"), cl.getInt("count"), cl.getInt("slot")));
                     }
                 }
                 store.environmentMemories.add(new EnvironmentMemoryRecord(
@@ -334,42 +197,12 @@ public final class CompanionStore extends SavedData {
                 ));
             }
         }
-        if (tag.contains("sharedMemories", Tag.TAG_LIST)) {
-            ListTag sharedList = tag.getList("sharedMemories", Tag.TAG_COMPOUND);
-            for (int i = 0; i < sharedList.size(); i++) {
-                CompoundTag sm = sharedList.getCompound(i);
-                BlockPosDto pos = sm.contains("x", Tag.TAG_INT) && sm.contains("y", Tag.TAG_INT) && sm.contains("z", Tag.TAG_INT)
-                    ? new BlockPosDto(sm.getInt("x"), sm.getInt("y"), sm.getInt("z"))
-                    : null;
-                store.sharedMemories.add(new SharedMemoryRecord(
-                    sm.getString("id"),
-                    sm.getString("worldId"),
-                    sm.getString("ownerUuid"),
-                    sm.getString("source"),
-                    sm.getBoolean("pinned"),
-                    sm.getLong("createdTick"),
-                    sm.getLong("lastRecalledTick"),
-                    sm.contains("dimensionId", Tag.TAG_STRING) ? sm.getString("dimensionId") : AccessPolicy.DEFAULT_DIMENSION,
-                    pos,
-                    sm.getString("summary"),
-                    readStringList(sm, "tags")
-                ));
-            }
-        }
-        if (tag.contains("reusableSteps", Tag.TAG_LIST)) {
-            ListTag stepList = tag.getList("reusableSteps", Tag.TAG_COMPOUND);
-            for (int i = 0; i < stepList.size(); i++) {
-                CompoundTag rs = stepList.getCompound(i);
-                store.reusableSteps.add(new ReusableStepRecord(
-                    rs.getString("name"),
-                    rs.getString("description"),
-                    rs.getString("worldId"),
-                    rs.getString("stepsJson"),
-                    readStringList(rs, "requiredRecipeIds"),
-                    readStringList(rs, "requiredModIds"),
-                    rs.getLong("validatedAtTick")
-                ));
-            }
+        // Preserve extension fields and old v5 records verbatim. Known fields are always rebuilt from live state.
+        var owned = Set.of("schemaVersion", "worldId", "companionUuid", "companionName",
+            "companionEverSpawned", "companionWasPresentOnShutdown", "stopped", "stopGeneration",
+            "stopReason", "privateChests", "zones", "stoppedTodos", "environmentMemories");
+        for (String key : tag.getAllKeys()) {
+            if (!owned.contains(key)) store.retainedFields.put(key, tag.get(key).copy());
         }
         return store;
     }
@@ -385,39 +218,28 @@ public final class CompanionStore extends SavedData {
     @Override
     public void save(File file) {
         if (writeBlockedByUnknownSchema) {
-            LOGGER.warn(
-                "Refused overwriting {} due to unsupported schemaVersion={}; original file preserved.",
-                file.getName(), loadedSchemaVersion
-            );
+            LOGGER.warn("Refused overwriting {} due to unsupported schemaVersion={}", file.getName(), loadedSchemaVersion);
             return;
         }
         if (!this.isDirty()) {
             return;
         }
-        boolean createdBackup = false;
-        if (loadedSchemaVersion >= 1 && loadedSchemaVersion < CURRENT_SCHEMA_VERSION && !backupCreatedForUpgrade && file.exists()) {
-            File backup = new File(file.getParentFile(), file.getName() + ".v" + loadedSchemaVersion + ".bak");
-            try {
-                Files.copy(file.toPath(), backup.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                CompoundTag check = NbtIo.readCompressed(backup);
-                if (check == null || !check.contains("data", Tag.TAG_COMPOUND)) {
-                    throw new IOException("Backup missing 'data' compound");
-                }
-                createdBackup = true;
-                LOGGER.info("Created verified pre-migration backup {}", backup.getName());
-            } catch (IOException e) {
-                LOGGER.error("Backup verification failed before migration; refusing to overwrite {}", file.getName(), e);
-                return;
-            }
-        }
-
         CompoundTag root = new CompoundTag();
         root.put("data", this.save(new CompoundTag()));
-        net.minecraft.nbt.NbtUtils.addCurrentDataVersion(root);
+        NbtUtils.addCurrentDataVersion(root);
         File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
         try {
             if (file.getParentFile() != null) {
                 file.getParentFile().mkdirs();
+            }
+            if (loadedSchemaVersion < CURRENT_SCHEMA_VERSION && file.isFile()) {
+                // Keep the original until a matching, readable pre-upgrade backup exists.
+                File backup = new File(file.getParentFile(), file.getName() + ".v" + loadedSchemaVersion + ".bak");
+                if (!backup.exists()) Files.copy(file.toPath(), backup.toPath());
+                if (Files.mismatch(file.toPath(), backup.toPath()) != -1L
+                    || !NbtIo.readCompressed(backup).contains("data", Tag.TAG_COMPOUND)) {
+                    throw new IOException("Refusing migration: backup missing, stale or unreadable");
+                }
             }
             NbtIo.writeCompressed(root, tmp);
             try {
@@ -425,24 +247,17 @@ public final class CompanionStore extends SavedData {
             } catch (IOException moveEx) {
                 Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
-            if (createdBackup) {
-                backupCreatedForUpgrade = true;
-            }
-            if (loadedSchemaVersion >= 1 && loadedSchemaVersion < CURRENT_SCHEMA_VERSION) {
-                loadedSchemaVersion = CURRENT_SCHEMA_VERSION;
-            }
+            loadedSchemaVersion = CURRENT_SCHEMA_VERSION;
             this.setDirty(false);
         } catch (IOException e) {
             LOGGER.error("Could not save data {}", this, e);
-            try {
-                Files.deleteIfExists(tmp.toPath());
-            } catch (IOException ignored) {
-            }
+            try { Files.deleteIfExists(tmp.toPath()); } catch (IOException ignored) { }
         }
     }
 
     @Override
     public CompoundTag save(CompoundTag tag) {
+        tag.merge(retainedFields);
         tag.putInt("schemaVersion", CURRENT_SCHEMA_VERSION);
         tag.putString("worldId", worldId);
         tag.putUUID("companionUuid", companionUuid);
@@ -478,41 +293,6 @@ public final class CompanionStore extends SavedData {
             zoneList.add(zt);
         }
         tag.put("zones", zoneList);
-
-        ListTag opList = new ListTag();
-        for (UnresolvedOpRecord op : unresolvedOps) {
-            CompoundTag o = new CompoundTag();
-            o.putString("opId", op.opId());
-            o.putString("jobId", op.jobId());
-            o.putString("kind", op.kind());
-            o.putString("itemId", op.itemId());
-            o.putInt("requestedCount", op.requestedCount());
-            o.putInt("confirmedCount", op.confirmedCount());
-            o.putInt("pendingUnknownCount", op.pendingUnknownCount());
-            o.putString("effects", op.effects());
-            o.putLong("issuedAtTick", op.issuedAtTick());
-            if (op.containerPos() != null) {
-                o.putInt("containerX", op.containerPos().x());
-                o.putInt("containerY", op.containerPos().y());
-                o.putInt("containerZ", op.containerPos().z());
-            }
-            if (op.dimensionId() != null && !op.dimensionId().isBlank()) {
-                o.putString("dimensionId", op.dimensionId());
-            }
-            if (!op.clusterPositions().isEmpty()) {
-                ListTag clusterList = new ListTag();
-                for (BlockPosDto pos : op.clusterPositions()) {
-                    CompoundTag p = new CompoundTag();
-                    p.putInt("x", pos.x());
-                    p.putInt("y", pos.y());
-                    p.putInt("z", pos.z());
-                    clusterList.add(p);
-                }
-                o.put("clusterPositions", clusterList);
-            }
-            opList.add(o);
-        }
-        tag.put("unresolvedOps", opList);
 
         ListTag todoList = new ListTag();
         for (StoppedTodoRecord todo : stoppedTodos) {
@@ -556,82 +336,21 @@ public final class CompanionStore extends SavedData {
             memList.add(m);
         }
         tag.put("environmentMemories", memList);
-
-        ListTag sharedList = new ListTag();
-        for (SharedMemoryRecord sm : sharedMemories) {
-            CompoundTag st = new CompoundTag();
-            st.putString("id", sm.id());
-            st.putString("worldId", sm.worldId());
-            st.putString("ownerUuid", sm.ownerUuid());
-            st.putString("source", sm.source());
-            st.putBoolean("pinned", sm.pinned());
-            st.putLong("createdTick", sm.createdTick());
-            st.putLong("lastRecalledTick", sm.lastRecalledTick());
-            st.putString("dimensionId", sm.dimensionId());
-            if (sm.pos() != null) {
-                st.putInt("x", sm.pos().x());
-                st.putInt("y", sm.pos().y());
-                st.putInt("z", sm.pos().z());
-            }
-            st.putString("summary", sm.summary());
-            st.put("tags", writeStringList(sm.tags()));
-            sharedList.add(st);
-        }
-        tag.put("sharedMemories", sharedList);
-
-        ListTag reusableList = new ListTag();
-        for (ReusableStepRecord rs : reusableSteps) {
-            CompoundTag rt = new CompoundTag();
-            rt.putString("name", rs.name());
-            rt.putString("description", rs.description());
-            rt.putString("worldId", rs.worldId());
-            rt.putString("stepsJson", rs.stepsJson());
-            rt.put("requiredRecipeIds", writeStringList(rs.requiredRecipeIds()));
-            rt.put("requiredModIds", writeStringList(rs.requiredModIds()));
-            rt.putLong("validatedAtTick", rs.validatedAtTick());
-            reusableList.add(rt);
-        }
-        tag.put("reusableSteps", reusableList);
         return tag;
     }
 
-    public int getLoadedSchemaVersion() {
-        return loadedSchemaVersion;
-    }
-
-    public boolean isWriteBlockedByUnknownSchema() {
-        return writeBlockedByUnknownSchema;
-    }
-
-    public List<UnresolvedOpRecord> listUnresolvedOps() {
-        return List.copyOf(unresolvedOps);
-    }
-
-    public boolean setUnresolvedOps(List<UnresolvedOpRecord> ops) {
-        if (writeBlockedByUnknownSchema) return false;
-        List<UnresolvedOpRecord> next = ops == null ? List.of() : List.copyOf(ops);
-        if (this.unresolvedOps.equals(next)) return false;
-        this.unresolvedOps.clear();
-        this.unresolvedOps.addAll(next);
-        setDirty();
-        return true;
-    }
-
-    public boolean isStopped() {
-        return stopped;
-    }
-
-    public long getStopGeneration() {
-        return stopGeneration;
-    }
-
-    public String getStopReason() {
-        return stopReason;
-    }
-
-    public List<StoppedTodoRecord> listStoppedTodos() {
-        return List.copyOf(stoppedTodos);
-    }
+    public int getLoadedSchemaVersion() { return loadedSchemaVersion; }
+    public boolean isWriteBlockedByUnknownSchema() { return writeBlockedByUnknownSchema; }
+    public boolean isStopped() { return stopped; }
+    public long getStopGeneration() { return stopGeneration; }
+    public String getStopReason() { return stopReason; }
+    public List<StoppedTodoRecord> listStoppedTodos() { return List.copyOf(stoppedTodos); }
+    public String getWorldId() { return worldId; }
+    public UUID getCompanionUuid() { return companionUuid; }
+    public String getCompanionName() { return companionName; }
+    public boolean isCompanionEverSpawned() { return companionEverSpawned; }
+    public boolean wasCompanionPresentOnShutdown() { return companionWasPresentOnShutdown; }
+    public List<EnvironmentMemoryRecord> listEnvironmentMemories() { return List.copyOf(environmentMemories); }
 
     public boolean setStopState(boolean stopped, long stopGeneration, @Nullable String stopReason, List<StoppedTodoRecord> todos) {
         if (writeBlockedByUnknownSchema) return false;
@@ -652,22 +371,6 @@ public final class CompanionStore extends SavedData {
         return true;
     }
 
-    public String getWorldId() {
-        return worldId;
-    }
-
-    public UUID getCompanionUuid() {
-        return companionUuid;
-    }
-
-    public String getCompanionName() {
-        return companionName;
-    }
-
-    public boolean isCompanionEverSpawned() {
-        return companionEverSpawned;
-    }
-
     public void markCompanionSpawned() {
         if (!this.companionEverSpawned && !writeBlockedByUnknownSchema) {
             this.companionEverSpawned = true;
@@ -675,19 +378,11 @@ public final class CompanionStore extends SavedData {
         }
     }
 
-    public boolean wasCompanionPresentOnShutdown() {
-        return companionWasPresentOnShutdown;
-    }
-
     public void setCompanionWasPresentOnShutdown(boolean present) {
         if (this.companionWasPresentOnShutdown != present && !writeBlockedByUnknownSchema) {
             this.companionWasPresentOnShutdown = present;
             setDirty();
         }
-    }
-
-    public List<EnvironmentMemoryRecord> listEnvironmentMemories() {
-        return List.copyOf(environmentMemories);
     }
 
     public boolean setEnvironmentMemories(List<EnvironmentMemoryRecord> memories) {
@@ -698,54 +393,6 @@ public final class CompanionStore extends SavedData {
         this.environmentMemories.addAll(next);
         setDirty();
         return true;
-    }
-
-    public List<SharedMemoryRecord> listSharedMemories() {
-        return List.copyOf(sharedMemories);
-    }
-
-    public boolean setSharedMemories(List<SharedMemoryRecord> memories) {
-        if (writeBlockedByUnknownSchema) return false;
-        List<SharedMemoryRecord> next = memories == null ? List.of() : List.copyOf(memories);
-        if (this.sharedMemories.equals(next)) return false;
-        this.sharedMemories.clear();
-        this.sharedMemories.addAll(next);
-        setDirty();
-        return true;
-    }
-
-    public List<ReusableStepRecord> listReusableSteps() {
-        return List.copyOf(reusableSteps);
-    }
-
-    public boolean setReusableSteps(List<ReusableStepRecord> steps) {
-        if (writeBlockedByUnknownSchema) return false;
-        List<ReusableStepRecord> next = steps == null ? List.of() : List.copyOf(steps);
-        if (this.reusableSteps.equals(next)) return false;
-        this.reusableSteps.clear();
-        this.reusableSteps.addAll(next);
-        setDirty();
-        return true;
-    }
-
-    private static List<String> readStringList(CompoundTag parent, String key) {
-        if (!parent.contains(key, Tag.TAG_LIST)) {
-            return List.of();
-        }
-        ListTag list = parent.getList(key, Tag.TAG_STRING);
-        List<String> out = new ArrayList<>(list.size());
-        for (int i = 0; i < list.size(); i++) {
-            out.add(list.getString(i));
-        }
-        return out;
-    }
-
-    private static ListTag writeStringList(List<String> values) {
-        ListTag list = new ListTag();
-        for (String v : values) {
-            list.add(StringTag.valueOf(v == null ? "" : v));
-        }
-        return list;
     }
 
     public boolean syncProtectionsFrom(AccessPolicy policy) {

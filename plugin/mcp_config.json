@@ -2,12 +2,7 @@
   "mcpServers": {
     "gemini-ovo": {
       "command": "node",
-      "args": ["dist/bridge/cli.js"],
-      "env": {
-        "GEMINI_OVO_DAEMON_HOST": "127.0.0.1",
-        "GEMINI_OVO_DAEMON_PORT": "38471",
-        "GEMINI_OVO_DESKTOP_COMPACT": "1"
-      }
+      "args": ["${PLUGIN_ROOT}/forge-mcp-bridge.mjs"]
     }
   }
 }

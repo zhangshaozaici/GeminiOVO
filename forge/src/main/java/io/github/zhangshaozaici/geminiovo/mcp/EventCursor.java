@@ -29,34 +29,13 @@ public final class EventCursor {
         "late_evidence",
         "protection_changed",
         "owner_nearby",
-        "stop_unlocked"
-    );
-
-    private static final Set<String> PRESERVED_TYPES = Set.of(
-        "owner_chat",
-        "companion_hurt",
-        "companion_died",
-        "plan_completed",
-        "plan_paused",
-        "plan_blocked",
-        "plan_stopped",
-        "late_evidence",
-        "protection_changed",
-        "owner_nearby",
         "stop_unlocked",
-        "opportunistic_proposed",
-        "opportunistic_reply",
-        "opportunistic_detour_rejected",
-        "opportunistic_detour_budget_exhausted"
+        "delivery_updated"
     );
 
-    private static final Set<String> COALESCIBLE_PROGRESS_TYPES = Set.of(
-        "interleave_started",
-        "interleave_returned",
-        "opportunistic_detour_started",
-        "opportunistic_detour_finished",
-        "self_rescue"
-    );
+    public static boolean isAttentionType(String type) {
+        return type != null && ATTENTION_TYPES.contains(type);
+    }
 
     public record EventItem(
         long seq,
@@ -91,6 +70,7 @@ public final class EventCursor {
 
     private final Semaphore blockingPollPermits;
     private long nextSeq = 1L;
+    private long latestAttentionSeq = 0L;
     private final List<EventItem> buffer = new ArrayList<>();
 
     public EventCursor() {
@@ -106,6 +86,9 @@ public final class EventCursor {
         Map<String, Object> safeFields = fields == null ? Map.of() : new LinkedHashMap<>(fields);
         EventItem item = new EventItem(seq, type, tick, Instant.now().toString(), safeFields);
         buffer.add(item);
+        if (ATTENTION_TYPES.contains(type)) {
+            latestAttentionSeq = seq;
+        }
         while (buffer.size() > MAX_BUFFER) {
             buffer.remove(0);
         }
@@ -123,6 +106,7 @@ public final class EventCursor {
 
     public synchronized void clear() {
         buffer.clear();
+        latestAttentionSeq = 0L;
         notifyAll();
     }
 
@@ -150,16 +134,15 @@ public final class EventCursor {
                 synchronized (this) {
                     long earliest = earliestSeqLocked();
                     boolean resyncRequired = isResyncRequiredLocked(afterSeq);
-                    List<EventItem> matched = collectAfter(afterSeq);
                     boolean ready = resyncRequired || (!attention
-                        ? (!matched.isEmpty() || waitMs <= 0)
-                        : matched.stream().anyMatch(e -> ATTENTION_TYPES.contains(e.type())));
+                        ? (currentCursorLocked() > afterSeq || waitMs <= 0)
+                        : (latestAttentionSeq > afterSeq));
                     if (ready) {
-                        return toResult(afterSeq, matched, summary, resyncRequired, earliest);
+                        return toResult(afterSeq, collectAfter(afterSeq), summary, resyncRequired, earliest);
                     }
                     long remaining = deadline - System.currentTimeMillis();
                     if (remaining <= 0) {
-                        return toResult(afterSeq, matched, summary, false, earliest);
+                        return toResult(afterSeq, collectAfter(afterSeq), summary, false, earliest);
                     }
                     if (!permitAcquired) {
                         permitAcquired = blockingPollPermits.tryAcquire();
@@ -218,7 +201,7 @@ public final class EventCursor {
         boolean resyncRequired,
         long earliestSeq
     ) {
-        List<EventItem> delivered = summary ? coalesceRoutineProgress(items) : items;
+        List<EventItem> delivered = coalesceEvents(items, summary);
         long current = currentCursorLocked();
         long cursor;
         if (!delivered.isEmpty()) {
@@ -235,13 +218,13 @@ public final class EventCursor {
         return new PollResult(cursor, maps, resyncRequired, earliestSeq, false, 0L);
     }
 
-    private static List<EventItem> coalesceRoutineProgress(List<EventItem> items) {
+    private static List<EventItem> coalesceEvents(List<EventItem> items, boolean summary) {
         if (items.size() <= 1) {
             return items;
         }
         Map<String, Integer> lastIndexByKey = new LinkedHashMap<>();
         for (int i = 0; i < items.size(); i++) {
-            String key = coalescibleKey(items.get(i));
+            String key = coalescibleKey(items.get(i), summary);
             if (key != null) {
                 lastIndexByKey.put(key, i);
             }
@@ -252,7 +235,7 @@ public final class EventCursor {
         List<EventItem> out = new ArrayList<>(items.size());
         for (int i = 0; i < items.size(); i++) {
             EventItem item = items.get(i);
-            String key = coalescibleKey(item);
+            String key = coalescibleKey(item, summary);
             if (key == null || lastIndexByKey.get(key) == i) {
                 out.add(item);
             }
@@ -260,8 +243,19 @@ public final class EventCursor {
         return out;
     }
 
-    private static String coalescibleKey(EventItem item) {
-        if (item == null || !COALESCIBLE_PROGRESS_TYPES.contains(item.type()) || PRESERVED_TYPES.contains(item.type())) {
+    private static String coalescibleKey(EventItem item, boolean summary) {
+        if (item == null) {
+            return null;
+        }
+        String type = item.type();
+        if ("delivery_updated".equals(type)) {
+            Object rawJobId = item.fields().get("job_id");
+            if (!(rawJobId instanceof String jobId) || jobId.isBlank()) {
+                return null;
+            }
+            return "delivery_updated\0" + jobId;
+        }
+        if (!summary || !"self_rescue".equals(type)) {
             return null;
         }
         Map<String, Object> fields = item.fields();
@@ -278,6 +272,6 @@ public final class EventCursor {
             || Boolean.TRUE.equals(fields.get("attention"))) {
             return null;
         }
-        return item.type() + "\0" + jobId;
+        return type + "\0" + jobId;
     }
 }

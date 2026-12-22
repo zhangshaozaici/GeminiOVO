@@ -20,15 +20,15 @@ body:
   - type: input
     id: env
     attributes:
-      label: Environment (OS, Node.js, Minecraft Server Type)
-      placeholder: "e.g. Windows 11, Node v22.14.0, Vanilla MC 1.20.1 Open to LAN"
+      label: Environment (OS, Java, Forge, modpack, optional Node bridge)
+      placeholder: "Windows 11, JDK 17, Forge 47.4.10, Java 1.20.1 LAN"
     validations:
       required: true
   - type: textarea
-    id: doctor
+    id: status
     attributes:
-      label: Output of `npm run doctor -- --json`
-      description: Paste the output of `npm run doctor -- --json` (remove any private server IPs if needed).
+      label: Sanitized companion status
+      description: Remove the pairing URL, token, player identities and private world data.
       render: json
     validations:
       required: false
@@ -36,7 +36,7 @@ body:
     id: logs
     attributes:
       label: Relevant Logs / Error Receipts
-      description: Paste relevant lines from `npm run logs -- --errors` or the tool error JSON.
+      description: Include a redacted plan_query result or relevant Forge log lines.
       render: text
     validations:
       required: false
